@@ -1446,12 +1446,14 @@ test("the job's PBX tells what it plays, and what still waits behind it", (t) =>
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   const [ariUsername, ariPassword] = ["user", "password"];
   const core = new AriLoopbackProtocolCore({ ariUsername, ariPassword });
-  const { body } = core.handleAriHttpRequest({
-    method: "POST",
-    path: "/ari/channels/externalMedia",
-    authHeader: `Basic ${btoa(`${ariUsername}:${ariPassword}`)}`,
+  const [connectionId, another] = [1, 2].map(() => {
+    const { body } = core.handleAriHttpRequest({
+      method: "POST",
+      path: "/ari/channels/externalMedia",
+      authHeader: `Basic ${btoa(`${ariUsername}:${ariPassword}`)}`,
+    });
+    return body.channelvars.MEDIA_WEBSOCKET_CONNECTION_ID;
   });
-  const connectionId = body.channelvars.MEDIA_WEBSOCKET_CONNECTION_ID;
   const send = (frame) => core.handleWorkerMediaFrame(connectionId, frame);
   const [first, second, third] = [320, 160, 80].map((bytes) =>
     new Uint8Array(bytes).fill(0x10),
@@ -1478,6 +1480,13 @@ test("the job's PBX tells what it plays, and what still waits behind it", (t) =>
   plays(60, [60, second], [third]);
   plays(80, [80, third], []);
   plays(90, null, []);
+  // Each line has its own output, and only its own flush drops that.
+  core.handleWorkerMediaFrame(another, third);
+  t.mock.timers.tick(20);
+  assert.equal(core.getPlayback(another).playing.frame, third);
+  assert.deepEqual(core.getPlayback(connectionId), nothing);
+  send("FLUSH_MEDIA");
+  assert.equal(core.getPlayback(another).playing.frame, third);
   // Dropped, by a flush or with the line, whether it was being played or not.
   for (const drop of [
     () => send("FLUSH_MEDIA"),
@@ -2665,6 +2674,14 @@ async function answerCall(channelId, dnis) {
           void say(3000);
           for (let i = 0; i < 30; i += 1, await sleep(40)) media.send(voice(40));
           return;
+        case "speaks on another line while this one is silent": {
+          const other = await openMedia("another-session");
+          other.send(voice(3000));
+          media.send(silence(800));
+          media.send(voice(200));
+          await sleep(300);
+          return media.send("FLUSH_MEDIA");
+        }
         case "speaks in another session": {
           const other = await openMedia("another-session");
           for (let i = 0; i < 5; i += 1, await sleep(100)) other.send(voice(200));
@@ -4213,6 +4230,7 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
     ...[
       "drops speech that nobody heard yet",
       "drops speech that waits behind many small packets",
+      "speaks on another line while this one is silent",
     ].map((worker) => ({
       worker,
       chain: [ACCEPTED],
