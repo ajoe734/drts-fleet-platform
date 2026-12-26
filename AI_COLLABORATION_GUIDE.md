@@ -27,6 +27,8 @@ Active execution mode:
 - Discussion uses a supervisor baton loop. One lane owns the shared working draft at a time, while other lanes respond through cited review artifacts.
 - The supervisor stays alive across both supported modes and only changes routing policy.
 
+**Other project hosts:** you may be able to log in to the hosts of the other projects. Before any `ssh` to one of them, read "Other project hosts" in `AGENTS.md`: read only, and changes go through a card on that project's own board.
+
 ## 0.5 Machine Truth Discipline
 
 The dashboard and supervisor are only allowed to speak from machine truth.
