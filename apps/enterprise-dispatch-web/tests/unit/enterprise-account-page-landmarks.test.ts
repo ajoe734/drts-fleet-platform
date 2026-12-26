@@ -160,7 +160,8 @@ function createEnterpriseModuleLoader(mocks: Record<string, unknown> = {}) {
       if (id === "server-only" || id.endsWith(".css")) return {};
       if (id === "react") return react;
       if (id === "react/jsx-runtime") return jsxRuntime;
-      if (id.startsWith("@/")) return load(resolve(enterpriseRoot, id.slice(2)));
+      if (id.startsWith("@/"))
+        return load(resolve(enterpriseRoot, id.slice(2)));
       if (id === "@drts/ui-web/client") {
         return load(resolve(packagesRoot, "ui-web/src/client.tsx"));
       }
@@ -168,7 +169,9 @@ function createEnterpriseModuleLoader(mocks: Record<string, unknown> = {}) {
         // EnterpriseShell only consumes resolveRuntimeHealth from @drts/ui-web.
         // Loading the real environment-badge barrel avoids pulling the unrelated
         // iam-capability-hints -> @drts/contracts -> zod graph into this loader.
-        return load(resolve(packagesRoot, "ui-web/src/environment-badge/index.ts"));
+        return load(
+          resolve(packagesRoot, "ui-web/src/environment-badge/index.ts"),
+        );
       }
       if (id === "@drts/ui-tokens") {
         return load(resolve(packagesRoot, "ui-tokens/src/index.ts"));
@@ -327,6 +330,24 @@ function createEnterpriseHarness(options?: {
     }) => Promise<VNode>;
   }>(resolve(enterpriseRoot, "app/login/page.tsx")).default;
 
+  const { EnterpriseGatePage } = load<{
+    EnterpriseGatePage: (props: Record<string, unknown>) => Promise<VNode>;
+  }>(resolve(enterpriseRoot, "components/enterprise-state-page.tsx"));
+  const AuthRequiredPage = load<{
+    default: (props: {
+      searchParams?: Promise<{ error?: string }>;
+    }) => Promise<VNode>;
+  }>(resolve(enterpriseRoot, "app/auth-required/page.tsx")).default;
+  // The page returns the async gate component; resolve it with its real props.
+  const renderAuthRequired = async (searchParams: { error?: string }) => {
+    const page = await AuthRequiredPage({
+      searchParams: Promise.resolve(searchParams),
+    });
+    expect(page.type).toBe(EnterpriseGatePage);
+    expect(page.props.kind).toBe("auth-required");
+    return renderToStaticMarkup(await EnterpriseGatePage(page.props));
+  };
+
   const ForgotPasswordPage = load<{
     default: () => Promise<VNode>;
   }>(resolve(enterpriseRoot, "app/forgot-password/page.tsx")).default;
@@ -353,6 +374,8 @@ function createEnterpriseHarness(options?: {
     t,
     uiWebClient,
     LoginPage,
+    EnterpriseGatePage,
+    renderAuthRequired,
     ForgotPasswordPage,
     ResetPasswordPage,
     AccountSecurityPage,
@@ -434,7 +457,72 @@ describe("SR-LIVE-GLOBAL-UX-20261007-DEV-4: enterprise account page landmarks an
         });
         const errorHtml = renderToStaticMarkup(errorPageElement);
         expect(errorHtml).toContain('role="alert"');
-        expect(errorHtml).toContain("oauth_failed");
+        expect(errorHtml).toContain(
+          harness.t("login.error.default", undefined, locale),
+        );
+        expect(errorHtml).not.toContain("oauth_failed");
+      });
+
+      it.each([
+        ["AUTH_SESSION_EXCHANGE_DENIED", "login.error.exchangeDenied"],
+        ["AUTH_LOGIN_CANCELLED", "login.error.cancelled"],
+        ["AUTH_LOGIN_FAILED", "login.error.default"],
+        ["AUTH_STATE_EXPIRED", "login.error.stateExpired"],
+        ["AUTH_STATE_MISMATCH", "login.error.stateMismatch"],
+        ["AUTH_CALLBACK_UNAVAILABLE", "login.error.unavailable"],
+        ["<b>canary-from-url</b>", "login.error.default"],
+        ["constructor", "login.error.default"],
+      ])(
+        "/auth-required and /login explain %s without showing the code",
+        async (code, key) => {
+          const harness = createEnterpriseHarness({
+            pathname: "/auth-required",
+            locale,
+          });
+          const expected = harness.t(key, undefined, locale);
+          expect(expected).not.toBe(key);
+          for (const html of [
+            await harness.renderAuthRequired({ error: code }),
+            renderToStaticMarkup(
+              await harness.LoginPage({
+                searchParams: Promise.resolve({ error: code }),
+              }),
+            ),
+          ]) {
+            const alert = /<div role="alert"[\s\S]*/.exec(html)?.[0] ?? "";
+            expect(decodeHtmlEntities(alert)).toContain(expected);
+            expect(html.match(/role="alert"/g)).toHaveLength(1);
+            expect(html).not.toContain(code);
+            expect(html).not.toContain("canary");
+          }
+        },
+      );
+
+      it("/auth-required without an error is the plain gate; an error only adds one alert", async () => {
+        const harness = createEnterpriseHarness({
+          pathname: "/auth-required",
+          locale,
+        });
+        const plain = await harness.renderAuthRequired({});
+        expect(plain).toBe(
+          renderToStaticMarkup(
+            await harness.EnterpriseGatePage({ kind: "auth-required" }),
+          ),
+        );
+        expect(plain).not.toContain('role="alert"');
+        expect(extractHeadingTexts(plain, "h1")).toEqual([
+          harness.t("gate.authRequired.title", undefined, locale),
+        ]);
+
+        const failed = await harness.renderAuthRequired({
+          error: "AUTH_LOGIN_CANCELLED",
+        });
+        const from = failed.indexOf('<div role="alert"');
+        const added = failed.length - plain.length;
+        expect(failed.slice(0, from) + failed.slice(from + added)).toBe(plain);
+        expect(extractHeadingTexts(failed, "h1")).toEqual(
+          extractHeadingTexts(plain, "h1"),
+        );
       });
 
       it("/forgot-password renders exactly one main and one h1 inside EnterpriseAppFrame and preserves endpoint/back link", async () => {
@@ -662,7 +750,9 @@ describe("SR-LIVE-GLOBAL-UX-20261007-DEV-4: enterprise account page landmarks an
       session: null,
     });
 
-    await expect(unauthAccountHarness.AccountSecurityPage()).rejects.toMatchObject({
+    await expect(
+      unauthAccountHarness.AccountSecurityPage(),
+    ).rejects.toMatchObject({
       url: "/login?redirect_uri=%2Faccount%2Fsecurity",
     });
 

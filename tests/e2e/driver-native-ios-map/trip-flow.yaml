@@ -293,6 +293,12 @@ name: driver-native-ios-map
           timeout: 30000
       - evalScript: ${http.get(CONTROL + '/mark/tap_apple_nav')}
       - tapOn: 用 Apple 導航到下車點
+      # Leave the screen alone until Apple Maps has logged its own start: it took
+      # 69 to 82 seconds in three runs that kept reading the screen (README.md).
+      # Keep the request in evalScript: that restarts the clock of the screen
+      # check below, which assertTrue does not.
+      - evalScript: ${output.appleLaunch = json(http.get(CONTROL + '/wait/apple_launch').body)}
+      - assertTrue: ${output.appleLaunch.served}
       - extendedWaitUntil:
           notVisible: 用 Apple 導航到下車點
           timeout: 60000

@@ -5,9 +5,11 @@ import contextlib
 import copy
 import dataclasses
 import http.server
+import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -52,6 +54,10 @@ BARESIP_PCAP_SHA256 = sha256(b"baresip-pcap-fixture")
 REPO_ROOT = Path(__file__).resolve().parents[4]
 SPIKE_DIR = Path(__file__).resolve().parent
 INPUTS_LOCK_PATH = REPO_ROOT / "operations/verification/voice-pbx-release-build/inputs.lock.json"
+VERIFY_PBX_PATH = REPO_ROOT / "tests/e2e/voice-audio/asterisk/isolated/verify_pbx.py"
+NO_RETURN_PATH = REPO_ROOT / "tests/e2e/voice-audio/sip-ua-preflight/no-return-evidence.mjs"
+# The package that every tool here pinned before the module list grew to 45. It must stay refused.
+OLD_41_MODULE_SHA256 = "77a9f65f480c41d05183e7b51cb77bfdb9313c67712ce746161cbbf42964baa7"
 DEFAULT_TIMERFD_ELF = ELF_MAGIC + b"\x02\x01\x01\x00" + b"res_timing_timerfd-synthetic" * 16
 DEFAULT_DAEMON_ELF = ELF_MAGIC + b"\x02\x01\x01\x00" + b"asterisk-daemon-synthetic" * 16
 
@@ -513,34 +519,44 @@ class PackageTests(unittest.TestCase):
             self.assertIn("PBX package archive", cli.stderr)
 
     def test_pinned_lock_matches_repo_inputs_lock(self):
-        repo_lock = json.loads(INPUTS_LOCK_PATH.read_text(encoding="utf-8"))
-        pinned_lock = PINNED_PBX_PACKAGE.lock
-        for key in (
-            "sysrootProfileSha256",
-            "hostPackages",
-            "hostLibrarySha256",
-            "asterisk",
-            "pjproject",
-            "libsrtp",
-            "hostLinkAliases",
-        ):
-            self.assertEqual(pinned_lock[key], repo_lock[key], key)
-        # The pinned package stays the #3866 build. The repo lock has since moved to
-        # the module catalog that adds func_callerid.so, res_ari_asterisk.so,
-        # bridge_holding.so and res_pjsip_caller_id.so, so only the source commit and
-        # that one file may differ until the spike itself moves to a rebuilt package.
-        # The historical values are literals: the repo lock no longer vouches for them.
-        constants = "infra/gcp/voice-pbx/lib/constants.ts"
-        self.assertEqual(pinned_lock["sourceCommit"], "6336b2b94982e5adbe4b02c24221d53a7b130d8c")
-        self.assertEqual(
-            pinned_lock["sourceFileSha256"][constants],
-            "c05cbc50ad1671f5fd80e65d33051b64c5b8f03e4c09b356c2539dd3fea2c74e",
-        )
-        self.assertEqual(
-            {path for path, digest in pinned_lock["sourceFileSha256"].items()
-             if repo_lock["sourceFileSha256"].get(path) != digest},
-            {constants},
-        )
+        self.assertEqual(PINNED_PBX_PACKAGE.lock, json.loads(INPUTS_LOCK_PATH.read_text(encoding="utf-8")))
+
+    def test_every_tool_pins_the_same_package(self):
+        # verify_pbx.py approves the package for the other isolated runs, with its own digests.
+        spec = importlib.util.spec_from_file_location("verify_pbx", VERIFY_PBX_PATH)
+        verify_pbx = importlib.util.module_from_spec(spec)
+        with mock.patch.object(sys, "path", list(sys.path)):
+            spec.loader.exec_module(verify_pbx)
+        self.assertEqual(verify_pbx.PIN, PINNED_PBX_PACKAGE)
+
+        pins = re.search(r"^const pins = \{(.*?)^\};", NO_RETURN_PATH.read_text(encoding="utf-8"), re.M | re.S)[1]
+        self.assertEqual(dict(re.findall(r'(\w+):\s*"([^"]*)"', pins)), {
+            "pbx_package_sha256": PINNED_PBX_PACKAGE.archive_sha256,
+            "pbx_package_manifest_sha256": PINNED_PBX_PACKAGE.manifest_sha256,
+            "timerfd_sha256": PINNED_PBX_PACKAGE.timing_sha256,
+        })
+
+        # run-hosted.sh reads the pin from verify_capture.py and must not keep a second one.
+        self.assertNotRegex((SPIKE_DIR / "run-hosted.sh").read_text(encoding="utf-8"), r"[0-9a-f]{64}|\d{8}")
+
+    def test_archive_check_passes_the_current_package_and_refuses_the_41_module_one(self):
+        # The archives are not in the repository. An empty file of the same size and a fixed digest
+        # stand in for each. Only the current identity gets as far as opening the archive.
+        current = (19_235_898, "778615daaa40e3e26dbf7d85e758fb3d6e4b86496fb0458bcd998213c67e54b6")
+        old = (18_636_049, OLD_41_MODULE_SHA256)
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            package = Path(directory) / "pbx.tar.gz"
+            for size, digest, error, message in (
+                (*current, tarfile.ReadError, "not a gzip file"),
+                (*old, EvidenceError, "PBX package archive size mismatch"),
+                (current[0], old[1], EvidenceError, "PBX package archive SHA-256 mismatch"),
+            ):
+                with self.subTest(size=size, digest=digest[:8]):
+                    with package.open("wb") as file:
+                        file.truncate(size)
+                    with mock.patch.object(verify_capture, "file_sha256", return_value=digest):
+                        with self.assertRaisesRegex(error, message):
+                            inspect_package(package)
 
     def test_valid_synthetic_package_passes_pinned_verification(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
@@ -850,12 +866,12 @@ class PackageTests(unittest.TestCase):
             lock_bad_host = copy.deepcopy(base_lock)
             lock_bad_host["hostPackages"]["gcc-13"] = "13.3.0-6ubuntu2~24.04.1"
 
-            # The #3866 archive cannot claim the current module catalog.
-            constants = "infra/gcp/voice-pbx/lib/constants.ts"
-            repo_lock = json.loads(INPUTS_LOCK_PATH.read_text(encoding="utf-8"))
-            lock_new_catalog = copy.deepcopy(base_lock)
-            lock_new_catalog["sourceFileSha256"][constants] = repo_lock["sourceFileSha256"][constants]
-            self.assertNotEqual(lock_new_catalog, base_lock)
+            # constants.ts holds the module catalog. This is its digest in the 41-module build.
+            lock_old_catalog = copy.deepcopy(base_lock)
+            lock_old_catalog["sourceFileSha256"]["infra/gcp/voice-pbx/lib/constants.ts"] = (
+                "c05cbc50ad1671f5fd80e65d33051b64c5b8f03e4c09b356c2539dd3fea2c74e"
+            )
+            self.assertNotEqual(lock_old_catalog, base_lock)
 
             cases = [
                 ("asterisk_version", {"asteriskVersion": "22.6.0"}, "Asterisk version"),
@@ -869,7 +885,7 @@ class PackageTests(unittest.TestCase):
                 ("lock_pjproject", {"lock": lock_bad_pj}, "lock pjproject"),
                 ("lock_libsrtp", {"lock": lock_bad_srtp}, "lock libsrtp"),
                 ("lock_host_packages", {"lock": lock_bad_host}, "inputs.lock.json"),
-                ("lock_new_catalog", {"lock": lock_new_catalog}, "inputs.lock.json"),
+                ("lock_old_catalog", {"lock": lock_old_catalog}, "inputs.lock.json"),
             ]
             for label, overrides, message in cases:
                 with self.subTest(case=label):
@@ -940,13 +956,14 @@ class PackageTests(unittest.TestCase):
                     self.assertIn("clean spike checkout", dirty.stderr)
 
                     old_3821_sha = "662c63b8675dad27c4eb462ab34a42bfe07247d30e83673aa9afc5d734472b22"
-                    old_pin = invoke(head, old_3821_sha, *mode)
-                    self.assertEqual(old_pin.returncode, 2)
-                    self.assertIn("pinned #3866", old_pin.stderr)
+                    for old_sha in (old_3821_sha, OLD_41_MODULE_SHA256):
+                        old_pin = invoke(head, old_sha, *mode)
+                        self.assertEqual(old_pin.returncode, 2)
+                        self.assertIn("VOICE_SPIKE_PBX_PACKAGE_SHA256 must match", old_pin.stderr)
 
                     bad_archive = invoke(head, PINNED_PBX_PACKAGE.archive_sha256, *mode)
                     self.assertEqual(bad_archive.returncode, 2)
-                    self.assertIn("pinned #3866 archive size and approved SHA-256", bad_archive.stderr)
+                    self.assertIn("pinned archive size and approved SHA-256", bad_archive.stderr)
                     self.assertFalse(run_dir.exists())
 
 
@@ -4071,10 +4088,6 @@ class HostedUaRunTests(ComparisonFixtures, unittest.TestCase):
         for source in (*SPIKE_DIR.glob("*.py"), *SPIKE_DIR.glob("*.sh"), SPIKE_DIR / "Dockerfile.isolated-tools"):
             if source.name != "test_spike.py":
                 shutil.copy2(source, cls.spike / source.name)
-        cls._replace(cls.spike / "run-hosted.sh", {
-            str(PINNED_PBX_PACKAGE.archive_bytes): str(pin.archive_bytes),
-            PINNED_PBX_PACKAGE.archive_sha256: pin.archive_sha256,
-        })
         cls._replace(cls.spike / "verify_capture.py", {
             f"{getattr(PINNED_PBX_PACKAGE, name):_}": str(getattr(pin, name))
             for name in ("archive_bytes", "manifest_bytes", "timing_bytes")

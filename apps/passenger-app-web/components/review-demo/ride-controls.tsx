@@ -1,10 +1,11 @@
 "use client";
-import { t } from "./translations";
+import { usePassengerLocale, usePassengerMessages } from "../../lib/i18n";
+import { localizePassengerText } from "../../lib/locale-presentation";
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useReviewDemo, useTrialMode } from "./review-context";
-import { t as rideText } from "../ride/translations";
+import { enUS as rideEn, t as rideZh } from "../ride/translations";
 import { passengerPaymentDisplay } from "../../../../packages/passenger-client/src/payment/state";
 
 // Re-read cadence for the same-order payment authority while it can still
@@ -21,25 +22,44 @@ type PaymentRead = { status?: string } | null;
 // RideDetailPage mounts the controls beside PassengerRidePage. Its completed
 // screen links to this order's receipt, even when the receipt isn't ready.
 // The rating UI is only a reason to re-read, never a source of payment facts.
+// Match either language so a locale switch is not a phase change.
+type RatingCopy =
+  | "SubmitRating"
+  | "RatingUnavailable"
+  | "RatingSubmitted"
+  | "ThanksForRating";
+const ratingCopy = (key: RatingCopy) => [rideZh[key], rideEn[key]];
+const isRatingCopy = (text: string | null | undefined, key: RatingCopy) =>
+  ratingCopy(key).some((copy) => copy === text);
+
 function ratingPhase(ride: Element, orderId: string) {
   const receipt = `/rides/${encodeURIComponent(orderId)}/receipt`;
   if (!ride.querySelector(`a[href="${receipt}"]`)) return;
   for (const button of ride.querySelectorAll("button")) {
     // Before a star is selected the submit button is disabled even for canRate.
-    if (button.textContent === rideText.SubmitRating) return "available";
-    if (button.textContent === rideText.RatingUnavailable) return "unavailable";
+    if (isRatingCopy(button.textContent, "SubmitRating")) return "available";
+    if (isRatingCopy(button.textContent, "RatingUnavailable"))
+      return "unavailable";
   }
   // RatingCard confirms a local POST. P5-09 can also arrive directly by SSE.
   if (
-    ride.querySelector('[aria-live="polite"]')?.firstElementChild
-      ?.textContent === rideText.RatingSubmitted ||
+    isRatingCopy(
+      ride.querySelector('[aria-live="polite"]')?.firstElementChild
+        ?.textContent,
+      "RatingSubmitted",
+    ) ||
     (ride.querySelector('a[href="/"]') &&
-      ride.textContent?.includes(rideText.ThanksForRating))
+      ratingCopy("ThanksForRating").some((copy) =>
+        ride.textContent?.includes(copy),
+      ))
   )
     return "submitted";
 }
 
 export function ReviewRideControls({ orderId }: { orderId: string }) {
+  const { review: t } = usePassengerMessages();
+  const { locale } = usePassengerLocale();
+
   // The trial shows its own test-driver controls without the rehearsal UUID.
   const trial = useTrialMode();
   const review = useReviewDemo() && !trial;
@@ -188,7 +208,9 @@ export function ReviewRideControls({ orderId }: { orderId: string }) {
       >
         {t.retryPayment}
       </button>
-      <p role="status">{checking ? t.checkingPayment : message}</p>
+      <p role="status">
+        {checking ? t.checkingPayment : localizePassengerText(message, locale)}
+      </p>
       <Link href={`/review/records/${encodeURIComponent(orderId)}`}>
         {t.downloadRecord}
       </Link>

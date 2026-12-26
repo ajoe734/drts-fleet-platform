@@ -361,7 +361,8 @@ probe_apple_navigation() { # sim, [start_timestamp]
     "$log_file" \
     "$hierarchy_file" \
     "${maps_container:--}" \
-    "$probe_file"
+    "$probe_file" \
+    "$CONTROL"
 
   curl --fail --silent --show-error -X POST \
     -H "Content-Type: application/json" \
@@ -370,8 +371,13 @@ probe_apple_navigation() { # sim, [start_timestamp]
     "$CONTROL/observe/apple_nav"
 }
 
+stop_apple_watch() {
+  stop_process "$WORK/apple-launch-watch.pid"
+  stop_process "$WORK/apple-nav-stream.pid"
+}
+
 run_scenario() { # name
-  local name="$1" sim result=failed apple_nav_start="" attempt=0
+  local name="$1" sim result=failed apple_nav_start=""
   sim="$(cat "$WORK/simulator")"
   echo "::group::$name"
   curl --fail --silent --show-error --output /dev/null "$CONTROL/scenario/$name"
@@ -380,10 +386,16 @@ run_scenario() { # name
     xcrun simctl terminate "$sim" com.apple.Maps >/dev/null 2>&1 || true
     apple_nav_start="$(date -u '+%Y-%m-%d %H:%M:%S+0000')"
     rm -f "$OUT/apple-nav-stream.log" "$OUT/apple-nav-log.txt"
+    # Also when this script fails or is interrupted while Maestro runs.
+    trap stop_apple_watch EXIT
     xcrun simctl spawn "$sim" log stream --level info --style compact \
       --predicate 'subsystem == "com.apple.Maps" OR eventMessage CONTAINS "maps.apple.com" OR eventMessage CONTAINS "daddr="' \
       > "$OUT/apple-nav-stream.log" 2>/dev/null &
     echo $! > "$WORK/apple-nav-stream.pid"
+    # Answers the flow's /wait/apple_launch, so the flow need not read the screen.
+    node "$SERVICE" watch-apple-launch "$OUT/apple-nav-stream.log" "$CONTROL" \
+      > "$OUT/apple-launch-watch.log" 2>&1 &
+    echo $! > "$WORK/apple-launch-watch.pid"
   fi
 
   if (cd "$OUT/screens" && "$WORK/maestro/bin/maestro" --device "$sim" test \
@@ -415,18 +427,12 @@ run_scenario() { # name
   fi
 
   if [[ "$name" == "navigation_apple_maps" ]]; then
-    for ((attempt = 0; attempt < 20; attempt += 1)); do
-      if grep -qE 'Maps\[[0-9]+:.*\].*\[com\.apple\.Maps:MapsLaunch\].*(_openURL:|taskForURL)' "$OUT/apple-nav-stream.log" 2>/dev/null; then
-        break
-      fi
-      sleep 1
-    done
     # Capture Info-level MapsLaunch logs BEFORE the slow `maestro hierarchy` dump
     # so volatile in-memory ring-buffer entries are not evicted.
     xcrun simctl spawn "$sim" log show --start "$apple_nav_start" --info --style compact \
       --predicate 'subsystem == "com.apple.Maps" OR eventMessage CONTAINS "maps.apple.com" OR eventMessage CONTAINS "com.apple.Maps" OR eventMessage CONTAINS "daddr="' \
       > "$OUT/apple-nav-log.txt" 2>/dev/null || true
-    stop_process "$WORK/apple-nav-stream.pid"
+    stop_apple_watch
     "$WORK/maestro/bin/maestro" --device "$sim" hierarchy \
       > "$OUT/hierarchies/navigation_apple_maps.json" 2>/dev/null || true
     probe_apple_navigation "$sim" "$apple_nav_start"
@@ -514,7 +520,7 @@ stop() {
     xcrun simctl delete "$sim" || true
     rm -f "$WORK/simulator"
   fi
-  stop_process "$WORK/apple-nav-stream.pid"
+  stop_apple_watch
   stop_process "$WORK/service.pid"
   rm -rf "$WORK/tls"
   remove_host_names
