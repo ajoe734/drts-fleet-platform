@@ -1258,7 +1258,7 @@ test("the readback hook sees the resource and never the approved scope", async (
 });
 
 // ---------------------------------------------------------------------------
-// 7. Real child processes and the unchanged entry point
+// 7. Real child processes and the entry point
 // ---------------------------------------------------------------------------
 
 test("real child processes are started, stopped and judged", async (t) => {
@@ -1339,7 +1339,7 @@ test("real child processes are started, stopped and judged", async (t) => {
   );
 });
 
-test("run.mjs still refuses a valid request, now at the provider stage", () => {
+test("a valid CLI request without isolated settings reaches API acquisition", () => {
   const input = (name, value) => {
     const path = join(scratch, name);
     writeFileSync(path, JSON.stringify(value));
@@ -1359,12 +1359,12 @@ test("run.mjs still refuses a valid request, now at the provider stage", () => {
       "--scope",
       input("scope.json", makeScope(freshNamespace())),
     ],
-    { encoding: "utf8", timeout: 15_000 },
+    { env: {}, encoding: "utf8", timeout: 15_000 },
   );
-  assert.equal(status, EXIT_CODES.blocked);
+  assert.equal(status, EXIT_CODES.failed);
   const report = JSON.parse(stdout);
-  assert.equal(report.status, "blocked");
-  assert.equal(report.firstFailure.reason, "missing_stage");
-  assert.equal(report.firstFailure.stageId, "provider");
+  assert.equal(report.status, "failed");
+  assert.equal(report.firstFailure.error.code, "api_db_env_failed");
+  assert.equal(report.firstFailure.stageId, "api_db");
   assert.deepEqual([report.liveAuthorized, report.livePasses], [false, 0]);
 });

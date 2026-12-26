@@ -6,7 +6,8 @@
 //     --control <control.json> --scope <approved-scope.json>
 
 import { randomUUID } from "node:crypto";
-import { readFileSync, realpathSync } from "node:fs";
+import { readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { driveCall } from "./compose/drive-call.mjs";
@@ -67,6 +68,22 @@ export async function main(
   argv,
   { stageFactories, driveCall, timeouts } = wiring,
 ) {
+  // Only the protected controller checkout runs this command. The scoped
+  // credentials and the untrusted candidate never reach a stage factory.
+  if (argv.length === 1 && argv[0] === "--d2-preflight") {
+    const { preflightD2Dispatch } = await import("./ci/d2-approval.mjs");
+    const result = await preflightD2Dispatch(process.env);
+    if (!result.ok) {
+      console.error(`D2 preflight refused: ${result.reason}`);
+      return EXIT_CODES.blocked;
+    }
+    writeFileSync(
+      join(process.env.RUNNER_TEMP, "d2-preflight.json"),
+      result.json,
+      { mode: 0o600, flag: "wx" },
+    );
+    return EXIT_CODES.passed;
+  }
   const cancellation = createLifecycleCancellation();
   const stop = (signal) => cancellation.cancel(signal);
   // `on`, not `once`: a repeated signal must not kill the process mid-cleanup.

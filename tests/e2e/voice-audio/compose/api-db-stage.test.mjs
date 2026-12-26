@@ -1305,7 +1305,7 @@ test("errors from withDatabase, startApi, observeResources, and env never leak D
 });
 
 // ---------------------------------------------------------------------------
-// 8. Cancellation, and the formal run.mjs request (missing_stage at provider)
+// 8. Cancellation, and the formal run.mjs request
 // ---------------------------------------------------------------------------
 
 test("pre-cancelled acquireResource rejects without starting DB or API", async () => {
@@ -1689,7 +1689,7 @@ test("withDatabase passing an invalid dbRun without schema rejects with api_db_i
   assertNoSecrets(formatReport(result));
 });
 
-test("formal run.mjs entry point still refuses valid requests, now at the provider stage", () => {
+test("a valid CLI request without isolated settings reaches API acquisition", () => {
   const ns = freshNamespace("run-mjs-wiring");
   const controlPath = join(scratch, "control.json");
   const scopePath = join(scratch, "scope.json");
@@ -1716,15 +1716,15 @@ test("formal run.mjs entry point still refuses valid requests, now at the provid
       "--scope",
       scopePath,
     ],
-    { encoding: "utf8", timeout: 15_000 },
+    { env: {}, encoding: "utf8", timeout: 15_000 },
   );
 
-  assert.equal(proc.status, EXIT_CODES.blocked);
+  assert.equal(proc.status, EXIT_CODES.failed);
   const report = JSON.parse(proc.stdout);
-  assert.equal(report.status, "blocked");
-  assert.equal(report.firstFailure.phase, "request");
-  assert.equal(report.firstFailure.reason, "missing_stage");
-  assert.equal(report.firstFailure.stageId, "provider");
+  assert.equal(report.status, "failed");
+  assert.equal(report.firstFailure.phase, "acquire");
+  assert.equal(report.firstFailure.error.code, "api_db_env_failed");
+  assert.equal(report.firstFailure.stageId, "api_db");
   assert.equal(report.liveAuthorized, false);
   assert.equal(report.livePasses, 0);
 });

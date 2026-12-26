@@ -1167,9 +1167,9 @@ async function runFormal(outside, scope) {
 }
 
 test("a provider without any observations fails the final comparison", async () => {
-  const { observed } = await runStages(world());
-  const { dataSha256, corpusSha256, configSha256 } = observed.worker;
   const outside = world();
+  const { observed } = await runStages(outside);
+  const { dataSha256, corpusSha256, configSha256 } = observed.worker;
   const { result, reached } = await runFormal(
     outside,
     makeScope({ dataSha256, corpusSha256, configSha256 }),
