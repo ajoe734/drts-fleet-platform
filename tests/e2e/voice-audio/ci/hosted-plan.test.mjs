@@ -380,6 +380,7 @@ test("a matching synthetic run returns only the original estimate and plan metad
     provider: "openai_realtime",
     model: "gpt-realtime",
     protocol: "ga",
+    costCeilingUsdMicros: 2_000_000,
   });
   for (const pair of [fixture(), fixture(openai)]) {
     const { request, control } = pair;

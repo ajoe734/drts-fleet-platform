@@ -261,7 +261,8 @@ function isConfirmedCommit(obs, preparedOperations) {
  *   `GET /callcenter/voice/sessions/:id` polling (>=2 polls spanning >=2s) is
  *   observed after `session_opened`.
  * - For VA-R05, records each of `operation_accepted`, `caller_interrupted`,
- *   `output_fenced` (real `FLUSH_MEDIA`) and `terminal_receipt_observed` once,
+ *   `output_fenced` (real `FLUSH_MEDIA`, except the one that only starts a
+ *   confirmation readback) and `terminal_receipt_observed` once,
  *   when it happens and with the ids it really carried. The receipt is the
  *   first answer that states the accepted operation's final result, whatever
  *   that answer's outcome and even when it is too early to count:
@@ -332,6 +333,12 @@ export function createLiveObservationBridge({
     return validated;
   }
 
+  /** True only when the row names a session other than the one on the line. */
+  function isOfOtherSession(state, { session_sha256: session }) {
+    const own = mediaSessionByConnection.get(state.sessionConnectionHash);
+    return Boolean(own && session && session !== own);
+  }
+
   /** Event ids of a media connection: itself, and the session it serves. */
   function mediaBinding(connectionId) {
     if (!connectionId) return {};
@@ -341,6 +348,17 @@ export function createLiveObservationBridge({
       correlation_sha256: connection,
       ...(session ? { session_sha256: session } : {}),
     };
+  }
+
+  /** For the evaluator only. Nothing that comes later takes it back. */
+  function recordOutputNotFenced(state) {
+    if (state.outputNotFenced) return;
+    state.outputNotFenced = true;
+    evaluationEvents.push({
+      case_id: state.caseId,
+      event_type: "output_not_fenced",
+      elapsed_ms: elapsedMs(),
+    });
   }
 
   function recordOperationEvent(eventType, obs, operationRefHash) {
@@ -376,7 +394,23 @@ export function createLiveObservationBridge({
         // The answer that left the operation open, once one was seen.
         acceptedOperation: null,
         callerInterruptedObserved: false,
+        // The caller has said all of what they interrupted with.
+        interruptionOver: false,
         outputFencedEmitted: false,
+        // Digests of what was played before the output was dropped.
+        oldOutput: new Set(),
+        // How often this call's queued output was dropped.
+        flushes: 0,
+        // The provider's responses seen so far on the conversation.
+        knownResponses: new Set(),
+        // The provider began to answer what the caller interrupted with.
+        interruptionAnswered: false,
+        outputNotFenced: false,
+        // A confirmation readback was asked for and has not flushed yet.
+        readbackFlushExpected: false,
+        // "given" once the API gave out its text, and "playing" from the flush
+        // that makes room for it until it ends or is dropped.
+        readback: null,
         terminalReceiptEmitted: false,
         snapshotLoadedEmitted: false,
         proposalRevalidatedEmitted: false,
@@ -394,6 +428,10 @@ export function createLiveObservationBridge({
         // opened beside one.
         conversationConnection: null,
         sideConnections: new Set(),
+        // Every one of them, and whether it is open.
+        providerConnections: new Map(),
+        // The call ended before the worker had connected again.
+        endedWhileLost: false,
         preparedOperations: new Set(),
         committedProposals: new Set(),
         disconnectPreconditionMet: false,
@@ -501,6 +539,14 @@ export function createLiveObservationBridge({
         }
         return;
       }
+      // The worker reports that it has played the readback, or the provider asks
+      // for the next thing.
+      if (
+        ["confirmation_readback", "tool_execution"].includes(reqMeta.kind) &&
+        !isOfOtherSession(state, reqMeta)
+      ) {
+        state.readback = null;
+      }
       if (reqMeta.kind === "tool_execution") {
         if (state.sessionOpened && !state.setupAckEmitted) {
           state.setupAckEmitted = true;
@@ -512,6 +558,12 @@ export function createLiveObservationBridge({
               : {}),
             generation: reqMeta.generation ?? 1,
           });
+        }
+        if (
+          reqMeta.tool_name === "present_confirmation" &&
+          !isOfOtherSession(state, reqMeta)
+        ) {
+          state.readbackFlushExpected = true;
         }
         const corr = reqMeta.call_id_sha256 ?? reqMeta.session_sha256;
         recordEvent({
@@ -553,6 +605,22 @@ export function createLiveObservationBridge({
             ? { generation: taggedObs.generation }
             : {}),
         });
+        if (
+          taggedObs.tool_name === "present_confirmation" &&
+          !(is2xx && taggedObs.outcome === "ok") &&
+          !isOfOtherSession(state, taggedObs)
+        ) {
+          // Nothing is read aloud, so no flush comes for it.
+          state.readbackFlushExpected = false;
+        }
+        if (
+          taggedObs.tool_name === "present_confirmation" &&
+          is2xx &&
+          taggedObs.outcome === "ok" &&
+          !isOfOtherSession(state, taggedObs)
+        ) {
+          state.readback = "given";
+        }
 
         // VoiceBookingController.executeToolCall returns HTTP 201 for every
         // VoiceToolExecutionResult, including outcome:"rejected", so
@@ -874,6 +942,9 @@ export function createLiveObservationBridge({
       const state = ensureCase(targetCaseId);
       const connected = event.event_type === "provider_connected";
       const disconnected = event.event_type === "provider_disconnected";
+      if (hasConnection && (connected || disconnected)) {
+        state.providerConnections.set(event.connection_sha256, connected);
+      }
       if (
         connected &&
         hasConnection &&
@@ -912,6 +983,30 @@ export function createLiveObservationBridge({
 
       if (side) return;
 
+      // Only a response that nobody saw before the caller had finished and the
+      // old output was dropped can be the answer to the interruption. One that
+      // begins while the caller still speaks is not, whatever it does. Nor is
+      // the same response announced again, nor one without a name. Gemini names
+      // none, so there nothing counts as a new answer. A name is hashed
+      // together with its connection: after a reconnect, an old response could
+      // no longer be told from a new one, so nothing counts then either.
+      const response = event.provider_turn_sha256;
+      if (
+        isHexDigest(response) &&
+        event.connection_sha256 === state.conversationConnection
+      ) {
+        if (
+          state.interruptionOver &&
+          state.outputFencedEmitted &&
+          state.providerConnectCount === 1 &&
+          event.event_type === "response_created" &&
+          !state.knownResponses.has(response)
+        ) {
+          state.interruptionAnswered = true;
+        }
+        state.knownResponses.add(response);
+      }
+
       // `session_reconnected` has no wire-level equivalent of its own --
       // native-provider-observation.ts only ever hands out a NEW
       // connection_sha256 together with provider_connected on reconnect.
@@ -940,6 +1035,24 @@ export function createLiveObservationBridge({
     },
 
     /**
+     * How many provider connections a case has opened, for whatever, whether
+     * one of them is still open, and whether its conversation lost the one it
+     * had. The worker reconnects then, unless the call was handed over or is at
+     * its end.
+     */
+    providerConnections(caseId) {
+      const state = ensureCase(caseId);
+      const opened = state.providerConnections.size;
+      const open = [...state.providerConnections.values()].includes(true);
+      const lost =
+        opened > 0 &&
+        !state.conversationConnection &&
+        !state.handoffObservedEmitted &&
+        !state.hungUp;
+      return { opened, open, lost, endedWhileLost: state.endedWhileLost };
+    },
+
+    /**
      * Names the provider connection VA-R06 has to lose, at most once: the one
      * its conversation runs on, when a job is committed with a receipt and
      * then another job's proposal is refused as expired. Returns null
@@ -965,15 +1078,18 @@ export function createLiveObservationBridge({
       return state.conversationConnection;
     },
 
-    onAriOutboundAudio({ caseId, connectionId, rms }) {
+    onAriOutboundAudio({
+      caseId,
+      connectionId,
+      rms,
+      audible_parts: parts,
+      audible_sha256: digests = [],
+    }) {
       const targetCaseId = caseId ?? activeCaseId;
-      if (
-        !targetCaseId ||
-        typeof rms !== "number" ||
-        rms < AUDIBLE_RMS_THRESHOLD
-      ) {
-        return;
-      }
+      const audible = typeof rms === "number" && rms >= AUDIBLE_RMS_THRESHOLD;
+      // A sound may be heard across two chunks that are both quiet as a whole.
+      const heard = audible || parts?.includes(true) || digests.length > 0;
+      if (!targetCaseId || !heard) return;
       const state = ensureCase(targetCaseId);
       if (
         connectionId &&
@@ -982,6 +1098,20 @@ export function createLiveObservationBridge({
       ) {
         return;
       }
+      // The old output was dropped. Either nothing new can have been said yet,
+      // or this very sound was played before, whoever announces it now.
+      if (
+        state.outputFencedEmitted &&
+        (!state.interruptionAnswered ||
+          digests.some((digest) => state.oldOutput.has(digest)))
+      ) {
+        recordOutputNotFenced(state);
+      }
+      // A readback may be repeated word for word, so it is not kept here.
+      if (!state.outputFencedEmitted && state.readback !== "playing") {
+        digests.forEach((digest) => state.oldOutput.add(digest));
+      }
+      if (!audible) return;
       if (state.sessionOpened && !state.setupAckEmitted) {
         state.setupAckEmitted = true;
         const corr =
@@ -1013,6 +1143,7 @@ export function createLiveObservationBridge({
       }
     },
 
+    /** Call as the first audible frame of the interruption goes out. */
     onCallerBargeInSent({ caseId, connectionId }) {
       const targetCaseId = caseId ?? activeCaseId;
       if (!targetCaseId) return;
@@ -1024,6 +1155,11 @@ export function createLiveObservationBridge({
         event_type: "caller_interrupted",
         ...mediaBinding(connectionId),
       });
+    },
+
+    /** Call as the last audible frame of the interruption goes out. */
+    onCallerBargeInOver({ caseId }) {
+      ensureCase(caseId).interruptionOver = true;
     },
 
     onAriObservation(ariObs) {
@@ -1045,7 +1181,10 @@ export function createLiveObservationBridge({
       const targetCaseId = activeCaseId;
       if (!targetCaseId) return;
       const state = ensureCase(targetCaseId);
-      if (ariObs.kind === "carrier_stasis_end") state.hungUp = true;
+      if (ariObs.kind === "carrier_stasis_end") {
+        state.endedWhileLost ||= this.providerConnections(state.caseId).lost;
+        state.hungUp = true;
+      }
       if (
         ariObs.connection_id &&
         state.sessionConnectionHash &&
@@ -1053,10 +1192,21 @@ export function createLiveObservationBridge({
       ) {
         return;
       }
+      if (ariObs.kind !== "external_media_flush") return;
+      state.flushes += 1;
+      state.readback = state.readback === "given" ? "playing" : null;
+      // The worker also flushes before it reads a confirmation aloud. That
+      // flush makes room for new output and says nothing about the old one.
+      if (state.readbackFlushExpected) {
+        state.readbackFlushExpected = false;
+        return;
+      }
+      // Nor does one that found nothing left to drop: what the caller had
+      // interrupted was over by itself.
       if (
-        ariObs.kind === "external_media_flush" &&
         state.callerInterruptedObserved &&
-        !state.outputFencedEmitted
+        !state.outputFencedEmitted &&
+        ariObs.dropped_output !== false
       ) {
         state.outputFencedEmitted = true;
         recordEvent({
@@ -1065,6 +1215,27 @@ export function createLiveObservationBridge({
           ...mediaBinding(ariObs.connection_id),
         });
       }
+    },
+
+    /** The caller finished speaking, and no flush had dropped the output. */
+    onOutputNotFenced({ caseId }) {
+      recordOutputNotFenced(ensureCase(caseId));
+    },
+
+    /**
+     * What the database held for the operation at this moment, read by
+     * r05-pending-fixture.mjs beside the API. Its place among the other events
+     * is the evidence, so it goes to the evaluator only and never into the
+     * public timeline.
+     */
+    onPersistedOperation({ caseId, ...row }) {
+      ensureCase(caseId);
+      evaluationEvents.push({
+        ...row,
+        case_id: caseId,
+        event_type: "persisted_operation_read",
+        elapsed_ms: elapsedMs(),
+      });
     },
 
     onMediaSummary({ caseId, audioSummary, utteranceProvenance }) {
@@ -1097,6 +1268,32 @@ export function createLiveObservationBridge({
 
     hasOperationAccepted(caseId) {
       return Boolean(caseState.get(caseId)?.acceptedOperation);
+    },
+
+    hasOutputFenced(caseId) {
+      return caseState.get(caseId)?.outputFencedEmitted === true;
+    },
+
+    /** Output came back after the fence, or was never dropped. */
+    hasOutputNotFenced(caseId) {
+      return caseState.get(caseId)?.outputNotFenced === true;
+    },
+
+    /** What is played now is the API's own text, not the provider's voice. */
+    isReadbackPlaying(caseId) {
+      return caseState.get(caseId)?.readback === "playing";
+    },
+
+    /**
+     * Changes whenever what is played next does not continue what was played
+     * before: the output was dropped, or a readback begins or is over.
+     */
+    outputStretch(caseId) {
+      return `${caseState.get(caseId)?.flushes}:${this.isReadbackPlaying(caseId)}`;
+    },
+
+    hasTerminalReceipt(caseId) {
+      return caseState.get(caseId)?.terminalReceiptEmitted === true;
     },
 
     hasSessionOpened(caseId) {
