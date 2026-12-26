@@ -12,7 +12,11 @@ import { fileURLToPath } from "node:url";
 import { readCapture } from "../asterisk/isolated/capture.mjs";
 import { startIdentityServer } from "../asterisk/isolated/google-identity.mjs";
 import { ENTITY_ID } from "../asterisk/isolated/staging.mjs";
-import { digestBytes } from "../evidence/format.mjs";
+import { digestBytes, manifestSha256 } from "../evidence/format.mjs";
+import {
+  createReadonlyTools,
+  readonlyReceipt,
+} from "./readonly-observation.mjs";
 import { readCall, readUdpDatagrams } from "../rtp/pbx-capture.mjs";
 import {
   decodeRtpPacket,
@@ -122,7 +126,9 @@ async function boundSession(run, fixture, readSlot, channel) {
   const slot = await readSlot(run, fixture, channel);
   requireCheck(
     slot?.voice_session_id &&
-      !slot.handoff_queued &&
+      slot.call_id &&
+      slot.handoff_queued === false &&
+      !slot.active_confirmation_id &&
       !slot.confirmation_id &&
       !slot.order_id,
     "unbound_read_only_session",
@@ -627,9 +633,7 @@ export async function openCall({
       key: current.workerEnv.VOICE_MEDIA_INTERNAL_KEY,
       cutReturn,
       profile,
-      tools: modules.createNativeToolEvidenceConnection("openai", () =>
-        Math.floor(system.now()),
-      ),
+      tools: createReadonlyTools(modules, () => Math.floor(system.now())),
       formatTime: modules.formatTaipeiCurrentTimeContext,
     });
     capture = startCapture(system, pcap);
@@ -706,6 +710,8 @@ export async function openCall({
       profile: () => sessionProfile(state),
       async diagnose(signal) {
         check();
+        const before = await modules.effects(run);
+        checkEffects(before, 0);
         signal.throwIfAborted();
         peer.activate();
         await waitFor(
@@ -748,20 +754,6 @@ export async function openCall({
             !readCall(bytes).afterBye,
           "media_mismatch",
         );
-        const { events, failures } = state.tools;
-        requireCheck(
-          !state.failed &&
-            !failures.length &&
-            events.length === 2 &&
-            events[0].kind === "tool_call" &&
-            events[0].toolName === "search_service_knowledge" &&
-            state.peer.stats().toolResults.length === 1 &&
-            state.peer.stats().toolResults[0] === "ok" &&
-            events[1].kind === "tool_output" &&
-            events[0].toolCallIdHash === events[1].toolCallIdHash &&
-            events[0].sessionIdHash === events[1].sessionIdHash,
-          "tool_mismatch",
-        );
         await waitFor(
           async () => {
             const ended = await boundSession(
@@ -772,6 +764,7 @@ export async function openCall({
             );
             return (
               ended.voice_session_id === receipt.voice_session_id &&
+              ended.call_id === receipt.call_id &&
               (await carrierEnded(
                 run,
                 api.fixture,
@@ -784,6 +777,13 @@ export async function openCall({
           "hangup_incomplete",
           signal,
         );
+        const observation = readonlyReceipt({
+          state,
+          api: await current.observer.readonly(),
+          session: receipt.voice_session_id,
+          channel: links.caller,
+          candidateSha,
+        });
         const effects = await modules.effects(run);
         checkEffects(effects, 0);
         const track = (name) => {
@@ -809,7 +809,9 @@ export async function openCall({
               media: hash(links.media),
               session: hash(receipt.voice_session_id),
               cutReturn,
-              events,
+              events: state.tools.events,
+              observation,
+              before,
               effects,
               provider: state.peer.stats(),
               outputBytes: state.outputBytes,
@@ -1216,9 +1218,22 @@ export async function observeBookingApi({ baseUrl, candidateSha, port }) {
   const { createApiObserverCore, classifyVoiceApiEndpoint } =
     await import("../../../../tools/voice-d2-live-provider/api-observer-proxy.mjs");
   const exchanges = [];
+  const admissions = [];
+  const requests = [];
+  const executions = [];
   const core = createApiObserverCore({
     upstreamBaseUrl: baseUrl,
     expectedCandidateSha: candidateSha,
+    onRequest(request) {
+      // Count even attempts that never obtain a usable upstream response.
+      if (request.kind === "tool_execution")
+        requests.push(Math.floor(performance.now()));
+    },
+    onObservation(row) {
+      if (row.kind === "pbx_admission") admissions.push(row);
+      if (row.kind === "tool_execution")
+        executions.push({ ...row, atMs: Math.floor(performance.now()) });
+    },
   });
   const server = createHttpServer(async (req, res) => {
     try {
@@ -1239,9 +1254,15 @@ export async function observeBookingApi({ baseUrl, candidateSha, port }) {
         reply.statusCode < 300
       ) {
         const request = JSON.parse(body);
-        const data = JSON.parse(reply.body).data;
+        const { data, meta } = JSON.parse(reply.body);
         exchanges.push({
           ...endpoint,
+          statusCode: reply.statusCode,
+          requestIdHash: meta?.request_id && digestBytes(meta.request_id),
+          argumentsHash:
+            request.toolCall?.name === "search_service_knowledge"
+              ? manifestSha256(request.toolCall.args)
+              : undefined,
           name: request.toolCall?.name,
           decision: request.toolCall?.args?.decision,
           context: request.trustedContext,
@@ -1257,7 +1278,20 @@ export async function observeBookingApi({ baseUrl, candidateSha, port }) {
   server.listen(port, "127.0.0.1");
   await once(server, "listening");
   return {
+    port: server.address().port,
     exchanges,
+    // The first dialog owns this observer from admission through teardown.
+    // Check the entire window before opening B01, without filtering by ID.
+    async readonly() {
+      await core.waitForIdle();
+      return {
+        admissions,
+        requests,
+        executions,
+        exchanges,
+        sha: core.getShaStatus(),
+      };
+    },
     async close() {
       const done = once(server, "close");
       server.close();
