@@ -22336,7 +22336,8 @@ export class OwnedMobilityService
       order.approvalState === "approved" &&
       !complianceGates.some((gate) =>
         gate.impacts.some(
-          (impact) => impact.stage === "dispatch" && impact.effect === "blocked",
+          (impact) =>
+            impact.stage === "dispatch" && impact.effect === "blocked",
         ),
       );
     if (
