@@ -1425,6 +1425,9 @@ class AnswerEchoScan {
       if (variance < FRAME * MIN_VARIANCE) return undefined;
     } else if (
       this.#compared < this.#turnPackets.length &&
+      // Nobody asks again if the lead to an answer is unsure. Saying so would
+      // only forget what was heard, before the windows across the pause fill.
+      quietPacketsLeft !== Infinity &&
       (quietPacketsLeft <= 0 || (this.#voiced & (2 ** PAUSE_PACKETS - 1)) === 0)
     ) {
       // The turn may end here. At the last of its quiet packets it does.
@@ -2315,7 +2318,9 @@ export class ConfirmationEchoReference {
   }
 
   /** Streaming business confirmation only. Consent and in-playback VAD
-   * still require the independent, single-packet assessment below. */
+   * still require the independent, single-packet assessment below. In the lead
+   * to an answer, where only a definite echo counts, `quietPacketsLeft` is
+   * Infinity. */
   checkAnswerPacket(
     input: Int16Array,
     voiced: boolean,

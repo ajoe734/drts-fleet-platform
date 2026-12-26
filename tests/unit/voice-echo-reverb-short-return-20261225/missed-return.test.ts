@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { pcm16ToMuLaw } from "../../../apps/voice-media-worker/src/media/audio-codec";
+import {
+  muLawToPcm16,
+  pcm16ToMuLaw,
+} from "../../../apps/voice-media-worker/src/media/audio-codec";
 import { ConfirmationEchoReference } from "../../../apps/voice-media-worker/src/media/confirmation-echo-reference";
 import {
   callerFrames,
@@ -189,5 +192,61 @@ describe("the same return with the check in place", () => {
     expect(call.wires.slice(1).filter((wire) => !wire.closed)).toEqual([]);
     expect(decisions(line.calls)).not.toContain("confirm");
     expect(line.evidence()).toBe(0);
+  });
+});
+
+// Too quiet to be an answer, it is only the lead to whatever is loud next. The
+// route takes nothing but a definite echo there as a reason not to trust the
+// yes that follows, and never asks again because it is unsure.
+describe("a quiet return before a sound that is judged a yes", () => {
+  const AUDIBLE = 64;
+  const quietReturn = (first: number) => {
+    const part = readback.subarray(first * 160, (first + 30) * 160);
+    const loudest = Math.max(
+      ...Array.from({ length: 30 }, (_, i) =>
+        rms(part.subarray(i * 160, (i + 1) * 160)),
+      ),
+    );
+    const back = packets(
+      pcm16ToMuLaw(part.map((x) => Math.round((330 * x) / loudest))),
+    );
+    while (rms(muLawToPcm16(back.at(-1)!)) < AUDIBLE) back.pop();
+    return back;
+  };
+
+  // Each has pauses of 60 ms and more. Comparing the turn at the first of them
+  // left it unsure, and what had been heard until then was forgotten.
+  it.each([104, 146])(
+    "does not confirm: from packet %i of the readback",
+    async (first) => {
+      const line = await dial();
+      await line.quiet(800);
+      const check = vi.spyOn(
+        ConfirmationEchoReference.prototype,
+        "checkAnswerPacket",
+      );
+      await line.inbound(quietReturn(first));
+      const lead = check.mock.calls.map(([, , , left]) => left);
+      const verdicts = check.mock.results.map(({ value }) => value);
+      await line.inbound(callerFrames(Array(8).fill(2_000)));
+      await line.quiet(400);
+      await line.judge("好");
+
+      expect(decisions(line.calls)).toEqual(["unclear"]);
+      expect(line.evidence()).toBe(0);
+      expect(new Set(lead)).toEqual(new Set([Infinity]));
+      expect(verdicts).toContain(true);
+    },
+  );
+
+  it("leaves the same yes to confirm without it", async () => {
+    const line = await dial();
+    await line.quiet(800);
+    await line.inbound(callerFrames(Array(8).fill(2_000)));
+    await line.quiet(400);
+    await line.judge("好");
+
+    expect(decisions(line.calls)).toEqual(["confirm"]);
+    expect(line.evidence()).toBe(1);
   });
 });
