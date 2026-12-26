@@ -1,7 +1,9 @@
 import type { NativeVoiceTransportFactory } from "./duplex-transport";
 import {
   createNativeProviderProjection,
+  type AcknowledgedProviderSession,
   type NativeProviderObservation,
+  type NativeProviderSessionObservation,
 } from "./native-provider-observation";
 import {
   FramedNetworkTransport,
@@ -34,8 +36,16 @@ export interface HostedNativeVoiceAccess {
  * constructor contract now lives in `./native-network-transport`. */
 export type HostedSocketConstructor = NetworkTransportSocketConstructor;
 
+/** Where the platform says that this Worker runs. Undefined if unknown. */
+export type WorkerPlatformRegion = () => Promise<string | undefined>;
+
 type Observer = (event: NativeProviderObservation) => void;
-const observers = new Map<symbol, Observer>();
+type SessionObserver = (session: NativeProviderSessionObservation) => void;
+interface Subscription {
+  readonly event: Observer;
+  readonly session: SessionObserver | undefined;
+}
+const observers = new Map<symbol, Subscription>();
 
 /** Open connections a current subscriber observes, by the digest in its
  * events. */
@@ -45,12 +55,15 @@ const observedConnections = new Map<
 >();
 
 /** Subscribe before starting the hosted run. Only new connections in this
- * process are observed. Unsubscribe also detaches from existing connections. */
+ * process are observed. Unsubscribe also detaches from existing connections.
+ * `sessionObserver` receives what each connection has loaded, separately, so
+ * the events of a subscriber without one stay as they are. */
 export function subscribeNativeProviderObservation(
   observer: Observer,
+  sessionObserver?: SessionObserver,
 ): () => void {
   const key = Symbol();
-  observers.set(key, observer);
+  observers.set(key, { event: observer, session: sessionObserver });
   return () => {
     observers.delete(key);
     for (const [connection, { subscriptions }] of observedConnections)
@@ -71,32 +84,85 @@ export function closeObservedNativeProviderConnection(
   return connection !== undefined;
 }
 
+/** Adds what only the dialed endpoint and the platform can tell. */
+function createSessionReporter(
+  target: HostedNativeVoiceTarget,
+  endpoint: string,
+  platformRegion: WorkerPlatformRegion | undefined,
+  report: (session: NativeProviderSessionObservation) => void,
+) {
+  const endpoint_host = new URL(endpoint).host;
+  if (target.provider === "gemini_vertex")
+    return (session: AcknowledgedProviderSession) =>
+      report({
+        ...session,
+        endpoint_host,
+        protocol: target.apiVersion,
+        region: target.location,
+        region_source: "provider_endpoint",
+      });
+  // Asked for while the socket opens. The record waits for the answer, so a
+  // slow platform cannot make a known region look unknown.
+  const region = Promise.resolve()
+    .then(() => platformRegion?.())
+    .catch(() => undefined);
+  return (session: AcknowledgedProviderSession) =>
+    void region.then((value) =>
+      report({
+        ...session,
+        endpoint_host,
+        ...(value ? { region: value, region_source: "worker_platform" } : {}),
+      }),
+    );
+}
+
 function observeConnection(
-  provider: HostedNativeVoiceTarget["provider"],
+  target: HostedNativeVoiceTarget,
+  endpoint: string,
   close: () => void,
+  platformRegion: WorkerPlatformRegion | undefined,
 ) {
   if (!observers.size) return undefined;
   // Keep subscription keys only, so stopping releases the listener even
   // while an old socket is open. Later subscribers cannot inherit its calls.
   const subscriptions = [...observers.keys()];
-  const project = createNativeProviderProjection(provider, (event) => {
-    if (event.event_type === "provider_connected")
-      observedConnections.set(event.connection_sha256, {
-        subscriptions,
-        close,
-      });
-    else if (event.event_type === "provider_disconnected")
-      observedConnections.delete(event.connection_sha256);
+  const deliver = <T>(
+    value: T,
+    kind: (subscription: Subscription) => ((value: T) => void) | undefined,
+  ) => {
     for (const key of subscriptions) {
-      const observer = observers.get(key);
-      if (!observer) continue;
+      const subscription = observers.get(key);
+      if (!subscription) continue;
       try {
-        void Promise.resolve(observer(event)).catch(() => undefined);
+        void Promise.resolve(kind(subscription)?.(value)).catch(
+          () => undefined,
+        );
       } catch {
         // An observer cannot fail a call or prevent delivery to its peers.
       }
     }
-  });
+  };
+  const project = createNativeProviderProjection(
+    target.provider,
+    (event) => {
+      if (event.event_type === "provider_connected")
+        observedConnections.set(event.connection_sha256, {
+          subscriptions,
+          close,
+        });
+      else if (event.event_type === "provider_disconnected")
+        observedConnections.delete(event.connection_sha256);
+      deliver(event, (subscription) => subscription.event);
+    },
+    subscriptions.some((key) => observers.get(key)?.session)
+      ? createSessionReporter(target, endpoint, platformRegion, (session) =>
+          deliver(
+            Object.freeze(session),
+            (subscription) => subscription.session,
+          ),
+        )
+      : undefined,
+  );
   return (...args: Parameters<typeof project>) => {
     if (subscriptions.some((key) => observers.has(key))) project(...args);
   };
@@ -153,11 +219,13 @@ function validVertexSetup(data: string | Uint8Array, model: string): boolean {
 }
 
 /** The executor supplies access from the signed run. Creating a factory is
- * inert. Socket construction is gated separately on every connect. */
+ * inert. Socket construction is gated separately on every connect.
+ * `platformRegion` is read only for a connection whose session is observed. */
 export function createHostedNativeVoiceTransportFactory(
   target: HostedNativeVoiceTarget,
   access: HostedNativeVoiceAccess,
   Socket?: HostedSocketConstructor,
+  platformRegion?: WorkerPlatformRegion,
 ): NativeVoiceTransportFactory {
   const pinned = Object.freeze({ ...target });
   const endpoint = hostedNativeVoiceEndpoint(pinned);
@@ -195,7 +263,12 @@ export function createHostedNativeVoiceTransportFactory(
         expiresAt,
         signal,
         vertexModel ? (data) => validVertexSetup(data, vertexModel) : undefined,
-        observeConnection(pinned.provider, () => transport.close()),
+        observeConnection(
+          pinned,
+          endpoint,
+          () => transport.close(),
+          platformRegion,
+        ),
       );
       return transport;
     } catch {
