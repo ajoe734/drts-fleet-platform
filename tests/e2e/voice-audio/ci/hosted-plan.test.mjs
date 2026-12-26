@@ -495,6 +495,161 @@ test("the manual D2 preflight is separate from the PR and push offline list", ()
   ]);
 });
 
+test("only a manual D2 job can read approvals, with one protected environment and no cancellation", () => {
+  assert.deepEqual(d2Job.match(/^ +(?:- )?if:.+$/gmu), [
+    "    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'D2_sip_audio_live_provider'",
+  ]);
+  assert.match(
+    d2Job,
+    /^ {4}environment: voice-audio-d2\n {4}concurrency:\n {6}group: voice-audio-d2\n {6}cancel-in-progress: false$/mu,
+  );
+  assert.match(
+    d2Job,
+    /^ {4}permissions:\n {6}contents: read\n {6}actions: read\n {4}\S/mu,
+  );
+  assert.deepEqual(
+    [...d2Job.matchAll(/^ {6}- (?:uses: (\S+)|name: .+)$/gmu)].map(
+      ([, action]) => action ?? "script",
+    ),
+    [
+      "script",
+      "actions/checkout@v4",
+      "actions/checkout@v4",
+      "actions/setup-node@v4",
+      "script",
+      "script",
+      "actions/upload-artifact@v4",
+    ],
+  );
+  assert.equal(d2Job.match(/^ +run:/gmu).length, 3);
+  assert.equal(
+    scripts(d2Job)[2].trim(),
+    "node controller/tests/e2e/voice-audio/ci/d2-approval.mjs",
+  );
+  assert.deepEqual(
+    d2Job.match(/^.*\$\{\{.*$/gmu).map((line) => line.trim()),
+    [
+      "CANDIDATE_SHA: ${{ inputs.candidate_sha }}",
+      "PROFILE: ${{ inputs.profile }}",
+      "ref: ${{ github.sha }}",
+      "ref: ${{ inputs.candidate_sha }}",
+      "CHECKOUT_SHA: ${{ steps.measured.outputs.candidate }}",
+      "GH_TOKEN: ${{ github.token }}",
+      "D2_CONTROL: ${{ secrets.VOICE_AUDIO_D2_CONTROL }}",
+      "name: voice-audio-d2-preflight-${{ inputs.candidate_sha }}-${{ github.run_id }}-${{ github.run_attempt }}",
+      "path: ${{ runner.temp }}/d2-preflight.json",
+    ],
+  );
+  assert.deepEqual(
+    d2Job.match(/^ +path: \w+$/gmu).map((s) => s.trim()),
+    ["path: controller", "path: candidate"],
+  );
+  assert.equal(d2Job.match(/persist-credentials: false/gu).length, 2);
+  assert.match(
+    d2Job,
+    /d2-preflight\.json\n +if-no-files-found: error\n +retention-days: 7\n$/u,
+  );
+});
+
+test("the D2 guard rejects other events, branches, profiles, attempts and malformed candidates before checkout", () => {
+  const validate = (change) =>
+    shell(scripts(d2Job)[0], {
+      GITHUB_EVENT_NAME: "workflow_dispatch",
+      PROFILE: LIVE,
+      GITHUB_REF: "refs/heads/main",
+      GITHUB_REF_PROTECTED: "true",
+      GITHUB_RUN_ATTEMPT: "1",
+      GITHUB_RUN_ID: "123",
+      CANDIDATE_SHA: candidateSha,
+      ...change,
+    });
+  assert.equal(validate().status, 0);
+  for (const change of [
+    { GITHUB_EVENT_NAME: "pull_request" },
+    { GITHUB_EVENT_NAME: "push" },
+    { PROFILE: LIVE.toUpperCase() },
+    { PROFILE: "media_only_deterministic" },
+    { GITHUB_REF: "refs/heads/dev" },
+    { GITHUB_REF: "refs/tags/main" },
+    { GITHUB_REF_PROTECTED: "false" },
+    { GITHUB_RUN_ATTEMPT: "2" },
+    { GITHUB_RUN_ID: "0" },
+    ...[
+      "",
+      "main",
+      "0".repeat(40),
+      candidateSha.toUpperCase(),
+      candidateSha.slice(1),
+      candidateSha + "\n",
+    ].map((sha) => ({ CANDIDATE_SHA: sha })),
+  ])
+    assert.equal(validate(change).status, 1, JSON.stringify(change));
+});
+
+test("D2 measures two different clean commits and refuses a dirty controller or candidate", () => {
+  const root = mkdtempSync(join(tmpdir(), "voice-d2-source-"));
+  try {
+    const env = { ROOT: root, GITHUB_OUTPUT: join(root, "out") };
+    const setup = shell(
+      `cd "$ROOT"
+      for repo in controller candidate; do
+        git init --quiet "$repo"
+        echo "$repo" > "$repo/src"
+        git -C "$repo" add src
+        git -C "$repo" -c user.name=t -c user.email=t@example.invalid commit -qm sample --no-verify
+        git -C "$repo" rev-parse HEAD
+      done`,
+      env,
+    );
+    assert.equal(setup.status, 0, setup.stderr);
+    const [main, selected] = setup.stdout.trim().split("\n");
+    const measure = (changes = {}, before = "") => {
+      writeFileSync(env.GITHUB_OUTPUT, "");
+      return shell(
+        scripts(d2Job)[1],
+        {
+          ...env,
+          GITHUB_SHA: main,
+          CANDIDATE_SHA: selected,
+          ...changes,
+        },
+        `cd "$ROOT"\n${before}\n`,
+      );
+    };
+    assert.equal(measure().status, 0);
+    assert.equal(
+      readFileSync(env.GITHUB_OUTPUT, "utf8"),
+      `controller=${main}\ncandidate=${selected}\n`,
+    );
+    assert.equal(measure({ GITHUB_SHA: selected }).status, 1);
+    assert.equal(measure({ CANDIDATE_SHA: main }).status, 1);
+    for (const repo of ["candidate", "controller"]) {
+      const file = join(root, repo, "extra");
+      writeFileSync(file, "untracked");
+      assert.equal(measure().status, 1);
+      rmSync(file);
+      writeFileSync(join(root, repo, "src"), "modified");
+      assert.equal(measure().status, 1);
+      assert.equal(
+        measure({}, `git -C ${repo} update-index --assume-unchanged src`)
+          .status,
+        1,
+      );
+      assert.equal(
+        measure(
+          {},
+          `git -C ${repo} update-index --no-assume-unchanged src\ngit -C ${repo} restore src`,
+        ).status,
+        0,
+      );
+    }
+    assert.notEqual(measure({}, "git() { return 128; }").status, 0);
+    assert.equal(readFileSync(env.GITHUB_OUTPUT, "utf8"), "");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("a pull request is checked at its head and dev at the merged commit", () => {
   const scratch = mkdtempSync(join(tmpdir(), "voice-hosted-plan-"));
   try {
@@ -534,12 +689,12 @@ test("a pull request is checked at its head and dev at the merged commit", () =>
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
-  // The step above got its values from this test. These are the ones GitHub puts
-  // in: the pull request head, then that one commit for the checkout and the
-  // entry. No other line of the job takes a value from GitHub.
+  // Only the concurrency group uses the PR number. Checkout and the entry
+  // both use the one commit selected by the step exercised above.
   assert.deepEqual(
     offlineJob.match(/^.*\$\{\{.*$/gmu).map((line) => line.trim()),
     [
+      "group: voice-audio-e2e-${{ github.event.pull_request.number || github.sha }}",
       "PR_HEAD: ${{ github.event.pull_request.head.sha }}",
       "ref: ${{ steps.source.outputs.sha }}",
       "CANDIDATE_SHA: ${{ steps.source.outputs.sha }}",
