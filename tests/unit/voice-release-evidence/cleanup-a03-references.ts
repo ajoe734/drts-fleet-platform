@@ -345,19 +345,31 @@ function inHashComment(before: string) {
   return false;
 }
 
+type Markdown = { heading: string; fence: string };
+
+function advanceMarkdown(section: Markdown, line: string) {
+  const fence = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+  if (section.fence) {
+    if (fence?.startsWith(section.fence) && line.trim() === fence)
+      section.fence = "";
+  } else if (fence) section.fence = fence;
+  else if (/^ {0,3}#{1,6}\s/.test(line)) section.heading = line;
+}
+
 function documentKind(
   file: string,
   rule: string,
   line: string,
   before: string,
   after: string,
-  heading: string,
+  section: Markdown,
 ) {
+  if (section.fence && inHashComment(before)) return "comment";
   const dated = /-20\d{6}(?:-r\d+)?\.md$/i.test(file);
   const history =
     /歷史|移除|已刪除|retired|removed|histor(?:y|ical)|grep|禁止/i;
-  if (history.test(line) || history.test(heading)) return "historical_document";
-  if (inHashComment(before)) return "comment";
+  if (history.test(line) || history.test(section.heading))
+    return "historical_document";
   if (rule === "route") {
     const retained = routeKind(file, undefined, after);
     if (retained) return retained;
@@ -369,7 +381,7 @@ function documentKind(
   const snapshot =
     dated &&
     /\/(?:audit-|[^/]+-sd-)/i.test(file) &&
-    !/使用方式|操作|部署|usage|deploy/i.test(heading);
+    !/使用方式|操作|部署|usage|deploy/i.test(section.heading);
   if (
     (rule === "route" &&
       !snapshot &&
@@ -392,7 +404,7 @@ function classify(
   line: string,
   before: string,
   after: string,
-  heading: string,
+  section: Markdown | undefined,
 ) {
   const node = source && tokenAt(source, offset);
   if (node) {
@@ -445,8 +457,7 @@ function classify(
       !/sessions|\/handoffs/.test(line)
     )
       return "task_metadata";
-    if (/\.mdx?$/i.test(file))
-      return documentKind(file, rule, line, before, after, heading);
+    if (section) return documentKind(file, rule, line, before, after, section);
     if (
       /(?:\.ya?ml|\.sh|\.py|\.toml|\.env[^/]*)$/i.test(file) &&
       inHashComment(before)
@@ -651,7 +662,9 @@ export function auditReferences(
   }
   for (const [file, text] of files) {
     let source: ts.SourceFile | undefined;
-    let heading = "";
+    const section = /\.mdx?$/i.test(file)
+      ? { heading: "", fence: "" }
+      : undefined;
     let line = 1;
     let start = 0;
     for (const match of text.matchAll(all)) {
@@ -662,10 +675,7 @@ export function auditReferences(
       while (true) {
         const newline = text.indexOf("\n", start);
         if (newline < 0 || newline >= offset) break;
-        if (text[start] === "#" && /\.mdx?$/i.test(file)) {
-          const title = text.slice(start, newline);
-          if (/^#{1,6}\s/.test(title)) heading = title;
-        }
+        if (section) advanceMarkdown(section, text.slice(start, newline));
         start = newline + 1;
         line++;
       }
@@ -679,7 +689,7 @@ export function auditReferences(
         current,
         text.slice(start, offset),
         text.slice(offset + match[0].length, offset + match[0].length + 180),
-        heading,
+        section,
       );
       references.push({ file, line, column: offset - start + 1, rule, kind });
     }
