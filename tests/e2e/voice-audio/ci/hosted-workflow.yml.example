@@ -1,7 +1,6 @@
 # Proposal only. Keep outside .github/workflows. COMPOSE owns activation.
-# The offline list is connected: .github/workflows/voice-audio-e2e.yml selects
-# the commit, runs the list and holds the only list of missing modules. Nothing
-# below is connected, so every step fails closed.
+# The offline list and manual D2 preflight are in the real workflow.
+# Only the outstanding PostGIS and media adapters are shown here.
 name: Voice audio verification proposal
 
 "on":
@@ -18,13 +17,13 @@ name: Voice audio verification proposal
         type: choice
         required: true
         default: media_only_deterministic
-        options: [media_only_deterministic, D2_sip_audio_live_provider]
+        options: [media_only_deterministic]
         description: Select a check only. This grants no approval or budget.
 
 # No push, schedule, pull_request_target, secrets, OIDC, services or writes.
 permissions: {}
 
-# Before media or d2 does anything, its job must refuse a manual run that is not
+# Before media does anything, its job must refuse a manual run that is not
 # on the protected main branch, an unknown profile, and a candidate that is not
 # a full non-zero SHA. All adapters must compare the selected SHA to the
 # independent pin and measured HEAD in a clean checkout. Never run PR code with
@@ -55,36 +54,4 @@ jobs:
         run: |
           # Synthetic tracks and deterministic return/no-return comparison.
           # No provider, hosted DB, telephony or live credit.
-          exit 1
-
-  d2:
-    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'D2_sip_audio_live_provider'
-    environment: voice-audio-d2
-    concurrency:
-      group: voice-audio-d2
-      cancel-in-progress: false
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    env:
-      CANDIDATE_SHA: ${{ inputs.candidate_sha }}
-    steps:
-      - name: Require protected controller and original provider preflight
-        run: |
-          # Independently check ref, exact SHA, reviewer, revocation, scope,
-          # pricing window, synthetic provenance and all input artifact bytes.
-          # preflightHostedPlan and checkPreflightAndWorkerProfile cannot grant access.
-          # Require an atomic budget hold and final evidence v2 pins before
-          # credentials, builds, compute, DB, TTS, SIP, provider or uploads.
-          # Only COMPOSE may invoke the approved run with EXECUTION_ENVELOPE
-          # (one task, zero retries, hard 900 s limit). No runner wired here.
-          exit 1
-      - name: Require teardown and verified private evidence
-        if: always()
-        run: |
-          # No owned run means no external action. Otherwise stop new work,
-          # close sessions, preserve observations, clean owned resources,
-          # reconcile usage and verify cleanup, even after failure or timeout.
-          # validateBundle -> verifyBundleArtifacts with independent pins.
-          # Scan and allowlist the summary before any upload (max 7 days).
-          # A failed gate must stay failed. See hosted-plan.md for recovery.
           exit 1

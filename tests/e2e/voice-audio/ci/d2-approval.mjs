@@ -1,4 +1,6 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { scanObjectForDeniedPatterns } from "../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import {
   EvidenceError,
   LIVE,
@@ -9,6 +11,7 @@ import {
   hash,
   integer,
   list,
+  manifestBytes,
   manifestSha256,
   nat,
   oneOf,
@@ -117,11 +120,22 @@ function checkApproval(approval, { receipt, executionAuthorization }) {
       approval.approverIdHash === receipt.approverIdHash,
     "approval_unverified",
   );
-  // As returned by GET /actions/runs/{id}/approvals.
-  const reviews = approval.history.filter((review) =>
+  checkHistory(approval.history);
+}
+
+// On dispatch also bind the environment ID to the fresh settings readback.
+function checkHistory(history, environmentId) {
+  list(supplied)(history, "history");
+  const reviews = history.filter((review) =>
     review.environments.some(({ name }) => name === approved.environment),
   );
   demand(reviews.length > 0, "approval_missing");
+  if (environmentId !== undefined) {
+    for (const review of reviews)
+      for (const env of review.environments)
+        if (env.name === approved.environment)
+          demand(env.id === environmentId, "environment_mismatch");
+  }
   demand(
     reviews.every(({ user }) => isApprover(user)),
     "approver_mismatch",
@@ -278,6 +292,169 @@ export function preflightApprovedD2(request, control) {
       error instanceof EvidenceError && error.path === REFUSED
         ? error.code
         : reason,
+    );
+  }
+}
+
+// The protected controller stages the two byte maps as [URI, base64] pairs.
+// Never resolve a URI, collapse duplicate keys or assume an empty ledger.
+function decodeBytes(entries) {
+  list(supplied)(entries, "entries");
+  const bytes = new Map();
+  for (const entry of entries) {
+    demand(Array.isArray(entry) && entry.length === 2, "invalid_control");
+    const [uri, encoded] = entry;
+    demand(typeof encoded === "string", "invalid_control");
+    const value = Buffer.from(encoded, "base64");
+    demand(
+      value.toString("base64") === encoded && !bytes.has(uri),
+      "invalid_control",
+    );
+    bytes.set(uri, value);
+  }
+  return bytes;
+}
+
+// Only a workflow dispatch on protected main calls this adapter. The two
+// selectors are untrusted. The controller supplies the independent candidate
+// pin, provider receipt, deployment capabilities, prices and spend snapshot.
+export async function preflightD2Dispatch(
+  env,
+  get = fetch,
+  clock = () => new Date().toISOString(),
+) {
+  let reason = "invalid_dispatch";
+  try {
+    const {
+      CANDIDATE_SHA: candidateSha,
+      CHECKOUT_SHA: checkoutSha,
+      PROFILE: profile,
+    } = env;
+    const runId = Number(env.GITHUB_RUN_ID);
+    positive(runId, "runId");
+    commitSha(candidateSha, "candidate");
+    demand(
+      env.GITHUB_EVENT_NAME === "workflow_dispatch" &&
+        env.GITHUB_REF === "refs/heads/main" &&
+        env.GITHUB_REF_PROTECTED === "true" &&
+        env.GITHUB_RUN_ATTEMPT === "1" &&
+        String(runId) === env.GITHUB_RUN_ID &&
+        profile === LIVE &&
+        candidateSha !== "0".repeat(40) &&
+        candidateSha === checkoutSha,
+      reason,
+    );
+    reason = "github_read_failed";
+    demand(
+      env.GH_TOKEN && env.GITHUB_REPOSITORY === "ajoe734/drts-fleet-platform",
+      reason,
+    );
+    async function read(path) {
+      const response = await get(
+        `https://api.github.com/repos/${env.GITHUB_REPOSITORY}/${path}`,
+        {
+          method: "GET",
+          headers: {
+            Accept: "application/vnd.github+json",
+            Authorization: `Bearer ${env.GH_TOKEN}`,
+          },
+          redirect: "error",
+          signal: AbortSignal.timeout(15_000),
+        },
+      );
+      demand(response.status === 200 && !response.headers.has("link"), reason);
+      return response.json();
+    }
+
+    const readAt = clock();
+    const history = await read(`actions/runs/${runId}/approvals`);
+    const settings = await read(`environments/${approved.environment}`);
+    const environment = { readAt, settings };
+    const now = clock();
+    // Check GitHub even when the private provider receipt is still missing.
+    reason = "github_unverified";
+    checkEnvironment(environment, now);
+    positive(settings.id, "environment.id");
+    checkHistory(history, settings.id);
+
+    reason = "invalid_control";
+    demand(env.D2_CONTROL, "controller_evidence_missing");
+    const staged = JSON.parse(env.D2_CONTROL);
+    shape({ provider: supplied, control: supplied })(staged, "staged");
+    const { control, provider } = staged;
+    const { hosted, run, approval, spend } = control;
+    demand(run.runId === runId && run.attempt === 1, "run_mismatch");
+    demand(
+      !(
+        "environment" in control ||
+        "history" in approval ||
+        "now" in hosted.provider ||
+        "event" in hosted ||
+        "checkoutSha" in hosted
+      ),
+      reason,
+    );
+    const result = preflightApprovedD2(
+      { candidateSha, profile, provider },
+      {
+        ...control,
+        hosted: {
+          ...hosted,
+          event: env.GITHUB_EVENT_NAME,
+          checkoutSha,
+          provider: { ...hosted.provider, now },
+          artifacts: decodeBytes(hosted.artifacts),
+        },
+        environment,
+        approval: { ...approval, history },
+        spend: { ...spend, receipts: decodeBytes(spend.receipts) },
+      },
+    );
+    if (!result.ok) return result;
+
+    // This is a preflight summary only. Never serialize the raw API responses,
+    // staged inputs, or a live run bundle into the workflow artifact.
+    reason = "unsafe_summary";
+    const summary = {
+      kind: "d2_preflight",
+      candidateSha,
+      profile,
+      workflowRunId: runId,
+      workflowRunAttempt: run.attempt,
+      approvalSha256: result.approvalSha256,
+      authorizationSha256: approval.authorizationSha256,
+      spentUsdMicros: result.spentUsdMicros,
+      holdUsdMicros: result.holdUsdMicros,
+      remainingUsdMicros: result.remainingUsdMicros,
+      knownLimits: result.knownLimits,
+      liveAuthorized: false,
+      livePasses: 0,
+    };
+    const json = manifestBytes(summary).toString("utf8");
+    demand(scanObjectForDeniedPatterns({ summary, json }).ok, reason);
+    return { ok: true, json };
+  } catch (error) {
+    return denied(
+      error instanceof EvidenceError && error.path === REFUSED
+        ? error.code
+        : reason,
+    );
+  }
+}
+
+if (import.meta.main) {
+  const result = await preflightD2Dispatch(process.env);
+  if (!result.ok) {
+    console.error(`D2 preflight refused: ${result.reason}`);
+    process.exitCode = 1;
+  } else {
+    writeFileSync(
+      join(process.env.RUNNER_TEMP, "d2-preflight.json"),
+      result.json,
+      {
+        flag: "wx",
+        mode: 0o600,
+      },
     );
   }
 }

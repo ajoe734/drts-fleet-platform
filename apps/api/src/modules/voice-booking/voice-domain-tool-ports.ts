@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
   type BookingQualification,
   type BookingRequirements,
@@ -101,6 +102,7 @@ import {
 } from "../voice-passenger-knowledge/passenger-knowledge-tool";
 import type { FrequentPickupPlace } from "../callcenter-assist/frequent-places";
 import {
+  scopeOwnerOf,
   VoiceBookingRepository,
   type VoiceIntentRecord,
   type VoiceLocationTaskRecord,
@@ -4205,6 +4207,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         resourceScopeId: scope.scopeId,
         scopeVersion: scope.version,
       },
+      scopeOwner: scopeOwnerOf(scope),
       pickupLocation: pickupLoc,
       dropoffLocation: dropoffLoc,
       timing: args.timing,
@@ -4420,6 +4423,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       )
         return null;
       if (!this.stillQualified(result) || !hasBookingCapacity(capacity, result))
+        return null;
+      // `create_booking` refuses a proposal whose scope owner changed or was
+      // never stored. The original order may not be cancelled for such a one.
+      if (!isDeepStrictEqual(result.scopeOwner, payload.scopeOwner))
         return null;
       const dispatchHash =
         taxi && locked
@@ -6535,8 +6542,26 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
                 recordingEvidence.recordingEvidenceRef.trim(),
             }
           : null;
+      // `qualifyResolved` locked this scope. It still has to belong to those the
+      // caller agreed to book with, and a proposal that does not name them
+      // proves nothing. The order keeps its brand and operating unit, because
+      // the scope row can be given to others later.
+      const orderScope = await repo.findResourceScopeById(
+        context.claims.resourceScopeId,
+        tx,
+      );
+      const owner = orderScope && scopeOwnerOf(orderScope);
+      if (!owner || !isDeepStrictEqual(owner, payload.scopeOwner)) {
+        return {
+          ok: false,
+          errorCode: "RESOURCE_NOT_ACCESSIBLE",
+          message: rebook
+            ? "原單已取消，服務範圍已變動，未建立新單。請協助追蹤。"
+            : "服務範圍已變動，未建立訂單。請重新確認。",
+        };
+      }
       const confirmationMetadata = {
-        brandId,
+        ...owner,
         resourceScopeId: context.claims.resourceScopeId,
         customerConfirmationId: confirmationId,
         bookingActor: {
