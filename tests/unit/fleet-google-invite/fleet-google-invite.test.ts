@@ -1254,6 +1254,61 @@ describe("runReadbackAction", () => {
     }).api;
   }
 
+  function makeDenial(overrides: Partial<SecurityEventItem> & { reasonCode?: string } = {}) {
+    return {
+      ...makeEvent({
+        actorId: null,
+        actorType: "system",
+        eventType: "fleet_staff_invitation.denied",
+        outcome: "denied",
+      }),
+      reasonCode: "FLEET_STAFF_INVITATION_INVALID",
+      ...overrides,
+    };
+  }
+
+  it("reports actorless invitation refusals without treating them as acceptance", async () => {
+    const fx = makeReadbackFixtures();
+    fx.invitation = makeInvitation();
+    fx.role = makeRole();
+    fx.events = [];
+    fx.sessions = [];
+    const base = makeReadbackApi(fx);
+    const { api, requests } = makeFakeApi(async (req) => {
+      const query = new URL(req.path, liveOrigin("api")).searchParams;
+      if (req.path.startsWith("/api/security-events?") &&
+          query.get("partnerId") === ALLOWED_FLEET_ENTRY_SLUG &&
+          !query.has("actorId") && query.get("outcome") === "denied") {
+        return { status: 200, candidateSha: SHA, body: { data: { items: [makeDenial()] } } };
+      }
+      return base.send(req);
+    });
+    const result = await runReadbackAction({
+      target: target(),
+      before: makeSnapshot(),
+      api,
+      deployment: makeDeploymentChecker(),
+      readCloudRunLogs: async () => [],
+      nowMs: now,
+    });
+    expect(requests.every((req) => req.method === "GET")).toBe(true);
+    expect(result.exitCode).toBe(1);
+    expect(result.receipt).toMatchObject({
+      outcome: "not_established",
+      established: false,
+      unmetReasons: ["invitation_not_accepted", "invitation_accept_event_not_observed"],
+      denialReadback: {
+        events: [{
+          occurredAt: "2026-12-26T16:05:00.000Z",
+          eventType: "fleet_staff_invitation.denied",
+          reasonCode: "FLEET_STAFF_INVITATION_INVALID",
+          login: "invitation",
+          account: "A",
+        }],
+      },
+    });
+  });
+
   it("establishes ordinary Google login distinct from invitation acceptance", async () => {
     const fx = makeReadbackFixtures();
     const result = await runReadbackAction({
