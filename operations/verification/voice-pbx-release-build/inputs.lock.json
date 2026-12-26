@@ -1,5 +1,5 @@
 {
-  "sourceCommit": "9989c6b65a33e4f78af9086a4a799a4e2f9d550c",
+  "sourceCommit": "6188111cc15baad00f83addde55621c8f3d32f99",
   "sourceFileMode": "100644",
   "sourceBytes": 203674,
   "sourceFileSha256": {
@@ -8,10 +8,10 @@
     "infra/gcp/voice-pbx/asterisk-modules/README.md": "9bbe42fed3d98976d335bec58cd82da11308f2ecb114bbe5be3f3c2c2e75b136",
     "infra/gcp/voice-pbx/asterisk-modules/asterisk-22.12.0-media.sha256": "fc8622a167c2a99f5c83382bcf584c244ca3b2ec9373c03d04563090aa295a57",
     "infra/gcp/voice-pbx/asterisk-modules/asterisk-22.12.0-original.sha256": "1408539f3fdf234e78ff1902de782e250ac800ffadb28d729fe63f97eb0369d2",
-    "infra/gcp/voice-pbx/asterisk-modules/asterisk-22.12.0-patched.sha256": "7720e0eec0adfc1bbdb6e67ed01d72c842b5f94a8e55b109f84b418aae48f08a",
+    "infra/gcp/voice-pbx/asterisk-modules/asterisk-22.12.0-patched.sha256": "e33d686d21bd26f24b0efa7daf1d6aa074fd2451a5e4ba46b00dfe328ed188fc",
     "infra/gcp/voice-pbx/asterisk-modules/asterisk-22.6.0-original.sha256": "e8f28968c87a3bb944f448caca2df52bcc140ab7b3382c48e4d8bda0eb05eca8",
     "infra/gcp/voice-pbx/asterisk-modules/drts-paired-pilot-22.6.0.patch": "21dd57c7dce7098d1eded0cd6663673b5b4e00aff91643bbceb477302a8be7c1",
-    "infra/gcp/voice-pbx/asterisk-modules/drts-paired-pilot.patch": "5528c47ded32b2549dd0d054d49a3c6812babd32a4c4dde5511e53388edf9735",
+    "infra/gcp/voice-pbx/asterisk-modules/drts-paired-pilot.patch": "1009549f67b05cee594f221b903156482a890ed2085f224ec5c984c2aa00f4f7",
     "infra/gcp/voice-pbx/asterisk-modules/extract-pinned-source.sh": "7e835547d962ac2c0cb39981760fc1e4e4c65b7f02e47aa1d8431a67a53f3075",
     "infra/gcp/voice-pbx/asterisk-modules/fixtures/channel-grant-fixture.c": "e2daede99b80539c31a9cd920efb44597da10d46e8286e1ec4005de02c1a3c50",
     "infra/gcp/voice-pbx/asterisk-modules/fixtures/clock.test.c": "495c72afcf274a7a5f64f306689b698b91a9b6a4a5d448d6f59c6230d2a06e8c",
@@ -25,7 +25,7 @@
     "infra/gcp/voice-pbx/asterisk-modules/paired-recording-grant.h": "979acb76eee430e500d4525c5eb5858badd5e9199764f83aff86fe05204ac5f1",
     "infra/gcp/voice-pbx/asterisk-modules/paired-sample-window.h": "188400162faa80485c5f4df107ca9fb9060a242f1c9ec3f944ee4b7c4cc7b169",
     "infra/gcp/voice-pbx/asterisk-modules/paired-sample-window.test.c": "3718b96bdb0e2319f68c60fa0f83ad7ab32ba7879ac74f6017a85a50efac4a7c",
-    "infra/gcp/voice-pbx/asterisk-modules/pinned-source.sh": "917b13479e56e43b09bc32de176bf87b30b30bba68688076e2e3c85f5c35b542",
+    "infra/gcp/voice-pbx/asterisk-modules/pinned-source.sh": "14b0c896dcbcbe115957dfaf748cd40020b2d633873b55a4dd986668a69c152e",
     "infra/gcp/voice-pbx/asterisk-modules/prepare-asterisk-source.sh": "e1c6e76b83fc511dc1459761720b45fd8bd85a32cb5e8d41ab6478517943c1a1",
     "infra/gcp/voice-pbx/asterisk-modules/sha256.c": "5d398ea4a7d35be921ecaeb629b8cb326cdce62400587cf1ff3a017a0b6c1ad4",
     "infra/gcp/voice-pbx/asterisk-modules/sha256.h": "a11d49c3b5446fe3390001a2a2e96b1dd2e6cba6e7eabf3a068022173321299e",
