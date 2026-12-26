@@ -400,6 +400,28 @@ checks.pinned =
   entryPoint.stages.every((s) => s.status === "acquired") &&
   entryPoint.cleanup.length === 4 &&
   entryPoint.cleanup.every((s) => s.status === "released");
+const bookingLog = (name) => {
+  const path =
+    entryPoint &&
+    `${env.VOICE_COMPOSE_LOGS}/call-${entryPoint.runId}/${name}.json`;
+  return path && existsSync(path) ? JSON.parse(read(path)) : null;
+};
+const booking = bookingLog("booking");
+const dispatch = bookingLog("dispatch");
+const recorded = booking?.booking === "passed";
+const offered = dispatch?.result?.status === "passed";
+const passed = [SMOKE_STEP_IDS[0]];
+if (recorded) passed.push(SMOKE_STEP_IDS[1]);
+if (offered) passed.push(SMOKE_STEP_IDS[2]);
+const blocked = SMOKE_STEP_IDS.filter((id) => !passed.includes(id)).map(
+  (id) => ({
+    id,
+    reason:
+      SMOKE_STEP_IDS.indexOf(id) < 3
+        ? "missing_recording_proof"
+        : "live_not_authorized",
+  }),
+);
 checks.diagnostic =
   entryPoint?.exitCode === 2 &&
   entryPoint.status === "blocked" &&
@@ -407,36 +429,55 @@ checks.diagnostic =
   !entryPoint.liveAuthorized &&
   entryPoint.livePasses === 0 &&
   entryPoint.candidateSha === candidateSha &&
-  entryPoint.results.blocked.map((s) => s.id).join() ===
-    SMOKE_STEP_IDS.slice(1).join() &&
-  entryPoint.results.passed.map((s) => s.id).join() === "sip_basic" &&
+  isDeepStrictEqual(entryPoint.results.blocked, blocked) &&
+  isDeepStrictEqual(
+    entryPoint.results.passed.map((s) => s.id),
+    passed,
+  ) &&
   existsSync(media) &&
   JSON.parse(read(media)).runId === entryPoint.runId;
-const bookingPath =
-  entryPoint &&
-  `${env.VOICE_COMPOSE_LOGS}/call-${entryPoint.runId}/booking.json`;
-const booking =
-  bookingPath && existsSync(bookingPath) ? JSON.parse(read(bookingPath)) : null;
-const pending = {
+const effects = {
   orders: 1,
-  jobs: 0,
-  assignments: 0,
-  tasks: 0,
+  jobs: Number(offered),
+  assignments: Number(offered),
+  tasks: Number(offered),
   dispatch: 1,
   receipts: 1,
   consumed: 1,
 };
-checks.confirmedPending =
-  booking?.booking === "blocked" &&
-  booking.receivedFrames > 0 &&
+// A blocked diagnostic must still show the original pending request.
+// A pass needs the actual offer and closure verified on that receipt.
+const offer = dispatch?.offer;
+checks.confirmedBooking = Boolean(
+  booking?.receivedFrames > 0 &&
   booking.decision === "confirm" &&
   booking.receipt === "succeeded" &&
+  booking.command &&
+  booking.work &&
   booking.uaToPbx?.lostPackets === 0 &&
   booking.pbxToUa?.lostPackets === 0 &&
-  Object.entries(pending).every(
-    ([key, count]) =>
-      booking.before?.[key] === 0 && booking.effects?.[key] === count,
-  );
+  Object.keys(effects).every((key) => booking.before?.[key] === 0) &&
+  isDeepStrictEqual(dispatch?.effects, effects) &&
+  (recorded
+    ? booking.closure && dispatch.closure === booking.closure
+    : booking.booking === "blocked") &&
+  (offered
+    ? dispatch.closure &&
+      dispatch.settlement?.recording === "completed" &&
+      dispatch.settlement.dispatch === "completed" &&
+      dispatch.settlement.order_bound &&
+      offer?.receipt_sha256 === booking.command &&
+      offer.work_sha256 === booking.work &&
+      offer.order_sha256 === booking.order &&
+      offer.confirmation_sha256 === booking.confirmation &&
+      offer.job_sha256 &&
+      offer.task_sha256 &&
+      offer.assignment_sha256
+    : dispatch.result?.status === "blocked" &&
+      dispatch.result.reason === "missing_recording_proof" &&
+      dispatch.settlement?.dispatch === "pending" &&
+      !offer),
+);
 const cutMedia =
   negative && `${env.VOICE_COMPOSE_LOGS}/call-${negative.runId}/media.json`;
 checks.truncated =
