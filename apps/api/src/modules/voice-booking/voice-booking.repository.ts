@@ -312,6 +312,19 @@ export type VoiceResourceScopeRecord = {
   version: number;
 };
 
+/** Whom a scope row belongs to now. The same row can be given to others. */
+export type VoiceScopeOwner = {
+  brandId: string;
+  operatingUnitId: string | null;
+};
+
+export const scopeOwnerOf = (
+  scope: Pick<VoiceResourceScopeRecord, "brandId" | "operatingUnitId">,
+): VoiceScopeOwner => ({
+  brandId: scope.brandId,
+  operatingUnitId: scope.operatingUnitId ?? null,
+});
+
 export interface VoiceHistoricalOrderScope {
   resourceScopeId: string;
   brandId: string;

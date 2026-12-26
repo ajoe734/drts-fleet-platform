@@ -26,6 +26,7 @@ import {
   type GeoPoint,
   type VoiceAgentToolCall,
 } from "@drts/contracts";
+import { computePayloadHash } from "../../../apps/api/src/common/idempotency/canonical-json";
 import type { GeoService } from "../../../apps/api/src/modules/geo/geo.service";
 import {
   VoiceLocationService,
@@ -785,17 +786,50 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
       ]);
 
       // Nor does a prepared booking become an order once its scope is given to
-      // others, revoked or gone. The last change commits while the answer waits.
+      // others, revoked or gone. One change commits while the answer waits.
+      // An `unowned` proposal was stored before proposals named their owner, so
+      // it is refused as well when nothing changed.
       const give = "UPDATE voice.resource_scope SET";
-      for (const [change, code, waits] of [
+      for (const [change, code, how] of [
         [`${give} brand_id=brand_id||'-b'`, "RESOURCE_NOT_ACCESSIBLE"],
         [`${give} operating_unit_id='unit-b'`, "RESOURCE_NOT_ACCESSIBLE"],
+        [
+          `${give} runtime_mapping=runtime_mapping||'{"tenantId":"tenant-b"}'`,
+          "CAPABILITY_UNAVAILABLE",
+        ],
         [`${give} status='revoked'`, "CAPABILITY_UNAVAILABLE"],
         ["DELETE FROM voice.resource_scope", "VOICE_QUALIFICATION_STALE"],
-        [`${give} operating_unit_id='unit-c'`, "RESOURCE_NOT_ACCESSIBLE", true],
-      ] as [string, string, boolean?][]) {
+        [
+          `${give} operating_unit_id='unit-c'`,
+          "RESOURCE_NOT_ACCESSIBLE",
+          "waits",
+        ],
+        [
+          `${give} operating_unit_id='unit-d'`,
+          "RESOURCE_NOT_ACCESSIBLE",
+          "unowned",
+        ],
+        [`${give} granted_by='other'`, "RESOURCE_NOT_ACCESSIBLE", "unowned"],
+        [`${give} granted_by='other'`, "ok"],
+      ] as [string, string, ("waits" | "unowned")?][]) {
+        const waits = how === "waits";
         const call = await h.seedSession();
-        const { proposalRef } = await prepare(call, { mode: "on_demand" });
+        const { proposalRef, payload } = await prepare(call, {
+          mode: "on_demand",
+        });
+        if (how === "unowned") {
+          const { scopeOwner, ...former } = payload;
+          expect(scopeOwner).toEqual({
+            brandId: call.brandId,
+            operatingUnitId: null,
+          });
+          await h
+            .read()
+            .query(
+              "UPDATE voice.proposal SET payload=$2, payload_hash=$3 WHERE proposal_ref=$1",
+              [proposalRef, former, computePayloadHash(former)],
+            );
+        }
         const answer = await present(call, proposalRef);
         const db = await h.read().connect();
         try {
@@ -850,8 +884,9 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
         } finally {
           db.release();
         }
-        expect(await businessState(call)).toMatchObject([
-          { orders: 0, receipts: 0, links: 0 },
+        const rows = code === "ok" ? 1 : 0;
+        expect(await businessState(call), change).toMatchObject([
+          { orders: rows, receipts: rows, links: rows },
         ]);
       }
     });
@@ -917,8 +952,13 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
         }
 
         /** A confirmed booking that the formal entry can accept. */
-        async function bookingCommand(session: SeededSession) {
-          const fixture = await c.prepareFormalBookingCommand(session);
+        async function bookingCommand(
+          session: SeededSession,
+          withoutScopeOwner = false,
+        ) {
+          const fixture = await c.prepareFormalBookingCommand(session, {
+            withoutScopeOwner,
+          });
           const { request } = fixture;
           const authority = new VoiceCommandCheckpointAuthority(c.bookingRepo);
           // Fixture: the harness checkpoint has no manifest. The sealed proof
@@ -992,6 +1032,7 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
           );
           return {
             request,
+            commands,
             operationRef: fixture.operationRef,
             accept: (options?: Options) =>
               commands.accept(credential(session, options), request),
@@ -1002,8 +1043,10 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
         /**
          * The caller passed a one-time code for an earlier trip, heard the
          * summary of cancelling it and then had a new booking accepted.
+         * `former`: accepted by a version whose drafts did not name the owner
+         * of their scope. Its check is skipped, its stored rows are the same.
          */
-        async function acceptedCall(callerPhone: string) {
+        async function acceptedCall(callerPhone: string, former = false) {
           const earlier = await c.seedHistoricalOrderForSamePhone({
             brandId: "brand-w7",
             phone: callerPhone,
@@ -1078,8 +1121,12 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
               }),
           );
 
-          const unsent = await bookingCommand(await callToSameScope());
-          const command = await bookingCommand(session);
+          const unsent = await bookingCommand(await callToSameScope(), former);
+          const command = await bookingCommand(session, former);
+          if (former)
+            vi.spyOn(command.commands, "validate").mockResolvedValueOnce(
+              {} as never,
+            );
           const { commandId, status } = await command.accept();
           expect(status).toBe("pending");
 
@@ -1266,6 +1313,11 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
 
         it("VA-S05: with valid grants an accepted booking completes once and new protected actions are allowed", async () => {
           const call = await acceptedCall("0900000501");
+          // An edit that leaves the owner of the scope alone changes nothing.
+          await c.pool.query(
+            "UPDATE voice.resource_scope SET granted_by='other' WHERE scope_id=$1",
+            [call.session.scopeId],
+          );
           await completesOnce(call);
           // The other scenarios refuse exactly these actions. The synthetic
           // refund policy answers REFUND_NOT_ELIGIBLE once access is granted.
@@ -1440,13 +1492,32 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
           await closesRejected(call, "VOICE_QUALIFICATION_STALE");
           await losesScope(call);
 
-          // An active scope that now belongs to another brand is no better.
-          const given = await acceptedCall("0900000507");
-          await c.pool.query(
-            "UPDATE voice.resource_scope SET brand_id=brand_id||'-b' WHERE scope_id=$1",
-            [given.session.scopeId],
-          );
-          await closesRejected(given, "VOICE_QUALIFICATION_STALE");
+          // An active scope that now belongs to others is no better. Nor is
+          // one with the same owner when the confirmed draft does not name it.
+          for (const [callerPhone, edit, former] of [
+            ["0900000507", "brand_id=brand_id||'-b'", false],
+            ["0900000508", "operating_unit_id='unit-b'", false],
+            [
+              "0900000511",
+              `runtime_mapping=runtime_mapping||'{"tenantId":"tenant-b"}'`,
+              false,
+            ],
+            ["0900000509", "operating_unit_id='unit-c'", true],
+            ["0900000510", "granted_by='other'", true],
+          ] as const) {
+            const other = await acceptedCall(callerPhone, former);
+            await c.pool.query(
+              `UPDATE voice.resource_scope SET ${edit} WHERE scope_id=$1`,
+              [other.session.scopeId],
+            );
+            await closesRejected(other, "VOICE_QUALIFICATION_STALE");
+            // Nor can the other confirmed booking of this scope be accepted.
+            const rows = await everyRow();
+            await expect(other.acceptAnother()).rejects.toMatchObject({
+              code: "VOICE_QUALIFICATION_STALE",
+            });
+            expect(await everyRow()).toEqual(rows);
+          }
         });
       },
     );

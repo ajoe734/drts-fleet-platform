@@ -102,6 +102,7 @@ import {
 } from "../voice-passenger-knowledge/passenger-knowledge-tool";
 import type { FrequentPickupPlace } from "../callcenter-assist/frequent-places";
 import {
+  scopeOwnerOf,
   VoiceBookingRepository,
   type VoiceIntentRecord,
   type VoiceLocationTaskRecord,
@@ -646,14 +647,6 @@ function parseSealedEventPayload(raw: unknown): SealedEventPayload | null {
     authTag: r.authTag,
   };
 }
-
-/** Whom a scope row belongs to now. The same row can be given to others. */
-const scopeOwnerOf = (
-  scope: Pick<VoiceResourceScopeRecord, "brandId" | "operatingUnitId">,
-) => ({
-  brandId: scope.brandId,
-  operatingUnitId: scope.operatingUnitId ?? null,
-});
 
 class ConfirmedEffectRejectedError extends Error {
   readonly errorCode: VoiceToolErrorCode;
@@ -4431,6 +4424,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         return null;
       if (!this.stillQualified(result) || !hasBookingCapacity(capacity, result))
         return null;
+      // `create_booking` refuses a proposal whose scope owner changed or was
+      // never stored. The original order may not be cancelled for such a one.
+      if (!isDeepStrictEqual(result.scopeOwner, payload.scopeOwner))
+        return null;
       const dispatchHash =
         taxi && locked
           ? replacementDispatchHash(
@@ -6546,17 +6543,15 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             }
           : null;
       // `qualifyResolved` locked this scope. It still has to belong to those the
-      // caller agreed to book with. The order keeps its brand and operating
-      // unit, because the scope row can be given to others later.
+      // caller agreed to book with, and a proposal that does not name them
+      // proves nothing. The order keeps its brand and operating unit, because
+      // the scope row can be given to others later.
       const orderScope = await repo.findResourceScopeById(
         context.claims.resourceScopeId,
         tx,
       );
       const owner = orderScope && scopeOwnerOf(orderScope);
-      if (
-        !owner ||
-        !isDeepStrictEqual(owner, payload.scopeOwner ?? { ...owner, brandId })
-      ) {
+      if (!owner || !isDeepStrictEqual(owner, payload.scopeOwner)) {
         return {
           ok: false,
           errorCode: "RESOURCE_NOT_ACCESSIBLE",
