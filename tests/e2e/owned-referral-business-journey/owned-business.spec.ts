@@ -157,6 +157,7 @@ import {
   parseR14PriorTargetManifest,
   runR14StageBRenewalLifecycle,
   R14StageBSteps,
+  type R14DispatchStateObservation,
   type R14ExpectedContext,
   type R14PriorTargetManifest,
   type R14ReadinessObservation,
@@ -1362,7 +1363,7 @@ test(journeyName, async ({ browser, request }) => {
           initialJobStatus: string;
           preCandidates: ObjectData[];
         },
-      ): Promise<ObjectData[]> => {
+      ): Promise<{ dispatchJobId: string; candidates: ObjectData[] }> => {
         const recordR14Readiness = (observation: R14ReadinessObservation) =>
           evidence.record({
             stage: `r14-${observation.phase}-${observation.subjectType}-readiness`,
@@ -1371,6 +1372,15 @@ test(journeyName, async ({ browser, request }) => {
               : { vehicleId: observation.subjectId }),
             code: observation.code,
             result: "observed",
+          });
+        const recordR14DispatchState = (
+          observation: R14DispatchStateObservation,
+        ) =>
+          evidence.record({
+            stage: `r14-${observation.phase}-dispatch-state`,
+            orderId: observation.orderId,
+            code: observation.code,
+            result: observation.action === "rejected" ? "failed" : "observed",
           });
         if (phase === "provision") {
           const currentUtcDate = todayUtc();
@@ -1499,7 +1509,7 @@ test(journeyName, async ({ browser, request }) => {
               submissionId: draftStageA.vehicleSubmissionId,
               result: "retained",
             });
-            return [];
+            return { dispatchJobId: "", candidates: [] };
           }
           const target = r14Manifest.target;
           firstSupply.driverId = target.driverId;
@@ -1520,7 +1530,7 @@ test(journeyName, async ({ browser, request }) => {
             vehicleId: target.vehicleId,
             result: "observed",
           });
-          return [];
+          return { dispatchJobId: "", candidates: [] };
         }
 
         requireFact(
@@ -1528,7 +1538,10 @@ test(journeyName, async ({ browser, request }) => {
           "r14-dispatch-context-required",
         );
         if (r14Manifest.decision === "stageA") {
-          return dispatchContext.preCandidates;
+          return {
+            dispatchJobId: dispatchContext.dispatchJobId,
+            candidates: dispatchContext.preCandidates,
+          };
         }
 
         await finalizer.checkpoint("r14-stage-b-expiry-denial-and-ui-renewal");
@@ -1558,6 +1571,59 @@ test(journeyName, async ({ browser, request }) => {
         // Recorded as they happen: a failed run keeps `r14StageB` empty but its
         // evidence still names the last verified step and any retained draft.
         const r14Steps = new R14StageBSteps((event) => evidence.record(event));
+
+        const readDispatchJobState = async (
+          targetOrderId: string,
+          targetJobId: string,
+        ) => {
+          const currentOrder = await getOrder();
+          requireFact(
+            currentOrder.orderId === targetOrderId,
+            "r14-stage-b:dispatch-state-scope-mismatch",
+          );
+          const jobs = records(
+            (
+              await opsControl(
+                `/dispatch/tasks?orderId=${encodeURIComponent(targetOrderId)}`,
+              )
+            ).items,
+          );
+          requireFact(
+            jobs.every((j) => j.orderId === targetOrderId),
+            "r14-stage-b:dispatch-state-scope-mismatch",
+          );
+          const job = jobs.find((j) => j.dispatchJobId === targetJobId);
+          requireFact(
+            job && job.orderId === targetOrderId,
+            "r14-stage-b:dispatch-job-missing-or-scope-mismatch",
+          );
+          const otherOpenJobIds = jobs
+            .filter(
+              (j) => j.dispatchJobId !== targetJobId && j.status !== "closed",
+            )
+            .map((j) => text(j.dispatchJobId));
+          return {
+            orderId: text(currentOrder.orderId),
+            dispatchJobId: text(job.dispatchJobId),
+            jobOrderId: text(job.orderId),
+            orderStatus: text(currentOrder.status),
+            jobStatus: text(job.status),
+            lastDispatchFailureReason:
+              currentOrder.lastDispatchFailureReason === null ||
+              currentOrder.lastDispatchFailureReason === undefined
+                ? null
+                : String(currentOrder.lastDispatchFailureReason),
+            reservationHoldStatus:
+              currentOrder.reservationHoldStatus === null ||
+              currentOrder.reservationHoldStatus === undefined
+                ? null
+                : String(currentOrder.reservationHoldStatus),
+            ...(typeof currentOrder.dispatchAttemptCount === "number"
+              ? { dispatchAttemptCount: currentOrder.dispatchAttemptCount }
+              : {}),
+            otherOpenJobIds,
+          };
+        };
 
         const fleetPage = await context.newPage();
         const adminPage = await context.newPage();
@@ -1991,34 +2057,48 @@ test(journeyName, async ({ browser, request }) => {
                 (await call("admin", "/control-plane-proxy/audit?auditId="))
                   .items,
               ).filter((a) => a.resourceId === submissionId),
-            readDispatchJobState: async (targetOrderId, targetJobId) => {
-              const currentOrder = await getOrder();
+            readInitialDispatchState: readDispatchJobState,
+            readDispatchJobState,
+            redispatchOrder: async (command) => {
               requireFact(
-                currentOrder.orderId === targetOrderId,
-                "R14 same main order binding",
+                command.orderId === dispatchContext.orderId,
+                "r14-stage-b:redispatch-order-mismatch",
               );
-              const jobs = records((await opsControl("/dispatch/tasks")).items);
-              const job = jobs.find((j) => j.dispatchJobId === targetJobId);
-              requireFact(
-                job && job.orderId === targetOrderId,
-                "R14 active dispatch job required",
+              const result = await opsControl(
+                `/orders/${encodeURIComponent(command.orderId)}/redispatch`,
+                {
+                  method: "POST",
+                  body: {
+                    reasonCode: command.reasonCode,
+                    reasonNote: command.reasonNote,
+                    expectedAssignmentVersion:
+                      command.expectedAssignmentVersion,
+                    idempotencyKey: command.idempotencyKey,
+                  },
+                  headers: { "Idempotency-Key": command.idempotencyKey },
+                },
               );
               return {
-                orderStatus: text(currentOrder.status),
-                jobStatus: text(job.status),
+                dispatchJobId: text(result.dispatchJobId),
+                status: text(result.status),
+                ...(typeof result.orderId === "string"
+                  ? { orderId: result.orderId }
+                  : {}),
               };
             },
-            readPostRenewalCandidates: async () => {
+            readPostRenewalCandidates: async (activeDispatchJobId) => {
               postRenewalCandidates = records(
                 (
                   await opsControl(
-                    `/dispatch/tasks/${encodeURIComponent(dispatchContext.dispatchJobId)}/candidates?includeIneligible=true`,
+                    `/dispatch/tasks/${encodeURIComponent(activeDispatchJobId)}/candidates?includeIneligible=true`,
                   )
                 ).items,
               );
               return postRenewalCandidates;
             },
             onReadinessObserved: recordR14Readiness,
+            onDispatchStateObserved: recordR14DispatchState,
+            redispatchIdempotencyKey: `${nonce}-r14-stage-b-redispatch`,
             steps: r14Steps,
           });
           evidence.record({
@@ -2027,9 +2107,14 @@ test(journeyName, async ({ browser, request }) => {
             driverId: r14StageB.driverId,
             vehicleId: r14StageB.vehicleId,
             submissionId: r14StageB.renewals.insuranceUpdate.submissionId,
+            code: r14StageB.postRenewalVerification.dispatchRecoveryAction,
             result: "observed",
           });
-          return postRenewalCandidates;
+          return {
+            dispatchJobId:
+              r14StageB.postRenewalVerification.activeDispatchJobId,
+            candidates: postRenewalCandidates,
+          };
         } finally {
           await Promise.all([fleetPage.close(), adminPage.close()]);
         }
@@ -2403,16 +2488,21 @@ test(journeyName, async ({ browser, request }) => {
           headers: { "Idempotency-Key": `${nonce}-dispatch` },
         },
       );
-      const dispatchJobId = text(dispatched.dispatchJobId);
+      const initialDispatchJobId = text(dispatched.dispatchJobId);
       const candidates = await opsControl(
-        `/dispatch/tasks/${encodeURIComponent(dispatchJobId)}/candidates?includeIneligible=true`,
+        `/dispatch/tasks/${encodeURIComponent(initialDispatchJobId)}/candidates?includeIneligible=true`,
       );
-      const effectiveCandidates = await runExistingR14("dispatch", {
+      const effectiveDispatch = await runExistingR14("dispatch", {
         orderId,
-        dispatchJobId,
+        dispatchJobId: initialDispatchJobId,
         initialJobStatus: text(dispatched.status ?? "reserved"),
         preCandidates: records(candidates.items),
       });
+      const dispatchJobId = text(
+        effectiveDispatch.dispatchJobId,
+        "effective dispatch job required",
+      );
+      const effectiveCandidates = effectiveDispatch.candidates;
       const own = effectiveCandidates.find(
         (candidate) =>
           candidate.driverId === driverId && candidate.vehicleId === vehicleId,

@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -6,8 +7,12 @@ import * as ts from "typescript";
 import type { Page } from "@playwright/test";
 import type { SupplyDispatchBlockReason } from "@drts/contracts";
 import { describe, expect, it, vi } from "vitest";
+import { OpsDispatchEventsService } from "../../../apps/api/src/common/ops-dispatch-events.service";
+import { CallcenterService } from "../../../apps/api/src/modules/callcenter/callcenter.service";
 import { SupplyReviewService } from "../../../apps/api/src/modules/fleet-partner/supply-review.service";
 import type { CreateDriverSupplySubmissionCommand } from "../../../apps/api/src/modules/fleet-partner/supply-submission.types";
+import { OwnedMobilityTaskEventsService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility-task-events.service";
+import { OwnedMobilityService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
 import {
   assertSafeOperationalDriverContactFixture,
   getOperationalDocumentFixture,
@@ -34,6 +39,7 @@ import {
   R14_REPOSITORY,
   R14_SCANNER_COLD_START_BUDGET_MS,
   R14_STAGE_A_SCHEMA,
+  R14_STAGE_B_REDISPATCH_ONLY_STEP_CODES,
   R14_STAGE_B_SCHEMA,
   R14_STAGE_B_STEP_CODES,
   R14StageBSteps,
@@ -41,14 +47,20 @@ import {
   assertR14StageAReadinessReady,
   buildR14StageAProjection,
   captureR14UiPost,
+  classifyR14DispatchState,
   clickUploadUntilScannerReady,
+  formatR14AllowlistedDispatchFailureReason,
+  formatR14AllowlistedDispatchStateCode,
   formatR14AllowlistedReadinessCode,
   observeR14DocumentUpload,
   parseR14PriorTargetManifest,
   runR14StageBRenewalLifecycle,
+  type R14DispatchJobState,
+  type R14DispatchStateObservation,
   type R14DocumentUploadSpec,
   type R14ExpectedContext,
   type R14OfficialArtifactMetadata,
+  type R14RedispatchCommand,
   type R14StageADocumentFact,
   type R14StageAProjection,
   type R14StageBPorts,
@@ -239,6 +251,7 @@ function expiredAuthRefusal() {
 
 export function createStageBPorts(): R14StageBPorts & {
   actions: string[];
+  redispatchCalls: R14RedispatchCommand[];
   state: {
     driverWorkState: string;
     driverRenewed: boolean;
@@ -248,6 +261,10 @@ export function createStageBPorts(): R14StageBPorts & {
     heartbeatSent: boolean;
     jobStatus: string;
     orderStatus: string;
+    activeDispatchJobId: string;
+    lastDispatchFailureReason: string | null;
+    reservationHoldStatus: string | null;
+    otherOpenJobIds: string[];
     submissions: Map<
       string,
       {
@@ -261,6 +278,7 @@ export function createStageBPorts(): R14StageBPorts & {
   };
 } {
   const actions: string[] = [];
+  const redispatchCalls: R14RedispatchCommand[] = [];
   const target = makeStageATarget();
   const submissions = new Map<
     string,
@@ -344,6 +362,10 @@ export function createStageBPorts(): R14StageBPorts & {
     heartbeatSent: false,
     jobStatus: "reserved",
     orderStatus: "preassigned",
+    activeDispatchJobId: "job_stage_b_main_001",
+    lastDispatchFailureReason: null as string | null,
+    reservationHoldStatus: "none" as string | null,
+    otherOpenJobIds: [] as string[],
     submissions,
   };
 
@@ -352,6 +374,7 @@ export function createStageBPorts(): R14StageBPorts & {
 
   return {
     actions,
+    redispatchCalls,
     state,
     expected: expectedStageBContext,
     officialArtifact,
@@ -800,15 +823,36 @@ export function createStageBPorts(): R14StageBPorts & {
         actorId: fleetRole.actorId,
       },
     ],
-    readDispatchJobState: async () => ({
+    readDispatchJobState: async (targetOrderId, targetJobId) => ({
+      orderId: targetOrderId,
+      dispatchJobId: targetJobId,
+      jobOrderId: targetOrderId,
       orderStatus: state.orderStatus,
       jobStatus: state.jobStatus,
+      lastDispatchFailureReason: state.lastDispatchFailureReason,
+      reservationHoldStatus: state.reservationHoldStatus,
+      otherOpenJobIds: [...state.otherOpenJobIds],
     }),
-    readPostRenewalCandidates: async () =>
-      state.driverRenewed &&
-      state.contractRenewed &&
-      state.insuranceRenewed &&
-      state.heartbeatSent
+    redispatchOrder: async (command) => {
+      redispatchCalls.push(command);
+      actions.push(`redispatch:${command.reasonCode}`);
+      const nextJobId = "job_stage_b_redispatched_002";
+      state.activeDispatchJobId = nextJobId;
+      state.jobStatus = "matching";
+      state.orderStatus = "redispatch_required";
+      state.lastDispatchFailureReason = command.reasonCode;
+      return {
+        dispatchJobId: nextJobId,
+        status: "matching",
+        orderId: command.orderId,
+      };
+    },
+    readPostRenewalCandidates: async (activeJobId) => {
+      expect(activeJobId).toBe(state.activeDispatchJobId);
+      return state.driverRenewed &&
+        state.contractRenewed &&
+        state.insuranceRenewed &&
+        state.heartbeatSent
         ? [
             {
               driverId,
@@ -819,7 +863,8 @@ export function createStageBPorts(): R14StageBPorts & {
               etaMinutes: 6,
             },
           ]
-        : [],
+        : [];
+    },
   };
 }
 
@@ -935,7 +980,14 @@ describe("R14 Stage B controlled helper ports", () => {
       vehicleReadinessState: "ready",
       driverDispatchEligible: true,
       vehicleDispatchEligible: true,
+      activeDispatchJobId: "job_stage_b_main_001",
+      dispatchRecoveryAction: "reused",
+      orderStatusBeforeAssign: "preassigned",
       dispatchJobStatusBeforeAssign: "reserved",
+      preRecoveryOrderStatus: "preassigned",
+      preRecoveryJobStatus: "reserved",
+      preRecoveryFailureReason: "NONE",
+      redispatchReasonCode: null,
       presentInNormalDispatchCandidates: true,
       driverSessionRestored: true,
       initialHeartbeatAccepted: true,
@@ -1546,7 +1598,10 @@ function extractActualR14Caller(sourceText: string) {
       initialJobStatus: string;
       preCandidates: Array<Record<string, unknown>>;
     },
-  ) => Promise<Array<Record<string, unknown>>>;
+  ) => Promise<{
+    dispatchJobId: string;
+    candidates: Array<Record<string, unknown>>;
+  }>;
 }
 
 // Execute the shipped binding, first-heartbeat gate, dispatch continuation and
@@ -1589,7 +1644,7 @@ function extractActualDriverFlow(sourceText: string) {
       cleanup = node;
     if (
       ts.isVariableDeclaration(node) &&
-      node.name.getText(source) === "effectiveCandidates"
+      node.name.getText(source) === "effectiveDispatch"
     ) {
       const statement = node.parent.parent as ts.VariableStatement;
       const block = statement.parent as ts.Block;
@@ -1971,14 +2026,17 @@ describe("actual normal caller AST wiring (old RED -> new GREEN)", () => {
 
     const stageACaller = compileCaller(stageABindings);
     await stageACaller("provision");
-    const stageACandidates = await stageACaller("dispatch", {
+    const stageADispatch = await stageACaller("dispatch", {
       orderId: "order_stage_a_001",
       dispatchJobId: "job_stage_a_001",
       initialJobStatus: "reserved",
       preCandidates: [{ driverId, vehicleId }],
     });
     expect(stageATrace).toEqual([`provision:${stageADate}`]);
-    expect(stageACandidates).toEqual([{ driverId, vehicleId }]);
+    expect(stageADispatch).toEqual({
+      dispatchJobId: "job_stage_a_001",
+      candidates: [{ driverId, vehicleId }],
+    });
     expect(stageAEvidence.events.map((e) => e.stage)).toEqual([
       "r14-stage-a-driver-readiness",
       "r14-stage-a-vehicle-readiness",
@@ -2227,6 +2285,9 @@ describe("actual normal caller AST wiring (old RED -> new GREEN)", () => {
     ] as const) {
       const stageBTrace: string[] = [];
       const simulated = createStageBPorts();
+      simulated.orderId = "order_stage_b_001";
+      simulated.dispatchJobId = "job_stage_b_001";
+      simulated.state.activeDispatchJobId = "job_stage_b_001";
       const readSimulatedCandidates = simulated.readPostRenewalCandidates;
       const stageBEvidence = new Evidence();
       const firstSupplyStageB: Record<string, unknown> = {};
@@ -2277,6 +2338,7 @@ describe("actual normal caller AST wiring (old RED -> new GREEN)", () => {
         driverId,
         vehicleId,
         orderId: "order_stage_b_001",
+        initialDispatchJobId: "job_stage_b_001",
         dispatchJobId: "job_stage_b_001",
         dispatched: { status: "reserved" },
         candidates: { items: [] },
@@ -2331,6 +2393,12 @@ describe("actual normal caller AST wiring (old RED -> new GREEN)", () => {
           stageBTrace.push(`adminControl:${path}`);
           return {};
         },
+        getOrder: async () => ({
+          orderId: "order_stage_b_001",
+          status: simulated.state.orderStatus,
+          lastDispatchFailureReason: simulated.state.lastDispatchFailureReason,
+          reservationHoldStatus: simulated.state.reservationHoldStatus,
+        }),
         finalizer: {
           checkpoint: async (phaseName: string) => {
             stageBTrace.push(`checkpoint:${phaseName}`);
@@ -2355,6 +2423,18 @@ describe("actual normal caller AST wiring (old RED -> new GREEN)", () => {
           simulated.readPostRenewalCandidates = ports.readPostRenewalCandidates;
           if (ports.onReadinessObserved) {
             simulated.onReadinessObserved = ports.onReadinessObserved;
+          }
+          if (ports.onDispatchStateObserved) {
+            simulated.onDispatchStateObserved = ports.onDispatchStateObserved;
+          }
+          if (ports.readInitialDispatchState) {
+            simulated.readInitialDispatchState = ports.readInitialDispatchState;
+          }
+          if (ports.redispatchOrder) {
+            simulated.redispatchOrder = ports.redispatchOrder;
+          }
+          if (ports.redispatchIdempotencyKey) {
+            simulated.redispatchIdempotencyKey = ports.redispatchIdempotencyKey;
           }
           if (failure === "readiness") {
             const readReadiness = simulated.readVehicleReadiness;
@@ -2466,9 +2546,24 @@ describe("actual normal caller AST wiring (old RED -> new GREEN)", () => {
         options?: CallOptions,
       ) => object((await tx.call(role, path, options)).data);
       stageBBindings.opsControl = async (path: string) => {
+        if (path.startsWith("/dispatch/tasks?orderId=")) {
+          return {
+            items: [
+              {
+                dispatchJobId: simulated.state.activeDispatchJobId,
+                orderId: "order_stage_b_001",
+                status: simulated.state.jobStatus,
+              },
+            ],
+          };
+        }
         if (path.endsWith("/candidates?includeIneligible=true")) {
           stageBTrace.push("post-renewal-candidates");
-          return { items: await readSimulatedCandidates() };
+          return {
+            items: await readSimulatedCandidates(
+              simulated.state.activeDispatchJobId,
+            ),
+          };
         }
         expect(path).toBe("/dispatch/assign");
         expect(simulated.state.heartbeatSent).toBe(true);
@@ -2529,8 +2624,11 @@ describe("actual normal caller AST wiring (old RED -> new GREEN)", () => {
           "r14-stage-b-retained-target-available-setup",
           "r14-stage-b-pre-renewal-driver-readiness",
           "r14-stage-b-pre-renewal-vehicle-readiness",
+          "r14-stage-b-pre-renewal-initial-dispatch-state",
           "r14-stage-b-post-renewal-driver-readiness",
           "r14-stage-b-post-renewal-vehicle-readiness",
+          "r14-stage-b-post-renewal-before-rebind-dispatch-state",
+          "r14-stage-b-post-heartbeat-recheck-dispatch-state",
           "r14-stage-b-expiry-denial-and-renewal-dispatch-restored",
         ]);
         expect(stageBEvidence.events[1]).toEqual({
@@ -2546,12 +2644,18 @@ describe("actual normal caller AST wiring (old RED -> new GREEN)", () => {
           result: "observed",
         });
         expect(stageBEvidence.events[3]).toEqual({
+          stage: "r14-stage-b-pre-renewal-initial-dispatch-state",
+          orderId: "order_stage_b_001",
+          code: "order=preassigned|job=reserved|reason=NONE",
+          result: "observed",
+        });
+        expect(stageBEvidence.events[4]).toEqual({
           stage: "r14-stage-b-post-renewal-driver-readiness",
           driverId,
           code: "ready:NONE",
           result: "observed",
         });
-        expect(stageBEvidence.events[4]).toEqual({
+        expect(stageBEvidence.events[5]).toEqual({
           stage: "r14-stage-b-post-renewal-vehicle-readiness",
           vehicleId,
           code: "ready:NONE",
@@ -3655,6 +3759,10 @@ async function runActualStageBCaller(
     /** Drops the step records, as the caller before this change did. */
     withoutSteps?: boolean;
     prepare?: (simulated: SimulatedStageB) => void;
+    onOpsControl?: (
+      path: string,
+      options?: CallOptions,
+    ) => Promise<Record<string, unknown> | undefined>;
     serveOverride?: (context: {
       method: string;
       path: string;
@@ -4008,6 +4116,56 @@ async function runActualStageBCaller(
         target: makeStageATarget(stageADate),
       }),
     adminControl: async () => ({}),
+    getOrder: async () => ({
+      orderId: simulated.orderId,
+      status: simulated.state.orderStatus,
+      lastDispatchFailureReason: simulated.state.lastDispatchFailureReason,
+      reservationHoldStatus: simulated.state.reservationHoldStatus,
+    }),
+    opsControl: async (path: string, callOptions?: CallOptions) => {
+      if (options.onOpsControl) {
+        const overridden = await options.onOpsControl(path, callOptions);
+        if (overridden !== undefined) return overridden;
+      }
+      if (path.startsWith("/dispatch/tasks?orderId=")) {
+        return {
+          items: [
+            {
+              dispatchJobId: simulated.state.activeDispatchJobId,
+              orderId: simulated.orderId,
+              status: simulated.state.jobStatus,
+            },
+            ...simulated.state.otherOpenJobIds.map((id) => ({
+              dispatchJobId: id,
+              orderId: simulated.orderId,
+              status: "matching",
+            })),
+          ],
+        };
+      }
+      if (path.endsWith("/redispatch")) {
+        const body = (callOptions?.body ?? {}) as Record<string, unknown>;
+        return simulated.redispatchOrder!({
+          orderId: simulated.orderId,
+          previousDispatchJobId: simulated.dispatchJobId,
+          reasonCode: body.reasonCode as R14RedispatchCommand["reasonCode"],
+          reasonNote: String(body.reasonNote ?? ""),
+          expectedAssignmentVersion: body.expectedAssignmentVersion as 0,
+          idempotencyKey: String(
+            callOptions?.headers?.["Idempotency-Key"] ??
+              body.idempotencyKey ??
+              "",
+          ),
+        });
+      }
+      if (path.endsWith("/candidates?includeIneligible=true")) {
+        const jobId = decodeURIComponent(
+          path.split("/dispatch/tasks/")[1]!.split("/candidates")[0]!,
+        );
+        return { items: await simulated.readPostRenewalCandidates(jobId) };
+      }
+      throw new Error(`unexpected simulated opsControl: ${path}`);
+    },
     call: async (role: Role, path: string) => {
       const url = new URL(path, FLEET_ORIGIN);
       if (
@@ -4045,7 +4203,13 @@ async function runActualStageBCaller(
               "openAdminSupplyReview",
               "startAdminSupplyReview",
               "approveAdminSupplyReview",
+              "readInitialDispatchState",
+              "readDispatchJobState",
+              "redispatchOrder",
+              "readPostRenewalCandidates",
               "onReadinessObserved",
+              "onDispatchStateObserved",
+              "redispatchIdempotencyKey",
               "steps",
             ] as const
           )
@@ -4199,6 +4363,7 @@ describe("R14 Stage B step receipts from the actual caller", () => {
       "r14-stage-b-retained-target-available-setup",
       "r14-stage-b-pre-renewal-driver-readiness",
       "r14-stage-b-pre-renewal-vehicle-readiness",
+      "r14-stage-b-pre-renewal-initial-dispatch-state",
       "unexpected-consumer-failure",
       "unexpected-consumer-failure-class",
       ...ORIGINAL_CLEANUP,
@@ -4495,9 +4660,15 @@ describe("R14 Stage B step receipts from the actual caller", () => {
       `${doc}:document-upload`,
       `${doc}:document-readback`,
     ]);
-    // The closed code list is exactly what a full run uses.
+    // A reusable run executes every step code except the two redispatch-only steps.
+    const expectedReusableSteps = R14_STAGE_B_STEP_CODES.filter(
+      (step) =>
+        !(R14_STAGE_B_REDISPATCH_ONLY_STEP_CODES as readonly string[]).includes(
+          step,
+        ),
+    );
     expect(new Set(verified.map((step) => step.split(":").at(-1)))).toEqual(
-      new Set(R14_STAGE_B_STEP_CODES),
+      new Set(expectedReusableSteps),
     );
     // Routes and listeners of finished writes do not leak into later ones.
     for (const page of run.pages) {
@@ -5509,5 +5680,1023 @@ describe("R14 scanner cold-start 503 DOCUMENT_SCANNER_UNAVAILABLE upload retry",
       spy.mockRestore();
       expect(Date.now).toBe(realNow);
     }
+  });
+});
+
+function createRealOwnedMobilityFixture(
+  initialCandidates: Array<Record<string, unknown>> = [],
+) {
+  let eligibleCandidates = [...initialCandidates];
+  const regulatoryRegistryService = {
+    assertCurrentMatchingSuppressionClear: vi.fn(() => undefined),
+    prepareMatchingSuppressions: vi.fn(() => undefined),
+    getEligibleCandidates: vi.fn(() => [...eligibleCandidates]),
+    getVehicleDispatchability: vi.fn(() => true),
+    getDriverAvailability: vi.fn(() => true),
+    getVehicleLicenseType: vi.fn(() => "multi_purpose_taxi"),
+    getVehiclePassengerDisclosureProfile: vi.fn(() => null),
+    getDriverPublicRegistrationCredential: vi.fn(() => null),
+    listVehicles: vi.fn(() => [
+      { vehicleId, plateNo, operatingArea: "TPE" },
+      {
+        vehicleId: "veh-unrelated-001",
+        plateNo: "SIM-OTHER01",
+        operatingArea: "TPE",
+      },
+    ]),
+    listDrivers: vi.fn(() => [
+      { driverId, name: "Synthetic Renewed Driver" },
+      { driverId: "drv-unrelated-001", name: "Synthetic Unrelated Driver" },
+    ]),
+    listSupplyPairs: vi.fn(() =>
+      eligibleCandidates.map((c) => ({
+        vehicleId: c.vehicleId,
+        driverId: c.driverId,
+        etaMinutes: c.etaMinutes,
+      })),
+    ),
+  };
+  const auditNotificationService = {
+    recordNotification: vi.fn(),
+    recordAuditLog: vi.fn(),
+  };
+  const callcenterService = new CallcenterService(
+    auditNotificationService as never,
+  );
+  const taskEventsService = new OwnedMobilityTaskEventsService(
+    new EventEmitter() as never,
+  );
+  const opsDispatchEventsService = new OpsDispatchEventsService(
+    new EventEmitter() as never,
+  );
+  const service = new OwnedMobilityService(
+    regulatoryRegistryService as never,
+    auditNotificationService as never,
+    callcenterService,
+    taskEventsService,
+    opsDispatchEventsService,
+  );
+  return {
+    service,
+    setCandidates: (next: Array<Record<string, unknown>>) => {
+      eligibleCandidates = [...next];
+    },
+    readState: async (
+      orderId: string,
+      dispatchJobId: string,
+    ): Promise<R14DispatchJobState> => {
+      const order = service.getOrder(orderId);
+      const jobs = await service.listDispatchJobsForRead(undefined, orderId);
+      const job = jobs.find((item) => item.dispatchJobId === dispatchJobId);
+      requireFact(
+        job && job.orderId === orderId,
+        "r14-stage-b:dispatch-job-missing-or-scope-mismatch",
+      );
+      return {
+        orderId: order.orderId,
+        dispatchJobId: job.dispatchJobId,
+        jobOrderId: job.orderId,
+        orderStatus: order.status,
+        jobStatus: job.status,
+        lastDispatchFailureReason: order.lastDispatchFailureReason,
+        reservationHoldStatus: order.reservationHoldStatus,
+        dispatchAttemptCount: order.dispatchAttemptCount,
+        otherOpenJobIds: jobs
+          .filter(
+            (item) =>
+              item.dispatchJobId !== dispatchJobId && item.status !== "closed",
+          )
+          .map((item) => item.dispatchJobId),
+      };
+    },
+  };
+}
+
+const ownEligibleCandidate = () => ({
+  driverId,
+  vehicleId,
+  etaMinutes: 6,
+  operatingArea: "TPE",
+  serviceBuckets: ["business_dispatch", "standard_taxi"],
+});
+
+const unrelatedEligibleCandidate = () => ({
+  driverId: "drv-unrelated-001",
+  vehicleId: "veh-unrelated-001",
+  etaMinutes: 9,
+  operatingArea: "TPE",
+  serviceBuckets: ["business_dispatch", "standard_taxi"],
+});
+
+describe("R14 isolated real OwnedMobilityService reproductions and same-order redispatch", () => {
+  it("reproduces attempt-3 zero-candidate no_supply/delayed_queue (attempt 0) and recovers on the same order via idempotent redispatch", async () => {
+    const fixture = createRealOwnedMobilityFixture([]);
+    const order = fixture.service.createPassengerOrder({
+      pickup: { address: "Taipei Main Station" },
+      dropoff: { address: "Taipei 101" },
+      passenger: { name: "Synthetic Test", phone: "0900000099" },
+    });
+    const initial = await fixture.service.dispatchOrder(
+      order.orderId,
+      { mode: "auto" },
+      "req-initial",
+      "idem-initial-001",
+    );
+    expect(initial.status).toBe("no_supply");
+    const initialState = await fixture.readState(
+      order.orderId,
+      initial.dispatchJobId,
+    );
+    expect(initialState).toMatchObject({
+      orderId: order.orderId,
+      dispatchJobId: initial.dispatchJobId,
+      orderStatus: "delayed_queue",
+      jobStatus: "no_supply",
+      lastDispatchFailureReason: "no_eligible_supply",
+      otherOpenJobIds: [],
+    });
+
+    const observations: R14DispatchStateObservation[] = [];
+    const ports = createStageBPorts();
+    ports.orderId = order.orderId;
+    ports.dispatchJobId = initial.dispatchJobId;
+    ports.readInitialDispatchState = fixture.readState;
+    ports.readDispatchJobState = fixture.readState;
+    ports.onDispatchStateObserved = (obs) => observations.push(obs);
+    ports.redispatchIdempotencyKey = "idem-r14-no-supply-attempt0";
+    ports.redispatchOrder = async (command) => {
+      // Simulate renewal completing right before redispatch so the real matcher finds the pair.
+      fixture.setCandidates([ownEligibleCandidate()]);
+      const res = await fixture.service.redispatchOrder(
+        command.orderId,
+        {
+          reasonCode: command.reasonCode,
+          reasonNote: command.reasonNote,
+          expectedAssignmentVersion: command.expectedAssignmentVersion,
+          idempotencyKey: command.idempotencyKey,
+        },
+        "req-redispatch",
+        command.idempotencyKey,
+        { required: true },
+      );
+      return {
+        dispatchJobId: res.dispatchJobId,
+        status: res.status,
+      };
+    };
+    ports.readPostRenewalCandidates = async (jobId) =>
+      (await fixture.service.listDispatchCandidates(
+        jobId,
+        true,
+      )) as unknown as Array<Record<string, unknown>>;
+
+    const result = await runR14StageBRenewalLifecycle(ports);
+    const activeJobId = result.postRenewalVerification.activeDispatchJobId;
+    expect(activeJobId).not.toBe(initial.dispatchJobId);
+    expect(result.postRenewalVerification).toMatchObject({
+      activeDispatchJobId: activeJobId,
+      dispatchRecoveryAction: "redispatched",
+      orderStatusBeforeAssign: "redispatch_required",
+      dispatchJobStatusBeforeAssign: "matching",
+      preRecoveryOrderStatus: "delayed_queue",
+      preRecoveryJobStatus: "no_supply",
+      preRecoveryFailureReason: "no_eligible_supply",
+      redispatchReasonCode: "no_supply_available",
+    });
+
+    // Idempotent replay of the exact redispatch command returns the same job without creating a third.
+    const replayed = await fixture.service.redispatchOrder(
+      order.orderId,
+      {
+        reasonCode: "no_supply_available",
+        reasonNote: "R14 Stage B post-renewal recovery (no_supply_available)",
+        expectedAssignmentVersion: 0,
+        idempotencyKey: "idem-r14-no-supply-attempt0",
+      },
+      "req-redispatch-replay",
+      "idem-r14-no-supply-attempt0",
+      { required: true },
+    );
+    expect(replayed.dispatchJobId).toBe(activeJobId);
+
+    const jobsAfter = await fixture.service.listDispatchJobsForRead(
+      undefined,
+      order.orderId,
+    );
+    expect(jobsAfter).toHaveLength(2);
+    expect(
+      jobsAfter.find((j) => j.dispatchJobId === initial.dispatchJobId)?.status,
+    ).toBe("closed");
+    expect(jobsAfter.find((j) => j.dispatchJobId === activeJobId)?.status).toBe(
+      "matching",
+    );
+
+    // Assign on the active redispatched job and verify Driver task binds to the new job on the same order.
+    const assigned = await fixture.service.assignDispatch(
+      { dispatchJobId: activeJobId, driverId, vehicleId },
+      "req-assign",
+      "idem-assign-001",
+      { required: true },
+    );
+    const assignedTask = fixture.service.getDriverTask(assigned.taskId);
+    expect(assignedTask.orderId).toBe(order.orderId);
+    expect(assignedTask.dispatchJobId).toBe(activeJobId);
+    expect(assignedTask.assignmentId).toBe(assigned.assignmentId);
+    expect(observations.map((o) => `${o.phase}:${o.action}`)).toEqual([
+      "stage-b-pre-renewal-initial:observed",
+      "stage-b-post-renewal-before-rebind:redispatch-required",
+      "stage-b-post-heartbeat-recheck:redispatch-required",
+      "stage-b-post-redispatch-readback:redispatched",
+    ]);
+  });
+
+  it("reproduces escalated no_supply/no_supply (attempt >= 1) and recovers on the same order", async () => {
+    const fixture = createRealOwnedMobilityFixture([]);
+    const order = fixture.service.createPassengerOrder({
+      pickup: { address: "Taipei Main Station" },
+      dropoff: { address: "Taipei 101" },
+      passenger: { name: "Synthetic Test", phone: "0900000099" },
+    });
+    const first = await fixture.service.dispatchOrder(order.orderId, {
+      mode: "auto",
+    });
+    expect(first.status).toBe("no_supply");
+    expect(fixture.service.getOrder(order.orderId).status).toBe(
+      "delayed_queue",
+    );
+
+    const escalated = await fixture.service.redispatchOrder(
+      order.orderId,
+      {
+        reasonCode: "no_supply_available",
+        expectedAssignmentVersion: 0,
+        idempotencyKey: "idem-escalate-001",
+      },
+      "req-escalate",
+      "idem-escalate-001",
+      { required: true },
+    );
+    expect(escalated.status).toBe("no_supply");
+    const escalatedState = await fixture.readState(
+      order.orderId,
+      escalated.dispatchJobId,
+    );
+    expect(escalatedState).toMatchObject({
+      orderStatus: "no_supply",
+      jobStatus: "no_supply",
+      lastDispatchFailureReason: "no_eligible_supply",
+    });
+
+    const ports = createStageBPorts();
+    ports.orderId = order.orderId;
+    ports.dispatchJobId = escalated.dispatchJobId;
+    ports.readInitialDispatchState = fixture.readState;
+    ports.readDispatchJobState = fixture.readState;
+    ports.redispatchIdempotencyKey = "idem-r14-no-supply-escalated";
+    ports.redispatchOrder = async (command) => {
+      fixture.setCandidates([ownEligibleCandidate()]);
+      const res = await fixture.service.redispatchOrder(
+        command.orderId,
+        {
+          reasonCode: command.reasonCode,
+          reasonNote: command.reasonNote,
+          expectedAssignmentVersion: command.expectedAssignmentVersion,
+          idempotencyKey: command.idempotencyKey,
+        },
+        "req-redispatch-escalated",
+        command.idempotencyKey,
+        { required: true },
+      );
+      return { dispatchJobId: res.dispatchJobId, status: res.status };
+    };
+    ports.readPostRenewalCandidates = async (jobId) =>
+      (await fixture.service.listDispatchCandidates(
+        jobId,
+        true,
+      )) as unknown as Array<Record<string, unknown>>;
+
+    const result = await runR14StageBRenewalLifecycle(ports);
+    expect(result.postRenewalVerification).toMatchObject({
+      dispatchRecoveryAction: "redispatched",
+      preRecoveryOrderStatus: "no_supply",
+      preRecoveryJobStatus: "no_supply",
+      redispatchReasonCode: "no_supply_available",
+      dispatchJobStatusBeforeAssign: "matching",
+    });
+    expect(result.postRenewalVerification.activeDispatchJobId).not.toBe(
+      escalated.dispatchJobId,
+    );
+  });
+
+  it("reproduces attempt-3 matching timeout (>90s sweep -> timed_out/dispatch_timeout) and recovers on the same order", async () => {
+    const startMs = Date.parse(`${stageBDate}T04:17:38.000Z`);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(startMs);
+    try {
+      const fixture = createRealOwnedMobilityFixture([
+        unrelatedEligibleCandidate(),
+      ]);
+      const order = fixture.service.createPassengerOrder({
+        pickup: { address: "Taipei Main Station" },
+        dropoff: { address: "Taipei 101" },
+        passenger: { name: "Synthetic Test", phone: "0900000099" },
+      });
+      const initial = await fixture.service.dispatchOrder(order.orderId, {
+        mode: "auto",
+      });
+      expect(initial.status).toBe("matching");
+      expect(fixture.service.getOrder(order.orderId).status).toBe(
+        "ready_for_dispatch",
+      );
+
+      // Advance >90s (attempt 3 took ~182s across 3 UI renewals) and run real scheduler sweep.
+      vi.setSystemTime(startMs + 182_000);
+      const sweep = await fixture.service.runDispatchSchedulerSweep(
+        new Date(startMs + 182_000),
+      );
+      expect(sweep.matchingTimeouts).toBe(1);
+
+      const timedOutState = await fixture.readState(
+        order.orderId,
+        initial.dispatchJobId,
+      );
+      expect(timedOutState).toMatchObject({
+        orderStatus: "dispatch_timeout",
+        jobStatus: "timed_out",
+        lastDispatchFailureReason: "matching_timeout",
+        otherOpenJobIds: [],
+      });
+
+      const ports = createStageBPorts();
+      ports.orderId = order.orderId;
+      ports.dispatchJobId = initial.dispatchJobId;
+      ports.readDispatchJobState = fixture.readState;
+      ports.redispatchIdempotencyKey = "idem-r14-timeout-001";
+      ports.redispatchOrder = async (command) => {
+        fixture.setCandidates([ownEligibleCandidate()]);
+        const res = await fixture.service.redispatchOrder(
+          command.orderId,
+          {
+            reasonCode: command.reasonCode,
+            reasonNote: command.reasonNote,
+            expectedAssignmentVersion: command.expectedAssignmentVersion,
+            idempotencyKey: command.idempotencyKey,
+          },
+          "req-redispatch-timeout",
+          command.idempotencyKey,
+          { required: true },
+        );
+        return { dispatchJobId: res.dispatchJobId, status: res.status };
+      };
+      ports.readPostRenewalCandidates = async (jobId) =>
+        (await fixture.service.listDispatchCandidates(
+          jobId,
+          true,
+        )) as unknown as Array<Record<string, unknown>>;
+
+      const result = await runR14StageBRenewalLifecycle(ports);
+      const activeJobId = result.postRenewalVerification.activeDispatchJobId;
+      expect(activeJobId).not.toBe(initial.dispatchJobId);
+      expect(result.postRenewalVerification).toMatchObject({
+        dispatchRecoveryAction: "redispatched",
+        orderStatusBeforeAssign: "redispatch_required",
+        dispatchJobStatusBeforeAssign: "matching",
+        preRecoveryOrderStatus: "dispatch_timeout",
+        preRecoveryJobStatus: "timed_out",
+        preRecoveryFailureReason: "matching_timeout",
+        redispatchReasonCode: "dispatch_timeout",
+      });
+
+      const assigned = await fixture.service.assignDispatch({
+        dispatchJobId: activeJobId,
+        driverId,
+        vehicleId,
+      });
+      const assignedTask = fixture.service.getDriverTask(assigned.taskId);
+      expect(assignedTask.dispatchJobId).toBe(activeJobId);
+      expect(assignedTask.orderId).toBe(order.orderId);
+      expect(assignedTask.assignmentId).toBe(assigned.assignmentId);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("rejects cancelled orders and stale expectedAssignmentVersion: 0 on real OwnedMobilityService without side effects", async () => {
+    // 1. Cancelled order is rejected before rebind, heartbeat, or redispatch.
+    const cancelledFixture = createRealOwnedMobilityFixture([]);
+    const cancelledOrder = cancelledFixture.service.createPassengerOrder({
+      pickup: { address: "Taipei Main Station" },
+      dropoff: { address: "Taipei 101" },
+      passenger: { name: "Synthetic Test", phone: "0900000099" },
+    });
+    const cancelledJob = await cancelledFixture.service.dispatchOrder(
+      cancelledOrder.orderId,
+      { mode: "auto" },
+    );
+    await cancelledFixture.service.cancelOwnedOrder(cancelledOrder.orderId, {
+      reason: "test cancel",
+    });
+
+    const cancelPorts = createStageBPorts();
+    cancelPorts.orderId = cancelledOrder.orderId;
+    cancelPorts.dispatchJobId = cancelledJob.dispatchJobId;
+    cancelPorts.readDispatchJobState = cancelledFixture.readState;
+    cancelPorts.redispatchOrder = vi.fn();
+    await expect(runR14StageBRenewalLifecycle(cancelPorts)).rejects.toThrow(
+      /r14-stage-b:dispatch-job-or-order-terminal-before-assign/,
+    );
+    expect(cancelPorts.state.driverBound).toBe(false);
+    expect(cancelPorts.state.heartbeatSent).toBe(false);
+    expect(cancelPorts.redispatchOrder).not.toHaveBeenCalled();
+
+    // 2. Concurrent assignment (assignmentVersion === 1) rejects expectedAssignmentVersion: 0 with 409 STALE_REDISPATCH_EVENT.
+    const raceFixture = createRealOwnedMobilityFixture([
+      unrelatedEligibleCandidate(),
+    ]);
+    const raceOrder = raceFixture.service.createPassengerOrder({
+      pickup: { address: "Taipei Main Station" },
+      dropoff: { address: "Taipei 101" },
+      passenger: { name: "Synthetic Test", phone: "0900000099" },
+    });
+    const raceJob = await raceFixture.service.dispatchOrder(raceOrder.orderId, {
+      mode: "auto",
+    });
+    await raceFixture.service.handleDispatchTimeout(
+      raceOrder.orderId,
+      "matching_timeout",
+    );
+
+    const racePorts = createStageBPorts();
+    racePorts.orderId = raceOrder.orderId;
+    racePorts.dispatchJobId = raceJob.dispatchJobId;
+    racePorts.readDispatchJobState = raceFixture.readState;
+    racePorts.redispatchIdempotencyKey = "idem-r14-stale-race";
+    racePorts.redispatchOrder = async (command) => {
+      // Another actor wins an assignment right before our redispatch hits the API.
+      await raceFixture.service.assignDispatch({
+        dispatchJobId: raceJob.dispatchJobId,
+        driverId: "drv-unrelated-001",
+        vehicleId: "veh-unrelated-001",
+      });
+      return raceFixture.service.redispatchOrder(
+        command.orderId,
+        {
+          reasonCode: command.reasonCode,
+          reasonNote: command.reasonNote,
+          expectedAssignmentVersion: command.expectedAssignmentVersion,
+          idempotencyKey: command.idempotencyKey,
+        },
+        "req-stale-race",
+        command.idempotencyKey,
+        { required: true },
+      );
+    };
+    await expect(runR14StageBRenewalLifecycle(racePorts)).rejects.toMatchObject(
+      {
+        code: "STALE_REDISPATCH_EVENT",
+        status: 409,
+      },
+    );
+    expect(
+      await raceFixture.service.listDispatchJobsForRead(
+        undefined,
+        raceOrder.orderId,
+      ),
+    ).toHaveLength(1);
+  });
+});
+
+describe("R14 Stage B dispatch state classification, race recovery, and fail-closed matrix", () => {
+  it("reuses valid matching/reserved/queued jobs directly without calling redispatch", async () => {
+    for (const [orderStatus, jobStatus] of [
+      ["ready_for_dispatch", "matching"],
+      ["preassigned", "reserved"],
+      ["created", "queued"],
+    ] as const) {
+      const ports = createStageBPorts();
+      ports.state.orderStatus = orderStatus;
+      ports.state.jobStatus = jobStatus;
+      const result = await runR14StageBRenewalLifecycle(ports);
+      expect(ports.redispatchCalls).toEqual([]);
+      expect(result.postRenewalVerification).toMatchObject({
+        activeDispatchJobId: "job_stage_b_main_001",
+        dispatchRecoveryAction: "reused",
+        orderStatusBeforeAssign: orderStatus,
+        dispatchJobStatusBeforeAssign: jobStatus,
+        redispatchReasonCode: null,
+      });
+    }
+  });
+
+  it("handles a race into timed_out/dispatch_timeout after rebind with exactly one redispatch", async () => {
+    const ports = createStageBPorts();
+    const readBase = ports.readDispatchJobState;
+    let reads = 0;
+    ports.readDispatchJobState = async (o, j) => {
+      reads++;
+      if (reads === 1) {
+        return readBase(o, j);
+      }
+      if (reads === 2) {
+        ports.state.orderStatus = "dispatch_timeout";
+        ports.state.jobStatus = "timed_out";
+        ports.state.lastDispatchFailureReason = "matching_timeout";
+      }
+      return readBase(o, j);
+    };
+    const result = await runR14StageBRenewalLifecycle(ports);
+    expect(ports.redispatchCalls).toHaveLength(1);
+    expect(ports.redispatchCalls[0]?.reasonCode).toBe("dispatch_timeout");
+    expect(result.postRenewalVerification.dispatchRecoveryAction).toBe(
+      "redispatched",
+    );
+    expect(result.postRenewalVerification.activeDispatchJobId).toBe(
+      "job_stage_b_redispatched_002",
+    );
+  });
+
+  it("fails closed when the order becomes cancelled between pre-rebind check and post-heartbeat recheck", async () => {
+    const ports = createStageBPorts();
+    const readBase = ports.readDispatchJobState;
+    let reads = 0;
+    ports.readDispatchJobState = async (o, j) => {
+      reads++;
+      if (reads === 2) {
+        ports.state.orderStatus = "cancelled";
+        ports.state.jobStatus = "closed";
+      }
+      return readBase(o, j);
+    };
+    await expect(runR14StageBRenewalLifecycle(ports)).rejects.toThrow(
+      /r14-stage-b:dispatch-job-or-order-terminal-before-assign/,
+    );
+    expect(ports.redispatchCalls).toEqual([]);
+  });
+
+  it.each([
+    {
+      label: "cancelled order",
+      state: { orderStatus: "cancelled", jobStatus: "closed" },
+      stage: "r14-stage-b:dispatch-job-or-order-terminal-before-assign",
+    },
+    {
+      label: "completed order",
+      state: { orderStatus: "completed", jobStatus: "closed" },
+      stage: "r14-stage-b:dispatch-job-or-order-terminal-before-assign",
+    },
+    {
+      label: "proof_pending order",
+      state: { orderStatus: "proof_pending", jobStatus: "assigned" },
+      stage: "r14-stage-b:dispatch-job-or-order-terminal-before-assign",
+    },
+    {
+      label: "exception_hold orderStatus",
+      state: { orderStatus: "exception_hold", jobStatus: "failed" },
+      stage: "r14-stage-b:dispatch-order-exception-hold",
+    },
+    {
+      label: "exception_hold reservationHoldStatus",
+      state: {
+        orderStatus: "redispatch_required",
+        jobStatus: "queued",
+        reservationHoldStatus: "exception_hold",
+      },
+      stage: "r14-stage-b:dispatch-order-exception-hold",
+    },
+    {
+      label: "assigned active trip",
+      state: { orderStatus: "assigned", jobStatus: "assigned" },
+      stage: "r14-stage-b:dispatch-job-or-order-terminal-before-assign",
+    },
+    {
+      label: "driver_accepted active trip",
+      state: { orderStatus: "driver_accepted", jobStatus: "assigned" },
+      stage: "r14-stage-b:dispatch-job-or-order-terminal-before-assign",
+    },
+    {
+      label: "enroute_pickup active trip",
+      state: { orderStatus: "enroute_pickup", jobStatus: "assigned" },
+      stage: "r14-stage-b:dispatch-job-or-order-terminal-before-assign",
+    },
+    {
+      label: "arrived_pickup active trip",
+      state: { orderStatus: "arrived_pickup", jobStatus: "assigned" },
+      stage: "r14-stage-b:dispatch-job-or-order-terminal-before-assign",
+    },
+    {
+      label: "on_trip active trip",
+      state: { orderStatus: "on_trip", jobStatus: "assigned" },
+      stage: "r14-stage-b:dispatch-job-or-order-terminal-before-assign",
+    },
+    {
+      label: "recording_pending order",
+      state: { orderStatus: "recording_pending", jobStatus: "matching" },
+      stage: "r14-stage-b:dispatch-job-or-order-terminal-before-assign",
+    },
+    {
+      label: "dispatch_failed order",
+      state: { orderStatus: "dispatch_failed", jobStatus: "failed" },
+      stage: "r14-stage-b:dispatch-job-or-order-terminal-before-assign",
+    },
+    {
+      label: "closed job on open order",
+      state: { orderStatus: "ready_for_dispatch", jobStatus: "closed" },
+      stage: "r14-stage-b:dispatch-job-or-order-terminal-before-assign",
+    },
+    {
+      label: "redispatch_required job",
+      state: {
+        orderStatus: "redispatch_required",
+        jobStatus: "redispatch_required",
+      },
+      stage: "r14-stage-b:dispatch-job-or-order-terminal-before-assign",
+    },
+    {
+      label: "cross-family mismatch no_supply + dispatch_timeout",
+      state: { orderStatus: "dispatch_timeout", jobStatus: "no_supply" },
+      stage: "r14-stage-b:dispatch-job-or-order-terminal-before-assign",
+    },
+    {
+      label: "cross-family mismatch timed_out + delayed_queue",
+      state: { orderStatus: "delayed_queue", jobStatus: "timed_out" },
+      stage: "r14-stage-b:dispatch-job-or-order-terminal-before-assign",
+    },
+    {
+      label: "foreign orderId",
+      state: {
+        orderId: "order_foreign_999",
+        orderStatus: "ready_for_dispatch",
+        jobStatus: "matching",
+      },
+      stage: "r14-stage-b:dispatch-state-scope-mismatch",
+    },
+    {
+      label: "foreign dispatchJobId",
+      state: {
+        dispatchJobId: "job_foreign_999",
+        orderStatus: "ready_for_dispatch",
+        jobStatus: "matching",
+      },
+      stage: "r14-stage-b:dispatch-state-scope-mismatch",
+    },
+    {
+      label: "foreign jobOrderId",
+      state: {
+        jobOrderId: "order_foreign_999",
+        orderStatus: "ready_for_dispatch",
+        jobStatus: "matching",
+      },
+      stage: "r14-stage-b:dispatch-state-scope-mismatch",
+    },
+    {
+      label: "concurrent other open job conflict",
+      state: {
+        orderStatus: "delayed_queue",
+        jobStatus: "no_supply",
+        otherOpenJobIds: ["job_concurrent_002"],
+      },
+      stage: "r14-stage-b:dispatch-state-conflict",
+    },
+    {
+      label: "unknown/secret status and failure reason",
+      state: {
+        orderStatus: "Bearer secret-order-status",
+        jobStatus: "https://leak.example/status",
+        lastDispatchFailureReason: "eyJhbGciOiJIUzI1NiJ9.payload.sig",
+      },
+      stage: "r14-stage-b:dispatch-job-or-order-unknown-status",
+    },
+  ])(
+    "rejects $label without rebinding or redispatching",
+    async ({ state, stage }) => {
+      const ports = createStageBPorts();
+      const observations: R14DispatchStateObservation[] = [];
+      ports.onDispatchStateObserved = (obs) => observations.push(obs);
+      ports.readDispatchJobState = async () => state;
+      await expect(runR14StageBRenewalLifecycle(ports)).rejects.toThrow(stage);
+      expect(ports.state.driverBound).toBe(false);
+      expect(ports.state.heartbeatSent).toBe(false);
+      expect(ports.redispatchCalls).toEqual([]);
+      expect(observations).toHaveLength(1);
+      expect(observations[0]?.action).toBe("rejected");
+      expect(observations[0]?.code).not.toMatch(/Bearer|https?:|eyJ/);
+      expect(formatR14AllowlistedDispatchFailureReason("Bearer secret")).toBe(
+        "UNALLOWLISTED",
+      );
+      expect(formatR14AllowlistedDispatchStateCode(state)).toBe(
+        observations[0]?.code,
+      );
+      expect(
+        classifyR14DispatchState(state, {
+          orderId: ports.orderId,
+          dispatchJobId: ports.dispatchJobId,
+        }),
+      ).toEqual({ decision: "reject", stage });
+    },
+  );
+
+  it("rejects bad redispatch receipts, missing port, and non-reusable post-redispatch states with NO retry loop", async () => {
+    // Missing port
+    const missingPort = createStageBPorts();
+    missingPort.state.orderStatus = "delayed_queue";
+    missingPort.state.jobStatus = "no_supply";
+    delete missingPort.redispatchOrder;
+    await expect(runR14StageBRenewalLifecycle(missingPort)).rejects.toThrow(
+      /r14-stage-b:redispatch-port-required/,
+    );
+
+    // Same dispatchJobId returned
+    const sameJob = createStageBPorts();
+    sameJob.state.orderStatus = "delayed_queue";
+    sameJob.state.jobStatus = "no_supply";
+    sameJob.redispatchOrder = vi.fn(async () => ({
+      dispatchJobId: sameJob.dispatchJobId,
+      status: "matching",
+    }));
+    await expect(runR14StageBRenewalLifecycle(sameJob)).rejects.toThrow(
+      /r14-stage-b:redispatch-new-job-id-invalid/,
+    );
+    expect(sameJob.redispatchOrder).toHaveBeenCalledTimes(1);
+
+    // Wrong orderId in receipt
+    const wrongOrder = createStageBPorts();
+    wrongOrder.state.orderStatus = "delayed_queue";
+    wrongOrder.state.jobStatus = "no_supply";
+    wrongOrder.redispatchOrder = vi.fn(async () => ({
+      dispatchJobId: "job_new_002",
+      status: "matching",
+      orderId: "order_foreign",
+    }));
+    await expect(runR14StageBRenewalLifecycle(wrongOrder)).rejects.toThrow(
+      /r14-stage-b:redispatch-order-mismatch/,
+    );
+
+    // Post-redispatch still no_supply -> fail immediately without retrying
+    const stillNoSupply = createStageBPorts();
+    stillNoSupply.state.orderStatus = "delayed_queue";
+    stillNoSupply.state.jobStatus = "no_supply";
+    const redispatchSpy = vi.fn(async (command: R14RedispatchCommand) => {
+      stillNoSupply.redispatchCalls.push(command);
+      return { dispatchJobId: "job_new_002", status: "no_supply" };
+    });
+    stillNoSupply.redispatchOrder = redispatchSpy;
+    await expect(runR14StageBRenewalLifecycle(stillNoSupply)).rejects.toThrow(
+      /r14-stage-b:redispatched-job-not-reusable/,
+    );
+    expect(redispatchSpy).toHaveBeenCalledTimes(1);
+
+    // Post-redispatch conflict (other open job)
+    const postConflict = createStageBPorts();
+    postConflict.state.orderStatus = "dispatch_timeout";
+    postConflict.state.jobStatus = "timed_out";
+    postConflict.redispatchOrder = vi.fn(async () => {
+      postConflict.state.orderStatus = "redispatch_required";
+      postConflict.state.jobStatus = "matching";
+      postConflict.state.otherOpenJobIds = ["job_extra_open"];
+      return { dispatchJobId: "job_new_002", status: "matching" };
+    });
+    await expect(runR14StageBRenewalLifecycle(postConflict)).rejects.toThrow(
+      /r14-stage-b:dispatch-state-conflict/,
+    );
+  });
+
+  it("stops before any renewal draft when readInitialDispatchState observes a terminal order", async () => {
+    const ports = createStageBPorts();
+    ports.state.orderStatus = "cancelled";
+    ports.state.jobStatus = "closed";
+    ports.readInitialDispatchState = ports.readDispatchJobState;
+    const createSpy = vi.spyOn(ports, "createFleetRenewalDraft");
+    await expect(runR14StageBRenewalLifecycle(ports)).rejects.toThrow(
+      /r14-stage-b:dispatch-job-or-order-terminal-before-assign/,
+    );
+    expect(createSpy).not.toHaveBeenCalled();
+    expect(ports.state.driverBound).toBe(false);
+    expect(ports.redispatchCalls).toEqual([]);
+  });
+});
+
+describe("R14 actual owned-business.spec.ts caller redispatch and active dispatchJobId propagation", () => {
+  const sourceText = readFileSync(
+    resolve("tests/e2e/owned-referral-business-journey/owned-business.spec.ts"),
+    "utf8",
+  );
+  const shipped = compileActualStageB(sourceText);
+
+  it.each([
+    {
+      label: "no_supply + delayed_queue",
+      orderStatus: "delayed_queue",
+      jobStatus: "no_supply",
+      lastDispatchFailureReason: "no_eligible_supply",
+      expectedReasonCode: "no_supply_available",
+    },
+    {
+      label: "timed_out + dispatch_timeout",
+      orderStatus: "dispatch_timeout",
+      jobStatus: "timed_out",
+      lastDispatchFailureReason: "matching_timeout",
+      expectedReasonCode: "dispatch_timeout",
+    },
+  ])(
+    "recovers $label through the compiled caller, verifies all step codes, and propagates active dispatchJobId",
+    async ({
+      orderStatus,
+      jobStatus,
+      lastDispatchFailureReason,
+      expectedReasonCode,
+    }) => {
+      const opsCalls: Array<{ path: string; options?: CallOptions }> = [];
+      const run = await runActualStageBCaller(shipped, {
+        prepare: (sim) => {
+          sim.state.orderStatus = orderStatus;
+          sim.state.jobStatus = jobStatus;
+          sim.state.lastDispatchFailureReason = lastDispatchFailureReason;
+        },
+        onOpsControl: async (path, callOptions) => {
+          opsCalls.push(
+            callOptions === undefined
+              ? { path }
+              : { path, options: callOptions },
+          );
+          return undefined;
+        },
+      });
+      expect(run.error).toBeUndefined();
+      expect(run.draftPosts).toBe(3);
+      expect(
+        opsCalls.some(
+          (c) => c.path === "/dispatch/tasks?orderId=order_stage_b_main_001",
+        ),
+      ).toBe(true);
+      const redispatchCall = opsCalls.find(
+        (c) => c.path === "/orders/order_stage_b_main_001/redispatch",
+      );
+      expect(redispatchCall).toBeDefined();
+      expect(redispatchCall?.options?.method).toBe("POST");
+      expect(redispatchCall?.options?.headers?.["Idempotency-Key"]).toBe(
+        `${nonce}-r14-stage-b-redispatch`,
+      );
+      expect(redispatchCall?.options?.body).toMatchObject({
+        reasonCode: expectedReasonCode,
+        expectedAssignmentVersion: 0,
+        idempotencyKey: `${nonce}-r14-stage-b-redispatch`,
+      });
+      expect(
+        opsCalls.some(
+          (c) =>
+            c.path ===
+            "/dispatch/tasks/job_stage_b_redispatched_002/candidates?includeIneligible=true",
+        ),
+      ).toBe(true);
+      expect(
+        opsCalls.some((c) =>
+          c.path.includes("job_stage_b_main_001/candidates"),
+        ),
+      ).toBe(false);
+      expect(run.receipt.r14StageB).toMatchObject({
+        schema: R14_STAGE_B_SCHEMA,
+        postRenewalVerification: {
+          activeDispatchJobId: "job_stage_b_redispatched_002",
+          dispatchRecoveryAction: "redispatched",
+          preRecoveryOrderStatus: orderStatus,
+          preRecoveryJobStatus: jobStatus,
+          preRecoveryFailureReason: lastDispatchFailureReason,
+          redispatchReasonCode: expectedReasonCode,
+        },
+      });
+      const verified = stepsWithCode(run.events, "VERIFIED");
+      expect(new Set(verified.map((step) => step.split(":").at(-1)))).toEqual(
+        new Set(R14_STAGE_B_STEP_CODES),
+      );
+      expect(run.events).toContainEqual({
+        stage: "r14-stage-b-post-redispatch-readback-dispatch-state",
+        orderId: "order_stage_b_main_001",
+        code: `order=redispatch_required|job=matching|reason=${expectedReasonCode}`,
+        result: "observed",
+      });
+    },
+  );
+
+  it("keeps r14StageB null, retains de-identified dispatch state events, stops before drafts on terminal initial state, and runs cleanup", async () => {
+    const run = await runActualStageBCaller(shipped, {
+      prepare: (sim) => {
+        sim.state.orderStatus = "cancelled";
+        sim.state.jobStatus = "closed";
+      },
+    });
+    expect(run.error).toBeInstanceOf(JourneyFailure);
+    expect((run.error as JourneyFailure).stage).toBe(
+      "r14-stage-b:dispatch-job-or-order-terminal-before-assign",
+    );
+    expect(run.draftPosts).toBe(0);
+    expect(run.receipt.r14StageB).toBeNull();
+    expect(run.receipt.completed).toBe(false);
+    expect(run.events).toContainEqual({
+      stage: "r14-stage-b-pre-renewal-initial-dispatch-state",
+      orderId: "order_stage_b_main_001",
+      code: "order=cancelled|job=closed|reason=NONE",
+      result: "failed",
+    });
+    expect(run.events.map((event) => event.stage).slice(-4)).toEqual(
+      ORIGINAL_CLEANUP,
+    );
+  });
+
+  it("propagates the effective redispatched dispatchJobId from runExistingR14 into POST /dispatch/assign and assertCurrentTask in owned-business.spec.ts", async () => {
+    let assignedBody: Record<string, unknown> | undefined;
+    const flow = extractActualDriverFlow(sourceText)({
+      orderId: "order_stage_b_main_001",
+      driverId,
+      vehicleId,
+      dispatched: { status: "no_supply" },
+      initialDispatchJobId: "job_initial_001",
+      candidates: { items: [] },
+      records,
+      text,
+      requireFact,
+      assertOwnPair,
+      runExistingR14: async () => ({
+        dispatchJobId: "job_redispatched_002",
+        candidates: [
+          {
+            driverId,
+            vehicleId,
+            serviceBuckets: ["business_dispatch"],
+            eligibilityDecision: "eligible",
+            hardReasonCodes: [],
+            etaMinutes: 5,
+          },
+        ],
+      }),
+      opsControl: async (path: string, callOptions?: CallOptions) => {
+        expect(path).toBe("/dispatch/assign");
+        assignedBody = callOptions?.body as Record<string, unknown>;
+      },
+      nonce: "nonce-prop-test",
+    });
+    await flow.dispatchAndAssign();
+    expect(assignedBody).toEqual({
+      dispatchJobId: "job_redispatched_002",
+      driverId,
+      vehicleId,
+    });
+
+    // Also compile and execute the shipped assertCurrentTask closure against both
+    // the new effective job (passes) and the old initial job (fails).
+    const parsed = ts.createSourceFile(
+      "owned-business.spec.ts",
+      sourceText,
+      ts.ScriptTarget.Latest,
+      true,
+    );
+    let assertFnText = "";
+    const findAssert = (node: ts.Node) => {
+      if (
+        ts.isVariableDeclaration(node) &&
+        node.name.getText(parsed) === "assertCurrentTask" &&
+        node.initializer
+      ) {
+        assertFnText = node.initializer.getText(parsed);
+      }
+      ts.forEachChild(node, findAssert);
+    };
+    findAssert(parsed);
+    expect(assertFnText).not.toBe("");
+    const compiledAssert = ts.transpileModule(`return (${assertFnText});`, {
+      compilerOptions: {
+        target: ts.ScriptTarget.ES2022,
+        module: ts.ModuleKind.None,
+      },
+    }).outputText;
+    const makeAssert = (taskDispatchJobId: string) =>
+      (
+        new Function("bindings", `with (bindings) { ${compiledAssert} }`)({
+          taskId: "task_001",
+          assignmentId: "asgn_001",
+          dispatchJobId: "job_redispatched_002",
+          ownTask: {
+            orderId: "order_stage_b_main_001",
+            driverId,
+            vehicleId,
+            taskId: "task_001",
+          },
+          assertTask: () => undefined,
+          requireFact,
+          call: async () => ({
+            taskId: "task_001",
+            orderId: "order_stage_b_main_001",
+            driverId,
+            vehicleId,
+            assignmentId: "asgn_001",
+            dispatchJobId: taskDispatchJobId,
+          }),
+        }) as () => Promise<Record<string, unknown>>
+      )();
+    await expect(makeAssert("job_redispatched_002")).resolves.toMatchObject({
+      dispatchJobId: "job_redispatched_002",
+    });
+    await expect(makeAssert("job_initial_001")).rejects.toThrow(
+      /stable own dispatch assignment/,
+    );
   });
 });
