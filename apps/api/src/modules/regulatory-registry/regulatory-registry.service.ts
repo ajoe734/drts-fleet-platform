@@ -2001,8 +2001,24 @@ export class RegulatoryRegistryService
         "2099-12-31T23:59:59.000Z";
       this.assertTimeRange(startAt, endAt);
 
+      // The new contract and the official vehicle must carry the same service
+      // categories: dispatch reads them from the vehicle, not the contract.
+      const submittedServiceCodes =
+        command.vehicleDraft?.supportedServiceProductCodes;
+      const renewedServiceBuckets = submittedServiceCodes?.length
+        ? mapServiceProductCodesToBuckets(submittedServiceCodes)
+        : null;
+      if (renewedServiceBuckets) {
+        state.vehicle.supportedServiceBuckets = renewedServiceBuckets;
+      }
+
       const newContractId = `contract_${randomUUID()}`;
-      const priorContract = state.contracts[0] ?? null;
+      const currentContractId =
+        state.vehicle.supplyLifecycle.contract.contractId;
+      const priorContract =
+        state.contracts.find((c) => c.contractId === currentContractId) ??
+        state.contracts[0] ??
+        null;
       createdContract = this.applyContractLifecycle(
         {
           contractId: newContractId,
@@ -2014,13 +2030,10 @@ export class RegulatoryRegistryService
             command.vehicleDraft?.businessArea ??
             priorContract?.operatingAreaId ??
             state.vehicle.operatingArea,
-          serviceScope: command.vehicleDraft?.supportedServiceProductCodes
-            ?.length
-            ? mapServiceProductCodesToBuckets(
-                command.vehicleDraft.supportedServiceProductCodes,
-              ).join(",")
-            : priorContract?.serviceScope ||
-              state.vehicle.supportedServiceBuckets.join(","),
+          serviceScope:
+            renewedServiceBuckets?.join(",") ||
+            priorContract?.serviceScope ||
+            state.vehicle.supportedServiceBuckets.join(","),
           startAt,
           endAt,
           status: "active",
