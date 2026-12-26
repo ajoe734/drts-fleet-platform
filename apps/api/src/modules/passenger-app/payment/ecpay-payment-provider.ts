@@ -131,17 +131,24 @@ function parsePositiveWholeTwd(raw: unknown): number | null {
 
 /**
  * CreateBindCard credential/token error codes.
- * Removed confirmed card-decline codes (`10100250`, `10100251` 卡片過期,
- * `10100256` 被盜用卡) and unverified `10100050` ("Parameter Error") /
- * `10100051` so unknown/decline codes are not misclassified as token errors.
+ * Per official ECPay `/35601` (bind result notification), `10100251` and
+ * `10100256` mean "卡片已失效，請客戶更換卡片重新交易" during binding, so they
+ * remain mapped to `card_declined` (not `invalid_credential`). During
+ * bound-card payment per official ECPay `/40262`, ECPay auto-unbinds them, so
+ * capture/payment notification maps them to `invalid_method`.
+ * `10100250` and unverified `10100050` ("Parameter Error") / `10100051` are
+ * also removed so unknown/decline codes are not misclassified as token errors.
  */
 const BIND_INVALID_CREDENTIAL_CODES: ReadonlySet<number> = new Set();
 
 /**
  * CreateBindCard member bound-card-limit error codes (max 5 cards per member).
- * Removed confirmed lost-card decline code `10100255` (報失卡) and unverified
- * `10100257` / `10200136`; exact ECPay vendor limit code remains pending
- * Stage/official merchant-portal verification.
+ * Per official ECPay `/35601`, `10100255` means "卡片已失效，請客戶更換卡片重新交易"
+ * during binding (not a 5-card limit, so binding maps it to `card_declined`;
+ * during bound-card payment per `/40262`, ECPay auto-unbinds it so
+ * capture/payment notification maps it to `invalid_method`). Unverified
+ * `10100257` / `10200136` are also removed; exact ECPay vendor limit code
+ * remains pending Stage/official merchant-portal verification.
  */
 const BIND_CARD_LIMIT_EXCEEDED_CODES: ReadonlySet<number> = new Set();
 
@@ -156,14 +163,19 @@ function isCardLimitExceeded(rtnCode: number, rtnMsg: string): boolean {
 
 /**
  * CreatePaymentWithCardID / payment-notification codes confirmed to mean the
- * `BindCardID` itself is invalid/missing (not an issuer decline).
+ * `BindCardID` itself is invalid/missing or auto-unbound (not an issuer decline).
  * - `5100088`: "The BindCard does not exist." (ECPay Stage run 51726694004)
+ * - `10100251`, `10100255`, `10100256`: "卡片已失效，系統已自動解綁，請客戶重新綁卡後再交易"
+ *   (official ECPay `/40262` bound-card payment notification).
  * Removed confirmed misclassifications (issuer/authorization declines, not
  * invalid BindCardID): `10100058` ("Pay fail"), `10100252` ("額度不足"),
  * `10100253` (issuer decline), `10100254` ("請聯繫發卡行確認交易限制").
  */
 export const ECPAY_CAPTURE_INVALID_METHOD_CODES: ReadonlySet<number> = new Set([
   5100088, // The BindCard does not exist. (Stage 51726694004)
+  10100251, // 卡片已失效，系統已自動解綁，請客戶重新綁卡後再交易 (official /40262)
+  10100255, // 卡片已失效，系統已自動解綁，請客戶重新綁卡後再交易 (official /40262)
+  10100256, // 卡片已失效，系統已自動解綁，請客戶重新綁卡後再交易 (official /40262)
 ]);
 
 export const ECPAY_UNAVAILABLE_CODES: ReadonlySet<number> = new Set([
@@ -174,7 +186,7 @@ export const ECPAY_UNAVAILABLE_CODES: ReadonlySet<number> = new Set([
 
 export const ECPAY_CAPTURE_PENDING_CONFIRMATION_CODES: ReadonlySet<number> =
   new Set([
-    10300066, // 交易結果待確認 (awaiting QueryTrade confirmation; not a terminal decline)
+    10300066, // 交易結果待確認 (awaiting confirmation on both /35601 bind and /40262 capture/payment/QueryTrade; not a terminal failure)
   ]);
 
 const SHARED_DECLINED_BIND_CARD_IDS = new Map<
@@ -840,6 +852,8 @@ export class EcpayPaymentProvider implements PaymentProviderPort {
         }
       }
       result = bound;
+    } else if (ECPAY_CAPTURE_PENDING_CONFIRMATION_CODES.has(rtnCode)) {
+      result = { status: "pending" };
     } else if (
       isCardLimitExceeded(
         rtnCode,
@@ -1064,33 +1078,30 @@ export class EcpayPaymentProvider implements PaymentProviderPort {
         (key) => deriveEcpayMerchantTradeNo(key) === merchantTradeNo,
       ),
     );
-    const hasPaymentTradeFields =
-      orderInfo?.TradeStatus !== undefined ||
-      data.TradeStatus !== undefined ||
-      data.SimulatePaid !== undefined ||
-      orderInfo?.SimulatePaid !== undefined;
+    // Official ECPay /35601 (bind result notification) carries MerchantMemberID
+    // and BindCardID (even when BindCardID is null/empty or OrderInfo.TradeStatus
+    // is present); official /40262 (bound-card payment notification) carries neither.
+    const hasBindCardIdField =
+      data.BindCardID !== undefined || cardInfo?.BindCardID !== undefined;
     const isBindNotification =
       bound !== null ||
       hasBindCardId ||
       isKnownBindTrade ||
       data.BindCardPayToken !== undefined ||
-      (!hasPaymentTradeFields &&
-        !isKnownCaptureTrade &&
-        !ECPAY_CAPTURE_INVALID_METHOD_CODES.has(rtnCode) &&
-        !ECPAY_CAPTURE_PENDING_CONFIRMATION_CODES.has(rtnCode) &&
-        (data.BindCardID !== undefined ||
-          cardInfo?.BindCardID !== undefined ||
-          (merchantMemberId !== null && rtnCode !== 1)));
+      (!isKnownCaptureTrade &&
+        (hasBindCardIdField || merchantMemberId !== null));
 
     if (isBindNotification) {
       const bindResult: PaymentBindResult =
         rtnCode === 1 && bound
           ? bound
-          : isCardLimitExceeded(rtnCode, rtnMsg)
-            ? { status: "failed", error: "card_limit_exceeded" }
-            : BIND_INVALID_CREDENTIAL_CODES.has(rtnCode)
-              ? { status: "failed", error: "invalid_credential" }
-              : { status: "failed", error: "card_declined" };
+          : ECPAY_CAPTURE_PENDING_CONFIRMATION_CODES.has(rtnCode)
+            ? { status: "pending" }
+            : isCardLimitExceeded(rtnCode, rtnMsg)
+              ? { status: "failed", error: "card_limit_exceeded" }
+              : BIND_INVALID_CREDENTIAL_CODES.has(rtnCode)
+                ? { status: "failed", error: "invalid_credential" }
+                : { status: "failed", error: "card_declined" };
 
       let pendingBinding = merchantTradeNo
         ? this.pendingBindingsByTradeNo.get(merchantTradeNo)
@@ -1160,8 +1171,29 @@ export class EcpayPaymentProvider implements PaymentProviderPort {
       };
     }
 
-    const simulatePaid =
-      parseEcpayRtnCode(data.SimulatePaid ?? orderInfo?.SimulatePaid ?? 0) ?? 0;
+    const hasDataSimulatePaid = data.SimulatePaid !== undefined;
+    const hasOrderSimulatePaid = orderInfo?.SimulatePaid !== undefined;
+    const dataSimulatePaid = hasDataSimulatePaid
+      ? parseEcpayRtnCode(data.SimulatePaid)
+      : null;
+    const orderSimulatePaid = hasOrderSimulatePaid
+      ? parseEcpayRtnCode(orderInfo!.SimulatePaid)
+      : null;
+    const simulatePaidConflict =
+      hasDataSimulatePaid &&
+      hasOrderSimulatePaid &&
+      (dataSimulatePaid === null ||
+        orderSimulatePaid === null ||
+        dataSimulatePaid !== orderSimulatePaid);
+    const simulatePaid = hasDataSimulatePaid
+      ? dataSimulatePaid
+      : hasOrderSimulatePaid
+        ? orderSimulatePaid
+        : 0;
+    const simulatePaidInvalid =
+      simulatePaidConflict ||
+      simulatePaid === null ||
+      (simulatePaid !== 0 && simulatePaid !== 1);
     const hasOrderTradeStatus =
       orderInfo?.TradeStatus !== undefined &&
       orderInfo.TradeStatus !== null &&
@@ -1184,13 +1216,14 @@ export class EcpayPaymentProvider implements PaymentProviderPort {
       : null;
 
     let paymentResult: MoneyResult;
-    if (simulatePaid === 1 && !this.sandbox) {
+    if (!simulatePaidConflict && simulatePaid === 1 && !this.sandbox) {
       paymentResult = {
         status: "failed",
         error: "invalid_method",
         retryable: false,
       };
     } else if (
+      simulatePaidInvalid ||
       tradeStatusConflict ||
       (hasExplicitTradeStatus && tradeStatus === null)
     ) {

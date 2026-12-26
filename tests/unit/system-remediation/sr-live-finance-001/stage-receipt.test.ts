@@ -2543,5 +2543,36 @@ describe("SR-LIVE-FINANCE-001-DEV-5 Stage receipt set: one run judged together",
       expect(res.items.scenarios.declined.status).toBe("rejected");
       expectNothingAccepted(res);
     }
+
+    // 4. All /40262 auto-unbound codes (5100088, 10100251, 10100255, 10100256)
+    // correlate offline only with invalid_method and reject card_declined.
+    for (const code of [5100088, 10100251, 10100255, 10100256]) {
+      const okReceipt = makeFixed();
+      okReceipt.calls[0].rtnCode = code;
+      okReceipt.decline.providerRtnCode = code;
+      const okResult = loadPath(writeEvidence(okReceipt));
+      expect(okResult.items.scenarios.declined).toEqual({
+        status: "correlated_offline",
+        codes: [],
+      });
+      expectNothingAccepted(okResult);
+
+      const wrongErrReceipt = makeFixed();
+      wrongErrReceipt.calls[0].rtnCode = code;
+      wrongErrReceipt.decline.providerRtnCode = code;
+      wrongErrReceipt.paymentOutcome.errorCode = "card_declined";
+      wrongErrReceipt.decline.ledgerErrorCode = "card_declined";
+      stepOutcome(wrongErrReceipt, "08_capture_with_card_id").ledgerErrorCode =
+        "card_declined";
+      wrongErrReceipt.steps.find(
+        (s: Json) => s.name === "08_capture_with_card_id",
+      ).error = "capture_failed:card_declined";
+      const wrongErrResult = loadPath(writeEvidence(wrongErrReceipt));
+      expect(wrongErrResult.items.scenarios.declined).toEqual({
+        status: "rejected",
+        codes: ["pax_source_call_mismatch"],
+      });
+      expectNothingAccepted(wrongErrResult);
+    }
   });
 });

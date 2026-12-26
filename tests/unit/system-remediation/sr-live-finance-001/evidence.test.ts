@@ -22358,7 +22358,7 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
       error: null,
     });
 
-    it("requires 5100088 -> invalid_method and 10100252 -> card_declined consistently", () => {
+    it("requires /40262 auto-unbound codes (5100088, 10100251, 10100255, 10100256) -> invalid_method and decline codes (10100252, 10100254, 10100248) -> card_declined consistently", () => {
       for (const [rtnCode, rtnMsg, rightErr, wrongErr] of [
         [
           5100088,
@@ -22366,7 +22366,37 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
           "invalid_method",
           "card_declined",
         ],
+        [
+          10100251,
+          "卡片已失效，系統已自動解綁，請客戶重新綁卡後再交易",
+          "invalid_method",
+          "card_declined",
+        ],
+        [
+          10100255,
+          "卡片已失效，系統已自動解綁，請客戶重新綁卡後再交易",
+          "invalid_method",
+          "card_declined",
+        ],
+        [
+          10100256,
+          "卡片已失效，系統已自動解綁，請客戶重新綁卡後再交易",
+          "invalid_method",
+          "card_declined",
+        ],
         [10100252, "額度不足", "card_declined", "invalid_method"],
+        [
+          10100254,
+          "請聯繫發卡行確認交易限制",
+          "card_declined",
+          "invalid_method",
+        ],
+        [
+          10100248,
+          "請客戶聯繫發卡行確認原因",
+          "card_declined",
+          "invalid_method",
+        ],
       ] as const) {
         const okBundle = buildSyntheticBundle();
         const okDeclined = okBundle.scenarios[1]!;
