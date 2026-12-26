@@ -2333,12 +2333,10 @@ async function verifyRealPbxSameCallDispatch(params: {
         ).getTime();
         const rawNoticeMs = Date.parse(ev.notice.pbxEndedAt);
         const rawConsentMs = Date.parse(ev.pbxDtmf.occurredAt);
+        expect(rawNoticeMs).toBeGreaterThanOrEqual(legStartedMs);
         expect(rawConsentMs - ev.pbxDtmf.durationMs).toBeGreaterThan(
           rawNoticeMs,
         );
-        const deltaMs = rawConsentMs - rawNoticeMs;
-        const noticeAtMs = Math.max(rawNoticeMs, legStartedMs + 5);
-        const consentAtMs = noticeAtMs + deltaMs;
         consentSourceEventId = ev.pbxDtmf.sourceEventId;
 
         const noticeEvent = await sessionService.recordControlEvent({
@@ -2347,7 +2345,7 @@ async function verifyRealPbxSameCallDispatch(params: {
           source: PBX_RECORDING_EVIDENCE_SOURCE,
           providerAccountId: endpoint,
           sourceEventId: ev.notice.sourceEventId,
-          occurredAt: new Date(noticeAtMs).toISOString(),
+          occurredAt: ev.notice.pbxEndedAt,
           sequence: 1,
           mediaEpoch: 0,
           leaseEpoch: session.leaseEpoch,
@@ -2373,7 +2371,7 @@ async function verifyRealPbxSameCallDispatch(params: {
           source: PBX_RECORDING_EVIDENCE_SOURCE,
           providerAccountId: endpoint,
           sourceEventId: consentSourceEventId,
-          occurredAt: new Date(consentAtMs).toISOString(),
+          occurredAt: ev.pbxDtmf.occurredAt,
           sequence: 2,
           mediaEpoch: 0,
           leaseEpoch: session.leaseEpoch,
@@ -2403,7 +2401,6 @@ async function verifyRealPbxSameCallDispatch(params: {
         captureId: string;
         activeCursor: { sampleZeroUtc: string };
       }) {
-        const captureStartMs = Date.parse(armed.activeCursor.sampleZeroUtc);
         expect(
           await admission.verifyPairedRecordingDisclosure(
             admitted.lineCapability.claims,
@@ -2413,9 +2410,7 @@ async function verifyRealPbxSameCallDispatch(params: {
               consentSourceEventId,
               audioSha256: pairedSha,
               disclosureTextVersion: syntheticRecording.disclosureTextVersion,
-              captureStartedAt: new Date(
-                Math.max(captureStartMs, Date.now()),
-              ).toISOString(),
+              captureStartedAt: armed.activeCursor.sampleZeroUtc,
               asteriskId,
             },
           ),
@@ -2819,16 +2814,7 @@ async function verifyRealPbxSameCallDispatch(params: {
     };
 
     const current = await sessionService.getSession(sessionId);
-    const legConsentRow = await database.query<{ occurred_at: Date | string }>(
-      `SELECT occurred_at FROM voice.session_event WHERE source_event_id = $1`,
-      [consentSourceEventId],
-    );
-    const storedConsentMs = new Date(
-      legConsentRow.rows[0]!.occurred_at,
-    ).getTime();
-    closeAtIso = new Date(
-      Math.max(Date.parse(workerFinal.utcEnd), storedConsentMs + 500),
-    ).toISOString();
+    closeAtIso = pbxRun.stasisEnd.occurredAt;
     closedEventId = randomUUID();
     const close = {
       voiceSessionId: sessionId,
@@ -2952,6 +2938,10 @@ async function verifyRealPbxSameCallDispatch(params: {
       dtmfDigit: pbxRun.pbxDtmf.digit,
       dtmfDurationMs: pbxRun.pbxDtmf.durationMs,
       dtmfAfterSpeechId: pbxRun.dtmfSent.afterSpeechId,
+      dtmfAfterNoticeMs:
+        Date.parse(pbxRun.pbxDtmf.occurredAt) -
+        pbxRun.pbxDtmf.durationMs -
+        Date.parse(pbxRun.notice.pbxEndedAt),
       pairedCaptureEndMs: workerFinal.endMs,
       pairedCaptureUtcStart: workerFinal.utcStart,
       pairedCaptureUtcEnd: workerFinal.utcEnd,
