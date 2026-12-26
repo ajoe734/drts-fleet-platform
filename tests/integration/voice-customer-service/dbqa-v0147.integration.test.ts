@@ -47,6 +47,8 @@ import type { VoiceHandoffService } from "../../../apps/api/src/modules/voice-bo
 import { VoiceRetentionService } from "../../../apps/api/src/modules/voice-booking/voice-retention.service";
 import { VoiceSessionRepository } from "../../../apps/api/src/modules/voice-booking/voice-session.repository";
 import { VoiceSessionService } from "../../../apps/api/src/modules/voice-booking/voice-session.service";
+import { replayR02 } from "./dbqa-r02-replay";
+import { digest } from "./dbqa-r02-readback";
 import { voiceCommandFixture } from "../../support/voice-booking-command-fixture";
 
 const require = createRequire(
@@ -735,16 +737,19 @@ describe.skipIf(!connectionString)(
         constraint: "uq_voice_intent_session_operation_ref",
       });
 
+      const transactions = await replayR02(admin, connectionString!);
       evidenceRecords.push({
         caseId: "VA-R02",
         status: "passed",
         details: {
-          bookingCommandId: firstAccept.commandId,
-          orderId: firstRun.orderId,
-          actionCategoriesDeduped: categories.length,
+          bookingCommandId: digest(firstAccept.commandId),
+          orderId: digest(firstRun.orderId!),
+          statePortEffects: categories.map((item) => item.effect),
+          actionCategoriesDeduped: transactions.actions.length,
+          ...transactions,
         },
       });
-    });
+    }, 200_000);
 
     it("VA-R04: post-commit timeout is reconciled via get_operation_status without issuing a duplicate key", async () => {
       const taskRef = `task_r04_${randomUUID().slice(0, 8)}`;
