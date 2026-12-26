@@ -91,7 +91,7 @@ describe("UV-EXEC-026: OpenAI Realtime Single Candidate Selection & Protocol Fix
     expect(created.type).toBe("session.created");
     expect(created.session.modalities).toEqual(["text", "audio"]);
     expect(created.session.voice).toBe("shimmer");
-    expect(created.session.tools).toHaveLength(19);
+    expect(created.session.tools).toHaveLength(20);
 
     // Client event: session.update
     adapter.sendClientEvent({
@@ -271,7 +271,7 @@ describe("UV-EXEC-026: Tool Gateway, In-Flight Correction & Transaction Proof", 
         name: "unauthorized_admin_tool",
         arguments: "{}",
       }),
-    ).toThrow("violates 19-tool schema");
+    ).toThrow("violates 20-tool schema");
 
     // 2. Missing required parameters
     expect(() =>
@@ -285,7 +285,7 @@ describe("UV-EXEC-026: Tool Gateway, In-Flight Correction & Transaction Proof", 
         name: "resolve_location",
         arguments: "{}",
       }),
-    ).toThrow("violates 19-tool schema");
+    ).toThrow("violates 20-tool schema");
   });
 
   it("prevents direct database mutation: forbids model proposal from creating orders without confirmation gate", () => {

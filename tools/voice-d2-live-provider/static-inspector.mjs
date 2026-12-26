@@ -225,7 +225,7 @@ export function inspectVaA02(candidateRoot) {
   }));
 
   const allMapped =
-    toolNames.length === 19 &&
+    toolNames.length === 20 &&
     geminiUsesSharedCatalog &&
     openaiUsesSharedCatalog &&
     handlerMatrix.every((m) => m.in_registry && m.in_api_domain_ports);
