@@ -14,7 +14,7 @@ import {
 // single packets with all of it, and a return of a few packets fills no longer
 // window. A room that echoes more than it lets through hides the paths that
 // explain a window. Both were taken for the caller's answer.
-const TIMEOUT = 60_000;
+const TIMEOUT = 120_000;
 const questions = ["c02-booking-request", "b04-cancel"].map(recording);
 const readback = joined(recording("b03-change"), recording("g01-intersection"));
 // The questions as far as the call still remembers them, and the readback.
@@ -59,7 +59,7 @@ describe("what we said coming back", () => {
         returns(said, { count: 40, seed: 7, packets: [3, 4] }),
       );
       expect(count(all, "silent")).toBe(0);
-      expect(count(all, "kept")).toBeLessThanOrEqual(3);
+      expect(count(all, "kept")).toBeLessThanOrEqual(2);
     },
     TIMEOUT,
   );
@@ -72,7 +72,7 @@ describe("what we said coming back", () => {
         returns(said, { count: 60, seed: 1, packets: [9, 14], room: true }),
       );
       expect(count(all, "silent")).toBe(0);
-      expect(count(all, "kept")).toBeLessThanOrEqual(3);
+      expect(count(all, "kept")).toBeLessThanOrEqual(1);
     },
     TIMEOUT,
   );

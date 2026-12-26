@@ -1,4 +1,4 @@
-import { muLawToPcm16 } from "./audio-codec";
+import { muLawToPcm16, pcm16ToMuLaw } from "./audio-codec";
 
 const FRAME = 160; // 20 ms of mono G.711 μ-law at 8 kHz
 const MIN_INPUT = FRAME / 2;
@@ -2763,3 +2763,48 @@ export class ConfirmationEchoReference {
     this.#audible = false;
   }
 }
+
+/** Checks eight answers of noise against six seconds of noise. V8 only compiles
+ * this code to run fast once it has seen it at work. Without this, that is
+ * while the first caller of a process answers, and one packet of theirs takes
+ * 50 ms or more. Loading the module takes about 0.6 seconds longer instead,
+ * before the process has any call. */
+function warmUp() {
+  const words = 24;
+  let seed = 1;
+  let now = 0;
+  const noise = (packets: number, smooth: number) => {
+    let last = 0;
+    return Int16Array.from({ length: packets * FRAME }, (_, i) => {
+      seed = (seed * 48_271) % 2_147_483_647;
+      last = smooth * last + 6_000 * (seed / 2_147_483_647 - 0.5);
+      return last * (1 + Math.sin(i / 700));
+    });
+  };
+  const sent = noise(300, 0.9);
+  const reference = new RecentCarrierAudio().beginReadback();
+  for (let i = 0; i < sent.length; i += FRAME, now += 20)
+    reference.recordSent(pcm16ToMuLaw(sent.subarray(i, i + FRAME)), now);
+  for (let answer = 0; answer < 8; answer++) {
+    const heard = noise(words, 0.8);
+    // Noise alone leaves little to fit. Compiled for that, the code would have
+    // to be compiled again for a voice.
+    if (answer % 2)
+      heard.forEach((x, i) => (heard[i] = (x + sent[i + 42_000]!) / 2));
+    reference.resetAnswer();
+    for (let i = 0, quiet = 0; quiet <= 15; i++, now += 20) {
+      const voiced = i < words && i % 12 < 8;
+      const packet = heard.slice(i * FRAME, (i + 1) * FRAME);
+      quiet = voiced ? 0 : quiet + 1;
+      const verdict = reference.checkAnswerPacket(
+        voiced ? packet : new Int16Array(FRAME),
+        voiced,
+        now,
+        15 - quiet,
+      );
+      if (verdict !== false) break;
+    }
+  }
+  reference.dispose();
+}
+warmUp();
