@@ -50,8 +50,13 @@ for profile in register ip-auth; do
       ast 5s -rx 'dialplan show from-carrier-trunk' >/tmp/pilot-dialplan
       ast 5s -rx 'pjsip show registrations' >/tmp/pilot-registrations
       node /pilot/pilot-node-probe.cjs check "$profile"
-      # Package may omit optional modules; report only known, nonsecret module names.
-      grep -oE 'res_ari_endpoints\.so|res_pjsip_caller_id\.so' /tmp/pilot-boot.log | sort -u >"/results/$profile-module-mentions.txt" || :
+      # Only fixed, nonsecret config/module names; never persist the raw startup log.
+      grep -oE "(cdr|cel|features|acl|udptl|pjproject|websocket_client|chan_websocket|ccss)\.conf" /tmp/pilot-boot.log | sort -u >"/results/$profile-missing-optional-configs.txt" || :
+      if tar -tzf /drts-pbx.tar.gz | grep -q '/res_ari_endpoints\.so$'; then
+        echo 'optional res_ari_endpoints.so present' >"/results/$profile-optional-module.txt"
+      else
+        echo 'optional res_ari_endpoints.so absent from package' >"/results/$profile-optional-module.txt"
+      fi
       ast 10s -rx 'core stop now' >/dev/null
       wait "$pid"; pid=''
     fi
