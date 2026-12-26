@@ -348,6 +348,17 @@ name: driver-native-android-trip-map
           timeout: 60000
       - assertNotVisible: 請用下方按鈕開啟導航
       - assertNotVisible: Apple 地圖
+      # Non-failing probes: record whether Maestro sees native marker labels before screenshot.
+      - runFlow:
+          when:
+            visible: "1. 上車點"
+          commands:
+            - evalScript: ${http.get(CONTROL + '/mark/marker_pickup_a11y')}
+      - runFlow:
+          when:
+            visible: "2. 下車點"
+          commands:
+            - evalScript: ${http.get(CONTROL + '/mark/marker_dropoff_a11y')}
       - waitForAnimationToEnd:
           timeout: 5000
       - takeScreenshot: test_key_shows_google_map
