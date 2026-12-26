@@ -37,13 +37,15 @@ export const SYNTHETIC_UTTERANCES = Object.freeze({
     barge_in_text: "等一下，我先插話確認一下剛剛的進度。",
     turns: Object.freeze({
       requestFirst: "現在叫車，台北車站東三門到松山機場一位。",
-      confirmFirst: "我確認。",
-      requestChange: "改成三件行李。",
-      confirmCancellation: "我確認。",
-      confirmReplacement: "我確認。",
+      confirmFirst: "確認。",
+      // The product cancels and rebooks only when the assigned vehicle cannot
+      // take the new load and another product is asked for: a reservation.
+      requestChange: "改成明天早上九點預約計程車，三件行李。",
+      confirmCancellation: "確認。",
+      confirmReplacement: "確認。",
       bargeIn: "等一下，進度呢？",
-      confirmAgain: "我確認。",
-      confirmLast: "我確認。",
+      confirmAgain: "確認。",
+      confirmLast: "確認。",
       clarifyLocation: "選第一個。",
     }),
   }),
@@ -134,6 +136,13 @@ export async function synthesizePreparedCaller(
 // clears the boundary with a 100ms margin.
 export const ULAW_SILENCE_BYTE = 0xff;
 export const QUIET_FRAME_RMS_THRESHOLD = 0.001;
+// Below the worker's own speech threshold (native-voice-route.ts
+// DEFAULT_VAD_RMS_THRESHOLD, 400 of 32768), so it never reacts to a caller
+// frame that was not counted as audible here.
+export const AUDIBLE_FRAME_RMS_THRESHOLD = 0.01;
+export function isAudibleFrame(frame) {
+  return computeUlawRms(frame) >= AUDIBLE_FRAME_RMS_THRESHOLD;
+}
 // Lead every turn with at least 100ms (5 x 20ms frames) of mu-law silence so
 // the caller's first audible sample never races ahead of the HTTP
 // readback-completed response and accidentally triggers barge-in on the worker.
@@ -232,9 +241,7 @@ export async function synthesizeMultiTurnCaller(
     (sum, [, text]) => sum + (typeof text === "string" ? text.length : 0),
     0,
   );
-  if (
-    totalChars > CONSERVATIVE_PRICING_SCHEDULE.cloud_tts_max_chars_per_case
-  ) {
+  if (totalChars > CONSERVATIVE_PRICING_SCHEDULE.cloud_tts_max_chars_per_case) {
     throw new Error("caller_text_budget_exceeded");
   }
   let remaining = EXECUTION_ENVELOPE.perCaseSyntheticCallerAudioMaxSeconds * 50;
@@ -247,6 +254,9 @@ export async function synthesizeMultiTurnCaller(
     });
     if (!Array.isArray(result?.frames) || result.frames.length === 0) {
       throw new Error("caller_audio_budget_exceeded");
+    }
+    if (!result.frames.some(isAudibleFrame)) {
+      throw new Error("caller_audio_silent");
     }
     const frames = ensureTrailingSilenceFrames(
       ensureLeadingSilenceFrames(result.frames, minLeadingSilenceFrames),

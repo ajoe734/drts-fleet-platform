@@ -474,6 +474,16 @@ test("the database has to agree that the operation was open behind the fence and
     assert.equal(result.subchecks.at(-1).passed, false, name);
   }
 
+  const unfenced = persistedVerdict((run) =>
+    run.events.push({
+      case_id: CASE_ID,
+      event_type: "output_not_fenced",
+      elapsed_ms: 350,
+    }),
+  );
+  assert.equal(unfenced.status, "fail");
+  assert.equal(unfenced.reason, BROKEN_REASON);
+
   // The reads never stand in for a link of the chain itself.
   for (const [name, change] of Object.entries(BROKEN_CHAINS)) {
     assert.equal(persistedVerdict(change).status, "fail", name);

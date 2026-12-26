@@ -333,6 +333,12 @@ export function createLiveObservationBridge({
     return validated;
   }
 
+  /** True only when the row names a session other than the one on the line. */
+  function isOfOtherSession(state, { session_sha256: session }) {
+    const own = mediaSessionByConnection.get(state.sessionConnectionHash);
+    return Boolean(own && session && session !== own);
+  }
+
   /** Event ids of a media connection: itself, and the session it serves. */
   function mediaBinding(connectionId) {
     if (!connectionId) return {};
@@ -516,7 +522,10 @@ export function createLiveObservationBridge({
             generation: reqMeta.generation ?? 1,
           });
         }
-        if (reqMeta.tool_name === "present_confirmation") {
+        if (
+          reqMeta.tool_name === "present_confirmation" &&
+          !isOfOtherSession(state, reqMeta)
+        ) {
           state.readbackFlushExpected = true;
         }
         const corr = reqMeta.call_id_sha256 ?? reqMeta.session_sha256;
@@ -561,7 +570,8 @@ export function createLiveObservationBridge({
         });
         if (
           taggedObs.tool_name === "present_confirmation" &&
-          !(is2xx && taggedObs.outcome === "ok")
+          !(is2xx && taggedObs.outcome === "ok") &&
+          !isOfOtherSession(state, taggedObs)
         ) {
           // Nothing is read aloud, so no flush comes for it.
           state.readbackFlushExpected = false;
@@ -1026,6 +1036,7 @@ export function createLiveObservationBridge({
       }
     },
 
+    /** Call as the first audible frame of the interruption goes out. */
     onCallerBargeInSent({ caseId, connectionId }) {
       const targetCaseId = caseId ?? activeCaseId;
       if (!targetCaseId) return;
@@ -1081,6 +1092,19 @@ export function createLiveObservationBridge({
           ...mediaBinding(ariObs.connection_id),
         });
       }
+    },
+
+    /**
+     * The caller finished speaking, and the output they interrupted was not
+     * dropped or went on after the flush. For the evaluator only.
+     */
+    onOutputNotFenced({ caseId }) {
+      ensureCase(caseId);
+      evaluationEvents.push({
+        case_id: caseId,
+        event_type: "output_not_fenced",
+        elapsed_ms: elapsedMs(),
+      });
     },
 
     /**

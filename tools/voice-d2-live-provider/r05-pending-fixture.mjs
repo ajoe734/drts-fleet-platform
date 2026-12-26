@@ -15,7 +15,8 @@ import { hostedPgFixtureQuery } from "./g08-fixture.mjs";
  *
  * This fixture arranges those two conditions for the one call it was opened
  * for. It ages that call's own pickup evidence, so the API refuses, and it
- * cancels the single statement of the API that waits for this fixture's lock.
+ * cancels one statement: the one with which the API's answer to this very
+ * proposal waits to store that refusal. Nobody else's statement is cancelled.
  * It writes no operation, receipt, confirmation or event: the pending answer
  * and the final result are the product's own.
  *
@@ -38,16 +39,19 @@ export function requiredR05ProviderSessions(provider) {
 const THIS_CALL = `s.provider_account_id = :'account'
     AND s.provider_call_id = :'channel'`;
 
+// has_table_privilege with a list is true as soon as one of them is granted,
+// so every right is asked for on its own.
 const readCapability = `
-  SELECT to_jsonb(
-    pg_has_role(current_user, 'pg_signal_backend', 'USAGE')
-    AND has_table_privilege('voice.location_task', 'SELECT, UPDATE')
-    AND has_table_privilege('voice.intent', 'UPDATE')
-    AND (SELECT bool_and(has_table_privilege(name, 'SELECT'))
-         FROM unnest(ARRAY[
-           'voice.session', 'voice.proposal', 'voice.intent',
-           'voice.command_receipt', 'voice.application_event',
-           'ops.phase1_owned_orders']) name));
+  SELECT jsonb_build_object(
+    'writable', current_setting('transaction_read_only') = 'off',
+    'role', pg_has_role(current_user, 'pg_signal_backend', 'USAGE')
+      AND (SELECT bool_and(has_table_privilege(name, 'SELECT'))
+           FROM unnest(ARRAY[
+             'voice.session', 'voice.proposal', 'voice.intent',
+             'voice.location_task', 'voice.command_receipt',
+             'voice.application_event', 'ops.phase1_owned_orders']) name)
+      AND (SELECT bool_and(has_table_privilege(name, 'UPDATE'))
+           FROM unnest(ARRAY['voice.intent', 'voice.location_task']) name));
 `;
 
 // The product splits a change into cancel and rebook only once a vehicle is
@@ -64,7 +68,8 @@ const findReplacement = `
   SELECT jsonb_build_object(
     'session', s.voice_session_id, 'proposal', p.proposal_ref,
     'operation', p.operation_ref, 'intent', p.intent_id,
-    'pickup', l.location_task_ref, 'expires', l.expires_at)
+    'pickup', l.location_task_ref, 'expires', l.expires_at,
+    'aged', statement_timestamp() - interval '1 second')
   FROM voice.session s
   JOIN voice.proposal p USING (voice_session_id)
   JOIN voice.intent i USING (intent_id)
@@ -78,20 +83,26 @@ const findReplacement = `
     AND l.expires_at > statement_timestamp();
 `;
 
-const movePickupExpiry = (newExpiry) => `
-  UPDATE voice.location_task l
-  SET expires_at = ${newExpiry}
-  FROM voice.session s
-  WHERE s.voice_session_id = l.voice_session_id AND ${THIS_CALL}
-    AND l.voice_session_id = :'session'::uuid
-    AND l.location_task_ref = :'pickup'
-    AND l.expires_at = :'current'::timestamptz
-  RETURNING to_jsonb(l.expires_at);
+// Only from the value it is known to hold, so that evidence the product has
+// replaced meanwhile is left alone. Answers with what the row holds now.
+const movePickupExpiry = `
+  WITH pickup AS (
+    SELECT l.location_task_ref, l.voice_session_id, l.expires_at
+    FROM voice.location_task l JOIN voice.session s USING (voice_session_id)
+    WHERE ${THIS_CALL}
+      AND l.voice_session_id = :'session'::uuid
+      AND l.location_task_ref = :'pickup'
+  ), moved AS (
+    UPDATE voice.location_task l SET expires_at = :'to'::timestamptz
+    FROM pickup
+    WHERE l.voice_session_id = pickup.voice_session_id
+      AND l.location_task_ref = pickup.location_task_ref
+      AND l.expires_at = :'from'::timestamptz
+    RETURNING l.expires_at
+  )
+  SELECT to_jsonb(COALESCE((SELECT expires_at FROM moved),
+                           (SELECT expires_at FROM pickup)));
 `;
-const agePickup = movePickupExpiry(
-  "statement_timestamp() - interval '1 second'",
-);
-const restorePickup = movePickupExpiry(":'expires'::timestamptz");
 
 // A shared row lock changes nothing. The product reads past it and waits only
 // where it writes the replacement's state.
@@ -105,12 +116,24 @@ const holdReplacement = `
     FOR SHARE) held;
 `;
 
-// Only a statement that waits for this very transaction can be cancelled.
-const cancelBlockedStatement = `
+// The API's answer to this proposal is the one transaction that has locked
+// this session and, not yet committed, marked this proposal as answered: both
+// rows name it in xmax. It is cancelled only while it waits for this fixture's
+// lock, which it first meets where it writes the refusal to the intent.
+const cancelRefusalWrite = `
   SELECT to_jsonb(count(*) FILTER (WHERE pg_cancel_backend(pid))::int)
-  FROM (SELECT DISTINCT pid FROM pg_locks
-        WHERE NOT granted AND pg_backend_pid() = ANY (pg_blocking_pids(pid))
-       ) waiting;
+  FROM (
+    SELECT waiting.pid
+    FROM voice.session s
+    JOIN voice.proposal p USING (voice_session_id)
+    JOIN pg_locks answer ON answer.locktype = 'transactionid'
+      AND answer.granted AND answer.mode = 'ExclusiveLock'
+      AND answer.transactionid = s.xmax AND answer.transactionid = p.xmax
+    JOIN pg_locks waiting ON waiting.pid = answer.pid AND NOT waiting.granted
+      AND waiting.transactionid = pg_current_xact_id_if_assigned()::xid
+    WHERE s.voice_session_id = :'session'::uuid
+      AND p.proposal_ref = :'proposal'
+  ) refusal;
 `;
 
 const readPersisted = `
@@ -247,8 +270,9 @@ export async function checkR05Readiness({ database, provider }) {
     return "reserved_provider_sessions_too_few";
   }
   const capable = await database.query(readCapability).catch(() => null);
-  if (capable === null) return "fixture_database_unavailable";
-  return capable === true ? null : "fixture_database_role_not_allowed";
+  if (!capable) return "fixture_database_unavailable";
+  if (capable.writable !== true) return "fixture_database_read_only";
+  return capable.role === true ? null : "fixture_database_role_not_allowed";
 }
 
 export function createR05PendingFixture({
@@ -257,10 +281,12 @@ export function createR05PendingFixture({
   pollMs = 25,
   holdTimeoutMs = 20_000,
   assignmentTimeoutMs = 15_000,
+  restoreAttempts = 3,
 }) {
   let channel = null;
   let replacement = null;
-  let agedExpiry = null;
+  // Set before the pickup is touched, and until it is known to be put back.
+  let aged = false;
   let staging = null;
   let released = null;
   let disposed = false;
@@ -268,20 +294,23 @@ export function createR05PendingFixture({
   const wait = () => new Promise((resolve) => setTimeout(resolve, pollMs));
   const callBindings = () => ({ account, channel });
 
+  /** The expiry the pickup holds afterwards; rejects when that is unknown. */
+  const movePickup = (from, to) =>
+    database.query(movePickupExpiry, {
+      ...callBindings(),
+      session: replacement.session,
+      pickup: replacement.pickup,
+      from,
+      to,
+    });
+
   async function restoreEvidence() {
-    if (!replacement || agedExpiry === null) return false;
-    const current = agedExpiry;
-    agedExpiry = null;
-    const restored = await database
-      .query(restorePickup, {
-        ...callBindings(),
-        session: replacement.session,
-        pickup: replacement.pickup,
-        expires: replacement.expires,
-        current,
-      })
-      .catch(() => null);
-    return restored === replacement.expires;
+    if (!aged) return false;
+    const { aged: past, expires } = replacement;
+    const now = await movePickup(past, expires).catch(() => past);
+    if (now === past) return false;
+    aged = false;
+    return now === expires;
   }
 
   async function arrangePending(proposalSha256) {
@@ -292,28 +321,30 @@ export function createR05PendingFixture({
       return false;
     }
     replacement = found;
-    const { session, operation, intent, pickup, expires } = found;
-    const pgSession = database.openSession({ session, operation, intent });
+    const { session, proposal, operation, intent, expires } = found;
+    const pgSession = database.openSession({
+      session,
+      proposal,
+      operation,
+      intent,
+    });
+    let arranged = false;
     try {
       if ((await pgSession.ask(holdReplacement)) === 1) {
-        agedExpiry = await database.query(agePickup, {
-          ...callBindings(),
-          session,
-          pickup,
-          current: expires,
-        });
+        aged = true;
+        arranged = (await movePickup(expires, found.aged)) === found.aged;
       }
     } catch {
-      agedExpiry = null;
+      // Whether the pickup was aged is unknown. `aged` stays set for that.
     }
-    if (agedExpiry === null) {
+    if (!arranged) {
       await pgSession.rollback();
       return false;
     }
     const deadline = Date.now() + holdTimeoutMs;
     const cancelOneStatement = async () => {
       while (!disposed && Date.now() < deadline) {
-        if ((await pgSession.ask(cancelBlockedStatement)) > 0) return;
+        if ((await pgSession.ask(cancelRefusalWrite)) > 0) return;
         await wait();
       }
     };
@@ -393,12 +424,19 @@ export function createR05PendingFixture({
       };
     },
 
-    /** Lets go of the lock and gives the call its evidence back. */
+    /**
+     * Lets go of the lock and gives the call its evidence back. False when the
+     * pickup may still be expired; calling it again tries again.
+     */
     async dispose() {
       disposed = true;
       await staging;
       await released;
-      if (agedExpiry !== null) await restoreEvidence();
+      for (let left = restoreAttempts; aged && left > 0; left -= 1) {
+        await restoreEvidence();
+        if (aged) await wait();
+      }
+      return !aged;
     },
   };
 }

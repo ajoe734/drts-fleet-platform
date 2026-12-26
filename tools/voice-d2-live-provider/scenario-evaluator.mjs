@@ -1818,7 +1818,8 @@ function evaluateLateTerminalReceipt(
     interruptedOk &&
     follows(fenced, interrupted) &&
     sameDigest(fenced, interrupted, "session_sha256") &&
-    sameDigest(fenced, interrupted, "correlation_sha256");
+    sameDigest(fenced, interrupted, "correlation_sha256") &&
+    !caseEvents.some((event) => event.event_type === "output_not_fenced");
 
   // A result that any earlier answer already stated is not late, and reading
   // it again afterwards does not make it late.
