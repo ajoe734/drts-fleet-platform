@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { after, mock, test } from "node:test";
 import { MAX_DISPATCH_BUDGET_USD } from "../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import {
@@ -22,7 +25,7 @@ after(() => {
   assert.equal(socketGuard.mock.callCount(), 0);
 });
 
-const { MAX_READBACK_AGE_SECONDS, preflightApprovedD2 } =
+const { MAX_READBACK_AGE_SECONDS, preflightApprovedD2, preflightD2Dispatch } =
   await import("./d2-approval.mjs");
 const { preflightHostedPlan } = await import("./hosted-plan.mjs");
 const { pricingSha256 } = await import("../provider/preflight.mjs");
@@ -237,6 +240,220 @@ const spentNineteen = () => [
   past(3, 5 * USD),
   past(4, 4 * USD),
 ];
+
+// Only the controller, clock and two GitHub responses are synthetic. The
+// workflow adapter decodes the staged bytes and runs the actual preflight.
+function dispatch(inputs) {
+  const { request, control } = fixture(inputs);
+  const { hosted, environment, approval, spend } = control;
+  const { history } = approval;
+  history[0].comment = "must-not-echo@example.invalid";
+  delete control.environment;
+  delete approval.history;
+  delete hosted.provider.now;
+  delete hosted.event;
+  delete hosted.checkoutSha;
+  const encode = (map) =>
+    [...map].map(([uri, bytes]) => [uri, bytes.toString("base64")]);
+  hosted.artifacts = encode(hosted.artifacts);
+  spend.receipts = encode(spend.receipts);
+  return {
+    env: {
+      GITHUB_REPOSITORY: "ajoe734/drts-fleet-platform",
+      GITHUB_EVENT_NAME: "workflow_dispatch",
+      GITHUB_REF: "refs/heads/main",
+      GITHUB_REF_PROTECTED: "true",
+      GITHUB_RUN_ID: String(current.runId),
+      GITHUB_RUN_ATTEMPT: "1",
+      GH_TOKEN: "synthetic-token",
+      PROFILE: LIVE,
+      CANDIDATE_SHA: candidateSha,
+      CHECKOUT_SHA: candidateSha,
+    },
+    staged: { provider: request.provider, control },
+    history,
+    settings: environment.settings,
+  };
+}
+
+async function verifyDispatch(
+  { env, staged, history, settings },
+  responses = [Response.json(history), Response.json(settings)],
+) {
+  const reads = [];
+  const result = await preflightD2Dispatch(
+    { ...env, D2_CONTROL: JSON.stringify(staged) },
+    async (url, options) => {
+      reads.push([
+        url,
+        options.method,
+        options.redirect,
+        options.headers.Authorization,
+      ]);
+      return responses.shift();
+    },
+    () => now,
+  );
+  const base = "https://api.github.com/repos/ajoe734/drts-fleet-platform/";
+  const paths = ["actions/runs/9000/approvals", "environments/voice-audio-d2"];
+  assert.deepEqual(
+    reads,
+    paths
+      .slice(0, reads.length)
+      .map((path) => [base + path, "GET", "error", "Bearer synthetic-token"]),
+  );
+  return { result, reads: reads.length };
+}
+
+test("D2 dispatch reads only this run and environment, verifies staged receipts and emits only preflight fields", async () => {
+  const input = dispatch({ entries: [past(1, 5 * USD, { settled: 2 * USD })] });
+  const { result, reads } = await verifyDispatch(input);
+  assert.equal(reads, 2);
+  assert.equal(result.ok, true, result.reason);
+  const expected = {
+    kind: "d2_preflight",
+    candidateSha,
+    profile: LIVE,
+    workflowRunId: current.runId,
+    workflowRunAttempt: 1,
+    approvalSha256: accepted(fixture(), 0).approvalSha256,
+    authorizationSha256: input.staged.control.approval.authorizationSha256,
+    spentUsdMicros: 2 * USD,
+    holdUsdMicros: 5 * USD,
+    remainingUsdMicros: 13 * USD,
+    knownLimits: [
+      "admins_can_bypass",
+      "self_review_allowed",
+      "any_branch_allowed",
+    ],
+    liveAuthorized: false,
+    livePasses: 0,
+  };
+  assert.equal(result.json, manifestBytes(expected).toString("utf8"));
+});
+
+test("D2 dispatch refuses API errors and incomplete responses without reflecting bodies or publishing a summary", async () => {
+  for (const [responses, count] of [
+    [[new Response("must-not-echo", { status: 403 })], 1],
+    [[new Response("must-not-echo")], 1],
+    [[Response.json([], { headers: { link: "next-page" } })], 1],
+    [
+      [
+        Response.json(dispatch().history),
+        new Response("must-not-echo", { status: 404 }),
+      ],
+      2,
+    ],
+  ]) {
+    const { result, reads } = await verifyDispatch(dispatch(), responses);
+    assert.equal(reads, count);
+    assert.deepEqual(result, {
+      ok: false,
+      reason: "github_read_failed",
+      livePasses: 0,
+      liveAuthorized: false,
+    });
+  }
+});
+
+test("D2 dispatch rejects foreign reviews, unprotected environments, stale or substituted controls and over-budget runs", async () => {
+  for (const [reason, change, inputs] of [
+    ["approval_missing", (d) => (d.history[0].state = "rejected")],
+    ["approver_mismatch", (d) => d.history[0].user.id++],
+    ["environment_mismatch", (d) => d.settings.id++],
+    ["reviewer_missing", (d) => (d.settings.protection_rules = [])],
+    [
+      "approver_mismatch",
+      (d) =>
+        (d.settings.protection_rules[0].reviewers[0].reviewer.login = "other"),
+    ],
+    ["controller_evidence_missing", (d) => delete d.staged],
+    ["invalid_control", (d) => (d.staged.control.approval.history = [])],
+    ["invalid_control", (d) => (d.staged.control.hosted.provider.now = now)],
+    ["run_mismatch", (d) => d.staged.control.run.runId++],
+    [
+      "candidate_mismatch",
+      (d) => (d.staged.control.hosted.candidateSha = "cd".repeat(20)),
+    ],
+    ["invalid_control", (d) => delete d.staged.control.spend.receipts],
+    [
+      "invalid_control",
+      (d) =>
+        d.staged.control.hosted.artifacts.push(
+          d.staged.control.hosted.artifacts[0],
+        ),
+    ],
+    [
+      "artifact_unverified",
+      (d) => (d.staged.control.hosted.artifacts[0][1] = "YQ=="),
+    ],
+    [
+      "approval_unverified",
+      (d) => (d.staged.control.approval.approverIdHash = id("other")),
+    ],
+    ["excluded_scope", (d) => (d.staged.control.capabilities.sms = true)],
+    ["ledger_stale", (d) => (d.staged.control.spend.readAt = validFrom)],
+    ["total_budget_exhausted", () => {}, { entries: spentNineteen() }],
+    ["invalid_cost_ceiling", () => {}, { run: proposal(5 * USD + 1) }],
+  ]) {
+    const input = dispatch(inputs);
+    change(input);
+    const { result, reads } = await verifyDispatch(input);
+    assert.equal(reads, 2, String(change));
+    assert.deepEqual(
+      result,
+      { ok: false, reason, livePasses: 0, liveAuthorized: false },
+      String(change),
+    );
+  }
+});
+
+test("the D2 CLI writes one scanned file on success and exits nonzero with no file on refusal", async () => {
+  const input = dispatch();
+  const { result } = await verifyDispatch(input);
+  const hooks = `
+    import { mock } from "node:test";
+    mock.timers.enable({apis:["Date"], now:Date.parse("${now}")});
+    const responses = ${JSON.stringify([input.history, input.settings])};
+    globalThis.fetch = async () => Response.json(responses.shift());
+  `;
+  const scratch = mkdtempSync(join(tmpdir(), "d2-cli-"));
+  try {
+    const run = (control) =>
+      spawnSync(
+        process.execPath,
+        [
+          "--import",
+          `data:text/javascript,${encodeURIComponent(hooks)}`,
+          fileURLToPath(new URL("./d2-approval.mjs", import.meta.url)),
+        ],
+        {
+          env: { ...input.env, RUNNER_TEMP: scratch, D2_CONTROL: control },
+          timeout: 15_000,
+          encoding: "utf8",
+        },
+      );
+    const refused = run("must-not-echo");
+    assert.equal(refused.status, 1, refused.stderr);
+    assert.match(refused.stderr, /invalid_control/u);
+    assert.doesNotMatch(
+      refused.stderr + refused.stdout,
+      /must-not-echo|synthetic-token/u,
+    );
+    assert.deepEqual(readdirSync(scratch), []);
+    const passed = run(JSON.stringify(input.staged));
+    assert.equal(passed.status, 0, passed.stderr);
+    assert.doesNotMatch(
+      passed.stderr + passed.stdout,
+      /must-not-echo|synthetic-token/u,
+    );
+    assert.deepEqual(readdirSync(scratch), ["d2-preflight.json"]);
+    const json = readFileSync(join(scratch, "d2-preflight.json"), "utf8");
+    assert.equal(json, result.json);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
 
 test("a US$5 request after US$19 passes preflightHostedPlan and is refused here", () => {
   const pair = fixture({ entries: spentNineteen() });
