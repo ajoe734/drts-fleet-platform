@@ -21,8 +21,9 @@
 // vehicle. No provider is contacted, so nothing here is a hosted observation of
 // VA-R05.
 //
-// Run with a throwaway PostGIS server, as its superuser, and psql on PATH. This
-// adds PostGIS to the server's template1, and a role for the product:
+// Run with a PostGIS server, as its superuser, and psql on PATH. Every case
+// makes a database and two logins of its own there, and removes them when it
+// ends, also when it fails. Nothing else on the server is changed:
 //   UV_BOOKING_TEST_DATABASE_URL=postgres://user:password@127.0.0.1:port/db \
 //     node --test tests/d2/voice-customer-service/r05-pending-fixture.test.mjs
 // D2_R05_JOB_RUNNER may name another checkout's job-runner.mjs to compare with.
@@ -45,6 +46,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { runInThisContext } from "node:vm";
 import { hashOpaqueId } from "../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import {
+  audibleDigests,
   audibleParts,
   createVaR06SignalRouter,
   runVaR05ReactiveCaller,
@@ -169,6 +171,7 @@ async function call({
       ...output,
     },
     onBargeIn: () => log.push("interrupted"),
+    onBargeInOver: () => log.push("finished"),
     onOutputNotFenced: () => log.push("not fenced"),
     onPersistedOperation: ({ state }) => log.push(`persisted ${state}`),
     r05Fixture: {
@@ -205,6 +208,7 @@ test("the caller interrupts only a pending replacement, and answers it again onc
       "bargeIn",
       "listened",
       "interrupted",
+      "finished",
       "persisted open",
       "restored",
       "confirmAgain",
@@ -297,7 +301,7 @@ test("the caller stops at the first thing that is missing and says nothing more"
       "the old output was never fenced",
       { answers: { bargeIn: ({ emit }) => emit("provider_prompt_completed") } },
       "timeout",
-      "interrupted",
+      "finished",
     ],
     [
       "the old output was over before the caller spoke",
@@ -322,7 +326,7 @@ test("the caller stops at the first thing that is missing and says nothing more"
         },
       },
       "output_not_fenced",
-      "interrupted",
+      "finished",
     ],
     [
       "the reserved time ran out while the caller waited to be able to interrupt",
@@ -365,7 +369,7 @@ test("the caller stops at the first thing that is missing and says nothing more"
       "the database could not be read",
       { fixture: { readPersistedOperation: async () => null } },
       "fixture_unavailable",
-      "interrupted",
+      "finished",
     ],
     [
       "the pickup evidence could not be restored",
@@ -384,6 +388,14 @@ test("the caller stops at the first thing that is missing and says nothing more"
       { caller: { maxCallerFrames: 60 } },
       "audio_budget_exceeded",
       "confirmFirst",
+    ],
+    [
+      "the reserved time of the provider's voice is used up",
+      {
+        answers: { requestChange: ({ emit }) => emit("output_limit_reached") },
+      },
+      "output_limit_reached",
+      "requestChange",
     ],
     [
       "the call was handed to a person",
@@ -655,10 +667,26 @@ test("once the output was dropped, nothing may be heard before the provider answ
             }
           : {}),
       });
-    const audio = (rms, audible_parts, connectionId = "own") => {
-      const payload = { connectionId, bytes: 1600, rms, audible_parts };
+    const audio = (rms, audible_parts, connectionId = "own", ...sounds) => {
+      const payload = {
+        connectionId,
+        bytes: 1600,
+        rms,
+        audible_parts,
+        audible_sha256: sounds,
+      };
       bridge.onAriOutboundAudio(payload);
       router.onAriOutboundAudio(payload);
+    };
+    const present = {
+      case_id: CASE_ID,
+      kind: "tool_execution",
+      tool_name: "present_confirmation",
+    };
+    const flush = () => {
+      const flushed = { kind: "external_media_flush", connection_id: "own" };
+      bridge.onAriObservation(flushed);
+      router.onAriObservation(flushed);
     };
     bridge.beginCase(CASE_ID);
     bridge.onMediaConnected({ caseId: CASE_ID, connectionId: "own" });
@@ -669,13 +697,25 @@ test("once the output was dropped, nothing may be heard before the provider answ
     play({
       wire,
       audio,
+      flush,
+      says: (...sounds) => audio(0.2, [true], "own", ...sounds),
+      readsAloud: (sound) => {
+        bridge.onApiRequest(present);
+        bridge.onApiObservation({
+          ...present,
+          status_code: 201,
+          outcome: "ok",
+        });
+        flush();
+        audio(0.2, [true], "own", sound);
+        bridge.onApiRequest({
+          case_id: CASE_ID,
+          kind: "confirmation_readback",
+        });
+      },
       interrupt: () =>
         bridge.onCallerBargeInSent({ caseId: CASE_ID, connectionId: "own" }),
-      flush: () => {
-        const flush = { kind: "external_media_flush", connection_id: "own" };
-        bridge.onAriObservation(flush);
-        router.onAriObservation(flush);
-      },
+      finish: () => bridge.onCallerBargeInOver({ caseId: CASE_ID }),
     });
     router.dispose();
     const recorded = bridge
@@ -685,7 +725,9 @@ test("once the output was dropped, nothing may be heard before the provider answ
     assert.equal(bridge.hasOutputNotFenced(CASE_ID), heard.length > 0);
     return heard.length;
   };
-  const fenced = (on) => (on.interrupt(), on.audio(0.2), on.flush());
+  const dropped = (on) => (on.interrupt(), on.audio(0.2), on.flush());
+  const fenced = (on) => (dropped(on), on.finish());
+  const answers = (on) => on.wire("response_created", "new");
 
   for (const [name, broken, play, provider] of [
     ["nothing more is heard", 0, (on) => fenced(on)],
@@ -723,6 +765,100 @@ test("once the output was dropped, nothing may be heard before the provider answ
       (on) => (fenced(on), on.wire("response_created", "new"), on.audio(0.2)),
     ],
     [
+      "a response that begins while the caller still speaks",
+      1,
+      (on) => (dropped(on), answers(on), on.audio(0.2), on.finish()),
+    ],
+    [
+      "the same response, once the caller has finished",
+      1,
+      (on) => (dropped(on), answers(on), on.finish(), on.audio(0.2)),
+    ],
+    [
+      "the same response, announced again once the caller has finished",
+      1,
+      (on) => (
+        dropped(on),
+        answers(on),
+        on.finish(),
+        answers(on),
+        on.audio(0.2)
+      ),
+    ],
+    [
+      "a response that asks for a tool while the caller speaks, then the answer",
+      0,
+      (on) => (
+        dropped(on),
+        on.wire("response_created", "early"),
+        on.wire("arguments_complete", "early"),
+        on.finish(),
+        answers(on),
+        on.audio(0.2)
+      ),
+    ],
+    [
+      "a response that begins after the caller has finished, but before the drop",
+      1,
+      (on) => (
+        on.interrupt(),
+        on.finish(),
+        answers(on),
+        on.flush(),
+        on.audio(0.2)
+      ),
+    ],
+    [
+      "the new answer, in sounds of its own, one of them twice",
+      0,
+      (on) => (
+        on.says("a", "b"),
+        fenced(on),
+        answers(on),
+        on.says("c", "d"),
+        on.says("c")
+      ),
+    ],
+    [
+      "a sound from before, after the provider began a new answer",
+      1,
+      (on) => (on.says("a", "b"), fenced(on), answers(on), on.says("c", "b")),
+    ],
+    [
+      "a sound that the caller was interrupting, after the new answer began",
+      1,
+      (on) => (
+        on.interrupt(),
+        on.says("a"),
+        on.flush(),
+        on.finish(),
+        answers(on),
+        on.says("a")
+      ),
+    ],
+    [
+      "a readback that is repeated word for word",
+      0,
+      (on) => (
+        on.readsAloud("summary"),
+        on.says("a"),
+        fenced(on),
+        answers(on),
+        on.readsAloud("summary")
+      ),
+    ],
+    [
+      "what was said right after a readback, again",
+      1,
+      (on) => (
+        on.readsAloud("summary"),
+        on.says("a"),
+        fenced(on),
+        answers(on),
+        on.says("a")
+      ),
+    ],
+    [
       "the new answer, after the old one was announced again",
       0,
       (on) => (
@@ -757,9 +893,10 @@ test("once the output was dropped, nothing may be heard before the provider answ
       1,
       (on) => (
         on.interrupt(),
-        on.wire("response_created", "new"),
+        answers(on),
         on.flush(),
-        on.wire("response_created", "new"),
+        on.finish(),
+        answers(on),
         on.audio(0.2)
       ),
     ],
@@ -822,6 +959,88 @@ test("once the output was dropped, nothing may be heard before the provider answ
   ]) {
     assert.equal(run(play, provider), broken, name);
   }
+});
+
+test("the provider's voice may not exceed what was reserved for it, and a readback is not its voice", () => {
+  const bridge = createLiveObservationBridge({ now: () => 1, startedAtMs: 0 });
+  const router = createVaR06SignalRouter({
+    bridge,
+    caseId: CASE_ID,
+    maxOutputMs: 1_000,
+  });
+  let reached = 0;
+  router.signals.addEventListener("output_limit_reached", () => (reached += 1));
+  bridge.beginCase(CASE_ID);
+  bridge.onMediaConnected({ caseId: CASE_ID, connectionId: "own" });
+  router.bindMedia({ connectionId: "own", sessionId: "session" });
+  const play = (ms, connectionId = "own") => {
+    // Silence is paid for as well.
+    const payload = { connectionId, bytes: ms * 8, rms: 0 };
+    bridge.onAriOutboundAudio(payload);
+    router.onAriOutboundAudio(payload);
+  };
+  const flush = () => {
+    const flushed = { kind: "external_media_flush", connection_id: "own" };
+    bridge.onAriObservation(flushed);
+    router.onAriObservation(flushed);
+  };
+  const present = {
+    case_id: CASE_ID,
+    kind: "tool_execution",
+    tool_name: "present_confirmation",
+  };
+  const given = (outcome = "ok") => {
+    bridge.onApiRequest(present);
+    bridge.onApiObservation({ ...present, status_code: 201, outcome });
+  };
+  const readAloud = (end) => {
+    given();
+    flush();
+    play(5_000);
+    end();
+  };
+  const isOver = () =>
+    bridge.onApiRequest({ case_id: CASE_ID, kind: "confirmation_readback" });
+
+  play(100);
+  readAloud(isOver);
+  play(100, "other");
+  // What is dropped was paid for.
+  play(100);
+  flush();
+  // One that the caller breaks off, and one that never reports its end.
+  readAloud(flush);
+  play(100);
+  readAloud(() =>
+    bridge.onApiRequest({ ...present, tool_name: "get_operation_status" }),
+  );
+  play(100);
+  // The provider still speaks until the readback makes room for itself, and
+  // when the API refuses to give one out.
+  given();
+  play(100);
+  given("rejected");
+  flush();
+  play(100);
+  play(399);
+  assert.equal(reached, 0);
+  play(1);
+  assert.equal(reached, 1);
+  router.dispose();
+});
+
+test("a sound is recognised by its full parts that can be heard", () => {
+  const quiet = new Uint8Array(160).fill(0xff);
+  const other = Uint8Array.from(sounding(), (byte) => byte ^ 1);
+  const [sound] = audibleDigests(sounding());
+  assert.ok(sound);
+  assert.notEqual(audibleDigests(other)[0], sound);
+  assert.deepEqual(
+    audibleDigests(
+      Buffer.concat([other, quiet, sounding(), sounding().subarray(0, 40)]),
+    ),
+    [audibleDigests(other)[0], sound],
+  );
 });
 
 test("output is heard only while it is played, not while it is queued or pauses", async () => {
@@ -961,37 +1180,29 @@ test("only this call's own media can prompt, be interrupted or be fenced", () =>
 
 // --- The product, on an isolated database -------------------------------
 
-const API_ROLE = "r05_api";
-const connect = (pathname = new URL(databaseUrl).pathname, role) => {
+/** Another database of the server, or another login. */
+const serverUrl = ({
+  database = new URL(databaseUrl).pathname.slice(1),
+  ...login
+} = {}) =>
+  Object.assign(new URL(databaseUrl), { pathname: `/${database}`, ...login })
+    .href;
+const connect = (options) => {
   const { Pool } = createRequire(new URL("apps/api/package.json", root))("pg");
-  const url = new URL(databaseUrl);
-  url.pathname = pathname;
-  if (role) Object.assign(url, { username: role, password: "synthetic" });
-  const pool = new Pool({ connectionString: url.href });
+  const pool = new Pool({ connectionString: serverUrl(options) });
   // A connection that the server ends while it is idle is no error here.
   pool.on("error", () => {});
   return pool;
 };
 
-let serverReady;
-/** An ordinary role for the product. The harness connects with that one. */
-function prepareServer() {
-  return (serverReady ??= (async () => {
-    const template = connect("/template1");
-    await template.query("CREATE EXTENSION IF NOT EXISTS postgis");
-    // Nobody can copy the template while somebody is connected to it.
-    await template.end();
-    const server = connect();
-    await server.query(
-      `DO $$ BEGIN CREATE ROLE ${API_ROLE} LOGIN CREATEDB PASSWORD 'synthetic';
-       EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$`,
-    );
-    await server.end();
-    const url = new URL(databaseUrl);
-    url.username = API_ROLE;
-    url.password = "synthetic";
-    process.env.UV_BOOKING_TEST_DATABASE_URL = url.href;
-  })());
+/** Whoever uses the pool from now on connects as that. */
+async function reconnectAs(pool, options) {
+  pool.options.connectionString = serverUrl(options);
+  await reconnect(pool);
+}
+/** A pool goes by its options only when it opens a connection. */
+async function reconnect(pool) {
+  while (pool.idleCount > 0) (await pool.connect()).release(true);
 }
 
 const bundles = new Map();
@@ -1305,15 +1516,41 @@ async function openAnsweredCall(h, channelId) {
 }
 
 /**
+ * A login for one case, that is good for an hour and has the given rights in
+ * that case's database.
+ */
+async function createLogin(admin, username, rights) {
+  const password = randomUUID();
+  const until = new Date(Date.now() + 3_600_000).toISOString();
+  await admin.query(
+    `CREATE ROLE ${username} LOGIN PASSWORD '${password}' VALID UNTIL '${until}';
+     ${rights.map((right) => `GRANT ${right} TO ${username}`).join(";")}`,
+  );
+  return { username, password };
+}
+/** The product reads and writes every table, and owns none. */
+const productRights = (schemas) => [
+  `USAGE ON SCHEMA ${schemas}`,
+  `SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${schemas}`,
+  `USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ${schemas}`,
+];
+
+/**
  * A migrated database, and the service file an operator would mount. `admin`
  * is a superuser's connection to it, for what only one can arrange.
+ *
+ * The database and both logins, the product's and the fixture's, are this
+ * case's own, and go when it ends.
  */
 async function withProduct(run) {
-  await prepareServer();
   const { createJourneyHarness } = loadProduct();
   const h = createJourneyHarness();
   const dir = mkdtempSync(join(tmpdir(), "voice-d2-r05-"));
-  const role = `r05_${randomUUID().slice(0, 8)}`;
+  const id = randomUUID().slice(0, 8);
+  const apiRole = `r05_api_${id}`;
+  const role = `r05_${id}`;
+  const server = connect();
+  let name;
   let admin;
   try {
     await h.open();
@@ -1332,9 +1569,19 @@ async function withProduct(run) {
     h.database.getActiveTransactionClient = () => undefined;
     h.ports.domain.vehicleEligibility.regulatoryRegistryService.getVehicleLicenseType =
       () => "taxi";
-    const {
-      rows: [{ name }],
-    } = await pool.query("SELECT current_database() AS name");
+    const { rows } = await pool.query(
+      `SELECT current_database() AS name, string_agg(nspname, ', ') AS schemas
+       FROM pg_namespace
+       WHERE nspname !~ '^pg_' AND nspname <> 'information_schema'`,
+    );
+    ({ name } = rows[0]);
+    admin = connect({ database: name });
+    const product = productRights(rows[0].schemas);
+    await reconnectAs(pool, {
+      database: name,
+      ...(await createLogin(admin, apiRole, product)),
+    });
+    const login = await createLogin(admin, role, FIXTURE_RIGHTS);
     const url = new URL(databaseUrl);
     const serviceFile = join(dir, "pg_service.conf");
     const writeService = (user, password) =>
@@ -1343,15 +1590,26 @@ async function withProduct(run) {
         `[${R05_PG_SERVICE}]\nhost=${url.hostname}\nport=${url.port}\ndbname=${name}\nuser=${user}\npassword=${password}\n`,
         { mode: 0o600 },
       );
-    admin = connect(`/${name}`);
-    await createFixtureRole(admin, role);
-    writeService(role, "synthetic");
-    await run({ h, dir, serviceFile, writeService, admin, role, name });
+    writeService(role, login.password);
+    await run({
+      h,
+      dir,
+      serviceFile,
+      writeService,
+      admin,
+      role,
+      apiRole,
+      name,
+    });
   } finally {
-    if (admin) await dropFixtureRole(admin, role);
-    await admin?.end();
-    await h.close();
+    // The database first: with it go the rights that the logins had, and
+    // whoever a failed case left connected.
+    if (name) {
+      await server.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
+    }
+    await server.query(`DROP ROLE IF EXISTS ${apiRole}, ${role}`);
     rmSync(dir, { recursive: true, force: true });
+    await Promise.all([admin?.end(), server.end(), h.close()]);
   }
 }
 
@@ -1425,13 +1683,13 @@ async function reachReplacement(h, channelId) {
 }
 
 /** Readiness for a call that is already open. The API has admitted it. */
-const readinessOf = (database, { sid }) =>
+const readinessOf = (database, { sid }, channel = "channel") =>
   checkR05Readiness({
     database,
     provider: "openai_realtime",
     admitCall: async () => ({
       account: ACCOUNT,
-      channel: "channel",
+      channel,
       session: sid,
     }),
   });
@@ -1447,19 +1705,12 @@ const FIXTURE_READS = [
 ];
 const FIXTURE_WRITES = ["voice.intent", "voice.location_task"];
 
-/** A login that has the rights which the fixture needs, and no others. */
-const createFixtureRole = (pool, role) =>
-  pool.query(
-    `CREATE ROLE ${role} LOGIN PASSWORD 'synthetic';
-     GRANT USAGE ON SCHEMA voice, ops TO ${role};
-     GRANT SELECT ON ${FIXTURE_READS.join()} TO ${role};
-     GRANT UPDATE ON ${FIXTURE_WRITES.join()} TO ${role}`,
-  );
-const dropFixtureRole = (pool, role) =>
-  pool.query(
-    `DO $$ BEGIN IF EXISTS (SELECT FROM pg_roles WHERE rolname = '${role}')
-       THEN DROP OWNED BY ${role}; DROP ROLE ${role}; END IF; END $$`,
-  );
+/** What the fixture needs, and nothing else. */
+const FIXTURE_RIGHTS = [
+  "USAGE ON SCHEMA voice, ops",
+  `SELECT ON ${FIXTURE_READS.join()}`,
+  `UPDATE ON ${FIXTURE_WRITES.join()}`,
+];
 
 /** As api-observer-proxy.mjs reports the caller's answer to the replacement. */
 const answerTo = (call) => ({
@@ -1525,6 +1776,7 @@ const { createHostedNativeVoiceTransportFactory } =
 const env = process.env;
 if (!env.VOICE_API_BASE_URL) process.exit(0);
 const wrong = env.R05_TEST_WORKER;
+const [, silent] = /^sends ([\\d.]+) seconds of silence/.exec(wrong) ?? [];
 const { speech, turns, requests } = JSON.parse(readFileSync(env.R05_TEST_SCRIPT, "utf8"));
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const ari = (method, path, query = {}) =>
@@ -1545,6 +1797,10 @@ async function openMedia(sessionId) {
   return media;
 }
 const voice = (ms) => product.pcm16ToMuLaw(product.readbackPcm(ms * 8));
+/** What a response says. No two of them sound the same. */
+const voiceOf = (response, ms) =>
+  product.pcm16ToMuLaw(Int16Array.from({ length: ms * 8 }, (_, i) =>
+    Math.round(9_000 * Math.sin((2 * Math.PI * (501 + 3 * response) * i) / 8_000))));
 const silence = (ms) => new Uint8Array(ms * 8).fill(0xff);
 
 /** The provider's end of the connection. It connects to nothing. */
@@ -1656,6 +1912,7 @@ async function answerCall(channelId, dnis) {
     };
     let sequence = 0;
     let speaking = null;
+    let saidLast;
     let heard = [];
     let quiet = 0;
     let judged = false;
@@ -1677,14 +1934,16 @@ async function answerCall(channelId, dnis) {
         emit({ kind: "response_terminal", responseId, status: "completed" });
       });
     const say = async (ms) => {
-      const responseId = (speaking = "resp_" + ++sequence);
+      const number = ++sequence;
+      const responseId = (speaking = "resp_" + number);
       begin(responseId);
       await sleep(50);
       // Ahead of the playout, as a provider sends it.
       for (let at = 0; at < ms && speaking === responseId; at += 200) {
+        saidLast = voiceOf(number, Math.min(200, ms - at));
         emit({
           kind: "audio_output", responseId, itemId: responseId, sequence: at / 200,
-          outputIndex: 0, contentIndex: 0, audio: voice(Math.min(200, ms - at)),
+          outputIndex: 0, contentIndex: 0, audio: saidLast,
         });
         await sleep(100);
       }
@@ -1724,8 +1983,11 @@ async function answerCall(channelId, dnis) {
           media.send(voice(200));
           await sleep(50);
         }
+        const said = saidLast;
         await tool("get_operation_status", { operation_ref: operation });
         await say(200);
+        if (wrong === "plays the old output again after a new response began")
+          media.send(said);
       } else if (words === turns.confirmAgain) {
         // Said without a question before it. The summary is read once more.
         if (wrong === "repeats the first answer") return void (await firstAnswer());
@@ -1741,6 +2003,7 @@ async function answerCall(channelId, dnis) {
         "respond_to_confirmation", { proposal_ref: asked, decision: "confirm" }, judgment);
       if (asked === cancellation) return present(replacement);
       if (asked !== replacement) {
+        if (silent) void sleep(300).then(() => media.send(silence(1_000 * silent)));
         bookingRef = data.booking_ref;
         return say(200);
       }
@@ -1760,7 +2023,7 @@ async function answerCall(channelId, dnis) {
           return media.send("FLUSH_MEDIA");
         case "speaks after a silence":
           // Both in one chunk, which is loud enough as a whole.
-          media.send(Buffer.concat([silence(800), voice(200)]));
+          media.send(Buffer.concat([silence(800), voiceOf(0, 200)]));
           return say(3000);
         case "drops speech that nobody heard yet":
           media.send(silence(800));
@@ -1779,6 +2042,15 @@ async function answerCall(channelId, dnis) {
           media.send(voice(200));
           await sleep(75);
           return media.send("FLUSH_MEDIA");
+        case "asks for a tool while the caller speaks, and plays the old output again":
+        case "asks for a tool while the caller speaks":
+          void say(3000);
+          await once(source, "flushed");
+          await sleep(15);
+          void tool("get_operation_status", { operation_ref: operation });
+          await sleep(55);
+          if (wrong.endsWith("again")) media.send(saidLast);
+          return;
         case "announces the old response again and plays it on": {
           void say(3000);
           const old = speaking;
@@ -2263,7 +2535,15 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
     "VA-R05 may not start when its role lacks a right or a connection, or the API writes elsewhere",
     () =>
       withProduct(
-        async ({ h, serviceFile, writeService, admin, role, name }) => {
+        async ({
+          h,
+          serviceFile,
+          writeService,
+          admin,
+          role,
+          apiRole,
+          name,
+        }) => {
           const database = hostedR05Database({ serviceFile });
           const call = await reachReplacement(h, "channel");
           const readiness = () => readinessOf(database, call);
@@ -2301,7 +2581,7 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
             ],
             // Whoever waits longer than the other one would not be the first to
             // notice. It is enough that some role does.
-            ...[`DATABASE ${name}`, `ROLE ${API_ROLE} IN DATABASE ${name}`].map(
+            ...[`DATABASE ${name}`, `ROLE ${apiRole} IN DATABASE ${name}`].map(
               (scope) => [
                 `ALTER ${scope} SET deadlock_timeout = '3s'`,
                 `ALTER ${scope} RESET deadlock_timeout`,
@@ -2340,7 +2620,7 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
    * is longer than the server needs to notice.
    */
   const withBystanders = (run) =>
-    withProduct(async ({ h, serviceFile }) => {
+    withProduct(async ({ h, serviceFile, apiRole }) => {
       const call = await reachReplacement(h, "channel");
       const fixture = createR05PendingFixture({
         database: hostedR05Database({ serviceFile }),
@@ -2357,10 +2637,13 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
         lockSession: `SELECT 1 FROM voice.session ${ofCall} FOR UPDATE`,
         lockProposal: `SELECT 1 FROM voice.proposal ${ofProposal} FOR UPDATE`,
         lockIntent: `SELECT 1 FROM voice.intent ${ofIntent} FOR UPDATE`,
+        lockBoth: `SELECT 1 FROM voice.session JOIN voice.proposal USING (voice_session_id) ${ofProposal} FOR UPDATE`,
+        lockWholeSession: "LOCK TABLE voice.session IN EXCLUSIVE MODE",
         lockTables:
           "LOCK TABLE voice.session, voice.proposal, voice.confirmation, voice.intent IN ROW EXCLUSIVE MODE",
         writeSession: `UPDATE voice.session SET updated_at = now() ${ofCall}`,
         writeProposal: `UPDATE voice.proposal SET status = status ${ofProposal}`,
+        lockConfirmation: `SELECT 1 FROM voice.confirmation ${ofCall} FOR UPDATE`,
         writeConfirmation: `UPDATE voice.confirmation SET state = state ${ofCall}`,
         writeIntent: `UPDATE voice.intent SET updated_at = now() ${ofIntent}`,
         writeOrders: "UPDATE ops.phase1_owned_orders SET status = status",
@@ -2377,7 +2660,7 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
         const { rows } = await client.query("SELECT pg_backend_pid() AS pid");
         const last = statements.at(-1);
         await client.query(["BEGIN", ...before].join(";"));
-        await meanwhile();
+        await meanwhile(rows[0].pid);
         await client.query(
           [...statements.slice(0, -1), ""].join(";") +
             `SET LOCAL lock_timeout = '${limit}'`,
@@ -2404,7 +2687,7 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
       try {
         fixture.bindChannel("channel");
         assert.equal(await fixture.stagePending(call.proposal), true);
-        await run({ h, call, fixture, bystander, sql });
+        await run({ h, call, fixture, bystander, sql, apiRole });
       } finally {
         await fixture.dispose();
         call.close();
@@ -2444,10 +2727,6 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
           report({ proposal_ref_sha256: hashOpaqueId("other") }),
           () => {
             fixture.onApiRequest(answer);
-            fixture.onApiObservation(answer);
-          },
-          () => {
-            fixture.onApiRequest(answer);
             fixture.onApiFailure({ tool_name: answer.tool_name });
           },
         ]) {
@@ -2457,8 +2736,27 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
           assert.equal(await locksHeld(h), 1);
         }
 
-        // It was there before the answer, and holds that up. Then it does not
-        // matter what it does. The answer gets its turn once it has gone.
+        // It was there before the answer. Then it does not matter what it does.
+        const early = await bystander(
+          [
+            sql.writeConfirmation,
+            sql.writeProposal,
+            sql.writeSession,
+            sql.writeIntent,
+          ],
+          {
+            before: [sql.lockSession, sql.lockProposal, sql.share],
+            async meanwhile() {
+              await sleep(400);
+              fixture.onApiRequest(answer);
+            },
+          },
+        );
+        assert.equal(await early.ended, LOCK_TIMEOUT);
+        assert.equal(await locksHeld(h), 1);
+        fixture.onApiFailure({ tool_name: answer.tool_name });
+
+        // Here it holds the answer up. That gets its turn once it has gone.
         let pending;
         const { ended } = await bystander(
           [sql.writeProposal, sql.writeSession, sql.writeIntent],
@@ -2486,9 +2784,10 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
         const { writeSession, writeProposal, writeConfirmation } = sql;
         const { writeIntent } = sql;
         const none = (statement) => `${statement} AND false`;
-        // An earlier change leaves the marks 2 and 4 on the two rows. With a
-        // lock on both and one more statement, which is the fourth, whoever
-        // writes only one of them makes the marks look like an answer's.
+        // An earlier change leaves the marks 2 and 4 on the two rows: marks
+        // count the statements of a transaction from 0, and locks are counted
+        // as well. With one more statement in between, whoever writes only one
+        // of the two makes the marks look like an answer's.
         const leaveMarks = async () => {
           await h
             .read()
@@ -2523,8 +2822,8 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
           [share, lockProposal, lockSession, lockIntent],
           [sql.lockTables, share, lockProposal, lockSession, lockIntent],
           // These write only one of the two rows, or say so without doing it.
-          [share, lockProposal, lockSession, writeProposal, writeIntent],
-          [share, lockProposal, lockSession, writeSession, writeIntent],
+          [share, sql.lockBoth, writeConfirmation, writeProposal, writeIntent],
+          [share, sql.lockBoth, writeConfirmation, writeSession, writeIntent],
           [
             share,
             lockProposal,
@@ -2535,24 +2834,40 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
             writeIntent,
           ],
           // These write both, but not as an answer does.
-          [share, writeSession, writeProposal, writeIntent],
+          [share, writeConfirmation, writeSession, writeProposal, writeIntent],
           [share, writeProposal, writeConfirmation, writeSession, writeIntent],
+          // These do, but have confirmed nothing.
+          [share, writeProposal, writeSession, writeIntent],
+          [
+            share,
+            sql.lockConfirmation,
+            writeProposal,
+            writeSession,
+            writeIntent,
+          ],
           // An answer that was accepted has a booking as well.
-          [share, writeProposal, writeSession, sql.writeOrders, writeIntent],
+          [
+            writeConfirmation,
+            writeProposal,
+            writeSession,
+            share,
+            sql.writeOrders,
+            writeIntent,
+          ],
         ].map((statements) => ({ statements, byAnother: [] }));
         // Here somebody else wrote one of the two rows, or both of them.
         bystanders.push(
           {
             byAnother: [writeProposal, writeSession],
-            statements: [share, writeIntent],
+            statements: [writeConfirmation, share, writeIntent],
           },
           {
             byAnother: [writeProposal],
-            statements: [share, writeSession, writeIntent],
+            statements: [writeConfirmation, writeSession, share, writeIntent],
           },
           {
-            byAnother: [writeConfirmation, writeSession],
-            statements: [writeProposal, share, writeIntent],
+            byAnother: [lockSession, writeSession],
+            statements: [writeProposal, writeConfirmation, share, writeIntent],
           },
         );
         const another = await h.read().connect();
@@ -2576,6 +2891,60 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
         assert.equal(await locksHeld(h), 0);
       }),
   );
+
+  // These begin while the answer is under way, and before that has the call.
+  // Each of them ends up waiting for the fixture, with the answer behind it.
+  for (const [does, first, then] of [
+    [
+      "changes the two rows without confirming",
+      ["lockSession", "share"],
+      ["writeProposal", "writeSession", "lockIntent"],
+    ],
+    [
+      "does all that a refusal does",
+      ["lockSession", "share"],
+      ["writeConfirmation", "writeProposal", "writeSession", "writeIntent"],
+    ],
+    [
+      "does the same with the whole table locked",
+      ["lockWholeSession", "lockSession", "share"],
+      ["writeConfirmation", "writeProposal", "writeSession", "writeIntent"],
+    ],
+  ]) {
+    onProduct(
+      `a transaction that ${does} is not failed while the answer waits for it`,
+      () =>
+        withBystanders(async ({ h, call, fixture, bystander, sql }) => {
+          let answer;
+          fixture.onApiRequest(answerTo(call));
+          const { ended } = await bystander(
+            then.map((key) => sql[key]),
+            {
+              before: first.map((key) => sql[key]),
+              async meanwhile(pid) {
+                answer = call.confirmReplacement();
+                for (let waits = false; !waits; await sleep(5)) {
+                  const { rowCount } = await h
+                    .read()
+                    .query(
+                      "SELECT 1 FROM pg_locks WHERE NOT granted AND $1 = ANY (pg_blocking_pids(pid))",
+                      [pid],
+                    );
+                  waits = rowCount > 0;
+                }
+              },
+            },
+          );
+          assert.equal(await ended, LOCK_TIMEOUT);
+          // Then it is the answer's turn, and that is left open.
+          const pending = await answer;
+          assert.equal(pending.outcome, "pending");
+          assert.equal(pending.error_code, "OPERATION_PENDING");
+          assert.equal(await locksHeld(h), 0);
+          assert.equal((await fixture.readPersistedOperation()).state, "open");
+        }),
+    );
+  }
 
   const lockCall = ["lockSession", "lockProposal", "lockIntent"];
   for (const [does, statements] of [
@@ -2602,7 +2971,7 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
   }
 
   onProduct("the answer is well ahead of the fixture in noticing", () =>
-    withBystanders(async ({ h, call, fixture }) => {
+    withBystanders(async ({ h, call, fixture, apiRole }) => {
       const answer = confirmWhile(fixture, call);
       let waiting = [];
       for (; waiting.length < 2; await sleep(5)) {
@@ -2616,31 +2985,40 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
       // The server fails the one that has waited for a second. Neither of them
       // may be so late that it is the other one's turn.
       const [first, second] = waiting;
-      assert.equal(first.role, API_ROLE);
+      assert.equal(first.role, apiRole);
       assert.ok(second.since - first.since > 0.35);
       assert.ok(second.since - first.since < 0.95);
       assert.equal((await answer).outcome, "pending");
     }),
   );
 
-  for (const [when, isFirst] of [
-    ["before", true],
-    ["behind", false],
+  /** Resolves once so many wait for a lock in this case's database. */
+  const untilWaiting = async (h, many) => {
+    const deadline = Date.now() + 10_000;
+    for (let waiting = 0; waiting < many; await sleep(5)) {
+      assert.ok(Date.now() < deadline, `${waiting} of ${many} wait`);
+      ({ rowCount: waiting } = await h.read().query(
+        `SELECT 1 FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+         WHERE NOT l.granted AND a.datname = current_database()`,
+      ));
+    }
+  };
+  for (const [does, waiting, before] of [
+    ["queues before the answer", 0, []],
+    ["queues behind the answer", 1, []],
+    // The answer and the fixture wait for each other then.
+    ["shares the replacement once the fixture asked", 2, ["share"]],
   ]) {
-    onProduct(`somebody who queues ${when} the answer gets their turn`, () =>
+    onProduct(`somebody who ${does} gets their turn`, () =>
       withBystanders(async ({ h, call, fixture, bystander, sql }) => {
-        const queue = () => bystander([sql.writeIntent], { limit: "10s" });
-        let first;
-        if (isFirst) first = await queue();
+        const queue = () =>
+          bystander([...before.map((key) => sql[key]), sql.writeIntent], {
+            limit: "10s",
+          });
+        const first = waiting === 0 && (await queue());
         const answer = confirmWhile(fixture, call);
-        // Not before the answer waits for the fixture.
-        for (let waits = isFirst; !waits; await sleep(5)) {
-          const { rowCount } = await h
-            .read()
-            .query("SELECT 1 FROM pg_locks WHERE NOT granted");
-          waits = rowCount > 0;
-        }
-        const { ended } = first ?? (await queue());
+        await untilWaiting(h, waiting);
+        const { ended } = first || (await queue());
         assert.equal((await answer).outcome, "pending");
         assert.equal(await ended, "done");
         assert.equal(await locksHeld(h), 0);
@@ -2648,6 +3026,112 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
       }),
     );
   }
+
+  // The fixture would have to wait for them as well, and they for the fixture.
+  for (const [does, limit, outcome] of [
+    ["queues behind the answer", "1500ms", LOCK_TIMEOUT],
+    ["waits for nothing", null, "done"],
+  ]) {
+    onProduct(
+      `nobody is failed while somebody else shares the replacement and ${does}`,
+      () =>
+        withBystanders(async ({ h, call, fixture, bystander, sql }) => {
+          const other = await h.read().connect();
+          let answer;
+          try {
+            if (!limit) await other.query(`BEGIN; ${sql.share}`);
+            answer = confirmWhile(fixture, call);
+            await untilWaiting(h, 1);
+            if (limit) {
+              const { ended } = await bystander([sql.share, sql.writeIntent], {
+                limit,
+              });
+              assert.equal(await ended, outcome);
+            } else {
+              await sleep(1_500);
+              await other.query("COMMIT");
+            }
+          } finally {
+            await other.query("ROLLBACK");
+            other.release();
+          }
+          // By then the answer has waited for too long to be failed. It is
+          // stored as what it is, once the fixture lets go: both still share
+          // the replacement here.
+          await sleep(1_200);
+          assert.equal(await locksHeld(h), 2);
+          await fixture.dispose();
+          assert.equal((await answer).outcome, "rejected");
+        }),
+    );
+  }
+
+  onProduct(
+    "the lock goes once the API has told what became of the answer",
+    () =>
+      withBystanders(async ({ h, call, fixture, bystander, sql }) => {
+        const answer = answerTo(call);
+        fixture.onApiRequest(answer);
+        const { ended } = await bystander([sql.writeIntent], { limit: "10s" });
+        assert.equal(await locksHeld(h), 1);
+        fixture.onApiObservation(answer);
+        assert.equal(await ended, "done");
+        assert.equal(await locksHeld(h), 0);
+      }),
+  );
+
+  onProduct(
+    "the answer is left open whatever limits a login has set for itself",
+    () =>
+      withProduct(async ({ h, serviceFile, admin, role }) => {
+        const database = hostedR05Database({ serviceFile });
+        const pool = h.read();
+        const { options } = pool.options;
+        let turn = 0;
+        for (const { fixtureHas, productHas = options } of [
+          { fixtureHas: "lock_timeout = '100ms'" },
+          { fixtureHas: "statement_timeout = '300ms'" },
+          { fixtureHas: "idle_in_transaction_session_timeout = '20ms'" },
+          { fixtureHas: "default_transaction_isolation = 'repeatable read'" },
+          // Then the server fails the product by itself, and sooner.
+          { productHas: "-c lock_timeout=250" },
+        ]) {
+          const channel = `channel-${(turn += 1)}`;
+          const what = fixtureHas ?? productHas;
+          if (fixtureHas) {
+            await admin.query(`ALTER ROLE ${role} SET ${fixtureHas}`);
+          }
+          pool.options.options = productHas;
+          await reconnect(pool);
+          const call = await reachReplacement(h, channel);
+          const fixture = createR05PendingFixture({
+            database,
+            account: ACCOUNT,
+          });
+          try {
+            assert.equal(await readinessOf(database, call, channel), null);
+            fixture.bindChannel(channel);
+            assert.equal(await fixture.stagePending(call.proposal), true, what);
+            // Meanwhile the call goes on, as it does while the caller speaks.
+            await pool.query(
+              "UPDATE voice.session SET updated_at = now() WHERE voice_session_id = $1",
+              [call.sid],
+            );
+            await sleep(100);
+            const { outcome } = await confirmWhile(fixture, call);
+            assert.equal(outcome, "pending", what);
+            assert.equal(await fixture.restoreEvidence(), true, what);
+            await call.askAgain();
+            const final = await confirmWhile(fixture, call);
+            assert.equal(final.data.receipt_status, "succeeded", what);
+          } finally {
+            await fixture.dispose();
+            call.close();
+          }
+          await admin.query(`ALTER ROLE ${role} RESET ALL`);
+        }
+      }),
+  );
 
   onProduct("the lock outlasts a caller who takes their time", () =>
     withProduct(async ({ h, serviceFile }) => {
@@ -2871,6 +3355,9 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
     ["speaks after a silence", 800],
     // The new answer may be a readback, and nothing else.
     ["asks the question again at once", 0],
+    ["asks for a tool while the caller speaks", 0],
+    // Below what is reserved for the provider's voice.
+    ["sends 25 seconds of silence after the booking", 0],
   ]) {
     onProduct(`job-runner passes a call when the worker ${worker}`, () =>
       withProduct(async ({ h, dir, serviceFile }) => {
@@ -2910,6 +3397,8 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
       "plays old output and drops that as well",
       "plays old output until the provider answers",
       "announces the old response again and plays it on",
+      "asks for a tool while the caller speaks, and plays the old output again",
+      "plays the old output again after a new response began",
     ].map((worker) => ({
       worker,
       chain: [ACCEPTED, INTERRUPTED, FENCED],
@@ -2924,6 +3413,12 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
       worker: "drops the output and speaks on",
       chain: [ACCEPTED, INTERRUPTED, FENCED],
       stop: "output_not_fenced",
+    },
+    {
+      // With the rest of the call, that is more than what is reserved.
+      worker: "sends 29.7 seconds of silence after the booking",
+      chain: [ACCEPTED],
+      stop: "output_limit_reached",
     },
     {
       worker: "speaks in another session",
@@ -3041,30 +3536,19 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
       assert.equal(job.synthesized, 0);
     }),
   );
-  // The fixture may do nothing to such an API, and does not need to. Another
-  // connection, which it could cancel, is nothing that it goes by.
+  // The fixture may do nothing to such an API, and does not need to.
   onProduct("job-runner passes a call when the API is a superuser", () =>
-    withProduct(async ({ h, dir, serviceFile, admin, name }) => {
+    withProduct(async ({ h, dir, serviceFile, name }) => {
       const pool = h.read();
-      const ordinary = connect(`/${name}`, API_ROLE);
-      try {
-        pool.options.connectionString = admin.options.connectionString;
-        await admin.query(
-          "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND usename = $2",
-          [name, API_ROLE],
-        );
-        await sleep(100);
-        const isSuperuser = async (of) =>
-          (await of.query("SHOW is_superuser")).rows[0].is_superuser;
-        assert.equal(await isSuperuser(ordinary), "off");
-        assert.equal(await isSuperuser(pool), "on");
-        const job = await runJob({ h, dir, serviceFile });
-        const { status, reason } = job.rows[CASE_ID];
-        assert.deepEqual([status, job.chain], ["pass", CHAIN], reason);
-        assert.equal(await isSuperuser(pool), "on");
-      } finally {
-        await ordinary.end();
-      }
+      const isSuperuser = async () =>
+        (await pool.query("SHOW is_superuser")).rows[0].is_superuser;
+      assert.equal(await isSuperuser(), "off");
+      await reconnectAs(pool, { database: name });
+      assert.equal(await isSuperuser(), "on");
+      const job = await runJob({ h, dir, serviceFile });
+      const { status, reason } = job.rows[CASE_ID];
+      assert.deepEqual([status, job.chain], ["pass", CHAIN], reason);
+      assert.equal(await isSuperuser(), "on");
     }),
   );
   onProduct("job-runner calls nobody with a recording that has no voice", () =>
@@ -3105,6 +3589,58 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
           ],
         );
       }),
+  );
+  onProduct(
+    "a case leaves nothing on the server, whether it passes or fails",
+    async () => {
+      const server = connect();
+      const stored = async () =>
+        Object.fromEntries(
+          (
+            await server.query(
+              `SELECT rolname AS name, to_jsonb(r) AS is FROM pg_roles r
+               UNION ALL
+               SELECT datname, to_jsonb(d) - '{datfrozenxid,datminmxid}'::text[]
+               FROM pg_database d`,
+            )
+          ).rows.map(({ name, is }) => [name, is]),
+        );
+      try {
+        const before = await stored();
+        for (const fails of [false, true]) {
+          let own;
+          let left;
+          const done = withProduct(
+            async ({ h, serviceFile, name, role, apiRole }) => {
+              own = [name, role, apiRole];
+              const during = await stored();
+              for (const thing of own) assert.ok(during[thing], thing);
+              if (!fails) return;
+              // In the middle of everything, with others still connected.
+              const client = await h.read().connect();
+              await client.query("BEGIN; LOCK TABLE voice.session");
+              client.on("error", () => {});
+              client.release();
+              left = hostedR05Database({ serviceFile }).openSession({});
+              assert.equal(await left.ask("SELECT to_jsonb(1);"), 1);
+              throw new Error("the case failed");
+            },
+          );
+          if (fails) await assert.rejects(done, /the case failed/);
+          else await done;
+          await left?.rollback();
+          const after = await stored();
+          for (const thing of own) assert.equal(after[thing], undefined, thing);
+          // Other cases come and go. Everything else is as it was.
+          for (const [thing, is] of Object.entries(before)) {
+            if (/^(r05|voice_r03)_/.test(thing)) continue;
+            assert.deepEqual(after[thing], is, thing);
+          }
+        }
+      } finally {
+        await server.end();
+      }
+    },
   );
   onProduct("job-runner names pickup evidence that it could not put back", () =>
     withProduct(async ({ h, dir, serviceFile }) => {

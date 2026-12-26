@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { hostedC07Query, openC07Fixture } from "./c07-fixture.mjs";
 import { createG08Fixture, hostedG08Query } from "./g08-fixture.mjs";
@@ -381,6 +381,7 @@ const R05_REACTIVE_EVENT_TYPES = Object.freeze([
   "provider_prompt_completed",
   "output_fenced",
   "output_not_fenced",
+  "output_limit_reached",
   "terminal_receipt",
   "handoff_observed",
   "call_ended",
@@ -452,13 +453,22 @@ export async function sendAbortableAudioFrames(
 }
 
 const PART_BYTES = 160;
+const partsOf = (chunk) =>
+  Array.from({ length: Math.ceil(chunk.length / PART_BYTES) }, (_, i) =>
+    chunk.subarray(i * PART_BYTES, (i + 1) * PART_BYTES),
+  );
 /** Which 20ms parts of a chunk of the worker's audio can be heard. */
 export function audibleParts(chunk) {
-  const parts = [];
-  for (let at = 0; at < chunk.length; at += PART_BYTES) {
-    parts.push(isAudibleFrame(chunk.subarray(at, at + PART_BYTES)));
-  }
-  return parts;
+  return partsOf(chunk).map(isAudibleFrame);
+}
+/**
+ * A digest of each of those, to recognise a sound without keeping it. What is
+ * shorter than a part says too little for that.
+ */
+export function audibleDigests(chunk) {
+  return partsOf(chunk)
+    .filter((part) => part.length === PART_BYTES && isAudibleFrame(part))
+    .map((part) => createHash("sha256").update(part).digest("base64"));
 }
 
 // The PBX plays from a queue. When that is empty, a chunk starts with its next
@@ -477,10 +487,15 @@ const PLAYOUT_TICK_MS = 20;
  * Once `bindMedia` was called, only that media connection and its voice
  * session count. Whatever another session plays, flushes or asks the API at
  * the same time neither prompts the caller nor stands for this call's output.
+ *
+ * `maxOutputMs` is how much of the provider's voice was reserved for the call.
+ * Whatever the worker plays counts, dropped or not, except the API's own text
+ * of a confirmation.
  */
 export function createVaR06SignalRouter({
   bridge,
   caseId = "VA-R06",
+  maxOutputMs = Infinity,
   signals = new EventTarget(),
   promptQuietMs = 600,
   now = () => Date.now(),
@@ -492,6 +507,7 @@ export function createVaR06SignalRouter({
   // when the parts that can be heard are played.
   let outputEndMs = 0;
   let audibleOutput = [];
+  let providerOutputMs = 0;
   let readbackActive = false;
   let reprepareStarted = false;
   let inFlightTools = 0;
@@ -735,6 +751,10 @@ export function createVaR06SignalRouter({
       const currentMs = now();
       const audible = typeof payload?.rms === "number" && payload.rms >= 0.01;
       const parts = payload.audible_parts ?? [audible];
+      if (!bridge?.isReadbackPlaying?.(caseId)) {
+        providerOutputMs += bytes / 8;
+        if (providerOutputMs >= maxOutputMs) emit("output_limit_reached");
+      }
       const startMs =
         outputEndMs > currentMs ? outputEndMs : currentMs + PLAYOUT_TICK_MS;
       outputEndMs = startMs + bytes / 8;
@@ -786,6 +806,7 @@ const STOPPING_EVENTS = Object.freeze({
   handoff_observed: "handoff_stopped",
   call_ended: "call_ended",
   output_not_fenced: "output_not_fenced",
+  output_limit_reached: "output_limit_reached",
 });
 
 /**
@@ -1151,15 +1172,17 @@ export async function runVaR06ReactiveCaller({
  * interruption is the first audible frame that really went out, and only if
  * `output` (the signal router) says that the product is heard at that moment.
  * That output has to be dropped before the caller's last word is out, and
- * nothing may be heard after that until the provider begins a new answer.
+ * nothing may be heard until the provider begins an answer after that word.
  *
  * `caseTimeoutMs` is the conversation time reserved for the case, so the call
- * never costs more than that, whatever is still missing.
+ * never costs more than that, whatever is still missing. The router does the
+ * same for the reserved time of the provider's voice.
  */
 export async function runVaR05ReactiveCaller({
   r05Fixture,
   output,
   onBargeIn,
+  onBargeInOver,
   onOutputNotFenced,
   onPersistedOperation,
   ...caller
@@ -1261,7 +1284,11 @@ export async function runVaR05ReactiveCaller({
         else stop("nothing_to_interrupt");
       },
       onLastAudible() {
-        if (!interrupted || output.isOutputFenced()) return;
+        if (!interrupted) return;
+        if (output.isOutputFenced()) {
+          onBargeInOver();
+          return;
+        }
         onOutputNotFenced();
         stop("output_not_fenced");
       },
@@ -1484,7 +1511,11 @@ async function runJob() {
         return handleFrame(connectionId, frame);
       };
       ariServer.core.on("outbound_audio", (payload) => {
-        const audio = { ...payload, audible_parts: audibleParts(workerFrame) };
+        const audio = {
+          ...payload,
+          audible_parts: audibleParts(workerFrame),
+          audible_sha256: audibleDigests(workerFrame),
+        };
         bridge.onAriOutboundAudio(audio);
         activeRouter?.onAriOutboundAudio(audio);
       });
@@ -1777,7 +1808,15 @@ async function runJob() {
               : null;
             activeR05Fixture = r05Fixture;
             activeRouter = reactiveTurns
-              ? createVaR06SignalRouter({ bridge, caseId })
+              ? createVaR06SignalRouter({
+                  bridge,
+                  caseId,
+                  ...(r05Fixture && {
+                    maxOutputMs:
+                      EXECUTION_ENVELOPE.perCaseProviderOutputAudioMaxSeconds *
+                      1_000,
+                  }),
+                })
               : null;
             activeRouter?.bindMedia(null);
             apiProxy.setActiveCase(caseId, {
@@ -1845,6 +1884,8 @@ async function runJob() {
                         )[0] * 1_000,
                       onBargeIn: () =>
                         bridge.onCallerBargeInSent({ caseId, connectionId }),
+                      onBargeInOver: () =>
+                        bridge.onCallerBargeInOver({ caseId }),
                       onOutputNotFenced: () =>
                         bridge.onOutputNotFenced({ caseId }),
                       onPersistedOperation: (row) =>

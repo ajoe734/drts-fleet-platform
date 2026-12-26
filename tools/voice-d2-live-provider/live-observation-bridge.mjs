@@ -394,7 +394,11 @@ export function createLiveObservationBridge({
         // The answer that left the operation open, once one was seen.
         acceptedOperation: null,
         callerInterruptedObserved: false,
+        // The caller has said all of what they interrupted with.
+        interruptionOver: false,
         outputFencedEmitted: false,
+        // Digests of what was played before the output was dropped.
+        oldOutput: new Set(),
         // The provider's responses seen so far on the conversation.
         knownResponses: new Set(),
         // The provider began to answer what the caller interrupted with.
@@ -402,6 +406,9 @@ export function createLiveObservationBridge({
         outputNotFenced: false,
         // A confirmation readback was asked for and has not flushed yet.
         readbackFlushExpected: false,
+        // "given" once the API gave out its text, and "playing" from the flush
+        // that makes room for it until it ends or is dropped.
+        readback: null,
         terminalReceiptEmitted: false,
         snapshotLoadedEmitted: false,
         proposalRevalidatedEmitted: false,
@@ -526,6 +533,14 @@ export function createLiveObservationBridge({
         }
         return;
       }
+      // The worker reports that it has played the readback, or the provider asks
+      // for the next thing.
+      if (
+        ["confirmation_readback", "tool_execution"].includes(reqMeta.kind) &&
+        !isOfOtherSession(state, reqMeta)
+      ) {
+        state.readback = null;
+      }
       if (reqMeta.kind === "tool_execution") {
         if (state.sessionOpened && !state.setupAckEmitted) {
           state.setupAckEmitted = true;
@@ -591,6 +606,14 @@ export function createLiveObservationBridge({
         ) {
           // Nothing is read aloud, so no flush comes for it.
           state.readbackFlushExpected = false;
+        }
+        if (
+          taggedObs.tool_name === "present_confirmation" &&
+          is2xx &&
+          taggedObs.outcome === "ok" &&
+          !isOfOtherSession(state, taggedObs)
+        ) {
+          state.readback = "given";
         }
 
         // VoiceBookingController.executeToolCall returns HTTP 201 for every
@@ -951,18 +974,20 @@ export function createLiveObservationBridge({
 
       if (side) return;
 
-      // Only a response that nobody saw before the old output was dropped can
-      // be the answer to the interruption. The same response announced again
-      // is not, nor is one without a name. Gemini names none, so there nothing
-      // counts as a new answer. A name is hashed together with its connection:
-      // after a reconnect, an old response could no longer be told from a new
-      // one, so nothing counts then either.
+      // Only a response that nobody saw before the caller had finished and the
+      // old output was dropped can be the answer to the interruption. One that
+      // begins while the caller still speaks is not, whatever it does. Nor is
+      // the same response announced again, nor one without a name. Gemini names
+      // none, so there nothing counts as a new answer. A name is hashed
+      // together with its connection: after a reconnect, an old response could
+      // no longer be told from a new one, so nothing counts then either.
       const response = event.provider_turn_sha256;
       if (
         isHexDigest(response) &&
         event.connection_sha256 === state.conversationConnection
       ) {
         if (
+          state.interruptionOver &&
           state.outputFencedEmitted &&
           state.providerConnectCount === 1 &&
           event.event_type === "response_created" &&
@@ -1026,7 +1051,13 @@ export function createLiveObservationBridge({
       return state.conversationConnection;
     },
 
-    onAriOutboundAudio({ caseId, connectionId, rms, audible_parts: parts }) {
+    onAriOutboundAudio({
+      caseId,
+      connectionId,
+      rms,
+      audible_parts: parts,
+      audible_sha256: digests = [],
+    }) {
       const targetCaseId = caseId ?? activeCaseId;
       const audible = typeof rms === "number" && rms >= AUDIBLE_RMS_THRESHOLD;
       if (!targetCaseId || !(audible || parts?.includes(true))) return;
@@ -1038,9 +1069,18 @@ export function createLiveObservationBridge({
       ) {
         return;
       }
-      // The old output was dropped, and nothing new can have been said yet.
-      if (state.outputFencedEmitted && !state.interruptionAnswered) {
+      // The old output was dropped. Either nothing new can have been said yet,
+      // or this very sound was played before, whoever announces it now.
+      if (
+        state.outputFencedEmitted &&
+        (!state.interruptionAnswered ||
+          digests.some((digest) => state.oldOutput.has(digest)))
+      ) {
         recordOutputNotFenced(state);
+      }
+      // A readback may be repeated word for word, so it is not kept here.
+      if (!state.outputFencedEmitted && state.readback !== "playing") {
+        digests.forEach((digest) => state.oldOutput.add(digest));
       }
       if (!audible) return;
       if (state.sessionOpened && !state.setupAckEmitted) {
@@ -1088,6 +1128,11 @@ export function createLiveObservationBridge({
       });
     },
 
+    /** Call as the last audible frame of the interruption goes out. */
+    onCallerBargeInOver({ caseId }) {
+      ensureCase(caseId).interruptionOver = true;
+    },
+
     onAriObservation(ariObs) {
       if (!ariObs || typeof ariObs !== "object") return;
       mediaAttach.onAriObservation(ariObs, activeCaseId);
@@ -1116,6 +1161,7 @@ export function createLiveObservationBridge({
         return;
       }
       if (ariObs.kind !== "external_media_flush") return;
+      state.readback = state.readback === "given" ? "playing" : null;
       // The worker also flushes before it reads a confirmation aloud. That
       // flush makes room for new output and says nothing about the old one.
       if (state.readbackFlushExpected) {
@@ -1192,6 +1238,11 @@ export function createLiveObservationBridge({
     /** Output came back after the fence, or was never dropped. */
     hasOutputNotFenced(caseId) {
       return caseState.get(caseId)?.outputNotFenced === true;
+    },
+
+    /** What is played now is the API's own text, not the provider's voice. */
+    isReadbackPlaying(caseId) {
+      return caseState.get(caseId)?.readback === "playing";
     },
 
     hasTerminalReceipt(caseId) {

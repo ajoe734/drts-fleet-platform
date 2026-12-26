@@ -155,19 +155,29 @@ const readBaseline = `
 // xmax names who changed a row, but also who only locked it. cmax tells them
 // apart. It is the number of the statement that changed the row, and a lock
 // leaves it as it was in the baseline. Whoever wrote or locked anything before
-// the answer was under way is not the answer, whatever else it did. Nor is a
-// booking that went through, which waits here too, but has written an order.
+// the answer was under way is not the answer, whatever else it did. Nor is
+// whoever has not written a confirmation. Nor is a booking that went through,
+// which waits here too, but has written an order.
 //
-// So nobody is failed for holding the answer up. What cannot be told apart is
-// a second transaction that begins within the same answer and changes the same
-// two rows in the same way, or locks them after such a change was rolled back.
-// And if it does not share the replacement, not even that one is harmed: then
-// the stronger lock is granted at once.
+// Whoever did all of that may still not be the answer. But the answer locks the
+// call before anything else, so then it waits for them. While anybody waits
+// for them, they are left alone.
+//
+// What cannot be told apart is a second transaction that does all of this
+// while the answer has not yet reached the database.
+//
+// The stronger lock has to wait for everybody who shares the replacement. If
+// one of them comes to wait for the fixture as well, that is a circle too, and
+// it outlasts the answer. So nobody else may share a row of that table. Those
+// who only queue for the replacement hold nothing that the fixture waits for.
 //
 // The server looks for a circle once, when somebody has waited for a second,
 // and fails whoever looked. That has to be the API, also on a busy server. So
-// the fixture joins in neither at the start of that second nor at its end.
+// the fixture joins in neither at the start of that second nor at its end, and
+// it stops waiting before the server would look for it, or for anybody who
+// shared the replacement after this was asked.
 const contestRefusal = ({ begun, session, proposal }) => `
+  SET LOCAL statement_timeout = '900ms';
   SELECT to_jsonb(count(*)::int) FROM (
     SELECT 1 FROM voice.intent i
     WHERE i.intent_id = :'intent'::uuid AND EXISTS (
@@ -179,17 +189,34 @@ const contestRefusal = ({ begun, session, proposal }) => `
         AND answer.transactionid = s.xmax AND answer.transactionid = p.xmax
       JOIN pg_locks waiting ON waiting.pid = answer.pid AND NOT waiting.granted
         AND waiting.transactionid = pg_current_xact_id_if_assigned()::xid
-        AND clock_timestamp() - waiting.waitstart > interval '400 milliseconds'
+        AND clock_timestamp() - waiting.waitstart
+          BETWEEN interval '400 milliseconds' AND interval '800 milliseconds'
       WHERE s.voice_session_id = :'session'::uuid
         AND p.proposal_ref = :'proposal'
         AND -age(answer.transactionid) > ${begun}
         AND s.cmax::text::bigint <> ${session}
         AND p.cmax::text::bigint <> ${proposal}
         AND s.cmax::text::bigint = p.cmax::text::bigint + 1
+        AND EXISTS (
+          SELECT 1 FROM pg_locks confirmed
+          WHERE confirmed.pid = answer.pid
+            AND confirmed.mode = 'RowExclusiveLock'
+            AND confirmed.relation = 'voice.confirmation'::regclass)
         AND NOT EXISTS (
           SELECT 1 FROM pg_locks booked
           WHERE booked.pid = answer.pid AND booked.mode = 'RowExclusiveLock'
-            AND booked.relation = 'ops.phase1_owned_orders'::regclass))
+            AND booked.relation = 'ops.phase1_owned_orders'::regclass)
+        AND NOT EXISTS (
+          SELECT 1 FROM pg_locks held_up
+          WHERE NOT held_up.granted
+            AND answer.pid = ANY (pg_blocking_pids(held_up.pid)))
+        AND NOT EXISTS (
+          SELECT 1 FROM pg_locks sharing
+          WHERE sharing.pid NOT IN (answer.pid, pg_backend_pid())
+            AND sharing.mode = 'RowShareLock'
+            AND sharing.relation = 'voice.intent'::regclass
+            AND sharing.database = (
+              SELECT oid FROM pg_database WHERE datname = current_database())))
     FOR NO KEY UPDATE) taken;
 `;
 
@@ -218,6 +245,16 @@ const readPersisted = `
     AND i.operation_ref = :'operation';
 `;
 
+// Everything that could end a transaction early, or have it look at the
+// database as it was before. The role that was mounted may have set any of it.
+// In here, only the time limits of this transaction count.
+const BEGIN = `
+  BEGIN ISOLATION LEVEL READ COMMITTED;
+  SET LOCAL lock_timeout = 0;
+  SET LOCAL statement_timeout = '2s';
+  SET LOCAL idle_in_transaction_session_timeout = '5s';
+`;
+
 /**
  * One transaction kept open over several statements. Every statement answers
  * with one JSON line. The server rolls back when psql goes away.
@@ -242,8 +279,6 @@ function openPgSession({ service, serviceFile, bindings }) {
         PGSERVICE: service,
         PGSERVICEFILE: serviceFile,
         PGCONNECT_TIMEOUT: "2",
-        PGOPTIONS:
-          "-c statement_timeout=2000 -c idle_in_transaction_session_timeout=5000",
       },
     },
   );
@@ -275,7 +310,7 @@ function openPgSession({ service, serviceFile, bindings }) {
       if (line) settle(line);
     }
   });
-  child.stdin.write("BEGIN;\n");
+  child.stdin.write(BEGIN);
   return {
     ask: (sql) =>
       new Promise((resolve, reject) => {
@@ -418,6 +453,8 @@ export function createR05PendingFixture({
   let disposed = false;
   // The API is working on the caller's answer to the replacement.
   let answering = false;
+  // It has told what became of that.
+  let answered = false;
 
   const wait = () => new Promise((resolve) => setTimeout(resolve, pollMs));
   const callBindings = () => ({ account, channel });
@@ -478,7 +515,7 @@ export function createR05PendingFixture({
     }
     const deadline = Date.now() + holdTimeoutMs;
     const failOneStatement = async () => {
-      while (!disposed && Date.now() < deadline) {
+      while (!disposed && !answered && Date.now() < deadline) {
         if (answering) {
           if ((await pgSession.ask(contestRefusal(baseline))) > 0) return;
         } else {
@@ -533,7 +570,7 @@ export function createR05PendingFixture({
       }
     },
     onApiObservation(row) {
-      if (isAnswer(row)) answering = false;
+      if (isAnswer(row)) answered = true;
     },
     /** Does not say which answer it was. */
     onApiFailure(row) {
