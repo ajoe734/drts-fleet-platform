@@ -269,8 +269,8 @@ prints one JSON result on stdout.
 
 **DEV-29** wires the four factories and [driveCall](./drive-call.mjs) into this
 entry. Run the [isolated check](#isolated-wiring) for a free media diagnostic.
-A deterministic handoff exercises the native adapter, API and database. It earns
-no live, booking or ten-smoke credit. Only an absent injected factory still
+A read-only tool call and a separate VA-B01 dialog exercise the native
+adapter, API and database. They earn no live credit. Only an absent injected factory still
 causes `missing_stage`. There is no command-line override for a factory.
 
 ```sh
@@ -1004,7 +1004,8 @@ timeout 100s node --test "$d/case-map/case-map.test.mjs" "$d"/ci/{hosted-plan,di
 
 These offline results grant zero hosted or live acceptance credit. `DEV-24` to
 `DEV-27` have delivered the `worker` stage, the readback, the offline check and the
-wiring of the first three stages. `VOICE-E2E-COMPOSE-001` still owns:
+wiring of the first three stages. At DEV-27 the outstanding work was as follows.
+See [the DEV-29 update](#dev-29-integration-and-remaining-observations) for the current state.
 
 1. The [fields without a source](./resource-readback.md#fields-without-a-source).
 2. The real `provider` stage factory and `driveCall`.

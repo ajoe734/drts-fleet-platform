@@ -193,7 +193,28 @@ function exampleBooking() {
       };
     },
   };
-  const readback = bookingReadback({}, {}, store, tools);
+  const pending = { receiptId: "receipt", dispatchWorkId: "work" };
+  store.bindVoiceAudioReadback = () => ({
+    createdBooking: async (input) => {
+      assert.equal(input.expectOffer, false);
+      assert.equal(input.confirmationId, slot.confirmation_id);
+      assert.equal(input.orderId, "order");
+      return pending;
+    },
+  });
+  store.assertAwaitingFirstDispatch = (snapshot) =>
+    assert.equal(snapshot, pending);
+  const run = {
+    database: {
+      query: async (sql, args) => {
+        assert.match(sql, /JOIN voice.work_item/u);
+        assert.equal(args[1], "receipt");
+        assert.equal(args[5], "work");
+        return { rows: [{ status: "pending" }] };
+      },
+    },
+  };
+  const readback = bookingReadback(run, {}, store, tools);
   return {
     slot,
     answer,
@@ -282,4 +303,17 @@ test("a refusal requires the invalidated slot and zero effects, and cannot grant
     await assert.rejects(b.readback.booking(b.answer), /unexpected_booking/u);
     b.counts[key] = 0;
   }
+});
+
+test("a pending request is checked by command and work IDs and never counts as a driver offer", async () => {
+  const b = exampleBooking();
+  await b.present();
+  b.confirm();
+  b.slot.job_id = null;
+  for (const key of ["jobs", "assignments", "tasks"]) b.counts[key] = 0;
+  const expected = { status: "blocked", reason: "missing_recording_proof" };
+  assert.deepEqual(await b.readback.booking(b.answer), expected);
+  assert.deepEqual(await b.readback.dispatch(), expected);
+  b.slot.order_id = "swapped";
+  await assert.rejects(b.readback.dispatch(), /dispatch_mismatch/u);
 });
