@@ -109,29 +109,16 @@ export function checkBridge(events, callId) {
   return { caller: caller.channel.id, media: media.channel.id, bridge };
 }
 
-async function queuedReceipt(run, fixture, readback, channel, signal) {
-  const row = await waitFor(
-    async () => {
-      const { rows } = await run.database.query(
-        `SELECT s.voice_session_id, s.lease_epoch, h.handoff_id
-      FROM voice.session s JOIN voice.handoff h USING (voice_session_id)
-      WHERE s.provider_account_id=$1 AND s.provider_call_id=$2`,
-        [fixture.providerAccountId, channel],
-      );
-      requireCheck(rows.length <= 1, "duplicate_receipt");
-      return rows[0];
-    },
-    "missing_handoff",
-    signal,
+async function boundSession(run, fixture, readSlot, channel) {
+  const slot = await readSlot(run, fixture, channel);
+  requireCheck(
+    slot?.voice_session_id &&
+      !slot.handoff_queued &&
+      !slot.confirmation_id &&
+      !slot.order_id,
+    "unbound_read_only_session",
   );
-  await readback.handoff({
-    sessionId: row.voice_session_id,
-    handoffId: row.handoff_id,
-    phase: "queued",
-    initialLease: row.lease_epoch,
-    lease: row.lease_epoch,
-  });
-  return row;
+  return slot;
 }
 
 async function finish(child, command) {
@@ -165,7 +152,7 @@ export async function openCall({
   const run = { database, runId: dbRunId };
   const product = system.loadProduct();
   const modules = product.loadCallModules();
-  const readback = product.bindVoiceAudioReadback(run, api.fixture);
+  const cutReturn = system.environment.VOICE_COMPOSE_FAULT === "cut_return";
   const profile = modules.resolveWorkerProfile(current.workerEnv);
   requireCheck(
     profile.routeEnabled &&
@@ -230,6 +217,7 @@ export async function openCall({
     identity = await startIdentityServer({ port: 18093, email });
     peer = await listenProvider({
       key: current.workerEnv.VOICE_MEDIA_INTERNAL_KEY,
+      cutReturn,
       profile,
       tools: modules.createNativeToolEvidenceConnection("openai", () =>
         Math.floor(system.now()),
@@ -302,19 +290,19 @@ export async function openCall({
         await waitFor(
           () => {
             check();
-            return caller.frames >= 80;
+            return cutReturn ? state.outputBytes > 0 : caller.frames >= 80;
           },
           "return_timeout",
           signal,
           12000,
         );
+        if (cutReturn) await delay(2400, undefined, { signal });
         const links = checkBridge(current.events, caller.call_id);
-        const receipt = await queuedReceipt(
+        const receipt = await boundSession(
           run,
           api.fixture,
-          readback,
+          modules.readSlot,
           links.caller,
-          signal,
         );
         await close("hangup");
         const bytes = readFileSync(pcap);
@@ -327,7 +315,13 @@ export async function openCall({
             !current.gap &&
             state.outputBytes > 0 &&
             captured.uaToPbx.counters.callerToneFrames >= 6 &&
-            captured.pbxToUa.counters.replyToneFrames >= 80 &&
+            captured.uaToPbx.counters.lostPackets === 0 &&
+            captured.pbxToUa.counters.lostPackets === 0 &&
+            (cutReturn
+              ? caller.frames === 0 &&
+                captured.pbxToUa.counters.replyToneFrames === 0
+              : caller.frames >= 80 &&
+                captured.pbxToUa.counters.replyToneFrames >= 80) &&
             !readCall(bytes).afterBye,
           "media_mismatch",
         );
@@ -337,7 +331,9 @@ export async function openCall({
             !failures.length &&
             events.length === 2 &&
             events[0].kind === "tool_call" &&
-            events[0].toolName === "request_handoff" &&
+            events[0].toolName === "search_service_knowledge" &&
+            state.peer.stats().toolResults.length === 1 &&
+            state.peer.stats().toolResults[0] === "ok" &&
             events[1].kind === "tool_output" &&
             events[0].toolCallIdHash === events[1].toolCallIdHash &&
             events[0].sessionIdHash === events[1].sessionIdHash,
@@ -345,15 +341,15 @@ export async function openCall({
         );
         await waitFor(
           async () => {
-            const { rows } = await database.query(
-              `SELECT s.media_state,h.state
-            FROM voice.session s JOIN voice.handoff h USING(voice_session_id)
-            WHERE s.voice_session_id=$1 AND h.handoff_id=$2`,
-              [receipt.voice_session_id, receipt.handoff_id],
+            const ended = await boundSession(
+              run,
+              api.fixture,
+              modules.readSlot,
+              links.caller,
             );
             return (
-              rows[0]?.media_state === "ended" &&
-              !["queued", "claimed", "active"].includes(rows[0].state) &&
+              ended.voice_session_id === receipt.voice_session_id &&
+              ended.media_state === "ended" &&
               [links.caller, links.media].every((id) =>
                 current.events.some(
                   (e) => e.type === "ChannelDestroyed" && e.channel.id === id,
@@ -375,6 +371,7 @@ export async function openCall({
         );
         const track = (name) => {
           const { wav, counters } = captured[name];
+          if (!wav && cutReturn && name === "pbxToUa") return counters;
           writeFileSync(`${directory}/${name}.wav`, wav, {
             mode: 0o600,
             flag: "wx",
@@ -394,7 +391,7 @@ export async function openCall({
               bridge: hash(links.bridge),
               media: hash(links.media),
               session: hash(receipt.voice_session_id),
-              handoff: hash(receipt.handoff_id),
+              cutReturn,
               events,
               effects,
               provider: state.peer.stats(),
@@ -410,6 +407,7 @@ export async function openCall({
           ),
           { mode: 0o600, flag: "wx" },
         );
+        requireCheck(!cutReturn, "return_truncated");
       },
     });
   } catch (error) {
@@ -418,8 +416,7 @@ export async function openCall({
   }
 }
 
-// Keep all obligations visible. The existing deterministic external peer
-// exercises a handoff, not the non-mutating tool or a live B01 decision.
+// A deterministic SIP result can cover the first step only.
 export async function driveCall({
   step,
   resources,
@@ -436,7 +433,7 @@ export async function driveCall({
   signal.throwIfAborted();
   if (step.id === "sip_basic") {
     await call.diagnose(signal);
-    return { status: "blocked", reason: "deterministic_handoff_only" };
+    return { status: "passed" };
   }
   return {
     status: "blocked",

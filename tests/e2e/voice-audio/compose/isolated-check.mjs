@@ -260,15 +260,19 @@ async function runStages(approvedScope) {
 }
 
 /** The real entry point with a request that is valid in every other way. */
-async function runEntryPoint(approvedScope, control) {
-  save("scope.json", approvedScope);
-  save("control.json", control);
-  const outcome = await run(process.execPath, [
-    "tests/e2e/voice-audio/run.mjs",
-    ...["--candidate", candidateSha, "--profile", approvedScope.profile],
-    ...["--control", `${evidence}/control.json`],
-    ...["--scope", `${evidence}/scope.json`],
-  ]).then(
+async function runEntryPoint(approvedScope, cut = false) {
+  const path = cut ? "cut-scope.json" : "scope.json";
+  save(path, approvedScope);
+  const outcome = await run(
+    process.execPath,
+    [
+      "tests/e2e/voice-audio/run.mjs",
+      ...["--candidate", candidateSha, "--profile", approvedScope.profile],
+      ...["--control", `${evidence}/control.json`],
+      ...["--scope", `${evidence}/${path}`],
+    ],
+    { env: { ...env, VOICE_COMPOSE_FAULT: cut ? "cut_return" : "" } },
+  ).then(
     ({ stdout }) => ({ exitCode: 0, stdout }),
     ({ code, stdout }) => ({ exitCode: code, stdout }),
   );
@@ -358,6 +362,7 @@ const checks = {
   cleanAfterMeasurement: isDeepStrictEqual(before, afterLifecycle),
 };
 let entryPoint = null;
+let negative = null;
 if (Object.values(checks).every(Boolean)) {
   const measured = Object.fromEntries(
     Object.entries(fields).map(([name, field]) => [name, field.value]),
@@ -372,7 +377,17 @@ if (Object.values(checks).every(Boolean)) {
     scopeSha256: manifestSha256(frozen),
     candidateSha,
   });
-  entryPoint = await runEntryPoint(frozen, control);
+  save("control.json", control);
+  entryPoint = await runEntryPoint(frozen);
+  if (
+    entryPoint.results.passed.some((s) => s.id === "sip_basic") &&
+    entryPoint.cleanup.every((s) => s.status === "released")
+  ) {
+    negative = await runEntryPoint(
+      { ...frozen, runNamespaceHash: randomBytes(32).toString("hex") },
+      true,
+    );
+  }
 }
 const after = await inventory();
 const media =
@@ -390,10 +405,22 @@ checks.diagnostic =
   entryPoint.livePasses === 0 &&
   entryPoint.candidateSha === candidateSha &&
   entryPoint.results.blocked.map((s) => s.id).join() ===
-    SMOKE_STEP_IDS.join() &&
-  entryPoint.results.blocked[0].reason === "deterministic_handoff_only" &&
+    SMOKE_STEP_IDS.slice(1).join() &&
+  entryPoint.results.passed.map((s) => s.id).join() === "sip_basic" &&
   existsSync(media) &&
   JSON.parse(read(media)).runId === entryPoint.runId;
+const cutMedia =
+  negative && `${env.VOICE_COMPOSE_LOGS}/call-${negative.runId}/media.json`;
+checks.truncated =
+  negative?.exitCode === 1 &&
+  negative.runId !== entryPoint.runId &&
+  negative.candidateSha === candidateSha &&
+  negative.firstFailure?.stepId === "sip_basic" &&
+  negative.firstFailure.error?.code === "return_truncated" &&
+  negative.cleanup.length === 4 &&
+  negative.cleanup.every((s) => s.status === "released") &&
+  existsSync(cutMedia) &&
+  JSON.parse(read(cutMedia)).cutReturn === true;
 checks.nothingWrittenToStdout = stdoutWrites === 0;
 checks.nothingLeftAtTheEnd = isDeepStrictEqual(before, after);
 checks.noSecretInEvidence = filesWithSecrets(evidence).length === 0;
@@ -407,6 +434,7 @@ save("receipt.json", {
   stageMs: lifecycle.ms,
   inventory: { before, afterLifecycle, after },
   entryPoint,
+  negative,
 });
 const failed = Object.keys(checks).filter((name) => !checks[name]);
 console.log(
@@ -416,6 +444,7 @@ console.log(
       missing,
       acquire: lifecycle.firstFailure,
       formal: entryPoint?.firstFailure,
+      cut: negative?.firstFailure,
     },
     null,
     2,

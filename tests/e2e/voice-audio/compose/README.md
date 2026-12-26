@@ -501,10 +501,13 @@ runner has `NET_RAW` for tcpdump inside the private network.
 
 #### Boundary with C04 and hosted D2
 
-The Worker transport double in `asterisk/isolated/provider-double.mjs` emits
-`request_handoff`. It cannot choose a location, read back a booking or decide
-what the caller said. The first step requires a non-mutating tool. Neither a
-handoff nor zero orders proves the rejection of an actual proposal.
+The deterministic peer uses the VAD and response frames from
+`asterisk/isolated/provider-double.mjs` with a read-only
+`search_service_knowledge` request. The Worker must return an actual successful
+tool result. A second invocation withholds only the peer's output audio.
+It must fail at `sip_basic` with `return_truncated` after observing provider
+bytes, zero reply markers and clean hangup. Each invocation has its own
+namespace. Neither a successful query nor zero orders proves rejection of a proposal.
 `provider/full-booking/runtime.mjs` uses `startSipAriBridge` and its private
 media events. Its `converse`, `capturePresentation` and `offered` must use the
 same call's completed readback, decision and recording before steps 2 and 3

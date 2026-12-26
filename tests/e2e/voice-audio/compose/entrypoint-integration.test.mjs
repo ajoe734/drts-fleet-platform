@@ -50,7 +50,7 @@ test("the isolated driver accounts for the ordered plan without granting D2 cred
     if (result.status === "blocked") blocked.push(step.id);
   }
   assert.equal(calls, 1);
-  assert.deepEqual(blocked, SMOKE_STEP_IDS);
+  assert.deepEqual(blocked, SMOKE_STEP_IDS.slice(1));
   const first = { ...input, step: steps[0] };
   await assert.rejects(
     wiring.driveCall({ ...first, runId: "different" }),

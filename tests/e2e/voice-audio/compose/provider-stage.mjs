@@ -89,7 +89,13 @@ export function sessionProfile({ profile, model, session, socket, peer }) {
 
 /** One local peer per run. Hold input until the seven session pins have
  * passed. In particular a freeze or a mismatch cannot start a tool call. */
-export async function listenProvider({ key, profile, tools, formatTime }) {
+export async function listenProvider({
+  key,
+  profile,
+  tools,
+  formatTime,
+  cutReturn = false,
+}) {
   const { createProviderDouble } =
     await import("../asterisk/isolated/provider-double.mjs");
   const peer = createProviderDouble({ reply: true });
@@ -121,15 +127,24 @@ export async function listenProvider({ key, profile, tools, formatTime }) {
             write("open");
           });
           transport.addEventListener("message", ({ data }) => {
-            tools.hook("message", data);
+            // Use the existing double's VAD and response framing. The first
+            // smoke step calls the read-only knowledge tool on this wire.
             const reply = JSON.parse(data);
+            if (reply.type === "response.function_call_arguments.done") {
+              reply.name = "search_service_knowledge";
+              reply.arguments = JSON.stringify({ query: "如何查詢服務時間？" });
+              data = JSON.stringify(reply);
+            }
+            if (reply.type === "response.output_audio.delta") {
+              state.outputBytes += Buffer.from(reply.delta, "base64").length;
+              if (cutReturn) return;
+            }
+            tools.hook("message", data);
             if (reply.type === "session.created") state.id = reply.session.id;
             if (reply.type === "session.updated") {
               state.session = reply.session;
               state.content = sessionContent(reply.session, formatTime);
             }
-            if (reply.type === "response.output_audio.delta")
-              state.outputBytes += Buffer.from(reply.delta, "base64").length;
             write(data);
           });
           return;
