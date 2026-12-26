@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import {
   existsSync,
   mkdtempSync,
@@ -6,9 +7,12 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { renderReadback } from "../provider/full-booking/media.mjs";
 import { digestBytes } from "../evidence/format.mjs";
 import {
   encodeWavPcm16,
@@ -124,9 +128,19 @@ function fixture(t, real = false) {
       requiredCapabilities: [],
       productPreference: "ordinary_taxi",
       passengerInstructions: null,
-      pickupLocation: { address: { address: pickup, placeId: "audio-pickup" } },
+      pickupLocation: {
+        address: {
+          address: pickup,
+          normalizedAddress: pickup,
+          placeId: "audio-pickup",
+        },
+      },
       dropoffLocation: {
-        address: { address: dropoff, placeId: "audio-dropoff" },
+        address: {
+          address: dropoff,
+          normalizedAddress: dropoff,
+          placeId: "audio-dropoff",
+        },
       },
     },
   };
@@ -186,13 +200,14 @@ function fixture(t, real = false) {
           return state.heard;
         },
   });
-  function receive(summary = true) {
+  function receive(summary = true, audio = wav) {
+    const duration = (audio.length - 44) / 16;
     const id = slot.input_epoch++;
     const at = state.now;
     const path = join(directory, "heard-" + id + ".wav");
-    writeFileSync(path, wav);
+    writeFileSync(path, audio);
     const start = at + request.duration_ms + 100;
-    const end = start + request.duration_ms + 700;
+    const end = start + duration + 700;
     frames.push(
       {
         type: "played",
@@ -207,8 +222,8 @@ function fixture(t, real = false) {
         atMs: end,
         audio: {
           path,
-          duration_ms: request.duration_ms,
-          sha256: digestBytes(wav),
+          duration_ms: duration,
+          sha256: digestBytes(audio),
         },
       },
     );
@@ -220,7 +235,7 @@ function fixture(t, real = false) {
       atMs: end - 500,
       inputEpoch: slot.input_epoch,
       playbackGeneration: 2,
-      audioSha256: digestBytes(wav),
+      audioSha256: digestBytes(audio),
     });
     if (!summary) return;
     const confirmation = "private-confirmation";
@@ -672,3 +687,168 @@ test("DEV-31 retains an explicit refusal even when the formal readback lacks a r
     assert.equal(row.transcoded_sha256, rejection.transcoded.sha256);
   else assert.equal(row.reason, "missing_branch_audio");
 });
+
+// Match isolated-wiring.loadProduct's loader. Only the Geo provider and
+// repository are in memory. Both stops and the proposal go through the API.
+function productSource(path) {
+  const previous = process.env.TSX_TSCONFIG_PATH;
+  try {
+    process.env.TSX_TSCONFIG_PATH = fileURLToPath(
+      new URL("../asterisk/isolated/tsconfig.json", import.meta.url),
+    );
+    const { require: load } = createRequire(import.meta.url)("tsx/cjs/api");
+    return load(path, import.meta.filename);
+  } finally {
+    if (previous === undefined) delete process.env.TSX_TSCONFIG_PATH;
+    else process.env.TSX_TSCONFIG_PATH = previous;
+  }
+}
+
+async function prepare(road, landmark) {
+  const base = "../../../unit/voice-readback-length-20261224/";
+  const { trip } = productSource(base + "fixture.ts");
+  const { book } = productSource(base + "offline-call.ts");
+  const stops = trip(
+    road ? { road_names: [road] } : undefined,
+    landmark ? { landmark } : undefined,
+    { pickup, dropoff },
+  );
+  stops.pickup.place.placeId = "audio-pickup";
+  stops.dropoff.place.placeId = "audio-dropoff";
+  const { result, readback, proposals } = await book(stops);
+  assert.equal(result.outcome, "ok");
+  const rated = readback.replace("1 位。", "1 位，預估費率依跳表計費。");
+  assert.ok(rated !== readback);
+  return { payload: proposals[0].payload, readback, rated };
+}
+
+const road = "松壽路";
+const landmark = "南港軟體園區二期";
+for (const [name, street, place] of [
+  ["plain", null, null],
+  ["road", road, null],
+  ["landmark", null, landmark],
+  ["both", road, landmark],
+]) {
+  test("formal B01 proposal with " + name + " clues", async (t) => {
+    const { payload, readback, rated } = await prepare(street, place);
+    for (const [answer, text] of [
+      ["reject", readback],
+      ["confirm", readback],
+      ["confirm", rated],
+    ]) {
+      const s = fixture(t);
+      s.answer = answer;
+      s.proposal.payload = payload;
+      s.proposal.authoritativeReadback = text;
+      s.heard = text.replace(/[（）：，。？\s]/gu, "");
+      assert.equal((await s.reply()).branch, "request");
+      s.receive();
+      const row = await s.reply();
+      if (answer === "reject") {
+        assert.equal(row.branch, "reject");
+        assert.equal(row.source_turn_id, "utt_c12_01");
+        assert.notEqual(row.transcoded_sha256, confirm.sha256);
+      } else if (text === readback) {
+        assert.equal(row.reason, "missing_rate");
+      } else {
+        assert.equal(row.status, "would_play");
+        assert.equal(row.transcoded_sha256, confirm.sha256);
+      }
+      assert.deepEqual(s.plays, []);
+    }
+  });
+}
+
+test("a contradictory road cannot be hidden by a normalized address", async (t) => {
+  const { payload, rated } = await prepare("中山路", landmark);
+  const s = fixture(t);
+  s.proposal.payload = payload;
+  s.heard = s.proposal.authoritativeReadback = rated;
+  await s.reply();
+  s.receive();
+  assert.equal((await s.reply()).reason, "wrong_booking");
+  assert.equal(s.pins, 0);
+});
+
+// The isolated full-booking image includes espeak-ng, ffmpeg and Vosk.
+// Use the UA's actual detector, with only the unused SIP classes stubbed.
+function detectedWav(received) {
+  const pcm = execFileSync(
+    "python3",
+    [
+      "-B",
+      "-c",
+      `
+import sys, types
+sys.modules["pjsua2"] = types.SimpleNamespace(Call=object, AudioMediaPort=object)
+from ua_caller import SpeechDetector, frames, ulaw_to_pcm
+segments = []
+def report(kind, at, **data):
+    if kind == "speech_ended":
+        segments.append(data["pcm"])
+detector = SpeechDetector(report, False)
+for i, frame in enumerate(frames(ulaw_to_pcm(sys.stdin.buffer.read()))):
+    detector.frame(frame, i * 20000)
+detector.finish((i + 1) * 20000)
+assert len(segments) == 1
+sys.stdout.buffer.write(segments[0])
+`,
+    ],
+    {
+      cwd: new URL("../scenario/", import.meta.url),
+      input: received,
+      timeout: 10000,
+    },
+  );
+  return encodeWavPcm16(pcm);
+}
+
+if (existsSync("/usr/bin/espeak-ng") && existsSync("/usr/bin/ffmpeg")) {
+  test("rendered B01 readback must reach the UA in full and belong to this proposal", async (t) => {
+    const { wavToMuLawCarrierFrames } = productSource(
+      "../../../../apps/voice-media-worker/src/server/native-booking-output.ts",
+    );
+    const render = async (text) =>
+      Buffer.concat(wavToMuLawCarrierFrames(await renderReadback(text)));
+    const { payload, rated } = await prepare(road, landmark);
+    const wrong = rated.replace(pickup, "桃園市中壢區中山路100號");
+    const full = await render(rated);
+    const other = await render(wrong);
+    for (const [text, rendered, received, reason] of [
+      [rated, full, full, null],
+      [
+        rated,
+        full,
+        full.subarray(0, Math.floor(full.length / 320) * 160),
+        "readback_mismatch",
+      ],
+      [wrong, other, other, "readback_conditions"],
+      [rated, full, other, "readback_mismatch"],
+    ]) {
+      const s = fixture(t, true);
+      s.proposal.payload = payload;
+      s.proposal.authoritativeReadback = text;
+      assert.equal((await s.reply()).branch, "request");
+      s.receive(true, detectedWav(received));
+      s.playback.readback = {
+        playbackId: s.pinned.playbackId,
+        scriptSha256: digestBytes(text),
+        renderedPcmu: rendered,
+        receivedPcmu: Buffer.from(received),
+      };
+      const row = await s.reply();
+      t.diagnostic(JSON.stringify(row));
+      if (reason) {
+        assert.equal(row.reason, reason);
+        assert.equal(s.plays.length, 1);
+      } else {
+        assert.equal(row.status, "sent");
+        assert.equal(row.branch, "confirm");
+        assert.equal(s.plays[1].turn_id, "utt_b01_02");
+        assert.equal(row.rendered_sha256, row.received_sha256);
+        assert.equal(row.recognition_sha256, undefined);
+      }
+    }
+  });
+}
