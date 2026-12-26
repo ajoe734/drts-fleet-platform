@@ -2141,7 +2141,7 @@ describe("owned mobility service", () => {
       serviceAreaCodes: ["TPE"],
       activeFareVersionId: "fare-ver-001",
       effectiveFrom: "2026-01-01T00:00:00.000Z",
-      effectiveUntil: "2027-01-01T00:00:00.000Z",
+      effectiveUntil: "2036-12-31T23:59:59.000Z",
       createdAt: "2026-01-01T00:00:00.000Z",
       updatedAt: "2026-01-01T00:00:00.000Z",
     };

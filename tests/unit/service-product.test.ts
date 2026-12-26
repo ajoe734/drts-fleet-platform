@@ -156,7 +156,7 @@ describe("service product service", () => {
       serviceProductCode: "taxi_reservation",
       active: true,
       effectiveFrom: "2026-01-01T00:00:00.000Z",
-      effectiveUntil: "2027-01-01T00:00:00.000Z",
+      effectiveUntil: "2036-12-31T23:59:59.000Z",
     });
 
     expect(
