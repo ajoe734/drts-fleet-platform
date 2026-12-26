@@ -374,6 +374,8 @@ function createHarness(initial: DriverTaskRecord[], requestedTaskId?: string) {
         }
         return response(selected);
       }
+      if (method === "GET" && pathname === "/api/shift-attendance/shifts")
+        return response({ items: [] });
       throw new Error(`Unspecified fetch port: ${method} ${pathname}`);
     },
   );
@@ -801,7 +803,7 @@ describe("Driver current trip evidence and completion async custody", () => {
   });
 
   it("retains the current A successful completion stop and terminal UI cleanup behaviour", async () => {
-    const h = start();
+    const h = createHarness([task("task-A", "on_trip")], "task-A");
     render(<h.Trip />);
     await ready("task-A");
     await pick(h, "A");
@@ -812,7 +814,9 @@ describe("Driver current trip evidence and completion async custody", () => {
     await waitFor(() =>
       expect(screen.queryByRole("button", { name: "完成行程" })).toBeNull(),
     );
-    expect(h.stopHeartbeat.mock.calls.length).toBeGreaterThan(stops);
+    await waitFor(() =>
+      expect(h.stopHeartbeat.mock.calls.length).toBeGreaterThan(stops),
+    );
     expect(h.clearIntervalSpy.mock.calls.some(([id]) => id === clock)).toBe(
       true,
     );

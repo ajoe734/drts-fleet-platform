@@ -1,5 +1,26 @@
 import { describe, expect, it, vi } from "vitest";
 
+vi.mock("@/lib/api-client", () => ({
+  registerProtectedCacheClearHandler: () => () => {},
+}));
+vi.mock("@/lib/driver-location-heartbeat", () => ({
+  getActiveDriverHeartbeatWorkState: () => null,
+  getActiveDriverHeartbeatTaskId: () => null,
+  getTrackedOrPendingDriverHeartbeatTaskId: () => null,
+  getDriverHeartbeatMutationEpoch: () => 0,
+  stopDriverLocationHeartbeat: vi.fn(async () => undefined),
+  syncDriverOnlineAvailableHeartbeat: vi.fn(async () => ({
+    status: "active" as const,
+    message: null,
+    latestUpdate: null,
+  })),
+  syncDriverLocationHeartbeat: vi.fn(async () => ({
+    status: "active" as const,
+    message: null,
+    latestUpdate: null,
+  })),
+}));
+
 import { syncDriverIdentityBootstrap } from "../../lib/driver-identity-bootstrap";
 
 function createRouter() {

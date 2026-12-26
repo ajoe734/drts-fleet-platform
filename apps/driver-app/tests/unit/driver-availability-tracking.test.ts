@@ -3752,53 +3752,276 @@ describe("R5 tracking decision matrix (6 triggers x 4 task states x 3 shift resu
     }
   });
 
-  it("falls back to fallbackDeps.stopHeartbeat when no adapter is registered, and prefers registeredHeartbeatAdapter when present", async () => {
+  it("uses the single formal driver-location-heartbeat dependency directly and supports explicit deps test injection", async () => {
+    const heartbeat = await import("../../lib/driver-location-heartbeat");
     const availability = await import("../../lib/driver-availability-tracking");
-    availability.registerDriverAvailabilityHeartbeatAdapter(null);
     availability.resetDriverTrackingDecisionState();
 
-    const fallbackStop = vi.fn(async () => undefined);
+    // Formal dependency path (no adapter registration or fallbackDeps needed).
+    const formalOnShift = await availability.reconcileDriverTracking({
+      trigger: "trip_end",
+      confirmedEndedTaskId: "T-formal-on",
+      isProvisioned: () => true,
+      listTasks: async () => [],
+      listShifts: async () => [makeActiveShiftRecord()],
+      bestEffort: true,
+    });
+    expect(formalOnShift.outcome).toBe("synced_available");
+    expect(heartbeatState(heartbeat)).toBe("available/null");
+
+    const formalOffShift = await availability.reconcileDriverTracking({
+      trigger: "trip_end",
+      confirmedEndedTaskId: "T-formal-off",
+      isProvisioned: () => true,
+      listTasks: async () => [],
+      listShifts: async () => [],
+      bestEffort: true,
+    });
+    expect(formalOffShift.outcome).toBe("stopped_off_shift");
+    expect(heartbeatState(heartbeat)).toBe("null/null");
+
+    // Explicit deps injection overrides the formal module for isolated tests.
+    const injectedStop = vi.fn(async () => undefined);
+    const injectedAvailable = vi.fn(async () => ({
+      status: "active" as const,
+      message: null,
+      latestUpdate: null,
+    }));
+    const injectedResult = await availability.reconcileDriverTracking({
+      trigger: "trip_end",
+      confirmedEndedTaskId: "T-injected",
+      isProvisioned: () => true,
+      listTasks: async () => [],
+      listShifts: async () => [makeActiveShiftRecord()],
+      bestEffort: true,
+      deps: {
+        getActiveWorkState: () => null,
+        getActiveTaskId: () => null,
+        getTrackedOrPendingTaskId: () => null,
+        getMutationEpoch: () => 0,
+        stopHeartbeat: injectedStop,
+        syncOnlineAvailableHeartbeat: injectedAvailable,
+      },
+    });
+    expect(injectedResult.outcome).toBe("synced_available");
+    expect(injectedAvailable).toHaveBeenCalledTimes(1);
+    expect(injectedStop).not.toHaveBeenCalled();
+    expect(heartbeatState(heartbeat)).toBe("null/null");
+  });
+
+  it("throws MissingDriverLocationDependencyError loudly instead of swallowing missing formal dependencies even with bestEffort: true", async () => {
+    vi.resetModules();
     vi.doMock("@/lib/driver-location-heartbeat", () => ({}));
     try {
-      const fallbackResult = await availability.reconcileDriverTracking({
-        trigger: "trip_end",
-        confirmedEndedTaskId: "T-fallback",
-        isProvisioned: () => true,
-        listTasks: async () => [],
-        listShifts: async () => [],
-        fallbackDeps: {
-          stopHeartbeat: fallbackStop,
-        },
-      });
-      expect(fallbackResult.outcome).toBe("stopped_off_shift");
-      expect(fallbackStop).toHaveBeenCalledTimes(1);
+      const availability =
+        await import("../../lib/driver-availability-tracking");
+      availability.resetDriverTrackingDecisionState();
 
-      const adapterStop = vi.fn(async () => undefined);
-      availability.registerDriverAvailabilityHeartbeatAdapter({
-        getActiveDriverHeartbeatWorkState: () => "available",
-        getActiveDriverHeartbeatTaskId: () => null,
-        getTrackedOrPendingDriverHeartbeatTaskId: () => null,
-        getDriverHeartbeatMutationEpoch: () => 1,
-        stopDriverLocationHeartbeat: adapterStop,
-      });
+      await expect(
+        availability.reconcileDriverTracking({
+          trigger: "trip_end",
+          confirmedEndedTaskId: "T-missing-stop",
+          isProvisioned: () => true,
+          listTasks: async () => [],
+          listShifts: async () => [],
+          bestEffort: true,
+        }),
+      ).rejects.toThrow(availability.MissingDriverLocationDependencyError);
 
-      const adapterResult = await availability.reconcileDriverTracking({
-        trigger: "trip_end",
-        confirmedEndedTaskId: "T-adapter",
-        isProvisioned: () => true,
-        listTasks: async () => [],
-        listShifts: async () => [],
-        fallbackDeps: {
-          stopHeartbeat: fallbackStop,
-        },
-      });
-      expect(adapterResult.outcome).toBe("stopped_off_shift");
-      expect(adapterStop).toHaveBeenCalledTimes(1);
-      expect(fallbackStop).toHaveBeenCalledTimes(1);
+      await expect(
+        availability.reconcileDriverTracking({
+          trigger: "trip_end",
+          confirmedEndedTaskId: "T-missing-avail",
+          isProvisioned: () => true,
+          listTasks: async () => [],
+          listShifts: async () => [makeActiveShiftRecord()],
+          bestEffort: true,
+        }),
+      ).rejects.toThrow("syncDriverOnlineAvailableHeartbeat");
+
+      await expect(
+        availability.reconcileDriverTracking({
+          trigger: "startup",
+          isProvisioned: () => true,
+          listTasks: async () => [
+            {
+              taskId: "T-missing-task",
+              driverId: nativeState.driverId,
+              vehicleId: "veh-1",
+              status: "on_trip",
+            },
+          ],
+          listShifts: async () => [],
+          bestEffort: true,
+        }),
+      ).rejects.toThrow("syncDriverLocationHeartbeat");
     } finally {
-      availability.registerDriverAvailabilityHeartbeatAdapter(null);
       vi.doUnmock("@/lib/driver-location-heartbeat");
+      vi.resetModules();
     }
+  });
+
+  it("TripScreen completion covers on-shift, off-shift, shift lookup failure, and stale shift response", async () => {
+    // 1. On-shift -> transitions to available/null
+    nativeState.shiftsResponse = [makeActiveShiftRecord()];
+    createCompletedTripFixture(nativeState.driverId);
+    const tOn = await mountTripScreen();
+    expect(heartbeatState(tOn.heartbeat)).toBe("on_trip/task-1");
+    await completeCurrentTrip(tOn);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    });
+    expect(heartbeatState(tOn.heartbeat)).toBe("available/null");
+    act(() => {
+      tOn.renderer.unmount();
+    });
+    mountedRenderers.splice(mountedRenderers.indexOf(tOn.renderer as never), 1);
+
+    // 2. Off-shift -> stops tracking (null/null)
+    nativeState.shiftsResponse = [];
+    createCompletedTripFixture(nativeState.driverId);
+    const tOff = await mountTripScreen();
+    expect(heartbeatState(tOff.heartbeat)).toBe("on_trip/task-1");
+    await completeCurrentTrip(tOff);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    });
+    expect(heartbeatState(tOff.heartbeat)).toBe("null/null");
+    act(() => {
+      tOff.renderer.unmount();
+    });
+    mountedRenderers.splice(
+      mountedRenderers.indexOf(tOff.renderer as never),
+      1,
+    );
+
+    // 3. Shift lookup failure -> preserves prior tracking state (does not stop)
+    createCompletedTripFixture(nativeState.driverId);
+    const tErr = await mountTripScreen();
+    expect(heartbeatState(tErr.heartbeat)).toBe("on_trip/task-1");
+    listShiftsMock.mockRejectedValue(new Error("503 shift outage"));
+    await completeCurrentTrip(tErr);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    });
+    expect(heartbeatState(tErr.heartbeat)).toBe("on_trip/task-1");
+    listShiftsMock.mockImplementation(async () => nativeState.shiftsResponse);
+    act(() => {
+      tErr.renderer.unmount();
+    });
+    mountedRenderers.splice(
+      mountedRenderers.indexOf(tErr.renderer as never),
+      1,
+    );
+
+    // 4. Stale shift response after clock_out epoch bump -> discarded, does not restart available
+    const staleShift = deferred<ReturnType<typeof makeActiveShiftRecord>[]>();
+    createCompletedTripFixture(nativeState.driverId);
+    const tStale = await mountTripScreen();
+    expect(heartbeatState(tStale.heartbeat)).toBe("on_trip/task-1");
+    listShiftsMock.mockImplementationOnce(() => staleShift.promise);
+    await completeCurrentTrip(tStale);
+    const availability = await import("../../lib/driver-availability-tracking");
+    await availability.reconcileDriverTracking({
+      trigger: "clock_out",
+      knownShift: null,
+      confirmedEndedTaskId: "task-1",
+      isProvisioned: () => true,
+      listTasks: async () => [],
+    });
+    expect(heartbeatState(tStale.heartbeat)).toBe("null/null");
+    staleShift.resolve([makeActiveShiftRecord()]);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    });
+    expect(heartbeatState(tStale.heartbeat)).toBe("null/null");
+  });
+
+  it("TripScreen switching from tracked on_trip task to non-tracked pending_acceptance task covers on-shift, off-shift, shift lookup failure, and stale shift response", async () => {
+    const pendingTask = makeTask("T-pending-switch", "pending_acceptance");
+    getOrderMock.mockImplementation(async (id: string) =>
+      makeOrder(`order-${id}`),
+    );
+    const switchScenario = async (label: string) => {
+      const t = await mountTripScreen();
+      await t.heartbeat.syncDriverLocationHeartbeat({
+        taskId: `T-prev-${label}`,
+        driverId: nativeState.driverId,
+        vehicleId: "veh-1",
+        status: "on_trip",
+      });
+      expect(heartbeatState(t.heartbeat)).toBe(`on_trip/T-prev-${label}`);
+      act(() => {
+        t.renderer.unmount();
+      });
+      mountedRenderers.splice(mountedRenderers.indexOf(t.renderer as never), 1);
+      nativeState.tasksResponse = [pendingTask];
+      nativeState.params = { taskId: "T-pending-switch" };
+      return mountTripScreen();
+    };
+
+    // 1. On-shift -> transitions from T-prev to available/null
+    nativeState.shiftsResponse = [makeActiveShiftRecord()];
+    nativeState.tasksResponse = [pendingTask];
+    nativeState.params = { taskId: "T-pending-switch" };
+    const tOn = await switchScenario("on");
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+    expect(heartbeatState(tOn.heartbeat)).toBe("available/null");
+    act(() => {
+      tOn.renderer.unmount();
+    });
+    mountedRenderers.splice(mountedRenderers.indexOf(tOn.renderer as never), 1);
+
+    // 2. Off-shift -> stops tracking (null/null)
+    nativeState.shiftsResponse = [];
+    const tOff = await switchScenario("off");
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+    expect(heartbeatState(tOff.heartbeat)).toBe("null/null");
+    act(() => {
+      tOff.renderer.unmount();
+    });
+    mountedRenderers.splice(
+      mountedRenderers.indexOf(tOff.renderer as never),
+      1,
+    );
+
+    // 3. Shift lookup failure -> preserves prior task tracking state (does not stop)
+    listShiftsMock.mockRejectedValueOnce(new Error("503 shift outage"));
+    const tErr = await switchScenario("err");
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+    expect(heartbeatState(tErr.heartbeat)).toBe("on_trip/T-prev-err");
+    act(() => {
+      tErr.renderer.unmount();
+    });
+    mountedRenderers.splice(
+      mountedRenderers.indexOf(tErr.renderer as never),
+      1,
+    );
+
+    // 4. Stale shift response after another active task takes over -> discarded, preserves new task
+    const staleShift = deferred<ReturnType<typeof makeActiveShiftRecord>[]>();
+    listShiftsMock.mockImplementationOnce(() => staleShift.promise);
+    const tStale = await switchScenario("stale");
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    });
+    await tStale.heartbeat.syncDriverLocationHeartbeat({
+      taskId: "T-new-takeover",
+      driverId: nativeState.driverId,
+      vehicleId: "veh-1",
+      status: "on_trip",
+    });
+    staleShift.resolve([makeActiveShiftRecord()]);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+    expect(heartbeatState(tStale.heartbeat)).toBe("on_trip/T-new-takeover");
   });
 
   it("TripScreen skips redundant listShifts on non-tracked pending_acceptance task when idle or available, but reconciles when task heartbeat active or unprovisioned", async () => {

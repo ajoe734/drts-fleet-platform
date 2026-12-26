@@ -2122,12 +2122,6 @@ export default function TripScreen() {
         isProvisioned: isDriverIdentityProvisioned,
         cancelled: options?.cancelled,
         bestEffort: true,
-        fallbackDeps: {
-          stopHeartbeat: async () => {
-            await stopDriverLocationHeartbeat();
-          },
-          syncTaskHeartbeat: (task) => syncDriverLocationHeartbeat(task),
-        },
       });
 
       if (result.outcome === "stopped_unprovisioned") {

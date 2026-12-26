@@ -1,3 +1,5 @@
+import { registerProtectedCacheClearHandler } from "@/lib/api-client";
+import * as driverLocationHeartbeat from "@/lib/driver-location-heartbeat";
 import type {
   EnvelopeWorkState,
   HeartbeatSyncResult,
@@ -94,7 +96,6 @@ export type ReconcileDriverTrackingOptions = {
   onShiftLookupError?: (error: unknown) => void | Promise<void>;
   bestEffort?: boolean;
   deps?: DriverAvailabilityTrackingDeps;
-  fallbackDeps?: DriverAvailabilityTrackingDeps;
 };
 
 export type ReconcileDriverTrackingOutcome =
@@ -126,7 +127,6 @@ export type SyncDriverAvailabilityTrackingOptions = {
   isProvisioned?: () => boolean;
   bestEffort?: boolean;
   deps?: DriverAvailabilityTrackingDeps;
-  fallbackDeps?: DriverAvailabilityTrackingDeps;
 };
 
 type HeartbeatModuleLike = {
@@ -146,7 +146,15 @@ type ConfirmedEndedTaskEntry = {
   observedMutationEpoch: number | null;
 };
 
-let registeredHeartbeatAdapter: HeartbeatModuleLike | null = null;
+export class MissingDriverLocationDependencyError extends Error {
+  constructor(exportName: string) {
+    super(
+      `Missing required driver-location-heartbeat dependency: ${exportName}`,
+    );
+    this.name = "MissingDriverLocationDependencyError";
+  }
+}
+
 let availabilityStateEpoch = 0;
 let trackingDecisionSeq = 0;
 const confirmedEndedTasks = new Map<string, ConfirmedEndedTaskEntry>();
@@ -160,11 +168,19 @@ export function resetDriverTrackingDecisionState(): void {
   confirmedEndedTasks.clear();
 }
 
-export function registerDriverAvailabilityHeartbeatAdapter(
-  adapter: HeartbeatModuleLike | null,
-): void {
-  registeredHeartbeatAdapter = adapter;
+function ensureAvailabilityCacheClearRegistration(): void {
+  try {
+    if (typeof registerProtectedCacheClearHandler === "function") {
+      registerProtectedCacheClearHandler(() => {
+        resetDriverTrackingDecisionState();
+      });
+    }
+  } catch {
+    // Partial test mocks of @/lib/api-client may omit registerProtectedCacheClearHandler.
+  }
 }
+
+ensureAvailabilityCacheClearRegistration();
 
 function readOptionalFn<K extends keyof HeartbeatModuleLike>(
   adapter: HeartbeatModuleLike | null,
@@ -212,31 +228,6 @@ function resolveFromAdapter(
   };
 }
 
-function mergeFallbackDeps(
-  resolved: DriverAvailabilityTrackingDeps,
-  fallbackDeps?: DriverAvailabilityTrackingDeps,
-): DriverAvailabilityTrackingDeps {
-  if (!fallbackDeps) {
-    return resolved;
-  }
-  return {
-    getActiveWorkState:
-      resolved.getActiveWorkState ?? fallbackDeps.getActiveWorkState,
-    getActiveTaskId: resolved.getActiveTaskId ?? fallbackDeps.getActiveTaskId,
-    getTrackedOrPendingTaskId:
-      resolved.getTrackedOrPendingTaskId ??
-      fallbackDeps.getTrackedOrPendingTaskId,
-    getMutationEpoch:
-      resolved.getMutationEpoch ?? fallbackDeps.getMutationEpoch,
-    stopHeartbeat: resolved.stopHeartbeat ?? fallbackDeps.stopHeartbeat,
-    syncOnlineAvailableHeartbeat:
-      resolved.syncOnlineAvailableHeartbeat ??
-      fallbackDeps.syncOnlineAvailableHeartbeat,
-    syncTaskHeartbeat:
-      resolved.syncTaskHeartbeat ?? fallbackDeps.syncTaskHeartbeat,
-  };
-}
-
 function hasInjectedTransportDeps(
   deps: DriverAvailabilityTrackingDeps = {},
 ): boolean {
@@ -246,32 +237,33 @@ function hasInjectedTransportDeps(
   );
 }
 
-async function loadHeartbeatModuleSafe(): Promise<HeartbeatModuleLike | null> {
-  if (registeredHeartbeatAdapter) {
-    return registeredHeartbeatAdapter;
+function requireTransportFn<
+  K extends
+    | "stopHeartbeat"
+    | "syncOnlineAvailableHeartbeat"
+    | "syncTaskHeartbeat",
+>(
+  resolved: DriverAvailabilityTrackingDeps,
+  key: K,
+  exportName: string,
+): NonNullable<DriverAvailabilityTrackingDeps[K]> {
+  const fn = resolved[key];
+  if (typeof fn !== "function") {
+    throw new MissingDriverLocationDependencyError(exportName);
   }
-  try {
-    return (await import("@/lib/driver-location-heartbeat")) as HeartbeatModuleLike;
-  } catch {
-    return null;
-  }
+  return fn as NonNullable<DriverAvailabilityTrackingDeps[K]>;
 }
 
-async function resolveAvailabilityDeps(
+function resolveAvailabilityDeps(
   deps: DriverAvailabilityTrackingDeps = {},
-  fallbackDeps?: DriverAvailabilityTrackingDeps,
-): Promise<DriverAvailabilityTrackingDeps> {
+): DriverAvailabilityTrackingDeps {
   if (hasInjectedTransportDeps(deps)) {
     return deps;
   }
-  if (registeredHeartbeatAdapter) {
-    return mergeFallbackDeps(
-      resolveFromAdapter(registeredHeartbeatAdapter, deps),
-      fallbackDeps,
-    );
-  }
-  const mod = await loadHeartbeatModuleSafe();
-  return mergeFallbackDeps(resolveFromAdapter(mod, deps), fallbackDeps);
+  return resolveFromAdapter(
+    driverLocationHeartbeat as HeartbeatModuleLike,
+    deps,
+  );
 }
 
 function readSnapshotFromDeps(
@@ -293,17 +285,13 @@ function readSnapshotFromDeps(
 export function readActiveDriverHeartbeatSnapshotSync(
   deps: DriverAvailabilityTrackingDeps = {},
 ): DriverHeartbeatSnapshot {
-  const resolved = hasInjectedTransportDeps(deps)
-    ? deps
-    : resolveFromAdapter(registeredHeartbeatAdapter, deps);
-  return readSnapshotFromDeps(resolved);
+  return readSnapshotFromDeps(resolveAvailabilityDeps(deps));
 }
 
 export async function readActiveDriverHeartbeatSnapshot(
   deps?: DriverAvailabilityTrackingDeps,
 ): Promise<DriverHeartbeatSnapshot> {
-  const resolved = await resolveAvailabilityDeps(deps);
-  return readSnapshotFromDeps(resolved);
+  return readSnapshotFromDeps(resolveAvailabilityDeps(deps));
 }
 
 export function findActiveDriverShift<T extends DriverShiftStatusLike>(
@@ -433,11 +421,7 @@ export function observeDriverTaskListForTracking(
     }
   }
 
-  const afterSnapshot = hasInjectedTransportDeps(deps)
-    ? readSnapshotFromDeps(deps)
-    : readSnapshotFromDeps(
-        resolveFromAdapter(registeredHeartbeatAdapter, deps),
-      );
+  const afterSnapshot = readSnapshotFromDeps(resolveAvailabilityDeps(deps));
   const trackedBefore = baseline.snapshot.trackedOrPendingTaskId;
   const heartbeatUnchangedDuringList =
     trackedBefore !== null &&
@@ -504,7 +488,6 @@ export async function reconcileDriverTracking(
     onShiftLookupError,
     bestEffort = false,
     deps = {},
-    fallbackDeps,
   } = options;
   let expectedMutationEpoch = options.expectedMutationEpoch ?? null;
 
@@ -516,14 +499,7 @@ export async function reconcileDriverTracking(
     expectedAvailabilityEpoch ?? availabilityStateEpoch;
 
   const run = async (): Promise<ReconcileDriverTrackingResult> => {
-    const resolvedDeps = hasInjectedTransportDeps(deps)
-      ? deps
-      : registeredHeartbeatAdapter
-        ? mergeFallbackDeps(
-            resolveFromAdapter(registeredHeartbeatAdapter, deps),
-            fallbackDeps,
-          )
-        : await resolveAvailabilityDeps(deps, fallbackDeps);
+    const resolvedDeps = resolveAvailabilityDeps(deps);
     const useSharedEndedState = !hasInjectedTransportDeps(deps);
 
     const stopForUnprovisioned =
@@ -531,7 +507,11 @@ export async function reconcileDriverTracking(
         if (useSharedEndedState) {
           confirmedEndedTasks.clear();
         }
-        await resolvedDeps.stopHeartbeat?.();
+        await requireTransportFn(
+          resolvedDeps,
+          "stopHeartbeat",
+          "stopDriverLocationHeartbeat",
+        )();
         return {
           outcome: "stopped_unprovisioned",
           targetWorkState: null,
@@ -626,7 +606,11 @@ export async function reconcileDriverTracking(
       noLiveTaskTracked() &&
       mutationEpochMatches()
     ) {
-      const stopping = resolvedDeps.stopHeartbeat?.();
+      const stopping = requireTransportFn(
+        resolvedDeps,
+        "stopHeartbeat",
+        "stopDriverLocationHeartbeat",
+      )();
       stoppedBeforeTaskList = true;
       if (expectedMutationEpoch !== null) {
         expectedMutationEpoch =
@@ -669,7 +653,11 @@ export async function reconcileDriverTracking(
             currentSnap.workState !== "available"
           ) {
             const trackingResult =
-              (await resolvedDeps.syncOnlineAvailableHeartbeat?.()) ?? null;
+              (await requireTransportFn(
+                resolvedDeps,
+                "syncOnlineAvailableHeartbeat",
+                "syncDriverOnlineAvailableHeartbeat",
+              )()) ?? null;
             return {
               outcome: "synced_available",
               targetWorkState:
@@ -785,7 +773,11 @@ export async function reconcileDriverTracking(
           confirmedEndedTasks.delete(selectedTask.taskId);
         }
 
-        const rawResult = await resolvedDeps.syncTaskHeartbeat?.({
+        const rawResult = await requireTransportFn(
+          resolvedDeps,
+          "syncTaskHeartbeat",
+          "syncDriverLocationHeartbeat",
+        )({
           taskId: selectedTask.taskId,
           driverId: selectedTask.driverId,
           vehicleId: selectedTask.vehicleId ?? null,
@@ -928,7 +920,11 @@ export async function reconcileDriverTracking(
 
     if (activeShift) {
       const trackingResult =
-        (await resolvedDeps.syncOnlineAvailableHeartbeat?.()) ?? null;
+        (await requireTransportFn(
+          resolvedDeps,
+          "syncOnlineAvailableHeartbeat",
+          "syncDriverOnlineAvailableHeartbeat",
+        )()) ?? null;
       return {
         outcome: "synced_available",
         targetWorkState:
@@ -946,7 +942,11 @@ export async function reconcileDriverTracking(
         allowTransitionFromTask ||
         finalSnap.workState !== null)
     ) {
-      await resolvedDeps.stopHeartbeat?.();
+      await requireTransportFn(
+        resolvedDeps,
+        "stopHeartbeat",
+        "stopDriverLocationHeartbeat",
+      )();
     }
     return {
       outcome: "stopped_off_shift",
@@ -964,7 +964,10 @@ export async function reconcileDriverTracking(
 
   try {
     return await run();
-  } catch {
+  } catch (error) {
+    if (error instanceof MissingDriverLocationDependencyError) {
+      throw error;
+    }
     const snap = readActiveDriverHeartbeatSnapshotSync(deps);
     return {
       outcome: "preserved_on_concurrent_change",

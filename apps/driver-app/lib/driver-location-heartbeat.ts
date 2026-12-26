@@ -15,10 +15,6 @@ import {
   registerProtectedCacheClearHandler,
 } from "@/lib/api-client";
 import {
-  registerDriverAvailabilityHeartbeatAdapter,
-  resetDriverTrackingDecisionState,
-} from "@/lib/driver-availability-tracking";
-import {
   enqueueDriverLocationEvent,
   initializeDriverLocationOfflineQueue,
 } from "@/lib/driver-location-offline-queue";
@@ -140,7 +136,6 @@ function ensureProtectedCacheClearRegistration() {
     return;
   }
   protectedCacheClearUnregister = registerHandler(async () => {
-    resetDriverTrackingDecisionState();
     await stopDriverLocationHeartbeat({ skipStateSnapshot: true });
   });
 }
@@ -1149,13 +1144,3 @@ export function getActiveDriverHeartbeatWorkState(): EnvelopeWorkState | null {
     ? null
     : resolveHeartbeatWorkState(activeTaskStatus);
 }
-
-registerDriverAvailabilityHeartbeatAdapter({
-  getActiveDriverHeartbeatWorkState,
-  getActiveDriverHeartbeatTaskId,
-  getTrackedOrPendingDriverHeartbeatTaskId,
-  getDriverHeartbeatMutationEpoch,
-  stopDriverLocationHeartbeat,
-  syncDriverOnlineAvailableHeartbeat,
-  syncDriverLocationHeartbeat,
-});
