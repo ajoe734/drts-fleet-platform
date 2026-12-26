@@ -692,6 +692,41 @@ describe.skipIf(!connectionString)(
         before.bookingQualification,
       );
     });
+    it("revalidates both committed stops for a time-only change after two minutes", async () => {
+      const session = await normalSession();
+      const { ports } = makePorts();
+      const id = await create(ports, session);
+      const before = await readChangeOrder(session, id);
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        vi.setSystemTime(Date.now() + 130_000);
+        for (const field of ["pickup", "dropoff"] as const) {
+          expect(
+            Date.parse(before.record.bookingQualification![field].validUntil),
+          ).toBeLessThan(Date.now());
+        }
+        const pickup_at = new Date(Date.now() + 3600000).toISOString();
+        const result = await change(ports, session, id, {
+          timing: { mode: "scheduled", pickup_at, time_zone: "Asia/Taipei" },
+        });
+        expect(result).toMatchObject({
+          outcome: "ok",
+          data: { receipt_status: "succeeded" },
+        });
+        const after = await readChangeOrder(session, id);
+        expect(after.aggregate_version).toBe(before.aggregate_version + 1);
+        expect(after.record.reservationWindowStart).toBe(pickup_at);
+        for (const field of ["pickup", "dropoff"] as const) {
+          const location = after.record.bookingQualification![field];
+          expect(Date.parse(location.validUntil)).toBeGreaterThan(Date.now());
+          expect(location.resolutionVersion).not.toBe(
+            before.record.bookingQualification![field].resolutionVersion,
+          );
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    });
     it("valid schedule, time and passenger changes persist requalified snapshots", async () => {
       const session = await normalSession();
       const { ports } = makePorts();
