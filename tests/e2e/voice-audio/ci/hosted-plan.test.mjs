@@ -405,7 +405,7 @@ test("a matching synthetic run returns only the original estimate and plan metad
 const repoRoot = new URL("../../../../", import.meta.url).pathname;
 const readRepo = (path) => readFileSync(join(repoRoot, path), "utf8");
 
-// The offline list is connected. Everything else is still a proposal.
+// The offline list and the manual D2 preflight are in the real workflow.
 const workflow = readRepo(".github/workflows/voice-audio-e2e.yml");
 const unconnected = readRepo(
   "tests/e2e/voice-audio/ci/hosted-workflow.yml.example",
@@ -418,7 +418,7 @@ const jobsOf = (text) =>
       .filter((job) => job.trim() !== "")
       .map((job) => [job.slice(0, job.indexOf(":")), job]),
   );
-const { offline: offlineJob } = jobsOf(workflow);
+const { offline: offlineJob, d2: d2Job } = jobsOf(workflow);
 
 // The dedented body of every `run: |` block, in order.
 function scripts(job) {
@@ -439,10 +439,14 @@ function shell(script, env = {}, prelude = "") {
 const missingModules = offlineJob.match(/^ +MISSING_MODULES: (.+)$/mu)[1];
 const runList = scripts(offlineJob).at(-1);
 
-test("the workflow has one job, read access only and no way to reach a paid check", () => {
-  assert.deepEqual(Object.keys(jobsOf(workflow)), ["offline"]);
+test("the manual D2 preflight is separate from the PR and push offline list", () => {
+  assert.deepEqual(Object.keys(jobsOf(workflow)), ["offline", "d2"]);
   assert.match(workflow, /^permissions:\n {2}contents: read\n\n/mu);
-  assert.equal(workflow.match(/permissions:/gu).length, 1);
+  assert.equal(workflow.match(/permissions:/gu).length, 2);
+  assert.doesNotMatch(
+    workflow,
+    /id-token|: write|services:|continue-on-error|\|\| true|^concurrency:/mu,
+  );
   // Every key is listed, so `types` or an ignore filter cannot be added unseen.
   // With `types: [labeled]` a push to a pull request would start no run.
   const triggers = workflow.split('\n"on":\n')[1].split(/^\S/mu)[0];
@@ -455,14 +459,29 @@ test("the workflow has one job, read access only and no way to reach a paid chec
       "  push:",
       "    branches: [dev]",
       "    paths:",
+      "  workflow_dispatch:",
+      "    inputs:",
     ],
+  );
+  const inputs = triggers.split("    inputs:\n")[1];
+  assert.deepEqual(inputs.match(/^ {6}\w+:/gmu), [
+    "      candidate_sha:",
+    "      profile:",
+  ]);
+  assert.match(inputs, /candidate_sha:\n {8}type: string\n {8}required: true/u);
+  assert.match(
+    inputs,
+    /profile:\n {8}type: choice\n {8}required: true\n {8}options: \[D2_sip_audio_live_provider\]/u,
   );
   // A condition, a tolerated failure or a second command could turn a list that
   // did not run or did not pass into a green check.
   assert.doesNotMatch(
-    workflow,
-    /secrets\.|vars\.|id-token|environment:|services:|upload-artifact|continue-on-error|\|\| true|^ +(- )?if:/mu,
+    offlineJob,
+    /secrets\.|vars\.|github\.token|permissions:|environment:|upload-artifact|needs:|^ {6,}(- )?if:/mu,
   );
+  assert.deepEqual(offlineJob.match(/^ +if:.+$/gmu), [
+    "    if: github.event_name == 'pull_request' || github.event_name == 'push'",
+  ]);
   assert.deepEqual(
     [...offlineJob.matchAll(/uses: (\S+)/gu)].map(([, action]) => action),
     ["actions/checkout@v4", "pnpm/action-setup@v4", "actions/setup-node@v4"],
@@ -529,9 +548,9 @@ test("a pull request is checked at its head and dev at the merged commit", () =>
   assert.match(offlineJob, /persist-credentials: false/u);
 });
 
-test("a new commit stops the older run of its pull request and no run of dev", () => {
-  const [, group, cancel] = workflow.match(
-    /^concurrency:\n(?: {2}#.*\n)* {2}group: (.+)\n {2}cancel-in-progress: (.+)$/mu,
+test("a new commit stops the older run of its pull request and no run of dev or D2", () => {
+  const [, group, cancel] = offlineJob.match(
+    /^ {4}concurrency:\n(?: {6}#.*\n)* {6}group: (.+)\n {6}cancel-in-progress: (.+)$/mu,
   );
   assert.equal(
     group,
@@ -541,10 +560,14 @@ test("a new commit stops the older run of its pull request and no run of dev", (
 });
 
 test("the path filters cover every source file the offline list can load", () => {
-  const [onPull, onPush] = [
-    ...workflow.matchAll(/^ {4}paths:\n((?: {6}- ".+"\n)+)/gmu),
-  ].map(([, rows]) => [...rows.matchAll(/"(.+)"/gu)].map(([, path]) => path));
+  const filters = [...workflow.matchAll(/^ {4}paths:\n((?: {6}- ".+"\n)+)/gmu)];
+  assert.equal(filters.length, 2);
+  const [onPull, onPush] = filters.map(([, rows]) =>
+    [...rows.matchAll(/"(.+)"/gu)].map(([, path]) => path),
+  );
   assert.deepEqual(onPush, onPull);
+  assert.ok(onPull.includes(".github/workflows/voice-audio-e2e.yml"));
+  assert.ok(onPull.includes("tests/e2e/voice-audio/**"));
   // Only these two forms, so the matching below is what GitHub does.
   const folders = onPull.filter((path) => path.endsWith("/**"));
   const files = onPull.filter((path) => !path.endsWith("/**"));
@@ -729,10 +752,13 @@ node() { command node "$ROOT/$1" "\${@:2}"; }
 
 test("every adapter that is not connected still fails closed", () => {
   const jobs = jobsOf(unconnected);
-  assert.deepEqual(Object.keys(jobs), ["postgis", "media", "d2"]);
+  assert.deepEqual(Object.keys(jobs), ["postgis", "media"]);
   assert.match(unconnected, /^permissions: \{\}$/mu);
   // The connected job and its list of missing modules exist once.
-  assert.doesNotMatch(unconnected, /MISSING_MODULES|run-offline|needs:/u);
+  assert.doesNotMatch(
+    unconnected,
+    /MISSING_MODULES|run-offline|needs:|voice-audio-d2|D2_sip_audio_live_provider/u,
+  );
   for (const [name, job] of Object.entries(jobs)) {
     const steps = scripts(job);
     assert.equal(steps.length, job.match(/^ {6}- /gmu).length, name);
