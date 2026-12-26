@@ -10,6 +10,7 @@ const redesign =
   "tests/unit/voice-llm-redesign-20261207/voice-llm-redesign.test.ts";
 const factories =
   "tests/unit/voice-r03-tool-factory-cleanup-20261211/factory-callers";
+const callbackModule = "voice-r03-callback-recipient-20261210/callback-fixture";
 const sourceFile = /\.[cm]?[jt]sx?$/i;
 const actions = [
   "owner/verify",
@@ -39,6 +40,7 @@ const patterns = {
   language:
     /VoiceLanguageRouter?|LanguageSelectionSource|LanguageSwitchResult/i,
   handoff: /VoiceHandoffOnlyToolPorts/i,
+  compat: /\brequestHandoff\b/i,
   route: /(?:\\?\/(?:\(\?:)?|["'`])handoffs\b/i,
 };
 
@@ -141,6 +143,102 @@ function guardLiteral(file: string, node: ts.Node) {
   return false;
 }
 
+// Only the callback harness returned by the fixture owns this zero-argument
+// helper. Require its local const in the same block, never just a variable name.
+function callbackReceiver(node: ts.Node) {
+  const access = node.parent;
+  if (
+    !ts.isPropertyAccessExpression(access) ||
+    access.name !== node ||
+    !ts.isIdentifier(access.expression) ||
+    !ts.isCallExpression(access.parent) ||
+    access.parent.expression !== access ||
+    access.parent.arguments.length
+  )
+    return false;
+  const imported = node.getSourceFile().statements.some((statement) => {
+    if (
+      !ts.isImportDeclaration(statement) ||
+      !ts.isStringLiteral(statement.moduleSpecifier) ||
+      !statement.moduleSpecifier.text.endsWith("/" + callbackModule)
+    )
+      return false;
+    const bindings = statement.importClause?.namedBindings;
+    return (
+      bindings &&
+      ts.isNamedImports(bindings) &&
+      bindings.elements.some(
+        (item) =>
+          !item.propertyName && item.name.text === "createCallbackFixture",
+      )
+    );
+  });
+  if (!imported) return false;
+  const receiver = access.expression.text;
+  const block = ts.findAncestor(access, ts.isBlock);
+  return block?.statements.some(
+    (statement) =>
+      ts.isVariableStatement(statement) &&
+      statement.end <= access.pos &&
+      statement.declarationList.flags & ts.NodeFlags.Const &&
+      statement.declarationList.declarations.some(
+        ({ name, type, initializer }) =>
+          ts.isIdentifier(name) &&
+          name.text === receiver &&
+          !type &&
+          initializer &&
+          ts.isAwaitExpression(initializer) &&
+          ts.isCallExpression(initializer.expression) &&
+          initializer.expression.expression.getText() ===
+            "createCallbackFixture",
+      ),
+  );
+}
+
+// I11 retires the generic SDK/controller alias. Preserve the specific
+// request_handoff tool and the callback fixture, including their definitions.
+function retainedHandoff(file: string, node: ts.Node) {
+  const parent = node.parent;
+  const api = "apps/api/src/modules/voice-booking/";
+  if (file === api + "voice-handoff-tool-ports.ts") {
+    if (
+      ts.isFunctionDeclaration(parent) &&
+      parent.name === node &&
+      ts.isSourceFile(parent.parent) &&
+      !(ts.getCombinedModifierFlags(parent) & ts.ModifierFlags.Export)
+    )
+      return "handoff_port";
+    if (ts.isCallExpression(parent) && parent.expression === node) {
+      const method = ts.findAncestor(parent, ts.isMethodDeclaration);
+      if (
+        method?.name.getText() === "executeHandoffTool" &&
+        ts.isClassDeclaration(method.parent) &&
+        method.parent.name?.text === "VoiceHandoffToolPorts"
+      )
+        return "handoff_port";
+    }
+  }
+  if (
+    file === api + "voice-customer-service-ports.ts" &&
+    ts.isMethodSignature(parent) &&
+    parent.name === node &&
+    ts.isInterfaceDeclaration(parent.parent) &&
+    parent.parent.name.text === "VoiceHandoffCoordinationPort"
+  )
+    return "handoff_port";
+  if (!isTestPath(file)) return;
+  if (
+    file === "tests/unit/" + callbackModule + ".ts" &&
+    (ts.isFunctionDeclaration(parent) ||
+      ts.isShorthandPropertyAssignment(parent)) &&
+    parent.name === node &&
+    ts.findAncestor(parent.parent, ts.isFunctionDeclaration)?.name?.text ===
+      "createCallbackFixture"
+  )
+    return "callback_fixture";
+  if (callbackReceiver(node)) return "callback_fixture";
+}
+
 function routeKind(
   file: string,
   node: ts.Node | undefined,
@@ -206,6 +304,10 @@ function classify(
       return file === "tests/unit/voice-customer-service/auth.test.ts"
         ? "otp_fixture"
         : "regression_guard";
+    if (rule === "compat") {
+      const retained = retainedHandoff(file, node);
+      if (retained) return retained;
+    }
     if (
       file === "tests/unit/voice-release-evidence/cleanup-a03-references.ts"
     ) {
