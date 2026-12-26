@@ -333,4 +333,46 @@ describe("official expiry judgment for demo supply renewal", () => {
       }
     }
   });
+
+  it("evaluates a de-identified receipt with hashed non-demo identifiers at 2027-01-02 cleanly", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-26T14:30:00.000Z"));
+    const seed = buildPreRenewalSeedState();
+    seed.vehicles.find((v) => v.vehicleId === "veh-demo-001")!.plateNo =
+      "PRIVATE-PLATE-1234";
+    seed.policies.find((p) => p.policyId === "policy-demo-001")!.policyNo =
+      "PRIVATE-POL-1234";
+    seed.contracts.find(
+      (c) => c.contractId === "contract-demo-001",
+    )!.approvedBy = "private.approver@example.invalid";
+
+    const harness = await createRegistryHttpHarness(seed);
+    const receipt = await runDemoSupplyRenewal({
+      mode: "apply",
+      apiOrigin: TEST_API_ORIGIN,
+      adminOrigin: TEST_ADMIN_ORIGIN,
+      apiIdToken: TEST_API_ID_TOKEN,
+      adminIdToken: TEST_ADMIN_ID_TOKEN,
+      expectedRuntimeSha: TEST_RUNTIME_SHA,
+      fetcher: harness.fetcher,
+    });
+    expect(receipt.status).toBe("succeeded");
+    expect(JSON.stringify(receipt)).not.toContain("PRIVATE-PLATE-1234");
+    expect(JSON.stringify(receipt)).not.toContain("PRIVATE-POL-1234");
+    expect(JSON.stringify(receipt)).not.toContain(
+      "private.approver@example.invalid",
+    );
+
+    const evaluation = await evaluateDemoSnapshotWithOfficialRegistry(
+      receipt.deidentifiedSnapshots.afterDemo!,
+      EVALUATION_CHECK_ISO,
+    );
+    for (const vehicle of evaluation.targetVehicles) {
+      expect(vehicle.eligible).toBe(true);
+      expect(vehicle.blockedReasons).toEqual([]);
+      for (const isDispatchable of Object.values(vehicle.buckets)) {
+        expect(isDispatchable).toBe(true);
+      }
+    }
+  });
 });

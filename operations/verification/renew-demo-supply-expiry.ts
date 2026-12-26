@@ -8,7 +8,7 @@
  * non-expiry fields and keeping counterexample vehicles untouched.
  */
 import { createHash } from "node:crypto";
-import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -62,6 +62,45 @@ export const KNOWN_DEMO_INVENTORY_VEHICLE_IDS: ReadonlySet<string> = new Set([
   IMMUTABLE_COUNTEREXAMPLES.expiredInsuranceVehicleId,
   IMMUTABLE_COUNTEREXAMPLES.pendingExclusivityVehicleId,
 ]);
+
+/**
+ * Exact seed values from apps/api/src/modules/regulatory-registry/regulatory-registry.service.ts.
+ * Any value in beforeDemo/afterDemo that does not strictly match one of these
+ * known demo constants is replaced with a sha256:<12-hex> hash before emitting receipts.
+ */
+export const KNOWN_DEMO_VALUES = {
+  plateNoByVehicleId: {
+    "veh-demo-001": "ABC-1001",
+    "veh-demo-002": "ABC-1002",
+    "veh-demo-003": "ABC-1003",
+    "veh-demo-004": "ABC-1004",
+    "veh-av-demo-001": "ABC-AV01",
+  } as Readonly<Record<string, string>>,
+  policyNoByPolicyId: {
+    "policy-demo-001": "POL-TAXI-0001",
+    "policy-demo-002": "POL-TAXI-EXPIRED-0001",
+    "policy-demo-004": "POL-BIZ-0004",
+    "policy-av-demo-001": "POL-BIZ-AV01",
+  } as Readonly<Record<string, string>>,
+  insurerName: new Set<string>(["Demo Insurance"]) as ReadonlySet<string>,
+  approvedBy: new Set<string>([
+    "platform-admin-demo-001",
+  ]) as ReadonlySet<string>,
+  reviewerId: new Set<string>([
+    "platform-admin-demo-001",
+  ]) as ReadonlySet<string>,
+  partnerId: new Set<string>([
+    "partner-demo-001",
+    "partner-demo-004",
+  ]) as ReadonlySet<string>,
+  providerName: new Set<string>(["Acme Dispatch"]) as ReadonlySet<string>,
+  declarationFileIdByVehicleId: {
+    "veh-demo-001": "file-demo-001",
+    "veh-demo-002": "file-demo-002",
+    "veh-demo-004": "file-demo-004",
+    "veh-av-demo-001": "file-av-demo-001",
+  } as Readonly<Record<string, string>>,
+} as const;
 
 const TARGET_BY_VEHICLE_ID = new Map(
   TARGET_DEMO_VEHICLES.map((spec) => [spec.vehicleId, spec]),
@@ -203,6 +242,8 @@ export interface OtherYearEndExpiringFinding {
 export interface PreflightReport {
   ok: boolean;
   mismatches: string[];
+  resumableVehicles: string[];
+  nonDemoReviewerIdVehicles: string[];
   otherYearEndExpiringFindings: OtherYearEndExpiringFinding[];
   totalInventoryCounts: {
     vehicles: number;
@@ -218,10 +259,14 @@ export interface PreflightReport {
   };
 }
 
+export type TransientPendingReviewState = boolean | "unknown";
+
 export type ItemActionStatus =
   | "renewed"
+  | "resumed_approve"
   | "skipped_already_target"
   | "dry_run_would_renew"
+  | "dry_run_would_resume_approve"
   | "failed"
   | "not_attempted";
 
@@ -262,7 +307,7 @@ export interface VehicleRenewalResult {
     afterEffectiveEnd: string | null;
     fieldsPreserved: boolean | null;
   };
-  transientlyPendingReview: boolean;
+  transientlyPendingReview: TransientPendingReviewState;
   failedStep: RenewalStepName | null;
   readbackVerified: boolean;
   errorCode: string | null;
@@ -274,7 +319,7 @@ export interface RenewalFailureDetail {
   vehicleId: string | null;
   step: RenewalStepName | "preflight" | "auth" | "runtime" | "postcheck";
   message: string;
-  transientlyPendingReview: boolean;
+  transientlyPendingReview: TransientPendingReviewState;
 }
 
 export interface NonTargetDigestSummary {
@@ -397,11 +442,177 @@ export function assertNoLeakedSecrets(
   }
 }
 
+export function camelWire(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => camelWire(item));
+  }
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>).map(([key, item]) => [
+        key.replace(/_([a-z])/g, (_, ch: string) => ch.toUpperCase()),
+        camelWire(item),
+      ]),
+    );
+  }
+  return value;
+}
+
+export function hashDeidentifiedValue(raw: string): string {
+  const digest = createHash("sha256").update(raw).digest("hex").slice(0, 12);
+  return `sha256:${digest}`;
+}
+
 export function deidentifyId(rawId: string): string {
   if (/^veh-(?:av-)?demo-[0-9]+$/.test(rawId)) return rawId;
   if (/^(?:contract|policy)-(?:av-)?demo-[0-9]+$/.test(rawId)) return rawId;
-  const digest = createHash("sha256").update(rawId).digest("hex").slice(0, 12);
-  return `sha256:${digest}`;
+  return hashDeidentifiedValue(rawId);
+}
+
+function isAllowedDemoValue(
+  value: string,
+  allowed: string | ReadonlySet<string> | undefined,
+): boolean {
+  if (!allowed) return false;
+  if (typeof allowed === "string") return value === allowed;
+  return allowed.has(value);
+}
+
+function deidentifyKnownDemoValue(
+  value: string,
+  allowed: string | ReadonlySet<string> | undefined,
+): string {
+  return isAllowedDemoValue(value, allowed)
+    ? value
+    : hashDeidentifiedValue(value);
+}
+
+function deidentifyNullableDemoValue(
+  value: string | null | undefined,
+  allowed: string | ReadonlySet<string> | undefined,
+): string | null {
+  if (value === null || value === undefined) return null;
+  return deidentifyKnownDemoValue(value, allowed);
+}
+
+export function isKnownDemoReviewerId(
+  value: string | null | undefined,
+): boolean {
+  return (
+    value === null ||
+    value === undefined ||
+    KNOWN_DEMO_VALUES.reviewerId.has(value)
+  );
+}
+
+function formatNonDemoReviewerRef(value: string): string {
+  return /^sha256:[a-f0-9]{12}$/.test(value)
+    ? value
+    : hashDeidentifiedValue(value);
+}
+
+export function deidentifyDemoVehicle(
+  vehicle: RegistryVehicleRecord,
+): RegistryVehicleRecord {
+  const cloned = structuredClone(vehicle);
+  cloned.plateNo = deidentifyKnownDemoValue(
+    cloned.plateNo,
+    KNOWN_DEMO_VALUES.plateNoByVehicleId[cloned.vehicleId],
+  );
+  const excl = cloned.supplyLifecycle?.exclusivity;
+  if (excl) {
+    excl.operatorId = deidentifyNullableDemoValue(
+      excl.operatorId,
+      KNOWN_DEMO_VALUES.partnerId,
+    );
+    excl.providerName = deidentifyNullableDemoValue(
+      excl.providerName,
+      KNOWN_DEMO_VALUES.providerName,
+    );
+    excl.declarationFileId = deidentifyNullableDemoValue(
+      excl.declarationFileId,
+      KNOWN_DEMO_VALUES.declarationFileIdByVehicleId[cloned.vehicleId],
+    );
+  }
+  const off = cloned.supplyLifecycle?.offboarding as
+    | Record<string, unknown>
+    | undefined;
+  if (off) {
+    for (const key of [
+      "requestedBy",
+      "debrandingTicketId",
+      "notes",
+      "reason",
+    ]) {
+      const v = off[key];
+      if (typeof v === "string") {
+        off[key] = deidentifyNullableDemoValue(v, undefined);
+      }
+    }
+  }
+  const trace = cloned.supplyLifecycle?.lastTrace;
+  if (trace && typeof trace.relatedEntityId === "string") {
+    trace.relatedEntityId = deidentifyId(trace.relatedEntityId);
+  }
+  return cloned;
+}
+
+export function deidentifyDemoContract(
+  contract: RegistryContractRecord,
+): RegistryContractRecord {
+  return {
+    ...structuredClone(contract),
+    approvedBy: deidentifyNullableDemoValue(
+      contract.approvedBy,
+      KNOWN_DEMO_VALUES.approvedBy,
+    ),
+    partnerId: deidentifyKnownDemoValue(
+      contract.partnerId,
+      KNOWN_DEMO_VALUES.partnerId,
+    ),
+  };
+}
+
+export function deidentifyDemoPolicy(
+  policy: RegistryPolicyRecord,
+): RegistryPolicyRecord {
+  return {
+    ...structuredClone(policy),
+    policyNo: deidentifyKnownDemoValue(
+      policy.policyNo,
+      KNOWN_DEMO_VALUES.policyNoByPolicyId[policy.policyId],
+    ),
+    insurerName: deidentifyKnownDemoValue(
+      policy.insurerName,
+      KNOWN_DEMO_VALUES.insurerName,
+    ),
+  };
+}
+
+export function deidentifyDemoExclusivity(
+  exclusivity: RegistryExclusivityRecord,
+): RegistryExclusivityRecord {
+  const base: RegistryExclusivityRecord = {
+    ...structuredClone(exclusivity),
+    reviewerId: deidentifyNullableDemoValue(
+      exclusivity.reviewerId,
+      KNOWN_DEMO_VALUES.reviewerId,
+    ),
+    exclusiveProviderName: deidentifyNullableDemoValue(
+      exclusivity.exclusiveProviderName,
+      KNOWN_DEMO_VALUES.providerName,
+    ),
+    declarationFileId: deidentifyNullableDemoValue(
+      exclusivity.declarationFileId,
+      KNOWN_DEMO_VALUES.declarationFileIdByVehicleId[exclusivity.vehicleId],
+    ),
+  };
+  if ("exclusiveOperatorId" in exclusivity) {
+    base.exclusiveOperatorId = deidentifyNullableDemoValue(
+      exclusivity.exclusiveOperatorId,
+      KNOWN_DEMO_VALUES.partnerId,
+    );
+  }
+  return base;
 }
 
 function stableSortValue(value: unknown): unknown {
@@ -480,17 +691,91 @@ export function extractDemoOnlySnapshot(
     capturedAt: snapshot.capturedAt,
     vehicles: snapshot.vehicles
       .filter((v) => KNOWN_DEMO_INVENTORY_VEHICLE_IDS.has(v.vehicleId))
+      .map(deidentifyDemoVehicle)
       .sort((a, b) => a.vehicleId.localeCompare(b.vehicleId)),
     contracts: snapshot.contracts
       .filter((c) => KNOWN_DEMO_INVENTORY_VEHICLE_IDS.has(c.vehicleId))
+      .map(deidentifyDemoContract)
       .sort((a, b) => a.contractId.localeCompare(b.contractId)),
     policies: snapshot.policies
       .filter((p) => KNOWN_DEMO_INVENTORY_VEHICLE_IDS.has(p.vehicleId))
+      .map(deidentifyDemoPolicy)
       .sort((a, b) => a.policyId.localeCompare(b.policyId)),
     exclusivities: snapshot.exclusivities
       .filter((e) => KNOWN_DEMO_INVENTORY_VEHICLE_IDS.has(e.vehicleId))
+      .map(deidentifyDemoExclusivity)
       .sort((a, b) => a.vehicleId.localeCompare(b.vehicleId)),
   };
+}
+
+export function loadResumeBeforeDemoFromReceiptFile(
+  receiptPath: string,
+): DemoOnlySnapshot {
+  let raw: string;
+  try {
+    raw = readFileSync(receiptPath, "utf8");
+  } catch (err) {
+    throw new RenewalStopError(
+      "INVALID_RESUME_RECEIPT",
+      `Failed to read resume receipt file: ${err instanceof Error ? err.message : String(err)}`,
+      null,
+      "preflight",
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new RenewalStopError(
+      "INVALID_RESUME_RECEIPT",
+      "Resume receipt file is not valid JSON",
+      null,
+      "preflight",
+    );
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new RenewalStopError(
+      "INVALID_RESUME_RECEIPT",
+      "Resume receipt must be a JSON object",
+      null,
+      "preflight",
+    );
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (
+    obj.schemaVersion !== "demo-supply-renewal-receipt/v1" ||
+    obj.taskId !== "DEMO-SUPPLY-RENEWAL-SHARED-DEV-20261226"
+  ) {
+    throw new RenewalStopError(
+      "INVALID_RESUME_RECEIPT",
+      "Resume receipt schemaVersion or taskId does not match",
+      null,
+      "preflight",
+    );
+  }
+  const snapshots = obj.deidentifiedSnapshots as
+    | Record<string, unknown>
+    | undefined;
+  const beforeDemo = snapshots?.beforeDemo as
+    | Record<string, unknown>
+    | null
+    | undefined;
+  if (
+    !beforeDemo ||
+    typeof beforeDemo !== "object" ||
+    !Array.isArray(beforeDemo.vehicles) ||
+    !Array.isArray(beforeDemo.contracts) ||
+    !Array.isArray(beforeDemo.policies) ||
+    !Array.isArray(beforeDemo.exclusivities)
+  ) {
+    throw new RenewalStopError(
+      "INVALID_RESUME_RECEIPT",
+      "Resume receipt is missing a valid deidentifiedSnapshots.beforeDemo snapshot",
+      null,
+      "preflight",
+    );
+  }
+  return beforeDemo as unknown as DemoOnlySnapshot;
 }
 
 export function assertTargetContractAllowed(
@@ -554,8 +839,11 @@ function isAllowedPreOrTargetExpiry(value: string | null | undefined): boolean {
 
 export function validatePreExecutionInventory(
   snapshot: RegistrySnapshot,
+  resumeFromBeforeDemo?: DemoOnlySnapshot | null,
 ): PreflightReport {
   const mismatches: string[] = [];
+  const resumableVehicles: string[] = [];
+  const nonDemoReviewerIdVehicles: string[] = [];
   const targetMs = Date.parse(TARGET_EXPIRY_ISO);
   const expectedPreMs = Date.parse(EXPECTED_PRE_EXPIRY_ISO);
 
@@ -563,22 +851,12 @@ export function validatePreExecutionInventory(
     const vehicles = snapshot.vehicles.filter(
       (v) => v.vehicleId === spec.vehicleId,
     );
-    if (vehicles.length !== 1) {
+    const vehicle = vehicles.length === 1 ? vehicles[0]! : null;
+    if (!vehicle) {
       mismatches.push(
         `target vehicle ${spec.vehicleId}: expected 1 record, found ${vehicles.length}`,
       );
       continue;
-    }
-    const vehicle = vehicles[0]!;
-    if (vehicle.supplyLifecycle?.offboarding?.status !== "none") {
-      mismatches.push(
-        `target vehicle ${spec.vehicleId}: offboarding status is ${String(vehicle.supplyLifecycle?.offboarding?.status)}`,
-      );
-    }
-    if (vehicle.dispatchableFlag !== true) {
-      mismatches.push(
-        `target vehicle ${spec.vehicleId}: dispatchableFlag is ${String(vehicle.dispatchableFlag)}`,
-      );
     }
 
     const vehicleContracts = snapshot.contracts.filter(
@@ -695,52 +973,337 @@ export function validatePreExecutionInventory(
       (e) => e.vehicleId === spec.vehicleId,
     );
     if (vehicleExclusivities.length !== 1) {
+      if (vehicle.supplyLifecycle?.offboarding?.status !== "none") {
+        mismatches.push(
+          `target vehicle ${spec.vehicleId}: offboarding status is ${String(vehicle.supplyLifecycle?.offboarding?.status)}`,
+        );
+      }
+      if (vehicle.dispatchableFlag !== true) {
+        mismatches.push(
+          `target vehicle ${spec.vehicleId}: dispatchableFlag is ${String(vehicle.dispatchableFlag)}`,
+        );
+      }
       mismatches.push(
         `target vehicle ${spec.vehicleId}: expected 1 exclusivity record, found ${vehicleExclusivities.length}`,
       );
-    } else {
-      const exclusivity = vehicleExclusivities[0]!;
+      continue;
+    }
+
+    const exclusivity = vehicleExclusivities[0]!;
+    const isPendingReview =
+      exclusivity.reviewStatus === "pending" ||
+      exclusivity.lifecycleStatus === "pending_review";
+
+    if (isPendingReview) {
+      const resumeMismatches: string[] = [];
+      // 1. resumeFromBeforeDemo must be provided
+      if (!resumeFromBeforeDemo) {
+        resumeMismatches.push(
+          `exclusivity ${spec.vehicleId}: pending_review requires resumeFromBeforeDemo receipt snapshot`,
+        );
+      }
+      // 2. Current exclusivity must match post-submit-review state at TARGET_EXPIRY_ISO
       if (exclusivity.declarationStatus !== "submitted") {
-        mismatches.push(
-          `exclusivity ${spec.vehicleId}: expected declarationStatus=submitted, got ${exclusivity.declarationStatus}`,
+        resumeMismatches.push(
+          `exclusivity ${spec.vehicleId}: resume requires declarationStatus=submitted, got ${exclusivity.declarationStatus}`,
         );
       }
-      if (exclusivity.reviewStatus !== "approved") {
-        mismatches.push(
-          `exclusivity ${spec.vehicleId}: expected reviewStatus=approved, got ${exclusivity.reviewStatus}`,
+      if (exclusivity.reviewStatus !== "pending") {
+        resumeMismatches.push(
+          `exclusivity ${spec.vehicleId}: resume requires reviewStatus=pending, got ${exclusivity.reviewStatus}`,
         );
       }
-      if (exclusivity.lifecycleStatus !== "active") {
-        mismatches.push(
-          `exclusivity ${spec.vehicleId}: expected lifecycleStatus=active, got ${exclusivity.lifecycleStatus}`,
+      if (exclusivity.lifecycleStatus !== "pending_review") {
+        resumeMismatches.push(
+          `exclusivity ${spec.vehicleId}: resume requires lifecycleStatus=pending_review, got ${exclusivity.lifecycleStatus}`,
+        );
+      }
+      if (exclusivity.effectiveEnd !== TARGET_EXPIRY_ISO) {
+        resumeMismatches.push(
+          `exclusivity ${spec.vehicleId}: resume requires effectiveEnd=${TARGET_EXPIRY_ISO}, got ${String(exclusivity.effectiveEnd)}`,
         );
       }
       if (exclusivity.terminationReason !== null) {
-        mismatches.push(
-          `exclusivity ${spec.vehicleId}: terminationReason must be null`,
+        resumeMismatches.push(
+          `exclusivity ${spec.vehicleId}: resume requires terminationReason=null`,
         );
       }
-      if (
-        typeof exclusivity.exclusiveOperatorId !== "string" ||
-        exclusivity.exclusiveOperatorId.trim().length === 0
-      ) {
-        mismatches.push(
-          `exclusivity ${spec.vehicleId}: exclusiveOperatorId is missing`,
+      if (exclusivity.reviewerId !== null) {
+        resumeMismatches.push(
+          `exclusivity ${spec.vehicleId}: resume requires current reviewerId=null`,
         );
       }
-      if (!isAllowedPreOrTargetExpiry(exclusivity.effectiveEnd)) {
-        mismatches.push(
-          `exclusivity ${spec.vehicleId}: unexpected effectiveEnd=${String(exclusivity.effectiveEnd)}`,
+      if (exclusivity.reviewedAt !== null) {
+        resumeMismatches.push(
+          `exclusivity ${spec.vehicleId}: resume requires current reviewedAt=null`,
         );
       }
       if (
         !isValidIsoTimestamp(exclusivity.effectiveStart) ||
         Date.parse(exclusivity.effectiveStart) >= targetMs
       ) {
-        mismatches.push(
+        resumeMismatches.push(
           `exclusivity ${spec.vehicleId}: invalid effectiveStart=${String(exclusivity.effectiveStart)}`,
         );
       }
+      if (
+        typeof exclusivity.exclusiveOperatorId !== "string" ||
+        exclusivity.exclusiveOperatorId.trim().length === 0
+      ) {
+        resumeMismatches.push(
+          `exclusivity ${spec.vehicleId}: exclusiveOperatorId is missing`,
+        );
+      }
+
+      // 6. Current vehicle must be blocked solely by exclusivity_pending_review
+      if (vehicle.supplyLifecycle?.offboarding?.status !== "none") {
+        resumeMismatches.push(
+          `target vehicle ${spec.vehicleId}: offboarding status is ${String(vehicle.supplyLifecycle?.offboarding?.status)}`,
+        );
+      }
+      if (vehicle.dispatchableFlag !== false) {
+        resumeMismatches.push(
+          `target vehicle ${spec.vehicleId}: resume requires dispatchableFlag=false, got ${String(vehicle.dispatchableFlag)}`,
+        );
+      }
+      if (vehicle.exclusivityApproved !== false) {
+        resumeMismatches.push(
+          `target vehicle ${spec.vehicleId}: resume requires exclusivityApproved=false, got ${String(vehicle.exclusivityApproved)}`,
+        );
+      }
+      if (vehicle.supplyLifecycle?.dispatch?.eligible !== false) {
+        resumeMismatches.push(
+          `target vehicle ${spec.vehicleId}: resume requires dispatch.eligible=false`,
+        );
+      }
+      const blockedReasons =
+        vehicle.supplyLifecycle?.dispatch?.blockedReasons ?? [];
+      if (!isDeepStrictEqual(blockedReasons, ["exclusivity_pending_review"])) {
+        resumeMismatches.push(
+          `target vehicle ${spec.vehicleId}: resume requires blockedReasons=['exclusivity_pending_review'], got ${JSON.stringify(blockedReasons)}`,
+        );
+      }
+
+      if (resumeFromBeforeDemo) {
+        // 3. Prior exclusivity in beforeDemo
+        const priorExclMatches = resumeFromBeforeDemo.exclusivities.filter(
+          (e) => e.vehicleId === spec.vehicleId,
+        );
+        if (priorExclMatches.length !== 1) {
+          resumeMismatches.push(
+            `exclusivity ${spec.vehicleId}: resumeFromBeforeDemo must have exactly 1 prior exclusivity, found ${priorExclMatches.length}`,
+          );
+        } else {
+          const priorExcl = priorExclMatches[0]!;
+          if (priorExcl.declarationStatus !== "submitted") {
+            resumeMismatches.push(
+              `exclusivity ${spec.vehicleId}: prior exclusivity declarationStatus=${priorExcl.declarationStatus}`,
+            );
+          }
+          if (priorExcl.reviewStatus !== "approved") {
+            resumeMismatches.push(
+              `exclusivity ${spec.vehicleId}: prior exclusivity reviewStatus=${priorExcl.reviewStatus}`,
+            );
+          }
+          if (priorExcl.lifecycleStatus !== "active") {
+            resumeMismatches.push(
+              `exclusivity ${spec.vehicleId}: prior exclusivity lifecycleStatus=${priorExcl.lifecycleStatus}`,
+            );
+          }
+          if (priorExcl.terminationReason !== null) {
+            resumeMismatches.push(
+              `exclusivity ${spec.vehicleId}: prior exclusivity terminationReason must be null`,
+            );
+          }
+          if (!isAllowedPreOrTargetExpiry(priorExcl.effectiveEnd)) {
+            resumeMismatches.push(
+              `exclusivity ${spec.vehicleId}: prior exclusivity unexpected effectiveEnd=${String(priorExcl.effectiveEnd)}`,
+            );
+          }
+          // 4. Prior reviewerId must be a known demo value (or null)
+          if (!isKnownDemoReviewerId(priorExcl.reviewerId)) {
+            if (!nonDemoReviewerIdVehicles.includes(spec.vehicleId)) {
+              nonDemoReviewerIdVehicles.push(spec.vehicleId);
+            }
+            resumeMismatches.push(
+              `exclusivity ${spec.vehicleId}: prior reviewerId is not a known demo value (${formatNonDemoReviewerRef(priorExcl.reviewerId!)}); refusing resume because non-demo reviewerId cannot be written to public artifacts`,
+            );
+          }
+          // 5. All other exclusivity fields must match de-identified prior snapshot
+          const currExclDeid = deidentifyDemoExclusivity(exclusivity);
+          const omitForResume = [
+            "reviewStatus",
+            "lifecycleStatus",
+            "reviewerId",
+            "reviewedAt",
+            "effectiveEnd",
+            "updatedAt",
+          ];
+          if (
+            !isDeepStrictEqual(
+              omitKeys(currExclDeid, omitForResume),
+              omitKeys(priorExcl, omitForResume),
+            )
+          ) {
+            resumeMismatches.push(
+              `exclusivity ${spec.vehicleId}: current fields differ from resumeFromBeforeDemo snapshot`,
+            );
+          }
+        }
+
+        // 7. Prior vehicle in beforeDemo
+        const priorVehicleMatches = resumeFromBeforeDemo.vehicles.filter(
+          (v) => v.vehicleId === spec.vehicleId,
+        );
+        if (priorVehicleMatches.length !== 1) {
+          resumeMismatches.push(
+            `target vehicle ${spec.vehicleId}: resumeFromBeforeDemo must have exactly 1 prior vehicle, found ${priorVehicleMatches.length}`,
+          );
+        } else {
+          const priorVehicle = priorVehicleMatches[0]!;
+          const currVehDeid = deidentifyDemoVehicle(vehicle);
+          if (priorVehicle.dispatchableFlag !== true) {
+            resumeMismatches.push(
+              `target vehicle ${spec.vehicleId}: prior dispatchableFlag must be true`,
+            );
+          }
+          if (priorVehicle.exclusivityApproved !== true) {
+            resumeMismatches.push(
+              `target vehicle ${spec.vehicleId}: prior exclusivityApproved must be true`,
+            );
+          }
+          const staticVehOk =
+            currVehDeid.plateNo === priorVehicle.plateNo &&
+            (currVehDeid.licenseType ?? null) ===
+              (priorVehicle.licenseType ?? null) &&
+            (currVehDeid.vehicleForm ?? null) ===
+              (priorVehicle.vehicleForm ?? null) &&
+            currVehDeid.operatingArea === priorVehicle.operatingArea &&
+            isDeepStrictEqual(
+              currVehDeid.supportedServiceBuckets,
+              priorVehicle.supportedServiceBuckets,
+            ) &&
+            currVehDeid.createdAt === priorVehicle.createdAt;
+          if (!staticVehOk) {
+            resumeMismatches.push(
+              `target vehicle ${spec.vehicleId}: current static fields differ from resumeFromBeforeDemo snapshot`,
+            );
+          }
+        }
+
+        // 8. If prior contract/policy present in beforeDemo, verify non-expiry fields match
+        const priorContract = resumeFromBeforeDemo.contracts.find(
+          (c) =>
+            c.vehicleId === spec.vehicleId &&
+            c.contractId === spec.expectedContractId,
+        );
+        if (priorContract && expectedContract) {
+          const currContractDeid = deidentifyDemoContract(expectedContract);
+          if (
+            !isDeepStrictEqual(
+              omitKeys(currContractDeid, ["endAt", "approvedAt", "updatedAt"]),
+              omitKeys(priorContract, ["endAt", "approvedAt", "updatedAt"]),
+            )
+          ) {
+            resumeMismatches.push(
+              `contract ${spec.expectedContractId}: current fields differ from resumeFromBeforeDemo snapshot`,
+            );
+          }
+        }
+        const priorPolicy = resumeFromBeforeDemo.policies.find(
+          (p) =>
+            p.vehicleId === spec.vehicleId &&
+            p.policyId === spec.expectedPolicyId,
+        );
+        if (priorPolicy && expectedPolicy) {
+          const currPolicyDeid = deidentifyDemoPolicy(expectedPolicy);
+          if (
+            !isDeepStrictEqual(
+              omitKeys(currPolicyDeid, ["endAt", "updatedAt"]),
+              omitKeys(priorPolicy, ["endAt", "updatedAt"]),
+            )
+          ) {
+            resumeMismatches.push(
+              `policy ${spec.expectedPolicyId}: current fields differ from resumeFromBeforeDemo snapshot`,
+            );
+          }
+        }
+      }
+
+      if (resumeMismatches.length === 0) {
+        resumableVehicles.push(spec.vehicleId);
+      } else {
+        mismatches.push(...resumeMismatches);
+      }
+      continue;
+    }
+
+    // Normal (non-pending) path
+    if (vehicle.supplyLifecycle?.offboarding?.status !== "none") {
+      mismatches.push(
+        `target vehicle ${spec.vehicleId}: offboarding status is ${String(vehicle.supplyLifecycle?.offboarding?.status)}`,
+      );
+    }
+    if (vehicle.dispatchableFlag !== true) {
+      mismatches.push(
+        `target vehicle ${spec.vehicleId}: dispatchableFlag is ${String(vehicle.dispatchableFlag)}`,
+      );
+    }
+    if (exclusivity.declarationStatus !== "submitted") {
+      mismatches.push(
+        `exclusivity ${spec.vehicleId}: expected declarationStatus=submitted, got ${exclusivity.declarationStatus}`,
+      );
+    }
+    if (exclusivity.reviewStatus !== "approved") {
+      mismatches.push(
+        `exclusivity ${spec.vehicleId}: expected reviewStatus=approved, got ${exclusivity.reviewStatus}`,
+      );
+    }
+    if (exclusivity.lifecycleStatus !== "active") {
+      mismatches.push(
+        `exclusivity ${spec.vehicleId}: expected lifecycleStatus=active, got ${exclusivity.lifecycleStatus}`,
+      );
+    }
+    if (exclusivity.terminationReason !== null) {
+      mismatches.push(
+        `exclusivity ${spec.vehicleId}: terminationReason must be null`,
+      );
+    }
+    if (
+      typeof exclusivity.exclusiveOperatorId !== "string" ||
+      exclusivity.exclusiveOperatorId.trim().length === 0
+    ) {
+      mismatches.push(
+        `exclusivity ${spec.vehicleId}: exclusiveOperatorId is missing`,
+      );
+    }
+    if (!isAllowedPreOrTargetExpiry(exclusivity.effectiveEnd)) {
+      mismatches.push(
+        `exclusivity ${spec.vehicleId}: unexpected effectiveEnd=${String(exclusivity.effectiveEnd)}`,
+      );
+    }
+    if (
+      !isValidIsoTimestamp(exclusivity.effectiveStart) ||
+      Date.parse(exclusivity.effectiveStart) >= targetMs
+    ) {
+      mismatches.push(
+        `exclusivity ${spec.vehicleId}: invalid effectiveStart=${String(exclusivity.effectiveStart)}`,
+      );
+    }
+    const exclAlreadyApprovedAtTarget =
+      exclusivity.effectiveEnd === TARGET_EXPIRY_ISO &&
+      exclusivity.reviewStatus === "approved" &&
+      exclusivity.lifecycleStatus === "active";
+    if (
+      !exclAlreadyApprovedAtTarget &&
+      !isKnownDemoReviewerId(exclusivity.reviewerId)
+    ) {
+      if (!nonDemoReviewerIdVehicles.includes(spec.vehicleId)) {
+        nonDemoReviewerIdVehicles.push(spec.vehicleId);
+      }
+      mismatches.push(
+        `exclusivity ${spec.vehicleId}: reviewerId is not a known demo value (${formatNonDemoReviewerRef(exclusivity.reviewerId!)}); refusing renewal because non-demo reviewerId cannot be written to public artifacts for resume`,
+      );
     }
   }
 
@@ -942,6 +1505,8 @@ export function validatePreExecutionInventory(
   return {
     ok: mismatches.length === 0,
     mismatches,
+    resumableVehicles,
+    nonDemoReviewerIdVehicles,
     otherYearEndExpiringFindings,
     totalInventoryCounts: {
       vehicles: snapshot.vehicles.length,
@@ -1140,6 +1705,36 @@ function validateOrigin(
   return parsed.origin;
 }
 
+function inspectExclusivityPendingState(
+  snapshot: RegistrySnapshot,
+  vehicleId: string,
+): TransientPendingReviewState {
+  const excl = snapshot.exclusivities.find((e) => e.vehicleId === vehicleId);
+  if (excl) {
+    return (
+      excl.reviewStatus === "pending" ||
+      excl.lifecycleStatus === "pending_review"
+    );
+  }
+  const veh = snapshot.vehicles.find((v) => v.vehicleId === vehicleId);
+  if (veh) {
+    return (
+      veh.supplyLifecycle?.exclusivity?.lifecycleStatus === "pending_review"
+    );
+  }
+  return "unknown";
+}
+
+function aggregateTransientPendingState(
+  results: readonly VehicleRenewalResult[],
+): TransientPendingReviewState {
+  if (results.some((v) => v.transientlyPendingReview === true)) return true;
+  if (results.some((v) => v.transientlyPendingReview === "unknown")) {
+    return "unknown";
+  }
+  return false;
+}
+
 export interface RunDemoSupplyRenewalOptions {
   mode: RenewalMode;
   apiOrigin: string;
@@ -1147,6 +1742,7 @@ export interface RunDemoSupplyRenewalOptions {
   apiIdToken: string;
   adminIdToken: string;
   expectedRuntimeSha?: string | null;
+  resumeFromBeforeDemo?: DemoOnlySnapshot | null;
   fetcher?: typeof fetch;
   now?: () => Date;
   allowLocalHttp?: boolean;
@@ -1336,7 +1932,9 @@ export async function runDemoSupplyRenewal(
     let wire: Record<string, unknown> | null = null;
     if (bytes.length > 0) {
       try {
-        const parsed = JSON.parse(new TextDecoder().decode(bytes)) as unknown;
+        const parsed = camelWire(
+          JSON.parse(new TextDecoder().decode(bytes)) as unknown,
+        );
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
           wire = parsed as Record<string, unknown>;
         }
@@ -1495,6 +2093,12 @@ export async function runDemoSupplyRenewal(
     }
     sessionToken = secrets.add(issuedToken);
     sessionOpened = true;
+    if (
+      typeof tokenReply.data.sessionId === "string" &&
+      tokenReply.data.sessionId.length > 0
+    ) {
+      sessionId = secrets.add(tokenReply.data.sessionId);
+    }
 
     const sessionReply = await callJson({
       role: "api",
@@ -1506,11 +2110,16 @@ export async function runDemoSupplyRenewal(
       | Record<string, unknown>
       | undefined;
     if (
+      typeof identity?.sessionId === "string" &&
+      identity.sessionId.length > 0
+    ) {
+      sessionId = secrets.add(identity.sessionId);
+    }
+    if (
       sessionReply.data.active !== true ||
       identity?.realm !== "platform" ||
       identity?.actorType !== "platform_admin" ||
-      typeof identity?.sessionId !== "string" ||
-      identity.sessionId.length === 0
+      !sessionId
     ) {
       throw new RenewalStopError(
         "SESSION_IDENTITY_MISMATCH",
@@ -1519,27 +2128,47 @@ export async function runDemoSupplyRenewal(
         "auth",
       );
     }
-    sessionId = secrets.add(identity.sessionId);
 
     // 2. Read before snapshot and validate inventory strictly
     activeStep = "preflight";
     beforeSnapshot = await readSnapshot(null, "preflight");
-    preflight = validatePreExecutionInventory(beforeSnapshot);
+    preflight = validatePreExecutionInventory(
+      beforeSnapshot,
+      options.resumeFromBeforeDemo ?? null,
+    );
     if (!preflight.ok) {
       receiptStatus = "refused_inventory_mismatch";
       failure = {
-        code: "INVENTORY_MISMATCH",
+        code:
+          preflight.nonDemoReviewerIdVehicles.length > 0
+            ? "NON_DEMO_REVIEWER_ID"
+            : "INVENTORY_MISMATCH",
         vehicleId: null,
         step: "preflight",
         message: preflight.mismatches.join("; "),
         transientlyPendingReview: false,
       };
     } else {
+      const resumableSet = new Set(preflight.resumableVehicles);
+      const recoveredReviewerIdByVehicle = new Map<string, string | null>();
+      if (options.resumeFromBeforeDemo) {
+        for (const vid of preflight.resumableVehicles) {
+          const priorExcl = options.resumeFromBeforeDemo.exclusivities.find(
+            (e) => e.vehicleId === vid,
+          );
+          recoveredReviewerIdByVehicle.set(vid, priorExcl?.reviewerId ?? null);
+        }
+      }
+
       // 3. Process the three target vehicles sequentially
       let hadError = false;
       for (const [index, spec] of TARGET_DEMO_VEHICLES.entries()) {
         const result = vehicleResults[index]!;
         activeVehicleId = spec.vehicleId;
+        const isResuming = resumableSet.has(spec.vehicleId);
+        const recoveredReviewerId = isResuming
+          ? (recoveredReviewerIdByVehicle.get(spec.vehicleId) ?? null)
+          : null;
 
         const preVehicle = beforeSnapshot.vehicles.find(
           (v) => v.vehicleId === spec.vehicleId,
@@ -1567,6 +2196,7 @@ export async function runDemoSupplyRenewal(
           prePolicy.status === "active" &&
           prePolicy.lifecycleStatus === "active";
         const exclusivityAlreadyTarget =
+          !isResuming &&
           preExclusivity.effectiveEnd === TARGET_EXPIRY_ISO &&
           preExclusivity.reviewStatus === "approved" &&
           preExclusivity.lifecycleStatus === "active";
@@ -1578,9 +2208,12 @@ export async function runDemoSupplyRenewal(
           result.policy.action = policyAlreadyTarget
             ? "skipped_already_target"
             : "dry_run_would_renew";
-          result.exclusivity.action = exclusivityAlreadyTarget
-            ? "skipped_already_target"
-            : "dry_run_would_renew";
+          result.exclusivity.action = isResuming
+            ? "dry_run_would_resume_approve"
+            : exclusivityAlreadyTarget
+              ? "skipped_already_target"
+              : "dry_run_would_renew";
+          result.transientlyPendingReview = isResuming;
           result.status =
             contractAlreadyTarget &&
             policyAlreadyTarget &&
@@ -1660,29 +2293,35 @@ export async function runDemoSupplyRenewal(
           }
 
           // 3c. Exclusivity renewal (submit-review -> step-up proof -> approve)
+          // or resume (step-up proof -> approve only, restoring reviewerId from beforeDemo)
           if (exclusivityAlreadyTarget) {
             result.exclusivity.action = "skipped_already_target";
           } else {
-            currentStep = "exclusivity_submit_review";
-            activeStep = currentStep;
-            assertTargetExclusivityAllowed(spec.vehicleId);
-            mutationCount += 1;
-            await callJson({
-              role: "api",
-              method: "POST",
-              path: `/api/regulatory-registry/exclusivities/${encodeURIComponent(spec.vehicleId)}/submit-review`,
-              bearer: sessionToken,
-              body: {
-                declarationFileId: preExclusivity.declarationFileId,
-                exclusiveOperatorId: preExclusivity.exclusiveOperatorId ?? null,
-                exclusiveProviderName: preExclusivity.exclusiveProviderName,
-                effectiveStart: preExclusivity.effectiveStart,
-                effectiveEnd: TARGET_EXPIRY_ISO,
-              },
-              vehicleId: spec.vehicleId,
-              step: currentStep,
-            });
-            result.transientlyPendingReview = true;
+            if (isResuming) {
+              result.transientlyPendingReview = true;
+            } else {
+              currentStep = "exclusivity_submit_review";
+              activeStep = currentStep;
+              assertTargetExclusivityAllowed(spec.vehicleId);
+              mutationCount += 1;
+              await callJson({
+                role: "api",
+                method: "POST",
+                path: `/api/regulatory-registry/exclusivities/${encodeURIComponent(spec.vehicleId)}/submit-review`,
+                bearer: sessionToken,
+                body: {
+                  declarationFileId: preExclusivity.declarationFileId,
+                  exclusiveOperatorId:
+                    preExclusivity.exclusiveOperatorId ?? null,
+                  exclusiveProviderName: preExclusivity.exclusiveProviderName,
+                  effectiveStart: preExclusivity.effectiveStart,
+                  effectiveEnd: TARGET_EXPIRY_ISO,
+                },
+                vehicleId: spec.vehicleId,
+                step: currentStep,
+              });
+              result.transientlyPendingReview = true;
+            }
 
             currentStep = "exclusivity_step_up_proof";
             activeStep = currentStep;
@@ -1719,6 +2358,9 @@ export async function runDemoSupplyRenewal(
             activeStep = currentStep;
             assertTargetExclusivityAllowed(spec.vehicleId);
             mutationCount += 1;
+            const approveReviewerId = isResuming
+              ? recoveredReviewerId
+              : preExclusivity.reviewerId;
             await callJson({
               role: "api",
               method: "POST",
@@ -1728,14 +2370,16 @@ export async function runDemoSupplyRenewal(
                 "x-drts-step-up-reference": stepUpReference,
               },
               body: {
-                reviewerId: preExclusivity.reviewerId,
+                reviewerId: approveReviewerId,
                 exclusiveOperatorId: preExclusivity.exclusiveOperatorId ?? null,
               },
               vehicleId: spec.vehicleId,
               step: currentStep,
             });
             result.transientlyPendingReview = false;
-            result.exclusivity.action = "renewed";
+            result.exclusivity.action = isResuming
+              ? "resumed_approve"
+              : "renewed";
           }
 
           // 3d. Immediate readback verification for this vehicle
@@ -1813,8 +2457,16 @@ export async function runDemoSupplyRenewal(
             afterPolicy,
           );
           result.exclusivity.afterEffectiveEnd = afterExclusivity.effectiveEnd;
+          const exclusivityBaseline: RegistryExclusivityRecord = isResuming
+            ? {
+                ...preExclusivity,
+                reviewStatus: "approved",
+                lifecycleStatus: "active",
+                reviewerId: recoveredReviewerId,
+              }
+            : preExclusivity;
           result.exclusivity.fieldsPreserved = verifyExclusivityPreserved(
-            preExclusivity,
+            exclusivityBaseline,
             afterExclusivity,
           );
 
@@ -1881,6 +2533,33 @@ export async function runDemoSupplyRenewal(
         } catch {
           afterSnapshot = null;
         }
+        if (afterSnapshot !== null) {
+          for (const v of vehicleResults) {
+            v.transientlyPendingReview = inspectExclusivityPendingState(
+              afterSnapshot,
+              v.vehicleId,
+            );
+          }
+          if (failure) {
+            failure.transientlyPendingReview = failure.vehicleId
+              ? (vehicleResults.find((v) => v.vehicleId === failure!.vehicleId)
+                  ?.transientlyPendingReview ??
+                inspectExclusivityPendingState(
+                  afterSnapshot,
+                  failure.vehicleId,
+                ))
+              : aggregateTransientPendingState(vehicleResults);
+          }
+        } else {
+          for (const v of vehicleResults) {
+            if (v.status === "failed") {
+              v.transientlyPendingReview = "unknown";
+            }
+          }
+          if (failure) {
+            failure.transientlyPendingReview = "unknown";
+          }
+        }
         receiptStatus = "failed";
       } else {
         activeStep = "postcheck";
@@ -1893,6 +2572,12 @@ export async function runDemoSupplyRenewal(
         const nonTargetAfter = computeNonTargetDigests(afterSnapshot);
         const nonTargetOk = isDeepStrictEqual(nonTargetBefore, nonTargetAfter);
         if (!counterexamplesOk || !nonTargetOk) {
+          for (const v of vehicleResults) {
+            v.transientlyPendingReview = inspectExclusivityPendingState(
+              afterSnapshot,
+              v.vehicleId,
+            );
+          }
           receiptStatus = "failed";
           failure = {
             code: !counterexamplesOk
@@ -1903,7 +2588,8 @@ export async function runDemoSupplyRenewal(
             message: !counterexamplesOk
               ? "Counterexample vehicle or record changed unexpectedly"
               : "Non-target record digest changed unexpectedly",
-            transientlyPendingReview: false,
+            transientlyPendingReview:
+              aggregateTransientPendingState(vehicleResults),
           };
         } else {
           receiptStatus =
@@ -1922,17 +2608,40 @@ export async function runDemoSupplyRenewal(
             activeStep,
           );
     receiptStatus = "failed";
+    let pendingState: TransientPendingReviewState = false;
+    if (mutationCount > 0) {
+      if (afterSnapshot !== null) {
+        for (const v of vehicleResults) {
+          v.transientlyPendingReview = inspectExclusivityPendingState(
+            afterSnapshot,
+            v.vehicleId,
+          );
+        }
+        pendingState = stopErr.vehicleId
+          ? (vehicleResults.find((v) => v.vehicleId === stopErr.vehicleId)
+              ?.transientlyPendingReview ??
+            inspectExclusivityPendingState(afterSnapshot, stopErr.vehicleId))
+          : aggregateTransientPendingState(vehicleResults);
+      } else {
+        for (const v of vehicleResults) {
+          if (v.status === "failed") {
+            v.transientlyPendingReview = "unknown";
+          }
+        }
+        pendingState = "unknown";
+      }
+    }
     failure = {
       code: stopErr.code,
       vehicleId: stopErr.vehicleId,
       step: stopErr.step,
       message: stopErr.message,
-      transientlyPendingReview: vehicleResults.some(
-        (v) => v.transientlyPendingReview,
-      ),
+      transientlyPendingReview: pendingState,
     };
   } finally {
-    if (sessionOpened && sessionToken && sessionId) {
+    if (sessionOpened && sessionToken && !sessionId) {
+      sessionRevokeError = "SESSION_ID_UNAVAILABLE";
+    } else if (sessionOpened && sessionToken && sessionId) {
       try {
         await callJson({
           role: "api",
@@ -2062,6 +2771,7 @@ function printUsage(): void {
       "",
       "Optional environment variables:",
       "  DEMO_RENEWAL_EXPECTED_RUNTIME_SHA  40-char SHA expected in x-drts-candidate-sha",
+      "  DEMO_RENEWAL_RESUME_RECEIPT_PATH   Path to prior receipt.json to resume pending_review target vehicle",
       "  DEMO_RENEWAL_OUT_DIR               Output dir (default: .artifacts/demo-supply-renewal-20261226)",
       "",
       "Target expiry: " + TARGET_EXPIRY_ISO,
@@ -2086,6 +2796,12 @@ async function runCli(): Promise<number> {
         }
       : () => {};
 
+  const resumeReceiptPath =
+    process.env.DEMO_RENEWAL_RESUME_RECEIPT_PATH?.trim() || "";
+  const resumeFromBeforeDemo = resumeReceiptPath
+    ? loadResumeBeforeDemoFromReceiptFile(resumeReceiptPath)
+    : null;
+
   const receipt = await runDemoSupplyRenewal({
     mode: mode as RenewalMode,
     apiOrigin: process.env.DEMO_RENEWAL_API_ORIGIN?.trim() ?? "",
@@ -2094,6 +2810,7 @@ async function runCli(): Promise<number> {
     adminIdToken: process.env.DEMO_RENEWAL_ADMIN_ID_TOKEN?.trim() ?? "",
     expectedRuntimeSha:
       process.env.DEMO_RENEWAL_EXPECTED_RUNTIME_SHA?.trim() || null,
+    resumeFromBeforeDemo,
     allowLocalHttp: false,
     emitMask,
   });

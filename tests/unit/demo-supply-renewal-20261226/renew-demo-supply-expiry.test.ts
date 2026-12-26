@@ -1,5 +1,6 @@
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -7,7 +8,10 @@ import {
   assertTargetContractAllowed,
   assertTargetExclusivityAllowed,
   assertTargetPolicyAllowed,
+  camelWire,
   deidentifyId,
+  hashDeidentifiedValue,
+  loadResumeBeforeDemoFromReceiptFile,
   RenewalStopError,
   runDemoSupplyRenewal,
   SecretGuard,
@@ -488,6 +492,8 @@ describe("demo supply renewal runner (DEMO-SUPPLY-RENEWAL-SHARED-DEV-20261226)",
     expect(text).toContain("shared-dev-finish-line-acceptance.yml");
     expect(text).toContain("dev-owned-operational-fixture-cleanup.yml");
     expect(text).toContain("ci-integ.yml/runs?event=workflow_dispatch");
+    expect(text).toContain("resume_from_run_id");
+    expect(text).toContain("DEMO_RENEWAL_RESUME_RECEIPT_PATH");
     expect(text).toContain("secrets.DEV_WIF_PROVIDER");
     expect(text).toContain("secrets.DEV_WIF_SERVICE_ACCOUNT");
     expect(text).not.toContain("gcloud run deploy");
@@ -495,5 +501,590 @@ describe("demo supply renewal runner (DEMO-SUPPLY-RENEWAL-SHARED-DEV-20261226)",
     expect(text.match(/timeout-minutes:/g)?.length ?? 0).toBeGreaterThanOrEqual(
       2,
     );
+  });
+
+  it("normalizes official snake_case wire responses from harness via camelWire (Finding 1)", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-26T14:30:00.000Z"));
+    const harness = await createRegistryHttpHarness(buildPreRenewalSeedState());
+    const rawBodies = new Map<string, string>();
+    const capturingFetcher: typeof fetch = async (input, init) => {
+      const res = await harness.fetcher(input, init);
+      const url = new URL(
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url,
+      );
+      const key = `${init?.method ?? "GET"} ${url.pathname}`;
+      const clone = res.clone();
+      if (!rawBodies.has(key)) {
+        rawBodies.set(key, await clone.text());
+      }
+      return res;
+    };
+
+    const receipt = await runDemoSupplyRenewal(
+      baseOptions(capturingFetcher, "apply"),
+    );
+
+    expect(receipt.status).toBe("succeeded");
+    expect(rawBodies.get("GET /api/auth/session")).toContain('"actor_type"');
+    expect(rawBodies.get("GET /api/auth/session")).toContain('"session_id"');
+    expect(rawBodies.get("GET /api/regulatory-registry/vehicles")).toContain(
+      '"vehicle_id"',
+    );
+    expect(rawBodies.get("GET /api/regulatory-registry/contracts")).toContain(
+      '"end_at"',
+    );
+    expect(
+      rawBodies.get("GET /api/regulatory-registry/exclusivities"),
+    ).toContain('"effective_end"');
+    expect(rawBodies.get("POST /api/identity/step-up-proofs")).toContain(
+      '"step_up_reference"',
+    );
+    expect(
+      camelWire({
+        actor_type: "platform_admin",
+        nested_obj: [{ end_at: "x" }],
+      }),
+    ).toEqual({ actorType: "platform_admin", nestedObj: [{ endAt: "x" }] });
+  });
+
+  it("captures sessionId before identity verification and revokes session on SESSION_IDENTITY_MISMATCH (Finding 2)", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-26T14:30:00.000Z"));
+    const harness = await createRegistryHttpHarness(buildPreRenewalSeedState());
+    harness.setOmitTokenSessionId(true);
+    harness.setSessionIdentityOverride({
+      active: true,
+      identity: {
+        realm: "ops",
+        actorType: "ops_operator",
+        sessionId: TEST_SESSION_ID,
+      },
+    });
+
+    const receipt = await runDemoSupplyRenewal(
+      baseOptions(harness.fetcher, "dry-run"),
+    );
+
+    expect(receipt.status).toBe("failed");
+    expect(receipt.failure?.code).toBe("SESSION_IDENTITY_MISMATCH");
+    expect(receipt.mutationCount).toBe(0);
+    expect(receipt.session).toEqual({
+      opened: true,
+      revoked: true,
+      revokeVerified: true,
+      revokeError: null,
+    });
+    expect(harness.sessionActive()).toBe(false);
+    const revokeReq = harness.requests.find(
+      (r) => r.method === "POST" && r.path === "/api/auth/sessions/revoke",
+    );
+    expect(revokeReq?.body).toEqual({ sessionId: TEST_SESSION_ID });
+  });
+
+  it("derives transientlyPendingReview from afterSnapshot after submit-review lost response (Finding 3a)", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-26T14:30:00.000Z"));
+    const harness = await createRegistryHttpHarness(buildPreRenewalSeedState());
+    harness.setAfterCommitDropOn(
+      (req) =>
+        req.method === "POST" &&
+        req.path ===
+          "/api/regulatory-registry/exclusivities/veh-demo-001/submit-review",
+    );
+
+    const receipt = await runDemoSupplyRenewal(
+      baseOptions(harness.fetcher, "apply"),
+    );
+
+    expect(receipt.status).toBe("failed");
+    expect(receipt.failure?.step).toBe("exclusivity_submit_review");
+    expect(receipt.failure?.transientlyPendingReview).toBe(true);
+    expect(receipt.vehicles[0]?.transientlyPendingReview).toBe(true);
+    expect(receipt.deidentifiedSnapshots.afterDemo).not.toBeNull();
+    expect(receipt.session.revokeVerified).toBe(true);
+  });
+
+  it("derives transientlyPendingReview=false from afterSnapshot after approve lost response (Finding 3b)", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-26T14:30:00.000Z"));
+    const harness = await createRegistryHttpHarness(buildPreRenewalSeedState());
+    harness.setAfterCommitDropOn(
+      (req) =>
+        req.method === "POST" &&
+        req.path ===
+          "/api/regulatory-registry/exclusivities/veh-demo-001/approve",
+    );
+
+    const receipt = await runDemoSupplyRenewal(
+      baseOptions(harness.fetcher, "apply"),
+    );
+
+    expect(receipt.status).toBe("failed");
+    expect(receipt.failure?.step).toBe("exclusivity_approve");
+    expect(receipt.failure?.transientlyPendingReview).toBe(false);
+    expect(receipt.vehicles[0]?.transientlyPendingReview).toBe(false);
+    expect(receipt.deidentifiedSnapshots.afterDemo).not.toBeNull();
+    expect(receipt.session.revokeVerified).toBe(true);
+  });
+
+  it("reports transientlyPendingReview='unknown' when post-failure readback cannot retrieve afterSnapshot (Finding 3c)", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-26T14:30:00.000Z"));
+    const harness = await createRegistryHttpHarness(buildPreRenewalSeedState());
+    let submitAttempted = false;
+    harness.setFailOn((req) => {
+      if (
+        req.method === "POST" &&
+        req.path ===
+          "/api/regulatory-registry/exclusivities/veh-demo-001/submit-review"
+      ) {
+        submitAttempted = true;
+        return { status: 500, code: "INJECTED_SUBMIT_FAILURE" };
+      }
+      if (
+        submitAttempted &&
+        req.method === "GET" &&
+        req.path.startsWith("/api/regulatory-registry/")
+      ) {
+        return { status: 503, code: "READBACK_UNAVAILABLE" };
+      }
+      return null;
+    });
+
+    const receipt = await runDemoSupplyRenewal(
+      baseOptions(harness.fetcher, "apply"),
+    );
+
+    expect(receipt.status).toBe("failed");
+    expect(receipt.deidentifiedSnapshots.afterDemo).toBeNull();
+    expect(receipt.failure?.transientlyPendingReview).toBe("unknown");
+    expect(receipt.vehicles[0]?.transientlyPendingReview).toBe("unknown");
+    expect(receipt.session.revokeVerified).toBe(true);
+  });
+
+  it("resumes a target vehicle stuck in pending_review after approve failure using beforeDemo (Finding 4)", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-26T14:30:00.000Z"));
+    const harness = await createRegistryHttpHarness(buildPreRenewalSeedState());
+    harness.setFailOn((req) =>
+      req.method === "POST" &&
+      req.path === "/api/regulatory-registry/exclusivities/veh-demo-001/approve"
+        ? { status: 500, code: "INJECTED_APPROVE_FAILURE" }
+        : null,
+    );
+
+    const first = await runDemoSupplyRenewal(
+      baseOptions(harness.fetcher, "apply"),
+    );
+    expect(first.status).toBe("failed");
+    expect(first.failure?.transientlyPendingReview).toBe(true);
+    expect(first.vehicles[0]?.transientlyPendingReview).toBe(true);
+    expect(
+      harness.service
+        .listExclusivities()
+        .find((e) => e.vehicleId === "veh-demo-001")?.reviewerId,
+    ).toBeNull();
+
+    // Clear failure injection and check dry-run resume first
+    harness.setFailOn(null);
+    const postCountAfterFirst = harness.postRequests().length;
+    const dryResume = await runDemoSupplyRenewal({
+      ...baseOptions(harness.fetcher, "dry-run"),
+      resumeFromBeforeDemo: first.deidentifiedSnapshots.beforeDemo,
+    });
+    expect(dryResume.status).toBe("dry_run_ready");
+    expect(dryResume.mutationCount).toBe(0);
+    expect(dryResume.preflight?.resumableVehicles).toEqual(["veh-demo-001"]);
+    expect(dryResume.vehicles[0]?.exclusivity.action).toBe(
+      "dry_run_would_resume_approve",
+    );
+
+    // Execute apply resume
+    const second = await runDemoSupplyRenewal({
+      ...baseOptions(harness.fetcher, "apply"),
+      resumeFromBeforeDemo: first.deidentifiedSnapshots.beforeDemo,
+    });
+    expect(second.status).toBe("succeeded");
+    expect(second.mutationCount).toBe(9); // veh-demo-001 approve (1) + veh-demo-004 (4) + veh-av-demo-001 (4)
+    expect(second.vehicles[0]?.status).toBe("completed");
+    expect(second.vehicles[0]?.contract.action).toBe("skipped_already_target");
+    expect(second.vehicles[0]?.policy.action).toBe("skipped_already_target");
+    expect(second.vehicles[0]?.exclusivity.action).toBe("resumed_approve");
+    expect(second.vehicles[0]?.exclusivity.fieldsPreserved).toBe(true);
+
+    const newRegistryPosts = harness
+      .postRequests()
+      .slice(postCountAfterFirst)
+      .map((r) => r.path)
+      .filter((p) => p.startsWith("/api/regulatory-registry/"));
+    expect(newRegistryPosts).not.toContain(
+      "/api/regulatory-registry/exclusivities/veh-demo-001/submit-review",
+    );
+    expect(newRegistryPosts).toContain(
+      "/api/regulatory-registry/exclusivities/veh-demo-001/approve",
+    );
+
+    const veh001Excl = harness.service
+      .listExclusivities()
+      .find((e) => e.vehicleId === "veh-demo-001")!;
+    expect(veh001Excl.reviewStatus).toBe("approved");
+    expect(veh001Excl.lifecycleStatus).toBe("active");
+    expect(veh001Excl.reviewerId).toBe("platform-admin-demo-001");
+    expect(veh001Excl.effectiveEnd).toBe(TARGET_EXPIRY_ISO);
+    const veh001 = harness.service
+      .listVehicles()
+      .find((v) => v.vehicleId === "veh-demo-001")!;
+    expect(veh001.dispatchableFlag).toBe(true);
+    expect(veh001.exclusivityApproved).toBe(true);
+  });
+
+  it("resumes cleanly after submit-review committed with lost response (Finding 4 d2)", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-26T14:30:00.000Z"));
+    const harness = await createRegistryHttpHarness(buildPreRenewalSeedState());
+    harness.setAfterCommitDropOn(
+      (req) =>
+        req.method === "POST" &&
+        req.path ===
+          "/api/regulatory-registry/exclusivities/veh-demo-001/submit-review",
+    );
+
+    const first = await runDemoSupplyRenewal(
+      baseOptions(harness.fetcher, "apply"),
+    );
+    expect(first.status).toBe("failed");
+    expect(first.failure?.transientlyPendingReview).toBe(true);
+
+    harness.setAfterCommitDropOn(null);
+    const second = await runDemoSupplyRenewal({
+      ...baseOptions(harness.fetcher, "apply"),
+      resumeFromBeforeDemo: first.deidentifiedSnapshots.beforeDemo,
+    });
+    expect(second.status).toBe("succeeded");
+    expect(second.mutationCount).toBe(9);
+    expect(second.vehicles[0]?.exclusivity.action).toBe("resumed_approve");
+    expect(
+      harness.service
+        .listExclusivities()
+        .find((e) => e.vehicleId === "veh-demo-001")?.reviewerId,
+    ).toBe("platform-admin-demo-001");
+  });
+
+  it("refuses non-resumable pending_review states with zero mutations (Finding 4 negative cases)", async () => {
+    // Capture a clean beforeDemo snapshot first
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-26T14:30:00.000Z"));
+    const baselineHarness = await createRegistryHttpHarness(
+      buildPreRenewalSeedState(),
+    );
+    const baselineReceipt = await runDemoSupplyRenewal(
+      baseOptions(baselineHarness.fetcher, "dry-run"),
+    );
+    const validBeforeDemo = baselineReceipt.deidentifiedSnapshots.beforeDemo!;
+
+    const cases: Array<{
+      name: string;
+      expectedCode: "INVENTORY_MISMATCH" | "NON_DEMO_REVIEWER_ID";
+      passBeforeDemo: boolean;
+      mutateBeforeDemo?: (
+        bd: NonNullable<
+          typeof baselineReceipt.deidentifiedSnapshots.beforeDemo
+        >,
+      ) => void;
+      mutateSeed: (seed: ReturnType<typeof buildPreRenewalSeedState>) => void;
+    }> = [
+      {
+        name: "pending at target date without resumeFromBeforeDemo",
+        expectedCode: "INVENTORY_MISMATCH",
+        passBeforeDemo: false,
+        mutateSeed: (seed) => {
+          const e = seed.exclusivities.find(
+            (x) => x.vehicleId === "veh-demo-001",
+          )!;
+          e.reviewStatus = "pending";
+          e.lifecycleStatus = "pending_review";
+          e.reviewerId = null;
+          e.reviewedAt = null;
+          e.effectiveEnd = TARGET_EXPIRY_ISO;
+          const v = seed.vehicles.find((x) => x.vehicleId === "veh-demo-001")!;
+          v.dispatchableFlag = false;
+          v.exclusivityApproved = false;
+        },
+      },
+      {
+        name: "pending at non-target date 2026-12-31 with resumeFromBeforeDemo",
+        expectedCode: "INVENTORY_MISMATCH",
+        passBeforeDemo: true,
+        mutateSeed: (seed) => {
+          const e = seed.exclusivities.find(
+            (x) => x.vehicleId === "veh-demo-001",
+          )!;
+          e.reviewStatus = "pending";
+          e.lifecycleStatus = "pending_review";
+          e.reviewerId = null;
+          e.reviewedAt = null;
+          const v = seed.vehicles.find((x) => x.vehicleId === "veh-demo-001")!;
+          v.dispatchableFlag = false;
+          v.exclusivityApproved = false;
+        },
+      },
+      {
+        name: "pending at target date with drifted exclusiveProviderName",
+        expectedCode: "INVENTORY_MISMATCH",
+        passBeforeDemo: true,
+        mutateSeed: (seed) => {
+          const e = seed.exclusivities.find(
+            (x) => x.vehicleId === "veh-demo-001",
+          )!;
+          e.reviewStatus = "pending";
+          e.lifecycleStatus = "pending_review";
+          e.reviewerId = null;
+          e.reviewedAt = null;
+          e.effectiveEnd = TARGET_EXPIRY_ISO;
+          e.exclusiveProviderName = "Drifted Dispatch";
+          const v = seed.vehicles.find((x) => x.vehicleId === "veh-demo-001")!;
+          v.dispatchableFlag = false;
+          v.exclusivityApproved = false;
+        },
+      },
+      {
+        name: "pending at target date with hashed non-demo reviewerId in beforeDemo",
+        expectedCode: "NON_DEMO_REVIEWER_ID",
+        passBeforeDemo: true,
+        mutateBeforeDemo: (bd) => {
+          bd.exclusivities.find(
+            (x) => x.vehicleId === "veh-demo-001",
+          )!.reviewerId = "sha256:abcdef123456";
+        },
+        mutateSeed: (seed) => {
+          const e = seed.exclusivities.find(
+            (x) => x.vehicleId === "veh-demo-001",
+          )!;
+          e.reviewStatus = "pending";
+          e.lifecycleStatus = "pending_review";
+          e.reviewerId = null;
+          e.reviewedAt = null;
+          e.effectiveEnd = TARGET_EXPIRY_ISO;
+          const v = seed.vehicles.find((x) => x.vehicleId === "veh-demo-001")!;
+          v.dispatchableFlag = false;
+          v.exclusivityApproved = false;
+        },
+      },
+      {
+        name: "pending at target date with raw non-demo reviewerId in beforeDemo",
+        expectedCode: "NON_DEMO_REVIEWER_ID",
+        passBeforeDemo: true,
+        mutateBeforeDemo: (bd) => {
+          bd.exclusivities.find(
+            (x) => x.vehicleId === "veh-demo-001",
+          )!.reviewerId = "real-admin@corp.example";
+        },
+        mutateSeed: (seed) => {
+          const e = seed.exclusivities.find(
+            (x) => x.vehicleId === "veh-demo-001",
+          )!;
+          e.reviewStatus = "pending";
+          e.lifecycleStatus = "pending_review";
+          e.reviewerId = null;
+          e.reviewedAt = null;
+          e.effectiveEnd = TARGET_EXPIRY_ISO;
+          const v = seed.vehicles.find((x) => x.vehicleId === "veh-demo-001")!;
+          v.dispatchableFlag = false;
+          v.exclusivityApproved = false;
+        },
+      },
+      {
+        name: "pending at target date with extra manual_hold block reason",
+        expectedCode: "INVENTORY_MISMATCH",
+        passBeforeDemo: true,
+        mutateSeed: (seed) => {
+          const e = seed.exclusivities.find(
+            (x) => x.vehicleId === "veh-demo-001",
+          )!;
+          e.reviewStatus = "pending";
+          e.lifecycleStatus = "pending_review";
+          e.reviewerId = null;
+          e.reviewedAt = null;
+          e.effectiveEnd = TARGET_EXPIRY_ISO;
+          // Leaving dispatchableFlag=false without manual hold? Instead expire contract to trigger extra block reason
+          seed.contracts.find(
+            (c) => c.contractId === "contract-demo-001",
+          )!.endAt = "2026-01-02T00:00:00.000Z";
+          const v = seed.vehicles.find((x) => x.vehicleId === "veh-demo-001")!;
+          v.dispatchableFlag = false;
+          v.exclusivityApproved = false;
+        },
+      },
+    ];
+
+    for (const tc of cases) {
+      const seed = buildPreRenewalSeedState();
+      tc.mutateSeed(seed);
+      const harness = await createRegistryHttpHarness(seed);
+      const beforeDemo = tc.passBeforeDemo
+        ? structuredClone(validBeforeDemo)
+        : null;
+      if (beforeDemo && tc.mutateBeforeDemo) {
+        tc.mutateBeforeDemo(beforeDemo);
+      }
+
+      const receipt = await runDemoSupplyRenewal({
+        ...baseOptions(harness.fetcher, "apply"),
+        resumeFromBeforeDemo: beforeDemo,
+      });
+
+      expect(receipt.status, tc.name).toBe("refused_inventory_mismatch");
+      expect(receipt.failure?.code, tc.name).toBe(tc.expectedCode);
+      expect(receipt.mutationCount, tc.name).toBe(0);
+      expect(JSON.stringify(receipt), tc.name).not.toContain(
+        "real-admin@corp.example",
+      );
+      expect(
+        harness
+          .postRequests()
+          .filter((r) => r.path.startsWith("/api/regulatory-registry/")),
+        tc.name,
+      ).toEqual([]);
+    }
+  });
+
+  it("loads and validates resume receipts via loadResumeBeforeDemoFromReceiptFile (Finding 4)", () => {
+    const dir = mkdtempSync(join(tmpdir(), "demo-resume-receipt-"));
+    try {
+      const validPath = join(dir, "valid.json");
+      writeFileSync(
+        validPath,
+        JSON.stringify({
+          schemaVersion: "demo-supply-renewal-receipt/v1",
+          taskId: "DEMO-SUPPLY-RENEWAL-SHARED-DEV-20261226",
+          deidentifiedSnapshots: {
+            beforeDemo: {
+              capturedAt: "2026-12-26T00:00:00.000Z",
+              vehicles: [],
+              contracts: [],
+              policies: [],
+              exclusivities: [],
+            },
+          },
+        }),
+        "utf8",
+      );
+      expect(loadResumeBeforeDemoFromReceiptFile(validPath).vehicles).toEqual(
+        [],
+      );
+
+      const badPath = join(dir, "bad.json");
+      writeFileSync(badPath, '{"schemaVersion":"wrong"}', "utf8");
+      expect(() => loadResumeBeforeDemoFromReceiptFile(badPath)).toThrow(
+        RenewalStopError,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("hashes non-demo plateNo, policyNo, and approvedBy in beforeDemo/afterDemo while keeping known demo values (Finding 5a)", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-26T14:30:00.000Z"));
+    const seed = buildPreRenewalSeedState();
+    seed.vehicles.find((v) => v.vehicleId === "veh-demo-001")!.plateNo =
+      "REAL-PLATE-8899";
+    seed.policies.find((p) => p.policyId === "policy-demo-001")!.policyNo =
+      "REAL-POL-8899";
+    seed.contracts.find(
+      (c) => c.contractId === "contract-demo-001",
+    )!.approvedBy = "alice.lin@company.example";
+
+    const harness = await createRegistryHttpHarness(seed);
+    const receipt = await runDemoSupplyRenewal(
+      baseOptions(harness.fetcher, "apply"),
+    );
+
+    expect(receipt.status).toBe("succeeded");
+    // Service retains real original values
+    expect(
+      harness.service.listVehicles().find((v) => v.vehicleId === "veh-demo-001")
+        ?.plateNo,
+    ).toBe("REAL-PLATE-8899");
+    expect(
+      harness.service
+        .listPolicies()
+        .find((p) => p.policyId === "policy-demo-001")?.policyNo,
+    ).toBe("REAL-POL-8899");
+    expect(
+      harness.service
+        .listContracts()
+        .find((c) => c.contractId === "contract-demo-001")?.approvedBy,
+    ).toBe("alice.lin@company.example");
+
+    // Receipt hashes non-demo values and preserves known demo values
+    const serialized = JSON.stringify(receipt);
+    expect(serialized).not.toContain("REAL-PLATE-8899");
+    expect(serialized).not.toContain("REAL-POL-8899");
+    expect(serialized).not.toContain("alice.lin@company.example");
+
+    expect(
+      receipt.deidentifiedSnapshots.beforeDemo?.vehicles.find(
+        (v) => v.vehicleId === "veh-demo-001",
+      )?.plateNo,
+    ).toBe(hashDeidentifiedValue("REAL-PLATE-8899"));
+    expect(
+      receipt.deidentifiedSnapshots.afterDemo?.policies.find(
+        (p) => p.policyId === "policy-demo-001",
+      )?.policyNo,
+    ).toBe(hashDeidentifiedValue("REAL-POL-8899"));
+    expect(
+      receipt.deidentifiedSnapshots.afterDemo?.contracts.find(
+        (c) => c.contractId === "contract-demo-001",
+      )?.approvedBy,
+    ).toBe(hashDeidentifiedValue("alice.lin@company.example"));
+
+    // Known demo values on other demo vehicles stay verbatim
+    expect(
+      receipt.deidentifiedSnapshots.afterDemo?.vehicles.find(
+        (v) => v.vehicleId === "veh-demo-004",
+      )?.plateNo,
+    ).toBe("ABC-1004");
+    expect(
+      receipt.deidentifiedSnapshots.afterDemo?.policies.find(
+        (p) => p.policyId === "policy-demo-004",
+      )?.policyNo,
+    ).toBe("POL-BIZ-0004");
+  });
+
+  it("refuses renewal with zero writes when a target vehicle has a non-demo reviewerId (Finding 5b)", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-26T14:30:00.000Z"));
+    const seed = buildPreRenewalSeedState();
+    seed.exclusivities.find((e) => e.vehicleId === "veh-demo-001")!.reviewerId =
+      "bob.chen@company.example";
+
+    const harness = await createRegistryHttpHarness(seed);
+    const receipt = await runDemoSupplyRenewal(
+      baseOptions(harness.fetcher, "apply"),
+    );
+
+    expect(receipt.status).toBe("refused_inventory_mismatch");
+    expect(receipt.failure?.code).toBe("NON_DEMO_REVIEWER_ID");
+    expect(receipt.mutationCount).toBe(0);
+    expect(receipt.preflight?.nonDemoReviewerIdVehicles).toEqual([
+      "veh-demo-001",
+    ]);
+    expect(
+      receipt.deidentifiedSnapshots.beforeDemo?.exclusivities.find(
+        (e) => e.vehicleId === "veh-demo-001",
+      )?.reviewerId,
+    ).toBe(hashDeidentifiedValue("bob.chen@company.example"));
+    expect(JSON.stringify(receipt)).not.toContain("bob.chen@company.example");
+    expect(
+      harness
+        .postRequests()
+        .filter((r) => r.path.startsWith("/api/regulatory-registry/")),
+    ).toEqual([]);
   });
 });

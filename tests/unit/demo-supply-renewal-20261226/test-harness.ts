@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
 
 import { OpsDispatchEventsService } from "../../../apps/api/src/common/ops-dispatch-events.service";
+import { deepToSnakeCase } from "../../../apps/api/src/common/snake-case.interceptor";
 import { AuditNotificationService } from "../../../apps/api/src/modules/audit-notification/audit-notification.service";
 import { DriverProfileService } from "../../../apps/api/src/modules/driver-profile/driver-profile.service";
 import type { RegulatoryRegistryRepository } from "../../../apps/api/src/modules/regulatory-registry/regulatory-registry.repository";
@@ -522,8 +523,17 @@ export interface RegistryHttpHarness {
   postRequests: () => LoggedRequest[];
   sessionActive: () => boolean;
   setRuntimeSha: (sha: string) => void;
+  setOmitTokenSessionId: (omit: boolean) => void;
+  setSessionIdentityOverride: (
+    override: { active?: boolean; identity?: Record<string, unknown> } | null,
+  ) => void;
+  setAfterCommitDropOn: (
+    matcher: ((req: LoggedRequest) => boolean) | null,
+  ) => void;
   setFailOn: (
-    matcher: (req: LoggedRequest) => { status: number; code: string } | null,
+    matcher:
+      | ((req: LoggedRequest) => { status: number; code: string } | null)
+      | null,
   ) => void;
   fetcher: typeof fetch;
 }
@@ -535,6 +545,12 @@ export async function createRegistryHttpHarness(
   const requests: LoggedRequest[] = [];
   let runtimeSha = TEST_RUNTIME_SHA;
   let active = false;
+  let omitTokenSessionId = false;
+  let sessionIdentityOverride: {
+    active?: boolean;
+    identity?: Record<string, unknown>;
+  } | null = null;
+  let afterCommitDropOn: ((req: LoggedRequest) => boolean) | null = null;
   let stepUpIssuedFor: string | null = null;
   let failOn:
     | ((req: LoggedRequest) => { status: number; code: string } | null)
@@ -545,7 +561,7 @@ export async function createRegistryHttpHarness(
     payload: unknown,
     includeSha = true,
   ): Response =>
-    new Response(JSON.stringify(payload), {
+    new Response(JSON.stringify(deepToSnakeCase(payload)), {
       status,
       headers: {
         "content-type": "application/json",
@@ -598,7 +614,8 @@ export async function createRegistryHttpHarness(
         {
           data: {
             token: TEST_SESSION_TOKEN,
-            sessionId: TEST_SESSION_ID,
+            expiresIn: "8h",
+            ...(omitTokenSessionId ? {} : { sessionId: TEST_SESSION_ID }),
           },
         },
         false,
@@ -617,6 +634,18 @@ export async function createRegistryHttpHarness(
     if (method === "GET" && url.pathname === "/api/auth/session") {
       if (!active) {
         return jsonResponse(401, { error: { code: "SESSION_REVOKED" } });
+      }
+      if (sessionIdentityOverride) {
+        return jsonResponse(200, {
+          data: {
+            active: sessionIdentityOverride.active ?? true,
+            identity: sessionIdentityOverride.identity ?? {
+              realm: "platform",
+              actorType: "platform_admin",
+              sessionId: TEST_SESSION_ID,
+            },
+          },
+        });
       }
       return jsonResponse(200, {
         data: {
@@ -710,6 +739,9 @@ export async function createRegistryHttpHarness(
         contractId,
         (body ?? {}) as never,
       );
+      if (afterCommitDropOn?.(req)) {
+        throw new TypeError("connection lost after commit");
+      }
       return jsonResponse(201, { data: updated });
     }
 
@@ -724,6 +756,9 @@ export async function createRegistryHttpHarness(
         policyId,
         (body ?? {}) as never,
       );
+      if (afterCommitDropOn?.(req)) {
+        throw new TypeError("connection lost after commit");
+      }
       return jsonResponse(201, { data: updated });
     }
 
@@ -738,6 +773,9 @@ export async function createRegistryHttpHarness(
         vehicleId,
         (body ?? {}) as never,
       );
+      if (afterCommitDropOn?.(req)) {
+        throw new TypeError("connection lost after commit");
+      }
       return jsonResponse(201, { data: updated });
     }
 
@@ -759,6 +797,9 @@ export async function createRegistryHttpHarness(
         vehicleId,
         (body ?? {}) as never,
       );
+      if (afterCommitDropOn?.(req)) {
+        throw new TypeError("connection lost after commit");
+      }
       return jsonResponse(201, { data: updated });
     }
 
@@ -772,6 +813,15 @@ export async function createRegistryHttpHarness(
     sessionActive: () => active,
     setRuntimeSha: (sha) => {
       runtimeSha = sha;
+    },
+    setOmitTokenSessionId: (omit) => {
+      omitTokenSessionId = omit;
+    },
+    setSessionIdentityOverride: (override) => {
+      sessionIdentityOverride = override;
+    },
+    setAfterCommitDropOn: (matcher) => {
+      afterCommitDropOn = matcher;
     },
     setFailOn: (matcher) => {
       failOn = matcher;

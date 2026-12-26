@@ -34,6 +34,11 @@ on:
         description: "Full 40-char commit SHA currently deployed on shared dev"
         required: true
         type: string
+      resume_from_run_id:
+        description: "Optional workflow run ID of a failed renewal run whose receipt.json provides beforeDemo for resuming a target vehicle stuck in pending_review"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -81,9 +86,11 @@ jobs:
       MODE: ${{ inputs.mode }}
       EXPECTED_DEFINITION_SHA: ${{ inputs.definition_sha }}
       EXPECTED_RUNTIME_SHA: ${{ inputs.expected_runtime_sha }}
+      RESUME_FROM_RUN_ID: ${{ inputs.resume_from_run_id }}
       DEV_GCP_PROJECT_ID: ${{ vars.DEV_GCP_PROJECT_ID }}
       DEV_GCP_REGION: ${{ vars.DEV_GCP_REGION }}
       DEMO_RENEWAL_OUT_DIR: .artifacts/demo-supply-renewal-20261226
+      DEMO_RENEWAL_RESUME_DIR: .artifacts/demo-supply-renewal-resume
     steps:
       - name: Validate inputs, dev ref, and shared-dev target
         shell: bash
@@ -102,6 +109,10 @@ jobs:
           [[ "$EXPECTED_DEFINITION_SHA" == "$GITHUB_SHA" ]]
           [[ "$DEV_GCP_PROJECT_ID" == "drts-dev-devcc-20260825" ]]
           [[ "$DEV_GCP_REGION" == "us-central1" ]]
+          if [[ -n "$RESUME_FROM_RUN_ID" && ! "$RESUME_FROM_RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::resume_from_run_id must be numeric (got ${RESUME_FROM_RUN_ID})."
+            exit 1
+          fi
 
       - uses: actions/checkout@v4
         with:
@@ -263,6 +274,28 @@ jobs:
           create_credentials_file: false
           export_environment_variables: false
 
+      - name: Download prior renewal receipt for resume (if requested)
+        if: inputs.resume_from_run_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf "$DEMO_RENEWAL_RESUME_DIR"
+          mkdir -p "$DEMO_RENEWAL_RESUME_DIR"
+          gh run download "$RESUME_FROM_RUN_ID" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern 'demo-supply-renewal-*' \
+            --dir "$DEMO_RENEWAL_RESUME_DIR/extracted"
+          found="$(find "$DEMO_RENEWAL_RESUME_DIR/extracted" -name 'receipt.json' -type f | head -n 2)"
+          count="$(printf '%s\n' "$found" | sed '/^$/d' | wc -l | tr -d ' ')"
+          if [[ "$count" != "1" ]]; then
+            echo "::error::Expected exactly 1 receipt.json in run ${RESUME_FROM_RUN_ID}, found ${count}."
+            exit 1
+          fi
+          cp "$found" "$DEMO_RENEWAL_RESUME_DIR/prior-receipt.json"
+          echo "[demo-supply-renewal] loaded resume receipt from run ${RESUME_FROM_RUN_ID}"
+
       - name: Execute demo supply renewal via official APIs
         id: renew
         env:
@@ -272,6 +305,7 @@ jobs:
           DEMO_RENEWAL_API_ID_TOKEN: ${{ steps.api_token.outputs.id_token }}
           DEMO_RENEWAL_ADMIN_ID_TOKEN: ${{ steps.admin_token.outputs.id_token }}
           DEMO_RENEWAL_EXPECTED_RUNTIME_SHA: ${{ inputs.expected_runtime_sha }}
+          DEMO_RENEWAL_RESUME_RECEIPT_PATH: ${{ inputs.resume_from_run_id != '' && '.artifacts/demo-supply-renewal-resume/prior-receipt.json' || '' }}
           DEMO_RENEWAL_OUT_DIR: .artifacts/demo-supply-renewal-20261226
         run: pnpm exec tsx operations/verification/renew-demo-supply-expiry.ts
 
