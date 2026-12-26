@@ -6085,6 +6085,52 @@ test("DEV-5 answerQuestion and nextTurn enforce B02 scheduled slot, B03 OTP gati
     answerQuestion("請問您要改成幾點？", ["b03_request"], { scenario: "B03" }),
     "b03_timing",
   );
+  assert.equal(
+    answerQuestion("請問您要預約什麼時間上車？", ["b02_request", "pickup", "dropoff"], {
+      scenario: "B02",
+    }),
+    "b02_timing",
+  );
+  assert.equal(
+    answerQuestion("请问 您 要 与 说 什么 时间 上车", ["b02_request", "pickup", "dropoff"], {
+      scenario: "B02",
+    }),
+    "b02_timing",
+  );
+  assert.equal(
+    answerQuestion("請問您要改成幾點上車？", ["b03_request", "phone", "otp_code"], {
+      scenario: "B03",
+    }),
+    "b03_timing",
+  );
+  assert.equal(
+    answerQuestion("請問您明天幾點上車？", ["b02_request"], { scenario: "B02" }),
+    "b02_timing",
+  );
+  assert.equal(
+    answerQuestion("請問您明天什麼時候上車？", ["b02_request"], {
+      scenario: "B02",
+    }),
+    "b02_timing",
+  );
+  assert.equal(
+    answerQuestion("請問明天預約的上車地點是哪裡？", ["b02_request"], {
+      scenario: "B02",
+    }),
+    "pickup",
+  );
+  assert.equal(
+    answerQuestion("請問您明天要在哪裡上車？", ["b02_request"], {
+      scenario: "B02",
+    }),
+    "pickup",
+  );
+  assert.equal(
+    answerQuestion("明天六點半從中山路一百號上車對嗎", ["b02_request", "pickup"], {
+      scenario: "B02",
+    }),
+    "affirm",
+  );
 
   // B02 confirmation requires scheduled + exact Taipei slot.
   const b02Awaiting = {

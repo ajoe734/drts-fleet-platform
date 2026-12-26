@@ -574,15 +574,22 @@ export function answerQuestion(text, previous, options = {}) {
     /上[車车]|出[發发]地|[從从]哪|哪.{0,3}出[發发]|接您|接你|目前位置|中山路|起[點点]/.test(
       q,
     );
+  const pickupLocation =
+    /出[發发]地|[從从]哪|哪.{0,3}(上[車车]|出[發发])|上[車车](地[點点]?|位置|地址|.{0,2}在哪)|地[點点]|地址|接您|接你|目前位置|中山路|起[點点]/.test(
+      q,
+    );
   const dropoff = /目的地|下[車车]|去哪|到哪|前往|中央路|[終终][點点]/.test(q);
+  const timing =
+    /時間|时间|時候|时候|几点|幾點|現在|现在|預約|预约|明天|改到|改成/.test(
+      q,
+    );
   let field = null;
   if (pickup && dropoff) field = "route";
-  else if (pickup) field = "pickup";
+  else if (pickup && (!timing || pickupLocation)) field = "pickup";
   else if (dropoff) field = "dropoff";
   else if (/[幾几](位|名|[個个]?人)|人数|人數|行李|乘客|車型|车型/.test(q))
     field = "party";
-  else if (/時間|时间|几点|幾點|現在|现在|預約|预约|明天|改到|改成/.test(q))
-    field = timingBranchFor(scenario);
+  else if (timing) field = timingBranchFor(scenario);
   else if (/電話|电话|聯絡|联络|联系|本人/.test(q)) field = "contact";
   if (
     field &&

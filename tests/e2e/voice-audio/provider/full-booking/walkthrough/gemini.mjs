@@ -250,14 +250,16 @@ class Dialogue {
     // The answer to the summary belongs to its own connection.
     if (this.presented) return;
     if (!this.intent) {
-      if (/先.*問|多少[錢钱]|費用|费用|先不/.test(text)) this.intent = "cancel";
+      if (/先.*[問问]|多少[錢钱]|費用|费用|先不/.test(text)) this.intent = "cancel";
       else if (/改|換|换/.test(text)) this.intent = "change";
-      else if (/[預预][約约]/.test(text)) this.intent = "scheduled";
+      else if (/[預预][約约]|明天.*(六[點点]半|6[點点]半|6:30)/.test(text))
+        this.intent = "scheduled";
       else this.intent = "on_demand";
     }
     if (/中山路/.test(text)) this.stops.pickup.heard = true;
     if (/中央路/.test(text)) this.stops.dropoff.heard = true;
-    if (/六[點点]半|6:30|九[點点]|9:00/.test(text)) this.timingHeard = true;
+    if (/六[點点]半|6[點点]半|6:30|九[點点]|9[點点]|9:00/.test(text))
+      this.timingHeard = true;
     if (this.intent === "cancel" && this.previewAnswered && /正式取消|取消/.test(text))
       this.explicitCancel = true;
     const digits = this.parseDigits(text);
