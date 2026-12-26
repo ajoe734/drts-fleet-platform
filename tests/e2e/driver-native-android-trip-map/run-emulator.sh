@@ -591,6 +591,23 @@ scenario_test_key_shows_google_map() {
   adb install -r -g "$WORK/app-test-key.apk"
   run_flow test_key_shows_google_map
   dump_hierarchy test_key
+
+  # Give slow Google Maps SDK onMapReady / marker rendering one extra chance and
+  # keep the screenshot synchronized with the hierarchy dump.
+  local xml_file="$OUT/hierarchies/test_key.xml"
+  if [[ -f "$xml_file" ]] &&
+    (! grep -q "1. 上車點" "$xml_file" || ! grep -q "2. 下車點" "$xml_file"); then
+    sleep 5
+    adb exec-out screencap -p > "$OUT/screens/test_key_shows_google_map.png" || true
+    dump_hierarchy test_key
+  fi
+
+  # Always capture Scenario 6 logcat and a focused Google Maps diagnostic excerpt
+  # so fake-key rendering limits are backed by runtime evidence.
+  adb logcat -d | gzip > "$OUT/logcat-test_key_shows_google_map.log.gz" || true
+  adb logcat -d |
+    grep -E "Google Maps|GoogleMap|MapsInitializer|Authorization|API_KEY|AIRMap|AirMap|MapView|MapMarker|ReactNative|drts\.driver|gms\.maps|Dynamite|GLSurface|egl" |
+    tail -n 300 > "$OUT/hierarchies/test_key-map-logcat.txt" || true
 }
 
 run_scenario() { # name
@@ -746,6 +763,22 @@ run_tests() {
     fail "the receipt would miss a required version or metadata string"
   }
 
+  local test_key_hierarchy_raw="-"
+  if [[ -f "$OUT/hierarchies/test_key.xml" ]]; then
+    test_key_hierarchy_raw="$OUT/hierarchies/test_key.xml"
+  elif [[ -f "$OUT/hierarchies/test_key.json" ]]; then
+    test_key_hierarchy_raw="$OUT/hierarchies/test_key.json"
+  fi
+  local test_key_screenshot="-"
+  if [[ -f "$OUT/screens/test_key_shows_google_map.png" ]]; then
+    test_key_screenshot="$OUT/screens/test_key_shows_google_map.png"
+  fi
+  node "$SERVICE" inspect-markers \
+    "$test_key_hierarchy_raw" \
+    "$test_key_screenshot" \
+    "$OUT/requests.json" \
+    "$OUT/markers.json" || true
+
   local receipt_rc=0
   node "$SERVICE" receipt \
     "$WORK/build.json" \
@@ -753,7 +786,8 @@ run_tests() {
     "$OUT/requests.json" \
     "$OUT/hierarchies/no_key-report.json" \
     "$OUT/hierarchies/test_key-report.json" \
-    "$OUT/receipt.json" || receipt_rc=$?
+    "$OUT/receipt.json" \
+    "$OUT/markers.json" || receipt_rc=$?
   sha256sum "$OUT/receipt.json" | tee "$OUT/receipt.sha256"
   return "$receipt_rc"
 }

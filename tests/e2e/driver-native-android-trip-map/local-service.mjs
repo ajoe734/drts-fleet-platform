@@ -14,27 +14,45 @@
  * No tokens, registration codes, or phone numbers are recorded in events or
  * receipts.
  */
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
+import { basename } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   FIXTURES,
   REFUSED_HOSTS,
   SIM_DRIVER,
+  decodePng,
 } from "../driver-native-ios-map/local-service.mjs";
 
 export { FIXTURES, REFUSED_HOSTS, SIM_DRIVER };
 
-export const TASK_ID = "DRIVER-TRIP-NATIVE-MAP-AND-NAVIGATION-20261123-DEV-2";
+export const TASK_ID = "DRIVER-TRIP-NATIVE-MAP-AND-NAVIGATION-20261123-DEV-3";
 export const PARENT_TASK_ID = "DRIVER-TRIP-NATIVE-MAP-AND-NAVIGATION-20261123";
 export const BASELINE_ORIGIN_DEV_SHA =
-  "c471722cf8313b5fd69dc5f52bb22fb20e1e4039";
+  "e7b3ece6f3f72056b97247c319122f5852dd302a";
 export const REQUIRED_ANCESTOR_SHAS = Object.freeze([
+  "ad60ad3705c43ca1c2229b8c24e29a3d534655b7",
   "897540401c6ec0c6f245bce4bf05b276bc19fa97",
   "4e0fce4b9ed494d1f464df6245fc6531e2a43dd2",
 ]);
+
+export const MARKER_SPECS = Object.freeze({
+  pickup: Object.freeze({
+    stop: "pickup",
+    title: "1. 上車點",
+    address: FIXTURES.withCoords.pickup.address,
+    pinColor: "#34D399",
+  }),
+  dropoff: Object.freeze({
+    stop: "dropoff",
+    title: "2. 下車點",
+    address: FIXTURES.withCoords.dropoff.address,
+    pinColor: "#F87171",
+  }),
+});
 
 export const TEST_GOOGLE_MAPS_KEY =
   "SIMULATED-NON-REAL-ANDROID-MAPS-KEY-DO-NOT-USE";
@@ -539,6 +557,35 @@ export function parseSchemeIntentCapture({
 
 const NATIVE_MAP_CLASS_PATTERN =
   /com\.google\.android\.gms\.maps|com\.rnmaps\.maps|AIRMap|MapView/i;
+const OVERLAY_CONTROL_CLASSES = new Set([
+  "android.widget.ImageView",
+  "android.widget.ImageButton",
+  "android.widget.Button",
+  "android.widget.TextView",
+]);
+const PIN_ROW_PICKUP_PATTERN = /^1\.\s*上車點\s*:/;
+const PIN_ROW_DROPOFF_PATTERN = /^2\.\s*下車點\s*:/;
+
+function boundsArea(bounds) {
+  if (!bounds) return 0;
+  return Math.max(0, bounds.right - bounds.left) * Math.max(0, bounds.bottom - bounds.top);
+}
+
+function boundsCenter(bounds) {
+  return {
+    x: (bounds.left + bounds.right) / 2,
+    y: (bounds.top + bounds.bottom) / 2,
+  };
+}
+
+function centerInsideBounds(inner, outer) {
+  const { x, y } = boundsCenter(inner);
+  return x >= outer.left && x <= outer.right && y >= outer.top && y <= outer.bottom;
+}
+
+function sha256Hex(buffer) {
+  return createHash("sha256").update(buffer).digest("hex");
+}
 
 function parseBoundsString(raw) {
   if (typeof raw !== "string") return null;
@@ -601,6 +648,7 @@ function parseXmlNodes(xmlText) {
       attrs[key] = decodeXmlEntities(attrMatch[2] ?? "");
     }
     nodes.push({
+      nodeIndex: nodes.length,
       texts: [attrs.text, attrs["content-desc"]]
         .map((v) => String(v ?? "").trim())
         .filter(Boolean),
@@ -639,6 +687,7 @@ function collectMaestroJsonNodes(value, out = []) {
     .map((v) => v.trim())
     .filter(Boolean);
   out.push({
+    nodeIndex: out.length,
     texts,
     accessibilityTexts: [
       attrs.accessibilityText,
@@ -727,6 +776,72 @@ export function inspectAndroidMapHierarchy(rawText) {
     }
   }
 
+  const mapBounds = a11yMapBounds ?? nativeMapBounds;
+  const rootBounds = nodes.find((node) => node.bounds !== null)?.bounds ?? null;
+  const mapOverlayControls = [];
+  const markerNodes = [];
+
+  if (mapBounds !== null) {
+    const mapArea = boundsArea(mapBounds);
+    for (const node of nodes) {
+      if (!node.bounds) continue;
+      if (!centerInsideBounds(node.bounds, mapBounds)) continue;
+      const area = boundsArea(node.bounds);
+
+      if (OVERLAY_CONTROL_CLASSES.has(node.className) && area < mapArea) {
+        mapOverlayControls.push({
+          className: node.className,
+          resourceId: node.resourceId,
+          bounds: node.bounds,
+        });
+        continue;
+      }
+
+      if (area >= 0.9 * mapArea) continue;
+      const candidates = [
+        ...new Set([...node.accessibilityTexts, ...node.texts]),
+      ];
+      const matchesPickup = candidates.some(
+        (label) =>
+          label.includes(MARKER_SPECS.pickup.title) &&
+          !PIN_ROW_PICKUP_PATTERN.test(label.trim()),
+      );
+      const matchesDropoff = candidates.some(
+        (label) =>
+          label.includes(MARKER_SPECS.dropoff.title) &&
+          !PIN_ROW_DROPOFF_PATTERN.test(label.trim()),
+      );
+      if (!matchesPickup && !matchesDropoff) continue;
+
+      const center = boundsCenter(node.bounds);
+      const preferredLabel =
+        node.accessibilityTexts.find(
+          (label) =>
+            (matchesPickup &&
+              label.includes(MARKER_SPECS.pickup.title) &&
+              !PIN_ROW_PICKUP_PATTERN.test(label.trim())) ||
+            (matchesDropoff &&
+              label.includes(MARKER_SPECS.dropoff.title) &&
+              !PIN_ROW_DROPOFF_PATTERN.test(label.trim())),
+        ) ??
+        candidates[0] ??
+        "";
+
+      markerNodes.push({
+        nodeIndex: node.nodeIndex,
+        className: node.className,
+        label: preferredLabel,
+        bounds: node.bounds,
+        centroid: {
+          x: Math.round(center.x),
+          y: Math.round(center.y),
+        },
+        matchesPickup,
+        matchesDropoff,
+      });
+    }
+  }
+
   return {
     format,
     nodeCount: nodes.length,
@@ -737,7 +852,669 @@ export function inspectAndroidMapHierarchy(rawText) {
     hasGoogleMapLabel,
     hasAppleMapLabel,
     hasNoMapPrompt,
-    mapBounds: a11yMapBounds ?? nativeMapBounds,
+    mapBounds,
+    rootBounds,
+    mapOverlayControls,
+    markerNodes,
+  };
+}
+
+/* ------------------------------------------- Android map marker verification */
+
+function findLargestColorCluster(mask, width, height, x0, y0) {
+  const visited = new Uint8Array(width * height);
+  const qx = new Int32Array(width * height);
+  const qy = new Int32Array(width * height);
+  let best = null;
+
+  for (let ly = 0; ly < height; ly += 1) {
+    for (let lx = 0; lx < width; lx += 1) {
+      const start = ly * width + lx;
+      if (!mask[start] || visited[start]) continue;
+      let head = 0;
+      let tail = 0;
+      visited[start] = 1;
+      qx[tail] = lx;
+      qy[tail] = ly;
+      tail += 1;
+
+      let minX = lx;
+      let maxX = lx;
+      let minY = ly;
+      let maxY = ly;
+      let sumX = 0;
+      let sumY = 0;
+      let count = 0;
+
+      while (head < tail) {
+        const cx = qx[head];
+        const cy = qy[head];
+        head += 1;
+        count += 1;
+        sumX += cx + x0;
+        sumY += cy + y0;
+        if (cx < minX) minX = cx;
+        if (cx > maxX) maxX = cx;
+        if (cy < minY) minY = cy;
+        if (cy > maxY) maxY = cy;
+
+        if (cx + 1 < width) {
+          const ni = cy * width + (cx + 1);
+          if (mask[ni] && !visited[ni]) {
+            visited[ni] = 1;
+            qx[tail] = cx + 1;
+            qy[tail] = cy;
+            tail += 1;
+          }
+        }
+        if (cx - 1 >= 0) {
+          const ni = cy * width + (cx - 1);
+          if (mask[ni] && !visited[ni]) {
+            visited[ni] = 1;
+            qx[tail] = cx - 1;
+            qy[tail] = cy;
+            tail += 1;
+          }
+        }
+        if (cy + 1 < height) {
+          const ni = (cy + 1) * width + cx;
+          if (mask[ni] && !visited[ni]) {
+            visited[ni] = 1;
+            qx[tail] = cx;
+            qy[tail] = cy + 1;
+            tail += 1;
+          }
+        }
+        if (cy - 1 >= 0) {
+          const ni = (cy - 1) * width + cx;
+          if (mask[ni] && !visited[ni]) {
+            visited[ni] = 1;
+            qx[tail] = cx;
+            qy[tail] = cy - 1;
+            tail += 1;
+          }
+        }
+      }
+
+      if (!best || count > best.pixels) {
+        best = {
+          pixels: count,
+          width: maxX - minX + 1,
+          height: maxY - minY + 1,
+          bounds: {
+            left: x0 + minX,
+            top: y0 + minY,
+            right: x0 + maxX + 1,
+            bottom: y0 + maxY + 1,
+          },
+          centroid: {
+            x: Math.round(sumX / count),
+            y: Math.round(sumY / count),
+          },
+        };
+      }
+    }
+  }
+  return best;
+}
+
+function scanAndroidPinClusters(
+  png,
+  cropBounds,
+  overlayRects,
+  {
+    effectiveScale = 1,
+    minPinPixels = Math.round(100 * effectiveScale * effectiveScale),
+    minPinDimensionPx = Math.round(10 * effectiveScale),
+    minSeparationPx = Math.round(12 * effectiveScale),
+  } = {},
+) {
+  const x0 = Math.max(0, Math.floor(cropBounds.left));
+  const y0 = Math.max(0, Math.floor(cropBounds.top));
+  const x1 = Math.min(png.width, Math.ceil(cropBounds.right));
+  const y1 = Math.min(png.height, Math.ceil(cropBounds.bottom));
+  const width = Math.max(0, x1 - x0);
+  const height = Math.max(0, y1 - y0);
+  const greenMask = new Uint8Array(width * height);
+  const redMask = new Uint8Array(width * height);
+
+  const clampedExcluded = overlayRects
+    .map((rect) => ({
+      left: Math.max(x0, Math.floor(rect.left)),
+      top: Math.max(y0, Math.floor(rect.top)),
+      right: Math.min(x1, Math.ceil(rect.right)),
+      bottom: Math.min(y1, Math.ceil(rect.bottom)),
+    }))
+    .filter((rect) => rect.right > rect.left && rect.bottom > rect.top);
+
+  let greenCount = 0;
+  let redCount = 0;
+  let excludedPixelCount = 0;
+
+  for (let y = y0; y < y1; y += 1) {
+    const rowOffset = (y - y0) * width;
+    for (let x = x0; x < x1; x += 1) {
+      let excluded = false;
+      for (const rect of clampedExcluded) {
+        if (x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom) {
+          excluded = true;
+          break;
+        }
+      }
+      if (excluded) {
+        excludedPixelCount += 1;
+        continue;
+      }
+      const idx = (y * png.width + x) * 4;
+      const r = png.pixels[idx];
+      const g = png.pixels[idx + 1];
+      const b = png.pixels[idx + 2];
+      const a = png.pixels[idx + 3];
+      if (a < 200) continue;
+      // Pickup marker uses driverCanvasTheme.success (#34D399 dark / #0F7B5A light;
+      // Android MapMarkerManager converts pinColor to HSV hue ~158-162 for GMS defaultMarker).
+      if (r < 115 && g >= 100 && g - r >= 45 && b - r >= 25 && g >= b) {
+        greenMask[rowOffset + (x - x0)] = 1;
+        greenCount += 1;
+        continue;
+      }
+      // Dropoff marker uses driverCanvasTheme.danger (#F87171 dark / #B42318 light;
+      // Android MapMarkerManager converts pinColor to HSV hue ~0-4 for GMS defaultMarker).
+      if (r >= 140 && r - g >= 50 && r - b >= 50) {
+        redMask[rowOffset + (x - x0)] = 1;
+        redCount += 1;
+      }
+    }
+  }
+
+  const pickupLargestCluster = findLargestColorCluster(
+    greenMask,
+    width,
+    height,
+    x0,
+    y0,
+  );
+  const dropoffLargestCluster = findLargestColorCluster(
+    redMask,
+    width,
+    height,
+    x0,
+    y0,
+  );
+  const pickupCentroid = pickupLargestCluster?.centroid ?? null;
+  const dropoffCentroid = dropoffLargestCluster?.centroid ?? null;
+  const centroidDistancePx =
+    pickupCentroid && dropoffCentroid
+      ? Math.hypot(
+          pickupCentroid.x - dropoffCentroid.x,
+          pickupCentroid.y - dropoffCentroid.y,
+        )
+      : 0;
+  const pickupFound = Boolean(
+    pickupLargestCluster &&
+      pickupLargestCluster.pixels >= minPinPixels &&
+      pickupLargestCluster.width >= minPinDimensionPx &&
+      pickupLargestCluster.height >= minPinDimensionPx,
+  );
+  const dropoffFound = Boolean(
+    dropoffLargestCluster &&
+      dropoffLargestCluster.pixels >= minPinPixels &&
+      dropoffLargestCluster.width >= minPinDimensionPx &&
+      dropoffLargestCluster.height >= minPinDimensionPx,
+  );
+  const separated = Boolean(
+    pickupFound &&
+      dropoffFound &&
+      pickupCentroid &&
+      dropoffCentroid &&
+      centroidDistancePx >= minSeparationPx,
+  );
+  return {
+    cropBounds: { left: x0, top: y0, right: x1, bottom: y1 },
+    excludedRegions: clampedExcluded,
+    excludedPixelCount,
+    effectiveScale: Number(effectiveScale.toFixed(2)),
+    pickupGreenPixels: greenCount,
+    dropoffRedPixels: redCount,
+    pickupLargestCluster,
+    dropoffLargestCluster,
+    pickupCentroid,
+    dropoffCentroid,
+    centroidDistancePx: Number(centroidDistancePx.toFixed(1)),
+    separated,
+    minPinPixels,
+    minPinDimensionPx,
+    minSeparationPx,
+    pickupFound,
+    dropoffFound,
+    passed: pickupFound && dropoffFound && separated,
+  };
+}
+
+function emptyMarkerResult(stop) {
+  return {
+    stop,
+    expectedTitle: MARKER_SPECS[stop].title,
+    expectedPinColor: MARKER_SPECS[stop].pinColor,
+    found: false,
+    source: "none",
+    evidencePath: null,
+    evidenceSha256: null,
+    label: null,
+    bounds: null,
+    centroid: null,
+    cluster: null,
+  };
+}
+
+function buildNativeMarkerResult(stop, node, evidencePath, evidenceSha256) {
+  return {
+    stop,
+    expectedTitle: MARKER_SPECS[stop].title,
+    expectedPinColor: MARKER_SPECS[stop].pinColor,
+    found: true,
+    source: "native_accessibility_node",
+    evidencePath,
+    evidenceSha256,
+    label: node.label,
+    bounds: node.bounds,
+    centroid: node.centroid,
+    cluster: null,
+  };
+}
+
+function buildScreenshotMarkerResult(
+  stop,
+  cluster,
+  evidencePath,
+  evidenceSha256,
+) {
+  return {
+    stop,
+    expectedTitle: MARKER_SPECS[stop].title,
+    expectedPinColor: MARKER_SPECS[stop].pinColor,
+    found: true,
+    source: "screenshot_pin_analysis",
+    evidencePath,
+    evidenceSha256,
+    label: null,
+    bounds: cluster.bounds,
+    centroid: cluster.centroid,
+    cluster: {
+      pixels: cluster.pixels,
+      width: cluster.width,
+      height: cluster.height,
+    },
+  };
+}
+
+export function analyzeAndroidMapMarkers({
+  hierarchyText = "",
+  hierarchy = null,
+  hierarchyPath = null,
+  hierarchySha256 = null,
+  screenshotBuffer = null,
+  screenshotPath = null,
+  events = [],
+  minPinPixels,
+  minPinDimensionPx,
+  minSeparationPx,
+} = {}) {
+  const hasHierarchyText =
+    typeof hierarchyText === "string" && hierarchyText.trim().length > 0;
+  const resolvedHierarchySha256 = hasHierarchyText
+    ? sha256Hex(Buffer.from(hierarchyText, "utf8"))
+    : typeof hierarchySha256 === "string" && SHA256_HEX.test(hierarchySha256)
+      ? hierarchySha256.toLowerCase()
+      : null;
+
+  const hasScreenshotBuffer =
+    Buffer.isBuffer(screenshotBuffer) && screenshotBuffer.length > 0;
+  const resolvedScreenshotSha256 = hasScreenshotBuffer
+    ? sha256Hex(screenshotBuffer)
+    : null;
+
+  const parsedHierarchy =
+    hierarchy ?? (hasHierarchyText ? inspectAndroidMapHierarchy(hierarchyText) : null);
+
+  const flowPickupA11y = events.some(
+    (event) => event.caller === "flow" && event.path === "marker_pickup_a11y",
+  );
+  const flowDropoffA11y = events.some(
+    (event) => event.caller === "flow" && event.path === "marker_dropoff_a11y",
+  );
+
+  const mapViewPresent = Boolean(
+    parsedHierarchy?.hasMapComponent && parsedHierarchy?.mapBounds,
+  );
+  const markerNodes = Array.isArray(parsedHierarchy?.markerNodes)
+    ? parsedHierarchy.markerNodes
+    : [];
+  const pickupCandidates = mapViewPresent
+    ? markerNodes.filter((node) => node.matchesPickup)
+    : [];
+  const dropoffCandidates = mapViewPresent
+    ? markerNodes.filter((node) => node.matchesDropoff)
+    : [];
+
+  let bestDistinctPair = null;
+  for (const pNode of pickupCandidates) {
+    for (const dNode of dropoffCandidates) {
+      if (pNode.nodeIndex === dNode.nodeIndex) continue;
+      const distance = Math.hypot(
+        pNode.centroid.x - dNode.centroid.x,
+        pNode.centroid.y - dNode.centroid.y,
+      );
+      if (!bestDistinctPair || distance > bestDistinctPair.distance) {
+        bestDistinctPair = { pickup: pNode, dropoff: dNode, distance };
+      }
+    }
+  }
+
+  const rootBounds = parsedHierarchy?.rootBounds ?? null;
+  const rootW = rootBounds ? rootBounds.right - rootBounds.left : 0;
+  const rootH = rootBounds ? rootBounds.bottom - rootBounds.top : 0;
+  const nodeScale =
+    rootW > 0 && rootH > 0
+      ? Math.max(1, Math.min(rootW / 420, rootH / 800))
+      : 1;
+  const resolvedNodeMinSeparationPx =
+    minSeparationPx ?? Math.round(12 * nodeScale);
+
+  const accessibilityTree = {
+    mapViewPresent,
+    pickupCandidateCount: pickupCandidates.length,
+    dropoffCandidateCount: dropoffCandidates.length,
+    distinctPairFound: bestDistinctPair !== null,
+    centroidDistancePx: bestDistinctPair
+      ? Number(bestDistinctPair.distance.toFixed(1))
+      : 0,
+    minSeparationPx: resolvedNodeMinSeparationPx,
+    source: {
+      flowPickupA11y,
+      flowDropoffA11y,
+      treePickupA11y: pickupCandidates.length > 0,
+      treeDropoffA11y: dropoffCandidates.length > 0,
+    },
+  };
+
+  const evidenceFiles = {
+    hierarchy: {
+      path: hierarchyPath ?? null,
+      sha256: resolvedHierarchySha256,
+    },
+    screenshot: {
+      path: screenshotPath ?? null,
+      sha256: resolvedScreenshotSha256,
+    },
+  };
+
+  const nativeProblems = [];
+  if (
+    pickupCandidates.length > 0 &&
+    dropoffCandidates.length > 0 &&
+    !bestDistinctPair
+  ) {
+    nativeProblems.push(
+      "native pickup and dropoff marker labels matched the same UI node (double-counting rejected)",
+    );
+  }
+  if (
+    bestDistinctPair &&
+    bestDistinctPair.distance < resolvedNodeMinSeparationPx
+  ) {
+    nativeProblems.push(
+      `native pickup and dropoff marker nodes overlap (distance ${bestDistinctPair.distance.toFixed(1)}px < ${resolvedNodeMinSeparationPx}px)`,
+    );
+  }
+
+  if (
+    bestDistinctPair &&
+    bestDistinctPair.distance >= resolvedNodeMinSeparationPx
+  ) {
+    return {
+      method: "native_accessibility_node",
+      pickupFound: true,
+      dropoffFound: true,
+      distinctMarkers: true,
+      separated: true,
+      centroidDistancePx: Number(bestDistinctPair.distance.toFixed(1)),
+      passed: true,
+      pickup: buildNativeMarkerResult(
+        "pickup",
+        bestDistinctPair.pickup,
+        hierarchyPath ?? null,
+        resolvedHierarchySha256,
+      ),
+      dropoff: buildNativeMarkerResult(
+        "dropoff",
+        bestDistinctPair.dropoff,
+        hierarchyPath ?? null,
+        resolvedHierarchySha256,
+      ),
+      evidenceFiles,
+      accessibilityTree,
+      screenshotAnalysis: null,
+      problems: [],
+    };
+  }
+
+  // Fallback: map-scoped screenshot pin cluster analysis (never scans outside mapBounds).
+  const problems = [...nativeProblems];
+  let screenshotAnalysis = null;
+
+  if (!hasScreenshotBuffer) {
+    screenshotAnalysis = { skipped: true, reason: "missing_screenshot" };
+    problems.push("screenshot evidence is missing or empty");
+  } else if (!parsedHierarchy || !(parsedHierarchy.nodeCount > 0)) {
+    screenshotAnalysis = { skipped: true, reason: "missing_hierarchy" };
+    problems.push("UI hierarchy is missing or empty");
+  } else if (!parsedHierarchy.hasMapComponent) {
+    screenshotAnalysis = { skipped: true, reason: "missing_map_node" };
+    problems.push("map component node is missing from hierarchy");
+  } else if (!parsedHierarchy.mapBounds || !rootBounds || rootW <= 0 || rootH <= 0) {
+    screenshotAnalysis = { skipped: true, reason: "missing_map_bounds" };
+    problems.push("map bounds or root bounds are missing from hierarchy");
+  } else {
+    let png;
+    try {
+      png = decodePng(screenshotBuffer);
+    } catch (error) {
+      screenshotAnalysis = {
+        skipped: true,
+        reason: "invalid_screenshot_png",
+        error: error instanceof Error ? error.message : String(error),
+      };
+      problems.push(
+        `screenshot PNG could not be decoded (${screenshotAnalysis.error})`,
+      );
+    }
+
+    if (png) {
+      const scaleX = png.width / rootW;
+      const scaleY = png.height / rootH;
+      const cropBounds = {
+        left: Math.max(
+          0,
+          (parsedHierarchy.mapBounds.left - rootBounds.left) * scaleX,
+        ),
+        top: Math.max(
+          0,
+          (parsedHierarchy.mapBounds.top - rootBounds.top) * scaleY,
+        ),
+        right: Math.min(
+          png.width,
+          (parsedHierarchy.mapBounds.right - rootBounds.left) * scaleX,
+        ),
+        bottom: Math.min(
+          png.height,
+          (parsedHierarchy.mapBounds.bottom - rootBounds.top) * scaleY,
+        ),
+      };
+
+      if (
+        cropBounds.right <= cropBounds.left ||
+        cropBounds.bottom <= cropBounds.top
+      ) {
+        screenshotAnalysis = { skipped: true, reason: "empty_map_bounds" };
+        problems.push("mapped crop bounds for map view are empty");
+      } else {
+        const effectiveScale = Math.max(
+          1,
+          Math.min(scaleX, scaleY),
+          Math.min(png.width / 420, png.height / 800),
+        );
+        const padPx = Math.round(4 * effectiveScale);
+        const overlayRects = (parsedHierarchy.mapOverlayControls ?? []).map(
+          (ctrl) => ({
+            left: (ctrl.bounds.left - rootBounds.left) * scaleX - padPx,
+            top: (ctrl.bounds.top - rootBounds.top) * scaleY - padPx,
+            right: (ctrl.bounds.right - rootBounds.left) * scaleX + padPx,
+            bottom: (ctrl.bounds.bottom - rootBounds.top) * scaleY + padPx,
+          }),
+        );
+
+        const clusterOpts = { effectiveScale };
+        if (minPinPixels !== undefined) clusterOpts.minPinPixels = minPinPixels;
+        if (minPinDimensionPx !== undefined) {
+          clusterOpts.minPinDimensionPx = minPinDimensionPx;
+        }
+        if (minSeparationPx !== undefined) {
+          clusterOpts.minSeparationPx = minSeparationPx;
+        }
+        screenshotAnalysis = scanAndroidPinClusters(
+          png,
+          cropBounds,
+          overlayRects,
+          clusterOpts,
+        );
+
+        if (screenshotAnalysis.passed) {
+          return {
+            method: "screenshot_pin_analysis",
+            pickupFound: true,
+            dropoffFound: true,
+            distinctMarkers: true,
+            separated: true,
+            centroidDistancePx: screenshotAnalysis.centroidDistancePx,
+            passed: true,
+            pickup: buildScreenshotMarkerResult(
+              "pickup",
+              screenshotAnalysis.pickupLargestCluster,
+              screenshotPath ?? null,
+              resolvedScreenshotSha256,
+            ),
+            dropoff: buildScreenshotMarkerResult(
+              "dropoff",
+              screenshotAnalysis.dropoffLargestCluster,
+              screenshotPath ?? null,
+              resolvedScreenshotSha256,
+            ),
+            evidenceFiles,
+            accessibilityTree,
+            screenshotAnalysis,
+            problems: [],
+          };
+        }
+
+        if (
+          screenshotAnalysis.pickupFound &&
+          screenshotAnalysis.dropoffFound &&
+          !screenshotAnalysis.separated
+        ) {
+          problems.push(
+            `screenshot pickup and dropoff pin clusters overlap (distance ${screenshotAnalysis.centroidDistancePx}px < ${screenshotAnalysis.minSeparationPx}px)`,
+          );
+        }
+      }
+    }
+  }
+
+  let pickupResult = emptyMarkerResult("pickup");
+  let dropoffResult = emptyMarkerResult("dropoff");
+
+  if (pickupCandidates.length > 0 && dropoffCandidates.length === 0) {
+    pickupResult = buildNativeMarkerResult(
+      "pickup",
+      pickupCandidates[0],
+      hierarchyPath ?? null,
+      resolvedHierarchySha256,
+    );
+  } else if (dropoffCandidates.length > 0 && pickupCandidates.length === 0) {
+    dropoffResult = buildNativeMarkerResult(
+      "dropoff",
+      dropoffCandidates[0],
+      hierarchyPath ?? null,
+      resolvedHierarchySha256,
+    );
+  } else if (bestDistinctPair) {
+    pickupResult = buildNativeMarkerResult(
+      "pickup",
+      bestDistinctPair.pickup,
+      hierarchyPath ?? null,
+      resolvedHierarchySha256,
+    );
+    dropoffResult = buildNativeMarkerResult(
+      "dropoff",
+      bestDistinctPair.dropoff,
+      hierarchyPath ?? null,
+      resolvedHierarchySha256,
+    );
+  }
+
+  if (!pickupResult.found && screenshotAnalysis?.pickupFound) {
+    pickupResult = buildScreenshotMarkerResult(
+      "pickup",
+      screenshotAnalysis.pickupLargestCluster,
+      screenshotPath ?? null,
+      resolvedScreenshotSha256,
+    );
+  }
+  if (!dropoffResult.found && screenshotAnalysis?.dropoffFound) {
+    dropoffResult = buildScreenshotMarkerResult(
+      "dropoff",
+      screenshotAnalysis.dropoffLargestCluster,
+      screenshotPath ?? null,
+      resolvedScreenshotSha256,
+    );
+  }
+
+  if (!pickupResult.found) {
+    problems.push("pickup marker (1. 上車點) was not observed inside map bounds");
+  }
+  if (!dropoffResult.found) {
+    problems.push("dropoff marker (2. 下車點) was not observed inside map bounds");
+  }
+
+  const distinctMarkers = Boolean(
+    pickupResult.found &&
+      dropoffResult.found &&
+      (bestDistinctPair !== null ||
+        (screenshotAnalysis?.pickupFound && screenshotAnalysis?.dropoffFound)),
+  );
+  const separated = Boolean(
+    (bestDistinctPair &&
+      bestDistinctPair.distance >= resolvedNodeMinSeparationPx) ||
+      screenshotAnalysis?.separated === true,
+  );
+  const centroidDistancePx = bestDistinctPair
+    ? Number(bestDistinctPair.distance.toFixed(1))
+    : (screenshotAnalysis?.centroidDistancePx ?? 0);
+
+  return {
+    method: "not_observed",
+    pickupFound: pickupResult.found,
+    dropoffFound: dropoffResult.found,
+    distinctMarkers,
+    separated,
+    centroidDistancePx,
+    passed: false,
+    pickup: pickupResult,
+    dropoff: dropoffResult,
+    evidenceFiles,
+    accessibilityTree,
+    screenshotAnalysis,
+    problems,
   };
 }
 
@@ -1236,6 +2013,63 @@ function checkTestKeyShowsGoogleMap(events, options = {}) {
       );
     }
   }
+  const markers = options.markers ?? null;
+  if (!markers) {
+    read.problems.push(
+      "testKey build marker verification evidence is missing (expected both pickup and dropoff markers inside map bounds)",
+    );
+  } else {
+    if (markers.pickupFound !== true || markers.pickup?.found !== true) {
+      read.problems.push(
+        "testKey build did not verify pickup marker (1. 上車點) inside map bounds",
+      );
+    }
+    if (markers.dropoffFound !== true || markers.dropoff?.found !== true) {
+      read.problems.push(
+        "testKey build did not verify dropoff marker (2. 下車點) inside map bounds",
+      );
+    }
+    if (markers.distinctMarkers !== true) {
+      read.problems.push(
+        "testKey build did not confirm pickup and dropoff are distinct markers",
+      );
+    }
+    if (markers.separated !== true) {
+      read.problems.push(
+        "testKey build did not confirm pickup and dropoff markers are separated",
+      );
+    }
+    if (
+      markers.method !== "native_accessibility_node" &&
+      markers.method !== "screenshot_pin_analysis"
+    ) {
+      read.problems.push(
+        `testKey build marker verification method was "${markers.method ?? "none"}"`,
+      );
+    }
+    if (markers.passed !== true) {
+      read.problems.push(
+        "testKey build marker verification did not pass",
+      );
+    }
+    const pickupSha = String(markers.pickup?.evidenceSha256 ?? "");
+    const dropoffSha = String(markers.dropoff?.evidenceSha256 ?? "");
+    if (!SHA256_HEX.test(pickupSha)) {
+      read.problems.push(
+        "testKey build pickup marker evidenceSha256 is missing or invalid",
+      );
+    }
+    if (!SHA256_HEX.test(dropoffSha)) {
+      read.problems.push(
+        "testKey build dropoff marker evidenceSha256 is missing or invalid",
+      );
+    }
+    if (Array.isArray(markers.problems)) {
+      for (const problem of markers.problems) {
+        read.problems.push(`marker: ${problem}`);
+      }
+    }
+  }
   return finish(read, { order });
 }
 
@@ -1265,7 +2099,7 @@ export const SCENARIOS = Object.freeze({
   },
   test_key_shows_google_map: {
     acceptance:
-      "使用測試假金鑰的版本其 APK 內含該設定且畫面標示 Google 地圖並出現地圖元件",
+      "使用測試假金鑰的版本其 APK 內含該設定、畫面標示 Google 地圖、出現地圖元件，且地圖範圍內可辨識分離的上下車兩個標記（具證據來源與雜湊）",
     check: checkTestKeyShowsGoogleMap,
   },
 });
@@ -1289,11 +2123,33 @@ export function checkScenario(name, events, options = {}) {
 
 /* ----------------------------------------------------------------- receipt */
 
+function defaultUnobservedMarkers() {
+  return {
+    method: "not_observed",
+    pickupFound: false,
+    dropoffFound: false,
+    distinctMarkers: false,
+    separated: false,
+    centroidDistancePx: 0,
+    passed: false,
+    pickup: emptyMarkerResult("pickup"),
+    dropoff: emptyMarkerResult("dropoff"),
+    evidenceFiles: {
+      hierarchy: { path: null, sha256: null },
+      screenshot: { path: null, sha256: null },
+    },
+    accessibilityTree: null,
+    screenshotAnalysis: null,
+    problems: ["marker verification was not executed"],
+  };
+}
+
 export function buildReceipt({
   build,
   ui = {},
   events = [],
   hierarchies = {},
+  markers = null,
 }) {
   const buildProblems = [];
   const noKeySha = String(build?.builds?.noKey?.apkSha256 ?? "");
@@ -1325,7 +2181,7 @@ export function buildReceipt({
   }
 
   const scenarios = Object.keys(SCENARIOS).map((name) => {
-    const server = checkScenario(name, events, { build, hierarchies });
+    const server = checkScenario(name, events, { build, hierarchies, markers });
     const screen = ui[name] ?? "not_run";
     return {
       scenario: name,
@@ -1367,6 +2223,7 @@ export function buildReceipt({
       noKey: hierarchies?.noKey ?? null,
       testKey: hierarchies?.testKey ?? null,
     },
+    markers: markers ?? defaultUnobservedMarkers(),
     notVerified: { ...NOT_VERIFIED },
     buildProblems,
     scenarios,
@@ -2000,12 +2857,50 @@ function readTextIfExists(filePath) {
   }
 }
 
+function readBufferIfExists(filePath) {
+  if (!filePath || filePath === "-" || !existsSync(filePath)) return null;
+  try {
+    return readFileSync(filePath);
+  } catch {
+    return null;
+  }
+}
+
 function inspectHierarchyCli([inFile, outFile]) {
   const rawText = readTextIfExists(inFile);
   const result = inspectAndroidMapHierarchy(rawText);
   writeFileSync(outFile, `${JSON.stringify(result, null, 2)}\n`);
   console.log(
-    `hierarchy: format=${result.format} nodes=${result.nodeCount} map=${result.hasMapComponent} googleLabel=${result.hasGoogleMapLabel} noMapPrompt=${result.hasNoMapPrompt}`,
+    `hierarchy: format=${result.format} nodes=${result.nodeCount} map=${result.hasMapComponent} googleLabel=${result.hasGoogleMapLabel} noMapPrompt=${result.hasNoMapPrompt} markerNodes=${result.markerNodes.length}`,
+  );
+}
+
+function inspectMarkersCli([hierarchyFile, screenshotFile, eventsFile, outFile]) {
+  const hierarchyText = readTextIfExists(hierarchyFile);
+  const screenshotBuffer = readBufferIfExists(screenshotFile);
+  const allEvents = readJsonIfExists(eventsFile);
+  const events = Array.isArray(allEvents)
+    ? allEvents.filter((event) => event.scenario === "test_key_shows_google_map")
+    : [];
+  const hierarchyPath =
+    hierarchyFile && hierarchyFile !== "-"
+      ? `hierarchies/${basename(hierarchyFile)}`
+      : null;
+  const screenshotPath =
+    screenshotFile && screenshotFile !== "-"
+      ? `screens/${basename(screenshotFile)}`
+      : null;
+
+  const result = analyzeAndroidMapMarkers({
+    hierarchyText,
+    hierarchyPath,
+    screenshotBuffer,
+    screenshotPath,
+    events,
+  });
+  writeFileSync(outFile, `${JSON.stringify(result, null, 2)}\n`);
+  console.log(
+    `markers: method=${result.method} pickup=${result.pickupFound} dropoff=${result.dropoffFound} distinct=${result.distinctMarkers} separated=${result.separated} passed=${result.passed}`,
   );
 }
 
@@ -2043,6 +2938,7 @@ function writeReceiptCli([
   noKeyHierarchyFile,
   testKeyHierarchyFile,
   receiptFile,
+  markersFile,
 ]) {
   const ui = Object.fromEntries(
     readFileSync(screenResultsFile, "utf8")
@@ -2058,6 +2954,7 @@ function writeReceiptCli([
       noKey: readJsonIfExists(noKeyHierarchyFile),
       testKey: readJsonIfExists(testKeyHierarchyFile),
     },
+    markers: readJsonIfExists(markersFile),
   });
   writeFileSync(receiptFile, `${JSON.stringify(receipt, null, 2)}\n`);
   for (const problem of receipt.buildProblems) {
@@ -2082,11 +2979,12 @@ if (
   else if (command === "scenarios")
     console.log(Object.keys(SCENARIOS).join("\n"));
   else if (command === "inspect-hierarchy") inspectHierarchyCli(rest);
+  else if (command === "inspect-markers") inspectMarkersCli(rest);
   else if (command === "parse-scheme-intent") parseSchemeIntentCli(rest);
   else if (command === "receipt") writeReceiptCli(rest);
   else {
     console.error(
-      "usage: local-service.mjs serve|hosts|scenarios|inspect-hierarchy|parse-scheme-intent|receipt",
+      "usage: local-service.mjs serve|hosts|scenarios|inspect-hierarchy|inspect-markers|parse-scheme-intent|receipt",
     );
     process.exitCode = 2;
   }
