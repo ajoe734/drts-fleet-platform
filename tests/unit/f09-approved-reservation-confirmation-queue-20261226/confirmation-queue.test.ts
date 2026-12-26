@@ -2,7 +2,6 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { OwnedMobilityController } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.controller";
 import {
   admin,
-  command,
   harness,
   TENANT,
 } from "../system-remediation/sr-accept-001/partner-fare-invoice-fixture";
@@ -25,7 +24,7 @@ afterEach(() => {
 
 async function setup() {
   const { mobility } = harness();
-  mobility["tenantPartnerService"]!.upsertApprovalRule(TENANT, {
+  await mobility["tenantPartnerService"]!.upsertApprovalRule(TENANT, {
     ruleName: "Finance approval",
     priority: 10,
     conditions: [{ field: "booking.amount_minor", op: "gte", value: 1 }],
@@ -39,7 +38,10 @@ async function setup() {
   );
   const booking = await mobility.createTenantBooking(
     {
-      ...command("enterprise_dispatch"),
+      businessDispatchSubtype: "enterprise_dispatch",
+      pickup: { address: "Synthetic pickup" },
+      dropoff: { address: "Synthetic dropoff" },
+      passenger: { name: "Synthetic rider", phone: "0912345678" },
       reservationWindowStart: "2026-12-26T16:20:00.000Z",
       reservationWindowEnd: "2026-12-26T16:50:00.000Z",
     },
@@ -182,30 +184,70 @@ it("uses the rescheduled pickup and the new approval across midnight", async () 
   expect(await read()).toMatchObject(inside);
 });
 
-it("recomputes the queue on a fresh service reading a pre-window snapshot", async () => {
-  const { approve, read, orderId } = await setup();
-  await approve();
-  const saved = await read();
-  expect(saved).toMatchObject(outside);
-  const { mobility } = harness();
-  // Only storage is simulated. Both committed reads go through cloneOrder.
-  Object.assign(mobility, {
-    ownedMobilityRepository: {
-      isEnabled: () => true,
-      listOrdersForRead: async () => [structuredClone(saved)],
-      findOrderById: async (id: string) =>
-        id === orderId ? structuredClone(saved) : null,
+// A new reader sees the same saved booking, plus any intervening compliance
+// facts from storage. The service derives gates and queue priority on each read.
+it.each([
+  ["no change", {}, inside],
+  ["blocked approval", { approvalState: "blocked" }, outside],
+  [
+    "recording flag",
+    { complianceFlags: ["recording_missing"] },
+    {
+      queueFamily: "recording_gate_queue",
+      queueEntryReason: "recording_missing_for_dispatch",
     },
-  });
-  const api = new OwnedMobilityController(
-    mobility,
-    mobility.getIdempotencyService(),
-  );
-  vi.setSystemTime(opens);
-  const detail = (await api.getOrder(orderId)).data;
-  expect(detail).toMatchObject({ orderId, ...inside });
-  expect((await api.listOrders()).data.items).toEqual([detail]);
-  expect(mobility.listDispatchJobs()).toHaveLength(0);
-  expect(mobility.listDriverTasks()).toHaveLength(0);
-  expect(mobility.getDispatchAssignmentsForOrder(orderId)).toHaveLength(0);
-});
+  ],
+  [
+    "dispatch blocked by unlinked call",
+    { callId: "call-1", recordingId: null },
+    outside,
+  ],
+  [
+    "manual review",
+    {
+      mapFallbackReview: {
+        reasonCode: "map_unavailable",
+        providerAvailable: false,
+        providerDegraded: true,
+      },
+    },
+    {
+      queueFamily: "manual_review_queue",
+      queueEntryReason: "dispatch_manual_review_required",
+    },
+  ],
+  [
+    "exception",
+    { status: "exception_hold", reservationHoldStatus: "exception_hold" },
+    { queueFamily: "exception_hold_queue" },
+  ],
+] as const)(
+  "recomputes the queue on reload with %s",
+  async (_, facts, expected) => {
+    const { approve, read, orderId } = await setup();
+    await approve();
+    const saved = await read();
+    expect(saved).toMatchObject(outside);
+    const { mobility } = harness();
+    const row = { ...saved, ...facts };
+    Object.assign(mobility, {
+      ownedMobilityRepository: {
+        isEnabled: () => true,
+        listOrdersForRead: async () => [structuredClone(row)],
+        findOrderById: async (id: string) =>
+          id === orderId ? structuredClone(row) : null,
+      },
+    });
+    const api = new OwnedMobilityController(
+      mobility,
+      mobility.getIdempotencyService(),
+    );
+    vi.setSystemTime(opens);
+    const detail = (await api.getOrder(orderId)).data;
+    expect(detail).toMatchObject({ orderId, ...expected });
+    expect((await api.listOrders()).data.items).toEqual([detail]);
+    expect(mobility.listDispatchJobs()).toHaveLength(0);
+    expect(mobility.listDriverTasks()).toHaveLength(0);
+    expect(mobility.getDispatchAssignmentsForOrder(orderId)).toHaveLength(0);
+  },
+);
