@@ -82,6 +82,7 @@ RUN /opt/asr/bin/pip install --no-cache-dir sherpa-onnx==1.12.40 numpy==2.2.6 op
 COPY --from=build /usr/local/bin/node /usr/local/bin/node
 WORKDIR /workspace
 COPY --from=build /workspace/ ./
+RUN chmod -R a+rX /workspace/tests /workspace/tools /workspace/apps /workspace/packages /workspace/infra /workspace/operations
 USER postgres
 # Check the actual runtime image before provisioning a job. No database or call.
 RUN test -s "/usr/share/postgresql/$PG_MAJOR/extension/postgis.control" && \

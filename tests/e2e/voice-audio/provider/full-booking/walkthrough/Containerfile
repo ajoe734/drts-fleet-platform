@@ -13,5 +13,6 @@ RUN cd tests/e2e/voice-audio/provider/full-booking && \
       mv "$name.mjs" "$name.real.mjs" && cp "walkthrough/$name.mjs" "$name.mjs" || exit 1; \
     done && \
     mv database.ts database.real.ts && cp walkthrough/database.mjs database.ts
+RUN chmod -R a+rX /workspace/tests /workspace/tools /workspace/apps /workspace/packages /workspace/infra /workspace/operations
 USER postgres
 ENTRYPOINT ["bash", "tests/e2e/voice-audio/provider/full-booking/walkthrough/entry.sh"]
