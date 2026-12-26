@@ -1498,7 +1498,8 @@ export class BillingSettlementService implements OnModuleInit {
     this.assertClosedPeriod(command.periodStart, command.periodEnd);
 
     let invoice: StoredTenantInvoice;
-    let recorded: StoredTenantInvoice | null;
+    // Not saved: another request invoiced some of these trips meanwhile. The
+    // next round answers with that invoice, or bills only the other trips.
     do {
       const existingInvoice = await this.findTenantInvoiceForPeriod(command);
       if (existingInvoice) {
@@ -1510,13 +1511,7 @@ export class BillingSettlementService implements OnModuleInit {
         command,
         await this.listTripsToInvoice(command),
       );
-      // Null: another request invoiced some of these trips meanwhile. They are
-      // left out of the next attempt, so this ends.
-      recorded = await this.storeTenantInvoiceOnce(invoice);
-    } while (!recorded);
-    if (recorded.invoiceId !== invoice.invoiceId) {
-      return this.cloneInvoice(this.ensureTenantInvoiceArtifact(recorded));
-    }
+    } while (!(await this.saveTenantInvoiceOnce(invoice)));
     this.auditNotificationService.recordNotification({
       tenantId: command.tenantId,
       channel: "ops_notice",
@@ -1698,24 +1693,23 @@ export class BillingSettlementService implements OnModuleInit {
   }
 
   /**
-   * Saves the invoice unless its period got one meanwhile, and returns the one
-   * that counts; null if one of its trips got onto another invoice. This
-   * instance lists it only after it is saved: a failed save must not answer the
-   * next request as if an invoice existed.
+   * Saves the invoice, or returns false when one of its trips got onto another
+   * invoice meanwhile. This instance lists it only after it is saved: a failed
+   * save must not answer the next request as if an invoice existed.
    */
-  private async storeTenantInvoiceOnce(
+  private async saveTenantInvoiceOnce(
     invoice: StoredTenantInvoice,
-  ): Promise<StoredTenantInvoice | null> {
+  ): Promise<boolean> {
     const repository = this.billingSettlementRepository;
-    let recorded: StoredTenantInvoice | null;
     if (
       repository?.isEnabled() &&
       typeof repository.createInvoiceIfAbsent === "function"
     ) {
       try {
-        recorded = await repository.createInvoiceIfAbsent(
-          this.cloneInvoice(invoice),
-        );
+        if (
+          !(await repository.createInvoiceIfAbsent(this.cloneInvoice(invoice)))
+        )
+          return false;
       } catch (error) {
         repository.reportPersistenceFailure(error, "generate_tenant_invoice");
         throw error;
@@ -1726,18 +1720,16 @@ export class BillingSettlementService implements OnModuleInit {
         "generate_tenant_invoice",
       );
       // No await between this look and the listing below.
-      recorded =
-        this.findHeldTenantInvoice(invoice) ??
-        (this.findHeldInvoicedOrderIds(
+      if (
+        this.findHeldInvoicedOrderIds(
           invoice.tenantId,
           invoice.lines.map((line) => line.orderId),
         ).length > 0
-          ? null
-          : invoice);
+      )
+        return false;
     }
-    if (recorded?.invoiceId !== invoice.invoiceId) return recorded;
     this.tenantInvoices = [this.cloneInvoice(invoice), ...this.tenantInvoices];
-    return invoice;
+    return true;
   }
 
   private buildInvoiceLineDescription(trip: BillingSettlementTripRecord) {

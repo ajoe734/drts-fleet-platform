@@ -1195,9 +1195,8 @@ export class BillingSettlementRepository {
       StoredTenantInvoiceRecord,
       "tenantId" | "periodStart" | "periodEnd"
     >,
-    executor: Pick<DatabaseService, "query"> = this.databaseService!,
   ): Promise<StoredTenantInvoiceRecord | null> {
-    const result = await executor.query<JsonRecordRow>(
+    const result = await this.databaseService!.query<JsonRecordRow>(
       `SELECT record FROM billing.phase1_tenant_invoices
         WHERE tenant_id = $1 AND period_start = $2 AND period_end = $3
         ORDER BY created_at, invoice_id
@@ -1229,29 +1228,26 @@ export class BillingSettlementRepository {
   }
 
   /**
-   * Saves a new invoice and returns it, or returns the one its period already
-   * has. Returns null, and saves nothing, when one of its orders has been
-   * invoiced for another period: the caller has to make it again without them.
-   * The lock makes requests on any API instance decide in turn.
+   * Saves a new invoice. Saves nothing and returns false when one of its orders
+   * is on any invoice of this tenant, for the same period or another one. The
+   * lock makes requests on any API instance decide in turn.
    */
   async createInvoiceIfAbsent(
     invoice: StoredTenantInvoiceRecord,
-  ): Promise<StoredTenantInvoiceRecord | null> {
+  ): Promise<boolean> {
     return this.databaseService!.withTransaction(async (client) => {
       await client.query(
         "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
         [`tenant-invoice:${invoice.tenantId}`],
       );
-      const existing = await this.findInvoiceForPeriod(invoice, client);
-      if (existing) return existing;
       const invoiced = await this.listInvoicedOrderIds(
         invoice.tenantId,
         invoice.lines.map((line) => line.orderId),
         client,
       );
-      if (invoiced.length > 0) return null;
+      if (invoiced.length > 0) return false;
       await this.persistChanges({ tenantInvoices: [invoice] }, client);
-      return invoice;
+      return true;
     });
   }
 
