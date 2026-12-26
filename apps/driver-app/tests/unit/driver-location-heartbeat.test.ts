@@ -1148,4 +1148,148 @@ describe("G1 concurrent applyHeartbeatTracking coalescing and safety boundaries"
     taskQueueGate.resolve(undefined);
     expect((await pendingTask).status).toBe("idle");
   });
+
+  it("R9 N2: reads without prompting when requestPermissions is false, and preserves default prompting", async () => {
+    const heartbeat = await import("../../lib/driver-location-heartbeat");
+
+    // 1. Missing foreground permission with requestPermissions: false -> blocked, 0 prompts
+    getForegroundPermissionsAsync.mockResolvedValueOnce({ granted: false });
+    const fgDenied = await heartbeat.syncDriverOnlineAvailableHeartbeat({
+      requestPermissions: false,
+    });
+    expect(fgDenied).toMatchObject({
+      status: "permission_denied",
+      reason: "LOCATION_PERMISSION_DENIED",
+    });
+    expect(requestForegroundPermissionsAsync).not.toHaveBeenCalled();
+    expect(requestBackgroundPermissionsAsync).not.toHaveBeenCalled();
+    expect(heartbeat.getActiveDriverHeartbeatWorkState()).toBeNull();
+    expect(startLocationUpdatesAsync).not.toHaveBeenCalled();
+
+    // 2. Foreground granted, background missing with requestPermissions: false -> blocked, 0 prompts
+    getForegroundPermissionsAsync.mockResolvedValueOnce({ granted: true });
+    getBackgroundPermissionsAsync.mockResolvedValueOnce({ granted: false });
+    const bgDenied = await heartbeat.syncDriverOnlineAvailableHeartbeat({
+      requestPermissions: false,
+    });
+    expect(bgDenied).toMatchObject({
+      status: "permission_denied",
+      reason: "BACKGROUND_LOCATION_REQUIRED",
+    });
+    expect(requestForegroundPermissionsAsync).not.toHaveBeenCalled();
+    expect(requestBackgroundPermissionsAsync).not.toHaveBeenCalled();
+    expect(heartbeat.getActiveDriverHeartbeatWorkState()).toBeNull();
+    expect(startLocationUpdatesAsync).not.toHaveBeenCalled();
+
+    // 3. Default call (omitted options) still prompts for background permission
+    getForegroundPermissionsAsync.mockResolvedValueOnce({ granted: true });
+    getBackgroundPermissionsAsync.mockResolvedValueOnce({ granted: false });
+    requestBackgroundPermissionsAsync.mockResolvedValueOnce({ granted: false });
+    const defaultDenied = await heartbeat.syncDriverOnlineAvailableHeartbeat();
+    expect(defaultDenied).toMatchObject({
+      status: "permission_denied",
+      reason: "BACKGROUND_LOCATION_REQUIRED",
+    });
+    expect(requestBackgroundPermissionsAsync).toHaveBeenCalledTimes(1);
+  });
+
+  it("R9 N2 boundary (3): in-flight silent check does not swallow concurrent prompting clock-in request", async () => {
+    const heartbeat = await import("../../lib/driver-location-heartbeat");
+    const queueGate = deferred<void>();
+    initializeDriverLocationOfflineQueue.mockImplementationOnce(
+      () => queueGate.promise,
+    );
+    getForegroundPermissionsAsync.mockResolvedValue({ granted: true });
+    let bgGranted = false;
+    getBackgroundPermissionsAsync.mockImplementation(async () => ({
+      granted: bgGranted,
+    }));
+    requestBackgroundPermissionsAsync.mockImplementation(async () => {
+      bgGranted = true;
+      return { granted: true };
+    });
+
+    const silentPromise = heartbeat.syncDriverOnlineAvailableHeartbeat({
+      requestPermissions: false,
+    });
+    await flushHeartbeatQueue();
+
+    const promptingPromise = heartbeat.syncDriverOnlineAvailableHeartbeat({
+      requestPermissions: true,
+    });
+    await flushHeartbeatQueue();
+
+    queueGate.resolve(undefined);
+    const [silentResult, promptingResult] = await Promise.all([
+      silentPromise,
+      promptingPromise,
+    ]);
+
+    expect(requestBackgroundPermissionsAsync).toHaveBeenCalledTimes(1);
+    expect(silentResult.status).toBe("active");
+    expect(promptingResult.status).toBe("active");
+    expect(heartbeat.getActiveDriverHeartbeatWorkState()).toBe("available");
+    expect(startLocationUpdatesAsync).toHaveBeenCalledTimes(1);
+  });
+
+  it("R9 N2 boundary (3): silent recheck after permission revocation does not prompt again", async () => {
+    const heartbeat = await import("../../lib/driver-location-heartbeat");
+    let osStarted = false;
+    hasStartedLocationUpdatesAsync.mockImplementation(async () => osStarted);
+    startLocationUpdatesAsync.mockImplementation(async () => {
+      osStarted = true;
+    });
+    stopLocationUpdatesAsync.mockImplementation(async () => {
+      osStarted = false;
+    });
+    let bgGranted = false;
+    getForegroundPermissionsAsync.mockResolvedValue({ granted: true });
+    getBackgroundPermissionsAsync.mockImplementation(async () => ({
+      granted: bgGranted,
+    }));
+    requestBackgroundPermissionsAsync.mockImplementation(async () => {
+      bgGranted = true;
+      return { granted: true };
+    });
+
+    const gpsGate = deferred<MockLocationObject | null>();
+    const gpsStarted = deferred<void>();
+    getLastKnownPositionAsync.mockImplementationOnce(() => {
+      gpsStarted.resolve(undefined);
+      return gpsGate.promise;
+    });
+
+    const promptingPromise = heartbeat.syncDriverOnlineAvailableHeartbeat({
+      requestPermissions: true,
+    });
+    await gpsStarted.promise;
+    expect(requestBackgroundPermissionsAsync).toHaveBeenCalledTimes(1);
+    expect(osStarted).toBe(true);
+
+    // OS revokes background permission while GPS seed is in flight; silent check coalesces.
+    bgGranted = false;
+    const silentRecheck = heartbeat.syncDriverOnlineAvailableHeartbeat({
+      requestPermissions: false,
+    });
+    await flushHeartbeatQueue();
+
+    gpsGate.resolve(null);
+    const [promptResult, recheckResult] = await Promise.all([
+      promptingPromise,
+      silentRecheck,
+    ]);
+
+    expect(requestBackgroundPermissionsAsync).toHaveBeenCalledTimes(1);
+    expect(promptResult).toMatchObject({
+      status: "permission_denied",
+      reason: "BACKGROUND_LOCATION_REQUIRED",
+    });
+    expect(recheckResult).toMatchObject({
+      status: "permission_denied",
+      reason: "BACKGROUND_LOCATION_REQUIRED",
+    });
+    expect(heartbeat.getActiveDriverHeartbeatWorkState()).toBeNull();
+    expect(stopLocationUpdatesAsync).toHaveBeenCalled();
+    expect(osStarted).toBe(false);
+  });
 });

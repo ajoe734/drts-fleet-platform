@@ -69,6 +69,8 @@ type HeartbeatTrackingContext = {
 
 type TrackingTarget = HeartbeatTrackingContext & {
   requireBackground: boolean;
+  /** False for automatic checks: they read the permission but never ask. */
+  mayRequestPermissions: boolean;
 };
 
 type PermissionSnapshot = {
@@ -81,6 +83,7 @@ type InFlightApply = {
   target: TrackingTarget;
   promise: Promise<HeartbeatSyncResult>;
   recheckPermissionsAfterSettle: boolean;
+  recheckMayRequestPermissions: boolean;
 };
 
 type SettledApply =
@@ -538,13 +541,15 @@ export function subscribeToDriverLocationUpdates(
 
 async function ensureLocationPermissions(
   requireBackground: boolean,
+  mayRequest: boolean,
 ): Promise<{ result: HeartbeatSyncResult; permissions: PermissionSnapshot }> {
   const foregroundPermission =
     await Location.getForegroundPermissionsAsync().catch(() => null);
 
   const foregroundGranted = foregroundPermission?.granted
     ? true
-    : (await Location.requestForegroundPermissionsAsync()).granted;
+    : mayRequest &&
+      (await Location.requestForegroundPermissionsAsync()).granted;
 
   if (!foregroundGranted) {
     return {
@@ -567,7 +572,8 @@ async function ensureLocationPermissions(
 
   const backgroundGranted = backgroundPermission?.granted
     ? true
-    : (await Location.requestBackgroundPermissionsAsync()).granted;
+    : mayRequest &&
+      (await Location.requestBackgroundPermissionsAsync()).granted;
 
   if (!backgroundGranted) {
     if (requireBackground) {
@@ -650,6 +656,8 @@ async function reapplyIfPermissionsChanged(
 ): Promise<HeartbeatSyncResult | null> {
   while (entry.recheckPermissionsAfterSettle && !isStaleApply()) {
     entry.recheckPermissionsAfterSettle = false;
+    const mayRequestOnRecheck = entry.recheckMayRequestPermissions;
+    entry.recheckMayRequestPermissions = false;
     const currentPermissions =
       await readCurrentPermissionsSnapshot(resolvedPermissions);
     if (isStaleApply()) {
@@ -664,7 +672,10 @@ async function reapplyIfPermissionsChanged(
       if (inFlightApply === entry) {
         inFlightApply = null;
       }
-      return applyHeartbeatTracking(target);
+      return applyHeartbeatTracking({
+        ...target,
+        mayRequestPermissions: mayRequestOnRecheck,
+      });
     }
   }
   return null;
@@ -782,9 +793,14 @@ async function applyHeartbeatTracking(
   if (
     inFlightApply &&
     inFlightApply.epoch === trackingMutationEpoch &&
-    isSameTrackingTarget(inFlightApply.target, target)
+    isSameTrackingTarget(inFlightApply.target, target) &&
+    (inFlightApply.target.mayRequestPermissions ||
+      !target.mayRequestPermissions)
   ) {
     inFlightApply.recheckPermissionsAfterSettle = true;
+    inFlightApply.recheckMayRequestPermissions =
+      inFlightApply.recheckMayRequestPermissions ||
+      target.mayRequestPermissions;
     return inFlightApply.promise;
   }
 
@@ -795,6 +811,7 @@ async function applyHeartbeatTracking(
     target,
     promise: null as unknown as Promise<HeartbeatSyncResult>,
     recheckPermissionsAfterSettle: false,
+    recheckMayRequestPermissions: false,
   };
   const promise = runApplyHeartbeatTracking(target, applyEpoch, entry).finally(
     () => {
@@ -864,7 +881,10 @@ async function runApplyHeartbeatTracking(
     }
 
     const { result: permissionResult, permissions: resolvedPermissions } =
-      await ensureLocationPermissions(target.requireBackground);
+      await ensureLocationPermissions(
+        target.requireBackground,
+        target.mayRequestPermissions,
+      );
     if (isStaleApply()) {
       return resolveSupersededApplyResult(target);
     }
@@ -1100,6 +1120,7 @@ export async function syncDriverLocationHeartbeat(
     vehicleId: task.vehicleId ?? null,
     taskStatus: nextTaskStatus,
     requireBackground: false,
+    mayRequestPermissions: true,
   });
 }
 
@@ -1110,12 +1131,15 @@ export async function syncDriverLocationHeartbeat(
  * Requires background permission (SA §6.3); returns a
  * `BACKGROUND_LOCATION_REQUIRED` block otherwise.
  */
-export async function syncDriverOnlineAvailableHeartbeat(): Promise<HeartbeatSyncResult> {
+export async function syncDriverOnlineAvailableHeartbeat(options?: {
+  requestPermissions?: boolean;
+}): Promise<HeartbeatSyncResult> {
   return applyHeartbeatTracking({
     taskId: null,
     vehicleId: null,
     taskStatus: null,
     requireBackground: true,
+    mayRequestPermissions: options?.requestPermissions ?? true,
   });
 }
 

@@ -59,7 +59,9 @@ export type DriverAvailabilityTrackingDeps = {
   getTrackedOrPendingTaskId?: () => string | null;
   getMutationEpoch?: () => number;
   stopHeartbeat?: () => Promise<void>;
-  syncOnlineAvailableHeartbeat?: () => Promise<HeartbeatSyncResult>;
+  syncOnlineAvailableHeartbeat?: (options?: {
+    requestPermissions?: boolean;
+  }) => Promise<HeartbeatSyncResult>;
   syncTaskHeartbeat?: (
     assignment: DriverTrackingTaskLike | null,
   ) => Promise<HeartbeatSyncResult | unknown>;
@@ -89,6 +91,14 @@ export type ReconcileDriverTrackingOptions = {
    * caller already knows no active task owns tracking.
    */
   allowTransitionFromTask?: boolean;
+  /**
+   * Controls whether `online_available` startup may display an OS permission
+   * prompt. Defaults to `true` only for `"clock_in"` and `"shift_refresh"`;
+   * automatic checks (`"startup"`, `"foreground"`, `"periodic"`, `"trip_end"`)
+   * default to `false` (read-only). Pass `false` explicitly for background
+   * retries so Android's dialog pause/resume cannot loop.
+   */
+  requestPermissions?: boolean;
   expectedMutationEpoch?: number | null;
   expectedAvailabilityEpoch?: number | null;
   evaluateTrackingRecovery?: (input: {
@@ -139,7 +149,9 @@ type HeartbeatModuleLike = {
   getTrackedOrPendingDriverHeartbeatTaskId?: () => string | null;
   getDriverHeartbeatMutationEpoch?: () => number;
   stopDriverLocationHeartbeat?: () => Promise<void>;
-  syncDriverOnlineAvailableHeartbeat?: () => Promise<HeartbeatSyncResult>;
+  syncDriverOnlineAvailableHeartbeat?: (options?: {
+    requestPermissions?: boolean;
+  }) => Promise<HeartbeatSyncResult>;
   syncDriverLocationHeartbeat?: (
     assignment: DriverTrackingTaskLike | null,
   ) => Promise<HeartbeatSyncResult | unknown>;
@@ -508,6 +520,12 @@ export async function reconcileDriverTracking(
     deps = {},
   } = options;
   let expectedMutationEpoch = options.expectedMutationEpoch ?? null;
+  // Only explicit shift actions/loads may show a permission screen; automatic
+  // checks and background retries only read permission status so Android's
+  // AppState pause/resume on dialog dismissal cannot loop.
+  const mayRequestPermissions =
+    options.requestPermissions ??
+    (trigger === "clock_in" || trigger === "shift_refresh");
 
   const isShiftAction = trigger === "clock_in" || trigger === "clock_out";
   if (isShiftAction) {
@@ -653,7 +671,7 @@ export async function reconcileDriverTracking(
         resolvedDeps,
         "syncOnlineAvailableHeartbeat",
         "syncDriverOnlineAvailableHeartbeat",
-      )();
+      )({ requestPermissions: mayRequestPermissions });
       startedAvailableBeforeTaskList = true;
       if (expectedMutationEpoch !== null) {
         expectedMutationEpoch =
@@ -722,7 +740,7 @@ export async function reconcileDriverTracking(
                 resolvedDeps,
                 "syncOnlineAvailableHeartbeat",
                 "syncDriverOnlineAvailableHeartbeat",
-              )()) ?? null;
+              )({ requestPermissions: mayRequestPermissions })) ?? null;
             return {
               outcome: "synced_available",
               targetWorkState:
@@ -1006,7 +1024,7 @@ export async function reconcileDriverTracking(
           resolvedDeps,
           "syncOnlineAvailableHeartbeat",
           "syncDriverOnlineAvailableHeartbeat",
-        )()) ?? null;
+        )({ requestPermissions: mayRequestPermissions })) ?? null;
       return {
         outcome: "synced_available",
         targetWorkState:

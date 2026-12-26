@@ -468,6 +468,7 @@ export default function ShiftScreen() {
       const client = getDriverClient();
       void reconcileDriverTracking({
         trigger: "shift_refresh",
+        requestPermissions: false,
         knownShift,
         listTasks: resolveShiftListTasks(client),
         expectedAvailabilityEpoch,

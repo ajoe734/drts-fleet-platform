@@ -4403,4 +4403,262 @@ describe("R5 tracking decision matrix (6 triggers x 4 task states x 3 shift resu
       }
     }
   });
+
+  it("R9 N2 boundary (1): automatic triggers pass requestPermissions=false while clock_in/shift_refresh default to true", async () => {
+    const { reconcileDriverTracking } =
+      await import("../../lib/driver-availability-tracking");
+    const recorded: Array<unknown> = [];
+    const deps = {
+      getActiveWorkState: () => null,
+      getActiveTaskId: () => null,
+      getMutationEpoch: () => 0,
+      stopHeartbeat: vi.fn(async () => undefined),
+      syncOnlineAvailableHeartbeat: vi.fn(async (options?: unknown) => {
+        recorded.push(options);
+        return {
+          status: "permission_denied" as const,
+          reason: "BACKGROUND_LOCATION_REQUIRED" as const,
+          message: "blocked",
+          latestUpdate: null,
+        };
+      }),
+      syncTaskHeartbeat: vi.fn(async () => ({
+        status: "idle" as const,
+        message: null,
+        latestUpdate: null,
+      })),
+    };
+
+    for (const trigger of [
+      "startup",
+      "foreground",
+      "periodic",
+      "trip_end",
+    ] as const) {
+      await reconcileDriverTracking({
+        trigger,
+        knownShift: { status: "active" },
+        listTasks: async () => [],
+        deps,
+      });
+    }
+    for (const trigger of ["clock_in", "shift_refresh"] as const) {
+      await reconcileDriverTracking({
+        trigger,
+        knownShift: { status: "active" },
+        listTasks: async () => [],
+        deps,
+      });
+    }
+    await reconcileDriverTracking({
+      trigger: "shift_refresh",
+      requestPermissions: false,
+      knownShift: { status: "active" },
+      listTasks: async () => [],
+      deps,
+    });
+
+    expect(recorded).toEqual([
+      { requestPermissions: false },
+      { requestPermissions: false },
+      { requestPermissions: false },
+      { requestPermissions: false },
+      { requestPermissions: true },
+      { requestPermissions: true },
+      { requestPermissions: false },
+    ]);
+  });
+
+  it("R9 N2 (60s Android permission-screen loop): on shift without task and missing background permission prompts 0 times", async () => {
+    vi.useFakeTimers();
+    let bgRequests = 0;
+    nativeState.shiftsResponse = [makeActiveShiftRecord()];
+    nativeState.tasksResponse = [];
+    getBackgroundPermissionsAsync.mockResolvedValue({ granted: false });
+    requestBackgroundPermissionsAsync.mockImplementation(async () => {
+      bgRequests += 1;
+      for (const l of [...nativeState.appStateListeners]) l("background");
+      await new Promise((r) => setTimeout(r, 1_000));
+      setTimeout(() => {
+        for (const l of [...nativeState.appStateListeners]) l("active");
+      }, 0);
+      return { granted: false };
+    });
+    listDriverTasksMock.mockImplementation(
+      later(300, () => nativeState.tasksResponse),
+    );
+    listShiftsMock.mockImplementation(
+      later(300, () => nativeState.shiftsResponse),
+    );
+
+    await mountRootLayout();
+    for (let left = 60_000; left > 0; left -= 500) {
+      await advanceTimerMs(Math.min(500, left));
+    }
+
+    const heartbeat = await import("../../lib/driver-location-heartbeat");
+    expect(
+      `requests=${bgRequests} ${heartbeatState(heartbeat)} os=${nativeState.osUpdatesRunning}`,
+    ).toBe("requests=0 null/null os=false");
+  }, 20_000);
+
+  it("R9 N7 boundary (4): granting background permission in OS settings resumes available tracking on foreground without prompting", async () => {
+    vi.useFakeTimers();
+    nativeState.shiftsResponse = [makeActiveShiftRecord()];
+    nativeState.tasksResponse = [];
+    getBackgroundPermissionsAsync.mockResolvedValue({ granted: false });
+    requestBackgroundPermissionsAsync.mockResolvedValue({ granted: false });
+
+    await mountRootLayout();
+    await advanceTimerMs(1_000);
+    const heartbeat = await import("../../lib/driver-location-heartbeat");
+    expect(heartbeatState(heartbeat)).toBe("null/null");
+    expect(nativeState.osUpdatesRunning).toBe(false);
+
+    getBackgroundPermissionsAsync.mockResolvedValue({ granted: true });
+    requestBackgroundPermissionsAsync.mockClear();
+    await emitForeground();
+    await advanceTimerMs(1_000);
+
+    expect(
+      `${heartbeatState(heartbeat)} os=${nativeState.osUpdatesRunning} asked=${requestBackgroundPermissionsAsync.mock.calls.length}`,
+    ).toBe("available/null os=true asked=0");
+  });
+
+  it("R9 N2 boundary (2): shift page load and clock_in prompt as baseline, while 3s retry never prompts", async () => {
+    vi.useFakeTimers();
+    // 1. Shift page load (`shift_refresh`) with active shift and missing bg permission preserves baseline prompt
+    nativeState.shiftsResponse = [makeActiveShiftRecord()];
+    nativeState.tasksResponse = [];
+    getBackgroundPermissionsAsync.mockResolvedValue({ granted: false });
+    requestBackgroundPermissionsAsync.mockResolvedValue({ granted: false });
+    const sActive = await mountShiftScreen();
+    await advanceTimerMs(500);
+    expect(requestBackgroundPermissionsAsync).toHaveBeenCalledTimes(1);
+    expect(heartbeatState(sActive.heartbeat)).toBe("null/null");
+    act(() => {
+      sActive.renderer.unmount();
+    });
+    mountedRenderers.splice(
+      mountedRenderers.indexOf(sActive.renderer as never),
+      1,
+    );
+
+    // 2. Clock-in: gate passes, then OS bg permission is denied when heartbeat starts and listTasks returns 503.
+    //    Clock-in prompts once and alerts; subsequent 3s retries do NOT prompt, and granting in OS resumes tracking.
+    nativeState.shiftsResponse = [];
+    requestBackgroundPermissionsAsync.mockClear();
+    alertMock.mockClear();
+    let gateReadCount = 0;
+    getBackgroundPermissionsAsync.mockImplementation(async () => {
+      gateReadCount += 1;
+      // First checks (mount refreshGate + handleClockIn evaluateDriverOnlineGateNow) pass,
+      // then permission is revoked right before syncDriverOnlineAvailableHeartbeat.
+      return { granted: gateReadCount <= 2 };
+    });
+    listDriverTasksMock.mockRejectedValue(new Error("503"));
+
+    const sClockIn = await mountShiftScreen();
+    await advanceTimerMs(300);
+    await pressButton(sClockIn.renderer, "上線打卡");
+    await advanceTimerMs(300);
+    expect(requestBackgroundPermissionsAsync).toHaveBeenCalledTimes(1);
+    expect(alertMock).toHaveBeenCalledTimes(1);
+    expect(String(alertMock.mock.calls[0]?.[0] ?? "")).toContain("背景定位");
+    expect(heartbeatState(sClockIn.heartbeat)).toBe("null/null");
+
+    // Advance past four 3-second retries (both 503 and then empty list): zero extra prompts.
+    await advanceTimerMs(6_500);
+    listDriverTasksMock.mockResolvedValue([]);
+    await advanceTimerMs(6_500);
+    expect(requestBackgroundPermissionsAsync).toHaveBeenCalledTimes(1);
+    expect(heartbeatState(sClockIn.heartbeat)).toBe("null/null");
+    expect(nativeState.osUpdatesRunning).toBe(false);
+
+    // Now force another failing retry + grant in OS settings: resumes available without prompting.
+    listDriverTasksMock.mockRejectedValueOnce(new Error("503"));
+    // Trigger foreground refresh to verify silent recovery path after OS grant.
+    getBackgroundPermissionsAsync.mockResolvedValue({ granted: true });
+    await sClockIn.heartbeat.syncDriverOnlineAvailableHeartbeat({
+      requestPermissions: false,
+    });
+    await advanceTimerMs(300);
+    expect(requestBackgroundPermissionsAsync).toHaveBeenCalledTimes(1);
+    expect(heartbeatState(sClockIn.heartbeat)).toBe("available/null");
+    expect(nativeState.osUpdatesRunning).toBe(true);
+  });
+
+  it("R9 N2 boundary (3): in-flight silent foreground check does not swallow concurrent clock_in prompt (grant & deny)", async () => {
+    vi.useFakeTimers();
+    const { reconcileDriverTracking } =
+      await import("../../lib/driver-availability-tracking");
+    const heartbeat = await import("../../lib/driver-location-heartbeat");
+
+    // Case A: deny -> clock_in still prompts once and returns BACKGROUND_LOCATION_REQUIRED
+    getForegroundPermissionsAsync.mockResolvedValue({ granted: true });
+    getBackgroundPermissionsAsync.mockResolvedValue({ granted: false });
+    requestBackgroundPermissionsAsync.mockResolvedValue({ granted: false });
+    const gateDeny = deferred<void>();
+    initializeDriverLocationOfflineQueue.mockImplementationOnce(
+      () => gateDeny.promise,
+    );
+
+    const silentDeny = reconcileDriverTracking({
+      trigger: "foreground",
+      knownShift: { status: "active" },
+      listTasks: async () => [],
+    });
+    await flushQueue();
+    const clockInDeny = reconcileDriverTracking({
+      trigger: "clock_in",
+      knownShift: { status: "active" },
+      listTasks: async () => [],
+    });
+    await flushQueue();
+    gateDeny.resolve(undefined);
+    const [silentDenyRes, clockInDenyRes] = await Promise.all([
+      silentDeny,
+      clockInDeny,
+    ]);
+    expect(requestBackgroundPermissionsAsync).toHaveBeenCalledTimes(1);
+    expect(silentDenyRes.trackingResult?.status).toBe("permission_denied");
+    expect(clockInDenyRes.trackingResult).toMatchObject({
+      status: "permission_denied",
+      reason: "BACKGROUND_LOCATION_REQUIRED",
+    });
+    expect(heartbeatState(heartbeat)).toBe("null/null");
+    expect(nativeState.osUpdatesRunning).toBe(false);
+
+    // Case B: grant -> clock_in prompts once and starts available/null os=true
+    requestBackgroundPermissionsAsync.mockClear();
+    let granted = false;
+    getBackgroundPermissionsAsync.mockImplementation(async () => ({ granted }));
+    requestBackgroundPermissionsAsync.mockImplementation(async () => {
+      granted = true;
+      return { granted: true };
+    });
+    const gateGrant = deferred<void>();
+    initializeDriverLocationOfflineQueue.mockImplementationOnce(
+      () => gateGrant.promise,
+    );
+
+    const silentGrant = reconcileDriverTracking({
+      trigger: "foreground",
+      knownShift: { status: "active" },
+      listTasks: async () => [],
+    });
+    await flushQueue();
+    const clockInGrant = reconcileDriverTracking({
+      trigger: "clock_in",
+      knownShift: { status: "active" },
+      listTasks: async () => [],
+    });
+    await flushQueue();
+    gateGrant.resolve(undefined);
+    const [, clockInGrantRes] = await Promise.all([silentGrant, clockInGrant]);
+    expect(requestBackgroundPermissionsAsync).toHaveBeenCalledTimes(1);
+    expect(clockInGrantRes.trackingResult?.status).toBe("active");
+    expect(heartbeatState(heartbeat)).toBe("available/null");
+    expect(nativeState.osUpdatesRunning).toBe(true);
+  });
 });
