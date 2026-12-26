@@ -8,6 +8,27 @@ import {
 /** Matches assertValidScheduledWindowIso and OwnedMobilityService.getReservationWindowMinutes(). */
 export const VOICE_RESERVATION_WINDOW_MINUTES = 30;
 
+/**
+ * Taxi reservations close for changes and cancellation this long before
+ * pickup (docs/02-architecture/dispatch-orchestration-model.md). Business
+ * dispatch has its own windows per product, see
+ * OwnedMobilityService.computeBookingWindows().
+ */
+export const TAXI_RESERVATION_CUTOFF_MINUTES = 30;
+
+/** Deadlines of a taxi reservation. A realtime order (no pickup time) has none. */
+export function resolveTaxiReservationDeadlines(
+  scheduledPickupAt: string | null | undefined,
+): Pick<OwnedOrderRecord, "modifiableUntil" | "cancelableUntil"> {
+  const pickupMs = scheduledPickupAt ? Date.parse(scheduledPickupAt) : NaN;
+  const deadline = Number.isFinite(pickupMs)
+    ? new Date(
+        pickupMs - TAXI_RESERVATION_CUTOFF_MINUTES * 60_000,
+      ).toISOString()
+    : null;
+  return { modifiableUntil: deadline, cancelableUntil: deadline };
+}
+
 export type VoiceReservationHoldFields = Pick<
   OwnedOrderRecord,
   "reservationHoldStatus" | "reservationHoldId" | "reservationHoldExpiresAt"
@@ -196,6 +217,7 @@ export function prepareVoiceOrder(input: {
   const order: OwnedOrderRecord = {
     ...newVoiceOrderDefaults(),
     ...reservationHold,
+    ...resolveTaxiReservationDeadlines(reservationWindowStart),
     orderId: `voice-${input.commandId}`,
     orderNo: `VOICE-${input.commandId}`,
     orderSource: "phone",
