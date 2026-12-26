@@ -38,12 +38,13 @@ if [[ ${1-} != --inside ]]; then
     --volume "$(realpath -- "$(command -v node)"):/usr/local/bin/node:ro" \
     --volume "$zod:/node_modules/zod:ro" \
     --volume "$evidence:/evidence" \
-    "$image" timeout -k 5s 270s bash -euo pipefail -c '
+    "$image" timeout -k 5s 540s bash -euo pipefail -c '
       git init -q /work/src
       cd /work/src
       git sparse-checkout set tests/e2e/voice-audio tests/fixtures infra/gcp/voice-pbx/lib \
         operations/verification/voice-pbx-release-build \
         tools/voice-d2-live-provider apps/api/src/common \
+        apps/api/src/modules/callcenter apps/api/src/modules/voice-booking \
         apps/voice-media-worker/src packages/contracts/src
       git fetch -q --depth 1 file:///git "$VOICE_SPIKE_CANDIDATE_SHA"
       git -c advice.detachedHead=false checkout -q FETCH_HEAD
@@ -90,7 +91,7 @@ media_encryption=no
 media_address=127.0.0.1
 bind_rtp_to_media_address=yes
 SEAT
-asterisk 260s -f </dev/null >"$evidence/pbx-console.log" 2>&1 &
+asterisk 530s -f </dev/null >"$evidence/pbx-console.log" 2>&1 &
 pbx_pid=$!
 deadline=$((SECONDS + 20))
 until asterisk 5s -rx "core waitfullybooted" >"$evidence/pbx-boot.txt" 2>&1; do
@@ -104,7 +105,7 @@ asterisk 5s -rx "core show version" >"$evidence/pbx-version.txt"
 grep -q '^Asterisk 22\.12\.0 ' "$evidence/pbx-version.txt"
 
 status=0
-timeout -k 5s 210s node "$scenario/isolated-call.mjs" "$evidence" || status=$?
+timeout -k 5s 480s node "$scenario/isolated-call.mjs" "$evidence" || status=$?
 if (( status != 0 && status != 3 )); then
   exit "$status"
 fi

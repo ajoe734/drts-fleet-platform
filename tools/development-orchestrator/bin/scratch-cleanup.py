@@ -16,6 +16,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from common import atomic_write_text, config_path, load_config, utc_now  # noqa: E402
+from control_plane.infra.docker_build_cache import docker_build_cache_settings, sweep_docker_build_cache  # noqa: E402
 from control_plane.infra.docker_volumes import docker_volume_settings, sweep_docker_volumes  # noqa: E402
 from control_plane.infra.scratch_cleanup import (  # noqa: E402
     ARCHIVE_DIR_NAME,
@@ -54,6 +55,7 @@ def main() -> int:
     log_writer: SweepLogWriter | None = None
     sweep: Sweep | None = None
     volumes: dict | None = None
+    build_cache: dict | None = None
     try:
         if args.report_dir:
             args.report_dir.mkdir(parents=True, exist_ok=True)
@@ -86,13 +88,19 @@ def main() -> int:
                 on_entry=log_writer.write if log_writer is not None else None,
                 archive_root=args.report_dir / ARCHIVE_DIR_NAME if args.report_dir else None,
             )
+            on_docker_entry = log_writer.write if log_writer is not None else lambda entry: print(json.dumps(entry))
             volumes = sweep_docker_volumes(
                 docker_volume_settings(args.settings.get("docker_volumes")),
                 open_cards=open_cards,
                 apply=args.apply,
-                on_entry=log_writer.write if log_writer is not None else lambda entry: print(json.dumps(entry)),
+                on_entry=on_docker_entry,
             )
-            report = {**sweep.run(), "docker_volumes": volumes}
+            build_cache = sweep_docker_build_cache(
+                docker_build_cache_settings(args.settings.get("docker_build_cache")),
+                apply=args.apply,
+                on_entry=on_docker_entry,
+            )
+            report = {**sweep.run(), "docker_volumes": volumes, "docker_build_cache": build_cache}
         except Exception as exc:
             errors = [*(sweep.errors[:9] if sweep is not None else []), f"{type(exc).__name__}: {exc}"[:240]]
             report = {
@@ -106,6 +114,7 @@ def main() -> int:
                 "error_count": (len(sweep.errors) if sweep is not None else 0) + 1,
                 "errors": errors,
                 "docker_volumes": volumes,
+                "docker_build_cache": build_cache,
             }
             if args.report_dir:
                 if log_writer is not None:
