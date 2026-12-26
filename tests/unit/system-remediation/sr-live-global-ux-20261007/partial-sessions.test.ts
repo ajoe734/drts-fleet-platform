@@ -4,9 +4,13 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  CONTROLLED_VIEWER,
   gate,
   resolveCasePreflight,
+  validateControlledViewerClosed,
   validateSessions,
+  validateStoredSessions,
+  type ControlledViewerSession,
 } from "../../../e2e/system-remediation/sr-live-global-ux-20261007/guards";
 import { hash } from "../../../e2e/system-remediation/sr-live-global-ux-20261007/inventory";
 import {
@@ -26,6 +30,8 @@ import {
 import {
   buildCaseSummary,
   buildReadiness,
+  selectCases,
+  unrunControlledCases,
 } from "../../../e2e/system-remediation/sr-live-global-ux-20261007/runner";
 
 vi.mock("node:child_process", async (importOriginal) => {
@@ -739,6 +745,348 @@ describe("resolveCasePreflight and global-ux.spec.ts preflight behavior", () => 
       expect(gcloudSpy.mock.calls.filter(([cmd]) => cmd === "gcloud")).toEqual(
         [],
       );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("cases that run with the tenant_viewer login of the run", () => {
+  const binding = {
+    harnessSha: "c".repeat(40),
+    runId: "123/1",
+    planHash: "d".repeat(64),
+  };
+  const inventory = multiAppInventory();
+  const [tenantScreen, , agencyScreen] = inventory.screens;
+  const recipeFor = (
+    screen: Inventory["screens"][number],
+    role: string,
+    state: "default" | "error" = "default",
+  ) => ({ [recipeKey({ screen, role, state })]: sampleRecipe(screen.source) });
+  const translations = new Map(
+    inventory.surfaces.map((s) => [
+      s.app,
+      {
+        app: s.app,
+        kind: "dictionary" as const,
+        source: `apps/${s.app}/lib/translations.ts`,
+        locales: ["zh-TW", "en-US"] as const,
+        keys: ["a.b"],
+      },
+    ]),
+  );
+  const admin = makeSession(
+    "tenant-console-web",
+    "tenant_admin",
+    new URL(tenantTarget).hostname,
+  );
+  const plan = {
+    recipes: {
+      ...recipeFor(tenantScreen!, "tenant_viewer"),
+      ...recipeFor(tenantScreen!, "tenant_admin"),
+      ...recipeFor(agencyScreen!, "agency_viewer"),
+    },
+  };
+  const applicability: Applicability[] = [
+    {
+      key: `${tenantScreen!.id}|tenant_viewer|dialog`,
+      runtimeSha: sha,
+      sourceBlob: tenantScreen!.sourceBlob,
+      decisionRef: `${tenantScreen!.source}: no dialog`,
+      reason: "No dialog on page",
+    },
+  ];
+
+  it("puts every case into exactly one place and names each missing input", () => {
+    const { controlled, stored, recorded } = selectCases(inventory, binding, {
+      applicability,
+      translations,
+      plan,
+      sessions: [admin],
+    });
+    const all = cases(inventory).map((c) => c.id);
+    const placed = [...controlled, ...stored, ...recorded.map((r) => r.id)];
+    expect(placed.sort()).toEqual([...all].sort());
+    expect(controlled).toHaveLength(6);
+    expect(
+      controlled.every((id) =>
+        id.startsWith("tenant-console-web:/users|tenant_viewer|default|"),
+      ),
+    ).toBe(true);
+    expect(stored).toHaveLength(6);
+    expect(stored.every((id) => id.includes("|tenant_admin|default|"))).toBe(
+      true,
+    );
+    expect(buildCaseSummary(inventory, recorded)).toMatchObject({
+      statuses: { passed: 0, failed: 0, blocked: 222, not_applicable: 6 },
+      // agency_viewer has a recipe but neither a stored nor a lent session.
+      blockedByReason: { "recipe-missing": 216, "session-missing": 6 },
+    });
+    expect(recorded.every((row) => row.checks.length === 0)).toBe(true);
+  });
+
+  it("does not lend the login to the same role of another console", () => {
+    const enterprise = structuredClone(inventory);
+    enterprise.surfaces[0]!.app = "enterprise-dispatch-web";
+    enterprise.screens[0]!.app = "enterprise-dispatch-web";
+    const { controlled, recorded } = selectCases(enterprise, binding, {
+      applicability: [],
+      translations: new Map([
+        ["enterprise-dispatch-web", translations.get("tenant-console-web")!],
+      ]),
+      plan: { recipes: recipeFor(tenantScreen!, "tenant_viewer") },
+      sessions: [],
+    });
+    expect(controlled).toEqual([]);
+    expect(
+      buildCaseSummary(enterprise, recorded).blockedByReason["session-missing"],
+    ).toBe(6);
+  });
+
+  it("needs no stored session for this role, refuses one, and keeps the rules for the others", () => {
+    const deployment = makeDeployment(sha, [
+      {
+        app: "tenant-console-web",
+        service: "drts-dev-tenant-console-web",
+        origin: tenantTarget,
+      },
+    ]);
+    const check = (sessions: Session[], hasControlledCases: boolean) => () =>
+      validateStoredSessions(
+        sessions,
+        deployment,
+        inventory,
+        hasControlledCases,
+      );
+    expect(check([], true)).not.toThrow();
+    expect(check([], false)).toThrow("at least one authorized session");
+    expect(check([admin], true)).not.toThrow();
+    expect(check([admin], false)).not.toThrow();
+    const viewer = makeSession(
+      "tenant-console-web",
+      "tenant_viewer",
+      new URL(tenantTarget).hostname,
+    );
+    expect(check([admin, viewer], true)).toThrow("remove its stored session");
+    expect(check([viewer], false)).toThrow("remove its stored session");
+    const expired = structuredClone(admin);
+    expired.storageState.cookies[0]!.expires = 1;
+    expect(check([expired], true)).toThrow("expired baseline session");
+  });
+
+  it("fills in only cases of the lent login, as blocked", () => {
+    const { controlled, stored, recorded } = selectCases(inventory, binding, {
+      applicability,
+      translations,
+      plan,
+      sessions: [admin],
+    });
+    const ran = { ...recorded[0]!, id: controlled[0]!, status: "passed" };
+    const rows = [...recorded, ran as CaseEvidence];
+    const fill = (receipt: unknown) =>
+      unrunControlledCases(inventory, binding, controlled, rows, receipt);
+
+    const ended = fill({ completedSteps: ["sign_in", "read_back"] });
+    expect(ended.map((row) => row.id).sort()).toEqual(
+      controlled.slice(1).sort(),
+    );
+    expect(ended.every((row) => row.status === "blocked")).toBe(true);
+    expect(new Set(ended.map((row) => row.reason))).toEqual(
+      new Set(["controlled-session-ended-before-case"]),
+    );
+    for (const receipt of [null, { completedSteps: ["deployment"] }])
+      expect(new Set(fill(receipt).map((row) => row.reason))).toEqual(
+        new Set(["session-missing"]),
+      );
+
+    // A case of another role without a row is still a gap for the gate.
+    const complete = [...rows, ...ended];
+    expect(complete).toHaveLength(cases(inventory).length - stored.length);
+    expect(() =>
+      gate(inventory, complete, [], binding, () => artifact, applicability),
+    ).toThrow("case denominator mismatch");
+  });
+
+  it("accepts only confirmed receipts of this release, tenant and role", () => {
+    const receipt = {
+      schema: CONTROLLED_VIEWER.receiptSchema,
+      command: "run",
+      evidenceClass: "shared_dev_run",
+      expectedSha: sha,
+      tenantId: CONTROLLED_VIEWER.tenantId,
+      role: "tenant_viewer",
+      cleanup: { session: "revoked", member: "suspended", confirmed: true },
+    };
+    const cleanup = {
+      ...receipt,
+      command: "cleanup",
+      cleanup: { session: "not_checked", member: "suspended", confirmed: true },
+    };
+    const check = (run: unknown, after: unknown) => () =>
+      validateControlledViewerClosed(run, after, sha);
+    expect(check(receipt, cleanup)).not.toThrow();
+    for (const [run, after] of [
+      [null, cleanup],
+      [receipt, null],
+      [cleanup, receipt],
+      [{ ...receipt, evidenceClass: "offline_test" }, cleanup],
+      [{ ...receipt, expectedSha: "b".repeat(40) }, cleanup],
+      [{ ...receipt, tenantId: "tenant-other" }, cleanup],
+      [{ ...receipt, role: "tenant_admin" }, cleanup],
+      [
+        { ...receipt, cleanup: { ...receipt.cleanup, confirmed: false } },
+        cleanup,
+      ],
+      [
+        { ...receipt, cleanup: { ...receipt.cleanup, session: "not_opened" } },
+        cleanup,
+      ],
+      [
+        receipt,
+        { ...cleanup, cleanup: { ...cleanup.cleanup, confirmed: false } },
+      ],
+    ])
+      expect(check(run, after)).toThrow("controlled login");
+  });
+
+  it("registers only its own set in the spec and stops a case whose identity changed", async () => {
+    const head = realExecFileSync("git", ["rev-parse", "HEAD"], {
+      encoding: "utf8",
+    }).trim();
+    const root = mkdtempSync(path.join(os.tmpdir(), "gux-lent-spec-"));
+    try {
+      const small: Inventory = {
+        runtimeSha: head,
+        surfaces: [inventory.surfaces[0]!],
+        screens: [{ ...tenantScreen!, sourceCommit: head }],
+        excluded: {},
+      };
+      const planContent = JSON.stringify({
+        runtimeSha: head,
+        recipes: recipeFor(tenantScreen!, "tenant_viewer"),
+      });
+      const lent = `${tenantScreen!.id}|tenant_viewer|default|zh-TW|1440`;
+      const session: ControlledViewerSession = {
+        ...makeSession(
+          "tenant-console-web",
+          "tenant_viewer",
+          new URL(CONTROLLED_VIEWER.origin).hostname,
+        ),
+        identity: {
+          path: "/api/auth/session",
+          subjectPath: "data.identity.actor_id",
+          rolePath: "data.identity.roles",
+          expectedSubject: "viewer-1",
+          expectedTenantId: CONTROLLED_VIEWER.tenantId,
+        },
+      };
+      Object.assign(session.storageState.cookies[0]!, {
+        name: CONTROLLED_VIEWER.cookie,
+        expires: Math.floor(Date.now() / 1000) + 3600,
+      });
+      const exp = Math.floor(Date.now() / 1000) + 3600;
+      for (const [name, value] of Object.entries({
+        "inventory.json": small,
+        "deployment-before.json": makeDeployment(head, [
+          {
+            app: "tenant-console-web",
+            service: "drts-dev-tenant-console-web",
+            origin: CONTROLLED_VIEWER.origin,
+          },
+        ]),
+        "binding.json": {
+          harnessSha: head,
+          runId: "1/1",
+          planHash: hash(planContent),
+        },
+        "case-selection.json": { controlled: [lent], stored: [] },
+        "tokens.json": {
+          [CONTROLLED_VIEWER.origin]: `h.${Buffer.from(JSON.stringify({ exp })).toString("base64url")}.s`,
+        },
+      }))
+        writeFileSync(path.join(root, name), JSON.stringify(value));
+      writeFileSync(path.join(root, "plan.json"), planContent);
+      vi.stubEnv("GLOBAL_UX_OUTPUT", root);
+      vi.stubEnv("GLOBAL_UX_PLAN", path.join(root, "plan.json"));
+      vi.stubEnv("GLOBAL_UX_TOKENS", path.join(root, "tokens.json"));
+      vi.stubEnv("GLOBAL_UX_CASE_SET", "controlled");
+      const load = async (value: ControlledViewerSession) => {
+        vi.stubEnv("GLOBAL_UX_CONTROLLED_SESSION", JSON.stringify(value));
+        vi.resetModules();
+        registeredTests.clear();
+        await import("../../../e2e/system-remediation/sr-live-global-ux-20261007/global-ux.spec");
+      };
+
+      const otherOrigin = structuredClone(session);
+      otherOrigin.storageState.cookies[0]!.domain = "other.a.run.app";
+      await expect(load(otherOrigin)).rejects.toThrow("escaped origin");
+      const otherTenant = structuredClone(session);
+      otherTenant.identity.expectedTenantId = "tenant-other";
+      await expect(load(otherTenant)).rejects.toThrow("dedicated test tenant");
+      expect(registeredTests.size).toBe(0);
+
+      await load(session);
+      expect([...registeredTests.keys()]).toEqual([lent]);
+
+      const readback = (changes: object, answer: object = {}) => ({
+        status: () => 200,
+        headers: () => ({ "x-drts-candidate-sha": head }),
+        json: async () => ({
+          data: {
+            active: true,
+            identity: {
+              actor_id: "viewer-1",
+              realm: "tenant",
+              tenant_id: CONTROLLED_VIEWER.tenantId,
+              roles: ["tenant_viewer"],
+              ...changes,
+            },
+          },
+        }),
+        ...answer,
+      });
+      const row = () =>
+        JSON.parse(
+          readFileSync(path.join(root, "cases", `${hash(lent)}.json`), "utf8"),
+        ) as CaseEvidence;
+      const runCase = async (answer: object) => {
+        const get = vi.fn(async () => answer);
+        // The first call after an accepted identity; it ends this offline test.
+        const addCookies = vi.fn(async () => {
+          throw new Error("identity accepted");
+        });
+        const newContext = vi.fn(async (_options: object) => ({
+          request: { get },
+          addCookies,
+          close: async () => {},
+        }));
+        await expect(
+          registeredTests.get(lent)!({ browser: { newContext } }),
+        ).rejects.toThrow("sanitized evidence");
+        expect(newContext.mock.calls[0]![0]).toMatchObject({
+          storageState: session.storageState,
+        });
+        return { row: row(), accepted: addCookies.mock.calls.length === 1 };
+      };
+
+      expect((await runCase(readback({}))).accepted).toBe(true);
+
+      for (const answer of [
+        readback({ tenant_id: "tenant-other" }),
+        readback({ roles: ["tenant_viewer", "tenant_admin"] }),
+        readback({ actor_id: "viewer-2" }),
+        readback({}, { status: () => 401 }),
+        readback({}, { headers: () => ({ "x-drts-candidate-sha": sha }) }),
+      ]) {
+        const { row, accepted } = await runCase(answer);
+        expect(accepted).toBe(false);
+        expect(row).toMatchObject({
+          status: "failed",
+          reason: "identity-readback",
+          sessionKind: "authorized-isolation",
+        });
+      }
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
