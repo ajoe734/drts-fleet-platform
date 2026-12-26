@@ -27,7 +27,7 @@ for profile in register ip-auth; do
     tar -xzf /drts-pbx.tar.gz -C "$stage"
     VOICE_SPIKE_ARI_PASSWORD="$(openssl rand -hex 28)" node tests/e2e/voice-audio/sip-ua-preflight/apply-config.mjs "$stage" >/dev/null
     mkdir -m 700 "$stage/spool/recording"
-    node /pilot/pilot-node-probe.cjs render "$profile" "$stage" "$mode"
+    node /pilot/pilot-node-probe.mjs render "$profile" "$stage" "$mode"
     ast 80s -f </dev/null >/tmp/pilot-boot.log 2>&1 &
     pid=$!
     deadline=$((SECONDS+25))
@@ -49,7 +49,7 @@ for profile in register ip-auth; do
       ast 5s -rx 'pjsip show transports' >/tmp/pilot-transports
       ast 5s -rx 'dialplan show from-carrier-trunk' >/tmp/pilot-dialplan
       ast 5s -rx 'pjsip show registrations' >/tmp/pilot-registrations
-      node /pilot/pilot-node-probe.cjs check "$profile"
+      node /pilot/pilot-node-probe.mjs check "$profile"
       # Only fixed, nonsecret config/module names; never persist the raw startup log.
       grep -oE "(cdr|cel|features|acl|udptl|pjproject|websocket_client|chan_websocket|ccss)\.conf" /tmp/pilot-boot.log | sort -u >"/results/$profile-missing-optional-configs.txt" || :
       if tar -tzf /drts-pbx.tar.gz | grep -q '/res_ari_endpoints\.so$'; then

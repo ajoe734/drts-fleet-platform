@@ -1,9 +1,10 @@
 // Runs inside a network-none container. No credential or private key is written to /results.
-const { createRequire } = require("node:module");
+import { createRequire } from "node:module";
+import { readFileSync, writeFileSync } from "node:fs";
+import { randomBytes, createHash } from "node:crypto";
+
 const requireRepo = createRequire("/repo/package.json");
 requireRepo("tsx/cjs");
-const { readFileSync, writeFileSync } = require("node:fs");
-const { randomBytes, createHash } = require("node:crypto");
 const { renderVoicePbxPilot } = requireRepo(
   "./infra/gcp/voice-pbx/lib/index.ts",
 );
