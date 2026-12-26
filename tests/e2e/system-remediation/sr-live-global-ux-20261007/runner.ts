@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import {
+  appendFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -25,16 +26,31 @@ import {
   type Session,
   type Applicability,
 } from "./model";
-import { fullSha, hash, inventoryAt, sourceAt } from "./inventory";
 import {
+  fullSha,
+  hash,
+  inventoryAt,
+  sourceAt,
+  translationSourceAt,
+} from "./inventory";
+import {
+  CONTROLLED_VIEWER,
   assertNonSecretBytes,
+  classifyCase,
   gate,
+  getIdentityField,
+  isControlledViewer,
+  missingSessionRoles,
+  newCaseRow,
   origin,
   safeRelativePath,
+  stoppedStatus,
+  validateControlledOrigin,
+  validateControlledViewerClosed,
   validateDeployment,
   validateInputManual,
   validatePlan,
-  validateSessions,
+  validateStoredSessions,
   validateApplicability,
   isolatedHeaders,
   type MissingSessionRole,
@@ -735,6 +751,85 @@ export function buildReadiness(
   };
 }
 
+export type CaseSelection = {
+  /** Run with the login that second-tenant-session.ts lends to one command. */
+  controlled: string[];
+  /** Run with the sessions of GLOBAL_UX_SESSIONS_JSON. */
+  stored: string[];
+};
+export const selectionFile = `${output}/case-selection.json`;
+export const translationSources = (inventory: Inventory) =>
+  new Map(
+    inventory.surfaces.map(
+      (s) => [s.app, translationSourceAt(inventory.runtimeSha, s.app)] as const,
+    ),
+  );
+
+/**
+ * Splits every case of the inventory into the two browser runs and the rows
+ * that are final without a browser. A blocked case is recorded here because
+ * Playwright starts a new worker after each failed test, about 0.75 seconds
+ * each: 27,000 of them do not fit into the job's six hours.
+ */
+export function selectCases(
+  inventory: Inventory,
+  binding: { harnessSha: string; runId: string; planHash: string },
+  input: Omit<Parameters<typeof classifyCase>[1], "translations"> & {
+    translations?: Parameters<typeof classifyCase>[1]["translations"];
+  },
+): CaseSelection & { recorded: CaseEvidence[] } {
+  const translations = input.translations ?? translationSources(inventory);
+  const result: ReturnType<typeof selectCases> = {
+    controlled: [],
+    stored: [],
+    recorded: [],
+  };
+  for (const c of cases(inventory)) {
+    const start = classifyCase(c, { ...input, translations });
+    if (start.kind === "ready") result.stored.push(c.id);
+    else if (
+      start.kind === "stopped" &&
+      start.reason === "session-missing" &&
+      isControlledViewer({ app: c.screen.app, role: c.role })
+    )
+      result.controlled.push(c.id);
+    else
+      result.recorded.push({
+        ...newCaseRow(c, inventory, binding),
+        status:
+          start.kind === "not_applicable"
+            ? "not_applicable"
+            : stoppedStatus(start.reason),
+        reason: start.reason,
+      });
+  }
+  return result;
+}
+
+/**
+ * The lent login can fail, or end before the last case. Those cases stay in the
+ * denominator as blocked. Only they are filled in: a case missing for any other
+ * reason must still be found by the gate.
+ */
+export function unrunControlledCases(
+  inventory: Inventory,
+  binding: { harnessSha: string; runId: string; planHash: string },
+  controlled: readonly string[],
+  rows: readonly CaseEvidence[],
+  receipt: unknown,
+): CaseEvidence[] {
+  const steps = getIdentityField(receipt, "completedSteps");
+  const lent = Array.isArray(steps) && steps.includes("read_back");
+  const done = new Set(rows.map((row) => row.id));
+  const open = new Set(controlled.filter((id) => !done.has(id)));
+  return cases(inventory)
+    .filter((c) => open.has(c.id))
+    .map((c) => ({
+      ...newCaseRow(c, inventory, binding),
+      reason: lent ? "controlled-session-ended-before-case" : "session-missing",
+    }));
+}
+
 export function buildCaseSummary(
   inventory: Inventory,
   rows: readonly CaseEvidence[],
@@ -795,8 +890,20 @@ async function prepare() {
   validatePlan(plan, inventory);
   const deployment = collectDeployment(inventory);
   writeJson(`${output}/deployment-before.json`, deployment);
+  const binding = {
+    harnessSha,
+    runId: required("GITHUB_RUN_ID") + "/" + required("GITHUB_RUN_ATTEMPT"),
+    planHash,
+  };
   const sessions = readJson<Session[]>(required("GLOBAL_UX_SESSIONS"));
-  const missingSessions = validateSessions(sessions, deployment, inventory);
+  const { recorded, ...selection } = selectCases(inventory, binding, {
+    applicability,
+    plan,
+    sessions,
+  });
+  const hasControlledCases = selection.controlled.length > 0;
+  validateStoredSessions(sessions, deployment, inventory, hasControlledCases);
+  if (hasControlledCases) validateControlledOrigin(deployment);
   // Invoker credentials are origin-bound transport credentials, never application identities.
   const tokens: Record<string, string> = {};
   for (const service of deployment.services) {
@@ -833,20 +940,72 @@ async function prepare() {
     runtimeSha,
     origin: api,
   });
-  writeJson(`${output}/binding.json`, {
-    harnessSha,
-    runId: required("GITHUB_RUN_ID") + "/" + required("GITHUB_RUN_ATTEMPT"),
-    planHash,
+  writeJson(`${output}/binding.json`, binding);
+  writeJson(`${output}/readiness.json`, {
+    ...buildReadiness(
+      inventory,
+      plan,
+      applicability,
+      missingSessionRoles(inventory, [
+        ...sessions,
+        ...(hasControlledCases ? [CONTROLLED_VIEWER] : []),
+      ]),
+    ),
+    controlledSessionCases: selection.controlled.length,
+    storedSessionCases: selection.stored.length,
   });
-  writeJson(
-    `${output}/readiness.json`,
-    buildReadiness(inventory, plan, applicability, missingSessions),
-  );
+  writeJson(selectionFile, selection);
+  for (const row of recorded) writeRow(row);
+  if (process.env.GITHUB_OUTPUT)
+    appendFileSync(
+      process.env.GITHUB_OUTPUT,
+      `controlled_cases=${selection.controlled.length}\nstored_cases=${selection.stored.length}\n`,
+    );
 }
+
+const writeRow = (row: CaseEvidence) =>
+  writeJson(`${output}/cases/${hash(row.id)}.json`, row);
+const readRows = () =>
+  existsSync(`${output}/cases`)
+    ? readdirSync(`${output}/cases`)
+        .filter((f) => f.endsWith(".json"))
+        .map((f) => readJson<CaseEvidence>(`${output}/cases/${f}`))
+    : [];
+const readReceipt = (name: string): unknown => {
+  const file = path.join(
+    process.env.GLOBAL_UX_LOGIN_RECEIPTS ??
+      ".artifacts/shared-dev-second-tenant",
+    name,
+  );
+  return existsSync(file) ? readJson(file) : null;
+};
 
 function finish() {
   const inventory = readJson<Inventory>(`${output}/inventory.json`);
   const before = readJson<Deployment>(`${output}/deployment-before.json`);
+  const binding = readJson<{
+    harnessSha: string;
+    runId: string;
+    planHash: string;
+  }>(`${output}/binding.json`);
+  const { controlled } = readJson<CaseSelection>(selectionFile);
+  const receipt = readReceipt("receipt.json");
+  const cleanup = readReceipt("cleanup.json");
+  const rows = readRows();
+  // First, so that the evidence is complete whatever fails below.
+  for (const row of unrunControlledCases(
+    inventory,
+    binding,
+    controlled,
+    rows,
+    receipt,
+  )) {
+    writeRow(row);
+    rows.push(row);
+  }
+  writeJson(`${output}/case-summary.json`, buildCaseSummary(inventory, rows));
+  if (controlled.length > 0)
+    validateControlledViewerClosed(receipt, cleanup, inventory.runtimeSha);
   const after = collectDeployment(inventory);
   writeJson(`${output}/deployment-after.json`, after);
   assert.deepEqual(
@@ -854,17 +1013,6 @@ function finish() {
     before.services,
     "runtime changed during suite",
   );
-  const binding = readJson<{
-    harnessSha: string;
-    runId: string;
-    planHash: string;
-  }>(`${output}/binding.json`);
-  const rows = readdirSync(`${output}/cases`)
-    .filter((f) => f.endsWith(".json"))
-    .map((f) =>
-      readJson<Parameters<typeof gate>[1][number]>(`${output}/cases/${f}`),
-    );
-  writeJson(`${output}/case-summary.json`, buildCaseSummary(inventory, rows));
   const planFile = required("GLOBAL_UX_PLAN");
   assert.equal(
     hash(readFileSync(planFile)),
@@ -904,6 +1052,13 @@ function finish() {
     },
     applicability,
   );
+  // Also a release change that only the login command noticed.
+  for (const value of controlled.length > 0 ? [receipt, cleanup] : [])
+    assert.equal(
+      getIdentityField(value, "outcome"),
+      "passed",
+      "controlled login command reported a failure",
+    );
   writeJson(`${output}/acceptance.json`, evidence);
 }
 

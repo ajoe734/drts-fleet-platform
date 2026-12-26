@@ -31,7 +31,37 @@ export type MissingSessionSummary = {
 export type CasePreflightDecision =
   | { kind: "ready"; recipe: Recipe; session: Session }
   | { kind: "blocked"; reason: "recipe-missing" | "session-missing" };
-import { fullSha, hash } from "./inventory";
+import {
+  fullSha,
+  hash,
+  translationKeysForCase,
+  type TranslationSource,
+} from "./inventory";
+
+/**
+ * The one app-role whose login is never provided by hand. For each run,
+ * shared-dev-second-tenant/second-tenant-session.ts invites a tenant_viewer
+ * into its dedicated test tenant, lends the login to one command and closes it.
+ * Playwright cannot load that file, so its values are repeated here; a unit
+ * test compares them with the original.
+ */
+export const CONTROLLED_VIEWER = {
+  app: "tenant-console-web",
+  role: "tenant_viewer",
+  tenantId: "tenant-sr-live-doc-second-tenant",
+  origin: "https://drts-dev-tenant-console-web-r6ykdme3wa-uc.a.run.app",
+  cookie: "drts_tenant_session",
+  lentVariable: "SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT",
+  receiptSchema: "shared-dev-second-tenant-session/v1",
+} as const;
+
+/** A stored session has no tenant to compare with; this one must have it. */
+export type ControlledViewerSession = Session & {
+  identity: Session["identity"] & { expectedTenantId: string };
+};
+
+export const isControlledViewer = (value: { app: string; role: string }) =>
+  value.app === CONTROLLED_VIEWER.app && value.role === CONTROLLED_VIEWER.role;
 
 const BANK_TENANT_ROLE_TO_DISPLAY_ROLE: Record<
   string,
@@ -790,6 +820,18 @@ export function verifyIdentityReadback(
     roleList.includes(expectedRole),
     `identity role mismatch for ${session.app}|${expectedRole}`,
   );
+  const { expectedTenantId } = session.identity as Partial<
+    ControlledViewerSession["identity"]
+  >;
+  if (expectedTenantId !== undefined) {
+    const identity = data?.identity as Record<string, unknown> | undefined;
+    assert(
+      expectedTenantId.trim() && identity?.tenant_id === expectedTenantId,
+      "identity tenant mismatch",
+    );
+    assert.equal(identity.realm, "tenant", "identity realm mismatch");
+    assert.equal(roleList.length, 1, "identity has roles beyond the case role");
+  }
   return {
     subject: actualSubject,
     effectiveRoles: roleList.filter((r): r is string => typeof r === "string"),
@@ -984,9 +1026,17 @@ export function validateSessions(
         );
     }
   }
-  return needed
-    .filter((entry) => !providedKeys.has(entry.key))
-    .map(({ app, role }) => ({ app, role }))
+  return missingSessionRoles(inventory, sessions);
+}
+
+export function missingSessionRoles(
+  inventory: Inventory,
+  provided: ReadonlyArray<{ app: string; role: string }>,
+): MissingSessionRole[] {
+  const providedKeys = new Set(provided.map((s) => `${s.app}|${s.role}`));
+  return inventory.surfaces
+    .flatMap((s) => s.roles.map((role) => ({ app: s.app, role })))
+    .filter((entry) => !providedKeys.has(`${entry.app}|${entry.role}`))
     .sort((a, b) =>
       a.app !== b.app
         ? a.app < b.app
@@ -999,6 +1049,160 @@ export function validateSessions(
             : 0,
     );
 }
+
+/** Sessions provided by hand must not name the role the run signs in itself. */
+export function validateStoredSessions(
+  sessions: Session[],
+  d: Deployment,
+  inventory: Inventory,
+  hasControlledCases: boolean,
+) {
+  assert(
+    Array.isArray(sessions) && !sessions.some(isControlledViewer),
+    "tenant-console-web|tenant_viewer is signed in by the run itself; remove its stored session",
+  );
+  if (sessions.length > 0 || !hasControlledCases)
+    validateSessions(sessions, d, inventory);
+}
+
+/** Everything about the login that can be checked without asking the server. */
+export function validateControlledViewerSession(
+  session: ControlledViewerSession,
+  d: Deployment,
+  inventory: Inventory,
+) {
+  assert(isControlledViewer(session), "controlled login is for another role");
+  validateSessions([session], d, inventory);
+  assert(
+    session.kind === "authorized-isolation" &&
+      session.identity.expectedTenantId === CONTROLLED_VIEWER.tenantId,
+    "controlled login is not of the dedicated test tenant",
+  );
+  validateControlledOrigin(d);
+  const { cookies, origins } = session.storageState;
+  assert(
+    cookies.length === 1 &&
+      cookies[0]!.name === CONTROLLED_VIEWER.cookie &&
+      cookies[0]!.httpOnly &&
+      cookies[0]!.expires > 0 &&
+      origins.length === 0 &&
+      session.variants === undefined,
+    "controlled login must be one expiring session cookie",
+  );
+}
+
+export function validateControlledOrigin(d: Deployment) {
+  assert.equal(
+    d.services.find((s) => s.app === CONTROLLED_VIEWER.app)?.origin,
+    CONTROLLED_VIEWER.origin,
+    "controlled login belongs to another origin",
+  );
+}
+
+/**
+ * Both files are written by second-tenant-session.ts: `receipt` by the command
+ * that lent the login, `cleanup` by the step that runs whatever happened.
+ */
+export function validateControlledViewerClosed(
+  receipt: unknown,
+  cleanup: unknown,
+  runtimeSha: string,
+) {
+  for (const [value, command] of [
+    [receipt, "run"],
+    [cleanup, "cleanup"],
+  ] as const) {
+    const of = (field: string) => getIdentityField(value, field);
+    assert(
+      of("schema") === CONTROLLED_VIEWER.receiptSchema &&
+        of("command") === command &&
+        of("evidenceClass") === "shared_dev_run",
+      `controlled login ${command} receipt missing`,
+    );
+    assert(
+      of("expectedSha") === runtimeSha &&
+        of("tenantId") === CONTROLLED_VIEWER.tenantId &&
+        of("role") === CONTROLLED_VIEWER.role,
+      `controlled login ${command} receipt is of another release or identity`,
+    );
+    assert(
+      of("cleanup.confirmed") === true,
+      `controlled login not confirmed closed by ${command}`,
+    );
+  }
+  assert(
+    getIdentityField(receipt, "cleanup.session") === "revoked" &&
+      getIdentityField(receipt, "cleanup.member") === "suspended",
+    "controlled login was not opened and revoked by this run",
+  );
+}
+
+/** Only a missing input is `blocked`; every other stop is a failure. */
+export const stoppedStatus = (reason: string): "blocked" | "failed" =>
+  reason.endsWith("missing") ? "blocked" : "failed";
+
+/** Whether a case can start, decided the same way with and without a browser. */
+export function classifyCase(
+  c: Case,
+  input: {
+    applicability: readonly Applicability[];
+    translations: ReadonlyMap<string, TranslationSource>;
+    plan: Pick<Plan, "recipes">;
+    sessions: readonly Session[];
+  },
+):
+  | {
+      kind: "ready";
+      recipe: Recipe;
+      session: Session;
+      translationKeys: string[];
+    }
+  | { kind: "not_applicable"; reason: string }
+  | { kind: "stopped"; reason: string } {
+  const decision = input.applicability.find(
+    (rule) => rule.key === recipeKey(c),
+  );
+  if (decision) return { kind: "not_applicable", reason: decision.decisionRef };
+  let translationKeys: string[];
+  try {
+    translationKeys = translationKeysForCase(
+      input.translations.get(c.screen.app),
+      c.locale,
+    );
+  } catch (error) {
+    return {
+      kind: "stopped",
+      reason:
+        (error instanceof Error && error.message) ||
+        "translation-source-adapter-missing",
+    };
+  }
+  const preflight = resolveCasePreflight(c, input.plan, input.sessions);
+  return preflight.kind === "blocked"
+    ? { kind: "stopped", reason: preflight.reason }
+    : { ...preflight, translationKeys };
+}
+
+/** What every case records before anything is known about it. */
+export const newCaseRow = (
+  c: Case,
+  inventory: Inventory,
+  binding: { harnessSha: string; runId: string; planHash: string },
+): CaseEvidence => ({
+  id: c.id,
+  ...binding,
+  runtimeSha: inventory.runtimeSha,
+  source: c.screen.source,
+  sourceBlob: c.screen.sourceBlob,
+  route: c.screen.route,
+  role: c.role,
+  locale: c.locale,
+  width: c.width,
+  status: "blocked",
+  checks: [],
+  consoleErrors: 0,
+});
+
 export function resolveCasePreflight(
   c: Pick<Case, "screen" | "role" | "state">,
   plan: Pick<Plan, "recipes">,

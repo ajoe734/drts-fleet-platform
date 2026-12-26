@@ -5,19 +5,21 @@ import path from "node:path";
 import {
   cases,
   automatedChecks,
-  recipeKey,
-  type CaseEvidence,
   type Deployment,
   type Inventory,
   type Plan,
   type Session,
 } from "./model";
-import { hash, translationKeysForCase, translationSourceAt } from "./inventory";
+import { hash } from "./inventory";
 import {
+  classifyCase,
   expectedFormat,
   isolatedHeaders,
-  resolveCasePreflight,
+  newCaseRow,
+  stoppedStatus,
+  validateControlledViewerSession,
   verifyIdentityReadback,
+  type ControlledViewerSession,
 } from "./guards";
 import {
   keyboardSteps,
@@ -31,6 +33,9 @@ import {
   required,
   writeJson,
   reviewedApplicability,
+  selectionFile,
+  translationSources,
+  type CaseSelection,
 } from "./runner";
 
 const inventory = readJson<Inventory>(`${output}/inventory.json`);
@@ -43,7 +48,24 @@ const binding = readJson<{
 const plan = readJson<Plan>(required("GLOBAL_UX_PLAN"));
 const applicability = reviewedApplicability(binding.harnessSha, inventory);
 expect(hash(readFileSync(required("GLOBAL_UX_PLAN")))).toBe(binding.planHash);
-const sessions = readJson<Session[]>(required("GLOBAL_UX_SESSIONS"));
+// `controlled` runs inside the lent login, `stored` with the provided sessions.
+// Without a set every case is registered.
+const caseSet = process.env.GLOBAL_UX_CASE_SET as
+  | keyof CaseSelection
+  | undefined;
+const selected =
+  caseSet && new Set(readJson<CaseSelection>(selectionFile)[caseSet]);
+const sessions =
+  caseSet === "controlled"
+    ? [controlledSession()]
+    : readJson<Session[]>(required("GLOBAL_UX_SESSIONS"));
+function controlledSession(): Session {
+  const session = JSON.parse(
+    required("GLOBAL_UX_CONTROLLED_SESSION"),
+  ) as ControlledViewerSession;
+  validateControlledViewerSession(session, deployment, inventory);
+  return session;
+}
 const tokens = readJson<Record<string, string>>(required("GLOBAL_UX_TOKENS"));
 function tokenFor(target: string): string {
   const token = tokens[target];
@@ -67,57 +89,32 @@ function tokenFor(target: string): string {
     ).trim();
   return tokens[target]!;
 }
-const keys = new Map(
-  inventory.surfaces.map(
-    (s) => [s.app, translationSourceAt(inventory.runtimeSha, s.app)] as const,
-  ),
-);
+const translations = translationSources(inventory);
 
 for (const c of cases(inventory)) {
+  if (selected && !selected.has(c.id)) continue;
   test(c.id, async ({ browser }) => {
     const id = hash(c.id);
-    const row: CaseEvidence = {
-      id: c.id,
-      ...binding,
-      runtimeSha: inventory.runtimeSha,
-      source: c.screen.source,
-      sourceBlob: c.screen.sourceBlob,
-      route: c.screen.route,
-      role: c.role,
-      locale: c.locale,
-      width: c.width,
-      status: "blocked",
-      checks: [],
-      consoleErrors: 0,
-    };
+    const row = newCaseRow(c, inventory, binding);
     let stage = "recipe-missing";
     let context: Awaited<ReturnType<typeof browser.newContext>> | undefined;
     try {
-      const decision = applicability.find((rule) => rule.key === recipeKey(c));
-      if (decision) {
+      const start = classifyCase(c, {
+        applicability,
+        translations,
+        plan,
+        sessions,
+      });
+      if (start.kind === "not_applicable") {
         row.status = "not_applicable";
-        row.reason = decision.decisionRef;
+        row.reason = start.reason;
         return;
       }
-      let translationKeys: string[] = [];
-      try {
-        translationKeys = translationKeysForCase(
-          keys.get(c.screen.app),
-          c.locale,
-        );
-      } catch (error) {
-        stage =
-          error instanceof Error && error.message
-            ? error.message
-            : "translation-source-adapter-missing";
-        throw error;
+      if (start.kind === "stopped") {
+        stage = start.reason;
+        throw new Error(stage);
       }
-      const preflight = resolveCasePreflight(c, plan, sessions);
-      if (preflight.kind === "blocked") {
-        stage = preflight.reason;
-        throw new Error(preflight.reason);
-      }
-      const { recipe, session } = preflight;
+      const { recipe, session, translationKeys } = start;
       row.sessionKind = session.kind;
       const target = deployment.services.find(
         (s) => s.app === c.screen.app,
@@ -377,7 +374,7 @@ for (const c of cases(inventory)) {
       row.checks = [...automatedChecks];
       row.status = "passed";
     } catch {
-      row.status = stage.endsWith("missing") ? "blocked" : "failed";
+      row.status = stoppedStatus(stage);
       row.reason = stage; // Never serialize Playwright errors (may include DOM text/secrets).
       throw new Error(`Global UX case ${id}: ${stage}; see sanitized evidence`);
     } finally {
