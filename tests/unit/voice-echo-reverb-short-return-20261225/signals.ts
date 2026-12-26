@@ -5,7 +5,10 @@ import {
   pcm16ToMuLaw,
   VoiceVadEchoGate,
 } from "../../../apps/voice-media-worker/src/media/audio-codec";
-import { RecentCarrierAudio } from "../../../apps/voice-media-worker/src/media/confirmation-echo-reference";
+import {
+  type ConfirmationEchoReference,
+  RecentCarrierAudio,
+} from "../../../apps/voice-media-worker/src/media/confirmation-echo-reference";
 
 export const FRAME = 160;
 const QUIET_PACKETS = 15; // the 300 ms that end a turn by default
@@ -89,50 +92,63 @@ export function startCall(
   const reference = history.beginReadback();
   play(readback, (packet) => reference.recordSent(packet, now));
 
-  /** What becomes of one turn that starts `delay` ms after us. */
-  return (
-    pcm: Int16Array,
-    { delay = 60, lead = 0 } = {},
-  ): { verdict: Verdict; voiced: number } => {
-    const shifted = new Int16Array(lead + pcm.length);
-    shifted.set(pcm, lead);
-    let at = now + delay;
-    let result: boolean | undefined = false;
-    let voiced = 0;
-    let quiet = 0;
-    reference.resetAnswer();
-    const check = (packet: Int16Array, loud: boolean, left?: number) => {
-      const started = performance.now();
-      result = reference.checkAnswerPacket(packet, loud, at, left);
-      packetsHeard?.(performance.now() - started);
-      return result;
-    };
-    const vad = new VoiceVadEchoGate({
-      speechRmsThreshold: 500,
-      isLikelyEcho: (packet) => check(packet, true),
-    });
-    const silence = new Uint8Array(QUIET_PACKETS * FRAME).fill(0xff);
-    for (const packet of [
-      ...packets(pcm16ToMuLaw(shifted)),
-      ...packets(silence),
-    ]) {
-      const heard = muLawToPcm16(packet);
-      if (vad.assessPcm16(heard).speechCandidate) {
-        voiced++;
-        quiet = 0;
-      } else if (voiced) {
-        if (++quiet > QUIET_PACKETS) break;
-        check(heard, false, QUIET_PACKETS - quiet);
-      }
-      if (result !== false)
-        return { verdict: result ? "echo" : "unsure", voiced };
-      at += 20;
+  return (pcm: Int16Array, when: { delay?: number; lead?: number } = {}) =>
+    hearTurn(reference, now, pcm, { ...when, packetsHeard });
+}
+
+/** What becomes of one turn that starts `delay` ms after we finished. */
+export function hearTurn(
+  reference: ConfirmationEchoReference,
+  finished: number,
+  pcm: Int16Array,
+  {
+    delay = 60,
+    lead = 0,
+    packetsHeard,
+  }: {
+    delay?: number;
+    lead?: number;
+    packetsHeard?: ((ms: number) => void) | undefined;
+  } = {},
+): { verdict: Verdict; voiced: number } {
+  const shifted = new Int16Array(lead + pcm.length);
+  shifted.set(pcm, lead);
+  let at = finished + delay;
+  let result: boolean | undefined = false;
+  let voiced = 0;
+  let quiet = 0;
+  reference.resetAnswer();
+  const check = (packet: Int16Array, loud: boolean, left?: number) => {
+    const started = performance.now();
+    result = reference.checkAnswerPacket(packet, loud, at, left);
+    packetsHeard?.(performance.now() - started);
+    return result;
+  };
+  const vad = new VoiceVadEchoGate({
+    speechRmsThreshold: 500,
+    isLikelyEcho: (packet) => check(packet, true),
+  });
+  const silence = new Uint8Array(QUIET_PACKETS * FRAME).fill(0xff);
+  for (const packet of [
+    ...packets(pcm16ToMuLaw(shifted)),
+    ...packets(silence),
+  ]) {
+    const heard = muLawToPcm16(packet);
+    if (vad.assessPcm16(heard).speechCandidate) {
+      voiced++;
+      quiet = 0;
+    } else if (voiced) {
+      if (++quiet > QUIET_PACKETS) break;
+      check(heard, false, QUIET_PACKETS - quiet);
     }
-    if (!voiced) return { verdict: "silent", voiced };
-    return {
-      verdict: reference.canIsolateAnswer() ? "kept" : "unfinished",
-      voiced,
-    };
+    if (result !== false)
+      return { verdict: result ? "echo" : "unsure", voiced };
+    at += 20;
+  }
+  if (!voiced) return { verdict: "silent", voiced };
+  return {
+    verdict: reference.canIsolateAnswer() ? "kept" : "unfinished",
+    voiced,
   };
 }
 

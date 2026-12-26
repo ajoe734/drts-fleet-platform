@@ -1254,6 +1254,8 @@ class AnswerEchoScan {
   // those at one packet less before, without the oldest and with the newest.
   // They are exact, and three arrays are read instead of eight. In the same
   // pass, the newest join a group that counts from the start of the turn.
+  // Until 120 ms are sent, all that we said is shorter than the window. Reading
+  // past its end would leave NaN behind where a reset does not reach.
   #slide(
     newest: Float64Array,
     oldest: Float64Array | undefined,
@@ -1270,15 +1272,15 @@ class AnswerEchoScan {
         far[i] = far[i - FRAME]! - (oldest ? oldest[i - FRAME]! : 0) + product;
         products[i + ahead - since]! += product;
       }
-      for (let k = since; k < first + ahead; k++)
-        products[k - since]! += newest[k]!;
+      const stop = Math.min(first + ahead, newest.length);
+      for (let k = since; k < stop; k++) products[k - since]! += newest[k]!;
     }
     for (; i >= FRAME; i--)
       far[i] =
         far[i - FRAME]! -
         (oldest ? oldest[i - FRAME]! : 0) +
         newest[i + ahead]!;
-    for (let i = 0; i < FRAME; i++) {
+    for (let i = 0; i < FRAME && i + ahead < newest.length; i++) {
       far[i] = 0;
       for (const [k, dots] of this.#dots.entries())
         far[i]! += dots[i + ahead - k * FRAME]!;

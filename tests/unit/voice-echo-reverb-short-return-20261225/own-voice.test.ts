@@ -1,7 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
+  muLawToPcm16,
+  pcm16ToMuLaw,
+} from "../../../apps/voice-media-worker/src/media/audio-codec";
+import { RecentCarrierAudio } from "../../../apps/voice-media-worker/src/media/confirmation-echo-reference";
+import {
+  FRAME,
+  hearTurn,
   joined,
   otherVoice,
+  packets,
   recording,
   returned,
   returns,
@@ -120,6 +128,91 @@ describe("what we said coming back", () => {
     expect(alone[0]).toBe("kept");
     expect(["kept", "silent"]).not.toContain(alone[1]);
     expect(again).toEqual(alone);
+  });
+});
+
+// Until 120 ms are sent, all that we said is shorter than the window that is
+// compared. A caller who makes a sound then must not hide from the next turn
+// what we go on to say.
+describe("what we say after the caller interrupts our first word", () => {
+  // The synthesizer says a syllable the same way each time. At another speed
+  // the start is unlike the rest, and is only found where it was sent.
+  const source = joined(
+    otherVoice("c02-booking-request", 0.8, 16_000),
+    readback,
+  );
+  const sent = pcm16ToMuLaw(source);
+  const sound = muLawToPcm16(
+    pcm16ToMuLaw(otherVoice("c03-confirm", 0.72, FRAME)),
+  );
+  const start = (length: number, interrupted: boolean) => {
+    const reference = new RecentCarrierAudio().beginReadback();
+    let now = 1_000;
+    const send = (some: readonly Uint8Array[]) => {
+      for (const packet of some) {
+        reference.recordSent(packet, now);
+        now += 20;
+      }
+    };
+    send(packets(sent).slice(0, length));
+    if (interrupted)
+      expect(reference.checkAnswerPacket(sound, true, now)).toBe(false);
+    return {
+      goOn: () => send(packets(sent).slice(length)),
+      followUp: () => {
+        expect(reference.recordFollowUp("repeat", sent, now)).toBe(true);
+        now += sent.length / 8;
+      },
+      hear: (pcm: Int16Array) => hearTurn(reference, now, pcm),
+    };
+  };
+  const clean = (first: number) =>
+    returned({
+      source,
+      start: first * FRAME,
+      samples: 5 * FRAME,
+      delays: [0],
+      gains: [1],
+    });
+
+  // Before, those that were interrupted passed for an answer.
+  it.each([
+    [1, false, 3],
+    [1, true, 3],
+    [2, true, 3],
+    [3, true, 3],
+    [3, true, 4],
+  ])(
+    "is no answer: %i packets sent, interrupted %s, back from packet %i",
+    (length, interrupted, first) => {
+      const call = start(length, interrupted);
+      call.goOn();
+      const { verdict, voiced } = call.hear(clean(first));
+      expect(voiced).toBeGreaterThan(3);
+      expect(["kept", "silent"]).not.toContain(verdict);
+    },
+  );
+
+  it.each([
+    [1, false],
+    [1, true],
+    [2, true],
+  ])(
+    "is no answer when we start over: %i packets sent, interrupted %s",
+    (length, interrupted) => {
+      const call = start(length, interrupted);
+      call.followUp();
+      const { verdict, voiced } = call.hear(clean(0));
+      expect(voiced).toBeGreaterThan(3);
+      expect(["kept", "silent"]).not.toContain(verdict);
+    },
+  );
+
+  it("does not count against a real answer", () => {
+    const call = start(1, true);
+    call.goOn();
+    const answer = otherVoice("c03-confirm", 0.72, 2_400);
+    expect(call.hear(answer).verdict).toBe("kept");
   });
 });
 
