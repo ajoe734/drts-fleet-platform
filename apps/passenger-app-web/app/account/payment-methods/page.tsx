@@ -1,5 +1,5 @@
 "use client";
-import { t } from "../../../components/review-demo/translations";
+import { usePassengerMessages } from "../../../lib/i18n";
 
 import { isDemoMode } from "../../../lib/demo/store";
 import { demoPaymentFields } from "../../../lib/demo/payment-fields";
@@ -12,7 +12,7 @@ import {
   useReviewDemo,
   useTrialMode,
 } from "../../../components/review-demo/review-context";
-import { trialT } from "../../../components/trial/translations";
+
 import {
   paymentFieldsForRuntime,
   assertPaymentFieldsRuntimeConfiguration,
@@ -23,6 +23,8 @@ const NATIVE_PASSENGER_PAYMENT_RETURN_URI =
   "drtspassenger://payment-methods/return";
 
 export default function PaymentMethodsPage() {
+  const { trial: trialT, review: t } = usePassengerMessages();
+
   const review = useReviewDemo();
   const trial = useTrialMode();
   const [captureResult, setCaptureResult] = useState<"success" | "retry_once">(

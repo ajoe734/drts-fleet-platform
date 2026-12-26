@@ -4,7 +4,7 @@ import { DatabaseService } from "../../../../apps/api/src/common/db";
 import { computePayloadHash } from "../../../../apps/api/src/common/idempotency";
 import { VoiceBookingRepository } from "../../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import { hostedControlUrl, withVoiceAudioDatabase } from "./postgres-run";
-import { assertHangupReplay, readHangup } from "./readback";
+import { assertHangupReplay, readHangup, verifyRequirements } from "./readback";
 
 const replayFixture: Parameters<typeof assertHangupReplay>[0] = {
   action: "create_owned_order",
@@ -178,7 +178,15 @@ describe("hangup readback (offline PG row boundary)", () => {
     events: unknown[],
     items: unknown[],
     journal: unknown[] = [],
-    { observed = session, audits = [terminal], call = bound } = {},
+    {
+      observed = session,
+      audits = [terminal],
+      call = bound,
+      closed = { close } as Pick<
+        Parameters<typeof readHangup>[3],
+        "close" | "recorderClose"
+      >,
+    } = {},
   ) {
     const link = {
       voice_session_id: session.voiceSessionId,
@@ -210,7 +218,7 @@ describe("hangup readback (offline PG row boundary)", () => {
         intentId: "intent",
         orderId: "order",
         recordingWorkId: "setup",
-        close,
+        ...closed,
       },
       voice,
     );
@@ -320,6 +328,76 @@ describe("hangup readback (offline PG row boundary)", () => {
       expect(replayed?.closureSha256).toBe(computePayloadHash(closure));
     },
   );
+  describe("ordinary caller hangup", () => {
+    const observed = {
+      ...session,
+      dialogState: "awaiting_dispatch",
+      mediaState: "active",
+    };
+    const recorderClose: {
+      voiceSessionId: string;
+      pbxCarrierLegId: string;
+      recordingId: string;
+      endedAt: string;
+      endMs: number;
+    } = {
+      voiceSessionId: session.voiceSessionId,
+      pbxCarrierLegId: close.pbxCarrierLegId,
+      recordingId: close.recordingId,
+      endedAt: closure.payload.endedAt,
+      endMs: closure.payload.endMs,
+    };
+    const finished = { ...completed, payload_ref: recorderWork.payload_ref };
+    const after = (
+      change: Partial<typeof recorderClose> = {},
+      {
+        events = [] as unknown[],
+        items = [setup, finished] as unknown[],
+        journal = [closure] as unknown[],
+        state = observed,
+      } = {},
+    ) =>
+      read(events, items, journal, {
+        observed: state,
+        closed: { recorderClose: { ...recorderClose, ...change } },
+      });
+    it("accepts the recorder's own completed closure of an open session", async () => {
+      await expect(after()).resolves.toMatchObject({
+        eventId: null,
+        sourceEventId: null,
+        workId: finished.work_id,
+        closureSha256: computePayloadHash(closure),
+        completion: { attemptId: "audit" },
+      });
+    });
+    it.each([
+      ["another end", { endedAt: "2026-12-12T00:00:00.020Z" }],
+      ["another length", { endMs: 980 }],
+      ["another recording", { recordingId: "other" }],
+      ["another leg", { pbxCarrierLegId: "other" }],
+      ["another session", { voiceSessionId: "other" }],
+    ])("rejects %s than the source captured", async (_, change) => {
+      await expect(after(change)).rejects.toThrow(/closure/);
+    });
+    it("rejects a missing or unfinished recording, a duplicate and a closed session", async () => {
+      for (const change of [
+        { journal: [] },
+        { items: [setup] },
+        { items: [setup, { ...finished, status: "pending" }] },
+        { items: [setup, { ...finished, status: "failed" }] },
+        { items: [setup, finished, { ...finished, work_id: "work-2" }] },
+        { items: [setup, { ...finished, payload_ref: work.payload_ref }] },
+        { events: [event] },
+        { state: session },
+      ])
+        await expect(after({}, change)).rejects.toThrow();
+    });
+    it("does not accept two kinds of closure at once", async () => {
+      await expect(
+        read([event], [setup, work], [], { closed: { close, recorderClose } }),
+      ).rejects.toThrow("one kind of closure");
+    });
+  });
   it("requires durable closure for the recorder payload", async () => {
     await expect(read([event], [setup, recorderWork])).rejects.toThrow(
       "finalize_recording",
@@ -555,5 +633,96 @@ describe("hangup readback (offline PG row boundary)", () => {
     expect(() =>
       assertHangupReplay(replayFixture, closed, { ...closed, ...change }),
     ).toThrow("changed the committed booking or dispatch");
+  });
+});
+
+describe("booking requirements against the catalog revisions", () => {
+  const caller = "synthetic";
+  const contact = { name: "Voice Caller", phone: caller };
+  const createdAt = "2026-12-12T00:00:10.000Z";
+  const catalog = {
+    runtimePolicyUpdatedAt: "2026-12-12T00:00:01.000Z",
+    serviceProductUpdatedAt: "2026-12-12T00:00:02.000Z",
+  };
+  const version = ({
+    runtimePolicyUpdatedAt,
+    serviceProductUpdatedAt,
+  }: typeof catalog) =>
+    `voice-v1:1:${runtimePolicyUpdatedAt}:${serviceProductUpdatedAt}`;
+  const scope = { resourceScopeId: "scope", scopeVersion: 1 };
+  type Args = Parameters<typeof verifyRequirements>;
+  const check = (
+    payload: Record<string, unknown>,
+    observed: Args[4],
+    policyVersion = version(catalog),
+  ) =>
+    verifyRequirements(
+      {
+        createdAt,
+        bookingQualification: scope,
+        bookingRequirements: {
+          passengerCount: 1,
+          luggageCount: 0,
+          luggageSize: "standard",
+          requiredCapabilities: [],
+          bookerContact: contact,
+          passengerContact: contact,
+          driverContactRole: "passenger",
+          policyVersion,
+          validationReference: "11111111-1111-4111-8111-111111111111",
+        },
+        luggageCount: 0,
+        passenger: contact,
+        notes: null,
+      } as unknown as Args[0],
+      {
+        proposalRef: "proposal",
+        policyVersion: "scope-v1",
+        locationEvidenceRefs: ["pickup", "dropoff"],
+        payload: { passengerCount: 1, qualificationScope: scope, ...payload },
+      } as unknown as Args[1],
+      caller,
+      caller,
+      observed,
+    );
+  it("accepts a model's booking whose revisions were read from the database", () => {
+    expect(check({}, catalog)).toMatch(/^[a-f0-9]{64}$/);
+  });
+  it("still checks D1's proposal against the revisions it stores itself", () => {
+    expect(check(catalog, undefined)).toBe(check({}, catalog));
+    expect(check(catalog, catalog)).toBe(check({}, catalog));
+    const changed = {
+      ...catalog,
+      serviceProductUpdatedAt: "2026-12-12T00:00:03.000Z",
+    };
+    expect(() => check(changed, undefined)).toThrow("differ from confirmed");
+    // The caller's own reading never replaces what the proposal says.
+    expect(() => check(changed, catalog)).toThrow("catalog revisions differ");
+    expect(() => check(catalog, changed, version(changed))).toThrow(
+      "catalog revisions differ",
+    );
+  });
+  it.each(["runtimePolicyUpdatedAt", "serviceProductUpdatedAt"] as const)(
+    "rejects a changed, later or missing %s",
+    (field) => {
+      const other = { ...catalog, [field]: "2026-12-12T00:00:03.000Z" };
+      expect(() => check({}, other)).toThrow("differ from confirmed");
+      expect(() => check({}, catalog, version(other))).toThrow(
+        "differ from confirmed",
+      );
+      const later = { ...catalog, [field]: "2026-12-12T00:00:10.001Z" };
+      expect(() => check({}, later, version(later))).toThrow(
+        "lack the confirmed scope",
+      );
+      const partial = { ...catalog, [field]: undefined } as never;
+      expect(() => check({}, partial)).toThrow("Invalid booking timing");
+      // Half of D1's pair is no reason to fall back to the other source.
+      expect(() => check({ [field]: catalog[field] }, catalog)).toThrow(
+        "catalog revisions differ",
+      );
+    },
+  );
+  it("rejects a model's booking without any revision", () => {
+    expect(() => check({}, undefined)).toThrow("Missing catalog revisions");
   });
 });

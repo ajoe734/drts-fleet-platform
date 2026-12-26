@@ -1,0 +1,214 @@
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+import {
+  computeUlawRms,
+  packetizeUlaw20ms,
+  ulawToPcm16Le,
+} from "../../sip-to-llm-sim/audio-synth.mjs";
+import {
+  callerSpeed,
+  callerVoices,
+  decisiveAnswers,
+  maxTakes,
+  phrases,
+} from "./policy.mjs";
+import { lettersOf } from "./provider-trace.mjs";
+
+// Match unrestricted Vosk results after companding, never a supplied grammar.
+// Identifiers in the receipt are fixed script branches, not recognized text.
+const keywords = {
+  request: /叫.*[計计]程[車车]/,
+  pickup: /中山路/,
+  dropoff: /中央路/,
+  route: /中山路.*中央路/,
+  party: /一位.*行李/,
+  timing: /[現现]在.*出[發发]|出[發发].*[馬马]上/,
+  contact: /[來来][電电].*[聯联][絡络]/,
+  repeat: /完整.*[資资]料/,
+  pardon: /[沒没][聽听][清清]楚/,
+};
+/** `heard` is what Vosk and SenseVoice wrote down. An answer that decides has
+ * to be the whole sentence for both. Only the form of its characters may
+ * differ. For the others Vosk must find the words that matter. */
+export function intelligible(branch, heard) {
+  if (
+    !Array.isArray(heard) ||
+    heard.length !== 2 ||
+    !heard.every((text) => typeof text === "string")
+  )
+    return false;
+  if (decisiveAnswers.includes(branch))
+    return heard.every(
+      (text) => lettersOf(text) === lettersOf(phrases[branch]),
+    );
+  return (
+    Object.hasOwn(keywords, branch) &&
+    keywords[branch].test(heard[0].replace(/\s+/gu, ""))
+  );
+}
+
+const digests = {
+  model_sha256:
+    "99db0bc8fd0c5033d249fe922db16768b71b4a6b26cfd93d206fbf66c76efb5f",
+  voices_sha256:
+    "e64a5a581d8c2a350d848f51c3121657cd83aa07ed6109172177345874a7244c",
+};
+const interpreter = "/opt/asr/bin/python";
+const here = (script) => fileURLToPath(new URL(script, import.meta.url));
+
+// Use the same codec and unrestricted recognizer as startListening().
+export function recognize(bytes, python = interpreter) {
+  const listening = startListening(undefined, python);
+  listening.write(bytes);
+  return listening.finish(60_000);
+}
+
+// Vosk needs up to a second of CPU for each second of speech. Hearing a turn
+// while it is played leaves only its last words to do when it ends. Otherwise
+// a long question takes so long that the worker's own reminder of a silent
+// line (8 s) comes first, and the caller has to start over with more audio.
+export function startListening(signal, python = interpreter) {
+  const child = spawn(python, [here("listen.py")], {
+    stdio: ["pipe", "pipe", "ignore"],
+    signal,
+  });
+  let text = "";
+  child.stdout.setEncoding("utf8").on("data", (part) => (text += part));
+  // The error is reported by finish(). Writing to a dead process is not one.
+  child.stdin.on("error", () => {});
+  const ended = new Promise((resolve, reject) => {
+    child.once("error", () => reject(Error("recognition")));
+    child.once("close", (code) =>
+      code === 0 ? resolve(text.trim()) : reject(Error("recognition")),
+    );
+  });
+  ended.catch(() => {});
+  return {
+    write: (ulaw) => child.stdin.write(ulawToPcm16Le(ulaw)),
+    async finish(limitMs = 12_000) {
+      const late = setTimeout(() => child.kill("SIGKILL"), limitMs);
+      child.stdin.end();
+      return ended.finally(() => clearTimeout(late));
+    },
+    stop: () => child.kill("SIGKILL"),
+  };
+}
+
+// One process answers every request, because loading its models takes longer
+// than a sentence. A request that fails or takes too long ends it.
+function lineProcess(python, script, args = [], limitMs = 120_000) {
+  const child = spawn(python, [here(script), ...args], {
+    stdio: ["pipe", "pipe", "ignore"],
+  });
+  child.on("error", () => {});
+  child.stdin.on("error", () => {});
+  const lines = createInterface({ input: child.stdout })[
+    Symbol.asyncIterator
+  ]();
+  return {
+    async ask(request) {
+      const late = setTimeout(() => child.kill("SIGKILL"), limitMs);
+      try {
+        child.stdin.write(JSON.stringify(request) + "\n");
+        const { value, done } = await lines.next();
+        if (done) throw Error();
+        return JSON.parse(value);
+      } catch {
+        throw Error(script === "caller.py" ? "synthesis" : "recognition");
+      } finally {
+        clearTimeout(late);
+      }
+    },
+    stop: () => child.kill("SIGKILL"),
+  };
+}
+
+export const callerProcess = (python = interpreter) =>
+  lineProcess(python, "caller.py", Object.values(digests));
+
+/** `plan` lists the sentences each voice has to say. `cut` returns the bytes
+ * the worker would send for an answer, or null when it takes none. Resolves to
+ * the frames of each clear take and the digest of its cut, by voice. */
+export async function checkClips(summary, plan, { say, hear, cut }) {
+  const clips = {};
+  summary.caller = {
+    synthesizer: "sherpa-onnx-kokoro-multi-lang-v1_1",
+    ...digests,
+    recognizers: ["vosk-small-cn-0.22", "sense-voice-small-int8-2024-07-17"],
+    voices: Object.fromEntries(
+      Object.entries(plan).map(([voice, branches]) => [
+        voice,
+        {
+          speaker: callerVoices[voice],
+          checks: Object.fromEntries(branches.map((name) => [name, false])),
+          takes: {},
+        },
+      ]),
+    ),
+  };
+  let clear = true;
+  for (const [voice, branches] of Object.entries(plan)) {
+    const { speaker, checks, takes } = summary.caller.voices[voice];
+    clips[voice] = new Map();
+    for (const branch of branches) {
+      const decides = decisiveAnswers.includes(branch);
+      for (takes[branch] = 0; !checks[branch] && takes[branch] < maxTakes; ) {
+        takes[branch]++;
+        summary.stage = "synthesis";
+        const said = {
+          text: phrases[branch],
+          speaker,
+          speed: callerSpeed(branch),
+          edges: decides,
+        };
+        const bytes = Buffer.from(await say(said), "base64");
+        if (
+          bytes.length < 320 ||
+          bytes.length > 160000 ||
+          computeUlawRms(bytes) < 0.01
+        )
+          throw Error("synthesis");
+        summary.stage = "caller_check";
+        // Test the actual padded PCMU frames that will go on the wire, then
+        // reuse them unchanged. No grammar or expected text to ASR.
+        const frames = packetizeUlaw20ms(bytes);
+        const sent = decides
+          ? await cut(frames, phrases[branch])
+          : ulawToPcm16Le(Buffer.concat(frames));
+        if (!sent) continue;
+        const rate = decides ? 16000 : 8000;
+        const pcm = Buffer.from(sent).toString("base64");
+        const heard = await hear({ pcm, rate });
+        checks[branch] = intelligible(branch, heard);
+        if (checks[branch])
+          clips[voice].set(branch, {
+            frames,
+            // Only an answer is cut, and sent in one piece.
+            sentSha256: decides
+              ? createHash("sha256").update(sent).digest("hex")
+              : null,
+          });
+      }
+      clear &&= checks[branch];
+    }
+  }
+  if (!clear) throw Error("caller_check");
+  return clips;
+}
+
+export async function corpus(summary, plan, cut, python = interpreter) {
+  const caller = callerProcess(python);
+  const clarity = lineProcess(python, "clarity.py");
+  try {
+    return await checkClips(summary, plan, {
+      say: caller.ask,
+      hear: clarity.ask,
+      cut,
+    });
+  } finally {
+    caller.stop();
+    clarity.stop();
+  }
+}

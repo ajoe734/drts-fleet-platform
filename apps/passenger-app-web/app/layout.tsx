@@ -3,18 +3,23 @@ import { headers } from "next/headers";
 import "./globals.css";
 import { DemoBanner } from "../components/demo/demo-banner";
 import { ReviewDemoProvider } from "../components/review-demo/review-context";
-import { PASSENGER_SUPPORT_PHONE } from "@drts/passenger-client";
-import { BOOK_T } from "../lib/booking/translations";
+import { PassengerLocaleProvider } from "../lib/i18n";
+import { getPassengerServerLocale } from "../lib/server-locale";
+import { getPassengerMessages } from "../lib/translations";
+import { PassengerSupportFooter } from "../components/passenger-support-footer";
 import { PassengerMapConfigProvider } from "../components/map/map-config-context";
 import {
   resolvePassengerMapConfig,
   resolvePassengerPublicOrigin,
 } from "../lib/map/map-config";
 
-export const metadata = {
-  title: "智行叫車",
-  description: "Passenger App",
-};
+export async function generateMetadata() {
+  const locale = await getPassengerServerLocale();
+  return {
+    title: getPassengerMessages(locale).ui.copy001,
+    description: "Passenger App",
+  };
+}
 
 export default async function RootLayout({
   children,
@@ -23,42 +28,25 @@ export default async function RootLayout({
 }) {
   // The Google Maps browser key leaves the server only for an allowed public
   // origin (MAP_PROVIDER_ALLOWED_ORIGINS); see lib/map/map-config.ts.
+  const locale = await getPassengerServerLocale();
   const mapConfig = resolvePassengerMapConfig(
     process.env,
     resolvePassengerPublicOrigin(await headers()),
   );
   return (
-    <html lang="zh-TW">
+    <html lang={locale}>
       <body>
-        <div id="passenger-app-root">
-          <PassengerMapConfigProvider config={mapConfig}>
-            <ReviewDemoProvider>
-              <DemoBanner />
-              {children}
-            </ReviewDemoProvider>
-          </PassengerMapConfigProvider>
-          <footer
-            id="passenger-root-footer"
-            aria-label={BOOK_T.supportPhone(PASSENGER_SUPPORT_PHONE)}
-            style={{
-              padding: "12px 16px 16px",
-              fontSize: 14,
-              textAlign: "center",
-            }}
-          >
-            <a
-              href={`tel:${PASSENGER_SUPPORT_PHONE}`}
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                minHeight: 44,
-                color: "inherit",
-              }}
-            >
-              {BOOK_T.supportPhone(PASSENGER_SUPPORT_PHONE)}
-            </a>
-          </footer>
-        </div>
+        <PassengerLocaleProvider initialLocale={locale}>
+          <div id="passenger-app-root">
+            <PassengerMapConfigProvider config={mapConfig}>
+              <ReviewDemoProvider>
+                <DemoBanner />
+                {children}
+              </ReviewDemoProvider>
+            </PassengerMapConfigProvider>
+            <PassengerSupportFooter />
+          </div>
+        </PassengerLocaleProvider>
       </body>
     </html>
   );

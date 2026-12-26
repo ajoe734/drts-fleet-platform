@@ -3,9 +3,6 @@ set -euo pipefail
 export LC_ALL=C
 umask 077
 
-PINNED_PBX_PACKAGE_BYTES=18636049
-PINNED_PBX_PACKAGE_SHA256=77a9f65f480c41d05183e7b51cb77bfdb9313c67712ce746161cbbf42964baa7
-
 ua=
 case "$#:${1-}" in
   3:baseline | 3:no-return) ;;
@@ -29,8 +26,13 @@ if [[ $head != "$VOICE_SPIKE_CANDIDATE_SHA" || -n $(git -C "$script_dir" status 
   echo "The authorized candidate SHA must match a clean spike checkout." >&2
   exit 2
 fi
-if [[ $VOICE_SPIKE_PBX_PACKAGE_SHA256 != "$PINNED_PBX_PACKAGE_SHA256" ]]; then
-  echo "VOICE_SPIKE_PBX_PACKAGE_SHA256 must match the pinned #3866 PBX package SHA-256." >&2
+pin=$(PYTHONPATH="$script_dir" python3 -BP -c '
+from verify_capture import PINNED_PBX_PACKAGE as pin
+print(pin.archive_bytes, pin.archive_sha256)
+')
+read -r pinned_bytes pinned_sha256 <<<"$pin"
+if [[ $VOICE_SPIKE_PBX_PACKAGE_SHA256 != "$pinned_sha256" ]]; then
+  echo "VOICE_SPIKE_PBX_PACKAGE_SHA256 must match the pinned PBX package SHA-256." >&2
   exit 2
 fi
 if [[ ! -f $package || ! -r $package ]]; then
@@ -39,8 +41,8 @@ if [[ ! -f $package || ! -r $package ]]; then
 fi
 package_bytes=$(wc -c <"$package" | tr -d '[:space:]')
 package_sha256=$(sha256sum <"$package" | cut -d ' ' -f 1)
-if [[ $package_bytes != "$PINNED_PBX_PACKAGE_BYTES" || $package_sha256 != "$VOICE_SPIKE_PBX_PACKAGE_SHA256" ]]; then
-  echo "The PBX package must match the pinned #3866 archive size and approved SHA-256." >&2
+if [[ $package_bytes != "$pinned_bytes" || $package_sha256 != "$VOICE_SPIKE_PBX_PACKAGE_SHA256" ]]; then
+  echo "The PBX package must match the pinned archive size and approved SHA-256." >&2
   exit 2
 fi
 for tool in tcpdump tshark python3; do

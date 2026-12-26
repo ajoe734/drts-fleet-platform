@@ -8,7 +8,7 @@ import {
   PlanScreen,
 } from "../../components/booking/plan-screen";
 import { AuthAlert, P5, P5Card, P5Icon } from "../../components/auth/ui";
-import { supportCallLabel, t } from "../../lib/auth/translations";
+import { usePassengerAuth } from "../../lib/i18n";
 import { loginPath } from "../../lib/auth/return-path";
 
 const headingStyle: CSSProperties = {
@@ -64,6 +64,8 @@ const retainedItems = [
 
 /** Public account-deletion instructions and entry links; makes no account API calls. */
 export default function AccountDeletionPage() {
+  const { t } = usePassengerAuth();
+
   return (
     <PlanScreen
       title={t("delete")}
@@ -223,7 +225,7 @@ export default function AccountDeletionPage() {
           style={{ ...PLAN.linkButton, gap: 6 }}
         >
           <P5Icon name="phone" size={15} />
-          <span>{supportCallLabel(PASSENGER_SUPPORT_PHONE)}</span>
+          <span>{`${t("accountDeletionSupportCall")} ${PASSENGER_SUPPORT_PHONE}`}</span>
         </a>
       </P5Card>
 
