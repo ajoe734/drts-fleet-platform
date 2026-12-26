@@ -146,10 +146,12 @@ import {
 import type { SupplyDocumentType } from "@drts/contracts";
 import {
   R14_PRIOR_TARGET_MANIFEST_PATH,
+  R14_SCANNER_COLD_START_BUDGET_MS,
   assertR14DriverFleetAffiliationUniqueActive,
   assertR14StageAReadinessReady,
   buildR14StageAProjection,
   captureR14UiPost,
+  clickUploadUntilScannerReady,
   installR14FleetPageRoute,
   observeR14DocumentUpload,
   parseR14PriorTargetManifest,
@@ -1860,11 +1862,17 @@ test(journeyName, async ({ browser, request }) => {
                   `/fleet-partner/supply-submissions/${encodeURIComponent(spec.submissionId)}/documents/confirm`,
                   runtime,
                   () =>
-                    fleetPage
-                      .getByRole("button", {
-                        name: /^(建立 upload intent 並確認|Create upload intent and confirm)$/,
-                      })
-                      .click(),
+                    clickUploadUntilScannerReady(
+                      fleetPage,
+                      origins.fleet,
+                      spec.submissionId,
+                      () =>
+                        fleetPage
+                          .getByRole("button", {
+                            name: /^(建立 upload intent 並確認|Create upload intent and confirm)$/,
+                          })
+                          .click(),
+                    ),
                   custodyBeforeForward(
                     "fleet",
                     `renewal.upload.${spec.documentType}`,
@@ -1876,6 +1884,7 @@ test(journeyName, async ({ browser, request }) => {
                     request: "document-confirm-request",
                     response: "document-confirm-response",
                   },
+                  R14_SCANNER_COLD_START_BUDGET_MS + 15_000,
                 );
               } finally {
                 stopObserving();

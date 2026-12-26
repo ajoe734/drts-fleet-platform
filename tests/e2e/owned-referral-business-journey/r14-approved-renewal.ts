@@ -221,6 +221,7 @@ export type R14UiPostReceipt = Readonly<{
   runtimeSha: string | undefined;
   requestId: string;
   idempotencyKey: string | null;
+  idempotentReplay?: boolean;
   body: ObjectData;
   data: ObjectData;
   meta: ObjectData;
@@ -858,8 +859,8 @@ export type R14StageBStepFacts = Readonly<{
 export type R14RenewalCustodyCode =
   | "DRAFT_NOT_SENT"
   | "EXISTING_ACTIVE_RENEWAL"
+  | "REPLAYED_DRAFT_UNATTRIBUTED"
   | "WRITE_UNKNOWN_NONE_VISIBLE"
-  | "WRITE_UNKNOWN_OWN_DRAFT_VERIFIED"
   | "WRITE_UNKNOWN_DRAFT_UNATTRIBUTED"
   | "WRITE_UNKNOWN_MULTIPLE_ACTIVE"
   | "WRITE_UNKNOWN_LOOKUP_FAILED"
@@ -1138,7 +1139,8 @@ export async function captureR14UiPost(
     forward: () => Promise<void>,
   ) => Promise<void>,
   trace?: R14UiPostTrace,
-): Promise<R14UiPostReceipt> {
+  timeoutMs = 15_000,
+): Promise<R14UiPostReceipt & Readonly<{ idempotentReplay: boolean }>> {
   const url = `${origin}/control-plane-proxy${path}`;
   const target = new URL(url);
   let count = 0;
@@ -1216,10 +1218,10 @@ export async function captureR14UiPost(
       (response) =>
         exact(response.request()) &&
         new URL(response.url()).pathname === target.pathname,
-      { timeout: 15_000 },
+      { timeout: timeoutMs },
     );
     void waiting.catch(() => undefined);
-    await click();
+    await Promise.race([click(), routeFailure]);
     const response: Response = await Promise.race([waiting, routeFailure]);
     responseStatus = response.status();
     requireFact(
@@ -1259,17 +1261,36 @@ export async function captureR14UiPost(
             .digest("hex"),
       "r14-ui-post:response-body-binding-mismatch",
     );
+    const rawReplayHeader = new Headers(response.headers()).get(
+      "x-idempotent-replay",
+    );
+    const normalizedReplay = rawReplayHeader?.trim().toLowerCase();
+    requireFact(
+      normalizedReplay === undefined ||
+        normalizedReplay === "" ||
+        normalizedReplay === "true" ||
+        normalizedReplay === "false",
+      "r14-ui-post:idempotent-replay-header-invalid",
+    );
+    const idempotentReplay = normalizedReplay === "true";
     const receipt = {
       path: new URL(response.url()).pathname,
       status: response.status(),
       runtimeSha: response.headers()["x-drts-candidate-sha"],
       requestId: responseRequestId,
       idempotencyKey: custodied.idempotencyKey,
+      idempotentReplay,
       body: object(response.request().postDataJSON()),
       data: object(payload.data),
       meta: metaObj,
     };
-    await page.unroute(matcher, onRoute);
+    if (idempotentReplay) {
+      // Keep the route sealed so a replayed create can never be followed by a
+      // second POST on the same endpoint.
+      sealed = true;
+    } else {
+      await page.unroute(matcher, onRoute);
+    }
     traced?.verified({ status: responseStatus });
     return receipt;
   } catch (error) {
@@ -1283,6 +1304,110 @@ export async function captureR14UiPost(
     throw error;
   } finally {
     page.off("request", onRequest);
+  }
+}
+
+// The shared scanner scales to zero. While its engine loads (about 27 s
+// measured) every content PUT answers 503 DOCUMENT_SCANNER_UNAVAILABLE and the
+// page asks the user to retry, so the confirm POST is not sent. Same bound as
+// the shared upload helper.
+export const R14_SCANNER_COLD_START_BUDGET_MS = 60_000;
+const R14_UPLOAD_ATTEMPT_TIMEOUT_MS = 15_000;
+const R14_SCANNER_RETRY_DELAY_MS = 1_000;
+
+export type R14ScannerRetryOptions = Readonly<{
+  budgetMs?: number;
+  retryDelayMs?: number;
+  attemptTimeoutMs?: number;
+  now?: () => number;
+  wait?: (ms: number) => Promise<void>;
+}>;
+
+/**
+ * Re-click upload only while the content PUT returns 503 with error code
+ * DOCUMENT_SCANNER_UNAVAILABLE (scanner cold start), bounded by 60 s.
+ * Every other error fails immediately. Never retries draft creation or confirm POST.
+ */
+export async function clickUploadUntilScannerReady(
+  page: Pick<Page, "waitForResponse" | "waitForTimeout">,
+  origin: string,
+  submissionId: string,
+  click: () => Promise<void>,
+  options: R14ScannerRetryOptions = {},
+): Promise<void> {
+  const targetOrigin = new URL(origin).origin;
+  const basePath = `/control-plane-proxy/fleet-partner/supply-submissions/${encodeURIComponent(submissionId)}/documents`;
+  const uploadUrlPath = `${basePath}/upload-url`;
+  const contentPath = `${basePath}/content`;
+  const budgetMs = options.budgetMs ?? R14_SCANNER_COLD_START_BUDGET_MS;
+  const retryDelayMs = options.retryDelayMs ?? R14_SCANNER_RETRY_DELAY_MS;
+  const attemptTimeoutMs =
+    options.attemptTimeoutMs ?? R14_UPLOAD_ATTEMPT_TIMEOUT_MS;
+  const now = options.now ?? Date.now;
+  const wait = options.wait ?? ((ms: number) => page.waitForTimeout(ms));
+  const deadline = now() + budgetMs;
+
+  for (;;) {
+    const remaining = deadline - now();
+    if (remaining <= 0) {
+      throw new JourneyFailure(
+        "r14-ui-upload:scanner-not-ready-within-budget",
+        503,
+      );
+    }
+    const attemptTimeout = Math.min(attemptTimeoutMs, remaining);
+    const outcome = page.waitForResponse(
+      (response) => {
+        const url = new URL(response.url());
+        if (url.origin !== targetOrigin) return false;
+        const method = response.request().method();
+        if (method === "PUT" && url.pathname === contentPath) return true;
+        if (
+          method === "POST" &&
+          url.pathname === uploadUrlPath &&
+          (response.status() < 200 || response.status() >= 300)
+        ) {
+          return true;
+        }
+        return false;
+      },
+      { timeout: attemptTimeout },
+    );
+    void outcome.catch(() => undefined);
+    await click();
+    const response = await outcome;
+    if (response.request().method() === "POST") {
+      throw new JourneyFailure(
+        "r14-ui-upload:upload-intent-rejected",
+        response.status(),
+      );
+    }
+    const status = response.status();
+    if (status >= 200 && status < 300) return;
+    if (status !== 503) {
+      throw new JourneyFailure("r14-ui-upload:content-put-rejected", status);
+    }
+    const payload = await response.json().catch(() => null);
+    const errorCode =
+      payload !== null &&
+      typeof payload === "object" &&
+      (payload as { error?: unknown }).error !== null &&
+      typeof (payload as { error?: unknown }).error === "object"
+        ? (payload as { error: { code?: unknown } }).error.code
+        : undefined;
+    if (errorCode !== "DOCUMENT_SCANNER_UNAVAILABLE") {
+      throw new JourneyFailure(
+        "r14-ui-upload:content-put-503-not-scanner",
+        503,
+      );
+    }
+    if (now() + retryDelayMs >= deadline) {
+      throw new JourneyFailure(
+        "r14-ui-upload:scanner-not-ready-within-budget",
+        503,
+      );
+    }
+    await wait(retryDelayMs);
   }
 }
 
@@ -1608,11 +1733,11 @@ async function readOwnRenewalSubmissions(
 }
 
 /**
- * Read-only look at a draft write whose answer was lost. It never resends and
- * never resumes: a submission row carries no creator or run ID, and the Stage B
- * result needs the create response itself (its request ID and runtime SHA).
- * Even one draft proven to be ours by its creation audit is therefore only
- * reported, for the original card to settle.
+ * Read-only look at a draft write whose answer was lost or refused. It never
+ * resends, never resumes, and never infers ownership from actorId, revisionNo,
+ * or creation audit alone: two runs using the same Fleet actor share those
+ * values. Any single active draft observed without run-specific write proof is
+ * reported strictly as unattributed so it is never resumed or cleaned up as ours.
  */
 async function reconcileUnknownDraftWrite(
   ports: R14StageBPorts,
@@ -1624,36 +1749,21 @@ async function reconcileUnknownDraftWrite(
       await readOwnRenewalSubmissions(ports, submissionType, subjectId)
     ).filter((row) => ACTIVE_RENEWAL_STATUSES.has(String(row.status)));
     const submissionIds = active.map((row) => String(row.submissionId));
-    if (active.length !== 1)
+    if (active.length === 0)
       return {
         submissionType,
-        code:
-          active.length === 0
-            ? "WRITE_UNKNOWN_NONE_VISIBLE"
-            : "WRITE_UNKNOWN_MULTIPLE_ACTIVE",
+        code: "WRITE_UNKNOWN_NONE_VISIBLE",
         submissionIds,
       };
-    const draft = active[0]!;
-    const creations = await ports
-      .readAudit(submissionIds[0]!)
-      .then((audits) =>
-        audits.filter(
-          (audit) =>
-            audit.resourceId === submissionIds[0] &&
-            audit.actionName === "create_supply_submission_renewal",
-        ),
-      )
-      .catch(() => []);
-    const own =
-      draft.status === "draft" &&
-      draft.revisionNo === 1 &&
-      creations.length === 1 &&
-      creations[0]!.actorId === ports.fleetRole.actorId;
+    if (active.length > 1)
+      return {
+        submissionType,
+        code: "WRITE_UNKNOWN_MULTIPLE_ACTIVE",
+        submissionIds,
+      };
     return {
       submissionType,
-      code: own
-        ? "WRITE_UNKNOWN_OWN_DRAFT_VERIFIED"
-        : "WRITE_UNKNOWN_DRAFT_UNATTRIBUTED",
+      code: "WRITE_UNKNOWN_DRAFT_UNATTRIBUTED",
       submissionIds,
     };
   } catch {
@@ -2028,6 +2138,43 @@ async function executeR14StageBRenewalLifecycle(
           await reconcileUnknownDraftWrite(ports, submissionType, subjectId),
         );
       throw error;
+    }
+    const rawSub =
+      createdReceipt.data.submission &&
+      typeof createdReceipt.data.submission === "object"
+        ? (createdReceipt.data.submission as Record<string, unknown>)
+        : undefined;
+    const maybeSubmissionId =
+      typeof rawSub?.submissionId === "string" &&
+      SAFE_ID_RE.test(rawSub.submissionId)
+        ? rawSub.submissionId
+        : undefined;
+    if (createdReceipt.idempotentReplay === true) {
+      retain(
+        "REPLAYED_DRAFT_UNATTRIBUTED",
+        ...(maybeSubmissionId ? [maybeSubmissionId] : []),
+      );
+      steps.note({
+        status: createdReceipt.status,
+        ...(maybeSubmissionId ? { submissionId: maybeSubmissionId } : {}),
+      });
+      throw new JourneyFailure(
+        `r14-stage-b:${submissionType}:draft-create-idempotent-replay-unattributed`,
+        createdReceipt.status,
+      );
+    }
+    if (
+      createdReceipt.idempotentReplay !== undefined &&
+      createdReceipt.idempotentReplay !== false
+    ) {
+      retain(
+        "ACKNOWLEDGED_UNVERIFIED",
+        ...(maybeSubmissionId ? [maybeSubmissionId] : []),
+      );
+      throw new JourneyFailure(
+        `r14-stage-b:${submissionType}:draft-create-replay-header-invalid`,
+        createdReceipt.status,
+      );
     }
     retain("ACKNOWLEDGED_UNVERIFIED");
     const createdSub = object(createdReceipt.data.submission);
