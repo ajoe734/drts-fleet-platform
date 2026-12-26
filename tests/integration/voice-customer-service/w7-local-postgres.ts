@@ -15,7 +15,9 @@ export function w7PostgresTarget(env: NodeJS.ProcessEnv = process.env) {
     env.PGHOSTADDR ||
     env.PGSERVICE ||
     !url ||
-    !/^postgresql:\/\/postgres@127\.0\.0\.1:5432\/w7_test_[a-f0-9]{32}$/.test(url)
+    !/^postgresql:\/\/postgres@127\.0\.0\.1:5432\/w7_test_[a-f0-9]{32}$/.test(
+      url,
+    )
   )
     throw new Error(
       "W7_LOCAL_POSTGRES=1 requires an isolated loopback UV_BOOKING_TEST_DATABASE_URL outside CI.",
