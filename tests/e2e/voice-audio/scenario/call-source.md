@@ -102,7 +102,7 @@ tests/e2e/voice-audio/scenario/run-isolated.sh NEW_PRIVATE_EVIDENCE_DIRECTORY PB
 
 離線測試以可推進的時鐘及原始格式訊框執行正式模組。`ua-caller.test.mjs` 與 `seat-audio.test.mjs` 實際執行 `ua_caller.py` 與 `seat_ua.py`，只替代 PJSUA2 函式庫。
 
-`run-isolated.sh` 在只有 loopback 的容器內，用真 PJSUA2 與固定版 PBX 依序撥十四通。2026-12-26 在本 VM 全程實測 @TIME@，2026-12-25 負載平均 20 至 35 時為 5 分 55 秒。原有九通約 2 分半，其餘是新增的五通，因為正式響鈴為 20 秒，其中兩通要等它走完。時限因此由 270 秒調為 540 秒（PBX 530 秒、通話腳本 480 秒）。十四通放在同一次執行，任何一通失敗或沒有撥出，整次就失敗，不分組。解包前先以 [`verify_pbx.py`](../asterisk/isolated/verify_pbx.py) 核對套件，結果寫入證據目錄的 `pbx-package.json`。它的固定值跟著現行模組清單更新，其他版本的套件一律拒絕，本目錄不另存雜湊。前四通是兩輪對話、C04 的 1150 ms 插話、R05 在進度播報中插話、對端掛斷。另以封包獨立核對兩種插話的位置並確認通道清空。R05 沒有編造收據，因此預期停在第 3 步 `event_timeout`。assistant 是測試音，Voice API 與 provider 回應是替身，因此只證明 SIP、bridge、RTP、播音與掛斷的接線，不計任何案例通過。候選 SHA、結果與證據雜湊記在本卡 handoff。
+`run-isolated.sh` 在只有 loopback 的容器內，用真 PJSUA2 與固定版 PBX 依序撥十四通。2026-12-26 在本 VM 全程實測 5 分 19 秒，2026-12-25 負載平均 20 至 35 時為 5 分 55 秒。原有九通約 2 分半，其餘是新增的五通，因為正式響鈴為 20 秒，其中兩通要等它走完。時限因此由 270 秒調為 540 秒（PBX 530 秒、通話腳本 480 秒）。十四通放在同一次執行，任何一通失敗或沒有撥出，整次就失敗，不分組。解包前先以 [`verify_pbx.py`](../asterisk/isolated/verify_pbx.py) 核對套件，結果寫入證據目錄的 `pbx-package.json`。它的固定值跟著現行模組清單更新，其他版本的套件一律拒絕，本目錄不另存雜湊。前四通是兩輪對話、C04 的 1150 ms 插話、R05 在進度播報中插話、對端掛斷。另以封包獨立核對兩種插話的位置並確認通道清空。R05 沒有編造收據，因此預期停在第 3 步 `event_timeout`。assistant 是測試音，Voice API 與 provider 回應是替身，因此只證明 SIP、bridge、RTP、播音與掛斷的接線，不計任何案例通過。候選 SHA、結果與證據雜湊記在本卡 handoff。
 
 後十通是 VA-H08，由 PBX 呼叫另一支隔離的 PJSUA2 席位 UA，三種撥法分開列結果：
 

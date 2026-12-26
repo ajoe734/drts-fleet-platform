@@ -802,9 +802,9 @@ export function judgeFailedHandoff({
       "failure_accepted_after_withdrawal",
     );
     need(statuses.at(-1)?.status === "cancelled", "not_published_as_cancelled");
+    // Without an end there is no time either, and "seat_leg_remains" says so.
     need(
-      leg?.endedAtMs == null ||
-        seconds(withdrawal?.at_ms, leg.endedAtMs) <= WITHDRAWN_WITHIN_S,
+      !(seconds(withdrawal?.at_ms, leg?.endedAtMs) > WITHDRAWN_WITHIN_S),
       "seat_rang_on_after_withdrawal",
     );
   } else if (path === "relay_lost") {
