@@ -210,6 +210,49 @@ describe("TripExportPanel active job, scope, and download consistency under over
     expect(next.idempotencyKey).not.toBe(first.idempotencyKey);
   });
 
+  it("submits a fresh request after remounting the form following an audit outage", async () => {
+    const create = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        jsonResponse(503, {
+          error: { code: "AGENCY_ACCESS_AUDIT_UNAVAILABLE" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(200, { data: { job_id: JOB_A, status: "pending" } }),
+      );
+    global.fetch = create;
+    const submit = () => {
+      const form = render(
+        React.createElement(TripExportPanel, {
+          initialScope: { orderId: SHARED_ORDER_A },
+          locale: "en",
+        }),
+      );
+      fireEvent.change(screen.getByLabelText("Export Purpose (Required)"), {
+        target: { value: "Trip review" },
+      });
+      fireEvent.click(
+        screen.getByRole("button", { name: "Create Export Job" }),
+      );
+      return form;
+    };
+    const first = submit();
+    await screen.findByRole("alert");
+    expect(screen.queryByText(JOB_A)).toBeNull();
+    first.unmount();
+    submit();
+    await screen.findByText(JOB_A);
+    const [original, retry] = create.mock.calls.map(([, init]) =>
+      JSON.parse(String(init?.body)),
+    );
+    expect(retry).toEqual({
+      ...original,
+      idempotencyKey: expect.any(String),
+    });
+    expect(retry.idempotencyKey).not.toBe(original.idempotencyKey);
+  });
+
   it("starts a separate export when the purpose or scope changes after a failed create", async () => {
     const create = vi
       .fn<typeof fetch>()
