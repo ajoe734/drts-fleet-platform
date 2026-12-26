@@ -2118,11 +2118,14 @@ jobs:
 
       - name: Resolve voice-media-worker secret mounts
         id: voice_media_worker_secrets
+        env:
+          DEV_VOICE_OPENAI_KEY_VERSION: ${{ vars.DEV_VOICE_OPENAI_KEY_VERSION }}
         run: |
           set -euo pipefail
           ./operations/deployment/resolve-voice-media-worker-secret-mounts.sh \
             "${{ needs.prepare.outputs.secret_prefix }}" \
-            "${{ needs.prepare.outputs.project_id }}" >> "$GITHUB_OUTPUT"
+            "${{ needs.prepare.outputs.project_id }}" \
+            "${DEV_VOICE_OPENAI_KEY_VERSION:-}" >> "$GITHUB_OUTPUT"
 
       - name: Deploy — voice-media-worker
         run: |
