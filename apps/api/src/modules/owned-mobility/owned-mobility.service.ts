@@ -22327,9 +22327,21 @@ export class OwnedMobilityService
       };
     }
 
+    // Tenant approval leaves the original reservation in "created". Opening
+    // the confirmation window changes only its queue projection.
+    const approvedEnterpriseBooking =
+      order.status === "created" &&
+      order.businessDispatchSubtype === "enterprise_dispatch" &&
+      Boolean(order.bookingId) &&
+      order.approvalState === "approved" &&
+      !complianceGates.some((gate) =>
+        gate.impacts.some(
+          (impact) => impact.stage === "dispatch" && impact.effect === "blocked",
+        ),
+      );
     if (
       order.dispatchSemantics === "reservation" &&
-      order.status === "ready_for_dispatch" &&
+      (order.status === "ready_for_dispatch" || approvedEnterpriseBooking) &&
       order.reservationHoldStatus === "requested" &&
       this.isWithinConfirmationWindow(order, now)
     ) {

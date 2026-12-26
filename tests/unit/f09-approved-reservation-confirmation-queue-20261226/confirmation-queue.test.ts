@@ -33,21 +33,34 @@ async function setup() {
     approvalMode: "any_of",
     approvers: [{ kind: "tenant_finance_admin" }],
   });
-  const api = new OwnedMobilityController(mobility, mobility.getIdempotencyService());
-  const booking = await mobility.createTenantBooking({
-    ...command("enterprise_dispatch"),
-    reservationWindowStart: "2026-12-26T16:20:00.000Z",
-    reservationWindowEnd: "2026-12-26T16:50:00.000Z",
-  }, TENANT, admin);
+  const api = new OwnedMobilityController(
+    mobility,
+    mobility.getIdempotencyService(),
+  );
+  const booking = await mobility.createTenantBooking(
+    {
+      ...command("enterprise_dispatch"),
+      reservationWindowStart: "2026-12-26T16:20:00.000Z",
+      reservationWindowEnd: "2026-12-26T16:50:00.000Z",
+    },
+    TENANT,
+    admin,
+  );
   const { orderId, bookingId } = booking;
   expect(mobility.getOrder(orderId).approvalState).toBe("pending");
 
   async function approve() {
     const [request] = mobility.getOrder(orderId).approvalRequestIds;
-    await mobility.approveTenantBookingApprovalRequest(TENANT, request!, finance, null, {});
+    await mobility.approveTenantBookingApprovalRequest(
+      TENANT,
+      request!,
+      finance,
+      null,
+      {},
+    );
   }
   async function read() {
-    const rows = (await api.listOrders(undefined, "7")).data.items.filter(
+    const rows = (await api.listOrders(undefined, "30")).data.items.filter(
       (row) => row.orderId === orderId,
     );
     const detail = (await api.getOrder(orderId)).data;
@@ -58,21 +71,141 @@ async function setup() {
   return { api, mobility, orderId, bookingId, approve, read };
 }
 
-it.each(["before", "during"])("projects approval %s the Taipei confirmation window", async (when) => {
-  const { approve, read } = await setup();
-  if (when === "before") await approve();
-  vi.setSystemTime(opens - 1);
-  expect(await read()).toMatchObject(outside);
+it.each(["before", "during"])(
+  "projects approval %s the Taipei confirmation window",
+  async (when) => {
+    const { approve, read } = await setup();
+    if (when === "before") await approve();
+    vi.setSystemTime(opens - 1);
+    expect(await read()).toMatchObject(outside);
+    vi.setSystemTime(opens);
+    if (when === "during") {
+      expect(await read()).toMatchObject({
+        ...outside,
+        approvalState: "pending",
+      });
+      vi.setSystemTime(opens + 15_000);
+      await approve();
+    }
+    expect(await read()).toMatchObject({
+      approvalState: "approved",
+      status: "created",
+      reservationHoldStatus: "requested",
+      ...inside,
+    });
+  },
+);
+
+it("leaves manual dispatch in control and never duplicates an assignment on refresh", async () => {
+  const { api, mobility, orderId, approve, read } = await setup();
   vi.setSystemTime(opens);
-  if (when === "during") {
-    expect(await read()).toMatchObject({ ...outside, approvalState: "pending" });
-    vi.setSystemTime(opens + 15_000);
-    await approve();
-  }
-  expect(await read()).toMatchObject({
-    approvalState: "approved",
-    status: "created",
-    reservationHoldStatus: "requested",
-    ...inside,
+  await expect(
+    api.dispatchOrder(orderId, { mode: "auto" }, undefined, "pending"),
+  ).rejects.toMatchObject({ code: "BOOKING_APPROVAL_PENDING" });
+  await approve();
+  const first = await read();
+  expect(first).toMatchObject(inside);
+  expect(await read()).toEqual(first);
+  expect(mobility.listDispatchJobs()).toHaveLength(0);
+  expect(mobility.getDispatchAssignmentsForOrder(orderId)).toHaveLength(0);
+  expect(mobility.getDriverTasksForOrder(orderId)).toHaveLength(0);
+
+  const { data: job } = await api.dispatchOrder(
+    orderId,
+    { mode: "auto" },
+    undefined,
+    "open",
+  );
+  expect(job.status).toBe("reserved");
+  expect(await read()).toMatchObject({ ...outside, status: "preassigned" });
+  const assign = () =>
+    api.assignDispatch(
+      {
+        dispatchJobId: job.dispatchJobId,
+        vehicleId: "vehicle-accept-001",
+        driverId: "driver-accept-001",
+      },
+      undefined,
+      "assign",
+    );
+  const { data: assigned } = await assign();
+  expect(await read()).toMatchObject({ ...outside, status: "assigned" });
+  expect((await assign()).data.taskId).toBe(assigned.taskId);
+  expect(await read()).toMatchObject(outside);
+  expect(mobility.listDispatchJobs()).toHaveLength(1);
+  expect(mobility.getDispatchAssignmentsForOrder(orderId)).toHaveLength(1);
+  expect(mobility.getDriverTasksForOrder(orderId)).toHaveLength(1);
+});
+
+it.each(["reject", "cancel"])(
+  "does not queue an order after %s",
+  async (action) => {
+    const { mobility, orderId, bookingId, approve, read } = await setup();
+    if (action === "reject") {
+      const [request] = mobility.getOrder(orderId).approvalRequestIds;
+      await mobility.rejectTenantBookingApprovalRequest(
+        TENANT,
+        request!,
+        finance,
+        null,
+        { reasonCode: "budget_exceeded", reasonNote: "Over budget" },
+      );
+    } else {
+      await approve();
+      await mobility.cancelTenantBooking(TENANT, bookingId, {
+        reason: "Plans changed",
+      });
+    }
+    vi.setSystemTime(opens);
+    expect(await read()).toMatchObject({ ...outside, status: "cancelled" });
+    expect(mobility.listDispatchJobs()).toHaveLength(0);
+  },
+);
+
+it("uses the rescheduled pickup and the new approval across midnight", async () => {
+  const { mobility, bookingId, approve, read } = await setup();
+  await approve();
+  await mobility.updateTenantBooking(
+    TENANT,
+    bookingId,
+    {
+      reservationWindowStart: "2026-12-26T17:20:00.000Z",
+      reservationWindowEnd: "2026-12-26T17:50:00.000Z",
+    },
+    admin,
+  );
+  expect(await read()).toMatchObject({ approvalState: "pending" });
+  await approve();
+  vi.setSystemTime(opens);
+  expect(await read()).toMatchObject(outside);
+  vi.setSystemTime(opens + 3_600_000);
+  expect(await read()).toMatchObject(inside);
+});
+
+it("recomputes the queue on a fresh service reading a pre-window snapshot", async () => {
+  const { approve, read, orderId } = await setup();
+  await approve();
+  const saved = await read();
+  expect(saved).toMatchObject(outside);
+  const { mobility } = harness();
+  // Only storage is simulated. Both committed reads go through cloneOrder.
+  Object.assign(mobility, {
+    ownedMobilityRepository: {
+      isEnabled: () => true,
+      listOrdersForRead: async () => [structuredClone(saved)],
+      findOrderById: async (id: string) =>
+        id === orderId ? structuredClone(saved) : null,
+    },
   });
+  const api = new OwnedMobilityController(
+    mobility,
+    mobility.getIdempotencyService(),
+  );
+  vi.setSystemTime(opens);
+  const detail = (await api.getOrder(orderId)).data;
+  expect(detail).toMatchObject({ orderId, ...inside });
+  expect((await api.listOrders()).data.items).toEqual([detail]);
+  expect(mobility.listDispatchJobs()).toHaveLength(0);
+  expect(mobility.listDriverTasks()).toHaveLength(0);
+  expect(mobility.getDispatchAssignmentsForOrder(orderId)).toHaveLength(0);
 });
