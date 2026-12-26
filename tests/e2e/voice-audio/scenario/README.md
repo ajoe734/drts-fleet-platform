@@ -851,3 +851,22 @@ Node v22.23.2 限時 `timeout 150s node --test --test-reporter=tap tests/e2e/voi
 | C03 v2 r2 在更正回應完成前借 r1 的新版 prepare                         | `verification.mjs:matchingRoundPreparation` 綁相同最新 present 與本輪 correction response、prepare；`correctionResponsePrecedesNextPrepare`、lifecycle `missingInitialOrRoundPreparation`／`missingRoundTools` 共用。                                                                            | `split` 原單通/lifecycle/aggregate 誤通 → 全拒；`bound`、`omit` 拒；`valid` 更正後 r2 及合法 prepare 通過。原 v1/v2、純 proposal 與非矛盾選填省略的回歸維持。                                       | `{red,green}.log`；真更正請求與後端工具待原卡 hosted。 |
 
 本 VM 只跑限時離線 unit／靜態檢查，不啟動產品服務、SIP UA、PBX、DB、browser 或 Docker。Node v22.23.2 限時 scenario **186/186**、關聯 **750/750**，均 0 fail/skip/cancel（`timeout 150s node --test --test-reporter=tap tests/e2e/voice-audio/scenario/*.test.mjs`、`timeout 210s node --test --test-reporter=tap tests/e2e/voice-audio/{scenario,case-map,ci,compose,evidence}/*.test.mjs tests/fixtures/voice-audio-e2e/corpus.test.mjs`）；雙檔 syntax／ESLint `--max-warnings=0`、三檔 Prettier、`git diff --check` 各 exit 0；增量 `.local/voice-e2e-scenario-001-dev-3-99d76bd/{scenario,related,lint}.log`。舊 SHA 99d76bd CI 50671454309 queued、50671454443 in_progress（各單查，非新候選）。新 SHA hosted CI、同 SHA 獨審、merge 與原卡外部驗收仍待續。
+
+---
+
+## VOICE-COMPOSE-GAP1-APIDB-SCENARIO-20261226：DEV-29 缺口① 錄音政策綁定、告知後按鍵與真 PBX 成對錄音閉合
+
+承接 `VOICE-E2E-COMPOSE-001-DEV-29`（`561dc8985e`）定位之缺口①，僅修改授權的 5 個檔案：`tests/e2e/voice-audio/api-db/{run-fixture.ts,fixture.hosted.test.ts}` 與 `tests/e2e/voice-audio/scenario/{ua-caller.mjs,ua_caller.py,README.md}`（未改動 `ua-caller.test.mjs`、`compose/` 或產品碼）。
+
+### 契約與變更摘要
+
+- **`api-db/run-fixture.ts`**：新增匯出 `VoiceAudioSyntheticRecording` 與 `VoiceAudioSeedOptions`，`seedVoiceAudioRun(run, syntheticRecording?, options?)` 支援以 `providerAccountId`（例如 `"spike-endpoint"`）同時綁定 `voice.line_binding` 與 `voice.route_profile.recording_policy.scope.providerAccountIds`；維持既有 1/2 參數相容。寫入前 fail-closed 拒絕空白／含空白 `providerAccountId`、雙端衝突及空白 `consentEvidenceRef`/`disclosureTextVersion`，且不將 `providerAccountId` 寫入 `recording_policy` jsonb。
+- **`api-db/fixture.hosted.test.ts`**：維持單一 `it(...)` 與單行 `voice-audio-d1` stdout 收據以符合 `.github/workflows/ci.yml` 契約。既有未配置錄音的 `primary` 斷言 `recordingEligible === false` 與 `recordingNotice === undefined`；另開獨立暫存庫執行 `verifySpikeEndpointRecordingDispatch`，驗證 `spike-endpoint` 錄音政策不再為 `not_configured`、`resolveRecordingEligibility` 正反例、`admitCall` 回傳完整 `recordingNotice`、`issueRecordingAuthority` 與 `verifyPairedRecordingDisclosure` 正反例、同通掛斷前 `request_dispatch` 依 `VOICE_DISPATCH_WAITING_FOR_RECORDING` 暫緩且 `jobs/offers/tasks=0`、同通掛斷＋同腿 closure＋`finalize_recording` 後喚醒 `request_dispatch` 產出 `1 job / 1 offer / 1 task` 與 `recording_bound`，最後確認暫存庫已刪除並寫入收據 `spikeEndpointRecording`。
+- **`scenario/ua_caller.py`**：保留既有 `play`/`hangup` 與觀測事件，新增 `DTMF_DIGITS`、`validate_dtmf`、`send_dtmf`（於 PJSUA2 主執行緒以 `PJSUA_DTMF_METHOD_RFC2833` 送出）、`SpeechDetector.completed_ids`、`after_speech_id` 閘門（未聽完指定 speech 前拒絕送鍵），以及 `hangup_pending` 延後至 DTMF 送出時長完成才掛斷。
+- **`scenario/ua-caller.mjs`**：保留 `createUaCaller` 既有介面，新增 `sendDtmf`、`dtmfSent`、`sendNoticeConsent`（須先收到 `speech_ended` 並通過 `matchesHeardNoticeAudio` 才會送鍵），以及兩個純函式：
+  - `matchesHeardNoticeAudio(heardWavBytes, expectedNoticeUlaw, options?)`：驗證 8 kHz/mono/16-bit PCM RIFF/WAVE、活躍區間時長比與粗到細正規化互相關係數。
+  - `verifyNoticeDtmfAndPairedClosure(input)`：嚴格驗證同通 `callId`、`carrierChannelId`、`carrierLegId`、`asteriskId`、告知音檔與播放完成時間、ARI `ChannelDtmfReceived` 晚於告知結束，以及雙向（`in`/`out`）已關閉之真 PBX 成對錄音；顯式拒絕 `allowSyntheticD1: true`、`simulated: true`、`source !== "pbx_paired_recording"` 與 `asteriskEvidence !== true`（不得以另跑 D1 1/1 冒充同通證據）。
+
+### 驗證結果（待補真 PBX 與最終 SHA）
+
+待執行真 Asterisk 22.12.0 + PJSUA2 2.17 隔離探針與 `scenario/run-isolated.sh` 後補齊完整 §0.7 表格。
