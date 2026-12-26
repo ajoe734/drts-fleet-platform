@@ -180,7 +180,13 @@ export async function listenProvider({
             // smoke step calls the read-only knowledge tool on this wire.
             const reply = JSON.parse(data);
             if (reply.type === "response.function_call_arguments.done") {
-              reply.name = "search_service_knowledge";
+              if (state.rewrite || reply.name !== "request_handoff")
+                return fail();
+              state.rewrite = {
+                from: reply.name,
+                to: "search_service_knowledge",
+              };
+              reply.name = state.rewrite.to;
               reply.arguments = JSON.stringify({ query: "如何查詢服務時間？" });
               data = JSON.stringify(reply);
             }
