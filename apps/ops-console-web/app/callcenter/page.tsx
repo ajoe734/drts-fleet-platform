@@ -668,6 +668,52 @@ function compareCallSessionPriority(
   return new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime();
 }
 
+type LocallyOpenedSessionEntry = {
+  session: RuntimeSessionRecord;
+  confirmedAtSeq: number;
+};
+
+function pruneLocallyOpenedSessions(
+  current: ReadonlyMap<string, LocallyOpenedSessionEntry>,
+  appliedSessionsSeq: number,
+): ReadonlyMap<string, LocallyOpenedSessionEntry> {
+  if (current.size === 0) {
+    return current;
+  }
+  let changed = false;
+  const next = new Map<string, LocallyOpenedSessionEntry>();
+  for (const [callId, entry] of current.entries()) {
+    if (entry.confirmedAtSeq >= appliedSessionsSeq) {
+      next.set(callId, entry);
+    } else {
+      changed = true;
+    }
+  }
+  return changed ? next : current;
+}
+
+function mergeSessionsWithLocallyOpened(
+  serverSessions: RuntimeSessionRecord[],
+  locallyOpened: ReadonlyMap<string, LocallyOpenedSessionEntry>,
+): RuntimeSessionRecord[] {
+  if (locallyOpened.size === 0) {
+    return serverSessions;
+  }
+  const serverCallIds = new Set(
+    serverSessions.map((session) => session.callId),
+  );
+  const missingLocal: RuntimeSessionRecord[] = [];
+  for (const [callId, entry] of locallyOpened.entries()) {
+    if (!serverCallIds.has(callId)) {
+      missingLocal.push(entry.session);
+    }
+  }
+  if (missingLocal.length === 0) {
+    return serverSessions;
+  }
+  return [...missingLocal, ...serverSessions];
+}
+
 function getApiErrorStatusCode(error: unknown): number | null {
   if (error instanceof ApiClientError) {
     return error.statusCode;
@@ -1173,7 +1219,15 @@ export default function CallcenterPage() {
   const resolveErrorMessage = (error: unknown) =>
     error instanceof Error ? error.message : t("common.unknown");
 
-  const [sessions, setSessions] = useState<RuntimeSessionRecord[]>([]);
+  const [serverSessions, setServerSessions] = useState<RuntimeSessionRecord[]>(
+    [],
+  );
+  const [locallyOpenedSessions, setLocallyOpenedSessions] = useState<
+    ReadonlyMap<string, LocallyOpenedSessionEntry>
+  >(() => new Map());
+  const locallyOpenedSessionsRef = useRef<
+    ReadonlyMap<string, LocallyOpenedSessionEntry>
+  >(new Map());
   const [sessionsLoaded, setSessionsLoaded] = useState(false);
   const [sessionReadPermissionDenied, setSessionReadPermissionDenied] =
     useState(false);
@@ -1322,6 +1376,11 @@ export default function CallcenterPage() {
     [],
   );
   const deferredQuery = useDeferredValue(query.trim().toLowerCase());
+
+  const sessions = useMemo(
+    () => mergeSessionsWithLocallyOpened(serverSessions, locallyOpenedSessions),
+    [serverSessions, locallyOpenedSessions],
+  );
 
   const sessionResources = useMemo(
     () =>
@@ -1525,6 +1584,7 @@ export default function CallcenterPage() {
   const openSessionSessionsUnavailable = !sessionsLoaded;
   const openSessionEntryDisabled =
     openSessionPermissionDenied || openSessionSessionsUnavailable;
+  const intakeVisible = showIntake && !openSessionEntryDisabled;
   // One active session per agent: a colleague's, an unassigned or an AI call
   // must not stop this agent from answering.
   const intakeAgentId = intakeForm.agentId?.trim() ?? "";
@@ -1887,7 +1947,19 @@ export default function CallcenterPage() {
       if (applyState) {
         sessionsStateAppliedSeqRef.current = sessionsSeq;
         const nextSessions = nextSessionsEnvelope.items ?? [];
-        setSessions(nextSessions);
+        const nextLocallyOpened = pruneLocallyOpenedSessions(
+          locallyOpenedSessionsRef.current,
+          sessionsSeq,
+        );
+        if (nextLocallyOpened !== locallyOpenedSessionsRef.current) {
+          locallyOpenedSessionsRef.current = nextLocallyOpened;
+          setLocallyOpenedSessions(nextLocallyOpened);
+        }
+        const mergedSessions = mergeSessionsWithLocallyOpened(
+          nextSessions,
+          nextLocallyOpened,
+        );
+        setServerSessions(nextSessions);
         setSessionsLoaded(true);
         setSessionReadPermissionDenied(false);
         setUnverifiedOpenAgents((current) => {
@@ -1907,7 +1979,7 @@ export default function CallcenterPage() {
           nextSessionsEnvelope.emptyState?.nextAction ?? null,
         );
 
-        const sorted = [...nextSessions].sort(compareCallSessionPriority);
+        const sorted = [...mergedSessions].sort(compareCallSessionPriority);
         setSelectedCallId(
           (currentSelectedCallId) =>
             sorted.find((session) => session.callId === preferredCallId)
@@ -2428,7 +2500,7 @@ export default function CallcenterPage() {
             disabled={openSessionEntryDisabled}
             variant="primary"
           >
-            {showIntake
+            {intakeVisible
               ? t("callcenter.hideIntake")
               : getActionLabel(t, "open_call_session")}
           </CanvasBtn>,
@@ -2654,7 +2726,7 @@ export default function CallcenterPage() {
           />
         ) : null}
 
-        {showIntake ? (
+        {intakeVisible ? (
           <CanvasCard
             theme={theme}
             title={t("callcenter.newIntake")}
@@ -2704,21 +2776,20 @@ export default function CallcenterPage() {
                         ...created,
                         agentId: created.agentId?.trim() || submittedAgentId,
                       };
-                      const postSeq = ++sessionsRequestSeqRef.current;
-                      sessionsStateAppliedSeqRef.current = postSeq;
-                      sessionsHealthAppliedSeqRef.current = postSeq;
+                      const confirmedAtSeq = ++sessionsRequestSeqRef.current;
                       writePermissionAppliedSeqRef.current =
                         ++writePermissionSeqRef.current;
                       sessionWritePermissionDeniedRef.current = false;
                       setSessionWritePermissionDenied(false);
-                      setSessions((current) => [
-                        confirmedSession,
-                        ...current.filter(
-                          (session) =>
-                            session.callId !== confirmedSession.callId,
-                        ),
-                      ]);
-                      setSessionsLoaded(true);
+                      const nextLocallyOpened = new Map(
+                        locallyOpenedSessionsRef.current,
+                      );
+                      nextLocallyOpened.set(confirmedSession.callId, {
+                        session: confirmedSession,
+                        confirmedAtSeq,
+                      });
+                      locallyOpenedSessionsRef.current = nextLocallyOpened;
+                      setLocallyOpenedSessions(nextLocallyOpened);
                       setUnverifiedOpenAgents((current) => {
                         if (!current.has(submittedAgentId)) {
                           return current;
@@ -2747,7 +2818,6 @@ export default function CallcenterPage() {
                         setSessionWritePermissionDenied(true);
                       } else if (isUncertainOpenSessionOutcomeError(openError)) {
                         const uncertainSeq = ++sessionsRequestSeqRef.current;
-                        sessionsStateAppliedSeqRef.current = uncertainSeq;
                         const verifyAfterSeq = uncertainSeq + 1;
                         setUnverifiedOpenAgents((current) => {
                           const next = new Map(current);

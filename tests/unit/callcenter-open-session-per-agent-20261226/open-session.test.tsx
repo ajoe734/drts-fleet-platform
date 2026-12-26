@@ -2080,4 +2080,586 @@ describe("one active call work session per agent", () => {
     await waitFor(() => expect(opened).toHaveLength(1));
     expect(opened[0]).toMatchObject({ agentId: ME });
   }, 15000);
+
+  it("keeps held GET sessions 200 active agent-me block across intervening agent-other POST 201 and GET 503, preserves agent-other, and allows third agent", async () => {
+    const queue: Array<() => Response | Promise<Response>> = [];
+    const { opened, mutations, sessions, getSessionReads } = await mount({
+      sessions: [],
+      sessionsResponse: async (currentSessions) => {
+        const next = queue.shift();
+        if (next) {
+          return await next();
+        }
+        return Response.json({ data: { items: currentSessions } });
+      },
+      openSessionResponse: async (command, currentSessions) => {
+        opened.push(command);
+        const callSeq = currentSessions.length + 1;
+        const created = makeSession({
+          callId: `CALL-20260410-00000${callSeq}`,
+          agentId: String(command.agentId),
+          callerPhone: String(command.callerPhone),
+          callType:
+            (command.callType as CallSessionRecord["callType"]) ?? "booking",
+          agentIdentityAnnounced: Boolean(command.agentIdentityAnnounced),
+          status: "active",
+        });
+        currentSessions.push(created);
+        return Response.json({ data: created }, { status: 201 });
+      },
+    });
+    await screen.findByText(copy("callcenter.emptyState.noData.title"));
+
+    const controls = await fillAgent("agent-other", openButtons()[1]!);
+    fireEvent.change(controls.form.querySelector("select")!, {
+      target: { value: "complaint" },
+    });
+    const checkbox = controls.form.querySelector<HTMLInputElement>(
+      'input[type="checkbox"]',
+    )!;
+    fireEvent.click(checkbox);
+    expect(controls.submit).toHaveProperty("disabled", false);
+
+    // Server creates an active session for ME before GET #2 is issued.
+    const existingMe = makeSession({
+      callId: "CALL-20260410-000001",
+      agentId: ME,
+      callerPhone: "0900000777",
+      status: "active",
+    });
+    sessions.push(existingMe);
+
+    // Hold GET #2 (200 containing active ME session).
+    let resolveGet2!: (response: Response) => void;
+    queue.push(
+      () =>
+        new Promise<Response>((resolveResponse) => {
+          resolveGet2 = resolveResponse;
+        }),
+    );
+    const readsBeforeGet2 = getSessionReads();
+    fireEvent.click(
+      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
+    );
+    await waitFor(() =>
+      expect(getSessionReads()).toBeGreaterThan(readsBeforeGet2),
+    );
+
+    // Post-POST GET #3 will fail with 503.
+    queue.push(() =>
+      Response.json(
+        {
+          error: {
+            code: "POST_REFRESH_503",
+            message: "Post-open sessions 503",
+          },
+        },
+        { status: 503 },
+      ),
+    );
+
+    // Submit agent-other -> POST 201 CALL-20260410-000002, then GET #3 fails 503.
+    fireEvent.submit(controls.form);
+    await screen.findAllByText("CALL-20260410-000002", { exact: false });
+    await screen.findByText("Post-open sessions 503", { exact: false });
+    expect(mutations).toHaveLength(1);
+    expect(opened).toHaveLength(1);
+
+    // Release held GET #2 (200 [000001]).
+    resolveGet2(Response.json({ data: { items: [existingMe] } }));
+    await screen.findAllByText("CALL-20260410-000001", { exact: false });
+    // Stale GET #2 must NOT wipe locally confirmed CALL-20260410-000002.
+    expect(
+      screen.getAllByText("CALL-20260410-000002", { exact: false }).length,
+    ).toBeGreaterThan(0);
+
+    // Reopen intake from header and enter padded agent-me -> must be blocked.
+    const reopened = await fillAgent(`  ${ME}  `, openButton());
+    expect(reopened.submit).toHaveProperty("disabled", true);
+    expect(
+      screen.getByText(copy("callcenter.intake.blockedByActiveSession")),
+    ).toBeTruthy();
+    fireEvent.submit(reopened.form);
+    await Promise.resolve();
+    expect(mutations).toHaveLength(1);
+    expect(opened).toHaveLength(1);
+
+    // agent-other must remain blocked as active.
+    fireEvent.change(reopened.agent, { target: { value: "agent-other" } });
+    expect(reopened.submit).toHaveProperty("disabled", true);
+    expect(
+      screen.getByText(copy("callcenter.intake.blockedByActiveSession")),
+    ).toBeTruthy();
+    fireEvent.submit(reopened.form);
+    await Promise.resolve();
+    expect(mutations).toHaveLength(1);
+    expect(opened).toHaveLength(1);
+
+    // Third agent can still open.
+    fireEvent.change(reopened.agent, { target: { value: "agent-third" } });
+    expect(reopened.submit).toHaveProperty("disabled", false);
+    expect(screen.getByText(copy("callcenter.intake.ready"))).toBeTruthy();
+    fireEvent.submit(reopened.form);
+    await waitFor(() => expect(opened).toHaveLength(2));
+    expect(opened[1]).toMatchObject({ agentId: "agent-third" });
+    await screen.findAllByText("CALL-20260410-000003", { exact: false });
+
+    // Recovery GET clears 503 error and all 3 active sessions remain intact.
+    const readsBeforeRecover = getSessionReads();
+    fireEvent.click(
+      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
+    );
+    await waitFor(() =>
+      expect(getSessionReads()).toBeGreaterThan(readsBeforeRecover),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByText("Post-open sessions 503", { exact: false }),
+      ).toBeNull(),
+    );
+    expect(sessions).toHaveLength(3);
+    expect(
+      sessions.map((item) => [item.callId, item.agentId, item.status]),
+    ).toEqual([
+      ["CALL-20260410-000001", ME, "active"],
+      ["CALL-20260410-000002", "agent-other", "active"],
+      ["CALL-20260410-000003", "agent-third", "active"],
+    ]);
+  }, 15000);
+
+  it("keeps held GET sessions 200 active agent-me block across intervening agent-other uncertain 503 POST and verification GET 503, keeps agent-other unverified, and allows third agent", async () => {
+    const queue: Array<() => Response | Promise<Response>> = [];
+    const { opened, mutations, sessions, getSessionReads } = await mount({
+      sessions: [],
+      sessionsResponse: async (currentSessions) => {
+        const next = queue.shift();
+        if (next) {
+          return await next();
+        }
+        return Response.json({ data: { items: currentSessions } });
+      },
+      openSessionResponse: async (command, currentSessions, attempt) => {
+        if (attempt === 1) {
+          return Response.json(
+            {
+              error: {
+                code: "OPEN_503",
+                message: "Open session outcome uncertain",
+              },
+            },
+            { status: 503 },
+          );
+        }
+        opened.push(command);
+        const created = makeSession({
+          callId: "CALL-20260410-000002",
+          agentId: String(command.agentId),
+          callerPhone: String(command.callerPhone),
+          status: "active",
+        });
+        currentSessions.push(created);
+        return Response.json({ data: created }, { status: 201 });
+      },
+    });
+    await screen.findByText(copy("callcenter.emptyState.noData.title"));
+
+    const controls = await fillAgent("agent-other", openButtons()[1]!);
+
+    // Server creates an active session for ME before GET #2 is issued.
+    const existingMe = makeSession({
+      callId: "CALL-20260410-000001",
+      agentId: ME,
+      callerPhone: "0900000777",
+      status: "active",
+    });
+    sessions.push(existingMe);
+
+    // Hold GET #2 (200 [000001]).
+    let resolveGet2!: (response: Response) => void;
+    queue.push(
+      () =>
+        new Promise<Response>((resolveResponse) => {
+          resolveGet2 = resolveResponse;
+        }),
+    );
+    const readsBeforeGet2 = getSessionReads();
+    fireEvent.click(
+      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
+    );
+    await waitFor(() =>
+      expect(getSessionReads()).toBeGreaterThan(readsBeforeGet2),
+    );
+
+    // Verification GET #3 fails with 503.
+    queue.push(() =>
+      Response.json(
+        {
+          error: {
+            code: "VERIFY_503",
+            message: "Verification sessions 503",
+          },
+        },
+        { status: 503 },
+      ),
+    );
+
+    // Submit agent-other -> POST 503 (uncertain), then verification GET #3 fails 503.
+    fireEvent.submit(controls.form);
+    await waitFor(() => expect(mutations).toHaveLength(1));
+    await screen.findByText("Verification sessions 503", { exact: false });
+    expect(controls.submit).toHaveProperty("disabled", true);
+
+    // Release held GET #2 (200 [000001]).
+    resolveGet2(Response.json({ data: { items: [existingMe] } }));
+    await screen.findAllByText("CALL-20260410-000001", { exact: false });
+
+    // agent-other must remain unverified-disabled (stale GET #2 must NOT clear it).
+    expect(controls.submit).toHaveProperty("disabled", true);
+    expect(screen.queryByText(copy("callcenter.intake.ready"))).toBeNull();
+    fireEvent.submit(controls.form);
+    await Promise.resolve();
+    expect(mutations).toHaveLength(1);
+    expect(opened).toHaveLength(0);
+
+    // Switching to padded agent-me must be blocked by active session.
+    fireEvent.change(controls.agent, { target: { value: `  ${ME}  ` } });
+    expect(controls.submit).toHaveProperty("disabled", true);
+    expect(
+      screen.getByText(copy("callcenter.intake.blockedByActiveSession")),
+    ).toBeTruthy();
+    fireEvent.submit(controls.form);
+    await Promise.resolve();
+    expect(mutations).toHaveLength(1);
+    expect(opened).toHaveLength(0);
+
+    // Third agent can still open immediately.
+    fireEvent.change(controls.agent, { target: { value: "agent-third" } });
+    expect(controls.submit).toHaveProperty("disabled", false);
+    expect(screen.getByText(copy("callcenter.intake.ready"))).toBeTruthy();
+    fireEvent.submit(controls.form);
+    await waitFor(() => expect(opened).toHaveLength(1));
+    expect(opened[0]).toMatchObject({ agentId: "agent-third" });
+
+    // Recovery GET confirms agent-other was not created and clears unverified lock.
+    const readsBeforeRecover = getSessionReads();
+    fireEvent.click(
+      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
+    );
+    await waitFor(() =>
+      expect(getSessionReads()).toBeGreaterThan(readsBeforeRecover),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByText("Verification sessions 503", { exact: false }),
+      ).toBeNull(),
+    );
+    const recoveredOther = await fillAgent("agent-other", openButton());
+    expect(recoveredOther.submit).toHaveProperty("disabled", false);
+    expect(screen.getByText(copy("callcenter.intake.ready"))).toBeTruthy();
+  }, 15000);
+
+  it("applies held GET sessions 403 AUTH_SCOPE_DENIED across intervening agent-other POST 201 and GET 503, then recovers", async () => {
+    const queue: Array<() => Response | Promise<Response>> = [];
+    const { opened, mutations, getSessionReads } = await mount({
+      sessions: [],
+      sessionsResponse: async (currentSessions) => {
+        const next = queue.shift();
+        if (next) {
+          return await next();
+        }
+        return Response.json({ data: { items: currentSessions } });
+      },
+      openSessionResponse: async (command, currentSessions) => {
+        opened.push(command);
+        const created = makeSession({
+          callId: `CALL-20260410-00000${currentSessions.length + 2}`,
+          agentId: String(command.agentId),
+          callerPhone: String(command.callerPhone),
+          status: "active",
+        });
+        currentSessions.push(created);
+        return Response.json({ data: created }, { status: 201 });
+      },
+    });
+    await screen.findByText(copy("callcenter.emptyState.noData.title"));
+
+    const controls = await fillAgent("agent-other", openButtons()[1]!);
+
+    // Hold GET #2 (403 AUTH_SCOPE_DENIED).
+    let resolveGet2!: (response: Response) => void;
+    queue.push(
+      () =>
+        new Promise<Response>((resolveResponse) => {
+          resolveGet2 = resolveResponse;
+        }),
+    );
+    const readsBeforeGet2 = getSessionReads();
+    fireEvent.click(
+      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
+    );
+    await waitFor(() =>
+      expect(getSessionReads()).toBeGreaterThan(readsBeforeGet2),
+    );
+
+    // Post-POST GET #3 returns 503.
+    queue.push(() =>
+      Response.json(
+        {
+          error: {
+            code: "POST_REFRESH_503",
+            message: "Post-open sessions 503",
+          },
+        },
+        { status: 503 },
+      ),
+    );
+
+    // Submit agent-other -> POST 201, then GET #3 503.
+    fireEvent.submit(controls.form);
+    await screen.findAllByText("CALL-20260410-000002", { exact: false });
+    await screen.findByText("Post-open sessions 503", { exact: false });
+    expect(mutations).toHaveLength(1);
+
+    // Reopen intake from header and fill ME before releasing held GET #2 403.
+    const reopened = await fillAgent(ME, openButton());
+    expect(reopened.submit).toHaveProperty("disabled", false);
+
+    resolveGet2(
+      Response.json(
+        {
+          error: {
+            code: "AUTH_SCOPE_DENIED",
+            message:
+              "Bootstrap identity is missing one or more required scopes.",
+          },
+        },
+        { status: 403 },
+      ),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", {
+          name: new RegExp(copy("callcenter.form.openSession")),
+        }),
+      ).toBeNull(),
+    );
+    expect(openButton()).toHaveProperty("disabled", true);
+    fireEvent.click(openButton());
+    expect(mutations).toHaveLength(1);
+    expect(opened).toHaveLength(1);
+
+    // Recovery GET #4 (200 [000002]) re-enables entry, keeps agent-other blocked, allows ME.
+    const readsBeforeRecover = getSessionReads();
+    fireEvent.click(
+      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
+    );
+    await waitFor(() =>
+      expect(getSessionReads()).toBeGreaterThan(readsBeforeRecover),
+    );
+    await waitFor(() => expect(openButton()).toHaveProperty("disabled", false));
+
+    const checkOther = await fillAgent("agent-other", openButton());
+    expect(checkOther.submit).toHaveProperty("disabled", true);
+    fireEvent.change(checkOther.agent, { target: { value: ME } });
+    expect(checkOther.submit).toHaveProperty("disabled", false);
+    fireEvent.submit(checkOther.form);
+    await waitFor(() => expect(opened).toHaveLength(2));
+    expect(opened[1]).toMatchObject({ agentId: ME });
+  }, 15000);
+
+  it("applies held GET sessions 403 AUTH_SCOPE_DENIED across intervening agent-other uncertain 503 POST and verification GET 503, then recovers", async () => {
+    const queue: Array<() => Response | Promise<Response>> = [];
+    const { opened, mutations, getSessionReads } = await mount({
+      sessions: [],
+      sessionsResponse: async (currentSessions) => {
+        const next = queue.shift();
+        if (next) {
+          return await next();
+        }
+        return Response.json({ data: { items: currentSessions } });
+      },
+      openSessionResponse: async (command, currentSessions, attempt) => {
+        if (attempt === 1) {
+          return Response.json(
+            {
+              error: {
+                code: "OPEN_503",
+                message: "Open session outcome uncertain",
+              },
+            },
+            { status: 503 },
+          );
+        }
+        opened.push(command);
+        const created = makeSession({
+          callId: "CALL-20260410-000002",
+          agentId: String(command.agentId),
+          callerPhone: String(command.callerPhone),
+          status: "active",
+        });
+        currentSessions.push(created);
+        return Response.json({ data: created }, { status: 201 });
+      },
+    });
+    await screen.findByText(copy("callcenter.emptyState.noData.title"));
+
+    const controls = await fillAgent("agent-other", openButtons()[1]!);
+
+    // Hold GET #2 (403 AUTH_SCOPE_DENIED).
+    let resolveGet2!: (response: Response) => void;
+    queue.push(
+      () =>
+        new Promise<Response>((resolveResponse) => {
+          resolveGet2 = resolveResponse;
+        }),
+    );
+    const readsBeforeGet2 = getSessionReads();
+    fireEvent.click(
+      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
+    );
+    await waitFor(() =>
+      expect(getSessionReads()).toBeGreaterThan(readsBeforeGet2),
+    );
+
+    // Verification GET #3 fails with 503.
+    queue.push(() =>
+      Response.json(
+        {
+          error: {
+            code: "VERIFY_503",
+            message: "Verification sessions 503",
+          },
+        },
+        { status: 503 },
+      ),
+    );
+
+    // Submit agent-other -> POST 503 (uncertain), then GET #3 503.
+    fireEvent.submit(controls.form);
+    await waitFor(() => expect(mutations).toHaveLength(1));
+    await screen.findByText("Verification sessions 503", { exact: false });
+
+    // Release held GET #2 (403 AUTH_SCOPE_DENIED).
+    resolveGet2(
+      Response.json(
+        {
+          error: {
+            code: "AUTH_SCOPE_DENIED",
+            message:
+              "Bootstrap identity is missing one or more required scopes.",
+          },
+        },
+        { status: 403 },
+      ),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", {
+          name: new RegExp(copy("callcenter.form.openSession")),
+        }),
+      ).toBeNull(),
+    );
+    const deniedButtons = openButtons();
+    expect(deniedButtons).toHaveLength(2);
+    expect(deniedButtons[0]).toHaveProperty("disabled", true);
+    expect(deniedButtons[1]).toHaveProperty("disabled", true);
+    fireEvent.click(deniedButtons[0]!);
+    fireEvent.click(deniedButtons[1]!);
+    expect(mutations).toHaveLength(1);
+    expect(opened).toHaveLength(0);
+
+    // Recovery GET #4 (200 []) re-enables both entries and clears agent-other unverified lock.
+    const readsBeforeRecover = getSessionReads();
+    fireEvent.click(
+      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
+    );
+    await waitFor(() =>
+      expect(getSessionReads()).toBeGreaterThan(readsBeforeRecover),
+    );
+    await waitFor(() => expect(openButton()).toHaveProperty("disabled", false));
+    const recovered = await fillAgent("agent-other", openButton());
+    expect(recovered.submit).toHaveProperty("disabled", false);
+    fireEvent.submit(recovered.form);
+    await waitFor(() => expect(opened).toHaveLength(1));
+    expect(opened[0]).toMatchObject({ agentId: "agent-other" });
+  }, 15000);
+
+  it("keeps newer valid GET 200 ahead of an older held GET 403 across an intervening POST 201", async () => {
+    const queue: Array<() => Response | Promise<Response>> = [];
+    const { opened, mutations, getSessionReads } = await mount({
+      sessions: [],
+      sessionsResponse: async (currentSessions) => {
+        const next = queue.shift();
+        if (next) {
+          return await next();
+        }
+        return Response.json({ data: { items: currentSessions } });
+      },
+      openSessionResponse: async (command, currentSessions) => {
+        opened.push(command);
+        const created = makeSession({
+          callId: `CALL-20260410-00000${currentSessions.length + 2}`,
+          agentId: String(command.agentId),
+          callerPhone: String(command.callerPhone),
+          status: "active",
+        });
+        currentSessions.push(created);
+        return Response.json({ data: created }, { status: 201 });
+      },
+    });
+    await screen.findByText(copy("callcenter.emptyState.noData.title"));
+
+    const controls = await fillAgent("agent-other", openButtons()[1]!);
+
+    // Hold GET #2 (will return 403 AUTH_SCOPE_DENIED).
+    let resolveGet2!: (response: Response) => void;
+    queue.push(
+      () =>
+        new Promise<Response>((resolveResponse) => {
+          resolveGet2 = resolveResponse;
+        }),
+    );
+    const readsBeforeGet2 = getSessionReads();
+    fireEvent.click(
+      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
+    );
+    await waitFor(() =>
+      expect(getSessionReads()).toBeGreaterThan(readsBeforeGet2),
+    );
+
+    // Submit agent-other -> POST 201 CALL-20260410-000002; post-POST GET #3 succeeds with 200 [000002].
+    const readsBeforePost = getSessionReads();
+    fireEvent.submit(controls.form);
+    await screen.findAllByText("CALL-20260410-000002", { exact: false });
+    await waitFor(() =>
+      expect(getSessionReads()).toBeGreaterThan(readsBeforePost),
+    );
+    expect(mutations).toHaveLength(1);
+
+    // Release older held GET #2 (403) -> must NOT overturn newer valid GET #3 200.
+    resolveGet2(
+      Response.json(
+        {
+          error: {
+            code: "AUTH_SCOPE_DENIED",
+            message:
+              "Bootstrap identity is missing one or more required scopes.",
+          },
+        },
+        { status: 403 },
+      ),
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(openButton()).toHaveProperty("disabled", false);
+
+    // agent-other remains blocked as active; ME can still open.
+    const nextControls = await fillAgent("agent-other", openButton());
+    expect(nextControls.submit).toHaveProperty("disabled", true);
+    fireEvent.change(nextControls.agent, { target: { value: ME } });
+    expect(nextControls.submit).toHaveProperty("disabled", false);
+    fireEvent.submit(nextControls.form);
+    await waitFor(() => expect(opened).toHaveLength(2));
+    expect(opened[1]).toMatchObject({ agentId: ME });
+  }, 15000);
 });
