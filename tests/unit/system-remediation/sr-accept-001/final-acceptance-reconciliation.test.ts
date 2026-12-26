@@ -1133,81 +1133,99 @@ function validateFinalAcceptanceDocument(
       const expectedRuns = [
         {
           runId: "51767835731",
-          deployedSha: "a8a8440a",
-          toolSha: "a8a8440a",
-          tokens: ["22/22", "success"],
-          conclusionLead: "success",
+          deployedSha:
+            "`a8a8440a91ed3a017dd55e4f47660e9f7bf948ef`（`a8a8440a`）",
+          toolSha:
+            "`a8a8440a`／部署 `160063809386`、遷移 `160057063064`、健康 `160074652690`、操作 `160084787730`、Quote `160084787779`、結果 `160105906960`",
+          conclusion: "`success`",
+          detail:
+            "22/22 jobs 成功；6 份自動化成品（24/24 瀏覽器案例＋15 項入口檢查），`drts-dev-migrate-cj444` 新套用 0 個（150 既有，最高 `V0152`、`V0148` 已套用）；非全系統外部驗收",
         },
         {
           runId: "51846716282",
-          deployedSha: "a8a8440a",
-          toolSha: "027bca00",
-          tokens: ["17872464785", "13/13"],
-          conclusionLead: "success",
+          deployedSha:
+            "`a8a8440a91ed3a017dd55e4f47660e9f7bf948ef`（`a8a8440a`）",
+          toolSha:
+            "`027bca00`（`027bca005dd973b4e59050018a411f9b9c104fb2`）／`160289851570`",
+          conclusion: "`success`",
+          detail:
+            "成品 `17872464785`（ZIP `sha256:24862bfe7bf3f55678248a6eae33407e8da167cd7f3f1bea41de5b3eec96aa22`）；13 項部署服務＋掃描＋Cloud SQL `RUNNABLE`；補變數離線比對 13/13 一致（僅讀服務層 IAM，未讀專案層）",
         },
         {
           runId: "51846612545",
-          deployedSha: "a8a8440a",
-          toolSha: "992b9b92",
-          tokens: ["17872881058", "44 步", "模擬驗證器"],
-          conclusionLead: "success",
+          deployedSha:
+            "`a8a8440a91ed3a017dd55e4f47660e9f7bf948ef`（`a8a8440a`）",
+          toolSha:
+            "`992b9b92`（`992b9b922f93cc0e1ab828eace9ba6718fbff18e`）／`160289531465`",
+          conclusion: "`success`",
+          detail:
+            "成品 `17872881058`（ZIP `sha256:f160ce86f1ef0bf3df49962f0c67e1130f81c484c080c8356ff5fb6abf4d7800`）；4 入口 44 步全過（11/10/12/11，3 測試成員 `disabled`、6 服務零漂移），惟雙重驗證為模擬驗證器",
         },
         {
           runId: "51835851409",
-          deployedSha: "a8a8440a",
-          toolSha: "54424d44",
-          tokens: ["17868842219", "91/38/0", "11/4/0", "pending", "fa775c52"],
-          conclusionLead: "pending",
-          forbidTokens: ["225e9f77"],
+          deployedSha:
+            "`a8a8440a91ed3a017dd55e4f47660e9f7bf948ef`（`a8a8440a`）",
+          toolSha:
+            "`54424d44`（`54424d4408415e9400adee240748d3866624fc84`）／`160255031890`",
+          conclusion: "`pending`（job 退出 `success`，收據整體 `pending`）",
+          detail:
+            "成品 `17868842219`（`sha256:d974ffd40d5505d1ee2bb013be27778d2c5e2436fd439986107b5c3c715d999e`）；語系 91/38/0（共 129）、行程紀錄 11/4/0（共 15）；採用新 B 單 `fa775c52`（不沿用舊單），4 舊 ref `absent: true`、2 服務零漂移",
         },
         {
           runId: "51843935205",
-          deployedSha: "a8a8440a",
-          toolSha: "54424d44",
-          tokens: ["17872341463", "PREREQUISITE_MISSING", "0/4/0/0"],
-          conclusionLead: "failure",
+          deployedSha:
+            "`a8a8440a91ed3a017dd55e4f47660e9f7bf948ef`（`a8a8440a`）",
+          toolSha:
+            "`54424d44`（`54424d4408415e9400adee240748d3866624fc84`）／`160284953162`",
+          conclusion: "`failure`",
+          detail:
+            "成品 `17872341463`（`sha256:0283545e0d275a855e139677f35f9ce5dc893804bb329c1ad5619adc98488352`）；停於 `PREREQUISITE_MISSING`（`SERVICE_PRODUCT_NOT_ACTIVE:travel_agency_transfer`、`AIRPORT_AREA_NOT_CONFIGURED`），四案 0/4/0/0（0 樣本），清理 `clean`、5 服務零漂移",
         },
         {
           runId: "51819101783",
-          deployedSha: "a8a8440a",
-          toolSha: "2d4e8bba",
-          tokens: ["17861914466", "待原卡判定"],
-          conclusionLead: "pending",
+          deployedSha:
+            "`a8a8440a91ed3a017dd55e4f47660e9f7bf948ef`（`a8a8440a`）",
+          toolSha: "`2d4e8bba`／`160201618825`",
+          conclusion: "`pending`（引用 R14 原卡）",
+          detail:
+            "成品 `17861914466`（`sha256:652a1cb19d6b81af335616025d2c6894eda50112bbe650f4cce229c6eeaa8f17`）；R14 續期 Stage A，待原卡判定（不代判通過）",
         },
         {
           runId: "51868383202",
-          deployedSha: "a8a8440a",
-          toolSha: "160359359747",
-          tokens: ["17880554310", "160359359747"],
-          conclusionLead: "failure",
+          deployedSha:
+            "`a8a8440a91ed3a017dd55e4f47660e9f7bf948ef`（`a8a8440a`）",
+          toolSha:
+            "`2d4e8bba`（`2d4e8bbae884b9b8a2d61d42f0949cfa33dc221d`）／`160359359747`（`2026-12-26T00:06:07Z`–`00:09:32Z`）",
+          conclusion: "`failure`",
+          detail:
+            "成品 `17880554310`（`sha256:2dabd232d42334ec5835bffc3986be5fd23d54427b912371c3efb9af85791784`）；R14 續期 Stage B 失敗（7 個清理步驟 `cleaned`，5 服務維持 `a8a8440a`；R14 原卡於 `01:05Z` 已記錄 `r14StageB` 為空、不能算通過）",
         },
         {
           runId: "51870902718",
-          deployedSha: "a8a8440a",
-          toolSha: "5aa30095",
-          tokens: [
-            "160367633762",
-            "17881612885",
-            "380",
-            "5",
-            "official_acceptance_satisfied: false",
-          ],
-          conclusionLead: "success",
+          deployedSha:
+            "`a8a8440a91ed3a017dd55e4f47660e9f7bf948ef`（`a8a8440a`）",
+          toolSha: "`5aa30095`／`160367633762`",
+          conclusion: "`success`（僅獨立銀行檢查）",
+          detail:
+            "成品 `17881612885`（`sha256:978d5eda595b269803ebd88bee0eb516911185aa3e6595d0fb67b408715fd9b8`）；`verify_artifact.py` 驗簽退出 `0`（3 種 403 拒絕），離線 380 過、5 案略過，明確標記 `official_acceptance_satisfied: false`",
         },
         {
           runId: "51871442058",
-          deployedSha: "a8a8440a",
-          toolSha: "5aa30095",
-          tokens: ["160369363015", "17881319904", "0 筆", "0/5"],
-          conclusionLead: "failure",
+          deployedSha:
+            "`a8a8440a91ed3a017dd55e4f47660e9f7bf948ef`（`a8a8440a`）",
+          toolSha: "`5aa30095`／`160369363015`",
+          conclusion: "`failure`",
+          detail:
+            "成品 `17881319904`（`sha256:7a7e507200b6ba4efb52948e0cfedb6a17ddf8575c38ffa290ab92babb39b8be`）；停於找文件樣本：租戶發票清單 0 筆（`billing.phase1_tenant_invoices`），五個正式案例 0/5 皆未執行",
         },
         {
           runId: "51738461453",
-          deployedSha: "4000daf4e8f929e4c5f8d60692b33dc19a3eaed5",
-          toolSha: "4000daf4",
-          tokens: ["17831034989", "ari_loopback", "隔離 Job"],
-          conclusionLead: "simulation",
-          forbidDeployedTokens: ["a8a8440a", "b07cbe24", "1e57a548"],
+          deployedSha:
+            "`4000daf4e8f929e4c5f8d60692b33dc19a3eaed5`（非共享 dev、非原卡候選）",
+          toolSha: "`4000daf4`／單次隔離 Job",
+          conclusion: "`simulation`（不登錄原卡鍵）",
+          detail:
+            "成品 `17831034989`（ZIP `sha256:84c9ee13c3943a10bc562e97e61ca5bf44e622537be28f3ea5e493bc734f1535`）；隔離 Job 2 通國語合成語音，`ari_loopback` 非 Asterisk／非 PSTN，非 `b07cbe24` 或 `a8a8440a` 實測",
         },
       ] as const;
 
@@ -1224,48 +1242,24 @@ function validateFinalAcceptanceDocument(
         const toolCell = row["工具 SHA／Job"] ?? "";
         const resultCell = row["結論"] ?? "";
         const detailCell = row["成品／實測分母與界線"] ?? "";
-        const rowAll = Object.values(row).join(" ");
 
-        if (expected.runId === "51738461453") {
-          if (
-            !deployedCell.includes(expected.deployedSha) ||
-            ("forbidDeployedTokens" in expected &&
-              expected.forbidDeployedTokens.some((tok) =>
-                deployedCell.includes(tok),
-              ))
-          ) {
-            errors.push("dev13_cross_version_mix:51738461453");
-          }
-        } else {
-          if (
-            !deployedCell.includes(expected.deployedSha) ||
-            deployedCell.includes("1e57a548")
-          ) {
-            errors.push(`dev13_cross_version_mix:${expected.runId}`);
-          }
-          if (
-            "forbidTokens" in expected &&
-            expected.forbidTokens.some((tok) => rowAll.includes(tok))
-          ) {
-            errors.push(`dev13_cross_version_mix:${expected.runId}`);
-          }
+        if (deployedCell !== expected.deployedSha) {
+          errors.push(`dev13_cross_version_mix:${expected.runId}`);
         }
-
-        if (!toolCell.includes(expected.toolSha)) {
+        if (toolCell !== expected.toolSha) {
           errors.push(`dev13_s111_tool_mismatch:${expected.runId}`);
         }
-        const lead = stripLeadingTicks(resultCell)
-          .match(/^(success|failure|pending|simulation)\b/i)?.[1]
-          ?.toLowerCase();
-        if (lead !== expected.conclusionLead) {
+        if (resultCell !== expected.conclusion) {
           errors.push(`dev13_s111_conclusion_mismatch:${expected.runId}`);
         }
-        if (
-          !expected.tokens.every(
-            (tok) => detailCell.includes(tok) || rowAll.includes(tok),
-          )
-        ) {
+        if (detailCell !== expected.detail) {
           errors.push(`dev13_s111_detail_mismatch:${expected.runId}`);
+          if (
+            expected.runId === "51835851409" &&
+            detailCell.includes("225e9f77")
+          ) {
+            errors.push("dev13_cross_version_mix:51835851409");
+          }
         }
       }
     }
@@ -1393,75 +1387,266 @@ function validateFinalAcceptanceDocument(
         if (set1.rows.length !== 8 || set2.rows.length !== 8) {
           errors.push("dev13_s113_row_count_invalid");
         } else {
+          type GateExpectation = {
+            gate: string;
+            sourceReceipt: string;
+            deployedVersion: string;
+            counts: string;
+            verdict: "**通過**" | "**待驗**";
+            requiredOwnerTokens: readonly string[];
+          };
+
           const checkGateTable = (
             table: MarkdownTable,
             setName: "set1" | "set2",
-            expectedPassed: ReadonlySet<string>,
-            requiredRowTokens: Record<string, readonly string[]>,
-            forbiddenRowTokens: Record<string, readonly string[]> = {},
+            expectations: readonly GateExpectation[],
           ) => {
-            for (let idx = 1; idx <= 8; idx += 1) {
-              const gate = `G${idx}`;
+            for (const expected of expectations) {
               const row = table.rows.find(
                 (r) =>
                   (r["Gate"] ?? r["Gap"] ?? "").replace(/`/g, "").trim() ===
-                  gate,
+                  expected.gate,
               );
               if (!row) {
-                errors.push(`dev13_g1_g8_missing:${setName}:${gate}`);
+                errors.push(`dev13_g1_g8_missing:${setName}:${expected.gate}`);
                 continue;
               }
-              const verCell = (row["判定"] ?? "").replace(/\*+/g, "").trim();
-              const expectedVerdict = expectedPassed.has(gate)
-                ? "通過"
-                : "待驗";
-              if (verCell !== expectedVerdict) {
-                errors.push(`dev13_g1_g8_verdict_mismatch:${setName}:${gate}`);
+              if ((row["來源收據與結果"] ?? "") !== expected.sourceReceipt) {
+                errors.push(
+                  `dev13_g1_g8_source_mismatch:${setName}:${expected.gate}`,
+                );
               }
-              const deployedCol = row["部署版本"] ?? "";
+              if ((row["部署版本"] ?? "") !== expected.deployedVersion) {
+                errors.push(
+                  `dev13_g1_g8_cross_version:${setName}:${expected.gate}`,
+                );
+              }
+              if ((row["實跑／待驗／略過／失敗"] ?? "") !== expected.counts) {
+                errors.push(
+                  `dev13_g1_g8_counts_mismatch:${setName}:${expected.gate}`,
+                );
+              }
+              if ((row["判定"] ?? "") !== expected.verdict) {
+                errors.push(
+                  `dev13_g1_g8_verdict_mismatch:${setName}:${expected.gate}`,
+                );
+              }
+              const ownerCell = row["仍缺／未通過與負責卡"] ?? "";
               if (
-                !deployedCol.includes("a8a8440a") ||
-                deployedCol.includes("1e57a548")
+                !expected.requiredOwnerTokens.every((tok) =>
+                  ownerCell.includes(tok),
+                )
               ) {
-                errors.push(`dev13_g1_g8_cross_version:${setName}:${gate}`);
-              }
-              const rowText = Object.values(row).join(" ");
-              for (const tok of requiredRowTokens[gate] ?? []) {
-                if (!rowText.includes(tok)) {
-                  errors.push(
-                    `dev13_g1_g8_token_missing:${setName}:${gate}:${tok}`,
-                  );
-                }
-              }
-              for (const tok of forbiddenRowTokens[gate] ?? []) {
-                if (rowText.includes(tok)) {
-                  errors.push(`dev13_g1_g8_cross_version:${setName}:${gate}`);
-                }
+                errors.push(
+                  `dev13_g1_g8_owner_card_missing:${setName}:${expected.gate}`,
+                );
               }
             }
           };
 
-          checkGateTable(set1, "set1", new Set(["G6"]), {
-            G2: ["51871442058"],
-            G3: ["51868383202"],
-            G4: ["11/4/0/0"],
-            G5: ["0/0/0/0"],
-            G8: ["0/4/0/0", "51843935205"],
-          });
-          checkGateTable(
-            set2,
-            "set2",
-            new Set(),
+          checkGateTable(set1, "set1", [
             {
-              G1: ["0/9/0/0"],
-              G2: ["fa775c52"],
-              G6: ["91/38/0/0", "11/4/0/0"],
-              G8: ["0/4/0/0", "PREREQUISITE_MISSING"],
+              gate: "G1",
+              sourceReceipt: "`51767835731`／`160084787730`／`17847324032`",
+              deployedVersion: "`a8a8440a`",
+              counts: "營運 17/0/0/0；入口 15/0/0/0",
+              verdict: "**待驗**",
+              requiredOwnerTokens: ["`SR-ACCEPT-001`"],
             },
             {
-              G2: ["225e9f77"],
+              gate: "G2",
+              sourceReceipt:
+                "`51767835731`／`17847324032`；`51870902718`（獨立銀行檢查）；`51871442058`（正式模式失敗）",
+              deployedVersion: "`a8a8440a`",
+              counts: "營運 17/0/0/0；正式文件 0/5 未執行（0 筆發票）",
+              verdict: "**待驗**",
+              requiredOwnerTokens: [
+                "`SR-LIVE-DOC-001`",
+                "`DOC-LIVE-RUNNER-UPGRADE-20261005`",
+                "`SR-ACCEPT-001`",
+              ],
             },
-          );
+            {
+              gate: "G3",
+              sourceReceipt:
+                "`51767835731` 六附件；R14 A `51819101783`；R14 B `51868383202`（`160359359747` 失敗）",
+              deployedVersion: "`a8a8440a`",
+              counts: "部署旅程 7/0/0/0；R14 A 待判定；R14 B 失敗",
+              verdict: "**待驗**",
+              requiredOwnerTokens: [
+                "`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`",
+                "`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`",
+              ],
+            },
+            {
+              gate: "G4",
+              sourceReceipt:
+                "`51767835731`／`17849855696`；機關 `51835851409`／`17868842219`",
+              deployedVersion: "`a8a8440a`",
+              counts:
+                "四角色 3/0/0/0；機關行程紀錄 11/4/0/0（收據整體 `pending`）",
+              verdict: "**待驗**",
+              requiredOwnerTokens: [
+                "`SR-LIVE-DRIVER-001`",
+                "無專責卡",
+                "`SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123`",
+              ],
+            },
+            {
+              gate: "G5",
+              sourceReceipt: "無同版收據",
+              deployedVersion: "`a8a8440a`",
+              counts: "0/0/0/0",
+              verdict: "**待驗**",
+              requiredOwnerTokens: [
+                "`NATIVE-SIGNED-BUILD-READBACK-20261123`",
+                "`SR-LIVE-DRIVER-001`",
+                "`SR-LIVE-PUSH-001`",
+                "`PAX-NATIVE-STORE-20261009`",
+                "`PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123`",
+              ],
+            },
+            {
+              gate: "G6",
+              sourceReceipt:
+                "`51767835731`；`51846716282`／`17872464785` 雲端唯讀與補變數離線比對；2＋5＋6 服務零漂移",
+              deployedVersion: "`a8a8440a`",
+              counts: "部署 22/0/0/0；雲端唯讀 13/13 一致；隔離 CI 24/0/11/0",
+              verdict: "**通過**",
+              requiredOwnerTokens: ["`SR-LIVE-ENTRY-001`"],
+            },
+            {
+              gate: "G7",
+              sourceReceipt:
+                "`51767835731`；`51835851409`（4 舊 ref absent）；`51843935205`（清理 `clean`）；四入口 `51846612545`／`17872881058`",
+              deployedVersion: "`a8a8440a`",
+              counts: "營運 17/0/0/0；舊 ref 4/0/0/0；四入口 44 步／0/0/0",
+              verdict: "**待驗**",
+              requiredOwnerTokens: [
+                "`ENTRY-FLEET-OIDC-WIRE-AND-CANONICAL-SESSION-20261026`",
+                "`SR-LIVE-MAIL-001`",
+                "`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`",
+                "`SR-LIVE-ENTRY-001`",
+              ],
+            },
+            {
+              gate: "G8",
+              sourceReceipt:
+                "`51736939441`（隔離 CI）；`51767835731`；`51835851409`；`51843935205`（`PREREQUISITE_MISSING`）",
+              deployedVersion: "`a8a8440a`",
+              counts:
+                "CI 24/0/11/0；機關語系 91/38/0/0、行程 11/4/0/0；機場／Travel 0/4/0/0",
+              verdict: "**待驗**",
+              requiredOwnerTokens: [
+                "`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`",
+                "`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`",
+                "`SR-ACCEPT-001`",
+                "無專責卡",
+                "`SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123`",
+              ],
+            },
+          ]);
+          checkGateTable(set2, "set2", [
+            {
+              gate: "G1",
+              sourceReceipt:
+                "本版未執行九身分；僅部署附帶 `17849377065`、`17847324032`",
+              deployedVersion: "`a8a8440a`",
+              counts: "九身分 0/9/0/0；追加分支 1/0/0/0",
+              verdict: "**待驗**",
+              requiredOwnerTokens: [
+                "`PAX-SMS-PROVIDER-20261009`",
+                "無專責卡",
+                "`SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123`",
+              ],
+            },
+            {
+              gate: "G2",
+              sourceReceipt:
+                "`51767835731`／`17849855696`（新 B 單 `fa775c52`）；機關 `51835851409`／`17868842219`",
+              deployedVersion: "`a8a8440a`",
+              counts: "四角色 3/0/0/0；機關行程紀錄 11/4/0/0",
+              verdict: "**待驗**",
+              requiredOwnerTokens: [
+                "`SR-LIVE-DRIVER-001`",
+                "無專責卡",
+                "`SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123`",
+              ],
+            },
+            {
+              gate: "G3",
+              sourceReceipt:
+                "`51767835731` 四附件；R14 A `51819101783`；R14 B `51868383202`（失敗）",
+              deployedVersion: "`a8a8440a`",
+              counts: "部署旅程 4/0/0/0；R14 A 待判定；R14 B 失敗；九身分未跑",
+              verdict: "**待驗**",
+              requiredOwnerTokens: [
+                "`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`",
+                "`R14-OWNED-SUPPLY-RENEWAL-HOSTED-CALLER-20261123`",
+                "無專責卡",
+                "`SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123`",
+              ],
+            },
+            {
+              gate: "G4",
+              sourceReceipt:
+                "`51767835731`／`17849855696`；R14 A `51819101783`",
+              deployedVersion: "`a8a8440a`",
+              counts: "同單主旅程 3/0/0/0",
+              verdict: "**待驗**",
+              requiredOwnerTokens: ["`UV-EXEC-028`"],
+            },
+            {
+              gate: "G5",
+              sourceReceipt: "`51767835731`／`17849855696`",
+              deployedVersion: "`a8a8440a`",
+              counts: "同單主旅程 3/0/0/0",
+              verdict: "**待驗**",
+              requiredOwnerTokens: [
+                "`SR-LIVE-FINANCE-001`",
+                "`PAX-PAYMENT-CORE-20261009`",
+              ],
+            },
+            {
+              gate: "G6",
+              sourceReceipt:
+                "`51835851409`／`17868842219`；四入口 `51846612545`／`17872881058`（機關 12 步）",
+              deployedVersion: "`a8a8440a`",
+              counts: "語系 91/38/0/0；行程 11/4/0/0；機關入口 12 步／0/0/0",
+              verdict: "**待驗**",
+              requiredOwnerTokens: [
+                "`SR-LIVE-GLOBAL-UX-20261007`",
+                "`SR-LIVE-MAIL-001`",
+                "`SR-ACCEPT-001`",
+                "無專責卡",
+                "`SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123`",
+              ],
+            },
+            {
+              gate: "G7",
+              sourceReceipt:
+                "`51767835731`；四入口 `51846612545`；R14 A/B；文件 `51870902718`／`51871442058`",
+              deployedVersion: "`a8a8440a`",
+              counts: "營運 17/0/0/0；四入口 44 步；文件正式模式 0/5 失敗",
+              verdict: "**待驗**",
+              requiredOwnerTokens: [
+                "`ENTRY-FLEET-OIDC-WIRE-AND-CANONICAL-SESSION-20261026`",
+                "`BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025`",
+                "`SR-LIVE-DOC-001`",
+              ],
+            },
+            {
+              gate: "G8",
+              sourceReceipt: "`51843935205`／`160284953162`／`17872341463`",
+              deployedVersion: "`a8a8440a`",
+              counts: "4 案 0/4/0/0（`PREREQUISITE_MISSING` 停止，0 樣本）",
+              verdict: "**待驗**",
+              requiredOwnerTokens: [
+                "`SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123`",
+                "`SR-ACCEPT-001`",
+              ],
+            },
+          ]);
         }
       }
     }
@@ -1496,41 +1681,55 @@ function validateFinalAcceptanceDocument(
         errors.push("dev13_s114_table_invalid");
       } else {
         const expectedTelKeys = [
-          ["test_telephony_authorization", "不足"],
-          ["sandbox_dispatch_isolation_evidence", "部分足夠"],
-          ["live_bidirectional_recording_evidence", "不足"],
-          ["live_barge_in_dtmf_transfer_evidence", "不足"],
-          ["per_language_holdout_results", "不足"],
-          ["n_and_1_5n_load_results", "不足"],
+          {
+            key: "test_telephony_authorization",
+            conclusion: "不足",
+            evidenceScope: "所有通話均在容器內，無電信線路與授權",
+          },
+          {
+            key: "sandbox_dispatch_isolation_evidence",
+            conclusion: "部分足夠（未登錄）",
+            evidenceScope:
+              "`51738461453`（`4000daf4e`）2 通與無網路走查 4 通皆用自建隔離 DB，未連共享 dev／正式資料",
+          },
+          {
+            key: "live_bidirectional_recording_evidence",
+            conclusion: "不足",
+            evidenceScope:
+              "`51738461453` 標明 `test_harness_capture`、`asterisk_evidence: false`、記憶體儲存替身",
+          },
+          {
+            key: "live_barge_in_dtmf_transfer_evidence",
+            conclusion: "不足",
+            evidenceScope:
+              "隔離 PBX 模擬席位；`ari_loopback` 雙音非 RFC 4733；無 SIP REFER",
+          },
+          {
+            key: "per_language_holdout_results",
+            conclusion: "不足",
+            evidenceScope: "僅國語單一合成人聲，無其他語言音訊實測",
+          },
+          {
+            key: "n_and_1_5n_load_results",
+            conclusion: "不足",
+            evidenceScope: "兩通依序執行（同時通話數為 1）",
+          },
         ] as const;
 
-        for (const [key, expectedStart] of expectedTelKeys) {
+        for (const expected of expectedTelKeys) {
           const row = telTable.rows.find(
-            (r) => (r["驗收鍵"] ?? "").replace(/`/g, "").trim() === key,
+            (r) =>
+              (r["驗收鍵"] ?? "").replace(/`/g, "").trim() === expected.key,
           );
           if (!row) {
-            errors.push(`dev13_telephony_key_missing:${key}`);
+            errors.push(`dev13_telephony_key_missing:${expected.key}`);
             continue;
           }
-          const conclusion = (row["結論"] ?? "").replace(/\*+/g, "").trim();
-          if (expectedStart === "部分足夠") {
-            if (
-              !conclusion.startsWith("部分足夠") ||
-              !conclusion.includes("未登錄") ||
-              /^(?:足夠|通過|實測通過|已登錄|passed)/i.test(conclusion) ||
-              /(?:^|[^不未無])已登錄/.test(conclusion)
-            ) {
-              errors.push(`dev13_telephony_sim_misclassified:${key}`);
-            }
-          } else {
-            if (
-              !conclusion.startsWith("不足") ||
-              /(?:^|[^不未無])(?:通過|實測通過|已登錄|足夠)|passed/i.test(
-                conclusion,
-              )
-            ) {
-              errors.push(`dev13_telephony_sim_misclassified:${key}`);
-            }
+          if ((row["結論"] ?? "") !== expected.conclusion) {
+            errors.push(`dev13_telephony_sim_misclassified:${expected.key}`);
+          }
+          if ((row["現有證據範圍"] ?? "") !== expected.evidenceScope) {
+            errors.push(`dev13_telephony_evidence_mismatch:${expected.key}`);
           }
         }
       }
@@ -1572,14 +1771,10 @@ function validateFinalAcceptanceDocument(
         if (!bankRow) {
           errors.push("dev13_doc_missing_run:51870902718");
         } else {
-          const bankText = Object.values(bankRow).join(" ");
           if (
-            !bankText.includes("380") ||
-            !bankText.includes("5") ||
-            !bankText.includes("略過") ||
-            !bankText.includes("official_acceptance_satisfied: false") ||
-            bankText.includes("official_acceptance_satisfied: true") ||
-            /正式驗收通過|formal\s*acceptance\s*passed/i.test(bankText)
+            (bankRow["整體結論"] ?? "") !== "`success`（僅旁證）" ||
+            (bankRow["實測分母與關鍵限制"] ?? "") !==
+              "成品 `17881612885`；`verify_artifact.py` 退出 `0`（3 種 403 拒絕）；離線 380 過、5 正式案略過，`official_acceptance_satisfied: false`；`shared_dev_demo_login`"
           ) {
             errors.push("dev13_doc_skipped_cases_misclassified:51870902718");
           }
@@ -1591,41 +1786,57 @@ function validateFinalAcceptanceDocument(
         if (!liveRow) {
           errors.push("dev13_doc_missing_run:51871442058");
         } else {
-          const liveConclusion = stripLeadingTicks(liveRow["整體結論"] ?? "")
-            .match(/^(success|failure)\b/i)?.[1]
-            ?.toLowerCase();
-          const liveText = Object.values(liveRow).join(" ");
-          if (liveConclusion !== "failure" || !liveText.includes("0 筆")) {
+          if ((liveRow["整體結論"] ?? "") !== "`failure`") {
             errors.push("dev13_doc_zero_invoice_misclassified:51871442058");
           }
           if (
-            !liveText.includes("0/5") ||
-            !liveText.includes("未執行") ||
-            /[1-5]\/5\s*(?:通過|過|passed)/i.test(liveText)
+            (liveRow["實測分母與關鍵限制"] ?? "") !==
+            "成品 `17881319904`；停於找文件樣本（驗收租戶發票 **0 筆**），五個正式案例 **0/5 未執行**（不得計為通過）"
           ) {
             errors.push("dev13_doc_skipped_cases_misclassified:51871442058");
           }
         }
 
-        for (const key of [
-          "authorized_storage_and_signer",
-          "role_scoped_artifact_download",
-          "independent_signature_verification",
-          "live_candidate_sha",
-        ] as const) {
+        const expectedDocKeys = [
+          {
+            key: "authorized_storage_and_signer",
+            state: "未登錄（待驗）",
+            evidence:
+              "正式模式無結果；僅獨立銀行檢查旁證對帳單 `SIGNED`，缺發票／標章／報表儲存下載",
+          },
+          {
+            key: "role_scoped_artifact_download",
+            state: "未登錄（待驗）",
+            evidence:
+              "正式模式無結果；缺跨租戶發票 404 與報表 403，且銀行身分來自示範登入",
+          },
+          {
+            key: "independent_signature_verification",
+            state: "未登錄（待驗）",
+            evidence:
+              "正式驗簽案例未執行；獨立銀行檢查明載 `official_acceptance_satisfied: false`",
+          },
+          {
+            key: "live_candidate_sha",
+            state: "未登錄（待驗）",
+            evidence: "送出前與清理讀回 `a8a8440a`，但五案逐回應版本核對未執行",
+          },
+        ] as const;
+
+        for (const expected of expectedDocKeys) {
           const row = keyTable.rows.find(
-            (r) => (r["原卡驗收鍵"] ?? "").replace(/`/g, "").trim() === key,
+            (r) =>
+              (r["原卡驗收鍵"] ?? "").replace(/`/g, "").trim() === expected.key,
           );
           if (!row) {
-            errors.push(`dev13_doc_key_missing:${key}`);
+            errors.push(`dev13_doc_key_missing:${expected.key}`);
             continue;
           }
-          const state = (row["狀態"] ?? "").replace(/\*+/g, "").trim();
-          if (
-            state !== "未登錄（待驗）" ||
-            /已通過|已登錄|正式通過|passed/i.test(state)
-          ) {
-            errors.push(`dev13_doc_key_premature_pass:${key}`);
+          if ((row["狀態"] ?? "") !== expected.state) {
+            errors.push(`dev13_doc_key_premature_pass:${expected.key}`);
+          }
+          if ((row["本次證據與限制"] ?? "") !== expected.evidence) {
+            errors.push(`dev13_doc_key_evidence_mismatch:${expected.key}`);
           }
         }
       }
@@ -1642,17 +1853,70 @@ function validateFinalAcceptanceDocument(
     ) {
       errors.push("dev13_s116_table_invalid");
     } else {
-      for (const depId of PARENT_UNFINISHED_DEPENDENCIES) {
+      const expectedDeps = [
+        {
+          depId: "SR-LIVE-ENTRY-001",
+          status: "`blocked`",
+          keyCount: "`0 / 4`",
+        },
+        {
+          depId: "SR-LIVE-MAIL-001",
+          status: "`acceptance`",
+          keyCount: "`1 / 4`",
+        },
+        { depId: "SR-LIVE-PUSH-001", status: "`blocked`", keyCount: "`0 / 6`" },
+        { depId: "SR-LIVE-DOC-001", status: "`blocked`", keyCount: "`0 / 4`" },
+        {
+          depId: "SR-LIVE-FINANCE-001",
+          status: "`blocked`",
+          keyCount: "`0 / 4`",
+        },
+        {
+          depId: "SR-LIVE-DRIVER-001",
+          status: "`blocked`",
+          keyCount: "`0 / 4`",
+        },
+        {
+          depId: "SR-LIVE-FORWARD-001",
+          status: "`blocked`",
+          keyCount: "`0 / 4`",
+        },
+        {
+          depId: "SR-LIVE-OPS-001",
+          status: "`acceptance`",
+          keyCount: "`0 / 5`",
+        },
+        { depId: "UV-EXEC-028", status: "`acceptance`", keyCount: "`2 / 8`" },
+        {
+          depId: "SR-LIVE-INVOICE-MAIL-20261007",
+          status: "`blocked`",
+          keyCount: "`0 / 4`",
+        },
+        {
+          depId: "SR-LIVE-GLOBAL-UX-20261007",
+          status: "`blocked`",
+          keyCount: "`1 / 4`",
+        },
+        { depId: "UV-EXEC-029", status: "`blocked`", keyCount: "`0 / 10`" },
+      ] as const;
+
+      for (const expected of expectedDeps) {
         const row = depTable.rows.find(
-          (r) => (r["相依任務 ID"] ?? "").replace(/`/g, "").trim() === depId,
+          (r) =>
+            (r["相依任務 ID"] ?? "").replace(/`/g, "").trim() ===
+            expected.depId,
         );
         if (!row) {
-          errors.push(`dev13_parent_unfinished_dep_mismatch:${depId}`);
+          errors.push(`dev13_parent_unfinished_dep_mismatch:${expected.depId}`);
           continue;
         }
-        const statusCell = (row["看板狀態"] ?? "").replace(/`/g, "").trim();
-        if (statusCell !== "blocked" && statusCell !== "acceptance") {
-          errors.push(`dev13_parent_unfinished_dep_mismatch:${depId}`);
+        if ((row["看板狀態"] ?? "") !== expected.status) {
+          errors.push(`dev13_parent_unfinished_dep_mismatch:${expected.depId}`);
+        }
+        if ((row["已登記／應有驗收鍵"] ?? "") !== expected.keyCount) {
+          errors.push(
+            `dev13_parent_unfinished_dep_keys_mismatch:${expected.depId}`,
+          );
         }
       }
     }
@@ -2699,7 +2963,7 @@ describe("SR-ACCEPT-001-DEV-13 a8a8440a, G1-G8, telephony/doc boundaries, and cr
     ).toContain("dev13_g1_g8_verdict_mismatch:set2:G6");
   });
 
-  it("rejects marking any of the 12 unfinished parent dependencies in §11.6 as done", () => {
+  it("rejects marking any of the 12 unfinished parent dependencies in §11.6 as done or inflating key counts", () => {
     const sources = loadCanonicalInputs();
     const depFlip = mutateRowInSection(
       sources.finalAcceptanceMd,
@@ -2713,6 +2977,309 @@ describe("SR-ACCEPT-001-DEV-13 a8a8440a, G1-G8, telephony/doc boundaries, and cr
     );
     expect(validateFinalAcceptanceDocument(depFlip, sources)).toContain(
       "dev13_parent_unfinished_dep_mismatch:SR-LIVE-DOC-001",
+    );
+
+    const docKeyInflate = mutateRowInSection(
+      sources.finalAcceptanceMd,
+      "### 11.6",
+      "SR-LIVE-DOC-001",
+      (cells) => {
+        const next = [...cells];
+        next[2] = "`4 / 4`";
+        return next;
+      },
+    );
+    expect(validateFinalAcceptanceDocument(docKeyInflate, sources)).toContain(
+      "dev13_parent_unfinished_dep_keys_mismatch:SR-LIVE-DOC-001",
+    );
+
+    const voiceKeyInflate = mutateRowInSection(
+      sources.finalAcceptanceMd,
+      "### 11.6",
+      "UV-EXEC-028",
+      (cells) => {
+        const next = [...cells];
+        next[2] = "`8 / 8`";
+        return next;
+      },
+    );
+    expect(validateFinalAcceptanceDocument(voiceKeyInflate, sources)).toContain(
+      "dev13_parent_unfinished_dep_keys_mismatch:UV-EXEC-028",
+    );
+  });
+
+  it("rejects exact-cell mutations across §11.1, §11.3, §11.4, and §11.5 (F1/F2/F3 regressions)", () => {
+    const sources = loadCanonicalInputs();
+    const md = sources.finalAcceptanceMd;
+
+    // Cross-deployment: §11.1 full SHA replaced while short SHA kept
+    const badFullSha = mutateRowInSection(
+      md,
+      "### 11.1",
+      "51835851409",
+      (cells) => {
+        const next = [...cells];
+        next[1] = "`4000daf4e8f929e4c5f8d60692b33dc19a3eaed5`（`a8a8440a`）";
+        return next;
+      },
+    );
+    expect(validateFinalAcceptanceDocument(badFullSha, sources)).toContain(
+      "dev13_cross_version_mix:51835851409",
+    );
+
+    // F2: §11.1 51868383202 tool SHA stripped to job ID only
+    const jobOnlyTool = mutateRowInSection(
+      md,
+      "### 11.1",
+      "51868383202",
+      (cells) => {
+        const next = [...cells];
+        next[2] = "`160359359747`（`2026-12-26T00:06:07Z`–`00:09:32Z`）";
+        return next;
+      },
+    );
+    expect(validateFinalAcceptanceDocument(jobOnlyTool, sources)).toContain(
+      "dev13_s111_tool_mismatch:51868383202",
+    );
+
+    // Cross-deployment: §11.3.1 G6/G1/G7 and §11.3.2 G2 citing 1e57a548 runs
+    for (const [heading, setName, gate, from, to] of [
+      [
+        "#### 11.3.1",
+        "set1",
+        "G6",
+        "`51767835731`；`51846716282`／`17872464785`",
+        "`51560880604`；`51699797975`",
+      ],
+      [
+        "#### 11.3.1",
+        "set1",
+        "G1",
+        "`51767835731`／`160084787730`／`17847324032`",
+        "`51560880604`／`159372322675`／`17760625833`",
+      ],
+      [
+        "#### 11.3.1",
+        "set1",
+        "G7",
+        "`51846612545`／`17872881058`",
+        "`51699797975`（`1e57a548`）",
+      ],
+      [
+        "#### 11.3.2",
+        "set2",
+        "G2",
+        "`51767835731`／`17849855696`",
+        "`51560880604`／`17760859769`",
+      ],
+    ] as const) {
+      const mutated = mutateRowInSection(md, heading, gate, (cells) => {
+        const next = [...cells];
+        next[2] = (next[2] ?? "").replace(from, to);
+        return next;
+      });
+      expect(validateFinalAcceptanceDocument(mutated, sources)).toContain(
+        `dev13_g1_g8_source_mismatch:${setName}:${gate}`,
+      );
+    }
+
+    // Cross-deployment: §11.5 key table live_candidate_sha citing 1e57a548
+    const docKeyOldSha = mutateRowInSection(
+      md,
+      "### 11.5",
+      "live_candidate_sha",
+      (cells) => {
+        const next = [...cells];
+        next[2] = (next[2] ?? "").replace("`a8a8440a`", "`1e57a548`");
+        return next;
+      },
+    );
+    expect(validateFinalAcceptanceDocument(docKeyOldSha, sources)).toContain(
+      "dev13_doc_key_evidence_mismatch:live_candidate_sha",
+    );
+
+    // Zero-sample / failure flipped to passed in §11.3.1 and §11.3.2
+    for (const [heading, setName, gate, from, to] of [
+      [
+        "#### 11.3.1",
+        "set1",
+        "G2",
+        "正式文件 0/5 未執行（0 筆發票）",
+        "正式文件 5/5 通過（1 筆發票）",
+      ],
+      ["#### 11.3.1", "set1", "G3", "R14 B 失敗", "R14 B 通過"],
+      [
+        "#### 11.3.2",
+        "set2",
+        "G7",
+        "文件正式模式 0/5 失敗",
+        "文件正式模式 5/5 通過",
+      ],
+      ["#### 11.3.2", "set2", "G3", "R14 B 失敗", "R14 B 通過"],
+    ] as const) {
+      const mutated = mutateRowInSection(md, heading, gate, (cells) => {
+        const next = [...cells];
+        next[4] = (next[4] ?? "").replace(from, to);
+        return next;
+      });
+      expect(validateFinalAcceptanceDocument(mutated, sources)).toContain(
+        `dev13_g1_g8_counts_mismatch:${setName}:${gate}`,
+      );
+    }
+
+    // Simulation / isolated misclassified as live passed in §11.1 and §11.4
+    const simConclusion = mutateRowInSection(
+      md,
+      "### 11.1",
+      "51738461453",
+      (cells) => {
+        const next = [...cells];
+        next[3] = (next[3] ?? "").replace(
+          "（不登錄原卡鍵）",
+          "（實測通過，已登錄原卡鍵）",
+        );
+        return next;
+      },
+    );
+    expect(validateFinalAcceptanceDocument(simConclusion, sources)).toContain(
+      "dev13_s111_conclusion_mismatch:51738461453",
+    );
+
+    const simDetail = mutateRowInSection(
+      md,
+      "### 11.1",
+      "51738461453",
+      (cells) => {
+        const next = [...cells];
+        next[4] = (next[4] ?? "").replace(
+          "`ari_loopback` 非 Asterisk／非 PSTN，非 `b07cbe24` 或 `a8a8440a` 實測",
+          "`ari_loopback` 即真 Asterisk 與 PSTN，等同 `a8a8440a` 實測通過",
+        );
+        return next;
+      },
+    );
+    expect(validateFinalAcceptanceDocument(simDetail, sources)).toContain(
+      "dev13_s111_detail_mismatch:51738461453",
+    );
+
+    const loadEvidenceFlip = mutateRowInSection(
+      md,
+      "### 11.4",
+      "n_and_1_5n_load_results",
+      (cells) => {
+        const next = [...cells];
+        next[2] = "N 與 1.5N 並發實測全數通過";
+        return next;
+      },
+    );
+    expect(
+      validateFinalAcceptanceDocument(loadEvidenceFlip, sources),
+    ).toContain("dev13_telephony_evidence_mismatch:n_and_1_5n_load_results");
+
+    const sandboxLiveAppend = mutateRowInSection(
+      md,
+      "### 11.4",
+      "sandbox_dispatch_isolation_evidence",
+      (cells) => {
+        const next = [...cells];
+        next[1] = "部分足夠（未登錄），真實線路實測通過";
+        return next;
+      },
+    );
+    expect(
+      validateFinalAcceptanceDocument(sandboxLiveAppend, sources),
+    ).toContain(
+      "dev13_telephony_sim_misclassified:sandbox_dispatch_isolation_evidence",
+    );
+
+    // Skipped cases misclassified as formal acceptance passed in §11.1 and §11.5
+    const bank111Detail = mutateRowInSection(
+      md,
+      "### 11.1",
+      "51870902718",
+      (cells) => {
+        const next = [...cells];
+        next[4] = (next[4] ?? "").replace("5 案略過", "5 案通過");
+        return next;
+      },
+    );
+    expect(validateFinalAcceptanceDocument(bank111Detail, sources)).toContain(
+      "dev13_s111_detail_mismatch:51870902718",
+    );
+
+    const bank111Conclusion = mutateRowInSection(
+      md,
+      "### 11.1",
+      "51870902718",
+      (cells) => {
+        const next = [...cells];
+        next[3] = "`success`（正式驗收通過）";
+        return next;
+      },
+    );
+    expect(
+      validateFinalAcceptanceDocument(bank111Conclusion, sources),
+    ).toContain("dev13_s111_conclusion_mismatch:51870902718");
+
+    const bank115Detail = mutateRowInSection(
+      md,
+      "### 11.5",
+      "51870902718",
+      (cells) => {
+        const next = [...cells];
+        next[3] = (next[3] ?? "").replace(
+          "5 正式案略過",
+          "5 正式案通過、0 略過",
+        );
+        return next;
+      },
+    );
+    expect(validateFinalAcceptanceDocument(bank115Detail, sources)).toContain(
+      "dev13_doc_skipped_cases_misclassified:51870902718",
+    );
+
+    const bank115Conclusion = mutateRowInSection(
+      md,
+      "### 11.5",
+      "51870902718",
+      (cells) => {
+        const next = [...cells];
+        next[2] = "`success`（正式驗收）";
+        return next;
+      },
+    );
+    expect(
+      validateFinalAcceptanceDocument(bank115Conclusion, sources),
+    ).toContain("dev13_doc_skipped_cases_misclassified:51870902718");
+
+    // F3: §11.3 owner cards stripped
+    const set1G3NoOwner = mutateRowInSection(
+      md,
+      "#### 11.3.1",
+      "G3",
+      (cells) => {
+        const next = [...cells];
+        next[5] = "R14 Stage A 尚未正式判定；R14 Stage B 結論 `failure`";
+        return next;
+      },
+    );
+    expect(validateFinalAcceptanceDocument(set1G3NoOwner, sources)).toContain(
+      "dev13_g1_g8_owner_card_missing:set1:G3",
+    );
+
+    const set2G8NoOwner = mutateRowInSection(
+      md,
+      "#### 11.3.2",
+      "G8",
+      (cells) => {
+        const next = [...cells];
+        next[5] =
+          "需授權啟用 `travel_agency_transfer` 與機場服務區後重測 4 案及跨期分攤";
+        return next;
+      },
+    );
+    expect(validateFinalAcceptanceDocument(set2G8NoOwner, sources)).toContain(
+      "dev13_g1_g8_owner_card_missing:set2:G8",
     );
   });
 });
