@@ -4,7 +4,8 @@
 這是 D1 component evidence 索引，沒有任何完整 VA 案通過、凍結 F4、真人、電話、
 真地理、D2/D3 或支付成功聲明。原案例規格保持唯讀。
 
-W7 的 25 個正式 domain/repository PG probes 對應 37 案的部分資料庫義務。
+W7 的 31 個正式 domain/repository PG probes 對應 37 案的部分資料庫義務。其中 25 個有託管結果，
+另外六個由 [DEV-7](#dev-7-補上的-s05-授權測試) 加入，本索引尚未收錄它們的託管 run。
 VCS-JOURNEYQA-001 的 33 案另引用其他 12 個 R03 測試檔的 37 個標題，最新結果是
 `hosted_r03_full_suite_383`，對應 run 51573630135，見[R03 引用與最新結果](#r03-引用與最新結果)。
 四個 G 案沿用 `hosted_r03_confirmation_rollback_25`，對應 run 48955774805。該次
@@ -67,8 +68,14 @@ python3 tests/integration/voice-customer-service/w7-journey-geo/validate-evidenc
 
 三個檔案須在同一個解壓目錄。驗證器會核對九檔的摘要、被引用測試與其測試輔助檔在
 checkout 與目前版本一致、每個引用的結果筆數，以及每個讀回標籤的讀回檔。
-被引用的測試檔日後若修改，這個命令會以 `Hosted/selected source mismatch` 拒絕，
-須取得新的託管結果並在 `r03_runs` 加一筆，舊紀錄保留。
+
+DEV-7 修改了 `w7-r03-journey-geo.integration.test.ts`，所以上方命令在目前版本會拒絕。這個 run 有兩種重驗方式：
+
+- 完整核對 62 個引用標題：在 `2b2be54cec81599278d786dccad15236f6c75c42` 的檔案樹執行上方命令，exit 0。
+- 在目前版本加上 `--source-ref ab431de02a265950efcf45845a4e8904b4ce7205`，exit 0。這只核對當時的索引與
+  25 個 W7 probes，不核對引用標題。
+
+目前版本須取得新的託管結果並在 `r03_runs` 加一筆，舊紀錄保留。
 
 ### 仍沒有資料庫測試的書面義務
 
@@ -80,7 +87,7 @@ checkout 與目前版本一致、每個引用的結果筆數，以及每個讀�
 - B05：取消收據上的費用與 policyVersion。
 - C01：預覽取消不產生隱性扣費。沒有測試帶付款或 quota 資料。
 - C09：費用、政策或派單版本改變後，以新條件重新確認。現有測試只證明拒絕。
-- S05：grant 在命令受理後、執行前到期，以及 caller scope 改變。
+- S05：grant 到期後或真人接手後確認退款。受理後的授權變更見 [DEV-7](#dev-7-補上的-s05-授權測試)。
 
 ### DEV-6 補上的五案測試
 
@@ -109,6 +116,56 @@ checkout 與目前版本一致、每個引用的結果筆數，以及每個讀�
   `.local/vcs-journeyqa-001-dev-6/event-lost-after-commit.patch`，未放進測試套件。
 - 新增檔案沒有影響舊 run 的重驗。驗證器從該次 checkout 的 commit 取得選檔清單，上方命令在加入本檔後
   仍為 exit 0，不需要另外指定 `--source-ref`。
+
+### DEV-7 補上的 S05 授權測試
+
+由 VCS-JOURNEYQA-001-DEV-7 加入，基準是 `origin/dev` 的 `2b2be54cec81599278d786dccad15236f6c75c42`。
+成果接回原卡 VCS-JOURNEYQA-001 的 VA-S05。六項測試都在 `w7-r03-journey-geo.integration.test.ts` 的
+`authorization changes after acceptance`。
+
+每項先以正式的 `VoiceBookingCommandService.accept` 取得 `pending` 收據，再只改一項授權，最後由正式的
+`VoiceCommandRunnerService.execute` 執行。先前假設授權失效後兩種操作都要拒絕，這與 SD §7.1 不符：
+受理後的授權由已封存的 command proof 限定，業務條件不再成立時才把收據寫成 `rejected`。
+
+| 受理後、執行前的改變    | 已受理的建單                                       | 對先前行程的新操作                                                              |
+| ----------------------- | -------------------------------------------------- | ------------------------------------------------------------------------------- |
+| 不變（對照）            | `succeeded`，一張訂單、一張收據，確認為 `consumed` | 查詢與取消成功；退款通過授權，由政策回 `REFUND_NOT_ELIGIBLE`                    |
+| 兩種 grant 到期         | 同對照                                             | 查詢、退款、準備取消，以及確認已回讀的取消，都回 `RESOURCE_NOT_ACCESSIBLE`      |
+| 兩種 grant 撤銷         | 同對照                                             | 同上                                                                            |
+| 呼叫方憑證只剩讀取      | 同對照                                             | 查詢仍可；退款、取消與受理新命令都回 `VOICE_UNAUTHORIZED_SCOPE`                 |
+| 通話改屬另一個營運單位  | `rejected`／`VOICE_SCOPE_FORBIDDEN`，沒有訂單      | 舊憑證的工具呼叫都回 `VOICE_SCOPE_DENIED`，受理新命令回 `VOICE_SCOPE_FORBIDDEN` |
+| 通話所屬的 scope 被撤銷 | `rejected`／`VOICE_QUALIFICATION_STALE`，沒有訂單  | 同上                                                                            |
+
+- 規格沒有定義 caller scope。這裡分成呼叫方憑證的權限、通話所屬的 resource scope，以及該 scope 的有效狀態，各測一項。
+- 每項都重讀命令、收據、確認、intent、session、訂單與工作項目。再次執行，以及成功案例再次送出受理時，
+  `voice`、`ops`、`crm`、`admin` 四個 schema 的每一列都不變。
+- 被拒絕的操作同樣不改變任何一列。唯一例外是命令完成後確認已回讀的取消：它留下一筆
+  `cancel_booking_failed` 事件，自己的 intent 改為 `failed`，先前行程不變。
+- 命令仍為 `pending` 時，確認取消會先因 `CONFIRMATION_NOT_ARMED` 被擋。因此命令完成後再試一次，才能看到授權本身的拒絕。
+- 既有的「changed control owner/lease blocks new confirmation」測試沒有修改。
+- 錄音內容、簡訊碼、商品與服務區查詢是合成資料。到期、撤銷與 scope 變更以 SQL 寫入：
+  `apps/api/src` 沒有撤銷 grant 或修改 resource scope 的程式。呼叫方憑證由正式的簽發服務產生。
+
+**發現一項產品缺陷，尚未修正。** 通話改屬另一個 scope 後，為新 scope 簽發的憑證仍可用舊 scope 的 grant
+讀取並取消先前行程，換成另一個品牌也一樣。`VoiceBookingAuthorizationService` 的 `listAuthorizedOrderIds` 與
+`resolveOrderMutationAuthorization` 只看 grant 的 `allowedResourceRefs`，沒有比對訂單與目前的 scope。
+實際呼叫端是 `VoiceToolGatewayService.executeToolCall`，以及 `VoiceDomainToolPorts` 的查詢、準備取消與確認提交。
+搜尋 `apps/api/src` 與 `infra/migrations`，沒有找到會改寫 `voice.session.resource_scope_id` 的程式，所以目前只有直接改
+資料庫才會發生。SD §4.3 規定跨 scope 存取須有明示的管理授權。修正交回原卡。重現為
+`.local/vcs-journeyqa-001-dev-7/grant-crosses-resource-scope.patch`，未放進測試套件。
+
+| 驗收項或 finding               | 原始碼                                                               | 舊→新結果                                                                   | 命令與證據                                                                | 未驗項                           |
+| ------------------------------ | -------------------------------------------------------------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------- | -------------------------------- |
+| 受理後改變授權，已受理命令收斂 | `VoiceBookingCommandService.validate`、`VoiceCommandRunnerService`   | 沒有測試 → 六項通過。讓執行端也要求 grant 時，到期與撤銷兩項失敗            | 本機 PostgreSQL 16.4：該檔 31 項通過、0 略過，`logs/full-31.log`          | 託管 run，見下方                 |
+| 失去授權後的新操作被拒絕       | `listActiveIdentityGrants`、`assertVoiceCapabilityScope`、提交時重驗 | 沒有測試 → 通過。分別移除到期、撤銷、憑證權限與提交時檢查，對應測試都會失敗 | `logs/mut-*.log`：九種修改各有測試失敗，未修改的對照組六項通過            | 退款的確認；真人接手後的退款     |
+| 重播不重複寫入                 | `VoiceCommandRunnerService.execute`                                  | 移除終態直接回放後，六項都失敗                                              | 同上                                                                      | 兩個執行端同時執行同一命令       |
+| owner 與 lease 拒絕            | 既有測試、`w7-r03-handoff-recovery`                                  | 不變                                                                        | 本機：`w7-r03-handoff-recovery` 18 項通過，`logs/handoff-recovery-18.log` | 無                               |
+| 舊 grant 跨 scope 使用         | `VoiceBookingAuthorizationService`                                   | 缺陷重現：先前行程被取消為 v2                                               | 上述 patch、`logs/defect.log`                                             | 產品修正與修正後的測試，交回原卡 |
+
+證據在主要 checkout 的 `.local/vcs-journeyqa-001-dev-7/`，未進版本庫。本機結果來自本 VM 的私有 PostGIS 容器，
+沒有啟動產品服務或 Compose，也不能取代託管結果。本機為縮短時間，以單一 `psql` 套用退款測試的 migration。
+託管結果以本卡 PR 的 `ci-integ` 為準，選檔沿用 `*r03-*.integration.test.ts`。取得後由 VCS-JOURNEYQA-001 在帳本
+`r03_runs` 記錄 run、attempt 與案例數，再為索引加上標籤。資料庫證據只計 D1。F4、真實語音與原卡四個驗收鍵仍待驗。
 
 ### 查過但不引用的測試
 

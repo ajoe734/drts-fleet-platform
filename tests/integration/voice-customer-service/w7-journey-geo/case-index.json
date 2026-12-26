@@ -1384,9 +1384,12 @@
         "A grant revoked or expired after the readback makes the confirming transaction refuse the change or cancellation: the order stays at v1 with no new link. Replaying a change committed before the revocation still returns its succeeded receipt.",
         "After revocation or expiry the historical order disappears from the list and cannot be read, changed or cancelled, even if this call changed it earlier; same-call orders remain available.",
         "In handoff_wait, booking_access and refund_access verification started earlier is refused HANDOFF_WAIT_ACTIVE with no grant stored; callback_contact still completes and opens no history.",
-        "A booking accepted before a human takes over finishes once under human control with one order and one receipt, its confirmation is consumed by that command, other open confirmations are retired, and the old AI lease is refused."
+        "A booking accepted before a human takes over finishes once under human control with one order and one receipt, its confirmation is consumed by that command, other open confirmations are retired, and the old AI lease is refused.",
+        "A booking accepted through the formal command entry still completes once when every grant of the call expires or is revoked before execution, or when the caller is left with a read-only capability: one order, one receipt, one consumed confirmation. Repeating the execution or the request changes no stored row, and the receipt stays readable.",
+        "If the call moves to another resource scope, or its scope is revoked, between acceptance and execution, the accepted booking is stored once as rejected (VOICE_SCOPE_FORBIDDEN or VOICE_QUALIFICATION_STALE) with no order.",
+        "After each of these changes, reading, cancelling or refunding the earlier trip, confirming a cancellation already read back and accepting another command are refused as far as the lost authority reaches, and the earlier trip stays at v1 with no link. The same actions are allowed in the control with valid grants."
       ],
-      "limits": "No R03 test changes the caller's scope, lets a grant expire between acceptance and execution of a command, or tries a refund after grant expiry or takeover (VA-B10 covers revocation). The replay after revocation is of a change already committed. The written GRANT_EXPIRED code is not observed: expired and revoked grants return RESOURCE_NOT_ACCESSIBLE or IDENTITY_REQUIRED. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
+      "limits": "The six authorization-change tests have no hosted run recorded in this index. They change grants and scopes by direct SQL; no code in apps/api revokes a grant or moves a call to another scope. Open defect, not covered by a passing test: a capability issued for the new scope can read and cancel the earlier trip with the grant of the old scope. Only the preparation of a refund is refused after grant expiry; no test confirms a refund after expiry or takeover (VA-B10 covers revocation). The written GRANT_EXPIRED code is not observed: expired and revoked grants return RESOURCE_NOT_ACCESSIBLE or IDENTITY_REQUIRED. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
       "probe_status": "hosted_assertions_passed",
       "probe_assertion_scope": "partial_db_obligation",
       "tests": [
@@ -1411,6 +1414,30 @@
           "hosted_r03_receipt_repair_25": "passed",
           "hosted_r03_confirmation_rollback_25": "passed",
           "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
+          "title": "VA-S05: with valid grants an accepted booking completes once and new protected actions are allowed"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
+          "title": "VA-S05: grants that expire after acceptance end access to earlier trips, and the accepted booking still completes once"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
+          "title": "VA-S05: grants revoked after acceptance end access to earlier trips, and the accepted booking still completes once"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
+          "title": "VA-S05: a caller limited to reading after acceptance cannot start a command, and the accepted booking still completes once"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
+          "title": "VA-S05: calls moved to another resource scope after acceptance lose access, and the accepted booking is closed once without an order"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
+          "title": "VA-S05: a resource scope revoked after acceptance ends access, and the accepted booking is closed once without an order"
         },
         {
           "path": "tests/integration/voice-customer-service/r03-history-order-auth.integration.test.ts",
@@ -1555,7 +1582,7 @@
       ]
     }
   },
-  "probe_count": 25,
+  "probe_count": 31,
   "hosted_r03_repaired_25": {
     "checkout_sha": "238af5a94f4543cd47a35cffa144adfede414033",
     "run_id": 48926234209,
