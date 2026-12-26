@@ -913,6 +913,36 @@ describe("VCS-CHANGE-001 VoiceDomainToolPorts change_booking confirm: requalifie
     expect(updated.pickup.addressId).toBe("pp_east3_gate");
   });
 
+  it("previews a time change without a qualification snapshot but rejects confirmation without writing the order", async () => {
+    const initialOrder = makeOrder();
+    delete initialOrder.bookingQualification;
+    const h = makeChangeHarness({ initialOrder });
+    const prep = await h.run("prepare_booking_change", {
+      booking_ref: ORDER_ID,
+      changes: {
+        timing: {
+          mode: "scheduled",
+          pickup_at: new Date(Date.now() + 3_600_000).toISOString(),
+          time_zone: "Asia/Taipei",
+        },
+      },
+    });
+    expect(prep.outcome).toBe("ok");
+    expect(h.drafts.previewChange).not.toHaveBeenCalled();
+
+    const confirm = await h.run("respond_to_confirmation", {
+      proposal_ref: String(prep.data.proposal_ref),
+      decision: "confirm",
+    });
+    expect(confirm).toMatchObject({
+      outcome: "rejected",
+      error_code: "CAPABILITY_UNAVAILABLE",
+      data: { receipt_status: "failed" },
+    });
+    expect(h.drafts.qualifyResolved).not.toHaveBeenCalled();
+    expect(h.commitVoiceOrderMutation).not.toHaveBeenCalled();
+  });
+
   it("routes vehicle-need changes on orders missing baseline to replacement preflight, and rejects CAPABILITY_UNAVAILABLE at confirm time when baseline is absent (F09/R03)", async () => {
     for (const changes of [
       { required_capabilities: ["wheelchair"] },
