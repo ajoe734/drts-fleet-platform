@@ -110,5 +110,101 @@ int main(void)
 	drts_capture_note_departure(&t, true);
 	assert(drts_capture_terminal_cutoff(&t, 320, &event, &cutoff) && cutoff == 320);
 
-	puts("passed carrier-before-peer departure, closing-window sync, exact PCM cutoff, clock/RTP wrap and continuity, late trailing events, incomplete and invalid terminal rejection");
+	/* Round-3 checks: expirations underflow guard, no multi-expiration accepts,
+	 * missed pre-close windows, epoch mismatch, unresolved gaps at departure,
+	 * and scope errors (NULL window) while closing. */
+	struct drts_paired_clock_window bad_exp = slot(0);
+	bad_exp.expirations = 2;
+	assert(!drts_capture_window_valid(&bad_exp)); /* expirations - 1 > first_sample / 160 */
+
+	t = two_slots();
+	next = slot(480);
+	next.expirations = 2;
+	assert(!drts_capture_accept_window(&t, &next, 1, 160) && t.invalid);
+
+	t = two_slots();
+	gap = slot(640);
+	gap.expirations = 2; /* missed_start = 480 */
+	drts_capture_note_closing(&t, true, &gap);
+	assert(t.invalid);
+
+	t = two_slots();
+	next = slot(480);
+	next.utc_epoch.tv_sec++;
+	next.utc_start.tv_sec++;
+	drts_capture_note_closing(&t, true, &next); /* Epoch mismatch after started. */
+	assert(t.invalid);
+
+	t = two_slots();
+	next = slot(480);
+	gap = slot(640);
+	drts_capture_note_closing(&t, true, &gap);
+	next.utc_epoch.tv_sec++;
+	next.utc_start.tv_sec++;
+	drts_capture_note_closing(&t, true, &next); /* Epoch mismatch after closing. */
+	assert(t.invalid);
+
+	t = two_slots();
+	next = slot(480);
+	struct drts_paired_clock_window w5_missed = slot(800);
+	w5_missed.expirations = 2; /* missed_start = 640 >= closing_sample (480) */
+	drts_capture_note_closing(&t, true, &next);
+	assert(!t.invalid && t.closing_sample == 480);
+	drts_capture_note_closing(&t, true, &w5_missed);
+	assert(!t.invalid && t.closing_sample == 480);
+	drts_capture_note_gap(&t, &w5_missed);
+	assert(!t.invalid);
+
+	t = two_slots();
+	gap = slot(640);
+	drts_capture_note_closing(&t, true, &gap);
+	gap.expirations = 2; /* missed_start = 480 < closing_sample (640) */
+	drts_capture_note_closing(&t, true, &gap);
+	assert(t.invalid);
+
+	t = two_slots();
+	gap = slot(640);
+	drts_capture_note_closing(&t, true, &gap);
+	gap.expirations = 2; /* missed_start = 480 < closing_sample (640) */
+	drts_capture_note_gap(&t, &gap);
+	assert(t.invalid);
+
+	t = two_slots();
+	gap = slot(640);
+	drts_capture_note_closing(&t, true, &gap); /* Unresolved [480, 640) */
+	assert(!t.invalid && t.closing && t.closing_sample == 640);
+	drts_capture_note_departure(&t, true);
+	assert(t.invalid && !drts_capture_terminal_cutoff(&t, 320, &event, &cutoff));
+
+	event = (struct timeval){ .tv_sec=1700000001, .tv_usec=65000 };
+	t = two_slots();
+	next = slot(480);
+	gap = slot(640);
+	drts_capture_note_closing(&t, true, &gap); /* Resolved by in-flight accept. */
+	assert(drts_capture_accept_window(&t, &next, 1, 160));
+	drts_capture_note_departure(&t, true);
+	assert(!t.invalid && drts_capture_terminal_cutoff(&t, 480, &event, &cutoff) && cutoff == 480);
+
+	t = two_slots();
+	next = slot(480);
+	gap = slot(640);
+	drts_capture_note_closing(&t, true, &gap); /* Resolved by in-flight pre-write skip. */
+	drts_capture_note_closing(&t, true, &next);
+	drts_capture_note_departure(&t, true);
+	assert(!t.invalid && drts_capture_terminal_cutoff(&t, 320, &event, &cutoff) && cutoff == 320);
+
+	t = two_slots();
+	next = slot(480);
+	drts_capture_note_closing(&t, true, &next); /* Scope error (NULL window) while closing is fatal. */
+	drts_capture_note_gap(&t, NULL);
+	assert(t.invalid);
+
+	t = two_slots();
+	next = slot(480);
+	drts_capture_note_closing(&t, true, &next);
+	drts_capture_note_departure(&t, true);
+	drts_capture_note_gap(&t, NULL); /* After carrier_departed, ignored. */
+	assert(!t.invalid);
+
+	puts("passed carrier-before-peer departure, closing-window sync, missed-window and scope-error rejection, exact PCM cutoff, clock/RTP wrap and continuity, late trailing events, incomplete and invalid terminal rejection");
 }

@@ -80,6 +80,9 @@ PUBLISH_MODES_2 = (
     "end-plus-10ms", "end-plus-19ms", "end-plus-20ms",
     "hangup-write-fail-dev", "hangup-write-fail-explicit",
     "write-after-depart",
+    "softmix-close-then-inflight-skip",
+    "two-leg-control-after-write-skip",
+    "post-close-missed-window",
 )
 PUBLISH_MODES_3 = (
     "softmix-close-before-tail-written",
@@ -96,6 +99,10 @@ REJECT_MODES = (
     "softmix-close-before-tail-seq-jump", "softmix-peer-missing-with-carrier-dev",
     "softmix-both-hangup", "softmix-close-no-depart", "revoked-grant",
     "wrong-leg-slot", "gap-mid-call", "seq-jump", "ts-jump",
+    "missed-window-before-softmix-close", "missed-window-before-write-skip",
+    "missed-window-write-ok-control", "unresolved-gap-before-depart",
+    "third-leg-before-write-skip", "third-leg-after-write-skip",
+    "third-leg-after-softmix-close",
 )
 for mode in (*PUBLISH_MODES, *REJECT_MODES):
     destination = output / mode

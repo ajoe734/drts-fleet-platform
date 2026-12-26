@@ -25,18 +25,53 @@
  		sc->have_audio = 1;
  		return sc->our_buf;
  	}
-@@ -818,6 +822,10 @@
+@@ -768,6 +772,11 @@
+ 		ast_indicate(bridge_channel->chan, AST_CONTROL_UNHOLD);
+ 	}
+ 
++	if (ast_test_flag(&bridge->feature_flags, AST_BRIDGE_FLAG_DRTS_PAIRED) &&
++		bridge->num_channels != 2) {
++		ast_drts_paired_recording_written_slot(bridge->uniqueid, NULL, NULL,
++			NULL, NULL, NULL, 0, 0);
++	}
+ 	softmix_poke_thread(softmix_data);
+ 	SCOPE_EXIT_RTN_VALUE(0);
+ }
+@@ -818,6 +827,33 @@
  	struct softmix_channel *sc;
  	struct softmix_bridge_data *softmix_data;
  
 +	if (ast_test_flag(&bridge->feature_flags, AST_BRIDGE_FLAG_DRTS_PAIRED)) {
++		struct drts_paired_clock_window queued_window = { 0 };
++		struct ast_frame *queued;
++		int has_queued_window = 0;
++
++		ast_bridge_channel_lock(bridge_channel);
++		AST_LIST_TRAVERSE(&bridge_channel->wr_queue, queued, frame_list) {
++			const struct drts_paired_voice_frame *payload = queued->data.ptr;
++			if (queued->frametype == AST_FRAME_VOICE &&
++				ast_test_flag(queued, AST_FRFLAG_DRTS_PAIRED) &&
++				payload && queued->datalen == sizeof(*payload) &&
++				!strcmp(payload->bridge_id, bridge->uniqueid) &&
++				!strcmp(payload->carrier_id, ast_channel_uniqueid(bridge_channel->chan))) {
++				if (!has_queued_window || payload->window.first_sample < queued_window.first_sample) {
++					queued_window = payload->window;
++					has_queued_window = 1;
++				}
++			}
++		}
++		ast_bridge_channel_unlock(bridge_channel);
++		if (has_queued_window && ast_drts_paired_terminal_hangup(bridge_channel->chan)) {
++			ast_drts_paired_recording_closing_window(bridge->uniqueid,
++				bridge_channel->chan, &queued_window);
++		}
 +		ast_drts_paired_recording_leg_departed(bridge->uniqueid,
 +			bridge_channel->chan);
 +	}
  	softmix_data = bridge->tech_pvt;
  	sc = bridge_channel->tech_pvt;
  	if (!sc) {
-@@ -1743,6 +1751,78 @@
+@@ -1743,6 +1779,89 @@
  	return 0;
  }
  
@@ -90,23 +125,34 @@
 +	unsigned int paired_contributor_count,
 +	const struct drts_paired_clock_window *paired_window)
 +{
-+	if (paired_two_party_window) {
-+		struct ast_bridge_channel *paired_leg;
-+		AST_LIST_TRAVERSE(&bridge->channels, paired_leg, entry) {
-+			unsigned int idx;
-+			int contributed = 0;
++	struct ast_bridge_channel *paired_leg;
++	unsigned int seen_legs = 0;
 +
-+			for (idx = 0; idx < paired_contributor_count; ++idx) {
-+				if (paired_contributors[idx] == paired_leg) {
-+					contributed = 1;
-+					break;
-+				}
-+			}
-+			if (!contributed && ast_drts_paired_terminal_hangup(paired_leg->chan)) {
-+				ast_drts_paired_recording_closing_window(bridge->uniqueid,
-+					paired_leg->chan, paired_window);
++	if (!paired_two_party_window || bridge->num_channels != 2) {
++		ast_drts_paired_recording_written_slot(bridge->uniqueid, NULL, NULL,
++			NULL, NULL, NULL, 0, 0);
++		return;
++	}
++	AST_LIST_TRAVERSE(&bridge->channels, paired_leg, entry) {
++		unsigned int idx;
++		int contributed = 0;
++
++		++seen_legs;
++		for (idx = 0; idx < paired_contributor_count; ++idx) {
++			if (paired_contributors[idx] == paired_leg) {
++				contributed = 1;
++				break;
 +			}
 +		}
++		if (!contributed && ast_drts_paired_terminal_hangup(paired_leg->chan)) {
++			ast_drts_paired_recording_closing_window(bridge->uniqueid,
++				paired_leg->chan, paired_window);
++		}
++	}
++	if (seen_legs != 2) {
++		ast_drts_paired_recording_written_slot(bridge->uniqueid, NULL, NULL,
++			NULL, NULL, NULL, 0, 0);
++		return;
 +	}
 +	ast_drts_paired_recording_written_slot(bridge->uniqueid, NULL, NULL,
 +		paired_window, NULL, NULL, 0, 0);
@@ -115,7 +161,7 @@
  /*!
   * \brief Mixing loop.
   *
-@@ -1756,6 +1836,9 @@
+@@ -1756,6 +1875,9 @@
  	struct softmix_bridge_data *softmix_data = bridge->tech_pvt;
  	struct ast_timer *timer;
  	struct softmix_translate_helper trans_helper;
@@ -125,7 +171,7 @@
  	int16_t buf[MAX_DATALEN];
  #ifdef BINAURAL_RENDERING
  	int16_t bin_buf[MAX_DATALEN];
-@@ -1771,7 +1854,18 @@
+@@ -1771,7 +1893,18 @@
  	timer = softmix_data->timer;
  	timingfd = ast_timer_fd(timer);
  	softmix_translate_helper_init(&trans_helper, softmix_data->internal_rate);
@@ -145,7 +191,7 @@
  
  	/* Give the mixing array room to grow, memory is cheap but allocations are expensive. */
  	if (softmix_mixing_array_init(&mixing_array, bridge->num_channels + 10,
-@@ -1785,6 +1879,9 @@
+@@ -1785,6 +1918,9 @@
  	 */
  	while (!softmix_data->stop && bridge->num_active) {
  		struct ast_bridge_channel *bridge_channel;
@@ -155,7 +201,7 @@
  		int timeout = -1;
  		struct ast_format *cur_slin = ast_format_cache_get_slin_by_rate(softmix_data->internal_rate);
  		unsigned int softmix_samples = SOFTMIX_SAMPLES(softmix_data->internal_rate, softmix_data->internal_mixing_interval);
-@@ -1837,9 +1934,14 @@
+@@ -1837,9 +1973,14 @@
  			softmix_data->last_remb_update = ast_tvnow();
  		}
  
@@ -170,7 +216,7 @@
  
  			if (!sc) {
  				/* This channel failed to join successfully. */
-@@ -1864,7 +1966,11 @@
+@@ -1864,7 +2005,11 @@
  
  			/* Try to get audio from the factory if available */
  			ast_mutex_lock(&sc->lock);
@@ -183,7 +229,7 @@
  #ifdef BINAURAL_RENDERING
  				add_binaural_mixing(bridge, softmix_data, softmix_samples, &mixing_array, sc,
  						ast_channel_name(bridge_channel->chan));
-@@ -1889,9 +1995,15 @@
+@@ -1889,9 +2034,15 @@
  		binaural_mixing(bridge, softmix_data, &mixing_array, bin_buf, ann_buf);
  #endif
  
@@ -199,7 +245,7 @@
  
  			if (!sc || bridge_channel->suspended) {
  				/* This channel failed to join successfully or is suspended. */
-@@ -1920,10 +2032,19 @@
+@@ -1920,10 +2071,19 @@
  					ast_channel_rawwriteformat(bridge_channel->chan), sc,
  					softmix_data->default_sample_size);
  
@@ -220,7 +266,7 @@
  
  			if (remb_update) {
  				remb_send_report(bridge_channel, softmix_data, sc);
-@@ -1947,20 +2068,36 @@
+@@ -1947,20 +2107,36 @@
  		/* cleanup any translation frame data from the previous mixing iteration. */
  		softmix_translate_helper_cleanup(&trans_helper);
  		/* Wait for the timing source to tell us to wake up and get things done */
@@ -260,7 +306,7 @@
  			update_all_rates = 1; /* if the interval changes, the rates must be adjusted as well just to be notified new interval.*/
  		}
  	}
-@@ -1968,6 +2105,7 @@
+@@ -1968,6 +2144,7 @@
  	res = 0;
  
  softmix_cleanup:
@@ -478,7 +524,7 @@
 +#endif
 --- /dev/null
 +++ b/include/asterisk/drts_paired_recording.h
-@@ -0,0 +1,131 @@
+@@ -0,0 +1,133 @@
 +#ifndef _ASTERISK_DRTS_PAIRED_RECORDING_H
 +#define _ASTERISK_DRTS_PAIRED_RECORDING_H
 +
@@ -520,8 +566,10 @@
 +
 +/* PCM is paired only after its exact G.711 carrier datagram was accepted.
 + * Runs inline on the carrier thread, so consumers must copy without
-+ * blocking. Null audio marks an incomplete pair; a null clock marks loss
-+ * of the clock. Gap notices may also be issued by the mixer. */
++ * blocking. Null audio marks an incomplete pair; a null window marks loss
++ * of the clock or a bridge-scope violation (e.g. third leg) that invalidates
++ * before real departure even while closing is active. Gap notices may also be
++ * issued by the mixer. */
 +AST_OPTIONAL_API(void, ast_drts_paired_recording_written_slot,
 +	(const char *bridge_id, const char *channel_id, const char *peer_id,
 +		const struct drts_paired_clock_window *window, const int16_t *inbound,
@@ -632,7 +680,26 @@
  
  #include <signal.h>
  
-@@ -2363,6 +2365,62 @@
+@@ -1055,6 +1057,18 @@
+ 	if (bridge_channel->state != BRIDGE_CHANNEL_STATE_WAIT) {
+ 		/* Drop frames on channels leaving the bridge. */
+ 		ast_bridge_channel_unlock(bridge_channel);
++		if (fr->frametype == AST_FRAME_VOICE && ast_test_flag(fr, AST_FRFLAG_DRTS_PAIRED) &&
++			fr->data.ptr && fr->datalen == sizeof(struct drts_paired_voice_frame)) {
++			const struct drts_paired_voice_frame *payload = fr->data.ptr;
++			if (ast_drts_paired_terminal_hangup(bridge_channel->chan)) {
++				ast_drts_paired_recording_closing_window(payload->bridge_id,
++					bridge_channel->chan, &payload->window);
++			} else {
++				ast_drts_paired_recording_written_slot(payload->bridge_id,
++					payload->carrier_id, payload->peer_id, &payload->window,
++					NULL, NULL, 0, 0);
++			}
++		}
+ 		bridge_frame_free(dup);
+ 		return 0;
+ 	}
+@@ -2363,6 +2377,62 @@
  	}
  }
  
@@ -695,7 +762,7 @@
  /*!
   * \internal
   * \brief Handle bridge channel write frame to channel.
-@@ -2467,7 +2525,11 @@
+@@ -2467,7 +2537,11 @@
  
  		/* Write the frame to the channel. */
  		bridge_channel->activity = BRIDGE_CHANNEL_THREAD_SIMPLE;

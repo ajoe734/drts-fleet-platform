@@ -367,7 +367,15 @@ int main(int argc,char **argv){
 
     struct drts_paired_voice_frame payload;
     struct ast_frame fr;
-    struct drts_paired_clock_window w3 = window(3), w4 = window(4);
+    struct drts_paired_clock_window w3 = window(3), w4 = window(4), missed_w4, missed_w5;
+    struct drts_paired_clock clk = { .fd = -1, .utc_epoch = w3.utc_epoch, .elapsed_windows = 3 };
+    assert(drts_paired_clock_advance(&clk, 2, &missed_w4) == 0);
+    assert(missed_w4.first_sample == 640 && missed_w4.expirations == 2);
+    clk = (struct drts_paired_clock){ .fd = -1, .utc_epoch = w3.utc_epoch, .elapsed_windows = 4 };
+    assert(drts_paired_clock_advance(&clk, 2, &missed_w5) == 0);
+    assert(missed_w5.first_sample == 800 && missed_w5.expirations == 2);
+    struct ast_channel third = {"third-leg",&bridge,{"WebSocket"},NULL,0};
+    struct ast_bridge_channel third_bc = {&third,NULL,0};
     fill_voice_frame(&payload, &fr, &bridge, &chan, &peer, 3);
 
     /* Sample end for slots 1..2 (first_utc=1700000000.980000 + 320 samples / 8 = 40 ms) is 1700000001.020000. */
@@ -529,6 +537,101 @@ int main(int argc,char **argv){
         softmix_handle_unpaired_window(&bridge, 1, contributors, 1, &w3);
         assert(!atomic_load(&allocated->departed));
     }
+    if (!strcmp(mode,"missed-window-before-softmix-close")) {
+        /* Codex round-2 Finding 1a: W4 (first_sample=640, expirations=2) misses W3. */
+        struct ast_bridge_channel *contributors[2] = { &outside, NULL };
+        chan.hangup_flags = AST_SOFTHANGUP_DEV;
+        softmix_handle_unpaired_window(&bridge, 1, contributors, 1, &missed_w4);
+        assert(atomic_load(&allocated->failed));
+        ended = (struct timeval){1700000001, 65000};
+    }
+    if (!strcmp(mode,"missed-window-before-write-skip")) {
+        /* Codex round-2 Finding 1b: W4 (first_sample=640, expirations=2) skipped on DEV. */
+        payload.window = missed_w4;
+        chan.hangup_flags = AST_SOFTHANGUP_DEV;
+        bridge_channel_write_paired_voice(&chan, 0, &fr);
+        assert(atomic_load(&allocated->failed));
+        ended = (struct timeval){1700000001, 65000};
+    }
+    if (!strcmp(mode,"missed-window-write-ok-control")) {
+        /* Codex round-2 Finding 1b control: W4 write ok with flags=0, then DEV. */
+        payload.window = missed_w4;
+        chan.hangup_flags = 0;
+        mock_write_mode = MOCK_WRITE_OK;
+        mock_write_seq = 43;
+        mock_write_ts = 480;
+        bridge_channel_write_paired_voice(&chan, 0, &fr);
+        assert(atomic_load(&allocated->failed));
+        chan.hangup_flags = AST_SOFTHANGUP_DEV;
+        ended = (struct timeval){1700000001, 65000};
+    }
+    if (!strcmp(mode,"unresolved-gap-before-depart")) {
+        /* W4 (expirations=1) sets closing_sample=640, W3 never resolves before depart. */
+        struct ast_bridge_channel *contributors[2] = { &outside, NULL };
+        chan.hangup_flags = AST_SOFTHANGUP_DEV;
+        softmix_handle_unpaired_window(&bridge, 1, contributors, 1, &w4);
+        assert(!atomic_load(&allocated->failed));
+        ended = (struct timeval){1700000001, 65000};
+    }
+    if (!strcmp(mode,"third-leg-before-write-skip")) {
+        /* Codex round-2 Finding 2 (B->A). */
+        chan.hangup_flags = AST_SOFTHANGUP_DEV;
+        outside.next = &third_bc;
+        bridge.num_channels = 3;
+        softmix_handle_unpaired_window(&bridge, 0, NULL, 0, &w4);
+        bridge_channel_write_paired_voice(&chan, 0, &fr);
+        assert(atomic_load(&allocated->failed));
+        ended = (struct timeval){1700000001, 65000};
+    }
+    if (!strcmp(mode,"third-leg-after-write-skip")) {
+        /* Codex round-2 Finding 2 (A->B). */
+        chan.hangup_flags = AST_SOFTHANGUP_DEV;
+        outside.next = &third_bc;
+        bridge.num_channels = 3;
+        bridge_channel_write_paired_voice(&chan, 0, &fr);
+        softmix_handle_unpaired_window(&bridge, 0, NULL, 0, &w4);
+        assert(atomic_load(&allocated->failed));
+        ended = (struct timeval){1700000001, 65000};
+    }
+    if (!strcmp(mode,"third-leg-after-softmix-close")) {
+        /* Codex round-2 Finding 2 variant: 2-leg W3 closing then 3rd leg on W4. */
+        struct ast_bridge_channel *contributors[2] = { &outside, NULL };
+        chan.hangup_flags = AST_SOFTHANGUP_DEV;
+        softmix_handle_unpaired_window(&bridge, 1, contributors, 1, &w3);
+        assert(!atomic_load(&allocated->failed));
+        outside.next = &third_bc;
+        bridge.num_channels = 3;
+        softmix_handle_unpaired_window(&bridge, 0, NULL, 0, &w4);
+        assert(atomic_load(&allocated->failed));
+        ended = (struct timeval){1700000001, 65000};
+    }
+    if (!strcmp(mode,"softmix-close-then-inflight-skip")) {
+        /* Positive control: W4 (expirations=1) closes at 640, then W3 pre-write DEV skip lowers closing_sample to 480. */
+        struct ast_bridge_channel *contributors[2] = { &outside, NULL };
+        chan.hangup_flags = AST_SOFTHANGUP_DEV;
+        softmix_handle_unpaired_window(&bridge, 1, contributors, 1, &w4);
+        bridge_channel_write_paired_voice(&chan, 0, &fr);
+        assert(!atomic_load(&allocated->failed));
+        ended = (struct timeval){1700000001, 65000};
+    }
+    if (!strcmp(mode,"two-leg-control-after-write-skip")) {
+        /* Finding 2 two-leg positive control. */
+        struct ast_bridge_channel *contributors[2] = { &outside, NULL };
+        chan.hangup_flags = AST_SOFTHANGUP_DEV;
+        bridge_channel_write_paired_voice(&chan, 0, &fr);
+        softmix_handle_unpaired_window(&bridge, 1, contributors, 1, &w4);
+        assert(!atomic_load(&allocated->failed));
+        ended = (struct timeval){1700000001, 65000};
+    }
+    if (!strcmp(mode,"post-close-missed-window")) {
+        /* Positive control: W3 pre-write DEV skip closes at 480, then W5 (expirations=2, missed_start=640 >= 480). */
+        struct ast_bridge_channel *contributors[2] = { &outside, NULL };
+        chan.hangup_flags = AST_SOFTHANGUP_DEV;
+        bridge_channel_write_paired_voice(&chan, 0, &fr);
+        softmix_handle_unpaired_window(&bridge, 1, contributors, 1, &missed_w5);
+        assert(!atomic_load(&allocated->failed));
+        ended = (struct timeval){1700000001, 65000};
+    }
 
     if (!strcmp(mode,"peer-first")) ast_drts_paired_recording_leg_departed(bridge.uniqueid,&peer);
     if (strcmp(mode,"early-stasis") && strcmp(mode,"softmix-close-no-depart")) {
@@ -551,7 +654,10 @@ int main(int argc,char **argv){
         !strcmp(mode,"end-plus-20ms") || !strcmp(mode,"hangup-write-fail-dev") ||
         !strcmp(mode,"hangup-write-fail-explicit") || !strcmp(mode,"write-after-depart") ||
         !strcmp(mode,"softmix-close-before-tail-written") ||
-        !strcmp(mode,"softmix-close-after-tail-written");
+        !strcmp(mode,"softmix-close-after-tail-written") ||
+        !strcmp(mode,"softmix-close-then-inflight-skip") ||
+        !strcmp(mode,"two-leg-control-after-write-skip") ||
+        !strcmp(mode,"post-close-missed-window");
     assert(allocated->published==expect_publish);
     capture_destroy(allocated);
     free(allocated);
