@@ -3214,6 +3214,642 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
     }
   });
 
+  it("allows re-confirmation with a new proposal_ref after the passenger changes details post-readback", async () => {
+    const sockets: Wire[] = [];
+    const presentedRefs: string[] = [];
+    const confirmCalls: ConfirmCallRecord[] = [];
+    const route = new NativeVoiceCallRoute({
+      sessionId: "sess_reconfirm_after_change",
+      scopeId: "gemini-preempt-scope",
+      principalId: "native_voice_provider",
+      pbx: { sendAudio: () => undefined, flush: () => undefined },
+      outputSampleRateHz: 8_000,
+      createDuplexSession: () =>
+        new GeminiLiveDuplexSession(
+          () => {
+            const s = new Wire();
+            sockets.push(s);
+            return s;
+          },
+          {
+            url: "wss://fixture.invalid",
+            headers: {},
+            model: "models/test",
+            voice: "Aoede",
+          },
+        ),
+      executeToolCall: async (proposal, callId, _signal, meta) => {
+        if (proposal.name === "prepare_booking") {
+          const isUpdated =
+            proposal.args.pickup_location_ref === "loc-3" &&
+            proposal.args.passenger_count === 2;
+          return {
+            tool: "prepare_booking",
+            outcome: "ok",
+            data: {
+              proposal_ref: isUpdated ? "prop_updated_trip" : PROPOSAL_REF,
+            },
+            correlation_ref: `corr_${callId}`,
+          };
+        }
+        if (proposal.name === "present_confirmation") {
+          presentedRefs.push(proposal.args.proposal_ref);
+          return {
+            tool: "present_confirmation",
+            outcome: "ok",
+            data: {
+              proposal_ref: proposal.args.proposal_ref,
+              confirmation_id: `conf_${proposal.args.proposal_ref}`,
+              authoritative_readback:
+                proposal.args.proposal_ref === "prop_updated_trip"
+                  ? "確認改為從丙地到丁地、兩位乘客嗎？"
+                  : SUMMARY,
+              expires_at: new Date(Date.now() + 180_000).toISOString(),
+            },
+            correlation_ref: `corr_${callId}`,
+          };
+        }
+        if (proposal.name === "respond_to_confirmation") {
+          confirmCalls.push({
+            callId,
+            meta,
+            decision: proposal.args.decision,
+            proposalRef: proposal.args.proposal_ref,
+          });
+          return {
+            tool: "respond_to_confirmation",
+            outcome: "ok",
+            data: {},
+            correlation_ref: `corr_${callId}`,
+          };
+        }
+        return {
+          tool: proposal.name,
+          outcome: "ok",
+          data: {},
+          correlation_ref: `corr_${callId}`,
+        };
+      },
+      playConfirmationReadback: async (_result, _signal, meta) => {
+        meta?.onReadbackFrameTransmitted?.(readbackToneFrame(0));
+        meta?.onReadbackFrameTransmitted?.(readbackToneFrame(160));
+        meta?.onArmed?.(1);
+        return true;
+      },
+    });
+    try {
+      const primary = sockets[0]!;
+      primary.open();
+      primary.message({ setupComplete: { sessionId: "primary-reconfirm" } });
+      await tick();
+
+      primary.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "prepInitial",
+              name: "prepare_booking",
+              args: {
+                pickup_location_ref: "loc-1",
+                dropoff_location_ref: "loc-2",
+                timing: { mode: "on_demand" },
+                passenger_count: 1,
+              },
+            },
+          ],
+        },
+      });
+      await tick();
+      await tick();
+
+      primary.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "presInitial",
+              name: "present_confirmation",
+              args: { proposal_ref: PROPOSAL_REF },
+            },
+          ],
+        },
+      });
+      await tick();
+      await tick();
+      expect(presentedRefs).toEqual([PROPOSAL_REF]);
+
+      // Caller speaks a modification; isolated socket returns `correct`.
+      route.handleInboundAudio(makeSpeechMuLawFrame());
+      sendSilenceFrames(route, 15);
+      await tick();
+      expect(sockets).toHaveLength(2);
+      const isoCorrect = sockets[1]!;
+      isoCorrect.open();
+      isoCorrect.message({ setupComplete: { sessionId: "iso-correct" } });
+      await tick();
+      isoCorrect.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "isoCorrectCall",
+              name: "respond_to_confirmation",
+              args: { proposal_ref: PROPOSAL_REF, decision: "correct" },
+            },
+          ],
+        },
+      });
+      await tick();
+      await tick();
+      expect(confirmCalls).toHaveLength(1);
+      expect(confirmCalls[0]).toMatchObject({
+        proposalRef: PROPOSAL_REF,
+        decision: "correct",
+      });
+
+      // Main session prepares the updated trip (new turn after caller spoke) and presents the new proposal_ref.
+      primary.message({ serverContent: { turnComplete: true } });
+      primary.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "prepUpdated",
+              name: "prepare_booking",
+              args: {
+                pickup_location_ref: "loc-3",
+                dropoff_location_ref: "loc-4",
+                timing: { mode: "on_demand" },
+                passenger_count: 2,
+              },
+            },
+          ],
+        },
+      });
+      await tick();
+      await tick();
+      primary.message({ serverContent: { turnComplete: true } });
+
+      primary.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "presUpdated",
+              name: "present_confirmation",
+              args: { proposal_ref: "prop_updated_trip" },
+            },
+          ],
+        },
+      });
+      await tick();
+      await tick();
+      expect(presentedRefs).toEqual([PROPOSAL_REF, "prop_updated_trip"]);
+
+      // Caller confirms the updated proposal; commits exactly once for prop_updated_trip.
+      route.handleInboundAudio(makeSpeechMuLawFrame());
+      sendSilenceFrames(route, 15);
+      await tick();
+      expect(sockets).toHaveLength(3);
+      const isoConfirm = sockets[2]!;
+      isoConfirm.open();
+      isoConfirm.message({ setupComplete: { sessionId: "iso-confirm-new" } });
+      await tick();
+      isoConfirm.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "isoConfirmNew",
+              name: "respond_to_confirmation",
+              args: { proposal_ref: "prop_updated_trip", decision: "confirm" },
+            },
+          ],
+        },
+      });
+      await tick();
+      await tick();
+
+      const confirms = confirmCalls.filter((c) => c.decision === "confirm");
+      expect(confirms).toHaveLength(1);
+      expect(confirms[0]?.proposalRef).toBe("prop_updated_trip");
+    } finally {
+      route.close();
+    }
+  });
+
+  it("allows presenting a new proposal_ref after the passenger barges in mid-readback to change details", async () => {
+    const sockets: Wire[] = [];
+    const presentedRefs: string[] = [];
+    let releaseFirstPlayback!: () => void;
+    const firstPlaybackGate = new Promise<boolean>((resolve) => {
+      releaseFirstPlayback = () => resolve(true);
+    });
+    let firstAborted = false;
+    let secondCompleted = false;
+    const route = new NativeVoiceCallRoute({
+      sessionId: "sess_reconfirm_bargein",
+      scopeId: "gemini-preempt-scope",
+      principalId: "native_voice_provider",
+      pbx: { sendAudio: () => undefined, flush: () => undefined },
+      outputSampleRateHz: 8_000,
+      createDuplexSession: () =>
+        new GeminiLiveDuplexSession(
+          () => {
+            const s = new Wire();
+            sockets.push(s);
+            return s;
+          },
+          {
+            url: "wss://fixture.invalid",
+            headers: {},
+            model: "models/test",
+            voice: "Aoede",
+          },
+        ),
+      executeToolCall: async (proposal, callId) => {
+        if (proposal.name === "prepare_booking") {
+          return {
+            tool: "prepare_booking",
+            outcome: "ok",
+            data: { proposal_ref: "prop_bargein_trip" },
+            correlation_ref: `corr_${callId}`,
+          };
+        }
+        if (proposal.name === "present_confirmation") {
+          presentedRefs.push(proposal.args.proposal_ref);
+          return {
+            tool: "present_confirmation",
+            outcome: "ok",
+            data: {
+              proposal_ref: proposal.args.proposal_ref,
+              confirmation_id: `conf_${proposal.args.proposal_ref}`,
+              authoritative_readback: "確認更新後的行程嗎？",
+              expires_at: new Date(Date.now() + 180_000).toISOString(),
+            },
+            correlation_ref: `corr_${callId}`,
+          };
+        }
+        return {
+          tool: proposal.name,
+          outcome: "ok",
+          data: {},
+          correlation_ref: `corr_${callId}`,
+        };
+      },
+      playConfirmationReadback: async (result, signal, meta) => {
+        if (result.data.proposal_ref === PROPOSAL_REF) {
+          signal.addEventListener("abort", () => {
+            firstAborted = true;
+          });
+          meta?.onArmed?.(1);
+          return firstPlaybackGate;
+        }
+        meta?.onReadbackFrameTransmitted?.(readbackToneFrame(0));
+        meta?.onArmed?.(2);
+        secondCompleted = true;
+        return true;
+      },
+    });
+    try {
+      const primary = sockets[0]!;
+      primary.open();
+      primary.message({ setupComplete: { sessionId: "primary-bargein" } });
+      await tick();
+
+      primary.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "presFirst",
+              name: "present_confirmation",
+              args: { proposal_ref: PROPOSAL_REF },
+            },
+          ],
+        },
+      });
+      await tick();
+      await tick();
+      expect(presentedRefs).toEqual([PROPOSAL_REF]);
+
+      // Passenger barges in mid-readback -> aborts active readback and clears pending/armed gate.
+      route.handleInboundAudio(makeSpeechMuLawFrame());
+      await tick();
+      expect(firstAborted).toBe(true);
+
+      // Model prepares updated booking (new turn after barge-in) and presents new confirmation proposal.
+      primary.message({ serverContent: { turnComplete: true } });
+      primary.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "prepBargeIn",
+              name: "prepare_booking",
+              args: {
+                pickup_location_ref: "loc-5",
+                dropoff_location_ref: "loc-6",
+                timing: { mode: "on_demand" },
+                passenger_count: 3,
+              },
+            },
+          ],
+        },
+      });
+      await tick();
+      await tick();
+      primary.message({ serverContent: { turnComplete: true } });
+
+      primary.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "presBargeIn",
+              name: "present_confirmation",
+              args: { proposal_ref: "prop_bargein_trip" },
+            },
+          ],
+        },
+      });
+      await tick();
+      await tick();
+      expect(presentedRefs).toEqual([PROPOSAL_REF, "prop_bargein_trip"]);
+      expect(secondCompleted).toBe(true);
+    } finally {
+      releaseFirstPlayback();
+      route.close();
+    }
+  });
+
+  it("worker retry after readback failure commits respond_to_confirmation(confirm) at most once", async () => {
+    let presentExecuteCount = 0;
+    const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute({
+      playConfirmationReadback: async (_result, _signal, meta) => {
+        presentExecuteCount += 1;
+        if (presentExecuteCount === 1) {
+          return false;
+        }
+        meta?.onReadbackFrameTransmitted?.(readbackToneFrame(0));
+        meta?.onReadbackFrameTransmitted?.(readbackToneFrame(160));
+        meta?.onArmed?.(1);
+        return true;
+      },
+    });
+    try {
+      const primary = sockets[0]!;
+      primary.open();
+      primary.message({ setupComplete: { sessionId: "primary-retry-once" } });
+      await tick();
+
+      primary.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "presFailThenRetry",
+              name: "present_confirmation",
+              args: { proposal_ref: PROPOSAL_REF },
+            },
+          ],
+        },
+      });
+      await tick();
+      await tick();
+      await tick();
+      await tick();
+      expect(presentExecuteCount).toBe(2);
+
+      // Caller confirms after the worker retry armed the readback.
+      route.handleInboundAudio(makeSpeechMuLawFrame());
+      sendSilenceFrames(route, 15);
+      await tick();
+      expect(sockets).toHaveLength(2);
+      const isolated = sockets[1]!;
+      isolated.open();
+      isolated.message({ setupComplete: { sessionId: "iso-retry-once" } });
+      await tick();
+
+      // Main session fires duplicate present_confirmation and preemptive confirm before isolated settles.
+      primary.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "dupPresentAfterRetry",
+              name: "present_confirmation",
+              args: { proposal_ref: PROPOSAL_REF },
+            },
+            {
+              id: "preemptConfirmAfterRetry",
+              name: "respond_to_confirmation",
+              args: { proposal_ref: PROPOSAL_REF, decision: "confirm" },
+            },
+          ],
+        },
+      });
+      await tick();
+      await tick();
+      expect(presentExecuteCount).toBe(2);
+      expect(confirmCalls).toHaveLength(0);
+
+      // Isolated confirmation judgment commits once.
+      isolated.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "isoConfirmAfterRetry",
+              name: "respond_to_confirmation",
+              args: { proposal_ref: PROPOSAL_REF, decision: "confirm" },
+            },
+          ],
+        },
+      });
+      await tick();
+      await tick();
+
+      expect(confirmCalls).toHaveLength(1);
+      expect(confirmCalls[0]).toMatchObject({
+        proposalRef: PROPOSAL_REF,
+        decision: "confirm",
+      });
+    } finally {
+      route.close();
+    }
+  });
+
+  it("caps stalled readback silence after MAX_SILENT_PROMPTS without truncating a normal readback", async () => {
+    vi.useFakeTimers();
+    try {
+      const setupSilentRoute = (
+        playConfirmationReadback: NonNullable<
+          NativeVoiceCallRouteOptions["playConfirmationReadback"]
+        >,
+      ) => {
+        const sockets: Wire[] = [];
+        const events: string[] = [];
+        const handoffs: string[] = [];
+        const route = new NativeVoiceCallRoute({
+          sessionId: `sess_silence_cap_${Math.random().toString(36).slice(2, 8)}`,
+          scopeId: "gemini-preempt-scope",
+          principalId: "native_voice_provider",
+          pbx: { sendAudio: () => undefined, flush: () => undefined },
+          outputSampleRateHz: 8_000,
+          createDuplexSession: () => {
+            const session = new GeminiLiveDuplexSession(
+              () => {
+                const s = new Wire();
+                sockets.push(s);
+                return s;
+              },
+              {
+                url: "wss://fixture.invalid",
+                headers: {},
+                model: "models/test",
+                voice: "Aoede",
+              },
+            );
+            const origAppend = session.appendApplicationEvent?.bind(session);
+            session.appendApplicationEvent = (event) => {
+              events.push(event.event_type);
+              origAppend?.(event);
+            };
+            return session;
+          },
+          executeToolCall: async (proposal, callId) => {
+            if (proposal.name === "request_handoff") {
+              handoffs.push(proposal.args.reason_summary);
+              return {
+                tool: "request_handoff",
+                outcome: "ok",
+                data: {
+                  handoff_ref: "queue_silence",
+                  status: "queued",
+                  conversation_mode: "handoff_wait",
+                },
+                correlation_ref: `corr_${callId}`,
+              };
+            }
+            if (proposal.name === "present_confirmation") {
+              return {
+                tool: "present_confirmation",
+                outcome: "ok",
+                data: {
+                  proposal_ref: PROPOSAL_REF,
+                  confirmation_id: "conf_silence_cap",
+                  authoritative_readback: SUMMARY,
+                  expires_at: new Date(Date.now() + 180_000).toISOString(),
+                },
+                correlation_ref: `corr_${callId}`,
+              };
+            }
+            return {
+              tool: proposal.name,
+              outcome: "ok",
+              data: {},
+              correlation_ref: `corr_${callId}`,
+            };
+          },
+          playConfirmationReadback,
+        });
+        return { route, sockets, events, handoffs };
+      };
+
+      // Sub-case 1: normal readback transmitting frames over 10s must NOT be truncated
+      // even after MAX_SILENT_PROMPTS (2) have been reached.
+      let normalAborted = false;
+      let normalFinished = false;
+      const normal = setupSilentRoute(async (_result, signal, meta) => {
+        signal.addEventListener("abort", () => {
+          normalAborted = true;
+        });
+        meta?.onArmed?.(1);
+        for (let step = 0; step < 50; step += 1) {
+          if (signal.aborted) return false;
+          meta?.onReadbackFrameTransmitted?.(readbackToneFrame(step * 160));
+          await new Promise<void>((resolve) => setTimeout(resolve, 200));
+        }
+        normalFinished = !signal.aborted;
+        return normalFinished;
+      });
+      try {
+        const primary = normal.sockets[0]!;
+        primary.open();
+        primary.message({ setupComplete: { sessionId: "normal-cap" } });
+        await vi.advanceTimersByTimeAsync(0);
+        // Trigger 2 silent prompts (8s + 5s = 13s).
+        await vi.advanceTimersByTimeAsync(8_000);
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(normal.events.filter((e) => e === "call_silent")).toHaveLength(2);
+        // Advance 3s into the 5s MODEL_REPLY_WAIT_MS window (2s left before deadline).
+        await vi.advanceTimersByTimeAsync(3_000);
+
+        primary.message({
+          toolCall: {
+            functionCalls: [
+              {
+                id: "presNormalAfterSilent",
+                name: "present_confirmation",
+                args: { proposal_ref: PROPOSAL_REF },
+              },
+            ],
+          },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        // Run the entire 10s readback.
+        for (let step = 0; step < 55; step += 1) {
+          await vi.advanceTimersByTimeAsync(200);
+        }
+        expect(normalAborted).toBe(false);
+        expect(normalFinished).toBe(true);
+        expect(normal.events).toContain("confirmation_readback_completed");
+        expect(normal.handoffs).toHaveLength(0);
+      } finally {
+        normal.route.close();
+      }
+
+      // Sub-case 2: stalled readback (no audio frames) after MAX_SILENT_PROMPTS
+      // must be capped at the existing handoff deadline (2s left, NOT extended to 5s)
+      // and hand off directly with cause "silence" without confirmation_readback_retrying.
+      let stalledAbortedAt: number | undefined;
+      const stalled = setupSilentRoute(async (_result, signal) => {
+        signal.addEventListener("abort", () => {
+          stalledAbortedAt = Date.now();
+        });
+        return await new Promise<boolean>(() => undefined);
+      });
+      try {
+        const primary = stalled.sockets[0]!;
+        primary.open();
+        primary.message({ setupComplete: { sessionId: "stalled-cap" } });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(8_000);
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(stalled.events.filter((e) => e === "call_silent")).toHaveLength(2);
+        await vi.advanceTimersByTimeAsync(3_000);
+        const startedAt = Date.now();
+
+        primary.message({
+          toolCall: {
+            functionCalls: [
+              {
+                id: "presStalledAfterSilent",
+                name: "present_confirmation",
+                args: { proposal_ref: PROPOSAL_REF },
+              },
+            ],
+          },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        // Still alive before the remaining 2s deadline.
+        await vi.advanceTimersByTimeAsync(1_500);
+        expect(stalledAbortedAt).toBeUndefined();
+        // Aborts at 2s (existing handoff due time), not extended to MIN_READBACK_START_MS (5s).
+        await vi.advanceTimersByTimeAsync(600);
+        expect(stalledAbortedAt).toBeDefined();
+        expect(stalledAbortedAt! - startedAt).toBeLessThanOrEqual(2_100);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(stalled.events).not.toContain("confirmation_readback_retrying");
+        expect(stalled.handoffs).toHaveLength(1);
+      } finally {
+        stalled.route.close();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("F1 / F3(a): prevents collecting-phase preemption (hosted run 49964927767 connections=1 race) and lets callerSegment open the isolated connection", async () => {
     const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute();
     try {
