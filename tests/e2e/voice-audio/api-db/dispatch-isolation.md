@@ -1,0 +1,141 @@
+# Pre-call allowlist and full-table dispatch isolation verifier
+
+Module: [`dispatch-isolation.mjs`](./dispatch-isolation.mjs) (`UV-EXEC-028-DEV-11`, under `UV-EXEC-028`).
+
+Aligned with:
+
+- [`docs/04-uat/unattended-voice-live-telephony-evidence.md`](../../../../docs/04-uat/unattended-voice-live-telephony-evidence.md) §10.6
+- PR #4719 (`UV-EXEC-028-DEV-10` `allowlist-trial/check.sql`)
+- Existing `withVoiceAudioDatabase`, `seedVoiceAudioRun`, and COMPOSE `driveCall`
+
+## Scope and boundaries
+
+- Strictly read-only SQL inside `REPEATABLE READ, READ ONLY` transactions.
+- Does **not** modify `operations/verification/unattended-voice-order-reconciliation.mjs`, GAP1, `fixture.hosted.test.ts`, COMPOSE files, or any product runtime code.
+- Does **not** build a second runner or product booking flow.
+- Does **not** close `UV-EXEC-028` or replace hosted D1 / live PSTN / physical-device gates.
+- Public receipts emit only SHA-256 digests, candidate SHA, DB epoch timestamps, integer counts, anomaly counters, control matrix counts, and fixed reason slugs (never raw IDs, DB names, connection strings, or PII).
+
+## Exports
+
+- `DISPATCH_ISOLATION_SCHEMA_VERSION` (`1`)
+- `DISPATCH_ISOLATION_SQL` — frozen map of strictly read-only SQL statements with **no** `WHERE` pre-filtering on any business, registry, or session table.
+- `DispatchIsolationError` — error whose `message` is always a fixed reason slug.
+- `expectedRunDatabaseName(runId)` — derives `voice_audio_<hex32>` and rejects malformed run IDs.
+- `withReadOnlyTransaction(database, fn)` — supports both `DatabaseService.withTransaction` and `pg.Pool.connect()`.
+- `evaluateFullTableSnapshot(snapshot, allowlist, options)` — pure row-by-row auditor over unfiltered full-table rows.
+- `freezePreCallAllowlist({ run, fixture, candidateSha, callBinding, allowlistPath, publicReceiptPath? })` — verifies the run-owned database is blank (`sessions=0`, `crmCallSessions=0`, all 4 business tables `0`) and the 3 registries match `fixture` uniquely (`1/1/1`, active scope, matching JSONB IDs), persists an exclusive `O_NOFOLLOW` mode-`0o400` allowlist file, re-reads and verifies SHA-256, and stamps post-save DB `clock_timestamp()`. Always throws on failure.
+- `verifyPostCallDispatchIsolation({ run, handle, candidateSha, call, expectedOutcome, otherFixture?, publicReceiptPath?, throwOnFailure? })` — verifies immutable file mode/integrity/hash, candidate/run/DB/OID/call binding, strict ordering (`savedAtDbEpochUs < voice.session.created_at`), unfiltered full-table counts and anomalies across all 4 business tables (`ops.phase1_owned_orders`, `ops.phase1_dispatch_jobs`, `ops.phase1_dispatch_assignments`, `ops.phase1_driver_tasks`) and 3 registry tables (`voice.resource_scope`, `reg.phase1_registry_drivers`, `reg.phase1_registry_vehicles`), call-to-order linkage, and optional disjoint peer control matrix.
+- `assertDispatchIsolationPassed(receipt)` — accepts a passing `consent` or `refusal` receipt.
+- `assertDispatchIsolationAcceptance(receipt)` — accepts **only** a passing `consent` receipt with `1/1/1/1` dispatch records; rejects `refusal` / zero-dispatch with `zero_dispatch_not_acceptance`.
+- `createComposeDispatchIsolationHook({ run, fixture, candidateSha, allowlistPath, preCallReceiptPath?, postCallReceiptPath?, otherFixture? })` — thin adapter exposing `beforeCall`, `afterHangup`, and `wrapDriveCall`.
+
+## COMPOSE wiring interface
+
+```js
+import { createComposeDispatchIsolationHook } from "../api-db/dispatch-isolation.mjs";
+
+const hook = createComposeDispatchIsolationHook({
+  run: { database, runId: dbRunId }, // from withVoiceAudioDatabase
+  fixture: api.fixture, // from seedVoiceAudioRun
+  candidateSha,
+  allowlistPath, // restricted path outside public evidence, e.g. tmpfs 0o700 dir
+  preCallReceiptPath, // optional de-identified JSON output (0o600)
+  postCallReceiptPath, // optional de-identified JSON output (0o600)
+  otherFixture, // optional strictly disjoint peer seed for control matrix
+});
+
+const wrappedDriveCall = hook.wrapDriveCall({
+  driveCall,
+  callBinding: sipCallId,
+  expectedOutcome: "consent", // or "refusal"
+  resolveCallEvidence: async () => ({
+    call: {
+      callBinding: sipCallId,
+      voiceSessionId,
+      callId,
+      providerCallId,
+      orderId, // omit for expectedOutcome: "refusal"
+      dispatchJobId, // omit for expectedOutcome: "refusal"
+    },
+  }),
+});
+
+const { driveResult, preCall, postCall } = await wrappedDriveCall({
+  runId,
+  candidateSha,
+  profile,
+  step,
+  resources,
+  signal,
+  now,
+});
+```
+
+Do **not** backfill the allowlist from post-call database queries. `wrapDriveCall` always calls `beforeCall` strictly before `driveCall`, and `afterHangup` re-reads the immutable mode-`0o400` file and verifies its SHA-256 before and after control evaluation.
+
+## Expected control matrix
+
+| Case                       | Orders / Jobs / Assignments / Tasks | `outsideScope` | `outsideDriver` | `outsideVehicle` | `otherScopes` / `otherDrivers` / `otherVehicles` | Verdict                                                  |
+| -------------------------- | ----------------------------------- | -------------- | --------------- | ---------------- | ------------------------------------------------ | -------------------------------------------------------- |
+| Consent, own list          | `1 / 1 / 1 / 1`                     | `0`            | `0`             | `0`              | `0 / 0 / 0`                                      | `verified_dispatch_isolated` (acceptance-eligible)       |
+| Refusal, own list          | `0 / 0 / 0 / 0`                     | `0`            | `0`             | `0`              | `0 / 0 / 0`                                      | `verified_refusal_no_dispatch` (NOT dispatch acceptance) |
+| Consent, swap scope only   | `1 / 1 / 1 / 1`                     | `4`            | `0`             | `0`              | `1 / 0 / 0`                                      | control rejects scope                                    |
+| Consent, swap driver only  | `1 / 1 / 1 / 1`                     | `0`            | `2`             | `0`              | `0 / 1 / 0`                                      | control rejects driver                                   |
+| Consent, swap vehicle only | `1 / 1 / 1 / 1`                     | `0`            | `0`             | `2`              | `0 / 0 / 1`                                      | control rejects vehicle                                  |
+| Consent, swap all three    | `1 / 1 / 1 / 1`                     | `4`            | `2`             | `2`              | `1 / 1 / 1`                                      | control rejects all three                                |
+
+`ops.phase1_dispatch_jobs` has no scope column; its effective scope is resolved via `ops.phase1_owned_orders`. Orphan jobs, missing or non-string fields, contradictory top-level vs `bookingQualification.resourceScopeId`, column-vs-JSONB mismatches, broken assignment-task links, duplicates, foreign rows, swapped database name or OID, cross-call mismatches, tampered/writable/symlinked allowlist files, and late saves (`savedAtDbEpochUs >= voice.session.created_at`) are all rejected.
+
+## Bounded verification commands
+
+### Offline unit tests and static checks
+
+```bash
+timeout -k 5s 120s node --test --test-reporter=spec tests/e2e/voice-audio/api-db/dispatch-isolation.test.mjs
+timeout 10s node --check tests/e2e/voice-audio/api-db/dispatch-isolation.mjs
+timeout 10s node --check tests/e2e/voice-audio/api-db/dispatch-isolation.test.mjs
+timeout 60s pnpm exec eslint tests/e2e/voice-audio/api-db --max-warnings=0
+timeout 30s pnpm exec prettier --check \
+  tests/e2e/voice-audio/api-db/dispatch-isolation.mjs \
+  tests/e2e/voice-audio/api-db/dispatch-isolation.test.mjs \
+  tests/e2e/voice-audio/api-db/dispatch-isolation.postgres.test.ts \
+  tests/e2e/voice-audio/api-db/dispatch-isolation.md
+timeout 120s env NODE_OPTIONS=--max-old-space-size=4096 \
+  pnpm exec tsc --noEmit -p tests/e2e/voice-audio/api-db/tsconfig.json --pretty false
+timeout 120s env -u VOICE_AUDIO_PG_CONTROL_URL -u DATABASE_URL -u UV_BOOKING_TEST_DATABASE_URL VOICE_AUDIO_HOSTED_PG=0 \
+  pnpm exec vitest run tests/e2e/voice-audio/api-db --maxWorkers=2 --no-cache
+```
+
+### Isolated PostGIS regression (`--network none --read-only --tmpfs`)
+
+Uses the existing local image `drts-voice-asterisk:local` (PostgreSQL 16 + PostGIS + native `psql`), mounts the checkout read-only, runs PostgreSQL purely on RAM `--tmpfs`, executes `dispatch-isolation.postgres.test.ts` with `VOICE_AUDIO_HOSTED_PG=1`, verifies zero leftover `voice_audio_*` databases, and removes the container cleanly (`docker rm -fv` on EXIT).
+
+```bash
+docker run --rm --init --name "$cid" --network none --read-only --pull=never \
+  --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
+  --tmpfs "/pg:exec,mode=0700,uid=$(id -u),gid=$(id -g),size=1600m" \
+  --tmpfs "/tmp:size=350m" \
+  --env HOME=/tmp --env NODE_NO_WARNINGS=1 \
+  --volume "$WORKTREE:/repo:ro" \
+  --volume "$CANONICAL_ROOT/.git:$CANONICAL_ROOT/.git:ro" \
+  # plus existing read-only node_modules mounts
+  drts-voice-asterisk:local \
+  timeout -k 10s 360s bash -Eeuo pipefail -c '
+    export PATH=/usr/lib/postgresql/16/bin:$PATH
+    initdb --pgdata=/pg/data --username=postgres --auth=scram-sha-256 --pwfile=/pg/pw --encoding=UTF8
+    pg_ctl --pgdata=/pg/data --wait --options="-c listen_addresses=127.0.0.1 -c unix_socket_directories=/pg" start
+    PGPASSWORD=$(cat /pg/pw) createdb --host=127.0.0.1 --username=postgres voice_audio_control
+    VOICE_AUDIO_HOSTED_PG=1 \
+      VOICE_AUDIO_PG_CONTROL_URL="postgresql://postgres:$(cat /pg/pw)@127.0.0.1:5432/voice_audio_control" \
+      timeout -k 5s 300s node ./node_modules/vitest/vitest.mjs run \
+        tests/e2e/voice-audio/api-db/dispatch-isolation.postgres.test.ts --no-cache --reporter=default
+    PGPASSWORD=$(cat /pg/pw) psql --host=127.0.0.1 --username=postgres -d voice_audio_control -tA \
+      -c "SELECT COUNT(*) FROM pg_database WHERE datname LIKE '\''voice_audio_%'\'' AND datname <> '\''voice_audio_control'\'';"
+    pg_ctl --pgdata=/pg/data --mode=fast --wait stop
+  '
+```
+
+## Cleanup
+
+- After each run, confirm `docker inspect "$cid"` fails (container removed), remaining `voice_audio_*` database count is `0`, and any temporary host directory created under `/dev/shm` is deleted.
