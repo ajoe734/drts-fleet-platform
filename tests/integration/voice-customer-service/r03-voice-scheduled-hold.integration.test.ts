@@ -564,6 +564,16 @@ describe.skipIf(!connectionString)(
       return rows[0]!.record;
     }
 
+    /** A phone reservation stored before orders carried a cancel deadline. */
+    async function clearCancelDeadline(orderId: string) {
+      await h.pool.query(
+        `UPDATE ops.phase1_owned_orders
+         SET record = record || '{"modifiableUntil":null,"cancelableUntil":null}'::jsonb
+         WHERE order_id = $1`,
+        [orderId],
+      );
+    }
+
     async function bindCallRecording(session: SeededSession) {
       await h.pool.query(
         `UPDATE crm.phase1_call_sessions
@@ -1411,7 +1421,25 @@ describe.skipIf(!connectionString)(
         reservationHoldStatus: "exception_hold",
       });
 
-      // 3. Cancelling exception_hold reservations (direct service + voice cancel) releases hold & leaves exception_hold_queue
+      // 3. This pickup is ten minutes away, so its 30-minute cancel deadline
+      // has passed: neither path cancels it and the hold stays.
+      const lateSvc = await makeDispatchInstance(id2, []);
+      try {
+        await expect(
+          lateSvc.cancelOwnedOrder(id2, {
+            reason: "caller cancelled in exception_hold",
+          }),
+        ).rejects.toMatchObject({ code: "ORDER_NOT_CANCELABLE" });
+      } finally {
+        await lateSvc.onModuleDestroy();
+      }
+      expect(await readRawOrder(id2)).toMatchObject({
+        status: "exception_hold",
+        reservationHoldStatus: "exception_hold",
+      });
+
+      // Cancelling an exception_hold reservation without a deadline (direct service + voice cancel) releases hold & leaves exception_hold_queue
+      await clearCancelDeadline(id2);
       const cancelDirectSvc = await makeDispatchInstance(id2, []);
       try {
         await cancelDirectSvc.cancelOwnedOrder(id2, {
@@ -1448,6 +1476,18 @@ describe.skipIf(!connectionString)(
       } finally {
         await holdSvc3.onModuleDestroy();
       }
+      const latePrep = await h.domainPorts.executeToolCall(
+        {
+          name: "prepare_booking_cancellation",
+          args: { booking_ref: id3 },
+        },
+        await buildContext(session3),
+      );
+      expect(latePrep.outcome).toBe("rejected");
+      expect(latePrep.error_message).toContain("須由客服協調");
+      expect((await readRawOrder(id3)).status).toBe("exception_hold");
+
+      await clearCancelDeadline(id3);
       const cancelPrep = await h.domainPorts.executeToolCall(
         {
           name: "prepare_booking_cancellation",

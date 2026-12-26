@@ -441,6 +441,8 @@ describe("VCS-ORDERCORE-001: voice-order-preparation.ts derives dispatchSemantic
     expect(prepared.reservationHoldExpiresAt).toBeNull();
     expect(prepared.reservationWindowStart).toBeNull();
     expect(prepared.reservationWindowEnd).toBeNull();
+    expect(prepared.modifiableUntil).toBeNull();
+    expect(prepared.cancelableUntil).toBeNull();
   });
 
   it("builds a reservation order for a scheduled qualification snapshot instead of throwing VOICE_PRODUCT_HANDOFF_REQUIRED", () => {
@@ -480,6 +482,11 @@ describe("VCS-ORDERCORE-001: voice-order-preparation.ts derives dispatchSemantic
     expect(prepared.reservationHoldExpiresAt).toBe(
       prepared.reservationWindowEnd,
     );
+    const deadline = new Date(
+      Date.parse(requestedAt) - 30 * 60_000,
+    ).toISOString();
+    expect(prepared.modifiableUntil).toBe(deadline);
+    expect(prepared.cancelableUntil).toBe(deadline);
     const sms = buildVoiceBookingResultSmsBody({
       bookingStatus: "succeeded",
       orderId: prepared.orderId,

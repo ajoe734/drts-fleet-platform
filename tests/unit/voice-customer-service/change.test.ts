@@ -522,6 +522,29 @@ describe("VCS-CHANGE-001 VoiceDomainToolPorts prepare_booking_change", () => {
     expect(h.repository.createProposal).not.toHaveBeenCalled();
     expect(h.commitVoiceOrderMutation).not.toHaveBeenCalled();
   });
+
+  it("asks for a new time, without a proposal, when the requested one has passed or is too close", async () => {
+    const h = makeChangeHarness({ initialOrder: makeOrder() });
+    for (const minutes of [-60, 4]) {
+      const result = await h.run("prepare_booking_change", {
+        booking_ref: ORDER_ID,
+        changes: {
+          timing: {
+            mode: "scheduled",
+            pickup_at: new Date(Date.now() + minutes * 60_000).toISOString(),
+            time_zone: "Asia/Taipei",
+          },
+          passenger_count: 2,
+        },
+      });
+      expect(result.outcome).toBe("rejected");
+      expect(result.error_code).toBe("PICKUP_NOT_SERVICEABLE");
+      expect(result.data.reason).toBe("pickup_time_out_of_range");
+      expect(result.error_message).toContain("prepare_booking_change");
+    }
+    expect(h.repository.createProposal).not.toHaveBeenCalled();
+    expect(h.commitVoiceOrderMutation).not.toHaveBeenCalled();
+  });
 });
 
 describe("VCS-CHANGE-001 VoiceDomainToolPorts prepare_booking_cancellation", () => {
