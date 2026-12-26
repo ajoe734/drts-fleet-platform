@@ -146,13 +146,17 @@ import {
 import type { SupplyDocumentType } from "@drts/contracts";
 import {
   R14_PRIOR_TARGET_MANIFEST_PATH,
+  R14_SCANNER_COLD_START_BUDGET_MS,
   assertR14DriverFleetAffiliationUniqueActive,
   assertR14StageAReadinessReady,
   buildR14StageAProjection,
   captureR14UiPost,
+  clickUploadUntilScannerReady,
   installR14FleetPageRoute,
+  observeR14DocumentUpload,
   parseR14PriorTargetManifest,
   runR14StageBRenewalLifecycle,
+  R14StageBSteps,
   type R14ExpectedContext,
   type R14PriorTargetManifest,
   type R14ReadinessObservation,
@@ -1551,6 +1555,10 @@ test(journeyName, async ({ browser, request }) => {
               await forward();
             });
 
+        // Recorded as they happen: a failed run keeps `r14StageB` empty but its
+        // evidence still names the last verified step and any retained draft.
+        const r14Steps = new R14StageBSteps((event) => evidence.record(event));
+
         const fleetPage = await context.newPage();
         const adminPage = await context.newPage();
         let postRenewalCandidates: ObjectData[] = [];
@@ -1696,6 +1704,20 @@ test(journeyName, async ({ browser, request }) => {
                 "fleet",
                 `/control-plane-proxy/fleet-partner/supply-submissions/${encodeURIComponent(submissionId)}`,
               ),
+            readFleetRenewalSubmissions: async (submissionType, subjectId) => {
+              const query = new URLSearchParams({
+                submissionType,
+                [submissionType === "profile_correction"
+                  ? "subjectDriverId"
+                  : "subjectVehicleId"]: subjectId,
+              });
+              return (
+                await call(
+                  "fleet",
+                  `/control-plane-proxy/fleet-partner/supply-submissions?${query}`,
+                )
+              ).items;
+            },
             readPreRenewalCandidates: async () => dispatchContext.preCandidates,
             openFleetRenewalNew: async (
               submissionType,
@@ -1713,41 +1735,51 @@ test(journeyName, async ({ browser, request }) => {
                       vehicleId: subjectId,
                       plateNo: targetPlateNo,
                     });
-              const nav = await fleetPage.goto(
-                `${origins.fleet}/supply/renewals/new?${params}`,
-                { timeout: 15_000 },
+              const scope = { submissionType };
+              await r14Steps.run(
+                "renewal-page-navigation",
+                scope,
+                async (note) => {
+                  const nav = await fleetPage.goto(
+                    `${origins.fleet}/supply/renewals/new?${params}`,
+                    { timeout: 15_000 },
+                  );
+                  if (nav) note({ status: nav.status() });
+                  requireFact(
+                    nav?.status() === 200 &&
+                      nav.headers()["x-drts-candidate-sha"] === runtime,
+                    "R14 actual Fleet renewal new page runtime",
+                  );
+                },
               );
-              requireFact(
-                nav?.status() === 200 &&
-                  nav.headers()["x-drts-candidate-sha"] === runtime,
-                "R14 actual Fleet renewal new page runtime",
-              );
-              await expect(
-                fleetPage.getByText(
-                  /Showing fallback renewal targets|目前顯示 fallback 續期標的資料/,
-                ),
-              ).toHaveCount(0);
-              await fleetPage
-                .locator("#form-new-renewal-submissionType")
-                .selectOption(submissionType);
-              if (submissionType === "profile_correction") {
-                await fleetPage
-                  .locator("#form-new-renewal-subjectDriverId")
-                  .selectOption(subjectId);
-                await fleetPage
-                  .locator("#form-new-renewal-driver-licenseExpiry")
-                  .fill(renewedUntil);
-                await fleetPage
-                  .locator("#form-new-renewal-driver-registrationExpiry")
-                  .fill(renewedUntil);
-              } else {
-                await fleetPage
-                  .locator("#form-new-renewal-subjectVehicleId")
-                  .selectOption(subjectId);
+              await r14Steps.run("renewal-form-input", scope, async () => {
                 await expect(
-                  fleetPage.locator("#form-new-renewal-vehicle-plateNo"),
-                ).toHaveValue(targetPlateNo);
-              }
+                  fleetPage.getByText(
+                    /Showing fallback renewal targets|目前顯示 fallback 續期標的資料/,
+                  ),
+                ).toHaveCount(0);
+                await fleetPage
+                  .locator("#form-new-renewal-submissionType")
+                  .selectOption(submissionType);
+                if (submissionType === "profile_correction") {
+                  await fleetPage
+                    .locator("#form-new-renewal-subjectDriverId")
+                    .selectOption(subjectId);
+                  await fleetPage
+                    .locator("#form-new-renewal-driver-licenseExpiry")
+                    .fill(renewedUntil);
+                  await fleetPage
+                    .locator("#form-new-renewal-driver-registrationExpiry")
+                    .fill(renewedUntil);
+                } else {
+                  await fleetPage
+                    .locator("#form-new-renewal-subjectVehicleId")
+                    .selectOption(subjectId);
+                  await expect(
+                    fleetPage.locator("#form-new-renewal-vehicle-plateNo"),
+                  ).toHaveValue(targetPlateNo);
+                }
+              });
             },
             createFleetRenewalDraft: (submissionType, subjectId) =>
               captureR14UiPost(
@@ -1764,59 +1796,99 @@ test(journeyName, async ({ browser, request }) => {
                   `renewal.create.${submissionType}`,
                   subjectId,
                 ),
+                {
+                  steps: r14Steps,
+                  scope: { submissionType },
+                  request: "draft-request",
+                  response: "draft-response",
+                },
               ),
             uploadFleetRenewalDocument: async (spec) => {
+              const scope = {
+                submissionType: spec.submissionType,
+                documentType: spec.documentType,
+              };
               const detailUrl = `${origins.fleet}/supply/submissions/${encodeURIComponent(spec.submissionId)}`;
-              if (!fleetPage.url().startsWith(detailUrl)) {
+              await r14Steps.run("detail-navigation", scope, async (note) => {
+                if (fleetPage.url().startsWith(detailUrl)) return;
                 const nav = await fleetPage.goto(detailUrl, {
                   timeout: 15_000,
                 });
+                if (nav) note({ status: nav.status() });
                 requireFact(
                   nav?.status() === 200 &&
                     nav.headers()["x-drts-candidate-sha"] === runtime,
                   "R14 actual Fleet submission detail page runtime",
                 );
-              }
-              await expect(
-                fleetPage.getByText(
-                  /Showing fallback submission detail|目前顯示 fallback submission detail/,
-                ),
-              ).toHaveCount(0);
-              const fixture = getOperationalDocumentFixture(
-                "application/pdf",
-                `r14-demo-${spec.submissionType}-${spec.documentType}.pdf`,
-              );
-              await fleetPage
-                .locator("#upload-doc-type")
-                .selectOption(spec.documentType);
-              await fleetPage.locator("#upload-file").setInputFiles({
-                name: fixture.originalFileName,
-                mimeType: fixture.contentType,
-                buffer: fixture.bytes,
               });
-              await fleetPage
-                .locator("#upload-effective-from")
-                .fill(spec.effectiveFrom);
-              await fleetPage
-                .locator("#upload-effective-until")
-                .fill(spec.effectiveUntil);
-              return captureR14UiPost(
+              await r14Steps.run("detail-form-ready", scope, async () => {
+                await expect(
+                  fleetPage.getByText(
+                    /Showing fallback submission detail|目前顯示 fallback submission detail/,
+                  ),
+                ).toHaveCount(0);
+                await fleetPage
+                  .locator("#upload-doc-type")
+                  .selectOption(spec.documentType);
+              });
+              await r14Steps.run("file-date-input", scope, async () => {
+                const fixture = getOperationalDocumentFixture(
+                  "application/pdf",
+                  `r14-demo-${spec.submissionType}-${spec.documentType}.pdf`,
+                );
+                await fleetPage.locator("#upload-file").setInputFiles({
+                  name: fixture.originalFileName,
+                  mimeType: fixture.contentType,
+                  buffer: fixture.bytes,
+                });
+                await fleetPage
+                  .locator("#upload-effective-from")
+                  .fill(spec.effectiveFrom);
+                await fleetPage
+                  .locator("#upload-effective-until")
+                  .fill(spec.effectiveUntil);
+              });
+              const stopObserving = observeR14DocumentUpload(
                 fleetPage,
                 origins.fleet,
-                `/fleet-partner/supply-submissions/${encodeURIComponent(spec.submissionId)}/documents/confirm`,
-                runtime,
-                () =>
-                  fleetPage
-                    .getByRole("button", {
-                      name: /^(建立 upload intent 並確認|Create upload intent and confirm)$/,
-                    })
-                    .click(),
-                custodyBeforeForward(
-                  "fleet",
-                  `renewal.upload.${spec.documentType}`,
-                  spec.submissionId,
-                ),
+                spec.submissionId,
+                r14Steps,
+                scope,
               );
+              try {
+                return await captureR14UiPost(
+                  fleetPage,
+                  origins.fleet,
+                  `/fleet-partner/supply-submissions/${encodeURIComponent(spec.submissionId)}/documents/confirm`,
+                  runtime,
+                  () =>
+                    clickUploadUntilScannerReady(
+                      fleetPage,
+                      origins.fleet,
+                      spec.submissionId,
+                      () =>
+                        fleetPage
+                          .getByRole("button", {
+                            name: /^(建立 upload intent 並確認|Create upload intent and confirm)$/,
+                          })
+                          .click(),
+                    ),
+                  custodyBeforeForward(
+                    "fleet",
+                    `renewal.upload.${spec.documentType}`,
+                    spec.submissionId,
+                  ),
+                  {
+                    steps: r14Steps,
+                    scope,
+                    request: "document-confirm-request",
+                    response: "document-confirm-response",
+                  },
+                  R14_SCANNER_COLD_START_BUDGET_MS + 15_000,
+                );
+              } finally {
+                stopObserving();
+              }
             },
             readbackFleetDocument: async (submissionId, documentId) => {
               const downloaded = await tx.call(
@@ -1843,6 +1915,12 @@ test(journeyName, async ({ browser, request }) => {
                     .locator('[data-drt-operation="fleet-submit"]')
                     .click(),
                 custodyBeforeForward("fleet", "renewal.submit", submissionId),
+                {
+                  steps: r14Steps,
+                  scope: r14Steps.scope,
+                  request: "submit-request",
+                  response: "submit-response",
+                },
               ),
             openAdminSupplyReview: async (submissionId) => {
               const nav = await adminPage.goto(
@@ -1873,6 +1951,12 @@ test(journeyName, async ({ browser, request }) => {
                   "renewal.review.start",
                   submissionId,
                 ),
+                {
+                  steps: r14Steps,
+                  scope: r14Steps.scope,
+                  request: "review-start-request",
+                  response: "review-start-response",
+                },
               ),
             approveAdminSupplyReview: async (submissionId) => {
               await adminPage
@@ -1894,6 +1978,12 @@ test(journeyName, async ({ browser, request }) => {
                   "renewal.review.approve",
                   submissionId,
                 ),
+                {
+                  steps: r14Steps,
+                  scope: r14Steps.scope,
+                  request: "review-approve-request",
+                  response: "review-approve-response",
+                },
               );
             },
             readAudit: async (submissionId) =>
@@ -1929,6 +2019,7 @@ test(journeyName, async ({ browser, request }) => {
               return postRenewalCandidates;
             },
             onReadinessObserved: recordR14Readiness,
+            steps: r14Steps,
           });
           evidence.record({
             stage: "r14-stage-b-expiry-denial-and-renewal-dispatch-restored",
