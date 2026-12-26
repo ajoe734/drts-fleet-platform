@@ -5078,18 +5078,23 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       resourceScopeId: scope.scopeId,
       scopeVersion: scope.version,
     };
-    // Check route/time edits and any change reusing expired evidence.
-    // Keep legacy notes and vehicle-only previews without route evidence
-    // on their existing path. The commit always requires both snapshots.
+    const drafts = this.booking?.drafts;
     const previous = order.bookingQualification;
+    // Authorization-only adapters can preview a passenger edit without
+    // persistence or a draft service. A persisted change must always
+    // recheck expired evidence, even for an edit that leaves the route alone.
+    const canSubmit =
+      repo.isEnabled?.() !== false ||
+      typeof drafts?.qualifyResolved === "function";
     const routeNeedsCheck =
       previous &&
       (updatedPickup ||
         updatedDropoff ||
         args.changes.pickup_point_ref ||
-        ![previous, previous.pickup, previous.dropoff].every(
-          (stop) => Date.parse(stop?.validUntil) > Date.now(),
-        ));
+        (canSubmit &&
+          ![previous, previous.pickup, previous.dropoff].every(
+            (stop) => Date.parse(stop?.validUntil) > Date.now(),
+          )));
     // An inactive product can also look like zero capacity. Check a
     // time-only edit before recording a replacement request in that case.
     const checkTime =
@@ -5098,7 +5103,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       checkTime ||
       (assessment.kind === "edit" && (args.changes.timing || routeNeedsCheck))
     ) {
-      const drafts = this.booking?.drafts;
       if (typeof drafts?.previewChange !== "function")
         return this.unavailable(
           "prepare_booking_change",
