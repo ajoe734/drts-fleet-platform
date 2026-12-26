@@ -284,16 +284,19 @@ When `live_target_origin` is supplied, the step `document_samples`
 (`live-document-samples.mjs`) finds the invoice, placard and report for the live
 cases. It runs after the Tenant session is issued and before the test step. It:
 
-1. Reads each of three lists once, with the origins and headers the cases use:
-   the Tenant invoice list, the platform admin placard list and the platform
-   admin report list. The invoice list is read with the Tenant session above.
+1. Reads three lists with the origins and headers the cases use: the Tenant
+   invoice list, the platform admin placard list and the platform admin report
+   list. The invoice list is read with the Tenant session above. No list is read
+   after the wait.
 2. Requires status 200 and `x-drts-candidate-sha` equal to `candidate_sha`. A
    401, a 403, another status or another version ends the run, and the message
-   names the service.
-3. Takes the first invoice with a manifest hash and a link, the first placard
-   with a link, and the first completed report that has rows. A report made for
-   one tenant is not used, because the report case requires the Tenant session to
-   be refused. Every kind that is missing is listed.
+   names the service. Every listed invoice must belong to tenant `...0201`.
+3. Takes the first invoice that has a manifest hash and a link and is not a
+   draft, the first placard with a link, and the first completed report that has
+   rows. A report made for one tenant is not used, because the report case
+   requires the Tenant session to be refused. When no invoice is usable, the
+   product is asked to make one, as described below. Every kind that is still
+   missing is listed.
 4. Keeps the links exactly as the product signed them and checks that each one
    names its own record, manifest hash and expiry.
 5. Waits until 30 seconds after the later expiry. It waits at most 20 minutes in
@@ -303,18 +306,54 @@ cases. It runs after the Tenant session is issued and before the test step. It:
    `GITHUB_ENV`.
 
 Each failure exits non-zero before anything is written to `GITHUB_ENV`, and the
-test step does not run. The step reads no signing secret and sends only GET
-requests. The product itself renews a link that has expired when a list is read,
-as it does for any console user.
+test step does not run. The step reads no signing secret. The product itself
+renews a link that has expired when a list is read, as it does for any console
+user.
+
+**When no invoice is usable.** The step asks the product to invoice one closed
+month, through `POST /api/tenant/invoices/generate` and with the same Tenant
+session. This is the only thing it writes. It never creates or changes a trip,
+and it does not touch the database. It:
+
+1. Writes only on shared dev. `DEV_GCP_PROJECT_ID` must be
+   `drts-dev-devcc-20260825`, and the API and tenant console origins of the
+   dispatch must equal the repository variables `DEV_CONTROL_PLANE_API_ORIGIN`
+   and `DEV_TENANT_CONSOLE_ORIGIN`.
+2. Reads the invoice list from the API itself first. The console reports only
+   its own version, so this checks the version of the API and the tenant of the
+   session before anything is written.
+3. Asks for the last 12 closed UTC months, newest first, one request each. It
+   leaves out a month that a listed invoice covers in whole or in part, so no
+   trip is billed twice. It stops at the first invoice and asks for no further
+   month after 2 minutes.
+4. Goes on to the next month only when the product answers "no eligible trips":
+   status 400, code `VALIDATION_ERROR` and exactly that message. The product uses
+   the same code for a period that is invalid or still open.
+5. Never sends a request again. After no answer, a 5xx or a success without an
+   invoice, it reads the console's list once. If that lists an invoice for
+   exactly that month it is used, otherwise the run stops.
+6. Takes the new invoice from the console's list, with the link the product
+   signed. The link check, the wait and the masking above apply to it unchanged.
+
+How to read the result in `execution-log.txt`:
+
+| Line                                                                                          | Meaning                                                                                                 |
+| :-------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------ |
+| `Invoice <id>: made by this run for <month>.`                                                 | This run made the invoice. A later run finds it in the list.                                            |
+| `Missing: a tenant invoice … None was made: no eligible trips in the closed months asked for` | The environment has nothing to invoice. It needs a finished `business_dispatch` trip in a closed month. |
+| `… refused this run's identity: HTTP 401` or `403`                                            | Access problem. This says nothing about trips.                                                          |
+| `… runs version <sha>, not the candidate <sha>`                                               | Another version is deployed.                                                                            |
+| `… this is not the registered shared dev environment: <setting>`                              | Nothing was sent to the API.                                                                            |
+| `… did not make an invoice for <month>: HTTP <status> (<code>)`                               | The product refused for another reason.                                                                 |
+| `No invoice is listed for <month> after an unclear answer`                                    | It may still appear. Check the list before another run.                                                 |
 
 `execution-log.txt` gets the ids, expiry times and errors, without links.
 `run-status.json` has the outcome as `document_samples_outcome`. The status step
 removes both links, and any other `sig=` value, from the uploaded files.
 
-**Time limits.** The job limit is 40 minutes: the previous 20 plus the longest
-wait. Past jobs without live cases took under two and a half minutes (runs
-45097641526 and 45124285777). The credentials outlast it, so nothing is issued
-again after the wait:
+**Time limits.** The job limit is 48 minutes, of which 20 are the longest wait
+and 3 are for making an invoice; the comment at `timeout-minutes` has the other
+parts. The credentials outlast it, so nothing is issued again after the wait:
 
 | Credential                       | Valid for | Source                                                                                                                                          |
 | :------------------------------- | :-------- | :---------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -966,3 +1005,88 @@ sample availability (invoice, placard, report), confirmation that
 `SR_LIVE_DOC_LIVE_PUBLIC_KEY_PEM` matches the deployed bank signing key, and
 Claude2's decision on `shared_dev_demo_login` vs two stored bank cookies. No
 formal acceptance key is recorded by this card.
+
+### Update 2026-12-26: The runner makes a missing invoice through the product (DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-8)
+
+**Base.** `origin/dev` `5aa3009506ccc9191984a34dd0aea4b3f2de5449`. It contains
+`79e61b74` (DEV-4, the sample step) and `0119c364` (SR-LIVE-DOC-001-DEV-7).
+
+**What failed.** The formal run 51871442058 (job 160369363015) against
+`a8a8440a91ed3a017dd55e4f47660e9f7bf948ef` stopped in `document_samples` with
+`Missing: a tenant invoice with a manifest hash and a download link (0 listed).`
+None of the five live cases ran. The placard and the report were available. The
+record is in the section `SR-LIVE-DOC-001-DEV-8` of `SR-LIVE-DOC-001.md`, in
+commit `95104acd64c7865eda8d358a449c6fcd975b1db6`, merged to `dev` as
+`e7b3ece6f3f72056b97247c319122f5852dd302a` (#4739) after this card's base. The seed
+writes
+`billing.tenant_invoices`, but the product lists `billing.phase1_tenant_invoices`,
+which only the generate API fills. The step could only read, so it could never
+get past an empty list.
+
+**Interface differences found.** `invoice-fixture.ts` is the fixture of
+`SR-LIVE-INVOICE-MAIL-20261007`. It stays as it is and is not imported here:
+
+| Point                 | `live-document-samples.mjs` (base)                     | `invoice-fixture.ts`                                   | Now in `live-document-samples.mjs`                                     |
+| :-------------------- | :----------------------------------------------------- | :----------------------------------------------------- | :--------------------------------------------------------------------- |
+| Where it reads        | Tenant console, session cookie                         | API, bearer session and `x-tenant-id`                  | Console as before; the API only when an invoice has to be made         |
+| Field names           | As sent (`artifact_url`)                               | Converted (`artifactUrl`)                              | As sent                                                                |
+| No usable invoice     | Stops                                                  | Asks for 12 closed months                              | Asks for the same 12 months                                            |
+| "No eligible trips"   | Not handled                                            | Any 400 with `VALIDATION_ERROR`                        | Also the exact message; an invalid or open period has the same code    |
+| No clear answer, 5xx  | Not handled                                            | Stops                                                  | Reads the list once, then stops; never sends again                     |
+| Unusable new invoice  | Not handled                                            | Goes on to the next month, which can make several      | Stops                                                                  |
+| Months already billed | Not handled                                            | Asked for again                                        | Left out                                                               |
+| Target                | Any origin                                             | Allowed origins, project and tenant (`validateTarget`) | Making one needs the registered project, API origin and console origin |
+| Link                  | Kept, used after its own expiry                        | Downloaded at once, not kept                           | Kept, used after its own expiry                                        |
+| File behind the link  | Checked by the invoice case, after the link is renewed | Downloaded and hashed before selection                 | Unchanged                                                              |
+
+The generate contract is the same in the deployed version and in the base:
+`git diff a8a8440a 5aa30095 -- apps/api/src/modules/billing-settlement` is empty.
+`generateTenantInvoice` recognises a repeated period only in the memory of the
+instance that answers. A lost request that is sent again can therefore make a
+second invoice, which is why the step never does that.
+
+#### §0.7 Acceptance evidence (offline, development VM)
+
+The tests use the product's `BillingSettlementController`, its service, its error
+format, its PDF and its download controller. Trips enter through the product's
+own trip-completed handler. The network, the clock, the wait and the database are
+stood in for. Logs are in
+`.local/doc-live-runner-upgrade-20261005-dev-8/` of the main workspace.
+
+| Acceptance item                                       | Change and test                                                                                                | Before → after                                                                                                                                                                    | Not shown here                            |
+| :---------------------------------------------------- | :------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :---------------------------------------- |
+| Base and interface differences recorded               | This section                                                                                                   | Not applicable                                                                                                                                                                    | None                                      |
+| Empty list with status 200 reproduced offline         | `makes one through the product API …` run against the base script                                              | Base: exit 1 with `(0 listed)` although October has an eligible trip; 40 failed, 52 passed (`01-red-before-fix.log`) → 92 passed                                                  | None                                      |
+| A usable invoice is kept, with its link               | `findInvoice`; `reads each list once … makes no invoice when one is usable`                                    | Three GET requests, no POST, still one invoice; the link written is the text the product signed                                                                                   | None                                      |
+| Only the registered tenant, environment and version   | `makeInvoice`, `readInvoices`; `sends nothing to the API when …`, `writes nothing when the API itself runs …`  | Another project, API origin, console origin, API version or tenant: no POST. The three repository variables, read on 2026-12-26, match the origins and project of run 51871442058 | None                                      |
+| No trips, no access and wrong version told apart      | `hasNoEligibleTrips`, `requireAccess`, `requireCandidate`; `says so when no closed month …`, `is refused by …` | Different messages, exit 1 each; also run as the workflow's own command (12 requests, exit 1). Other 400s and the same text from another version are not "no trips"               | None                                      |
+| No database write, no change to trips or invoices     | The only POST is the generate API; `nor bill its month again`                                                  | Months with a listed invoice are left out. An unclear answer never leads to a second request                                                                                      | None                                      |
+| Real expiry, five cases, signature and role negatives | `live-document-acceptance.test.ts`, `live-document-runner.ts` and the gate step are untouched                  | The new link works one second before its expiry and answers 410 afterwards. The end-to-end file still has 15 passed and 5 skipped                                                 | The five live cases did not run           |
+| Offline tests for all outcomes                        | `live-document-samples.test.ts`, `live-document-gate.test.ts`                                                  | 53 cases before, 92 now. Weakening 28 safeguards and selection rules of the new code, one at a time, made at least one case fail each time (`06-mutants.txt`)                     | None                                      |
+| CI, Gemini2's review and merge                        | One candidate                                                                                                  | Pending when this was written                                                                                                                                                     | Recorded by the candidate lifecycle       |
+| No formal run, deployment or acceptance key           | Nothing was dispatched and shared dev was not contacted                                                        | Not applicable                                                                                                                                                                    | One authorised formal run is still needed |
+
+```sh
+pnpm exec vitest run tests/unit/system-remediation/sr-live-doc-001/ tests/e2e/system-remediation/sr-live-doc-001/ --no-file-parallelism --maxConcurrency=1
+```
+
+Result on the development VM, run as three groups at the same time: 8 files, 419
+passed, 5 skipped (the five live cases), 0 failed, exit 0 (`02-samples-gate.log`,
+`03-runner-e2e.log`, `04-other.log`). ESLint with no warnings, Prettier, a scoped
+`tsc` over the two changed test files (`05-tsc-scoped.log`) and
+`tools/ci/test_workflow_timeouts.py` exit 0. The full typecheck runs in CI.
+
+**Still unknown.** Whether tenant `...0201` has a finished `business_dispatch`
+trip in a closed month on shared dev. The seeds have none: they never write
+`ops.phase1_driver_tasks`, and a local database with only the seeds answered "no
+eligible trips" for all 12 months (`SR-LIVE-DOC-001-DEV-8`,
+`.local/sr-live-doc-001-dev-8/repro/result.txt`). If shared dev has none either,
+the next formal run stops with the "no eligible trips" line above, and the trip
+has to come from a real product journey. A trip that finishes in December 2026
+counts from 2027-01-01 00:00 UTC. This card does not create one.
+
+**Return to the original cards.** `DOC-LIVE-RUNNER-UPGRADE-20261005` keeps its
+candidate `992975969b8e32c402d9a776ee7b090c20724a82`, its review and its four
+acceptance keys. After the merge, the merge SHA is recorded on this card and on
+`SR-LIVE-DOC-001`, where the next formal run uses `--ref dev` as before. This card
+records no acceptance key.

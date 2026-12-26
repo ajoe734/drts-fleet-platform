@@ -96,12 +96,14 @@ jobs:
     # Time budget (must stay under 60 min so Google ID tokens minted at start
     # stay valid through cleanup):
     # - prep (checkout, install, auth, bank login, tenant session): ~4 min
+    # - MAX_GENERATE_MS in live-document-samples.mjs, when no invoice is usable,
+    #   plus its last request: 3 min
     # - MAX_WAIT_MS in live-document-samples.mjs: 20 min
     # - second-tenant setup (tenant check/create, invite, mail, login): ~7 min
     # - SECOND_TENANT_TIME_LIMIT_SECONDS (vitest under wrapper): 8 min (480 s)
     # - cleanup, revoke, status record, artifact upload: ~4 min
-    # Total: 43 min <= timeout-minutes (45) < 60 min (ID token lifetime).
-    timeout-minutes: 45
+    # Total: 46 min <= timeout-minutes (48) < 60 min (ID token lifetime).
+    timeout-minutes: 48
     env:
       # Routed through env rather than interpolated directly into a `run:`
       # script: a workflow_dispatch input is attacker-controllable text, and
@@ -396,13 +398,18 @@ jobs:
 
       # Reads the product lists and waits until the links they signed expire,
       # then sets the invoice, placard and report inputs of the live cases
-      # through GITHUB_ENV. Not piped into execution-log.txt, because it prints
-      # add-mask commands; it adds its own lines without links to that file.
+      # through GITHUB_ENV. Without a usable invoice it asks the product to
+      # invoice one closed month of the registered test tenant, but only when the
+      # origins under test are the registered shared dev ones below. Not piped
+      # into execution-log.txt, because it prints add-mask commands; it adds its
+      # own lines without links to that file.
       - name: Find document samples and wait for their links to expire
         id: document_samples
         if: ${{ github.event.inputs.live_target_origin != '' }}
         env:
           SR_LIVE_DOC_TENANT_SESSION_TOKEN: ${{ steps.tenant_session.outputs.token }}
+          DEV_CONTROL_PLANE_API_ORIGIN: ${{ vars.DEV_CONTROL_PLANE_API_ORIGIN }}
+          DEV_TENANT_CONSOLE_ORIGIN: ${{ vars.DEV_TENANT_CONSOLE_ORIGIN }}
         run: ./node_modules/.bin/tsx tests/e2e/system-remediation/sr-live-doc-001/live-document-samples.mjs
 
       - name: Run SR-LIVE-DOC-RUNNER-001 unit + e2e acceptance suite
