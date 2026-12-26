@@ -17,6 +17,7 @@ import type {
   VoiceVerifiedExecutionContext,
 } from "../voice-booking/voice-customer-service-ports";
 import { ApiRequestError } from "../../common/api-envelope";
+import { GeoCallScope, withGeoCallScope } from "./geo.provider";
 import { GeoService } from "./geo.service";
 
 export interface VoiceLocationSelection {
@@ -488,6 +489,87 @@ function computeDiscriminatingQuestions(
 @Injectable()
 export class VoiceLocationService {
   constructor(private readonly geo: GeoService) {}
+
+  /** Recheck a committed stop by provider identity. A time edit must never
+   * move the stop, replace a chosen pickup point or lose the driver's notes. */
+  async revalidateCommitted(
+    location: VoiceResolvedLocation,
+  ): Promise<VoiceResolvedLocation> {
+    const { address } = location;
+    const health = this.geo.health();
+    if (
+      health.status !== "healthy" ||
+      health.failClosed ||
+      health.mode !== "external"
+    )
+      throw new ApiRequestError(
+        409,
+        "VOICE_ADDRESS_PROVIDER_UNAVAILABLE",
+        "Live address truth is unavailable.",
+      );
+    if (
+      !isValidGeoPoint(address) ||
+      address.coordinateSource !== "provider_candidate" ||
+      !(address.placeId?.trim() || address.providerCandidateId?.trim()) ||
+      !location.selectedCandidateId ||
+      !address.address?.trim()
+    )
+      throw new ApiRequestError(
+        409,
+        "LOCATION_AMBIGUOUS",
+        "Committed stop has no verifiable provider identity.",
+      );
+
+    // Recheck geocoding only. Do not spend a Destinations lookup or select
+    // another entrance while the confirmation transaction owns the session.
+    const resolved = await withGeoCallScope(
+      new GeoCallScope({ reserveGoogleDestinations: async () => 0 }),
+      () =>
+        this.geo.resolve({
+          candidateId: location.selectedCandidateId,
+          placeId: address.placeId ?? null,
+          providerCandidateId: address.providerCandidateId ?? null,
+          addressText: address.normalizedAddress || address.address,
+          surface: "callcenter",
+        }),
+    );
+    const fresh = resolved.address;
+    const resolvedMs = Date.parse(resolved.resolvedAt);
+    if (
+      !isValidGeoPoint(fresh) ||
+      fresh.coordinateSource !== "provider_candidate" ||
+      !fresh.normalizedAddress ||
+      !location.resolutionVersion?.startsWith(resolved.provider + ":") ||
+      (address.geocodeProvider &&
+        address.geocodeProvider !== resolved.provider) ||
+      (address.placeId && fresh.placeId !== address.placeId) ||
+      (address.providerCandidateId &&
+        fresh.providerCandidateId !== address.providerCandidateId) ||
+      fresh.lat !== address.lat ||
+      fresh.lng !== address.lng ||
+      resolved.candidate?.metadata?.curbsideStopAllowed === false ||
+      !Number.isFinite(resolvedMs) ||
+      resolvedMs > Date.now() ||
+      Date.now() - resolvedMs >= 120_000
+    )
+      throw new ApiRequestError(
+        409,
+        "LOCATION_AMBIGUOUS",
+        "The original stop could not be verified. Confirm the location again.",
+      );
+    return {
+      ...location,
+      address: {
+        ...address,
+        resolvedAt: resolved.resolvedAt,
+        normalizedAddress: fresh.normalizedAddress,
+        geocodeConfidence: fresh.geocodeConfidence,
+        coordinateAccuracyM: fresh.coordinateAccuracyM ?? null,
+      },
+      resolutionVersion: `${resolved.provider}:${resolved.resolvedAt}`,
+      validUntil: new Date(resolvedMs + 120_000).toISOString(),
+    };
+  }
 
   async resolve(
     selection: VoiceLocationSelection,

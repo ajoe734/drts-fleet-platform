@@ -35,6 +35,8 @@ import { OwnedMobilityTaskEventsService } from "../../../apps/api/src/modules/ow
 import { OpsDispatchEventsService } from "../../../apps/api/src/common/ops-dispatch-events.service";
 import { AuditNotificationService } from "../../../apps/api/src/modules/audit-notification/audit-notification.service";
 import { AuditLogRepository } from "../../../apps/api/src/modules/audit-notification/audit-log.repository";
+import { GeoService } from "../../../apps/api/src/modules/geo/geo.service";
+import { VoiceLocationService } from "../../../apps/api/src/modules/geo/voice-location.service";
 import { ServiceAreaService } from "../../../apps/api/src/modules/service-area/service-area.service";
 import { ServiceProductService } from "../../../apps/api/src/modules/service-product/service-product.service";
 import {
@@ -185,6 +187,15 @@ describe.skipIf(!connectionString)(
       if (admin) await admin.end();
     });
 
+    const points = {
+      pickup: { address: "台北市中山區測試上車點", lat: 25.055, lng: 121.525 },
+      dropoff: {
+        address: "台北市信義區市府路1號",
+        lat: 25.0375,
+        lng: 121.5637,
+      },
+    };
+
     function makePorts(withCommands = true) {
       const products = new ServiceProductService(audit);
       for (const code of ["taxi_realtime", "taxi_reservation"] as const) {
@@ -208,6 +219,37 @@ describe.skipIf(!connectionString)(
         undefined,
         products,
       );
+      // External provider and provider configuration only. Use the same
+      // GeoService, location, product and service-area paths as the API.
+      const resolve = vi.fn(
+        async ({ placeId }: { placeId: keyof typeof points }) => {
+          const point = points[placeId];
+          const resolvedAt = new Date().toISOString();
+          return {
+            provider: "provider",
+            resolvedAt,
+            address: {
+              ...point,
+              placeId,
+              normalizedAddress: point.address,
+              resolvedAt,
+              coordinateSource: "provider_candidate",
+              geocodeConfidence: "exact",
+            },
+          };
+        },
+      );
+      const geo = new GeoService(
+        { resolve } as never,
+        {
+          getHealth: () => ({
+            status: "healthy",
+            failClosed: false,
+            mode: "external",
+          }),
+        } as never,
+      );
+      const areas = new ServiceAreaService();
       const ports = new VoiceDomainToolPorts(
         new VoiceHandoffToolPorts(repository, {} as never),
         undefined,
@@ -219,8 +261,8 @@ describe.skipIf(!connectionString)(
           repository,
           drafts: new VoiceBookingDraftService(
             repository,
-            {} as never,
-            new ServiceAreaService(),
+            new VoiceLocationService(geo),
+            areas,
             products,
           ),
           confirmation,
@@ -237,7 +279,7 @@ describe.skipIf(!connectionString)(
           vehicleMatrix,
         },
       );
-      return { ports, products };
+      return { ports, products, areas, resolve };
     }
 
     async function seedSessionWithLocations(options: {
@@ -292,12 +334,8 @@ describe.skipIf(!connectionString)(
       // The station curb is inside TPE_STATION_PICKUP_BLOCK for both products.
       const pickup = options.restrictedStationPickup
         ? { address: "台北車站東三門", lat: 25.0478, lng: 121.5191 }
-        : { address: "台北市中山區測試上車點", lat: 25.055, lng: 121.525 };
-      const dropoff = {
-        address: "台北市信義區市府路1號",
-        lat: 25.0375,
-        lng: 121.5637,
-      };
+        : points.pickup;
+      const dropoff = points.dropoff;
       for (const [field, locationRef, status, point] of [
         ["pickup", pickupRef, options.pickupStatus, pickup],
         ["dropoff", dropoffRef, options.dropoffStatus, dropoff],
@@ -319,6 +357,7 @@ describe.skipIf(!connectionString)(
               entranceId: null,
               address: {
                 ...point,
+                placeId: field,
                 resolvedAt: new Date().toISOString(),
                 coordinateSource: "provider_candidate",
                 geocodeConfidence: "exact",
@@ -502,19 +541,22 @@ describe.skipIf(!connectionString)(
       voiceAgentToolArgsSchemas.prepare_booking_change.shape.changes;
     type Changes = ReturnType<typeof changesSchema.parse>;
 
-    async function prepareChange(
+    async function previewChange(
       ports: VoiceDomainToolPorts,
       session: Session,
       orderId: string,
       changes: Changes,
     ) {
-      const prepared = await ports.executeToolCall(
+      return ports.executeToolCall(
         {
           name: "prepare_booking_change",
           args: { booking_ref: orderId, changes },
         },
         await ctxFor(session.voiceSessionId, `change_${randomUUID()}`),
       );
+    }
+    async function prepareChange(...args: Parameters<typeof previewChange>) {
+      const prepared = await previewChange(...args);
       expect(prepared.outcome).toBe("ok");
       expect(prepared.data.effect).toBe("change_booking");
       return requiredRef(prepared.data.proposal_ref);
@@ -679,7 +721,7 @@ describe.skipIf(!connectionString)(
         WHERE voice_session_id=$1 AND location_ref=$2`,
         [session.voiceSessionId, session.pickupRef],
       );
-      const result = await change(ports, session, id, {
+      const result = await previewChange(ports, session, id, {
         pickup_location_ref: session.pickupRef,
         timing: {
           mode: "scheduled",
@@ -694,7 +736,7 @@ describe.skipIf(!connectionString)(
     });
     it("revalidates both committed stops for a time-only change after two minutes", async () => {
       const session = await normalSession();
-      const { ports } = makePorts();
+      const { ports, resolve } = makePorts();
       const id = await create(ports, session);
       const before = await readChangeOrder(session, id);
       vi.useFakeTimers({ toFake: ["Date"] });
@@ -713,6 +755,12 @@ describe.skipIf(!connectionString)(
           outcome: "ok",
           data: { receipt_status: "succeeded" },
         });
+        expect(resolve.mock.calls.map(([req]) => req.placeId)).toEqual([
+          "pickup",
+          "dropoff",
+          "pickup",
+          "dropoff",
+        ]);
         const after = await readChangeOrder(session, id);
         expect(after.aggregate_version).toBe(before.aggregate_version + 1);
         expect(after.record.reservationWindowStart).toBe(pickup_at);
@@ -726,6 +774,81 @@ describe.skipIf(!connectionString)(
       } finally {
         vi.useRealTimers();
       }
+    });
+    it.each(["preview", "confirm"])(
+      "refuses an expired route outside the current area at %s",
+      async (stage) => {
+        const session = await normalSession();
+        const { ports, areas, resolve } = makePorts();
+        const id = await create(ports, session);
+        const before = await readChangeOrder(session, id);
+        vi.useFakeTimers({ toFake: ["Date"] });
+        try {
+          vi.setSystemTime(Date.now() + 130_000);
+          const changes = {
+            timing: {
+              mode: "scheduled",
+              pickup_at: new Date(Date.now() + 3600000).toISOString(),
+              time_zone: "Asia/Taipei",
+            },
+          } as const;
+          const ref =
+            stage === "confirm"
+              ? await prepareChange(ports, session, id, changes)
+              : null;
+          const baseline = await counts(session);
+          const taipei = areas
+            .listServiceAreas()
+            .find((area) => area.areaCode === "TAIPEI_CORE")!;
+          await areas.retireServiceArea(
+            taipei.serviceAreaId,
+            {},
+            { actorId: null, actorType: "system" },
+          );
+          resolve.mockClear();
+          const result = ref
+            ? await confirm(ports, session, ref)
+            : await previewChange(ports, session, id, changes);
+          expect(result).toMatchObject({
+            outcome: "rejected",
+            error_code: "PICKUP_NOT_SERVICEABLE",
+          });
+          expect(resolve).toHaveBeenCalledTimes(2);
+          expect(await counts(session)).toEqual(baseline);
+          expect(await readChangeOrder(session, id)).toStrictEqual(before);
+          if (ref) {
+            expect((await repository.findProposalByRef(ref))?.status).toBe(
+              "consumed",
+            );
+            expect(
+              (await repository.findSessionById(session.voiceSessionId))
+                ?.activeConfirmationId,
+            ).toBeNull();
+          }
+        } finally {
+          vi.useRealTimers();
+        }
+      },
+    );
+    it("rejects a disabled product before offering a time change", async () => {
+      const session = await normalSession();
+      const { ports, products } = makePorts();
+      const id = await create(ports, session);
+      const before = await readChangeOrder(session, id);
+      const baseline = await counts(session);
+      const product = products.getRuntimeServiceProductByType("taxi_realtime")!;
+      products.updateServiceProduct(product.serviceProductId, {
+        active: false,
+      });
+      const result = await previewChange(ports, session, id, {
+        timing: { mode: "on_demand" },
+      });
+      expect(result).toMatchObject({
+        outcome: "rejected",
+        error_code: "CAPABILITY_UNAVAILABLE",
+      });
+      expect(await counts(session)).toEqual(baseline);
+      expect(await readChangeOrder(session, id)).toStrictEqual(before);
     });
     it("valid schedule, time and passenger changes persist requalified snapshots", async () => {
       const session = await normalSession();
@@ -1317,8 +1440,11 @@ describe.skipIf(!connectionString)(
       const id = await create(ports, session);
       const before = await owned.getOrderForRead(id);
       expect(
-        (await change(ports, session, id, { pickup_point_ref: "forged-point" }))
-          .error_code,
+        (
+          await previewChange(ports, session, id, {
+            pickup_point_ref: "forged-point",
+          })
+        ).error_code,
       ).toBe("LOCATION_AMBIGUOUS");
       expect((await owned.getOrderForRead(id)).aggregateVersion).toBe(
         before.aggregateVersion,

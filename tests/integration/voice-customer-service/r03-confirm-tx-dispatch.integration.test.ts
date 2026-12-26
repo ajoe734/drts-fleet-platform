@@ -887,6 +887,79 @@ describe.skipIf(!connectionString)(
       ).toHaveLength(1);
     });
 
+    it("consumes a stale change confirmation once without mutating the order or linking a receipt", async () => {
+      const original = await seedSession();
+      const create = await seedProposal(
+        original,
+        "create_booking",
+        createPayload(),
+      );
+      const created = await ports.executeToolCall(
+        {
+          name: "respond_to_confirmation",
+          args: { proposal_ref: create.proposalRef, decision: "confirm" },
+        },
+        makeCtx(original, "r03_stale_setup", create),
+      );
+      expect(created.outcome).toBe("ok");
+      const orderId = String(created.data.booking_ref);
+      const before = await service.getOrderForRead(orderId);
+      const session = await seedSession(original);
+      const identityGrantRef = await seedBookingAccessGrant(session, orderId);
+      const proposal = await seedProposal(
+        session,
+        "change_booking",
+        {
+          bookingRef: orderId,
+          expectedAggregateVersion: 1,
+          changes: { timing: { mode: "on_demand" } },
+        },
+        { identityGrantRef },
+      );
+      await pool.query(
+        "UPDATE voice.resource_scope SET version = version + 1 WHERE scope_id=$1",
+        [session.scopeId],
+      );
+      const respond = (ref: string) =>
+        ports.executeToolCall(
+          {
+            name: "respond_to_confirmation",
+            args: { proposal_ref: proposal.proposalRef, decision: "confirm" },
+          },
+          makeCtx(session, ref, proposal),
+        );
+      const result = await respond("r03_stale_change");
+      expect(result).toMatchObject({
+        outcome: "rejected",
+        error_code: "PROPOSAL_EXPIRED",
+        data: { receipt_status: "failed" },
+        suggested_next_actions: ["prepare_booking_change"],
+      });
+      expect(await repository.findSessionById(session.sid)).toMatchObject({
+        confirmationState: "consumed",
+        activeConfirmationId: null,
+      });
+      expect(
+        (await repository.findProposalByRef(proposal.proposalRef))?.status,
+      ).toBe("consumed");
+      expect((await repository.findIntentById(proposal.intentId))?.status).toBe(
+        "failed",
+      );
+      expect((await respond("r03_stale_repeat")).outcome).toBe("rejected");
+      expect(
+        (await repository.listApplicationEvents(session.sid)).filter(
+          (event) => event.eventType === "change_booking_failed",
+        ),
+      ).toHaveLength(1);
+      expect(await counts(proposal.intentId)).toEqual({
+        orders: 0,
+        links: 0,
+        receipts: 0,
+        audits: 0,
+      });
+      expect(await service.getOrderForRead(orderId)).toEqual(before);
+    });
+
     it("(d) a link fault after change_booking updates the order rolls back DB and synchronous projections to v1; retry publishes v2", async () => {
       const setupSession = await seedSession();
       const createProposal = await seedProposal(
