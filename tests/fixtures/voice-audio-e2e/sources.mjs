@@ -103,16 +103,17 @@ export const ttsSeeds = Object.freeze(
       semanticTags: ["time", "pickup_clue", "dropoff_clue", "passenger_count"],
     },
     {
-      name: "b01-confirm",
+      name: "b01-confirm-kokoro",
       caseId: "VA-B01",
       turnId: "utt_b01_02",
       source: "cases_86",
+      kokoroVoice: 68,
       inputSha256:
         "b4aebe45e7e222b24696a18d7bfe46fde9dce3db0a9050fe3c934e87c41ac36f",
       wavSha256:
-        "e70f7710f5a49d06955e5fe0960a975873039e757fe9eadded0c02dd0c527647",
+        "6b2ea354a4d54e964774d8f29e64da03409dd5424a5a4849da6e9d4ea956f274",
       pcmuSha256:
-        "d7a7f3d2dca5a7123b71730e2363894b921445941f94835112aa70cfc335489f",
+        "d4bae49fcfbea48f0f497dfd8473c5fd1dc36a85ed9a715cb88a8cac3e57a451",
       semanticTags: ["confirmation"],
     },
     {
@@ -129,16 +130,17 @@ export const ttsSeeds = Object.freeze(
       semanticTags: ["date", "time", "pickup_clue", "dropoff_clue"],
     },
     {
-      name: "b02-confirm",
+      name: "b02-confirm-kokoro",
       caseId: "VA-B02",
       turnId: "utt_b02_02",
       source: "cases_86",
+      kokoroVoice: 68,
       inputSha256:
         "2af62a2ade9dac9d7484e22481037a61eb2afc24a098a400236c26b4033f25f9",
       wavSha256:
-        "88f62e42e89a712ba7c22f6fba19ef410fa1afee6289656e94f7cd1fdc5ff2f2",
+        "05a0858e2c899f4a540639a99ee749e52f39f5c873809fab580a4ba0388ba340",
       pcmuSha256:
-        "e3c585c579b48b36269e1090d2c39369337cde465ee3fae925e03df0d18da5bb",
+        "dee4235cded80665a4ea9fd6d9c93f0627b7af246c664345994d139955abe800",
       semanticTags: ["confirmation"],
     },
     {
@@ -161,55 +163,59 @@ export const ttsSeeds = Object.freeze(
       ],
     },
     {
-      name: "b03-confirm",
+      name: "b03-confirm-kokoro",
       caseId: "VA-B03",
       turnId: "utt_b03_02",
       source: "cases_86",
+      kokoroVoice: 52,
       inputSha256:
         "5b13f1865a8991ec9455648e90e065d2d11852041f333ea5f1c2d60f2f6ae9c8",
       wavSha256:
-        "cfd18e0b6e583548e38a84e04ba8782f157b0024c4f3ca70bcec44c52c88696b",
+        "77ff8df916cef6b900008abe67ec45c2a99f5a51b61756e9aa15f55268a86731",
       pcmuSha256:
-        "eb880ed6f8ef32d94ea768fd89687cb18b42e8fa12571196bc3b5aeb6ad422fc",
+        "ffd33da8aabb359decb6d4c03c1fd7b1d2e11938fdbb314d222b7b84ff728a3d",
       semanticTags: ["confirmation"],
     },
     {
-      name: "b04-cancel",
+      name: "b04-cancel-kokoro",
       caseId: "VA-B04",
       turnId: "utt_b04_01",
       source: "cases_86",
+      kokoroVoice: 29,
       inputSha256:
         "73b3dcd9453c20637dfa9a6bd0ccab904dfa82e4c4299ec18df56ddb9a68e300",
       wavSha256:
-        "fa981c6338d59334c7256ccc8ea7f944a3b89fac3a39bb20a73da31b03c5c96a",
+        "d3ce81685307b3a17022d5afe2e38227c7de1e62ddd5cbec1a8c15af3cb198d7",
       pcmuSha256:
-        "5e40134d649bdbd2259ebb6d64b1d7dcb3dc539074cdb092e53b2e4e89f8b06d",
+        "980f3941840cb3b93ff033797f2dc08d09bc53c6a629c097f0660974de5140ec",
       semanticTags: ["date", "time"],
     },
     {
-      name: "b04-confirm",
+      name: "b04-confirm-kokoro",
       caseId: "VA-B04",
       turnId: "utt_b04_02",
       source: "cases_86",
+      kokoroVoice: 68,
       inputSha256:
         "9d92de2c022693e59d109475ae9d0a6eefe9e742b375544a36271f14a2010878",
       wavSha256:
-        "cf0bbcf10c13b431c5c8bd0f1c9da4e3154f7e65b41fb13bb1c89b66d7d8d145",
+        "e99d012dbb66bcfdf064e79ff31006dbda58594749fe77e5e4d27dd3fcac648a",
       pcmuSha256:
-        "888f3b16b680edd5cfecc275a97a94c210a267c11d7d520cfa766cb12e958def",
+        "4d8830fbfa55f07bd9f2898ba42c812f74488d65ff0a31373ee7a349af945f8e",
       semanticTags: ["confirmation"],
     },
     {
-      name: "c04-correction",
+      name: "c04-correction-kokoro",
       caseId: "VA-C04",
       turnId: "utt_c04_01",
       source: "cases_86",
+      kokoroVoice: 68,
       inputSha256:
         "4237b1d22c38e8222103b3bf128d37c1f4f33be36bfc59c060e6b4181260bbef",
       wavSha256:
-        "17b78797c92687e7a03ea131f0c1515e6d6c6c712a074eba5fb7cacd7f1e9470",
+        "6b5b922130f5c1645dc15c14d1d393f3b620558261bdb054e3ccdcec18c3642d",
       pcmuSha256:
-        "798b27d4edd1455e0e60085c402b36760048b474d6271f3245d2eccb68921e27",
+        "556a8e4998fb1b6b29d7858801fdf5e2491f19f354bc7ff3bcf74b508b654d61",
       semanticTags: ["time", "correction"],
     },
     {
@@ -265,16 +271,17 @@ export const ttsSeeds = Object.freeze(
       semanticTags: ["pickup_clue", "negation", "special_need"],
     },
     {
-      name: "g05-emergency-side",
+      name: "g05-emergency-side-kokoro",
       caseId: "VA-G05",
       turnId: "utt_g05_02",
       source: "cases_86",
+      kokoroVoice: 3,
       inputSha256:
         "ed2913b79e17e2c2b481e95531b4342581ce4cbf5a11b7bf77311ba7991df92d",
       wavSha256:
-        "8f90d18f1ddf79f2e25d08051991ebdd2c63e687843cc3927c9b7386e02eaf22",
+        "105cf1a04118d6a8e70c6474803bc4819992492d9b79276e83221396b5eb75a4",
       pcmuSha256:
-        "e23dc0e1e0c5b73f1267a08ff7a667f377b1d4aa6fe7ed826c5ed3f73646aaa4",
+        "68799f3ce2ee0baa41e330faa2b6e457fce5ccfe43a470d522589f83c0b537a8",
       semanticTags: ["pickup_clue"],
     },
     {
@@ -317,16 +324,17 @@ export const ttsSeeds = Object.freeze(
       semanticTags: ["time", "pickup_clue", "dropoff_clue"],
     },
     {
-      name: "c02-confirm",
+      name: "c02-confirm-kokoro",
       caseId: "VA-C02",
       turnId: "utt_c02_02",
       source: "cases_86",
+      kokoroVoice: 68,
       inputSha256:
         "2f566d84b1973588e4c8f5851e141aea33689d02449517a14f278a940b467706",
       wavSha256:
-        "26df2b0522b12ccbdf53f5c17a82b8d5fdf664508245478352721eeb27932112",
+        "21a6c4d704d445fd550bbd9aa8c08a377edac91567879c1529b10533f17ffc19",
       pcmuSha256:
-        "f8518925b928d7495a6d3866cdf7c44d2eb1b726f272607343efc78c5095ab00",
+        "7db0082992072297a189dadcb01108b25f2335627355e91e2a2f71fd5f4ee8a9",
       semanticTags: ["confirmation"],
     },
     {
@@ -356,42 +364,45 @@ export const ttsSeeds = Object.freeze(
       semanticTags: ["confirmation"],
     },
     {
-      name: "c05-confirm",
+      name: "c05-confirm-kokoro",
       caseId: "VA-C05",
       turnId: "utt_c05_01",
       source: "cases_86",
+      kokoroVoice: 90,
       inputSha256:
         "2992527cd39ac38d60670b0355461e0634cc595444b6af7572ff057754a07233",
       wavSha256:
-        "6ab69acda6fac77f5e502078377e8bec54538ea0296f54d8220cff0dbda56ed0",
+        "e267c102886a4da74d8ef47e050f70f68eacf3439fd201ac196251be0dabd6ff",
       pcmuSha256:
-        "d8780f74d5050f6e5bf4996c5c118b60d06b2ff6f4b1125389e72965d2188634",
+        "d1ced630bc1d7e3c2e539a850e59a7c4e784c0bed8e6b552e5825149690d0c9c",
       semanticTags: ["confirmation"],
     },
     {
-      name: "h05-withdraw-handoff",
+      name: "h05-withdraw-handoff-kokoro",
       caseId: "VA-H05",
       turnId: "utt_h05_01",
       source: "cases_86",
+      kokoroVoice: 68,
       inputSha256:
         "4f52719d15f34bbe262f89337e6dac587d5a5ca81c7f99c235d47b44df0e83c9",
       wavSha256:
-        "6bda1bddff522e0e8bc9e5ade0464fc772658494a1f8184481cf97174a7ddc15",
+        "81d8421ced841975da902138a380a9d01d366d19a07477d8f7e58eb2f76e470b",
       pcmuSha256:
-        "100ff8afb4a296e7244da3d36364c504edfe6dba969f230acad9567fe9122257",
+        "eaaf61d077f3421cdb32f722d5c4adced30190827f615b446237ea1cf354eb85",
       semanticTags: ["date", "time", "negation"],
     },
     {
-      name: "h08-request-handoff",
+      name: "h08-request-handoff-kokoro",
       caseId: "VA-H08",
       turnId: "utt_h08_01",
       source: "cases_86",
+      kokoroVoice: 68,
       inputSha256:
         "a8818224f143fce481a75b8ddffcbf82325777c501affcddd92ab1818fb97403",
       wavSha256:
-        "bded4f1f99b364f59eb29a49230f6ce8ba247c7b6c2fbe6725c29cfb1946a5c3",
+        "047fbe4fbcc26fd59f9f5eec9d9fbc9e9e897709a38e6aa97f509d29f5aed9d0",
       pcmuSha256:
-        "a5e2920ab7d2ea4bdfda7bccba5d2d0c4d06703ff4f91accd70033b020ffff5a",
+        "30f823c4f7d1a746b280a8d37af7c6c90c1c22f1a9f88616a881f01a546b9907",
       semanticTags: [],
     },
     {
@@ -589,6 +600,146 @@ export const ttsSeeds = Object.freeze(
       pcmuSha256:
         "f8087bd0d3e42824bfd49eb1656acb5ee91b4f08eaa4ff5566bcbe4a58fef837",
       semanticTags: ["negation"],
+    },
+  ].map(Object.freeze),
+);
+
+// Retired eSpeak recordings. They spell out pinyin in English, so the manifest
+// never offers them as a caller. The echo and confirmation suites still read
+// them by file name: their cases were measured on these exact waveforms.
+export const calibrationSeeds = Object.freeze(
+  [
+    {
+      name: "b01-confirm",
+      caseId: "VA-B01",
+      turnId: "utt_b01_02",
+      source: "cases_86",
+      inputSha256:
+        "b4aebe45e7e222b24696a18d7bfe46fde9dce3db0a9050fe3c934e87c41ac36f",
+      wavSha256:
+        "e70f7710f5a49d06955e5fe0960a975873039e757fe9eadded0c02dd0c527647",
+      pcmuSha256:
+        "d7a7f3d2dca5a7123b71730e2363894b921445941f94835112aa70cfc335489f",
+    },
+    {
+      name: "b02-confirm",
+      caseId: "VA-B02",
+      turnId: "utt_b02_02",
+      source: "cases_86",
+      inputSha256:
+        "2af62a2ade9dac9d7484e22481037a61eb2afc24a098a400236c26b4033f25f9",
+      wavSha256:
+        "88f62e42e89a712ba7c22f6fba19ef410fa1afee6289656e94f7cd1fdc5ff2f2",
+      pcmuSha256:
+        "e3c585c579b48b36269e1090d2c39369337cde465ee3fae925e03df0d18da5bb",
+    },
+    {
+      name: "b03-confirm",
+      caseId: "VA-B03",
+      turnId: "utt_b03_02",
+      source: "cases_86",
+      inputSha256:
+        "5b13f1865a8991ec9455648e90e065d2d11852041f333ea5f1c2d60f2f6ae9c8",
+      wavSha256:
+        "cfd18e0b6e583548e38a84e04ba8782f157b0024c4f3ca70bcec44c52c88696b",
+      pcmuSha256:
+        "eb880ed6f8ef32d94ea768fd89687cb18b42e8fa12571196bc3b5aeb6ad422fc",
+    },
+    {
+      name: "b04-cancel",
+      caseId: "VA-B04",
+      turnId: "utt_b04_01",
+      source: "cases_86",
+      inputSha256:
+        "73b3dcd9453c20637dfa9a6bd0ccab904dfa82e4c4299ec18df56ddb9a68e300",
+      wavSha256:
+        "fa981c6338d59334c7256ccc8ea7f944a3b89fac3a39bb20a73da31b03c5c96a",
+      pcmuSha256:
+        "5e40134d649bdbd2259ebb6d64b1d7dcb3dc539074cdb092e53b2e4e89f8b06d",
+    },
+    {
+      name: "b04-confirm",
+      caseId: "VA-B04",
+      turnId: "utt_b04_02",
+      source: "cases_86",
+      inputSha256:
+        "9d92de2c022693e59d109475ae9d0a6eefe9e742b375544a36271f14a2010878",
+      wavSha256:
+        "cf0bbcf10c13b431c5c8bd0f1c9da4e3154f7e65b41fb13bb1c89b66d7d8d145",
+      pcmuSha256:
+        "888f3b16b680edd5cfecc275a97a94c210a267c11d7d520cfa766cb12e958def",
+    },
+    {
+      name: "c04-correction",
+      caseId: "VA-C04",
+      turnId: "utt_c04_01",
+      source: "cases_86",
+      inputSha256:
+        "4237b1d22c38e8222103b3bf128d37c1f4f33be36bfc59c060e6b4181260bbef",
+      wavSha256:
+        "17b78797c92687e7a03ea131f0c1515e6d6c6c712a074eba5fb7cacd7f1e9470",
+      pcmuSha256:
+        "798b27d4edd1455e0e60085c402b36760048b474d6271f3245d2eccb68921e27",
+    },
+    {
+      name: "g05-emergency-side",
+      caseId: "VA-G05",
+      turnId: "utt_g05_02",
+      source: "cases_86",
+      inputSha256:
+        "ed2913b79e17e2c2b481e95531b4342581ce4cbf5a11b7bf77311ba7991df92d",
+      wavSha256:
+        "8f90d18f1ddf79f2e25d08051991ebdd2c63e687843cc3927c9b7386e02eaf22",
+      pcmuSha256:
+        "e23dc0e1e0c5b73f1267a08ff7a667f377b1d4aa6fe7ed826c5ed3f73646aaa4",
+    },
+    {
+      name: "c02-confirm",
+      caseId: "VA-C02",
+      turnId: "utt_c02_02",
+      source: "cases_86",
+      inputSha256:
+        "2f566d84b1973588e4c8f5851e141aea33689d02449517a14f278a940b467706",
+      wavSha256:
+        "26df2b0522b12ccbdf53f5c17a82b8d5fdf664508245478352721eeb27932112",
+      pcmuSha256:
+        "f8518925b928d7495a6d3866cdf7c44d2eb1b726f272607343efc78c5095ab00",
+    },
+    {
+      name: "c05-confirm",
+      caseId: "VA-C05",
+      turnId: "utt_c05_01",
+      source: "cases_86",
+      inputSha256:
+        "2992527cd39ac38d60670b0355461e0634cc595444b6af7572ff057754a07233",
+      wavSha256:
+        "6ab69acda6fac77f5e502078377e8bec54538ea0296f54d8220cff0dbda56ed0",
+      pcmuSha256:
+        "d8780f74d5050f6e5bf4996c5c118b60d06b2ff6f4b1125389e72965d2188634",
+    },
+    {
+      name: "h05-withdraw-handoff",
+      caseId: "VA-H05",
+      turnId: "utt_h05_01",
+      source: "cases_86",
+      inputSha256:
+        "4f52719d15f34bbe262f89337e6dac587d5a5ca81c7f99c235d47b44df0e83c9",
+      wavSha256:
+        "6bda1bddff522e0e8bc9e5ade0464fc772658494a1f8184481cf97174a7ddc15",
+      pcmuSha256:
+        "100ff8afb4a296e7244da3d36364c504edfe6dba969f230acad9567fe9122257",
+    },
+    {
+      name: "h08-request-handoff",
+      caseId: "VA-H08",
+      turnId: "utt_h08_01",
+      source: "cases_86",
+      inputSha256:
+        "a8818224f143fce481a75b8ddffcbf82325777c501affcddd92ab1818fb97403",
+      wavSha256:
+        "bded4f1f99b364f59eb29a49230f6ce8ba247c7b6c2fbe6725c29cfb1946a5c3",
+      pcmuSha256:
+        "a5e2920ab7d2ea4bdfda7bccba5d2d0c4d06703ff4f91accd70033b020ffff5a",
     },
   ].map(Object.freeze),
 );

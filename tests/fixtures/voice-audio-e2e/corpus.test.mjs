@@ -10,7 +10,11 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { synthesisInput } from "./sources.mjs";
+import {
+  calibrationSeeds,
+  synthesisInput,
+  synthesisRecipe,
+} from "./sources.mjs";
 import { sha256, validateCorpus } from "./validate.mjs";
 import { inspectWav, transcodeWavToPcmu } from "./wav.mjs";
 
@@ -19,8 +23,38 @@ const checkedIn = () =>
   JSON.parse(readFileSync(new URL("manifest.json", here), "utf8"));
 const bucket = "voice-corpus-unit-test";
 const license = "voice_e2e_internal_evaluation";
-// Kokoro recordings that both offline recognisers heard at most silence offsets.
+// Read aloud as English letters. No recogniser understands them, so they prove
+// format and playback only. Replacing one moves it to `kokoroTurns`.
+const espeakTurns = [
+  "utt_l01_01",
+  "utt_r05_01",
+  "utt_b01_01",
+  "utt_b02_01",
+  "utt_b03_01",
+  "utt_g01_01",
+  "utt_g01_02",
+  "utt_g04_01",
+  "utt_g05_01",
+  "utt_l01_02",
+  "utt_l01_03",
+  "utt_c02_01",
+  "utt_c03_01",
+  "utt_c03_02",
+];
+// Kokoro recordings that both offline recognisers heard at most silence offsets,
+// except utt_c12_01: they write its 訂 as 定, so it proves no understanding.
 const kokoroTurns = [
+  "utt_b01_02",
+  "utt_b02_02",
+  "utt_b03_02",
+  "utt_b04_01",
+  "utt_b04_02",
+  "utt_c04_01",
+  "utt_g05_02",
+  "utt_c02_02",
+  "utt_c05_01",
+  "utt_h05_01",
+  "utt_h08_01",
   "utt_l02_02",
   "utt_l02_03",
   "utt_l03_01",
@@ -36,10 +70,8 @@ const kokoroTurns = [
   "utt_l09_03",
   "utt_c12_01",
 ];
-const sourceTypes = [
-  ...Array(25 + kokoroTurns.length).fill("synthetic_tts"),
-  "noise_overlay",
-];
+const ttsCount = espeakTurns.length + kokoroTurns.length;
+const sourceTypes = [...Array(ttsCount).fill("synthetic_tts"), "noise_overlay"];
 const manifestFor = (...utterances) => ({
   schema_version: "1.0.0",
   utterances,
@@ -176,7 +208,7 @@ test("only consented final speech enters human_holdout, independent of script pa
     controlledStore,
   });
   assert.deepEqual(sourceCounts, {
-    synthetic: 25 + kokoroTurns.length,
+    synthetic: ttsCount,
     human_tuning: 1,
     human_holdout: 1,
   });
@@ -419,7 +451,7 @@ test("every registered TTS script is synthesized verbatim from its own audio tur
       "utt_c05_01",
       "utt_h05_01",
       "utt_h08_01",
-      ...kokoroTurns,
+      ...kokoroTurns.slice(kokoroTurns.indexOf("utt_l02_02")),
     ],
   );
   for (const { case_id, turn_id, synthesis } of speech) {
@@ -481,12 +513,8 @@ test("rejects the full manifest when either file of a DEV-12 or Kokoro clip is r
     "utt_l01_02",
     "utt_l01_03",
     "utt_c02_01",
-    "utt_c02_02",
     "utt_c03_01",
     "utt_c03_02",
-    "utt_c05_01",
-    "utt_h05_01",
-    "utt_h08_01",
     ...kokoroTurns,
   ]) {
     const index = utterances.findIndex(({ turn_id }) => turn_id === turnId);
@@ -529,6 +557,12 @@ test("rejects a TTS clip that claims another generator, voice or model", async (
   assert.deepEqual(
     kokoro.map(({ turn_id }) => turn_id),
     kokoroTurns,
+  );
+  assert.deepEqual(
+    speech
+      .filter(({ synthesis }) => !synthesis.model_sha256)
+      .map(({ turn_id }) => turn_id),
+    espeakTurns,
   );
   const [espeak] = speech;
   const relabel = (entry, recipe) =>
@@ -711,6 +745,55 @@ test("speaker, script family, session and audio digests cannot cross partitions"
   assert.deepEqual(reads, []);
 });
 
+// A manifest row for each retired eSpeak recording, as it was registered.
+const retired = calibrationSeeds.map((seed) => {
+  const file = (ext) =>
+    readFileSync(new URL(`seeds/${seed.name}.${ext}`, here));
+  const wav = file("wav");
+  const { bytes, originalFormat, transcodedFormat } = transcodeWavToPcmu(wav);
+  assert.deepEqual(bytes, file("ulaw"), seed.name);
+  const row = checkedIn().utterances.find((it) => it.turn_id === seed.turnId);
+  return {
+    ...row,
+    synthesis: { ...synthesisRecipe({}), input_sha256: seed.inputSha256 },
+    original: {
+      ...originalFormat,
+      location: `seeds/${seed.name}.wav`,
+      sha256: sha256(wav),
+    },
+    transcoded: {
+      ...transcodedFormat,
+      location: `seeds/${seed.name}.ulaw`,
+      sha256: sha256(bytes),
+    },
+  };
+});
+
+test("retired eSpeak clips keep their exact bytes for calibration and cannot return as a caller", async () => {
+  assert.deepEqual(
+    retired.map(({ original, transcoded }) => [
+      original.sha256,
+      transcoded.sha256,
+    ]),
+    calibrationSeeds.map(({ wavSha256, pcmuSha256 }) => [
+      wavSha256,
+      pcmuSha256,
+    ]),
+  );
+  const { utterances } = checkedIn();
+  for (const row of retired) {
+    const current = utterances.filter(({ turn_id }) => turn_id === row.turn_id);
+    assert.equal(current.length, 1, row.turn_id);
+    assert.ok(kokoroTurns.includes(row.turn_id), row.turn_id);
+    assert.notEqual(current[0].transcoded.sha256, row.transcoded.sha256);
+    await assert.rejects(
+      validateCorpus(manifestFor(row)),
+      /tts_recipe_audio_mismatch/,
+      row.turn_id,
+    );
+  }
+});
+
 const minima = [
   ["cmn_tw_mandarin", 30, 6],
   ["nan_tw_taiwanese", 30, 6],
@@ -769,10 +852,10 @@ test("strict holdout requires all five strata and speaker minima independently",
   );
 });
 
-for (const seed of checkedIn().utterances) {
+for (const seed of [...checkedIn().utterances, ...retired]) {
   for (const rewrap of [false, true]) {
     const digest = rewrap ? "transcoded_sha256" : "original_sha256";
-    test(`rejects human claims matching ${seed.case_id} ${seed.turn_id} ${seed.source_type} ${digest} even as sample 130`, async () => {
+    test(`rejects human claims matching ${seed.case_id} ${seed.original.location} ${digest} even as sample 130`, async () => {
       const { entry, controlledStore } = controlledFixture();
       let wav = readFileSync(new URL(seed.original.location, here));
       if (rewrap) {
