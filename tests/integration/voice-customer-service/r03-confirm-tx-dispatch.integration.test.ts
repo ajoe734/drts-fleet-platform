@@ -945,7 +945,10 @@ describe.skipIf(!connectionString)(
       expect((await repository.findIntentById(proposal.intentId))?.status).toBe(
         "failed",
       );
-      expect((await respond("r03_stale_repeat")).outcome).toBe("rejected");
+      expect(await respond("r03_stale_repeat")).toMatchObject({
+        outcome: "rejected",
+        data: { receipt_status: "failed", idempotent_replay: true },
+      });
       expect(
         (await repository.listApplicationEvents(session.sid)).filter(
           (event) => event.eventType === "change_booking_failed",

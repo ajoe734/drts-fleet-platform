@@ -60,7 +60,7 @@ export interface QualifyResolvedVoiceBookingCommand {
   >;
   productPreference?: string | null;
   /** Set only from the order read by the change handler, never from tool arguments. */
-  committedStops?: { pickup: boolean; dropoff: boolean };
+  committedStops?: { pickup: boolean; dropoff: boolean; hadArea: boolean };
   expectedScope?: { resourceScopeId: string; scopeVersion: number };
 }
 
@@ -289,6 +289,15 @@ export class VoiceBookingDraftService {
       requestedAt,
     });
     assertAutonomousServiceArea(serviceArea);
+    // The generic area evaluator permits unconfigured products. If the
+    // original trip had coverage, retiring its last area cannot silently
+    // remove that restriction from a change.
+    if (command.committedStops?.hadArea && !serviceArea.serviceAreaCodes.length)
+      throw new ApiRequestError(
+        409,
+        "VOICE_SERVICE_AREA_REVIEW_REQUIRED",
+        "The original route no longer has service area coverage.",
+      );
     const validUntil = new Date(
       Math.min(
         Date.parse(pickup.validUntil),

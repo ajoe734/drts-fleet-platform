@@ -871,7 +871,7 @@ function parseCallbackWindowSchedule(rawWindow: unknown): {
   return { scheduledAt: null, dueAt: null };
 }
 
-interface UnderwayOrClosedRejection {
+interface OrderRejection {
   ok: false;
   errorCode: VoiceToolErrorCode;
   message: string;
@@ -889,7 +889,7 @@ function changeQualification(
     QualifyResolvedVoiceBookingCommand["expectedScope"]
   >,
 ):
-  | UnderwayOrClosedRejection
+  | OrderRejection
   | {
       ok: true;
       command: QualifyResolvedVoiceBookingCommand;
@@ -982,7 +982,11 @@ function changeQualification(
     command: {
       pickup: mergedPickup,
       dropoff: mergedDropoff,
-      committedStops: { pickup: !updatedPickup, dropoff: !updatedDropoff },
+      committedStops: {
+        pickup: !updatedPickup,
+        dropoff: !updatedDropoff,
+        hadArea: !!existingQualification.serviceArea?.serviceAreaCodes?.length,
+      },
       timingMode: mergedTimingMode,
       requestedAt: mergedRequestedAtIso,
       timeZone: "Asia/Taipei",
@@ -1006,7 +1010,7 @@ function isJourneyUnderway(order: OwnedOrderRecord) {
 // left for an agent to arrange.
 function rejectUnchangeableOrder(
   order: OwnedOrderRecord,
-): UnderwayOrClosedRejection | null {
+): OrderRejection | null {
   if (
     order.status === "exception_hold" ||
     order.reservationHoldStatus === "exception_hold"
@@ -5049,16 +5053,83 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     // A correction to this order supersedes its pending replacement even
     // if the model drops task_ref or changes only an ordinary field.
     const sid = context.claims.voiceSessionId;
-    const assessment =
+    const replacing =
       isReplacementTask(args.task_ref) ||
       (typeof repo.listApplicationEvents === "function" &&
-        (await latestRequest(repo, sid, { bookingRef: args.booking_ref })))
-        ? { kind: "replace" as const }
-        : await assessChange(order, args.changes, this.domain, repo);
+        (await latestRequest(repo, sid, { bookingRef: args.booking_ref })));
+    const assessment = replacing
+      ? { kind: "replace" as const }
+      : await assessChange(order, args.changes, this.domain, repo);
     if (assessment.kind === "handoff") {
       return this.unavailable(
         "prepare_booking_change",
         "無法確認原派車能承接變更，原單保留，請轉人工協助。",
+        corr,
+      );
+    }
+    // Commit resolves a new pickup point without a location_ref the same way.
+    if (args.changes.pickup_point_ref && !updatedPickup)
+      updatedPickup =
+        (await repo.findResolvedPickupByPointRef?.(
+          sid,
+          args.changes.pickup_point_ref,
+        )) ?? null;
+    const qualificationScope = {
+      resourceScopeId: scope.scopeId,
+      scopeVersion: scope.version,
+    };
+    const drafts = this.booking?.drafts;
+    // An inactive product can also look like zero capacity. Check a
+    // time-only edit before recording a replacement request in that case.
+    const needsPreview =
+      assessment.kind === "edit" ||
+      (!replacing && args.changes.timing && !changesVehicleNeeds(args.changes));
+    if (needsPreview && typeof drafts?.previewChange === "function") {
+      if (
+        args.changes.pickup_point_ref &&
+        !this.isPickupPointRefConsistent(
+          updatedPickup,
+          args.changes.pickup_point_ref,
+        )
+      )
+        return this.rejected(
+          "prepare_booking_change",
+          "LOCATION_AMBIGUOUS",
+          "請重新選擇有效的上車點。",
+          corr,
+        );
+      const input = changeQualification(
+        order,
+        args.changes,
+        updatedPickup,
+        updatedDropoff,
+        qualificationScope,
+      );
+      if (!input.ok)
+        return this.rejected(
+          "prepare_booking_change",
+          input.errorCode,
+          input.message,
+          corr,
+        );
+      try {
+        await drafts.previewChange(sid, input.command);
+      } catch (err) {
+        const mapped = this.mapChangeQualificationError(err);
+        if (!mapped) throw err;
+        return this.rejected(
+          "prepare_booking_change",
+          mapped.errorCode,
+          mapped.message,
+          corr,
+          {},
+          mapped.suggestedNextActions,
+        );
+      }
+    } else if (needsPreview && args.changes.timing) {
+      return this.unavailable(
+        "prepare_booking_change",
+        "Booking qualification service unavailable.",
         corr,
       );
     }
@@ -5244,67 +5315,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     }
     if (args.changes.dropoff_location_ref) {
       diffDescriptions.push("更新下車地點");
-    }
-    // Commit resolves a new pickup point without a location_ref the same way.
-    if (args.changes.pickup_point_ref && !updatedPickup)
-      updatedPickup =
-        (await repo.findResolvedPickupByPointRef?.(
-          sid,
-          args.changes.pickup_point_ref,
-        )) ?? null;
-    const qualificationScope = {
-      resourceScopeId: scope.scopeId,
-      scopeVersion: scope.version,
-    };
-    const drafts = this.booking?.drafts;
-    if (typeof drafts?.previewChange === "function") {
-      if (
-        args.changes.pickup_point_ref &&
-        !this.isPickupPointRefConsistent(
-          updatedPickup,
-          args.changes.pickup_point_ref,
-        )
-      )
-        return this.rejected(
-          "prepare_booking_change",
-          "LOCATION_AMBIGUOUS",
-          "請重新選擇有效的上車點。",
-          corr,
-        );
-      const input = changeQualification(
-        order,
-        args.changes,
-        updatedPickup,
-        updatedDropoff,
-        qualificationScope,
-      );
-      if (!input.ok)
-        return this.rejected(
-          "prepare_booking_change",
-          input.errorCode,
-          input.message,
-          corr,
-        );
-      try {
-        await drafts.previewChange(sid, input.command);
-      } catch (err) {
-        const mapped = this.mapChangeQualificationError(err);
-        if (!mapped) throw err;
-        return this.rejected(
-          "prepare_booking_change",
-          mapped.errorCode,
-          mapped.message,
-          corr,
-          {},
-          mapped.suggestedNextActions,
-        );
-      }
-    } else if (args.changes.timing) {
-      return this.unavailable(
-        "prepare_booking_change",
-        "Booking qualification service unavailable.",
-        corr,
-      );
     }
     const {
       timing,
@@ -6430,6 +6440,18 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     }
 
     if (res.idempotentReplay && res.recoveredReceipt) {
+      if (
+        res.proposal.effect === "change_booking" &&
+        res.recoveredReceipt.state === "failed"
+      )
+        return this.rejected(
+          "respond_to_confirmation",
+          "PROPOSAL_EXPIRED",
+          "這次改單未成功，原單保留，請重新核對。",
+          corr,
+          buildRecoveredReceiptProjection(res.proposal, res.recoveredReceipt),
+          ["prepare_booking_change"],
+        );
       const tracking =
         isRebook(res.proposal) && res.proposal.effect === "create_booking"
           ? await syncReplacement(res.proposal, true)
@@ -7121,7 +7143,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       const dispatchHash = proposal.payload.dispatchHash;
       // The driver may also depart between the read above and the dispatch
       // lock below, which then finds no matching assignment.
-      const invalidVehicle: UnderwayOrClosedRejection = {
+      const invalidVehicle: OrderRejection = {
         ok: false,
         errorCode: "CAPABILITY_UNAVAILABLE",
         message: "原派車或資格已變更，原單保留，請重新核對或轉人工。",
@@ -7187,7 +7209,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
 
       let updated: OwnedOrderRecord;
       let finalizeChange: (() => Promise<void>) | undefined;
-      const locked: { rejection?: UnderwayOrClosedRejection | null } = {};
+      const locked: { rejection?: OrderRejection | null } = {};
       try {
         const result = await this.domain.ownedMobility.commitVoiceOrderMutation(
           bookingRef,
@@ -7403,7 +7425,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       // replacement already pins the exact status in its original hash.
       const departedSincePreview = (
         order: OwnedOrderRecord,
-      ): UnderwayOrClosedRejection | null =>
+      ): OrderRejection | null =>
         !rebook &&
         proposal.payload.journeyUnderway !== true &&
         isJourneyUnderway(order)
@@ -7495,7 +7517,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       // the row `cancelOwnedOrder` just locked, inside the same transaction
       // as the voice.session lock, so a real concurrent change is always
       // caught even when the fast check above happened to pass.
-      const locked: { rejection?: UnderwayOrClosedRejection | null } = {};
+      const locked: { rejection?: OrderRejection | null } = {};
       const verifyAggregatePrecondition = (lockedOrder: OwnedOrderRecord) => {
         locked.rejection = departedSincePreview(lockedOrder);
         if (locked.rejection) {
@@ -8856,9 +8878,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     return ref === pickupPointRef;
   }
 
-  private mapChangeQualificationError(
-    err: unknown,
-  ): UnderwayOrClosedRejection | null {
+  private mapChangeQualificationError(err: unknown): OrderRejection | null {
     if (!(err instanceof ApiRequestError)) return null;
     switch (err.code) {
       case "VOICE_QUALIFICATION_STALE":

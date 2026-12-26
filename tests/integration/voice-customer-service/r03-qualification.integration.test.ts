@@ -249,7 +249,10 @@ describe.skipIf(!connectionString)(
           }),
         } as never,
       );
-      const areas = new ServiceAreaService();
+      const areas = new ServiceAreaService({
+        loadState: async () => ({ serviceAreas: [], stopPolicies: [] }),
+        persistServiceArea: async () => undefined,
+      } as never);
       const ports = new VoiceDomainToolPorts(
         new VoiceHandoffToolPorts(repository, {} as never),
         undefined,
@@ -780,6 +783,8 @@ describe.skipIf(!connectionString)(
       async (stage) => {
         const session = await normalSession();
         const { ports, areas, resolve } = makePorts();
+        // Load an independent copy of the seed boundaries for retirement.
+        await areas.onModuleInit();
         const id = await create(ports, session);
         const before = await readChangeOrder(session, id);
         vi.useFakeTimers({ toFake: ["Date"] });
