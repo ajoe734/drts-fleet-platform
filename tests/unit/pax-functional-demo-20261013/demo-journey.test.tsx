@@ -3,6 +3,7 @@ import type { ReactElement } from "react";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -226,6 +227,10 @@ describe("explicit demo journey through actual page clients and browser transpor
     await screen.findByRole("combobox", { name: "示範上車地點" });
     expect(screen.queryByRole("button", { name: "我已閱讀並同意" })).toBeNull();
     expect(getDemoState()?.rides).toEqual([ride]);
+    expect(router.replace).not.toHaveBeenCalled();
+    act(() => stopDemo());
+    expect(router.replace).toHaveBeenCalledWith("/login");
+    expect(screen.queryByRole("combobox", { name: "示範上車地點" })).toBeNull();
     expect(network).not.toHaveBeenCalled();
     page.unmount();
   });
