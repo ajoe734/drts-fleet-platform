@@ -1146,6 +1146,9 @@ jobs:
   candidate:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
     outputs:
       run_full_ci: ${{ steps.gate.outputs.run_full_ci }}
     steps:
@@ -1160,6 +1163,34 @@ jobs:
             echo "Unapproved PR head (draft or synchronize): running fast checkpoint only; full CI starts after same-SHA review approval."
           else
             echo "run_full_ci=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Return ready dev PR to draft on unapproved synchronize
+        id: convert-unapproved-sync-to-draft
+        if: github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NODE_ID: ${{ github.event.pull_request.node_id }}
+          EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          meta="$(gh pr view "$PR_NUMBER" --repo "$REPO" --json state,isDraft,headRefOid)"
+          should_undo="$(python3 -c '
+          import json, sys
+          d = json.loads(sys.argv[1])
+          print("true" if d.get("state") == "OPEN" and d.get("isDraft") is False and d.get("headRefOid") == sys.argv[2] else "false")
+          ' "$meta" "$EXPECTED_HEAD_SHA")"
+          if [ "$should_undo" != "true" ]; then
+            echo "Skipping draft conversion (PR already draft, closed, or head advanced)."
+            exit 0
+          fi
+          if gh api graphql \
+            -f query='mutation($id: ID!) { convertPullRequestToDraft(input: {pullRequestId: $id}) { pullRequest { isDraft } } }' \
+            -f id="$PR_NODE_ID"; then
+            echo "Converted ready dev PR #$PR_NUMBER back to draft for unapproved synchronize head $EXPECTED_HEAD_SHA."
+          else
+            echo "::warning::Unable to convert PR #$PR_NUMBER back to draft via GITHUB_TOKEN; orchestrator bus will handle draft/ready transition."
           fi
 
   # One fail-safe classifier owns product/tool scope for both CI workflows.

@@ -43,6 +43,8 @@ def expression(text: str, context: dict[str, object]) -> object:
     text = re.sub(r"\b(?:github|needs|matrix|steps)\.[\w.-]+",
                   lambda match: repr(context[match.group()]), text)
     text = text.replace("&&", " and ").replace("||", " or ")
+    text = re.sub(r"(?<!['\"])\btrue\b(?!['\"])", "True", text)
+    text = re.sub(r"(?<!['\"])\bfalse\b(?!['\"])", "False", text)
     tree = ast.parse(text, mode="eval")
     allowed = (ast.Expression, ast.BoolOp, ast.And, ast.Or, ast.Compare,
                ast.Eq, ast.NotEq, ast.Constant)
@@ -541,6 +543,79 @@ class StaticCheckOwnershipTests(unittest.TestCase):
                                (INTEG, ("unit-image", "unit-shard", "unit", "integration", "iam-negative-matrix", "ci-integ"))):
             for job in jobs:
                 self.assertTrue(job_block(workflow, job))
+
+    def test_unapproved_ready_dev_synchronize_converts_pr_back_to_draft_safely(self) -> None:
+        self.assertIn("permissions:\n  contents: read\n", INTEG)
+        candidate = job_block(INTEG, "candidate")
+        self.assertIn("      pull-requests: write\n", candidate)
+        self.assertNotIn("actions/checkout", candidate)
+        step = step_block(candidate, "Return ready dev PR to draft on unapproved synchronize")
+        cond = scalar(step, "if", 8)
+        for event, action, draft, head_repo, expected in (
+            ("pull_request", "synchronize", False, "org/repo", True),
+            ("pull_request", "synchronize", True, "org/repo", False),
+            ("pull_request", "ready_for_review", False, "org/repo", False),
+            ("pull_request", "synchronize", False, "fork/repo", False),
+            ("push", "", False, "org/repo", False),
+            ("workflow_dispatch", "", False, "org/repo", False),
+        ):
+            ctx = {
+                "github.event_name": event,
+                "github.event.action": action,
+                "github.event.pull_request.draft": draft,
+                "github.event.pull_request.head.repo.full_name": head_repo,
+                "github.repository": "org/repo",
+            }
+            with self.subTest(event=event, action=action, draft=draft, head_repo=head_repo):
+                self.assertEqual(bool(expression(cond, ctx)), expected)
+
+        run_lines = step.split("        run: |\n", 1)[1].splitlines()
+        script_lines = []
+        for line in run_lines:
+            if line and not line.startswith("          "):
+                break
+            script_lines.append(line[10:])
+        script = "\n".join(script_lines)
+        head_sha = "a" * 40
+        moved_sha = "b" * 40
+        for label, state, is_draft, actual_sha, expect_mutation in (
+            ("ready_same_head", "OPEN", False, head_sha, True),
+            ("already_draft", "OPEN", True, head_sha, False),
+            ("head_moved", "OPEN", False, moved_sha, False),
+            ("closed_pr", "CLOSED", False, head_sha, False),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory(prefix="sync-undo-") as tmp:
+                log_path = Path(tmp) / "gh.log"
+                gh_bin = Path(tmp) / "gh"
+                draft_json = "true" if is_draft else "false"
+                gh_bin.write_text(
+                    f"#!/usr/bin/env bash\n"
+                    f"echo \"$*\" >> {log_path}\n"
+                    f"if [ \"$1\" = \"pr\" ] && [ \"$2\" = \"view\" ]; then\n"
+                    f"  printf '{{\"state\":\"{state}\",\"isDraft\":{draft_json},\"headRefOid\":\"{actual_sha}\"}}'\n"
+                    f"  exit 0\n"
+                    f"fi\n"
+                    f"if [ \"$1\" = \"api\" ] && [ \"$2\" = \"graphql\" ]; then\n"
+                    f"  printf '{{\"data\":{{\"convertPullRequestToDraft\":{{\"pullRequest\":{{\"isDraft\":true}}}}}}}}'\n"
+                    f"  exit 0\n"
+                    f"fi\n"
+                    f"exit 9\n",
+                    encoding="utf-8",
+                )
+                gh_bin.chmod(0o755)
+                env = {
+                    **os.environ,
+                    "PATH": f"{tmp}:{os.environ['PATH']}",
+                    "GH_TOKEN": "stub-token",
+                    "PR_NUMBER": "4799",
+                    "PR_NODE_ID": "PR_node_4799",
+                    "EXPECTED_HEAD_SHA": head_sha,
+                    "REPO": "org/repo",
+                }
+                result = subprocess.run(["bash", "-e", "-c", script], capture_output=True, text=True, env=env)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                calls = log_path.read_text(encoding="utf-8")
+                self.assertEqual("convertPullRequestToDraft" in calls, expect_mutation, calls)
 
 
 class ParallelImageBuildTests(unittest.TestCase):
