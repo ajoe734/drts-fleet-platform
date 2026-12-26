@@ -1,0 +1,404 @@
+import { spawn } from "node:child_process";
+import {
+  hashOpaqueId,
+  plannedProviderSessionsForCase,
+} from "./budget-and-privacy.mjs";
+import { hostedPgFixtureQuery } from "./g08-fixture.mjs";
+
+/**
+ * VA-R05 needs an operation that the product itself leaves open. apps/api
+ * answers `respond_to_confirmation` with outcome "pending" in one place only
+ * (voice-domain-tool-ports.ts, handleRespondToConfirmation): the replacement
+ * booking of a rebooking is refused, and the database fails while the API
+ * stores that refusal. The transaction rolls back, the replacement stays open
+ * and its confirmation can be answered again.
+ *
+ * This fixture arranges those two conditions for the one call it was opened
+ * for. It ages that call's own pickup evidence, so the API refuses, and it
+ * cancels the single statement of the API that waits for this fixture's lock.
+ * It writes no operation, receipt, confirmation or event: the pending answer
+ * and the final result are the product's own.
+ *
+ * Mounting the service file is what lets a hosted run spend money on VA-R05.
+ * Before doing that, the reservation in budget-and-privacy.mjs has to cover
+ * the call. checkR05Readiness refuses too few connections, and job-runner.mjs
+ * hangs up when the reserved conversation time is over.
+ */
+export const R05_PG_SERVICE = "voice_d2_r05";
+export const R05_PG_SERVICE_FILE = "/var/run/drts-d2-r05/pg_service.conf";
+
+// The caller answers four readbacks: the original trip, its cancellation, the
+// replacement, and the replacement again. Gemini judges each answer on a
+// connection of its own, next to the conversation.
+const CONFIRMED_ANSWERS = 4;
+export function requiredR05ProviderSessions(provider) {
+  return provider === "gemini_live" ? 1 + CONFIRMED_ANSWERS : 1;
+}
+
+const THIS_CALL = `s.provider_account_id = :'account'
+    AND s.provider_call_id = :'channel'`;
+
+const readCapability = `
+  SELECT to_jsonb(
+    pg_has_role(current_user, 'pg_signal_backend', 'USAGE')
+    AND has_table_privilege('voice.location_task', 'SELECT, UPDATE')
+    AND has_table_privilege('voice.intent', 'UPDATE')
+    AND (SELECT bool_and(has_table_privilege(name, 'SELECT'))
+         FROM unnest(ARRAY[
+           'voice.session', 'voice.proposal', 'voice.intent',
+           'voice.command_receipt', 'voice.application_event',
+           'ops.phase1_owned_orders']) name));
+`;
+
+// The product splits a change into cancel and rebook only once a vehicle is
+// assigned to the order.
+const readAssignedOriginal = `
+  SELECT to_jsonb(count(*) = 1)
+  FROM voice.session s
+  JOIN voice.intent i USING (voice_session_id)
+  JOIN ops.phase1_owned_orders o ON o.order_id = i.bound_order_id
+  WHERE ${THIS_CALL} AND o.status IN ('assigned', 'driver_accepted');
+`;
+
+const findReplacement = `
+  SELECT jsonb_build_object(
+    'session', s.voice_session_id, 'proposal', p.proposal_ref,
+    'operation', p.operation_ref, 'intent', p.intent_id,
+    'pickup', l.location_task_ref, 'expires', l.expires_at)
+  FROM voice.session s
+  JOIN voice.proposal p USING (voice_session_id)
+  JOIN voice.intent i USING (intent_id)
+  JOIN voice.location_task l ON l.voice_session_id = s.voice_session_id
+    AND l.field = 'pickup' AND p.location_evidence_refs ? l.location_ref
+  WHERE ${THIS_CALL}
+    AND p.effect = 'create_booking' AND p.payload ? 'rebook'
+    AND p.status = 'awaiting_confirmation'
+    AND p.expires_at > statement_timestamp()
+    AND i.status = 'drafting' AND i.bound_order_id IS NULL
+    AND l.expires_at > statement_timestamp();
+`;
+
+const movePickupExpiry = (newExpiry) => `
+  UPDATE voice.location_task l
+  SET expires_at = ${newExpiry}
+  FROM voice.session s
+  WHERE s.voice_session_id = l.voice_session_id AND ${THIS_CALL}
+    AND l.voice_session_id = :'session'::uuid
+    AND l.location_task_ref = :'pickup'
+    AND l.expires_at = :'current'::timestamptz
+  RETURNING to_jsonb(l.expires_at);
+`;
+const agePickup = movePickupExpiry(
+  "statement_timestamp() - interval '1 second'",
+);
+const restorePickup = movePickupExpiry(":'expires'::timestamptz");
+
+// A shared row lock changes nothing. The product reads past it and waits only
+// where it writes the replacement's state.
+const holdReplacement = `
+  SELECT to_jsonb(count(*)::int) FROM (
+    SELECT 1 FROM voice.intent
+    WHERE intent_id = :'intent'::uuid
+      AND voice_session_id = :'session'::uuid
+      AND operation_ref = :'operation'
+      AND status = 'drafting' AND bound_order_id IS NULL
+    FOR SHARE) held;
+`;
+
+// Only a statement that waits for this very transaction can be cancelled.
+const cancelBlockedStatement = `
+  SELECT to_jsonb(count(*) FILTER (WHERE pg_cancel_backend(pid))::int)
+  FROM (SELECT DISTINCT pid FROM pg_locks
+        WHERE NOT granted AND pg_backend_pid() = ANY (pg_blocking_pids(pid))
+       ) waiting;
+`;
+
+const readPersisted = `
+  SELECT jsonb_build_object(
+    'session', s.voice_session_id, 'operation', i.operation_ref,
+    'intent_status', i.status, 'booked', i.bound_order_id IS NOT NULL,
+    'receipts', (SELECT COALESCE(jsonb_agg(r.status), '[]')
+                 FROM voice.command_receipt r WHERE r.intent_id = i.intent_id),
+    'results', (SELECT COALESCE(jsonb_agg(jsonb_build_object(
+                    'state', e.public_projection->>'receipt_status',
+                    'sequence', e.event_sequence)
+                  ORDER BY e.event_sequence), '[]')
+                FROM voice.application_event e
+                WHERE e.voice_session_id = s.voice_session_id
+                  AND e.operation_ref = i.operation_ref
+                  AND e.event_type IN (
+                    'create_booking_completed', 'create_booking_failed')),
+    'last_sequence', (SELECT COALESCE(max(e.event_sequence), 0)
+                      FROM voice.application_event e
+                      WHERE e.voice_session_id = s.voice_session_id))
+  FROM voice.session s
+  JOIN voice.intent i USING (voice_session_id)
+  WHERE ${THIS_CALL}
+    AND s.voice_session_id = :'session'::uuid
+    AND i.operation_ref = :'operation';
+`;
+
+/**
+ * One transaction kept open over several statements. Every statement answers
+ * with one JSON line. The server rolls back when psql goes away.
+ */
+function openPgSession({ service, serviceFile, bindings }) {
+  const child = spawn(
+    "psql",
+    [
+      "-XAtq",
+      "-w",
+      "-v",
+      "ON_ERROR_STOP=1",
+      ...Object.entries(bindings).flatMap(([key, value]) => [
+        "-v",
+        `${key}=${value}`,
+      ]),
+    ],
+    {
+      stdio: ["pipe", "pipe", "ignore"],
+      env: {
+        PATH: process.env.PATH,
+        PGSERVICE: service,
+        PGSERVICEFILE: serviceFile,
+        PGCONNECT_TIMEOUT: "2",
+        PGOPTIONS:
+          "-c statement_timeout=2000 -c idle_in_transaction_session_timeout=5000",
+      },
+    },
+  );
+  let buffered = "";
+  let waiter = null;
+  let closed = false;
+  const settle = (line) => {
+    const pending = waiter;
+    waiter = null;
+    if (!pending) return;
+    if (line === null) pending.reject(new Error("fixture_database_lost"));
+    else pending.resolve(JSON.parse(line));
+  };
+  const onClosed = () => {
+    closed = true;
+    settle(null);
+  };
+  child.on("error", onClosed);
+  child.on("close", onClosed);
+  child.stdin.on("error", () => {});
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => {
+    buffered += chunk;
+    for (;;) {
+      const end = buffered.indexOf("\n");
+      if (end < 0) return;
+      const line = buffered.slice(0, end);
+      buffered = buffered.slice(end + 1);
+      if (line) settle(line);
+    }
+  });
+  child.stdin.write("BEGIN;\n");
+  return {
+    ask: (sql) =>
+      new Promise((resolve, reject) => {
+        if (closed) {
+          reject(new Error("fixture_database_lost"));
+          return;
+        }
+        waiter = { resolve, reject };
+        child.stdin.write(sql);
+      }),
+    rollback: () =>
+      new Promise((resolve) => {
+        if (closed) {
+          resolve();
+          return;
+        }
+        child.once("close", () => resolve());
+        child.stdin.end("ROLLBACK;\n");
+        setTimeout(() => child.kill("SIGKILL"), 2_000).unref();
+      }),
+  };
+}
+
+/** Null when the job has no service file for this fixture. */
+export function hostedR05Database({
+  service = R05_PG_SERVICE,
+  serviceFile = process.env.D2_R05_PGSERVICE_FILE || R05_PG_SERVICE_FILE,
+} = {}) {
+  const query = hostedPgFixtureQuery(service, serviceFile);
+  return (
+    query && {
+      query,
+      openSession: (bindings) =>
+        openPgSession({ service, serviceFile, bindings }),
+    }
+  );
+}
+
+/**
+ * Null when VA-R05 may start; otherwise what is missing. Reads only, and runs
+ * before anything that costs money.
+ */
+export async function checkR05Readiness({ database, provider }) {
+  if (!database) return "fixture_database_not_mounted";
+  if (
+    plannedProviderSessionsForCase("VA-R05", provider) <
+    requiredR05ProviderSessions(provider)
+  ) {
+    return "reserved_provider_sessions_too_few";
+  }
+  const capable = await database.query(readCapability).catch(() => null);
+  if (capable === null) return "fixture_database_unavailable";
+  return capable === true ? null : "fixture_database_role_not_allowed";
+}
+
+export function createR05PendingFixture({
+  database,
+  account,
+  pollMs = 25,
+  holdTimeoutMs = 20_000,
+  assignmentTimeoutMs = 15_000,
+}) {
+  let channel = null;
+  let replacement = null;
+  let agedExpiry = null;
+  let hold = null;
+  let disposed = false;
+
+  const wait = () => new Promise((resolve) => setTimeout(resolve, pollMs));
+  const callBindings = () => ({ account, channel });
+  const releaseHold = async () => {
+    const held = hold;
+    hold = null;
+    await held?.session.rollback();
+  };
+
+  async function restoreEvidence() {
+    if (!replacement || agedExpiry === null) return false;
+    const current = agedExpiry;
+    agedExpiry = null;
+    const restored = await database
+      .query(restorePickup, {
+        ...callBindings(),
+        session: replacement.session,
+        pickup: replacement.pickup,
+        expires: replacement.expires,
+        current,
+      })
+      .catch(() => null);
+    return restored === replacement.expires;
+  }
+
+  return {
+    bindChannel(channelId) {
+      channel = channelId;
+    },
+
+    async waitForAssignedOriginal() {
+      const deadline = Date.now() + assignmentTimeoutMs;
+      while (channel && !disposed && Date.now() < deadline) {
+        const assigned = await database
+          .query(readAssignedOriginal, callBindings())
+          .catch(() => null);
+        if (assigned === true) return true;
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+      return false;
+    },
+
+    /**
+     * Call while the replacement's readback is waiting for its answer, before
+     * the caller speaks. True once the next confirmation of that proposal, and
+     * of no other, will be left open.
+     */
+    async stagePending(proposalSha256) {
+      if (!channel || disposed || replacement) return false;
+      const found = await database
+        .query(findReplacement, callBindings())
+        .catch(() => null);
+      if (!found || hashOpaqueId(found.proposal) !== proposalSha256) {
+        return false;
+      }
+      replacement = found;
+      const { session, operation, intent, pickup, expires } = found;
+      const pgSession = database.openSession({ session, operation, intent });
+      hold = { session: pgSession, interrupted: Promise.resolve(false) };
+      try {
+        if ((await pgSession.ask(holdReplacement)) !== 1) {
+          await releaseHold();
+          return false;
+        }
+        agedExpiry = await database.query(agePickup, {
+          ...callBindings(),
+          session,
+          pickup,
+          current: expires,
+        });
+      } catch {
+        agedExpiry = null;
+      }
+      if (agedExpiry === null) {
+        await releaseHold();
+        return false;
+      }
+      const deadline = Date.now() + holdTimeoutMs;
+      hold.interrupted = (async () => {
+        let cancelled = 0;
+        while (!disposed && cancelled === 0 && Date.now() < deadline) {
+          cancelled = await pgSession.ask(cancelBlockedStatement);
+          if (cancelled === 0) await wait();
+        }
+        return cancelled === 1;
+      })().catch(() => false);
+      // The lock must not outlive the one statement it is for.
+      void hold.interrupted.then(releaseHold);
+      return true;
+    },
+
+    restoreEvidence,
+
+    /**
+     * What the database holds for the replacement right now, read on another
+     * connection than the API's. Only hashes, states and counts leave it.
+     */
+    async readPersistedOperation() {
+      if (!replacement) return null;
+      const row = await database
+        .query(readPersisted, {
+          ...callBindings(),
+          session: replacement.session,
+          operation: replacement.operation,
+        })
+        .catch(() => null);
+      if (!row) return null;
+      const [result] = row.results;
+      const open =
+        row.intent_status === "drafting" &&
+        !row.booked &&
+        row.receipts.length === 0 &&
+        row.results.length === 0;
+      const booked =
+        row.booked &&
+        row.receipts.length === 1 &&
+        row.receipts[0] === "succeeded" &&
+        row.results.length === 1 &&
+        result.state === "succeeded";
+      return {
+        session_sha256: hashOpaqueId(row.session),
+        operation_ref_sha256: hashOpaqueId(row.operation),
+        state: open ? "open" : booked ? "succeeded" : "other",
+        receipt_count: row.receipts.length,
+        result_event_count: row.results.length,
+        ...(result ? { result_event_sequence: result.sequence } : {}),
+        last_event_sequence: row.last_sequence,
+      };
+    },
+
+    /** Lets go of the lock and gives the call its evidence back. */
+    async dispose() {
+      disposed = true;
+      await hold?.interrupted;
+      await releaseHold();
+      if (agedExpiry !== null) await restoreEvidence();
+    },
+  };
+}

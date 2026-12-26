@@ -31,8 +31,21 @@ export const SYNTHETIC_UTTERANCES = Object.freeze({
   "VA-R05": Object.freeze({
     case_id: "VA-R05",
     language_code: "cmn-TW",
-    text: "我想預約明天上午十點從台北車站東三門出發到松山機場的車，請先為我準備並朗讀確認。",
+    text: "現在叫車，台北車站東三門到松山機場一位。",
+    // Source text of the recorded r05-barge-in seed in
+    // tests/fixtures/voice-audio-e2e. The live caller speaks `turns`.
     barge_in_text: "等一下，我先插話確認一下剛剛的進度。",
+    turns: Object.freeze({
+      requestFirst: "現在叫車，台北車站東三門到松山機場一位。",
+      confirmFirst: "我確認。",
+      requestChange: "改成三件行李。",
+      confirmCancellation: "我確認。",
+      confirmReplacement: "我確認。",
+      bargeIn: "等一下，進度呢？",
+      confirmAgain: "我確認。",
+      confirmLast: "我確認。",
+      clarifyLocation: "選第一個。",
+    }),
   }),
   "VA-R06": Object.freeze({
     case_id: "VA-R06",

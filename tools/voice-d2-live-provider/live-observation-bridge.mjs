@@ -261,7 +261,8 @@ function isConfirmedCommit(obs, preparedOperations) {
  *   `GET /callcenter/voice/sessions/:id` polling (>=2 polls spanning >=2s) is
  *   observed after `session_opened`.
  * - For VA-R05, records each of `operation_accepted`, `caller_interrupted`,
- *   `output_fenced` (real `FLUSH_MEDIA`) and `terminal_receipt_observed` once,
+ *   `output_fenced` (real `FLUSH_MEDIA`, except the one that only starts a
+ *   confirmation readback) and `terminal_receipt_observed` once,
  *   when it happens and with the ids it really carried. The receipt is the
  *   first answer that states the accepted operation's final result, whatever
  *   that answer's outcome and even when it is too early to count:
@@ -377,6 +378,8 @@ export function createLiveObservationBridge({
         acceptedOperation: null,
         callerInterruptedObserved: false,
         outputFencedEmitted: false,
+        // A confirmation readback was asked for and has not flushed yet.
+        readbackFlushExpected: false,
         terminalReceiptEmitted: false,
         snapshotLoadedEmitted: false,
         proposalRevalidatedEmitted: false,
@@ -513,6 +516,9 @@ export function createLiveObservationBridge({
             generation: reqMeta.generation ?? 1,
           });
         }
+        if (reqMeta.tool_name === "present_confirmation") {
+          state.readbackFlushExpected = true;
+        }
         const corr = reqMeta.call_id_sha256 ?? reqMeta.session_sha256;
         recordEvent({
           case_id: targetCaseId,
@@ -553,6 +559,13 @@ export function createLiveObservationBridge({
             ? { generation: taggedObs.generation }
             : {}),
         });
+        if (
+          taggedObs.tool_name === "present_confirmation" &&
+          !(is2xx && taggedObs.outcome === "ok")
+        ) {
+          // Nothing is read aloud, so no flush comes for it.
+          state.readbackFlushExpected = false;
+        }
 
         // VoiceBookingController.executeToolCall returns HTTP 201 for every
         // VoiceToolExecutionResult, including outcome:"rejected", so
@@ -1053,11 +1066,14 @@ export function createLiveObservationBridge({
       ) {
         return;
       }
-      if (
-        ariObs.kind === "external_media_flush" &&
-        state.callerInterruptedObserved &&
-        !state.outputFencedEmitted
-      ) {
+      if (ariObs.kind !== "external_media_flush") return;
+      // The worker also flushes before it reads a confirmation aloud. That
+      // flush makes room for new output and says nothing about the old one.
+      if (state.readbackFlushExpected) {
+        state.readbackFlushExpected = false;
+        return;
+      }
+      if (state.callerInterruptedObserved && !state.outputFencedEmitted) {
         state.outputFencedEmitted = true;
         recordEvent({
           case_id: targetCaseId,
@@ -1065,6 +1081,22 @@ export function createLiveObservationBridge({
           ...mediaBinding(ariObs.connection_id),
         });
       }
+    },
+
+    /**
+     * What the database held for the operation at this moment, read by
+     * r05-pending-fixture.mjs beside the API. Its place among the other events
+     * is the evidence, so it goes to the evaluator only and never into the
+     * public timeline.
+     */
+    onPersistedOperation({ caseId, ...row }) {
+      ensureCase(caseId);
+      evaluationEvents.push({
+        ...row,
+        case_id: caseId,
+        event_type: "persisted_operation_read",
+        elapsed_ms: elapsedMs(),
+      });
     },
 
     onMediaSummary({ caseId, audioSummary, utteranceProvenance }) {
@@ -1097,6 +1129,14 @@ export function createLiveObservationBridge({
 
     hasOperationAccepted(caseId) {
       return Boolean(caseState.get(caseId)?.acceptedOperation);
+    },
+
+    hasOutputFenced(caseId) {
+      return caseState.get(caseId)?.outputFencedEmitted === true;
+    },
+
+    hasTerminalReceipt(caseId) {
+      return caseState.get(caseId)?.terminalReceiptEmitted === true;
     },
 
     hasSessionOpened(caseId) {

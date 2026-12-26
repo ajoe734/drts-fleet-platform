@@ -4,17 +4,26 @@ import { randomBytes } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { hostedC07Query, openC07Fixture } from "./c07-fixture.mjs";
 import { createG08Fixture, hostedG08Query } from "./g08-fixture.mjs";
+import {
+  checkR05Readiness,
+  createR05PendingFixture,
+  hostedR05Database,
+} from "./r05-pending-fixture.mjs";
 import { createR06Fixture, hostedR06Query } from "./r06-fixture.mjs";
 import { preparedUtterance } from "./prepared-case-caller.mjs";
 import {
   PREPARED_CASE_IDS,
   readPreparedGrant,
 } from "./prepared-case-requirements.mjs";
-import { parseDispatchInputs } from "./offline-contract.mjs";
+import {
+  isPendingOperationAnswer,
+  parseDispatchInputs,
+} from "./offline-contract.mjs";
 import {
   EXECUTION_ENVELOPE,
   formatSafeStructuredLog,
   hashOpaqueId,
+  plannedProviderSessionDurationsForCase,
   plannedProviderSessionsForCase,
   reserveRunBudget,
   scanObjectForDeniedPatterns,
@@ -316,8 +325,18 @@ export function requestProviderDisconnect({ bridge, worker, workerBoot }) {
   );
 }
 
-const R06_NON_COMMIT_DECISIONS = new Set(["reject", "correct", "unclear"]);
-const R06_NON_COMMIT_STATUSES = new Set(["rejected", "corrected", "unclear"]);
+const NON_COMMIT_DECISIONS = new Set(["reject", "correct", "unclear"]);
+const NON_COMMIT_STATUSES = new Set(["rejected", "corrected", "unclear"]);
+const R05_REACTIVE_EVENT_TYPES = Object.freeze([
+  "readback_completed",
+  "tool_observation",
+  "provider_audible_frame",
+  "provider_prompt_completed",
+  "output_fenced",
+  "terminal_receipt",
+  "handoff_observed",
+  "call_ended",
+]);
 const R06_REACTIVE_EVENT_TYPES = Object.freeze([
   "readback_completed",
   "tool_observation",
@@ -383,10 +402,12 @@ export async function sendAbortableAudioFrames(
  * and waits for provider prompts to finish playout plus a quiet settle window.
  * Conversation disconnects and reconnects are read strictly from the bridge,
  * so Gemini confirmation-judgment side-connection closes never fire false
- * `provider_disconnected` signals.
+ * `provider_disconnected` signals. VA-R05's caller uses it too, with its own
+ * `caseId`.
  */
 export function createVaR06SignalRouter({
   bridge,
+  caseId = "VA-R06",
   signals = new EventTarget(),
   promptQuietMs = 600,
   now = () => Date.now(),
@@ -404,6 +425,8 @@ export function createVaR06SignalRouter({
   let reconnectedNotified = false;
   let snapshotNotified = false;
   let revalidatedNotified = false;
+  let fencedNotified = false;
+  let terminalNotified = false;
 
   const emit = (type, detail) => {
     signals.dispatchEvent(new CustomEvent(type, { detail }));
@@ -446,7 +469,7 @@ export function createVaR06SignalRouter({
   };
 
   const handleApiFailure = (obs) => {
-    if (obs?.case_id !== "VA-R06") return;
+    if (obs?.case_id !== caseId) return;
     if (obs.failed_kind === "tool_execution") {
       inFlightTools = Math.max(0, inFlightTools - 1);
       if (obs.tool_name === "present_confirmation") {
@@ -474,7 +497,7 @@ export function createVaR06SignalRouter({
     },
     onApiFailure: handleApiFailure,
     onApiRequest(reqMeta) {
-      if (reqMeta?.case_id !== "VA-R06" || reqMeta.kind !== "tool_execution") {
+      if (reqMeta?.case_id !== caseId || reqMeta.kind !== "tool_execution") {
         return;
       }
       inFlightTools += 1;
@@ -491,7 +514,7 @@ export function createVaR06SignalRouter({
       }
     },
     onApiObservation(obs) {
-      if (obs?.case_id !== "VA-R06") return;
+      if (obs?.case_id !== caseId) return;
       if (obs.kind === "upstream_failure") {
         handleApiFailure(obs);
         return;
@@ -543,13 +566,17 @@ export function createVaR06SignalRouter({
         resetPromptSpeech();
         emit("handoff_observed", obs);
       }
-      if (!snapshotNotified && bridge?.hasSnapshotLoaded("VA-R06")) {
+      if (!snapshotNotified && bridge?.hasSnapshotLoaded(caseId)) {
         snapshotNotified = true;
         emit("snapshot_loaded");
       }
-      if (!revalidatedNotified && bridge?.hasProposalRevalidated("VA-R06")) {
+      if (!revalidatedNotified && bridge?.hasProposalRevalidated(caseId)) {
         revalidatedNotified = true;
         emit("proposal_revalidated");
+      }
+      if (!terminalNotified && bridge?.hasTerminalReceipt?.(caseId)) {
+        terminalNotified = true;
+        emit("terminal_receipt");
       }
     },
     onAriObservation(ariObs) {
@@ -559,6 +586,10 @@ export function createVaR06SignalRouter({
         // readback; do NOT clear readbackActive here or readback suppression
         // would be disabled while the confirmation is being read aloud.
         resetPromptSpeech();
+        if (!fencedNotified && bridge?.hasOutputFenced?.(caseId)) {
+          fencedNotified = true;
+          emit("output_fenced");
+        }
       }
       if (
         channelId &&
@@ -583,14 +614,12 @@ export function createVaR06SignalRouter({
         heardAudiblePrompt = true;
         lastAudibleEndMs = playoutEndMs;
         responseDoneSeen = false;
+        emit("provider_audible_frame");
         schedulePromptCompleted();
       }
     },
     onProviderWireObservation(event) {
-      if (
-        !disconnectedNotified &&
-        bridge?.hasProviderDisconnected("VA-R06")
-      ) {
+      if (!disconnectedNotified && bridge?.hasProviderDisconnected(caseId)) {
         disconnectedNotified = true;
         readbackActive = false;
         reprepareStarted = false;
@@ -598,7 +627,7 @@ export function createVaR06SignalRouter({
         resetPromptSpeech();
         emit("provider_disconnected");
       }
-      if (!reconnectedNotified && bridge?.hasSessionReconnected("VA-R06")) {
+      if (!reconnectedNotified && bridge?.hasSessionReconnected(caseId)) {
         reconnectedNotified = true;
         emit("session_reconnected");
       }
@@ -611,32 +640,23 @@ export function createVaR06SignalRouter({
 }
 
 /**
- * Event-driven reactive caller for VA-R06. Sends each scripted turn strictly
- * in response to observed product events (readback armed, commit receipt,
- * finished provider prompt, disconnect, reconnect, snapshot restore,
- * re-prepared readback), replies once to a pre-readback clarification prompt
- * (stopping immediately on a repeated prompt), guarantees leading and trailing
- * silence on every turn, buffers events that arrive while audio frames are
- * still being sent, enforces VA-R06's 120s pre- and post-disconnect
- * conversation session timeouts (240s combined cap across 2 conversation
- * sessions), never calls reconnect or injects snapshots, and stops sending
- * immediately on handoff, hangup, timeout, unexpected follow-up prompt, or
- * unstaged expiry.
+ * What an event-driven synthetic caller needs, whatever its script: it speaks
+ * a prepared turn, waits for a product event, and remembers events that arrive
+ * while it is still speaking. It stops at once on handoff, hangup, timeout,
+ * a missing turn or an exhausted audio budget, and never speaks after that.
  */
-export async function runVaR06ReactiveCaller({
+function createReactiveCallerLeg({
   turns,
   sendFrames,
   signals,
-  r06Fixture,
+  eventTypes,
+  caseTimeoutMs,
   maxCallerFrames = EXECUTION_ENVELOPE.perCaseSyntheticCallerAudioMaxSeconds *
     50,
-  preDisconnectTimeoutMs = EXECUTION_ENVELOPE.vaR06ConversationSessionMaxSeconds *
-    1_000,
-  postDisconnectTimeoutMs = EXECUTION_ENVELOPE.vaR06ConversationSessionMaxSeconds *
-    1_000,
-  caseTimeoutMs = preDisconnectTimeoutMs + postDisconnectTimeoutMs,
   minLeadingSilenceFrames = MIN_LEADING_SILENCE_FRAMES,
   minTrailingSilenceFrames = MIN_TRAILING_SILENCE_FRAMES,
+  onEvent = () => {},
+  onStop = () => {},
 }) {
   const sentTurns = [];
   let framesSent = 0;
@@ -645,51 +665,21 @@ export async function runVaR06ReactiveCaller({
   const eventLog = [];
   let eventSeq = 0;
   let activeWaiter = null;
-  let preDisconnectTimer = null;
-  let postDisconnectTimer = null;
-  let caseTimer = null;
-
-  const clearTimers = () => {
-    if (preDisconnectTimer !== null) {
-      clearTimeout(preDisconnectTimer);
-      preDisconnectTimer = null;
-    }
-    if (postDisconnectTimer !== null) {
-      clearTimeout(postDisconnectTimer);
-      postDisconnectTimer = null;
-    }
-    if (caseTimer !== null) {
-      clearTimeout(caseTimer);
-      caseTimer = null;
-    }
-  };
 
   const stop = (status) => {
     if (stopped) return;
     stopped = status;
-    clearTimers();
+    clearTimeout(caseTimer);
+    onStop();
     abortController.abort();
     const waiter = activeWaiter;
     activeWaiter = null;
     waiter?.resolve(null);
   };
-
-  const armPostDisconnectTimer = () => {
-    if (stopped) return;
-    if (preDisconnectTimer !== null) {
-      clearTimeout(preDisconnectTimer);
-      preDisconnectTimer = null;
-    }
-    if (postDisconnectTimer === null) {
-      postDisconnectTimer = setTimeout(
-        () => stop("timeout"),
-        postDisconnectTimeoutMs,
-      );
-    }
-  };
+  const caseTimer = setTimeout(() => stop("timeout"), caseTimeoutMs);
 
   const listeners = new Map();
-  for (const type of R06_REACTIVE_EVENT_TYPES) {
+  for (const type of eventTypes) {
     const listener = (event) => {
       if (type === "handoff_observed") {
         stop("handoff_stopped");
@@ -700,9 +690,7 @@ export async function runVaR06ReactiveCaller({
         return;
       }
       if (stopped) return;
-      if (type === "provider_disconnected") {
-        armPostDisconnectTimer();
-      }
+      onEvent(type);
       const entry = {
         seq: ++eventSeq,
         type,
@@ -725,16 +713,17 @@ export async function runVaR06ReactiveCaller({
     signals.addEventListener(type, listener);
   }
 
-  caseTimer = setTimeout(() => stop("timeout"), caseTimeoutMs);
-  preDisconnectTimer = setTimeout(() => stop("timeout"), preDisconnectTimeoutMs);
-
-  const waitFor = (eventTypes, predicate = () => true, { fromSeq = 0 } = {}) =>
+  const waitFor = (
+    awaitedTypes,
+    predicate = () => true,
+    { fromSeq = 0 } = {},
+  ) =>
     new Promise((resolve) => {
       if (stopped) {
         resolve(null);
         return;
       }
-      const types = Array.isArray(eventTypes) ? eventTypes : [eventTypes];
+      const types = Array.isArray(awaitedTypes) ? awaitedTypes : [awaitedTypes];
       for (const entry of eventLog) {
         if (
           entry.seq > fromSeq &&
@@ -747,21 +736,6 @@ export async function runVaR06ReactiveCaller({
       }
       activeWaiter = { types, predicate, fromSeq, resolve };
     });
-
-  const isJob1Commit = (e) => {
-    const obs = e?.detail;
-    return (
-      obs?.kind === "tool_execution" &&
-      obs.tool_name === "respond_to_confirmation" &&
-      obs.status_code >= 200 &&
-      obs.status_code < 300 &&
-      obs.outcome === "ok" &&
-      !obs.error_code &&
-      obs.has_receipt === true &&
-      !R06_NON_COMMIT_DECISIONS.has(obs.confirmation_decision) &&
-      !R06_NON_COMMIT_STATUSES.has(obs.decision_status)
-    );
-  };
 
   const sendTurn = async (key) => {
     if (stopped || abortController.signal.aborted) return false;
@@ -831,15 +805,97 @@ export async function runVaR06ReactiveCaller({
     return false;
   };
 
+  return {
+    stop,
+    waitFor,
+    sendTurn,
+    requestAndAwaitReadback,
+    result,
+    /** Position of the newest event, to wait only for later ones. */
+    now: () => eventSeq,
+    close() {
+      clearTimeout(caseTimer);
+      activeWaiter = null;
+      for (const [type, listener] of listeners.entries()) {
+        signals.removeEventListener(type, listener);
+      }
+    },
+  };
+}
+
+/** The API accepted the caller's confirmation and names its receipt. */
+function isCommittedAnswer(event) {
+  const obs = event?.detail;
+  return (
+    obs?.kind === "tool_execution" &&
+    obs.tool_name === "respond_to_confirmation" &&
+    obs.status_code >= 200 &&
+    obs.status_code < 300 &&
+    obs.outcome === "ok" &&
+    !obs.error_code &&
+    obs.has_receipt === true &&
+    !NON_COMMIT_DECISIONS.has(obs.confirmation_decision) &&
+    !NON_COMMIT_STATUSES.has(obs.decision_status)
+  );
+}
+
+/**
+ * Event-driven reactive caller for VA-R06. Sends each scripted turn strictly
+ * in response to observed product events (readback armed, commit receipt,
+ * finished provider prompt, disconnect, reconnect, snapshot restore,
+ * re-prepared readback), replies once to a pre-readback clarification prompt
+ * (stopping immediately on a repeated prompt), guarantees leading and trailing
+ * silence on every turn, buffers events that arrive while audio frames are
+ * still being sent, enforces VA-R06's 120s pre- and post-disconnect
+ * conversation session timeouts (240s combined cap across 2 conversation
+ * sessions), never calls reconnect or injects snapshots, and stops sending
+ * immediately on handoff, hangup, timeout, unexpected follow-up prompt, or
+ * unstaged expiry.
+ */
+export async function runVaR06ReactiveCaller({
+  r06Fixture,
+  preDisconnectTimeoutMs = EXECUTION_ENVELOPE.vaR06ConversationSessionMaxSeconds *
+    1_000,
+  postDisconnectTimeoutMs = EXECUTION_ENVELOPE.vaR06ConversationSessionMaxSeconds *
+    1_000,
+  caseTimeoutMs = preDisconnectTimeoutMs + postDisconnectTimeoutMs,
+  ...caller
+}) {
+  let preDisconnectTimer = null;
+  let postDisconnectTimer = null;
+  const clearDisconnectTimers = () => {
+    clearTimeout(preDisconnectTimer);
+    clearTimeout(postDisconnectTimer);
+  };
+  const leg = createReactiveCallerLeg({
+    ...caller,
+    caseTimeoutMs,
+    eventTypes: R06_REACTIVE_EVENT_TYPES,
+    onStop: clearDisconnectTimers,
+    onEvent(type) {
+      if (type !== "provider_disconnected") return;
+      clearTimeout(preDisconnectTimer);
+      postDisconnectTimer ??= setTimeout(
+        () => leg.stop("timeout"),
+        postDisconnectTimeoutMs,
+      );
+    },
+  });
+  const { stop, waitFor, sendTurn, requestAndAwaitReadback, result } = leg;
+  preDisconnectTimer = setTimeout(
+    () => stop("timeout"),
+    preDisconnectTimeoutMs,
+  );
+
   try {
     // 1. Request Job 1 and wait for its readback to arm (allowing one clarification).
     if (!(await requestAndAwaitReadback("requestFirst"))) return result();
 
     // 2. Confirm Job 1, wait for commit receipt, then wait for the system's
     // spoken result prompt to finish (never firing before the commit).
-    const s2 = eventSeq;
+    const s2 = leg.now();
     if (!(await sendTurn("confirmFirst"))) return result();
-    const committed = await waitFor("tool_observation", isJob1Commit, {
+    const committed = await waitFor("tool_observation", isCommittedAnswer, {
       fromSeq: s2,
     });
     if (!committed) return result();
@@ -860,7 +916,7 @@ export async function runVaR06ReactiveCaller({
     }
 
     // 4. Answer the expired Job 2 proposal; wait for controlled disconnect.
-    const s4 = eventSeq;
+    const s4 = leg.now();
     if (!(await sendTurn("confirmSecondExpired"))) return result();
     const disc = await waitFor("provider_disconnected", undefined, {
       fromSeq: s4,
@@ -888,7 +944,7 @@ export async function runVaR06ReactiveCaller({
     );
     if (!next) return result();
     if (next.type === "provider_prompt_completed") {
-      const s5 = eventSeq;
+      const s5 = leg.now();
       if (!(await sendTurn("resumeAfterReconnect"))) return result();
       if (!(await waitFor("readback_completed", undefined, { fromSeq: s5 }))) {
         return result();
@@ -896,23 +952,178 @@ export async function runVaR06ReactiveCaller({
     }
 
     // 7. Confirm the re-prepared Job 2 proposal and wait for revalidation.
-    const s6 = eventSeq;
+    const s6 = leg.now();
     if (!(await sendTurn("confirmSecondRevalidated"))) return result();
     if (!(await waitFor("proposal_revalidated", undefined, { fromSeq: s6 }))) {
       return result();
     }
-    return {
-      status: "completed",
-      sent_turns: sentTurns,
-      frames_sent: framesSent,
-    };
+    return { ...result(), status: "completed" };
   } finally {
-    clearTimers();
-    activeWaiter = null;
-    for (const [type, listener] of listeners.entries()) {
-      signals.removeEventListener(type, listener);
-    }
+    clearDisconnectTimers();
+    leg.close();
   }
+}
+
+/**
+ * Event-driven caller for VA-R05: books a trip, asks for a change the assigned
+ * vehicle cannot take, confirms the cancellation, and confirms the replacement
+ * while the fixture makes the database fail once. When the product says that
+ * the result is still open, the caller interrupts it, checks what the database
+ * holds after the output was dropped, and answers the same proposal again.
+ *
+ * `caseTimeoutMs` is the conversation time reserved for the case, so the call
+ * never costs more than that, whatever is still missing.
+ */
+export async function runVaR05ReactiveCaller({
+  r05Fixture,
+  onBargeIn,
+  onPersistedOperation,
+  ...caller
+}) {
+  const leg = createReactiveCallerLeg({
+    ...caller,
+    eventTypes: R05_REACTIVE_EVENT_TYPES,
+  });
+  const { stop, waitFor, sendTurn, requestAndAwaitReadback, result } = leg;
+  const confirm = async (turnKey, isExpectedAnswer) => {
+    const sentAt = leg.now();
+    if (!(await sendTurn(turnKey))) return null;
+    return waitFor("tool_observation", isExpectedAnswer, { fromSeq: sentAt });
+  };
+  const readPersisted = async () => {
+    const row = await r05Fixture.readPersistedOperation();
+    if (row) onPersistedOperation(row);
+    else stop("fixture_unavailable");
+    return row;
+  };
+
+  try {
+    // 1. Book the original trip, and wait until a vehicle is assigned to it.
+    if (!(await requestAndAwaitReadback("requestFirst"))) return result();
+    const booked = await confirm("confirmFirst", isCommittedAnswer);
+    if (
+      !booked ||
+      !(await waitFor("provider_prompt_completed", undefined, {
+        fromSeq: booked.seq,
+      }))
+    ) {
+      return result();
+    }
+    if (!(await r05Fixture.waitForAssignedOriginal())) {
+      stop("fixture_unavailable");
+      return result();
+    }
+
+    // 2. Ask for the change. The product reads back the cancellation first,
+    // then the replacement as a question of its own.
+    if (!(await requestAndAwaitReadback("requestChange"))) return result();
+    const cancelled = await confirm("confirmCancellation", isCommittedAnswer);
+    if (!cancelled) return result();
+    const presented = await waitFor(
+      "tool_observation",
+      ({ detail }) =>
+        detail?.tool_name === "present_confirmation" && detail.outcome === "ok",
+      { fromSeq: cancelled.seq },
+    );
+    if (
+      !presented ||
+      !(await waitFor("readback_completed", undefined, {
+        fromSeq: presented.seq,
+      }))
+    ) {
+      return result();
+    }
+    const presentedProposal = presented.detail.proposal_ref_sha256;
+
+    // 3. Confirm the replacement. Any answer but "pending" ends the attempt.
+    if (!(await r05Fixture.stagePending(presentedProposal))) {
+      stop("fixture_unavailable");
+      return result();
+    }
+    const answered = await confirm(
+      "confirmReplacement",
+      ({ detail }) =>
+        detail?.tool_name === "respond_to_confirmation" &&
+        detail.proposal_ref_sha256 === presentedProposal,
+    );
+    if (!answered) return result();
+    if (!isPendingOperationAnswer(answered.detail)) {
+      stop("operation_not_pending");
+      return result();
+    }
+
+    // 4. Interrupt while the product is speaking about the open operation.
+    if (
+      !(await waitFor("provider_audible_frame", undefined, {
+        fromSeq: answered.seq,
+      }))
+    ) {
+      return result();
+    }
+    const interruptedAt = leg.now();
+    onBargeIn();
+    if (!(await sendTurn("bargeIn"))) return result();
+    const fenced = await waitFor("output_fenced", undefined, {
+      fromSeq: interruptedAt,
+    });
+    if (!fenced) return result();
+
+    // 5. The operation has to be open still, now that the output is gone.
+    const persisted = await readPersisted();
+    if (!persisted) return result();
+    if (persisted.state !== "open") {
+      stop("operation_not_open");
+      return result();
+    }
+    if (!(await r05Fixture.restoreEvidence())) {
+      stop("fixture_unavailable");
+      return result();
+    }
+
+    // 6. Answer the same proposal again, after another readback if the
+    // product asks for one.
+    if (
+      !(await waitFor(
+        ["provider_prompt_completed", "readback_completed"],
+        undefined,
+        { fromSeq: fenced.seq },
+      ))
+    ) {
+      return result();
+    }
+    for (const turnKey of ["confirmAgain", "confirmLast"]) {
+      const sentAt = leg.now();
+      if (!(await sendTurn(turnKey))) return result();
+      const next = await waitFor(
+        ["terminal_receipt", "readback_completed"],
+        undefined,
+        { fromSeq: sentAt },
+      );
+      if (!next) return result();
+      if (next.type === "terminal_receipt") {
+        await readPersisted();
+        return { ...result(), status: result().status ?? "completed" };
+      }
+    }
+    stop("unexpected_followup_prompt");
+    return result();
+  } finally {
+    leg.close();
+  }
+}
+
+/**
+ * A worker that dies without closing its sockets leaves them half open, and
+ * then a server never reports that it is closed. With nothing left to wait for
+ * the job would end right there, without its report.
+ */
+async function closeWithin(timeoutMs, ...servers) {
+  let timer;
+  await Promise.race([
+    Promise.all(servers.map((server) => server.close())),
+    new Promise((resolve) => (timer = setTimeout(resolve, timeoutMs))),
+  ]);
+  clearTimeout(timer);
 }
 
 async function runJob() {
@@ -1010,6 +1221,8 @@ async function runJob() {
     exit_code: null,
     executed_synthetic_calls: 0,
     case_failure_codes: {},
+    fixture_gaps: {},
+    caller_stop_codes: {},
     provider_disconnect: "not_requested",
   };
   let defaultNotRunReason = inputs.dry_run ? "dry_run" : "no_hosted_evidence";
@@ -1039,7 +1252,7 @@ async function runJob() {
       const ariUser = `d2-${randomBytes(6).toString("hex")}`;
       const ariPass = randomBytes(16).toString("hex");
       let activeC07Fixture;
-      let activeR06Router = null;
+      let activeRouter = null;
       const ariServer = await startAriLoopbackServer({
         ariUsername: ariUser,
         ariPassword: ariPass,
@@ -1049,11 +1262,11 @@ async function runJob() {
       });
       ariServer.core.on("observation", (ariObs) => {
         bridge.onAriObservation(ariObs);
-        activeR06Router?.onAriObservation(ariObs);
+        activeRouter?.onAriObservation(ariObs);
       });
       ariServer.core.on("outbound_audio", (payload) => {
         bridge.onAriOutboundAudio(payload);
-        activeR06Router?.onAriOutboundAudio(payload);
+        activeRouter?.onAriOutboundAudio(payload);
       });
       let ariWsConnected = false;
       ariServer.core.on("ari_ws_connected", () => {
@@ -1064,7 +1277,7 @@ async function runJob() {
       const onObservation = (obs) => {
         bridge.onApiObservation(obs);
         requestProviderDisconnect({ bridge, worker: workerChild, workerBoot });
-        activeR06Router?.onApiObservation(obs);
+        activeRouter?.onApiObservation(obs);
       };
       const apiProxy = await startApiObserverProxy({
         upstreamBaseUrl: process.env.VOICE_API_BASE_URL.trim(),
@@ -1072,11 +1285,11 @@ async function runJob() {
         requireExactShaMatch: true,
         onRequest: (reqMeta) => {
           bridge.onApiRequest(reqMeta);
-          activeR06Router?.onApiRequest(reqMeta);
+          activeRouter?.onApiRequest(reqMeta);
         },
         onObservation,
         onUpstreamFailure: (failure) => {
-          activeR06Router?.onApiFailure(failure);
+          activeRouter?.onApiFailure(failure);
         },
       });
 
@@ -1144,7 +1357,7 @@ async function runJob() {
             if (observation) bridge.onProviderSchemaRejection(observation);
           } else if (row?.kind === "provider_wire_observation") {
             bridge.onProviderWireObservation(row.event);
-            activeR06Router?.onProviderWireObservation(row.event);
+            activeRouter?.onProviderWireObservation(row.event);
           } else if (row?.kind === "provider_connection_close_result") {
             workerBoot.provider_disconnect =
               row.closed === true ? "closed" : "not_closed";
@@ -1214,14 +1427,18 @@ async function runJob() {
                 continue;
               }
             }
+            const r05Database =
+              caseId === "VA-R05" ? hostedR05Database() : null;
             if (caseId === "VA-R05") {
-              // Normal booking never returns contract outcome:"pending" from
-              // apps/api (only rebook savepoint uncertainty at
-              // voice-domain-tool-ports.ts:6042 does). Do not burn a paid
-              // session until a real pending fixture & durable-event observer
-              // exist.
-              fixtureStatus[caseId] = "fixture_unavailable";
-              continue;
+              const missing = await checkR05Readiness({
+                database: r05Database,
+                provider,
+              });
+              if (missing) {
+                workerBoot.fixture_gaps[caseId] = missing;
+                fixtureStatus[caseId] = "fixture_unavailable";
+                continue;
+              }
             }
             const caseSessions = plannedProviderSessionsForCase(
               caseId,
@@ -1266,8 +1483,7 @@ async function runJob() {
             }
 
             let synth;
-            let r06Turns = null;
-            let bargeInSynth = null;
+            let reactiveTurns = null;
             let followUp;
             try {
               if (prepared) {
@@ -1275,37 +1491,17 @@ async function runJob() {
                   utterance,
                   ttsToken,
                 );
-              } else if (caseId === "VA-R06" && utterance.turns) {
-                r06Turns = await synthesizeMultiTurnCaller(utterance, ttsToken);
-                synth = r06Turns.requestFirst;
+              } else if (utterance.turns) {
+                reactiveTurns = await synthesizeMultiTurnCaller(
+                  utterance,
+                  ttsToken,
+                );
               } else
                 synth = await synthesizeUtteranceViaCloudTts({
                   text: utterance.text,
                   languageCode: utterance.language_code,
                   accessToken: ttsToken,
                 });
-              if (caseId === "VA-R05" && utterance.barge_in_text) {
-                const maxFrames = Math.floor(
-                  (EXECUTION_ENVELOPE.perCaseSyntheticCallerAudioMaxSeconds *
-                    1000) /
-                    20,
-                );
-                const remainingFrames = Math.max(
-                  0,
-                  maxFrames - synth.frames.length,
-                );
-                if (remainingFrames > 0) {
-                  const rawBarge = await synthesizeUtteranceViaCloudTts({
-                    text: utterance.barge_in_text,
-                    languageCode: utterance.language_code,
-                    accessToken: ttsToken,
-                  });
-                  bargeInSynth = {
-                    ...rawBarge,
-                    frames: rawBarge.frames.slice(0, remainingFrames),
-                  };
-                }
-              }
             } catch {
               fixtureStatus[caseId] = "fixture_unavailable";
               bridge.endCase(caseId);
@@ -1315,34 +1511,6 @@ async function runJob() {
             sessionsUsed += caseSessions;
             executedSyntheticCalls += 1;
 
-            let activeConnectionId = null;
-            let bargeInSent = false;
-            const triggerBargeInOnce = async () => {
-              // Interrupting before the operation is pending proves nothing,
-              // and there is only one interruption to spend.
-              if (
-                bargeInSent ||
-                !bridge.hasOperationAccepted(caseId) ||
-                !activeConnectionId ||
-                !bargeInSynth ||
-                bargeInSynth.frames.length === 0
-              ) {
-                return;
-              }
-              bargeInSent = true;
-              bridge.onCallerBargeInSent({
-                caseId,
-                connectionId: activeConnectionId,
-              });
-              await ariServer
-                .sendSyntheticAudioFrames(
-                  activeConnectionId,
-                  bargeInSynth.frames,
-                  20,
-                )
-                .catch(() => undefined);
-            };
-
             const faultProfile =
               caseId === "VA-R03"
                 ? {
@@ -1350,12 +1518,7 @@ async function runJob() {
                     slowToolDelayMs: 450,
                     fastToolDelayMs: 60,
                   }
-                : caseId === "VA-R05"
-                  ? {
-                      mode: "va_r05_late_terminal",
-                      lateTerminalDelayMs: 1200,
-                    }
-                  : null;
+                : null;
 
             const g08Fixture = g08Query
               ? createG08Fixture({
@@ -1371,8 +1534,14 @@ async function runJob() {
                   account: carrierEndpoint,
                 })
               : null;
-            activeR06Router = r06Turns
-              ? createVaR06SignalRouter({ bridge })
+            const r05Fixture = r05Database
+              ? createR05PendingFixture({
+                  database: r05Database,
+                  account: carrierEndpoint,
+                })
+              : null;
+            activeRouter = reactiveTurns
+              ? createVaR06SignalRouter({ bridge, caseId })
               : null;
             apiProxy.setActiveCase(caseId, {
               faultProfile,
@@ -1380,8 +1549,6 @@ async function runJob() {
               c07Fixture,
               r06Fixture,
               g11Descriptions: grant?.g11_geo_sandbox_search_descriptions,
-              onBeforeDelayedResponse:
-                caseId === "VA-R05" ? triggerBargeInOnce : null,
             });
             activeC07Fixture = c07Fixture;
 
@@ -1407,18 +1574,17 @@ async function runJob() {
               fixtureChannelId: c07Fixture?.channelId,
             });
             g08Fixture?.bindChannel(channelId);
+            r05Fixture?.bindChannel(channelId);
             r06Fixture?.bindChannel(channelId);
-            if (activeR06Router) activeR06Router.setChannelId(channelId);
+            if (activeRouter) activeRouter.setChannelId(channelId);
 
             try {
               const connectionId = await mediaConnected;
-              activeConnectionId = connectionId;
               bridge.onMediaConnected({ caseId, connectionId });
-              if (caseId === "VA-R06" && r06Turns && activeR06Router) {
-                const outcome = await runVaR06ReactiveCaller({
-                  turns: r06Turns,
-                  signals: activeR06Router.signals,
-                  r06Fixture,
+              if (reactiveTurns) {
+                const caller = {
+                  turns: reactiveTurns,
+                  signals: activeRouter.signals,
                   sendFrames: (frames, meta) =>
                     sendAbortableAudioFrames(
                       ariServer,
@@ -1427,7 +1593,25 @@ async function runJob() {
                       20,
                       meta?.signal,
                     ).catch(() => undefined),
-                });
+                };
+                const outcome = r05Fixture
+                  ? await runVaR05ReactiveCaller({
+                      ...caller,
+                      r05Fixture,
+                      caseTimeoutMs:
+                        plannedProviderSessionDurationsForCase(
+                          caseId,
+                          provider,
+                        )[0] * 1_000,
+                      onBargeIn: () =>
+                        bridge.onCallerBargeInSent({ caseId, connectionId }),
+                      onPersistedOperation: (row) =>
+                        bridge.onPersistedOperation({ caseId, ...row }),
+                    })
+                  : await runVaR06ReactiveCaller({ ...caller, r06Fixture });
+                if (outcome.status !== "completed") {
+                  workerBoot.caller_stop_codes[caseId] = outcome.status;
+                }
                 if (outcome.status === "fixture_unavailable") {
                   fixtureStatus[caseId] = "fixture_unavailable";
                 }
@@ -1463,18 +1647,8 @@ async function runJob() {
               }
 
               // Bounded provider response window (<= 12s within 60s per-case cap).
-              if (caseId === "VA-R06") {
-                // Already waited reactively inside runVaR06ReactiveCaller.
-              } else if (caseId === "VA-R05") {
-                const waitEnd = Date.now() + 12_000;
-                while (Date.now() < waitEnd) {
-                  if (bridge.hasOperationAccepted("VA-R05") && !bargeInSent) {
-                    await new Promise((r) => setTimeout(r, 1_500));
-                    await triggerBargeInOnce();
-                  }
-                  await new Promise((r) => setTimeout(r, 250));
-                }
-              } else {
+              // A reactive caller has already waited for what it needed.
+              if (!reactiveTurns) {
                 await new Promise((r) => setTimeout(r, 8_000));
               }
 
@@ -1496,11 +1670,12 @@ async function runJob() {
               bridge.onCaseFailure({ caseId, code });
             } finally {
               ariServer.core.hangupSyntheticCall(channelId);
+              await r05Fixture?.dispose();
               await apiProxy.waitForIdle(2_000);
               apiProxy.setActiveCase(null);
               activeC07Fixture = null;
-              activeR06Router?.dispose();
-              activeR06Router = null;
+              activeRouter?.dispose();
+              activeRouter = null;
               bridge.onSessionClosed({ caseId });
               bridge.endCase(caseId);
             }
@@ -1512,8 +1687,7 @@ async function runJob() {
         workerBoot.exit_code = workerChild.exitCode;
         workerBoot.executed_synthetic_calls = executedSyntheticCalls;
         workerChild.kill("SIGTERM");
-        await apiProxy.close();
-        await ariServer.close();
+        await closeWithin(2_000, apiProxy, ariServer);
       }
     }
   }
@@ -1549,6 +1723,7 @@ async function runJob() {
           negativeConfigCheck,
           fixtureStatus,
           mediaAttachStages,
+          requirePersistedOperation: true,
         });
 
   const caseResults = buildCaseResultsReport({
