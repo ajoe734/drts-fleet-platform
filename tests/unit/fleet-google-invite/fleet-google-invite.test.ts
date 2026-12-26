@@ -1268,7 +1268,26 @@ describe("runReadbackAction", () => {
     };
   }
 
-  it("reports actorless invitation refusals without treating them as acceptance", async () => {
+  function issuance(realm: "tenant" | "agency", overrides: Partial<SecurityEventItem> = {}) {
+    return makeEvent({
+      realm,
+      eventType: `${realm}_oidc_session.issued`,
+      occurredAt: "2026-12-25T08:00:00.000Z",
+      partnerId: null,
+      actorType: realm === "agency" ? "agency_user" : "tenant_admin",
+      actorId: "other-principal",
+      ...overrides,
+    });
+  }
+
+  async function pendingReadback(
+    denials: unknown[] | null,
+    options: {
+      history?: (eventType: string) => Promise<Awaited<ReturnType<LiveApi["send"]>>>;
+      noMember?: boolean;
+      since?: string;
+    } = {},
+  ) {
     const fx = makeReadbackFixtures();
     fx.invitation = makeInvitation();
     fx.role = makeRole();
@@ -1277,15 +1296,31 @@ describe("runReadbackAction", () => {
     const base = makeReadbackApi(fx);
     const { api, requests } = makeFakeApi(async (req) => {
       const query = new URL(req.path, liveOrigin("api")).searchParams;
-      if (req.path.startsWith("/api/security-events?") &&
-          query.get("partnerId") === ALLOWED_FLEET_ENTRY_SLUG &&
-          !query.has("actorId") && query.get("outcome") === "denied") {
-        return { status: 200, candidateSha: SHA, body: { data: { items: [makeDenial()] } } };
+      if (options.noMember && req.path.includes("/human-roles")) {
+        return { status: 200, candidateSha: SHA, body: { data: { items: [] } } };
+      }
+      if (
+        req.path.startsWith("/api/security-events?") &&
+        query.get("partnerId") === ALLOWED_FLEET_ENTRY_SLUG &&
+        !query.has("actorId") &&
+        query.get("outcome") === "denied"
+      ) {
+        return { status: 200, candidateSha: SHA, body: { data: { items: denials } } };
+      }
+      if (
+        req.path.startsWith("/api/security-events?") &&
+        query.get("outcome") === "success" &&
+        options.history
+      ) {
+        return options.history(query.get("eventType") ?? "");
       }
       return base.send(req);
     });
     const result = await runReadbackAction({
-      target: target(),
+      target: target({
+        FLEET_GOOGLE_INVITE_MEMBERSHIP_ID: MEMBERSHIP_ID,
+        FLEET_GOOGLE_INVITE_SINCE: options.since,
+      }),
       before: makeSnapshot(),
       api,
       deployment: makeDeploymentChecker(),
@@ -1294,20 +1329,184 @@ describe("runReadbackAction", () => {
     });
     expect(requests.every((req) => req.method === "GET")).toBe(true);
     expect(result.exitCode).toBe(1);
+    return { ...result, requests };
+  }
+
+  it("reports actorless invitation refusals without treating them as acceptance", async () => {
+    const result = await pendingReadback([makeDenial()]);
     expect(result.receipt).toMatchObject({
       outcome: "not_established",
       established: false,
       unmetReasons: ["invitation_not_accepted", "invitation_accept_event_not_observed"],
       denialReadback: {
-        events: [{
-          occurredAt: "2026-12-26T16:05:00.000Z",
-          eventType: "fleet_staff_invitation.denied",
-          reasonCode: "FLEET_STAFF_INVITATION_INVALID",
-          login: "invitation",
-          account: "A",
-        }],
+        events: [
+          {
+            occurredAt: "2026-12-26T16:05:00.000Z",
+            eventType: "fleet_staff_invitation.denied",
+            reasonCode: "FLEET_STAFF_INVITATION_INVALID",
+            login: "invitation",
+            account: "A",
+          },
+        ],
       },
     });
+  });
+
+  it("distinguishes missing and partial denial evidence from a successful empty query", async () => {
+    const empty = await pendingReadback([]);
+    expect(empty.receipt.denialReadback).toEqual({ status: "ok", events: [], requests: [] });
+    const unavailable = await pendingReadback(null);
+    expect(unavailable.receipt.denialReadback?.status).toBe("unavailable");
+    const partial = await pendingReadback([null, makeDenial()]);
+    expect(partial.receipt.denialReadback?.status).toBe("partial");
+    expect(partial.receipt.denialReadback?.events).toHaveLength(1);
+  });
+
+  it("scopes both paths to this Fleet and window, with account labels local to the readback", async () => {
+    const { receipt, requests } = await pendingReadback(
+      [
+        makeDenial({ occurredAt: "2026-12-26T16:15:00.001Z" }),
+        makeDenial({ occurredAt: "2026-12-26T16:04:59.999Z" }),
+        makeDenial({ occurredAt: "invalid" }),
+        makeDenial({ partnerId: "other-fleet" }),
+        makeDenial({ partnerId: null }),
+        makeDenial({ realm: "tenant" }),
+        makeDenial({ eventFamily: "other" }),
+        makeDenial({ eventType: "tenant_oidc_session.denied" }),
+        makeDenial({ outcome: "success" }),
+        makeDenial({
+          occurredAt: "2026-12-26T16:15:00.000Z",
+          reasonCode: "EMAIL_NOT_VERIFIED",
+        }),
+        makeDenial({
+          subjectIdHash: `sha256:${"b".repeat(64)}`,
+          occurredAt: "2026-12-26T16:10:00.000Z",
+          reasonCode: "PARTNER_ENTRY_NOT_FOUND",
+        }),
+        makeDenial({
+          eventType: "partner_oidc_session.denied",
+          reasonCode: "IAM_MEMBERSHIP_NOT_ACTIVE",
+        }),
+      ],
+      { noMember: true, since: "2026-12-26T16:05:00.000Z" },
+    );
+    expect(receipt.unmetReasons).toEqual(["invitation_not_accepted", "member_not_found"]);
+    expect(receipt.denialReadback?.events).toEqual([
+      {
+        occurredAt: "2026-12-26T16:05:00.000Z",
+        eventType: "partner_oidc_session.denied",
+        reasonCode: "IAM_MEMBERSHIP_NOT_ACTIVE",
+        login: "ordinary",
+        account: "A",
+      },
+      {
+        occurredAt: "2026-12-26T16:10:00.000Z",
+        eventType: "fleet_staff_invitation.denied",
+        reasonCode: "PARTNER_ENTRY_NOT_FOUND",
+        login: "invitation",
+        account: "B",
+      },
+      {
+        occurredAt: "2026-12-26T16:15:00.000Z",
+        eventType: "fleet_staff_invitation.denied",
+        reasonCode: "EMAIL_NOT_VERIFIED",
+        login: "invitation",
+        account: "A",
+      },
+    ]);
+    expect(requests.filter((req) => req.path.includes("security-events"))).toHaveLength(1);
+  });
+
+  it("checks earlier OIDC issuance by hash once per realm, even before the invite", async () => {
+    const otherHash = `sha256:${"b".repeat(64)}`;
+    const { receipt, requests } = await pendingReadback(
+      [
+        makeDenial(),
+        makeDenial({ subjectIdHash: otherHash, occurredAt: "2026-12-26T16:07:00.000Z" }),
+      ],
+      {
+        history: async (type) => {
+          const items =
+            type === "tenant_oidc_session.issued"
+              ? [
+                  issuance("tenant"),
+                  issuance("tenant", {
+                    subjectIdHash: otherHash,
+                    occurredAt: "2026-12-26T16:09:00.000Z",
+                  }),
+                ]
+              : [issuance("agency", { subjectIdHash: otherHash })];
+          return { status: 200, candidateSha: SHA, body: { data: { items } } };
+        },
+      },
+    );
+    expect(receipt.denialReadback?.events.map((e) => e.priorLogin)).toEqual([
+      { tenant: "yes", agency: "no" },
+      { tenant: "no", agency: "yes" },
+    ]);
+    const history = requests.filter((req) => req.path.includes("outcome=success"));
+    expect(history.map((req) => req.path).sort()).toEqual([
+      "/api/security-events?eventType=agency_oidc_session.issued&outcome=success&limit=500",
+      "/api/security-events?eventType=tenant_oidc_session.issued&outcome=success&limit=500",
+    ]);
+    for (const value of [SUB_HASH, otherHash, "other-principal", "sha256:"]) {
+      expect(JSON.stringify(receipt)).not.toContain(value);
+    }
+  });
+
+  it("does not check other portals without a usable hash or a matching invitation refusal", async () => {
+    const { receipt, requests } = await pendingReadback([
+      makeDenial({ subjectIdHash: null }),
+      makeDenial({ subjectIdHash: "raw-google-sub" }),
+    ]);
+    expect(receipt.denialReadback?.events).toMatchObject([
+      { account: "unknown", priorLogin: { tenant: "unknown", agency: "unknown" } },
+      { account: "unknown", priorLogin: { tenant: "unknown", agency: "unknown" } },
+    ]);
+    expect(requests.some((req) => req.path.includes("outcome=success"))).toBe(false);
+  });
+
+  it.each([
+    ["wrong deployment", OTHER_SHA, [issuance("tenant")]],
+    ["unreadable page", SHA, null],
+    ["empty history", SHA, []],
+    ["missing hash", SHA, [issuance("tenant", { subjectIdHash: null })]],
+    ["different realm", SHA, [issuance("agency")]],
+    ["different event", SHA, [issuance("tenant", { eventType: "password_login.issued" })]],
+    ["not successful", SHA, [issuance("tenant", { outcome: "denied" })]],
+    [
+      "truncated",
+      SHA,
+      Array(500).fill(issuance("tenant", { subjectIdHash: `sha256:${"b".repeat(64)}` })),
+    ],
+  ] as const)(
+    "keeps inconclusive history unknown (%s) without losing available evidence",
+    async (_, candidateSha, items) => {
+      const { receipt } = await pendingReadback([makeDenial()], {
+        history: async (type) =>
+          type === "agency_oidc_session.issued"
+            ? { status: 200, candidateSha: SHA, body: { data: { items: [issuance("agency")] } } }
+            : { status: 200, candidateSha, body: { data: { items } } },
+      });
+      expect(receipt.denialReadback?.events[0]?.priorLogin).toEqual({
+        tenant: "unknown",
+        agency: "yes",
+      });
+    },
+  );
+
+  it("reports unknown on inaccessible history without returning error details", async () => {
+    const { receipt } = await pendingReadback([makeDenial()], {
+      history: async (type) => {
+        if (type.startsWith("tenant")) throw new Error(OTHER_EMAIL);
+        return { status: 403, candidateSha: SHA, body: { error: OTHER_EMAIL } };
+      },
+    });
+    expect(receipt.denialReadback?.events[0]?.priorLogin).toEqual({
+      tenant: "unknown",
+      agency: "unknown",
+    });
+    expect(JSON.stringify(receipt)).not.toContain(OTHER_EMAIL);
   });
 
   it("establishes ordinary Google login distinct from invitation acceptance", async () => {
@@ -1332,6 +1531,8 @@ describe("runReadbackAction", () => {
     );
     const serialized = JSON.stringify(result.receipt);
     expect(serialized).not.toContain("raw-google-sub-should-never-appear");
+    expect(serialized).not.toContain("sha256:");
+    expect(result.receipt.denialReadback).toBeNull();
     expect(findFleetInviteLeaks(serialized, [INVITEE])).toEqual([]);
   });
 
@@ -1452,13 +1653,8 @@ describe("runReadbackAction", () => {
     expect(JSON.stringify(sanitized)).not.toContain("secretstate");
   });
 
-  it("P1: remains not_established across repeated readback runs when user never opened the Fleet portal", async () => {
-    const dir = makeTempDir();
-    writeFileSync(path.join(dir, "runtime-before.json"), JSON.stringify(makeSnapshot()));
-    let clock = Date.parse("2026-12-26T16:15:00.000Z");
-    const fx = makeReadbackFixtures();
-    fx.fleetLogs = fx.fleetLogs.filter((l) => l.insertId !== "f_home");
-    fx.apiLogs = fx.apiLogs.filter((l) => l.insertId !== "a_session");
+  function liveReadback(fx: ReturnType<typeof makeReadbackFixtures>) {
+    let clock = now();
     const apiLogs = [...fx.apiLogs];
     let logSeq = 10;
     const replace = {
@@ -1519,19 +1715,150 @@ describe("runReadbackAction", () => {
             return Response.json({ data: { items: [fx.role] } }, { headers: { "x-drts-candidate-sha": SHA } });
           }
           if (url.pathname.includes("/security-events")) {
-            return Response.json({ data: { items: fx.events } }, { headers: { "x-drts-candidate-sha": SHA } });
+            const type = url.searchParams.get("eventType");
+            const items = type ? fx.events.filter((e) => e.eventType === type) : fx.events;
+            return Response.json({ data: { items } }, { headers: { "x-drts-candidate-sha": SHA } });
           }
           return Response.json({ data: fx.sessions }, { headers: { "x-drts-candidate-sha": SHA } });
         }) as typeof fetch,
       },
     };
+    return { replace, advance: () => { clock += 60_000; } };
+  }
+
+  it("prints only the two safe timelines and writes the same redacted evidence for pending invites", async () => {
+    const dir = makeTempDir();
+    writeFileSync(path.join(dir, "runtime-before.json"), JSON.stringify(makeSnapshot()));
+    const fx = makeReadbackFixtures();
+    fx.invitation = makeInvitation();
+    fx.role = makeRole();
+    const refusal = {
+      ...makeDenial({ reasonCode: null }),
+      reason_code: "FLEET_STAFF_INVITATION_INVALID",
+      eventId: "sensitive-event-id",
+      tokenIdHash: INVITE_TOKEN_HASH,
+      sourceIpPrefix: "192.0.2.0/24",
+      afterSummary: { sub: "raw-google-sub", email: OTHER_EMAIL, name: "Private Name" },
+    };
+    fx.events = [
+      refusal,
+      issuance("tenant"),
+      makeDenial({
+        eventType: "partner_oidc_session.denied",
+        occurredAt: "2026-12-26T16:10:00.000Z",
+        reasonCode: "SECRET_VALUE_SHAPED_LIKE_A_CODE",
+      }),
+    ];
+    const fleet = "drts-dev-fleet-partner-portal-web";
+    const fleetRows = [
+      {
+        insertId: "sensitive-log-id",
+        timestamp: "2026-12-26T16:04:31.000Z",
+        resource: {
+          type: "cloud_run_revision",
+          labels: { service_name: fleet, revision_name: FLEET_REV },
+        },
+        httpRequest: {
+          requestMethod: "GET",
+          requestUrl: "https://host.example/api/auth/login?token=invite-secret&other=extra-secret",
+          status: 307,
+          remoteIp: "192.0.2.1",
+        },
+      },
+    ];
+    fx.fleetLogs.push(...sanitizeCloudRunRequestLogs(fleetRows, fleet, FLEET_REV));
+    fx.apiLogs = [
+      makeLog({
+        pathname: "/api/auth/partner/invitation-login",
+        timestamp: "2026-12-26T16:04:31.100Z",
+      }),
+      makeLog({ timestamp: "2026-12-26T16:05:00.000Z", status: 403 }),
+      ...fx.apiLogs.filter((log) => log.insertId === "a_login"),
+      makeLog({ status: 403 }),
+      makeLog({ revision: "other", status: 401 }),
+      makeLog({ timestamp: "2026-12-26T16:15:01.000Z", status: 401 }),
+      makeLog({ timestamp: "2026-12-26T15:59:59.000Z", status: 401 }),
+      makeLog({ pathname: "/api/auth/partner/callback-session?code=secret-code", status: 401 }),
+      makeLog({ pathname: "/api/auth/partner/login/secret-path", status: 401 }),
+    ];
+    const env = makeBaseEnv({ FLEET_GOOGLE_INVITE_ACTION: "readback" });
+    const lines: string[] = [];
+    const options = {
+      evidenceDir: dir,
+      replace: liveReadback(fx).replace,
+      print: (line: string) => lines.push(line),
+    };
+    expect(await runFleetGoogleInviteLiveCommand("readback", env, options)).toBe(1);
+    expect(await runFleetGoogleInviteLiveCommand("scan", env, options)).toBe(0);
+    const text = readFileSync(path.join(dir, "receipt.json"), "utf8");
+    const { denialReadback, outcome } = JSON.parse(text);
+    expect(outcome).toBe("not_established");
+    expect(denialReadback.status).toBe("ok");
+    expect(denialReadback.events).toMatchObject([
+      {
+        account: "A",
+        login: "invitation",
+        reasonCode: "FLEET_STAFF_INVITATION_INVALID",
+        priorLogin: { tenant: "yes", agency: "unknown" },
+      },
+      { account: "A", login: "ordinary", reasonCode: "unknown" },
+    ]);
+    expect(denialReadback.requests).toMatchObject([
+      { method: "GET", pathname: "/api/auth/login", status: 307, login: "invitation" },
+      {
+        method: "POST",
+        pathname: "/api/auth/partner/invitation-login",
+        status: 201,
+        login: "invitation",
+      },
+      { method: "POST", pathname: "/api/auth/partner/callback-session", status: 403 },
+      { method: "GET", pathname: "/api/auth/callback", status: 307 },
+      { method: "GET", pathname: "/api/auth/login", status: 307, login: "ordinary" },
+      { method: "GET", pathname: "/api/auth/partner/login", status: 200, login: "ordinary" },
+      { method: "GET", pathname: "/api/auth/callback", status: 307 },
+      { method: "POST", pathname: "/api/auth/partner/callback-session", status: 403 },
+    ]);
+    for (const event of denialReadback.events) {
+      expect(lines).toContain(`fleet_denial=${JSON.stringify(event)}`);
+    }
+    for (const request of denialReadback.requests) {
+      expect(lines).toContain(`fleet_auth_request=${JSON.stringify(request)}`);
+    }
+    const output = [text, ...lines].join("\n");
+    for (const forbidden of [
+      INVITEE,
+      OTHER_EMAIL,
+      "Private Name",
+      "192.0.2.",
+      "invite-secret",
+      "secret-code",
+      "extra-secret",
+      "?",
+      "secret-path",
+      "raw-google-sub",
+      "sha256:",
+      SUB_HASH,
+      "sensitive-log-id",
+      "sensitive-event-id",
+      "SECRET_VALUE_SHAPED_LIKE_A_CODE",
+    ])
+      expect(output).not.toContain(forbidden);
+  });
+
+  it("P1: remains not_established across repeated readback runs when user never opened the Fleet portal", async () => {
+    const dir = makeTempDir();
+    writeFileSync(path.join(dir, "runtime-before.json"), JSON.stringify(makeSnapshot()));
+    const fx = makeReadbackFixtures();
+    fx.fleetLogs = fx.fleetLogs.filter((l) => l.insertId !== "f_home");
+    fx.apiLogs = fx.apiLogs.filter((l) => l.insertId !== "a_session");
+    const { replace, advance } = liveReadback(fx);
     const env = makeBaseEnv({ FLEET_GOOGLE_INVITE_ACTION: "readback" });
     expect(await runFleetGoogleInviteLiveCommand("readback", env, { evidenceDir: dir, replace, print: () => {} })).toBe(1);
     const first = JSON.parse(readFileSync(path.join(dir, "receipt.json"), "utf8"));
     expect(first.established).toBe(false);
     expect(first.unmetReasons).toContain("post_login_session_readback_not_observed");
 
-    clock += 60_000;
+    advance();
     expect(await runFleetGoogleInviteLiveCommand("readback", env, { evidenceDir: dir, replace, print: () => {} })).toBe(1);
     const second = JSON.parse(readFileSync(path.join(dir, "receipt.json"), "utf8"));
     expect(second.established).toBe(false);

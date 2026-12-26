@@ -1465,6 +1465,11 @@ const DENIAL_REASONS = new Set([
   "FLEET_STAFF_INVITATION_INVALID",
 ]);
 
+function subjectHash(event: SecurityEventItem): string | null {
+  const hash = event.subjectIdHash;
+  return hash && SUBJECT_HASH.test(hash) ? hash : null;
+}
+
 // A prior issuance is evidence of a login, not proof of the cause of a refusal.
 // Look back before the invitation as well, but never count a later login.
 function priorLogin(
@@ -1473,15 +1478,19 @@ function priorLogin(
   hash: string | null,
   deniedAt: number,
 ): PriorLogin {
-  if (!page || !hash) return "unknown";
+  // "no" means no prior match in a readable, non-truncated event history.
+  // An empty feed provides no evidence that this realm's history is visible.
+  if (!page?.length || !hash) return "unknown";
   let complete = page.length < EVENT_LIMIT;
   for (const event of page) {
     if (
       !event ||
       event.realm !== realm ||
+      event.eventFamily !== "auth" ||
       event.eventType !== `${realm}_oidc_session.issued` ||
       event.outcome !== "success" ||
-      !SUBJECT_HASH.test(event.subjectIdHash ?? "") ||
+      !subjectHash(event) ||
+      !ISO_UTC_RE.test(event.occurredAt) ||
       !Number.isFinite(Date.parse(event.occurredAt))
     ) {
       complete = false;
@@ -1505,7 +1514,13 @@ function loginRequests(
   const requests: DenialReadback["requests"] = [];
   for (const log of [...fleetLogs, ...apiLogs]) {
     const { method, pathname, status } = log;
-    if (!inWindow(log.timestamp) || !Number.isInteger(status) || status < 100 || status > 599) continue;
+    if (
+      !ISO_UTC_RE.test(log.timestamp) ||
+      !inWindow(log.timestamp) ||
+      !Number.isInteger(status) ||
+      status < 100 ||
+      status > 599
+    ) continue;
     let login: LoginRoute | undefined;
     if (log.service === FLEET_SERVICE_NAME && log.revision === before.fleet.revision) {
       if (method !== "GET") continue;
@@ -1551,9 +1566,11 @@ async function readDenials(
       event !== null &&
       event.realm === "partner" &&
       event.partnerId === ALLOWED_FLEET_ENTRY_SLUG &&
+      event.eventFamily === "auth" &&
       event.outcome === "denied" &&
       (event.eventType === "fleet_staff_invitation.denied" ||
         event.eventType === "partner_oidc_session.denied") &&
+      ISO_UTC_RE.test(event.occurredAt) &&
       inWindow(event.occurredAt),
     )
     .sort((a, b) => Date.parse(a.occurredAt) - Date.parse(b.occurredAt));
@@ -1562,7 +1579,7 @@ async function readDenials(
     event.eventType === "fleet_staff_invitation.denied" &&
     event.reasonCode === "FLEET_STAFF_INVITATION_INVALID";
   const needsHistory = denials.some(
-    (event) => invalidInvitation(event) && SUBJECT_HASH.test(event.subjectIdHash ?? ""),
+    (event) => invalidInvitation(event) && subjectHash(event),
   );
   const history = (realm: "tenant" | "agency") =>
     listSecurityEvents(api, expectedSha, {
@@ -1577,7 +1594,7 @@ async function readDenials(
   // The hash is local to this comparison. Only a run-local ordinal may leave it.
   const accounts = new Map<string, string>();
   const events = denials.map((event): DenialReadback["events"][number] => {
-    const hash = SUBJECT_HASH.test(event.subjectIdHash ?? "") ? event.subjectIdHash : null;
+    const hash = subjectHash(event);
     if (hash && !accounts.has(hash)) {
       const index = accounts.size;
       accounts.set(hash, index < 26 ? String.fromCharCode(65 + index) : `A${index + 1}`);
@@ -1586,7 +1603,7 @@ async function readDenials(
     return {
       occurredAt: new Date(at).toISOString(),
       eventType: event.eventType,
-      reasonCode: DENIAL_REASONS.has(event.reasonCode ?? "") ? event.reasonCode! : "unknown",
+      reasonCode: event.reasonCode && DENIAL_REASONS.has(event.reasonCode) ? event.reasonCode : "unknown",
       login: event.eventType === "fleet_staff_invitation.denied" ? "invitation" : "ordinary",
       account: hash ? accounts.get(hash)! : "unknown",
       ...(invalidInvitation(event)
@@ -1597,7 +1614,9 @@ async function readDenials(
         : {}),
     };
   });
-  const partial = page.length >= EVENT_LIMIT || page.includes(null);
+  const partial = page.length >= EVENT_LIMIT || page.some(
+    (event) => !event || !ISO_UTC_RE.test(event.occurredAt) || !Number.isFinite(Date.parse(event.occurredAt)),
+  );
   return { status: partial ? "partial" : "ok", events, requests };
 }
 
