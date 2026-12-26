@@ -68,7 +68,7 @@ export function echoWindowRange(
  * optimizes the short-window speech, reflection-candidate, and exact-echo paths
  * before a live call arrives.
  */
-export function createWarmupProbes(referenceFrames) {
+export function createWarmupProbes(referenceFrames, seedOffset = 0) {
   const synth = (sampleAt) => {
     const pcm = Buffer.alloc(FRAME_BYTES * 2);
     for (let i = 0; i < FRAME_BYTES; i += 1) {
@@ -77,32 +77,44 @@ export function createWarmupProbes(referenceFrames) {
     }
     return Buffer.from(pcm16LeToUlaw(pcm)).subarray(0, FRAME_BYTES);
   };
-  let seed = 17;
-  const ramped = synth(
-    (i) => 3000 * Math.sin((2 * Math.PI * 140 * i) / 8000) * (i / FRAME_BYTES),
-  );
+  const formant = synth((i) => {
+    const env = Math.sin((Math.PI * i) / FRAME_BYTES);
+    return (
+      env *
+      (4500 * Math.sin((2 * Math.PI * 135 * i) / 8000) +
+        3200 * Math.sin((2 * Math.PI * 270 * i) / 8000) +
+        1800 * Math.sin((2 * Math.PI * 540 * i) / 8000))
+    );
+  });
+  let seed = 17 + seedOffset;
   const noisyVoiced = synth((i) => {
     seed = (seed * 48_271) % 2_147_483_647;
     return (
-      2500 * Math.sin((2 * Math.PI * 210 * i) / 8000) +
-      (seed / 2_147_483_647 - 0.5) * 4000
+      3000 * Math.sin((2 * Math.PI * 190 * i) / 8000) +
+      (seed / 2_147_483_647 - 0.5) * 3500
     );
   });
   const refCopy = Buffer.from(
     referenceFrames[Math.floor(referenceFrames.length / 2)],
   ).subarray(0, FRAME_BYTES);
-  return [ramped, noisyVoiced, refCopy];
+  return [formant, noisyVoiced, refCopy];
 }
 
-/** Warms up V8 once per Node process against a short ECHO_WINDOW_FRAMES ref. */
+/** Warms up V8 once per Node process against multiple short-window references
+ * so TurboFan compiles the speech, reflection, and echo paths before call #0. */
 export function warmUpSpeechGate(gate) {
   if (speechGateWarmedUp) return;
-  const reference = playbackFrames("warmup-reference", ECHO_WINDOW_FRAMES);
-  gate.startPlayback();
-  for (const frame of reference) gate.recordSent(frame);
-  const probes = createWarmupProbes(reference);
-  for (let run = 0; run < 10; run += 1) {
-    for (const probe of probes) gate.assess(probe);
+  for (let cycle = 0; cycle < 4; cycle += 1) {
+    const reference = playbackFrames(
+      `warmup-reference-${cycle}`,
+      ECHO_WINDOW_FRAMES,
+    );
+    gate.startPlayback();
+    for (const frame of reference) gate.recordSent(frame);
+    const probes = createWarmupProbes(reference, cycle * 13);
+    for (let run = 0; run < 6; run += 1) {
+      for (const probe of probes) gate.assess(probe);
+    }
   }
   gate.startPlayback();
   speechGateWarmedUp = true;

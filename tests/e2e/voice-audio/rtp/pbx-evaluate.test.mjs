@@ -406,6 +406,53 @@ test("an echo of the old playback is ignored and does not reset echo checks befo
   assert.equal(report.cutoff.exactUs, 49_000);
 });
 
+test("capture skew up to 1 ms before answeredUs keeps arrival times non-negative", () => {
+  const run = synthesize();
+  // Shift answer across a millisecond boundary while keeping packet 0 within
+  // pbx-capture's 1 ms skew tolerance.
+  run.signalling.answer = START_US + 41_427;
+  run.signalling.ack = run.signalling.answer + 100;
+  const firstCallee = run.rtp.find(({ from }) => from === 16010);
+  firstCallee.atUs = run.signalling.answer - 446;
+  const report = judge(run);
+  assert.equal(report.verdicts.cutoff, "pass");
+  assert.equal(report.tracks.callee.receivedPacketCount, 90);
+});
+
+test("UA counter check allows one in-flight packet within 5 ms before read and rejects older shortfalls", () => {
+  const run = synthesize();
+  const lastCallee = run.rtp.findLast(({ from }) => from === 16010);
+  const inFlight = {
+    ...lastCallee,
+    atUs: run.caller.counters.before_us - 850,
+    sequence: (lastCallee.sequence + 1) & 0xffff,
+    timestamp: (lastCallee.timestamp + 160) >>> 0,
+    payload: SILENCE,
+  };
+  run.rtp.push(inFlight);
+  run.peer.statistics[0].txcount += 1;
+  const report = judge(run);
+  assert.equal(report.counters.uaReceivedEveryCapturedPacket, true);
+
+  // One additional missing packet beyond the 5 ms window is still refused.
+  const missingTwo = structuredClone(run);
+  missingTwo.caller.counters.received.packets -= 1;
+  assert.throws(() => judge(missingTwo), /ua_receive_counter_mismatch/u);
+
+  // A single unread packet stamped older than 5 ms before read is still refused.
+  const stale = synthesize();
+  const staleLast = stale.rtp.findLast(({ from }) => from === 16010);
+  stale.rtp.push({
+    ...staleLast,
+    atUs: stale.caller.counters.before_us - 5_500,
+    sequence: (staleLast.sequence + 1) & 0xffff,
+    timestamp: (staleLast.timestamp + 160) >>> 0,
+    payload: SILENCE,
+  });
+  stale.peer.statistics[0].txcount += 1;
+  assert.throws(() => judge(stale), /ua_receive_counter_mismatch/u);
+});
+
 test("records that contradict each other on the return audio are inconsistent", () => {
   const run = synthesize({ reachesUa: false });
   run.uaReceivedWav = synthesize().uaReceivedWav;

@@ -27,6 +27,9 @@ const PCM_FRAME_BYTES = FRAME_BYTES * 2;
 const SILENCE_KEY = pcmKey(Buffer.alloc(FRAME_BYTES, 0xff));
 // A counter read is exact only if no packet was in flight around it.
 const READ_GUARD_US = 500;
+// Under loopback contention, PJSUA2 may take a few milliseconds to drain a
+// packet already stamped by tcpdump before reading its stream counters.
+const UA_READ_GUARD_US = 5_000;
 // The UA's jitter buffer may still hold or drop a frame at either end.
 const MIN_HEARD_FRAMES = 10;
 
@@ -130,7 +133,7 @@ function compareCounters({ tracks, read }, caller) {
     pbx: read,
     ua: { sent, received },
     uaReceivedEveryCapturedPacket:
-      received.packets >= returned(beforeUs - READ_GUARD_US).length &&
+      received.packets >= returned(beforeUs - UA_READ_GUARD_US).length &&
       received.packets <= returned(afterUs + READ_GUARD_US).length,
   };
 }
@@ -600,7 +603,8 @@ export function evaluateRun({
   );
   const callerSource = judgeCallerSource(peer.ingress, bound.tracks.caller);
 
-  const originMs = Math.floor(call.answeredUs / 1000);
+  const firstPacketUs = call.packets[0]?.atUs ?? call.answeredUs;
+  const originMs = Math.floor(Math.min(call.answeredUs, firstPacketUs) / 1000);
   const annotated = new Map([
     ...bound.tracks.caller.map((packet, index) => [packet, labelled[index]]),
     ...bound.tracks.callee.map((packet, index) => [packet, callee[index]]),
