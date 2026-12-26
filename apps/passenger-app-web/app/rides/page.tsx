@@ -6,6 +6,8 @@ import { usePassengerMessages, usePassengerLocale } from "../../lib/i18n";
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
+import { PassengerApiError } from "@drts/passenger-client";
+import { RideLoginReturn } from "../../components/ride/ride-login-return";
 import { passengerClient } from "../../lib/client";
 import { passengerChrome } from "../../lib/passenger-presentation";
 import type { PassengerRideAuthorityView } from "@drts/contracts";
@@ -54,7 +56,7 @@ export default function RidesListPage() {
   const [active, setActive] = useState<PassengerRideAuthorityView[]>([]);
   const [history, setHistory] = useState<PassengerRideAuthorityView[]>([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<"login" | "unavailable" | null>(null);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
 
@@ -82,8 +84,11 @@ export default function RidesListPage() {
       setHistory(uniqueHistory);
       setNextCursor(historyRes.nextCursor || null);
     } catch (err) {
-      console.error(err);
-      setError("無法載入行程紀錄，請稍後再試。");
+      setError(
+        err instanceof PassengerApiError && err.status === 401
+          ? "login"
+          : "unavailable",
+      );
     } finally {
       setLoading(false);
     }
@@ -122,7 +127,9 @@ export default function RidesListPage() {
       });
       setNextCursor(res.nextCursor || null);
     } catch (err) {
-      console.error("載入更多失敗", err);
+      if (err instanceof PassengerApiError && err.status === 401)
+        setError("login");
+      else console.error("載入更多失敗", err);
     } finally {
       setLoadingMore(false);
     }
@@ -146,10 +153,21 @@ export default function RidesListPage() {
       <div style={{ color: passengerChrome.text }}>
         <P5Header status={<P5Title>{t.RideHistory}</P5Title>} order="" />
         <div style={{ padding: 20 }}>
-          <p>{localizePassengerText(error, locale)}</p>
-          <button onClick={loadInitial} style={{ padding: "8px 16px" }}>
-            {t.Retry}
-          </button>
+          {error === "login" ? (
+            <RideLoginReturn target="rides" />
+          ) : (
+            <>
+              <p>
+                {localizePassengerText(
+                  "無法載入行程紀錄，請稍後再試。",
+                  locale,
+                )}
+              </p>
+              <button onClick={loadInitial} style={{ padding: "8px 16px" }}>
+                {t.Retry}
+              </button>
+            </>
+          )}
         </div>
       </div>
     );
