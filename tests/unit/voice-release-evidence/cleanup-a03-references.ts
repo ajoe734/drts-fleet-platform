@@ -327,13 +327,72 @@ function routeKind(file: string, node: ts.Node | undefined, after: string) {
   return undefined;
 }
 
+// Inspect only the prefix of this occurrence. A key and a comment can both
+// match on one line. A quoted hash is part of the value.
+function inHashComment(before: string) {
+  let quote = "";
+  for (let i = 0; i < before.length; i++) {
+    const char = before[i]!;
+    if (quote) {
+      if (quote === '"' && char === "\\") i++;
+      else if (char === quote) quote = "";
+    } else if (char === "#" && (!i || /\s/.test(before[i - 1]!))) {
+      return true;
+    } else if (char === '"' || char === "'") {
+      quote = char;
+    }
+  }
+  return false;
+}
+
+function documentKind(
+  file: string,
+  rule: string,
+  line: string,
+  before: string,
+  after: string,
+  heading: string,
+) {
+  const dated = /-20\d{6}(?:-r\d+)?\.md$/i.test(file);
+  const history =
+    /歷史|移除|已刪除|retired|removed|histor(?:y|ical)|grep|禁止/i;
+  if (history.test(line) || history.test(heading)) return "historical_document";
+  if (inHashComment(before)) return "comment";
+  if (rule === "route") {
+    const retained = routeKind(file, undefined, after);
+    if (retained) return retained;
+    if (/(?:^|\s|`)(?:\/api)?\/callcenter$/.test(before))
+      return "callcenter_queue";
+  }
+  // Dated audit and design snapshots also list the former HTTP contract.
+  // Keep the distinction between a record and current usage instructions.
+  const snapshot =
+    dated &&
+    /\/(?:audit-|[^/]+-sd-)/i.test(file) &&
+    !/使用方式|操作|部署|usage|deploy/i.test(heading);
+  if (
+    (rule === "route" &&
+      !snapshot &&
+      /\b(?:POST|PUT|PATCH|GET|DELETE)\s+[^\s`]*$/i.test(before)) ||
+    (rule === "engine" && /^[\w.-]*["'`]*[ \t]*[:=]/.test(after)) ||
+    (rule === "compat" && /^[ \t]*\(/.test(after)) ||
+    /export\s+|curl\b|fetch\(|require\(|\bimport\s*[\w{*'"]|@Post\(/i.test(line)
+  )
+    return "document_dependency";
+  return dated || /舊/.test(line)
+    ? "historical_document"
+    : "document_reference";
+}
+
 function classify(
   file: string,
   source: ts.SourceFile | undefined,
   rule: string,
   offset: number,
   line: string,
+  before: string,
   after: string,
+  heading: string,
 ) {
   const node = source && tokenAt(source, offset);
   if (node) {
@@ -386,24 +445,11 @@ function classify(
       !/sessions|\/handoffs/.test(line)
     )
       return "task_metadata";
-    if (/\.mdx?$/i.test(file)) {
-      if (
-        /(?:^\s*(?:POST|PUT|GET)\s+|export\s+|curl\b|fetch\(|require\(|\bimport\s*[\w{*'"]|@Post\(|(?:voice_engine_v[12]|legacy_voice_\w+|classifier_fallback|intent_routing_enabled)\s*=)/i.test(
-          line,
-        ) &&
-        !/歷史|移除|已刪除|retired|historical|grep|禁止/.test(line)
-      )
-        return "document_dependency";
-      if (
-        /歷史|移除|已刪除|retired|historical|grep|禁止|舊/.test(line) ||
-        /-20\d{6}(?:-r\d+)?\.md$/i.test(file)
-      )
-        return "historical_document";
-      return "document_reference";
-    }
+    if (/\.mdx?$/i.test(file))
+      return documentKind(file, rule, line, before, after, heading);
     if (
-      /^\s*#/.test(line) &&
-      /(?:\.ya?ml|\.sh|\.py|\.toml|\.env[^/]*)$/i.test(file)
+      /(?:\.ya?ml|\.sh|\.py|\.toml|\.env[^/]*)$/i.test(file) &&
+      inHashComment(before)
     )
       return "comment";
     if (
@@ -605,6 +651,7 @@ export function auditReferences(
   }
   for (const [file, text] of files) {
     let source: ts.SourceFile | undefined;
+    let heading = "";
     let line = 1;
     let start = 0;
     for (const match of text.matchAll(all)) {
@@ -615,6 +662,10 @@ export function auditReferences(
       while (true) {
         const newline = text.indexOf("\n", start);
         if (newline < 0 || newline >= offset) break;
+        if (text[start] === "#" && /\.mdx?$/i.test(file)) {
+          const title = text.slice(start, newline);
+          if (/^#{1,6}\s/.test(title)) heading = title;
+        }
         start = newline + 1;
         line++;
       }
@@ -626,7 +677,9 @@ export function auditReferences(
         rule,
         offset,
         current,
+        text.slice(start, offset),
         text.slice(offset + match[0].length, offset + match[0].length + 180),
+        heading,
       );
       references.push({ file, line, column: offset - start + 1, rule, kind });
     }
