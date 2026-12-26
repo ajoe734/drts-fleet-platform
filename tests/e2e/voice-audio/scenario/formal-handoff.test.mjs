@@ -1134,7 +1134,9 @@ describe(
       assert.deepEqual(report.hangup.reasons, []);
       assert.equal(report.passed, true);
       assert.equal(report.audio.agentToCallerPackets, 75);
-      assert.ok(report.audio.callerToAgentPackets > 100);
+      // Most of the clip arrived. Its pauses count for nothing.
+      const heardPackets = report.audio.callerToAgentPackets;
+      assert.ok(heardPackets > 0.7 * (clip.ms / 20), String(heardPackets));
       // The late AI audio was handed to the Worker, and the Worker dropped it.
       assert.equal(seat.talk.late_ai.transmitted, 0);
       assert.equal(seat.talk.late_ai.discarded, 1);
