@@ -58,6 +58,44 @@ const ALLOWED_DECISION_STATUSES = new Set([
   "unclear",
 ]);
 
+// voiceOperationReceiptViewSchema.state (packages/contracts).
+const ALLOWED_OPERATION_STATUSES = new Set([
+  "accepted",
+  "pending",
+  "succeeded",
+  "rejected",
+  "failed",
+  "unknown",
+]);
+// Where a tool's answer says which state the operation it names is in. A tool
+// that is not listed has no such field, whatever its answer contains.
+const OPERATION_STATUS_FIELDS = new Map([
+  ["get_operation_status", "status"],
+  ["respond_to_confirmation", "receipt_status"],
+]);
+
+/**
+ * State of the operation a tool answer names; undefined unless the tool has a
+ * known field for it, the value is a listed state, and the answer names the
+ * operation that was asked about. The observation keeps the asked-for
+ * reference, so another operation's state must not travel under it.
+ */
+function readOperationStatus(reqMeta, data, answeredOperationHash) {
+  const field = OPERATION_STATUS_FIELDS.get(reqMeta.tool_name);
+  if (field === undefined || answeredOperationHash === undefined) {
+    return undefined;
+  }
+  const askedOperationHash = reqMeta.operation_ref_sha256;
+  if (
+    askedOperationHash !== undefined &&
+    askedOperationHash !== answeredOperationHash
+  ) {
+    return undefined;
+  }
+  const status = data[field];
+  return ALLOWED_OPERATION_STATUSES.has(status) ? status : undefined;
+}
+
 function hashIfNonEmpty(value) {
   return typeof value === "string" && value.length > 0
     ? hashOpaqueId(value)
@@ -299,6 +337,7 @@ export function projectToolExecutionObservation({
   let responseTaskRefHash;
   let responseOperationRefHash;
   let decisionStatus;
+  let operationStatus;
   try {
     const resJson = JSON.parse(responseBodyText);
     const payload =
@@ -349,6 +388,11 @@ export function projectToolExecutionObservation({
       ) {
         decisionStatus = nestedData.decision_status;
       }
+      operationStatus = readOperationStatus(
+        reqMeta,
+        nestedData,
+        responseOperationRefHash,
+      );
     }
     const receiptId =
       payload?.receipt?.receiptId ??
@@ -402,6 +446,7 @@ export function projectToolExecutionObservation({
       ? { operation_ref_sha256: mergedOperationRefHash }
       : {}),
     ...(decisionStatus ? { decision_status: decisionStatus } : {}),
+    ...(operationStatus ? { operation_status: operationStatus } : {}),
     ...(operation ? { operation } : {}),
     status_code: statusCode,
     elapsed_ms: Math.max(0, Math.round(elapsedMs)),

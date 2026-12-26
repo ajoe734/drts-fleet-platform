@@ -6,7 +6,10 @@
 // { status: "pass", reason: "verified_late_terminal_receipt_after_barge_in_with_output_fence" }.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { projectToolExecutionObservation } from "../../../tools/voice-d2-live-provider/api-observer-proxy.mjs";
+import {
+  createApiObserverCore,
+  projectToolExecutionObservation,
+} from "../../../tools/voice-d2-live-provider/api-observer-proxy.mjs";
 import { hashOpaqueId } from "../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import { createLiveObservationBridge } from "../../../tools/voice-d2-live-provider/live-observation-bridge.mjs";
 import { validateEvidenceEvent } from "../../../tools/voice-d2-live-provider/offline-contract.mjs";
@@ -32,6 +35,7 @@ const operation = hashOpaqueId("operation");
 const otherOperation = hashOpaqueId("other-operation");
 const pendingCall = hashOpaqueId("pending-call");
 const statusCall = hashOpaqueId("status-call");
+const CANDIDATE_SHA = "a".repeat(40);
 
 function evaluate(events, apiObservations, options = {}) {
   return evaluateAllCases({
@@ -344,38 +348,182 @@ test("the timeline contract takes the named ids only as digests, on the events t
   }
 });
 
+const toolRequest = (toolName, args, callId) =>
+  JSON.stringify({
+    toolCall: { name: toolName, args },
+    trustedContext: {
+      providerCallId: `1:${callId}`,
+      providerResponseId: `resp_1:${callId}`,
+      providerConnectionGeneration: 1,
+    },
+  });
+
+/** What the API observer keeps of one tool answer. */
+function observeAnswer(toolName, args, data, outcome = "ok") {
+  return projectToolExecutionObservation({
+    requestBodyText: toolRequest(toolName, args, "call"),
+    responseBodyText: JSON.stringify({
+      data: { tool: toolName, outcome, data },
+    }),
+    statusCode: 201,
+    elapsedMs: 5,
+    sessionId: "session",
+    caseId: CASE_ID,
+  });
+}
+
+test("the API observer reads an operation's state only from a tool that reports one", () => {
+  // Every field a state could be in, and the one a missing mapping would read.
+  const everywhere = {
+    operation_ref: "operation",
+    status: "succeeded",
+    receipt_status: "succeeded",
+    followup_status: "succeeded",
+    undefined: "succeeded",
+  };
+  for (const toolName of [
+    "get_booking",
+    "get_customer_case",
+    "get_handoff_status",
+    "present_confirmation",
+    "prepare_booking",
+    "request_handoff",
+    "a_tool_nobody_listed",
+  ]) {
+    const observed = observeAnswer(toolName, {}, everywhere);
+    assert.equal("operation_status" in observed, false, toolName);
+  }
+
+  // Each reporting tool is read from its own field, never from the other's.
+  for (const [toolName, own, other] of [
+    ["get_operation_status", "status", "receipt_status"],
+    ["respond_to_confirmation", "receipt_status", "status"],
+  ]) {
+    for (const state of [
+      "accepted",
+      "pending",
+      "succeeded",
+      "rejected",
+      "failed",
+      "unknown",
+    ]) {
+      const observed = observeAnswer(
+        toolName,
+        {},
+        { operation_ref: "operation", [own]: state, [other]: "cancelled" },
+      );
+      assert.equal(observed.operation_status, state, toolName);
+    }
+    const wrongField = observeAnswer(
+      toolName,
+      {},
+      { operation_ref: "operation", [other]: "succeeded" },
+    );
+    assert.equal("operation_status" in wrongField, false, toolName);
+  }
+});
+
+test("the API observer keeps no state it does not know, and nothing else of the answer", () => {
+  const privateText = "0912345678 台北市信義區";
+  for (const status of [
+    // Intent states: the operation has no receipt yet.
+    "drafting",
+    "committed",
+    "SUCCEEDED",
+    " succeeded",
+    privateText,
+    ["succeeded"],
+    { state: "succeeded" },
+    true,
+    1,
+    null,
+    undefined,
+  ]) {
+    const observed = observeAnswer(
+      "get_operation_status",
+      { operation_ref: "operation" },
+      {
+        operation_ref: "operation",
+        status,
+        resource_ref: privateText,
+        note: privateText,
+      },
+    );
+    assert.equal("operation_status" in observed, false, String(status));
+    assert.equal(JSON.stringify(observed).includes(privateText), false);
+  }
+});
+
+test("the API observer never files another operation's state under the one asked about", () => {
+  const asked = { operation_ref: "operation" };
+  const same = observeAnswer("get_operation_status", asked, {
+    operation_ref: "operation",
+    status: "succeeded",
+  });
+  assert.equal(same.operation_ref_sha256, operation);
+  assert.equal(same.operation_status, "succeeded");
+  for (const data of [
+    { operation_ref: "other-operation", status: "succeeded" },
+    { operation_ref: "", status: "succeeded" },
+    { status: "succeeded" },
+  ]) {
+    const observed = observeAnswer("get_operation_status", asked, data);
+    assert.equal("operation_status" in observed, false, JSON.stringify(data));
+  }
+});
+
 /**
- * The events as the production sources make them: apps/api answers go through
- * the API observer's projection, call events through the bridge's ARI and
- * barge-in entries.
+ * The run as production makes it: every API call goes through the API observer
+ * proxy's own request handler into the bridge, call events through the bridge's
+ * ARI and barge-in entries, and the bridge's state into the verdict. Only
+ * apps/api's answers are made up.
  */
-function runThroughBridge(play) {
+async function runThroughBridge(play) {
   let clock = 1_000;
   let calls = 0;
+  let upstream;
   const bridge = createLiveObservationBridge({
     startedAtMs: clock,
     now: () => (clock += 10),
   });
-  const answer = (toolName, args, outcome, data, sessionId = "session") =>
-    bridge.onApiObservation(
-      projectToolExecutionObservation({
-        requestBodyText: JSON.stringify({
-          toolCall: { name: toolName, args },
-          trustedContext: {
-            providerCallId: `1:call-${++calls}`,
-            providerResponseId: `resp_1:call-${calls}`,
-            providerConnectionGeneration: 1,
-          },
-        }),
-        responseBodyText: JSON.stringify({
-          data: { tool: toolName, outcome, data },
-        }),
-        statusCode: 201,
-        elapsedMs: 5,
-        sessionId,
-        caseId: CASE_ID,
+  const proxy = createApiObserverCore({
+    upstreamBaseUrl: "http://127.0.0.1:1/api",
+    expectedCandidateSha: CANDIDATE_SHA,
+    onRequest: (request) => bridge.onApiRequest(request),
+    onObservation: (observation) => bridge.onApiObservation(observation),
+    fetchImpl: async () =>
+      new Response(JSON.stringify(upstream.body), {
+        status: upstream.statusCode,
+        headers: {
+          "content-type": "application/json",
+          "x-drts-candidate-sha": upstream.candidateSha,
+        },
       }),
-    );
+  });
+  const answer = async (
+    toolName,
+    args,
+    outcome,
+    data,
+    {
+      sessionId = "session",
+      statusCode = 201,
+      candidateSha = CANDIDATE_SHA,
+      callId = `call-${++calls}`,
+    } = {},
+  ) => {
+    upstream = {
+      body: { data: { tool: toolName, outcome, data } },
+      statusCode,
+      candidateSha,
+    };
+    await proxy.handleRequest({
+      method: "POST",
+      url: `/callcenter/voice/sessions/${sessionId}/tool-executions`,
+      body: Buffer.from(toolRequest(toolName, args, callId)),
+    });
+  };
+  proxy.setActiveCase(CASE_ID);
   bridge.beginCase(CASE_ID);
   bridge.onAriObservation({
     kind: "ari_external_media_created",
@@ -383,13 +531,14 @@ function runThroughBridge(play) {
     session_id: "session",
   });
   bridge.onMediaConnected({ caseId: CASE_ID, connectionId: "connection" });
-  play({
-    pending: () =>
+  const steps = {
+    pending: (upstreamOptions) =>
       answer(
         "respond_to_confirmation",
         { proposal_ref: "proposal", decision: "confirm" },
         "pending",
         { operation_ref: "operation", receipt_status: "unknown" },
+        upstreamOptions,
       ),
     interrupt: (connectionId = "connection") =>
       bridge.onCallerBargeInSent({ caseId: CASE_ID, connectionId }),
@@ -398,14 +547,24 @@ function runThroughBridge(play) {
         kind: "external_media_flush",
         connection_id: connectionId,
       }),
-    status: (status, { ref = "operation", sessionId } = {}) =>
+    status: (
+      status,
+      { ref = "operation", answeredRef = ref, ...upstreamOptions } = {},
+    ) =>
       answer(
         "get_operation_status",
         { operation_ref: ref },
         "ok",
-        { operation_ref: ref, status, resource_ref: null },
-        sessionId,
+        { operation_ref: answeredRef, status, resource_ref: null },
+        upstreamOptions,
       ),
+    otherTool: () =>
+      answer("get_booking", { operation_ref: "operation" }, "ok", {
+        operation_ref: "operation",
+        status: "succeeded",
+        receipt_status: "succeeded",
+        undefined: "succeeded",
+      }),
     replayedConfirmation: (receipt_status) =>
       answer(
         "respond_to_confirmation",
@@ -413,7 +572,17 @@ function runThroughBridge(play) {
         "ok",
         { operation_ref: "operation", receipt_status, idempotent_replay: true },
       ),
-  });
+  };
+  // `play` lists the steps; each one runs only after the one before it.
+  const on = Object.fromEntries(
+    Object.entries(steps).map(([name, run]) => [
+      name,
+      (...args) =>
+        () =>
+          run(...args),
+    ]),
+  );
+  for (const step of play(on)) await step();
   const { evaluationEvents, apiObservations } = bridge.getState();
   return {
     status: evaluate(evaluationEvents, apiObservations).status,
@@ -423,7 +592,7 @@ function runThroughBridge(play) {
   };
 }
 
-test("the bridge's own events pass for a late final receipt of the pending operation", () => {
+test("the bridge's own events pass for a late final receipt of the pending operation", async () => {
   for (const play of [
     (on) => [on.pending(), on.interrupt(), on.flush(), on.status("succeeded")],
     (on) => [on.pending(), on.interrupt(), on.flush(), on.status("failed")],
@@ -451,11 +620,14 @@ test("the bridge's own events pass for a late final receipt of the pending opera
       on.replayedConfirmation("succeeded"),
     ],
   ]) {
-    assert.deepEqual(runThroughBridge(play), { status: "pass", links: LINKS });
+    assert.deepEqual(await runThroughBridge(play), {
+      status: "pass",
+      links: LINKS,
+    });
   }
 });
 
-test("the bridge's own events fail for a receipt that is early, open or not the operation's", () => {
+test("the bridge's own events fail for a receipt that is early, open or not the operation's", async () => {
   const three = LINKS.slice(0, 3);
   for (const [name, play, links] of [
     [
@@ -493,6 +665,78 @@ test("the bridge's own events fail for a receipt that is early, open or not the 
     [
       "still unknown",
       (on) => [on.pending(), on.interrupt(), on.flush(), on.status("unknown")],
+      three,
+    ],
+    [
+      "delivered twice by one call",
+      (on) => [
+        on.pending(),
+        on.interrupt(),
+        on.flush(),
+        on.status("succeeded", { callId: "status" }),
+        on.status("succeeded", { callId: "status" }),
+      ],
+      LINKS,
+    ],
+    [
+      "of a pending answer that was delivered twice",
+      (on) => [
+        on.pending({ callId: "confirm" }),
+        on.interrupt(),
+        on.flush(),
+        on.pending({ callId: "confirm" }),
+        on.status("succeeded"),
+      ],
+      LINKS,
+    ],
+    [
+      "still pending",
+      (on) => [on.pending(), on.interrupt(), on.flush(), on.status("pending")],
+      three,
+    ],
+    [
+      "an intent state without a receipt",
+      (on) => [
+        on.pending(),
+        on.interrupt(),
+        on.flush(),
+        on.status("committed"),
+      ],
+      three,
+    ],
+    [
+      "another operation's, answering for the pending one",
+      (on) => [
+        on.pending(),
+        on.interrupt(),
+        on.flush(),
+        on.status("succeeded", { answeredRef: "other-operation" }),
+      ],
+      three,
+    ],
+    [
+      "another tool's answer naming the operation",
+      (on) => [on.pending(), on.interrupt(), on.flush(), on.otherTool()],
+      three,
+    ],
+    [
+      "refused by the API",
+      (on) => [
+        on.pending(),
+        on.interrupt(),
+        on.flush(),
+        on.status("succeeded", { statusCode: 500 }),
+      ],
+      three,
+    ],
+    [
+      "from an API of another version",
+      (on) => [
+        on.pending(),
+        on.interrupt(),
+        on.flush(),
+        on.status("succeeded", { candidateSha: "b".repeat(40) }),
+      ],
       three,
     ],
     [
@@ -546,6 +790,10 @@ test("the bridge's own events fail for a receipt that is early, open or not the 
       LINKS,
     ],
   ]) {
-    assert.deepEqual(runThroughBridge(play), { status: "fail", links }, name);
+    assert.deepEqual(
+      await runThroughBridge(play),
+      { status: "fail", links },
+      name,
+    );
   }
 });
