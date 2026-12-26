@@ -742,6 +742,19 @@ describe.skipIf(!connectionString)(
         caseId: "VA-R02",
         status: "passed",
         details: {
+          candidate_version: process.env.GITHUB_SHA ?? "local",
+          hosted:
+            process.env.GITHUB_ACTIONS === "true"
+              ? {
+                  run: process.env.GITHUB_RUN_ID,
+                  attempt: process.env.GITHUB_RUN_ATTEMPT,
+                  job: process.env.GITHUB_JOB,
+                  artifact: `voice-customer-service-dbqa-${process.env.GITHUB_SHA}`,
+                }
+              : null,
+          schemaSha256: digest(
+            migration("V0147__voice_continuous_llm_multi_task.sql"),
+          ),
           bookingCommandId: digest(firstAccept.commandId),
           orderId: digest(firstRun.orderId!),
           statePortEffects: categories.map((item) => item.effect),

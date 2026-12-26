@@ -84,10 +84,12 @@ export async function readback(input: Readback) {
   const operations = await rows(
     `SELECT i.intent_id,i.operation_ref,i.effect,i.status,i.bound_order_id,i.target_resource_ref,
             p.proposal_ref,p.status AS proposal_status,p.payload,p.payload_hash,
-            c.confirmation_id,c.snapshot_hash,c.state,c.decision,s.active_confirmation_id
+            c.confirmation_id,c.snapshot_hash,c.state,c.decision,c.source_utterance_refs,
+            c.confirmation_purpose,s.active_confirmation_id,s.confirmation_state
        FROM voice.intent i JOIN voice.session s USING(voice_session_id)
-       LEFT JOIN voice.proposal p ON p.intent_id=i.intent_id
+       LEFT JOIN voice.proposal p USING(voice_session_id,intent_id,operation_ref,effect)
        LEFT JOIN voice.confirmation c ON c.proposal_id=p.proposal_id
+           AND c.voice_session_id=i.voice_session_id AND c.intent_id=i.intent_id
       WHERE i.voice_session_id=$1`,
     sid,
   );
@@ -100,11 +102,14 @@ export async function readback(input: Readback) {
       payload_hash: p.payloadHash,
       snapshot_hash: p.payloadHash,
       confirmation_id: confirmationId,
+      confirmation_purpose: effect,
       ...(resource
         ? {
             status: "committed",
             proposal_status: "consumed",
             state: "consumed",
+            confirmation_state: "consumed",
+            source_utterance_refs: [expect.any(String)],
             decision: "confirm",
             active_confirmation_id: null,
             target_resource_ref: resource,
@@ -112,6 +117,7 @@ export async function readback(input: Readback) {
         : {
             proposal_status: "awaiting_confirmation",
             state: "awaiting_answer",
+            confirmation_state: "awaiting_answer",
             active_confirmation_id: confirmationId,
           }),
     },
@@ -176,6 +182,7 @@ export async function readback(input: Readback) {
   };
   const proof: unknown[] = [operations, events, links, commands];
   let domainKey: string | undefined;
+  let commandPayloadHash: string | undefined;
   switch (effect) {
     case "create_booking": {
       const orders = await rows(
@@ -214,6 +221,7 @@ export async function readback(input: Readback) {
         });
         expect(operations[0]!.bound_order_id).toBe(resource);
         expect(audits[0]!.command_id).toBe(commands[0]!.command_id);
+        commandPayloadHash = commands[0]!.payload_hash;
         domainKey = [
           commands[0]!.brand_id,
           callId,
@@ -356,6 +364,7 @@ export async function readback(input: Readback) {
         resource ? [{ task_id: resource, consent_ref: confirmationId }] : [],
       );
       domainKey = tasks[0]?.create_action_key;
+      commandPayloadHash = tasks[0]?.create_payload_hash;
       counts.effects = tasks.length;
       counts.callbackCommands = tasks.filter((t) => t.create_command_id).length;
       counts.contactBindings = bound.length;
@@ -364,5 +373,10 @@ export async function readback(input: Readback) {
     }
   }
   expect(counts.effects).toBe(n);
-  return { counts, domainKey, fingerprint: digest(JSON.stringify(proof)) };
+  return {
+    counts,
+    domainKey,
+    commandPayloadHash,
+    fingerprint: digest(JSON.stringify(proof)),
+  };
 }

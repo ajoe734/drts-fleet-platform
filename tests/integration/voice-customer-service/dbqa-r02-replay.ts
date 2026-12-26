@@ -25,7 +25,7 @@ import {
   type Readback,
 } from "./dbqa-r02-readback";
 
-type Call = ReturnType<typeof journeyCall>;
+type Call = Omit<ReturnType<typeof journeyCall>, "sid"> & { sid: string };
 
 async function context(
   call: Call,
@@ -158,21 +158,32 @@ async function replay(
     actionKey: effect === "create_booking" ? after.domainKey : p.operationRef,
   });
 
-  async function retry(trusted: TrustedExecutionContext) {
+  const transport = (ctx: TrustedExecutionContext) => ({
+    generation: ctx.providerConnectionGeneration,
+    providerCallId: digest(ctx.providerCallId),
+    executionRef: digest(ctx.executionRef),
+  });
+  const retry = async (trusted: TrustedExecutionContext) => {
     expect(await send(call, confirm, trusted)).toMatchObject({
       outcome: "ok",
       data: { ...identity, idempotent_replay: true },
     });
+    const recovered = await repository.findOperationReceiptByExecutionRef(
+      sid,
+      p.operationRef,
+    );
+    expect(recovered).toEqual(receipt);
     expect(
-      await repository.findOperationReceiptByExecutionRef(sid, p.operationRef),
-    ).toEqual(receipt);
-    expect(
-      await repository.findOperationReceiptByActionKey(receipt!.actionKey),
+      await repository.findOperationReceiptByActionKey(receipt.actionKey),
     ).toEqual(receipt);
     const observed = await inspect(resource);
     expect(observed).toEqual(after);
-    return observed.counts;
-  }
+    return {
+      observed,
+      transport: transport(trusted),
+      receipt: digest(JSON.stringify(recovered)),
+    };
+  };
   const duplicate = await retry(original);
   // Keep the original answer consumed. The new provider has no fresh speech
   // evidence and must recover the original committed operation by proposal.
@@ -188,6 +199,19 @@ async function replay(
   );
   expect(update.rows).toEqual([{ provider_call_id: resumed.providerCallId }]);
   const reconnect = await retry(resumed);
+  // A different decision cannot revoke or repurpose a consumed confirmation.
+  const correction = await send(
+    call,
+    {
+      name: "respond_to_confirmation",
+      args: { proposal_ref: proposalRef, decision: "correct" },
+    },
+    await context(call, 2),
+  );
+  expect(correction).toMatchObject({
+    outcome: "rejected",
+    error_code: "CONFIRMATION_NOT_ARMED",
+  });
   const status = await send(
     call,
     { name: "get_operation_status", args: { operation_ref: p.operationRef } },
@@ -203,13 +227,8 @@ async function replay(
       resource_ref: resource,
     },
   });
-  expect(await inspect(resource)).toEqual(after);
-
-  const transport = (ctx: TrustedExecutionContext) => ({
-    generation: ctx.providerConnectionGeneration,
-    providerCallId: digest(ctx.providerCallId),
-    executionRef: digest(ctx.executionRef),
-  });
+  const reconciled = await inspect(resource);
+  expect(reconciled).toEqual(after);
   return {
     resource,
     inspect: () => inspect(resource),
@@ -221,25 +240,39 @@ async function replay(
         call: digest(call.callId),
         prepare: transport(event),
         confirmed: transport(original),
-        duplicate: transport(original),
-        reconnect: transport(resumed),
+        duplicate: duplicate.transport,
+        reconnect: reconnect.transport,
+        intentId: digest(p.intentId),
+        taskRef: digest(p.taskRef),
         proposalRef: digest(proposalRef),
         confirmationId: digest(confirmationId),
         operationRef: digest(p.operationRef),
         actionKey: digest(receipt.actionKey),
         payloadHash: p.payloadHash,
         domainKey: digest(after.domainKey),
+        commandPayloadHash: after.commandPayloadHash,
         resource: digest(resource),
-        receipt: digest(JSON.stringify(receipt)),
+      },
+      receiptSha256: {
+        after: digest(JSON.stringify(receipt)),
+        duplicate: duplicate.receipt,
+        reconnect: reconnect.receipt,
       },
       conflict: conflict.error_code,
+      consumedCorrection: correction.error_code,
       single_business_effect_counts: {
         before: before.counts,
         after: after.counts,
-        duplicate,
-        reconnect,
+        duplicate: duplicate.observed.counts,
+        reconnect: reconnect.observed.counts,
       },
-      readbackSha256: after.fingerprint,
+      readbackSha256: {
+        before: before.fingerprint,
+        after: after.fingerprint,
+        duplicate: duplicate.observed.fingerprint,
+        reconnect: reconnect.observed.fingerprint,
+        reconciled: reconciled.fingerprint,
+      },
     },
   };
 }
