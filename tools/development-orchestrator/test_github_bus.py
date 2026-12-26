@@ -86,7 +86,7 @@ class BoundCandidatePRReadinessTests(unittest.TestCase):
         }
         self.observation = {
             "url": self.task["pr_url"], "state": "OPEN", "isDraft": draft,
-            "headRefName": branch, "headRefOid": sha, "statusCheckRollup": [],
+            "baseRefName": "dev", "headRefName": branch, "headRefOid": sha, "statusCheckRollup": [],
         }
         self.state = {"tasks": {}}
         entry = github_bus.task_bus_entry(self.state, task_id)
@@ -237,6 +237,7 @@ class BoundCandidatePRReadinessTests(unittest.TestCase):
                     self.observation = {
                         "url": self.task["pr_url"],
                         "state": "OPEN", "isDraft": True,
+                        "baseRefName": "dev",
                         "headRefOid": self.task["candidate_sha"],
                         "headRefName": self.task["candidate_branch"],
                     }
@@ -623,7 +624,7 @@ class GitHubBusCommandTests(unittest.TestCase):
             mock.patch.object(
                 github_bus, "candidate_pr_observation",
                 return_value={
-                    "isDraft": True, "state": "OPEN",
+                    "isDraft": True, "state": "OPEN", "baseRefName": "dev",
                     "headRefOid": "abc123", "headRefName": "feature/lin-001",
                 },
             ),
@@ -653,7 +654,7 @@ class GitHubBusCommandTests(unittest.TestCase):
             mock.patch.object(
                 github_bus, "candidate_pr_observation",
                 return_value={
-                    "isDraft": True, "state": "OPEN",
+                    "isDraft": True, "state": "OPEN", "baseRefName": "dev",
                     "headRefOid": "abc123", "headRefName": "feature/lin-001",
                 },
             ),
@@ -714,7 +715,7 @@ class GitHubBusCommandTests(unittest.TestCase):
             mock.patch.object(
                 github_bus, "candidate_pr_observation",
                 return_value={
-                    "isDraft": False, "state": "OPEN",
+                    "isDraft": False, "state": "OPEN", "baseRefName": "dev",
                     "headRefOid": "abc123", "headRefName": "feature/lin-001",
                 },
             ),
@@ -3672,7 +3673,7 @@ class GitHubBusCommandTests(unittest.TestCase):
             mock.patch.object(
                 github_bus, "candidate_pr_observation",
                 return_value={
-                    "isDraft": False, "state": "OPEN",
+                    "isDraft": False, "state": "OPEN", "baseRefName": "dev",
                     "headRefOid": "new-sha", "headRefName": "codex/lin-001-clean",
                 },
             ),
@@ -3728,8 +3729,8 @@ class GitHubBusCommandTests(unittest.TestCase):
             "headRefOid": "new-sha",
         }
         for bad_observation in (
-            {"headRefOid": "new-sha", "headRefName": "claude/other", "isDraft": True},
-            {"headRefOid": "9" * 40, "headRefName": "claude/t1", "isDraft": True},
+            {"headRefOid": "new-sha", "headRefName": "claude/other", "baseRefName": "dev", "isDraft": True},
+            {"headRefOid": "9" * 40, "headRefName": "claude/t1", "baseRefName": "dev", "isDraft": True},
         ):
             with self.subTest(bad_observation=bad_observation):
                 bus_state = {
@@ -3752,10 +3753,10 @@ class GitHubBusCommandTests(unittest.TestCase):
                     mock.patch.object(
                         github_bus, "candidate_pr_observation",
                         side_effect=[bad_observation, {
-                            "isDraft": False, "state": "OPEN",
+                            "isDraft": False, "state": "OPEN", "baseRefName": "dev",
                             "headRefOid": "new-sha", "headRefName": "claude/t1",
                         }, {
-                            "isDraft": False, "state": "OPEN",
+                            "isDraft": False, "state": "OPEN", "baseRefName": "dev",
                             "headRefOid": "new-sha", "headRefName": "claude/t1",
                         }],
                     ) as observation,
@@ -3820,7 +3821,7 @@ class GitHubBusCommandTests(unittest.TestCase):
             mock.patch.object(
                 github_bus, "candidate_pr_observation",
                 side_effect=[
-                    {"headRefOid": "new-sha", "headRefName": "claude/t1", "state": "OPEN", "isDraft": False},
+                    {"headRefOid": "new-sha", "headRefName": "claude/t1", "baseRefName": "dev", "state": "OPEN", "isDraft": False},
                     drifted,
                 ],
             ) as observation,
@@ -3864,7 +3865,7 @@ class GitHubBusCommandTests(unittest.TestCase):
                 },
             },
         }
-        matching = {"headRefOid": "new-sha", "headRefName": "claude/t1", "state": "OPEN", "isDraft": True}
+        matching = {"headRefOid": "new-sha", "headRefName": "claude/t1", "baseRefName": "dev", "state": "OPEN", "isDraft": True}
 
         with (
             mock.patch.object(github_bus, "branch_has_diff", return_value=True),
@@ -3915,12 +3916,12 @@ class GitHubBusCommandTests(unittest.TestCase):
             "headRefName": "claude/t1", "headRefOid": "new-sha",
         }
         confirmed = {
-            "isDraft": False, "state": "OPEN",
+            "isDraft": False, "state": "OPEN", "baseRefName": "dev",
             "headRefOid": "new-sha", "headRefName": "claude/t1",
         }
         for malformed in (
-            {"headRefOid": "new-sha", "headRefName": "claude/t1", "state": None, "isDraft": True},
-            {"headRefOid": "new-sha", "headRefName": "claude/t1", "state": "OPEN", "isDraft": "true"},
+            {"headRefOid": "new-sha", "headRefName": "claude/t1", "baseRefName": "dev", "state": None, "isDraft": True},
+            {"headRefOid": "new-sha", "headRefName": "claude/t1", "baseRefName": "dev", "state": "OPEN", "isDraft": "true"},
         ):
             with self.subTest(malformed=malformed):
                 bus_state = {
@@ -3976,13 +3977,13 @@ class GitHubBusCommandTests(unittest.TestCase):
             "headRefName": "claude/t1", "headRefOid": "new-sha",
         }
         confirmed = {
-            "isDraft": False, "state": "OPEN",
+            "isDraft": False, "state": "OPEN", "baseRefName": "dev",
             "headRefOid": "new-sha", "headRefName": "claude/t1",
         }
         for legitimate in (
-            {"headRefOid": "9" * 40, "headRefName": "claude/t1", "state": "OPEN", "isDraft": True},
-            {"headRefOid": "new-sha", "headRefName": "claude/other", "state": "OPEN", "isDraft": True},
-            {"headRefOid": "new-sha", "headRefName": "claude/t1", "state": "CLOSED", "isDraft": False},
+            {"headRefOid": "9" * 40, "headRefName": "claude/t1", "baseRefName": "dev", "state": "OPEN", "isDraft": True},
+            {"headRefOid": "new-sha", "headRefName": "claude/other", "baseRefName": "dev", "state": "OPEN", "isDraft": True},
+            {"headRefOid": "new-sha", "headRefName": "claude/t1", "baseRefName": "dev", "state": "CLOSED", "isDraft": False},
         ):
             with self.subTest(legitimate=legitimate):
                 bus_state = {
@@ -4192,7 +4193,7 @@ def pr4447_reads(
     smoke = row(target, "Smoke acceptance", 159104180045, "01:39:09Z", "01:39:12Z")
     view = {
         "url": f"https://github.com/{repo}/pull/{number}", "state": "OPEN", "isDraft": False,
-        "headRefName": branch, "headRefOid": head, "mergeStateStatus": "CLEAN", "mergeCommit": None,
+        "baseRefName": "dev", "headRefName": branch, "headRefOid": head, "mergeStateStatus": "CLEAN", "mergeCommit": None,
         "statusCheckRollup": [
             row(old_ci, "Spec source archive", 159099065743, "01:30:38Z", "01:30:48Z"),
             row(old_ci, "Smoke acceptance", 159100968863, "01:32:41Z", "01:32:44Z", "FAILURE"),
@@ -4362,7 +4363,7 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
             raise ValueError(ci)
         return {
             "url": url, "state": "OPEN", "isDraft": False,
-            "headRefName": branch, "headRefOid": head,
+            "baseRefName": "dev", "headRefName": branch, "headRefOid": head,
             "mergeStateStatus": "CLEAN", "mergeCommit": None,
             "statusCheckRollup": checks,
         }
@@ -4644,7 +4645,7 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         def actions_linked_observation() -> dict[str, Any]:
             return {
                 "url": pr701, "state": "OPEN", "isDraft": False,
-                "headRefName": "codex/actions-fail", "headRefOid": self.SHA1,
+                "baseRefName": "dev", "headRefName": "codex/actions-fail", "headRefOid": self.SHA1,
                 "mergeStateStatus": "CLEAN", "mergeCommit": None,
                 "statusCheckRollup": [
                     {
@@ -4769,7 +4770,7 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         def actions_linked_observation() -> dict[str, Any]:
             return {
                 "url": pr701, "state": "OPEN", "isDraft": False,
-                "headRefName": "codex/actions-fail-once", "headRefOid": self.SHA1,
+                "baseRefName": "dev", "headRefName": "codex/actions-fail-once", "headRefOid": self.SHA1,
                 "mergeStateStatus": "CLEAN", "mergeCommit": None,
                 "statusCheckRollup": [
                     {
@@ -4892,7 +4893,7 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         def actions_linked_observation() -> dict[str, Any]:
             return {
                 "url": pr701, "state": "OPEN", "isDraft": False,
-                "headRefName": "codex/foreign-head-once", "headRefOid": self.SHA1,
+                "baseRefName": "dev", "headRefName": "codex/foreign-head-once", "headRefOid": self.SHA1,
                 "mergeStateStatus": "CLEAN", "mergeCommit": None,
                 "statusCheckRollup": [
                     {
@@ -5030,7 +5031,7 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         def linked_observation() -> dict[str, Any]:
             return {
                 "url": pr701, "state": "OPEN", "isDraft": False,
-                "headRefName": "codex/outbound-foreign-head", "headRefOid": self.SHA1,
+                "baseRefName": "dev", "headRefName": "codex/outbound-foreign-head", "headRefOid": self.SHA1,
                 "mergeStateStatus": "CLEAN", "mergeCommit": None,
                 "statusCheckRollup": [
                     {
@@ -5479,7 +5480,7 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
 
         null_head = {
             "url": pr1, "state": "OPEN", "isDraft": False,
-            "headRefName": "claude/t1", "headRefOid": "",
+            "baseRefName": "dev", "headRefName": "claude/t1", "headRefOid": "",
             "mergeStateStatus": "CLEAN", "mergeCommit": None,
             "statusCheckRollup": [
                 {"status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "https://ci.example.invalid/1"}
@@ -5743,7 +5744,7 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         }
         null_state_view = {
             "url": pr77, "state": None, "isDraft": False,
-            "headRefName": "claude/t1", "headRefOid": self.SHA1,
+            "baseRefName": "dev", "headRefName": "claude/t1", "headRefOid": self.SHA1,
             "mergeStateStatus": "CLEAN", "mergeCommit": None, "statusCheckRollup": [],
         }
         healthy = self.observation(url=pr602, branch="codex/unrelated-healthy-3", head=self.SHA2, ci="success")
@@ -5926,7 +5927,7 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
 
         checkpoint_only = {
             "url": pr1, "state": "OPEN", "isDraft": False,
-            "headRefName": "codex/draft-checkpoint-only", "headRefOid": self.SHA1,
+            "baseRefName": "dev", "headRefName": "codex/draft-checkpoint-only", "headRefOid": self.SHA1,
             "mergeStateStatus": "CLEAN", "mergeCommit": None,
             "statusCheckRollup": [{
                 "name": "ci-integ (draft checkpoint)", "workflowName": "CI (integration trunk)",
@@ -6021,7 +6022,7 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         }
         null_state_view = {
             "url": pr77, "state": None, "isDraft": False,
-            "headRefName": "claude/t1", "headRefOid": self.SHA1,
+            "baseRefName": "dev", "headRefName": "claude/t1", "headRefOid": self.SHA1,
             "mergeStateStatus": "CLEAN", "mergeCommit": None, "statusCheckRollup": [],
         }
         resolved_row = {
@@ -6419,7 +6420,7 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         def observation_with_null_state() -> dict[str, Any]:
             return {
                 "url": pr801, "state": None, "isDraft": False,
-                "headRefName": "codex/null-state-001", "headRefOid": self.SHA1,
+                "baseRefName": "dev", "headRefName": "codex/null-state-001", "headRefOid": self.SHA1,
                 "mergeStateStatus": "CLEAN", "mergeCommit": None, "statusCheckRollup": [],
             }
 
@@ -6563,7 +6564,7 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
 
         mixed_view = {
             "url": pr_mixed, "state": "OPEN", "isDraft": False,
-            "headRefName": "gemini/sr-live-driver-001-dev", "headRefOid": self.SHA1,
+            "baseRefName": "dev", "headRefName": "gemini/sr-live-driver-001-dev", "headRefOid": self.SHA1,
             "mergeStateStatus": "CLEAN", "mergeCommit": None,
             "statusCheckRollup": [
                 {"workflowName": "CI (integration trunk)", "name": "ci-integ", "status": "COMPLETED",
@@ -6614,7 +6615,7 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
 
         foreign_only_view = {
             "url": pr_foreign_only, "state": "OPEN", "isDraft": False,
-            "headRefName": "gemini/foreign-only", "headRefOid": self.SHA2,
+            "baseRefName": "dev", "headRefName": "gemini/foreign-only", "headRefOid": self.SHA2,
             "mergeStateStatus": "CLEAN", "mergeCommit": None,
             "statusCheckRollup": [
                 {"workflowName": "CI (integration trunk)", "name": "ci-integ", "status": "COMPLETED",
@@ -6632,7 +6633,7 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
 
         same_fail_view = {
             "url": pr_same_fail, "state": "OPEN", "isDraft": False,
-            "headRefName": "gemini/same-fail", "headRefOid": self.SHA3,
+            "baseRefName": "dev", "headRefName": "gemini/same-fail", "headRefOid": self.SHA3,
             "mergeStateStatus": "CLEAN", "mergeCommit": None,
             "statusCheckRollup": [
                 {"workflowName": "CI (integration trunk)", "name": "ci-integ", "status": "COMPLETED",
@@ -6713,7 +6714,7 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         check_conclusion = same_ci_conclusion.upper() if same_ci_conclusion is not None else None
         view = {
             "url": pr_url, "state": "OPEN", "isDraft": False,
-            "headRefName": branch, "headRefOid": head,
+            "baseRefName": "dev", "headRefName": branch, "headRefOid": head,
             "mergeStateStatus": "CLEAN", "mergeCommit": None,
             "statusCheckRollup": [
                 {"workflowName": "CI (integration trunk)", "name": "ci-integ", "status": "COMPLETED",
@@ -9097,7 +9098,7 @@ class CandidateObservationStallReasonTests(unittest.TestCase):
         self.harness.write_tasks([self._task("STALL-LOOKUP")])
         linked = {
             "url": pr_url, "state": "OPEN", "isDraft": False,
-            "headRefName": self.BRANCH, "headRefOid": self.SHA1,
+            "baseRefName": "dev", "headRefName": self.BRANCH, "headRefOid": self.SHA1,
             "mergeStateStatus": "CLEAN", "mergeCommit": None,
             "statusCheckRollup": [
                 {
@@ -9193,7 +9194,7 @@ class CandidateObservationStallReasonTests(unittest.TestCase):
         self.harness.write_tasks([self._task("STALL-DRAFT-ONLY")])
         draft_only = {
             "url": pr_url, "state": "OPEN", "isDraft": False,
-            "headRefName": self.BRANCH, "headRefOid": self.SHA1,
+            "baseRefName": "dev", "headRefName": self.BRANCH, "headRefOid": self.SHA1,
             "mergeStateStatus": "CLEAN", "mergeCommit": None,
             "statusCheckRollup": [{
                 "name": "ci-integ (draft checkpoint)", "workflowName": "CI (integration trunk)",
@@ -9227,7 +9228,7 @@ class CandidateObservationStallReasonTests(unittest.TestCase):
         self.harness.write_tasks([self._task("NORMAL-RUNNING")])
         normal_running = {
             "url": pr_url, "state": "OPEN", "isDraft": False,
-            "headRefName": self.BRANCH, "headRefOid": self.SHA1,
+            "baseRefName": "dev", "headRefName": self.BRANCH, "headRefOid": self.SHA1,
             "mergeStateStatus": "CLEAN", "mergeCommit": None,
             "statusCheckRollup": [{
                 "name": "lint", "workflowName": "CI",
@@ -9403,7 +9404,7 @@ class UnchangedCiStallReasonTests(unittest.TestCase):
         return {
             "view": {
                 "url": f"https://github.com/{self.REPO}/pull/{self.PR}", "state": "OPEN", "isDraft": False,
-                "headRefName": self.BRANCH, "headRefOid": self.SHA, "mergeStateStatus": "BLOCKED",
+                "baseRefName": "dev", "headRefName": self.BRANCH, "headRefOid": self.SHA, "mergeStateStatus": "BLOCKED",
                 "mergeCommit": None,
                 "statusCheckRollup": [
                     row(old_ci, "Product fast checks (lint/typecheck/native passenger)", 2101, "16:56:58Z",
@@ -9650,7 +9651,7 @@ class RequestedMergeOutcomeTests(unittest.TestCase):
     def _view(self, **overrides: Any) -> dict[str, Any]:
         return {
             "url": f"https://github.com/{self.REPO}/pull/{self.PR}", "state": "OPEN", "isDraft": False,
-            "headRefName": self.BRANCH, "headRefOid": self.SHA, "mergeStateStatus": "BLOCKED",
+            "baseRefName": "dev", "headRefName": self.BRANCH, "headRefOid": self.SHA, "mergeStateStatus": "BLOCKED",
             "mergeCommit": None, "autoMergeRequest": None, "statusCheckRollup": copy.deepcopy(self.checks),
             **overrides,
         }
@@ -10243,7 +10244,7 @@ class ReclaimedWorktreeCiRetryTests(unittest.TestCase):
                 "created_at": "2026-01-01T00:01:00Z", "updated_at": f"2026-01-01T00:1{attempt}:00Z",
             }]
         self.view = {
-            "url": self.URL, "state": "OPEN", "isDraft": False, "headRefName": self.BRANCH,
+            "url": self.URL, "state": "OPEN", "isDraft": False, "baseRefName": "dev", "headRefName": self.BRANCH,
             "headRefOid": self.sha, "mergeStateStatus": "CLEAN", "mergeCommit": None,
             "statusCheckRollup": checks,
         }
@@ -10554,7 +10555,7 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
 
         obs = {
             "url": self.pr_url, "number": self.PR, "state": "OPEN", "isDraft": is_draft,
-            "headRefName": self.BRANCH, "headRefOid": sha,
+            "baseRefName": "dev", "headRefName": self.BRANCH, "headRefOid": sha,
             "mergeStateStatus": "BLOCKED", "mergeCommit": None, "autoMergeRequest": None,
             "statusCheckRollup": [
                 check(ci_run, "Commit trailers (draft fast check)", 1001),
@@ -10604,7 +10605,7 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
         add_check(f_integ, "ci-integ", 2004)
         obs = {
             "url": self.pr_url, "number": self.PR, "state": "OPEN", "isDraft": False,
-            "headRefName": self.BRANCH, "headRefOid": sha,
+            "baseRefName": "dev", "headRefName": self.BRANCH, "headRefOid": sha,
             "mergeStateStatus": "CLEAN", "mergeCommit": None, "autoMergeRequest": None,
             "statusCheckRollup": checks,
         }
@@ -10681,7 +10682,7 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
         }
         waiting_obs = {
             "url": self.pr_url, "number": self.PR, "state": "OPEN", "isDraft": False,
-            "headRefName": self.BRANCH, "headRefOid": self.SHA1,
+            "baseRefName": "dev", "headRefName": self.BRANCH, "headRefOid": self.SHA1,
             "mergeStateStatus": "BLOCKED", "mergeCommit": None, "autoMergeRequest": None,
             "statusCheckRollup": [{
                 "__typename": "CheckRun", "workflowName": "CI (integration trunk)",
@@ -10781,20 +10782,20 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
         return module
 
     def _event_checks_from_real_workflows(
-        self, sha: str, *, event_action: str, is_draft: bool,
+        self, sha: str, *, event_action: str, is_draft: bool, base_ref: str = "dev",
     ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, str]]:
         """Run the REAL ci.yml and ci-integ.yml `id: gate` scripts and job `name:` expressions."""
         contract = self._workflow_contract()
         ci_out = contract.run_workflow_gate(
-            "ci.yml", event_name="pull_request", event_action=event_action, base_ref="dev", pr_draft=is_draft,
+            "ci.yml", event_name="pull_request", event_action=event_action, base_ref=base_ref, pr_draft=is_draft,
         )
         integ_out = contract.run_workflow_gate(
-            "ci-integ.yml", event_name="pull_request", event_action=event_action, base_ref="dev", pr_draft=is_draft,
+            "ci-integ.yml", event_name="pull_request", event_action=event_action, base_ref=base_ref, pr_draft=is_draft,
         )
         ctx = {
             "github.event_name": "pull_request",
             "github.event.action": event_action,
-            "github.base_ref": "dev",
+            "github.base_ref": base_ref,
             "github.event.pull_request.draft": is_draft,
         }
         ci_names = {
@@ -10836,7 +10837,7 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
 
         obs = {
             "url": self.pr_url, "number": self.PR, "state": "OPEN", "isDraft": is_draft,
-            "baseRefName": "dev", "headRefName": self.BRANCH, "headRefOid": sha,
+            "baseRefName": base_ref, "headRefName": self.BRANCH, "headRefOid": sha,
             "mergeStateStatus": "BLOCKED" if (ci_out["run_full_ci"] == "false" or integ_out["run_full_ci"] == "false") else "CLEAN",
             "mergeCommit": None, "autoMergeRequest": None,
             "statusCheckRollup": [
@@ -11436,7 +11437,7 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
         # paired with the REAL new workflow `id: gate` scripts and `convert-unapproved-sync-to-draft` step.
         contract = self._workflow_contract()
         candidate_block = contract.job_block(contract.INTEG, "candidate")
-        undo_step = contract.step_block(candidate_block, "Return ready dev PR to draft on unapproved synchronize")
+        undo_step = contract.step_block(candidate_block, "Return ready dev PR to draft on unapproved PR event")
         undo_run_lines = undo_step.split("        run: |\n", 1)[1].splitlines()
         undo_script_lines = []
         for line in undo_run_lines:
@@ -11497,6 +11498,7 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
                 **os.environ,
                 "PATH": f"{tmp}:{os.environ['PATH']}",
                 "GH_TOKEN": "stub-token",
+                "EVENT_ACTION": "synchronize",
                 "PR_NUMBER": str(self.PR),
                 "PR_NODE_ID": "PR_node_7001",
                 "EXPECTED_HEAD_SHA": self.SHA2,
@@ -11550,3 +11552,310 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
             self.harness.merge_calls,
             [["pr", "merge", str(self.PR), "--repo", self.REPO, "--auto", "--squash"]],
         )
+
+    def _reset_harness(self) -> None:
+        self.harness.ready_calls.clear()
+        self.harness.merge_calls.clear()
+        self.harness.view_scripts.clear()
+        self.harness.actions_scripts.clear()
+        self.harness.review_scripts.clear()
+        self.harness.bus_state_path.unlink(missing_ok=True)
+        self.harness.config["github_bus"]["default_branch"] = "dev"
+
+    def test_dev_task_rejects_mismatched_base_branch_across_ready_reconcile_merge_and_preserves_main(self) -> None:
+        full_dev_obs, full_runs, _ = self._event_checks_from_real_workflows(
+            self.SHA1, event_action="ready_for_review", is_draft=False, base_ref="dev",
+        )
+        main_3_obs = copy.deepcopy(full_dev_obs)
+        main_3_obs["baseRefName"] = "main"
+        main_3_obs["statusCheckRollup"] = main_3_obs["statusCheckRollup"][:3]
+        main_3_runs = copy.deepcopy(full_runs[:1])
+
+        main_4_obs = copy.deepcopy(full_dev_obs)
+        main_4_obs["baseRefName"] = "main"
+
+        dev_3_obs = copy.deepcopy(main_3_obs)
+        dev_3_obs["baseRefName"] = "dev"
+
+        # 1. OPEN dev task with baseRefName=main (3 main checks OR all 4 green) never succeeds or merges.
+        for label, obs, runs in (
+            ("open_main_3checks", main_3_obs, main_3_runs),
+            ("open_main_4checks", main_4_obs, full_runs),
+        ):
+            with self.subTest(case=label):
+                self._reset_harness()
+                self.harness.write_tasks([self._task(
+                    status="integrating",
+                    reviewed_sha=self.SHA1,
+                    required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+                )])
+                self.harness.queue_view(self.PR, *([copy.deepcopy(obs)] * 4))
+                self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(runs)}] * 4))
+                self.harness.sync()
+                card = self.harness.read_task(self.TASK)
+                self.assertNotEqual(card.get("ci_status"), "success")
+                self.assertEqual(self.harness.ready_calls, [])
+                self.assertEqual(self.harness.merge_calls, [])
+
+        # Control: restoring baseRefName=dev with 3 checks stays running; with 4 checks merges.
+        with self.subTest(case="dev_3checks_running_4checks_merges"):
+            self._reset_harness()
+            self.harness.write_tasks([self._task(
+                status="integrating",
+                reviewed_sha=self.SHA1,
+                required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+            )])
+            self.harness.queue_view(self.PR, *([copy.deepcopy(dev_3_obs)] * 3))
+            self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(main_3_runs)}] * 3))
+            self.harness.sync()
+            card = self.harness.read_task(self.TASK)
+            self.assertEqual((card["status"], card["ci_status"]), ("integrating", "running"))
+            self.assertEqual(self.harness.merge_calls, [])
+
+            self.harness.queue_view(self.PR, *([copy.deepcopy(full_dev_obs)] * 4))
+            self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(full_runs)}] * 4))
+            self.harness.sync()
+            card = self.harness.read_task(self.TASK)
+            self.assertEqual((card["status"], card["ci_status"]), ("integrating", "success"))
+            self.assertEqual(
+                self.harness.merge_calls,
+                [["pr", "merge", str(self.PR), "--repo", self.REPO, "--auto", "--squash"]],
+            )
+
+        # 2. Approved draft PR retargeted to main is never marked ready.
+        with self.subTest(case="draft_main_never_readied"):
+            self._reset_harness()
+            self.harness.write_tasks([self._task(
+                status="integrating",
+                reviewed_sha=self.SHA1,
+                required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+            )])
+            draft_main = {**copy.deepcopy(main_3_obs), "isDraft": True}
+            self.harness.queue_view(self.PR, *([draft_main] * 4))
+            self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(main_3_runs)}] * 4))
+            self.harness.sync()
+            self.assertEqual(self.harness.ready_calls, [])
+            self.assertEqual(self.harness.merge_calls, [])
+
+        # 3. MERGED with baseRefName=main (empty or 4 green) never promotes to acceptance or writes merge_sha.
+        for label, empty in (("merged_main_empty", True), ("merged_main_4green", False)):
+            with self.subTest(case=label):
+                self._reset_harness()
+                self.harness.write_tasks([self._task(
+                    status="integrating",
+                    reviewed_sha=self.SHA1,
+                    required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+                )])
+                merged_main = copy.deepcopy(full_dev_obs)
+                merged_main.update(state="MERGED", baseRefName="main", mergeCommit={"oid": self.SHA2}, mergeStateStatus="UNKNOWN")
+                runs = [] if empty else copy.deepcopy(full_runs)
+                if empty:
+                    merged_main["statusCheckRollup"] = []
+                self.harness.queue_view(self.PR, *([merged_main] * 4))
+                if not empty:
+                    self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": runs}] * 4))
+                self.harness.sync()
+                card = self.harness.read_task(self.TASK)
+                self.assertEqual(card["status"], "integrating")
+                self.assertNotEqual(card.get("ci_status"), "success")
+                self.assertNotIn("merge_sha", card)
+                self.assertEqual(self.harness.merge_calls, [])
+
+        # 4. First 3 reads dev (all green), 4th read (final merge readback) retargeted to main -> blocked.
+        with self.subTest(case="final_merge_readback_retargeted_to_main_blocked"):
+            self._reset_harness()
+            self.harness.write_tasks([self._task(
+                status="integrating",
+                reviewed_sha=self.SHA1,
+                required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+            )])
+            self.harness.queue_view(
+                self.PR,
+                copy.deepcopy(full_dev_obs),
+                copy.deepcopy(full_dev_obs),
+                copy.deepcopy(full_dev_obs),
+                copy.deepcopy(main_4_obs),
+            )
+            self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(full_runs)}] * 4))
+            self.harness.sync()
+            self.assertEqual(self.harness.merge_calls, [])
+            logs = self.harness.read_logs()
+            self.assertTrue(any(row.get("type") == "candidate_auto_merge_deferred" for row in logs))
+
+        # 5. Missing or malformed baseRefName fails closed on dev.
+        for label, modifier in (
+            ("missing", lambda d: d.pop("baseRefName", None)),
+            ("none", lambda d: d.__setitem__("baseRefName", None)),
+            ("empty", lambda d: d.__setitem__("baseRefName", "")),
+        ):
+            with self.subTest(case=f"bad_base_{label}"):
+                self._reset_harness()
+                self.harness.write_tasks([self._task(
+                    status="integrating",
+                    reviewed_sha=self.SHA1,
+                    required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+                )])
+                bad_obs = copy.deepcopy(full_dev_obs)
+                modifier(bad_obs)
+                self.harness.queue_view(self.PR, *([bad_obs] * 4))
+                self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(full_runs)}] * 4))
+                self.harness.sync()
+                card = self.harness.read_task(self.TASK)
+                self.assertNotEqual(card.get("ci_status"), "success")
+                self.assertEqual(self.harness.ready_calls, [])
+                self.assertEqual(self.harness.merge_calls, [])
+
+        # 6. Genuine main workflow (default_branch="main", baseRefName="main", 3 CI checks) is preserved.
+        with self.subTest(case="genuine_main_workflow_preserved"):
+            self._reset_harness()
+            self.harness.config["github_bus"]["default_branch"] = "main"
+            self.harness.write_tasks([self._task(
+                status="integrating",
+                reviewed_sha=self.SHA1,
+                required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+            )])
+            draft_main = {**copy.deepcopy(main_3_obs), "isDraft": True}
+            self.harness.queue_view(
+                self.PR,
+                copy.deepcopy(draft_main),
+                copy.deepcopy(main_3_obs),
+                copy.deepcopy(main_3_obs),
+                copy.deepcopy(main_3_obs),
+            )
+            self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(main_3_runs)}] * 4))
+            self.harness.sync()
+            self.assertEqual(self.harness.ready_calls, [["pr", "ready", str(self.PR), "--repo", self.REPO]])
+            self.assertEqual(
+                self.harness.merge_calls,
+                [["pr", "merge", str(self.PR), "--repo", self.REPO, "--auto", "--squash"]],
+            )
+            merged_main = copy.deepcopy(main_3_obs)
+            merged_main.update(state="MERGED", mergeCommit={"oid": self.SHA2}, mergeStateStatus="UNKNOWN")
+            self.harness.queue_view(self.PR, *([merged_main] * 2))
+            self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(main_3_runs)}] * 2))
+            self.harness.sync()
+            card = self.harness.read_task(self.TASK)
+            self.assertEqual(card["status"], "acceptance")
+            self.assertEqual(card["ci_status"], "success")
+            self.assertEqual(card["merge_sha"], self.SHA2)
+
+    def test_unapproved_ready_dev_opened_and_reopened_run_fast_checks_and_trigger_full_ci_once_after_approval(self) -> None:
+        contract = self._workflow_contract()
+        candidate_block = contract.job_block(contract.INTEG, "candidate")
+        undo_step = contract.step_block(candidate_block, "Return ready dev PR to draft on unapproved PR event")
+        undo_if = contract.scalar(undo_step, "if", 8)
+        full_obs, full_runs, ready_meta = self._event_checks_from_real_workflows(
+            self.SHA1, event_action="ready_for_review", is_draft=False, base_ref="dev",
+        )
+        self.assertEqual(ready_meta["ci_run_full_ci"], "true")
+        self.assertEqual(ready_meta["integ_run_full_ci"], "true")
+
+        for action in ("opened", "reopened"):
+            # Case A: unapproved ready dev opened/reopened converts back to draft;
+            # approval promotes draft->ready once and merges only after full CI passes.
+            with self.subTest(action=action, mode="converted_to_draft_then_approved"):
+                self._reset_harness()
+                self.harness.write_tasks([self._task(
+                    required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+                )])
+                event_obs, event_runs, meta = self._event_checks_from_real_workflows(
+                    self.SHA1, event_action=action, is_draft=False, base_ref="dev",
+                )
+                self.assertEqual(meta["ci_run_full_ci"], "false")
+                self.assertEqual(meta["integ_run_full_ci"], "false")
+                self.assertEqual(meta["commit-trailers"], "Commit trailers (draft fast check)")
+                self.assertEqual(meta["runtime-mirror-guard"], "Runtime mirror guard (draft fast check)")
+                self.assertEqual(meta["smoke-acceptance"], "Smoke acceptance (draft fast check)")
+                self.assertEqual(meta["integ_name"], "ci-integ (draft checkpoint)")
+                self.assertTrue(contract.expression(undo_if, {
+                    "github.event_name": "pull_request",
+                    "github.event.action": action,
+                    "github.event.pull_request.draft": False,
+                    "github.event.pull_request.head.repo.full_name": self.REPO,
+                    "github.repository": self.REPO,
+                }))
+
+                # Round 1: unapproved review PR is NOT success and is converted back to draft.
+                self.harness.queue_view(self.PR, *([copy.deepcopy(event_obs)] * 3))
+                self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(event_runs)}] * 3))
+                self.harness.sync()
+                c1 = self.harness.read_task(self.TASK)
+                self.assertEqual((c1["status"], c1["ci_status"]), ("review", "running"))
+                self.assertEqual(
+                    self.harness.ready_calls,
+                    [["pr", "ready", str(self.PR), "--undo", "--repo", self.REPO]],
+                )
+                self.assertEqual(self.harness.merge_calls, [])
+
+                # Round 2: PR is now draft; same-SHA approval marks ready once -> full CI -> auto-merge.
+                self.harness.ready_calls.clear()
+                draft_obs = {**copy.deepcopy(event_obs), "isDraft": True}
+                self.harness.queue_reviews(self.PR, [{
+                    "id": 7, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA1,
+                }])
+                self.harness.queue_view(
+                    self.PR,
+                    copy.deepcopy(draft_obs),
+                    copy.deepcopy(draft_obs),
+                    copy.deepcopy(draft_obs),
+                    copy.deepcopy(full_obs),
+                    copy.deepcopy(full_obs),
+                    copy.deepcopy(full_obs),
+                )
+                self.harness.queue_actions_runs(
+                    self.SHA1,
+                    {"workflow_runs": copy.deepcopy(event_runs)},
+                    {"workflow_runs": copy.deepcopy(event_runs)},
+                    {"workflow_runs": copy.deepcopy(event_runs)},
+                    {"workflow_runs": copy.deepcopy(full_runs)},
+                    {"workflow_runs": copy.deepcopy(full_runs)},
+                    {"workflow_runs": copy.deepcopy(full_runs)},
+                )
+                self.harness.sync()
+                self.assertEqual(
+                    self.harness.ready_calls,
+                    [["pr", "ready", str(self.PR), "--repo", self.REPO]],
+                )
+                self.assertEqual(
+                    self.harness.merge_calls,
+                    [["pr", "merge", str(self.PR), "--repo", self.REPO, "--auto", "--squash"]],
+                )
+
+            # Case B: approval arrives while PR is still ready with fast checks only ->
+            # cycles draft->ready at most once without merging until full CI arrives.
+            with self.subTest(action=action, mode="still_ready_fast_checks_cycles_once"):
+                self._reset_harness()
+                self.harness.write_tasks([self._task(
+                    status="integrating",
+                    reviewed_sha=self.SHA1,
+                    required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+                )])
+                event_obs, event_runs, _ = self._event_checks_from_real_workflows(
+                    self.SHA1, event_action=action, is_draft=False, base_ref="dev",
+                )
+                cycle_calls = [
+                    ["pr", "ready", str(self.PR), "--undo", "--repo", self.REPO],
+                    ["pr", "ready", str(self.PR), "--repo", self.REPO],
+                ]
+                self.harness.queue_view(self.PR, *([copy.deepcopy(event_obs)] * 3))
+                self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(event_runs)}] * 3))
+                self.harness.sync()
+                self.assertEqual(self.harness.ready_calls, cycle_calls)
+                self.assertEqual(self.harness.merge_calls, [])
+
+                # Propagation lag: same fast checks must NOT repeat the cycle.
+                self.harness.queue_view(self.PR, *([copy.deepcopy(event_obs)] * 3))
+                self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(event_runs)}] * 3))
+                self.harness.sync()
+                self.assertEqual(self.harness.ready_calls, cycle_calls)
+                self.assertEqual(self.harness.merge_calls, [])
+
+                # Full CI arrives -> single auto-merge.
+                self.harness.queue_view(self.PR, *([copy.deepcopy(full_obs)] * 4))
+                self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(full_runs)}] * 4))
+                self.harness.sync()
+                self.assertEqual(self.harness.ready_calls, cycle_calls)
+                self.assertEqual(
+                    self.harness.merge_calls,
+                    [["pr", "merge", str(self.PR), "--repo", self.REPO, "--auto", "--squash"]],
+                )

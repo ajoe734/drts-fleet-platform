@@ -1158,17 +1158,18 @@ jobs:
           EVENT_ACTION: ${{ github.event.action }}
           PR_DRAFT: ${{ github.event.pull_request.draft }}
         run: |
-          if [ "$EVENT_NAME" = "pull_request" ] && { [ "$PR_DRAFT" = "true" ] || [ "$EVENT_ACTION" = "synchronize" ]; }; then
+          if [ "$EVENT_NAME" = "pull_request" ] && { [ "$PR_DRAFT" = "true" ] || [ "$EVENT_ACTION" != "ready_for_review" ]; }; then
             echo "run_full_ci=false" >> "$GITHUB_OUTPUT"
-            echo "Unapproved PR head (draft or synchronize): running fast checkpoint only; full CI starts after same-SHA review approval."
+            echo "Unapproved PR head (draft or non-ready_for_review PR event): running fast checkpoint only; full CI starts after same-SHA review approval."
           else
             echo "run_full_ci=true" >> "$GITHUB_OUTPUT"
           fi
-      - name: Return ready dev PR to draft on unapproved synchronize
-        id: convert-unapproved-sync-to-draft
-        if: github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
+      - name: Return ready dev PR to draft on unapproved PR event
+        id: convert-unapproved-pr-to-draft
+        if: github.event_name == 'pull_request' && github.event.action != 'ready_for_review' && github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_ACTION: ${{ github.event.action }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_NODE_ID: ${{ github.event.pull_request.node_id }}
           EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -1188,7 +1189,7 @@ jobs:
           if gh api graphql \
             -f query='mutation($id: ID!) { convertPullRequestToDraft(input: {pullRequestId: $id}) { pullRequest { isDraft } } }' \
             -f id="$PR_NODE_ID"; then
-            echo "Converted ready dev PR #$PR_NUMBER back to draft for unapproved synchronize head $EXPECTED_HEAD_SHA."
+            echo "Converted ready dev PR #$PR_NUMBER back to draft for unapproved ${EVENT_ACTION} head $EXPECTED_HEAD_SHA."
           else
             echo "::warning::Unable to convert PR #$PR_NUMBER back to draft via GITHUB_TOKEN; orchestrator bus will handle draft/ready transition."
           fi
@@ -3028,7 +3029,7 @@ jobs:
     # A draft run passes without running the suite, so it must not report under
     # the required name. When the PR is marked ready on the same commit, that
     # old pass would satisfy branch protection until the real run's job exists.
-    name: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.draft || github.event.action == 'synchronize')) && 'ci-integ (draft checkpoint)' || 'ci-integ' }}
+    name: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.draft || github.event.action != 'ready_for_review')) && 'ci-integ (draft checkpoint)' || 'ci-integ' }}
     needs:
       [
         candidate,
@@ -3060,7 +3061,7 @@ jobs:
           # silently disable the suite.
           [ '${{ needs.candidate.result }}' = 'success' ] || { echo "Candidate gate failed"; exit 1; }
           if [ '${{ needs.candidate.outputs.run_full_ci }}' != 'true' ]; then
-            if [ '${{ github.event_name }}' = 'pull_request' ] && { [ '${{ github.event.pull_request.draft }}' = 'true' ] || [ '${{ github.event.action }}' = 'synchronize' ]; }; then
+            if [ '${{ github.event_name }}' = 'pull_request' ] && { [ '${{ github.event.pull_request.draft }}' = 'true' ] || [ '${{ github.event.action }}' != 'ready_for_review' ]; }; then
               echo "Pre-approval PR checkpoint accepted; full CI starts only after same-SHA review approval."
               exit 0
             fi

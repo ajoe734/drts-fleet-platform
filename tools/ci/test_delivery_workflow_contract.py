@@ -324,26 +324,30 @@ class StaticCheckOwnershipTests(unittest.TestCase):
                 self.assertIn(f"group: {expected_group}", block)
                 self.assertIn("cancel-in-progress: false", block)
 
-    def test_event_entry_gates_restrict_unapproved_synchronize_to_fast_checks(self) -> None:
+    def test_event_entry_gates_restrict_unapproved_dev_pr_events_to_fast_checks(self) -> None:
         matrix = (
             # (workflow, event_name, action, base_ref, draft, expected_full)
             ("ci.yml", "pull_request", "opened", "dev", True, "false"),
             ("ci.yml", "pull_request", "synchronize", "dev", True, "false"),
             ("ci.yml", "pull_request", "reopened", "dev", True, "false"),
+            ("ci.yml", "pull_request", "opened", "dev", False, "false"),
             ("ci.yml", "pull_request", "synchronize", "dev", False, "false"),
+            ("ci.yml", "pull_request", "reopened", "dev", False, "false"),
             ("ci.yml", "pull_request", "ready_for_review", "dev", False, "true"),
-            ("ci.yml", "pull_request", "opened", "dev", False, "true"),
-            ("ci.yml", "pull_request", "reopened", "dev", False, "true"),
+            ("ci.yml", "pull_request", "opened", "main", True, "false"),
+            ("ci.yml", "pull_request", "opened", "main", False, "true"),
+            ("ci.yml", "pull_request", "reopened", "main", False, "true"),
             ("ci.yml", "pull_request", "synchronize", "main", False, "true"),
+            ("ci.yml", "pull_request", "ready_for_review", "main", False, "true"),
             ("ci.yml", "push", "", "main", None, "true"),
             ("ci.yml", "workflow_dispatch", "", "dev", None, "true"),
             ("ci-integ.yml", "pull_request", "opened", "dev", True, "false"),
             ("ci-integ.yml", "pull_request", "synchronize", "dev", True, "false"),
             ("ci-integ.yml", "pull_request", "reopened", "dev", True, "false"),
+            ("ci-integ.yml", "pull_request", "opened", "dev", False, "false"),
             ("ci-integ.yml", "pull_request", "synchronize", "dev", False, "false"),
+            ("ci-integ.yml", "pull_request", "reopened", "dev", False, "false"),
             ("ci-integ.yml", "pull_request", "ready_for_review", "dev", False, "true"),
-            ("ci-integ.yml", "pull_request", "opened", "dev", False, "true"),
-            ("ci-integ.yml", "pull_request", "reopened", "dev", False, "true"),
             ("ci-integ.yml", "push", "", "dev", None, "true"),
             ("ci-integ.yml", "workflow_dispatch", "", "dev", None, "true"),
         )
@@ -421,6 +425,7 @@ class StaticCheckOwnershipTests(unittest.TestCase):
                 "needs.changes.outputs.orchestrator": "false",
                 "needs.changes.outputs.scope": "product",
                 "github.event_name": "pull_request",
+                "github.event.action": "ready_for_review",
                 "github.event.pull_request.draft": "false",
             })
             if failed:
@@ -436,9 +441,10 @@ class StaticCheckOwnershipTests(unittest.TestCase):
         integ_script = step_block(integ_block, "Aggregate").split("        run: |\n", 1)[1]
         for event, action, draft, run_full_ci, should_pass in (
             ("pull_request", "opened", "true", "false", True),
+            ("pull_request", "opened", "false", "false", True),
             ("pull_request", "synchronize", "false", "false", True),
+            ("pull_request", "reopened", "false", "false", True),
             ("pull_request", "ready_for_review", "false", "false", False),
-            ("pull_request", "opened", "false", "false", False),
             ("push", "", "", "false", False),
             ("workflow_dispatch", "", "", "false", False),
             ("pull_request", "ready_for_review", "false", "", False),
@@ -463,7 +469,11 @@ class StaticCheckOwnershipTests(unittest.TestCase):
         smoke_script = step_block(smoke_block, "Aggregate scoped smoke gate").split("        run: |\n", 1)[1]
         for event, action, base_ref, draft, run_full_ci, smoke_result, should_pass in (
             ("pull_request", "opened", "dev", "true", "false", "skipped", True),
+            ("pull_request", "opened", "dev", "false", "false", "skipped", True),
             ("pull_request", "synchronize", "dev", "false", "false", "skipped", True),
+            ("pull_request", "reopened", "dev", "false", "false", "skipped", True),
+            ("pull_request", "opened", "main", "false", "false", "skipped", False),
+            ("pull_request", "reopened", "main", "false", "false", "skipped", False),
             ("pull_request", "synchronize", "main", "false", "false", "skipped", False),
             ("pull_request", "ready_for_review", "dev", "false", "false", "skipped", False),
             ("push", "", "main", "", "false", "skipped", False),
@@ -491,11 +501,13 @@ class StaticCheckOwnershipTests(unittest.TestCase):
                 self.assertEqual(result.returncode == 0, should_pass, result.stdout + result.stderr)
 
     def test_draft_checkpoint_never_reports_the_required_integration_name(self) -> None:
-        # Draft and dev synchronize runs exit 0 without running the suite.
+        # Draft and unapproved non-ready_for_review dev PR runs exit 0 without running the suite.
         name = scalar(job_block(INTEG, "ci-integ"), "name", 4)
         for event, action, draft, expected in (
             ("pull_request", "opened", True, "ci-integ (draft checkpoint)"),
+            ("pull_request", "opened", False, "ci-integ (draft checkpoint)"),
             ("pull_request", "synchronize", False, "ci-integ (draft checkpoint)"),
+            ("pull_request", "reopened", False, "ci-integ (draft checkpoint)"),
             ("pull_request", "ready_for_review", False, "ci-integ"),
             ("push", "", None, "ci-integ"),
             ("workflow_dispatch", "", None, "ci-integ"),
@@ -525,9 +537,14 @@ class StaticCheckOwnershipTests(unittest.TestCase):
             expr = scalar(job_block(CI, job), "name", 4)
             for event, action, base_ref, draft, expected in (
                 ("pull_request", "opened", "dev", True, draft_name),
+                ("pull_request", "opened", "dev", False, draft_name),
                 ("pull_request", "synchronize", "dev", False, draft_name),
+                ("pull_request", "reopened", "dev", False, draft_name),
                 ("pull_request", "ready_for_review", "dev", False, required_name),
+                ("pull_request", "opened", "main", False, required_name),
+                ("pull_request", "reopened", "main", False, required_name),
                 ("pull_request", "synchronize", "main", False, required_name),
+                ("pull_request", "ready_for_review", "main", False, required_name),
                 ("push", "", "main", None, required_name),
                 ("workflow_dispatch", "", "dev", None, required_name),
             ):
@@ -544,18 +561,24 @@ class StaticCheckOwnershipTests(unittest.TestCase):
             for job in jobs:
                 self.assertTrue(job_block(workflow, job))
 
-    def test_unapproved_ready_dev_synchronize_converts_pr_back_to_draft_safely(self) -> None:
+    def test_unapproved_ready_dev_pr_event_converts_pr_back_to_draft_safely(self) -> None:
         self.assertIn("permissions:\n  contents: read\n", INTEG)
         candidate = job_block(INTEG, "candidate")
         self.assertIn("      pull-requests: write\n", candidate)
         self.assertNotIn("actions/checkout", candidate)
-        step = step_block(candidate, "Return ready dev PR to draft on unapproved synchronize")
+        step = step_block(candidate, "Return ready dev PR to draft on unapproved PR event")
         cond = scalar(step, "if", 8)
         for event, action, draft, head_repo, expected in (
+            ("pull_request", "opened", False, "org/repo", True),
             ("pull_request", "synchronize", False, "org/repo", True),
+            ("pull_request", "reopened", False, "org/repo", True),
+            ("pull_request", "opened", True, "org/repo", False),
             ("pull_request", "synchronize", True, "org/repo", False),
+            ("pull_request", "reopened", True, "org/repo", False),
             ("pull_request", "ready_for_review", False, "org/repo", False),
+            ("pull_request", "opened", False, "fork/repo", False),
             ("pull_request", "synchronize", False, "fork/repo", False),
+            ("pull_request", "reopened", False, "fork/repo", False),
             ("push", "", False, "org/repo", False),
             ("workflow_dispatch", "", False, "org/repo", False),
         ):
@@ -607,6 +630,7 @@ class StaticCheckOwnershipTests(unittest.TestCase):
                     **os.environ,
                     "PATH": f"{tmp}:{os.environ['PATH']}",
                     "GH_TOKEN": "stub-token",
+                    "EVENT_ACTION": "opened",
                     "PR_NUMBER": "4799",
                     "PR_NODE_ID": "PR_node_4799",
                     "EXPECTED_HEAD_SHA": head_sha,

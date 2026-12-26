@@ -117,9 +117,9 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
           PR_DRAFT: ${{ github.event.pull_request.draft }}
         run: |
-          if [ "$EVENT_NAME" = "pull_request" ] && { [ "$PR_DRAFT" = "true" ] || { [ "$BASE_REF" = "dev" ] && [ "$EVENT_ACTION" = "synchronize" ]; }; }; then
+          if [ "$EVENT_NAME" = "pull_request" ] && { [ "$PR_DRAFT" = "true" ] || { [ "$BASE_REF" = "dev" ] && [ "$EVENT_ACTION" != "ready_for_review" ]; }; }; then
             echo "run_full_ci=false" >> "$GITHUB_OUTPUT"
-            echo "Unapproved PR head (draft or dev synchronize): running fast checks only; full CI starts after same-SHA review approval."
+            echo "Unapproved PR head (draft or non-ready_for_review dev PR event): running fast checks only; full CI starts after same-SHA review approval."
           else
             echo "run_full_ci=true" >> "$GITHUB_OUTPUT"
           fi
@@ -139,7 +139,7 @@ jobs:
             --github-output "$GITHUB_OUTPUT"
 
   commit-trailers:
-    name: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.draft || (github.base_ref == 'dev' && github.event.action == 'synchronize'))) && 'Commit trailers (draft fast check)' || 'Commit trailers' }}
+    name: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.draft || (github.base_ref == 'dev' && github.event.action != 'ready_for_review'))) && 'Commit trailers (draft fast check)' || 'Commit trailers' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -270,7 +270,7 @@ jobs:
         run: ./scripts/ci/check-no-real-institutions.sh
 
   runtime-mirror-guard:
-    name: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.draft || (github.base_ref == 'dev' && github.event.action == 'synchronize'))) && 'Runtime mirror guard (draft fast check)' || 'Runtime mirror guard' }}
+    name: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.draft || (github.base_ref == 'dev' && github.event.action != 'ready_for_review'))) && 'Runtime mirror guard (draft fast check)' || 'Runtime mirror guard' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -996,7 +996,7 @@ jobs:
           retention-days: 7
 
   smoke-acceptance:
-    name: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.draft || (github.base_ref == 'dev' && github.event.action == 'synchronize'))) && 'Smoke acceptance (draft fast check)' || 'Smoke acceptance' }}
+    name: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.draft || (github.base_ref == 'dev' && github.event.action != 'ready_for_review'))) && 'Smoke acceptance (draft fast check)' || 'Smoke acceptance' }}
     needs: [scope, product_smoke_acceptance, voice-audio-d1]
     # Stays `always()`, although a cancelled run then still waits for a runner
     # to schedule this job. Smoke acceptance is a required check on dev, and
@@ -1019,7 +1019,7 @@ jobs:
         run: |
           [ "$SCOPE_RESULT" = "success" ] || { echo "Change scope classification failed"; exit 1; }
           if [ "$RUN_FULL_CI" != "true" ]; then
-            if [ "$EVENT_NAME" = "pull_request" ] && { [ "$PR_DRAFT" = "true" ] || { [ "$BASE_REF" = "dev" ] && [ "$EVENT_ACTION" = "synchronize" ]; }; }; then
+            if [ "$EVENT_NAME" = "pull_request" ] && { [ "$PR_DRAFT" = "true" ] || { [ "$BASE_REF" = "dev" ] && [ "$EVENT_ACTION" != "ready_for_review" ]; }; }; then
               echo "Pre-approval fast checks passed; full CI starts only after same-SHA review approval."
               exit 0
             fi

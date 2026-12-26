@@ -842,6 +842,7 @@ def convert_pr_to_draft_if_needed(
     if (
         str(observation.get("state") or "").upper() != "OPEN"
         or not isinstance(observation.get("isDraft"), bool)
+        or not _observation_base_matches(config, observation)
         or (expected_branch and str(observation.get("headRefName") or "") != expected_branch)
     ):
         return False
@@ -985,6 +986,7 @@ def upsert_review_pr(
             observation.get("state") != "OPEN"
             or observation.get("headRefOid") != candidate_sha
             or observation.get("headRefName") != candidate_branch
+            or not _observation_base_matches(config, observation)
             or not isinstance(observation.get("isDraft"), bool)
         ):
             # This read disagrees with (or cannot confirm) the handoff-bound
@@ -1107,13 +1109,21 @@ def upsert_review_pr(
             live.get("headRefOid") != candidate_sha
             or live.get("headRefName") != branch
             or live_state != "OPEN"
+            or not _observation_base_matches(config, live)
         ):
             # A warm cache can be self-consistent on branch/sha alone while
             # GitHub's own read shows the PR already CLOSED/MERGED, or the
-            # head/branch has genuinely drifted ahead -- that is confirmed,
-            # legitimate GitHub state, not an unverifiable read, so a fresh
-            # cache miss and re-search next round is the correct response,
-            # same as any other cache miss, below.
+            # head/branch/base has genuinely drifted -- treat a missing base
+            # (on dev) or non-string base as unverifiable so later passes this
+            # round do not trust it either.
+            expected_base = _expected_base_branch(config)
+            if (
+                not _observation_base_matches(config, live)
+                and (("baseRefName" not in live and expected_base == "dev")
+                     or ("baseRefName" in live and not isinstance(live.get("baseRefName"), str)))
+                and unverified_candidates is not None
+            ):
+                unverified_candidates.add(str(task["id"]))
             pr_ref = None
             entry["review_pr"] = None
         else:
@@ -1198,6 +1208,7 @@ def upsert_review_pr(
                     live.get("headRefOid") != candidate_sha
                     or live.get("headRefName") != branch
                     or str(live.get("state") or "").upper() != "OPEN"
+                    or not _observation_base_matches(config, live)
                     or not isinstance(live.get("isDraft"), bool)
                 ):
                     # This candidate has no `pr_url` binding -- `found` came
@@ -1243,6 +1254,7 @@ def upsert_review_pr(
             observation.get("headRefOid") != candidate_sha
             or observation.get("headRefName") != branch
             or str(observation.get("state") or "").upper() != "OPEN"
+            or not _observation_base_matches(config, observation)
             or not isinstance(observation.get("isDraft"), bool)
         ):
             # A non-boolean `isDraft` (missing, null, or a truthy-but-wrong
@@ -2200,17 +2212,45 @@ def _observation_has_only_draft_checks(observation: dict[str, Any]) -> bool:
     return bool(check_names & ALL_DRAFT_CHECK_NAMES) and not bool(check_names & MANDATORY_SUCCESS_CHECK_NAMES)
 
 
+def _expected_base_branch(config: dict[str, Any] | None) -> str:
+    """Return the configured/default target branch for PR verification."""
+    if not isinstance(config, dict):
+        return ""
+    configured = str((config.get("github_bus") or {}).get("default_branch") or "").strip()
+    if configured:
+        return configured
+    return default_branch(config)
+
+
+def _observation_base_matches(config: dict[str, Any] | None, observation: dict[str, Any]) -> bool:
+    """True when the observed PR base branch matches the expected target branch.
+
+    On `dev` targets, a missing or non-string `baseRefName` fails closed.
+    Legacy non-dev fixtures that omit `baseRefName` continue to pass, while
+    an explicitly present mismatched or non-string `baseRefName` always fails.
+    """
+    expected = _expected_base_branch(config)
+    if not expected:
+        return True
+    if "baseRefName" not in observation:
+        return expected != "dev"
+    raw = observation.get("baseRefName")
+    if not isinstance(raw, str):
+        return False
+    return raw.strip() == expected
+
+
 def _requires_dev_mandatory_checks(config: dict[str, Any] | None, observation: dict[str, Any]) -> bool:
-    """True when this observation targets `dev` and must prove all 4 mandatory checks."""
-    base_ref = str(observation.get("baseRefName") or "").strip()
-    if base_ref:
-        return base_ref == "dev"
-    if isinstance(config, dict):
-        configured = str((config.get("github_bus") or {}).get("default_branch") or "").strip()
-        if configured:
-            return configured == "dev"
-        return default_branch(config) == "dev"
-    return False
+    """True when the expected target branch is `dev` and must prove all 4 mandatory checks.
+
+    Never lets an observed `baseRefName` (e.g. retargeted to `main`) override
+    the task's configured expected target branch.
+    """
+    expected = _expected_base_branch(config)
+    if expected:
+        return expected == "dev"
+    raw = observation.get("baseRefName")
+    return isinstance(raw, str) and raw.strip() == "dev"
 
 
 def _missing_mandatory_dev_checks(
@@ -2564,7 +2604,7 @@ def candidate_ci_status(
 
 
 def candidate_ci_recovery_observation_succeeded(
-    observation: dict[str, Any], *, failed_run_id: int | None = None,
+    observation: dict[str, Any], *, failed_run_id: int | None = None, require_dev_checks: bool = False,
 ) -> tuple[bool, str]:
     """Stricter than candidate_ci_status, for explicit CI recovery only.
 
@@ -2576,7 +2616,7 @@ def candidate_ci_recovery_observation_succeeded(
     pr_number = observation.get("number")
     if str(observation.get("state") or "").upper() != "OPEN" or not isinstance(pr_number, int):
         return False, ""
-    ci_status, _ = candidate_ci_status(observation)
+    ci_status, _ = candidate_ci_status(observation, require_dev_checks=require_dev_checks)
     if ci_status != "success":
         return False, ""
     try:
@@ -3052,7 +3092,7 @@ def reconcile_candidate_lifecycle(
             )
             continue
         head_sha = str(observation.get("headRefOid") or "").strip()
-        if head_sha == candidate_sha:
+        if head_sha == candidate_sha and _observation_base_matches(config, observation):
             entry = task_bus_entry(bus_state, str(task["id"]))
             changed = release_ui_e2e(config, entry, repo, task, observation) or changed
         if retry:
@@ -3061,11 +3101,15 @@ def reconcile_candidate_lifecycle(
             if (retry_snapshot != claim_snapshot(task) or head_sha != candidate_sha
                     or observation.get("url") != task["pr_url"]
                     or observation.get("headRefName") != task["candidate_branch"]
+                    or not _observation_base_matches(config, observation)
                     or observation.get("number") != number or observation.get("isDraft") is not False
                     or observation.get("mergeCommit")):
                 continue
             recovered, recovery_url = candidate_ci_recovery_observation_succeeded(
-                observation, failed_run_id=failed_run_id)
+                observation,
+                failed_run_id=failed_run_id,
+                require_dev_checks=_requires_dev_mandatory_checks(config, observation),
+            )
             if not recovered or not github_actions_run_id(recovery_url, pr_url=task["pr_url"]):
                 changed = _follow_retry_ci(
                     config, entry, task, runtime_state, _last_owner_progress(runtime_state, task, indexed),
@@ -3074,6 +3118,7 @@ def reconcile_candidate_lifecycle(
         if blocked and (
             head_sha != candidate_sha or observation.get("url") != task["pr_url"]
             or observation.get("headRefName") != task["candidate_branch"]
+            or not _observation_base_matches(config, observation)
             or observation.get("state") != "OPEN"
         ):
             if task.get("ci_recovery_generation"):
@@ -3092,6 +3137,36 @@ def reconcile_candidate_lifecycle(
                     },
                 )
                 changed = True
+            continue
+        if not _observation_base_matches(config, observation):
+            if unverified_candidates is not None:
+                unverified_candidates.add(str(task.get("id")))
+            if not str(task.get("pr_url") or "").strip():
+                task_bus_entry(bus_state, str(task["id"])).pop("review_pr", None)
+            expected_base = _expected_base_branch(config)
+            write_activity_log(
+                config,
+                {
+                    "type": "github_candidate_base_mismatch",
+                    "task_id": task.get("id"),
+                    "message": (
+                        f"PR #{number} base branch does not match expected target branch "
+                        f"{expected_base}; not trusting this read."
+                    ),
+                    "github_pr": number,
+                },
+            )
+            _record_candidate_stall_reason(
+                config,
+                bus_state,
+                task,
+                code="base_mismatch",
+                message=(
+                    f"PR #{number} base branch does not match expected target branch "
+                    f"{expected_base}; awaiting matching target branch."
+                ),
+                pr_number=number,
+            )
             continue
         if head_sha != candidate_sha:
             # A push after approval invalidates prior review and CI evidence
@@ -3421,7 +3496,9 @@ def reconcile_candidate_lifecycle(
             env["CI_RUN_URL"] = recovery_url
         if blocked:
             env["OBSERVED_BLOCKED_CI"] = "1"
-            recovered, recovery_url = candidate_ci_recovery_observation_succeeded(observation)
+            recovered, recovery_url = candidate_ci_recovery_observation_succeeded(
+                observation, require_dev_checks=_requires_dev_mandatory_checks(config, observation),
+            )
             env["OBSERVED_CI_RECOVERY_SUCCESS"] = "1" if recovered else "0"
             if recovered:
                 env["CI_RUN_URL"] = recovery_url
@@ -3725,6 +3802,13 @@ def request_candidate_auto_merge(
             defer("head_mismatch", (
                 f"PR #{number} head/branch no longer matches reviewed candidate "
                 f"{candidate_sha[:12]} on {task_branch or '-'}; awaiting a fresh handoff."
+            ))
+            continue
+        if not _observation_base_matches(config, observation):
+            expected_base = _expected_base_branch(config)
+            defer("base_mismatch", (
+                f"PR #{number} base branch no longer matches expected target branch "
+                f"{expected_base}; not requesting merge."
             ))
             continue
         # The board's cached `ci_status` can be stale: it may have been set by
