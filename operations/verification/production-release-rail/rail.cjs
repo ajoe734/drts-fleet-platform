@@ -419,7 +419,8 @@ function buildPlan(vars, sha, tag, deployer, tier = "production") {
   if (
     Boolean(secretNames.MITAKE_USERNAME) !==
       Boolean(secretNames.MITAKE_PASSWORD) ||
-    (secretNames.MITAKE_API_URL && !secretNames.MITAKE_USERNAME)
+    ((secretNames.MITAKE_API_URL || apiEnv.MITAKE_HTTP_TIMEOUT_MS) &&
+      !secretNames.MITAKE_USERNAME)
   )
     reject(
       `${P}_MITAKE_USERNAME_SECRET/${P}_MITAKE_PASSWORD_SECRET (set both Mitake credential secrets)`,

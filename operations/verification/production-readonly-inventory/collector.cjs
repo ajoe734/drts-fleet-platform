@@ -118,7 +118,7 @@ function checkRail() {
   for (const [file, expected] of [
     [
       "rail.cjs",
-      "a23871d99c5cb05bdbfb129a0737cbe2cebe960ab37c651367d921c9b31aed83",
+      "df32172d3d577659787380e60379f28b01c5216140b38b21431da0f9a4551aa1",
     ],
     [
       "run.cjs",

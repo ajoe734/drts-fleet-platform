@@ -1978,6 +1978,15 @@ describe("Mitake SMS production release configuration", () => {
       (f: any) => {
         delete f.vars.PROD_MITAKE_USERNAME_SECRET;
         delete f.vars.PROD_MITAKE_PASSWORD_SECRET;
+        delete f.vars.PROD_MITAKE_HTTP_TIMEOUT_MS;
+      },
+    ],
+    [
+      "orphan http timeout env",
+      (f: any) => {
+        delete f.vars.PROD_MITAKE_USERNAME_SECRET;
+        delete f.vars.PROD_MITAKE_PASSWORD_SECRET;
+        delete f.vars.PROD_MITAKE_API_URL_SECRET;
       },
     ],
   ])(

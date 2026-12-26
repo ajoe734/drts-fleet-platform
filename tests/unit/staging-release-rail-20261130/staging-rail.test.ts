@@ -1522,6 +1522,15 @@ describe("staging Mitake SMS release configuration", () => {
       (f: any) => {
         delete f.vars.STAGING_MITAKE_USERNAME_SECRET;
         delete f.vars.STAGING_MITAKE_PASSWORD_SECRET;
+        delete f.vars.STAGING_MITAKE_HTTP_TIMEOUT_MS;
+      },
+    ],
+    [
+      "orphan http timeout env",
+      (f: any) => {
+        delete f.vars.STAGING_MITAKE_USERNAME_SECRET;
+        delete f.vars.STAGING_MITAKE_PASSWORD_SECRET;
+        delete f.vars.STAGING_MITAKE_API_URL_SECRET;
       },
     ],
   ])(
