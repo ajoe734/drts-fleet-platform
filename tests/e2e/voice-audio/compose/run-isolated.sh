@@ -145,6 +145,9 @@ build_image() {
     --tag "$registry/drts-$1:$sha" --push --metadata-file "$work/$1.json" - \
     >"$evidence/image-$1.log" 2>&1
 }
+# The Docker driver also creates tags while pushing. Track them before
+# the first build so an interrupted second build leaves neither tag.
+images=("$registry/drts-api:$sha" "$registry/drts-voice-media-worker:$sha")
 build_image voice-media-worker
 # One after the other, so that both caches are never on the disk together.
 if [[ -n $own_builder ]]; then
@@ -159,9 +162,9 @@ print(sys.argv[2] + "@" + json.load(open(sys.argv[1]))["containerimage.digest"])
 }
 api_image=$(reference api)
 worker_image=$(reference voice-media-worker)
-images=("$api_image" "$worker_image")
+images+=("$api_image" "$worker_image")
 remove_builder
-for image in "${images[@]}"; do
+for image in "$api_image" "$worker_image"; do
   docker pull --quiet "$image" >/dev/null
   # Fail before migrating if the runtime user cannot load workspace packages.
   docker run --rm --network none --cap-drop ALL --read-only --user "$(id -u):$(id -g)" \
