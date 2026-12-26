@@ -229,13 +229,15 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
       return id;
     }
 
-    /** Fixture: another call to the same brand. SQL places it in the scope of
-     * the earlier call. The grant row stands for a passed OTP check. */
+    /** Fixture: another call to the same brand. SQL places it in the scope and
+     * on the line of the earlier call, because a call whose line belongs to
+     * another brand is refused. The grant row stands for a passed OTP check. */
     async function laterCall(earlier: Session, bookings: string[] = []) {
       const later = await h.seedSession();
       await sql(
-        "UPDATE voice.session SET resource_scope_id=$2 WHERE voice_session_id=$1",
-        [later.sid, earlier.scopeId],
+        `UPDATE voice.session l SET resource_scope_id=e.resource_scope_id, line_binding_id=e.line_binding_id
+         FROM voice.session e WHERE l.voice_session_id=$1 AND e.voice_session_id=$2`,
+        [later.sid, earlier.sid],
       );
       if (bookings.length)
         await h.repository.createIdentityGrant({
