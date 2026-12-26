@@ -288,7 +288,7 @@ export async function synthesizeOtpClip(code, { say, hear }) {
     const pcm = Buffer.from(ulawToPcm16Le(Buffer.concat(frames))).toString(
       "base64",
     );
-    const heard = await hear({ pcm, rate: 8000 });
+    const heard = await hear({ pcm, rate: 8000, only: "sense" });
     if (
       Array.isArray(heard) &&
       typeof heard[1] === "string" &&
@@ -309,15 +309,18 @@ export function createOtpSynthesizer(python = interpreter) {
   };
   return {
     warm,
-    async synthesize(code) {
+    synthesize(code) {
       if (cache.has(code)) return cache.get(code);
       warm();
-      const frames = await synthesizeOtpClip(code, {
+      const pending = synthesizeOtpClip(code, {
         say: caller.ask,
         hear: clarity.ask,
+      }).catch((error) => {
+        cache.delete(code);
+        throw error;
       });
-      cache.set(code, frames);
-      return frames;
+      cache.set(code, pending);
+      return pending;
     },
     close() {
       cache.clear();

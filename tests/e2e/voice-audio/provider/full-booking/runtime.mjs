@@ -725,6 +725,7 @@ export async function exercise({
         /^\d{6}$/.test(message.otp_inbox.code)
       ) {
         live.otpCode = message.otp_inbox.code;
+        if (synthesizeOtp) void synthesizeOtp(live.otpCode).catch(() => {});
       }
     });
     await healthy(api + "/api/health", signal, report.candidate_sha);
