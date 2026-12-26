@@ -215,17 +215,24 @@ export function auditInventory(files: ReadonlyMap<string, string>) {
       if (!line) issues.push(id + ":source");
       return {
         id,
-        classification,
-        disposition: classification.split(/[＋／]/).map(
-          (code) =>
-            ({
-              A: "reuse",
-              B: "refactor",
-              C: "replace",
-              D: "remove",
-              E: "requires_evidence",
-            })[code],
-        ),
+        expectedClassification: classification,
+        classification:
+          original?.valid && original.classification === classification
+            ? classification
+            : null,
+        disposition:
+          disposition?.valid && disposition.classification === classification
+            ? classification.split(/[＋／]/).map(
+                (code) =>
+                  ({
+                    A: "reuse",
+                    B: "refactor",
+                    C: "replace",
+                    D: "remove",
+                    E: "requires_evidence",
+                  })[code],
+              )
+            : null,
         inventoryLine: original?.line ?? null,
         dispositionLine: disposition?.line ?? null,
         manifestRef: refs.has(id),

@@ -30,7 +30,7 @@ const prefix = "sessions/:sessionId/handoffs/:handoffId/pbx-";
 // Include relative/barrel imports and symbols even without a class declaration.
 const patterns = {
   engine:
-    /voice[_.-]?engine(?:[_.-]?(?:v[12]|legacy|version|fallback|enabled))?|legacy[_.-]?voice[_.-]|intent[_.-]?routing[_.-]?enabled|classifier[_.-]?fallback/i,
+    /voice[_.-]?engine|legacy[_.-]?voice[_.-]|legacyVoice(?:Enabled|Fallback|Engine)|voice[_.-]?legacy[_.-]?(?:enabled|fallback)|intent[_.-]?routing[_.-]?enabled|classifier[_.-]?fallback/i,
   classifier:
     /intent[-_]?rout(?:ing|er)|passenger[-_]?input[-_]?rout(?:e|ing)|routePassengerInput|capability-registry|VoiceCapabilityRegistry|RoutedIntentResult|DEFAULT_PHASE1_CAPABILITY_CONFIG|POLICY_UNAVAILABLE_PROMPT|OFF_TOPIC_REDIRECT_PROMPT|passenger(?:Handoff|PolicyLookup|BoundStatus)|classifyIntent|parseBookingIntent|intent[-_]?classifier/i,
   policy:
@@ -45,7 +45,7 @@ const patterns = {
 type Location = { file: string; line: number; column: number };
 type Reference = Location & { rule: string; kind: string };
 const pbx =
-  /^\/(?::handoffId|\{handoffId\}|\$\{(?:encodeURIComponent\()?(?:reservation\.)?handoffId\)?\})\/pbx-[\w-]+(?:\/verify)?(?=["'`?#\s]|$)/i;
+  /^\/(?::handoffId|\{handoffId\}|\$\{(?:encodeURIComponent\()?(?:reservation\.)?handoffId\)?\})\/pbx-([\w-]+(?:\/verify)?)(?=["'`?#\s]|$)/;
 
 function tokenAt(source: ts.SourceFile, offset: number) {
   let node: ts.Node = source;
@@ -147,7 +147,8 @@ function routeKind(
   line: string,
   after: string,
 ) {
-  if (pbx.test(after)) return "pbx_child";
+  const action = pbx.exec(after)?.[1];
+  if (action && actions.includes(action)) return "pbx_child";
   if (
     file === "apps/api/src/common/auth/auth.policy.ts" &&
     node &&
@@ -241,7 +242,7 @@ function classify(
       return "task_metadata";
     if (/\.mdx?$/i.test(file)) {
       if (
-        /(?:export\s+|curl\b|fetch\(|require\(|\bimport\s*[\w{*'"]|@Post\(|(?:voice_engine_v[12]|legacy_voice_\w+|classifier_fallback|intent_routing_enabled)\s*=)/i.test(
+        /(?:^\s*(?:POST|PUT|GET)\s+|export\s+|curl\b|fetch\(|require\(|\bimport\s*[\w{*'"]|@Post\(|(?:voice_engine_v[12]|legacy_voice_\w+|classifier_fallback|intent_routing_enabled)\s*=)/i.test(
           line,
         ) &&
         !/歷史|移除|已刪除|retired|historical|grep|禁止/.test(line)
@@ -312,27 +313,58 @@ const unresolvedKinds = new Set([
   "factory_caller",
 ]);
 
-function registrations(source: ts.SourceFile) {
+function registrations(source: ts.SourceFile, issues: string[]) {
   const registered: { action: string; line: number }[] = [];
   for (const statement of source.statements) {
     if (
       !ts.isClassDeclaration(statement) ||
       statement.name?.text !== "VoiceBookingController" ||
-      !ts
-        .getDecorators(statement)
-        ?.some(
-          (d) => d.expression.getText() === 'Controller("callcenter/voice")',
+      !ts.getDecorators(statement)?.some(({ expression }) => {
+        if (
+          !ts.isCallExpression(expression) ||
+          expression.expression.getText() !== "Controller"
         )
+          return false;
+        const path = expression.arguments[0];
+        return (
+          path &&
+          ts.isStringLiteralLike(path) &&
+          path.text === "callcenter/voice"
+        );
+      })
     )
       continue;
     for (const member of statement.members) {
       if (!ts.isMethodDeclaration(member) || !member.body) continue;
       for (const decorator of ts.getDecorators(member) ?? []) {
         const call = decorator.expression;
-        if (!ts.isCallExpression(call) || call.expression.getText() !== "Post")
+        if (
+          !ts.isCallExpression(call) ||
+          !/^(Get|Post|Put|Patch|Delete|All)$/.test(call.expression.getText())
+        )
           continue;
         const arg = call.arguments[0];
-        if (!arg || !ts.isStringLiteralLike(arg)) continue;
+        if (!arg) continue;
+        const paths = ts.isArrayLiteralExpression(arg) ? arg.elements : [arg];
+        for (const path of paths) {
+          // Do not interpret expressions or execute a candidate to resolve them.
+          if (
+            !ts.isStringLiteralLike(path) ||
+            (patterns.route.test(path.text) &&
+              !patterns.route.test(path.getText()))
+          ) {
+            issues.push(
+              "unresolved_registration:" +
+                (source.getLineAndCharacterOfPosition(path.getStart()).line +
+                  1),
+            );
+          }
+        }
+        if (
+          call.expression.getText() !== "Post" ||
+          !ts.isStringLiteralLike(arg)
+        )
+          continue;
         const action = actions.find((name) => arg.text === prefix + name);
         if (action)
           registered.push({
@@ -349,6 +381,22 @@ export function auditReferences(files: ReadonlyMap<string, string>) {
   const references: Reference[] = [];
   const issues: string[] = [];
   const sources = new Map([...files].filter(([file]) => sourceFile.test(file)));
+  const roots = [
+    "apps/api/src/",
+    "apps/voice-media-worker/src/",
+    "packages/contracts/src/",
+    "apps/ops-console-web/app/",
+    "apps/ops-console-web/components/",
+    "apps/ops-console-web/lib/",
+    "tests/",
+  ].map((root) => {
+    const count = [...sources.keys()].filter(
+      (file) => file.startsWith(root) && sources.get(file)!.trim(),
+    ).length;
+    if (!count) issues.push("empty_source_root:" + root);
+    return { root, count };
+  });
+  if (!files.has("tsconfig.json")) issues.push("missing_tsconfig");
   const tsconfig = JSON.parse(files.get("tsconfig.json") ?? "{}");
   const retired = analyzeFactoryCallers(
     sources,
@@ -394,6 +442,7 @@ export function auditReferences(files: ReadonlyMap<string, string>) {
   );
   const pbxRegistrations = registrations(
     parseSource(controller, files.get(controller) ?? ""),
+    issues,
   );
   for (const action of actions)
     if (pbxRegistrations.filter((r) => r.action === action).length !== 1)
@@ -439,6 +488,7 @@ export function auditReferences(files: ReadonlyMap<string, string>) {
   }
   const unresolved = references.filter((r) => unresolvedKinds.has(r.kind));
   return {
+    roots,
     references,
     unresolved,
     issues,
