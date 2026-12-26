@@ -524,7 +524,7 @@ test("only a manual D2 job can read approvals, with one protected environment an
   assert.equal(d2Job.match(/^ +run:/gmu).length, 3);
   assert.equal(
     scripts(d2Job)[2].trim(),
-    "node controller/tests/e2e/voice-audio/ci/d2-approval.mjs",
+    "node controller/tests/e2e/voice-audio/run.mjs --d2-preflight",
   );
   assert.deepEqual(
     d2Job.match(/^.*\$\{\{.*$/gmu).map((line) => line.trim()),
@@ -981,7 +981,14 @@ function delivered(exists, sources) {
       exists("tests/e2e/voice-audio/asterisk/isolated/run-isolated.sh"),
     COMPOSE: () =>
       exists(".github/workflows/voice-audio-e2e.yml") &&
-      drivesCalls(sources.wiring),
+      drivesCalls(sources.wiring) &&
+      // A controller preflight never starts the candidate. Require the
+      // actual execution command separately from --d2-preflight.
+      sources.d2Commands.some((command) =>
+        /^node (?:controller\/)?tests\/e2e\/voice-audio\/run\.mjs --candidate "\$CANDIDATE_SHA" --profile "\$PROFILE" --control \S+ --scope \S+$/mu.test(
+          command,
+        ),
+      ),
     FAULT: () => sources.faultCallers.some(wiresFault),
     RTP: () => exists("tests/e2e/voice-audio/rtp/run-isolated.sh"),
     SCENARIO: () => exists("tests/e2e/voice-audio/scenario/call-source.mjs"),
@@ -1035,6 +1042,7 @@ const actualInputs = () => ({
   exists: (path) => existsSync(join(repoRoot, path)),
   sources: {
     wiring,
+    d2Commands: scripts(d2Job),
     faultCallers: listSourceFiles(voiceDir)
       .filter((path) => !path.endsWith("faults/fault-boundaries.mjs"))
       .map((path) => readFileSync(path, "utf8")),
@@ -1070,6 +1078,9 @@ function moduleInputs(missing = ["COMPOSE", "FAULT"]) {
     exists: (path) =>
       !(missing.includes("COMPOSE") && path.endsWith("voice-audio-e2e.yml")),
     sources: {
+      d2Commands: [
+        'node tests/e2e/voice-audio/run.mjs --candidate "$CANDIDATE_SHA" --profile "$PROFILE" --control control.json --scope scope.json',
+      ],
       wiring: missing.includes("COMPOSE") ? wired([]) : FULLY_WIRED,
       faultCallers: missing.includes("FAULT") ? [] : [ADAPTER],
     },
@@ -1134,13 +1145,14 @@ for (const [name, partial] of partlyWired) {
   });
 }
 
-test("run.mjs has the three isolated stages, so COMPOSE is still missing", () => {
-  assert.deepEqual(
-    Object.keys(wiring.stageFactories),
-    REQUIRED_STAGE_IDS.slice(0, 3),
-  );
-  assert.equal(wiring.driveCall, undefined);
-  assert.equal(drivesCalls(wiring), false);
+test("all four factories and the driver are wired, but preflight alone cannot retire COMPOSE", () => {
+  assert.deepEqual(Object.keys(wiring.stageFactories), REQUIRED_STAGE_IDS);
+  assert.equal(drivesCalls(wiring), true);
+  const input = moduleInputs([]);
+  input.sources.d2Commands = scripts(d2Job);
+  assert.deepEqual(checkMissingModules(input), [
+    "COMPOSE: required files absent but not listed missing",
+  ]);
 });
 
 test("a module whose files are absent but is not listed fails", () => {

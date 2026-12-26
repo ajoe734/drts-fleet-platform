@@ -203,7 +203,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           D2_CONTROL: ${{ secrets.VOICE_AUDIO_D2_CONTROL }}
         run: |
-          node controller/tests/e2e/voice-audio/ci/d2-approval.mjs
+          node controller/tests/e2e/voice-audio/run.mjs --d2-preflight
       - uses: actions/upload-artifact@v4
         with:
           name: voice-audio-d2-preflight-${{ inputs.candidate_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
