@@ -462,6 +462,19 @@ const refusals = {
       observation.sessions = [];
     },
   ],
+  "an acknowledgement without the tools": [
+    "session_not_acknowledged",
+    ({ observation }) => {
+      for (const session of observation.sessions)
+        delete session.tool_schema_sha256;
+    },
+  ],
+  "a tool call before the acknowledgement": [
+    "tool_before_session",
+    ({ observation }) => {
+      for (const session of observation.sessions) session.after_sequence = 99;
+    },
+  ],
   "a loopback provider": [
     "endpoint_host_mismatch",
     ({ observation }) => {
@@ -540,6 +553,14 @@ const refusals = {
     "unmatched_api_request",
     ({ exchanges }) => exchanges.push(structuredClone(exchanges[0])),
   ],
+  "an API request beside the model's calls": [
+    "unmatched_api_request",
+    ({ exchanges }) => {
+      const other = structuredClone(exchanges[0]);
+      other.context.providerCallId = "1:call-2";
+      exchanges.push(other);
+    },
+  ],
   "no API request": [
     "unmatched_api_request",
     ({ exchanges }) => exchanges.pop(),
@@ -548,6 +569,12 @@ const refusals = {
     "foreign_voice_session",
     (facts) => {
       facts.voiceSessionId = "another-session";
+    },
+  ],
+  "a request to the API session of another call": [
+    "foreign_voice_session",
+    ({ exchanges }) => {
+      exchanges[0].session_id = "another-session";
     },
   ],
   "a request context of another call": [
@@ -562,6 +589,18 @@ const refusals = {
       observation.events = observation.events
         .filter(({ event_type }) => event_type !== "tool_result_sent")
         .map((record, at) => ({ ...record, sequence: at + 1 }));
+    },
+  ],
+  "a result beside the model's calls": [
+    "unmatched_tool_result",
+    ({ observation }) => {
+      const { events } = observation;
+      const at = events.findIndex(
+        ({ event_type }) => event_type === "tool_result_sent",
+      );
+      const other = { ...events[at], call_id_sha256: id("other") };
+      events.splice(at + 1, 0, other);
+      events.forEach((record, index) => (record.sequence = index + 1));
     },
   ],
   "a result for another call": [
@@ -759,6 +798,7 @@ test("a second Worker and a lost one are lasting failures, an ordinary close is 
   await speak(ordinary.port, hello("key"));
   await settle();
   await ordinary.close();
+  await settle(); // The Worker's socket reports its end after the server's.
   assert.deepEqual(ordinary.observation.failures, []);
 });
 
@@ -1316,6 +1356,18 @@ const failedCalls = {
   "a confirmation on the session": [
     "side_effect",
     { slot: { confirmation_id: "confirmation" } },
+  ],
+  // Without waiting for an answer that cannot be observed any more.
+  "a Worker that is lost before its result": [
+    "worker_lost",
+    {
+      answering: ({ observation: { events, failures } }) => {
+        events.length = events.findIndex(
+          ({ event_type }) => event_type === "tool_result_sent",
+        );
+        failures.push("worker_lost");
+      },
+    },
   ],
   "a silent caller": ["no_question_audio", { capture: { question: [] } }],
   "an answer that nobody hears": [
