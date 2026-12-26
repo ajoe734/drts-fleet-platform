@@ -151,6 +151,7 @@ function fixture(t, real = false) {
     heard: script,
     plays: [],
     pins: 0,
+    exchanges: [],
   };
   const caller = materials.bind({
     directory,
@@ -163,13 +164,18 @@ function fixture(t, real = false) {
     signal: abort.signal,
     ua: { play: (media) => state.plays.push(media) },
     currentPlayback: () => playback,
-    readSlot: async (c) => (c === channel ? slot : null),
-    capturePresentation: async () => pinned,
-    beforeAnswer: async (c, armed) => {
-      assert.equal(c, channel);
-      assert.equal(armed.session, sessionId);
-      state.pins++;
-      await state.duringPin?.();
+    observer: state,
+    modules: {
+      readSlot: async (run, fixture, c) => (c === channel ? slot : null),
+      capturePresentation: async () => pinned,
+    },
+    readback: {
+      beforeAnswer: async (c, armed) => {
+        assert.equal(c, channel);
+        assert.equal(armed.session, sessionId);
+        state.pins++;
+        await state.duringPin?.();
+      },
     },
     intent: () => state.answer,
     simulateRecognition: real
@@ -264,6 +270,16 @@ function fixture(t, real = false) {
         },
       },
     });
+    state.exchanges.push(
+      {
+        kind: "tool_execution",
+        session_id: sessionId,
+        name: "present_confirmation",
+        context: { voiceSessionId: sessionId },
+        data: { outcome: "ok", data: playback.present },
+      },
+      playback.ack,
+    );
   }
   return Object.assign(state, caller, { receive });
 }
@@ -379,4 +395,280 @@ test("explicit refusal, correction or unclear decision cannot select B01 consent
     else assert.equal(row.reason, "missing_branch_audio");
     assert.notEqual(row.transcoded_sha256, confirm.sha256);
   }
+});
+
+for (const [name, change, reason] of [
+  ["duplicate ACK", (s) => s.exchanges.push(s.playback.ack), "unbound_call"],
+  ["ACK before presentation", (s) => s.exchanges.reverse(), "unbound_call"],
+  [
+    "rejected tool",
+    (s) => (s.exchanges[0].data.outcome = "rejected"),
+    "unbound_call",
+  ],
+  [
+    "wrong context",
+    (s) => (s.exchanges[0].context.voiceSessionId = "other"),
+    "unbound_call",
+  ],
+  [
+    "replacement during ASR",
+    (s) => (s.duringRecognition = () => s.exchanges.push(s.exchanges[0])),
+    "turn_changed",
+  ],
+  [
+    "intent change during ASR",
+    (s) => (s.duringRecognition = () => (s.answer = "reject")),
+    "turn_changed",
+  ],
+  ["wrong SIP dialog", (s) => (s.frames[0].callId = "other"), "unbound_call"],
+  [
+    "another call heard it",
+    (s) => (s.playback.callId = "other"),
+    "unbound_call",
+  ],
+  [
+    "another session",
+    (s) => (s.slot.voice_session_id = "other"),
+    "unbound_session",
+  ],
+  ["another DB call", (s) => (s.slot.call_id = "other"), "unbound_session"],
+  ["handoff", (s) => (s.slot.handoff_queued = true), "unbound_session"],
+  ["old input epoch", (s) => s.slot.input_epoch++, "unbound_session"],
+  [
+    "wrong request clip",
+    (s) => (s.frames.at(-3).sha256 = confirm.sha256),
+    "incomplete_playback",
+  ],
+  [
+    "speech snapshot",
+    (s) => (s.frames.at(-1).type = "speech_heard"),
+    "incomplete_playback",
+  ],
+  ["not drained", (s) => (s.playback.drained = false), "unbound_call"],
+  ["barge-in", (s) => (s.playback.interrupted = true), "unbound_call"],
+  [
+    "partial playback",
+    (s) => (s.playback.phase = "playing"),
+    "incomplete_playback",
+  ],
+  [
+    "speech before presentation",
+    (s) => (s.playback.presentedAtMs = s.playback.startedAtMs + 1),
+    "unbound_playback",
+  ],
+  [
+    "early ACK",
+    (s) => (s.playback.armedAtMs = s.playback.atMs - 1),
+    "unbound_playback",
+  ],
+  [
+    "wrong WAV",
+    (s) =>
+      (s.frames.at(-1).audio.sha256 = s.playback.audioSha256 = "0".repeat(64)),
+    "invalid_audio",
+  ],
+  [
+    "missing frames",
+    (s) => (s.frames.at(-1).audio.duration_ms += 20),
+    "invalid_audio",
+  ],
+  [
+    "truncated WAV",
+    (s) => writeFileSync(s.frames.at(-1).audio.path, wav.subarray(0, 50)),
+    "invalid_audio",
+  ],
+  ["empty ASR", (s) => (s.heard = "  "), "asr_empty"],
+  [
+    "ASR failure",
+    (s) =>
+      (s.duringRecognition = () => {
+        throw Error("private");
+      }),
+    "recognition_error",
+  ],
+  [
+    "missing word",
+    (s) => (s.heard = script.replace("松壽", "松")),
+    "readback_mismatch",
+  ],
+  [
+    "truncated speech",
+    (s) => (s.heard = script.slice(0, -3)),
+    "readback_mismatch",
+  ],
+  ["negation", (s) => (s.heard = "不要" + script), "readback_mismatch"],
+  ["other playback", (s) => (s.pinned.playbackId = "other"), "stale_proposal"],
+  ["superseded", (s) => (s.slot.active_confirmation_id = "other"), "no_branch"],
+  ["ack not armed", (s) => (s.playback.ack.data.armed = false), "no_branch"],
+  [
+    "earlier generation",
+    (s) => (s.playback.ack.data.playbackGeneration = 1),
+    "no_branch",
+  ],
+  [
+    "earlier sequence",
+    (s) => s.playback.ack.data.playbackSequence--,
+    "no_branch",
+  ],
+  [
+    "other ACK session",
+    (s) => (s.playback.ack.session_id = "other"),
+    "unbound_call",
+  ],
+  [
+    "other proposal",
+    (s) => (s.playback.present.proposal_ref = "other"),
+    "stale_proposal",
+  ],
+  [
+    "old version",
+    (s) => s.playback.present.proposal_version--,
+    "stale_proposal",
+  ],
+  [
+    "changed payload",
+    (s) => (s.proposal.payload.passengerCount = 2),
+    "wrong_booking",
+  ],
+  [
+    "unexpected luggage",
+    (s) => (s.proposal.payload.luggageCount = 1),
+    "wrong_booking",
+  ],
+  [
+    "unexpected conditions",
+    (s) => s.proposal.payload.requiredCapabilities.push("wheelchair"),
+    "wrong_booking",
+  ],
+  [
+    "scheduled",
+    (s) => (s.proposal.payload.timing.mode = "scheduled"),
+    "wrong_booking",
+  ],
+  [
+    "wrong pickup with shared ID",
+    (s) =>
+      (s.proposal.payload.pickupLocation.address.address =
+        "桃園市中壢區中山路100號"),
+    "wrong_booking",
+  ],
+  [
+    "wrong dropoff with shared ID",
+    (s) =>
+      (s.proposal.payload.dropoffLocation.address.address =
+        "桃園市中壢區中央路20號"),
+    "wrong_booking",
+  ],
+  ["expired in DB", (s) => (s.slot.proposal_current = false), "stale_proposal"],
+  [
+    "expired since read",
+    (s) =>
+      (s.playback.present.expires_at = s.proposal.expiresAt =
+        new Date(0).toISOString()),
+    "expired_proposal",
+  ],
+  ["already decided", (s) => (s.slot.decision = "reject"), "stale_proposal"],
+  [
+    "updated during recognition",
+    (s) => (s.duringRecognition = () => s.slot.session_version++),
+    "turn_changed",
+  ],
+  [
+    "more speech during pin",
+    (s) =>
+      (s.duringPin = () =>
+        s.frames.push({ type: "speech_started", id: 2, atMs: s.now })),
+    "turn_changed",
+  ],
+  [
+    "interrupt during pin",
+    (s) => (s.duringPin = () => (s.playback.interrupted = true)),
+    "turn_changed",
+  ],
+  [
+    "reject during pin",
+    (s) => (s.duringPin = () => (s.answer = "reject")),
+    "turn_changed",
+  ],
+  [
+    "another proposal during pin",
+    (s) => (s.duringPin = () => (s.slot.proposal_ref = "other")),
+    "turn_changed",
+  ],
+  ["abort", (s) => (s.duringPin = () => s.abort.abort()), "turn_changed"],
+])
+  test("synthetic guard: " + name, async (t) => {
+    const s = await open(t);
+    change(s);
+    const row = await s.reply();
+    assert.equal(row.status, "blocked");
+    assert.equal(row.reason, reason);
+    assert.equal(row.transcoded_sha256, undefined);
+    assert.equal((await s.reply()).reason, "stopped");
+    assert.doesNotMatch(
+      JSON.stringify(s.evidence()),
+      /private|@compose|松壽|heard-|\.wav/,
+    );
+  });
+
+test("even matching ASR and proposal text must satisfy the original case", async (t) => {
+  for (const [from, to, reason] of [
+    ["，預估費率依跳表計費", "", "missing_rate"],
+    [pickup, "桃園市中壢區中山路100號", "readback_conditions"],
+    [dropoff, "桃園市中壢區中央路20號", "readback_conditions"],
+    ["1 位", "2 位", "readback_conditions"],
+    ["即時", "預約", "readback_conditions"],
+    ["請問正確嗎", "改為預約嗎", "readback_conditions"],
+  ]) {
+    const s = await open(t);
+    s.heard =
+      s.proposal.authoritativeReadback =
+      s.playback.present.authoritative_readback =
+        script.replace(from, to);
+    const row = await s.reply();
+    assert.equal(row.reason, reason);
+    assert.equal(row.branch, "correct");
+    assert.equal(s.pins, 0);
+  }
+});
+
+test("a second follow-up is classified from its own audio after a full repeat", async (t) => {
+  const s = await open(t, false);
+  s.heard = "再說一次";
+  assert.equal((await s.reply()).branch, "request");
+  s.receive(false);
+  s.heard = "請問幾位";
+  const row = await s.reply();
+  assert.equal(row.speech_id, 2);
+  assert.equal(row.branch, "party");
+  assert.equal(row.reason, "missing_branch_audio");
+});
+
+test("a refusal call cannot become an approval during the dialog", async (t) => {
+  const s = fixture(t);
+  s.answer = "reject";
+  assert.equal((await s.reply()).branch, "request");
+  s.receive();
+  s.answer = "confirm";
+  assert.equal((await s.reply()).reason, "changed_intent");
+});
+
+test("payload changed during the pin even though slot IDs stayed the same", async (t) => {
+  const s = await open(t);
+  s.duringPin = () => s.proposal.payload.passengerCount++;
+  assert.equal((await s.reply()).reason, "stale_proposal");
+});
+
+test("DEV-31 retains an explicit refusal even when the formal readback lacks a rate", async (t) => {
+  const s = await open(t);
+  s.answer = "reject";
+  s.heard =
+    s.proposal.authoritativeReadback =
+    s.playback.present.authoritative_readback =
+      script.replace("，預估費率依跳表計費", "");
+  const row = await s.reply();
+  assert.equal(row.branch, "reject");
+  if (rejection)
+    assert.equal(row.transcoded_sha256, rejection.transcoded.sha256);
+  else assert.equal(row.reason, "missing_branch_audio");
 });

@@ -58,7 +58,10 @@ export async function bookingMaterials(manifest) {
       ? plan.steps.find((s) => s.turn_id === id)?.media
       : null;
     if (!media) return { ...link, reason: "missing_branch_audio" };
-    return { ...link, media };
+    const asset = playbackAssets.find(
+      (a) => a.utterance_id === media.utterance_id,
+    );
+    return { ...link, media, duration_ms: asset.transcoded.duration_ms };
   });
   return {
     playbackAssets,
@@ -132,7 +135,11 @@ function words(text) {
 }
 
 function checkSummary(script, heard, answer) {
-  if (!present(script) || words(script) !== words(heard))
+  if (
+    !present(script) ||
+    /[0-9][.,][0-9]/u.test(heard) ||
+    words(script) !== words(heard)
+  )
     return "readback_mismatch";
   const text = words(script);
   // The case requires a rate and conditions too. Do not supply missing
@@ -217,7 +224,7 @@ function questionBranch(text, next) {
     return "correct";
   if (/入口|出口|大門|大门/u.test(text)) return "entrance";
   if (/輪椅|轮椅|特殊需求|兒童座椅|儿童座椅/u.test(text)) return "needs";
-  // DEV-4 can affirm a previous location. B01 has no such permission.
+  // Only a whole-request repeat has approved audio. Do not agree with a proposed stop.
   if (
     next === "request" &&
     !/^(請|请|麻煩|麻烦)?再[說说]一次(?:完整需求)?$/u.test(words(text))
@@ -250,7 +257,8 @@ async function transcribe(bytes, signal) {
   const ear = startListening(signal);
   try {
     ear.write(bytes);
-    return await ear.finish();
+    // The whole WAV is fed after the end event, as in caller.recognize.
+    return await ear.finish(60_000);
   } finally {
     ear.stop();
   }
@@ -272,9 +280,11 @@ function bind(
     clock,
     signal,
     currentPlayback,
-    readSlot,
-    capturePresentation,
-    beforeAnswer,
+    modules,
+    run,
+    fixture,
+    readback,
+    observer,
     intent,
     simulateRecognition,
   },
@@ -287,13 +297,42 @@ function bind(
   let sent,
     busy = false,
     stopped = false;
-  const snapshot = () => structuredClone(currentPlayback());
+  const read = () => modules.readSlot(run, fixture, channel);
+  // observeBookingApi keeps successful HTTP exchanges in arrival order.
+  // Never select one of several presentations or acknowledgements by guess.
+  function snapshot() {
+    const observed = observer.exchanges.filter(
+      (e) =>
+        e.session_id === sessionId &&
+        (e.kind === "confirmation_readback" ||
+          e.name === "present_confirmation" ||
+          e.name === "respond_to_confirmation"),
+    );
+    const [presentation, ack] = observed;
+    if (
+      observed.length &&
+      (observed.length !== 2 ||
+        presentation.kind !== "tool_execution" ||
+        presentation.name !== "present_confirmation" ||
+        presentation.context?.voiceSessionId !== sessionId ||
+        presentation.data?.outcome !== "ok" ||
+        !presentation.data.data ||
+        ack.kind !== "confirmation_readback")
+    )
+      return null;
+    return structuredClone({
+      ...currentPlayback(),
+      present: presentation?.data.data,
+      ack,
+    });
+  }
   const feed = () =>
     frames.filter((f) => f.type !== "rtp" && f.type !== "speech_heard");
 
   async function step(row) {
     const first = !sent;
     const startTime = clock.now();
+    const answer = intent();
     const events = structuredClone(feed());
     const playback = snapshot();
     const [calling, answered] = events;
@@ -305,12 +344,12 @@ function bind(
       answered?.type !== "answered" ||
       answered.status !== 200 ||
       answered.atMs < calling.atMs ||
+      frames.some((f) => f.callId !== undefined && f.callId !== callId) ||
       !frames.some(
         (f) => f.type === "rtp" && f.direction === "pbx_to_ua_rtp",
       ) ||
       events.some(
         (f) =>
-          (f.callId !== undefined && f.callId !== callId) ||
           !time(f.atMs) ||
           f.atMs > startTime ||
           ![
@@ -364,8 +403,9 @@ function bind(
         playback.startedAtMs !== start.atMs ||
         playback.audioSha256 !== end.audio?.sha256 ||
         !time(playback.atMs) ||
-        playback.atMs < start.atMs ||
-        !/^[a-f0-9]{64}$/u.test(end.audio?.sha256) ||
+        playback.atMs <= start.atMs ||
+        !present(end.audio?.sha256) ||
+        !/^[a-f0-9]{64}$/u.test(end.audio.sha256) ||
         playback.atMs > startTime ||
         !Number.isSafeInteger(playback.playbackGeneration) ||
         playback.playbackGeneration < sent.generation
@@ -379,7 +419,7 @@ function bind(
       row.generation = playback.playbackGeneration;
     }
 
-    const slot = structuredClone(await readSlot(channel));
+    const slot = structuredClone(await read());
     if (
       slot?.voice_session_id !== sessionId ||
       slot.call_id !== dbCallId ||
@@ -393,6 +433,9 @@ function bind(
         "confirming",
       ].includes(slot.dialog_state) ||
       slot.handoff_queued !== false ||
+      (sent &&
+        (slot.session_version < sent.version ||
+          slot.input_epoch < sent.epoch)) ||
       !time(slot.session_version) ||
       !time(slot.input_epoch) ||
       slot.input_epoch !== playback.inputEpoch
@@ -401,6 +444,11 @@ function bind(
     row.epoch = slot.input_epoch;
     row.version = slot.session_version;
 
+    const unchanged = () =>
+      intent() === answer &&
+      !signal.aborted &&
+      isDeepStrictEqual(playback, snapshot()) &&
+      isDeepStrictEqual(events, feed());
     let question;
     if (end) {
       let bytes;
@@ -420,9 +468,11 @@ function bind(
       }
       if (!present(question) || !words(question)) return "asr_empty";
       row.recognition_sha256 = digestBytes(question);
+      if (!unchanged()) return "turn_changed";
     }
 
     const summary = slot.confirmation_state === "awaiting_answer";
+    let pinned;
     if (
       !summary &&
       (slot.confirmation_state !== "absent" ||
@@ -432,7 +482,6 @@ function bind(
     )
       return "pending_confirmation";
     const armed = armedBy(playback.ack);
-    const answer = intent();
     let branch;
     try {
       branch = nextTurn({
@@ -448,6 +497,8 @@ function bind(
       return "branch_limit";
     }
     if (!branch) return "no_branch";
+    if (sent && sent.intent !== "confirm" && answer === "confirm")
+      return "changed_intent";
     if (summary) {
       if (
         !end ||
@@ -460,7 +511,9 @@ function bind(
         playback.armedAtMs > startTime
       )
         return "unbound_playback";
-      const pinned = await capturePresentation(slot, armed);
+      pinned = structuredClone(
+        await modules.capturePresentation(run, slot, armed),
+      );
       if (!boundPresentation(slot, pinned, playback, armed))
         return "stale_proposal";
       const p = pinned.proposal;
@@ -470,13 +523,19 @@ function bind(
       row.confirmation_sha256 = digestBytes(armed.confirmation);
       row.script_sha256 = digestBytes(p.authoritativeReadback);
       row.sequence = armed.sequence;
+      row.presented_ms = playback.presentedAtMs;
+      row.completed_ms = playback.atMs;
+      row.armed_ms = playback.armedAtMs;
       if (!matchesRequest(p.payload)) {
         Object.assign(row, relation("correct"));
         return "wrong_booking";
       }
       const reason = checkSummary(p.authoritativeReadback, question, answer);
       if (reason) {
-        Object.assign(row, relation("correct"));
+        Object.assign(
+          row,
+          relation(reason === "readback_mismatch" ? "unclear" : "correct"),
+        );
         return reason;
       }
       if (answer !== branch)
@@ -487,33 +546,38 @@ function bind(
     if (!choice) return "no_branch";
     Object.assign(row, relation(branch));
     if (!choice.media) return choice.reason;
+    const expires = Date.parse(playback.present?.expires_at);
+    const inTime = () => expires > Date.now() + choice.duration_ms;
     if (summary) {
-      if (!(Date.parse(playback.present.expires_at) > Date.now()))
-        return "expired_proposal";
-      await beforeAnswer(channel, armed);
+      if (!unchanged()) return "turn_changed";
+      if (!inTime()) return "expired_proposal";
+      await readback.beforeAnswer(channel, armed);
+      // readSlot does not project the addresses or other payload fields.
+      // Recheck the repository record as well as the slot after the hook.
+      const current = await modules.capturePresentation(run, slot, armed);
+      if (!isDeepStrictEqual(current, pinned)) return "stale_proposal";
     }
     // ASR, evidence capture and DB reads can all yield to a new input,
     // cancellation, handoff or superseding proposal. Consume only once.
-    const latest = await readSlot(channel);
+    const latest = await read();
     const now = clock.now();
     if (
       !isDeepStrictEqual(slot, latest) ||
-      !isDeepStrictEqual(playback, snapshot()) ||
-      !isDeepStrictEqual(events, feed()) ||
-      intent() !== answer ||
-      signal.aborted ||
+      !unchanged() ||
       !time(now) ||
       now < startTime
     )
       return "turn_changed";
-    if (summary && !(Date.parse(playback.present.expires_at) > Date.now()))
-      return "expired_proposal";
+    if (summary && !inTime()) return "expired_proposal";
     const media = choice.media;
     row.original_sha256 = media.original_sha256;
     row.transcoded_sha256 = media.transcoded_sha256;
     row.at_ms = now;
     sent = {
       cursor: events.length,
+      intent: answer,
+      version: slot.session_version,
+      epoch: slot.input_epoch,
       atMs: now,
       sha: media.transcoded_sha256,
       lastId: events.at(-1).id ?? 0,
