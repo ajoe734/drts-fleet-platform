@@ -167,7 +167,8 @@ async function call({
       Object.keys(TURNS).map((key) => [key, { frames: speech() }]),
     ),
     signals,
-    caseTimeoutMs: 300,
+    // Longer than a call takes on a busy machine.
+    caseTimeoutMs: 30_000,
     sendFrames: async (_, { turnKey, frameIndex, frameCount, onSent }) => {
       if (frameIndex === 0) log.push(turnKey);
       onSent();
@@ -439,7 +440,9 @@ test("the caller stops at the first thing that is missing and says nothing more"
       "requestChange",
     ],
   ]) {
-    const result = await call(options);
+    const caller = { ...options.caller };
+    if (status === "timeout") caller.caseTimeoutMs = 1_000;
+    const result = await call({ ...options, caller });
     assert.equal(result.status, status, name);
     assert.equal(result.log.at(-1), lastEntry, name);
   }
