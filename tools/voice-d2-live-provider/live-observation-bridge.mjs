@@ -1,4 +1,8 @@
-import { validateEvidenceEvent } from "./offline-contract.mjs";
+import {
+  isPendingOperationAnswer,
+  isTerminalReceiptAnswer,
+  validateEvidenceEvent,
+} from "./offline-contract.mjs";
 import { hashOpaqueId } from "./budget-and-privacy.mjs";
 
 const AUDIBLE_RMS_THRESHOLD = 0.01;
@@ -256,9 +260,12 @@ function isConfirmedCommit(obs, preparedOperations) {
  *   only when real `/handoffs` traffic or periodic `attachPbxHandoffWorker`
  *   `GET /callcenter/voice/sessions/:id` polling (>=2 polls spanning >=2s) is
  *   observed after `session_opened`.
- * - For VA-R05, emits `operation_accepted`, `caller_interrupted`,
- *   `output_fenced` (real `FLUSH_MEDIA`), and `terminal_receipt_observed` only
- *   when each corresponding real boundary event actually occurs in order.
+ * - For VA-R05, records each of `operation_accepted`, `caller_interrupted`,
+ *   `output_fenced` (real `FLUSH_MEDIA`) and `terminal_receipt_observed` once,
+ *   when it happens and with the ids it really carried. The receipt is the
+ *   first final one of the accepted operation, even when it is too early to
+ *   count: scenario-evaluator.mjs judges the order, and skipping an early
+ *   receipt here would let a later repeat of it pass as the late one.
  */
 export function createLiveObservationBridge({
   startedAtMs = Date.now(),
@@ -296,6 +303,10 @@ export function createLiveObservationBridge({
   // connection, never to whichever case merely happens to be active when
   // it arrives.
   const connectionCaseId = new Map();
+  // media connection -> the voice session the worker created it for, both
+  // hashed. The ExternalMedia request is the one observation naming both.
+  // null marks a connection claimed by two sessions.
+  const mediaSessionByConnection = new Map();
   // Kept apart from `timeline`: job-runner.mjs hands it to the evaluator
   // through getState(), and it never reaches timeline.json.
   const mediaAttach = createMediaAttachTracker();
@@ -320,6 +331,33 @@ export function createLiveObservationBridge({
     return validated;
   }
 
+  /** Event ids of a media connection: itself, and the session it serves. */
+  function mediaBinding(connectionId) {
+    if (!connectionId) return {};
+    const connection = hashOpaqueId(connectionId);
+    const session = mediaSessionByConnection.get(connection);
+    return {
+      correlation_sha256: connection,
+      ...(session ? { session_sha256: session } : {}),
+    };
+  }
+
+  function recordOperationEvent(eventType, obs) {
+    recordEvent({
+      case_id: obs.case_id,
+      event_type: eventType,
+      ...(isHexDigest(obs.call_id_sha256)
+        ? { correlation_sha256: obs.call_id_sha256 }
+        : {}),
+      ...(isHexDigest(obs.session_sha256)
+        ? { session_sha256: obs.session_sha256 }
+        : {}),
+      ...(isHexDigest(obs.operation_ref_sha256)
+        ? { operation_ref_sha256: obs.operation_ref_sha256 }
+        : {}),
+    });
+  }
+
   function ensureCase(caseId) {
     let state = caseState.get(caseId);
     if (!state) {
@@ -334,7 +372,8 @@ export function createLiveObservationBridge({
         toolResultSentEmitted: false,
         sessionReadPolls: [],
         handoffObservedEmitted: false,
-        operationAcceptedObserved: false,
+        // The answer that left the operation open, once one was seen.
+        acceptedOperation: null,
         callerInterruptedObserved: false,
         outputFencedEmitted: false,
         terminalReceiptEmitted: false,
@@ -603,7 +642,10 @@ export function createLiveObservationBridge({
               state.expiredJob &&
               propHash &&
               propHash !== state.expiredJob.expiredProposalHash &&
-              sameJobIdentity({ taskHash, operationHash: opHash }, state.expiredJob)
+              sameJobIdentity(
+                { taskHash, operationHash: opHash },
+                state.expiredJob,
+              )
             ) {
               state.repreparedProposals.set(propHash, {
                 taskHash,
@@ -617,7 +659,9 @@ export function createLiveObservationBridge({
             const propHash = isHexDigest(taggedObs.proposal_ref_sha256)
               ? taggedObs.proposal_ref_sha256
               : null;
-            const knownJob = propHash ? state.proposalToJob.get(propHash) : null;
+            const knownJob = propHash
+              ? state.proposalToJob.get(propHash)
+              : null;
             const taskHash =
               knownJob?.taskHash ??
               (isHexDigest(taggedObs.task_ref_sha256)
@@ -663,37 +707,24 @@ export function createLiveObservationBridge({
 
           // packages/contracts/src/voice-agent-tools.ts voiceToolOutcomeSchema
           // allows "pending", never "accepted".
-          if (targetCaseId === "VA-R05" && taggedObs.outcome === "pending") {
-            if (!state.operationAcceptedObserved) {
-              state.operationAcceptedObserved = true;
-              const opCorr =
-                taggedObs.receipt_sha256 ??
-                taggedObs.call_id_sha256 ??
-                taggedObs.session_sha256;
-              recordEvent({
-                case_id: targetCaseId,
-                event_type: "operation_accepted",
-                ...(opCorr ? { correlation_sha256: opCorr } : {}),
-              });
+          if (targetCaseId === "VA-R05") {
+            const accepted = state.acceptedOperation;
+            if (!accepted) {
+              if (isPendingOperationAnswer(taggedObs)) {
+                state.acceptedOperation = taggedObs;
+                recordOperationEvent("operation_accepted", taggedObs);
+              }
+            } else if (
+              !state.terminalReceiptEmitted &&
+              isTerminalReceiptAnswer(taggedObs) &&
+              isHexDigest(taggedObs.session_sha256) &&
+              isHexDigest(taggedObs.operation_ref_sha256) &&
+              taggedObs.session_sha256 === accepted.session_sha256 &&
+              taggedObs.operation_ref_sha256 === accepted.operation_ref_sha256
+            ) {
+              state.terminalReceiptEmitted = true;
+              recordOperationEvent("terminal_receipt_observed", taggedObs);
             }
-          } else if (
-            targetCaseId === "VA-R05" &&
-            state.operationAcceptedObserved &&
-            state.callerInterruptedObserved &&
-            !state.terminalReceiptEmitted &&
-            (taggedObs.outcome === "ok" ||
-              taggedObs.outcome === "completed" ||
-              taggedObs.outcome === "succeeded") &&
-            taggedObs.has_receipt === true
-          ) {
-            state.terminalReceiptEmitted = true;
-            const rcptCorr =
-              taggedObs.receipt_sha256 ?? taggedObs.call_id_sha256;
-            recordEvent({
-              case_id: targetCaseId,
-              event_type: "terminal_receipt_observed",
-              ...(rcptCorr ? { correlation_sha256: rcptCorr } : {}),
-            });
           }
         }
         return;
@@ -984,15 +1015,26 @@ export function createLiveObservationBridge({
       recordEvent({
         case_id: targetCaseId,
         event_type: "caller_interrupted",
-        ...(connectionId
-          ? { correlation_sha256: hashOpaqueId(connectionId) }
-          : {}),
+        ...mediaBinding(connectionId),
       });
     },
 
     onAriObservation(ariObs) {
       if (!ariObs || typeof ariObs !== "object") return;
       mediaAttach.onAriObservation(ariObs, activeCaseId);
+      if (
+        ariObs.kind === "ari_external_media_created" &&
+        ariObs.connection_id &&
+        ariObs.session_id
+      ) {
+        const connection = hashOpaqueId(ariObs.connection_id);
+        const session = hashOpaqueId(ariObs.session_id);
+        const known = mediaSessionByConnection.get(connection);
+        mediaSessionByConnection.set(
+          connection,
+          known === undefined || known === session ? session : null,
+        );
+      }
       const targetCaseId = activeCaseId;
       if (!targetCaseId) return;
       const state = ensureCase(targetCaseId);
@@ -1013,9 +1055,7 @@ export function createLiveObservationBridge({
         recordEvent({
           case_id: targetCaseId,
           event_type: "output_fenced",
-          ...(ariObs.connection_id
-            ? { correlation_sha256: hashOpaqueId(ariObs.connection_id) }
-            : {}),
+          ...mediaBinding(ariObs.connection_id),
         });
       }
     },
@@ -1049,7 +1089,7 @@ export function createLiveObservationBridge({
     },
 
     hasOperationAccepted(caseId) {
-      return caseState.get(caseId)?.operationAcceptedObserved === true;
+      return Boolean(caseState.get(caseId)?.acceptedOperation);
     },
 
     hasSessionOpened(caseId) {

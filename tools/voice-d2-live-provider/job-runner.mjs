@@ -1318,8 +1318,11 @@ async function runJob() {
             let activeConnectionId = null;
             let bargeInSent = false;
             const triggerBargeInOnce = async () => {
+              // Interrupting before the operation is pending proves nothing,
+              // and there is only one interruption to spend.
               if (
                 bargeInSent ||
+                !bridge.hasOperationAccepted(caseId) ||
                 !activeConnectionId ||
                 !bargeInSynth ||
                 bargeInSynth.frames.length === 0
