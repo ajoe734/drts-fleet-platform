@@ -173,9 +173,9 @@ const readBaseline = `
 //
 // The server looks for a circle once, when somebody has waited for a second,
 // and fails whoever looked. That has to be the API, also on a busy server. So
-// the fixture joins in neither at the start of that second nor at its end, and
-// it stops waiting before the server would look for it, or for anybody who
-// shared the replacement after this was asked.
+// the fixture joins in only in the second half of that second, and not at its
+// very end. It stops waiting before the server would look for it, or for
+// anybody who shared the replacement after this was asked.
 const contestRefusal = ({ begun, session, proposal }) => `
   SET LOCAL statement_timeout = '900ms';
   SELECT to_jsonb(count(*)::int) FROM (
@@ -190,7 +190,7 @@ const contestRefusal = ({ begun, session, proposal }) => `
       JOIN pg_locks waiting ON waiting.pid = answer.pid AND NOT waiting.granted
         AND waiting.transactionid = pg_current_xact_id_if_assigned()::xid
         AND clock_timestamp() - waiting.waitstart
-          BETWEEN interval '400 milliseconds' AND interval '800 milliseconds'
+          BETWEEN interval '500 milliseconds' AND interval '900 milliseconds'
       WHERE s.voice_session_id = :'session'::uuid
         AND p.proposal_ref = :'proposal'
         AND -age(answer.transactionid) > ${begun}

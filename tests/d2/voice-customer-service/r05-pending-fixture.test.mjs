@@ -2986,7 +2986,7 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
       // may be so late that it is the other one's turn.
       const [first, second] = waiting;
       assert.equal(first.role, apiRole);
-      assert.ok(second.since - first.since > 0.35);
+      assert.ok(second.since - first.since > 0.45);
       assert.ok(second.since - first.since < 0.95);
       assert.equal((await answer).outcome, "pending");
     }),
