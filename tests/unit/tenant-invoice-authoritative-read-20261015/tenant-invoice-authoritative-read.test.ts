@@ -235,6 +235,17 @@ async function createAuthoritativeReadHarness(options?: {
       return { rows: [], rowCount: 1 };
     }
 
+    if (sql.includes("jsonb_array_elements(invoices.record->'lines')")) {
+      const [requestedTenantId, orderIds] = values as [string, string[]];
+      return {
+        rows: [...state.persistedInvoices.values()]
+          .filter((invoice) => invoice.tenantId === requestedTenantId)
+          .flatMap((invoice) => invoice.lines)
+          .filter((line) => orderIds.includes(line.orderId))
+          .map((line) => ({ order_id: line.orderId })),
+      };
+    }
+
     if (
       sql.includes("FROM billing.phase1_tenant_invoices") &&
       sql.includes("WHERE tenant_id = $1 AND invoice_id = $2")

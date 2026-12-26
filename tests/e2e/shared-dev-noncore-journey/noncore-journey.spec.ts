@@ -1217,8 +1217,8 @@ async function submitInvoice(
 
 /**
  * One ordinary tenant invoice for these orders, read back on both sites. The
- * period starts at the first completion, not at a rounded minute: an earlier
- * case would otherwise be billed a second time.
+ * period starts at the first completion, not at a rounded minute, to keep other
+ * work of this tenant off it.
  */
 async function invoice(
   journey: Journey,
@@ -1283,9 +1283,39 @@ async function invoice(
     async () => {
       const again = await submitInvoice(journey, page, periodStart, periodEnd);
       demand(again === invoiceId, "INVOICE_REPEATED");
-      await page.context().close();
       return (await invoicesFor(journey, issued.periodStart, issued.periodEnd))
         .length;
+    },
+  );
+  const timesInvoiced = await journey.step(
+    "tenant sends the same trips with a later end",
+    async () => {
+      try {
+        // An invoice may only open here if it bills other work than ours.
+        await submitInvoice(journey, page, periodStart, periodEnd + 1);
+      } catch (error) {
+        const refused =
+          error instanceof JourneyStop &&
+          error.code === "INVOICE_API_REFUSED" &&
+          error.facts.apiCode === "VALIDATION_ERROR";
+        if (!refused) throw error;
+      }
+      await page.context().close();
+      const { items } = await journey.api("tenant", "/api/tenant/invoices");
+      const billed = (items as Data[]).flatMap((item) =>
+        (item.lines as Data[]).map((line) => line.orderId as string),
+      );
+      const times = new Map(
+        orders.map(({ done: { orderId } }) => [
+          orderId,
+          billed.filter((id) => id === orderId).length,
+        ]),
+      );
+      demand(
+        [...times.values()].every((count) => count === 1),
+        "ORDER_BILLED_TWICE",
+      );
+      return times;
     },
   );
   const lines = issued.lines as Data[];
@@ -1379,6 +1409,7 @@ async function invoice(
         otherLineCount,
         linesSumToTotal,
         invoicesForPeriod,
+        timesInvoiced: timesInvoiced.get(orderId)!,
         tenantPageRead: true,
         opsPageRead: true,
       },

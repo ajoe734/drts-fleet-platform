@@ -235,6 +235,8 @@ export type OrderReceipt = {
     linesSumToTotal: boolean;
     /** Invoices of this period after the same form was sent a second time. */
     invoicesForPeriod: number;
+    /** Lines with this order on all invoices, after sending a later end too. */
+    timesInvoiced: number;
     tenantPageRead: boolean;
     opsPageRead: boolean;
   };
@@ -339,6 +341,7 @@ function orderProblems(order: OrderReceipt): string[] {
   )
     problems.push("INVOICE_PERIOD_MISSES_ORDER");
   if (bill?.invoicesForPeriod !== 1) problems.push("INVOICE_REPEATED");
+  if (bill?.timesInvoiced !== 1) problems.push("ORDER_BILLED_TWICE");
   return problems;
 }
 

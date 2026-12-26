@@ -89,6 +89,7 @@ const order = (
       otherLineCount: 0,
       linesSumToTotal: true,
       invoicesForPeriod: 1,
+      timesInvoiced: 1,
       tenantPageRead: true,
       opsPageRead: true,
     },
@@ -391,6 +392,16 @@ describe("one case", () => {
       "a period that was not sent again",
       (o) => delete (o.invoice as Partial<typeof o.invoice>).invoicesForPeriod,
       "INVOICE_REPEATED",
+    ],
+    [
+      "a trip billed again with a later end",
+      (o) => (o.invoice.timesInvoiced = 2),
+      "ORDER_BILLED_TWICE",
+    ],
+    [
+      "trips that were not sent with a later end",
+      (o) => delete (o.invoice as Partial<typeof o.invoice>).timesInvoiced,
+      "ORDER_BILLED_TWICE",
     ],
     [
       "the other direction",
