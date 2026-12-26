@@ -26,21 +26,49 @@ const [part, parts] = (process.env.LINE_ECHO_PART ?? "0/1")
 // their sorted order stable: new corpus clips must not change seeded picks or
 // the hands-free prompt indices. Missing calibration samples are an error.
 const seeds = [
-  "b01-confirm", "b01-instant-booking", "b02-confirm", "b02-reservation",
-  "b03-change", "b03-confirm", "b04-cancel", "b04-confirm",
-  "c02-booking-request", "c02-confirm", "c03-confirm", "c03-correction",
-  "c04-correction", "c05-confirm", "g01-district", "g01-intersection",
-  "g04-mall", "g05-emergency-side", "g05-hospital-outside",
-  "h05-withdraw-handoff", "h08-request-handoff", "l01-booking-confirm",
-  "l01-booking-correction", "l01-pickup", "l02-fee-question", "l02-resume",
-  "l03-change-not-cancel", "l05-change-time", "l05-lost-item-confirm",
-  "l05-lost-item", "l05-resume-confirm", "l06-cancel-later", "l06-confirm",
-  "l07-driver-cancel-question", "l08-eta-again", "l08-eta",
-  "l09-goodbye", "r05-barge-in",
+  "b01-confirm",
+  "b01-instant-booking",
+  "b02-confirm",
+  "b02-reservation",
+  "b03-change",
+  "b03-confirm",
+  "b04-cancel",
+  "b04-confirm",
+  "c02-booking-request",
+  "c02-confirm",
+  "c03-confirm",
+  "c03-correction",
+  "c04-correction",
+  "c05-confirm",
+  "g01-district",
+  "g01-intersection",
+  "g04-mall",
+  "g05-emergency-side",
+  "g05-hospital-outside",
+  "h05-withdraw-handoff",
+  "h08-request-handoff",
+  "l01-booking-confirm",
+  "l01-booking-correction",
+  "l01-pickup",
+  "l02-fee-question",
+  "l02-resume",
+  "l03-change-not-cancel",
+  "l05-change-time",
+  "l05-lost-item-confirm",
+  "l05-lost-item",
+  "l05-resume-confirm",
+  "l06-cancel-later",
+  "l06-confirm",
+  "l07-driver-cancel-question",
+  "l08-eta-again",
+  "l08-eta",
+  "l09-goodbye",
+  "r05-barge-in",
 ] as const;
 for (const name of seeds) {
   const file = `tests/fixtures/voice-audio-e2e/seeds/${name}.ulaw`;
-  if (!statSync(file).isFile()) throw new Error(`Missing echo calibration sample: ${file}`);
+  if (!statSync(file).isFile())
+    throw new Error(`Missing echo calibration sample: ${file}`);
 }
 
 const BACKGROUNDS = {
