@@ -350,6 +350,17 @@ export function createLiveObservationBridge({
     };
   }
 
+  /** For the evaluator only. Nothing that comes later takes it back. */
+  function recordOutputNotFenced(state) {
+    if (state.outputNotFenced) return;
+    state.outputNotFenced = true;
+    evaluationEvents.push({
+      case_id: state.caseId,
+      event_type: "output_not_fenced",
+      elapsed_ms: elapsedMs(),
+    });
+  }
+
   function recordOperationEvent(eventType, obs, operationRefHash) {
     recordEvent({
       case_id: obs.case_id,
@@ -384,6 +395,9 @@ export function createLiveObservationBridge({
         acceptedOperation: null,
         callerInterruptedObserved: false,
         outputFencedEmitted: false,
+        // The provider began to answer what the caller interrupted with.
+        interruptionAnswered: false,
+        outputNotFenced: false,
         // A confirmation readback was asked for and has not flushed yet.
         readbackFlushExpected: false,
         terminalReceiptEmitted: false,
@@ -935,6 +949,17 @@ export function createLiveObservationBridge({
 
       if (side) return;
 
+      // OpenAI names every response it creates. Gemini does not, and there only
+      // a tool call shows that a new turn has begun.
+      if (
+        state.callerInterruptedObserved &&
+        (event.event_type === "response_created" ||
+          (event.provider === "gemini_vertex" &&
+            event.event_type === "arguments_complete"))
+      ) {
+        state.interruptionAnswered = true;
+      }
+
       // `session_reconnected` has no wire-level equivalent of its own --
       // native-provider-observation.ts only ever hands out a NEW
       // connection_sha256 together with provider_connected on reconnect.
@@ -988,15 +1013,10 @@ export function createLiveObservationBridge({
       return state.conversationConnection;
     },
 
-    onAriOutboundAudio({ caseId, connectionId, rms }) {
+    onAriOutboundAudio({ caseId, connectionId, rms, audible_parts: parts }) {
       const targetCaseId = caseId ?? activeCaseId;
-      if (
-        !targetCaseId ||
-        typeof rms !== "number" ||
-        rms < AUDIBLE_RMS_THRESHOLD
-      ) {
-        return;
-      }
+      const audible = typeof rms === "number" && rms >= AUDIBLE_RMS_THRESHOLD;
+      if (!targetCaseId || !(audible || parts?.includes(true))) return;
       const state = ensureCase(targetCaseId);
       if (
         connectionId &&
@@ -1005,6 +1025,11 @@ export function createLiveObservationBridge({
       ) {
         return;
       }
+      // The old output was dropped, and nothing new can have been said yet.
+      if (state.outputFencedEmitted && !state.interruptionAnswered) {
+        recordOutputNotFenced(state);
+      }
+      if (!audible) return;
       if (state.sessionOpened && !state.setupAckEmitted) {
         state.setupAckEmitted = true;
         const corr =
@@ -1094,17 +1119,9 @@ export function createLiveObservationBridge({
       }
     },
 
-    /**
-     * The caller finished speaking, and the output they interrupted was not
-     * dropped or went on after the flush. For the evaluator only.
-     */
+    /** The caller finished speaking, and no flush had dropped the output. */
     onOutputNotFenced({ caseId }) {
-      ensureCase(caseId);
-      evaluationEvents.push({
-        case_id: caseId,
-        event_type: "output_not_fenced",
-        elapsed_ms: elapsedMs(),
-      });
+      recordOutputNotFenced(ensureCase(caseId));
     },
 
     /**
@@ -1157,6 +1174,11 @@ export function createLiveObservationBridge({
 
     hasOutputFenced(caseId) {
       return caseState.get(caseId)?.outputFencedEmitted === true;
+    },
+
+    /** Output came back after the fence, or was never dropped. */
+    hasOutputNotFenced(caseId) {
+      return caseState.get(caseId)?.outputNotFenced === true;
     },
 
     hasTerminalReceipt(caseId) {

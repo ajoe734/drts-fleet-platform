@@ -9,7 +9,11 @@
 //
 // The worker's side of a call is real as well: apps/voice-media-worker's own
 // call route, tool executor and API client decide what is flushed, what counts
-// as an answer to a readback, and what evidence goes with it.
+// as an answer to a readback, and what evidence goes with it. Its transport
+// reports the provider's responses to the job's own observer.
+//
+// The product connects with an ordinary role, and the fixture with one that has
+// only the rights it needs.
 //
 // What is simulated: the voice provider (WORKER below), speech synthesis, the
 // Google metadata server, the HTTP layer of apps/api, and the surroundings of
@@ -17,23 +21,31 @@
 // vehicle. No provider is contacted, so nothing here is a hosted observation of
 // VA-R05.
 //
-// Run with a throwaway PostGIS server and psql on PATH:
+// Run with a throwaway PostGIS server, as its superuser, and psql on PATH. This
+// adds PostGIS to the server's template1:
 //   UV_BOOKING_TEST_DATABASE_URL=postgres://user:password@127.0.0.1:port/db \
 //     node --test tests/d2/voice-customer-service/r05-pending-fixture.test.mjs
 // D2_R05_JOB_RUNNER may name another checkout's job-runner.mjs to compare with.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import test, { describe } from "node:test";
+import { dirname, join } from "node:path";
+import test, { after, describe } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { runInThisContext } from "node:vm";
 import { hashOpaqueId } from "../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import {
+  audibleParts,
   createVaR06SignalRouter,
   runVaR05ReactiveCaller,
   sendAbortableAudioFrames,
@@ -152,8 +164,9 @@ async function call({
       }
     },
     output: {
+      waitForOutput: async () => log.push("listened"),
       isOutputPlaying: () => true,
-      hasOutputSinceFlush: () => false,
+      isOutputFenced: () => true,
       ...output,
     },
     onBargeIn: () => log.push("interrupted"),
@@ -191,6 +204,7 @@ test("the caller interrupts only a pending replacement, and answers it again onc
     log: [
       ...UP_TO_REPLACEMENT,
       "bargeIn",
+      "listened",
       "interrupted",
       "persisted open",
       "restored",
@@ -290,13 +304,32 @@ test("the caller stops at the first thing that is missing and says nothing more"
       "the old output was over before the caller spoke",
       { output: { isOutputPlaying: () => false } },
       "nothing_to_interrupt",
-      "bargeIn",
+      "listened",
     ],
     [
-      "the old output could still be heard when the caller had finished",
-      { output: { hasOutputSinceFlush: () => true } },
+      "the old output was not dropped by the time the caller had finished",
+      { output: { isOutputFenced: () => false } },
       "output_not_fenced",
       "not fenced",
+    ],
+    [
+      "the old output came back after it was dropped",
+      {
+        answers: {
+          bargeIn: ({ emit }) => {
+            emit("output_fenced");
+            emit("output_not_fenced");
+          },
+        },
+      },
+      "output_not_fenced",
+      "interrupted",
+    ],
+    [
+      "the reserved time ran out while the caller waited to be able to interrupt",
+      { output: { waitForOutput: () => new Promise(() => {}) } },
+      "timeout",
+      "bargeIn",
     ],
     [
       "the interruption is blank audio",
@@ -429,11 +462,21 @@ test("a caller frame counts as sent only when an open line took it", async () =>
 });
 
 test("VA-R05 may start only with a database, enough reserved connections and the needed rights", async () => {
-  const asked = [];
-  const database = (answer) => ({
-    query: async (sql) => {
-      asked.push(sql);
-      return answer();
+  let opened = 0;
+  let open = 0;
+  /** One answer after the other, over all connections. */
+  const database = (answers) => ({
+    openSession() {
+      opened += 1;
+      open += 1;
+      return {
+        ask: async () => {
+          const answer = answers.shift();
+          if (answer instanceof Error) throw answer;
+          return answer;
+        },
+        rollback: async () => (open -= 1),
+      };
     },
   });
   const openai = { provider: "openai_realtime" };
@@ -449,33 +492,32 @@ test("VA-R05 may start only with a database, enough reserved connections and the
   assert.equal(
     await checkR05Readiness({
       provider: "gemini_live",
-      database: database(() => ({ writable: true, role: true })),
+      database: database([]),
     }),
     "reserved_provider_sessions_too_few",
   );
-  assert.equal(asked.length, 0);
+  assert.equal(opened, 0);
 
-  for (const [answer, expected] of [
-    [() => ({ writable: true, role: true }), null],
-    [
-      () => ({ writable: true, role: false }),
-      "fixture_database_role_not_allowed",
-    ],
-    [() => ({ writable: false, role: true }), "fixture_database_read_only"],
-    [() => ({}), "fixture_database_read_only"],
-    [() => true, "fixture_database_read_only"],
-    [() => null, "fixture_database_unavailable"],
-    [
-      () => Promise.reject(new Error("fixture_database_unavailable")),
-      "fixture_database_unavailable",
-    ],
+  const lost = new Error("fixture_database_lost");
+  const able = { writable: true, role: true, api: true };
+  for (const [answers, expected, connections] of [
+    [[able, true, 0, 0], null, 3],
+    [[lost], "fixture_database_unavailable", 1],
+    [[{}], "fixture_database_read_only", 1],
+    [[{ ...able, writable: false }], "fixture_database_read_only", 1],
+    [[{ ...able, role: false }], "fixture_database_role_not_allowed", 1],
+    [[{ ...able, api: false }], "fixture_database_api_not_cancellable", 1],
+    [[able, lost], "fixture_database_statement_refused", 1],
+    [[able, true, lost], "fixture_database_connections_too_few", 2],
+    [[able, true, 0, lost], "fixture_database_connections_too_few", 3],
   ]) {
+    opened = 0;
     assert.equal(
-      await checkR05Readiness({ ...openai, database: database(answer) }),
+      await checkR05Readiness({ ...openai, database: database(answers) }),
       expected,
     );
+    assert.deepEqual([opened, open], [connections, 0], expected);
   }
-  assert.ok(asked.every((sql) => /^\s*SELECT\b/.test(sql)));
 });
 
 test("the flush that starts a confirmation readback is not taken for the fence", () => {
@@ -550,6 +592,187 @@ test("the flush that starts a confirmation readback is not taken for the fence",
   );
 });
 
+test("once the output was dropped, nothing may be heard before the provider answers anew", () => {
+  const run = (play, provider = "openai") => {
+    const bridge = createLiveObservationBridge({
+      now: () => 1,
+      startedAtMs: 0,
+    });
+    const router = createVaR06SignalRouter({ bridge, caseId: CASE_ID });
+    const heard = [];
+    router.signals.addEventListener("output_not_fenced", () =>
+      heard.push("not fenced"),
+    );
+    const wire = (event_type, connection = "conversation") =>
+      bridge.onProviderWireObservation({
+        provider,
+        event_type,
+        connection_sha256: hashOpaqueId(connection),
+      });
+    const audio = (rms, audible_parts, connectionId = "own") => {
+      const payload = { connectionId, bytes: 1600, rms, audible_parts };
+      bridge.onAriOutboundAudio(payload);
+      router.onAriOutboundAudio(payload);
+    };
+    bridge.beginCase(CASE_ID);
+    bridge.onMediaConnected({ caseId: CASE_ID, connectionId: "own" });
+    router.bindMedia({ connectionId: "own", sessionId: "session" });
+    wire("provider_connected");
+    wire("response_created");
+    audio(0.2);
+    play({
+      wire,
+      audio,
+      interrupt: () =>
+        bridge.onCallerBargeInSent({ caseId: CASE_ID, connectionId: "own" }),
+      flush: () => {
+        const flush = { kind: "external_media_flush", connection_id: "own" };
+        bridge.onAriObservation(flush);
+        router.onAriObservation(flush);
+      },
+    });
+    router.dispose();
+    const recorded = bridge
+      .getState()
+      .evaluationEvents.filter((row) => row.event_type === "output_not_fenced");
+    assert.equal(recorded.length, heard.length);
+    assert.equal(bridge.hasOutputNotFenced(CASE_ID), heard.length > 0);
+    return heard.length;
+  };
+  const fenced = (on) => (on.interrupt(), on.audio(0.2), on.flush());
+
+  for (const [name, broken, play, provider] of [
+    ["nothing more is heard", 0, (on) => fenced(on)],
+    ["old output", 1, (on) => (fenced(on), on.audio(0.2), on.audio(0.2))],
+    [
+      "old output that is dropped again",
+      1,
+      (on) => (fenced(on), on.audio(0.2), on.flush()),
+    ],
+    [
+      "old output, and then the new answer",
+      1,
+      (on) => (
+        fenced(on),
+        on.audio(0.2),
+        on.flush(),
+        on.wire("response_created"),
+        on.audio(0.2)
+      ),
+    ],
+    [
+      "a short sound in a chunk that is quiet as a whole",
+      1,
+      (on) => (fenced(on), on.audio(0.002, [false, true])),
+    ],
+    ["silence", 0, (on) => (fenced(on), on.audio(0.002, [false, false]))],
+    [
+      "output of another call",
+      0,
+      (on) => (fenced(on), on.audio(0.2, [true], "other")),
+    ],
+    [
+      "the new answer",
+      0,
+      (on) => (fenced(on), on.wire("response_created"), on.audio(0.2)),
+    ],
+    [
+      "an answer that began before the output was dropped",
+      0,
+      (on) => (
+        on.interrupt(),
+        on.wire("response_created"),
+        on.flush(),
+        on.audio(0.2)
+      ),
+    ],
+    [
+      "the end of the old response",
+      1,
+      (on) => (fenced(on), on.wire("response_done"), on.audio(0.2)),
+    ],
+    [
+      "a response on a second connection",
+      1,
+      (on) => (
+        fenced(on),
+        on.wire("provider_connected", "transcription"),
+        on.wire("response_created", "transcription"),
+        on.audio(0.2)
+      ),
+    ],
+    [
+      "a tool call, where the provider names its responses",
+      1,
+      (on) => (fenced(on), on.wire("arguments_complete"), on.audio(0.2)),
+    ],
+    [
+      "a tool call, where the provider names none",
+      0,
+      (on) => (fenced(on), on.wire("arguments_complete"), on.audio(0.2)),
+      "gemini_vertex",
+    ],
+  ]) {
+    assert.equal(run(play, provider), broken, name);
+  }
+});
+
+test("output is heard only while it is played, not while it is queued or pauses", async () => {
+  let clock = 0;
+  const router = createVaR06SignalRouter({
+    caseId: CASE_ID,
+    now: () => clock,
+    promptQuietMs: 40,
+  });
+  const play = (...frames) =>
+    router.onAriOutboundAudio({
+      bytes: frames.length * 160,
+      rms: 0.2,
+      audible_parts: audibleParts(Buffer.concat(frames)),
+    });
+  const quiet = new Uint8Array(160).fill(0xff);
+  /** When it is heard, in steps of 10ms from now on. */
+  const heardAt = (until) => {
+    const times = [];
+    for (const start = clock; clock < start + until; clock += 10) {
+      if (router.isOutputPlaying()) times.push(clock - start);
+    }
+    return times;
+  };
+  // The PBX begins at its next tick, 20ms later.
+  play(quiet, quiet, sounding(), quiet, sounding());
+  play(sounding());
+  assert.deepEqual(heardAt(200), [60, 70, 100, 110, 120, 130]);
+  assert.deepEqual(
+    audibleParts(new Uint8Array(200).fill(0x10).fill(0xff, 160)),
+    [true, false],
+  );
+
+  // What was dropped before its turn came is never heard.
+  play(quiet, quiet, sounding());
+  assert.deepEqual(heardAt(40), []);
+  router.onAriObservation({ kind: "external_media_flush" });
+  assert.deepEqual(heardAt(100), []);
+
+  // The caller listens for as long as something is queued, and a little more.
+  clock = 0;
+  const wait = (done) => {
+    const ticking = setInterval(() => (clock += 2), 1);
+    return router.waitForOutput().then(() => {
+      clearInterval(ticking);
+      done(clock, router.isOutputPlaying());
+    });
+  };
+  play(...Array.from({ length: 10 }, () => quiet), sounding(), sounding());
+  await wait((at, playing) => {
+    assert.ok(playing && at >= 220, `${at}`);
+  });
+  clock = 0;
+  router.onAriObservation({ kind: "external_media_flush" });
+  await wait((at, playing) => assert.ok(!playing && at >= 40, `${at}`));
+  router.dispose();
+});
+
 test("only this call's own media can prompt, be interrupted or be fenced", () => {
   let clock = 0;
   const now = () => clock;
@@ -593,6 +816,7 @@ test("only this call's own media can prompt, be interrupted or be fenced", () =>
   // Before the call has its media, whatever is heard belongs to another call.
   router.bindMedia(null);
   audio("other");
+  clock += 20;
   assert.equal(router.isOutputPlaying(), false);
 
   router.bindMedia({ connectionId: "own", sessionId: "own-session" });
@@ -604,36 +828,68 @@ test("only this call's own media can prompt, be interrupted or be fenced", () =>
   bridge.onMediaConnected({ caseId: CASE_ID, connectionId: "own" });
   audio("other");
   answer("other-session");
+  clock += 20;
   assert.deepEqual(heard, []);
   assert.equal(router.isOutputPlaying(), false);
-  assert.equal(router.hasOutputSinceFlush(), false);
 
   audio("own");
+  clock += 20;
   assert.deepEqual(heard, ["provider_audible_frame"]);
   assert.equal(router.isOutputPlaying(), true);
   interrupt();
   flush("other");
-  assert.equal(router.hasOutputSinceFlush(), true);
-  assert.equal(bridge.hasOutputFenced(CASE_ID), false);
+  assert.equal(router.isOutputPlaying(), true);
+  assert.equal(router.isOutputFenced(), false);
 
   // A readback of another call does not explain this call's flush away.
   answer("other-session", "present_confirmation");
   flush("own");
   assert.equal(router.isOutputPlaying(), false);
-  assert.equal(router.hasOutputSinceFlush(), false);
+  assert.equal(router.isOutputFenced(), true);
   assert.deepEqual(heard, ["provider_audible_frame", "output_fenced"]);
   answer("own-session");
   assert.equal(heard.at(-1), "tool_observation");
-
-  // Output is over once it was played, also without a flush.
-  audio("own");
-  clock += 21;
-  assert.equal(router.isOutputPlaying(), false);
-  assert.equal(router.hasOutputSinceFlush(), true);
   router.dispose();
 });
 
 // --- The product, on an isolated database -------------------------------
+
+const API_ROLE = `r05_api_${randomUUID().slice(0, 8)}`;
+const connect = (pathname = new URL(databaseUrl).pathname) => {
+  const { Pool } = createRequire(new URL("apps/api/package.json", root))("pg");
+  const url = new URL(databaseUrl);
+  url.pathname = pathname;
+  const pool = new Pool({ connectionString: url.href });
+  // A connection that the server ends while it is idle is no error here.
+  pool.on("error", () => {});
+  return pool;
+};
+
+let serverReady;
+/** An ordinary role for the product. The harness connects with that one. */
+function prepareServer() {
+  return (serverReady ??= (async () => {
+    const template = connect("/template1");
+    await template.query("CREATE EXTENSION IF NOT EXISTS postgis");
+    // Nobody can copy the template while somebody is connected to it.
+    await template.end();
+    const server = connect();
+    await server.query(
+      `CREATE ROLE ${API_ROLE} LOGIN CREATEDB PASSWORD 'synthetic'`,
+    );
+    await server.end();
+    const url = new URL(databaseUrl);
+    url.username = API_ROLE;
+    url.password = "synthetic";
+    process.env.UV_BOOKING_TEST_DATABASE_URL = url.href;
+  })());
+}
+after(async () => {
+  if (!serverReady) return;
+  const server = connect();
+  await server.query(`DROP ROLE IF EXISTS ${API_ROLE}`);
+  await server.end();
+});
 
 const bundles = new Map();
 /** The repository's own TypeScript, as one CommonJS module. */
@@ -709,6 +965,13 @@ const workerModules = () =>
       export { pcm16ToMuLaw } from "./apps/voice-media-worker/src/media/audio-codec.ts";
       export { readbackPcm } from "./tests/unit/voice-r03-confirm-utterance-evidence-20261210/bridge-fixture.ts";
     `,
+  );
+
+/** Where job-runner's provider-wire-observer.mjs looks for it. */
+const hostedTransport = () =>
+  bundle(
+    "apps/voice-media-worker/tsconfig.json",
+    `export * from "./apps/voice-media-worker/src/providers/native-voice/hosted-native-websocket.ts";`,
   );
 
 /**
@@ -938,14 +1201,21 @@ async function openAnsweredCall(h, channelId) {
   };
 }
 
-/** A migrated database, and the service file an operator would mount. */
+/**
+ * A migrated database, and the service file an operator would mount. `admin`
+ * is a superuser's connection to it, for what only one can arrange.
+ */
 async function withProduct(run) {
+  await prepareServer();
   const { createJourneyHarness } = loadProduct();
   const h = createJourneyHarness();
   const dir = mkdtempSync(join(tmpdir(), "voice-d2-r05-"));
+  const role = `r05_${randomUUID().slice(0, 8)}`;
+  let admin;
   try {
     await h.open();
     const pool = h.read();
+    pool.on("error", () => {});
     await pool.query("CREATE SCHEMA reg; CREATE SCHEMA billing");
     await pool.query(
       readFileSync(
@@ -970,9 +1240,13 @@ async function withProduct(run) {
         `[${R05_PG_SERVICE}]\nhost=${url.hostname}\nport=${url.port}\ndbname=${name}\nuser=${user}\npassword=${password}\n`,
         { mode: 0o600 },
       );
-    writeService(url.username, url.password);
-    await run({ h, dir, serviceFile, writeService });
+    admin = connect(`/${name}`);
+    await createFixtureRole(admin, role);
+    writeService(role, "synthetic");
+    await run({ h, dir, serviceFile, writeService, admin, role });
   } finally {
+    if (admin) await dropFixtureRole(admin, role);
+    await admin?.end();
     await h.close();
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1073,6 +1347,21 @@ const dropFixtureRole = (pool, role) =>
        THEN DROP OWNED BY ${role}; DROP ROLE ${role}; END IF; END $$`,
   );
 
+/** As api-observer-proxy.mjs reports the caller's answer to the replacement. */
+const answerTo = (call) => ({
+  tool_name: "respond_to_confirmation",
+  confirmation_decision: "confirm",
+  session_sha256: hashOpaqueId(call.sid),
+  proposal_ref_sha256: call.proposal,
+});
+/** The answer itself, reported to the fixture as job-runner.mjs does. */
+async function confirmWhile(fixture, call) {
+  fixture.onApiRequest(answerTo(call));
+  const result = await call.confirmReplacement();
+  fixture.onApiObservation(answerTo(call));
+  return result;
+}
+
 /** Connections of the fixture that hold a lock on a replacement right now. */
 const locksHeld = async (h) =>
   (
@@ -1104,15 +1393,21 @@ globalThis.fetch = async (input, init) => {
 };
 `;
 
+const HOSTED_TRANSPORT = "providers/native-voice/hosted-native-websocket.js";
+
 // The voice worker. The call route, the tool executor, the readback and the
 // API client are the product's. Written down here is what a provider would
 // decide: which tool comes next, once it heard the caller say certain words.
-// R05_TEST_WORKER names what goes wrong while the operation is open.
+// R05_TEST_WORKER names what is different while the operation is open.
 const WORKER = `
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { createRequire } from "node:module";
 import product from "./product.cjs";
+// The copy that the job's own observer listens to.
+const { createHostedNativeVoiceTransportFactory } =
+  createRequire(import.meta.url)("./${HOSTED_TRANSPORT}");
 const env = process.env;
 if (!env.VOICE_API_BASE_URL) process.exit(0);
 const wrong = env.R05_TEST_WORKER;
@@ -1136,6 +1431,39 @@ async function openMedia(sessionId) {
   return media;
 }
 const voice = (ms) => product.pcm16ToMuLaw(product.readbackPcm(ms * 8));
+const silence = (ms) => new Uint8Array(ms * 8).fill(0xff);
+
+/** The provider's end of the connection. It connects to nothing. */
+class ProviderSocket extends EventTarget {
+  readyState = 1;
+  bufferedAmount = 0;
+  constructor() {
+    super();
+    queueMicrotask(() => this.dispatchEvent(new Event("open")));
+  }
+  send() {}
+  close() {}
+}
+/** Has the product's transport receive what a provider would send. */
+function openProviderLine() {
+  let socket;
+  const modelId = "gpt-realtime";
+  createHostedNativeVoiceTransportFactory(
+    { provider: "openai", modelId },
+    { expiresAt: Date.now() + 600_000, signal: new AbortController().signal, allowsTarget: () => true },
+    class extends ProviderSocket {
+      constructor() {
+        super();
+        socket = this;
+      }
+    },
+  )("wss://api.openai.com/v1/realtime?model=" + modelId, { authorization: "Bearer synthetic" });
+  let events = 0;
+  return (type, fields) =>
+    socket.dispatchEvent(new MessageEvent("message", {
+      data: JSON.stringify({ type, event_id: "event_" + ++events, ...fields }),
+    }));
+}
 /** Only these recordings are understood. */
 const wordsIn = (audio) =>
   Object.keys(speech).find((words) =>
@@ -1161,6 +1489,7 @@ async function answerCall(channelId, dnis) {
   source.sendAudio = (_id, chunk) => media.send(chunk);
   source.flush = () => {
     if (!deaf) media.send("FLUSH_MEDIA");
+    source.emit("flushed");
   };
   const api = new product.VoiceApiClient(
     { baseUrl: env.VOICE_API_BASE_URL },
@@ -1206,6 +1535,11 @@ async function answerCall(channelId, dnis) {
     const listeners = new Set();
     const waiting = new Map();
     const emit = (event) => listeners.forEach((listener) => listener(event));
+    const receive = openProviderLine();
+    const begin = (responseId) => {
+      receive("response.created", { response: { id: responseId } });
+      emit({ kind: "response_started", responseId });
+    };
     let sequence = 0;
     let speaking = null;
     let heard = [];
@@ -1217,7 +1551,7 @@ async function answerCall(channelId, dnis) {
         const id = ++sequence;
         const responseId = "resp_" + id;
         waiting.set("1:call-" + id, resolve);
-        emit({ kind: "response_started", responseId });
+        begin(responseId);
         emit({
           kind: "tool_proposal",
           callId: "1:call-" + id,
@@ -1230,7 +1564,8 @@ async function answerCall(channelId, dnis) {
       });
     const say = async (ms) => {
       const responseId = (speaking = "resp_" + ++sequence);
-      emit({ kind: "response_started", responseId });
+      begin(responseId);
+      await sleep(50);
       // Ahead of the playout, as a provider sends it.
       for (let at = 0; at < ms && speaking === responseId; at += 200) {
         emit({
@@ -1270,6 +1605,11 @@ async function answerCall(channelId, dnis) {
         })).data.proposal_ref;
         await present(cancellation);
       } else if (words === turns.bargeIn) {
+        if (wrong === "asks the question again at once") return present(asked);
+        if (wrong === "plays old output until the provider answers") {
+          media.send(voice(200));
+          await sleep(50);
+        }
         await tool("get_operation_status", { operation_ref: operation });
         await say(200);
       } else if (words === turns.confirmAgain) {
@@ -1302,7 +1642,27 @@ async function answerCall(channelId, dnis) {
         case "drops output only before the caller":
           deaf = true;
           void say(3000);
-          await sleep(40);
+          await sleep(100);
+          return media.send("FLUSH_MEDIA");
+        case "speaks after a silence":
+          media.send(silence(800));
+          return say(3000);
+        case "drops speech that nobody heard yet":
+          media.send(silence(800));
+          media.send(voice(200));
+          await sleep(300);
+          return media.send("FLUSH_MEDIA");
+        case "plays old output after the caller's last word":
+          void say(3000);
+          await once(source, "flushed");
+          await sleep(240);
+          return media.send(voice(200));
+        case "plays old output and drops that as well":
+          void say(3000);
+          await once(source, "flushed");
+          await sleep(25);
+          media.send(voice(200));
+          await sleep(75);
           return media.send("FLUSH_MEDIA");
         case "drops the output and speaks on":
           void say(3000);
@@ -1323,7 +1683,8 @@ async function answerCall(channelId, dnis) {
         }
         case "loses the line":
           void say(3000);
-          await sleep(40);
+          // Its first words are out by then.
+          await sleep(100);
           return media.close();
         default:
           return say(3000);
@@ -1426,7 +1787,11 @@ async function startApi(h, onPending) {
     };
     try {
       const { pathname } = new URL(req.url, "http://127.0.0.1");
-      if (pathname === "/health") return answer(200, {});
+      if (pathname === "/health") {
+        // Like a running API, it is connected to its database.
+        await h.read().query("SELECT 1");
+        return answer(200, {});
+      }
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "null");
       if (pathname.endsWith("/pbx/admissions")) {
         call = await openCall(h, body.providerCallId);
@@ -1514,6 +1879,8 @@ async function runJob({
   };
   const fetchLog = file("fetch.log", "");
   file("product.cjs", workerModules());
+  mkdirSync(dirname(join(dir, HOSTED_TRANSPORT)), { recursive: true });
+  file(HOSTED_TRANSPORT, hostedTransport());
   const { requestFirst, requestChange } = TURNS;
   const script = {
     speech: recordTurns(blank),
@@ -1629,7 +1996,7 @@ describe("with the product", { concurrency: 4, timeout: 240_000 }, () => {
           assert.equal(elsewhere.outcome, "ok");
           assert.equal(elsewhere.data.receipt_status, "succeeded");
 
-          const pending = await call.confirmReplacement();
+          const pending = await confirmWhile(fixture, call);
           assert.equal(pending.outcome, "pending");
           assert.equal(pending.error_code, "OPERATION_PENDING");
           assert.equal(pending.data.receipt_status, "unknown");
@@ -1703,110 +2070,141 @@ describe("with the product", { concurrency: 4, timeout: 240_000 }, () => {
       }),
   );
 
+  onProduct("a call that ends early gets its evidence back", () =>
+    withProduct(async ({ h, serviceFile }) => {
+      const database = hostedR05Database({ serviceFile });
+      const call = await reachReplacement(h, "channel");
+      const untouched = await call.snapshot();
+      const fixture = createR05PendingFixture({ database, account: ACCOUNT });
+      try {
+        // Nobody answers the readback: hanging up lets go of everything.
+        fixture.bindChannel("channel");
+        const { proposal } = call;
+        assert.equal(await fixture.stagePending(proposal), true);
+        assert.equal(await locksHeld(h), 1);
+        assert.equal(await fixture.dispose(), true);
+        assert.equal(await locksHeld(h), 0);
+        assert.deepEqual(await call.snapshot(), untouched);
+        assert.equal(await fixture.stagePending(proposal), false);
+
+        // So does a call that ends while the pending answer is being arranged,
+        // even if the lock takes its time to go.
+        const cut = createR05PendingFixture({
+          database: {
+            ...database,
+            openSession: (bindings) => {
+              const pgSession = database.openSession(bindings);
+              return {
+                ...pgSession,
+                rollback: async () => {
+                  await new Promise((resolve) => setTimeout(resolve, 500));
+                  await pgSession.rollback();
+                },
+              };
+            },
+          },
+          account: ACCOUNT,
+        });
+        cut.bindChannel("channel");
+        const staging = cut.stagePending(proposal);
+        await cut.dispose();
+        assert.equal(await locksHeld(h), 0);
+        assert.equal(await staging, true);
+        assert.deepEqual(await call.snapshot(), untouched);
+
+        // The lock gives up by itself as well.
+        const brief = createR05PendingFixture({
+          database,
+          account: ACCOUNT,
+          holdTimeoutMs: 100,
+        });
+        brief.bindChannel("channel");
+        assert.equal(await brief.stagePending(proposal), true);
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        assert.equal(await locksHeld(h), 0);
+        await brief.dispose();
+        assert.deepEqual(await call.snapshot(), untouched);
+      } finally {
+        await fixture.dispose();
+        call.close();
+      }
+    }),
+  );
+
   onProduct(
-    "a call that ends early gets its evidence back, and a role that may not cancel statements never starts",
+    "VA-R05 may not start when its role lacks a right, a connection, or an API that it can cancel",
     () =>
-      withProduct(async ({ h, serviceFile, writeService }) => {
+      withProduct(async ({ h, serviceFile, writeService, admin, role }) => {
         const database = hostedR05Database({ serviceFile });
+        const readiness = () =>
+          checkR05Readiness({ database, provider: "openai_realtime" });
         const call = await reachReplacement(h, "channel");
         const untouched = await call.snapshot();
-        const fixture = createR05PendingFixture({ database, account: ACCOUNT });
-        const pool = h.read();
-        const role = `r05_${randomUUID().slice(0, 8)}`;
-        try {
-          // Nobody answers the readback: hanging up lets go of everything.
-          fixture.bindChannel("channel");
-          const { proposal } = call;
-          assert.equal(await fixture.stagePending(proposal), true);
-          assert.equal(await locksHeld(h), 1);
-          assert.equal(await fixture.dispose(), true);
-          assert.equal(await locksHeld(h), 0);
-          assert.deepEqual(await call.snapshot(), untouched);
-          assert.equal(await fixture.stagePending(proposal), false);
-
-          // So does a call that ends while the pending answer is being arranged,
-          // even if the lock takes its time to go.
-          const cut = createR05PendingFixture({
-            database: {
-              ...database,
-              openSession: (bindings) => {
-                const pgSession = database.openSession(bindings);
-                return {
-                  ...pgSession,
-                  rollback: async () => {
-                    await new Promise((resolve) => setTimeout(resolve, 500));
-                    await pgSession.rollback();
-                  },
-                };
-              },
-            },
-            account: ACCOUNT,
-          });
-          cut.bindChannel("channel");
-          const staging = cut.stagePending(proposal);
-          await cut.dispose();
-          assert.equal(await locksHeld(h), 0);
-          assert.equal(await staging, true);
-          assert.deepEqual(await call.snapshot(), untouched);
-
-          // The lock gives up by itself as well.
-          const brief = createR05PendingFixture({
-            database,
-            account: ACCOUNT,
-            holdTimeoutMs: 100,
-          });
-          brief.bindChannel("channel");
-          assert.equal(await brief.stagePending(proposal), true);
-          await new Promise((resolve) => setTimeout(resolve, 600));
-          assert.equal(await locksHeld(h), 0);
-          await brief.dispose();
-          assert.deepEqual(await call.snapshot(), untouched);
-
-          await createFixtureRole(pool, role);
-          writeService(role, "synthetic");
-          const readiness = () =>
-            checkR05Readiness({ database, provider: "openai_realtime" });
-          assert.equal(await readiness(), null);
-          for (const [take, giveBack, missing] of [
-            [
-              `REVOKE pg_signal_backend FROM ${role}`,
-              `GRANT pg_signal_backend TO ${role}`,
-            ],
-            ...FIXTURE_READS.map((table) => [
-              `REVOKE SELECT ON ${table} FROM ${role}`,
-              `GRANT SELECT ON ${table} TO ${role}`,
-            ]),
-            ...FIXTURE_WRITES.map((table) => [
-              `REVOKE UPDATE ON ${table} FROM ${role}`,
-              `GRANT UPDATE ON ${table} TO ${role}`,
-            ]),
-            [
-              `ALTER ROLE ${role} SET default_transaction_read_only = on`,
-              `ALTER ROLE ${role} RESET default_transaction_read_only`,
-              "fixture_database_read_only",
-            ],
-          ]) {
-            await pool.query(take);
-            assert.equal(
-              await readiness(),
-              missing ?? "fixture_database_role_not_allowed",
-              take,
-            );
-            await pool.query(giveBack);
-          }
-          assert.equal(await readiness(), null);
-          writeService(role, "wrong");
-          assert.equal(await readiness(), "fixture_database_unavailable");
-        } finally {
-          await fixture.dispose();
-          call.close();
-          await dropFixtureRole(pool, role);
+        call.close();
+        assert.equal(await readiness(), null);
+        for (const [take, giveBack, missing] of [
+          [
+            `REVOKE pg_signal_backend FROM ${role}`,
+            `GRANT pg_signal_backend TO ${role}`,
+          ],
+          [
+            "REVOKE EXECUTE ON FUNCTION pg_cancel_backend(integer) FROM PUBLIC",
+            "GRANT EXECUTE ON FUNCTION pg_cancel_backend(integer) TO PUBLIC",
+          ],
+          ...FIXTURE_READS.map((table) => [
+            `REVOKE SELECT ON ${table} FROM ${role}`,
+            `GRANT SELECT ON ${table} TO ${role}`,
+          ]),
+          ...FIXTURE_WRITES.map((table) => [
+            `REVOKE UPDATE ON ${table} FROM ${role}`,
+            `GRANT UPDATE ON ${table} TO ${role}`,
+          ]),
+          [
+            `REVOKE USAGE ON SCHEMA voice FROM ${role}`,
+            `GRANT USAGE ON SCHEMA voice TO ${role}`,
+            "fixture_database_unavailable",
+          ],
+          [
+            "REVOKE SELECT ON pg_locks FROM PUBLIC",
+            "GRANT SELECT ON pg_locks TO PUBLIC",
+            "fixture_database_statement_refused",
+          ],
+          ...[1, 2].map((limit) => [
+            `ALTER ROLE ${role} CONNECTION LIMIT ${limit}`,
+            `ALTER ROLE ${role} CONNECTION LIMIT -1`,
+            "fixture_database_connections_too_few",
+          ]),
+          [
+            `ALTER ROLE ${role} SET default_transaction_read_only = on`,
+            `ALTER ROLE ${role} RESET default_transaction_read_only`,
+            "fixture_database_read_only",
+          ],
+          [
+            // Leaves only the superuser that asks for it.
+            `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+             WHERE datname = current_database() AND usename = '${API_ROLE}'`,
+            undefined,
+            "fixture_database_api_not_cancellable",
+          ],
+        ]) {
+          await admin.query(take);
+          assert.equal(
+            await readiness(),
+            missing ?? "fixture_database_role_not_allowed",
+            take,
+          );
+          if (giveBack) await admin.query(giveBack);
         }
+        // Connects the product again.
+        assert.deepEqual(await call.snapshot(), untouched);
+        assert.equal(await readiness(), null);
+        writeService(role, "wrong");
+        assert.equal(await readiness(), "fixture_database_unavailable");
       }),
   );
 
   onProduct(
-    "only the refusal of this very answer is cancelled, whoever else waits for the intent",
+    "only the stored refusal of this very answer is cancelled, whoever else waits for the intent",
     () =>
       withProduct(async ({ h, serviceFile }) => {
         const database = hostedR05Database({ serviceFile });
@@ -1814,11 +2212,11 @@ describe("with the product", { concurrency: 4, timeout: 240_000 }, () => {
         const fixture = createR05PendingFixture({ database, account: ACCOUNT });
         const pool = h.read();
         /** A transaction that waits for the intent; tells how that ended. */
-        const bystander = async (before, sql, lockTimeout = "1500ms") => {
+        const bystander = async (before, sql, lockTimeout = "500ms") => {
           const client = await pool.connect();
           const { rows } = await client.query("SELECT pg_backend_pid() AS pid");
           await client.query(
-            `BEGIN; ${before}; SET LOCAL lock_timeout = '${lockTimeout}'`,
+            `BEGIN; ${before.join(";")}; SET LOCAL lock_timeout = '${lockTimeout}'`,
           );
           const end = client
             .query(sql)
@@ -1842,39 +2240,100 @@ describe("with the product", { concurrency: 4, timeout: 240_000 }, () => {
           }
           return end;
         };
-        const ofProposal = `WHERE proposal_ref = '${call.replacement.proposal_ref}'`;
-        const writeIntent = `UPDATE voice.intent SET updated_at = now()
-        WHERE intent_id = (SELECT intent_id FROM voice.proposal ${ofProposal})`;
+        const session = `WHERE voice_session_id = '${call.sid}'`;
+        const proposal = `WHERE proposal_ref = '${call.replacement.proposal_ref}'`;
+        const intent = `WHERE intent_id = (SELECT intent_id FROM voice.proposal ${proposal})`;
+        const lockBoth = [
+          `SELECT 1 FROM voice.session ${session} FOR UPDATE`,
+          `SELECT 1 FROM voice.proposal ${proposal} FOR UPDATE`,
+        ];
+        const writeBoth = [
+          `UPDATE voice.session SET updated_at = now() ${session}`,
+          `UPDATE voice.proposal SET status = status ${proposal}`,
+        ];
+        const writeConfirmation = `UPDATE voice.confirmation SET state = state ${session}`;
+        const writeIntent = `UPDATE voice.intent SET updated_at = now() ${intent}`;
         const HAS_WRITTEN = "SELECT pg_current_xact_id()";
         const LOCK_TIMEOUT = "55P03";
+        // Each of these runs into its own time limit.
+        const others = [
+          [["SELECT 1"], "LOCK TABLE voice.intent IN EXCLUSIVE MODE"],
+          [[HAS_WRITTEN], writeIntent],
+          [[lockBoth[0]], writeIntent],
+          [[lockBoth[1]], writeIntent],
+          [lockBoth, `SELECT 1 FROM voice.intent ${intent} FOR UPDATE`],
+          [lockBoth, writeIntent],
+          // It wrote the confirmation, but of the proposal it only has a lock.
+          [[...lockBoth, writeConfirmation], writeIntent],
+          [writeBoth, writeIntent],
+          // An answer that was accepted has a booking as well.
+          [
+            [
+              ...writeBoth,
+              writeConfirmation,
+              "UPDATE ops.phase1_owned_orders SET status = status",
+            ],
+            writeIntent,
+          ],
+        ];
         try {
           fixture.bindChannel("channel");
           assert.equal(await fixture.stagePending(call.proposal), true);
 
-          // Each of these runs into its own time limit, one after the other,
-          // while the fixture goes on waiting for the answer.
-          for (const [before, sql] of [
-            ["SELECT 1", "LOCK TABLE voice.intent IN EXCLUSIVE MODE"],
-            [HAS_WRITTEN, writeIntent],
-            // Work on the same call, or on the same proposal, is no answer yet.
-            [
-              `SELECT 1 FROM voice.session WHERE voice_session_id = '${call.sid}' FOR UPDATE`,
-              writeIntent,
-            ],
-            [
-              `SELECT 1 FROM voice.proposal ${ofProposal} FOR UPDATE`,
-              writeIntent,
-            ],
+          // Nobody has answered yet, or it was another proposal's answer, or no
+          // confirmation, or it is over. Then not even a transaction is
+          // cancelled that has written all that a refusal writes.
+          const answer = answerTo(call);
+          for (const report of [
+            () => {},
+            () => fixture.onApiRequest({ ...answer, tool_name: "get_booking" }),
+            () =>
+              fixture.onApiRequest({
+                ...answer,
+                confirmation_decision: "reject",
+              }),
+            () =>
+              fixture.onApiRequest({
+                ...answer,
+                session_sha256: hashOpaqueId("other"),
+              }),
+            () =>
+              fixture.onApiRequest({
+                ...answer,
+                proposal_ref_sha256: hashOpaqueId("other"),
+              }),
+            () => {
+              fixture.onApiRequest(answer);
+              fixture.onApiObservation(answer);
+            },
+            () => {
+              fixture.onApiRequest(answer);
+              fixture.onApiFailure({ tool_name: answer.tool_name });
+            },
           ]) {
-            assert.equal(await bystander(before, sql), LOCK_TIMEOUT, before);
+            report();
+            assert.equal(
+              await bystander([...writeBoth, writeConfirmation], writeIntent),
+              LOCK_TIMEOUT,
+              report.toString(),
+            );
+          }
+          // While the answer is under way, others may be waiting too.
+          fixture.onApiRequest(answer);
+          for (const [before, sql] of others) {
+            assert.equal(
+              await bystander(before, sql),
+              LOCK_TIMEOUT,
+              [...before, sql].join("; "),
+            );
             assert.equal(await locksHeld(h), 1);
           }
 
           // With somebody else already waiting, only the answer is cancelled.
           // The other one gets its turn after that.
-          const other = bystander(HAS_WRITTEN, writeIntent, "10s");
+          const other = bystander([HAS_WRITTEN], writeIntent, "10s");
           await new Promise((resolve) => setTimeout(resolve, 200));
-          const pending = await call.confirmReplacement();
+          const pending = await confirmWhile(fixture, call);
           assert.equal(pending.outcome, "pending");
           assert.equal(pending.data.receipt_status, "unknown");
           assert.equal(await other, "done");
@@ -1885,6 +2344,33 @@ describe("with the product", { concurrency: 4, timeout: 240_000 }, () => {
           call.close();
         }
       }),
+  );
+
+  onProduct("an answer that the product accepts is not cancelled", () =>
+    withProduct(async ({ h, serviceFile }) => {
+      const call = await reachReplacement(h, "channel");
+      const fixture = createR05PendingFixture({
+        database: hostedR05Database({ serviceFile }),
+        account: ACCOUNT,
+        holdTimeoutMs: 1_500,
+      });
+      try {
+        fixture.bindChannel("channel");
+        assert.equal(await fixture.stagePending(call.proposal), true);
+        // With its evidence back, there is nothing to refuse.
+        assert.equal(await fixture.restoreEvidence(), true);
+        const accepted = await confirmWhile(fixture, call);
+        assert.equal(accepted.outcome, "ok");
+        assert.equal(accepted.data.receipt_status, "succeeded");
+        assert.equal(
+          (await fixture.readPersistedOperation()).state,
+          "succeeded",
+        );
+      } finally {
+        await fixture.dispose();
+        call.close();
+      }
+    }),
   );
 
   onProduct(
@@ -2054,6 +2540,29 @@ describe("with the product", { concurrency: 4, timeout: 240_000 }, () => {
       }),
   );
 
+  for (const [worker, heardAfterMs] of [
+    // The caller has to wait for it: what is queued cannot be interrupted.
+    ["speaks after a silence", 800],
+    // The new answer may be a readback, and nothing else.
+    ["asks the question again at once", 0],
+  ]) {
+    onProduct(`job-runner passes a call when the worker ${worker}`, () =>
+      withProduct(async ({ h, dir, serviceFile }) => {
+        const job = await runJob({ h, dir, serviceFile, worker });
+        const row = job.rows[CASE_ID];
+        assert.deepEqual(
+          [row.status, job.chain, job.boot.caller_stop_codes],
+          ["pass", CHAIN, {}],
+          row.reason,
+        );
+        const [accepted, interrupted] = job.events
+          .filter(({ event_type }) => CHAIN.includes(event_type))
+          .map(({ elapsed_ms }) => elapsed_ms);
+        assert.ok(interrupted - accepted >= heardAfterMs);
+      }),
+    );
+  }
+
   for (const { worker, chain, stop } of [
     {
       worker: "finishes the operation early",
@@ -2065,6 +2574,20 @@ describe("with the product", { concurrency: 4, timeout: 240_000 }, () => {
       chain: [ACCEPTED],
       stop: "nothing_to_interrupt",
     },
+    {
+      worker: "drops speech that nobody heard yet",
+      chain: [ACCEPTED],
+      stop: "nothing_to_interrupt",
+    },
+    ...[
+      "plays old output after the caller's last word",
+      "plays old output and drops that as well",
+      "plays old output until the provider answers",
+    ].map((worker) => ({
+      worker,
+      chain: [ACCEPTED, INTERRUPTED, FENCED],
+      stop: "output_not_fenced",
+    })),
     {
       worker: "drops output only before the caller",
       chain: [ACCEPTED, INTERRUPTED],
@@ -2131,40 +2654,39 @@ describe("with the product", { concurrency: 4, timeout: 240_000 }, () => {
   };
 
   onProduct(
-    "job-runner calls nobody unless its database role has every right",
+    "job-runner calls nobody unless its database role can do all of it",
     () =>
-      withProduct(async ({ h, dir, serviceFile, writeService }) => {
-        const pool = h.read();
-        const role = `r05_${randomUUID().slice(0, 8)}`;
+      withProduct(async ({ h, dir, serviceFile, admin, role }) => {
         const table = "voice.location_task";
-        try {
-          await createFixtureRole(pool, role);
-          writeService(role, "synthetic");
-          for (const [take, giveBack, gap] of [
-            ...["SELECT", "UPDATE"].map((right) => [
-              `REVOKE ${right} ON ${table} FROM ${role}`,
-              `GRANT ${right} ON ${table} TO ${role}`,
-              "fixture_database_role_not_allowed",
-            ]),
-            [
-              `ALTER ROLE ${role} SET default_transaction_read_only = on`,
-              `ALTER ROLE ${role} RESET default_transaction_read_only`,
-              "fixture_database_read_only",
-            ],
-          ]) {
-            await pool.query(take);
-            const job = await refused(gap, { h, dir, serviceFile });
-            assert.equal(job.synthesized, 0, take);
-            await pool.query(giveBack);
-          }
-          const job = await refused("fixture_database_not_mounted", {
-            h,
-            dir,
-          });
-          assert.equal(job.synthesized, 0);
-        } finally {
-          await dropFixtureRole(pool, role);
+        for (const [take, giveBack, gap] of [
+          ...["SELECT", "UPDATE"].map((right) => [
+            `REVOKE ${right} ON ${table} FROM ${role}`,
+            `GRANT ${right} ON ${table} TO ${role}`,
+            "fixture_database_role_not_allowed",
+          ]),
+          [
+            "REVOKE EXECUTE ON FUNCTION pg_cancel_backend(integer) FROM PUBLIC",
+            "GRANT EXECUTE ON FUNCTION pg_cancel_backend(integer) TO PUBLIC",
+            "fixture_database_role_not_allowed",
+          ],
+          [
+            `ALTER ROLE ${role} CONNECTION LIMIT 1`,
+            `ALTER ROLE ${role} CONNECTION LIMIT -1`,
+            "fixture_database_connections_too_few",
+          ],
+          [
+            `ALTER ROLE ${role} SET default_transaction_read_only = on`,
+            `ALTER ROLE ${role} RESET default_transaction_read_only`,
+            "fixture_database_read_only",
+          ],
+        ]) {
+          await admin.query(take);
+          const job = await refused(gap, { h, dir, serviceFile });
+          assert.equal(job.synthesized, 0, take);
+          await admin.query(giveBack);
         }
+        const job = await refused("fixture_database_not_mounted", { h, dir });
+        assert.equal(job.synthesized, 0);
       }),
   );
   onProduct("job-runner calls nobody with a recording that has no voice", () =>

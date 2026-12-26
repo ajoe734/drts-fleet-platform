@@ -15,8 +15,9 @@ import { hostedPgFixtureQuery } from "./g08-fixture.mjs";
  *
  * This fixture arranges those two conditions for the one call it was opened
  * for. It ages that call's own pickup evidence, so the API refuses, and it
- * cancels one statement: the one with which the API's answer to this very
- * proposal waits to store that refusal. Nobody else's statement is cancelled.
+ * cancels one statement: the one with which the API waits to store that
+ * refusal, while it answers the confirmation of this very proposal. Nobody
+ * else's statement is cancelled.
  * It writes no operation, receipt, confirmation or event: the pending answer
  * and the final result are the product's own.
  *
@@ -36,15 +37,26 @@ export function requiredR05ProviderSessions(provider) {
   return provider === "gemini_live" ? 1 + CONFIRMED_ANSWERS : 1;
 }
 
+// The call holds its lock on one connection and queries on another. The server
+// may still count a third, which was only just closed.
+const CONNECTIONS = 3;
+
 const THIS_CALL = `s.provider_account_id = :'account'
     AND s.provider_call_id = :'channel'`;
 
 // has_table_privilege with a list is true as soon as one of them is granted,
-// so every right is asked for on its own.
+// so every right is asked for on its own. pg_signal_backend does not reach the
+// statements of a superuser, so the API must not be one. Its role is not known
+// here: when others are connected, one of them has to be an ordinary role.
 const readCapability = `
   SELECT jsonb_build_object(
     'writable', current_setting('transaction_read_only') = 'off',
+    'api', (SELECT rolsuper FROM pg_roles WHERE rolname = current_user)
+      OR (SELECT COALESCE(bool_or(NOT r.rolsuper), true)
+          FROM pg_stat_activity a JOIN pg_roles r ON r.oid = a.usesysid
+          WHERE a.datname = current_database() AND r.rolname <> current_user),
     'role', pg_has_role(current_user, 'pg_signal_backend', 'USAGE')
+      AND has_function_privilege('pg_cancel_backend(integer)', 'EXECUTE')
       AND (SELECT bool_and(has_table_privilege(name, 'SELECT'))
            FROM unnest(ARRAY[
              'voice.session', 'voice.proposal', 'voice.intent',
@@ -116,10 +128,13 @@ const holdReplacement = `
     FOR SHARE) held;
 `;
 
-// The API's answer to this proposal is the one transaction that has locked
-// this session and, not yet committed, marked this proposal as answered: both
-// rows name it in xmax. It is cancelled only while it waits for this fixture's
-// lock, which it first meets where it writes the refusal to the intent.
+// The API stores a refusal in one transaction: it marks this proposal and its
+// confirmation as answered, frees the session, undoes the booking it tried, and
+// then writes the intent, where it meets this fixture's lock. A row names in
+// xmax who changed it, but also who only locked it. The table tells them apart:
+// SELECT FOR UPDATE takes RowShareLock there, a write RowExclusiveLock. So all
+// four tables must have been written to, and the orders must not: a booking
+// that went through waits here too, and is not cancelled.
 const cancelRefusalWrite = `
   SELECT to_jsonb(count(*) FILTER (WHERE pg_cancel_backend(pid))::int)
   FROM (
@@ -133,8 +148,25 @@ const cancelRefusalWrite = `
       AND waiting.transactionid = pg_current_xact_id_if_assigned()::xid
     WHERE s.voice_session_id = :'session'::uuid
       AND p.proposal_ref = :'proposal'
+      AND ARRAY(
+        SELECT wrote.relation::regclass FROM pg_locks wrote
+        WHERE wrote.pid = answer.pid AND wrote.granted
+          AND wrote.mode = 'RowExclusiveLock'
+          AND wrote.relation IN (
+            'voice.session'::regclass, 'voice.proposal'::regclass,
+            'voice.confirmation'::regclass, 'voice.intent'::regclass,
+            'ops.phase1_owned_orders'::regclass)
+        ORDER BY 1
+      ) = ARRAY(
+        SELECT unnest(ARRAY[
+          'voice.session', 'voice.proposal', 'voice.confirmation',
+          'voice.intent']::regclass[])
+        ORDER BY 1)
   ) refusal;
 `;
+
+// Keeps the transaction from being closed as idle while nobody answers yet.
+const stayOpen = "SELECT to_jsonb(0);";
 
 const readPersisted = `
   SELECT jsonb_build_object(
@@ -227,7 +259,7 @@ function openPgSession({ service, serviceFile, bindings }) {
           return;
         }
         waiter = { resolve, reject };
-        child.stdin.write(sql);
+        child.stdin.write(`${sql}\n`);
       }),
     rollback: () =>
       new Promise((resolve) => {
@@ -241,6 +273,34 @@ function openPgSession({ service, serviceFile, bindings }) {
       }),
   };
 }
+
+// Everything the call will ask for, about a call that does not exist. Whatever
+// this role may not do is refused all the same, and no row is changed.
+const NOBODY = "00000000-0000-0000-0000-000000000000";
+const rehearsal = {
+  bindings: {
+    account: "",
+    channel: "",
+    session: NOBODY,
+    intent: NOBODY,
+    proposal: "",
+    operation: "",
+    pickup: "",
+    from: "epoch",
+    to: "epoch",
+  },
+  sql: [
+    "\\o /dev/null",
+    readAssignedOriginal,
+    findReplacement,
+    movePickupExpiry,
+    holdReplacement,
+    cancelRefusalWrite,
+    readPersisted,
+    "\\o",
+    "SELECT to_jsonb(true);",
+  ].join("\n"),
+};
 
 /** Null when the job has no service file for this fixture. */
 export function hostedR05Database({
@@ -258,8 +318,8 @@ export function hostedR05Database({
 }
 
 /**
- * Null when VA-R05 may start; otherwise what is missing. Reads only, and runs
- * before anything that costs money.
+ * Null when VA-R05 may start; otherwise what is missing. Changes nothing, and
+ * runs before anything that costs money.
  */
 export async function checkR05Readiness({ database, provider }) {
   if (!database) return "fixture_database_not_mounted";
@@ -269,10 +329,32 @@ export async function checkR05Readiness({ database, provider }) {
   ) {
     return "reserved_provider_sessions_too_few";
   }
-  const capable = await database.query(readCapability).catch(() => null);
-  if (!capable) return "fixture_database_unavailable";
-  if (capable.writable !== true) return "fixture_database_read_only";
-  return capable.role === true ? null : "fixture_database_role_not_allowed";
+  const sessions = [];
+  const openSession = () => {
+    const session = database.openSession(rehearsal.bindings);
+    sessions.push(session);
+    return session;
+  };
+  const ask = (session, sql) => session.ask(sql).catch(() => null);
+  try {
+    const session = openSession();
+    const capable = await ask(session, readCapability);
+    if (!capable) return "fixture_database_unavailable";
+    if (capable.writable !== true) return "fixture_database_read_only";
+    if (capable.role !== true) return "fixture_database_role_not_allowed";
+    if (capable.api !== true) return "fixture_database_api_not_cancellable";
+    if ((await ask(session, rehearsal.sql)) !== true) {
+      return "fixture_database_statement_refused";
+    }
+    while (sessions.length < CONNECTIONS) {
+      if ((await ask(openSession(), stayOpen)) !== 0) {
+        return "fixture_database_connections_too_few";
+      }
+    }
+    return null;
+  } finally {
+    await Promise.all(sessions.map((session) => session.rollback()));
+  }
 }
 
 export function createR05PendingFixture({
@@ -290,9 +372,16 @@ export function createR05PendingFixture({
   let staging = null;
   let released = null;
   let disposed = false;
+  // The API is working on the caller's answer to the replacement.
+  let answering = false;
 
   const wait = () => new Promise((resolve) => setTimeout(resolve, pollMs));
   const callBindings = () => ({ account, channel });
+  const isAnswer = (row) =>
+    replacement !== null &&
+    row.tool_name === "respond_to_confirmation" &&
+    row.session_sha256 === hashOpaqueId(replacement.session) &&
+    row.proposal_ref_sha256 === hashOpaqueId(replacement.proposal);
 
   /** The expiry the pickup holds afterwards; rejects when that is unknown. */
   const movePickup = (from, to) =>
@@ -344,7 +433,8 @@ export function createR05PendingFixture({
     const deadline = Date.now() + holdTimeoutMs;
     const cancelOneStatement = async () => {
       while (!disposed && Date.now() < deadline) {
-        if ((await pgSession.ask(cancelRefusalWrite)) > 0) return;
+        const statement = answering ? cancelRefusalWrite : stayOpen;
+        if ((await pgSession.ask(statement)) > 0) return;
         await wait();
       }
     };
@@ -375,7 +465,8 @@ export function createR05PendingFixture({
     /**
      * Call while the replacement's readback is waiting for its answer, before
      * the caller speaks. True once the next confirmation of that proposal, and
-     * of no other, will be left open.
+     * of no other, will be left open. For that, the API's traffic has to be
+     * reported to the three methods below.
      */
     async stagePending(proposalSha256) {
       if (!channel || disposed || replacement || staging) return false;
@@ -383,6 +474,19 @@ export function createR05PendingFixture({
       const arranged = await staging;
       staging = null;
       return arranged;
+    },
+
+    onApiRequest(row) {
+      if (isAnswer(row) && row.confirmation_decision === "confirm") {
+        answering = true;
+      }
+    },
+    onApiObservation(row) {
+      if (isAnswer(row)) answering = false;
+    },
+    /** Does not say which answer it was. */
+    onApiFailure(row) {
+      if (row.tool_name === "respond_to_confirmation") answering = false;
     },
 
     restoreEvidence,

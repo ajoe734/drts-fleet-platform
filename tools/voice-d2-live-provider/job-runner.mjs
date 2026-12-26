@@ -334,6 +334,7 @@ const R05_REACTIVE_EVENT_TYPES = Object.freeze([
   "provider_audible_frame",
   "provider_prompt_completed",
   "output_fenced",
+  "output_not_fenced",
   "terminal_receipt",
   "handoff_observed",
   "call_ended",
@@ -404,6 +405,20 @@ export async function sendAbortableAudioFrames(
   return true;
 }
 
+const PART_BYTES = 160;
+/** Which 20ms parts of a chunk of the worker's audio can be heard. */
+export function audibleParts(chunk) {
+  const parts = [];
+  for (let at = 0; at < chunk.length; at += PART_BYTES) {
+    parts.push(isAudibleFrame(chunk.subarray(at, at + PART_BYTES)));
+  }
+  return parts;
+}
+
+// The PBX plays from a queue. When that is empty, a chunk starts with its next
+// tick (ari-loopback-leg.mjs, #maybeStartDrain).
+const PLAYOUT_TICK_MS = 20;
+
 /**
  * Distinguishes authoritative confirmation readbacks from spoken provider
  * prompts so VA-R06 never barges into a readback on its first audible frame
@@ -427,10 +442,10 @@ export function createVaR06SignalRouter({
   let channelId = null;
   // Undefined until bindMedia is called; null while the call has no media.
   let media;
-  // What the caller can hear, readbacks included.
+  // What is still queued for the caller, readbacks included: when it ends, and
+  // when the parts that can be heard are played.
   let outputEndMs = 0;
-  let audibleUntilMs = 0;
-  let audibleSinceFlush = false;
+  let audibleOutput = [];
   let readbackActive = false;
   let reprepareStarted = false;
   let inFlightTools = 0;
@@ -444,6 +459,7 @@ export function createVaR06SignalRouter({
   let snapshotNotified = false;
   let revalidatedNotified = false;
   let fencedNotified = false;
+  let notFencedNotified = false;
   let terminalNotified = false;
 
   const emit = (type, detail) => {
@@ -456,6 +472,12 @@ export function createVaR06SignalRouter({
     media !== undefined &&
     session_sha256 !== undefined &&
     session_sha256 !== media?.session_sha256;
+
+  const isOutputPlaying = () => {
+    const at = now();
+    audibleOutput = audibleOutput.filter(({ untilMs }) => untilMs > at);
+    return audibleOutput.some(({ fromMs }) => fromMs <= at);
+  };
 
   const cancelPromptTimer = () => {
     if (promptTimer !== null) {
@@ -520,10 +542,23 @@ export function createVaR06SignalRouter({
         session_sha256: hashOpaqueId(connected.sessionId),
       };
     },
-    /** The caller hears this call's output right now. */
-    isOutputPlaying: () => audibleUntilMs > now(),
-    /** Audible output came, and no flush has dropped it. */
-    hasOutputSinceFlush: () => audibleSinceFlush,
+    /**
+     * The caller hears this call's output right now. Output that is queued, or
+     * a pause in it, is not heard.
+     */
+    isOutputPlaying,
+    /**
+     * Listens until the output can be heard. Gives up once none has been
+     * queued for as long as it takes to end a prompt.
+     */
+    async waitForOutput() {
+      let queuedAt = now();
+      while (!isOutputPlaying() && now() - queuedAt < promptQuietMs) {
+        if (audibleOutput.length > 0) queuedAt = now();
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+    },
+    isOutputFenced: () => bridge?.hasOutputFenced?.(caseId) === true,
     dispose() {
       cancelPromptTimer();
       readbackActive = false;
@@ -624,8 +659,7 @@ export function createVaR06SignalRouter({
         !isOtherConnection(ariObs.connection_id)
       ) {
         outputEndMs = 0;
-        audibleUntilMs = 0;
-        audibleSinceFlush = false;
+        audibleOutput = [];
         // Real NativeVoiceCallRoute sends FLUSH_MEDIA at the start of every
         // readback; do NOT clear readbackActive here or readback suppression
         // would be disabled while the confirmation is being read aloud.
@@ -654,10 +688,21 @@ export function createVaR06SignalRouter({
           : 160;
       const currentMs = now();
       const audible = typeof payload?.rms === "number" && payload.rms >= 0.01;
-      outputEndMs = Math.max(currentMs, outputEndMs) + bytes / 8;
-      if (audible) {
-        audibleUntilMs = outputEndMs;
-        audibleSinceFlush = true;
+      const parts = payload.audible_parts ?? [audible];
+      const startMs =
+        outputEndMs > currentMs ? outputEndMs : currentMs + PLAYOUT_TICK_MS;
+      outputEndMs = startMs + bytes / 8;
+      parts.forEach((heard, i) => {
+        if (!heard) return;
+        const nextMs = startMs + ((i + 1) * PART_BYTES) / 8;
+        audibleOutput.push({
+          fromMs: startMs + (i * PART_BYTES) / 8,
+          untilMs: i === parts.length - 1 ? outputEndMs : nextMs,
+        });
+      });
+      if (!notFencedNotified && bridge?.hasOutputNotFenced?.(caseId)) {
+        notFencedNotified = true;
+        emit("output_not_fenced");
       }
       if (readbackActive) return;
       playoutEndMs = Math.max(currentMs, playoutEndMs) + bytes / 8;
@@ -689,6 +734,13 @@ export function createVaR06SignalRouter({
     },
   };
 }
+
+/** Events after which the caller says nothing more, and the status they give. */
+const STOPPING_EVENTS = Object.freeze({
+  handoff_observed: "handoff_stopped",
+  call_ended: "call_ended",
+  output_not_fenced: "output_not_fenced",
+});
 
 /**
  * What an event-driven synthetic caller needs, whatever its script: it speaks
@@ -732,12 +784,8 @@ function createReactiveCallerLeg({
   const listeners = new Map();
   for (const type of eventTypes) {
     const listener = (event) => {
-      if (type === "handoff_observed") {
-        stop("handoff_stopped");
-        return;
-      }
-      if (type === "call_ended") {
-        stop("call_ended");
+      if (Object.hasOwn(STOPPING_EVENTS, type)) {
+        stop(STOPPING_EVENTS[type]);
         return;
       }
       if (stopped) return;
@@ -788,10 +836,17 @@ function createReactiveCallerLeg({
       activeWaiter = { types, predicate, fromSeq, resolve };
     });
 
-  /** The two callbacks run as the turn's first and last audible frame go out. */
+  /**
+   * `untilHeard` holds back the turn's first audible frame. The other two
+   * callbacks run as its first and its last audible frame go out.
+   */
   const sendTurn = async (
     key,
-    { onFirstAudible = () => {}, onLastAudible = () => {} } = {},
+    {
+      untilHeard = async () => {},
+      onFirstAudible = () => {},
+      onLastAudible = () => {},
+    } = {},
   ) => {
     if (stopped || abortController.signal.aborted) return false;
     const turn = turns?.[key];
@@ -812,6 +867,7 @@ function createReactiveCallerLeg({
     const lastAudible = audible.lastIndexOf(true);
     sentTurns.push(key);
     for (let i = 0; i < paddedFrames.length; i += 1) {
+      if (i === firstAudible) await unlessStopped(untilHeard());
       if (stopped || abortController.signal.aborted) return false;
       framesSent += 1;
       const sent = await sendFrames([paddedFrames[i]], {
@@ -1045,9 +1101,11 @@ export async function runVaR06ReactiveCaller({
  * the result is still open, the caller interrupts it, checks what the database
  * holds after the output was dropped, and answers the same proposal again.
  *
- * The interruption is the first audible frame that really went out, and only
- * while `output` (the signal router) says that the product can still be heard.
- * When the caller's last word is out, nothing of that output may be left.
+ * The caller waits until the product can be heard, and speaks up then. The
+ * interruption is the first audible frame that really went out, and only if
+ * `output` (the signal router) says that the product is heard at that moment.
+ * That output has to be dropped before the caller's last word is out, and
+ * nothing may be heard after that until the provider begins a new answer.
  *
  * `caseTimeoutMs` is the conversation time reserved for the case, so the call
  * never costs more than that, whatever is still missing.
@@ -1150,13 +1208,14 @@ export async function runVaR05ReactiveCaller({
     const interruptedAt = leg.now();
     let interrupted = false;
     const bargeIn = {
+      untilHeard: () => output.waitForOutput(),
       onFirstAudible() {
         interrupted = output.isOutputPlaying();
         if (interrupted) onBargeIn();
         else stop("nothing_to_interrupt");
       },
       onLastAudible() {
-        if (!interrupted || !output.hasOutputSinceFlush()) return;
+        if (!interrupted || output.isOutputFenced()) return;
         onOutputNotFenced();
         stop("output_not_fenced");
       },
@@ -1355,6 +1414,7 @@ async function runJob() {
       const ariUser = `d2-${randomBytes(6).toString("hex")}`;
       const ariPass = randomBytes(16).toString("hex");
       let activeC07Fixture;
+      let activeR05Fixture = null;
       let activeRouter = null;
       const ariServer = await startAriLoopbackServer({
         ariUsername: ariUser,
@@ -1367,9 +1427,20 @@ async function runJob() {
         bridge.onAriObservation(ariObs);
         activeRouter?.onAriObservation(ariObs);
       });
+      // The event gives a chunk's size and overall level. Which parts of it can
+      // be heard takes the chunk itself, which is at hand while it is handled.
+      let workerFrame;
+      const handleFrame = ariServer.core.handleWorkerMediaFrame.bind(
+        ariServer.core,
+      );
+      ariServer.core.handleWorkerMediaFrame = (connectionId, frame) => {
+        workerFrame = frame;
+        return handleFrame(connectionId, frame);
+      };
       ariServer.core.on("outbound_audio", (payload) => {
-        bridge.onAriOutboundAudio(payload);
-        activeRouter?.onAriOutboundAudio(payload);
+        const audio = { ...payload, audible_parts: audibleParts(workerFrame) };
+        bridge.onAriOutboundAudio(audio);
+        activeRouter?.onAriOutboundAudio(audio);
       });
       let ariWsConnected = false;
       ariServer.core.on("ari_ws_connected", () => {
@@ -1378,6 +1449,7 @@ async function runJob() {
 
       // The proxy's only client is the worker spawned below.
       const onObservation = (obs) => {
+        activeR05Fixture?.onApiObservation(obs);
         bridge.onApiObservation(obs);
         requestProviderDisconnect({ bridge, worker: workerChild, workerBoot });
         activeRouter?.onApiObservation(obs);
@@ -1387,11 +1459,13 @@ async function runJob() {
         expectedCandidateSha: inputs.candidate_sha,
         requireExactShaMatch: true,
         onRequest: (reqMeta) => {
+          activeR05Fixture?.onApiRequest(reqMeta);
           bridge.onApiRequest(reqMeta);
           activeRouter?.onApiRequest(reqMeta);
         },
         onObservation,
         onUpstreamFailure: (failure) => {
+          activeR05Fixture?.onApiFailure(failure);
           activeRouter?.onApiFailure(failure);
         },
       });
@@ -1399,12 +1473,13 @@ async function runJob() {
       const workerPort = 15000 + Math.floor(Math.random() * 5000);
       const c07Selected = inputs.cases.includes("VA-C07");
       // Opt-in, default-off real provider-wire observation (see
-      // provider-wire-observer.mjs): only the three cases that genuinely
+      // provider-wire-observer.mjs): only the cases that genuinely
       // need native-provider-observation.ts's wire fidelity (call id,
       // connection, sequence, provider turn, tool name) pay for the IPC
-      // channel; every other case run never subscribes.
+      // channel; every other case run never subscribes. VA-R05 needs it to
+      // tell a new answer from output that should have been dropped.
       const providerWireSelected = inputs.cases.some((id) =>
-        ["VA-R01", "VA-R03", "VA-R06"].includes(id),
+        ["VA-R01", "VA-R03", "VA-R05", "VA-R06"].includes(id),
       );
       const observer = fileURLToPath(
         new URL("./c07-provider-observer.mjs", import.meta.url),
@@ -1643,6 +1718,7 @@ async function runJob() {
                   account: carrierEndpoint,
                 })
               : null;
+            activeR05Fixture = r05Fixture;
             activeRouter = reactiveTurns
               ? createVaR06SignalRouter({ bridge, caseId })
               : null;
@@ -1786,6 +1862,7 @@ async function runJob() {
               await apiProxy.waitForIdle(2_000);
               apiProxy.setActiveCase(null);
               activeC07Fixture = null;
+              activeR05Fixture = null;
               activeRouter?.dispose();
               activeRouter = null;
               bridge.onSessionClosed({ caseId });
