@@ -100,6 +100,7 @@ test("Stasis and both sides of a single ExternalMedia bridge must identify this 
 function exampleBooking() {
   const slot = {
     voice_session_id: "session",
+    input_epoch: 1,
     call_id: "call",
     confirmation_id: "id",
     proposal_ref: "ref",
@@ -121,7 +122,15 @@ function exampleBooking() {
     ...armed,
     decision: "confirm",
     receivedFrames: 12,
-    firstInputEpoch: 2,
+    inputEpoch: 1,
+    utterance: {
+      callerLegId: "session",
+      confirmationId: "id",
+      startedAfterPlaybackSeq: 3,
+      playbackGeneration: 4,
+      sourceUtteranceRef: "caller",
+      echoFiltered: true,
+    },
     principalId: "principal",
     sourceUtteranceRefs: ["caller"],
     hangup: { voiceSessionId: "session", pbxCarrierLegId: "leg" },
@@ -272,7 +281,13 @@ test("C04 rejects a missing query, crossed tool outputs, a premature write or a 
     await assert.rejects(b.present());
   }
   for (const corrupt of [
-    (b) => (b.answer.firstInputEpoch = 1),
+    (b) => (b.answer.inputEpoch = 0),
+    (b) => (b.slot.input_epoch = 2),
+    (b) => (b.answer.utterance.echoFiltered = false),
+    (b) => (b.answer.utterance.callerLegId = "other"),
+    (b) => (b.answer.utterance.startedAfterPlaybackSeq = 2),
+    (b) => (b.answer.utterance.sourceUtteranceRef = "other"),
+    (b) => b.tools.events.slice(-2).forEach((e) => (e.sessionIdHash = "stale")),
     (b) => (b.answer.receivedFrames = 0),
     (b) => b.slot.playback_generation++,
     (b) => (b.slot.proposal_ref = "other"),

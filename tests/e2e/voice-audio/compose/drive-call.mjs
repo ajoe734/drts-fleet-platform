@@ -246,10 +246,17 @@ export function bookingReadback(run, fixture, store, tools) {
           answer?.confirmation === pinned.armed.confirmation &&
           answer.session === pinned.armed.session &&
           answer.receivedFrames > 0 &&
-          answer.firstInputEpoch > pinned.presentation.armedAtInputEpoch,
+          // The API treats the epoch as a concurrency fence. Only the
+          // authenticated Worker's post-playback utterance proves onset.
+          Number.isSafeInteger(answer.inputEpoch) &&
+          answer.inputEpoch >= pinned.presentation.armedAtInputEpoch &&
+          tools.events.every(
+            (e) => e.sessionIdHash === tools.events[0].sessionIdHash,
+          ),
         "unconfirmed_booking",
       );
       const s = await reread();
+      requireCheck(s.input_epoch === answer.inputEpoch, "stale_epoch");
       if (answer.decision === "reject") {
         await effects(0);
         requireCheck(
@@ -262,8 +269,17 @@ export function bookingReadback(run, fixture, store, tools) {
         );
         return { status: "blocked", reason: "booking_rejected" };
       }
+      const attestation = answer.utterance;
       requireCheck(
-        answer.decision === "confirm" &&
+        attestation?.echoFiltered === true &&
+          attestation.callerLegId === answer.session &&
+          attestation.confirmationId === answer.confirmation &&
+          attestation.startedAfterPlaybackSeq ===
+            pinned.presentation.playbackSequence &&
+          attestation.playbackGeneration ===
+            pinned.presentation.playbackGeneration &&
+          attestation.sourceUtteranceRef === answer.sourceUtteranceRefs?.[0] &&
+          answer.decision === "confirm" &&
           s.state === "consumed" &&
           s.decision === "confirm" &&
           s.receipt_status === "succeeded" &&
@@ -951,6 +967,8 @@ async function runBooking({
         called.call.args.proposal_ref === slot.proposal_ref &&
         called.call.done.call_id === context.providerCallId &&
         called.call.done.response_id === context.providerResponseId &&
+        heardByWorker?.providerCallId === context.providerCallId &&
+        heardByWorker?.providerResponseId === context.providerResponseId &&
         heardByWorker?.confirmationId === armed.confirmation &&
         heardByWorker.playbackGeneration === armed.generation &&
         heardByWorker.startedAfterPlaybackSeq === armed.sequence &&
@@ -976,10 +994,13 @@ async function runBooking({
       confirmation: armed.confirmation,
       decision: decision.decision,
       receivedFrames,
-      firstInputEpoch: result.input_epoch,
+      inputEpoch: result.input_epoch,
+      utterance: heardByWorker,
       principalId: "isolated-voice-media-worker",
       sourceUtteranceRefs: context.sourceUtteranceRefs,
     };
+    trace.armedEpoch = slot.input_epoch;
+    trace.answerEpoch = result.input_epoch;
     const booked = await readback.booking(answer);
     trace.booking = booked.status;
     ua.hangup();
@@ -1018,6 +1039,13 @@ async function runBooking({
     trace.settlement = settled.report;
     trace.effects = await modules.effects(run);
     return { booked, verifyDispatch: readback.dispatch };
+  } catch (error) {
+    // A line number in this pinned checkout locates failed invariants
+    // without exporting a stack, a database value or a provider payload.
+    trace.failedAt = /\/(drive-call\.mjs|readback\.ts|database\.ts):(\d+):/u
+      .exec(error?.stack)
+      ?.slice(1);
+    throw error;
   } finally {
     if (peer) {
       trace.events = peer.state.tools.events;
