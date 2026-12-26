@@ -956,7 +956,7 @@ function parseHbcV96(buf) {
     let hasExceptionHandler;
     if ((flags & 0x20) !== 0) {
       const largeOff = (((w2 & 0x1ffffff) << 16) | (w0 & 0xffff)) >>> 0;
-      ensureBounds(largeOff, 36);
+      ensureBounds(largeOff, 32);
       bytecodeOffset = buf.readUInt32LE(largeOff);
       bytecodeSize = buf.readUInt32LE(largeOff + 8);
       functionNameId = buf.readUInt32LE(largeOff + 12);
@@ -974,7 +974,7 @@ function parseHbcV96(buf) {
     ensureBounds(bytecodeOffset, bytecodeSize);
     const exceptionHandlers = [];
     if (hasExceptionHandler) {
-      const excOff = align4(infoOffset);
+      const excOff = align4(infoOffset) + ((flags & 0x20) !== 0 ? 32 : 0);
       ensureBounds(excOff, 4);
       const excCount = buf.readUInt32LE(excOff);
       if (excCount > 10000) throw new Error("hbc_exc_table_too_large");
@@ -1545,6 +1545,28 @@ function invokeHermesMethod(receiver, name, fnArgs) {
   return { kind: "unknown" };
 }
 
+function taintEscaped(value, seen = new Set()) {
+  if (!value || seen.has(value)) return;
+  seen.add(value);
+  if (value.kind === "object") {
+    value.tainted = true;
+    for (const inner of value.props.values()) taintEscaped(inner, seen);
+  } else if (value.kind === "array") {
+    value.tainted = true;
+    value.items.forEach((inner) => taintEscaped(inner, seen));
+    value.items.fill({ kind: "unknown" });
+  } else if (value.kind === "closure") {
+    for (let env = value.env; env; env = env.parent) {
+      for (const [slot, inner] of env.slots) {
+        taintEscaped(inner, seen);
+        if (inner.kind !== "closure") {
+          env.slots.set(slot, { kind: "unknown" });
+        }
+      }
+    }
+  }
+}
+
 function execHermesFunction(
   hbc,
   allInstructions,
@@ -1595,13 +1617,15 @@ function execHermesFunction(
 
   const callValue = (callee, fnArgs) => {
     if (!callee || callee.kind === "unknown") {
+      fnArgs.forEach((arg) => taintEscaped(arg));
       return { ok: true, value: { kind: "unknown" } };
     }
     if (callee.kind === "method") {
-      return {
-        ok: true,
-        value: invokeHermesMethod(callee.receiver, callee.name, fnArgs),
-      };
+      const value = invokeHermesMethod(callee.receiver, callee.name, fnArgs);
+      if (value.kind === "unknown") {
+        fnArgs.forEach((arg) => taintEscaped(arg));
+      }
+      return { ok: true, value };
     }
     if (callee.kind === "closure") {
       return execHermesFunction(
@@ -1620,6 +1644,7 @@ function execHermesFunction(
     ) {
       const arg0 = fnArgs[0] ?? { kind: "undefined" };
       if (!hermesIsPrimitive(arg0)) {
+        fnArgs.forEach((arg) => taintEscaped(arg));
         return { ok: true, value: { kind: "unknown" } };
       }
       return {
@@ -1627,15 +1652,13 @@ function execHermesFunction(
         value: { kind: "string", value: String(hermesToPrimitive(arg0)) },
       };
     }
+    fnArgs.forEach((arg) => taintEscaped(arg));
     return { ok: true, value: { kind: "unknown" } };
   };
 
   while (ip >= 0 && ip < instructions.length) {
     state.steps += 1;
     if (state.steps > state.maxSteps) {
-      if (tolerantModuleInit) {
-        return { ok: true, value: { kind: "undefined" }, capturedTargetEnv };
-      }
       return { ok: false, reason: "config_value_not_statically_determinable" };
     }
     const insn = instructions[ip];
@@ -1741,8 +1764,15 @@ function execHermesFunction(
         capturedTargetEnv = env;
       }
       regs.set(rDst, { kind: "closure", fnIndex: funcId, env });
-    } else if (op === 0x03 || op === 0x04) {
+    } else if (op === 0x03) {
       regs.set(buf[abs + 1], { kind: "object", props: new Map() });
+    } else if (op === 0x04) {
+      const parent = regs.get(buf[abs + 2]);
+      regs.set(buf[abs + 1], {
+        kind: "object",
+        props: new Map(),
+        tainted: parent?.kind !== "null",
+      });
     } else if (op === 0x01 || op === 0x02) {
       const rDst = buf[abs + 1];
       const numLit = buf.readUInt16LE(abs + 4);
@@ -1852,9 +1882,11 @@ function execHermesFunction(
       } else if (obj.kind === "array") {
         regs.set(
           rDst,
-          propName === "length"
-            ? { kind: "number", value: obj.items.length }
-            : { kind: "unknown" },
+          obj.tainted
+            ? { kind: "unknown" }
+            : propName === "length"
+              ? { kind: "number", value: obj.items.length }
+              : { kind: "unknown" },
         );
       } else if (obj.kind === "url") {
         regs.set(
@@ -1884,6 +1916,8 @@ function execHermesFunction(
           strings[strId],
           regs.get(buf[abs + 2]) ?? { kind: "unknown" },
         );
+      } else if (obj?.kind === "array") {
+        taintEscaped(obj);
       }
     } else if (op === 0x44 || op === 0x45) {
       const obj = regs.get(buf[abs + 1]);
@@ -1891,6 +1925,8 @@ function execHermesFunction(
       const idx = op === 0x44 ? buf[abs + 3] : buf.readUInt32LE(abs + 3);
       if (obj?.kind === "array" && idx >= 0 && idx < 4096) {
         obj.items[idx] = val;
+      } else {
+        taintEscaped(obj);
       }
     } else if (op === 0x49) {
       const rDst = buf[abs + 1];
@@ -1901,7 +1937,12 @@ function execHermesFunction(
         key?.kind === "number" &&
         Number.isInteger(key.value)
       ) {
-        regs.set(rDst, obj.items[key.value] ?? { kind: "undefined" });
+        regs.set(
+          rDst,
+          obj.tainted
+            ? { kind: "unknown" }
+            : (obj.items[key.value] ?? { kind: "undefined" }),
+        );
       } else if (obj?.kind === "object" && key?.kind === "string") {
         regs.set(
           rDst,
@@ -1926,7 +1967,16 @@ function execHermesFunction(
         obj.items[key.value] = val;
       } else if (obj?.kind === "object" && key?.kind === "string") {
         obj.props.set(key.value, val);
+      } else {
+        taintEscaped(obj);
       }
+    } else if (op === 0x46 || op === 0x4c) {
+      // PutOwnByVal / PutOwnGetterSetterByVal
+      taintEscaped(regs.get(buf[abs + 1]));
+    } else if (op === 0x47 || op === 0x48 || op === 0x4b) {
+      // DelById / DelByIdLong / DelByVal
+      taintEscaped(regs.get(buf[abs + 2]));
+      regs.set(buf[abs + 1], { kind: "unknown" });
     } else if (op === 0x0b) {
       const t = hermesTruthy(regs.get(buf[abs + 2]));
       regs.set(
@@ -2011,6 +2061,10 @@ function execHermesFunction(
         const argCount = op === 0x4f ? buf[abs + 3] : buf.readUInt32LE(abs + 3);
         const stackArgs = readStackArgs(regs, fn.frameSize, argCount);
         fnArgs = stackArgs.slice(1);
+        if (callee?.kind !== "method") taintEscaped(stackArgs[0]);
+      }
+      if (callee?.kind !== "method" && op >= 0x51 && op <= 0x55) {
+        taintEscaped(regs.get(buf[abs + 3]));
       }
       const callRes = callValue(callee, fnArgs);
       if (!callRes.ok) {
@@ -2018,13 +2072,21 @@ function execHermesFunction(
         if (callRes.threw) {
           const handled = throwValue(callRes.threw);
           if (handled.caught) continue;
-          if (!tolerantModuleInit) return handled.result;
-          regs.set(rDst, { kind: "unknown" });
-        } else if (tolerantModuleInit) {
-          regs.set(rDst, { kind: "unknown" });
-        } else {
-          return callRes;
+          if (tolerantModuleInit) {
+            return {
+              ok: false,
+              reason: "config_value_not_statically_determinable",
+            };
+          }
+          return handled.result;
         }
+        if (tolerantModuleInit) {
+          return {
+            ok: false,
+            reason: "config_value_not_statically_determinable",
+          };
+        }
+        return callRes;
       } else {
         regs.set(rDst, callRes.value);
       }
@@ -2034,6 +2096,7 @@ function execHermesFunction(
       const targetFnId =
         op === 0x52 ? buf.readUInt16LE(abs + 3) : buf.readUInt32LE(abs + 3);
       const stackArgs = readStackArgs(regs, fn.frameSize, argCount);
+      taintEscaped(stackArgs[0]);
       const callRes = execHermesFunction(
         hbc,
         allInstructions,
@@ -2047,13 +2110,21 @@ function execHermesFunction(
         if (callRes.threw) {
           const handled = throwValue(callRes.threw);
           if (handled.caught) continue;
-          if (!tolerantModuleInit) return handled.result;
-          regs.set(rDst, { kind: "unknown" });
-        } else if (tolerantModuleInit) {
-          regs.set(rDst, { kind: "unknown" });
-        } else {
-          return callRes;
+          if (tolerantModuleInit) {
+            return {
+              ok: false,
+              reason: "config_value_not_statically_determinable",
+            };
+          }
+          return handled.result;
         }
+        if (tolerantModuleInit) {
+          return {
+            ok: false,
+            reason: "config_value_not_statically_determinable",
+          };
+        }
+        return callRes;
       } else {
         regs.set(rDst, callRes.value);
       }
@@ -2088,6 +2159,7 @@ function execHermesFunction(
               return handled.result;
             }
           } else {
+            stackArgs.forEach((arg) => taintEscaped(arg));
             regs.set(rDst, { kind: "unknown" });
           }
         } else if (ctorName === "Array") {
@@ -2108,9 +2180,11 @@ function execHermesFunction(
             regs.set(rDst, { kind: "array", items: stackArgs.slice(1) });
           }
         } else {
+          stackArgs.forEach((arg) => taintEscaped(arg));
           regs.set(rDst, { kind: "unknown" });
         }
       } else {
+        stackArgs.forEach((arg) => taintEscaped(arg));
         regs.set(rDst, { kind: "unknown" });
       }
     } else if (op === 0x6b) {
@@ -2149,6 +2223,7 @@ function execHermesFunction(
           }
           regs.set(rDst, target);
         } else {
+          if (target?.kind === "array") taintEscaped(target);
           regs.set(rDst, { kind: "unknown" });
         }
       } else if (builtinId === 0x2d) {
@@ -2167,12 +2242,13 @@ function execHermesFunction(
           regs.set(rDst, { kind: "unknown" });
         }
       } else {
+        stackArgs.forEach((arg) => taintEscaped(arg));
         regs.set(rDst, { kind: "unknown" });
       }
     } else if (op === 0x8b) {
       const rDstIter = buf[abs + 1];
       const src = regs.get(buf[abs + 2]);
-      if (src?.kind === "array") {
+      if (src?.kind === "array" && !src.tainted) {
         regs.set(rDstIter, {
           kind: "iterator",
           items: [...src.items],
@@ -2213,9 +2289,6 @@ function execHermesFunction(
       const condReg = buf[abs + (isLong ? 5 : 2)];
       const decision = evalJumpCondition(op, regs.get(condReg), null);
       if (decision === null) {
-        if (tolerantModuleInit) {
-          return { ok: true, value: { kind: "undefined" }, capturedTargetEnv };
-        }
         return {
           ok: false,
           reason: "config_value_not_statically_determinable",
@@ -2240,9 +2313,6 @@ function execHermesFunction(
         regs.get(rightReg),
       );
       if (decision === null) {
-        if (tolerantModuleInit) {
-          return { ok: true, value: { kind: "undefined" }, capturedTargetEnv };
-        }
         return {
           ok: false,
           reason: "config_value_not_statically_determinable",
@@ -2267,7 +2337,10 @@ function execHermesFunction(
       const handled = throwValue(thrown);
       if (handled.caught) continue;
       if (tolerantModuleInit) {
-        return { ok: true, value: { kind: "undefined" }, capturedTargetEnv };
+        return {
+          ok: false,
+          reason: "config_value_not_statically_determinable",
+        };
       }
       return handled.result;
     } else if (op === 0x5d) {

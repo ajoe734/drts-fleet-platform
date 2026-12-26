@@ -702,6 +702,50 @@ describe("Passenger native artifact bundled connection readback", () => {
     });
     expect(largeResult.status).toBe("verified");
     expect(largeResult.verified).toBe(true);
+
+    // 7. G1: Large overflowed-header function WITH try/catch exception table
+    const bigTryCalls = Array.from(
+      { length: 4000 },
+      (_, i) => `x.p${i}(${i});`,
+    ).join("");
+    const largeTryHbc = compileHermes(
+      buildStandardHermesSource("ios", prodEnv, {
+        prefix: `__d(function(g,r,i,a,m,e,d){e.big=function(x){try{x.a0();${bigTryCalls}}catch(err){return err}}},999,[]);`,
+      }),
+    );
+    const fnCount = largeTryHbc.readUInt32LE(40);
+    let sawLargeWithExc = false;
+    for (let i = 0; i < fnCount; i += 1) {
+      const hOff = 128 + i * 16;
+      const w0 = largeTryHbc.readUInt32LE(hOff);
+      const w2 = largeTryHbc.readUInt32LE(hOff + 8);
+      const w3 = largeTryHbc.readUInt32LE(hOff + 12);
+      const flags = (w3 >>> 24) & 0xff;
+      if ((flags & 0x20) !== 0) {
+        const largeOff = (((w2 & 0x1ffffff) << 16) | (w0 & 0xffff)) >>> 0;
+        if (((largeTryHbc[largeOff + 30] ?? 0) & 0x08) !== 0) {
+          sawLargeWithExc = true;
+          break;
+        }
+      }
+    }
+    expect(sawLargeWithExc).toBe(true);
+    const largeTryResult = checker.verifyBundledConnectionArtifact({
+      artifactPath: writeArtifact(
+        ".ipa",
+        buildZip([
+          { name: "Payload/app.app/main.jsbundle", data: largeTryHbc },
+        ]),
+      ),
+      platform: "ios",
+      profile: "production",
+      expected: prodExpected,
+      gitCommitHash: COMMIT_SHA,
+    });
+    expect(largeTryResult.status).toBe("verified");
+    expect(largeTryResult.verified).toBe(true);
+    expect(largeTryResult.acceptanceGapRetained).toBe(false);
+    assertNoSensitiveLeaks(JSON.stringify(largeTryResult));
   }, 60_000);
 
   it("distinguishes effective config from unrelated decoy strings and rejects invalid, un-inlined, and mismatched values", () => {
@@ -1147,6 +1191,189 @@ describe("Passenger native artifact bundled connection readback", () => {
     });
     expect(demoNoIntentRes.status).toBe("verified");
     expect(demoNoIntentRes.verified).toBe(true);
+  }, 60_000);
+
+  it("fails closed as unknown for escaped-value mutations, unknown-key writes/deletes, and early-stopping module init (G3)", () => {
+    const prodEnv = {
+      EXPO_PUBLIC_PASSENGER_MODE: "configured",
+      EXPO_PUBLIC_PASSENGER_API_BASE_URL: SYNTH_API_URL,
+      EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI: SYNTH_CALLBACK_URI,
+    };
+    const expected = makeExpected("production", prodEnv);
+    const configSrc = readFileSync(path.join(appRoot, "lib/config.ts"), "utf8");
+    const intentSrc = readFileSync(
+      path.join(appRoot, "app/+native-intent.ts"),
+      "utf8",
+    );
+    const replaceOnce = (src: string, from: string, to: string) => {
+      expect(src.split(from).length - 1, `match count for ${from}`).toBe(1);
+      return src.replace(from, () => to);
+    };
+    const retBlock =
+      '  return {\n    mode: "configured",\n    baseUrl,\n    callbackUri,\n    ...(notificationConsentVersion ? { notificationConsentVersion } : {}),\n    ...(policy ? { policy } : {}),\n  };\n';
+    const objLiteral =
+      '{\n    mode: "configured",\n    baseUrl,\n    callbackUri,\n    ...(notificationConsentVersion ? { notificationConsentVersion } : {}),\n    ...(policy ? { policy } : {}),\n  }';
+    const withConfigTail = (tail: string) =>
+      replaceOnce(
+        configSrc,
+        retBlock,
+        `  const config: Record<string, unknown> = ${objLiteral};\n${tail}\n  return config as NativePassengerBootstrapConfig;\n`,
+      );
+
+    const goodConfigJs = transformModule("lib/config.ts", "ios", prodEnv);
+    const goodIntentJs = transformModule(
+      "app/+native-intent.ts",
+      "ios",
+      prodEnv,
+    );
+    const verifyHbc = (js: string) =>
+      checker.verifyBundledConnectionArtifact({
+        artifactPath: writeArtifact(
+          ".ipa",
+          buildZip([
+            {
+              name: "Payload/app.app/main.jsbundle",
+              data: compileHermes(js),
+            },
+          ]),
+        ),
+        platform: "ios",
+        profile: "production",
+        expected,
+        gitCommitHash: COMMIT_SHA,
+      });
+
+    // Positive control C1: imported flag present but unused by returned config
+    const c1ConfigJs = transformSource(
+      "lib/config.ts",
+      `import { flag } from "./flags";\n${withConfigTail("")}\nexport const seen = flag;\n`,
+      "ios",
+      prodEnv,
+    );
+    const c1Res = verifyHbc(`${c1ConfigJs}\n${goodIntentJs}`);
+    expect(c1Res.status).toBe("verified");
+    expect(c1Res.verified).toBe(true);
+    assertNoSensitiveLeaks(JSON.stringify(c1Res));
+
+    // Config-side G3 negative cases covering all 3 soundness boundaries
+    const configNegCases: Array<{ label: string; src: string }> = [
+      {
+        label: "S1 Object.assign",
+        src: withConfigTail(
+          `  Object.assign(config, { baseUrl: "${SYNTH_OTHER_API_URL}" });`,
+        ),
+      },
+      {
+        label: "S2 Object.defineProperty",
+        src: withConfigTail(
+          `  Object.defineProperty(config, "baseUrl", { value: "${SYNTH_OTHER_API_URL}", enumerable: true });`,
+        ),
+      },
+      {
+        label: "S3 imported helper mutates config",
+        src: `import { applyOverrides } from "./overrides";\n${withConfigTail("  applyOverrides(config);")}`,
+      },
+      {
+        label: "S7 escaped receiver [config].forEach",
+        src: withConfigTail(
+          `  [config].forEach((item) => { item.baseUrl = "${SYNTH_OTHER_API_URL}"; });`,
+        ),
+      },
+      {
+        label: "method callback mutation in string.replace",
+        src: withConfigTail(
+          `  "a".replace("a", (() => { config.baseUrl = "${SYNTH_OTHER_API_URL}"; return "a"; }) as unknown as string);`,
+        ),
+      },
+      {
+        label: "S6 delete config.baseUrl",
+        src: withConfigTail("  delete config.baseUrl;"),
+      },
+      {
+        label: "S9 computed key write",
+        src: withConfigTail(
+          `  config[["base", "Url"].join("")] = "${SYNTH_OTHER_API_URL}";`,
+        ),
+      },
+      {
+        label: "S11 module const from imported flag",
+        src:
+          `import { flag } from "./flags";\n` +
+          replaceOnce(
+            configSrc,
+            retBlock,
+            retBlock.replace(
+              "    baseUrl,",
+              "    baseUrl: API_OVERRIDE ?? baseUrl,",
+            ),
+          ) +
+          `\nconst API_OVERRIDE: string | undefined = flag ? "${SYNTH_OTHER_API_URL}" : undefined;\n`,
+      },
+      {
+        label: "S12 module let set after unknown branch",
+        src:
+          `import { flag } from "./flags";\nlet override: string | undefined;\nif (flag) override = "${SYNTH_OTHER_API_URL}";\n` +
+          replaceOnce(
+            configSrc,
+            retBlock,
+            retBlock.replace(
+              "    baseUrl,",
+              "    baseUrl: override ?? baseUrl,",
+            ),
+          ),
+      },
+    ];
+    for (const tc of configNegCases) {
+      const js = transformSource("lib/config.ts", tc.src, "ios", prodEnv);
+      const res = verifyHbc(`${js}\n${goodIntentJs}`);
+      expect(res.status, tc.label).toBe("unknown");
+      expect(res.verified, tc.label).toBe(false);
+      expect(res.reason, tc.label).toBe(
+        "config_value_not_statically_determinable",
+      );
+      assertNoSensitiveLeaks(JSON.stringify(res));
+    }
+
+    // Native-intent G3 negative cases: I1 (module init early stop) and I2 (Object.assign holder)
+    const intentNegCases: Array<{
+      label: string;
+      src: string;
+      expectedReason: string;
+    }> = [
+      {
+        label: "I1 callback replaced by imported flag const",
+        src:
+          `import { flag } from "./flags";\nconst OTHER: string | undefined = flag ? "${SYNTH_OTHER_CALLBACK_URI}" : undefined;\n` +
+          replaceOnce(
+            intentSrc,
+            "process.env.EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI?.trim();",
+            "OTHER ?? process.env.EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI?.trim();",
+          ),
+        expectedReason: "config_value_not_statically_determinable",
+      },
+      {
+        label: "I2 holder changed by Object.assign",
+        src: replaceOnce(
+          intentSrc,
+          "  if (returnedPath === callbackPath)",
+          `  const holder = { callbackPath };\n  Object.assign(holder, { callbackPath: "${SYNTH_OTHER_CALLBACK_URI}" });\n  if (returnedPath === holder.callbackPath)`,
+        ),
+        expectedReason: "native_intent_not_statically_determinable",
+      },
+    ];
+    for (const tc of intentNegCases) {
+      const js = transformSource(
+        "app/+native-intent.ts",
+        tc.src,
+        "ios",
+        prodEnv,
+      );
+      const res = verifyHbc(`${goodConfigJs}\n${js}`);
+      expect(res.status, tc.label).toBe("unknown");
+      expect(res.verified, tc.label).toBe(false);
+      expect(res.reason, tc.label).toBe(tc.expectedReason);
+      assertNoSensitiveLeaks(JSON.stringify(res));
+    }
   }, 60_000);
 
   it("fails closed on missing files, unsupported formats, corrupt archives, duplicate candidates, and unparseable Hermes bytecode", () => {
