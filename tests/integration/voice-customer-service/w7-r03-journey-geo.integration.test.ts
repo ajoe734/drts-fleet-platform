@@ -33,7 +33,21 @@ import {
   type ResolveLocationToolInput,
 } from "../../../apps/api/src/modules/geo/voice-location.service";
 import { VoiceBookingAuthorizationService } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
+import {
+  createVoiceBookingCommandAccess,
+  VoiceCommandCheckpointAuthority,
+} from "../../../apps/api/src/modules/voice-booking/voice-booking-command-access";
+import { VoiceBookingCommandService } from "../../../apps/api/src/modules/voice-booking/voice-booking-command.service";
+import { VoiceCommandRunnerService } from "../../../apps/api/src/modules/voice-booking/voice-command-runner.service";
+import { VoiceEvidenceService } from "../../../apps/api/src/modules/voice-booking/voice-evidence.service";
 import { captureR03CallerEvidence } from "../../unit/voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
+import {
+  createW7PgHarness,
+  DEFAULT_VOICE_CAPABILITY_SCOPES,
+  WORKLOAD_IDENTITY,
+  type SeededSession,
+  type W7PgHarness,
+} from "./w7-handoff-recovery/harness";
 import { createJourneyHarness } from "./w7-journey-geo/postgres-harness";
 import { PassengerKnowledgeRepository } from "../../../apps/api/src/modules/voice-passenger-knowledge/passenger-knowledge.repository";
 import { PaymentPostgresHarness } from "../../unit/pax-qa-20261009/payment-postgres-harness";
@@ -755,6 +769,564 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
         { orders: 0, receipts: 0, links: 0, consumed: 0 },
       ]);
     });
+
+    describe(
+      "authorization changes after acceptance",
+      { timeout: 60_000 },
+      () => {
+        // Acceptance and execution use the production command access: signed
+        // capabilities, live scope checks and the sealed command proof. The
+        // recorded audio, SMS code and product and area lookups are synthetic.
+        let c: W7PgHarness;
+        beforeAll(async () => {
+          c = await createW7PgHarness(
+            process.env.UV_BOOKING_TEST_DATABASE_URL!,
+          );
+        }, 60_000);
+        afterAll(async () => {
+          await c?.close();
+        }, 60_000);
+
+        type Scopes = typeof DEFAULT_VOICE_CAPABILITY_SCOPES;
+        type Options = { scopes?: Scopes; scopeId?: string };
+
+        function credential(session: SeededSession, options: Options = {}) {
+          const { token } = c.capabilityService.issue(WORKLOAD_IDENTITY, {
+            voiceSessionId: session.voiceSessionId,
+            resourceScopeId: options.scopeId ?? session.scopeId,
+            routeProfileVersion: 1,
+            leaseEpoch: 1,
+            scopes: options.scopes ?? DEFAULT_VOICE_CAPABILITY_SCOPES,
+            ttlSeconds: 300,
+          });
+          return `Bearer ${token}`;
+        }
+
+        /** Every stored row, so a refusal or a replay can prove it wrote none. */
+        async function everyRow() {
+          const { rows: tables } = await c.pool.query<{ name: string }>(
+            `SELECT format('%I.%I', schemaname, tablename) AS name FROM pg_tables
+           WHERE schemaname IN ('voice','ops','crm','admin') ORDER BY 1`,
+          );
+          const all: Record<string, string[]> = {};
+          for (const { name } of tables) {
+            const { rows } = await c.pool.query<{ row: string }>(
+              `SELECT to_jsonb(t)::text AS row FROM ${name} t ORDER BY 1`,
+            );
+            all[name] = rows.map(({ row }) => row);
+          }
+          return all;
+        }
+
+        /** Rows of `a` that `b` does not have. */
+        function only(
+          a: Record<string, string[]>,
+          b: Record<string, string[]>,
+        ): Record<string, unknown>[] {
+          return Object.entries(a).flatMap(([table, rows]) =>
+            rows
+              .filter((row) => !b[table]!.includes(row))
+              .map((row) => ({ table, ...JSON.parse(row) })),
+          );
+        }
+
+        /** A confirmed booking that the formal entry can accept. */
+        async function bookingCommand(session: SeededSession) {
+          const fixture = await c.prepareFormalBookingCommand(session);
+          const { request } = fixture;
+          const authority = new VoiceCommandCheckpointAuthority(c.bookingRepo);
+          // Fixture: the harness checkpoint has no manifest. The sealed proof
+          // needs a complete one, so a second version replaces it.
+          const checkpointId = randomUUID();
+          const binding = {
+            scope: {
+              brandId: session.brandId,
+              callId: session.callId,
+              recordingId: session.callId,
+              legId: "synthetic-leg",
+            },
+            snapshotHash: request.snapshotHash,
+            readbackPlaybackId: fixture.playbackId,
+            mediaEpoch: request.controlCutoff.mediaEpoch,
+          };
+          const audio = {
+            startMs: 0,
+            endMs: 1_000,
+            confirmationReceipt: { synthetic: true },
+          };
+          const checksum = "a".repeat(64);
+          await c.pool.query(
+            `INSERT INTO voice.recording_checkpoint
+             (checkpoint_id, call_id, recording_id, manifest_version, manifest,
+              manifest_hash, coverage, policy_version, verified_at)
+           VALUES ($1, $2, $2, 2, $3, $4, $5, 'policy-v1', now())`,
+            [
+              checkpointId,
+              session.callId,
+              {
+                objectKey: `synthetic/${checkpointId}`,
+                objectVersion: "1",
+                checksum,
+                byteLength: 1,
+                durableAt: new Date().toISOString(),
+              },
+              checksum,
+              { ...binding, ...audio },
+            ],
+          );
+          await c.pool.query(
+            "UPDATE voice.confirmation SET recording_checkpoint_id=$2 WHERE confirmation_id=$1",
+            [request.confirmationId, checkpointId],
+          );
+          const commands = new VoiceBookingCommandService(
+            c.bookingRepo,
+            new VoiceEvidenceService(
+              {} as never,
+              c.bookingRepo,
+              {
+                resolve: async () => ({ binding, policyVersion: "policy-v1" }),
+              },
+              { readTrusted: async () => audio },
+              undefined,
+              authority,
+            ),
+            fixture.commands["products"],
+            fixture.commands["areas"],
+            createVoiceBookingCommandAccess(
+              c.capabilityService,
+              c.capabilityGuard,
+              c.bookingRepo,
+              authority,
+            ),
+          );
+          const runner = new VoiceCommandRunnerService(
+            commands,
+            c.ordersRepo,
+            c.dispatchExecutor,
+          );
+          return {
+            request,
+            operationRef: fixture.operationRef,
+            accept: (options?: Options) =>
+              commands.accept(credential(session, options), request),
+            execute: (commandId: string) => runner.execute(commandId),
+          };
+        }
+
+        /**
+         * The caller passed a one-time code for an earlier trip, heard the
+         * summary of cancelling it and then had a new booking accepted.
+         */
+        async function acceptedCall(callerPhone: string) {
+          const earlier = await c.seedHistoricalOrderForSamePhone({
+            brandId: "brand-w7",
+            phone: callerPhone,
+          });
+          const booking_ref = earlier.orderId;
+          const scopeId = earlier.bookingQualification!.resourceScopeId;
+          /** Fixture: another call to the line of the earlier trip. */
+          async function callToSameScope() {
+            const seeded = await c.seedSession({ callerPhone });
+            await c.pool.query(
+              "UPDATE voice.session SET resource_scope_id=$2 WHERE voice_session_id=$1",
+              [seeded.voiceSessionId, scopeId],
+            );
+            return { ...seeded, scopeId };
+          }
+          const session = await callToSameScope();
+          const tool = (
+            toolCall: VoiceAgentToolCall,
+            options: Options = {},
+            answer: Parameters<W7PgHarness["makeTrustedContext"]>[1] = {},
+          ) =>
+            c.createGatewayForSession(session, options).executeToolCall({
+              toolCall,
+              trustedContext: c.makeTrustedContext(session, answer),
+            });
+          async function done(toolCall: VoiceAgentToolCall) {
+            const result = await tool(toolCall);
+            expect(result.outcome, result.error_message).toBe("ok");
+            return result.data;
+          }
+
+          for (const purpose of ["booking_access", "refund_access"] as const) {
+            const { challenge_ref } = await done({
+              name: "begin_identity_verification",
+              args: {
+                purpose,
+                method: "sms_otp",
+                target: { kind: "claimed_contact", phone: callerPhone },
+              },
+            });
+            await done({
+              name: "complete_identity_verification",
+              args: { challenge_ref: String(challenge_ref), code: "246810" },
+            });
+          }
+          const cancel: VoiceAgentToolCall = {
+            name: "prepare_booking_cancellation",
+            args: { booking_ref, reason: "synthetic" },
+          };
+          const proposal_ref = String((await done(cancel)).proposal_ref);
+          const confirmationId = String(
+            (
+              await done({
+                name: "present_confirmation",
+                args: { proposal_ref },
+              })
+            ).confirmation_id,
+          );
+          const answer = await captureR03CallerEvidence(
+            session.voiceSessionId,
+            confirmationId,
+            (playback) =>
+              c.confirmationService.markProposalReadbackCompleted({
+                voiceSessionId: session.voiceSessionId,
+                confirmationId,
+                ...playback,
+              }),
+          );
+
+          const unsent = await bookingCommand(await callToSameScope());
+          const command = await bookingCommand(session);
+          const { commandId, status } = await command.accept();
+          expect(status).toBe("pending");
+
+          const call = {
+            session,
+            commandId,
+            accept: command.accept,
+            execute: () => command.execute(commandId),
+            /** Same scope, confirmed but never accepted. */
+            acceptAnother: unsent.accept,
+            operation: (options?: Options) =>
+              tool(
+                {
+                  name: "get_operation_status",
+                  args: { operation_ref: command.operationRef },
+                },
+                options,
+              ),
+            /** The stored command with everything it may write, by plain SQL. */
+            async stored(label: string) {
+              const [row] = await observe(
+                label,
+                `SELECT r.status, r.error_code, r.order_id, r.result_version,
+                 c.state AS confirmation, c.consumed_command_id, i.status AS intent,
+                 i.bound_order_id, s.commit_status, s.control_owner, s.lease_epoch,
+                 (SELECT count(*)::int FROM voice.command_receipt x WHERE x.call_id=r.call_id) AS receipts,
+                 (SELECT count(*)::int FROM ops.phase1_owned_orders o WHERE o.call_id=r.call_id) AS orders,
+                 (SELECT array_agg(w.work_type || ' ' || w.status ORDER BY w.work_type)
+                    FROM voice.work_item w WHERE w.command_id=r.command_id) AS work
+               FROM voice.command_receipt r
+               JOIN voice.booking_command_proof p USING (command_id)
+               JOIN voice.confirmation c ON c.confirmation_id=p.confirmation_id
+               JOIN voice.intent i ON i.intent_id=r.intent_id
+               JOIN voice.session s ON s.call_id=r.call_id
+               WHERE r.command_id=$1`,
+                [commandId],
+              );
+              return row;
+            },
+            /** Every new protected action on the earlier trip, by result. */
+            async protectedActions(options?: Options) {
+              const results: Record<string, string> = {};
+              for (const [toolCall, spoken] of [
+                [{ name: "get_booking", args: { booking_ref } }],
+                [
+                  {
+                    name: "prepare_refund",
+                    args: { booking_ref, reason: "synthetic" },
+                  },
+                ],
+                [cancel],
+                [
+                  {
+                    name: "respond_to_confirmation",
+                    args: { proposal_ref, decision: "confirm" },
+                  },
+                  answer,
+                ],
+              ] as [VoiceAgentToolCall, typeof answer?][])
+                results[toolCall.name] = await tool(
+                  toolCall,
+                  options,
+                  spoken,
+                ).then(
+                  (result) => result.error_code ?? result.outcome,
+                  (error: { code: string }) => error.code,
+                );
+              return results;
+            },
+            earlierTrip: () =>
+              observe(
+                "earlier trip and its links to this call",
+                `SELECT o.status, o.aggregate_version,
+                 (SELECT count(*)::int FROM voice.call_resource_link l
+                   WHERE l.voice_session_id=$2 AND l.resource_ref=o.order_id) AS links
+               FROM ops.phase1_owned_orders o WHERE o.order_id=$1`,
+                [booking_ref, session.voiceSessionId],
+              ),
+          };
+          expect(await call.stored("accepted before the change")).toEqual({
+            ...untouched,
+            status: "pending",
+            result_version: 1,
+            intent: "pending",
+            commit_status: "pending",
+            work: ["execute_booking_command pending"],
+          });
+          return call;
+        }
+        type Call = Awaited<ReturnType<typeof acceptedCall>>;
+
+        const untouched = {
+          error_code: null,
+          order_id: null,
+          confirmation: "accepted",
+          consumed_command_id: null,
+          bound_order_id: null,
+          control_owner: "ai",
+          lease_epoch: 1,
+          receipts: 1,
+          orders: 0,
+        };
+
+        async function observe(label: string, sql: string, values: unknown[]) {
+          const { rows } = await c.pool.query(sql, values);
+          observations.push({ label, rows });
+          return rows;
+        }
+
+        /** Runs the accepted command, then repeats it and finds nothing new. */
+        async function settlesOnce(
+          call: Call,
+          result: Record<string, unknown>,
+        ) {
+          const receipt = await call.execute();
+          const row: Record<string, unknown> = {
+            ...untouched,
+            result_version: 2,
+            ...result,
+          };
+          if (row.status === "succeeded") {
+            expect(receipt.orderId).toBeTruthy();
+            row.order_id = row.bound_order_id = receipt.orderId;
+          }
+          expect(await call.stored("after execution")).toEqual(row);
+          const rows = await everyRow();
+          expect(await call.execute()).toEqual(receipt);
+          expect(await everyRow()).toEqual(rows);
+          expect(await call.stored("after a repeated execution")).toEqual(row);
+          return receipt;
+        }
+
+        async function completesOnce(call: Call, options?: Options) {
+          const receipt = await settlesOnce(call, {
+            status: "succeeded",
+            confirmation: "consumed",
+            consumed_command_id: call.commandId,
+            intent: "committed",
+            commit_status: "succeeded",
+            orders: 1,
+            work: [
+              "execute_booking_command completed",
+              "notify_booking_result pending",
+              "publish_booking_audit pending",
+              "request_dispatch pending",
+            ],
+          });
+          // The caller can still read the result, and a repeated request adds
+          // no second command.
+          const rows = await everyRow();
+          expect(await call.accept(options)).toEqual(receipt);
+          expect(await call.operation(options)).toMatchObject({
+            outcome: "ok",
+            data: { status: "succeeded", resource_ref: receipt.orderId },
+          });
+          expect(await everyRow()).toEqual(rows);
+        }
+
+        /** The contract allows no order here: the executor checks the scope of
+         * the sealed command again and stores the refusal as its final result. */
+        const closesRejected = (call: Call, error_code: string) =>
+          settlesOnce(call, {
+            status: "rejected",
+            error_code,
+            intent: "rejected",
+            commit_status: "rejected",
+            work: [
+              "execute_booking_command completed",
+              "notify_booking_result pending",
+            ],
+          });
+
+        const allActions = (result: string) => ({
+          get_booking: result,
+          prepare_refund: result,
+          prepare_booking_cancellation: result,
+          respond_to_confirmation: result,
+        });
+        const unchangedTrip = [
+          { status: "ready_for_dispatch", aggregate_version: 1, links: 0 },
+        ];
+
+        it("VA-S05: with valid grants an accepted booking completes once and new protected actions are allowed", async () => {
+          const call = await acceptedCall("0900000501");
+          await completesOnce(call);
+          // The other scenarios refuse exactly these actions. The synthetic
+          // refund policy answers REFUND_NOT_ELIGIBLE once access is granted.
+          expect(await call.protectedActions()).toEqual({
+            ...allActions("ok"),
+            prepare_refund: "REFUND_NOT_ELIGIBLE",
+          });
+          expect(await call.earlierTrip()).toEqual([
+            { status: "cancelled", aggregate_version: 2, links: 1 },
+          ]);
+          expect(await call.acceptAnother()).toMatchObject({
+            status: "pending",
+          });
+        });
+
+        /** Ends every grant of the call, and nothing else. */
+        async function loseGrants(
+          callerPhone: string,
+          column: "expires_at" | "revoked_at",
+        ) {
+          const call = await acceptedCall(callerPhone);
+          const grants = await observe(
+            `grants with ${column} set after acceptance`,
+            `UPDATE voice.identity_grant g SET ${column}=clock_timestamp()
+           FROM voice.command_receipt r
+           WHERE g.voice_session_id=$1 AND r.command_id=$2
+           RETURNING g.${column} > r.created_at AS after_acceptance,
+             g.expires_at <= clock_timestamp() AS expired,
+             g.revoked_at IS NOT NULL AS revoked`,
+            [call.session.voiceSessionId, call.commandId],
+          );
+          const grant = {
+            after_acceptance: true,
+            expired: column === "expires_at",
+            revoked: column === "revoked_at",
+          };
+          expect(grants).toEqual([grant, grant]);
+
+          // A pending command also blocks other confirmations of this call, so
+          // the confirmed cancellation is tried again after the command settled.
+          const pending = await everyRow();
+          expect(await call.protectedActions()).toEqual({
+            ...allActions("RESOURCE_NOT_ACCESSIBLE"),
+            respond_to_confirmation: "CONFIRMATION_NOT_ARMED",
+          });
+          expect(await everyRow()).toEqual(pending);
+
+          await completesOnce(call);
+
+          const before = await everyRow();
+          expect(await call.protectedActions()).toEqual(
+            allActions("RESOURCE_NOT_ACCESSIBLE"),
+          );
+          // The refused cancellation keeps only its own failed result.
+          const after = await everyRow();
+          expect(only(after, before)).toEqual([
+            expect.objectContaining({
+              table: "voice.application_event",
+              event_type: "cancel_booking_failed",
+            }),
+            expect.objectContaining({
+              table: "voice.intent",
+              effect: "cancel_booking",
+              status: "failed",
+              bound_order_id: null,
+            }),
+          ]);
+          expect(only(before, after)).toEqual([
+            expect.objectContaining({
+              table: "voice.intent",
+              effect: "cancel_booking",
+              status: "collecting",
+            }),
+          ]);
+          expect(await call.earlierTrip()).toEqual(unchangedTrip);
+        }
+
+        it("VA-S05: grants that expire after acceptance end access to earlier trips, and the accepted booking still completes once", async () => {
+          await loseGrants("0900000502", "expires_at");
+        });
+
+        it("VA-S05: grants revoked after acceptance end access to earlier trips, and the accepted booking still completes once", async () => {
+          await loseGrants("0900000503", "revoked_at");
+        });
+
+        it("VA-S05: a caller limited to reading after acceptance cannot start a command, and the accepted booking still completes once", async () => {
+          const call = await acceptedCall("0900000504");
+          const readOnly: Options = { scopes: ["order_read_bound"] };
+          async function onlyReads() {
+            const rows = await everyRow();
+            expect(await call.protectedActions(readOnly)).toEqual({
+              ...allActions("VOICE_UNAUTHORIZED_SCOPE"),
+              get_booking: "ok",
+            });
+            await expect(call.acceptAnother(readOnly)).rejects.toMatchObject({
+              code: "VOICE_UNAUTHORIZED_SCOPE",
+            });
+            expect(await everyRow()).toEqual(rows);
+            expect(await call.earlierTrip()).toEqual(unchangedTrip);
+          }
+          await onlyReads();
+          await completesOnce(call, readOnly);
+          await onlyReads();
+        });
+
+        /** The old capability can neither act nor read after a scope change. */
+        async function losesScope(call: Call) {
+          const rows = await everyRow();
+          expect(await call.protectedActions()).toEqual(
+            allActions("VOICE_SCOPE_DENIED"),
+          );
+          for (const accept of [call.accept, call.acceptAnother])
+            await expect(accept()).rejects.toMatchObject({
+              code: "VOICE_SCOPE_FORBIDDEN",
+            });
+          expect(await everyRow()).toEqual(rows);
+          expect(await call.earlierTrip()).toEqual(unchangedTrip);
+        }
+
+        it("VA-S05: calls moved to another resource scope after acceptance lose access, and the accepted booking is closed once without an order", async () => {
+          const call = await acceptedCall("0900000505");
+          const scopeId = randomUUID();
+          await c.pool.query(
+            `INSERT INTO voice.resource_scope
+             (scope_id, brand_id, operating_unit_id, granted_by, runtime_mapping)
+           SELECT $2::uuid, brand_id, 'w7-' || $2, granted_by, runtime_mapping
+           FROM voice.resource_scope WHERE scope_id=$1`,
+            [call.session.scopeId, scopeId],
+          );
+          await c.pool.query(
+            "UPDATE voice.session SET resource_scope_id=$2 WHERE resource_scope_id=$1",
+            [call.session.scopeId, scopeId],
+          );
+          await losesScope(call);
+          const receipt = await closesRejected(call, "VOICE_SCOPE_FORBIDDEN");
+          await losesScope(call);
+          // The new scope can read the final result.
+          const rows = await everyRow();
+          expect(await call.accept({ scopeId })).toEqual(receipt);
+          expect(await everyRow()).toEqual(rows);
+        });
+
+        it("VA-S05: a resource scope revoked after acceptance ends access, and the accepted booking is closed once without an order", async () => {
+          const call = await acceptedCall("0900000506");
+          await c.pool.query(
+            "UPDATE voice.resource_scope SET status='revoked' WHERE scope_id=$1",
+            [call.session.scopeId],
+          );
+          await losesScope(call);
+          await closesRejected(call, "VOICE_QUALIFICATION_STALE");
+          await losesScope(call);
+        });
+      },
+    );
 
     async function prepare(
       s: Session,

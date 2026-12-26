@@ -1,8 +1,9 @@
 "use client";
 
-import { RIDE_T as T } from "./translations";
+import { usePassengerLocale, usePassengerMessages } from "../../lib/i18n";
 
 import { useEffect, useState } from "react";
+import { localizePassengerText } from "../../lib/locale-presentation";
 import Link from "next/link";
 import { AuthScreen, AuthAlert, P5Btn, P5Card } from "../auth/ui";
 import {
@@ -18,6 +19,8 @@ import {
 } from "./demo-ride-screen";
 
 export function HistoryScreen() {
+  const { demoRide: T } = usePassengerMessages();
+
   const mode = usePassengerMode();
   if (mode === "loading")
     return (
@@ -29,6 +32,9 @@ export function HistoryScreen() {
 }
 
 export function DemoHistoryScreen() {
+  const { demoRide: T } = usePassengerMessages();
+  const { locale } = usePassengerLocale();
+
   const state = useDemoSnapshot();
   const [filter, setFilter] = useState("all");
   const rides = [...(state?.rides ?? [])]
@@ -71,13 +77,19 @@ export function DemoHistoryScreen() {
             </P5Card>
           )}
           {rides.map((ride) => (
-            <P5Card key={ride.id} title={DEMO_RIDE_LABELS[ride.status]}>
+            <P5Card
+              key={ride.id}
+              title={localizePassengerText(
+                DEMO_RIDE_LABELS[ride.status],
+                locale,
+              )}
+            >
               <p>{ride.orderNo}</p>
               <p>
                 {ride.origin.address} → {ride.destination.address}
               </p>
               <p>
-                {rideTime(ride.scheduledAt)}
+                {rideTime(ride.scheduledAt, locale)}
                 {T.message120}
               </p>
               {ride.status === "completed" && (
@@ -106,6 +118,9 @@ export function DemoHistoryScreen() {
 }
 
 function LiveHistoryScreen() {
+  const { demoRide: T } = usePassengerMessages();
+  const { locale } = usePassengerLocale();
+
   const [rides, setRides] = useState<LiveRideSummary[] | null>(null);
   const [error, setError] = useState("");
   const [refresh, setRefresh] = useState(0);
@@ -145,12 +160,12 @@ function LiveHistoryScreen() {
         </P5Card>
       ) : (
         rides.map((ride) => (
-          <P5Card key={ride.id} title={liveRideStatus(ride.status)}>
+          <P5Card key={ride.id} title={liveRideStatus(ride.status, locale)}>
             <p>
               {ride.pickup} → {ride.dropoff}
             </p>
             <p>
-              {rideTime(ride.scheduledAt)}
+              {rideTime(ride.scheduledAt, locale)}
               {T.message120}
             </p>
             <Link href={`/ride?rideId=${encodeURIComponent(ride.id)}`}>

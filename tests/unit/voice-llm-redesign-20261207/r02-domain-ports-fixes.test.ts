@@ -387,6 +387,22 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
             ) {
               return { rows: [{ confirmation_id: "conf_tx" }] };
             }
+            if (sql.includes("FROM voice.line_binding")) {
+              return {
+                rows: [
+                  {
+                    line_binding_id: String(params?.[0] ?? "line-refund-1"),
+                    dnis: "0255501001",
+                    brand_id: "brand-1",
+                  },
+                ],
+              };
+            }
+            if (sql.includes("FROM admin.feature_flags")) {
+              return sql.includes("ANY($1")
+                ? { rows: [] }
+                : { rows: [{ enabled: false }] };
+            }
             void params;
             return { rows: [] };
           }),
@@ -402,12 +418,18 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
       findSessionById: vi.fn(async () => ({
         voiceSessionId: SID,
         callId: CALL_ID,
+        resourceScopeId: "scope-refund-1",
+        lineBindingId: "line-refund-1",
         dialogState: "confirming",
         conversationMode: "active",
         controlOwner: "ai",
         leaseEpoch: 1,
         pendingInput: false,
         inputEpoch: 1,
+      })),
+      findResourceScopeById: vi.fn(async () => ({
+        scopeId: "scope-refund-1",
+        brandId: "brand-1",
       })),
       findProposalByRef: vi.fn(async () => ({
         proposalId: "pid_refund_1",

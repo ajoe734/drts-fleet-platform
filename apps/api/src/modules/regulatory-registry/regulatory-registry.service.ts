@@ -82,6 +82,7 @@ import type {
 import {
   PHASE1_SERVICE_BUCKETS,
   isSupplyRenewalSubmissionType,
+  mapServiceProductCodesToBuckets,
 } from "@drts/contracts";
 
 import { ApiRequestError } from "../../common/api-envelope";
@@ -1689,7 +1690,7 @@ export class RegulatoryRegistryService
           name: command.driverDraft?.name?.trim() || existingDriver.name,
           supportedServiceBuckets: command.driverDraft
             ?.supportedServiceProductCodes?.length
-            ? this.mapServiceBuckets(
+            ? mapServiceProductCodesToBuckets(
                 command.driverDraft.supportedServiceProductCodes,
               )
             : [...existingDriver.supportedServiceBuckets],
@@ -2000,8 +2001,24 @@ export class RegulatoryRegistryService
         "2099-12-31T23:59:59.000Z";
       this.assertTimeRange(startAt, endAt);
 
+      // The new contract and the official vehicle must carry the same service
+      // categories: dispatch reads them from the vehicle, not the contract.
+      const submittedServiceCodes =
+        command.vehicleDraft?.supportedServiceProductCodes;
+      const renewedServiceBuckets = submittedServiceCodes?.length
+        ? mapServiceProductCodesToBuckets(submittedServiceCodes)
+        : null;
+      if (renewedServiceBuckets) {
+        state.vehicle.supportedServiceBuckets = renewedServiceBuckets;
+      }
+
       const newContractId = `contract_${randomUUID()}`;
-      const priorContract = state.contracts[0] ?? null;
+      const currentContractId =
+        state.vehicle.supplyLifecycle.contract.contractId;
+      const priorContract =
+        state.contracts.find((c) => c.contractId === currentContractId) ??
+        state.contracts[0] ??
+        null;
       createdContract = this.applyContractLifecycle(
         {
           contractId: newContractId,
@@ -2013,13 +2030,10 @@ export class RegulatoryRegistryService
             command.vehicleDraft?.businessArea ??
             priorContract?.operatingAreaId ??
             state.vehicle.operatingArea,
-          serviceScope: command.vehicleDraft?.supportedServiceProductCodes
-            ?.length
-            ? this.mapServiceBuckets(
-                command.vehicleDraft.supportedServiceProductCodes,
-              ).join(",")
-            : priorContract?.serviceScope ||
-              state.vehicle.supportedServiceBuckets.join(","),
+          serviceScope:
+            renewedServiceBuckets?.join(",") ||
+            priorContract?.serviceScope ||
+            state.vehicle.supportedServiceBuckets.join(","),
           startAt,
           endAt,
           status: "active",
@@ -4761,7 +4775,7 @@ export class RegulatoryRegistryService
     const created = this.decorateDriver({
       driverId,
       name: draft.name.trim(),
-      supportedServiceBuckets: this.mapServiceBuckets(
+      supportedServiceBuckets: mapServiceProductCodesToBuckets(
         draft.supportedServiceProductCodes,
       ),
       workState: "available",
@@ -4806,7 +4820,7 @@ export class RegulatoryRegistryService
       plateNo: draft.plateNo.trim(),
       licenseType: this.normalizeVehicleLicenseType(draft.licenseType),
       operatingArea: draft.businessArea.trim(),
-      supportedServiceBuckets: this.mapServiceBuckets(
+      supportedServiceBuckets: mapServiceProductCodesToBuckets(
         draft.supportedServiceProductCodes,
       ),
       dispatchableFlag: false,
@@ -4844,7 +4858,7 @@ export class RegulatoryRegistryService
         partnerType: "fleet_partner",
         contractType: contractDocument.documentType,
         operatingAreaId: command.vehicleDraft?.businessArea ?? null,
-        serviceScope: this.mapServiceBuckets(
+        serviceScope: mapServiceProductCodesToBuckets(
           command.vehicleDraft?.supportedServiceProductCodes ??
             command.driverDraft?.supportedServiceProductCodes ??
             [],
@@ -4990,20 +5004,6 @@ export class RegulatoryRegistryService
       return "contracted_under";
     }
     return "owned_by";
-  }
-
-  private mapServiceBuckets(
-    serviceProductCodes: readonly string[],
-  ): Phase1ServiceBucket[] {
-    if (
-      serviceProductCodes.some((code) =>
-        /business|airport|premium|dispatch/i.test(code),
-      )
-    ) {
-      return ["business_dispatch"];
-    }
-
-    return ["standard_taxi"];
   }
 
   private dateOnlyToIso(value: string | null): string | null {

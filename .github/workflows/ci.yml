@@ -857,11 +857,120 @@ jobs:
           evidence_file.write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
           print("Voice audio D1: one test passed and its receipt was verified.")
           PY
+      - name: Measure isolated PostGIS component revisions
+        shell: bash
+        run: |
+          umask 077
+          python3 - "$RUNNER_TEMP/postgis-component-revisions.json" <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import sys
+
+          def require(condition, message):
+              if not condition:
+                  sys.exit(f"::error::{message}")
+
+          def run_git(directory, *args):
+              env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+              proc = subprocess.run(
+                  ["git", "--no-optional-locks", "-C", str(directory), *args],
+                  env=env,
+                  capture_output=True,
+                  text=True,
+                  timeout=30,
+              )
+              if proc.returncode != 0:
+                  detail = (proc.stderr or proc.stdout).strip()
+                  sys.exit(f"::error::Git measurement failed for {directory}: {detail}")
+              return proc.stdout
+
+          ZERO_SHA = "0" * 40
+          SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+          ID_RE = re.compile(r"^[1-9][0-9]*$")
+
+          output_file = Path(sys.argv[1])
+          output_file.unlink(missing_ok=True)
+
+          pr_head_sha = os.environ.get("PR_HEAD_SHA", "")
+          require(bool(SHA_RE.fullmatch(pr_head_sha)) and pr_head_sha != ZERO_SHA,
+                  "Invalid or missing PR_HEAD_SHA")
+          run_id = os.environ.get("GITHUB_RUN_ID", "")
+          run_attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "")
+          job = os.environ.get("GITHUB_JOB", "")
+          require(bool(ID_RE.fullmatch(run_id)) and bool(ID_RE.fullmatch(run_attempt))
+                  and job == "voice-audio-d1",
+                  "Invalid workflow run, attempt, or job metadata")
+
+          workspace = Path(os.environ.get("GITHUB_WORKSPACE", ".")).resolve()
+          component_dirs = (
+              ("checkoutSha", "."),
+              ("workerSha", "apps/voice-media-worker"),
+              ("apiSha", "apps/api"),
+              ("schemaSha", "infra/migrations"),
+          )
+
+          def measure_revision(field, rel_dir):
+              target = workspace if rel_dir == "." else workspace / rel_dir
+              require(target.is_dir() and (rel_dir == "." or not target.is_symlink()),
+                      f"{field}: source directory does not exist or is a symlink ({rel_dir})")
+              sha = run_git(target, "rev-parse", "--verify", "HEAD^{commit}").strip()
+              require(bool(SHA_RE.fullmatch(sha)) and sha != ZERO_SHA,
+                      f"{field}: measured HEAD is not a valid non-zero commit SHA")
+              tracked = run_git(target, "ls-tree", "--name-only", "HEAD")
+              require(tracked != "", f"{field}: source directory has no tracked files in HEAD ({rel_dir})")
+              changes = run_git(target, "status", "--porcelain=v1", "--untracked-files=all", "--", ".")
+              flags = run_git(target, "ls-files", "-v", "--", ".")
+              change_lines = [line for line in changes.splitlines() if line]
+              flag_lines = [line for line in flags.splitlines() if line]
+              require(len(flag_lines) > 0, f"{field}: source directory has no indexed files ({rel_dir})")
+              hidden_lines = [line for line in flag_lines if not line.startswith("H ")]
+              dirty = change_lines + hidden_lines
+              if dirty:
+                  sample = "; ".join(dirty[:20])
+                  sys.exit(f"::error::{field}: dirty worktree or hidden index flags in {rel_dir}: {sample}")
+              return sha
+
+          measured = {}
+          for field, rel_dir in component_dirs:
+              sha = measure_revision(field, rel_dir)
+              require(sha == pr_head_sha,
+                      f"{field}: measured revision {sha} does not match PR head {pr_head_sha}")
+              measured[field] = sha
+
+          evidence = {
+              "checkoutSha": measured["checkoutSha"],
+              "workerSha": measured["workerSha"],
+              "apiSha": measured["apiSha"],
+              "schemaSha": measured["schemaSha"],
+              "workflowRunId": run_id,
+              "workflowRunAttempt": run_attempt,
+              "job": job,
+              "workerExecuted": False,
+              "workerRevisionScope": "source_only",
+              "workerExecutionNote": (
+                  "This voice-audio-d1 job does not run the worker process; "
+                  "workerSha records the measured apps/voice-media-worker source revision only."
+              ),
+              "measuredDirectories": {field: rel_dir for field, rel_dir in component_dirs},
+          }
+          output_file.write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
+          print("Voice audio PostGIS component revisions: all four clean and matching PR head.")
+          PY
       - name: Upload sanitized voice audio D1 evidence
         uses: actions/upload-artifact@v4
         with:
           name: voice-audio-d1-${{ github.event.pull_request.head.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/voice-audio-d1.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload isolated PostGIS component revisions
+        uses: actions/upload-artifact@v4
+        with:
+          name: postgis-component-revisions-${{ github.event.pull_request.head.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/postgis-component-revisions.json
           if-no-files-found: error
           retention-days: 7
 

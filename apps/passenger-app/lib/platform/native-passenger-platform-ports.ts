@@ -38,8 +38,7 @@ export interface NativePassengerExpoModules {
     "getItemAsync" | "setItemAsync" | "deleteItemAsync"
   >;
   browser: Pick<typeof WebBrowser, "openAuthSessionAsync">;
-  linking: Pick<typeof Linking, "openURL"> &
-    Partial<Pick<typeof Linking, "getInitialURL">>;
+  linking: Pick<typeof Linking, "openURL" | "getLinkingURL">;
   appState: Pick<typeof AppState, "currentState" | "addEventListener">;
   uuid: Pick<typeof uuid, "v4">;
   fetch: typeof globalThis.fetch;
@@ -112,21 +111,58 @@ export function isNativePassengerPaymentReturnUri(
   );
 }
 
-/** One-shot initial deep-link intent for cold-start payment return. */
+/** Tells a new payment return link from one the App has already used. */
+export interface NativePassengerPaymentReturns {
+  /** True once for each return; it only says where to go, never the result. */
+  take(): Promise<boolean>;
+  /** Call before opening a 3DS page: the next return is a new one. */
+  expectNext(): Promise<void>;
+}
+
+/**
+ * Reads the last link the App received. `getInitialURL` misses a link that
+ * Android hands to an App whose process it had ended: React Native drops links
+ * that arrive before it is ready, and still reports how the App first opened.
+ *
+ * Android also hands the App its old link again when the passenger opens it from
+ * the recent apps, and nothing in the link tells the two apart. So a used link is
+ * remembered, and counts again only after the App has opened another 3DS page.
+ */
+export function createNativePassengerPaymentReturns(
+  linking: Pick<NativePassengerExpoModules["linking"], "getLinkingURL">,
+  store: NativePassengerExpoModules["secureStore"],
+  key = "drts.passenger.payment.return.v1",
+): NativePassengerPaymentReturns {
+  return {
+    async take() {
+      let url: string | null;
+      try {
+        url = linking.getLinkingURL();
+      } catch {
+        return false;
+      }
+      if (!isNativePassengerPaymentReturnUri(url)) return false;
+      const used = JSON.stringify({ kind: "payment_return_used", url });
+      if ((await store.getItemAsync(key).catch(() => null)) === used)
+        return false;
+      await store.setItemAsync(key, used).catch(() => {});
+      return true;
+    },
+    async expectNext() {
+      await store.deleteItemAsync(key).catch(() => {});
+    },
+  };
+}
+
+/** One-shot route intent for an App that a payment return link has opened. */
 export function createNativePassengerInitialRouteIntent(
-  linking: NativePassengerExpoModules["linking"],
+  returns: NativePassengerPaymentReturns,
 ): () => Promise<"payment" | null> {
   let consumed = false;
   return async () => {
     if (consumed) return null;
     consumed = true;
-    if (typeof linking.getInitialURL !== "function") return null;
-    try {
-      const initialUrl = await linking.getInitialURL();
-      return isNativePassengerPaymentReturnUri(initialUrl) ? "payment" : null;
-    } catch {
-      return null;
-    }
+    return (await returns.take()) ? "payment" : null;
   };
 }
 
@@ -305,16 +341,18 @@ export function createNativePassengerPendingPaymentBindStore(
 /** Native browser return is only a prompt for the SDK's server readback. */
 export function createNativePassengerPaymentBrowser(
   browser: NativePassengerExpoModules["browser"],
+  returns?: NativePassengerPaymentReturns,
 ): NativePaymentBrowserAvailability {
   return {
     status: "ready",
     kind: "hosted",
     port: {
       async openAction(url) {
-        const result = await browser.openAuthSessionAsync(
-          url,
-          NATIVE_PASSENGER_PAYMENT_RETURN_URI,
-        );
+        await returns?.expectNext();
+        const result = await browser
+          .openAuthSessionAsync(url, NATIVE_PASSENGER_PAYMENT_RETURN_URI)
+          // This App is still running, so it keeps no link for a later start.
+          .finally(() => returns?.take());
         if (result.type === "success") {
           if (
             typeof result.url === "string" &&
@@ -529,14 +567,32 @@ export function createNativePassengerPlatformPorts(input: {
     ...(input.fileSystem ? { fileSystem: input.fileSystem } : {}),
     ...(input.openSavedFile ? { openSavedFile: input.openSavedFile } : {}),
   });
+  const returns = createNativePassengerPaymentReturns(
+    modules.linking,
+    modules.secureStore,
+  );
+  const sessionStore = createNativePassengerSecureStore(
+    modules.secureStore,
+    input.sessionKey,
+  );
   const shareOrigin = input.shareWebOrigin?.replace(/\/+$/, "");
   const skipped = "分享網址尚未設定，已略過開啟步驟。";
   return {
     fetchFn: (url, options) => modules.fetch(url, options),
-    store: createNativePassengerSecureStore(
-      modules.secureStore,
-      input.sessionKey,
-    ),
+    store: {
+      ...sessionStore,
+      // Without a session the App opens sign-in and asks for no route, so the
+      // link ends here instead of waiting for the passenger to sign in.
+      async read() {
+        const pair = await sessionStore.read();
+        if (!pair) await returns.take();
+        return pair;
+      },
+      async clear() {
+        await sessionStore.clear();
+        await returns.take();
+      },
+    },
     browser: {
       status: "ready",
       port: createNativePassengerOAuthBrowser(modules.browser),
@@ -575,10 +631,11 @@ export function createNativePassengerPlatformPorts(input: {
       },
     },
     paymentFields: { status: "unavailable" },
-    paymentBrowser: createNativePassengerPaymentBrowser(modules.browser),
-    consumeInitialRouteIntent: createNativePassengerInitialRouteIntent(
-      modules.linking,
+    paymentBrowser: createNativePassengerPaymentBrowser(
+      modules.browser,
+      returns,
     ),
+    consumeInitialRouteIntent: createNativePassengerInitialRouteIntent(returns),
     pendingPaymentBindStore: createNativePassengerPendingPaymentBindStore(
       modules.secureStore,
       input.pendingPaymentBindKey,

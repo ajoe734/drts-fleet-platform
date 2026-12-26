@@ -86,8 +86,9 @@ import {
     },
     PlatformManualPaymentRecoveryPort,
     PassengerCoreManualPaymentRecoveryPort,
-    // Automatic passenger capture/retry lives in its fenced worker. An Ops
-    // re-presentation command remains unavailable until its policy is approved.
+    // Automatic passenger capture/retry lives in its fenced worker. The PSP is
+    // connected, but an Ops re-presentation command stays disabled (reason
+    // `payment_recapture_policy_not_approved`) until its policy is approved.
     {
       provide: PAYMENT_RECOVERY_PORT,
       useExisting: PassengerCoreManualPaymentRecoveryPort,

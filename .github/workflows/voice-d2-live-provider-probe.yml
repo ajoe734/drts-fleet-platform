@@ -58,6 +58,7 @@ jobs:
     env:
       VOICE_D2_C07_PGSERVICE_SECRET_VERSION: ${{ vars.VOICE_D2_C07_PGSERVICE_SECRET_VERSION }}
       VOICE_D2_G08_PGSERVICE_SECRET_VERSION: ${{ vars.VOICE_D2_G08_PGSERVICE_SECRET_VERSION }}
+      VOICE_D2_R06_PGSERVICE_SECRET_VERSION: ${{ vars.VOICE_D2_R06_PGSERVICE_SECRET_VERSION }}
       TOOL_SHA: ${{ github.sha }}
       VOICE_NATIVE_PROVIDER: ${{ vars.DEV_VOICE_NATIVE_PROVIDER || 'gemini_live' }}
 
@@ -260,8 +261,9 @@ jobs:
             exit 0
           fi
           if [[ "$DRY_RUN" == "false" ]] && {
-            [[ ",$CASES," == *,VA-C07,* && ! "$VOICE_D2_C07_PGSERVICE_SECRET_VERSION" =~ ^[A-Za-z0-9_-]+:[1-9][0-9]*$ ]] ||
-            [[ ",$CASES," == *,VA-G08,* && ! "$VOICE_D2_G08_PGSERVICE_SECRET_VERSION" =~ ^[A-Za-z0-9_-]+:[1-9][0-9]*$ ]];
+            [[ ",$CASES," == *,VA-C07,* && ! "${VOICE_D2_C07_PGSERVICE_SECRET_VERSION:-}" =~ ^[A-Za-z0-9_-]+:[1-9][0-9]*$ ]] ||
+            [[ ",$CASES," == *,VA-G08,* && ! "${VOICE_D2_G08_PGSERVICE_SECRET_VERSION:-}" =~ ^[A-Za-z0-9_-]+:[1-9][0-9]*$ ]] ||
+            [[ ",$CASES," == *,VA-R06,* && ! "${VOICE_D2_R06_PGSERVICE_SECRET_VERSION:-}" =~ ^[A-Za-z0-9_-]+:[1-9][0-9]*$ ]];
           }; then
             echo "ok=false" >> "$GITHUB_OUTPUT"
             echo "blocker_reason=fixture_unavailable" >> "$GITHUB_OUTPUT"
@@ -394,7 +396,11 @@ jobs:
             secret_mounts="${secret_mounts:+$secret_mounts,}$fixture_mount"
           fi
           if [[ "${{ steps.inputs.outputs.dry_run }}" == "false" && ",${{ steps.inputs.outputs.cases }}," == *,VA-C07,* ]]; then
-            fixture_mount="/var/run/drts-d2-c07/pg_service.conf=${VOICE_D2_C07_PGSERVICE_SECRET_VERSION}"
+            fixture_mount="/var/run/drts-d2-c07/pg_service.conf=${VOICE_D2_C07_PGSERVICE_SECRET_VERSION:-}"
+            secret_mounts="${secret_mounts:+$secret_mounts,}$fixture_mount"
+          fi
+          if [[ "${{ steps.inputs.outputs.dry_run }}" == "false" && ",${{ steps.inputs.outputs.cases }}," == *,VA-R06,* ]]; then
+            fixture_mount="/var/run/drts-d2-r06/pg_service.conf=${VOICE_D2_R06_PGSERVICE_SECRET_VERSION:-}"
             secret_mounts="${secret_mounts:+$secret_mounts,}$fixture_mount"
           fi
           if [[ -n "${VOICE_D2_SYNTHETIC_DNIS_VAL:-}" ]]; then

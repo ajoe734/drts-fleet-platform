@@ -8,8 +8,11 @@ lands and what it asks the server for afterwards.
 | Payment        | `PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123-DEV-5` | `PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123`: ECPay Stage, phone                           |
 | Google sign-in | `PAX-NATIVE-GOOGLE-REGISTERED-LOGIN-RETURN-20261123-DEV`  | `PAX-NATIVE-GOOGLE-REGISTERED-LOGIN-RETURN-20261123`: Google's registration, production and phone |
 
-**A pass proves none of these: a phone, ECPay Stage, Google's own registration, production.** The receipt always lists
-all four as `unverified`.
+`PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123-DEV-8` added the two scenarios about an unconfirmed 3DS check, on both
+platforms: `account_switch_pending` and `pending_dismissed`.
+
+**A pass proves none of these: a phone, release signing, ECPay Stage, Google's own registration, production.** The
+receipt always lists all five as `unverified`.
 
 | File                | Purpose                                                                                       |
 | ------------------- | --------------------------------------------------------------------------------------------- |
@@ -53,6 +56,8 @@ Each needs both the screen (Maestro) and the request order (`checkScenario`) to 
 | `cancelled_3ds`          | Still unconfirmed, can ask again                                 | Return page says `failed`; list read after the return and again on request                                    |
 | `closed_browser`         | Closed by hand: still unconfirmed, can ask again                 | 3DS never answered; list read after closing and again on request                                              |
 | `cold_start_signed_in`   | App ended in 3DS; link in Safari starts it; no "Unmatched Route" | Its own binding and 3DS page, then account and list read after the start; no second binding                   |
+| `account_switch_pending` | See "Another passenger on the same phone"                        | The same section                                                                                              |
+| `pending_dismissed`      | See "Closing an unconfirmed check"                               | The same section                                                                                              |
 | `google_login_return`    | Nothing tapped after Google's page; booking home                 | Five of one sign-in in order: started, Google's page, formal return page, code exchanged, account read        |
 | `google_manual_return`   | Return page stays; its link is tapped; booking home              | The same five; the code is exchanged only after the tap                                                       |
 | `google_cancelled`       | Cancelled at Google: sign-in screen with a message; then home    | Return page says `access_denied`; no session asked for; then the same five in a new sign-in                   |
@@ -60,9 +65,41 @@ Each needs both the screen (Maestro) and the request order (`checkScenario`) to 
 After `completed_without_card`, the server adds the card and the App must then show success, so the "no success" checks
 cannot pass just because the screen never shows it.
 
-The payment scenarios share only the sign-in: `login_return` signs in and they stay signed in. Each 3DS scenario makes
-its own binding, so a failure in one does not carry over to the next. The Google scenarios come after them, and each
-first signs out with the App's own button, so none of them depends on another.
+The payment scenarios up to `cold_start_signed_in` share only the sign-in: `login_return` signs in and they stay signed
+in. Each 3DS scenario makes its own binding, so a failure in one does not carry over to the next. The five scenarios after
+them each sign out first with the App's own button and then sign in, so none of them depends on another.
+
+### Two passengers
+
+The simulated LINE page has a button for each of two made-up passengers: A (`以測試帳號登入`, used by every scenario) and
+B (`以第二位乘客登入`). Sessions and card lists belong to one passenger, and so does a 3DS page: the card goes to the
+passenger who was sent there. `requests.json` says `A` or `B` for each request that carries a session.
+
+The next two scenarios start with exactly one card for each passenger, whatever came before.
+
+### Another passenger on the same phone
+
+`account_switch_pending`, on one phone and in this order:
+
+1. A signs in, binds a card and cancels 3DS. The payment screen says the result is unconfirmed.
+2. A signs out with the App's button and B signs in. B sees only B's card and no unconfirmed check. The card form opens
+   and can be sent; the flow goes back without sending it.
+3. B opens A's return link, first with the App open and then to start it. Neither shows a success, A's card or A's check.
+   After the start the App may open home or payment methods, since a used link opens home and only Android tells the App
+   that A has used this one. The payment screen is then opened and checked in both cases.
+4. B signs out and A signs in again: only A's card, no success.
+
+If A's check reached B, the App would take B's own card for the new one and say `付款方式已依伺服器結果更新。`. That is why
+B has a card from the start: such a mistake shows on the screen.
+
+The scenario also fails when any request uses the session of the passenger who is not signed in, when a list has more
+than that passenger's one card, and when a binding is sent as B, accepted or not.
+
+### Closing an unconfirmed check
+
+`pending_dismissed`: A cancels 3DS and the App is ended and opened again. Payment methods then shows the unconfirmed
+check, and cards can be neither added nor removed. After `關閉待確認狀態` both work again. A binds once more, finishes 3DS,
+and the list has exactly one more card. More than these two bindings, or a list that changed in between, fails.
 
 ### Google sign-in: automatic return and the link
 
@@ -84,7 +121,8 @@ as Google does. The code is exchanged only with the state and transaction it was
 ### Waiting for a web page
 
 While a web page loads, the flow asks `local-service.mjs` (`/wait/<page>`, up to 3 minutes) and does not read the
-screen. Afterwards it checks the screen as before; a page that never comes still fails.
+screen. Afterwards it checks the screen as before; a page that never comes still fails. Where a scenario opens the same
+page twice, the page of the first time does not count.
 
 In run 51539028437 the card form's web view (WebKit's WebContent process) needed 68 and 70 seconds to start in two of
 four scenarios, and about 0.2 seconds in the others. Both long starts ended 3 to 6 seconds after Maestro had given up
@@ -93,7 +131,8 @@ both: it leaves the screen alone, and it is long enough for a slow start. The pa
 
 ### Waiting for a cold start
 
-After "Open" is tapped, both cold starts ask `/wait/cold_start` before they read the screen. It answers once the App has
+After "Open" is tapped, or the App is opened by its icon, every cold start asks `/wait/cold_start` before it reads the
+screen. It answers once the App has
 sent a request after the last `cold_start` marker of the scenario, or after the same 3 minutes. What the App sent before
 the marker does not count: `cold_start_signed_in` has used the App already. The 90-second screen check and the request
 order are unchanged, so an App that never starts still fails.
@@ -113,8 +152,38 @@ Seconds from the marker to the App's first request, before this wait existed:
 the screen check gave up at 16:13:19, and the App's first log line came at 16:13:29. **Why the start is slow is not
 proven.** These runs all read the screen while the App started, so they cannot show whether that slows it down.
 
-The wait does not help when "Open" is never tapped. In run 51586112602, attempt 1, the simulator did not show that
-question in time; the App did not start and the scenario failed, as it still would.
+### Waiting for the question "Open"
+
+iOS asks `Open in “智行乘客”?` the first time another program opens the App. That happens twice in a run: for the
+simulator tool in `cold_start_signed_out` and for Safari in `cold_start_signed_in`. Later links are not asked about.
+
+The tap on "Open" is optional and gives up after about 7 seconds, which was too soon twice. In run 51586112602, attempt 1,
+the App did not start. In run 51760673748, attempt 1, the link was opened at 09:25:25 and the question came at 09:25:41.
+It was never answered, covered the screen from then on, and all 13 scenarios failed.
+
+Both places now wait up to 90 seconds for the question before they tap, or for the App's own screen if nothing is asked.
+A question that never comes with an App that never starts still fails.
+
+### Waiting for the browser confirmation "Continue"
+
+Before opening `ASWebAuthenticationSession` for LINE, Google, or 3DS, iOS asks `“app” Wants to Use “<host>” to Sign In` with a `Continue` button. Three hosted runs on `completed_without_card` failed on the very first unconditional `tapOn: Continue` (`Element not found: Text matching regex: Continue`), with `requests.json` stopping at `seq 45` (`POST /api/passenger-app/payment-methods` -> `200`, `result: "action_required"`) and `threeDs: null` (`3ds.pax-ios.test/verify` never requested). Simulator logs (`device-simulator.log.gz`) and failure screenshots show that in all three runs the App **did** launch the browser (`Requesting remote view controller: SFBrowserServiceViewController; bundleId: com.apple.SafariViewService`, button `繼續付款驗證` disabled with spinner `正在確認付款資料...`):
+
+| Run (job)                      | Commit     | `seq 45`        | `payment-verify` tap | `SafariViewService` request / connect                         | `tapOn: Continue` (duration / wall-clock) | Outcome                                                                                                                                                                       |
+| ------------------------------ | ---------- | --------------- | -------------------- | ------------------------------------------------------------- | ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `51890813663` (`160432069717`) | `1ad62788` | `03:54:18.138Z` | `03:54:19.082Z`      | `03:54:19.634Z` / `Bootstrap success` `03:54:45.489Z` (25.9s) | `24.1s` (`03:54:23.345Z`–`03:54:47.930Z`) | Alert presented `03:54:46.792Z` (`Appeared` `03:54:47.227Z`, +27.6s); visibly on `completed_without_card_failed.png` — **delayed past default `tapOn` timeout**               |
+| `51887035038` (`160419500618`) | `0bee713b` | `03:15:40.003Z` | `03:15:41.188Z`      | `03:15:41.881Z` / connected `03:15:41.976Z`                   | `17.4s` (`03:15:45.950Z`–`03:16:03.924Z`) | Still releasing prior `WebContent[27447]` assertion at `03:16:08.958Z`; no alert and no `3ds.pax-ios.test` request within window — **browser launched, prompt not yet shown** |
+| `51855786798` (`160318975630`) | `b3053499` | `22:30:35.353Z` | `22:30:36.524Z`      | `22:30:37.195Z` / connected `22:30:37.247Z`                   | `17.3s` (`22:30:41.145Z`–`22:30:59.028Z`) | No alert and no `3ds.pax-ios.test` request within window — **browser launched, prompt not yet shown**                                                                         |
+
+All eight browser entry points in `return-flow.yaml` (LINE x4, 3DS x2, Google x2) now replace bare `tapOn: Continue` with one consistent bounded confirmation flow:
+
+1. `extendedWaitUntil` for `Continue|<page heading>` with `timeout: 90000` (headings are unique to `local-service.mjs`: `模擬第三方登入`, `模擬 3DS 驗證（非綠界）`, `模擬 Google 登入（非 Google）`).
+2. If `Continue` is visible, tap `Continue` (non-optional, no blind retry).
+3. If the page heading is visible without `Continue`, query `/served/<page>` and `assertTrue` so skipping `Continue` is allowed **only** when `local-service.mjs` proves this scenario's current `login` or `binding` request was already served (not a stale session or wrong page).
+4. Call `/wait/<page>` and `assertTrue` on `{ served }`, then wait for the page's action button as before.
+
+`local-service.mjs` assigns sequential integer `login` and `binding` numbers (no tokens or opaque IDs are logged) so `login_page`, `three_ds_page`, `google_page`, `google_return_page`, and scenario checks (`readLineSignIn`, `readReturn`, `checkClosedBrowser`, `checkColdStartSignedIn`, `checkSystemEndedLogin`) reject earlier-session browser hits.
+
+Traceability (`DEV-FIX-30B0D7EC0CA19944`, shared issue `passenger-ios-browser-confirmation`): this standalone change leaves `PAX-NATIVE-PRODUCTION-CONNECTION-READBACK-20261123-DEV-4`, its candidate, and in-flight PR #4737 untouched; external acceptance stays with the original parent tasks.
 
 ### Which screen a cold start opens
 

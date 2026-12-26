@@ -37,11 +37,16 @@ export default async function RootLayout({
     getServerOpsClient(),
     getServerLocale(),
   ]);
-  const identity = await client
-    .get<IdentityContext>("/api/identity/context")
-    .catch(() => null as IdentityContext | null);
+  const session = await client
+    .get<{
+      active?: boolean;
+      identity?: IdentityContext | null;
+    }>("/api/auth/session")
+    .catch(() => null);
+  const identity =
+    session?.active === true && session.identity ? session.identity : null;
   const nav = buildOpsShellNav(locale, identity?.roles ?? []);
-  const assistantIdentity = await resolveOpsAssistantIdentity();
+  const assistantIdentity = resolveOpsAssistantIdentity(identity);
   const assistantHealth = seedOpsAssistantHealth();
 
   const envRaw = process.env.DRTS_ENV;

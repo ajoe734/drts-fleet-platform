@@ -17,12 +17,15 @@
  *       scope including openid/profile/email, code_challenge_method=S256,
  *       code_challenge, nonce, state, client_id, and
  *       redirect_uri === <origin>/api/auth/tenant/callback.
- *  3. Callback negative checks (all must avoid issuing a session cookie):
- *     - missing code -> 400
- *     - code + state without cookie -> 400
- *     - code + mismatched state with login state cookie ->
- *       302/307 to <origin>/login (tenant) or <origin>/auth-required (enterprise)
- *       with ?error=AUTH_STATE_MISMATCH
+ *  3. Callback negative checks. Each must answer 302/307 to the entry's own
+ *     failure page, <origin>/login (tenant) or <origin>/auth-required
+ *     (enterprise), with ?error=<code> as the only query parameter, and must
+ *     not issue a session cookie:
+ *     - missing code -> AUTH_LOGIN_FAILED
+ *     - code + state without cookie -> AUTH_STATE_EXPIRED
+ *     - code + mismatched state with login state cookie -> AUTH_STATE_MISMATCH
+ *     Deployments that predate ENTRY-TENANT-GOOGLE-OIDC-20261005-DEV-2 answer
+ *     the first two with raw JSON and fail this check.
  *  4. Unauthenticated GET to the issued Google authorization URL, following
  *     redirects strictly within https://accounts.google.com to classify Google's
  *     response as accepted / rejected / indeterminate.
@@ -461,6 +464,82 @@ export async function verifyLoginInitiation(
   };
 }
 
+async function verifyFailureRedirect(
+  fetchImpl,
+  { entry, origin, name, query, expectedError, headers, timeoutMs },
+) {
+  const result = {
+    status: null,
+    sessionCookieIssued: false,
+    locationOrigin: null,
+    locationPathname: null,
+    errorParam: null,
+    passed: false,
+    error: null,
+  };
+  const errors = [];
+  const fail = (message) =>
+    errors.push(`${entry.key}: callback ${name} ${message}`);
+
+  try {
+    const res = await readonlyGet(
+      fetchImpl,
+      `${origin}${CALLBACK_PATH}?${new URLSearchParams(query)}`,
+      { headers, timeoutMs },
+    );
+    result.status = res.status;
+    result.sessionCookieIssued = hasSessionCookie(res.headers);
+
+    let location = null;
+    const locationHeader = res.headers?.get("location")?.trim() || null;
+    if (locationHeader) {
+      try {
+        location = new URL(locationHeader, origin);
+        result.locationOrigin = location.origin;
+        result.locationPathname = location.pathname;
+        result.errorParam = location.searchParams.get("error");
+      } catch {
+        result.error = "invalid_redirect_location";
+      }
+    }
+
+    if (res.status !== 302 && res.status !== 307) {
+      fail(`expected 302/307, got ${res.status}`);
+    }
+    if (result.locationOrigin !== origin) {
+      fail(
+        `expected origin ${origin}, got ${result.locationOrigin ?? "missing"}`,
+      );
+    }
+    if (result.locationPathname !== entry.expectedFailurePath) {
+      fail(
+        `expected path ${entry.expectedFailurePath}, got ${result.locationPathname ?? "missing"}`,
+      );
+    }
+    if (result.errorParam !== expectedError) {
+      fail(
+        `expected error=${expectedError}, got ${result.errorParam ?? "missing"}`,
+      );
+    }
+    // The value itself is not reported: it could be the thing that leaked.
+    if (
+      location &&
+      ([...location.searchParams.keys()].length > 1 || location.hash)
+    ) {
+      fail("redirect carries more than the error code");
+    }
+    if (result.sessionCookieIssued) {
+      fail("unexpectedly issued a session cookie");
+    }
+  } catch (err) {
+    result.error = err instanceof Error ? err.message : String(err);
+    fail(`request failed (${result.error})`);
+  }
+
+  result.passed = errors.length === 0;
+  return { result, errors };
+}
+
 export async function verifyCallbackNegatives(
   fetchImpl,
   entry,
@@ -469,8 +548,6 @@ export async function verifyCallbackNegatives(
   sensitiveSink = new Set(),
 ) {
   const origin = normalizeOrigin(entry.origin);
-  const expectedMismatchPath = entry.expectedMismatchPath;
-  const errors = [];
 
   const probeCode = `probe-code-${randomHex(12)}`;
   const probeState = `probe-state-${randomHex(12)}`;
@@ -483,172 +560,55 @@ export async function verifyCallbackNegatives(
   registerSensitive(sensitiveSink, probeState);
   registerSensitive(sensitiveSink, mismatchState);
 
+  const probe = (options) =>
+    verifyFailureRedirect(fetchImpl, { entry, origin, timeoutMs, ...options });
+
   // Case 1: missing code
-  const missingCodeResult = {
-    status: null,
-    sessionCookieIssued: false,
-    passed: false,
-    error: null,
-  };
-  try {
-    const res = await readonlyGet(
-      fetchImpl,
-      `${origin}${CALLBACK_PATH}?state=${encodeURIComponent(probeState)}`,
-      { timeoutMs },
-    );
-    missingCodeResult.status = res.status;
-    missingCodeResult.sessionCookieIssued = hasSessionCookie(res.headers);
-    missingCodeResult.passed =
-      res.status === 400 && !missingCodeResult.sessionCookieIssued;
-    if (res.status !== 400) {
-      errors.push(
-        `${entry.key}: callback missing_code expected 400, got ${res.status}`,
-      );
-    }
-    if (missingCodeResult.sessionCookieIssued) {
-      errors.push(
-        `${entry.key}: callback missing_code unexpectedly issued a session cookie`,
-      );
-    }
-  } catch (err) {
-    missingCodeResult.error = err instanceof Error ? err.message : String(err);
-    errors.push(
-      `${entry.key}: callback missing_code request failed (${missingCodeResult.error})`,
-    );
-  }
+  const missingCode = await probe({
+    name: "missing_code",
+    query: { state: probeState },
+    expectedError: "AUTH_LOGIN_FAILED",
+  });
 
   // Case 2: code + state without cookie
-  const missingCookieResult = {
-    status: null,
-    sessionCookieIssued: false,
-    passed: false,
-    error: null,
-  };
-  try {
-    const res = await readonlyGet(
-      fetchImpl,
-      `${origin}${CALLBACK_PATH}?code=${encodeURIComponent(probeCode)}&state=${encodeURIComponent(probeState)}`,
-      { timeoutMs },
-    );
-    missingCookieResult.status = res.status;
-    missingCookieResult.sessionCookieIssued = hasSessionCookie(res.headers);
-    missingCookieResult.passed =
-      res.status === 400 && !missingCookieResult.sessionCookieIssued;
-    if (res.status !== 400) {
-      errors.push(
-        `${entry.key}: callback missing_cookie expected 400, got ${res.status}`,
-      );
-    }
-    if (missingCookieResult.sessionCookieIssued) {
-      errors.push(
-        `${entry.key}: callback missing_cookie unexpectedly issued a session cookie`,
-      );
-    }
-  } catch (err) {
-    missingCookieResult.error =
-      err instanceof Error ? err.message : String(err);
-    errors.push(
-      `${entry.key}: callback missing_cookie request failed (${missingCookieResult.error})`,
-    );
-  }
+  const missingCookie = await probe({
+    name: "missing_cookie",
+    query: { code: probeCode, state: probeState },
+    expectedError: "AUTH_STATE_EXPIRED",
+  });
 
   // Case 3: code + mismatched state with login state cookie
-  const stateMismatchResult = {
-    status: null,
-    sessionCookieIssued: false,
-    locationOrigin: null,
-    locationPathname: null,
-    errorParam: null,
-    passed: false,
-    error: null,
-  };
-  if (!loginInternal?.stateCookiePair) {
-    stateMismatchResult.error = "missing_login_state_cookie";
-    errors.push(
-      `${entry.key}: callback state_mismatch skipped because login did not provide ${EXPECTED_STATE_COOKIE_NAME}`,
-    );
-  } else {
-    try {
-      const res = await readonlyGet(
-        fetchImpl,
-        `${origin}${CALLBACK_PATH}?code=${encodeURIComponent(probeCode)}&state=${encodeURIComponent(mismatchState)}`,
-        {
-          headers: { cookie: loginInternal.stateCookiePair },
-          timeoutMs,
+  const stateMismatch = loginInternal?.stateCookiePair
+    ? await probe({
+        name: "state_mismatch",
+        query: { code: probeCode, state: mismatchState },
+        expectedError: "AUTH_STATE_MISMATCH",
+        headers: { cookie: loginInternal.stateCookiePair },
+      })
+    : {
+        result: {
+          status: null,
+          sessionCookieIssued: false,
+          locationOrigin: null,
+          locationPathname: null,
+          errorParam: null,
+          passed: false,
+          error: "missing_login_state_cookie",
         },
-      );
-      stateMismatchResult.status = res.status;
-      stateMismatchResult.sessionCookieIssued = hasSessionCookie(res.headers);
-      const locHeader = res.headers?.get("location")?.trim() || null;
-      if (locHeader) {
-        try {
-          const locUrl = new URL(locHeader, origin);
-          stateMismatchResult.locationOrigin = locUrl.origin;
-          stateMismatchResult.locationPathname = locUrl.pathname;
-          stateMismatchResult.errorParam = locUrl.searchParams.get("error");
-        } catch {
-          stateMismatchResult.error = "invalid_redirect_location";
-        }
-      }
+        errors: [
+          `${entry.key}: callback state_mismatch skipped because login did not provide ${EXPECTED_STATE_COOKIE_NAME}`,
+        ],
+      };
 
-      const redirectOk = res.status === 302 || res.status === 307;
-      const originOk = stateMismatchResult.locationOrigin === origin;
-      const pathOk =
-        stateMismatchResult.locationPathname === expectedMismatchPath;
-      const errorParamOk =
-        stateMismatchResult.errorParam === "AUTH_STATE_MISMATCH";
-
-      stateMismatchResult.passed =
-        redirectOk &&
-        originOk &&
-        pathOk &&
-        errorParamOk &&
-        !stateMismatchResult.sessionCookieIssued;
-
-      if (!redirectOk) {
-        errors.push(
-          `${entry.key}: callback state_mismatch expected 302/307, got ${res.status}`,
-        );
-      }
-      if (!originOk) {
-        errors.push(
-          `${entry.key}: callback state_mismatch expected origin ${origin}, got ${stateMismatchResult.locationOrigin ?? "missing"}`,
-        );
-      }
-      if (!pathOk) {
-        errors.push(
-          `${entry.key}: callback state_mismatch expected path ${expectedMismatchPath}, got ${stateMismatchResult.locationPathname ?? "missing"}`,
-        );
-      }
-      if (!errorParamOk) {
-        errors.push(
-          `${entry.key}: callback state_mismatch expected error=AUTH_STATE_MISMATCH, got ${stateMismatchResult.errorParam ?? "missing"}`,
-        );
-      }
-      if (stateMismatchResult.sessionCookieIssued) {
-        errors.push(
-          `${entry.key}: callback state_mismatch unexpectedly issued a session cookie`,
-        );
-      }
-    } catch (err) {
-      stateMismatchResult.error =
-        err instanceof Error ? err.message : String(err);
-      errors.push(
-        `${entry.key}: callback state_mismatch request failed (${stateMismatchResult.error})`,
-      );
-    }
-  }
-
+  const errors = [missingCode, missingCookie, stateMismatch].flatMap(
+    (outcome) => outcome.errors,
+  );
   return {
-    passed:
-      missingCodeResult.passed &&
-      missingCookieResult.passed &&
-      stateMismatchResult.passed &&
-      errors.length === 0,
+    passed: errors.length === 0,
     errors,
-    missingCode: missingCodeResult,
-    missingCookie: missingCookieResult,
-    stateMismatch: stateMismatchResult,
+    missingCode: missingCode.result,
+    missingCookie: missingCookie.result,
+    stateMismatch: stateMismatch.result,
   };
 }
 
@@ -1066,12 +1026,12 @@ export async function verifyTenantGoogleLoginEntries({
     {
       key: "tenant",
       origin: normalizeOrigin(tenantOrigin),
-      expectedMismatchPath: "/login",
+      expectedFailurePath: "/login",
     },
     {
       key: "enterprise",
       origin: normalizeOrigin(enterpriseOrigin),
-      expectedMismatchPath: "/auth-required",
+      expectedFailurePath: "/auth-required",
     },
   ];
 
@@ -1137,7 +1097,7 @@ export async function verifyTenantGoogleLoginEntries({
       key: entry.key,
       origin: entry.origin,
       expectedRedirectUri: `${entry.origin}${CALLBACK_PATH}`,
-      expectedMismatchPath: entry.expectedMismatchPath,
+      expectedFailurePath: entry.expectedFailurePath,
       passed:
         login.passed && callbackNegatives.passed && googleAuthorization.passed,
       beforeSha: beforeShas[entry.key].sha,
@@ -1253,7 +1213,16 @@ export function formatTextReport(report) {
       "",
       `[${key}] ${e.origin}`,
       `  login:    ${e.login.passed ? "PASS" : "FAIL"} status=${e.login.status} location=${e.login.locationOrigin ?? "none"}${e.login.locationPathname ?? ""} method=${e.login.codeChallengeMethod ?? "none"} redirect_uri=${e.login.redirectUri ?? "none"} cookieHttpOnly=${e.login.stateCookie.httpOnly} cookieSecure=${e.login.stateCookie.secure} cacheControl=${e.login.cacheControl ?? "none"}`,
-      `  callback: ${e.callbackNegatives.passed ? "PASS" : "FAIL"} missing_code=${e.callbackNegatives.missingCode.status} missing_cookie=${e.callbackNegatives.missingCookie.status} state_mismatch=${e.callbackNegatives.stateMismatch.status}->${e.callbackNegatives.stateMismatch.locationPathname ?? "none"}?error=${e.callbackNegatives.stateMismatch.errorParam ?? "none"}`,
+      `  callback: ${e.callbackNegatives.passed ? "PASS" : "FAIL"} ${[
+        ["missing_code", e.callbackNegatives.missingCode],
+        ["missing_cookie", e.callbackNegatives.missingCookie],
+        ["state_mismatch", e.callbackNegatives.stateMismatch],
+      ]
+        .map(
+          ([name, r]) =>
+            `${name}=${r.status}->${r.locationPathname ?? "none"}?error=${r.errorParam ?? "none"}`,
+        )
+        .join(" ")}`,
       `  google:   verdict=${e.googleAuthorization.verdict} reason=${e.googleAuthorization.reason} finalStatus=${e.googleAuthorization.finalStatus ?? "none"} hops=${e.googleAuthorization.hops.length}${e.googleAuthorization.rejectedRedirectUri ? ` rejectedRedirectUri=${e.googleAuthorization.rejectedRedirectUri}` : ""}`,
     );
   }

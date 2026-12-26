@@ -1112,6 +1112,24 @@ function createRecordingWaitHarness(options?: {
       return { rows: [], rowCount: 1 };
     }
 
+    if (sql.includes("FROM voice.line_binding")) {
+      return {
+        rows: [
+          {
+            line_binding_id: String(rawParams[0] ?? LINE_ID),
+            dnis: "0255501001",
+            brand_id: BRAND_ID,
+          },
+        ],
+        rowCount: 1,
+      };
+    }
+    if (sql.includes("FROM admin.feature_flags")) {
+      return sql.includes("ANY($1")
+        ? { rows: [], rowCount: 0 }
+        : { rows: [{ enabled: false }], rowCount: 1 };
+    }
+
     throw new Error(`RecordingWaitHarness: unhandled SQL: ${sql}`);
   }
 

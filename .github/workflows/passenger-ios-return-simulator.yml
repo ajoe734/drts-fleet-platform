@@ -19,7 +19,8 @@ on:
       - apps/passenger-app-web/components/payment/**
       # The page a Google sign-in returns to, and the rules its script runs under.
       - apps/passenger-app-web/app/auth/**
-      - apps/passenger-app-web/lib/auth/**
+      # lib/i18n.tsx and the dictionaries hold the words the flow waits for.
+      - apps/passenger-app-web/lib/**
       - apps/passenger-app-web/components/auth/**
       - apps/passenger-app-web/next.config.ts
 

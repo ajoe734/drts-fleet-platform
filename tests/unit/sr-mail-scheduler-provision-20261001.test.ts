@@ -1,6 +1,15 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
-import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -42,7 +51,8 @@ const API_ORIGIN = "https://drts-dev-api-r6ykdme3wa-uc.a.run.app";
 const SCHEDULER_SA_EMAIL =
   "drts-dev-scheduler@drts-dev-devcc-20260825.iam.gserviceaccount.com";
 
-const MAIL_OUTBOX_ROUTE_SCOPE = "POST internal/scheduled-tasks/mail-outbox/drain";
+const MAIL_OUTBOX_ROUTE_SCOPE =
+  "POST internal/scheduled-tasks/mail-outbox/drain";
 const APPROVAL_REMINDER_ROUTE_SCOPE =
   "POST internal/scheduled-tasks/approval-timeout-reminders/run";
 const REGULATORY_EXPIRY_ROUTE_SCOPE =
@@ -106,7 +116,8 @@ const jsonFences = parseJsonFences(registryDocText);
 
 /** §8.1's standalone single-object entry C. */
 const standaloneEntryC = jsonFences.find(
-  (parsed): parsed is RegistryEntry => !Array.isArray(parsed) && isEntryC(parsed),
+  (parsed): parsed is RegistryEntry =>
+    !Array.isArray(parsed) && isEntryC(parsed),
 );
 
 /** §8.2's full three-entry array, and entry C as it appears inside it. */
@@ -181,7 +192,7 @@ describe("SR-MAIL-SCHEDULER-PROVISION-20261001: entry C enforced end to end thro
   }
   const deliveredEntryC = entryCFromArray;
 
-  function setUp() {
+  function setUp(entry: RegistryEntry = deliveredEntryC) {
     const { publicKey, privateKey } = generateKeyPairSync("rsa", {
       modulusLength: 2048,
     });
@@ -193,11 +204,14 @@ describe("SR-MAIL-SCHEDULER-PROVISION-20261001: entry C enforced end to end thro
     const kid = `sr-mail-scheduler-test-key-${++keyCounter}`;
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () =>
-        new Response(
-          JSON.stringify({ keys: [{ kty: jwk.kty, kid, n: jwk.n, e: jwk.e }] }),
-          { status: 200 },
-        ),
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              keys: [{ kty: jwk.kty, kid, n: jwk.n, e: jwk.e }],
+            }),
+            { status: 200 },
+          ),
       ),
     );
     const now = Math.floor(Date.now() / 1000);
@@ -215,7 +229,7 @@ describe("SR-MAIL-SCHEDULER-PROVISION-20261001: entry C enforced end to end thro
       { algorithm: "RS256", keyid: kid },
     );
     process.env.WORKLOAD_IDENTITY_GOOGLE_SERVICE_PRINCIPALS = JSON.stringify([
-      deliveredEntryC,
+      entry,
     ]);
     const adapter = new GoogleWorkloadIdentityAdapter(new IdentityRepository());
     return { adapter, token };
@@ -239,7 +253,8 @@ describe("SR-MAIL-SCHEDULER-PROVISION-20261001: entry C enforced end to end thro
     const resolved = await adapter.verifyServicePrincipal(
       { "x-drts-google-id-token": token },
       {
-        requestPath: "/api/internal/scheduled-tasks/approval-timeout-reminders/run",
+        requestPath:
+          "/api/internal/scheduled-tasks/approval-timeout-reminders/run",
         requestMethod: "POST",
       },
     );
@@ -290,6 +305,76 @@ describe("SR-MAIL-SCHEDULER-PROVISION-20261001: entry C enforced end to end thro
       expect(request.identity?.scopes).toContain("regulatory:write");
     }
   });
+
+  // DEV-FIX-B65A58A40C8EB615: the live registry predates the regulatory-expiry
+  // route. The two halves of that entry (route, then scope) fail differently,
+  // and only the first one writes a rejection code to the API log.
+  it.each([
+    {
+      gap: "the route and its scope",
+      routeScopes: [MAIL_OUTBOX_ROUTE_SCOPE, APPROVAL_REMINDER_ROUTE_SCOPE],
+      scopes: ENTRY_C_SCOPES.filter((scope) => scope !== "regulatory:write"),
+      rejection: { code: "JWT_INVALID", status: 401 },
+      logged: "reason=WORKLOAD_ROUTE_SCOPE_DENIED",
+    },
+    {
+      gap: "only the route",
+      routeScopes: [MAIL_OUTBOX_ROUTE_SCOPE, APPROVAL_REMINDER_ROUTE_SCOPE],
+      scopes: ENTRY_C_SCOPES,
+      rejection: { code: "JWT_INVALID", status: 401 },
+      logged: "reason=WORKLOAD_ROUTE_SCOPE_DENIED",
+    },
+    {
+      gap: "only the scope",
+      routeScopes: ENTRY_C_ROUTE_SCOPES,
+      scopes: ENTRY_C_SCOPES.filter((scope) => scope !== "regulatory:write"),
+      rejection: { code: "AUTH_SCOPE_DENIED", status: 403 },
+      logged: null,
+    },
+  ])(
+    "refuses the regulatory-expiry job when the registry entry lacks $gap",
+    async ({ routeScopes, scopes, rejection, logged }) => {
+      const { adapter, token } = setUp({
+        ...deliveredEntryC,
+        routeScopes,
+        scopes,
+      });
+      const guard = new BootstrapAuthGuard(
+        { getAllAndOverride: () => undefined } as never,
+        new JwtAuthService(),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        adapter,
+      );
+      const warn = vi.spyOn(
+        (guard as unknown as { logger: { warn(message: string): void } })
+          .logger,
+        "warn",
+      );
+      const request: AuthenticatedRequestLike = {
+        headers: { authorization: `Bearer ${token}` },
+        method: "POST",
+        originalUrl: "/api/internal/scheduled-tasks/regulatory-expiry/run",
+      };
+      const context = {
+        switchToHttp: () => ({ getRequest: () => request }),
+        getHandler: () => function handler() {},
+        getClass: () => class GuardTarget {},
+      } as unknown as Parameters<BootstrapAuthGuard["canActivate"]>[0];
+      const error = await Promise.resolve(guard.canActivate(context)).then(
+        () => null,
+        (reason: { code: string; getStatus(): number }) => reason,
+      );
+      expect(error?.code).toBe(rejection.code);
+      expect(error?.getStatus()).toBe(rejection.status);
+      expect(warn.mock.calls.map(([message]) => message)).toEqual(
+        logged ? [expect.stringContaining(logged)] : [],
+      );
+    },
+  );
 
   it("rejects a request to any other route with WORKLOAD_ROUTE_SCOPE_DENIED", async () => {
     const { adapter, token } = setUp();
@@ -462,7 +547,9 @@ describe("SR-MAIL-SCHEDULER-PROVISION-20261001: runbook sequences deploy, regist
   it("documents that BootstrapAuthGuard falls through to JWT_INVALID but logs the adapter's rejection reason code first", () => {
     const runbook = readFileSync(runbookPath, "utf8");
     expect(runbook).toContain("JWT_INVALID");
-    expect(runbook).toContain("AUTH_GOOGLE_WORKLOAD_IDENTITY_ROUTE_SCOPE_DENIED");
+    expect(runbook).toContain(
+      "AUTH_GOOGLE_WORKLOAD_IDENTITY_ROUTE_SCOPE_DENIED",
+    );
     expect(runbook).toContain("AUTH_GOOGLE_WORKLOAD_IDENTITY_FALLBACK_DENIED");
     expect(runbook).toContain("WORKLOAD_ASSERTION_REPLAYED");
   });
@@ -500,6 +587,15 @@ type FakeGcloudRecord =
       httpMethod?: string;
       timestamp: string;
       httpStatus: string;
+    }
+  | {
+      /** One of the API's own log lines, stored as plain `textPayload`. */
+      type: "app";
+      service?: string;
+      timestamp: string;
+      textPayload: string;
+      /** Hidden until the Nth lookup of these lines (late log entry). */
+      visibleFromAppQuery?: number;
     };
 
 /** Runs the real infra/gcp/dev/scheduler/confirm-job-attempt.sh against a
@@ -512,8 +608,13 @@ type FakeGcloudRecord =
  * excluded exactly as it would be against live Cloud Logging. */
 function runConfirmJobAttempt(
   records: FakeGcloudRecord[],
-  options: { jobName?: string; routeSubstring?: string; timeoutSeconds?: number } = {},
-): { exitCode: number | null; output: string } {
+  options: {
+    jobName?: string;
+    routeSubstring?: string;
+    timeoutSeconds?: number;
+    failAppLogQuery?: boolean;
+  } = {},
+): { exitCode: number | null; output: string; calls: string[][] } {
   const jobName = options.jobName ?? "drts-dev-mail-outbox-drain";
   const routeSubstring =
     options.routeSubstring ?? "internal/scheduled-tasks/mail-outbox/drain";
@@ -521,7 +622,19 @@ function runConfirmJobAttempt(
 
   const dir = mkdtempSync(path.join(tmpdir(), "confirm-job-attempt-"));
   const fixturePath = path.join(dir, "fixture.json");
-  writeFileSync(fixturePath, JSON.stringify({ records }));
+  writeFileSync(
+    fixturePath,
+    JSON.stringify({
+      records,
+      failAppLogQuery: options.failAppLogQuery ?? false,
+    }),
+  );
+  const callLogPath = path.join(dir, "calls.jsonl");
+  const readCalls = (): string[][] =>
+    readFileSync(callLogPath, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as string[]);
 
   // bash wrapper named exactly `gcloud`, resolved via a PATH entry that is
   // prepended ahead of any real `gcloud` -- the script under test is never
@@ -536,17 +649,24 @@ function runConfirmJobAttempt(
   try {
     const stdout = execFileSync(
       "bash",
-      [confirmJobAttemptScriptPath, jobName, routeSubstring, String(timeoutSeconds)],
+      [
+        confirmJobAttemptScriptPath,
+        jobName,
+        routeSubstring,
+        String(timeoutSeconds),
+      ],
       {
         env: {
           ...process.env,
           PATH: `${dir}:${process.env.PATH ?? ""}`,
           FAKE_GCLOUD_FIXTURE: fixturePath,
+          FAKE_GCLOUD_CALL_LOG: callLogPath,
+          DENIAL_LOOKUP_WAIT_SECONDS: "0",
         },
         encoding: "utf8",
       },
     );
-    return { exitCode: 0, output: stdout };
+    return { exitCode: 0, output: stdout, calls: readCalls() };
   } catch (error: unknown) {
     const execError = error as {
       status?: number | null;
@@ -556,7 +676,10 @@ function runConfirmJobAttempt(
     return {
       exitCode: execError.status ?? null,
       output: `${execError.stdout ?? ""}${execError.stderr ?? ""}`,
+      calls: readCalls(),
     };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 }
 
@@ -776,6 +899,147 @@ describe("SR-MAIL-SCHEDULER-PROVISION-20261001: confirm-job-attempt.sh's complet
   });
 });
 
+describe("DEV-FIX-B65A58A40C8EB615: a confirmed failure also shows why the API refused the caller", () => {
+  const JOB = "drts-dev-regulatory-expiry-run";
+  const ROUTE = "internal/scheduled-tasks/regulatory-expiry/run";
+  const FINISHED_AT = "2099-01-01T00:00:09.906576928Z";
+  const IN_WINDOW = "2099-01-01T00:00:00.905532Z";
+
+  /** Copied from a live line (2026-12-24T10:45:00Z), colour codes included. */
+  const denialLine = (reason: string, url = `/api/${ROUTE}`): string =>
+    `\u001b[33m[Nest] 1  - \u001b[39m12/24/2026, 10:45:00 AM \u001b[33m   WARN\u001b[39m \u001b[38;5;3m[BootstrapAuthGuard] \u001b[39m\u001b[33m[AUTH_GOOGLE_WORKLOAD_IDENTITY_FALLBACK_DENIED] reason=${reason} route=POST ${url}\u001b[39m`;
+
+  const finished = (status: string, httpStatus: string): FakeGcloudRecord => ({
+    type: "scheduler",
+    jobId: JOB,
+    timestamp: FINISHED_AT,
+    status,
+    httpStatus,
+  });
+  const denied = (
+    timestamp: string,
+    textPayload: string,
+    extra: { service?: string; visibleFromAppQuery?: number } = {},
+  ): FakeGcloudRecord => ({ type: "app", timestamp, textPayload, ...extra });
+
+  const run = (
+    records: FakeGcloudRecord[],
+    options: { failAppLogQuery?: boolean } = {},
+  ) =>
+    runConfirmJobAttempt(records, {
+      jobName: JOB,
+      routeSubstring: ROUTE,
+      ...options,
+    });
+  const appLogCalls = (calls: string[][]) =>
+    calls.filter((call) => call.some((arg) => arg.includes("textPayload=~")));
+
+  it("prints the rejection code for this route, labelled as supporting information, and still exits 1", () => {
+    const result = run([
+      finished("UNAUTHENTICATED", "401"),
+      denied(IN_WINDOW, denialLine("WORKLOAD_ROUTE_SCOPE_DENIED")),
+    ]);
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain("status=UNAUTHENTICATED");
+    expect(result.output).toContain("AUXILIARY");
+    expect(result.output).toContain(
+      `${IN_WINDOW} reason=WORKLOAD_ROUTE_SCOPE_DENIED route=POST /api/${ROUTE}`,
+    );
+  });
+
+  it("leaves out codes from another route, another service, before the trigger, or after the attempt finished", () => {
+    const result = run([
+      finished("UNAUTHENTICATED", "401"),
+      denied(IN_WINDOW, denialLine("WORKLOAD_AUDIENCE_MISMATCH")),
+      denied(
+        IN_WINDOW,
+        denialLine(
+          "OTHER_ROUTE",
+          "/api/internal/scheduled-tasks/mail-outbox/drain",
+        ),
+      ),
+      denied(IN_WINDOW, denialLine("OTHER_SERVICE"), {
+        service: "drts-dev-other",
+      }),
+      denied("2020-01-01T00:00:00Z", denialLine("BEFORE_TRIGGER")),
+      denied("2099-01-01T00:00:10Z", denialLine("AFTER_FINISH")),
+    ]);
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain("reason=WORKLOAD_AUDIENCE_MISMATCH");
+    expect(result.output).not.toMatch(
+      /OTHER_ROUTE|OTHER_SERVICE|BEFORE_TRIGGER|AFTER_FINISH/,
+    );
+  });
+
+  it("never prints an account, a token, or a query string from the log lines it reads", () => {
+    const result = run([
+      finished("UNAUTHENTICATED", "401"),
+      denied(
+        IN_WINDOW,
+        `[AUTH_GOOGLE_WORKLOAD_IDENTITY_ROUTE_SCOPE_DENIED] principalId=dev-scheduler email=${SCHEDULER_SA_EMAIL} route=POST /api/${ROUTE}`,
+      ),
+      denied(
+        IN_WINDOW,
+        `${denialLine("WORKLOAD_ROUTE_SCOPE_DENIED", `/api/${ROUTE}?access_token=ya29.secret-value`)} email=${SCHEDULER_SA_EMAIL}`,
+      ),
+    ]);
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain("reason=WORKLOAD_ROUTE_SCOPE_DENIED");
+    expect(result.output).not.toMatch(/@|ya29|access_token/);
+    expect(result.output).not.toContain("\u001b");
+  });
+
+  it("finds a log entry that only becomes readable on a later lookup", () => {
+    const result = run([
+      finished("UNAUTHENTICATED", "401"),
+      denied(IN_WINDOW, denialLine("WORKLOAD_ROUTE_SCOPE_DENIED"), {
+        visibleFromAppQuery: 2,
+      }),
+    ]);
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain("reason=WORKLOAD_ROUTE_SCOPE_DENIED");
+    expect(appLogCalls(result.calls)).toHaveLength(2);
+  });
+
+  it("keeps exit 1 and says no code was found when the log has none", () => {
+    const result = run([finished("PERMISSION_DENIED", "403")]);
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain("status=PERMISSION_DENIED");
+    expect(result.output).toContain("AUXILIARY");
+    expect(result.output).toContain("no rejection code found");
+    expect(result.output).not.toContain("could not read");
+    expect(appLogCalls(result.calls)).toHaveLength(3);
+  });
+
+  it("keeps exit 1 and says the lookup failed, without gcloud's own error text, when the log cannot be read", () => {
+    const result = run(
+      [
+        finished("UNAUTHENTICATED", "401"),
+        denied(IN_WINDOW, denialLine("WORKLOAD_ROUTE_SCOPE_DENIED")),
+      ],
+      { failAppLogQuery: true },
+    );
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain("status=UNAUTHENTICATED");
+    expect(result.output).toContain("could not read the API log");
+    expect(result.output).not.toContain("no rejection code found");
+    expect(result.output).not.toContain("@");
+  });
+
+  it("does not let a rejection code change a success or an unconfirmed result", () => {
+    const denial = denied(IN_WINDOW, denialLine("WORKLOAD_ROUTE_SCOPE_DENIED"));
+    const success = run([finished("OK", "201"), denial]);
+    expect(success.exitCode).toBe(0);
+    expect(success.output).not.toContain("AUXILIARY");
+    expect(appLogCalls(success.calls)).toEqual([]);
+
+    const unconfirmed = run([denial]);
+    expect(unconfirmed.exitCode).toBe(2);
+    expect(unconfirmed.output).toContain("UNCONFIRMED");
+    expect(appLogCalls(unconfirmed.calls)).toEqual([]);
+  });
+});
+
 describe("SR-MAIL-SCHEDULER-PROVISION-20261001: documented diagnostic query finds both success and denial log lines", () => {
   const combinedLogQueryPattern = (() => {
     const runbook = readFileSync(runbookPath, "utf8");
@@ -806,5 +1070,257 @@ describe("SR-MAIL-SCHEDULER-PROVISION-20261001: documented diagnostic query find
     const otherPrincipalLine =
       "[AUTH_GOOGLE_WORKLOAD_IDENTITY_USED] principalId=dev-web-runtime email=drts-dev-runtime@drts-dev-devcc-20260825.iam.gserviceaccount.com route=POST /api/tenant/passengers";
     expect(regex.test(otherPrincipalLine)).toBe(false);
+  });
+});
+
+describe("DEV-FIX-B65A58A40C8EB615: runbook step 2 adds to the live registry instead of replacing it", () => {
+  const runbook = readFileSync(runbookPath, "utf8");
+  const updateBlock = runbook.match(
+    /```bash\n(\(\nset -euo pipefail\n[\s\S]*?\n\))\n```/,
+  )?.[1];
+  if (!updateBlock) {
+    throw new Error("registry update block not found in the runbook's step 2");
+  }
+
+  const ONBOARDING_ROUTE_SCOPE =
+    "POST internal/scheduled-tasks/driver-onboarding-notifications/drain";
+  /** What the log shows about the live value: older than the
+   * regulatory-expiry route, but extended for driver onboarding. */
+  const liveScheduler = {
+    serviceAccountEmail: SCHEDULER_SA_EMAIL,
+    principalId: "dev-scheduler",
+    displayName: "kept as is",
+    allowedTokenAudiences: [API_ORIGIN],
+    routeScopes: [
+      MAIL_OUTBOX_ROUTE_SCOPE,
+      APPROVAL_REMINDER_ROUTE_SCOPE,
+      ONBOARDING_ROUTE_SCOPE,
+    ],
+    scopes: [
+      "notification-delivery:drain",
+      "tenant-partner:approval-timeout-reminders:run",
+      "driver:onboarding:notify",
+    ],
+  };
+  const otherEntries = [
+    {
+      serviceAccountEmail: "web@example.com",
+      principalId: "dev-web-runtime",
+      allowedTokenAudiences: [API_ORIGIN],
+      routeScopes: ["* *"],
+    },
+    {
+      serviceAccountEmail: "later@example.com",
+      principalId: "added-after-the-documented-json",
+      allowedTokenAudiences: [API_ORIGIN],
+      routeScopes: ["GET auth/session"],
+      driverProvisioningGrant: { driverId: "drv-example" },
+    },
+  ];
+  const updatedScheduler = {
+    ...liveScheduler,
+    routeScopes: [...liveScheduler.routeScopes, REGULATORY_EXPIRY_ROUTE_SCOPE],
+    scopes: [...liveScheduler.scopes, "regulatory:write"],
+  };
+
+  function runUpdate(
+    registry: unknown,
+    options: { answer?: string; versions?: string[] } = {},
+  ) {
+    const dir = mkdtempSync(path.join(tmpdir(), "registry-update-"));
+    const work = path.join(dir, "work");
+    mkdirSync(work);
+    const fixturePath = path.join(dir, "fixture.json");
+    const addedPath = path.join(dir, "added.json");
+    writeFileSync(
+      fixturePath,
+      JSON.stringify({
+        secret: { registry, versions: options.versions ?? ["7"], addedPath },
+      }),
+    );
+    const wrapper = path.join(dir, "gcloud");
+    writeFileSync(
+      wrapper,
+      `#!/usr/bin/env bash\nexec node "${fakeGcloudModulePath}" "$@"\n`,
+    );
+    chmodSync(wrapper, 0o755);
+    const result = spawnSync("bash", ["-c", updateBlock as string], {
+      env: {
+        ...process.env,
+        PATH: `${dir}:${process.env.PATH ?? ""}`,
+        TMPDIR: work,
+        FAKE_GCLOUD_FIXTURE: fixturePath,
+        FAKE_GCLOUD_CALL_LOG: path.join(dir, "calls.jsonl"),
+      },
+      input: `${options.answer ?? "yes"}\n`,
+      encoding: "utf8",
+    });
+    const outcome = {
+      exitCode: result.status,
+      output: `${result.stdout}${result.stderr}`,
+      added: existsSync(addedPath)
+        ? (JSON.parse(readFileSync(addedPath, "utf8")) as unknown)
+        : null,
+      leftovers: readdirSync(work),
+    };
+    rmSync(dir, { recursive: true, force: true });
+    return outcome;
+  }
+
+  it("adds the missing route and scope and keeps every other live entry, route, scope and field", () => {
+    const result = runUpdate([otherEntries[0], liveScheduler, otherEntries[1]]);
+    expect(result.exitCode, result.output).toBe(0);
+    expect(result.added).toEqual([
+      otherEntries[0],
+      updatedScheduler,
+      otherEntries[1],
+    ]);
+    expect(result.output).toContain(REGULATORY_EXPIRY_ROUTE_SCOPE);
+    expect(result.output).toContain('"everything_else_unchanged": true');
+    expect(result.output).toContain("The version before this change was 7.");
+    expect(result.output).not.toContain("@");
+    expect(result.leftovers).toEqual([]);
+  });
+
+  it("adds only the scope when the route is already there", () => {
+    const result = runUpdate([
+      { ...updatedScheduler, scopes: liveScheduler.scopes },
+    ]);
+    expect(result.exitCode, result.output).toBe(0);
+    expect(result.added).toEqual([updatedScheduler]);
+    expect(result.output).toContain('"added_routes": []');
+  });
+
+  it.each([
+    ["nothing is missing", [updatedScheduler], {}, 0],
+    ["the operator does not type yes", [liveScheduler], { answer: "n" }, 1],
+    [
+      "someone else added a version meanwhile",
+      [liveScheduler],
+      { versions: ["7", "8"] },
+      1,
+    ],
+    ["there is no scheduler entry", otherEntries, {}, 5],
+    [
+      "there are two scheduler entries",
+      [liveScheduler, updatedScheduler],
+      {},
+      5,
+    ],
+    ["the live value is not a list", { entries: [liveScheduler] }, {}, 5],
+  ])(
+    "writes no new version when %s",
+    (_case, registry, options, expectedExit) => {
+      const result = runUpdate(registry, options);
+      expect(result.added).toBeNull();
+      expect(result.exitCode, result.output).toBe(expectedExit);
+      expect(result.output).not.toContain("@");
+      expect(result.leftovers).toEqual([]);
+    },
+  );
+
+  it("gives a completion check for each of the three jobs and a read-only denial query for regulatory expiry", () => {
+    for (const [job, route] of [
+      ["drts-dev-mail-outbox-drain", MAIL_OUTBOX_ROUTE_SCOPE],
+      [
+        "drts-dev-approval-timeout-reminders-run",
+        APPROVAL_REMINDER_ROUTE_SCOPE,
+      ],
+      ["drts-dev-regulatory-expiry-run", REGULATORY_EXPIRY_ROUTE_SCOPE],
+    ] as const) {
+      expect(runbook).toContain(
+        `confirm-job-attempt.sh \\\n  ${job} ${route.replace("POST ", "")}\n`,
+      );
+    }
+    const denialQueries = [
+      ...runbook.matchAll(/textPayload=~"([^"]*FALLBACK_DENIED[^"]*)"/g),
+    ].map((match) => new RegExp(match[1] as string));
+    const liveLine =
+      "\u001b[33m[AUTH_GOOGLE_WORKLOAD_IDENTITY_FALLBACK_DENIED] reason=WORKLOAD_ROUTE_SCOPE_DENIED route=POST /api/internal/scheduled-tasks/regulatory-expiry/run\u001b[39m";
+    expect(denialQueries.filter((query) => query.test(liveLine))).toHaveLength(
+      1,
+    );
+  });
+});
+
+describe("SR-LIVE-OPS-001-DEV-6: every entry point sends operators to the runbook's add-only registry update", () => {
+  const RUNBOOK = "docs/03-runbooks/dev-scheduled-tasks-20261001.md";
+  const flatten = (text: string) => text.replace(/\s+/g, " ");
+
+  /** Runs the real provisioning script with a `gcloud` that only records its
+   * arguments. Every job already exists, as on shared dev. */
+  function runProvision(onboarding: "true" | "false") {
+    const dir = mkdtempSync(path.join(tmpdir(), "provision-scheduler-"));
+    const callLog = path.join(dir, "calls.log");
+    const wrapper = path.join(dir, "gcloud");
+    writeFileSync(
+      wrapper,
+      '#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "$CALL_LOG"\necho 1234567890\n',
+    );
+    chmodSync(wrapper, 0o755);
+    const result = spawnSync("bash", [scriptPath], {
+      env: {
+        PATH: `${dir}:${process.env.PATH ?? ""}`,
+        CALL_LOG: callLog,
+        DRIVER_ONBOARDING_NOTIFICATIONS_ENABLED: onboarding,
+      },
+      encoding: "utf8",
+    });
+    const calls = readFileSync(callLog, "utf8").trim().split("\n");
+    rmSync(dir, { recursive: true, force: true });
+    return { exitCode: result.status, output: result.stdout, calls };
+  }
+
+  function expectAddOnlyInstruction(text: string) {
+    expect(text).toContain(`section 2 of ${RUNBOOK}`);
+    expect(text).toContain("starts from the live value");
+    expect(text).toContain("adds only what is missing");
+    expect(text).toMatch(/never replace the whole secret/i);
+    expect(text).not.toContain("internal-key-exceptions.md §8.2");
+    expect(text).not.toMatch(/with the \S+-entry JSON/);
+  }
+
+  it.each(["false", "true"] as const)(
+    "the script's closing steps point at runbook section 2, not at a JSON to paste (driver onboarding: %s)",
+    (onboarding) => {
+      const { exitCode, output, calls } = runProvision(onboarding);
+      expect(exitCode).toBe(0);
+      const registryStep = output.match(
+        /=== Next steps[^\n]*\n(1\.[\s\S]*?)\n2\. /,
+      )?.[1];
+      expectAddOnlyInstruction(flatten(registryStep ?? ""));
+      expect(calls.filter((call) => /\bsecrets\b/.test(call))).toEqual([]);
+      expect(
+        calls.filter((call) => call.includes("add-iam-policy-binding")),
+      ).toEqual([
+        expect.stringContaining(
+          "--role=roles/iam.serviceAccountOpenIdTokenCreator",
+        ),
+      ]);
+    },
+  );
+
+  it("the script's header comment gives the same instruction", () => {
+    const header = readFileSync(scriptPath, "utf8")
+      .split("\nset -euo pipefail\n")[0]
+      ?.replace(/^# ?/gm, "");
+    expectAddOnlyInstruction(flatten(header ?? ""));
+  });
+
+  it("every whole-registry JSON in the registry document is marked as new-project or test reference only", () => {
+    const sections = registryDocText
+      .split(/^(?=#{2,4} \d)/m)
+      .filter((section) => parseJsonFences(section).some(Array.isArray));
+    expect(
+      sections.map((section) => section.match(/^#+ ([\d.]+)/)?.[1]),
+    ).toEqual(["7.9.1", "8.2", "10.3"]);
+    for (const section of sections) {
+      const beforeJson = flatten(section.split("```json")[0] ?? "");
+      expect(beforeJson).toContain("**Do not paste this JSON over the live");
+      expect(beforeJson).toContain(RUNBOOK);
+      expect(flatten(section)).not.toMatch(
+        /complete value for ops to paste|i\.e\. the full registry|=<the JSON above/,
+      );
+    }
   });
 });
