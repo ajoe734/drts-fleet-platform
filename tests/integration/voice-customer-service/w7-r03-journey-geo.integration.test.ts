@@ -1,6 +1,6 @@
 /**
  * D1 component probes, NOT full 86-case journey acceptance. See case-index.json.
- * Explicit hosted or isolated local URL; no generic DATABASE_URL fallback. SQL seeds only
+ * Explicit hosted or local URL, no DATABASE_URL fallback. SQL seeds only
  * session admission and fault/expiry state, never successful receipts/orders.
  * Geo provider responses are synthetic; VoiceLocationService, official V0147
  * repositories, confirmation, service-area evaluator and order mutations run
@@ -2296,9 +2296,7 @@ describe.skipIf(!postgresTarget)(
       const s = await h.seedSession();
       const date = new Date(Date.now() + 86_400_000).toLocaleDateString(
         "en-CA",
-        {
-          timeZone: "Asia/Taipei",
-        },
+        { timeZone: "Asia/Taipei" },
       );
       const old = await prepare(
         s,
@@ -2344,9 +2342,7 @@ describe.skipIf(!postgresTarget)(
       const s = await h.seedSession();
       const date = new Date(Date.now() + 86_400_000).toLocaleDateString(
         "en-CA",
-        {
-          timeZone: "Asia/Taipei",
-        },
+        { timeZone: "Asia/Taipei" },
       );
       const ids: string[] = [];
       for (const hour of ["09", "14"]) {

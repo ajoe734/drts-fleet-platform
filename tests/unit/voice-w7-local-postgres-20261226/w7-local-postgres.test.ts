@@ -29,14 +29,12 @@ it("pins the explicit W7 database and records only checkout provenance locally",
   });
 });
 
-it.each([
-  {},
-  generic,
-  { UV_BOOKING_TEST_DATABASE_URL: url },
-  { ...generic, CI: "true", UV_BOOKING_TEST_DATABASE_URL: url },
-])("does not infer local opt-in from ordinary configuration %j", (env) => {
-  expect(w7PostgresTarget(env)).toBeUndefined();
-});
+it.each([{}, generic, { UV_BOOKING_TEST_DATABASE_URL: url }])(
+  "does not infer local opt-in from ordinary configuration %j",
+  (env) => {
+    expect(w7PostgresTarget(env)).toBeUndefined();
+  },
+);
 
 it.each([
   undefined,
@@ -64,13 +62,20 @@ it.each([
 
 it.each([
   { W7_LOCAL_POSTGRES: "true" },
-  { CI: "true" },
+  { W7_LOCAL_POSTGRES: "0" },
   { PGHOSTADDR: "192.0.2.1" },
   { PGSERVICE: "shared" },
 ])("rejects conflicting environment settings %j", (env) => {
   expect(() => w7PostgresTarget({ ...local, ...env })).toThrow(
     /isolated loopback/,
   );
+});
+
+it("fails an explicit CI run outside the hosted workflow even with local opt-in", () => {
+  for (const config of [{ UV_BOOKING_TEST_DATABASE_URL: url }, local])
+    expect(() => w7PostgresTarget({ ...config, CI: "true" })).toThrow(
+      /hosted workflow/,
+    );
 });
 
 it("the W7 payment entry never falls back to either generic URL", async () => {

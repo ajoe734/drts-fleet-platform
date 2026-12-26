@@ -3,10 +3,14 @@ import { execFileSync } from "node:child_process";
 // Local runs use a freshly provisioned bootstrap database inside a disposable
 // network namespace. Match the raw URL so pg and libpq cannot interpret query
 // parameters, escaped hostnames or path normalization differently.
-export function w7PostgresTarget(env: NodeJS.ProcessEnv = process.env) {
+export function w7PostgresTarget(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+) {
   const url = env.UV_BOOKING_TEST_DATABASE_URL;
   if (env.GITHUB_ACTIONS === "true")
     return url ? { source: "github-actions" as const, url } : undefined;
+  if (env.CI && url)
+    throw new Error("W7 PostgreSQL in CI requires the hosted workflow.");
   if (env.W7_LOCAL_POSTGRES === undefined) return undefined;
   if (
     env.W7_LOCAL_POSTGRES !== "1" ||
