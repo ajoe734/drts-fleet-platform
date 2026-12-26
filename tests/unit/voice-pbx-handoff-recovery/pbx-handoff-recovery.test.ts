@@ -12,6 +12,7 @@ import { attachPbxHandoffWorker } from "../../../apps/voice-media-worker/src/han
 import { AriHttpClient } from "../../../apps/voice-media-worker/src/pbx/ari-http-client";
 import { PbxGateway } from "../../../apps/voice-media-worker/src/pbx/pbx-gateway";
 import type { PbxCallAdmission } from "../../../apps/voice-media-worker/src/pbx/stasis-call-controller";
+import { NativeProviderRecovery } from "../../../apps/voice-media-worker/src/server/native-provider-recovery";
 import { VoiceApiClient } from "../../../apps/voice-media-worker/src/server/voice-api-client";
 
 /**
@@ -770,6 +771,7 @@ async function connect(
     requests.filter((request) => request.operation === operation);
   return {
     ...backend,
+    client,
     gateway,
     requests,
     intercept,
@@ -1453,6 +1455,232 @@ describe("the phone is picked up but its media does not start", () => {
     });
     expect(call.seats).toHaveLength(1);
   });
+
+  /** The AI's side of the call, as the media worker keeps it. */
+  async function aiRoute(call: Awaited<ReturnType<typeof connect>>) {
+    const read = async () => {
+      const reply = call.client.getSession(SESSION);
+      await pass(REPLY_MS * 3);
+      return (await reply).session;
+    };
+    const stopped = vi.fn();
+    const route = new NativeProviderRecovery(
+      { api: call.client, signal: new AbortController().signal } as never,
+      await read(),
+      { isTerminated: () => false } as never,
+      () => true,
+      vi.fn(),
+      stopped,
+    );
+    const result = (
+      name: "request_handoff" | "cancel_handoff",
+      args: Row,
+      data: Row,
+      waiting: boolean,
+    ) =>
+      route.recordToolResult(
+        { name, args } as never,
+        name,
+        {
+          tool: name,
+          outcome: "ok",
+          correlation_ref: `exec_${name}`,
+          data,
+        } as never,
+        waiting,
+      );
+    return {
+      route,
+      read,
+      stopped,
+      requested: (handoffRef: string) =>
+        result(
+          "request_handoff",
+          {
+            initiated_by: "customer_request",
+            reason_summary: "乘客要求真人",
+            customer_goal: "找真人客服",
+          },
+          {
+            handoff_ref: handoffRef,
+            status: "queued",
+            conversation_mode: "handoff_wait",
+          },
+          false,
+        ),
+      withdrew: (handoffRef: string) =>
+        result(
+          "cancel_handoff",
+          { handoff_ref: handoffRef },
+          {
+            handoff_ref: handoffRef,
+            status: "cancelled",
+            conversation_mode: "active",
+          },
+          true,
+        ),
+    };
+  }
+
+  it.each(["asked nothing", "used a tool"])(
+    "leaves the AI, which %s while the caller waited, able to work under the new lease",
+    async (before) => {
+      const call = await connect({ muteRelay: () => true });
+      const { route, read, stopped, requested } = await aiRoute(call);
+      const { handoffRef, seat } = await call.ring();
+      requested(handoffRef);
+      const waited = await read();
+      expect(waited).toMatchObject({ controlOwner: "ai", leaseEpoch: 0 });
+      if (before === "used a tool") route.checkToolSession(waited);
+
+      seat.answer();
+      await until(() => call.accepted("pbx-takeover").length === 1);
+      const takenOver = await read();
+      expect(takenOver).toMatchObject({
+        controlOwner: "coordinator",
+        leaseEpoch: 1,
+      });
+      // The others were read before the takeover and arrive after it.
+      for (const session of [takenOver, waited, waited])
+        expect(() => route.checkToolSession(session)).toThrow("taking over");
+      expect(stopped).not.toHaveBeenCalled();
+
+      await until(() => call.accepted("pbx-dial-failure").length === 1, 15_000);
+      const returned = await read();
+      expect(returned).toMatchObject({ controlOwner: "ai", leaseEpoch: 2 });
+      expect(() => route.checkToolSession(waited)).toThrow("taking over");
+      route.checkToolSession(returned);
+      expect(stopped).not.toHaveBeenCalled();
+
+      // From here on only the new lease counts.
+      for (const [index, old] of [takenOver, waited].entries()) {
+        expect(() => route.checkToolSession(old)).toThrow();
+        expect(stopped).toHaveBeenCalledTimes(index + 1);
+      }
+      route.checkToolSession(returned);
+    },
+  );
+
+  it("moves the AI to a new lease only if it gets this waiting caller back", async () => {
+    const call = await connect({ muteRelay: () => true });
+    const { route, read, stopped, requested } = await aiRoute(call);
+    const { handoffRef, seat } = await call.ring();
+    requested(handoffRef);
+    seat.answer();
+    await until(() => call.accepted("pbx-dial-failure").length === 1, 15_000);
+    const returned = await read();
+    expect(returned).toMatchObject({ controlOwner: "ai", leaseEpoch: 2 });
+
+    const next = {
+      ...returned,
+      leaseEpoch: 4,
+      sessionVersion: returned.sessionVersion + 2,
+    };
+    const pending = {
+      ...next,
+      leaseEpoch: 3,
+      controlOwner: "coordinator",
+      dialogState: "handoff_pending",
+      conversationMode: "connecting",
+    } as const;
+    const refused: Array<[string, Partial<typeof next>]> = [
+      ["a human owner", { ...next, controlOwner: "human" }],
+      ["a coordinator", { ...next, controlOwner: "coordinator" }],
+      ["the system", { ...next, controlOwner: "system" }],
+      [
+        "a call that does not wait",
+        { ...next, conversationMode: "active", dialogState: "collecting" },
+      ],
+      ["a human on the line", { ...next, conversationMode: "human" }],
+      ["an AI that connects", { ...next, conversationMode: "connecting" }],
+      ["a closed call", { ...next, dialogState: "closed" }],
+      ["ended media", { ...next, mediaState: "ended" }],
+      ["another call", { ...next, callId: "call-2" }],
+      ["another provider call", { ...next, providerCallId: "other" }],
+      ["another account", { ...next, providerAccountId: "other" }],
+      ["another session", { ...next, voiceSessionId: "other" }],
+      ["another scope", { ...next, resourceScopeId: "other" }],
+      [
+        "another route",
+        { ...next, routeProfileVersion: next.routeProfileVersion + 1 },
+      ],
+      ["no whole lease", { ...next, leaseEpoch: 2.5 }],
+      ["no lease", { ...next, leaseEpoch: Number.NaN }],
+      ["a takeover of another call", { ...pending, callId: "call-2" }],
+      ["a takeover of a closed call", { ...pending, dialogState: "closed" }],
+    ];
+    // Twice: at the lease before the takeover, then at the one given back.
+    for (const lease of [0, 2]) {
+      for (const [name, session] of refused) {
+        stopped.mockClear();
+        expect(
+          () => route.checkToolSession({ ...returned, ...session }),
+          name,
+        ).toThrow("voice_provider_recovery_rejected");
+        expect(stopped, name).toHaveBeenCalledTimes(1);
+      }
+      stopped.mockClear();
+      if (lease === 0) route.checkToolSession(returned);
+    }
+    for (const session of [
+      { ...next, leaseEpoch: 1 },
+      { ...next, leaseEpoch: 2, controlOwner: "human" as const },
+      { ...next, sessionVersion: returned.sessionVersion },
+      { ...next, sessionVersion: returned.sessionVersion - 1 },
+    ])
+      expect(() => route.checkToolSession(session)).toThrow(
+        "voice_provider_recovery_rejected",
+      );
+    expect(stopped).toHaveBeenCalledTimes(4);
+
+    // None of them left a trace, and the next failed takeover is followed.
+    stopped.mockClear();
+    route.checkToolSession(returned);
+    expect(() => route.checkToolSession(pending)).toThrow("taking over");
+    expect(() =>
+      route.checkToolSession({
+        ...pending,
+        controlOwner: "human",
+        dialogState: "human_controlled",
+      }),
+    ).toThrow("taking over");
+    expect(stopped).not.toHaveBeenCalled();
+    route.checkToolSession(next);
+    expect(() => route.checkToolSession(returned)).toThrow();
+    expect(stopped).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["never asked for a person", "withdrew the request"])(
+    "does not follow another lease for a caller who %s",
+    async (reason) => {
+      const call = await connect();
+      const { route, read, stopped, requested, withdrew } = await aiRoute(call);
+      const handoffRef = await call.requestHuman();
+      const waited = await read();
+      if (reason === "withdrew the request") {
+        requested(handoffRef);
+        route.checkToolSession(waited);
+        withdrew(handoffRef);
+      }
+      for (const [index, other] of [
+        { leaseEpoch: 2 },
+        {
+          leaseEpoch: 1,
+          controlOwner: "coordinator",
+          conversationMode: "connecting",
+        } as const,
+      ].entries()) {
+        expect(() =>
+          route.checkToolSession({
+            ...waited,
+            ...other,
+            sessionVersion: waited.sessionVersion + 2,
+          }),
+        ).toThrow("voice_provider_recovery_rejected");
+        expect(stopped).toHaveBeenCalledTimes(index + 1);
+      }
+    },
+  );
 
   it.each([0, 300, 2_000, 8_000])(
     "queues the caller again when the relay breaks during the conversation and the phone stays %i ms",
