@@ -39,8 +39,28 @@ def is_hash(value):
     return matches("[0-9a-f]{64}", value)
 
 
-def is_count(value):
-    return type(value) is int
+# Python holds 1 == True == 1.0, so comparing a recorded value is never enough.
+def is_exactly(value, expected):
+    return type(value) is type(expected) and value == expected
+
+
+def is_count(value, minimum):
+    return type(value) is int and value >= minimum
+
+
+def answered(call, *statuses):
+    return type(call["status"]) is int and call["status"] in statuses
+
+
+def is_time(value, fraction=r"(?:\.\d{3})?"):
+    if not matches(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}" + fraction + "Z", value):
+        return False
+    try:
+        # Refuses impossible dates such as February 30.
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return True
 
 
 def is_valid_download_query(query, expected_manifest_hash):
@@ -52,14 +72,8 @@ def is_valid_download_query(query, expected_manifest_hash):
         return False
     if params["sig"] != "REDACTED" or params["manifest_hash"] != expected_manifest_hash:
         return False
-    for name in ("signed_at", "expires_at"):
-        if not matches(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z", params[name]):
-            return False
-        try:
-            # Refuses impossible dates such as February 30.
-            datetime.fromisoformat(params[name].replace("Z", "+00:00"))
-        except ValueError:
-            return False
+    if not all(is_time(params[name], r"\.\d{3}") for name in ("signed_at", "expires_at")):
+        return False
     return bool(params["key_id"].strip()) and matches("[0-9]+", params["sig_v"])
 
 
@@ -104,10 +118,13 @@ def build_checks(env, mail, provider, bootstrap, teardown, cross, receipt, closi
         return only(bootstrap["issued_sessions"], exportKey=key)
 
     def candidate():
+        """WORKFLOW_SHA is the commit checked out, so the one whose spec and gate
+        ran. DISPATCH_WORKFLOW_SHA (where the workflow file came from) and
+        BASE_SHA (where the candidate left dev) may be others: recorded only."""
         return (matches("[0-9a-f]{40}", sha)
-                and all(value == sha for value in (mail["candidateSha"], mail["headSha"], bootstrap["candidateSha"],
-                                                   teardown["candidateSha"], teardown["deployed_sha"],
-                                                   provider["candidate_sha"]))
+                and all(value == sha for value in (env["WORKFLOW_SHA"], mail["candidateSha"], mail["headSha"],
+                                                   bootstrap["candidateSha"], teardown["candidateSha"],
+                                                   teardown["deployed_sha"], provider["candidate_sha"]))
                 and provider["alias_revision_fresh"] is True)
 
     def same_run():
@@ -118,7 +135,7 @@ def build_checks(env, mail, provider, bootstrap, teardown, cross, receipt, closi
         return bootstrap["completed"] is True and bootstrap["failure"] is None
 
     def browser_run_completed():
-        return (mail["status"] == "passed" and is_count(mail["exitCode"]) and mail["exitCode"] == 0
+        return (mail["status"] == "passed" and is_exactly(mail["exitCode"], 0)
                 and mail["errors"] == [] and mail["unimplementedLiveSurfaces"] == []
                 and mail["trackedResources"] == [{"type": "delivery", "id": sent("normal_send")["delivery_id"]}])
 
@@ -153,22 +170,26 @@ def build_checks(env, mail, provider, bootstrap, teardown, cross, receipt, closi
         return (mail["tenantId"] == tenant and mail["invoiceId"] == chosen["invoice_id"]
                 and mail["invoiceData"] == {"tenantId": tenant, "invoiceId": chosen["invoice_id"],
                                             "manifestHash": chosen["manifest_hash"]}
-                and request("GET", path=f"/api/tenant/invoices/{invoice_id()}")["status"] == 200)
+                and answered(request("GET", path=f"/api/tenant/invoices/{invoice_id()}"), 200))
 
     def recipient():
         profile = mail["billingProfile"]
         return (is_hash(bootstrap["recipient_hmac"]) and mail["recipientHmac"] == bootstrap["recipient_hmac"]
-                and request("GET", path="tenant/billing/profile")["status"] == 200
+                and answered(request("GET", path="tenant/billing/profile"), 200)
                 and profile["captured"] is True and profile["overrides"] == ["non_allowlisted", "approve"])
 
     def refused_sends():
         elsewhere = request("POST", scenario="wrong_invoice")
-        return (sent("wrong_tenant")["status"] == 403 and sent("read_only")["status"] == 403
-                and elsewhere["status"] in (403, 404) and elsewhere["path"] != mail_path())
+        return (answered(sent("wrong_tenant"), 403) and answered(sent("read_only"), 403)
+                and answered(elsewhere, 403, 404) and elsewhere["path"] != mail_path()
+                and matches("/api/tenant/invoices/[^/]+/mail", elsewhere["path"])
+                # A refusal that still names a delivery contradicts itself.
+                and all(call.get("delivery_id") is None
+                        for call in (sent("wrong_tenant"), sent("read_only"), elsewhere)))
 
     def non_allowlisted_send():
         call, stored = sent("non_allowlisted"), delivery("non_allowlisted")
-        return (call["status"] == 201 and matches(UUID, call["delivery_id"])
+        return (answered(call, 201) and matches(UUID, call["delivery_id"])
                 and stored["deliveryId"] == call["delivery_id"]
                 and stored["tenantId"] == tenant and stored["invoiceId"] == invoice_id()
                 and stored["status"] == "failed" and stored["outcome"] == "failed"
@@ -177,11 +198,11 @@ def build_checks(env, mail, provider, bootstrap, teardown, cross, receipt, closi
 
     def accepted(call_name, delivery_name):
         call, stored = sent(call_name), delivery(delivery_name)
-        return (call["status"] == 201 and matches(UUID, call["delivery_id"])
-                and stored["deliveryId"] == call["delivery_id"] and bool(stored["idempotencyKey"])
+        return (answered(call, 201) and matches(UUID, call["delivery_id"])
+                and stored["deliveryId"] == call["delivery_id"] and matches(r"\S+", stored["idempotencyKey"])
                 and stored["status"] == "sent" and stored["attemptOutcome"] == "sent"
-                and stored.get("errorCode") is None and bool(stored["acceptedAt"])
-                and is_count(stored["attemptsCount"]) and stored["attemptsCount"] > 0)
+                and stored["errorCode"] is None and is_time(stored["acceptedAt"])
+                and is_count(stored["attemptsCount"], 1))
 
     def normal_send_and_resend():
         first, again = delivery("first_send"), delivery("intentional_resend")
@@ -190,16 +211,23 @@ def build_checks(env, mail, provider, bootstrap, teardown, cross, receipt, closi
                 and len(ids) == 3 and first["idempotencyKey"] != again["idempotencyKey"])
 
     def idempotent_retry():
+        """One delivery, read after the first send, after the retry and at the
+        end. An attempt added in between may be a second mail to the customer."""
         call, stored, first = sent("idempotent_retry"), delivery("idempotent_retry"), delivery("first_send")
-        return (call["status"] == 201 and call["delivery_id"] == first["deliveryId"] == stored["deliveryId"]
+        attempts = (stored["initialAttemptsCount"], stored["afterRetryAttemptsCount"], first["attemptsCount"])
+        return (answered(call, 201) and call["delivery_id"] == first["deliveryId"] == stored["deliveryId"]
                 and stored["idempotencyKey"] == first["idempotencyKey"]
-                and is_count(stored["initialAttemptsCount"]) and stored["initialAttemptsCount"] > 0
-                and stored["afterRetryAttemptsCount"] == stored["initialAttemptsCount"])
+                and all(is_count(count, 1) for count in attempts) and len(set(attempts)) == 1)
 
     def durable_history():
-        # Refused, first and resent delivery at least.
-        return (request("GET", path=mail_path(), scenario="durable_get")["status"] == 200
-                and mail["durableHistoryCount"] >= 3)
+        """Earlier deliveries may be listed too. This run's three have to be,
+        and each is described only by the rows that the other checks read."""
+        rows = mail["durableDeliveries"]
+        own = {sent(name)["delivery_id"] for name in ("non_allowlisted", "normal_send", "intentional_resend")}
+        return (answered(request("GET", path=mail_path(), scenario="durable_get"), 200)
+                and is_count(mail["durableHistoryCount"], len(own | {row["deliveryId"] for row in rows}))
+                and sorted(row["scenario"] for row in rows if row["deliveryId"] in own)
+                == ["first_send", "idempotent_retry", "intentional_resend", "non_allowlisted"])
 
     def received(observed, scenario):
         delivery_id = sent(scenario)["delivery_id"]
@@ -214,9 +242,9 @@ def build_checks(env, mail, provider, bootstrap, teardown, cross, receipt, closi
 
     def downloaded(proof):
         manifest_hash = selection()["manifest_hash"]
-        return (proof["matched"] is True and proof["browserObserved"] is True and proof["status"] == 200
+        return (proof["matched"] is True and proof["browserObserved"] is True and answered(proof, 200)
                 and proof["manifestHash"] == proof["downloadedHash"] == manifest_hash
-                and is_count(proof["downloadedBytes"]) and proof["downloadedBytes"] > 0
+                and is_count(proof["downloadedBytes"], 1)
                 and proof["contentType"] == "application/pdf" and proof["candidateSha"] == sha
                 and matches(r"https://[^/\s]+", proof["origin"])
                 and proof["origin"] == env.get("DEV_TENANT_CONSOLE_ORIGIN", "").rstrip("/")
@@ -225,20 +253,19 @@ def build_checks(env, mail, provider, bootstrap, teardown, cross, receipt, closi
                 and is_valid_download_query(proof["query"], manifest_hash))
 
     def primary_download():
-        return (downloaded(mail["downloadProof"]) and request("GET", path="artifactUrl")["status"] == 200
-                and request("GET", path="bad_sig_api")["status"] == 403)
+        return (downloaded(mail["downloadProof"]) and answered(request("GET", path="artifactUrl"), 200)
+                and answered(request("GET", path="bad_sig_api"), 403))
 
     def own_links_only(page, known, shown):
         """Several invoices are fine; a link outside the tenant's list is not."""
-        listed = page["tenant_invoice_ids"]
-        return (set(known) <= set(listed)
-                and set(shown) <= set(page["download_ids"]) <= set(listed)
-                and is_count(page["foreign_download_count"]) and page["foreign_download_count"] == 0
-                and is_count(page["mutation_count"]) and page["mutation_count"] == 0)
+        listed, linked = page["tenant_invoice_ids"], page["download_ids"]
+        return (isinstance(listed, list) and isinstance(linked, list)
+                and set(known) <= set(listed) and set(shown) <= set(linked) <= set(listed)
+                and is_exactly(page["foreign_download_count"], 0) and is_exactly(page["mutation_count"], 0))
 
     def read_only_portal():
         page = request("GET", path="read_only_portal")
-        return (page["status"] == 200 and page["send_disabled"] is True
+        return (answered(page, 200) and page["send_disabled"] is True
                 and page["selected_identity"] == invoice_id()
                 and own_links_only(page, selection()["tenant_invoice_ids"], [invoice_id()])
                 and downloaded(page["download_proof"]))
@@ -246,7 +273,7 @@ def build_checks(env, mail, provider, bootstrap, teardown, cross, receipt, closi
     # From here to second_tenant_closed: the second tenant only. A login that
     # fails there leaves the verdict on every check above as it is.
     def cross_tenant_run_completed():
-        return (cross["status"] == "passed" and is_count(cross["exitCode"]) and cross["exitCode"] == 0
+        return (cross["status"] == "passed" and is_exactly(cross["exitCode"], 0)
                 and cross["errors"] == [] and cross["candidateSha"] == sha
                 and cross["runId"] == env.get("GITHUB_RUN_ID"))
 
@@ -258,13 +285,13 @@ def build_checks(env, mail, provider, bootstrap, teardown, cross, receipt, closi
 
     def second_tenant_session():
         """The command's receipt, and what its login answered in the browser run."""
-        seen = observed("cross_tenant_session")
+        seen, checked = observed("cross_tenant_session"), receipt["readBack"]
         return (from_command(receipt, "run") and receipt["completedSteps"] == RECEIPT_STEPS
-                and is_count(receipt["commandExitCode"]) and receipt["commandExitCode"] == 0
+                and is_exactly(receipt["commandExitCode"], 0)
                 and receipt["tenant"] in ("created", "reused") and receipt["member"] in ("created", "taken_over")
                 and receipt["role"] == "tenant_viewer"
-                and receipt["readBack"] == {"tenant": True, "role": True, "billingRead": True}
-                and seen["status"] == 200 and seen["active"] is True and seen["billing_read"] is True
+                and set(checked) == {"tenant", "role", "billingRead"} and all(checked[name] is True for name in checked)
+                and answered(seen, 200) and seen["active"] is True and seen["billing_read"] is True
                 and seen["tenant_id"] == SECOND_TENANT != tenant and seen["roles"] == ["tenant_viewer"])
 
     def second_tenant_invoices():
@@ -273,7 +300,7 @@ def build_checks(env, mail, provider, bootstrap, teardown, cross, receipt, closi
         ids = listed["tenant_invoice_ids"]
         primary = set(selection()["tenant_invoice_ids"]) | set(
             request("GET", path="read_only_portal")["tenant_invoice_ids"])
-        return (listed["status"] == 200 and listed["own_only"] is True and isinstance(ids, list)
+        return (answered(listed, 200) and listed["own_only"] is True and isinstance(ids, list)
                 and all(isinstance(found, str) and found for found in ids)
                 # The two tenants' lists must never share an invoice, at any time.
                 and not primary & set(ids))
@@ -287,7 +314,7 @@ def build_checks(env, mail, provider, bootstrap, teardown, cross, receipt, closi
             shown = (page["selected_identity"] is None and len(page["page_states"]) == 2
                      and all(state in ("tenant_invoice_not_provisioned", "tenant_invoice_no_data")
                              for state in page["page_states"]))
-        return (shown and page["status"] == 404 and page["error_code"] == "NOT_FOUND"
+        return (shown and answered(page, 404) and page["error_code"] == "NOT_FOUND"
                 and page["ui_isolated"] is True
                 and page["forbidden_resource"] == invoice_id() and invoice_id() not in page["tenant_invoice_ids"]
                 and page["tenant_invoice_ids"] == own
@@ -297,6 +324,8 @@ def build_checks(env, mail, provider, bootstrap, teardown, cross, receipt, closi
         """By the command itself, and again by the step that always runs."""
         closed, again = receipt["cleanup"], closing["cleanup"]
         return (closed["session"] == "revoked" and from_command(closing, "cleanup")
+                # Cleanup wraps no command, so it has no exit code to report.
+                and closing["commandExitCode"] is None
                 and all(found["confirmed"] is True and found["member"] == "suspended"
                         and found["adminSessions"] == "closed" for found in (closed, again)))
 
@@ -305,9 +334,9 @@ def build_checks(env, mail, provider, bootstrap, teardown, cross, receipt, closi
         return (teardown["success"] is True and teardown["failures"] == []
                 and profile["status"] == "restored"
                 and type(profile["storedBefore"]) is bool
-                and profile["storedBefore"] == mail["billingProfile"]["stored_before"]
+                and is_exactly(mail["billingProfile"]["stored_before"], profile["storedBefore"])
                 and account["status"] == "restored" and account["role"] == "tenant_ops_admin"
-                and is_count(account["activeSessions"]) and account["activeSessions"] == 0)
+                and is_exactly(account["activeSessions"], 0))
 
     def sessions_revoked():
         """Every issued session, and the extra one cleanup needed itself."""

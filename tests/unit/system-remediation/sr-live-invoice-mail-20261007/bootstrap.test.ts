@@ -1473,6 +1473,8 @@ describe("live invoice mail preparation and cleanup", () => {
         PATH: process.env.PATH,
         ...env,
         ...outcomes,
+        // The workflow records its checkout, which is the candidate.
+        WORKFLOW_SHA: SHA,
         ...changes,
       } as any,
     });
