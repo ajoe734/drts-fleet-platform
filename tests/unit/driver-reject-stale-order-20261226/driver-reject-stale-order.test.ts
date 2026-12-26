@@ -32,6 +32,20 @@ function makeFixture(overrides?: {
   const assignmentId = "asg-stale-reject-1";
   const taskId = "task-stale-reject-1";
 
+  const staleBookingQualification = {
+    requestedAt: OLD_PICKUP,
+    timingMode: "scheduled",
+    serviceProductCode: "taxi_reservation",
+    timeZone: "Asia/Taipei",
+  } as unknown as NonNullable<OwnedOrderRecord["bookingQualification"]>;
+
+  const staleBookingRequirements = {
+    passengerCount: 1,
+    luggageCount: 0,
+    luggageSize: "standard",
+    requiredCapabilities: [],
+  } as unknown as NonNullable<OwnedOrderRecord["bookingRequirements"]>;
+
   const staleOrder: OwnedOrderRecord = {
     orderId,
     orderNo: "ORD-1",
@@ -55,18 +69,8 @@ function makeFixture(overrides?: {
     onsiteContact: null,
     reservationWindowStart: OLD_PICKUP,
     reservationWindowEnd: "2026-12-26T11:30:00.000Z",
-    bookingQualification: {
-      requestedAt: OLD_PICKUP,
-      timingMode: "scheduled",
-      serviceProductCode: "taxi_reservation",
-      timeZone: "Asia/Taipei",
-    } as unknown as OwnedOrderRecord["bookingQualification"],
-    bookingRequirements: {
-      passengerCount: 1,
-      luggageCount: 0,
-      luggageSize: "standard",
-      requiredCapabilities: [],
-    } as unknown as OwnedOrderRecord["bookingRequirements"],
+    bookingQualification: staleBookingQualification,
+    bookingRequirements: staleBookingRequirements,
     fixedPrice: false,
     quotedFare: null,
     quotedFareSource: null,
@@ -100,7 +104,7 @@ function makeFixture(overrides?: {
     updatedAt: NOW,
     cancelledAt: null,
     cancelReason: null,
-  } as OwnedOrderRecord;
+  } as unknown as OwnedOrderRecord;
 
   const job: DispatchJobRecord = {
     dispatchJobId,
@@ -119,7 +123,7 @@ function makeFixture(overrides?: {
     taskId,
     driverId: "drv-1",
     vehicleId: "veh-1",
-    assignmentType: "taxi",
+    assignmentType: "metered",
     status: "assigned",
     acceptanceDeadline: null,
     acceptedAt: null,
@@ -127,7 +131,7 @@ function makeFixture(overrides?: {
     rejectReasonCode: null,
     createdAt: NOW,
     updatedAt: NOW,
-  } as DispatchAssignmentRecord;
+  };
 
   const task: DriverTaskRecord = {
     taskId,
@@ -157,19 +161,13 @@ function makeFixture(overrides?: {
     ...structuredClone(staleOrder),
     reservationWindowStart: NEW_PICKUP,
     bookingQualification: {
-      ...(structuredClone(staleOrder.bookingQualification) as Record<
-        string,
-        unknown
-      >),
+      ...structuredClone(staleBookingQualification),
       requestedAt: NEW_PICKUP,
-    } as unknown as OwnedOrderRecord["bookingQualification"],
+    },
     bookingRequirements: {
-      ...(structuredClone(staleOrder.bookingRequirements) as Record<
-        string,
-        unknown
-      >),
+      ...structuredClone(staleBookingRequirements),
       passengerCount: 2,
-    } as unknown as OwnedOrderRecord["bookingRequirements"],
+    },
     aggregateVersion: 3,
     ...overrides?.dbOrder,
   };
