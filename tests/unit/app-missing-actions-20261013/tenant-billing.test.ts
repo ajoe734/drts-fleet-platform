@@ -612,6 +612,7 @@ describe("tenant invoice generation through the normal billing page", () => {
       expect(result).toEqual({
         ok: false,
         message: expect.stringContaining(String(message)),
+        refusalCode: code,
       });
       expect(mocks.request).toHaveBeenCalledTimes(1);
       expect(mocks.revalidate).not.toHaveBeenCalled();
@@ -722,6 +723,7 @@ describe("tenant invoice generation through the normal billing page", () => {
     expect(screen.getByRole("alert").textContent).toContain(
       "Billing storage is unavailable.",
     );
+    expect(screen.getByRole("alert").dataset.refusalCode).toBe("UNAVAILABLE");
     expect(
       (screen.getByLabelText("Period start (Taipei time)") as HTMLInputElement)
         .value,

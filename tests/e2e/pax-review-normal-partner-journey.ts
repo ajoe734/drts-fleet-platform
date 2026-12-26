@@ -205,6 +205,8 @@ type TravelGroupJourneyContext = {
   vehicleId: string;
   slotNumber: number;
   invoicePeriodStart: string;
+  /** One allocation at a time looks for its invoice or asks for one. */
+  billInTurn: <T>(run: () => Promise<T>) => Promise<T>;
   control: ReturnType<typeof createTravelGroupRunControl>;
   onFailure: (error: unknown, phase: TravelJourneyPhase) => void;
   onBooked: (
@@ -224,6 +226,107 @@ function selectedGroupAllocation(group: TravelGroupJourneyContext) {
   if (!leg || !batch || !vehicle)
     throw new Error("Missing declared group allocation");
   return { leg, batch, vehicle };
+}
+
+/** Asks for an invoice on the normal Tenant billing page; ends on its detail. */
+export async function generateTenantInvoiceInUi(
+  tenant: Page,
+  periodStart: string,
+  periodEnd: string,
+): Promise<string> {
+  const opened = await tenant.goto(`${TENANT}/billing`);
+  expect(opened?.status()).toBe(200);
+  await expect(tenant).toHaveURL(
+    (url) => url.origin === TENANT && url.pathname === "/billing",
+  );
+  const generation = tenant.getByRole("form", {
+    name: "Generate invoice",
+    exact: true,
+  });
+  await expect(generation).toBeVisible();
+  // These controls explicitly use Taipei wall-clock time. Preserve the
+  // existing closed UTC window, including its millisecond end boundary.
+  const taipeiLocal = (instant: string) => {
+    const local = new Date(Date.parse(instant) + 8 * 60 * 60 * 1000)
+      .toISOString()
+      .slice(0, -1);
+    // Match datetime-local's shortest normalized value. Keep every
+    // significant millisecond; Playwright rejects a value the input trims.
+    return local
+      .replace(/(\.\d*?)0+$/, "$1")
+      .replace(/\.$/, "")
+      .replace(/:00$/, "");
+  };
+  await generation
+    .getByLabel("Period start (Taipei time)", { exact: true })
+    .fill(taipeiLocal(periodStart));
+  await generation
+    .getByLabel("Period end (Taipei time)", { exact: true })
+    .fill(taipeiLocal(periodEnd));
+  await Promise.all([
+    tenant.waitForURL(
+      (url) =>
+        url.origin === TENANT &&
+        url.pathname === "/invoices" &&
+        Boolean(url.searchParams.get("invoiceId")),
+    ),
+    generation
+      .getByRole("button", { name: "Generate invoice", exact: true })
+      .click(),
+  ]);
+  const generatedInvoiceId = new URL(tenant.url()).searchParams.get(
+    "invoiceId",
+  );
+  expect(generatedInvoiceId).toBeTruthy();
+  if (!generatedInvoiceId)
+    throw new Error("Normal Generate UI did not return an invoice ID");
+  return generatedInvoiceId;
+}
+
+/** Opens the one invoice this trip is on; null when it is on none yet. */
+export async function openBilledTripInUi(
+  tenant: Page,
+  db: Pick<NoncoreTravelFixture["fixture"]["db"], "query">,
+  tenantId: string,
+  orderId: string,
+): Promise<string | null> {
+  const billed = await db.query(
+    "SELECT invoice_id FROM billing.phase1_tenant_invoices WHERE tenant_id=$1 AND record->'lines' @> jsonb_build_array(jsonb_build_object('orderId', $2::text))",
+    [tenantId, orderId],
+  );
+  expect(billed.rows.length).toBeLessThanOrEqual(1);
+  const invoiceId: string | undefined = billed.rows[0]?.invoice_id;
+  if (!invoiceId) return null;
+  await tenant.goto(
+    `${TENANT}/invoices?invoiceId=${encodeURIComponent(invoiceId)}`,
+  );
+  return invoiceId;
+}
+
+/** Runs one at a time, in the order asked; a failed run does not stop the next. */
+export function createTurns() {
+  let last: Promise<unknown> = Promise.resolve();
+  return <T>(run: () => Promise<T>): Promise<T> => {
+    const turn = last.then(run);
+    last = turn.catch(() => undefined);
+    return turn;
+  };
+}
+
+/** Across all these invoices, each trip has one line, on its own invoice. */
+export function expectEachTripBilledOnce(
+  invoices: any[],
+  trips: { invoiceId: string; orderId: string; line: object }[],
+) {
+  for (const { invoiceId, orderId, line } of trips) {
+    const billed = invoices.flatMap((invoice) =>
+      invoice.lines
+        .filter((item: any) => item.orderId === orderId)
+        .map((item: any) => ({ invoiceId: invoice.invoiceId, line: item })),
+    );
+    expect(billed).toHaveLength(1);
+    expect(billed[0]).toMatchObject({ invoiceId, line: { orderId, ...line } });
+  }
 }
 
 /** Both wrappers run this same normal booking/lifecycle/invoice journey.
@@ -2488,6 +2591,7 @@ export async function runNormalPartnerJourney(
       );
     }
 
+    let billedWithGroup = false;
     const invoice = await step(
       "Generate normal tenant invoice for the actual completed order",
       async () => {
@@ -2511,52 +2615,23 @@ export async function runNormalPartnerJourney(
           },
           { name: TENANT_LOCALE_COOKIE, value: "en", url: TENANT },
         ]);
-        const opened = await tenant.goto(`${TENANT}/billing`);
-        expect(opened?.status()).toBe(200);
-        await expect(tenant).toHaveURL(
-          (url) => url.origin === TENANT && url.pathname === "/billing",
-        );
-        const generation = tenant.getByRole("form", {
-          name: "Generate invoice",
-          exact: true,
-        });
-        await expect(generation).toBeVisible();
-        // These controls explicitly use Taipei wall-clock time. Preserve the
-        // existing closed UTC window, including its millisecond end boundary.
-        const taipeiLocal = (instant: string) => {
-          const local = new Date(Date.parse(instant) + 8 * 60 * 60 * 1000)
-            .toISOString()
-            .slice(0, -1);
-          // Match datetime-local's shortest normalized value. Keep every
-          // significant millisecond; Playwright rejects a value the input trims.
-          return local
-            .replace(/(\.\d*?)0+$/, "$1")
-            .replace(/\.$/, "")
-            .replace(/:00$/, "");
-        };
-        await generation
-          .getByLabel("Period start (Taipei time)", { exact: true })
-          .fill(taipeiLocal(start.toISOString()));
-        await generation
-          .getByLabel("Period end (Taipei time)", { exact: true })
-          .fill(taipeiLocal(periodEnd));
-        await Promise.all([
-          tenant.waitForURL(
-            (url) =>
-              url.origin === TENANT &&
-              url.pathname === "/invoices" &&
-              Boolean(url.searchParams.get("invoiceId")),
-          ),
-          generation
-            .getByRole("button", { name: "Generate invoice", exact: true })
-            .click(),
-        ]);
-        const generatedInvoiceId = new URL(tenant.url()).searchParams.get(
-          "invoiceId",
-        );
-        expect(generatedInvoiceId).toBeTruthy();
-        if (!generatedInvoiceId)
-          throw new Error("Normal Generate UI did not return an invoice ID");
+        const bill = () =>
+          generateTenantInvoiceInUi(tenant, start.toISOString(), periodEnd);
+        // A trip is billed once. The first allocation that asks for the group's
+        // shared period gets every trip finished by then, so the others open
+        // that invoice. A trip that is on none yet still has to ask.
+        const generatedInvoiceId = group
+          ? await group.billInTurn(async () => {
+              const existing = await openBilledTripInUi(
+                tenant,
+                fixture.fixture.db,
+                fixture.tenantId,
+                exactOrderId,
+              );
+              billedWithGroup = existing !== null;
+              return existing ?? bill();
+            })
+          : await bill();
         const invoicePage = await tenant.reload();
         expect(invoicePage?.status()).toBe(200);
         await expect(tenant).toHaveURL(
@@ -2598,7 +2673,11 @@ export async function runNormalPartnerJourney(
         );
         expect(issued.invoiceId).toBe(generatedInvoiceId);
         expect(issued.periodStart).toBe(start.toISOString());
-        expect(issued.periodEnd).toBe(periodEnd);
+        if (billedWithGroup)
+          expect(Date.parse(issued.periodEnd)).toBeGreaterThanOrEqual(
+            Date.parse(task.completedAt),
+          );
+        else expect(issued.periodEnd).toBe(periodEnd);
         const tenantMoney = (amount: {
           currency: string;
           amountMinor: number;
@@ -2800,7 +2879,9 @@ export async function runNormalPartnerJourney(
               "PG-relational-completion",
               "normal-Partner-fresh-receipt",
               "tenant-admin-invoice-HTTP-PG",
-              "normal-Tenant-billing-Generate-UI-and-exact-invoice-detail",
+              billedWithGroup
+                ? "group-invoice-opened-in-Tenant-UI-and-exact-invoice-detail"
+                : "normal-Tenant-billing-Generate-UI-and-exact-invoice-detail",
             ],
             notClaimed: [
               "physical-ride",
@@ -3199,6 +3280,7 @@ export async function runNormalPartnerTravelGroupJourney(
       historyQueue = current.catch(() => undefined);
       return current;
     };
+    const billInTurn = createTurns();
     // Distinct real supply and browser sessions permit ordinary allocations to
     // run together under the existing 720-second hosted test budget. A final
     // real Driver task is deliberately held before its normal completion click.
@@ -3213,6 +3295,7 @@ export async function runNormalPartnerTravelGroupJourney(
         ...selection,
         slotNumber: index + 1,
         invoicePeriodStart: invoicePeriodStart.toISOString(),
+        billInTurn,
         control,
         onFailure: (error, phase) => {
           control.fail(error, index + 1, phase);
@@ -3302,61 +3385,79 @@ export async function runNormalPartnerTravelGroupJourney(
       ).toBe(selections.length);
     expect(completed.size).toBe(selections.length);
     await readGroup(true, "whole-group-fresh-final-readback");
-    await test.step("The final ordinary invoice contains every actual group order and its exact line fare", async () => {
-      const final = actual[lastSlot]!;
-      const invoice = await fixture.fixture.call<any>(
-        `tenant/invoices/${encodeURIComponent(final.invoiceId)}`,
-        fixture.tenantToken,
-        "GET",
-        undefined,
-        fixture.tenantId,
-      );
+    await test.step("Every actual group order is on exactly one ordinary invoice with its exact line fare", async () => {
+      const invoiceIds = [...new Set(actual.map((result) => result.invoiceId))];
+      // The held-back trip finished after the others were billed.
+      expect(
+        actual.filter(
+          (result) => result.invoiceId === actual[lastSlot]!.invoiceId,
+        ),
+      ).toHaveLength(1);
       const persisted = await fixture.fixture.db.query(
-        "SELECT record FROM billing.phase1_tenant_invoices WHERE tenant_id=$1 AND invoice_id=$2",
-        [fixture.tenantId, final.invoiceId],
+        "SELECT record FROM billing.phase1_tenant_invoices WHERE tenant_id=$1",
+        [fixture.tenantId],
       );
-      expect(persisted.rows).toHaveLength(1);
-      for (const record of [invoice, persisted.rows[0]!.record]) {
-        expect(record).toMatchObject({
-          invoiceId: final.invoiceId,
-          tenantId: fixture.tenantId,
-          periodStart: invoicePeriodStart.toISOString(),
-        });
-        for (const result of actual) {
-          const lines = record.lines.filter(
-            (line: any) => line.orderId === result.orderId,
-          );
-          expect(lines).toHaveLength(1);
-          expect(lines[0]).toMatchObject({
-            orderId: result.orderId,
-            businessDispatchSubtype: "travel_agency_transfer",
-            partnerId: scope.entry.partnerId,
-            partnerProgramId: scope.entry.programId,
-            partnerEntrySlug: scope.entry.entrySlug,
-            amount: result.actualFare,
-          });
-        }
-        for (const line of record.lines)
-          expect(normalisePlatformCurrency(line.amount.currency)).toBe(
-            normalisePlatformCurrency(record.amount.currency),
-          );
-        expect(record.amount.amountMinor).toBe(
-          record.lines.reduce(
-            (sum: number, line: any) => sum + line.amount.amountMinor,
-            0,
+      const stored = persisted.rows.map((row: any) => row.record);
+      const read = await Promise.all(
+        invoiceIds.map((invoiceId) =>
+          fixture.fixture.call<any>(
+            `tenant/invoices/${encodeURIComponent(invoiceId)}`,
+            fixture.tenantToken,
+            "GET",
+            undefined,
+            fixture.tenantId,
           ),
-        );
-      }
+        ),
+      );
+      const trips = actual.map(({ invoiceId, orderId, actualFare }) => ({
+        invoiceId,
+        orderId,
+        line: {
+          businessDispatchSubtype: "travel_agency_transfer",
+          partnerId: scope.entry.partnerId,
+          partnerProgramId: scope.entry.programId,
+          partnerEntrySlug: scope.entry.entrySlug,
+          amount: actualFare,
+        },
+      }));
+      expectEachTripBilledOnce(read, trips);
+      // All invoices of this tenant, so a trip billed twice cannot pass.
+      expectEachTripBilledOnce(stored, trips);
+      for (const invoiceId of invoiceIds)
+        for (const records of [read, stored]) {
+          const matches = records.filter(
+            (record: any) => record.invoiceId === invoiceId,
+          );
+          expect(matches).toHaveLength(1);
+          const record = matches[0];
+          expect(record).toMatchObject({
+            tenantId: fixture.tenantId,
+            periodStart: invoicePeriodStart.toISOString(),
+          });
+          for (const line of record.lines)
+            expect(normalisePlatformCurrency(line.amount.currency)).toBe(
+              normalisePlatformCurrency(record.amount.currency),
+            );
+          expect(record.amount.amountMinor).toBe(
+            record.lines.reduce(
+              (sum: number, line: any) => sum + line.amount.amountMinor,
+              0,
+            ),
+          );
+        }
       await info.attach(
-        "normal-travel-whole-group-final-invoice-six-exact-own-lines",
+        "normal-travel-whole-group-invoices-six-exact-own-lines",
         {
           contentType: "application/json",
           body: JSON.stringify({
-            invoiceId: invoice.invoiceId,
-            amount: invoice.amount,
-            groupLines: invoice.lines.filter((line: any) =>
-              actual.some((result) => result.orderId === line.orderId),
-            ),
+            invoices: read.map((invoice) => ({
+              invoiceId: invoice.invoiceId,
+              amount: invoice.amount,
+              groupLines: invoice.lines.filter((line: any) =>
+                actual.some((result) => result.orderId === line.orderId),
+              ),
+            })),
+            eachOrderBilledOnce: true,
             allInvoiceLinesSummed: true,
             noAssumedSingleOrderHeaderTotal: true,
           }),

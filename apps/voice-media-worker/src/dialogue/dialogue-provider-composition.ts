@@ -12,6 +12,7 @@ import {
   hostedNativeVoiceEndpoint,
   type HostedNativeVoiceAccess,
   type HostedNativeVoiceTarget,
+  type WorkerPlatformRegion,
 } from "../providers/native-voice/hosted-native-websocket";
 import type {
   NativeAudioDuplexSession,
@@ -209,11 +210,48 @@ export function createRuntimeHostedNativeVoiceAccess(
   };
 }
 
+const METADATA_REGION_URL =
+  "http://metadata.google.internal/computeMetadata/v1/instance/region";
+const METADATA_REGION_TIMEOUT_MS = 2_000;
+
+/**
+ * The region that Cloud Run itself reports for this Worker, never a setting.
+ * OpenAI's endpoint names no region, and an approved run gives the region of
+ * the Cloud Run resource for it. Undefined outside Cloud Run or if the answer
+ * is not Google's. A known region is kept, a failure is asked again.
+ * https://docs.cloud.google.com/run/docs/container-contract#metadata-server
+ */
+export function createCloudRunRegionReader(
+  fetchImpl: typeof fetch = (...args) => fetch(...args),
+): WorkerPlatformRegion {
+  let known: string | undefined;
+  return async () => {
+    if (known) return known;
+    try {
+      const response = await fetchImpl(METADATA_REGION_URL, {
+        headers: { "Metadata-Flavor": "Google" },
+        redirect: "error",
+        signal: AbortSignal.timeout(METADATA_REGION_TIMEOUT_MS),
+      });
+      if (!response.ok || response.headers.get("metadata-flavor") !== "Google")
+        return undefined;
+      known = /^projects\/[0-9]+\/regions\/([a-z]+-[a-z]+[0-9]+)$/.exec(
+        (await response.text()).trim(),
+      )?.[1];
+      return known;
+    } catch {
+      return undefined;
+    }
+  };
+}
+
 export interface NativeVoiceDuplexSessionFactoryConfig {
   env?: NodeJS.ProcessEnv;
   transportFactory?: NativeVoiceTransportFactory;
   hostedAccess?: HostedNativeVoiceAccess;
   vertexTokenSource?: VertexAiAccessTokenSource;
+  /** Read only while a session observer is subscribed. */
+  platformRegion?: WorkerPlatformRegion;
 }
 
 /**
@@ -303,7 +341,12 @@ export function composeNativeVoiceDuplexSessionFactoryForProvider(
   const transportFactory =
     config.transportFactory ??
     (config.hostedAccess
-      ? createHostedNativeVoiceTransportFactory(target, config.hostedAccess)
+      ? createHostedNativeVoiceTransportFactory(
+          target,
+          config.hostedAccess,
+          undefined,
+          config.platformRegion ?? createCloudRunRegionReader(),
+        )
       : undefined);
   if (!transportFactory) return undefined;
   const url =
