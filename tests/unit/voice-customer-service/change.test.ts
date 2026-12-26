@@ -337,6 +337,7 @@ function makeChangeHarness(options: {
   } as unknown as OwnedMobilityService;
 
   const drafts = {
+    previewChange: vi.fn(async () => undefined),
     qualifyResolved: vi.fn(
       async (
         _sid: string,
@@ -518,7 +519,10 @@ describe("existing voice order location evidence", () => {
       const { stop, response, service, resolve } = fixture();
       if (failure === "identity") response.address.placeId = "another-place";
       if (failure === "coordinates") response.address.lat += 0.1;
-      if (failure === "stale") response.resolvedAt = stop.address.resolvedAt;
+      if (failure === "stale") {
+        response.resolvedAt = stop.address.resolvedAt;
+        response.address.resolvedAt = stop.address.resolvedAt;
+      }
       if (failure === "provider") response.provider = "different";
       if (failure === "missing") delete stop.address.placeId;
       await expect(service.revalidateCommitted(stop)).rejects.toMatchObject({
@@ -559,7 +563,11 @@ describe("VCS-CHANGE-001 VoiceDomainToolPorts prepare_booking_change", () => {
   });
 
   it("seals a typed diff (luggage/passenger/pickup point) and the order's current version, never mutating the order itself", async () => {
-    const h = makeChangeHarness({ initialOrder: makeOrder() });
+    const pickupPointStop = {
+      ...makeResolvedStop("台北車站東三門", "台北車站東三門", "cand_p"),
+      pickupPlan: { pickupPointRef: "pp_east3_gate" },
+    };
+    const h = makeChangeHarness({ initialOrder: makeOrder(), pickupPointStop });
     const result = await h.run("prepare_booking_change", {
       booking_ref: ORDER_ID,
       changes: {

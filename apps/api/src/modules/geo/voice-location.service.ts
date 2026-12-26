@@ -490,12 +490,7 @@ function computeDiscriminatingQuestions(
 export class VoiceLocationService {
   constructor(private readonly geo: GeoService) {}
 
-  /** Recheck a committed stop by provider identity. A time edit must never
-   * move the stop, replace a chosen pickup point or lose the driver's notes. */
-  async revalidateCommitted(
-    location: VoiceResolvedLocation,
-  ): Promise<VoiceResolvedLocation> {
-    const { address } = location;
+  private assertLiveProvider() {
     const health = this.geo.health();
     if (
       health.status !== "healthy" ||
@@ -507,6 +502,15 @@ export class VoiceLocationService {
         "VOICE_ADDRESS_PROVIDER_UNAVAILABLE",
         "Live address truth is unavailable.",
       );
+  }
+
+  /** Recheck a committed stop by provider identity. A time edit must never
+   * move the stop, replace a chosen pickup point or lose the driver's notes. */
+  async revalidateCommitted(
+    location: VoiceResolvedLocation,
+  ): Promise<VoiceResolvedLocation> {
+    const { address } = location;
+    this.assertLiveProvider();
     if (
       !isValidGeoPoint(address) ||
       address.coordinateSource !== "provider_candidate" ||
@@ -539,6 +543,10 @@ export class VoiceLocationService {
       !isValidGeoPoint(fresh) ||
       fresh.coordinateSource !== "provider_candidate" ||
       !fresh.normalizedAddress ||
+      !resolved.provider ||
+      (address.geocodeConfidence === "exact" &&
+        fresh.geocodeConfidence !== "exact") ||
+      fresh.resolvedAt !== resolved.resolvedAt ||
       !location.resolutionVersion?.startsWith(resolved.provider + ":") ||
       (address.geocodeProvider &&
         address.geocodeProvider !== resolved.provider) ||
@@ -574,17 +582,7 @@ export class VoiceLocationService {
   async resolve(
     selection: VoiceLocationSelection,
   ): Promise<VoiceResolvedLocation> {
-    const health = this.geo.health();
-    if (
-      health.status !== "healthy" ||
-      health.failClosed ||
-      health.mode !== "external"
-    )
-      throw new ApiRequestError(
-        409,
-        "VOICE_ADDRESS_PROVIDER_UNAVAILABLE",
-        "Live address truth is unavailable.",
-      );
+    this.assertLiveProvider();
     const result = await this.geo.search({
       q: selection.rawText,
       limit: 3,

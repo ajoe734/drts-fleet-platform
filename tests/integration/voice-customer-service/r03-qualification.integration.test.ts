@@ -737,6 +737,43 @@ describe.skipIf(!connectionString)(
         before.bookingQualification,
       );
     });
+    it.each(["expired", "outside"])(
+      "rejects a changed pickup that becomes %s after preview without renewing the selection",
+      async (failure) => {
+        const session = await normalSession();
+        const { ports, resolve } = makePorts();
+        const id = await create(ports, session);
+        const before = await readChangeOrder(session, id);
+        const ref = await prepareChange(ports, session, id, {
+          pickup_location_ref: session.pickupRef,
+        });
+        const baseline = await counts(session);
+        // Keep the task eligible. Expire just its selected evidence, or move
+        // the selected stop outside the active boundary before the answer.
+        const patch =
+          failure === "expired"
+            ? { validUntil: new Date(Date.now() - 1000).toISOString() }
+            : { address: { ...before.record.pickup, lat: 23 } };
+        await pool.query(
+          "UPDATE voice.location_task SET resolved_location=resolved_location || $3::jsonb WHERE voice_session_id=$1 AND location_ref=$2",
+          [session.voiceSessionId, session.pickupRef, JSON.stringify(patch)],
+        );
+        expect(await confirm(ports, session, ref)).toMatchObject({
+          outcome: "rejected",
+          error_code:
+            failure === "expired"
+              ? "PROPOSAL_EXPIRED"
+              : "PICKUP_NOT_SERVICEABLE",
+          data: { receipt_status: "failed" },
+        });
+        expect(resolve).not.toHaveBeenCalled();
+        expect(await counts(session)).toEqual(baseline);
+        expect(await readChangeOrder(session, id)).toStrictEqual(before);
+        expect((await repository.findProposalByRef(ref))?.status).toBe(
+          "consumed",
+        );
+      },
+    );
     it("revalidates both committed stops for a time-only change after two minutes", async () => {
       const session = await normalSession();
       const { ports, resolve } = makePorts();

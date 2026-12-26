@@ -5078,13 +5078,33 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       resourceScopeId: scope.scopeId,
       scopeVersion: scope.version,
     };
-    const drafts = this.booking?.drafts;
+    // Check route/time edits and any change reusing expired evidence.
+    // Keep legacy notes and vehicle-only previews without route evidence
+    // on their existing path. The commit always requires both snapshots.
+    const previous = order.bookingQualification;
+    const routeNeedsCheck =
+      previous &&
+      (updatedPickup ||
+        updatedDropoff ||
+        args.changes.pickup_point_ref ||
+        ![previous, previous.pickup, previous.dropoff].every(
+          (stop) => Date.parse(stop?.validUntil) > Date.now(),
+        ));
     // An inactive product can also look like zero capacity. Check a
     // time-only edit before recording a replacement request in that case.
-    const needsPreview =
-      assessment.kind === "edit" ||
-      (!replacing && args.changes.timing && !changesVehicleNeeds(args.changes));
-    if (needsPreview && typeof drafts?.previewChange === "function") {
+    const checkTime =
+      args.changes.timing && !replacing && !changesVehicleNeeds(args.changes);
+    if (
+      checkTime ||
+      (assessment.kind === "edit" && (args.changes.timing || routeNeedsCheck))
+    ) {
+      const drafts = this.booking?.drafts;
+      if (typeof drafts?.previewChange !== "function")
+        return this.unavailable(
+          "prepare_booking_change",
+          "Booking qualification service unavailable.",
+          corr,
+        );
       if (
         args.changes.pickup_point_ref &&
         !this.isPickupPointRefConsistent(
@@ -5126,12 +5146,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           mapped.suggestedNextActions,
         );
       }
-    } else if (needsPreview && args.changes.timing) {
-      return this.unavailable(
-        "prepare_booking_change",
-        "Booking qualification service unavailable.",
-        corr,
-      );
     }
     if (assessment.kind === "replace") {
       const session = await repo.findSessionById(sid);
@@ -7080,6 +7094,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       ) {
         return {
           ok: false,
+          qualificationRejected: true,
           errorCode: "LOCATION_AMBIGUOUS",
           message:
             "Updated pickup or dropoff location still needs input or is ineligible.",
@@ -7094,6 +7109,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       ) {
         return {
           ok: false,
+          qualificationRejected: true,
           errorCode: "LOCATION_AMBIGUOUS",
           message:
             "pickup_point_ref is not part of the resolved pickup location's pickup plan.",
@@ -7143,7 +7159,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       const dispatchHash = proposal.payload.dispatchHash;
       // The driver may also depart between the read above and the dispatch
       // lock below, which then finds no matching assignment.
-      const invalidVehicle: OrderRejection = {
+      const invalidVehicle: OrderRejection & { qualificationRejected: true } = {
+        qualificationRejected: true,
         ok: false,
         errorCode: "CAPABILITY_UNAVAILABLE",
         message: "原派車或資格已變更，原單保留，請重新核對或轉人工。",
@@ -7189,6 +7206,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           return {
             ok: false,
             errorCode: "CAPABILITY_UNAVAILABLE",
+            qualificationRejected: true,
             message: "沒有符合修改需求的車型，原單保留，請重新核對。",
           };
         }
@@ -8893,6 +8911,14 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           ok: false,
           errorCode: "OWNER_CHANGED",
           message: "通話控制權已變更，原單保留。",
+        };
+      case "VOICE_SERVICE_AREA_REVIEW_REQUIRED":
+        return {
+          ok: false,
+          errorCode: "PICKUP_NOT_SERVICEABLE",
+          message:
+            "目前無法在指定地點提供這趟服務，原單保留，請重新確認上下車地點。",
+          suggestedNextActions: ["resolve_location"],
         };
       case "VOICE_ABSOLUTE_TIME_REQUIRED":
       case "VOICE_RESERVATION_WINDOW_INVALID":
