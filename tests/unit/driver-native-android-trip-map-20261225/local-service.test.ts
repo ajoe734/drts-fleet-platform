@@ -1,5 +1,12 @@
-import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import {
   createServer,
   request as httpRequest,
@@ -7,6 +14,7 @@ import {
   type Server,
 } from "node:http";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { deflateSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -95,14 +103,39 @@ interface HierarchyReport {
   markerNodes: MarkerNode[];
 }
 
+interface EvidenceFileRef {
+  path: string | null;
+  sha256: string | null;
+}
+
+interface InspectedEvidence {
+  hierarchy: EvidenceFileRef;
+  screenshot: EvidenceFileRef;
+  logcat: EvidenceFileRef;
+}
+
+interface GoogleMapsDiagnostic {
+  present: boolean;
+  path: string | null;
+  sha256: string | null;
+  authorizationFailure: boolean;
+  matchedSyntheticKey: boolean;
+  renderer: string | null;
+  gmsPackageVersion: string | null;
+  mapsRendererVersion: string | null;
+  matchedLines: string[];
+}
+
 interface SingleMarkerEvidence {
   stop: "pickup" | "dropoff";
   expectedTitle: string;
   expectedPinColor: string;
   found: boolean;
+  status: "verified" | "not_observed";
   source: "native_accessibility_node" | "screenshot_pin_analysis" | "none";
   evidencePath: string | null;
   evidenceSha256: string | null;
+  inspectedEvidence: InspectedEvidence;
   label: string | null;
   bounds: BoundsRect | null;
   centroid: { x: number; y: number } | null;
@@ -120,12 +153,14 @@ interface MarkerVerificationReport {
   separated: boolean;
   centroidDistancePx: number;
   passed: boolean;
+  unobservedCause:
+    | "synthetic_key_google_maps_authorization_failure"
+    | "unobserved_without_auth_failure"
+    | null;
   pickup: SingleMarkerEvidence;
   dropoff: SingleMarkerEvidence;
-  evidenceFiles: {
-    hierarchy: { path: string | null; sha256: string | null };
-    screenshot: { path: string | null; sha256: string | null };
-  };
+  evidenceFiles: InspectedEvidence;
+  googleMapsDiagnostic: GoogleMapsDiagnostic;
   accessibilityTree: {
     mapViewPresent: boolean;
     pickupCandidateCount: number;
@@ -148,6 +183,8 @@ interface MarkerVerificationReport {
     excludedRegions?: BoundsRect[];
     excludedPixelCount?: number;
     effectiveScale?: number;
+    pickupGreenPixels?: number;
+    dropoffRedPixels?: number;
     pickupFound?: boolean;
     dropoffFound?: boolean;
     separated?: boolean;
@@ -160,6 +197,8 @@ interface ScenarioCheck {
   scenario: string;
   acceptance: string;
   passed: boolean;
+  mapComponentPassed?: boolean;
+  markerVerificationPassed?: boolean;
   problems: string[];
   sequence: Record<string, number | null>;
 }
@@ -178,6 +217,10 @@ interface Receipt {
     testKey: HierarchyReport | null;
   };
   markers: MarkerVerificationReport;
+  markerVerificationStatus:
+    | "verified"
+    | "unobserved_synthetic_key_auth_failure"
+    | "failed";
   notVerified: {
     physicalDevice: string;
     releaseSigning: string;
@@ -190,6 +233,8 @@ interface Receipt {
     scenario: string;
     screen: string;
     server: string;
+    mapComponentPassed?: boolean;
+    markerVerificationPassed?: boolean;
     problems: string[];
     passed: boolean;
   }>;
@@ -265,6 +310,11 @@ interface LocalServiceModule {
     handlerPackage?: string;
   }): SchemeCapture;
   inspectAndroidMapHierarchy(rawText: string): HierarchyReport;
+  inspectGoogleMapsLogcat(
+    logcatText?: string,
+    options?: { expectedSyntheticKey?: string; logcatPath?: string | null },
+  ): GoogleMapsDiagnostic;
+  isKnownSyntheticKeyAuthLimitation(receipt: unknown): boolean;
   analyzeAndroidMapMarkers(input?: {
     hierarchyText?: string;
     hierarchy?: HierarchyReport | null;
@@ -272,6 +322,8 @@ interface LocalServiceModule {
     hierarchySha256?: string | null;
     screenshotBuffer?: Buffer | null;
     screenshotPath?: string | null;
+    logcatText?: string;
+    logcatPath?: string | null;
     events?: RecordedEvent[];
     minPinPixels?: number;
     minPinDimensionPx?: number;
@@ -344,6 +396,8 @@ const {
   checkScenario,
   createLocalService,
   inspectAndroidMapHierarchy,
+  inspectGoogleMapsLogcat,
+  isKnownSyntheticKeyAuthLimitation,
   parseAndroidNavigationUri,
   parseSchemeIntentCapture,
 } = localService;
@@ -1836,6 +1890,7 @@ describe("analyzeAndroidMapMarkers (DEV-3 two-marker verification)", () => {
     });
     expect(failedReceipt.passed).toBe(false);
     expect(failedReceipt.markers.passed).toBe(false);
+    expect(failedReceipt.markerVerificationStatus).toBe("failed");
     expect(failedReceipt.notVerified).toEqual({
       physicalDevice: "unverified",
       releaseSigning: "unverified",
@@ -1843,6 +1898,502 @@ describe("analyzeAndroidMapMarkers (DEV-3 two-marker verification)", () => {
       googleMapsTiles: "unverified",
       realGoogleMaps: "unverified",
     });
+  });
+});
+
+describe("Google Maps logcat diagnostics and synthetic-key auth limitation contract", () => {
+  const RUN_51881031998_LOGCAT = [
+    "12-26 02:27:26.040 15060 15060 I Google Maps Android API: Google Play services package version: 231818047",
+    "12-26 02:27:26.040 15060 15060 I Google Maps Android API: Google Play services maps renderer version(legacy): 203115000",
+    "12-26 02:27:26.288 15060 15060 D MapsInitializer: loadedRenderer: LEGACY",
+    "12-26 02:27:26.288 15060 15060 D AirMapRenderer: LEGACY",
+    "12-26 02:27:27.762 15060 15188 E Google Maps Android API: Authorization failure.  Please see https://developers.google.com/maps/documentation/android-api/start for how to correctly set up the map.",
+    "12-26 02:27:27.763 15060 15188 E Google Maps Android API: \tAPI Key: SIMULATED-NON-REAL-ANDROID-MAPS-KEY-DO-NOT-USE",
+    "12-26 02:27:27.763 15060 15188 E Google Maps Android API: \tAndroid Application (<cert_fingerprint>;<package_name>): 5E:8F:16:06:2E:A3:CD:2C:4A:0D:54:78:76:BA:A6:F3:8C:AB:F6:25;com.cctechsupport.drts.driver",
+    "12-26 02:27:33.627 14918 15206 I Maestro : Skipping invisible child: Google Maps Android API: Authorization failure API Key: SIMULATED-NON-REAL-ANDROID-MAPS-KEY-DO-NOT-USE",
+    "12-26 02:27:33.628 15060 15188 E Google Maps Android API: Authorization: Bearer secret-should-not-appear",
+  ].join("\n");
+
+  const BLANK_BEIGE_PNG = makeTestPng(200, 200, () => [236, 233, 225, 255]);
+  const MAP_ONLY_XML = `<hierarchy rotation="0">
+    <node index="0" class="android.widget.FrameLayout" bounds="[0,0][200,200]">
+      <node index="0" class="android.widget.TextView" text="Google 地圖" bounds="[10,10][190,30]" />
+      <node index="1" class="android.view.View" content-desc="Google Map" bounds="[10,40][190,190]" />
+    </node>
+  </hierarchy>`;
+  const MAP_ONLY_HIERARCHY = inspectAndroidMapHierarchy(MAP_ONLY_XML);
+
+  const expectedSha256 = (data: string | Buffer) =>
+    createHash("sha256").update(data).digest("hex");
+
+  it("parses run-51881031998 logcat diagnostics, ignores Maestro noise, redacts secrets, and rejects AIza keys", () => {
+    const diag = inspectGoogleMapsLogcat(RUN_51881031998_LOGCAT, {
+      logcatPath: "hierarchies/test_key-map-logcat.txt",
+    });
+    expect(diag).toMatchObject({
+      present: true,
+      path: "hierarchies/test_key-map-logcat.txt",
+      sha256: expectedSha256(RUN_51881031998_LOGCAT),
+      authorizationFailure: true,
+      matchedSyntheticKey: true,
+      renderer: "LEGACY",
+      gmsPackageVersion: "231818047",
+      mapsRendererVersion: "203115000",
+    });
+    expect(
+      diag.matchedLines.some((line) => line.includes("Maestro")),
+    ).toBe(false);
+    expect(
+      diag.matchedLines.some((line) => line.includes("Bearer ")),
+    ).toBe(false);
+
+    // Rejects any real-looking AIza key even if logcat mentions it.
+    const aizaLogcat =
+      "E Google Maps Android API: Authorization failure.\nE Google Maps Android API: \tAPI Key: AIzaSyFAKEEXAMPLEKEY000000000000000000";
+    expect(
+      inspectGoogleMapsLogcat(aizaLogcat, {
+        expectedSyntheticKey: "AIzaSyFAKEEXAMPLEKEY000000000000000000",
+      }).matchedSyntheticKey,
+    ).toBe(false);
+
+    // Maestro-only noise does not count as auth failure.
+    const maestroOnly =
+      "I Maestro : Skipping invisible child: Google Maps Android API: Authorization failure API Key: SIMULATED-NON-REAL-ANDROID-MAPS-KEY-DO-NOT-USE";
+    expect(inspectGoogleMapsLogcat(maestroOnly)).toMatchObject({
+      authorizationFailure: false,
+      matchedSyntheticKey: false,
+    });
+
+    expect(inspectGoogleMapsLogcat("")).toMatchObject({
+      present: false,
+      sha256: null,
+      authorizationFailure: false,
+      matchedSyntheticKey: false,
+      renderer: null,
+      gmsPackageVersion: null,
+      mapsRendererVersion: null,
+      matchedLines: [],
+    });
+  });
+
+  it("populates per-marker inspectedEvidence hashes even when markers are unobserved and records synthetic-key auth failure cause", () => {
+    const markers = analyzeAndroidMapMarkers({
+      hierarchyText: MAP_ONLY_XML,
+      hierarchyPath: "hierarchies/test_key.xml",
+      screenshotBuffer: BLANK_BEIGE_PNG,
+      screenshotPath: "screens/test_key_shows_google_map.png",
+      logcatText: RUN_51881031998_LOGCAT,
+      logcatPath: "hierarchies/test_key-map-logcat.txt",
+    });
+    expect(markers.passed).toBe(false);
+    expect(markers.method).toBe("not_observed");
+    expect(markers.unobservedCause).toBe(
+      "synthetic_key_google_maps_authorization_failure",
+    );
+    const expectedEvidence = {
+      hierarchy: {
+        path: "hierarchies/test_key.xml",
+        sha256: expectedSha256(MAP_ONLY_XML),
+      },
+      screenshot: {
+        path: "screens/test_key_shows_google_map.png",
+        sha256: expectedSha256(BLANK_BEIGE_PNG),
+      },
+      logcat: {
+        path: "hierarchies/test_key-map-logcat.txt",
+        sha256: expectedSha256(RUN_51881031998_LOGCAT),
+      },
+    };
+    expect(markers.evidenceFiles).toEqual(expectedEvidence);
+    expect(markers.pickup).toMatchObject({
+      found: false,
+      status: "not_observed",
+      source: "none",
+      evidencePath: null,
+      evidenceSha256: null,
+      inspectedEvidence: expectedEvidence,
+    });
+    expect(markers.dropoff).toMatchObject({
+      found: false,
+      status: "not_observed",
+      source: "none",
+      evidencePath: null,
+      evidenceSha256: null,
+      inspectedEvidence: expectedEvidence,
+    });
+
+    // Without auth failure logcat, cause must NOT claim auth failure.
+    const noAuthMarkers = analyzeAndroidMapMarkers({
+      hierarchyText: MAP_ONLY_XML,
+      hierarchyPath: "hierarchies/test_key.xml",
+      screenshotBuffer: BLANK_BEIGE_PNG,
+      screenshotPath: "screens/test_key_shows_google_map.png",
+      logcatText: "",
+    });
+    expect(noAuthMarkers.passed).toBe(false);
+    expect(noAuthMarkers.unobservedCause).toBe(
+      "unobserved_without_auth_failure",
+    );
+  });
+
+  it("enforces all 8 strict conditions in isKnownSyntheticKeyAuthLimitation", async () => {
+    const { events } = await runFullHappyPath();
+    const authMarkers = analyzeAndroidMapMarkers({
+      hierarchyText: MAP_ONLY_XML,
+      hierarchyPath: "hierarchies/test_key.xml",
+      screenshotBuffer: BLANK_BEIGE_PNG,
+      screenshotPath: "screens/test_key_shows_google_map.png",
+      logcatText: RUN_51881031998_LOGCAT,
+      logcatPath: "hierarchies/test_key-map-logcat.txt",
+    });
+
+    const validLimitationReceipt = buildReceipt({
+      build: makeBuild(),
+      ui: makeAllPassedUi(),
+      events,
+      hierarchies: {
+        noKey: NO_KEY_HIERARCHY,
+        testKey: MAP_ONLY_HIERARCHY,
+      },
+      markers: authMarkers,
+    });
+
+    // Positive: receipt.passed, markers.passed, and scenario 6 passed MUST stay false!
+    expect(validLimitationReceipt.passed).toBe(false);
+    expect(validLimitationReceipt.markers.passed).toBe(false);
+    const s6 = validLimitationReceipt.scenarios.find(
+      (s) => s.scenario === "test_key_shows_google_map",
+    );
+    expect(s6).toMatchObject({
+      passed: false,
+      screen: "passed",
+      server: "failed",
+      mapComponentPassed: true,
+      markerVerificationPassed: false,
+    });
+    expect(validLimitationReceipt.markerVerificationStatus).toBe(
+      "unobserved_synthetic_key_auth_failure",
+    );
+    expect(isKnownSyntheticKeyAuthLimitation(validLimitationReceipt)).toBe(true);
+
+    // Negative 1: 1-of-2 marker found even with auth failure in logcat.
+    const oneMarkerXml = `<hierarchy rotation="0">
+      <node index="0" class="android.widget.FrameLayout" bounds="[0,0][200,200]">
+        <node index="0" class="android.widget.TextView" text="Google 地圖" bounds="[10,10][190,30]" />
+        <node index="1" class="android.view.View" content-desc="Google Map" bounds="[10,40][190,190]">
+          <node index="0" class="android.view.View" content-desc="1. 上車點" bounds="[30,60][70,110]" />
+        </node>
+      </node>
+    </hierarchy>`;
+    const oneMarkerReceipt = buildReceipt({
+      build: makeBuild(),
+      ui: makeAllPassedUi(),
+      events,
+      hierarchies: {
+        noKey: NO_KEY_HIERARCHY,
+        testKey: inspectAndroidMapHierarchy(oneMarkerXml),
+      },
+      markers: analyzeAndroidMapMarkers({
+        hierarchyText: oneMarkerXml,
+        hierarchyPath: "hierarchies/test_key.xml",
+        screenshotBuffer: BLANK_BEIGE_PNG,
+        screenshotPath: "screens/test_key_shows_google_map.png",
+        logcatText: RUN_51881031998_LOGCAT,
+        logcatPath: "hierarchies/test_key-map-logcat.txt",
+      }),
+    });
+    expect(oneMarkerReceipt.markers.pickupFound).toBe(true);
+    expect(oneMarkerReceipt.markers.dropoffFound).toBe(false);
+    expect(oneMarkerReceipt.markerVerificationStatus).toBe("failed");
+    expect(isKnownSyntheticKeyAuthLimitation(oneMarkerReceipt)).toBe(false);
+
+    // Negative 2: missing screenshot evidence.
+    const noScreenReceipt = buildReceipt({
+      build: makeBuild(),
+      ui: makeAllPassedUi(),
+      events,
+      hierarchies: {
+        noKey: NO_KEY_HIERARCHY,
+        testKey: MAP_ONLY_HIERARCHY,
+      },
+      markers: analyzeAndroidMapMarkers({
+        hierarchyText: MAP_ONLY_XML,
+        hierarchyPath: "hierarchies/test_key.xml",
+        screenshotBuffer: null,
+        logcatText: RUN_51881031998_LOGCAT,
+        logcatPath: "hierarchies/test_key-map-logcat.txt",
+      }),
+    });
+    expect(noScreenReceipt.markerVerificationStatus).toBe("failed");
+    expect(isKnownSyntheticKeyAuthLimitation(noScreenReceipt)).toBe(false);
+
+    // Negative 3: missing hierarchy evidence.
+    const noHierarchyReceipt = buildReceipt({
+      build: makeBuild(),
+      ui: makeAllPassedUi(),
+      events,
+      hierarchies: {
+        noKey: NO_KEY_HIERARCHY,
+        testKey: MAP_ONLY_HIERARCHY,
+      },
+      markers: analyzeAndroidMapMarkers({
+        hierarchyText: "",
+        screenshotBuffer: BLANK_BEIGE_PNG,
+        screenshotPath: "screens/test_key_shows_google_map.png",
+        logcatText: RUN_51881031998_LOGCAT,
+        logcatPath: "hierarchies/test_key-map-logcat.txt",
+      }),
+    });
+    expect(noHierarchyReceipt.markerVerificationStatus).toBe("failed");
+    expect(isKnownSyntheticKeyAuthLimitation(noHierarchyReceipt)).toBe(false);
+
+    // Negative 4: missing Authorization failure or logcat hash.
+    const noAuthReceipt = buildReceipt({
+      build: makeBuild(),
+      ui: makeAllPassedUi(),
+      events,
+      hierarchies: {
+        noKey: NO_KEY_HIERARCHY,
+        testKey: MAP_ONLY_HIERARCHY,
+      },
+      markers: analyzeAndroidMapMarkers({
+        hierarchyText: MAP_ONLY_XML,
+        hierarchyPath: "hierarchies/test_key.xml",
+        screenshotBuffer: BLANK_BEIGE_PNG,
+        screenshotPath: "screens/test_key_shows_google_map.png",
+        logcatText: "I Google Maps Android API: Google Play services client version: 18020000",
+        logcatPath: "hierarchies/test_key-map-logcat.txt",
+      }),
+    });
+    expect(noAuthReceipt.markerVerificationStatus).toBe("failed");
+    expect(isKnownSyntheticKeyAuthLimitation(noAuthReceipt)).toBe(false);
+
+    const noLogcatShaReceipt: Receipt = {
+      ...validLimitationReceipt,
+      markers: {
+        ...validLimitationReceipt.markers,
+        googleMapsDiagnostic: {
+          ...validLimitationReceipt.markers.googleMapsDiagnostic,
+          sha256: null,
+        },
+      },
+    };
+    expect(isKnownSyntheticKeyAuthLimitation(noLogcatShaReceipt)).toBe(false);
+
+    // Negative 5: any Scenario 1-5 failed.
+    const s1FailedReceipt = buildReceipt({
+      build: makeBuild(),
+      ui: { ...makeAllPassedUi(), driver_register_and_open_trip: "failed" },
+      events,
+      hierarchies: {
+        noKey: NO_KEY_HIERARCHY,
+        testKey: MAP_ONLY_HIERARCHY,
+      },
+      markers: authMarkers,
+    });
+    expect(s1FailedReceipt.markerVerificationStatus).toBe("failed");
+    expect(isKnownSyntheticKeyAuthLimitation(s1FailedReceipt)).toBe(false);
+
+    // Negative 6: Scenario 6 map component missing.
+    const noMapReceipt = buildReceipt({
+      build: makeBuild(),
+      ui: makeAllPassedUi(),
+      events,
+      hierarchies: {
+        noKey: NO_KEY_HIERARCHY,
+        testKey: NO_KEY_HIERARCHY,
+      },
+      markers: authMarkers,
+    });
+    expect(noMapReceipt.markerVerificationStatus).toBe("failed");
+    expect(isKnownSyntheticKeyAuthLimitation(noMapReceipt)).toBe(false);
+
+    // Negative 7: non-synthetic key mode.
+    const nonSyntheticBuild = makeBuild({
+      builds: {
+        ...(makeBuild().builds as Record<string, unknown>),
+        testKey: {
+          ...((makeBuild().builds as Record<string, Record<string, unknown>>)
+            .testKey),
+          googleMapsKeyMode: "real_key",
+        },
+      },
+    });
+    const nonSyntheticReceipt = buildReceipt({
+      build: nonSyntheticBuild,
+      ui: makeAllPassedUi(),
+      events,
+      hierarchies: {
+        noKey: NO_KEY_HIERARCHY,
+        testKey: MAP_ONLY_HIERARCHY,
+      },
+      markers: authMarkers,
+    });
+    expect(nonSyntheticReceipt.markerVerificationStatus).toBe("failed");
+    expect(isKnownSyntheticKeyAuthLimitation(nonSyntheticReceipt)).toBe(false);
+  });
+
+  it("controls receipt CLI exit code strictly with --allow-synthetic-key-auth-unobserved", async () => {
+    const { events } = await runFullHappyPath();
+    const serviceScript = path.join(
+      ROOT,
+      "tests/e2e/driver-native-android-trip-map/local-service.mjs",
+    );
+    const tmpDir = mkdtempSync(path.join(tmpdir(), "driver-android-receipt-"));
+    try {
+      const buildFile = path.join(tmpDir, "build.json");
+      const screenFile = path.join(tmpDir, "screen-results.tsv");
+      const eventsFile = path.join(tmpDir, "requests.json");
+      const noKeyFile = path.join(tmpDir, "no_key-report.json");
+      const testKeyFile = path.join(tmpDir, "test_key-report.json");
+      const receiptFile = path.join(tmpDir, "receipt.json");
+      const authMarkersFile = path.join(tmpDir, "markers-auth.json");
+      const oneMarkerFile = path.join(tmpDir, "markers-one.json");
+      const noAuthMarkersFile = path.join(tmpDir, "markers-no-auth.json");
+
+      writeFileSync(buildFile, JSON.stringify(makeBuild()));
+      writeFileSync(
+        screenFile,
+        Object.entries(makeAllPassedUi())
+          .map(([k, v]) => `${k}\t${v}`)
+          .join("\n") + "\n",
+      );
+      writeFileSync(eventsFile, JSON.stringify(events));
+      writeFileSync(noKeyFile, JSON.stringify(NO_KEY_HIERARCHY));
+      writeFileSync(testKeyFile, JSON.stringify(MAP_ONLY_HIERARCHY));
+
+      const authMarkers = analyzeAndroidMapMarkers({
+        hierarchyText: MAP_ONLY_XML,
+        hierarchyPath: "hierarchies/test_key.xml",
+        screenshotBuffer: BLANK_BEIGE_PNG,
+        screenshotPath: "screens/test_key_shows_google_map.png",
+        logcatText: RUN_51881031998_LOGCAT,
+        logcatPath: "hierarchies/test_key-map-logcat.txt",
+      });
+      writeFileSync(authMarkersFile, JSON.stringify(authMarkers));
+
+      const oneMarkerXml = `<hierarchy rotation="0">
+        <node index="0" class="android.widget.FrameLayout" bounds="[0,0][200,200]">
+          <node index="0" class="android.widget.TextView" text="Google 地圖" bounds="[10,10][190,30]" />
+          <node index="1" class="android.view.View" content-desc="Google Map" bounds="[10,40][190,190]">
+            <node index="0" class="android.view.View" content-desc="1. 上車點" bounds="[30,60][70,110]" />
+          </node>
+        </node>
+      </hierarchy>`;
+      writeFileSync(
+        oneMarkerFile,
+        JSON.stringify(
+          analyzeAndroidMapMarkers({
+            hierarchyText: oneMarkerXml,
+            hierarchyPath: "hierarchies/test_key.xml",
+            screenshotBuffer: BLANK_BEIGE_PNG,
+            screenshotPath: "screens/test_key_shows_google_map.png",
+            logcatText: RUN_51881031998_LOGCAT,
+            logcatPath: "hierarchies/test_key-map-logcat.txt",
+          }),
+        ),
+      );
+      writeFileSync(
+        noAuthMarkersFile,
+        JSON.stringify(
+          analyzeAndroidMapMarkers({
+            hierarchyText: MAP_ONLY_XML,
+            hierarchyPath: "hierarchies/test_key.xml",
+            screenshotBuffer: BLANK_BEIGE_PNG,
+            screenshotPath: "screens/test_key_shows_google_map.png",
+            logcatText: "",
+          }),
+        ),
+      );
+
+      // Default (without flag): MUST exit 1.
+      const defaultRes = spawnSync(
+        process.execPath,
+        [
+          serviceScript,
+          "receipt",
+          buildFile,
+          screenFile,
+          eventsFile,
+          noKeyFile,
+          testKeyFile,
+          receiptFile,
+          authMarkersFile,
+        ],
+        { encoding: "utf8" },
+      );
+      expect(defaultRes.status).toBe(1);
+
+      // With flag on proven synthetic-key auth failure: exits 0 while receipt.passed stays false.
+      const allowedRes = spawnSync(
+        process.execPath,
+        [
+          serviceScript,
+          "receipt",
+          "--allow-synthetic-key-auth-unobserved",
+          buildFile,
+          screenFile,
+          eventsFile,
+          noKeyFile,
+          testKeyFile,
+          receiptFile,
+          authMarkersFile,
+        ],
+        { encoding: "utf8" },
+      );
+      expect(allowedRes.status).toBe(0);
+      expect(allowedRes.stdout).toContain(
+        "MISSING EVIDENCE (synthetic key auth failure)",
+      );
+      const writtenReceipt = JSON.parse(
+        readFileSync(receiptFile, "utf8"),
+      ) as Receipt;
+      expect(writtenReceipt.passed).toBe(false);
+      expect(writtenReceipt.markers.passed).toBe(false);
+      expect(writtenReceipt.markerVerificationStatus).toBe(
+        "unobserved_synthetic_key_auth_failure",
+      );
+
+      // With flag on 1-of-2 marker missing: MUST STILL exit 1.
+      const oneRes = spawnSync(
+        process.execPath,
+        [
+          serviceScript,
+          "receipt",
+          "--allow-synthetic-key-auth-unobserved",
+          buildFile,
+          screenFile,
+          eventsFile,
+          noKeyFile,
+          testKeyFile,
+          receiptFile,
+          oneMarkerFile,
+        ],
+        { encoding: "utf8" },
+      );
+      expect(oneRes.status).toBe(1);
+
+      // With flag when logcat auth failure is absent: MUST STILL exit 1.
+      const noAuthRes = spawnSync(
+        process.execPath,
+        [
+          serviceScript,
+          "receipt",
+          "--allow-synthetic-key-auth-unobserved",
+          buildFile,
+          screenFile,
+          eventsFile,
+          noKeyFile,
+          testKeyFile,
+          receiptFile,
+          noAuthMarkersFile,
+        ],
+        { encoding: "utf8" },
+      );
+      expect(noAuthRes.status).toBe(1);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -1876,6 +2427,9 @@ describe("structural guardrails for workflow, script, flow, and README", () => {
       expect(script).toContain("inspect-markers");
       expect(script).toContain("markers.json");
       expect(script).toContain("test_key-map-logcat.txt");
+      expect(script).toContain("Skipping invisible child");
+      expect(script).toContain('"$test_key_logcat"');
+      expect(script).toContain("--allow-synthetic-key-auth-unobserved");
       expect(script).not.toContain('node - "$resources"');
     }
     if (existsSync(path.join(ROOT, workflowRel))) {
@@ -1905,6 +2459,8 @@ describe("structural guardrails for workflow, script, flow, and README", () => {
       expect(readme).toContain(BASELINE_ORIGIN_DEV_SHA);
       expect(readme).toContain("ad60ad3705c43ca1c2229b8c24e29a3d534655b7");
       expect(readme).toContain("run-51776470608");
+      expect(readme).toContain("51881031998");
+      expect(readme).toContain("unobserved_synthetic_key_auth_failure");
       expect(readme).toContain("unverified");
     }
   });

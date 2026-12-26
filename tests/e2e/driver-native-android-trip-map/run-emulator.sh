@@ -606,7 +606,8 @@ scenario_test_key_shows_google_map() {
   # so fake-key rendering limits are backed by runtime evidence.
   adb logcat -d | gzip > "$OUT/logcat-test_key_shows_google_map.log.gz" || true
   adb logcat -d |
-    grep -E "Google Maps|GoogleMap|MapsInitializer|Authorization|API_KEY|AIRMap|AirMap|MapView|MapMarker|ReactNative|drts\.driver|gms\.maps|Dynamite|GLSurface|egl" |
+    grep -vE "Maestro[[:space:]]*:|Skipping invisible child" |
+    grep -E "Google Maps|GoogleMap|MapsInitializer|Authorization failure|API Key:|API_KEY|AIRMap|AirMap|MapView|MapMarker|gms\.maps|maps_dynamite|maps_core_dynamite|DynamiteModule|GoogleCertificatesRslt" |
     tail -n 300 > "$OUT/hierarchies/test_key-map-logcat.txt" || true
 }
 
@@ -773,14 +774,20 @@ run_tests() {
   if [[ -f "$OUT/screens/test_key_shows_google_map.png" ]]; then
     test_key_screenshot="$OUT/screens/test_key_shows_google_map.png"
   fi
+  local test_key_logcat="-"
+  if [[ -f "$OUT/hierarchies/test_key-map-logcat.txt" ]]; then
+    test_key_logcat="$OUT/hierarchies/test_key-map-logcat.txt"
+  fi
   node "$SERVICE" inspect-markers \
     "$test_key_hierarchy_raw" \
     "$test_key_screenshot" \
     "$OUT/requests.json" \
-    "$OUT/markers.json" || true
+    "$OUT/markers.json" \
+    "$test_key_logcat" || true
 
   local receipt_rc=0
   node "$SERVICE" receipt \
+    --allow-synthetic-key-auth-unobserved \
     "$WORK/build.json" \
     "$OUT/screen-results.tsv" \
     "$OUT/requests.json" \

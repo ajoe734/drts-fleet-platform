@@ -120,6 +120,10 @@ const GOOGLE_MAP_LABEL = "Google 地圖";
 const APPLE_MAP_LABEL = "Apple 地圖";
 const NO_MAP_PROMPT = "請用下方按鈕開啟導航";
 const SHA256_HEX = /^[0-9a-f]{64}$/i;
+const GOOGLE_MAPS_LOGCAT_DIAGNOSTIC_RE =
+  /Google Maps Android API|MapsInitializer|AirMapRenderer|Google Play services (?:package|maps renderer) version|Authorization failure|API Key:|GoogleCertificatesRslt/i;
+const MAESTRO_LOGCAT_NOISE_RE = /Maestro\s*:|Skipping invisible child/i;
+const SECRET_LOGCAT_LINE_RE = /AIza|Bearer\s+/i;
 
 const NOT_VERIFIED = Object.freeze({
   physicalDevice: "unverified",
@@ -1091,15 +1095,96 @@ function scanAndroidPinClusters(
   };
 }
 
-function emptyMarkerResult(stop) {
+export function inspectGoogleMapsLogcat(
+  logcatText = "",
+  { expectedSyntheticKey = TEST_GOOGLE_MAPS_KEY, logcatPath = null } = {},
+) {
+  const text = typeof logcatText === "string" ? logcatText : "";
+  const present = text.trim().length > 0;
+  const sha256 = present ? sha256Hex(Buffer.from(text, "utf8")) : null;
+  if (!present) {
+    return {
+      present: false,
+      path: logcatPath ?? null,
+      sha256: null,
+      authorizationFailure: false,
+      matchedSyntheticKey: false,
+      renderer: null,
+      gmsPackageVersion: null,
+      mapsRendererVersion: null,
+      matchedLines: [],
+    };
+  }
+
+  const lines = text.split(/\r?\n/);
+  const filteredLines = lines.filter(
+    (line) => !MAESTRO_LOGCAT_NOISE_RE.test(line),
+  );
+  const filteredText = filteredLines.join("\n");
+  const authorizationFailure =
+    /Google Maps Android API[^\n]*Authorization failure/i.test(filteredText);
+
+  const safeExpectedKey =
+    typeof expectedSyntheticKey === "string" ? expectedSyntheticKey.trim() : "";
+  const matchedSyntheticKey =
+    safeExpectedKey.length > 0 &&
+    !safeExpectedKey.startsWith("AIza") &&
+    filteredLines.some(
+      (line) => /API Key:/i.test(line) && line.includes(safeExpectedKey),
+    );
+
+  const rendererMatch =
+    /loadedRenderer:\s*(LEGACY|LATEST)/i.exec(filteredText) ??
+    /AirMapRenderer:\s*(LEGACY|LATEST)/i.exec(filteredText);
+  const gmsMatch = /Google Play services package version:\s*(\d+)/i.exec(
+    filteredText,
+  );
+  const mapsRendererMatch =
+    /Google Play services maps renderer version[^:]*:\s*(\d+)/i.exec(
+      filteredText,
+    );
+
+  const matchedLines = [];
+  for (const line of filteredLines) {
+    if (SECRET_LOGCAT_LINE_RE.test(line)) continue;
+    if (GOOGLE_MAPS_LOGCAT_DIAGNOSTIC_RE.test(line)) {
+      matchedLines.push(line.trim());
+      if (matchedLines.length >= 12) break;
+    }
+  }
+
+  return {
+    present: true,
+    path: logcatPath ?? null,
+    sha256,
+    authorizationFailure,
+    matchedSyntheticKey,
+    renderer: rendererMatch ? rendererMatch[1].toUpperCase() : null,
+    gmsPackageVersion: gmsMatch ? gmsMatch[1] : null,
+    mapsRendererVersion: mapsRendererMatch ? mapsRendererMatch[1] : null,
+    matchedLines,
+  };
+}
+
+function emptyInspectedEvidence() {
+  return {
+    hierarchy: { path: null, sha256: null },
+    screenshot: { path: null, sha256: null },
+    logcat: { path: null, sha256: null },
+  };
+}
+
+function emptyMarkerResult(stop, inspectedEvidence = null) {
   return {
     stop,
     expectedTitle: MARKER_SPECS[stop].title,
     expectedPinColor: MARKER_SPECS[stop].pinColor,
     found: false,
+    status: "not_observed",
     source: "none",
     evidencePath: null,
     evidenceSha256: null,
+    inspectedEvidence: inspectedEvidence ?? emptyInspectedEvidence(),
     label: null,
     bounds: null,
     centroid: null,
@@ -1107,15 +1192,23 @@ function emptyMarkerResult(stop) {
   };
 }
 
-function buildNativeMarkerResult(stop, node, evidencePath, evidenceSha256) {
+function buildNativeMarkerResult(
+  stop,
+  node,
+  evidencePath,
+  evidenceSha256,
+  inspectedEvidence = null,
+) {
   return {
     stop,
     expectedTitle: MARKER_SPECS[stop].title,
     expectedPinColor: MARKER_SPECS[stop].pinColor,
     found: true,
+    status: "verified",
     source: "native_accessibility_node",
     evidencePath,
     evidenceSha256,
+    inspectedEvidence: inspectedEvidence ?? emptyInspectedEvidence(),
     label: node.label,
     bounds: node.bounds,
     centroid: node.centroid,
@@ -1128,15 +1221,18 @@ function buildScreenshotMarkerResult(
   cluster,
   evidencePath,
   evidenceSha256,
+  inspectedEvidence = null,
 ) {
   return {
     stop,
     expectedTitle: MARKER_SPECS[stop].title,
     expectedPinColor: MARKER_SPECS[stop].pinColor,
     found: true,
+    status: "verified",
     source: "screenshot_pin_analysis",
     evidencePath,
     evidenceSha256,
+    inspectedEvidence: inspectedEvidence ?? emptyInspectedEvidence(),
     label: null,
     bounds: cluster.bounds,
     centroid: cluster.centroid,
@@ -1155,6 +1251,8 @@ export function analyzeAndroidMapMarkers({
   hierarchySha256 = null,
   screenshotBuffer = null,
   screenshotPath = null,
+  logcatText = "",
+  logcatPath = null,
   events = [],
   minPinPixels,
   minPinDimensionPx,
@@ -1173,6 +1271,10 @@ export function analyzeAndroidMapMarkers({
   const resolvedScreenshotSha256 = hasScreenshotBuffer
     ? sha256Hex(screenshotBuffer)
     : null;
+
+  const googleMapsDiagnostic = inspectGoogleMapsLogcat(logcatText, {
+    logcatPath,
+  });
 
   const parsedHierarchy =
     hierarchy ?? (hasHierarchyText ? inspectAndroidMapHierarchy(hierarchyText) : null);
@@ -1247,6 +1349,10 @@ export function analyzeAndroidMapMarkers({
       path: screenshotPath ?? null,
       sha256: resolvedScreenshotSha256,
     },
+    logcat: {
+      path: logcatPath ?? null,
+      sha256: googleMapsDiagnostic.sha256,
+    },
   };
 
   const nativeProblems = [];
@@ -1280,19 +1386,23 @@ export function analyzeAndroidMapMarkers({
       separated: true,
       centroidDistancePx: Number(bestDistinctPair.distance.toFixed(1)),
       passed: true,
+      unobservedCause: null,
       pickup: buildNativeMarkerResult(
         "pickup",
         bestDistinctPair.pickup,
         hierarchyPath ?? null,
         resolvedHierarchySha256,
+        evidenceFiles,
       ),
       dropoff: buildNativeMarkerResult(
         "dropoff",
         bestDistinctPair.dropoff,
         hierarchyPath ?? null,
         resolvedHierarchySha256,
+        evidenceFiles,
       ),
       evidenceFiles,
+      googleMapsDiagnostic,
       accessibilityTree,
       screenshotAnalysis: null,
       problems: [],
@@ -1398,19 +1508,23 @@ export function analyzeAndroidMapMarkers({
             separated: true,
             centroidDistancePx: screenshotAnalysis.centroidDistancePx,
             passed: true,
+            unobservedCause: null,
             pickup: buildScreenshotMarkerResult(
               "pickup",
               screenshotAnalysis.pickupLargestCluster,
               screenshotPath ?? null,
               resolvedScreenshotSha256,
+              evidenceFiles,
             ),
             dropoff: buildScreenshotMarkerResult(
               "dropoff",
               screenshotAnalysis.dropoffLargestCluster,
               screenshotPath ?? null,
               resolvedScreenshotSha256,
+              evidenceFiles,
             ),
             evidenceFiles,
+            googleMapsDiagnostic,
             accessibilityTree,
             screenshotAnalysis,
             problems: [],
@@ -1430,8 +1544,8 @@ export function analyzeAndroidMapMarkers({
     }
   }
 
-  let pickupResult = emptyMarkerResult("pickup");
-  let dropoffResult = emptyMarkerResult("dropoff");
+  let pickupResult = emptyMarkerResult("pickup", evidenceFiles);
+  let dropoffResult = emptyMarkerResult("dropoff", evidenceFiles);
 
   if (pickupCandidates.length > 0 && dropoffCandidates.length === 0) {
     pickupResult = buildNativeMarkerResult(
@@ -1439,6 +1553,7 @@ export function analyzeAndroidMapMarkers({
       pickupCandidates[0],
       hierarchyPath ?? null,
       resolvedHierarchySha256,
+      evidenceFiles,
     );
   } else if (dropoffCandidates.length > 0 && pickupCandidates.length === 0) {
     dropoffResult = buildNativeMarkerResult(
@@ -1446,6 +1561,7 @@ export function analyzeAndroidMapMarkers({
       dropoffCandidates[0],
       hierarchyPath ?? null,
       resolvedHierarchySha256,
+      evidenceFiles,
     );
   } else if (bestDistinctPair) {
     pickupResult = buildNativeMarkerResult(
@@ -1453,12 +1569,14 @@ export function analyzeAndroidMapMarkers({
       bestDistinctPair.pickup,
       hierarchyPath ?? null,
       resolvedHierarchySha256,
+      evidenceFiles,
     );
     dropoffResult = buildNativeMarkerResult(
       "dropoff",
       bestDistinctPair.dropoff,
       hierarchyPath ?? null,
       resolvedHierarchySha256,
+      evidenceFiles,
     );
   }
 
@@ -1468,6 +1586,7 @@ export function analyzeAndroidMapMarkers({
       screenshotAnalysis.pickupLargestCluster,
       screenshotPath ?? null,
       resolvedScreenshotSha256,
+      evidenceFiles,
     );
   }
   if (!dropoffResult.found && screenshotAnalysis?.dropoffFound) {
@@ -1476,6 +1595,7 @@ export function analyzeAndroidMapMarkers({
       screenshotAnalysis.dropoffLargestCluster,
       screenshotPath ?? null,
       resolvedScreenshotSha256,
+      evidenceFiles,
     );
   }
 
@@ -1484,6 +1604,20 @@ export function analyzeAndroidMapMarkers({
   }
   if (!dropoffResult.found) {
     problems.push("dropoff marker (2. 下車點) was not observed inside map bounds");
+  }
+
+  const isSyntheticKeyAuthFailure =
+    !pickupResult.found &&
+    !dropoffResult.found &&
+    googleMapsDiagnostic.authorizationFailure &&
+    googleMapsDiagnostic.matchedSyntheticKey;
+  const unobservedCause = isSyntheticKeyAuthFailure
+    ? "synthetic_key_google_maps_authorization_failure"
+    : "unobserved_without_auth_failure";
+  if (isSyntheticKeyAuthFailure) {
+    problems.push(
+      "Google Maps Android API rejected the synthetic non-real test key with Authorization failure (no tiles or markers rendered)",
+    );
   }
 
   const distinctMarkers = Boolean(
@@ -1509,9 +1643,11 @@ export function analyzeAndroidMapMarkers({
     separated,
     centroidDistancePx,
     passed: false,
+    unobservedCause,
     pickup: pickupResult,
     dropoff: dropoffResult,
     evidenceFiles,
+    googleMapsDiagnostic,
     accessibilityTree,
     screenshotAnalysis,
     problems,
@@ -2013,6 +2149,8 @@ function checkTestKeyShowsGoogleMap(events, options = {}) {
       );
     }
   }
+  const mapComponentPassed = read.problems.length === 0;
+  const markerProblemStart = read.problems.length;
   const markers = options.markers ?? null;
   if (!markers) {
     read.problems.push(
@@ -2070,7 +2208,12 @@ function checkTestKeyShowsGoogleMap(events, options = {}) {
       }
     }
   }
-  return finish(read, { order });
+  const markerVerificationPassed = read.problems.length === markerProblemStart;
+  return {
+    ...finish(read, { order }),
+    mapComponentPassed,
+    markerVerificationPassed,
+  };
 }
 
 export const SCENARIOS = Object.freeze({
@@ -2117,11 +2260,106 @@ export function checkScenario(name, events, options = {}) {
     scenario: name,
     acceptance: scenario.acceptance,
     ...result,
+    ...(typeof result.mapComponentPassed === "boolean"
+      ? { mapComponentPassed: result.mapComponentPassed && refused.length === 0 }
+      : {}),
+    ...(typeof result.markerVerificationPassed === "boolean"
+      ? { markerVerificationPassed: result.markerVerificationPassed }
+      : {}),
     passed: result.passed && refused.length === 0,
   };
 }
 
 /* ----------------------------------------------------------------- receipt */
+
+export function isKnownSyntheticKeyAuthLimitation(receipt) {
+  if (!receipt || typeof receipt !== "object") return false;
+  // 1. Receipt must remain failed (never guess pass).
+  if (receipt.passed !== false) return false;
+  // 2. Zero build problems.
+  if (!Array.isArray(receipt.buildProblems) || receipt.buildProblems.length > 0) {
+    return false;
+  }
+  // 3. Test-key build must explicitly be the synthetic non-real key.
+  const testKeyBuild = receipt.builds?.testKey;
+  if (
+    testKeyBuild?.googleMapsKeyMode !== "synthetic_test_key" ||
+    testKeyBuild?.googleMapsKeyMatchesSynthetic !== true
+  ) {
+    return false;
+  }
+  // 4. All 5 other scenarios must exist and pass completely.
+  if (!Array.isArray(receipt.scenarios)) return false;
+  const otherNames = Object.keys(SCENARIOS).filter(
+    (name) => name !== "test_key_shows_google_map",
+  );
+  for (const name of otherNames) {
+    const entry = receipt.scenarios.find((s) => s?.scenario === name);
+    if (
+      !entry ||
+      entry.passed !== true ||
+      entry.screen !== "passed" ||
+      entry.server !== "passed"
+    ) {
+      return false;
+    }
+  }
+  // 5. Scenario 6 screen and map component must pass, only marker verification failed, and no refused host was hit.
+  const testKeyScenario = receipt.scenarios.find(
+    (s) => s?.scenario === "test_key_shows_google_map",
+  );
+  if (
+    !testKeyScenario ||
+    testKeyScenario.screen !== "passed" ||
+    testKeyScenario.mapComponentPassed !== true ||
+    testKeyScenario.markerVerificationPassed !== false ||
+    !Array.isArray(testKeyScenario.problems) ||
+    testKeyScenario.problems.some((problem) =>
+      String(problem).includes("unexpected host was used"),
+    )
+  ) {
+    return false;
+  }
+  // 6. Both markers must be absent (1-of-2 marker missing is ALWAYS rejected).
+  const markers = receipt.markers;
+  if (
+    !markers ||
+    markers.passed !== false ||
+    markers.method !== "not_observed" ||
+    markers.pickupFound !== false ||
+    markers.dropoffFound !== false ||
+    markers.pickup?.found !== false ||
+    markers.dropoff?.found !== false
+  ) {
+    return false;
+  }
+  // 7. Complete hierarchy & screenshot evidence with 0 pickup/dropoff pixels inside mapBounds.
+  const hierarchySha = String(markers.evidenceFiles?.hierarchy?.sha256 ?? "");
+  const screenshotSha = String(markers.evidenceFiles?.screenshot?.sha256 ?? "");
+  const shotAnalysis = markers.screenshotAnalysis;
+  if (
+    !SHA256_HEX.test(hierarchySha) ||
+    !SHA256_HEX.test(screenshotSha) ||
+    !shotAnalysis ||
+    shotAnalysis.skipped === true ||
+    shotAnalysis.pickupGreenPixels !== 0 ||
+    shotAnalysis.dropoffRedPixels !== 0
+  ) {
+    return false;
+  }
+  // 8. Logcat must prove Google Maps Android API Authorization failure for the synthetic key with a SHA-256 hash.
+  const diag = markers.googleMapsDiagnostic;
+  const logcatSha = String(diag?.sha256 ?? "");
+  if (
+    !diag ||
+    diag.authorizationFailure !== true ||
+    diag.matchedSyntheticKey !== true ||
+    !SHA256_HEX.test(logcatSha)
+  ) {
+    return false;
+  }
+  return true;
+}
 
 function defaultUnobservedMarkers() {
   return {
@@ -2132,12 +2370,11 @@ function defaultUnobservedMarkers() {
     separated: false,
     centroidDistancePx: 0,
     passed: false,
+    unobservedCause: "unobserved_without_auth_failure",
     pickup: emptyMarkerResult("pickup"),
     dropoff: emptyMarkerResult("dropoff"),
-    evidenceFiles: {
-      hierarchy: { path: null, sha256: null },
-      screenshot: { path: null, sha256: null },
-    },
+    evidenceFiles: emptyInspectedEvidence(),
+    googleMapsDiagnostic: inspectGoogleMapsLogcat(""),
     accessibilityTree: null,
     screenshotAnalysis: null,
     problems: ["marker verification was not executed"],
@@ -2188,6 +2425,12 @@ export function buildReceipt({
       acceptance: server.acceptance,
       screen,
       server: server.passed ? "passed" : "failed",
+      ...(typeof server.mapComponentPassed === "boolean"
+        ? { mapComponentPassed: server.mapComponentPassed }
+        : {}),
+      ...(typeof server.markerVerificationPassed === "boolean"
+        ? { markerVerificationPassed: server.markerVerificationPassed }
+        : {}),
       problems: server.problems,
       requestSequence: server.sequence,
       passed: screen === "passed" && server.passed,
@@ -2204,7 +2447,8 @@ export function buildReceipt({
     );
   }
 
-  return {
+  const resolvedMarkers = markers ?? defaultUnobservedMarkers();
+  const receipt = {
     schemaVersion: 1,
     task: TASK_ID,
     parentTask: PARENT_TASK_ID,
@@ -2223,7 +2467,8 @@ export function buildReceipt({
       noKey: hierarchies?.noKey ?? null,
       testKey: hierarchies?.testKey ?? null,
     },
-    markers: markers ?? defaultUnobservedMarkers(),
+    markers: resolvedMarkers,
+    markerVerificationStatus: "failed",
     notVerified: { ...NOT_VERIFIED },
     buildProblems,
     scenarios,
@@ -2231,6 +2476,13 @@ export function buildReceipt({
       buildProblems.length === 0 &&
       scenarios.every((scenario) => scenario.passed),
   };
+  receipt.markerVerificationStatus =
+    resolvedMarkers.passed === true
+      ? "verified"
+      : isKnownSyntheticKeyAuthLimitation(receipt)
+        ? "unobserved_synthetic_key_auth_failure"
+        : "failed";
+  return receipt;
 }
 
 /* ----------------------------------------------------------------- service */
@@ -2875,9 +3127,16 @@ function inspectHierarchyCli([inFile, outFile]) {
   );
 }
 
-function inspectMarkersCli([hierarchyFile, screenshotFile, eventsFile, outFile]) {
+function inspectMarkersCli([
+  hierarchyFile,
+  screenshotFile,
+  eventsFile,
+  outFile,
+  logcatFile,
+]) {
   const hierarchyText = readTextIfExists(hierarchyFile);
   const screenshotBuffer = readBufferIfExists(screenshotFile);
+  const logcatText = readTextIfExists(logcatFile);
   const allEvents = readJsonIfExists(eventsFile);
   const events = Array.isArray(allEvents)
     ? allEvents.filter((event) => event.scenario === "test_key_shows_google_map")
@@ -2890,17 +3149,23 @@ function inspectMarkersCli([hierarchyFile, screenshotFile, eventsFile, outFile])
     screenshotFile && screenshotFile !== "-"
       ? `screens/${basename(screenshotFile)}`
       : null;
+  const logcatPath =
+    logcatFile && logcatFile !== "-"
+      ? `hierarchies/${basename(logcatFile)}`
+      : null;
 
   const result = analyzeAndroidMapMarkers({
     hierarchyText,
     hierarchyPath,
     screenshotBuffer,
     screenshotPath,
+    logcatText,
+    logcatPath,
     events,
   });
   writeFileSync(outFile, `${JSON.stringify(result, null, 2)}\n`);
   console.log(
-    `markers: method=${result.method} pickup=${result.pickupFound} dropoff=${result.dropoffFound} distinct=${result.distinctMarkers} separated=${result.separated} passed=${result.passed}`,
+    `markers: method=${result.method} pickup=${result.pickupFound} dropoff=${result.dropoffFound} distinct=${result.distinctMarkers} separated=${result.separated} passed=${result.passed} authFailure=${result.googleMapsDiagnostic.authorizationFailure}`,
   );
 }
 
@@ -2931,15 +3196,25 @@ function parseSchemeIntentCli([
   );
 }
 
-function writeReceiptCli([
-  buildFile,
-  screenResultsFile,
-  eventsFile,
-  noKeyHierarchyFile,
-  testKeyHierarchyFile,
-  receiptFile,
-  markersFile,
-]) {
+function writeReceiptCli(args) {
+  let allowSyntheticKeyAuthUnobserved = false;
+  const positional = [];
+  for (const arg of args) {
+    if (arg === "--allow-synthetic-key-auth-unobserved") {
+      allowSyntheticKeyAuthUnobserved = true;
+    } else {
+      positional.push(arg);
+    }
+  }
+  const [
+    buildFile,
+    screenResultsFile,
+    eventsFile,
+    noKeyHierarchyFile,
+    testKeyHierarchyFile,
+    receiptFile,
+    markersFile,
+  ] = positional;
   const ui = Object.fromEntries(
     readFileSync(screenResultsFile, "utf8")
       .split("\n")
@@ -2966,7 +3241,18 @@ function writeReceiptCli([
         item.problems.map((problem) => `\n     ${problem}`).join(""),
     );
   }
-  if (!receipt.passed) process.exitCode = 1;
+  if (!receipt.passed) {
+    if (
+      allowSyntheticKeyAuthUnobserved &&
+      isKnownSyntheticKeyAuthLimitation(receipt)
+    ) {
+      console.log(
+        `MISSING EVIDENCE (synthetic key auth failure): markers.passed=false, receipt.passed=false, markerVerificationStatus=${receipt.markerVerificationStatus}; exiting 0 solely because Google Maps Android API rejected the synthetic non-real key with Authorization failure and all other checks passed.`,
+      );
+    } else {
+      process.exitCode = 1;
+    }
+  }
 }
 
 if (

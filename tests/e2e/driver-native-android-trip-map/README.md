@@ -73,7 +73,25 @@ To eliminate false passes, `analyzeAndroidMapMarkers` enforces:
 1. **Source alignment (`apps/driver-app/components/driver-trip-map.tsx`)**: pickup marker `1. 上車點` (`driverCanvasTheme.success`, `#34D399` dark / `#0F7B5A` light) and dropoff marker `2. 下車點` (`driverCanvasTheme.danger`, `#F87171` dark / `#B42318` light).
 2. **Priority 1 — Native accessibility nodes (`native_accessibility_node`)**: requires two distinct (`nodeIndex` differs), separated non-text/non-control nodes inside `mapBounds`, rejecting the no-map fallback `pinRow` colon format (`1. 上車點:`, `2. 下車點:`), `TextView`/`Button`/`ImageButton`/`ImageView` spoofing, and single-node double-counting.
 3. **Priority 2 — Map-scoped PNG pin cluster analysis (`screenshot_pin_analysis`)**: runs strictly inside `mapBounds`, masks out `mapOverlayControls` (including Google watermark `ImageView` and in-map buttons with density-scaled padding), scales minimum cluster size/dimension/separation by `max(1, min(scaleX, scaleY), min(width / 420, height / 800))`, and requires two separated contiguous clusters (pickup teal-green and dropoff red).
-4. **Fail closed (`not_observed`)**: if the synthetic-key Android environment cannot render markers (or screenshot/hierarchy evidence is missing), `test_key_shows_google_map` fails and records the exact missing source plus Google Maps logcat excerpt (`hierarchies/test_key-map-logcat.txt`). Never guesses a pass.
+4. **Fail closed (`not_observed`)**: if the synthetic-key Android environment cannot render markers (or screenshot/hierarchy evidence is missing), `markers.passed`, `scenarios[5].passed`, and `receipt.passed` **all remain `false`** — never guessing a pass. `inspectGoogleMapsLogcat` parses the Maestro-filtered `hierarchies/test_key-map-logcat.txt` excerpt and attaches `googleMapsDiagnostic` (`authorizationFailure`, `matchedSyntheticKey`, `renderer`, `gmsPackageVersion`, `mapsRendererVersion`, `sha256`), and each marker object (`pickup` and `dropoff`) records `status` (`verified` / `not_observed`) plus `inspectedEvidence` hashes for `hierarchy`, `screenshot`, and `logcat`.
+
+### Run `51881031998` Forensic Result (SHA `b1162cfd5b80fda012c372594204220fbe5aa030`)
+
+- Scenarios 1–5 (`driver_register_and_open_trip`, `no_key_trip_without_map`, `navigation_web_fallback_all_four`, `navigation_scheme_handler_and_return_action`, `trip_missing_coordinates`) all passed (`screen: passed`, `server: passed`).
+- Scenario 6 (`test_key_shows_google_map`):
+  - `hierarchies/test_key.xml` (`a406ceced0299eec0d7b50499b5b43744393b8e7db240b2b49c15384b2f1f906`): `Google Map` container `[126,838][954,1468]` + Google watermark `ImageView` `[139,1397][297,1455]`, **0** marker accessibility nodes.
+  - `screens/test_key_shows_google_map.png` (`066e6a0683b389319f9782a455c34eb719ff235eefec9b20f6e355c635a27476`): all `507,499` pixels inside `mapBounds` outside the Google watermark logo are a single uniform beige color `(236, 233, 225)` (`#ECE9E1`) — 0 pickup green pixels, 0 dropoff red pixels.
+  - `logcat-test_key_shows_google_map.log.gz` (`f68203fa1f045a174a32406f5c26be0847af3ad5096587f025531c7bccc34cf1`): `MapsInitializer: loadedRenderer: LEGACY` (`maps_dynamite:203115000`, GMS `231818047`) logged `Google Maps Android API: Authorization failure.` for `API Key: SIMULATED-NON-REAL-ANDROID-MAPS-KEY-DO-NOT-USE` (`5E:8F:16:06:2E:A3:CD:2C:4A:0D:54:78:76:BA:A6:F3:8C:AB:F6:25;com.cctechsupport.drts.driver`). Because the Google Maps SDK blanks the canvas on `Authorization failure`, neither tiles nor marker overlays render under the synthetic key.
+  - Secondary note: whether `react-native-maps@1.20.1` with `newArchEnabled=true` renders markers cleanly under a valid Google Maps key cannot be verified with a synthetic key and stays `unverified` for the parent task.
+
+### `markerVerificationStatus` & Workflow Exit Contract
+
+`receipt.json` records `markerVerificationStatus`:
+- `"verified"`: both distinct, separated markers passed verification (`markers.passed === true` and `receipt.passed === true`).
+- `"unobserved_synthetic_key_auth_failure"`: `markers.passed === false` and `receipt.passed === false`, **and** all 8 strict conditions of `isKnownSyntheticKeyAuthLimitation(receipt)` hold (zero build problems, `synthetic_test_key` mode matching the synthetic key, all 5 other scenarios completely passed, Scenario 6 screen and map component passed with only marker verification failing and no refused hosts, **both** markers absent — 1-of-2 missing is always rejected, complete hierarchy and screenshot evidence with 0 pickup/dropoff pixels inside `mapBounds`, and logcat proving `Google Maps Android API: Authorization failure` for the synthetic key with a valid SHA-256 hash).
+- `"failed"`: any other failure (including 1-of-2 markers missing, missing screenshot/hierarchy/logcat evidence, missing auth failure proof, or any Scenario 1–5 / map-component / build / host failure).
+
+By default, `local-service.mjs receipt` exits `1` whenever `receipt.passed === false`. Only `run-emulator.sh` passes `--allow-synthetic-key-auth-unobserved` so the hosted workflow exits `0` solely when `isKnownSyntheticKeyAuthLimitation(receipt)` is `true`, while still leaving `markers.passed`, `scenarios[5].passed`, and `receipt.passed` as `false` and printing a prominent `MISSING EVIDENCE (synthetic key auth failure)` warning.
 
 ## Offline Checks
 
