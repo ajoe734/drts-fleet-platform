@@ -27,7 +27,11 @@ import { VoiceApiClient } from "../../../apps/voice-media-worker/src/server/voic
  * is virtual, so a 20 s ring costs no real time.
  */
 vi.mock("node:timers/promises", () => {
-  const delay = (ms: number, value?: unknown, options?: { signal?: AbortSignal }) =>
+  const delay = (
+    ms: number,
+    value?: unknown,
+    options?: { signal?: AbortSignal },
+  ) =>
     new Promise((resolve, reject) => {
       const signal = options?.signal;
       if (signal?.aborted) return reject(signal.reason);
@@ -90,7 +94,6 @@ function database() {
   type State = typeof committed;
   /** What another connection could have read, at each change. */
   const history: Array<{
-    at: number;
     owner: unknown;
     dialog: unknown;
     lease: unknown;
@@ -109,12 +112,15 @@ function database() {
       queue: item?.queue_status,
       handoff: item?.handoff_status,
     };
-    const { at: _, ...last } = history.at(-1) ?? { at: 0 };
-    if (JSON.stringify(seen) !== JSON.stringify(last))
-      history.push({ at: Date.now(), ...seen });
+    const last = history.at(-1);
+    if (JSON.stringify(seen) !== JSON.stringify(last)) history.push(seen);
   };
 
-  const answer = (state: State, text: string, values: readonly unknown[]): Row[] => {
+  const answer = (
+    state: State,
+    text: string,
+    values: readonly unknown[],
+  ): Row[] => {
     const { session, handoffs } = state;
     if (text.startsWith("SELECT * FROM voice.session WHERE"))
       return values[0] === SESSION ? [{ ...session }] : [];
@@ -161,8 +167,11 @@ function database() {
       return [{ call_id: "call-1", brand_id: "brand", bound_order_id: null }];
     if (text.startsWith("INSERT INTO voice.work_item")) return [];
     if (text.startsWith("INSERT INTO voice.handoff")) {
-      const open = handoffs.some(({ state: s }) => s !== "abandoned" && s !== "completed");
-      if (open) throw new Error("duplicate key: one active handoff per session");
+      const open = handoffs.some(
+        ({ state: s }) => s !== "abandoned" && s !== "completed",
+      );
+      if (open)
+        throw new Error("duplicate key: one active handoff per session");
       handoffs.push({
         handoff_id: values[0],
         voice_session_id: values[1],
@@ -197,12 +206,15 @@ function database() {
       const [, assignments] = /SET (.*) WHERE handoff_id = \$1/.exec(text)!;
       for (const assignment of assignments!.split(/,(?![^(]*\))/)) {
         const match =
-          /^\s*(\w+) = (COALESCE\()?\$(\d+)(?:::\w+)?(?:, \w+\))?\s*$/.exec(assignment);
+          /^\s*(\w+) = (COALESCE\()?\$(\d+)(?:::\w+)?(?:, \w+\))?\s*$/.exec(
+            assignment,
+          );
         if (!match) throw new Error(`Unexpected assignment: ${assignment}`);
         const [, column, coalesce, index] = match;
         const value = values[Number(index) - 1];
         if (coalesce && value === null) continue;
-        item[column!] = column === "summary" ? JSON.parse(String(value)) : value;
+        item[column!] =
+          column === "summary" ? JSON.parse(String(value)) : value;
       }
       return [{ ...item }];
     }
@@ -212,7 +224,9 @@ function database() {
         .map((item) => ({ ...item }));
     if (text.startsWith("SELECT * FROM voice.handoff WHERE voice_session_id"))
       return handoffs
-        .filter(({ state: s }) => ["queued", "claimed", "active"].includes(String(s)))
+        .filter(({ state: s }) =>
+          ["queued", "claimed", "active"].includes(String(s)),
+        )
         .map((item) => ({ ...item }));
     if (text.startsWith("SELECT handoff.* FROM voice.handoff"))
       return handoffs
@@ -263,7 +277,8 @@ function database() {
             publish(draft!);
             end();
           } else if (sql === "ROLLBACK") end();
-          else if (!sql.startsWith("SET LOCAL")) return run(draft!, sql, values);
+          else if (!sql.startsWith("SET LOCAL"))
+            return run(draft!, sql, values);
           return { rows: [], rowCount: 0 };
         },
       };
@@ -275,8 +290,11 @@ function database() {
     session: () => committed.session,
     item: (id?: string) =>
       id
-        ? committed.handoffs.find(({ handoff_id: handoffId }) => handoffId === id)!
+        ? committed.handoffs.find(
+            ({ handoff_id: handoffId }) => handoffId === id,
+          )!
         : committed.handoffs.at(-1)!,
+    legEnded: () => committed.legEndedAt !== null,
     closed: () => committed.events.some((e) => e.event_type === "call.ended"),
     /** The caller says something: the revision moves, the lease does not. */
     callerSpeaks: () =>
@@ -322,7 +340,7 @@ function api() {
     actorType: "system",
     principalId: WORKLOAD,
     scopes: ["voice:capability:issue"],
-  } as NonNullable<Parameters<VoiceBookingController["getSession"]>[1]>;
+  } as NonNullable<Parameters<VoiceBookingController["reservePbxHandoff"]>[1]>;
   const capability = (leaseEpoch: number) =>
     JSON.stringify({
       voiceSessionId: SESSION,
@@ -458,11 +476,17 @@ async function connect(
     /** Repeats this exact request, as a copy that arrives late would. */
     replay(): Promise<{ status: number; data: unknown }>;
   }> = [];
-  const intercept = new Map<string, (send: () => Promise<Response>) => Promise<Response>>();
+  const intercept = new Map<
+    string,
+    (send: () => Promise<Response>) => Promise<Response>
+  >();
   const seats: Seat[] = [];
   const channels = new Map<string, Row>();
   const bridges = new Map<string, Set<string>>();
-  const relays: Array<{ socket: ReturnType<typeof socket>; channelId: string }> = [];
+  const relays: Array<{
+    socket: ReturnType<typeof socket>;
+    channelId: string;
+  }> = [];
   const carrierHangups: number[] = [];
   const carrier = {
     id: CARRIER,
@@ -471,7 +495,8 @@ async function connect(
     state: "Up",
   };
   channels.set(CARRIER, carrier);
-  const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const wait = (ms: number) =>
+    new Promise((resolve) => setTimeout(resolve, ms));
   const emit = (event: Row) =>
     gateway.controller.handleEvent({ application: "voice", ...event } as never);
 
@@ -541,11 +566,15 @@ async function connect(
         const data = searchParams.get("data")!;
         const channel: Row = {
           id: relayId ?? "1798052089.1",
-          name: relayId ? `WebSocket/INCOMING/0x${relays.length + 1}` : MEDIA_CHANNEL,
+          name: relayId
+            ? `WebSocket/INCOMING/0x${relays.length + 1}`
+            : MEDIA_CHANNEL,
           creationtime: new Date(Date.now()).toISOString(),
           state: "Up",
           channelvars: {
-            MEDIA_WEBSOCKET_CONNECTION_ID: relayId ? `relay-${relays.length + 1}` : "media",
+            MEDIA_WEBSOCKET_CONNECTION_ID: relayId
+              ? `relay-${relays.length + 1}`
+              : "media",
           },
         };
         channels.set(String(channel.id), channel);
@@ -577,7 +606,8 @@ async function connect(
         const linger = seat ? (options.lingerMs?.[index] ?? 0) : 0;
         if (seat) {
           seat.hangups.push(Date.now());
-          if (seat.hangups.length > 1) return new Response(null, { status: 204 });
+          if (seat.hangups.length > 1)
+            return new Response(null, { status: 204 });
         }
         if (linger === 0) remove(id!);
         else if (Number.isFinite(linger)) setTimeout(() => remove(id!), linger);
@@ -614,7 +644,8 @@ async function connect(
           operation,
           body,
           lease: credential
-            ? (JSON.parse(credential.replace(/^Bearer /, "")).leaseEpoch as number)
+            ? (JSON.parse(credential.replace(/^Bearer /, ""))
+                .leaseEpoch as number)
             : undefined,
           status: 0,
           replay: execute,
@@ -669,7 +700,9 @@ async function connect(
       setTimeout(() => {
         relay.socket.fire("open");
         if (!options.muteRelay?.())
-          relay.socket.fire("message", { data: greeting(connectionId, channel) });
+          relay.socket.fire("message", {
+            data: greeting(connectionId, channel),
+          });
         void emit({ type: "StasisStart", channel, args: [data] });
       }, REPLY_MS);
       return relay.socket as never;
@@ -751,7 +784,8 @@ async function connect(
       sent(operation).filter(({ status }) => status === 200),
     /** Frames the caller heard from `from` between two times. */
     frames: (from: "ai" | "seat", since = 0, until = Infinity) =>
-      heard.filter((f) => f.from === from && f.at >= since && f.at < until).length,
+      heard.filter((f) => f.from === from && f.at >= since && f.at < until)
+        .length,
     /** The caller's voice reaches the AI. */
     aiListens: () => {
       const listener = vi.fn();
@@ -794,7 +828,13 @@ async function until(done: () => unknown, limitMs = 5_000) {
 beforeEach(() => {
   vi.useFakeTimers({
     now: new Date("2026-12-25T18:54:50Z"),
-    toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"],
+    toFake: [
+      "setTimeout",
+      "clearTimeout",
+      "setInterval",
+      "clearInterval",
+      "Date",
+    ],
   });
   vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
     const controller = new AbortController();
@@ -849,7 +889,10 @@ describe("nobody answers", () => {
         status: "queued",
         canCancel: true,
       });
-      expect(call.session()).toMatchObject({ control_owner: "ai", lease_epoch: 0 });
+      expect(call.session()).toMatchObject({
+        control_owner: "ai",
+        lease_epoch: 0,
+      });
       expectNothingLeftOver(call);
 
       // An operator can take the same caller again, and that rings.
@@ -951,7 +994,9 @@ describe("the caller withdraws while the phone rings", () => {
     await until(() => seat.goneAt !== undefined, NOTICED_MS);
     await pass(RING_MS);
 
-    expect(await call.status(handoffRef)).toMatchObject({ status: "cancelled" });
+    expect(await call.status(handoffRef)).toMatchObject({
+      status: "cancelled",
+    });
     expect(call.session()).toMatchObject({
       control_owner: "ai",
       dialog_state: "collecting",
@@ -1051,8 +1096,13 @@ describe("the caller withdraws while the phone rings", () => {
     await until(() => seat.goneAt !== undefined, NOTICED_MS);
     await pass(NEXT_POLL_MS);
 
-    expect(call.sent("pbx-takeover").map(({ status }) => status)).toEqual([409]);
-    expect(call.session()).toMatchObject({ control_owner: "ai", lease_epoch: 0 });
+    expect(call.sent("pbx-takeover").map(({ status }) => status)).toEqual([
+      409,
+    ]);
+    expect(call.session()).toMatchObject({
+      control_owner: "ai",
+      lease_epoch: 0,
+    });
     expect(call.frames("seat")).toBe(0);
     expect(call.aiListens()).toBe(true);
     expectNothingLeftOver(call);
@@ -1077,7 +1127,9 @@ describe("the caller withdraws while the phone rings", () => {
       errorCode: "TOO_LATE_CONNECTING",
     });
     await until(() => call.accepted("pbx-media-ack").length === 1);
-    expect(await call.status(handoffRef)).toMatchObject({ status: "connected" });
+    expect(await call.status(handoffRef)).toMatchObject({
+      status: "connected",
+    });
   });
 
   it("does not take the caller's own words or a failed read for a withdrawal", async () => {
@@ -1111,56 +1163,116 @@ describe("the caller withdraws while the phone rings", () => {
     expect(reasons(call).filter(([status]) => status === 200)).toEqual([]);
     expect(call.bridges.size).toBe(0);
   });
+
+  it.each(["withdraws", "hangs up"])(
+    "ends the wait once when the caller %s first and does the other right after",
+    async (first) => {
+      const call = await connect();
+      const { handoffRef, seat } = await call.ring();
+      if (first === "hangs up") {
+        call.hangUp();
+        await until(() => call.closed());
+      }
+      const withdrawal = await call.withdraw(handoffRef);
+      if (first === "withdraws") call.hangUp();
+      await pass(NEXT_POLL_MS);
+
+      // A caller who withdrew talks with the AI: its own ending of the call
+      // closes the session, and the hangup only records the end of the line.
+      const withdrew = first === "withdraws";
+      expect(withdrawal.ok).toBe(withdrew);
+      expect(call.legEnded()).toBe(true);
+      expect(call.session().dialog_state).toBe(
+        withdrew ? "collecting" : "closed",
+      );
+      expect(call.item(handoffRef).queue_status).toBe(
+        withdrew ? "cancelled" : "caller_dropped",
+      );
+      expect(await call.status(handoffRef)).toMatchObject({ canCancel: false });
+      expect(seat.goneAt).toBeDefined();
+      expect(reasons(call)).toEqual([]);
+      expect(call.seats).toHaveLength(1);
+      expect(call.bridges.size).toBe(0);
+    },
+  );
 });
 
 describe("the phone is picked up but its media does not start", () => {
   /** The AI is silent from the takeover until the phone has gone. */
-  function expectOneVoice(call: Awaited<ReturnType<typeof connect>>, seat: Seat) {
+  function expectOneVoice(
+    call: Awaited<ReturnType<typeof connect>>,
+    seat: Seat,
+  ) {
     const takeover = call.accepted("pbx-takeover").at(-1)!.at;
     expect(call.frames("ai", takeover + 100, seat.goneAt)).toBe(0);
     expect(call.frames("seat")).toBe(0);
   }
 
-  it("returns the caller to the AI under a new lease when no bridge can be made", async () => {
-    let mute = true;
-    const call = await connect({ lingerMs: [300], muteRelay: () => mute });
-    const { handoffRef, seat } = await call.ring();
-    seat.answer();
-    await until(() => call.accepted("pbx-takeover").length === 1);
-    await pass(2_000);
-    expect(await call.status(handoffRef)).toMatchObject({ status: "connecting" });
-    expect(call.aiListens()).toBe(false);
+  it.each(["", ", once, although the reply is lost"])(
+    "returns the caller to the AI under a new lease when no bridge can be made%s",
+    async (lost) => {
+      let mute = true;
+      const call = await connect({ lingerMs: [300], muteRelay: () => mute });
+      if (lost)
+        call.intercept.set("pbx-dial-failure", async (send) => {
+          await send();
+          call.intercept.delete("pbx-dial-failure");
+          throw new Error("reply lost");
+        });
+      const { handoffRef, seat } = await call.ring();
+      seat.answer();
+      await until(() => call.accepted("pbx-takeover").length === 1);
+      await pass(2_000);
+      expect(await call.status(handoffRef)).toMatchObject({
+        status: "connecting",
+      });
+      expect(call.aiListens()).toBe(false);
 
-    await until(() => call.sent("pbx-dial-failure").length > 0, 15_000);
-    expect(call.sent("pbx-dial-failure")[0]!.at).toBeGreaterThanOrEqual(seat.goneAt!);
-    await pass(NEXT_POLL_MS);
+      await until(() => call.sent("pbx-dial-failure").length > 0, 15_000);
+      expect(call.sent("pbx-dial-failure")[0]!.at).toBeGreaterThanOrEqual(
+        seat.goneAt!,
+      );
+      await pass(NEXT_POLL_MS * 2);
 
-    expect(reasons(call)).toEqual([[200, "setup_failed"]]);
-    expect(call.session()).toMatchObject({
-      control_owner: "ai",
-      dialog_state: "handoff_wait",
-      conversation_mode: "handoff_wait",
-      lease_epoch: 2,
-    });
-    expect(await call.status(handoffRef)).toMatchObject({
-      status: "recovering",
-      canCancel: true,
-      mediaAcked: false,
-    });
-    expectOneVoice(call, seat);
-    expect(call.aiListens()).toBe(true);
-    expect(call.frames("ai", Date.now() - 200)).toBeGreaterThan(5);
-    expect(call.sent("pbx-media-ack")).toEqual([]);
-    expectNothingLeftOver(call);
+      expect(reasons(call)).toEqual(
+        lost
+          ? [
+              [200, "setup_failed"],
+              [409, "setup_failed"],
+            ]
+          : [[200, "setup_failed"]],
+      );
+      expect(call.session()).toMatchObject({
+        control_owner: "ai",
+        dialog_state: "handoff_wait",
+        conversation_mode: "handoff_wait",
+        lease_epoch: 2,
+      });
+      expect(await call.status(handoffRef)).toMatchObject({
+        status: "recovering",
+        canCancel: true,
+        mediaAcked: false,
+      });
+      expectOneVoice(call, seat);
+      expect(call.aiListens()).toBe(true);
+      expect(call.frames("ai", Date.now() - 200)).toBeGreaterThan(5);
+      expect(call.sent("pbx-media-ack")).toEqual([]);
+      expectNothingLeftOver(call);
 
-    // The next operator reaches the caller under the leases that follow.
-    mute = false;
-    await call.claim();
-    (await call.rings(2)).answer();
-    await until(() => call.accepted("pbx-media-ack").length === 1);
-    expect(call.session()).toMatchObject({ control_owner: "human", lease_epoch: 4 });
-    expect(await call.status(handoffRef)).toMatchObject({ status: "connected" });
-  });
+      // The next operator reaches the caller under the leases that follow.
+      mute = false;
+      await call.claim();
+      (await call.rings(2)).answer();
+      await until(() => call.accepted("pbx-media-ack").length === 1);
+      expect(call.session()).toMatchObject({
+        control_owner: "human",
+        lease_epoch: 4,
+      });
+      expect(await call.status(handoffRef)).toMatchObject({
+        status: "connected",
+      });
+    },
+  );
 
   it.each(["", " and the reply to the drop is lost"])(
     "returns the caller to the AI when the relay breaks after the owner changed%s",
@@ -1220,7 +1332,10 @@ describe("the phone is picked up but its media does not start", () => {
       (await call.rings(2)).answer();
       await until(() => call.accepted("pbx-media-ack").length === 1);
       expect(call.item(handoffRef).bridge_attempts).toBe(2);
-      expect(call.session()).toMatchObject({ control_owner: "human", lease_epoch: 5 });
+      expect(call.session()).toMatchObject({
+        control_owner: "human",
+        lease_epoch: 5,
+      });
     },
   );
 
@@ -1253,9 +1368,13 @@ describe("the phone is picked up but its media does not start", () => {
       mediaAcked: false,
     });
     expect((await firstAck!.replay()).status).toBe(409);
-    expect(await call.status(handoffRef)).toMatchObject({ status: "connecting" });
+    expect(await call.status(handoffRef)).toMatchObject({
+      status: "connecting",
+    });
     await until(() => call.accepted("pbx-media-ack").length === 2);
-    expect(await call.status(handoffRef)).toMatchObject({ status: "connected" });
+    expect(await call.status(handoffRef)).toMatchObject({
+      status: "connected",
+    });
   });
 
   it("closes the call when the caller hangs up before the media starts", async () => {

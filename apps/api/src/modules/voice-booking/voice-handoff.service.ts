@@ -455,9 +455,16 @@ export function resolvePublicHandoffStatus(
 
 function isPublicHandoffCancellable(
   status: VoiceHandoffPublicStatus,
-  session: Pick<VoiceSessionRecord, "controlOwner"> | null | undefined,
+  session:
+    | Pick<VoiceSessionRecord, "controlOwner" | "dialogState">
+    | null
+    | undefined,
 ): boolean {
-  if (session && session.controlOwner !== "ai") return false;
+  if (
+    session &&
+    (session.controlOwner !== "ai" || session.dialogState === "closed")
+  )
+    return false;
   return (
     status === "requested" ||
     status === "queued" ||
@@ -1273,12 +1280,13 @@ export class VoiceHandoffService {
           executor,
           executor !== undefined,
         );
-        if (!session) {
+        // A late withdrawal must not open a call again that has ended.
+        if (!session || session.dialogState === "closed") {
           return {
             result: {
               ok: false as const,
               errorCode: "RESOURCE_NOT_ACCESSIBLE" as const,
-              message: "Session not found.",
+              message: "Session not found or already ended.",
             },
             next: null,
           };
