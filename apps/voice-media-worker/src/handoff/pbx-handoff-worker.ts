@@ -4,10 +4,11 @@ import type {
   PbxHandoffCallbackConsent,
   PbxHandoffCallbackPrompt,
 } from "../pbx/pbx-gateway";
-import type {
-  PbxDialFailure,
-  PbxHandoffReservation,
-  VoiceApiClient,
+import {
+  type PbxDialFailure,
+  type PbxHandoffReservation,
+  VoiceApiError,
+  type VoiceApiClient,
 } from "../server/voice-api-client";
 
 type HandoffGateway = Pick<
@@ -24,7 +25,14 @@ type HandoffGateway = Pick<
   | "discardHumanHandoffLeg"
   | "collectHandoffCallbackConsent"
 > &
-  Partial<Pick<PbxGateway, "rebindReservedHumanHandoff">>;
+  Partial<
+    Pick<
+      PbxGateway,
+      | "rebindReservedHumanHandoff"
+      | "reopenWaitingCallAudio"
+      | "retireHumanHandoffLeg"
+    >
+  >;
 type HandoffApi = Pick<
   VoiceApiClient,
   "getSession" | "issueCapability" | "reportPbxDialFailure"
@@ -46,6 +54,13 @@ export interface PbxHandoffCallbackPort {
     signal: AbortSignal,
   ): Promise<void>;
 }
+
+/** The API read this attempt and it is over, unlike a reply that got lost. */
+const REFUSED_REPORTS = new Set([
+  "VOICE_SESSION_NOT_OWNER",
+  "VOICE_HANDOFF_IDENTITY_MISMATCH",
+  "VOICE_HANDOFF_INVALID_STATE",
+]);
 
 interface AttachedCall {
   attached: boolean;
@@ -115,6 +130,12 @@ async function processHandoff(
   // only legacy handoff_pending / connecting fences immediately.
   if (!isWaitingHandoff && !gateway.fencePendingHumanHandoff(voiceSessionId))
     return "wait";
+  // The API returned a failed takeover to the AI.
+  if (
+    isWaitingHandoff &&
+    gateway.reopenWaitingCallAudio?.(voiceSessionId) === false
+  )
+    return "wait";
 
   const coordinator = await capabilityFor(session.leaseEpoch);
   await gateway.bindPbxCarrierRecovery(
@@ -140,11 +161,15 @@ async function processHandoff(
           unanswered = true;
           break;
         }
-      } catch {
+      } catch (error) {
         // The same exact attempt and outcome can be retried after a lost reply.
+        if (error instanceof VoiceApiError && REFUSED_REPORTS.has(error.code))
+          break;
       }
     }
-    if (!unanswered || signal.aborted) return "finished" as const;
+    if (signal.aborted) return "finished" as const;
+    // The caller may have withdrawn and can ask again: keep looking.
+    if (!unanswered) return "wait" as const;
     if (!callback || (reason !== "busy" && reason !== "no_answer"))
       return "wait" as const;
     return await promptForCallback(
@@ -171,13 +196,11 @@ async function processHandoff(
       signal,
     );
   }
+  if (outcome.status === "withdrawn") return "wait";
   if (outcome.status !== "answered") {
-    if (!outcome.reservation) return "wait";
-    if (
-      outcome.status === "caller_ended" ||
-      outcome.status === "dial_in_progress"
-    )
-      return "finished";
+    if (!outcome.reservation || outcome.status === "dial_in_progress")
+      return "wait";
+    if (outcome.status === "caller_ended") return "finished";
     return reportFailure(outcome.reservation, outcome.status);
   }
   const { leg, reservation } = outcome;
@@ -237,6 +260,9 @@ async function processHandoff(
     const prepared = await gateway.prepareHumanHandoffMedia(leg, signal);
     if (signal.aborted) return "finished";
     if (!prepared) {
+      // This report returns the caller to the AI: the phone must have gone.
+      // Otherwise the next poll retires the recorded channel.
+      if ((await gateway.retireHumanHandoffLeg?.(leg)) === false) return "wait";
       return await reportFailure(
         activeReservation,
         "setup_failed",
@@ -386,7 +412,11 @@ export function attachPbxHandoffWorker(
   };
   gateway.on("call.media_attached", attached);
   gateway.on("media.ready", ready);
-  const queueEvents = ["handoff.redispatched", "handoff.attempt_retired"];
+  const queueEvents = [
+    "handoff.redispatched",
+    "handoff.attempt_retired",
+    "handoff.recovery_needed",
+  ];
   for (const event of queueEvents) gateway.on(event, resume);
   for (const event of ["call.ended", "call.rejected", "media.closed"])
     gateway.on(event, ended);
