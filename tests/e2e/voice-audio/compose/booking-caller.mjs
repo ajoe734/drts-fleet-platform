@@ -78,19 +78,42 @@ const dropoff = "示例市南港區園區街3號";
 // These place IDs are also used by full-booking/maps.mjs for Zhongli.
 // Never use readSlot.route_matches or an ASR keyword alone as a route check.
 function matchesRequest(p) {
-  function matchesStop(stop, placeId, address) {
+  function matchesStop(stop, placeId, address, descriptions) {
     const a = stop?.address;
+    const plan = stop?.pickupPlan;
+    const note = plan?.passengerDescription ?? "";
+    // VoiceLocationService keeps the provider address and appends the
+    // passenger's description to the driver address. spokenNotes omits
+    // roads already in the address, but retains the park at the destination.
+    const spoken = note && address === dropoff ? [note] : [];
     return (
       a?.placeId === placeId &&
-      (a.address ?? a.normalizedAddress) === address &&
-      (a.normalizedAddress == null || a.normalizedAddress === address)
+      (stop.placeId === undefined || stop.placeId === placeId) &&
+      a.normalizedAddress === address &&
+      descriptions.includes(note) &&
+      a.address === address + (note ? "（乘客描述：" + note + "）" : "") &&
+      (!plan ||
+        (plan.readback?.address === address &&
+          isDeepStrictEqual(
+            plan.readback.notes?.map((n) => n.text),
+            spoken,
+          )))
     );
   }
   return (
     p?.timing?.mode === "on_demand" &&
     p.passengerCount === 1 &&
-    matchesStop(p.pickupLocation, "audio-pickup", pickup) &&
-    matchesStop(p.dropoffLocation, "audio-dropoff", dropoff) &&
+    matchesStop(p.pickupLocation, "audio-pickup", pickup, [
+      "",
+      "道路：松壽路",
+    ]) &&
+    matchesStop(p.dropoffLocation, "audio-dropoff", dropoff, [
+      "",
+      "南港軟體園區二期",
+      "示例南港軟體園區二期",
+      "地標：南港軟體園區二期",
+      "地標：示例南港軟體園區二期",
+    ]) &&
     p.productPreference === "ordinary_taxi" &&
     p.luggageCount === 0 &&
     p.luggageSize === "standard" &&
@@ -128,13 +151,14 @@ function words(text) {
   return text
     .normalize("NFKC")
     .replace(/./gu, (c) => variants[c] ?? c)
-    .replace(/[\s。，、！？：,.!?:]/gu, "")
+    .replace(/[\s。，、！？：,.!?:()]/gu, "")
     .replace(/二十號/gu, "20號")
     .replace(/三號/gu, "3號")
     .replace(/一位/gu, "1位");
 }
 
-function checkSummary(script, heard, answer) {
+function checkSummary(proposal, heard, answer) {
+  const script = proposal.authoritativeReadback;
   if (
     !present(script) ||
     /[0-9][.,][0-9]/u.test(heard) ||
@@ -146,12 +170,15 @@ function checkSummary(script, heard, answer) {
   // words on behalf of the booking service, even for a valid armed slot.
   // A refusal can stop the booking even if the rate was omitted.
   if (answer === "confirm" && !text.includes("預估費率")) return "missing_rate";
+  const note =
+    proposal.payload.dropoffLocation.pickupPlan?.passengerDescription;
   const stops = new RegExp(
     "^(?:請確認本次)?即時叫車上車(?:地點)?" +
       pickup +
       "(?:下車(?:地點)?|目的地)" +
       dropoff +
-      "(?:\\(乘客描述(?:示例)?南港軟體園區二期\\))?乘客1位" +
+      (note ? "乘客描述" + words(note) : "") +
+      "乘客1位" +
       "(?:預估費率(?:依跳表計費|按表計費))?(?:如果資料正確請告訴我確認|請問正確嗎)$",
     "u",
   );
@@ -530,7 +557,7 @@ function bind(
         Object.assign(row, relation("correct"));
         return "wrong_booking";
       }
-      const reason = checkSummary(p.authoritativeReadback, question, answer);
+      const reason = checkSummary(p, question, answer);
       if (reason) {
         Object.assign(
           row,
