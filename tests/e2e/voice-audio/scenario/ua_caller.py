@@ -241,7 +241,8 @@ def run(directory, call_id, output, snapshots):
         options.opt.customCallId = call_id
         calling_us = now_us()
         call.makeCall(TARGET, options)
-        report("calling", calling_us, call_id=call.getInfo().callIdString, ua_version=UA_VERSION)
+        active_call_id = call.getInfo().callIdString
+        report("calling", calling_us, call_id=active_call_id, ua_version=UA_VERSION)
         flush()
         wait(endpoint, lambda: call.ended or call.answered and call.audio_ready, "answer and audio", 20)
         silent = set()
@@ -272,15 +273,18 @@ def run(directory, call_id, output, snapshots):
                     raise command
                 if isinstance(command, tuple) and command[0] == "dtmf":
                     _, digit, duration_ms, after_speech_id = command
-                    if (
-                        after_speech_id is not None
-                        and after_speech_id not in port.detector.completed_ids
+                    if call.ended or not call.isActive():
+                        raise ValueError("dtmf requested on inactive call")
+                    if after_speech_id is not None and (
+                        after_speech_id not in port.detector.completed_ids
+                        or (port.detector.speech is not None and port.detector.count == after_speech_id)
                     ):
                         raise ValueError("dtmf requested before notice speech completed")
                     started_us = now_us()
                     send_dtmf(call, digit, duration_ms)
                     dtmf_until_us = max(dtmf_until_us, started_us + duration_ms * 1000)
                     fields = {
+                        "call_id": active_call_id,
                         "digit": digit,
                         "duration_ms": duration_ms,
                         "started_us": started_us,
