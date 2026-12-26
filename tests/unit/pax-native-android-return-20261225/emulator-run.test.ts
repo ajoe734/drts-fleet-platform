@@ -583,7 +583,16 @@ interface Step {
   kind: string;
   value: any;
 }
-/** The steps one scenario runs, as Maestro picks them. */
+/** Recursively unpacks `runFlow` wrappers for flat command searches. */
+function flattenSteps(steps: Step[]): Step[] {
+  return steps.flatMap((step) =>
+    step.kind === "runFlow" && Array.isArray(step.value?.commands)
+      ? flattenSteps(step.value.commands)
+      : [step],
+  );
+}
+
+/** The steps one scenario runs, as Maestro picks them, preserving `when.visible`. */
 function stepsOf(file: string, scenario: string): Step[] {
   const commands = yaml.loadAll(read(file))[1] as Command[];
   const pick = (list: Command[]): Step[] =>
@@ -591,11 +600,29 @@ function stepsOf(file: string, scenario: string): Step[] {
       if (typeof command === "string") return [{ kind: command, value: null }];
       const [kind, value] = Object.entries(command)[0]!;
       if (kind !== "runFlow") return [{ kind, value }];
-      const condition = value.when.true as string | undefined;
-      const runs =
-        condition === undefined ||
-        runInNewContext(condition.slice(2, -1), { SCENARIO: scenario });
-      return runs ? pick(value.commands) : [];
+      const when = (value?.when ?? {}) as Record<string, any>;
+      for (const key of Object.keys(when)) {
+        if (key !== "true" && key !== "visible")
+          throw new Error(`unsupported runFlow condition key: ${key}`);
+      }
+      if (when.true !== undefined) {
+        const runs = Boolean(
+          runInNewContext(String(when.true).slice(2, -1), {
+            SCENARIO: scenario,
+          }),
+        );
+        if (!runs) return [];
+      }
+      const inner = pick(value.commands);
+      if (when.visible !== undefined) {
+        return [
+          {
+            kind: "runFlow",
+            value: { when: { visible: when.visible }, commands: inner },
+          },
+        ];
+      }
+      return inner;
     });
   return pick(commands);
 }
@@ -607,29 +634,515 @@ describe("the Android flow asks for the same results as the iPhone flow", () => 
   const android = (name: string) =>
     stepsOf(`${ANDROID}/return-flow.yaml`, name);
   const iphone = (name: string) => stepsOf(`${IPHONE}/return-flow.yaml`, name);
-  const judged = (steps: Step[]) =>
-    steps.filter(({ kind }) =>
-      [
-        "assertVisible",
-        "assertNotVisible",
-        "extendedWaitUntil",
-        "evalScript",
-      ].includes(kind),
-    );
+  const JUDGED_KINDS = new Set([
+    "assertVisible",
+    "assertNotVisible",
+    "assertTrue",
+    "extendedWaitUntil",
+    "evalScript",
+  ]);
+  const judged = (steps: Step[]): Step[] =>
+    steps.flatMap((step) => {
+      if (step.kind === "runFlow" && Array.isArray(step.value?.commands)) {
+        const inner = judged(step.value.commands);
+        return inner.length > 0
+          ? [
+              {
+                kind: "runFlow",
+                value: { when: step.value.when, commands: inner },
+              },
+            ]
+          : [];
+      }
+      return JUDGED_KINDS.has(step.kind) ? [step] : [];
+    });
 
   /** The wait for the question iOS asks the first time a program opens the App. */
   const asked = ({ kind, value }: Step) =>
     kind === "extendedWaitUntil" && /^Open\|/.test(String(value.visible));
 
+  const IOS_CONFIRMATION_SPECS = {
+    login_page: {
+      heading: "模擬第三方登入",
+      triggerId: "auth-oauth-line",
+    },
+    three_ds_page: {
+      heading: "模擬 3DS 驗證（非綠界）",
+      triggerId: "payment-verify",
+    },
+    google_page: {
+      heading: "模擬 Google 登入（非 Google）",
+      triggerId: "auth-oauth-google",
+    },
+  } as const;
+  type IosConfirmationPage = keyof typeof IOS_CONFIRMATION_SPECS;
+
+  interface VerifiedIosConfirmation {
+    page: IosConfirmationPage;
+    heading: string;
+    triggerId: string;
+    timeout: number;
+    servedPath: string;
+    waitPath: string;
+  }
+
+  /**
+   * Validates each iOS `Continue|<heading>` confirmation block strictly and
+   * separates the iOS-only prompt/served checks from the shared `/wait/<page>`
+   * step. Invalid blocks are recorded in `errors` and left unnormalized.
+   */
+  function splitIosConfirmations(steps: Step[]): {
+    confirmations: VerifiedIosConfirmation[];
+    shared: Step[];
+    errors: string[];
+  } {
+    const confirmations: VerifiedIosConfirmation[] = [];
+    const shared: Step[] = [];
+    const errors: string[] = [];
+
+    for (let i = 0; i < steps.length; i += 1) {
+      const step = steps[i]!;
+      const visible = String(step.value?.visible ?? "");
+      if (step.kind !== "extendedWaitUntil" || !/^Continue\|/.test(visible)) {
+        shared.push(step);
+        continue;
+      }
+      const heading = visible.slice("Continue|".length);
+      const entry = (
+        Object.entries(IOS_CONFIRMATION_SPECS) as Array<
+          [
+            IosConfirmationPage,
+            (typeof IOS_CONFIRMATION_SPECS)[IosConfirmationPage],
+          ]
+        >
+      ).find(([, spec]) => spec.heading === heading);
+
+      if (!entry) {
+        errors.push(`unknown iOS confirmation heading: ${heading}`);
+        shared.push(step);
+        continue;
+      }
+      const [page, spec] = entry;
+      const blockErrors: string[] = [];
+      if (step.value?.timeout !== 90000) {
+        blockErrors.push(
+          `${page}: expected 90000ms confirmation timeout, got ${String(step.value?.timeout)}`,
+        );
+      }
+      const prev = steps[i - 1];
+      const expectedPrev: Step = {
+        kind: "tapOn",
+        value: { id: spec.triggerId },
+      };
+      if (JSON.stringify(prev) !== JSON.stringify(expectedPrev)) {
+        blockErrors.push(
+          `${page}: expected trigger ${JSON.stringify(expectedPrev)}, got ${JSON.stringify(prev)}`,
+        );
+      }
+      const ifContinue = steps[i + 1];
+      const expectedIfContinue: Step = {
+        kind: "runFlow",
+        value: {
+          when: { visible: "Continue" },
+          commands: [{ kind: "tapOn", value: "Continue" }],
+        },
+      };
+      if (JSON.stringify(ifContinue) !== JSON.stringify(expectedIfContinue)) {
+        blockErrors.push(
+          `${page}: expected conditional Continue tap, got ${JSON.stringify(ifContinue)}`,
+        );
+      }
+      const servedPath = `/served/${page}`;
+      const ifPage = steps[i + 2];
+      const expectedIfPage: Step = {
+        kind: "runFlow",
+        value: {
+          when: { visible: spec.heading },
+          commands: [
+            {
+              kind: "evalScript",
+              value: `\${output.browserServed = json(http.get(CONTROL + '${servedPath}').body)}`,
+            },
+            {
+              kind: "assertTrue",
+              value: "${output.browserServed.served}",
+            },
+          ],
+        },
+      };
+      if (JSON.stringify(ifPage) !== JSON.stringify(expectedIfPage)) {
+        blockErrors.push(
+          `${page}: expected served verification for ${servedPath}, got ${JSON.stringify(ifPage)}`,
+        );
+      }
+      const waitPath = `/wait/${page}`;
+      const waitStep = steps[i + 3];
+      const expectedWait: Step = {
+        kind: "evalScript",
+        value: `\${output.browserPage = json(http.get(CONTROL + '${waitPath}').body)}`,
+      };
+      if (JSON.stringify(waitStep) !== JSON.stringify(expectedWait)) {
+        blockErrors.push(
+          `${page}: expected wait step for ${waitPath}, got ${JSON.stringify(waitStep)}`,
+        );
+      }
+      const assertWait = steps[i + 4];
+      const expectedAssertWait: Step = {
+        kind: "assertTrue",
+        value: "${output.browserPage.served}",
+      };
+      if (JSON.stringify(assertWait) !== JSON.stringify(expectedAssertWait)) {
+        blockErrors.push(
+          `${page}: expected wait served assertion, got ${JSON.stringify(assertWait)}`,
+        );
+      }
+
+      if (blockErrors.length > 0) {
+        errors.push(...blockErrors);
+        shared.push(step);
+        continue;
+      }
+
+      confirmations.push({
+        page,
+        heading: spec.heading,
+        triggerId: spec.triggerId,
+        timeout: 90000,
+        servedPath,
+        waitPath,
+      });
+      shared.push({
+        kind: "evalScript",
+        value: `\${http.get(CONTROL + '${waitPath}')}`,
+      });
+      i += 4;
+    }
+
+    return { confirmations, shared, errors };
+  }
+
+  function comparePlatformFlows(androidSteps: Step[], iphoneSteps: Step[]) {
+    const { confirmations, shared, errors } =
+      splitIosConfirmations(iphoneSteps);
+    const androidJudged = judged(androidSteps);
+    const iphoneJudged = judged(shared).filter((step) => !asked(step));
+    return {
+      confirmations,
+      errors,
+      androidJudged,
+      iphoneJudged,
+      equal:
+        errors.length === 0 &&
+        JSON.stringify(androidJudged) === JSON.stringify(iphoneJudged),
+    };
+  }
+
   it.each(Object.keys(SCENARIOS))(
     "%s: same screens, markers and time limits, in the same order",
     (name) => {
-      expect(judged(android(name)).length).toBeGreaterThan(3);
-      expect(judged(android(name))).toEqual(
-        judged(iphone(name)).filter((step) => !asked(step)),
-      );
+      const result = comparePlatformFlows(android(name), iphone(name));
+      expect(result.errors).toEqual([]);
+      expect(result.androidJudged.length).toBeGreaterThan(3);
+      expect(result.androidJudged).toEqual(result.iphoneJudged);
     },
   );
+
+  it("verifies all eight iOS browser confirmation sites separately from the shared flow", () => {
+    const rawCommands = yaml.loadAll(
+      read(`${IPHONE}/return-flow.yaml`),
+    )[1] as Command[];
+    const toSteps = (list: Command[]): Step[] =>
+      list.map((command) => {
+        if (typeof command === "string") return { kind: command, value: null };
+        const [kind, value] = Object.entries(command)[0]!;
+        if (kind === "runFlow" && Array.isArray(value?.commands)) {
+          return {
+            kind,
+            value: {
+              ...value,
+              commands: toSteps(value.commands),
+            },
+          };
+        }
+        return { kind, value };
+      });
+
+    const allConfirmations: VerifiedIosConfirmation[] = [];
+    const allErrors: string[] = [];
+    let guardedContinueTaps = 0;
+    const isContinueTap = (step: Step) =>
+      step.kind === "tapOn" &&
+      (step.value === "Continue" || step.value?.text === "Continue");
+
+    const scan = (steps: Step[], insideContinueGuard: boolean) => {
+      const split = splitIosConfirmations(steps);
+      allConfirmations.push(...split.confirmations);
+      allErrors.push(...split.errors);
+      for (const step of steps) {
+        if (isContinueTap(step)) {
+          expect(insideContinueGuard, JSON.stringify(step)).toBe(true);
+          expect(step).toEqual({ kind: "tapOn", value: "Continue" });
+          guardedContinueTaps += 1;
+        } else if (
+          step.kind === "runFlow" &&
+          Array.isArray(step.value?.commands)
+        ) {
+          const isGuard =
+            JSON.stringify(step.value.when) ===
+              JSON.stringify({ visible: "Continue" }) &&
+            JSON.stringify(step.value.commands) ===
+              JSON.stringify([{ kind: "tapOn", value: "Continue" }]);
+          scan(step.value.commands, isGuard);
+        }
+      }
+    };
+    scan(toSteps(rawCommands), false);
+
+    expect(allErrors).toEqual([]);
+    expect(guardedContinueTaps).toBe(8);
+    expect(allConfirmations).toHaveLength(8);
+    const countsByPage = allConfirmations.reduce<Record<string, number>>(
+      (acc, entry) => {
+        acc[entry.page] = (acc[entry.page] ?? 0) + 1;
+        return acc;
+      },
+      {},
+    );
+    expect(countsByPage).toEqual({
+      login_page: 4,
+      three_ds_page: 2,
+      google_page: 2,
+    });
+    for (const entry of allConfirmations) {
+      expect(entry.timeout).toBe(90000);
+      expect(entry.servedPath).toBe(`/served/${entry.page}`);
+      expect(entry.waitPath).toBe(`/wait/${entry.page}`);
+    }
+
+    const expectedPerScenario: Record<string, number> = {
+      cold_start_signed_out: 0,
+      login_return: 1,
+      running_links: 0,
+      completed_without_card: 1,
+      completed: 1,
+      cancelled_3ds: 1,
+      closed_browser: 1,
+      cold_start_signed_in: 1,
+      account_switch_pending: 4,
+      pending_dismissed: 3,
+      google_login_return: 1,
+      google_manual_return: 1,
+      google_cancelled: 2,
+    };
+    for (const name of Object.keys(SCENARIOS)) {
+      const result = comparePlatformFlows(android(name), iphone(name));
+      expect(result.errors, name).toEqual([]);
+      expect(result.confirmations, name).toHaveLength(
+        expectedPerScenario[name]!,
+      );
+    }
+  });
+
+  it("rejects wrong page, wrong session, missing return, wrong wait target, and bad timeout", () => {
+    const mutate = (name: string, edit: (steps: Step[]) => void) => {
+      const cloned = structuredClone(iphone(name)) as Step[];
+      edit(cloned);
+      return comparePlatformFlows(android(name), cloned);
+    };
+    const indexOf = (steps: Step[], match: (step: Step) => boolean) => {
+      const idx = steps.findIndex(match);
+      expect(idx).toBeGreaterThan(-1);
+      return idx;
+    };
+
+    // 1. Wrong page (錯頁)
+    const wrongHeading = mutate("completed_without_card", (steps) => {
+      const idx = indexOf(
+        steps,
+        (s) =>
+          s.kind === "extendedWaitUntil" &&
+          String(s.value?.visible ?? "") === "Continue|模擬 3DS 驗證（非綠界）",
+      );
+      steps[idx]!.value.visible = "Continue|模擬第三方登入";
+    });
+    expect(wrongHeading.equal).toBe(false);
+    expect(wrongHeading.errors.length).toBeGreaterThan(0);
+
+    const wrongServed = mutate("completed_without_card", (steps) => {
+      const idx = indexOf(
+        steps,
+        (s) =>
+          s.kind === "runFlow" &&
+          s.value?.when?.visible === "模擬 3DS 驗證（非綠界）",
+      );
+      steps[idx]!.value.commands[0].value =
+        "${output.browserServed = json(http.get(CONTROL + '/served/login_page').body)}";
+    });
+    expect(wrongServed.equal).toBe(false);
+    expect(wrongServed.errors.join("\n")).toContain("/served/three_ds_page");
+
+    // 2. Wrong wait target (錯誤等待目標) — proves evalScript is NOT skipped
+    const wrongConfirmWait = mutate("completed_without_card", (steps) => {
+      const idx = indexOf(
+        steps,
+        (s) =>
+          s.kind === "evalScript" &&
+          String(s.value).includes("/wait/three_ds_page'"),
+      );
+      steps[idx]!.value =
+        "${output.browserPage = json(http.get(CONTROL + '/wait/login_page').body)}";
+    });
+    expect(wrongConfirmWait.equal).toBe(false);
+    expect(wrongConfirmWait.errors.join("\n")).toContain("/wait/three_ds_page");
+
+    const wrongReturnWait = mutate("completed_without_card", (steps) => {
+      const idx = indexOf(
+        steps,
+        (s) =>
+          s.kind === "evalScript" &&
+          String(s.value).includes("/wait/return_page'"),
+      );
+      steps[idx]!.value = "${http.get(CONTROL + '/wait/card_form')}";
+    });
+    expect(wrongReturnWait.equal).toBe(false);
+    expect(wrongReturnWait.errors).toEqual([]);
+    expect(wrongReturnWait.androidJudged).not.toEqual(
+      wrongReturnWait.iphoneJudged,
+    );
+
+    // 3. Bad timeout, unconditional Continue tap, and dropped assertions
+    const shortConfirmTimeout = mutate("completed_without_card", (steps) => {
+      const idx = indexOf(
+        steps,
+        (s) =>
+          s.kind === "extendedWaitUntil" &&
+          String(s.value?.visible ?? "").startsWith("Continue|"),
+      );
+      steps[idx]!.value.timeout = 30000;
+    });
+    expect(shortConfirmTimeout.equal).toBe(false);
+    expect(shortConfirmTimeout.errors.join("\n")).toContain("90000ms");
+
+    const shortActionTimeout = mutate("completed_without_card", (steps) => {
+      const idx = indexOf(
+        steps,
+        (s) =>
+          s.kind === "extendedWaitUntil" && s.value?.visible === "完成驗證",
+      );
+      steps[idx]!.value.timeout = 15000;
+    });
+    expect(shortActionTimeout.equal).toBe(false);
+    expect(shortActionTimeout.androidJudged).not.toEqual(
+      shortActionTimeout.iphoneJudged,
+    );
+
+    const droppedWaitAssert = mutate("completed_without_card", (steps) => {
+      const idx = indexOf(
+        steps,
+        (s) =>
+          s.kind === "assertTrue" && s.value === "${output.browserPage.served}",
+      );
+      steps.splice(idx, 1);
+    });
+    expect(droppedWaitAssert.equal).toBe(false);
+    expect(droppedWaitAssert.errors.join("\n")).toContain(
+      "wait served assertion",
+    );
+
+    const droppedServedAssert = mutate("completed_without_card", (steps) => {
+      const idx = indexOf(
+        steps,
+        (s) =>
+          s.kind === "runFlow" &&
+          s.value?.when?.visible === "模擬 3DS 驗證（非綠界）",
+      );
+      steps[idx]!.value.commands.pop();
+    });
+    expect(droppedServedAssert.equal).toBe(false);
+    expect(droppedServedAssert.errors.join("\n")).toContain(
+      "served verification",
+    );
+
+    const unconditionalTap = mutate("completed_without_card", (steps) => {
+      const idx = indexOf(
+        steps,
+        (s) => s.kind === "runFlow" && s.value?.when?.visible === "Continue",
+      );
+      steps[idx] = { kind: "tapOn", value: "Continue" };
+    });
+    expect(unconditionalTap.equal).toBe(false);
+    expect(unconditionalTap.errors.join("\n")).toContain(
+      "conditional Continue tap",
+    );
+
+    // 4. Missing return (缺少回跳)
+    const missingReturnWait = mutate("completed_without_card", (steps) => {
+      const idx = indexOf(
+        steps,
+        (s) =>
+          s.kind === "evalScript" &&
+          String(s.value).includes("/wait/return_page'"),
+      );
+      steps.splice(idx, 1);
+    });
+    expect(missingReturnWait.equal).toBe(false);
+
+    const missingReturnTap = mutate("completed_without_card", (steps) => {
+      const idx = indexOf(
+        steps,
+        (s) =>
+          s.kind === "evalScript" &&
+          String(s.value).includes("/mark/return_tap'"),
+      );
+      steps.splice(idx, 1);
+    });
+    expect(missingReturnTap.equal).toBe(false);
+
+    const missingGoogleReturnWait = mutate("google_login_return", (steps) => {
+      const idx = indexOf(
+        steps,
+        (s) =>
+          s.kind === "evalScript" &&
+          String(s.value).includes("/wait/google_return_page'"),
+      );
+      steps.splice(idx, 1);
+    });
+    expect(missingGoogleReturnWait.equal).toBe(false);
+
+    // 5. Wrong session / broken isolation (錯會話 / 工作階段一致性)
+    const missingSignedOutMark = mutate("account_switch_pending", (steps) => {
+      const idx = indexOf(
+        steps,
+        (s) =>
+          s.kind === "evalScript" &&
+          String(s.value).includes("/mark/signed_out'"),
+      );
+      steps.splice(idx, 1);
+    });
+    expect(missingSignedOutMark.equal).toBe(false);
+
+    const droppedLogoutGuard = mutate("account_switch_pending", (steps) => {
+      const idx = indexOf(
+        steps,
+        (s) =>
+          s.kind === "runFlow" &&
+          s.value?.when?.visible?.id === "app-nav-account",
+      );
+      steps.splice(idx, 1, ...(steps[idx]!.value.commands as Step[]));
+    });
+    expect(droppedLogoutGuard.equal).toBe(false);
+
+    const droppedIsolationAssert = mutate("account_switch_pending", (steps) => {
+      const idx = indexOf(
+        steps,
+        (s) =>
+          s.kind === "assertNotVisible" &&
+          s.value?.id === "payment-label-sim-card-own",
+      );
+      steps.splice(idx, 1);
+    });
+    expect(droppedIsolationAssert.equal).toBe(false);
+  });
 
   it("waits for the iPhone question only where iOS asks it, just before the tap", () => {
     const waits = Object.keys(SCENARIOS).flatMap((name) => {
@@ -649,7 +1162,7 @@ describe("the Android flow asks for the same results as the iPhone flow", () => 
     const flow = read(`${ANDROID}/return-flow.yaml`);
     expect(flow).not.toMatch(/optional:/);
     for (const name of [...ANDROID_NAMES, HOME_PART, "observe_cold_login_link"])
-      for (const { kind, value } of android(name))
+      for (const { kind, value } of flattenSteps(android(name)))
         if (kind === "tapOn")
           expect(["Open", "Continue", "Cancel"]).not.toContain(value);
   });
@@ -714,7 +1227,7 @@ describe("the Android flow asks for the same results as the iPhone flow", () => 
   });
 
   it("signs out, ends the App during a sign-in and signs in again", () => {
-    const steps = android("system_ended_login");
+    const steps = flattenSteps(android("system_ended_login"));
     const index = (kind: string, text = "") =>
       steps.findIndex(
         (step) =>
@@ -865,7 +1378,7 @@ describe("a wrong screen fails the two scenarios about an unconfirmed check", ()
     });
 
     it("opens the link that brought A back, twice, and never binds as B", () => {
-      const steps = stepsOf(file, name);
+      const steps = flattenSteps(stepsOf(file, name));
       const links = steps.filter(({ kind }) => kind === "openLink");
       expect(links.map(({ value }) => value)).toEqual(
         Array(2).fill(

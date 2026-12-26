@@ -2130,9 +2130,10 @@ describe("iOS browser confirmation (Continue) across all eight entry points", ()
       return texts.some((text) => re.test(text));
     };
     const evalMaestro = async (expr: string) => {
-      const assign = /^\$\{output\.(\w+)\s*=\s*json\(http\.get\(CONTROL \+ '([^']+)'\)\.body\)\}$/.exec(
-        expr,
-      );
+      const assign =
+        /^\$\{output\.(\w+)\s*=\s*json\(http\.get\(CONTROL \+ '([^']+)'\)\.body\)\}$/.exec(
+          expr,
+        );
       if (!assign) throw new Error(`unsupported Maestro expression: ${expr}`);
       const [, key, controlPath] = assign;
       const body = await control(controlPath!.replace(/^\//, ""));
@@ -2143,11 +2144,19 @@ describe("iOS browser confirmation (Continue) across all eight entry points", ()
       if (!field) throw new Error(`unsupported assertTrue: ${expr}`);
       const [, key, prop] = field;
       if (output[key!]?.[prop!] !== true)
-        throw new Error(`assertTrue failed: ${expr} => ${output[key!]?.[prop!]}`);
+        throw new Error(
+          `assertTrue failed: ${expr} => ${output[key!]?.[prop!]}`,
+        );
     };
 
-    const [waitPrompt, ifContinue, ifPage, waitServer, assertServer, waitButton] =
-      block as [Step, Step, Step, Step, Step, Step];
+    const [
+      waitPrompt,
+      ifContinue,
+      ifPage,
+      waitServer,
+      assertServer,
+      waitButton,
+    ] = block as [Step, Step, Step, Step, Step, Step];
 
     let texts: string[] = [];
     let matched = false;
@@ -2267,7 +2276,8 @@ describe("iOS browser confirmation (Continue) across all eight entry points", ()
         ) {
           const rf = command.runFlow;
           const guarded =
-            JSON.stringify(rf.when) === JSON.stringify({ visible: "Continue" }) &&
+            JSON.stringify(rf.when) ===
+              JSON.stringify({ visible: "Continue" }) &&
             JSON.stringify(rf.commands) ===
               JSON.stringify([{ tapOn: "Continue" }]);
           walkContinueTaps(rf.commands, guarded);
@@ -2278,8 +2288,14 @@ describe("iOS browser confirmation (Continue) across all eight entry points", ()
     expect(conditionalContinueTaps).toBe(8);
     const counts: Record<string, number> = {};
     for (const block of blocks) {
-      const [waitPrompt, ifContinue, ifPage, waitServer, assertServer, waitButton] =
-        block as [Step, Step, Step, Step, Step, Step];
+      const [
+        waitPrompt,
+        ifContinue,
+        ifPage,
+        waitServer,
+        assertServer,
+        waitButton,
+      ] = block as [Step, Step, Step, Step, Step, Step];
       const heading = String(waitPrompt.value.visible).split("|")[1]!;
       const spec = EXPECTED_SPECS.find((entry) => entry.heading === heading);
       expect(spec, heading).toBeDefined();
@@ -2365,7 +2381,9 @@ describe("iOS browser confirmation (Continue) across all eight entry points", ()
     await app.payment.getMethods();
     await control("mark/requery");
     await app.payment.getMethods();
-    expect(checkScenario("completed_without_card", service.events)).toMatchObject({
+    expect(
+      checkScenario("completed_without_card", service.events),
+    ).toMatchObject({
       passed: true,
       problems: [],
     });
@@ -2484,7 +2502,9 @@ describe("iOS browser confirmation (Continue) across all eight entry points", ()
     await app.payment.getMethods();
     await control("mark/requery");
     await app.payment.getMethods();
-    expect(checkScenario("completed_without_card", service.events)).toMatchObject({
+    expect(
+      checkScenario("completed_without_card", service.events),
+    ).toMatchObject({
       passed: true,
       problems: [],
     });
@@ -2516,7 +2536,9 @@ describe("iOS browser confirmation (Continue) across all eight entry points", ()
       events: service.events,
     });
     expect(
-      receipt.scenarios.find((s: any) => s.scenario === "completed_without_card"),
+      receipt.scenarios.find(
+        (s: any) => s.scenario === "completed_without_card",
+      ),
     ).toMatchObject({ screen: "failed", server: "failed", passed: false });
   });
 
@@ -2528,8 +2550,11 @@ describe("iOS browser confirmation (Continue) across all eight entry points", ()
     await app.bind();
     expect((await send(`https://${HOSTS.threeDs}/other`)).status).toBe(404);
     expect(
-      (await send(`https://${HOSTS.web}/account/payment-methods?ecpay_3ds=completed`))
-        .status,
+      (
+        await send(
+          `https://${HOSTS.web}/account/payment-methods?ecpay_3ds=completed`,
+        )
+      ).status,
     ).toBe(200);
     expect(await control("served/three_ds_page")).toEqual({ served: false });
     expect(await control("wait/three_ds_page")).toEqual({ served: false });
@@ -2557,9 +2582,12 @@ describe("iOS browser confirmation (Continue) across all eight entry points", ()
     expect(await control("served/login_page")).toEqual({ served: false });
     expect(
       (
-        await runConfirmationBlock(extractBlockFor("login_return", "login_page"), {
-          pollTexts: async () => ["模擬第三方登入", A_BUTTON],
-        })
+        await runConfirmationBlock(
+          extractBlockFor("login_return", "login_page"),
+          {
+            pollTexts: async () => ["模擬第三方登入", A_BUTTON],
+          },
+        )
       ).failedAt,
     ).toBe("ifPage");
     expect(checkScenario("login_return", service.events).problems).toContain(
@@ -2581,7 +2609,9 @@ describe("iOS browser confirmation (Continue) across all eight entry points", ()
       (
         await runConfirmationBlock(
           extractBlockFor("google_login_return", "google_page"),
-          { pollTexts: async () => ["模擬 Google 登入（非 Google）", A_BUTTON] },
+          {
+            pollTexts: async () => ["模擬 Google 登入（非 Google）", A_BUTTON],
+          },
         )
       ).failedAt,
     ).toBe("ifPage");
@@ -2668,7 +2698,9 @@ describe("iOS browser confirmation (Continue) across all eight entry points", ()
       (
         await runConfirmationBlock(
           extractBlockFor("google_cancelled", "google_page", 1),
-          { pollTexts: async () => ["模擬 Google 登入（非 Google）", A_BUTTON] },
+          {
+            pollTexts: async () => ["模擬 Google 登入（非 Google）", A_BUTTON],
+          },
         )
       ).failedAt,
     ).toBe("ifPage");
@@ -2699,7 +2731,8 @@ describe("iOS browser confirmation (Continue) across all eight entry points", ()
     const postTapTimeout = await runConfirmationBlock(
       extractBlockFor("completed_without_card", "three_ds_page"),
       {
-        pollTexts: async () => (tapCount === 0 ? ["Continue"] : ["正在載入..."]),
+        pollTexts: async () =>
+          tapCount === 0 ? ["Continue"] : ["正在載入..."],
         onTapContinue: async () => {
           tapCount += 1;
         },
