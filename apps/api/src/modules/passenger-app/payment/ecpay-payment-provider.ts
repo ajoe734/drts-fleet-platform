@@ -103,22 +103,50 @@ export interface VerifiedEcpayNotification {
   paymentResult?: MoneyResult;
 }
 
-const INVALID_CREDENTIAL_CODES = new Set([
-  10100050, // Token invalid or expired
-  10100051, // Token not found
-  10100250, // BindCardPayToken invalid
-  10100251, // BindCardPayToken expired
-  10100256, // Member binding token mismatch
-]);
+/**
+ * Strictly parses an ECPay `RtnCode` / numeric status field.
+ * Rejects `null`, `undefined`, `""`, whitespace-only strings, booleans,
+ * floats, `NaN`, and non-numeric strings (unlike `Number(...)`, which coerces
+ * `null`/`""` to `0` and `true` to `1`).
+ */
+export function parseEcpayRtnCode(raw: unknown): number | null {
+  if (typeof raw === "number") {
+    return Number.isSafeInteger(raw) ? raw : null;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!/^-?\d+$/.test(trimmed)) {
+      return null;
+    }
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) ? parsed : null;
+  }
+  return null;
+}
 
-const CARD_LIMIT_EXCEEDED_CODES = new Set([
-  10100255, // Member bound card count reached maximum limit (5 cards)
-  10100257, // Member bound card limit exceeded
-  10200136, // Bound card count limit exceeded
-]);
+function parsePositiveWholeTwd(raw: unknown): number | null {
+  const parsed = parseEcpayRtnCode(raw);
+  return parsed !== null && parsed > 0 ? parsed : null;
+}
+
+/**
+ * CreateBindCard credential/token error codes.
+ * Removed confirmed card-decline codes (`10100250`, `10100251` 卡片過期,
+ * `10100256` 被盜用卡) and unverified `10100050` ("Parameter Error") /
+ * `10100051` so unknown/decline codes are not misclassified as token errors.
+ */
+const BIND_INVALID_CREDENTIAL_CODES: ReadonlySet<number> = new Set();
+
+/**
+ * CreateBindCard member bound-card-limit error codes (max 5 cards per member).
+ * Removed confirmed lost-card decline code `10100255` (報失卡) and unverified
+ * `10100257` / `10200136`; exact ECPay vendor limit code remains pending
+ * Stage/official merchant-portal verification.
+ */
+const BIND_CARD_LIMIT_EXCEEDED_CODES: ReadonlySet<number> = new Set();
 
 function isCardLimitExceeded(rtnCode: number, rtnMsg: string): boolean {
-  if (CARD_LIMIT_EXCEEDED_CODES.has(rtnCode)) {
+  if (BIND_CARD_LIMIT_EXCEEDED_CODES.has(rtnCode)) {
     return true;
   }
   return /綁定.*上限|最多.*5.*張|超過.*綁定|綁卡.*上限|绑定.*上限|card.*limit/i.test(
@@ -126,24 +154,33 @@ function isCardLimitExceeded(rtnCode: number, rtnMsg: string): boolean {
   );
 }
 
-const INVALID_METHOD_CODES = new Set([
-  10100058, // Card ID invalid
-  10100252, // BindCardID not found or unbound
-  10100253, // BindCardID does not belong to this MerchantID
-  10100254, // BindCardID suspended or revoked
+/**
+ * CreatePaymentWithCardID / payment-notification codes confirmed to mean the
+ * `BindCardID` itself is invalid/missing (not an issuer decline).
+ * - `5100088`: "The BindCard does not exist." (ECPay Stage run 51726694004)
+ * Removed confirmed misclassifications (issuer/authorization declines, not
+ * invalid BindCardID): `10100058` ("Pay fail"), `10100252` ("額度不足"),
+ * `10100253` (issuer decline), `10100254` ("請聯繫發卡行確認交易限制").
+ */
+export const ECPAY_CAPTURE_INVALID_METHOD_CODES: ReadonlySet<number> = new Set([
+  5100088, // The BindCard does not exist. (Stage 51726694004)
 ]);
 
-const UNAVAILABLE_CODES = new Set([
-  10100001, // System busy / maintenance
-  10100002, // Gateway timeout
-  99999999, // Upstream bank connection unavailable
+export const ECPAY_UNAVAILABLE_CODES: ReadonlySet<number> = new Set([
+  10100001, // System busy / maintenance (unverified exact vendor semantics; kept for existing unavailable handling)
+  10100002, // Gateway timeout (unverified exact vendor semantics; kept for existing unavailable handling)
+  99999999, // Upstream bank connection unavailable (unverified exact vendor semantics; kept for existing unavailable handling)
 ]);
 
-const PENDING_CONFIRMATION_CODES = new Set([
-  10300066, // 交易結果待確認 (awaiting QueryTrade confirmation; not a terminal decline)
-]);
+export const ECPAY_CAPTURE_PENDING_CONFIRMATION_CODES: ReadonlySet<number> =
+  new Set([
+    10300066, // 交易結果待確認 (awaiting QueryTrade confirmation; not a terminal decline)
+  ]);
 
-const SHARED_DECLINED_BIND_CARD_IDS = new Set<string>();
+const SHARED_DECLINED_BIND_CARD_IDS = new Map<
+  string,
+  "card_declined" | "invalid_method"
+>();
 const SHARED_CANCELLED_BINDING_AUTH_TRADES = new Set<string>();
 
 function inferCardBrand(cardInfo: Record<string, unknown>): string {
@@ -359,7 +396,10 @@ export class EcpayPaymentProvider implements PaymentProviderPort {
    * a BindCardID that fails CreatePaymentWithCardID authorization must not be
    * automatically re-authorized.
    */
-  private readonly declinedBindCardIds = new Set<string>();
+  private readonly declinedBindCardIds = new Map<
+    string,
+    "card_declined" | "invalid_method"
+  >();
   private readonly logger = new Logger(EcpayPaymentProvider.name);
   private readonly orphanedBindCardRollbacks: OrphanedBindCardRollbackRecord[] =
     [];
@@ -421,16 +461,29 @@ export class EcpayPaymentProvider implements PaymentProviderPort {
     this.now = options.now ?? (() => new Date());
   }
 
-  private markBindCardDeclined(bindCardId: string): void {
-    this.declinedBindCardIds.add(bindCardId);
-    SHARED_DECLINED_BIND_CARD_IDS.add(`${this.merchantId}:${bindCardId}`);
+  private markBindCardDeclined(
+    bindCardId: string,
+    error: "card_declined" | "invalid_method" = "card_declined",
+  ): void {
+    this.declinedBindCardIds.set(bindCardId, error);
+    SHARED_DECLINED_BIND_CARD_IDS.set(
+      `${this.merchantId}:${bindCardId}`,
+      error,
+    );
+  }
+
+  getDeclinedBindCardError(
+    bindCardId: string,
+  ): "card_declined" | "invalid_method" | null {
+    return (
+      this.declinedBindCardIds.get(bindCardId) ??
+      SHARED_DECLINED_BIND_CARD_IDS.get(`${this.merchantId}:${bindCardId}`) ??
+      null
+    );
   }
 
   isBindCardIdDeclined(bindCardId: string): boolean {
-    return (
-      this.declinedBindCardIds.has(bindCardId) ||
-      SHARED_DECLINED_BIND_CARD_IDS.has(`${this.merchantId}:${bindCardId}`)
-    );
+    return this.getDeclinedBindCardError(bindCardId) !== null;
   }
 
   deriveMerchantMemberId(passengerId: string): string {
@@ -535,7 +588,7 @@ export class EcpayPaymentProvider implements PaymentProviderPort {
         OrderResultURL: options?.orderResultUrl ?? this.orderResultUrl,
       },
     );
-    const rtnCode = Number(data.RtnCode);
+    const rtnCode = parseEcpayRtnCode(data.RtnCode);
     const token = typeof data.Token === "string" ? data.Token.trim() : "";
     const tokenExpireDate =
       typeof data.TokenExpireDate === "string"
@@ -592,7 +645,7 @@ export class EcpayPaymentProvider implements PaymentProviderPort {
           TotalAmount: totalAmountTwd,
         },
       );
-      if (Number(data.RtnCode) === 1) {
+      if (parseEcpayRtnCode(data.RtnCode) === 1) {
         this.cancelledBindingAuthTrades.add(key);
         SHARED_CANCELLED_BINDING_AUTH_TRADES.add(sharedKey);
         return true;
@@ -614,6 +667,16 @@ export class EcpayPaymentProvider implements PaymentProviderPort {
         !Array.isArray(detail.RtnValue)
           ? (detail.RtnValue as Record<string, unknown>)
           : null;
+      const detailRtnCode =
+        detail.RtnCode !== undefined
+          ? parseEcpayRtnCode(detail.RtnCode)
+          : rtnValue !== null &&
+              (detail.RtnMsg === "" || detail.RtnMsg === undefined)
+            ? 1
+            : null;
+      if (detailRtnCode !== 1) {
+        return false;
+      }
       const status = String(rtnValue?.Status ?? rtnValue?.status ?? "")
         .trim()
         .toUpperCase();
@@ -679,7 +742,10 @@ export class EcpayPaymentProvider implements PaymentProviderPort {
       },
     );
 
-    const rtnCode = Number(data.RtnCode);
+    const rtnCode = parseEcpayRtnCode(data.RtnCode);
+    if (rtnCode === null) {
+      throw new Error("ECPay CreateBindCard response lacked a valid RtnCode.");
+    }
     const orderInfo =
       data.OrderInfo &&
       typeof data.OrderInfo === "object" &&
@@ -741,11 +807,7 @@ export class EcpayPaymentProvider implements PaymentProviderPort {
             : "";
       const rawTotalAmount = orderInfo?.TotalAmount ?? data.TotalAmount;
       const authAmountTwd =
-        rawTotalAmount !== undefined &&
-        Number.isSafeInteger(Number(rawTotalAmount)) &&
-        Number(rawTotalAmount) > 0
-          ? Number(rawTotalAmount)
-          : this.bindingAuthAmountTwd;
+        parsePositiveWholeTwd(rawTotalAmount) ?? this.bindingAuthAmountTwd;
       if (authAmountTwd > 0) {
         const hasTradeIds = Boolean(merchantTradeNo && tradeNo);
         const cancelled = hasTradeIds
@@ -785,7 +847,7 @@ export class EcpayPaymentProvider implements PaymentProviderPort {
       )
     ) {
       result = { status: "failed", error: "card_limit_exceeded" };
-    } else if (INVALID_CREDENTIAL_CODES.has(rtnCode)) {
+    } else if (BIND_INVALID_CREDENTIAL_CODES.has(rtnCode)) {
       result = { status: "failed", error: "invalid_credential" };
     } else {
       result = { status: "failed", error: "card_declined" };
@@ -882,8 +944,11 @@ export class EcpayPaymentProvider implements PaymentProviderPort {
           BindCardID: bindCardId,
         },
       );
-      const rtnCode = Number(data.RtnCode);
-      if (rtnCode === 1 || rtnCode === 10100252) {
+      const rtnCode = parseEcpayRtnCode(data.RtnCode);
+      // Only RtnCode === 1 confirms DeleteMemberBindCard succeeded. Do not
+      // apply capture error codes (e.g. 10100252 額度不足 or 5100088) here;
+      // duplicate-unbind exact ECPay RtnCode has no Stage/official evidence yet.
+      if (rtnCode === 1) {
         for (const [key, entry] of this.bindings.entries()) {
           if (
             (!context?.passengerId ||
@@ -921,8 +986,8 @@ export class EcpayPaymentProvider implements PaymentProviderPort {
       );
     }
     const data = unwrapped.data;
-    const rtnCode = Number(data.RtnCode);
-    if (!Number.isSafeInteger(rtnCode)) {
+    const rtnCode = parseEcpayRtnCode(data.RtnCode);
+    if (rtnCode === null) {
       throw new Error("ECPay notification RtnCode is missing.");
     }
     const rtnMsg = typeof data.RtnMsg === "string" ? data.RtnMsg : "";
@@ -953,12 +1018,19 @@ export class EcpayPaymentProvider implements PaymentProviderPort {
         : typeof data.TradeNo === "string" || typeof data.TradeNo === "number"
           ? String(data.TradeNo).trim()
           : null;
-    const rawTotalAmount = orderInfo?.TotalAmount ?? data.TotalAmount;
-    const authorizedAmountMinor =
-      rawTotalAmount !== undefined &&
-      Number.isSafeInteger(Number(rawTotalAmount)) &&
-      Number(rawTotalAmount) > 0
-        ? Number(rawTotalAmount) * ECPAY_MINOR_UNITS_PER_TWD
+    const rawTotalAmount =
+      orderInfo?.TotalAmount ??
+      orderInfo?.TradeAmt ??
+      data.TotalAmount ??
+      data.TradeAmt;
+    const parsedTotalAmountTwd = parsePositiveWholeTwd(rawTotalAmount);
+    const paymentAmountMinor =
+      parsedTotalAmountTwd !== null
+        ? parsedTotalAmountTwd * ECPAY_MINOR_UNITS_PER_TWD
+        : null;
+    const bindAuthorizedAmountMinor =
+      paymentAmountMinor !== null
+        ? paymentAmountMinor
         : this.bindingAuthAmountTwd > 0
           ? this.bindingAuthAmountTwd * ECPAY_MINOR_UNITS_PER_TWD
           : null;
@@ -986,6 +1058,12 @@ export class EcpayPaymentProvider implements PaymentProviderPort {
     const isKnownBindTrade = Boolean(
       merchantTradeNo && this.pendingBindingsByTradeNo.has(merchantTradeNo),
     );
+    const isKnownCaptureTrade = Boolean(
+      merchantTradeNo &&
+      Array.from(this.captures.keys()).some(
+        (key) => deriveEcpayMerchantTradeNo(key) === merchantTradeNo,
+      ),
+    );
     const hasPaymentTradeFields =
       orderInfo?.TradeStatus !== undefined ||
       data.TradeStatus !== undefined ||
@@ -997,6 +1075,9 @@ export class EcpayPaymentProvider implements PaymentProviderPort {
       isKnownBindTrade ||
       data.BindCardPayToken !== undefined ||
       (!hasPaymentTradeFields &&
+        !isKnownCaptureTrade &&
+        !ECPAY_CAPTURE_INVALID_METHOD_CODES.has(rtnCode) &&
+        !ECPAY_CAPTURE_PENDING_CONFIRMATION_CODES.has(rtnCode) &&
         (data.BindCardID !== undefined ||
           cardInfo?.BindCardID !== undefined ||
           (merchantMemberId !== null && rtnCode !== 1)));
@@ -1007,7 +1088,7 @@ export class EcpayPaymentProvider implements PaymentProviderPort {
           ? bound
           : isCardLimitExceeded(rtnCode, rtnMsg)
             ? { status: "failed", error: "card_limit_exceeded" }
-            : INVALID_CREDENTIAL_CODES.has(rtnCode)
+            : BIND_INVALID_CREDENTIAL_CODES.has(rtnCode)
               ? { status: "failed", error: "invalid_credential" }
               : { status: "failed", error: "card_declined" };
 
@@ -1072,23 +1153,35 @@ export class EcpayPaymentProvider implements PaymentProviderPort {
         ...(pendingBinding?.idempotencyKey
           ? { idempotencyKey: pendingBinding.idempotencyKey }
           : {}),
-        ...(authorizedAmountMinor !== null ? { authorizedAmountMinor } : {}),
+        ...(bindAuthorizedAmountMinor !== null
+          ? { authorizedAmountMinor: bindAuthorizedAmountMinor }
+          : {}),
         bindResult,
       };
     }
 
-    const simulatePaid = Number(
-      data.SimulatePaid ?? orderInfo?.SimulatePaid ?? 0,
-    );
+    const simulatePaid =
+      parseEcpayRtnCode(data.SimulatePaid ?? orderInfo?.SimulatePaid ?? 0) ?? 0;
+    const hasOrderTradeStatus =
+      orderInfo?.TradeStatus !== undefined &&
+      orderInfo.TradeStatus !== null &&
+      String(orderInfo.TradeStatus).trim() !== "";
+    const hasDataTradeStatus =
+      data.TradeStatus !== undefined &&
+      data.TradeStatus !== null &&
+      String(data.TradeStatus).trim() !== "";
+    const tradeStatusConflict =
+      hasOrderTradeStatus &&
+      hasDataTradeStatus &&
+      String(orderInfo!.TradeStatus).trim() !== String(data.TradeStatus).trim();
     const rawTradeStatus = orderInfo?.TradeStatus ?? data.TradeStatus;
-    const tradeStatus =
+    const hasExplicitTradeStatus =
       rawTradeStatus !== undefined &&
       rawTradeStatus !== null &&
-      String(rawTradeStatus).trim() !== ""
-        ? Number(rawTradeStatus)
-        : rtnCode === 1
-          ? 1
-          : 0;
+      String(rawTradeStatus).trim() !== "";
+    const tradeStatus = hasExplicitTradeStatus
+      ? parseEcpayRtnCode(rawTradeStatus)
+      : null;
 
     let paymentResult: MoneyResult;
     if (simulatePaid === 1 && !this.sandbox) {
@@ -1098,30 +1191,51 @@ export class EcpayPaymentProvider implements PaymentProviderPort {
         retryable: false,
       };
     } else if (
-      rtnCode === 1 &&
-      tradeStatus === 1 &&
-      merchantTradeNo &&
-      tradeNo
+      tradeStatusConflict ||
+      (hasExplicitTradeStatus && tradeStatus === null)
     ) {
-      paymentResult = {
-        status: "completed",
-        providerRef: `${merchantTradeNo}:${tradeNo}`,
-      };
-      for (const [key, entry] of this.captures.entries()) {
-        if (
-          deriveEcpayMerchantTradeNo(key) === merchantTradeNo &&
-          (authorizedAmountMinor === null ||
-            entry.command.amountMinor === authorizedAmountMinor)
-        ) {
-          entry.result = structuredClone(paymentResult);
-        }
-      }
-    } else if (
-      PENDING_CONFIRMATION_CODES.has(rtnCode) ||
-      (rtnCode === 1 && tradeStatus === 0)
-    ) {
+      paymentResult = { status: "unknown" };
+    } else if (ECPAY_CAPTURE_PENDING_CONFIRMATION_CODES.has(rtnCode)) {
       paymentResult = { status: "pending" };
-    } else if (INVALID_METHOD_CODES.has(rtnCode)) {
+    } else if (rtnCode === 1) {
+      if (
+        (tradeStatus === null || tradeStatus === 1) &&
+        merchantTradeNo &&
+        tradeNo
+      ) {
+        const providerRef = `${merchantTradeNo}:${tradeNo}`;
+        paymentResult = {
+          status: "completed",
+          providerRef,
+        };
+        for (const [key, entry] of this.captures.entries()) {
+          if (
+            deriveEcpayMerchantTradeNo(key) === merchantTradeNo &&
+            (paymentAmountMinor === null ||
+              entry.command.amountMinor === paymentAmountMinor) &&
+            !(
+              entry.result.status === "completed" &&
+              entry.result.providerRef !== providerRef
+            )
+          ) {
+            entry.result = structuredClone(paymentResult);
+          }
+        }
+      } else if (tradeStatus === 0) {
+        paymentResult = { status: "pending" };
+      } else {
+        paymentResult = { status: "unknown" };
+      }
+    } else if (tradeStatus === 1) {
+      // Contradictory source status: non-success RtnCode with TradeStatus=1.
+      paymentResult = { status: "unknown" };
+    } else if (ECPAY_UNAVAILABLE_CODES.has(rtnCode)) {
+      paymentResult = {
+        status: "failed",
+        error: "unavailable",
+        retryable: false,
+      };
+    } else if (ECPAY_CAPTURE_INVALID_METHOD_CODES.has(rtnCode)) {
       paymentResult = {
         status: "failed",
         error: "invalid_method",
@@ -1141,7 +1255,9 @@ export class EcpayPaymentProvider implements PaymentProviderPort {
       rtnMsg,
       merchantTradeNo,
       tradeNo,
-      ...(authorizedAmountMinor !== null ? { authorizedAmountMinor } : {}),
+      ...(paymentAmountMinor !== null
+        ? { authorizedAmountMinor: paymentAmountMinor }
+        : {}),
       paymentResult,
     };
   }
@@ -1196,8 +1312,9 @@ export class EcpayPaymentProvider implements PaymentProviderPort {
     }
 
     const bindCardId = command.token.trim();
-    if (this.isBindCardIdDeclined(bindCardId)) {
-      return { status: "failed", error: "card_declined", retryable: false };
+    const priorCardError = this.getDeclinedBindCardError(bindCardId);
+    if (priorCardError !== null) {
+      return { status: "failed", error: priorCardError, retryable: false };
     }
 
     const merchantTradeNo = deriveEcpayMerchantTradeNo(command.idempotencyKey);
@@ -1228,7 +1345,7 @@ export class EcpayPaymentProvider implements PaymentProviderPort {
       return { status: "unknown" };
     }
 
-    const rtnCode = Number(data.RtnCode);
+    const rtnCode = parseEcpayRtnCode(data.RtnCode);
     const orderInfo =
       data.OrderInfo &&
       typeof data.OrderInfo === "object" &&
@@ -1241,10 +1358,21 @@ export class EcpayPaymentProvider implements PaymentProviderPort {
         ? String(orderInfo.TradeNo).trim()
         : "";
 
-    if (PENDING_CONFIRMATION_CODES.has(rtnCode)) {
+    if (rtnCode === null) {
+      // Missing or malformed RtnCode is indeterminate; do not blacklist card or cache terminal state.
+      return { status: "unknown" };
+    }
+
+    if (ECPAY_CAPTURE_PENDING_CONFIRMATION_CODES.has(rtnCode)) {
       // Official ECPay 10300066 ("交易結果待確認"): do not mark BindCardID as
       // declined and do not cache a terminal result so readCapture queries QueryTrade.
       return { status: "pending" };
+    }
+
+    if (rtnCode === 1 && !tradeNo) {
+      // Success code without TradeNo cannot establish a completed providerRef
+      // and must not be misclassified as a definitive card decline.
+      return { status: "unknown" };
     }
 
     let result: MoneyResult;
@@ -1253,14 +1381,13 @@ export class EcpayPaymentProvider implements PaymentProviderPort {
         status: "completed",
         providerRef: `${merchantTradeNo}:${tradeNo}`,
       };
-    } else if (UNAVAILABLE_CODES.has(rtnCode)) {
-      this.markBindCardDeclined(bindCardId);
+    } else if (ECPAY_UNAVAILABLE_CODES.has(rtnCode)) {
       result = { status: "failed", error: "unavailable", retryable: false };
-    } else if (INVALID_METHOD_CODES.has(rtnCode)) {
-      this.markBindCardDeclined(bindCardId);
+    } else if (ECPAY_CAPTURE_INVALID_METHOD_CODES.has(rtnCode)) {
+      this.markBindCardDeclined(bindCardId, "invalid_method");
       result = { status: "failed", error: "invalid_method", retryable: false };
     } else {
-      this.markBindCardDeclined(bindCardId);
+      this.markBindCardDeclined(bindCardId, "card_declined");
       result = { status: "failed", error: "card_declined", retryable: false };
     }
 
@@ -1285,7 +1412,13 @@ export class EcpayPaymentProvider implements PaymentProviderPort {
           MerchantTradeNo: merchantTradeNo,
         },
       );
-      const rtnCode = Number(data.RtnCode);
+      const rtnCode = parseEcpayRtnCode(data.RtnCode);
+      if (rtnCode === null) {
+        return { status: "unknown" };
+      }
+      if (ECPAY_CAPTURE_PENDING_CONFIRMATION_CODES.has(rtnCode)) {
+        return { status: "pending" };
+      }
       const orderInfo =
         data.OrderInfo &&
         typeof data.OrderInfo === "object" &&
@@ -1297,6 +1430,7 @@ export class EcpayPaymentProvider implements PaymentProviderPort {
         typeof orderInfo.TradeNo === "number"
           ? String(orderInfo.TradeNo).trim()
           : "";
+      // Preserve #4676 OrderInfo.TradeStatus ?? data.TradeStatus precedence.
       const rawTradeStatus = orderInfo.TradeStatus ?? data.TradeStatus;
       if (
         rawTradeStatus === undefined ||
@@ -1305,8 +1439,8 @@ export class EcpayPaymentProvider implements PaymentProviderPort {
       ) {
         return { status: "unknown" };
       }
-      const tradeStatus = Number(rawTradeStatus);
-      if (!Number.isSafeInteger(tradeStatus)) {
+      const tradeStatus = parseEcpayRtnCode(rawTradeStatus);
+      if (tradeStatus === null) {
         return { status: "unknown" };
       }
       if (rtnCode === 1 && tradeStatus === 1 && tradeNo) {
@@ -1315,10 +1449,14 @@ export class EcpayPaymentProvider implements PaymentProviderPort {
           providerRef: `${merchantTradeNo}:${tradeNo}`,
         };
       }
+      if (tradeStatus === 1) {
+        // Missing TradeNo on RtnCode=1 or contradictory RtnCode!=1 with TradeStatus=1.
+        return { status: "unknown" };
+      }
       if (tradeStatus === 0) {
         return { status: "pending" };
       }
-      if (rtnCode !== 1 && UNAVAILABLE_CODES.has(rtnCode)) {
+      if (rtnCode !== 1 && ECPAY_UNAVAILABLE_CODES.has(rtnCode)) {
         return { status: "unknown" };
       }
       return { status: "failed", error: "card_declined", retryable: false };
@@ -1597,13 +1735,16 @@ export class EcpayPaymentProvider implements PaymentProviderPort {
         typeof queryData.RtnValue === "object";
       const queryRtnCode =
         queryData.RtnCode !== undefined
-          ? Number(queryData.RtnCode)
+          ? parseEcpayRtnCode(queryData.RtnCode)
           : hasRtnValue &&
               (queryData.RtnMsg === "" || queryData.RtnMsg === undefined)
             ? 1
-            : NaN;
+            : null;
       if (queryRtnCode !== 1) {
-        if (UNAVAILABLE_CODES.has(queryRtnCode)) {
+        if (
+          queryRtnCode !== null &&
+          ECPAY_UNAVAILABLE_CODES.has(queryRtnCode)
+        ) {
           return { status: "failed", error: "unavailable", retryable: true };
         }
         return { status: "failed", error: "invalid_method", retryable: false };
@@ -1653,7 +1794,7 @@ export class EcpayPaymentProvider implements PaymentProviderPort {
             TotalAmount: amountTwd,
           },
         );
-        if (Number(lastData.RtnCode) !== 1) {
+        if (parseEcpayRtnCode(lastData.RtnCode) !== 1) {
           break;
         }
       }
@@ -1661,18 +1802,21 @@ export class EcpayPaymentProvider implements PaymentProviderPort {
       return { status: "unknown" };
     }
 
-    const rtnCode = Number(lastData.RtnCode);
+    const rtnCode = parseEcpayRtnCode(lastData.RtnCode);
+    if (rtnCode === null) {
+      // Missing or malformed DoAction RtnCode is indeterminate; do not cache terminal failure.
+      return { status: "unknown" };
+    }
     let result: MoneyResult;
     if (rtnCode === 1) {
       result = {
         status: "completed",
         providerRef: `ecpay_refund:${merchantTradeNo}:${tradeNo}`,
       };
-    } else if (UNAVAILABLE_CODES.has(rtnCode)) {
+    } else if (ECPAY_UNAVAILABLE_CODES.has(rtnCode)) {
       result = { status: "failed", error: "unavailable", retryable: true };
-    } else if (INVALID_METHOD_CODES.has(rtnCode)) {
-      result = { status: "failed", error: "invalid_method", retryable: false };
     } else {
+      // Do not apply capture's BindCardID error codes to Credit/DoAction.
       result = { status: "failed", error: "card_declined", retryable: false };
     }
 
@@ -1718,10 +1862,10 @@ export class EcpayPaymentProvider implements PaymentProviderPort {
         typeof data.RtnValue === "object";
       const rtnCode =
         data.RtnCode !== undefined
-          ? Number(data.RtnCode)
+          ? parseEcpayRtnCode(data.RtnCode)
           : hasRtnValue && (data.RtnMsg === "" || data.RtnMsg === undefined)
             ? 1
-            : NaN;
+            : null;
       if (rtnCode !== 1) {
         return { status: "unknown" };
       }

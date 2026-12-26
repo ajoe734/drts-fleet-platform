@@ -11,6 +11,8 @@ const {
 import { PaymentChargeService } from "../../../apps/api/src/modules/passenger-app/payment/payment-charge.service";
 import { PaymentTokenCipher } from "../../../apps/api/src/modules/passenger-app/payment/payment-token-cipher";
 import { FakePaymentProvider } from "../../../apps/api/src/modules/passenger-app/payment/fake-payment-provider";
+import { encryptEcpayData } from "../../../apps/api/src/modules/passenger-app/payment/ecpay-cipher";
+import { EcpayPaymentProvider } from "../../../apps/api/src/modules/passenger-app/payment/ecpay-payment-provider";
 import type { PaymentCapturePolicy } from "../../../apps/api/src/modules/passenger-app/payment/payment-capture.policy";
 import type { OwnedMobilityMultiTaxiTripCompletedEvent } from "../../../apps/api/src/modules/owned-mobility/owned-mobility-events";
 import { PassengerCoreManualPaymentRecoveryPort } from "../../../apps/api/src/modules/billing-settlement/payment-recovery.port";
@@ -216,6 +218,8 @@ function fixture(policy: PaymentCapturePolicy | undefined = POLICY) {
         )
       )
         journal.outcome = "unknown";
+      else if (sql.startsWith("SELECT 1 FROM passenger.payment_charge_records"))
+        return { rows: [], rowCount: 0 };
       else if (
         sql.startsWith(
           "UPDATE passenger.payment_idempotency_keys SET outcome=$2",
@@ -818,4 +822,152 @@ describe("real completion/capture/retry service and SQL repository, synthetic PG
     expect(f.billing?.status).toBe("failed");
     expect(f.calls.at(-2)?.sql).toBe("ROLLBACK");
   });
+});
+
+describe("PAX-PAYMENT-CORE-20261009-DEV-7: EcpayPaymentProvider ledger & idempotency consistency", () => {
+  const MID = "SYNTHETIC_MID_01";
+  const KEY = "SYNTHETIC_KEY_16";
+  const IV = "SYNTHETIC_IV__16";
+  const ECPAY_POLICY: PaymentCapturePolicy = {
+    retryDelaysMs: [10],
+    retryDefinitiveDeclines: false,
+    unknownReadbackDelaysMs: [20, 30],
+  };
+
+  function ecpayResponse(data: Record<string, unknown>, now = NOW): Response {
+    return new Response(
+      JSON.stringify({
+        PlatformID: "",
+        MerchantID: MID,
+        RpHeader: { Timestamp: Math.floor(now.getTime() / 1000) },
+        TransCode: 1,
+        TransMsg: "Success",
+        Data: encryptEcpayData(data, KEY, IV),
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  }
+
+  function ecpayFixture(
+    fetchFn: ReturnType<typeof vi.fn>,
+    tokenSuffix: string,
+  ) {
+    const f = fixture(ECPAY_POLICY);
+    const distinctToken = `synthetic_ecpay_dev7_token_${tokenSuffix}`;
+    f.method.token_envelope = f.cipher.encrypt(distinctToken, OWNER, METHOD);
+    const provider = new EcpayPaymentProvider({
+      merchantId: MID,
+      hashKey: KEY,
+      hashIv: IV,
+      sandbox: true,
+      fetchFn: fetchFn as unknown as typeof fetch,
+      now: () => NOW,
+      timeoutMs: 35_000,
+    });
+    const wholeFareEvent: OwnedMobilityMultiTaxiTripCompletedEvent = {
+      ...EVENT,
+      fareMinor: 8_500,
+    };
+    (f.source.task_record as Row).fare = {
+      amountMinor: 8_500,
+      currency: "TWD",
+    };
+    f.method.provider = "ecpay";
+    const service = new PaymentChargeService(
+      f.repository,
+      { provider, cipher: f.cipher },
+      ECPAY_POLICY,
+    );
+    return { f, provider, service, wholeFareEvent };
+  }
+
+  it("records 5100088 as invalid_method across charge, billing, and journal with zero extra calls on replay", async () => {
+    const fetchFn = vi.fn().mockResolvedValueOnce(
+      ecpayResponse({
+        RtnCode: 5100088,
+        RtnMsg: "The BindCard does not exist.",
+      }),
+    );
+    const { f, service, wholeFareEvent } = ecpayFixture(fetchFn, "5100088");
+
+    await service.onTripCompleted(wholeFareEvent);
+    expect(f.charge?.status).toBe("manual_recovery");
+    expect(f.billing?.status).toBe("manual_recovery");
+    expect(f.charge?.last_error_code).toBe("invalid_method");
+    expect(f.charge?.next_operation).toBeNull();
+    expect(f.charge?.recovery_notice_requested_at).toBeTruthy();
+    expect(f.journal.outcome).toBe("failed");
+    expect(f.journal.error_code).toBe("invalid_method");
+
+    await service.onTripCompleted(wholeFareEvent);
+    await service.processOrder(ORDER, NOW);
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+  });
+
+  it("records 10100252 as card_declined across charge, billing, and journal with zero extra calls on replay", async () => {
+    const fetchFn = vi
+      .fn()
+      .mockResolvedValueOnce(
+        ecpayResponse({ RtnCode: 10100252, RtnMsg: "額度不足" }),
+      );
+    const { f, service, wholeFareEvent } = ecpayFixture(fetchFn, "10100252");
+
+    await service.onTripCompleted(wholeFareEvent);
+    expect(f.charge?.status).toBe("manual_recovery");
+    expect(f.billing?.status).toBe("manual_recovery");
+    expect(f.charge?.last_error_code).toBe("card_declined");
+    expect(f.journal.outcome).toBe("failed");
+    expect(f.journal.error_code).toBe("card_declined");
+
+    await service.onTripCompleted(wholeFareEvent);
+    await service.processOrder(ORDER, NOW);
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["10300066 pending", { RtnCode: 10300066, RtnMsg: "交易結果待確認" }],
+    ["missing RtnCode", { RtnMsg: "No code" }],
+  ] as const)(
+    "routes %s capture to readback only (never a second capture) and settles captured only after QueryTrade confirmation",
+    async (_label, initialResponse) => {
+      const fetchFn = vi
+        .fn()
+        .mockResolvedValueOnce(ecpayResponse({ ...initialResponse }))
+        .mockResolvedValueOnce(
+          ecpayResponse({
+            RtnCode: 1,
+            OrderInfo: {
+              TradeNo: "26122600007777",
+              TradeStatus: 1,
+              TotalAmount: 85,
+            },
+          }),
+        );
+      const { f, service, wholeFareEvent } = ecpayFixture(
+        fetchFn,
+        _label.replace(/[^a-z0-9]+/gi, "_"),
+      );
+
+      await service.onTripCompleted(wholeFareEvent);
+      expect(f.charge?.status).toBe("failed");
+      expect(f.charge?.last_error_code).toBe("unknown");
+      expect(f.charge?.next_operation).toBe("readback");
+      expect(f.journal.outcome).toBe("unknown");
+      expect(f.charge?.attempt_count).toBe(1);
+
+      const retryAt = new Date(String(f.charge?.retry_at));
+      await service.processOrder(ORDER, retryAt);
+      expect(fetchFn).toHaveBeenCalledTimes(2);
+      expect(String(fetchFn.mock.calls[0]?.[0])).toContain(
+        "/Merchant/CreatePaymentWithCardID",
+      );
+      expect(String(fetchFn.mock.calls[1]?.[0])).toContain(
+        "/1.0.0/Cashier/QueryTrade",
+      );
+      expect(f.charge?.status).toBe("captured");
+      expect(f.billing?.status).toBe("captured");
+      expect(f.charge?.attempt_count).toBe(1);
+      expect(f.journal.outcome).toBe("completed");
+    },
+  );
 });
