@@ -108,7 +108,7 @@ export function recognize(bytes, python = interpreter) {
 // line (8 s) comes first, and the caller has to start over with more audio.
 export function startListening(signal, python = interpreter) {
   const child = spawn(python, [here("listen.py")], {
-    stdio: ["pipe", "pipe", "ignore"],
+    stdio: ["pipe", "pipe", "ignore", "ignore"],
     signal,
   });
   let text = "";
@@ -135,9 +135,17 @@ export function startListening(signal, python = interpreter) {
 
 // One process answers every request, because loading its models takes longer
 // than a sentence. A request that fails or takes too long ends it.
-function lineProcess(python, script, args = [], limitMs = 120_000) {
+function lineProcess(python, script, args = [], limitMs = 120_000, signal = null) {
   const child = spawn(python, [here(script), ...args], {
-    stdio: ["pipe", "pipe", "ignore"],
+    stdio: ["pipe", "pipe", "ignore", "ignore"],
+  });
+  const onAbort = () => child.kill("SIGKILL");
+  if (signal) {
+    if (signal.aborted) child.kill("SIGKILL");
+    else signal.addEventListener("abort", onAbort, { once: true });
+  }
+  child.once("close", () => {
+    if (signal) signal.removeEventListener("abort", onAbort);
   });
   child.on("error", () => {});
   child.stdin.on("error", () => {});
@@ -148,6 +156,7 @@ function lineProcess(python, script, args = [], limitMs = 120_000) {
     async ask(request) {
       const late = setTimeout(() => child.kill("SIGKILL"), limitMs);
       try {
+        if (signal?.aborted) throw Error();
         child.stdin.write(JSON.stringify(request) + "\n");
         const { value, done } = await lines.next();
         if (done) throw Error();
@@ -158,12 +167,15 @@ function lineProcess(python, script, args = [], limitMs = 120_000) {
         clearTimeout(late);
       }
     },
-    stop: () => child.kill("SIGKILL"),
+    stop: () => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      child.kill("SIGKILL");
+    },
   };
 }
 
-export const callerProcess = (python = interpreter) =>
-  lineProcess(python, "caller.py", Object.values(digests));
+export const callerProcess = (python = interpreter, signal = null) =>
+  lineProcess(python, "caller.py", Object.values(digests), 120_000, signal);
 
 /** `plan` lists the sentences each voice has to say. `cut` returns the bytes
  * the worker would send for an answer, or null when it takes none. Resolves to
@@ -332,9 +344,9 @@ export function createOtpSynthesizer(python = interpreter) {
   };
 }
 
-export async function corpus(summary, plan, cut, python = interpreter) {
-  const caller = callerProcess(python);
-  const clarity = lineProcess(python, "clarity.py");
+export async function corpus(summary, plan, cut, python = interpreter, signal = null) {
+  const caller = callerProcess(python, signal);
+  const clarity = lineProcess(python, "clarity.py", [], 120_000, signal);
   try {
     return await checkClips(summary, plan, {
       say: caller.ask,

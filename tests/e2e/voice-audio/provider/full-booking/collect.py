@@ -35,6 +35,10 @@ Path(sys.argv[1]).write_text(json.dumps(report, indent=2) + "\n")
 if report.get("mode") != "full_booking":
     # It places no call, so it can never stand for a booking or a refusal.
     sys.exit("Diagnostic transcription probe only, not an acceptance result. See sanitized receipt.")
+calls = report.get("calls", [])
+if (report.get("unauthorized_mutation_observed") is True
+        or any(isinstance(c, dict) and c.get("unauthorized_mutation") is True for c in calls)):
+    sys.exit("Unauthorized mutation detected. See sanitized receipt.")
 caller = report.get("caller", {})
 checks = caller.get("voices", {}).get("A", {}).get("checks", {})
 branches = {
@@ -46,10 +50,10 @@ if (caller.get("synthesizer") != "sherpa-onnx-kokoro-multi-lang-v1_1"
         or not re.fullmatch(r"[a-f0-9]{64}", caller.get("model_sha256", ""))
         or set(checks) != branches or not all(value is True for value in checks.values())):
     sys.exit("Caller verification failed. See sanitized receipt.")
-calls = report.get("calls", [])
-if any(c.get("unauthorized_mutation") is True for c in calls):
-    sys.exit("Unauthorized mutation detected. See sanitized receipt.")
 if (report.get("passed") is not True
+        or report.get("stage") == "deadline"
+        or report.get("calls_complete") is False
+        or report.get("run_micros") is None
         or [c.get("scenario") for c in calls] != ["B02", "B03", "C01-B04"]
         or any(c.get("passed") is not True or c.get("media_path") != "ari_loopback"
                or c.get("candidate_sha") != env["CANDIDATE_SHA"] for c in calls)):

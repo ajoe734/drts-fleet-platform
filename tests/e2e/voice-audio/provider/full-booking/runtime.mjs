@@ -468,6 +468,7 @@ export function workerMessages({
   judged,
   collector,
   abort,
+  onProgress = null,
 }) {
   const started = Date.now();
   const onPrompt = followPrompts(live);
@@ -476,13 +477,16 @@ export function workerMessages({
       const row = (report.consent ??= { connections: 0, usage: [] });
       row.connections = Math.max(row.connections, msg.consent);
       if (msg.usage) row.usage.push(msg.usage);
+      onProgress?.();
       return;
     }
     if (msg.traceError) report.diagnostics.tool_trace_incomplete = true;
     if (msg.trace) trace.push(msg);
     if (msg.judgment) judged.push(msg);
-    if (msg.socket)
+    if (msg.socket) {
       report.connections = Math.max(report.connections, msg.socket);
+      onProgress?.();
+    }
     if (msg.event)
       collector.observe(msg.event, () => Math.max(0, Date.now() - started));
     if (msg.ready && msg.socket === 1) {
@@ -492,9 +496,13 @@ export function workerMessages({
     if (msg.socket === 1) onPrompt(msg);
     if (msg.socket === 1 && msg.busy !== undefined) live.busy = msg.busy;
     if (msg.complete && msg.socket === 1) live.completed++;
-    if (msg.usage) report.usage.push({ socket: msg.socket, ...msg.usage });
+    if (msg.usage) {
+      report.usage.push({ socket: msg.socket, ...msg.usage });
+      onProgress?.();
+    }
     if (msg.stop) {
       report.budget_stop = true;
+      onProgress?.();
       abort.abort();
     }
   };
@@ -671,6 +679,8 @@ export async function exercise({
   principal,
   lifecycle = null,
   synthesizeOtp = null,
+  externalSignal = null,
+  onProgress = null,
 }) {
   const isDev5 =
     report.scenario === "B02" ||
@@ -698,8 +708,17 @@ export async function exercise({
   let completed = false;
   let lifecycleDelta = null;
   let activeLifecycle = lifecycle;
+  const onExternalAbort = () => {
+    if (media) expireCall(abort, media);
+    else abort.abort();
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) onExternalAbort();
+    else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
   try {
     report.stage = "api_boot";
+    onProgress?.();
     const apiEnv = apiEnvironment({
       run,
       fixture,
@@ -744,6 +763,7 @@ export async function exercise({
       if (unauthorizedBaselineDrift) {
         report.unauthorized_mutation = true;
         report.stall_code = "unauthorized_mutation";
+        onProgress?.();
         throw Error("unauthorized_mutation");
       }
       if (
@@ -754,6 +774,7 @@ export async function exercise({
       ) {
         report.dispatch_state_changed = true;
         report.stall_code = "dispatch_state_changed";
+        onProgress?.();
         throw Error("dispatch_state_changed");
       }
       activeLifecycle = {
@@ -843,13 +864,22 @@ export async function exercise({
     watchReadback(media, report.diagnostics);
     media.on(
       "message",
-      workerMessages({ live, report, trace, judged, collector, abort }),
+      workerMessages({
+        live,
+        report,
+        trace,
+        judged,
+        collector,
+        abort,
+        onProgress,
+      }),
     );
     await healthy(worker + "/ready", signal);
     await until(AbortSignal.any([signal, AbortSignal.timeout(10000)]), () =>
       bridge.isAriConnected(),
     );
     report.stage = "invite";
+    onProgress?.();
     const callStart = Date.now();
     clock = setTimeout(expireCall, maxCallMs, abort, media);
     try {
@@ -886,6 +916,7 @@ export async function exercise({
             signal,
             lifecycle: activeLifecycle,
             synthesizeOtp,
+            onProgress,
           });
         },
       });
@@ -895,6 +926,8 @@ export async function exercise({
       // The limit is for the call. Its recording has a bounded wait of its own.
       clearTimeout(clock);
     }
+    report.stage = "recording_final";
+    onProgress?.();
     lifecycleDelta = await settle({
       run,
       fixture,
@@ -913,6 +946,7 @@ export async function exercise({
       scheduledDispatchExpectation === "immediate_offer"
     ) {
       report.stage = "driver_acceptance";
+      onProgress?.();
       if (!lifecycleDelta?.taskId) throw Error("missing_driver_task");
       await phone.acceptTask(lifecycleDelta.taskId);
       const acceptedBaseline = await until(
@@ -947,6 +981,9 @@ export async function exercise({
       };
     }
   } finally {
+    if (externalSignal)
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    onProgress?.();
     delete live.otpCode;
     try {
       await collectReadback(media, report.diagnostics);

@@ -153,6 +153,7 @@ export async function converse({
   listen = startListening,
   lifecycle = null,
   synthesizeOtp = null,
+  onProgress = null,
 }) {
   const { readSlot, capturePresentation, publicState } = store;
   const isDev5 =
@@ -217,6 +218,7 @@ export async function converse({
     if (drift.unauthorized) report.unauthorized_mutation = true;
     else report.dispatch_state_changed = true;
     report.stall_code = drift.code;
+    onProgress?.();
     throw Error(drift.code);
   };
 
@@ -378,6 +380,7 @@ export async function converse({
             fee_answer_verified: feeCheck.fee_answer_verified,
             fee_answer_sha256: feeCheck.fee_answer_sha256,
           };
+          onProgress?.();
           if (!feeCheck.fee_answer_verified) {
             report.preview_verified = false;
             report.stall_code = "cancel_fee_not_answered";

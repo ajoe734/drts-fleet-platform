@@ -44,6 +44,90 @@ export const allScenarios = Object.freeze([...cases, ...DEV4_CASES]);
 export const maxCallsPerRun = 6;
 export const maxCallMs = 355_000;
 export const maxTurns = 14;
+// Overall entry-level limits strictly inside Cloud Run's --task-timeout 1800s.
+// Leaves 240s headroom for process-tree shutdown, PostgreSQL stop, cleanup, and
+// emitting the single sanitized receipt to fd 3.
+export const cloudRunTaskTimeoutMs = 1_800_000;
+export const overallJobLimitMs = 1_560_000;
+export const overallShutdownGraceMs = 30_000;
+export const overallCleanupLimitMs = 30_000;
+export const OBSERVED_STAGES = Object.freeze([
+  "startup",
+  "synthesis",
+  "calls",
+  "settlement",
+  "cleanup",
+]);
+export const OBSERVED_DETAIL_STAGES = Object.freeze([
+  "postgres",
+  "authorization",
+  "midnight_guard",
+  "synthesis",
+  "caller_check",
+  "probe",
+  "calls",
+  "migration",
+  "seed",
+  "api_boot",
+  "baseline_readback",
+  "driver_app",
+  "bridge",
+  "worker_profile",
+  "worker_boot",
+  "invite",
+  "recording_notice",
+  "recording_consent",
+  "recording_final",
+  "createdBooking",
+  "readScheduledBooking",
+  "readChangedBooking",
+  "readCancelledBooking",
+  "driver_acceptance",
+  "verdict",
+  "cleanup",
+  "verified",
+  "budget_stop",
+  "probe_stopped",
+  "finished",
+]);
+const DETAIL_TO_COARSE_STAGE = Object.freeze({
+  postgres: "startup",
+  authorization: "startup",
+  midnight_guard: "startup",
+  migration: "startup",
+  seed: "startup",
+  api_boot: "startup",
+  baseline_readback: "startup",
+  driver_app: "startup",
+  bridge: "startup",
+  worker_profile: "startup",
+  worker_boot: "startup",
+  synthesis: "synthesis",
+  caller_check: "synthesis",
+  calls: "calls",
+  invite: "calls",
+  recording_notice: "calls",
+  recording_consent: "calls",
+  probe: "calls",
+  probe_stopped: "calls",
+  budget_stop: "calls",
+  recording_final: "settlement",
+  createdBooking: "settlement",
+  readScheduledBooking: "settlement",
+  readChangedBooking: "settlement",
+  readCancelledBooking: "settlement",
+  driver_acceptance: "settlement",
+  verdict: "settlement",
+  verified: "settlement",
+  cleanup: "cleanup",
+  finished: "cleanup",
+});
+export function coarseStageFor(detailStage) {
+  return typeof detailStage === "string" &&
+    Object.hasOwn(DETAIL_TO_COARSE_STAGE, detailStage)
+    ? DETAIL_TO_COARSE_STAGE[detailStage]
+    : null;
+}
 // Single-setting expectation for scheduled order dispatch behavior pending
 // user decision (Supervisor 2026-12-25 21:3xZ ruling). Both modes are
 // supported across database.ts, settlement.mjs and conversation.mjs.

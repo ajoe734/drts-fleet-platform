@@ -27,6 +27,7 @@ RUN TSX_TSCONFIG_PATH=/workspace/tests/e2e/voice-audio/provider/full-booking/loa
 RUN apt-get update && apt-get install -y --no-install-recommends python3 && rm -rf /var/lib/apt/lists/*
 RUN TSX_TSCONFIG_PATH=/workspace/tests/e2e/voice-audio/provider/full-booking/loader.json \
     node --import tsx --test tests/e2e/voice-audio/provider/full-booking/offline.mjs \
+    tests/e2e/voice-audio/provider/full-booking/supervise-probe.mjs \
     tests/e2e/voice-audio/provider/full-booking/guard-probe.mjs \
     tests/e2e/voice-audio/provider/full-booking/recorder-probe.mjs
 # In real time and on its own: the worker times what it hears, so a busy

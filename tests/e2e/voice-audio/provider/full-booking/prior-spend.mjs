@@ -516,6 +516,12 @@ function validateDynamicReceipt(
     return 0;
   }
   if (!Array.isArray(receipt.calls)) throw Error("budget_receipt_invalid");
+  if (
+    receipt.calls_complete === false ||
+    receipt.run_micros === null ||
+    receipt.cumulative_micros === null
+  )
+    throw Error("budget_receipt_invalid");
   if (receipt.mode !== "transcription_probe") {
     const validLength = allowPrefix
       ? receipt.calls.length >= 1 && receipt.calls.length <= expectedCases.length

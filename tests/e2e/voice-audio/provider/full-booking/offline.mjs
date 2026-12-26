@@ -6679,6 +6679,9 @@ test("collect.py and workflow YAML enforce DEV-5 branch, scenario list, and unau
     candidate_sha: "a".repeat(40),
     run_id: "1",
     passed: true,
+    stage: "finished",
+    calls_complete: true,
+    run_micros: 0,
     caller: {
       synthesizer: "sherpa-onnx-kokoro-multi-lang-v1_1",
       model_sha256: "b".repeat(64),
@@ -6714,13 +6717,29 @@ test("collect.py and workflow YAML enforce DEV-5 branch, scenario list, and unau
         i === 2 ? { ...c, unauthorized_mutation: true } : c,
       ),
     }),
-  ]).then(([ok, missingBranch, wrongCalls, unauthorized]) => {
-    assert.equal(ok.code, 0, ok.stderr);
-    assert.notEqual(missingBranch.code, 0);
-    assert.notEqual(wrongCalls.code, 0);
-    assert.notEqual(unauthorized.code, 0);
-    assert.match(unauthorized.stderr, /Unauthorized mutation/);
-  });
+    runCollect({ ...basePayload, stage: "deadline" }),
+    runCollect({ ...basePayload, calls_complete: false }),
+    runCollect({ ...basePayload, run_micros: null }),
+  ]).then(
+    ([
+      ok,
+      missingBranch,
+      wrongCalls,
+      unauthorized,
+      deadlineStage,
+      callsIncomplete,
+      nullMicros,
+    ]) => {
+      assert.equal(ok.code, 0, ok.stderr);
+      assert.notEqual(missingBranch.code, 0);
+      assert.notEqual(wrongCalls.code, 0);
+      assert.notEqual(unauthorized.code, 0);
+      assert.match(unauthorized.stderr, /Unauthorized mutation/);
+      assert.notEqual(deadlineStage.code, 0);
+      assert.notEqual(callsIncomplete.code, 0);
+      assert.notEqual(nullMicros.code, 0);
+    },
+  );
 });
 
 test("DEV-5 workflow runs paid gate and Taipei midnight guard before cloud authentication", () => {
