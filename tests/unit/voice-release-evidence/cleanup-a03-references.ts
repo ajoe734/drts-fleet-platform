@@ -239,12 +239,57 @@ function retainedHandoff(file: string, node: ts.Node) {
   if (callbackReceiver(node)) return "callback_fixture";
 }
 
-function routeKind(
-  file: string,
-  node: ts.Node | undefined,
-  line: string,
-  after: string,
-) {
+function testResource(file: string, node: ts.Node) {
+  if (!ts.isStringLiteralLike(node) || node.text !== "handoffs") return false;
+  const parent = node.parent;
+  if (ts.isBinaryExpression(parent) && parent.right === node) {
+    if (parent.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken)
+      return ts.isIdentifier(parent.left) && parent.left.text === "resource";
+    const pair = parent.parent;
+    return (
+      parent.operatorToken.kind ===
+        ts.SyntaxKind.ExclamationEqualsEqualsToken &&
+      parent.left.getText() === "seg[2]" &&
+      ts.isBinaryExpression(pair) &&
+      pair.left === parent &&
+      pair.operatorToken.kind === ts.SyntaxKind.BarBarToken &&
+      pair.right.getText().replace(/\s/g, "") === "seg[3]!==handoffId"
+    );
+  }
+  if (
+    file !== "tests/e2e/voice-audio/faults/fault-api-controls.test.mjs" ||
+    !ts.isPropertyAssignment(parent) ||
+    parent.initializer !== node ||
+    parent.name.getText() !== "endpoint"
+  )
+    return false;
+  const request = parent.parent.parent;
+  return (
+    ts.isPropertyAssignment(request) &&
+    request.name.getText() === "request" &&
+    ts.isPropertyAssignment(request.parent.parent) &&
+    request.parent.parent.name.getText() === '"an endpoint that runs no tool"'
+  );
+}
+
+// File-based routing can create an endpoint without a path literal in POST.
+function fileRouteKind(file: string) {
+  if (!sourceFile.test(file)) return;
+  const segments = file
+    .replace(sourceFile, "")
+    .replace(/\/(?:route|index)$/, "")
+    .split("/");
+  const index = segments.findIndex(
+    (part, i) => part === "handoffs" && segments[i - 2] === "sessions",
+  );
+  if (index < 0) return;
+  const rest = segments.slice(index + 1).join("/");
+  return actions.some((action) => rest === "[handoffId]/pbx-" + action)
+    ? "pbx_child"
+    : "retired_path";
+}
+
+function routeKind(file: string, node: ts.Node | undefined, after: string) {
   const action = pbx.exec(after)?.[1];
   if (action && actions.includes(action)) return "pbx_child";
   if (
@@ -264,13 +309,7 @@ function routeKind(
       )
     )
       return "pbx_test";
-    if (
-      node.getText() === '"handoffs"' &&
-      /seg\[2\] !== "handoffs" \|\| seg\[3\] !== handoffId|resource === "handoffs"|an endpoint that runs no tool/.test(
-        line,
-      )
-    )
-      return "test_resource";
+    if (testResource(file, node)) return "test_resource";
     if (
       file ===
         "tests/e2e/voice-audio/sip-to-llm-sim/voice-api-sim-gateway.mjs" &&
@@ -329,8 +368,10 @@ function classify(
           : parent;
         if (
           (ts.isBinaryExpression(comparison) &&
-            comparison.operatorToken.kind ===
-              ts.SyntaxKind.EqualsEqualsEqualsToken) ||
+            (comparison.operatorToken.kind ===
+              ts.SyntaxKind.EqualsEqualsEqualsToken ||
+              comparison.operatorToken.kind ===
+                ts.SyntaxKind.ExclamationEqualsEqualsToken)) ||
           (ts.isVariableDeclaration(parent) &&
             parent.name.getText() === "prefix")
         )
@@ -400,7 +441,7 @@ function classify(
       return "regression_guard";
   }
   if (rule === "route") {
-    const kind = routeKind(file, node, line, after.replaceAll("\\/", "/"));
+    const kind = routeKind(file, node, after.replaceAll("\\/", "/"));
     if (kind) return kind;
   }
   if (isTestPath(file)) return "test_dependency";
@@ -556,17 +597,11 @@ export function auditReferences(
     if (pbxRegistrations.filter((r) => r.action === action).length !== 1)
       issues.push("pbx_registration:" + action);
   for (const file of [...files.keys(), ...assets]) {
-    const pathRule = rules.find(
-      ([rule, pattern]) => rule !== "route" && pattern.test(file),
-    );
-    if (pathRule)
-      references.push({
-        file,
-        line: 0,
-        column: 0,
-        kind: "retired_path",
-        rule: pathRule[0],
-      });
+    for (const [rule, pattern] of rules) {
+      if (!pattern.test(file)) continue;
+      const kind = rule === "route" ? fileRouteKind(file) : "retired_path";
+      if (kind) references.push({ file, line: 0, column: 0, kind, rule });
+    }
   }
   for (const [file, text] of files) {
     let source: ts.SourceFile | undefined;
