@@ -2,14 +2,14 @@
 
 ## SR-LIVE-DOC-001-DEV-8 共享 dev 正式文件驗收實跑（2026-12-26）
 
-**狀態：草稿。獨立銀行檢查已送出，正式模式還沒送出。** 標示「待執行」的欄位沒有結果，不得引用為證據。本卡只收證與寫文件，不改程式、不部署，也不登錄原卡的驗收鍵。Owner `Claude`，Reviewer `Gemini`。
+**狀態：草稿。獨立銀行檢查已通過，正式模式還沒送出。** 標示「待執行」的欄位沒有結果，不得引用為證據。本卡只收證與寫文件，不改程式、不部署，也不登錄原卡的驗收鍵。Owner `Claude`，Reviewer `Gemini`。
 
 ### 版本
 
 | 項目 | 完整 SHA | 來源 |
 | --- | --- | --- |
-| 工具版本（`workflow_sha`） | 待執行（2026-12-25T23:17Z 的 `origin/dev` 為 `e3df95239adc4ac52b04f30deca53d6e512bdc99`） | 送出時的 `origin/dev`，須含 `0119c3648e9eea6b7c36bb704797a6556ef7e856` |
-| 部署版本（`candidate_sha`） | 待執行（2026-12-25T23:17Z 讀回 `a8a8440a91ed3a017dd55e4f47660e9f7bf948ef`） | 送出當時的共享 dev 讀回，部署 run `51767835731` |
+| 工具版本（`workflow_sha`） | 銀行檢查 `5aa3009506ccc9191984a34dd0aea4b3f2de5449`；正式模式待執行 | 送出時的 `origin/dev`，須含 `0119c3648e9eea6b7c36bb704797a6556ef7e856` |
+| 部署版本（`candidate_sha`） | 銀行檢查 `a8a8440a91ed3a017dd55e4f47660e9f7bf948ef`；正式模式待執行 | 送出當時的共享 dev 讀回，部署 run `51767835731` |
 
 `live-document-acceptance.yml` 在獨立銀行檢查與正式模式都取出 `github.sha`，並要求它在 `origin/dev` 的歷史中。部署版另以每個回應的 `x-drts-candidate-sha` 核對 `candidate_sha`。
 
@@ -29,7 +29,20 @@ R14 續期 B 段為 run `51868383202`，2026-12-26T00:05:30Z 送出。旅程 job
 
 ### 獨立銀行檢查
 
-待執行。舊 run `51760018513` 綁定部署版 `1e57a54869ea6a17f5418d46a9ce986a2087b65e`，五個正式案例全部略過。它只用來預先了解銀行代碼與對帳單編號，不補足本節任何缺項。
+**通過。** run `51870902718`，job `160367633762`，2026-12-26T00:28:41Z 至 00:30:35Z，結論 `success`。只送出一次。
+
+| 項目 | 結果 |
+| --- | --- |
+| 銀行代碼與對帳單 | `acme`，`settlement-statement-tenant-demo-001-2026-03`（18,920 bytes，SHA-256 `28419c3da615ad9d6d7887cd7e3761247ac234c3dc76303d56fdf6f1bd827049`） |
+| 獨立驗簽 | `verify_artifact.py` 離開碼 0；狀態 `SIGNED`，簽章與內容雜湊都相符 |
+| 公鑰 | 回應的金鑰代號為 `drts-dev-bank-20261010`；驗證用公鑰的 SHA-256 指紋為 `398dec186a2a68eef037ef3d24819aeffcbed9b65abf506dd18e597b9196bb0c`，並以它驗過簽章，兩者成對 |
+| `bank_ops_viewer`、竄改角色、偽造登入 | 三者都回 403 `FORBIDDEN`，回應不含檔案內容，版本都是 `a8a8440a91ed3a017dd55e4f47660e9f7bf948ef` |
+| 收據成品 | `17881612885`，SHA-256 `978d5eda595b269803ebd88bee0eb516911185aa3e6595d0fb67b408715fd9b8` |
+| 紀錄成品 | `17881912143`，SHA-256 `dae423d8c20f0f63dacb3324a227274dd3158bd1cc5dfebfebfd5c6f8728d1ef` |
+
+同一 run 的離線測試 380 項通過、5 項略過。略過的就是五個正式案例，所以這次通過不算正式驗收；收據也寫明 `official_acceptance_satisfied: false`。
+
+舊 run `51760018513` 綁定部署版 `1e57a54869ea6a17f5418d46a9ce986a2087b65e`，五個正式案例全部略過。它只用來預先了解銀行代碼與對帳單編號，不補足本節任何缺項。
 
 ### 正式模式五個案例
 
