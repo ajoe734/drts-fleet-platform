@@ -1383,7 +1383,7 @@ jobs:
       contents: read
       pull-requests: write
     steps:
-      - name: Return ready dev PR to draft after transition bridge or unapproved ready_for_review
+      - name: Return ready dev PR to draft after transition bridge approval
         id: bridge-draft-transition
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -1434,11 +1434,12 @@ jobs:
               print("approved" if approved else "unapproved")
           PY
           )"
-          if [ "$bridge_state" = "approved" ]; then
-            echo "Transition bridge approval observed on run $RUN_ID for PR #$PR_NUMBER head $EXPECTED_HEAD_SHA."
-          else
-            echo "No ui-e2e-after-approval deployment approval recorded on run $RUN_ID; returning unapproved ready PR #$PR_NUMBER to draft."
+          if [ "$bridge_state" != "approved" ]; then
+            echo "::warning::No ui-e2e-after-approval deployment approval recorded on run $RUN_ID (environment protection rules may be absent); skipping draft conversion to avoid ready/draft flapping while keeping full CI blocked."
+            echo "Skipping draft conversion (bridge_state=$bridge_state)."
+            exit 0
           fi
+          echo "Transition bridge approval observed on run $RUN_ID for PR #$PR_NUMBER head $EXPECTED_HEAD_SHA."
           meta="$(gh pr view "$PR_NUMBER" --repo "$REPO" --json state,isDraft,headRefOid)"
           should_undo="$(python3 -c '
           import json, sys

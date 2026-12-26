@@ -1618,8 +1618,10 @@ def _recover_failed_approval_gate_runs(
 ) -> tuple[bool, bool]:
     """Retry a gate-only `run_attempt == 1` failure on the failed workflow once.
 
-    Returns ``(should_defer_failure, changed)``. Never masks real test failures,
-    never retries a completed sibling workflow, and never toggles PR draft state.
+    In-flight attempt-1 gate-only runs wait to settle before issuing the single
+    rerun. Returns ``(should_defer_failure, changed)``. Never masks real test
+    failures, never retries a completed sibling workflow, and never toggles PR
+    draft state.
     """
     if (
         not candidate_approved_for_full_ci(task)
@@ -1697,15 +1699,18 @@ def _recover_failed_approval_gate_runs(
         return False, False
 
     recoverable_ids: list[int] = []
+    settling_ids: list[int] = []
     for rid in sorted(failed_run_ids, key=lambda v: -1 if v is None else v):
         if rid is None or rid not in candidate_runs:
             return False, False
         run = candidate_runs[rid]
-        if (
-            str(run.get("status") or "").upper() != "COMPLETED"
-            or str(run.get("conclusion") or "").upper() != "FAILURE"
-            or run.get("run_attempt") != 1
-        ):
+        if run.get("run_attempt") != 1:
+            return False, False
+        run_status = str(run.get("status") or "").upper()
+        run_conclusion = str(run.get("conclusion") or "").upper()
+        is_completed_failure = run_status == "COMPLETED" and run_conclusion == "FAILURE"
+        is_settling = _is_inflight_workflow_run(run)
+        if not (is_completed_failure or is_settling):
             return False, False
         matched_spec = next(
             (spec for spec in GATE_FAILURE_RECOVERY_SPECS if _matches_workflow_spec(run, spec[0], spec[1])),
@@ -1729,7 +1734,10 @@ def _recover_failed_approval_gate_runs(
         ]
         if any(c.get("name") not in allowed_failed_names for c in failed_checks):
             return False, False
-        recoverable_ids.append(rid)
+        if is_completed_failure:
+            recoverable_ids.append(rid)
+        else:
+            settling_ids.append(rid)
 
     stored = entry.get("gate_failure_reruns")
     if (
@@ -1754,6 +1762,19 @@ def _recover_failed_approval_gate_runs(
 
     changed = False
     deferred = False
+    for rid in settling_ids:
+        if rid not in retried_run_ids:
+            deferred = True
+        else:
+            polls = propagation_polls.get(str(rid), 0) + 1
+            if polls <= MAX_GATE_RERUN_PROPAGATION_POLLS:
+                propagation_polls[str(rid)] = polls
+                stored["retried_run_ids"] = retried_run_ids
+                stored["propagation_polls"] = propagation_polls
+                entry["gate_failure_reruns"] = stored
+                deferred = True
+            else:
+                return False, changed
     for rid in recoverable_ids:
         if rid not in retried_run_ids:
             try:

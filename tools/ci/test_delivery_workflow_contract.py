@@ -990,7 +990,7 @@ class StaticCheckOwnershipTests(unittest.TestCase):
             with self.subTest(bridge_if=True, event=event, action=action, draft=draft, run_full_ci=run_full_ci, head_repo=head_repo):
                 self.assertEqual(bool(expression(bridge_if, ctx)), expected)
 
-        bridge_step = step_block(bridge, "Return ready dev PR to draft after transition bridge or unapproved ready_for_review")
+        bridge_step = step_block(bridge, "Return ready dev PR to draft after transition bridge approval")
         bridge_run_lines = bridge_step.split("        run: |\n", 1)[1].splitlines()
         bridge_script_lines = []
         for line in bridge_run_lines:
@@ -998,12 +998,13 @@ class StaticCheckOwnershipTests(unittest.TestCase):
                 break
             bridge_script_lines.append(line[10:])
         bridge_script = "\n".join(bridge_script_lines)
+        approved_json = '[[{"state":"approved","user":{"login":"ajoe734"},"environments":[{"name":"ui-e2e-after-approval"}]}]]'
         for label, approvals_json, state, is_draft, actual_sha, expect_mutation, expect_msg in (
-            ("bridge_approved", '[[{"state":"approved","user":{"login":"ajoe734"},"environments":[{"name":"ui-e2e-after-approval"}]}]]', "OPEN", False, head_sha, True, "bridge_state=approved"),
-            ("bridge_unapproved", "[[]]", "OPEN", False, head_sha, True, "bridge_state=unapproved"),
-            ("bridge_already_draft", "[[]]", "OPEN", True, head_sha, False, "Skipping draft conversion"),
-            ("bridge_head_moved", "[[]]", "OPEN", False, moved_sha, False, "Skipping draft conversion"),
-            ("bridge_closed_pr", "[[]]", "CLOSED", False, head_sha, False, "Skipping draft conversion"),
+            ("bridge_approved", approved_json, "OPEN", False, head_sha, True, "bridge_state=approved"),
+            ("bridge_unapproved", "[[]]", "OPEN", False, head_sha, False, "bridge_state=unapproved"),
+            ("bridge_already_draft", approved_json, "OPEN", True, head_sha, False, "Skipping draft conversion"),
+            ("bridge_head_moved", approved_json, "OPEN", False, moved_sha, False, "Skipping draft conversion"),
+            ("bridge_closed_pr", approved_json, "CLOSED", False, head_sha, False, "Skipping draft conversion"),
         ):
             with self.subTest(label=label), tempfile.TemporaryDirectory(prefix="bridge-undo-") as tmp:
                 log_path = Path(tmp) / "gh.log"
