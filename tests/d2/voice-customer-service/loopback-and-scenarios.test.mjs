@@ -922,14 +922,14 @@ test("synthetic audio codec round-trips PCM16/u-law, detects silence vs tone, an
   assert.equal(getUtteranceProvenance("VA-A04").synthetic, true);
 });
 
-test("static inspector verifies actual repo candidate 19-tool catalog, VA-A01 sole entry, and VA-A05 A/B/C/D/E matrix", () => {
+test("static inspector verifies actual repo candidate 20-tool catalog, VA-A01 sole entry, and VA-A05 A/B/C/D/E matrix", () => {
   const report = inspectCandidateSource(REPO_ROOT);
   assert.equal(report.va_a01.ok, true);
   assert.equal(report.va_a01.static_only_not_d2_pass, true);
   assert.equal(report.va_a01.legacy_business_router_detected, false);
 
   assert.equal(report.va_a02.ok, true);
-  assert.equal(report.va_a02.tool_count, 19);
+  assert.equal(report.va_a02.tool_count, 20);
   assert.match(report.va_a02.tool_registry_sha256, /^[a-f0-9]{64}$/);
   assert.equal(report.va_a02.gemini_uses_shared_catalog, true);
   assert.equal(report.va_a02.openai_uses_shared_catalog, true);
