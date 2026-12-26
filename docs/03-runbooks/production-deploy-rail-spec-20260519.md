@@ -57,6 +57,8 @@ does not match `${PROD_ARTIFACT_REGION}-docker.pkg.dev`.
 - `PROD_GCP_PLATFORM_ADMIN_SERVICE`
 - `PROD_GCP_OPS_CONSOLE_SERVICE`
 - `PROD_GCP_MIGRATION_JOB`
+- `PROD_GCP_EGRESS_NETWORK` and `PROD_GCP_EGRESS_SUBNET` (set both or
+  neither; see "Fixed outbound IP" below)
 
 Defaults:
 
@@ -115,6 +117,34 @@ project:
 Optional mapping:
 
 - `${PROD_SECRET_PREFIX}-internal-key` -> `DRTS_INTERNAL_KEY`
+
+### Fixed outbound IP (optional)
+
+Providers that allowlist the caller's source IP, such as Mitake SMS, need the
+api to leave through one fixed address. Cloud Run otherwise uses Google's
+shared, changing egress pool. The load balancer IP only receives traffic and
+cannot be used for this.
+
+Wiring, in the production project and region:
+
+- a custom VPC network and one subnet (at least /26, Private Google Access on)
+- a reserved regional static IP
+- a Cloud Router with Cloud NAT that covers that subnet and uses only the
+  reserved IP
+- `roles/compute.networkViewer` for the deployer service account
+
+With `PROD_GCP_EGRESS_NETWORK` and `PROD_GCP_EGRESS_SUBNET` set to the short
+network and subnet names, the rail deploys the api (only) with
+`--network`, `--subnet` and `--vpc-egress all-traffic`. Verify then rejects an
+api revision that does not carry that network and egress setting. With both
+unset, deploy commands are unchanged and `gcloud run deploy` keeps whatever
+network settings the service already has. A half-set pair, a full resource
+path or an invalid name fails the plan.
+
+Current production resources: network `drts-prod-egress-vpc`, subnet
+`drts-prod-egress-us-central1`, address `drts-prod-egress-ip`, router
+`drts-prod-egress-router`, NAT `drts-prod-egress-nat`. New Direct VPC
+instances have no internet for roughly the first 10 to 30 seconds.
 
 ### Cloud SQL attachment
 

@@ -267,11 +267,12 @@ live execution and dispatch requirements.
 E2E run. It parses the request, calls [`runHarness`](./run-harness.mjs) and
 prints one JSON result on stdout.
 
-**It cannot run a call yet.** The `api_db`, `asterisk` and `worker` factories
-exist, but `wiring` in `run.mjs` is still empty. Filling it, the `provider`
-factory and the call driver belong to `VOICE-E2E-COMPOSE-001`. Until then every
-otherwise valid request is refused with `missing_stage`. The command line has no
-option for supplying substitutes.
+**It cannot run a call yet.** `wiring` in `run.mjs` holds the `api_db`, `asterisk`
+and `worker` stages of [`isolated-wiring.mjs`](#isolated-wiring). The `provider`
+stage and the call driver are still missing and belong to `VOICE-E2E-COMPOSE-001`.
+Until both exist, every otherwise valid request is refused with `missing_stage` at
+`provider`, before a factory is called. Nothing has been started by then. The
+command line has no option for supplying substitutes.
 
 ```sh
 node tests/e2e/voice-audio/run.mjs \
@@ -381,13 +382,13 @@ frozen. The `provider` stage and the call driver get it from
 `ctx.resources.get("worker")` and `resources.get("worker")`. It holds neither
 the process handle nor the environment.
 
-| Time limit            |  Default | Reason                                                                                                                                              |
-| --------------------- | -------: | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `timeoutMs`           | `25_000` | The [budget below](#180-s-migration-timeout-vs-runmjs-acquirems).                                                                                   |
-| `readyTimeoutMs`      | `20_000` | 80% of `timeoutMs`, which leaves time for the readback. It equals the ARI wait in `asterisk/isolated/run.mjs`.                                      |
-| `drainTimeoutSeconds` |     `15` | The Worker's own default, set explicitly. `handleShutdown` in `server.ts` drains for up to this long after `SIGTERM` and then exits.                |
-| `stopGraceMs`         | `20_000` | Must exceed the drain, or a Worker that shuts down correctly would be killed. The factory refuses other values.                                     |
-| `killGraceMs`         |  `2_000` | Wait for the exit after `SIGKILL`. Stopping takes at most 22 s, below the current `releaseMs` of 25 s and the recommended 35 s. Keep it below both. |
+| Time limit            |  Default | Reason                                                                                                                               |
+| --------------------- | -------: | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `timeoutMs`           | `25_000` | See [Time limits](#time-limits).                                                                                                     |
+| `readyTimeoutMs`      | `20_000` | 80% of `timeoutMs`, which leaves time for the readback. It equals the ARI wait in `asterisk/isolated/run.mjs`.                       |
+| `drainTimeoutSeconds` |     `15` | The Worker's own default, set explicitly. `handleShutdown` in `server.ts` drains for up to this long after `SIGTERM` and then exits. |
+| `stopGraceMs`         | `20_000` | Must exceed the drain, or a Worker that shuts down correctly would be killed. The factory refuses other values.                      |
+| `killGraceMs`         |  `2_000` | Wait for the exit after `SIGKILL`. Stopping takes at most 22 s, below the `releaseMs` of 35 s in `run.mjs`.                          |
 
 Release succeeds only if the Worker was still running, got `SIGTERM` and exited
 with code 0. The Worker also exits with 0 when its own drain ran out of time, so
@@ -405,6 +406,102 @@ and reason:
 | `worker_readback_failed`  | `readback_failed`, `no_observation`, `readback_exited`, `readback_cancelled`, `readback_expired`                                         |
 | `worker_stop_failed`      | `stop_unconfirmed`, `forced_kill`, `exited_before_release`, `signal_exit`, `nonzero_exit`. The harness reports each as `release_failed`. |
 | `worker_unknown_resource` | `unknown_resource`                                                                                                                       |
+
+### Isolated wiring
+
+[`isolated-wiring.mjs`](./isolated-wiring.mjs) supplies what the first three stage
+factories leave open: it starts and stops one Docker container per stage and reads
+back what runs. `run.mjs` calls it and adds nothing. Every order, deadline and verdict
+stays in the stage modules.
+
+| Stage      | Container                                                                                                                          | Ready when                                                                               | Stopped by                                                                           |
+| ---------- | ---------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `api_db`   | The candidate's API image. The database is one of [`postgres-run.ts`](../api-db/postgres-run.ts), migrated and seeded for this run | `/api/health` answers                                                                    | `SIGTERM`, after 10 s removal. The API must exit with 0 or 143. Then `DROP DATABASE` |
+| `asterisk` | The 45-module package, unpacked for this run from bytes that `verify_pbx.py` has checked                                           | The checks of [`asterisk-driver.mjs`](../asterisk/asterisk-driver.mjs), by `docker exec` | `SIGTERM`, after 5 s removal. Then its directory is deleted                          |
+| `worker`   | The candidate's Worker image with its own command                                                                                  | `/status` reports the ARI connection, and ARI knows the application                      | As in [The `worker` stage](#the-worker-stage)                                        |
+
+A container counts as ended only when Docker no longer lists it. If its client ends
+first, it is removed and reported as killed.
+
+A run can be cancelled while Docker is still creating a container. `docker rm --force`
+succeeds then and removes nothing, so it is repeated until `docker run` has ended.
+`run.mjs` exits once it has reported, which ends these attempts too. A stage that fails
+to start therefore reports only after its container is gone, or after another 60 s with
+the code `<stage>_container_not_removed`. A release that fails with the container still
+there has the same code. After that code, look for the container named like its log file
+in `VOICE_COMPOSE_LOGS`. The harness has two more reports that leave this open:
+`release_deadline_elapsed`, and `releaseStatus: release_failed` of a stage that was
+refused for its readback. Codes such as `cancel_timeout` and `cleanup_unconfirmed` say
+that a stage's own limit was too short. The container was removed after it.
+
+Containers run without capabilities, with a read-only root and as the calling user.
+Secrets are made for each run and go into a container's environment by name, so no
+command line holds one. Output goes to private files in the log directory.
+
+Settings come from the environment and are read when `api_db` starts. A missing or
+unsuitable one stops the run there with `api_db_env_failed`.
+
+| Variable                                              | Value                                                                                                                          |
+| ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `VOICE_COMPOSE_API_IMAGE`, `…_WORKER_IMAGE`           | `127.0.0.1:<port>/<name>@sha256:<digest>`. Any other registry, or a tag, is refused                                            |
+| `VOICE_COMPOSE_PBX_IMAGE`                             | An image with the PBX's system libraries                                                                                       |
+| `VOICE_COMPOSE_PBX_PACKAGE`                           | The package of [`build-pbx.sh`](../asterisk/isolated/build-pbx.sh)                                                             |
+| `VOICE_COMPOSE_NETWORK`                               | `container:<ID>` of the container that runs `run.mjs`. Nothing else is accepted, because the Worker listens on every interface |
+| `VOICE_COMPOSE_WORK`                                  | An empty directory. Its path is part of `configSha256`, so use the same one in every run                                       |
+| `VOICE_COMPOSE_WORK_SOURCE`                           | The same directory as the Docker host sees it. Defaults to `VOICE_COMPOSE_WORK`                                                |
+| `VOICE_COMPOSE_LOGS`                                  | An existing private directory                                                                                                  |
+| `VOICE_AUDIO_HOSTED_PG`, `VOICE_AUDIO_PG_CONTROL_URL` | As `postgres-run.ts` requires                                                                                                  |
+
+The working directory must be the root of the checkout. `postgres-run.ts` is loaded
+through the `tsx` of `apps/api` only when the database is needed, so a refused request
+needs neither an install nor a build of the workspace packages. The wiring sets
+`TSX_TSCONFIG_PATH` itself, to
+[`asterisk/isolated/tsconfig.json`](../asterisk/isolated/tsconfig.json). With the one of
+`apps/api` the workspace packages load without values and the seed fails.
+
+[`run-isolated.sh`](./run-isolated.sh) prepares all of this for a committed candidate
+and calls [`isolated-check.mjs`](./isolated-check.mjs). It is a check of the wiring and
+not a second entry point:
+
+```sh
+tests/e2e/voice-audio/compose/run-isolated.sh \
+  NEW_EVIDENCE_DIRECTORY PBX_PACKAGE BUILD_DIRECTORY [BUILDX_BUILDER]
+```
+
+It builds both images from a private clone of the commit, labels them, pushes them to a
+registry that listens on `127.0.0.1` only and removes everything again. The run itself
+happens in a container without a network. It needs Docker with `buildx`, 26 GiB of free
+disk and about a quarter of an hour. `receipt.json` holds the times, the commit, every field and
+what was left behind. The check has three parts:
+
+1. `run.mjs` with a valid request. It must refuse at `provider` and start nothing.
+2. `runLifecycle` with the three stages. Each must be acquired and released once. This
+   shows that the stages work. It is not the formal comparison.
+3. `runHarness` with a provider stage and a call driver that are labelled test doubles.
+   This is the formal comparison. Today it stops at `asterisk` with
+   `audioProfile_missing`, and neither double is reached. The approved `dataSha256` and
+   `configSha256` are those of part 2, so equal values here show that they repeat.
+
+Exit code 0 means that all of this happened. It does not mean that the formal
+comparison passed.
+
+The API runs without the identity server and the workload principal that
+[`asterisk/isolated/run.mjs`](../asterisk/isolated/run.mjs) adds. A Worker needs them
+for its first request in a call, so they come with the call driver.
+
+### Time limits
+
+| Limit               |             ms | Basis                                                                                                                                                                                                                                                                  |
+| ------------------- | -------------: | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `api_db` stage      |        200,000 | 180 s for `db-apply.sh` in `postgres-run.ts`, 20 s for seeding and the API. Measured on the development VM: 88 s in all, 77 s of it the migration and 9 s the API. 119 s when the VM was busy                                                                          |
+| `asterisk` stage    |         40,000 | `readyTimeoutMs` in `asterisk/isolated/run.mjs`. Measured: 6 s with the package check                                                                                                                                                                                  |
+| `worker` stage      |         25,000 | 20 s for the ARI connection and 5 s for the readback. Measured: 3 s                                                                                                                                                                                                    |
+| `provider` stage    |         15,000 | Reserved                                                                                                                                                                                                                                                               |
+| `acquireMs`         |        280,000 | The sum of the four                                                                                                                                                                                                                                                    |
+| `callMs`, `drainMs` | 45,000, 10,000 | What is left for ten steps. No call has been measured yet                                                                                                                                                                                                              |
+| `releaseMs`         |         35,000 | `api_db` is the longest: 10 s for `SIGTERM`, 3 s for the removal and 20 s for `DROP DATABASE`. The PBX has 15 s and the Worker 22 s. Measured: 5 s for the Worker and below 1 s for the other two                                                                      |
+| `lateRemoval`       |         60,000 | Only after a failed start, for a container that Docker is still creating. Not measured, chosen well above the 9 s that the API needed to start. Such a run makes no call, so it ends after at most 280 s and the releases. The late stage needs up to 93 s beside them |
+| **Worst case**      |        880,000 | 280 + 10 × 45 + 10 + 4 × 35 s, within the 900 s of `EXECUTION_ENVELOPE`. A test adds this up from `run.mjs`                                                                                                                                                            |
 
 ### Call driver
 
@@ -426,8 +523,8 @@ step that was still running after that, so its evidence cannot be trusted.
 
 `timeouts` needs four positive integers in milliseconds: `acquireMs` for all
 acquisition, `callMs` per step, `drainMs` and `releaseMs` per resource. The
-defaults in `run.mjs` add up to at most 890 seconds, within the 900 seconds of
-`EXECUTION_ENVELOPE`. Late arrivals are not part of that sum.
+defaults in `run.mjs` add up to at most 880 seconds, see
+[Time limits](#time-limits). Late arrivals are not part of that sum.
 
 `createMonotonicScheduler()` returns whole milliseconds, because `runLifecycle`
 requires safe integers. It checks the clock on each delivery, since Node can fire
@@ -456,6 +553,94 @@ and provider errors can contain credentials or caller data. Stage factories and
 the driver must keep their own controlled diagnostics.
 
 ## Offline verification
+
+### The three isolated stages in `run.mjs` (`VOICE-E2E-COMPOSE-001-DEV-27`)
+
+The base is `origin/dev` at `b35553d7c3a25a7daeb182ba42526f5060e1334e`, which includes
+`044691b2ac696d9bc50fdc77393bfa23f8e49520` and `2b2be54cec81599278d786dccad15236f6c75c42`. `VOICE-E2E-COMPOSE-001` keeps its own
+delivery and external acceptance. This card changed neither it nor its candidate.
+
+| Same valid request   | Exit | `firstFailure`                         |
+| -------------------- | ---: | -------------------------------------- |
+| Before, `e1d7b71510` |    2 | `request`, `api_db`, `missing_stage`   |
+| Now                  |    2 | `request`, `provider`, `missing_stage` |
+
+| Acceptance                                     | Evidence                                                                                                                                                                                                                         |
+| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Refused before anything starts                 | `run-harness.test.mjs` runs `run.mjs` with complete settings while every way to start a process, open a connection or listen is reported. A second test shows that this guard sees what the wiring uses                          |
+| Readers use running parts only                 | `isolated-wiring.test.mjs`: other approved values give the same readback, other running parts give another one, and unreadable ones are missing                                                                                  |
+| Cleanup after cancel, timeout and failed start | The same file, for each of the three stages, with the real stage modules and doubles for Docker, PostgreSQL and HTTP. No container, database or PBX directory may be left. The same while Docker is still creating the container |
+| A leftover is told apart                       | The same file. Only a container that may still be there gives `<stage>_container_not_removed` in the printed report                                                                                                              |
+| The product loads with its packages            | The same file loads it in a new process as `run.mjs` would, and finds values in `@drts/contracts`                                                                                                                                |
+| `COMPOSE` is still missing                     | `ci/hosted-plan.test.mjs` asks `run.mjs` for all four stages and the call driver. Six partly wired forms count as missing                                                                                                        |
+| Real run                                       | `run-isolated.sh` on the development VM. The commit, times and digests of the receipt are in the handoff of this card. It is neither a hosted nor a live result                                                                  |
+
+The review of `8ab08b5a3` found two defects, both in `isolated-wiring.mjs`:
+
+| Finding                                                                | Cause                                                                                                                        | Now                                                                                                |
+| ---------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| With only the settings listed above, seeding failed                    | The default `TSX_TSCONFIG_PATH` led to type declarations. `run-isolated.sh` set another one, so the real run did not show it | The wiring sets the right one, and `run-isolated.sh` sets none                                     |
+| A cancelled run could leave its container, and the report looked clean | `docker rm --force` was sent once, before Docker had created the container. The double failed there, but Docker succeeds     | Repeated until `docker run` ends, waited for before the report, and reported if that is not enough |
+
+With real Docker and `docker run` held back, then cancelled after 0.5 s. The process
+ends right after its report, as `run.mjs` does:
+
+| Held back                                                              | `8ab08b5a3`                                            | Now                                                        |
+| ---------------------------------------------------------------------- | ------------------------------------------------------ | ---------------------------------------------------------- |
+| `api_db`, 12 s                                                         | Container left                                         | Nothing left                                               |
+| `asterisk`, 7 s                                                        | PBX and its directory left                             | Nothing left                                               |
+| `api_db`, `asterisk` 20 s, `worker` 25 s, longer than their own limits | Repeating alone was tried for `api_db`: container left | Nothing left                                               |
+| `api_db`, 30 s, with `lateRemoval` cut to 5 s                          | Not run                                                | Container left, reported as `api_db_container_not_removed` |
+
+Not covered: a call, the provider stage, a hosted run and a comparison of all 19
+fields. [What each field still needs](./resource-readback.md#fields-without-a-source).
+
+### Manual D2 preflight (`VOICE-E2E-COMPOSE-001-DEV-28`)
+
+The [workflow](../../../../.github/workflows/voice-audio-e2e.yml) now binds the
+manual `d2` job to `voice-audio-d2`. [Controller inputs](../ci/d2-approval.md#手動預檢)
+must come from the independent controller. The job checks the user's approval
+and the US$5 per run and US$20 cumulative limits. It has no provider credentials,
+call driver or paid step. Live passes remain zero.
+
+The baseline was `origin/dev` at `1524bb18b553e9dd117feca695e88d60ceef8109`.
+The code and tests are at `f71a83253c1c2beb6a689c142bdd1fefb9ac3031`.
+The candidate handoff records the full SHA and final results. Paths below
+are relative to `.local/VOICE-E2E-COMPOSE-001-DEV-28/` on the development VM
+(Node 22.23.2). The controller, clock and GitHub responses in the executable
+tests are synthetic. The environment readback is a separate read-only check.
+
+| Acceptance                                 | Source and baseline                                                                                                                            | Verification                                                                                                                                                          | Outside this check                                                             |
+| ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| Manual trigger and offline isolation       | The first regression at `bb3231d805` found only `offline`. The D2 example exited 1.                                                            | `baseline.tap` → `hosted-recheck.tap`, 45/45, exit 0. The tests run the actual selection and checkout scripts against two Git repositories and check both path lists. | No manual dispatch.                                                            |
+| Approval, budget and privacy               | `preflightApprovedD2` had no workflow caller. The new CLI reads the run and environment, checks the controller evidence and scans the summary. | `approval-check.tap`, 20/20, exit 0, including refusal without output and the successful CLI path.                                                                    | No live receipt, reservation, artifact upload or paid call.                    |
+| Environment status                         | `ci/README.md` and `ci/hosted-plan.md` said the environment was absent.                                                                        | `baseline.log` and `readback.log` show the old text and the actual reviewer settings.                                                                                 | Promotion to main and the user's own approval remain outstanding.              |
+| `same_sha_independent_review_ci_dev_merge` | Run the commands below on a clean candidate.                                                                                                   | See `<full SHA>/` for local results, including `offline/summary.json`.                                                                                                | Codex review, hosted CI and dev merge are recorded by the candidate lifecycle. |
+
+```sh
+ci=tests/e2e/voice-audio/ci
+sha=$(git rev-parse HEAD)
+out=".local/VOICE-E2E-COMPOSE-001-DEV-28/$sha"
+timeout 120s pnpm --filter '@drts/api^...' run build
+TMPDIR=/tmp timeout 150s node --test "$ci/hosted-plan.test.mjs" "$ci/d2-approval.test.mjs"
+TMPDIR=/tmp timeout 840s node "$ci/run-offline.mjs" --candidate "$sha" \
+  --worker-source apps/voice-media-worker --api-source apps/api \
+  --schema-source infra/migrations --missing-modules COMPOSE \
+  --collect-timeout-seconds 180 --run-timeout-seconds 600 --out "$out/offline"
+```
+
+### Pull request check (`VOICE-E2E-COMPOSE-001-DEV-26`)
+
+[`voice-audio-e2e.yml`](../../../../.github/workflows/voice-audio-e2e.yml) runs the
+whole offline list, `compose/*.test.mjs` included, on pull requests to `dev` and
+`main` and on every merge to `dev` that touches a file the list reads. The check is
+called **Voice audio offline list**. Its only command is
+[`ci/run-offline.mjs`](../ci/run-offline.mjs). When it runs, what it reads and what
+stays unconnected are in [`ci/hosted-plan.md`](../ci/hosted-plan.md#已接線的離線工作).
+
+It never calls `run.mjs`, which has no `provider` stage and no call driver yet, so
+`COMPOSE` stays in the list of missing modules. It is the offline part of `dedicated_ci_wiring` only.
+That key and every call acceptance stay open in `VOICE-E2E-COMPOSE-001`.
 
 ### Readback and staged comparison (`VOICE-E2E-COMPOSE-001-DEV-25`)
 
@@ -526,7 +711,8 @@ No process was left behind, and the Worker's logs held neither credential.
 | `run.mjs` unchanged                                    | None                                             | The command line still exits 2 with `missing_stage`                                                                                                                            |                                     |
 | Independent review, CI and merge                       | Pull request to `dev`                            |                                                                                                                                                                                | Pending `Claude2`, CI and merge     |
 
-Pull request CI does not run `compose/*.test.mjs` yet. These offline results
+Pull request CI did not run `compose/*.test.mjs` at that time. It does since
+[`DEV-26`](#pull-request-check-voice-e2e-compose-001-dev-26). These offline results
 count toward neither hosted nor live acceptance. `VOICE-E2E-COMPOSE-001` keeps
 the `provider` stage, the call driver, the wiring in `run.mjs`, the real readback
 sources, the hosted run and its five acceptance keys.
@@ -628,17 +814,17 @@ another worktree, so the probe used the intact pnpm store paths via
 
 #### `180 s` migration timeout vs. `run.mjs` `acquireMs`
 
-`api-db/postgres-run.ts:54` allows up to `180_000 ms` for `db-apply.sh` alone,
-while `run.mjs:28` sets `acquireMs: 180_000` for all four stages combined.
-Two manual-scheduler tests in [`api-db-stage.test.mjs`](./api-db-stage.test.mjs)
-confirm the collision:
+`run.mjs` has used the budget below since `DEV-27`, see [Time limits](#time-limits).
+This is why it changed. `api-db/postgres-run.ts:54` allows up to `180_000 ms` for
+`db-apply.sh` alone, while `run.mjs` had `acquireMs: 180_000` for all four stages
+combined. Two manual-scheduler tests confirmed the collision:
 
 - A migration taking `180_000 ms` hits `stage_deadline_elapsed` on `api_db` and
   cleans up the late arrival once (`late_released`).
 - A `170_000 ms` migration leaves only `10_000 ms` for `asterisk` (even with
   `timeoutMs: 15_000`), timing out `asterisk` and unwinding `api_db`.
 
-Recommended `run.mjs` budget (not edited by this card) staying within
+Recommended `run.mjs` budget staying within
 `EXECUTION_ENVELOPE.taskTimeoutSeconds = 900`:
 
 - `acquireMs: 280_000`:
@@ -687,9 +873,10 @@ Neither side was modified. `VOICE-E2E-COMPOSE-001` must freeze
 #### Offline verification results (`VOICE-E2E-COMPOSE-001-DEV-23`)
 
 Node v22.23.2, offline (both test files guard `globalThis.fetch` and
-`Socket.prototype.connect` and assert zero calls). Pull request CI does not run
-`compose/*.test.mjs` yet; `Claude2` should re-run these commands during
-independent review.
+`Socket.prototype.connect` and assert zero calls). Pull request CI did not run
+`compose/*.test.mjs` at that time, so `Claude2` had to re-run these commands
+during independent review. It does since
+[`DEV-26`](#pull-request-check-voice-e2e-compose-001-dev-26).
 
 ```sh
 d=tests/e2e/voice-audio
@@ -736,15 +923,14 @@ timeout 100s node --test "$d/case-map/case-map.test.mjs" "$d"/ci/{hosted-plan,di
 
 #### Handback to `VOICE-E2E-COMPOSE-001`
 
-These offline results grant zero hosted or live acceptance credit.
-`VOICE-E2E-COMPOSE-001` still owns:
+These offline results grant zero hosted or live acceptance credit. `DEV-24` to
+`DEV-27` have delivered the `worker` stage, the readback, the offline check and the
+wiring of the first three stages. `VOICE-E2E-COMPOSE-001` still owns:
 
-1. The readers for [`resource-readback.mjs`](./resource-readback.md), which
-   `DEV-25` delivered, and the
-   [sources that do not exist yet](./resource-readback.md#handback-to-voice-e2e-compose-001).
-2. Real `provider` stage factory and `driveCall`. `DEV-24` delivered `worker`.
-3. Wiring `run.mjs` (using the scoped `tsx/cjs/api` loader and updated timeout
-   budget above) and the dedicated hosted voice-audio E2E workflow.
+1. The [fields without a source](./resource-readback.md#fields-without-a-source).
+2. The real `provider` stage factory and `driveCall`.
+3. The hosted jobs that call `run.mjs`. `DEV-26` connected only the
+   [offline list](#pull-request-check-voice-e2e-compose-001-dev-26).
 4. Hosted execution and external acceptance.
 
 ### The entry point and harness (`VOICE-E2E-COMPOSE-001-DEV-22`)
@@ -770,9 +956,10 @@ of COMPOSE 1,156/1,156 (1,094 before this card), and case map, hosted plan and
 discovery 85/85, each with exit 0 and zero skips. Before the implementation the
 new file failed to load. Each of 27 single faults put into a copy of
 `run.mjs` or `run-harness.mjs` then failed at least one test, while the unchanged
-copy passed. `ci/discovery.mjs` selects the new suite. Pull request CI does not
-run any `compose/*.test.mjs` yet, because no workflow calls
-[`run-offline.mjs`](../ci/run-offline.mjs).
+copy passed. `ci/discovery.mjs` selects the new suite. Pull request CI did not
+run any `compose/*.test.mjs` at that time, because no workflow called
+[`run-offline.mjs`](../ci/run-offline.mjs). One does since
+[`DEV-26`](#pull-request-check-voice-e2e-compose-001-dev-26).
 
 ```sh
 d=tests/e2e/voice-audio
@@ -783,8 +970,9 @@ timeout 100s node --test "$d/case-map/case-map.test.mjs" "$d"/ci/{hosted-plan,di
 
 After Claude's review, CI and merge to `dev`, `VOICE-E2E-COMPOSE-001` fills
 `wiring` in `run.mjs` once ASTERISK, SCENARIO, LIVE-PROVIDER, FAULT and CI are
-ready, connects `voice-audio-e2e.yml` and runs the ten smoke steps. These
-offline results count toward neither hosted nor live acceptance.
+ready, adds PostGIS, media and live D2 execution to `voice-audio-e2e.yml` and runs the
+ten smoke steps. These offline results count toward neither hosted nor live
+acceptance.
 
 ### Delayed stage timers (`VOICE-E2E-COMPOSE-001-DEV-21`)
 

@@ -1,4 +1,5 @@
 import { Body, Controller, Get, Param, Post } from "@nestjs/common";
+import type { AuthProvidersResponse } from "@drts/contracts";
 import {
   ApiRequestError,
   toApiSuccessEnvelope,
@@ -9,7 +10,10 @@ import {
 } from "../../../common/auth/auth.decorators";
 import type { RequestIdentity } from "../../../common/auth/auth.types";
 import { PassengerOtpService } from "../otp/passenger-otp.service";
-import { listConfiguredAuthProviders } from "./oauth-provider.config";
+import {
+  listAcceptedNativeCallbackUris,
+  listConfiguredAuthProviders,
+} from "./oauth-provider.config";
 import type { OAuthProvider } from "./oauth-transaction.port";
 import { PassengerOAuthService } from "./passenger-oauth.service";
 
@@ -38,11 +42,12 @@ export class PassengerOAuthController {
   @Get("providers")
   @OpenRoute()
   providers() {
-    return toApiSuccessEnvelope({
+    return toApiSuccessEnvelope<AuthProvidersResponse>({
       providers: [
         ...this.otp.providers().providers,
         ...listConfiguredAuthProviders(),
       ],
+      nativeCallbackUris: listAcceptedNativeCallbackUris(),
     });
   }
 

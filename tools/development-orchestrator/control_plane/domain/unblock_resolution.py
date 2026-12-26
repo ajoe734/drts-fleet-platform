@@ -1,16 +1,56 @@
 """Decide whether a completed helper still covers a parent's open blocker."""
 from __future__ import annotations
 
+import math
 import subprocess
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from .dispatch_policy import acceptance_review_snapshot
 
 
 HELD_RECHECK = "held_recheck"
+
+
+def _archived_task_ids(board: Mapping[str, Any]) -> set[str]:
+    raw = board.get("archived_task_ids") or []
+    if isinstance(raw, dict):
+        return {str(task_id) for task_id, archived in raw.items() if task_id and archived}
+    if isinstance(raw, (list, tuple, set)):
+        return {str(task_id) for task_id in raw if task_id}
+    return set()
+
+
+def dependencies_recorded_done(board: Mapping[str, Any], task: Mapping[str, Any]) -> bool:
+    """Every dependency is done on the board, or left it as a recorded archive.
+
+    Pruning moves old done cards out of ``tasks`` and keeps only their IDs in
+    ``archived_task_ids``. A missing card proves nothing by itself: an ID in
+    neither place is unknown and stays unfinished. A card that is on the board
+    decides alone, even when an older copy of it was archived.
+    """
+    statuses = {
+        row["id"]: str(row.get("status") or "").lower()
+        for row in board.get("tasks") or [] if isinstance(row, dict) and row.get("id")
+    }
+    archived = _archived_task_ids(board)
+    return all(
+        statuses[dep] == "done" if dep in statuses else dep in archived
+        for dep in task.get("depends_on") or ()
+    )
+
+
+def held_recheck_clock(board: dict[str, Any], task: dict[str, Any]) -> datetime | None:
+    """Newest open blocker timestamp (or task last_update when none exist), normalized to UTC."""
+    from .chair_policy import open_task_blockers
+
+    rows = open_task_blockers(board.get("blockers"), task["id"])
+    stamps = [_timestamp(row.get("created_at")) for row in rows] or [_timestamp(task.get("last_update"))]
+    if any(stamp is None for stamp in stamps):
+        return None
+    return max(stamp.astimezone(timezone.utc) for stamp in stamps if stamp is not None)
 
 
 def held_recheck_due(
@@ -21,27 +61,32 @@ def held_recheck_due(
     A helper that kept its parent blocked reserves its stable ID, so no later
     chair review can look at the same hold a second time. This is only a fresh
     look by the original owner. It never covers an external gate, a release
-    hold, a helper task, or a merged candidate, which has its own acceptance
-    route. The clock is the newest open blocker, not last_update: notes and
-    reassignment move last_update without anyone checking the hold.
+    hold, a helper task, a parent whose helper is still unfinished, or a merged
+    candidate, which has its own acceptance route. The clock is the newest open
+    blocker, not last_update: notes and reassignment move last_update without
+    anyone checking the hold.
     """
     from .chair_policy import open_task_blockers
 
+    if (isinstance(min_age_hours, bool) or not isinstance(min_age_hours, (int, float))
+            or not math.isfinite(min_age_hours) or min_age_hours <= 0):
+        return False
     if (task.get("status") != "blocked" or task.get("external_gate") or task.get("merge_sha")
             or task.get("helper_parent") or task.get("auto_generated")
             or task.get("task_class") in ("unblock", "release")
-            or task.get("acceptance_review_request") is not None or not task.get("owner")):
+            or task.get("acceptance_review_request") is not None or not task.get("owner")
+            or has_unfinished_unblock_helper(board.get("tasks"), task["id"])):
         return False
-    by_id = {row["id"]: row for row in board.get("tasks", []) if isinstance(row, dict) and row.get("id")}
-    if any(by_id.get(dep, {}).get("status") != "done" for dep in task.get("depends_on") or []):
+    if not dependencies_recorded_done(board, task):
         return False
     rows = open_task_blockers(board.get("blockers"), task["id"])
     if any(row.get("kind") == "scope" for row in rows):
         return False
-    stamps = [_timestamp(row.get("created_at")) for row in rows] or [_timestamp(task.get("last_update"))]
-    if any(stamp is None for stamp in stamps):
+    clock = held_recheck_clock(board, task)
+    if clock is None:
         return False
-    return (now - max(stamps)).total_seconds() >= min_age_hours * 3600
+    now_utc = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
+    return (now_utc - clock).total_seconds() >= min_age_hours * 3600
 
 
 def has_unfinished_unblock_helper(tasks: Any, parent_id: str) -> bool:
@@ -77,10 +122,9 @@ def approved_scope_path(board: dict[str, Any], task: dict[str, Any], root: Path)
             or any(part.startswith(".") or not part for part in path.split("/"))
             or any(char in path for char in "*?[]{}\\:\x00\r\n")):
         return None
-    by_id = {t["id"]: t for t in board.get("tasks", [])}
-    if any(by_id.get(dep, {}).get("status") != "done" for dep in task.get("depends_on", [])):
+    if not dependencies_recorded_done(board, task):
         return None
-    for other in by_id.values():
+    for other in {t["id"]: t for t in board.get("tasks", [])}.values():
         if other.get("status") in ("done", "superseded", "cancelled"):
             continue
         patterns = other.get("write_scopes", [])

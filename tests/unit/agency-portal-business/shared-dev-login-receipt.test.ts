@@ -737,6 +737,25 @@ async function replayEntrypoint(
   }
 }
 
+const CHECK_ENTRY_META = {
+  failureOrigin: "independent",
+  startedOffsetMs: expect.any(Number),
+  durationMs: expect.any(Number),
+};
+
+function assertCheckTimingsValid(report: ProbeReport) {
+  let prevOffset = 0;
+  for (const entry of report.checks) {
+    const startedOffsetMs = entry.startedOffsetMs;
+    const durationMs = entry.durationMs;
+    expect(Number.isInteger(startedOffsetMs)).toBe(true);
+    expect(Number.isInteger(durationMs)).toBe(true);
+    expect(startedOffsetMs as number).toBeGreaterThanOrEqual(prevOffset);
+    expect(durationMs as number).toBeGreaterThanOrEqual(0);
+    prevOffset = startedOffsetMs as number;
+  }
+}
+
 function assertNoSensitiveStrings(
   raw: string,
   report: ProbeReport,
@@ -951,6 +970,7 @@ describe("DEV-FIX-3CF69D60797543C3 shared agency login failure receipts", () => 
           failureClass,
           reason: `normal-password-login-http-${status}`,
           status: "fail",
+          ...CHECK_ENTRY_META,
         };
         const tripEntry = trip.report.checks.find(
           (c) => c.check === `${role}:normal-ui-login`,
@@ -972,6 +992,7 @@ describe("DEV-FIX-3CF69D60797543C3 shared agency login failure receipts", () => 
         ["trip-record", trip],
         ["locale", locale],
       ] as const) {
+        assertCheckTimingsValid(result.report);
         expect(result.observed.loginSubmitCount).toEqual({
           viewer: 1,
           exporter: 1,
@@ -1008,6 +1029,7 @@ describe("DEV-FIX-3CF69D60797543C3 shared agency login failure receipts", () => 
         failureClass: "no-http-response",
         reason: "normal-password-login-no-http-response",
         status: "fail",
+        ...CHECK_ENTRY_META,
       };
       expect(
         trip.report.checks.find((c) => c.check === `${role}:normal-ui-login`),
@@ -1029,6 +1051,7 @@ describe("DEV-FIX-3CF69D60797543C3 shared agency login failure receipts", () => 
       ["trip-record", trip],
       ["locale", locale],
     ] as const) {
+      assertCheckTimingsValid(result.report);
       expect(result.observed.loginSubmitCount).toEqual({
         viewer: 1,
         exporter: 1,
@@ -1176,6 +1199,7 @@ describe("DEV-FIX-3CF69D60797543C3 shared agency login failure receipts", () => 
         failureClass: "login-step-failed",
         reason: "native-browser-or-contract-check-failed",
         status: "fail",
+        ...CHECK_ENTRY_META,
       };
       expect(
         trip.report.checks.find((c) => c.check === `${role}:normal-ui-login`),
@@ -1197,6 +1221,7 @@ describe("DEV-FIX-3CF69D60797543C3 shared agency login failure receipts", () => 
       ["trip-record", trip],
       ["locale", locale],
     ] as const) {
+      assertCheckTimingsValid(result.report);
       expect(result.raw).not.toContain(SYNTH_VIEWER_PASSWORD);
       expect(result.raw).not.toContain(SYNTH_EXPORTER_PASSWORD);
       expect(result.raw).not.toContain(SYNTH_EMAIL);
@@ -1367,6 +1392,7 @@ describe("DEV-FIX-3CF69D60797543C3 shared agency login failure receipts", () => 
         failureClass: "http-403",
         reason: "normal-password-login-http-403",
         status: "fail",
+        ...CHECK_ENTRY_META,
       };
       expect(
         trip.report.checks.find((c) => c.check === `${role}:normal-ui-login`),
@@ -1388,6 +1414,7 @@ describe("DEV-FIX-3CF69D60797543C3 shared agency login failure receipts", () => 
       ["trip-record", trip],
       ["locale", locale],
     ] as const) {
+      assertCheckTimingsValid(result.report);
       expect(result.observed.loginSubmitCount).toEqual({
         viewer: 1,
         exporter: 1,
@@ -1429,6 +1456,7 @@ describe("DEV-FIX-3CF69D60797543C3 shared agency login failure receipts", () => 
         failureClass: "http-403",
         reason: "normal-password-login-http-403",
         status: "fail",
+        ...CHECK_ENTRY_META,
       };
       expect(
         trip.report.checks.find((c) => c.check === `${role}:normal-ui-login`),
@@ -1450,6 +1478,7 @@ describe("DEV-FIX-3CF69D60797543C3 shared agency login failure receipts", () => 
       ["trip-record", trip],
       ["locale", locale],
     ] as const) {
+      assertCheckTimingsValid(result.report);
       expect(result.observed.loginSubmitCount).toEqual({
         viewer: 1,
         exporter: 1,
@@ -1487,9 +1516,11 @@ describe("DEV-FIX-3CF69D60797543C3 shared agency login failure receipts", () => 
         failureClass: "login-step-failed",
         reason: "native-browser-or-contract-check-failed",
         status: "fail",
+        ...CHECK_ENTRY_META,
       });
     }
 
+    assertCheckTimingsValid(trip.report);
     expect(trip.observed.loginSubmitCount).toEqual({ viewer: 1, exporter: 1 });
     expect(trip.observed.contextClosed).toEqual({
       viewer: true,
@@ -1533,6 +1564,7 @@ describe("DEV-FIX-3CF69D60797543C3 shared agency login failure receipts", () => 
           failureClass: "login-step-failed",
           reason: "ui-http-200-required",
           status: "fail",
+          ...CHECK_ENTRY_META,
         });
       }
       expect(result.observed.loginSubmitCount).toEqual({
@@ -1604,6 +1636,7 @@ describe("DEV-FIX-3CF69D60797543C3 shared agency login failure receipts", () => 
           failureClass: "login-step-failed",
           reason: "native-browser-or-contract-check-failed",
           status: "fail",
+          ...CHECK_ENTRY_META,
         });
       }
       expect(result.observed.loginSubmitCount).toEqual({
@@ -1669,6 +1702,7 @@ describe("DEV-FIX-3CF69D60797543C3 shared agency login failure receipts", () => 
             failureClass: "login-step-failed",
             reason: expectedReason,
             status: "fail",
+            ...CHECK_ENTRY_META,
           });
         }
         expect(result.observed.loginSubmitCount).toEqual({
@@ -1767,6 +1801,7 @@ describe("DEV-FIX-3CF69D60797543C3 shared agency login failure receipts", () => 
             failureClass: "login-step-failed",
             reason: expectedReason,
             status: "fail",
+            ...CHECK_ENTRY_META,
           });
         }
         expect(result.observed.loginSubmitCount).toEqual({
@@ -1826,6 +1861,7 @@ describe("DEV-FIX-3CF69D60797543C3 shared agency login failure receipts", () => 
           failureClass: "login-step-failed",
           reason: "sensitive-field-detected-in-receipt",
           status: "fail",
+          ...CHECK_ENTRY_META,
         });
       }
       expect(result.observed.loginSubmitCount).toEqual({
@@ -1978,6 +2014,7 @@ describe("DEV-FIX-3CF69D60797543C3 shared agency login failure receipts", () => 
           failureClass: "login-step-failed",
           reason: "native-browser-or-contract-check-failed",
           status: "fail",
+          ...CHECK_ENTRY_META,
         });
       }
       expect(result.observed.loginSubmitCount).toEqual({
@@ -2031,6 +2068,7 @@ describe("DEV-FIX-3CF69D60797543C3 shared agency login failure receipts", () => 
           failureClass: "login-step-failed",
           reason: "native-browser-or-contract-check-failed",
           status: "fail",
+          ...CHECK_ENTRY_META,
         });
       }
       expect(result.observed.loginSubmitCount).toEqual({
@@ -2428,5 +2466,45 @@ describe("DEV-FIX-3CF69D60797543C3 shared agency login failure receipts", () => 
     expect(tripSource).not.toContain("normal-password-login-failed");
     expect(localeSource).toContain("recordNormalRoleLogin");
     expect(localeSource).not.toContain("openRole(");
+  });
+
+  it("keeps login failure receipt fields unchanged while attaching timing and failureOrigin on the check entry, and never echoes hyphenated fake secrets in non-login steps", async () => {
+    const trip = await replayEntrypoint("trip-record", {
+      kind: "http",
+      status: 429,
+    });
+    assertCheckTimingsValid(trip.report);
+    const loginCheck = trip.report.checks.find(
+      (c) => c.check === "viewer:normal-ui-login",
+    );
+    expect(loginCheck).toMatchObject({
+      role: "viewer",
+      step: "password-login",
+      httpStatus: 429,
+      hasHttpResponse: true,
+      failureClass: "http-429",
+      reason: "normal-password-login-http-429",
+      status: "fail",
+      failureOrigin: "independent",
+    });
+    expect(typeof loginCheck?.startedOffsetMs).toBe("number");
+    expect(typeof loginCheck?.durationMs).toBe("number");
+
+    // Non-login fake secret check via direct buildDeidentifiedLoginFailureReceipt still returns generic code.
+    expect(
+      tripModule.buildDeidentifiedLoginFailureReceipt({
+        role: "exporter",
+        step: "open-role",
+        httpStatus: null,
+        reason: SYNTH_EXPORTER_PASSWORD,
+      }),
+    ).toEqual({
+      role: "exporter",
+      step: "open-role",
+      httpStatus: null,
+      hasHttpResponse: false,
+      failureClass: "login-step-failed",
+      reason: "native-browser-or-contract-check-failed",
+    });
   });
 });

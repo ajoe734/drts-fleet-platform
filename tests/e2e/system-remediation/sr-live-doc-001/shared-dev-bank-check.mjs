@@ -300,6 +300,12 @@ export async function runSharedDevBankCheck({
   const bankCode = (env.SR_LIVE_DOC_LIVE_BANK_CODE || "acme").trim();
   const evidencePath = env.SR_LIVE_DOC_BANK_CHECK_EVIDENCE;
   const execLogPath = env.SR_LIVE_DOC_EXECUTION_LOG_PATH;
+  const verifyArtifactPath =
+    "tests/unit/system-remediation/sr-bank-003/verify_artifact.py";
+  const verifyArtifactSha256 =
+    verifierScriptPath && existsSync(verifierScriptPath)
+      ? sha256Hex(readFileSync(verifierScriptPath))
+      : null;
 
   const logSafe = (line, print = console.log) => {
     print(line);
@@ -314,6 +320,9 @@ export async function runSharedDevBankCheck({
     status: "failed",
     candidate_sha: runtimeSha,
     workflow_sha: workflowSha,
+    tool_sha: workflowSha,
+    verify_artifact_path: verifyArtifactPath,
+    verify_artifact_sha256: verifyArtifactSha256,
     checked_at: new Date().toISOString(),
     bank_console_origin:
       (env.SR_LIVE_DOC_SHARED_DEV_BANK_CHECK_ORIGIN ?? "").trim() || null,
@@ -353,6 +362,17 @@ export async function runSharedDevBankCheck({
     const candidateSha = (env.CANDIDATE_SHA ?? "").trim();
     if (!FULL_SHA_PATTERN.test(candidateSha)) {
       throw new Error("CANDIDATE_SHA must be a full 40-character commit SHA.");
+    }
+
+    if (!FULL_SHA_PATTERN.test(workflowSha)) {
+      throw new Error("WORKFLOW_SHA must be a full 40-character commit SHA.");
+    }
+
+    if (!verifyArtifactSha256) {
+      receipt.missing_items.push("verify_artifact.py");
+      throw new Error(
+        "Missing independent verifier script verify_artifact.py.",
+      );
     }
 
     const origin = normalizeBankOrigin(
@@ -504,8 +524,8 @@ export async function runSharedDevBankCheck({
     receipt.public_key_fingerprint =
       verifierOutcome.publicKeyFingerprint ?? publicKeyFingerprint;
     receipt.verification = {
-      verifier_script:
-        "tests/unit/system-remediation/sr-bank-003/verify_artifact.py",
+      verifier_script: verifyArtifactPath,
+      verifier_script_sha256: verifyArtifactSha256,
       passed: verificationPassed,
       exit_code: verifierOutcome.exitCode,
       hash_match: verifierOutcome.hashMatch,

@@ -297,6 +297,33 @@ function buildPlan(vars, sha, tag, deployer, tier = "production") {
     cloudsql.split(":").length !== 3
   )
     reject(`${P}_GCP_CLOUDSQL_INSTANCE`);
+  // Optional fixed outbound IP for the api: Direct VPC egress into this
+  // tier's subnet, whose Cloud NAT owns one reserved address. Providers that
+  // allowlist caller IPs (Mitake SMS) need it. Short names only, so they
+  // resolve inside this tier's project; set both or neither.
+  const egressNetwork = vars[`${P}_GCP_EGRESS_NETWORK`]?.trim() || "";
+  const egressSubnet = vars[`${P}_GCP_EGRESS_SUBNET`]?.trim() || "";
+  if (Boolean(egressNetwork) !== Boolean(egressSubnet))
+    reject(
+      `${P}_GCP_EGRESS_NETWORK/${P}_GCP_EGRESS_SUBNET (set both or neither)`,
+    );
+  const gceName = /^[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?$/;
+  if (
+    egressNetwork &&
+    (!gceName.test(egressNetwork) || !gceName.test(egressSubnet))
+  )
+    reject(`${P}_GCP_EGRESS_NETWORK/${P}_GCP_EGRESS_SUBNET`);
+  if (
+    staging &&
+    (egressNetwork.startsWith("drts-prod") ||
+      egressSubnet.startsWith("drts-prod"))
+  )
+    reject(
+      "STAGING_GCP_EGRESS_NETWORK/STAGING_GCP_EGRESS_SUBNET (production network)",
+    );
+  const egress = egressNetwork
+    ? { network: egressNetwork, subnet: egressSubnet }
+    : null;
   const prefix =
     vars[`${P}_SECRET_PREFIX`] || (staging ? "drts-staging" : "drts-prod");
   if (!/^[a-zA-Z0-9_-]+$/.test(prefix)) reject(`${P}_SECRET_PREFIX`);
@@ -826,6 +853,7 @@ function buildPlan(vars, sha, tag, deployer, tier = "production") {
     registry,
     runtime,
     cloudsql,
+    ...(egress ? { egress } : {}),
     migrationJob,
     smokeSecret: smoke ? `${prefix}-release-smoke-headers` : null,
     services,
@@ -835,6 +863,19 @@ function buildPlan(vars, sha, tag, deployer, tier = "production") {
     ],
     tile: vars[`${P}_MAP_TILE_URL_TEMPLATE`] || "",
   };
+}
+// Without a plan entry nothing is passed, and `gcloud run deploy` keeps the
+// network settings the service already has.
+function egressArgs(plan) {
+  if (!plan.egress) return [];
+  return [
+    "--network",
+    plan.egress.network,
+    "--subnet",
+    plan.egress.subnet,
+    "--vpc-egress",
+    "all-traffic",
+  ];
 }
 function envFlag(values) {
   if (Object.values(values).some((v) => String(v).includes("~DRTS~")))
@@ -883,7 +924,7 @@ function deployArgs(plan, service, image) {
       ? ["--set-secrets", mounts.join(",")]
       : ["--clear-secrets"]),
     ...(service.id === "api"
-      ? ["--set-cloudsql-instances", plan.cloudsql]
+      ? ["--set-cloudsql-instances", plan.cloudsql, ...egressArgs(plan)]
       : []),
     "--min-instances",
     "1",
@@ -927,7 +968,9 @@ function stagingDeployArgs(plan, service, image, mounts) {
     ...(mounts.length
       ? ["--set-secrets", mounts.join(",")]
       : ["--clear-secrets"]),
-    ...(api ? ["--set-cloudsql-instances", plan.cloudsql] : []),
+    ...(api
+      ? ["--set-cloudsql-instances", plan.cloudsql, ...egressArgs(plan)]
+      : []),
     "--min-instances",
     api ? "1" : "0",
     "--max-instances",

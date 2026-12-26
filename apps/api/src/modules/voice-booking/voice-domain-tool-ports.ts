@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
   type BookingQualification,
   type BookingRequirements,
@@ -77,7 +78,10 @@ import {
   type ResolveLocationToolInput,
   type SpokenStop,
 } from "../geo/voice-location.service";
-import { newVoiceOrderDefaults } from "../owned-mobility/voice-order-preparation";
+import {
+  newVoiceOrderDefaults,
+  resolveVoiceReservationHold,
+} from "../owned-mobility/voice-order-preparation";
 import { verifiedRebookPassengerHash } from "../owned-mobility/voice-booking-qualification";
 import {
   DEFAULT_HISTORICAL_ORDER_LOOKBACK_DAYS,
@@ -98,6 +102,7 @@ import {
 } from "../voice-passenger-knowledge/passenger-knowledge-tool";
 import type { FrequentPickupPlace } from "../callcenter-assist/frequent-places";
 import {
+  scopeOwnerOf,
   VoiceBookingRepository,
   type VoiceIntentRecord,
   type VoiceLocationTaskRecord,
@@ -885,6 +890,18 @@ function isJourneyUnderway(order: OwnedOrderRecord) {
 function rejectUnchangeableOrder(
   order: OwnedOrderRecord,
 ): UnderwayOrClosedRejection | null {
+  if (
+    order.status === "exception_hold" ||
+    order.reservationHoldStatus === "exception_hold"
+  ) {
+    return {
+      ok: false,
+      errorCode: "ORDER_VERSION_CHANGED",
+      message:
+        "訂單目前在調度異常保留中，原單保留，無法直接修改，請轉人工協助。",
+      suggestedNextActions: ["request_handoff"],
+    };
+  }
   if (canPrepareVoiceChange(order)) return null;
   return isJourneyUnderway(order)
     ? {
@@ -1117,6 +1134,37 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         : {}),
       correlation_ref: corr,
     };
+  }
+
+  /**
+   * Refuses an unusable pickup time before a summary is read out, so the
+   * caller is asked again instead of agreeing to a trip the commit rejects.
+   * The commit repeats the check: time passes while the caller decides.
+   */
+  private rejectUnusablePickupTime(
+    tool: "prepare_booking" | "prepare_booking_change",
+    timing:
+      | Extract<
+          VoiceAgentToolCall,
+          { name: "prepare_booking" }
+        >["args"]["timing"]
+      | undefined,
+    corr: string,
+  ): VoiceToolExecutionResult | null {
+    if (timing?.mode !== "scheduled") return null;
+    const nowMs = Date.now();
+    const checked = assertValidScheduledWindowIso(timing.pickup_at, nowMs);
+    if (checked.ok) return null;
+    const now = new Date(nowMs + 8 * 60 * 60_000)
+      .toISOString()
+      .replace(/\.\d+Z$/, "+08:00");
+    return this.rejected(
+      tool,
+      "PICKUP_NOT_SERVICEABLE",
+      `上車時間 ${timing.pickup_at} 無法預約，須在 5 分鐘後到 30 天內。現在是台北時間 ${now}。請重新詢問乘客上車的日期與時間，再用新的 pickup_at 呼叫 ${tool}。這不是地點或服務範圍的問題。`,
+      corr,
+      { reason: "pickup_time_out_of_range", current_time: now },
+    );
   }
 
   private unavailable(
@@ -4091,6 +4139,13 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         );
     }
 
+    const badTime = this.rejectUnusablePickupTime(
+      "prepare_booking",
+      requested.timing,
+      corr,
+    );
+    if (badTime) return badTime;
+
     // Replacing an existing order is bound to a request recorded above. Its
     // stops still have to be selected explicitly.
     const stops = await this.usableBookingStops(requested, context, !request);
@@ -4152,6 +4207,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         resourceScopeId: scope.scopeId,
         scopeVersion: scope.version,
       },
+      scopeOwner: scopeOwnerOf(scope),
       pickupLocation: pickupLoc,
       dropoffLocation: dropoffLoc,
       timing: args.timing,
@@ -4367,6 +4423,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       )
         return null;
       if (!this.stillQualified(result) || !hasBookingCapacity(capacity, result))
+        return null;
+      // `create_booking` refuses a proposal whose scope owner changed or was
+      // never stored. The original order may not be cancelled for such a one.
+      if (!isDeepStrictEqual(result.scopeOwner, payload.scopeOwner))
         return null;
       const dispatchHash =
         taxi && locked
@@ -4796,6 +4856,12 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         unchangeable.suggestedNextActions,
       );
     }
+    const badTime = this.rejectUnusablePickupTime(
+      "prepare_booking_change",
+      args.changes.timing,
+      corr,
+    );
+    if (badTime) return badTime;
 
     const scope = await repo.findResourceScopeById(
       context.claims.resourceScopeId,
@@ -6027,6 +6093,20 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             onConfirmedResult = { ...effectOutcome, data };
             return onConfirmedResult;
           }
+          await repo.appendApplicationEvent(
+            {
+              eventRef: `evt_${randomUUID().slice(0, 12)}`,
+              voiceSessionId: context.claims.voiceSessionId,
+              taskRef: proposal.taskRef,
+              operationRef: proposal.operationRef,
+              resourceVersion: effectOutcome.resourceVersion ?? "1",
+              causationRef: corr,
+              eventType: `${proposal.effect}_completed`,
+              publicProjection: effectOutcome.data,
+              occurredAt: new Date().toISOString(),
+            },
+            tx,
+          );
           onConfirmedResult = effectOutcome;
           return effectOutcome;
         },
@@ -6174,7 +6254,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       );
     }
 
-    const p = res.proposal;
     const executed = onConfirmedResult;
     const tracking = replacement && (await syncReplacement(replacement));
     if (!executed.ok) {
@@ -6191,25 +6270,15 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       );
     }
     // `respondToProposalConfirmation` above has already returned, which
-    // means the transaction wrapping `onConfirmed` (including this effect)
-    // has durably committed -- only now is it safe to run work that must
-    // never apply on a rolled-back attempt (in-memory projection, quota
-    // release; see `cancelOwnedOrder`'s `finalize`).
+    // means the transaction wrapping `onConfirmed` (including this effect
+    // and its `<effect>_completed` application event) has durably committed
+    // -- only now is it safe to run work that must never apply on a
+    // rolled-back attempt (in-memory projection, quota release; see
+    // `cancelOwnedOrder`'s `finalize`).
     if (typeof executed.finalize === "function") {
       await executed.finalize();
     }
     const data = { ...executed.data, ...tracking?.data };
-    await repo.appendApplicationEvent({
-      eventRef: `evt_${randomUUID().slice(0, 12)}`,
-      voiceSessionId: context.claims.voiceSessionId,
-      taskRef: p.taskRef,
-      operationRef: p.operationRef,
-      resourceVersion: executed.resourceVersion ?? "1",
-      causationRef: corr,
-      eventType: `${p.effect}_completed`,
-      publicProjection: data,
-      occurredAt: new Date().toISOString(),
-    });
     return this.ok("respond_to_confirmation", data, corr);
   }
 
@@ -6473,8 +6542,26 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
                 recordingEvidence.recordingEvidenceRef.trim(),
             }
           : null;
+      // `qualifyResolved` locked this scope. It still has to belong to those the
+      // caller agreed to book with, and a proposal that does not name them
+      // proves nothing. The order keeps its brand and operating unit, because
+      // the scope row can be given to others later.
+      const orderScope = await repo.findResourceScopeById(
+        context.claims.resourceScopeId,
+        tx,
+      );
+      const owner = orderScope && scopeOwnerOf(orderScope);
+      if (!owner || !isDeepStrictEqual(owner, payload.scopeOwner)) {
+        return {
+          ok: false,
+          errorCode: "RESOURCE_NOT_ACCESSIBLE",
+          message: rebook
+            ? "原單已取消，服務範圍已變動，未建立新單。請協助追蹤。"
+            : "服務範圍已變動，未建立訂單。請重新確認。",
+        };
+      }
       const confirmationMetadata = {
-        brandId,
+        ...owner,
         resourceScopeId: context.claims.resourceScopeId,
         customerConfirmationId: confirmationId,
         bookingActor: {
@@ -6483,9 +6570,15 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           principalId: context.claims.servicePrincipalId,
         },
       };
+      const reservationHold = resolveVoiceReservationHold({
+        timingMode: qualification.timingMode,
+        reservationWindowStart,
+        reservationWindowEnd,
+      });
       const order: OwnedOrderRecord &
         typeof confirmationMetadata & { recordingEvidenceRef?: string } = {
         ...newVoiceOrderDefaults(),
+        ...reservationHold,
         ...confirmationMetadata,
         orderId,
         orderNo: `VOICE-${orderId}`,
@@ -6994,6 +7087,28 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
                 "Order changed concurrently before confirmation commit.",
               );
             }
+            const nextReservationWindowStart = scheduledTimingWindow
+              ? scheduledTimingWindow.requestedAtIso
+              : nextQualification.timingMode === "on_demand"
+                ? null
+                : current.reservationWindowStart;
+            const nextReservationWindowEnd = scheduledTimingWindow
+              ? scheduledTimingWindow.windowEndIso
+              : nextQualification.timingMode === "on_demand"
+                ? null
+                : current.reservationWindowEnd;
+            const reservationHold = resolveVoiceReservationHold({
+              timingMode: nextQualification.timingMode,
+              reservationWindowStart: nextReservationWindowStart,
+              reservationWindowEnd: nextReservationWindowEnd,
+              existing: {
+                reservationHoldStatus: current.reservationHoldStatus,
+                reservationHoldId: current.reservationHoldId,
+                reservationHoldExpiresAt: current.reservationHoldExpiresAt,
+              },
+              dispatched: isDispatched(current),
+              timingChanged: Boolean(changedTimingInput),
+            });
             const nextOrder: OwnedOrderRecord = {
               ...current,
               bookingQualification: nextQualification,
@@ -7007,16 +7122,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
                   ? "reservation"
                   : "realtime",
               serviceProductCode: nextQualification.serviceProductCode,
-              reservationWindowStart: scheduledTimingWindow
-                ? scheduledTimingWindow.requestedAtIso
-                : nextQualification.timingMode === "on_demand"
-                  ? null
-                  : current.reservationWindowStart,
-              reservationWindowEnd: scheduledTimingWindow
-                ? scheduledTimingWindow.windowEndIso
-                : nextQualification.timingMode === "on_demand"
-                  ? null
-                  : current.reservationWindowEnd,
+              reservationWindowStart: nextReservationWindowStart,
+              reservationWindowEnd: nextReservationWindowEnd,
+              ...reservationHold,
               ...(typeof changes.passenger_instructions === "string"
                 ? { notes: changes.passenger_instructions }
                 : {}),
@@ -7031,6 +7139,15 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         } else {
           updated = result;
         }
+        // The driver works from the assignment and task. Both rows are still
+        // locked from the checks above, and a failure here rolls the order
+        // back with them.
+        if (assigned && tx)
+          await this.domain.ownedMobilityRepository!.updateActiveDispatchBooking(
+            tx,
+            assigned.locked.assignment!,
+            updated,
+          );
       } catch (err) {
         if (err instanceof ApiRequestError) {
           if (locked.rejection) return locked.rejection;

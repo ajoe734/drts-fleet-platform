@@ -1,11 +1,17 @@
 import { createHash } from "node:crypto";
 import type { Page, Request, Response, Route } from "@playwright/test";
 import type {
+  DispatchJobStatus,
+  ExceptionHoldReasonCode,
+  OwnedOrderStatus,
+  RedispatchReasonCode,
   SupplyDispatchBlockReason,
   SupplyDocumentType,
+  SupplyReadinessReasonCode,
   SupplyRenewalSubmissionType,
 } from "@drts/contracts";
 import {
+  JourneyFailure,
   assertOwnPair,
   camelWire,
   integer,
@@ -16,6 +22,7 @@ import {
   type CallResult,
   type NativeTransport,
   type ObjectData,
+  type SafeEvent,
 } from "./protocol";
 import type { UiPostIntent } from "./r04-current-month-governance";
 
@@ -218,6 +225,7 @@ export type R14UiPostReceipt = Readonly<{
   runtimeSha: string | undefined;
   requestId: string;
   idempotencyKey: string | null;
+  idempotentReplay?: boolean;
   body: ObjectData;
   data: ObjectData;
   meta: ObjectData;
@@ -296,7 +304,17 @@ export type R14StageBProjection = Readonly<{
     vehicleReadinessState: "ready";
     driverDispatchEligible: true;
     vehicleDispatchEligible: true;
+    activeDispatchJobId: string;
+    dispatchRecoveryAction:
+      | "reused"
+      | "exception_hold_released"
+      | "redispatched";
+    orderStatusBeforeAssign: string;
     dispatchJobStatusBeforeAssign: string;
+    preRecoveryOrderStatus: string;
+    preRecoveryJobStatus: string;
+    preRecoveryFailureReason: string;
+    redispatchReasonCode: R14DispatchRecoveryReasonCode | null;
     presentInNormalDispatchCandidates: true;
     driverSessionRestored: true;
     initialHeartbeatAccepted: true;
@@ -793,6 +811,357 @@ export async function installR14FleetPageRoute(
   });
 }
 
+/**
+ * Closed list of Stage B step codes. The caller records each one as it happens,
+ * so a failed run still shows where it stopped. A step record is diagnostic
+ * only: the acceptance result stays the success-only `r14StageB` projection.
+ */
+export const R14_STAGE_B_STEP_CODES = [
+  "session-authority",
+  "driver-available",
+  "pre-renewal-readback",
+  "pre-renewal-candidates",
+  "expired-driver-refusal",
+  "initial-dispatch-state",
+  "renewal-form-ready",
+  "renewal-page-navigation",
+  "renewal-form-input",
+  "existing-draft-check",
+  "draft-create",
+  "draft-request",
+  "draft-response",
+  "document-upload",
+  "detail-navigation",
+  "detail-form-ready",
+  "file-date-input",
+  "upload-intent",
+  "upload-content",
+  "document-confirm-request",
+  "document-confirm-response",
+  "document-readback",
+  "submission-submit",
+  "submit-request",
+  "submit-response",
+  "review-page-ready",
+  "review-start",
+  "review-start-request",
+  "review-start-response",
+  "review-approve",
+  "review-approve-request",
+  "review-approve-response",
+  "approval-readback",
+  "post-renewal-readback",
+  "dispatch-state-readback",
+  "driver-session-restore",
+  "driver-heartbeat",
+  "dispatch-state-recheck",
+  "dispatch-hold-release",
+  "dispatch-reopen",
+  "dispatch-reopen-check",
+  "dispatch-redispatch",
+  "dispatch-redispatch-check",
+  "post-renewal-candidates",
+] as const;
+export type R14StageBStepCode = (typeof R14_STAGE_B_STEP_CODES)[number];
+export const R14_STAGE_B_EXCEPTION_HOLD_RECOVERY_STEP_CODES = [
+  "dispatch-hold-release",
+  "dispatch-reopen",
+  "dispatch-reopen-check",
+] as const;
+export const R14_STAGE_B_REDISPATCH_ONLY_STEP_CODES = [
+  "dispatch-redispatch",
+  "dispatch-redispatch-check",
+] as const;
+export const R14_STAGE_B_RECOVERY_ONLY_STEP_CODES = [
+  ...R14_STAGE_B_EXCEPTION_HOLD_RECOVERY_STEP_CODES,
+  ...R14_STAGE_B_REDISPATCH_ONLY_STEP_CODES,
+] as const;
+
+export type R14StageBStepScope = Readonly<{
+  submissionType?: SupplyRenewalSubmissionType;
+  documentType?: SupplyDocumentType;
+}>;
+
+/** HTTP status and own record IDs only; never a body, URL, message or name. */
+export type R14StageBStepFacts = Readonly<{
+  status?: number;
+  submissionId?: string;
+  documentId?: string;
+}>;
+
+/** What is known about one renewal submission when Stage B stops. */
+export type R14RenewalCustodyCode =
+  | "DRAFT_NOT_SENT"
+  | "EXISTING_ACTIVE_RENEWAL"
+  | "REPLAYED_DRAFT_UNATTRIBUTED"
+  | "WRITE_UNKNOWN_NONE_VISIBLE"
+  | "WRITE_UNKNOWN_DRAFT_UNATTRIBUTED"
+  | "WRITE_UNKNOWN_MULTIPLE_ACTIVE"
+  | "WRITE_UNKNOWN_LOOKUP_FAILED"
+  | "ACKNOWLEDGED_UNVERIFIED"
+  | "ACKNOWLEDGED_DRAFT"
+  | "ACKNOWLEDGED_SUBMITTED"
+  | "ACKNOWLEDGED_IN_REVIEW"
+  | "ACKNOWLEDGED_APPROVED"
+  | "APPROVED_VERIFIED";
+
+export type R14RenewalCustody = Readonly<{
+  submissionType: SupplyRenewalSubmissionType;
+  code: R14RenewalCustodyCode;
+  submissionIds: readonly string[];
+}>;
+
+const R14_STEP_FAILURE_CLASSES = new Set([
+  "Error",
+  "TypeError",
+  "ReferenceError",
+  "RangeError",
+  "SyntaxError",
+  "TimeoutError",
+  "AbortError",
+]);
+
+// Playwright messages can quote page text, URLs and field values, so only a
+// known class name is kept.
+function r14StepFailureClass(error: unknown): string {
+  try {
+    if (error instanceof JourneyFailure) return "JourneyFailure";
+    const name = (error as { name?: unknown } | null)?.name;
+    if (typeof name === "string" && R14_STEP_FAILURE_CLASSES.has(name))
+      return name;
+  } catch {
+    // An accessor failure stays unknown.
+  }
+  return "UNKNOWN";
+}
+
+function safeR14StepFacts(facts: R14StageBStepFacts): R14StageBStepFacts {
+  const { status, submissionId, documentId } = facts;
+  return {
+    ...(status !== undefined && Number.isSafeInteger(status) ? { status } : {}),
+    ...(submissionId !== undefined && SAFE_ID_RE.test(submissionId)
+      ? { submissionId }
+      : {}),
+    ...(documentId !== undefined && SAFE_ID_RE.test(documentId)
+      ? { documentId }
+      : {}),
+  };
+}
+
+export type R14StageBStepHandle = Readonly<{
+  verified(facts?: R14StageBStepFacts): void;
+  failed(error?: unknown, facts?: R14StageBStepFacts): void;
+  unresolved(): void;
+}>;
+
+/**
+ * Records Stage B steps through the journey's own allowlisted event sink.
+ * `enter` moves the lifecycle's main step forward: a main step is VERIFIED only
+ * when the lifecycle has passed all its checks and reaches the next one.
+ * `run`/`begin` record the browser steps inside a main step.
+ */
+export class R14StageBSteps {
+  private main: {
+    handle: R14StageBStepHandle;
+    scope: R14StageBStepScope;
+    facts: R14StageBStepFacts;
+  } | null = null;
+  private lastVerified: string | null = null;
+  private readonly failedSteps = new Set<string>();
+
+  constructor(
+    private readonly sink: (event: SafeEvent) => void,
+    private readonly clock: () => number = () => performance.now(),
+  ) {}
+
+  private name(step: R14StageBStepCode, scope: R14StageBStepScope) {
+    return [scope.submissionType, scope.documentType, step]
+      .filter(Boolean)
+      .join(":");
+  }
+
+  begin(
+    step: R14StageBStepCode,
+    scope: R14StageBStepScope = {},
+  ): R14StageBStepHandle {
+    const name = this.name(step, scope);
+    const startedAt = this.clock();
+    let open = true;
+    const close = (
+      code: "VERIFIED" | "FAILED" | "UNRESOLVED",
+      result: NonNullable<SafeEvent["result"]>,
+      facts: R14StageBStepFacts,
+      failure?: Pick<SafeEvent, "nativeFailureClass">,
+    ) => {
+      if (!open) return;
+      open = false;
+      if (code === "VERIFIED") this.lastVerified = name;
+      if (code === "FAILED") this.failedSteps.add(name);
+      this.sink({
+        stage: `r14-stage-b-step:${name}`,
+        code,
+        ...safeR14StepFacts(facts),
+        ...failure,
+        phaseElapsedMs: Math.max(0, Math.floor(this.clock() - startedAt)),
+        result,
+      });
+    };
+    this.failedSteps.delete(name);
+    this.sink({
+      stage: `r14-stage-b-step:${name}`,
+      code: "STARTED",
+      result: "observed",
+    });
+    return {
+      verified: (facts = {}) => close("VERIFIED", "observed", facts),
+      failed: (error, facts = {}) =>
+        close(
+          "FAILED",
+          "failed",
+          facts,
+          error === undefined
+            ? undefined
+            : { nativeFailureClass: r14StepFailureClass(error) },
+        ),
+      unresolved: () => close("UNRESOLVED", "retained", {}),
+    };
+  }
+
+  async run<T>(
+    step: R14StageBStepCode,
+    scope: R14StageBStepScope,
+    work: (note: (facts: R14StageBStepFacts) => void) => Promise<T>,
+  ): Promise<T> {
+    const handle = this.begin(step, scope);
+    let facts: R14StageBStepFacts = {};
+    try {
+      const value = await work((more) => {
+        facts = { ...facts, ...more };
+      });
+      handle.verified(facts);
+      return value;
+    } catch (error) {
+      handle.failed(error, facts);
+      throw error;
+    }
+  }
+
+  /** A request the page should have sent but never did. */
+  notRequested(step: R14StageBStepCode, scope: R14StageBStepScope) {
+    this.sink({
+      stage: `r14-stage-b-step:${this.name(step, scope)}`,
+      code: "NOT_REQUESTED",
+      result: "unexecuted",
+    });
+  }
+
+  enter(step: R14StageBStepCode, scope: R14StageBStepScope = {}) {
+    this.main?.handle.verified(this.main.facts);
+    this.main = { handle: this.begin(step, scope), scope, facts: {} };
+  }
+
+  /** Scope of the open main step, for browser steps that only get an ID. */
+  get scope(): R14StageBStepScope {
+    return this.main?.scope ?? {};
+  }
+
+  note(facts: R14StageBStepFacts) {
+    if (this.main) this.main.facts = { ...this.main.facts, ...facts };
+  }
+
+  finish() {
+    this.main?.handle.verified(this.main.facts);
+    this.main = null;
+  }
+
+  hasFailed(step: R14StageBStepCode, scope: R14StageBStepScope) {
+    return this.failedSteps.has(this.name(step, scope));
+  }
+
+  /** Closes the open main step, then names the last verified one and what is retained. */
+  stop(error: unknown, custody: Iterable<R14RenewalCustody>) {
+    this.main?.handle.failed(error, this.main.facts);
+    this.main = null;
+    this.sink({
+      stage: `r14-stage-b-last-verified:${this.lastVerified ?? "none"}`,
+      result: "retained",
+    });
+    for (const item of custody) {
+      const stage = `r14-stage-b-renewal-custody:${item.submissionType}`;
+      const result =
+        item.code === "DRAFT_NOT_SENT" ? "unexecuted" : ("retained" as const);
+      const ids = item.submissionIds.filter((id) => SAFE_ID_RE.test(id));
+      if (ids.length === 0) this.sink({ stage, code: item.code, result });
+      for (const submissionId of ids.slice(0, 5))
+        this.sink({ stage, code: item.code, submissionId, result });
+    }
+  }
+}
+
+export type R14UiPostTrace = Readonly<{
+  steps: R14StageBSteps;
+  scope: R14StageBStepScope;
+  request: R14StageBStepCode;
+  response: R14StageBStepCode;
+}>;
+
+/**
+ * One click on the detail page makes three writes: upload intent, file content,
+ * then confirm. Only the confirm is awaited, so watch the first two passively;
+ * otherwise every upload problem looks like the same confirm timeout.
+ */
+export function observeR14DocumentUpload(
+  page: Pick<Page, "on" | "off">,
+  origin: string,
+  submissionId: string,
+  steps: R14StageBSteps,
+  scope: R14StageBStepScope,
+): () => void {
+  const base = `/control-plane-proxy/fleet-partner/supply-submissions/${encodeURIComponent(submissionId)}/documents`;
+  const watched = [
+    { method: "POST", path: `${base}/upload-url`, step: "upload-intent" },
+    { method: "PUT", path: `${base}/content`, step: "upload-content" },
+  ] as const;
+  const seen = new Set<R14StageBStepCode>();
+  const open = new Map<Request, R14StageBStepHandle>();
+  const onRequest = (request: Request) => {
+    const url = new URL(request.url());
+    const match = watched.find(
+      (item) =>
+        item.method === request.method() &&
+        url.origin === origin &&
+        url.pathname === item.path,
+    );
+    if (!match) return;
+    seen.add(match.step);
+    open.set(request, steps.begin(match.step, scope));
+  };
+  const onResponse = (response: Response) => {
+    const handle = open.get(response.request());
+    if (!handle) return;
+    open.delete(response.request());
+    const status = response.status();
+    if (status >= 200 && status < 300) handle.verified({ status });
+    else handle.failed(undefined, { status });
+  };
+  const onRequestFailed = (request: Request) => {
+    open.get(request)?.failed();
+    open.delete(request);
+  };
+  page.on("request", onRequest);
+  page.on("response", onResponse);
+  page.on("requestfailed", onRequestFailed);
+  return () => {
+    page.off("request", onRequest);
+    page.off("response", onResponse);
+    page.off("requestfailed", onRequestFailed);
+    for (const handle of open.values()) handle.unresolved();
+    open.clear();
+    for (const item of watched)
+      if (!seen.has(item.step)) steps.notRequested(item.step, scope);
+  };
+}
+
 export async function captureR14UiPost(
   page: Page,
   origin: string,
@@ -803,13 +1172,20 @@ export async function captureR14UiPost(
     intent: UiPostIntent,
     forward: () => Promise<void>,
   ) => Promise<void>,
-): Promise<R14UiPostReceipt> {
+  trace?: R14UiPostTrace,
+  timeoutMs = 15_000,
+): Promise<R14UiPostReceipt & Readonly<{ idempotentReplay: boolean }>> {
   const url = `${origin}/control-plane-proxy${path}`;
   const target = new URL(url);
   let count = 0;
   let intercepted = 0;
   let custodied: UiPostIntent | undefined;
   let headerRequestId: string | null = null;
+  // Set once this call gives up. From then on nothing may be sent any more, so
+  // "request step failed" really means the write never left the browser.
+  let sealed = false;
+  let responseStatus: number | undefined;
+  let traced = trace?.steps.begin(trace.request, trace.scope);
   let rejectRouteFailure!: (error: unknown) => void;
   const routeFailure = new Promise<never>((_resolve, reject) => {
     rejectRouteFailure = reject;
@@ -833,6 +1209,7 @@ export async function captureR14UiPost(
   const onRoute = async (route: Route) => {
     const request = route.request();
     if (!exact(request)) return route.fallback();
+    if (sealed) return route.abort().catch(() => undefined);
     try {
       intercepted++;
       requireFact(
@@ -856,26 +1233,31 @@ export async function captureR14UiPost(
         bodyBytes: Buffer.byteLength(rawBody),
       };
       custodied = intent;
-      await beforeForward(intent, () => route.fallback());
+      await beforeForward(intent, async () => {
+        requireFact(!sealed, "r14-ui-post:late-post-not-forwarded");
+        traced?.verified();
+        traced = trace?.steps.begin(trace.response, trace.scope);
+        await route.fallback();
+      });
     } catch (error) {
       await route.abort().catch(() => undefined);
       rejectRouteFailure(error);
     }
   };
 
-  page.on("request", onRequest);
-  await page.route(matcher, onRoute);
-  const waiting = page.waitForResponse(
-    (response) =>
-      exact(response.request()) &&
-      new URL(response.url()).pathname === target.pathname,
-    { timeout: 15_000 },
-  );
-  void waiting.catch(() => undefined);
-
   try {
-    await click();
+    page.on("request", onRequest);
+    await page.route(matcher, onRoute);
+    const waiting = page.waitForResponse(
+      (response) =>
+        exact(response.request()) &&
+        new URL(response.url()).pathname === target.pathname,
+      { timeout: timeoutMs },
+    );
+    void waiting.catch(() => undefined);
+    await Promise.race([click(), routeFailure]);
     const response: Response = await Promise.race([waiting, routeFailure]);
+    responseStatus = response.status();
     requireFact(
       count === 1 && intercepted === 1 && custodied !== undefined,
       "r14-ui-post:exactly-one-custodied-post-required",
@@ -913,19 +1295,153 @@ export async function captureR14UiPost(
             .digest("hex"),
       "r14-ui-post:response-body-binding-mismatch",
     );
-    return {
+    const rawReplayHeader = new Headers(response.headers()).get(
+      "x-idempotent-replay",
+    );
+    const normalizedReplay = rawReplayHeader?.trim().toLowerCase();
+    requireFact(
+      normalizedReplay === undefined ||
+        normalizedReplay === "" ||
+        normalizedReplay === "true" ||
+        normalizedReplay === "false",
+      "r14-ui-post:idempotent-replay-header-invalid",
+    );
+    const idempotentReplay = normalizedReplay === "true";
+    const receipt = {
       path: new URL(response.url()).pathname,
       status: response.status(),
       runtimeSha: response.headers()["x-drts-candidate-sha"],
       requestId: responseRequestId,
       idempotencyKey: custodied.idempotencyKey,
+      idempotentReplay,
       body: object(response.request().postDataJSON()),
       data: object(payload.data),
       meta: metaObj,
     };
+    if (idempotentReplay) {
+      // Keep the route sealed so a replayed create can never be followed by a
+      // second POST on the same endpoint.
+      sealed = true;
+    } else {
+      await page.unroute(matcher, onRoute);
+    }
+    traced?.verified({ status: responseStatus });
+    return receipt;
+  } catch (error) {
+    // The sealed route stays installed: a late click or a page retry must not
+    // send a second write while the outcome of the first one is unknown.
+    sealed = true;
+    traced?.failed(
+      error,
+      responseStatus === undefined ? {} : { status: responseStatus },
+    );
+    throw error;
   } finally {
-    await page.unroute(matcher, onRoute);
     page.off("request", onRequest);
+  }
+}
+
+// The shared scanner scales to zero. While its engine loads (about 27 s
+// measured) every content PUT answers 503 DOCUMENT_SCANNER_UNAVAILABLE and the
+// page asks the user to retry, so the confirm POST is not sent. Same bound as
+// the shared upload helper.
+export const R14_SCANNER_COLD_START_BUDGET_MS = 60_000;
+const R14_UPLOAD_ATTEMPT_TIMEOUT_MS = 15_000;
+const R14_SCANNER_RETRY_DELAY_MS = 1_000;
+
+export type R14ScannerRetryOptions = Readonly<{
+  budgetMs?: number;
+  retryDelayMs?: number;
+  attemptTimeoutMs?: number;
+  now?: () => number;
+  wait?: (ms: number) => Promise<void>;
+}>;
+
+/**
+ * Re-click upload only while the content PUT returns 503 with error code
+ * DOCUMENT_SCANNER_UNAVAILABLE (scanner cold start), bounded by 60 s.
+ * Every other error fails immediately. Never retries draft creation or confirm POST.
+ */
+export async function clickUploadUntilScannerReady(
+  page: Pick<Page, "waitForResponse" | "waitForTimeout">,
+  origin: string,
+  submissionId: string,
+  click: () => Promise<void>,
+  options: R14ScannerRetryOptions = {},
+): Promise<void> {
+  const targetOrigin = new URL(origin).origin;
+  const basePath = `/control-plane-proxy/fleet-partner/supply-submissions/${encodeURIComponent(submissionId)}/documents`;
+  const uploadUrlPath = `${basePath}/upload-url`;
+  const contentPath = `${basePath}/content`;
+  const budgetMs = options.budgetMs ?? R14_SCANNER_COLD_START_BUDGET_MS;
+  const retryDelayMs = options.retryDelayMs ?? R14_SCANNER_RETRY_DELAY_MS;
+  const attemptTimeoutMs =
+    options.attemptTimeoutMs ?? R14_UPLOAD_ATTEMPT_TIMEOUT_MS;
+  const now = options.now ?? Date.now;
+  const wait = options.wait ?? ((ms: number) => page.waitForTimeout(ms));
+  const deadline = now() + budgetMs;
+
+  for (;;) {
+    const remaining = deadline - now();
+    if (remaining <= 0) {
+      throw new JourneyFailure(
+        "r14-ui-upload:scanner-not-ready-within-budget",
+        503,
+      );
+    }
+    const attemptTimeout = Math.min(attemptTimeoutMs, remaining);
+    const outcome = page.waitForResponse(
+      (response) => {
+        const url = new URL(response.url());
+        if (url.origin !== targetOrigin) return false;
+        const method = response.request().method();
+        if (method === "PUT" && url.pathname === contentPath) return true;
+        if (
+          method === "POST" &&
+          url.pathname === uploadUrlPath &&
+          (response.status() < 200 || response.status() >= 300)
+        ) {
+          return true;
+        }
+        return false;
+      },
+      { timeout: attemptTimeout },
+    );
+    void outcome.catch(() => undefined);
+    await click();
+    const response = await outcome;
+    if (response.request().method() === "POST") {
+      throw new JourneyFailure(
+        "r14-ui-upload:upload-intent-rejected",
+        response.status(),
+      );
+    }
+    const status = response.status();
+    if (status >= 200 && status < 300) return;
+    if (status !== 503) {
+      throw new JourneyFailure("r14-ui-upload:content-put-rejected", status);
+    }
+    const payload = await response.json().catch(() => null);
+    const errorCode =
+      payload !== null &&
+      typeof payload === "object" &&
+      (payload as { error?: unknown }).error !== null &&
+      typeof (payload as { error?: unknown }).error === "object"
+        ? (payload as { error: { code?: unknown } }).error.code
+        : undefined;
+    if (errorCode !== "DOCUMENT_SCANNER_UNAVAILABLE") {
+      throw new JourneyFailure(
+        "r14-ui-upload:content-put-503-not-scanner",
+        503,
+      );
+    }
+    if (now() + retryDelayMs >= deadline) {
+      throw new JourneyFailure(
+        "r14-ui-upload:scanner-not-ready-within-budget",
+        503,
+      );
+    }
+    await wait(retryDelayMs);
   }
 }
 
@@ -971,6 +1487,15 @@ export type R14StageBPorts = {
   readDriverReadiness(driverId: string): Promise<ObjectData>;
   readVehicleReadiness(vehicleId: string): Promise<ObjectData>;
   readFleetSubmission(submissionId: string): Promise<ObjectData>;
+  /**
+   * Fleet-scoped list of this subject's renewal submissions of one type, in any
+   * status. Optional only for callers that stop before the first renewal write;
+   * without it no draft is created.
+   */
+  readFleetRenewalSubmissions?(
+    submissionType: SupplyRenewalSubmissionType,
+    subjectId: string,
+  ): Promise<unknown>;
   readPreRenewalCandidates(): Promise<ObjectData[]>;
   openFleetRenewalNew(
     submissionType: SupplyRenewalSubmissionType,
@@ -1002,12 +1527,155 @@ export type R14StageBPorts = {
     expectedRevisionNo: number,
   ): Promise<R14UiPostReceipt>;
   readAudit(submissionId: string): Promise<ObjectData[]>;
+  readInitialDispatchState?(
+    orderId: string,
+    dispatchJobId: string,
+  ): Promise<R14DispatchJobState>;
   readDispatchJobState(
     orderId: string,
     dispatchJobId: string,
-  ): Promise<{ orderStatus: string; jobStatus: string }>;
-  readPostRenewalCandidates(): Promise<ObjectData[]>;
+  ): Promise<R14DispatchJobState>;
+  releaseOrderExceptionHold?(
+    command: R14ReleaseExceptionHoldCommand,
+  ): Promise<R14ReleaseExceptionHoldReceipt>;
+  reopenOrderDispatch?(
+    command: R14ReopenDispatchCommand,
+  ): Promise<R14ReopenDispatchReceipt>;
+  redispatchOrder?(
+    command: R14RedispatchCommand,
+  ): Promise<R14RedispatchReceipt>;
+  readPostRenewalCandidates(dispatchJobId: string): Promise<ObjectData[]>;
+  onReadinessObserved?: (observation: R14ReadinessObservation) => void;
+  onDispatchStateObserved?: (observation: R14DispatchStateObservation) => void;
+  exceptionHoldReleaseTraceId?: string;
+  reopenDispatchIdempotencyKey?: string;
+  redispatchIdempotencyKey?: string;
+  steps?: R14StageBSteps;
 };
+
+export const R14_ALLOWLISTED_READINESS_REASON_CODES: ReadonlySet<string> =
+  new Set<SupplyReadinessReasonCode>([
+    "DRIVER_LICENSE_MISSING",
+    "DRIVER_LICENSE_EXPIRED",
+    "DRIVER_REGISTRATION_MISSING",
+    "DRIVER_REGISTRATION_EXPIRED",
+    "VEHICLE_DOCUMENT_MISSING",
+    "INSURANCE_MISSING",
+    "INSURANCE_EXPIRED",
+    "CONTRACT_MISSING",
+    "CONTRACT_INACTIVE",
+    "DRIVER_REGISTRY_MISSING",
+    "VEHICLE_REGISTRY_MISSING",
+    "DRIVER_AFFILIATION_MISSING",
+    "VEHICLE_AFFILIATION_MISSING",
+    "SERVICE_PRODUCT_NOT_SUPPORTED",
+    "TRAINING_REQUIRED",
+    "FLEET_PARTNER_INACTIVE",
+    "MANUALLY_SUSPENDED",
+  ]);
+
+export type R14ReadinessObservation = Readonly<{
+  phase: "stage-a" | "stage-b-pre-renewal" | "stage-b-post-renewal";
+  subjectType: "driver" | "vehicle";
+  subjectId: string;
+  code: string;
+}>;
+
+export function formatR14AllowlistedReadinessCode(
+  readiness: ObjectData,
+): string {
+  const state =
+    readiness.state === "ready" ||
+    readiness.state === "not_ready" ||
+    readiness.state === "suspended"
+      ? readiness.state
+      : "unknown";
+  if (!Array.isArray(readiness.reasonCodes)) {
+    return `${state}:INVALID`;
+  }
+  const seen = new Set<string>();
+  const parts: string[] = [];
+  let sawUnallowlisted = false;
+  for (const raw of readiness.reasonCodes) {
+    if (
+      typeof raw === "string" &&
+      R14_ALLOWLISTED_READINESS_REASON_CODES.has(raw)
+    ) {
+      if (!seen.has(raw)) {
+        seen.add(raw);
+        parts.push(raw);
+      }
+    } else {
+      sawUnallowlisted = true;
+    }
+  }
+  if (sawUnallowlisted) {
+    parts.push("UNALLOWLISTED");
+  }
+  return `${state}:${parts.length > 0 ? parts.join(",") : "NONE"}`;
+}
+
+export function assertR14DriverFleetAffiliationUniqueActive(
+  affiliationList: ObjectData,
+  expected: Readonly<{
+    driverId: string;
+    fleetPartnerId: string;
+    asOf: string;
+  }>,
+): ObjectData {
+  const asOfMs = Date.parse(expected.asOf);
+  requireFact(
+    SAFE_ID_RE.test(expected.driverId) &&
+      SAFE_ID_RE.test(expected.fleetPartnerId) &&
+      Number.isFinite(asOfMs),
+    "r14-stage-a:driver-affiliation-expected-invalid",
+  );
+  const items = records(
+    affiliationList.items,
+    "r14-stage-a:driver-affiliation-list-invalid",
+  );
+  const activeMatches = items.filter((item) => {
+    if (
+      item.driverId !== expected.driverId ||
+      item.fleetPartnerId !== expected.fleetPartnerId
+    ) {
+      return false;
+    }
+    if (typeof item.effectiveFrom !== "string") {
+      return false;
+    }
+    const effectiveFromMs = Date.parse(item.effectiveFrom);
+    if (!Number.isFinite(effectiveFromMs) || effectiveFromMs > asOfMs) {
+      return false;
+    }
+    if (item.effectiveUntil == null) {
+      return true;
+    }
+    if (typeof item.effectiveUntil !== "string") {
+      return false;
+    }
+    const effectiveUntilMs = Date.parse(item.effectiveUntil);
+    return Number.isFinite(effectiveUntilMs) && effectiveUntilMs >= asOfMs;
+  });
+  requireFact(
+    activeMatches.length > 0,
+    "r14-stage-a:driver-affiliation-missing",
+  );
+  requireFact(
+    activeMatches.length === 1,
+    "r14-stage-a:driver-affiliation-duplicate",
+  );
+  const affiliation = activeMatches[0];
+  requireFact(
+    affiliation !== undefined &&
+      typeof affiliation.affiliationId === "string" &&
+      SAFE_ID_RE.test(affiliation.affiliationId) &&
+      (affiliation.affiliationType === "contracted_under" ||
+        affiliation.affiliationType === "managed_by"),
+    "r14-stage-a:driver-affiliation-shape-invalid",
+  );
+  return affiliation;
+}
 
 const ALLOWED_EXPIRED_DRIVER_READINESS_REASONS = new Set([
   "DRIVER_LICENSE_EXPIRED",
@@ -1032,8 +1700,484 @@ const REUSABLE_ORDER_STATUSES = new Set([
   "redispatch_required",
 ]);
 
+export const R14_ALLOWLISTED_ORDER_STATUSES: ReadonlySet<string> =
+  new Set<OwnedOrderStatus>([
+    "created",
+    "recording_pending",
+    "ready_for_dispatch",
+    "preassigned",
+    "assigned",
+    "driver_accepted",
+    "enroute_pickup",
+    "arrived_pickup",
+    "on_trip",
+    "proof_pending",
+    "completed",
+    "cancelled",
+    "redispatch_required",
+    "dispatch_failed",
+    "dispatch_timeout",
+    "no_supply",
+    "delayed_queue",
+    "exception_hold",
+  ]);
+
+export const R14_ALLOWLISTED_DISPATCH_JOB_STATUSES: ReadonlySet<string> =
+  new Set<DispatchJobStatus>([
+    "matching",
+    "reserved",
+    "queued",
+    "assigned",
+    "failed",
+    "timed_out",
+    "no_supply",
+    "redispatch_required",
+    "closed",
+  ]);
+
+export const R14_ACTIVE_OPEN_DISPATCH_JOB_STATUSES: ReadonlySet<string> =
+  new Set<DispatchJobStatus>([
+    "matching",
+    "reserved",
+    "queued",
+    "assigned",
+    "redispatch_required",
+  ]);
+
+export const R14_ALLOWLISTED_DISPATCH_FAILURE_REASONS: ReadonlySet<string> =
+  new Set<
+    | ExceptionHoldReasonCode
+    | RedispatchReasonCode
+    | "matching_timeout"
+    | "acceptance_timeout"
+    | "no_eligible_candidate"
+    | "reservation_conflicts_exhausted"
+  >([
+    "no_eligible_supply",
+    "confirmation_window_expired",
+    "driver_rejected_in_window",
+    "manual_escalation",
+    "operator_redispatch",
+    "driver_rejected",
+    "dispatch_timeout",
+    "no_supply_available",
+    "vehicle_became_unavailable",
+    "customer_request",
+    "system_redispatch",
+    "matching_timeout",
+    "acceptance_timeout",
+    "no_eligible_candidate",
+    "reservation_conflicts_exhausted",
+  ]);
+
+export type R14DispatchRecoveryReasonCode = Extract<
+  RedispatchReasonCode,
+  "no_supply_available" | "dispatch_timeout"
+>;
+
+export type R14DispatchExceptionHoldSummary = Readonly<{
+  reasonCode: string | null;
+  dispatchJobId: string | null;
+  hasResolution: boolean;
+  hasOverrideRequest: boolean;
+}>;
+
+export type R14ReleaseExceptionHoldCommand = Readonly<{
+  orderId: string;
+  resolution: "release_to_dispatch";
+  reason: string;
+  traceId: string;
+}>;
+
+export type R14ReleaseExceptionHoldReceipt = Readonly<{
+  orderId: string;
+  status: string;
+  reservationHoldStatus?: string | null;
+}>;
+
+export type R14ReopenDispatchCommand = Readonly<{
+  orderId: string;
+  mode: "auto";
+  idempotencyKey: string;
+}>;
+
+export type R14ReopenDispatchReceipt = Readonly<{
+  dispatchJobId: string;
+  status: string;
+  orderId?: string;
+}>;
+
+export type R14DispatchJobState = Readonly<{
+  orderStatus: string;
+  jobStatus: string;
+  orderId?: string;
+  dispatchJobId?: string;
+  jobOrderId?: string;
+  lastDispatchFailureReason?: string | null;
+  reservationHoldStatus?: string | null;
+  exceptionHold?: R14DispatchExceptionHoldSummary | null;
+  dispatchAttemptCount?: number;
+  otherOpenJobIds?: readonly string[];
+}>;
+
+export type R14RedispatchCommand = Readonly<{
+  orderId: string;
+  previousDispatchJobId: string;
+  reasonCode: R14DispatchRecoveryReasonCode;
+  reasonNote: string;
+  expectedAssignmentVersion: 0;
+  idempotencyKey: string;
+}>;
+
+export type R14RedispatchReceipt = Readonly<{
+  dispatchJobId: string;
+  status: string;
+  orderId?: string;
+}>;
+
+export type R14DispatchStateObservation = Readonly<{
+  phase:
+    | "stage-b-pre-renewal-initial"
+    | "stage-b-post-renewal-before-rebind"
+    | "stage-b-post-heartbeat-recheck"
+    | "stage-b-post-reopen-readback"
+    | "stage-b-post-redispatch-readback";
+  orderId: string;
+  dispatchJobId: string;
+  code: string;
+  action:
+    | "observed"
+    | "reused"
+    | "release-and-dispatch-required"
+    | "released-and-dispatched"
+    | "redispatch-required"
+    | "redispatched"
+    | "rejected";
+}>;
+
+export type R14DispatchStateClassification =
+  | Readonly<{ decision: "reuse" }>
+  | Readonly<{
+      decision: "release_and_dispatch";
+      reasonCode: "no_eligible_supply";
+    }>
+  | Readonly<{
+      decision: "redispatch";
+      reasonCode: R14DispatchRecoveryReasonCode;
+    }>
+  | Readonly<{
+      decision: "reject";
+      stage:
+        | "r14-stage-b:dispatch-state-scope-mismatch"
+        | "r14-stage-b:dispatch-order-exception-hold"
+        | "r14-stage-b:dispatch-state-conflict"
+        | "r14-stage-b:dispatch-job-or-order-unknown-status"
+        | "r14-stage-b:dispatch-job-or-order-terminal-before-assign";
+    }>;
+
+const REDISPATCH_IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9_.:-]{3,255}$/;
+
+export function resolveR14DispatchFailureReason(
+  state: R14DispatchJobState,
+): string | null {
+  const isHold =
+    state.orderStatus === "exception_hold" ||
+    state.reservationHoldStatus === "exception_hold";
+  if (
+    isHold &&
+    state.exceptionHold &&
+    state.exceptionHold.reasonCode !== null &&
+    state.exceptionHold.reasonCode !== undefined &&
+    state.exceptionHold.reasonCode !== ""
+  ) {
+    return state.exceptionHold.reasonCode;
+  }
+  if (
+    state.lastDispatchFailureReason !== null &&
+    state.lastDispatchFailureReason !== undefined &&
+    state.lastDispatchFailureReason !== ""
+  ) {
+    return state.lastDispatchFailureReason;
+  }
+  return null;
+}
+
+export function formatR14AllowlistedDispatchFailureReason(
+  reason: unknown,
+): string {
+  if (reason === null || reason === undefined || reason === "") {
+    return "NONE";
+  }
+  if (
+    typeof reason === "string" &&
+    R14_ALLOWLISTED_DISPATCH_FAILURE_REASONS.has(reason)
+  ) {
+    return reason;
+  }
+  return "UNALLOWLISTED";
+}
+
+export function formatR14AllowlistedDispatchStateCode(
+  state: R14DispatchJobState,
+): string {
+  const safeOrder = R14_ALLOWLISTED_ORDER_STATUSES.has(state.orderStatus)
+    ? state.orderStatus
+    : "UNALLOWLISTED";
+  const safeJob = R14_ALLOWLISTED_DISPATCH_JOB_STATUSES.has(state.jobStatus)
+    ? state.jobStatus
+    : "UNALLOWLISTED";
+  const safeReason = formatR14AllowlistedDispatchFailureReason(
+    resolveR14DispatchFailureReason(state),
+  );
+  const parts = [
+    `order=${safeOrder}`,
+    `job=${safeJob}`,
+    `reason=${safeReason}`,
+  ];
+  if (state.reservationHoldStatus === "exception_hold") {
+    parts.push("hold=exception_hold");
+  }
+  if (
+    Array.isArray(state.otherOpenJobIds) &&
+    state.otherOpenJobIds.length > 0
+  ) {
+    parts.push("conflict=other_open_job");
+  }
+  return parts.join("|");
+}
+
+export function classifyR14DispatchState(
+  state: R14DispatchJobState,
+  expected: Readonly<{ orderId: string; dispatchJobId: string }>,
+): R14DispatchStateClassification {
+  if (
+    (state.orderId !== undefined && state.orderId !== expected.orderId) ||
+    (state.dispatchJobId !== undefined &&
+      state.dispatchJobId !== expected.dispatchJobId) ||
+    (state.jobOrderId !== undefined && state.jobOrderId !== expected.orderId)
+  ) {
+    return {
+      decision: "reject",
+      stage: "r14-stage-b:dispatch-state-scope-mismatch",
+    };
+  }
+  if (
+    state.otherOpenJobIds !== undefined &&
+    (!Array.isArray(state.otherOpenJobIds) || state.otherOpenJobIds.length > 0)
+  ) {
+    return {
+      decision: "reject",
+      stage: "r14-stage-b:dispatch-state-conflict",
+    };
+  }
+  if (
+    state.orderStatus === "exception_hold" ||
+    state.reservationHoldStatus === "exception_hold"
+  ) {
+    const hold = state.exceptionHold;
+    if (
+      state.orderStatus === "exception_hold" &&
+      state.reservationHoldStatus === "exception_hold" &&
+      state.jobStatus === "failed" &&
+      hold !== null &&
+      hold !== undefined &&
+      hold.reasonCode === "no_eligible_supply" &&
+      hold.dispatchJobId === expected.dispatchJobId &&
+      hold.hasResolution === false &&
+      hold.hasOverrideRequest === false
+    ) {
+      return {
+        decision: "release_and_dispatch",
+        reasonCode: "no_eligible_supply",
+      };
+    }
+    return {
+      decision: "reject",
+      stage: "r14-stage-b:dispatch-order-exception-hold",
+    };
+  }
+  if (
+    !R14_ALLOWLISTED_ORDER_STATUSES.has(state.orderStatus) ||
+    !R14_ALLOWLISTED_DISPATCH_JOB_STATUSES.has(state.jobStatus)
+  ) {
+    return {
+      decision: "reject",
+      stage: "r14-stage-b:dispatch-job-or-order-unknown-status",
+    };
+  }
+  if (
+    REUSABLE_DISPATCH_JOB_STATUSES.has(state.jobStatus) &&
+    REUSABLE_ORDER_STATUSES.has(state.orderStatus)
+  ) {
+    return { decision: "reuse" };
+  }
+  if (
+    state.jobStatus === "no_supply" &&
+    (state.orderStatus === "delayed_queue" || state.orderStatus === "no_supply")
+  ) {
+    return { decision: "redispatch", reasonCode: "no_supply_available" };
+  }
+  if (
+    state.jobStatus === "timed_out" &&
+    state.orderStatus === "dispatch_timeout"
+  ) {
+    return { decision: "redispatch", reasonCode: "dispatch_timeout" };
+  }
+  return {
+    decision: "reject",
+    stage: "r14-stage-b:dispatch-job-or-order-terminal-before-assign",
+  };
+}
+
+export function assertR14StageAReadinessReady(
+  driverReadiness: ObjectData,
+  vehicleReadiness: ObjectData,
+  expected: Readonly<{ driverId: string; vehicleId: string }>,
+  options?: Readonly<{
+    onReadinessObserved?: (observation: R14ReadinessObservation) => void;
+  }>,
+): void {
+  options?.onReadinessObserved?.({
+    phase: "stage-a",
+    subjectType: "driver",
+    subjectId: expected.driverId,
+    code: formatR14AllowlistedReadinessCode(driverReadiness),
+  });
+  options?.onReadinessObserved?.({
+    phase: "stage-a",
+    subjectType: "vehicle",
+    subjectId: expected.vehicleId,
+    code: formatR14AllowlistedReadinessCode(vehicleReadiness),
+  });
+  const driverReasons = Array.isArray(driverReadiness.reasonCodes)
+    ? driverReadiness.reasonCodes.map((r) => String(r))
+    : ["invalid"];
+  requireFact(
+    driverReadiness.subjectId === expected.driverId &&
+      driverReadiness.state === "ready" &&
+      driverReasons.length === 0,
+    "r14-stage-a:driver-readiness-not-ready",
+  );
+  const vehicleReasons = Array.isArray(vehicleReadiness.reasonCodes)
+    ? vehicleReadiness.reasonCodes.map((r) => String(r))
+    : ["invalid"];
+  requireFact(
+    vehicleReadiness.subjectId === expected.vehicleId &&
+      vehicleReadiness.state === "ready" &&
+      vehicleReasons.length === 0,
+    "r14-stage-a:vehicle-readiness-not-ready",
+  );
+}
+
+// The API's own rule for ACTIVE_RENEWAL_SUBMISSION_EXISTS.
+const ACTIVE_RENEWAL_STATUSES = new Set([
+  "draft",
+  "submitted",
+  "in_review",
+  "needs_revision",
+]);
+
+/** This subject's renewals of one type, re-checked instead of trusting the query. */
+async function readOwnRenewalSubmissions(
+  ports: R14StageBPorts,
+  submissionType: SupplyRenewalSubmissionType,
+  subjectId: string,
+): Promise<ObjectData[]> {
+  const stage = `r14-stage-b:${submissionType}:existing-renewal-lookup-invalid`;
+  requireFact(
+    ports.readFleetRenewalSubmissions,
+    `r14-stage-b:${submissionType}:existing-renewal-lookup-required`,
+  );
+  const rows = records(
+    await ports.readFleetRenewalSubmissions(submissionType, subjectId),
+    stage,
+  ).map((row) => object(row.submission, stage));
+  const [subjectKey, canonicalKey] =
+    submissionType === "profile_correction"
+      ? ["subjectDriverId", "canonicalDriverId"]
+      : ["subjectVehicleId", "canonicalVehicleId"];
+  for (const row of rows)
+    requireFact(
+      typeof row.submissionId === "string" &&
+        SAFE_ID_RE.test(row.submissionId) &&
+        row.fleetPartnerId === ports.expected.fleetPartnerId &&
+        typeof row.submissionType === "string" &&
+        typeof row.status === "string",
+      stage,
+    );
+  return rows.filter(
+    (row) =>
+      row.submissionType === submissionType &&
+      (row[subjectKey!] === subjectId || row[canonicalKey!] === subjectId),
+  );
+}
+
+/**
+ * Read-only look at a draft write whose answer was lost or refused. It never
+ * resends, never resumes, and never infers ownership from actorId, revisionNo,
+ * or creation audit alone: two runs using the same Fleet actor share those
+ * values. Any single active draft observed without run-specific write proof is
+ * reported strictly as unattributed so it is never resumed or cleaned up as ours.
+ */
+async function reconcileUnknownDraftWrite(
+  ports: R14StageBPorts,
+  submissionType: SupplyRenewalSubmissionType,
+  subjectId: string,
+): Promise<R14RenewalCustody> {
+  try {
+    const active = (
+      await readOwnRenewalSubmissions(ports, submissionType, subjectId)
+    ).filter((row) => ACTIVE_RENEWAL_STATUSES.has(String(row.status)));
+    const submissionIds = active.map((row) => String(row.submissionId));
+    if (active.length === 0)
+      return {
+        submissionType,
+        code: "WRITE_UNKNOWN_NONE_VISIBLE",
+        submissionIds,
+      };
+    if (active.length > 1)
+      return {
+        submissionType,
+        code: "WRITE_UNKNOWN_MULTIPLE_ACTIVE",
+        submissionIds,
+      };
+    return {
+      submissionType,
+      code: "WRITE_UNKNOWN_DRAFT_UNATTRIBUTED",
+      submissionIds,
+    };
+  } catch {
+    return {
+      submissionType,
+      code: "WRITE_UNKNOWN_LOOKUP_FAILED",
+      submissionIds: [],
+    };
+  }
+}
+
 export async function runR14StageBRenewalLifecycle(
   ports: R14StageBPorts,
+): Promise<R14StageBProjection> {
+  const steps = ports.steps ?? new R14StageBSteps(() => undefined);
+  const custody = new Map<SupplyRenewalSubmissionType, R14RenewalCustody>();
+  try {
+    const projection = await executeR14StageBRenewalLifecycle(
+      ports,
+      steps,
+      custody,
+    );
+    steps.finish();
+    return projection;
+  } catch (error) {
+    steps.stop(error, custody.values());
+    throw error;
+  }
+}
+
+async function executeR14StageBRenewalLifecycle(
+  ports: R14StageBPorts,
+  steps: R14StageBSteps,
+  custody: Map<SupplyRenewalSubmissionType, R14RenewalCustody>,
 ): Promise<R14StageBProjection> {
   const { expected, target, fleetRole, adminRole } = ports;
   validateR14StageATarget(target, expected);
@@ -1046,6 +2190,7 @@ export async function runR14StageBRenewalLifecycle(
   );
 
   // 1. Verify Fleet and Platform Admin sessions and distinct actors.
+  steps.enter("session-authority");
   verifyR14FleetSession(await ports.readFleetSession(), fleetRole);
   verifyR14AdminSession(
     await ports.readAdminBrowserSession(),
@@ -1054,9 +2199,11 @@ export async function runR14StageBRenewalLifecycle(
   );
 
   // 2. Restore administrative work state without authenticating the expired Driver.
+  steps.enter("driver-available");
   await ports.restoreDriverAvailable(target.driverId);
 
   // 3. Revalidate prior submissions, live renewal targets, Registry expiry, and Readiness holds.
+  steps.enter("pre-renewal-readback");
   const [
     priorDriverSubDetail,
     priorVehicleSubDetail,
@@ -1238,6 +2385,18 @@ export async function runR14StageBRenewalLifecycle(
     "r14-stage-b:vehicle-affiliation-expiry-provenance-invalid",
   );
 
+  ports.onReadinessObserved?.({
+    phase: "stage-b-pre-renewal",
+    subjectType: "driver",
+    subjectId: target.driverId,
+    code: formatR14AllowlistedReadinessCode(driverReadinessBefore),
+  });
+  ports.onReadinessObserved?.({
+    phase: "stage-b-pre-renewal",
+    subjectType: "vehicle",
+    subjectId: target.vehicleId,
+    code: formatR14AllowlistedReadinessCode(vehicleReadinessBefore),
+  });
   const driverReadinessReasonsBefore = Array.isArray(
     driverReadinessBefore.reasonCodes,
   )
@@ -1272,6 +2431,7 @@ export async function runR14StageBRenewalLifecycle(
   );
 
   // 4. Negative dispatch control: expired pair must be absent from normal candidates.
+  steps.enter("pre-renewal-candidates");
   const preCandidates = await ports.readPreRenewalCandidates();
   const expiredCandidateMatch = preCandidates.find(
     (c) => c.driverId === target.driverId || c.vehicleId === target.vehicleId,
@@ -1283,6 +2443,7 @@ export async function runR14StageBRenewalLifecycle(
 
   // Registration is expected to refuse this exact expired subject. A generic
   // 403 (or transport/runtime failure) cannot stand in for expiry evidence.
+  steps.enter("expired-driver-refusal");
   const authRefusal = await ports.probeExpiredDriverAuth(target.driverId);
   const authError = object(object(authRefusal.data).error);
   const authDetails = object(authError.details);
@@ -1299,6 +2460,63 @@ export async function runR14StageBRenewalLifecycle(
     "r14-stage-b:expired-driver-auth-refusal-invalid",
   );
 
+  const observeAndClassifyDispatchState = (
+    phase: R14DispatchStateObservation["phase"],
+    dispatchJobId: string,
+    state: R14DispatchJobState,
+    actionOverride?: R14DispatchStateObservation["action"],
+  ) => {
+    const code = formatR14AllowlistedDispatchStateCode(state);
+    const classification = classifyR14DispatchState(state, {
+      orderId: ports.orderId,
+      dispatchJobId,
+    });
+    const action: R14DispatchStateObservation["action"] =
+      actionOverride ??
+      (classification.decision === "reuse"
+        ? phase === "stage-b-pre-renewal-initial"
+          ? "observed"
+          : "reused"
+        : classification.decision === "release_and_dispatch"
+          ? phase === "stage-b-pre-renewal-initial"
+            ? "observed"
+            : "release-and-dispatch-required"
+          : classification.decision === "redispatch"
+            ? phase === "stage-b-pre-renewal-initial"
+              ? "observed"
+              : "redispatch-required"
+            : "rejected");
+    ports.onDispatchStateObserved?.({
+      phase,
+      orderId: ports.orderId,
+      dispatchJobId,
+      code,
+      action,
+    });
+    return { code, classification };
+  };
+
+  // 4b. Optionally observe initial dispatch state before any renewal writes.
+  if (ports.readInitialDispatchState) {
+    steps.enter("initial-dispatch-state");
+    const initialDispatchState = await ports.readInitialDispatchState(
+      ports.orderId,
+      ports.dispatchJobId,
+    );
+    const initialObserved = observeAndClassifyDispatchState(
+      "stage-b-pre-renewal-initial",
+      ports.dispatchJobId,
+      initialDispatchState,
+    );
+    if (initialObserved.classification.decision === "reject") {
+      throw new JourneyFailure(
+        initialObserved.classification.stage,
+        undefined,
+        initialObserved.code,
+      );
+    }
+  }
+
   // 5. Execute three distinct typed renewals via Fleet UI -> Platform Admin UI.
   const seenSubmissionIds = new Set<string>([
     target.driverSubmissionId,
@@ -1310,16 +2528,98 @@ export async function runR14StageBRenewalLifecycle(
     subjectId: string,
     requiredDocTypes: readonly SupplyDocumentType[],
   ): Promise<R14TypedRenewalSubmissionSummary> => {
+    const scope = { submissionType };
+    const retain = (
+      code: R14RenewalCustodyCode,
+      ...submissionIds: readonly string[]
+    ) => custody.set(submissionType, { submissionType, code, submissionIds });
+
+    steps.enter("renewal-form-ready", scope);
     await ports.openFleetRenewalNew(submissionType, subjectId, target.plateNo);
-    const createdReceipt = await ports.createFleetRenewalDraft(
+
+    // This lifecycle creates one renewal per type, so one that is already active
+    // was not started here. Stop before the write and keep its ID.
+    steps.enter("existing-draft-check", scope);
+    const existing = await readOwnRenewalSubmissions(
+      ports,
       submissionType,
       subjectId,
     );
+    const active = existing.filter((row) =>
+      ACTIVE_RENEWAL_STATUSES.has(String(row.status)),
+    );
+    if (active.length > 0)
+      retain(
+        "EXISTING_ACTIVE_RENEWAL",
+        ...active.map((row) => String(row.submissionId)),
+      );
+    requireFact(
+      active.length === 0,
+      `r14-stage-b:${submissionType}:existing-active-renewal-unattributed`,
+    );
+    // An idempotent replay can answer with an older, already closed draft.
+    for (const row of existing) seenSubmissionIds.add(String(row.submissionId));
+
+    steps.enter("draft-create", scope);
+    let createdReceipt: R14UiPostReceipt;
+    try {
+      createdReceipt = await ports.createFleetRenewalDraft(
+        submissionType,
+        subjectId,
+      );
+    } catch (error) {
+      if (steps.hasFailed("draft-request", scope)) retain("DRAFT_NOT_SENT");
+      else
+        custody.set(
+          submissionType,
+          await reconcileUnknownDraftWrite(ports, submissionType, subjectId),
+        );
+      throw error;
+    }
+    const rawSub =
+      createdReceipt.data.submission &&
+      typeof createdReceipt.data.submission === "object"
+        ? (createdReceipt.data.submission as Record<string, unknown>)
+        : undefined;
+    const maybeSubmissionId =
+      typeof rawSub?.submissionId === "string" &&
+      SAFE_ID_RE.test(rawSub.submissionId)
+        ? rawSub.submissionId
+        : undefined;
+    if (createdReceipt.idempotentReplay === true) {
+      retain(
+        "REPLAYED_DRAFT_UNATTRIBUTED",
+        ...(maybeSubmissionId ? [maybeSubmissionId] : []),
+      );
+      steps.note({
+        status: createdReceipt.status,
+        ...(maybeSubmissionId ? { submissionId: maybeSubmissionId } : {}),
+      });
+      throw new JourneyFailure(
+        `r14-stage-b:${submissionType}:draft-create-idempotent-replay-unattributed`,
+        createdReceipt.status,
+      );
+    }
+    if (
+      createdReceipt.idempotentReplay !== undefined &&
+      createdReceipt.idempotentReplay !== false
+    ) {
+      retain(
+        "ACKNOWLEDGED_UNVERIFIED",
+        ...(maybeSubmissionId ? [maybeSubmissionId] : []),
+      );
+      throw new JourneyFailure(
+        `r14-stage-b:${submissionType}:draft-create-replay-header-invalid`,
+        createdReceipt.status,
+      );
+    }
+    retain("ACKNOWLEDGED_UNVERIFIED");
     const createdSub = object(createdReceipt.data.submission);
     const submissionId = text(
       createdSub.submissionId,
       `r14-stage-b:${submissionType}:submissionId`,
     );
+    retain("ACKNOWLEDGED_UNVERIFIED", submissionId);
     requireFact(
       SAFE_ID_RE.test(submissionId) &&
         !seenSubmissionIds.has(submissionId) &&
@@ -1343,6 +2643,8 @@ export async function runR14StageBRenewalLifecycle(
       );
     }
     seenSubmissionIds.add(submissionId);
+    retain("ACKNOWLEDGED_DRAFT", submissionId);
+    steps.note({ status: createdReceipt.status, submissionId });
 
     let currentRevisionNo = integer(
       createdSub.revisionNo,
@@ -1351,6 +2653,7 @@ export async function runR14StageBRenewalLifecycle(
     const uploadedDocs: R14StageADocumentFact[] = [];
 
     for (const documentType of requiredDocTypes) {
+      steps.enter("document-upload", { submissionType, documentType });
       const confirmReceipt = await ports.uploadFleetRenewalDocument({
         submissionId,
         submissionType,
@@ -1389,6 +2692,8 @@ export async function runR14StageBRenewalLifecycle(
         `r14-stage-b:${submissionType}:${documentType}:confirm-receipt-invalid`,
       );
 
+      steps.note({ status: confirmReceipt.status, submissionId, documentId });
+      steps.enter("document-readback", { submissionType, documentType });
       const downloadProof = await ports.readbackFleetDocument(
         submissionId,
         documentId,
@@ -1416,6 +2721,7 @@ export async function runR14StageBRenewalLifecycle(
         `r14-stage-b:${submissionType}:${documentType}:detail-revision-readback-invalid`,
       );
       currentRevisionNo = nextRevisionNo;
+      steps.note({ submissionId, documentId });
 
       uploadedDocs.push({
         documentId,
@@ -1431,6 +2737,7 @@ export async function runR14StageBRenewalLifecycle(
       });
     }
 
+    steps.enter("submission-submit", scope);
     const submitReceipt = await ports.submitFleetRenewal(
       submissionId,
       currentRevisionNo,
@@ -1449,7 +2756,12 @@ export async function runR14StageBRenewalLifecycle(
       `r14-stage-b:${submissionType}:submit-receipt-invalid`,
     );
 
+    retain("ACKNOWLEDGED_SUBMITTED", submissionId);
+    steps.note({ status: submitReceipt.status, submissionId });
+
+    steps.enter("review-page-ready", scope);
     await ports.openAdminSupplyReview(submissionId);
+    steps.enter("review-start", scope);
     const startReceipt = await ports.startAdminSupplyReview(
       submissionId,
       submittedRevisionNo,
@@ -1470,6 +2782,10 @@ export async function runR14StageBRenewalLifecycle(
       `r14-stage-b:${submissionType}:start-review-receipt-invalid`,
     );
 
+    retain("ACKNOWLEDGED_IN_REVIEW", submissionId);
+    steps.note({ status: startReceipt.status, submissionId });
+
+    steps.enter("review-approve", scope);
     const approveReceipt = await ports.approveAdminSupplyReview(
       submissionId,
       inReviewRevisionNo,
@@ -1492,6 +2808,10 @@ export async function runR14StageBRenewalLifecycle(
       `r14-stage-b:${submissionType}:approve-receipt-invalid`,
     );
 
+    retain("ACKNOWLEDGED_APPROVED", submissionId);
+    steps.note({ status: approveReceipt.status, submissionId });
+
+    steps.enter("approval-readback", scope);
     const [finalDetail, audits] = await Promise.all([
       ports.readFleetSubmission(submissionId),
       ports.readAudit(submissionId),
@@ -1526,6 +2846,8 @@ export async function runR14StageBRenewalLifecycle(
         audits.some((a) => a.resourceId === submissionId),
       `r14-stage-b:${submissionType}:canonical-approval-readback-invalid`,
     );
+    retain("APPROVED_VERIFIED", submissionId);
+    steps.note({ submissionId });
 
     return {
       submissionType,
@@ -1561,6 +2883,7 @@ export async function runR14StageBRenewalLifecycle(
   );
 
   // 6. Verify post-renewal canonical history, supersession, and cleared holds.
+  steps.enter("post-renewal-readback");
   const [
     driverAfter,
     vehicleAfter,
@@ -1728,6 +3051,18 @@ export async function runR14StageBRenewalLifecycle(
     "r14-stage-b:vehicle-post-renewal-registry-state-invalid",
   );
 
+  ports.onReadinessObserved?.({
+    phase: "stage-b-post-renewal",
+    subjectType: "driver",
+    subjectId: target.driverId,
+    code: formatR14AllowlistedReadinessCode(driverReadinessAfter),
+  });
+  ports.onReadinessObserved?.({
+    phase: "stage-b-post-renewal",
+    subjectType: "vehicle",
+    subjectId: target.vehicleId,
+    code: formatR14AllowlistedReadinessCode(vehicleReadinessAfter),
+  });
   const driverReadinessReasonsAfter = Array.isArray(
     driverReadinessAfter.reasonCodes,
   )
@@ -1748,23 +3083,249 @@ export async function runR14StageBRenewalLifecycle(
     "r14-stage-b:post-renewal-readiness-holds-remained",
   );
 
-  // 7. Verify dispatch job state before reuse (fail closed if terminal) and verify post-renewal candidate eligibility.
-  const dispatchState = await ports.readDispatchJobState(
+  // 7. Verify dispatch job state before rebinding Driver (fail closed on terminal/conflict/scope/unknown).
+  steps.enter("dispatch-state-readback");
+  const preRebindState = await ports.readDispatchJobState(
     ports.orderId,
     ports.dispatchJobId,
   );
-  requireFact(
-    REUSABLE_DISPATCH_JOB_STATUSES.has(dispatchState.jobStatus) &&
-      REUSABLE_ORDER_STATUSES.has(dispatchState.orderStatus),
-    "r14-stage-b:dispatch-job-or-order-terminal-before-assign",
+  const preRebindObserved = observeAndClassifyDispatchState(
+    "stage-b-post-renewal-before-rebind",
+    ports.dispatchJobId,
+    preRebindState,
   );
+  if (preRebindObserved.classification.decision === "reject") {
+    throw new JourneyFailure(
+      preRebindObserved.classification.stage,
+      undefined,
+      preRebindObserved.code,
+    );
+  }
 
   // Restore Driver authority and location only after all canonical renewals
   // and readiness checks. Candidates and assignment need the fresh heartbeat.
+  steps.enter("driver-session-restore");
   await ports.rebindDriverSession(target.driverId);
+  steps.enter("driver-heartbeat");
   await ports.sendInitialDriverHeartbeat();
 
-  const postCandidates = await ports.readPostRenewalCandidates();
+  // Re-read dispatch state after rebind + heartbeat; reuse valid jobs directly,
+  // release + reopen a recoverable reservation no_eligible_supply hold, or
+  // recover provably recoverable realtime no_supply/timed_out states via one
+  // formal same-order redispatch.
+  steps.enter("dispatch-state-recheck");
+  const postHeartbeatState = await ports.readDispatchJobState(
+    ports.orderId,
+    ports.dispatchJobId,
+  );
+  const postHeartbeatObserved = observeAndClassifyDispatchState(
+    "stage-b-post-heartbeat-recheck",
+    ports.dispatchJobId,
+    postHeartbeatState,
+  );
+  if (postHeartbeatObserved.classification.decision === "reject") {
+    throw new JourneyFailure(
+      postHeartbeatObserved.classification.stage,
+      undefined,
+      postHeartbeatObserved.code,
+    );
+  }
+
+  let activeDispatchJobId = ports.dispatchJobId;
+  let effectiveDispatchState = postHeartbeatState;
+  let dispatchRecoveryAction:
+    | "reused"
+    | "exception_hold_released"
+    | "redispatched" = "reused";
+  let redispatchReasonCode: R14DispatchRecoveryReasonCode | null = null;
+  const preRecoveryOrderStatus = postHeartbeatState.orderStatus;
+  const preRecoveryJobStatus = postHeartbeatState.jobStatus;
+  const preRecoveryFailureReason = formatR14AllowlistedDispatchFailureReason(
+    resolveR14DispatchFailureReason(postHeartbeatState),
+  );
+
+  if (
+    postHeartbeatObserved.classification.decision === "release_and_dispatch"
+  ) {
+    steps.enter("dispatch-hold-release");
+    requireFact(
+      ports.releaseOrderExceptionHold,
+      "r14-stage-b:release-exception-hold-port-required",
+    );
+    const traceId =
+      ports.exceptionHoldReleaseTraceId?.trim() ||
+      `${ports.target.nonce}-r14-stage-b-release-hold`;
+    requireFact(
+      REDISPATCH_IDEMPOTENCY_KEY_RE.test(traceId),
+      "r14-stage-b:release-exception-hold-trace-id-invalid",
+    );
+    const released = await ports.releaseOrderExceptionHold({
+      orderId: ports.orderId,
+      resolution: "release_to_dispatch",
+      reason: "Own synthetic pair renewed; return the same order to dispatch",
+      traceId,
+    });
+    const releasedObject = object(
+      released,
+      "r14-stage-b:exception-hold-release-invalid",
+    );
+    requireFact(
+      releasedObject.orderId === ports.orderId &&
+        releasedObject.status === "ready_for_dispatch" &&
+        (releasedObject.reservationHoldStatus === undefined ||
+          releasedObject.reservationHoldStatus !== "exception_hold"),
+      "r14-stage-b:exception-hold-release-invalid",
+    );
+
+    steps.enter("dispatch-reopen");
+    requireFact(
+      ports.reopenOrderDispatch,
+      "r14-stage-b:reopen-dispatch-port-required",
+    );
+    const reopenKey =
+      ports.reopenDispatchIdempotencyKey?.trim() ||
+      `${ports.target.nonce}-r14-stage-b-dispatch-after-renewal`;
+    requireFact(
+      REDISPATCH_IDEMPOTENCY_KEY_RE.test(reopenKey),
+      "r14-stage-b:reopen-dispatch-idempotency-key-invalid",
+    );
+    const reopened = await ports.reopenOrderDispatch({
+      orderId: ports.orderId,
+      mode: "auto",
+      idempotencyKey: reopenKey,
+    });
+    const reopenedObject = object(
+      reopened,
+      "r14-stage-b:reopen-dispatch-response-invalid",
+    );
+    const newDispatchJobId = text(
+      reopenedObject.dispatchJobId,
+      "r14-stage-b:reopen-dispatch-new-job-id-invalid",
+    );
+    requireFact(
+      SAFE_ID_RE.test(newDispatchJobId) &&
+        newDispatchJobId !== ports.dispatchJobId,
+      "r14-stage-b:reopen-dispatch-new-job-id-invalid",
+    );
+    if (reopenedObject.orderId !== undefined) {
+      requireFact(
+        reopenedObject.orderId === ports.orderId,
+        "r14-stage-b:reopen-dispatch-order-mismatch",
+      );
+    }
+    requireFact(
+      typeof reopenedObject.status === "string" &&
+        R14_ALLOWLISTED_DISPATCH_JOB_STATUSES.has(reopenedObject.status),
+      "r14-stage-b:reopen-dispatch-response-status-invalid",
+    );
+
+    steps.enter("dispatch-reopen-check");
+    const afterReopenState = await ports.readDispatchJobState(
+      ports.orderId,
+      newDispatchJobId,
+    );
+    const afterReopenClass = classifyR14DispatchState(afterReopenState, {
+      orderId: ports.orderId,
+      dispatchJobId: newDispatchJobId,
+    });
+    const afterReopenObserved = observeAndClassifyDispatchState(
+      "stage-b-post-reopen-readback",
+      newDispatchJobId,
+      afterReopenState,
+      afterReopenClass.decision === "reuse"
+        ? "released-and-dispatched"
+        : "rejected",
+    );
+    if (afterReopenObserved.classification.decision !== "reuse") {
+      throw new JourneyFailure(
+        afterReopenObserved.classification.decision === "reject"
+          ? afterReopenObserved.classification.stage
+          : "r14-stage-b:reopened-dispatch-not-reusable",
+        undefined,
+        afterReopenObserved.code,
+      );
+    }
+    activeDispatchJobId = newDispatchJobId;
+    effectiveDispatchState = afterReopenState;
+    dispatchRecoveryAction = "exception_hold_released";
+    redispatchReasonCode = null;
+  } else if (postHeartbeatObserved.classification.decision === "redispatch") {
+    const recoveryReason = postHeartbeatObserved.classification.reasonCode;
+    steps.enter("dispatch-redispatch");
+    requireFact(ports.redispatchOrder, "r14-stage-b:redispatch-port-required");
+    const idempotencyKey =
+      ports.redispatchIdempotencyKey?.trim() ||
+      `${ports.target.nonce}-r14-stage-b-redispatch`;
+    requireFact(
+      REDISPATCH_IDEMPOTENCY_KEY_RE.test(idempotencyKey),
+      "r14-stage-b:redispatch-idempotency-key-invalid",
+    );
+    const redispatched = await ports.redispatchOrder({
+      orderId: ports.orderId,
+      previousDispatchJobId: ports.dispatchJobId,
+      reasonCode: recoveryReason,
+      reasonNote: `R14 Stage B post-renewal recovery (${recoveryReason})`,
+      expectedAssignmentVersion: 0,
+      idempotencyKey,
+    });
+    const redispatchedObject = object(
+      redispatched,
+      "r14-stage-b:redispatch-response-invalid",
+    );
+    const newDispatchJobId = text(
+      redispatchedObject.dispatchJobId,
+      "r14-stage-b:redispatch-new-job-id-invalid",
+    );
+    requireFact(
+      SAFE_ID_RE.test(newDispatchJobId) &&
+        newDispatchJobId !== ports.dispatchJobId,
+      "r14-stage-b:redispatch-new-job-id-invalid",
+    );
+    if (redispatchedObject.orderId !== undefined) {
+      requireFact(
+        redispatchedObject.orderId === ports.orderId,
+        "r14-stage-b:redispatch-order-mismatch",
+      );
+    }
+    requireFact(
+      typeof redispatchedObject.status === "string" &&
+        R14_ALLOWLISTED_DISPATCH_JOB_STATUSES.has(redispatchedObject.status),
+      "r14-stage-b:redispatch-response-status-invalid",
+    );
+
+    steps.enter("dispatch-redispatch-check");
+    const afterRedispatchState = await ports.readDispatchJobState(
+      ports.orderId,
+      newDispatchJobId,
+    );
+    const afterRedispatchClass = classifyR14DispatchState(
+      afterRedispatchState,
+      { orderId: ports.orderId, dispatchJobId: newDispatchJobId },
+    );
+    const afterRedispatchObserved = observeAndClassifyDispatchState(
+      "stage-b-post-redispatch-readback",
+      newDispatchJobId,
+      afterRedispatchState,
+      afterRedispatchClass.decision === "reuse" ? "redispatched" : "rejected",
+    );
+    if (afterRedispatchObserved.classification.decision !== "reuse") {
+      throw new JourneyFailure(
+        afterRedispatchObserved.classification.decision === "reject"
+          ? afterRedispatchObserved.classification.stage
+          : "r14-stage-b:redispatched-job-not-reusable",
+        undefined,
+        afterRedispatchObserved.code,
+      );
+    }
+    activeDispatchJobId = newDispatchJobId;
+    effectiveDispatchState = afterRedispatchState;
+    dispatchRecoveryAction = "redispatched";
+    redispatchReasonCode = recoveryReason;
+  }
+
+  steps.enter("post-renewal-candidates");
+  const postCandidates =
+    await ports.readPostRenewalCandidates(activeDispatchJobId);
   const renewedOwnCandidate = postCandidates.find(
     (c) => c.driverId === target.driverId && c.vehicleId === target.vehicleId,
   );
@@ -1777,7 +3338,7 @@ export async function runR14StageBRenewalLifecycle(
     vehicleId: target.vehicleId,
   });
 
-  return {
+  const projection: R14StageBProjection = {
     schema: R14_STAGE_B_SCHEMA,
     stage: "stageB",
     repository: R14_REPOSITORY,
@@ -1834,11 +3395,20 @@ export async function runR14StageBRenewalLifecycle(
       vehicleReadinessState: "ready",
       driverDispatchEligible: true,
       vehicleDispatchEligible: true,
-      dispatchJobStatusBeforeAssign: dispatchState.jobStatus,
+      activeDispatchJobId,
+      dispatchRecoveryAction,
+      orderStatusBeforeAssign: effectiveDispatchState.orderStatus,
+      dispatchJobStatusBeforeAssign: effectiveDispatchState.jobStatus,
+      preRecoveryOrderStatus,
+      preRecoveryJobStatus,
+      preRecoveryFailureReason,
+      redispatchReasonCode,
       presentInNormalDispatchCandidates: true,
       driverSessionRestored: true,
       initialHeartbeatAccepted: true,
       renewedAffiliationId: String(renewedAffiliation.affiliationId),
     },
   };
+  assertNoSecretMaterial(projection, "r14-stage-b");
+  return projection;
 }

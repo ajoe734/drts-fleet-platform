@@ -104,6 +104,7 @@ export const CONVERSATION_MEDIA_FAULT_KINDS = Object.freeze([
 const MAX_SAFE_ARRIVAL_MS = Number.MAX_SAFE_INTEGER - 1_000_000;
 const ECHO_HISTORY_RETENTION_MS = 3_000;
 const MAX_PRIOR_HISTORY_SAMPLES = 3 * 8_000;
+const MAX_STRAY_ECHO_SHARE = 0.05;
 
 const RECOVERY_ONLY_CUTOFF_REASONS = new Set([
   CUTOFF_REASONS.NO_NEW_GENERATION_FRAMES,
@@ -399,6 +400,124 @@ function analyzeCapturedEchoReference(calleeEntries, targetPlayback) {
   };
 }
 
+// The Worker's detector takes about one frame in a hundred of the caller's own
+// voice for echo: a single one, right after frames that it clears. What a line
+// returns lasts for as long as the assistant spoke. Gives the `seq` of the
+// single ones, or none where there are too many of them.
+function strayEchoVerdicts(callerEntries) {
+  const speechAt = new Map(
+    callerEntries.map(({ seq, packet }) => [seq, packet.speech]),
+  );
+  const isCleared = (seq) => {
+    const speech = speechAt.get(seq);
+    return Boolean(
+      speech?.speechCandidate && speech.echoChecked && !speech.likelyEcho,
+    );
+  };
+  const strays = [...speechAt.keys()].filter(
+    (seq) =>
+      speechAt.get(seq).likelyEcho &&
+      [1, 2, 3].every((before) => isCleared(seq - before)),
+  );
+  const speechCount = callerEntries.filter(
+    ({ packet }) => packet.speech.speechCandidate,
+  ).length;
+  return new Set(
+    strays.length <= speechCount * MAX_STRAY_ECHO_SHARE ? strays : [],
+  );
+}
+
+function returnsEcho(callerEntries) {
+  const strays = strayEchoVerdicts(callerEntries);
+  return callerEntries.some(
+    ({ seq, packet }) => packet.speech.likelyEcho && !strays.has(seq),
+  );
+}
+
+// The Worker's detector leaves single frames of genuine speech undecided, the
+// more the longer the audio played before. That is no echo, and no proof against
+// one either. Accept it only where the detector cannot decide on the captured
+// audio, and only next to a larger number of frames that it did clear.
+function leavesSpeechUnchecked(callerEntries, calleeEntries) {
+  const speech = callerEntries.filter(
+    ({ packet }) => packet.speech.speechCandidate,
+  );
+  const unchecked = speech.filter(({ packet }) => !packet.speech.echoChecked);
+  if (unchecked.length === 0) return false;
+  if (unchecked.length >= speech.length / 2) return true;
+  return unchecked.some(({ packet, arrivalMs }) => {
+    const sentBefore = calleeEntries.filter(
+      (entry) => entry.arrivalMs < arrivalMs && entry.packet.attribution,
+    );
+    const playback = latestAttributedPlayback(sentBefore);
+    if (!playback) return true;
+    const { combinedRef, hasSequenceGap } = analyzeCapturedEchoReference(
+      sentBefore,
+      playback,
+    );
+    return (
+      hasSequenceGap ||
+      combinedRef.isLikelyEcho(muLawToPcm16(packet.payload)) !== undefined
+    );
+  });
+}
+
+/**
+ * What the Worker's own voice and echo detectors make of each caller packet,
+ * given all that was sent to the caller before it. For a capture that holds
+ * audio only. It does not show what the Worker itself decided in the call.
+ *
+ * @param packets The packets of both directions in order of arrival. Those of
+ *   the assistant carry their `attribution` and have no gaps.
+ * @returns The same packets, those of the caller with `speech`.
+ */
+export function observeCallerSpeech(packets) {
+  const sent = [];
+  let waiting = [];
+  let playback = null;
+  let reference;
+  const gate = new VoiceVadEchoGate({
+    speechRmsThreshold: PRODUCTION_DEFAULT_VAD_RMS_THRESHOLD,
+    isLikelyEcho: (samples) => reference?.isLikelyEcho(samples),
+  });
+  const send = (packet) => {
+    sent.push({ packet, seq: sent.length });
+    const { playbackIdHash, playbackGeneration } = packet.attribution;
+    if (samePlayback(playback, playbackIdHash, playbackGeneration))
+      return reference.recordSent(packet.payload);
+    playback = packet.attribution;
+    reference = analyzeCapturedEchoReference(sent, playback).combinedRef;
+  };
+  return packets.map((packet) => {
+    if (packet.direction === "callee") {
+      if (packet.attribution) waiting.push(packet);
+      return packet;
+    }
+    // Only audio that was sent before this packet can have come back in it.
+    const late = waiting.findIndex(
+      ({ arrivalMs }) => arrivalMs >= packet.arrivalMs,
+    );
+    const earlier = late < 0 ? waiting : waiting.slice(0, late);
+    waiting = waiting.slice(earlier.length);
+    earlier.forEach(send);
+    const { speechCandidate, likelyEcho, echoChecked } = gate.assessPcm16(
+      muLawToPcm16(packet.payload),
+    );
+    return {
+      ...packet,
+      speech: {
+        speechCandidate,
+        likelyEcho,
+        echoChecked,
+        ...(echoChecked && {
+          referencePlaybackIdHash: playback.playbackIdHash,
+          referencePlaybackGeneration: playback.playbackGeneration,
+        }),
+      },
+    };
+  });
+}
+
 function verifyCallerEchoObservations({
   windowCallerEntries,
   allCallerEntries,
@@ -474,6 +593,10 @@ function verifyCallerEchoObservations({
       measured,
     );
   }
+
+  // A stray verdict has to be the detector's own, but names no playback.
+  const strays =
+    stage === "recovery" ? strayEchoVerdicts(windowCallerEntries) : new Set();
 
   // Rule B: per-entry direct decoded PCM replay & formal ConfirmationEchoReference check
   for (const entry of windowCallerEntries) {
@@ -798,7 +921,9 @@ function verifyCallerEchoObservations({
           c.arrivalMs >= entry.arrivalMs && isAudibleFrame(c.packet, profile),
       );
       const requireTargetAttribution =
-        speech.referencePlaybackIdHash !== undefined || trigger.kind === "echo";
+        !strays.has(entry.seq) &&
+        (speech.referencePlaybackIdHash !== undefined ||
+          trigger.kind === "echo");
       if (requireTargetAttribution) {
         const observedPriorTarget = evaluateRefList(
           priorRefInfo.targetOnlyRefs,
@@ -2383,11 +2508,7 @@ function assessBargeInMedia({
       measured,
     );
   }
-  if (
-    allRecoveryWindowCallerEntries.some(
-      (entry) => entry.packet.speech.likelyEcho,
-    )
-  ) {
+  if (returnsEcho(allRecoveryWindowCallerEntries)) {
     return makeFail(
       "recovery",
       "residual_echo_in_recovery_window",
@@ -2397,9 +2518,9 @@ function assessBargeInMedia({
     );
   }
   if (
-    allRecoveryWindowCallerEntries.some(
-      (entry) =>
-        entry.packet.speech.speechCandidate && !entry.packet.speech.echoChecked,
+    leavesSpeechUnchecked(
+      allRecoveryWindowCallerEntries,
+      upToRecoveryCalleeEntries,
     )
   ) {
     return makeFail(
@@ -3136,11 +3257,7 @@ function assessEchoMedia({
       measured,
     );
   }
-  if (
-    allRecoveryWindowCallerEntries.some(
-      (entry) => entry.packet.speech.likelyEcho,
-    )
-  ) {
+  if (returnsEcho(allRecoveryWindowCallerEntries)) {
     return makeFail(
       "recovery",
       "residual_echo_in_recovery_window",
@@ -3150,9 +3267,9 @@ function assessEchoMedia({
     );
   }
   if (
-    allRecoveryWindowCallerEntries.some(
-      (entry) =>
-        entry.packet.speech.speechCandidate && !entry.packet.speech.echoChecked,
+    leavesSpeechUnchecked(
+      allRecoveryWindowCallerEntries,
+      upToRecoveryCalleeEntries,
     )
   ) {
     return makeFail(

@@ -1,9 +1,19 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { spawn, spawnSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { Socket } from "node:net";
-import { after, mock, test } from "node:test";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { after, before, describe, mock, test } from "node:test";
 import { EXECUTION_ENVELOPE } from "../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import {
   LIVE,
@@ -28,6 +38,7 @@ const { preflightHostedPlan } = await import("./hosted-plan.mjs");
 const { preflightProvider, pricingSha256 } =
   await import("../provider/preflight.mjs");
 const { loadSmokePlan } = await import("../compose/smoke-plan.mjs");
+const { discoverOfflineFiles } = await import("./discovery.mjs");
 const { parseRequest } = await import("./run-offline.mjs");
 
 const candidateSha = "ab".repeat(20);
@@ -391,17 +402,23 @@ test("a matching synthetic run returns only the original estimate and plan metad
   }
 });
 
-const workflow = readFileSync(
-  new URL("./hosted-workflow.yml.example", import.meta.url),
-  "utf8",
+const repoRoot = new URL("../../../../", import.meta.url).pathname;
+const readRepo = (path) => readFileSync(join(repoRoot, path), "utf8");
+
+// The offline list and the manual D2 preflight are in the real workflow.
+const workflow = readRepo(".github/workflows/voice-audio-e2e.yml");
+const unconnected = readRepo(
+  "tests/e2e/voice-audio/ci/hosted-workflow.yml.example",
 );
-const jobs = Object.fromEntries(
-  workflow
-    .split("\njobs:\n")[1]
-    .split(/^ {2}(?=[a-z\d]+:\n)/mu)
-    .filter((text) => text.trim() !== "")
-    .map((text) => [text.slice(0, text.indexOf(":")), text]),
-);
+const jobsOf = (text) =>
+  Object.fromEntries(
+    text
+      .split("\njobs:\n")[1]
+      .split(/^ {2}(?=[a-z\d]+:\n)/mu)
+      .filter((job) => job.trim() !== "")
+      .map((job) => [job.slice(0, job.indexOf(":")), job]),
+  );
+const { offline: offlineJob, d2: d2Job } = jobsOf(workflow);
 
 // The dedented body of every `run: |` block, in order.
 function scripts(job) {
@@ -419,21 +436,364 @@ function shell(script, env = {}, prelude = "") {
   });
 }
 
+const missingModules = offlineJob.match(/^ +MISSING_MODULES: (.+)$/mu)[1];
+const runList = scripts(offlineJob).at(-1);
+
+test("the manual D2 preflight is separate from the PR and push offline list", () => {
+  assert.deepEqual(Object.keys(jobsOf(workflow)), ["offline", "d2"]);
+  assert.match(workflow, /^permissions:\n {2}contents: read\n\n/mu);
+  assert.equal(workflow.match(/permissions:/gu).length, 2);
+  assert.doesNotMatch(
+    workflow,
+    /id-token|: write|services:|continue-on-error|\|\| true|^concurrency:/mu,
+  );
+  // Every key is listed, so `types` or an ignore filter cannot be added unseen.
+  // With `types: [labeled]` a push to a pull request would start no run.
+  const triggers = workflow.split('\n"on":\n')[1].split(/^\S/mu)[0];
+  assert.deepEqual(
+    triggers.split("\n").filter((line) => /^ {2,4}[^\s#]/u.test(line)),
+    [
+      "  pull_request:",
+      "    branches: [dev, main]",
+      "    paths:",
+      "  push:",
+      "    branches: [dev]",
+      "    paths:",
+      "  workflow_dispatch:",
+      "    inputs:",
+    ],
+  );
+  const inputs = triggers.split("    inputs:\n")[1];
+  assert.deepEqual(inputs.match(/^ {6}\w+:/gmu), [
+    "      candidate_sha:",
+    "      profile:",
+  ]);
+  assert.match(inputs, /candidate_sha:\n {8}type: string\n {8}required: true/u);
+  assert.match(
+    inputs,
+    /profile:\n {8}type: choice\n {8}required: true\n {8}options: \[D2_sip_audio_live_provider\]/u,
+  );
+  // A condition, a tolerated failure or a second command could turn a list that
+  // did not run or did not pass into a green check.
+  assert.doesNotMatch(
+    offlineJob,
+    /secrets\.|vars\.|github\.token|permissions:|environment:|upload-artifact|needs:|^ {6,}(- )?if:/mu,
+  );
+  assert.deepEqual(offlineJob.match(/^ +if:.+$/gmu), [
+    "    if: github.event_name == 'pull_request' || github.event_name == 'push'",
+  ]);
+  assert.deepEqual(
+    [...offlineJob.matchAll(/uses: (\S+)/gu)].map(([, action]) => action),
+    ["actions/checkout@v4", "pnpm/action-setup@v4", "actions/setup-node@v4"],
+  );
+  assert.equal(
+    scripts(offlineJob).length,
+    offlineJob.match(/^ +run:/gmu).length,
+  );
+  assert.deepEqual(offlineJob.match(/[\w./-]+\.(?:mjs|js|ts|py|sh)\b/gu), [
+    "tests/e2e/voice-audio/ci/run-offline.mjs",
+  ]);
+});
+
+test("only a manual D2 job can read approvals, with one protected environment and no cancellation", () => {
+  assert.deepEqual(d2Job.match(/^ +(?:- )?if:.+$/gmu), [
+    "    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'D2_sip_audio_live_provider'",
+  ]);
+  assert.match(
+    d2Job,
+    /^ {4}environment: voice-audio-d2\n {4}concurrency:\n {6}group: voice-audio-d2\n {6}cancel-in-progress: false$/mu,
+  );
+  assert.match(
+    d2Job,
+    /^ {4}permissions:\n {6}contents: read\n {6}actions: read\n {4}\S/mu,
+  );
+  assert.deepEqual(
+    [...d2Job.matchAll(/^ {6}- (?:uses: (\S+)|name: .+)$/gmu)].map(
+      ([, action]) => action ?? "script",
+    ),
+    [
+      "script",
+      "actions/checkout@v4",
+      "actions/checkout@v4",
+      "actions/setup-node@v4",
+      "script",
+      "script",
+      "actions/upload-artifact@v4",
+    ],
+  );
+  assert.equal(d2Job.match(/^ +run:/gmu).length, 3);
+  assert.equal(
+    scripts(d2Job)[2].trim(),
+    "node controller/tests/e2e/voice-audio/ci/d2-approval.mjs",
+  );
+  assert.deepEqual(
+    d2Job.match(/^.*\$\{\{.*$/gmu).map((line) => line.trim()),
+    [
+      "CANDIDATE_SHA: ${{ inputs.candidate_sha }}",
+      "PROFILE: ${{ inputs.profile }}",
+      "ref: ${{ github.sha }}",
+      "ref: ${{ inputs.candidate_sha }}",
+      "CHECKOUT_SHA: ${{ steps.measured.outputs.candidate }}",
+      "GH_TOKEN: ${{ github.token }}",
+      "D2_CONTROL: ${{ secrets.VOICE_AUDIO_D2_CONTROL }}",
+      "name: voice-audio-d2-preflight-${{ inputs.candidate_sha }}-${{ github.run_id }}-${{ github.run_attempt }}",
+      "path: ${{ runner.temp }}/d2-preflight.json",
+    ],
+  );
+  assert.deepEqual(
+    d2Job.match(/^ +path: \w+$/gmu).map((s) => s.trim()),
+    ["path: controller", "path: candidate"],
+  );
+  assert.equal(d2Job.match(/persist-credentials: false/gu).length, 2);
+  assert.match(
+    d2Job,
+    /d2-preflight\.json\n +if-no-files-found: error\n +retention-days: 7\n$/u,
+  );
+});
+
+test("the D2 guard rejects other events, branches, profiles, attempts and malformed candidates before checkout", () => {
+  const validate = (change) =>
+    shell(scripts(d2Job)[0], {
+      GITHUB_EVENT_NAME: "workflow_dispatch",
+      PROFILE: LIVE,
+      GITHUB_REF: "refs/heads/main",
+      GITHUB_REF_PROTECTED: "true",
+      GITHUB_RUN_ATTEMPT: "1",
+      GITHUB_RUN_ID: "123",
+      CANDIDATE_SHA: candidateSha,
+      ...change,
+    });
+  assert.equal(validate().status, 0);
+  for (const change of [
+    { GITHUB_EVENT_NAME: "pull_request" },
+    { GITHUB_EVENT_NAME: "push" },
+    { PROFILE: LIVE.toUpperCase() },
+    { PROFILE: "media_only_deterministic" },
+    { GITHUB_REF: "refs/heads/dev" },
+    { GITHUB_REF: "refs/tags/main" },
+    { GITHUB_REF_PROTECTED: "false" },
+    { GITHUB_RUN_ATTEMPT: "2" },
+    { GITHUB_RUN_ID: "0" },
+    ...[
+      "",
+      "main",
+      "0".repeat(40),
+      candidateSha.toUpperCase(),
+      candidateSha.slice(1),
+      candidateSha + "\n",
+    ].map((sha) => ({ CANDIDATE_SHA: sha })),
+  ])
+    assert.equal(validate(change).status, 1, JSON.stringify(change));
+});
+
+test("D2 measures two different clean commits and refuses a dirty controller or candidate", () => {
+  const root = mkdtempSync(join(tmpdir(), "voice-d2-source-"));
+  try {
+    const env = { ROOT: root, GITHUB_OUTPUT: join(root, "out") };
+    const setup = shell(
+      `cd "$ROOT"
+      for repo in controller candidate; do
+        git init --quiet "$repo"
+        echo "$repo" > "$repo/src"
+        git -C "$repo" add src
+        git -C "$repo" -c user.name=t -c user.email=t@example.invalid commit -qm sample --no-verify
+        git -C "$repo" rev-parse HEAD
+      done`,
+      env,
+    );
+    assert.equal(setup.status, 0, setup.stderr);
+    const [main, selected] = setup.stdout.trim().split("\n");
+    const measure = (changes = {}, before = "") => {
+      writeFileSync(env.GITHUB_OUTPUT, "");
+      return shell(
+        scripts(d2Job)[1],
+        {
+          ...env,
+          GITHUB_SHA: main,
+          CANDIDATE_SHA: selected,
+          ...changes,
+        },
+        `cd "$ROOT"\n${before}\n`,
+      );
+    };
+    assert.equal(measure().status, 0);
+    assert.equal(
+      readFileSync(env.GITHUB_OUTPUT, "utf8"),
+      `controller=${main}\ncandidate=${selected}\n`,
+    );
+    assert.equal(measure({ GITHUB_SHA: selected }).status, 1);
+    assert.equal(measure({ CANDIDATE_SHA: main }).status, 1);
+    for (const repo of ["candidate", "controller"]) {
+      const file = join(root, repo, "extra");
+      writeFileSync(file, "untracked");
+      assert.equal(measure().status, 1);
+      rmSync(file);
+      writeFileSync(join(root, repo, "src"), "modified");
+      assert.equal(measure().status, 1);
+      assert.equal(
+        measure({}, `git -C ${repo} update-index --assume-unchanged src`)
+          .status,
+        1,
+      );
+      assert.equal(
+        measure(
+          {},
+          `git -C ${repo} update-index --no-assume-unchanged src\ngit -C ${repo} restore src`,
+        ).status,
+        0,
+      );
+    }
+    assert.notEqual(measure({}, "git() { return 128; }").status, 0);
+    assert.equal(readFileSync(env.GITHUB_OUTPUT, "utf8"), "");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a pull request is checked at its head and dev at the merged commit", () => {
+  const scratch = mkdtempSync(join(tmpdir(), "voice-hosted-plan-"));
+  try {
+    const select = (event, ref, prHead) => {
+      const output = join(scratch, "output");
+      writeFileSync(output, "");
+      const ran = shell(scripts(offlineJob)[0], {
+        GITHUB_EVENT_NAME: event,
+        GITHUB_REF: ref,
+        GITHUB_SHA: otherSha,
+        PR_HEAD: prHead,
+        GITHUB_OUTPUT: output,
+      });
+      return [ran.status, readFileSync(output, "utf8")];
+    };
+    // GITHUB_SHA is the merge ref on a pull request.
+    const merge = "refs/pull/1/merge";
+    assert.deepEqual(select("pull_request", merge, candidateSha), [
+      0,
+      `sha=${candidateSha}\n`,
+    ]);
+    assert.deepEqual(select("push", "refs/heads/dev", ""), [
+      0,
+      `sha=${otherSha}\n`,
+    ]);
+    for (const refused of [
+      ["push", "refs/heads/main", ""],
+      ["workflow_dispatch", "refs/heads/main", candidateSha],
+      ["pull_request_target", "refs/heads/dev", candidateSha],
+      ["schedule", "refs/heads/dev", candidateSha],
+      ["pull_request", merge, ""],
+      ["pull_request", merge, "dev"],
+      ["pull_request", merge, candidateSha.toUpperCase()],
+      ["pull_request", merge, "0".repeat(40)],
+    ])
+      assert.deepEqual(select(...refused), [1, ""], refused.join(" "));
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+  // Only the concurrency group uses the PR number. Checkout and the entry
+  // both use the one commit selected by the step exercised above.
+  assert.deepEqual(
+    offlineJob.match(/^.*\$\{\{.*$/gmu).map((line) => line.trim()),
+    [
+      "group: voice-audio-e2e-${{ github.event.pull_request.number || github.sha }}",
+      "PR_HEAD: ${{ github.event.pull_request.head.sha }}",
+      "ref: ${{ steps.source.outputs.sha }}",
+      "CANDIDATE_SHA: ${{ steps.source.outputs.sha }}",
+    ],
+  );
+  assert.match(offlineJob, /persist-credentials: false/u);
+});
+
+test("a new commit stops the older run of its pull request and no run of dev or D2", () => {
+  const [, group, cancel] = offlineJob.match(
+    /^ {4}concurrency:\n(?: {6}#.*\n)* {6}group: (.+)\n {6}cancel-in-progress: (.+)$/mu,
+  );
+  assert.equal(
+    group,
+    "voice-audio-e2e-${{ github.event.pull_request.number || github.sha }}",
+  );
+  assert.equal(cancel, "true");
+});
+
+test("the path filters cover every source file the offline list can load", () => {
+  const filters = [...workflow.matchAll(/^ {4}paths:\n((?: {6}- ".+"\n)+)/gmu)];
+  assert.equal(filters.length, 2);
+  const [onPull, onPush] = filters.map(([, rows]) =>
+    [...rows.matchAll(/"(.+)"/gu)].map(([, path]) => path),
+  );
+  assert.deepEqual(onPush, onPull);
+  assert.ok(onPull.includes(".github/workflows/voice-audio-e2e.yml"));
+  assert.ok(onPull.includes("tests/e2e/voice-audio/**"));
+  // Only these two forms, so the matching below is what GitHub does.
+  const folders = onPull.filter((path) => path.endsWith("/**"));
+  const files = onPull.filter((path) => !path.endsWith("/**"));
+  assert.doesNotMatch(files.join(), /[*?!+[\]]/u);
+  for (const path of [...folders.map((path) => path.slice(0, -3)), ...files])
+    assert.ok(existsSync(join(repoRoot, path)), `${path} does not exist`);
+  const covered = (file) =>
+    files.includes(file) ||
+    folders.some((path) => file.startsWith(path.slice(0, -2)));
+
+  // Follow every relative path and workspace package named in the source, from
+  // the files the entry selects on. This is wider than what one run loads.
+  const isFile = (path) => statSync(path, { throwIfNoEntry: false })?.isFile();
+  const suites = ["tests/e2e/voice-audio", "tests/fixtures/voice-audio-e2e"];
+  const reached = new Set(
+    discoverOfflineFiles(
+      suites.flatMap((folder) =>
+        readdirSync(join(repoRoot, folder), { recursive: true }).map(
+          (name) => `${folder}/${name}`,
+        ),
+      ),
+    ).map((file) => join(repoRoot, file)),
+  );
+  for (const file of reached) {
+    if (!/\.(?:mjs|ts)$/u.test(file)) continue;
+    const code = readFileSync(file, "utf8");
+    for (const [, name] of code.matchAll(/["'`](\.{1,2}\/[^"'`\s$]+)["'`]/gu)) {
+      const path = join(dirname(file), name);
+      const found = [
+        path,
+        `${path}.ts`,
+        path.replace(/\.js$/u, ".ts"),
+        join(path, "index.ts"),
+      ].find(isFile);
+      // A build output is covered by its source.
+      if (/\.(?:mjs|ts|json)$/u.test(found) && !found.includes("/dist/"))
+        reached.add(found);
+    }
+    for (const [, name] of code.matchAll(/["']@drts\/([a-z-]+)[/"']/gu))
+      reached.add(join(repoRoot, "packages", name, "package.json"));
+  }
+  const paths = [...reached].map((path) => path.slice(repoRoot.length));
+  // The walk really left the suite folders.
+  for (const path of [
+    "apps/api/src/modules/voice-booking/voice-booking.repository.ts",
+    "apps/voice-media-worker/src/dialogue/dialogue-provider-composition.ts",
+    "packages/contracts/package.json",
+    "infra/gcp/voice-pbx/lib/constants.ts",
+  ])
+    assert.ok(paths.includes(path), path);
+  assert.deepEqual(
+    paths.filter((path) => !covered(path)),
+    [],
+  );
+});
+
 test("the offline job runs the single entry for the selected candidate and keeps its exit code", () => {
-  const { offline } = jobs;
-  const script = scripts(offline).at(-1);
-  const [, missingModules] = offline.match(/^ +MISSING_MODULES: (.+)$/mu);
   const env = {
     CANDIDATE_SHA: candidateSha,
     MISSING_MODULES: missingModules,
     RUNNER_TEMP: "/runner",
   };
-  const ran = shell(script, env, 'node() { printf "%s\\0" "$@"; return 7; }\n');
+  const ran = shell(
+    runList,
+    env,
+    'node() { printf "%s\\0" "$@"; return 7; }\n',
+  );
   assert.equal(ran.status, 7, ran.stderr);
   const [entry, ...argv] = ran.stdout.split("\0").slice(0, -1);
   assert.equal(entry, "tests/e2e/voice-audio/ci/run-offline.mjs");
-  const root = new URL("../../../../", import.meta.url);
-  assert.ok(existsSync(new URL(entry, root)));
+  assert.ok(existsSync(join(repoRoot, entry)));
 
   // The entry's own parser accepts the command the job would run.
   const request = parseRequest(argv, "/repo");
@@ -448,44 +808,113 @@ test("the offline job runs the single entry for the selected candidate and keeps
     schemaSha: "/repo/infra/migrations",
   });
   for (const directory of Object.values(request.sources))
-    assert.ok(existsSync(new URL(directory.slice("/repo/".length), root)));
+    assert.ok(existsSync(join(repoRoot, directory.slice("/repo/".length))));
   assert.equal(request.out, "/runner/voice-audio-offline");
   // Both phases have to end before the job limit does.
-  const [, minutes] = offline.match(/^ {4}timeout-minutes: (\d+)$/mu);
+  const [, minutes] = offlineJob.match(/^ {4}timeout-minutes: (\d+)$/mu);
   assert.ok(
     request.collectTimeoutMs + request.runTimeoutMs < Number(minutes) * 60_000,
   );
-  // An unset list must stop the job, not read as "nothing is missing".
-  const unset = shell(
-    script,
-    { ...env, MISSING_MODULES: "" },
-    'node() { printf "%s\\0" "$@"; }\n',
-  );
-  assert.throws(
-    () => parseRequest(unset.stdout.split("\0").slice(1, -1), "/repo"),
-    { path: "--missing-modules", code: "missing_input" },
-  );
+});
 
-  assert.match(offline, /^ {4}permissions:\n {6}contents: read\n {4}env:/mu);
-  assert.match(offline, /ref: \$\{\{ needs\.select\.outputs\.sha \}\}/u);
-  assert.match(offline, /persist-credentials: false/u);
-  assert.doesNotMatch(
-    offline,
-    /continue-on-error|\|\| |secrets\.|services:|upload-artifact/u,
-  );
+// The job's own command and the real entry, on a small repository in place of
+// the real list. Every outcome other than a full pass has to fail the job.
+describe("the offline job on a small list", { concurrency: true }, () => {
+  // In a hook, because collection runs suite bodies but no clean-up.
+  let scratch;
+  before(() => {
+    scratch = mkdtempSync(join(tmpdir(), "voice-hosted-plan-"));
+  });
+  after(() => rmSync(scratch, { recursive: true, force: true }));
+  const kept = 'import { test } from "node:test";\ntest("kept", () => {});\n';
+
+  async function run(name, source, modules = missingModules) {
+    const repo = join(scratch, name);
+    const files = {
+      "apps/voice-media-worker/worker.ts": "",
+      "apps/api/api.ts": "",
+      "infra/migrations/0001.sql": "",
+      "tests/e2e/voice-audio/a.test.mjs": source,
+      "tests/e2e/voice-audio/b.test.ts":
+        'import { it } from "vitest";\nit("kept", () => {});\n',
+      "tests/e2e/voice-audio/test_c.py":
+        "import unittest\nclass C(unittest.TestCase):\n    def test_kept(self):\n        pass\n",
+    };
+    for (const [file, content] of Object.entries(files)) {
+      mkdirSync(dirname(join(repo, file)), { recursive: true });
+      writeFileSync(join(repo, file), content);
+    }
+    const commit = `cd "$REPO"
+git init --quiet
+git add --all
+git -c user.name=t -c user.email=t@example.invalid commit --quiet --no-verify --message sample
+CANDIDATE_SHA="$(git rev-parse HEAD)"
+node() { command node "$ROOT/$1" "\${@:2}"; }
+`;
+    const child = spawn("bash", ["-e", "-c", commit + runList], {
+      env: {
+        PATH: process.env.PATH,
+        TMPDIR: tmpdir(),
+        ROOT: repoRoot,
+        REPO: repo,
+        RUNNER_TEMP: join(scratch, `${name}-temp`),
+        MISSING_MODULES: modules,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let output = "";
+    for (const stream of [child.stdout, child.stderr])
+      stream.setEncoding("utf8").on("data", (chunk) => (output += chunk));
+    const status = await new Promise((settle) => child.once("close", settle));
+    return { status, output };
+  }
+
+  for (const [name, source, status, counts] of [
+    ["passed", kept, 0, "expected=3 executed=3 passed=3"],
+    [
+      "skipped",
+      `${kept}test.skip("other", () => {});\n`,
+      1,
+      "expected=4 executed=3 passed=3 failed=0 skipped=1",
+    ],
+    [
+      "failed",
+      `${kept}test("other", () => { throw new Error("no"); });\n`,
+      1,
+      "expected=4 executed=4 passed=3 failed=1",
+    ],
+    [
+      // Declared when the plan is made and gone when the list runs.
+      "not run",
+      `${kept}if (!process.env.NODE_TEST_CONTEXT) test("other", () => {});\n`,
+      1,
+      "expected=4 executed=3 passed=3 failed=0 skipped=0 todo=0 cancelled=0 notFound=1",
+    ],
+  ])
+    test(`one case ${name}: exit ${status}`, async () => {
+      const ran = await run(name.replace(" ", "-"), source);
+      assert.equal(ran.status, status, ran.output);
+      assert.ok(ran.output.includes(` ${counts}`), ran.output);
+    });
+
+  test("an empty missing-module value: exit 1 before anything runs", async () => {
+    const ran = await run("empty", kept, "");
+    assert.equal(ran.status, 1, ran.output);
+    assert.match(ran.output, /--missing-modules: missing_input/u);
+    assert.doesNotMatch(ran.output, /plan /u);
+  });
 });
 
 test("every adapter that is not connected still fails closed", () => {
-  assert.deepEqual(Object.keys(jobs), [
-    "select",
-    "offline",
-    "postgis",
-    "media",
-    "d2",
-  ]);
-  assert.match(workflow, /^permissions: \{\}$/mu);
-  for (const name of ["postgis", "media", "d2"]) {
-    const job = jobs[name];
+  const jobs = jobsOf(unconnected);
+  assert.deepEqual(Object.keys(jobs), ["postgis", "media"]);
+  assert.match(unconnected, /^permissions: \{\}$/mu);
+  // The connected job and its list of missing modules exist once.
+  assert.doesNotMatch(
+    unconnected,
+    /MISSING_MODULES|run-offline|needs:|voice-audio-d2|D2_sip_audio_live_provider/u,
+  );
+  for (const [name, job] of Object.entries(jobs)) {
     const steps = scripts(job);
     assert.equal(steps.length, job.match(/^ {6}- /gmu).length, name);
     assert.doesNotMatch(job, /uses:|permissions:|continue-on-error|secrets\./u);
@@ -500,9 +929,7 @@ test("every adapter that is not connected still fails closed", () => {
 });
 
 // Missing-module consistency (VOICE-E2E-CI-001-DEV-23).
-const repoRoot = new URL("../../../../", import.meta.url).pathname;
 const voiceDir = join(repoRoot, "tests/e2e/voice-audio");
-const readRepo = (path) => readFileSync(join(repoRoot, path), "utf8");
 
 function listSourceFiles(dir) {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
@@ -540,6 +967,13 @@ function wiresFault(text) {
   return mapped.length > 1;
 }
 
+const { REQUIRED_STAGE_IDS } = await import("../compose/run-harness.mjs");
+const { wiring } = await import("../run.mjs");
+// run.mjs can carry out a call only with every stage and the call driver.
+const drivesCalls = ({ stageFactories, driveCall }) =>
+  REQUIRED_STAGE_IDS.every((id) => typeof stageFactories[id] === "function") &&
+  typeof driveCall === "function";
+
 function delivered(exists, sources) {
   return {
     ASTERISK: () =>
@@ -547,7 +981,7 @@ function delivered(exists, sources) {
       exists("tests/e2e/voice-audio/asterisk/isolated/run-isolated.sh"),
     COMPOSE: () =>
       exists(".github/workflows/voice-audio-e2e.yml") &&
-      !/stageFactories:\s*\{\s*\}/u.test(sources.run),
+      drivesCalls(sources.wiring),
     FAULT: () => sources.faultCallers.some(wiresFault),
     RTP: () => exists("tests/e2e/voice-audio/rtp/run-isolated.sh"),
     SCENARIO: () => exists("tests/e2e/voice-audio/scenario/call-source.mjs"),
@@ -556,9 +990,9 @@ function delivered(exists, sources) {
 
 function checkMissingModules({ workflow, readme, exists, sources }) {
   const errors = [];
-  const proposal = workflow.match(/^ +MISSING_MODULES: (.+)$/mu)?.[1];
-  if (!proposal) return ["workflow: MISSING_MODULES not found"];
-  const listed = proposal === "none" ? [] : proposal.split(",");
+  const value = workflow.match(/^ +MISSING_MODULES: (.+)$/mu)?.[1];
+  if (!value) return ["workflow: MISSING_MODULES not found"];
+  const listed = value === "none" ? [] : value.split(",");
   const section = readme.split("### 缺件模組")[1]?.split("\n### ")[0] ?? "";
   const rows = [...section.matchAll(/^\| ([A-Z]+) +\| (是|否) +\|(.*)\|$/gmu)];
   const table = Object.fromEntries(
@@ -568,9 +1002,9 @@ function checkMissingModules({ workflow, readme, exists, sources }) {
   const sample = readme.match(/^ *--missing-modules (\S+) \\$/mu)?.[1];
   if ([...listed].sort().join() !== [...tableMissing].sort().join())
     errors.push(`workflow ${listed} differs from README table ${tableMissing}`);
-  if (sample !== proposal)
+  if (sample !== value)
     errors.push(
-      `README sample ${sample ?? "(missing)"} differs from workflow ${proposal}`,
+      `README sample ${sample ?? "(missing)"} differs from workflow ${value}`,
     );
 
   const probes = delivered(exists, sources);
@@ -596,23 +1030,28 @@ function checkMissingModules({ workflow, readme, exists, sources }) {
 }
 
 const actualInputs = () => ({
-  workflow: readRepo("tests/e2e/voice-audio/ci/hosted-workflow.yml.example"),
+  workflow,
   readme: readRepo("tests/e2e/voice-audio/ci/README.md"),
   exists: (path) => existsSync(join(repoRoot, path)),
   sources: {
-    run: readRepo("tests/e2e/voice-audio/run.mjs"),
+    wiring,
     faultCallers: listSourceFiles(voiceDir)
       .filter((path) => !path.endsWith("faults/fault-boundaries.mjs"))
       .map((path) => readFileSync(path, "utf8")),
   },
 });
 
-test("the workflow proposal, the README table and the tree agree on missing modules", () => {
+test("the workflow, the README table and the tree agree on missing modules", () => {
   assert.deepEqual(checkMissingModules(actualInputs()), []);
 });
 
 // Fixed documents and tree for the cases below, so a correct delivery of a real
 // module does not change what they test.
+const wired = (stageIds, driveCall) => ({
+  stageFactories: Object.fromEntries(stageIds.map((id) => [id, () => ({})])),
+  driveCall,
+});
+const FULLY_WIRED = wired(REQUIRED_STAGE_IDS, async () => ({}));
 const ADAPTER = 'import { executeFault } from "./fault-execution.mjs";';
 function moduleInputs(missing = ["COMPOSE", "FAULT"]) {
   const value = missing.join(",") || "none";
@@ -631,7 +1070,7 @@ function moduleInputs(missing = ["COMPOSE", "FAULT"]) {
     exists: (path) =>
       !(missing.includes("COMPOSE") && path.endsWith("voice-audio-e2e.yml")),
     sources: {
-      run: `stageFactories: {${missing.includes("COMPOSE") ? "" : " a: 1 "}},`,
+      wiring: missing.includes("COMPOSE") ? wired([]) : FULLY_WIRED,
       faultCallers: missing.includes("FAULT") ? [] : [ADAPTER],
     },
   };
@@ -642,7 +1081,7 @@ test("documents updated after a correct delivery pass", () => {
     assert.deepEqual(checkMissingModules(moduleInputs(missing)), []);
 });
 
-test("a proposal that differs from the README table fails", () => {
+test("a workflow that differs from the README table fails", () => {
   const input = moduleInputs();
   input.workflow = input.workflow.replace(
     /MISSING_MODULES: .+/u,
@@ -657,12 +1096,51 @@ test("a module whose files exist but is still listed missing fails", () => {
   const input = moduleInputs();
   const exists = input.exists;
   input.exists = (path) => path.endsWith("voice-audio-e2e.yml") || exists(path);
-  input.sources = { ...input.sources, run: "stageFactories: { a: 1 }" };
+  input.sources = { ...input.sources, wiring: FULLY_WIRED };
   assert.ok(
     checkMissingModules(input).some((e) =>
       /COMPOSE: required files exist/u.test(e),
     ),
   );
+});
+
+// VOICE-E2E-COMPOSE-001-DEV-27: a part of the wiring is not delivery.
+const partlyWired = [
+  ["no stage and no call driver", wired([])],
+  [
+    "only the three stages before provider",
+    wired(REQUIRED_STAGE_IDS.slice(0, 3)),
+  ],
+  [
+    "the three stages and a call driver",
+    wired(REQUIRED_STAGE_IDS.slice(0, 3), FULLY_WIRED.driveCall),
+  ],
+  ["all four stages without a call driver", wired(REQUIRED_STAGE_IDS)],
+  ["a call driver without a stage", wired([], FULLY_WIRED.driveCall)],
+  ["a call driver that is not a function", wired(REQUIRED_STAGE_IDS, {})],
+];
+for (const [name, partial] of partlyWired) {
+  test(`COMPOSE is not delivered with ${name}`, () => {
+    const listed = moduleInputs(["COMPOSE"]);
+    listed.exists = () => true;
+    listed.sources = { ...listed.sources, wiring: partial };
+    assert.deepEqual(checkMissingModules(listed), []);
+
+    const cleared = moduleInputs([]);
+    cleared.sources = { ...cleared.sources, wiring: partial };
+    assert.deepEqual(checkMissingModules(cleared), [
+      "COMPOSE: required files absent but not listed missing",
+    ]);
+  });
+}
+
+test("run.mjs has the three isolated stages, so COMPOSE is still missing", () => {
+  assert.deepEqual(
+    Object.keys(wiring.stageFactories),
+    REQUIRED_STAGE_IDS.slice(0, 3),
+  );
+  assert.equal(wiring.driveCall, undefined);
+  assert.equal(drivesCalls(wiring), false);
 });
 
 test("a module whose files are absent but is not listed fails", () => {
@@ -744,7 +1222,7 @@ test("an adapter that imports createFaultBoundaries counts as delivered", () => 
   assert.ok(errors.some((e) => /FAULT: required files exist/u.test(e)));
 });
 
-test("a README table that differs from the proposal fails", () => {
+test("a README table that differs from the workflow fails", () => {
   const input = moduleInputs();
   input.readme = input.readme.replace(/^\| FAULT \| 是 \|/mu, "| FAULT | 否 |");
   assert.ok(
@@ -752,7 +1230,7 @@ test("a README table that differs from the proposal fails", () => {
   );
 });
 
-test("a README sample that differs from the proposal, or is absent, fails", () => {
+test("a README sample that differs from the workflow, or is absent, fails", () => {
   for (const value of ["  --missing-modules ASTERISK \\", ""]) {
     const input = moduleInputs();
     input.readme = input.readme.replace(/^ *--missing-modules .*$/mu, value);

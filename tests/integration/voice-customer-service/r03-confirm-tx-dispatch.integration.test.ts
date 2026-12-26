@@ -485,6 +485,10 @@ describe.skipIf(!connectionString)(
                 resourceScopeId: scope.scopeId,
                 scopeVersion: scope.version,
               },
+              scopeOwner: {
+                brandId: scope.brandId,
+                operatingUnitId: scope.operatingUnitId,
+              },
             };
       const locationEvidenceRefs: string[] = [];
       if (effect === "create_booking") {

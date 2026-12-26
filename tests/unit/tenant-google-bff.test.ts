@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { CookieJar } from "jsdom";
 import { NextRequest } from "next/server";
 import * as tenant from "../../apps/tenant-console-web/app/api/auth/[...auth]/route";
 import * as dispatch from "../../apps/enterprise-dispatch-web/app/api/auth/[...auth]/route";
@@ -16,6 +17,30 @@ const cookie = (response: Response, name: string) =>
     .getSetCookie()
     .find((value) => value.startsWith(`${name}=`))!
     .split(";")[0]!;
+
+/** Fake secrets that must never reach the address bar, a cookie or a body. */
+const CANARY = {
+  code: "canary-authorization-code",
+  state: "canary-oauth-state",
+  stateToken: "canary-api-state-token",
+  invitation: "canary-invitation-token",
+  upstream: "canary upstream message for person@example.test",
+};
+
+function stubApi(answer: () => Response | Promise<Response>) {
+  const calls: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string | URL) => {
+      const target = url.toString();
+      if (target.includes("metadata.google.internal"))
+        return new Response("cloud-run-proof");
+      calls.push(new URL(target).pathname);
+      return answer();
+    }),
+  );
+  return calls;
+}
 
 describe.each([
   {
@@ -72,6 +97,299 @@ describe.each([
     expect(redirect.searchParams.get("error")).toBe("AUTH_STATE_MISMATCH");
     expect(upstream).not.toHaveBeenCalled();
   });
+
+  /** The browser lands on this host's own failure page with one code, nothing
+   * else: no session, no JSON body, no secret, no upstream text. */
+  async function expectFailurePage(response: Response, code: string) {
+    const body = await response.text();
+    expect(response.headers.get("content-type") ?? "").not.toContain("json");
+    expect(response.status).toBe(307);
+    expect(response.headers.get("location")).toBe(
+      `${origin}${failurePath}?error=${code}`,
+    );
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(response.headers.get("referrer-policy")).toBe("no-referrer");
+    const setCookies = response.headers.getSetCookie();
+    for (const name of [TENANT_SESSION_COOKIE_NAME, TENANT_CSRF_COOKIE_NAME])
+      expect(setCookies.some((value) => value.startsWith(`${name}=`))).toBe(
+        false,
+      );
+    const everything = JSON.stringify([...response.headers]) + body;
+    for (const secret of Object.values(CANARY)) {
+      expect(everything).not.toContain(secret);
+      expect(everything).not.toContain(encodeURIComponent(secret));
+    }
+    return setCookies;
+  }
+
+  function expectStateCookieCleared(setCookies: string[]) {
+    const cleared = setCookies.filter((value) =>
+      value.startsWith(`${TENANT_OIDC_STATE_COOKIE_NAME}=`),
+    );
+    expect(cleared).toHaveLength(1);
+    expect(cleared[0]).toMatch(
+      new RegExp(`^${TENANT_OIDC_STATE_COOKIE_NAME}=;`),
+    );
+    expect(cleared[0]).toMatch(/Max-Age=0/i);
+    // Deletion only works on the path the cookie was issued for.
+    expect(cleared[0]).toMatch(/Path=\/api\/auth(;|$)/i);
+  }
+
+  const stateCookie = (issuedAt = Date.now()) =>
+    `${TENANT_OIDC_STATE_COOKIE_NAME}=${encodeStateEnvelope({
+      stateToken: CANARY.stateToken,
+      state: CANARY.state,
+      returnUrl: "/bookings",
+      issuedAt,
+    })}`;
+  const callback = (query: Record<string, string>, stateHeader?: string) =>
+    handlers.GET(
+      new NextRequest(
+        `${origin}/api/auth/tenant/callback?${new URLSearchParams(query)}`,
+        stateHeader ? { headers: { cookie: stateHeader } } : {},
+      ),
+      context("tenant", "callback"),
+    );
+  const validQuery = { code: CANARY.code, state: CANARY.state };
+
+  it("sends an unbound Google account to the failure page instead of raw JSON", async () => {
+    const calls = stubApi(() =>
+      Response.json(
+        {
+          error: {
+            code: "AUTH_SESSION_EXCHANGE_DENIED",
+            message: CANARY.upstream,
+          },
+        },
+        { status: 403 },
+      ),
+    );
+    expectStateCookieCleared(
+      await expectFailurePage(
+        await callback(validQuery, stateCookie()),
+        "AUTH_SESSION_EXCHANGE_DENIED",
+      ),
+    );
+    expect(calls).toEqual(["/api/auth/tenant/callback-session"]);
+  });
+
+  it.each([
+    {
+      name: "a membership that exists but is not active",
+      answer: () =>
+        Response.json(
+          { error: { code: "IAM_MEMBERSHIP_NOT_ACTIVE" } },
+          { status: 403 },
+        ),
+      code: "AUTH_SESSION_EXCHANGE_DENIED",
+    },
+    {
+      name: "a refusal whose code is not ours",
+      answer: () =>
+        Response.json({ error: { code: CANARY.upstream } }, { status: 400 }),
+      code: "AUTH_SESSION_EXCHANGE_DENIED",
+    },
+    {
+      name: "a network failure",
+      answer: () => {
+        throw new Error(CANARY.upstream);
+      },
+      code: "AUTH_CALLBACK_UNAVAILABLE",
+    },
+    {
+      name: "a gateway error page",
+      answer: () => new Response(CANARY.upstream, { status: 502 }),
+      code: "AUTH_CALLBACK_UNAVAILABLE",
+    },
+    {
+      name: "an API outage that carries a code",
+      answer: () =>
+        Response.json(
+          {
+            error: { code: "AUTH_OIDC_UNAVAILABLE", message: CANARY.upstream },
+          },
+          { status: 503 },
+        ),
+      code: "AUTH_CALLBACK_UNAVAILABLE",
+    },
+    {
+      name: "a rate limit, which says nothing about the account",
+      answer: () => new Response(CANARY.upstream, { status: 429 }),
+      code: "AUTH_CALLBACK_UNAVAILABLE",
+    },
+    {
+      name: "a success answer without a session",
+      answer: () => Response.json({ data: { message: CANARY.upstream } }),
+      code: "AUTH_CALLBACK_UNAVAILABLE",
+    },
+  ])(
+    "explains $name on the failure page as $code",
+    async ({ answer, code }) => {
+      const calls = stubApi(answer);
+      expectStateCookieCleared(
+        await expectFailurePage(
+          await callback(validQuery, stateCookie()),
+          code,
+        ),
+      );
+      expect(calls).toEqual(["/api/auth/tenant/callback-session"]);
+    },
+  );
+
+  it.each([
+    {
+      name: "a cancelled consent",
+      query: {
+        error: "access_denied",
+        error_description: CANARY.upstream,
+        state: CANARY.state,
+      },
+      cookieHeader: () => stateCookie(),
+      code: "AUTH_LOGIN_CANCELLED",
+    },
+    {
+      name: "another provider error",
+      query: {
+        error: "server_error",
+        error_description: CANARY.upstream,
+        state: CANARY.state,
+      },
+      cookieHeader: () => stateCookie(),
+      code: "AUTH_LOGIN_FAILED",
+    },
+    {
+      name: "a missing state parameter",
+      query: { code: CANARY.code },
+      cookieHeader: () => stateCookie(),
+      code: "AUTH_STATE_EXPIRED",
+    },
+    {
+      name: "a missing state cookie",
+      query: validQuery,
+      cookieHeader: () => undefined,
+      code: "AUTH_STATE_EXPIRED",
+    },
+    {
+      name: "a state cookie older than ten minutes",
+      query: validQuery,
+      cookieHeader: () => stateCookie(Date.now() - 11 * 60 * 1000),
+      code: "AUTH_STATE_EXPIRED",
+    },
+    {
+      name: "a tampered state cookie",
+      query: validQuery,
+      cookieHeader: () => `${stateCookie().slice(0, -5)}XXXXX`,
+      code: "AUTH_STATE_EXPIRED",
+    },
+    {
+      name: "a mismatched state",
+      query: { code: CANARY.code, state: "someone-elses-state" },
+      cookieHeader: () => stateCookie(),
+      code: "AUTH_STATE_MISMATCH",
+    },
+  ])(
+    "explains $name as $code without calling the API",
+    async ({ query, cookieHeader, code }) => {
+      const calls = stubApi(() => {
+        throw new Error("must not be called");
+      });
+      expectStateCookieCleared(
+        await expectFailurePage(
+          await callback(query as Record<string, string>, cookieHeader()),
+          code,
+        ),
+      );
+      expect(calls).toEqual([]);
+    },
+  );
+
+  it("does not exchange the same code and state again after a failure", async () => {
+    const calls = stubApi(() => new Response(null, { status: 503 }));
+    const jar = new CookieJar();
+    const callbackUrl = `${origin}/api/auth/tenant/callback`;
+    jar.setCookieSync(`${stateCookie()}; Path=/api/auth; Secure`, callbackUrl);
+    const visit = async () => {
+      const response = await callback(
+        validQuery,
+        jar.getCookieStringSync(callbackUrl) || undefined,
+      );
+      for (const value of response.headers.getSetCookie())
+        jar.setCookieSync(value, callbackUrl);
+      return response;
+    };
+    await expectFailurePage(await visit(), "AUTH_CALLBACK_UNAVAILABLE");
+    await expectFailurePage(await visit(), "AUTH_STATE_EXPIRED");
+    expect(calls).toEqual(["/api/auth/tenant/callback-session"]);
+  });
+
+  it.each([
+    {
+      name: "an invitation the API refuses",
+      token: CANARY.invitation,
+      answer: () =>
+        Response.json(
+          { error: { code: "FIELD_REQUIRED", message: CANARY.upstream } },
+          { status: 400 },
+        ),
+      code: "AUTH_SESSION_EXCHANGE_DENIED",
+    },
+    {
+      name: "a refused login without an invitation",
+      token: null,
+      answer: () =>
+        Response.json(
+          {
+            error: {
+              code: "AUTH_SESSION_EXCHANGE_DENIED",
+              message: CANARY.upstream,
+            },
+          },
+          { status: 400 },
+        ),
+      code: "AUTH_LOGIN_FAILED",
+    },
+    {
+      name: "an API outage",
+      token: CANARY.invitation,
+      answer: () => new Response(CANARY.upstream, { status: 503 }),
+      code: "AUTH_CALLBACK_UNAVAILABLE",
+    },
+    {
+      name: "a network failure",
+      token: null,
+      answer: () => {
+        throw new Error(CANARY.upstream);
+      },
+      code: "AUTH_CALLBACK_UNAVAILABLE",
+    },
+    {
+      name: "an answer without an API-issued state",
+      token: null,
+      answer: () =>
+        Response.json({
+          data: { authorization_url: "https://accounts.google.com/" },
+        }),
+      code: "AUTH_CALLBACK_UNAVAILABLE",
+    },
+  ])(
+    "explains $name when a login cannot start as $code",
+    async ({ token, answer, code }) => {
+      stubApi(answer);
+      const query = new URLSearchParams({
+        redirect_uri: "/bookings",
+        tenant_id: "tenant-1",
+        ...(token ? { token } : {}),
+      });
+      const setCookies = await expectFailurePage(
+        await handlers.GET(
+          new NextRequest(`${origin}/api/auth/tenant/login?${query}`),
+          context("tenant", "login"),
+        ),
+        code,
+      );
+      expect(setCookies).toEqual([]);
+    },
+  );
 
   it.each([
     { active: true, identity: { realm: "platform", tenant_id: "tenant-1" } },
@@ -236,7 +554,7 @@ describe.each([
       ),
       context("tenant", "callback"),
     );
-    expect(missingState.status).toBe(400);
+    await expectFailurePage(missingState, "AUTH_STATE_EXPIRED");
     const forbidden = await handlers.POST(
       new NextRequest(`${origin}/api/auth/logout`, {
         method: "POST",

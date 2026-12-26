@@ -384,8 +384,10 @@ describe("Explicit Native demo through actual raw session and passenger SDK", ()
     expect(
       (await runtime.passenger.getRides({ status: "cancelled" })).rides,
     ).toHaveLength(1);
+    const beforeDelete = await runtime.session.snapshot();
+    expect(beforeDelete).not.toBeNull();
     await runtime.passenger.deleteAccount();
-    await runtime.session.clear();
+    await runtime.session.clear(beforeDelete!.generation);
     expect(await scenario.store.read()).toBeNull();
     expect(scenario.getSnapshot().lastAction).toContain("未刪除正式帳號");
   });

@@ -1,0 +1,212 @@
+# The offline voice audio list, run on pull requests and again on every merge to
+# dev. Two pull requests can each pass and still disagree once both are merged,
+# and a check of the pull request head alone never sees that.
+#
+# Manual D2 only verifies approval and budget. Neither job starts a provider.
+name: Voice audio E2E
+
+"on":
+  # Drafts are checked too, so the result exists before the review starts. The
+  # paths are what the list was measured to read, plus what the install reads.
+  # Both lists have to be the same. See tests/e2e/voice-audio/ci/hosted-plan.md.
+  pull_request:
+    branches: [dev, main]
+    paths:
+      - ".github/workflows/voice-audio-e2e.yml"
+      - "tests/e2e/voice-audio/**"
+      - "tests/fixtures/voice-audio-e2e/**"
+      - "tests/fixtures/voice-customer-service/**"
+      - "tools/voice-d2-live-provider/**"
+      - "apps/voice-media-worker/**"
+      - "apps/api/src/**"
+      - "apps/api/package.json"
+      - "apps/api/tsconfig.json"
+      - "packages/contracts/**"
+      - "packages/control-plane-auth/**"
+      - "packages/tsconfig/**"
+      - "infra/gcp/voice-pbx/lib/**"
+      - "operations/verification/voice-pbx-release-build/**"
+      - "docs/03-runbooks/target-voice-customer-service-task-manifest.json"
+      - "tests/unit/fleet-portal-verified-principal-canonical-caller-flow-20261015/fleet-source-resolver.ts"
+      - "vitest.config.ts"
+      - "tsconfig.json"
+      - "tsconfig.base.json"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+      - "patches/**"
+      - ".npmrc"
+      - ".gitignore"
+  push:
+    branches: [dev]
+    paths:
+      - ".github/workflows/voice-audio-e2e.yml"
+      - "tests/e2e/voice-audio/**"
+      - "tests/fixtures/voice-audio-e2e/**"
+      - "tests/fixtures/voice-customer-service/**"
+      - "tools/voice-d2-live-provider/**"
+      - "apps/voice-media-worker/**"
+      - "apps/api/src/**"
+      - "apps/api/package.json"
+      - "apps/api/tsconfig.json"
+      - "packages/contracts/**"
+      - "packages/control-plane-auth/**"
+      - "packages/tsconfig/**"
+      - "infra/gcp/voice-pbx/lib/**"
+      - "operations/verification/voice-pbx-release-build/**"
+      - "docs/03-runbooks/target-voice-customer-service-task-manifest.json"
+      - "tests/unit/fleet-portal-verified-principal-canonical-caller-flow-20261015/fleet-source-resolver.ts"
+      - "vitest.config.ts"
+      - "tsconfig.json"
+      - "tsconfig.base.json"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+      - "patches/**"
+      - ".npmrc"
+      - ".gitignore"
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        type: string
+        required: true
+        description: Full commit SHA locked by the independent controller
+      profile:
+        type: choice
+        required: true
+        options: [D2_sip_audio_live_provider]
+        description: Check approval and budget only. No calls or spending.
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    name: Voice audio offline list
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    concurrency:
+      # Only supersede the older PR head. Each merge gets its own group.
+      group: voice-audio-e2e-${{ github.event.pull_request.number || github.sha }}
+      cancel-in-progress: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      # A step and not a job of its own: GitHub reports a job skipped after a
+      # failed dependency as a passing check.
+      - name: Select the pull request head or the merged commit
+        id: source
+        shell: bash
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          case "$GITHUB_EVENT_NAME" in
+            pull_request)
+              sha="$PR_HEAD"
+              ;;
+            push)
+              [[ "$GITHUB_REF" == refs/heads/dev ]] || exit 1
+              sha="$GITHUB_SHA"
+              ;;
+            *) exit 1 ;;
+          esac
+          [[ "$sha" =~ ^[0-9a-f]{40}$ && "$sha" != 0000000000000000000000000000000000000000 ]] || exit 1
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.source.outputs.sha }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with: { version: 10.33.0, run_install: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22.23.2 }
+      - name: Install dependencies and build the packages the API imports
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter '@drts/api^...' run build
+      - name: Run the offline list through its single entry
+        env:
+          CANDIDATE_SHA: ${{ steps.source.outputs.sha }}
+          # COMPOSE removes a name once that module is delivered, and writes
+          # `none` when nothing is missing. An empty value is refused.
+          MISSING_MODULES: COMPOSE
+        run: |
+          # Selection, collection, plan pin, isolated execution, receipt and
+          # verification. Exits non-zero unless every planned case passed.
+          # Prints counts and case names. The evidence stays on the runner.
+          node tests/e2e/voice-audio/ci/run-offline.mjs \
+            --candidate "$CANDIDATE_SHA" \
+            --worker-source apps/voice-media-worker \
+            --api-source apps/api \
+            --schema-source infra/migrations \
+            --missing-modules "$MISSING_MODULES" \
+            --collect-timeout-seconds 180 \
+            --run-timeout-seconds 600 \
+            --out "$RUNNER_TEMP/voice-audio-offline"
+
+  d2:
+    name: D2 approval and budget preflight
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'D2_sip_audio_live_provider'
+    environment: voice-audio-d2
+    concurrency:
+      group: voice-audio-d2
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+      PROFILE: ${{ inputs.profile }}
+    steps:
+      - name: Require protected main and a first attempt
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$PROFILE" == D2_sip_audio_live_provider ]]
+          [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_REF_PROTECTED" == true ]]
+          [[ "$GITHUB_RUN_ATTEMPT" == 1 && "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ && ! "$CANDIDATE_SHA" =~ ^0{40}$ ]]
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: controller
+          persist-credentials: false
+      # Inspect the candidate separately. Never execute it with controller access.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.candidate_sha }}
+          path: candidate
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with: { node-version: 22.23.2 }
+      - name: Measure both clean checkouts
+        id: measured
+        shell: bash
+        run: |
+          set -euo pipefail
+          require_clean_checkout() {
+            local head changes flags
+            head="$(git -C "$1" rev-parse --verify 'HEAD^{commit}')"
+            [[ "$head" == "$2" ]]
+            changes="$(git -C "$1" status --porcelain=v1 --untracked-files=all --ignored=matching)"
+            flags="$(git -C "$1" ls-files -v | sed '/^H /d')"
+            [[ -z "$changes" && -z "$flags" ]]
+            printf '%s=%s\n' "$1" "$head" >> "$GITHUB_OUTPUT"
+          }
+          require_clean_checkout controller "$GITHUB_SHA"
+          require_clean_checkout candidate "$CANDIDATE_SHA"
+      - name: Verify this run's approvals, environment and preflightApprovedD2
+        env:
+          CHECKOUT_SHA: ${{ steps.measured.outputs.candidate }}
+          GH_TOKEN: ${{ github.token }}
+          D2_CONTROL: ${{ secrets.VOICE_AUDIO_D2_CONTROL }}
+        run: |
+          node controller/tests/e2e/voice-audio/ci/d2-approval.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: voice-audio-d2-preflight-${{ inputs.candidate_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/d2-preflight.json
+          if-no-files-found: error
+          retention-days: 7

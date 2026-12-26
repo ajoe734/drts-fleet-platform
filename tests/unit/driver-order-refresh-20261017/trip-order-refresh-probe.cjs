@@ -415,6 +415,11 @@ globalThis.fetch = async (url, options) => {
     );
   if (pathname === "/api/platform-presence") return response({ presences: [] });
   if (
+    (options?.method ?? "GET") === "GET" &&
+    pathname === "/api/shift-attendance/shifts"
+  )
+    return response({ items: [] });
+  if (
     pathname.startsWith("/api/orders/") ||
     /^\/api\/driver\/tasks\/[^/]+\/order$/.test(pathname)
   ) {
