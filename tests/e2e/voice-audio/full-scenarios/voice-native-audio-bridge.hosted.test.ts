@@ -329,7 +329,9 @@ describe.skipIf(!connectionString)(
       await vehicleMatrix.replaceAll(capabilities);
 
       bookingAreas = {
-        evaluate: ({ serviceProductType }) => ({
+        evaluate: ({
+          serviceProductType,
+        }: Parameters<ServiceAreaService["evaluate"]>[0]) => ({
           decision: "serviceable",
           serviceProductType,
           evaluatedAt: new Date().toISOString(),
@@ -704,7 +706,10 @@ describe.skipIf(!connectionString)(
             ) => Promise<{
               order: OwnedOrderRecord;
               dispatchJob: { dispatchJobId: string };
-              assignment: { assignmentId: string };
+              assignment: {
+                assignmentId: string;
+                acceptanceDeadline?: string | null;
+              };
               task: { taskId: string };
               dispatchAttempt: unknown;
               traceLogs: unknown[];
@@ -737,6 +742,7 @@ describe.skipIf(!connectionString)(
           assignmentId: bundle.assignment.assignmentId,
           driverId,
           vehicleId,
+          expiresAt: bundle.assignment.acceptanceDeadline ?? null,
         });
         await tx.query(
           `INSERT INTO ops.passenger_dispatch_disclosure_snapshots

@@ -279,7 +279,9 @@ describe.skipIf(!connectionString)(
       await vehicleMatrix.replaceAll(capabilities);
 
       bookingAreas = {
-        evaluate: ({ serviceProductType }) => ({
+        evaluate: ({
+          serviceProductType,
+        }: Parameters<ServiceAreaService["evaluate"]>[0]) => ({
           decision: "serviceable",
           serviceProductType,
           evaluatedAt: new Date().toISOString(),
@@ -489,6 +491,7 @@ describe.skipIf(!connectionString)(
                 assignmentId: string;
                 driverId?: string;
                 vehicleId?: string;
+                acceptanceDeadline?: string | null;
               };
               task: { taskId: string };
               dispatchAttempt: unknown;
@@ -522,6 +525,7 @@ describe.skipIf(!connectionString)(
           assignmentId: bundle.assignment.assignmentId,
           driverId,
           vehicleId,
+          expiresAt: bundle.assignment.acceptanceDeadline ?? null,
         });
         const dispatchJobId = (bundle.dispatchJob as { dispatchJobId: string })
           .dispatchJobId;
