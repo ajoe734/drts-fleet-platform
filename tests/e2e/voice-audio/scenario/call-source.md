@@ -176,7 +176,7 @@ tests/e2e/voice-audio/scenario/run-isolated.sh NEW_PRIVATE_EVIDENCE_DIRECTORY PB
 
 - 每一項理由在 `seat-audio.test.mjs` 都有只壞那一處的反例。`formal-handoff.test.mjs` 讓改壞的正式類別跑完整通話：重複回報失敗、保留舊席位腿、失敗後仍送 ACK，各以對應理由失敗。同樣三種改壞的 Worker 也在隔離 PBX 實撥過。
 - 這裡沒有接回撥詢問（`VOICE_PBX_CALLBACK_NOTICE_DIR`），無人接聽後 Worker 直接回到等待。
-- **五通都以乘客與 AI 相通收尾**。媒體啟用失敗後，乘客若仍聽不到 AI，判定為 `caller_did_not_hear_ai`，不只是列為差異。AI 在這裡是測試音，因此證明的是線路恢復，不是 AI 說了什麼。
+- **每次失敗之後，乘客都要與 AI 相通**，再次轉接則在第一次無人接聽後核對。媒體啟用失敗後，乘客若仍聽不到 AI，判定為 `caller_did_not_hear_ai`，不只是列為差異。AI 在這裡是測試音，因此證明的是線路恢復，不是 AI 說了什麼。
 - 席位是模擬端，Voice API 與供應商是替身，真人客服數為 0。五通都不登錄原卡驗收鍵，也不宣稱任何 VA-H 案例通過。
 
 **與 `cases-86.json` 的對照**：每通的 `failed_handoff.expectations` 引用原文並列出實際結果。`met` 為 `null` 表示這裡沒有涵蓋：VA-H05 `tool_and_session` 的佇列鎖與舊單處理、VA-H07 與 VA-H08 的資料庫紀錄，以及 VA-H07 的「受控等待／恢復說明」。最後這項產品沒有固定語音，恢復後由 AI 自己說，而這裡的 AI 是測試音，因此仍待真實供應商驗收。其餘項目在 2026-12-26 實撥都相符。
