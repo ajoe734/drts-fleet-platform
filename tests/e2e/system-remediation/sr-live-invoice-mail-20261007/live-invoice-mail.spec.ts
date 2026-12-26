@@ -12,12 +12,12 @@ import { observeInvoiceMailbox } from "./invoice-mailbox-adapter";
 import {
   ARTIFACTS_DIR,
   NON_ALLOWLISTED_RECIPIENT,
+  SECOND_TENANT,
   SESSION_KEYS,
   captureBillingProfile,
   fixtureErrorCode,
   invoiceMailTarget,
   listTenantInvoiceIds,
-  missingSecondTenantInputs,
   overrideBillingEmail,
   portalOrigin as readPortalOrigin,
   privateStatePath,
@@ -64,7 +64,18 @@ export function newEvidence(env: Record<string, string | undefined>) {
 
 const evidenceData = newEvidence(process.env);
 
-/** Everything the bootstrap step prepared; names only, never values, on error. */
+/** Names only, never values. */
+function requireValues(
+  names: readonly string[],
+  env: Record<string, string | undefined>,
+  source: string,
+) {
+  const missing = names.filter((name) => !env[name]);
+  if (missing.length > 0)
+    throw new Error(`${source} did not provide: ${missing.join(", ")}`);
+}
+
+/** Everything the bootstrap step prepared. */
 export function readSpecConfig(env: Record<string, string | undefined>) {
   const target = invoiceMailTarget(env);
   const names = {
@@ -73,14 +84,7 @@ export function readSpecConfig(env: Record<string, string | undefined>) {
     authorizedRecipient: "DRTS_LIVE_INVOICE_MAIL_AUTHORIZED_RECIPIENT",
     invoiceId: "DRTS_LIVE_INVOICE_MAIL_INVOICE_ID",
   };
-  const missing = Object.values(names).filter((name) => !env[name]);
-  if (missing.length > 0)
-    throw new Error(`Bootstrap did not provide: ${missing.join(", ")}`);
-  const secondTenant = {
-    tenantId: env.DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ID?.trim() ?? "",
-    token: env[SESSION_KEYS.secondTenant] ?? "",
-    invoiceId: env.DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_INVOICE_ID ?? "",
-  };
+  requireValues(Object.values(names), env, "Bootstrap");
   return {
     apiOrigin: target.apiOrigin,
     candidateSha: target.candidateSha,
@@ -95,14 +99,45 @@ export function readSpecConfig(env: Record<string, string | undefined>) {
       .split(",")
       .map((entry) => entry.trim().toLowerCase())
       .filter(Boolean),
-    missingInputs: missingSecondTenantInputs(env, target.tenantId),
-    secondTenant: Object.values(secondTenant).every(Boolean)
-      ? secondTenant
-      : null,
   };
 }
 
 export type SpecConfig = ReturnType<typeof readSpecConfig>;
+
+export function newCrossTenantEvidence(
+  env: Record<string, string | undefined>,
+) {
+  return {
+    status: "failed",
+    candidateSha: env.DRTS_CANDIDATE_SHA || "",
+    runId: env.GITHUB_RUN_ID || "",
+    exitCode: 1,
+    errors: [] as string[],
+    httpCalls: [] as Record<string, unknown>[],
+  };
+}
+
+const crossTenantEvidence = newCrossTenantEvidence(process.env);
+
+/** The invoice comes from bootstrap, the login from the wrapping command. */
+export function readCrossTenantConfig(env: Record<string, string | undefined>) {
+  const target = invoiceMailTarget(env);
+  requireValues(
+    ["DRTS_LIVE_INVOICE_MAIL_INVOICE_ID", SECOND_TENANT.sessionVariable],
+    env,
+    "Bootstrap or the second tenant command",
+  );
+  if (target.tenantId === SECOND_TENANT.tenantId)
+    throw new Error("The second tenant is the primary tenant");
+  return {
+    candidateSha: target.candidateSha,
+    portalOrigin: readPortalOrigin(env),
+    invoiceId: env.DRTS_LIVE_INVOICE_MAIL_INVOICE_ID!,
+    token: env[SECOND_TENANT.sessionVariable]!,
+  };
+}
+
+export type CrossTenantConfig = ReturnType<typeof readCrossTenantConfig>;
 
 const authorized = (token: string, tenantId: string, key?: string) => ({
   authorization: `Bearer ${token}`,
@@ -228,26 +263,34 @@ const downloadIds = (urls: readonly (string | null)[]): string[] => [
   ...new Set(foreignDownloads(urls, [])),
 ];
 
-test.describe("Live Invoice Mail Acceptance", () => {
+/** Whatever happened, the evidence file is written; errors stay redacted. */
+function writeEvidenceAfterwards(
+  evidence: Pick<Evidence, "status" | "exitCode" | "errors" | "httpCalls">,
+  file: string,
+) {
   test.afterEach(() => {
     if (test.info().status !== "passed") {
-      evidenceData.errors.push(
+      evidence.errors.push(
         "Test failed: (redacted to prevent leaking upstream errors or addresses)",
       );
     }
   });
 
   test.afterAll(() => {
-    if (evidenceData.errors.length === 0 && evidenceData.httpCalls.length > 0) {
-      evidenceData.status = "passed";
-      evidenceData.exitCode = 0;
+    if (evidence.errors.length === 0 && evidence.httpCalls.length > 0) {
+      evidence.status = "passed";
+      evidence.exitCode = 0;
     }
     fs.mkdirSync(ARTIFACTS_DIR, { recursive: true });
     fs.writeFileSync(
-      path.join(ARTIFACTS_DIR, "evidence-mail.json"),
-      JSON.stringify(evidenceData, null, 2),
+      path.join(ARTIFACTS_DIR, file),
+      JSON.stringify(evidence, null, 2),
     );
   });
+}
+
+test.describe("Live Invoice Mail Acceptance", () => {
+  writeEvidenceAfterwards(evidenceData, "evidence-mail.json");
 
   test("genuine invoice mail provider inbox and download", async ({
     request,
@@ -601,64 +644,145 @@ test.describe("Live Invoice Mail Acceptance", () => {
     expect(mutations()).toBe(0);
     expect(readOnlyForeign).toEqual([]);
     expect(readOnlyInvoice.status()).toBe(200);
-
-    // 9. Second tenant: its own invoices only, never the primary tenant's.
-    if (!config.secondTenant) {
-      evidenceData.unimplementedLiveSurfaces.push(
-        "second_tenant",
-        ...config.missingInputs,
-      );
-      return;
-    }
-    const { invoiceId: ownInvoiceId, ...secondLogin } = config.secondTenant;
-    const second = { ...api, ...secondLogin };
-    await useSession(context, config.portalOrigin, second.token);
-    const secondTraffic = watchTraffic(page);
-    // Its own page first: that load teaches which action is the mail readback.
-    const ownPage = await openInvoicePage(page, config, ownInvoiceId);
-    expect(ownPage.selectedInvoiceId).toBe(ownInvoiceId);
-    const ownResponse = await page.request.get(
-      `${config.portalOrigin}/control-plane-proxy/tenant/invoices/${ownInvoiceId}`,
-    );
-    expect(ownResponse.status()).toBe(200);
-
-    const secondMutations = secondTraffic.countMutations();
-    const foreignPage = await openInvoicePage(page, config, invoiceId);
-    const primaryMentions = await page.getByText(invoiceId).count();
-    const foreignResponse = await page.request.get(
-      `${config.portalOrigin}/control-plane-proxy/tenant/invoices/${invoiceId}`,
-    );
-    const secondIds = await listTenantInvoiceIds(second, "second_tenant");
-    const secondUrls = [
-      ...ownPage.hrefs,
-      ...foreignPage.hrefs,
-      ...secondTraffic.urls,
-    ];
-    const secondForeign = foreignDownloads(secondUrls, secondIds);
-    evidenceData.httpCalls.push({
-      method: "GET",
-      path: "wrong_tenant_portal",
-      status: foreignResponse.status(),
-      ui_isolated: primaryMentions === 0,
-      selected_identity: foreignPage.selectedInvoiceId,
-      forbidden_resource: invoiceId,
-      mutation_count: secondMutations(),
-      tenant_invoice_ids: secondIds,
-      download_ids: downloadIds(secondUrls),
-      foreign_download_count: secondForeign.length,
-    });
-    secondTraffic.stop();
-    expect(primaryMentions).toBe(0);
-    expect(secondIds).not.toContain(invoiceId);
-    expect(secondIds).toContain(foreignPage.selectedInvoiceId);
-    expect(secondForeign).toEqual([]);
-    expect(secondMutations()).toBe(0);
-    expect(foreignResponse.status()).toBe(404);
-    expect((await readInvoiceApiResponse(foreignResponse)).error?.code).toBe(
-      "NOT_FOUND",
-    );
   });
 });
+
+/**
+ * Its own workflow step, after the main run and its cleanup: the login belongs
+ * to second-tenant-session.ts, which opens it for this one command and closes
+ * it afterwards. A login that fails therefore cannot touch the main evidence.
+ */
+test.describe("Invoice isolation from another tenant", () => {
+  writeEvidenceAfterwards(crossTenantEvidence, "evidence-cross-tenant.json");
+
+  test("another tenant finds neither the invoice nor a trace of it @cross-tenant", async ({
+    context,
+    page,
+  }) => {
+    const config = readCrossTenantConfig(process.env);
+    await isolateOrigins(context, [config.portalOrigin]);
+    await useSession(context, config.portalOrigin, config.token);
+    await runCrossTenantCheck(page, config, crossTenantEvidence);
+  });
+});
+
+/**
+ * Reads only. The main run is the control: there, a tenant_viewer of the owning
+ * tenant opened and downloaded the same invoice on the same deployed version.
+ */
+export async function runCrossTenantCheck(
+  page: Page,
+  config: CrossTenantConfig,
+  evidence: ReturnType<typeof newCrossTenantEvidence>,
+) {
+  const { candidateSha, invoiceId } = config;
+  const read = async (path: string) => {
+    const response = await page.request.get(`${config.portalOrigin}${path}`);
+    return {
+      status: response.status(),
+      version: response.headers()["x-drts-candidate-sha"],
+      body: (await readInvoiceApiResponse(response).catch(() => null)) as any,
+    };
+  };
+
+  // 1. Who is asking? Without this, a 404 could come from any login at all.
+  const session = await read("/api/auth/session");
+  const identity = session.body?.data?.identity;
+  evidence.httpCalls.push({
+    method: "GET",
+    path: "cross_tenant_session",
+    status: session.status,
+    served_sha: session.version ?? null,
+    active: session.body?.data?.active === true,
+    tenant_id: identity?.tenantId ?? null,
+    roles: identity?.roles ?? null,
+    billing_read: identity?.scopes?.includes("tenant:billing:read") === true,
+  });
+  expect(session.status).toBe(200);
+  expect(session.version).toBe(candidateSha);
+  expect(session.body?.data?.active).toBe(true);
+  expect(identity?.tenantId).toBe(SECOND_TENANT.tenantId);
+  expect(identity.roles).toEqual([SECOND_TENANT.roleCode]);
+  expect(identity.scopes).toContain("tenant:billing:read");
+
+  // 2. This login may list invoices, and is given nobody else's.
+  const list = await read("/control-plane-proxy/tenant/invoices");
+  const items = list.body?.data?.items;
+  const ownIds: string[] = Array.isArray(items)
+    ? items.map((item) => String(item?.invoiceId ?? ""))
+    : [];
+  const ownOnly =
+    Array.isArray(items) &&
+    items.every(
+      (item) => item?.tenantId === SECOND_TENANT.tenantId && item.invoiceId,
+    );
+  evidence.httpCalls.push({
+    method: "GET",
+    path: "cross_tenant_invoice_list",
+    status: list.status,
+    served_sha: list.version ?? null,
+    own_only: ownOnly,
+    tenant_invoice_ids: ownIds,
+  });
+  expect(list.status).toBe(200);
+  expect(list.version).toBe(candidateSha);
+  expect(ownOnly).toBe(true);
+  expect(ownIds).not.toContain(invoiceId);
+
+  // 3. The page as the tenant opens it, then with the foreign invoice asked
+  // for. A tenant without invoices has no mail panel, so its page has no read
+  // that would need a POST: there, every write counts from the first load on.
+  const isEmpty = ownIds.length === 0;
+  const traffic = watchTraffic(page);
+  let writes = isEmpty ? traffic.countMutations() : null;
+  const ownPage = isEmpty
+    ? await openEmptyInvoicesPage(page, config)
+    : await openInvoicePage(page, config, ownIds[0]!);
+  // Nothing asked for the foreign invoice yet: not even the source names it.
+  const absentFromSource = !(await page.content()).includes(invoiceId);
+  writes ??= traffic.countMutations();
+
+  const foreignPage = isEmpty
+    ? await openEmptyInvoicesPage(page, config, invoiceId)
+    : await openInvoicePage(page, config, invoiceId);
+  // The filter form repeats the asked-for id in a hidden field, so from here
+  // on only what the page shows and links to can count.
+  const mentions = await page.getByText(invoiceId).count();
+  const urls = [...ownPage.hrefs, ...foreignPage.hrefs, ...traffic.urls];
+  const linked = [...ownPage.hrefs, ...foreignPage.hrefs].some((href) =>
+    href?.includes(invoiceId),
+  );
+  const foreign = foreignDownloads(urls, ownIds);
+  const direct = await read(
+    `/control-plane-proxy/tenant/invoices/${invoiceId}`,
+  );
+  traffic.stop();
+  const errorCode = direct.body?.error?.code ?? null;
+  evidence.httpCalls.push({
+    method: "GET",
+    path: "wrong_tenant_portal",
+    status: direct.status,
+    served_sha: direct.version ?? null,
+    error_code: errorCode,
+    ui_isolated: absentFromSource && mentions === 0 && !linked,
+    page_states: [ownPage.state, foreignPage.state],
+    selected_identity: foreignPage.selectedInvoiceId,
+    forbidden_resource: invoiceId,
+    mutation_count: writes(),
+    tenant_invoice_ids: ownIds,
+    download_ids: downloadIds(urls),
+    foreign_download_count: foreign.length,
+  });
+  expect(absentFromSource).toBe(true);
+  expect(mentions).toBe(0);
+  expect(linked).toBe(false);
+  if (!isEmpty) expect(ownIds).toContain(foreignPage.selectedInvoiceId);
+  expect(foreign).toEqual([]);
+  expect(writes()).toBe(0);
+  expect(direct.status).toBe(404);
+  expect(direct.version).toBe(candidateSha);
+  expect(errorCode).toBe("NOT_FOUND");
+}
 
 /** The one signed link inside the selected invoice's details. */
 const SELECTED_DOWNLOAD = 'dl a[href*="/downloads/"]';
@@ -693,6 +817,44 @@ async function useSession(
   ]);
 }
 
+async function loadInvoicesPage(
+  page: Page,
+  config: Pick<SpecConfig, "portalOrigin" | "candidateSha">,
+  invoiceId?: string,
+) {
+  const query = invoiceId ? `?invoiceId=${invoiceId}` : "";
+  const response = await page.goto(`${config.portalOrigin}/invoices${query}`, {
+    waitUntil: "networkidle",
+  });
+  expect(response?.status()).toBe(200);
+  expect(response?.headers()["x-drts-candidate-sha"]).toBe(config.candidateSha);
+}
+
+const readLinks = (page: Page) =>
+  page
+    .locator("a[href]")
+    .evaluateAll((links) => links.map((link) => link.getAttribute("href")));
+
+/**
+ * The page of a tenant that has no invoices, which openInvoicePage refuses. The
+ * page itself has to say that there are none: after a failed read, and on the
+ * login page, neither code is shown.
+ */
+export async function openEmptyInvoicesPage(
+  page: Page,
+  config: Pick<SpecConfig, "portalOrigin" | "candidateSha">,
+  invoiceId?: string,
+) {
+  await loadInvoicesPage(page, config, invoiceId);
+  const state =
+    /\btenant_invoice_(?:not_provisioned|no_data)\b/.exec(
+      await page.locator("body").innerText(),
+    )?.[0] ?? null;
+  expect(state).not.toBeNull();
+  expect(await page.locator(SELECTED_DOWNLOAD).count()).toBe(0);
+  return { state, selectedInvoiceId: null, hrefs: await readLinks(page) };
+}
+
 /**
  * Loads one invoice and returns what the page selected and every link on it.
  * Signed links live 15 minutes and the API renews them only after they expire,
@@ -704,20 +866,11 @@ export async function openInvoicePage(
   invoiceId: string,
 ) {
   for (let attempt = 0; ; attempt++) {
-    const response = await page.goto(
-      `${config.portalOrigin}/invoices?invoiceId=${invoiceId}`,
-      { waitUntil: "networkidle" },
-    );
-    expect(response?.status()).toBe(200);
-    expect(response?.headers()["x-drts-candidate-sha"]).toBe(
-      config.candidateSha,
-    );
+    await loadInvoicesPage(page, config, invoiceId);
     const selectedHref =
       (await page.locator(SELECTED_DOWNLOAD).getAttribute("href")) ?? "";
     const selected = new URL(selectedHref, config.portalOrigin);
-    const hrefs = await page
-      .locator("a[href]")
-      .evaluateAll((links) => links.map((link) => link.getAttribute("href")));
+    const hrefs = await readLinks(page);
     const remaining =
       Date.parse(selected.searchParams.get("expires_at") ?? "") - Date.now();
     if (attempt === 0 && remaining < 30_000) {
@@ -725,6 +878,7 @@ export async function openInvoicePage(
       continue;
     }
     return {
+      state: "invoice",
       selectedHref,
       selectedInvoiceId:
         /^\/downloads\/tenant-invoice\/([^/]+)$/.exec(selected.pathname)?.[1] ??
@@ -737,7 +891,7 @@ export async function openInvoicePage(
 /**
  * Next.js sends reads and mutations as POSTs with a `next-action` id. Opening
  * an invoice triggers exactly the mail readback, so the ids seen before
- * counting starts are reads; every other POST afterwards is a mutation.
+ * counting starts are reads; every other write afterwards is a mutation.
  */
 export function watchTraffic(page: Pick<Page, "on" | "off">) {
   const urls: string[] = [];
@@ -746,7 +900,7 @@ export function watchTraffic(page: Pick<Page, "on" | "off">) {
   let mutations = 0;
   const listener = (request: Request) => {
     urls.push(request.url());
-    if (request.method() !== "POST") return;
+    if (["GET", "HEAD", "OPTIONS"].includes(request.method())) return;
     const action = request.headers()["next-action"];
     if (!counting && action) readActions.add(action);
     else if (counting && !(action && readActions.has(action))) mutations++;

@@ -786,6 +786,13 @@ function wiresFault(text) {
   return mapped.length > 1;
 }
 
+const { REQUIRED_STAGE_IDS } = await import("../compose/run-harness.mjs");
+const { wiring } = await import("../run.mjs");
+// run.mjs can carry out a call only with every stage and the call driver.
+const drivesCalls = ({ stageFactories, driveCall }) =>
+  REQUIRED_STAGE_IDS.every((id) => typeof stageFactories[id] === "function") &&
+  typeof driveCall === "function";
+
 function delivered(exists, sources) {
   return {
     ASTERISK: () =>
@@ -793,7 +800,7 @@ function delivered(exists, sources) {
       exists("tests/e2e/voice-audio/asterisk/isolated/run-isolated.sh"),
     COMPOSE: () =>
       exists(".github/workflows/voice-audio-e2e.yml") &&
-      !/stageFactories:\s*\{\s*\}/u.test(sources.run),
+      drivesCalls(sources.wiring),
     FAULT: () => sources.faultCallers.some(wiresFault),
     RTP: () => exists("tests/e2e/voice-audio/rtp/run-isolated.sh"),
     SCENARIO: () => exists("tests/e2e/voice-audio/scenario/call-source.mjs"),
@@ -846,7 +853,7 @@ const actualInputs = () => ({
   readme: readRepo("tests/e2e/voice-audio/ci/README.md"),
   exists: (path) => existsSync(join(repoRoot, path)),
   sources: {
-    run: readRepo("tests/e2e/voice-audio/run.mjs"),
+    wiring,
     faultCallers: listSourceFiles(voiceDir)
       .filter((path) => !path.endsWith("faults/fault-boundaries.mjs"))
       .map((path) => readFileSync(path, "utf8")),
@@ -859,6 +866,11 @@ test("the workflow, the README table and the tree agree on missing modules", () 
 
 // Fixed documents and tree for the cases below, so a correct delivery of a real
 // module does not change what they test.
+const wired = (stageIds, driveCall) => ({
+  stageFactories: Object.fromEntries(stageIds.map((id) => [id, () => ({})])),
+  driveCall,
+});
+const FULLY_WIRED = wired(REQUIRED_STAGE_IDS, async () => ({}));
 const ADAPTER = 'import { executeFault } from "./fault-execution.mjs";';
 function moduleInputs(missing = ["COMPOSE", "FAULT"]) {
   const value = missing.join(",") || "none";
@@ -877,7 +889,7 @@ function moduleInputs(missing = ["COMPOSE", "FAULT"]) {
     exists: (path) =>
       !(missing.includes("COMPOSE") && path.endsWith("voice-audio-e2e.yml")),
     sources: {
-      run: `stageFactories: {${missing.includes("COMPOSE") ? "" : " a: 1 "}},`,
+      wiring: missing.includes("COMPOSE") ? wired([]) : FULLY_WIRED,
       faultCallers: missing.includes("FAULT") ? [] : [ADAPTER],
     },
   };
@@ -903,12 +915,51 @@ test("a module whose files exist but is still listed missing fails", () => {
   const input = moduleInputs();
   const exists = input.exists;
   input.exists = (path) => path.endsWith("voice-audio-e2e.yml") || exists(path);
-  input.sources = { ...input.sources, run: "stageFactories: { a: 1 }" };
+  input.sources = { ...input.sources, wiring: FULLY_WIRED };
   assert.ok(
     checkMissingModules(input).some((e) =>
       /COMPOSE: required files exist/u.test(e),
     ),
   );
+});
+
+// VOICE-E2E-COMPOSE-001-DEV-27: a part of the wiring is not delivery.
+const partlyWired = [
+  ["no stage and no call driver", wired([])],
+  [
+    "only the three stages before provider",
+    wired(REQUIRED_STAGE_IDS.slice(0, 3)),
+  ],
+  [
+    "the three stages and a call driver",
+    wired(REQUIRED_STAGE_IDS.slice(0, 3), FULLY_WIRED.driveCall),
+  ],
+  ["all four stages without a call driver", wired(REQUIRED_STAGE_IDS)],
+  ["a call driver without a stage", wired([], FULLY_WIRED.driveCall)],
+  ["a call driver that is not a function", wired(REQUIRED_STAGE_IDS, {})],
+];
+for (const [name, partial] of partlyWired) {
+  test(`COMPOSE is not delivered with ${name}`, () => {
+    const listed = moduleInputs(["COMPOSE"]);
+    listed.exists = () => true;
+    listed.sources = { ...listed.sources, wiring: partial };
+    assert.deepEqual(checkMissingModules(listed), []);
+
+    const cleared = moduleInputs([]);
+    cleared.sources = { ...cleared.sources, wiring: partial };
+    assert.deepEqual(checkMissingModules(cleared), [
+      "COMPOSE: required files absent but not listed missing",
+    ]);
+  });
+}
+
+test("run.mjs has the three isolated stages, so COMPOSE is still missing", () => {
+  assert.deepEqual(
+    Object.keys(wiring.stageFactories),
+    REQUIRED_STAGE_IDS.slice(0, 3),
+  );
+  assert.equal(wiring.driveCall, undefined);
+  assert.equal(drivesCalls(wiring), false);
 });
 
 test("a module whose files are absent but is not listed fails", () => {

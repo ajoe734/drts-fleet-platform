@@ -25,7 +25,6 @@ import {
   NON_ALLOWLISTED_RECIPIENT,
   SESSION_KEYS,
   captureBillingProfile,
-  missingSecondTenantInputs,
   overrideBillingEmail,
   privateStatePath,
 } from "../../../e2e/system-remediation/sr-live-invoice-mail-20261007/invoice-fixture";
@@ -42,7 +41,19 @@ vi.mock("@playwright/test", () => ({
   expect,
 }));
 
-import { evaluateDownloadResponse } from "../../../e2e/system-remediation/sr-live-invoice-mail-20261007/live-invoice-mail.spec";
+import {
+  SECOND_TENANT_ID,
+  SECOND_TENANT_MEMBER,
+  SECOND_TENANT_SESSION_ENV,
+  SECOND_TENANT_SPEC,
+  runSecondTenantCommand,
+} from "../../../e2e/shared-dev-second-tenant/second-tenant-session";
+import {
+  evaluateDownloadResponse,
+  newCrossTenantEvidence,
+  readCrossTenantConfig,
+  runCrossTenantCheck,
+} from "../../../e2e/system-remediation/sr-live-invoice-mail-20261007/live-invoice-mail.spec";
 
 const REPO = resolve(__dirname, "../../../..");
 const FLOW = join(
@@ -54,8 +65,7 @@ const ORIGIN = "https://drts-dev-api-r6ykdme3wa-uc.a.run.app";
 const PORTAL = "https://portal.drts-unit.com";
 const TENANT = "10000000-0000-0000-0000-000000000201";
 const ADMIN = "10000000-0000-0000-0000-000000000901";
-const SECOND = "20000000-0000-0000-0000-000000000777";
-const SECOND_ADMIN = "20000000-0000-0000-0000-000000000901";
+const OTHER_TENANT = "20000000-0000-0000-0000-000000000777";
 const MAILBOX = "fake-box@drts-unit.com";
 const APPROVE = "fake-box+approve@drts-unit.com";
 const INVITE = "fake-box+invite@drts-unit.com";
@@ -136,7 +146,6 @@ class FakeApi {
   /** Closed months in which a tenant has billable trips. */
   readonly trips: Record<string, string[]> = {
     [TENANT]: ["2026-11"],
-    [SECOND]: ["2026-10"],
   };
   deployedSha = SHA;
   /** How many of the next assertions another workflow has already used. */
@@ -231,7 +240,7 @@ class FakeApi {
       if (this.replays-- > 0) return refuse(409, "WORKLOAD_ASSERTION_REPLAYED");
       const tenantId = headers.get("x-tenant-id")!;
       const actorId = headers.get("x-actor-id")!;
-      if (![TENANT + ADMIN, SECOND + SECOND_ADMIN].includes(tenantId + actorId))
+      if (tenantId !== TENANT || actorId !== ADMIN)
         return refuse(401, "TENANT_SESSION_SUBJECT_INVALID");
       return {
         status: 201,
@@ -446,6 +455,176 @@ class FakeApi {
   };
 }
 
+/**
+ * The real second-tenant-session.ts against stand-ins for Google, the mailbox
+ * and the three sites, so that the gate judges the receipts that command really
+ * writes. Its own tests cover the command against the product's code.
+ */
+class FakeSecondTenant {
+  readonly tokens = new Map<string, "open" | "closed">();
+  member: Record<string, string> | null = null;
+  signInStatus = 200;
+  suspends = true;
+  /** What the borrowed login was, while it was lent. */
+  lent: string | undefined;
+  private count = 0;
+  private expiresAt = "";
+
+  private open(name: string) {
+    const token = `FAKE-TOKEN-${name}.${++this.count}.x`;
+    this.tokens.set(token, "open");
+    return token;
+  }
+
+  private answer(route: string, body: any, token: string | undefined) {
+    const invitation = () => {
+      this.expiresAt = `2027-01-01T00:00:0${++this.count % 10}.000Z`;
+      return { expires_at: this.expiresAt, delivery_status: "delivered" };
+    };
+    if (route === "GET /api/platform-admin/tenants")
+      return [
+        200,
+        {
+          items: [
+            { ...SECOND_TENANT_SPEC, id: SECOND_TENANT_ID, status: "active" },
+          ],
+        },
+      ];
+    if (route === "GET /api/tenant/users")
+      return [200, { items: this.member ? [this.member] : [] }];
+    if (route === "POST /api/identity/step-up-proofs")
+      return [201, { step_up_reference: "FAKE-STEP-UP-SECOND" }];
+    if (route === "POST /api/tenant/users") {
+      this.member = {
+        user_id: "second-member",
+        email: body.email,
+        display_name: body.displayName,
+        role_code: body.roleCode,
+        status: "invited",
+      };
+      return [201, { invitation: invitation() }];
+    }
+    if (route === "POST /api/tenant/users/second-member/role") {
+      if (body.status !== "suspended" || this.suspends)
+        this.member!.status = body.status;
+      return [201, {}];
+    }
+    if (route.endsWith("/invitation/resend")) return [201, invitation()];
+    if (route.endsWith("/accept-with-password")) {
+      this.member!.status = "active";
+      return [200, {}];
+    }
+    if (route === "POST /api/auth/logout") {
+      if (token) this.tokens.set(token, "closed");
+      return [201, { revoked: true }];
+    }
+    if (route === "GET /api/auth/session") {
+      if (this.tokens.get(token ?? "") !== "open") return [401, null];
+      const platform = token!.includes("ADMIN");
+      return [
+        200,
+        {
+          active: true,
+          identity: platform
+            ? {
+                principal_id: "p",
+                realm: "platform",
+                actor_type: "platform_admin",
+              }
+            : {
+                realm: "tenant",
+                tenant_id: SECOND_TENANT_ID,
+                roles: [SECOND_TENANT_MEMBER.roleCode],
+                scopes: ["tenant:billing:read"],
+              },
+        },
+      ];
+    }
+    throw new Error(`Unexpected request: ${route}`);
+  }
+
+  private readonly fetch: typeof fetch = async (input, init = {}) => {
+    const { pathname } = new URL(String(input));
+    const headers = new Headers({ "x-drts-candidate-sha": SHA });
+    const route = `${init.method ?? "GET"} ${pathname}`;
+    if (route === "POST /control-plane-proxy/auth/token")
+      return Response.json({ token: this.open("ADMIN") }, { headers });
+    if (route === "POST /api/auth/tenant/password-login") {
+      if (this.signInStatus === 200)
+        headers.append(
+          "set-cookie",
+          `drts_tenant_session=${this.open("MEMBER")}; Path=/; HttpOnly`,
+        );
+      return Response.json({}, { status: this.signInStatus, headers });
+    }
+    const sent = new Headers(init.headers);
+    const token =
+      /^Bearer (.+)$/.exec(sent.get("x-drts-authorization") ?? "")?.[1] ??
+      /drts_tenant_session=([^;]+)/.exec(sent.get("cookie") ?? "")?.[1];
+    const [status, data] = this.answer(
+      route,
+      init.body ? JSON.parse(String(init.body)) : {},
+      token,
+    ) as [number, unknown];
+    return Response.json(data ? { data } : { error: { code: "JWT_INVALID" } }, {
+      status,
+      headers,
+    });
+  };
+
+  /** The workflow's step: `run -- <program>` or `cleanup`. */
+  command(args: string[], print: (line: string) => void) {
+    return runSecondTenantCommand(
+      args,
+      {
+        PATH: process.env.PATH,
+        GITHUB_ACTIONS: "true",
+        DEV_GCP_PROJECT_ID: "drts-dev-devcc-20260825",
+        DEV_GCP_REGION: "us-central1",
+        EXPECTED_RUNTIME_SHA: SHA,
+        SECOND_TENANT_API_ID_TOKEN: "FAKE-TOKEN-API-INVOKER",
+        SECOND_TENANT_ADMIN_ID_TOKEN: "FAKE-TOKEN-ADMIN-INVOKER",
+      },
+      {
+        print,
+        replace: {
+          fetch: this.fetch,
+          describe: async (name) => ({
+            spec: {
+              template: {
+                spec: {
+                  containers: [
+                    { env: [{ name: "DRTS_CANDIDATE_SHA", value: SHA }] },
+                  ],
+                },
+              },
+            },
+            status: {
+              url: `https://${name}-r6ykdme3wa-uc.a.run.app`,
+              latestReadyRevisionName: "r-1",
+              latestCreatedRevisionName: "r-1",
+              traffic: [{ revisionName: "r-1", percent: 100 }],
+            },
+          }),
+          askMailbox: async (request) => {
+            const address = MAILBOX.replace("@", "+pwd-tenant@");
+            if (request.mode === "resolve")
+              return { mailbox: MAILBOX, recipients: { tenant: address } };
+            if (request.mode === "baseline") return { baseline_uid: 1 };
+            return {
+              uid: 2,
+              recipients: [address],
+              subject: request.subject,
+              link: "https://drts-dev-tenant-console-web-r6ykdme3wa-uc.a.run.app/invite?token=FAKE-TOKEN-INVITATION",
+              expires_at: this.expiresAt,
+            };
+          },
+        },
+      },
+    );
+  }
+}
+
 describe("live invoice mail preparation and cleanup", () => {
   const start = process.cwd();
   let folder: string;
@@ -455,6 +634,8 @@ describe("live invoice mail preparation and cleanup", () => {
   const output: string[] = [];
   const artifacts = () =>
     join(folder, "ws/.artifacts/live-invoice-mail-acceptance");
+  const secondTenantArtifacts = () =>
+    join(folder, "ws/.artifacts/shared-dev-second-tenant");
   const evidence = (name: string) =>
     JSON.parse(
       readFileSync(join(artifacts(), `evidence-${name}.json`), "utf8"),
@@ -483,8 +664,6 @@ describe("live invoice mail preparation and cleanup", () => {
       DRTS_LIVE_MAIL_TENANT_ACTOR_ID: ADMIN,
       DEV_TENANT_CONSOLE_ORIGIN: PORTAL,
       DRTS_LIVE_INVOICE_MAIL_EFFECTIVE_ALLOWLIST: `${INVITE},${APPROVE}`,
-      DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ID: SECOND,
-      DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ACTOR_ID: SECOND_ADMIN,
     };
     vi.stubGlobal("fetch", api.fetch);
     for (const name of ["log", "info", "warn", "error"] as const)
@@ -495,11 +674,11 @@ describe("live invoice mail preparation and cleanup", () => {
 
   afterEach(() => {
     // Whatever a case did, nothing private was printed or kept as evidence.
-    const kept = existsSync(artifacts())
-      ? readdirSync(artifacts()).map((name) =>
-          readFileSync(join(artifacts(), name), "utf8"),
-        )
-      : [];
+    const kept = [artifacts(), secondTenantArtifacts()]
+      .filter(existsSync)
+      .flatMap((from) =>
+        readdirSync(from).map((name) => readFileSync(join(from, name), "utf8")),
+      );
     const invited = api.calls.filter(({ route }) =>
       api.users.some(
         (user) => user.email === INVITE && route.includes(user.userId),
@@ -600,7 +779,7 @@ describe("live invoice mail preparation and cleanup", () => {
   };
 
   describe("prepares everything itself", () => {
-    it("selects both invoices, makes +approve a real viewer and restores it all", async () => {
+    it("selects the invoice, makes +approve a real viewer and restores it all", async () => {
       storeProfile();
       const account = api.addUser({});
       api.addUser({ email: INVITE, displayName: "invitee", status: "invited" });
@@ -615,14 +794,12 @@ describe("live invoice mail preparation and cleanup", () => {
         candidateSha: SHA,
         completed: true,
         failure: null,
-        missing_inputs: [],
         recipient_hmac: approveHmac(),
         primary_invoice: {
           tenant_id: TENANT,
           invoice_id: existing.invoiceId,
           source: "existing",
         },
-        second_tenant_invoice: { tenant_id: SECOND, source: "generated" },
         viewer: { user_id: account.userId, role: "tenant_viewer" },
       });
       expect(report.primary_invoice.tenant_invoice_ids).toHaveLength(2);
@@ -632,11 +809,6 @@ describe("live invoice mail preparation and cleanup", () => {
           observed_roles: ["tenant_admin"],
           observed_actor_id: ADMIN,
           observed_tenant_id: TENANT,
-        }),
-        expect.objectContaining({
-          exportKey: SESSION_KEYS.secondTenant,
-          observed_actor_id: SECOND_ADMIN,
-          observed_tenant_id: SECOND,
         }),
         {
           exportKey: SESSION_KEYS.readOnly,
@@ -649,9 +821,14 @@ describe("live invoice mail preparation and cleanup", () => {
       expect(env).toMatchObject({
         DRTS_LIVE_INVOICE_MAIL_AUTHORIZED_RECIPIENT: APPROVE,
         DRTS_LIVE_INVOICE_MAIL_INVOICE_ID: existing.invoiceId,
-        DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_INVOICE_ID:
-          report.second_tenant_invoice.invoice_id,
       });
+      // No other tenant is involved, and nothing about one is asked for.
+      expect(
+        new Set(api.calls.map(({ tenant }) => tenant).filter(Boolean)),
+      ).toEqual(new Set([TENANT]));
+      expect(JSON.stringify([report, Object.keys(env)])).not.toMatch(
+        /second.?tenant|missing_inputs/i,
+      );
       expect(account).toMatchObject({
         roleCode: "tenant_viewer",
         status: "active",
@@ -706,35 +883,6 @@ describe("live invoice mail preparation and cleanup", () => {
         storedBefore: false,
       });
     });
-
-    it.each([
-      ["both", undefined, undefined, [0, 1]],
-      ["the administrator", SECOND, "  ", [1]],
-      ["a usable tenant", "not-a-uuid", SECOND_ADMIN, [0]],
-      ["a different tenant", TENANT, SECOND_ADMIN, [0]],
-    ])(
-      "still prepares the primary tenant without %s and names what is missing",
-      async (_, tenantId, actorId, missing) => {
-        const names = [
-          "DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ID",
-          "DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ACTOR_ID",
-        ];
-        await bootstrap({ [names[0]!]: tenantId, [names[1]!]: actorId });
-        const expected = missing.map((index) => names[index]);
-        expect(missingSecondTenantInputs(env, TENANT)).toEqual(expected);
-        expect(evidence("bootstrap")).toMatchObject({
-          completed: true,
-          missing_inputs: expected,
-          second_tenant_invoice: null,
-        });
-        expect(api.calls.some(({ tenant }) => tenant === SECOND)).toBe(false);
-        await teardown();
-        expect(evidence("teardown").sessions).toContainEqual({
-          key: SESSION_KEYS.secondTenant,
-          status: "not_issued",
-        });
-      },
-    );
   });
 
   describe("stops before changing anything", () => {
@@ -764,7 +912,7 @@ describe("live invoice mail preparation and cleanup", () => {
         },
       ],
       [{ DRTS_LIVE_MAIL_API_ORIGIN: "https://elsewhere.drts-unit.com" }],
-      [{ DRTS_LIVE_MAIL_TEST_TENANT_ID: SECOND }],
+      [{ DRTS_LIVE_MAIL_TEST_TENANT_ID: OTHER_TENANT }],
       [{ DEV_TENANT_CONSOLE_ORIGIN: undefined }],
       [{ DEV_TENANT_CONSOLE_ORIGIN: "http://portal.drts-unit.com" }],
       [{ DEV_TENANT_CONSOLE_ORIGIN: `${PORTAL}/invoices` }],
@@ -817,12 +965,12 @@ describe("live invoice mail preparation and cleanup", () => {
       },
     );
 
-    it.each([
-      [0, "primary-session"],
-      [1, "second-tenant-session"],
-    ])("when no identity can be asserted after %i", async (count, session) => {
-      assertionsLeft = count;
-      await fails(`${session}/assertion-mint`, "stage_failed");
+    it("when no identity can be asserted; one is enough for all of it", async () => {
+      assertionsLeft = 0;
+      await fails("primary-session/assertion-mint", "stage_failed");
+      assertionsLeft = 1;
+      await bootstrap();
+      expect(evidence("bootstrap").completed).toBe(true);
     });
 
     it("when three assertions in a row were already used, but not after two", async () => {
@@ -851,15 +999,6 @@ describe("live invoice mail preparation and cleanup", () => {
       });
       await teardown();
       expect(api.activeSessions()).toEqual([]);
-    });
-
-    it("when the second tenant has no eligible trips", async () => {
-      api.trips[SECOND] = [];
-      await fails(
-        "second-tenant-invoice",
-        "second_tenant_invoice_no_eligible_trips",
-      );
-      expect(approver()).toBeUndefined();
     });
 
     it.each([
@@ -1069,7 +1208,7 @@ describe("live invoice mail preparation and cleanup", () => {
       let position = 0;
       const exact = (index: number): RegExp =>
         ({ test: () => position++ === index }) as unknown as RegExp;
-      expect(requests.length).toBeGreaterThan(25);
+      expect(requests.length).toBeGreaterThan(20);
       let failures = 0;
       for (const kind of ["drop", "block"] as const)
         for (let index = 0; index < requests.length; index++) {
@@ -1088,7 +1227,7 @@ describe("live invoice mail preparation and cleanup", () => {
             kind === "drop" && requests[index] === "POST /api/auth/token";
           expect(api.activeSessions(), where).toHaveLength(lostLogin ? 1 : 0);
         }
-      expect(failures).toBeGreaterThan(50);
+      expect(failures).toBeGreaterThan(40);
     }, 60_000);
   });
 
@@ -1097,7 +1236,6 @@ describe("live invoice mail preparation and cleanup", () => {
     const { invoice_id: invoiceId, manifest_hash: manifestHash } =
       report.primary_invoice;
     const primaryIds = report.primary_invoice.tenant_invoice_ids;
-    const second = report.second_tenant_invoice;
     const invoice = api.invoices.find((item) => item.invoiceId === invoiceId)!;
     const query = new URLSearchParams({
       manifest_hash: manifestHash,
@@ -1223,31 +1361,122 @@ describe("live invoice mail preparation and cleanup", () => {
           foreign_download_count: 0,
           download_proof: downloadProof,
         }),
-        get("wrong_tenant_portal", 404, {
-          ui_isolated: true,
-          selected_identity: second?.invoice_id,
-          forbidden_resource: invoiceId,
-          mutation_count: 0,
-          tenant_invoice_ids: second?.tenant_invoice_ids,
-          download_ids: [second?.invoice_id],
-          foreign_download_count: 0,
-        }),
       ],
     };
   };
-  const gate = () => {
+  /** The other tenant's page, as its real product page answers without invoices. */
+  const crossTenantEvidence = async (lent: string) => {
+    const path = (url: string) => new URL(url).pathname;
+    const answers: Record<string, [number, object]> = {
+      "/api/auth/session": [
+        200,
+        {
+          data: {
+            active: true,
+            identity: {
+              realm: "tenant",
+              tenant_id: SECOND_TENANT_ID,
+              roles: [SECOND_TENANT_MEMBER.roleCode],
+              scopes: ["tenant:billing:read"],
+            },
+          },
+        },
+      ],
+      "/control-plane-proxy/tenant/invoices": [200, { data: { items: [] } }],
+    };
+    const headers = () => ({ "x-drts-candidate-sha": SHA });
+    const config = readCrossTenantConfig({
+      ...env,
+      [SECOND_TENANT_SESSION_ENV]: lent,
+    });
+    const found = newCrossTenantEvidence(env);
+    await runCrossTenantCheck(
+      {
+        request: {
+          get: async (url: string) => {
+            const [status, body] = answers[path(url)] ?? [
+              404,
+              { error: { code: "NOT_FOUND" } },
+            ];
+            return { status: () => status, headers, json: async () => body };
+          },
+        },
+        goto: async () => ({ status: () => 200, headers }),
+        content: async () => "<html></html>",
+        getByText: () => ({ count: async () => 0 }),
+        locator: () => ({
+          innerText: async () => "tenant_invoice_not_provisioned",
+          count: async () => 0,
+          evaluateAll: async () => ["/bookings"],
+        }),
+        on: () => {},
+        off: () => {},
+      } as any,
+      config,
+      found,
+    );
+    writeFileSync(
+      join(artifacts(), "evidence-cross-tenant.json"),
+      JSON.stringify({ ...found, status: "passed", exitCode: 0 }),
+    );
+  };
+
+  /** The two steps around the browser: the lent login, then the cleanup. */
+  const secondTenantSteps = async (second: FakeSecondTenant) => {
+    const given = join(folder, "lent");
+    const print = (line: string) => void output.push(line);
+    const codes = [
+      await second.command(
+        [
+          "run",
+          "--",
+          process.execPath,
+          "-e",
+          `require("node:fs").writeFileSync(${JSON.stringify(given)}, process.env.${SECOND_TENANT_SESSION_ENV}); console.log("login " + process.env.${SECOND_TENANT_SESSION_ENV})`,
+        ],
+        print,
+      ),
+    ];
+    if (existsSync(given)) {
+      second.lent = readFileSync(given, "utf8");
+      await crossTenantEvidence(second.lent);
+    }
+    codes.push(await second.command(["cleanup"], print));
+    return codes;
+  };
+  /** A receipt made here says so itself; only a live run may say otherwise. */
+  const asLiveRun = () => {
+    for (const name of ["receipt.json", "cleanup.json"]) {
+      const file = join(secondTenantArtifacts(), name);
+      const receipt = JSON.parse(readFileSync(file, "utf8"));
+      expect(receipt.evidenceClass).toBe("offline_test");
+      writeFileSync(
+        file,
+        JSON.stringify({ ...receipt, evidenceClass: "shared_dev_run" }),
+      );
+    }
+  };
+
+  const gate = (changes: Record<string, string> = {}) => {
     writeFileSync(
       join(artifacts(), "evidence-provider.json"),
       JSON.stringify({ candidate_sha: SHA, alias_revision_fresh: true }),
     );
     const outcomes = Object.fromEntries(
-      "DEPLOYMENT_GUARD SESSION_GUARD INSTALL SOURCE_CHECKS PREFLIGHT RESOURCES SESSIONS RUNNER TEARDOWN"
+      "DEPLOYMENT_GUARD ENTRY_GUARD SESSION_GUARD INSTALL SOURCE_CHECKS PREFLIGHT RESOURCES SESSIONS RUNNER TEARDOWN CROSS_TENANT CROSS_TENANT_CLEANUP"
         .split(" ")
         .map((name) => [`${name}_OUTCOME`, "success"]),
     );
     const result = spawnSync("python3", [join(FLOW, "gate-evidence.py")], {
       encoding: "utf8",
-      env: { PATH: process.env.PATH, ...env, ...outcomes } as any,
+      env: {
+        PATH: process.env.PATH,
+        ...env,
+        ...outcomes,
+        // The workflow records its checkout, which is the candidate.
+        WORKFLOW_SHA: SHA,
+        ...changes,
+      } as any,
     });
     output.push(result.stdout, result.stderr);
     return {
@@ -1258,7 +1487,7 @@ describe("live invoice mail preparation and cleanup", () => {
   };
 
   describe("feeds the acceptance gate", () => {
-    it("which accepts the real bootstrap and cleanup evidence of several invoices", async () => {
+    const primaryRun = async () => {
       storeProfile();
       for (const month of ["2026-07", "2026-08", "2026-09"])
         api.addInvoice(TENANT, month);
@@ -1270,39 +1499,78 @@ describe("live invoice mail preparation and cleanup", () => {
         join(artifacts(), "evidence-mail.json"),
         JSON.stringify(mail),
       );
-      expect(gate()).toMatchObject({
-        code: 0,
-        status: "passed",
-        failed_checks: [],
-        missing_inputs: [],
+    };
+    const secondTenantChecks = [
+      "cross_tenant_run_completed",
+      "second_tenant_session",
+      "second_tenant_invoices",
+      "second_tenant_portal",
+      "second_tenant_closed",
+    ];
+
+    it("which accepts the real evidence of both tenants, first run and later ones", async () => {
+      await primaryRun();
+      const second = new FakeSecondTenant();
+      for (const member of ["created", "taken_over"]) {
+        expect(await secondTenantSteps(second)).toEqual([0, 0]);
+        expect(second.lent).toMatch(/^FAKE-TOKEN-MEMBER\./);
+        expect(new Set(second.tokens.values())).toEqual(new Set(["closed"]));
+        expect(second.member?.status).toBe("suspended");
+        // Written by stand-ins, and therefore never enough.
+        expect(gate()).toMatchObject({
+          code: 1,
+          status: "failed",
+          failed_checks: ["second_tenant_session", "second_tenant_closed"],
+        });
+        asLiveRun();
+        expect(
+          JSON.parse(
+            readFileSync(join(secondTenantArtifacts(), "receipt.json"), "utf8"),
+          ),
+        ).toMatchObject({ member, tenant: "reused", outcome: "passed" });
+        expect(gate()).toMatchObject({
+          code: 0,
+          status: "passed",
+          failed_checks: [],
+        });
+      }
+    });
+
+    it("which keeps the primary tenant's results when the second login is refused", async () => {
+      await primaryRun();
+      const second = new FakeSecondTenant();
+      second.signInStatus = 401;
+      expect(await secondTenantSteps(second)).toEqual([1, 0]);
+      expect(second.lent).toBeUndefined();
+      expect(second.member?.status).toBe("suspended");
+      asLiveRun();
+      expect(gate({ CROSS_TENANT_OUTCOME: "failure" })).toMatchObject({
+        code: 1,
+        status: "failed",
+        failed_checks: ["workflow_steps", ...secondTenantChecks],
       });
     });
 
-    it("which fails and names the inputs when the second tenant is missing", async () => {
-      storeProfile();
-      await bootstrap({
-        DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ID: "",
-        DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ACTOR_ID: "",
-      });
-      const { storedBefore } = await changeProfile();
-      await teardown();
-      const missing = missingSecondTenantInputs(env, TENANT);
-      const mail = await browserEvidence(evidence("bootstrap"), storedBefore);
-      writeFileSync(
-        join(artifacts(), "evidence-mail.json"),
-        JSON.stringify({
-          ...mail,
-          unimplementedLiveSurfaces: ["second_tenant", ...missing],
-        }),
-      );
-      const result = gate();
-      expect(result).toMatchObject({
+    it("which fails when the second tenant's account was not closed", async () => {
+      await primaryRun();
+      const second = new FakeSecondTenant();
+      second.suspends = false;
+      expect(await secondTenantSteps(second)).toEqual([1, 1]);
+      asLiveRun();
+      // Even if both steps had been reported as successful.
+      expect(gate()).toMatchObject({
         code: 1,
-        status: "failed",
-        missing_inputs: missing,
+        failed_checks: ["second_tenant_session", "second_tenant_closed"],
       });
-      expect(missing).toHaveLength(2);
-      expect(result.stdout).toContain(`Missing inputs: ${missing.join(", ")}`);
+    });
+
+    it("which fails without any receipt", async () => {
+      await primaryRun();
+      await crossTenantEvidence("FAKE-TOKEN-MEMBER.0.x");
+      expect(gate()).toMatchObject({
+        code: 1,
+        failed_checks: ["second_tenant_session", "second_tenant_closed"],
+      });
     });
   });
 
@@ -1448,7 +1716,7 @@ setInterval(() => {}, 1_000);
       expect(await step(main("session-bootstrap"))).toEqual({
         code: 0,
         log: [
-          "Invoice mail bootstrap: sessions, invoices and read-only account are ready.",
+          "Invoice mail bootstrap: sessions, invoice and read-only account are ready.",
           "",
         ],
       });
@@ -1478,10 +1746,7 @@ setInterval(() => {}, 1_000);
       expect(account.roleCode).toBe("tenant_viewer");
       expect(evidence("bootstrap")).toMatchObject({
         completed: false,
-        issued_sessions: [
-          { exportKey: SESSION_KEYS.primary },
-          { exportKey: SESSION_KEYS.secondTenant },
-        ],
+        issued_sessions: [{ exportKey: SESSION_KEYS.primary }],
         primary_invoice: { source: "generated" },
         viewer: null,
       });

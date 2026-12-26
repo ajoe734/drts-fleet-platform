@@ -3,7 +3,7 @@
  * runs it on every candidate. See offline-call.ts for what is in memory and
  * readback.postgres.test.ts for storage, confirmation and orders.
  */
-import { describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   voiceToolExecutionResultSchema,
   type VoiceLocationClues,
@@ -25,6 +25,17 @@ const SCHEDULED = {
     time_zone: "Asia/Taipei",
   },
 };
+
+// The spoken date is fixed, so the clock is too: the day before the pickup.
+beforeAll(() => {
+  vi.useFakeTimers({
+    toFake: ["Date"],
+    now: new Date("2026-12-24T09:30:00+08:00"),
+  });
+});
+afterAll(() => {
+  vi.useRealTimers();
+});
 
 describe("the readback does not repeat the address", () => {
   it.each<[string, VoiceLocationClues, string]>([

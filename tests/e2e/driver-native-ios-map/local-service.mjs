@@ -16,6 +16,7 @@ import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { inflateSync } from "node:zlib";
 
@@ -866,6 +867,21 @@ const MAPS_LAUNCH_LINE =
 const MAPS_LAUNCH_URL_LINE =
   /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\S+\s+Maps\[\d+:[^\]]+\]\s+\[com\.apple\.Maps:MapsLaunch\].*(?:_openURL:|taskForURL)\s+/;
 
+/** The log has no time zone: it is the local time of the Mac it runs on. */
+function logLineTime(line) {
+  const at = new Date(line.slice(0, 23).replace(" ", "T"));
+  return Number.isNaN(at.getTime()) ? null : at;
+}
+
+/** When Apple Maps itself logged that it was opening a URL, in log order. */
+export function findAppleMapsLaunches(streamText) {
+  return streamText
+    .split(/\r?\n/)
+    .filter((line) => MAPS_LAUNCH_URL_LINE.test(line))
+    .map((line) => logLineTime(line)?.toISOString())
+    .filter(Boolean);
+}
+
 function parseMapsUrl(candidate) {
   try {
     const parsed = new URL(candidate);
@@ -890,16 +906,19 @@ function parseMapsUrl(candidate) {
 /**
  * Extracts Apple Maps launch destination strictly from `Maps[pid:tid]
  * [com.apple.Maps:MapsLaunch]` `_openURL:` / `taskForURL` lines (or Apple Maps'
- * own sandbox container). Ignores log filter headers and lines emitted by any
- * other process.
+ * own sandbox container). Ignores log filter headers, lines emitted by any
+ * other process and, when `since` is given, lines logged before that time.
  */
 export function parseAppleNavigationProbe({
   streamText = "",
   logText = "",
   hierarchyText = "",
   mapsContainer = "",
+  since = null,
 } = {}) {
-  const allLines = `${streamText}\n${logText}`.split(/\r?\n/);
+  const allLines = `${streamText}\n${logText}`
+    .split(/\r?\n/)
+    .filter((line) => !since || logLineTime(line) >= new Date(since));
   const mapsLaunchUrlLines = allLines.filter((line) =>
     MAPS_LAUNCH_URL_LINE.test(line),
   );
@@ -1086,6 +1105,12 @@ const isGoogleNavRequest = (event) =>
   event.path === "/maps/dir/" &&
   event.status === 200;
 
+const isAppleNavTap = (event) =>
+  event.caller === "flow" && event.path === "tap_apple_nav";
+
+const isAppleLaunchSignal = (event) =>
+  event.caller === "simulator" && event.path === "apple_launch";
+
 const isAppleNavObservation = (event) =>
   event.caller === "simulator" && event.path === "apple_nav";
 
@@ -1190,6 +1215,12 @@ function checkNavigationGoogleMaps(events) {
 function checkNavigationAppleMaps(events) {
   const read = reader(events);
   const tap = read.mark("tap_apple_nav");
+  // Only that Apple Maps started; the destination is judged on `observation`.
+  const launch = read.need(
+    "Apple Maps start signal after tapping Apple navigation",
+    tap,
+    isAppleLaunchSignal,
+  );
   const observation = read.need(
     "Apple Maps launch observation after tapping Apple navigation",
     tap,
@@ -1229,7 +1260,7 @@ function checkNavigationAppleMaps(events) {
       );
     }
   }
-  return finish(read, { tap, observation });
+  return finish(read, { tap, launch, observation });
 }
 
 function checkTripMissingCoordinatesAndAction(events) {
@@ -1326,6 +1357,23 @@ export function checkScenario(name, events, options = {}) {
 
 /* ----------------------------------------------------------------- receipt */
 
+/** How long Apple Maps took to start. Reported only: no verdict uses it. */
+function measureAppleMapsLaunch(events) {
+  const own = events.filter(
+    (event) => event.scenario === "navigation_apple_maps",
+  );
+  const tap = own.find(isAppleNavTap);
+  const launch = own.find(isAppleLaunchSignal);
+  if (!tap || !launch) return null;
+  const { launchedAt } = launch.note;
+  return {
+    tapAt: tap.at,
+    launchedAt,
+    signalledAt: launch.at,
+    secondsAfterTap: (Date.parse(launchedAt) - Date.parse(tap.at)) / 1000,
+  };
+}
+
 export function buildReceipt({ build, ui = {}, events = [], markers = null }) {
   const variant = build?.variant ?? "unknown";
   const variantValid = BUILD_VARIANTS.includes(variant);
@@ -1365,6 +1413,7 @@ export function buildReceipt({ build, ui = {}, events = [], markers = null }) {
       dropoffFound: false,
       passed: false,
     },
+    appleMapsLaunch: measureAppleMapsLaunch(events),
     notVerified: { ...NOT_VERIFIED },
     scenarios,
     passed: variantValid && scenarios.every((scenario) => scenario.passed),
@@ -1375,6 +1424,7 @@ export function buildReceipt({ build, ui = {}, events = [], markers = null }) {
 
 export function createLocalService({
   now = () => new Date(),
+  // Below the 5 minutes after which Maestro 2.13.0 gives up on a request.
   waitMs = 180_000,
 } = {}) {
   const events = [];
@@ -1766,6 +1816,7 @@ export function createLocalService({
   }
 
   const waits = {
+    apple_launch: (own) => own.some(isAppleLaunchSignal),
     google_nav: (own) => own.some(isGoogleNavRequest),
     registered: (own) => own.some(isRegisterSuccess),
     trip_loaded: (own) =>
@@ -1776,13 +1827,40 @@ export function createLocalService({
       ),
   };
 
+  /** What the simulator may report. A null note is refused and not recorded. */
+  const observe = {
+    apple_nav: (body) => ({
+      openedApp: typeof body.openedApp === "string" ? body.openedApp : null,
+      url: typeof body.url === "string" ? body.url : null,
+      latitude:
+        typeof body.latitude === "number" && Number.isFinite(body.latitude)
+          ? body.latitude
+          : null,
+      longitude:
+        typeof body.longitude === "number" && Number.isFinite(body.longitude)
+          ? body.longitude
+          : null,
+      dirflg: typeof body.dirflg === "string" ? body.dirflg : null,
+      source: typeof body.source === "string" ? body.source : "unknown",
+    }),
+    // Counts only from the tap on, so an earlier Apple Maps start proves nothing.
+    apple_launch: (body) => {
+      const tap = events.find(
+        (event) => event.scenario === scenario && isAppleNavTap(event),
+      );
+      const launchedAt = Date.parse(body.launchedAt);
+      if (!tap || !(launchedAt >= Date.parse(tap.at))) return null;
+      return { launchedAt: new Date(launchedAt).toISOString() };
+    },
+  };
+
   function handleControl(request, response) {
     const reply = (status, body) =>
       send(response, null, status, json, JSON.stringify(body));
     const url = new URL(request.url ?? "/", "http://127.0.0.1");
     const [, action, name] = url.pathname.split("/");
 
-    if (request.method === "POST" && action === "observe" && name === "apple_nav") {
+    if (request.method === "POST" && action === "observe" && observe[name]) {
       const chunks = [];
       request.on("data", (chunk) => chunks.push(chunk));
       request.on("end", () => {
@@ -1794,30 +1872,18 @@ export function createLocalService({
           reply(400, { error: "invalid_json" });
           return;
         }
-        const event = record(
-          "simulator",
-          request,
-          { pathname: "apple_nav", searchParams: new URLSearchParams() },
-          "control",
-        );
-        event.status = 200;
-        event.note = {
-          openedApp:
-            typeof body.openedApp === "string" ? body.openedApp : null,
-          url: typeof body.url === "string" ? body.url : null,
-          latitude:
-            typeof body.latitude === "number" && Number.isFinite(body.latitude)
-              ? body.latitude
-              : null,
-          longitude:
-            typeof body.longitude === "number" &&
-            Number.isFinite(body.longitude)
-              ? body.longitude
-              : null,
-          dirflg: typeof body.dirflg === "string" ? body.dirflg : null,
-          source: typeof body.source === "string" ? body.source : "unknown",
-        };
-        reply(200, { observed: true });
+        const note = observe[name](body);
+        if (note) {
+          const event = record(
+            "simulator",
+            request,
+            { pathname: name, searchParams: new URLSearchParams() },
+            "control",
+          );
+          event.status = 200;
+          event.note = note;
+        }
+        reply(200, { observed: note !== null });
       });
       return;
     }
@@ -1945,13 +2011,44 @@ function writeReceiptCli([buildFile, uiFile, eventsFile, markersFile, receiptFil
   if (!receipt.passed) process.exitCode = 1;
 }
 
-function probeAppleNavCli([
+/**
+ * Follows the simulator log while the flow waits, and tells the service once
+ * Apple Maps has opened a URL after the tap. Runs until then or until stopped.
+ */
+async function watchAppleLaunchCli([streamFile, control]) {
+  let reported = 0;
+  for (;;) {
+    const launches = existsSync(streamFile)
+      ? findAppleMapsLaunches(readFileSync(streamFile, "utf8"))
+      : [];
+    for (const launchedAt of launches.slice(reported)) {
+      const response = await fetch(`${control}/observe/apple_launch`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ launchedAt }),
+      });
+      const { observed } = await response.json();
+      console.log(`apple-launch: ${launchedAt} observed=${observed}`);
+      if (observed) return;
+      reported += 1;
+    }
+    await sleep(250);
+  }
+}
+
+async function probeAppleNavCli([
   streamFile,
   logFile,
   hierarchyFile,
   mapsContainer,
   outFile,
+  control,
 ]) {
+  const events = await (await fetch(`${control}/events`)).json();
+  const tap = events.find(
+    (event) =>
+      event.scenario === "navigation_apple_maps" && isAppleNavTap(event),
+  );
   const readText = (p) =>
     p && p !== "-" && existsSync(p) ? readFileSync(p, "utf8") : "";
   const payload = parseAppleNavigationProbe({
@@ -1959,6 +2056,7 @@ function probeAppleNavCli([
     logText: readText(logFile),
     hierarchyText: readText(hierarchyFile),
     mapsContainer: mapsContainer && mapsContainer !== "-" ? mapsContainer : "",
+    since: tap?.at,
   });
   writeFileSync(outFile, `${JSON.stringify(payload, null, 2)}\n`);
   console.log(
@@ -1973,7 +2071,8 @@ if (
   const [command, ...rest] = process.argv.slice(2);
   if (command === "serve") await serve(process.env);
   else if (command === "inspect-markers") inspectMarkersCli(rest);
-  else if (command === "probe-apple-nav") probeAppleNavCli(rest);
+  else if (command === "watch-apple-launch") await watchAppleLaunchCli(rest);
+  else if (command === "probe-apple-nav") await probeAppleNavCli(rest);
   else if (command === "receipt") writeReceiptCli(rest);
   else if (command === "hosts-api") console.log(API_HOSTS.join("\n"));
   else if (command === "hosts-nav") console.log(POST_BUILD_HOSTS.join("\n"));
@@ -1984,7 +2083,7 @@ if (
   else if (command === "scenarios") console.log(Object.keys(SCENARIOS).join("\n"));
   else {
     console.error(
-      "usage: local-service.mjs serve|inspect-markers|probe-apple-nav|receipt|hosts-api|hosts-nav|hosts-cert|scenarios",
+      "usage: local-service.mjs serve|inspect-markers|watch-apple-launch|probe-apple-nav|receipt|hosts-api|hosts-nav|hosts-cert|scenarios",
     );
     process.exitCode = 2;
   }

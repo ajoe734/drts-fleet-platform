@@ -1,4 +1,5 @@
 "use client";
+import { usePassengerMessages } from "../../lib/i18n";
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import {
@@ -7,11 +8,13 @@ import {
   stopDemo,
   subscribeDemo,
 } from "../../lib/demo/store";
-import { DEMO_T as T } from "../../lib/demo/translations";
+
 import { P5 } from "../auth/ui";
 import { useTrialMode } from "../review-demo/review-context";
 
 export function DemoBanner() {
+  const { demoLocal: T } = usePassengerMessages();
+
   const trial = useTrialMode();
   const [demo, setDemo] = useState(false);
   useEffect(() => {

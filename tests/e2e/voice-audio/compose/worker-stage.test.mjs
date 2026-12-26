@@ -92,7 +92,7 @@ const TIMEOUTS = Object.freeze({
   acquireMs: 280_000,
   callMs: 45_000,
   drainMs: 10_000,
-  releaseMs: 25_000, // ../run.mjs today.
+  releaseMs: 35_000,
 });
 
 let sequence = 0;
@@ -1339,7 +1339,7 @@ test("real child processes are started, stopped and judged", async (t) => {
   );
 });
 
-test("run.mjs still refuses a valid request with missing_stage", () => {
+test("run.mjs still refuses a valid request, now at the provider stage", () => {
   const input = (name, value) => {
     const path = join(scratch, name);
     writeFileSync(path, JSON.stringify(value));
@@ -1365,5 +1365,6 @@ test("run.mjs still refuses a valid request with missing_stage", () => {
   const report = JSON.parse(stdout);
   assert.equal(report.status, "blocked");
   assert.equal(report.firstFailure.reason, "missing_stage");
+  assert.equal(report.firstFailure.stageId, "provider");
   assert.deepEqual([report.liveAuthorized, report.livePasses], [false, 0]);
 });

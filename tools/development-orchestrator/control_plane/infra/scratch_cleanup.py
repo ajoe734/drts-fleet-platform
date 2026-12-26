@@ -46,6 +46,7 @@ from typing import Any, Callable, Iterable
 from common import canonical_workspace_root, config_path, parse_iso_utc, utc_now, write_activity_log
 from control_plane.domain.task_records import _task_is_open
 from control_plane.domain.worker_lifecycle import ACTIVE_WORKER_STATUSES
+from control_plane.infra.docker_volumes import docker_volume_settings
 
 RUN_DIR_PREFIX = "orch-"
 RUN_DIR_PATTERN = re.compile(r"orch-[0-9a-f]{10}")
@@ -114,6 +115,7 @@ def scratch_cleanup_settings(config: dict[str, Any]) -> dict[str, Any]:
     else:
         extra_list = []
     settings["exclude"] = [*DEFAULT_EXCLUDE, *extra_list]
+    settings["docker_volumes"] = docker_volume_settings(settings.get("docker_volumes"))
     return settings
 
 
@@ -192,21 +194,29 @@ def _collect_report(config: dict[str, Any], record: dict[str, Any]) -> bool:
     record["report_stamp"] = stamp
     report = json.loads(path.read_text(encoding="utf-8"))
     record["last_report"] = report
-    if report.get("removed") or report.get("errors"):
+    volumes = report.get("docker_volumes") or {}
+    if report.get("removed") or report.get("errors") or volumes.get("removed") or volumes.get("errors"):
+        message = (
+            f"Reclaimed {report.get('removed')} leftover scratch entr(ies), "
+            f"{int(report.get('bytes') or 0) / (1024 ** 3):.1f} GB"
+        )
+        if volumes:
+            message += (
+                f"; {volumes.get('removed')} unnamed Docker volume(s), "
+                f"{int(volumes.get('bytes') or 0) / (1024 ** 3):.1f} GB"
+            )
         write_activity_log(
             config,
             {
                 "type": "scratch_cleanup",
-                "message": (
-                    f"Reclaimed {report.get('removed')} leftover scratch entr(ies), "
-                    f"{int(report.get('bytes') or 0) / (1024 ** 3):.1f} GB"
-                ),
+                "message": message,
                 "removed": report.get("removed"),
                 "archived": report.get("archived"),
                 "bytes": report.get("bytes"),
                 "kept": report.get("kept"),
                 "errors": report.get("errors"),
                 "truncated": report.get("truncated"),
+                "docker_volumes": report.get("docker_volumes"),
             },
         )
     return True

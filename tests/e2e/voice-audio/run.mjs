@@ -9,6 +9,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { createIsolatedStageFactories } from "./compose/isolated-wiring.mjs";
 import { createLifecycleCancellation } from "./compose/lifecycle.mjs";
 import {
   EXIT_CODES,
@@ -17,20 +18,22 @@ import {
 } from "./compose/run-harness.mjs";
 import { EvidenceError } from "./evidence/format.mjs";
 
-// VOICE-E2E-COMPOSE-001 fills in the real stage factories and call driver.
-// Until then every valid request is refused with `missing_stage`.
-const wiring = {
-  stageFactories: {},
+// Starting a call still needs the `provider` stage and `driveCall`, the next part
+// of VOICE-E2E-COMPOSE-001. Until then every valid request is refused with
+// `missing_stage` at `provider`, before a stage factory is called.
+export const wiring = Object.freeze({
+  stageFactories: Object.freeze({ ...createIsolatedStageFactories() }),
   driveCall: undefined,
-  // Worst case 180 + 10 * 60 + 10 + 4 * 25 = 890 s, inside the 900 s limit of
-  // the execution envelope in tools/voice-d2-live-provider.
-  timeouts: {
-    acquireMs: 180_000,
-    callMs: 60_000,
+  // Worst case 280 + 10 * 45 + 10 + 4 * 35 = 880 s, inside the 900 s limit of
+  // the execution envelope in tools/voice-d2-live-provider. The basis of each
+  // limit is in compose/README.md, "Time limits".
+  timeouts: Object.freeze({
+    acquireMs: 280_000,
+    callMs: 45_000,
     drainMs: 10_000,
-    releaseMs: 25_000,
-  },
-};
+    releaseMs: 35_000,
+  }),
+});
 
 function readJson(path, option) {
   try {

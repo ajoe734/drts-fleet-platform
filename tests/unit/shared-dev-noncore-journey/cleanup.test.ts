@@ -28,6 +28,13 @@ const perRole = (value: (role: string) => string) =>
 type Answer = { status?: number; data?: unknown; code?: string };
 type Handler = (call: { body: Data; bearer: string }) => Answer | undefined;
 
+const plannedArea = {
+  areaCode: "SIM_NONCORE_CITY_RUN",
+  geometry: { type: "circle", center: { lat: 25, lng: 121 }, radiusMeters: 9 },
+  effectiveUntil: "2026-12-25T02:00:00.000Z",
+  metadata: { fixture: true },
+};
+
 /** State one finished journey leaves on the API, plus per-route faults. */
 class LeftBehind {
   sha = "a".repeat(40);
@@ -62,6 +69,26 @@ class LeftBehind {
   /** Lives 30 days, so it can outlast the device's access token. */
   refreshable = true;
   offline = false;
+  products: Data[] = [
+    {
+      serviceProductId: "SVP-1",
+      serviceProductType: "credit_card_airport_transfer",
+      active: true,
+      timing: "reservation",
+      updatedAt: "t1",
+    },
+    {
+      serviceProductId: "SVP-2",
+      serviceProductType: "travel_agency_transfer",
+      active: true,
+      timing: "reservation",
+      updatedAt: "t1",
+    },
+  ];
+  areas: Data[] = [
+    { ...plannedArea, serviceAreaId: "area-own", status: "active" },
+    { ...plannedArea, areaCode: "OTHER", serviceAreaId: "x", status: "active" },
+  ];
   calls: string[] = [];
   faults: Record<string, Handler> = {};
 
@@ -145,6 +172,22 @@ class LeftBehind {
       });
       return {};
     }
+    if (key === "GET /api/admin/service-products")
+      return { data: { items: this.products } };
+    if ((m = key.match(/^PUT .*service-products\/([^/]+)$/))) {
+      const product = this.products.find(
+        (item) => item.serviceProductId === m![1],
+      )!;
+      Object.assign(product, body, { updatedAt: "t2" });
+      return { data: { resourceId: m[1] } };
+    }
+    if (key === "GET /api/service-area/definitions")
+      return { data: { serviceAreas: this.areas } };
+    if ((m = key.match(/service-areas\/([^/]+)\/retire$/))) {
+      const area = this.areas.find((item) => item.serviceAreaId === m![1])!;
+      Object.assign(area, { status: "retired", effectiveUntil: "now" });
+      return { data: { serviceArea: area } };
+    }
     if (key === "POST /api/partner/ingress/handoff")
       return {
         data: {
@@ -225,6 +268,17 @@ const ledger = (change: (state: Ledger) => void = () => undefined) => {
   state.orders = [
     { orderId: "order-done", bookingId: "b1", entrySlug: "sim-travel" },
   ];
+  const after = new LeftBehind().products[1]!;
+  state.products = [
+    {
+      serviceProductType: "travel_agency_transfer",
+      serviceProductId: "SVP-2",
+      before: { ...after, active: false, updatedAt: "t0" },
+      change: { active: true, timing: "reservation" },
+      after,
+    },
+  ];
+  state.areas = [{ serviceAreaId: "area-own", planned: plannedArea }];
   change(state);
   return new LedgerStore(state, null);
 };
@@ -267,6 +321,40 @@ describe("complete cleanup", () => {
     expect(left.keys.every((key) => key.status === "revoked")).toBe(true);
     expect(left.entries.every((entry) => !entry.activeFlag)).toBe(true);
     expect([...left.active]).toEqual([]);
+    expect(left.products.map((item) => item.active)).toEqual([true, false]);
+    expect(left.areas.map((item) => item.status)).toEqual([
+      "retired",
+      "active",
+    ]);
+    expect(receipt.settings).toMatchObject([
+      {
+        ref: "travel_agency_transfer",
+        action: "enabled",
+        before: { active: false },
+        during: { active: true },
+        readback: { active: false },
+        restored: true,
+        remains: null,
+      },
+      {
+        ref: "SIM_NONCORE_CITY_RUN",
+        action: "created",
+        before: null,
+        readback: { status: "retired" },
+        restored: true,
+      },
+    ]);
+    // Access ends before the settings go back.
+    expect(
+      receipt.steps
+        .map(({ step }) => step)
+        .filter((step) => /^(entry|area|product)/.test(step)),
+    ).toEqual([
+      "entry-deactivated",
+      "entry-deactivated",
+      "area-retired",
+      "product-restored",
+    ]);
     // Admin is needed by all other steps, so it goes last.
     expect(receipt.steps.at(-1)).toEqual({
       step: "session-revoked",
@@ -298,7 +386,7 @@ describe("complete cleanup", () => {
       left,
       new LedgerStore(emptyLedger("sim-run", TENANT), null),
     );
-    expect(receipt).toEqual({ result: "clean", steps: [] });
+    expect(receipt).toEqual({ result: "clean", steps: [], settings: [] });
     expect(left.calls).toEqual([]);
   });
 
@@ -431,6 +519,12 @@ describe("failed cleanup", () => {
         "credentials-revoked CLEANUP_SESSION_MISSING",
         "entry-deactivated CLEANUP_SESSION_MISSING",
       ]),
+      "area-retired CLEANUP_SESSION_MISSING",
+      "product-restored CLEANUP_SESSION_MISSING",
+    ]);
+    expect(receipt.settings.map((item) => item.restored)).toEqual([
+      false,
+      false,
     ]);
     // What does not need Admin is still done.
     expect(result("order-terminal", "order-open")).toBe("done");
@@ -514,6 +608,11 @@ describe("failed cleanup", () => {
       "POST /api/auth/driver/device/invite/revoke",
       "CLEANUP_DEVICE_STILL_ACTIVE",
     ],
+    [
+      "POST /api/service-area/admin/service-areas/area-own/retire",
+      "CLEANUP_AREA_STILL_ACTIVE",
+    ],
+    ["PUT /api/admin/service-products/SVP-2", "CLEANUP_PRODUCT_NOT_RESTORED"],
   ])(
     "does not believe an accepted %s without its effect",
     async (key, code) => {
@@ -570,6 +669,111 @@ describe("failed cleanup", () => {
     expect(left.calls.some((call) => call.endsWith("order-open/cancel"))).toBe(
       false,
     );
+  });
+
+  it.each<[string, (left: LeftBehind) => unknown, string, string]>([
+    [
+      "a product with another value",
+      (left) => (left.products[1]!.timing = "realtime"),
+      "product-restored",
+      "CLEANUP_PRODUCT_CHANGED_BY_OTHERS",
+    ],
+    [
+      "a product that was saved again unchanged",
+      (left) => (left.products[1]!.updatedAt = "t9"),
+      "product-restored",
+      "CLEANUP_PRODUCT_CHANGED_BY_OTHERS",
+    ],
+    [
+      "an area with another end",
+      (left) => (left.areas[0]!.effectiveUntil = null),
+      "area-retired",
+      "CLEANUP_AREA_CHANGED_BY_OTHERS",
+    ],
+    [
+      "a product that is no longer listed",
+      (left) => left.products.pop(),
+      "product-restored",
+      "CLEANUP_PRODUCT_NOT_FOUND",
+    ],
+    [
+      "an area that is no longer listed",
+      (left) => left.areas.shift(),
+      "area-retired",
+      "CLEANUP_AREA_NOT_FOUND",
+    ],
+  ])("leaves %s alone and names it", async (_name, change, step, code) => {
+    const left = new LeftBehind();
+    change(left);
+    const { products, areas } = structuredClone({
+      products: left.products,
+      areas: left.areas,
+    });
+    const { receipt, problems } = await clean(left);
+    expect(receipt.result).toBe("incomplete");
+    expect(problems.map((item) => [item.step, item.code])).toEqual([
+      [step, code],
+    ]);
+    const product = step === "product-restored";
+    const failed = receipt.settings.filter((item) => !item.restored);
+    expect(failed.map((item) => item.ref)).toEqual([
+      product ? "travel_agency_transfer" : "SIM_NONCORE_CITY_RUN",
+    ]);
+    if (product) expect(left.products).toEqual(products);
+    else expect(left.areas).toEqual(areas);
+    // The receipt shows the value that stays, and nothing else is kept back.
+    expect(failed[0]!.readback).toEqual(
+      code.endsWith("NOT_FOUND")
+        ? null
+        : product
+          ? products[1]
+          : expect.objectContaining({ effectiveUntil: null }),
+    );
+    expect([...left.active]).toEqual([]);
+  });
+
+  it("restores once when the answer to the restore is lost", async () => {
+    const left = new LeftBehind();
+    for (const [route, change] of [
+      [
+        "PUT /api/admin/service-products/SVP-2",
+        () => Object.assign(left.products[1]!, { active: false }),
+      ],
+      [
+        "POST /api/service-area/admin/service-areas/area-own/retire",
+        () => (left.areas[0]!.status = "retired"),
+      ],
+    ] as const)
+      left.faults[route] = () => {
+        change();
+        throw new TypeError("fetch failed");
+      };
+    const { receipt, result } = await clean(left);
+    expect(receipt.result).toBe("clean");
+    expect(result("product-restored", "travel_agency_transfer")).toBe(
+      "already_done",
+    );
+    expect(receipt.settings.map((item) => item.restored)).toEqual([true, true]);
+    expect(
+      left.calls.filter((call) => /\/retire$|^PUT /.test(call)),
+    ).toHaveLength(2);
+  });
+
+  it("does not take somebody else's new product for its own", async () => {
+    const left = new LeftBehind();
+    // This run's own creation was refused: the type was already there.
+    const store = ledger((state) => {
+      Object.assign(state.products[0]!, {
+        serviceProductId: null,
+        before: null,
+        change: { active: true, description: "SIM this run" },
+        after: null,
+      });
+    });
+    expect((await clean(left, store)).problems.map(({ code }) => code)).toEqual(
+      ["CLEANUP_PRODUCT_CHANGED_BY_OTHERS"],
+    );
+    expect(left.products[1]!.active).toBe(true);
   });
 
   it("reports the steps its time budget left out", async () => {
@@ -673,13 +877,17 @@ describe("private ledger and command", () => {
       "[noncore] ENVIRONMENT_MISSING cleanup missing=NONCORE_LEDGER_PATH\n",
     );
     expect(command({ NONCORE_LEDGER_PATH: path }).status).toBe(0);
-    expect(await written()).toEqual({ result: "clean", steps: [] });
+    expect(await written()).toEqual({
+      result: "clean",
+      steps: [],
+      settings: [],
+    });
 
     await ledger().update(() => undefined);
     await writeFile(path, JSON.stringify(ledger().state));
     const failed = command({ NONCORE_LEDGER_PATH: path });
     expect(failed.status).toBe(1);
-    expect(await written()).toEqual({
+    expect(await written()).toMatchObject({
       result: "incomplete",
       steps: [
         {
@@ -688,6 +896,10 @@ describe("private ledger and command", () => {
           result: "failed",
           code: "ENVIRONMENT_MISSING",
         },
+      ],
+      settings: [
+        { ref: "travel_agency_transfer", readback: null, restored: false },
+        { ref: "SIM_NONCORE_CITY_RUN", readback: null, restored: false },
       ],
     });
     // Only add-mask commands may carry a credential.

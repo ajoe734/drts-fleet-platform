@@ -175,9 +175,9 @@ function fixture(t) {
     candidate_sha: candidate,
     ua_version: "2.17",
     pbx_package_sha256:
-      "77a9f65f480c41d05183e7b51cb77bfdb9313c67712ce746161cbbf42964baa7",
+      "778615daaa40e3e26dbf7d85e758fb3d6e4b86496fb0458bcd998213c67e54b6",
     pbx_package_manifest_sha256:
-      "38b941471bc23900be82f14260be7a832360c8ea822aad417d6a07eb173dbdbb",
+      "be4d453789ac736f162260d6fea869b48a1819c2fe47137fa64c8c924a122958",
     timerfd_sha256:
       "6f23b7da49173766de39cfb99009ea89a4f59ba22091501624fef0b0b4d2ada9",
     mode: "no-return",
@@ -316,8 +316,24 @@ test("rejects conflicting baseline results and linked evidence", (t) => {
   assert.throws(check, /invalid evidence/);
 });
 
-test("requires the authorized full candidate, actual UA version and all #3866 pins", (t) => {
-  const { root, run } = fixture(t);
+test("requires the authorized full candidate, actual UA version and every pin of the current package", (t) => {
+  const { root, run, check } = fixture(t);
+  check();
+  // The 41-module package was pinned here before. Its timerfd module is the same file.
+  const old = {
+    pbx_package_sha256:
+      "77a9f65f480c41d05183e7b51cb77bfdb9313c67712ce746161cbbf42964baa7",
+    pbx_package_manifest_sha256:
+      "38b941471bc23900be82f14260be7a832360c8ea822aad417d6a07eb173dbdbb",
+  };
+  for (const [key, value] of Object.entries(old)) {
+    for (const change of [old, { [key]: value }]) {
+      assert.throws(
+        () => verifyNoReturnEvidence(root, candidate, { ...run, ...change }),
+        /Missing or wrong pbx_package/,
+      );
+    }
+  }
   for (const sha of ["", "0".repeat(40), "abcdef123", "A".repeat(40)]) {
     assert.throws(
       () => verifyNoReturnEvidence(root, sha, { ...run, candidate_sha: sha }),

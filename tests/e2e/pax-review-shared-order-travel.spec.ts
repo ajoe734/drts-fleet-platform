@@ -17,8 +17,12 @@ test("normal insurance Partner booking is ordinarily assigned, genuinely Driver-
   await runNormalPartnerJourney(browser, info, "insurance_replacement_vehicle");
 });
 
-test("all declared travel legs, batches and vehicles complete through ordinary Partner Ops Driver journeys before the same scoped group completes", async ({
-  browser,
-}, info) => {
-  await runNormalPartnerTravelGroupJourney(browser, info);
-});
+// Six concurrent Ops dispatch pages use up the Ops read limit for five minutes.
+// The noncore config runs the tagged case after every other journey.
+test(
+  "all declared travel legs, batches and vehicles complete through ordinary Partner Ops Driver journeys before the same scoped group completes",
+  { tag: "@runs-last" },
+  async ({ browser }, info) => {
+    await runNormalPartnerTravelGroupJourney(browser, info);
+  },
+);
