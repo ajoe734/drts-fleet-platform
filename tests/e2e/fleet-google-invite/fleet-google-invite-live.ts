@@ -350,6 +350,16 @@ export async function runFleetGoogleInviteLiveCommand(
       print(
         `invitation_accepted=${receipt.invitationAccept ? "yes" : "no"} ordinary_google_login=${receipt.ordinaryGoogleLogin ? "yes" : "no"}`,
       );
+      const diagnostics = receipt.denialReadback;
+      if (diagnostics) {
+        print(`fleet_window_denials=${diagnostics.status} count=${diagnostics.events.length}`);
+        for (const event of diagnostics.events) {
+          print(`fleet_denial=${JSON.stringify(event)}`);
+        }
+        for (const request of diagnostics.requests) {
+          print(`fleet_auth_request=${JSON.stringify(request)}`);
+        }
+      }
     } else if (receipt.action === "deactivate") {
       print(
         `Deactivate outcome: ${receipt.outcome} (already_disabled=${receipt.alreadyDisabled ? "true" : "false"}, verified_disabled=${receipt.verifiedDisabled ? "true" : "false"}).`,

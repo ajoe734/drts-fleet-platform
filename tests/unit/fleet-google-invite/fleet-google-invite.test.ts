@@ -244,6 +244,7 @@ function makeEvent(overrides: Partial<SecurityEventItem> = {}): SecurityEventIte
     eventType: "fleet_staff_invitation.accepted",
     eventFamily: "auth",
     outcome: "success",
+    reasonCode: null,
     actorId: PRINCIPAL_ID,
     actorType: "partner_user",
     subjectIdHash: SUB_HASH,
@@ -1254,7 +1255,7 @@ describe("runReadbackAction", () => {
     }).api;
   }
 
-  function makeDenial(overrides: Partial<SecurityEventItem> & { reasonCode?: string } = {}) {
+  function makeDenial(overrides: Partial<SecurityEventItem> = {}) {
     return {
       ...makeEvent({
         actorId: null,
@@ -1634,7 +1635,7 @@ describe("runReadbackAction", () => {
       endIso: "2026-12-26T16:15:00.000Z",
     });
     expect(apiFilter).toContain('resource.labels.service_name="drts-dev-api"');
-    expect(apiFilter).toContain("/api/auth/(partner/login|partner/callback-session|session)");
+    expect(apiFilter).toContain("/api/auth/(partner/login|partner/invitation-login|partner/callback-session|session)");
 
     const rawFull = Array.from({ length: CLOUD_RUN_LOG_LIMIT }, (_, i) => ({
       insertId: `log_${i}`,
