@@ -128,7 +128,8 @@ test("OpenAI GA includes compute, TTS and both R06 sessions", () => {
     liveAuthorized: false,
     reason: null,
     sessions: 3,
-    reservedUsdMicros: 606651,
+    // Three sessions, but each of the two R06 conversations is held for 120 s.
+    reservedUsdMicros: 986650,
   });
 });
 
@@ -315,10 +316,11 @@ test("compute-only, shared boot, absent TTS, missing prepared quotas and masked 
     ["VA-C07"],
     ["VA-G08"],
     ["VA-R06", "VA-B06"],
-    [...D2_CASE_IDS],
   ]) {
     rejected(evaluate(proposedRun(cases)), "budget_unverified");
   }
+  // All cases together need more Gemini sessions than one run may open.
+  rejected(evaluate(proposedRun([...D2_CASE_IDS])), "budget_exhausted");
 });
 
 test("sensitive and out-of-scope output is rejected without echoing data or field names", () => {
