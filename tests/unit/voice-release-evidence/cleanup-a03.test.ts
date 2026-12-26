@@ -36,6 +36,33 @@ const examples = {
   template: "fetch(`${session}/handoffs`)",
   wrongId: 'fetch("sessions/:sessionId/handoffs/pbx-dial-origin")',
   generic: '@Post(\n "sessions/:sessionId/handoffs/"\n) async old() {}',
+  compat: "requestHandoff = this.executeToolCall;",
+  client:
+    "export class VoiceApiClient { /* requestHandoff */ executeToolCall() {} }",
+  caller: `import { createCallbackFixture } from "../voice-r03-callback-recipient-20261210/callback-fixture";
+async function check(client: VoiceApiClient) {
+  const h = await createCallbackFixture({});
+  await h.requestHandoff();
+  await client.requestHandoff();
+  { const h: VoiceApiClient = client; await h["requestHandoff"](); }
+}`,
+  port: `async function requestHandoff(service) { return service.enqueueWaitingHandoff({}); }
+export class VoiceHandoffToolPorts {
+  executeHandoffTool() { return requestHandoff(this.handoffService); }
+}`,
+  coordination:
+    "export interface VoiceHandoffCoordinationPort { requestHandoff(): void; }",
+  callback: `export async function createCallbackFixture() {
+  async function requestHandoff() { return execute({name: "request_handoff"}); }
+  return { requestHandoff };
+}`,
+  comparison: 'if (resource === "handoffs") sessionClient.post("handoffs");',
+  nestedComparison:
+    'if (seg[2] !== "handoffs" || seg[3] !== handoffId) return null;',
+  negativeEndpoint:
+    'const cases = {"an endpoint that runs no tool": { request: { endpoint: "handoffs" } }};',
+  routeRoot:
+    "apps/ops-console-web/app/api/callcenter/voice/sessions/[sessionId]/handoffs/",
   env: "LeGaCy_VoiCe_MODE=private-marker",
   flag: 'const cfg = process.env["Voice_Engine_V2"]',
   yaml: "env: {INTENT_ROUTING_ENABLED: true}",
@@ -44,6 +71,15 @@ const examples = {
     '/** DRTS_REALTIME_TOOLS */\nexport const target = "INSERT INTO voice.intent";',
   doc: "歷史版本已移除 VoiceIntentRouter",
   runbook: "export VOICE_ENGINE_V1=private-marker",
+  instructions:
+    "## 使用方式\n- `POST /callcenter/voice/sessions/:sessionId/handoffs`",
+  settings: "```yaml\nenv:\n  VOICE_ENGINE_V1: true\n```",
+  history:
+    "歷史版本已移除 `POST /callcenter/voice/sessions/:sessionId/handoffs` 和 `VOICE_ENGINE_V1: true`",
+  comment: "enabled: true # VOICE_ENGINE_V1 removed",
+  quoted: `value: "private-marker # VOICE_ENGINE_V1" # VOICE_ENGINE_V2 removed
+other: 'it''s # VOICE_ENGINE_V1'
+VOICE_ENGINE_V2: true # VOICE_ENGINE_V1 removed`,
   otp: 'const legacyChallengeRef = "chal_legacy_voice_otp";',
   damage: "function VoiceLanguageRouter( {",
 };
@@ -150,6 +186,27 @@ it("checks original and disposition rows, manifest coverage and non-comment obse
   );
 });
 
+it.each([
+  "**待確認**：尚未處置",
+  "__TBD__ pending review",
+  "`TODO` pending review",
+])("rejects a disposition marked %s without crediting removal", (text) => {
+  const files = fixture();
+  files.set(
+    dispositionFile,
+    files
+      .get(dispositionFile)!
+      .replace(
+        /(I03 \| D \| VCS-DEMO-001 \| )evidence private-marker/,
+        "$1" + text,
+      ),
+  );
+  const { issues, rows } = auditInventory(files);
+  expect(issues).toEqual(["I03:disposition"]);
+  expect(rows.find((row) => row.id === "I03")?.disposition).toBeNull();
+  expect(rows.find((row) => row.id === "I04")?.disposition).toEqual(["remove"]);
+});
+
 it("reports an empty frontend root and unresolved expression in a route decorator", () => {
   const files = fixture();
   files.delete("apps/ops-console-web/components/a.tsx");
@@ -164,6 +221,135 @@ it("reports an empty frontend root and unresolved expression in a route decorato
     "empty_source_root:apps/ops-console-web/components/",
     expect.stringMatching(/^unresolved_registration:/),
   ]);
+});
+
+const client = "apps/voice-media-worker/src/server/voice-api-client.ts";
+it.each([client, controller])(
+  "reports the compat alias on %s alongside a real gateway",
+  (file) => {
+    const files = fixture();
+    files.set(client, examples.client);
+    expect(auditReferences(files).unresolved).toEqual([]);
+    files.set(file, files.get(file)!.replace(/}$/, examples.compat + "}"));
+    const { issues, unresolved } = auditReferences(files);
+    expect(issues).toEqual([]);
+    expect(unresolved).toMatchObject([
+      { file, kind: "source_dependency", rule: "compat" },
+    ]);
+  },
+);
+
+it("separates typed compat callers from true handoff ports and callback helpers by receiver", () => {
+  const files = fixture();
+  const api = "apps/api/src/modules/voice-booking/";
+  files.set(api + "voice-handoff-tool-ports.ts", examples.port);
+  files.set(api + "voice-customer-service-ports.ts", examples.coordination);
+  files.set(
+    "tests/unit/voice-r03-callback-recipient-20261210/callback-fixture.ts",
+    examples.callback,
+  );
+  files.set(client, examples.client);
+  const file = "tests/unit/voice-customer-service/check.test.ts";
+  files.set(file, examples.caller);
+  const { references, unresolved } = auditReferences(files);
+  expect(unresolved).toMatchObject([
+    { file, line: 5, kind: "test_dependency", rule: "compat" },
+    { file, line: 6, kind: "test_dependency", rule: "compat" },
+  ]);
+  expect(
+    references
+      .filter((ref) => ref.rule === "compat" && !unresolved.includes(ref))
+      .map((ref) => ref.kind),
+  ).toEqual([
+    "handoff_port",
+    "handoff_port",
+    "handoff_port",
+    "callback_fixture",
+    "callback_fixture",
+    "comment",
+    "callback_fixture",
+  ]);
+});
+
+it("limits test resource guards to the compared or negative fixture literal", () => {
+  const files = fixture();
+  const file = "tests/test.mjs";
+  files.set(file, examples.comparison);
+  files.set(
+    "tests/seat.mjs",
+    "function seat() {" + examples.nestedComparison + "}",
+  );
+  files.set(
+    "tests/e2e/voice-audio/faults/fault-api-controls.test.mjs",
+    examples.negativeEndpoint,
+  );
+  const { references, unresolved } = auditReferences(files);
+  expect(unresolved).toMatchObject([
+    {
+      file,
+      column: examples.comparison.indexOf("post(") + 6,
+      kind: "test_dependency",
+    },
+  ]);
+  expect(references.filter((ref) => ref.kind === "test_resource")).toHaveLength(
+    3,
+  );
+});
+
+it("reports a generic file route and preserves the named PBX child", () => {
+  const files = fixture();
+  const file = examples.routeRoot + "route.ts";
+  const child = examples.routeRoot + "[handoffId]/pbx-owner/verify/route.ts";
+  const post = "export async function POST(){return new Response()}";
+  files.set(child, post);
+  files.set(file, post);
+  const { references, unresolved } = auditReferences(files);
+  expect(unresolved).toEqual([
+    { file, line: 0, column: 0, kind: "retired_path", rule: "route" },
+  ]);
+  expect(references).toContainEqual({
+    file: child,
+    line: 0,
+    column: 0,
+    kind: "pbx_child",
+    rule: "route",
+  });
+});
+
+it.each([
+  ["route", examples.instructions],
+  ["engine", examples.settings],
+])(
+  "reports operational %s instructions separately from historical references",
+  (rule, content) => {
+    const files = fixture();
+    const file = "docs/operations.md";
+    files.set(file, examples.history + "\n" + content);
+    const { references, unresolved } = auditReferences(files);
+    expect(unresolved).toMatchObject([
+      { file, rule, kind: "document_dependency" },
+    ]);
+    expect(
+      references.filter(
+        (ref) => ref.file === file && ref.kind === "historical_document",
+      ),
+    ).toHaveLength(2);
+  },
+);
+
+it("separates trailing YAML comments from quoted values and keys on each line", () => {
+  const files = fixture();
+  const file = "deploy/voice.yaml";
+  files.set(file, examples.comment + "\n" + examples.quoted);
+  const { references, unresolved } = auditReferences(files);
+  expect(unresolved.map((ref) => [ref.line, ref.kind])).toEqual([
+    [2, "config_or_script"],
+    [3, "config_or_script"],
+    [4, "config_or_script"],
+  ]);
+  expect(
+    references.filter((ref) => ref.file === file && ref.kind === "comment"),
+  ).toHaveLength(3);
 });
 
 it("distinguishes adjacent guards, comments, strings, aliases, hidden config and test dependencies", () => {
