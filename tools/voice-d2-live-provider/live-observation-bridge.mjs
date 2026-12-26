@@ -428,6 +428,10 @@ export function createLiveObservationBridge({
         // opened beside one.
         conversationConnection: null,
         sideConnections: new Set(),
+        // Every one of them, and whether it is open.
+        providerConnections: new Map(),
+        // The call ended before the worker had connected again.
+        endedWhileLost: false,
         preparedOperations: new Set(),
         committedProposals: new Set(),
         disconnectPreconditionMet: false,
@@ -938,6 +942,9 @@ export function createLiveObservationBridge({
       const state = ensureCase(targetCaseId);
       const connected = event.event_type === "provider_connected";
       const disconnected = event.event_type === "provider_disconnected";
+      if (hasConnection && (connected || disconnected)) {
+        state.providerConnections.set(event.connection_sha256, connected);
+      }
       if (
         connected &&
         hasConnection &&
@@ -1025,6 +1032,24 @@ export function createLiveObservationBridge({
         state.conversationConnection = null;
         state.providerDisconnectedOnce = true;
       }
+    },
+
+    /**
+     * How many provider connections a case has opened, for whatever, whether
+     * one of them is still open, and whether its conversation lost the one it
+     * had. The worker reconnects then, unless the call was handed over or is at
+     * its end.
+     */
+    providerConnections(caseId) {
+      const state = ensureCase(caseId);
+      const opened = state.providerConnections.size;
+      const open = [...state.providerConnections.values()].includes(true);
+      const lost =
+        opened > 0 &&
+        !state.conversationConnection &&
+        !state.handoffObservedEmitted &&
+        !state.hungUp;
+      return { opened, open, lost, endedWhileLost: state.endedWhileLost };
     },
 
     /**
@@ -1156,7 +1181,10 @@ export function createLiveObservationBridge({
       const targetCaseId = activeCaseId;
       if (!targetCaseId) return;
       const state = ensureCase(targetCaseId);
-      if (ariObs.kind === "carrier_stasis_end") state.hungUp = true;
+      if (ariObs.kind === "carrier_stasis_end") {
+        state.endedWhileLost ||= this.providerConnections(state.caseId).lost;
+        state.hungUp = true;
+      }
       if (
         ariObs.connection_id &&
         state.sessionConnectionHash &&

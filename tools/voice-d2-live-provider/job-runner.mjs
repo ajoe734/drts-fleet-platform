@@ -1,6 +1,8 @@
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { connect } from "node:net";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { hostedC07Query, openC07Fixture } from "./c07-fixture.mjs";
 import { createG08Fixture, hostedG08Query } from "./g08-fixture.mjs";
@@ -385,6 +387,7 @@ const R05_REACTIVE_EVENT_TYPES = Object.freeze([
   "terminal_receipt",
   "handoff_observed",
   "call_ended",
+  "provider_disconnected",
 ]);
 const R06_REACTIVE_EVENT_TYPES = Object.freeze([
   "readback_completed",
@@ -492,23 +495,106 @@ export function createSoundRecogniser() {
   };
 }
 
+// The provider sessions that VA-R05 takes: its conversation, a reconnect, and
+// one for each answer that its caller gives (budget-and-privacy.mjs).
+const R05_PROVIDER_SESSIONS =
+  2 +
+  Object.keys(SYNTHETIC_UTTERANCES["VA-R05"].turns).filter((turn) =>
+    turn.startsWith("confirm"),
+  ).length;
+
 /**
- * Null when VA-R05's reservation covers how the worker reads a confirmation
- * aloud; otherwise what is missing.
+ * Null when the reservation covers VA-R05's call; otherwise what is missing.
  *
- * What is reserved is one provider session, and the characters of the caller's
- * own voice. The worker reads four confirmations aloud. With `native_duplex`
- * each takes another provider session. With `auto`, or with a speech service
- * outside this Job, all their text is paid for. A synthesiser inside this Job
- * uses nothing but its compute time, which is reserved. `tts_only` keeps the
- * worker from falling back to the provider.
+ * Besides the provider sessions, only the characters of the caller's own voice
+ * are reserved. The worker reads four confirmations aloud. With
+ * `native_duplex` each takes another provider session. With `auto`, or with a
+ * speech service outside this Job, all their text is paid for. A synthesiser
+ * inside this Job uses nothing but its compute time, which is reserved.
+ * `tts_only` keeps the worker from falling back to the provider.
  */
-export function confirmationReadbackGap(env) {
+export function r05ReservationGap(env, plannedSessions) {
+  if (plannedSessions < R05_PROVIDER_SESSIONS) {
+    return "provider_sessions_not_reserved";
+  }
   const mode = env.VOICE_CONFIRMATION_READBACK_MODE?.trim().toLowerCase();
   const url = URL.parse(env.VOICE_CONFIRMATION_TTS_URL?.trim() ?? "");
   return mode === "tts_only" && url?.hostname === "127.0.0.1"
     ? null
     : "confirmation_readback_not_reserved";
+}
+
+/**
+ * What keeps the worker from reading a confirmation aloud, or null. Asking
+ * costs nothing.
+ *
+ * A worker that cannot do it answers /health all the same. /ready tells what
+ * its own configuration lets it do (computeVoiceRuntimeReadiness in its
+ * server.ts), but not whether the speech service in this Job is running.
+ */
+async function findReadbackObstacle(workerPort, env) {
+  const signal = AbortSignal.timeout(2_000);
+  const ready = await fetch(`http://127.0.0.1:${workerPort}/ready`, {
+    signal,
+  }).catch(() => null);
+  if (ready?.status !== 200) {
+    const reason = (await ready?.json().catch(() => null))?.reason;
+    return typeof reason === "string" && /^[a-z_]{1,64}$/.test(reason)
+      ? reason
+      : "worker_not_ready";
+  }
+  const { hostname, port, protocol } = new URL(env.VOICE_CONFIRMATION_TTS_URL);
+  const socket = connect(
+    Number(port) || (protocol === "https:" ? 443 : 80),
+    hostname,
+  );
+  const reached = await once(socket, "connect", { signal }).then(
+    () => true,
+    () => false,
+  );
+  socket.destroy();
+  return reached ? null : "confirmation_speech_service_unreachable";
+}
+
+/**
+ * Keeps a call within its reserved provider sessions. The worker opens them on
+ * its own: for the conversation, whenever it judges what the caller said as an
+ * answer, and a quarter of a second after the conversation lost its own.
+ *
+ * `count` returns what is known of them (providerConnections in
+ * live-observation-bridge.mjs).
+ */
+export function createSessionLimit({ reserved, count }) {
+  return {
+    /** The call has to end now, or one more than reserved will be opened. */
+    isReached() {
+      const { opened, lost } = count();
+      return opened > reserved || (opened === reserved && lost);
+    },
+    /** Why the caller must not say another turn, or null. */
+    refuseTurn({ first }) {
+      const { opened } = count();
+      if (opened >= reserved) return "provider_sessions_used_up";
+      // The first turn may be out before the conversation has connected. It
+      // answers nothing.
+      return opened === 0 && !first ? "provider_sessions_not_observed" : null;
+    },
+    /**
+     * What the call took, once it has ended. The worker may have been opening
+     * one just then, so this waits until it has closed them all. Where it was
+     * about to connect again, it gets the time to do so.
+     */
+    async settle({ timeoutMs = 2_000, reconnectMs = 1_000 } = {}) {
+      const endedAt = Date.now();
+      for (;;) {
+        const taken = count();
+        const passed = Date.now() - endedAt;
+        const pending = taken.endedWhileLost && passed < reconnectMs;
+        if ((!taken.open && !pending) || passed >= timeoutMs) return taken;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+    },
+  };
 }
 
 // The PBX plays from a queue. When that is empty, a chunk starts with its next
@@ -861,6 +947,7 @@ function createReactiveCallerLeg({
   signals,
   eventTypes,
   caseTimeoutMs,
+  refuseTurn = () => null,
   maxCallerFrames = EXECUTION_ENVELOPE.perCaseSyntheticCallerAudioMaxSeconds *
     50,
   minLeadingSilenceFrames = MIN_LEADING_SILENCE_FRAMES,
@@ -956,6 +1043,11 @@ function createReactiveCallerLeg({
     } = {},
   ) => {
     if (stopped || abortController.signal.aborted) return false;
+    const refusal = refuseTurn({ first: sentTurns.length === 0 });
+    if (refusal) {
+      stop(refusal);
+      return false;
+    }
     const turn = turns?.[key];
     if (!turn || !Array.isArray(turn.frames) || turn.frames.length === 0) {
       stop("fixture_unavailable");
@@ -1216,7 +1308,10 @@ export async function runVaR06ReactiveCaller({
  *
  * `caseTimeoutMs` is the conversation time reserved for the case, so the call
  * never costs more than that, whatever is still missing. The router does the
- * same for the reserved time of the provider's voice.
+ * same for the reserved time of the provider's voice, and `refuseTurn` for the
+ * reserved provider sessions. After a reconnect the case cannot pass any more
+ * (live-observation-bridge.mjs), so the call ends as soon as it loses the
+ * provider.
  */
 export async function runVaR05ReactiveCaller({
   r05Fixture,
@@ -1230,6 +1325,9 @@ export async function runVaR05ReactiveCaller({
   const leg = createReactiveCallerLeg({
     ...caller,
     eventTypes: R05_REACTIVE_EVENT_TYPES,
+    onEvent(type) {
+      if (type === "provider_disconnected") leg.stop(type);
+    },
   });
   const {
     stop,
@@ -1498,6 +1596,7 @@ async function runJob() {
     case_failure_codes: {},
     fixture_gaps: {},
     caller_stop_codes: {},
+    provider_sessions_opened: {},
     provider_disconnect: "not_requested",
   };
   let defaultNotRunReason = inputs.dry_run ? "dry_run" : "no_hosted_evidence";
@@ -1530,6 +1629,8 @@ async function runJob() {
       let activeR05Fixture = null;
       let recogniseSound = null;
       let activeRouter = null;
+      // Set while a call may cost provider sessions.
+      let endCallAtLimit = null;
       const ariServer = await startAriLoopbackServer({
         ariUsername: ariUser,
         ariPassword: ariPass,
@@ -1596,15 +1697,11 @@ async function runJob() {
 
       const workerPort = 15000 + Math.floor(Math.random() * 5000);
       const c07Selected = inputs.cases.includes("VA-C07");
-      // Opt-in, default-off real provider-wire observation (see
-      // provider-wire-observer.mjs): only the cases that genuinely
-      // need native-provider-observation.ts's wire fidelity (call id,
-      // connection, sequence, provider turn, tool name) pay for the IPC
-      // channel; every other case run never subscribes. VA-R05 needs it to
-      // tell a new answer from output that should have been dropped.
-      const providerWireSelected = inputs.cases.some((id) =>
-        ["VA-R01", "VA-R03", "VA-R05", "VA-R06"].includes(id),
-      );
+      // Real provider-wire observation (see provider-wire-observer.mjs) shows
+      // which provider sessions a call opens, so that it can be ended before
+      // it takes more than were reserved. VA-R01, VA-R03, VA-R05 and VA-R06
+      // are judged on its wire fidelity as well (call id, connection,
+      // sequence, provider turn, tool name).
       const observer = fileURLToPath(
         new URL("./c07-provider-observer.mjs", import.meta.url),
       );
@@ -1617,20 +1714,16 @@ async function runJob() {
         process.execPath,
         [
           ...(c07Selected ? ["--import", observer] : []),
-          ...(providerWireSelected ? ["--import", providerWireObserver] : []),
+          "--import",
+          providerWireObserver,
           workerEntrypoint,
         ],
         {
-          stdio: [
-            "ignore",
-            "pipe",
-            "pipe",
-            ...(c07Selected || providerWireSelected ? ["ipc"] : []),
-          ],
+          stdio: ["ignore", "pipe", "pipe", "ipc"],
           env: {
             ...workerEnv,
             ...(c07Selected ? { D2_C07_OBSERVE: "1" } : {}),
-            ...(providerWireSelected ? { D2_PROVIDER_WIRE_OBSERVE: "1" } : {}),
+            D2_PROVIDER_WIRE_OBSERVE: "1",
             NODE_ENV: "production",
             DRTS_ENV: "development",
             VOICE_MEDIA_PORT: String(workerPort),
@@ -1652,20 +1745,19 @@ async function runJob() {
       workerBoot.spawned = true;
       workerChild.stdout.on("data", () => {});
       workerChild.stderr.on("data", () => {});
-      if (c07Selected || providerWireSelected) {
-        workerChild.on("message", (row) => {
-          if (row?.kind === "provider_schema_rejection") {
-            const observation = activeC07Fixture?.projectProviderRejection(row);
-            if (observation) bridge.onProviderSchemaRejection(observation);
-          } else if (row?.kind === "provider_wire_observation") {
-            bridge.onProviderWireObservation(row.event);
-            activeRouter?.onProviderWireObservation(row.event);
-          } else if (row?.kind === "provider_connection_close_result") {
-            workerBoot.provider_disconnect =
-              row.closed === true ? "closed" : "not_closed";
-          }
-        });
-      }
+      workerChild.on("message", (row) => {
+        if (row?.kind === "provider_schema_rejection") {
+          const observation = activeC07Fixture?.projectProviderRejection(row);
+          if (observation) bridge.onProviderSchemaRejection(observation);
+        } else if (row?.kind === "provider_wire_observation") {
+          bridge.onProviderWireObservation(row.event);
+          activeRouter?.onProviderWireObservation(row.event);
+          endCallAtLimit?.();
+        } else if (row?.kind === "provider_connection_close_result") {
+          workerBoot.provider_disconnect =
+            row.closed === true ? "closed" : "not_closed";
+        }
+      });
 
       try {
         // Wait for worker /health 200 and ARI WS attach.
@@ -1729,6 +1821,18 @@ async function runJob() {
                 continue;
               }
             }
+            // VA-A01 has none planned: it runs only when no other case opened
+            // a session, and takes the one that was reserved for the run.
+            const caseSessions = Math.max(
+              1,
+              plannedProviderSessionsForCase(caseId, provider),
+            );
+            if (sessionsUsed + caseSessions > sessionBudgetCap) {
+              workerBoot.fixture_gaps[caseId] =
+                "provider_sessions_not_reserved";
+              fixtureStatus[caseId] = "fixture_unavailable";
+              continue;
+            }
             const r05Database =
               caseId === "VA-R05" ? hostedR05Database() : null;
             let r05Channel;
@@ -1737,7 +1841,9 @@ async function runJob() {
               const missing = await checkR05Readiness({
                 database: r05Database,
                 provider,
-                readbackGap: confirmationReadbackGap(process.env),
+                reservationGap: r05ReservationGap(process.env, caseSessions),
+                checkReadback: () =>
+                  findReadbackObstacle(workerPort, process.env),
                 admitCall: () =>
                   admitCallAhead({
                     apiBaseUrl: process.env.VOICE_API_BASE_URL.trim(),
@@ -1754,11 +1860,6 @@ async function runJob() {
                 continue;
               }
             }
-            const caseSessions = plannedProviderSessionsForCase(
-              caseId,
-              provider,
-            );
-            if (sessionsUsed + caseSessions > sessionBudgetCap) break;
 
             bridge.beginCase(caseId);
 
@@ -1903,6 +2004,17 @@ async function runJob() {
             r05Fixture?.bindChannel(channelId);
             r06Fixture?.bindChannel(channelId);
             if (activeRouter) activeRouter.setChannelId(channelId);
+            const sessionLimit = createSessionLimit({
+              reserved: caseSessions,
+              count: () => bridge.providerConnections(caseId),
+            });
+            endCallAtLimit = () => {
+              if (!sessionLimit.isReached()) return;
+              endCallAtLimit = null;
+              workerBoot.caller_stop_codes[caseId] =
+                "provider_sessions_used_up";
+              ariServer.core.hangupSyntheticCall(channelId);
+            };
 
             try {
               const connectionId = await mediaConnected;
@@ -1911,6 +2023,7 @@ async function runJob() {
                 const caller = {
                   turns: reactiveTurns,
                   signals: activeRouter.signals,
+                  refuseTurn: sessionLimit.refuseTurn,
                   sendFrames: (frames, { signal, onSent }) =>
                     sendAbortableAudioFrames(
                       ariServer,
@@ -1942,7 +2055,7 @@ async function runJob() {
                     })
                   : await runVaR06ReactiveCaller({ ...caller, r06Fixture });
                 if (outcome.status !== "completed") {
-                  workerBoot.caller_stop_codes[caseId] = outcome.status;
+                  workerBoot.caller_stop_codes[caseId] ??= outcome.status;
                 }
                 if (outcome.status === "fixture_unavailable") {
                   fixtureStatus[caseId] = "fixture_unavailable";
@@ -2001,12 +2114,18 @@ async function runJob() {
               workerBoot.case_failure_codes[caseId] = code;
               bridge.onCaseFailure({ caseId, code });
             } finally {
+              endCallAtLimit = null;
               ariServer.core.hangupSyntheticCall(channelId);
               if ((await r05Fixture?.dispose()) === false) {
                 workerBoot.fixture_gaps[caseId] =
                   "pickup_evidence_not_restored";
               }
               await apiProxy.waitForIdle(2_000);
+              const { opened, open } = await sessionLimit.settle();
+              workerBoot.provider_sessions_opened[caseId] = opened;
+              sessionsUsed += Math.max(0, opened - caseSessions);
+              // Nobody knows what one costs that the worker does not close.
+              if (open) sessionsUsed = sessionBudgetCap;
               apiProxy.setActiveCase(null);
               activeC07Fixture = null;
               activeR05Fixture = null;

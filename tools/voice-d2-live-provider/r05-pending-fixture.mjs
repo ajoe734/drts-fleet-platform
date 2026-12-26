@@ -451,8 +451,9 @@ async function checkDatabase(database) {
  * Null when VA-R05 may start; otherwise what is missing. Runs before anything
  * that costs money.
  *
- * `readbackGap` is what the reservation lacks to have the confirmations read
- * aloud, or null.
+ * `reservationGap` is what the reservation lacks for the call, or null.
+ * `checkReadback` resolves to what keeps the worker from reading a
+ * confirmation aloud, or to null.
  *
  * `admitCall` has the target API admit the call that is about to be placed,
  * and resolves to its `{ account, channel, session }`, or to null. The API
@@ -462,15 +463,16 @@ async function checkDatabase(database) {
 export async function checkR05Readiness({
   database,
   provider,
-  readbackGap,
+  reservationGap,
+  checkReadback,
   admitCall,
 }) {
   if (!database) return "fixture_database_not_mounted";
   // Old output that comes back can only be told from the provider's new answer
   // where the provider names its responses. Gemini does not.
   if (provider !== "openai_realtime") return "provider_responses_not_named";
-  if (readbackGap) return readbackGap;
-  const missing = await checkDatabase(database);
+  if (reservationGap) return reservationGap;
+  const missing = (await checkReadback()) ?? (await checkDatabase(database));
   if (missing) return missing;
   const admitted = await admitCall().catch(() => null);
   if (!admitted) return "fixture_call_not_admitted";

@@ -44,16 +44,23 @@ import { dirname, join } from "node:path";
 import test, { describe } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { runInThisContext } from "node:vm";
-import { hashOpaqueId } from "../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
+import {
+  EXECUTION_ENVELOPE,
+  hashOpaqueId,
+  OPENAI_REALTIME_BATCH_PLAN,
+  plannedProviderSessionsForCase,
+} from "../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import {
   audibleParts,
-  confirmationReadbackGap,
+  createSessionLimit,
   createSoundRecogniser,
   createVaR06SignalRouter,
+  r05ReservationGap,
   runVaR05ReactiveCaller,
   sendAbortableAudioFrames,
 } from "../../../tools/voice-d2-live-provider/job-runner.mjs";
 import { createLiveObservationBridge } from "../../../tools/voice-d2-live-provider/live-observation-bridge.mjs";
+import { D2_CASE_IDS } from "../../../tools/voice-d2-live-provider/offline-contract.mjs";
 import {
   checkR05Readiness,
   createR05PendingFixture,
@@ -336,6 +343,30 @@ test("the caller stops at the first thing that is missing and says nothing more"
       "bargeIn",
     ],
     [
+      "the conversation lost the provider",
+      {
+        answers: { requestChange: ({ emit }) => emit("provider_disconnected") },
+      },
+      "provider_disconnected",
+      "requestChange",
+    ],
+    [
+      "no provider session is left for another answer",
+      {
+        caller: {
+          refuseTurn: (() => {
+            let turns = 0;
+            return ({ first }) => {
+              assert.equal(first, turns === 0);
+              return (turns += 1) > 3 ? "provider_sessions_used_up" : null;
+            };
+          })(),
+        },
+      },
+      "provider_sessions_used_up",
+      "requestChange",
+    ],
+    [
       "the interruption is blank audio",
       {
         caller: {
@@ -504,7 +535,8 @@ test("VA-R05 may start only when every condition of its call is met", async () =
   };
   const openai = {
     provider: "openai_realtime",
-    readbackGap: null,
+    reservationGap: null,
+    checkReadback: async () => null,
     admitCall,
   };
   assert.equal(hostedR05Database({ serviceFile: "/absent" }), null);
@@ -524,10 +556,19 @@ test("VA-R05 may start only when every condition of its call is met", async () =
   assert.equal(
     await checkR05Readiness({
       ...openai,
-      readbackGap: "confirmation_readback_not_reserved",
+      reservationGap: "confirmation_readback_not_reserved",
+      checkReadback: () => assert.fail("asked for nothing"),
       database: database([]),
     }),
     "confirmation_readback_not_reserved",
+  );
+  assert.equal(
+    await checkR05Readiness({
+      ...openai,
+      checkReadback: async () => "voice_runtime_not_production_capable",
+      database: database([]),
+    }),
+    "voice_runtime_not_production_capable",
   );
   assert.equal(opened, 0);
 
@@ -1171,8 +1212,187 @@ test("what is played next continues the sound, unless output was dropped or a re
   }
 });
 
+test("a call may take the provider sessions that are reserved for it, and no more", () => {
+  const bridge = createLiveObservationBridge({
+    expectedWireProvider: "openai",
+  });
+  const wire = (event_type, name) =>
+    bridge.onProviderWireObservation({
+      provider: "openai",
+      connection_sha256: hashOpaqueId(name),
+      event_type,
+    });
+  const opens = (name) => wire("provider_connected", name);
+  const loses = (name) => wire("provider_disconnected", name);
+  const begin = (caseId, reserved) => {
+    bridge.beginCase(caseId);
+    const limit = createSessionLimit({
+      reserved,
+      count: () => bridge.providerConnections(caseId),
+    });
+    return (reached, refusal, first = false) =>
+      assert.deepEqual(
+        [limit.isReached(), limit.refuseTurn({ first })],
+        [reached, refusal],
+      );
+  };
+  const none = "provider_sessions_not_observed";
+  const usedUp = "provider_sessions_used_up";
+
+  // The conversation, one answer and a reconnect.
+  let expect = begin(CASE_ID, 3);
+  expect(false, null, true);
+  expect(false, none);
+  opens("a");
+  opens("a");
+  expect(false, null);
+  opens("answer");
+  loses("answer");
+  expect(false, null);
+  loses("a");
+  expect(false, null);
+  opens("b");
+  expect(false, usedUp);
+  // The worker would connect once more.
+  loses("b");
+  expect(true, usedUp);
+
+  // A connection of the call before does not count, however late it goes.
+  expect = begin("VA-A02", 1);
+  loses("b");
+  expect(false, none);
+  opens("c");
+  expect(false, usedUp);
+  loses("c");
+  expect(true, usedUp);
+
+  // More than were reserved, all at once.
+  expect = begin("VA-R03", 1);
+  opens("d");
+  opens("e");
+  expect(true, usedUp);
+
+  // After a handoff or a hangup the worker does not come back.
+  for (const [caseId, ends] of [
+    [
+      "VA-A04",
+      () =>
+        bridge.onApiObservation({
+          case_id: "VA-A04",
+          kind: "handoff",
+          status_code: 201,
+        }),
+    ],
+    ["VA-A05", () => bridge.onAriObservation({ kind: "carrier_stasis_end" })],
+  ]) {
+    expect = begin(caseId, 1);
+    opens(caseId);
+    ends();
+    loses(caseId);
+    expect(false, usedUp);
+  }
+});
+
+test("what a call took is counted once the worker has closed all of it", async () => {
+  for (const caseId of ["VA-A02", CASE_ID, "VA-R06"]) {
+    const bridge = createLiveObservationBridge({
+      expectedWireProvider: "openai",
+    });
+    const wire = (event_type, name) =>
+      bridge.onProviderWireObservation({
+        provider: "openai",
+        connection_sha256: hashOpaqueId(caseId + name),
+        event_type,
+      });
+    const opens = (name) => wire("provider_connected", name);
+    const closes = (name) => wire("provider_disconnected", name);
+    const hangUp = () =>
+      bridge.onAriObservation({ kind: "carrier_stasis_end" });
+    const later = () => new Promise((resolve) => setTimeout(resolve, 50));
+    const settle = async (limits) => {
+      const { opened, open } = await createSessionLimit({
+        reserved: 1,
+        count: () => bridge.providerConnections(caseId),
+      }).settle(limits);
+      return [opened, open];
+    };
+    bridge.beginCase(caseId);
+    assert.deepEqual(await settle(), [0, false]);
+    opens("conversation");
+    opens("answer");
+    closes("answer");
+    hangUp();
+    let settled = settle();
+    // Under way when the call ended.
+    opens("late");
+    closes("conversation");
+    await later();
+    closes("late");
+    assert.deepEqual(await settled, [3, false]);
+    // One that the worker never closes.
+    opens("forgotten");
+    assert.deepEqual(await settle({ timeoutMs: 60 }), [4, true]);
+
+    // The call ends just before the worker connects again.
+    bridge.beginCase("VA-A04");
+    const count = () => bridge.providerConnections("VA-A04");
+    const limit = createSessionLimit({ reserved: 1, count });
+    opens("lost");
+    closes("lost");
+    assert.equal(limit.isReached(), true);
+    hangUp();
+    settled = limit.settle();
+    await later();
+    opens("again");
+    await later();
+    closes("again");
+    const { opened, open } = await settled;
+    assert.deepEqual([opened, open], [2, false]);
+  }
+});
+
+test("a run with VA-R05 is reserved for all that its call may take", () => {
+  const answers = Object.keys(TURNS).filter((turn) =>
+    turn.startsWith("confirm"),
+  );
+  const planned = plannedProviderSessionsForCase(CASE_ID, "openai_realtime");
+  assert.equal(planned, 1 + answers.length + 1);
+  const env = {
+    VOICE_CONFIRMATION_READBACK_MODE: "tts_only",
+    VOICE_CONFIRMATION_TTS_URL: "http://127.0.0.1:8081/speech",
+  };
+  assert.equal(r05ReservationGap(env, planned), null);
+  for (let fewer = 0; fewer < planned; fewer += 1) {
+    assert.equal(
+      r05ReservationGap(env, fewer),
+      "provider_sessions_not_reserved",
+    );
+  }
+
+  // Every case has a run that it fits in, and all of them take more than one.
+  const sessions = (cases) =>
+    cases.reduce(
+      (sum, id) => sum + plannedProviderSessionsForCase(id, "openai_realtime"),
+      0,
+    );
+  const limit = EXECUTION_ENVELOPE.maxTotalProviderSessions;
+  assert.deepEqual(
+    OPENAI_REALTIME_BATCH_PLAN.flat().sort(),
+    [...D2_CASE_IDS].sort(),
+  );
+  for (const batch of OPENAI_REALTIME_BATCH_PLAN) {
+    assert.ok(sessions(batch) <= limit, batch.join());
+  }
+  assert.ok(sessions(D2_CASE_IDS) > limit);
+});
+
 test("a confirmation may be read aloud only at a cost that is reserved", () => {
   const url = "http://127.0.0.1:8081/speech";
+  const confirmationReadbackGap = (env) =>
+    r05ReservationGap(
+      env,
+      plannedProviderSessionsForCase(CASE_ID, "openai_realtime"),
+    );
   const env = {
     VOICE_CONFIRMATION_READBACK_MODE: "tts_only",
     VOICE_CONFIRMATION_TTS_URL: url,
@@ -1438,6 +1658,8 @@ const workerModules = () =>
   bundle(
     "apps/voice-media-worker/tsconfig.json",
     `
+      export { composeNativeVoiceDuplexSessionFactory } from "./apps/voice-media-worker/src/dialogue/dialogue-provider-composition.ts";
+      export { MediaWorkerServer } from "./apps/voice-media-worker/src/server/media-worker-server.ts";
       export { attachNativeVoiceCallBridge } from "./apps/voice-media-worker/src/server/native-voice-route.ts";
       export { createConfirmationTtsWavRenderer, createNativeConfirmationReadbackPlayer, createNativeToolCallExecutor, createPbxConfirmationReadbackAudioPlayer } from "./apps/voice-media-worker/src/server/native-confirmation-wiring.ts";
       export { composeConfirmationTtsProvider } from "./apps/voice-media-worker/src/server/provider-composition.ts";
@@ -1881,7 +2103,8 @@ const readinessOf = (database, { sid }, channel = "channel") =>
   checkR05Readiness({
     database,
     provider: "openai_realtime",
-    readbackGap: null,
+    reservationGap: null,
+    checkReadback: async () => null,
     admitCall: async () => ({
       account: ACCOUNT,
       channel,
@@ -1962,8 +2185,7 @@ const HOSTED_TRANSPORT = "providers/native-voice/hosted-native-websocket.js";
 // R05_TEST_WORKER names what is different while the operation is open.
 const WORKER = `
 import { EventEmitter, once } from "node:events";
-import { readFileSync } from "node:fs";
-import { createServer } from "node:http";
+import { appendFileSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import product from "./product.cjs";
 // The copy that the job's own observer listens to.
@@ -1973,8 +2195,11 @@ const env = process.env;
 if (!env.VOICE_API_BASE_URL) process.exit(0);
 const wrong = env.R05_TEST_WORKER;
 const [, silent] = /^sends ([\\d.]+) seconds of silence/.exec(wrong) ?? [];
+const [, moreSessions] = /^takes (\\d+) more sessions for every answer/.exec(wrong) ?? [];
 const { speech, turns, requests } = JSON.parse(readFileSync(env.R05_TEST_SCRIPT, "utf8"));
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+// What server.ts makes of the environment that the job hands on.
+const tts = product.composeConfirmationTtsProvider({ env });
 const ari = (method, path, query = {}) =>
   fetch(env.VOICE_PBX_ARI_HTTP_BASE_URL + "/ari" + path + "?" + new URLSearchParams(query), {
     method,
@@ -2009,42 +2234,54 @@ const CUTS = {
     packets(Buffer.concat([silence(5), sound, silence(15)]), 160),
 };
 
-/** The provider's end of the connection. It connects to nothing. */
+/** The provider's end of a connection. It connects to nothing. */
 class ProviderSocket extends EventTarget {
   readyState = 1;
   bufferedAmount = 0;
+  events = 0;
   constructor() {
     super();
-    queueMicrotask(() => this.dispatchEvent(new Event("open")));
+    appendFileSync(env.R05_TEST_CONNECTION_LOG, "opened\\n");
+    queueMicrotask(() => {
+      this.dispatchEvent(new Event("open"));
+      this.receive("session.created", { session: { id: "session" } });
+    });
   }
-  send() {}
-  close() {}
-}
-/** Has the product's transport receive what a provider would send. */
-function openProviderLine() {
-  let socket;
-  const modelId = "gpt-realtime";
-  createHostedNativeVoiceTransportFactory(
-    { provider: "openai", modelId },
-    { expiresAt: Date.now() + 600_000, signal: new AbortController().signal, allowsTarget: () => true },
-    class extends ProviderSocket {
-      constructor() {
-        super();
-        socket = this;
-      }
-    },
-  )("wss://api.openai.com/v1/realtime?model=" + modelId, { authorization: "Bearer synthetic" });
-  let events = 0;
-  return (type, fields) =>
-    socket.dispatchEvent(new MessageEvent("message", {
-      data: JSON.stringify({ type, event_id: "event_" + ++events, ...fields }),
+  /** Has the product receive what a provider would send. */
+  receive(type, fields) {
+    this.dispatchEvent(new MessageEvent("message", {
+      data: JSON.stringify({ type, event_id: "event_" + ++this.events, ...fields }),
     }));
+  }
+  send(data) {
+    const event = JSON.parse(data);
+    this[event.type]?.(event);
+  }
+  close() {
+    if (this.readyState === 3) return;
+    this.readyState = 3;
+    queueMicrotask(() => this.dispatchEvent(new Event("close")));
+  }
+}
+/** Transcribes one answer, on a connection that the product opens for it. */
+class Transcription extends ProviderSocket {
+  "input_audio_buffer.append"({ audio }) {
+    this.words = wordsIn(Buffer.from(audio, "base64"));
+  }
+  "input_audio_buffer.commit"() {
+    this.receive("input_audio_buffer.committed", { item_id: "answer" });
+    this.receive("conversation.item.input_audio_transcription.completed", {
+      item_id: "answer", content_index: 0, transcript: this.words,
+    });
+  }
 }
 /** Only these recordings are understood. */
 const wordsIn = (audio) =>
   Object.keys(speech).find((words) =>
     Buffer.from(audio).includes(Buffer.from(speech[words], "base64").subarray(0, 160)));
 
+/** Channel -> what its end does to the call. */
+const ends = new Map();
 async function answerCall(channelId, dnis) {
   const admitted = await fetch(env.VOICE_API_BASE_URL + "/callcenter/voice/pbx/admissions", {
     method: "POST",
@@ -2083,10 +2320,11 @@ async function answerCall(channelId, dnis) {
   const bridge = product.attachNativeVoiceCallBridge(source, {
     decision: { enabled: true, reason: "" },
     createDuplexSession: (_id, fence) => (model = createModel(fence)).session,
-    executeToolCall: product.createNativeToolCallExecutor(api),
-    playConfirmationReadback: product.createNativeConfirmationReadbackPlayer({
+    executeToolCall: product.createNativeToolCallExecutor(api, {
+      confirmationReadbackAvailable: tts.productionCapable,
+    }),
+    playConfirmationReadback: tts.adapter && product.createNativeConfirmationReadbackPlayer({
       voiceApiClient: api,
-      // As in server.ts, from the environment that the job hands on.
       playAudio: product.createPbxConfirmationReadbackAudioPlayer(
         {
           sendAudio: (_id, frame) => media.send(frame),
@@ -2094,8 +2332,7 @@ async function answerCall(channelId, dnis) {
           awaitPlaybackBoundary: () => sleep(100),
           isRecordingNoticeCurrent: () => true,
         },
-        product.createConfirmationTtsWavRenderer(
-          product.composeConfirmationTtsProvider({ env }).adapter),
+        product.createConfirmationTtsWavRenderer(tts.adapter),
       ),
     }),
   });
@@ -2103,42 +2340,47 @@ async function answerCall(channelId, dnis) {
     if (typeof data !== "string")
       source.emit("audio.inbound", { sessionId, chunk: new Uint8Array(data) });
   };
-  media.onclose = () => bridge.close();
+  let ended = false;
+  // Provider sessions that this worker opens on its own.
+  const beside = [];
+  const end = () => {
+    ended = true;
+    bridge.close();
+    beside.forEach((transport) => transport.close());
+  };
+  media.onclose = end;
+  ends.set(channelId, end);
   source.emit("media.started", { sessionId, format: "ulaw" });
   source.emit("media.ready", { sessionId });
   source.emit("call.media_attached", { sessionId });
 
   function createModel(fence) {
-    const listeners = new Set();
     const waiting = new Map();
-    const emit = (event) => listeners.forEach((listener) => listener(event));
-    const receive = openProviderLine();
-    const begin = (responseId) => {
-      receive("response.created", { response: { id: responseId } });
-      emit({ kind: "response_started", responseId });
-    };
+    let line;
+    const receive = (type, fields) => line.receive(type, fields);
+    const begin = (id, metadata) =>
+      receive("response.created", { response: { id, metadata } });
     let sequence = 0;
     let speaking = null;
     let saidLast;
     let heard = [];
     let quiet = 0;
     let judged = false;
-    let lastWords;
-    const tool = (name, args, judgment) =>
+    const tool = (name, args, metadata) =>
       new Promise((resolve) => {
         const id = ++sequence;
         const responseId = "resp_" + id;
-        waiting.set("1:call-" + id, resolve);
-        begin(responseId);
-        emit({
-          kind: "tool_proposal",
-          callId: "1:call-" + id,
-          responseId,
-          itemId: "item_" + id,
-          proposal: { name, args },
-          ...judgment,
+        const call_id = "call_" + id;
+        const call = { name, arguments: JSON.stringify(args), call_id };
+        const item = { id: "item_" + id, type: "function_call", ...call };
+        waiting.set(call_id, resolve);
+        begin(responseId, metadata);
+        receive("response.function_call_arguments.done", {
+          response_id: responseId, item_id: item.id, output_index: 0, ...call,
         });
-        emit({ kind: "response_terminal", responseId, status: "completed" });
+        receive("response.done", {
+          response: { id: responseId, metadata, status: "completed", output: [item] },
+        });
       });
     const say = async (ms) => {
       const number = ++sequence;
@@ -2148,15 +2390,15 @@ async function answerCall(channelId, dnis) {
       // Ahead of the playout, as a provider sends it.
       for (let at = 0; at < ms && speaking === responseId; at += 200) {
         saidLast = voiceOf(number, Math.min(200, ms - at));
-        emit({
-          kind: "audio_output", responseId, itemId: responseId, sequence: at / 200,
-          outputIndex: 0, contentIndex: 0, audio: saidLast,
+        receive("response.output_audio.delta", {
+          response_id: responseId, item_id: responseId, output_index: 0,
+          content_index: 0, delta: Buffer.from(saidLast).toString("base64"),
         });
         await sleep(100);
       }
       if (speaking !== responseId) return;
       speaking = null;
-      emit({ kind: "response_terminal", responseId, status: "completed" });
+      receive("response.done", { response: { id: responseId, status: "completed" } });
     };
 
     // The dialogue. "asked" is the proposal that was read aloud last.
@@ -2210,6 +2452,8 @@ async function answerCall(channelId, dnis) {
       }
     }
     async function agreed(judgment) {
+      for (let i = 0; i < moreSessions; i += 1)
+        beside.push(connectProvider(...lastTarget));
       const { outcome, data } = await tool(
         "respond_to_confirmation", { proposal_ref: asked, decision: "confirm" }, judgment);
       if (asked === cancellation) return present(replacement);
@@ -2291,75 +2535,90 @@ async function answerCall(channelId, dnis) {
         }
         case "loses the line":
           void say(3000);
-          // Its first words are out by then.
+          // Its first words are out by then. The worker itself does not notice,
+          // or the call would lose the provider as well.
           await sleep(100);
+          media.onclose = null;
           return media.close();
         default:
           return say(3000);
       }
     }
 
-    const session = {
-      candidateId: "openai_realtime",
-      supportsInputTranscript: false,
-      getConnectionGeneration: () => 1,
-      isConnected: () => true,
-      isTerminated: () => false,
-      connect: async () => {},
-      reconnect: async () => {},
-      commitInput() {},
-      clearInput() {},
-      requestResponse() {},
-      terminate() {},
-      appendApplicationEvent() {},
-      onEvent(listener) {
-        listeners.add(listener);
-        return () => listeners.delete(listener);
-      },
-      submitToolResult(callId, result) {
-        waiting.get(callId)?.(result);
-      },
+    class Conversation extends ProviderSocket {
+      "response.cancel"() {
+        if (deaf || !speaking) return;
+        const id = speaking;
+        speaking = null;
+        queueMicrotask(() =>
+          this.receive("response.done", { response: { id, status: "cancelled" } }));
+      }
+      "conversation.item.create"({ item }) {
+        waiting.get(item.call_id)?.(JSON.parse(item.output));
+      }
       // The route keeps an answer to a readback apart from the dialogue.
-      beginConfirmationInput() {
-        judged = true;
-      },
-      requestConfirmationDecision({ requestId, audio }, signal) {
-        lastWords = wordsIn(audio);
-        if (lastWords)
-          void agreed({
-            confirmationRequestId: requestId,
-            confirmationSignal: signal,
-            isConfirmationCurrent: () => !signal.aborted,
-          });
-      },
-      confirmationTranscript: async () => lastWords,
-      sendAudioFrame(frame) {
+      "session.update"({ session: { audio } }) {
+        if (audio?.input?.turn_detection?.create_response === false) judged = true;
+      }
+      "response.create"({ response }) {
+        const { metadata, input } = response ?? {};
+        if (!metadata?.confirmation_request_id) return;
+        const { audio } = input[0].content[0];
+        if (wordsIn(Buffer.from(audio, "base64")) === turns.confirmFirst)
+          queueMicrotask(() => agreed(metadata));
+      }
+      "input_audio_buffer.append"({ audio }) {
+        const frame = Buffer.from(audio, "base64");
         if (frame.some((byte) => byte !== 0xff)) {
+          if (wrong.startsWith("loses the provider")) return this.close();
+          if (wrong === "leaves a session open" && heard.length === 0)
+            connectProvider(...lastTarget);
           heard.push(...frame);
           quiet = 0;
         } else if (heard.length > 0 && ++quiet === 15) {
           const words = wordsIn(heard);
           heard = [];
           if (judged) judged = false;
-          else void understand(words);
+          else queueMicrotask(() => understand(words));
         }
+      }
+    }
+    // The product decides when it connects, and what for.
+    let lastTarget;
+    const connectProvider = createHostedNativeVoiceTransportFactory(
+      { provider: "openai", modelId: "gpt-realtime" },
+      {
+        expiresAt: Date.now() + 600_000,
+        signal: new AbortController().signal,
+        allowsTarget: () => true,
       },
-      async truncate(itemId, audioEndMs) {
-        fence.localClear();
-        return { itemId, audioEndMs, truncatedAt: new Date().toISOString(), reason: "caller_barge_in" };
+      function () {
+        if (line?.readyState === 1) return new Transcription();
+        return (line = new Conversation());
       },
-      cancelResponse() {
-        const responseId = speaking;
-        if (deaf || !responseId) return;
-        speaking = null;
-        emit({ kind: "cancelled", responseId });
-      },
-    };
+    );
+    const session = product.composeNativeVoiceDuplexSessionFactory({
+      env,
+      transportFactory: (...target) => connectProvider(...(lastTarget = target)),
+    })(sessionId, fence);
+    // As native-provider-recovery.ts does it, which gives up after two.
+    let lost = 0;
+    session.onEvent(async ({ kind }) => {
+      if (kind !== "ended" || ended || ++lost > 2) return;
+      await sleep(250 * lost);
+      await api.getSession(sessionId, AbortSignal.timeout(5_000));
+      if (!ended) await session.reconnect();
+      else if (wrong.endsWith("too late")) connectProvider(...lastTarget);
+    });
     return { session };
   }
 }
 
-createServer((req, res) => res.end("{}")).listen(Number(env.VOICE_MEDIA_PORT), "127.0.0.1");
+await new product.MediaWorkerServer({
+  host: "127.0.0.1",
+  port: Number(env.VOICE_MEDIA_PORT),
+  voiceRuntimeProductionCapable: tts.productionCapable,
+}).start();
 const events = new WebSocket(env.VOICE_PBX_ARI_WS_BASE_URL + "/ari/events?" +
   new URLSearchParams({
     app: env.VOICE_PBX_STASIS_APP_NAME,
@@ -2375,6 +2634,7 @@ events.onmessage = ({ data }) => {
   const event = JSON.parse(data);
   if (event.type === "StasisStart" && event.args.length === 2)
     void answerCall(event.channel.id, event.args[0]);
+  if (event.type === "StasisEnd") ends.get(event.channel.id)?.();
 };
 `;
 
@@ -2484,7 +2744,9 @@ async function startApi(h, { onPending, refuseAdmissions = false } = {}) {
 
 /** The recording of each turn: a tone of its own, or what `blank` leaves. */
 function recordTurns(blank) {
-  const words = [...new Set(Object.values(TURNS))];
+  const words = [
+    ...new Set([...Object.values(TURNS), SYNTHETIC_UTTERANCES["VA-A02"].text]),
+  ];
   return Object.fromEntries(
     words.map((text, i) => {
       const frame =
@@ -2514,6 +2776,7 @@ async function runJob({
     return join(dir, name);
   };
   const fetchLog = file("fetch.log", "");
+  const connectionLog = file("connections.log", "");
   file("product.cjs", workerModules());
   mkdirSync(dirname(join(dir, HOSTED_TRANSPORT)), { recursive: true });
   file(HOSTED_TRANSPORT, hostedTransport());
@@ -2556,8 +2819,10 @@ async function runJob({
           VOICE_CONFIRMATION_TTS_PROVIDER: "openai",
           VOICE_CONFIRMATION_TTS_URL: api.speechUrl,
           VOICE_CONFIRMATION_TTS_API_KEY: "synthetic",
+          VOICE_NATIVE_REALTIME_API_KEY: "synthetic",
           ...readback,
           R05_TEST_FETCH_LOG: fetchLog,
+          R05_TEST_CONNECTION_LOG: connectionLog,
           R05_TEST_SCRIPT: file("script.json", JSON.stringify(script)),
           R05_TEST_WORKER: worker,
         },
@@ -2574,6 +2839,7 @@ async function runJob({
     );
     const hosts = readFileSync(fetchLog, "utf8").trim().split("\n");
     return {
+      budget: report.manifest.budget_reservation,
       boot: report.manifest.iam_preflight.worker_boot,
       rows: Object.fromEntries(
         report.case_results.case_results.map((row) => [row.case_id, row]),
@@ -2589,6 +2855,8 @@ async function runJob({
         (host) => host === "texttospeech.googleapis.com",
       ).length,
       hosts: new Set(hosts),
+      // As the provider would count them.
+      connections: readFileSync(connectionLog, "utf8").split("\n").length - 1,
     };
   } finally {
     await api.close();
@@ -3727,6 +3995,20 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
           );
         }
 
+        // The conversation, and a transcription of each answer to a question.
+        const answers = job.executed.filter(
+          ({ trustedContext }) => trustedContext.confirmationUtterance,
+        ).length;
+        assert.equal(answers, 4);
+        assert.equal(job.connections, 1 + answers);
+        assert.deepEqual(boot.provider_sessions_opened, {
+          [CASE_ID]: job.connections,
+        });
+        assert.ok(job.connections <= job.budget.planned_provider_sessions);
+        assert.equal(
+          job.budget.planned_provider_sessions,
+          plannedProviderSessionsForCase(CASE_ID, "openai_realtime"),
+        );
         assert.equal(boot.executed_synthetic_calls, 1);
         // The call that was placed is the one which the API admitted ahead.
         assert.equal(job.admitted, 1);
@@ -3859,6 +4141,25 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
     );
   }
 
+  for (const [worker, stop, connections] of [
+    // The product would connect again, but the case cannot pass any more.
+    ["loses the provider", "provider_disconnected", 1],
+    // Seven are reserved: three for each of two answers, and the conversation.
+    ["takes 2 more sessions for every answer", "provider_sessions_used_up", 7],
+  ]) {
+    onProduct(`job-runner ends a call early when the worker ${worker}`, () =>
+      withProduct(async ({ h, dir, serviceFile }) => {
+        const job = await runJob({ h, dir, serviceFile, worker });
+        assert.deepEqual(
+          [job.rows[CASE_ID].status, job.chain, job.boot.caller_stop_codes],
+          ["not_run", [], { [CASE_ID]: stop }],
+        );
+        assert.equal(job.connections, connections);
+        assert.equal(await locksHeld(h), 0);
+      }),
+    );
+  }
+
   const refused = async (gap, options) => {
     const job = await runJob(options);
     const { status, reason } = job.rows[CASE_ID];
@@ -3867,7 +4168,7 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
       ["not_run", "fixture_unavailable", gap ? { [CASE_ID]: gap } : {}, []],
     );
     assert.equal(job.boot.executed_synthetic_calls, 0);
-    assert.deepEqual(job.executed, []);
+    assert.deepEqual([job.executed, job.connections], [[], 0]);
     return job;
   };
 
@@ -3967,6 +4268,129 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
         }
       }),
   );
+  // Its configuration, or the speech service, keeps the worker from reading
+  // aloud. It is alive all the same.
+  onProduct("job-runner calls nobody when nothing can be read aloud", () =>
+    withProduct(async ({ h, dir, serviceFile }) => {
+      const closed = createServer();
+      await new Promise((resolve) => closed.listen(0, "127.0.0.1", resolve));
+      const { port } = closed.address();
+      await new Promise((resolve) => closed.close(resolve));
+      const incapable = "voice_runtime_not_production_capable";
+      for (const [readback, gap] of [
+        [
+          { VOICE_CONFIRMATION_TTS_URL: "ws://127.0.0.1:8081/speech" },
+          incapable,
+        ],
+        [{ VOICE_CONFIRMATION_TTS_PROVIDER: "unsupported" }, incapable],
+        [{ VOICE_CONFIRMATION_TTS_PROVIDER: "google_cloud" }, incapable],
+        [
+          { VOICE_CONFIRMATION_TTS_URL: `http://127.0.0.1:${port}/speech` },
+          "confirmation_speech_service_unreachable",
+        ],
+      ]) {
+        const job = await refused(gap, { h, dir, serviceFile, readback });
+        assert.deepEqual(
+          [job.synthesized, job.admitted, job.readAloud],
+          [0, 0, 0],
+          JSON.stringify(readback),
+        );
+      }
+    }),
+  );
+  onProduct(
+    "job-runner calls nobody when the run takes more sessions than one may",
+    () =>
+      withProduct(async ({ h, dir, serviceFile }) => {
+        for (const cases of [
+          D2_CASE_IDS.join(),
+          `${CASE_ID},VA-A02,VA-A04`,
+          `${CASE_ID},VA-R06`,
+        ]) {
+          const job = await runJob({ h, dir, serviceFile, cases });
+          for (const id of cases.split(",")) {
+            const { status, reason } = job.rows[id];
+            assert.deepEqual([status, reason], ["not_run", "budget_exhausted"]);
+          }
+          assert.equal(
+            job.budget.detail_code,
+            "session_count_exceeds_envelope",
+          );
+          assert.deepEqual(
+            [job.synthesized, job.admitted, job.connections, job.boot.spawned],
+            [0, 0, 0, false],
+            cases,
+          );
+        }
+      }),
+  );
+  // One session is reserved for it. The product would connect again.
+  onProduct("job-runner ends any call that would take one more session", () =>
+    withProduct(async ({ h, dir, serviceFile }) => {
+      for (const [worker, stops] of [
+        ["", {}],
+        ["loses the provider", { "VA-A02": "provider_sessions_used_up" }],
+      ]) {
+        const { boot, connections } = await runJob({
+          h,
+          dir,
+          serviceFile,
+          worker,
+          cases: "VA-A02",
+        });
+        assert.deepEqual(
+          [
+            connections,
+            boot.executed_synthetic_calls,
+            boot.provider_sessions_opened,
+            boot.caller_stop_codes,
+          ],
+          [1, 1, { "VA-A02": 1 }, stops],
+        );
+      }
+    }),
+  );
+  // The run is reserved for eight sessions, and VA-R05 for seven of them. What
+  // the worker opens as the call ends counts, and what it does not close may
+  // cost anything.
+  onProduct("job-runner places no call that what is left does not cover", () =>
+    withProduct(async ({ h, dir, serviceFile }) => {
+      for (const [worker, cases, opened] of [
+        ["", [CASE_ID, "VA-A02"], [5, 1]],
+        ["takes 7 more sessions for every answer", [CASE_ID, "VA-A02"], [9]],
+        ["leaves a session open", ["VA-A02", "VA-A04"], [2]],
+        [
+          "loses the provider and connects again too late",
+          [CASE_ID, "VA-A02"],
+          [2],
+        ],
+      ]) {
+        const { boot, connections, rows } = await runJob({
+          h,
+          dir,
+          serviceFile,
+          worker,
+          cases: cases.join(),
+        });
+        assert.deepEqual(
+          [
+            boot.provider_sessions_opened,
+            boot.fixture_gaps,
+            boot.executed_synthetic_calls,
+            connections,
+          ],
+          [
+            Object.fromEntries(opened.map((n, i) => [cases[i], n])),
+            opened[1] ? {} : { [cases[1]]: "provider_sessions_not_reserved" },
+            opened.length,
+            opened.reduce((sum, n) => sum + n),
+          ],
+          worker,
+        );
+        if (!worker) assert.equal(rows[CASE_ID].status, "pass");
+      }
+    }),
+  );
   // The fixture may do nothing to such an API, and does not need to.
   onProduct("job-runner passes a call when the API is a superuser", () =>
     withProduct(async ({ h, dir, serviceFile, name }) => {
@@ -4063,62 +4487,117 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
       }
     },
   );
+  /**
+   * Cases that cannot begin. Their logins' names end in `id`, and are taken in
+   * turn. Only a role that was created here is removed again.
+   */
+  const beginInVain = async (server, id, onTaken = () => {}) => {
+    const names = [`r05_api_${id}`, `r05_${id}`];
+    const begin = async (code, meanwhile = () => {}) => {
+      let database;
+      await assert.rejects(
+        withProduct(() => assert.fail("it began"), {
+          async idFor(name) {
+            database = name;
+            await meanwhile(name);
+            return id;
+          },
+        }),
+        { code },
+      );
+      const left = await onServer(server);
+      assert.ok(database);
+      assert.equal(left[database], undefined);
+      return names.map((name) => left[name]);
+    };
+    for (const theirs of names) {
+      await server.query(`CREATE ROLE ${theirs} NOLOGIN CONNECTION LIMIT 7`);
+      try {
+        await onTaken(theirs);
+        const before = await onServer(server);
+        assert.deepEqual(
+          await begin("42710"),
+          names.map((name) => before[name]),
+        );
+        assert.equal(before[theirs].rolconnlimit, 7);
+      } finally {
+        await server.query(`DROP ROLE ${theirs}`);
+      }
+    }
+    // Between the two logins, and before them.
+    const none = [undefined, undefined];
+    assert.deepEqual(
+      await begin("42P01", async (database) => {
+        const client = connect({ database });
+        await client.query(
+          "ALTER TABLE voice.application_event RENAME TO gone",
+        );
+        await client.end();
+      }),
+      none,
+    );
+    assert.deepEqual(
+      await begin("early", () => {
+        throw Object.assign(new Error("early"), { code: "early" });
+      }),
+      none,
+    );
+  };
   onProduct(
     "a case that cannot begin leaves nothing, and removes nobody else's login",
     async () => {
       const server = connect();
       const id = randomUUID().slice(0, 8);
-      const names = [`r05_api_${id}`, `r05_${id}`];
-      const begin = async (code, meanwhile = () => {}) => {
-        let database;
-        await assert.rejects(
-          withProduct(() => assert.fail("it began"), {
-            async idFor(name) {
-              database = name;
-              await meanwhile(name);
-              return id;
-            },
-          }),
-          { code },
-        );
-        const left = await onServer(server);
-        assert.ok(database);
-        assert.equal(left[database], undefined);
-        return names.map((name) => left[name]);
-      };
       try {
-        for (const theirs of names) {
-          await server.query(
-            `CREATE ROLE ${theirs} NOLOGIN CONNECTION LIMIT 7`,
-          );
-          const before = await onServer(server);
-          assert.deepEqual(
-            await begin("42710"),
-            names.map((name) => before[name]),
-          );
-          assert.equal(before[theirs].rolconnlimit, 7);
-          await server.query(`DROP ROLE ${theirs}`);
-        }
-        // Between the two logins, and before them.
-        const none = [undefined, undefined];
-        assert.deepEqual(
-          await begin("42P01", async (database) => {
-            const client = connect({ database });
-            await client.query(
-              "ALTER TABLE voice.application_event RENAME TO gone",
-            );
-            await client.end();
-          }),
-          none,
-        );
-        assert.deepEqual(
-          await begin("early", () => {
-            throw Object.assign(new Error("early"), { code: "early" });
-          }),
-          none,
-        );
+        await beginInVain(server, id);
       } finally {
-        await server.query(`DROP ROLE IF EXISTS ${names}`);
+        await server.end();
+      }
+    },
+  );
+  onProduct(
+    "the check of cases that cannot begin removes nobody else's login either",
+    async () => {
+      const server = connect();
+      const rolesOf = async (id) =>
+        (
+          await server.query(
+            `SELECT to_jsonb(r) AS role,
+                    (SELECT jsonb_agg(to_jsonb(m) ORDER BY m.oid)
+                     FROM pg_auth_members m WHERE m.member = r.oid) AS member_of
+             FROM pg_roles r WHERE rolname IN ($1, $2)`,
+            [`r05_api_${id}`, `r05_${id}`],
+          )
+        ).rows;
+      try {
+        for (const prefix of ["r05_api_", "r05_"]) {
+          const mark = randomUUID().slice(0, 8);
+          const theirs = prefix + mark;
+          await server.query(
+            `CREATE ROLE ${theirs} NOLOGIN CONNECTION LIMIT 15 IN ROLE pg_monitor`,
+          );
+          try {
+            const before = await rolesOf(mark);
+            assert.equal(before[0].member_of.length, 1);
+            await assert.rejects(beginInVain(server, mark), { code: "42710" });
+            assert.deepEqual(await rolesOf(mark), before, theirs);
+          } finally {
+            await server.query(`DROP ROLE ${theirs}`);
+          }
+        }
+        // It cleans up after itself, however far it got.
+        for (const prefix of ["r05_api_", "r05_"]) {
+          const mark = randomUUID().slice(0, 8);
+          const failed = new Error("failed halfway");
+          await assert.rejects(
+            beginInVain(server, mark, (taken) => {
+              if (taken === prefix + mark) throw failed;
+            }),
+            failed,
+          );
+          assert.deepEqual(await rolesOf(mark), []);
+        }
+      } finally {
         await server.end();
       }
     },
