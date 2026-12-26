@@ -1177,17 +1177,48 @@ async function invoice(
           localInput(periodEnd),
         ],
       ]);
-      await Promise.all([
-        page.waitForURL(
+      const alert = form.getByRole("alert");
+      const redirectPromise = page
+        .waitForURL(
           (url) =>
             url.origin === origins.tenant &&
             url.pathname === "/invoices" &&
             Boolean(url.searchParams.get("invoiceId")),
-        ),
-        form
-          .getByRole("button", { name: "Generate invoice", ...exact })
-          .click(),
-      ]);
+        )
+        .then(() => ({ kind: "redirected" as const }));
+      const alertPromise = alert
+        .waitFor({ state: "visible", timeout: 45_000 })
+        .then(async () => ({
+          kind: "alert" as const,
+          text: (await alert.innerText()).replace(/\s+/g, " ").trim(),
+        }))
+        .catch(() => new Promise<never>(() => {}));
+      await form
+        .getByRole("button", { name: "Generate invoice", ...exact })
+        .click();
+      const outcome = await Promise.race([redirectPromise, alertPromise]);
+      if (outcome.kind === "alert") {
+        // Never keep raw page text in receipts; classify against known static
+        // billing alert strings only so no PII/token can reach evidence.
+        const text = outcome.text;
+        const apiCode = text.startsWith(
+          "Enter a valid start and end date and time",
+        )
+          ? "INVOICE_PERIOD_INVALID"
+          : text.startsWith("The server did not return an invoice ID")
+            ? "INVOICE_ID_MISSING"
+            : text.includes("Billing period must be closed")
+              ? "INVOICE_PERIOD_NOT_CLOSED"
+              : text.includes("No eligible trips found")
+                ? "INVOICE_NO_ELIGIBLE_TRIPS"
+                : text.startsWith("The invoice could not be confirmed")
+                  ? "INVOICE_REQUEST_FAILED"
+                  : "INVOICE_ALERT_UNKNOWN";
+        throw new JourneyStop("INVOICE_GENERATION_ALERT", {
+          stage: "tenant generates the invoice",
+          apiCode,
+        });
+      }
       const invoiceId = new URL(page.url()).searchParams.get("invoiceId")!;
       demand((await page.reload())?.status() === 200, "PAGE_NOT_AVAILABLE");
       const record = await journey.api(
