@@ -45,6 +45,7 @@ import type {
   CrossAppResourceLink,
   DispatchTraceLogRecord,
   EmptyReason,
+  IdentityContext,
   OpenCallSessionCommand,
   OwnedOrderRecord,
   RefreshTier,
@@ -60,7 +61,7 @@ import {
   COMPLAINT_CATEGORIES,
   compareCallbackDeadlines,
 } from "@drts/contracts";
-import { createIdempotencyKey } from "@drts/api-client";
+import { ApiClientError, createIdempotencyKey } from "@drts/api-client";
 import { getOpsClient } from "@/lib/api-client";
 import { voiceCallbackCopy } from "./voice-callbacks/translations";
 import { useTranslation } from "@/lib/i18n";
@@ -667,6 +668,54 @@ function compareCallSessionPriority(
   return new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime();
 }
 
+function getApiErrorStatusCode(error: unknown): number | null {
+  if (error instanceof ApiClientError) {
+    return error.statusCode;
+  }
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    "statusCode" in error &&
+    typeof (error as { statusCode?: unknown }).statusCode === "number"
+  ) {
+    return (error as { statusCode: number }).statusCode;
+  }
+  return null;
+}
+
+function isPermissionDeniedApiError(error: unknown): boolean {
+  const statusCode = getApiErrorStatusCode(error);
+  return statusCode === 401 || statusCode === 403;
+}
+
+function isUncertainOpenSessionOutcomeError(error: unknown): boolean {
+  const statusCode = getApiErrorStatusCode(error);
+  if (statusCode === null) {
+    return true;
+  }
+  return statusCode === 408 || statusCode >= 500;
+}
+
+type AuthSessionSnapshot = {
+  active?: boolean;
+  identity?: Pick<IdentityContext, "realm" | "scopes"> | null;
+};
+
+function canOpenCallSessionWithIdentity(
+  session: AuthSessionSnapshot | null | undefined,
+): boolean {
+  if (session?.active !== true || !session.identity) {
+    return false;
+  }
+  const { realm, scopes } = session.identity;
+  const realmAllowed = realm === "ops" || realm === "system";
+  return (
+    realmAllowed &&
+    Array.isArray(scopes) &&
+    scopes.includes("callcenter:write")
+  );
+}
+
 function classifyEmptyReason(
   errorMessage: string | null,
   filtered: boolean,
@@ -795,14 +844,15 @@ function appendVoiceMetricsHealthDegradation(
 
 function buildWorkspaceAction(
   hasActiveSession: boolean,
+  disabledReasonCodeOverride?: string,
 ): ResourceActionDescriptor {
-  const disabledReasonCode = hasActiveSession
-    ? "active_session_exists"
-    : undefined;
+  const disabledReasonCode =
+    disabledReasonCodeOverride ??
+    (hasActiveSession ? "active_session_exists" : undefined);
 
   return {
     action: "open_call_session",
-    enabled: !hasActiveSession,
+    enabled: !disabledReasonCode,
     riskLevel: "low",
     ...(disabledReasonCode ? { disabledReasonCode } : {}),
   };
@@ -1124,6 +1174,16 @@ export default function CallcenterPage() {
     error instanceof Error ? error.message : t("common.unknown");
 
   const [sessions, setSessions] = useState<RuntimeSessionRecord[]>([]);
+  const [sessionsLoaded, setSessionsLoaded] = useState(false);
+  const [sessionReadPermissionDenied, setSessionReadPermissionDenied] =
+    useState(false);
+  const [sessionWritePermissionDenied, setSessionWritePermissionDenied] =
+    useState(false);
+  const sessionWritePermissionDeniedRef = useRef(false);
+  const [unverifiedOpenAgents, setUnverifiedOpenAgents] = useState<
+    ReadonlyMap<string, number>
+  >(() => new Map());
+  const openIntakeInFlightRef = useRef(false);
   const [callbacks, setCallbacks] = useState<RuntimeCallbackRecord[]>([]);
   const [selectedCallId, setSelectedCallId] = useState<string | null>(null);
   const [selectedOrder, setSelectedOrder] = useState<OwnedOrderRecord | null>(
@@ -1150,7 +1210,35 @@ export default function CallcenterPage() {
   const [usageErrorMessage, setUsageErrorMessage] = useState<string | null>(
     null,
   );
-  const loadRequestSeqRef = useRef(0);
+  const isMountedRef = useRef(true);
+  const sessionsRequestSeqRef = useRef(0);
+  const sessionsStateAppliedSeqRef = useRef(0);
+  const sessionsHealthAppliedSeqRef = useRef(0);
+  const latestNonSilentSessionsSeqRef = useRef(0);
+  const writePermissionSeqRef = useRef(0);
+  const writePermissionAppliedSeqRef = useRef(0);
+  const callbacksRequestSeqRef = useRef(0);
+  const callbacksAppliedSeqRef = useRef(0);
+  const metricsRequestSeqRef = useRef(0);
+  const metricsAppliedSeqRef = useRef(0);
+  const actionErrorSessionsSeqRef = useRef(0);
+  const actionErrorCallbacksSeqRef = useRef(0);
+  const serverCohortRef = useRef<UiCohortMetricsView | null>(null);
+  const usageRecordsRef = useRef<UiCostLedgerItem[]>([]);
+  const latestSessionsOutcomeRef = useRef<{
+    errorMessage: string | null;
+    health?: UiHealthEnvelope | undefined;
+  }>({ errorMessage: null });
+  const latestCallbacksOutcomeRef = useRef<{
+    errorMessage: string | null;
+    health?: UiHealthEnvelope | undefined;
+  }>({ errorMessage: null });
+  const latestMetricsOutcomeRef = useRef<{
+    cohortStatus: VoiceMetricsSectionStatus;
+    usageStatus: VoiceMetricsSectionStatus;
+    cohortErrorMessage: string | null;
+    usageErrorMessage: string | null;
+  } | null>(null);
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState("");
   const [queueView, setQueueView] = useState<QueueView>("sessions");
@@ -1166,7 +1254,7 @@ export default function CallcenterPage() {
     useState<EmptyReason | null>(null);
   const [callbackEmptyReason, setCallbackEmptyReason] =
     useState<EmptyReason | null>(null);
-  const [, setSessionEmptyNextAction] =
+  const [sessionEmptyNextAction, setSessionEmptyNextAction] =
     useState<ResourceActionDescriptor | null>(null);
   const [, setCallbackEmptyNextAction] =
     useState<ResourceActionDescriptor | null>(null);
@@ -1413,19 +1501,52 @@ export default function CallcenterPage() {
     deferredQuery.length > 0 &&
     filteredSessions.length === 0 &&
     filteredCallbackQueue.length === 0;
-  const emptyReason = classifyEmptyReason(
-    error,
-    hasFilteredEmpty,
-    sessions.length,
-    callbacks.length,
-  );
+  const emptyReason = sessionReadPermissionDenied
+    ? "permission_denied"
+    : classifyEmptyReason(
+        error,
+        hasFilteredEmpty,
+        sessions.length,
+        callbacks.length,
+      );
   const effectiveEmptyReason =
-    emptyReason === "no_data"
-      ? (sessionEmptyReason ?? callbackEmptyReason ?? emptyReason)
-      : emptyReason;
+    sessionReadPermissionDenied || sessionEmptyReason === "permission_denied"
+      ? "permission_denied"
+      : emptyReason === "no_data"
+        ? (sessionEmptyReason ?? callbackEmptyReason ?? emptyReason)
+        : emptyReason;
   const emptyCopy = getEmptyStateCopy(t, effectiveEmptyReason);
+  const openSessionPermissionDenied =
+    sessionReadPermissionDenied ||
+    sessionWritePermissionDenied ||
+    sessionEmptyReason === "permission_denied" ||
+    (sessionEmptyNextAction?.action === "open_call_session" &&
+      !sessionEmptyNextAction.enabled);
+  const openSessionSessionsUnavailable = !sessionsLoaded;
+  const openSessionEntryDisabled =
+    openSessionPermissionDenied || openSessionSessionsUnavailable;
+  // One active session per agent: a colleague's, an unassigned or an AI call
+  // must not stop this agent from answering.
+  const intakeAgentId = intakeForm.agentId?.trim() ?? "";
+  const hasActiveSessionForIntakeAgent =
+    intakeAgentId.length > 0 &&
+    sessions.some(
+      (session) =>
+        session.status === "active" &&
+        session.agentId?.trim() === intakeAgentId,
+    );
+  const isIntakeAgentOpenOutcomeUnverified =
+    intakeAgentId.length > 0 && unverifiedOpenAgents.has(intakeAgentId);
   const workspaceAction = buildWorkspaceAction(
-    sessions.some((session) => session.status === "active"),
+    hasActiveSessionForIntakeAgent,
+    openSessionPermissionDenied
+      ? (sessionEmptyNextAction?.disabledReasonCode ??
+          "compliance_scope_required")
+      : openSessionSessionsUnavailable
+        ? "sessions_unavailable"
+        : isIntakeAgentOpenOutcomeUnverified
+          ? "open_outcome_unverified"
+          : undefined,
   );
   const activeRefresh =
     queueView === "callback" ? callbackRefresh : sessionRefresh;
@@ -1632,6 +1753,19 @@ export default function CallcenterPage() {
   ]);
 
   useEffect(() => {
+    if (openSessionEntryDisabled && showIntake) {
+      setShowIntake(false);
+    }
+  }, [openSessionEntryDisabled, showIntake]);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
     void loadData();
   }, [currentLocale]);
 
@@ -1703,97 +1837,300 @@ export default function CallcenterPage() {
     };
   }, [selectedSession?.linkedOrderId]);
 
-  async function loadData(preferredCallId?: string, silent = false) {
+  function syncLoadHealthAndError(updateError: boolean) {
+    const combinedErrorMessage =
+      latestSessionsOutcomeRef.current.errorMessage ??
+      latestCallbacksOutcomeRef.current.errorMessage;
+    if (updateError) {
+      setError(combinedErrorMessage);
+    }
+
+    const baseHealth = combinedErrorMessage
+      ? buildFallbackHealth(combinedErrorMessage)
+      : latestSessionsOutcomeRef.current.health ??
+        latestCallbacksOutcomeRef.current.health ??
+        buildFallbackHealth(null);
+    const nextHealth = latestMetricsOutcomeRef.current
+      ? appendVoiceMetricsHealthDegradation(
+          baseHealth,
+          latestMetricsOutcomeRef.current,
+        )
+      : baseHealth;
+    setHealth(nextHealth);
+  }
+
+  async function refreshSessions(
+    preferredCallId?: string,
+    silent = false,
+  ): Promise<boolean> {
+    const sessionsSeq = ++sessionsRequestSeqRef.current;
     if (!silent) {
+      latestNonSilentSessionsSeqRef.current = sessionsSeq;
       setLoading(true);
     }
 
-    const requestSeq = ++loadRequestSeqRef.current;
-
     try {
-      const client = getOpsClient();
-      const [nextSessionsEnvelope, nextCallbacksEnvelope, metricsResult] =
-        await Promise.all([
-          client.get<CallcenterListEnvelope<RuntimeSessionRecord>>(
-            "/api/callcenter/sessions",
-          ),
-          client.get<CallcenterListEnvelope<RuntimeCallbackRecord>>(
-            "/api/callcenter/callbacks",
-          ),
-          loadVoiceCohortAndUsage(
-            client,
-            buildDefaultVoiceObservationWindow(),
-            {},
-            { serverCohort, usageRecords },
-            currentLocale,
-          ),
-        ]);
+      const nextSessionsEnvelope = await getOpsClient().get<
+        CallcenterListEnvelope<RuntimeSessionRecord>
+      >("/api/callcenter/sessions");
 
-      if (requestSeq !== loadRequestSeqRef.current) {
-        // A newer refresh already started; this response is stale, drop it.
-        return;
+      if (!isMountedRef.current) {
+        return false;
       }
 
-      const nextSessions = nextSessionsEnvelope.items ?? [];
-      const nextCallbacks = nextCallbacksEnvelope.items ?? [];
-      const nextHealth = appendVoiceMetricsHealthDegradation(
-        nextSessionsEnvelope.health ??
-          nextCallbacksEnvelope.health ??
-          buildFallbackHealth(null),
-        metricsResult,
+      const applyState = sessionsSeq > sessionsStateAppliedSeqRef.current;
+      const applyHealth = sessionsSeq > sessionsHealthAppliedSeqRef.current;
+      if (!applyState && !applyHealth) {
+        return false;
+      }
+
+      if (applyState) {
+        sessionsStateAppliedSeqRef.current = sessionsSeq;
+        const nextSessions = nextSessionsEnvelope.items ?? [];
+        setSessions(nextSessions);
+        setSessionsLoaded(true);
+        setSessionReadPermissionDenied(false);
+        setUnverifiedOpenAgents((current) => {
+          let changed = false;
+          const next = new Map<string, number>();
+          for (const [agentId, requiredSeq] of current.entries()) {
+            if (requiredSeq > sessionsSeq) {
+              next.set(agentId, requiredSeq);
+            } else {
+              changed = true;
+            }
+          }
+          return changed ? next : current;
+        });
+        setSessionEmptyReason(nextSessionsEnvelope.emptyState?.reason ?? null);
+        setSessionEmptyNextAction(
+          nextSessionsEnvelope.emptyState?.nextAction ?? null,
+        );
+
+        const sorted = [...nextSessions].sort(compareCallSessionPriority);
+        setSelectedCallId(
+          (currentSelectedCallId) =>
+            sorted.find((session) => session.callId === preferredCallId)
+              ?.callId ??
+            sorted.find((session) => session.callId === currentSelectedCallId)
+              ?.callId ??
+            sorted.find((session) => session.status === "active")?.callId ??
+            sorted[0]?.callId ??
+            null,
+        );
+        setLastRefreshAt(new Date().toISOString());
+      }
+
+      if (applyHealth) {
+        sessionsHealthAppliedSeqRef.current = sessionsSeq;
+        setSessionRefresh(
+          nextSessionsEnvelope.refresh ?? buildFallbackRefreshMetadata("fresh"),
+        );
+        latestSessionsOutcomeRef.current = {
+          errorMessage: null,
+          health: nextSessionsEnvelope.health,
+        };
+        syncLoadHealthAndError(sessionsSeq > actionErrorSessionsSeqRef.current);
+      }
+
+      if (sessionsSeq >= latestNonSilentSessionsSeqRef.current) {
+        setLoading(false);
+      }
+      return applyState;
+    } catch (sessionsError) {
+      if (!isMountedRef.current) {
+        return false;
+      }
+
+      const isPermissionDenied = isPermissionDeniedApiError(sessionsError);
+      const applyDeniedState =
+        isPermissionDenied && sessionsSeq > sessionsStateAppliedSeqRef.current;
+      const applyHealth = sessionsSeq > sessionsHealthAppliedSeqRef.current;
+      if (!applyDeniedState && !applyHealth) {
+        return false;
+      }
+
+      if (applyDeniedState) {
+        sessionsStateAppliedSeqRef.current = sessionsSeq;
+        setSessionReadPermissionDenied(true);
+      }
+
+      if (applyHealth) {
+        sessionsHealthAppliedSeqRef.current = sessionsSeq;
+        setSessionRefresh(buildFallbackRefreshMetadata("degraded"));
+        latestSessionsOutcomeRef.current = {
+          errorMessage: resolveErrorMessage(sessionsError),
+        };
+        syncLoadHealthAndError(true);
+      }
+
+      if (sessionsSeq >= latestNonSilentSessionsSeqRef.current) {
+        setLoading(false);
+      }
+      return false;
+    }
+  }
+
+  async function refreshCallbacks(): Promise<boolean> {
+    const callbacksSeq = ++callbacksRequestSeqRef.current;
+
+    try {
+      const nextCallbacksEnvelope = await getOpsClient().get<
+        CallcenterListEnvelope<RuntimeCallbackRecord>
+      >("/api/callcenter/callbacks");
+
+      if (
+        !isMountedRef.current ||
+        callbacksSeq <= callbacksAppliedSeqRef.current
+      ) {
+        return false;
+      }
+
+      callbacksAppliedSeqRef.current = callbacksSeq;
+      setCallbacks(nextCallbacksEnvelope.items ?? []);
+      setCallbackRefresh(
+        nextCallbacksEnvelope.refresh ?? buildFallbackRefreshMetadata("fresh"),
+      );
+      setCallbackEmptyReason(nextCallbacksEnvelope.emptyState?.reason ?? null);
+      setCallbackEmptyNextAction(
+        nextCallbacksEnvelope.emptyState?.nextAction ?? null,
       );
 
+      latestCallbacksOutcomeRef.current = {
+        errorMessage: null,
+        health: nextCallbacksEnvelope.health,
+      };
+      syncLoadHealthAndError(
+        callbacksSeq > actionErrorCallbacksSeqRef.current,
+      );
+      setLastRefreshAt(new Date().toISOString());
+      return true;
+    } catch (callbacksError) {
+      if (
+        !isMountedRef.current ||
+        callbacksSeq <= callbacksAppliedSeqRef.current
+      ) {
+        return false;
+      }
+
+      callbacksAppliedSeqRef.current = callbacksSeq;
+      setCallbackRefresh(buildFallbackRefreshMetadata("degraded"));
+
+      latestCallbacksOutcomeRef.current = {
+        errorMessage: resolveErrorMessage(callbacksError),
+      };
+      syncLoadHealthAndError(true);
+      return false;
+    }
+  }
+
+  async function refreshMetrics(): Promise<boolean> {
+    const metricsSeq = ++metricsRequestSeqRef.current;
+
+    try {
+      const metricsResult = await loadVoiceCohortAndUsage(
+        getOpsClient(),
+        buildDefaultVoiceObservationWindow(),
+        {},
+        {
+          serverCohort: serverCohortRef.current,
+          usageRecords: usageRecordsRef.current,
+        },
+        currentLocale,
+      );
+
+      if (!isMountedRef.current || metricsSeq <= metricsAppliedSeqRef.current) {
+        return false;
+      }
+
+      metricsAppliedSeqRef.current = metricsSeq;
+      serverCohortRef.current = metricsResult.serverCohort;
+      usageRecordsRef.current = metricsResult.usageRecords;
       setServerCohort(metricsResult.serverCohort);
       setUsageRecords(metricsResult.usageRecords);
       setCohortStatus(metricsResult.cohortStatus);
       setUsageStatus(metricsResult.usageStatus);
       setCohortErrorMessage(metricsResult.cohortErrorMessage);
       setUsageErrorMessage(metricsResult.usageErrorMessage);
-
-      setSessions(nextSessions);
-      setCallbacks(nextCallbacks);
-      setSessionRefresh(
-        nextSessionsEnvelope.refresh ?? buildFallbackRefreshMetadata("fresh"),
-      );
-      setCallbackRefresh(
-        nextCallbacksEnvelope.refresh ?? buildFallbackRefreshMetadata("fresh"),
-      );
-      setSessionEmptyReason(nextSessionsEnvelope.emptyState?.reason ?? null);
-      setCallbackEmptyReason(nextCallbacksEnvelope.emptyState?.reason ?? null);
-      setSessionEmptyNextAction(
-        nextSessionsEnvelope.emptyState?.nextAction ?? null,
-      );
-      setCallbackEmptyNextAction(
-        nextCallbacksEnvelope.emptyState?.nextAction ?? null,
-      );
-      setHealth(nextHealth);
-      setLastRefreshAt(new Date().toISOString());
-      setError(null);
-
-      const sorted = [...nextSessions].sort(compareCallSessionPriority);
-      const fallbackSelection =
-        sorted.find((session) => session.callId === preferredCallId)?.callId ??
-        sorted.find((session) => session.callId === selectedCallId)?.callId ??
-        sorted.find((session) => session.status === "active")?.callId ??
-        sorted[0]?.callId ??
-        null;
-      setSelectedCallId(fallbackSelection);
-    } catch (nextError) {
-      if (requestSeq !== loadRequestSeqRef.current) {
-        return;
+      latestMetricsOutcomeRef.current = {
+        cohortStatus: metricsResult.cohortStatus,
+        usageStatus: metricsResult.usageStatus,
+        cohortErrorMessage: metricsResult.cohortErrorMessage,
+        usageErrorMessage: metricsResult.usageErrorMessage,
+      };
+      syncLoadHealthAndError(false);
+      return true;
+    } catch {
+      if (!isMountedRef.current || metricsSeq <= metricsAppliedSeqRef.current) {
+        return false;
       }
-      const message = resolveErrorMessage(nextError);
-      setError(message);
-      setSessionRefresh(buildFallbackRefreshMetadata("degraded"));
-      setCallbackRefresh(buildFallbackRefreshMetadata("degraded"));
-      setHealth(buildFallbackHealth(message));
-      setCohortStatus(serverCohort ? "stale" : "unavailable");
-      setUsageStatus(usageRecords.length > 0 ? "stale" : "unavailable");
-    } finally {
-      if (requestSeq === loadRequestSeqRef.current && !silent) {
-        setLoading(false);
-      }
+
+      metricsAppliedSeqRef.current = metricsSeq;
+      const cohortStatusNext: VoiceMetricsSectionStatus =
+        serverCohortRef.current ? "stale" : "unavailable";
+      const usageStatusNext: VoiceMetricsSectionStatus =
+        usageRecordsRef.current.length > 0 ? "stale" : "unavailable";
+      setCohortStatus(cohortStatusNext);
+      setUsageStatus(usageStatusNext);
+      latestMetricsOutcomeRef.current = {
+        cohortStatus: cohortStatusNext,
+        usageStatus: usageStatusNext,
+        cohortErrorMessage: null,
+        usageErrorMessage: null,
+      };
+      syncLoadHealthAndError(false);
+      return false;
     }
+  }
+
+  async function refreshWritePermission(): Promise<boolean> {
+    const checkSeq = ++writePermissionSeqRef.current;
+
+    try {
+      const authSession =
+        await getOpsClient().get<AuthSessionSnapshot>("/api/auth/session");
+
+      if (
+        !isMountedRef.current ||
+        checkSeq <= writePermissionAppliedSeqRef.current
+      ) {
+        return false;
+      }
+
+      writePermissionAppliedSeqRef.current = checkSeq;
+      if (canOpenCallSessionWithIdentity(authSession)) {
+        sessionWritePermissionDeniedRef.current = false;
+        setSessionWritePermissionDenied(false);
+        return true;
+      }
+
+      sessionWritePermissionDeniedRef.current = true;
+      setSessionWritePermissionDenied(true);
+      return false;
+    } catch (authError) {
+      if (
+        isMountedRef.current &&
+        isPermissionDeniedApiError(authError) &&
+        checkSeq > writePermissionAppliedSeqRef.current
+      ) {
+        writePermissionAppliedSeqRef.current = checkSeq;
+        sessionWritePermissionDeniedRef.current = true;
+        setSessionWritePermissionDenied(true);
+      }
+      return false;
+    }
+  }
+
+  async function loadData(preferredCallId?: string, silent = false) {
+    const tasks: Array<Promise<unknown>> = [
+      refreshSessions(preferredCallId, silent),
+      refreshCallbacks(),
+      refreshMetrics(),
+    ];
+    if (sessionWritePermissionDeniedRef.current) {
+      tasks.push(refreshWritePermission());
+    }
+    await Promise.allSettled(tasks);
   }
 
   async function runGuardedAction(
@@ -1815,6 +2152,8 @@ export default function CallcenterPage() {
     try {
       await action(guard.reason);
     } catch (nextError) {
+      actionErrorSessionsSeqRef.current = sessionsRequestSeqRef.current;
+      actionErrorCallbacksSeqRef.current = callbacksRequestSeqRef.current;
       setError(resolveErrorMessage(nextError));
     } finally {
       setBusyKey(null);
@@ -2080,8 +2419,13 @@ export default function CallcenterPage() {
           </Link>,
           <CanvasBtn
             key="open-session"
-            onClick={() => setShowIntake((current) => !current)}
-            disabled={!workspaceAction.enabled}
+            onClick={() => {
+              if (openSessionEntryDisabled) {
+                return;
+              }
+              setShowIntake((current) => !current);
+            }}
+            disabled={openSessionEntryDisabled}
             variant="primary"
           >
             {showIntake
@@ -2322,7 +2666,13 @@ export default function CallcenterPage() {
               >
                 {workspaceAction.enabled
                   ? t("callcenter.intake.ready")
-                  : t("callcenter.intake.blockedByActiveSession")}
+                  : workspaceAction.disabledReasonCode ===
+                      "active_session_exists"
+                    ? t("callcenter.intake.blockedByActiveSession")
+                    : getDisabledReasonLabel(
+                        t,
+                        workspaceAction.disabledReasonCode,
+                      )}
               </CanvasPill>
             }
           >
@@ -2330,24 +2680,94 @@ export default function CallcenterPage() {
               style={intakeGridStyle}
               onSubmit={(event) => {
                 event.preventDefault();
+                if (
+                  !intakeAgentId ||
+                  !workspaceAction.enabled ||
+                  openIntakeInFlightRef.current
+                ) {
+                  return;
+                }
+                openIntakeInFlightRef.current = true;
+                const submittedAgentId = intakeAgentId;
+                const submittedCommand: OpenCallSessionCommand = {
+                  ...intakeForm,
+                  agentId: submittedAgentId,
+                };
                 void runGuardedAction(
                   "open-intake",
                   workspaceAction,
                   async () => {
-                    const created =
-                      await getOpsClient().openCallSession(intakeForm);
-                    setShowIntake(false);
-                    setIntakeForm(INITIAL_INTAKE_FORM);
-                    setSelectedCallId(created.callId);
-                    setOutcomeNotice({
-                      tone: "success",
-                      message: t("callcenter.notice.sessionOpened", {
-                        callId: created.callId,
-                      }),
-                    });
-                    await loadData(created.callId);
+                    try {
+                      const created =
+                        await getOpsClient().openCallSession(submittedCommand);
+                      const confirmedSession: RuntimeSessionRecord = {
+                        ...created,
+                        agentId: created.agentId?.trim() || submittedAgentId,
+                      };
+                      const postSeq = ++sessionsRequestSeqRef.current;
+                      sessionsStateAppliedSeqRef.current = postSeq;
+                      sessionsHealthAppliedSeqRef.current = postSeq;
+                      writePermissionAppliedSeqRef.current =
+                        ++writePermissionSeqRef.current;
+                      sessionWritePermissionDeniedRef.current = false;
+                      setSessionWritePermissionDenied(false);
+                      setSessions((current) => [
+                        confirmedSession,
+                        ...current.filter(
+                          (session) =>
+                            session.callId !== confirmedSession.callId,
+                        ),
+                      ]);
+                      setSessionsLoaded(true);
+                      setUnverifiedOpenAgents((current) => {
+                        if (!current.has(submittedAgentId)) {
+                          return current;
+                        }
+                        const next = new Map(current);
+                        next.delete(submittedAgentId);
+                        return next;
+                      });
+                      setShowIntake(false);
+                      setIntakeForm(INITIAL_INTAKE_FORM);
+                      setSelectedCallId(confirmedSession.callId);
+                      setOutcomeNotice({
+                        tone: "success",
+                        message: t("callcenter.notice.sessionOpened", {
+                          callId: confirmedSession.callId,
+                        }),
+                      });
+                      void refreshCallbacks();
+                      void refreshMetrics();
+                      void refreshSessions(confirmedSession.callId, true);
+                    } catch (openError) {
+                      if (isPermissionDeniedApiError(openError)) {
+                        writePermissionAppliedSeqRef.current =
+                          ++writePermissionSeqRef.current;
+                        sessionWritePermissionDeniedRef.current = true;
+                        setSessionWritePermissionDenied(true);
+                      } else if (isUncertainOpenSessionOutcomeError(openError)) {
+                        const uncertainSeq = ++sessionsRequestSeqRef.current;
+                        sessionsStateAppliedSeqRef.current = uncertainSeq;
+                        const verifyAfterSeq = uncertainSeq + 1;
+                        setUnverifiedOpenAgents((current) => {
+                          const next = new Map(current);
+                          next.set(
+                            submittedAgentId,
+                            Math.max(
+                              current.get(submittedAgentId) ?? 0,
+                              verifyAfterSeq,
+                            ),
+                          );
+                          return next;
+                        });
+                        void refreshSessions(undefined, true);
+                      }
+                      throw openError;
+                    }
                   },
-                );
+                ).finally(() => {
+                  openIntakeInFlightRef.current = false;
+                });
               }}
             >
               <CanvasField
@@ -2440,7 +2860,11 @@ export default function CallcenterPage() {
               <div style={{ display: "flex", alignItems: "end" }}>
                 <ActionButton
                   theme={theme}
-                  disabled={!workspaceAction.enabled}
+                  disabled={
+                    !workspaceAction.enabled ||
+                    !intakeAgentId ||
+                    busyKey === "open-intake"
+                  }
                   helper={getActionHelper(t, workspaceAction)}
                   busy={busyKey === "open-intake"}
                   label={
@@ -3006,8 +3430,13 @@ export default function CallcenterPage() {
                       <CanvasBtn
                         theme={theme}
                         variant="primary"
-                        disabled={!workspaceAction.enabled}
-                        onClick={() => setShowIntake(true)}
+                        disabled={openSessionEntryDisabled}
+                        onClick={() => {
+                          if (openSessionEntryDisabled) {
+                            return;
+                          }
+                          setShowIntake(true);
+                        }}
                       >
                         {getActionLabel(t, "open_call_session")}
                       </CanvasBtn>
