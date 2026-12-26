@@ -1599,7 +1599,7 @@ CANDIDATE_SYNC_DEFERRED_STALL_THRESHOLD = 4
 CANDIDATE_CI_UNCHANGED_STALL_SECONDS = 60 * 60
 CANDIDATE_CI_WAITING_LIMIT = 10
 GATE_FAILURE_RECOVERY_SPECS: tuple[tuple[str, str, str, frozenset[str]], ...] = (
-    ("CI", ".github/workflows/ci.yml", "Change scope", frozenset({"Change scope", "Smoke acceptance"})),
+    ("CI", ".github/workflows/ci.yml", "Change scope", frozenset({"Change scope", "Commit trailers", "Runtime mirror guard", "Smoke acceptance"})),
     ("CI (integration trunk)", ".github/workflows/ci-integ.yml", "candidate", frozenset({"candidate", "ci-integ"})),
 )
 MAX_GATE_RERUN_PROPAGATION_POLLS = 6

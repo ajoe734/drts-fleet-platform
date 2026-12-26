@@ -44,6 +44,7 @@ def expression(text: str, context: dict[str, object]) -> object:
     text = re.sub(r"\b(?:github|needs|matrix|steps|inputs)\.[\w.-]+",
                   lambda match: repr(context[match.group()]), text)
     text = text.replace("&&", " and ").replace("||", " or ")
+    text = re.sub(r"\balways\(\)", "True", text)
     text = re.sub(r"(?<!['\"])\btrue\b(?!['\"])", "True", text)
     text = re.sub(r"(?<!['\"])\bfalse\b(?!['\"])", "False", text)
     tree = ast.parse(text, mode="eval")
@@ -607,6 +608,14 @@ class StaticCheckOwnershipTests(unittest.TestCase):
             ("bridge_same_ready_completed_after_current_created", sha1, "org/repo", [], [], [make_integ_run(rid=9300, updated_at="2026-12-26T17:18:00Z")], {9300: [make_approval()]}, None, 9301, "2026-12-26T17:15:00Z", False, None, 0, "false", "false"),
             ("bridge_cancelled_after_bridge_started_before_current", sha1, "org/repo", [], [], [make_integ_run(status="completed", conclusion="cancelled")], {8101: [make_approval()]}, cancelled_bridge_jobs, 9301, "2026-12-26T17:19:00Z", False, None, 0, "true", "true"),
             ("bridge_cancelled_without_bridge_job_start", sha1, "org/repo", [], [], [make_integ_run(status="completed", conclusion="cancelled")], {8101: [make_approval()]}, {8101: []}, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
+            ("bridge_in_progress_with_completed_bridge_job_before_current", sha1, "org/repo", [], [], [make_integ_run(status="in_progress", conclusion=None)], {8101: [make_approval()]}, {8101: [{"name": "Await local approval (transition bridge)", "status": "completed", "conclusion": "success", "started_at": "2026-12-26T17:17:00Z"}]}, 9301, "2026-12-26T17:19:00Z", False, None, 0, "true", "true"),
+            ("bridge_in_progress_with_in_progress_bridge_job_before_current", sha1, "org/repo", [], [], [make_integ_run(status="in_progress", conclusion=None)], {8101: [make_approval()]}, {8101: [{"name": "Await local approval (transition bridge)", "status": "in_progress", "conclusion": None, "started_at": "2026-12-26T17:17:00Z"}]}, 9301, "2026-12-26T17:19:00Z", False, None, 0, "true", "true"),
+            ("bridge_in_progress_with_waiting_bridge_job", sha1, "org/repo", [], [], [make_integ_run(status="in_progress", conclusion=None)], {8101: [make_approval()]}, {8101: [{"name": "Await local approval (transition bridge)", "status": "waiting", "conclusion": None, "started_at": None}]}, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
+            ("bridge_in_progress_with_bridge_job_after_current_created", sha1, "org/repo", [], [], [make_integ_run(status="in_progress", conclusion=None)], {8101: [make_approval()]}, {8101: [{"name": "Await local approval (transition bridge)", "status": "completed", "conclusion": "success", "started_at": "2026-12-26T17:17:00Z"}]}, 9301, "2026-12-26T17:15:00Z", False, None, 0, "false", "false"),
+            ("bridge_in_progress_with_failed_bridge_job", sha1, "org/repo", [], [], [make_integ_run(status="in_progress", conclusion=None)], {8101: [make_approval()]}, {8101: [{"name": "Await local approval (transition bridge)", "status": "completed", "conclusion": "failure", "started_at": "2026-12-26T17:17:00Z"}]}, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
+            ("bridge_completed_success_after_current_with_bridge_job_before_current", sha1, "org/repo", [], [], [make_integ_run(status="completed", conclusion="success", updated_at="2026-12-26T17:19:06Z")], {8101: [make_approval()]}, {8101: [{"name": "Await local approval (transition bridge)", "status": "completed", "conclusion": "success", "started_at": "2026-12-26T17:17:00Z"}]}, 9301, "2026-12-26T17:19:00Z", False, None, 0, "true", "true"),
+            ("bridge_completed_failure_with_succeeded_bridge_job_before_current", sha1, "org/repo", [], [], [make_integ_run(status="completed", conclusion="failure")], {8101: [make_approval()]}, {8101: [{"name": "Await local approval (transition bridge)", "status": "completed", "conclusion": "success", "started_at": "2026-12-26T17:17:00Z"}]}, 9301, "2026-12-26T17:19:00Z", False, None, 0, "true", "true"),
+            ("bridge_completed_failure_with_failed_bridge_job", sha1, "org/repo", [], [], [make_integ_run(status="completed", conclusion="failure")], {8101: [make_approval()]}, {8101: [{"name": "Await local approval (transition bridge)", "status": "completed", "conclusion": "failure", "started_at": "2026-12-26T17:17:00Z"}]}, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
             ("bridge_missing_timestamps", sha1, "org/repo", [], [], [make_integ_run(updated_at=None)], {8101: [make_approval()]}, None, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
             ("bridge_wrong_pr", sha1, "org/repo", [], [], [make_integ_run(pr=9999)], {8101: [make_approval()]}, None, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
             ("bridge_sha1_head_sha2_race", sha2, "org/repo", [], [], [make_integ_run(sha=sha1)], {8101: [make_approval()]}, None, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
@@ -663,6 +672,45 @@ class StaticCheckOwnershipTests(unittest.TestCase):
         for job, (required_name, _) in REQUIRED_CHECK_SPECS.items():
             self.assertEqual(expression(scalar(job_block(CI, job), "name", 4), gate_fail_ctx), required_name)
         self.assertEqual(expression(scalar(job_block(INTEG, "ci-integ"), "name", 4), gate_fail_ctx), "ci-integ")
+
+        for req_job in ("commit-trailers", "runtime-mirror-guard"):
+            blk = job_block(CI, req_job)
+            self.assertEqual(scalar(blk, "if", 4), "always()", req_job)
+            verify_step = step_block(blk, "Verify scope gate")
+            self.assertEqual(scalar(verify_step, "if", 8), "always()", req_job)
+            verify_script = verify_step.split("        run: |\n", 1)[1]
+            verify_cases = (
+                ("failure", "", "", "pull_request", "dev", "false", False),
+                ("cancelled", "", "", "pull_request", "dev", "false", False),
+                ("skipped", "", "", "pull_request", "dev", "false", False),
+                ("success", "", "", "pull_request", "dev", "false", False),
+                ("success", "unexpected", "", "pull_request", "dev", "false", False),
+                ("success", "false", "", "push", "main", "", False),
+                ("success", "false", "", "workflow_dispatch", "dev", "", False),
+                ("success", "false", "", "pull_request", "main", "false", False),
+                ("success", "false", "true", "pull_request", "dev", "false", False),
+                ("success", "false", "false", "pull_request", "dev", "true", True),
+                ("success", "false", "false", "pull_request", "dev", "false", True),
+                ("success", "true", "true", "pull_request", "dev", "false", True),
+                ("success", "true", "not_applicable", "pull_request", "main", "false", True),
+                ("success", "true", "not_applicable", "push", "main", "", True),
+                ("success", "true", "not_applicable", "workflow_dispatch", "dev", "", True),
+            )
+            for scope_res, run_full, approval_ver, ev_name, b_ref, pr_draft, should_pass in verify_cases:
+                with self.subTest(job=req_job, scope_res=scope_res, run_full=run_full, approval_ver=approval_ver, ev_name=ev_name, b_ref=b_ref, pr_draft=pr_draft):
+                    res = subprocess.run(
+                        ["bash", "-e", "-c", verify_script], capture_output=True, text=True,
+                        env={
+                            **os.environ,
+                            "SCOPE_RESULT": scope_res,
+                            "RUN_FULL_CI": run_full,
+                            "APPROVAL_VERIFIED": approval_ver,
+                            "EVENT_NAME": ev_name,
+                            "BASE_REF": b_ref,
+                            "PR_DRAFT": pr_draft,
+                        },
+                    )
+                    self.assertEqual(res.returncode == 0, should_pass, res.stdout + res.stderr)
 
         smoke_script = step_block(job_block(CI, "smoke-acceptance"), "Aggregate scoped smoke gate").split("        run: |\n", 1)[1]
         smoke_res = subprocess.run(

@@ -285,7 +285,10 @@ jobs:
                           continue
                       run_status = str(r.get("status") or "").strip().lower()
                       run_conclusion = str(r.get("conclusion") or "").strip().lower()
-                      if run_status != "completed" or run_conclusion not in {"success", "cancelled"}:
+                      if not (
+                          run_status == "in_progress"
+                          or (run_status == "completed" and run_conclusion in {"success", "cancelled", "failure"})
+                      ):
                           continue
                       prs = r.get("pull_requests")
                       if not isinstance(prs, list) or not any(isinstance(p, dict) and p.get("number") == pr_number for p in prs):
@@ -293,25 +296,39 @@ jobs:
                       matching_runs.append(r)
                   matching_runs.sort(key=lambda r: int(r["id"]), reverse=True)
                   for r in matching_runs[:10]:
+                      run_status = str(r.get("status") or "").strip().lower()
                       run_conclusion = str(r.get("conclusion") or "").strip().lower()
-                      if run_conclusion == "success":
-                          bridge_done_at = parse_iso_utc(r.get("updated_at"))
-                          if bridge_done_at is None or bridge_done_at > current_created_at:
-                              continue
-                      else:
-                          jobs = fetch_jobs(f"repos/{repo}/actions/runs/{r['id']}/jobs?per_page=100")
+                      jobs = fetch_jobs(f"repos/{repo}/actions/runs/{r['id']}/jobs?per_page=100")
+                      bridge_jobs = [
+                          j for j in jobs
+                          if isinstance(j, dict)
+                          and j.get("name") == "Await local approval (transition bridge)"
+                      ]
+                      if bridge_jobs:
                           bridge_started = [
                               dt for dt in (
                                   parse_iso_utc(j.get("started_at"))
-                                  for j in jobs
-                                  if isinstance(j, dict)
-                                  and j.get("name") == "Await local approval (transition bridge)"
-                                  and str(j.get("status") or "").strip().lower() == "completed"
-                                  and str(j.get("conclusion") or "").strip().lower() in {"success", "cancelled"}
+                                  for j in bridge_jobs
+                                  if (
+                                      (
+                                          str(j.get("status") or "").strip().lower() == "completed"
+                                          and str(j.get("conclusion") or "").strip().lower() in {"success", "cancelled"}
+                                      )
+                                      or (
+                                          str(j.get("status") or "").strip().lower() == "in_progress"
+                                          and not str(j.get("conclusion") or "").strip()
+                                      )
+                                  )
                               )
                               if dt is not None
                           ]
                           if not bridge_started or min(bridge_started) > current_created_at:
+                              continue
+                      else:
+                          if run_status != "completed" or run_conclusion != "success":
+                              continue
+                          bridge_done_at = parse_iso_utc(r.get("updated_at"))
+                          if bridge_done_at is None or bridge_done_at > current_created_at:
                               continue
                       approvals = fetch_list(f"repos/{repo}/actions/runs/{r['id']}/approvals")
                       if any(
@@ -424,9 +441,33 @@ jobs:
   commit-trailers:
     name: ${{ (github.event_name == 'pull_request' && needs.scope.outputs.run_full_ci == 'false') && 'Commit trailers (draft fast check)' || 'Commit trailers' }}
     needs: scope
+    # Stays `always()`: Commit trailers is a required check on main and dev,
+    # and GitHub treats a skipped required check as passing. When `scope`
+    # fails, is cancelled, or omits `run_full_ci`, this job must still run
+    # and fail closed instead of being skipped under the required name.
+    if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - name: Verify scope gate
+        if: always()
+        env:
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          RUN_FULL_CI: ${{ needs.scope.outputs.run_full_ci }}
+          APPROVAL_VERIFIED: ${{ needs.scope.outputs.approval_verified }}
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
+        run: |
+          [ "$SCOPE_RESULT" = "success" ] || { echo "::error::Change scope gate did not succeed ($SCOPE_RESULT)."; exit 1; }
+          if [ "$RUN_FULL_CI" = "true" ]; then
+            exit 0
+          fi
+          if [ "$RUN_FULL_CI" = "false" ] && [ "$EVENT_NAME" = "pull_request" ] && { [ "$PR_DRAFT" = "true" ] || { [ "$BASE_REF" = "dev" ] && [ "$APPROVAL_VERIFIED" != "true" ]; }; }; then
+            exit 0
+          fi
+          echo "::error::Change scope gate did not emit a valid full/fast decision (run_full_ci='$RUN_FULL_CI', approval_verified='$APPROVAL_VERIFIED', event='$EVENT_NAME', base='$BASE_REF', draft='$PR_DRAFT')."
+          exit 1
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -565,9 +606,33 @@ jobs:
   runtime-mirror-guard:
     name: ${{ (github.event_name == 'pull_request' && needs.scope.outputs.run_full_ci == 'false') && 'Runtime mirror guard (draft fast check)' || 'Runtime mirror guard' }}
     needs: scope
+    # Stays `always()`: Runtime mirror guard is a required check on main and
+    # dev, and GitHub treats a skipped required check as passing. When `scope`
+    # fails, is cancelled, or omits `run_full_ci`, this job must still run
+    # and fail closed instead of being skipped under the required name.
+    if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - name: Verify scope gate
+        if: always()
+        env:
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          RUN_FULL_CI: ${{ needs.scope.outputs.run_full_ci }}
+          APPROVAL_VERIFIED: ${{ needs.scope.outputs.approval_verified }}
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
+        run: |
+          [ "$SCOPE_RESULT" = "success" ] || { echo "::error::Change scope gate did not succeed ($SCOPE_RESULT)."; exit 1; }
+          if [ "$RUN_FULL_CI" = "true" ]; then
+            exit 0
+          fi
+          if [ "$RUN_FULL_CI" = "false" ] && [ "$EVENT_NAME" = "pull_request" ] && { [ "$PR_DRAFT" = "true" ] || { [ "$BASE_REF" = "dev" ] && [ "$APPROVAL_VERIFIED" != "true" ]; }; }; then
+            exit 0
+          fi
+          echo "::error::Change scope gate did not emit a valid full/fast decision (run_full_ci='$RUN_FULL_CI', approval_verified='$APPROVAL_VERIFIED', event='$EVENT_NAME', base='$BASE_REF', draft='$PR_DRAFT')."
+          exit 1
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
