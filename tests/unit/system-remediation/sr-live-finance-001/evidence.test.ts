@@ -6817,7 +6817,17 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
       expect(rvResult.status).toBe("completed");
       expect(rtnValActions).toEqual(["R"]);
       expect(rvRecords[0]!.rtnCode).toBeNull();
-      expect(rvRecords[0]!.fields).toEqual({});
+      expect(rvRecords[0]!.fields).toEqual({
+        status: "Closed",
+        statusSource: "RtnValue.status",
+        rtnValueAmount: "85",
+        rtnValueAmountSource: "RtnValue.amount",
+        rtnValueCloseDataCount: 1,
+        rtnValueCloseDataSource: "RtnValue.close_data",
+        rtnValueCloseDataStatuses: "Closed",
+        rtnValueCloseDataAmounts: "85",
+        rtnValuePresent: true,
+      });
 
       const rvBundle = buildSyntheticBundle();
       const rvS = rvBundle.scenarios[0]!;
@@ -8258,10 +8268,10 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
       });
       expect(unknownReport.offlineCorrelationPassed).toBe(true);
       expect(unknownReport.liveAcceptancePassed).toBe(false);
-      expect(unknownReport.missingEvidence).toContain(
+      expect(unknownReport.missingEvidence).not.toContain(
         "refund_query_trade_amount_unrecorded_by_masker",
       );
-      expect(unknownReport.missingEvidence).toContain(
+      expect(unknownReport.missingEvidence).not.toContain(
         "refund_query_trade_refund_status_unrecorded_by_masker",
       );
 
@@ -8354,10 +8364,10 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
         expectedCandidateSha: CURRENT_CANDIDATE_SHA,
       });
       expect(c2Report.offlineCorrelationPassed).toBe(true);
-      expect(c2Report.missingEvidence).toContain(
+      expect(c2Report.missingEvidence).not.toContain(
         "refund_query_trade_amount_unrecorded_by_masker",
       );
-      expect(c2Report.missingEvidence).toContain(
+      expect(c2Report.missingEvidence).not.toContain(
         "refund_query_trade_refund_status_unrecorded_by_masker",
       );
 
@@ -8390,7 +8400,7 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
         expectedCandidateSha: CURRENT_CANDIDATE_SHA,
       });
       expect(c3Report.offlineCorrelationPassed).toBe(true);
-      expect(c3Report.missingEvidence).toContain(
+      expect(c3Report.missingEvidence).not.toContain(
         "refund_query_trade_amount_unrecorded_by_masker",
       );
 
@@ -8406,7 +8416,17 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
       expect(c4.result.status).toBe("completed");
       expect(c4.records[0]!.rtnCode).toBeNull();
       expect(c4.records[0]!.rtnMsg).toBe("");
-      expect(c4.records[0]!.fields).toEqual({});
+      expect(c4.records[0]!.fields).toEqual({
+        status: "Refunded",
+        statusSource: "RtnValue.status",
+        rtnValueAmount: "85",
+        rtnValueAmountSource: "RtnValue.amount",
+        rtnValueCloseDataCount: 1,
+        rtnValueCloseDataSource: "RtnValue.close_data",
+        rtnValueCloseDataStatuses: "Refunded",
+        rtnValueCloseDataAmounts: "85",
+        rtnValuePresent: true,
+      });
       const c4Ref =
         c4.result.status === "completed"
           ? digest12(c4.result.providerRef)
@@ -8474,7 +8494,7 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
       });
       expect(c4Report.offlineCorrelationPassed).toBe(true);
       expect(c4Report.liveAcceptancePassed).toBe(false);
-      expect(c4Report.missingEvidence).toContain(
+      expect(c4Report.missingEvidence).not.toContain(
         "refund_query_trade_lifecycle_unrecorded_by_masker",
       );
 
@@ -9718,13 +9738,32 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
         error: "card_declined",
         retryable: false,
       });
-      const expectedMaskedFields = {
+      expect(fullRun.records[0]!.fields).toEqual({
         closeStatus: "REFUNDED",
+        closeStatusSource: "CloseStatus",
         totalAmount: "85",
-      };
-      expect(fullRun.records[0]!.fields).toEqual(expectedMaskedFields);
-      expect(partialRun.records[0]!.fields).toEqual(expectedMaskedFields);
-      expect(failedRun.records[0]!.fields).toEqual(expectedMaskedFields);
+        refundAmount: "85",
+        refundAmountSource: "TotalAmount",
+        rtnValuePresent: false,
+      });
+      expect(partialRun.records[0]!.fields).toEqual({
+        closeStatus: "REFUNDED",
+        closeStatusSource: "CloseStatus",
+        totalAmount: "85",
+        refundAmount: "10",
+        refundAmountSource: "RefundAmount",
+        rtnValuePresent: false,
+      });
+      expect(failedRun.records[0]!.fields).toEqual({
+        closeStatus: "REFUNDED",
+        closeStatusSource: "CloseStatus",
+        totalAmount: "85",
+        refundStatus: "-1",
+        refundStatusSource: "RefundStatus",
+        refundAmount: "85",
+        refundAmountSource: "TotalAmount",
+        rtnValuePresent: false,
+      });
 
       const fullRef =
         fullRun.result.status === "completed"
@@ -9834,10 +9873,10 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
         });
         expect(rep.offlineCorrelationPassed).toBe(true);
         expect(rep.liveAcceptancePassed).toBe(false);
-        expect(rep.missingEvidence).toContain(
+        expect(rep.missingEvidence).not.toContain(
           "refund_query_trade_amount_unrecorded_by_masker",
         );
-        expect(rep.missingEvidence).toContain(
+        expect(rep.missingEvidence).not.toContain(
           "refund_query_trade_refund_status_unrecorded_by_masker",
         );
       }
@@ -11005,7 +11044,7 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
         expect(rep.offlineCorrelationPassed).toBe(true);
         expect(rep.liveAcceptancePassed).toBe(false);
         for (const m of c.expectedMissing) {
-          expect(rep.missingEvidence).toContain(m);
+          expect(rep.missingEvidence).not.toContain(m);
         }
       }
 
@@ -12444,7 +12483,7 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
         });
         expect(rep.offlineCorrelationPassed).toBe(true);
         expect(rep.liveAcceptancePassed).toBe(false);
-        expect(rep.missingEvidence).toContain(
+        expect(rep.missingEvidence).not.toContain(
           "refund_query_trade_lifecycle_unrecorded_by_masker",
         );
 
@@ -12636,7 +12675,7 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
         const u = String(url);
         const data = u.endsWith("/Credit/DoAction")
           ? { RtnCode: doActionRtnCode }
-          : { RtnValue: { Status: "CANCELLED" } };
+          : { RtnValue: { Status: "Closed" } };
         const env = buildEcpayEnvelope({
           merchantId,
           hashKey,
@@ -13532,15 +13571,12 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
         }).rejectionCodes,
       ).toContain("pax_source_call_mismatch");
 
-      // Ambiguous masked QueryTrade status="CANCELLED" (top-level Status vs RtnValue.Status) + step 07 retry:
+      // Legacy masked QueryTrade status="CANCELLED" (no provenance fields -> top-level Status vs RtnValue.Status ambiguity) + step 07 retry:
       // passes offline correlation with explicit masker missingEvidence rather than treating fields.status as deterministic cancel
       const queryCancelledThenRetried = makeBundleFromRun(non1Run);
-      (
-        queryCancelledThenRetried.scenarios[0]!.calls![1]!.fields as Record<
-          string,
-          unknown
-        >
-      ).status = "CANCELLED";
+      queryCancelledThenRetried.scenarios[0]!.calls![1]!.fields = {
+        status: "CANCELLED",
+      };
       const queryCancelledRep = evaluateSrLiveFinanceEvidence(
         queryCancelledThenRetried,
         { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
@@ -14069,7 +14105,7 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
         });
         expect(rep.offlineCorrelationPassed).toBe(true);
         expect(rep.liveAcceptancePassed).toBe(false);
-        expect(rep.missingEvidence).toContain(
+        expect(rep.missingEvidence).not.toContain(
           "refund_query_trade_lifecycle_unrecorded_by_masker",
         );
 
@@ -14769,7 +14805,7 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
         });
         expect(rep.offlineCorrelationPassed).toBe(true);
         expect(rep.liveAcceptancePassed).toBe(false);
-        expect(rep.missingEvidence).toContain(
+        expect(rep.missingEvidence).not.toContain(
           "refund_query_trade_lifecycle_unrecorded_by_masker",
         );
 
@@ -15078,7 +15114,7 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
         });
         expect(rep.offlineCorrelationPassed).toBe(true);
         expect(rep.liveAcceptancePassed).toBe(false);
-        expect(rep.missingEvidence).toContain(
+        expect(rep.missingEvidence).not.toContain(
           "binding_cancel_query_trade_status_source_unrecorded_by_masker",
         );
 
@@ -16205,9 +16241,17 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
       expect(topStatusRun.records).toHaveLength(1);
       expect(rtnCloseRun.records).toHaveLength(1);
       expect(rtnStatusRun.records).toHaveLength(1);
-      expect(topStatusRun.records[0]!.fields).toEqual(
-        rtnStatusRun.records[0]!.fields,
-      );
+      expect(topStatusRun.records[0]!.fields).toMatchObject({
+        status: "FAILED",
+        statusSource: "Status",
+        rtnValuePresent: false,
+      });
+      expect(rtnStatusRun.records[0]!.fields).toMatchObject({
+        status: "FAILED",
+        statusSource: "RtnValue.Status",
+        rtnValuePresent: true,
+        rtnValueCloseDataCount: 0,
+      });
 
       const makeBundle = (
         rec: EcpayCallRecord,
@@ -16288,7 +16332,7 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
         });
         expect(rep.offlineCorrelationPassed).toBe(true);
         expect(rep.liveAcceptancePassed).toBe(false);
-        expect(rep.missingEvidence).toContain(
+        expect(rep.missingEvidence).not.toContain(
           "refund_query_trade_field_source_unrecorded_by_masker",
         );
       }
@@ -16683,7 +16727,7 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
       );
       expect(repFb.offlineCorrelationPassed).toBe(true);
       expect(repFb.liveAcceptancePassed).toBe(false);
-      expect(repFb.missingEvidence).toContain(
+      expect(repFb.missingEvidence).not.toContain(
         "binding_cancel_query_trade_status_source_unrecorded_by_masker",
       );
 
@@ -16836,7 +16880,10 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
       expect(pendingRun.result).toEqual({ status: "pending" });
       expect(pendingRun.disposition.status).toBe("failed");
       expect(pendingRun.disposition.nextOperation).toBe("readback");
-      expect(pendingRun.records[0]!.fields.tradeStatus).toBe("2");
+      expect(pendingRun.records[0]!.fields.tradeStatus).toBe("0");
+      expect(pendingRun.records[0]!.fields.tradeStatusSource).toBe(
+        "OrderInfo.TradeStatus",
+      );
 
       const bPending = buildSyntheticBundle();
       const tp = bPending.scenarios[2]!;
@@ -16857,7 +16904,7 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
       });
       expect(repPending.offlineCorrelationPassed).toBe(true);
       expect(repPending.liveAcceptancePassed).toBe(false);
-      expect(repPending.missingEvidence).toContain(
+      expect(repPending.missingEvidence).not.toContain(
         "capture_readback_trade_status_source_unrecorded_by_masker",
       );
 
@@ -16874,7 +16921,10 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
       });
       expect(declinedRun.disposition.status).toBe("manual_recovery");
       expect(declinedRun.disposition.nextOperation).toBeNull();
-      expect(declinedRun.records[0]!.fields.tradeStatus).toBe("0");
+      expect(declinedRun.records[0]!.fields.tradeStatus).toBe("2");
+      expect(declinedRun.records[0]!.fields.tradeStatusSource).toBe(
+        "OrderInfo.TradeStatus",
+      );
 
       const bDeclined = buildSyntheticBundle();
       const td = bDeclined.scenarios[2]!;
@@ -16895,7 +16945,7 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
       });
       expect(repDeclined.offlineCorrelationPassed).toBe(true);
       expect(repDeclined.liveAcceptancePassed).toBe(false);
-      expect(repDeclined.missingEvidence).toContain(
+      expect(repDeclined.missingEvidence).not.toContain(
         "capture_readback_trade_status_source_unrecorded_by_masker",
       );
 
@@ -17277,8 +17327,14 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
         expect(d2.status).toBe("manual_recovery");
         expect(d2.nextOperation).toBeNull();
         expect(records).toHaveLength(3);
-        expect(records[1]!.fields.tradeStatus).toBe("2");
-        expect(records[2]!.fields.tradeStatus).toBe("0");
+        expect(records[1]!.fields.tradeStatus).toBe("0");
+        expect(records[1]!.fields.tradeStatusSource).toBe(
+          "OrderInfo.TradeStatus",
+        );
+        expect(records[2]!.fields.tradeStatus).toBe("2");
+        expect(records[2]!.fields.tradeStatusSource).toBe(
+          "OrderInfo.TradeStatus",
+        );
       } finally {
         vi.restoreAllMocks();
       }
@@ -17300,7 +17356,7 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
       });
       expect(rep.offlineCorrelationPassed).toBe(true);
       expect(rep.liveAcceptancePassed).toBe(false);
-      expect(rep.missingEvidence).toContain(
+      expect(rep.missingEvidence).not.toContain(
         "capture_readback_trade_status_source_unrecorded_by_masker",
       );
 
@@ -18457,7 +18513,7 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
         const u = String(url);
         const data = u.endsWith("/Credit/DoAction")
           ? { RtnCode: doActionRtnCode }
-          : { RtnValue: { Status: "CANCELLED" } };
+          : { RtnValue: { Status: "Closed" } };
         const env = buildEcpayEnvelope({
           merchantId,
           hashKey,
@@ -19084,7 +19140,10 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
       expect(pendingRun.result).toEqual({ status: "pending" });
       expect(pendingRun.disposition.status).toBe("failed");
       expect(pendingRun.disposition.nextOperation).toBe("readback");
-      expect(pendingRun.records[0]!.fields.tradeStatus).toBe("PENDING");
+      expect(pendingRun.records[0]!.fields.tradeStatus).toBe("0");
+      expect(pendingRun.records[0]!.fields.tradeStatusSource).toBe(
+        "OrderInfo.TradeStatus",
+      );
 
       const bPending = buildSyntheticBundle();
       const tp = bPending.scenarios[2]!;
@@ -19105,7 +19164,7 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
       });
       expect(repPending.offlineCorrelationPassed).toBe(true);
       expect(repPending.liveAcceptancePassed).toBe(false);
-      expect(repPending.missingEvidence).toContain(
+      expect(repPending.missingEvidence).not.toContain(
         "capture_readback_trade_status_source_unrecorded_by_masker",
       );
 
@@ -19122,7 +19181,10 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
       });
       expect(declinedRun.disposition.status).toBe("manual_recovery");
       expect(declinedRun.disposition.nextOperation).toBeNull();
-      expect(declinedRun.records[0]!.fields.tradeStatus).toBe("PENDING");
+      expect(declinedRun.records[0]!.fields.tradeStatus).toBe("2");
+      expect(declinedRun.records[0]!.fields.tradeStatusSource).toBe(
+        "OrderInfo.TradeStatus",
+      );
 
       const bDeclined = buildSyntheticBundle();
       const td = bDeclined.scenarios[2]!;
@@ -19143,7 +19205,7 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
       });
       expect(repDeclined.offlineCorrelationPassed).toBe(true);
       expect(repDeclined.liveAcceptancePassed).toBe(false);
-      expect(repDeclined.missingEvidence).toContain(
+      expect(repDeclined.missingEvidence).not.toContain(
         "capture_readback_trade_status_source_unrecorded_by_masker",
       );
 
@@ -20934,7 +20996,10 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
         TradeStatus: "PENDING",
         OrderInfo: { TradeStatus: 2 },
       });
-      expect(pendingMaskedRun.records[0]!.fields.tradeStatus).toBe("PENDING");
+      expect(pendingMaskedRun.records[0]!.fields.tradeStatus).toBe("2");
+      expect(pendingMaskedRun.records[0]!.fields.tradeStatusSource).toBe(
+        "OrderInfo.TradeStatus",
+      );
 
       const makeDeclinedBundle = (tradeStatusValue: unknown) => {
         const b = buildSyntheticBundle();
@@ -20950,6 +21015,7 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
         const qRec = structuredClone(
           declinedRun.records[0]!,
         ) as unknown as Record<string, unknown>;
+        delete (qRec.fields as Record<string, unknown>).tradeStatusSource;
         (qRec.fields as Record<string, unknown>).tradeStatus = tradeStatusValue;
         td.calls = [makeBaseTimeoutCall(td), qRec];
         return b;

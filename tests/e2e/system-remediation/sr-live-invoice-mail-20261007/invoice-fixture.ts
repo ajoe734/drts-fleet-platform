@@ -159,16 +159,19 @@ export type InvoiceMailEnv = Record<string, string | undefined>;
 export const SESSION_KEYS = {
   primary: "DRTS_LIVE_INVOICE_MAIL_ROLE_SESSION_TOKEN",
   readOnly: "DRTS_LIVE_INVOICE_MAIL_READ_ONLY_TOKEN",
-  secondTenant: "DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_TOKEN",
 } as const;
 
-/** The only two inputs besides authorization that a person has to provide. */
-export const SECOND_TENANT_INPUTS = [
-  "DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ID",
-  "DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ACTOR_ID",
-] as const;
-
-const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+/**
+ * The dedicated test tenant of shared-dev-second-tenant/second-tenant-session.ts
+ * and the variable in which that command hands over its login. Playwright cannot
+ * load that file, so the three values are repeated here; a unit test compares
+ * them with the original.
+ */
+export const SECOND_TENANT = {
+  tenantId: "tenant-sr-live-doc-second-tenant",
+  roleCode: "tenant_viewer",
+  sessionVariable: "SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT",
+} as const;
 
 /**
  * Reuses SR-LIVE-MAIL-001's target variables, but the authorization is always
@@ -198,20 +201,7 @@ export function portalOrigin(env: InvoiceMailEnv): string {
   return value;
 }
 
-/** A malformed or repeated tenant is as unusable as a missing one. */
-export function missingSecondTenantInputs(
-  env: InvoiceMailEnv,
-  primaryTenantId: string,
-): string[] {
-  return SECOND_TENANT_INPUTS.filter((name) => {
-    const value = env[name]?.trim() ?? "";
-    return !UUID.test(value) || value === primaryTenantId;
-  });
-}
-
 // ---------------------------------------------------------------- invoices
-
-export type InvoiceScope = "primary" | "second_tenant";
 
 export interface SelectedInvoice {
   tenantId: string;
@@ -224,28 +214,22 @@ export interface SelectedInvoice {
 
 /** Reads the tenant's own list; one foreign row makes the list unusable. */
 
-async function listInvoices(
-  api: FixtureApi,
-  scope: InvoiceScope,
-): Promise<any[]> {
+async function listInvoices(api: FixtureApi): Promise<any[]> {
   const { items } = await must(
     api,
     "tenant/invoices",
-    `${scope}_invoice_list_unavailable`,
+    "primary_invoice_list_unavailable",
   );
-  check(Array.isArray(items), `${scope}_invoice_list_unavailable`);
+  check(Array.isArray(items), "primary_invoice_list_unavailable");
   check(
     items.every((item) => item?.tenantId === api.tenantId && item.invoiceId),
-    `${scope}_invoice_list_not_tenant_scoped`,
+    "primary_invoice_list_not_tenant_scoped",
   );
   return items;
 }
 
-export async function listTenantInvoiceIds(
-  api: FixtureApi,
-  scope: InvoiceScope = "primary",
-): Promise<string[]> {
-  return (await listInvoices(api, scope)).map((item) => item.invoiceId);
+export async function listTenantInvoiceIds(api: FixtureApi): Promise<string[]> {
+  return (await listInvoices(api)).map((item) => item.invoiceId);
 }
 
 /** The enabled flag only covers the link; the bytes themselves may be gone. */
@@ -289,17 +273,16 @@ export function closedMonths(now: Date, count = CLOSED_MONTHS) {
  */
 export async function selectInvoice(
   api: FixtureApi,
-  scope: InvoiceScope,
   now = new Date(),
 ): Promise<SelectedInvoice> {
   const selected = async (
     invoice: any,
     source: SelectedInvoice["source"],
   ): Promise<SelectedInvoice> => {
-    const tenantInvoiceIds = await listTenantInvoiceIds(api, scope);
+    const tenantInvoiceIds = await listTenantInvoiceIds(api);
     check(
       tenantInvoiceIds.includes(invoice.invoiceId),
-      `${scope}_invoice_not_listed`,
+      "primary_invoice_not_listed",
     );
     return {
       tenantId: api.tenantId,
@@ -310,7 +293,7 @@ export async function selectInvoice(
     };
   };
 
-  const usable = (await listInvoices(api, scope)).filter((invoice) =>
+  const usable = (await listInvoices(api)).filter((invoice) =>
     invoice.availableActions?.some(
       (action: any) =>
         action?.action === "download_artifact" && action.enabled === true,
@@ -327,15 +310,15 @@ export async function selectInvoice(
     });
     if (result.status === 400 && result.errorCode === "VALIDATION_ERROR")
       continue;
-    check(result.data, `${scope}_invoice_generate_failed`);
+    check(result.data, "primary_invoice_generate_failed");
     if (await isDownloadable(api, result.data))
       return selected(result.data, "generated");
     unusable = true;
   }
   throw new InvoiceFixtureError(
     unusable
-      ? `${scope}_invoice_not_downloadable`
-      : `${scope}_invoice_no_eligible_trips`,
+      ? "primary_invoice_not_downloadable"
+      : "primary_invoice_no_eligible_trips",
   );
 }
 

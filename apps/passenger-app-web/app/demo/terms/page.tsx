@@ -1,5 +1,10 @@
-import { DEMO_T as T } from "../../../lib/demo/translations";
+"use client";
+
+import { usePassengerMessages } from "../../../lib/i18n";
+
 export default function DemoTermsPage() {
+  const { demoLocal: T } = usePassengerMessages();
+
   return (
     <main style={{ padding: 24 }}>
       <h1>{T.termsTitle}</h1>

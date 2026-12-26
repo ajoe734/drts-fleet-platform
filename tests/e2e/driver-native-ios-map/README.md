@@ -21,7 +21,7 @@ Builds the tracked `apps/driver-app/ios` native project (Release, ad-hoc simulat
 
 | File | Purpose |
 | --- | --- |
-| `run-simulator.sh` | Ephemeral CA, staged `/etc/hosts` mapping, Release simulator build, Maestro run, marker analysis, Apple Maps probe, cleanup |
+| `run-simulator.sh` | Ephemeral CA, staged `/etc/hosts` mapping, Release simulator build, Maestro run, marker analysis, Apple Maps start watch and probe, cleanup |
 | `local-service.mjs` | Contract-compliant driver API stand-in, simulated `www.google.com/maps/dir/` target, PNG/a11y marker checker, scenario checks, receipt generator |
 | `trip-flow.yaml` | Maestro UI flow covering registration, map/markers, Google/Apple navigation, and missing-coordinates fallback |
 | `.github/workflows/driver-ios-trip-map-simulator.yml` | Two independent `macos-15` PR jobs (skipped automatically if repo becomes private) |
@@ -61,6 +61,37 @@ MapView element presence alone **never** passes marker verification:
 
 Maestro `2.13.0` evaluates text selectors as full-string regex matches. `trip-flow.yaml` uses `".*Google 導航.*"` and `".*Apple 導航.*"` both positively in `trip_map_with_coordinates` (matching the actual `用 Google 導航到上車點` / `用 Apple 導航到下車點` accessibility labels) and negatively in `trip_missing_coordinates_and_action` (before and after scrolling the dropoff card clear of the sticky footer).
 
+## Waiting for Apple Maps to Start
+
+Added by `DEV-FIX-81AE487C59B2899B` (baseline `origin/dev` `517f13c8f561bc1d08b4e4c4cbefe7c33e8a6f46`) for `PAX-NATIVE-PRODUCTION-CONNECTION-READBACK-20261123-DEV-3`, whose run 51789060162 failed twice at this step.
+
+After tapping Apple navigation, the flow asks `local-service.mjs` (`/wait/apple_launch`, up to 3 minutes; Maestro `2.13.0` allows a request 5 minutes) and does not read the screen. Then it checks the screen as before.
+
+1. `run-simulator.sh` starts `watch-apple-launch`, which follows `apple-nav-stream.log`. It reports the time of each line in which `Maps[pid:tid] [com.apple.Maps:MapsLaunch]` logs `_openURL:` or `taskForURL`; no other process or category counts.
+2. The service accepts a time only if it is not earlier than the `tap_apple_nav` marker of the same scenario. The destination probe ignores earlier log lines too. An Apple Maps start before the tap therefore proves nothing.
+3. Without a signal the answer is `served: false`, and the flow stops there. The request check also requires the signal, so the scenario fails on both sides.
+4. The signal only says that Apple Maps started. The destination is still judged on the separate `apple_nav` observation.
+
+`receipt.json` records `appleMapsLaunch.secondsAfterTap`. No verdict uses it. It counts from the marker just before Maestro's `tapOn`, which itself needs 2 to 6 seconds before it touches the screen.
+
+Seconds from the marker until Apple Maps opened the URL, in the 17 jobs before this wait existed:
+
+| Run (attempt) | Google key build | Apple build |
+| --- | --- | --- |
+| 51743044304 (1) | 5.2 | 5.9 |
+| 51759952189 (1) | 5.9 | 7.1 |
+| 51775403592 (1) | 4.6 | 6.7 |
+| 51777706651 (1) | 4.7 | 7.2 |
+| 51786271450 (1) | 5.9 | 5.6 |
+| 51789060162 (1) | 76.6, screen failed | 6.8 |
+| 51789060162 (2) | 69.2, screen failed | not run |
+| 51795615080 (1) | 82.3, screen failed | 3.6 |
+| 51796334942 (1) | 7.0 | 6.2 |
+
+**The cause is an assumption, not proven.** In all three slow starts the App had sent the right URL at once, and Apple Maps appeared only after Maestro had stopped reading the screen. That fits screen reads holding the start back, but nobody has tested it on its own. If a start takes longer than 60 seconds while the flow is on `/wait/apple_launch`, screen reads were not the main reason. If it takes longer than 3 minutes, keep the receipt and report it instead of raising the limit.
+
+Limits: `tapOn` always checks once or twice right after the touch whether the screen is still; Maestro `2.13.0` has no option to turn that off. Apple Maps is not started beforehand, so that a change in these numbers can only come from the wait.
+
 ## Scenarios
 
 Every scenario requires **both** the Maestro screen check and `local-service.mjs` request-order verification to pass. Unexecuted scenarios (`not_run`) or screen-only passes with mismatched requests fail the receipt.
@@ -68,7 +99,7 @@ Every scenario requires **both** the Maestro screen check and `local-service.mjs
 1. `driver_register_and_open_trip` — formal device registration (`0900000123` / `654321`), authenticated task & order reads, open Trip tab.
 2. `trip_map_with_coordinates` — correct provider badge (`Apple 地圖` vs `Google 地圖`), marker proof (`apple_map` requires verified pickup + dropoff markers; `google_map_test_key` requires linked Google Maps pod + synthetic key mode), addresses and coordinates visible.
 3. `navigation_google_maps` — tapping Google navigation for pickup opens simulated `https://www.google.com/maps/dir/?api=1&destination=25.033964,121.564468&travelmode=driving`.
-4. `navigation_apple_maps` — tapping Apple navigation for dropoff launches Apple Maps with destination `25.047924, 121.517081`.
+4. `navigation_apple_maps` — tapping Apple navigation for dropoff launches Apple Maps after the tap, with destination `25.047924, 121.517081`.
 5. `trip_missing_coordinates_and_action` — missing coordinates hide map and navigation buttons, keep both addresses, allow `前往接送點` (`POST /api/driver/tasks/sim-task-missing-coords/depart`) received **strictly once**, refresh to `enroute_pickup`, and emit zero navigation requests.
 
 ## Offline Tests

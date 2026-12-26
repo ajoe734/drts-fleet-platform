@@ -1,4 +1,5 @@
 "use client";
+import { usePassengerAuth, usePassengerMessages } from "../../lib/i18n";
 import { useEffect, useRef, useState } from "react";
 import { PassengerApiError } from "@drts/passenger-client";
 import type { PassengerAuthClient } from "../../lib/auth/client";
@@ -12,7 +13,7 @@ import {
   type OtpPurpose,
   type OtpState,
 } from "../../lib/auth/otp-state";
-import { t } from "../../lib/auth/translations";
+
 import { AuthScreen, AuthAlert, P5Btn, P5, inputStyle } from "./ui";
 import { P5Title } from "../p5-ui";
 import {
@@ -20,7 +21,6 @@ import {
   useReviewDemoPending,
 } from "../review-demo/review-context";
 import { requestReviewLoginSms } from "../review-demo/login-sms";
-import { t as reviewText } from "../review-demo/translations";
 
 export function OtpFlow({
   client,
@@ -39,6 +39,9 @@ export function OtpFlow({
   onBack: () => void;
   onSuccess: () => void;
 }) {
+  const { review: reviewText } = usePassengerMessages();
+  const { t } = usePassengerAuth();
+
   const review = useReviewDemo();
   const reviewPending = useReviewDemoPending();
   const key = otpKey(provider, purpose, subject);
