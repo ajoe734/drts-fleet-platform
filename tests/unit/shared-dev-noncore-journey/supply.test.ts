@@ -5,6 +5,11 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ApiRequestError } from "../../../apps/api/src/common/api-envelope";
+import { ServiceAreaController } from "../../../apps/api/src/modules/service-area/service-area.controller";
+import { ServiceAreaService } from "../../../apps/api/src/modules/service-area/service-area.service";
+import { ServiceProductController } from "../../../apps/api/src/modules/service-product/service-product.controller";
+import { ServiceProductService } from "../../../apps/api/src/modules/service-product/service-product.service";
 import { parsePartnerTravelPlan } from "../../../apps/partner-booking-web/lib/partner-booking-form";
 import { assertSafeOperationalDriverContactFixture } from "../../e2e/operational-document-upload";
 import {
@@ -54,44 +59,65 @@ const ID_TOKENS = {
 };
 const TAIPEI = { lat: 25.0375, lng: 121.5637 };
 const AIRPORT = { lat: 25.0797, lng: 121.2342 };
+const configuredArea = (
+  areaCode: string,
+  center: typeof TAIPEI,
+  metadata: Data,
+): Data => ({
+  serviceAreaId: `area-${areaCode}`,
+  areaCode,
+  displayName: areaCode,
+  version: 3,
+  status: "active",
+  geometry: { type: "circle", center, radiusMeters: 3_000 },
+  serviceProductTypes: ["credit_card_airport_transfer"],
+  metadata,
+  effectiveFrom: "2026-01-01T00:00:00.000Z",
+  effectiveUntil: null,
+});
 
 type Reply = { status?: number; data?: any; error?: string; raw?: Buffer };
 type Call = { role: string; method: string; path: string; headers: Data };
 
 /**
  * A real HTTP server that keeps the state of the few API routes this run
- * uses. Answers are snake_case, as the deployed API writes them.
+ * uses. Answers are snake_case, as the deployed API writes them. Service
+ * products and service areas are the API's own controllers and services.
  */
 class FakeSharedDev {
   sha = SHA;
   calls: Call[] = [];
-  products: Data[] = [
-    "credit_card_airport_transfer",
-    "travel_agency_transfer",
-  ].map((serviceProductType) => ({
-    serviceProductId: `service-product-${serviceProductType}`,
-    serviceProductType,
-    active: true,
-    timing: "reservation",
-    defaultBillingMode: "partner_settlement",
-  }));
+  private readonly productService = new ServiceProductService({
+    recordAuditLog: (log: Data) => ({ auditId: randomUUID(), ...log }),
+  } as never);
+  private readonly areaService = new ServiceAreaService();
+  private readonly productApi = new ServiceProductController(
+    this.productService,
+  );
+  private readonly areaApi = new ServiceAreaController(this.areaService);
+  /** Saved records only, as in the API's own list. */
+  get products(): Data[] {
+    return this.productService["records"];
+  }
+  set products(value: Data[]) {
+    this.productService["records"] = value as never;
+  }
+  get areas(): Data[] {
+    return this.areaService["serviceAreas"];
+  }
+  set areas(value: Data[]) {
+    this.areaService["serviceAreas"] = value as never;
+  }
+  /** What a deployed API without any saved area starts with. */
+  readonly seededAreas = this.areaService.listServiceAreas();
   tariffs: Data[] = [{ status: "active", effectiveUntil: null }];
-  areas: Data[] = [
-    {
-      areaCode: "SIM-TPE",
-      version: 3,
-      status: "active",
-      serviceProductTypes: ["credit_card_airport_transfer"],
-      metadata: { airportIataCode: "TPE" },
-      effectiveFrom: "2026-01-01T00:00:00.000Z",
-      effectiveUntil: null,
-    },
-  ];
   mapMode = "google";
   serviceable = true;
   approvalCreatesAffiliation = false;
   failDispatchAt = 0;
   hangOn: string | null = null;
+  /** Settings requests that this identity has no permission for. */
+  refuse: RegExp | null = null;
   readonly entries: Data[] = [];
   readonly credentials: Data[] = [];
   readonly sessions = new Map<string, Data>();
@@ -106,20 +132,47 @@ class FakeSharedDev {
   tamper: ((route: string, reply: Reply) => unknown) | null = null;
   private dispatches = 0;
   private server: Server | null = null;
+
+  constructor() {
+    this.products = [
+      "credit_card_airport_transfer",
+      "travel_agency_transfer",
+    ].map((serviceProductType) => ({
+      serviceProductId: `service-product-${serviceProductType}`,
+      serviceProductType,
+      displayName: serviceProductType,
+      description: null,
+      active: true,
+      timing: "reservation",
+      allowedLicenseTypes: ["business_vehicle"],
+      meterRequired: false,
+      fixedFareAllowed: true,
+      defaultBillingMode: "partner_settlement",
+      defaultProofRequirements: ["photo"],
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    }));
+    this.areas = [
+      configuredArea("SIM-TPE", AIRPORT, { airportIataCode: "TPE" }),
+      configuredArea("SIM-CITY", TAIPEI, {}),
+    ];
+  }
   private readonly files = new Map<string, Buffer>();
 
   async start() {
     this.server = createServer((request, response) => {
       const chunks: Buffer[] = [];
       request.on("data", (chunk: Buffer) => chunks.push(chunk));
-      request.on("end", () => {
+      request.on("end", async () => {
         const body = Buffer.concat(chunks);
         const path = request.url!;
         if (this.hangOn && path.includes(this.hangOn)) return;
         const role = String(request.headers["x-fake-role"]);
         const method = request.method!;
         this.calls.push({ role, method, path, headers: request.headers });
-        let reply = this.answer(role, method, path, request.headers, body);
+        let reply =
+          (await this.settings(`${method} ${path}`, body)) ??
+          this.answer(role, method, path, request.headers, body);
         if (this.tamper) {
           reply = { ...reply, data: structuredClone(reply.data) };
           this.tamper(`${method} ${path.split("?")[0]}`, reply);
@@ -180,6 +233,73 @@ class FakeSharedDev {
       identity: { ...identity, sessionId: `session-${randomUUID()}` },
     });
     return { token, accessToken: token };
+  }
+
+  private async settings(key: string, bytes: Buffer): Promise<Reply | null> {
+    if (this.refuse?.test(key))
+      return { status: 403, error: "AUTH_SCOPE_DENIED" };
+    const [products, areas] = [this.productApi, this.areaApi];
+    const body = () => JSON.parse(bytes.toString());
+    const routes: [RegExp, (id: string) => unknown][] = [
+      [
+        /^GET \/api\/admin\/service-products$/,
+        () => products.listServiceProducts(),
+      ],
+      [
+        /^POST \/api\/admin\/service-products$/,
+        () => products.createServiceProduct(body()),
+      ],
+      [
+        /^PUT \/api\/admin\/service-products\/([^/]+)$/,
+        (id) => products.updateServiceProduct(id, body()),
+      ],
+      [/^GET \/api\/service-area\/definitions$/, () => areas.listDefinitions()],
+      [
+        /^POST \/api\/service-area\/evaluate$/,
+        () => areas.evaluateServiceArea(body()),
+      ],
+      [
+        /^POST \/api\/service-area\/admin\/service-areas$/,
+        () => areas.createServiceArea(body(), null),
+      ],
+      [
+        /^POST \/api\/service-area\/admin\/service-areas\/([^/]+)\/publish$/,
+        (id) => areas.publishServiceArea(id, body(), null),
+      ],
+      [
+        /^POST \/api\/service-area\/admin\/service-areas\/([^/]+)\/retire$/,
+        (id) => areas.retireServiceArea(id, body(), null),
+      ],
+      [
+        /^POST \/api\/geo\/route$/,
+        () => {
+          const { origin, destination, airportTransfer } = body();
+          return {
+            data: {
+              serviceAreaEvaluation:
+                this.areaService.evaluateAirportTransferRoute({
+                  ...airportTransfer,
+                  pickup: origin,
+                  dropoff: destination,
+                }),
+            },
+          };
+        },
+      ],
+    ];
+    const route = routes.find(([pattern]) => pattern.test(key));
+    if (!route) return null;
+    try {
+      const { data } = (await route[1](key.match(route[0])![1]!)) as {
+        data: Data;
+      };
+      if (!this.serviceable && /evaluate|route/.test(key))
+        (data.serviceAreaEvaluation ?? data).decision = "not_serviceable";
+      return { data };
+    } catch (error) {
+      if (!(error instanceof ApiRequestError)) throw error;
+      return { status: error.getStatus(), error: error.code };
+    }
   }
 
   private answer(
@@ -250,12 +370,8 @@ class FakeSharedDev {
       session!.active = false;
       return {};
     }
-    if (on("GET", /^\/api\/admin\/service-products$/))
-      return { data: { items: this.products } };
     if (on("GET", /^\/api\/platform-admin\/multi-taxi\/fare-versions$/))
       return { data: { items: this.tariffs } };
-    if (on("GET", /^\/api\/service-area\/definitions$/))
-      return { data: { serviceAreas: this.areas, stopPolicies: [] } };
     if (on("GET", /^\/api\/geo\/health$/))
       return { data: { mode: this.mapMode, failClosed: false } };
     if (on("GET", /^\/api\/geo\/search$/))
@@ -266,11 +382,6 @@ class FakeSharedDev {
           ],
         },
       };
-    const decision = this.serviceable ? "serviceable" : "not_serviceable";
-    if (on("POST", /^\/api\/geo\/route$/))
-      return { data: { serviceAreaEvaluation: { decision } } };
-    if (on("POST", /^\/api\/service-area\/evaluate$/))
-      return { data: { decision } };
     if (on("POST", /^\/api\/identity\/step-up-proofs$/)) {
       const actionId = (
         [
@@ -571,13 +682,21 @@ const writes = () =>
       method !== "GET" && !/auth\/token|geo\/route|evaluate/.test(path),
   );
 
-describe("prerequisites are read, never set", () => {
-  const check = async (client: SharedDevClient, lead = 1) =>
-    requirePrerequisites(
-      client,
-      await openSession(client, memoryLedger(), "admin"),
-      lead,
-    );
+const RUN_ID = "51843935205-1-abcdef12";
+const prepare = async (
+  client: SharedDevClient,
+  leadMinutes = 1,
+  ledger = memoryLedger(),
+) =>
+  requirePrerequisites(
+    client,
+    ledger,
+    await openSession(client, ledger, "admin"),
+    { runId: RUN_ID, leadMinutes },
+  );
+
+describe("prerequisites that this run cannot add", () => {
+  const check = prepare;
 
   it("accepts the existing configuration without one write", async () => {
     const client = await start();
@@ -590,6 +709,9 @@ describe("prerequisites are read, never set", () => {
       leadMinutes: 1,
     });
     expect(writes()).toEqual([]);
+    expect(
+      fake.calls.some(({ path }) => path.includes("admin/service-a")),
+    ).toBe(false);
   });
 
   it("accepts the API's own airport default at the published tariff", async () => {
@@ -612,7 +734,9 @@ describe("prerequisites are read, never set", () => {
       "SERVICE_PRODUCT_NOT_ACTIVE:credit_card_airport_transfer",
       "SERVICE_PRODUCT_NOT_ACTIVE:travel_agency_transfer",
       "AIRPORT_AREA_NOT_CONFIGURED",
+      "AIRPORT_CITY_AREA_NOT_CONFIGURED",
     ]);
+    // Nothing is added for a run that cannot start.
     expect(writes()).toEqual([]);
   });
 
@@ -622,13 +746,6 @@ describe("prerequisites are read, never set", () => {
   });
 
   it.each<[string, () => void, string[]]>([
-    [
-      "a Travel product that nobody saved",
-      () => {
-        fake.products.pop();
-      },
-      ["SERVICE_PRODUCT_NOT_ACTIVE:travel_agency_transfer"],
-    ],
     [
       "a product for immediate trips",
       () => {
@@ -660,20 +777,6 @@ describe("prerequisites are read, never set", () => {
         ).toISOString();
       },
       ["AIRPORT_TARIFF_NOT_PUBLISHED"],
-    ],
-    [
-      "an expired airport area",
-      () => {
-        fake.areas[0]!.effectiveUntil = "2026-02-01T00:00:00.000Z";
-      },
-      ["AIRPORT_AREA_NOT_CONFIGURED"],
-    ],
-    [
-      "an area without an airport",
-      () => {
-        fake.areas[0]!.metadata = {};
-      },
-      ["AIRPORT_AREA_NOT_CONFIGURED"],
     ],
     [
       "no map provider",
@@ -718,7 +821,338 @@ describe("prerequisites are read, never set", () => {
     const client = await start();
     change();
     expect((await stopOf(check(client))).facts.missing).toEqual(missing);
+    expect(writes()).toEqual([]);
   });
+});
+
+describe("prerequisites that this run adds and takes back", () => {
+  const lacking = async () => {
+    const client = await start();
+    // Shared dev in run 51843935205: no Travel record, only the API's areas.
+    fake.products.pop();
+    fake.areas = fake.seededAreas;
+    return client;
+  };
+  const snapshot = () =>
+    structuredClone({ products: fake.products, areas: fake.areas });
+  const own = () =>
+    fake.areas.filter(({ areaCode }) => areaCode.startsWith("SIM_NONCORE_"));
+  const travel = () =>
+    fake.products.find(
+      (item) => item.serviceProductType === "travel_agency_transfer",
+    );
+  const written = () =>
+    writes().map(
+      ({ method, path }) =>
+        `${method} ${routeOf(path).replace(/^.*(service-)/, "$1")}`,
+    );
+  const ADD_AREA = ["POST service-areas", "POST service-areas/:id/publish"];
+
+  it("fills in what shared dev lacked in run 51843935205", async () => {
+    const client = await lacking();
+    const before = snapshot();
+    const ledger = memoryLedger();
+    const from = Date.now();
+    await expect(prepare(client, 1, ledger)).resolves.toMatchObject({
+      airportAreaCode: `SIM_NONCORE_AIRPORT_${RUN_ID.toUpperCase()}`,
+      points: { city: TAIPEI, airport: AIRPORT },
+    });
+    expect(written()).toEqual([
+      "POST service-products",
+      ...ADD_AREA,
+      ...ADD_AREA,
+    ]);
+    expect(travel()).toMatchObject({
+      displayName: "SIM shared dev travel_agency_transfer",
+      description: `SIM shared dev acceptance ${RUN_ID}`,
+      active: true,
+      timing: "reservation",
+      defaultBillingMode: "partner_settlement",
+    });
+    expect(own()).toHaveLength(2);
+    for (const area of own()) {
+      expect(area).toMatchObject({
+        status: "active",
+        serviceProductTypes: ["credit_card_airport_transfer"],
+        metadata: { source: "shared-dev-noncore-journey-SIM", fixture: true },
+      });
+      expect(area.areaCode).toContain(RUN_ID.toUpperCase());
+      expect(area.displayName).toMatch(/^SIM /);
+      const [start, end] = [
+        Date.parse(area.effectiveFrom),
+        Date.parse(area.effectiveUntil),
+      ];
+      expect(end - start).toBeLessThanOrEqual(2 * 3_600_000);
+      expect(end).toBeGreaterThan(from + 61 * 60_000);
+    }
+    // Everything that was there is still the same.
+    const now = snapshot();
+    expect(now.products).toEqual(expect.arrayContaining(before.products));
+    expect(now.areas).toEqual(expect.arrayContaining(before.areas));
+
+    // The whole check ran once more after the last write.
+    const paths = fake.calls.map(({ method, path }) => `${method} ${path}`);
+    const last = Math.max(
+      ...paths.map((path, index) => (path.endsWith("/publish") ? index : -1)),
+    );
+    for (const read of [
+      "GET /api/admin/service-products",
+      "GET /api/geo/health",
+      "GET /api/service-area/definitions",
+      "POST /api/geo/route",
+    ])
+      expect(paths.lastIndexOf(read)).toBeGreaterThan(last);
+
+    const cleanup = await runCleanup(client, ledger);
+    expect(cleanup.steps.filter((step) => step.code)).toEqual([]);
+    expect(cleanup.result).toBe("clean");
+    expect(own().map(({ status }) => status)).toEqual(["retired", "retired"]);
+    expect(travel()!.active).toBe(false);
+    expect(
+      cleanup.settings.map(({ kind, action, before, restored }) => ({
+        kind,
+        action,
+        before,
+        restored,
+      })),
+    ).toEqual(
+      ["service_product", "service_area", "service_area"].map((kind) => ({
+        kind,
+        action: "created",
+        before: null,
+        restored: true,
+      })),
+    );
+    // Read back after the restore, with a word on the record that stays.
+    const [product, ...areas] = cleanup.settings;
+    expect(product).toMatchObject({
+      during: { active: true, serviceProductId: travel()!.serviceProductId },
+      readback: { active: false, serviceProductId: travel()!.serviceProductId },
+      remains: expect.stringContaining("已停用並留下"),
+    });
+    for (const { readback, remains } of areas) {
+      expect(readback!.status).toBe("retired");
+      expect(remains).toContain("已收回並留下");
+    }
+    expect(guard.findings(JSON.stringify(cleanup))).toEqual([]);
+  });
+
+  it("enables a disabled record and puts back exactly its former values", async () => {
+    const client = await start();
+    Object.assign(travel()!, { active: false, timing: "realtime" });
+    const before = structuredClone(travel()!);
+    const ledger = memoryLedger();
+    await prepare(client, 1, ledger);
+    expect(written()).toEqual(["PUT service-products/:id"]);
+    expect(travel()).toMatchObject({ active: true, timing: "reservation" });
+    const cleanup = await runCleanup(client, ledger);
+    expect(cleanup.result).toBe("clean");
+    expect(travel()).toEqual({
+      ...before,
+      updatedAt: expect.any(String),
+    });
+    expect(cleanup.settings).toEqual([
+      expect.objectContaining({
+        ref: "travel_agency_transfer",
+        action: "enabled",
+        before,
+        restored: true,
+        readback: travel(),
+        remains: null,
+      }),
+    ]);
+  });
+
+  it.each<[string, () => void, string[]]>([
+    [
+      "a disabled airport product",
+      () => (fake.products[0]!.active = false),
+      ["PUT service-products/:id"],
+    ],
+    ["an airport area", () => fake.areas.shift(), ADD_AREA],
+    ["a city area", () => fake.areas.pop(), ADD_AREA],
+    [
+      "an airport area with an airport code",
+      () => (fake.areas[0]!.metadata = {}),
+      ADD_AREA,
+    ],
+    [
+      "an airport area at this airport",
+      () => (fake.areas[0]!.geometry.center = { lat: 22.57, lng: 120.35 }),
+      ADD_AREA,
+    ],
+    [
+      "an airport area that has not ended",
+      () => (fake.areas[0]!.effectiveUntil = "2026-02-01T00:00:00.000Z"),
+      ADD_AREA,
+    ],
+    [
+      "an airport area that lasts as long as the run",
+      () =>
+        (fake.areas[0]!.effectiveUntil = new Date(
+          Date.now() + 30 * 60_000,
+        ).toISOString()),
+      ADD_AREA,
+    ],
+  ])("adds only %s when that is all it lacks", async (_name, change, adds) => {
+    const client = await start();
+    change();
+    const before = snapshot();
+    const ledger = memoryLedger();
+    await prepare(client, 1, ledger);
+    expect(written()).toEqual(adds);
+    expect((await runCleanup(client, ledger)).result).toBe("clean");
+    const { products, areas } = snapshot();
+    expect(areas).toEqual(expect.arrayContaining(before.areas));
+    const untimed = (item: Data) => ({ ...item, updatedAt: null });
+    expect(products.map(untimed)).toEqual(before.products.map(untimed));
+  });
+
+  it("leaves a product that somebody else enables first", async () => {
+    const client = await start();
+    travel()!.active = false;
+    let lists = 0;
+    fake.tamper = (route) => {
+      // Between the check and the write.
+      if (route === "GET /api/admin/service-products" && (lists += 1) === 1)
+        travel()!.active = true;
+    };
+    const ledger = memoryLedger();
+    await prepare(client, 1, ledger);
+    expect(writes()).toEqual([]);
+    expect(ledger.state.products).toEqual([]);
+  });
+
+  it("stops, and can take everything back, when a setting is missing after all", async () => {
+    const client = await lacking();
+    fake.tamper = (route, reply) => {
+      if (route === "POST /api/geo/route")
+        reply.data.serviceAreaEvaluation.decision = "not_serviceable";
+    };
+    const ledger = memoryLedger();
+    const stop = await stopOf(prepare(client, 1, ledger));
+    expect(stop.code).toBe("PREREQUISITE_MISSING");
+    expect(stop.facts).toEqual({
+      stage: "prerequisites after adding settings",
+      missing: [
+        "AIRPORT_ROUTE_NOT_SERVICEABLE:pickup",
+        "AIRPORT_ROUTE_NOT_SERVICEABLE:dropoff",
+      ],
+    });
+    expect((await runCleanup(client, ledger)).result).toBe("clean");
+    expect(own().map(({ status }) => status)).toEqual(["retired", "retired"]);
+    expect(travel()!.active).toBe(false);
+  });
+
+  it.each([
+    ["POST /api/admin/service-products", /^POST .*service-products$/],
+    ["POST /api/service-area/admin/service-areas", /^POST .*service-areas$/],
+    [
+      "POST /api/service-area/admin/service-areas/:id/publish",
+      /^POST .*\/publish$/,
+    ],
+  ])("stops with the answer when %s is refused", async (route, refuse) => {
+    const client = await lacking();
+    fake.refuse = refuse;
+    const ledger = memoryLedger();
+    const stop = await stopOf(prepare(client, 1, ledger));
+    expect(stop.code).toBe("REQUEST_REFUSED");
+    expect(stop.facts).toEqual({
+      stage: route.replace(" ", " api:"),
+      status: 403,
+      apiCode: "AUTH_SCOPE_DENIED",
+    });
+    const cleanup = await runCleanup(client, ledger);
+    expect(cleanup.result).toBe("clean");
+    expect(cleanup.settings.every((item) => item.restored)).toBe(true);
+    expect(own().filter(({ status }) => status !== "retired")).toEqual([]);
+    expect(travel()?.active ?? false).toBe(false);
+  });
+
+  it.each<[string, RegExp, (data: Data) => unknown]>([
+    ["PRODUCT_NOT_SAVED", /^POST .*products$/, (d) => delete d.resourceId],
+    [
+      "PRODUCT_READBACK_MISMATCH",
+      /^GET .*products$/,
+      (d) => {
+        const saved = d.items.find(
+          (item: Data) => item.serviceProductType === "travel_agency_transfer",
+        );
+        if (saved) saved.defaultBillingMode = "fixed_fare";
+      },
+    ],
+    ["AREA_NOT_CREATED", /^POST .*areas$/, (d) => delete d.serviceArea],
+    [
+      "AREA_READBACK_MISMATCH",
+      /^GET .*definitions$/,
+      (d) => {
+        for (const area of d.serviceAreas) area.effectiveUntil = null;
+      },
+    ],
+  ])("stops with %s after a wrong answer", async (code, route, change) => {
+    const client = await lacking();
+    const ledger = memoryLedger();
+    fake.tamper = (path, reply) => {
+      if (route.test(path)) change(reply.data);
+    };
+    expect((await stopOf(prepare(client, 1, ledger))).code).toBe(code);
+    fake.tamper = null;
+    expect((await runCleanup(client, ledger)).result).toBe("clean");
+    expect(own().filter(({ status }) => status !== "retired")).toEqual([]);
+    expect(travel()?.active ?? false).toBe(false);
+  });
+
+  // A new product takes one write and each area two. Each is lost once before
+  // and once after it took effect. The later process has only the file.
+  it.each(
+    [1, 2, 3, 4, 5].flatMap((nth) =>
+      (["request", "answer"] as const).map((lost) => [nth, lost] as const),
+    ),
+  )(
+    "takes back a run killed at write %i with its %s lost",
+    async (nth, lost) => {
+      await lacking();
+      const directory = await mkdtemp(join(tmpdir(), "noncore-settings-"));
+      cleanups.push(() => rm(directory, { recursive: true }));
+      const path = join(directory, "ledger.json");
+      let sent = 0;
+      let ids: (string | null)[] = [];
+      const killed = new SharedDevClient(ORIGINS, SHA, ID_TOKENS, {
+        secrets: guard,
+        fetcher: (async (input: URL, init: RequestInit) => {
+          const write = /admin\/service-/.test(input.pathname);
+          if (write && init.method !== "GET" && (sent += 1) === nth) {
+            const { state } = (await LedgerStore.load(path))!;
+            ids = [
+              ...state.products.map((item) => item.serviceProductId),
+              ...state.areas.map((item) => item.serviceAreaId),
+            ];
+            if (lost === "answer") await fake.fetcher(input, init);
+            throw new TypeError("killed");
+          }
+          return fake.fetcher(input, init);
+        }) as unknown as typeof fetch,
+      });
+      const stop = await stopOf(
+        prepare(killed, 1, new LedgerStore(emptyLedger(RUN_ID, TENANT), path)),
+      );
+      expect(stop.code).toBe("REQUEST_FAILED");
+      // On disk when the request left: its own plan and every id known so far.
+      expect(ids).toHaveLength([1, 2, 2, 3, 3][nth - 1]!);
+      expect(ids.filter(Boolean)).toHaveLength([0, 1, 2, 2, 3][nth - 1]!);
+      const cleanup = await runCleanup(
+        new SharedDevClient(ORIGINS, null, ID_TOKENS, {
+          secrets: guard,
+          fetcher: fake.fetcher,
+        }),
+        (await LedgerStore.load(path))!,
+      );
+      expect(cleanup.steps.filter((step) => step.code)).toEqual([]);
+      expect(cleanup.settings.every((item) => item.restored)).toBe(true);
+      expect(own().filter(({ status }) => status !== "retired")).toEqual([]);
+      expect(travel()?.active ?? false).toBe(false);
+    },
+  );
 });
 
 describe("one version, bounded and quiet HTTP", () => {
@@ -726,7 +1160,12 @@ describe("one version, bounded and quiet HTTP", () => {
     const client = await start();
     const admin = await openSession(client, memoryLedger(), "admin");
     fake.sha = OTHER_SHA;
-    const stop = await stopOf(requirePrerequisites(client, admin, 1));
+    const stop = await stopOf(
+      requirePrerequisites(client, memoryLedger(), admin, {
+        runId: RUN_ID,
+        leadMinutes: 1,
+      }),
+    );
     expect(stop.code).toBe("RUNTIME_SHA_CHANGED");
     expect(stop.message).not.toContain(OTHER_SHA);
   });
