@@ -1416,7 +1416,7 @@ function readStackArgs(regs, frameSize, argCount) {
 }
 
 function invokeHermesMethod(receiver, name, fnArgs) {
-  if (receiver.kind === "regexp" && name === "test") {
+  if (receiver.kind === "regexp" && !receiver.tainted && name === "test") {
     const arg0 = fnArgs[0] ?? { kind: "undefined" };
     if (!hermesIsPrimitive(arg0)) return { kind: "unknown" };
     return {
@@ -1442,7 +1442,7 @@ function invokeHermesMethod(receiver, name, fnArgs) {
         const sep =
           sepArg.kind === "string"
             ? sepArg.value
-            : sepArg.kind === "regexp"
+            : sepArg.kind === "regexp" && !sepArg.tainted
               ? sepArg.value
               : null;
         if (sep === null) return { kind: "unknown" };
@@ -1467,7 +1467,7 @@ function invokeHermesMethod(receiver, name, fnArgs) {
         const pat =
           patArg.kind === "string"
             ? patArg.value
-            : patArg.kind === "regexp" && name === "replace"
+            : patArg.kind === "regexp" && !patArg.tainted && name === "replace"
               ? patArg.value
               : null;
         if (pat === null) return { kind: "unknown" };
@@ -1555,7 +1555,9 @@ function taintEscaped(value, seen = new Set()) {
     value.tainted = true;
     value.items.forEach((inner) => taintEscaped(inner, seen));
     value.items.fill({ kind: "unknown" });
-  } else if (value.kind === "closure") {
+  } else if (value.kind === "url" || value.kind === "regexp") {
+    value.tainted = true;
+  } else if (value.kind === "closure" || value.env) {
     for (let env = value.env; env; env = env.parent) {
       for (const [slot, inner] of env.slots) {
         taintEscaped(inner, seen);
@@ -1600,6 +1602,10 @@ function execHermesFunction(
   let pendingException = null;
   let capturedTargetEnv = null;
 
+  const protectedAt = (pc) =>
+    options.protectedCall === true ||
+    (fn.exceptionHandlers ?? []).some((h) => pc >= h.start && pc < h.end);
+
   const throwValue = (thrownVal) => {
     const curPc = instructions[ip]?.pc ?? -1;
     for (const handler of fn.exceptionHandlers ?? []) {
@@ -1617,12 +1623,14 @@ function execHermesFunction(
 
   const callValue = (callee, fnArgs) => {
     if (!callee || callee.kind === "unknown") {
+      taintEscaped(callee);
       fnArgs.forEach((arg) => taintEscaped(arg));
       return { ok: true, value: { kind: "unknown" } };
     }
     if (callee.kind === "method") {
       const value = invokeHermesMethod(callee.receiver, callee.name, fnArgs);
       if (value.kind === "unknown") {
+        taintEscaped(callee.receiver);
         fnArgs.forEach((arg) => taintEscaped(arg));
       }
       return { ok: true, value };
@@ -1634,7 +1642,11 @@ function execHermesFunction(
         callee.fnIndex,
         callee.env,
         fnArgs,
-        { state, depth: depth + 1 },
+        {
+          state,
+          depth: depth + 1,
+          protectedCall: protectedAt(instructions[ip].pc),
+        },
       );
     }
     if (
@@ -1652,6 +1664,7 @@ function execHermesFunction(
         value: { kind: "string", value: String(hermesToPrimitive(arg0)) },
       };
     }
+    taintEscaped(callee);
     fnArgs.forEach((arg) => taintEscaped(arg));
     return { ok: true, value: { kind: "unknown" } };
   };
@@ -1764,6 +1777,13 @@ function execHermesFunction(
         capturedTargetEnv = env;
       }
       regs.set(rDst, { kind: "closure", fnIndex: funcId, env });
+    } else if (op >= 0x66 && op <= 0x69) {
+      // Generator and async closures are not executed here, but retain captured env for tainting.
+      const env = regs.get(buf[abs + 2]);
+      regs.set(buf[abs + 1], {
+        kind: "unknown",
+        env: env?.kind === "env" ? env : null,
+      });
     } else if (op === 0x03) {
       regs.set(buf[abs + 1], { kind: "object", props: new Map() });
     } else if (op === 0x04) {
@@ -1827,7 +1847,11 @@ function execHermesFunction(
       op === 0x3a
     ) {
       const rDst = buf[abs + 1];
-      const obj = regs.get(buf[abs + 2]);
+      const rawObj = regs.get(buf[abs + 2]);
+      const obj =
+        (rawObj?.kind === "url" || rawObj?.kind === "regexp") && rawObj.tainted
+          ? { kind: "unknown" }
+          : rawObj;
       const strId = readGetIdStringId(buf, insn);
       const propName =
         strId >= 0 && strId < strings.length ? strings[strId] : null;
@@ -1916,7 +1940,7 @@ function execHermesFunction(
           strings[strId],
           regs.get(buf[abs + 2]) ?? { kind: "unknown" },
         );
-      } else if (obj?.kind === "array") {
+      } else {
         taintEscaped(obj);
       }
     } else if (op === 0x44 || op === 0x45) {
@@ -2103,7 +2127,11 @@ function execHermesFunction(
         targetFnId,
         null,
         stackArgs.slice(1),
-        { state, depth: depth + 1 },
+        {
+          state,
+          depth: depth + 1,
+          protectedCall: protectedAt(instructions[ip].pc),
+        },
       );
       if (!callRes.ok) {
         if (callRes.uninlined) return callRes;
@@ -2147,9 +2175,19 @@ function execHermesFunction(
             message: arg1?.kind === "string" ? arg1.value : "",
           });
         } else if (ctorName === "URL") {
-          if (arg1?.kind === "string") {
+          const arg2 = stackArgs[2];
+          if (
+            arg1?.kind === "string" &&
+            (arg2 === undefined ||
+              arg2.kind === "undefined" ||
+              arg2.kind === "string")
+          ) {
             try {
-              regs.set(rDst, { kind: "url", url: new URL(arg1.value) });
+              const constructedUrl =
+                arg2?.kind === "string"
+                  ? new URL(arg1.value, arg2.value)
+                  : new URL(arg1.value);
+              regs.set(rDst, { kind: "url", url: constructedUrl });
             } catch (err) {
               const handled = throwValue({
                 kind: "error",
@@ -2180,10 +2218,12 @@ function execHermesFunction(
             regs.set(rDst, { kind: "array", items: stackArgs.slice(1) });
           }
         } else {
+          taintEscaped(callee);
           stackArgs.forEach((arg) => taintEscaped(arg));
           regs.set(rDst, { kind: "unknown" });
         }
       } else {
+        taintEscaped(callee);
         stackArgs.forEach((arg) => taintEscaped(arg));
         regs.set(rDst, { kind: "unknown" });
       }
@@ -2223,7 +2263,7 @@ function execHermesFunction(
           }
           regs.set(rDst, target);
         } else {
-          if (target?.kind === "array") taintEscaped(target);
+          taintEscaped(target);
           regs.set(rDst, { kind: "unknown" });
         }
       } else if (builtinId === 0x2d) {
@@ -2346,8 +2386,28 @@ function execHermesFunction(
     } else if (op === 0x5d) {
       regs.set(buf[abs + 1], pendingException ?? { kind: "unknown" });
       pendingException = null;
+    } else if (
+      op === 0x00 ||
+      op === 0x85 ||
+      op === 0x86 ||
+      op === 0x87 ||
+      op === 0x88 ||
+      op === 0x96 ||
+      op === 0x97
+    ) {
+      return { ok: false, reason: "config_value_not_statically_determinable" };
     } else if (!NON_DST_OPCODES.has(op)) {
       regs.set(buf[abs + 1], { kind: "unknown" });
+    }
+    if (
+      protectedAt(pc) &&
+      (op === 0x4f ||
+        (op >= 0x50 && op <= 0x5a) ||
+        (op >= 0x36 && op <= 0x3a) ||
+        op === 0x49) &&
+      regs.get(buf[abs + 1])?.kind === "unknown"
+    ) {
+      return { ok: false, reason: "config_value_not_statically_determinable" };
     }
     ip += 1;
   }

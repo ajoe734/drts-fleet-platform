@@ -1376,6 +1376,148 @@ describe("Passenger native artifact bundled connection readback", () => {
     }
   }, 60_000);
 
+  it("hardens URL/RegExp taint, PutById fallback, construct/generator closures, try ranges, and unimplemented jumps (G3 round 4)", () => {
+    const prodEnv = {
+      EXPO_PUBLIC_PASSENGER_MODE: "configured",
+      EXPO_PUBLIC_PASSENGER_API_BASE_URL: SYNTH_API_URL,
+      EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI: SYNTH_CALLBACK_URI,
+    };
+    const expected = makeExpected("production", prodEnv);
+    const configSrc = readFileSync(path.join(appRoot, "lib/config.ts"), "utf8");
+    const replaceOnce = (src: string, from: string, to: string) => {
+      expect(src.split(from).length - 1, `match count for ${from}`).toBe(1);
+      return src.replace(from, () => to);
+    };
+    const retBlock =
+      '  return {\n    mode: "configured",\n    baseUrl,\n    callbackUri,\n    ...(notificationConsentVersion ? { notificationConsentVersion } : {}),\n    ...(policy ? { policy } : {}),\n  };\n';
+    const viaUrl = (tail: string, ret = "u.origin") =>
+      replaceOnce(
+        configSrc,
+        retBlock,
+        `  const u = new URL(baseUrl);\n${tail}\n${retBlock.replace("    baseUrl,", `    baseUrl: ${ret},`)}`,
+      );
+    const withChosen = (body: string) =>
+      replaceOnce(
+        configSrc,
+        retBlock,
+        `  let chosen = baseUrl;\n${body}\n${retBlock.replace("    baseUrl,", "    baseUrl: chosen,")}`,
+      );
+
+    const goodIntentJs = transformModule(
+      "app/+native-intent.ts",
+      "ios",
+      prodEnv,
+    );
+    const verifyHbc = (js: string) =>
+      checker.verifyBundledConnectionArtifact({
+        artifactPath: writeArtifact(
+          ".ipa",
+          buildZip([
+            {
+              name: "Payload/app.app/main.jsbundle",
+              data: compileHermes(js),
+            },
+          ]),
+        ),
+        platform: "ios",
+        profile: "production",
+        expected,
+        gitCommitHash: COMMIT_SHA,
+      });
+
+    // Positive control T0: baseUrl passed through new URL(baseUrl).origin without mutation
+    const t0ConfigJs = transformSource(
+      "lib/config.ts",
+      viaUrl(""),
+      "ios",
+      prodEnv,
+    );
+    const t0Res = verifyHbc(`${t0ConfigJs}\n${goodIntentJs}`);
+    expect(t0Res.status).toBe("verified");
+    expect(t0Res.verified).toBe(true);
+    assertNoSensitiveLeaks(JSON.stringify(t0Res));
+
+    // Negative Hermes cases covering all 5 G3 round-4 soundness boundaries
+    const negCases: Array<{ label: string; src: string }> = [
+      // Boundary (1): taintEscaped handles url and regexp
+      {
+        label: "T2 URL passed to imported helper",
+        src: `import { applyUrl } from "./overrides";\n${viaUrl("  applyUrl(u);")}`,
+      },
+      {
+        label: "T2b Object.assign mutates URL object",
+        src: viaUrl(
+          `  Object.assign(u, { hostname: "synth-wrong.example.invalid" });`,
+        ),
+      },
+      {
+        label: "T11 URL inside escaped holder object",
+        src: `import { applyHolder } from "./overrides";\n${viaUrl("  const holder = { u };\n  applyHolder(holder);")}`,
+      },
+      {
+        label: "RegExp passed to imported helper before .test()",
+        src: `import { mutateRegex } from "./overrides";\n${withChosen(`  const re = /^https:/;\n  mutateRegex(re);\n  chosen = re.test(baseUrl) ? baseUrl : "${SYNTH_OTHER_API_URL}";`)}`,
+      },
+      // Boundary (2): PutById* taints non-object targets (URL)
+      {
+        label: "T1 URL hostname assigned directly",
+        src: viaUrl(`  u.hostname = "synth-wrong.example.invalid";`),
+      },
+      {
+        label: "T1b URL href assigned via computed key",
+        src: replaceOnce(
+          configSrc,
+          retBlock,
+          `  const u: Record<string, unknown> = new URL(baseUrl) as unknown as Record<string, unknown>;\n  u[["hr", "ef"].join("")] = "${SYNTH_OTHER_API_URL}";\n${retBlock.replace("    baseUrl,", "    baseUrl: (u as unknown as URL).origin,")}`,
+        ),
+      },
+      // Boundary (3): unexecuted Construct callee and generator closure retain/taint env
+      {
+        label: "T6 new on local constructor mutates captured variable",
+        src: withChosen(
+          `  const Patch: new () => unknown = function (this: unknown) { chosen = "${SYNTH_OTHER_API_URL}"; } as unknown as new () => unknown;\n  new Patch();`,
+        ),
+      },
+      {
+        label: "T10 generator closure mutates captured variable",
+        src: withChosen(
+          `  const run = function* () { chosen = "${SYNTH_OTHER_API_URL}"; };\n  Array.from(run());`,
+        ),
+      },
+      // Boundary (4): unknown call/construct/read inside try (including callee) stops
+      {
+        label: "T7 unknown call inside try/catch",
+        src: `import { mayThrow } from "./overrides";\n${withChosen(`  try { mayThrow(); } catch { chosen = "${SYNTH_OTHER_API_URL}"; }`)}`,
+      },
+      {
+        label: "T7b local helper wraps throwing import inside try/catch",
+        src: `import { mayThrow } from "./overrides";\n${withChosen(`  const run = () => { mayThrow(); return 1; };\n  try { run(); } catch { chosen = "${SYNTH_OTHER_API_URL}"; }`)}`,
+      },
+      // Boundary (5): unimplemented jump (SwitchImm) stops
+      {
+        label: "T4 dense numeric switch compiled to SwitchImm",
+        src: withChosen(
+          `  switch (callbackUri.length) {\n${Array.from(
+            { length: 14 },
+            (_, i) =>
+              `    case ${23 + i}: chosen = ${i === 7 ? `"${SYNTH_OTHER_API_URL}"` : `baseUrl.slice(0, ${40 + i})`}; break;`,
+          ).join("\n")}\n  }`,
+        ),
+      },
+    ];
+
+    for (const tc of negCases) {
+      const js = transformSource("lib/config.ts", tc.src, "ios", prodEnv);
+      const res = verifyHbc(`${js}\n${goodIntentJs}`);
+      expect(res.status, tc.label).toBe("unknown");
+      expect(res.verified, tc.label).toBe(false);
+      expect(res.reason, tc.label).toBe(
+        "config_value_not_statically_determinable",
+      );
+      assertNoSensitiveLeaks(JSON.stringify(res));
+    }
+  }, 60_000);
+
   it("fails closed on missing files, unsupported formats, corrupt archives, duplicate candidates, and unparseable Hermes bytecode", () => {
     const prodEnv = {
       EXPO_PUBLIC_PASSENGER_MODE: "configured",
