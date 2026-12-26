@@ -1518,6 +1518,262 @@ describe("Passenger native artifact bundled connection readback", () => {
     }
   }, 60_000);
 
+  describe("G3 round 5 soundness rules (Rules 1-5)", () => {
+    const prodEnv = {
+      EXPO_PUBLIC_PASSENGER_MODE: "configured",
+      EXPO_PUBLIC_PASSENGER_API_BASE_URL: SYNTH_API_URL,
+      EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI: SYNTH_CALLBACK_URI,
+    };
+    const retBlock =
+      '  return {\n    mode: "configured",\n    baseUrl,\n    callbackUri,\n    ...(notificationConsentVersion ? { notificationConsentVersion } : {}),\n    ...(policy ? { policy } : {}),\n  };\n';
+    const objLiteral =
+      '{\n    mode: "configured",\n    baseUrl,\n    callbackUri,\n    ...(notificationConsentVersion ? { notificationConsentVersion } : {}),\n    ...(policy ? { policy } : {}),\n  }';
+
+    let expected: ExpectedConnectionRecord;
+    let configSrc: string;
+    let intentSrc: string;
+    let goodConfigJs: string;
+    let goodIntentJs: string;
+
+    const replaceOnce = (src: string, from: string, to: string) => {
+      expect(src.split(from).length - 1, `match count for ${from}`).toBe(1);
+      return src.replace(from, () => to);
+    };
+    const withChosen = (body: string) =>
+      replaceOnce(
+        configSrc,
+        retBlock,
+        `  let chosen: unknown = baseUrl;\n${body}\n${retBlock.replace("    baseUrl,", "    baseUrl: chosen as string,")}`,
+      );
+    const verifyHbc = (js: string) =>
+      checker.verifyBundledConnectionArtifact({
+        artifactPath: writeArtifact(
+          ".ipa",
+          buildZip([
+            {
+              name: "Payload/app.app/main.jsbundle",
+              data: compileHermes(js),
+            },
+          ]),
+        ),
+        platform: "ios",
+        profile: "production",
+        expected,
+        gitCommitHash: COMMIT_SHA,
+      });
+
+    beforeAll(() => {
+      expected = makeExpected("production", prodEnv);
+      configSrc = readFileSync(path.join(appRoot, "lib/config.ts"), "utf8");
+      intentSrc = readFileSync(
+        path.join(appRoot, "app/+native-intent.ts"),
+        "utf8",
+      );
+      goodConfigJs = transformModule("lib/config.ts", "ios", prodEnv);
+      goodIntentJs = transformModule("app/+native-intent.ts", "ios", prodEnv);
+    }, 60_000);
+
+    it("keeps Z1 local non-escaping closure verified", () => {
+      const src = withChosen(
+        "  const set = (v: string) => { chosen = v; };\n  set(baseUrl);",
+      );
+      const js = transformSource("lib/config.ts", src, "ios", prodEnv);
+      const res = verifyHbc(`${js}\n${goodIntentJs}`);
+      expect(res.status).toBe("verified");
+      expect(res.verified).toBe(true);
+      assertNoSensitiveLeaks(JSON.stringify(res));
+    }, 60_000);
+
+    it.each<
+      [
+        label: string,
+        file: "config" | "intent",
+        buildSrc: () => string,
+        expectedStatus: "unknown" | "mismatch",
+        expectedReason: string,
+      ]
+    >([
+      [
+        "Rule 1 (W2): value stored in escaped holder, then mutated",
+        "config",
+        () =>
+          `import { keep, flush } from "./overrides";\n` +
+          replaceOnce(
+            configSrc,
+            retBlock,
+            `  const holder: Record<string, unknown> = {};\n  keep(holder);\n  const config: Record<string, unknown> = ${objLiteral};\n  holder.config = config;\n  flush();\n  return config as NativePassengerBootstrapConfig;\n`,
+          ),
+        "unknown",
+        "config_value_not_statically_determinable",
+      ],
+      [
+        "Rule 1 (W3): escaped closure runs after variable reassignment",
+        "config",
+        () =>
+          `import { keepFn, flushFn } from "./overrides";\n` +
+          withChosen(
+            `  keepFn(() => { chosen = "${SYNTH_OTHER_API_URL}"; });\n  chosen = baseUrl;\n  flushFn();`,
+          ),
+        "unknown",
+        "config_value_not_statically_determinable",
+      ],
+      [
+        "Rule 1 (R1-intent): unknown call outside try in redirectSystemPath",
+        "intent",
+        () =>
+          `import { keep, flush } from "./overrides";\n` +
+          replaceOnce(
+            intentSrc,
+            "  if (returnedPath === callbackPath)",
+            `  const holder: Record<string, unknown> = { callbackPath };\n  keep(holder);\n  flush();\n  if (returnedPath === (holder.callbackPath as string))`,
+          ),
+        "unknown",
+        "native_intent_not_statically_determinable",
+      ],
+      [
+        "Rule 2 (X3): write to imported unknown inside try",
+        "config",
+        () =>
+          `import { missing } from "./overrides";\n` +
+          withChosen(
+            `  try { (missing as Record<string, unknown>).x = 1; } catch { chosen = "${SYNTH_OTHER_API_URL}"; }`,
+          ),
+        "unknown",
+        "config_value_not_statically_determinable",
+      ],
+      [
+        "Rule 2 (X5): write to undefined property inside try",
+        "config",
+        () =>
+          withChosen(
+            `  const h: Record<string, unknown> = { n: undefined };\n  try { (h.n as Record<string, unknown>).x = 1; } catch { chosen = "${SYNTH_OTHER_API_URL}"; }`,
+          ),
+        "unknown",
+        "config_value_not_statically_determinable",
+      ],
+      [
+        "Rule 3 (U1): try reads missing global property inside config reader",
+        "config",
+        () =>
+          withChosen(
+            `  try { void (globalThis as unknown as { __missing__: { api: string } }).__missing__.api; } catch { chosen = "${SYNTH_OTHER_API_URL}"; }`,
+          ),
+        "unknown",
+        "config_value_not_statically_determinable",
+      ],
+      [
+        "Rule 3 (I4): try reads missing global property at module top-level",
+        "config",
+        () =>
+          `let host: string = "";\ntry { void (globalThis as unknown as { __missing__: { api: string } }).__missing__.api; } catch { host = "${SYNTH_OTHER_API_URL}"; }\n` +
+          replaceOnce(
+            configSrc,
+            retBlock,
+            retBlock.replace("    baseUrl,", "    baseUrl: host || baseUrl,"),
+          ),
+        "unknown",
+        "config_value_not_statically_determinable",
+      ],
+      [
+        "Rule 4 (W1): write through unknown object key alias",
+        "config",
+        () =>
+          `import { keyName } from "./overrides";\n` +
+          replaceOnce(
+            configSrc,
+            retBlock,
+            `  const config: Record<string, unknown> = ${objLiteral};\n  const all: Record<string, Record<string, unknown>> = { a: config, b: {} };\n  all[keyName()].baseUrl = "${SYNTH_OTHER_API_URL}";\n  return config as NativePassengerBootstrapConfig;\n`,
+          ),
+        "unknown",
+        "config_value_not_statically_determinable",
+      ],
+      [
+        "Rule 4 (W4): write through unknown array index alias",
+        "config",
+        () =>
+          `import { indexOf0 } from "./overrides";\n` +
+          replaceOnce(
+            configSrc,
+            retBlock,
+            `  const config: Record<string, unknown> = ${objLiteral};\n  const list: Record<string, unknown>[] = [config, {}];\n  list[indexOf0()].baseUrl = "${SYNTH_OTHER_API_URL}";\n  return config as NativePassengerBootstrapConfig;\n`,
+          ),
+        "unknown",
+        "config_value_not_statically_determinable",
+      ],
+      [
+        "Rule 4 (I2): top-level write through unknown key alias",
+        "config",
+        () =>
+          `import { keyName } from "./overrides";\nconst one: Record<string, string> = { api: "" };\nconst all: Record<string, Record<string, string>> = { a: one, b: {} };\nall[keyName()].api = "${SYNTH_OTHER_API_URL}";\n` +
+          replaceOnce(
+            configSrc,
+            retBlock,
+            retBlock.replace(
+              "    baseUrl,",
+              "    baseUrl: one.api || baseUrl,",
+            ),
+          ),
+        "unknown",
+        "config_value_not_statically_determinable",
+      ],
+      [
+        "Rule 5a (U2): loose == between global value and string",
+        "config",
+        () =>
+          withChosen(
+            `  if ((globalThis as unknown as { __DRTS_ENV__: unknown }).__DRTS_ENV__ == "other") chosen = "${SYNTH_OTHER_API_URL}";`,
+          ),
+        "unknown",
+        "config_value_not_statically_determinable",
+      ],
+      [
+        "Rule 5b (X1): local method checks this",
+        "config",
+        () =>
+          withChosen(
+            `  const h = { f(this: unknown) { return this === undefined ? baseUrl : "${SYNTH_OTHER_API_URL}"; } };\n  chosen = h.f();`,
+          ),
+        "unknown",
+        "config_value_not_statically_determinable",
+      ],
+      [
+        "Rule 5c (X2): inherited Object.prototype property read",
+        "config",
+        () =>
+          withChosen(
+            `  const h: Record<string, unknown> = { n: 1 };\n  if (h.toString) chosen = "${SYNTH_OTHER_API_URL}";`,
+          ),
+        "unknown",
+        "config_value_not_statically_determinable",
+      ],
+      [
+        "Rule 5d (X4): array mutated during iteration",
+        "config",
+        () =>
+          withChosen(
+            `  const list: string[] = [baseUrl, baseUrl];\n  for (const v of list) { list[1] = "${SYNTH_OTHER_API_URL}"; chosen = v; }`,
+          ),
+        "mismatch",
+        "bundled_api_base_url_mismatch",
+      ],
+    ])(
+      "fails closed on %s",
+      (_label, file, buildSrc, expectedStatus, expectedReason) => {
+        const src = buildSrc();
+        const js =
+          file === "config"
+            ? `${transformSource("lib/config.ts", src, "ios", prodEnv)}\n${goodIntentJs}`
+            : `${goodConfigJs}\n${transformSource("app/+native-intent.ts", src, "ios", prodEnv)}`;
+        const res = verifyHbc(js);
+        expect(res.status).toBe(expectedStatus);
+        expect(res.verified).toBe(false);
+        expect(res.reason).toBe(expectedReason);
+        assertNoSensitiveLeaks(JSON.stringify(res));
+      },
+      60_000,
+    );
+  });
+
   it("fails closed on missing files, unsupported formats, corrupt archives, duplicate candidates, and unparseable Hermes bytecode", () => {
     const prodEnv = {
       EXPO_PUBLIC_PASSENGER_MODE: "configured",

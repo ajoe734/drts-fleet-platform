@@ -1282,7 +1282,7 @@ function hermesLooseEq(left, right) {
   if (hermesIsPrimitive(left) && hermesIsPrimitive(right)) {
     return hermesToPrimitive(left) == hermesToPrimitive(right);
   }
-  return left === right;
+  return null;
 }
 
 function hermesCompare(op, left, right) {
@@ -1718,7 +1718,7 @@ function execHermesFunction(
       regs.set(
         rDst,
         idx === 0
-          ? { kind: "undefined" }
+          ? { kind: "unknown" }
           : (callArgs[idx - 1] ?? { kind: "undefined" }),
       );
     } else if (op === 0x82) {
@@ -1886,7 +1886,9 @@ function execHermesFunction(
           rDst,
           obj.tainted
             ? { kind: "unknown" }
-            : (obj.props.get(propName) ?? { kind: "undefined" }),
+            : (obj.props.get(propName) ?? {
+                kind: propName in Object.prototype ? "unknown" : "undefined",
+              }),
         );
       } else if (obj.kind === "string") {
         if (propName === "length") {
@@ -1972,9 +1974,13 @@ function execHermesFunction(
           rDst,
           obj.tainted
             ? { kind: "unknown" }
-            : (obj.props.get(key.value) ?? { kind: "undefined" }),
+            : (obj.props.get(key.value) ?? {
+                kind: key.value in Object.prototype ? "unknown" : "undefined",
+              }),
         );
       } else {
+        // The unknown entry may be any value held here, and may be changed next.
+        taintEscaped(obj);
         regs.set(rDst, { kind: "unknown" });
       }
     } else if (op === 0x4a) {
@@ -2291,7 +2297,7 @@ function execHermesFunction(
       if (src?.kind === "array" && !src.tainted) {
         regs.set(rDstIter, {
           kind: "iterator",
-          items: [...src.items],
+          items: src.items,
           index: 0,
         });
       } else {
@@ -2399,13 +2405,26 @@ function execHermesFunction(
     } else if (!NON_DST_OPCODES.has(op)) {
       regs.set(buf[abs + 1], { kind: "unknown" });
     }
+    const target = regs.get(buf[abs + 1]);
     if (
-      protectedAt(pc) &&
-      (op === 0x4f ||
-        (op >= 0x50 && op <= 0x5a) ||
-        (op >= 0x36 && op <= 0x3a) ||
-        op === 0x49) &&
-      regs.get(buf[abs + 1])?.kind === "unknown"
+      (!tolerantModuleInit || protectedAt(pc)) &&
+      ((op >= 0x3b && op <= 0x46) || op === 0x4a || op === 0x4c) &&
+      (!target || target.kind === "unknown" || hermesIsPrimitive(target))
+    ) {
+      return { ok: false, reason: "config_value_not_statically_determinable" };
+    }
+    const isRead = (op >= 0x36 && op <= 0x3a) || op === 0x49;
+    if (
+      (!tolerantModuleInit || protectedAt(pc)) &&
+      (isRead || (op >= 0x4f && op <= 0x5a)) &&
+      (regs.get(buf[abs + 1])?.kind === "unknown" ||
+        // Reading below an unknown global may throw; process.env and the
+        // prototype read that Hermes emits for `new X()` do not.
+        (protectedAt(pc) &&
+          regs.get(buf[abs + 1])?.kind === "globalProp" &&
+          regs.get(buf[abs + 1]).path.length > 1 &&
+          regs.get(buf[abs + 1]).path[1] !== "prototype" &&
+          regs.get(buf[abs + 1]).path.join(".") !== "process.env"))
     ) {
       return { ok: false, reason: "config_value_not_statically_determinable" };
     }
