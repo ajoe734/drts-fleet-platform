@@ -1,4 +1,5 @@
 "use client";
+import { usePassengerAuth } from "../../../../lib/i18n";
 import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useRouter, useParams, useSearchParams } from "next/navigation";
 import { createAuthClient } from "../../../../lib/auth/client";
@@ -7,7 +8,6 @@ import {
   consumeAuthReturnPath,
   loginPath,
 } from "../../../../lib/auth/return-path";
-import { t } from "../../../../lib/auth/translations";
 import {
   AuthScreen,
   AuthAlert,
@@ -22,6 +22,8 @@ import {
 } from "../../native-oauth-return";
 
 function OAuthCallbackContent() {
+  const { t } = usePassengerAuth();
+
   const router = useRouter();
   const params = useParams();
   const search = useSearchParams();
@@ -166,6 +168,8 @@ function OAuthCallbackContent() {
 }
 
 export default function OAuthCallbackPage() {
+  const { t } = usePassengerAuth();
+
   return (
     <Suspense
       fallback={

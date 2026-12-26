@@ -1,6 +1,11 @@
 "use client";
 
-import { RIDE_T as T } from "./translations";
+import { usePassengerMessages } from "../../lib/i18n";
+import { RIDE_T as T, RIDE_T as CANONICAL_RIDE_T } from "./translations";
+import { usePassengerLocale } from "../../lib/i18n";
+import type { PassengerLocale } from "../../lib/locale-config";
+import { getPassengerMessages } from "../../lib/translations";
+import { localizePassengerText } from "../../lib/locale-presentation";
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
@@ -49,9 +54,10 @@ const NEXT_LABEL: Partial<Record<DemoRide["status"], string>> = {
   arrived: T.message009,
   in_progress: T.message010,
 };
-const money = (amount: number) => `NT$ ${amount.toLocaleString("zh-TW")}`;
-export const rideTime = (time: string) =>
-  new Date(time).toLocaleString("zh-TW", {
+const money = (amount: number, locale: PassengerLocale = "zh-TW") =>
+  `NT$ ${amount.toLocaleString(locale)}`;
+export const rideTime = (time: string, locale: PassengerLocale = "zh-TW") =>
+  new Date(time).toLocaleString(locale, {
     timeZone: "Asia/Taipei",
     hour12: false,
   });
@@ -78,6 +84,8 @@ export function useDemoSnapshot() {
 }
 
 export function RideNavigation() {
+  const { demoRide: T } = usePassengerMessages();
+
   return (
     <nav
       aria-label={T.message011}
@@ -96,6 +104,8 @@ export function RideNavigation() {
 }
 
 export function RideScreen({ rideId }: { rideId: string }) {
+  const { demoRide: T } = usePassengerMessages();
+
   const mode = usePassengerMode();
   if (mode === "loading")
     return (
@@ -111,6 +121,9 @@ export function RideScreen({ rideId }: { rideId: string }) {
 }
 
 export function DemoRideScreen({ rideId }: { rideId: string }) {
+  const { demoRide: T } = usePassengerMessages();
+  const { locale } = usePassengerLocale();
+
   const state = useDemoSnapshot();
   const ride = state?.rides.find((item) => item.id === rideId);
   const [cancelPrompt, setCancelPrompt] = useState(false);
@@ -152,11 +165,19 @@ export function DemoRideScreen({ rideId }: { rideId: string }) {
   const canCancel = ["reserved", "assigned", "arrived"].includes(ride.status);
   const stageIndex = STAGES.indexOf(ride.status);
   return (
-    <AuthScreen title={T.message025(DEMO_RIDE_LABELS[ride.status])} account>
+    <AuthScreen
+      title={T.message025(
+        localizePassengerText(DEMO_RIDE_LABELS[ride.status], locale),
+      )}
+      account
+    >
       <div style={{ padding: "0 14px" }}>
         <AuthAlert kind="info">{T.message026}</AuthAlert>
       </div>
-      <P5Eta main={DEMO_RIDE_LABELS[ride.status]} sub={ride.orderNo} />
+      <P5Eta
+        main={localizePassengerText(DEMO_RIDE_LABELS[ride.status], locale)}
+        sub={ride.orderNo}
+      />
       {ride.status !== "cancelled" && (
         <ol
           aria-label={T.message027}
@@ -177,7 +198,7 @@ export function DemoRideScreen({ rideId }: { rideId: string }) {
                 fontWeight: index === stageIndex ? 700 : 400,
               }}
             >
-              {DEMO_RIDE_LABELS[stage]}
+              {localizePassengerText(DEMO_RIDE_LABELS[stage], locale)}
               {index < stageIndex ? " ✓" : ""}
             </li>
           ))}
@@ -190,12 +211,12 @@ export function DemoRideScreen({ rideId }: { rideId: string }) {
           <dt>{T.message030}</dt>
           <dd style={{ margin: 0 }}>{ride.destination.address}</dd>
           <dt>{T.message031}</dt>
-          <dd style={{ margin: 0 }}>{rideTime(ride.scheduledAt)}</dd>
+          <dd style={{ margin: 0 }}>{rideTime(ride.scheduledAt, locale)}</dd>
           <dt>{ride.status === "completed" ? T.message032 : T.message033}</dt>
           <dd style={{ margin: 0, fontWeight: 700 }}>
             {ride.status === "completed"
-              ? money(ride.amount)
-              : `${money(ride.estimatedMin)}–${money(ride.estimatedMax)}`}
+              ? money(ride.amount, locale)
+              : `${money(ride.estimatedMin, locale)}–${money(ride.estimatedMax, locale)}`}
           </dd>
         </dl>
       </P5Card>
@@ -215,7 +236,7 @@ export function DemoRideScreen({ rideId }: { rideId: string }) {
             kind="primary"
             onClick={() => action(() => advanceDemoRide(ride.id), T.message037)}
           >
-            {NEXT_LABEL[ride.status]}
+            {localizePassengerText(NEXT_LABEL[ride.status] ?? "", locale)}
           </P5Btn>
         </P5Card>
       )}
@@ -251,7 +272,7 @@ export function DemoRideScreen({ rideId }: { rideId: string }) {
           <P5Card title={T.message044}>
             <p>
               {ride.paymentStatus === "paid"
-                ? T.message045(money(ride.amount))
+                ? T.message045(money(ride.amount, locale))
                 : ride.paymentStatus === "failed"
                   ? T.message046
                   : T.message047}
@@ -282,7 +303,7 @@ export function DemoRideScreen({ rideId }: { rideId: string }) {
       <DemoComplaintCard ride={ride} />
       {notice && (
         <p role="status" style={{ margin: "0 28px", color: P5.brand }}>
-          {notice}
+          {localizePassengerText(notice, locale)}
         </p>
       )}
       {error && (
@@ -296,6 +317,9 @@ export function DemoRideScreen({ rideId }: { rideId: string }) {
 }
 
 function DemoReceiptCard({ ride }: { ride: DemoRide }) {
+  const { demoRide: T } = usePassengerMessages();
+  const { locale } = usePassengerLocale();
+
   if (ride.paymentStatus !== "paid")
     return (
       <P5Card title={T.message062}>
@@ -312,10 +336,10 @@ function DemoReceiptCard({ ride }: { ride: DemoRide }) {
     [T.receiptPlate, receipt.vehiclePlate],
     [T.message029, receipt.pickup],
     [T.message030, receipt.destination],
-    [T.message031, rideTime(receipt.scheduledAt)],
-    [T.receiptCompleted, rideTime(receipt.completedAt)],
-    [T.receiptIssued, rideTime(receipt.issuedAt)],
-    [T.receiptPayment, receipt.paymentMethod],
+    [T.message031, rideTime(receipt.scheduledAt, locale)],
+    [T.receiptCompleted, rideTime(receipt.completedAt, locale)],
+    [T.receiptIssued, rideTime(receipt.issuedAt, locale)],
+    [T.receiptPayment, localizePassengerText(receipt.paymentMethod, locale)],
   ];
   const escapeHtml = (value: string) =>
     value.replace(
@@ -338,10 +362,10 @@ function DemoReceiptCard({ ride }: { ride: DemoRide }) {
   const htmlFees = receipt.lines
     .map(
       (line) =>
-        `<tr><th>${escapeHtml(line.label)}</th><td>${escapeHtml(money(line.amount))}</td></tr>`,
+        `<tr><th>${escapeHtml(localizePassengerText(line.label, locale))}</th><td>${escapeHtml(money(line.amount, locale))}</td></tr>`,
     )
     .join("");
-  const html = `<!doctype html><html lang="zh-TW"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(T.message052)}</title><style>body{font-family:system-ui,sans-serif;max-width:720px;margin:32px auto;padding:16px;color:${P5.ink}}h1{font-size:22px}table{width:100%;border-collapse:collapse;margin:24px 0}th,td{text-align:left;border-bottom:1px solid ${P5.line};padding:10px}th{width:40%}.notice{border:2px solid ${P5.brand};padding:12px}@media print{body{margin:0}}</style><h1>${escapeHtml(T.message052)}</h1><p class="notice">${escapeHtml(receipt.notice)}</p><table>${htmlRows}${htmlFees}<tr><th>${escapeHtml(T.receiptTotal)}</th><td>${escapeHtml(money(receipt.amount))}</td></tr></table><p>${escapeHtml(T.receiptPrintHint)}</p></html>`;
+  const html = `<!doctype html><html lang="${locale}"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(T.message052)}</title><style>body{font-family:system-ui,sans-serif;max-width:720px;margin:32px auto;padding:16px;color:${P5.ink}}h1{font-size:22px}table{width:100%;border-collapse:collapse;margin:24px 0}th,td{text-align:left;border-bottom:1px solid ${P5.line};padding:10px}th{width:40%}.notice{border:2px solid ${P5.brand};padding:12px}@media print{body{margin:0}}</style><h1>${escapeHtml(T.message052)}</h1><p class="notice">${escapeHtml(localizePassengerText(receipt.notice, locale))}</p><table>${htmlRows}${htmlFees}<tr><th>${escapeHtml(T.receiptTotal)}</th><td>${escapeHtml(money(receipt.amount, locale))}</td></tr></table><p>${escapeHtml(T.receiptPrintHint)}</p></html>`;
   return (
     <P5Card title={T.message062}>
       <p>{T.message063}</p>
@@ -360,13 +384,13 @@ function DemoReceiptCard({ ride }: { ride: DemoRide }) {
         <tbody>
           {receipt.lines.map((line) => (
             <tr key={line.label}>
-              <th scope="row">{line.label}</th>
-              <td>{money(line.amount)}</td>
+              <th scope="row">{localizePassengerText(line.label, locale)}</th>
+              <td>{money(line.amount, locale)}</td>
             </tr>
           ))}
           <tr>
             <th scope="row">{T.receiptTotal}</th>
-            <td>{money(receipt.amount)}</td>
+            <td>{money(receipt.amount, locale)}</td>
           </tr>
         </tbody>
       </table>
@@ -383,9 +407,14 @@ function DemoReceiptCard({ ride }: { ride: DemoRide }) {
 }
 
 function DemoRatingCard({ ride }: { ride: DemoRide }) {
+  const { demoRide: T } = usePassengerMessages();
+  const { locale } = usePassengerLocale();
+
   const [rating, setRating] = useState(ride.rating ?? 4);
   const [tags, setTags] = useState(
-    ride.ratingTags.length ? ride.ratingTags : T.ratingPositiveTags.slice(0, 3),
+    ride.ratingTags.length
+      ? ride.ratingTags
+      : CANONICAL_RIDE_T.ratingPositiveTags.slice(0, 3),
   );
   const [comment, setComment] = useState(ride.ratingComment);
   const [contact, setContact] = useState(ride.contactRequested);
@@ -439,7 +468,7 @@ function DemoRatingCard({ ride }: { ride: DemoRide }) {
                 fontSize: 12,
               }}
             >
-              {tag}
+              {localizePassengerText(tag, locale)}
             </li>
           ))}
         </ul>
@@ -454,10 +483,13 @@ function DemoRatingCard({ ride }: { ride: DemoRide }) {
         <p style={{ color: P5.mut, fontSize: 12 }}>{T.ratingImmutable}</p>
       </P5Card>
     );
-  const positive = { title: T.ratingPositive, options: T.ratingPositiveTags };
+  const positive = {
+    title: T.ratingPositive,
+    options: CANONICAL_RIDE_T.ratingPositiveTags,
+  };
   const improvement = {
     title: T.ratingImprovement,
-    options: T.ratingImprovementTags,
+    options: CANONICAL_RIDE_T.ratingImprovementTags,
   };
   return (
     <P5Card title={T.message065}>
@@ -475,8 +507,8 @@ function DemoRatingCard({ ride }: { ride: DemoRide }) {
                 setRating(score);
                 if (nextLow !== low) {
                   const preferred = nextLow
-                    ? T.ratingImprovementTags
-                    : T.ratingPositiveTags;
+                    ? CANONICAL_RIDE_T.ratingImprovementTags
+                    : CANONICAL_RIDE_T.ratingPositiveTags;
                   setTags((current) =>
                     current.filter((tag) => preferred.includes(tag)),
                   );
@@ -553,7 +585,7 @@ function DemoRatingCard({ ride }: { ride: DemoRide }) {
                       cursor: "pointer",
                     }}
                   >
-                    {tag}
+                    {localizePassengerText(tag, locale)}
                   </button>
                 );
               })}
@@ -656,6 +688,9 @@ function DemoRatingCard({ ride }: { ride: DemoRide }) {
 }
 
 function DemoComplaintCard({ ride }: { ride: DemoRide }) {
+  const { demoRide: T } = usePassengerMessages();
+  const { locale } = usePassengerLocale();
+
   const [category, setCategory] =
     useState<DemoComplaint["category"]>("service");
   const [content, setContent] = useState("");
@@ -721,7 +756,7 @@ function DemoComplaintCard({ ride }: { ride: DemoRide }) {
       >
         {T.message085}
       </P5Btn>
-      {notice && <p role="status">{notice}</p>}
+      {notice && <p role="status">{localizePassengerText(notice, locale)}</p>}
       {error && <AuthAlert>{error}</AuthAlert>}
       {ride.complaints.length > 0 && (
         <ul aria-label={T.message086}>
@@ -788,7 +823,11 @@ export async function readLiveRideData(
     throw new Error(response.status === 401 ? T.message087 : T.message088);
   return object(object(await response.json()).data);
 }
-export function liveRideStatus(status: string) {
+export function liveRideStatus(
+  status: string,
+  locale: PassengerLocale = "zh-TW",
+) {
+  const { demoRide: T } = getPassengerMessages(locale);
   const labels: Record<string, string> = {
     reserved: T.message089,
     created: T.message090,
@@ -812,6 +851,9 @@ export function liveRideStatus(status: string) {
   return labels[status] ?? status;
 }
 function LiveRideScreen({ rideId }: { rideId: string }) {
+  const { demoRide: T } = usePassengerMessages();
+  const { locale } = usePassengerLocale();
+
   const [ride, setRide] = useState<LiveRideSummary | null>(null);
   const [error, setError] = useState("");
   const [refresh, setRefresh] = useState(0);
@@ -850,7 +892,10 @@ function LiveRideScreen({ rideId }: { rideId: string }) {
         <p role="status">{T.message105}</p>
       ) : (
         <>
-          <P5Eta main={liveRideStatus(ride.status)} sub={ride.orderNo} />
+          <P5Eta
+            main={liveRideStatus(ride.status, locale)}
+            sub={ride.orderNo}
+          />
           <P5Card title={T.message028}>
             <p>
               {T.message106}
@@ -862,7 +907,7 @@ function LiveRideScreen({ rideId }: { rideId: string }) {
             </p>
             <p>
               {T.message108}
-              {rideTime(ride.scheduledAt)}
+              {rideTime(ride.scheduledAt, locale)}
             </p>
             <P5Btn onClick={() => setRefresh((value) => value + 1)}>
               {T.message109}

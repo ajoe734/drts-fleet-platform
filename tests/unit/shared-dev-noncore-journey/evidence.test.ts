@@ -26,6 +26,7 @@ import {
   type CaseReceipt,
   type OrderReceipt,
   type RuntimeSnapshot,
+  type SettingReceipt,
   type VerdictInput,
 } from "../../e2e/shared-dev-noncore-journey/evidence";
 
@@ -119,6 +120,16 @@ const runtime = (sha = SHA, revision = "1"): RuntimeSnapshot =>
       },
     ]),
   );
+const setting = (restored: boolean): SettingReceipt => ({
+  kind: "service_product",
+  ref: "travel_agency_transfer",
+  action: "created",
+  before: null,
+  during: { active: true },
+  readback: { active: !restored },
+  restored,
+  remains: restored ? "紀錄已停用並留下" : null,
+});
 const input = (): VerdictInput => ({
   runtimeSha: SHA,
   before: runtime(),
@@ -128,6 +139,7 @@ const input = (): VerdictInput => ({
   cleanup: {
     result: "clean",
     steps: [{ step: "entry-deactivated", ref: "sim", result: "done" }],
+    settings: [setting(true)],
   },
   leaks: [],
 });
@@ -207,13 +219,25 @@ describe("verdict", () => {
           cleanup: {
             result: "clean",
             steps: [{ step: "x", ref: "y", result }],
+            settings: [],
           },
         }).reasons,
       ).toEqual(["CLEANUP_INCOMPLETE"]);
     expect(
-      evaluate({ ...input(), cleanup: { result: "incomplete", steps: [] } })
-        .reasons,
+      evaluate({
+        ...input(),
+        cleanup: { result: "incomplete", steps: [], settings: [] },
+      }).reasons,
     ).toEqual(["CLEANUP_INCOMPLETE"]);
+  });
+
+  it("fails and names a shared setting that was not restored", () => {
+    const value = input();
+    value.cleanup!.settings.push({ ...setting(false), ref: "SIM_AREA" });
+    expect(evaluate(value)).toEqual({
+      result: "failed",
+      reasons: ["SETTING_NOT_RESTORED:SIM_AREA"],
+    });
   });
 
   it("fails when one case was recorded twice", () => {
@@ -525,9 +549,12 @@ describe("receipt on disk", () => {
     });
     expect(receipt.cases.flatMap((item) => item.orders)).toHaveLength(9);
     expect(receipt.unverified).toEqual(UNVERIFIED);
+    // Every setting the run added, with its value after the restore.
+    expect(receipt.cleanup!.settings).toEqual([setting(true)]);
     const simulated = receipt.simulated.join("\n");
     expect(simulated).toContain("外部地理資料");
     expect(simulated).toContain("文件");
+    expect(simulated).toContain("SIM 示範邊界");
     expect(
       JSON.parse(await readFile(join(directory, "receipt.json"), "utf8")),
     ).toEqual(JSON.parse(JSON.stringify(receipt)));

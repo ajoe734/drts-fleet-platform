@@ -45,6 +45,7 @@ This means:
 
 - `done` in the dashboard means only the currently recorded backlog is done
 - if more work is known to be required, it must be added to the task board immediately instead of explained only in prose
+- "required" means the dispatch scope in [AGENTS.md](AGENTS.md): a finish-list function that does not work, or a safety, access, money or data-correctness problem. Record any other finding on the original card as later work; do not open a card for it
 
 ## 0.6 Delivery Compliance Gate For All Sessions
 
@@ -77,6 +78,8 @@ reviewer 唯讀核對候選。這些要求是既有流程的工作規則，不�
 - 在原 task brief／驗收文件內，以缺陷觸發情境識別各項 finding，保留相鄰候選的
   SHA 與審查來源。依相依關係，一次完成一個可獨立驗證的修復單元；緊密相依的
   修改可成組處理。每項完成窄範圍檢查後再進下一項，最後跑受影響的整體回歸。
+- 同一功能的小修正集中在原卡或它唯一進行中的開發卡，合成一個 PR。哪些要立即修、哪些
+  記為之後再做，依 [AGENTS.md](AGENTS.md) 的「Dispatch scope」。
 - 小單元是實作順序，不另開一套任務或每修一項就交審。保留全部未解 finding，
   不用新的「全部修好」摘要覆蓋它們；checkpoint commit 仍不是 review candidate。
 - 審查退回後，每輪只 push 一次：讀完全部審查意見，在本機改完所有項目並跑過相關測試，
