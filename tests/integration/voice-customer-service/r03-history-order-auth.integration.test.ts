@@ -3288,6 +3288,38 @@ describe.skipIf(!connectionString)(
           });
         });
 
+        /** Stores exactly this brand and operating unit with the order. */
+        const storeOwner = (orderId: string, owner: Record<string, unknown>) =>
+          pool.query(
+            `UPDATE ops.phase1_owned_orders
+             SET record = record - 'brandId' - 'operatingUnitId' || $2::jsonb
+             WHERE order_id = $1`,
+            [orderId, owner],
+          );
+
+        it.each<[string, () => string]>([
+          ["another brand", () => `brand_id = 'brand_${randomUUID()}'`],
+          ["another operating unit", () => "operating_unit_id = 'unit_b'"],
+        ])(
+          "refuses an order that names only its scope after that scope was given to %s",
+          async (_owner, set) => {
+            const scope = await newScope({ tenantId: null });
+            const phone = newPhone();
+            const orderId = await storedOrder(scope, phone, "named");
+            const call = await verifiedCall(scope, phone);
+            const confirm = await answered(call, cancellationOf(orderId));
+            // Orders were stored like this before.
+            await storeOwner(orderId, {});
+            await editScope(scope, set());
+            await closed(call, [orderId], "RESOURCE_NOT_ACCESSIBLE");
+            expect(await confirm()).toBe("RESOURCE_NOT_ACCESSIBLE");
+            expect(await versionOf(orderId)).toEqual({
+              status: "created",
+              version: 1,
+            });
+          },
+        );
+
         it.each(["an earlier call", "the call itself"])(
           "needs the stored brand and operating unit of an order made by %s, also in a scope that never changed",
           async (maker) => {
@@ -3322,14 +3354,8 @@ describe.skipIf(!connectionString)(
                 [orderId, intentId, brand, call.callId, randomUUID()],
               );
             };
-            /** Stores exactly these two facts with the order. */
             const states = (owner: Record<string, unknown>) =>
-              pool.query(
-                `UPDATE ops.phase1_owned_orders
-                 SET record = record - 'brandId' - 'operatingUnitId' || $2::jsonb
-                 WHERE order_id = $1`,
-                [orderId, owner],
-              );
+              storeOwner(orderId, owner);
 
             expect(await read()).toBe("ok");
             for (const owner of [
