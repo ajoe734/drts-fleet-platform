@@ -304,11 +304,14 @@ function world(behaviour = {}, limits = {}) {
       async upsertLineBindingDurable(tx, binding) {
         assert.equal(tx, "transaction");
         assert.equal(binding.providerAccountId, "spike-endpoint");
+        return { lineBindingId: fixture.lineBindingId };
       }
     },
   };
 
   const system = {
+    observeBookingApi: async () => ({ close: async () => {} }),
+    startAriRelay: async () => ({ close: async () => {} }),
     limits: Object.freeze({
       ...LIMITS,
       poll: 2,
@@ -549,7 +552,7 @@ test("creating and calling the factories touches nothing outside", () => {
   const factories = createIsolatedStageFactories({
     system: { ...system, limits: LIMITS },
   });
-  assert.deepEqual(Object.keys(factories), STAGES);
+  assert.deepEqual(Object.keys(factories), REQUIRED_STAGE_IDS);
   for (const stageId of STAGES) {
     const stage = factories[stageId]({
       runId: "untouched",
@@ -731,16 +734,14 @@ test("no command line, resource or observation holds a secret", async () => {
 // The readers
 // ---------------------------------------------------------------------------
 
-const WITHOUT_SOURCE = ["audioProfile", "promptSha256", "toolSchemaSha256"];
 const readableAt = (stageId) =>
   Object.keys(FIELD_STAGES).filter(
     (field) =>
       STAGES.indexOf(FIELD_STAGES[field]) >= 0 &&
-      STAGES.indexOf(FIELD_STAGES[field]) <= STAGES.indexOf(stageId) &&
-      !WITHOUT_SOURCE.includes(field),
+      STAGES.indexOf(FIELD_STAGES[field]) <= STAGES.indexOf(stageId),
   );
 
-test("each stage reads its fields, and the three without a source stay out", async () => {
+test("each process stage reads its fields before the session", async () => {
   const { observed } = await runStages(world());
   for (const stageId of STAGES) {
     // `migrationSha256` comes from the resource itself.
@@ -1166,22 +1167,22 @@ async function runFormal(outside, scope) {
   return { result, reached };
 }
 
-test("with every other field equal the comparison stops at audioProfile", async () => {
-  const { observed } = await runStages(world());
-  const { dataSha256, corpusSha256 } = observed.asterisk;
+test("a provider without any observations fails the final comparison", async () => {
   const outside = world();
+  const { observed } = await runStages(outside);
+  const { dataSha256, corpusSha256, configSha256 } = observed.worker;
   const { result, reached } = await runFormal(
     outside,
-    makeScope({ dataSha256, corpusSha256 }),
+    makeScope({ dataSha256, corpusSha256, configSha256 }),
   );
   assert.equal(result.status, "failed");
-  assert.equal(result.firstFailure.stageId, "asterisk");
-  assert.equal(result.firstFailure.error.reason, "audioProfile_missing");
+  assert.equal(result.firstFailure.stageId, "provider");
+  assert.equal(result.firstFailure.error.reason, "runNamespaceHash_missing");
   assert.deepEqual(
     result.stages.map(({ status }) => status),
-    ["acquired", "failed", "skipped", "skipped"],
+    ["acquired", "acquired", "acquired", "failed"],
   );
-  assert.deepEqual(reached, []);
+  assert.deepEqual(reached, ["provider"]);
   assert.deepEqual([result.liveAuthorized, result.livePasses], [false, 0]);
   assertNothingLeft(outside);
   const report = formatReport(result);

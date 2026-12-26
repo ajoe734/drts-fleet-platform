@@ -918,6 +918,7 @@ const argv = (changes = {}) =>
 
 function cli(args, path = entry) {
   const ran = spawnSync(process.execPath, [path, ...args], {
+    env: {},
     encoding: "utf8",
     timeout: 20_000,
   });
@@ -928,7 +929,7 @@ const drifted = json("drifted.json", { ...control, checkoutSha: otherSha });
 const garbled = join(scratch, "garbled.json");
 writeFileSync(garbled, `{"password": "${SECRET}`);
 const commands = [
-  ["a stage that is not wired yet", argv(), "missing_stage"],
+  ["an empty scope", argv({ scope: json("empty.json", {}) }), "invalid_scope"],
   ["another checkout", argv({ control: drifted }), "candidate_mismatch"],
   ["a live profile", argv({ profile: LIVE }), "live_not_authorized"],
   ["no arguments", [], "invalid_request"],
@@ -967,7 +968,7 @@ const guard = `data:text/javascript,${encodeURIComponent(`
 `)}`;
 const isolated = new URL("isolated-wiring.mjs", import.meta.url).href;
 
-test("a valid request stops at the provider stage before anything starts", () => {
+test("a wired request refuses a shared host network before any process or socket", () => {
   const work = join(scratch, "work");
   const logs = join(scratch, "logs");
   for (const path of [work, logs]) mkdirSync(path);
@@ -978,7 +979,7 @@ test("a valid request stops at the provider stage before anything starts", () =>
     {
       encoding: "utf8",
       timeout: 20_000,
-      // Complete settings, so that nothing but the missing stage stops the run.
+      // The isolation check must run before the first real dependency.
       env: {
         ...process.env,
         VOICE_AUDIO_HOSTED_PG: "1",
@@ -988,20 +989,24 @@ test("a valid request stops at the provider stage before anything starts", () =>
         VOICE_COMPOSE_WORKER_IMAGE: digestRef,
         VOICE_COMPOSE_PBX_IMAGE: digestRef,
         VOICE_COMPOSE_PBX_PACKAGE: controlFile,
-        VOICE_COMPOSE_NETWORK: "container:runner",
+        VOICE_COMPOSE_NETWORK: "host",
         VOICE_COMPOSE_WORK: work,
         VOICE_COMPOSE_LOGS: logs,
       },
     },
   );
-  assert.equal(ran.status, EXIT_CODES.blocked);
+  assert.equal(ran.status, EXIT_CODES.failed);
   const report = JSON.parse(ran.stdout);
-  assert.equal(report.firstFailure.phase, "request");
-  assert.equal(report.firstFailure.stageId, "provider");
-  assert.equal(report.firstFailure.reason, "missing_stage");
+  assert.equal(report.firstFailure.phase, "acquire");
+  assert.equal(report.firstFailure.stageId, "api_db");
+  assert.equal(report.firstFailure.error.code, "api_db_env_failed");
   assertNoLiveCredit(report);
-  assert.deepEqual([report.stages, report.cleanup], [[], []]);
-  assert.ok(!ran.stderr.includes("STARTED"), ran.stderr);
+  assert.deepEqual(
+    report.stages.map((s) => s.status),
+    ["failed", "skipped", "skipped", "skipped"],
+  );
+  assert.deepEqual(report.cleanup, []);
+  assert.doesNotMatch(ran.stderr, /STARTED /u);
   assert.ok(!(ran.stdout + ran.stderr).includes("hunter2"));
   assert.deepEqual([...readdirSync(work), ...readdirSync(logs)], []);
 });
@@ -1036,8 +1041,8 @@ test("run.mjs still runs when it is started through a symlink", () => {
   const link = join(scratch, "linked-run.mjs");
   symlinkSync(entry, link);
   const { status, report } = cli(argv(), link);
-  assert.equal(status, EXIT_CODES.blocked);
-  assert.equal(report.firstFailure.reason, "missing_stage");
+  assert.equal(status, EXIT_CODES.failed);
+  assert.equal(report.firstFailure.error.code, "api_db_env_failed");
 });
 
 // A child process that imports run.mjs and supplies simulated resources. The
