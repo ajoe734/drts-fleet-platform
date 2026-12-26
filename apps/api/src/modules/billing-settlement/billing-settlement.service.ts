@@ -161,6 +161,12 @@ const DEFAULT_TENANT_SERVICE_PROGRAM_ID = "tenant-program-enterprise-dispatch";
 const PAYMENT_RECOVERY_PROVIDER_NOT_PROVISIONED =
   "payment_recovery_provider_not_provisioned";
 const PAYMENT_RECOVERY_PENDING = "payment_recovery_pending";
+const PAYMENT_RECOVERY_STATUS_NOT_ELIGIBLE =
+  "payment_recovery_status_not_eligible";
+const PAYMENT_RECOVERY_OUTCOME_CHECK_PENDING =
+  "payment_recovery_outcome_check_pending";
+const PAYMENT_RECOVERY_AUTOMATIC_CAPTURE_PENDING =
+  "payment_recovery_automatic_capture_pending";
 const PAYMENT_RECOVERY_WRITE_AUTHORITY_REQUIRED =
   "payment_recovery_write_authority_required";
 const PAYMENT_RECOVERY_ACTION_SET = new Set<string>(PAYMENT_RECOVERY_ACTIONS);
@@ -1106,27 +1112,21 @@ export class BillingSettlementService implements OnModuleInit {
       );
     }
 
-    const descriptor = this.buildPaymentRecoveryDescriptors(
+    const disabledReasonCode = this.paymentRecoveryDisabledReason(
+      action,
       payment,
       identity,
-    ).find((candidate) => candidate.action === action);
-    if (!descriptor?.enabled) {
+    );
+    if (disabledReasonCode) {
       throw new ApiRequestError(
         HttpStatus.CONFLICT,
-        descriptor?.disabledReasonCode ?? "PAYMENT_RECOVERY_NOT_AVAILABLE",
+        disabledReasonCode,
         "Payment recovery is not available for this payment.",
         {
           orderId: normalizedOrderId,
           action,
           status: payment.status,
         },
-      );
-    }
-    if (descriptor.requiresReason && !reason) {
-      throw new ApiRequestError(
-        HttpStatus.BAD_REQUEST,
-        "PAYMENT_RECOVERY_REASON_REQUIRED",
-        "A reason is required for this payment recovery action.",
       );
     }
 
@@ -6699,68 +6699,61 @@ export class BillingSettlementService implements OnModuleInit {
     payment: MultiTaxiPaymentExceptionRecord,
     identity: BootstrapRequestIdentity | null,
   ): ResourceActionDescriptor[] {
-    const hasWriteAuthority =
-      identity?.realm === "platform" &&
-      identity.scopes.includes("billing:write");
-    const recoveryPending =
-      payment.recoveryState === "processing" ||
-      payment.recoveryState === "accepted";
-
-    return payment.availableActions.flatMap((descriptor) => {
-      const normalizedAction = descriptor.action
-        .trim()
-        .toLowerCase()
-        .replace(/[-\s]+/g, "_");
-      if (!PAYMENT_RECOVERY_ACTION_SET.has(normalizedAction)) {
-        return [];
-      }
-      const action = normalizedAction as PaymentRecoveryAction;
-      const normalizedDescriptor = {
-        ...descriptor,
+    return PAYMENT_RECOVERY_ACTIONS.map((action) => {
+      const disabledReasonCode = this.paymentRecoveryDisabledReason(
         action,
+        payment,
+        identity,
+      );
+      return {
+        action,
+        enabled: disabledReasonCode === null,
+        ...(disabledReasonCode ? { disabledReasonCode } : {}),
+        riskLevel: "medium",
       };
-
-      if (!descriptor.enabled) {
-        return [normalizedDescriptor];
-      }
-      if (payment.status !== "failed") {
-        return [
-          {
-            ...normalizedDescriptor,
-            enabled: false,
-            disabledReasonCode: "payment_recovery_status_not_eligible",
-          },
-        ];
-      }
-      if (recoveryPending) {
-        return [
-          {
-            ...normalizedDescriptor,
-            enabled: false,
-            disabledReasonCode: PAYMENT_RECOVERY_PENDING,
-          },
-        ];
-      }
-      if (!hasWriteAuthority) {
-        return [
-          {
-            ...normalizedDescriptor,
-            enabled: false,
-            disabledReasonCode: PAYMENT_RECOVERY_WRITE_AUTHORITY_REQUIRED,
-          },
-        ];
-      }
-      if (!this.paymentRecoveryPort.isAvailable(action)) {
-        return [
-          {
-            ...normalizedDescriptor,
-            enabled: false,
-            disabledReasonCode: PAYMENT_RECOVERY_PROVIDER_NOT_PROVISIONED,
-          },
-        ];
-      }
-      return [normalizedDescriptor];
     });
+  }
+
+  /** The one decision behind both the listed actions and their execution. */
+  private paymentRecoveryDisabledReason(
+    action: PaymentRecoveryAction,
+    payment: MultiTaxiPaymentExceptionRecord,
+    identity: BootstrapRequestIdentity | null,
+  ): string | null {
+    const policyHold = this.paymentRecoveryPort.policyHoldReasonCode(action);
+    if (policyHold) {
+      return policyHold;
+    }
+    if (payment.status !== "failed") {
+      return PAYMENT_RECOVERY_STATUS_NOT_ELIGIBLE;
+    }
+    if (
+      payment.recoveryState === "processing" ||
+      payment.recoveryState === "accepted"
+    ) {
+      return PAYMENT_RECOVERY_PENDING;
+    }
+    // Taking over now would drop the pending operation, and with it a capture
+    // the PSP may already have completed. When captures are off, nobody will
+    // run it and waiting would leave the payment stuck.
+    if (
+      payment.pendingOperation &&
+      this.paymentRecoveryPort.runsPendingOperations()
+    ) {
+      return payment.pendingOperation === "readback"
+        ? PAYMENT_RECOVERY_OUTCOME_CHECK_PENDING
+        : PAYMENT_RECOVERY_AUTOMATIC_CAPTURE_PENDING;
+    }
+    if (
+      identity?.realm !== "platform" ||
+      !identity.scopes.includes("billing:write")
+    ) {
+      return PAYMENT_RECOVERY_WRITE_AUTHORITY_REQUIRED;
+    }
+    if (!this.paymentRecoveryPort.isAvailable(action)) {
+      return PAYMENT_RECOVERY_PROVIDER_NOT_PROVISIONED;
+    }
+    return null;
   }
 
   private async persistChanges(
