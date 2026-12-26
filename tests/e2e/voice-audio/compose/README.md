@@ -539,6 +539,12 @@ The API still verifies the Google identity and serves the actual tool results.
   playback completion and before playing the answer, call `beforeAnswer`
   with the Stasis channel and armed confirmation. This reads the actual
   proposal, playback generation and input epoch before any decision.
+  The epoch cannot regress. It can stay the same for speech. Check the
+  Worker’s echo-filtered utterance against the original caller leg, source
+  reference, provider response and call, playback generation and sequence.
+  After BYE require the corresponding inbound leg to have ended and the ARI
+  channel and bridge inventories to be empty. Without handoff or recording
+  the API intentionally keeps the session open for a late handoff.
 - Bind the subsequent caller frames and the API's accepted decision to
   that playback. Supply the decision, principal, source utterance and
   recorder closure to `booking`. A refusal must leave all seven counts
@@ -554,6 +560,21 @@ The API still verifies the Google identity and serves the actual tool results.
   frozen corpus contains no VA-B01 refusal clip. A rejection test must
   observe an actual refusal. The offline negative controls use boundary
   rows and cannot prove a caller refused in a SIP conversation.
+
+**Scope for the same delivery.** The recording option in
+[`api-db/run-fixture.ts`](../api-db/run-fixture.ts) binds the notice to a
+generated account and line. The staged PJSIP endpoint uses a separate
+`spike-endpoint` binding. Allow the fixture to bind the policy to that
+actual line and test it in `api-db/fixture.hosted.test.ts`. Add a caller
+action in `scenario/ua-caller.mjs` and `scenario/ua_caller.py` to send the
+notice digit after hearing the correct notice. Verify it at the PBX and
+require actual paired recorder closure on this leg. C04's simulated
+recorder cannot certify a recording made by this Asterisk. For a real
+refusal control the corpus needs a licensed refusal turn in
+`tests/fixtures/voice-audio-e2e/manifest.json` and the corresponding
+audio assets. Extend `faults/isolated/provider-peer.mjs` to recognize the
+verified refusal separately from unclear speech and check no order, work
+or offer was created. These files are outside the current write scope.
 
 **Worker scope for review.** No production changes are included. The
 following paths are relative to `apps/voice-media-worker/src/`.
