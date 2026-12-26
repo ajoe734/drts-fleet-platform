@@ -145,6 +145,7 @@ import {
 } from "./exact-run-recovery";
 import type { SupplyDocumentType } from "@drts/contracts";
 import {
+  R14_ACTIVE_OPEN_DISPATCH_JOB_STATUSES,
   R14_PRIOR_TARGET_MANIFEST_PATH,
   R14_SCANNER_COLD_START_BUDGET_MS,
   assertR14DriverFleetAffiliationUniqueActive,
@@ -1599,9 +1600,37 @@ test(journeyName, async ({ browser, request }) => {
           );
           const otherOpenJobIds = jobs
             .filter(
-              (j) => j.dispatchJobId !== targetJobId && j.status !== "closed",
+              (j) =>
+                j.dispatchJobId !== targetJobId &&
+                R14_ACTIVE_OPEN_DISPATCH_JOB_STATUSES.has(String(j.status)),
             )
             .map((j) => text(j.dispatchJobId));
+          const rawExceptionHold =
+            currentOrder.exceptionHold &&
+            typeof currentOrder.exceptionHold === "object" &&
+            !Array.isArray(currentOrder.exceptionHold)
+              ? object(currentOrder.exceptionHold)
+              : null;
+          const exceptionHold = rawExceptionHold
+            ? {
+                reasonCode:
+                  rawExceptionHold.reasonCode === null ||
+                  rawExceptionHold.reasonCode === undefined
+                    ? null
+                    : String(rawExceptionHold.reasonCode),
+                dispatchJobId:
+                  rawExceptionHold.dispatchJobId === null ||
+                  rawExceptionHold.dispatchJobId === undefined
+                    ? null
+                    : String(rawExceptionHold.dispatchJobId),
+                hasResolution:
+                  rawExceptionHold.resolution !== null &&
+                  rawExceptionHold.resolution !== undefined,
+                hasOverrideRequest:
+                  rawExceptionHold.overrideRequest !== null &&
+                  rawExceptionHold.overrideRequest !== undefined,
+              }
+            : null;
           return {
             orderId: text(currentOrder.orderId),
             dispatchJobId: text(job.dispatchJobId),
@@ -1618,6 +1647,7 @@ test(journeyName, async ({ browser, request }) => {
               currentOrder.reservationHoldStatus === undefined
                 ? null
                 : String(currentOrder.reservationHoldStatus),
+            exceptionHold,
             ...(typeof currentOrder.dispatchAttemptCount === "number"
               ? { dispatchAttemptCount: currentOrder.dispatchAttemptCount }
               : {}),
@@ -2059,6 +2089,53 @@ test(journeyName, async ({ browser, request }) => {
               ).filter((a) => a.resourceId === submissionId),
             readInitialDispatchState: readDispatchJobState,
             readDispatchJobState,
+            releaseOrderExceptionHold: async (command) => {
+              requireFact(
+                command.orderId === dispatchContext.orderId,
+                "r14-stage-b:release-exception-hold-order-mismatch",
+              );
+              const released = await opsControl(
+                `/orders/${encodeURIComponent(command.orderId)}/resolve-exception-hold`,
+                {
+                  method: "POST",
+                  body: {
+                    resolution: command.resolution,
+                    reason: command.reason,
+                    traceId: command.traceId,
+                  },
+                },
+              );
+              return {
+                orderId: text(released.orderId),
+                status: text(released.status),
+                reservationHoldStatus:
+                  released.reservationHoldStatus === null ||
+                  released.reservationHoldStatus === undefined
+                    ? null
+                    : String(released.reservationHoldStatus),
+              };
+            },
+            reopenOrderDispatch: async (command) => {
+              requireFact(
+                command.orderId === dispatchContext.orderId,
+                "r14-stage-b:reopen-dispatch-order-mismatch",
+              );
+              const reopened = await opsControl(
+                `/orders/${encodeURIComponent(command.orderId)}/dispatch`,
+                {
+                  method: "POST",
+                  body: { mode: command.mode },
+                  headers: { "Idempotency-Key": command.idempotencyKey },
+                },
+              );
+              return {
+                dispatchJobId: text(reopened.dispatchJobId),
+                status: text(reopened.status),
+                ...(typeof reopened.orderId === "string"
+                  ? { orderId: reopened.orderId }
+                  : {}),
+              };
+            },
             redispatchOrder: async (command) => {
               requireFact(
                 command.orderId === dispatchContext.orderId,
@@ -2098,6 +2175,8 @@ test(journeyName, async ({ browser, request }) => {
             },
             onReadinessObserved: recordR14Readiness,
             onDispatchStateObserved: recordR14DispatchState,
+            exceptionHoldReleaseTraceId: `${nonce}-r14-stage-b-release-hold`,
+            reopenDispatchIdempotencyKey: `${nonce}-r14-stage-b-dispatch-after-renewal`,
             redispatchIdempotencyKey: `${nonce}-r14-stage-b-redispatch`,
             steps: r14Steps,
           });

@@ -305,7 +305,10 @@ export type R14StageBProjection = Readonly<{
     driverDispatchEligible: true;
     vehicleDispatchEligible: true;
     activeDispatchJobId: string;
-    dispatchRecoveryAction: "reused" | "redispatched";
+    dispatchRecoveryAction:
+      | "reused"
+      | "exception_hold_released"
+      | "redispatched";
     orderStatusBeforeAssign: string;
     dispatchJobStatusBeforeAssign: string;
     preRecoveryOrderStatus: string;
@@ -852,14 +855,26 @@ export const R14_STAGE_B_STEP_CODES = [
   "driver-session-restore",
   "driver-heartbeat",
   "dispatch-state-recheck",
+  "dispatch-hold-release",
+  "dispatch-reopen",
+  "dispatch-reopen-check",
   "dispatch-redispatch",
   "dispatch-redispatch-check",
   "post-renewal-candidates",
 ] as const;
 export type R14StageBStepCode = (typeof R14_STAGE_B_STEP_CODES)[number];
+export const R14_STAGE_B_EXCEPTION_HOLD_RECOVERY_STEP_CODES = [
+  "dispatch-hold-release",
+  "dispatch-reopen",
+  "dispatch-reopen-check",
+] as const;
 export const R14_STAGE_B_REDISPATCH_ONLY_STEP_CODES = [
   "dispatch-redispatch",
   "dispatch-redispatch-check",
+] as const;
+export const R14_STAGE_B_RECOVERY_ONLY_STEP_CODES = [
+  ...R14_STAGE_B_EXCEPTION_HOLD_RECOVERY_STEP_CODES,
+  ...R14_STAGE_B_REDISPATCH_ONLY_STEP_CODES,
 ] as const;
 
 export type R14StageBStepScope = Readonly<{
@@ -1520,12 +1535,20 @@ export type R14StageBPorts = {
     orderId: string,
     dispatchJobId: string,
   ): Promise<R14DispatchJobState>;
+  releaseOrderExceptionHold?(
+    command: R14ReleaseExceptionHoldCommand,
+  ): Promise<R14ReleaseExceptionHoldReceipt>;
+  reopenOrderDispatch?(
+    command: R14ReopenDispatchCommand,
+  ): Promise<R14ReopenDispatchReceipt>;
   redispatchOrder?(
     command: R14RedispatchCommand,
   ): Promise<R14RedispatchReceipt>;
   readPostRenewalCandidates(dispatchJobId: string): Promise<ObjectData[]>;
   onReadinessObserved?: (observation: R14ReadinessObservation) => void;
   onDispatchStateObserved?: (observation: R14DispatchStateObservation) => void;
+  exceptionHoldReleaseTraceId?: string;
+  reopenDispatchIdempotencyKey?: string;
   redispatchIdempotencyKey?: string;
   steps?: R14StageBSteps;
 };
@@ -1712,6 +1735,15 @@ export const R14_ALLOWLISTED_DISPATCH_JOB_STATUSES: ReadonlySet<string> =
     "closed",
   ]);
 
+export const R14_ACTIVE_OPEN_DISPATCH_JOB_STATUSES: ReadonlySet<string> =
+  new Set<DispatchJobStatus>([
+    "matching",
+    "reserved",
+    "queued",
+    "assigned",
+    "redispatch_required",
+  ]);
+
 export const R14_ALLOWLISTED_DISPATCH_FAILURE_REASONS: ReadonlySet<string> =
   new Set<
     | ExceptionHoldReasonCode
@@ -1743,6 +1775,38 @@ export type R14DispatchRecoveryReasonCode = Extract<
   "no_supply_available" | "dispatch_timeout"
 >;
 
+export type R14DispatchExceptionHoldSummary = Readonly<{
+  reasonCode: string | null;
+  dispatchJobId: string | null;
+  hasResolution: boolean;
+  hasOverrideRequest: boolean;
+}>;
+
+export type R14ReleaseExceptionHoldCommand = Readonly<{
+  orderId: string;
+  resolution: "release_to_dispatch";
+  reason: string;
+  traceId: string;
+}>;
+
+export type R14ReleaseExceptionHoldReceipt = Readonly<{
+  orderId: string;
+  status: string;
+  reservationHoldStatus?: string | null;
+}>;
+
+export type R14ReopenDispatchCommand = Readonly<{
+  orderId: string;
+  mode: "auto";
+  idempotencyKey: string;
+}>;
+
+export type R14ReopenDispatchReceipt = Readonly<{
+  dispatchJobId: string;
+  status: string;
+  orderId?: string;
+}>;
+
 export type R14DispatchJobState = Readonly<{
   orderStatus: string;
   jobStatus: string;
@@ -1751,6 +1815,7 @@ export type R14DispatchJobState = Readonly<{
   jobOrderId?: string;
   lastDispatchFailureReason?: string | null;
   reservationHoldStatus?: string | null;
+  exceptionHold?: R14DispatchExceptionHoldSummary | null;
   dispatchAttemptCount?: number;
   otherOpenJobIds?: readonly string[];
 }>;
@@ -1775,6 +1840,7 @@ export type R14DispatchStateObservation = Readonly<{
     | "stage-b-pre-renewal-initial"
     | "stage-b-post-renewal-before-rebind"
     | "stage-b-post-heartbeat-recheck"
+    | "stage-b-post-reopen-readback"
     | "stage-b-post-redispatch-readback";
   orderId: string;
   dispatchJobId: string;
@@ -1782,6 +1848,8 @@ export type R14DispatchStateObservation = Readonly<{
   action:
     | "observed"
     | "reused"
+    | "release-and-dispatch-required"
+    | "released-and-dispatched"
     | "redispatch-required"
     | "redispatched"
     | "rejected";
@@ -1789,6 +1857,10 @@ export type R14DispatchStateObservation = Readonly<{
 
 export type R14DispatchStateClassification =
   | Readonly<{ decision: "reuse" }>
+  | Readonly<{
+      decision: "release_and_dispatch";
+      reasonCode: "no_eligible_supply";
+    }>
   | Readonly<{
       decision: "redispatch";
       reasonCode: R14DispatchRecoveryReasonCode;
@@ -1804,6 +1876,31 @@ export type R14DispatchStateClassification =
     }>;
 
 const REDISPATCH_IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9_.:-]{3,255}$/;
+
+export function resolveR14DispatchFailureReason(
+  state: R14DispatchJobState,
+): string | null {
+  const isHold =
+    state.orderStatus === "exception_hold" ||
+    state.reservationHoldStatus === "exception_hold";
+  if (
+    isHold &&
+    state.exceptionHold &&
+    state.exceptionHold.reasonCode !== null &&
+    state.exceptionHold.reasonCode !== undefined &&
+    state.exceptionHold.reasonCode !== ""
+  ) {
+    return state.exceptionHold.reasonCode;
+  }
+  if (
+    state.lastDispatchFailureReason !== null &&
+    state.lastDispatchFailureReason !== undefined &&
+    state.lastDispatchFailureReason !== ""
+  ) {
+    return state.lastDispatchFailureReason;
+  }
+  return null;
+}
 
 export function formatR14AllowlistedDispatchFailureReason(
   reason: unknown,
@@ -1830,7 +1927,7 @@ export function formatR14AllowlistedDispatchStateCode(
     ? state.jobStatus
     : "UNALLOWLISTED";
   const safeReason = formatR14AllowlistedDispatchFailureReason(
-    state.lastDispatchFailureReason,
+    resolveR14DispatchFailureReason(state),
   );
   const parts = [
     `order=${safeOrder}`,
@@ -1865,21 +1962,38 @@ export function classifyR14DispatchState(
     };
   }
   if (
-    state.orderStatus === "exception_hold" ||
-    state.reservationHoldStatus === "exception_hold"
-  ) {
-    return {
-      decision: "reject",
-      stage: "r14-stage-b:dispatch-order-exception-hold",
-    };
-  }
-  if (
     state.otherOpenJobIds !== undefined &&
     (!Array.isArray(state.otherOpenJobIds) || state.otherOpenJobIds.length > 0)
   ) {
     return {
       decision: "reject",
       stage: "r14-stage-b:dispatch-state-conflict",
+    };
+  }
+  if (
+    state.orderStatus === "exception_hold" ||
+    state.reservationHoldStatus === "exception_hold"
+  ) {
+    const hold = state.exceptionHold;
+    if (
+      state.orderStatus === "exception_hold" &&
+      state.reservationHoldStatus === "exception_hold" &&
+      state.jobStatus === "failed" &&
+      hold !== null &&
+      hold !== undefined &&
+      hold.reasonCode === "no_eligible_supply" &&
+      hold.dispatchJobId === expected.dispatchJobId &&
+      hold.hasResolution === false &&
+      hold.hasOverrideRequest === false
+    ) {
+      return {
+        decision: "release_and_dispatch",
+        reasonCode: "no_eligible_supply",
+      };
+    }
+    return {
+      decision: "reject",
+      stage: "r14-stage-b:dispatch-order-exception-hold",
     };
   }
   if (
@@ -2363,11 +2477,15 @@ async function executeR14StageBRenewalLifecycle(
         ? phase === "stage-b-pre-renewal-initial"
           ? "observed"
           : "reused"
-        : classification.decision === "redispatch"
+        : classification.decision === "release_and_dispatch"
           ? phase === "stage-b-pre-renewal-initial"
             ? "observed"
-            : "redispatch-required"
-          : "rejected");
+            : "release-and-dispatch-required"
+          : classification.decision === "redispatch"
+            ? phase === "stage-b-pre-renewal-initial"
+              ? "observed"
+              : "redispatch-required"
+            : "rejected");
     ports.onDispatchStateObserved?.({
       phase,
       orderId: ports.orderId,
@@ -2992,8 +3110,9 @@ async function executeR14StageBRenewalLifecycle(
   await ports.sendInitialDriverHeartbeat();
 
   // Re-read dispatch state after rebind + heartbeat; reuse valid jobs directly,
-  // or recover provably recoverable no_supply/timed_out states via one formal
-  // same-order redispatch.
+  // release + reopen a recoverable reservation no_eligible_supply hold, or
+  // recover provably recoverable realtime no_supply/timed_out states via one
+  // formal same-order redispatch.
   steps.enter("dispatch-state-recheck");
   const postHeartbeatState = await ports.readDispatchJobState(
     ports.orderId,
@@ -3014,15 +3133,123 @@ async function executeR14StageBRenewalLifecycle(
 
   let activeDispatchJobId = ports.dispatchJobId;
   let effectiveDispatchState = postHeartbeatState;
-  let dispatchRecoveryAction: "reused" | "redispatched" = "reused";
+  let dispatchRecoveryAction:
+    | "reused"
+    | "exception_hold_released"
+    | "redispatched" = "reused";
   let redispatchReasonCode: R14DispatchRecoveryReasonCode | null = null;
   const preRecoveryOrderStatus = postHeartbeatState.orderStatus;
   const preRecoveryJobStatus = postHeartbeatState.jobStatus;
   const preRecoveryFailureReason = formatR14AllowlistedDispatchFailureReason(
-    postHeartbeatState.lastDispatchFailureReason,
+    resolveR14DispatchFailureReason(postHeartbeatState),
   );
 
-  if (postHeartbeatObserved.classification.decision === "redispatch") {
+  if (
+    postHeartbeatObserved.classification.decision === "release_and_dispatch"
+  ) {
+    steps.enter("dispatch-hold-release");
+    requireFact(
+      ports.releaseOrderExceptionHold,
+      "r14-stage-b:release-exception-hold-port-required",
+    );
+    const traceId =
+      ports.exceptionHoldReleaseTraceId?.trim() ||
+      `${ports.target.nonce}-r14-stage-b-release-hold`;
+    requireFact(
+      REDISPATCH_IDEMPOTENCY_KEY_RE.test(traceId),
+      "r14-stage-b:release-exception-hold-trace-id-invalid",
+    );
+    const released = await ports.releaseOrderExceptionHold({
+      orderId: ports.orderId,
+      resolution: "release_to_dispatch",
+      reason: "Own synthetic pair renewed; return the same order to dispatch",
+      traceId,
+    });
+    const releasedObject = object(
+      released,
+      "r14-stage-b:exception-hold-release-invalid",
+    );
+    requireFact(
+      releasedObject.orderId === ports.orderId &&
+        releasedObject.status === "ready_for_dispatch" &&
+        (releasedObject.reservationHoldStatus === undefined ||
+          releasedObject.reservationHoldStatus !== "exception_hold"),
+      "r14-stage-b:exception-hold-release-invalid",
+    );
+
+    steps.enter("dispatch-reopen");
+    requireFact(
+      ports.reopenOrderDispatch,
+      "r14-stage-b:reopen-dispatch-port-required",
+    );
+    const reopenKey =
+      ports.reopenDispatchIdempotencyKey?.trim() ||
+      `${ports.target.nonce}-r14-stage-b-dispatch-after-renewal`;
+    requireFact(
+      REDISPATCH_IDEMPOTENCY_KEY_RE.test(reopenKey),
+      "r14-stage-b:reopen-dispatch-idempotency-key-invalid",
+    );
+    const reopened = await ports.reopenOrderDispatch({
+      orderId: ports.orderId,
+      mode: "auto",
+      idempotencyKey: reopenKey,
+    });
+    const reopenedObject = object(
+      reopened,
+      "r14-stage-b:reopen-dispatch-response-invalid",
+    );
+    const newDispatchJobId = text(
+      reopenedObject.dispatchJobId,
+      "r14-stage-b:reopen-dispatch-new-job-id-invalid",
+    );
+    requireFact(
+      SAFE_ID_RE.test(newDispatchJobId) &&
+        newDispatchJobId !== ports.dispatchJobId,
+      "r14-stage-b:reopen-dispatch-new-job-id-invalid",
+    );
+    if (reopenedObject.orderId !== undefined) {
+      requireFact(
+        reopenedObject.orderId === ports.orderId,
+        "r14-stage-b:reopen-dispatch-order-mismatch",
+      );
+    }
+    requireFact(
+      typeof reopenedObject.status === "string" &&
+        R14_ALLOWLISTED_DISPATCH_JOB_STATUSES.has(reopenedObject.status),
+      "r14-stage-b:reopen-dispatch-response-status-invalid",
+    );
+
+    steps.enter("dispatch-reopen-check");
+    const afterReopenState = await ports.readDispatchJobState(
+      ports.orderId,
+      newDispatchJobId,
+    );
+    const afterReopenClass = classifyR14DispatchState(afterReopenState, {
+      orderId: ports.orderId,
+      dispatchJobId: newDispatchJobId,
+    });
+    const afterReopenObserved = observeAndClassifyDispatchState(
+      "stage-b-post-reopen-readback",
+      newDispatchJobId,
+      afterReopenState,
+      afterReopenClass.decision === "reuse"
+        ? "released-and-dispatched"
+        : "rejected",
+    );
+    if (afterReopenObserved.classification.decision !== "reuse") {
+      throw new JourneyFailure(
+        afterReopenObserved.classification.decision === "reject"
+          ? afterReopenObserved.classification.stage
+          : "r14-stage-b:reopened-dispatch-not-reusable",
+        undefined,
+        afterReopenObserved.code,
+      );
+    }
+    activeDispatchJobId = newDispatchJobId;
+    effectiveDispatchState = afterReopenState;
+    dispatchRecoveryAction = "exception_hold_released";
+    redispatchReasonCode = null;
+  } else if (postHeartbeatObserved.classification.decision === "redispatch") {
     const recoveryReason = postHeartbeatObserved.classification.reasonCode;
     steps.enter("dispatch-redispatch");
     requireFact(ports.redispatchOrder, "r14-stage-b:redispatch-port-required");
