@@ -19,7 +19,6 @@ import type {
   PassengerPaymentStatus,
   ReconciliationIssueRecord,
   ReimbursementBatchRecord,
-  ResourceActionDescriptor,
   SandboxBillingTreatmentRecord,
   TenantBillingProfile,
   TenantInvoiceRecord,
@@ -104,7 +103,7 @@ type MultiTaxiPaymentExceptionRow = {
   amount_minor: string | number | null;
   currency: string;
   attempt_count: number;
-  available_actions: unknown;
+  pending_operation: "capture" | "readback" | null;
   recovery_state: PaymentRecoveryState | null;
   last_recovery_action: PaymentRecoveryAction | null;
   updated_at: Date | string;
@@ -140,7 +139,8 @@ export type MultiTaxiPaymentExceptionRecord = {
   amountMinor: number | null;
   currency: string;
   attemptCount: number;
-  availableActions: ResourceActionDescriptor[];
+  /** What the charge worker does next, if this deployment runs captures. */
+  pendingOperation: "capture" | "readback" | null;
   recoveryState: PaymentRecoveryState | null;
   lastRecoveryAction: PaymentRecoveryAction | null;
   updatedAt: string;
@@ -618,12 +618,12 @@ export class BillingSettlementRepository {
         issue ?? options?.fallbackIssue ?? null;
       const requiresSettlementDisputeDedup = Boolean(
         options?.enforceSingleActiveSettlementDispute &&
-          candidateIssue &&
-          isBankSettlementStatementDispute(candidateIssue) &&
-          candidateIssue.status === "resolved" &&
-          candidateIssue.channelKey === "partner_airport" &&
-          candidateIssue.tenantId &&
-          candidateIssue.orderId,
+        candidateIssue &&
+        isBankSettlementStatementDispute(candidateIssue) &&
+        candidateIssue.status === "resolved" &&
+        candidateIssue.channelKey === "partner_airport" &&
+        candidateIssue.tenantId &&
+        candidateIssue.orderId,
       );
 
       if (!requiresSettlementDisputeDedup) {
@@ -845,13 +845,18 @@ export class BillingSettlementRepository {
             payment.amount_minor,
             payment.currency,
             payment.attempt_count,
-            payment.available_actions,
+            charge.next_operation AS pending_operation,
             latest_recovery.state AS recovery_state,
             latest_recovery.action AS last_recovery_action,
             payment.updated_at
           FROM billing.multi_taxi_passenger_payments payment
           LEFT JOIN reporting.multi_taxi_trip_operational_records trip_record
             ON trip_record.order_id = payment.order_id
+          -- Same eligibility as PaymentChargeRepository.listDueOrders, without
+          -- its due time: a retry scheduled for later is still pending work.
+          LEFT JOIN passenger.payment_charge_records charge
+            ON charge.payment_id = payment.payment_id
+            AND charge.status IN ('not_selected', 'failed')
           LEFT JOIN LATERAL (
             SELECT recovery.state, recovery.action
             FROM billing.multi_taxi_payment_recovery_commands recovery
@@ -878,9 +883,7 @@ export class BillingSettlementRepository {
       amountMinor: row.amount_minor === null ? null : Number(row.amount_minor),
       currency: row.currency,
       attemptCount: Number(row.attempt_count),
-      availableActions: this.parsePaymentAvailableActions(
-        row.available_actions,
-      ),
+      pendingOperation: row.pending_operation ?? null,
       recoveryState: row.recovery_state ?? null,
       lastRecoveryAction: row.last_recovery_action ?? null,
       updatedAt: this.toIsoString(row.updated_at),
@@ -2267,56 +2270,6 @@ export class BillingSettlementRepository {
           currency,
           amountMinor: Number(amountMinor),
         };
-  }
-
-  private parsePaymentAvailableActions(
-    value: unknown,
-  ): ResourceActionDescriptor[] {
-    if (!Array.isArray(value)) {
-      return [];
-    }
-
-    return value.flatMap((candidate) => {
-      if (
-        !candidate ||
-        typeof candidate !== "object" ||
-        typeof (candidate as { action?: unknown }).action !== "string" ||
-        typeof (candidate as { enabled?: unknown }).enabled !== "boolean"
-      ) {
-        return [];
-      }
-      const descriptor = candidate as {
-        action: string;
-        enabled: boolean;
-        disabledReasonCode?: unknown;
-        requiresReason?: unknown;
-        riskLevel?: unknown;
-      };
-      const action = descriptor.action.trim();
-      const normalizedAction = action.toLowerCase().replace(/[-\s]+/g, "_");
-      const riskLevel = descriptor.riskLevel;
-      if (
-        !action ||
-        normalizedAction === "mark_paid" ||
-        !["low", "medium", "high"].includes(String(riskLevel))
-      ) {
-        return [];
-      }
-
-      return [
-        {
-          action,
-          enabled: descriptor.enabled,
-          riskLevel: riskLevel as ResourceActionDescriptor["riskLevel"],
-          ...(typeof descriptor.disabledReasonCode === "string"
-            ? { disabledReasonCode: descriptor.disabledReasonCode }
-            : {}),
-          ...(typeof descriptor.requiresReason === "boolean"
-            ? { requiresReason: descriptor.requiresReason }
-            : {}),
-        },
-      ];
-    });
   }
 
   private mapPaymentRecoveryCommand(

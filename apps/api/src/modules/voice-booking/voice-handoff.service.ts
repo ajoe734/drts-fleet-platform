@@ -405,8 +405,13 @@ function handoffSummaryFields(summary: unknown): Record<string, unknown> {
     : {};
 }
 
+/** A reserved attempt is `bridging` in the queue both while the phone rings
+ * and while a human takes over (contract §8.1). A takeover from the AI stores
+ * `connecting`. A caller who never waited with the AI has a coordinator from
+ * the start, which only the session shows. */
 export function resolvePublicHandoffStatus(
   item: Pick<HandoffQueueItem, "status" | "handoffStatus" | "mediaAckAt">,
+  session?: Pick<VoiceSessionRecord, "controlOwner"> | null,
 ): VoiceHandoffPublicStatus {
   const mediaAcked = Boolean(item.mediaAckAt);
   const effectiveRaw =
@@ -423,8 +428,12 @@ export function resolvePublicHandoffStatus(
       return "queued";
     case "assigned":
     case "ringing":
-      return "ringing";
     case "bridging":
+      return item.status === "bridging" &&
+        session &&
+        session.controlOwner !== "ai"
+        ? "connecting"
+        : "ringing";
     case "connecting":
       return "connecting";
     case "connected":
@@ -446,15 +455,23 @@ export function resolvePublicHandoffStatus(
 
 function isPublicHandoffCancellable(
   status: VoiceHandoffPublicStatus,
-  session: Pick<VoiceSessionRecord, "controlOwner"> | null | undefined,
+  session:
+    | Pick<VoiceSessionRecord, "controlOwner" | "dialogState">
+    | null
+    | undefined,
 ): boolean {
   if (
-    session?.controlOwner === "coordinator" ||
-    session?.controlOwner === "human"
-  ) {
+    session &&
+    (session.controlOwner !== "ai" || session.dialogState === "closed")
+  )
     return false;
-  }
-  return status === "requested" || status === "queued" || status === "ringing";
+  return (
+    status === "requested" ||
+    status === "queued" ||
+    status === "ringing" ||
+    // The AI has the caller again after a takeover that failed.
+    (status === "recovering" && session?.controlOwner === "ai")
+  );
 }
 
 type PbxCallbackBinding = VerifyPbxHandoffOwnerCommand & {
@@ -1188,7 +1205,7 @@ export class VoiceHandoffService {
         })
         .catch(() => undefined);
     }
-    const status = resolvePublicHandoffStatus(queueItem);
+    const status = resolvePublicHandoffStatus(queueItem, session);
     return {
       handoffRef: queueItem.handoffId,
       handoffVersion: Math.max(1, session.sessionVersion),
@@ -1202,9 +1219,10 @@ export class VoiceHandoffService {
 
   /**
    * Cancels a waiting/ringing handoff before takeover starts. Succeeds even if
-   * an operator claimed the queue item (`assigned`) as long as media takeover
-   * has not begun (`connecting`/`bridging`/`connected`). Returns
-   * `TOO_LATE_CONNECTING` once takeover started.
+   * an operator claimed the queue item (`assigned`) or the phone already rings
+   * (`bridging`). `beginTakeover` takes the session from the AI and stores
+   * `connecting` under the same row locks, so only one of the two succeeds:
+   * returns `TOO_LATE_CONNECTING` after a takeover (contract §8.3).
    */
   async cancelHandoff(command: {
     voiceSessionId: string;
@@ -1262,24 +1280,23 @@ export class VoiceHandoffService {
           executor,
           executor !== undefined,
         );
-        if (!session) {
+        // A late withdrawal must not open a call again that has ended.
+        if (!session || session.dialogState === "closed") {
           return {
             result: {
               ok: false as const,
               errorCode: "RESOURCE_NOT_ACCESSIBLE" as const,
-              message: "Session not found.",
+              message: "Session not found or already ended.",
             },
             next: null,
           };
         }
         if (
-          lockedItem.status === "bridging" ||
-          lockedItem.status === "connecting" ||
+          session.controlOwner !== "ai" ||
           lockedItem.status === "connected" ||
+          lockedItem.status === "completed" ||
           lockedItem.handoffStatus === "connecting" ||
-          lockedItem.handoffStatus === "connected" ||
-          session.controlOwner === "coordinator" ||
-          session.controlOwner === "human"
+          lockedItem.handoffStatus === "connected"
         ) {
           return {
             result: {
@@ -1399,7 +1416,11 @@ export class VoiceHandoffService {
           item.status === "cancelled" ||
           item.handoffStatus === "cancelled" ||
           item.status === "caller_dropped" ||
-          item.status === "failed"
+          item.status === "failed" ||
+          // This attempt is over. Only a new claim can start another one.
+          item.status === "unanswered" ||
+          (item.status === "bridging" &&
+            item.assignedAgentId !== command.agentId)
         ) {
           throw new ApiRequestError(
             409,
@@ -1566,7 +1587,7 @@ export class VoiceHandoffService {
     const session =
       await this.sessionRepository.findSessionById(voiceSessionId);
     const mediaAcked = Boolean(item.mediaAckAt);
-    const status = resolvePublicHandoffStatus(item);
+    const status = resolvePublicHandoffStatus(item, session);
     return {
       handoffRef: item.handoffId,
       status,
@@ -2400,8 +2421,48 @@ export class VoiceHandoffService {
             "Retirement does not match the prepared PBX bridge.",
           );
         }
+        // A repeated report finds this attempt retired and changes nothing.
+        if (
+          item.status === "bridging" &&
+          item.reboundLeaseEpoch === session.leaseEpoch
+        ) {
+          await this.returnToWaitingAi(session, executor);
+          return { handoffStatus: "recovering" as const };
+        }
       },
     );
+  }
+
+  /**
+   * The takeover of a caller who waited with the AI failed before its media
+   * was confirmed. Contract §8.3: clean up, then restore the AI under a new
+   * lease. The worker reports the failure only once the phone has gone.
+   * `reboundLeaseEpoch` marks such an attempt. A handoff that never waited
+   * with the AI (`initiateHandoff`) has none and stays with the coordinator.
+   */
+  private async returnToWaitingAi(
+    session: VoiceSessionRecord,
+    executor: VoiceQueryExecutor | undefined,
+  ): Promise<VoiceSessionRecord> {
+    const restored = await this.sessionRepository.casUpdateSessionControl(
+      session.voiceSessionId,
+      session.sessionVersion,
+      {
+        controlOwner: "ai",
+        leaseEpoch: session.leaseEpoch + 1,
+        dialogState: "handoff_wait",
+        conversationMode: "handoff_wait",
+      },
+      executor,
+    );
+    if (!restored) {
+      throw new ApiRequestError(
+        409,
+        "VOICE_SESSION_NOT_OWNER",
+        "Session changed concurrently while returning the caller to the AI.",
+      );
+    }
+    return restored;
   }
 
   private async currentPbxCallback(
@@ -2840,6 +2901,7 @@ export class VoiceHandoffService {
    * Post-bridge drop handling (接後掉線及重新分派).
    * If caller dropped: close session.
    * If agent dropped while caller connected: return control to coordinator, redispatch.
+   * If that agent was never heard, the caller goes back to the AI instead.
    */
   async handlePostBridgeDrop(
     command: PostBridgeDropCommand,
@@ -2966,16 +3028,22 @@ export class VoiceHandoffService {
             return { result: callerClosed };
           }
 
-          const updated = await this.sessionRepository.casUpdateSessionControl(
-            session.voiceSessionId,
-            session.sessionVersion,
-            {
-              controlOwner: "coordinator",
-              leaseEpoch: session.leaseEpoch + 1,
-              dialogState: "handoff_pending",
-            },
-            executor,
-          );
+          const neverHeard =
+            pbx !== undefined &&
+            !item.mediaAckAt &&
+            item.reboundLeaseEpoch === session.leaseEpoch - 1;
+          const updated = neverHeard
+            ? await this.returnToWaitingAi(session, executor)
+            : await this.sessionRepository.casUpdateSessionControl(
+                session.voiceSessionId,
+                session.sessionVersion,
+                {
+                  controlOwner: "coordinator",
+                  leaseEpoch: session.leaseEpoch + 1,
+                  dialogState: "handoff_pending",
+                },
+                executor,
+              );
           if (!updated) {
             throw new ApiRequestError(
               409,
@@ -2990,6 +3058,7 @@ export class VoiceHandoffService {
               sessionClosed: false,
               session: updated,
             },
+            ...(neverHeard ? { handoffStatus: "recovering" as const } : {}),
             ...(pbx
               ? {
                   summary: {
@@ -2998,6 +3067,16 @@ export class VoiceHandoffService {
                       agentId: command.agentId,
                       priorLeaseEpoch: session.leaseEpoch,
                     },
+                    ...(item.mediaAckAt
+                      ? {
+                          pbxEndedMediaAck: {
+                            bridgeAttempt: item.bridgeAttempts,
+                            leaseEpoch: session.leaseEpoch,
+                            mediaAckAt: item.mediaAckAt,
+                            mediaAckVersion: item.mediaAckVersion,
+                          },
+                        }
+                      : {}),
                   },
                 }
               : {}),
@@ -3025,9 +3104,7 @@ export class VoiceHandoffService {
         const summary = handoffSummaryFields(item.summary);
         if (
           !matchesActivePbxSession(session, item, command) ||
-          (session.controlOwner !== "coordinator" &&
-            session.controlOwner !== "handoff") ||
-          session.dialogState !== "handoff_pending" ||
+          !isWaitingOrPendingHandoffSession(session) ||
           session.leaseEpoch !== command.priorLeaseEpoch + 1 ||
           (item.status !== "queued" && item.status !== "assigned") ||
           item.bridgeAttempts !== command.expectedBridgeAttempt ||

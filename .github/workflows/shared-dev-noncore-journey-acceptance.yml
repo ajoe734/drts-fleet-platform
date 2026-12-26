@@ -5,6 +5,12 @@ name: Shared Dev Airport and Travel Journey
 # It creates SIM supply, revokes its credentials, disables its entries and
 # leaves one receipt bound to the deployed version.
 #
+# Bookings need two active service products, an airport area and a city area.
+# What shared dev lacks of these, the run adds for itself: products as saved
+# records, areas marked SIM that end within two hours. Cleanup retires the areas
+# and puts the products back. It never overwrites a setting that somebody else
+# has changed meanwhile, and a setting that is not restored fails the run.
+#
 # A pull request runs only the offline tests. The shared run is manual. Before
 # it, stop dispatching deploy-dev until it ends: the guard refuses an overlap it
 # can see, and a version change during the run fails the receipt.
@@ -212,9 +218,9 @@ jobs:
           pnpm exec playwright test -c playwright.shared-dev-noncore-journey.config.ts 2>&1 \
             | python3 -u tests/e2e/owned-referral-business-journey/register-masks.py
 
-      # The browser step only records what it created, so this also covers a
-      # failed, timed-out or killed journey.
-      - name: Revoke this run's credentials and disable its entries
+      # The browser step only records what it created or set, so this also covers
+      # a failed, timed-out or killed journey.
+      - name: Revoke this run's access and restore the shared settings
         id: cleanup
         if: always() && steps.journey.outcome != 'skipped'
         timeout-minutes: 10
