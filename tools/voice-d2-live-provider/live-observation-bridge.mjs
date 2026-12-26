@@ -3,22 +3,15 @@ import { hashOpaqueId } from "./budget-and-privacy.mjs";
 
 const AUDIBLE_RMS_THRESHOLD = 0.01;
 const HANDOFF_POLL_MIN_SPAN_MS = 2_000;
-// VA-R06 honesty boundary: a stale CONNECTION GENERATION rejection (the
-// runtime retried with a superseded providerConnectionGeneration) is a
-// distinct failure mode from a stale PROPOSAL (the underlying booking/
-// confirmation offer itself expired). Conflating them let an unrelated
-// expired-proposal rejection count as proof of generation-fencing. Only
-// these codes may ever satisfy `stale_generation_rejected`.
-const STALE_GENERATION_ERROR_CODES = new Set([
-  "STALE_GENERATION",
-  "VOICE_GENERATION_STALE",
-]);
-// Distinct failure mode from STALE_GENERATION_ERROR_CODES: the underlying
-// booking/confirmation PROPOSAL itself expired, independent of whether the
-// connection generation is stale. Conflating the two let an unrelated
-// expired-proposal rejection masquerade as proof of generation fencing, or
-// vice versa -- see the `proposal_revalidated` emission below.
+// Distinct failure mode: the underlying booking/confirmation PROPOSAL itself
+// expired, independent of connection generation.
+// Note: non-existent product error codes (STALE_GENERATION /
+// VOICE_GENERATION_STALE) were removed in VCS-INTEGRATION-001-DEV-6 because
+// apps/, packages/, and infra/ never emit them; stale_generation_rejected
+// stays unemitted/fail until the worker exposes a real observation point.
 const EXPIRED_PROPOSAL_ERROR_CODES = new Set(["PROPOSAL_EXPIRED"]);
+const NON_COMMIT_DECISIONS = new Set(["reject", "correct", "unclear"]);
+const NON_COMMIT_STATUSES = new Set(["rejected", "corrected", "unclear"]);
 // The two tools whose request names a proposal_ref, so their
 // proposal_ref_sha256 values can be compared with each other.
 const CONFIRMATION_TOOLS = new Set([
@@ -204,21 +197,43 @@ function createMediaAttachTracker() {
   };
 }
 
-// VOICE-W7-D2-PROVIDER-OBSERVATIONS-20261212 round 2, [R2-F4](a): a genuine
-// PROPOSAL_EXPIRED rejection's own response body carries NO receipt
-// (voice-confirmation.service.ts returns `data: {}`), and the retry that
-// follows it uses a brand-new providerCallId -- so receipt_sha256 and
-// call_id_sha256 can never correlate a rejection to its own later retry.
-// api-observer-proxy.mjs's projectToolExecutionRequest hashes the REQUEST's
-// own stable proposal_ref/task_ref/operation_ref into proposal_ref_sha256
-// -- preferred here whenever present, since it survives the retry; falls
-// back to receipt/call-id only for observations that never carried one
-// (e.g. a genuine stale-generation rejection on a mutating operation that
-// DOES report a receipt).
-function proposalCorrelationHash(obs) {
-  return (
-    obs.proposal_ref_sha256 ?? obs.receipt_sha256 ?? obs.call_id_sha256 ?? null
-  );
+function sameJobIdentity(a, b) {
+  if (!a || !b) return false;
+  const taskMatch =
+    isHexDigest(a.taskHash) && isHexDigest(b.taskHash)
+      ? a.taskHash === b.taskHash
+      : null;
+  const opMatch =
+    isHexDigest(a.operationHash) && isHexDigest(b.operationHash)
+      ? a.operationHash === b.operationHash
+      : null;
+  if (taskMatch === false || opMatch === false) return false;
+  return taskMatch === true || opMatch === true;
+}
+
+function getOperationHash(obs) {
+  if (isHexDigest(obs.operation_ref_sha256)) return obs.operation_ref_sha256;
+  if (isHexDigest(obs.receipt_sha256)) return obs.receipt_sha256;
+  return null;
+}
+
+function isConfirmedCommit(obs, preparedOperations) {
+  if (
+    obs.tool_name !== "respond_to_confirmation" ||
+    obs.outcome !== "ok" ||
+    obs.error_code ||
+    obs.has_receipt !== true
+  ) {
+    return false;
+  }
+  if (
+    NON_COMMIT_DECISIONS.has(obs.confirmation_decision) ||
+    NON_COMMIT_STATUSES.has(obs.decision_status)
+  ) {
+    return false;
+  }
+  const opHash = getOperationHash(obs);
+  return opHash !== null && preparedOperations.has(opHash);
 }
 
 /**
@@ -325,10 +340,12 @@ export function createLiveObservationBridge({
         terminalReceiptEmitted: false,
         snapshotLoadedEmitted: false,
         proposalRevalidatedEmitted: false,
-        staleGenRejectedEmitted: false,
-        staleRejectedProposalHash: null,
         expiredProposalRejectedEmitted: false,
-        expiredRejectedProposalHash: null,
+        expiredJob: null,
+        proposalToJob: new Map(),
+        repreparedProposals: new Map(),
+        committedTasks: new Set(),
+        committedOperations: new Set(),
         providerConnectCount: 0,
         providerDisconnectedOnce: false,
         reconnectEmitted: false,
@@ -497,62 +514,53 @@ export function createLiveObservationBridge({
             : {}),
         });
 
-        // VOICE-W7-D2-PROVIDER-OBSERVATIONS-20261212 round 2, [R2-F4](a):
-        // VoiceBookingController.executeToolCall (apps/api) returns
-        // toApiSuccessEnvelope -- NestJS's default POST status, HTTP 201 --
-        // for EVERY VoiceToolExecutionResult, including a genuinely
-        // rejected one (`{ outcome: "rejected", error_code:
-        // "PROPOSAL_EXPIRED", data: {} }`, see voice-confirmation.service.ts
-        // :1750-1757). A real STALE_GENERATION/PROPOSAL_EXPIRED rejection
-        // can therefore arrive at is2xx===true, so these two outcomes must
-        // be recognized from `error_code` ALONE, independent of
-        // status_code, and checked BEFORE (never inside the `else` of) the
-        // success branch below -- otherwise a 201 rejection is missed
-        // entirely, and a LATER 201 rejection of the SAME kind can be
-        // mistaken for the genuine success that proves revalidation.
-        const isStaleGenRejection =
-          targetCaseId === "VA-R06" &&
-          typeof taggedObs.error_code === "string" &&
-          STALE_GENERATION_ERROR_CODES.has(taggedObs.error_code);
+        // VoiceBookingController.executeToolCall returns HTTP 201 for every
+        // VoiceToolExecutionResult, including outcome:"rejected", so
+        // PROPOSAL_EXPIRED must be recognized from error_code alone before the
+        // 2xx success branch. Non-existent stale-generation codes
+        // (STALE_GENERATION / VOICE_GENERATION_STALE) are intentionally NOT
+        // recognized here.
         const isExpiredProposalRejection =
           targetCaseId === "VA-R06" &&
           typeof taggedObs.error_code === "string" &&
           EXPIRED_PROPOSAL_ERROR_CODES.has(taggedObs.error_code);
 
-        if (isStaleGenRejection) {
-          if (!state.staleGenRejectedEmitted) {
-            state.staleGenRejectedEmitted = true;
-            state.staleRejectedProposalHash =
-              proposalCorrelationHash(taggedObs);
-            recordEvent({
-              case_id: targetCaseId,
-              event_type: "stale_generation_rejected",
-              ...(corr ? { correlation_sha256: corr } : {}),
-              generation: taggedObs.generation ?? 1,
-            });
-          }
-          return;
-        }
         if (isExpiredProposalRejection) {
-          // Expired-proposal rejection is tracked purely as internal state
-          // (no public timeline event_type exists for it, and no VA-R06
-          // subcheck currently requires one): it exists only to gate a
-          // later genuine `proposal_revalidated`, exactly like
-          // `staleRejectedProposalHash` gates the stale-generation path.
-          if (!state.expiredProposalRejectedEmitted) {
-            state.expiredProposalRejectedEmitted = true;
-            state.expiredRejectedProposalHash =
-              proposalCorrelationHash(taggedObs);
-          }
+          const propHash = isHexDigest(taggedObs.proposal_ref_sha256)
+            ? taggedObs.proposal_ref_sha256
+            : null;
+          const knownJob = propHash ? state.proposalToJob.get(propHash) : null;
+          const taskHash =
+            knownJob?.taskHash ??
+            (isHexDigest(taggedObs.task_ref_sha256)
+              ? taggedObs.task_ref_sha256
+              : null);
+          const opHash =
+            knownJob?.operationHash ??
+            (isHexDigest(taggedObs.operation_ref_sha256)
+              ? taggedObs.operation_ref_sha256
+              : null);
           // The API gives a repeated answer to a committed proposal this same
-          // code, so the expired one must be another proposal.
+          // code, so the expired one must be a different, uncommitted job.
+          const notCommitted =
+            propHash !== null &&
+            !state.committedProposals.has(propHash) &&
+            (!taskHash || !state.committedTasks.has(taskHash)) &&
+            (!opHash || !state.committedOperations.has(opHash));
           if (
             CONFIRMATION_TOOLS.has(taggedObs.tool_name) &&
-            isHexDigest(taggedObs.proposal_ref_sha256) &&
             state.committedProposals.size > 0 &&
-            !state.committedProposals.has(taggedObs.proposal_ref_sha256)
+            notCommitted
           ) {
             state.disconnectPreconditionMet = true;
+            if (!state.expiredProposalRejectedEmitted && (taskHash || opHash)) {
+              state.expiredProposalRejectedEmitted = true;
+              state.expiredJob = {
+                expiredProposalHash: propHash,
+                taskHash,
+                operationHash: opHash,
+              };
+            }
           }
           return;
         }
@@ -562,25 +570,100 @@ export function createLiveObservationBridge({
           state.lastToolCallIdHash =
             taggedObs.call_id_sha256 ?? taggedObs.session_sha256 ?? null;
 
-          // An answer that commits a job returns the operation its prepare_*
-          // call returned. One that declines or is unclear returns only a
-          // confirmation, which is also hashed into receipt_sha256.
-          if (taggedObs.outcome === "ok" && taggedObs.has_receipt) {
-            if (taggedObs.tool_name?.startsWith("prepare_")) {
-              state.preparedOperations.add(taggedObs.receipt_sha256);
-            } else if (
-              taggedObs.tool_name === "respond_to_confirmation" &&
-              state.preparedOperations.has(taggedObs.receipt_sha256)
+          // Track prepared jobs and link proposal_ref -> (task_ref, operation_ref)
+          // separately so re-preparing an expired job with a brand-new
+          // proposal_ref can be correlated strictly by job identity.
+          if (
+            taggedObs.outcome === "ok" &&
+            !taggedObs.error_code &&
+            taggedObs.tool_name?.startsWith("prepare_")
+          ) {
+            const opHash = getOperationHash(taggedObs);
+            const taskHash = isHexDigest(taggedObs.task_ref_sha256)
+              ? taggedObs.task_ref_sha256
+              : null;
+            const propHash = isHexDigest(taggedObs.proposal_ref_sha256)
+              ? taggedObs.proposal_ref_sha256
+              : null;
+            if (opHash) {
+              state.preparedOperations.add(opHash);
+            }
+            if (propHash) {
+              state.proposalToJob.set(propHash, {
+                taskHash,
+                operationHash: opHash,
+                generation: taggedObs.generation ?? 1,
+              });
+            }
+            if (
+              targetCaseId === "VA-R06" &&
+              state.reconnectEmitted &&
+              typeof taggedObs.generation === "number" &&
+              taggedObs.generation >= 2 &&
+              state.expiredJob &&
+              propHash &&
+              propHash !== state.expiredJob.expiredProposalHash &&
+              sameJobIdentity({ taskHash, operationHash: opHash }, state.expiredJob)
             ) {
-              state.committedProposals.add(taggedObs.proposal_ref_sha256);
+              state.repreparedProposals.set(propHash, {
+                taskHash,
+                operationHash: opHash,
+              });
             }
           }
 
-          if (
-            targetCaseId === "VA-R05" &&
-            (taggedObs.outcome === "accepted" ||
-              taggedObs.outcome === "pending")
-          ) {
+          if (isConfirmedCommit(taggedObs, state.preparedOperations)) {
+            const opHash = getOperationHash(taggedObs);
+            const propHash = isHexDigest(taggedObs.proposal_ref_sha256)
+              ? taggedObs.proposal_ref_sha256
+              : null;
+            const knownJob = propHash ? state.proposalToJob.get(propHash) : null;
+            const taskHash =
+              knownJob?.taskHash ??
+              (isHexDigest(taggedObs.task_ref_sha256)
+                ? taggedObs.task_ref_sha256
+                : null);
+            if (propHash) state.committedProposals.add(propHash);
+            if (opHash) state.committedOperations.add(opHash);
+            if (taskHash) state.committedTasks.add(taskHash);
+
+            // Revalidation requires a post-reconnect prepare_* for the SAME job
+            // yielding a NEW proposal_ref, followed by an explicit confirmed
+            // commit of that new proposal_ref on generation >= 2.
+            if (
+              targetCaseId === "VA-R06" &&
+              state.reconnectEmitted &&
+              !state.proposalRevalidatedEmitted &&
+              typeof taggedObs.generation === "number" &&
+              taggedObs.generation >= 2 &&
+              state.expiredJob &&
+              propHash &&
+              propHash !== state.expiredJob.expiredProposalHash
+            ) {
+              const reprepared = state.repreparedProposals.get(propHash);
+              if (
+                reprepared &&
+                (!reprepared.operationHash ||
+                  opHash === reprepared.operationHash) &&
+                sameJobIdentity(
+                  { taskHash, operationHash: opHash },
+                  state.expiredJob,
+                )
+              ) {
+                state.proposalRevalidatedEmitted = true;
+                recordEvent({
+                  case_id: targetCaseId,
+                  event_type: "proposal_revalidated",
+                  ...(corr ? { correlation_sha256: corr } : {}),
+                  generation: taggedObs.generation,
+                });
+              }
+            }
+          }
+
+          // packages/contracts/src/voice-agent-tools.ts voiceToolOutcomeSchema
+          // allows "pending", never "accepted".
+          if (targetCaseId === "VA-R05" && taggedObs.outcome === "pending") {
             if (!state.operationAcceptedObserved) {
               state.operationAcceptedObserved = true;
               const opCorr =
@@ -610,39 +693,6 @@ export function createLiveObservationBridge({
               case_id: targetCaseId,
               event_type: "terminal_receipt_observed",
               ...(rcptCorr ? { correlation_sha256: rcptCorr } : {}),
-            });
-          }
-
-          if (
-            targetCaseId === "VA-R06" &&
-            taggedObs.outcome !== "rejected" &&
-            !taggedObs.error_code &&
-            typeof taggedObs.generation === "number" &&
-            taggedObs.generation >= 2 &&
-            !state.proposalRevalidatedEmitted &&
-            // A later genuine (non-rejected, error-code-free) 2xx success
-            // only proves a PROPOSAL was revalidated when it names the same
-            // proposal/operation that was actually rejected earlier --
-            // independently, by EITHER a genuine stale-generation rejection
-            // OR a genuine expired-proposal rejection (two distinct
-            // failure modes; see EXPIRED_PROPOSAL_ERROR_CODES above). An
-            // unrelated generation>=2 success (different operation, or no
-            // prior rejection of either kind) must stay unverified.
-            ((state.staleGenRejectedEmitted &&
-              state.staleRejectedProposalHash !== null &&
-              proposalCorrelationHash(taggedObs) ===
-                state.staleRejectedProposalHash) ||
-              (state.expiredProposalRejectedEmitted &&
-                state.expiredRejectedProposalHash !== null &&
-                proposalCorrelationHash(taggedObs) ===
-                  state.expiredRejectedProposalHash))
-          ) {
-            state.proposalRevalidatedEmitted = true;
-            recordEvent({
-              case_id: targetCaseId,
-              event_type: "proposal_revalidated",
-              ...(corr ? { correlation_sha256: corr } : {}),
-              generation: taggedObs.generation,
             });
           }
         }
@@ -1004,6 +1054,22 @@ export function createLiveObservationBridge({
 
     hasSessionOpened(caseId) {
       return caseState.get(caseId)?.sessionOpened === true;
+    },
+
+    hasProviderDisconnected(caseId) {
+      return caseState.get(caseId)?.providerDisconnectedOnce === true;
+    },
+
+    hasSessionReconnected(caseId) {
+      return caseState.get(caseId)?.reconnectEmitted === true;
+    },
+
+    hasSnapshotLoaded(caseId) {
+      return caseState.get(caseId)?.snapshotLoadedEmitted === true;
+    },
+
+    hasProposalRevalidated(caseId) {
+      return caseState.get(caseId)?.proposalRevalidatedEmitted === true;
     },
 
     finalizeVaA01SharedBoot({ selectedCases = [] } = {}) {

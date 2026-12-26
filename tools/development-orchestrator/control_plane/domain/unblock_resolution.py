@@ -6,7 +6,7 @@ import subprocess
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from .dispatch_policy import acceptance_review_snapshot
 
@@ -14,13 +14,32 @@ from .dispatch_policy import acceptance_review_snapshot
 HELD_RECHECK = "held_recheck"
 
 
-def _archived_task_ids(board: dict[str, Any]) -> set[str]:
+def _archived_task_ids(board: Mapping[str, Any]) -> set[str]:
     raw = board.get("archived_task_ids") or []
     if isinstance(raw, dict):
         return {str(task_id) for task_id, archived in raw.items() if task_id and archived}
     if isinstance(raw, (list, tuple, set)):
         return {str(task_id) for task_id in raw if task_id}
     return set()
+
+
+def dependencies_recorded_done(board: Mapping[str, Any], task: Mapping[str, Any]) -> bool:
+    """Every dependency is done on the board, or left it as a recorded archive.
+
+    Pruning moves old done cards out of ``tasks`` and keeps only their IDs in
+    ``archived_task_ids``. A missing card proves nothing by itself: an ID in
+    neither place is unknown and stays unfinished. A card that is on the board
+    decides alone, even when an older copy of it was archived.
+    """
+    statuses = {
+        row["id"]: str(row.get("status") or "").lower()
+        for row in board.get("tasks") or [] if isinstance(row, dict) and row.get("id")
+    }
+    archived = _archived_task_ids(board)
+    return all(
+        statuses[dep] == "done" if dep in statuses else dep in archived
+        for dep in task.get("depends_on") or ()
+    )
 
 
 def held_recheck_clock(board: dict[str, Any], task: dict[str, Any]) -> datetime | None:
@@ -58,14 +77,8 @@ def held_recheck_due(
             or task.get("acceptance_review_request") is not None or not task.get("owner")
             or has_unfinished_unblock_helper(board.get("tasks"), task["id"])):
         return False
-    by_id = {row["id"]: row for row in board.get("tasks", []) if isinstance(row, dict) and row.get("id")}
-    archived_ids = _archived_task_ids(board)
-    for dep in task.get("depends_on") or []:
-        if dep in by_id:
-            if str(by_id[dep].get("status") or "").lower() != "done":
-                return False
-        elif dep not in archived_ids:
-            return False
+    if not dependencies_recorded_done(board, task):
+        return False
     rows = open_task_blockers(board.get("blockers"), task["id"])
     if any(row.get("kind") == "scope" for row in rows):
         return False
@@ -109,10 +122,9 @@ def approved_scope_path(board: dict[str, Any], task: dict[str, Any], root: Path)
             or any(part.startswith(".") or not part for part in path.split("/"))
             or any(char in path for char in "*?[]{}\\:\x00\r\n")):
         return None
-    by_id = {t["id"]: t for t in board.get("tasks", [])}
-    if any(by_id.get(dep, {}).get("status") != "done" for dep in task.get("depends_on", [])):
+    if not dependencies_recorded_done(board, task):
         return None
-    for other in by_id.values():
+    for other in {t["id"]: t for t in board.get("tasks", [])}.values():
         if other.get("status") in ("done", "superseded", "cancelled"):
             continue
         patterns = other.get("write_scopes", [])

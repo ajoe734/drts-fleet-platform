@@ -3,6 +3,76 @@ import { createHash } from "node:crypto";
 
 export const MAX_DISPATCH_BUDGET_USD = 5.0;
 
+// Gemini Live opens a short child WebSocket connection to judge each spoken
+// confirmation answer (gemini-live-duplex-session.ts requestConfirmationDecision).
+// With the unchanged 8-session cap per dispatch, all 8 cases cannot run in a
+// single Gemini dispatch (12 planned sessions) and must be split into 2 batches.
+export const GEMINI_LIVE_BATCH_PLAN = Object.freeze([
+  Object.freeze([
+    "VA-R01",
+    "VA-R03",
+    "VA-R05",
+    "VA-A01",
+    "VA-A02",
+    "VA-A04",
+    "VA-A05",
+  ]),
+  Object.freeze(["VA-R06"]),
+]);
+
+const LIVE_SESSION_CASE_IDS = new Set([
+  ...PREPARED_CASE_IDS,
+  "VA-R01",
+  "VA-R03",
+  "VA-R05",
+  "VA-R06",
+  "VA-A02",
+  "VA-A04",
+  "VA-A05",
+]);
+
+/**
+ * Planned per-connection duration limits (seconds) for a single case under the
+ * selected provider. Standard connections (including Gemini confirmation-
+ * judgment side connections) stay capped at 60s. VA-R06's two conversation
+ * connections (initial + post-disconnect reconnect) run 60s+ of real measured
+ * dialogue/readback turns and therefore reserve 120s each.
+ */
+export function plannedProviderSessionDurationsForCase(
+  caseId,
+  provider = "gemini_live",
+) {
+  if (!LIVE_SESSION_CASE_IDS.has(caseId)) return [];
+  const standard = EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds;
+  const vaR06Conv = EXECUTION_ENVELOPE.vaR06ConversationSessionMaxSeconds;
+  if (caseId === "VA-R06") {
+    return provider === "gemini_live"
+      ? [vaR06Conv, vaR06Conv, standard, standard, standard]
+      : [vaR06Conv, vaR06Conv];
+  }
+  if (caseId === "VA-R05") {
+    return provider === "gemini_live" ? [standard, standard] : [standard];
+  }
+  return [standard];
+}
+
+/**
+ * Planned provider connections for a single case under the selected provider.
+ * - VA-R06: 2 conversation sessions (initial + reconnect, 120s each) + 3 Gemini
+ *   confirmation-judgment connections (60s each: job 1 confirm, expired job 2
+ *   confirm, revalidated job 2 confirm) = 5 on gemini_live; 2 on openai_realtime.
+ * - VA-R05: 1 conversation session + 1 Gemini confirmation-judgment connection
+ *   = 2 on gemini_live; 1 on openai_realtime.
+ * - VA-A01: 0 when bundled with other live-session cases (shares boot trace);
+ *   standalone VA-A01 is bumped to 1 by reserveRunBudget.
+ */
+export function plannedProviderSessionsForCase(
+  caseId,
+  provider = "gemini_live",
+) {
+  return plannedProviderSessionDurationsForCase(caseId, provider).length;
+}
+
 // Execution envelope limits matching docs/04-uat/voice-d2-live-provider-harness.md §4.
 export const EXECUTION_ENVELOPE = Object.freeze({
   concurrency: 1,
@@ -11,6 +81,7 @@ export const EXECUTION_ENVELOPE = Object.freeze({
   taskTimeoutSeconds: 900,
   workflowTimeoutMinutes: 30,
   perCaseProviderSessionMaxSeconds: 60,
+  vaR06ConversationSessionMaxSeconds: 120,
   maxTotalProviderSessions: 8,
   perCaseSyntheticCallerAudioMaxSeconds: 20,
   perCaseProviderOutputAudioMaxSeconds: 30,
@@ -154,27 +225,28 @@ export function reserveRunBudget({
   }
   const geoUsd = geo ? prepared_budget.geo_quota_usd : 0;
 
-  // Live provider session count: VA-R06 counts as 2 sessions (initial + reconnect).
+  // Live provider session count includes reconnects AND Gemini's separate
+  // confirmation-judgment connections (see plannedProviderSessionsForCase).
   // VA-A01 shares the formal main() boot/session trace when combined with other
   // live-session cases, or consumes 1 session when dispatched standalone.
-  const liveSessionCaseIds = new Set([
-    ...PREPARED_CASE_IDS,
-    "VA-R01",
-    "VA-R03",
-    "VA-R05",
-    "VA-R06",
-    "VA-A02",
-    "VA-A04",
-    "VA-A05",
-  ]);
-  let plannedSessions = 0;
+  // Cost units scale linearly by each connection's max duration vs the 60s
+  // baseline so VA-R06's two 120s conversation connections reserve 2x each.
+  const plannedSessionDurations = [];
   for (const caseId of cases) {
-    if (!liveSessionCaseIds.has(caseId)) continue;
-    plannedSessions += caseId === "VA-R06" ? 2 : 1;
+    plannedSessionDurations.push(
+      ...plannedProviderSessionDurationsForCase(caseId, provider),
+    );
   }
-  if (plannedSessions === 0 && cases.includes("VA-A01")) {
-    plannedSessions = 1;
+  if (plannedSessionDurations.length === 0 && cases.includes("VA-A01")) {
+    plannedSessionDurations.push(
+      EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
+    );
   }
+  const plannedSessions = plannedSessionDurations.length;
+  const plannedSessionCostUnits = plannedSessionDurations.reduce(
+    (sum, sec) => sum + sec / EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
+    0,
+  );
 
   if (plannedSessions > EXECUTION_ENVELOPE.maxTotalProviderSessions) {
     return {
@@ -276,13 +348,13 @@ export function reserveRunBudget({
         max_budget_usd,
       };
     }
-    const ttsCases = cases.filter((id) => liveSessionCaseIds.has(id)).length;
+    const ttsCases = cases.filter((id) => LIVE_SESSION_CASE_IDS.has(id)).length;
     ttsUsd =
       ((ttsCases * pricing.cloud_tts_max_chars_per_case) / 1_000_000) *
       pricing.cloud_tts_usd_per_million_chars;
   }
 
-  const providerSessionsUsd = plannedSessions * perSessionUsd;
+  const providerSessionsUsd = plannedSessionCostUnits * perSessionUsd;
   const reservedUsd = roundUsd(
     jobComputeUsd + providerSessionsUsd + ttsUsd + geoUsd,
   );
