@@ -305,6 +305,37 @@ export function bookingReadback(run, fixture, store, tools) {
       }
       const s = await reread();
       const { answer, order, job } = accepted;
+      if (!job) {
+        const { rows } = await run.database.query(
+          `SELECT w.status FROM voice.command_receipt r
+            JOIN voice.work_item w ON w.command_id=r.command_id
+              AND w.voice_session_id=$1 AND w.work_type='request_dispatch'
+            WHERE r.command_id=$2 AND r.call_id=$3 AND r.intent_id=$4
+              AND r.action='create_owned_order' AND r.status='succeeded'
+              AND r.order_id=$5 AND w.work_id=$6`,
+          [
+            s.voice_session_id,
+            accepted.receipt,
+            s.call_id,
+            s.intent_id,
+            order,
+            accepted.work,
+          ],
+        );
+        const counts = await store.effects(run);
+        requireCheck(
+          rows.length === 1 &&
+            rows[0].status === "pending" &&
+            s.order_id === order &&
+            !s.job_id &&
+            ["orders", "receipts", "consumed", "dispatch"].every(
+              (k) => counts[k] === 1,
+            ) &&
+            ["jobs", "tasks", "assignments"].every((k) => counts[k] === 0),
+          "dispatch_mismatch",
+        );
+        return { status: "blocked", reason: "missing_recording_proof" };
+      }
       const { legId, report } = await store.readSettlement(
         run,
         s.voice_session_id,
@@ -526,7 +557,7 @@ export async function openCall({
           baseline: { content: state.content, audioProfile: negotiated },
           signal,
         });
-        return { status: "blocked", reason: "missing_recording_proof" };
+        return booking.booked;
       },
       async dispatch() {
         requireCheck(booking, "missing_booking");
@@ -928,6 +959,17 @@ async function runBooking({
       "booking_count",
     );
     await wait(() => heard().length >= 2, "booking_response_timeout", 7000);
+    const answer = {
+      session: armed.session,
+      confirmation: armed.confirmation,
+      decision: decision.decision,
+      receivedFrames,
+      firstInputEpoch: result.input_epoch,
+      principalId: "isolated-voice-media-worker",
+      sourceUtteranceRefs: context.sourceUtteranceRefs,
+    };
+    const booked = await readback.booking(answer);
+    trace.booking = booked.status;
     ua.hangup();
     hangup = true;
     await wait(() => frames.some((f) => f.type === "closed"), "ua_not_closed");
@@ -963,43 +1005,9 @@ async function runBooking({
       "booking_not_closed",
     );
     const settled = await modules.readSettlement(run, armed.session);
-    const answer = {
-      session: armed.session,
-      confirmation: armed.confirmation,
-      decision: decision.decision,
-      receivedFrames,
-      firstInputEpoch: result.input_epoch,
-      principalId: "isolated-voice-media-worker",
-      sourceUtteranceRefs: context.sourceUtteranceRefs,
-    };
-    const booked = await readback.booking(answer);
-    trace.booking = booked.status;
     trace.settlement = settled.report;
     trace.effects = await modules.effects(run);
-    return {
-      async verifyDispatch() {
-        const slot = await read(armed.confirmation);
-        const counts = await modules.effects(run);
-        requireCheck(
-          slot.voice_session_id === armed.session &&
-            slot.order_id === result.order_id &&
-            slot.receipt_status === "succeeded" &&
-            counts.orders === 1 &&
-            counts.receipts === 1 &&
-            counts.dispatch === 1 &&
-            counts.consumed === 1,
-          "dispatch_mismatch",
-        );
-        requireCheck(
-          counts.jobs === 0 &&
-            counts.tasks === 0 &&
-            counts.assignments === 0 &&
-            !slot.job_id,
-          "unverified_dispatch",
-        );
-        return { status: "blocked", reason: "missing_recording_proof" };
-      },
-    };
+    return { booked, verifyDispatch: readback.dispatch };
   } finally {
     if (peer) {
       trace.events = peer.state.tools.events;
