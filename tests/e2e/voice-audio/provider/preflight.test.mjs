@@ -3,6 +3,12 @@ import { Socket } from "node:net";
 import { after, mock, test } from "node:test";
 import { D2_CASE_IDS } from "../../../../tools/voice-d2-live-provider/offline-contract.mjs";
 import {
+  CONSERVATIVE_PRICING_SCHEDULE,
+  EXECUTION_ENVELOPE,
+  plannedProviderSessionsForCase,
+  reserveRunBudget,
+} from "../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
+import {
   LIVE,
   artifactRef,
   digestBytes,
@@ -390,4 +396,185 @@ test("unpriced Cloud Run Job regions fail closed even when request and receipt m
 
   const { PRICED_JOB_REGION } = await import("./preflight.mjs");
   assert.equal(PRICED_JOB_REGION, "us-central1");
+});
+
+test("standalone and combined VA-R05/VA-R06 price every planned session without masking caps", () => {
+  const withProvider = (cases, provider, cap = 1_000_000) => {
+    const run = proposedRun(cases);
+    if (provider === "openai_realtime") {
+      Object.assign(run.scope, {
+        provider: "openai_realtime",
+        model: "gpt-realtime",
+        protocol: "ga",
+      });
+    }
+    run.scope.costCeilingUsdMicros = cap;
+    return run;
+  };
+
+  assert.deepEqual(evaluate(withProvider(["VA-R05"], "gemini_live", 117_130)), {
+    ok: true,
+    liveAuthorized: false,
+    reason: null,
+    sessions: 2,
+    reservedUsdMicros: 117_130,
+  });
+  rejected(
+    evaluate(withProvider(["VA-R05"], "gemini_live", 117_129)),
+    "budget_exhausted",
+  );
+
+  assert.deepEqual(evaluate(withProvider(["VA-R06"], "gemini_live", 334_330)), {
+    ok: true,
+    liveAuthorized: false,
+    reason: null,
+    sessions: 5,
+    reservedUsdMicros: 334_330,
+  });
+  rejected(
+    evaluate(withProvider(["VA-R06"], "gemini_live", 334_329)),
+    "budget_exhausted",
+  );
+
+  assert.deepEqual(
+    evaluate(withProvider(["VA-R05", "VA-R06"], "gemini_live", 5_000_000)),
+    {
+      ok: true,
+      liveAuthorized: false,
+      reason: null,
+      sessions: 7,
+      reservedUsdMicros: 427_610,
+    },
+  );
+  // 5 + 2 + 1 + 1 = 9 planned Gemini sessions exceeds the 8-session cap.
+  rejected(
+    evaluate(
+      withProvider(
+        ["VA-R06", "VA-R05", "VA-R03", "VA-R01"],
+        "gemini_live",
+        5_000_000,
+      ),
+    ),
+    "budget_exhausted",
+  );
+
+  assert.deepEqual(
+    evaluate(withProvider(["VA-R05"], "openai_realtime", 220_250)),
+    {
+      ok: true,
+      liveAuthorized: false,
+      reason: null,
+      sessions: 1,
+      reservedUsdMicros: 220_250,
+    },
+  );
+  assert.deepEqual(
+    evaluate(withProvider(["VA-R06"], "openai_realtime", 790_250)),
+    {
+      ok: true,
+      liveAuthorized: false,
+      reason: null,
+      sessions: 2,
+      reservedUsdMicros: 790_250,
+    },
+  );
+});
+
+test("extra judgment or reconnect sessions can never mask unpriced or shared-boot cases", () => {
+  const providers = [
+    ["gemini_live", "gemini-live-2.5-flash-native-audio", "v1beta1"],
+    ["openai_realtime", "gpt-realtime", "ga"],
+  ];
+  const makeRun = (cases, [provider, model, protocol]) => {
+    const run = proposedRun(cases);
+    Object.assign(run.scope, {
+      provider,
+      model,
+      protocol,
+      costCeilingUsdMicros: 5_000_000,
+    });
+    return run;
+  };
+
+  for (const cases of [
+    ["VA-R05", "VA-B06"],
+    ["VA-R05", "VA-A01"],
+    ["VA-R06", "VA-B06", "VA-A01", "VA-B01"],
+    ["VA-R01", "VA-R03", "VA-R05", "VA-A01", "VA-A02", "VA-A04", "VA-A05"],
+  ]) {
+    rejected(evaluate(makeRun(cases, providers[0])), "budget_unverified");
+  }
+  for (const cases of [
+    ["VA-R05", "VA-B06"],
+    ["VA-R05", "VA-A01"],
+    [...D2_CASE_IDS],
+  ]) {
+    rejected(evaluate(makeRun(cases, providers[1])), "budget_unverified");
+  }
+
+  const universe = [
+    "VA-R01",
+    "VA-R03",
+    "VA-R05",
+    "VA-R06",
+    "VA-A01",
+    "VA-A02",
+    "VA-A04",
+    "VA-A05",
+    "VA-B06",
+  ];
+  const expectedAccepted = { gemini_live: 95, openai_realtime: 127 };
+
+  for (const entry of providers) {
+    const provider = entry[0];
+    let accepted = 0;
+    for (let mask = 1; mask < 1 << universe.length; mask++) {
+      const cases = universe.filter((_, idx) => (mask >> idx) & 1);
+      if (cases.length > EXECUTION_ENVELOPE.maxTotalProviderSessions) continue;
+
+      const result = evaluate(makeRun(cases, entry));
+      assert.equal(result.liveAuthorized, false);
+
+      const hasUnpricedOrShared =
+        cases.includes("VA-A01") || cases.includes("VA-B06");
+      if (hasUnpricedOrShared) {
+        assert.equal(
+          result.ok,
+          false,
+          `${provider} must reject ${cases.join("+")}`,
+        );
+        continue;
+      }
+
+      const expectedSessions = cases.reduce(
+        (sum, caseId) => sum + plannedProviderSessionsForCase(caseId, provider),
+        0,
+      );
+      const officialBudget = reserveRunBudget({
+        cases,
+        provider,
+        pricing: CONSERVATIVE_PRICING_SCHEDULE,
+        max_budget_usd: 5,
+        dry_run: false,
+        includes_tts: true,
+      });
+
+      if (expectedSessions > EXECUTION_ENVELOPE.maxTotalProviderSessions) {
+        rejected(result, "budget_exhausted");
+      } else {
+        assert.equal(officialBudget.ok, true);
+        assert.deepEqual(result, {
+          ok: true,
+          liveAuthorized: false,
+          reason: null,
+          sessions: expectedSessions,
+          reservedUsdMicros: Math.round(
+            officialBudget.reserved_usd * 1_000_000,
+          ),
+        });
+        accepted++;
+      }
+    }
+    assert.equal(accepted, expectedAccepted[provider]);
+  }
 });

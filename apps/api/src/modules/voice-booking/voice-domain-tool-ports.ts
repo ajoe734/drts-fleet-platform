@@ -1134,6 +1134,37 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     };
   }
 
+  /**
+   * Refuses an unusable pickup time before a summary is read out, so the
+   * caller is asked again instead of agreeing to a trip the commit rejects.
+   * The commit repeats the check: time passes while the caller decides.
+   */
+  private rejectUnusablePickupTime(
+    tool: "prepare_booking" | "prepare_booking_change",
+    timing:
+      | Extract<
+          VoiceAgentToolCall,
+          { name: "prepare_booking" }
+        >["args"]["timing"]
+      | undefined,
+    corr: string,
+  ): VoiceToolExecutionResult | null {
+    if (timing?.mode !== "scheduled") return null;
+    const nowMs = Date.now();
+    const checked = assertValidScheduledWindowIso(timing.pickup_at, nowMs);
+    if (checked.ok) return null;
+    const now = new Date(nowMs + 8 * 60 * 60_000)
+      .toISOString()
+      .replace(/\.\d+Z$/, "+08:00");
+    return this.rejected(
+      tool,
+      "PICKUP_NOT_SERVICEABLE",
+      `上車時間 ${timing.pickup_at} 無法預約，須在 5 分鐘後到 30 天內。現在是台北時間 ${now}。請重新詢問乘客上車的日期與時間，再用新的 pickup_at 呼叫 ${tool}。這不是地點或服務範圍的問題。`,
+      corr,
+      { reason: "pickup_time_out_of_range", current_time: now },
+    );
+  }
+
   private unavailable(
     tool: VoiceAgentToolCall["name"],
     message: string,
@@ -4106,6 +4137,13 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         );
     }
 
+    const badTime = this.rejectUnusablePickupTime(
+      "prepare_booking",
+      requested.timing,
+      corr,
+    );
+    if (badTime) return badTime;
+
     // Replacing an existing order is bound to a request recorded above. Its
     // stops still have to be selected explicitly.
     const stops = await this.usableBookingStops(requested, context, !request);
@@ -4811,6 +4849,12 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         unchangeable.suggestedNextActions,
       );
     }
+    const badTime = this.rejectUnusablePickupTime(
+      "prepare_booking_change",
+      args.changes.timing,
+      corr,
+    );
+    if (badTime) return badTime;
 
     const scope = await repo.findResourceScopeById(
       context.claims.resourceScopeId,
@@ -7070,6 +7114,15 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         } else {
           updated = result;
         }
+        // The driver works from the assignment and task. Both rows are still
+        // locked from the checks above, and a failure here rolls the order
+        // back with them.
+        if (assigned && tx)
+          await this.domain.ownedMobilityRepository!.updateActiveDispatchBooking(
+            tx,
+            assigned.locked.assignment!,
+            updated,
+          );
       } catch (err) {
         if (err instanceof ApiRequestError) {
           if (locked.rejection) return locked.rejection;
