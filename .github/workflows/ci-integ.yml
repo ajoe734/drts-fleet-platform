@@ -109,7 +109,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-integ-${{ github.ref }}
+  group: ci-integ-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -1152,11 +1152,12 @@ jobs:
       - id: gate
         env:
           EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
           PR_DRAFT: ${{ github.event.pull_request.draft }}
         run: |
-          if [ "$EVENT_NAME" = "pull_request" ] && [ "$PR_DRAFT" = "true" ]; then
+          if [ "$EVENT_NAME" = "pull_request" ] && { [ "$PR_DRAFT" = "true" ] || [ "$EVENT_ACTION" = "synchronize" ]; }; then
             echo "run_full_ci=false" >> "$GITHUB_OUTPUT"
-            echo "Draft PR: running fast checkpoint only; full CI starts after same-SHA review approval."
+            echo "Unapproved PR head (draft or synchronize): running fast checkpoint only; full CI starts after same-SHA review approval."
           else
             echo "run_full_ci=true" >> "$GITHUB_OUTPUT"
           fi
@@ -2996,7 +2997,7 @@ jobs:
     # A draft run passes without running the suite, so it must not report under
     # the required name. When the PR is marked ready on the same commit, that
     # old pass would satisfy branch protection until the real run's job exists.
-    name: ${{ github.event.pull_request.draft && 'ci-integ (draft checkpoint)' || 'ci-integ' }}
+    name: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.draft || github.event.action == 'synchronize')) && 'ci-integ (draft checkpoint)' || 'ci-integ' }}
     needs:
       [
         candidate,
@@ -3028,11 +3029,11 @@ jobs:
           # silently disable the suite.
           [ '${{ needs.candidate.result }}' = 'success' ] || { echo "Candidate gate failed"; exit 1; }
           if [ '${{ needs.candidate.outputs.run_full_ci }}' != 'true' ]; then
-            if [ '${{ github.event_name }}' = 'pull_request' ] && [ '${{ github.event.pull_request.draft }}' = 'true' ]; then
-              echo "Draft PR checkpoint accepted; full CI starts only after same-SHA review approval."
+            if [ '${{ github.event_name }}' = 'pull_request' ] && { [ '${{ github.event.pull_request.draft }}' = 'true' ] || [ '${{ github.event.action }}' = 'synchronize' ]; }; then
+              echo "Pre-approval PR checkpoint accepted; full CI starts only after same-SHA review approval."
               exit 0
             fi
-            echo "::error::Full CI was skipped or did not complete on a non-draft event."
+            echo "::error::Full CI was skipped or did not complete on a full-CI event."
             exit 1
           fi
           [ '${{ needs.changes.result }}' = 'success' ] || { echo "Change scope gate failed"; exit 1; }

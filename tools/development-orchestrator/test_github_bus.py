@@ -116,7 +116,7 @@ class BoundCandidatePRReadinessTests(unittest.TestCase):
     def view_argv(self):
         return [
             "pr", "view", str(self.number), "--repo", self.REPO, "--json",
-            "url,state,isDraft,headRefName,headRefOid,mergeStateStatus,mergeCommit,autoMergeRequest,statusCheckRollup",
+            "url,state,isDraft,baseRefName,headRefName,headRefOid,mergeStateStatus,mergeCommit,autoMergeRequest,statusCheckRollup",
         ]
 
     def ready_argv(self):
@@ -4187,6 +4187,8 @@ def pr4447_reads(
         raise ValueError(sibling)
     stuck = row(target, "Spec source archive", PR4447_STUCK_JOB, "01:32:51Z", "01:32:57Z", status="IN_PROGRESS")
     skipped = row(target, "Dependency security", 159101059085, "01:32:45Z", "01:32:44Z", "SKIPPED")
+    commit_trailers = row(target, "Commit trailers", 159101059001, "01:32:45Z", "01:32:50Z")
+    runtime_mirror = row(target, "Runtime mirror guard", 159101059002, "01:32:45Z", "01:32:50Z")
     smoke = row(target, "Smoke acceptance", 159104180045, "01:39:09Z", "01:39:12Z")
     view = {
         "url": f"https://github.com/{repo}/pull/{number}", "state": "OPEN", "isDraft": False,
@@ -4197,7 +4199,7 @@ def pr4447_reads(
             row(draft, "lint", 159100609904, "01:31:51Z", "01:31:51Z", "SKIPPED"),
             row(draft, "e2e", 159100609009, "01:31:51Z", "01:32:08Z", "CANCELLED"),
             row(draft, "ci-integ (draft checkpoint)", 159100753555, "01:32:21Z", "01:32:23Z"),
-            stuck, skipped, smoke, *integration_rows,
+            stuck, skipped, commit_trailers, runtime_mirror, smoke, *integration_rows,
         ],
     }
     stuck_job = job(
@@ -4210,6 +4212,8 @@ def pr4447_reads(
     )
     jobs = [
         stuck_job, job(skipped, "01:32:45Z"),
+        job(commit_trailers, "01:32:45Z", (1, "Set up job", "01:32:46Z", "01:32:47Z")),
+        job(runtime_mirror, "01:32:45Z", (1, "Set up job", "01:32:46Z", "01:32:47Z")),
         job(smoke, "01:38:57Z", (1, "Set up job", "01:39:10Z", "01:39:11Z")),
     ]
     base = f"repos/{repo}/actions"
@@ -4284,6 +4288,7 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         self.review_scripts: dict[int, list[Any]] = {}
         self.ready_scripts: dict[int, list[Any]] = {}
         self.actions_scripts: dict[str, list[Any]] = {}
+        self._default_actions_runs: dict[str, list[dict[str, Any]]] = {}
         self.api_scripts: dict[str, list[Any]] = {}
         self.enterContext(mock.patch.object(github_bus, "run_gh_process", side_effect=self._gh_process))
         self.enterContext(mock.patch.object(github_bus, "upsert_review_pr", return_value=False))
@@ -4307,12 +4312,50 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
             return []
         return [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
-    @staticmethod
-    def observation(*, url: str, branch: str, head: str, ci: str) -> dict[str, Any]:
+    def observation(self, *, url: str, branch: str, head: str, ci: str) -> dict[str, Any]:
         if ci == "running":
             checks = [{"status": "IN_PROGRESS", "conclusion": None, "detailsUrl": "https://ci.example.invalid/1"}]
         elif ci == "success":
-            checks = [{"status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "https://ci.example.invalid/1"}]
+            repo = url.split("https://github.com/", 1)[1].split("/pull/", 1)[0] if "/pull/" in url else self.REPO
+            pr_num = int(url.rsplit("/pull/", 1)[1]) if "/pull/" in url else 0
+            ci_run_id = 990000 + pr_num * 2
+            integ_run_id = ci_run_id + 1
+            ci_url = f"https://github.com/{repo}/actions/runs/{ci_run_id}"
+            integ_url = f"https://github.com/{repo}/actions/runs/{integ_run_id}"
+            checks = [
+                {
+                    "__typename": "CheckRun", "workflowName": "CI", "name": name,
+                    "status": "COMPLETED", "conclusion": "SUCCESS",
+                    "startedAt": "2026-12-15T00:01:00Z", "completedAt": "2026-12-15T00:02:00Z",
+                    "detailsUrl": f"{ci_url}/job/{job_id}",
+                }
+                for job_id, name in ((1, "Commit trailers"), (2, "Runtime mirror guard"), (3, "Smoke acceptance"))
+            ] + [{
+                "__typename": "CheckRun", "workflowName": "CI (integration trunk)", "name": "ci-integ",
+                "status": "COMPLETED", "conclusion": "SUCCESS",
+                "startedAt": "2026-12-15T00:01:00Z", "completedAt": "2026-12-15T00:05:00Z",
+                "detailsUrl": f"{integ_url}/job/4",
+            }]
+            runs = [
+                {
+                    "id": ci_run_id, "name": "CI", "workflow_id": 101, "event": "pull_request",
+                    "path": ".github/workflows/ci.yml", "run_attempt": 1,
+                    "head_branch": branch, "head_sha": head, "pull_requests": [{"number": pr_num}],
+                    "created_at": "2026-12-15T00:00:00Z", "updated_at": "2026-12-15T00:02:00Z",
+                    "status": "completed", "conclusion": "success", "html_url": ci_url,
+                },
+                {
+                    "id": integ_run_id, "name": "CI (integration trunk)", "workflow_id": 102, "event": "pull_request",
+                    "path": ".github/workflows/ci-integ.yml", "run_attempt": 1,
+                    "head_branch": branch, "head_sha": head, "pull_requests": [{"number": pr_num}],
+                    "created_at": "2026-12-15T00:00:00Z", "updated_at": "2026-12-15T00:05:00Z",
+                    "status": "completed", "conclusion": "success", "html_url": integ_url,
+                },
+            ]
+            existing = {r["id"]: r for r in self._default_actions_runs.get(head, [])}
+            for run in runs:
+                existing[run["id"]] = run
+            self._default_actions_runs[head] = list(existing.values())
         elif ci == "failure":
             checks = [{"status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": "https://ci.example.invalid/1"}]
         else:
@@ -4411,10 +4454,12 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         if args[0] == "api" and "/actions/runs?head_sha=" in args[1]:
             head = args[1].split("head_sha=", 1)[1].split("&", 1)[0]
             script = self.actions_scripts.get(head)
-            if not script:
-                raise AssertionError(f"unscripted `gh api .../actions/runs?head_sha=` for {head}: {args}")
-            payload = script.pop(0)
-            return self._respond(args, payload)
+            if script:
+                payload = script.pop(0)
+                return self._respond(args, payload)
+            if head in self._default_actions_runs:
+                return self._respond(args, [{"workflow_runs": copy.deepcopy(self._default_actions_runs[head])}])
+            raise AssertionError(f"unscripted `gh api .../actions/runs?head_sha=` for {head}: {args}")
         if args[0] == "api" and self.api_scripts.get(args[1]):
             return self._respond(args, self.api_scripts[args[1]].pop(0))
         raise AssertionError(f"unexpected `gh` call in this fixture: {args}")
@@ -4601,20 +4646,39 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
                 "url": pr701, "state": "OPEN", "isDraft": False,
                 "headRefName": "codex/actions-fail", "headRefOid": self.SHA1,
                 "mergeStateStatus": "CLEAN", "mergeCommit": None,
-                "statusCheckRollup": [{
+                "statusCheckRollup": [
+                    {
+                        "workflowName": "CI", "name": name, "status": "COMPLETED", "conclusion": "SUCCESS",
+                        "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/1/job/{jid}",
+                    }
+                    for jid, name in ((10, "Commit trailers"), (11, "Runtime mirror guard"), (12, "Smoke acceptance"))
+                ] + [{
+                    "workflowName": "CI (integration trunk)", "name": "ci-integ",
                     "status": "COMPLETED", "conclusion": "SUCCESS",
-                    "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/1/job/10",
+                    "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/2/job/20",
                 }],
             }
 
-        run1_success = [{"workflow_runs": [{
-            "id": 1, "workflow_id": 7, "event": "pull_request",
-            "head_branch": "codex/actions-fail", "head_sha": self.SHA1,
-            "pull_requests": [{"number": 701}],
-            "created_at": "2026-12-15T00:00:00Z",
-            "status": "completed", "conclusion": "success",
-            "html_url": f"https://github.com/{self.REPO}/actions/runs/1",
-        }]}]
+        run1_success = [{"workflow_runs": [
+            {
+                "id": 1, "name": "CI", "workflow_id": 7, "path": ".github/workflows/ci.yml",
+                "event": "pull_request",
+                "head_branch": "codex/actions-fail", "head_sha": self.SHA1,
+                "pull_requests": [{"number": 701}],
+                "created_at": "2026-12-15T00:00:00Z",
+                "status": "completed", "conclusion": "success",
+                "html_url": f"https://github.com/{self.REPO}/actions/runs/1",
+            },
+            {
+                "id": 2, "name": "CI (integration trunk)", "workflow_id": 8,
+                "path": ".github/workflows/ci-integ.yml", "event": "pull_request",
+                "head_branch": "codex/actions-fail", "head_sha": self.SHA1,
+                "pull_requests": [{"number": 701}],
+                "created_at": "2026-12-15T00:00:00Z",
+                "status": "completed", "conclusion": "success",
+                "html_url": f"https://github.com/{self.REPO}/actions/runs/2",
+            },
+        ]}]
         actions_404 = subprocess.CompletedProcess(["gh"], 1, "", "HTTP 404 fake@example.invalid")
 
         ok2 = self.observation(url=pr702, branch="codex/unrelated", head=self.SHA2, ci="success")
@@ -4707,20 +4771,39 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
                 "url": pr701, "state": "OPEN", "isDraft": False,
                 "headRefName": "codex/actions-fail-once", "headRefOid": self.SHA1,
                 "mergeStateStatus": "CLEAN", "mergeCommit": None,
-                "statusCheckRollup": [{
+                "statusCheckRollup": [
+                    {
+                        "workflowName": "CI", "name": name, "status": "COMPLETED", "conclusion": "SUCCESS",
+                        "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/1/job/{jid}",
+                    }
+                    for jid, name in ((10, "Commit trailers"), (11, "Runtime mirror guard"), (12, "Smoke acceptance"))
+                ] + [{
+                    "workflowName": "CI (integration trunk)", "name": "ci-integ",
                     "status": "COMPLETED", "conclusion": "SUCCESS",
-                    "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/1/job/10",
+                    "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/2/job/20",
                 }],
             }
 
-        run1_success = [{"workflow_runs": [{
-            "id": 1, "workflow_id": 7, "event": "pull_request",
-            "head_branch": "codex/actions-fail-once", "head_sha": self.SHA1,
-            "pull_requests": [{"number": 701}],
-            "created_at": "2026-12-15T00:00:00Z",
-            "status": "completed", "conclusion": "success",
-            "html_url": f"https://github.com/{self.REPO}/actions/runs/1",
-        }]}]
+        run1_success = [{"workflow_runs": [
+            {
+                "id": 1, "name": "CI", "workflow_id": 7, "path": ".github/workflows/ci.yml",
+                "event": "pull_request",
+                "head_branch": "codex/actions-fail-once", "head_sha": self.SHA1,
+                "pull_requests": [{"number": 701}],
+                "created_at": "2026-12-15T00:00:00Z",
+                "status": "completed", "conclusion": "success",
+                "html_url": f"https://github.com/{self.REPO}/actions/runs/1",
+            },
+            {
+                "id": 2, "name": "CI (integration trunk)", "workflow_id": 8,
+                "path": ".github/workflows/ci-integ.yml", "event": "pull_request",
+                "head_branch": "codex/actions-fail-once", "head_sha": self.SHA1,
+                "pull_requests": [{"number": 701}],
+                "created_at": "2026-12-15T00:00:00Z",
+                "status": "completed", "conclusion": "success",
+                "html_url": f"https://github.com/{self.REPO}/actions/runs/2",
+            },
+        ]}]
         actions_404 = subprocess.CompletedProcess(["gh"], 1, "", "HTTP 404 fake@example.invalid")
 
         ok2 = self.observation(url=pr702, branch="codex/unrelated-2", head=self.SHA2, ci="success")
@@ -4811,21 +4894,40 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
                 "url": pr701, "state": "OPEN", "isDraft": False,
                 "headRefName": "codex/foreign-head-once", "headRefOid": self.SHA1,
                 "mergeStateStatus": "CLEAN", "mergeCommit": None,
-                "statusCheckRollup": [{
+                "statusCheckRollup": [
+                    {
+                        "workflowName": "CI", "name": name, "status": "COMPLETED", "conclusion": "SUCCESS",
+                        "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/1/job/{jid}",
+                    }
+                    for jid, name in ((10, "Commit trailers"), (11, "Runtime mirror guard"), (12, "Smoke acceptance"))
+                ] + [{
+                    "workflowName": "CI (integration trunk)", "name": "ci-integ",
                     "status": "COMPLETED", "conclusion": "SUCCESS",
-                    "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/1/job/10",
+                    "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/2/job/20",
                 }],
             }
 
         def run1(head_sha: str) -> list[dict[str, Any]]:
-            return [{"workflow_runs": [{
-                "id": 1, "workflow_id": 7, "event": "pull_request",
-                "head_branch": "codex/foreign-head-once", "head_sha": head_sha,
-                "pull_requests": [{"number": 701}],
-                "created_at": "2026-12-15T00:00:00Z",
-                "status": "completed", "conclusion": "success",
-                "html_url": f"https://github.com/{self.REPO}/actions/runs/1",
-            }]}]
+            return [{"workflow_runs": [
+                {
+                    "id": 1, "name": "CI", "workflow_id": 7, "path": ".github/workflows/ci.yml",
+                    "event": "pull_request",
+                    "head_branch": "codex/foreign-head-once", "head_sha": head_sha,
+                    "pull_requests": [{"number": 701}],
+                    "created_at": "2026-12-15T00:00:00Z",
+                    "status": "completed", "conclusion": "success",
+                    "html_url": f"https://github.com/{self.REPO}/actions/runs/1",
+                },
+                {
+                    "id": 2, "name": "CI (integration trunk)", "workflow_id": 8,
+                    "path": ".github/workflows/ci-integ.yml", "event": "pull_request",
+                    "head_branch": "codex/foreign-head-once", "head_sha": head_sha,
+                    "pull_requests": [{"number": 701}],
+                    "created_at": "2026-12-15T00:00:00Z",
+                    "status": "completed", "conclusion": "success",
+                    "html_url": f"https://github.com/{self.REPO}/actions/runs/2",
+                },
+            ]}]
         foreign_run = run1(self.DRIFT_SHA)
         genuine_run = run1(self.SHA1)
 
@@ -4930,21 +5032,40 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
                 "url": pr701, "state": "OPEN", "isDraft": False,
                 "headRefName": "codex/outbound-foreign-head", "headRefOid": self.SHA1,
                 "mergeStateStatus": "CLEAN", "mergeCommit": None,
-                "statusCheckRollup": [{
+                "statusCheckRollup": [
+                    {
+                        "workflowName": "CI", "name": name, "status": "COMPLETED", "conclusion": "SUCCESS",
+                        "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/1/job/{jid}",
+                    }
+                    for jid, name in ((10, "Commit trailers"), (11, "Runtime mirror guard"), (12, "Smoke acceptance"))
+                ] + [{
+                    "workflowName": "CI (integration trunk)", "name": "ci-integ",
                     "status": "COMPLETED", "conclusion": "SUCCESS",
-                    "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/1/job/10",
+                    "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/2/job/20",
                 }],
             }
 
         def run1(head_sha: str) -> list[dict[str, Any]]:
-            return [{"workflow_runs": [{
-                "id": 1, "workflow_id": 7, "event": "pull_request",
-                "head_branch": "codex/outbound-foreign-head", "head_sha": head_sha,
-                "pull_requests": [{"number": 701}],
-                "created_at": "2026-12-15T00:00:00Z",
-                "status": "completed", "conclusion": "success",
-                "html_url": f"https://github.com/{self.REPO}/actions/runs/1",
-            }]}]
+            return [{"workflow_runs": [
+                {
+                    "id": 1, "name": "CI", "workflow_id": 7, "path": ".github/workflows/ci.yml",
+                    "event": "pull_request",
+                    "head_branch": "codex/outbound-foreign-head", "head_sha": head_sha,
+                    "pull_requests": [{"number": 701}],
+                    "created_at": "2026-12-15T00:00:00Z",
+                    "status": "completed", "conclusion": "success",
+                    "html_url": f"https://github.com/{self.REPO}/actions/runs/1",
+                },
+                {
+                    "id": 2, "name": "CI (integration trunk)", "workflow_id": 8,
+                    "path": ".github/workflows/ci-integ.yml", "event": "pull_request",
+                    "head_branch": "codex/outbound-foreign-head", "head_sha": head_sha,
+                    "pull_requests": [{"number": 701}],
+                    "created_at": "2026-12-15T00:00:00Z",
+                    "status": "completed", "conclusion": "success",
+                    "html_url": f"https://github.com/{self.REPO}/actions/runs/2",
+                },
+            ]}]
         foreign_run = run1(self.DRIFT_SHA)
         genuine_run = run1(self.SHA1)
         healthy2 = self.observation(url=pr702, branch="codex/unrelated-healthy", head=self.SHA2, ci="success")
@@ -5825,17 +5946,12 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         self.assertEqual(self.merge_calls, [merge602])
         self.assertNotIn(merge1, self.merge_calls)
 
-        # Round 2: the real `ci-integ` aggregate check has now reported --
-        # only then is success recorded and a merge requested, exactly once.
-        full_ci = {
-            "url": pr1, "state": "OPEN", "isDraft": False,
-            "headRefName": "codex/draft-checkpoint-only", "headRefOid": self.SHA1,
-            "mergeStateStatus": "CLEAN", "mergeCommit": None,
-            "statusCheckRollup": [{
-                "name": "ci-integ", "workflowName": "CI (integration trunk)",
-                "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "",
-            }],
-        }
+        # Round 2: the real four required checks have now reported with
+        # matching workflow provenance -- only then is success recorded and a
+        # merge requested, exactly once.
+        full_ci = self.observation(
+            url=pr1, branch="codex/draft-checkpoint-only", head=self.SHA1, ci="success",
+        )
         self.queue_view(1, full_ci, full_ci, full_ci)
         self.queue_view(602, healthy, healthy)
         self.assertTrue(self.sync())
@@ -6462,15 +6578,24 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
                 {"workflowName": "CI", "name": "Change scope", "status": "COMPLETED",
                  "conclusion": "SUCCESS", "startedAt": "2026-12-14T22:45:31Z",
                  "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/49410748352/job/152085036230"},
+                {"workflowName": "CI", "name": "Commit trailers", "status": "COMPLETED",
+                 "conclusion": "SUCCESS", "startedAt": "2026-12-14T22:45:31Z",
+                 "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/49410748352/job/152085036231"},
+                {"workflowName": "CI", "name": "Runtime mirror guard", "status": "COMPLETED",
+                 "conclusion": "SUCCESS", "startedAt": "2026-12-14T22:45:31Z",
+                 "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/49410748352/job/152085036232"},
+                {"workflowName": "CI", "name": "Smoke acceptance", "status": "COMPLETED",
+                 "conclusion": "SUCCESS", "startedAt": "2026-12-14T22:45:31Z",
+                 "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/49410748352/job/152085036233"},
             ],
         }
         mixed_runs = [{"workflow_runs": [
-            {"id": 49410748333, "workflow_id": 278133575, "event": "pull_request",
+            {"id": 49410748333, "name": "CI (integration trunk)", "workflow_id": 278133575, "event": "pull_request",
              "head_branch": "gemini/sr-live-driver-001-dev", "head_sha": self.SHA1,
              "pull_requests": [{"number": 3894}], "created_at": "2026-12-14T22:38:07Z",
              "status": "completed", "conclusion": "success",
              "html_url": f"https://github.com/{self.REPO}/actions/runs/49410748333"},
-            {"id": 49410748352, "workflow_id": 259608992, "event": "pull_request",
+            {"id": 49410748352, "name": "CI", "workflow_id": 259608992, "event": "pull_request",
              "head_branch": "gemini/sr-live-driver-001-dev", "head_sha": self.SHA1,
              "pull_requests": [{"number": 3894}], "created_at": "2026-12-14T22:38:07Z",
              "status": "completed", "conclusion": "success",
@@ -6603,15 +6728,24 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
                 {"workflowName": "CI", "name": "Change scope", "status": "COMPLETED",
                  "conclusion": "SUCCESS", "startedAt": "2026-12-14T22:45:31Z",
                  "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/49410748352/job/152085036230"},
+                {"workflowName": "CI", "name": "Commit trailers", "status": "COMPLETED",
+                 "conclusion": "SUCCESS", "startedAt": "2026-12-14T22:45:31Z",
+                 "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/49410748352/job/152085036231"},
+                {"workflowName": "CI", "name": "Runtime mirror guard", "status": "COMPLETED",
+                 "conclusion": "SUCCESS", "startedAt": "2026-12-14T22:45:31Z",
+                 "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/49410748352/job/152085036232"},
+                {"workflowName": "CI", "name": "Smoke acceptance", "status": "COMPLETED",
+                 "conclusion": "SUCCESS", "startedAt": "2026-12-14T22:45:31Z",
+                 "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/49410748352/job/152085036233"},
             ],
         }
         runs = [{"workflow_runs": [
-            {"id": 49410748333, "workflow_id": 278133575, "event": "pull_request",
+            {"id": 49410748333, "name": "CI (integration trunk)", "workflow_id": 278133575, "event": "pull_request",
              "head_branch": branch, "head_sha": head,
              "pull_requests": [{"number": 3894}], "created_at": "2026-12-14T22:38:07Z",
              "status": same_ci_status, "conclusion": same_ci_conclusion,
              "html_url": f"https://github.com/{self.REPO}/actions/runs/49410748333"},
-            {"id": 49410748352, "workflow_id": 259608992, "event": "pull_request",
+            {"id": 49410748352, "name": "CI", "workflow_id": 259608992, "event": "pull_request",
              "head_branch": branch, "head_sha": head,
              "pull_requests": [{"number": 3894}], "created_at": "2026-12-14T22:38:07Z",
              "status": "completed", "conclusion": "success",
@@ -8965,20 +9099,39 @@ class CandidateObservationStallReasonTests(unittest.TestCase):
             "url": pr_url, "state": "OPEN", "isDraft": False,
             "headRefName": self.BRANCH, "headRefOid": self.SHA1,
             "mergeStateStatus": "CLEAN", "mergeCommit": None,
-            "statusCheckRollup": [{
+            "statusCheckRollup": [
+                {
+                    "workflowName": "CI", "name": name, "status": "COMPLETED", "conclusion": "SUCCESS",
+                    "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/9001/job/{jid}",
+                }
+                for jid, name in ((3001, "Commit trailers"), (3002, "Runtime mirror guard"), (3003, "Smoke acceptance"))
+            ] + [{
+                "workflowName": "CI (integration trunk)", "name": "ci-integ",
                 "status": "COMPLETED", "conclusion": "SUCCESS",
-                "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/9001/job/3001",
+                "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/9002/job/3004",
             }],
         }
         raw_err = subprocess.CompletedProcess(["gh"], 1, "", "HTTP 404 secret-token@example.invalid")
-        ok_runs = [{"workflow_runs": [{
-            "id": 9001, "workflow_id": 101, "event": "pull_request",
-            "head_branch": self.BRANCH, "head_sha": self.SHA1,
-            "pull_requests": [{"number": 5001}],
-            "created_at": "2026-12-24T01:32:07Z",
-            "status": "completed", "conclusion": "success",
-            "html_url": f"https://github.com/{self.REPO}/actions/runs/9001",
-        }]}]
+        ok_runs = [{"workflow_runs": [
+            {
+                "id": 9001, "name": "CI", "workflow_id": 101, "path": ".github/workflows/ci.yml",
+                "event": "pull_request",
+                "head_branch": self.BRANCH, "head_sha": self.SHA1,
+                "pull_requests": [{"number": 5001}],
+                "created_at": "2026-12-24T01:32:07Z",
+                "status": "completed", "conclusion": "success",
+                "html_url": f"https://github.com/{self.REPO}/actions/runs/9001",
+            },
+            {
+                "id": 9002, "name": "CI (integration trunk)", "workflow_id": 102,
+                "path": ".github/workflows/ci-integ.yml", "event": "pull_request",
+                "head_branch": self.BRANCH, "head_sha": self.SHA1,
+                "pull_requests": [{"number": 5001}],
+                "created_at": "2026-12-24T01:32:07Z",
+                "status": "completed", "conclusion": "success",
+                "html_url": f"https://github.com/{self.REPO}/actions/runs/9002",
+            },
+        ]}]
 
         for _ in range(3):
             self.harness.queue_view(5001, linked, linked)
@@ -9047,15 +9200,7 @@ class CandidateObservationStallReasonTests(unittest.TestCase):
                 "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "",
             }],
         }
-        full_ci = {
-            "url": pr_url, "state": "OPEN", "isDraft": False,
-            "headRefName": self.BRANCH, "headRefOid": self.SHA1,
-            "mergeStateStatus": "CLEAN", "mergeCommit": None,
-            "statusCheckRollup": [{
-                "name": "ci-integ", "workflowName": "CI (integration trunk)",
-                "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "",
-            }],
-        }
+        full_ci = self.harness.observation(url=pr_url, branch=self.BRANCH, head=self.SHA1, ci="success")
 
         for _ in range(2):
             self.harness.queue_view(5001, draft_only, draft_only)
@@ -9266,6 +9411,8 @@ class UnchangedCiStallReasonTests(unittest.TestCase):
                     row(old_ci, "Smoke acceptance", 2102, "16:57:50Z", "16:57:52Z", "FAILURE"),
                     row(draft, "lint", 2103, "16:57:20Z", "16:57:19Z", "SKIPPED"),
                     row(draft, "ci-integ (draft checkpoint)", 2104, "17:02:36Z", "17:02:38Z"),
+                    row(done_ci, "Commit trailers", 2999, "17:04:30Z", "17:04:35Z"),
+                    row(done_ci, "Runtime mirror guard", 3000, "17:04:30Z", "17:04:35Z"),
                     row(done_ci, "Smoke acceptance", 3001, "17:04:38Z", "17:04:40Z"),
                     row(integration, "lint", 3100, "17:04:13Z", "17:06:45Z"),
                     *shard.values(), *aggregate,
@@ -10053,19 +10200,53 @@ class ReclaimedWorktreeCiRetryTests(unittest.TestCase):
 
     def ci(self, conclusion: str) -> None:
         attempt = 1 if conclusion == "failure" else 2
+        ci_url = f"https://github.com/{self.REPO}/actions/runs/10"
+        integ_url = f"https://github.com/{self.REPO}/actions/runs/20"
+        if conclusion == "success":
+            checks = [
+                {
+                    "workflowName": "CI", "name": name, "status": "COMPLETED", "conclusion": "SUCCESS",
+                    "startedAt": "2026-01-01T00:02:00Z", "completedAt": "2026-01-01T00:05:00Z",
+                    "detailsUrl": f"{ci_url}/job/{attempt * 10 + idx}",
+                }
+                for idx, name in enumerate(("Commit trailers", "Runtime mirror guard", "Smoke acceptance"), start=1)
+            ] + [{
+                "workflowName": "CI (integration trunk)", "name": "ci-integ", "status": "COMPLETED",
+                "conclusion": "SUCCESS", "startedAt": "2026-01-01T00:02:00Z",
+                "completedAt": "2026-01-01T00:10:00Z", "detailsUrl": f"{integ_url}/job/{attempt * 10 + 4}",
+            }]
+            self.runs = [
+                {
+                    "id": 10, "name": "CI", "workflow_id": 3, "path": ".github/workflows/ci.yml",
+                    "run_attempt": attempt, "event": "pull_request", "head_branch": self.BRANCH,
+                    "head_sha": self.sha, "status": "completed", "conclusion": "success",
+                    "pull_requests": [{"number": 7}],
+                    "created_at": "2026-01-01T00:01:00Z", "updated_at": f"2026-01-01T00:1{attempt}:00Z",
+                },
+                {
+                    "id": 20, "name": "CI (integration trunk)", "workflow_id": 4,
+                    "path": ".github/workflows/ci-integ.yml", "run_attempt": attempt,
+                    "event": "pull_request", "head_branch": self.BRANCH, "head_sha": self.sha,
+                    "status": "completed", "conclusion": "success", "pull_requests": [{"number": 7}],
+                    "created_at": "2026-01-01T00:01:00Z", "updated_at": f"2026-01-01T00:1{attempt}:00Z",
+                },
+            ]
+        else:
+            checks = [{
+                "workflowName": "CI", "name": "build", "status": "COMPLETED", "conclusion": conclusion.upper(),
+                "detailsUrl": f"{ci_url}/job/{attempt}",
+            }]
+            self.runs = [{
+                "id": 10, "workflow_id": 3, "run_attempt": attempt, "event": "pull_request",
+                "head_branch": self.BRANCH, "head_sha": self.sha, "status": "completed",
+                "conclusion": conclusion, "pull_requests": [{"number": 7}],
+                "created_at": "2026-01-01T00:01:00Z", "updated_at": f"2026-01-01T00:1{attempt}:00Z",
+            }]
         self.view = {
             "url": self.URL, "state": "OPEN", "isDraft": False, "headRefName": self.BRANCH,
             "headRefOid": self.sha, "mergeStateStatus": "CLEAN", "mergeCommit": None,
-            "statusCheckRollup": [{
-                "workflowName": "CI", "name": "build", "status": "COMPLETED", "conclusion": conclusion.upper(),
-                "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/10/job/{attempt}",
-            }],
+            "statusCheckRollup": checks,
         }
-        self.runs = [{
-            "id": 10, "workflow_id": 3, "run_attempt": attempt, "event": "pull_request", "head_branch": self.BRANCH,
-            "head_sha": self.sha, "status": "completed", "conclusion": conclusion, "pull_requests": [{"number": 7}],
-            "created_at": "2026-01-01T00:01:00Z", "updated_at": f"2026-01-01T00:1{attempt}:00Z",
-        }]
 
     def _gh_process(self, args: list[str], *, timeout_seconds: float) -> subprocess.CompletedProcess[str]:
         if args[:3] == ["pr", "view", "7"]:
@@ -10586,9 +10767,192 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
         self.harness.sync()
         self.assertEqual(self.harness.ready_calls, [])
 
+    @staticmethod
+    def _workflow_contract() -> Any:
+        import sys
+        repo_root = str(Path(__file__).resolve().parents[2])
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        contract_path = Path(repo_root) / "tools" / "ci" / "test_delivery_workflow_contract.py"
+        spec = importlib.util.spec_from_file_location("_delivery_workflow_contract", contract_path)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def _event_checks_from_real_workflows(
+        self, sha: str, *, event_action: str, is_draft: bool,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, str]]:
+        """Run the REAL ci.yml and ci-integ.yml `id: gate` scripts and job `name:` expressions."""
+        contract = self._workflow_contract()
+        ci_out = contract.run_workflow_gate(
+            "ci.yml", event_name="pull_request", event_action=event_action, base_ref="dev", pr_draft=is_draft,
+        )
+        integ_out = contract.run_workflow_gate(
+            "ci-integ.yml", event_name="pull_request", event_action=event_action, base_ref="dev", pr_draft=is_draft,
+        )
+        ctx = {
+            "github.event_name": "pull_request",
+            "github.event.action": event_action,
+            "github.base_ref": "dev",
+            "github.event.pull_request.draft": is_draft,
+        }
+        ci_names = {
+            job: contract.expression(contract.scalar(contract.job_block(contract.CI, job), "name", 4), ctx)
+            for job in ("commit-trailers", "runtime-mirror-guard", "smoke-acceptance")
+        }
+        integ_name = contract.expression(
+            contract.scalar(contract.job_block(contract.INTEG, "ci-integ"), "name", 4), ctx,
+        )
+        day = "2026-12-26T17:"
+        ci_run_id = 9301 if ci_out["run_full_ci"] == "false" else 9401
+        integ_run_id = 9302 if integ_out["run_full_ci"] == "false" else 9402
+        ci_run = {
+            "id": ci_run_id, "name": "CI", "workflow_id": 101, "event": "pull_request",
+            "path": ".github/workflows/ci.yml", "run_attempt": 1,
+            "head_branch": self.BRANCH, "head_sha": sha,
+            "pull_requests": [{"number": self.PR}],
+            "created_at": day + "15:00Z", "updated_at": day + "18:00Z",
+            "status": "completed", "conclusion": "success",
+            "html_url": f"https://github.com/{self.REPO}/actions/runs/{ci_run_id}",
+        }
+        integ_run = {
+            "id": integ_run_id, "name": "CI (integration trunk)", "workflow_id": 102, "event": "pull_request",
+            "path": ".github/workflows/ci-integ.yml", "run_attempt": 1,
+            "head_branch": self.BRANCH, "head_sha": sha,
+            "pull_requests": [{"number": self.PR}],
+            "created_at": day + "15:00Z", "updated_at": day + "18:00Z",
+            "status": "completed", "conclusion": "success",
+            "html_url": f"https://github.com/{self.REPO}/actions/runs/{integ_run_id}",
+        }
+
+        def check(run: dict[str, Any], name: str, job_id: int) -> dict[str, Any]:
+            return {
+                "__typename": "CheckRun", "workflowName": run["name"], "name": name,
+                "status": "COMPLETED", "conclusion": "SUCCESS",
+                "startedAt": day + "15:05Z", "completedAt": day + "17:30Z",
+                "detailsUrl": f"{run['html_url']}/job/{job_id}",
+            }
+
+        obs = {
+            "url": self.pr_url, "number": self.PR, "state": "OPEN", "isDraft": is_draft,
+            "baseRefName": "dev", "headRefName": self.BRANCH, "headRefOid": sha,
+            "mergeStateStatus": "BLOCKED" if (ci_out["run_full_ci"] == "false" or integ_out["run_full_ci"] == "false") else "CLEAN",
+            "mergeCommit": None, "autoMergeRequest": None,
+            "statusCheckRollup": [
+                check(ci_run, ci_names["commit-trailers"], 4001),
+                check(ci_run, ci_names["runtime-mirror-guard"], 4002),
+                check(ci_run, ci_names["smoke-acceptance"], 4003),
+                check(integ_run, integ_name, 4004),
+            ],
+        }
+        return obs, [ci_run, integ_run], {
+            "ci_run_full_ci": ci_out["run_full_ci"],
+            "integ_run_full_ci": integ_out["run_full_ci"],
+            "integ_name": integ_name,
+            **ci_names,
+        }
+
+    def test_mandatory_dev_checks_reject_absent_skipped_neutral_cancelled_wrong_workflow_pr_sha(self) -> None:
+        mandatory = ("Commit trailers", "Runtime mirror guard", "Smoke acceptance", "ci-integ")
+
+        for check_name in mandatory:
+            for kind in ("absent_blocked", "absent_clean", "SKIPPED", "NEUTRAL", "CANCELLED", "wrong_workflow", "wrong_pr", "wrong_sha"):
+                with self.subTest(check=check_name, kind=kind):
+                    self.harness.merge_calls.clear()
+                    self.harness.bus_state_path.unlink(missing_ok=True)
+                    self.harness.write_tasks([self._task(status="integrating", reviewed_sha=self.SHA1)])
+                    obs, runs = self._full_ci(self.SHA1, include_cancelled_drafts=True)
+                    obs["baseRefName"] = "dev"
+                    if kind in ("absent_blocked", "absent_clean"):
+                        obs["statusCheckRollup"] = [c for c in obs["statusCheckRollup"] if c["name"] != check_name]
+                        obs["mergeStateStatus"] = "BLOCKED" if kind == "absent_blocked" else "CLEAN"
+                    elif kind in ("SKIPPED", "NEUTRAL", "CANCELLED"):
+                        for c in obs["statusCheckRollup"]:
+                            if c["name"] == check_name:
+                                c["conclusion"] = kind
+                    elif kind == "wrong_workflow":
+                        for c in obs["statusCheckRollup"]:
+                            if c["name"] == check_name:
+                                c["workflowName"] = "Other workflow"
+                                rid = github_bus.action_run_id(c)
+                                for r in runs:
+                                    if r["id"] == rid:
+                                        r["name"] = "Other workflow"
+                                        r["path"] = ".github/workflows/other.yml"
+                    elif kind == "wrong_pr":
+                        target_rid = next(
+                            github_bus.action_run_id(c) for c in obs["statusCheckRollup"] if c["name"] == check_name
+                        )
+                        for r in runs:
+                            if r["id"] == target_rid:
+                                r["pull_requests"] = [{"number": self.PR + 99}]
+                    elif kind == "wrong_sha":
+                        target_rid = next(
+                            github_bus.action_run_id(c) for c in obs["statusCheckRollup"] if c["name"] == check_name
+                        )
+                        for r in runs:
+                            if r["id"] == target_rid:
+                                r["head_sha"] = self.SHA2
+
+                    # Queue enough responses for outbound + both reconciliation passes.
+                    try:
+                        self.harness.queue_view(self.PR, *([copy.deepcopy(obs)] * 3))
+                        self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(runs)}] * 3))
+                        self.harness.sync()
+                        card = self.harness.read_task(self.TASK)
+                        if kind == "CANCELLED":
+                            self.assertEqual(card.get("ci_status"), "failure")
+                        elif kind == "wrong_sha":
+                            self.assertNotEqual(card.get("ci_status"), "success")
+                        else:
+                            self.assertEqual(card.get("ci_status"), "running")
+                        self.assertEqual(self.harness.merge_calls, [])
+                    finally:
+                        self.harness.view_scripts.clear()
+                        self.harness.actions_scripts.clear()
+
+        # Positive control: all 4 mandatory checks explicit SUCCESS with valid PR/SHA/workflow,
+        # plus legal SKIPPED/NEUTRAL optional checks and cancelled prior draft runs -> success & merge.
+        self.harness.merge_calls.clear()
+        self.harness.bus_state_path.unlink(missing_ok=True)
+        self.harness.write_tasks([self._task(status="integrating", reviewed_sha=self.SHA1)])
+        obs, runs = self._full_ci(self.SHA1, include_cancelled_drafts=True)
+        obs["baseRefName"] = "dev"
+        for opt_name, opt_concl, run_id, job_id, wf_name in (
+            ("Dependency security", "SKIPPED", 9201, 2091, "CI"),
+            ("Voice audio D1 (isolated PostGIS)", "SKIPPED", 9201, 2092, "CI"),
+            ("readonly-admin-root-failure-readback", "SKIPPED", 9202, 2093, "CI (integration trunk)"),
+            ("Optional advisory note", "NEUTRAL", 9202, 2094, "CI (integration trunk)"),
+        ):
+            obs["statusCheckRollup"].append({
+                "__typename": "CheckRun", "workflowName": wf_name, "name": opt_name,
+                "status": "COMPLETED", "conclusion": opt_concl,
+                "startedAt": "2026-12-26T17:10:00Z", "completedAt": "2026-12-26T17:10:01Z",
+                "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/{run_id}/job/{job_id}",
+            })
+        self.harness.queue_view(self.PR, *([copy.deepcopy(obs)] * 4))
+        self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(runs)}] * 4))
+        self.harness.sync()
+        self.assertEqual(self.harness.read_task(self.TASK)["ci_status"], "success")
+        self.assertEqual(
+            self.harness.merge_calls,
+            [["pr", "merge", str(self.PR), "--repo", self.REPO, "--auto", "--squash"]],
+        )
+
     def test_push_after_approval_invalidates_review_converts_to_draft_and_requires_resignoff(self) -> None:
         self.harness.write_tasks([self._task(status="integrating", reviewed_sha=self.SHA1)])
-        drifted_obs, drifted_runs = self._draft_fast_ci(self.SHA2, is_draft=False)
+        # Real workflow gate for SHA2 synchronize on an already-ready dev PR:
+        # must emit run_full_ci=false and draft-only check names (never required names).
+        drifted_obs, drifted_runs, sync_meta = self._event_checks_from_real_workflows(
+            self.SHA2, event_action="synchronize", is_draft=False,
+        )
+        self.assertEqual(sync_meta["ci_run_full_ci"], "false")
+        self.assertEqual(sync_meta["integ_run_full_ci"], "false")
+        self.assertEqual(sync_meta["commit-trailers"], "Commit trailers (draft fast check)")
+        self.assertEqual(sync_meta["runtime-mirror-guard"], "Runtime mirror guard (draft fast check)")
+        self.assertEqual(sync_meta["smoke-acceptance"], "Smoke acceptance (draft fast check)")
+        self.assertEqual(sync_meta["integ_name"], "ci-integ (draft checkpoint)")
 
         # Round 1: new SHA2 pushed after approval -> invalidated, converted to draft, no merge.
         self.harness.queue_view(self.PR, drifted_obs, drifted_obs)
@@ -10626,11 +10990,21 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
         self.assertEqual(self.harness.ready_calls, [])
         self.assertEqual(self.harness.merge_calls, [])
 
-        # Round 3: fresh approval on SHA2 promotes to ready; full CI on SHA2 merges.
+        # Round 3: fresh approval on SHA2 promotes to ready once; real ready_for_review gate
+        # triggers a single full CI run on SHA2 under all 4 required names -> auto-merge.
         self.harness.queue_reviews(self.PR, [{
             "id": 5, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA2,
         }])
-        sha2_full, sha2_full_runs = self._full_ci(self.SHA2, include_cancelled_drafts=True)
+        sha2_full, sha2_full_runs, ready_meta = self._event_checks_from_real_workflows(
+            self.SHA2, event_action="ready_for_review", is_draft=False,
+        )
+        self.assertEqual(ready_meta["ci_run_full_ci"], "true")
+        self.assertEqual(ready_meta["integ_run_full_ci"], "true")
+        self.assertEqual(ready_meta["commit-trailers"], "Commit trailers")
+        self.assertEqual(ready_meta["runtime-mirror-guard"], "Runtime mirror guard")
+        self.assertEqual(ready_meta["smoke-acceptance"], "Smoke acceptance")
+        self.assertEqual(ready_meta["integ_name"], "ci-integ")
+
         self.harness.queue_view(self.PR, sha2_draft, sha2_draft, sha2_draft, sha2_full, sha2_full, sha2_full)
         self.harness.queue_actions_runs(
             self.SHA2,
@@ -10643,6 +11017,102 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
         )
         self.harness.sync()
         self.assertEqual(self.harness.ready_calls, [["pr", "ready", str(self.PR), "--repo", self.REPO]])
+        self.assertEqual(
+            self.harness.merge_calls,
+            [["pr", "merge", str(self.PR), "--repo", self.REPO, "--auto", "--squash"]],
+        )
+
+    def test_synchronize_handoff_race_converts_unapproved_ready_pr_back_to_draft(self) -> None:
+        # Owner pushed SHA2 (real synchronize gate: fast checks only) and handed off
+        # before the bus ran `gh pr ready --undo` for the previous approval.
+        self.harness.write_tasks([self._task(
+            status="review",
+            candidate_generation="gen-2",
+            candidate_sha=self.SHA2,
+            candidate_review_handoff={
+                "owner": "Gemini2",
+                "reviewer": "Codex",
+                "candidate_sha": self.SHA2,
+                "candidate_branch": self.BRANCH,
+                "candidate_generation": "gen-2",
+            },
+        )])
+        sync_obs, sync_runs, sync_meta = self._event_checks_from_real_workflows(
+            self.SHA2, event_action="synchronize", is_draft=False,
+        )
+        self.assertEqual(sync_meta["ci_run_full_ci"], "false")
+        self.assertEqual(sync_meta["integ_run_full_ci"], "false")
+
+        # Round 1: bus sees unapproved review PR that is ready with draft-only checks -> undo ready, no merge.
+        self.harness.queue_view(self.PR, sync_obs, sync_obs, sync_obs)
+        self.harness.queue_actions_runs(self.SHA2, *([{"workflow_runs": sync_runs}] * 3))
+        self.harness.sync()
+        self.assertEqual(
+            self.harness.ready_calls,
+            [["pr", "ready", str(self.PR), "--undo", "--repo", self.REPO]],
+        )
+        self.assertEqual(self.harness.merge_calls, [])
+
+        # Round 2: now draft; reviewer approves SHA2 -> bus readies PR once -> full CI -> auto-merge.
+        self.harness.ready_calls.clear()
+        draft_obs = {**sync_obs, "isDraft": True}
+        full_obs, full_runs, ready_meta = self._event_checks_from_real_workflows(
+            self.SHA2, event_action="ready_for_review", is_draft=False,
+        )
+        self.assertEqual(ready_meta["ci_run_full_ci"], "true")
+        self.assertEqual(ready_meta["integ_run_full_ci"], "true")
+        self.harness.queue_reviews(self.PR, [{
+            "id": 6, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA2,
+        }])
+        self.harness.queue_view(self.PR, draft_obs, draft_obs, draft_obs, full_obs, full_obs, full_obs)
+        self.harness.queue_actions_runs(
+            self.SHA2,
+            {"workflow_runs": sync_runs},
+            {"workflow_runs": sync_runs},
+            {"workflow_runs": sync_runs},
+            {"workflow_runs": full_runs},
+            {"workflow_runs": full_runs},
+            {"workflow_runs": full_runs},
+        )
+        self.harness.sync()
+        self.assertEqual(self.harness.ready_calls, [["pr", "ready", str(self.PR), "--repo", self.REPO]])
+        self.assertEqual(
+            self.harness.merge_calls,
+            [["pr", "merge", str(self.PR), "--repo", self.REPO, "--auto", "--squash"]],
+        )
+
+    def test_transition_safety_old_bus_readies_before_review_with_new_workflow_no_deadlock(self) -> None:
+        # Simulate OLD bus behavior (calling `gh pr ready` at handoff while still in `review`,
+        # before independent review approval) paired with the NEW workflows.
+        self.harness.write_tasks([self._task(status="review")])
+
+        # 1. Draft PR opened: new workflow runs fast checks only.
+        _, _, opened_meta = self._event_checks_from_real_workflows(
+            self.SHA1, event_action="opened", is_draft=True,
+        )
+        self.assertEqual(opened_meta["ci_run_full_ci"], "false")
+        self.assertEqual(opened_meta["integ_run_full_ci"], "false")
+
+        # 2. Old bus marks PR ready at handoff (before approval) -> GitHub fires ready_for_review.
+        # Real new workflow gates MUST emit run_full_ci=true and all 4 required names (no deadlock).
+        ready_obs, ready_runs, ready_meta = self._event_checks_from_real_workflows(
+            self.SHA1, event_action="ready_for_review", is_draft=False,
+        )
+        self.assertEqual(ready_meta["ci_run_full_ci"], "true")
+        self.assertEqual(ready_meta["integ_run_full_ci"], "true")
+        self.assertEqual(ready_meta["commit-trailers"], "Commit trailers")
+        self.assertEqual(ready_meta["runtime-mirror-guard"], "Runtime mirror guard")
+        self.assertEqual(ready_meta["smoke-acceptance"], "Smoke acceptance")
+        self.assertEqual(ready_meta["integ_name"], "ci-integ")
+
+        # 3. Reviewer approves same SHA1 (even while ready PR runs/completes full CI) -> auto-merge.
+        self.harness.queue_reviews(self.PR, [{
+            "id": 7, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA1,
+        }])
+        self.harness.queue_view(self.PR, ready_obs, ready_obs, ready_obs, ready_obs, ready_obs)
+        self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": ready_runs}] * 5))
+        self.harness.sync()
+        self.assertEqual(self.harness.ready_calls, [])
         self.assertEqual(
             self.harness.merge_calls,
             [["pr", "merge", str(self.PR), "--repo", self.REPO, "--auto", "--squash"]],

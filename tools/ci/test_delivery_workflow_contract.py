@@ -52,6 +52,98 @@ def expression(text: str, context: dict[str, object]) -> object:
     return eval(compile(tree, "<workflow expression>", "eval"), {"__builtins__": {}})
 
 
+def eval_template(template: str, context: dict[str, object]) -> str:
+    """Render a workflow string containing one or more `${{ ... }}` expressions."""
+    return re.sub(
+        r"\$\{\{\s*(.*?)\s*\}\}",
+        lambda match: str(expression(match.group(1), context)),
+        template,
+    )
+
+
+def extract_gate_script(workflow_text: str, job_name: str) -> str:
+    """Extract the exact shell script of the `id: gate` step in `job_name`."""
+    block = job_block(workflow_text, job_name)
+    match = re.search(
+        r"^      - id: gate\n(?:        [^\n]*\n)*?        run: \|\n((?:          [^\n]*\n)+)",
+        block,
+        re.MULTILINE,
+    )
+    if not match:
+        raise AssertionError(f"Missing id: gate run script in {job_name}")
+    return "\n".join(line[10:] for line in match.group(1).splitlines())
+
+
+def run_workflow_gate(
+    workflow: str,
+    *,
+    event_name: str,
+    event_action: str = "",
+    base_ref: str = "",
+    pr_draft: bool | None = None,
+) -> dict[str, str]:
+    """Execute the real `ci.yml` or `ci-integ.yml` `id: gate` script with bash -e."""
+    if workflow == "ci.yml":
+        script = extract_gate_script(CI, "scope")
+    elif workflow == "ci-integ.yml":
+        script = extract_gate_script(INTEG, "candidate")
+    else:
+        raise ValueError(f"Unknown workflow: {workflow}")
+    with tempfile.TemporaryDirectory(prefix="workflow-gate-") as tmp:
+        output_path = Path(tmp) / "github-output"
+        env = {
+            **os.environ,
+            "EVENT_NAME": event_name,
+            "EVENT_ACTION": event_action,
+            "BASE_REF": base_ref,
+            "PR_DRAFT": "" if pr_draft is None else str(pr_draft).lower(),
+            "GITHUB_OUTPUT": str(output_path),
+        }
+        result = subprocess.run(["bash", "-e", "-c", script], capture_output=True, text=True, env=env)
+        if result.returncode != 0:
+            raise AssertionError(f"{workflow} gate failed ({result.returncode}): {result.stdout}{result.stderr}")
+        outputs: dict[str, str] = {}
+        for line in output_path.read_text(encoding="utf-8").splitlines():
+            if "=" in line:
+                key, value = line.split("=", 1)
+                outputs[key] = value
+        return outputs
+
+
+def simulate_concurrency(
+    events: list[tuple[str, dict[str, object]]],
+    group_template: str,
+    cancel_expr: str,
+) -> list[str]:
+    """Simulate GitHub Actions concurrency (max 1 running + 1 pending per group).
+
+    Per GitHub Docs, `cancel-in-progress: false` protects only the running run;
+    a third queued run in the same group cancels/replaces the pending run.
+    Returns the ordered list of cancelled run labels.
+    """
+    groups: dict[str, dict[str, str | None]] = {}
+    cancelled: list[str] = []
+    for label, ctx in events:
+        group = eval_template(group_template, ctx)
+        cancel_in_progress = bool(expression(cancel_expr, ctx))
+        slot = groups.setdefault(group, {"running": None, "pending": None})
+        if cancel_in_progress:
+            if slot["pending"] is not None:
+                cancelled.append(slot["pending"])
+                slot["pending"] = None
+            if slot["running"] is not None:
+                cancelled.append(slot["running"])
+            slot["running"] = label
+        else:
+            if slot["running"] is None:
+                slot["running"] = label
+            else:
+                if slot["pending"] is not None:
+                    cancelled.append(slot["pending"])
+                slot["pending"] = label
+    return cancelled
+
+
 def enabled(block: str, indent: int, context: dict[str, object]) -> bool:
     if not re.search(rf"^{' ' * indent}if:", block, re.MULTILINE):
         return True
@@ -166,11 +258,114 @@ class StaticCheckOwnershipTests(unittest.TestCase):
         self.assertNotIn("paths", trigger)
 
     def test_push_and_manual_dispatch_runs_are_never_cancelled(self) -> None:
-        for workflow_name, text in (("ci.yml", CI), ("ci-integ.yml", INTEG)):
-            cancel_expr = scalar(top_level_concurrency(text), "cancel-in-progress", 2)
+        for workflow_name, text, push_ref in (
+            ("ci.yml", CI, "refs/heads/main"),
+            ("ci-integ.yml", INTEG, "refs/heads/dev"),
+        ):
+            block = top_level_concurrency(text)
+            group_template = scalar(block, "group", 2)
+            cancel_expr = scalar(block, "cancel-in-progress", 2)
+            with self.subTest(workflow=workflow_name, scenario="three_pushes_same_ref"):
+                events = [
+                    (f"push-{i}", {
+                        "github.workflow": workflow_name,
+                        "github.event_name": "push",
+                        "github.ref": push_ref,
+                        "github.run_id": str(1000 + i),
+                    })
+                    for i in (1, 2, 3)
+                ]
+                self.assertEqual(simulate_concurrency(events, group_template, cancel_expr), [])
+                groups = [eval_template(group_template, ctx) for _, ctx in events]
+                self.assertEqual(len(set(groups)), 3)
+            with self.subTest(workflow=workflow_name, scenario="mixed_push_and_dispatch_same_ref"):
+                events = [
+                    ("push-1", {"github.workflow": workflow_name, "github.event_name": "push",
+                                "github.ref": push_ref, "github.run_id": "2001"}),
+                    ("dispatch-2", {"github.workflow": workflow_name, "github.event_name": "workflow_dispatch",
+                                    "github.ref": push_ref, "github.run_id": "2002"}),
+                    ("dispatch-3", {"github.workflow": workflow_name, "github.event_name": "workflow_dispatch",
+                                    "github.ref": push_ref, "github.run_id": "2003"}),
+                ]
+                self.assertEqual(simulate_concurrency(events, group_template, cancel_expr), [])
+            with self.subTest(workflow=workflow_name, scenario="dispatch_does_not_collide_with_pr"):
+                events = [
+                    ("pr-1", {"github.workflow": workflow_name, "github.event_name": "pull_request",
+                              "github.ref": "refs/pull/4799/merge", "github.run_id": "3001"}),
+                    ("dispatch-1", {"github.workflow": workflow_name, "github.event_name": "workflow_dispatch",
+                                    "github.ref": "refs/heads/feature", "github.run_id": "3002"}),
+                ]
+                self.assertEqual(simulate_concurrency(events, group_template, cancel_expr), [])
+            with self.subTest(workflow=workflow_name, scenario="pr_runs_share_group_and_cancel_stale"):
+                events = [
+                    ("pr-1", {"github.workflow": workflow_name, "github.event_name": "pull_request",
+                              "github.ref": "refs/pull/4799/merge", "github.run_id": "4001"}),
+                    ("pr-2", {"github.workflow": workflow_name, "github.event_name": "pull_request",
+                              "github.ref": "refs/pull/4799/merge", "github.run_id": "4002"}),
+                ]
+                self.assertEqual(simulate_concurrency(events, group_template, cancel_expr), ["pr-1"])
             for event, expected in (("pull_request", True), ("push", False), ("workflow_dispatch", False)):
                 with self.subTest(workflow=workflow_name, event=event):
                     self.assertEqual(expression(cancel_expr, {"github.event_name": event}), expected)
+
+        # Shared-environment mutual exclusion stays intact on all 5 mutating dispatch jobs.
+        expected_shared_groups = {
+            "dev-ops-enablement": "shared-dev-owned-referral-business-journey",
+            "owned-referral-business-journey": "shared-dev-owned-referral-business-journey",
+            "shared-agency-acceptance": "shared-dev-agency-role-trip-locale",
+            "fleet-human-role-hosted": "shared-dev-fleet-human-role-hosted",
+            "shared-bureau-acceptance": "shared-dev-pax-bureau-acceptance",
+        }
+        for job, expected_group in expected_shared_groups.items():
+            with self.subTest(shared_env_job=job):
+                block = job_block(INTEG, job)
+                self.assertIn(f"group: {expected_group}", block)
+                self.assertIn("cancel-in-progress: false", block)
+
+    def test_event_entry_gates_restrict_unapproved_synchronize_to_fast_checks(self) -> None:
+        matrix = (
+            # (workflow, event_name, action, base_ref, draft, expected_full)
+            ("ci.yml", "pull_request", "opened", "dev", True, "false"),
+            ("ci.yml", "pull_request", "synchronize", "dev", True, "false"),
+            ("ci.yml", "pull_request", "reopened", "dev", True, "false"),
+            ("ci.yml", "pull_request", "synchronize", "dev", False, "false"),
+            ("ci.yml", "pull_request", "ready_for_review", "dev", False, "true"),
+            ("ci.yml", "pull_request", "opened", "dev", False, "true"),
+            ("ci.yml", "pull_request", "reopened", "dev", False, "true"),
+            ("ci.yml", "pull_request", "synchronize", "main", False, "true"),
+            ("ci.yml", "push", "", "main", None, "true"),
+            ("ci.yml", "workflow_dispatch", "", "dev", None, "true"),
+            ("ci-integ.yml", "pull_request", "opened", "dev", True, "false"),
+            ("ci-integ.yml", "pull_request", "synchronize", "dev", True, "false"),
+            ("ci-integ.yml", "pull_request", "reopened", "dev", True, "false"),
+            ("ci-integ.yml", "pull_request", "synchronize", "dev", False, "false"),
+            ("ci-integ.yml", "pull_request", "ready_for_review", "dev", False, "true"),
+            ("ci-integ.yml", "pull_request", "opened", "dev", False, "true"),
+            ("ci-integ.yml", "pull_request", "reopened", "dev", False, "true"),
+            ("ci-integ.yml", "push", "", "dev", None, "true"),
+            ("ci-integ.yml", "workflow_dispatch", "", "dev", None, "true"),
+        )
+        for workflow, event, action, base_ref, draft, expected_full in matrix:
+            with self.subTest(workflow=workflow, event=event, action=action, base=base_ref, draft=draft):
+                outputs = run_workflow_gate(
+                    workflow, event_name=event, event_action=action, base_ref=base_ref, pr_draft=draft,
+                )
+                self.assertEqual(outputs.get("run_full_ci"), expected_full)
+                ctx = {
+                    "github.event_name": event,
+                    "github.event.action": action,
+                    "github.base_ref": base_ref,
+                    "github.event.pull_request.draft": draft,
+                }
+                if workflow == "ci.yml":
+                    for job, (required_name, draft_name) in REQUIRED_CHECK_SPECS.items():
+                        name_expr = scalar(job_block(CI, job), "name", 4)
+                        expected_name = required_name if expected_full == "true" else draft_name
+                        self.assertEqual(expression(name_expr, ctx), expected_name, job)
+                else:
+                    name_expr = scalar(job_block(INTEG, "ci-integ"), "name", 4)
+                    expected_name = "ci-integ" if expected_full == "true" else "ci-integ (draft checkpoint)"
+                    self.assertEqual(expression(name_expr, ctx), expected_name)
 
     def test_workspace_package_deduplication_preserves_full_coverage(self) -> None:
         ci_fast = job_block(CI, "product_fast_checks")
@@ -237,12 +432,14 @@ class StaticCheckOwnershipTests(unittest.TestCase):
         integ_block = job_block(INTEG, "ci-integ")
         self.assertEqual(scalar(integ_block, "if", 4), "always()")
         integ_script = step_block(integ_block, "Aggregate").split("        run: |\n", 1)[1]
-        for event, draft, run_full_ci, should_pass in (
-            ("pull_request", "true", "false", True),
-            ("pull_request", "false", "false", False),
-            ("push", "", "false", False),
-            ("workflow_dispatch", "", "false", False),
-            ("pull_request", "false", "", False),
+        for event, action, draft, run_full_ci, should_pass in (
+            ("pull_request", "opened", "true", "false", True),
+            ("pull_request", "synchronize", "false", "false", True),
+            ("pull_request", "ready_for_review", "false", "false", False),
+            ("pull_request", "opened", "false", "false", False),
+            ("push", "", "", "false", False),
+            ("workflow_dispatch", "", "", "false", False),
+            ("pull_request", "ready_for_review", "false", "", False),
         ):
             values = {key: "success" for key in re.findall(r"\$\{\{ ([\w.-]+) \}\}", integ_script)}
             values.update({
@@ -251,50 +448,63 @@ class StaticCheckOwnershipTests(unittest.TestCase):
                 "needs.changes.outputs.orchestrator": "false",
                 "needs.changes.outputs.scope": "product",
                 "github.event_name": event,
+                "github.event.action": action,
                 "github.event.pull_request.draft": draft,
             })
             rendered = re.sub(r"\$\{\{ ([\w.-]+) \}\}", lambda m: values[m.group(1)], integ_script)
-            with self.subTest(workflow="ci-integ", event=event, draft=draft, run_full_ci=run_full_ci):
+            with self.subTest(workflow="ci-integ", event=event, action=action, draft=draft, run_full_ci=run_full_ci):
                 result = subprocess.run(["bash", "-e", "-c", rendered], capture_output=True, text=True)
                 self.assertEqual(result.returncode == 0, should_pass, result.stdout + result.stderr)
 
         smoke_block = job_block(CI, "smoke-acceptance")
         self.assertEqual(scalar(smoke_block, "if", 4), "always()")
         smoke_script = step_block(smoke_block, "Aggregate scoped smoke gate").split("        run: |\n", 1)[1]
-        for event, draft, run_full_ci, smoke_result, should_pass in (
-            ("pull_request", "true", "false", "skipped", True),
-            ("pull_request", "false", "false", "skipped", False),
-            ("push", "", "false", "skipped", False),
-            ("workflow_dispatch", "", "false", "skipped", False),
-            ("pull_request", "false", "", "skipped", False),
-            ("pull_request", "false", "true", "cancelled", False),
-            ("pull_request", "false", "true", "skipped", False),
-            ("pull_request", "false", "true", "failure", False),
-            ("pull_request", "false", "true", "success", True),
+        for event, action, base_ref, draft, run_full_ci, smoke_result, should_pass in (
+            ("pull_request", "opened", "dev", "true", "false", "skipped", True),
+            ("pull_request", "synchronize", "dev", "false", "false", "skipped", True),
+            ("pull_request", "synchronize", "main", "false", "false", "skipped", False),
+            ("pull_request", "ready_for_review", "dev", "false", "false", "skipped", False),
+            ("push", "", "main", "", "false", "skipped", False),
+            ("workflow_dispatch", "", "dev", "", "false", "skipped", False),
+            ("pull_request", "ready_for_review", "dev", "false", "", "skipped", False),
+            ("pull_request", "ready_for_review", "dev", "false", "true", "cancelled", False),
+            ("pull_request", "ready_for_review", "dev", "false", "true", "skipped", False),
+            ("pull_request", "ready_for_review", "dev", "false", "true", "failure", False),
+            ("pull_request", "ready_for_review", "dev", "false", "true", "success", True),
         ):
             env = {
                 **os.environ,
                 "SCOPE_RESULT": "success",
                 "RUN_FULL_CI": run_full_ci,
                 "EVENT_NAME": event,
+                "EVENT_ACTION": action,
+                "BASE_REF": base_ref,
                 "PR_DRAFT": draft,
                 "PRODUCT_REQUIRED": "true",
                 "PRODUCT_SMOKE_RESULT": smoke_result,
             }
-            with self.subTest(workflow="ci.yml", event=event, draft=draft,
+            with self.subTest(workflow="ci.yml", event=event, action=action, base=base_ref, draft=draft,
                               run_full_ci=run_full_ci, smoke_result=smoke_result):
                 result = subprocess.run(["bash", "-e", "-c", smoke_script], capture_output=True, text=True, env=env)
                 self.assertEqual(result.returncode == 0, should_pass, result.stdout + result.stderr)
 
     def test_draft_checkpoint_never_reports_the_required_integration_name(self) -> None:
-        # A draft's ci-integ exits 0 without running the suite.
+        # Draft and dev synchronize runs exit 0 without running the suite.
         name = scalar(job_block(INTEG, "ci-integ"), "name", 4)
-        for draft, expected in ((True, "ci-integ (draft checkpoint)"),
-                                (False, "ci-integ"),
-                                (None, "ci-integ")):  # push and dispatch have no PR
-            with self.subTest(draft=draft):
-                self.assertEqual(
-                    expression(name, {"github.event.pull_request.draft": draft}), expected)
+        for event, action, draft, expected in (
+            ("pull_request", "opened", True, "ci-integ (draft checkpoint)"),
+            ("pull_request", "synchronize", False, "ci-integ (draft checkpoint)"),
+            ("pull_request", "ready_for_review", False, "ci-integ"),
+            ("push", "", None, "ci-integ"),
+            ("workflow_dispatch", "", None, "ci-integ"),
+        ):
+            ctx = {
+                "github.event_name": event,
+                "github.event.action": action,
+                "github.event.pull_request.draft": draft,
+            }
+            with self.subTest(event=event, action=action, draft=draft):
+                self.assertEqual(expression(name, ctx), expected)
 
     def test_ui_e2e_jobs_gate_on_post_approval_full_ci_without_double_wait(self) -> None:
         ui_jobs = re.findall(r"^  (ui-[\w-]+):$", INTEG, re.MULTILINE)
@@ -311,10 +521,22 @@ class StaticCheckOwnershipTests(unittest.TestCase):
     def test_required_names_and_environment_distinct_suites_remain(self) -> None:
         for job, (required_name, draft_name) in REQUIRED_CHECK_SPECS.items():
             expr = scalar(job_block(CI, job), "name", 4)
-            for draft, expected in ((True, draft_name), (False, required_name), (None, required_name)):
-                with self.subTest(job=job, draft=draft):
-                    self.assertEqual(
-                        expression(expr, {"github.event.pull_request.draft": draft}), expected)
+            for event, action, base_ref, draft, expected in (
+                ("pull_request", "opened", "dev", True, draft_name),
+                ("pull_request", "synchronize", "dev", False, draft_name),
+                ("pull_request", "ready_for_review", "dev", False, required_name),
+                ("pull_request", "synchronize", "main", False, required_name),
+                ("push", "", "main", None, required_name),
+                ("workflow_dispatch", "", "dev", None, required_name),
+            ):
+                ctx = {
+                    "github.event_name": event,
+                    "github.event.action": action,
+                    "github.base_ref": base_ref,
+                    "github.event.pull_request.draft": draft,
+                }
+                with self.subTest(job=job, event=event, action=action, base=base_ref, draft=draft):
+                    self.assertEqual(expression(expr, ctx), expected)
         for workflow, jobs in ((CI, ("product_root_unit", "product_api_unit", "product_smoke_acceptance")),
                                (INTEG, ("unit-image", "unit-shard", "unit", "integration", "iam-negative-matrix", "ci-integ"))):
             for job in jobs:

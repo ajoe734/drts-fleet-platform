@@ -22,7 +22,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -113,11 +113,13 @@ jobs:
         name: Determine whether full CI should run
         env:
           EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          BASE_REF: ${{ github.base_ref }}
           PR_DRAFT: ${{ github.event.pull_request.draft }}
         run: |
-          if [ "$EVENT_NAME" = "pull_request" ] && [ "$PR_DRAFT" = "true" ]; then
+          if [ "$EVENT_NAME" = "pull_request" ] && { [ "$PR_DRAFT" = "true" ] || { [ "$BASE_REF" = "dev" ] && [ "$EVENT_ACTION" = "synchronize" ]; }; }; then
             echo "run_full_ci=false" >> "$GITHUB_OUTPUT"
-            echo "Draft PR: running fast checks only; full CI starts after same-SHA review approval."
+            echo "Unapproved PR head (draft or dev synchronize): running fast checks only; full CI starts after same-SHA review approval."
           else
             echo "run_full_ci=true" >> "$GITHUB_OUTPUT"
           fi
@@ -137,7 +139,7 @@ jobs:
             --github-output "$GITHUB_OUTPUT"
 
   commit-trailers:
-    name: ${{ github.event.pull_request.draft && 'Commit trailers (draft fast check)' || 'Commit trailers' }}
+    name: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.draft || (github.base_ref == 'dev' && github.event.action == 'synchronize'))) && 'Commit trailers (draft fast check)' || 'Commit trailers' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -268,7 +270,7 @@ jobs:
         run: ./scripts/ci/check-no-real-institutions.sh
 
   runtime-mirror-guard:
-    name: ${{ github.event.pull_request.draft && 'Runtime mirror guard (draft fast check)' || 'Runtime mirror guard' }}
+    name: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.draft || (github.base_ref == 'dev' && github.event.action == 'synchronize'))) && 'Runtime mirror guard (draft fast check)' || 'Runtime mirror guard' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -994,7 +996,7 @@ jobs:
           retention-days: 7
 
   smoke-acceptance:
-    name: ${{ github.event.pull_request.draft && 'Smoke acceptance (draft fast check)' || 'Smoke acceptance' }}
+    name: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.draft || (github.base_ref == 'dev' && github.event.action == 'synchronize'))) && 'Smoke acceptance (draft fast check)' || 'Smoke acceptance' }}
     needs: [scope, product_smoke_acceptance, voice-audio-d1]
     # Stays `always()`, although a cancelled run then still waits for a runner
     # to schedule this job. Smoke acceptance is a required check on dev, and
@@ -1009,17 +1011,19 @@ jobs:
           SCOPE_RESULT: ${{ needs.scope.result }}
           RUN_FULL_CI: ${{ needs.scope.outputs.run_full_ci }}
           EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          BASE_REF: ${{ github.base_ref }}
           PR_DRAFT: ${{ github.event.pull_request.draft }}
           PRODUCT_REQUIRED: ${{ needs.scope.outputs.product }}
           PRODUCT_SMOKE_RESULT: ${{ needs.product_smoke_acceptance.result }}
         run: |
           [ "$SCOPE_RESULT" = "success" ] || { echo "Change scope classification failed"; exit 1; }
           if [ "$RUN_FULL_CI" != "true" ]; then
-            if [ "$EVENT_NAME" = "pull_request" ] && [ "$PR_DRAFT" = "true" ]; then
-              echo "Draft PR fast checks passed; full CI starts only after same-SHA review approval."
+            if [ "$EVENT_NAME" = "pull_request" ] && { [ "$PR_DRAFT" = "true" ] || { [ "$BASE_REF" = "dev" ] && [ "$EVENT_ACTION" = "synchronize" ]; }; }; then
+              echo "Pre-approval fast checks passed; full CI starts only after same-SHA review approval."
               exit 0
             fi
-            echo "::error::Full CI was skipped or did not complete on a non-draft event."
+            echo "::error::Full CI was skipped or did not complete on a full-CI event."
             exit 1
           fi
           if [ "$PRODUCT_REQUIRED" = "true" ]; then
