@@ -1,7 +1,6 @@
 "use client";
 
-import { usePassengerLocale } from "../../lib/i18n";
-import { trialT as zhTW, enUS } from "./translations";
+import { usePassengerMessages } from "../../lib/i18n";
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -59,8 +58,7 @@ async function trialAccountCanBook() {
  * opens booking. Every step uses the ordinary passenger APIs.
  */
 export function TrialEntry() {
-  const { locale } = usePassengerLocale();
-  const trialT = locale === "en-US" ? enUS : zhTW;
+  const { trial: trialT } = usePassengerMessages();
 
   const router = useRouter();
   const review = useReviewDemo();
