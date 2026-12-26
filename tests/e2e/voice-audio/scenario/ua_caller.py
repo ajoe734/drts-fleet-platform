@@ -28,6 +28,40 @@ LOUD_RMS = 300
 ONSET_FRAMES = 3
 QUIET_FRAMES = 35
 SNAPSHOT_FRAMES = 25
+DTMF_DIGITS = frozenset("0123456789#*")
+DEFAULT_DTMF_DURATION_MS = 160
+MIN_DTMF_DURATION_MS = 40
+MAX_DTMF_DURATION_MS = 2000
+
+
+def validate_dtmf(command):
+    digit = command.get("digit")
+    if not isinstance(digit, str) or len(digit) != 1 or digit not in DTMF_DIGITS:
+        raise ValueError("invalid dtmf digit")
+    duration_ms = command.get("duration_ms", DEFAULT_DTMF_DURATION_MS)
+    if (
+        isinstance(duration_ms, bool)
+        or not isinstance(duration_ms, int)
+        or duration_ms < MIN_DTMF_DURATION_MS
+        or duration_ms > MAX_DTMF_DURATION_MS
+    ):
+        raise ValueError("invalid dtmf duration_ms")
+    after_speech_id = command.get("after_speech_id")
+    if after_speech_id is not None and (
+        isinstance(after_speech_id, bool)
+        or not isinstance(after_speech_id, int)
+        or after_speech_id < 1
+    ):
+        raise ValueError("invalid after_speech_id")
+    return digit, duration_ms, after_speech_id
+
+
+def send_dtmf(call, digit, duration_ms):
+    param = pj.CallSendDtmfParam()
+    param.method = pj.PJSUA_DTMF_METHOD_RFC2833
+    param.digits = digit
+    param.duration = duration_ms
+    call.sendDtmf(param)
 
 
 def now_us():
@@ -71,6 +105,7 @@ class SpeechDetector:
         self.loud = []
         self.quiet = 0
         self.unreported = 0
+        self.completed_ids = set()
 
     def frame(self, pcm, at_us):
         loud = rms(pcm) >= LOUD_RMS
@@ -96,6 +131,7 @@ class SpeechDetector:
             return
         spoken = self.speech[: len(self.speech) - self.quiet]
         self.speech = None
+        self.completed_ids.add(self.count)
         self.report("speech_ended", at_us, id=self.count, pcm=b"".join(spoken))
 
 
@@ -172,6 +208,8 @@ def run(directory, call_id, output, snapshots):
                 if command["type"] == "play":
                     pcm = mix(load_clip(command), [load_clip(item) for item in command["overlays"]])
                     port.clips.append((command["sha256"], pcm))
+                elif command["type"] == "dtmf":
+                    commands.put(("dtmf", *validate_dtmf(command)))
                 elif command["type"] == "hangup":
                     break
                 else:
@@ -203,7 +241,8 @@ def run(directory, call_id, output, snapshots):
         options.opt.customCallId = call_id
         calling_us = now_us()
         call.makeCall(TARGET, options)
-        report("calling", calling_us, call_id=call.getInfo().callIdString, ua_version=UA_VERSION)
+        active_call_id = call.getInfo().callIdString
+        report("calling", calling_us, call_id=active_call_id, ua_version=UA_VERSION)
         flush()
         wait(endpoint, lambda: call.ended or call.answered and call.audio_ready, "answer and audio", 20)
         silent = set()
@@ -214,6 +253,8 @@ def run(directory, call_id, output, snapshots):
             media.startTransmit(port)
             silent = {"ua_to_pbx_rtp", "pbx_to_ua_rtp"}
             threading.Thread(target=read_commands, daemon=True).start()
+        dtmf_until_us = 0
+        hangup_pending = False
         while not call.ended:
             endpoint.libHandleEvents(10)
             if silent and not call.ended:
@@ -226,10 +267,35 @@ def run(directory, call_id, output, snapshots):
             flush()
             if port.invalid_frame:
                 raise ValueError("unexpected PCM callback frame size")
-            if not commands.empty():
+            while not commands.empty():
                 command = commands.get()
                 if isinstance(command, Exception):
                     raise command
+                if isinstance(command, tuple) and command[0] == "dtmf":
+                    _, digit, duration_ms, after_speech_id = command
+                    if call.ended or not call.isActive():
+                        raise ValueError("dtmf requested on inactive call")
+                    if after_speech_id is not None and (
+                        after_speech_id not in port.detector.completed_ids
+                        or (port.detector.speech is not None and port.detector.count == after_speech_id)
+                    ):
+                        raise ValueError("dtmf requested before notice speech completed")
+                    started_us = now_us()
+                    send_dtmf(call, digit, duration_ms)
+                    dtmf_until_us = max(dtmf_until_us, started_us + duration_ms * 1000)
+                    fields = {
+                        "call_id": active_call_id,
+                        "digit": digit,
+                        "duration_ms": duration_ms,
+                        "started_us": started_us,
+                    }
+                    if after_speech_id is not None:
+                        fields["after_speech_id"] = after_speech_id
+                    report("dtmf_sent", now_us(), **fields)
+                    flush()
+                elif command == "hangup":
+                    hangup_pending = True
+            if hangup_pending and now_us() >= dtmf_until_us:
                 hang_up(endpoint, call)
                 wait(endpoint, lambda: call.ended, "disconnect", 4)
         ended_us = now_us()
