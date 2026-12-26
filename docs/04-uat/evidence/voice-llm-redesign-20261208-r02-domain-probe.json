@@ -1,0 +1,55 @@
+{
+  "source_commit": "56aa5fa16f571559016e13d3b6448fb303658cfc",
+  "source_path": "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts",
+  "source_sha256": "ceb3618059035380f889cd577557cfac535f739c20a38add4166fbcab302138d",
+  "runtime": "v24.22.3",
+  "evidence_kind": "production_domain_port_consumer_probe_with_controlled_upstream_and_io",
+  "limits": "No real DB, OTP, PSP, telephone, or full confirmation transaction was executed. Only the real domain ports handlers/effects were exercised.",
+  "recovered_confirmation_replay": {
+    "expected_new_case_effect_calls": 0,
+    "observed": {
+      "createCaseCalls": 2,
+      "refundCalls": 0,
+      "cancelCalls": 0,
+      "otpCalls": 0
+    },
+    "returned_case_refs": [
+      "new-case-1",
+      "new-case-2"
+    ]
+  },
+  "identity_cross_request": {
+    "begin_outcome": "ok",
+    "complete_outcome": "rejected",
+    "complete_error": "IDENTITY_REQUIRED",
+    "observed": {
+      "createCaseCalls": 0,
+      "refundCalls": 0,
+      "cancelCalls": 0,
+      "otpCalls": 0
+    },
+    "note": "Second port instance matches controller per-request construction; injected OTP boundary never called."
+  },
+  "refund_policy_limit_removed": {
+    "current_runtime_mapping": {},
+    "prior_proposal_limit": 500,
+    "expected_refund_effect_calls": 0,
+    "observed": {
+      "createCaseCalls": 0,
+      "refundCalls": 1,
+      "cancelCalls": 0,
+      "otpCalls": 0
+    },
+    "outcome": "ok"
+  },
+  "cancellation_read_failure": {
+    "expected_cancel_effect_calls": 0,
+    "observed": {
+      "createCaseCalls": 0,
+      "refundCalls": 0,
+      "cancelCalls": 1,
+      "otpCalls": 0
+    },
+    "outcome": "ok"
+  }
+}
