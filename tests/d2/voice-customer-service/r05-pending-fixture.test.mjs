@@ -1577,6 +1577,9 @@ async function withProduct(run) {
     ({ name } = rows[0]);
     admin = connect({ database: name });
     const product = productRights(rows[0].schemas);
+    // The API sets no time limits on its connections (database.service.ts).
+    // The harness does, and would fail a waiting answer without the fixture.
+    pool.options.options = undefined;
     await reconnectAs(pool, {
       database: name,
       ...(await createLogin(admin, apiRole, product)),
@@ -2042,20 +2045,21 @@ async function answerCall(channelId, dnis) {
           media.send(voice(200));
           await sleep(75);
           return media.send("FLUSH_MEDIA");
-        case "asks for a tool while the caller speaks, and plays the old output again":
+        case "asks for a tool while the caller speaks, and plays more old output":
         case "asks for a tool while the caller speaks":
           void say(3000);
           await once(source, "flushed");
           await sleep(15);
           void tool("get_operation_status", { operation_ref: operation });
           await sleep(55);
-          if (wrong.endsWith("again")) media.send(saidLast);
+          // Nobody has heard this part of it before.
+          if (wrong.endsWith("old output")) media.send(voiceOf(0, 200));
           return;
         case "announces the old response again and plays it on": {
           void say(3000);
           const old = speaking;
           await once(source, "flushed");
-          await sleep(40);
+          await sleep(240);
           receive("response.created", { response: { id: old } });
           await sleep(60);
           return media.send(voice(200));
@@ -2737,21 +2741,15 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
         }
 
         // It was there before the answer. Then it does not matter what it does.
-        const early = await bystander(
-          [
-            sql.writeConfirmation,
-            sql.writeProposal,
-            sql.writeSession,
-            sql.writeIntent,
-          ],
-          {
-            before: [sql.lockSession, sql.lockProposal, sql.share],
-            async meanwhile() {
-              await sleep(400);
-              fixture.onApiRequest(answer);
-            },
+        const refusal = likeARefusal(sql, (turn += 1));
+        const begun = refusal.indexOf(sql.share) + 1;
+        const early = await bystander(refusal.slice(begun), {
+          before: refusal.slice(0, begun),
+          async meanwhile() {
+            await sleep(400);
+            fixture.onApiRequest(answer);
           },
-        );
+        });
         assert.equal(await early.ended, LOCK_TIMEOUT);
         assert.equal(await locksHeld(h), 1);
         fixture.onApiFailure({ tool_name: answer.tool_name });
@@ -2840,6 +2838,8 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
           [share, writeProposal, writeSession, writeIntent],
           [
             share,
+            lockProposal,
+            lockSession,
             sql.lockConfirmation,
             writeProposal,
             writeSession,
@@ -3086,9 +3086,8 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
       withProduct(async ({ h, serviceFile, admin, role }) => {
         const database = hostedR05Database({ serviceFile });
         const pool = h.read();
-        const { options } = pool.options;
         let turn = 0;
-        for (const { fixtureHas, productHas = options } of [
+        for (const { fixtureHas, productHas } of [
           { fixtureHas: "lock_timeout = '100ms'" },
           { fixtureHas: "statement_timeout = '300ms'" },
           { fixtureHas: "idle_in_transaction_session_timeout = '20ms'" },
@@ -3111,7 +3110,17 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
           try {
             assert.equal(await readinessOf(database, call, channel), null);
             fixture.bindChannel(channel);
-            assert.equal(await fixture.stagePending(call.proposal), true, what);
+            // The replacement may be busy for a moment.
+            const busy = await pool.connect();
+            await busy.query(
+              `BEGIN; SELECT 1 FROM voice.intent
+               WHERE voice_session_id = '${call.sid}' FOR UPDATE`,
+            );
+            const staging = fixture.stagePending(call.proposal);
+            await sleep(600);
+            await busy.query("ROLLBACK");
+            busy.release();
+            assert.equal(await staging, true, what);
             // Meanwhile the call goes on, as it does while the caller speaks.
             await pool.query(
               "UPDATE voice.session SET updated_at = now() WHERE voice_session_id = $1",
@@ -3397,7 +3406,7 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
       "plays old output and drops that as well",
       "plays old output until the provider answers",
       "announces the old response again and plays it on",
-      "asks for a tool while the caller speaks, and plays the old output again",
+      "asks for a tool while the caller speaks, and plays more old output",
       "plays the old output again after a new response began",
     ].map((worker) => ({
       worker,
