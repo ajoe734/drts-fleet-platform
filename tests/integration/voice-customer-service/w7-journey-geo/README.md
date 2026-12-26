@@ -39,7 +39,12 @@ B11 的跨產品變更、強制 preflight 與後續追蹤紀錄已由 `w7-r03-re
   目前只有 `w7-r03-journey-geo`、`w7-r03-confirmation-continuity` 與 `w7-r03-rebook` 符合。
 - `hosted_assertions_passed`：該項在託管 PostgreSQL 通過，但沒有留下讀回檔。
 - 案例層的 `probe_status` 與 `assertions_execution_status` 取所引用測試中最弱的一級。
-  加入只有斷言的測試後，14 案因此標為 `hosted_assertions_passed`，原 W7 probe 的讀回仍在。
+  任何一項引用測試沒有託管標籤時，案例層為 `not_run`，其他測試的標籤與舊 run 仍有效。
+- 目前 13 案因含有只有斷言的測試而標為 `hosted_assertions_passed`，原 W7 probe 的讀回仍在。
+  VA-S05 為 `not_run`：引用的 13 項中，七項舊測試有標籤，DEV-7 的六項沒有。
+- 驗證器的 `check_labels` 目前略過沒有標籤的 W7 引用，所以不會擋下「新測試無標籤、案例層卻寫通過」。
+  本索引第一次加入 DEV-7 測試時就犯了這個錯，由審查發現。驗證器不在 DEV-7 的寫入範圍，修改建議見
+  [DEV-7](#dev-7-補上的-s05-授權測試)。
 - 33 案的 `status` 都是 `partial_existing_evidence`。兩種標籤都不是整案通過。
 
 ### 綁定的託管執行
@@ -132,11 +137,12 @@ DEV-7 修改了 `w7-r03-journey-geo.integration.test.ts`，所以上方命令在
 | 不變（對照）            | `succeeded`，一張訂單、一張收據，確認為 `consumed` | 查詢與取消成功；退款通過授權，由政策回 `REFUND_NOT_ELIGIBLE`                    |
 | 兩種 grant 到期         | 同對照                                             | 查詢、退款、準備取消，以及確認已回讀的取消，都回 `RESOURCE_NOT_ACCESSIBLE`      |
 | 兩種 grant 撤銷         | 同對照                                             | 同上                                                                            |
-| 呼叫方憑證只剩讀取      | 同對照                                             | 查詢仍可；退款、取消與受理新命令都回 `VOICE_UNAUTHORIZED_SCOPE`                 |
+| 改用新簽發的唯讀憑證    | 同對照                                             | 查詢仍可；退款、取消與受理新命令都回 `VOICE_UNAUTHORIZED_SCOPE`                 |
 | 通話改屬另一個營運單位  | `rejected`／`VOICE_SCOPE_FORBIDDEN`，沒有訂單      | 舊憑證的工具呼叫都回 `VOICE_SCOPE_DENIED`，受理新命令回 `VOICE_SCOPE_FORBIDDEN` |
 | 通話所屬的 scope 被撤銷 | `rejected`／`VOICE_QUALIFICATION_STALE`，沒有訂單  | 同上                                                                            |
 
 - 規格沒有定義 caller scope。這裡分成呼叫方憑證的權限、通話所屬的 resource scope，以及該 scope 的有效狀態，各測一項。
+- 唯讀憑證是另外簽發的一張。原本的完整憑證沒有被撤銷，該項也沒有再使用它，所以不能證明舊憑證失效。
 - 每項都重讀命令、收據、確認、intent、session、訂單與工作項目。再次執行，以及成功案例再次送出受理時，
   `voice`、`ops`、`crm`、`admin` 四個 schema 的每一列都不變。
 - 被拒絕的操作同樣不改變任何一列。唯一例外是命令完成後確認已回讀的取消：它留下一筆
@@ -156,16 +162,22 @@ DEV-7 修改了 `w7-r03-journey-geo.integration.test.ts`，所以上方命令在
 
 | 驗收項或 finding               | 原始碼                                                               | 舊→新結果                                                                   | 命令與證據                                                                | 未驗項                           |
 | ------------------------------ | -------------------------------------------------------------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------- | -------------------------------- |
-| 受理後改變授權，已受理命令收斂 | `VoiceBookingCommandService.validate`、`VoiceCommandRunnerService`   | 沒有測試 → 六項通過。讓執行端也要求 grant 時，到期與撤銷兩項失敗            | 本機 PostgreSQL 16.4：該檔 31 項通過、0 略過，`logs/full-31.log`          | 託管 run，見下方                 |
+| 受理後改變授權，已受理命令收斂 | `VoiceBookingCommandService.validate`、`VoiceCommandRunnerService`   | 沒有測試 → 六項通過。讓執行端也要求 grant 時，到期與撤銷兩項失敗            | 本機 PostgreSQL 16.4：該檔 31 項通過、0 略過，`round2/w7-journey-geo.log` | 託管 run，見下方                 |
 | 失去授權後的新操作被拒絕       | `listActiveIdentityGrants`、`assertVoiceCapabilityScope`、提交時重驗 | 沒有測試 → 通過。分別移除到期、撤銷、憑證權限與提交時檢查，對應測試都會失敗 | `logs/mut-*.log`：九種修改各有測試失敗，未修改的對照組六項通過            | 退款的確認；真人接手後的退款     |
 | 重播不重複寫入                 | `VoiceCommandRunnerService.execute`                                  | 移除終態直接回放後，六項都失敗                                              | 同上                                                                      | 兩個執行端同時執行同一命令       |
-| owner 與 lease 拒絕            | 既有測試、`w7-r03-handoff-recovery`                                  | 不變                                                                        | 本機：`w7-r03-handoff-recovery` 18 項通過，`logs/handoff-recovery-18.log` | 無                               |
+| owner 與 lease 拒絕            | 既有測試、`w7-r03-handoff-recovery`                                  | 不變                                                                        | 本機：`w7-r03-handoff-recovery` 18 項通過，`round2/handoff-recovery.log`  | 無                               |
 | 舊 grant 跨 scope 使用         | `VoiceBookingAuthorizationService`                                   | 缺陷重現：先前行程被取消為 v2                                               | 上述 patch、`logs/defect.log`                                             | 產品修正與修正後的測試，交回原卡 |
 
 證據在主要 checkout 的 `.local/vcs-journeyqa-001-dev-7/`，未進版本庫。本機結果來自本 VM 的私有 PostGIS 容器，
 沒有啟動產品服務或 Compose，也不能取代託管結果。本機為縮短時間，以單一 `psql` 套用退款測試的 migration。
+`round2/` 的兩份紀錄來自本卡 `74245c5639a84165b83bbd8b911791abd7f3d45c` 與 `origin/dev`
+`2ee7146f06ad7bf87180030e0484f78dbed58a8f` 的試合併，測試檔與本版相同。`logs/` 是較早的執行，當時測試檔尚未提交，
+只作為修改產品碼後測試會失敗的紀錄。
+
 託管結果以本卡 PR 的 `ci-integ` 為準，選檔沿用 `*r03-*.integration.test.ts`。取得後由 VCS-JOURNEYQA-001 在帳本
-`r03_runs` 記錄 run、attempt 與案例數，再為索引加上標籤。資料庫證據只計 D1。F4、真實語音與原卡四個驗收鍵仍待驗。
+`r03_runs` 記錄 run、attempt 與案例數，為六項加上標籤，再提升 VA-S05 的案例層標籤。同時應套用
+`round2/validator-unlabelled-w7.patch`：它讓沒有任何標籤的 W7 引用也算入最弱一級。以它檢查 `74245c563` 的索引會
+拒絕 VA-S05，檢查本版則通過。資料庫證據只計 D1。F4、真實語音與原卡四個驗收鍵仍待驗。
 
 ### 查過但不引用的測試
 
