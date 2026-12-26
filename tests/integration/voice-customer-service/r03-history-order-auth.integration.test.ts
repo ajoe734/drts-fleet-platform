@@ -3320,10 +3320,14 @@ describe.skipIf(!connectionString)(
           },
         );
 
-        it.each(["an earlier call", "the call itself"])(
-          "needs the stored brand and operating unit of an order made by %s, also in a scope that never changed",
-          async (maker) => {
-            const scope = await newScope({ tenantId: null });
+        it.each<[string, string | null]>([
+          ["an earlier call", null],
+          ["an earlier call", "unit_a"],
+          ["the call itself", "unit_a"],
+        ])(
+          "needs the stored brand and operating unit of an order made by %s for unit %s, also in a scope that never changed",
+          async (maker, operatingUnitId) => {
+            const scope = await newScope({ tenantId: null, operatingUnitId });
             const phone = newPhone();
             const { call, orderId } =
               maker === "the call itself"
@@ -3334,7 +3338,7 @@ describe.skipIf(!connectionString)(
                   };
             const read = () =>
               outcome(call, "get_booking", { booking_ref: orderId });
-            const { brandId, operatingUnitId } = scope;
+            const { brandId } = scope;
             const receiptOf = async (brand: string) => {
               const intentId = randomUUID();
               await pool.query(
@@ -3362,7 +3366,7 @@ describe.skipIf(!connectionString)(
               {},
               { brandId },
               { operatingUnitId },
-              { brandId, operatingUnitId: null },
+              { brandId, operatingUnitId: operatingUnitId ? null : "unit_b" },
               { brandId: "brand_before", operatingUnitId },
             ]) {
               await states(owner);
