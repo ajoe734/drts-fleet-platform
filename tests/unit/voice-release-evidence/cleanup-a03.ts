@@ -24,9 +24,9 @@ export function runCleanup(args: string[], cwd = process.cwd()) {
       stderr: '{"error":"invalid_or_mismatched_sha"}\n',
     };
   try {
-    const { files, binaryAssets } = readSnapshot(sha, cwd);
+    const { files, assets } = readSnapshot(sha, cwd);
     const inventory = auditInventory(files);
-    const references = auditReferences(files);
+    const references = auditReferences(files, assets);
     const issues = [...inventory.issues, ...references.issues];
     const report = {
       sha,
@@ -34,7 +34,7 @@ export function runCleanup(args: string[], cwd = process.cwd()) {
       independent_review_required: true,
       full_acceptance_pass_credit: false,
       textFiles: files.size,
-      binaryAssets,
+      binaryAssets: assets.length,
       inventoryFile,
       dispositionFile,
       manifestFile,

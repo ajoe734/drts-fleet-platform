@@ -13,6 +13,7 @@ export function readSnapshot(sha: string, cwd: string) {
         cwd,
         env: {
           PATH: process.env.PATH,
+          GIT_ALLOW_PROTOCOL: "",
           GIT_NO_LAZY_FETCH: "1",
           GIT_CONFIG_NOSYSTEM: "1",
           GIT_CONFIG_GLOBAL: "/dev/null",
@@ -32,7 +33,7 @@ export function readSnapshot(sha: string, cwd: string) {
     .split("\0");
   if (entries.pop() !== "") throw new Error("truncated_tree");
   const files = new Map<string, string>();
-  let binaryAssets = 0;
+  const assets: string[] = [];
   const batch: { file: string; oid: string; size: number }[] = [];
   let bytes = 0;
   function flush() {
@@ -60,7 +61,7 @@ export function readSnapshot(sha: string, cwd: string) {
           )
         )
           throw new Error("binary_source");
-        binaryAssets++;
+        assets.push(file);
       } else {
         files.set(file, utf8.decode(contents));
       }
@@ -78,7 +79,7 @@ export function readSnapshot(sha: string, cwd: string) {
     bytes += size;
   }
   flush();
-  if (files.size + binaryAssets !== entries.length || !files.size)
+  if (files.size + assets.length !== entries.length || !files.size)
     throw new Error("incomplete_tree");
-  return { files, binaryAssets };
+  return { files, assets };
 }

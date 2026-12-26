@@ -202,7 +202,10 @@ function classify(
   if (node) {
     // Trivia preceding a real token (including EOF), never // inside a URL.
     if (offset < node.getStart(source)) return "comment";
-    if (guardLiteral(file, node)) return "regression_guard";
+    if (guardLiteral(file, node))
+      return file === "tests/unit/voice-customer-service/auth.test.ts"
+        ? "otp_fixture"
+        : "regression_guard";
     if (
       file === "tests/unit/voice-release-evidence/cleanup-a03-references.ts"
     ) {
@@ -377,7 +380,10 @@ function registrations(source: ts.SourceFile, issues: string[]) {
   return registered;
 }
 
-export function auditReferences(files: ReadonlyMap<string, string>) {
+export function auditReferences(
+  files: ReadonlyMap<string, string>,
+  assets: readonly string[] = [],
+) {
   const references: Reference[] = [];
   const issues: string[] = [];
   const sources = new Map([...files].filter(([file]) => sourceFile.test(file)));
@@ -447,7 +453,7 @@ export function auditReferences(files: ReadonlyMap<string, string>) {
   for (const action of actions)
     if (pbxRegistrations.filter((r) => r.action === action).length !== 1)
       issues.push("pbx_registration:" + action);
-  for (const [file, text] of files) {
+  for (const file of [...files.keys(), ...assets]) {
     const pathRule = rules.find(
       ([rule, pattern]) => rule !== "route" && pattern.test(file),
     );
@@ -459,6 +465,8 @@ export function auditReferences(files: ReadonlyMap<string, string>) {
         kind: "retired_path",
         rule: pathRule[0],
       });
+  }
+  for (const [file, text] of files) {
     let source: ts.SourceFile | undefined;
     let line = 1;
     let start = 0;

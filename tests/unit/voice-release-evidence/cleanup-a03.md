@@ -1,0 +1,47 @@
+# VA-A03 單一提交離線核對
+
+供 [完成清單](../../../docs/01-product/drts-finish-line-20261226.md) 的 F20 電話叫車流程核對舊入口與資料正確性。`VCS-RELEASE-001-DEV-6` 交回 `VCS-RELEASE-001`。依據為 [53 項盤點](../../../docs/03-runbooks/voice-architecture-inventory-and-selective-refactoring.md) §4–6、§8、[清理證據](../../../docs/03-runbooks/voice-customer-service-cleanup-evidence.md) §2、§3、§7 和 [候選選取規則](../../../docs/04-uat/voice-customer-service-release-candidate.md) §1。
+
+## 重跑
+
+在含檢查器與既有相依的可信 repo 根目錄，使用 Node 22。`SHA` 填本機已取得的完整 40 位小寫 commit SHA。`EXPECTED_SHA` 從獨立交接紀錄取得。只有一個來源時可省略整段 `--expect "$EXPECTED_SHA"`，此時只驗 Git 物件身分。合併後須以實際 merge SHA 重跑，選版與獨立判讀仍由原案負責。
+
+```sh
+df -h /
+mkdir -p .local
+report=".local/cleanup-a03-$SHA.json"
+timeout 210 node --import tsx tests/unit/voice-release-evidence/cleanup-a03.ts "$SHA" --expect "$EXPECTED_SHA" > "$report"
+status=$?
+echo "$status"
+jq '{sha, textFiles, binaryAssets, roots, rows:(.inventory|length), pbxRegistrations, issues, unresolved}' "$report"
+jq -r '.inventory[] | [.id, .classification, (.disposition // [] | join(",")), .inventoryLine, .dispositionLine, .manifestRef, .observation.file, .observation.line, .observation.symbol] | @tsv' "$report"
+jq -r '.references[] | [.file, .line, .column, .kind, .rule] | @tsv' "$report"
+```
+
+保留命令原始退出碼。自動化應直接採用檢查器的退出碼，不能用後續 `jq` 的結果代替。
+
+| 退出碼 | 判讀                                                                                                |
+| ------ | --------------------------------------------------------------------------------------------------- |
+| 0      | 本次機械檢查無缺件或未解引用。仍須獨立清理審查。                                                    |
+| 1      | 有 `issues` 或 `unresolved`，stdout 保留完整 JSON。兩欄都須逐項處理。                               |
+| 2      | 參數、版本、Git 讀取、來源解碼或掃描失敗。stderr 僅固定錯誤碼，沒有可採用的局部報告。逾時同樣無效。 |
+
+## 核對界線
+
+- [快照](./cleanup-a03-snapshot.ts) 僅讀指定 commit 的遞迴樹與對應 blob。停用 replace refs 與 Git 網路傳輸。檢查物件編號、類型、長度及數量。工作目錄、index、匯出屬性及候選內程式不參與取樣或執行。受追蹤的二進位資產只掃路徑，無法讀取、非預期二進位檔、符號連結或子模組會中止。
+- [盤點](./cleanup-a03-inventory.ts) 以 I01–18、N01–19、D01–13、U01–03 核對兩張表的唯一列、分類、處置欄與任務 manifest 的 `inventory_refs`。報告附兩張表的行號。A 重用、B 重構、C 替換、D 移除、E 待確認。`observation` 標出同版原始碼中一處非 import 的識別字。I03、I04、N03、N05、N18、D02 的保留或替代路徑仍須對照移除責任審閱。識別字存在無法證明實際呼叫、音訊行為或資料正確性。
+- [引用與路由](./cleanup-a03-references.ts) 沿用 compose 與 VOICE-LLM-09 的禁止項，擴及相對匯入、舊匯出、測試、設定、部署樣板及文件。將同一快照交給 [既有 factory 分析器](../voice-r03-tool-factory-cleanup-20261211/factory-callers.ts) 追查 13 個已移除的工廠，保留 DBQA primitive。另列真實前端目錄的檔數與控制器上 11 條含 handoffId 的 PBX POST 方法。動態註冊無法解析時列入缺件。
+- `references` 逐處列相對檔名、行列與分類。行列從 1 起，0 表示檔名本身。區分註解、既有防回歸斷言、OTP fixture、盤點中繼資料、歷史文件、一般文件引用與可疑執行相依。報告省略命中原文、設定值和原始業務資料。文件分類採文字線索，須覆核操作指示是否仍有效。具名搜尋無法排除任意拼接、改名或同義實作。路由只查靜態宣告，未啟動服務。
+- 報告固定 `independent_review_required=true`、`full_acceptance_pass_credit=false`。不更新候選、F5、核准、帳本或 [86 案證據核對](./README.md)。正式 hosted 收據及外部責任照舊。
+
+## 交接核對
+
+基線 `ace7a47fea8556ec3a9db353ecbf4fd2f9dff872` 尚無此入口。原本只比對具名路徑的檢查會漏掉以 session 變數組成的通用路徑。基線的 [D2 代理測試](../../d2/voice-customer-service/loopback-and-scenarios.test.mjs#L793)、[故障注入代理測試](../../e2e/voice-audio/faults/fault-api-controls.test.mjs#L693) 與 [觀測器](../../../tools/voice-d2-live-provider/api-observer-proxy.mjs#L219) 仍有對應引用。這三處交獨審判讀，無法據此推論正式 API 仍註冊通用路由。
+
+[合成測試](./cleanup-a03.test.ts) 用小型本機 Git 儲存庫驗證乾淨版、錯版、替換物件、暫存與未追蹤變更、缺失 blob、解碼與解析錯誤。另測同檔正反例、公開回報去識別、處置缺漏與重複、前端範圍、舊模組和路由重新引入。環境、命令、最終 SHA、數量與清場見開發 VM 的 `.local/vcs-release-001-dev-6/`。`same_sha_independent_review_ci_dev_merge` 由原卡同一候選的獨立審查、正式 CI 及合併紀錄核對。
+
+```sh
+D=tests/unit/voice-release-evidence
+timeout 130 pnpm exec vitest run "$D/cleanup-a03.test.ts" --maxWorkers=1
+timeout 240 pnpm exec vitest run "$D" --maxWorkers=1
+```

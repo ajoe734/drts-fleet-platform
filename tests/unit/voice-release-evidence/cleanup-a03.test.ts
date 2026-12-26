@@ -320,6 +320,11 @@ it("reads the exact commit, refuses missing evidence and never substitutes HEAD,
     check([commit()], 2);
     write("broken.ts", Buffer.from([255]));
     check([commit()], 2);
+    // Remove only a synthetic loose object. The clean commit and the
+    // working tree still exist, so any fallback would give a false result.
+    const blob = git("rev-parse", "HEAD:apps/core.ts");
+    rmSync(join(cwd, ".git", "objects", blob.slice(0, 2), blob.slice(2)));
+    check([clean], 2);
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
