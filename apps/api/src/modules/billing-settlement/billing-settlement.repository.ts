@@ -1189,6 +1189,68 @@ export class BillingSettlementRepository {
       .filter((invoice) => invoice.tenantId === tenantId);
   }
 
+  /** The invoice this tenant already has for exactly this period. */
+  async findInvoiceForPeriod(
+    invoice: Pick<
+      StoredTenantInvoiceRecord,
+      "tenantId" | "periodStart" | "periodEnd"
+    >,
+  ): Promise<StoredTenantInvoiceRecord | null> {
+    const result = await this.databaseService!.query<JsonRecordRow>(
+      `SELECT record FROM billing.phase1_tenant_invoices
+        WHERE tenant_id = $1 AND period_start = $2 AND period_end = $3
+        ORDER BY created_at, invoice_id
+        LIMIT 1`,
+      [invoice.tenantId, invoice.periodStart, invoice.periodEnd],
+    );
+    return result.rows[0]
+      ? this.parseRecord<StoredTenantInvoiceRecord>(
+          result.rows[0].record,
+          "billing.phase1_tenant_invoices",
+        )
+      : null;
+  }
+
+  /** Which of these orders already are on one of this tenant's invoices. */
+  async listInvoicedOrderIds(
+    tenantId: string,
+    orderIds: readonly string[],
+    executor: Pick<DatabaseService, "query"> = this.databaseService!,
+  ): Promise<string[]> {
+    const result = await executor.query<{ order_id: string }>(
+      `SELECT DISTINCT line->>'orderId' AS order_id
+         FROM billing.phase1_tenant_invoices AS invoices
+        CROSS JOIN LATERAL jsonb_array_elements(invoices.record->'lines') AS line
+        WHERE invoices.tenant_id = $1 AND line->>'orderId' = ANY($2::text[])`,
+      [tenantId, orderIds],
+    );
+    return result.rows.map((row) => row.order_id);
+  }
+
+  /**
+   * Saves a new invoice. Saves nothing and returns false when one of its orders
+   * is on any invoice of this tenant, for the same period or another one. The
+   * lock makes requests on any API instance decide in turn.
+   */
+  async createInvoiceIfAbsent(
+    invoice: StoredTenantInvoiceRecord,
+  ): Promise<boolean> {
+    return this.databaseService!.withTransaction(async (client) => {
+      await client.query(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        [`tenant-invoice:${invoice.tenantId}`],
+      );
+      const invoiced = await this.listInvoicedOrderIds(
+        invoice.tenantId,
+        invoice.lines.map((line) => line.orderId),
+        client,
+      );
+      if (invoiced.length > 0) return false;
+      await this.persistChanges({ tenantInvoices: [invoice] }, client);
+      return true;
+    });
+  }
+
   async findInvoiceForMail(tenantId: string, invoiceId: string) {
     const result = await this.databaseService!.query<JsonRecordRow>(
       `SELECT record FROM billing.phase1_tenant_invoices WHERE tenant_id = $1 AND invoice_id = $2`,
