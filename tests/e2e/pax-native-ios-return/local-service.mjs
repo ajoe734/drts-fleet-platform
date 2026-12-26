@@ -213,8 +213,13 @@ const isBind = (event) =>
   event.caller === "app" &&
   event.method === "POST" &&
   event.path === `${API}/payment-methods`;
+const isActionRequiredBind = (event) =>
+  isBind(event) &&
+  event.status === 200 &&
+  event.note?.result === "action_required";
 const isPage = (host) => (event) => event.host === host && event.status === 200;
-const isThreeDsPage = isPage(HOSTS.threeDs);
+const isThreeDsPage = (event) =>
+  isPage(HOSTS.threeDs)(event) && event.path === "/verify";
 const isLoginPage = (event) =>
   isPage(HOSTS.login)(event) && event.path === "/authorize";
 const isGooglePage = (event) =>
@@ -227,6 +232,10 @@ const isOAuthStep = (provider, step) => (event) =>
   event.status === 200;
 const isLineStart = isOAuthStep("line", "start");
 const isGoogleStart = isOAuthStep("google", "start");
+const sameLogin = (event, start) =>
+  start.note?.login != null && event.note?.login === start.note.login;
+const sameBinding = (event, bind) =>
+  bind.note?.binding != null && event.note?.binding === bind.note.binding;
 const isReturnPage = (event) =>
   isPage(HOSTS.web)(event) && event.path === RETURN_PAGE_PATH;
 const isAccountRead = (event) =>
@@ -253,11 +262,17 @@ function hasColdStarted(own) {
 /** After the last `isStart`, or at all when there was none. */
 const hasSentAfter = (isStart, isWanted) => (own) =>
   own.slice(own.findLastIndex(isStart) + 1).some(isWanted);
-/** A second sign-in must not be satisfied by the pages of the first. */
-const hasSentSinceLast = (isStart, isWanted) => (own) => {
-  const start = own.findLastIndex(isStart);
-  return start !== -1 && own.slice(start).some(isWanted);
-};
+/** A second attempt must not be satisfied by a page from an earlier session. */
+const hasSentSinceLast =
+  (isStart, isWanted, matchesStart = () => true) =>
+  (own) => {
+    const startIndex = own.findLastIndex(isStart);
+    if (startIndex === -1) return false;
+    const start = own[startIndex];
+    return own
+      .slice(startIndex + 1)
+      .some((event) => isWanted(event) && matchesStart(event, start));
+  };
 
 /**
  * What the flow waits for through `/wait/<name>` instead of on the screen,
@@ -267,13 +282,21 @@ const hasSentSinceLast = (isStart, isWanted) => (own) => {
  * has taken longer than the 90 seconds the screen check allows. See README.md.
  */
 const WAITS = Object.freeze({
-  login_page: hasSentSinceLast(isLineStart, isLoginPage),
+  login_page: hasSentSinceLast(isLineStart, isLoginPage, sameLogin),
   // Every way to the card form passes a screen that reads the account.
   card_form: hasSentAfter(isAccountRead, isPage(HOSTS.cardSdk)),
-  three_ds_page: hasSentAfter(isBind, isThreeDsPage),
+  three_ds_page: hasSentSinceLast(
+    isActionRequiredBind,
+    isThreeDsPage,
+    sameBinding,
+  ),
   return_page: hasSentAfter(isBind, isReturnPage),
-  google_page: hasSentSinceLast(isGoogleStart, isGooglePage),
-  google_return_page: hasSentSinceLast(isGoogleStart, isGoogleReturnPage),
+  google_page: hasSentSinceLast(isGoogleStart, isGooglePage, sameLogin),
+  google_return_page: hasSentSinceLast(
+    isGoogleStart,
+    isGoogleReturnPage,
+    sameLogin,
+  ),
   cold_start: hasColdStarted,
 });
 
@@ -330,12 +353,12 @@ function readReturn(read, after, { returnStatus, newCards }) {
   const bind = read.need(
     "card binding that asks for 3DS",
     after,
-    (event) => isBind(event) && event.note?.result === "action_required",
+    isActionRequiredBind,
   );
   const threeDs = read.need(
     "3DS page opened in the payment browser",
     bind,
-    isThreeDsPage,
+    (event) => isThreeDsPage(event) && sameBinding(event, bind),
   );
   const answer = read.need(
     "3DS form posted to the passenger web site",
@@ -403,12 +426,12 @@ function checkClosedBrowser(events) {
   const bind = read.need(
     "card binding that asks for 3DS",
     null,
-    (event) => isBind(event) && event.note?.result === "action_required",
+    isActionRequiredBind,
   );
   const threeDs = read.need(
     "3DS page opened in the payment browser",
     bind,
-    isThreeDsPage,
+    (event) => isThreeDsPage(event) && sameBinding(event, bind),
   );
   const close = read.mark("close_browser");
   if (
@@ -432,20 +455,22 @@ function readLineSignIn(read, after, account) {
   const whose = (what) => (account ? `${what} as ${account}` : what);
   const own = (matches) => (account ? as(account, matches) : matches);
   const start = read.need("sign-in started by the App", after, isLineStart);
+  const forThisLogin = (matches) => (event) =>
+    matches(event) && sameLogin(event, start);
   const page = read.need(
     "sign-in page opened in the browser",
     start,
-    isLoginPage,
+    forThisLogin(isLoginPage),
   );
   const callback = read.need(
     whose("App exchanged the returned code"),
     page,
-    own(isOAuthStep("line", "callback")),
+    forThisLogin(own(isOAuthStep("line", "callback"))),
   );
   const accountRead = read.need(
     whose("App read the account after signing in"),
     callback,
-    own(isAccountRead),
+    forThisLogin(own(isAccountRead)),
   );
   return { start, page, callback, account: accountRead };
 }
@@ -628,7 +653,7 @@ function checkSystemEndedLogin(events) {
   const page = read.need(
     "sign-in page opened in the browser before the App ended",
     start,
-    isLoginPage,
+    (event) => isLoginPage(event) && sameLogin(event, start),
   );
   const open = read.mark("cold_start");
   if (page && open && open.seq < page.seq)
@@ -801,12 +826,12 @@ function checkColdStartSignedIn(events) {
   const bind = read.need(
     "card binding that asks for 3DS",
     null,
-    (event) => isBind(event) && event.note?.result === "action_required",
+    isActionRequiredBind,
   );
   const threeDs = read.need(
     "3DS page opened in the payment browser",
     bind,
-    isThreeDsPage,
+    (event) => isThreeDsPage(event) && sameBinding(event, bind),
   );
   const page = read.need(
     "formal return page opened in Safari",
@@ -1258,11 +1283,13 @@ export function createLocalService({
         if (!String(body?.providerToken ?? "").startsWith("simulated-"))
           return fail(400, "invalid_payment_credential");
         const id = newId("sim-3ds");
-        transactions.set(id, { answered: false, passenger });
+        const binding = transactions.size + 1;
+        transactions.set(id, { number: binding, answered: false, passenger });
         event.note = {
           account,
           result: "action_required",
           cards: cards.length,
+          binding,
         };
         return ok({
           status: "action_required",
@@ -1385,7 +1412,8 @@ export function createLocalService({
     }
     if (host === HOSTS.login && url.pathname === "/authorize") {
       const login = logins.get(url.searchParams.get("state"));
-      if (login?.provider === "line")
+      if (login?.provider === "line") {
+        event.note = { login: login.number };
         return send(
           response,
           event,
@@ -1404,10 +1432,16 @@ export function createLocalService({
               .join(""),
           ),
         );
+      }
     }
     if (host === HOSTS.threeDs && url.pathname === "/verify") {
       const id = url.searchParams.get("id");
-      if (transactions.has(id)) {
+      const transaction = transactions.get(id);
+      if (transaction) {
+        event.note = {
+          account: transaction.passenger.account,
+          binding: transaction.number,
+        };
         // ECPay posts its result to the merchant from the passenger's browser.
         const form = (answer, label) =>
           `<form method="post" action="https://${HOSTS.web}${ORDER_RESULT_PATH}">
@@ -1463,6 +1497,12 @@ export function createLocalService({
       const mark = { pathname: name, searchParams: new URLSearchParams() };
       record("flow", request, mark, "control").status = 200;
       return reply(200, { marked: name });
+    }
+    if (action === "served" && WAITS[name]) {
+      const served = WAITS[name](
+        events.filter((event) => event.scenario === scenario),
+      );
+      return reply(200, { served });
     }
     if (action === "wait" && WAITS[name]) {
       const giveUpAt = Date.now() + pageWaitMs;
