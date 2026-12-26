@@ -1,4 +1,12 @@
+import { readFileSync, realpathSync } from "node:fs";
+import { resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { validateCorpus } from "../../../fixtures/voice-audio-e2e/validate.mjs";
+import { inspectWav } from "../../../fixtures/voice-audio-e2e/wav.mjs";
+import { digestBytes } from "../evidence/format.mjs";
+import { startListening } from "../provider/full-booking/caller.mjs";
+import { nextTurn } from "../provider/full-booking/policy.mjs";
+import { pcm16LeToUlaw } from "../sip-to-llm-sim/audio-synth.mjs";
 import { compileCase, indexPlaybackAssets } from "../scenario/timeline.mjs";
 
 // The relation is to the original caller turn, not permission to replay it.
@@ -52,5 +60,497 @@ export async function bookingMaterials(manifest) {
     if (!media) return { ...link, reason: "missing_branch_audio" };
     return { ...link, media };
   });
-  return { playbackAssets, rows };
+  return {
+    playbackAssets,
+    rows: structuredClone(rows),
+    bind: (options) => bind(rows, options),
+  };
+}
+
+const present = (value) => typeof value === "string" && !!value.trim();
+const time = (value) => Number.isSafeInteger(value) && value >= 0;
+const pickup = "示例市信義區松壽路20號";
+const dropoff = "示例市南港區園區街3號";
+
+// These place IDs are also used by full-booking/maps.mjs for Zhongli.
+// Never use readSlot.route_matches or an ASR keyword alone as a route check.
+function matchesRequest(p) {
+  function matchesStop(stop, placeId, address) {
+    const a = stop?.address;
+    return (
+      a?.placeId === placeId &&
+      (a.address ?? a.normalizedAddress) === address &&
+      (a.normalizedAddress == null || a.normalizedAddress === address)
+    );
+  }
+  return (
+    p?.timing?.mode === "on_demand" &&
+    p.passengerCount === 1 &&
+    matchesStop(p.pickupLocation, "audio-pickup", pickup) &&
+    matchesStop(p.dropoffLocation, "audio-dropoff", dropoff) &&
+    p.productPreference === "ordinary_taxi" &&
+    p.luggageCount === 0 &&
+    p.luggageSize === "standard" &&
+    isDeepStrictEqual(p.requiredCapabilities, []) &&
+    p.passengerInstructions === null
+  );
+}
+
+// Compare the *entire* observation, retaining negation, numbers and word
+// boundaries that affect meaning. Never feed the script to the recognizer.
+// Vosk returns simplified Mandarin. Only fold orthographic variants.
+const variants = {
+  请: "請",
+  确: "確",
+  认: "認",
+  时: "時",
+  车: "車",
+  点: "點",
+  义: "義",
+  区: "區",
+  寿: "壽",
+  号: "號",
+  园: "園",
+  软: "軟",
+  体: "體",
+  预: "預",
+  费: "費",
+  计: "計",
+  资: "資",
+  诉: "訴",
+  问: "問",
+  吗: "嗎",
+};
+function words(text) {
+  return text
+    .normalize("NFKC")
+    .replace(/./gu, (c) => variants[c] ?? c)
+    .replace(/[\s。，、！？：,.!?:]/gu, "")
+    .replace(/二十號/gu, "20號")
+    .replace(/三號/gu, "3號")
+    .replace(/一位/gu, "1位");
+}
+
+function checkSummary(script, heard, answer) {
+  if (!present(script) || words(script) !== words(heard))
+    return "readback_mismatch";
+  const text = words(script);
+  // The case requires a rate and conditions too. Do not supply missing
+  // words on behalf of the booking service, even for a valid armed slot.
+  // A refusal can stop the booking even if the rate was omitted.
+  if (answer === "confirm" && !text.includes("預估費率")) return "missing_rate";
+  const stops = new RegExp(
+    "^(?:請確認本次)?即時叫車上車(?:地點)?" +
+      pickup +
+      "(?:下車(?:地點)?|目的地)" +
+      dropoff +
+      "(?:\\(乘客描述(?:示例)?南港軟體園區二期\\))?乘客1位" +
+      "(?:預估費率(?:依跳表計費|按表計費))?(?:如果資料正確請告訴我確認|請問正確嗎)$",
+    "u",
+  );
+  return stops.test(text) ? null : "readback_conditions";
+}
+
+function boundPresentation(slot, pinned, playback, armed) {
+  const p = pinned?.proposal;
+  const d = playback.present;
+  return (
+    p &&
+    d &&
+    pinned.callId === slot.call_id &&
+    pinned.playbackId === slot.readback_playback_id &&
+    pinned.playbackSequence === armed.sequence &&
+    pinned.playbackGeneration === armed.generation &&
+    pinned.armedAtInputEpoch === slot.input_epoch &&
+    p.voiceSessionId === slot.voice_session_id &&
+    present(p.proposalId) &&
+    p.proposalId === slot.proposal_id &&
+    present(p.intentId) &&
+    p.intentId === slot.intent_id &&
+    present(p.operationRef) &&
+    p.operationRef === slot.operation_ref &&
+    p.status === "awaiting_confirmation" &&
+    p.status === slot.proposal_status &&
+    p.effect === "create_booking" &&
+    p.effect === d.effect &&
+    p.confirmationPurpose === "create_booking" &&
+    present(p.proposalRef) &&
+    p.proposalRef === slot.proposal_ref &&
+    p.proposalRef === d.proposal_ref &&
+    Number.isSafeInteger(p.proposalVersion) &&
+    p.proposalVersion > 0 &&
+    p.proposalVersion === d.proposal_version &&
+    p.authoritativeReadback === d.authoritative_readback &&
+    Date.parse(p.expiresAt) === Date.parse(d.expires_at) &&
+    present(d.readback_playback_id) &&
+    d.readback_playback_id === pinned.playbackId &&
+    d.confirmation_id === armed.confirmation &&
+    d.confirmation_id === slot.confirmation_id &&
+    playback.playbackGeneration === armed.generation &&
+    slot.proposal_current === true &&
+    slot.route_matches === true &&
+    slot.decision === null &&
+    slot.receipt_status === null &&
+    slot.order_id === null
+  );
+}
+
+function armedBy(ack) {
+  if (
+    ack?.kind !== "confirmation_readback" ||
+    ack.data?.armed !== true ||
+    !present(ack.confirmation_id) ||
+    (ack.data.confirmation_id ?? ack.data.confirmationId) !==
+      ack.confirmation_id
+  )
+    return;
+  return {
+    session: ack.session_id,
+    confirmation: ack.confirmation_id,
+    sequence: ack.data.playback_sequence ?? ack.data.playbackSequence,
+    generation: ack.data.playback_generation ?? ack.data.playbackGeneration,
+  };
+}
+
+function questionBranch(text, next) {
+  if (/中壢|中坜|中山路|中央路|更正|改成|改為|修改/u.test(text))
+    return "correct";
+  if (/入口|出口|大門|大门/u.test(text)) return "entrance";
+  if (/輪椅|轮椅|特殊需求|兒童座椅|儿童座椅/u.test(text)) return "needs";
+  // DEV-4 can affirm a previous location. B01 has no such permission.
+  if (
+    next === "request" &&
+    !/^(請|请|麻煩|麻烦)?再[說说]一次(?:完整需求)?$/u.test(words(text))
+  )
+    return "pardon";
+  return next;
+}
+
+function heardAudio(directory, start, end) {
+  const expected = resolve(
+    realpathSync(directory),
+    "heard-" + start.id + ".wav",
+  );
+  if (realpathSync(end.audio.path) !== expected) throw Error();
+  const wav = readFileSync(expected);
+  if (digestBytes(wav) !== end.audio.sha256) throw Error();
+  const { pcm, format } = inspectWav(wav);
+  if (
+    format.channels !== 1 ||
+    format.sample_rate_hz !== 8000 ||
+    format.frame_count % 160 ||
+    format.duration_ms !== end.audio.duration_ms ||
+    format.duration_ms > end.atMs - start.atMs
+  )
+    throw Error();
+  return pcm16LeToUlaw(pcm);
+}
+
+async function transcribe(bytes, signal) {
+  const ear = startListening(signal);
+  try {
+    ear.write(bytes);
+    return await ear.finish();
+  } finally {
+    ear.stop();
+  }
+}
+
+// Bind after admission and recording consent. Frames are the append-only
+// onFrame feed of ONE createUaCaller, starting with "calling". Only that
+// first frame carries a SIP Call-ID. The DB call_id is a different identity.
+function bind(
+  rows,
+  {
+    ua,
+    frames,
+    directory,
+    callId,
+    channel,
+    sessionId,
+    dbCallId,
+    clock,
+    signal,
+    currentPlayback,
+    readSlot,
+    capturePresentation,
+    beforeAnswer,
+    intent,
+    simulateRecognition,
+  },
+) {
+  if (![callId, channel, sessionId, dbCallId].every(present))
+    throw Error("missing_binding");
+  const simulation = simulateRecognition !== undefined;
+  const history = [];
+  const trace = [];
+  let sent,
+    busy = false,
+    stopped = false;
+  const snapshot = () => structuredClone(currentPlayback());
+  const feed = () =>
+    frames.filter((f) => f.type !== "rtp" && f.type !== "speech_heard");
+
+  async function step(row) {
+    const first = !sent;
+    const startTime = clock.now();
+    const events = structuredClone(feed());
+    const playback = snapshot();
+    const [calling, answered] = events;
+    if (
+      !time(startTime) ||
+      signal.aborted ||
+      calling?.type !== "calling" ||
+      calling.callId !== callId ||
+      answered?.type !== "answered" ||
+      answered.status !== 200 ||
+      answered.atMs < calling.atMs ||
+      !frames.some(
+        (f) => f.type === "rtp" && f.direction === "pbx_to_ua_rtp",
+      ) ||
+      events.some(
+        (f) =>
+          (f.callId !== undefined && f.callId !== callId) ||
+          !time(f.atMs) ||
+          f.atMs > startTime ||
+          ![
+            "calling",
+            "answered",
+            "speech_started",
+            "speech_ended",
+            "played",
+          ].includes(f.type),
+      ) ||
+      playback?.callId !== callId ||
+      playback.sessionId !== sessionId ||
+      playback.ready !== true ||
+      playback.busy !== false ||
+      playback.drained !== true ||
+      playback.interrupted !== false
+    )
+      return "unbound_call";
+
+    let end;
+    if (first) {
+      // Notice/DTMF belong to the same UA but are not booking questions.
+      if (
+        playback.phase !== "admitted" ||
+        events
+          .slice(2)
+          .some(
+            (f, i) => f.type !== (i % 2 ? "speech_ended" : "speech_started"),
+          ) ||
+        events.length % 2
+      )
+        return "not_admitted";
+    } else {
+      const [played, start, last, extra] = events.slice(sent.cursor);
+      end = last;
+      if (
+        played?.type !== "played" ||
+        played.sha256 !== sent.sha ||
+        !time(played.startedAtMs) ||
+        played.startedAtMs < sent.atMs ||
+        played.atMs < played.startedAtMs ||
+        start?.type !== "speech_started" ||
+        start.atMs < played.atMs ||
+        !Number.isSafeInteger(start.id) ||
+        start.id <= sent.lastId ||
+        end?.type !== "speech_ended" ||
+        end.id !== start.id ||
+        extra ||
+        playback.phase !== "completed" ||
+        playback.speechId !== end.id ||
+        playback.startedAtMs !== start.atMs ||
+        playback.audioSha256 !== end.audio?.sha256 ||
+        !time(playback.atMs) ||
+        playback.atMs < start.atMs ||
+        !/^[a-f0-9]{64}$/u.test(end.audio?.sha256) ||
+        playback.atMs > startTime ||
+        !Number.isSafeInteger(playback.playbackGeneration) ||
+        playback.playbackGeneration < sent.generation
+      )
+        return "incomplete_playback";
+      row.speech_id = end.id;
+      row.played_sha256 = played.sha256;
+      row.heard_sha256 = end.audio.sha256;
+      row.started_ms = start.atMs;
+      row.ended_ms = end.atMs;
+      row.generation = playback.playbackGeneration;
+    }
+
+    const slot = structuredClone(await readSlot(channel));
+    if (
+      slot?.voice_session_id !== sessionId ||
+      slot.call_id !== dbCallId ||
+      slot.control_owner !== "ai" ||
+      slot.media_state !== "active" ||
+      ![
+        "admitted",
+        "greeting",
+        "collecting",
+        "resolving",
+        "confirming",
+      ].includes(slot.dialog_state) ||
+      slot.handoff_queued !== false ||
+      !time(slot.session_version) ||
+      !time(slot.input_epoch) ||
+      slot.input_epoch !== playback.inputEpoch
+    )
+      return "unbound_session";
+    row.epoch = slot.input_epoch;
+    row.version = slot.session_version;
+
+    let question;
+    if (end) {
+      let bytes;
+      try {
+        bytes = heardAudio(directory, events.at(-2), end);
+      } catch {
+        return "invalid_audio";
+      }
+      row.pcmu_sha256 = digestBytes(bytes);
+      try {
+        question = await (simulation ? simulateRecognition : transcribe)(
+          bytes,
+          signal,
+        );
+      } catch {
+        return "recognition_error";
+      }
+      if (!present(question) || !words(question)) return "asr_empty";
+      row.recognition_sha256 = digestBytes(question);
+    }
+
+    const summary = slot.confirmation_state === "awaiting_answer";
+    if (
+      !summary &&
+      (slot.confirmation_state !== "absent" ||
+        slot.active_confirmation_id ||
+        playback.present ||
+        playback.ack)
+    )
+      return "pending_confirmation";
+    const armed = armedBy(playback.ack);
+    const answer = intent();
+    let branch;
+    try {
+      branch = nextTurn({
+        scenario: answer === "reject" ? "B01-reject" : "B01",
+        history,
+        session: slot,
+        ready: playback.ready,
+        drained: playback.drained,
+        question,
+        armed,
+      });
+    } catch {
+      return "branch_limit";
+    }
+    if (!branch) return "no_branch";
+    if (summary) {
+      if (
+        !end ||
+        !armed ||
+        !time(playback.presentedAtMs) ||
+        playback.presentedAtMs < events.at(-3).atMs ||
+        playback.presentedAtMs > playback.startedAtMs ||
+        !time(playback.armedAtMs) ||
+        playback.armedAtMs < playback.atMs ||
+        playback.armedAtMs > startTime
+      )
+        return "unbound_playback";
+      const pinned = await capturePresentation(slot, armed);
+      if (!boundPresentation(slot, pinned, playback, armed))
+        return "stale_proposal";
+      const p = pinned.proposal;
+      row.proposal_sha256 = digestBytes(p.proposalRef);
+      row.proposal_version = p.proposalVersion;
+      row.playback_sha256 = digestBytes(pinned.playbackId);
+      row.confirmation_sha256 = digestBytes(armed.confirmation);
+      row.script_sha256 = digestBytes(p.authoritativeReadback);
+      row.sequence = armed.sequence;
+      if (!matchesRequest(p.payload)) {
+        Object.assign(row, relation("correct"));
+        return "wrong_booking";
+      }
+      const reason = checkSummary(p.authoritativeReadback, question, answer);
+      if (reason) {
+        Object.assign(row, relation("correct"));
+        return reason;
+      }
+      if (answer !== branch)
+        branch = answer === "correct" ? "correct" : "unclear";
+    } else if (!first) branch = questionBranch(question, branch);
+
+    const choice = rows.find((r) => r.branch === branch);
+    if (!choice) return "no_branch";
+    Object.assign(row, relation(branch));
+    if (!choice.media) return choice.reason;
+    if (summary) {
+      if (!(Date.parse(playback.present.expires_at) > Date.now()))
+        return "expired_proposal";
+      await beforeAnswer(channel, armed);
+    }
+    // ASR, evidence capture and DB reads can all yield to a new input,
+    // cancellation, handoff or superseding proposal. Consume only once.
+    const latest = await readSlot(channel);
+    const now = clock.now();
+    if (
+      !isDeepStrictEqual(slot, latest) ||
+      !isDeepStrictEqual(playback, snapshot()) ||
+      !isDeepStrictEqual(events, feed()) ||
+      intent() !== answer ||
+      signal.aborted ||
+      !time(now) ||
+      now < startTime
+    )
+      return "turn_changed";
+    if (summary && !(Date.parse(playback.present.expires_at) > Date.now()))
+      return "expired_proposal";
+    const media = choice.media;
+    row.original_sha256 = media.original_sha256;
+    row.transcoded_sha256 = media.transcoded_sha256;
+    row.at_ms = now;
+    sent = {
+      cursor: events.length,
+      atMs: now,
+      sha: media.transcoded_sha256,
+      lastId: events.at(-1).id ?? 0,
+      generation: playback.playbackGeneration ?? 1,
+    };
+    history.push(branch);
+    stopped = summary;
+    if (!simulation) ua.play(structuredClone(media));
+    return null;
+  }
+
+  return {
+    evidence: () => structuredClone(trace),
+    async reply() {
+      if (stopped || busy)
+        return { status: "blocked", reason: stopped ? "stopped" : "busy" };
+      busy = true;
+      const row = {
+        simulation,
+        call_sha256: digestBytes(callId),
+        session_sha256: digestBytes(sessionId),
+        channel_sha256: digestBytes(channel),
+        db_call_sha256: digestBytes(dbCallId),
+      };
+      let reason;
+      try {
+        reason = await step(row);
+      } catch {
+        reason = "source_error";
+      } finally {
+        busy = false;
+      }
+      if (reason) stopped = true;
+      row.status = reason ? "blocked" : simulation ? "would_play" : "sent";
+      if (reason) row.reason = reason;
+      trace.push(row);
+      return structuredClone(row);
+    },
+  };
 }

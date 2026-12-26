@@ -1,0 +1,382 @@
+import assert from "node:assert/strict";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { digestBytes } from "../evidence/format.mjs";
+import {
+  encodeWavPcm16,
+  pcm16LeToUlaw,
+  ulawToPcm16Le,
+} from "../sip-to-llm-sim/audio-synth.mjs";
+import { bookingMaterials } from "./booking-caller.mjs";
+
+const root = new URL("../../../fixtures/voice-audio-e2e/", import.meta.url);
+const manifest = JSON.parse(readFileSync(new URL("manifest.json", root)));
+const materials = await bookingMaterials(manifest);
+const asset = (id) => materials.playbackAssets.find((a) => a.turn_id === id);
+const request = asset("utt_b01_01").transcoded;
+const confirm = asset("utt_b01_02").transcoded;
+const rejection = asset("utt_c12_01");
+const pcmu = readFileSync(new URL(request.location, root));
+const wav = encodeWavPcm16(ulawToPcm16Le(pcmu));
+
+// This is a replay of synthetic events, including simulated ASR text.
+// The real corpus is never augmented. No turn here proves spoken semantics.
+const pickup = "示例市信義區松壽路20號";
+const dropoff = "示例市南港區園區街3號";
+const script =
+  "即時叫車，上車 " +
+  pickup +
+  "，下車 " +
+  dropoff +
+  "，乘客 1 位，預估費率依跳表計費。請問正確嗎？";
+const callId = "synthetic@compose";
+const sessionId = "voice-private";
+const dbCallId = "db-private";
+const channel = "channel-private";
+
+test("validated B01/C12 media and missing branches keep their own sources", async (t) => {
+  const { rows } = materials;
+  assert.deepEqual(
+    rows.filter((r) => r.media).map((r) => r.media.turn_id),
+    ["utt_b01_01", "utt_b01_02", ...(rejection ? ["utt_c12_01"] : [])],
+  );
+  for (const row of rows) {
+    if (!row.media) assert.equal(row.reason, "missing_branch_audio");
+    else {
+      const { original, transcoded } = asset(row.media.turn_id);
+      assert.equal(
+        digestBytes(readFileSync(new URL(original.location, root))),
+        row.media.original_sha256,
+      );
+      assert.equal(
+        digestBytes(readFileSync(new URL(transcoded.location, root))),
+        row.media.transcoded_sha256,
+      );
+    }
+  }
+  t.diagnostic(
+    JSON.stringify(
+      rows.map(({ media, ...r }) => ({
+        ...r,
+        sha256: media?.transcoded_sha256,
+      })),
+    ),
+  );
+  const bad = structuredClone(manifest);
+  bad.utterances.find((a) => a.turn_id === "utt_b01_02").transcoded = request;
+  await assert.rejects(bookingMaterials(bad));
+});
+
+function fixture(t, real = false) {
+  const directory = mkdtempSync(join(tmpdir(), "booking-caller-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const frames = [
+    { type: "calling", callId, atMs: 1 },
+    { type: "answered", status: 200, atMs: 2 },
+    { type: "rtp", direction: "pbx_to_ua_rtp", atMs: 3 },
+  ];
+  const slot = {
+    voice_session_id: sessionId,
+    call_id: dbCallId,
+    control_owner: "ai",
+    media_state: "active",
+    dialog_state: "collecting",
+    handoff_queued: false,
+    session_version: 1,
+    input_epoch: 1,
+    confirmation_state: "absent",
+  };
+  const playback = {
+    callId,
+    sessionId,
+    phase: "admitted",
+    ready: true,
+    busy: false,
+    drained: true,
+    interrupted: false,
+    inputEpoch: 1,
+  };
+  const proposal = {
+    proposalId: "private-proposal-id",
+    voiceSessionId: sessionId,
+    proposalRef: "private-proposal",
+    intentId: "private-intent",
+    operationRef: "private-operation",
+    proposalVersion: 2,
+    status: "awaiting_confirmation",
+    effect: "create_booking",
+    confirmationPurpose: "create_booking",
+    expiresAt: new Date(Date.now() + 180000).toISOString(),
+    authoritativeReadback: script,
+    payload: {
+      timing: { mode: "on_demand" },
+      passengerCount: 1,
+      luggageCount: 0,
+      luggageSize: "standard",
+      requiredCapabilities: [],
+      productPreference: "ordinary_taxi",
+      passengerInstructions: null,
+      pickupLocation: { address: { address: pickup, placeId: "audio-pickup" } },
+      dropoffLocation: {
+        address: { address: dropoff, placeId: "audio-dropoff" },
+      },
+    },
+  };
+  const pinned = {
+    proposal,
+    callId: dbCallId,
+    playbackId: "private-playback",
+    playbackSequence: 33,
+    playbackGeneration: 2,
+    armedAtInputEpoch: 2,
+  };
+  const abort = new AbortController();
+  const state = {
+    frames,
+    slot,
+    playback,
+    pinned,
+    proposal,
+    abort,
+    now: 10,
+    answer: "confirm",
+    heard: script,
+    plays: [],
+    pins: 0,
+  };
+  const caller = materials.bind({
+    directory,
+    frames,
+    callId,
+    channel,
+    sessionId,
+    dbCallId,
+    clock: { now: () => state.now },
+    signal: abort.signal,
+    ua: { play: (media) => state.plays.push(media) },
+    currentPlayback: () => playback,
+    readSlot: async (c) => (c === channel ? slot : null),
+    capturePresentation: async () => pinned,
+    beforeAnswer: async (c, armed) => {
+      assert.equal(c, channel);
+      assert.equal(armed.session, sessionId);
+      state.pins++;
+      await state.duringPin?.();
+    },
+    intent: () => state.answer,
+    simulateRecognition: real
+      ? undefined
+      : async (bytes) => {
+          state.recognized = digestBytes(bytes);
+          await state.duringRecognition?.();
+          return state.heard;
+        },
+  });
+  function receive(summary = true) {
+    const id = slot.input_epoch++;
+    const at = state.now;
+    const path = join(directory, "heard-" + id + ".wav");
+    writeFileSync(path, wav);
+    const start = at + request.duration_ms + 100;
+    const end = start + request.duration_ms + 700;
+    frames.push(
+      {
+        type: "played",
+        startedAtMs: at + 1,
+        atMs: start - 100,
+        sha256: request.sha256,
+      },
+      { type: "speech_started", id, atMs: start },
+      {
+        type: "speech_ended",
+        id,
+        atMs: end,
+        audio: {
+          path,
+          duration_ms: request.duration_ms,
+          sha256: digestBytes(wav),
+        },
+      },
+    );
+    state.now = end + 50;
+    Object.assign(playback, {
+      phase: "completed",
+      speechId: id,
+      startedAtMs: start,
+      atMs: end - 500,
+      inputEpoch: slot.input_epoch,
+      playbackGeneration: 2,
+      audioSha256: digestBytes(wav),
+    });
+    if (!summary) return;
+    const confirmation = "private-confirmation";
+    Object.assign(slot, {
+      dialog_state: "confirming",
+      state: "awaiting_answer",
+      confirmation_state: "awaiting_answer",
+      confirmation_id: confirmation,
+      active_confirmation_id: confirmation,
+      armed_after_playback_seq: "33",
+      playback_generation: 2,
+      readback_playback_id: pinned.playbackId,
+      proposal_id: proposal.proposalId,
+      proposal_ref: proposal.proposalRef,
+      intent_id: proposal.intentId,
+      operation_ref: proposal.operationRef,
+      proposal_current: true,
+      proposal_status: proposal.status,
+      effect: proposal.effect,
+      timing: "on_demand",
+      route_matches: true,
+      decision: null,
+      receipt_status: null,
+      order_id: null,
+    });
+    Object.assign(playback, {
+      presentedAtMs: start - 20,
+      armedAtMs: end - 100,
+      present: {
+        confirmation_id: confirmation,
+        readback_playback_id: pinned.playbackId,
+        proposal_ref: proposal.proposalRef,
+        proposal_version: proposal.proposalVersion,
+        effect: proposal.effect,
+        expires_at: proposal.expiresAt,
+        authoritative_readback: proposal.authoritativeReadback,
+      },
+      ack: {
+        kind: "confirmation_readback",
+        session_id: sessionId,
+        confirmation_id: confirmation,
+        data: {
+          armed: true,
+          confirmationId: confirmation,
+          playbackSequence: 33,
+          playbackGeneration: 2,
+        },
+      },
+    });
+  }
+  return Object.assign(state, caller, { receive });
+}
+
+async function open(t, summary = true, real = false) {
+  const s = fixture(t, real);
+  const initial = await s.reply();
+  assert.equal(initial.status, real ? "sent" : "would_play");
+  assert.equal(initial.transcoded_sha256, request.sha256);
+  s.receive(summary);
+  return s;
+}
+
+test("UA play receives only the validated request after admission", async (t) => {
+  const s = await open(t, true, true);
+  assert.deepEqual(s.plays, [materials.rows[0].media]);
+  s.frames.pop();
+  assert.equal((await s.reply()).reason, "incomplete_playback");
+  assert.equal(s.plays.length, 1);
+});
+
+test("offline ASR probe uses the returned PCMU, never the proposal script", async (t) => {
+  const s = await open(t, true, true);
+  const row = await s.reply();
+  const available = existsSync("/opt/asr/bin/python");
+  assert.equal(row.status, "blocked");
+  assert.equal(
+    row.pcmu_sha256,
+    digestBytes(pcm16LeToUlaw(ulawToPcm16Le(pcmu))),
+  );
+  if (available) {
+    assert.equal(row.reason, "readback_mismatch");
+    assert.match(row.recognition_sha256, /^[a-f0-9]{64}$/);
+  } else assert.equal(row.reason, "recognition_error");
+  assert.equal(s.plays.length, 1);
+  t.diagnostic(JSON.stringify(row));
+});
+
+test("synthetic complete summary selects exactly one confirm and never sends", async (t) => {
+  const s = await open(t);
+  s.heard =
+    "即时叫车 上车 示例市信义区松寿路二十号 下车 示例市南港区园区街三号 乘客一位 预估费率依跳表计费 请问正确吗";
+  const [row, duplicate] = await Promise.all([s.reply(), s.reply()]);
+  assert.equal(duplicate.reason, "busy");
+  assert.equal(row.status, "would_play");
+  assert.equal(row.transcoded_sha256, confirm.sha256);
+  assert.equal(row.recognition_sha256, digestBytes(s.heard));
+  assert.equal(row.pcmu_sha256, s.recognized);
+  assert.equal(row.script_sha256, digestBytes(script));
+  assert.equal(row.event_ref, "evt_b01_rb");
+  assert.equal(s.pins, 1);
+  assert.equal((await s.reply()).reason, "stopped");
+  assert.deepEqual(s.plays, []);
+  assert.doesNotMatch(
+    JSON.stringify(s.evidence()),
+    /private|@compose|松壽|即时|heard-|\.wav/,
+  );
+  t.diagnostic(JSON.stringify(s.evidence()));
+});
+
+for (const [question, branch] of [
+  ["請問幾位乘客", "party"],
+  ["要去哪裡", "dropoff"],
+  ["您要現在出發嗎", "timing"],
+  ["請問從哪上車", "pickup"],
+  ["從哪出發要去哪裡", "route"],
+  ["在哪個入口上車", "entrance"],
+  ["有特殊需求嗎", "needs"],
+  ["您的聯絡電話", "contact"],
+  ["中山路上車對嗎", "correct"],
+  ["請確認", "repeat"],
+  ["請問天氣如何", "pardon"],
+])
+  test(
+    "synthetic first follow-up can be " + branch + " without a substitute",
+    async (t) => {
+      const s = await open(t, false);
+      s.heard = question;
+      const row = await s.reply();
+      assert.equal(row.reason, "missing_branch_audio");
+      assert.equal(row.branch, branch);
+      assert.equal(
+        row.turn_id,
+        branch === "correct" ? "utt_b01_02" : "utt_b01_01",
+      );
+      assert.equal(row.transcoded_sha256, undefined);
+      assert.equal((await s.reply()).reason, "stopped");
+    },
+  );
+
+test("only a request to repeat the whole request reuses it, bounded by nextTurn", async (t) => {
+  const s = await open(t, false);
+  s.heard = "請再說一次";
+  for (let i = 0; i < 2; i++) {
+    assert.equal((await s.reply()).transcoded_sha256, request.sha256);
+    s.receive(false);
+  }
+  assert.equal((await s.reply()).reason, "branch_limit");
+});
+
+test("explicit refusal, correction or unclear decision cannot select B01 consent", async (t) => {
+  for (const answer of ["reject", "correct", "unclear", undefined, "yes"]) {
+    const s = await open(t);
+    s.answer = answer;
+    const row = await s.reply();
+    assert.equal(
+      row.branch,
+      ["reject", "correct"].includes(answer) ? answer : "unclear",
+    );
+    if (answer === "reject") assert.equal(row.source_turn_id, "utt_c12_01");
+    if (answer === "reject" && rejection)
+      assert.equal(row.transcoded_sha256, rejection.transcoded.sha256);
+    else assert.equal(row.reason, "missing_branch_audio");
+    assert.notEqual(row.transcoded_sha256, confirm.sha256);
+  }
+});
