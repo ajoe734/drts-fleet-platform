@@ -42,6 +42,8 @@ export type StopFacts = {
   slot?: string;
   /** Harness file and line; the page text of the error is never kept. */
   at?: string;
+  /** Whether the tenant's register holds an invoice for the period sent. */
+  invoiceRecorded?: boolean;
 };
 
 /** The only error type whose text may reach a log or a file. */
@@ -58,6 +60,8 @@ export class JourneyStop extends Error {
         facts.status && `HTTP ${facts.status}`,
         facts.apiCode,
         facts.missing?.length && `missing=${facts.missing.join(",")}`,
+        facts.invoiceRecorded !== undefined &&
+          `invoiceRecorded=${facts.invoiceRecorded}`,
         facts.at && `at ${facts.at}`,
       ]
         .filter(Boolean)
@@ -93,6 +97,49 @@ export function safeStop(error: unknown, stage: string): JourneyStop {
     pageCheck ? "PAGE_CHECK_FAILED" : "UNEXPECTED_FAILURE",
     { stage, ...(at ? { at } : {}) },
   );
+}
+
+/** What was seen after one click on "Generate invoice"; never any page text. */
+export type InvoiceSubmit = {
+  /** The form's own request left the page. */
+  sent: boolean;
+  /** HTTP status of its answer; null when none came. */
+  status: number | null;
+  /** What the form said afterwards. */
+  shown: "created" | "refused" | null;
+  /** Error code of the API as the form names it. */
+  refusalCode: string | null;
+  signedOut: boolean;
+  /** The register holds this period; null when it could not be read. */
+  recorded: boolean | null;
+};
+
+/**
+ * Names the first step that failed when the invoice page did not open. A
+ * refusal by the site never reached billing; a refusal by the API did. With
+ * `invoiceRecorded` true the invoice exists and must not be asked for again.
+ */
+export function invoiceStop(seen: InvoiceSubmit): JourneyStop {
+  const code = !seen.sent
+    ? "INVOICE_FORM_NOT_SENT"
+    : seen.signedOut
+      ? "INVOICE_SIGNED_OUT"
+      : seen.status === null
+        ? "INVOICE_NO_ANSWER"
+        : seen.status >= 400
+          ? "INVOICE_SITE_REFUSED"
+          : seen.shown === "refused"
+            ? "INVOICE_API_REFUSED"
+            : "INVOICE_PAGE_NOT_OPENED";
+  return new JourneyStop(code, {
+    ...(seen.status !== null && seen.status >= 400
+      ? { status: seen.status }
+      : {}),
+    ...(seen.refusalCode && /^[A-Z][A-Z0-9_]{2,63}$/.test(seen.refusalCode)
+      ? { apiCode: seen.refusalCode }
+      : {}),
+    ...(seen.recorded === null ? {} : { invoiceRecorded: seen.recorded }),
+  });
 }
 
 const SECRET_SHAPES: readonly [string, RegExp][] = [
@@ -177,12 +224,17 @@ export type OrderReceipt = {
   };
   invoice: {
     invoiceId: string;
+    /** The period as stored; both ends count, in UTC with milliseconds. */
+    periodStart: string;
+    periodEnd: string;
     lineAmount: Money;
     invoiceAmount: Money;
     lineCount: number;
     /** Lines of the same invoice that belong to other work on this tenant. */
     otherLineCount: number;
     linesSumToTotal: boolean;
+    /** Invoices of this period after the same form was sent a second time. */
+    invoicesForPeriod: number;
     tenantPageRead: boolean;
     opsPageRead: boolean;
   };
@@ -280,6 +332,13 @@ function orderProblems(order: OrderReceipt): string[] {
     bill.opsPageRead !== true
   )
     problems.push("INVOICE_READBACK_MISSING");
+  const completed = Date.parse(done?.completedAt);
+  if (
+    !(Date.parse(bill?.periodStart) <= completed) ||
+    !(completed <= Date.parse(bill?.periodEnd))
+  )
+    problems.push("INVOICE_PERIOD_MISSES_ORDER");
+  if (bill?.invoicesForPeriod !== 1) problems.push("INVOICE_REPEATED");
   return problems;
 }
 
@@ -480,7 +539,7 @@ export function buildReceipt(
     )
     .map(({ caseId }) => caseId);
   return {
-    schema: "shared-dev-noncore-journey/1",
+    schema: "shared-dev-noncore-journey/2",
     result: verdict.result,
     reasons: verdict.reasons,
     resultMeaning:
