@@ -15,10 +15,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 
-// @ts-expect-error -- TS7016: no declaration file for live-document-samples.mjs
-import * as samplesModule from "../../../e2e/system-remediation/sr-live-doc-001/live-document-samples.mjs";
-
-const { MAX_GENERATE_MS, MAX_WAIT_MS } = samplesModule;
+import {
+  MAX_GENERATE_MS,
+  MAX_WAIT_MS,
+  // @ts-expect-error -- TS7016: no declaration file for live-document-samples.mjs
+} from "../../../e2e/system-remediation/sr-live-doc-001/live-document-samples.mjs";
 
 // Use ESLint's declared YAML dependency without adding a workflow dependency
 // (same approach as ci-integ-voice-r03-gate.test.ts).

@@ -153,7 +153,7 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-4: document samples", () => {
   }
 
   /** One finished trip, reported the way the dispatch module reports it. */
-  const completeTrip = (completedAt: string, tenantId = TENANT) =>
+  const completeTrip = (completedAt: string, tenantId: string = TENANT) =>
     billing.handleOwnedMobilityTripCompleted({
       tenantId,
       driverId: "drv-demo-001",
@@ -986,6 +986,27 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-4: document samples", () => {
         },
       );
     });
+
+    it.each([
+      ["a clear", false],
+      ["an unclear", true],
+    ])(
+      "hands over the new invoice, not an older unusable one, after %s answer",
+      async (_name, lost) => {
+        await completeTrip("2026-11-05T09:40:00.000Z");
+        const old = made()[0]!.invoiceId;
+        change = (url, items) => {
+          if (url !== INVOICES) return;
+          items.reverse(); // the product lists the newest first
+          items[0].artifact_url = null;
+        };
+        if (lost) loseAnswer(() => new Response("", { status: 504 }));
+        expect(await run()).toBe(0);
+        const [invoice, ...others] = made();
+        expect(others.map(({ invoiceId }) => invoiceId)).toEqual([old]);
+        expect(written()).toContain(`/tenant-invoice/${invoice!.invoiceId}?`);
+      },
+    );
 
     it("stops asking when the time for it is used up", async () => {
       await startWithoutInvoice("2026-01-05T09:40:00.000Z");
