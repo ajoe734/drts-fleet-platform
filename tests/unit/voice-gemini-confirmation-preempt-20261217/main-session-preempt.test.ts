@@ -2545,6 +2545,249 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
     }
   });
 
+  it("guards active callerSegment against duplicate present_confirmation (same or stale alternate proposal_ref) so live confirmation commits once", async () => {
+    const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute();
+    try {
+      const primary = sockets[0]!;
+      await armConfirmation(primary);
+
+      // Caller starts speaking "好，我確認送出。" (less than 300ms silence -> callerSegment active).
+      route.handleInboundAudio(makeSpeechMuLawFrame());
+      sendSilenceFrames(route, 5);
+      await tick();
+      expect(sockets).toHaveLength(1);
+
+      for (const [id, ref] of [
+        ["dupPresentSameRef", PROPOSAL_REF],
+        ["dupPresentStaleAltRef", "prop_stale_duplicate_002"],
+      ] as const) {
+        primary.message({
+          toolCall: {
+            functionCalls: [
+              { id, name: "present_confirmation", args: { proposal_ref: ref } },
+            ],
+          },
+        });
+        await tick();
+        const response = primary.sent.at(-1) as {
+          toolResponse?: {
+            functionResponses?: {
+              id?: string;
+              response?: { data?: unknown };
+            }[];
+          };
+        };
+        expect(response.toolResponse?.functionResponses?.[0]?.id).toBe(id);
+        expect(
+          response.toolResponse?.functionResponses?.[0]?.response?.data,
+        ).toEqual({
+          readback_instruction:
+            "確認摘要正在播放或已播放。請靜待來電者回答，不要再呼叫 present_confirmation。",
+        });
+      }
+
+      // Finish silence boundary: preserved callerSegment opens isolated child and commits once.
+      sendSilenceFrames(route, 10);
+      await tick();
+      expect(sockets).toHaveLength(2);
+      const isolated = sockets[1]!;
+      isolated.open();
+      isolated.message({
+        setupComplete: { sessionId: "isolated-dup-present" },
+      });
+      await tick();
+      isolated.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "isoAfterDupPresent",
+              name: "respond_to_confirmation",
+              args: { proposal_ref: PROPOSAL_REF, decision: "confirm" },
+            },
+          ],
+        },
+      });
+      await tick();
+      expect(confirmCalls).toHaveLength(1);
+      expect(confirmCalls[0]?.decision).toBe("confirm");
+    } finally {
+      route.close();
+    }
+  });
+
+  it("guards in-flight isolated confirmationDecision against duplicate present_confirmation", async () => {
+    let resolveIsolated!: () => void;
+    const isolatedGate = new Promise<void>((resolve) => {
+      resolveIsolated = resolve;
+    });
+    const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute({
+      onRespondToConfirmation: async (record, defaultResult) => {
+        if (record.callId.startsWith("confirmation_")) {
+          await isolatedGate;
+        }
+        return defaultResult;
+      },
+    });
+    try {
+      const primary = sockets[0]!;
+      await armConfirmation(primary);
+      route.handleInboundAudio(makeSpeechMuLawFrame());
+      sendSilenceFrames(route, 15);
+      await tick();
+      expect(sockets).toHaveLength(2);
+      const isolated = sockets[1]!;
+      isolated.open();
+      isolated.message({ setupComplete: { sessionId: "isolated-inflight" } });
+      await tick();
+      isolated.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "isoInflight1",
+              name: "respond_to_confirmation",
+              args: { proposal_ref: PROPOSAL_REF, decision: "confirm" },
+            },
+          ],
+        },
+      });
+      await tick();
+
+      // Main session tries to re-present while isolated judgment executeToolCall is still pending.
+      primary.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "dupPresentInflight",
+              name: "present_confirmation",
+              args: { proposal_ref: PROPOSAL_REF },
+            },
+          ],
+        },
+      });
+      await tick();
+      const response = primary.sent.at(-1) as {
+        toolResponse?: {
+          functionResponses?: { id?: string; response?: { data?: unknown } }[];
+        };
+      };
+      expect(response.toolResponse?.functionResponses?.[0]?.id).toBe(
+        "dupPresentInflight",
+      );
+      expect(
+        response.toolResponse?.functionResponses?.[0]?.response?.data,
+      ).toEqual({
+        readback_instruction:
+          "確認摘要正在播放或已播放。請靜待來電者回答，不要再呼叫 present_confirmation。",
+      });
+
+      resolveIsolated();
+      await tick();
+      await tick();
+      expect(confirmCalls).toHaveLength(1);
+      expect(confirmCalls[0]?.decision).toBe("confirm");
+    } finally {
+      resolveIsolated();
+      route.close();
+    }
+  });
+
+  it("gates back-to-back present_confirmation calls synchronously while the first executeToolCall is still pending", async () => {
+    let releaseFirstPresent!: () => void;
+    const firstPresentGate = new Promise<void>((resolve) => {
+      releaseFirstPresent = resolve;
+    });
+    let presentExecuteCount = 0;
+    const sockets: Wire[] = [];
+    const route = new NativeVoiceCallRoute({
+      sessionId: "sess_sync_present_gate",
+      scopeId: "gemini-preempt-scope",
+      principalId: "native_voice_provider",
+      pbx: { sendAudio: () => undefined, flush: () => undefined },
+      outputSampleRateHz: 8_000,
+      createDuplexSession: () =>
+        new GeminiLiveDuplexSession(
+          () => {
+            const s = new Wire();
+            sockets.push(s);
+            return s;
+          },
+          {
+            url: "wss://fixture.invalid",
+            headers: {},
+            model: "models/test",
+            voice: "Aoede",
+          },
+        ),
+      executeToolCall: async (proposal) => {
+        if (proposal.name === "present_confirmation") {
+          presentExecuteCount += 1;
+          await firstPresentGate;
+          return {
+            tool: "present_confirmation",
+            outcome: "ok",
+            data: {
+              proposal_ref: PROPOSAL_REF,
+              confirmation_id: "conf_sync_1",
+              authoritative_readback: "預約確認摘要",
+              expires_at: new Date(Date.now() + 180_000).toISOString(),
+            },
+            correlation_ref: "corr_sync_1",
+          };
+        }
+        return {
+          tool: proposal.name,
+          outcome: "ok",
+          data: {},
+          correlation_ref: "corr_other",
+        };
+      },
+      playConfirmationReadback: async () => true,
+    });
+    try {
+      const primary = sockets[0]!;
+      primary.open();
+      primary.message({ setupComplete: { sessionId: "primary-sync" } });
+      await tick();
+
+      primary.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "firstPresent",
+              name: "present_confirmation",
+              args: { proposal_ref: PROPOSAL_REF },
+            },
+            {
+              id: "secondPresentSameTick",
+              name: "present_confirmation",
+              args: { proposal_ref: "prop_stale_duplicate_002" },
+            },
+          ],
+        },
+      });
+      await tick();
+      await tick();
+      await tick();
+
+      expect(presentExecuteCount).toBe(1);
+      expect(
+        primary.sent.some((frame) =>
+          JSON.stringify(frame).includes(
+            "確認摘要正在播放或已播放。請靜待來電者回答，不要再呼叫 present_confirmation。",
+          ),
+        ),
+      ).toBe(true);
+
+      releaseFirstPresent();
+      await tick();
+      await tick();
+      expect(presentExecuteCount).toBe(1);
+    } finally {
+      releaseFirstPresent();
+      route.close();
+    }
+  });
+
   it("F1 / F3(a): prevents collecting-phase preemption (hosted run 49964927767 connections=1 race) and lets callerSegment open the isolated connection", async () => {
     const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute();
     try {

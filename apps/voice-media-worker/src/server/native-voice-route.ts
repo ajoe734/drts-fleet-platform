@@ -800,6 +800,10 @@ export class NativeVoiceCallRoute {
   // proposal_ref of the readback currently being armed/played by
   // `activeReadbackCancel` -- cleared everywhere that cancel is cleared.
   private armedConfirmationProposalRef: string | undefined;
+  // proposal_ref of an admitted `present_confirmation` currently queued or
+  // executing (before `armedConfirmationProposalRef` is set) -- closes the
+  // race where back-to-back Gemini tool calls slip past the gate.
+  private pendingConfirmationProposalRef: string | undefined;
   // Survives a replay's own clear-and-recreate of `completedReadback`; reset
   // only when a genuinely different proposal is presented.
   private confirmationReplay:
@@ -1567,6 +1571,7 @@ export class NativeVoiceCallRoute {
     this.activeReadbackCancel?.abort(READBACK_CALLER_SPOKE);
     this.activeReadbackCancel = undefined;
     this.armedConfirmationProposalRef = undefined;
+    this.pendingConfirmationProposalRef = undefined;
     this.notice?.abort();
     // The caller took the turn. The model answers, as after an interruption.
     if (this.readbackRetry) {
@@ -2110,6 +2115,7 @@ export class NativeVoiceCallRoute {
   private retireConnection(flush = true): void {
     this.clearRecentOutput();
     this.toolConnection.abort();
+    this.pendingConfirmationProposalRef = undefined;
     this.activeToolExecutions = 0;
     this.responseTriggerPending = false;
     // An abandoned read or mutation can ignore its abort forever. Its
@@ -2634,6 +2640,20 @@ export class NativeVoiceCallRoute {
   // normal present/clear/replay flow.
   private presentConfirmationGate(proposalRef: string): string | undefined {
     this.expireStaleReadback();
+    if (this.duplexSession.candidateId === "gemini_live") {
+      if (
+        this.pendingConfirmationProposalRef !== undefined ||
+        this.armedConfirmationProposalRef !== undefined
+      )
+        return CONFIRMATION_READBACK_BUSY_INSTRUCTION;
+      if (
+        this.completedReadback &&
+        ((this.callerSegment && !this.callerSegment.signal.aborted) ||
+          (this.confirmationDecision &&
+            !this.confirmationDecision.signal.aborted))
+      )
+        return CONFIRMATION_READBACK_BUSY_INSTRUCTION;
+    }
     if (this.armedConfirmationProposalRef === proposalRef)
       return CONFIRMATION_READBACK_BUSY_INSTRUCTION;
     const readback = this.completedReadback;
@@ -2792,6 +2812,12 @@ export class NativeVoiceCallRoute {
       event.proposal.name === "present_confirmation"
         ? this.presentConfirmationGate(event.proposal.args.proposal_ref)
         : undefined;
+    const admittedPresentProposalRef =
+      !preemptsIsolatedConfirmation &&
+      !duplicatePresentInstruction &&
+      event.proposal.name === "present_confirmation"
+        ? event.proposal.args.proposal_ref
+        : undefined;
     const preemptedReadback = this.completedReadback;
     const judgedReadback = this.confirmationDecision?.readback;
     const receiptLookup = !!workerCall && "otherwise" in workerCall;
@@ -2801,6 +2827,9 @@ export class NativeVoiceCallRoute {
       receiptLookup
         ? undefined
         : this.claimConfirmation(event);
+    if (admittedPresentProposalRef !== undefined) {
+      this.pendingConfirmationProposalRef = admittedPresentProposalRef;
+    }
     const confirming =
       event.proposal.name === "respond_to_confirmation" &&
       event.proposal.args.decision === "confirm";
@@ -3411,6 +3440,12 @@ export class NativeVoiceCallRoute {
 
     const settle = (task: Promise<void>) =>
       task.finally(() => {
+        if (
+          admittedPresentProposalRef !== undefined &&
+          this.pendingConfirmationProposalRef === admittedPresentProposalRef
+        ) {
+          this.pendingConfirmationProposalRef = undefined;
+        }
         if (connection.aborted || !isConnectionCurrent()) return;
         this.toolsEndedAt = Date.now();
         this.activeToolExecutions = Math.max(0, this.activeToolExecutions - 1);
@@ -4057,6 +4092,7 @@ export class NativeVoiceCallRoute {
   private shutDown(): void {
     if (this.closed) return;
     this.closed = true;
+    this.pendingConfirmationProposalRef = undefined;
     clearTimeout(this.silenceTimer);
     this.silenceTimer = undefined;
     clearTimeout(this.replacementTimer);
