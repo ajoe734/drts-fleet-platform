@@ -27,3 +27,12 @@ User instruction (2026-12-26): finish the product instead of splitting work with
 - An item that waits for an outside condition (see "等外部條件" in the finish list) is not dispatched again, and gets no substitute cards, until that condition is met.
 - A reviewer sends work back for defects that meet the first rule or an unmet `required_acceptance`. Other remarks are recorded as later and do not block approval.
 - This does not lower any existing `required_acceptance`, independent review, CI gate or evidence rule, and does not cancel work already in progress. Finish or merge open cards for the same function rather than discarding them.
+
+# Other project hosts
+
+User instruction (2026-12-26): the five project hosts can log in to each other (`ssh drts`, `ssh longhao`, `ssh travel`, `ssh oday`, `ssh pantheon`). Being able to log in is not permission to change another project.
+
+- On another project's host, only read, and only what the current task needs: code, cards, progress, logs and host status. Do not read or copy credentials, keys, tokens, `.env` files or personal data.
+- To get something changed there, first look for an existing card on that project's board. If there is none, open one with that project's own board command and state the problem, the evidence, and the requesting project and task. That project assigns, implements, reviews and accepts the work under its own rules.
+- Apart from opening that card, change nothing there: no files, branches, PRs, existing cards, configuration, services or data, and do not start or stop its workers.
+- This applies to the Supervisor and every worker, including commands run through a third host. Only an explicit user instruction that names the project and the action is an exception. Where two rules differ, the stricter one applies.
