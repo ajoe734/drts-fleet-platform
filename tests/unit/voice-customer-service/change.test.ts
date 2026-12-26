@@ -8,6 +8,7 @@ import type {
   VoiceResolvedLocation,
 } from "@drts/contracts";
 
+import { VoiceLocationService } from "../../../apps/api/src/modules/geo/voice-location.service";
 import type { OwnedMobilityRepository } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.repository";
 import type { OwnedMobilityService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
 import { VehicleEligibilityService } from "../../../apps/api/src/modules/vehicle-eligibility/vehicle-eligibility.service";
@@ -336,6 +337,7 @@ function makeChangeHarness(options: {
   } as unknown as OwnedMobilityService;
 
   const drafts = {
+    previewChange: vi.fn(async () => undefined),
     qualifyResolved: vi.fn(
       async (
         _sid: string,
@@ -449,6 +451,89 @@ function makeChangeHarness(options: {
   };
 }
 
+describe("existing voice order location evidence", () => {
+  function expiredPickup() {
+    const stop = makeResolvedStop(
+      "台北市政府",
+      "台北市政府（乘客描述：北門）",
+      "candidate",
+    );
+    const old = new Date(Date.now() - 130_000).toISOString();
+    stop.validUntil = new Date(Date.parse(old) + 120_000).toISOString();
+    stop.resolutionVersion = `provider:${old}`;
+    stop.entranceId = "north";
+    stop.address = {
+      ...stop.address,
+      placeId: "city-hall",
+      addressId: "gate",
+      normalizedAddress: "台北市政府",
+      resolvedAt: old,
+    };
+    return stop;
+  }
+
+  function fixture() {
+    const stop = expiredPickup();
+    const resolvedAt = new Date(Date.now() - 4000).toISOString();
+    const response = {
+      provider: "provider",
+      resolvedAt,
+      address: { ...stop.address, address: "台北市政府", resolvedAt },
+    };
+    const resolve = vi.fn(async () => response);
+    const service = new VoiceLocationService({
+      health: () => ({
+        status: "healthy",
+        mode: "external",
+        failClosed: false,
+      }),
+      resolve,
+    } as never);
+    return { stop, response, service, resolve };
+  }
+
+  it("uses the provider resolution clock while preserving the approved stop and passenger notes", async () => {
+    const { stop, response, service, resolve } = fixture();
+    const before = structuredClone(stop);
+    const verified = await service.revalidateCommitted(stop);
+    expect(resolve).toHaveBeenCalledWith(
+      expect.objectContaining({ placeId: "city-hall", surface: "callcenter" }),
+    );
+    expect(verified).toMatchObject({
+      entranceId: "north",
+      address: {
+        address: stop.address.address,
+        addressId: "gate",
+        resolvedAt: response.resolvedAt,
+      },
+      resolutionVersion: `provider:${response.resolvedAt}`,
+      validUntil: new Date(
+        Date.parse(response.resolvedAt) + 120_000,
+      ).toISOString(),
+    });
+    expect(stop).toStrictEqual(before);
+  });
+  it.each(["identity", "coordinates", "stale", "provider", "missing"])(
+    "does not renew %s evidence",
+    async (failure) => {
+      const { stop, response, service, resolve } = fixture();
+      if (failure === "identity") response.address.placeId = "another-place";
+      if (failure === "coordinates") response.address.lat += 0.1;
+      if (failure === "stale") {
+        response.resolvedAt = stop.address.resolvedAt;
+        response.address.resolvedAt = stop.address.resolvedAt;
+      }
+      if (failure === "provider") response.provider = "different";
+      if (failure === "missing") delete stop.address.placeId;
+      await expect(service.revalidateCommitted(stop)).rejects.toMatchObject({
+        code: "LOCATION_AMBIGUOUS",
+      });
+      if (failure === "missing") expect(resolve).not.toHaveBeenCalled();
+      expect(Date.parse(stop.validUntil)).toBeLessThan(Date.now());
+    },
+  );
+});
+
 describe("VCS-CHANGE-001 VoiceDomainToolPorts prepare_booking_change", () => {
   it("rejects RESOURCE_NOT_ACCESSIBLE for a foreign order (no tenant/session impersonation)", async () => {
     const h = makeChangeHarness({
@@ -478,7 +563,11 @@ describe("VCS-CHANGE-001 VoiceDomainToolPorts prepare_booking_change", () => {
   });
 
   it("seals a typed diff (luggage/passenger/pickup point) and the order's current version, never mutating the order itself", async () => {
-    const h = makeChangeHarness({ initialOrder: makeOrder() });
+    const pickupPointStop = {
+      ...makeResolvedStop("台北車站東三門", "台北車站東三門", "cand_p"),
+      pickupPlan: { pickupPointRef: "pp_east3_gate" },
+    };
+    const h = makeChangeHarness({ initialOrder: makeOrder(), pickupPointStop });
     const result = await h.run("prepare_booking_change", {
       booking_ref: ORDER_ID,
       changes: {
@@ -822,6 +911,36 @@ describe("VCS-CHANGE-001 VoiceDomainToolPorts change_booking confirm: requalifie
     expect(updated.bookingRequirements?.luggageCount).toBe(2);
     expect(updated.bookingRequirements?.passengerCount).toBe(2);
     expect(updated.pickup.addressId).toBe("pp_east3_gate");
+  });
+
+  it("previews a time change without a qualification snapshot but rejects confirmation without writing the order", async () => {
+    const initialOrder = makeOrder();
+    delete initialOrder.bookingQualification;
+    const h = makeChangeHarness({ initialOrder });
+    const prep = await h.run("prepare_booking_change", {
+      booking_ref: ORDER_ID,
+      changes: {
+        timing: {
+          mode: "scheduled",
+          pickup_at: new Date(Date.now() + 3_600_000).toISOString(),
+          time_zone: "Asia/Taipei",
+        },
+      },
+    });
+    expect(prep.outcome).toBe("ok");
+    expect(h.drafts.previewChange).not.toHaveBeenCalled();
+
+    const confirm = await h.run("respond_to_confirmation", {
+      proposal_ref: String(prep.data.proposal_ref),
+      decision: "confirm",
+    });
+    expect(confirm).toMatchObject({
+      outcome: "rejected",
+      error_code: "CAPABILITY_UNAVAILABLE",
+      data: { receipt_status: "failed" },
+    });
+    expect(h.drafts.qualifyResolved).not.toHaveBeenCalled();
+    expect(h.commitVoiceOrderMutation).not.toHaveBeenCalled();
   });
 
   it("routes vehicle-need changes on orders missing baseline to replacement preflight, and rejects CAPABILITY_UNAVAILABLE at confirm time when baseline is absent (F09/R03)", async () => {
