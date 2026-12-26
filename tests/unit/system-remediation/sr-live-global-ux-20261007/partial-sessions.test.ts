@@ -1088,7 +1088,61 @@ describe("cases that run with the tenant_viewer login of the run", () => {
           sessionKind: "authorized-isolation",
         });
       }
+
+      // The whole case, with a page that satisfies every check.
+      vi.stubEnv("GLOBAL_UX_ARTIFACT_ROOT", root);
+      vi.doMock(
+        "../../../e2e/system-remediation/sr-live-global-ux-20261007/browser-checks",
+        () => ({
+          keyboardSteps: async () => {},
+          measurePage: async () => ({}),
+          measureKeyboard: async () => ({}),
+          measureContrast: async () => ({}),
+        }),
+      );
+      const holds = () => ({ pass: true, message: () => "" });
+      expect.extend({ toBeVisible: holds, toHaveText: holds });
+      await load(session);
+      const masks: string[] = [];
+      const page = {
+        on: () => {},
+        url: () => `${CONTROLLED_VIEWER.origin}/users`,
+        goto: async () => readback({}),
+        locator: (selector: string) => selector,
+        getByText: (text: RegExp) => text,
+        screenshot: async ({ mask }: { mask: unknown[] }) => {
+          masks.push(...mask.map(String));
+          return Buffer.from("png");
+        },
+      };
+      await registeredTests.get(lent)!({
+        browser: {
+          newContext: vi.fn(async () => ({
+            request: { get: async () => readback({}) },
+            addCookies: async () => {},
+            addInitScript: async () => {},
+            route: async () => {},
+            newPage: async () => page,
+            close: async () => {},
+          })),
+        },
+      });
+      expect(row()).toMatchObject({
+        status: "passed",
+        role: "tenant_viewer",
+        sessionKind: "authorized-isolation",
+        runtimeSha: head,
+      });
+      // The member's mailbox address must not reach a retained screenshot.
+      const [byText, byValue] = masks;
+      expect("journey+pwd-tenant@mail.drts.test").toMatch(
+        new RegExp(byText!.slice(1, -1)),
+      );
+      expect(byValue).toBe('input[value*="@"]');
     } finally {
+      vi.doUnmock(
+        "../../../e2e/system-remediation/sr-live-global-ux-20261007/browser-checks",
+      );
       rmSync(root, { recursive: true, force: true });
     }
   });

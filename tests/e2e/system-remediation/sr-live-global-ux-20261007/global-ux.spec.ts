@@ -359,7 +359,16 @@ for (const c of cases(inventory)) {
       mkdirSync(path.dirname(destination), { recursive: true });
       const bytes = await page.screenshot({
         fullPage: true,
-        mask: recipe.mask.map((selector) => page.locator(selector)),
+        mask: [
+          ...recipe.mask.map((selector) => page.locator(selector)),
+          // The lent member has a real mailbox address, which a page can show.
+          ...(caseSet === "controlled"
+            ? [
+                page.getByText(/[^\s@]+@[^\s@]+\.[^\s@]+/),
+                page.locator('input[value*="@"]'),
+              ]
+            : []),
+        ],
       });
       writeFileSync(destination, bytes);
       row.screenshot = screenshot;
