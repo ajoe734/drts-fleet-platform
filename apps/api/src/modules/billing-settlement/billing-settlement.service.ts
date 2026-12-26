@@ -2678,6 +2678,8 @@ export class BillingSettlementService implements OnModuleInit {
       const [batch] = state.reimbursements;
       const reserved = proposal?.statement;
       const reimbursement = proposal?.reimbursement;
+      const statementId =
+        statement?.statementId ?? reserved?.statementId ?? batch?.statementId;
       if (
         state.statements.length > 1 ||
         state.reimbursements.length > 1 ||
@@ -2685,16 +2687,12 @@ export class BillingSettlementService implements OnModuleInit {
           (row) =>
             row &&
             (row.driverId !== identity.driverId ||
-              row.periodMonth !== identity.periodMonth),
+              row.periodMonth !== identity.periodMonth ||
+              row.statementId !== statementId),
         ) ||
-        (statement && batch && batch.statementId !== statement.statementId) ||
         (statement &&
           reserved &&
-          (statement.statementId !== reserved.statementId ||
-            statement.feePlanVersion !== reserved.feePlanVersion)) ||
-        (batch && reserved && batch.statementId !== reserved.statementId) ||
-        (reimbursement &&
-          reimbursement.statementId !== reserved?.statementId) ||
+          statement.feePlanVersion !== reserved.feePlanVersion) ||
         (batch && reimbursement && batch.batchId !== reimbursement.batchId)
       ) {
         throw driverStatementHistoryConflict(identity);
@@ -2734,9 +2732,7 @@ export class BillingSettlementService implements OnModuleInit {
               createdAt: now,
               updatedAt: now,
             };
-        const oldBatch = canonical.reimbursements.find(
-          (batch) => batch.statementId === statement.statementId,
-        );
+        const [oldBatch] = canonical.reimbursements;
         // A legacy independently committed statement owns its original lines.
         // Repair only its missing relation, never include newly arrived orders.
         const orderIds = new Set(
@@ -2756,6 +2752,8 @@ export class BillingSettlementService implements OnModuleInit {
           );
           if (modes.size !== 1) throw driverStatementHistoryConflict(identity);
           mode = [...modes][0]!;
+          if (mode === "platform_funded" && existing.payoutStatus === "paid")
+            throw driverStatementHistoryConflict(identity);
         }
         if (
           existing &&
@@ -2773,7 +2771,9 @@ export class BillingSettlementService implements OnModuleInit {
             true,
           );
         }
-        const reimbursementItems = this.createReimbursementItems(source, mode);
+        const reimbursementItems = oldBatch
+          ? []
+          : this.createReimbursementItems(source, mode);
         const reimbursement: ReimbursementBatchRecord | null = oldBatch
           ? this.cloneReimbursementBatch(oldBatch)
           : reimbursementItems.length
@@ -2812,20 +2812,22 @@ export class BillingSettlementService implements OnModuleInit {
       });
       checkHistory(canonical, proposal);
       const statement =
-        canonical.statements.find(
-          (row) => row.statementId === proposal.statement.statementId,
-        ) ?? this.cloneStatement(proposal.statement);
-      const existingBatch = canonical.reimbursements.find(
-        (batch) => batch.statementId === statement.statementId,
-      );
+        canonical.statements[0] ?? this.cloneStatement(proposal.statement);
+      const [existingBatch] = canonical.reimbursements;
       const reimbursement =
         existingBatch ??
         (proposal.reimbursement
           ? this.cloneReimbursementBatch(proposal.reimbursement)
           : null);
-      const statementMissing = !canonical.statements.some(
-        (row) => row.statementId === statement.statementId,
-      );
+      const statementMissing = !canonical.statements.length;
+      // A paid row with a missing counterpart is not a normal interrupted
+      // generation. Never reintroduce the pending status from a reservation.
+      if (
+        (statementMissing && existingBatch?.status === "paid") ||
+        (!existingBatch && reimbursement && statement.payoutStatus === "paid")
+      ) {
+        throw driverStatementHistoryConflict(identity);
+      }
       if (statementMissing && !statement.artifactDownloadMetadata) {
         const bytes = await renderBillingDocumentPdf(
           buildDriverStatementPdfRows(statement),
