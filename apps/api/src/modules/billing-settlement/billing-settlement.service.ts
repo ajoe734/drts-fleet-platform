@@ -1498,20 +1498,26 @@ export class BillingSettlementService implements OnModuleInit {
     this.assertClosedPeriod(command.periodStart, command.periodEnd);
 
     let invoice: StoredTenantInvoice;
-    // Not saved: another request invoiced some of these trips meanwhile. The
-    // next round answers with that invoice, or bills only the other trips.
-    do {
+    // Other requests may invoice these trips at any point. Then this one looks
+    // again: it answers with the invoice of its own period, or bills the rest.
+    for (;;) {
       const existingInvoice = await this.findTenantInvoiceForPeriod(command);
       if (existingInvoice) {
         return this.cloneInvoice(
           this.ensureTenantInvoiceArtifact(existingInvoice),
         );
       }
-      invoice = await this.buildTenantInvoice(
-        command,
-        await this.listTripsToInvoice(command),
-      );
-    } while (!(await this.saveTenantInvoiceOnce(invoice)));
+      const trips = await this.listTripsToInvoice(command);
+      if (trips.length > 0) {
+        invoice = await this.buildTenantInvoice(command, trips);
+        if (await this.saveTenantInvoiceOnce(invoice)) break;
+      } else if (!(await this.findTenantInvoiceForPeriod(command))) {
+        throw this.tenantInvoiceRefusal(
+          command,
+          "Every eligible trip in the requested billing period is already on an invoice.",
+        );
+      }
+    }
     this.auditNotificationService.recordNotification({
       tenantId: command.tenantId,
       channel: "ops_notice",
@@ -1542,7 +1548,19 @@ export class BillingSettlementService implements OnModuleInit {
     return this.cloneInvoice(invoice);
   }
 
-  /** Finished trips of the period not yet on an invoice; throws if none. */
+  private tenantInvoiceRefusal(
+    { tenantId, periodStart, periodEnd }: GenerateTenantInvoiceCommand,
+    message: string,
+  ) {
+    return new ApiRequestError(
+      HttpStatus.BAD_REQUEST,
+      "VALIDATION_ERROR",
+      message,
+      { tenantId, periodStart, periodEnd },
+    );
+  }
+
+  /** The period's finished trips that are not on an invoice; may be none. */
   private async listTripsToInvoice(command: GenerateTenantInvoiceCommand) {
     const eligibleTrips = (
       await this.listTenantInvoiceTripsInPeriod(
@@ -1552,27 +1570,17 @@ export class BillingSettlementService implements OnModuleInit {
         { requireAuthoritativeRead: true },
       )
     ).filter((trip) => trip.eligibleForTenantInvoice);
+    if (eligibleTrips.length === 0) {
+      throw this.tenantInvoiceRefusal(
+        command,
+        "No eligible trips found for the requested billing period.",
+      );
+    }
     const invoiced = await this.findInvoicedOrderIds(
       command.tenantId,
       eligibleTrips.map((trip) => trip.orderId),
     );
-    const trips = eligibleTrips.filter((trip) => !invoiced.has(trip.orderId));
-
-    if (trips.length === 0) {
-      throw new ApiRequestError(
-        HttpStatus.BAD_REQUEST,
-        "VALIDATION_ERROR",
-        eligibleTrips.length === 0
-          ? "No eligible trips found for the requested billing period."
-          : "Every eligible trip in the requested billing period is already on an invoice.",
-        {
-          tenantId: command.tenantId,
-          periodStart: command.periodStart,
-          periodEnd: command.periodEnd,
-        },
-      );
-    }
-    return trips;
+    return eligibleTrips.filter((trip) => !invoiced.has(trip.orderId));
   }
 
   private async buildTenantInvoice(

@@ -562,6 +562,28 @@ describe.each([
       }
     });
 
+    it("gives the invoice that the same period got between its two looks", async () => {
+      const time = COMPLETIONS.airport_dropoff[0]!;
+      const trip = await complete("airport_dropoff", time);
+      const service = instances[0]!.service as unknown as {
+        findInvoicedOrderIds(...of: unknown[]): Promise<Set<string>>;
+      };
+      const look = service.findInvoicedOrderIds.bind(service);
+      let between: unknown;
+      // This request has seen no invoice for its period; now one is issued.
+      vi.spyOn(service, "findInvoicedOrderIds").mockImplementationOnce(
+        async (...of) => {
+          between = await submit(time, shift(time, 1));
+          return look(...of);
+        },
+      );
+      const result = await submit(time, shift(time, 1));
+      expect(between).toMatchObject({ ok: true });
+      expect(result).toEqual(between);
+      expectBilledOnce(await register(), [trip]);
+      expect(noticeCount()).toBe(1);
+    });
+
     it("bills once when four requests for one period really overlap", async () => {
       const [start, end] = [
         COMPLETIONS.travel_group[0]!,
