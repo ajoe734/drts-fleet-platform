@@ -24,7 +24,7 @@ const TRADITIONAL: Readonly<Record<string, string>> = {
 // two equal words concedes a point before an objection (好是好). So 麻煩 needs
 // its object, and 是 or 行 without 的 only opens an answer or repeats itself.
 const PARTICLES = "(?:啊|喔|哦|呀|啦)*";
-const AGREEMENT = `(?:(?:好的|好|對的|對|是的|可以的|可以|沒錯|沒有錯|沒問題|沒有問題|正確|確認|確定|同意|就照這樣|照這樣|就這樣|ok|okay|yes)${PARTICLES})+`;
+const AGREEMENT = `(?:(?:好的|好|對的|對|是的|可以的|可以|沒錯|沒有錯|沒問題|沒有問題|正確|我?(?:確認|確定)(?:送出)?|我?同意|就照這樣|照這樣|就這樣|ok|okay|yes)${PARTICLES})+`;
 const YES = `(?:是${PARTICLES}(?:,?是${PARTICLES})*|行${PARTICLES}(?:,?行${PARTICLES})*)`;
 const COURTESY = `(?:(?:麻煩你|麻煩您|拜託|謝謝你|謝謝您|謝謝|(?:麻煩|請)?幫我(?:預約|訂車|叫車|安排|送出|下單))${PARTICLES})`;
 const EXPLICIT_CONSENT = new RegExp(

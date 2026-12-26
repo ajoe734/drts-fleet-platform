@@ -2545,6 +2545,675 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
     }
   });
 
+  it("guards active callerSegment against duplicate present_confirmation (same or stale alternate proposal_ref) so live confirmation commits once", async () => {
+    const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute();
+    try {
+      const primary = sockets[0]!;
+      await armConfirmation(primary);
+
+      // Caller starts speaking "好，我確認送出。" (less than 300ms silence -> callerSegment active).
+      route.handleInboundAudio(makeSpeechMuLawFrame());
+      sendSilenceFrames(route, 5);
+      await tick();
+      expect(sockets).toHaveLength(1);
+
+      for (const [id, ref] of [
+        ["dupPresentSameRef", PROPOSAL_REF],
+        ["dupPresentStaleAltRef", "prop_stale_duplicate_002"],
+      ] as const) {
+        primary.message({
+          toolCall: {
+            functionCalls: [
+              { id, name: "present_confirmation", args: { proposal_ref: ref } },
+            ],
+          },
+        });
+        await tick();
+        const response = primary.sent.at(-1) as {
+          toolResponse?: {
+            functionResponses?: {
+              id?: string;
+              response?: { data?: unknown };
+            }[];
+          };
+        };
+        expect(response.toolResponse?.functionResponses?.[0]?.id).toBe(id);
+        expect(
+          response.toolResponse?.functionResponses?.[0]?.response?.data,
+        ).toEqual({
+          readback_instruction:
+            "確認摘要正在播放或已播放。請靜待來電者回答，不要再呼叫 present_confirmation。",
+        });
+      }
+
+      // Finish silence boundary: preserved callerSegment opens isolated child and commits once.
+      sendSilenceFrames(route, 10);
+      await tick();
+      expect(sockets).toHaveLength(2);
+      const isolated = sockets[1]!;
+      isolated.open();
+      isolated.message({
+        setupComplete: { sessionId: "isolated-dup-present" },
+      });
+      await tick();
+      isolated.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "isoAfterDupPresent",
+              name: "respond_to_confirmation",
+              args: { proposal_ref: PROPOSAL_REF, decision: "confirm" },
+            },
+          ],
+        },
+      });
+      await tick();
+      expect(confirmCalls).toHaveLength(1);
+      expect(confirmCalls[0]?.decision).toBe("confirm");
+    } finally {
+      route.close();
+    }
+  });
+
+  it("guards in-flight isolated confirmationDecision against duplicate present_confirmation", async () => {
+    let resolveIsolated!: () => void;
+    const isolatedGate = new Promise<void>((resolve) => {
+      resolveIsolated = resolve;
+    });
+    const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute({
+      onRespondToConfirmation: async (record, defaultResult) => {
+        if (record.callId.startsWith("confirmation_")) {
+          await isolatedGate;
+        }
+        return defaultResult;
+      },
+    });
+    try {
+      const primary = sockets[0]!;
+      await armConfirmation(primary);
+      route.handleInboundAudio(makeSpeechMuLawFrame());
+      sendSilenceFrames(route, 15);
+      await tick();
+      expect(sockets).toHaveLength(2);
+      const isolated = sockets[1]!;
+      isolated.open();
+      isolated.message({ setupComplete: { sessionId: "isolated-inflight" } });
+      await tick();
+      isolated.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "isoInflight1",
+              name: "respond_to_confirmation",
+              args: { proposal_ref: PROPOSAL_REF, decision: "confirm" },
+            },
+          ],
+        },
+      });
+      await tick();
+
+      // Main session tries to re-present while isolated judgment executeToolCall is still pending.
+      primary.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "dupPresentInflight",
+              name: "present_confirmation",
+              args: { proposal_ref: PROPOSAL_REF },
+            },
+          ],
+        },
+      });
+      await tick();
+      const response = primary.sent.at(-1) as {
+        toolResponse?: {
+          functionResponses?: { id?: string; response?: { data?: unknown } }[];
+        };
+      };
+      expect(response.toolResponse?.functionResponses?.[0]?.id).toBe(
+        "dupPresentInflight",
+      );
+      expect(
+        response.toolResponse?.functionResponses?.[0]?.response?.data,
+      ).toEqual({
+        readback_instruction:
+          "確認摘要正在播放或已播放。請靜待來電者回答，不要再呼叫 present_confirmation。",
+      });
+
+      resolveIsolated();
+      await tick();
+      await tick();
+      expect(confirmCalls).toHaveLength(1);
+      expect(confirmCalls[0]?.decision).toBe("confirm");
+    } finally {
+      resolveIsolated();
+      route.close();
+    }
+  });
+
+  it("gates back-to-back present_confirmation calls synchronously while the first executeToolCall is still pending", async () => {
+    let releaseFirstPresent!: () => void;
+    const firstPresentGate = new Promise<void>((resolve) => {
+      releaseFirstPresent = resolve;
+    });
+    let presentExecuteCount = 0;
+    const sockets: Wire[] = [];
+    const route = new NativeVoiceCallRoute({
+      sessionId: "sess_sync_present_gate",
+      scopeId: "gemini-preempt-scope",
+      principalId: "native_voice_provider",
+      pbx: { sendAudio: () => undefined, flush: () => undefined },
+      outputSampleRateHz: 8_000,
+      createDuplexSession: () =>
+        new GeminiLiveDuplexSession(
+          () => {
+            const s = new Wire();
+            sockets.push(s);
+            return s;
+          },
+          {
+            url: "wss://fixture.invalid",
+            headers: {},
+            model: "models/test",
+            voice: "Aoede",
+          },
+        ),
+      executeToolCall: async (proposal) => {
+        if (proposal.name === "present_confirmation") {
+          presentExecuteCount += 1;
+          await firstPresentGate;
+          return {
+            tool: "present_confirmation",
+            outcome: "ok",
+            data: {
+              proposal_ref: PROPOSAL_REF,
+              confirmation_id: "conf_sync_1",
+              authoritative_readback: "預約確認摘要",
+              expires_at: new Date(Date.now() + 180_000).toISOString(),
+            },
+            correlation_ref: "corr_sync_1",
+          };
+        }
+        return {
+          tool: proposal.name,
+          outcome: "ok",
+          data: {},
+          correlation_ref: "corr_other",
+        };
+      },
+      playConfirmationReadback: async () => true,
+    });
+    try {
+      const primary = sockets[0]!;
+      primary.open();
+      primary.message({ setupComplete: { sessionId: "primary-sync" } });
+      await tick();
+
+      primary.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "firstPresent",
+              name: "present_confirmation",
+              args: { proposal_ref: PROPOSAL_REF },
+            },
+            {
+              id: "secondPresentSameTick",
+              name: "present_confirmation",
+              args: { proposal_ref: "prop_stale_duplicate_002" },
+            },
+          ],
+        },
+      });
+      await tick();
+      await tick();
+      await tick();
+
+      expect(presentExecuteCount).toBe(1);
+      expect(
+        primary.sent.some((frame) =>
+          JSON.stringify(frame).includes(
+            "確認摘要正在播放或已播放。請靜待來電者回答，不要再呼叫 present_confirmation。",
+          ),
+        ),
+      ).toBe(true);
+
+      releaseFirstPresent();
+      await tick();
+      await tick();
+      expect(presentExecuteCount).toBe(1);
+    } finally {
+      releaseFirstPresent();
+      route.close();
+    }
+  });
+
+  it("admits a worker retry present_confirmation after readback failure while still gating duplicate model calls during the retry", async () => {
+    let releaseRetryPresent!: () => void;
+    const retryPresentGate = new Promise<void>((resolve) => {
+      releaseRetryPresent = resolve;
+    });
+    let presentExecuteCount = 0;
+    const sockets: Wire[] = [];
+    const route = new NativeVoiceCallRoute({
+      sessionId: "sess_retry_present_gate",
+      scopeId: "gemini-preempt-scope",
+      principalId: "native_voice_provider",
+      pbx: { sendAudio: () => undefined, flush: () => undefined },
+      outputSampleRateHz: 8_000,
+      createDuplexSession: () =>
+        new GeminiLiveDuplexSession(
+          () => {
+            const s = new Wire();
+            sockets.push(s);
+            return s;
+          },
+          {
+            url: "wss://fixture.invalid",
+            headers: {},
+            model: "models/test",
+            voice: "Aoede",
+          },
+        ),
+      executeToolCall: async (proposal) => {
+        if (proposal.name === "present_confirmation") {
+          presentExecuteCount += 1;
+          if (presentExecuteCount === 2) {
+            await retryPresentGate;
+          }
+          return {
+            tool: "present_confirmation",
+            outcome: "ok",
+            data: {
+              proposal_ref: PROPOSAL_REF,
+              confirmation_id: `conf_retry_${presentExecuteCount}`,
+              authoritative_readback: "預約確認摘要",
+              expires_at: new Date(Date.now() + 180_000).toISOString(),
+            },
+            correlation_ref: `corr_retry_${presentExecuteCount}`,
+          };
+        }
+        return {
+          tool: proposal.name,
+          outcome: "ok",
+          data: {},
+          correlation_ref: "corr_other",
+        };
+      },
+      playConfirmationReadback: async () => presentExecuteCount >= 2,
+    });
+    try {
+      const primary = sockets[0]!;
+      primary.open();
+      primary.message({ setupComplete: { sessionId: "primary-retry" } });
+      await tick();
+
+      // Model initiates present_confirmation; playback fails (non-barge-in)
+      // so readbackFailed() synchronously queues a worker { retry: true }
+      // present_confirmation for the same proposal_ref before outer settle().
+      primary.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "firstPresentFail",
+              name: "present_confirmation",
+              args: { proposal_ref: PROPOSAL_REF },
+            },
+          ],
+        },
+      });
+      await tick();
+      await tick();
+      await tick();
+
+      // Worker retry MUST have been admitted and started executing.
+      expect(presentExecuteCount).toBe(2);
+
+      // Outer settle() already ran; verify it did NOT clobber the retry's
+      // pendingConfirmation guard when the model sends a duplicate call.
+      primary.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "dupDuringRetry",
+              name: "present_confirmation",
+              args: { proposal_ref: PROPOSAL_REF },
+            },
+          ],
+        },
+      });
+      await tick();
+      await tick();
+
+      expect(presentExecuteCount).toBe(2);
+      expect(
+        primary.sent.some(
+          (frame) =>
+            JSON.stringify(frame).includes("dupDuringRetry") &&
+            JSON.stringify(frame).includes(
+              "確認摘要正在播放或已播放。請靜待來電者回答，不要再呼叫 present_confirmation。",
+            ),
+        ),
+      ).toBe(true);
+
+      releaseRetryPresent();
+      await tick();
+      await tick();
+      expect(presentExecuteCount).toBe(2);
+    } finally {
+      releaseRetryPresent();
+      route.close();
+    }
+  });
+
+  it("short-circuits duplicate prepare_booking with identical args while confirmation is playing or armed", async () => {
+    const sockets: Wire[] = [];
+    let releasePlayback!: () => void;
+    const playbackGate = new Promise<boolean>((resolve) => {
+      releasePlayback = () => resolve(true);
+    });
+    const executedTools: Array<{ name: string; args: unknown }> = [];
+    const route = new NativeVoiceCallRoute({
+      sessionId: "sess_dup_prepare_same",
+      scopeId: "gemini-preempt-scope",
+      principalId: "native_voice_provider",
+      pbx: { sendAudio: () => undefined, flush: () => undefined },
+      outputSampleRateHz: 8_000,
+      createDuplexSession: () =>
+        new GeminiLiveDuplexSession(
+          () => {
+            const s = new Wire();
+            sockets.push(s);
+            return s;
+          },
+          {
+            url: "wss://fixture.invalid",
+            headers: {},
+            model: "models/test",
+            voice: "Aoede",
+          },
+        ),
+      executeToolCall: async (proposal) => {
+        executedTools.push({ name: proposal.name, args: proposal.args });
+        if (proposal.name === "prepare_booking") {
+          return {
+            tool: "prepare_booking",
+            outcome: "ok",
+            data: { proposal_ref: PROPOSAL_REF },
+            correlation_ref: "corr_prep_1",
+          };
+        }
+        if (proposal.name === "present_confirmation") {
+          return {
+            tool: "present_confirmation",
+            outcome: "ok",
+            data: {
+              proposal_ref: PROPOSAL_REF,
+              confirmation_id: "conf_dup_prep_1",
+              authoritative_readback: "預約確認摘要",
+              expires_at: new Date(Date.now() + 180_000).toISOString(),
+            },
+            correlation_ref: "corr_pres_1",
+          };
+        }
+        return {
+          tool: proposal.name,
+          outcome: "ok",
+          data: {},
+          correlation_ref: "corr_other",
+        };
+      },
+      playConfirmationReadback: async (_result, _signal, meta) => {
+        meta?.onArmed?.(1);
+        return playbackGate;
+      },
+    });
+    try {
+      const primary = sockets[0]!;
+      primary.open();
+      primary.message({ setupComplete: { sessionId: "primary-dup-prep" } });
+      await tick();
+
+      const sameArgs = {
+        pickup_location_ref: "loc-1",
+        dropoff_location_ref: "loc-2",
+        timing: { mode: "on_demand" },
+        passenger_count: 1,
+      };
+      primary.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "prep1",
+              name: "prepare_booking",
+              args: { ...sameArgs, task_ref: "task_alpha" },
+            },
+          ],
+        },
+      });
+      await tick();
+      await tick();
+
+      primary.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "pres1",
+              name: "present_confirmation",
+              args: { proposal_ref: PROPOSAL_REF },
+            },
+          ],
+        },
+      });
+      await tick();
+      await tick();
+
+      // While playback is in flight, duplicate prepare_booking (even omitting task_ref)
+      // must short-circuit without calling executeToolCall.
+      primary.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "prepDupPlaying",
+              name: "prepare_booking",
+              args: { ...sameArgs },
+            },
+          ],
+        },
+      });
+      await tick();
+      await tick();
+      expect(
+        executedTools.filter((t) => t.name === "prepare_booking"),
+      ).toHaveLength(1);
+      const dupPlayingResp = primary.sent.find((frame) =>
+        JSON.stringify(frame).includes("prepDupPlaying"),
+      );
+      expect(
+        (dupPlayingResp as { toolResponse?: { functionResponses?: Array<{ response?: { data?: unknown } }> } })
+          ?.toolResponse?.functionResponses?.[0]?.response?.data,
+      ).toEqual({
+        proposal_ref: PROPOSAL_REF,
+        readback_instruction:
+          "確認摘要正在播放或已播放。請靜待來電者回答，不要再呼叫 present_confirmation。",
+      });
+
+      // Finish playback -> confirmation is now armed; duplicate prepare_booking must still short-circuit.
+      releasePlayback();
+      await tick();
+      await tick();
+      primary.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "prepDupArmed",
+              name: "prepare_booking",
+              args: { ...sameArgs, task_ref: "task_beta" },
+            },
+          ],
+        },
+      });
+      await tick();
+      await tick();
+      expect(
+        executedTools.filter((t) => t.name === "prepare_booking"),
+      ).toHaveLength(1);
+      const dupArmedResp = primary.sent.find((frame) =>
+        JSON.stringify(frame).includes("prepDupArmed"),
+      );
+      expect(
+        (dupArmedResp as { toolResponse?: { functionResponses?: Array<{ response?: { data?: unknown } }> } })
+          ?.toolResponse?.functionResponses?.[0]?.response?.data,
+      ).toEqual({
+        proposal_ref: PROPOSAL_REF,
+        readback_instruction:
+          "確認摘要正在播放或已播放。請靜待來電者回答，不要再呼叫 present_confirmation。",
+      });
+    } finally {
+      releasePlayback();
+      route.close();
+    }
+  });
+
+  it("allows prepare_booking with different args mid-playback without aborting the current readback", async () => {
+    const sockets: Wire[] = [];
+    let readbackAborted = false;
+    let releasePlayback!: () => void;
+    const playbackGate = new Promise<boolean>((resolve) => {
+      releasePlayback = () => resolve(true);
+    });
+    const executedPrepares: string[] = [];
+    const route = new NativeVoiceCallRoute({
+      sessionId: "sess_dup_prepare_diff",
+      scopeId: "gemini-preempt-scope",
+      principalId: "native_voice_provider",
+      pbx: { sendAudio: () => undefined, flush: () => undefined },
+      outputSampleRateHz: 8_000,
+      createDuplexSession: () =>
+        new GeminiLiveDuplexSession(
+          () => {
+            const s = new Wire();
+            sockets.push(s);
+            return s;
+          },
+          {
+            url: "wss://fixture.invalid",
+            headers: {},
+            model: "models/test",
+            voice: "Aoede",
+          },
+        ),
+      executeToolCall: async (proposal, callId) => {
+        if (proposal.name === "prepare_booking") {
+          executedPrepares.push(callId);
+          return {
+            tool: "prepare_booking",
+            outcome: "ok",
+            data: {
+              proposal_ref:
+                callId.endsWith("prep1") ? PROPOSAL_REF : "prop_second_trip",
+            },
+            correlation_ref: `corr_${callId}`,
+          };
+        }
+        if (proposal.name === "present_confirmation") {
+          return {
+            tool: "present_confirmation",
+            outcome: "ok",
+            data: {
+              proposal_ref: PROPOSAL_REF,
+              confirmation_id: "conf_diff_prep_1",
+              authoritative_readback: "預約確認摘要",
+              expires_at: new Date(Date.now() + 180_000).toISOString(),
+            },
+            correlation_ref: "corr_pres_diff",
+          };
+        }
+        return {
+          tool: proposal.name,
+          outcome: "ok",
+          data: {},
+          correlation_ref: "corr_other",
+        };
+      },
+      playConfirmationReadback: async (_result, signal, meta) => {
+        signal.addEventListener("abort", () => {
+          readbackAborted = true;
+        });
+        meta?.onArmed?.(1);
+        return playbackGate;
+      },
+    });
+    try {
+      const primary = sockets[0]!;
+      primary.open();
+      primary.message({ setupComplete: { sessionId: "primary-diff-prep" } });
+      await tick();
+
+      primary.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "prep1",
+              name: "prepare_booking",
+              args: {
+                pickup_location_ref: "loc-1",
+                dropoff_location_ref: "loc-2",
+                timing: { mode: "on_demand" },
+                passenger_count: 1,
+              },
+            },
+          ],
+        },
+      });
+      await tick();
+      await tick();
+
+      primary.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "pres1",
+              name: "present_confirmation",
+              args: { proposal_ref: PROPOSAL_REF },
+            },
+          ],
+        },
+      });
+      await tick();
+      await tick();
+
+      primary.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "prep2Diff",
+              name: "prepare_booking",
+              args: {
+                pickup_location_ref: "loc-3",
+                dropoff_location_ref: "loc-4",
+                timing: { mode: "on_demand" },
+                passenger_count: 2,
+              },
+            },
+          ],
+        },
+      });
+      await tick();
+      await tick();
+
+      expect(readbackAborted).toBe(false);
+      releasePlayback();
+      await tick();
+      await tick();
+      expect(executedPrepares).toHaveLength(2);
+      expect(readbackAborted).toBe(false);
+    } finally {
+      releasePlayback();
+      route.close();
+    }
+  });
+
   it("F1 / F3(a): prevents collecting-phase preemption (hosted run 49964927767 connections=1 race) and lets callerSegment open the isolated connection", async () => {
     const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute();
     try {

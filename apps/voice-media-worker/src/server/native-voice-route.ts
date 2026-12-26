@@ -522,6 +522,38 @@ const CONFIRMATION_READBACK_BUSY_INSTRUCTION =
 const CONFIRMATION_REPLAY_EXHAUSTED_INSTRUCTION =
   "已重播達上限。請直接詢問來電者是否確認，或詢問是否要轉真人客服，不要再呼叫 present_confirmation。";
 
+function canonicalizeValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalizeValue);
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value).sort()) {
+      const entry = (value as Record<string, unknown>)[key];
+      if (entry !== undefined) out[key] = canonicalizeValue(entry);
+    }
+    return out;
+  }
+  return value;
+}
+
+function canonicalPrepareSignature(
+  proposal: NativeVoiceToolProposalEvent["proposal"],
+): string | undefined {
+  if (!proposal.name.startsWith("prepare_")) return undefined;
+  const rawArgs = proposal.args as Record<string, unknown>;
+  const argsWithoutTaskRef: Record<string, unknown> = {};
+  for (const key of Object.keys(rawArgs).sort()) {
+    if (key === "task_ref") continue;
+    const entry = rawArgs[key];
+    if (entry !== undefined) {
+      argsWithoutTaskRef[key] = canonicalizeValue(entry);
+    }
+  }
+  return JSON.stringify({
+    name: proposal.name,
+    args: argsWithoutTaskRef,
+  });
+}
+
 // VOICE-SILENT-CALL-GUARD-20261224: whatever the cause, a caller is never left
 // on a silent line. See the README of that task for every path and its owner.
 /** Nobody has been heard for this long. A reply normally starts 1 to 3 s after
@@ -800,6 +832,18 @@ export class NativeVoiceCallRoute {
   // proposal_ref of the readback currently being armed/played by
   // `activeReadbackCancel` -- cleared everywhere that cancel is cleared.
   private armedConfirmationProposalRef: string | undefined;
+  // call_id and proposal_ref of an admitted `present_confirmation` currently
+  // queued or executing (before `armedConfirmationProposalRef` is set) --
+  // closes the race where back-to-back Gemini tool calls slip past the gate.
+  // Keyed by call_id so an outer settle() cannot clobber a same-proposal retry.
+  private pendingConfirmation:
+    | { callId: string; proposalRef: string }
+    | undefined;
+  // Maps prepared `proposal_ref` -> canonical `prepare_*` signature so
+  // duplicate `prepare_*` calls emitted by Gemini Live while that exact
+  // proposal's confirmation is pending/playing/armed/collecting can be
+  // short-circuited without creating a spurious replacement proposal.
+  private preparedProposalSignatures = new Map<string, string>();
   // Survives a replay's own clear-and-recreate of `completedReadback`; reset
   // only when a genuinely different proposal is presented.
   private confirmationReplay:
@@ -1567,6 +1611,7 @@ export class NativeVoiceCallRoute {
     this.activeReadbackCancel?.abort(READBACK_CALLER_SPOKE);
     this.activeReadbackCancel = undefined;
     this.armedConfirmationProposalRef = undefined;
+    this.pendingConfirmation = undefined;
     this.notice?.abort();
     // The caller took the turn. The model answers, as after an interruption.
     if (this.readbackRetry) {
@@ -2110,6 +2155,8 @@ export class NativeVoiceCallRoute {
   private retireConnection(flush = true): void {
     this.clearRecentOutput();
     this.toolConnection.abort();
+    this.pendingConfirmation = undefined;
+    this.preparedProposalSignatures.clear();
     this.activeToolExecutions = 0;
     this.responseTriggerPending = false;
     // An abandoned read or mutation can ignore its abort forever. Its
@@ -2634,6 +2681,20 @@ export class NativeVoiceCallRoute {
   // normal present/clear/replay flow.
   private presentConfirmationGate(proposalRef: string): string | undefined {
     this.expireStaleReadback();
+    if (this.duplexSession.candidateId === "gemini_live") {
+      if (
+        this.pendingConfirmation !== undefined ||
+        this.armedConfirmationProposalRef !== undefined
+      )
+        return CONFIRMATION_READBACK_BUSY_INSTRUCTION;
+      if (
+        this.completedReadback &&
+        ((this.callerSegment && !this.callerSegment.signal.aborted) ||
+          (this.confirmationDecision &&
+            !this.confirmationDecision.signal.aborted))
+      )
+        return CONFIRMATION_READBACK_BUSY_INSTRUCTION;
+    }
     if (this.armedConfirmationProposalRef === proposalRef)
       return CONFIRMATION_READBACK_BUSY_INSTRUCTION;
     const readback = this.completedReadback;
@@ -2666,6 +2727,28 @@ export class NativeVoiceCallRoute {
       return CONFIRMATION_REPLAY_EXHAUSTED_INSTRUCTION;
     }
     return CONFIRMATION_READBACK_BUSY_INSTRUCTION;
+  }
+
+  private duplicatePrepareGate(
+    proposal: NativeVoiceToolProposalEvent["proposal"],
+  ): string | undefined {
+    if (this.duplexSession.candidateId !== "gemini_live") return undefined;
+    const signature = canonicalPrepareSignature(proposal);
+    if (!signature) return undefined;
+    this.expireStaleReadback();
+    const activeProposalRef =
+      this.pendingConfirmation?.proposalRef ??
+      this.armedConfirmationProposalRef ??
+      (this.completedReadback &&
+      (!this.completedReadback.answerAttempted ||
+        (this.callerSegment && !this.callerSegment.signal.aborted) ||
+        (this.confirmationDecision && !this.confirmationDecision.signal.aborted))
+        ? this.completedReadback.proposalRef
+        : undefined);
+    if (!activeProposalRef) return undefined;
+    return this.preparedProposalSignatures.get(activeProposalRef) === signature
+      ? activeProposalRef
+      : undefined;
   }
 
   /**
@@ -2787,10 +2870,23 @@ export class NativeVoiceCallRoute {
     // the retry budget invites.
     const duplicatePresentInstruction =
       !preemptsIsolatedConfirmation &&
+      !workerCall &&
       (this.duplexSession.candidateId === "gemini_live" ||
         this.completedReadback?.discardNotice?.phase === "limit") &&
       event.proposal.name === "present_confirmation"
         ? this.presentConfirmationGate(event.proposal.args.proposal_ref)
+        : undefined;
+    const duplicatePrepareProposalRef =
+      !preemptsIsolatedConfirmation &&
+      !workerCall &&
+      !duplicatePresentInstruction
+        ? this.duplicatePrepareGate(event.proposal)
+        : undefined;
+    const admittedPresentProposalRef =
+      !preemptsIsolatedConfirmation &&
+      !duplicatePresentInstruction &&
+      event.proposal.name === "present_confirmation"
+        ? event.proposal.args.proposal_ref
         : undefined;
     const preemptedReadback = this.completedReadback;
     const judgedReadback = this.confirmationDecision?.readback;
@@ -2798,9 +2894,16 @@ export class NativeVoiceCallRoute {
     const decision =
       preemptsIsolatedConfirmation ||
       duplicatePresentInstruction ||
+      duplicatePrepareProposalRef ||
       receiptLookup
         ? undefined
         : this.claimConfirmation(event);
+    if (admittedPresentProposalRef !== undefined) {
+      this.pendingConfirmation = {
+        callId,
+        proposalRef: admittedPresentProposalRef,
+      };
+    }
     const confirming =
       event.proposal.name === "respond_to_confirmation" &&
       event.proposal.args.decision === "confirm";
@@ -2830,7 +2933,13 @@ export class NativeVoiceCallRoute {
     const def = VOICE_AGENT_TOOL_REGISTRY[event.proposal.name];
     const isMutation = def?.concurrency !== "parallel_read";
     // The model acts on the task itself. Its own call decides what follows.
-    if (isMutation && !workerCall) this.cancelReadbackRetry();
+    if (
+      isMutation &&
+      !workerCall &&
+      !duplicatePresentInstruction &&
+      !duplicatePrepareProposalRef
+    )
+      this.cancelReadbackRetry();
     this.activeToolExecutions += 1;
     this.responseTriggerPending = true;
 
@@ -2874,6 +2983,23 @@ export class NativeVoiceCallRoute {
           tool: "present_confirmation",
           outcome: "ok",
           data: { readback_instruction: duplicatePresentInstruction },
+          correlation_ref: callId,
+        };
+        try {
+          this.duplexSession.submitToolResult?.(callId, result);
+        } catch {
+          // Session may have closed while this short-circuit result was pending.
+        }
+        return;
+      }
+      if (duplicatePrepareProposalRef) {
+        const result: VoiceToolExecutionResult = {
+          tool: event.proposal.name,
+          outcome: "ok",
+          data: {
+            proposal_ref: duplicatePrepareProposalRef,
+            readback_instruction: CONFIRMATION_READBACK_BUSY_INSTRUCTION,
+          },
           correlation_ref: callId,
         };
         try {
@@ -3145,6 +3271,23 @@ export class NativeVoiceCallRoute {
           // The API invalidated it together with the transfer.
           this.unplayedProposalRef = undefined;
         }
+        if (
+          event.proposal.name.startsWith("prepare_") &&
+          typeof result.data.proposal_ref === "string"
+        ) {
+          const signature = canonicalPrepareSignature(event.proposal);
+          if (signature) {
+            this.preparedProposalSignatures.set(
+              result.data.proposal_ref,
+              signature,
+            );
+            if (this.preparedProposalSignatures.size > 32) {
+              const oldest = this.preparedProposalSignatures.keys().next().value;
+              if (oldest !== undefined)
+                this.preparedProposalSignatures.delete(oldest);
+            }
+          }
+        }
       }
       if (workerCall && "handoff" in workerCall) {
         const requested = result.outcome === "ok";
@@ -3177,6 +3320,9 @@ export class NativeVoiceCallRoute {
       }
       if (workerCall) {
         if (result.outcome !== "ok") {
+          if (this.pendingConfirmation?.callId === callId) {
+            this.pendingConfirmation = undefined;
+          }
           this.readbackNotPresented(event.proposal, result);
           return;
         }
@@ -3405,19 +3551,31 @@ export class NativeVoiceCallRoute {
             result.data.proposal_ref ?? null,
             result.data.confirmation_id ?? null,
           );
-        else this.readbackFailed(event.proposal.args.proposal_ref);
+        else {
+          if (this.pendingConfirmation?.callId === callId) {
+            this.pendingConfirmation = undefined;
+          }
+          this.readbackFailed(event.proposal.args.proposal_ref);
+        }
       }
     };
 
     const settle = (task: Promise<void>) =>
       task.finally(() => {
+        if (this.pendingConfirmation?.callId === callId) {
+          this.pendingConfirmation = undefined;
+        }
         if (connection.aborted || !isConnectionCurrent()) return;
         this.toolsEndedAt = Date.now();
         this.activeToolExecutions = Math.max(0, this.activeToolExecutions - 1);
         this.requestPendingResponse();
       });
 
-    if (preemptsIsolatedConfirmation || duplicatePresentInstruction) {
+    if (
+      preemptsIsolatedConfirmation ||
+      duplicatePresentInstruction ||
+      duplicatePrepareProposalRef
+    ) {
       // Pure non-mutating short-circuit: do not block behind an in-flight
       // isolated executeToolCall mutation (F2), so the main Gemini session
       // receives its toolResponse immediately before [CONFIRMATION_RESULT]
@@ -3618,11 +3776,21 @@ export class NativeVoiceCallRoute {
     const startedAt = Date.now();
     let timer: ReturnType<typeof setTimeout>;
     const check = () => {
-      const left =
-        Math.max(
-          this.lastHeardAt() + CALL_SILENCE_LIMIT_MS,
-          startedAt + MIN_READBACK_START_MS,
-        ) - Date.now();
+      const heardLimit = this.lastHeardAt() + CALL_SILENCE_LIMIT_MS;
+      const defaultDeadline = Math.max(
+        heardLimit,
+        startedAt + MIN_READBACK_START_MS,
+      );
+      // Once the model has already ignored MAX_SILENT_PROMPTS prompts, a newly
+      // stalled readback must not push silence past the existing handoff due time.
+      const deadline =
+        this.silentPrompts >= MAX_SILENT_PROMPTS
+          ? Math.min(
+              defaultDeadline,
+              Math.max(heardLimit, this.promptedAt + MODEL_REPLY_WAIT_MS),
+            )
+          : defaultDeadline;
+      const left = deadline - Date.now();
       if (left <= 0) readback.abort(READBACK_STALLED);
       else timer = setTimeout(check, left);
     };
@@ -3644,6 +3812,13 @@ export class NativeVoiceCallRoute {
     const askedAt = Date.now();
     if (askedAt - this.lastHeardAt() < READBACK_HOLD_AFTER_MS)
       return this.presentAgain(proposalRef);
+    // The model has already ignored MAX_SILENT_PROMPTS prompts; asking it to
+    // announce a retry or handoff would only add another silent wait.
+    if (this.silentPrompts >= MAX_SILENT_PROMPTS) {
+      this.readbackFailures = undefined;
+      this.handOver("silence");
+      return;
+    }
     // Let the model ask the caller to wait, and let it finish.
     this.promptModel("confirmation_readback_retrying");
     const retry: NonNullable<typeof this.readbackRetry> = {
@@ -4057,6 +4232,8 @@ export class NativeVoiceCallRoute {
   private shutDown(): void {
     if (this.closed) return;
     this.closed = true;
+    this.pendingConfirmation = undefined;
+    this.preparedProposalSignatures.clear();
     clearTimeout(this.silenceTimer);
     this.silenceTimer = undefined;
     clearTimeout(this.replacementTimer);
