@@ -19,8 +19,10 @@ import { ServiceAreaService } from "../service-area/service-area.service";
 import { ServiceProductService } from "../service-product/service-product.service";
 import { validateBookingRequirements } from "../vehicle-eligibility/booking-requirements";
 import {
+  scopeOwnerOf,
   VoiceBookingRepository,
   type VoiceQueryExecutor,
+  type VoiceScopeOwner,
 } from "./voice-booking.repository";
 
 export interface QualifyVoiceBookingCommand {
@@ -60,6 +62,14 @@ export interface QualifyResolvedVoiceBookingCommand {
   expectedScope?: { resourceScopeId: string; scopeVersion: number };
 }
 
+export interface QualifiedVoiceBooking {
+  bookingRequirements: BookingRequirements;
+  bookingQualification: BookingQualification;
+  /** Whom the scope belonged to at qualification. The scope can be given to
+   * others without a new `scopeVersion`, so the draft has to keep this. */
+  scopeOwner: VoiceScopeOwner;
+}
+
 /** Domain preparation only. The receipt/confirmation writer consumes this
  * snapshot and must re-run qualification at its commit boundary. No legacy
  * agentId is invented and this service cannot create an order. */
@@ -75,10 +85,7 @@ export class VoiceBookingDraftService {
   async qualify(
     voiceSessionId: string,
     command: QualifyVoiceBookingCommand,
-  ): Promise<{
-    bookingRequirements: BookingRequirements;
-    bookingQualification: BookingQualification;
-  }> {
+  ): Promise<QualifiedVoiceBooking> {
     const pickup = await this.locations.resolve(command.pickup);
     const dropoff = await this.locations.resolve(command.dropoff);
     return this.qualifyResolved(voiceSessionId, {
@@ -108,10 +115,7 @@ export class VoiceBookingDraftService {
     voiceSessionId: string,
     command: QualifyResolvedVoiceBookingCommand,
     executor?: VoiceQueryExecutor,
-  ): Promise<{
-    bookingRequirements: BookingRequirements;
-    bookingQualification: BookingQualification;
-  }> {
+  ): Promise<QualifiedVoiceBooking> {
     const session = await this.repository.findSessionById(
       voiceSessionId,
       executor,
@@ -300,6 +304,10 @@ export class VoiceBookingDraftService {
       validUntil,
       validatedAt: new Date().toISOString(),
     };
-    return { bookingRequirements, bookingQualification };
+    return {
+      bookingRequirements,
+      bookingQualification,
+      scopeOwner: scopeOwnerOf(scope),
+    };
   }
 }

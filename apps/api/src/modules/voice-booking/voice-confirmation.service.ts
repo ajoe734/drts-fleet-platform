@@ -238,9 +238,12 @@ export function renderVoiceReadback(
 ) {
   requireGate(
     Object.keys(snapshot).every((k) =>
-      ["bookingRequirements", "bookingQualification", "pickupNotes"].includes(
-        k,
-      ),
+      [
+        "bookingRequirements",
+        "bookingQualification",
+        "scopeOwner",
+        "pickupNotes",
+      ].includes(k),
     ),
     "Unsupported snapshot fields",
   );

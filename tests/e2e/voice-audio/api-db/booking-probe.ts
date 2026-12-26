@@ -410,6 +410,10 @@ export async function verifyBooking(
       resourceScopeId: scope.scopeId,
       scopeVersion: scope.version,
     },
+    scopeOwner: {
+      brandId: scope.brandId,
+      operatingUnitId: scope.operatingUnitId,
+    },
     runtimePolicyUpdatedAt: policy.updatedAt,
     serviceProductUpdatedAt: product.updatedAt,
     pickupLocation: pickup.snapshot,

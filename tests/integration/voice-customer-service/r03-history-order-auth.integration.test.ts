@@ -76,6 +76,9 @@ import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booki
 import { VoiceSessionRepository } from "../../../apps/api/src/modules/voice-booking/voice-session.repository";
 import { VoiceSessionService } from "../../../apps/api/src/modules/voice-booking/voice-session.service";
 import { VoiceToolGatewayService } from "../../../apps/api/src/modules/voice-booking/voice-tool-gateway.service";
+import { computePayloadHash } from "../../../apps/api/src/common/idempotency/canonical-json";
+import { createJourneyHarness } from "./w7-journey-geo/postgres-harness";
+import { prepareAssignedRebook } from "./w7-rebook/assigned-taxi";
 
 const require = createRequire(
   new URL("../../../apps/api/package.json", import.meta.url),
@@ -166,7 +169,15 @@ function createMemoryOtpStore(): OtpStore & { clear: () => void } {
     clear() {
       byChallenge.clear();
     },
-    async transaction<T>(work: (tx: Parameters<OtpStore["transaction"]>[0] extends (tx: infer X) => unknown ? X : never) => Promise<T>) {
+    async transaction<T>(
+      work: (
+        tx: Parameters<OtpStore["transaction"]>[0] extends (
+          tx: infer X,
+        ) => unknown
+          ? X
+          : never,
+      ) => Promise<T>,
+    ) {
       return work({
         now: async () => new Date(),
         lockRequest: async () => undefined,
@@ -380,9 +391,8 @@ describe.skipIf(!connectionString)(
 
     beforeAll(async () => {
       process.env.VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION = "v1";
-      process.env.VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY = randomBytes(
-        32,
-      ).toString("base64");
+      process.env.VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY =
+        randomBytes(32).toString("base64");
       process.env.JWT_SECRET =
         "voice-r03-history-order-auth-pg-jwt-secret-32chars";
       await admin.query(`CREATE DATABASE ${databaseName}`);
@@ -482,6 +492,7 @@ describe.skipIf(!connectionString)(
       status?: OwnedOrderRecord["status"];
       createdAt?: string;
       updatedAt?: string;
+      /** Leaves the brand to the scope row, as the command runner does. */
       usePrepareVoiceOrderShape?: boolean;
     }): Promise<OwnedOrderRecord> {
       const now = input.createdAt ?? new Date().toISOString();
@@ -586,6 +597,15 @@ describe.skipIf(!connectionString)(
       });
 
       const orderId = input.orderId ?? prepared.orderId;
+      // Both ways of making a voice order store whom its scope belonged to.
+      const { rows: owners } = await pool.query<{
+        brandId: string;
+        operatingUnitId: string | null;
+      }>(
+        `SELECT brand_id AS "brandId", operating_unit_id AS "operatingUnitId"
+         FROM voice.resource_scope WHERE scope_id = $1`,
+        [input.scopeId],
+      );
       const record: OwnedOrderRecord & {
         brandId?: string | null;
         resourceScopeId?: string;
@@ -602,6 +622,7 @@ describe.skipIf(!connectionString)(
         cancelledAt: input.status === "cancelled" ? updatedAt : null,
         createdAt: now,
         updatedAt,
+        ...owners[0]!,
         ...(input.usePrepareVoiceOrderShape
           ? {}
           : input.brandId !== undefined
@@ -1259,7 +1280,10 @@ describe.skipIf(!connectionString)(
         bookerPhone: bookerOnlyPhone,
       });
 
-      const sessionBooker = await createVoiceSession({ scopeId: scope, brandId: brand });
+      const sessionBooker = await createVoiceSession({
+        scopeId: scope,
+        brandId: brand,
+      });
       await completeOtpViaGateway(
         sessionBooker,
         bookerPhone,
@@ -1288,11 +1312,15 @@ describe.skipIf(!connectionString)(
       expect(bookerPaxGrant?.purpose).toBe("booking_access");
       expect(bookerPaxGrant?.account_verified).toBe(true);
       expect(bookerPaxGrant?.subject_ref).toBeTruthy();
-      expect(bookerPaxGrant?.allowed_resource_refs).toEqual([bookerOwn.orderId]);
+      expect(bookerPaxGrant?.allowed_resource_refs).toEqual([
+        bookerOwn.orderId,
+      ]);
       expect(bookerRoleGrant?.purpose).toBe("booking_access");
       expect(bookerRoleGrant?.account_verified).toBe(true);
       expect(bookerRoleGrant?.subject_ref).toBe(bookerPaxGrant?.subject_ref);
-      expect(bookerRoleGrant?.allowed_resource_refs).toEqual([proxyOrder.orderId]);
+      expect(bookerRoleGrant?.allowed_resource_refs).toEqual([
+        proxyOrder.orderId,
+      ]);
 
       const listBooker = await runGatewayTool(
         sessionBooker,
@@ -1332,7 +1360,10 @@ describe.skipIf(!connectionString)(
       expect(deniedPaxOwn.outcome).toBe("rejected");
       expect(deniedPaxOwn.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
 
-      const sessionBookerOnly = await createVoiceSession({ scopeId: scope, brandId: brand });
+      const sessionBookerOnly = await createVoiceSession({
+        scopeId: scope,
+        brandId: brand,
+      });
       await completeOtpViaGateway(
         sessionBookerOnly,
         bookerOnlyPhone,
@@ -1354,7 +1385,10 @@ describe.skipIf(!connectionString)(
         proxyForBookerOnly.orderId,
       ]);
 
-      const sessionPax = await createVoiceSession({ scopeId: scope, brandId: brand });
+      const sessionPax = await createVoiceSession({
+        scopeId: scope,
+        brandId: brand,
+      });
       await completeOtpViaGateway(
         sessionPax,
         passengerPhone,
@@ -1632,7 +1666,10 @@ describe.skipIf(!connectionString)(
         recentOrderIds.push(ord.orderId);
       }
 
-      const session = await createVoiceSession({ scopeId: scope, brandId: brand });
+      const session = await createVoiceSession({
+        scopeId: scope,
+        brandId: brand,
+      });
       await completeOtpViaGateway(session, phone, "booking_access", "win");
 
       const grantRows = await pool.query<{
@@ -1849,7 +1886,9 @@ describe.skipIf(!connectionString)(
         `SELECT allowed_resource_refs FROM voice.identity_grant WHERE voice_session_id = $1`,
         [sessionUnit3.voiceSessionId],
       );
-      expect(u3Grant.rows[0]?.allowed_resource_refs).toEqual([ordUnit3.orderId]);
+      expect(u3Grant.rows[0]?.allowed_resource_refs).toEqual([
+        ordUnit3.orderId,
+      ]);
       const u3GetOwn = await runGatewayTool(
         sessionUnit3,
         "get_booking",
@@ -1887,7 +1926,10 @@ describe.skipIf(!connectionString)(
         passengerPhone: phoneB,
       });
 
-      const session = await createVoiceSession({ scopeId: scope, brandId: brand });
+      const session = await createVoiceSession({
+        scopeId: scope,
+        brandId: brand,
+      });
       const ordSameCall = await seedSameCallBoundOrder({
         session,
         brandId: brand,
@@ -2039,7 +2081,10 @@ describe.skipIf(!connectionString)(
       expect(cancelB.outcome).toBe("ok");
 
       // 4. Expiry path: start B OTP while A is active, expire A in PG, then complete B OTP
-      const sessionExp = await createVoiceSession({ scopeId: scope, brandId: brand });
+      const sessionExp = await createVoiceSession({
+        scopeId: scope,
+        brandId: brand,
+      });
       const compAExp = await completeOtpViaGateway(
         sessionExp,
         phoneA,
@@ -2061,11 +2106,16 @@ describe.skipIf(!connectionString)(
         `UPDATE voice.identity_grant SET expires_at = now() - interval '1 minute' WHERE grant_ref = $1`,
         [String(compAExp.data.grant_ref)],
       );
-      const codeBExp = sentOtpByPhone.get(normalizePhoneForOwnershipMatch(phoneB));
+      const codeBExp = sentOtpByPhone.get(
+        normalizePhoneForOwnershipMatch(phoneB),
+      );
       const compBExp = await runGatewayTool(
         sessionExp,
         "complete_identity_verification",
-        { challenge_ref: String(beginBExp.data.challenge_ref), code: codeBExp! },
+        {
+          challenge_ref: String(beginBExp.data.challenge_ref),
+          code: codeBExp!,
+        },
         "f2_exp_b_comp",
       );
       expect(compBExp.outcome).toBe("ok");
@@ -2091,7 +2141,10 @@ describe.skipIf(!connectionString)(
       expect(getAExp.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
 
       // 5. Non-booking purpose (refund_access / case_access only) must NOT authorize booking reads/cancellations
-      const sessionNonBook = await createVoiceSession({ scopeId: scope, brandId: brand });
+      const sessionNonBook = await createVoiceSession({
+        scopeId: scope,
+        brandId: brand,
+      });
       await completeOtpViaGateway(
         sessionNonBook,
         phoneA,
@@ -2153,7 +2206,10 @@ describe.skipIf(!connectionString)(
       });
 
       // 1. Revoke grant after readback completion -> change_booking confirmation MUST reject and leave order/link untouched
-      const sRevoke = await createVoiceSession({ scopeId: scope, brandId: brand });
+      const sRevoke = await createVoiceSession({
+        scopeId: scope,
+        brandId: brand,
+      });
       const otpRev = await completeOtpViaGateway(
         sRevoke,
         phone,
@@ -2222,7 +2278,10 @@ describe.skipIf(!connectionString)(
       expect(Number(revokeLinks.rows[0]?.count)).toBe(0);
 
       // 2. Expire grant after readback completion -> cancel_booking confirmation MUST reject and leave order/link untouched
-      const sExpire = await createVoiceSession({ scopeId: scope, brandId: brand });
+      const sExpire = await createVoiceSession({
+        scopeId: scope,
+        brandId: brand,
+      });
       const otpExp = await completeOtpViaGateway(
         sExpire,
         phone,
@@ -2288,7 +2347,10 @@ describe.skipIf(!connectionString)(
       expect(Number(expireLinks.rows[0]?.count)).toBe(0);
 
       // 3. Positive change_booking & cancel_booking with active grant succeed, and accepted replay survives later revocation
-      const sValid = await createVoiceSession({ scopeId: scope, brandId: brand });
+      const sValid = await createVoiceSession({
+        scopeId: scope,
+        brandId: brand,
+      });
       const otpValid = await completeOtpViaGateway(
         sValid,
         phone,
@@ -2403,7 +2465,10 @@ describe.skipIf(!connectionString)(
         passengerPhone: histPhone,
       });
 
-      const session = await createVoiceSession({ scopeId: scope, brandId: brand });
+      const session = await createVoiceSession({
+        scopeId: scope,
+        brandId: brand,
+      });
       const ordSameCall = await seedSameCallBoundOrder({
         session,
         brandId: brand,
@@ -2460,8 +2525,12 @@ describe.skipIf(!connectionString)(
          WHERE voice_session_id = $1 AND resource_type = 'order'`,
         [session.voiceSessionId],
       );
-      const histLink = linkRows.rows.find((r) => r.resource_ref === ordHist.orderId);
-      const scLink = linkRows.rows.find((r) => r.resource_ref === ordSameCall.orderId);
+      const histLink = linkRows.rows.find(
+        (r) => r.resource_ref === ordHist.orderId,
+      );
+      const scLink = linkRows.rows.find(
+        (r) => r.resource_ref === ordSameCall.orderId,
+      );
       expect(histLink?.ownership_source).toBe(
         CALL_RESOURCE_LINK_OWNERSHIP_GRANT_BOUND_OPERATION,
       );
@@ -2550,7 +2619,10 @@ describe.skipIf(!connectionString)(
         brandId: brand,
         passengerPhone: histPhone,
       });
-      const sessionExp = await createVoiceSession({ scopeId: scope, brandId: brand });
+      const sessionExp = await createVoiceSession({
+        scopeId: scope,
+        brandId: brand,
+      });
       const otpExp = await completeOtpViaGateway(
         sessionExp,
         histPhone,
@@ -2620,7 +2692,10 @@ describe.skipIf(!connectionString)(
         brandId: brand,
         passengerPhone: phone,
       });
-      const session = await createVoiceSession({ scopeId: scope, brandId: brand });
+      const session = await createVoiceSession({
+        scopeId: scope,
+        brandId: brand,
+      });
 
       // Start booking_access and refund_access OTP while session is active
       const beginBook = await runGatewayTool(
@@ -2634,7 +2709,9 @@ describe.skipIf(!connectionString)(
         "ho_begin_book",
       );
       expect(beginBook.outcome).toBe("ok");
-      const bookCode = sentOtpByPhone.get(normalizePhoneForOwnershipMatch(phone))!;
+      const bookCode = sentOtpByPhone.get(
+        normalizePhoneForOwnershipMatch(phone),
+      )!;
 
       const beginRefund = await runGatewayTool(
         session,
@@ -2647,7 +2724,9 @@ describe.skipIf(!connectionString)(
         "ho_begin_refund",
       );
       expect(beginRefund.outcome).toBe("ok");
-      const refundCode = sentOtpByPhone.get(normalizePhoneForOwnershipMatch(phone))!;
+      const refundCode = sentOtpByPhone.get(
+        normalizePhoneForOwnershipMatch(phone),
+      )!;
 
       // Transition into handoff_wait via formal request_handoff tool
       const handoffRes = await runGatewayTool(
@@ -2762,5 +2841,1033 @@ describe.skipIf(!connectionString)(
       );
       expect(listAfterCb.outcome).toBe("needs_identity");
     });
+
+    // VCS-JOURNEYQA-001-DEV-8: a grant lists the orders of the scope it was
+    // issued for. It must not open them after the call leaves that scope.
+    describe(
+      "VCS-JOURNEYQA-001-DEV-8 orders of a scope that the call has left",
+      { timeout: 60_000 },
+      () => {
+        type Scope = {
+          scopeId: string;
+          brandId: string;
+          operatingUnitId: string | null;
+          tenantId: string | null;
+        };
+        type Call = Awaited<ReturnType<typeof createVoiceSession>>;
+        /**
+         * `named` is a voice order as it is stored now, and `brandOnly` states
+         * its brand and operating unit but names no scope.
+         */
+        type Shape = "named" | "brandOnly";
+        const shapes: Shape[] = ["named", "brandOnly"];
+
+        async function newScope(input: Partial<Omit<Scope, "scopeId">> = {}) {
+          const scope = {
+            brandId: `brand_${randomUUID().slice(0, 8)}`,
+            operatingUnitId: "unit_a",
+            tenantId: "tenant_a",
+            ...input,
+          };
+          return {
+            ...scope,
+            scopeId: await createScope(scope),
+          };
+        }
+
+        let lastPhone = 900_000;
+        const newPhone = () => `+886988${(lastPhone += 1)}`;
+
+        async function storedOrder(scope: Scope, phone: string, shape: Shape) {
+          const { orderId } = await seedHistoricalOrder({
+            scopeId: scope.scopeId,
+            tenantId: scope.tenantId,
+            passengerPhone: phone,
+            usePrepareVoiceOrderShape: true,
+          });
+          if (shape === "brandOnly") await dropScopeData(orderId, scope);
+          return orderId;
+        }
+
+        const originOf = ({ brandId, operatingUnitId }: Scope) => ({
+          brandId,
+          operatingUnitId,
+        });
+
+        async function dropScopeData(orderId: string, brandOf?: Scope) {
+          await pool.query(
+            `UPDATE ops.phase1_owned_orders
+           SET record = record - 'resourceScopeId' - 'bookingQualification' - 'brandId' || $2::jsonb
+           WHERE order_id = $1`,
+            [orderId, brandOf ? originOf(brandOf) : {}],
+          );
+        }
+
+        /** The call as its current scope sees it. */
+        async function current(call: Call): Promise<Call> {
+          const { rows } = await pool.query<{ scopeId: string }>(
+            `SELECT resource_scope_id AS "scopeId" FROM voice.session WHERE voice_session_id = $1`,
+            [call.voiceSessionId],
+          );
+          return { ...call, ...rows[0]! };
+        }
+
+        /** Runs a tool with a capability for the call's current scope. */
+        async function result(
+          call: Call,
+          name: VoiceAgentToolCall["name"],
+          args: Record<string, unknown>,
+          answer?: Awaited<ReturnType<typeof captureHistoryAnswer>>,
+        ) {
+          return runGatewayTool(
+            await current(call),
+            name,
+            args,
+            randomUUID().slice(0, 12),
+            answer,
+          );
+        }
+        const outcome = (
+          ...input: Parameters<typeof result>
+        ): Promise<string> =>
+          result(...input).then(
+            (value) => value.error_code ?? value.outcome,
+            (error: { code?: string }) => {
+              if (!error.code) throw error;
+              return error.code;
+            },
+          );
+
+        async function verifiedCall(scope: Scope, phone: string) {
+          const call = await createVoiceSession({
+            scopeId: scope.scopeId,
+            brandId: scope.brandId,
+            callerPhone: phone,
+          });
+          await completeOtpViaGateway(call, phone);
+          return call;
+        }
+
+        type ToolInput = [VoiceAgentToolCall["name"], Record<string, unknown>];
+        const changeOf = (booking_ref: string): ToolInput => [
+          "prepare_booking_change",
+          { booking_ref, changes: { passenger_instructions: "請在門口等" } },
+        ];
+        const cancellationOf = (booking_ref: string): ToolInput => [
+          "prepare_booking_cancellation",
+          { booking_ref, reason: "行程取消" },
+        ];
+
+        /** The caller heard the summary and answered yes; nothing is sent yet. */
+        async function answered(call: Call, prepare: ToolInput) {
+          const prepared = await result(call, ...prepare);
+          expect(prepared.outcome, prepared.error_message).toBe("ok");
+          const proposal_ref = String(prepared.data.proposal_ref);
+          const presented = await result(call, "present_confirmation", {
+            proposal_ref,
+          });
+          expect(presented.outcome, presented.error_message).toBe("ok");
+          const answer = await captureHistoryAnswer(
+            call.voiceSessionId,
+            String(presented.data.confirmation_id),
+          );
+          return () =>
+            outcome(
+              call,
+              "respond_to_confirmation",
+              { proposal_ref, decision: "confirm" },
+              answer,
+            );
+        }
+
+        /** Every stored row, so a refusal can prove that it wrote none. */
+        async function everyRow(db: Pick<typeof pool, "query"> = pool) {
+          const { rows: tables } = await db.query<{ name: string }>(
+            `SELECT format('%I.%I', schemaname, tablename) AS name FROM pg_tables
+           WHERE schemaname IN ('voice','ops','crm','admin') ORDER BY 1`,
+          );
+          const all: Record<string, string[]> = {};
+          for (const { name } of tables) {
+            const { rows } = await db.query<{ row: string }>(
+              `SELECT to_jsonb(t)::text AS row FROM ${name} t ORDER BY 1`,
+            );
+            all[name] = rows.map(({ row }) => row);
+          }
+          return all;
+        }
+
+        /** Tables that differ from `before`. */
+        async function changedSince(
+          before: Record<string, string[]>,
+          db: Pick<typeof pool, "query"> = pool,
+        ) {
+          const after = await everyRow(db);
+          return Object.keys(after).filter(
+            (name) => after[name]!.join("\n") !== before[name]!.join("\n"),
+          );
+        }
+
+        const versionOf = async (orderId: string) =>
+          (
+            await pool.query<{ status: string; version: number }>(
+              `SELECT status, aggregate_version AS version
+             FROM ops.phase1_owned_orders WHERE order_id = $1`,
+              [orderId],
+            )
+          ).rows[0];
+
+        /** Moves the calls and their phone line to another scope. */
+        const moveCalls = (from: Scope, to: Scope) =>
+          pool.query(
+            `WITH moved AS (
+             UPDATE voice.session SET resource_scope_id = $2
+             WHERE resource_scope_id = $1 RETURNING line_binding_id
+           )
+           UPDATE voice.line_binding SET brand_id = $3
+           WHERE line_binding_id IN (SELECT line_binding_id FROM moved)`,
+            [from.scopeId, to.scopeId, to.brandId],
+          );
+        /** Gives the same scope row, and the lines of its calls, new data. */
+        const editScope = (scope: Scope, set: string) =>
+          pool.query(
+            `WITH edited AS (
+               UPDATE voice.resource_scope SET ${set} WHERE scope_id = $1
+               RETURNING scope_id, brand_id
+             )
+             UPDATE voice.line_binding l SET brand_id = edited.brand_id
+             FROM edited JOIN voice.session s ON s.resource_scope_id = edited.scope_id
+             WHERE l.line_binding_id = s.line_binding_id`,
+            [scope.scopeId],
+          );
+        const mapTenant = (tenantId: string) =>
+          `runtime_mapping = runtime_mapping || '{"tenantId":"${tenantId}"}'`;
+        const revokeScope = (scope: Scope) =>
+          pool.query(
+            "UPDATE voice.resource_scope SET status = 'revoked' WHERE scope_id = $1",
+            [scope.scopeId],
+          );
+
+        /** The row is gone, which foreign keys normally prevent. */
+        async function removeScope(scope: Scope) {
+          const db = await pool.connect();
+          try {
+            await db.query("BEGIN");
+            await db.query("SET LOCAL session_replication_role = replica");
+            await db.query(
+              "DELETE FROM voice.resource_scope WHERE scope_id = $1",
+              [scope.scopeId],
+            );
+            await db.query("COMMIT");
+          } finally {
+            db.release();
+          }
+        }
+
+        /** Nothing about these orders can be read or prepared, and no row changes. */
+        async function closed(call: Call, orderIds: string[], code: string) {
+          const before = await everyRow();
+          for (const booking_ref of orderIds)
+            for (const action of [
+              ["get_booking", { booking_ref }],
+              changeOf(booking_ref),
+              cancellationOf(booking_ref),
+            ] as ToolInput[])
+              expect(await outcome(call, ...action), action[0]).toBe(code);
+          expect(await changedSince(before)).toEqual([]);
+        }
+
+        const sameBrand =
+          "a later scope for the same brand, operating unit and tenant";
+        it.each<[string, (from: Scope) => Promise<unknown>, Partial<Scope>?]>([
+          [
+            "another brand",
+            async (from) =>
+              moveCalls(from, await newScope({ ...from, brandId: "brand_b" })),
+          ],
+          [
+            "another operating unit of the brand",
+            async (from) =>
+              moveCalls(
+                from,
+                await newScope({ ...from, operatingUnitId: "unit_b" }),
+              ),
+          ],
+          [
+            "another tenant with the same brand and operating unit",
+            async (from) => {
+              await revokeScope(from);
+              await moveCalls(
+                from,
+                await newScope({ ...from, tenantId: "tenant_b" }),
+              );
+            },
+          ],
+          [
+            sameBrand,
+            async (from) => {
+              await revokeScope(from);
+              await moveCalls(from, await newScope(from));
+            },
+          ],
+          [
+            "the same scope after it was given to another tenant",
+            (from) => editScope(from, mapTenant("tenant_b")),
+          ],
+          [
+            "the same scope after it lost its tenant",
+            (from) =>
+              editScope(from, "runtime_mapping = runtime_mapping - 'tenantId'"),
+          ],
+          // A voice order has no tenant of its own.
+          [
+            "the same scope after it was given to another brand",
+            (from) => editScope(from, `brand_id = 'brand_${randomUUID()}'`),
+            { tenantId: null, operatingUnitId: null },
+          ],
+          [
+            "the same scope after it was given to another operating unit",
+            (from) => editScope(from, "operating_unit_id = 'unit_b'"),
+            { tenantId: null },
+          ],
+          [
+            "the same scope after it was given to a first operating unit",
+            (from) => editScope(from, "operating_unit_id = 'unit_b'"),
+            { tenantId: null, operatingUnitId: null },
+          ],
+          [
+            "the same scope after it was given to a first tenant",
+            (from) => editScope(from, mapTenant("tenant_b")),
+            { tenantId: null },
+          ],
+        ])(
+          "refuses to list, read, change or cancel them from %s",
+          async (target, move, origin) => {
+            const scope = await newScope(origin);
+            const phone = newPhone();
+            const trips = [];
+            for (const shape of shapes)
+              for (const prepare of [changeOf, cancellationOf])
+                trips.push({
+                  orderId: await storedOrder(scope, phone, shape),
+                  shape,
+                  prepare,
+                });
+            const orderIds = trips.map(({ orderId }) => orderId);
+            const calls = [];
+            for (const { orderId, prepare } of trips) {
+              const call = await verifiedCall(scope, phone);
+              const listed = await result(call, "list_bookings", {});
+              expect(
+                (listed.data.bookings as { booking_ref: string }[])
+                  .map(({ booking_ref }) => booking_ref)
+                  .sort(),
+              ).toEqual([...orderIds].sort());
+              calls.push({
+                call,
+                confirm: await answered(call, prepare(orderId)),
+              });
+            }
+
+            await move(scope);
+            await closed(calls[0]!.call, orderIds, "RESOURCE_NOT_ACCESSIBLE");
+            for (const { call, confirm } of calls) {
+              expect(await outcome(call, "list_bookings", {})).toBe(
+                "IDENTITY_REQUIRED",
+              );
+              // The refused confirmation keeps only its own failed result.
+              const before = await everyRow();
+              expect(await confirm()).toBe("RESOURCE_NOT_ACCESSIBLE");
+              expect(await changedSince(before)).toEqual([
+                "voice.application_event",
+                "voice.intent",
+              ]);
+            }
+            for (const orderId of orderIds)
+              expect(await versionOf(orderId)).toEqual({
+                status: "created",
+                version: 1,
+              });
+            // A new verification opens only orders that state the brand, unit
+            // and tenant of the current scope themselves.
+            const [{ call }] = calls as [(typeof calls)[0]];
+            await completeOtpViaGateway(await current(call), phone);
+            const open = trips
+              .filter(
+                ({ shape }) => target === sameBrand && shape === "brandOnly",
+              )
+              .map(({ orderId }) => orderId);
+            const { rows: issued } = await pool.query<{ refs: string[] }>(
+              `SELECT allowed_resource_refs AS refs FROM voice.identity_grant
+               WHERE voice_session_id = $1 ORDER BY created_at DESC LIMIT 1`,
+              [call.voiceSessionId],
+            );
+            expect(issued[0]!.refs.sort()).toEqual([...open].sort());
+            for (const orderId of open)
+              expect(
+                await outcome(call, "get_booking", { booking_ref: orderId }),
+              ).toBe("ok");
+            await closed(
+              call,
+              orderIds.filter((orderId) => !open.includes(orderId)),
+              "RESOURCE_NOT_ACCESSIBLE",
+            );
+            // The capability for the scope that the calls had also ends.
+            if (!target.startsWith("the same scope"))
+              await expect(
+                runGatewayTool(
+                  { ...calls[0]!.call, scopeId: scope.scopeId },
+                  "get_booking",
+                  { booking_ref: orderIds[0]! },
+                  "old_scope",
+                ),
+              ).rejects.toMatchObject({ code: "VOICE_SCOPE_DENIED" });
+          },
+        );
+
+        it.each(shapes)(
+          "opens them again when the call returns, and commits each confirmation of a %s order once",
+          async (shape) => {
+            const scope = await newScope({ tenantId: null });
+            const phone = newPhone();
+            const orderId = await storedOrder(scope, phone, shape);
+            const call = await verifiedCall(scope, phone);
+            const elsewhere = await newScope();
+            await moveCalls(scope, elsewhere);
+            await closed(call, [orderId], "RESOURCE_NOT_ACCESSIBLE");
+            await moveCalls(elsewhere, scope);
+
+            let version = 1;
+            for (const [prepare, status] of [
+              // A change needs the stored qualification, which names the scope.
+              ...(shape === "brandOnly"
+                ? []
+                : [[changeOf, "created"] as const]),
+              [cancellationOf, "cancelled"] as const,
+            ]) {
+              const confirm = await answered(call, prepare(orderId));
+              expect(await confirm()).toBe("ok");
+              version += 1;
+              expect(await versionOf(orderId)).toEqual({ status, version });
+              // The same answer again finds the finished operation, also after
+              // the call has left. The order itself stays closed there.
+              for (const scopeOfCall of [scope, elsewhere]) {
+                if (scopeOfCall === elsewhere)
+                  await moveCalls(scope, elsewhere);
+                const before = await everyRow();
+                expect(await confirm()).toBe("ok");
+                expect(await changedSince(before)).toEqual([]);
+              }
+              await closed(call, [orderId], "RESOURCE_NOT_ACCESSIBLE");
+              await moveCalls(elsewhere, scope);
+            }
+          },
+        );
+
+        it("keeps the orders that prove their own origin after an edit that leaves brand, operating unit and tenant alone", async () => {
+          const scope = await newScope();
+          const phone = newPhone();
+          const named = await storedOrder(scope, phone, "named");
+          const brandOnly = await storedOrder(scope, phone, "brandOnly");
+          const call = await verifiedCall(scope, phone);
+          const read = (booking_ref: string) =>
+            outcome(call, "get_booking", { booking_ref });
+          for (const orderId of [named, brandOnly])
+            expect(await read(orderId)).toBe("ok");
+
+          await editScope(
+            scope,
+            `version = version + 1, runtime_mapping = runtime_mapping || '{"voiceAutoRefundMaxMinor":100}'`,
+          );
+          expect(await read(named)).toBe("ok");
+          await closed(call, [brandOnly], "RESOURCE_NOT_ACCESSIBLE");
+
+          // A new verification proves the scope for an order that names none.
+          await completeOtpViaGateway(call, phone);
+          expect(await read(brandOnly)).toBe("ok");
+
+          expect(await (await answered(call, cancellationOf(named)))()).toBe(
+            "ok",
+          );
+          expect(await versionOf(named)).toEqual({
+            status: "cancelled",
+            version: 2,
+          });
+        });
+
+        /** Stores exactly this brand and operating unit with the order. */
+        const storeOwner = (orderId: string, owner: Record<string, unknown>) =>
+          pool.query(
+            `UPDATE ops.phase1_owned_orders
+             SET record = record - 'brandId' - 'operatingUnitId' || $2::jsonb
+             WHERE order_id = $1`,
+            [orderId, owner],
+          );
+
+        it.each<[string, () => string]>([
+          ["another brand", () => `brand_id = 'brand_${randomUUID()}'`],
+          ["another operating unit", () => "operating_unit_id = 'unit_b'"],
+        ])(
+          "refuses an order that names only its scope after that scope was given to %s",
+          async (_owner, set) => {
+            const scope = await newScope({ tenantId: null });
+            const phone = newPhone();
+            const orderId = await storedOrder(scope, phone, "named");
+            const call = await verifiedCall(scope, phone);
+            const confirm = await answered(call, cancellationOf(orderId));
+            // Orders were stored like this before.
+            await storeOwner(orderId, {});
+            await editScope(scope, set());
+            await closed(call, [orderId], "RESOURCE_NOT_ACCESSIBLE");
+            expect(await confirm()).toBe("RESOURCE_NOT_ACCESSIBLE");
+            expect(await versionOf(orderId)).toEqual({
+              status: "created",
+              version: 1,
+            });
+          },
+        );
+
+        it.each<[string, string | null]>([
+          ["an earlier call", null],
+          ["an earlier call", "unit_a"],
+          ["the call itself", "unit_a"],
+        ])(
+          "needs the stored brand and operating unit of an order made by %s for unit %s, also in a scope that never changed",
+          async (maker, operatingUnitId) => {
+            const scope = await newScope({ tenantId: null, operatingUnitId });
+            const phone = newPhone();
+            const { call, orderId } =
+              maker === "the call itself"
+                ? await callWithOwnOrder(scope)
+                : {
+                    orderId: await storedOrder(scope, phone, "named"),
+                    call: await verifiedCall(scope, phone),
+                  };
+            const read = () =>
+              outcome(call, "get_booking", { booking_ref: orderId });
+            const { brandId } = scope;
+            const receiptOf = async (brand: string) => {
+              const intentId = randomUUID();
+              await pool.query(
+                `INSERT INTO voice.intent (intent_id, voice_session_id, action, current_draft_version)
+                 VALUES ($1, $2, 'other_action', 1)`,
+                [intentId, call.voiceSessionId],
+              );
+              await pool.query(
+                `WITH named AS (
+                   UPDATE ops.phase1_owned_orders
+                   SET record = record || jsonb_build_object('commandId', $5::text)
+                   WHERE order_id = $1
+                 )
+                 INSERT INTO voice.command_receipt
+                   (command_id, intent_id, brand_id, call_id, action, payload_hash, status, order_id)
+                 VALUES ($5::uuid, $2, $3, $4, 'create_owned_order', 'hash', 'succeeded', $1)`,
+                [orderId, intentId, brand, call.callId, randomUUID()],
+              );
+            };
+            const states = (owner: Record<string, unknown>) =>
+              storeOwner(orderId, owner);
+
+            expect(await read()).toBe("ok");
+            for (const owner of [
+              {},
+              { brandId },
+              { operatingUnitId },
+              { brandId, operatingUnitId: operatingUnitId ? null : "unit_b" },
+              { brandId: "brand_before", operatingUnitId },
+            ]) {
+              await states(owner);
+              await closed(call, [orderId], "RESOURCE_NOT_ACCESSIBLE");
+            }
+            // The receipt of the order can state the brand, but not the unit.
+            await receiptOf("brand_before");
+            await states({ operatingUnitId });
+            await closed(call, [orderId], "RESOURCE_NOT_ACCESSIBLE");
+            await receiptOf(brandId);
+            expect(await read()).toBe("ok");
+            await states({});
+            await closed(call, [orderId], "RESOURCE_NOT_ACCESSIBLE");
+            await states({ brandId, operatingUnitId });
+            expect(await read()).toBe("ok");
+            expect(await versionOf(orderId)).toEqual({
+              status: "created",
+              version: 1,
+            });
+          },
+        );
+
+        it("refuses them without a usable grant, stored scope data or an active scope", async () => {
+          const scope = await newScope();
+          const phone = newPhone();
+          const orderId = await storedOrder(scope, phone, "named");
+          const call = await verifiedCall(scope, phone);
+          const read = () =>
+            outcome(call, "get_booking", { booking_ref: orderId });
+          const sql = (text: string, value: string) => () =>
+            pool.query(text, [value]);
+          const grant = (set: string) =>
+            sql(
+              `UPDATE voice.identity_grant SET ${set} WHERE voice_session_id = $1`,
+              call.voiceSessionId,
+            );
+          const record = (
+            await pool.query<{ record: OwnedOrderRecord }>(
+              "SELECT record FROM ops.phase1_owned_orders WHERE order_id = $1",
+              [orderId],
+            )
+          ).rows[0]!.record;
+
+          for (const [lose, restore] of [
+            [
+              grant("purpose = 'refund_access'"),
+              grant("purpose = 'booking_access'"),
+            ],
+            [
+              grant("purpose = 'case_access'"),
+              grant("purpose = 'booking_access'"),
+            ],
+            [grant("revoked_at = now()"), grant("revoked_at = NULL")],
+            [
+              grant("expires_at = now()"),
+              grant("expires_at = now() + interval '10 minutes'"),
+            ],
+            [
+              () => dropScopeData(orderId),
+              () =>
+                pool.query(
+                  "UPDATE ops.phase1_owned_orders SET record = $2 WHERE order_id = $1",
+                  [orderId, record],
+                ),
+            ],
+          ] as [() => Promise<unknown>, () => Promise<unknown>][]) {
+            expect(await read()).toBe("ok");
+            await lose();
+            await closed(call, [orderId], "RESOURCE_NOT_ACCESSIBLE");
+            await restore();
+          }
+          expect(await read()).toBe("ok");
+          await revokeScope(scope);
+          await closed(call, [orderId], "VOICE_SCOPE_DENIED");
+          await editScope(scope, "status = 'active'");
+          expect(await read()).toBe("ok");
+
+          const confirm = await answered(call, cancellationOf(orderId));
+          await removeScope(scope);
+          await closed(call, [orderId], "VOICE_SCOPE_DENIED");
+          expect(await confirm()).toBe("VOICE_SCOPE_DENIED");
+          expect(await versionOf(orderId)).toEqual({
+            status: "created",
+            version: 1,
+          });
+        });
+
+        async function callWithOwnOrder(own?: Scope) {
+          const scope = own ?? (await newScope({ tenantId: null }));
+          const call = await createVoiceSession(scope);
+          const { orderId } = await seedSameCallBoundOrder({
+            session: call,
+            brandId: scope.brandId,
+            orderId: `ord_${randomUUID()}`,
+            passengerPhone: newPhone(),
+          });
+          return { scope, call, orderId };
+        }
+
+        it.each<[string, (scope: Scope, orderId: string) => Promise<unknown>]>([
+          [
+            "the scope is given to a tenant",
+            (scope) => editScope(scope, mapTenant("tenant_b")),
+          ],
+          [
+            "the scope is given to another brand",
+            (scope) => editScope(scope, `brand_id = 'brand_${randomUUID()}'`),
+          ],
+          [
+            "the scope is given to another operating unit",
+            (scope) => editScope(scope, "operating_unit_id = 'unit_b'"),
+          ],
+          [
+            "the order loses its scope data",
+            (_scope, orderId) => dropScopeData(orderId),
+          ],
+        ])(
+          "refuses an order that the call itself made after %s",
+          async (_change, change) => {
+            const { scope, call, orderId } = await callWithOwnOrder();
+            const confirm = await answered(call, cancellationOf(orderId));
+            await change(scope, orderId);
+            await closed(call, [orderId], "RESOURCE_NOT_ACCESSIBLE");
+            const before = await everyRow();
+            expect(await outcome(call, "list_bookings", {})).toBe(
+              "IDENTITY_REQUIRED",
+            );
+            expect(await confirm()).toBe("RESOURCE_NOT_ACCESSIBLE");
+            expect(await changedSince(before)).toEqual([
+              "voice.application_event",
+              "voice.intent",
+            ]);
+            expect(await versionOf(orderId)).toEqual({
+              status: "created",
+              version: 1,
+            });
+          },
+        );
+
+        it("refuses an order that the call itself made before it moved", async () => {
+          const { scope, call, orderId } = await callWithOwnOrder();
+          const confirm = await answered(call, cancellationOf(orderId));
+          const elsewhere = await newScope({ tenantId: null });
+
+          await moveCalls(scope, elsewhere);
+          await closed(call, [orderId], "RESOURCE_NOT_ACCESSIBLE");
+          const before = await everyRow();
+          expect(await confirm()).toBe("RESOURCE_NOT_ACCESSIBLE");
+          expect(await changedSince(before)).toEqual([
+            "voice.application_event",
+            "voice.intent",
+          ]);
+
+          await moveCalls(elsewhere, scope);
+          expect(await (await answered(call, cancellationOf(orderId)))()).toBe(
+            "ok",
+          );
+          expect(await versionOf(orderId)).toEqual({
+            status: "cancelled",
+            version: 2,
+          });
+        });
+
+        /** Resolves when a session of this database waits for a row lock. */
+        const lockWait = () =>
+          vi.waitFor(
+            async () => {
+              const { rows } = await pool.query(
+                `SELECT 1 FROM pg_stat_activity
+               WHERE datname = current_database() AND wait_event_type = 'Lock'`,
+              );
+              expect(rows).toHaveLength(1);
+            },
+            { timeout: 5_000, interval: 20 },
+          );
+
+        it.each<[string, (scope: Scope) => Promise<[string, string[]]>]>([
+          [
+            "the scope is given to another tenant",
+            async (scope) => [
+              `UPDATE voice.resource_scope SET ${mapTenant("tenant_b")} WHERE scope_id = $1`,
+              [scope.scopeId],
+            ],
+          ],
+          [
+            "the scope is given to another operating unit",
+            async (scope) => [
+              "UPDATE voice.resource_scope SET operating_unit_id = 'unit_b' WHERE scope_id = $1",
+              [scope.scopeId],
+            ],
+          ],
+          [
+            "the scope is revoked",
+            async (scope) => [
+              "UPDATE voice.resource_scope SET status = 'revoked' WHERE scope_id = $1",
+              [scope.scopeId],
+            ],
+          ],
+          [
+            "the call moves",
+            async (scope) => [
+              "UPDATE voice.session SET resource_scope_id = $2 WHERE resource_scope_id = $1",
+              [scope.scopeId, (await newScope()).scopeId],
+            ],
+          ],
+        ])(
+          "refuses a confirmation that waits while %s",
+          async (_change, changeOfScope) => {
+            const scope = await newScope();
+            const phone = newPhone();
+            const orderId = await storedOrder(scope, phone, "named");
+            const call = await verifiedCall(scope, phone);
+            const confirm = await answered(call, cancellationOf(orderId));
+            const change = await changeOfScope(scope);
+            const other = await pool.connect();
+            try {
+              await other.query("BEGIN");
+              await other.query(...change);
+              const confirmed = confirm();
+              await lockWait();
+              await other.query("COMMIT");
+              expect(await confirmed).toBe("RESOURCE_NOT_ACCESSIBLE");
+            } finally {
+              other.release();
+            }
+            expect(await versionOf(orderId)).toEqual({
+              status: "created",
+              version: 1,
+            });
+          },
+        );
+
+        it("lets a confirmed cancellation finish before a scope change that starts during it", async () => {
+          const scope = await newScope();
+          const phone = newPhone();
+          const orderId = await storedOrder(scope, phone, "named");
+          const call = await verifiedCall(scope, phone);
+          const confirm = await answered(call, cancellationOf(orderId));
+          // Holds the commit at the order row, after the authorization check.
+          const holder = await pool.connect();
+          const other = await pool.connect();
+          try {
+            await holder.query("BEGIN");
+            await holder.query(
+              "SELECT 1 FROM ops.phase1_owned_orders WHERE order_id = $1 FOR UPDATE",
+              [orderId],
+            );
+            const confirmed = confirm();
+            await lockWait();
+            await other.query("SET lock_timeout = '300ms'");
+            await expect(
+              other.query(
+                "UPDATE voice.resource_scope SET status = 'revoked' WHERE scope_id = $1",
+                [scope.scopeId],
+              ),
+            ).rejects.toMatchObject({ code: "55P03" });
+            await holder.query("COMMIT");
+            expect(await confirmed).toBe("ok");
+          } finally {
+            await other.query("RESET lock_timeout");
+            other.release();
+            holder.release();
+          }
+          await revokeScope(scope);
+          expect(await versionOf(orderId)).toEqual({
+            status: "cancelled",
+            version: 2,
+          });
+        });
+
+        /** A taxi that the call books through the production ports. */
+        async function bookedTaxi(h: ReturnType<typeof createJourneyHarness>) {
+          const session = await h.seedSession();
+          const access = new VoiceBookingAuthorizationService(
+            h.repository,
+            h.orders,
+          );
+          async function context() {
+            const ctx = h.makeCtx(session, randomUUID());
+            const now = (await h.repository.findSessionById(session.sid))!;
+            Object.assign(ctx.trustedContext, {
+              sessionVersion: now.sessionVersion,
+              inputEpoch: now.inputEpoch,
+            });
+            ctx.authorizedOrderIds = await access.listAuthorizedOrderIds(
+              session.sid,
+              session.scopeId,
+            );
+            return ctx;
+          }
+          const task_ref = randomUUID();
+          async function stop(field: "pickup" | "dropoff", lat: number) {
+            const place = h.place(`Synthetic ${field}`, lat, 121.525);
+            const saved = await h.repository.upsertLocationTask({
+              voiceSessionId: session.sid,
+              taskRef: task_ref,
+              field,
+              locationTaskRef: randomUUID(),
+              resolutionState: "operationally_validated",
+              currentClues: [],
+              rejectedCandidateRefs: [],
+              candidates: [],
+              selectedCandidateRef: place.selectedCandidateId,
+              locationRef: randomUUID(),
+              locationKind: "street_address",
+              resolvedLocation: place,
+              pickupPlan: null,
+              operationalStatus: "eligible",
+              expiresAt: place.validUntil,
+            });
+            return saved!.locationRef!;
+          }
+          const stops = {
+            pickup_location_ref: await stop("pickup", 25.055),
+            dropoff_location_ref: await stop("dropoff", 25.0375),
+          };
+          const prepared = await h.ports.executeToolCall(
+            {
+              name: "prepare_booking",
+              args: {
+                task_ref,
+                ...stops,
+                timing: { mode: "on_demand" },
+                passenger_count: 1,
+                product_preference: "ordinary_taxi",
+              },
+            },
+            await context(),
+          );
+          expect(prepared.outcome, prepared.error_message).toBe("ok");
+          const proposal_ref = String(prepared.data.proposal_ref);
+          const shown = await h.ports.executeToolCall(
+            { name: "present_confirmation", args: { proposal_ref } },
+            await context(),
+          );
+          const confirmationId = String(shown.data.confirmation_id);
+          const answer = await captureR03CallerEvidence(
+            session.sid,
+            confirmationId,
+            (playback) =>
+              h.confirmation.markProposalReadbackCompleted({
+                voiceSessionId: session.sid,
+                confirmationId,
+                ...playback,
+              }),
+          );
+          const ctx = await context();
+          Object.assign(ctx.trustedContext, answer);
+          const created = await h.ports.executeToolCall(
+            {
+              name: "respond_to_confirmation",
+              args: { proposal_ref, decision: "confirm" },
+            },
+            ctx,
+          );
+          expect(created.outcome, created.error_message).toBe("ok");
+          const { intentId, operationRef } =
+            (await h.repository.findProposalByRef(proposal_ref))!;
+          return {
+            keys: {
+              session,
+              original: { intentId, operationRef },
+              originalOrderId: String(created.data.booking_ref),
+              leaseEpoch: 1,
+            },
+            stops,
+            context,
+          };
+        }
+
+        // The caller confirms the cancellation first and the new order second.
+        // Either answer may arrive after the scope was given to another unit, or
+        // belong to a pair from before proposals named the owner of their scope.
+        it.each([
+          ["cancellation", "names no owner", "CAPABILITY_UNAVAILABLE"],
+          ["cancellation", "changed hands", "RESOURCE_NOT_ACCESSIBLE"],
+          ["new order", "names no owner", "RESOURCE_NOT_ACCESSIBLE"],
+          ["new order", "changed hands", "RESOURCE_NOT_ACCESSIBLE"],
+        ])(
+          "refuses the confirmed %s of a rebooking whose new order %s",
+          async (step, how, code) => {
+            const h = createJourneyHarness();
+            try {
+              await h.open();
+              const taxi = await bookedTaxi(h);
+              const { session, originalOrderId } = taxi.keys;
+              const execute = h.ports.executeToolCall.bind(h.ports);
+
+              const spoil = async () => {
+                if (how !== "names no owner")
+                  return h
+                    .read()
+                    .query(
+                      "UPDATE voice.resource_scope SET operating_unit_id = 'unit_b' WHERE scope_id = $1",
+                      [session.scopeId],
+                    );
+                const { rows } = await h.read().query(
+                  `SELECT proposal_id AS id, payload FROM voice.proposal
+                   WHERE voice_session_id = $1 AND payload ?| ARRAY['rebook', 'replacementHash']
+                   ORDER BY payload ? 'replacementHash'`,
+                  [session.sid],
+                );
+                expect(rows).toHaveLength(2);
+                const [{ payload: plan }, { payload: cancellation }] = rows;
+                expect(cancellation.replacementHash).toBe(
+                  computePayloadHash(plan),
+                );
+                expect(plan.scopeOwner).toEqual({
+                  brandId: session.brandId,
+                  operatingUnitId: null,
+                });
+                delete plan.scopeOwner;
+                cancellation.replacementHash = computePayloadHash(plan);
+                for (const { id, payload } of rows)
+                  await h.read().query(
+                    `WITH stored AS (
+                       UPDATE voice.proposal SET payload = $2, payload_hash = $3
+                       WHERE proposal_id = $1 RETURNING proposal_id
+                     )
+                     UPDATE voice.confirmation c SET snapshot_hash = $3
+                     FROM stored WHERE c.proposal_id = stored.proposal_id`,
+                    [id, payload, computePayloadHash(payload)],
+                  );
+              };
+
+              let refusal: unknown;
+              async function refused(
+                ...[call, ctx]: Parameters<typeof h.ports.executeToolCall>
+              ) {
+                await spoil();
+                const before = await everyRow(h.read());
+                const { error_code } = await execute(call, ctx);
+                refusal = [error_code, await changedSince(before, h.read())];
+              }
+
+              if (step === "cancellation") {
+                const answered = new Error("the cancellation was answered");
+                vi.spyOn(h.ports, "executeToolCall").mockImplementation(
+                  async (call, ctx) => {
+                    if (call.name !== "respond_to_confirmation")
+                      return execute(call, ctx);
+                    await refused(call, ctx);
+                    throw answered;
+                  },
+                );
+                await expect(prepareAssignedRebook(h, taxi)).rejects.toBe(
+                  answered,
+                );
+              } else {
+                const { pair, answer } = await prepareAssignedRebook(h, taxi);
+                const { proposal_ref } = pair.replacement.proposal;
+                await refused(
+                  {
+                    name: "respond_to_confirmation",
+                    args: { proposal_ref, decision: "confirm" },
+                  },
+                  await answer(),
+                );
+              }
+              expect(refusal).toEqual([
+                code,
+                [
+                  "voice.application_event",
+                  "voice.confirmation",
+                  "voice.intent",
+                  "voice.proposal",
+                  "voice.session",
+                ],
+              ]);
+
+              const { rows: orders } = await h
+                .read()
+                .query(
+                  "SELECT order_id, status, aggregate_version AS version FROM ops.phase1_owned_orders WHERE call_id = $1",
+                  [session.callId],
+                );
+              expect(orders).toEqual([
+                step === "cancellation"
+                  ? {
+                      order_id: originalOrderId,
+                      status: "assigned",
+                      version: 1,
+                    }
+                  : {
+                      order_id: originalOrderId,
+                      status: "cancelled",
+                      version: 2,
+                    },
+              ]);
+            } finally {
+              await h.close();
+            }
+          },
+        );
+      },
+    );
   },
 );
