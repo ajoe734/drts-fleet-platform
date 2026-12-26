@@ -752,12 +752,14 @@ export function createVaR06SignalRouter({
     hasOutputLeft,
     /**
      * Listens until the output can be heard. Gives up once none has been
-     * queued for as long as it takes to end a prompt.
+     * queued for as long as it takes to end a prompt, and none is now: this
+     * process may have stood still since it looked last.
      */
     async waitForOutput() {
       let queuedAt = now();
-      while (!isOutputPlaying() && now() - queuedAt < promptQuietMs) {
+      while (!isOutputPlaying()) {
         if (hasOutputLeft()) queuedAt = now();
+        else if (now() - queuedAt >= promptQuietMs) return;
         await new Promise((resolve) => setTimeout(resolve, 5));
       }
     },

@@ -1597,6 +1597,15 @@ test("output is heard only while it is played, not while it is queued or pauses"
     dequeue();
   });
   assert.ok(router.isOutputPlaying() && heardAt >= dequeuedAt, `${heardAt}`);
+  // The whole job stood still in between. The output is queued all the same.
+  output = { playing: null, queued: [sounding()] };
+  let stoodStill = false;
+  await wait((at) => {
+    if (!stoodStill) clock += 1_000;
+    else if (at > 1_100 && output.queued.length > 0) dequeue();
+    stoodStill = true;
+  });
+  assert.equal(router.isOutputPlaying(), true);
   output = { playing: null, queued: [quiet] };
   const gaveUpAt = await wait(() => {});
   assert.ok(!router.isOutputPlaying() && gaveUpAt >= 40, `${gaveUpAt}`);
