@@ -24,6 +24,18 @@
 
 在基準上假設已花 US$19，再送一筆上限 US$5 的請求，`preflightHostedPlan` 回傳 `ok: true`。把先前花費一起傳進去則得到 `invalid_request`，因為它沒有這個輸入。測試檔第一案保留了同一個對照，本函式對它回傳 `total_budget_exhausted`。
 
+## 手動預檢
+
+[工作流程](../../../../.github/workflows/voice-audio-e2e.yml) 的 `d2` 工作只執行 main 的 [d2-approval.mjs](d2-approval.mjs)。命令列入口 `preflightD2Dispatch` 先用唯讀 token 取得[該次執行的核准歷史](https://docs.github.com/en/rest/actions/workflow-runs#get-the-review-history-for-a-workflow-run)和[環境保護設定](https://docs.github.com/en/rest/deployments/environments#get-an-environment)，核對審核者與環境名稱、ID。拒絕重新導向、非 200、分頁或無法解析的回應。核准歷史只認本人核准的首次執行，不能用代理代按。
+
+環境核准不能提供費率、provider 回執或累計費用。控制端須為這次 run 獨立備妥下列資料，透過環境 secret `VOICE_AUDIO_D2_CONTROL` 傳入 JSON，僅在預檢步驟讀取。不可放入供應商金鑰、付款憑證、音訊或個資，也不從候選、dispatch 或測試 fixture 補值。
+
+- 外層只有 `provider`（下方 `request.provider` 的 `run`、`output`）和 `control`。候選 SHA 和 profile 由工作流程傳入，與 `control.hosted.candidateSha` 獨立核對。
+- `control` 包含下表的 `hosted`、`run`、`approval`、`capabilities`、`spend`。其中 `run` 必須對上這一次的 ID 與 attempt。由工作流程直接量測的 `environment`、`approval.history`、`hosted.event`、`hosted.checkoutSha`、`hosted.provider.now` 不可提供。
+- `hosted.artifacts`、`spend.receipts` 兩個 Map 在 JSON 各表示為 `[[uri, base64], ...]`，明列空集合為 `[]`。重複 URI 或非標準 base64 會被拒絕。費用清單須由控制端依下節獨立讀回，預檢不會假定以前的費用為零。
+
+控制端資料缺失時，即使 GitHub 已記下核准，預檢仍會以 `controller_evidence_missing` 退出。只有完整通過 `preflightApprovedD2` 才會寫出預檢摘要，限候選、profile、run、attempt、核准政策與回執的雜湊、預算、已知限制及零授權／零通過。欄位和實際 JSON 都經 `scanObjectForDeniedPatterns` 掃描。僅此檔可上傳，保留 7 天。核准留言、環境回應和控制端原文均不輸出。
+
 ## COMPOSE 接線時要提供的輸入
 
 ```js
@@ -126,7 +138,7 @@ const record = {
 
 另有一項程式查不出來：工作者、派工器與使用者共用 `ajoe734`。核准歷史只能證明是這個帳號按的，不能證明是本人。代理不得代按核准。
 
-**建議加上分支限制，只允許 `main`。** 接線時要在工作流程檔加上只接受 `refs/heads/main` 手動觸發的檢查，但分支可以改掉自己那份工作流程檔。沒有環境端限制時，任何分支都能放一份改過的工作流程並要求同一個環境的核准。設定方式與 staging、production 相同，都用自訂分支規則。不建議選「受保護分支」，因為 dev 與 publish 分支也受保護。本卡沒有改設定，須由有權限的人在接線前完成。
+2026-12-26 重查，環境回應雜湊相同，環境 secrets 和 variables 仍各 0 個。**建議在配置控制端資料前，將環境端的自訂分支規則限定為 `main`。** 本版工作流程已檢查受保護的 `refs/heads/main`，但其他分支可以改寫自己的工作流程並請求同一個環境的核准。僅勾選「受保護分支」也會包含 dev 與 publish 分支。本次未改 GitHub 設定或寫入環境資料。
 
 ## 驗證與接回
 

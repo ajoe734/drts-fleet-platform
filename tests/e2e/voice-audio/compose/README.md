@@ -595,6 +595,40 @@ ends right after its report, as `run.mjs` does:
 Not covered: a call, the provider stage, a hosted run and a comparison of all 19
 fields. [What each field still needs](./resource-readback.md#fields-without-a-source).
 
+### Manual D2 preflight (`VOICE-E2E-COMPOSE-001-DEV-28`)
+
+The [workflow](../../../../.github/workflows/voice-audio-e2e.yml) now binds the
+manual `d2` job to `voice-audio-d2`. [Controller inputs](../ci/d2-approval.md#手動預檢)
+must come from the independent controller. The job checks the user's approval
+and the US$5 per run and US$20 cumulative limits. It has no provider credentials,
+call driver or paid step. Live passes remain zero.
+
+The baseline was `origin/dev` at `1524bb18b553e9dd117feca695e88d60ceef8109`.
+The code and tests are at `f71a83253c1c2beb6a689c142bdd1fefb9ac3031`.
+The candidate handoff records the full SHA and final results. Paths below
+are relative to `.local/VOICE-E2E-COMPOSE-001-DEV-28/` on the development VM
+(Node 22.23.2). The controller, clock and GitHub responses in the executable
+tests are synthetic. The environment readback is a separate read-only check.
+
+| Acceptance                                 | Source and baseline                                                                                                                            | Verification                                                                                                                                                          | Outside this check                                                             |
+| ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| Manual trigger and offline isolation       | The first regression at `bb3231d805` found only `offline`. The D2 example exited 1.                                                            | `baseline.tap` → `hosted-recheck.tap`, 45/45, exit 0. The tests run the actual selection and checkout scripts against two Git repositories and check both path lists. | No manual dispatch.                                                            |
+| Approval, budget and privacy               | `preflightApprovedD2` had no workflow caller. The new CLI reads the run and environment, checks the controller evidence and scans the summary. | `approval-check.tap`, 20/20, exit 0, including refusal without output and the successful CLI path.                                                                    | No live receipt, reservation, artifact upload or paid call.                    |
+| Environment status                         | `ci/README.md` and `ci/hosted-plan.md` said the environment was absent.                                                                        | `baseline.log` and `readback.log` show the old text and the actual reviewer settings.                                                                                 | Promotion to main and the user's own approval remain outstanding.              |
+| `same_sha_independent_review_ci_dev_merge` | Run the commands below on a clean candidate.                                                                                                   | See `<full SHA>/` for local results, including `offline/summary.json`.                                                                                                | Codex review, hosted CI and dev merge are recorded by the candidate lifecycle. |
+
+```sh
+ci=tests/e2e/voice-audio/ci
+sha=$(git rev-parse HEAD)
+out=".local/VOICE-E2E-COMPOSE-001-DEV-28/$sha"
+timeout 120s pnpm --filter '@drts/api^...' run build
+TMPDIR=/tmp timeout 150s node --test "$ci/hosted-plan.test.mjs" "$ci/d2-approval.test.mjs"
+TMPDIR=/tmp timeout 840s node "$ci/run-offline.mjs" --candidate "$sha" \
+  --worker-source apps/voice-media-worker --api-source apps/api \
+  --schema-source infra/migrations --missing-modules COMPOSE \
+  --collect-timeout-seconds 180 --run-timeout-seconds 600 --out "$out/offline"
+```
+
 ### Pull request check (`VOICE-E2E-COMPOSE-001-DEV-26`)
 
 [`voice-audio-e2e.yml`](../../../../.github/workflows/voice-audio-e2e.yml) runs the
@@ -936,7 +970,7 @@ timeout 100s node --test "$d/case-map/case-map.test.mjs" "$d"/ci/{hosted-plan,di
 
 After Claude's review, CI and merge to `dev`, `VOICE-E2E-COMPOSE-001` fills
 `wiring` in `run.mjs` once ASTERISK, SCENARIO, LIVE-PROVIDER, FAULT and CI are
-ready, adds the PostGIS, media and D2 jobs to `voice-audio-e2e.yml` and runs the
+ready, adds PostGIS, media and live D2 execution to `voice-audio-e2e.yml` and runs the
 ten smoke steps. These offline results count toward neither hosted nor live
 acceptance.
 
