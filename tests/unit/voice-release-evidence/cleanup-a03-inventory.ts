@@ -138,12 +138,17 @@ function table(file: string, text: string, issues: string[]) {
       continue;
     }
     const uiRow = original && id.startsWith("U");
-    const description = cells[uiRow ? 2 : 3] ?? "";
+    // Check the label a reviewer sees, without counting markup or link URLs
+    // as disposition evidence.
+    const description = (cells[uiRow ? 2 : 3] ?? "")
+      .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+      .replace(/[*_`~]/g, "")
+      .trim();
     const valid =
       cells.length === (original && !uiRow ? 5 : 4) &&
       cells.every(Boolean) &&
       description.length >= 8 &&
-      !/^(?:TODO|TBD|pending|unknown|未解|待確認|未處置|尚未)/i.test(
+      !/^(?:TODO|TBD|pending|unknown|未解|待確認|待處置|未處置|尚未)/i.test(
         description,
       ) &&
       (original ||
