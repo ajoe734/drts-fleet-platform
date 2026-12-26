@@ -420,6 +420,8 @@ export class VoiceHandoffQueueService {
       result: T;
       replay?: boolean;
       summary?: HandoffQueueItem["summary"];
+      /** Public status of a caller who waits again; `queued` by default. */
+      handoffStatus?: "recovering";
     }>,
   ): Promise<T> {
     return this.updateWithResult(handoffId, async (item, executor) => {
@@ -435,7 +437,10 @@ export class VoiceHandoffQueueService {
         );
       }
 
-      const { result, replay, summary } = await finish(item, executor);
+      const { result, replay, summary, handoffStatus } = await finish(
+        item,
+        executor,
+      );
       if (replay) return { result, next: null };
       if (callerStillConnected) {
         return {
@@ -444,7 +449,11 @@ export class VoiceHandoffQueueService {
             ...item,
             summary: summary ?? item.summary,
             status: "queued",
+            handoffStatus: handoffStatus ?? "queued",
             assignedAgentId: null,
+            // The media ACK belongs to the attempt that just ended.
+            mediaAckAt: null,
+            mediaAckVersion: null,
             redispatchCount: item.redispatchCount + 1,
             lastError: `agent_drop:${dropReason}`,
           },
@@ -509,10 +518,13 @@ export class VoiceHandoffQueueService {
   async recordReservedBridgeFailure(
     handoffId: string,
     error: string,
-    verify: (item: HandoffQueueItem, executor?: QueueExecutor) => Promise<void>,
+    verify: (
+      item: HandoffQueueItem,
+      executor?: QueueExecutor,
+    ) => Promise<{ handoffStatus: "recovering" } | void>,
   ): Promise<void> {
     await this.mutate(handoffId, async (item, executor) => {
-      await verify(item, executor);
+      const verified = await verify(item, executor);
       if (item.status === "unanswered" && item.lastError === error) return null;
       if (item.status !== "bridging") {
         throw new ApiRequestError(
@@ -521,7 +533,7 @@ export class VoiceHandoffQueueService {
           "The reserved attempt is no longer awaiting an answer.",
         );
       }
-      return { ...item, status: "unanswered", lastError: error };
+      return { ...item, ...verified, status: "unanswered", lastError: error };
     });
   }
 
@@ -567,6 +579,8 @@ export class VoiceHandoffQueueService {
       }
       item.status = "queued";
       item.assignedAgentId = null;
+      item.mediaAckAt = null;
+      item.mediaAckVersion = null;
       item.redispatchCount += 1;
       if (newTarget) {
         item.target = newTarget;

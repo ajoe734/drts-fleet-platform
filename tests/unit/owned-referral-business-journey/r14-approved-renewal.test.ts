@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -6,6 +6,7 @@ import * as ts from "typescript";
 import type { Page } from "@playwright/test";
 import type { SupplyDispatchBlockReason } from "@drts/contracts";
 import { describe, expect, it, vi } from "vitest";
+import { SupplyReviewService } from "../../../apps/api/src/modules/fleet-partner/supply-review.service";
 import type { CreateDriverSupplySubmissionCommand } from "../../../apps/api/src/modules/fleet-partner/supply-submission.types";
 import {
   assertSafeOperationalDriverContactFixture,
@@ -27,13 +28,22 @@ import {
 } from "../../e2e/owned-referral-business-journey/protocol";
 import {
   R14_ALL_STAGE_A_DOC_TYPES,
+  R14_ALLOWLISTED_READINESS_REASON_CODES,
   R14_DRIVER_DOC_TYPES,
   R14_PRIOR_TARGET_MANIFEST_SCHEMA,
   R14_REPOSITORY,
+  R14_SCANNER_COLD_START_BUDGET_MS,
   R14_STAGE_A_SCHEMA,
   R14_STAGE_B_SCHEMA,
+  R14_STAGE_B_STEP_CODES,
+  R14StageBSteps,
+  assertR14DriverFleetAffiliationUniqueActive,
+  assertR14StageAReadinessReady,
   buildR14StageAProjection,
   captureR14UiPost,
+  clickUploadUntilScannerReady,
+  formatR14AllowlistedReadinessCode,
+  observeR14DocumentUpload,
   parseR14PriorTargetManifest,
   runR14StageBRenewalLifecycle,
   type R14DocumentUploadSpec,
@@ -46,6 +56,7 @@ import {
   type R14VerifiedAdminRole,
   type R14VerifiedFleetRole,
 } from "../../e2e/owned-referral-business-journey/r14-approved-renewal";
+import { RunFinalizer } from "../../e2e/owned-referral-business-journey/run-finalization";
 
 const definitionSha = "a".repeat(40);
 const runtimeSha = "b".repeat(40);
@@ -202,6 +213,7 @@ function makeReceipt(
     runtimeSha,
     requestId,
     idempotencyKey: null,
+    idempotentReplay: false,
     body,
     data,
     meta: { requestId },
@@ -605,6 +617,16 @@ export function createStageBPorts(): R14StageBPorts & {
       if (!record) throw new Error(`missing submission ${submissionId}`);
       return structuredClone(record);
     },
+    readFleetRenewalSubmissions: async (submissionType, subjectId) =>
+      structuredClone(
+        [...submissions.values()].filter(
+          ({ submission }) =>
+            submission.submissionType === submissionType &&
+            [submission.subjectDriverId, submission.subjectVehicleId].includes(
+              subjectId,
+            ),
+        ),
+      ),
     readPreRenewalCandidates: async () => [
       {
         driverId: "drv-demo-001",
@@ -1859,7 +1881,25 @@ describe("actual normal caller AST wiring (old RED -> new GREEN)", () => {
       r14StageB: undefined,
       firstSupply: firstSupplyStageA,
       parseR14PriorTargetManifest,
+      assertR14StageAReadinessReady,
       buildR14StageAProjection,
+      call: async (role: Role, path: string) => {
+        if (
+          role === "fleet" &&
+          path ===
+            `/control-plane-proxy/fleet-partner/readiness/drivers/${encodeURIComponent(driverId)}`
+        ) {
+          return { subjectId: driverId, state: "ready", reasonCodes: [] };
+        }
+        if (
+          role === "fleet" &&
+          path ===
+            `/control-plane-proxy/fleet-partner/readiness/vehicles/${encodeURIComponent(vehicleId)}`
+        ) {
+          return { subjectId: vehicleId, state: "ready", reasonCodes: [] };
+        }
+        throw new Error(`unexpected Stage A call: ${role} ${path}`);
+      },
       readFile: async () =>
         JSON.stringify({
           schema: R14_PRIOR_TARGET_MANIFEST_SCHEMA,
@@ -1939,9 +1979,208 @@ describe("actual normal caller AST wiring (old RED -> new GREEN)", () => {
     });
     expect(stageATrace).toEqual([`provision:${stageADate}`]);
     expect(stageACandidates).toEqual([{ driverId, vehicleId }]);
-    expect(stageAEvidence.events.map((e) => e.stage)).toContain(
+    expect(stageAEvidence.events.map((e) => e.stage)).toEqual([
+      "r14-stage-a-driver-readiness",
+      "r14-stage-a-vehicle-readiness",
       "r14-stage-a-today-expiry-supply-approved",
-    );
+    ]);
+    expect(stageAEvidence.events[0]).toEqual({
+      stage: "r14-stage-a-driver-readiness",
+      driverId,
+      code: "ready:NONE",
+      result: "observed",
+    });
+    expect(stageAEvidence.events[1]).toEqual({
+      stage: "r14-stage-a-vehicle-readiness",
+      vehicleId,
+      code: "ready:NONE",
+      result: "observed",
+    });
+
+    // Stage A readiness wiring negative cases: removing assertR14StageAReadinessReady
+    // from runExistingR14("provision") MUST make these fail.
+    for (const negative of [
+      {
+        label: "driver not_ready",
+        driverReadiness: {
+          subjectId: driverId,
+          state: "not_ready",
+          reasonCodes: ["DRIVER_AFFILIATION_MISSING"],
+        },
+        vehicleReadiness: {
+          subjectId: vehicleId,
+          state: "ready",
+          reasonCodes: [],
+        },
+        expectedError: "r14-stage-a:driver-readiness-not-ready",
+        expectedEvent: {
+          stage: "r14-stage-a-driver-readiness",
+          driverId,
+          code: "not_ready:DRIVER_AFFILIATION_MISSING",
+          result: "observed",
+        },
+      },
+      {
+        label: "driver not_ready empty reasons",
+        driverReadiness: {
+          subjectId: driverId,
+          state: "not_ready",
+          reasonCodes: [],
+        },
+        vehicleReadiness: {
+          subjectId: vehicleId,
+          state: "ready",
+          reasonCodes: [],
+        },
+        expectedError: "r14-stage-a:driver-readiness-not-ready",
+        expectedEvent: {
+          stage: "r14-stage-a-driver-readiness",
+          driverId,
+          code: "not_ready:NONE",
+          result: "observed",
+        },
+      },
+      {
+        label: "driver ready with leftover reasonCode",
+        driverReadiness: {
+          subjectId: driverId,
+          state: "ready",
+          reasonCodes: ["DRIVER_AFFILIATION_MISSING"],
+        },
+        vehicleReadiness: {
+          subjectId: vehicleId,
+          state: "ready",
+          reasonCodes: [],
+        },
+        expectedError: "r14-stage-a:driver-readiness-not-ready",
+        expectedEvent: {
+          stage: "r14-stage-a-driver-readiness",
+          driverId,
+          code: "ready:DRIVER_AFFILIATION_MISSING",
+          result: "observed",
+        },
+      },
+      {
+        label: "vehicle not_ready",
+        driverReadiness: {
+          subjectId: driverId,
+          state: "ready",
+          reasonCodes: [],
+        },
+        vehicleReadiness: {
+          subjectId: vehicleId,
+          state: "not_ready",
+          reasonCodes: ["VEHICLE_AFFILIATION_MISSING"],
+        },
+        expectedError: "r14-stage-a:vehicle-readiness-not-ready",
+        expectedEvent: {
+          stage: "r14-stage-a-vehicle-readiness",
+          vehicleId,
+          code: "not_ready:VEHICLE_AFFILIATION_MISSING",
+          result: "observed",
+        },
+      },
+      {
+        label: "driver subjectId mismatch",
+        driverReadiness: {
+          subjectId: "drv_foreign",
+          state: "ready",
+          reasonCodes: [],
+        },
+        vehicleReadiness: {
+          subjectId: vehicleId,
+          state: "ready",
+          reasonCodes: [],
+        },
+        expectedError: "r14-stage-a:driver-readiness-not-ready",
+        expectedEvent: {
+          stage: "r14-stage-a-driver-readiness",
+          driverId,
+          code: "ready:NONE",
+          result: "observed",
+        },
+      },
+      {
+        label: "vehicle subjectId mismatch",
+        driverReadiness: {
+          subjectId: driverId,
+          state: "ready",
+          reasonCodes: [],
+        },
+        vehicleReadiness: {
+          subjectId: "veh_foreign",
+          state: "ready",
+          reasonCodes: [],
+        },
+        expectedError: "r14-stage-a:vehicle-readiness-not-ready",
+        expectedEvent: {
+          stage: "r14-stage-a-vehicle-readiness",
+          vehicleId,
+          code: "ready:NONE",
+          result: "observed",
+        },
+      },
+    ] as const) {
+      const negativeEvidence = new Evidence();
+      const negativeBindings: Record<string, unknown> = {
+        ...stageABindings,
+        r14ExpectedContext: undefined,
+        r14Manifest: undefined,
+        r14StageADraft: null,
+        firstSupply: {},
+        evidence: negativeEvidence,
+        provisionSupply: async (
+          supply: Record<string, unknown>,
+          _nonce: string,
+          _contact: { email: string; mobile: string },
+          effectiveUntilDate: string,
+        ) => {
+          const target = makeStageATarget(effectiveUntilDate);
+          Object.assign(supply, {
+            driverId: target.driverId,
+            vehicleId: target.vehicleId,
+            plateNo: target.plateNo,
+            driverSubmissionId: target.driverSubmissionId,
+            vehicleSubmissionId: target.vehicleSubmissionId,
+            canonicalContractId: target.canonicalContractId,
+            canonicalPolicyId: target.canonicalPolicyId,
+            exclusivityEffectiveEnd: target.exclusivityEffectiveEnd,
+            documents: target.documents,
+            driverApproval: target.approvals.driver,
+            vehicleApproval: target.approvals.vehicle,
+          });
+        },
+        call: async (role: Role, path: string) => {
+          if (
+            role === "fleet" &&
+            path ===
+              `/control-plane-proxy/fleet-partner/readiness/drivers/${encodeURIComponent(driverId)}`
+          ) {
+            return negative.driverReadiness;
+          }
+          if (
+            role === "fleet" &&
+            path ===
+              `/control-plane-proxy/fleet-partner/readiness/vehicles/${encodeURIComponent(vehicleId)}`
+          ) {
+            return negative.vehicleReadiness;
+          }
+          throw new Error(`unexpected Stage A negative call: ${role} ${path}`);
+        },
+      };
+      await expect(
+        compileCaller(negativeBindings)("provision"),
+        negative.label,
+      ).rejects.toThrow(negative.expectedError);
+      expect(negativeBindings.r14StageADraft, negative.label).toBeNull();
+      expect(negativeEvidence.events, negative.label).toContainEqual(
+        negative.expectedEvent,
+      );
+      expect(
+        negativeEvidence.events.map((e) => e.stage),
+        negative.label,
+      ).not.toContain("r14-stage-a-today-expiry-supply-approved");
+    }
     stageABindings.driverId = driverId;
     stageABindings.vehicleId = vehicleId;
     stageABindings.deviceId = "stage-a-device";
@@ -2071,6 +2310,8 @@ describe("actual normal caller AST wiring (old RED -> new GREEN)", () => {
           stageBTrace.push("install-admin-route");
         },
         captureR14UiPost,
+        observeR14DocumentUpload,
+        R14StageBSteps,
         readFile: async () =>
           JSON.stringify({
             schema: R14_PRIOR_TARGET_MANIFEST_SCHEMA,
@@ -2112,6 +2353,9 @@ describe("actual normal caller AST wiring (old RED -> new GREEN)", () => {
           simulated.sendInitialDriverHeartbeat =
             ports.sendInitialDriverHeartbeat;
           simulated.readPostRenewalCandidates = ports.readPostRenewalCandidates;
+          if (ports.onReadinessObserved) {
+            simulated.onReadinessObserved = ports.onReadinessObserved;
+          }
           if (failure === "readiness") {
             const readReadiness = simulated.readVehicleReadiness;
             simulated.readVehicleReadiness = async (id) =>
@@ -2283,10 +2527,46 @@ describe("actual normal caller AST wiring (old RED -> new GREEN)", () => {
         ]);
         expect(stageBEvidence.events.map((e) => e.stage)).toEqual([
           "r14-stage-b-retained-target-available-setup",
+          "r14-stage-b-pre-renewal-driver-readiness",
+          "r14-stage-b-pre-renewal-vehicle-readiness",
+          "r14-stage-b-post-renewal-driver-readiness",
+          "r14-stage-b-post-renewal-vehicle-readiness",
           "r14-stage-b-expiry-denial-and-renewal-dispatch-restored",
         ]);
+        expect(stageBEvidence.events[1]).toEqual({
+          stage: "r14-stage-b-pre-renewal-driver-readiness",
+          driverId,
+          code: "not_ready:DRIVER_LICENSE_EXPIRED,DRIVER_REGISTRATION_EXPIRED",
+          result: "observed",
+        });
+        expect(stageBEvidence.events[2]).toEqual({
+          stage: "r14-stage-b-pre-renewal-vehicle-readiness",
+          vehicleId,
+          code: "not_ready:CONTRACT_INACTIVE,VEHICLE_DOCUMENT_MISSING,VEHICLE_AFFILIATION_MISSING,INSURANCE_EXPIRED",
+          result: "observed",
+        });
+        expect(stageBEvidence.events[3]).toEqual({
+          stage: "r14-stage-b-post-renewal-driver-readiness",
+          driverId,
+          code: "ready:NONE",
+          result: "observed",
+        });
+        expect(stageBEvidence.events[4]).toEqual({
+          stage: "r14-stage-b-post-renewal-vehicle-readiness",
+          vehicleId,
+          code: "ready:NONE",
+          result: "observed",
+        });
       } else {
         await expect(flow.dispatchAndAssign(), failure).rejects.toThrow();
+        if (failure === "readiness") {
+          expect(stageBEvidence.events).toContainEqual({
+            stage: "r14-stage-b-post-renewal-vehicle-readiness",
+            vehicleId,
+            code: "not_ready:INSURANCE_EXPIRED",
+            result: "observed",
+          });
+        }
         expect(stageBTrace).not.toContain("dispatch-assign");
         expect(stageBTrace).not.toContain("post-renewal-candidates");
         if (!["binding", "heartbeat"].includes(failure))
@@ -2302,6 +2582,2932 @@ describe("actual normal caller AST wiring (old RED -> new GREEN)", () => {
         ).toHaveLength(2);
       if (failure === "probe-revoke")
         expect(stageBBindings.invitation).toBe("synthetic-invitation");
+    }
+  });
+
+  it("verifies approval-provisioned unique active own-fleet driver affiliation without manual POST for both first and second supply so real readiness is ready on Stage A and strictly expired on Stage B", async ({
+    onTestFinished,
+  }) => {
+    const stageADateRun = "2026-12-24";
+    const stageBDateRun = "2026-12-25";
+    const stageAStart = "2026-12-23";
+    const stageAFuture = "2027-12-25";
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(`${stageADateRun}T13:57:00.000Z`));
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+
+    const source = ts.createSourceFile(
+      specPath,
+      currentSource,
+      ts.ScriptTarget.Latest,
+      true,
+    );
+    let provision: ts.Expression | undefined;
+    function visit(node: ts.Node) {
+      if (
+        ts.isVariableDeclaration(node) &&
+        node.name.getText(source) === "provisionSupply"
+      )
+        provision = node.initializer;
+      ts.forEachChild(node, visit);
+    }
+    visit(source);
+    expect(provision, "actual provisionSupply missing").toBeDefined();
+
+    const { outputText } = ts.transpileModule(
+      `const provisionSupply = ${provision!.getText(source)}; return provisionSupply;`,
+      { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
+    );
+    const runProvisionSupply = new Function(
+      "bindings",
+      `with (bindings) { ${outputText} }`,
+    ) as (
+      bindings: Record<string, unknown>,
+    ) => (
+      supply: Record<string, unknown>,
+      runNonce: string,
+      contact: { email: string; mobile: string },
+      effectiveUntilDate?: string,
+    ) => Promise<void>;
+
+    const fixture = createFleetFixture();
+    // Wire FleetPartnerService matching FleetPartnerModule DI (createFleetFixture
+    // constructs SupplyReviewService with only 2 args; keep shared fixture untouched).
+    const supplyReviewService = new SupplyReviewService(
+      fixture.regulatoryRegistryService,
+      fixture.supplySubmissionRepository,
+      undefined,
+      fixture.fleetPartnerService,
+    );
+    await fixture.supplySubmissionService.onModuleInit();
+    await supplyReviewService.onModuleInit();
+
+    const pdf = getOperationalDocumentFixture();
+    const adminCalls: Array<{ path: string; method: string; body: unknown }> =
+      [];
+    const actor = fleetRole.actorId;
+    const reviewer = adminRole.principalId;
+
+    const call = async (
+      role: Role,
+      path: string,
+      options: CallOptions = {},
+    ) => {
+      const method = options.method ?? "GET";
+      const body = (options.body ?? {}) as Record<string, unknown>;
+      if (
+        role === "fleet" &&
+        path ===
+          "/control-plane-proxy/fleet-partner/supply-submissions/drivers" &&
+        method === "POST"
+      ) {
+        return fixture.supplySubmissionService.createDriverDraft(
+          fleetPartnerId,
+          actor,
+          body as never,
+        );
+      }
+      if (
+        role === "fleet" &&
+        path ===
+          "/control-plane-proxy/fleet-partner/supply-submissions/vehicles" &&
+        method === "POST"
+      ) {
+        return fixture.supplySubmissionService.createVehicleDraft(
+          fleetPartnerId,
+          actor,
+          body as never,
+        );
+      }
+      const subDetailMatch =
+        role === "fleet" &&
+        method === "GET" &&
+        /^\/control-plane-proxy\/fleet-partner\/supply-submissions\/([^/]+)$/.exec(
+          path,
+        );
+      if (subDetailMatch) {
+        return fixture.supplySubmissionService.getSupplySubmissionDetail(
+          fleetPartnerId,
+          decodeURIComponent(subDetailMatch[1]!),
+        );
+      }
+      const subSubmitMatch =
+        role === "fleet" &&
+        method === "POST" &&
+        /^\/control-plane-proxy\/fleet-partner\/supply-submissions\/([^/]+)\/submit$/.exec(
+          path,
+        );
+      if (subSubmitMatch) {
+        return fixture.supplySubmissionService.submitSupplySubmission(
+          fleetPartnerId,
+          decodeURIComponent(subSubmitMatch[1]!),
+          actor,
+          body as never,
+        );
+      }
+      const reviewStartMatch =
+        role === "admin" &&
+        method === "POST" &&
+        /^\/control-plane-proxy\/admin\/supply-review\/submissions\/([^/]+)\/start$/.exec(
+          path,
+        );
+      if (reviewStartMatch) {
+        return supplyReviewService.startSubmissionReview(
+          decodeURIComponent(reviewStartMatch[1]!),
+          body as never,
+          reviewer,
+        );
+      }
+      const reviewApproveMatch =
+        role === "admin" &&
+        method === "POST" &&
+        /^\/control-plane-proxy\/admin\/supply-review\/submissions\/([^/]+)\/approve$/.exec(
+          path,
+        );
+      if (reviewApproveMatch) {
+        return supplyReviewService.approveSubmission(
+          decodeURIComponent(reviewApproveMatch[1]!),
+          body as never,
+          reviewer,
+        );
+      }
+      throw new Error(
+        `unexpected provisionSupply call: ${role} ${method} ${path}`,
+      );
+    };
+
+    const adminControl = async (path: string, options: CallOptions = {}) => {
+      const method = options.method ?? "GET";
+      const body = (options.body ?? {}) as Record<string, unknown>;
+      adminCalls.push({ path, method, body });
+      const listFleetDriversMatch =
+        method === "GET" &&
+        /^\/admin\/fleet-partners\/([^/]+)\/drivers$/.exec(path);
+      if (listFleetDriversMatch) {
+        return {
+          items: fixture.fleetPartnerService.listFleetPartnerDrivers(
+            decodeURIComponent(listFleetDriversMatch[1]!),
+          ),
+        };
+      }
+      const exclSubmitMatch =
+        method === "POST" &&
+        /^\/regulatory-registry\/exclusivities\/([^/]+)\/submit-review$/.exec(
+          path,
+        );
+      if (exclSubmitMatch) {
+        return fixture.regulatoryRegistryService.submitExclusivityReview(
+          decodeURIComponent(exclSubmitMatch[1]!),
+          body as never,
+        );
+      }
+      const exclApproveMatch =
+        method === "POST" &&
+        /^\/regulatory-registry\/exclusivities\/([^/]+)\/approve$/.exec(path);
+      if (exclApproveMatch) {
+        return fixture.regulatoryRegistryService.approveExclusivity(
+          decodeURIComponent(exclApproveMatch[1]!),
+          body as never,
+        );
+      }
+      const workStateMatch =
+        method === "POST" &&
+        /^\/regulatory-registry\/drivers\/([^/]+)\/work-state$/.exec(path);
+      if (workStateMatch) {
+        return fixture.regulatoryRegistryService.updateDriverWorkState(
+          decodeURIComponent(workStateMatch[1]!),
+          body as never,
+        );
+      }
+      throw new Error(`unexpected adminControl call: ${method} ${path}`);
+    };
+
+    const uploadOperationalDocument = async (
+      _req: unknown,
+      _origin: string,
+      uploadUrlPath: string,
+      intent: Record<string, unknown>,
+      _confirmUrlPath: string,
+      confirm: Record<string, unknown>,
+    ) => {
+      const match =
+        /^\/control-plane-proxy\/fleet-partner\/supply-submissions\/([^/]+)\/documents\/upload-url$/.exec(
+          uploadUrlPath,
+        );
+      if (!match) {
+        throw new Error(`unexpected uploadUrlPath: ${uploadUrlPath}`);
+      }
+      const subId = decodeURIComponent(match[1]!);
+      const originalFileName =
+        (intent.originalFileName as string | undefined) ?? pdf.originalFileName;
+      const { objectKey } = await fixture.supplyDocumentService.createUploadUrl(
+        fleetPartnerId,
+        subId,
+        actor,
+        {
+          expectedRevisionNo: intent.expectedRevisionNo as number,
+          documentType: intent.documentType as never,
+          originalFileName,
+          contentType: pdf.contentType,
+        },
+      );
+      await fixture.supplyDocumentService.uploadContent(
+        fleetPartnerId,
+        subId,
+        objectKey,
+        byteStream(pdf.bytes),
+        "application/octet-stream",
+      );
+      const confirmed = await fixture.supplyDocumentService.confirmUpload(
+        fleetPartnerId,
+        subId,
+        actor,
+        {
+          expectedRevisionNo: confirm.expectedRevisionNo as number,
+          documentType: confirm.documentType as never,
+          originalFileName,
+          contentType: pdf.contentType,
+          objectKey,
+          fileSize: pdf.fileSize,
+          checksumSha256: pdf.sha256,
+          effectiveFrom: confirm.effectiveFrom as string,
+          effectiveUntil: confirm.effectiveUntil as string,
+        },
+      );
+      return {
+        documentId: confirmed.documentId,
+        objectKey,
+        sha256: pdf.sha256,
+        readbackSha256: pdf.sha256,
+        putScanState: "clean",
+        fileSize: pdf.fileSize,
+      };
+    };
+
+    const firstSupply: Record<string, unknown> = {};
+    const provisionFn = runProvisionSupply({
+      firstSupply,
+      FLEET: fleetPartnerId,
+      origins: { fleet: "https://fleet.example" },
+      request: {},
+      start: () => stageAStart,
+      future: () => stageAFuture,
+      now: () => new Date().toISOString(),
+      randomUUID,
+      object,
+      text,
+      integer: (value: unknown) => {
+        if (typeof value !== "number" || !Number.isInteger(value)) {
+          throw new Error("integer expected");
+        }
+        return value;
+      },
+      requireFact,
+      assertR14DriverFleetAffiliationUniqueActive,
+      assertSafeOperationalDriverContactFixture,
+      uploadOperationalDocument,
+      operationalRequestHeaders: () => ({}),
+      evidence: new Evidence(),
+      call,
+      adminControl,
+      stepUp: async () => "step-up-ref",
+      bindDriverDeviceSession: async () => {},
+    });
+    await provisionFn(
+      firstSupply,
+      nonce,
+      { email: "owned-first@reserved.invalid", mobile: "0900000091" },
+      stageADateRun,
+    );
+
+    // Second supply shares the exact same provisionSupply function and must also
+    // verify the unique approval-provisioned affiliation without any manual POST.
+    const secondSupply: Record<string, unknown> = {};
+    await provisionFn(
+      secondSupply,
+      `${nonce}-second`,
+      { email: "owned-second@reserved.invalid", mobile: "0900000092" },
+      stageAFuture,
+    );
+
+    const provisionedDriverId = text(firstSupply.driverId);
+    const provisionedVehicleId = text(firstSupply.vehicleId);
+    const provisionedPlateNo = text(firstSupply.plateNo);
+    const provisionedDriverSubId = text(firstSupply.driverSubmissionId);
+    const provisionedVehicleSubId = text(firstSupply.vehicleSubmissionId);
+    const provisionedContractId = text(firstSupply.canonicalContractId);
+    const provisionedPolicyId = text(firstSupply.canonicalPolicyId);
+    const secondDriverId = text(secondSupply.driverId);
+    const secondVehicleId = text(secondSupply.vehicleId);
+
+    // Zero manual fleet-affiliations POSTs; readback GET issued for both supplies.
+    expect(
+      adminCalls.filter(
+        (c) => c.method === "POST" && c.path.includes("/fleet-affiliations"),
+      ),
+    ).toEqual([]);
+    expect(
+      adminCalls.filter(
+        (c) =>
+          c.method === "GET" &&
+          c.path === `/admin/fleet-partners/${fleetPartnerId}/drivers`,
+      ),
+    ).toHaveLength(2);
+
+    // Both drivers each have exactly one affiliation row in fleet-demo-001.
+    const allFleetAffiliations =
+      fixture.fleetPartnerService.listFleetPartnerDrivers(fleetPartnerId);
+    expect(
+      allFleetAffiliations.filter((a) => a.driverId === provisionedDriverId),
+    ).toHaveLength(1);
+    expect(
+      allFleetAffiliations.filter((a) => a.driverId === secondDriverId),
+    ).toHaveLength(1);
+
+    // Stage A day: both first and second supply readiness must be ready with zero reasons.
+    vi.setSystemTime(new Date(`${stageADateRun}T13:58:00.000Z`));
+    const driverReadinessStageA =
+      await fixture.supplyReadinessService.getDriverReadiness(
+        fleetPartnerId,
+        provisionedDriverId,
+      );
+    const vehicleReadinessStageA =
+      await fixture.supplyReadinessService.getVehicleReadiness(
+        fleetPartnerId,
+        provisionedVehicleId,
+      );
+    const secondDriverReadinessStageA =
+      await fixture.supplyReadinessService.getDriverReadiness(
+        fleetPartnerId,
+        secondDriverId,
+      );
+    const secondVehicleReadinessStageA =
+      await fixture.supplyReadinessService.getVehicleReadiness(
+        fleetPartnerId,
+        secondVehicleId,
+      );
+    expect(driverReadinessStageA).toMatchObject({
+      subjectId: provisionedDriverId,
+      state: "ready",
+      reasonCodes: [],
+    });
+    expect(vehicleReadinessStageA).toMatchObject({
+      subjectId: provisionedVehicleId,
+      state: "ready",
+      reasonCodes: [],
+    });
+    expect(secondDriverReadinessStageA).toMatchObject({
+      subjectId: secondDriverId,
+      state: "ready",
+      reasonCodes: [],
+    });
+    expect(secondVehicleReadinessStageA).toMatchObject({
+      subjectId: secondVehicleId,
+      state: "ready",
+      reasonCodes: [],
+    });
+    assertR14StageAReadinessReady(
+      driverReadinessStageA as unknown as Record<string, unknown>,
+      vehicleReadinessStageA as unknown as Record<string, unknown>,
+      { driverId: provisionedDriverId, vehicleId: provisionedVehicleId },
+    );
+
+    // Advance to next real UTC day (Stage B).
+    vi.setSystemTime(new Date(`${stageBDateRun}T00:15:00.000Z`));
+    const driverReadinessStageB =
+      await fixture.supplyReadinessService.getDriverReadiness(
+        fleetPartnerId,
+        provisionedDriverId,
+      );
+    const vehicleReadinessStageB =
+      await fixture.supplyReadinessService.getVehicleReadiness(
+        fleetPartnerId,
+        provisionedVehicleId,
+      );
+    expect(driverReadinessStageB).toMatchObject({
+      subjectId: provisionedDriverId,
+      state: "not_ready",
+      reasonCodes: ["DRIVER_LICENSE_EXPIRED", "DRIVER_REGISTRATION_EXPIRED"],
+    });
+
+    const stageATarget = buildR14StageAProjection(
+      {
+        definitionSha,
+        runtimeSha,
+        entrySlug,
+        subject,
+        fleetPartnerId,
+        tenantId,
+        nonce,
+        approvedUtcDate: stageADateRun,
+        driverId: provisionedDriverId,
+        vehicleId: provisionedVehicleId,
+        plateNo: provisionedPlateNo,
+        driverSubmissionId: provisionedDriverSubId,
+        vehicleSubmissionId: provisionedVehicleSubId,
+        canonicalContractId: provisionedContractId,
+        canonicalPolicyId: provisionedPolicyId,
+        contractEndAt: `${stageADateRun}T23:59:59.000Z`,
+        policyEndAt: `${stageADateRun}T23:59:59.000Z`,
+        professionalDriverLicenseExpiry: stageADateRun,
+        taxiDriverRegistrationExpiry: stageADateRun,
+        exclusivityEffectiveEnd: text(firstSupply.exclusivityEffectiveEnd),
+        documents: firstSupply.documents as R14StageADocumentFact[],
+        approvals: {
+          driver:
+            firstSupply.driverApproval as R14StageAProjection["approvals"]["driver"],
+          vehicle:
+            firstSupply.vehicleApproval as R14StageAProjection["approvals"]["vehicle"],
+        },
+        cleanup: {
+          driverWorkStateOffline: true,
+          driverBindingRevoked: true,
+          fleetSessionCleaned: true,
+          mainOrderCompleted: true,
+          secondSupplyProvisioned: true,
+          cleanupErrors: [],
+        },
+      },
+      {
+        definitionSha,
+        runtimeSha,
+        currentUtcDate: stageADateRun,
+        entrySlug,
+        subject,
+        fleetPartnerId,
+        tenantId,
+      },
+    );
+
+    const passedPreRenewal = new Error("stage-b-pre-renewal-guards-passed");
+    const renewalTargets = await fixture.controller.listSupplyRenewalTargets(
+      fleetPartnerId,
+      "req-stage-b-targets",
+    );
+    const realPorts: R14StageBPorts = {
+      expected: {
+        definitionSha,
+        runtimeSha,
+        currentUtcDate: stageBDateRun,
+        entrySlug,
+        subject,
+        fleetPartnerId,
+        tenantId,
+      },
+      officialArtifact: {
+        ...officialArtifact,
+        runId: 51599072036,
+        artifactId: 17774752181,
+      },
+      target: stageATarget,
+      fleetRole,
+      adminRole,
+      renewedEffectiveFrom: stageBDateRun,
+      renewedEffectiveUntil: stageAFuture,
+      orderId: "order_stage_b_repro",
+      dispatchJobId: "job_stage_b_repro",
+      readFleetSession: async () => ({
+        active: true,
+        identity: {
+          realm: "partner",
+          authMode: "jwt_bearer",
+          actorType: "partner_api_key",
+          partnerId: fleetPartnerId,
+          tenantId,
+          actorId: fleetRole.actorId,
+          scopes: ["partner:read", "partner:write"],
+        },
+      }),
+      readAdminBrowserSession: async () => ({
+        active: true,
+        identity: {
+          realm: "platform",
+          authMode: "jwt_bearer",
+          actorType: "platform_admin",
+          principalId: adminRole.principalId,
+          membershipId: adminRole.membershipId,
+          sessionId: adminRole.sessionId,
+        },
+      }),
+      restoreDriverAvailable: async () => {
+        fixture.regulatoryRegistryService.updateDriverWorkState(
+          provisionedDriverId,
+          { workState: "available" },
+        );
+      },
+      probeExpiredDriverAuth: async () => ({
+        status: 403,
+        headers: new Headers({ "x-drts-candidate-sha": runtimeSha }),
+        data: {
+          error: {
+            code: "DRIVER_CERT_INVALID",
+            details: {
+              driverId: provisionedDriverId,
+              lifecycleStatus: "active",
+              eligibilityBlockedReasons: ["licenses_invalid"],
+            },
+          },
+        },
+      }),
+      rebindDriverSession: async () => {},
+      sendInitialDriverHeartbeat: async () => {},
+      readRegistryDriver: async (id) => ({
+        ...fixture.regulatoryRegistryService
+          .listDrivers()
+          .find((d) => d.driverId === id)!,
+      }),
+      readRegistryVehicle: async (id) => ({
+        ...fixture.regulatoryRegistryService
+          .listVehicles()
+          .find((v) => v.vehicleId === id)!,
+      }),
+      readRegistryContracts: async (id) =>
+        fixture.regulatoryRegistryService
+          .listContracts()
+          .filter((c) => c.vehicleId === id)
+          .map((c) => ({ ...c })),
+      readRegistryPolicies: async (id) =>
+        fixture.regulatoryRegistryService
+          .listPolicies()
+          .filter((p) => p.vehicleId === id)
+          .map((p) => ({ ...p })),
+      readRenewalTargets: async () =>
+        renewalTargets.data as unknown as Record<string, unknown>,
+      readDriverReadiness: async () =>
+        driverReadinessStageB as unknown as Record<string, unknown>,
+      readVehicleReadiness: async () =>
+        vehicleReadinessStageB as unknown as Record<string, unknown>,
+      readFleetSubmission: async (id) =>
+        (await fixture.supplySubmissionService.getSupplySubmissionDetail(
+          fleetPartnerId,
+          id,
+        )) as unknown as Record<string, unknown>,
+      readPreRenewalCandidates: async () => [],
+      openFleetRenewalNew: async () => {
+        throw passedPreRenewal;
+      },
+      createFleetRenewalDraft: vi.fn(),
+      uploadFleetRenewalDocument: vi.fn(),
+      readbackFleetDocument: vi.fn(),
+      submitFleetRenewal: vi.fn(),
+      openAdminSupplyReview: vi.fn(),
+      startAdminSupplyReview: vi.fn(),
+      approveAdminSupplyReview: vi.fn(),
+      readAudit: vi.fn(),
+      readDispatchJobState: vi.fn(),
+      readPostRenewalCandidates: vi.fn(),
+    };
+    await expect(runR14StageBRenewalLifecycle(realPorts)).rejects.toBe(
+      passedPreRenewal,
+    );
+
+    // Same guards on the real submission API: the create commits, its answer is
+    // lost, and only the real list and creation audit are left to go by.
+    const stopped = async (ports: Partial<R14StageBPorts>) => {
+      const events: Array<Record<string, unknown>> = [];
+      const error: unknown = await runR14StageBRenewalLifecycle({
+        ...realPorts,
+        openFleetRenewalNew: async () => undefined,
+        readFleetRenewalSubmissions: async (submissionType, subjectId) =>
+          (
+            await fixture.controller.listSupplySubmissions(fleetPartnerId, {
+              submissionType,
+              subjectDriverId: subjectId,
+            })
+          ).data.items,
+        readAudit: async () =>
+          fixture.auditNotificationService
+            .getAuditLogsSnapshot()
+            .map((audit) => ({ ...audit })),
+        ...ports,
+        steps: new R14StageBSteps((event) => events.push({ ...event })),
+      }).then(
+        () => undefined,
+        (caught: unknown) => caught,
+      );
+      return { error, events };
+    };
+    const createDraft = (actorId: string) =>
+      fixture.supplySubmissionService.createRenewalDraft(
+        fleetPartnerId,
+        actorId,
+        {
+          submissionType: "profile_correction",
+          subjectDriverId: provisionedDriverId,
+        },
+      );
+    const answerLost = Object.assign(new Error("lost"), {
+      name: "TimeoutError",
+    });
+    let createdId = "";
+    const lostCreate = vi.fn(async () => {
+      const created = await createDraft(fleetRole.actorId);
+      createdId = created.submission.submissionId;
+      // The row itself names no creator or run, so it cannot prove ownership.
+      expect(JSON.stringify(created)).not.toContain(fleetRole.actorId);
+      throw answerLost;
+    });
+    const firstRun = await stopped({ createFleetRenewalDraft: lostCreate });
+    expect(firstRun.error).toBe(answerLost);
+    expect(lostCreate).toHaveBeenCalledOnce();
+    expect(custodyEvents(firstRun.events)).toEqual([
+      {
+        stage: "r14-stage-b-renewal-custody:profile_correction",
+        code: "WRITE_UNKNOWN_DRAFT_UNATTRIBUTED",
+        submissionId: createdId,
+        result: "retained",
+      },
+    ]);
+
+    // The next run finds that draft before it writes; the API would refuse too.
+    const secondCreate = vi.fn();
+    const nextRun = await stopped({ createFleetRenewalDraft: secondCreate });
+    expect(secondCreate).not.toHaveBeenCalled();
+    expect(custodyEvents(nextRun.events)).toEqual([
+      {
+        stage: "r14-stage-b-renewal-custody:profile_correction",
+        code: "EXISTING_ACTIVE_RENEWAL",
+        submissionId: createdId,
+        result: "retained",
+      },
+    ]);
+    await expect(createDraft("key_next_run")).rejects.toMatchObject({
+      code: "ACTIVE_RENEWAL_SUBMISSION_EXISTS",
+    });
+  });
+
+  it("validates unique active driver fleet affiliation readback and fails closed on zero, duplicate, or invalid lists", () => {
+    const asOf = "2026-12-24T14:00:00.000Z";
+    const expected = { driverId, fleetPartnerId, asOf };
+    const activeRow = {
+      affiliationId: "fleet-aff-001",
+      driverId,
+      fleetPartnerId,
+      affiliationType: "contracted_under",
+      effectiveFrom: "2026-12-24T10:00:00.000Z",
+      effectiveUntil: null,
+      driverGroupId: null,
+    };
+
+    expect(
+      assertR14DriverFleetAffiliationUniqueActive(
+        { items: [activeRow] },
+        expected,
+      ),
+    ).toEqual(activeRow);
+
+    const futureEndRow = {
+      ...activeRow,
+      affiliationId: "fleet-aff-002",
+      effectiveUntil: "2027-12-24T23:59:59.000Z",
+    };
+    expect(
+      assertR14DriverFleetAffiliationUniqueActive(
+        { items: [futureEndRow] },
+        expected,
+      ),
+    ).toEqual(futureEndRow);
+
+    for (const emptyCase of [
+      [],
+      [{ ...activeRow, driverId: "drv_other" }],
+      [{ ...activeRow, fleetPartnerId: "fleet-other" }],
+      [{ ...activeRow, effectiveUntil: "2026-12-24T13:59:59.000Z" }],
+      [{ ...activeRow, effectiveFrom: "2026-12-24T14:00:01.000Z" }],
+    ]) {
+      expect(() =>
+        assertR14DriverFleetAffiliationUniqueActive(
+          { items: emptyCase },
+          expected,
+        ),
+      ).toThrow("r14-stage-a:driver-affiliation-missing");
+    }
+
+    expect(() =>
+      assertR14DriverFleetAffiliationUniqueActive(
+        { items: [activeRow, futureEndRow] },
+        expected,
+      ),
+    ).toThrow("r14-stage-a:driver-affiliation-duplicate");
+
+    expect(() =>
+      assertR14DriverFleetAffiliationUniqueActive({ items: "bad" }, expected),
+    ).toThrow("r14-stage-a:driver-affiliation-list-invalid");
+
+    expect(() =>
+      assertR14DriverFleetAffiliationUniqueActive(
+        { items: [{ ...activeRow, affiliationType: "unknown_type" }] },
+        expected,
+      ),
+    ).toThrow("r14-stage-a:driver-affiliation-shape-invalid");
+  });
+
+  it("keeps Stage A and Stage B readiness rejection guards strict and records only allowlisted reasonCodes beforehand", async () => {
+    expect(R14_ALLOWLISTED_READINESS_REASON_CODES.size).toBe(17);
+    expect(
+      formatR14AllowlistedReadinessCode({
+        state: "not_ready",
+        reasonCodes: [
+          "DRIVER_AFFILIATION_MISSING",
+          "DRIVER_AFFILIATION_MISSING",
+          "Bearer secret.jwt.token",
+          123,
+        ],
+      }),
+    ).toBe("not_ready:DRIVER_AFFILIATION_MISSING,UNALLOWLISTED");
+    expect(
+      formatR14AllowlistedReadinessCode({
+        state: "ready",
+        reasonCodes: [],
+      }),
+    ).toBe("ready:NONE");
+    expect(
+      formatR14AllowlistedReadinessCode({
+        state: "not_ready",
+        reasonCodes: "invalid",
+      }),
+    ).toBe("not_ready:INVALID");
+
+    const stageAObs: Array<Record<string, unknown>> = [];
+    expect(() =>
+      assertR14StageAReadinessReady(
+        {
+          subjectId: driverId,
+          state: "not_ready",
+          reasonCodes: ["DRIVER_AFFILIATION_MISSING"],
+        },
+        { subjectId: vehicleId, state: "ready", reasonCodes: [] },
+        { driverId, vehicleId },
+        { onReadinessObserved: (obs) => stageAObs.push({ ...obs }) },
+      ),
+    ).toThrow("r14-stage-a:driver-readiness-not-ready");
+    expect(stageAObs).toEqual([
+      {
+        phase: "stage-a",
+        subjectType: "driver",
+        subjectId: driverId,
+        code: "not_ready:DRIVER_AFFILIATION_MISSING",
+      },
+      {
+        phase: "stage-a",
+        subjectType: "vehicle",
+        subjectId: vehicleId,
+        code: "ready:NONE",
+      },
+    ]);
+
+    expect(() =>
+      assertR14StageAReadinessReady(
+        { subjectId: driverId, state: "ready", reasonCodes: [] },
+        {
+          subjectId: vehicleId,
+          state: "not_ready",
+          reasonCodes: ["VEHICLE_AFFILIATION_MISSING"],
+        },
+        { driverId, vehicleId },
+      ),
+    ).toThrow("r14-stage-a:vehicle-readiness-not-ready");
+
+    const stageBObs: Array<Record<string, unknown>> = [];
+    const ports = createStageBPorts();
+    ports.onReadinessObserved = (obs) => stageBObs.push({ ...obs });
+    ports.readDriverReadiness = async () => ({
+      subjectType: "driver",
+      subjectId: driverId,
+      state: "not_ready",
+      reasonCodes: [
+        "DRIVER_LICENSE_EXPIRED",
+        "DRIVER_REGISTRATION_EXPIRED",
+        "DRIVER_AFFILIATION_MISSING",
+      ],
+    });
+    await expect(runR14StageBRenewalLifecycle(ports)).rejects.toThrow(
+      "r14-stage-b:driver-pre-renewal-readiness-reasons-invalid",
+    );
+    expect(stageBObs).toContainEqual({
+      phase: "stage-b-pre-renewal",
+      subjectType: "driver",
+      subjectId: driverId,
+      code: "not_ready:DRIVER_LICENSE_EXPIRED,DRIVER_REGISTRATION_EXPIRED,DRIVER_AFFILIATION_MISSING",
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Stage B step receipts. The shipped caller closure, failure handler, evidence
+// builder and supply/session cleanup run unchanged against the real lifecycle,
+// UI POST capture and finalizer. Only the browser and the server are simulated.
+// ---------------------------------------------------------------------------
+
+type StageBFault =
+  | "none"
+  | "draft-click-timeout"
+  | "draft-answer-lost"
+  | "draft-answer-lost-before-write"
+  | "detail-navigation-race"
+  | "detail-form-not-ready"
+  | "file-input-timeout"
+  | "upload-never-started"
+  | "upload-intent-answer-lost"
+  | "upload-content-rejected"
+  | "confirm-answer-lost"
+  | "submit-answer-lost"
+  | "review-page-timeout"
+  | "review-start-answer-lost"
+  | "review-approve-answer-lost";
+
+const FLEET_ORIGIN = "https://fleet.example";
+const ADMIN_ORIGIN = "https://admin.example";
+const RENEWALS_PATH =
+  "/control-plane-proxy/fleet-partner/supply-submissions/renewals";
+// Everything a Playwright timeout message could carry into a receipt.
+const PRIVATE_TIMEOUT_TEXT =
+  "Timeout 15000ms exceeded at https://fleet.example/supply?token=private-token for 王小明 +886900000091";
+const timeoutError = () =>
+  Object.assign(new Error(PRIVATE_TIMEOUT_TEXT), { name: "TimeoutError" });
+
+/** Extracts the journey's own failure handler, evidence builder and cleanup. */
+function extractActualReceiptFlow(sourceText: string) {
+  const source = ts.createSourceFile(
+    "owned-business.spec.ts",
+    sourceText,
+    ts.ScriptTarget.Latest,
+    true,
+  );
+  let failureFacts = "";
+  let journeyEvidence = "";
+  let failureHandler = "";
+  let ownCleanup = "";
+  const visit = (node: ts.Node) => {
+    if (ts.isFunctionDeclaration(node)) {
+      const name = node.name?.getText(source);
+      if (name === "closedPdfFailureFacts") failureFacts = node.getText(source);
+      if (name === "journeyEvidence") journeyEvidence = node.getText(source);
+      if (name === "finalizationPlan") {
+        const statements = [...node.body!.statements];
+        const from = statements.findIndex((statement) =>
+          statement.getText(source).startsWith("const ownDriverForCleanup"),
+        );
+        expect(from).toBeGreaterThan(0);
+        ownCleanup = statements
+          .slice(from)
+          .map((statement) => statement.getText(source))
+          .join("\n");
+      }
+    }
+    if (
+      ts.isCatchClause(node) &&
+      node.block.getText(source).includes('"unexpected-consumer-failure-class"')
+    )
+      failureHandler = node.block.getText(source);
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  for (const part of [
+    failureFacts,
+    journeyEvidence,
+    failureHandler,
+    ownCleanup,
+  ])
+    expect(part).not.toBe("");
+  const { outputText } = ts.transpileModule(
+    `${failureFacts}
+     ${journeyEvidence}
+     return {
+       fail: (error) => ${failureHandler},
+       journeyEvidence,
+       ownCleanup: async (cleanup) => { ${ownCleanup} },
+     };`,
+    { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
+  );
+  return new Function("bindings", `with (bindings) { ${outputText} }`) as (
+    bindings: Record<string, unknown>,
+  ) => {
+    fail: (error: unknown) => void;
+    journeyEvidence: (summary: unknown) => Record<string, unknown>;
+    ownCleanup: (
+      cleanup: (stage: string, work: () => Promise<unknown>) => Promise<void>,
+    ) => Promise<void>;
+  };
+}
+
+/** One browser page: Playwright events, routes and waiters over a fake server. */
+type SimulatedServerAnswer = {
+  status: number;
+  data?: unknown;
+  error?: unknown;
+  headers?: Record<string, string>;
+  rawBody?: string;
+};
+
+function createSimulatedPage(
+  serve: (
+    method: string,
+    path: string,
+    body: Record<string, unknown>,
+  ) => Promise<SimulatedServerAnswer | "lost">,
+  sent: string[],
+  options: {
+    onWait?: (ms: number) => void;
+    onWaitForResponse?: (timeoutMs?: number) => void;
+  } = {},
+) {
+  type Listener = (value: unknown) => void;
+  const listeners = new Map<string, Set<Listener>>();
+  const routes: Array<{
+    matches: (url: URL) => boolean;
+    handler: (route: unknown) => Promise<void>;
+  }> = [];
+  const waiters = new Set<{
+    matches: (response: unknown) => boolean;
+    resolve: (response: unknown) => void;
+    reject: (error: unknown) => void;
+  }>();
+  const emit = (event: string, value: unknown) =>
+    [...(listeners.get(event) ?? [])].forEach((listener) => listener(value));
+
+  const send = async (
+    method: string,
+    url: string,
+    body: Record<string, unknown>,
+    headers: Record<string, string> = {},
+  ): Promise<{ ok: boolean; status: number; data: unknown } | null> => {
+    const raw = JSON.stringify(body);
+    const request = {
+      url: () => url,
+      method: () => method,
+      headers: () => headers,
+      postData: () => raw,
+      postDataJSON: () => JSON.parse(raw) as unknown,
+    };
+    emit("request", request);
+    let outcome: "forwarded" | "aborted" = "forwarded";
+    const route = routes.find((item) => item.matches(new URL(url)));
+    if (route) {
+      outcome = "aborted";
+      await route.handler({
+        request: () => request,
+        fallback: async () => {
+          outcome = "forwarded";
+        },
+        abort: async () => {
+          outcome = "aborted";
+        },
+      });
+    }
+    if (outcome === "aborted") {
+      emit("requestfailed", request);
+      return null;
+    }
+    const path = new URL(url).pathname;
+    sent.push(`${method} ${path}`);
+    const answer = await serve(method, path, body);
+    if (answer === "lost") return null;
+    const responseHeaders = {
+      "x-drts-candidate-sha": runtimeSha,
+      ...(answer.headers ?? {}),
+    };
+    const response = {
+      url: () => url,
+      request: () => request,
+      status: () => answer.status,
+      headers: () => responseHeaders,
+      json: async () =>
+        answer.rawBody !== undefined
+          ? (JSON.parse(answer.rawBody) as unknown)
+          : answer.error !== undefined
+            ? { error: answer.error, meta: {} }
+            : { data: answer.data, meta: {} },
+    };
+    emit("response", response);
+    for (const waiter of [...waiters])
+      if (waiter.matches(response)) {
+        waiters.delete(waiter);
+        waiter.resolve(response);
+      }
+    return {
+      ok: answer.status < 300,
+      status: answer.status,
+      data: answer.data,
+    };
+  };
+
+  return {
+    state: { url: "about:blank", closed: false },
+    listeners,
+    routes,
+    send,
+    /** Stands in for the 15 s bound once the page has nothing left to do. */
+    expireWaiters() {
+      for (const waiter of [...waiters]) {
+        waiters.delete(waiter);
+        waiter.reject(timeoutError());
+      }
+    },
+    async waitForTimeout(ms: number) {
+      options.onWait?.(ms);
+    },
+    on(event: string, listener: Listener) {
+      if (!listeners.has(event)) listeners.set(event, new Set());
+      listeners.get(event)!.add(listener);
+    },
+    off(event: string, listener: Listener) {
+      listeners.get(event)?.delete(listener);
+    },
+    async route(
+      matches: (url: URL) => boolean,
+      handler: (route: unknown) => Promise<void>,
+    ) {
+      routes.push({ matches, handler });
+    },
+    async unroute(_matches: unknown, handler: unknown) {
+      const index = routes.findIndex((item) => item.handler === handler);
+      if (index >= 0) routes.splice(index, 1);
+    },
+    waitForResponse(
+      matches: (response: unknown) => boolean,
+      waitOptions?: { timeout?: number },
+    ) {
+      options.onWaitForResponse?.(waitOptions?.timeout);
+      return new Promise((resolve, reject) => {
+        waiters.add({ matches, resolve, reject });
+      });
+    },
+  };
+}
+
+type SimulatedStageB = ReturnType<typeof createStageBPorts>;
+
+/** Parses the journey source once; every run then gets its own bindings. */
+const compileActualStageB = (sourceText: string) => ({
+  caller: extractActualR14Caller(sourceText),
+  receipt: extractActualReceiptFlow(sourceText),
+});
+
+async function runActualStageBCaller(
+  compiled: ReturnType<typeof compileActualStageB>,
+  options: {
+    fault?: StageBFault;
+    /** Type whose steps the fault hits; the others run normally. */
+    faultType?: string;
+    /** Drops the step records, as the caller before this change did. */
+    withoutSteps?: boolean;
+    prepare?: (simulated: SimulatedStageB) => void;
+    serveOverride?: (context: {
+      method: string;
+      path: string;
+      body: Record<string, unknown>;
+      submissionType: string;
+      submissionId: string;
+      simulated: SimulatedStageB;
+      origCreateDraft: SimulatedStageB["createFleetRenewalDraft"];
+      defaultServe: () => Promise<SimulatedServerAnswer | "lost">;
+    }) => Promise<SimulatedServerAnswer | "lost" | undefined>;
+    onWait?: (ms: number) => void;
+    onWaitForResponse?: (timeoutMs?: number) => void;
+    /** Extra confirm POST injected after PUT succeeds to test duplicate-confirm guard. */
+    doubleConfirmOnFirstUpload?: boolean;
+  } = {},
+) {
+  const fault = options.fault ?? "none";
+  const faultType = options.faultType ?? "profile_correction";
+  const simulated = createStageBPorts();
+  const origCreateDraft = simulated.createFleetRenewalDraft;
+  options.prepare?.(simulated);
+  const evidence = new Evidence();
+  const persisted = new Map<string, Record<string, unknown>>();
+  const sent: string[] = [];
+  const inputs = new Map<string, string>();
+  let closedPages = 0;
+  let submissionId = "";
+  let submissionType = "";
+  let doubleConfirmInjected = false;
+  const hit = (candidate: StageBFault) =>
+    fault === candidate && submissionType === faultType;
+  const revision = () =>
+    Number(
+      simulated.state.submissions.get(submissionId)!.submission.revisionNo,
+    );
+
+  // The simulated API writes through the same ports the lifecycle reads back.
+  const serve = async (
+    method: string,
+    path: string,
+    body: Record<string, unknown>,
+  ): Promise<SimulatedServerAnswer | "lost"> => {
+    const defaultServe = async (): Promise<SimulatedServerAnswer | "lost"> => {
+      if (method === "POST" && path === RENEWALS_PATH) {
+        if (hit("draft-answer-lost-before-write")) return "lost";
+        const receipt = await origCreateDraft(
+          body.submissionType as "profile_correction",
+          String(body.subjectDriverId ?? body.subjectVehicleId),
+        );
+        if (hit("draft-answer-lost")) return "lost";
+        submissionId = String(object(receipt.data.submission).submissionId);
+        return { status: 201, data: receipt.data };
+      }
+      if (path.endsWith("/documents/upload-url"))
+        return hit("upload-intent-answer-lost")
+          ? "lost"
+          : { status: 201, data: { objectKey: "private-object-key" } };
+      if (path.endsWith("/documents/content"))
+        return hit("upload-content-rejected")
+          ? { status: 503, error: { code: "SCANNER_NOT_READY" } }
+          : { status: 200, data: {} };
+      if (path.endsWith("/documents/confirm")) {
+        const receipt = await simulated.uploadFleetRenewalDocument({
+          ...(body as unknown as R14DocumentUploadSpec),
+          submissionId,
+          submissionType: submissionType as "profile_correction",
+        });
+        return hit("confirm-answer-lost")
+          ? "lost"
+          : { status: 200, data: receipt.data };
+      }
+      const action = path.split("/").at(-1);
+      const receipt = await (action === "submit"
+        ? simulated.submitFleetRenewal(submissionId, revision())
+        : action === "start"
+          ? simulated.startAdminSupplyReview(submissionId, revision())
+          : simulated.approveAdminSupplyReview(submissionId, revision()));
+      const lost =
+        action === "submit"
+          ? hit("submit-answer-lost")
+          : action === "start"
+            ? hit("review-start-answer-lost")
+            : hit("review-approve-answer-lost");
+      return lost ? "lost" : { status: 200, data: receipt.data };
+    };
+    if (options.serveOverride) {
+      const overridden = await options.serveOverride({
+        method,
+        path,
+        body,
+        submissionType,
+        submissionId,
+        simulated,
+        origCreateDraft,
+        defaultServe,
+      });
+      if (overridden !== undefined) return overridden;
+    }
+    return defaultServe();
+  };
+
+  const createPage = () => {
+    const page = createSimulatedPage(serve, sent, {
+      ...(options.onWait ? { onWait: options.onWait } : {}),
+      ...(options.onWaitForResponse
+        ? { onWaitForResponse: options.onWaitForResponse }
+        : {}),
+    });
+    const api = (path: string) => `${FLEET_ORIGIN}/control-plane-proxy${path}`;
+    const documents = () =>
+      `/fleet-partner/supply-submissions/${submissionId}/documents`;
+    const activeUploadIntents = new Set<string>();
+
+    const createDraft = async () => {
+      if (hit("draft-click-timeout")) throw timeoutError();
+      const driver = submissionType === "profile_correction";
+      const created = await page.send(
+        "POST",
+        `${FLEET_ORIGIN}${RENEWALS_PATH}`,
+        {
+          submissionType,
+          ...(driver
+            ? {
+                subjectDriverId: driverId,
+                driverDraft: { name: "王小明", mobile: "+886900000091" },
+              }
+            : { subjectVehicleId: vehicleId }),
+        },
+        { "idempotency-key": `supply-renewal-fixture-${submissionType}` },
+      );
+      // The page's own client-side route to the new draft.
+      if (created?.ok && !hit("detail-navigation-race") && submissionId)
+        page.state.url = `${FLEET_ORIGIN}/supply/submissions/${submissionId}`;
+    };
+    const uploadDocument = async () => {
+      if (hit("upload-never-started")) {
+        page.expireWaiters();
+        return;
+      }
+      const docKey = `${submissionId}:${inputs.get("#upload-doc-type") ?? ""}`;
+      if (!activeUploadIntents.has(docKey)) {
+        const intent = await page.send(
+          "POST",
+          api(`${documents()}/upload-url`),
+          {},
+        );
+        if (!intent?.ok) {
+          if (intent === null) page.expireWaiters();
+          return;
+        }
+        activeUploadIntents.add(docKey);
+      }
+      const stored = await page.send(
+        "PUT",
+        api(`${documents()}/content?objectKey=private-object-key`),
+        {},
+      );
+      if (!stored?.ok) {
+        if (stored === null) page.expireWaiters();
+        return;
+      }
+      activeUploadIntents.delete(docKey);
+      const confirmBody = {
+        expectedRevisionNo: revision(),
+        documentType: inputs.get("#upload-doc-type"),
+        effectiveFrom: inputs.get("#upload-effective-from"),
+        effectiveUntil: inputs.get("#upload-effective-until"),
+      };
+      const confirmed = await page.send(
+        "POST",
+        api(`${documents()}/confirm`),
+        confirmBody,
+      );
+      if (options.doubleConfirmOnFirstUpload && !doubleConfirmInjected) {
+        doubleConfirmInjected = true;
+        await page.send("POST", api(`${documents()}/confirm`), confirmBody);
+      }
+      if (confirmed === null) page.expireWaiters();
+    };
+    const review = (action: string) =>
+      page.send(
+        "POST",
+        `${ADMIN_ORIGIN}/control-plane-proxy/admin/supply-review/submissions/${submissionId}/${action}`,
+        { expectedRevisionNo: revision() },
+      );
+    const press = async (work: () => Promise<unknown>) => {
+      await work();
+      page.expireWaiters();
+    };
+
+    return Object.assign(page, {
+      url: () => page.state.url,
+      goto: async (url: string) => {
+        if (
+          (hit("detail-navigation-race") &&
+            url.includes("/supply/submissions/")) ||
+          (hit("review-page-timeout") && url.includes("/supply-review/"))
+        )
+          throw timeoutError();
+        const query = new URL(url).searchParams.get("submissionType");
+        if (query) submissionType = query;
+        page.state.url = url;
+        return {
+          status: () => 200,
+          headers: () => ({ "x-drts-candidate-sha": runtimeSha }),
+        };
+      },
+      close: async () => {
+        page.state.closed = true;
+        closedPages++;
+      },
+      getByText: () => ({}),
+      getByRole: (_role: string, { name }: { name: RegExp }) => ({
+        click: () =>
+          name.test("建立草稿")
+            ? press(createDraft)
+            : name.test("確認核可")
+              ? press(() => review("approve"))
+              : uploadDocument(),
+      }),
+      locator: (selector: string) => ({
+        selectOption: async (value: string) => {
+          if (selector === "#upload-doc-type" && hit("detail-form-not-ready"))
+            throw timeoutError();
+          inputs.set(selector, value);
+        },
+        fill: async (value: string) => {
+          inputs.set(selector, value);
+        },
+        setInputFiles: async () => {
+          if (hit("file-input-timeout")) throw timeoutError();
+        },
+        click: async () => {
+          if (selector.includes("fleet-submit"))
+            await press(() =>
+              page.send(
+                "POST",
+                api(`/fleet-partner/supply-submissions/${submissionId}/submit`),
+                { expectedRevisionNo: revision() },
+              ),
+            );
+          else if (selector.includes("admin-start-review"))
+            await press(() => review("start"));
+        },
+      }),
+    });
+  };
+  const pages: Array<ReturnType<typeof createPage>> = [];
+
+  const cleanupErrors: string[] = [];
+  const bindings: Record<string, unknown> = {
+    todayUtc: () => stageBDate,
+    start: () => renewedFrom,
+    future: () => renewedUntil,
+    definition: definitionSha,
+    runtime: runtimeSha,
+    ENTRY: entrySlug,
+    SUBJECT: subject,
+    FLEET: fleetPartnerId,
+    TENANT: tenantId,
+    RECOVERY_ONLY: false,
+    LOW_RATING_MATRIX_SCOPE: "scope",
+    nonce,
+    process: { env: {} },
+    R14_PRIOR_TARGET_MANIFEST_PATH: "manifest.json",
+    r14ExpectedContext: undefined,
+    r14Manifest: undefined,
+    r14StageADraft: null,
+    r14StageB: undefined,
+    firstSupply: {},
+    extraSupply: {},
+    driverId,
+    vehicleId,
+    deviceId: undefined,
+    bindingId: undefined,
+    invitation: undefined,
+    orderId: "order_stage_b_main_001",
+    referralSessionId: undefined,
+    opsSessionId: undefined,
+    exactSevenState: undefined,
+    r08Run: undefined,
+    completed: false,
+    mainError: undefined,
+    displayObservations: undefined,
+    dailyReportDownloads: undefined,
+    sixMonthOperationsDownloads: undefined,
+    bookingState: { journal: undefined, routeError: undefined },
+    browserRatingState: { current: undefined },
+    supplementalReports: [],
+    lowRatings: [],
+    cancellations: [],
+    uiMutationAttempts: [],
+    cleanupErrors,
+    evidence,
+    JourneyFailure,
+    object,
+    records,
+    text,
+    requireFact,
+    hash: sha256,
+    parseR14PriorTargetManifest,
+    captureR14UiPost,
+    clickUploadUntilScannerReady,
+    R14_SCANNER_COLD_START_BUDGET_MS,
+    observeR14DocumentUpload,
+    R14StageBSteps: options.withoutSteps
+      ? class {
+          constructor() {
+            return new R14StageBSteps(() => undefined);
+          }
+        }
+      : R14StageBSteps,
+    getOperationalDocumentFixture,
+    fleet: {
+      metadata: { actorId: fleetRole.actorId },
+      cleanup: async () => undefined,
+    },
+    identity: {
+      membershipId: adminRole.membershipId,
+      scopes: adminRole.scopes,
+    },
+    principalId: adminRole.principalId,
+    adminSessionId: adminRole.sessionId,
+    origins: { fleet: FLEET_ORIGIN, admin: ADMIN_ORIGIN },
+    tx: {},
+    context: {
+      newPage: async () => {
+        const page = createPage();
+        pages.push(page);
+        return page;
+      },
+      close: async () => undefined,
+    },
+    installR14FleetPageRoute: async () => undefined,
+    installVerifiedRoleRoute: async () => undefined,
+    expect: () => ({
+      toHaveCount: async () => undefined,
+      toHaveValue: async () => undefined,
+      toBeVisible: async () => undefined,
+    }),
+    readFile: async () =>
+      JSON.stringify({
+        schema: R14_PRIOR_TARGET_MANIFEST_SCHEMA,
+        decision: "stageB",
+        repository: R14_REPOSITORY,
+        definitionSha,
+        runtimeSha,
+        evaluatedUtcDate: stageBDate,
+        candidateCount: 1,
+        officialArtifact,
+        target: makeStageATarget(stageADate),
+      }),
+    adminControl: async () => ({}),
+    call: async (role: Role, path: string) => {
+      const url = new URL(path, FLEET_ORIGIN);
+      if (
+        role === "fleet" &&
+        url.pathname === "/control-plane-proxy/fleet-partner/supply-submissions"
+      ) {
+        const type = url.searchParams.get("submissionType")!;
+        const driver = url.searchParams.get("subjectDriverId");
+        const vehicle = url.searchParams.get("subjectVehicleId");
+        // Exactly one subject filter, and the right one for the type.
+        expect(type === "profile_correction" ? driver : vehicle).toBeTruthy();
+        expect(type === "profile_correction" ? vehicle : driver).toBeNull();
+        return {
+          items: await simulated.readFleetRenewalSubmissions!(
+            type as "profile_correction",
+            (driver ?? vehicle)!,
+          ),
+        };
+      }
+      if (role === "api" && url.pathname === "/api/auth/sessions/revoke")
+        return {};
+      throw new Error(`unexpected simulated call: ${role} ${path}`);
+    },
+    runR14StageBRenewalLifecycle: (ports: R14StageBPorts) =>
+      runR14StageBRenewalLifecycle({
+        ...simulated,
+        ...Object.fromEntries(
+          (
+            [
+              "readFleetRenewalSubmissions",
+              "openFleetRenewalNew",
+              "createFleetRenewalDraft",
+              "uploadFleetRenewalDocument",
+              "submitFleetRenewal",
+              "openAdminSupplyReview",
+              "startAdminSupplyReview",
+              "approveAdminSupplyReview",
+              "onReadinessObserved",
+              "steps",
+            ] as const
+          )
+            // Also when undefined: a port the caller forgot must stay missing.
+            .map((key) => [key, ports[key]]),
+        ),
+      } as R14StageBPorts),
+  };
+  const receipt = compiled.receipt(bindings);
+  const finalizer = new RunFinalizer({
+    definitionSha,
+    runtimeSha,
+    nonce,
+    checkpointFile: "cancellations/run-finalization-facts.json",
+    persist: async (path, value) => {
+      persisted.set(path, JSON.parse(JSON.stringify(value)));
+    },
+    custody: () => ({ orders: [], supply: [], sessions: [] }),
+    secrets: () => [],
+    onCleaned: (stage) => evidence.record({ stage, result: "cleaned" }),
+    onFailed: (stage, error) => {
+      cleanupErrors.push(stage);
+      evidence.failure(error);
+    },
+    plan: (cleanup) => receipt.ownCleanup(cleanup),
+    artifacts: [
+      {
+        name: "journey-evidence-persist",
+        path: "journey-evidence.json",
+        build: (summary) => receipt.journeyEvidence(summary),
+      },
+    ],
+  });
+  bindings.finalizer = finalizer;
+
+  const caller = compiled.caller(bindings);
+  let error: unknown;
+  try {
+    await caller("provision");
+    await caller("dispatch", {
+      orderId: "order_stage_b_main_001",
+      dispatchJobId: "job_stage_b_main_001",
+      initialJobStatus: "reserved",
+      preCandidates: [],
+    });
+  } catch (caught) {
+    error = caught;
+    receipt.fail(caught);
+  }
+  await finalizer.run(error ? "failed" : "completed");
+  const written = persisted.get("journey-evidence.json")!;
+  return {
+    error,
+    pages,
+    closedPages,
+    sent,
+    simulated,
+    receipt: written,
+    events: written.events as Array<Record<string, unknown>>,
+    facts: persisted.get("cancellations/run-finalization-facts.json")!,
+    draftPosts: sent.filter((item) => item === `POST ${RENEWALS_PATH}`).length,
+  };
+}
+
+const stepEvents = (events: Array<Record<string, unknown>>) =>
+  events.filter((event) => String(event.stage).startsWith("r14-stage-b-step:"));
+const stepsWithCode = (
+  events: Array<Record<string, unknown>>,
+  ...codes: string[]
+) =>
+  stepEvents(events)
+    .filter((event) => codes.includes(String(event.code)))
+    .map((event) => String(event.stage).replace("r14-stage-b-step:", ""));
+const lastVerified = (events: Array<Record<string, unknown>>) =>
+  events
+    .filter((event) =>
+      String(event.stage).startsWith("r14-stage-b-last-verified:"),
+    )
+    .map((event) =>
+      String(event.stage).replace("r14-stage-b-last-verified:", ""),
+    );
+const custodyEvents = (events: Array<Record<string, unknown>>) =>
+  events.filter((event) =>
+    String(event.stage).startsWith("r14-stage-b-renewal-custody:"),
+  );
+
+const ORIGINAL_CLEANUP = [
+  "own-synthetic-driver-offline",
+  "own-Fleet-session-key-entry-cleanup",
+  "own-Admin-session-revoked",
+  "browser-context-closed",
+];
+
+describe("R14 Stage B step receipts from the actual caller", () => {
+  const shipped = compileActualStageB(
+    process.env.R14_TEST_CALLER_GIT_REF
+      ? execFileSync(
+          "git",
+          [
+            "show",
+            `${process.env.R14_TEST_CALLER_GIT_REF}:tests/e2e/owned-referral-business-journey/owned-business.spec.ts`,
+          ],
+          { encoding: "utf8", maxBuffer: 10 * 1024 * 1024 },
+        )
+      : readFileSync(
+          resolve(
+            "tests/e2e/owned-referral-business-journey/owned-business.spec.ts",
+          ),
+          "utf8",
+        ),
+  );
+
+  const afterDraftFaults = [
+    "draft-answer-lost",
+    "detail-navigation-race",
+    "detail-form-not-ready",
+    "upload-intent-answer-lost",
+  ] as const satisfies readonly StageBFault[];
+  // Everything the hosted receipt held, minus per-step timings.
+  const comparable = (receipt: Record<string, unknown>) =>
+    JSON.stringify({ ...receipt, finalization: null }, (key, value) =>
+      key === "phaseElapsedMs" ? undefined : value,
+    );
+
+  it("reproduces the hosted failure: without step records four different timeouts leave one identical receipt", async () => {
+    const runs = [];
+    for (const fault of afterDraftFaults)
+      runs.push(
+        await runActualStageBCaller(shipped, {
+          fault,
+          withoutSteps: true,
+        }),
+      );
+    expect(new Set(runs.map((run) => comparable(run.receipt))).size).toBe(1);
+    const { receipt, events } = runs[0]!;
+    // The same shape as run 51868383202: one forwarded create, a bare
+    // TimeoutError and clean-up, with nothing that names the step.
+    expect(receipt).toMatchObject({
+      completed: false,
+      r14StageA: null,
+      r14StageB: null,
+      cleanupErrors: [],
+      uiMutationAttempts: [
+        {
+          action: "renewal.create.profile_correction",
+          custody: "durable-before-forward",
+        },
+      ],
+    });
+    expect(events.map((event) => event.stage)).toEqual([
+      "r14-stage-b-retained-target-available-setup",
+      "r14-stage-b-pre-renewal-driver-readiness",
+      "r14-stage-b-pre-renewal-vehicle-readiness",
+      "unexpected-consumer-failure",
+      "unexpected-consumer-failure-class",
+      ...ORIGINAL_CLEANUP,
+    ]);
+    expect(events).toContainEqual({
+      stage: "unexpected-consumer-failure-class",
+      nativeFailureClass: "TimeoutError",
+      nativeCauseCode: "UNKNOWN",
+      result: "failed",
+    });
+  });
+
+  it("leaves a different, step-naming receipt for each of those four timeouts", async () => {
+    const receipts = new Set<string>();
+    for (const fault of afterDraftFaults) {
+      const run = await runActualStageBCaller(shipped, { fault });
+      expect(run.receipt.r14StageB, fault).toBeNull();
+      expect(stepsWithCode(run.events, "FAILED"), fault).not.toEqual([]);
+      receipts.add(comparable(run.receipt));
+    }
+    expect(receipts.size).toBe(afterDraftFaults.length);
+  });
+
+  const doc = "profile_correction:professional_driver_license";
+  const draftId = "sub_renewal_profile_correction";
+  it.each([
+    {
+      fault: "draft-click-timeout",
+      last: "profile_correction:existing-draft-check",
+      failed: [
+        "profile_correction:draft-request",
+        "profile_correction:draft-create",
+      ],
+      custody: { code: "DRAFT_NOT_SENT", result: "unexecuted" },
+      drafts: 0,
+    },
+    {
+      fault: "draft-answer-lost",
+      last: "profile_correction:draft-request",
+      failed: [
+        "profile_correction:draft-response",
+        "profile_correction:draft-create",
+      ],
+      custody: {
+        code: "WRITE_UNKNOWN_DRAFT_UNATTRIBUTED",
+        submissionId: draftId,
+        result: "retained",
+      },
+      drafts: 1,
+    },
+    {
+      fault: "draft-answer-lost-before-write",
+      last: "profile_correction:draft-request",
+      failed: [
+        "profile_correction:draft-response",
+        "profile_correction:draft-create",
+      ],
+      custody: { code: "WRITE_UNKNOWN_NONE_VISIBLE", result: "retained" },
+      drafts: 1,
+    },
+    {
+      fault: "detail-navigation-race",
+      last: "profile_correction:draft-create",
+      failed: [`${doc}:detail-navigation`, `${doc}:document-upload`],
+      drafts: 1,
+    },
+    {
+      fault: "detail-form-not-ready",
+      last: `${doc}:detail-navigation`,
+      failed: [`${doc}:detail-form-ready`, `${doc}:document-upload`],
+      drafts: 1,
+    },
+    {
+      fault: "file-input-timeout",
+      last: `${doc}:detail-form-ready`,
+      failed: [`${doc}:file-date-input`, `${doc}:document-upload`],
+      drafts: 1,
+    },
+    {
+      fault: "upload-never-started",
+      last: `${doc}:file-date-input`,
+      failed: [`${doc}:document-confirm-request`, `${doc}:document-upload`],
+      other: {
+        NOT_REQUESTED: [`${doc}:upload-intent`, `${doc}:upload-content`],
+      },
+      drafts: 1,
+    },
+    {
+      fault: "upload-intent-answer-lost",
+      last: `${doc}:file-date-input`,
+      failed: [`${doc}:document-confirm-request`, `${doc}:document-upload`],
+      other: {
+        UNRESOLVED: [`${doc}:upload-intent`],
+        NOT_REQUESTED: [`${doc}:upload-content`],
+      },
+      drafts: 1,
+    },
+    {
+      fault: "upload-content-rejected",
+      last: `${doc}:upload-intent`,
+      failed: [
+        `${doc}:upload-content`,
+        `${doc}:document-confirm-request`,
+        `${doc}:document-upload`,
+      ],
+      drafts: 1,
+    },
+    {
+      fault: "confirm-answer-lost",
+      last: `${doc}:document-confirm-request`,
+      failed: [`${doc}:document-confirm-response`, `${doc}:document-upload`],
+      drafts: 1,
+    },
+    {
+      fault: "submit-answer-lost",
+      last: "profile_correction:submit-request",
+      failed: [
+        "profile_correction:submit-response",
+        "profile_correction:submission-submit",
+      ],
+      drafts: 1,
+    },
+    {
+      fault: "review-page-timeout",
+      last: "profile_correction:submission-submit",
+      failed: ["profile_correction:review-page-ready"],
+      custody: {
+        code: "ACKNOWLEDGED_SUBMITTED",
+        submissionId: draftId,
+        result: "retained",
+      },
+      drafts: 1,
+    },
+    {
+      fault: "review-start-answer-lost",
+      last: "profile_correction:review-start-request",
+      failed: [
+        "profile_correction:review-start-response",
+        "profile_correction:review-start",
+      ],
+      custody: {
+        code: "ACKNOWLEDGED_SUBMITTED",
+        submissionId: draftId,
+        result: "retained",
+      },
+      drafts: 1,
+    },
+    {
+      fault: "review-approve-answer-lost",
+      last: "profile_correction:review-approve-request",
+      failed: [
+        "profile_correction:review-approve-response",
+        "profile_correction:review-approve",
+      ],
+      custody: {
+        code: "ACKNOWLEDGED_IN_REVIEW",
+        submissionId: draftId,
+        result: "retained",
+      },
+      drafts: 1,
+    },
+  ] as const)(
+    "keeps the last verified step, the draft and the original cleanup when $fault",
+    async (expected) => {
+      const run = await runActualStageBCaller(shipped, {
+        fault: expected.fault,
+      });
+      // The original error still reaches the journey's own failure handler.
+      if (expected.fault === "upload-content-rejected") {
+        expect(run.error).toBeInstanceOf(JourneyFailure);
+        expect((run.error as JourneyFailure).stage).toBe(
+          "r14-ui-upload:content-put-503-not-scanner",
+        );
+        expect((run.error as JourneyFailure).status).toBe(503);
+      } else {
+        expect((run.error as Error).message).toBe(PRIVATE_TIMEOUT_TEXT);
+      }
+      expect(lastVerified(run.events)).toEqual([expected.last]);
+      expect(stepsWithCode(run.events, "FAILED")).toEqual(expected.failed);
+      for (const code of ["UNRESOLVED", "NOT_REQUESTED"] as const)
+        expect(stepsWithCode(run.events, code), code).toEqual(
+          (expected as { other?: Partial<Record<typeof code, string[]>> })
+            .other?.[code] ?? [],
+        );
+      expect(custodyEvents(run.events)).toEqual([
+        {
+          stage: "r14-stage-b-renewal-custody:profile_correction",
+          ...("custody" in expected
+            ? expected.custody
+            : {
+                code: "ACKNOWLEDGED_DRAFT",
+                submissionId: draftId,
+                result: "retained",
+              }),
+        },
+      ]);
+      // Never a second draft, whatever the outcome of the first.
+      expect(run.draftPosts).toBe(expected.drafts);
+
+      // No success verdict of any kind.
+      expect(run.receipt).toMatchObject({
+        completed: false,
+        r14StageA: null,
+        r14StageB: null,
+        cleanupErrors: [],
+        finalization: { reason: "failed", wholeRunPassed: false },
+      });
+      expect(run.events.map((event) => event.stage)).not.toContain(
+        "r14-stage-b-expiry-denial-and-renewal-dispatch-restored",
+      );
+      // Original failure class and cleanup evidence, after the step records.
+      if (expected.fault === "upload-content-rejected") {
+        expect(run.events.map((event) => event.stage).slice(-5)).toEqual([
+          "r14-ui-upload:content-put-503-not-scanner",
+          ...ORIGINAL_CLEANUP,
+        ]);
+      } else {
+        expect(run.events.map((event) => event.stage).slice(-6)).toEqual([
+          "unexpected-consumer-failure",
+          "unexpected-consumer-failure-class",
+          ...ORIGINAL_CLEANUP,
+        ]);
+      }
+      expect(run.closedPages).toBe(2);
+      // Every started step is closed, so nothing is left looking like progress.
+      const names = stepsWithCode(run.events, "STARTED");
+      expect(
+        stepsWithCode(run.events, "VERIFIED", "FAILED", "UNRESOLVED").sort(),
+      ).toEqual([...names].sort());
+    },
+  );
+
+  it("records a rejected write with its HTTP status and no secret, URL, name or phone", async () => {
+    const run = await runActualStageBCaller(shipped, {
+      fault: "upload-content-rejected",
+    });
+    const failed = stepEvents(run.events).filter(
+      (event) => event.code === "FAILED",
+    );
+    expect(failed[0]).toMatchObject({
+      stage: `r14-stage-b-step:${doc}:upload-content`,
+      status: 503,
+    });
+    expect(failed[1]).toMatchObject({ nativeFailureClass: "JourneyFailure" });
+    const allowedKeys = new Set([
+      "stage",
+      "code",
+      "result",
+      "status",
+      "submissionId",
+      "documentId",
+      "nativeFailureClass",
+      "phaseElapsedMs",
+    ]);
+    const recorded = run.events.filter((event) =>
+      /^r14-stage-b-(step|last-verified|renewal-custody):/.test(
+        String(event.stage),
+      ),
+    );
+    expect(recorded.length).toBeGreaterThan(10);
+    for (const event of recorded)
+      for (const key of Object.keys(event))
+        expect(allowedKeys.has(key), key).toBe(true);
+    expect(JSON.stringify(run.receipt.events)).not.toMatch(
+      /private-|https?:|王小明|0900000091|Timeout 15000ms|Bearer/,
+    );
+  });
+
+  it("records every step of a normal renewal, creates each draft once and still yields the Stage B result", async () => {
+    // Session restore and candidates stay simulated; the shipped caller's own
+    // versions are covered by the binding test above.
+    const run = await runActualStageBCaller(shipped);
+    expect(run.error).toBeUndefined();
+    expect(run.draftPosts).toBe(3);
+    expect(run.receipt.r14StageB).toMatchObject({
+      schema: R14_STAGE_B_SCHEMA,
+      renewedContractId,
+      renewedPolicyId,
+    });
+    expect(
+      stepsWithCode(run.events, "FAILED", "UNRESOLVED", "NOT_REQUESTED"),
+    ).toEqual([]);
+    expect(lastVerified(run.events)).toEqual([]);
+    expect(custodyEvents(run.events)).toEqual([]);
+    const verified = stepsWithCode(run.events, "VERIFIED");
+    expect(verified.filter((step) => step.startsWith(`${doc}:`))).toEqual([
+      `${doc}:detail-navigation`,
+      `${doc}:detail-form-ready`,
+      `${doc}:file-date-input`,
+      `${doc}:upload-intent`,
+      `${doc}:upload-content`,
+      `${doc}:document-confirm-request`,
+      `${doc}:document-confirm-response`,
+      `${doc}:document-upload`,
+      `${doc}:document-readback`,
+    ]);
+    // The closed code list is exactly what a full run uses.
+    expect(new Set(verified.map((step) => step.split(":").at(-1)))).toEqual(
+      new Set(R14_STAGE_B_STEP_CODES),
+    );
+    // Routes and listeners of finished writes do not leak into later ones.
+    for (const page of run.pages) {
+      expect(page.routes).toEqual([]);
+      for (const set of page.listeners.values()) expect(set.size).toBe(0);
+    }
+  });
+
+  it("keeps finished renewals visible when a later one fails", async () => {
+    const run = await runActualStageBCaller(shipped, {
+      fault: "draft-answer-lost",
+      faultType: "contract_update",
+    });
+    expect(run.draftPosts).toBe(2);
+    expect(custodyEvents(run.events)).toEqual([
+      {
+        stage: "r14-stage-b-renewal-custody:profile_correction",
+        code: "APPROVED_VERIFIED",
+        submissionId: draftId,
+        result: "retained",
+      },
+      {
+        stage: "r14-stage-b-renewal-custody:contract_update",
+        code: "WRITE_UNKNOWN_DRAFT_UNATTRIBUTED",
+        submissionId: "sub_renewal_contract_update",
+        result: "retained",
+      },
+    ]);
+    expect(run.receipt.r14StageB).toBeNull();
+  });
+
+  it("stops on a draft left by an earlier run without sending a create", async () => {
+    const run = await runActualStageBCaller(shipped, {
+      prepare: (simulated) => addRenewal(simulated, "sub_left_by_earlier_run"),
+    });
+    expect((run.error as Error).message).toBe(
+      "r14-stage-b:profile_correction:existing-active-renewal-unattributed",
+    );
+    expect(run.draftPosts).toBe(0);
+    expect(run.receipt.uiMutationAttempts).toEqual([]);
+    expect(custodyEvents(run.events)).toEqual([
+      {
+        stage: "r14-stage-b-renewal-custody:profile_correction",
+        code: "EXISTING_ACTIVE_RENEWAL",
+        submissionId: "sub_left_by_earlier_run",
+        result: "retained",
+      },
+    ]);
+    expect(run.receipt.r14StageB).toBeNull();
+  });
+});
+
+function addRenewal(
+  ports: SimulatedStageB,
+  submissionId: string,
+  overrides: Record<string, unknown> = {},
+) {
+  ports.state.submissions.set(submissionId, {
+    submission: {
+      submissionId,
+      fleetPartnerId,
+      submissionType: "profile_correction",
+      status: "draft",
+      revisionNo: 1,
+      subjectDriverId: driverId,
+      canonicalDriverId: driverId,
+      ...overrides,
+    },
+    driverDraft: null,
+    vehicleDraft: null,
+    documents: [],
+    reviewEvents: [],
+  });
+}
+
+describe("R14 renewal draft ownership and duplicate-write guard", () => {
+  /** Runs the lifecycle with recorded steps and counts create attempts. */
+  async function run(
+    change: (
+      ports: SimulatedStageB,
+      create: R14StageBPorts["createFleetRenewalDraft"],
+    ) => void,
+  ) {
+    const ports = createStageBPorts();
+    const events: Array<Record<string, unknown>> = [];
+    ports.steps = new R14StageBSteps((event) => events.push({ ...event }));
+    const create = ports.createFleetRenewalDraft;
+    change(ports, create);
+    const counted = vi.fn(ports.createFleetRenewalDraft);
+    ports.createFleetRenewalDraft = counted;
+    const error: unknown = await runR14StageBRenewalLifecycle(ports).then(
+      () => undefined,
+      (caught: unknown) => caught,
+    );
+    return { error, events, creates: counted.mock.calls.length };
+  }
+  const custody = (events: Array<Record<string, unknown>>) =>
+    custodyEvents(events).map(({ code, submissionId }) => [code, submissionId]);
+
+  it.each(["draft", "submitted", "in_review", "needs_revision"])(
+    "does not create next to an active renewal in status %s",
+    async (status) => {
+      const result = await run((ports) =>
+        addRenewal(ports, "sub_active", { status }),
+      );
+      expect((result.error as Error).message).toBe(
+        "r14-stage-b:profile_correction:existing-active-renewal-unattributed",
+      );
+      expect(result.creates).toBe(0);
+      expect(custody(result.events)).toEqual([
+        ["EXISTING_ACTIVE_RENEWAL", "sub_active"],
+      ]);
+    },
+  );
+
+  it("creates normally when only closed, foreign-subject or other-type renewals exist", async () => {
+    const result = await run((ports) => {
+      for (const status of ["approved", "rejected", "withdrawn"])
+        addRenewal(ports, `sub_closed_${status}`, { status });
+      // Rows a server that ignores the filters would also return.
+      addRenewal(ports, "sub_other_driver", {
+        subjectDriverId: "drv_other",
+        canonicalDriverId: "drv_other",
+      });
+      addRenewal(ports, "sub_other_type", { submissionType: "driver_update" });
+      const all = [...ports.state.submissions.values()];
+      const read = ports.readFleetRenewalSubmissions!;
+      ports.readFleetRenewalSubmissions = async (type, id) =>
+        type === "profile_correction" ? all : read(type, id);
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.creates).toBe(3);
+  });
+
+  it.each([
+    ["lookup missing", undefined, "existing-renewal-lookup-required"],
+    ["lookup not a list", {}, "existing-renewal-lookup-invalid"],
+    ["row without submission", [{}], "existing-renewal-lookup-invalid"],
+    [
+      "row of another fleet",
+      [
+        {
+          submission: {
+            submissionId: "sub_foreign",
+            fleetPartnerId: "fleet-foreign",
+            submissionType: "profile_correction",
+            status: "draft",
+          },
+        },
+      ],
+      "existing-renewal-lookup-invalid",
+    ],
+  ])(
+    "creates nothing when the draft check is unusable: %s",
+    async (...args) => {
+      const [, rows, stage] = args;
+      const result = await run((ports) => {
+        if (rows === undefined) delete ports.readFleetRenewalSubmissions;
+        else ports.readFleetRenewalSubmissions = async () => rows;
+      });
+      expect((result.error as Error).message).toBe(
+        `r14-stage-b:profile_correction:${stage}`,
+      );
+      expect(result.creates).toBe(0);
+    },
+  );
+
+  it("creates nothing when the draft check itself fails", async () => {
+    const lookupError = timeoutError();
+    const result = await run((ports) => {
+      ports.readFleetRenewalSubmissions = async () => {
+        throw lookupError;
+      };
+    });
+    expect(result.error).toBe(lookupError);
+    expect(result.creates).toBe(0);
+    expect(lastVerified(result.events)).toEqual([
+      "profile_correction:renewal-form-ready",
+    ]);
+  });
+
+  it("rejects an idempotent replay that answers with an older closed draft", async () => {
+    const result = await run((ports, create) => {
+      addRenewal(ports, "sub_replayed", { status: "withdrawn" });
+      ports.createFleetRenewalDraft = async (type, id) => {
+        const receipt = await create(type, id);
+        const data = structuredClone(receipt.data);
+        object(data.submission).submissionId = "sub_replayed";
+        return { ...receipt, data };
+      };
+    });
+    expect((result.error as Error).message).toBe(
+      "r14-stage-b:profile_correction:draft-creation-invalid",
+    );
+    expect(result.creates).toBe(1);
+    expect(custody(result.events)).toEqual([
+      ["ACKNOWLEDGED_UNVERIFIED", "sub_replayed"],
+    ]);
+  });
+
+  const lost = timeoutError();
+  it.each<{
+    label: string;
+    after: (ports: SimulatedStageB) => void;
+    expected: Array<[string, string | undefined]>;
+  }>([
+    {
+      label:
+        "a single draft matching actor, revision 1 and creation audit (still unattributed without run proof)",
+      after: () => undefined,
+      expected: [
+        ["WRITE_UNKNOWN_DRAFT_UNATTRIBUTED", "sub_renewal_profile_correction"],
+      ],
+    },
+    {
+      label: "a draft created by another key",
+      after: (ports) => {
+        ports.readAudit = async (id) => [
+          {
+            resourceId: id,
+            actionName: "create_supply_submission_renewal",
+            actorId: "key_other_run",
+          },
+        ];
+      },
+      expected: [
+        ["WRITE_UNKNOWN_DRAFT_UNATTRIBUTED", "sub_renewal_profile_correction"],
+      ],
+    },
+    {
+      label: "a draft without a creation audit",
+      after: (ports) => {
+        ports.readAudit = async () => [];
+      },
+      expected: [
+        ["WRITE_UNKNOWN_DRAFT_UNATTRIBUTED", "sub_renewal_profile_correction"],
+      ],
+    },
+    {
+      label: "an audit read that fails",
+      after: (ports) => {
+        ports.readAudit = async () => {
+          throw new Error("audit unavailable");
+        };
+      },
+      expected: [
+        ["WRITE_UNKNOWN_DRAFT_UNATTRIBUTED", "sub_renewal_profile_correction"],
+      ],
+    },
+    {
+      label: "a draft somebody already changed",
+      after: (ports) => {
+        ports.state.submissions.get(
+          "sub_renewal_profile_correction",
+        )!.submission.revisionNo = 2;
+      },
+      expected: [
+        ["WRITE_UNKNOWN_DRAFT_UNATTRIBUTED", "sub_renewal_profile_correction"],
+      ],
+    },
+    {
+      label: "two active drafts",
+      after: (ports) => addRenewal(ports, "sub_second_active"),
+      expected: [
+        ["WRITE_UNKNOWN_MULTIPLE_ACTIVE", "sub_renewal_profile_correction"],
+        ["WRITE_UNKNOWN_MULTIPLE_ACTIVE", "sub_second_active"],
+      ],
+    },
+    {
+      label: "no visible draft",
+      after: (ports) => {
+        ports.state.submissions.delete("sub_renewal_profile_correction");
+      },
+      expected: [["WRITE_UNKNOWN_NONE_VISIBLE", undefined]],
+    },
+    {
+      label: "a draft list that fails",
+      after: (ports) => {
+        ports.readFleetRenewalSubmissions = async () => {
+          throw new Error("list unavailable");
+        };
+      },
+      expected: [["WRITE_UNKNOWN_LOOKUP_FAILED", undefined]],
+    },
+  ])(
+    "stops after a lost create answer and only reports: $label",
+    async ({ after, expected }) => {
+      const result = await run((ports, create) => {
+        ports.createFleetRenewalDraft = async (type, id) => {
+          await create(type, id);
+          after(ports);
+          throw lost;
+        };
+      });
+      expect(result.error).toBe(lost);
+      expect(result.creates).toBe(1);
+      expect(custody(result.events)).toEqual(expected);
+      expect(stepsWithCode(result.events, "STARTED")).not.toContain(
+        "profile_correction:professional_driver_license:document-upload",
+      );
+    },
+  );
+});
+
+describe("R14 UI POST capture after it gives up", () => {
+  const url = `${FLEET_ORIGIN}${RENEWALS_PATH}`;
+  const capture = (
+    page: ReturnType<typeof createSimulatedPage>,
+    click: () => Promise<void>,
+    beforeForward: (
+      intent: unknown,
+      forward: () => Promise<void>,
+    ) => Promise<void> = async (_intent, forward) => forward(),
+    events: Array<Record<string, unknown>> = [],
+  ) =>
+    captureR14UiPost(
+      page as unknown as Page,
+      FLEET_ORIGIN,
+      "/fleet-partner/supply-submissions/renewals",
+      runtimeSha,
+      click,
+      beforeForward,
+      {
+        steps: new R14StageBSteps((event) => events.push({ ...event })),
+        scope: { submissionType: "profile_correction" },
+        request: "draft-request",
+        response: "draft-response",
+      },
+    );
+
+  it("blocks a late click or page retry after an unknown outcome", async () => {
+    const sent: string[] = [];
+    const page = createSimulatedPage(async () => "lost", sent);
+    await expect(
+      capture(page, async () => {
+        await page.send("POST", url, {});
+        page.expireWaiters();
+      }),
+    ).rejects.toMatchObject({ name: "TimeoutError" });
+    expect(sent).toHaveLength(1);
+    expect(await page.send("POST", url, {})).toBeNull();
+    expect(sent).toHaveLength(1);
+  });
+
+  it("blocks the first click when it lands only after the timeout, without recording a write", async () => {
+    const sent: string[] = [];
+    const page = createSimulatedPage(async () => "lost", sent);
+    const beforeForward = vi.fn(
+      async (_intent: unknown, forward: () => Promise<void>) => forward(),
+    );
+    await expect(
+      capture(
+        page,
+        async () => {
+          throw timeoutError();
+        },
+        beforeForward,
+      ),
+    ).rejects.toMatchObject({ name: "TimeoutError" });
+    expect(await page.send("POST", url, {})).toBeNull();
+    expect(sent).toEqual([]);
+    expect(beforeForward).not.toHaveBeenCalled();
+  });
+
+  it("never forwards a write whose custody finished only after the timeout", async () => {
+    const sent: string[] = [];
+    const events: Array<Record<string, unknown>> = [];
+    const page = createSimulatedPage(async () => "lost", sent);
+    let finishCustody!: () => void;
+    const custodyWritten = new Promise<void>((done) => {
+      finishCustody = done;
+    });
+    let posting: Promise<unknown> | undefined;
+    await expect(
+      capture(
+        page,
+        async () => {
+          posting = page.send("POST", url, {});
+          await Promise.resolve();
+          page.expireWaiters();
+        },
+        async (_intent, forward) => {
+          await custodyWritten;
+          await forward();
+        },
+        events,
+      ),
+    ).rejects.toMatchObject({ name: "TimeoutError" });
+    finishCustody();
+    expect(await posting).toBeNull();
+    expect(sent).toEqual([]);
+    // "Request failed" therefore means the draft was not sent.
+    expect(stepsWithCode(events, "FAILED")).toEqual([
+      "profile_correction:draft-request",
+    ]);
+    expect(stepsWithCode(events, "STARTED")).toEqual([
+      "profile_correction:draft-request",
+    ]);
+  });
+
+  it("keeps the HTTP status of a refused create", async () => {
+    const events: Array<Record<string, unknown>> = [];
+    const page = createSimulatedPage(
+      async () => ({ status: 409, data: {} }),
+      [],
+    );
+    await expect(
+      capture(
+        page,
+        async () => {
+          await page.send("POST", url, {});
+        },
+        undefined,
+        events,
+      ),
+    ).rejects.toThrow("r14-ui-post:status-or-runtime-mismatch");
+    expect(events.at(-1)).toMatchObject({
+      stage: "r14-stage-b-step:profile_correction:draft-response",
+      code: "FAILED",
+      status: 409,
+      nativeFailureClass: "JourneyFailure",
+    });
+  });
+});
+
+describe("R14 Stage B step records", () => {
+  it("fits every step and custody name into the journey's event allowlist", () => {
+    const evidence = new Evidence();
+    const steps = new R14StageBSteps((event) => evidence.record(event));
+    const scopes = [
+      {},
+      { submissionType: "profile_correction" },
+      ...R14_ALL_STAGE_A_DOC_TYPES.map((documentType) => ({
+        submissionType: R14_DRIVER_DOC_TYPES.includes(documentType)
+          ? "profile_correction"
+          : documentType === "insurance_policy"
+            ? "insurance_update"
+            : "contract_update",
+        documentType,
+      })),
+    ] as const;
+    for (const scope of scopes)
+      for (const step of R14_STAGE_B_STEP_CODES) {
+        const typed = scope as Parameters<R14StageBSteps["enter"]>[1];
+        steps.enter(step, typed);
+        steps.finish();
+        steps.stop(new Error("x"), []);
+      }
+    expect(evidence.events.every((event) => event.stage.length <= 100)).toBe(
+      true,
+    );
+  });
+
+  it("drops unsafe facts and reduces any error to a known class name", () => {
+    const events: Array<Record<string, unknown>> = [];
+    const steps = new R14StageBSteps(
+      (event) => events.push({ ...event }),
+      () => 0,
+    );
+    steps
+      .begin("draft-response")
+      .failed(
+        Object.assign(new Error("Bearer private"), { name: "Bearer private" }),
+        { status: Number.NaN, submissionId: "Bearer private", documentId: "" },
+      );
+    expect(events.at(-1)).toEqual({
+      stage: "r14-stage-b-step:draft-response",
+      code: "FAILED",
+      nativeFailureClass: "UNKNOWN",
+      phaseElapsedMs: 0,
+      result: "failed",
+    });
+  });
+});
+
+describe("R14 same-actor concurrent draft creation and X-Idempotent-Replay guards", () => {
+  const shipped = compileActualStageB(
+    readFileSync(
+      resolve(
+        "tests/e2e/owned-referral-business-journey/owned-business.spec.ts",
+      ),
+      "utf8",
+    ),
+  );
+  const runACreate = async (
+    simulated: SimulatedStageB,
+    origCreateDraft: SimulatedStageB["createFleetRenewalDraft"],
+    draftId: string,
+  ) => {
+    const receipt = await origCreateDraft("profile_correction", driverId);
+    const created = simulated.state.submissions.get(
+      "sub_renewal_profile_correction",
+    )!;
+    simulated.state.submissions.delete("sub_renewal_profile_correction");
+    const cloned = structuredClone(created);
+    cloned.submission.submissionId = draftId;
+    simulated.state.submissions.set(draftId, cloned);
+    const data = structuredClone(receipt.data);
+    object(data.submission).submissionId = draftId;
+    // Update the creation audit resourceId to match draftId with the exact same
+    // Fleet actorId as run B.
+    const originalAudit = await simulated.readAudit(
+      "sub_renewal_profile_correction",
+    );
+    const prevReadAudit = simulated.readAudit;
+    simulated.readAudit = async (id) =>
+      id === draftId
+        ? originalAudit.map((entry) => ({
+            ...entry,
+            resourceId: draftId,
+            actorId: fleetRole.actorId,
+          }))
+        : prevReadAudit(id);
+    return data;
+  };
+  const withEmptyPreflightThenReal = (simulated: SimulatedStageB) => {
+    const realList = simulated.readFleetRenewalSubmissions!;
+    let calls = 0;
+    simulated.readFleetRenewalSubmissions = async (type, id) => {
+      calls++;
+      if (calls === 1) return [];
+      return realList(type, id);
+    };
+  };
+
+  it("stops on same-actor concurrent 201 X-Idempotent-Replay without upload, resume or cleanup of A draft", async () => {
+    let runADraftSnapshot: unknown;
+    const run = await runActualStageBCaller(shipped, {
+      prepare: withEmptyPreflightThenReal,
+      serveOverride: async ({ method, path, simulated, origCreateDraft }) => {
+        if (method === "POST" && path === RENEWALS_PATH) {
+          const data = await runACreate(
+            simulated,
+            origCreateDraft,
+            "sub_run_a_draft",
+          );
+          runADraftSnapshot = structuredClone(
+            simulated.state.submissions.get("sub_run_a_draft"),
+          );
+          return {
+            status: 201,
+            data,
+            headers: { "X-Idempotent-Replay": "true" },
+          };
+        }
+        return undefined;
+      },
+    });
+    expect(run.error).toBeInstanceOf(JourneyFailure);
+    expect((run.error as JourneyFailure).stage).toBe(
+      "r14-stage-b:profile_correction:draft-create-idempotent-replay-unattributed",
+    );
+    expect((run.error as JourneyFailure).status).toBe(201);
+    expect(run.draftPosts).toBe(1);
+    expect(run.sent.some((item) => item.includes("/documents/"))).toBe(false);
+    expect(run.sent.some((item) => item.includes("/submit"))).toBe(false);
+    expect(run.sent.some((item) => item.includes("/supply-review/"))).toBe(
+      false,
+    );
+    expect(custodyEvents(run.events)).toEqual([
+      {
+        stage: "r14-stage-b-renewal-custody:profile_correction",
+        code: "REPLAYED_DRAFT_UNATTRIBUTED",
+        submissionId: "sub_run_a_draft",
+        result: "retained",
+      },
+    ]);
+    // Route remains sealed so a late second create POST cannot leave the browser.
+    expect(
+      await run.pages[0]!.send("POST", `${FLEET_ORIGIN}${RENEWALS_PATH}`, {}),
+    ).toBeNull();
+    expect(run.draftPosts).toBe(1);
+    // A's draft is untouched, Stage B has no success projection, cleanup ran.
+    expect(run.simulated.state.submissions.get("sub_run_a_draft")).toEqual(
+      runADraftSnapshot,
+    );
+    expect(run.receipt.r14StageB).toBeNull();
+    expect(run.receipt.completed).toBe(false);
+    expect(run.events.map((event) => event.stage).slice(-4)).toEqual(
+      ORIGINAL_CLEANUP,
+    );
+  });
+
+  it("classifies same-actor concurrent 409 as WRITE_UNKNOWN_DRAFT_UNATTRIBUTED, never OWN_DRAFT_VERIFIED", async () => {
+    let runADraftSnapshot: unknown;
+    const run = await runActualStageBCaller(shipped, {
+      prepare: withEmptyPreflightThenReal,
+      serveOverride: async ({ method, path, simulated, origCreateDraft }) => {
+        if (method === "POST" && path === RENEWALS_PATH) {
+          await runACreate(simulated, origCreateDraft, "sub_run_a_draft");
+          runADraftSnapshot = structuredClone(
+            simulated.state.submissions.get("sub_run_a_draft"),
+          );
+          return {
+            status: 409,
+            error: { code: "ACTIVE_RENEWAL_SUBMISSION_EXISTS" },
+          };
+        }
+        return undefined;
+      },
+    });
+    expect((run.error as Error | undefined)?.message).toBe(
+      "r14-ui-post:status-or-runtime-mismatch",
+    );
+    expect(run.draftPosts).toBe(1);
+    expect(run.sent.some((item) => item.includes("/documents/"))).toBe(false);
+    expect(run.sent.some((item) => item.includes("/submit"))).toBe(false);
+    expect(run.sent.some((item) => item.includes("/supply-review/"))).toBe(
+      false,
+    );
+    expect(
+      stepEvents(run.events).find(
+        (event) =>
+          event.stage ===
+            "r14-stage-b-step:profile_correction:draft-response" &&
+          event.code === "FAILED",
+      ),
+    ).toMatchObject({ status: 409 });
+    expect(custodyEvents(run.events)).toEqual([
+      {
+        stage: "r14-stage-b-renewal-custody:profile_correction",
+        code: "WRITE_UNKNOWN_DRAFT_UNATTRIBUTED",
+        submissionId: "sub_run_a_draft",
+        result: "retained",
+      },
+    ]);
+    expect(
+      await run.pages[0]!.send("POST", `${FLEET_ORIGIN}${RENEWALS_PATH}`, {}),
+    ).toBeNull();
+    expect(run.draftPosts).toBe(1);
+    expect(run.simulated.state.submissions.get("sub_run_a_draft")).toEqual(
+      runADraftSnapshot,
+    );
+    expect(run.receipt.r14StageB).toBeNull();
+    expect(run.receipt.completed).toBe(false);
+    expect(run.events.map((event) => event.stage).slice(-4)).toEqual(
+      ORIGINAL_CLEANUP,
+    );
+  });
+
+  it("classifies same-actor concurrent timeout as WRITE_UNKNOWN_DRAFT_UNATTRIBUTED, never OWN_DRAFT_VERIFIED", async () => {
+    let runADraftSnapshot: unknown;
+    const run = await runActualStageBCaller(shipped, {
+      prepare: withEmptyPreflightThenReal,
+      serveOverride: async ({ method, path, simulated, origCreateDraft }) => {
+        if (method === "POST" && path === RENEWALS_PATH) {
+          await runACreate(simulated, origCreateDraft, "sub_run_a_draft");
+          runADraftSnapshot = structuredClone(
+            simulated.state.submissions.get("sub_run_a_draft"),
+          );
+          return "lost";
+        }
+        return undefined;
+      },
+    });
+    expect((run.error as Error | undefined)?.name).toBe("TimeoutError");
+    expect(run.draftPosts).toBe(1);
+    expect(run.sent.some((item) => item.includes("/documents/"))).toBe(false);
+    expect(run.sent.some((item) => item.includes("/submit"))).toBe(false);
+    expect(run.sent.some((item) => item.includes("/supply-review/"))).toBe(
+      false,
+    );
+    expect(
+      stepEvents(run.events).find(
+        (event) =>
+          event.stage ===
+            "r14-stage-b-step:profile_correction:draft-response" &&
+          event.code === "FAILED",
+      ),
+    ).toMatchObject({ nativeFailureClass: "TimeoutError" });
+    expect(custodyEvents(run.events)).toEqual([
+      {
+        stage: "r14-stage-b-renewal-custody:profile_correction",
+        code: "WRITE_UNKNOWN_DRAFT_UNATTRIBUTED",
+        submissionId: "sub_run_a_draft",
+        result: "retained",
+      },
+    ]);
+    expect(
+      await run.pages[0]!.send("POST", `${FLEET_ORIGIN}${RENEWALS_PATH}`, {}),
+    ).toBeNull();
+    expect(run.draftPosts).toBe(1);
+    expect(run.simulated.state.submissions.get("sub_run_a_draft")).toEqual(
+      runADraftSnapshot,
+    );
+    expect(run.receipt.r14StageB).toBeNull();
+    expect(run.receipt.completed).toBe(false);
+    expect(run.events.map((event) => event.stage).slice(-4)).toEqual(
+      ORIGINAL_CLEANUP,
+    );
+  });
+
+  it("parses X-Idempotent-Replay in captureR14UiPost and seals route on replay or invalid header", async () => {
+    const url = `${FLEET_ORIGIN}${RENEWALS_PATH}`;
+    const runCapture = (headers: Record<string, string>) => {
+      const sent: string[] = [];
+      const page = createSimulatedPage(
+        async () => ({ status: 201, data: { ok: true }, headers }),
+        sent,
+      );
+      return captureR14UiPost(
+        page as unknown as Page,
+        FLEET_ORIGIN,
+        "/fleet-partner/supply-submissions/renewals",
+        runtimeSha,
+        async () => {
+          await page.send("POST", url, {});
+        },
+        async (_intent, forward) => forward(),
+      ).then(
+        (receipt) => ({ receipt, page, sent }),
+        (error: unknown) => ({ error, page, sent }),
+      );
+    };
+
+    const fresh = await runCapture({});
+    expect("receipt" in fresh && fresh.receipt.idempotentReplay).toBe(false);
+    expect(fresh.page.routes).toEqual([]);
+
+    const replay = await runCapture({ "X-Idempotent-Replay": "true" });
+    expect("receipt" in replay && replay.receipt.idempotentReplay).toBe(true);
+    expect(replay.page.routes).toHaveLength(1);
+    expect(await replay.page.send("POST", url, {})).toBeNull();
+    expect(replay.sent).toHaveLength(1);
+
+    const invalid = await runCapture({ "x-idempotent-replay": "maybe" });
+    expect("error" in invalid && (invalid.error as Error).message).toBe(
+      "r14-ui-post:idempotent-replay-header-invalid",
+    );
+    expect(invalid.page.routes).toHaveLength(1);
+    expect(await invalid.page.send("POST", url, {})).toBeNull();
+    expect(invalid.sent).toHaveLength(1);
+  });
+});
+
+describe("R14 scanner cold-start 503 DOCUMENT_SCANNER_UNAVAILABLE upload retry", () => {
+  const shipped = compileActualStageB(
+    readFileSync(
+      resolve(
+        "tests/e2e/owned-referral-business-journey/owned-business.spec.ts",
+      ),
+      "utf8",
+    ),
+  );
+  const subId = "sub_scan_retry_001";
+  const uploadUrlPath = `/control-plane-proxy/fleet-partner/supply-submissions/${subId}/documents/upload-url`;
+  const contentPath = `/control-plane-proxy/fleet-partner/supply-submissions/${subId}/documents/content`;
+
+  it("retries 503 DOCUMENT_SCANNER_UNAVAILABLE within 60s, reuses intent, sends confirm POST once and completes Stage B", async () => {
+    let contentPuts = 0;
+    const waited: number[] = [];
+    const timeouts: Array<number | undefined> = [];
+    const run = await runActualStageBCaller(shipped, {
+      onWait: (ms) => waited.push(ms),
+      onWaitForResponse: (timeoutMs) => timeouts.push(timeoutMs),
+      serveOverride: async ({ method, path, submissionType }) => {
+        if (
+          method === "PUT" &&
+          submissionType === "profile_correction" &&
+          path.endsWith("/documents/content")
+        ) {
+          contentPuts++;
+          // Simulate ~27s cold start on the first document upload only.
+          if (contentPuts <= 27) {
+            return {
+              status: 503,
+              error: { code: "DOCUMENT_SCANNER_UNAVAILABLE" },
+            };
+          }
+          return { status: 200, data: {} };
+        }
+        return undefined;
+      },
+    });
+    expect(run.error).toBeUndefined();
+    expect(contentPuts).toBeGreaterThan(27);
+    expect(waited).toHaveLength(27);
+    expect(waited.every((ms) => ms === 1_000)).toBe(true);
+    // captureR14UiPost for upload confirm got the extended 60s + 15s budget.
+    expect(timeouts).toContain(R14_SCANNER_COLD_START_BUDGET_MS + 15_000);
+    // Draft create still sends exactly 1 POST per renewal type (3 total).
+    expect(run.draftPosts).toBe(3);
+    // Each required document sends exactly 1 upload-url intent and 1 confirm POST.
+    const uploadUrlPosts = run.sent.filter((item) =>
+      item.endsWith("/documents/upload-url"),
+    );
+    const confirmPosts = run.sent.filter((item) =>
+      item.endsWith("/documents/confirm"),
+    );
+    expect(uploadUrlPosts).toHaveLength(confirmPosts.length);
+    expect(confirmPosts).toHaveLength(R14_ALL_STAGE_A_DOC_TYPES.length);
+    expect(run.receipt.r14StageB).toMatchObject({
+      schema: R14_STAGE_B_SCHEMA,
+      renewedContractId,
+      renewedPolicyId,
+    });
+  });
+
+  it("still blocks a duplicate confirm POST sent after scanner cold-start recovery", async () => {
+    let contentPuts = 0;
+    const run = await runActualStageBCaller(shipped, {
+      doubleConfirmOnFirstUpload: true,
+      serveOverride: async ({ method, path, submissionType }) => {
+        if (
+          method === "PUT" &&
+          submissionType === "profile_correction" &&
+          path.endsWith("/documents/content")
+        ) {
+          contentPuts++;
+          if (contentPuts <= 2) {
+            return {
+              status: 503,
+              error: { code: "DOCUMENT_SCANNER_UNAVAILABLE" },
+            };
+          }
+          return { status: 200, data: {} };
+        }
+        return undefined;
+      },
+    });
+    expect((run.error as Error | undefined)?.message).toBe(
+      "r14-ui-post:duplicate-post-not-forwarded",
+    );
+    const confirmPosts = run.sent.filter((item) =>
+      item.endsWith("/documents/confirm"),
+    );
+    expect(confirmPosts).toHaveLength(1);
+    expect(run.receipt.r14StageB).toBeNull();
+  });
+
+  it.each([
+    {
+      label: "different 503 error code",
+      answer: { status: 503, error: { code: "SERVICE_UNAVAILABLE" } },
+      expectedError: "r14-ui-upload:content-put-503-not-scanner",
+    },
+    {
+      label: "503 missing error code",
+      answer: { status: 503, error: {} },
+      expectedError: "r14-ui-upload:content-put-503-not-scanner",
+    },
+    {
+      label: "503 non-JSON body",
+      answer: { status: 503, rawBody: "not-json" },
+      expectedError: "r14-ui-upload:content-put-503-not-scanner",
+    },
+    {
+      label: "non-503 status 500",
+      answer: { status: 500, error: { code: "DOCUMENT_SCANNER_UNAVAILABLE" } },
+      expectedError: "r14-ui-upload:content-put-rejected",
+    },
+  ])(
+    "fails immediately without retry on $label",
+    async ({ answer, expectedError }) => {
+      const sent: string[] = [];
+      let clicks = 0;
+      let waits = 0;
+      const page = createSimulatedPage(
+        async (method, path) => {
+          if (method === "PUT" && path === contentPath) {
+            if ("rawBody" in answer && answer.rawBody === "not-json") {
+              return { status: 503, rawBody: "{" };
+            }
+            return answer;
+          }
+          return { status: 200, data: {} };
+        },
+        sent,
+        { onWait: () => waits++ },
+      );
+      await expect(
+        clickUploadUntilScannerReady(
+          page as unknown as Page,
+          FLEET_ORIGIN,
+          subId,
+          async () => {
+            clicks++;
+            await page.send(
+              "PUT",
+              `${FLEET_ORIGIN}${contentPath}?objectKey=k`,
+              {},
+            );
+          },
+        ),
+      ).rejects.toThrow(expectedError);
+      expect(clicks).toBe(1);
+      expect(waits).toBe(0);
+      expect(
+        sent.filter((item) => item.endsWith("/documents/confirm")),
+      ).toEqual([]);
+    },
+  );
+
+  it("fails immediately when upload-url intent POST returns non-2xx", async () => {
+    const sent: string[] = [];
+    let clicks = 0;
+    let waits = 0;
+    const page = createSimulatedPage(
+      async (method, path) => {
+        if (method === "POST" && path === uploadUrlPath)
+          return {
+            status: 503,
+            error: { code: "DOCUMENT_SCANNER_UNAVAILABLE" },
+          };
+        return { status: 200, data: {} };
+      },
+      sent,
+      { onWait: () => waits++ },
+    );
+    await expect(
+      clickUploadUntilScannerReady(
+        page as unknown as Page,
+        FLEET_ORIGIN,
+        subId,
+        async () => {
+          clicks++;
+          await page.send("POST", `${FLEET_ORIGIN}${uploadUrlPath}`, {});
+        },
+      ),
+    ).rejects.toThrow("r14-ui-upload:upload-intent-rejected");
+    expect(clicks).toBe(1);
+    expect(waits).toBe(0);
+  });
+
+  it("fails when 503 DOCUMENT_SCANNER_UNAVAILABLE exceeds the 60s budget", async () => {
+    let clock = 0;
+    const waited: number[] = [];
+    let clicks = 0;
+    const sent: string[] = [];
+    const page = createSimulatedPage(async (method, path) => {
+      if (method === "PUT" && path === contentPath) {
+        return {
+          status: 503,
+          error: { code: "DOCUMENT_SCANNER_UNAVAILABLE" },
+        };
+      }
+      return { status: 200, data: {} };
+    }, sent);
+    await expect(
+      clickUploadUntilScannerReady(
+        page as unknown as Page,
+        FLEET_ORIGIN,
+        subId,
+        async () => {
+          clicks++;
+          await page.send(
+            "PUT",
+            `${FLEET_ORIGIN}${contentPath}?objectKey=k`,
+            {},
+          );
+        },
+        {
+          now: () => clock,
+          wait: async (ms) => {
+            waited.push(ms);
+            clock += ms;
+          },
+        },
+      ),
+    ).rejects.toThrow("r14-ui-upload:scanner-not-ready-within-budget");
+    // 60_000 ms budget with 1_000 ms delay stops at 60 attempts (59 waits).
+    expect(clicks).toBe(60);
+    expect(waited).toHaveLength(59);
+    expect(clock).toBe(59_000);
+    expect(sent.filter((item) => item.endsWith("/documents/confirm"))).toEqual(
+      [],
+    );
+  });
+
+  it("fails the full Stage B caller and seals confirm route when scanner stays 503 past 60s", async () => {
+    let virtualNow = 1_000_000;
+    const realNow = Date.now;
+    const spy = vi.spyOn(Date, "now").mockImplementation(() => virtualNow);
+    try {
+      const run = await runActualStageBCaller(shipped, {
+        onWait: (ms) => {
+          virtualNow += ms;
+        },
+        serveOverride: async ({ method, path, submissionType }) => {
+          if (
+            method === "PUT" &&
+            submissionType === "profile_correction" &&
+            path.endsWith("/documents/content")
+          ) {
+            return {
+              status: 503,
+              error: { code: "DOCUMENT_SCANNER_UNAVAILABLE" },
+            };
+          }
+          return undefined;
+        },
+      });
+      expect(run.error).toBeInstanceOf(JourneyFailure);
+      expect((run.error as JourneyFailure).stage).toBe(
+        "r14-ui-upload:scanner-not-ready-within-budget",
+      );
+      expect((run.error as JourneyFailure).status).toBe(503);
+      expect(
+        run.sent.filter((item) => item.endsWith("/documents/confirm")),
+      ).toEqual([]);
+      expect(run.receipt.r14StageB).toBeNull();
+      expect(run.receipt.completed).toBe(false);
+      // Confirm POST route remains sealed after failure.
+      expect(run.pages[0]!.routes).toHaveLength(1);
+      expect(run.events.map((event) => event.stage).slice(-4)).toEqual(
+        ORIGINAL_CLEANUP,
+      );
+    } finally {
+      spy.mockRestore();
+      expect(Date.now).toBe(realNow);
     }
   });
 });

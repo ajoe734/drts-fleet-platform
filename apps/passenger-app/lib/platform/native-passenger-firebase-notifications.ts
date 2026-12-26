@@ -32,6 +32,32 @@ type FirebaseContext = {
   messaging: ReturnType<NativePassengerFirebaseMessagingSDK["getMessaging"]>;
 };
 const registrationKey = "drts.passenger.push.v1";
+const PAYMENT_RECOVERY_REQUIRED_EVENT =
+  "passenger.payment_recovery_required.v1";
+const FOREGROUND_RIDE_ALERT = {
+  title: "乘車通知",
+  body: "請查看最新乘車資訊",
+} as const;
+const FOREGROUND_PAYMENT_ALERT = {
+  title: "付款通知",
+  body: "此行程付款需要處理，請查看行程",
+} as const;
+
+function foregroundAlertCopy(data: unknown): {
+  readonly title: string;
+  readonly body: string;
+} {
+  const event =
+    data &&
+    typeof data === "object" &&
+    !Array.isArray(data) &&
+    Object.prototype.hasOwnProperty.call(data, "event")
+      ? (data as Record<string, unknown>).event
+      : undefined;
+  return event === PAYMENT_RECOVERY_REQUIRED_EVENT
+    ? FOREGROUND_PAYMENT_ALERT
+    : FOREGROUND_RIDE_ALERT;
+}
 
 function nonempty(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
@@ -145,11 +171,12 @@ export function createNativePassengerFirebaseNotifications(
             sdk.onMessage(messaging, (message) => {
               if (!current(epoch) || clickListeners.size === 0) return;
               const recipients = [...clickListeners];
-              Alert.alert("乘車通知", "請查看最新乘車資訊", [
+              const alert = foregroundAlertCopy(message?.data);
+              Alert.alert(alert.title, alert.body, [
                 { text: "稍後", style: "cancel" },
                 {
                   text: "查看行程",
-                  onPress: () => emitClicks(message.data, epoch, recipients),
+                  onPress: () => emitClicks(message?.data, epoch, recipients),
                 },
               ]);
             }),

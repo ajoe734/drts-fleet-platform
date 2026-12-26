@@ -31,6 +31,7 @@ export interface PassengerAccountScreenProps {
     message: string;
     remoteRevocation?: NativePassengerLogoutResult["remoteRevocation"];
   }): void | Promise<void>;
+  onDeleteAccount(): Promise<void>;
   onAccountChanged?(account: PassengerAccount): void;
   policy?: {
     termsVersion: string;
@@ -40,7 +41,6 @@ export interface PassengerAccountScreenProps {
   demoOtpHint?: string;
   accountActions?: React.ReactNode;
   beforeSessionEnd?(): Promise<string>;
-  onSessionEndFailed?(): Promise<void>;
   oauth?: { browser: PassengerOAuthBrowserPort; callbackUri: string };
 }
 type Proof = { provider: "phone" | "email"; target: string; challenge: string };
@@ -79,12 +79,12 @@ export function PassengerAccountScreen({
   session,
   mode,
   onSignedOut,
+  onDeleteAccount,
   onAccountChanged,
   policy,
   demoOtpHint,
   accountActions,
   beforeSessionEnd,
-  onSessionEndFailed,
   oauth,
 }: PassengerAccountScreenProps) {
   const [account, setAccount] = useState<PassengerAccount | null>(null);
@@ -103,11 +103,9 @@ export function PassengerAccountScreen({
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [terminal, setTerminal] = useState<"deleted" | "logout" | null>(null);
-  const [cleanupPending, setCleanupPending] = useState(false);
+  const [terminal, setTerminal] = useState<"logout" | null>(null);
   const active = useRef(true);
   const running = useRef(false);
-  const sessionEndNotice = useRef("");
 
   function accept(next: PassengerAccount) {
     if (!active.current) return;
@@ -300,38 +298,12 @@ export function PassengerAccountScreen({
       }
     });
   }
-  async function finishDeletion() {
-    await session.clear();
-    const text = "帳號已刪除，本機登入資料已清除。" + sessionEndNotice.current;
-    if (active.current) {
-      setCleanupPending(false);
-      setNotice(text);
-    }
-    await onSignedOut({ reason: "deleted", message: text });
-  }
   async function removeAccount() {
     await run(async () => {
-      sessionEndNotice.current = (await beforeSessionEnd?.()) ?? "";
-      let result;
-      try {
-        result = await passenger.deleteAccount();
-      } catch (error) {
-        await onSessionEndFailed?.();
-        throw error;
-      }
-      if (!result.success) throw new Error("服務尚未確認帳號刪除，請重試。");
+      await onDeleteAccount();
       if (active.current) {
-        setTerminal("deleted");
-        setAccount(null);
         setConfirmDelete(false);
         setProof(null);
-        setCleanupPending(true);
-      }
-      try {
-        await finishDeletion();
-      } catch {
-        if (active.current)
-          setNotice("帳號已刪除；本機登入資料尚未清除，請重試清除。");
       }
     });
   }
@@ -345,10 +317,12 @@ export function PassengerAccountScreen({
         (result.remoteRevocation === "unconfirmed"
           ? "已清除本機登入；服務端撤銷尚未確認。"
           : "已登出，本機登入資料已清除。") + (pushMessage ?? "");
-      setTerminal("logout");
-      setAccount(null);
-      setProof(null);
-      setNotice(text);
+      if (active.current) {
+        setTerminal("logout");
+        setAccount(null);
+        setProof(null);
+        setNotice(text);
+      }
       await onSignedOut({
         reason: "logout",
         message: text,
@@ -395,11 +369,6 @@ export function PassengerAccountScreen({
         </Text>
       )}
       {!!notice && <Text testID="account-notice">{notice}</Text>}
-      {terminal === "deleted" &&
-        cleanupPending &&
-        action("account-retry-cleanup", "重試清除本機登入", () =>
-          run(finishDeletion),
-        )}
       {!terminal && (
         <>
           {accountActions}

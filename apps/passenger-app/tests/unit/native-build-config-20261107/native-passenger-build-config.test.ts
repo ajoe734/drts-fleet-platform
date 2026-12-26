@@ -284,6 +284,7 @@ describe("Passenger EAS connection check", () => {
   // Both sides implement the rule separately because the build check runs before
   // install. Every case goes through both, so they cannot drift apart unnoticed.
   const API_URL = "EXPO_PUBLIC_PASSENGER_API_BASE_URL";
+  const CALLBACK_URI = "EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI";
   const CALLBACK = "drtspassenger://oauth/callback";
   function checkBothSides(profile: string, apiBaseUrl: string) {
     return {
@@ -381,6 +382,58 @@ describe("Passenger EAS connection check", () => {
     },
   );
 
+  // The full list of cases runs through the build check and the API together in
+  // tests/unit/pax-oidc-login-20261009/passenger-oauth.test.ts.
+  describe.each(["configured-preview", "production"])(
+    "%s login callback rule",
+    (profile) => {
+      function checkCallback(callbackUri: string) {
+        return checkConnection({
+          ...LEGAL_ENVIRONMENT,
+          EAS_BUILD_PROFILE: profile,
+          EXPO_PUBLIC_PASSENGER_MODE: "configured",
+          [API_URL]: "https://api.example.invalid",
+          [CALLBACK_URI]: callbackUri,
+        });
+      }
+
+      it.each([
+        ["the payment return", "drtspassenger://payment-methods/return"],
+        [
+          "a web callback",
+          "https://leak-marker.example.invalid/auth/callback/google",
+        ],
+        ["another scheme", "leak-marker://auth/callback"],
+        ["a query", "drtspassenger://auth/callback?leak-marker"],
+      ])("rejects %s before any request", (_name, callbackUri) => {
+        const build = checkCallback(callbackUri);
+        expect(build.status).toBe(1);
+        expect(build.stderr).toContain(
+          `Error: Invalid Passenger App build configuration: ${CALLBACK_URI} `,
+        );
+        expect(build.stdout).toBe("");
+        expect(build.stderr).not.toMatch(
+          /leak-marker|example\.invalid|\w:\/\/(?:auth|payment)/,
+        );
+        expect(build.requests).toEqual([]);
+      });
+
+      it("accepts a login callback with spaces around it, as the App does", () => {
+        const callbackUri = ` ${CALLBACK} \t`;
+        const build = checkCallback(callbackUri);
+        expect(build.stderr).toBe("");
+        expect(build.status).toBe(0);
+        expect(
+          readNativePassengerBootstrapConfig({
+            mode: "configured",
+            apiBaseUrl: "https://api.example.invalid",
+            callbackUri,
+          }),
+        ).toMatchObject({ callbackUri: CALLBACK });
+      });
+    },
+  );
+
   describe("production API check", () => {
     function checkApi(
       answers: Partial<ApiAnswers>,
@@ -393,9 +446,24 @@ describe("Passenger EAS connection check", () => {
           EAS_BUILD_PROFILE: profile,
           EXPO_PUBLIC_PASSENGER_MODE: mode,
           [API_URL]: "https://leak-marker.example.invalid",
-          EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI: CALLBACK,
+          [CALLBACK_URI]: CALLBACK,
         },
         { ...PRODUCTION_API, ...answers },
+      );
+    }
+    function expectProblem(
+      build: ReturnType<typeof checkConnection>,
+      problem: string,
+      requestedPaths: string[],
+    ) {
+      expect(build.status).toBe(1);
+      expect(build.stdout).toBe("");
+      expect(build.stderr).toContain(`Error: ${problem}`);
+      expect(build.stderr).not.toMatch(
+        /leak-marker|example\.invalid|https?:|drtspassenger/,
+      );
+      expect(build.requests.map(({ url }) => new URL(url).pathname)).toEqual(
+        requestedPaths,
       );
     }
     function expectApiProblem(
@@ -403,13 +471,9 @@ describe("Passenger EAS connection check", () => {
       problem: string,
       requestedPaths: string[],
     ) {
-      expect(build.status).toBe(1);
-      expect(build.stdout).toBe("");
-      expect(build.stderr).toContain(
-        `Error: ${API_URL} failed the production API check: ${problem}`,
-      );
-      expect(build.stderr).not.toMatch(/leak-marker|example\.invalid|https?:/);
-      expect(build.requests.map(({ url }) => new URL(url).pathname)).toEqual(
+      expectProblem(
+        build,
+        `${API_URL} failed the production API check: ${problem}`,
         requestedPaths,
       );
     }
@@ -474,6 +538,75 @@ describe("Passenger EAS connection check", () => {
         [HEALTH_PATH, PROVIDERS_PATH],
       );
     });
+
+    // The API sends its field names in snake_case.
+    function checkProviders(providers: string[], callbacks?: unknown) {
+      return checkApi({
+        [PROVIDERS_PATH]: {
+          body: JSON.stringify({
+            data: { providers, native_callback_uris: callbacks },
+          }),
+        },
+      });
+    }
+
+    describe.each([
+      [["google"]],
+      [["facebook"]],
+      [["line"]],
+      [["email", "phone", "google"]],
+    ])("with the login providers %j", (providers) => {
+      it("passes when the API accepts the callback of the App", () => {
+        const build = checkProviders(providers, [
+          "drtspassenger://auth/callback",
+          CALLBACK,
+        ]);
+        expect(build.stderr).toBe("");
+        expect(build.status).toBe(0);
+        expect(build.requests.map(({ url, method }) => [method, url])).toEqual(
+          [HEALTH_PATH, PROVIDERS_PATH].map((path) => [
+            "GET",
+            `https://leak-marker.example.invalid${path}`,
+          ]),
+        );
+      });
+
+      it.each([
+        ["no callback", []],
+        ["only another callback", ["drtspassenger://auth/callback"]],
+        ["only a longer callback", [`${CALLBACK}/leak-marker`]],
+      ])("fails when the API accepts %s", (_name, callbacks) => {
+        const build = checkProviders(providers, callbacks);
+        expectProblem(build, `${CALLBACK_URI} is not accepted `, [
+          HEALTH_PATH,
+          PROVIDERS_PATH,
+        ]);
+        expect(build.stderr).toContain("OAUTH_REDIRECT_ALLOWLIST");
+      });
+
+      it.each([
+        ["not reported", undefined],
+        ["null", null],
+        ["text", CALLBACK],
+      ])("asks for a newer API when the callbacks are %s", (_name, value) => {
+        expectApiProblem(
+          checkProviders(providers, value),
+          `${PROVIDERS_PATH} does not report the native login callbacks it accepts; deploy an API version that reports them first.`,
+          [HEALTH_PATH, PROVIDERS_PATH],
+        );
+      });
+    });
+
+    it.each([[["email"]], [["phone"]], [["email", "phone"]]])(
+      "needs no callback when the login providers are %j",
+      (providers) => {
+        for (const callbacks of [undefined, []]) {
+          const build = checkProviders(providers, callbacks);
+          expect(build.stderr).toBe("");
+          expect(build.status).toBe(0);
+        }
+      },
+    );
 
     describe.each([
       [HEALTH_PATH, [HEALTH_PATH]],

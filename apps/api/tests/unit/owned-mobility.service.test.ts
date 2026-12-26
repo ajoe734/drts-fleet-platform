@@ -293,10 +293,10 @@ function createOwnedMobilityService(options?: {
     undefined, // tenantMaskedCallPort
     options?.geoService === null
       ? undefined
-      : options?.geoService ?? createEnterpriseGeoServiceStub(),
+      : (options?.geoService ?? createEnterpriseGeoServiceStub()),
     options?.fareRepository === null
       ? undefined
-      : options?.fareRepository ?? createEnterpriseFareRepositoryStub(),
+      : (options?.fareRepository ?? createEnterpriseFareRepositoryStub()),
   );
 
   if (
@@ -384,7 +384,7 @@ function createMultiTaxiFareProducerService(
     },
     driverRegistrationCredential: {
       driverId: "drv-demo-001",
-      effectiveUntil: "2027-01-01",
+      effectiveUntil: "2036-12-31",
       status: "verified_active",
       maskedDisplay: "RE***01",
       version: 3,
@@ -428,7 +428,7 @@ function createFareProducerOrder(
       serviceAreaCodes: ["TPE"],
       activeFareVersionId: options.activeFareVersionId ?? "fare-2026-001",
       effectiveFrom: "2026-01-01T00:00:00.000Z",
-      effectiveUntil: "2027-01-01T00:00:00.000Z",
+      effectiveUntil: "2036-12-31T23:59:59.000Z",
       createdAt: "2026-01-01T00:00:00.000Z",
       updatedAt: "2026-01-01T00:00:00.000Z",
     },
@@ -1164,7 +1164,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
   it("resolves sandbox fallback billing treatment from partner and tenant policy", async () => {
     const { service } = createOwnedMobilityService();
 
-    const booking = await service.createTenantBooking(
+    const booking = (await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: defaultReservationWindowStart(),
@@ -1174,7 +1174,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
         passenger: { name: "測試乘客", phone: "0911222333" },
       },
       "tenant-demo-001",
-    ) as { orderId: string };
+    )) as { orderId: string };
     const order = service
       .listOrders()
       .find((item) => item.orderId === booking.orderId);
@@ -1363,7 +1363,9 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     });
     const repository = {
       isEnabled: () => true,
-      persistChanges: vi.fn(() => pendingWrites),
+      persistChanges: vi.fn((changes?: { dispatchJobs?: unknown[] }) =>
+        changes?.dispatchJobs?.length ? pendingWrites : Promise.resolve(),
+      ),
       persistOrderWorkflow: vi.fn(async () => undefined),
       withTransaction: vi.fn(async (work: (tx: unknown) => Promise<unknown>) =>
         work({}),
@@ -1387,11 +1389,15 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       getVehicleDispatchability: () => vehicleDispatchable,
     });
 
-    const order = service.createPassengerOrder({
+    const order = await service.createPassengerOrder({
       pickup: { address: "Taipei Main Station" },
       dropoff: { address: "Taipei 101" },
       passenger: { name: "Test", phone: "0912345678" },
     });
+    expect(repository.withTransaction).toHaveBeenCalledTimes(1);
+    expect(repository.persistOrderWorkflow).toHaveBeenCalledTimes(1);
+    repository.withTransaction.mockClear();
+    repository.persistOrderWorkflow.mockClear();
     const dispatchResult = service.dispatchOrder(order.orderId, {
       mode: "auto",
     });
@@ -3819,7 +3825,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
         vehicleId === "vehicle-001" ? true : backupVehicleDispatchable,
     });
 
-    const order = service.createPassengerOrder({
+    const order = await service.createPassengerOrder({
       pickup: { address: "A" },
       dropoff: { address: "B" },
       passenger: { name: "Test", phone: "0911111111" },
@@ -4079,7 +4085,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
         serviceAreaCodes: ["TPE"],
         activeFareVersionId: "fare-001",
         effectiveFrom: "2026-01-01T00:00:00.000Z",
-        effectiveUntil: "2027-01-01T00:00:00.000Z",
+        effectiveUntil: "2036-12-31T23:59:59.000Z",
         createdAt: "2026-01-01T00:00:00.000Z",
         updatedAt: "2026-01-01T00:00:00.000Z",
       };
@@ -4116,7 +4122,9 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
           }),
           1,
         );
-        expect(service.getOrder(partnerBooking.orderId).aggregateVersion).toBe(2);
+        expect(service.getOrder(partnerBooking.orderId).aggregateVersion).toBe(
+          2,
+        );
         expect(repository.persistOrderWorkflow).toHaveBeenLastCalledWith(
           tx,
           expect.objectContaining({
@@ -5902,7 +5910,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       serviceAreaCodes: ["TPE"],
       activeFareVersionId: "fare-001",
       effectiveFrom: "2026-01-01T00:00:00.000Z",
-      effectiveUntil: "2027-01-01T00:00:00.000Z",
+      effectiveUntil: "2036-12-31T23:59:59.000Z",
       createdAt: "2026-01-01T00:00:00.000Z",
       updatedAt: "2026-01-01T00:00:00.000Z",
     };
@@ -5968,7 +5976,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       serviceAreaCodes: ["TPE"],
       activeFareVersionId: "fare-001",
       effectiveFrom: "2026-01-01T00:00:00.000Z",
-      effectiveUntil: "2027-01-01T00:00:00.000Z",
+      effectiveUntil: "2036-12-31T23:59:59.000Z",
       createdAt: "2026-01-01T00:00:00.000Z",
       updatedAt: "2026-01-01T00:00:00.000Z",
     };
@@ -6031,7 +6039,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       serviceAreaCodes: ["TPE"],
       activeFareVersionId: "fare-001",
       effectiveFrom: "2026-01-01T00:00:00.000Z",
-      effectiveUntil: "2027-01-01T00:00:00.000Z",
+      effectiveUntil: "2036-12-31T23:59:59.000Z",
       createdAt: "2026-01-01T00:00:00.000Z",
       updatedAt: "2026-01-01T00:00:00.000Z",
     };
@@ -6085,7 +6093,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       serviceAreaCodes: ["TPE"],
       activeFareVersionId: "fare-001",
       effectiveFrom: "2026-01-01T00:00:00.000Z",
-      effectiveUntil: "2027-01-01T00:00:00.000Z",
+      effectiveUntil: "2036-12-31T23:59:59.000Z",
       createdAt: "2026-01-01T00:00:00.000Z",
       updatedAt: "2026-01-01T00:00:00.000Z",
     };
@@ -6129,7 +6137,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       serviceAreaCodes: ["TPE"],
       activeFareVersionId: "fare-001",
       effectiveFrom: "2026-01-01T00:00:00.000Z",
-      effectiveUntil: "2027-01-01T00:00:00.000Z",
+      effectiveUntil: "2036-12-31T23:59:59.000Z",
       createdAt: "2026-01-01T00:00:00.000Z",
       updatedAt: "2026-01-01T00:00:00.000Z",
     };
@@ -6266,7 +6274,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       },
       driverRegistrationCredential: {
         driverId: "drv-demo-001",
-        effectiveUntil: "2027-01-01",
+        effectiveUntil: "2036-12-31",
         status: "verified_active",
         maskedDisplay: "RE***01",
         version: 3,
@@ -6281,7 +6289,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       serviceAreaCodes: ["TPE"],
       activeFareVersionId: "fare-001",
       effectiveFrom: "2026-01-01T00:00:00.000Z",
-      effectiveUntil: "2027-01-01T00:00:00.000Z",
+      effectiveUntil: "2036-12-31T23:59:59.000Z",
       createdAt: "2026-01-01T00:00:00.000Z",
       updatedAt: "2026-01-01T00:00:00.000Z",
     };
@@ -6343,7 +6351,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       serviceAreaCodes: ["TPE"],
       activeFareVersionId: "fare-001",
       effectiveFrom: "2026-01-01T00:00:00.000Z",
-      effectiveUntil: "2027-01-01T00:00:00.000Z",
+      effectiveUntil: "2036-12-31T23:59:59.000Z",
       createdAt: "2026-01-01T00:00:00.000Z",
       updatedAt: "2026-01-01T00:00:00.000Z",
     };
@@ -6587,7 +6595,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
           now: "2026-04-29T12:00:00.000Z",
           credential: {
             driverId: "drv-demo-001",
-            effectiveUntil: "2027-01-01",
+            effectiveUntil: "2036-12-31",
             status,
             maskedDisplay: "RE***01",
             version: 3,
@@ -6612,7 +6620,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       const credentialByDriver: Record<string, Record<string, unknown>> = {
         "drv-demo-001": {
           driverId: "drv-demo-001",
-          effectiveUntil: "2027-01-01",
+          effectiveUntil: "2036-12-31",
           status: "verified_active",
           maskedDisplay: "RE***01",
           version: 3,
@@ -6981,8 +6989,11 @@ describe("Queue-entry policy and dispatch semantics contracts", () => {
     }
   });
 
-  it("prevents transitions from terminal states", () => {
-    expect(RESERVATION_HOLD_VALID_TRANSITIONS.released).toHaveLength(0);
+  it("takes a released hold back only for the two no-supply outcomes", () => {
+    expect(RESERVATION_HOLD_VALID_TRANSITIONS.released).toEqual([
+      "redispatch_queue",
+      "exception_hold",
+    ]);
   });
 
   it("defines all exception hold reason codes", () => {
@@ -7418,7 +7429,7 @@ describe("P5-RATE-001: Fleet D assignment authority acceptance", () => {
   };
   const ACTIVE_CREDENTIAL = {
     driverId: "drv-demo-001",
-    effectiveUntil: "2027-01-01",
+    effectiveUntil: "2036-12-31",
     status: "verified_active",
     maskedDisplay: "RE***01",
     version: 3,
@@ -7743,11 +7754,11 @@ describe("UV-EXEC-004: owned-order UoW / CAS transaction primitives", () => {
     return caught as ApiRequestError;
   }
 
-  function buildVoiceOrderFixture(
+  async function buildVoiceOrderFixture(
     service: OwnedMobilityService,
     overrides: Record<string, unknown> = {},
   ) {
-    const created = service.createPassengerOrder({
+    const created = await service.createPassengerOrder({
       pickup: { address: "Voice pickup landmark" },
       dropoff: { address: "Voice dropoff landmark" },
       passenger: { name: "Voice Rider", phone: "0911000111" },
@@ -7763,7 +7774,7 @@ describe("UV-EXEC-004: owned-order UoW / CAS transaction primitives", () => {
 
   it("fails closed for createVoiceOrder when durable storage is not configured", async () => {
     const { service } = createOwnedMobilityService({ candidates: [] });
-    const order = buildVoiceOrderFixture(service);
+    const order = await buildVoiceOrderFixture(service);
 
     const error = await captureApiError(() =>
       service.createVoiceOrder(order, "test_create_voice_order"),
@@ -7774,7 +7785,7 @@ describe("UV-EXEC-004: owned-order UoW / CAS transaction primitives", () => {
 
   it("fails closed for commitVoiceOrderMutation when durable storage is not configured", async () => {
     const { service } = createOwnedMobilityService({ candidates: [] });
-    const order = buildVoiceOrderFixture(service);
+    const order = await buildVoiceOrderFixture(service);
 
     const error = await captureApiError(() =>
       service.commitVoiceOrderMutation(
@@ -7805,7 +7816,7 @@ describe("UV-EXEC-004: owned-order UoW / CAS transaction primitives", () => {
       candidates: [],
       repository: repository as never,
     });
-    const order = buildVoiceOrderFixture(service);
+    const order = await buildVoiceOrderFixture(service);
 
     const committed = await service.createVoiceOrder(
       order,
@@ -7841,7 +7852,7 @@ describe("UV-EXEC-004: owned-order UoW / CAS transaction primitives", () => {
       candidates: [],
       repository: repository as never,
     });
-    const order = buildVoiceOrderFixture(service);
+    const order = await buildVoiceOrderFixture(service);
 
     const error = await captureApiError(() =>
       service.createVoiceOrder(order, "test_create_voice_order"),
@@ -7888,7 +7899,7 @@ describe("UV-EXEC-004: owned-order UoW / CAS transaction primitives", () => {
       candidates: [],
       repository: repository as never,
     });
-    const seededOrder = buildVoiceOrderFixture(service);
+    const seededOrder = await buildVoiceOrderFixture(service);
 
     const result = await service.commitVoiceOrderMutation(
       seededOrder.orderId,
@@ -7931,7 +7942,7 @@ describe("UV-EXEC-004: owned-order UoW / CAS transaction primitives", () => {
       candidates: [],
       repository: repository as never,
     });
-    const seededOrder = buildVoiceOrderFixture(service);
+    const seededOrder = await buildVoiceOrderFixture(service);
     const beforeStatus = service.getOrder(seededOrder.orderId).status;
 
     const error = await captureApiError(() =>
@@ -7973,7 +7984,7 @@ describe("UV-EXEC-004: owned-order UoW / CAS transaction primitives", () => {
       candidates: [],
       repository: repository as never,
     });
-    const seededOrder = buildVoiceOrderFixture(service);
+    const seededOrder = await buildVoiceOrderFixture(service);
     const beforeStatus = service.getOrder(seededOrder.orderId).status;
 
     await expect(
@@ -10530,5 +10541,300 @@ describe("owned travel canonical waypoint visits", () => {
     const result = await controller.arrivePickup(taskId, arrive(1, 4), actor);
     expect(repository.loadOrderActionContext).toHaveBeenCalledWith({ taskId });
     expect(result.data.waypoints[1]?.arrivedAt).toBe(arrive(1, 4).arrivedAt);
+  });
+});
+
+describe("DEV-FIX-2F622F45761AA8DE: confirmation window alignment for ordinary_taxi vs multi_taxi_direct and enterprise_dispatch", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function makeScheduledOrderFixture(overrides: Partial<OwnedOrderRecord>) {
+    const startMs = Date.now() + 10 * 60_000;
+    const startIso = new Date(startMs).toISOString();
+    const endIso = new Date(startMs + 30 * 60_000).toISOString();
+    return {
+      ...buildOrderFixture({
+        orderId: `ord-win-${Math.random().toString(36).slice(2)}`,
+        orderSource: "phone",
+        dispatchSemantics: "reservation",
+        timingMode: "scheduled",
+        businessDispatchSubtype: null,
+        runtimeProfileCode: "ordinary_taxi",
+        serviceProductCode: "taxi_reservation",
+        reservationWindowStart: startIso,
+        reservationWindowEnd: endIso,
+        reservationHoldStatus: "requested",
+        reservationHoldId: "hold-win-test",
+        reservationHoldExpiresAt: endIso,
+        recordingId: "rec-win-test",
+        complianceFlags: ["recording_bound"],
+        status: "ready_for_dispatch",
+      }),
+      ...overrides,
+    } as OwnedOrderRecord;
+  }
+
+  it("escalates ordinary_taxi taxi_reservation at <= 30m and keeps multi_taxi_direct in redispatch_queue", async () => {
+    const baseNow = new Date("2026-12-26T08:00:00.000Z");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(baseNow);
+
+    const { service } = createOwnedMobilityService({ candidates: [] });
+    const ordinaryInside = makeScheduledOrderFixture({
+      orderId: "ord-ordinary-inside",
+      runtimeProfileCode: "ordinary_taxi",
+      serviceProductCode: "taxi_reservation",
+    });
+    const ordinaryExact = makeScheduledOrderFixture({
+      orderId: "ord-ordinary-exact",
+      runtimeProfileCode: "ordinary_taxi",
+      serviceProductCode: "taxi_reservation",
+      reservationWindowStart: new Date(
+        baseNow.getTime() + 30 * 60_000,
+      ).toISOString(),
+      reservationWindowEnd: new Date(
+        baseNow.getTime() + 60 * 60_000,
+      ).toISOString(),
+    });
+    const ordinaryOutside = makeScheduledOrderFixture({
+      orderId: "ord-ordinary-outside",
+      runtimeProfileCode: "ordinary_taxi",
+      serviceProductCode: "taxi_reservation",
+      reservationWindowStart: new Date(
+        baseNow.getTime() + 45 * 60_000,
+      ).toISOString(),
+      reservationWindowEnd: new Date(
+        baseNow.getTime() + 75 * 60_000,
+      ).toISOString(),
+    });
+    const multiTaxiInside = makeScheduledOrderFixture({
+      orderId: "ord-multi-inside",
+      runtimeProfileCode: "multi_taxi_direct",
+      serviceProductCode: "taxi_reservation",
+      operatingAuthorizationId: "auth-multi-test",
+    });
+    const enterpriseInside = makeScheduledOrderFixture({
+      orderId: "ord-enterprise-inside",
+      orderSource: "portal",
+      serviceBucket: "business_dispatch",
+      runtimeProfileCode: "business_dispatch",
+      serviceProductCode: "enterprise_dispatch",
+      businessDispatchSubtype: "enterprise_dispatch",
+    });
+    (service as unknown as { orders: OwnedOrderRecord[] }).orders = [
+      ordinaryInside,
+      ordinaryExact,
+      ordinaryOutside,
+      multiTaxiInside,
+      enterpriseInside,
+    ];
+
+    try {
+      await service.dispatchOrder(ordinaryInside.orderId, { mode: "auto" });
+      expect(service.getOrder(ordinaryInside.orderId)).toMatchObject({
+        status: "exception_hold",
+        reservationHoldStatus: "exception_hold",
+      });
+
+      await service.dispatchOrder(ordinaryExact.orderId, { mode: "auto" });
+      expect(service.getOrder(ordinaryExact.orderId)).toMatchObject({
+        status: "exception_hold",
+        reservationHoldStatus: "exception_hold",
+      });
+
+      await service.dispatchOrder(ordinaryOutside.orderId, { mode: "auto" });
+      expect(service.getOrder(ordinaryOutside.orderId)).toMatchObject({
+        status: "redispatch_required",
+        reservationHoldStatus: "redispatch_queue",
+        exceptionHold: null,
+      });
+
+      await service.dispatchOrder(multiTaxiInside.orderId, { mode: "auto" });
+      expect(service.getOrder(multiTaxiInside.orderId)).toMatchObject({
+        status: "redispatch_required",
+        reservationHoldStatus: "redispatch_queue",
+        exceptionHold: null,
+      });
+
+      await service.dispatchOrder(enterpriseInside.orderId, { mode: "auto" });
+      expect(service.getOrder(enterpriseInside.orderId)).toMatchObject({
+        status: "exception_hold",
+        reservationHoldStatus: "exception_hold",
+      });
+
+      // Advance so ordinaryOutside is 20m before pickup; multiTaxiInside stays unescalated.
+      vi.setSystemTime(baseNow.getTime() + 25 * 60_000);
+      const sweep = await service.runDispatchSchedulerSweep();
+      expect(sweep.reservationHoldEscalations).toBe(1);
+      expect(service.getOrder(ordinaryOutside.orderId)).toMatchObject({
+        status: "exception_hold",
+        reservationHoldStatus: "exception_hold",
+        exceptionHold: expect.objectContaining({
+          reasonCode: "confirmation_window_expired",
+        }),
+      });
+      expect(service.getOrder(multiTaxiInside.orderId)).toMatchObject({
+        status: "redispatch_required",
+        reservationHoldStatus: "redispatch_queue",
+        exceptionHold: null,
+      });
+    } finally {
+      await service.onModuleDestroy();
+    }
+  });
+
+  it("releases reservationHoldStatus from exception_hold on cancel and clears exception_hold_queue", async () => {
+    const baseNow = new Date("2026-12-26T08:00:00.000Z");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(baseNow);
+
+    const { service } = createOwnedMobilityService({ candidates: [] });
+    const order = makeScheduledOrderFixture({
+      orderId: "ord-cancel-exception-hold",
+      runtimeProfileCode: "ordinary_taxi",
+      serviceProductCode: "taxi_reservation",
+    });
+    (service as unknown as { orders: OwnedOrderRecord[] }).orders = [order];
+
+    try {
+      await service.dispatchOrder(order.orderId, { mode: "auto" });
+      expect(service.getOrder(order.orderId)).toMatchObject({
+        status: "exception_hold",
+        reservationHoldStatus: "exception_hold",
+        queueFamily: "exception_hold_queue",
+      });
+
+      const cancelled = await service.cancelOwnedOrder(order.orderId, {
+        reason: "passenger cancelled exception_hold reservation",
+      });
+      expect(cancelled).toMatchObject({
+        status: "cancelled",
+        reservationHoldStatus: "released",
+      });
+      expect(cancelled.queueFamily).not.toBe("exception_hold_queue");
+      expect(service.listDispatchTrace(order.orderId)).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            eventType: "reservation.hold.released",
+            details: expect.objectContaining({
+              reservationHoldId: order.reservationHoldId,
+              reason: "order_cancelled",
+            }),
+          }),
+        ]),
+      );
+      await expect(async () =>
+        service.dispatchOrder(order.orderId, { mode: "auto" }),
+      ).rejects.toMatchObject({ code: "ORDER_NOT_READY_FOR_DISPATCH" });
+    } finally {
+      await service.onModuleDestroy();
+    }
+  });
+
+  it("drains pendingWorkflowWrites in prepareOrderAction before reloading an order after resolveExceptionHold", async () => {
+    const baseNow = new Date("2026-12-26T08:00:00.000Z");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(baseNow);
+
+    const { service } = createOwnedMobilityService({ candidates: [] });
+    const order = makeScheduledOrderFixture({
+      orderId: "ord-prepare-drain-race",
+      runtimeProfileCode: "ordinary_taxi",
+      serviceProductCode: "taxi_reservation",
+    });
+    (service as unknown as { orders: OwnedOrderRecord[] }).orders = [order];
+
+    try {
+      await service.dispatchOrder(order.orderId, { mode: "auto" });
+      expect(service.getOrder(order.orderId)).toMatchObject({
+        status: "exception_hold",
+        reservationHoldStatus: "exception_hold",
+      });
+
+      let persistedOrder: OwnedOrderRecord = structuredClone(
+        service.getOrder(order.orderId)!,
+      );
+      let releasePersist!: () => void;
+      let loadCalledBeforePersistSettled = false;
+      let persistSettled = false;
+      const persistStarted = new Promise<void>((resolveStarted) => {
+        const mockRepo = {
+          isEnabled: () => true,
+          persistChanges: (changes: {
+            orders?: readonly OwnedOrderRecord[];
+          }) => {
+            resolveStarted();
+            return new Promise<void>((resolvePersist) => {
+              releasePersist = () => {
+                if (changes.orders?.[0]) {
+                  persistedOrder = structuredClone(changes.orders[0]);
+                }
+                persistSettled = true;
+                resolvePersist();
+              };
+            });
+          },
+          reportPersistenceFailure: vi.fn(),
+          loadOrderActionContext: vi.fn(async () => {
+            if (!persistSettled) {
+              loadCalledBeforePersistSettled = true;
+            }
+            return {
+              orders: [structuredClone(persistedOrder)],
+              dispatchJobs: [],
+              dispatchAttempts: [],
+              dispatchAssignments: [],
+              driverTasks: [],
+              dispatchTraceLogs: [],
+              passengerDisclosureSnapshots: [],
+            };
+          }),
+        };
+        (
+          service as unknown as { ownedMobilityRepository: unknown }
+        ).ownedMobilityRepository = mockRepo;
+      });
+
+      service.resolveExceptionHold(
+        order.orderId,
+        {
+          resolution: "release_to_dispatch",
+          operatorId: "ops-1",
+          reason: "manual supply ready",
+          traceId: "trace-drain-race",
+        },
+        {
+          authMode: "bootstrap_headers",
+          actorType: "ops_user",
+          actorId: "ops-1",
+          realm: "ops",
+          tenantId: null,
+          roleFamilies: ["ops"],
+          roles: ["ops_dispatcher"],
+          scopes: [],
+          requestId: "req-drain-race",
+        },
+      );
+
+      await persistStarted;
+      const prepPromise = service.prepareOrderAction({
+        orderId: order.orderId,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(loadCalledBeforePersistSettled).toBe(false);
+
+      releasePersist();
+      await prepPromise;
+
+      expect(loadCalledBeforePersistSettled).toBe(false);
+      expect(service.getOrder(order.orderId)).toMatchObject({
+        status: "ready_for_dispatch",
+        reservationHoldStatus: "requested",
+      });
+    } finally {
+      await service.onModuleDestroy();
+    }
   });
 });

@@ -27,13 +27,32 @@ import type { SpokenStop } from "../geo/voice-location.service";
 import { assertAutonomousServiceArea } from "../service-area/autonomous-service-area";
 import {
   canConfirmRebookStep,
+  recordRebookFailure,
   unsubmittedReplacement,
   abandonReplacement,
   abandonedRebookMessage,
   hasRebookAccess,
 } from "./voice-rebook-confirmation";
-import { isRebook, type RebookBinding } from "./voice-rebook-preflight";
+import {
+  isRebook,
+  rebookRefs,
+  type RebookBinding,
+} from "./voice-rebook-preflight";
+import { syncRebookFollowupAfterCreation } from "./rebooking/followup-transaction";
 import { VoiceEvidenceService } from "./voice-evidence.service";
+import { VoicePolicyService } from "./voice-policy.service";
+
+const KILL_SWITCH_REJECT_MESSAGE =
+  "目前已暫停自動語音服務，無法完成本次自動提交，請為乘客轉接真人客服或安排回撥。";
+
+function requiresKillSwitchCheck(proposal: VoiceProposalRecord): boolean {
+  return (
+    proposal.effect === "create_booking" ||
+    proposal.effect === "change_booking" ||
+    proposal.effect === "execute_policy_refund" ||
+    (proposal.effect === "cancel_booking" && isRebook(proposal))
+  );
+}
 
 const expiredRebookMessage =
   "原單已取消。重訂方案已過期，新單未提交也未建立。請查詢兩筆操作，並轉人工協助另訂，須重新確認。";
@@ -310,7 +329,84 @@ export class VoiceConfirmationService {
     @Optional()
     @Inject(VOICE_CONFIRMATION_ACCESS)
     private readonly access?: VoiceConfirmationAccess,
+    @Inject(VoicePolicyService)
+    private readonly policy: VoicePolicyService = new VoicePolicyService(),
   ) {}
+
+  /**
+   * The read runs inside its own savepoint. A failed statement aborts the
+   * whole PostgreSQL transaction, so swallowing the error alone would leave
+   * every later write failing with "current transaction is aborted" and lose
+   * the durable replacement-failure record after the original was cancelled.
+   * RELEASE keeps the FOR SHARE locks until the confirmation commits.
+   */
+  private async checkConfirmationKillSwitch(
+    tx: VoiceQueryExecutor,
+    session: VoiceSessionRecord,
+  ): Promise<{ allowed: boolean }> {
+    if (
+      !this.policy ||
+      typeof this.policy.assertCommandMutationAllowed !== "function"
+    ) {
+      return { allowed: false };
+    }
+    await tx.query("SAVEPOINT voice_kill_switch_check");
+    try {
+      const allowed = await this.readConfirmationKillSwitch(tx, session);
+      await tx.query("RELEASE SAVEPOINT voice_kill_switch_check");
+      return { allowed };
+    } catch {
+      await tx.query("ROLLBACK TO SAVEPOINT voice_kill_switch_check");
+      await tx.query("RELEASE SAVEPOINT voice_kill_switch_check");
+      return { allowed: false };
+    }
+  }
+
+  // Throws when a switch is active or its state cannot be read.
+  private async readConfirmationKillSwitch(
+    tx: VoiceQueryExecutor,
+    session: VoiceSessionRecord,
+  ): Promise<boolean> {
+    const lineId = session.lineBindingId?.trim();
+    if (!lineId) return false;
+    const scope = await this.repository.findResourceScopeById(
+      session.resourceScopeId,
+      tx,
+    );
+    const lineResult = await tx.query<{
+      line_binding_id: unknown;
+      dnis: unknown;
+      brand_id: unknown;
+    }>(
+      `SELECT line_binding_id, dnis, brand_id
+       FROM voice.line_binding
+       WHERE line_binding_id = $1 FOR SHARE`,
+      [lineId],
+    );
+    const lineRow = lineResult.rows[0];
+    if (!lineRow) return false;
+    const dnis =
+      typeof lineRow.dnis === "string" && lineRow.dnis.trim()
+        ? lineRow.dnis.trim()
+        : "";
+    const lineBrandId =
+      typeof lineRow.brand_id === "string" && lineRow.brand_id.trim()
+        ? lineRow.brand_id.trim()
+        : "";
+    const scopeBrandId =
+      typeof scope?.brandId === "string" && scope.brandId.trim()
+        ? scope.brandId.trim()
+        : "";
+    if (!dnis || (!scopeBrandId && !lineBrandId)) return false;
+    if (scopeBrandId && lineBrandId && scopeBrandId !== lineBrandId)
+      return false;
+    await this.policy.assertCommandMutationAllowed(tx, {
+      brandId: scopeBrandId || lineBrandId,
+      lineId,
+      dnis,
+    });
+    return true;
+  }
 
   private async authority(credential: string, fence: ConfirmationFence) {
     requireGate(
@@ -1197,444 +1293,571 @@ export class VoiceConfirmationService {
         expiry?: Record<string, unknown>;
       }
   > {
-    return this.repository.withTransaction(async (tx) => {
-      await tx.query(
-        "SELECT voice_session_id FROM voice.session WHERE voice_session_id = $1 FOR UPDATE",
-        [input.voiceSessionId],
-      );
-      const session = await this.repository.findSessionById(
-        input.voiceSessionId,
-        tx,
-      );
-      if (
-        !session ||
-        session.dialogState === "closed" ||
-        session.controlOwner !== "ai" ||
-        session.leaseEpoch !== input.trustedContext.leaseEpoch
-      ) {
-        return {
-          ok: false,
-          errorCode: "OWNER_CHANGED",
-          message: "Session control owner or lease changed.",
+    type PublicResult =
+      | {
+          ok: true;
+          status: "accepted" | "rejected" | "corrected" | "unclear";
+          confirmationId: string;
+          proposal: VoiceProposalRecord;
+          unsubmitted?: Record<string, unknown>;
+          executionResult?: T;
+          idempotentReplay?: boolean;
+          recoveredReceipt?: VoiceOperationReceiptView;
+        }
+      | {
+          ok: false;
+          errorCode: VoiceToolErrorCode;
+          message: string;
+          failedReplacement?: VoiceProposalRecord;
+          expiry?: Record<string, unknown>;
         };
-      }
-      const proposal = await this.repository.findProposalByRef(
-        input.proposalRef,
-        tx,
-      );
-      if (!proposal || proposal.voiceSessionId !== input.voiceSessionId) {
-        return {
-          ok: false,
-          errorCode: "RESOURCE_NOT_ACCESSIBLE",
-          message: "Proposal is not accessible in this session.",
-        };
-      }
-      if (
-        session.conversationMode === "handoff_wait" &&
-        proposal.effect !== "schedule_callback"
-      ) {
-        return {
-          ok: false,
-          errorCode: "HANDOFF_WAIT_ACTIVE",
-          message:
-            "Waiting for human handoff; cancel handoff before executing non-callback actions.",
-        };
-      }
-      if (
-        isRebook(proposal) &&
-        session.sessionVersion !== input.trustedContext.sessionVersion
-      ) {
-        return {
-          ok: false,
-          errorCode: "OWNER_CHANGED",
-          message: "通話版本已變更，請先查詢換車操作結果。",
-        };
-      }
-      // The operation is stored, also after the proposal's lifetime. No answer
-      // changes that. An unclear one reads its receipt just as a repeated
-      // confirm does. A rejection or correction cannot take it back.
-      if (proposal.status === "consumed" || proposal.status === "executed") {
-        if (input.decision === "reject" || input.decision === "correct")
+    type RebookKillSwitchSentinel = {
+      kind: "rebook_kill_switch_failed";
+      proposal: VoiceProposalRecord;
+      binding: RebookBinding;
+      cancellation: VoiceProposalRecord | null;
+      nextSessionVersion: number;
+    };
+
+    const txOutcome: PublicResult | RebookKillSwitchSentinel =
+      await this.repository.withTransaction(async (tx) => {
+        await tx.query(
+          "SELECT voice_session_id FROM voice.session WHERE voice_session_id = $1 FOR UPDATE",
+          [input.voiceSessionId],
+        );
+        const session = await this.repository.findSessionById(
+          input.voiceSessionId,
+          tx,
+        );
+        if (
+          !session ||
+          session.dialogState === "closed" ||
+          session.controlOwner !== "ai" ||
+          session.leaseEpoch !== input.trustedContext.leaseEpoch
+        ) {
           return {
             ok: false,
-            errorCode: "CONFIRMATION_NOT_ARMED",
-            message:
-              "This proposal was already submitted, and this answer did not cancel or change it. Check get_operation_status before telling the caller.",
+            errorCode: "OWNER_CHANGED",
+            message: "Session control owner or lease changed.",
           };
-        const recoveredReceipt =
-          await this.repository.findOperationReceiptByExecutionRef(
-            input.voiceSessionId,
-            proposal.operationRef,
-            tx,
-          );
-        if (recoveredReceipt && input.onConfirmed) {
-          if (isRebook(proposal)) {
-            const binding = proposal.payload?.rebook as
-              | RebookBinding
-              | undefined;
-            if (
-              !binding ||
-              binding.callId !== session.callId ||
-              binding.lease !== session.leaseEpoch ||
-              binding.identityGrantRef !== proposal.identityGrantRef ||
-              !input.authorizedOrderIds?.includes(binding.bookingRef) ||
-              !(await hasRebookAccess(
-                this.repository,
-                tx,
-                session,
-                binding,
-                input.trustedContext,
-              )) ||
-              recoveredReceipt.operationRef !== proposal.operationRef ||
-              recoveredReceipt.taskRef !== proposal.taskRef ||
-              recoveredReceipt.effect !== proposal.effect
-            ) {
-              return {
-                ok: false,
-                errorCode: "RESOURCE_NOT_ACCESSIBLE",
-                message: "無法核對本次換車操作收據。",
-              };
+        }
+        const proposal = await this.repository.findProposalByRef(
+          input.proposalRef,
+          tx,
+        );
+        if (!proposal || proposal.voiceSessionId !== input.voiceSessionId) {
+          return {
+            ok: false,
+            errorCode: "RESOURCE_NOT_ACCESSIBLE",
+            message: "Proposal is not accessible in this session.",
+          };
+        }
+        if (
+          session.conversationMode === "handoff_wait" &&
+          proposal.effect !== "schedule_callback"
+        ) {
+          return {
+            ok: false,
+            errorCode: "HANDOFF_WAIT_ACTIVE",
+            message:
+              "Waiting for human handoff; cancel handoff before executing non-callback actions.",
+          };
+        }
+        if (
+          isRebook(proposal) &&
+          session.sessionVersion !== input.trustedContext.sessionVersion
+        ) {
+          return {
+            ok: false,
+            errorCode: "OWNER_CHANGED",
+            message: "通話版本已變更，請先查詢換車操作結果。",
+          };
+        }
+        // The operation is stored, also after the proposal's lifetime. No answer
+        // changes that. An unclear one reads its receipt just as a repeated
+        // confirm does. A rejection or correction cannot take it back.
+        if (proposal.status === "consumed" || proposal.status === "executed") {
+          if (input.decision === "reject" || input.decision === "correct")
+            return {
+              ok: false,
+              errorCode: "CONFIRMATION_NOT_ARMED",
+              message:
+                "This proposal was already submitted, and this answer did not cancel or change it. Check get_operation_status before telling the caller.",
+            };
+          const recoveredReceipt =
+            await this.repository.findOperationReceiptByExecutionRef(
+              input.voiceSessionId,
+              proposal.operationRef,
+              tx,
+            );
+          if (recoveredReceipt && input.onConfirmed) {
+            if (isRebook(proposal)) {
+              const binding = proposal.payload?.rebook as
+                | RebookBinding
+                | undefined;
+              if (
+                !binding ||
+                binding.callId !== session.callId ||
+                binding.lease !== session.leaseEpoch ||
+                binding.identityGrantRef !== proposal.identityGrantRef ||
+                !input.authorizedOrderIds?.includes(binding.bookingRef) ||
+                !(await hasRebookAccess(
+                  this.repository,
+                  tx,
+                  session,
+                  binding,
+                  input.trustedContext,
+                )) ||
+                recoveredReceipt.operationRef !== proposal.operationRef ||
+                recoveredReceipt.taskRef !== proposal.taskRef ||
+                recoveredReceipt.effect !== proposal.effect
+              ) {
+                return {
+                  ok: false,
+                  errorCode: "RESOURCE_NOT_ACCESSIBLE",
+                  message: "無法核對本次換車操作收據。",
+                };
+              }
+              if (
+                proposal.effect === "create_booking" &&
+                recoveredReceipt.state === "failed" &&
+                recoveredReceipt.resourceRef === null
+              ) {
+                return {
+                  ok: false,
+                  errorCode: "CAPABILITY_UNAVAILABLE",
+                  message: "重訂失敗，請查詢兩筆操作結果。",
+                  failedReplacement: proposal,
+                };
+              }
+              if (
+                recoveredReceipt.state !== "succeeded" ||
+                !recoveredReceipt.resourceRef ||
+                (proposal.effect === "cancel_booking") !==
+                  (recoveredReceipt.resourceRef === binding.bookingRef)
+              ) {
+                return {
+                  ok: false,
+                  errorCode: "RESOURCE_NOT_ACCESSIBLE",
+                  message: "無法核對本次換車操作收據。",
+                };
+              }
             }
-            if (
-              proposal.effect === "create_booking" &&
-              recoveredReceipt.state === "failed" &&
-              recoveredReceipt.resourceRef === null
-            ) {
-              return {
-                ok: false,
-                errorCode: "CAPABILITY_UNAVAILABLE",
-                message: "重訂失敗，請查詢兩筆操作結果。",
-                failedReplacement: proposal,
-              };
-            }
-            if (
-              recoveredReceipt.state !== "succeeded" ||
-              !recoveredReceipt.resourceRef ||
-              (proposal.effect === "cancel_booking") !==
-                (recoveredReceipt.resourceRef === binding.bookingRef)
-            ) {
-              return {
-                ok: false,
-                errorCode: "RESOURCE_NOT_ACCESSIBLE",
-                message: "無法核對本次換車操作收據。",
-              };
-            }
-          }
-          const priorConfirmation = await tx.query<{
-            confirmation_id: string;
-          }>(
-            `SELECT confirmation_id
+            const priorConfirmation = await tx.query<{
+              confirmation_id: string;
+            }>(
+              `SELECT confirmation_id
              FROM voice.confirmation
              WHERE voice_session_id = $1 AND proposal_id = $2
              ORDER BY created_at DESC
              LIMIT 1`,
-            [input.voiceSessionId, proposal.proposalId],
-          );
+              [input.voiceSessionId, proposal.proposalId],
+            );
+            return {
+              ok: true,
+              status: "accepted",
+              confirmationId:
+                priorConfirmation.rows[0]?.confirmation_id ??
+                proposal.proposalId,
+              proposal,
+              idempotentReplay: true,
+              recoveredReceipt,
+            };
+          }
           return {
-            ok: true,
-            status: "accepted",
-            confirmationId:
-              priorConfirmation.rows[0]?.confirmation_id ?? proposal.proposalId,
-            proposal,
-            idempotentReplay: true,
-            recoveredReceipt,
+            ok: false,
+            errorCode: "OPERATION_PENDING",
+            message:
+              "Proposal was already consumed; reconcile operation status via get_operation_status.",
           };
         }
-        return {
+        const revoked = {
           ok: false,
-          errorCode: "OPERATION_PENDING",
+          errorCode: "NEWER_INPUT_PENDING",
           message:
-            "Proposal was already consumed; reconcile operation status via get_operation_status.",
-        };
-      }
-      const revoked = {
-        ok: false,
-        errorCode: "NEWER_INPUT_PENDING",
-        message:
-          "Confirmation decision was revoked before transaction acceptance.",
-      } as const;
-      if (input.decision === "confirm") {
-        if (input.signal?.aborted) return revoked;
-        // The session lock serializes presentation, but a separate writer
-        // can still hold the answer row. Wait here, before checking expiry
-        // and reading the active slot, so the consuming UPDATE cannot be
-        // the first attempt to acquire that row after the final abort check.
-        await tx.query(
-          `SELECT confirmation_id FROM voice.confirmation
+            "Confirmation decision was revoked before transaction acceptance.",
+        } as const;
+        if (input.decision === "confirm") {
+          if (input.signal?.aborted) return revoked;
+          // The session lock serializes presentation, but a separate writer
+          // can still hold the answer row. Wait here, before checking expiry
+          // and reading the active slot, so the consuming UPDATE cannot be
+          // the first attempt to acquire that row after the final abort check.
+          await tx.query(
+            `SELECT confirmation_id FROM voice.confirmation
            WHERE voice_session_id = $1 AND proposal_id = $2
              AND state = 'awaiting_answer'
            FOR UPDATE`,
-          [input.voiceSessionId, proposal.proposalId],
-        );
-        if (input.signal?.aborted) return revoked;
-      }
-      if (
-        Date.parse(proposal.expiresAt) <= Date.now() ||
-        (isRebook(proposal) && proposal.status === "invalidated")
-      ) {
-        const expiry = await unsubmittedReplacement(
-          this.repository,
-          tx,
-          session,
-          proposal,
-          input,
-          "retire",
-        );
-        if (!isRebook(proposal))
-          await this.repository.updateProposalStatus(
-            proposal.proposalId,
-            "expired",
-            tx,
+            [input.voiceSessionId, proposal.proposalId],
           );
-        return {
-          ok: false,
-          errorCode: "PROPOSAL_EXPIRED",
-          message: expiry
-            ? proposal.status === "invalidated"
-              ? abandonedRebookMessage
-              : expiredRebookMessage
-            : "Proposal expired before confirmation.",
-          ...(expiry ? { expiry } : {}),
-        };
-      }
-
-      const active = await this.repository.findActiveSessionConfirmation(
-        input.voiceSessionId,
-        tx,
-      );
-      if (
-        !active ||
-        active.proposalId !== proposal.proposalId ||
-        active.confirmationPurpose !== proposal.confirmationPurpose
-      ) {
-        return {
-          ok: false,
-          errorCode: "CONFIRMATION_NOT_ARMED",
-          message:
-            !active &&
-            proposal.status === "prepared" &&
-            Date.parse(proposal.expiresAt) > Date.now()
-              ? "The system has not played the official summary for this confirmation. If the caller wants to proceed, call present_confirmation with the same proposal_ref. Do not read the summary yourself, search for locations again, or prepare a new proposal."
-              : "This proposal is not the active confirmation target.",
-        };
-      }
-
-      if (input.decision === "unclear") {
-        return {
-          ok: true,
-          status: "unclear",
-          confirmationId: active.confirmationId,
-          proposal,
-        };
-      }
-
-      if (input.decision === "reject" || input.decision === "correct") {
-        const endingReplacement =
-          proposal.effect === "create_booking" && isRebook(proposal);
-        if (endingReplacement) {
-          if (input.signal?.aborted || session.pendingInput) return revoked;
-          if (
-            active.state !== "awaiting_answer" ||
-            !(await canConfirmRebookStep(
-              this.repository,
-              tx,
-              session,
-              proposal,
-              input,
-              active,
-            ))
-          ) {
-            return {
-              ok: false,
-              errorCode: "CONFIRMATION_NOT_ARMED",
-              message: "無法核對換車授權、取消收據或本次更正回答。",
-            };
-          }
           if (input.signal?.aborted) return revoked;
         }
-        await tx.query(
-          `UPDATE voice.confirmation
+        if (
+          Date.parse(proposal.expiresAt) <= Date.now() ||
+          (isRebook(proposal) && proposal.status === "invalidated")
+        ) {
+          const expiry = await unsubmittedReplacement(
+            this.repository,
+            tx,
+            session,
+            proposal,
+            input,
+            "retire",
+          );
+          if (!isRebook(proposal))
+            await this.repository.updateProposalStatus(
+              proposal.proposalId,
+              "expired",
+              tx,
+            );
+          return {
+            ok: false,
+            errorCode: "PROPOSAL_EXPIRED",
+            message: expiry
+              ? proposal.status === "invalidated"
+                ? abandonedRebookMessage
+                : expiredRebookMessage
+              : "Proposal expired before confirmation.",
+            ...(expiry ? { expiry } : {}),
+          };
+        }
+
+        const active = await this.repository.findActiveSessionConfirmation(
+          input.voiceSessionId,
+          tx,
+        );
+        if (
+          !active ||
+          active.proposalId !== proposal.proposalId ||
+          active.confirmationPurpose !== proposal.confirmationPurpose
+        ) {
+          return {
+            ok: false,
+            errorCode: "CONFIRMATION_NOT_ARMED",
+            message:
+              !active &&
+              proposal.status === "prepared" &&
+              Date.parse(proposal.expiresAt) > Date.now()
+                ? "The system has not played the official summary for this confirmation. If the caller wants to proceed, call present_confirmation with the same proposal_ref. Do not read the summary yourself, search for locations again, or prepare a new proposal."
+                : "This proposal is not the active confirmation target.",
+          };
+        }
+
+        if (input.decision === "unclear") {
+          return {
+            ok: true,
+            status: "unclear",
+            confirmationId: active.confirmationId,
+            proposal,
+          };
+        }
+
+        if (input.decision === "reject" || input.decision === "correct") {
+          const endingReplacement =
+            proposal.effect === "create_booking" && isRebook(proposal);
+          if (endingReplacement) {
+            if (input.signal?.aborted || session.pendingInput) return revoked;
+            if (
+              active.state !== "awaiting_answer" ||
+              !(await canConfirmRebookStep(
+                this.repository,
+                tx,
+                session,
+                proposal,
+                input,
+                active,
+              ))
+            ) {
+              return {
+                ok: false,
+                errorCode: "CONFIRMATION_NOT_ARMED",
+                message: "無法核對換車授權、取消收據或本次更正回答。",
+              };
+            }
+            if (input.signal?.aborted) return revoked;
+          }
+          await tx.query(
+            `UPDATE voice.confirmation
            SET state = 'invalidated', decision = $2,
                source_utterance_refs = $3::jsonb
            WHERE confirmation_id = $1`,
-          [
-            active.confirmationId,
-            input.decision,
-            JSON.stringify(input.trustedContext.sourceUtteranceRefs),
-          ],
-        );
-        await this.repository.updateProposalStatus(
-          proposal.proposalId,
-          endingReplacement || input.decision === "correct"
-            ? "invalidated"
-            : "prepared",
-          tx,
-        );
-        await tx.query(
-          `UPDATE voice.session
+            [
+              active.confirmationId,
+              input.decision,
+              JSON.stringify(input.trustedContext.sourceUtteranceRefs),
+            ],
+          );
+          await this.repository.updateProposalStatus(
+            proposal.proposalId,
+            endingReplacement || input.decision === "correct"
+              ? "invalidated"
+              : "prepared",
+            tx,
+          );
+          await tx.query(
+            `UPDATE voice.session
            SET confirmation_state = 'invalidated',
                active_confirmation_id = NULL,
                session_version = session_version + 1
            WHERE voice_session_id = $1`,
-          [input.voiceSessionId],
+            [input.voiceSessionId],
+          );
+          return {
+            ok: true,
+            status: input.decision === "correct" ? "corrected" : "rejected",
+            ...(endingReplacement
+              ? {
+                  unsubmitted: await abandonReplacement(
+                    this.repository,
+                    tx,
+                    proposal,
+                    input.trustedContext.executionRef,
+                    input.decision,
+                  ),
+                }
+              : {}),
+            confirmationId: active.confirmationId,
+            proposal,
+          };
+        }
+
+        // decision === "confirm": enforce readback completed, causal utterance,
+        // and no newer caller input arrived before acceptance.
+        if (active.state === "readback_playing") {
+          return {
+            ok: false,
+            errorCode: "CONFIRMATION_NOT_ARMED",
+            message: "Authoritative summary playback has not finished yet.",
+          };
+        }
+        if (active.state !== "awaiting_answer") {
+          return {
+            ok: false,
+            errorCode: "CONFIRMATION_NOT_ARMED",
+            message: "Confirmation slot is not awaiting an answer.",
+          };
+        }
+        if (input.trustedContext.sourceUtteranceRefs.length === 0) {
+          return {
+            ok: false,
+            errorCode: "CONFIRMATION_SOURCE_AMBIGUOUS",
+            message:
+              "Caller speech source reference is missing for confirmation.",
+          };
+        }
+        if (
+          !(await canConfirmRebookStep(
+            this.repository,
+            tx,
+            session,
+            proposal,
+            input,
+            active,
+          ))
+        ) {
+          return {
+            ok: false,
+            errorCode: "CAPABILITY_UNAVAILABLE",
+            message: "缺少有效換車方案、授權或本次覆誦後的獨立確認。",
+          };
+        }
+
+        if (
+          session.pendingInput ||
+          input.trustedContext.inputEpoch !== session.inputEpoch
+        ) {
+          return {
+            ok: false,
+            errorCode: "NEWER_INPUT_PENDING",
+            message: "A newer caller utterance arrived before confirmation.",
+          };
+        }
+        // R03 F02: epoch is a concurrency fence, not proof of speech onset.
+        // Only the authenticated worker can attest local non-echo caller speech
+        // after this exact completed playback. The gateway strips model args
+        // from trustedContext; missing/legacy metadata must be replayed.
+        const armedAtInputEpoch =
+          active.evidence && typeof active.evidence === "object"
+            ? (active.evidence as Record<string, unknown>).armedAtInputEpoch
+            : undefined;
+        const evidence = nativeConfirmationUtteranceSchema.safeParse(
+          input.trustedContext.confirmationUtterance,
         );
-        return {
-          ok: true,
-          status: input.decision === "correct" ? "corrected" : "rejected",
-          ...(endingReplacement
-            ? {
-                unsubmitted: await abandonReplacement(
-                  this.repository,
-                  tx,
-                  proposal,
-                  input.trustedContext.executionRef,
-                  input.decision,
-                ),
-              }
-            : {}),
-          confirmationId: active.confirmationId,
-          proposal,
-        };
-      }
+        if (
+          typeof armedAtInputEpoch !== "number" ||
+          !Number.isSafeInteger(armedAtInputEpoch) ||
+          armedAtInputEpoch < 0 ||
+          armedAtInputEpoch > session.inputEpoch ||
+          !evidence.success ||
+          evidence.data.echoFiltered !== true ||
+          evidence.data.callerLegId !== input.voiceSessionId ||
+          input.trustedContext.voiceSessionId !== input.voiceSessionId ||
+          evidence.data.confirmationId !== active.confirmationId ||
+          evidence.data.providerResponseId !==
+            input.trustedContext.providerResponseId ||
+          evidence.data.providerCallId !==
+            input.trustedContext.providerCallId ||
+          input.trustedContext.sourceUtteranceRefs.length !== 1 ||
+          input.trustedContext.sourceUtteranceRefs[0] !==
+            evidence.data.sourceUtteranceRef ||
+          evidence.data.startedAfterPlaybackSeq !==
+            active.armedAfterPlaybackSeq ||
+          evidence.data.playbackGeneration !== active.playbackGeneration
+        ) {
+          return {
+            ok: false,
+            errorCode: "CONFIRMATION_SOURCE_AMBIGUOUS",
+            message:
+              "Trusted post-readback caller evidence is missing or invalid; replay the confirmation summary before accepting.",
+          };
+        }
 
-      // decision === "confirm": enforce readback completed, causal utterance,
-      // and no newer caller input arrived before acceptance.
-      if (active.state === "readback_playing") {
-        return {
-          ok: false,
-          errorCode: "CONFIRMATION_NOT_ARMED",
-          message: "Authoritative summary playback has not finished yet.",
-        };
-      }
-      if (active.state !== "awaiting_answer") {
-        return {
-          ok: false,
-          errorCode: "CONFIRMATION_NOT_ARMED",
-          message: "Confirmation slot is not awaiting an answer.",
-        };
-      }
-      if (input.trustedContext.sourceUtteranceRefs.length === 0) {
-        return {
-          ok: false,
-          errorCode: "CONFIRMATION_SOURCE_AMBIGUOUS",
-          message:
-            "Caller speech source reference is missing for confirmation.",
-        };
-      }
-      if (
-        !(await canConfirmRebookStep(
-          this.repository,
-          tx,
-          session,
-          proposal,
-          input,
-          active,
-        ))
-      ) {
-        return {
-          ok: false,
-          errorCode: "CAPABILITY_UNAVAILABLE",
-          message: "缺少有效換車方案、授權或本次覆誦後的獨立確認。",
-        };
-      }
+        if (input.signal?.aborted) return revoked;
 
-      if (
-        session.pendingInput ||
-        input.trustedContext.inputEpoch !== session.inputEpoch
-      ) {
-        return {
-          ok: false,
-          errorCode: "NEWER_INPUT_PENDING",
-          message: "A newer caller utterance arrived before confirmation.",
-        };
-      }
-      // R03 F02: epoch is a concurrency fence, not proof of speech onset.
-      // Only the authenticated worker can attest local non-echo caller speech
-      // after this exact completed playback. The gateway strips model args
-      // from trustedContext; missing/legacy metadata must be replayed.
-      const armedAtInputEpoch =
-        active.evidence && typeof active.evidence === "object"
-          ? (active.evidence as Record<string, unknown>).armedAtInputEpoch
-          : undefined;
-      const evidence = nativeConfirmationUtteranceSchema.safeParse(
-        input.trustedContext.confirmationUtterance,
-      );
-      if (
-        typeof armedAtInputEpoch !== "number" ||
-        !Number.isSafeInteger(armedAtInputEpoch) ||
-        armedAtInputEpoch < 0 ||
-        armedAtInputEpoch > session.inputEpoch ||
-        !evidence.success ||
-        evidence.data.echoFiltered !== true ||
-        evidence.data.callerLegId !== input.voiceSessionId ||
-        input.trustedContext.voiceSessionId !== input.voiceSessionId ||
-        evidence.data.confirmationId !== active.confirmationId ||
-        evidence.data.providerResponseId !==
-          input.trustedContext.providerResponseId ||
-        evidence.data.providerCallId !== input.trustedContext.providerCallId ||
-        input.trustedContext.sourceUtteranceRefs.length !== 1 ||
-        input.trustedContext.sourceUtteranceRefs[0] !==
-          evidence.data.sourceUtteranceRef ||
-        evidence.data.startedAfterPlaybackSeq !==
-          active.armedAfterPlaybackSeq ||
-        evidence.data.playbackGeneration !== active.playbackGeneration
-      ) {
-        return {
-          ok: false,
-          errorCode: "CONFIRMATION_SOURCE_AMBIGUOUS",
-          message:
-            "Trusted post-readback caller evidence is missing or invalid; replay the confirmation summary before accepting.",
-        };
-      }
+        if (requiresKillSwitchCheck(proposal)) {
+          const ks = await this.checkConfirmationKillSwitch(tx, session);
+          if (!ks.allowed) {
+            if (proposal.effect === "create_booking" && isRebook(proposal)) {
+              const binding = proposal.payload.rebook as RebookBinding;
+              const refs = rebookRefs(binding.attemptRef);
+              const confirmedAt = new Date().toISOString();
+              await tx.query(
+                `UPDATE voice.confirmation
+               SET state = 'consumed',
+                   decision = 'confirm',
+                   source_utterance_refs = $2::jsonb,
+                   evidence = evidence || $4::jsonb,
+                   confirmed_at = $3
+               WHERE confirmation_id = $1`,
+                [
+                  active.confirmationId,
+                  JSON.stringify(input.trustedContext.sourceUtteranceRefs),
+                  confirmedAt,
+                  JSON.stringify({
+                    confirmationUtterance:
+                      input.trustedContext.confirmationUtterance,
+                  }),
+                ],
+              );
+              await this.repository.updateProposalStatus(
+                proposal.proposalId,
+                "consumed",
+                tx,
+              );
+              await tx.query(
+                `UPDATE voice.session
+               SET confirmation_state = 'consumed',
+                   active_confirmation_id = NULL,
+                   session_version = session_version + 1
+               WHERE voice_session_id = $1`,
+                [input.voiceSessionId],
+              );
+              await recordRebookFailure(
+                this.repository,
+                tx,
+                proposal,
+                input.trustedContext.executionRef,
+                "CAPABILITY_UNAVAILABLE",
+                {
+                  original_booking_ref: binding.bookingRef,
+                  operation_ref: proposal.operationRef,
+                  original_status: "cancelled",
+                  cancellation_operation_ref: refs.cancelOp,
+                },
+                "failed",
+              );
+              const cancellation = await this.repository.findProposalByRef(
+                refs.cancel,
+                tx,
+              );
+              return {
+                kind: "rebook_kill_switch_failed" as const,
+                proposal,
+                binding,
+                cancellation,
+                nextSessionVersion: session.sessionVersion + 1,
+              };
+            }
+            return {
+              ok: false,
+              errorCode: "CAPABILITY_UNAVAILABLE",
+              message: KILL_SWITCH_REJECT_MESSAGE,
+            };
+          }
+        }
 
-      if (input.signal?.aborted) return revoked;
-
-      const confirmedAt = new Date().toISOString();
-      await tx.query(
-        `UPDATE voice.confirmation
+        const confirmedAt = new Date().toISOString();
+        await tx.query(
+          `UPDATE voice.confirmation
          SET state = 'consumed',
              decision = 'confirm',
              source_utterance_refs = $2::jsonb,
              evidence = evidence || $4::jsonb,
              confirmed_at = $3
          WHERE confirmation_id = $1`,
-        [
-          active.confirmationId,
-          JSON.stringify(input.trustedContext.sourceUtteranceRefs),
-          confirmedAt,
-          JSON.stringify(
-            isRebook(proposal)
-              ? {
-                  confirmationUtterance:
-                    input.trustedContext.confirmationUtterance,
-                }
-              : {},
-          ),
-        ],
-      );
-      await this.repository.updateProposalStatus(
-        proposal.proposalId,
-        "consumed",
-        tx,
-      );
-      await tx.query(
-        `UPDATE voice.session
+          [
+            active.confirmationId,
+            JSON.stringify(input.trustedContext.sourceUtteranceRefs),
+            confirmedAt,
+            JSON.stringify(
+              isRebook(proposal)
+                ? {
+                    confirmationUtterance:
+                      input.trustedContext.confirmationUtterance,
+                  }
+                : {},
+            ),
+          ],
+        );
+        await this.repository.updateProposalStatus(
+          proposal.proposalId,
+          "consumed",
+          tx,
+        );
+        await tx.query(
+          `UPDATE voice.session
          SET confirmation_state = 'consumed',
              active_confirmation_id = NULL,
              session_version = session_version + 1
          WHERE voice_session_id = $1`,
-        [input.voiceSessionId],
-      );
-      const executionResult = input.onConfirmed
-        ? await input.onConfirmed(tx, proposal, active.confirmationId)
-        : undefined;
+          [input.voiceSessionId],
+        );
+        const executionResult = input.onConfirmed
+          ? await input.onConfirmed(tx, proposal, active.confirmationId)
+          : undefined;
+        return {
+          ok: true,
+          status: "accepted",
+          confirmationId: active.confirmationId,
+          proposal,
+          ...(executionResult !== undefined ? { executionResult } : {}),
+        };
+      });
+
+    if ("kind" in txOutcome) {
+      const tracking = txOutcome.cancellation
+        ? await syncRebookFollowupAfterCreation(
+            this.repository,
+            {
+              ...input.trustedContext,
+              sessionVersion: txOutcome.nextSessionVersion,
+            },
+            {
+              binding: txOutcome.binding,
+              cancellation: txOutcome.cancellation,
+              creation: txOutcome.proposal,
+            },
+          ).catch(() => null)
+        : null;
       return {
-        ok: true,
-        status: "accepted",
-        confirmationId: active.confirmationId,
-        proposal,
-        ...(executionResult !== undefined ? { executionResult } : {}),
+        ok: false,
+        errorCode: "CAPABILITY_UNAVAILABLE",
+        message: tracking?.response.message
+          ? `${tracking.response.message}目前已暫停自動語音建單，請轉接真人客服或安排回撥協助處理。`
+          : "原訂單已取消。目前已暫停自動語音建單，新訂單未建立，請查詢兩筆操作並轉接真人客服或安排回撥協助處理。",
+        failedReplacement: txOutcome.proposal,
       };
-    });
+    }
+    return txOutcome;
   }
 }

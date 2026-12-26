@@ -14,7 +14,17 @@ import {
   pcm16LeToUlaw,
   ulawToPcm16Le,
 } from "../sip-to-llm-sim/audio-synth.mjs";
+import { verifyCandidateReceipts } from "./candidate-receipts.mjs";
+import { buildOfflinePlan, discoverOfflineFiles } from "./discovery.mjs";
 import { verifyMediaReceipt } from "./media-receipt.mjs";
+import {
+  encodeOfflineReceipt,
+  verifyOfflineReceipt,
+} from "./offline-receipt.mjs";
+import {
+  collectNodeTestIdentities,
+  collectVitestTestIdentities,
+} from "./offline-results.mjs";
 import { verifyPostgisReceipt } from "./postgis-receipt.mjs";
 
 const offline = () => assert.fail("unexpected network activity");
@@ -166,9 +176,9 @@ function mediaFixture(t, { sha = candidateSha, reverse } = {}) {
     candidate_sha: sha,
     ua_version: "2.17",
     pbx_package_sha256:
-      "77a9f65f480c41d05183e7b51cb77bfdb9313c67712ce746161cbbf42964baa7",
+      "778615daaa40e3e26dbf7d85e758fb3d6e4b86496fb0458bcd998213c67e54b6",
     pbx_package_manifest_sha256:
-      "38b941471bc23900be82f14260be7a832360c8ea822aad417d6a07eb173dbdbb",
+      "be4d453789ac736f162260d6fea869b48a1819c2fe47137fa64c8c924a122958",
     timerfd_sha256:
       "6f23b7da49173766de39cfb99009ea89a4f59ba22091501624fef0b0b4d2ada9",
     mode: "no-return",
@@ -957,4 +967,187 @@ test("rejects cross-candidate substitution while keeping artifact, run, attempt,
   expectPostgisDenied(
     verifyPostgisReceipt(failedJob.control, failedJob.source),
   );
+});
+
+const suite = "tests/e2e/voice-audio";
+const nodeFile = `${suite}/ci/sample.test.mjs`;
+const vitestFile = `${suite}/provider/sample.test.ts`;
+
+function vitestModule(state) {
+  const module = { type: "module", relativeModuleId: vitestFile };
+  const row = {
+    type: "test",
+    id: "1_0",
+    name: "one",
+    parent: module,
+    options: {},
+    result: () => ({ state }),
+  };
+  return {
+    ...module,
+    state: () => "passed",
+    children: { allTests: () => [row] },
+  };
+}
+
+function offlineFixture({ sha = candidateSha, state = "passed" } = {}) {
+  const cwd = "/checkout";
+  const file = `${cwd}/${nodeFile}`;
+  const trackedFiles = [nodeFile, vitestFile];
+  const collectedTests = [
+    ...collectNodeTestIdentities(
+      [{ file, children: [{ type: "test", name: "check" }] }],
+      [nodeFile],
+      { cwd },
+    ),
+    ...collectVitestTestIdentities([vitestModule("pending")]),
+  ];
+  const missingModules = ["COMPOSE"];
+  const { planSha256 } = buildOfflinePlan({
+    candidateSha: sha,
+    files: discoverOfflineFiles(trackedFiles),
+    tests: collectedTests,
+    missingModules,
+  });
+  const revisions = {
+    candidateSha: sha,
+    checkoutSha: sha,
+    workerSha: sha,
+    apiSha: sha,
+    schemaSha: sha,
+  };
+  const versions = { node: "v22.23.2", vitest: "4.1.4", python: "3.12.3" };
+  const data = { file, name: "check", nesting: 0 };
+  const bytes = encodeOfflineReceipt(
+    { ...revisions, planSha256, versions, status: "passed" },
+    {
+      node: {
+        files: [nodeFile],
+        options: { cwd },
+        events: [
+          { type: "test:enqueue", data: { ...data, type: "test" } },
+          { type: "test:start", data },
+          { type: "test:pass", data: { ...data, details: { type: "test" } } },
+          { type: "test:summary", data: { file, success: true } },
+        ],
+      },
+      vitest: { modules: [vitestModule(state)] },
+      python: [],
+    },
+  );
+  const control = {
+    ...revisions,
+    trackedFiles,
+    collectedTests,
+    missingModules,
+    planSha256,
+    collectionVersions: versions,
+    executionVersions: versions,
+    artifact: ref(bytes),
+  };
+  return { control, bytes };
+}
+
+// The arguments each verifier takes, all of one commit.
+function laneInputs(t, sha = candidateSha) {
+  const media = mediaFixture(t, { sha });
+  const pg = postgisFixture({ sha });
+  return {
+    offline: offlineFixture({ sha }),
+    postgis: { control: pg.control, source: pg.source },
+    media: { control: media.control, receipts: media.receipts },
+  };
+}
+const laneNames = ["offline", "postgis", "media"];
+
+test("one candidate's offline, PostGIS and media receipts pass together with zero live credit", (t) => {
+  const result = verifyCandidateReceipts(candidateSha, laneInputs(t));
+  assert.equal(result.candidateSha, candidateSha);
+  assert.equal(result.allPassed, true);
+  assert.equal(result.liveAuthorized, false);
+  assert.equal(result.livePasses, 0);
+  for (const name of laneNames) assert.equal(result[name].passed, true, name);
+  assert.equal(result.offline.result.passed, 2);
+  assert.equal(Object.hasOwn(result.offline.result, "observed"), false);
+  // Separate runs keep their own identity.
+  assert.equal(result.postgis.result.workflowRunId, "123");
+  assert.equal(result.media.result.workflowRunId, "2345");
+});
+
+test("a lane that passes alone for another commit cannot complete this candidate", (t) => {
+  for (const name of laneNames) {
+    const other = laneInputs(t, otherSha)[name];
+    const alone = {
+      offline: () => verifyOfflineReceipt(other.control, other.bytes),
+      postgis: () => verifyPostgisReceipt(other.control, other.source),
+      media: () => verifyMediaReceipt(other.control, other.receipts),
+    }[name]();
+    const passed =
+      alone.offlinePassed ?? alone.realDbPassed ?? alone.mediaPassed;
+    assert.equal(passed, true, name);
+
+    const inputs = { ...laneInputs(t), [name]: other };
+    const result = verifyCandidateReceipts(candidateSha, inputs);
+    assert.equal(result.allPassed, false, name);
+    assert.deepEqual(result[name], {
+      passed: false,
+      reason: "candidate_mismatch",
+    });
+    for (const rest of laneNames.filter((lane) => lane !== name))
+      assert.equal(result[rest].passed, true, rest);
+
+    // Relabelling its control does not help. The receipt still differs.
+    const relabelled = { ...inputs[name], control: { ...other.control } };
+    for (const field of mediaRevisionFields)
+      relabelled.control[field] = candidateSha;
+    const second = verifyCandidateReceipts(candidateSha, {
+      ...inputs,
+      [name]: relabelled,
+    });
+    assert.equal(second.allPassed, false, name);
+    assert.equal(second[name].passed, false, name);
+  }
+});
+
+test("absent, skipped, component-drifted and malformed lanes stay separate and never pass", (t) => {
+  const inputs = laneInputs(t);
+  for (const name of laneNames) {
+    const { [name]: absent, ...rest } = inputs;
+    assert.ok(absent);
+    const result = verifyCandidateReceipts(candidateSha, rest);
+    assert.equal(result.allPassed, false, name);
+    assert.deepEqual(result[name], { passed: false, reason: "not_found" });
+
+    const drifted = {
+      ...inputs[name],
+      control: { ...inputs[name].control, workerSha: otherSha },
+    };
+    for (const value of [drifted, null, {}, { control: null }]) {
+      const denied = verifyCandidateReceipts(candidateSha, {
+        ...inputs,
+        [name]: value,
+      });
+      assert.equal(denied.allPassed, false, name);
+      assert.equal(denied[name].passed, false, name);
+      assert.notEqual(denied[name].reason, "not_found", name);
+    }
+  }
+
+  const skipped = verifyCandidateReceipts(candidateSha, {
+    ...inputs,
+    offline: offlineFixture({ state: "skipped" }),
+  });
+  assert.equal(skipped.allPassed, false);
+  assert.equal(skipped.offline.reason, "not_passed");
+  const { expected, passed, failed, skipped: count } = skipped.offline.result;
+  assert.deepEqual([expected, passed, failed, count], [2, 1, 0, 1]);
+
+  assert.throws(
+    () => verifyCandidateReceipts(candidateSha, { ...inputs, live: {} }),
+    { path: "receipts", code: "unknown_lane" },
+  );
+  for (const sha of [...malformedValues, zeroSha])
+    assert.throws(() => verifyCandidateReceipts(sha, inputs), {
+      path: "candidateSha",
+    });
 });

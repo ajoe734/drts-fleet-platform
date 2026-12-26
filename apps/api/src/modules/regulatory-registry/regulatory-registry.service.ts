@@ -82,6 +82,7 @@ import type {
 import {
   PHASE1_SERVICE_BUCKETS,
   isSupplyRenewalSubmissionType,
+  mapServiceProductCodesToBuckets,
 } from "@drts/contracts";
 
 import { ApiRequestError } from "../../common/api-envelope";
@@ -126,6 +127,8 @@ import {
 const EARTH_RADIUS_KM = 6371;
 const AVERAGE_SPEED_KMH = 30;
 const SEED_TIMESTAMP = "2026-01-01T00:00:00.000Z";
+const SEED_EXPIRY_DATE = "2036-12-31";
+const SEED_EXPIRY_TIMESTAMP = `${SEED_EXPIRY_DATE}T23:59:59.000Z`;
 
 type EtaDestination = {
   lat: number;
@@ -222,11 +225,11 @@ function createSeedDriver(
     taxiDriverRegistrationExpiry?: string | null;
   },
 ): DriverRegistryRecord {
-  const licenseExpiry = input.licenseExpiry ?? "2027-12-31T23:59:59.000Z";
+  const licenseExpiry = input.licenseExpiry ?? SEED_EXPIRY_TIMESTAMP;
   const professionalDriverLicenseExpiry =
-    input.professionalDriverLicenseExpiry ?? "2027-12-31T23:59:59.000Z";
+    input.professionalDriverLicenseExpiry ?? SEED_EXPIRY_TIMESTAMP;
   const taxiDriverRegistrationExpiry =
-    input.taxiDriverRegistrationExpiry ?? "2027-12-31T23:59:59.000Z";
+    input.taxiDriverRegistrationExpiry ?? SEED_EXPIRY_TIMESTAMP;
   const lifecycleStatus: DriverMasterLifecycleStatus =
     input.workState === "suspended" ? "suspended" : "active";
   const eligibilityBlockedReasons: DriverEligibilityBlockReason[] = [];
@@ -429,7 +432,7 @@ const CONTRACT_SEED: VehicleContractRecord[] = [
     operatingAreaId: "taichung-port",
     serviceScope: "standard_taxi",
     startAt: "2026-01-01T00:00:00.000Z",
-    endAt: "2026-12-31T23:59:59.000Z",
+    endAt: SEED_EXPIRY_TIMESTAMP,
     status: "active",
     lifecycleStatus: "active",
     approvedBy: "platform-admin-demo-001",
@@ -446,7 +449,7 @@ const CONTRACT_SEED: VehicleContractRecord[] = [
     operatingAreaId: "taichung-port",
     serviceScope: "business_dispatch",
     startAt: "2026-01-01T00:00:00.000Z",
-    endAt: "2026-12-31T23:59:59.000Z",
+    endAt: SEED_EXPIRY_TIMESTAMP,
     status: "active",
     lifecycleStatus: "active",
     approvedBy: "platform-admin-demo-001",
@@ -463,7 +466,7 @@ const CONTRACT_SEED: VehicleContractRecord[] = [
     operatingAreaId: "taichung-port",
     serviceScope: "business_dispatch",
     startAt: "2026-01-01T00:00:00.000Z",
-    endAt: "2026-12-31T23:59:59.000Z",
+    endAt: SEED_EXPIRY_TIMESTAMP,
     status: "active",
     lifecycleStatus: "active",
     approvedBy: "platform-admin-demo-001",
@@ -482,7 +485,7 @@ const POLICY_SEED: InsurancePolicyRecord[] = [
     insurerName: "Demo Insurance",
     coverageAmount: 3000000,
     startAt: "2026-01-01T00:00:00.000Z",
-    endAt: "2026-12-31T23:59:59.000Z",
+    endAt: SEED_EXPIRY_TIMESTAMP,
     status: "active",
     lifecycleStatus: "active",
     createdAt: "2026-01-01T00:00:00.000Z",
@@ -510,7 +513,7 @@ const POLICY_SEED: InsurancePolicyRecord[] = [
     insurerName: "Demo Insurance",
     coverageAmount: 3000000,
     startAt: "2026-01-01T00:00:00.000Z",
-    endAt: "2026-12-31T23:59:59.000Z",
+    endAt: SEED_EXPIRY_TIMESTAMP,
     status: "active",
     lifecycleStatus: "active",
     createdAt: "2026-01-01T00:00:00.000Z",
@@ -524,7 +527,7 @@ const POLICY_SEED: InsurancePolicyRecord[] = [
     insurerName: "Demo Insurance",
     coverageAmount: 3000000,
     startAt: "2026-01-01T00:00:00.000Z",
-    endAt: "2026-12-31T23:59:59.000Z",
+    endAt: SEED_EXPIRY_TIMESTAMP,
     status: "active",
     lifecycleStatus: "active",
     createdAt: "2026-01-01T00:00:00.000Z",
@@ -544,7 +547,7 @@ const EXCLUSIVITY_SEED: DispatchExclusivityRecord[] = [
     exclusiveOperatorId: "partner-demo-001",
     exclusiveProviderName: "Acme Dispatch",
     effectiveStart: "2026-01-01T00:00:00.000Z",
-    effectiveEnd: "2026-12-31T23:59:59.000Z",
+    effectiveEnd: SEED_EXPIRY_TIMESTAMP,
     terminationReason: null,
     updatedAt: "2026-01-01T00:00:00.000Z",
   },
@@ -559,7 +562,7 @@ const EXCLUSIVITY_SEED: DispatchExclusivityRecord[] = [
     exclusiveOperatorId: "partner-demo-001",
     exclusiveProviderName: "Acme Dispatch",
     effectiveStart: "2026-04-01T00:00:00.000Z",
-    effectiveEnd: "2026-12-31T23:59:59.000Z",
+    effectiveEnd: SEED_EXPIRY_TIMESTAMP,
     terminationReason: null,
     updatedAt: "2026-04-01T00:00:00.000Z",
   },
@@ -574,7 +577,7 @@ const EXCLUSIVITY_SEED: DispatchExclusivityRecord[] = [
     exclusiveOperatorId: "partner-demo-004",
     exclusiveProviderName: "Acme Dispatch",
     effectiveStart: "2026-01-01T00:00:00.000Z",
-    effectiveEnd: "2026-12-31T23:59:59.000Z",
+    effectiveEnd: SEED_EXPIRY_TIMESTAMP,
     terminationReason: null,
     updatedAt: "2026-01-01T00:00:00.000Z",
   },
@@ -589,7 +592,7 @@ const EXCLUSIVITY_SEED: DispatchExclusivityRecord[] = [
     exclusiveOperatorId: "partner-demo-004",
     exclusiveProviderName: "Acme Dispatch",
     effectiveStart: "2026-01-01T00:00:00.000Z",
-    effectiveEnd: "2026-12-31T23:59:59.000Z",
+    effectiveEnd: SEED_EXPIRY_TIMESTAMP,
     terminationReason: null,
     updatedAt: "2026-01-01T00:00:00.000Z",
   },
@@ -1689,7 +1692,7 @@ export class RegulatoryRegistryService
           name: command.driverDraft?.name?.trim() || existingDriver.name,
           supportedServiceBuckets: command.driverDraft
             ?.supportedServiceProductCodes?.length
-            ? this.mapServiceBuckets(
+            ? mapServiceProductCodesToBuckets(
                 command.driverDraft.supportedServiceProductCodes,
               )
             : [...existingDriver.supportedServiceBuckets],
@@ -2000,8 +2003,24 @@ export class RegulatoryRegistryService
         "2099-12-31T23:59:59.000Z";
       this.assertTimeRange(startAt, endAt);
 
+      // The new contract and the official vehicle must carry the same service
+      // categories: dispatch reads them from the vehicle, not the contract.
+      const submittedServiceCodes =
+        command.vehicleDraft?.supportedServiceProductCodes;
+      const renewedServiceBuckets = submittedServiceCodes?.length
+        ? mapServiceProductCodesToBuckets(submittedServiceCodes)
+        : null;
+      if (renewedServiceBuckets) {
+        state.vehicle.supportedServiceBuckets = renewedServiceBuckets;
+      }
+
       const newContractId = `contract_${randomUUID()}`;
-      const priorContract = state.contracts[0] ?? null;
+      const currentContractId =
+        state.vehicle.supplyLifecycle.contract.contractId;
+      const priorContract =
+        state.contracts.find((c) => c.contractId === currentContractId) ??
+        state.contracts[0] ??
+        null;
       createdContract = this.applyContractLifecycle(
         {
           contractId: newContractId,
@@ -2013,13 +2032,10 @@ export class RegulatoryRegistryService
             command.vehicleDraft?.businessArea ??
             priorContract?.operatingAreaId ??
             state.vehicle.operatingArea,
-          serviceScope: command.vehicleDraft?.supportedServiceProductCodes
-            ?.length
-            ? this.mapServiceBuckets(
-                command.vehicleDraft.supportedServiceProductCodes,
-              ).join(",")
-            : priorContract?.serviceScope ||
-              state.vehicle.supportedServiceBuckets.join(","),
+          serviceScope:
+            renewedServiceBuckets?.join(",") ||
+            priorContract?.serviceScope ||
+            state.vehicle.supportedServiceBuckets.join(","),
           startAt,
           endAt,
           status: "active",
@@ -4761,7 +4777,7 @@ export class RegulatoryRegistryService
     const created = this.decorateDriver({
       driverId,
       name: draft.name.trim(),
-      supportedServiceBuckets: this.mapServiceBuckets(
+      supportedServiceBuckets: mapServiceProductCodesToBuckets(
         draft.supportedServiceProductCodes,
       ),
       workState: "available",
@@ -4806,7 +4822,7 @@ export class RegulatoryRegistryService
       plateNo: draft.plateNo.trim(),
       licenseType: this.normalizeVehicleLicenseType(draft.licenseType),
       operatingArea: draft.businessArea.trim(),
-      supportedServiceBuckets: this.mapServiceBuckets(
+      supportedServiceBuckets: mapServiceProductCodesToBuckets(
         draft.supportedServiceProductCodes,
       ),
       dispatchableFlag: false,
@@ -4844,7 +4860,7 @@ export class RegulatoryRegistryService
         partnerType: "fleet_partner",
         contractType: contractDocument.documentType,
         operatingAreaId: command.vehicleDraft?.businessArea ?? null,
-        serviceScope: this.mapServiceBuckets(
+        serviceScope: mapServiceProductCodesToBuckets(
           command.vehicleDraft?.supportedServiceProductCodes ??
             command.driverDraft?.supportedServiceProductCodes ??
             [],
@@ -4990,20 +5006,6 @@ export class RegulatoryRegistryService
       return "contracted_under";
     }
     return "owned_by";
-  }
-
-  private mapServiceBuckets(
-    serviceProductCodes: readonly string[],
-  ): Phase1ServiceBucket[] {
-    if (
-      serviceProductCodes.some((code) =>
-        /business|airport|premium|dispatch/i.test(code),
-      )
-    ) {
-      return ["business_dispatch"];
-    }
-
-    return ["standard_taxi"];
   }
 
   private dateOnlyToIso(value: string | null): string | null {
@@ -6713,17 +6715,17 @@ export class RegulatoryRegistryService
       {
         driverId: "drv-demo-001",
         taxiRegistrationNo: "REG-TAXI-0001",
-        taxiRegistrationExpiry: "2027-12-31",
+        taxiRegistrationExpiry: SEED_EXPIRY_DATE,
       },
       {
         driverId: "drv-demo-002",
         taxiRegistrationNo: "REG-TAXI-0002",
-        taxiRegistrationExpiry: "2027-12-31",
+        taxiRegistrationExpiry: SEED_EXPIRY_DATE,
       },
       {
         driverId: "drv-demo-003",
         taxiRegistrationNo: "REG-BIZ-0001",
-        taxiRegistrationExpiry: "2027-12-31",
+        taxiRegistrationExpiry: SEED_EXPIRY_DATE,
       },
     ];
 

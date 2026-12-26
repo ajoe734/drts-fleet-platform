@@ -1,4 +1,3 @@
-import type { AuthProvider } from "@drts/contracts";
 import {
   GOOGLE_OIDC_ENDPOINTS,
   GOOGLE_OIDC_ISSUER,
@@ -99,8 +98,8 @@ export function resolveOAuthProviderConfig(
   return null;
 }
 
-export function listConfiguredAuthProviders(): AuthProvider[] {
-  const providers: AuthProvider[] = [];
+export function listConfiguredAuthProviders(): OAuthProvider[] {
+  const providers: OAuthProvider[] = [];
   if (resolveOAuthProviderConfig("google")) providers.push("google");
   if (resolveOAuthProviderConfig("facebook")) providers.push("facebook");
   if (resolveOAuthProviderConfig("line")) providers.push("line");
@@ -203,4 +202,19 @@ export function resolveOAuthProviderRedirectUri(
     nativeAppReturn: true,
     nativeCallbackUri: requestedRedirectUri,
   };
+}
+
+/** The app is built with one callback for all its providers, so only callbacks
+ * that every configured provider accepts are listed. The answer is public: no
+ * other allowlist entry may appear in it. */
+export function listAcceptedNativeCallbackUris(): string[] {
+  const providers = listConfiguredAuthProviders();
+  if (providers.length === 0) return [];
+  return [...new Set(readOAuthRedirectAllowlist())].filter(
+    (uri) =>
+      isSupportedNativePassengerOAuthCallbackUri(uri) &&
+      providers.every((provider) =>
+        resolveOAuthProviderRedirectUri(provider, uri),
+      ),
+  );
 }

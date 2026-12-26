@@ -1,8 +1,8 @@
 "use client";
 
+import { usePassengerMessages } from "../../lib/i18n";
 import { useEffect, useRef, useState } from "react";
 import { passengerChrome } from "../../lib/passenger-presentation";
-import { t } from "./translations";
 
 type SharePdfState =
   | { kind: "idle" }
@@ -101,6 +101,8 @@ export function ReceiptShareActions({
   token,
   authMode,
 }: ReceiptShareActionsProps) {
+  const { ride: t } = usePassengerMessages();
+
   const [state, setState] = useState<SharePdfState>({ kind: "idle" });
   const requestIdRef = useRef(0);
 

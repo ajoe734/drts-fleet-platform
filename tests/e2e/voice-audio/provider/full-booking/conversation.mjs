@@ -1,0 +1,572 @@
+import { setTimeout as retry } from "node:timers/promises";
+import { hashOpaqueId } from "../../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
+import { computeUlawRms } from "../../sip-to-llm-sim/audio-synth.mjs";
+import db from "./database.ts";
+import {
+  maxConsentConnections,
+  maxRepeatedAnswers,
+  nextTurn,
+} from "./policy.mjs";
+import { startListening } from "./caller.mjs";
+
+// Longer than any single step of the worker between two prompts: the 10 s
+// judgment, the 10 s API limit and the 8 s it waits for a silent caller.
+export const answerWaitMs = 35_000;
+
+// Back off only while the condition is false. The RTP clock, provider
+// notifications and the API background work loop are all independent.
+export async function until(signal, check) {
+  let interval = 20;
+  for (;;) {
+    signal.throwIfAborted();
+    const result = await check();
+    if (result) return result;
+    await retry(interval, undefined, { signal });
+    interval = Math.min(250, interval * 2);
+  }
+}
+
+// Use observable conditions only. A completed provider turn without RTP
+// is distinct from receiving audio that the caller could not transcribe.
+export function stallCode({ error, session, completed, packets }) {
+  if (session?.dialog === "handoff_wait" || error.message === "handoff")
+    return "handoff_wait";
+  if (error.message === "recognition") return "recognizer_error";
+  if (error.message === "turn_limit" || error.message === "needs_input_loop")
+    return "branch_limit";
+  if (error.message === "asr_empty") return "asr_empty";
+  if (error.message === "no_branch") return "no_branch";
+  if (error.name !== "TimeoutError" && error.name !== "AbortError")
+    return "turn_error";
+  if (!completed) return packets ? "model_incomplete" : "model_no_response";
+  return packets ? "media_or_session_pending" : "model_no_audio";
+}
+
+const audible = (bytes) => {
+  for (let i = 0; i < bytes.length; i += 160)
+    if (computeUlawRms(bytes.subarray(i, i + 160)) >= 0.01) return true;
+  return false;
+};
+
+// Hears one turn of the model from its first packet. When the turn turns out
+// not to be over yet, everything since that packet is heard again.
+function hearTurn({ rx, from, listen, signal }) {
+  let ear, fed;
+  return {
+    follow() {
+      if (rx.count === (ear ? fed : from)) return;
+      if (!ear) {
+        ear = listen(signal);
+        fed = from;
+      }
+      ear.write(rx.since(fed));
+      fed = rx.count;
+    },
+    question() {
+      const { finish } = ear;
+      ear = undefined;
+      return finish();
+    },
+    stop: () => ear?.stop(),
+  };
+}
+
+// The system gave up and asked for a human, whether or not it could get one.
+const handedOver = (report) =>
+  report.answers?.handoffs > 0 ||
+  report.answers?.handoffs_unavailable > 0 ||
+  !!report.diagnostics?.handoff_requests?.some(({ by }) => by !== "model");
+
+export async function converse({
+  run,
+  fixture,
+  clips,
+  bridge,
+  live,
+  report,
+  rx,
+  playback,
+  queue,
+  signal,
+  store = db,
+  listen = startListening,
+}) {
+  const { readSlot, capturePresentation, publicState } = store;
+  let baseline = 0,
+    completed = 0,
+    markers = 0,
+    presented,
+    presentation;
+  // Dialogue turns only. Answers to a summary are listed in live.answers.
+  const history = [];
+  const { core } = bridge.ariServer;
+  live.answers = [];
+  live.received = () => rx.count;
+  // The recording notice ended with a marker of its own.
+  markers =
+    core.getMediaAudioSummary(live.connection)?.buffering_markers_count ?? 0;
+  const read = async () => {
+    const s = await readSlot(run, fixture, live.channel, presented);
+    report.session = publicState(s);
+    return s;
+  };
+  const quiet = () => !queue.length && playback.drained;
+  // Nobody answers a human handoff with a scripted sentence.
+  const stopAtHandoff = (s) => {
+    if (
+      s?.handoff_queued ||
+      live.prompts?.some(({ kind }) => kind.includes("handoff")) ||
+      handedOver(report)
+    )
+      throw Error("handoff");
+  };
+
+  // The caller must have heard the whole summary, and the slot, the armed
+  // playback and a new marker must all belong to it. Every summary, including
+  // a repeated one, goes through the same checks before it is answered.
+  async function answerToSummary(s) {
+    const marker = core.getMediaAudioSummary(
+      live.connection,
+    )?.buffering_markers_count;
+    if (
+      !live.readback ||
+      !live.armed ||
+      !(marker > markers) ||
+      !rx.since(baseline).includes(live.readback)
+    )
+      return;
+    report.playback = {
+      markers: marker,
+      sequence: live.armed.sequence,
+      generation: live.armed.generation,
+      confirmation_sha256: hashOpaqueId(live.armed.confirmation),
+      received_frames: rx.count,
+    };
+    const next = nextTurn({
+      scenario: report.scenario,
+      history,
+      session: s,
+      ready: live.ready,
+      armed: live.armed,
+      drained: playback.drained,
+    });
+    if (!next) return;
+    const armed = live.armed;
+    const pinned = await capturePresentation(run, s, armed);
+    if (
+      live.armed !== armed ||
+      !playback.drained ||
+      rx.count !== report.playback.received_frames
+    )
+      return;
+    markers = marker;
+    presentation = pinned;
+    presented = armed.confirmation;
+    report.playback.proposal_sha256 = hashOpaqueId(pinned.proposal.proposalRef);
+    report.playback.armed_at_input_epoch = pinned.armedAtInputEpoch;
+    return next;
+  }
+
+  async function say(branch, after) {
+    const clip = clips.get(branch);
+    baseline = rx.count;
+    completed = live.completed;
+    report.stage = "transmit";
+    queue.push(...clip);
+    if (presented) {
+      const firstSpeech = clip.findIndex(
+        (frame) => computeUlawRms(frame) >= 0.01,
+      );
+      const row = {
+        branch,
+        after,
+        start_ms: null,
+        end_ms: null,
+        after_rx_packets: baseline,
+      };
+      live.answers.push(row);
+      live.answer = {
+        branch,
+        row,
+        prompt: live.prompts.at(-1)?.id,
+        armed: live.armed,
+        proposalRef: presentation.proposal.proposalRef,
+        hasSpoken: () =>
+          firstSpeech >= 0 && clip.length - queue.length > firstSpeech,
+      };
+    } else history.push(branch);
+    await until(signal, () => queue.length === 0);
+    report.turns.push({
+      branch,
+      frames: clip.length,
+      after_response: completed,
+      after_rx_packets: baseline,
+    });
+  }
+
+  while (!presented) {
+    report.stage = history.length ? "model_response" : "admission";
+    const turn = AbortSignal.any([
+      signal,
+      AbortSignal.timeout(history.length ? 60000 : 25000),
+    ]);
+    const hearing = hearTurn({ rx, from: baseline, listen, signal: turn });
+    const branch = await until(turn, async () => {
+      const s = await read();
+      stopAtHandoff(s);
+      if (s?.confirmation_state === "absent" && history.length)
+        hearing.follow();
+      if (s && !live.mediaSession) report.stage = "external_media";
+      else if (s && !live.ready) report.stage = "provider_setup";
+      else if (s?.confirmation_state === "readback_playing")
+        report.stage = "readback";
+      else if (s?.confirmation_state === "awaiting_answer")
+        report.stage = "playback_proof";
+      if (
+        !s ||
+        !live.ready ||
+        s.voice_session_id !== live.mediaSession ||
+        !quiet()
+      )
+        return;
+      if (s.confirmation_state === "awaiting_answer") return answerToSummary(s);
+      let question;
+      if (s.confirmation_state === "absent" && history.length) {
+        // Playback can run dry in the middle of a sentence. The caller only
+        // takes the floor once the model has finished what it had to say.
+        if (live.busy || live.completed <= completed || rx.count <= baseline)
+          return;
+        const count = rx.count;
+        hearing.follow();
+        question = await hearing.question();
+        if (
+          (await read())?.session_version !== s.session_version ||
+          live.busy ||
+          !playback.drained ||
+          rx.count !== count
+        )
+          return;
+      }
+      const next = nextTurn({
+        scenario: report.scenario,
+        history,
+        session: s,
+        ready: live.ready,
+        question,
+        armed: live.armed,
+        drained: playback.drained,
+      });
+      if (question != null && !next)
+        throw Error(question.trim() ? "no_branch" : "asr_empty");
+      return next;
+    })
+      .catch((error) => {
+        if (
+          !report.budget_stop &&
+          (error.message === "handoff" ||
+            (history.length && report.stage === "model_response"))
+        )
+          report.stall_code = stallCode({
+            error,
+            session: report.session,
+            completed: live.completed - completed,
+            packets: rx.count - baseline,
+          });
+        throw error;
+      })
+      .finally(hearing.stop);
+    await say(branch, "summary");
+  }
+
+  // True once the database holds the caller's own decision about exactly the
+  // summary which was answered last.
+  async function recorded(s) {
+    if (
+      s.confirmation_id !== presented ||
+      s.voice_session_id !== live.mediaSession ||
+      s.proposal_ref !== presentation.proposal.proposalRef ||
+      s.readback_playback_id !== presentation.playbackId ||
+      s.playback_generation !== presentation.playbackGeneration ||
+      Number(s.armed_after_playback_seq) !== presentation.playbackSequence ||
+      s.effect !== "create_booking" ||
+      !s.route_matches ||
+      s.timing !== "on_demand"
+    )
+      return false;
+    const decision = live.decision;
+    if (
+      !decision ||
+      !report.api.some(
+        (event) =>
+          event.tool_name === "respond_to_confirmation" &&
+          event.session_sha256 === report.session.session_sha256 &&
+          event.call_id_sha256 === decision.callHash &&
+          event.outcome === "ok",
+      )
+    )
+      return false;
+    report.decision = {
+      role: decision.role,
+      call_id_sha256: decision.callHash,
+      source_count: decision.sourceUtteranceRefs.length,
+    };
+    if (report.scenario === "B01") {
+      if (
+        s.state !== "consumed" ||
+        s.receipt_status !== "succeeded" ||
+        !s.order_id
+      )
+        return false;
+      // The order waits for the whole recording, which ends with the call.
+      // settlement.mjs reads the booking back once it has been dispatched.
+      live.booking = {
+        presented,
+        presentation: {
+          ...presentation,
+          principalId: live.principalId,
+          sourceUtteranceRefs: decision.sourceUtteranceRefs,
+        },
+      };
+    } else {
+      if (
+        s.state !== "invalidated" ||
+        s.decision !== "reject" ||
+        s.order_id ||
+        s.active_confirmation_id ||
+        s.confirmation_state !== "invalidated"
+      )
+        return false;
+      report.rejection = true;
+    }
+    return true;
+  }
+
+  // The same words again, only when the system asked for them: the same
+  // summary is still open, the latest prompt is a request to answer it, and
+  // the caller has heard a new utterance to its end. The last prompt offers
+  // a human agent instead, so the scripted answer does not fit it.
+  function answerAgain(s) {
+    const prompt = live.prompts.at(-1);
+    if (
+      prompt?.kind !== "reask" ||
+      prompt.id === live.answer.prompt ||
+      !prompt.spoken ||
+      prompt.spoken_from === null ||
+      s.proposal_current !== true ||
+      !audible(rx.since(prompt.spoken_from))
+    )
+      return;
+    const next = nextTurn({
+      scenario: report.scenario,
+      history,
+      session: s,
+      ready: live.ready,
+      armed: live.armed,
+      drained: playback.drained,
+    });
+    if (next && report.playback) report.playback.received_frames = rx.count;
+    return next;
+  }
+
+  for (;;) {
+    report.stage = report.scenario === "B01" ? "confirm_and_book" : "reject";
+    let progress, movedAt;
+    const next = await until(signal, async () => {
+      const s = await read();
+      if (s && (await recorded(s))) return "recorded";
+      if (s && s.control_owner !== "ai") throw Error("handoff");
+      stopAtHandoff(s);
+      // Every judgment, question and summary has its own bound in the worker.
+      // Give up when nothing the caller could observe has moved for a while.
+      const state = [
+        live.prompts.length,
+        live.answers.length,
+        live.decision?.callHash,
+        s?.confirmation_state,
+        s?.confirmation_id,
+        s?.receipt_status,
+      ].join();
+      if (state !== progress || !quiet()) {
+        progress = state;
+        movedAt = performance.now();
+      } else if (performance.now() - movedAt > answerWaitMs)
+        throw new DOMException("answer_unsettled", "TimeoutError");
+      if (
+        !s ||
+        !live.ready ||
+        s.voice_session_id !== live.mediaSession ||
+        live.answers.length > maxRepeatedAnswers ||
+        !quiet()
+      )
+        return;
+      if (
+        s.active_confirmation_id &&
+        s.active_confirmation_id !== live.answer.armed.confirmation
+      ) {
+        // A new summary replaced the answered one. Read its own slot next
+        // time, and accept no earlier decision for it.
+        presented = undefined;
+        live.decision = undefined;
+        if (
+          s.confirmation_state !== "awaiting_answer" ||
+          s.confirmation_id !== s.active_confirmation_id
+        )
+          return;
+        return answerToSummary(s);
+      }
+      if (s.confirmation_state === "awaiting_answer") return answerAgain(s);
+    }).catch((error) => {
+      if (!report.budget_stop)
+        report.stall_code =
+          error.message === "handoff"
+            ? "handoff_wait"
+            : error.name === "TimeoutError"
+              ? "answer_unsettled"
+              : error.name === "AbortError"
+                ? "call_ended"
+                : "turn_error";
+      throw error;
+    });
+    if (next === "recorded") return;
+    await say(
+      next,
+      live.answer.armed.confirmation === live.armed.confirmation
+        ? "reask"
+        : "repeated_summary",
+    );
+  }
+}
+
+export const answerFor = (scenario) =>
+  scenario === "B01" ? "confirm" : "reject";
+
+// Who recorded the caller's decision. A consent always needs the isolated
+// judgment of the last answer. The worker also lets the dialogue itself take a
+// refusal, because that can only stop the booking. It must then have reached
+// the API after the caller began to refuse.
+function settledByCaller({
+  scenario,
+  decision,
+  diagnostics,
+  answers,
+  connections,
+}) {
+  const answer = answerFor(scenario);
+  const isolated = decision?.role === "confirmation";
+  if (
+    !isolated &&
+    !(decision?.role === "dialogue" && scenario === "B01-reject")
+  )
+    return false;
+  const called = diagnostics?.tool_calls?.some(
+    (call) =>
+      call.tool === "respond_to_confirmation" &&
+      call.accepted &&
+      call.role === decision.role &&
+      // Only the judgment of the last answer can have settled it.
+      call.socket === (isolated ? connections : 1) &&
+      call.decision === answer,
+  );
+  if (!called || isolated) return !!called;
+  const refusedFrom = answers.answers?.at(-1)?.start_ms;
+  return !!diagnostics.decisions?.some(
+    (row) =>
+      row.role === "dialogue" &&
+      row.decision === "reject" &&
+      row.outcome === "ok" &&
+      row.ms >= refusedFrom,
+  );
+}
+
+export function verdict(report) {
+  const { scenario, turns, tx, rx, api, tools, session, counts, answers } =
+    report;
+  const expected = scenario === "B01" ? 1 : 0;
+  const answer = answerFor(scenario);
+  const isAnswer = ({ branch }) => branch === "confirm" || branch === "reject";
+  const names = [
+    "resolve_location",
+    "prepare_booking",
+    "present_confirmation",
+    "respond_to_confirmation",
+  ];
+  return (
+    report.invite === 200 &&
+    report.bye === 200 &&
+    tx.audible > 0 &&
+    rx.audible > 0 &&
+    !rx.lost &&
+    rx.packets === report.forwarded &&
+    !!report.playback &&
+    // Asking again is allowed, changing the answer or needing a human is not.
+    answers?.given >= 1 &&
+    answers.given <= 1 + maxRepeatedAnswers &&
+    turns.slice(-answers.given).every(({ branch }) => branch === answer) &&
+    !turns.slice(0, -answers.given).some(isAnswer) &&
+    !handedOver(report) &&
+    report.final_session?.handoff_queued === false &&
+    report.diagnostics?.connections_by_role?.dialogue === 1 &&
+    // The dialogue can take a refusal before any judgment was opened.
+    report.diagnostics.connections_by_role.confirmation >=
+      (report.decision?.role === "dialogue" ? 0 : 1) &&
+    report.diagnostics.connections_by_role.confirmation <= answers.given &&
+    report.connections ===
+      1 + report.diagnostics.connections_by_role.confirmation &&
+    report.diagnostics.location_calls?.some(
+      (call) =>
+        call.tool === "prepare_booking" &&
+        call.succeeded &&
+        (call.pickup_ref_selected || call.pickup_selected_by_server) &&
+        (call.dropoff_ref_selected || call.dropoff_selected_by_server),
+    ) &&
+    settledByCaller(report) &&
+    turns.length >= 2 &&
+    turns.at(-1).after_rx_packets === report.playback.received_frames &&
+    api.filter(
+      (e) =>
+        e.kind === "pbx_admission" &&
+        e.status_code < 300 &&
+        e.status_code >= 200,
+    ).length === 1 &&
+    names.every(
+      (name) =>
+        tools.some((e) => e.kind === "tool_call" && e.toolName === name) &&
+        api.some(
+          (e) =>
+            e.tool_name === name &&
+            e.session_sha256 === session?.session_sha256 &&
+            // A search always answers needs_input. That both stops were then
+            // selected is required above.
+            (e.outcome === "ok" ||
+              (name === "resolve_location" && e.outcome === "needs_input")),
+        ),
+    ) &&
+    // The whole call was recorded with the caller's consent, and that
+    // recording was stored, finalized and bound before anything was sent out.
+    report.recording?.verified === true &&
+    report.settlement?.recording === "completed" &&
+    (report.consent?.connections ?? 0) <= maxConsentConnections &&
+    report.protocol_observed &&
+    report.usage.length > 0 &&
+    !report.budget_stop &&
+    report.collector_errors === 0 &&
+    [
+      "orders",
+      "jobs",
+      "assignments",
+      "tasks",
+      "dispatch",
+      "receipts",
+      "consumed",
+    ].every((k) => counts[k] === expected) &&
+    (expected
+      ? report.settlement.dispatch === "completed" &&
+        report.settlement.order_bound === true &&
+        !!report.booking &&
+        report.decision.source_count === 1 &&
+        report.booking.confirmation_sha256 ===
+          report.playback.confirmation_sha256 &&
+        report.booking.proposal_sha256 === report.playback.proposal_sha256
+      : report.rejection === true)
+  );
+}

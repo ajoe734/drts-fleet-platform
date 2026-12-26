@@ -323,6 +323,20 @@ export function confirmationSeam() {
         }
         return sqlResult("UPDATE", []);
       }
+      if (sql.includes("FROM voice.line_binding")) {
+        return sqlResult("SELECT", [
+          {
+            line_binding_id: String(values[0] ?? "synthetic-line"),
+            dnis: "0255501001",
+            brand_id: "synthetic-brand",
+          },
+        ]);
+      }
+      if (sql.includes("FROM admin.feature_flags")) {
+        return sql.includes("ANY($1")
+          ? sqlResult("SELECT", [])
+          : sqlResult("SELECT", [{ enabled: false }]);
+      }
       return sqlResult("SELECT", []);
     },
     release: () => {},
