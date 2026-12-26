@@ -363,12 +363,15 @@ export async function converse({
             rx.count !== count
           )
             return;
-          const feeCheck = evaluateCancelFeeAnswer(question);
           const preview = await store.readCancelPreviewSnapshot(run, fixture, {
             voiceSessionId: latest.voice_session_id,
             orderId: lifecycle.orderId,
             expectedOrderVersion: lifecycle.orderVersion,
             expectedOrderStatus: lifecycle.orderStatus,
+          });
+          const feeCheck = evaluateCancelFeeAnswer(question, {
+            fee_known: preview.fee_known,
+            fee_minor: preview.fee_minor,
           });
           report.c01_preview = {
             ...preview,

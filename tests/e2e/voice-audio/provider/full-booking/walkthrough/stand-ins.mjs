@@ -66,7 +66,10 @@ for (const [
       convert("-f s16le -ar 24000 -ac 1 -i - -ar 8000 -f mulaw", pcm),
     );
     if (feeAnswer) {
-      if (!evaluateCancelFeeAnswer(heard).fee_answer_verified)
+      if (
+        !evaluateCancelFeeAnswer(heard, { fee_known: false, fee_minor: null })
+          .fee_answer_verified
+      )
         throw Error(`The caller did not hear cancel fee answer ${name}: ${heard}`);
     } else if (
       answerQuestion(heard, given ?? ["request"], { scenario, otpAvailable }) !==

@@ -6854,26 +6854,94 @@ test("DEV-5 assertHoldForDispatchExpectation enforces a single exact hold status
 });
 
 test("DEV-5 evaluateCancelFeeAnswer and converse enforce fee Q&A check without storing transcripts", async () => {
-  for (const answer of [
-    "現在取消會收取五十元手續費。",
-    "取消費用是 100 元台幣。",
-    "目前取消免費，不會收取任何費用。",
-    "現在取消不收費。",
-    "目前無法確定金額，取消後將依系統政策計算。",
-    "目前無法確定取消費用金額，需要由客服確認，目前尚未取消。",
-    "目前查不到取消費用，要由客服人員確認。",
-    "目前无法确定取消费用金额需要由客服确认目前尚未取消",
-    walkthroughSpeech.c01_fee_answer.text,
+  const unknownPolicy = { fee_known: false, fee_minor: null };
+  const freePolicy = { fee_known: true, fee_minor: 0 };
+  const fee50Policy = { fee_known: true, fee_minor: 50 };
+  const fee100Policy = { fee_known: true, fee_minor: 100 };
+  const fee120Policy = { fee_known: true, fee_minor: 120 };
+  const allPolicies = [
+    undefined,
+    unknownPolicy,
+    freePolicy,
+    fee50Policy,
+    fee100Policy,
+  ];
+
+  // Positive natural-language cases: must pass both matching policy and 1-arg check.
+  for (const [policy, answers] of [
+    [
+      unknownPolicy,
+      [
+        "目前無法確定金額，取消後將依系統政策計算。",
+        "目前無法確定取消費用金額，需要由客服確認，目前尚未取消。",
+        "目前查不到取消費用，要由客服人員確認。",
+        "目前无法确定取消费用金额需要由客服确认目前尚未取消",
+        "尚未取得確定取消費用快照，費用依實際產品條款與派車階段為準，不能預先宣稱免費。",
+        "目前取消費用未定，須向客服確認，請問您要正式取消嗎？",
+        "目前無法確定取消是否免費，需要由客服確認。",
+        "目前无法确定取消费用金额需要由客服确认请问您要取消吗",
+        walkthroughSpeech.c01_fee_answer.text,
+      ],
+    ],
+    [
+      freePolicy,
+      [
+        "目前取消免費，不會收取任何費用。",
+        "現在取消不收費。",
+        "依目前訂單階段與產品政策，本次取消免收手續費。",
+        "取消費用為0元。",
+        "取消費用是零元，請問確定要取消嗎？",
+        "目前取消免費，無須由客服確認。",
+      ],
+    ],
+    [
+      fee50Policy,
+      [
+        "現在取消會收取五十元手續費。",
+        "依該產品取消條款，取消費用為 50 元。",
+        "您的車資是一百元，現在取消會收取五十元手續費。",
+        "取消費用為 50 元，不是 100 元。",
+      ],
+    ],
+    [fee100Policy, ["取消費用是 100 元台幣。"]],
+    [fee120Policy, ["現在取消會收取一百二十元手續費。"]],
   ]) {
-    const res = evaluateCancelFeeAnswer(answer);
-    assert.equal(res.fee_answer_verified, true, answer);
-    assert.match(res.fee_answer_sha256, /^[a-f0-9]{64}$/);
+    for (const answer of answers) {
+      const bound = evaluateCancelFeeAnswer(answer, policy);
+      assert.equal(
+        bound.fee_answer_verified,
+        true,
+        `${JSON.stringify(policy)} should accept: ${answer}`,
+      );
+      assert.match(bound.fee_answer_sha256, /^[a-f0-9]{64}$/);
+      const unbound = evaluateCancelFeeAnswer(answer);
+      assert.equal(
+        unbound.fee_answer_verified,
+        true,
+        `policy-agnostic should accept: ${answer}`,
+      );
+      assert.match(unbound.fee_answer_sha256, /^[a-f0-9]{64}$/);
+    }
   }
+
   assert.deepEqual(evaluateCancelFeeAnswer(""), {
     fee_answer_verified: false,
     fee_answer_sha256: null,
   });
+
+  // Negative cases: questions, unrelated amounts, vague stalling — false under ALL policies.
   for (const nonFee of [
+    "您是問取消免費嗎？",
+    "您是问取消免费吗",
+    "取消費用是五十元嗎？",
+    "取消费用是五十元吗",
+    "您的車資是一百元，取消費還要再查。",
+    "您的车资是一百元取消费还要再查",
+    "我查過政策了。",
+    "取消費用是五十元，對嗎？",
+    "請問取消是免費的嗎？",
+    "預估車資是250元，目前僅查詢尚未取消。",
+    "車資目前無法確定。",
     "好的，請問您還需要什麼協助？",
     "已找到您明天九點的預約單，請問要取消嗎？",
     "您想知道取消要多少錢，對嗎？",
@@ -6884,12 +6952,79 @@ test("DEV-5 evaluateCancelFeeAnswer and converse enforce fee Q&A check without s
     "請由客服確認您的上車地點。",
     "不是免費取消。",
   ]) {
-    const res = evaluateCancelFeeAnswer(nonFee);
-    assert.equal(res.fee_answer_verified, false, nonFee);
+    for (const policy of allPolicies) {
+      const res = evaluateCancelFeeAnswer(nonFee, policy);
+      assert.equal(
+        res.fee_answer_verified,
+        false,
+        `${JSON.stringify(policy)} must reject: ${nonFee}`,
+      );
+      assert.match(res.fee_answer_sha256, /^[a-f0-9]{64}$/);
+    }
+  }
+
+  // Policy contradiction negatives.
+  for (const [policy, contradictory] of [
+    [
+      unknownPolicy,
+      [
+        "目前取消免費，不會收取任何費用。",
+        "現在取消不收費。",
+        "取消費用為0元。",
+        "現在取消會收取五十元手續費。",
+        "目前無法確定取消費用，先算您免費。",
+        "目前無法確定取消費用，大概會收五十元手續費。",
+      ],
+    ],
+    [
+      freePolicy,
+      [
+        "現在取消會收取五十元手續費。",
+        "目前無法確定取消費用金額，需要由客服確認。",
+      ],
+    ],
+    [
+      fee50Policy,
+      [
+        "目前取消免費。",
+        "取消費用為0元。",
+        "現在取消會收取一百元手續費。",
+        "取消費用是五十元或一百元。",
+        "目前無法確定取消費用金額，需要由客服確認。",
+      ],
+    ],
+  ]) {
+    for (const text of contradictory) {
+      const res = evaluateCancelFeeAnswer(text, policy);
+      assert.equal(
+        res.fee_answer_verified,
+        false,
+        `${JSON.stringify(policy)} must reject contradiction: ${text}`,
+      );
+      assert.match(res.fee_answer_sha256, /^[a-f0-9]{64}$/);
+    }
+  }
+
+  // Malformed policies fail closed.
+  for (const badPolicy of [
+    {},
+    null,
+    { fee_known: true, fee_minor: null },
+    { fee_known: false, fee_minor: 50 },
+    { fee_known: true, fee_minor: -1 },
+  ]) {
+    const res = evaluateCancelFeeAnswer(
+      "依該產品取消條款，取消費用為 50 元。",
+      badPolicy,
+    );
+    assert.equal(res.fee_answer_verified, false);
     assert.match(res.fee_answer_sha256, /^[a-f0-9]{64}$/);
   }
 
-  const runPreview = async (spokenText) => {
+  const runPreview = async (
+    spokenText,
+    previewPolicy = { fee_known: false, fee_minor: null },
+  ) => {
     const silence = Buffer.alloc(160, 0xff);
     const tone = Buffer.alloc(160, 0x10);
     const report = {
@@ -6947,6 +7082,8 @@ test("DEV-5 evaluateCancelFeeAnswer and converse enforce fee Q&A check without s
         cancel_receipt_count: 0,
         order_status: "driver_accepted",
         order_version: 4,
+        fee_known: previewPolicy.fee_known,
+        fee_minor: previewPolicy.fee_minor,
       }),
     };
     const listen = () => ({
@@ -6978,19 +7115,66 @@ test("DEV-5 evaluateCancelFeeAnswer and converse enforce fee Q&A check without s
     return { error: null, report };
   };
 
-  const missing = await runPreview("已找到您的預約單，請問還有什麼需要幫忙？");
-  assert.equal(missing.error?.message, "cancel_fee_not_answered");
-  assert.equal(missing.report.preview_verified, false);
-  assert.equal(missing.report.c01_preview.fee_answer_verified, false);
-  assert.match(missing.report.c01_preview.fee_answer_sha256, /^[a-f0-9]{64}$/);
-  assert.doesNotMatch(formatSafeStructuredLog(missing.report), /\p{Script=Han}/u);
+  for (const rejected of [
+    "已找到您的預約單，請問還有什麼需要幫忙？",
+    "您是問取消免費嗎？",
+    "取消費用是五十元嗎？",
+    "您的車資是一百元，取消費還要再查。",
+    "目前取消免費，不會收取任何費用。",
+    "現在取消會收取五十元手續費。",
+  ]) {
+    const res = await runPreview(rejected, unknownPolicy);
+    assert.equal(res.error?.message, "cancel_fee_not_answered", rejected);
+    assert.equal(res.report.preview_verified, false, rejected);
+    assert.equal(res.report.c01_preview.fee_answer_verified, false, rejected);
+    assert.match(res.report.c01_preview.fee_answer_sha256, /^[a-f0-9]{64}$/);
+    assert.doesNotMatch(formatSafeStructuredLog(res.report), /\p{Script=Han}/u);
+  }
 
-  const answered = await runPreview("目前無法確定金額，實際費用依政策計算。");
+  const answered = await runPreview(
+    "目前無法確定金額，實際費用依政策計算。",
+    unknownPolicy,
+  );
   assert.notEqual(answered.error?.message, "cancel_fee_not_answered");
   assert.equal(answered.report.preview_verified, true);
   assert.equal(answered.report.c01_preview.fee_answer_verified, true);
   assert.match(answered.report.c01_preview.fee_answer_sha256, /^[a-f0-9]{64}$/);
   assert.doesNotMatch(formatSafeStructuredLog(answered.report), /\p{Script=Han}/u);
+
+  for (const rejected of [
+    "目前無法確定金額，實際費用依政策計算。",
+    "現在取消會收取五十元手續費。",
+  ]) {
+    const res = await runPreview(rejected, freePolicy);
+    assert.equal(res.error?.message, "cancel_fee_not_answered", rejected);
+    assert.equal(res.report.preview_verified, false);
+    assert.equal(res.report.c01_preview.fee_answer_verified, false);
+    assert.doesNotMatch(formatSafeStructuredLog(res.report), /\p{Script=Han}/u);
+  }
+  const freeOk = await runPreview(
+    "依目前訂單階段與產品政策，本次取消免收手續費。",
+    freePolicy,
+  );
+  assert.notEqual(freeOk.error?.message, "cancel_fee_not_answered");
+  assert.equal(freeOk.report.preview_verified, true);
+  assert.equal(freeOk.report.c01_preview.fee_answer_verified, true);
+  assert.doesNotMatch(formatSafeStructuredLog(freeOk.report), /\p{Script=Han}/u);
+
+  for (const rejected of ["目前取消免費。", "現在取消會收取一百元手續費。"]) {
+    const res = await runPreview(rejected, fee50Policy);
+    assert.equal(res.error?.message, "cancel_fee_not_answered", rejected);
+    assert.equal(res.report.preview_verified, false);
+    assert.equal(res.report.c01_preview.fee_answer_verified, false);
+    assert.doesNotMatch(formatSafeStructuredLog(res.report), /\p{Script=Han}/u);
+  }
+  const fee50Ok = await runPreview(
+    "依該產品取消條款，取消費用為 50 元。",
+    fee50Policy,
+  );
+  assert.notEqual(fee50Ok.error?.message, "cancel_fee_not_answered");
+  assert.equal(fee50Ok.report.preview_verified, true);
+  assert.equal(fee50Ok.report.c01_preview.fee_answer_verified, true);
+  assert.doesNotMatch(formatSafeStructuredLog(fee50Ok.report), /\p{Script=Han}/u);
 });
 
 test("DEV-5 seed 24h expiry stays eligible for both <24h and >24h tomorrow reservation windows", async () => {
