@@ -90,6 +90,8 @@ def run_workflow_gate(
     repo: str = "org/repo",
     reviews: list[dict[str, object]] | None = None,
     comments: list[dict[str, object]] | None = None,
+    workflow_runs: list[dict[str, object]] | None = None,
+    run_approvals: dict[int, list[dict[str, object]]] | None = None,
     github_sha: str | None = None,
     expected_sha: str = "",
     input_ref: str = "dev",
@@ -108,8 +110,14 @@ def run_workflow_gate(
         output_path = Path(tmp) / "github-output"
         reviews_path = Path(tmp) / "reviews.json"
         comments_path = Path(tmp) / "comments.json"
+        runs_path = Path(tmp) / "runs.json"
+        approvals_dir = Path(tmp) / "approvals"
+        approvals_dir.mkdir()
         reviews_path.write_text(json.dumps([reviews or []]), encoding="utf-8")
         comments_path.write_text(json.dumps([comments or []]), encoding="utf-8")
+        runs_path.write_text(json.dumps([{"workflow_runs": workflow_runs or []}]), encoding="utf-8")
+        for rid, items in (run_approvals or {}).items():
+            (approvals_dir / f"{rid}.json").write_text(json.dumps([items]), encoding="utf-8")
         gh_bin = Path(tmp) / "gh"
         if gh_fail:
             gh_script = "#!/usr/bin/env bash\necho 'gh error' >&2\nexit 1\n"
@@ -124,6 +132,11 @@ def run_workflow_gate(
                 "  case \"$2\" in\n"
                 f"    */pulls/*/reviews*) cat {reviews_path} ;;\n"
                 f"    */issues/*/comments*) cat {comments_path} ;;\n"
+                f"    */actions/runs\\?head_sha=*) cat {runs_path} ;;\n"
+                "    */actions/runs/*/approvals*)\n"
+                "      rid=$(echo \"$2\" | sed -E 's#.*/actions/runs/([0-9]+)/approvals.*#\\1#')\n"
+                f"      if [ -f {approvals_dir}/$rid.json ]; then cat {approvals_dir}/$rid.json; else echo '[[]]'; fi\n"
+                "      ;;\n"
                 "    *) echo '[]' ;;\n"
                 "  esac\n"
                 "  exit 0\n"
@@ -468,23 +481,46 @@ class StaticCheckOwnershipTests(unittest.TestCase):
             "id": 12, "author_association": "NONE",
             "body": f"<!-- pantheon-full-ci-approval pr=4799 sha={sha1} -->",
         }]
+        def make_integ_run(rid: int = 8101, *, pr: int = 4799, sha: str = sha1, path: str = ".github/workflows/ci-integ.yml", name: str = "CI (integration trunk)") -> dict[str, object]:
+            return {
+                "id": rid, "name": name, "path": path, "event": "pull_request",
+                "head_sha": sha, "pull_requests": [{"number": pr}],
+                "status": "waiting", "conclusion": None,
+            }
+
+        def make_approval(*, state: str = "approved", env_name: str = "ui-e2e-after-approval", login: str = "ajoe734") -> dict[str, object]:
+            return {
+                "state": state, "user": {"login": login},
+                "environments": [{"name": env_name}],
+            }
+
         cases = (
-            ("no_approval", sha1, "org/repo", [], [], False, None, "false", "false"),
-            ("approved_same_sha", sha1, "org/repo", approved_sha1, [], False, None, "true", "true"),
-            ("approved_sha1_head_sha2_race", sha2, "org/repo", approved_sha1, [], False, None, "false", "false"),
-            ("changes_requested_supersedes", sha1, "org/repo", approved_then_changes, [], False, None, "false", "false"),
-            ("untrusted_review", sha1, "org/repo", untrusted_review, [], False, None, "false", "false"),
-            ("trusted_attest_same_sha", sha1, "org/repo", [], trusted_attest_sha1, False, None, "true", "true"),
-            ("attest_sha1_head_sha2_race", sha2, "org/repo", [], trusted_attest_sha1, False, None, "false", "false"),
-            ("attest_revoked", sha1, "org/repo", [], revoked_attest_sha1, False, None, "false", "false"),
-            ("attest_fork_rejected", sha1, "fork/repo", [], trusted_attest_sha1, False, None, "false", "false"),
-            ("attest_untrusted_author", sha1, "org/repo", [], untrusted_attest_sha1, False, None, "false", "false"),
-            ("attest_blocked_by_changes_req", sha1, "org/repo", approved_then_changes, trusted_attest_sha1, False, None, "false", "false"),
-            ("gh_api_failure_fail_closed", sha1, "org/repo", [], [], True, None, "false", "false"),
-            ("malformed_json_fail_closed", sha1, "org/repo", [], [], False, "{not-json", "false", "false"),
+            ("no_approval", sha1, "org/repo", [], [], None, None, False, None, 0, "false", "false"),
+            ("approved_same_sha", sha1, "org/repo", approved_sha1, [], None, None, False, None, 0, "true", "true"),
+            ("approved_sha1_head_sha2_race", sha2, "org/repo", approved_sha1, [], None, None, False, None, 0, "false", "false"),
+            ("changes_requested_supersedes", sha1, "org/repo", approved_then_changes, [], None, None, False, None, 0, "false", "false"),
+            ("untrusted_review", sha1, "org/repo", untrusted_review, [], None, None, False, None, 0, "false", "false"),
+            ("trusted_attest_same_sha", sha1, "org/repo", [], trusted_attest_sha1, None, None, False, None, 0, "true", "true"),
+            ("attest_sha1_head_sha2_race", sha2, "org/repo", [], trusted_attest_sha1, None, None, False, None, 0, "false", "false"),
+            ("attest_revoked", sha1, "org/repo", [], revoked_attest_sha1, None, None, False, None, 0, "false", "false"),
+            ("attest_fork_rejected", sha1, "fork/repo", [], trusted_attest_sha1, None, None, False, None, 0, "false", "false"),
+            ("attest_untrusted_author", sha1, "org/repo", [], untrusted_attest_sha1, None, None, False, None, 0, "false", "false"),
+            ("attest_blocked_by_changes_req", sha1, "org/repo", approved_then_changes, trusted_attest_sha1, None, None, False, None, 0, "false", "false"),
+            ("bridge_approved_same_sha", sha1, "org/repo", [], [], [make_integ_run()], {8101: [make_approval()]}, False, None, 0, "true", "true"),
+            ("bridge_wrong_pr", sha1, "org/repo", [], [], [make_integ_run(pr=9999)], {8101: [make_approval()]}, False, None, 0, "false", "false"),
+            ("bridge_sha1_head_sha2_race", sha2, "org/repo", [], [], [make_integ_run(sha=sha1)], {8101: [make_approval()]}, False, None, 0, "false", "false"),
+            ("bridge_wrong_workflow", sha1, "org/repo", [], [], [make_integ_run(path=".github/workflows/other.yml", name="Other")], {8101: [make_approval()]}, False, None, 0, "false", "false"),
+            ("bridge_wrong_environment", sha1, "org/repo", [], [], [make_integ_run()], {8101: [make_approval(env_name="other-env")]}, False, None, 0, "false", "false"),
+            ("bridge_rejected", sha1, "org/repo", [], [], [make_integ_run()], {8101: [make_approval(state="rejected")]}, False, None, 0, "false", "false"),
+            ("bridge_fork_rejected", sha1, "fork/repo", [], [], [make_integ_run()], {8101: [make_approval()]}, False, None, 0, "false", "false"),
+            ("bridge_blocked_by_changes_req", sha1, "org/repo", approved_then_changes, [], [make_integ_run()], {8101: [make_approval()]}, False, None, 0, "false", "false"),
+            ("bridge_blocked_by_revoked_attest", sha1, "org/repo", [], revoked_attest_sha1, [make_integ_run()], {8101: [make_approval()]}, False, None, 0, "false", "false"),
+            ("bridge_empty_approvals_unapproved", sha1, "org/repo", [], [], [make_integ_run()], {8101: []}, False, None, 0, "false", "false"),
+            ("gh_api_failure_fails_gate_explicitly", sha1, "org/repo", [], [], None, None, True, None, 1, None, None),
+            ("malformed_json_fails_gate_explicitly", sha1, "org/repo", [], [], None, None, False, "{not-json", 1, None, None),
         )
         for workflow in ("ci.yml", "ci-integ.yml"):
-            for label, head_sha, head_repo, reviews, comments, gh_fail, raw, exp_full, exp_auth in cases:
+            for label, head_sha, head_repo, reviews, comments, wf_runs, approvals, gh_fail, raw, expect_rc, exp_full, exp_auth in cases:
                 with self.subTest(workflow=workflow, case=label):
                     out = run_workflow_gate(
                         workflow,
@@ -498,11 +534,58 @@ class StaticCheckOwnershipTests(unittest.TestCase):
                         repo="org/repo",
                         reviews=reviews,
                         comments=comments,
+                        workflow_runs=wf_runs,
+                        run_approvals=approvals,
                         gh_fail=gh_fail,
                         gh_raw_output=raw,
+                        expect_rc=expect_rc,
                     )
-                    self.assertEqual(out.get("run_full_ci"), exp_full)
-                    self.assertEqual(out.get("approval_verified"), exp_auth)
+                    if expect_rc == 0:
+                        self.assertEqual(out.get("run_full_ci"), exp_full)
+                        self.assertEqual(out.get("approval_verified"), exp_auth)
+                    else:
+                        self.assertIn("approval query error:", out.get("_stderr", ""))
+
+        # Gate query failure (run_full_ci == '') must keep REQUIRED check names
+        # (never draft names) and fail closed in both aggregate scripts.
+        gate_fail_ctx = {
+            "github.event_name": "pull_request",
+            "github.event.action": "ready_for_review",
+            "github.base_ref": "dev",
+            "github.event.pull_request.draft": False,
+            "needs.scope.outputs.run_full_ci": "",
+            "needs.candidate.outputs.run_full_ci": "",
+        }
+        for job, (required_name, _) in REQUIRED_CHECK_SPECS.items():
+            self.assertEqual(expression(scalar(job_block(CI, job), "name", 4), gate_fail_ctx), required_name)
+        self.assertEqual(expression(scalar(job_block(INTEG, "ci-integ"), "name", 4), gate_fail_ctx), "ci-integ")
+
+        smoke_script = step_block(job_block(CI, "smoke-acceptance"), "Aggregate scoped smoke gate").split("        run: |\n", 1)[1]
+        smoke_res = subprocess.run(
+            ["bash", "-e", "-c", smoke_script], capture_output=True, text=True,
+            env={
+                **os.environ, "SCOPE_RESULT": "failure", "RUN_FULL_CI": "",
+                "APPROVAL_VERIFIED": "", "EVENT_NAME": "pull_request",
+                "EVENT_ACTION": "ready_for_review", "BASE_REF": "dev",
+                "PR_DRAFT": "false", "PRODUCT_REQUIRED": "true",
+                "PRODUCT_SMOKE_RESULT": "skipped",
+            },
+        )
+        self.assertNotEqual(smoke_res.returncode, 0)
+
+        integ_script = step_block(job_block(INTEG, "ci-integ"), "Aggregate").split("        run: |\n", 1)[1]
+        integ_vals = {key: "skipped" for key in re.findall(r"\$\{\{ ([\w.-]+) \}\}", integ_script)}
+        integ_vals.update({
+            "needs.candidate.result": "failure",
+            "needs.candidate.outputs.run_full_ci": "",
+            "needs.candidate.outputs.approval_verified": "",
+            "github.event_name": "pull_request",
+            "github.event.action": "ready_for_review",
+            "github.event.pull_request.draft": "false",
+        })
+        integ_rendered = re.sub(r"\$\{\{ ([\w.-]+) \}\}", lambda m: integ_vals[m.group(1)], integ_script)
+        integ_res = subprocess.run(["bash", "-e", "-c", integ_rendered], capture_output=True, text=True)
+        self.assertNotEqual(integ_res.returncode, 0)
 
     def test_manual_dispatch_supports_dev_base_expected_sha_and_postgis_voice_audio(self) -> None:
         self.assertIn("base_ref:", CI)
@@ -794,6 +877,7 @@ class StaticCheckOwnershipTests(unittest.TestCase):
     def test_unapproved_ready_dev_pr_event_converts_pr_back_to_draft_safely(self) -> None:
         self.assertIn("permissions:\n  contents: read\n", INTEG)
         candidate = job_block(INTEG, "candidate")
+        self.assertIn("      actions: read\n", candidate)
         self.assertIn("      pull-requests: write\n", candidate)
         self.assertIn("      issues: read\n", candidate)
         self.assertNotIn("actions/checkout", candidate)
@@ -803,7 +887,8 @@ class StaticCheckOwnershipTests(unittest.TestCase):
             ("pull_request", "opened", False, "false", "org/repo", True),
             ("pull_request", "synchronize", False, "false", "org/repo", True),
             ("pull_request", "reopened", False, "false", "org/repo", True),
-            ("pull_request", "ready_for_review", False, "false", "org/repo", True),
+            ("pull_request", "ready_for_review", False, "false", "org/repo", False),
+            ("pull_request", "ready_for_review", False, "", "org/repo", False),
             ("pull_request", "ready_for_review", False, "true", "org/repo", False),
             ("pull_request", "opened", True, "false", "org/repo", False),
             ("pull_request", "synchronize", True, "false", "org/repo", False),
@@ -872,6 +957,92 @@ class StaticCheckOwnershipTests(unittest.TestCase):
                 }
                 result = subprocess.run(["bash", "-e", "-c", script], capture_output=True, text=True, env=env)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                calls = log_path.read_text(encoding="utf-8")
+                self.assertEqual("convertPullRequestToDraft" in calls, expect_mutation, calls)
+
+        # approval-bridge transition job handles ready_for_review cleanly without
+        # blocking `ci-integ (draft checkpoint)` or gating `ui-*-e2e` jobs.
+        bridge = job_block(INTEG, "approval-bridge")
+        self.assertIn("    environment: ui-e2e-after-approval\n", bridge)
+        self.assertIn("    timeout-minutes: 10\n", bridge)
+        self.assertIn("      actions: read\n", bridge)
+        self.assertIn("      contents: read\n", bridge)
+        self.assertIn("      pull-requests: write\n", bridge)
+        self.assertNotIn("actions/checkout", bridge)
+        self.assertNotIn("approval-bridge", job_block(INTEG, "ci-integ").split("runs-on:", 1)[0])
+        bridge_if = scalar(bridge, "if", 4)
+        for event, action, draft, run_full_ci, head_repo, expected in (
+            ("pull_request", "ready_for_review", False, "false", "org/repo", True),
+            ("pull_request", "ready_for_review", False, "", "org/repo", False),
+            ("pull_request", "ready_for_review", False, "true", "org/repo", False),
+            ("pull_request", "synchronize", False, "false", "org/repo", False),
+            ("pull_request", "ready_for_review", True, "false", "org/repo", False),
+            ("pull_request", "ready_for_review", False, "false", "fork/repo", False),
+        ):
+            ctx = {
+                "github.event_name": event,
+                "github.event.action": action,
+                "github.event.pull_request.draft": draft,
+                "needs.candidate.outputs.run_full_ci": run_full_ci,
+                "github.event.pull_request.head.repo.full_name": head_repo,
+                "github.repository": "org/repo",
+            }
+            with self.subTest(bridge_if=True, event=event, action=action, draft=draft, run_full_ci=run_full_ci, head_repo=head_repo):
+                self.assertEqual(bool(expression(bridge_if, ctx)), expected)
+
+        bridge_step = step_block(bridge, "Return ready dev PR to draft after transition bridge or unapproved ready_for_review")
+        bridge_run_lines = bridge_step.split("        run: |\n", 1)[1].splitlines()
+        bridge_script_lines = []
+        for line in bridge_run_lines:
+            if line and not line.startswith("          "):
+                break
+            bridge_script_lines.append(line[10:])
+        bridge_script = "\n".join(bridge_script_lines)
+        for label, approvals_json, state, is_draft, actual_sha, expect_mutation, expect_msg in (
+            ("bridge_approved", '[[{"state":"approved","user":{"login":"ajoe734"},"environments":[{"name":"ui-e2e-after-approval"}]}]]', "OPEN", False, head_sha, True, "bridge_state=approved"),
+            ("bridge_unapproved", "[[]]", "OPEN", False, head_sha, True, "bridge_state=unapproved"),
+            ("bridge_already_draft", "[[]]", "OPEN", True, head_sha, False, "Skipping draft conversion"),
+            ("bridge_head_moved", "[[]]", "OPEN", False, moved_sha, False, "Skipping draft conversion"),
+            ("bridge_closed_pr", "[[]]", "CLOSED", False, head_sha, False, "Skipping draft conversion"),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory(prefix="bridge-undo-") as tmp:
+                log_path = Path(tmp) / "gh.log"
+                approvals_path = Path(tmp) / "approvals.json"
+                approvals_path.write_text(approvals_json, encoding="utf-8")
+                gh_bin = Path(tmp) / "gh"
+                draft_json = "true" if is_draft else "false"
+                gh_bin.write_text(
+                    f"#!/usr/bin/env bash\n"
+                    f"echo \"$*\" >> {log_path}\n"
+                    f"if [ \"$1\" = \"api\" ] && [[ \"$2\" == */approvals ]]; then\n"
+                    f"  cat {approvals_path}\n"
+                    f"  exit 0\n"
+                    f"fi\n"
+                    f"if [ \"$1\" = \"pr\" ] && [ \"$2\" = \"view\" ]; then\n"
+                    f"  printf '{{\"state\":\"{state}\",\"isDraft\":{draft_json},\"headRefOid\":\"{actual_sha}\"}}'\n"
+                    f"  exit 0\n"
+                    f"fi\n"
+                    f"if [ \"$1\" = \"api\" ] && [ \"$2\" = \"graphql\" ]; then\n"
+                    f"  printf '{{\"data\":{{\"convertPullRequestToDraft\":{{\"pullRequest\":{{\"isDraft\":true}}}}}}}}'\n"
+                    f"  exit 0\n"
+                    f"fi\n"
+                    f"exit 9\n",
+                    encoding="utf-8",
+                )
+                gh_bin.chmod(0o755)
+                env = {
+                    **os.environ,
+                    "PATH": f"{tmp}:{os.environ['PATH']}",
+                    "GH_TOKEN": "stub-token",
+                    "PR_NUMBER": "4799",
+                    "PR_NODE_ID": "PR_node_4799",
+                    "EXPECTED_HEAD_SHA": head_sha,
+                    "REPO": "org/repo",
+                    "RUN_ID": "8101",
+                }
+                result = subprocess.run(["bash", "-e", "-c", bridge_script], capture_output=True, text=True, env=env)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(expect_msg, result.stdout)
                 calls = log_path.read_text(encoding="utf-8")
                 self.assertEqual("convertPullRequestToDraft" in calls, expect_mutation, calls)
 

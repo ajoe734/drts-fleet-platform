@@ -56,6 +56,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
+      actions: read
       contents: read
       pull-requests: read
       issues: read
@@ -169,18 +170,28 @@ jobs:
           import os
           import re
           import subprocess
+          import sys
+          import time
           TRUSTED = {"OWNER", "MEMBER", "COLLABORATOR"}
           MARKER_RE = re.compile(r"<!--\s*pantheon-full-ci-(approval|revoked)\s+pr=([1-9][0-9]*)\s+sha=([0-9a-f]{40})\s*-->")
+          def fetch_json(path):
+              last_err = None
+              for attempt in range(2):
+                  proc = subprocess.run(
+                      ["gh", "api", path, "--paginate", "--slurp"],
+                      capture_output=True, text=True, timeout=30, check=False,
+                  )
+                  if proc.returncode == 0:
+                      payload = json.loads(proc.stdout or "[]")
+                      if not isinstance(payload, list):
+                          raise ValueError("expected list")
+                      return payload
+                  last_err = f"gh api failed: {proc.returncode}"
+                  if attempt == 0:
+                      time.sleep(0.05)
+              raise RuntimeError(last_err or "gh api failed")
           def fetch_list(path):
-              proc = subprocess.run(
-                  ["gh", "api", path, "--paginate", "--slurp"],
-                  capture_output=True, text=True, timeout=30, check=False,
-              )
-              if proc.returncode != 0:
-                  raise RuntimeError(f"gh api failed: {proc.returncode}")
-              payload = json.loads(proc.stdout or "[]")
-              if not isinstance(payload, list):
-                  raise ValueError("expected list")
+              payload = fetch_json(path)
               items = []
               for page in payload:
                   if isinstance(page, list):
@@ -188,6 +199,17 @@ jobs:
                   else:
                       items.append(page)
               return items
+          def fetch_workflow_runs(path):
+              payload = fetch_json(path)
+              runs = []
+              for page in payload:
+                  if isinstance(page, dict) and isinstance(page.get("workflow_runs"), list):
+                      runs.extend(page["workflow_runs"])
+                  elif isinstance(page, list):
+                      runs.extend(page)
+                  else:
+                      raise ValueError("expected workflow_runs list")
+              return runs
           try:
               repo = os.environ.get("REPO", "").strip()
               pr_raw = os.environ.get("PR_NUMBER", "").strip()
@@ -234,19 +256,68 @@ jobs:
                           if marker_pr == pr_number:
                               last_directive = (kind, marker_pr, marker_sha)
               attestation_approved = (not has_changes_requested) and last_directive == ("approval", pr_number, head_sha)
-              print("true" if (review_approved or attestation_approved) else "false")
-          except Exception:
-              print("false")
+              bridge_approved = False
+              if (
+                  (not review_approved)
+                  and (not attestation_approved)
+                  and (not has_changes_requested)
+                  and bool(head_repo)
+                  and head_repo == repo
+                  and last_directive != ("revoked", pr_number, head_sha)
+              ):
+                  runs = fetch_workflow_runs(
+                      f"repos/{repo}/actions/runs?head_sha={head_sha}&event=pull_request&per_page=100"
+                  )
+                  matching_runs = []
+                  for r in runs:
+                      if not isinstance(r, dict):
+                          continue
+                      rid = r.get("id")
+                      if not isinstance(rid, int) or isinstance(rid, bool):
+                          continue
+                      if r.get("event") != "pull_request" or r.get("head_sha") != head_sha:
+                          continue
+                      run_path = str(r.get("path") or "").strip()
+                      run_name = str(r.get("name") or "").strip()
+                      if not (run_path == ".github/workflows/ci-integ.yml" or (not run_path and run_name == "CI (integration trunk)")):
+                          continue
+                      prs = r.get("pull_requests")
+                      if not isinstance(prs, list) or not any(isinstance(p, dict) and p.get("number") == pr_number for p in prs):
+                          continue
+                      matching_runs.append(r)
+                  matching_runs.sort(key=lambda r: int(r["id"]), reverse=True)
+                  for r in matching_runs[:10]:
+                      approvals = fetch_list(f"repos/{repo}/actions/runs/{r['id']}/approvals")
+                      if any(
+                          isinstance(a, dict)
+                          and str(a.get("state") or "").lower() == "approved"
+                          and isinstance((a.get("user") or {}).get("login"), str)
+                          and (a.get("user") or {}).get("login").strip()
+                          and any(
+                              isinstance(e, dict) and e.get("name") == "ui-e2e-after-approval"
+                              for e in (a.get("environments") or [])
+                          )
+                          for a in approvals
+                      ):
+                          bridge_approved = True
+                          break
+              print("true" if (review_approved or attestation_approved or bridge_approved) else "false")
+          except Exception as exc:
+              print(f"approval query error: {type(exc).__name__}", file=sys.stderr)
+              print("error")
           PY
             )"
             if [ "$approved" = "true" ]; then
               echo "run_full_ci=true" >> "$GITHUB_OUTPUT"
               echo "approval_verified=true" >> "$GITHUB_OUTPUT"
               echo "Same-SHA approval verified for PR #$PR_NUMBER head $PR_HEAD_SHA: running full CI."
-            else
+            elif [ "$approved" = "false" ]; then
               echo "run_full_ci=false" >> "$GITHUB_OUTPUT"
               echo "approval_verified=false" >> "$GITHUB_OUTPUT"
               echo "Unapproved ready_for_review dev PR head: running fast checks only; full CI starts only after same-SHA review approval."
+            else
+              echo "::error::Unable to verify same-SHA approval for PR #$PR_NUMBER head $PR_HEAD_SHA (GitHub API query error); failing gate so it can be retried without emitting draft-only success."
+              exit 1
             fi
           fi
       - id: classify
@@ -265,7 +336,7 @@ jobs:
             --github-output "$GITHUB_OUTPUT"
 
   commit-trailers:
-    name: ${{ (github.event_name == 'pull_request' && needs.scope.outputs.run_full_ci != 'true') && 'Commit trailers (draft fast check)' || 'Commit trailers' }}
+    name: ${{ (github.event_name == 'pull_request' && needs.scope.outputs.run_full_ci == 'false') && 'Commit trailers (draft fast check)' || 'Commit trailers' }}
     needs: scope
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -406,7 +477,7 @@ jobs:
         run: ./scripts/ci/check-no-real-institutions.sh
 
   runtime-mirror-guard:
-    name: ${{ (github.event_name == 'pull_request' && needs.scope.outputs.run_full_ci != 'true') && 'Runtime mirror guard (draft fast check)' || 'Runtime mirror guard' }}
+    name: ${{ (github.event_name == 'pull_request' && needs.scope.outputs.run_full_ci == 'false') && 'Runtime mirror guard (draft fast check)' || 'Runtime mirror guard' }}
     needs: scope
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1135,7 +1206,7 @@ jobs:
           retention-days: 7
 
   smoke-acceptance:
-    name: ${{ (github.event_name == 'pull_request' && needs.scope.outputs.run_full_ci != 'true') && 'Smoke acceptance (draft fast check)' || 'Smoke acceptance' }}
+    name: ${{ (github.event_name == 'pull_request' && needs.scope.outputs.run_full_ci == 'false') && 'Smoke acceptance (draft fast check)' || 'Smoke acceptance' }}
     needs: [scope, product_smoke_acceptance, voice-audio-d1]
     # Stays `always()`, although a cancelled run then still waits for a runner
     # to schedule this job. Smoke acceptance is a required check on dev, and

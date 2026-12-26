@@ -480,8 +480,9 @@ def build_branch_protocol_block(
         "`ci-integ (draft checkpoint)` 都不是完整候選證據，交接前與審查中都不要等完整 CI。"
         "同 SHA 獨立審查核准後，GitHub bus 才會把 PR 轉為正式並啟動一次完整 CI；"
         "退修或核准後有新推送會失效先前核准並轉回草稿。"
-        "高風險改動若需在審查前跑完整 CI，可手動執行 `gh workflow run ci.yml --ref <branch>` "
-        "與 `gh workflow run ci-integ.yml --ref <branch>`。\n"
+        "高風險改動若需在審查前跑完整 CI，可依 `tools/development-orchestrator/skills/worker-anchor-commit.md` 第 6 步，"
+        f"在已推送的候選分支手動執行 `gh workflow run ci.yml --ref {branch} -f base_ref={base_branch} -f expected_sha=<CANDIDATE_SHA>` "
+        f"與 `gh workflow run ci-integ.yml --ref {branch} -f ref=<CANDIDATE_SHA>`。\n"
         "- 完整協議與 trigger checklist：`tools/development-orchestrator/skills/worker-anchor-commit.md`。\n"
     )
 

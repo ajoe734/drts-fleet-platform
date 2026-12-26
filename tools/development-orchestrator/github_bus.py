@@ -976,6 +976,7 @@ def convert_pr_to_draft_if_needed(
         entry["pr_is_draft"] = True
         entry.pop("full_ci_triggered", None)
         entry.pop("full_ci_trigger", None)
+        entry.pop("gate_failure_reruns", None)
         if revoke_attestation:
             _post_full_ci_revocation_if_attested(entry, repo, number)
         return False
@@ -985,6 +986,7 @@ def convert_pr_to_draft_if_needed(
     entry["pr_is_draft"] = True
     entry.pop("full_ci_triggered", None)
     entry.pop("full_ci_trigger", None)
+    entry.pop("gate_failure_reruns", None)
     write_activity_log(
         config,
         {
@@ -1596,6 +1598,214 @@ CANDIDATE_SYNC_DEFERRED_STALL_THRESHOLD = 4
 # job always changes some check or run before this much time has passed.
 CANDIDATE_CI_UNCHANGED_STALL_SECONDS = 60 * 60
 CANDIDATE_CI_WAITING_LIMIT = 10
+GATE_FAILURE_RECOVERY_SPECS: tuple[tuple[str, str, str, frozenset[str]], ...] = (
+    ("CI", ".github/workflows/ci.yml", "Change scope", frozenset({"Change scope", "Smoke acceptance"})),
+    ("CI (integration trunk)", ".github/workflows/ci-integ.yml", "candidate", frozenset({"candidate", "ci-integ"})),
+)
+MAX_GATE_RERUN_PROPAGATION_POLLS = 6
+
+
+def _recover_failed_approval_gate_runs(
+    config: dict[str, Any],
+    bus_state: dict[str, Any],
+    repo: str,
+    task: dict[str, Any],
+    number: int,
+    head_sha: str,
+    observation: dict[str, Any],
+    *,
+    excluded_run_ids: set[int] | None = None,
+) -> tuple[bool, bool]:
+    """Retry a gate-only `run_attempt == 1` failure on the failed workflow once.
+
+    Returns ``(should_defer_failure, changed)``. Never masks real test failures,
+    never retries a completed sibling workflow, and never toggles PR draft state.
+    """
+    if (
+        not candidate_approved_for_full_ci(task)
+        or str(observation.get("state") or "").upper() != "OPEN"
+        or observation.get("isDraft") is not False
+        or not _requires_dev_mandatory_checks(config, observation)
+    ):
+        return False, False
+    try:
+        checks, workflow_runs = latest_workflow_checks(observation)
+    except (ValueError, TypeError):
+        return False, False
+    excluded = {
+        rid for rid in (excluded_run_ids or set())
+        if isinstance(rid, int) and not isinstance(rid, bool)
+    }
+    draft_run_ids = _draft_checkpoint_run_ids(checks)
+    ignored_run_ids = excluded | draft_run_ids
+    active_checks = [
+        check for check in latest_check_runs(checks, separate_runs=bool(workflow_runs))
+        if isinstance(check, dict)
+        and not _is_draft_checkpoint_check(check)
+        and action_run_id(check) not in ignored_run_ids
+    ]
+    checks_by_run: dict[int | None, list[dict[str, Any]]] = {}
+    for check in active_checks:
+        checks_by_run.setdefault(action_run_id(check), []).append(check)
+
+    target_branch = str(observation.get("headRefName") or "")
+    candidate_runs: dict[int, dict[str, Any]] = {}
+    for run in workflow_runs:
+        if not isinstance(run, dict):
+            continue
+        rid = run.get("id")
+        if not isinstance(rid, int) or isinstance(rid, bool) or rid in ignored_run_ids:
+            continue
+        if (
+            run.get("event") != "pull_request"
+            or run.get("head_sha") != head_sha
+            or (target_branch and run.get("head_branch") != target_branch)
+        ):
+            continue
+        prs = run.get("pull_requests")
+        if not (isinstance(prs, list) and any(isinstance(p, dict) and p.get("number") == number for p in prs)):
+            continue
+        candidate_runs[rid] = run
+
+    failed_run_ids: set[int | None] = set()
+    for rid, run in candidate_runs.items():
+        if str(run.get("conclusion") or "").upper() in FAILED_WORKFLOW_CONCLUSIONS:
+            failed_run_ids.add(rid)
+    for rid, run_checks in checks_by_run.items():
+        if any(str(c.get("conclusion") or "").upper() in FAILED_WORKFLOW_CONCLUSIONS for c in run_checks):
+            failed_run_ids.add(rid)
+    if not failed_run_ids:
+        return False, False
+
+    entry = task_bus_entry(bus_state, str(task["id"]))
+    generation = str(task.get("candidate_generation") or "")
+    trigger_key = {"pr": number, "head_sha": head_sha, "candidate_generation": generation}
+    trigger = entry.get("full_ci_trigger")
+    trigger_matches = (
+        isinstance(trigger, dict)
+        and trigger.get("pr") == number
+        and trigger.get("head_sha") == head_sha
+        and str(trigger.get("candidate_generation") or "") == generation
+    )
+    mandatory_specs = set(MANDATORY_DEV_CHECK_WORKFLOWS.values())
+    has_non_failing_sibling = any(
+        rid not in failed_run_ids
+        and any(_matches_workflow_spec(run, wf_name, wf_path) for wf_name, wf_path in mandatory_specs)
+        for rid, run in candidate_runs.items()
+    )
+    if not (trigger_matches or has_non_failing_sibling):
+        return False, False
+
+    recoverable_ids: list[int] = []
+    for rid in sorted(failed_run_ids, key=lambda v: -1 if v is None else v):
+        if rid is None or rid not in candidate_runs:
+            return False, False
+        run = candidate_runs[rid]
+        if (
+            str(run.get("status") or "").upper() != "COMPLETED"
+            or str(run.get("conclusion") or "").upper() != "FAILURE"
+            or run.get("run_attempt") != 1
+        ):
+            return False, False
+        matched_spec = next(
+            (spec for spec in GATE_FAILURE_RECOVERY_SPECS if _matches_workflow_spec(run, spec[0], spec[1])),
+            None,
+        )
+        if matched_spec is None:
+            return False, False
+        _, _, gate_job_name, allowed_failed_names = matched_spec
+        run_checks = checks_by_run.get(rid) or []
+        gate_failed = any(
+            c.get("name") == gate_job_name
+            and str(c.get("status") or "").upper() == "COMPLETED"
+            and str(c.get("conclusion") or "").upper() == "FAILURE"
+            for c in run_checks
+        )
+        if not gate_failed:
+            return False, False
+        failed_checks = [
+            c for c in run_checks
+            if str(c.get("conclusion") or "").upper() in FAILED_WORKFLOW_CONCLUSIONS
+        ]
+        if any(c.get("name") not in allowed_failed_names for c in failed_checks):
+            return False, False
+        recoverable_ids.append(rid)
+
+    stored = entry.get("gate_failure_reruns")
+    if (
+        not isinstance(stored, dict)
+        or stored.get("key") != trigger_key
+        or not isinstance(stored.get("retried_run_ids"), list)
+        or not isinstance(stored.get("propagation_polls"), dict)
+    ):
+        stored = {
+            "key": trigger_key,
+            "retried_run_ids": [],
+            "propagation_polls": {},
+        }
+    retried_run_ids = [
+        rid for rid in stored["retried_run_ids"]
+        if isinstance(rid, int) and not isinstance(rid, bool)
+    ]
+    propagation_polls = {
+        str(k): int(v) for k, v in stored["propagation_polls"].items()
+        if isinstance(v, int) and not isinstance(v, bool)
+    }
+
+    changed = False
+    deferred = False
+    for rid in recoverable_ids:
+        if rid not in retried_run_ids:
+            try:
+                run_gh(["api", "--method", "POST", f"repos/{repo}/actions/runs/{rid}/rerun-failed-jobs"])
+            except GitHubBusOffline:
+                raise
+            except GitHubBusError as exc:
+                write_activity_log(
+                    config,
+                    {
+                        "type": "github_candidate_gate_rerun_failed",
+                        "task_id": task.get("id"),
+                        "message": (
+                            f"Failed to rerun approval gate for PR #{number} run {rid}: "
+                            f"{classify_candidate_read_error(exc)}"
+                        ),
+                        "github_pr": number,
+                        "github_run": rid,
+                    },
+                )
+                return False, changed
+            retried_run_ids.append(rid)
+            propagation_polls[str(rid)] = 0
+            stored["retried_run_ids"] = retried_run_ids
+            stored["propagation_polls"] = propagation_polls
+            entry["gate_failure_reruns"] = stored
+            write_activity_log(
+                config,
+                {
+                    "type": "github_candidate_gate_rerun_requested",
+                    "task_id": task.get("id"),
+                    "message": (
+                        f"Requested single rerun of failed approval gate on PR #{number} "
+                        f"run {rid} for candidate {head_sha[:12]}."
+                    ),
+                    "github_pr": number,
+                    "github_run": rid,
+                },
+            )
+            changed = True
+            deferred = True
+        else:
+            polls = propagation_polls.get(str(rid), 0) + 1
+            if polls <= MAX_GATE_RERUN_PROPAGATION_POLLS:
+                propagation_polls[str(rid)] = polls
+                stored["retried_run_ids"] = retried_run_ids
+                stored["propagation_polls"] = propagation_polls
+                entry["gate_failure_reruns"] = stored
+                deferred = True
+            else:
+                return False, changed
+    return deferred, changed
 # Stall codes with this prefix belong to the merge gate, so reconciliation
 # leaves them alone while the candidate is still integrating.
 MERGE_STALL_CODE_PREFIX = "merge:"
@@ -1633,11 +1843,9 @@ def _running_stall_reason(
     except (ValueError, TypeError):
         return None
     check_names = {check.get("name") for check in checks if isinstance(check, dict)}
-    draft_only = (
-        (DRAFT_CHECKPOINT_CHECK_NAME in check_names and FULL_CI_CHECK_NAME not in check_names)
-        or (bool(check_names & DRAFT_CI_CHECK_NAMES) and FULL_SMOKE_CHECK_NAME not in check_names)
-    )
-    if draft_only:
+    missing_ci_integ = DRAFT_CHECKPOINT_CHECK_NAME in check_names and FULL_CI_CHECK_NAME not in check_names
+    missing_ci = bool(check_names & DRAFT_CI_CHECK_NAMES) and FULL_SMOKE_CHECK_NAME not in check_names
+    if missing_ci_integ or missing_ci:
         draft_run_ids = _draft_checkpoint_run_ids(checks)
         for check in latest_check_runs(checks, separate_runs=bool(workflow_runs)):
             if _is_draft_checkpoint_check(check) or action_run_id(check) in draft_run_ids:
@@ -1652,9 +1860,14 @@ def _running_stall_reason(
             conclusion = str(run.get("conclusion") or "").upper()
             if status != "COMPLETED" or conclusion not in SUCCESSFUL_WORKFLOW_CONCLUSIONS:
                 return None
+        if missing_ci_integ:
+            return (
+                "draft_checkpoint_only",
+                "only draft checkpoint checks observed; awaiting full ci-integ",
+            )
         return (
-            "draft_checkpoint_only",
-            "only draft checkpoint checks observed; awaiting full ci-integ",
+            "draft_ci_only",
+            "only draft CI fast checks observed; awaiting full CI",
         )
     return None
 
@@ -3615,6 +3828,41 @@ def reconcile_candidate_lifecycle(
             continue
         note_job_row_checks(
             config, task_bus_entry(bus_state, str(task["id"])), task["id"], number, observation)
+        if ci_status == "failure":
+            deferred_gate_failure, rerun_changed = _recover_failed_approval_gate_runs(
+                config, bus_state, repo, task, number, head_sha, observation,
+                excluded_run_ids=excluded_run_ids,
+            )
+            if rerun_changed:
+                changed = True
+            if deferred_gate_failure:
+                if unverified_candidates is not None:
+                    unverified_candidates.add(str(task["id"]))
+                ci_status = "running"
+                ci_run_url = str(task.get("ci_run_url") or "")
+        elif ci_status == "success":
+            stored_reruns = entry.get("gate_failure_reruns")
+            if isinstance(stored_reruns, dict) and stored_reruns.get("key") == {
+                "pr": number,
+                "head_sha": head_sha,
+                "candidate_generation": str(task.get("candidate_generation") or ""),
+            }:
+                entry.pop("gate_failure_reruns", None)
+        else:
+            stored_reruns = entry.get("gate_failure_reruns")
+            if isinstance(stored_reruns, dict) and isinstance(stored_reruns.get("propagation_polls"), dict):
+                attempt2_ids = {
+                    str(run["id"])
+                    for run in (observation.get("workflowRuns") or [])
+                    if isinstance(run, dict)
+                    and isinstance(run.get("id"), int)
+                    and not isinstance(run.get("id"), bool)
+                    and isinstance(run.get("run_attempt"), int)
+                    and run["run_attempt"] >= 2
+                }
+                for rid_str in list(stored_reruns["propagation_polls"]):
+                    if rid_str in attempt2_ids:
+                        stored_reruns["propagation_polls"].pop(rid_str, None)
         if observations is not None:
             observations[str(task["id"])] = observation
         merge = observation.get("mergeCommit") or {}

@@ -132,6 +132,7 @@ def _draft_check_expected_workflow(name: Any) -> tuple[str, str] | None:
 DRAFT_CHECKPOINT_ALLOWED_EXECUTED_CHECK_NAMES = frozenset(
     {
         "candidate",
+        "Await local approval (transition bridge)",
         "changes",
         "Unit tests",
         "Repo classification",
