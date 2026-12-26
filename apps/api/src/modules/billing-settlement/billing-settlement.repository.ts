@@ -1212,13 +1212,31 @@ export class BillingSettlementRepository {
       : null;
   }
 
+  /** Which of these orders already are on one of this tenant's invoices. */
+  async listInvoicedOrderIds(
+    tenantId: string,
+    orderIds: readonly string[],
+    executor: Pick<DatabaseService, "query"> = this.databaseService!,
+  ): Promise<string[]> {
+    const result = await executor.query<{ order_id: string }>(
+      `SELECT DISTINCT line->>'orderId' AS order_id
+         FROM billing.phase1_tenant_invoices AS invoices
+        CROSS JOIN LATERAL jsonb_array_elements(invoices.record->'lines') AS line
+        WHERE invoices.tenant_id = $1 AND line->>'orderId' = ANY($2::text[])`,
+      [tenantId, orderIds],
+    );
+    return result.rows.map((row) => row.order_id);
+  }
+
   /**
-   * Saves a new invoice unless the period already has one, and returns the one
-   * that counts. The lock makes requests on any API instance decide in turn.
+   * Saves a new invoice and returns it, or returns the one its period already
+   * has. Returns null, and saves nothing, when one of its orders has been
+   * invoiced for another period: the caller has to make it again without them.
+   * The lock makes requests on any API instance decide in turn.
    */
   async createInvoiceIfAbsent(
     invoice: StoredTenantInvoiceRecord,
-  ): Promise<StoredTenantInvoiceRecord> {
+  ): Promise<StoredTenantInvoiceRecord | null> {
     return this.databaseService!.withTransaction(async (client) => {
       await client.query(
         "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
@@ -1226,6 +1244,12 @@ export class BillingSettlementRepository {
       );
       const existing = await this.findInvoiceForPeriod(invoice, client);
       if (existing) return existing;
+      const invoiced = await this.listInvoicedOrderIds(
+        invoice.tenantId,
+        invoice.lines.map((line) => line.orderId),
+        client,
+      );
+      if (invoiced.length > 0) return null;
       await this.persistChanges({ tenantInvoices: [invoice] }, client);
       return invoice;
     });

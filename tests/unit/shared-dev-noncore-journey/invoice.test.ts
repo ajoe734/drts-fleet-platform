@@ -411,6 +411,159 @@ describe.each([
       expect(noticeCount()).toBe(1);
     });
 
+    /**
+     * Holds every PDF until this many are asked for: by then each request has
+     * seen the trips as unbilled. Returns how many were asked for in total.
+     */
+    function holdPdfs(count: number) {
+      let asked = 0;
+      let release!: () => void;
+      const together = new Promise<void>((resolve) => (release = resolve));
+      for (const { store } of instances) {
+        const put = store.put.bind(store);
+        vi.spyOn(store, "put").mockImplementation(async (command) => {
+          if (++asked === count) release();
+          await together;
+          return put(command);
+        });
+      }
+      return () => asked;
+    }
+
+    /** No trip twice, and every invoice adds up to its own lines. */
+    function expectBilledOnce(invoices: TenantInvoiceRecord[], trips: Trip[]) {
+      expect(billed(invoices).sort()).toEqual(ids(trips));
+      const fare = new Map(trips.map((trip) => [trip.orderId, trip]));
+      for (const { lines, amount } of invoices) {
+        for (const line of lines)
+          expect(line.amount.amountMinor).toBe(
+            fare.get(line.orderId)!.amountMinor,
+          );
+        expect(amount.amountMinor).toBe(
+          lines.reduce((sum, line) => sum + line.amount.amountMinor, 0),
+        );
+      }
+    }
+    const alreadyBilled = {
+      ok: false,
+      refusalCode: "VALIDATION_ERROR",
+      message: expect.stringContaining("already on an invoice"),
+    };
+
+    it.each([
+      ["a later end", [0, 1], [0, 60_000]],
+      ["an earlier start", [0, 1], [-60_000, 1]],
+      ["a longer period on both sides", [0, 1], [-60_000, 60_000]],
+      ["a shorter period", [-60_000, 60_000], [0, 1]],
+      ["a period that starts on the same millisecond", [-1_000, 0], [0, 1_000]],
+      ["a period that ends on the same millisecond", [0, 1_000], [-1_000, 0]],
+    ])(
+      "does not bill a trip again when it is sent with %s",
+      async (_name, first, second) => {
+        const time = COMPLETIONS.travel_single[0]!;
+        const trip = await complete("travel_single", time);
+        const send = ([from, to]: number[]) =>
+          submit(shift(time, from!), shift(time, to!));
+        const issued = await send(first);
+        expect(issued).toMatchObject({ ok: true });
+        page.revalidate.mockReset();
+        const files = instances.map(({ store }) => vi.spyOn(store, "put"));
+        // Once per instance: the one that did not issue it has to know as well.
+        for (let turns = instances.length; turns > 0; turns -= 1)
+          expect(await send(second)).toMatchObject(alreadyBilled);
+        expect(page.revalidate).not.toHaveBeenCalled();
+        expect(files.flatMap(({ mock }) => mock.calls)).toEqual([]);
+        // The period that did bill it still gives its invoice.
+        expect(await send(first)).toEqual(issued);
+        const invoices = await register();
+        expect(invoices).toHaveLength(1);
+        expectBilledOnce(invoices, [trip]);
+        expect(noticeCount()).toBe(1);
+      },
+    );
+
+    it("bills only the new trips of a period that overlaps an invoice", async () => {
+      const [first, second, third, fourth] = COMPLETIONS.travel_group;
+      const early = [
+        await complete("travel_group", first!, 110_000),
+        await complete("travel_group", second!, 120_000),
+      ];
+      expect(await submit(first!, second!)).toMatchObject({ ok: true });
+      const late = [
+        await complete("travel_group", third!, 130_000),
+        await complete("travel_group", fourth!, 0),
+      ];
+      const issued = await submit(first!, fourth!);
+      const invoices = await register();
+      expect(invoices).toHaveLength(2);
+      const wider = invoices.find(
+        ({ periodEnd }) => periodEnd === utc(fourth!),
+      );
+      expect(issued).toMatchObject({ ok: true, invoiceId: wider!.invoiceId });
+      expect(wider).toMatchObject({
+        periodStart: utc(first!),
+        amount: { amountMinor: 130_000 },
+      });
+      expect(billed([wider!]).sort()).toEqual(ids(late));
+      expectBilledOnce(invoices, [...early, ...late]);
+      expect(await submit(third!, fourth!)).toMatchObject(alreadyBilled);
+      expect(await register()).toHaveLength(2);
+    });
+
+    it("bills once when four requests with different ends really overlap", async () => {
+      const time = COMPLETIONS.airport_pickup[0]!;
+      const trip = await complete("airport_pickup", time);
+      const asked = holdPdfs(4);
+      const results = await Promise.all(
+        [1, 2, 3, 4].map((end) => submit(time, shift(time, end))),
+      );
+      expect(asked()).toBe(4);
+      expect([...answers].sort()).toEqual([201, 400, 400, 400]);
+      const invoices = await register();
+      expect(invoices).toHaveLength(1);
+      expectBilledOnce(invoices, [trip]);
+      expect(results.filter(({ ok }) => ok)).toMatchObject([
+        { invoiceId: invoices[0]!.invoiceId },
+      ]);
+      for (const result of results.filter(({ ok }) => !ok))
+        expect(result).toMatchObject(alreadyBilled);
+      expect(noticeCount()).toBe(1);
+    });
+
+    it("bills a shared trip once and every other trip when two periods race", async () => {
+      const [first, second, third, fourth] = COMPLETIONS.travel_group;
+      const trips = [
+        await complete("travel_group", first!, 110_000),
+        await complete("travel_group", second!, 120_000),
+        await complete("travel_group", third!, 130_000),
+        await complete("travel_group", fourth!, 140_000),
+      ];
+      const asked = holdPdfs(2);
+      const results = await Promise.all([
+        submit(first!, third!),
+        submit(second!, fourth!),
+      ]);
+      // The loser makes its PDF again, now without the trips it lost.
+      expect(asked()).toBe(3);
+      expect(answers).toEqual([201, 201]);
+      const invoices = await register();
+      expect(invoices.map(({ invoiceId }) => invoiceId).sort()).toEqual(
+        results.map((result) => result.ok && result.invoiceId).sort(),
+      );
+      expectBilledOnce(invoices, trips);
+      expect(noticeCount()).toBe(2);
+      for (const { invoiceId, artifactUrl } of invoices) {
+        const files = await Promise.all(
+          instances.map(({ store }) => store.get("tenant-invoice", invoiceId)),
+        );
+        expect(
+          new URL(artifactUrl!, "https://x.test").searchParams.get(
+            "manifest_hash",
+          ),
+        ).toBe(files.find(Boolean)!.record.sha256);
+      }
+    });
+
     it("bills once when four requests for one period really overlap", async () => {
       const [start, end] = [
         COMPLETIONS.travel_group[0]!,
@@ -420,22 +573,11 @@ describe.each([
         await complete("travel_group", start),
         await complete("travel_group", end),
       ];
-      // Every request has seen "no invoice yet" before any of them may go on.
-      let waiting = 0;
-      let release!: () => void;
-      const together = new Promise<void>((resolve) => (release = resolve));
-      for (const { store } of instances) {
-        const put = store.put.bind(store);
-        vi.spyOn(store, "put").mockImplementation(async (command) => {
-          if (++waiting === 4) release();
-          await together;
-          return put(command);
-        });
-      }
+      const asked = holdPdfs(4);
       const results = await Promise.all(
         [1, 2, 3, 4].map(() => submit(start, end)),
       );
-      expect(waiting).toBe(4);
+      expect(asked()).toBe(4);
       expect(answers).toEqual([201, 201, 201, 201]);
       const invoices = await register();
       expect(billed(invoices).sort()).toEqual(ids(trips));
