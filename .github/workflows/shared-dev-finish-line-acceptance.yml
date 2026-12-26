@@ -123,6 +123,17 @@ jobs:
           id_token_audience: ${{ vars.DEV_CHANNEL_PARTNER_PORTAL_ORIGIN }}
           id_token_include_email: true
 
+      - name: Mint Cloud Run ID token — ops console
+        id: tok_ops
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.DEV_WIF_PROVIDER }}
+          service_account: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+          project_id: ${{ vars.DEV_GCP_PROJECT_ID }}
+          token_format: id_token
+          id_token_audience: ${{ vars.DEV_OPS_CONSOLE_ORIGIN }}
+          id_token_include_email: true
+
       - name: Exchange tenant admin and ops sessions
         env:
           GOOGLE_ID_TOKEN: ${{ steps.tok_api.outputs.id_token }}
@@ -159,6 +170,7 @@ jobs:
           API_ID_TOKEN: ${{ steps.tok_api.outputs.id_token }}
           BANK_ID_TOKEN: ${{ steps.tok_bank.outputs.id_token }}
           CHANNEL_ID_TOKEN: ${{ steps.tok_channel.outputs.id_token }}
+          OPS_ID_TOKEN: ${{ steps.tok_ops.outputs.id_token }}
           DRIVER_SESSION_TOKEN: ${{ secrets.DRTS_OPERATIONAL_DRIVER_SESSION_TOKEN }}
         run: node tests/e2e/finish-line-20261226/run-finish-line-acceptance.mjs
 

@@ -5,6 +5,8 @@ import {
   extractBankStatementLinks,
   parseAmountMinor,
   parseCsvLine,
+  parseDecimalToCents,
+  reconcileBankStatementCsvs,
   reconcileChannelStatementCsv,
   reconcileDriverStatementRecord,
   reconcileSettlementStatementTotals,
@@ -47,9 +49,12 @@ describe("finish-line shared-dev acceptance helpers", () => {
       currency: "TWD",
       amountMinor: -125,
     });
+    expect(parseDecimalToCents("1200")).toBe(120000);
+    expect(parseDecimalToCents("1200.5")).toBe(120050);
+    expect(parseDecimalToCents("TWD 12.34")).toBe(1234);
   });
 
-  it("reconciles channel CSV sums against statement totals and catches 1-cent drift", () => {
+  it("reconciles channel CSV sums for both camelCase and snake_case API payloads", () => {
     const csv = [
       "Statement ID,Period,Trip ID,Completed at,Partner entry,Fare,Share rate type,Share rate value,Share amount,Manifest SHA-256",
       "st-1,2026-11,t1,2026-11-01,yuhe,TWD 200.00,percent,10,TWD 20.00,abc",
@@ -68,22 +73,52 @@ describe("finish-line shared-dev acceptance helpers", () => {
     expect(
       reconcileChannelStatementCsv(csv, {
         totals: {
-          tripCount: 2,
-          gmv: { amountMinor: 35050, currency: "TWD" },
-          shareTotal: { amountMinor: 3506, currency: "TWD" },
+          trip_count: 2,
+          gmv: { amount_minor: 35050, currency: "TWD" },
+          share_total: { amount_minor: 3505, currency: "TWD" },
+        },
+      }),
+    ).toMatchObject({ ok: true, rowCount: 2, shareSumMinor: 3505 });
+
+    expect(
+      reconcileChannelStatementCsv(csv, {
+        totals: {
+          trip_count: 2,
+          gmv: { amount_minor: 35050, currency: "TWD" },
+          share_total: { amount_minor: 3506, currency: "TWD" },
         },
       }),
     ).toMatchObject({ ok: false, reason: "share_amount_mismatch" });
+  });
+
+  it("reconciles bank summary vs detail CSV exports and catches 1-cent drift", () => {
+    const summaryCsv = [
+      "Period,StatementNo,ProgramLabel,Status,IssuedAt,DueAt,TotalFareAmount,TotalSubsidisedAmount,TotalPaidAmount,TotalIssuerPayableAmount,TotalTrips",
+      '2026-03,ST-1,"Acme",issued,"2026-04-01","2026-04-30",350.50,100.00,250.50,100.00,2',
+    ].join("\n");
+    const detailCsv = [
+      "Period,StatementNo,TripID,OrderNo,TripDate,RouteLabel,FareAmount,SubsidisedAmount,PaidAmount,BenefitReferenceMasked,CardholderReferenceMasked,CardReferenceMasked,Disputed",
+      '2026-03,ST-1,t1,o1,"2026-03-01","A->B",200.00,60.00,140.00,"*","*","*",false',
+      '2026-03,ST-1,t2,o2,"2026-03-02","C->D",150.50,40.00,110.50,"*","*","*",false',
+    ].join("\n");
+    expect(
+      reconcileBankStatementCsvs(summaryCsv, detailCsv, "2026-03"),
+    ).toMatchObject({ ok: true, rowCount: 2, fareSumCents: 35050 });
+
+    const driftedSummary = summaryCsv.replace("250.50", "250.51");
+    expect(
+      reconcileBankStatementCsvs(driftedSummary, detailCsv, "2026-03"),
+    ).toMatchObject({ ok: false, reason: "bank_paid_sum_mismatch" });
   });
 
   it("reconciles settlement statement line sums and catches total mismatch", () => {
     expect(
       reconcileSettlementStatementTotals({
         lines: [
-          { amount: { amountMinor: 10000 } },
-          { amount: { amountMinor: 2500 } },
+          { amount: { amount_minor: 10000 } },
+          { amount: { amount_minor: 2500 } },
         ],
-        totals: { total: { amountMinor: 12500 } },
+        totals: { total: { amount_minor: 12500 } },
       }),
     ).toMatchObject({ ok: true, lineSumMinor: 12500 });
 
@@ -95,7 +130,7 @@ describe("finish-line shared-dev acceptance helpers", () => {
     ).toMatchObject({ ok: false, reason: "statement_total_mismatch" });
   });
 
-  it("reconciles driver statement gross minus fee equals net", () => {
+  it("reconciles driver statement gross minus fee plus subsidy equals net (camel & snake)", () => {
     expect(
       reconcileDriverStatementRecord({
         grossAmount: 50000,
@@ -105,9 +140,18 @@ describe("finish-line shared-dev acceptance helpers", () => {
     ).toMatchObject({ ok: true, netMinor: 45000 });
     expect(
       reconcileDriverStatementRecord({
-        grossAmount: 50000,
-        platformFee: 5000,
-        netAmount: 44999,
+        gross_minor: 50000,
+        fee_minor: 5000,
+        subsidy_minor: 1000,
+        adjustment_minor: -500,
+        net_payout_minor: 45500,
+      }),
+    ).toMatchObject({ ok: true, netMinor: 45500 });
+    expect(
+      reconcileDriverStatementRecord({
+        gross_amount: 50000,
+        platform_fee: 5000,
+        net_amount: 44999,
       }),
     ).toMatchObject({ ok: false, reason: "driver_net_arithmetic_mismatch" });
   });
@@ -166,17 +210,27 @@ describe("finish-line shared-dev acceptance helpers", () => {
     ]);
   });
 
-  it("passes end-to-end against mock HTTP when all checks match and fails on drift", async () => {
+  it("passes end-to-end via ops proxy F11 + bank CSV F14 + snake_case channel F14 without auth on public API routes", async () => {
     const pdfBytes = Buffer.from("%PDF-1.7\nstatement-bytes");
     const pdfDigest = sha256Hex(pdfBytes);
     const channelCsv = [
       "Statement ID,Period,Trip ID,Completed at,Partner entry,Fare,Share rate type,Share rate value,Share amount,Manifest SHA-256",
       "rs-1,2026-11,t1,2026-11-01,yuhe,TWD 100.00,percent,10,TWD 10.00,abc",
     ].join("\n");
+    const bankSummaryCsv = [
+      "Period,StatementNo,ProgramLabel,Status,IssuedAt,DueAt,TotalFareAmount,TotalSubsidisedAmount,TotalPaidAmount,TotalIssuerPayableAmount,TotalTrips",
+      '2026-03,ST-1,"Acme",issued,"2026-04-01","2026-04-30",100.00,20.00,80.00,20.00,1',
+    ].join("\n");
+    const bankDetailCsv = [
+      "Period,StatementNo,TripID,OrderNo,TripDate,RouteLabel,FareAmount,SubsidisedAmount,PaidAmount,BenefitReferenceMasked,CardholderReferenceMasked,CardReferenceMasked,Disputed",
+      '2026-03,ST-1,t1,o1,"2026-03-01","A->B",100.00,20.00,80.00,"*","*","*",false',
+    ].join("\n");
     const makeRoutes = (secondHealthSha: string) => {
       let healthCalls = 0;
       return fakeFetch({
-        "http://127.0.0.1:4001/health": () => {
+        "http://127.0.0.1:4001/health": (init) => {
+          const auth = new Headers(init?.headers).get("authorization");
+          if (auth) return new Response("", { status: 403 });
           healthCalls += 1;
           return new Response(
             JSON.stringify({
@@ -185,39 +239,16 @@ describe("finish-line shared-dev acceptance helpers", () => {
             { status: 200 },
           );
         },
-        "http://127.0.0.1:4001/api/passenger-app/auth/providers": () =>
-          new Response(JSON.stringify({ data: { providers: ["email"] } }), {
-            status: 200,
-          }),
-        "http://127.0.0.1:4001/api/platform-earnings/summary": () =>
-          new Response(JSON.stringify({ data: { grossMinor: 50000 } }), {
-            status: 200,
-          }),
-        "http://127.0.0.1:4001/api/driver/profile/statements": (init) => {
-          const headers = new Headers(init?.headers);
-          if (headers.get("authorization") === "Bearer admin-tok") {
-            return new Response("", { status: 403 });
-          }
-          if (!headers.get("x-drts-session-token")) {
-            return new Response("", { status: 401 });
-          }
+        "http://127.0.0.1:4001/api/passenger-app/auth/providers": (init) => {
+          const auth = new Headers(init?.headers).get("authorization");
+          if (auth) return new Response("", { status: 403 });
           return new Response(
-            JSON.stringify({
-              data: {
-                items: [
-                  {
-                    grossAmount: 50000,
-                    platformFee: 5000,
-                    netAmount: 45000,
-                  },
-                ],
-              },
-            }),
+            JSON.stringify({ data: { providers: ["email", "phone"] } }),
             { status: 200 },
           );
         },
-        "http://127.0.0.1:4001/api/driver/profile/statements/stmt-foreign-does-not-exist":
-          () => new Response("", { status: 404 }),
+        "http://127.0.0.1:4001/api/driver/profile/statements": () =>
+          new Response("", { status: 403 }),
         "http://127.0.0.1:4001/api/fleet-partner/statements": () =>
           new Response("", { status: 403 }),
         "http://127.0.0.1:4001/api/agency/trip-records": () =>
@@ -226,32 +257,8 @@ describe("finish-line shared-dev acceptance helpers", () => {
           new Response("", { status: 401 }),
         "http://127.0.0.1:4001/api/tenant/invoices": () =>
           new Response("", { status: 403 }),
-        "http://127.0.0.1:4001/api/tenant/settlement-statements": (init) => {
-          const headers = new Headers(init?.headers);
-          if (headers.get("authorization") === "Bearer ops-tok") {
-            return new Response("", { status: 403 });
-          }
-          if (
-            headers.get("x-tenant-id") ===
-            "10000000-0000-0000-0000-000000000299"
-          ) {
-            return new Response("", { status: 403 });
-          }
-          return new Response(
-            JSON.stringify({ data: { items: [{ period: "2026-11" }] } }),
-            { status: 200 },
-          );
-        },
-        "http://127.0.0.1:4001/api/tenant/settlement-statements/2026-11": () =>
-          new Response(
-            JSON.stringify({
-              data: {
-                lines: [{ amount: { amountMinor: 10000 } }],
-                totals: { total: { amountMinor: 10000 } },
-              },
-            }),
-            { status: 200 },
-          ),
+        "http://127.0.0.1:4001/api/tenant/settlement-statements": () =>
+          new Response("", { status: 403 }),
         "http://127.0.0.1:4002/": () => new Response("", { status: 403 }),
         "http://127.0.0.1:4002/api/auth/login": (init) => {
           const parsed = JSON.parse(String(init?.body ?? "{}"));
@@ -264,23 +271,37 @@ describe("finish-line shared-dev acceptance helpers", () => {
         },
         "http://127.0.0.1:4002/statements?bank=acme&locale=zh&role=bank_finance":
           () =>
-            new Response('<a href="/artifacts/statements/s1.pdf">pdf</a>', {
+            new Response(
+              '<a href="/artifacts/statements/settlement-statement-tenant-demo-001-2026-03.pdf?bank=acme&locale=zh&role=bank_finance">pdf</a>',
+              { status: 200 },
+            ),
+        "http://127.0.0.1:4002/artifacts/statements/settlement-statement-tenant-demo-001-2026-03.pdf?bank=acme&locale=zh&role=bank_finance":
+          (init) => {
+            const headers = new Headers(init?.headers);
+            if (headers.get("cookie")?.includes("bank_ops_viewer")) {
+              return new Response("", { status: 403 });
+            }
+            return new Response(pdfBytes, {
               status: 200,
+              headers: {
+                "content-type": "application/pdf",
+                "x-drts-artifact-sha256": pdfDigest,
+                "x-drts-candidate-sha": SHA_A,
+              },
+            });
+          },
+        "http://127.0.0.1:4002/api/statements/export?bank=acme&role=bank_finance":
+          () =>
+            new Response(bankSummaryCsv, {
+              status: 200,
+              headers: { "content-type": "text/csv; charset=utf-8" },
             }),
-        "http://127.0.0.1:4002/artifacts/statements/s1.pdf": (init) => {
-          const headers = new Headers(init?.headers);
-          if (headers.get("cookie")?.includes("bank_ops_viewer")) {
-            return new Response("", { status: 403 });
-          }
-          return new Response(pdfBytes, {
-            status: 200,
-            headers: {
-              "content-type": "application/pdf",
-              "x-drts-artifact-sha256": pdfDigest,
-              "x-drts-candidate-sha": SHA_A,
-            },
-          });
-        },
+        "http://127.0.0.1:4002/api/statements/2026-03/export?bank=acme&role=bank_finance":
+          () =>
+            new Response(bankDetailCsv, {
+              status: 200,
+              headers: { "content-type": "text/csv; charset=utf-8" },
+            }),
         "http://127.0.0.1:4003/": () => new Response("", { status: 403 }),
         "http://127.0.0.1:4003/control-plane-proxy/partner/referral/statements":
           () =>
@@ -294,9 +315,9 @@ describe("finish-line shared-dev acceptance helpers", () => {
               JSON.stringify({
                 data: {
                   totals: {
-                    tripCount: 1,
-                    gmv: { amountMinor: 10000, currency: "TWD" },
-                    shareTotal: { amountMinor: 1000, currency: "TWD" },
+                    trip_count: 1,
+                    gmv: { amount_minor: 10000, currency: "TWD" },
+                    share_total: { amount_minor: 1000, currency: "TWD" },
                   },
                 },
               }),
@@ -309,6 +330,37 @@ describe("finish-line shared-dev acceptance helpers", () => {
               headers: { "content-type": "text/csv; charset=utf-8" },
             }),
         "http://127.0.0.1:4004/": () => new Response("", { status: 403 }),
+        "http://127.0.0.1:4004/control-plane-proxy/platform-earnings/summary?driverId=drv-demo-001":
+          () =>
+            new Response(JSON.stringify({ data: { gross_minor: 50000 } }), {
+              status: 200,
+            }),
+        "http://127.0.0.1:4004/control-plane-proxy/platform-earnings/by-platform?driverId=drv-demo-001":
+          () =>
+            new Response(JSON.stringify({ data: { items: [] } }), {
+              status: 200,
+            }),
+        "http://127.0.0.1:4004/control-plane-proxy/driver-statements": () =>
+          new Response(
+            JSON.stringify({
+              data: {
+                items: [
+                  {
+                    statement_id: "stmt-1",
+                    gross_minor: 50000,
+                    fee_minor: 5000,
+                    net_payout_minor: 45000,
+                  },
+                ],
+              },
+            }),
+            { status: 200 },
+          ),
+        "http://127.0.0.1:4004/control-plane-proxy/driver-statements/stmt-1":
+          () =>
+            new Response(JSON.stringify({ data: { statement_id: "stmt-1" } }), {
+              status: 200,
+            }),
         "http://127.0.0.1:4005/": () => new Response("", { status: 403 }),
       });
     };
@@ -321,15 +373,18 @@ describe("finish-line shared-dev acceptance helpers", () => {
       platformAdminOrigin: "http://127.0.0.1:4005",
       bankCode: "acme",
       expectedRuntimeSha: SHA_A,
+      apiIdToken: "should-not-be-sent-on-public-routes",
+      opsIdToken: "ops-id-tok",
       tenantAdminToken: "admin-tok",
       tenantOpsToken: "ops-tok",
-      driverSessionToken: "drv-tok",
       secretNames: ["drts-dev-psp-merchant-id"],
     };
 
     const ok = await runFinishLineAcceptance(config, makeRoutes(SHA_A));
     expect(ok.overallPassed).toBe(true);
+    expect(ok.f02_f03_readback.activeProviders).toEqual(["email", "phone"]);
     expect(ok.f11_driver_earnings_statements.status).toBe("passed");
+    expect(ok.f11_driver_earnings_statements.mode).toBe("ops_proxy");
     expect(ok.f14_statement_reconciliation.bank.status).toBe("passed");
     expect(ok.f14_statement_reconciliation.channel.status).toBe("passed");
     expect(ok.f18_isolation.ok).toBe(true);

@@ -11,6 +11,7 @@ const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
 const HEX_SHA256_RE = /^[0-9a-f]{64}$/i;
 const STATEMENT_LINK_RE =
   /href\s*=\s*["'](\/artifacts\/statements\/[^"'?#]+(?:\?[^"']*)?)["']/gi;
+const PERIOD_IN_PATH_RE = /(\d{4}-\d{2})\.pdf/i;
 const FOREIGN_TENANT_ID = "10000000-0000-0000-0000-000000000299";
 const PRIMARY_TENANT_ID = "10000000-0000-0000-0000-000000000201";
 
@@ -74,7 +75,40 @@ export function parseAmountMinor(text) {
   return { currency, amountMinor: sign * (whole * 100 + cents) };
 }
 
+export function parseDecimalToCents(text) {
+  const cleaned = String(text ?? "")
+    .trim()
+    .replace(/^[A-Z]{3}\s+/, "");
+  const match = /^(-?)(\d+)(?:\.(\d{1,2}))?$/.exec(cleaned);
+  if (!match) {
+    throw new Error(`Invalid decimal amount: "${cleaned}"`);
+  }
+  const sign = match[1] === "-" ? -1 : 1;
+  const whole = Number.parseInt(match[2], 10);
+  const frac = (match[3] ?? "").padEnd(2, "0");
+  const cents = Number.parseInt(frac, 10);
+  return sign * (whole * 100 + cents);
+}
+
+function minorOf(value) {
+  if (typeof value === "number" && Number.isInteger(value)) return value;
+  if (value && typeof value === "object") {
+    if (Number.isInteger(value.amountMinor)) return value.amountMinor;
+    if (Number.isInteger(value.amount_minor)) return value.amount_minor;
+  }
+  return null;
+}
+
+function firstDefined(obj, keys) {
+  if (!obj || typeof obj !== "object") return undefined;
+  for (const key of keys) {
+    if (obj[key] !== undefined && obj[key] !== null) return obj[key];
+  }
+  return undefined;
+}
+
 export function reconcileChannelStatementCsv(csvText, statement) {
+  const totals = statement?.totals ?? null;
   const lines = String(csvText ?? "")
     .replace(/^\uFEFF/, "")
     .split(/\r?\n/)
@@ -84,7 +118,8 @@ export function reconcileChannelStatementCsv(csvText, statement) {
       ok: false,
       reason: "empty_csv",
       rowCount: 0,
-      expectedTripCount: statement?.totals?.tripCount ?? null,
+      expectedTripCount:
+        firstDefined(totals, ["tripCount", "trip_count"]) ?? null,
     };
   }
   const header = parseCsvLine(lines[0]);
@@ -116,14 +151,17 @@ export function reconcileChannelStatementCsv(csvText, statement) {
     fareSumMinor += fare.amountMinor;
     shareSumMinor += share.amountMinor;
   }
-  const expectedTripCount = Number(statement?.totals?.tripCount ?? -1);
-  const expectedGmvMinor = Number(statement?.totals?.gmv?.amountMinor ?? NaN);
-  const expectedShareMinor = Number(
-    statement?.totals?.shareTotal?.amountMinor ?? NaN,
+  const rawTripCount = firstDefined(totals, ["tripCount", "trip_count"]);
+  const expectedTripCount = Number(rawTripCount ?? -1);
+  const expectedGmvMinor = minorOf(firstDefined(totals, ["gmv"]));
+  const expectedShareMinor = minorOf(
+    firstDefined(totals, ["shareTotal", "share_total"]),
   );
   const countMatch = rows.length === expectedTripCount;
-  const gmvMatch = fareSumMinor === expectedGmvMinor;
-  const shareMatch = shareSumMinor === expectedShareMinor;
+  const gmvMatch =
+    expectedGmvMinor !== null && fareSumMinor === expectedGmvMinor;
+  const shareMatch =
+    expectedShareMinor !== null && shareSumMinor === expectedShareMinor;
   const ok = countMatch && gmvMatch && shareMatch;
   return {
     ok,
@@ -143,16 +181,92 @@ export function reconcileChannelStatementCsv(csvText, statement) {
   };
 }
 
-function minorOf(value) {
-  if (typeof value === "number" && Number.isInteger(value)) return value;
-  if (
-    value &&
-    typeof value === "object" &&
-    Number.isInteger(value.amountMinor)
-  ) {
-    return value.amountMinor;
+export function reconcileBankStatementCsvs(
+  summaryCsv,
+  detailCsv,
+  targetPeriod,
+) {
+  const sLines = String(summaryCsv ?? "")
+    .replace(/^\uFEFF/, "")
+    .split(/\r?\n/)
+    .filter((line) => line.length > 0);
+  const dLines = String(detailCsv ?? "")
+    .replace(/^\uFEFF/, "")
+    .split(/\r?\n/)
+    .filter((line) => line.length > 0);
+  if (sLines.length < 2) {
+    return { ok: false, reason: "empty_summary_csv" };
   }
-  return null;
+  const sHeader = parseCsvLine(sLines[0]);
+  const sRows = sLines.slice(1).map((line) => {
+    const cells = parseCsvLine(line);
+    return Object.fromEntries(sHeader.map((col, idx) => [col, cells[idx]]));
+  });
+  const summaryRow =
+    (targetPeriod && sRows.find((row) => row.Period === targetPeriod)) ||
+    sRows[0];
+  if (!summaryRow) {
+    return { ok: false, reason: "summary_period_not_found", targetPeriod };
+  }
+  if (dLines.length < 1) {
+    return { ok: false, reason: "empty_detail_csv", period: summaryRow.Period };
+  }
+  const dHeader = parseCsvLine(dLines[0]);
+  const dRows = dLines.slice(1).map((line) => {
+    const cells = parseCsvLine(line);
+    return Object.fromEntries(dHeader.map((col, idx) => [col, cells[idx]]));
+  });
+  const fareIdx = dHeader.indexOf("FareAmount");
+  const subIdx = dHeader.indexOf("SubsidisedAmount");
+  const paidIdx = dHeader.indexOf("PaidAmount");
+  if (fareIdx < 0 || subIdx < 0 || paidIdx < 0) {
+    return {
+      ok: false,
+      reason: "missing_detail_amount_columns",
+      period: summaryRow.Period,
+      columns: dHeader,
+    };
+  }
+  const expectedTrips = Number.parseInt(summaryRow.TotalTrips ?? "", 10);
+  const expectedFare = parseDecimalToCents(summaryRow.TotalFareAmount);
+  const expectedSubsidised = parseDecimalToCents(
+    summaryRow.TotalSubsidisedAmount,
+  );
+  const expectedPaid = parseDecimalToCents(summaryRow.TotalPaidAmount);
+  let fareSum = 0;
+  let subsidisedSum = 0;
+  let paidSum = 0;
+  for (const row of dRows) {
+    fareSum += parseDecimalToCents(row.FareAmount);
+    subsidisedSum += parseDecimalToCents(row.SubsidisedAmount);
+    paidSum += parseDecimalToCents(row.PaidAmount);
+  }
+  const tripsMatch = dRows.length === expectedTrips;
+  const fareMatch = fareSum === expectedFare;
+  const subsidisedMatch = subsidisedSum === expectedSubsidised;
+  const paidMatch = paidSum === expectedPaid;
+  const ok = tripsMatch && fareMatch && subsidisedMatch && paidMatch;
+  return {
+    ok,
+    reason: ok
+      ? null
+      : !tripsMatch
+        ? "bank_trip_count_mismatch"
+        : !fareMatch
+          ? "bank_fare_sum_mismatch"
+          : !subsidisedMatch
+            ? "bank_subsidised_sum_mismatch"
+            : "bank_paid_sum_mismatch",
+    period: summaryRow.Period,
+    rowCount: dRows.length,
+    expectedTrips,
+    fareSumCents: fareSum,
+    expectedFareCents: expectedFare,
+    subsidisedSumCents: subsidisedSum,
+    expectedSubsidisedCents: expectedSubsidised,
+    paidSumCents: paidSum,
+    expectedPaidCents: expectedPaid,
+  };
 }
 
 export function reconcileSettlementStatementTotals(statement) {
@@ -162,12 +276,17 @@ export function reconcileSettlementStatementTotals(statement) {
   }
   let lineSumMinor = 0;
   for (const line of lines) {
-    const amount =
-      minorOf(line?.amount) ??
-      minorOf(line?.total) ??
-      minorOf(line?.netAmount) ??
-      minorOf(line?.fare) ??
-      minorOf(line?.amountMinor);
+    const amount = minorOf(
+      firstDefined(line, [
+        "amount",
+        "total",
+        "netAmount",
+        "net_amount",
+        "fare",
+        "amountMinor",
+        "amount_minor",
+      ]),
+    );
     if (amount === null) {
       return {
         ok: false,
@@ -177,14 +296,22 @@ export function reconcileSettlementStatementTotals(statement) {
     }
     lineSumMinor += amount;
   }
-  const expectedTotalMinor =
-    minorOf(statement?.totals?.total) ??
-    minorOf(statement?.totals?.net) ??
-    minorOf(statement?.totals?.netTotal) ??
-    minorOf(statement?.totals?.gross) ??
-    minorOf(statement?.totalAmount) ??
-    minorOf(statement?.totalMinor) ??
-    minorOf(statement?.totals?.gmv);
+  const expectedTotalMinor = minorOf(
+    firstDefined(statement?.totals, [
+      "total",
+      "net",
+      "netTotal",
+      "net_total",
+      "gross",
+      "gmv",
+    ]) ??
+      firstDefined(statement, [
+        "totalAmount",
+        "total_amount",
+        "totalMinor",
+        "total_minor",
+      ]),
+  );
   if (expectedTotalMinor === null) {
     return {
       ok: false,
@@ -207,25 +334,64 @@ export function reconcileDriverStatementRecord(statement) {
   if (!statement || typeof statement !== "object") {
     return { ok: false, reason: "missing_statement" };
   }
-  const gross = minorOf(statement.grossAmount ?? statement.grossMinor);
-  const fee = minorOf(statement.platformFee ?? statement.feeMinor ?? 0);
-  const net = minorOf(statement.netAmount ?? statement.netPayoutMinor);
+  const gross = minorOf(
+    firstDefined(statement, [
+      "grossAmount",
+      "gross_amount",
+      "grossMinor",
+      "gross_minor",
+    ]),
+  );
+  const fee = minorOf(
+    firstDefined(statement, [
+      "platformFee",
+      "platform_fee",
+      "feeMinor",
+      "fee_minor",
+    ]) ?? 0,
+  );
+  const subsidy = minorOf(
+    firstDefined(statement, [
+      "subsidyAmount",
+      "subsidy_amount",
+      "subsidyMinor",
+      "subsidy_minor",
+    ]) ?? 0,
+  );
+  const adjustment = minorOf(
+    firstDefined(statement, [
+      "adjustmentAmount",
+      "adjustment_amount",
+      "adjustmentMinor",
+      "adjustment_minor",
+    ]) ?? 0,
+  );
+  const net = minorOf(
+    firstDefined(statement, [
+      "netAmount",
+      "net_amount",
+      "netPayoutMinor",
+      "net_payout_minor",
+      "netMinor",
+      "net_minor",
+    ]),
+  );
   if (gross === null || net === null || fee === null) {
     return {
       ok: false,
       reason: "missing_driver_statement_amounts",
-      gross,
-      fee,
-      net,
+      presentKeys: Object.keys(statement).sort(),
     };
   }
-  const expectedNet = gross - fee;
+  const expectedNet = gross - fee + subsidy + adjustment;
   const ok = net === expectedNet;
   return {
     ok,
     reason: ok ? null : "driver_net_arithmetic_mismatch",
     grossMinor: gross,
     feeMinor: fee,
+    subsidyMinor: subsidy,
+    adjustmentMinor: adjustment,
     netMinor: net,
     expectedNetMinor: expectedNet,
   };
@@ -410,16 +576,15 @@ export async function runFinishLineAcceptance(config, fetchImpl = fetch) {
   );
   const bankCode = config.bankCode || "acme";
 
-  const beforeHealth = await fetchJson(fetchImpl, `${apiOrigin}/health`, {
-    headers: authHeader(config.apiIdToken),
-  });
+  // Public API routes must NOT receive a Cloud Run Google ID token as
+  // Authorization Bearer, because NestJS JWT auth rejects non-session tokens.
+  const beforeHealth = await fetchJson(fetchImpl, `${apiOrigin}/health`);
   const beforeSha = beforeHealth.body?.candidate_sha ?? null;
 
   // 1. F02/F03 non-secret readback
   const providersRes = await fetchJson(
     fetchImpl,
     `${apiOrigin}/api/passenger-app/auth/providers`,
-    { headers: authHeader(config.apiIdToken) },
   );
   const activeProviders = Array.isArray(providersRes.body?.data?.providers)
     ? providersRes.body.data.providers
@@ -428,19 +593,8 @@ export async function runFinishLineAcceptance(config, fetchImpl = fetch) {
 
   // 2. F11 Driver earnings & statement check
   let f11;
-  if (!config.driverSessionToken) {
-    f11 = {
-      status: "pending",
-      reason: "driver_session_token_not_configured",
-      summaryCheck: null,
-      statementsCheck: null,
-      crossDriverDenial: null,
-    };
-  } else {
-    const driverHeaders = {
-      ...authHeader(config.apiIdToken),
-      "x-drts-session-token": config.driverSessionToken,
-    };
+  if (config.driverSessionToken) {
+    const driverHeaders = { "x-drts-session-token": config.driverSessionToken };
     const summaryRes = await fetchJson(
       fetchImpl,
       `${apiOrigin}/api/platform-earnings/summary`,
@@ -467,6 +621,7 @@ export async function runFinishLineAcceptance(config, fetchImpl = fetch) {
     const mathOk = reconciliations.every((entry) => entry.ok);
     const crossDenied = [403, 404].includes(foreignRes.status);
     f11 = {
+      mode: "driver_session",
       status:
         summaryOk && listOk && mathOk && crossDenied ? "passed" : "failed",
       summaryStatus: summaryRes.status,
@@ -474,6 +629,81 @@ export async function runFinishLineAcceptance(config, fetchImpl = fetch) {
       statementCount: items.length,
       reconciliations,
       crossDriverDenial: { status: foreignRes.status, denied: crossDenied },
+    };
+  } else if (config.opsIdToken) {
+    const opsHeaders = authHeader(config.opsIdToken);
+    const summaryRes = await fetchJson(
+      fetchImpl,
+      `${opsOrigin}/control-plane-proxy/platform-earnings/summary?driverId=drv-demo-001`,
+      { headers: opsHeaders },
+    );
+    const byPlatformRes = await fetchJson(
+      fetchImpl,
+      `${opsOrigin}/control-plane-proxy/platform-earnings/by-platform?driverId=drv-demo-001`,
+      { headers: opsHeaders },
+    );
+    const statementsRes = await fetchJson(
+      fetchImpl,
+      `${opsOrigin}/control-plane-proxy/driver-statements`,
+      { headers: opsHeaders },
+    );
+    const items = Array.isArray(statementsRes.body?.data?.items)
+      ? statementsRes.body.data.items
+      : [];
+    const firstId =
+      items.length > 0
+        ? firstDefined(items[0], ["statementId", "statement_id", "id"])
+        : null;
+    const detailRes = firstId
+      ? await fetchJson(
+          fetchImpl,
+          `${opsOrigin}/control-plane-proxy/driver-statements/${encodeURIComponent(String(firstId))}`,
+          { headers: opsHeaders },
+        )
+      : null;
+    const targets = items.slice(0, 5);
+    const reconciliations = targets.map((item) =>
+      reconcileDriverStatementRecord(item),
+    );
+    const summaryOk = summaryRes.status === 200;
+    const byPlatformOk = byPlatformRes.status === 200;
+    const listOk = statementsRes.status === 200;
+    const detailOk = !detailRes || detailRes.status === 200;
+    const mathOk = reconciliations.every((entry) => entry.ok);
+    const hasArtifactField = items
+      .slice(0, 5)
+      .some((item) =>
+        Boolean(
+          firstDefined(item, [
+            "artifactUrl",
+            "artifact_url",
+            "artifactDownloadMetadata",
+            "artifact_download_metadata",
+          ]),
+        ),
+      );
+    f11 = {
+      mode: "ops_proxy",
+      status:
+        summaryOk && byPlatformOk && listOk && detailOk && mathOk
+          ? "passed"
+          : "failed",
+      summaryStatus: summaryRes.status,
+      byPlatformStatus: byPlatformRes.status,
+      statementsStatus: statementsRes.status,
+      detailStatus: detailRes?.status ?? null,
+      statementCount: items.length,
+      hasArtifactField,
+      reconciliations,
+    };
+  } else {
+    f11 = {
+      mode: "none",
+      status: "pending",
+      reason: "driver_session_and_ops_token_not_configured",
+      summaryCheck: null,
+      statementsCheck: null,
+      crossDriverDenial: null,
     };
   }
 
@@ -489,19 +719,18 @@ export async function runFinishLineAcceptance(config, fetchImpl = fetch) {
     loginOk: bankFinance.ok,
     loginStatus: bankFinance.status,
     pdfCheck: null,
-    tenantStatementReconciliation: null,
+    bankCsvReconciliation: null,
     status: "failed",
   };
   let discoveredBankStatementPath = null;
   if (bankFinance.ok) {
+    const bankHeaders = {
+      ...authHeader(config.bankIdToken),
+      cookie: bankFinance.cookieHeader,
+    };
     const pageRes = await fetchImpl(
       `${bankOrigin}/statements?bank=${encodeURIComponent(bankCode)}&locale=zh&role=bank_finance`,
-      {
-        headers: {
-          ...authHeader(config.bankIdToken),
-          cookie: bankFinance.cookieHeader,
-        },
-      },
+      { headers: bankHeaders },
     );
     const html = await pageRes.text();
     const links = extractBankStatementLinks(html);
@@ -509,12 +738,7 @@ export async function runFinishLineAcceptance(config, fetchImpl = fetch) {
     if (discoveredBankStatementPath) {
       const pdfRes = await fetchImpl(
         `${bankOrigin}${discoveredBankStatementPath}`,
-        {
-          headers: {
-            ...authHeader(config.bankIdToken),
-            cookie: bankFinance.cookieHeader,
-          },
-        },
+        { headers: bankHeaders },
       );
       const pdfBytes = Buffer.from(await pdfRes.arrayBuffer());
       bankResult.pdfCheck = {
@@ -529,65 +753,66 @@ export async function runFinishLineAcceptance(config, fetchImpl = fetch) {
         listStatus: pageRes.status,
       };
     }
-  }
-  if (config.tenantAdminToken) {
-    const tenantStmtRes = await fetchJson(
-      fetchImpl,
-      `${apiOrigin}/api/tenant/settlement-statements`,
-      {
-        headers: {
-          ...authHeader(config.apiIdToken),
-          authorization: `Bearer ${config.tenantAdminToken}`,
-          "x-tenant-id": PRIMARY_TENANT_ID,
-        },
-      },
+
+    const summaryCsvRes = await fetchImpl(
+      `${bankOrigin}/api/statements/export?bank=${encodeURIComponent(bankCode)}&role=bank_finance`,
+      { headers: bankHeaders },
     );
-    const stmtItems = Array.isArray(tenantStmtRes.body?.data?.items)
-      ? tenantStmtRes.body.data.items
-      : [];
-    if (tenantStmtRes.status === 200 && stmtItems.length > 0) {
-      const detailRes = await fetchJson(
-        fetchImpl,
-        `${apiOrigin}/api/tenant/settlement-statements/${encodeURIComponent(stmtItems[0].period)}`,
-        {
-          headers: {
-            authorization: `Bearer ${config.tenantAdminToken}`,
-            "x-tenant-id": PRIMARY_TENANT_ID,
-          },
-        },
+    const summaryCsvText = await summaryCsvRes.text();
+    const periodMatch = discoveredBankStatementPath
+      ? PERIOD_IN_PATH_RE.exec(discoveredBankStatementPath)
+      : null;
+    let targetPeriod = periodMatch?.[1] ?? null;
+    if (!targetPeriod && summaryCsvRes.status === 200) {
+      const sLines = summaryCsvText
+        .replace(/^\uFEFF/, "")
+        .split(/\r?\n/)
+        .filter((l) => l.length > 0);
+      if (sLines.length >= 2) {
+        const hdr = parseCsvLine(sLines[0]);
+        const pIdx = hdr.indexOf("Period");
+        if (pIdx >= 0) targetPeriod = parseCsvLine(sLines[1])[pIdx] || null;
+      }
+    }
+    if (summaryCsvRes.status === 200 && targetPeriod) {
+      const detailCsvRes = await fetchImpl(
+        `${bankOrigin}/api/statements/${encodeURIComponent(targetPeriod)}/export?bank=${encodeURIComponent(bankCode)}&role=bank_finance`,
+        { headers: bankHeaders },
       );
-      bankResult.tenantStatementReconciliation =
-        detailRes.status === 200
-          ? {
-              period: stmtItems[0].period,
-              ...reconcileSettlementStatementTotals(detailRes.body?.data),
-            }
-          : { ok: false, reason: `detail_http_${detailRes.status}` };
-    } else if (tenantStmtRes.status === 200 && stmtItems.length === 0) {
-      bankResult.tenantStatementReconciliation = {
-        ok: false,
-        reason: "no_tenant_settlement_statements",
-        httpStatus: 200,
-      };
+      const detailCsvText = await detailCsvRes.text();
+      if (detailCsvRes.status === 200) {
+        bankResult.bankCsvReconciliation = {
+          summaryStatus: summaryCsvRes.status,
+          detailStatus: detailCsvRes.status,
+          ...reconcileBankStatementCsvs(
+            summaryCsvText,
+            detailCsvText,
+            targetPeriod,
+          ),
+        };
+      } else {
+        bankResult.bankCsvReconciliation = {
+          ok: false,
+          reason: `detail_csv_http_${detailCsvRes.status}`,
+          period: targetPeriod,
+        };
+      }
     } else {
-      bankResult.tenantStatementReconciliation = {
+      bankResult.bankCsvReconciliation = {
         ok: false,
-        reason: `list_http_${tenantStmtRes.status}`,
-        httpStatus: tenantStmtRes.status,
+        reason:
+          summaryCsvRes.status !== 200
+            ? `summary_csv_http_${summaryCsvRes.status}`
+            : "no_bank_statement_period",
       };
     }
   }
   bankResult.status =
     bankResult.loginOk &&
     bankResult.pdfCheck?.ok === true &&
-    bankResult.tenantStatementReconciliation?.ok === true
+    bankResult.bankCsvReconciliation?.ok === true
       ? "passed"
-      : bankResult.loginOk &&
-          bankResult.pdfCheck?.ok === true &&
-          bankResult.tenantStatementReconciliation?.reason ===
-            "no_tenant_settlement_statements"
-        ? "partial"
-        : "failed";
+      : "failed";
 
   // Channel referral statement CSV reconciliation
   const channelListRes = await fetchJson(
@@ -772,9 +997,7 @@ export async function runFinishLineAcceptance(config, fetchImpl = fetch) {
 
   const f18 = summarizeIsolationChecks(isolationProbes);
 
-  const afterHealth = await fetchJson(fetchImpl, `${apiOrigin}/health`, {
-    headers: authHeader(config.apiIdToken),
-  });
+  const afterHealth = await fetchJson(fetchImpl, `${apiOrigin}/health`);
   const afterSha = afterHealth.body?.candidate_sha ?? null;
   const runtimeBinding = evaluateRuntimeBinding(
     beforeSha,
@@ -785,12 +1008,12 @@ export async function runFinishLineAcceptance(config, fetchImpl = fetch) {
   const passed =
     runtimeBinding.ok &&
     f18.ok &&
-    bankResult.status !== "failed" &&
+    bankResult.status === "passed" &&
     channelResult.status !== "failed" &&
     f11.status !== "failed";
 
   return {
-    schema: "finish-line-shared-dev-acceptance/v1",
+    schema: "finish-line-shared-dev-acceptance/v2",
     generatedAt: new Date().toISOString(),
     runtimeBinding,
     f02_f03_readback: {
@@ -817,6 +1040,7 @@ export function renderSummaryMarkdown(receipt) {
     `- Overall passed (excluding pending external/fixture inputs): **${receipt.overallPassed}**`,
     "",
     "## F02/F03 Non-Secret Readback",
+    `- Providers HTTP: ${receipt.f02_f03_readback.providersStatus}`,
     `- Active passenger auth providers: \`${JSON.stringify(receipt.f02_f03_readback.activeProviders)}\``,
     ...Object.entries(receipt.f02_f03_readback.secretGroups).map(
       ([k, v]) =>
@@ -824,13 +1048,13 @@ export function renderSummaryMarkdown(receipt) {
     ),
     "",
     "## F11 Driver Earnings & Statements",
-    `- Status: **${receipt.f11_driver_earnings_statements.status}**` +
+    `- Status: **${receipt.f11_driver_earnings_statements.status}** (mode=${receipt.f11_driver_earnings_statements.mode})` +
       (receipt.f11_driver_earnings_statements.reason
         ? ` (${receipt.f11_driver_earnings_statements.reason})`
         : ""),
     "",
     "## F14 Statement Amount Reconciliation",
-    `- Bank: **${receipt.f14_statement_reconciliation.bank.status}** (pdf=${receipt.f14_statement_reconciliation.bank.pdfCheck?.ok}, tenantTotals=${receipt.f14_statement_reconciliation.bank.tenantStatementReconciliation?.ok ?? "n/a"})`,
+    `- Bank: **${receipt.f14_statement_reconciliation.bank.status}** (pdf=${receipt.f14_statement_reconciliation.bank.pdfCheck?.ok}, bankCsv=${receipt.f14_statement_reconciliation.bank.bankCsvReconciliation?.ok ?? "n/a"}, reason=${receipt.f14_statement_reconciliation.bank.bankCsvReconciliation?.reason ?? "none"})`,
     `- Channel: **${receipt.f14_statement_reconciliation.channel.status}** (csv=${receipt.f14_statement_reconciliation.channel.reconciliation?.ok ?? "n/a"}, reason=${receipt.f14_statement_reconciliation.channel.reconciliation?.reason ?? "none"})`,
     "",
     "## F18 Cross-Tenant & Cross-Role Isolation",
@@ -864,6 +1088,7 @@ async function main() {
     apiIdToken: process.env.API_ID_TOKEN?.trim() || "",
     bankIdToken: process.env.BANK_ID_TOKEN?.trim() || "",
     channelIdToken: process.env.CHANNEL_ID_TOKEN?.trim() || "",
+    opsIdToken: process.env.OPS_ID_TOKEN?.trim() || "",
     tenantAdminToken: process.env.TENANT_ADMIN_SESSION_TOKEN?.trim() || "",
     tenantOpsToken: process.env.TENANT_OPS_SESSION_TOKEN?.trim() || "",
     driverSessionToken: process.env.DRIVER_SESSION_TOKEN?.trim() || "",
