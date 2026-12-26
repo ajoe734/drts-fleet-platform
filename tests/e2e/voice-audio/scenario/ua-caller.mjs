@@ -1272,6 +1272,19 @@ export async function drivePbxPairedConsentCall({
     return out;
   }
 
+  let mediaXoff = false;
+  let silencePumpTimer = null;
+  function stopSilencePump() {
+    if (silencePumpTimer !== null) {
+      clearInterval(silencePumpTimer);
+      silencePumpTimer = null;
+    }
+  }
+  function sendSilenceFrames(count) {
+    if (!media || media.readyState !== WebSocket.OPEN || mediaXoff) return;
+    const silence = Buffer.alloc(160, 0xff);
+    for (let i = 0; i < count; i++) media.send(silence);
+  }
   async function sendBufferedUlaw(bytes, label) {
     const markerId = randomUUID();
     const completed = waitForSocket(
@@ -1367,6 +1380,10 @@ export async function drivePbxPairedConsentCall({
     }
     media = new WebSocket(`${wsOrigin}/media/${connectionId}`, "media");
     media.binaryType = "arraybuffer";
+    media.addEventListener("message", ({ data }) => {
+      if (data === "MEDIA_XOFF") mediaXoff = true;
+      else if (data === "MEDIA_XON") mediaXoff = false;
+    });
     const mediaGreeting = waitForSocket(
       media,
       (data) =>
@@ -1469,18 +1486,39 @@ export async function drivePbxPairedConsentCall({
     await onNoticeAndConsent({ notice, dtmfSent, pbxDtmf });
 
     const captureId = randomUUID();
+    const consentVarsetPromise = untilEvent(
+      (event) =>
+        event.type === "ChannelVarset" &&
+        event.channel?.id === carrierChannelId &&
+        event.variable === "DRTS_RECORDING_CONSENT" &&
+        event.value === captureId,
+      "recording_consent_varset",
+    );
     await ari(
       "POST",
       `channels/${encodeURIComponent(carrierChannelId)}/variable`,
       { variable: "DRTS_RECORDING_CONSENT", value: captureId },
     );
+    await consentVarsetPromise;
+    // Keep Asterisk's chan_websocket playback buffer continuously fed from
+    // before arming through StasisEnd so softmix never sees an empty peer tick
+    // during booking work or hangup teardown.
+    media.send("START_MEDIA_BUFFERING");
+    sendSilenceFrames(25);
     await ari(
       "POST",
       `channels/${encodeURIComponent(carrierChannelId)}/variable`,
       { variable: "DRTS_PAIRED_RECORDING()", value: captureId },
     );
-
-    const pairedSent = sendBufferedUlaw(pairedDisclosureUlaw, "paired");
+    for (const chunk of ulawFrames(pairedDisclosureUlaw)) media.send(chunk);
+    sendSilenceFrames(25);
+    silencePumpTimer = setInterval(() => sendSilenceFrames(5), 100);
+    const pairedDurationMs = Math.ceil(
+      pairedDisclosureUlaw.byteLength / SAMPLES_PER_MS,
+    );
+    const pairedSent = new Promise((resolve) =>
+      setTimeout(resolve, pairedDurationMs + 250),
+    );
     ua.play(callerClip);
     await Promise.all([pairedSent, ua.spoken()]);
 
@@ -1493,7 +1531,12 @@ export async function drivePbxPairedConsentCall({
           `channels/${encodeURIComponent(carrierChannelId)}/variable`,
           { variable: "DRTS_PAIRED_RECORDING()" },
           true,
-        )
+        ).catch((error) => {
+          // Asterisk returns HTTP 500 ("Unable to read provided function")
+          // before the first committed 20 ms paired slot has flushed.
+          if (/HTTP 500$/.test(error?.message ?? "")) return null;
+          throw error;
+        })
       )?.value;
       activeCursor = parsePbxPairedCaptureCursor(
         value,
@@ -1517,6 +1560,7 @@ export async function drivePbxPairedConsentCall({
       throw new Error(`ua_exited_nonzero:${exit.code}:${exit.stderr}`);
     }
     const stasisEndEvent = await stasisEndPromise;
+    stopSilencePump();
     const stasisEndAt = new Date(
       Date.parse(stasisEndEvent.timestamp),
     ).toISOString();
@@ -1590,6 +1634,7 @@ export async function drivePbxPairedConsentCall({
       verification,
     };
   } finally {
+    stopSilencePump();
     try {
       ua?.hangup();
     } catch {
