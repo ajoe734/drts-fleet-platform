@@ -212,3 +212,108 @@ export function createProviderStageFactory({ open, observeResources }) {
     releaseResource: (resource) => resource.close(),
   });
 }
+
+// A fresh B01 dialog may also open native sockets for playback or transcription.
+// Each socket has its own projection. Only a corpus match can advance the
+// existing FAULT peer's conversation. No worker API or DB command is supplied.
+export async function listenBooking({
+  key,
+  clips,
+  script,
+  now,
+  makeTools,
+  profile,
+  checkSession,
+}) {
+  const { startProviderPeer } =
+    await import("../faults/isolated/provider-peer.mjs");
+  const notes = [];
+  const peer = await startProviderPeer({
+    port: 0,
+    clips,
+    script,
+    now,
+    onNote: (note) => notes.push(note),
+  });
+  const sockets = new Map();
+  const tools = { events: [], failures: [] };
+  const state = { tools, notes, ready: false };
+  const server = createServer((socket) => {
+    sockets.set(socket, null);
+    const collector = makeTools();
+    const observe = (direction, frame) => {
+      const at = collector.events.length;
+      collector.hook(direction, frame);
+      tools.events.push(...collector.events.slice(at));
+      if (collector.failures.length) state.failed = true;
+    };
+    let ws,
+      main = false;
+    const fail = () => {
+      state.failed = true;
+      socket.destroy();
+    };
+    socket.on("error", fail);
+    socket.once("close", () => {
+      observe("close");
+      ws?.close();
+      sockets.delete(socket);
+    });
+    createInterface({ input: socket }).on("line", (data) => {
+      try {
+        if (ws) {
+          observe("sent", data);
+          return ws.send(data);
+        }
+        const hello = JSON.parse(data);
+        if (!key || hello.key !== key || !profile.matchesModel(hello.model))
+          return fail();
+        main = !state.opened;
+        state.opened = true;
+        ws = new WebSocket(peer.url, {
+          headers: { authorization: "Bearer scripted" },
+        });
+        sockets.set(socket, ws);
+        ws.onopen = () => {
+          observe("open");
+          socket.write("open\n");
+        };
+        ws.onerror = fail;
+        ws.onclose = () => socket.end();
+        ws.onmessage = ({ data: frame }) => {
+          try {
+            const event = JSON.parse(frame);
+            if (main && !state.ready && event.type === "session.updated") {
+              checkSession(event.session);
+              state.ready = true;
+            }
+            observe("message", frame);
+            socket.write(frame + "\n");
+          } catch {
+            fail();
+          }
+        };
+      } catch {
+        fail();
+      }
+    });
+  });
+  try {
+    server.listen(port, host);
+    await once(server, "listening");
+  } catch (error) {
+    await peer.close();
+    throw error;
+  }
+  return {
+    state,
+    open: () => sockets.size + peer.open(),
+    async close() {
+      for (const socket of sockets.keys()) socket.destroy();
+      await Promise.all([
+        peer.close(),
+        new Promise((resolve) => server.close(resolve)),
+      ]);
+    },
+  };
+}

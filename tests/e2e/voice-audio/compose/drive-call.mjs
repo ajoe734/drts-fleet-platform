@@ -1,5 +1,8 @@
 // One real PJSUA2 dialog, through the staged PBX and the image's main().
 // Only the remote identity issuer and native socket are deterministic.
+import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { wholeRecords, callerRtp } from "../faults/isolated/media.mjs";
 import { once } from "node:events";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
@@ -15,7 +18,12 @@ import {
   parseSipMessage,
   extractSdpRtpTarget,
 } from "../sip-to-llm-sim/sip-rtp-ua.mjs";
-import { listenProvider, sessionProfile } from "./provider-stage.mjs";
+import {
+  listenBooking,
+  listenProvider,
+  sessionContent,
+  sessionProfile,
+} from "./provider-stage.mjs";
 import { SMOKE_STEP_IDS } from "./smoke-plan.mjs";
 
 const uaPath = fileURLToPath(
@@ -324,6 +332,18 @@ async function finish(child, command) {
   requireCheck(child.exitCode === 0, "child_failed");
 }
 
+function startCapture(system, pcap) {
+  return system.spawn(
+    "tcpdump",
+    [
+      ..."-n -U --immediate-mode -B 32768 -s 0 -i lo -w".split(" "),
+      pcap,
+      "ip and src host 127.0.0.1 and dst host 127.0.0.1 and udp and (port 15060 or port 15061 or portrange 16000-16019)",
+    ],
+    { stdio: ["ignore", "ignore", "pipe"] },
+  );
+}
+
 export async function openCall({
   runId,
   candidateSha,
@@ -408,15 +428,7 @@ export async function openCall({
       ),
       formatTime: modules.formatTaipeiCurrentTimeContext,
     });
-    capture = system.spawn(
-      "tcpdump",
-      [
-        ..."-n -U --immediate-mode -B 32768 -s 0 -i lo -w".split(" "),
-        pcap,
-        "ip and src host 127.0.0.1 and dst host 127.0.0.1 and udp and (port 15060 or port 15061 or portrange 16000-16019)",
-      ],
-      { stdio: ["ignore", "ignore", "pipe"] },
-    );
+    capture = startCapture(system, pcap);
     capture.on("error", () => {
       failed = true;
     });
@@ -460,11 +472,31 @@ export async function openCall({
     }, "negotiation_timeout");
     ready = true;
     const state = peer.state;
+    let booking;
     return Object.freeze({
       runId,
       candidateSha,
       close,
-      readback: bookingReadback(run, api.fixture, modules, state.tools),
+      async book(signal) {
+        requireCheck(!booking && closing, "unexpected_dialog");
+        booking = await runBooking({
+          run,
+          fixture: api.fixture,
+          modules,
+          current,
+          system,
+          email,
+          directory,
+          profile,
+          baseline: { content: state.content, audioProfile: negotiated },
+          signal,
+        });
+        return { status: "blocked", reason: "missing_recording_proof" };
+      },
+      async dispatch() {
+        requireCheck(booking, "missing_booking");
+        return booking.verifyDispatch();
+      },
       audioProfile: () => negotiated,
       content: () => state.content,
       profile: () => sessionProfile(state),
@@ -481,7 +513,9 @@ export async function openCall({
           signal,
           12000,
         );
-        if (cutReturn) await delay(2400, undefined, { signal });
+        // Let the full two-second reply drain before BYE. 80 heard frames
+        // is an audibility threshold, not the end of playback.
+        await delay(cutReturn ? 2400 : 800, undefined, { signal });
         const links = checkBridge(current.events, caller.call_id);
         const receipt = await boundSession(
           run,
@@ -617,7 +651,297 @@ export async function driveCall({
     await call.diagnose(signal);
     return { status: "passed" };
   }
-  if (step.id === "booking_happy_path") return call.readback.booking();
-  if (step.id === "dispatch_readback") return call.readback.dispatch();
+  if (step.id === "booking_happy_path") return call.book(signal);
+  if (step.id === "dispatch_readback") return call.dispatch();
   return { status: "blocked", reason: "live_not_authorized" };
+}
+
+// A new SIP dialog for B01, in the same staged PBX, Worker, fixture and
+// database as the read-only smoke. The sole input is the two validated clips.
+async function runBooking({
+  run,
+  fixture,
+  modules,
+  current,
+  system,
+  email,
+  directory,
+  profile,
+  baseline,
+  signal,
+}) {
+  const { validateCorpus } =
+    await import("../../../fixtures/voice-audio-e2e/validate.mjs");
+  const { audioTurns } =
+    await import("../../../fixtures/voice-audio-e2e/sources.mjs");
+  const { createUaCaller } = await import("../scenario/ua-caller.mjs");
+  const { playbacksOf, heardUpToNow } =
+    await import("../faults/isolated/media.mjs");
+  const assetRoot = new URL(
+    "../../../fixtures/voice-audio-e2e/",
+    import.meta.url,
+  );
+  const { playbackAssets } = await validateCorpus(current.corpus.manifest, {
+    assetRoot,
+  });
+  const script = {
+    request: "utt_b01_01",
+    consent: "utt_b01_02",
+    stops: { pickup: "松壽路20號", dropoff: "南港軟體園區二期" },
+  };
+  const clips = [script.request, script.consent].map((id) => {
+    const { case_id, transcoded } = playbackAssets.find(
+      (t) => t.turn_id === id && t.case_id === "VA-B01",
+    );
+    return {
+      id,
+      text: audioTurns.get(case_id).get(id).content_or_event,
+      sha256: transcoded.sha256,
+      ulaw: current.corpus.files[transcoded.location],
+    };
+  });
+  const clock = {
+    now: () => Math.floor(system.now()),
+    fromMonotonicUs: (us) => Math.floor(us / 1000),
+  };
+  const callId = randomUUID() + "@compose";
+  const offset = current.events.length;
+  const frames = [];
+  const pcap = directory + "/booking.pcap";
+  const trace = {
+    clips: clips.map((c) => c.sha256),
+    call: digestBytes(callId),
+  };
+  const ua = createUaCaller({
+    directory,
+    playbackAssets,
+    assetRoot,
+    clock,
+    onFrame: (frame) => frames.push(frame),
+  });
+  let identity,
+    peer,
+    capture,
+    started = false,
+    hangup = false;
+  try {
+    identity = await startIdentityServer({ port: 18093, email });
+    peer = await listenBooking({
+      key: current.workerEnv.VOICE_MEDIA_INTERNAL_KEY,
+      clips,
+      script,
+      profile,
+      now: clock.now,
+      makeTools: () =>
+        modules.createNativeToolEvidenceConnection("openai", clock.now),
+      checkSession: (session) =>
+        requireCheck(
+          isDeepStrictEqual(
+            sessionContent(session, modules.formatTaipeiCurrentTimeContext),
+            baseline.content,
+          ),
+          "session_drift",
+        ),
+    });
+    const { state } = peer;
+    const readback = bookingReadback(run, fixture, modules, state.tools);
+    const wait = (check, code, limit) =>
+      waitFor(
+        () => {
+          requireCheck(
+            !state.failed &&
+              !current.gap &&
+              !frames.some((f) => f.type === "malformed"),
+            "booking_interrupted",
+          );
+          return check();
+        },
+        code,
+        signal,
+        limit,
+      );
+    capture = startCapture(system, pcap);
+    let listening = false;
+    capture.stderr.on("data", (chunk) => {
+      if (chunk.toString().includes("listening on lo")) listening = true;
+    });
+    capture.on("error", () => {
+      state.failed = true;
+    });
+    await wait(() => listening, "capture_timeout", 2000);
+    ua.dial(callId);
+    started = true;
+    await wait(
+      () => state.ready && frames.some((f) => f.type === "answered"),
+      "booking_setup",
+    );
+    const links = checkBridge(current.events.slice(offset), callId);
+    trace.channel = digestBytes(links.caller);
+    const read = (presented) =>
+      modules.readSlot(run, fixture, links.caller, presented);
+    const play = (clip) =>
+      ua.play({ transcoded_sha256: clip.sha256, overlays: [] });
+    const heard = () => frames.filter((f) => f.type === "speech_ended");
+    await wait(() => callerRtp(pcap).packets.length >= 3, "booking_no_rtp");
+    requireCheck(
+      isDeepStrictEqual(
+        packetProfile(
+          readUdpDatagrams(wholeRecords(readFileSync(pcap))),
+          callId,
+        ),
+        baseline.audioProfile,
+      ),
+      "booking_codec",
+    );
+    play(clips[0]);
+    const slot = await wait(
+      async () => {
+        if (!heard().length) return false;
+        const s = await read();
+        return s?.state === "awaiting_answer" && s;
+      },
+      "readback_timeout",
+      17500,
+    );
+    const playback = playbacksOf(state.notes, (_, id) => digestBytes(id)).find(
+      (p) => p.prompt === "readback",
+    );
+    requireCheck(
+      playback &&
+        state.notes.some(
+          (n) => n.type === "heard" && n.clip === script.request,
+        ),
+      "unheard_request",
+    );
+    const receivedFrames = heardUpToNow(pcap, playback).length;
+    requireCheck(receivedFrames >= 0.8 * playback.frames, "unheard_readback");
+    trace.receivedFrames = receivedFrames;
+    trace.session = digestBytes(slot.voice_session_id);
+    const armed = {
+      session: slot.voice_session_id,
+      confirmation: slot.confirmation_id,
+      sequence: Number(slot.armed_after_playback_seq),
+      generation: slot.playback_generation,
+    };
+    await readback.beforeAnswer(links.caller, armed);
+    trace.before = await modules.effects(run);
+    signal.throwIfAborted();
+    play(clips[1]);
+    const result = await wait(
+      async () => {
+        const s = await read(armed.confirmation);
+        return s?.state === "consumed" && s.receipt_status === "succeeded" && s;
+      },
+      "booking_timeout",
+      12500,
+    );
+    const decision = state.notes.find((n) => n.type === "judged");
+    requireCheck(
+      decision?.clip === script.consent &&
+        decision.decision === "confirm" &&
+        result.order_id &&
+        result.voice_session_id === armed.session,
+      "unbound_answer",
+    );
+    trace.order = digestBytes(result.order_id);
+    trace.confirmation = digestBytes(armed.confirmation);
+    trace.receipt = result.receipt_status;
+    trace.decision = result.decision;
+    trace.effects = await modules.effects(run);
+    requireCheck(
+      trace.effects.orders === 1 &&
+        trace.effects.receipts === 1 &&
+        trace.effects.consumed === 1 &&
+        trace.effects.dispatch === 1,
+      "booking_count",
+    );
+    await wait(() => heard().length >= 2, "booking_response_timeout", 7000);
+    ua.hangup();
+    hangup = true;
+    await wait(() => frames.some((f) => f.type === "closed"), "ua_not_closed");
+    requireCheck((await ua.exited).code === 0, "booking_ua_failed");
+    await delay(300, undefined, { signal });
+    await finish(capture);
+    capture = undefined;
+    const bytes = readFileSync(pcap),
+      media = readCapture(bytes);
+    requireCheck(
+      media.callId === callId &&
+        media.hangupCause === 16 &&
+        !readCall(bytes).afterBye,
+      "booking_hangup",
+    );
+    trace.pcap = digestBytes(bytes);
+    for (const name of ["uaToPbx", "pbxToUa"]) {
+      const track = media[name];
+      requireCheck(track.wav && !track.counters.lostPackets, "booking_media");
+      writeFileSync(directory + "/booking-" + name + ".wav", track.wav, {
+        flag: "wx",
+        mode: 0o600,
+      });
+      trace[name] = { ...track.counters, sha256: digestBytes(track.wav) };
+    }
+    await wait(
+      async () =>
+        !peer.open() &&
+        (await read(armed.confirmation))?.media_state === "ended" &&
+        current.events.some(
+          (e) => e.type === "BridgeDestroyed" && e.bridge.id === links.bridge,
+        ),
+      "booking_not_closed",
+    );
+    const settled = await modules.readSettlement(run, armed.session);
+    trace.settlement = settled.report;
+    trace.effects = await modules.effects(run);
+    return {
+      async verifyDispatch() {
+        const slot = await read(armed.confirmation);
+        const counts = await modules.effects(run);
+        requireCheck(
+          slot.voice_session_id === armed.session &&
+            slot.order_id === result.order_id &&
+            slot.receipt_status === "succeeded" &&
+            counts.orders === 1 &&
+            counts.receipts === 1 &&
+            counts.dispatch === 1 &&
+            counts.consumed === 1,
+          "dispatch_mismatch",
+        );
+        requireCheck(
+          counts.jobs === 0 &&
+            counts.tasks === 0 &&
+            counts.assignments === 0 &&
+            !slot.job_id,
+          "unverified_dispatch",
+        );
+        return { status: "blocked", reason: "missing_recording_proof" };
+      },
+    };
+  } finally {
+    if (peer) {
+      trace.events = peer.state.tools.events;
+      trace.notes = peer.state.notes.map((n) => ({
+        type: n.type,
+        prompt: n.prompt,
+        clip: n.clip,
+        tool: n.call?.name,
+        outcome: n.output?.outcome,
+      }));
+    }
+    if (started && !hangup) ua.hangup();
+    const releases = await Promise.allSettled([
+      started ? ua.exited : null,
+      finish(capture),
+      peer?.close(),
+      identity?.close(),
+    ]);
+    writeFileSync(directory + "/booking.json", JSON.stringify(trace, null, 2), {
+      flag: "wx",
+      mode: 0o600,
+    });
+    requireCheck(
+      releases.every((r) => r.status === "fulfilled"),
+      "booking_cleanup",
+    );
+  }
 }

@@ -18,6 +18,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
@@ -28,7 +29,10 @@ import { createAsteriskDriver } from "../asterisk/asterisk-driver.mjs";
 import { startAriRelay } from "../asterisk/isolated/ari-relay.mjs";
 import { createProviderStageFactory } from "./provider-stage.mjs";
 import { openCall } from "./drive-call.mjs";
-import { prepareStaging } from "../asterisk/isolated/staging.mjs";
+import {
+  amendTemplate,
+  prepareStaging,
+} from "../asterisk/isolated/staging.mjs";
 import { PINS } from "../asterisk/readiness.mjs";
 import { digestBytes, fixtureSha256 } from "../evidence/format.mjs";
 import { createApiDbStageFactory } from "./api-db-stage.mjs";
@@ -353,6 +357,26 @@ async function stopApi(system, container) {
 const apiEnvironment = (system, connectionString, fixture) => ({
   NODE_ENV: "test",
   AUTH_MODE: "test",
+  VOICE_FAULT_PLACES: JSON.stringify([
+    {
+      placeId: "audio-pickup",
+      words: "松壽路20號",
+      address: "示例市信義區松壽路20號",
+      point: fixture.pickup,
+    },
+    {
+      placeId: "audio-dropoff",
+      words: "南港軟體園區",
+      address: "示例市南港區園區街3號",
+      point: fixture.dropoff,
+    },
+  ]),
+  MAP_PROVIDER_BACKEND: "google",
+  MAP_PROVIDER_MODE: "external",
+  MAP_PROVIDER_NAME: "google",
+  GOOGLE_MAPS_DESTINATIONS_ENABLED: "false",
+  GOOGLE_MAPS_GEOCODING_API_KEY: "synthetic",
+  GOOGLE_MAPS_ROUTES_API_KEY: "synthetic",
   VOICE_ISOLATED_IDENTITY_ORIGIN: IDENTITY,
   WORKLOAD_IDENTITY_GOOGLE_SERVICE_PRINCIPALS: JSON.stringify([
     {
@@ -432,8 +456,17 @@ async function startApi(
     options: [
       "--volume",
       `${current.settings.source}/asterisk/isolated/google-identity.mjs:/identity.mjs:ro`,
+      "--volume",
+      `${current.settings.source}/faults/isolated/api-preload.mjs:/geocode.mjs:ro`,
     ],
-    command: ["node", "--import", "/identity.mjs", "dist/main.js"],
+    command: [
+      "node",
+      "--import",
+      "/identity.mjs",
+      "--import",
+      "/geocode.mjs",
+      "dist/main.js",
+    ],
   });
   // A failed spawn has no process ID. It shows as no answer below.
   container.on("error", () => {});
@@ -510,6 +543,17 @@ function stagePbx(system, stage, archive, dnis, password) {
   process.env.VOICE_SPIKE_ARI_PASSWORD = password;
   try {
     prepareStaging(stage, { dnis });
+    // As in faults/isolated, the synthetic trunk supplies the number for
+    // scenario/ua_caller.py, whose SIP identity has no number.
+    const path = stage + "/etc/extensions.conf";
+    writeFileSync(
+      path,
+      amendTemplate(
+        readFileSync(path, "utf8"),
+        "${CALLERID(num)}",
+        "+886900000123",
+      ),
+    );
   } finally {
     delete process.env.VOICE_SPIKE_ARI_PASSWORD;
   }
