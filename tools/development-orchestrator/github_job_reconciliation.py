@@ -57,6 +57,15 @@ _NON_SUCCESS_PASSING_CONCLUSIONS = frozenset(
     SUCCESSFUL_WORKFLOW_CONCLUSIONS - {"SUCCESS"}
 )
 DRAFT_CHECKPOINT_CHECK_NAME = "ci-integ (draft checkpoint)"
+DRAFT_CI_SMOKE_CHECK_NAME = "Smoke acceptance (draft fast check)"
+DRAFT_CI_CHECK_NAMES = frozenset(
+    {
+        "Commit trailers (draft fast check)",
+        "Runtime mirror guard (draft fast check)",
+        DRAFT_CI_SMOKE_CHECK_NAME,
+    }
+)
+ALL_DRAFT_CHECK_NAMES = frozenset({DRAFT_CHECKPOINT_CHECK_NAME}) | DRAFT_CI_CHECK_NAMES
 FULL_CI_CHECK_NAME = "ci-integ"
 FULL_CI_WORKFLOW_NAME = "CI (integration trunk)"
 FULL_CI_WORKFLOW_PATH = ".github/workflows/ci-integ.yml"
@@ -112,6 +121,14 @@ def _workflow_identity_conflicts(
     if expected_name is not None and workflow_name != expected_name:
         return True
     return False
+def _draft_check_expected_workflow(name: Any) -> tuple[str, str] | None:
+    if name == DRAFT_CHECKPOINT_CHECK_NAME:
+        return FULL_CI_WORKFLOW_NAME, FULL_CI_WORKFLOW_PATH
+    if name in DRAFT_CI_CHECK_NAMES:
+        return REQUIRED_CI_WORKFLOW_NAME, REQUIRED_CI_WORKFLOW_PATH
+    return None
+
+
 DRAFT_CHECKPOINT_ALLOWED_EXECUTED_CHECK_NAMES = frozenset(
     {
         "candidate",
@@ -121,6 +138,17 @@ DRAFT_CHECKPOINT_ALLOWED_EXECUTED_CHECK_NAMES = frozenset(
         "e2e",
     }
 )
+DRAFT_CI_ALLOWED_EXECUTED_CHECK_NAMES = frozenset(
+    {
+        "Change scope",
+        "Spec source archive",
+        "Canonical consistency",
+        "BFF-only imports",
+        "Verify Internal Key Exceptions",
+        "No real financial-institution identifiers",
+        "Repo classification",
+    }
+) | DRAFT_CI_CHECK_NAMES
 
 _REPO_SLUG_RE = re.compile(r"[^/\s]+/[^/\s]+")
 _FULL_SHA_RE = re.compile(r"[0-9a-f]{40}")
@@ -281,7 +309,7 @@ def _ends_before_start(
 
 
 def _is_draft_checkpoint_check(check: Any) -> bool:
-    return isinstance(check, dict) and check.get("name") == DRAFT_CHECKPOINT_CHECK_NAME
+    return isinstance(check, dict) and check.get("name") in ALL_DRAFT_CHECK_NAMES
 
 
 def _normalize_check_name_for_draft_match(name: Any) -> str:
@@ -293,6 +321,10 @@ def _normalize_check_name_for_draft_match(name: Any) -> str:
 _DRAFT_CHECKPOINT_CANONICAL = _normalize_check_name_for_draft_match(
     DRAFT_CHECKPOINT_CHECK_NAME
 )
+_DRAFT_CANONICAL_TO_EXACT = {
+    _normalize_check_name_for_draft_match(name): name
+    for name in ALL_DRAFT_CHECK_NAMES
+}
 _FULL_CI_CANONICAL = _normalize_check_name_for_draft_match(FULL_CI_CHECK_NAME)
 _REQUIRED_CI_CANONICAL_TO_EXACT = {
     _normalize_check_name_for_draft_match(name): name
@@ -301,8 +333,8 @@ _REQUIRED_CI_CANONICAL_TO_EXACT = {
 
 
 def _is_draft_checkpoint_name_variant(name: Any) -> bool:
-    """True when name is the draft checkpoint name (exact or whitespace/case variant)."""
-    return _normalize_check_name_for_draft_match(name) == _DRAFT_CHECKPOINT_CANONICAL
+    """True when name is a draft checkpoint/fast-check name (exact or whitespace/case variant)."""
+    return _normalize_check_name_for_draft_match(name) in _DRAFT_CANONICAL_TO_EXACT
 
 
 def _is_ambiguous_draft_or_full_ci_name(name: Any) -> bool:
@@ -310,7 +342,8 @@ def _is_ambiguous_draft_or_full_ci_name(name: Any) -> bool:
     if not isinstance(name, str):
         return False
     norm = _normalize_check_name_for_draft_match(name)
-    if norm == _DRAFT_CHECKPOINT_CANONICAL and name != DRAFT_CHECKPOINT_CHECK_NAME:
+    expected_draft = _DRAFT_CANONICAL_TO_EXACT.get(norm)
+    if expected_draft is not None and name != expected_draft:
         return True
     if norm == _FULL_CI_CANONICAL and name != FULL_CI_CHECK_NAME:
         return True
@@ -495,7 +528,7 @@ def _draft_checkpoint_run_ids(checks: list[Any]) -> set[int]:
         run_id
         for check in checks
         if isinstance(check, dict)
-        and check.get("name") == FULL_CI_CHECK_NAME
+        and check.get("name") in MANDATORY_SUCCESS_CHECK_NAMES
         and (run_id := _extract_run_id(check.get("detailsUrl"))) is not None
     }
     return draft_ids - genuine_ids
@@ -1672,10 +1705,12 @@ def _validate_observed_action_links_and_known_runs(
     ] = {}
     superseded_checks_by_run_id: dict[int, list[dict[str, Any]]] = {}
     seen_job_run_ids: dict[int, int] = {}
-    draft_action_links: list[tuple[str | None, int | None, int | None, Any]] = []
+    draft_action_links: list[tuple[str | None, int | None, int | None, Any, str]] = []
     draft_non_draft_checks_by_run_id: dict[int, list[dict[str, Any]]] = {}
     for chk_idx, check in enumerate(checks):
         if _is_draft_checkpoint_check(check):
+            d_chk_name = check["name"]
+            d_expected_wf = _draft_check_expected_workflow(d_chk_name)
             if _is_non_actions_check_type(check):
                 return "non_actions_check_type", {}
             d_wf_raw = check.get("workflowName")
@@ -1703,11 +1738,12 @@ def _validate_observed_action_links_and_known_runs(
                             parsed["bus_run_id"],
                             parsed["job_id"],
                             d_wf_raw,
+                            d_chk_name,
                         )
                     )
                     continue
             d_wf_name = _non_empty_str(d_wf_raw)
-            if d_wf_name is not None and d_wf_name != FULL_CI_WORKFLOW_NAME:
+            if d_wf_name is not None and d_expected_wf is not None and d_wf_name != d_expected_wf[0]:
                 return "identity_mismatch_workflow", {}
             continue
         raw_chk_name = check.get("name")
@@ -1845,7 +1881,11 @@ def _validate_observed_action_links_and_known_runs(
             )
 
     seen_draft_job_runs: dict[int, tuple[str | None, int | None]] = {}
-    for d_repo, d_run_id, d_job_id, d_wf_raw in draft_action_links:
+    draft_run_workflows: dict[int, tuple[str, str]] = {}
+    for d_repo, d_run_id, d_job_id, d_wf_raw, d_chk_name in draft_action_links:
+        d_expected_wf = _draft_check_expected_workflow(d_chk_name)
+        if d_expected_wf is None:
+            return "identity_mismatch_workflow", {}
         if d_job_id is not None:
             if d_job_id in seen_job_run_ids:
                 if d_repo is not None and d_repo != repo_slug:
@@ -1873,10 +1913,10 @@ def _validate_observed_action_links_and_known_runs(
         if d_run.get("head_branch") != head_branch:
             return "identity_mismatch_branch", {}
         d_run_name = _non_empty_str(d_run.get("name"))
-        if d_run_name != FULL_CI_WORKFLOW_NAME:
+        if d_run_name != d_expected_wf[0]:
             return "identity_mismatch_workflow", {}
         d_raw_path = d_run.get("path")
-        if d_raw_path is not None and _non_empty_str(d_raw_path) != FULL_CI_WORKFLOW_PATH:
+        if d_raw_path is not None and _non_empty_str(d_raw_path) != d_expected_wf[1]:
             return "identity_mismatch_workflow", {}
         if d_wf_raw is not None and not isinstance(d_wf_raw, str):
             return "identity_mismatch_workflow", {}
@@ -1890,6 +1930,10 @@ def _validate_observed_action_links_and_known_runs(
             return "identity_mismatch_pull_requests", {}
         if d_run_id not in draft_run_ids:
             return "source_conflict_sibling_check", {}
+        prev_wf = draft_run_workflows.get(d_run_id)
+        if prev_wf is not None and prev_wf != d_expected_wf:
+            return "identity_mismatch_workflow", {}
+        draft_run_workflows[d_run_id] = d_expected_wf
 
     known_repo_identity: dict[str, Any] = {}
     known_pr_ids: dict[int, int] = {}
@@ -1981,16 +2025,24 @@ def _validate_observed_action_links_and_known_runs(
                 return "identity_mismatch_run", {}
 
         if rid in draft_run_ids:
-            d_run_name = _non_empty_str(run.get("name"))
-            if d_run_name != FULL_CI_WORKFLOW_NAME:
+            expected_draft_wf = draft_run_workflows.get(rid)
+            if expected_draft_wf is None:
                 return "identity_mismatch_workflow", {}
-            if r_path is not None and r_path != FULL_CI_WORKFLOW_PATH:
+            d_run_name = _non_empty_str(run.get("name"))
+            if d_run_name != expected_draft_wf[0]:
+                return "identity_mismatch_workflow", {}
+            if r_path is not None and r_path != expected_draft_wf[1]:
                 return "identity_mismatch_workflow", {}
             if run.get("event") != "pull_request":
                 return "identity_mismatch_event", {}
             d_pr_numbers = _extract_pr_numbers(run.get("pull_requests"))
             if not d_pr_numbers or (pr_number is not None and pr_number not in d_pr_numbers):
                 return "identity_mismatch_pull_requests", {}
+            allowed_draft_checks = (
+                DRAFT_CHECKPOINT_ALLOWED_EXECUTED_CHECK_NAMES
+                if expected_draft_wf[0] == FULL_CI_WORKFLOW_NAME
+                else DRAFT_CI_ALLOWED_EXECUTED_CHECK_NAMES
+            )
             for chk in draft_non_draft_checks_by_run_id.get(rid, ()):
                 chk_wf_raw = chk.get("workflowName")
                 if chk_wf_raw is not None:
@@ -2017,7 +2069,7 @@ def _validate_observed_action_links_and_known_runs(
                 if (
                     not is_skipped
                     and not cancelled_unstarted
-                    and chk_name not in DRAFT_CHECKPOINT_ALLOWED_EXECUTED_CHECK_NAMES
+                    and chk_name not in allowed_draft_checks
                 ):
                     return "draft_checkpoint_run", {}
             continue

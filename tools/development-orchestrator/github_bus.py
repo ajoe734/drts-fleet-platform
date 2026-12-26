@@ -815,6 +815,54 @@ def close_ops_issue(config: dict[str, Any], entry: dict[str, Any], task_id: str,
     return True
 
 
+def candidate_approved_for_full_ci(task: dict[str, Any]) -> bool:
+    """True only after independent same-SHA review approval moved the task to integrating."""
+    candidate_sha = str(task.get("candidate_sha") or "").strip()
+    return (
+        bool(candidate_sha)
+        and candidate_sha != "not_applicable"
+        and task.get("status") == "integrating"
+        and str(task.get("reviewed_sha") or "").strip() == candidate_sha
+    )
+
+
+def convert_pr_to_draft_if_needed(
+    config: dict[str, Any],
+    bus_state: dict[str, Any],
+    repo: str,
+    task: dict[str, Any],
+    number: int,
+    *,
+    expected_branch: str | None = None,
+    observation: dict[str, Any] | None = None,
+) -> bool:
+    """Convert a ready PR back to draft when rework or post-approval drift occurs."""
+    if observation is None:
+        observation = candidate_pr_observation(repo, number)
+    if (
+        str(observation.get("state") or "").upper() != "OPEN"
+        or not isinstance(observation.get("isDraft"), bool)
+        or (expected_branch and str(observation.get("headRefName") or "") != expected_branch)
+    ):
+        return False
+    entry = task_bus_entry(bus_state, str(task["id"]))
+    if observation["isDraft"] is True:
+        entry["pr_is_draft"] = True
+        return False
+    run_gh(["pr", "ready", str(number), "--undo", "--repo", repo])
+    entry["pr_is_draft"] = True
+    write_activity_log(
+        config,
+        {
+            "type": "github_review_pr_converted_to_draft",
+            "task_id": task.get("id"),
+            "message": f"Converted PR #{number} back to draft until same-SHA review approval.",
+            "github_pr": number,
+        },
+    )
+    return True
+
+
 def upsert_review_pr(
     config: dict[str, Any], bus_state: dict[str, Any], status: dict[str, Any], repo: str, task: dict[str, Any],
     *, unverified_candidates: set[str] | None = None,
@@ -872,9 +920,11 @@ def upsert_review_pr(
         # Cache equality is not freshness: observe on every tick, including
         # identical warm entries. Errors propagate to the normal outbound
         # defer/log path without overwriting previously valid metadata.
-        readied = observation["isDraft"]
+        # Only promote draft -> ready after same-SHA review approval.
+        readied = observation["isDraft"] and candidate_approved_for_full_ci(task)
         if readied:
             run_gh(["pr", "ready", str(task_pr["number"]), "--repo", repo])
+        entry["pr_is_draft"] = False if readied else observation["isDraft"]
         changed = entry.get("review_pr") != task_pr or readied
         entry["review_pr"] = task_pr
         return changed
@@ -929,6 +979,7 @@ def upsert_review_pr(
     base = default_branch(config)
     title = f"[ReviewBus] {task['id']} {task['title']}"
     head_sha = candidate_sha
+    live_is_draft: bool | None = None
     if not cached_pr_matches_candidate(pr_ref, branch, candidate_sha):
         pr_ref = None
         entry["review_pr"] = None
@@ -976,6 +1027,8 @@ def upsert_review_pr(
             # same as any other cache miss, below.
             pr_ref = None
             entry["review_pr"] = None
+        else:
+            live_is_draft = live["isDraft"]
     variables = {
         "marker": COMMENT_MARKER,
         "task_id": task["id"],
@@ -992,8 +1045,9 @@ def upsert_review_pr(
     }
     body = build_template_body(config, "review_pr", variables)
     labels = list((config.get("github_bus", {}) or {}).get("labels", {}).get("review", []))
-    pr_hash = json.dumps({"title": title, "body": body, "labels": labels, "branch": branch, "base": base, "head_sha": head_sha}, ensure_ascii=False, sort_keys=True)
-    if entry.get("last_review_hash") == pr_hash and pr_ref:
+    ready_for_full_ci = candidate_approved_for_full_ci(task)
+    pr_hash = json.dumps({"title": title, "body": body, "labels": labels, "branch": branch, "base": base, "head_sha": head_sha, "ready_for_full_ci": ready_for_full_ci}, ensure_ascii=False, sort_keys=True)
+    if entry.get("last_review_hash") == pr_hash and pr_ref and not (live_is_draft is True and ready_for_full_ci):
         return False
 
     if not branch_has_diff(base, branch):
@@ -1075,8 +1129,8 @@ def upsert_review_pr(
     finally:
         body_file.unlink(missing_ok=True)
 
-    # A PR only becomes ready once `handoff` locked the candidate SHA. Previous
-    # owner checkpoints are never candidates, so they cannot start full CI.
+    # A PR stays draft during review (fast checks only) and becomes ready only
+    # after independent same-SHA review approval (`candidate_approved_for_full_ci`).
     if pr.get("number"):
         sync_optional_pr_metadata(config, repo, task, int(pr["number"]), labels)
         observation = candidate_pr_observation(repo, int(pr["number"]))
@@ -1104,8 +1158,10 @@ def upsert_review_pr(
             raise GitHubBusError(
                 f"PR #{pr['number']} head/branch/state/draft no longer matches the handed-off candidate"
             )
-        if observation["isDraft"]:
+        should_ready = observation["isDraft"] and candidate_approved_for_full_ci(task)
+        if should_ready:
             run_gh(["pr", "ready", str(pr["number"]), "--repo", repo])
+        entry["pr_is_draft"] = False if should_ready else observation["isDraft"]
 
     entry["review_pr"] = {
         "number": pr.get("number"),
@@ -1279,7 +1335,9 @@ CANDIDATE_CI_WAITING_LIMIT = 10
 MERGE_STALL_CODE_PREFIX = "merge:"
 
 
-def _running_stall_reason(observation: dict[str, Any]) -> tuple[str, str] | None:
+def _running_stall_reason(
+    observation: dict[str, Any], *, awaiting_review: bool = False,
+) -> tuple[str, str] | None:
     """Return a structured, de-identified stall (code, detail) when CI remains
     ``running`` for a non-ordinary reason rather than genuinely in-flight work.
     """
@@ -1297,12 +1355,18 @@ def _running_stall_reason(observation: dict[str, Any]) -> tuple[str, str] | None
             "unresolved_job_status:" + "|".join(parts),
             "unresolved contradictory job status (" + "; ".join(parts) + ")",
         )
+    if awaiting_review:
+        return None
     try:
         checks, workflow_runs = latest_workflow_checks(observation)
     except (ValueError, TypeError):
         return None
     check_names = {check.get("name") for check in checks if isinstance(check, dict)}
-    if DRAFT_CHECKPOINT_CHECK_NAME in check_names and FULL_CI_CHECK_NAME not in check_names:
+    draft_only = (
+        (DRAFT_CHECKPOINT_CHECK_NAME in check_names and FULL_CI_CHECK_NAME not in check_names)
+        or (bool(check_names & DRAFT_CI_CHECK_NAMES) and FULL_SMOKE_CHECK_NAME not in check_names)
+    )
+    if draft_only:
         draft_run_ids = _draft_checkpoint_run_ids(checks)
         for check in latest_check_runs(checks, separate_runs=bool(workflow_runs)):
             if _is_draft_checkpoint_check(check) or action_run_id(check) in draft_run_ids:
@@ -1358,8 +1422,9 @@ def _unchanged_ci_stall_reason(
     The first sighting of the current state is kept on the bus entry. Any
     change to a check or run starts the time again.
     """
-    held_for_review = task.get("status") == "review" and all(
-        str(row.get("status") or "").upper() == "WAITING" for row in waiting
+    held_for_review = task.get("status") == "review" and (
+        (observation.get("isDraft") is True and task.get("reviewed_sha") != task.get("candidate_sha"))
+        or all(str(row.get("status") or "").upper() == "WAITING" for row in waiting)
     )
     # ci-integ holds the UI E2E jobs until the review is approved
     # (`release_ui_e2e`), so that wait belongs to the review, not to CI.
@@ -1949,16 +2014,34 @@ SUCCESSFUL_WORKFLOW_CONCLUSIONS = frozenset({"SUCCESS", "SKIPPED", "NEUTRAL"})
 # once full CI actually runs, reports plainly as `ci-integ`
 # (DEV-FIX-1992273A4B060926 F1).
 DRAFT_CHECKPOINT_CHECK_NAME = "ci-integ (draft checkpoint)"
+DRAFT_CI_SMOKE_CHECK_NAME = "Smoke acceptance (draft fast check)"
+FULL_SMOKE_CHECK_NAME = "Smoke acceptance"
+DRAFT_CI_CHECK_NAMES = frozenset(
+    {
+        "Commit trailers (draft fast check)",
+        "Runtime mirror guard (draft fast check)",
+        DRAFT_CI_SMOKE_CHECK_NAME,
+    }
+)
+ALL_DRAFT_CHECK_NAMES = frozenset({DRAFT_CHECKPOINT_CHECK_NAME}) | DRAFT_CI_CHECK_NAMES
+REQUIRED_CI_CHECK_NAMES = frozenset(
+    {
+        "Commit trailers",
+        "Runtime mirror guard",
+        FULL_SMOKE_CHECK_NAME,
+    }
+)
 FULL_CI_CHECK_NAME = "ci-integ"
+MANDATORY_SUCCESS_CHECK_NAMES = frozenset({FULL_CI_CHECK_NAME}) | REQUIRED_CI_CHECK_NAMES
 
 
 def _is_draft_checkpoint_check(check: Any) -> bool:
-    return isinstance(check, dict) and check.get("name") == DRAFT_CHECKPOINT_CHECK_NAME
+    return isinstance(check, dict) and check.get("name") in ALL_DRAFT_CHECK_NAMES
 
 
 def _draft_checkpoint_run_ids(checks: list[Any]) -> set[int]:
-    """Run ids that reported only the draft-checkpoint shortcut for ci-integ,
-    never a genuine ci-integ check.
+    """Run ids that reported only draft checkpoint/fast-check shortcuts,
+    never a genuine required check.
 
     Matching a draft-checkpoint check by run id alone let a draft check whose
     own `detailsUrl` is empty or otherwise unparsable -- and therefore has no
@@ -1968,8 +2051,8 @@ def _draft_checkpoint_run_ids(checks: list[Any]) -> set[int]:
     (DEV-FIX-1992273A4B060926 F1b). Callers must also exclude a check
     directly by `_is_draft_checkpoint_check`; this run-id set only widens
     that exclusion to a run's *other*, non-draft-named rows, and only once
-    the run has no genuine ci-integ check to contradict it -- a run id
-    reporting both a draft-checkpoint check and a genuine ci-integ check is
+    the run has no genuine required check to contradict it -- a run id
+    reporting both a draft-checkpoint check and a genuine required check is
     contradictory data, not a pure draft-checkpoint run, and excluding it
     wholesale previously let a genuine same-run failure check get silently
     skipped alongside the draft row it happened to share a run id with
@@ -1980,7 +2063,7 @@ def _draft_checkpoint_run_ids(checks: list[Any]) -> set[int]:
     } - {None}
     genuine_ids = {
         action_run_id(check) for check in checks
-        if isinstance(check, dict) and check.get("name") == FULL_CI_CHECK_NAME
+        if isinstance(check, dict) and check.get("name") in MANDATORY_SUCCESS_CHECK_NAMES
     } - {None}
     return draft_ids - genuine_ids
 
@@ -2141,7 +2224,11 @@ def candidate_ci_status(
     # workflow (e.g. CI/lint) alongside an unrelated draft checkpoint,
     # masking it as "running" forever instead of surfacing it
     # (DEV-FIX-1992273A4B060926 F1).
-    draft_only = DRAFT_CHECKPOINT_CHECK_NAME in check_names and FULL_CI_CHECK_NAME not in check_names
+    draft_only = (
+        observation.get("isDraft") is True
+        or (DRAFT_CHECKPOINT_CHECK_NAME in check_names and FULL_CI_CHECK_NAME not in check_names)
+        or (bool(check_names & DRAFT_CI_CHECK_NAMES) and FULL_SMOKE_CHECK_NAME not in check_names)
+    )
     # A draft-checkpoint run's own check/run-level outcome is never
     # candidate evidence -- not a pass, not a failure, and not an evidence
     # URL. It is kept in its own supersession context above precisely so a
@@ -2616,6 +2703,7 @@ def reconcile_candidate_lifecycle(
     runtime_state: dict[str, Any] | None = None,
     unverified_candidates: set[str] | None = None,
     observations: dict[str, dict[str, Any]] | None = None,
+    rework_draft_targets: list[tuple[dict[str, Any], int, dict[str, Any]]] | None = None,
 ) -> bool:
     """Write GitHub CI/merge evidence only through ai-status' candidate transaction.
 
@@ -2748,6 +2836,43 @@ def reconcile_candidate_lifecycle(
                 changed = True
             continue
         if head_sha != candidate_sha:
+            # A push after approval invalidates prior review and CI evidence
+            # immediately via the native board transaction and queues the PR
+            # to be converted back to draft until a fresh same-SHA approval.
+            task_branch = str(task.get("candidate_branch") or "").strip()
+            if (
+                candidate_approved_for_full_ci(task)
+                and str(observation.get("state") or "").upper() == "OPEN"
+                and re.fullmatch(r"[0-9a-f]{40}", head_sha)
+                and (not task_branch or str(observation.get("headRefName") or "") == task_branch)
+                and isinstance(observation.get("isDraft"), bool)
+            ):
+                if unverified_candidates is not None:
+                    unverified_candidates.add(str(task["id"]))
+                entry = task_bus_entry(bus_state, str(task["id"]))
+                entry["review_pr"] = {
+                    "number": number,
+                    "url": observation.get("url") or task.get("pr_url"),
+                    "branch": observation.get("headRefName") or task_branch,
+                    "head_sha": head_sha,
+                    "state": "open",
+                }
+                entry["pr_is_draft"] = observation["isDraft"]
+                env = {"CANDIDATE_HEAD_SHA": head_sha}
+                if task.get("candidate_generation"):
+                    env["OBSERVED_CANDIDATE_GENERATION"] = task["candidate_generation"]
+                run_ai_status(
+                    config,
+                    "reconcile-candidate",
+                    str(task["id"]),
+                    f"PR #{number} head changed after approval; previous review and CI evidence were invalidated.",
+                    actor="Supervisor",
+                    extra_env=env,
+                )
+                if rework_draft_targets is not None and observation["isDraft"] is False:
+                    rework_draft_targets.append((task, number, observation))
+                changed = True
+                continue
             # A PR branch remains mutable after handoff.  Its next ordinary
             # push is an owner checkpoint, not a new candidate: candidate
             # lineage changes only through a fresh handoff transaction.
@@ -3054,7 +3179,11 @@ def reconcile_candidate_lifecycle(
         entry = task_bus_entry(bus_state, str(task["id"]))
         if ci_status == "running":
             unchanged_stall = _unchanged_ci_stall_reason(entry, task, observation, waiting_on)
-            running_stall = _running_stall_reason(observation) or unchanged_stall
+            awaiting_review = (
+                task.get("status") == "review"
+                and str(task.get("reviewed_sha") or "").strip() != candidate_sha
+            )
+            running_stall = _running_stall_reason(observation, awaiting_review=awaiting_review) or unchanged_stall
         else:
             entry.pop("ci_unchanged", None)
             running_stall = None
@@ -3791,6 +3920,8 @@ def poll_pr_reviews(
     repo: str,
     *,
     unverified_candidates: set[str] | None = None,
+    approved_tasks: list[str] | None = None,
+    reopened_tasks: list[tuple[dict[str, Any], int]] | None = None,
 ) -> bool:
     """`unverified_candidates`: see `reconcile_candidate_lifecycle`. A PR whose
     reviews could not be fetched this cycle is not confirmed clean either, so
@@ -3999,6 +4130,8 @@ def poll_pr_reviews(
                     extra_env={"REVIEWED_SHA": review_sha},
                 )
                 write_activity_log(config, {"type": "github_candidate_approved", "task_id": task["id"], "message": f"PR #{number} approved by @{actor}.", "github_pr": number})
+                if approved_tasks is not None:
+                    approved_tasks.append(str(task["id"]))
                 changed = True
                 # A second review in this SAME batch (e.g. a duplicate
                 # APPROVED from another account) must be checked against
@@ -4033,6 +4166,9 @@ def poll_pr_reviews(
                     extra_env={"REVIEWED_SHA": review_sha},
                 )
                 write_activity_log(config, {"type": "github_review_changes_requested", "task_id": task["id"], "message": detail, "github_pr": number})
+                task_bus_entry(bus_state, str(task["id"]))["pr_is_draft"] = False
+                if reopened_tasks is not None:
+                    reopened_tasks.append((task, int(number)))
                 changed = True
                 # Same reasoning as the APPROVED branch above: mirror
                 # `command_reopen`'s own transition locally so a second
@@ -4133,6 +4269,48 @@ def sync_outbound(
                     "task_id": task.get("id"),
                     "message": f"Cannot sync candidate PR: {classify_candidate_read_error(exc)}",
                     "github_repo": repo,
+                },
+            )
+
+    in_progress_tasks = [
+        task for task in status.get("tasks", [])
+        if task.get("status") == "in_progress"
+        and task.get("mutates_canonical") is not False
+    ]
+    for task in in_progress_tasks:
+        if retained_ci_retry(status, task) or (
+            task.get("candidate_sha") and task.get("reviewed_sha") == task.get("candidate_sha")
+        ):
+            continue
+        entry = (bus_state.get("tasks") or {}).get(task.get("id")) or {}
+        if entry.get("pr_is_draft") is True:
+            continue
+        pr_ref = entry.get("review_pr") or {}
+        if str(pr_ref.get("state") or "").lower() in {
+            "closed", "merged", "skipped_no_candidate", "skipped_no_branch", "skipped_no_commits",
+        }:
+            continue
+        number = _coerce_pr_number(pr_ref.get("number")) or parse_number_from_url(str(task.get("pr_url") or ""))
+        if not number:
+            continue
+        expected_branch = str(pr_ref.get("branch") or task.get("candidate_branch") or "").strip() or None
+        if expected_branch == "not_applicable":
+            expected_branch = None
+        try:
+            changed = convert_pr_to_draft_if_needed(
+                config, bus_state, repo, task, number, expected_branch=expected_branch,
+            ) or changed
+        except GitHubBusOffline:
+            raise
+        except GitHubBusError as exc:
+            write_activity_log(
+                config,
+                {
+                    "type": "github_review_pr_draft_failed",
+                    "task_id": task.get("id"),
+                    "message": f"Cannot convert PR #{number} to draft: {classify_candidate_read_error(exc)}",
+                    "github_repo": repo,
+                    "github_pr": number,
                 },
             )
 
@@ -4368,6 +4546,10 @@ def sync_github_bus(config: dict[str, Any], runtime_state: dict[str, Any]) -> bo
         # auto-merge pass below never acts on their possibly-stale board
         # fields as if they had just been reconfirmed (DEV-FIX-1992273A4B060926).
         unverified_candidates: set[str] = set()
+        rework_draft_targets: list[tuple[dict[str, Any], int, dict[str, Any]]] = []
+        approved_tasks: list[str] = []
+        reopened_tasks: list[tuple[dict[str, Any], int]] = []
+        pre_review_observations: dict[str, dict[str, Any]] = {}
         changed = sync_outbound(
             config, bus_state, status, runtime_state, repo,
             unverified_candidates=unverified_candidates,
@@ -4376,18 +4558,99 @@ def sync_github_bus(config: dict[str, Any], runtime_state: dict[str, Any]) -> bo
         changed = reconcile_candidate_lifecycle(
             config, bus_state, status, repo, runtime_state=runtime_state,
             unverified_candidates=unverified_candidates,
+            observations=pre_review_observations,
+            rework_draft_targets=rework_draft_targets,
         ) or changed
         status = load_status(config)
         changed = poll_pr_reviews(
             config, bus_state, status, repo, unverified_candidates=unverified_candidates,
+            approved_tasks=approved_tasks,
+            reopened_tasks=reopened_tasks,
         ) or changed
         status = load_status(config)
+        if approved_tasks:
+            tasks_by_id = {str(task.get("id")): task for task in status.get("tasks", [])}
+            for task_id in dict.fromkeys(approved_tasks):
+                approved_task = tasks_by_id.get(task_id)
+                if not approved_task or not candidate_approved_for_full_ci(approved_task):
+                    continue
+                try:
+                    changed = upsert_review_pr(
+                        config, bus_state, status, repo, approved_task,
+                        unverified_candidates=unverified_candidates,
+                    ) or changed
+                except GitHubBusOffline:
+                    raise
+                except GitHubBusError as exc:
+                    unverified_candidates.add(task_id)
+                    write_activity_log(
+                        config,
+                        {
+                            "type": "github_review_pr_failed",
+                            "task_id": task_id,
+                            "message": f"Cannot sync candidate PR: {classify_candidate_read_error(exc)}",
+                            "github_repo": repo,
+                        },
+                    )
         observations: dict[str, dict[str, Any]] = {}
         changed = reconcile_candidate_lifecycle(
             config, bus_state, status, repo, unverified_candidates=unverified_candidates,
             observations=observations,
+            rework_draft_targets=rework_draft_targets,
         ) or changed
         status = load_status(config)
+        drafted_task_ids: set[str] = set()
+        for target_task, target_number, target_obs in rework_draft_targets:
+            target_id = str(target_task.get("id"))
+            if target_id in drafted_task_ids:
+                continue
+            drafted_task_ids.add(target_id)
+            try:
+                changed = convert_pr_to_draft_if_needed(
+                    config, bus_state, repo, target_task, target_number,
+                    expected_branch=str(target_task.get("candidate_branch") or "").strip() or None,
+                    observation=target_obs,
+                ) or changed
+            except GitHubBusOffline:
+                raise
+            except GitHubBusError as exc:
+                write_activity_log(
+                    config,
+                    {
+                        "type": "github_review_pr_draft_failed",
+                        "task_id": target_id,
+                        "message": f"Cannot convert PR #{target_number} to draft: {classify_candidate_read_error(exc)}",
+                        "github_repo": repo,
+                        "github_pr": target_number,
+                    },
+                )
+        for target_task, target_number in reopened_tasks:
+            target_id = str(target_task.get("id"))
+            if target_id in drafted_task_ids:
+                continue
+            target_obs = observations.get(target_id) or pre_review_observations.get(target_id)
+            if target_obs is None:
+                continue
+            drafted_task_ids.add(target_id)
+            try:
+                changed = convert_pr_to_draft_if_needed(
+                    config, bus_state, repo, target_task, target_number,
+                    expected_branch=str(target_task.get("candidate_branch") or "").strip() or None,
+                    observation=target_obs,
+                ) or changed
+            except GitHubBusOffline:
+                raise
+            except GitHubBusError as exc:
+                write_activity_log(
+                    config,
+                    {
+                        "type": "github_review_pr_draft_failed",
+                        "task_id": target_id,
+                        "message": f"Cannot convert PR #{target_number} to draft: {classify_candidate_read_error(exc)}",
+                        "github_repo": repo,
+                        "github_pr": target_number,
+                    },
+                )
         changed = request_candidate_auto_merge(
             config, bus_state, status, repo, unverified_candidates=unverified_candidates,
             observations=observations,

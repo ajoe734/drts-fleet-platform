@@ -23,7 +23,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CI: true
@@ -47,6 +47,7 @@ jobs:
       orchestrator: ${{ steps.classify.outputs.orchestrator }}
       e2e: ${{ steps.classify.outputs.e2e }}
       voice_audio_api_db: ${{ steps.voice-audio-api-db.outputs.present }}
+      run_full_ci: ${{ steps.gate.outputs.run_full_ci }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -108,6 +109,18 @@ jobs:
           else
             echo "present=false" >> "$GITHUB_OUTPUT"
           fi
+      - id: gate
+        name: Determine whether full CI should run
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ] && [ "$PR_DRAFT" = "true" ]; then
+            echo "run_full_ci=false" >> "$GITHUB_OUTPUT"
+            echo "Draft PR: running fast checks only; full CI starts after same-SHA review approval."
+          else
+            echo "run_full_ci=true" >> "$GITHUB_OUTPUT"
+          fi
       - id: classify
         name: Classify product and internal-tool changes
         env:
@@ -124,7 +137,7 @@ jobs:
             --github-output "$GITHUB_OUTPUT"
 
   commit-trailers:
-    name: Commit trailers
+    name: ${{ github.event.pull_request.draft && 'Commit trailers (draft fast check)' || 'Commit trailers' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -184,9 +197,11 @@ jobs:
 
   dependency-security:
     name: Dependency security
+    needs: scope
     # Ready dev PRs require ci-integ, which runs this same check once.
-    # Keep CI's existing checks on drafts and on main/dispatch events.
-    if: github.event_name != 'pull_request' || github.base_ref != 'dev' || github.event.pull_request.draft
+    # Draft PRs run fast checks only; full CI starts after same-SHA approval.
+    # Keep CI's existing checks on main/dispatch events.
+    if: needs.scope.outputs.run_full_ci == 'true' && (github.event_name != 'pull_request' || github.base_ref != 'dev')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -253,7 +268,7 @@ jobs:
         run: ./scripts/ci/check-no-real-institutions.sh
 
   runtime-mirror-guard:
-    name: Runtime mirror guard
+    name: ${{ github.event.pull_request.draft && 'Runtime mirror guard (draft fast check)' || 'Runtime mirror guard' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -277,7 +292,7 @@ jobs:
   i18n-guard:
     name: i18n guard
     needs: scope
-    if: needs.scope.outputs.product == 'true' && (github.event_name != 'pull_request' || github.base_ref != 'dev' || github.event.pull_request.draft)
+    if: needs.scope.outputs.run_full_ci == 'true' && needs.scope.outputs.product == 'true' && (github.event_name != 'pull_request' || github.base_ref != 'dev')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -307,7 +322,7 @@ jobs:
   product_fast_checks:
     name: Product fast checks (lint/typecheck/native passenger)
     needs: scope
-    if: needs.scope.outputs.product == 'true'
+    if: needs.scope.outputs.run_full_ci == 'true' && needs.scope.outputs.product == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -325,7 +340,7 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Lint
         # ci-integ's required aggregate owns lint/typecheck on ready dev PRs.
-        if: github.event_name != 'pull_request' || github.base_ref != 'dev' || github.event.pull_request.draft
+        if: github.event_name != 'pull_request' || github.base_ref != 'dev'
         run: pnpm run lint
       - name: Reject cross-app relative imports
         run: node tools/ci/check-cross-app-imports.mjs
@@ -347,7 +362,7 @@ jobs:
           fi
 
       - name: Typecheck
-        if: github.event_name != 'pull_request' || github.base_ref != 'dev' || github.event.pull_request.draft
+        if: github.event_name != 'pull_request' || github.base_ref != 'dev'
         run: pnpm run typecheck
       - name: Native passenger App typecheck and unit tests
         run: |
@@ -361,6 +376,8 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
       - name: Agency portal unit tests
+        # Ready dev PRs run this identically in ci-integ typecheck (--maxWorkers=1).
+        if: github.event_name != 'pull_request' || github.base_ref != 'dev'
         run: pnpm --filter @drts/agency-portal-web exec vitest run --config vitest.config.ts --maxWorkers=1 --reporter=default --reporter=json --outputFile.json=agency-portal-web-test-results.json
       - name: Bank console unit tests
         run: pnpm --filter @drts/bank-console-web exec vitest run --config vitest.config.ts --maxWorkers=1 --reporter=default --reporter=json --outputFile.json=bank-console-web-test-results.json
@@ -375,6 +392,8 @@ jobs:
           retention-days: 7
 
       - name: Run existing workspace package unit tests
+        # Ready dev PRs run these 12 packages identically in ci-integ typecheck (--maxWorkers=1).
+        if: github.event_name != 'pull_request' || github.base_ref != 'dev'
         shell: bash
         run: |
           set -euo pipefail
@@ -399,7 +418,7 @@ jobs:
           done
           exit "$result"
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && (github.event_name != 'pull_request' || github.base_ref != 'dev')
         with:
           name: product-fast-checks-workspace-units-${{ github.sha }}-${{ github.run_id }}
           path: workspace-unit-test-results/*.json
@@ -411,9 +430,9 @@ jobs:
     needs: scope
     # Same delegation as dependency-security/i18n-guard: a non-draft PR to dev
     # runs the identical root suite once, in CI (integration trunk) "Unit
-    # tests", which also enforces the PostgreSQL report gates below. PRs to
-    # main, drafts and pushes still run it here.
-    if: needs.scope.outputs.product == 'true' && (github.event_name != 'pull_request' || github.base_ref != 'dev' || github.event.pull_request.draft)
+    # tests", which also enforces the PostgreSQL report gates below. Draft PRs
+    # run fast checks only. PRs to main, pushes and dispatches still run it here.
+    if: needs.scope.outputs.run_full_ci == 'true' && needs.scope.outputs.product == 'true' && (github.event_name != 'pull_request' || github.base_ref != 'dev')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -482,7 +501,7 @@ jobs:
   product_api_unit:
     name: Product API unit tests (shard ${{ matrix.shard }}/2)
     needs: scope
-    if: needs.scope.outputs.product == 'true'
+    if: needs.scope.outputs.run_full_ci == 'true' && needs.scope.outputs.product == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -569,7 +588,7 @@ jobs:
     needs: [scope, product_fast_checks, product_root_unit, product_api_unit]
     # !cancelled(): still runs when product_root_unit was skipped by design
     # (delegated to ci-integ); every upstream result is checked explicitly.
-    if: ${{ !cancelled() && needs.scope.outputs.product == 'true' }}
+    if: ${{ !cancelled() && needs.scope.outputs.run_full_ci == 'true' && needs.scope.outputs.product == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -705,7 +724,7 @@ jobs:
   voice-audio-d1:
     name: Voice audio D1 (isolated PostGIS)
     needs: scope
-    if: github.event_name == 'pull_request' && needs.scope.outputs.voice_audio_api_db == 'true'
+    if: needs.scope.outputs.run_full_ci == 'true' && github.event_name == 'pull_request' && needs.scope.outputs.voice_audio_api_db == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     services:
@@ -975,7 +994,7 @@ jobs:
           retention-days: 7
 
   smoke-acceptance:
-    name: Smoke acceptance
+    name: ${{ github.event.pull_request.draft && 'Smoke acceptance (draft fast check)' || 'Smoke acceptance' }}
     needs: [scope, product_smoke_acceptance, voice-audio-d1]
     # Stays `always()`, although a cancelled run then still waits for a runner
     # to schedule this job. Smoke acceptance is a required check on dev, and
@@ -988,10 +1007,21 @@ jobs:
       - name: Aggregate scoped smoke gate
         env:
           SCOPE_RESULT: ${{ needs.scope.result }}
+          RUN_FULL_CI: ${{ needs.scope.outputs.run_full_ci }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
           PRODUCT_REQUIRED: ${{ needs.scope.outputs.product }}
           PRODUCT_SMOKE_RESULT: ${{ needs.product_smoke_acceptance.result }}
         run: |
           [ "$SCOPE_RESULT" = "success" ] || { echo "Change scope classification failed"; exit 1; }
+          if [ "$RUN_FULL_CI" != "true" ]; then
+            if [ "$EVENT_NAME" = "pull_request" ] && [ "$PR_DRAFT" = "true" ]; then
+              echo "Draft PR fast checks passed; full CI starts only after same-SHA review approval."
+              exit 0
+            fi
+            echo "::error::Full CI was skipped or did not complete on a non-draft event."
+            exit 1
+          fi
           if [ "$PRODUCT_REQUIRED" = "true" ]; then
             [ "$PRODUCT_SMOKE_RESULT" = "success" ] || { echo "Product smoke failed: $PRODUCT_SMOKE_RESULT"; exit 1; }
             echo "Product smoke acceptance passed."
@@ -1000,7 +1030,7 @@ jobs:
             echo "Product smoke is not applicable to scope '${{ needs.scope.outputs.scope }}'."
           fi
       - name: Require isolated voice audio D1 when the PR head has the module
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && needs.scope.outputs.run_full_ci == 'true'
         env:
           VOICE_AUDIO_PRESENT: ${{ needs.scope.outputs.voice_audio_api_db }}
           VOICE_AUDIO_RESULT: ${{ needs.voice-audio-d1.result }}

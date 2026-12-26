@@ -58,6 +58,37 @@ def enabled(block: str, indent: int, context: dict[str, object]) -> bool:
     return bool(expression(scalar(block, "if", indent), context))
 
 
+# Workspace packages delegated from ci.yml product_fast_checks to ci-integ.yml
+# typecheck on ready dev PRs (identical command, Node/pnpm, --maxWorkers=1).
+DELEGATED_WORKSPACE_PACKAGES = (
+    "@drts/agency-portal-web",
+    "@drts/channel-partner-portal-web",
+    "@drts/driver-app",
+    "@drts/enterprise-dispatch-web",
+    "@drts/fleet-partner-portal-web",
+    "@drts/ops-console-web",
+    "@drts/partner-booking-web",
+    "@drts/platform-admin-web",
+    "@drts/referral-embed-web",
+    "@drts/tenant-console-web",
+    "@drts/shared-test-fixtures",
+    "@drts/ui-web",
+    "@drts/passenger-client",
+)
+REQUIRED_CHECK_SPECS = {
+    "commit-trailers": ("Commit trailers", "Commit trailers (draft fast check)"),
+    "runtime-mirror-guard": ("Runtime mirror guard", "Runtime mirror guard (draft fast check)"),
+    "smoke-acceptance": ("Smoke acceptance", "Smoke acceptance (draft fast check)"),
+}
+
+
+def top_level_concurrency(text: str) -> str:
+    match = re.search(r"^concurrency:\n((?:  [^\n]*\n)+)", text, re.MULTILINE)
+    if not match:
+        raise AssertionError("Missing top-level concurrency block")
+    return match.group(1)
+
+
 class StaticCheckOwnershipTests(unittest.TestCase):
     def owners(self, event: str, base: str, draft: bool, product: bool) -> dict[str, int]:
         context = {
@@ -65,6 +96,7 @@ class StaticCheckOwnershipTests(unittest.TestCase):
             "github.base_ref": base,
             "github.event.pull_request.draft": draft,
             "needs.scope.outputs.product": str(product).lower(),
+            "needs.scope.outputs.run_full_ci": str(not draft).lower(),
             "needs.changes.outputs.product": str(product).lower(),
             "needs.candidate.outputs.run_full_ci": str(not draft).lower(),
         }
@@ -84,18 +116,41 @@ class StaticCheckOwnershipTests(unittest.TestCase):
             result[check] = int(ci_enabled) + int(integ_enabled)
         return result
 
-    def test_ready_and_draft_dev_product_prs_execute_each_static_check_once(self) -> None:
-        for draft in (False, True):
-            with self.subTest(draft=draft):
-                self.assertEqual(set(self.owners("pull_request", "dev", draft, True).values()), {1})
+    def test_ready_dev_product_prs_execute_each_static_check_once(self) -> None:
+        self.assertEqual(set(self.owners("pull_request", "dev", False, True).values()), {1})
 
-    def test_tool_only_dev_prs_keep_unscoped_security_and_classification(self) -> None:
-        for draft in (False, True):
-            with self.subTest(draft=draft):
-                self.assertEqual(self.owners("pull_request", "dev", draft, False), {
+    def test_draft_dev_prs_run_fast_checks_only(self) -> None:
+        for product in (True, False):
+            with self.subTest(product=product):
+                self.assertEqual(self.owners("pull_request", "dev", True, product), {
                     "lint": 0, "typecheck": 0, "i18n-guard": 0,
-                    "dependency-security": 1, "repo-classification": 1,
+                    "dependency-security": 0, "repo-classification": 1,
                 })
+                context = {
+                    "github.event_name": "pull_request",
+                    "github.base_ref": "dev",
+                    "github.event.pull_request.draft": True,
+                    "needs.scope.outputs.product": str(product).lower(),
+                    "needs.scope.outputs.run_full_ci": "false",
+                    "needs.scope.outputs.voice_audio_api_db": "true",
+                }
+                for heavy_job in ("product_fast_checks", "product_root_unit", "product_api_unit", "voice-audio-d1"):
+                    self.assertFalse(enabled(job_block(CI, heavy_job), 4, context), heavy_job)
+                # `!cancelled()` is evaluated with the same run_full_ci guard.
+                smoke_if = scalar(job_block(CI, "product_smoke_acceptance"), "if", 4)
+                self.assertIn("needs.scope.outputs.run_full_ci == 'true'", smoke_if)
+                for fast_job in (
+                    "scope", "commit-trailers", "runtime-mirror-guard", "spec-source-archive",
+                    "canonical-consistency", "bff-only-imports", "verify-internal-key-exceptions",
+                    "no-real-institutions",
+                ):
+                    self.assertTrue(enabled(job_block(CI, fast_job), 4, context), fast_job)
+
+    def test_tool_only_ready_dev_prs_keep_unscoped_security_and_classification(self) -> None:
+        self.assertEqual(self.owners("pull_request", "dev", False, False), {
+            "lint": 0, "typecheck": 0, "i18n-guard": 0,
+            "dependency-security": 1, "repo-classification": 1,
+        })
 
     def test_main_and_manual_ci_keep_their_own_checks(self) -> None:
         for event, base in (("pull_request", "main"), ("push", ""), ("workflow_dispatch", "")):
@@ -110,6 +165,40 @@ class StaticCheckOwnershipTests(unittest.TestCase):
             self.assertIn(event, trigger)
         self.assertNotIn("paths", trigger)
 
+    def test_push_and_manual_dispatch_runs_are_never_cancelled(self) -> None:
+        for workflow_name, text in (("ci.yml", CI), ("ci-integ.yml", INTEG)):
+            cancel_expr = scalar(top_level_concurrency(text), "cancel-in-progress", 2)
+            for event, expected in (("pull_request", True), ("push", False), ("workflow_dispatch", False)):
+                with self.subTest(workflow=workflow_name, event=event):
+                    self.assertEqual(expression(cancel_expr, {"github.event_name": event}), expected)
+
+    def test_workspace_package_deduplication_preserves_full_coverage(self) -> None:
+        ci_fast = job_block(CI, "product_fast_checks")
+        integ_typecheck = job_block(INTEG, "typecheck")
+        self.assertNotIn("continue-on-error", integ_typecheck)
+        self.assertIn("--maxWorkers=1", integ_typecheck)
+        for pkg in DELEGATED_WORKSPACE_PACKAGES:
+            with self.subTest(package=pkg):
+                self.assertIn(pkg, integ_typecheck)
+        agency_step = step_block(ci_fast, "Agency portal unit tests")
+        ws_step = step_block(ci_fast, "Run existing workspace package unit tests")
+        for event, base, expected in (("pull_request", "dev", False),
+                                      ("pull_request", "main", True),
+                                      ("push", "", True),
+                                      ("workflow_dispatch", "", True)):
+            ctx = {"github.event_name": event, "github.base_ref": base}
+            with self.subTest(event=event, base=base):
+                self.assertEqual(enabled(agency_step, 8, ctx), expected)
+                self.assertEqual(enabled(ws_step, 8, ctx), expected)
+        # Bank console (strict vitest without --passWithNoTests) and native
+        # passenger (typecheck + artifact consumed by product_smoke_acceptance)
+        # stay enabled in ci.yml.
+        bank_step = step_block(ci_fast, "Bank console unit tests")
+        native_step = step_block(ci_fast, "Native passenger App typecheck and unit tests")
+        ready_dev = {"github.event_name": "pull_request", "github.base_ref": "dev"}
+        self.assertTrue(enabled(bank_step, 8, ready_dev))
+        self.assertTrue(enabled(native_step, 8, ready_dev))
+
     def test_integration_owner_runs_the_same_static_commands(self) -> None:
         for job, command in {
             "lint": "pnpm run lint", "typecheck": "pnpm run typecheck",
@@ -123,23 +212,79 @@ class StaticCheckOwnershipTests(unittest.TestCase):
 
     def test_required_integration_aggregate_rejects_each_failed_static_check(self) -> None:
         block = job_block(INTEG, "ci-integ")
+        self.assertEqual(scalar(block, "if", 4), "always()")
         script = step_block(block, "Aggregate").split("        run: |\n", 1)[1]
         # Exercise the actual aggregate shell, including its handling of a
         # failed static job, instead of merely checking that needs lists it.
         for failed in (None, "lint", "typecheck", "i18n-guard", "dependency-security", "repo-classification"):
-            values = {key: "success" for key in re.findall(r"\$\{\{ (needs\.[\w.-]+) \}\}", script)}
+            values = {key: "success" for key in re.findall(r"\$\{\{ ([\w.-]+) \}\}", script)}
             values.update({
                 "needs.candidate.outputs.run_full_ci": "true",
                 "needs.changes.outputs.product": "true",
                 "needs.changes.outputs.orchestrator": "false",
                 "needs.changes.outputs.scope": "product",
+                "github.event_name": "pull_request",
+                "github.event.pull_request.draft": "false",
             })
             if failed:
                 values[f"needs.{failed}.result"] = "failure"
-            rendered = re.sub(r"\$\{\{ (needs\.[\w.-]+) \}\}", lambda m: values[m.group(1)], script)
+            rendered = re.sub(r"\$\{\{ ([\w.-]+) \}\}", lambda m: values[m.group(1)], script)
             with self.subTest(failed=failed):
                 result = subprocess.run(["bash", "-e", "-c", rendered], capture_output=True, text=True)
                 self.assertEqual(result.returncode == 0, failed is None, result.stdout + result.stderr)
+
+    def test_required_aggregates_fail_closed_when_full_ci_skipped_on_non_draft(self) -> None:
+        integ_block = job_block(INTEG, "ci-integ")
+        self.assertEqual(scalar(integ_block, "if", 4), "always()")
+        integ_script = step_block(integ_block, "Aggregate").split("        run: |\n", 1)[1]
+        for event, draft, run_full_ci, should_pass in (
+            ("pull_request", "true", "false", True),
+            ("pull_request", "false", "false", False),
+            ("push", "", "false", False),
+            ("workflow_dispatch", "", "false", False),
+            ("pull_request", "false", "", False),
+        ):
+            values = {key: "success" for key in re.findall(r"\$\{\{ ([\w.-]+) \}\}", integ_script)}
+            values.update({
+                "needs.candidate.outputs.run_full_ci": run_full_ci,
+                "needs.changes.outputs.product": "true",
+                "needs.changes.outputs.orchestrator": "false",
+                "needs.changes.outputs.scope": "product",
+                "github.event_name": event,
+                "github.event.pull_request.draft": draft,
+            })
+            rendered = re.sub(r"\$\{\{ ([\w.-]+) \}\}", lambda m: values[m.group(1)], integ_script)
+            with self.subTest(workflow="ci-integ", event=event, draft=draft, run_full_ci=run_full_ci):
+                result = subprocess.run(["bash", "-e", "-c", rendered], capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0, should_pass, result.stdout + result.stderr)
+
+        smoke_block = job_block(CI, "smoke-acceptance")
+        self.assertEqual(scalar(smoke_block, "if", 4), "always()")
+        smoke_script = step_block(smoke_block, "Aggregate scoped smoke gate").split("        run: |\n", 1)[1]
+        for event, draft, run_full_ci, smoke_result, should_pass in (
+            ("pull_request", "true", "false", "skipped", True),
+            ("pull_request", "false", "false", "skipped", False),
+            ("push", "", "false", "skipped", False),
+            ("workflow_dispatch", "", "false", "skipped", False),
+            ("pull_request", "false", "", "skipped", False),
+            ("pull_request", "false", "true", "cancelled", False),
+            ("pull_request", "false", "true", "skipped", False),
+            ("pull_request", "false", "true", "failure", False),
+            ("pull_request", "false", "true", "success", True),
+        ):
+            env = {
+                **os.environ,
+                "SCOPE_RESULT": "success",
+                "RUN_FULL_CI": run_full_ci,
+                "EVENT_NAME": event,
+                "PR_DRAFT": draft,
+                "PRODUCT_REQUIRED": "true",
+                "PRODUCT_SMOKE_RESULT": smoke_result,
+            }
+            with self.subTest(workflow="ci.yml", event=event, draft=draft,
+                              run_full_ci=run_full_ci, smoke_result=smoke_result):
+                result = subprocess.run(["bash", "-e", "-c", smoke_script], capture_output=True, text=True, env=env)
+                self.assertEqual(result.returncode == 0, should_pass, result.stdout + result.stderr)
 
     def test_draft_checkpoint_never_reports_the_required_integration_name(self) -> None:
         # A draft's ci-integ exits 0 without running the suite.
@@ -151,25 +296,25 @@ class StaticCheckOwnershipTests(unittest.TestCase):
                 self.assertEqual(
                     expression(name, {"github.event.pull_request.draft": draft}), expected)
 
-    def test_only_ui_e2e_jobs_wait_for_review_approval_and_only_on_pull_requests(self) -> None:
+    def test_ui_e2e_jobs_gate_on_post_approval_full_ci_without_double_wait(self) -> None:
         ui_jobs = re.findall(r"^  (ui-[\w-]+):$", INTEG, re.MULTILINE)
         self.assertEqual(len(ui_jobs), 4)
-        self.assertEqual(INTEG.count("ui-e2e-after-approval' ||"), len(ui_jobs))
+        self.assertNotIn("environment: ${{ github.event_name == 'pull_request' && 'ui-e2e-after-approval'", INTEG)
         for job in ui_jobs:
-            environment = scalar(job_block(INTEG, job), "environment", 4)
-            for event, expected in (("pull_request", UI_E2E_ENVIRONMENT),
-                                    ("push", ""), ("workflow_dispatch", "")):
-                with self.subTest(job=job, event=event):
-                    self.assertEqual(expression(environment, {"github.event_name": event}), expected)
+            block = job_block(INTEG, job)
+            self.assertIn("needs.candidate.outputs.run_full_ci == 'true' && needs.changes.outputs.e2e == 'true'", block)
+            self.assertNotIn(UI_E2E_ENVIRONMENT, block)
             # The required check must not pass while these jobs are waiting.
             self.assertIn(job, job_block(INTEG, "e2e").split("runs-on:", 1)[0])
         self.assertIn("e2e", job_block(INTEG, "ci-integ").split("runs-on:", 1)[0])
 
     def test_required_names_and_environment_distinct_suites_remain(self) -> None:
-        for job, name in (("commit-trailers", "Commit trailers"),
-                          ("runtime-mirror-guard", "Runtime mirror guard"),
-                          ("smoke-acceptance", "Smoke acceptance")):
-            self.assertEqual(scalar(job_block(CI, job), "name", 4), name)
+        for job, (required_name, draft_name) in REQUIRED_CHECK_SPECS.items():
+            expr = scalar(job_block(CI, job), "name", 4)
+            for draft, expected in ((True, draft_name), (False, required_name), (None, required_name)):
+                with self.subTest(job=job, draft=draft):
+                    self.assertEqual(
+                        expression(expr, {"github.event.pull_request.draft": draft}), expected)
         for workflow, jobs in ((CI, ("product_root_unit", "product_api_unit", "product_smoke_acceptance")),
                                (INTEG, ("unit-image", "unit-shard", "unit", "integration", "iam-negative-matrix", "ci-integ"))):
             for job in jobs:

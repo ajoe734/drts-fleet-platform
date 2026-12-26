@@ -110,7 +110,7 @@ permissions:
 
 concurrency:
   group: ci-integ-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/dev' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CI: true
@@ -1141,8 +1141,8 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  # Owner checkpoints are intentionally cheap. A review candidate is the first
-  # immutable SHA that may start the full integration gate.
+  # Owner checkpoints are intentionally cheap. A PR runs full CI only after
+  # independent same-SHA review approval promotes it from draft to ready.
   candidate:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1156,7 +1156,7 @@ jobs:
         run: |
           if [ "$EVENT_NAME" = "pull_request" ] && [ "$PR_DRAFT" = "true" ]; then
             echo "run_full_ci=false" >> "$GITHUB_OUTPUT"
-            echo "Draft PR: waiting for the owner to hand off an immutable candidate."
+            echo "Draft PR: running fast checkpoint only; full CI starts after same-SHA review approval."
           else
             echo "run_full_ci=true" >> "$GITHUB_OUTPUT"
           fi
@@ -2009,16 +2009,14 @@ jobs:
   # it in a second runner removes a serialized 39-route tail from every CI run.
   #
   # The four ui-*-e2e jobs use over half of a full run's runner minutes. On a
-  # PR they wait, without holding a runner, until the environment
-  # `ui-e2e-after-approval` is approved; the GitHub bus does that once the
-  # reviewer has approved this exact SHA. `ci-integ` needs `e2e`, so the
-  # required check stays pending until they pass. The name is empty for pushes
-  # to dev and dispatches, which means no environment and no wait.
+  # PR, full `ci-integ` (including these four jobs via `run_full_ci == 'true'`)
+  # starts only after the reviewer has approved this exact SHA and the GitHub
+  # bus promoted the PR out of draft. The former second `ui-e2e-after-approval`
+  # environment gate is removed so approved candidates do not wait twice.
   # See docs/ops/branch-strategy.md section 11.6.
   ui-route-e2e:
     needs: [candidate, changes]
     if: needs.candidate.outputs.run_full_ci == 'true' && needs.changes.outputs.e2e == 'true'
-    environment: ${{ github.event_name == 'pull_request' && 'ui-e2e-after-approval' || '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     services:
@@ -2316,7 +2314,6 @@ jobs:
   ui-shared-order-e2e:
     needs: [candidate, changes]
     if: needs.candidate.outputs.run_full_ci == 'true' && needs.changes.outputs.e2e == 'true'
-    environment: ${{ github.event_name == 'pull_request' && 'ui-e2e-after-approval' || '' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -2614,7 +2611,6 @@ jobs:
   ui-bureau-acceptance-e2e:
     needs: [candidate, changes]
     if: needs.candidate.outputs.run_full_ci == 'true' && needs.changes.outputs.e2e == 'true'
-    environment: ${{ github.event_name == 'pull_request' && 'ui-e2e-after-approval' || '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     services:
@@ -2788,7 +2784,6 @@ jobs:
   ui-airport-shared-order-e2e:
     needs: [candidate, changes]
     if: needs.candidate.outputs.run_full_ci == 'true' && needs.changes.outputs.e2e == 'true'
-    environment: ${{ github.event_name == 'pull_request' && 'ui-e2e-after-approval' || '' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -3033,8 +3028,12 @@ jobs:
           # silently disable the suite.
           [ '${{ needs.candidate.result }}' = 'success' ] || { echo "Candidate gate failed"; exit 1; }
           if [ '${{ needs.candidate.outputs.run_full_ci }}' != 'true' ]; then
-            echo "Owner checkpoint draft accepted; full CI starts only for a locked candidate."
-            exit 0
+            if [ '${{ github.event_name }}' = 'pull_request' ] && [ '${{ github.event.pull_request.draft }}' = 'true' ]; then
+              echo "Draft PR checkpoint accepted; full CI starts only after same-SHA review approval."
+              exit 0
+            fi
+            echo "::error::Full CI was skipped or did not complete on a non-draft event."
+            exit 1
           fi
           [ '${{ needs.changes.result }}' = 'success' ] || { echo "Change scope gate failed"; exit 1; }
 

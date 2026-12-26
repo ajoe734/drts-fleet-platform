@@ -11580,5 +11580,108 @@ class GitHubJobReconciliationTests(unittest.TestCase):
                     )
 
 
+class DraftCiFastCheckReconciliationTests(unittest.TestCase):
+    """CI-FULL-RUN-AFTER-REVIEW-20261226: draft fast checks from ci.yml."""
+
+    def _draft_ci_bundle(
+        self,
+        *,
+        run_name: str = CI_WORKFLOW_NAME,
+        workflow_id: int = CI_WORKFLOW_ID,
+        workflow_path: str = ".github/workflows/ci.yml",
+        extra_draft_checks: list[dict[str, Any]] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        prefix = "2026-12-16T21:"
+        draft_ci_run_id = CI_RUN_ID - 100
+        draft_ci_run = _make_run_payload(
+            run_id=draft_ci_run_id,
+            workflow_id=workflow_id,
+            name=run_name,
+            conclusion="success",
+            created_at=prefix + "12:00Z",
+            updated_at=prefix + "12:30Z",
+        )
+        draft_ci_run["path"] = workflow_path
+
+        def row(name: str, job_id: int, started: str, completed: str, conclusion: str = "SUCCESS") -> dict[str, Any]:
+            return {
+                "__typename": "CheckRun",
+                "name": name,
+                "workflowName": run_name,
+                "status": "COMPLETED",
+                "conclusion": conclusion,
+                "startedAt": started,
+                "completedAt": completed,
+                "detailsUrl": _make_job_url(REPO, draft_ci_run_id, job_id),
+            }
+
+        checks = [
+            row("Change scope", 8101, prefix + "12:01Z", prefix + "12:05Z"),
+            row("Commit trailers (draft fast check)", 8102, prefix + "12:01Z", prefix + "12:04Z"),
+            row("Runtime mirror guard (draft fast check)", 8103, prefix + "12:01Z", prefix + "12:04Z"),
+            row("Smoke acceptance (draft fast check)", 8104, prefix + "12:05Z", prefix + "12:06Z"),
+            # A cancelled unstarted check left when the PR was promoted to ready.
+            row("Product fast checks (lint/typecheck/native passenger)", 8105, prefix + "12:06Z", prefix + "12:06Z", "CANCELLED"),
+            *(extra_draft_checks or []),
+        ]
+        return [draft_ci_run], checks
+
+    def _reconcile_with(self, extra_runs: list[dict[str, Any]], extra_checks: list[dict[str, Any]]) -> dict[str, Any]:
+        target = _make_job_payload(status="completed")
+        other = _make_job_payload(
+            job_id=OTHER_CI_JOB_ID, name=OTHER_CI_JOB_NAME,
+            started_at="2026-12-16T21:14:00Z", completed_at="2026-12-16T21:14:17Z",
+        )
+        jobs = [target, other]
+        fake_gh, _ = _make_fake_gh_json(job=target, attempt_jobs=[{"total_count": len(jobs), "jobs": jobs}])
+        obs = _make_observation(extra_checks=extra_checks, extra_runs=extra_runs)
+        return reconcile_contradictory_action_checks(REPO, obs, gh_json_fn=fake_gh)
+
+    def test_full_run_reconciles_alongside_ci_draft_fast_check_run(self) -> None:
+        extra_runs, extra_checks = self._draft_ci_bundle()
+        reconciled = self._reconcile_with(extra_runs, extra_checks)
+        diag = reconciled["jobReconciliation"][0]
+        self.assertTrue(diag["verified"], diag)
+        self.assertEqual(diag["reason"], "authoritative_job_completed")
+
+    def test_ci_draft_fast_check_row_itself_is_ignored_not_reconciled(self) -> None:
+        obs = _make_observation()
+        obs["statusCheckRollup"][0]["name"] = "Smoke acceptance (draft fast check)"
+        fake_gh, _ = _make_fake_gh_json(job=_make_job_payload(name="Smoke acceptance (draft fast check)"))
+        reconciled = reconcile_contradictory_action_checks(REPO, obs, gh_json_fn=fake_gh)
+        self.assertNotIn("jobReconciliation", reconciled)
+        self.assertEqual(reconciled["statusCheckRollup"][0]["status"], "IN_PROGRESS")
+        self.assertEqual(github_bus.candidate_ci_status(reconciled)[0], "running")
+
+    def test_ci_draft_fast_check_claiming_integration_workflow_is_rejected(self) -> None:
+        extra_runs, extra_checks = self._draft_ci_bundle(
+            run_name=INTEG_WORKFLOW_NAME,
+            workflow_id=INTEG_WORKFLOW_ID,
+            workflow_path=".github/workflows/ci-integ.yml",
+        )
+        reconciled = self._reconcile_with(extra_runs, extra_checks)
+        diag = reconciled["jobReconciliation"][0]
+        self.assertFalse(diag["verified"])
+        self.assertEqual(diag["reason"], "identity_mismatch_workflow")
+
+    def test_ci_draft_fast_check_run_that_executed_heavy_job_is_rejected(self) -> None:
+        prefix = "2026-12-16T21:"
+        heavy_row = {
+            "__typename": "CheckRun",
+            "name": "Product smoke acceptance",
+            "workflowName": CI_WORKFLOW_NAME,
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+            "startedAt": prefix + "12:05Z",
+            "completedAt": prefix + "12:15Z",
+            "detailsUrl": _make_job_url(REPO, CI_RUN_ID - 100, 8199),
+        }
+        extra_runs, extra_checks = self._draft_ci_bundle(extra_draft_checks=[heavy_row])
+        reconciled = self._reconcile_with(extra_runs, extra_checks)
+        diag = reconciled["jobReconciliation"][0]
+        self.assertFalse(diag["verified"])
+        self.assertEqual(diag["reason"], "draft_checkpoint_run")
+
+
 if __name__ == "__main__":
     unittest.main()
