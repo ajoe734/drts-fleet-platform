@@ -48,7 +48,7 @@ import type {
   VoiceToolExecutionResult,
 } from "@drts/contracts";
 import { Reflector } from "../../../../apps/api/node_modules/@nestjs/core";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { AUTH_ALLOWED_REALMS_KEY } from "../../../../apps/api/src/common/auth/auth.constants";
 import type { BootstrapRequestIdentity } from "../../../../apps/api/src/common/auth/auth.types";
 import { BootstrapAuthGuard } from "../../../../apps/api/src/common/auth/bootstrap-auth.guard";
@@ -68,7 +68,15 @@ import { VoiceBookingDraftService } from "../../../../apps/api/src/modules/voice
 import { VoiceBookingCommandService } from "../../../../apps/api/src/modules/voice-booking/voice-booking-command.service";
 import { VoiceBookingController } from "../../../../apps/api/src/modules/voice-booking/voice-booking.controller";
 import { VoiceDomainToolPorts } from "../../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
+import type { PbxHandoffBridgeProof } from "../../../../apps/api/src/modules/voice-booking/voice-handoff.service";
 import { VoiceToolGatewayService } from "../../../../apps/api/src/modules/voice-booking/voice-tool-gateway.service";
+import type { AriChannel } from "../../../../apps/voice-media-worker/src/pbx/ari-events";
+import { AriHttpClient } from "../../../../apps/voice-media-worker/src/pbx/ari-http-client";
+import { PbxGateway } from "../../../../apps/voice-media-worker/src/pbx/pbx-gateway";
+import type {
+  PbxWebSocketEvent,
+  PbxWebSocketLike,
+} from "../../../../apps/voice-media-worker/src/pbx/pbx-websocket-transport";
 import { captureR03CallerEvidence } from "../../../unit/voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
 import {
   createW7PgHarness,
@@ -2142,6 +2150,664 @@ describe.skipIf(!connectionString)(
         beforeNonConnected?.leaseEpoch,
       );
       expect(await countResolvedEvents(secondHandoffRef)).toBe(0);
+    });
+
+    it("Scenario 9: active PBX two-way relay refuses return-to-ai for both simulated=false and simulated=true with zero side effects; non-PBX simulated ACK still succeeds", async () => {
+      type SocketEvent = Parameters<PbxWebSocketLike["addEventListener"]>[0];
+      const createSocketStandIn = () => {
+        const listeners = new Map<
+          SocketEvent,
+          (event: PbxWebSocketEvent) => void
+        >();
+        return {
+          send: vi.fn(),
+          close: vi.fn(),
+          addEventListener(
+            event: SocketEvent,
+            listen: (event: PbxWebSocketEvent) => void,
+          ) {
+            listeners.set(event, listen);
+          },
+          open: () => listeners.get("open")?.({}),
+          receive: (data: NonNullable<PbxWebSocketEvent["data"]>) =>
+            listeners.get("message")?.({ data }),
+        };
+      };
+      const audioSent = (socket?: ReturnType<typeof createSocketStandIn>) =>
+        (socket?.send.mock.calls ?? [])
+          .map(([data]) => data)
+          .filter((data) => data instanceof Uint8Array);
+
+      const createAnsweredPbxRelay = async (opts: {
+        sessionId: string;
+        carrierChannelId: string;
+        endpointName: string;
+        verifyPbxHandoffOwner: () => Promise<{ sessionVersion: number }>;
+      }) => {
+        const appName = "fixture-voice";
+        const carrierMediaId = "carrier-media";
+        const relayMediaId = "agent-relay";
+        const callerFrame = new Uint8Array(160).fill(11);
+        const agentFrame = new Uint8Array(160).fill(22);
+        const carrier: AriChannel = {
+          id: opts.carrierChannelId,
+          name: "PJSIP/fixture-trunk-00000001",
+          creationtime: "2026-05-01T12:00:00Z",
+        };
+        const deleted: string[] = [];
+        const members = new Map<string, Set<string>>();
+        const sockets = new Map<
+          string,
+          ReturnType<typeof createSocketStandIn>
+        >();
+        const ariEvents = createSocketStandIn();
+        let agent: AriChannel | undefined;
+        let relay: AriChannel | undefined;
+        let relayArgs: string[] = [];
+        let inboundCount = 0;
+
+        const emitAriEvent = (fields: Record<string, unknown>) =>
+          ariEvents.receive(
+            JSON.stringify({ application: appName, ...fields }),
+          );
+
+        const ari = new AriHttpClient({
+          baseUrl: "http://ari.invalid",
+          ariUsername: "fixture-user",
+          ariPassword: "fixture-password",
+          async fetchImpl(input, init) {
+            const url = new URL(String(input));
+            const path = url.pathname.replace("/ari", "");
+            const query = url.searchParams;
+            const done = () => new Response(null, { status: 204 });
+            if (init?.method === "DELETE") {
+              deleted.push(path);
+              return done();
+            }
+            if (path === "/bridges") {
+              const id = query.get("bridgeId")!;
+              members.set(id, new Set());
+              return Response.json({ id, bridge_type: "mixing" });
+            }
+            if (path.endsWith("/addChannel")) {
+              const channel = query.get("channel")!;
+              members.get(path.split("/")[2]!)?.add(channel);
+              return done();
+            }
+            if (path === "/channels/externalMedia") {
+              const data = query.get("data")!;
+              const id = query.get("channelId") ?? "carrier-media-channel";
+              if (data === opts.sessionId) {
+                return Response.json({
+                  id,
+                  name: `WebSocket/${carrierMediaId}/1`,
+                  channelvars: {
+                    MEDIA_WEBSOCKET_CONNECTION_ID: carrierMediaId,
+                  },
+                });
+              }
+              relayArgs = [data];
+              relay = {
+                id,
+                name: `WebSocket/${relayMediaId}/2`,
+                creationtime: "2026-05-01T12:00:02Z",
+                channelvars: { MEDIA_WEBSOCKET_CONNECTION_ID: relayMediaId },
+              };
+              return Response.json(relay);
+            }
+            if (init?.method === "POST" && query.has("endpoint")) {
+              agent = {
+                id: path.split("/").at(-1)!,
+                name: `${query.get("endpoint")}-00000002`,
+                creationtime: "2026-05-01T12:00:01Z",
+                state: "Up",
+              };
+              return Response.json(agent);
+            }
+            if (init?.method === "GET" && path.startsWith("/bridges/")) {
+              const id = path.split("/").at(-1)!;
+              const channels = [...(members.get(id) ?? [])];
+              return Response.json({ id, bridge_type: "mixing", channels });
+            }
+            if (init?.method === "GET") {
+              const live = [agent, relay, { ...carrier, state: "Up" }].find(
+                (channel) => path === `/channels/${channel?.id}`,
+              );
+              return live && !deleted.includes(path)
+                ? Response.json(live)
+                : new Response(null, { status: 404 });
+            }
+            return done();
+          },
+        });
+
+        const gateway = new PbxGateway(
+          {
+            stasisAppName: appName,
+            carrierEndpointName: "fixture-trunk",
+            negotiatedFormat: "ulaw",
+            handoffAgentEndpointName: opts.endpointName,
+            ariHttpBaseUrl: "http://ari.invalid",
+            ariWsBaseUrl: "ws://ari.invalid",
+            ariUsername: "fixture-user",
+            ariPassword: "fixture-password",
+          },
+          ari,
+          {
+            admitCall: async () => ({
+              sessionId: opts.sessionId,
+              callAuthorityToken: "fixture-token",
+              lineCapability: { token: "fixture-line" } as never,
+              recordingEligible: false,
+              carrierLegId: "fixture-leg",
+            }),
+          },
+          (address) => {
+            const id = new URL(address).pathname.replace("/media/", "");
+            const socket = createSocketStandIn();
+            sockets.set(id, socket);
+            setImmediate(() => {
+              socket.open();
+              const isRelay = id === relayMediaId;
+              const fields = {
+                connection_id: id,
+                channel: `WebSocket/${id}/${isRelay ? 2 : 1}`,
+                channel_id: "1798052089.1",
+                format: "ulaw",
+                optimal_frame_size: "160",
+                ptime: "20",
+                passthrough: "false",
+                unbuffered: "false",
+              };
+              socket.receive(
+                `MEDIA_START ${Object.entries(fields)
+                  .map(([name, value]) => `${name}:${value}`)
+                  .join(" ")}`,
+              );
+              if (!isRelay) {
+                emitAriEvent({
+                  type: "StasisStart",
+                  channel: {
+                    id: "carrier-media-channel",
+                    name: `WebSocket/${carrierMediaId}/1`,
+                  },
+                  args: [opts.sessionId],
+                });
+              } else {
+                emitAriEvent({
+                  type: "StasisStart",
+                  channel: { ...relay },
+                  args: relayArgs,
+                });
+              }
+            });
+            return socket;
+          },
+          () => ariEvents,
+          undefined,
+          { verifyPbxHandoffOwner: opts.verifyPbxHandoffOwner },
+        );
+        gateway.on("audio.inbound", () => {
+          inboundCount += 1;
+        });
+
+        const attached = new Promise((resolve) =>
+          gateway.once("call.media_attached", resolve),
+        );
+        gateway.start();
+        ariEvents.open();
+        emitAriEvent({
+          type: "StasisStart",
+          channel: carrier,
+          args: ["fixture-did"],
+        });
+        await attached;
+
+        const dial = gateway.dialHumanHandoff(
+          opts.sessionId,
+          new AbortController().signal,
+        );
+        await vi.waitFor(() => expect(agent).toBeDefined());
+        emitAriEvent({
+          type: "StasisStart",
+          channel: agent,
+          args: ["drts-handoff", opts.sessionId, agent!.id],
+        });
+        const answer = await dial;
+        if (answer.status !== "answered") {
+          gateway.stop();
+          throw new Error("fixture agent no answer");
+        }
+
+        return {
+          gateway,
+          leg: answer.leg,
+          prepare: (signal = AbortSignal.timeout(1_500)) =>
+            gateway.prepareHumanHandoffMedia(answer.leg, signal),
+          activate: (
+            prepared: NonNullable<
+              Awaited<ReturnType<PbxGateway["prepareHumanHandoffMedia"]>>
+            >,
+            binding: {
+              handoffId: string;
+              agentId: string;
+              expectedBridgeAttempt: number;
+              capabilityToken: string;
+            },
+            signal = AbortSignal.timeout(1_500),
+          ) =>
+            gateway.activateHumanHandoffMedia(
+              answer.leg,
+              prepared,
+              binding,
+              signal,
+            ),
+          talk() {
+            sockets.get(carrierMediaId)?.receive(callerFrame);
+            sockets.get(relayMediaId)?.receive(agentFrame);
+          },
+          exchanged: () => ({
+            toAgent: audioSent(sockets.get(relayMediaId)),
+            toCaller: audioSent(sockets.get(carrierMediaId)),
+          }),
+          inboundCount: () => inboundCount,
+          stop: () => gateway.stop(),
+        };
+      };
+
+      const agentId = "agent-w7-01";
+      const endpointName = "PJSIP_agent_w7_01";
+      const carrierChannelId = "carrier-1";
+      const prevEndpoints = process.env.VOICE_PBX_HANDOFF_OPERATOR_ENDPOINTS;
+
+      const session = await h.seedSession({
+        withCarrierLeg: true,
+        providerCallId: carrierChannelId,
+      });
+      await bindCallRecording(session);
+      process.env.VOICE_PBX_HANDOFF_OPERATOR_ENDPOINTS = JSON.stringify([
+        { brandId: session.brandId, operatorId: agentId, endpointName },
+      ]);
+
+      let pbx: Awaited<ReturnType<typeof createAnsweredPbxRelay>> | undefined;
+      try {
+        const beforeEnqueue = await h.sessionRepo.findSessionById(
+          session.voiceSessionId,
+        );
+        const enqueued = await h.handoffService.enqueueWaitingHandoff({
+          voiceSessionId: session.voiceSessionId,
+          initiatedBy: "customer_request",
+          reasonSummary: "PBX 雙向轉送未釋放防護測試",
+          customerGoal: "確認轉接後不可提前交還 AI",
+          expectedLeaseEpoch: beforeEnqueue!.leaseEpoch,
+        });
+        const handoffRef = enqueued.handoffRef;
+        await h.handoffQueueService.assignAgent(handoffRef, agentId);
+        const beforeTakeover = await h.sessionRepo.findSessionById(
+          session.voiceSessionId,
+        );
+        const takeover = await h.handoffService.beginTakeover({
+          voiceSessionId: session.voiceSessionId,
+          handoffRef,
+          agentId,
+          expectedLeaseEpoch: beforeTakeover!.leaseEpoch,
+        });
+
+        const ownerProofRef: { current?: PbxHandoffBridgeProof } = {};
+        let ownerLeaseEpoch = 0;
+        pbx = await createAnsweredPbxRelay({
+          sessionId: session.voiceSessionId,
+          carrierChannelId,
+          endpointName,
+          verifyPbxHandoffOwner: () =>
+            h.handoffService.verifyPbxHandoffOwner({
+              voiceSessionId: session.voiceSessionId,
+              handoffId: handoffRef,
+              resourceScopeId: session.scopeId,
+              routeProfileVersion: 1,
+              leaseEpoch: ownerLeaseEpoch,
+              agentId,
+              carrierChannelId,
+              expectedBridgeAttempt: takeover.expectedBridgeAttempt,
+              proof: ownerProofRef.current,
+            }),
+        });
+
+        const prepared = await pbx.prepare();
+        expect(prepared).toBeDefined();
+        const proof: PbxHandoffBridgeProof = {
+          carrierChannelId,
+          agentChannelId: pbx.leg.agentChannelId,
+          relayChannelId: prepared!.relayChannelId,
+          bridgeId: prepared!.bridgeId,
+          endpointName,
+        };
+        ownerProofRef.current = proof;
+
+        await h.handoffService.preparePbxHandoffCompletion({
+          voiceSessionId: session.voiceSessionId,
+          handoffId: handoffRef,
+          resourceScopeId: session.scopeId,
+          expectedLeaseEpoch: takeover.reboundLeaseEpoch,
+          expectedSessionVersion: takeover.expectedSessionVersion,
+          expectedBridgeAttempt: takeover.expectedBridgeAttempt,
+          agentId,
+          pbx: { routeProfileVersion: 1, proof },
+        });
+        const bridged = await h.handoffService.completeHandoffToHuman({
+          voiceSessionId: session.voiceSessionId,
+          handoffId: handoffRef,
+          resourceScopeId: session.scopeId,
+          expectedLeaseEpoch: takeover.reboundLeaseEpoch,
+          expectedSessionVersion: takeover.expectedSessionVersion,
+          expectedBridgeAttempt: takeover.expectedBridgeAttempt,
+          agentId,
+          pbx: { routeProfileVersion: 1, proof },
+        });
+        ownerLeaseEpoch = bridged.leaseEpoch;
+
+        const activated = await pbx.activate(prepared!, {
+          handoffId: handoffRef,
+          agentId,
+          expectedBridgeAttempt: takeover.expectedBridgeAttempt,
+          capabilityToken: "pbx-e2e-cap",
+        });
+        expect(activated).toEqual({ sessionVersion: bridged.sessionVersion });
+
+        const acked = await h.handoffService.recordMediaActivationAck({
+          voiceSessionId: session.voiceSessionId,
+          handoffRef,
+          expectedLeaseEpoch: bridged.leaseEpoch,
+          mediaAckVersion: 1,
+        });
+        expect(acked.session.controlOwner).toBe("human");
+        expect(acked.session.conversationMode).toBe("human");
+
+        // Confirm live two-way PBX relay before attempting return-to-ai.
+        pbx.talk();
+        expect(pbx.exchanged().toAgent).toHaveLength(1);
+        expect(pbx.exchanged().toCaller).toHaveLength(1);
+        expect(pbx.inboundCount()).toBe(0);
+        let discarded = 0;
+        pbx.gateway.sendAudio(
+          session.voiceSessionId,
+          new Uint8Array(160).fill(33),
+          undefined,
+          () => {
+            discarded += 1;
+          },
+        );
+        expect(discarded).toBe(1);
+        expect(pbx.gateway.reopenWaitingCallAudio(session.voiceSessionId)).toBe(
+          false,
+        );
+
+        const drafts = new VoiceBookingDraftService(
+          h.bookingRepo,
+          locationService,
+          bookingAreas as ServiceAreaService,
+          products,
+        );
+        const commands = (
+          h.domainPorts as unknown as {
+            booking?: { commands?: VoiceBookingCommandService };
+          }
+        ).booking?.commands;
+        const controller = new VoiceBookingController(
+          {} as never,
+          {} as never,
+          undefined,
+          h.capabilityService,
+          h.capabilityGuard,
+          h.sessionService,
+          h.bookingRepo,
+          h.authorizationService,
+          h.handoffService,
+          undefined,
+          geoStub,
+          undefined,
+          h.contactService,
+          h.sessionRepo,
+          drafts,
+          h.confirmationService,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          commands,
+          locationService,
+          h.ownedMobility,
+          complaints,
+          undefined,
+          h.otpStub as never,
+          h.callbackService,
+          vehicleEligibility,
+          vehicleMatrix,
+          h.ordersRepo,
+          products,
+          new UnavailableMaskedCallPort(),
+        );
+        const reflector = new Reflector();
+        const authGuard = new BootstrapAuthGuard(reflector);
+        const invokeReturnToAi = async (
+          targetSessionId: string,
+          targetHandoffId: string,
+          headers: Record<string, string>,
+          body: Parameters<VoiceBookingController["returnHandoffToAi"]>[3],
+        ) => {
+          const requestUrl = `/api/callcenter/voice/sessions/${encodeURIComponent(targetSessionId)}/handoffs/${encodeURIComponent(targetHandoffId)}/return-to-ai`;
+          const request: {
+            headers: Record<string, string>;
+            method: string;
+            url: string;
+            originalUrl: string;
+            identity?: BootstrapRequestIdentity | null;
+          } = {
+            headers,
+            method: "POST",
+            url: requestUrl,
+            originalUrl: requestUrl,
+          };
+          await authGuard.canActivate({
+            switchToHttp: () => ({ getRequest: () => request }),
+            getHandler: () =>
+              VoiceBookingController.prototype.returnHandoffToAi,
+            getClass: () => VoiceBookingController,
+          } as never);
+          return controller.returnHandoffToAi(
+            targetSessionId,
+            targetHandoffId,
+            request.identity ?? null,
+            body,
+            `req-${randomUUID().slice(0, 8)}`,
+          );
+        };
+        const opsHeaders = {
+          "x-actor-type": "ops_user",
+          "x-realm": "ops",
+          "x-actor-id": agentId,
+          "x-tenant-id": session.brandId,
+        };
+
+        // Both simulated=false and simulated=true MUST be rejected while PBX bridge is unretired.
+        await expect(
+          invokeReturnToAi(session.voiceSessionId, handoffRef, opsHeaders, {
+            agentId,
+            expectedLeaseEpoch: acked.session.leaseEpoch,
+            expectedSessionVersion: acked.session.sessionVersion,
+            resolutionSummary: "PBX 轉送未釋放不可交還 (simulated=false)",
+            simulated: false,
+          }),
+        ).rejects.toMatchObject({
+          status: 409,
+          response: { error: { code: "VOICE_HANDOFF_PBX_MEDIA_ACTIVE" } },
+        });
+        await expect(
+          invokeReturnToAi(session.voiceSessionId, handoffRef, opsHeaders, {
+            agentId,
+            expectedLeaseEpoch: acked.session.leaseEpoch,
+            expectedSessionVersion: acked.session.sessionVersion,
+            resolutionSummary: "PBX 轉送未釋放不可交還 (simulated=true)",
+            simulated: true,
+          }),
+        ).rejects.toMatchObject({
+          status: 409,
+          response: { error: { code: "VOICE_HANDOFF_PBX_MEDIA_ACTIVE" } },
+        });
+        await expect(
+          invokeReturnToAi(session.voiceSessionId, handoffRef, opsHeaders, {
+            agentId,
+            expectedLeaseEpoch: acked.session.leaseEpoch,
+            expectedSessionVersion: acked.session.sessionVersion,
+            resolutionSummary: "非布林 simulated 應回 400",
+            simulated: "true" as unknown as boolean,
+          }),
+        ).rejects.toMatchObject({
+          status: 400,
+          response: { error: { code: "VOICE_HANDOFF_RESOLUTION_INVALID" } },
+        });
+
+        // Verify ZERO DB / event / audit side effects and PBX relay remains intact.
+        const afterSession = await h.sessionRepo.findSessionById(
+          session.voiceSessionId,
+        );
+        expect(afterSession?.controlOwner).toBe("human");
+        expect(afterSession?.dialogState).toBe("human_controlled");
+        expect(afterSession?.conversationMode).toBe("human");
+        expect(afterSession?.leaseEpoch).toBe(acked.session.leaseEpoch);
+        expect(afterSession?.sessionVersion).toBe(acked.session.sessionVersion);
+
+        const afterHandoff = await h.pool.query<{
+          queue_status: string;
+          handoff_status: string;
+          summary: Record<string, unknown>;
+        }>(
+          "SELECT queue_status, handoff_status, summary FROM voice.handoff WHERE handoff_id = $1",
+          [handoffRef],
+        );
+        expect(afterHandoff.rows[0]!.queue_status).toBe("connected");
+        expect(afterHandoff.rows[0]!.handoff_status).toBe("connected");
+        expect(afterHandoff.rows[0]!.summary.returnedToAi).not.toBe(true);
+        expect(afterHandoff.rows[0]!.summary.pbxBridge).toEqual(proof);
+
+        const eventCount = await h.pool.query<{ c: string }>(
+          `SELECT COUNT(*)::text AS c
+           FROM voice.application_event
+           WHERE voice_session_id = $1
+             AND handoff_ref = $2
+             AND event_type = 'human_handoff_resolved'`,
+          [session.voiceSessionId, handoffRef],
+        );
+        expect(Number(eventCount.rows[0]!.c)).toBe(0);
+
+        const auditCount = await h.pool.query<{ c: string }>(
+          `SELECT COUNT(*)::text AS c
+           FROM admin.audit_logs
+           WHERE action_name = 'return_handoff_to_ai'
+             AND resource_id = $1`,
+          [handoffRef],
+        );
+        expect(Number(auditCount.rows[0]!.c)).toBe(0);
+
+        pbx.talk();
+        expect(pbx.exchanged().toAgent).toHaveLength(2);
+        expect(pbx.exchanged().toCaller).toHaveLength(2);
+        expect(pbx.inboundCount()).toBe(0);
+        pbx.gateway.sendAudio(
+          session.voiceSessionId,
+          new Uint8Array(160).fill(33),
+          undefined,
+          () => {
+            discarded += 1;
+          },
+        );
+        expect(discarded).toBe(2);
+        expect(pbx.gateway.reopenWaitingCallAudio(session.voiceSessionId)).toBe(
+          false,
+        );
+
+        // Positive control: a non-PBX simulated ACK handoff still returns to AI.
+        const simSession = await h.seedSession({ withCarrierLeg: true });
+        await bindCallRecording(simSession);
+        const simBeforeEnqueue = await h.sessionRepo.findSessionById(
+          simSession.voiceSessionId,
+        );
+        const simEnqueued = await h.handoffService.enqueueWaitingHandoff({
+          voiceSessionId: simSession.voiceSessionId,
+          initiatedBy: "customer_request",
+          reasonSummary: "無 PBX relay 模擬交接正向對照",
+          customerGoal: "確認純模擬 ACK 後可正常交還 AI",
+          expectedLeaseEpoch: simBeforeEnqueue!.leaseEpoch,
+        });
+        const simAgentId = `sim-agent-${randomUUID().slice(0, 8)}`;
+        const simBeforeTakeover = await h.sessionRepo.findSessionById(
+          simSession.voiceSessionId,
+        );
+        const simTakeover = await h.handoffService.beginTakeover({
+          voiceSessionId: simSession.voiceSessionId,
+          handoffRef: simEnqueued.handoffRef,
+          agentId: simAgentId,
+          expectedLeaseEpoch: simBeforeTakeover!.leaseEpoch,
+        });
+        const simBridged = await h.handoffService.completeHandoffToHuman({
+          voiceSessionId: simSession.voiceSessionId,
+          handoffId: simEnqueued.handoffRef,
+          resourceScopeId: simSession.scopeId,
+          agentId: simAgentId,
+          expectedBridgeAttempt: simTakeover.expectedBridgeAttempt,
+          expectedLeaseEpoch: simTakeover.reboundLeaseEpoch,
+          expectedSessionVersion: simTakeover.expectedSessionVersion,
+        });
+        const simAcked = await h.handoffService.recordMediaActivationAck({
+          voiceSessionId: simSession.voiceSessionId,
+          handoffRef: simEnqueued.handoffRef,
+          expectedLeaseEpoch: simBridged.leaseEpoch,
+          mediaAckVersion: 1,
+        });
+        const simReturned = await invokeReturnToAi(
+          simSession.voiceSessionId,
+          simEnqueued.handoffRef,
+          {
+            "x-actor-type": "ops_user",
+            "x-realm": "ops",
+            "x-actor-id": simAgentId,
+            "x-tenant-id": simSession.brandId,
+          },
+          {
+            agentId: simAgentId,
+            expectedLeaseEpoch: simAcked.session.leaseEpoch,
+            expectedSessionVersion: simAcked.session.sessionVersion,
+            resolutionSummary: "無實際 PBX relay 之模擬 ACK 可成功交還 AI",
+            simulated: true,
+          },
+        );
+        expect(simReturned.data.session.controlOwner).toBe("ai");
+        expect(simReturned.data.session.leaseEpoch).toBe(
+          simAcked.session.leaseEpoch + 1,
+        );
+        const simHandoffRow = await h.pool.query<{ queue_status: string }>(
+          "SELECT queue_status FROM voice.handoff WHERE handoff_id = $1",
+          [simEnqueued.handoffRef],
+        );
+        expect(simHandoffRow.rows[0]!.queue_status).toBe("completed");
+        const simEventCount = await h.pool.query<{ c: string }>(
+          `SELECT COUNT(*)::text AS c
+           FROM voice.application_event
+           WHERE voice_session_id = $1
+             AND handoff_ref = $2
+             AND event_type = 'human_handoff_resolved'`,
+          [simSession.voiceSessionId, simEnqueued.handoffRef],
+        );
+        expect(Number(simEventCount.rows[0]!.c)).toBe(1);
+      } finally {
+        pbx?.stop();
+        if (prevEndpoints === undefined) {
+          delete process.env.VOICE_PBX_HANDOFF_OPERATOR_ENDPOINTS;
+        } else {
+          process.env.VOICE_PBX_HANDOFF_OPERATOR_ENDPOINTS = prevEndpoints;
+        }
+      }
     });
   },
 );

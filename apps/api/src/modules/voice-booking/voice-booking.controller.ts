@@ -888,7 +888,9 @@ export class VoiceBookingController {
   /**
    * Completes a human-controlled (or explicitly flagged simulated) handoff,
    * records a durable `human_handoff_resolved` event, and atomically returns
-   * session control to AI at `leaseEpoch + 1`.
+   * session control to AI at `leaseEpoch + 1`. Rejects PBX-bridged handoffs
+   * whose PBX human media teardown has not been confirmed, regardless of
+   * `body.simulated` (Doc 3 §8.2).
    */
   @Post("sessions/:sessionId/handoffs/:handoffId/return-to-ai")
   @RequireRealms("ops", "platform")
@@ -937,7 +939,8 @@ export class VoiceBookingController {
         body.resolutionOutcome !== "followup_required") ||
       (body.handledActions !== undefined &&
         (!Array.isArray(body.handledActions) ||
-          body.handledActions.some((entry) => typeof entry !== "string")))
+          body.handledActions.some((entry) => typeof entry !== "string"))) ||
+      (body.simulated !== undefined && typeof body.simulated !== "boolean")
     ) {
       throw new ApiRequestError(
         400,

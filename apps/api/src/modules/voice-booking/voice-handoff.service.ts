@@ -414,6 +414,33 @@ function handoffSummaryFields(summary: unknown): Record<string, unknown> {
     : {};
 }
 
+/**
+ * Returns true when durable server-persisted PBX handoff evidence shows an
+ * active or unretired PBX bridge/leg on this handoff. Client-supplied flags
+ * such as `simulated` must never override this check (Doc 3 §8.2).
+ */
+function hasUnretiredPbxHandoffBridge(item: HandoffQueueItem): boolean {
+  const summary = handoffSummaryFields(item.summary);
+  if (
+    (summary.pbxBridge !== undefined && summary.pbxBridge !== null) ||
+    (summary.pbxCarrierRecovery !== undefined &&
+      summary.pbxCarrierRecovery !== null)
+  ) {
+    return true;
+  }
+  for (const field of [
+    "pbxPreparedBridge",
+    "pbxDialOrigin",
+    "pbxDialPlan",
+  ] as const) {
+    const proof = pbxAttemptProof(summary, field);
+    if (proof && proof.bridgeAttempt === item.bridgeAttempts) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** A reserved attempt is `bridging` in the queue both while the phone rings
  * and while a human takes over (contract §8.1). A takeover from the AI stores
  * `connecting`. A caller who never waited with the AI has a coordinator from
@@ -1636,6 +1663,8 @@ export class VoiceHandoffService {
    * flagged simulated agent seat in rehearsal/E2E) finishes handling the
    * caller's issue, persists a durable `human_handoff_resolved` application
    * event, and atomically returns session control to AI at `leaseEpoch + 1`.
+   * Rejects PBX-bridged handoffs whose PBX human media teardown has not been
+   * confirmed, regardless of `simulated` (Doc 3 §8.2).
    */
   async completeHumanResolutionAndReturnToAi(command: {
     voiceSessionId: string;
@@ -1774,6 +1803,13 @@ export class VoiceHandoffService {
             409,
             "VOICE_DRAFT_STALE",
             "Session version stale; cannot return handoff to AI.",
+          );
+        }
+        if (hasUnretiredPbxHandoffBridge(item)) {
+          throw new ApiRequestError(
+            409,
+            "VOICE_HANDOFF_PBX_MEDIA_ACTIVE",
+            "Cannot return a PBX-bridged handoff to AI while PBX human media teardown is unconfirmed.",
           );
         }
 
