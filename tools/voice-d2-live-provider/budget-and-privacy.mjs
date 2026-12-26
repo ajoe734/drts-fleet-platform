@@ -20,6 +20,15 @@ export const GEMINI_LIVE_BATCH_PLAN = Object.freeze([
   Object.freeze(["VA-R06"]),
 ]);
 
+// OpenAI Realtime opens one as well, to transcribe that answer
+// (openai-realtime-duplex-session.ts requestConfirmationDecision). All 8 cases
+// take 17 planned sessions there.
+export const OPENAI_REALTIME_BATCH_PLAN = Object.freeze([
+  Object.freeze(["VA-R05", "VA-A01"]),
+  Object.freeze(["VA-R06", "VA-R01", "VA-R03", "VA-A02"]),
+  Object.freeze(["VA-A04", "VA-A05"]),
+]);
+
 const LIVE_SESSION_CASE_IDS = new Set([
   ...PREPARED_CASE_IDS,
   "VA-R01",
@@ -33,10 +42,15 @@ const LIVE_SESSION_CASE_IDS = new Set([
 
 /**
  * Planned per-connection duration limits (seconds) for a single case under the
- * selected provider. Standard connections (including Gemini confirmation-
- * judgment side connections) stay capped at 60s. VA-R06's two conversation
- * connections (initial + post-disconnect reconnect) run 60s+ of real measured
- * dialogue/readback turns and therefore reserve 120s each.
+ * selected provider. Standard connections (including the one that Gemini opens
+ * to judge a confirmation answer, and OpenAI to transcribe it) stay capped at
+ * 60s. VA-R06's two conversation connections (initial + post-disconnect
+ * reconnect) run 60s+ of real measured dialogue/readback turns and therefore
+ * reserve 120s each.
+ *
+ * A transcription is priced like a whole conversation, which is far more than
+ * its 8s of audio cost. job-runner.mjs ends a call before the worker opens
+ * more connections than are planned here.
  */
 export function plannedProviderSessionDurationsForCase(
   caseId,
@@ -46,23 +60,22 @@ export function plannedProviderSessionDurationsForCase(
   const standard = EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds;
   const vaR06Conv = EXECUTION_ENVELOPE.vaR06ConversationSessionMaxSeconds;
   if (caseId === "VA-R06") {
-    return provider === "gemini_live"
-      ? [vaR06Conv, vaR06Conv, standard, standard, standard]
-      : [vaR06Conv, vaR06Conv];
+    return [vaR06Conv, vaR06Conv, standard, standard, standard];
   }
   if (caseId === "VA-R05") {
-    return provider === "gemini_live" ? [standard, standard] : [standard];
+    return Array(provider === "gemini_live" ? 2 : 7).fill(standard);
   }
   return [standard];
 }
 
 /**
  * Planned provider connections for a single case under the selected provider.
- * - VA-R06: 2 conversation sessions (initial + reconnect, 120s each) + 3 Gemini
- *   confirmation-judgment connections (60s each: job 1 confirm, expired job 2
- *   confirm, revalidated job 2 confirm) = 5 on gemini_live; 2 on openai_realtime.
- * - VA-R05: 1 conversation session + 1 Gemini confirmation-judgment connection
- *   = 2 on gemini_live; 1 on openai_realtime.
+ * - VA-R06: 2 conversation sessions (initial + reconnect, 120s each) + 3
+ *   connections for confirmation answers (60s each: job 1 confirm, expired job 2
+ *   confirm, revalidated job 2 confirm) = 5.
+ * - VA-R05 on openai_realtime: 1 conversation session + 5 for the most answers
+ *   its caller gives + 1 for a reconnect = 7. On gemini_live 2, although
+ *   checkR05Readiness never lets it start there.
  * - VA-A01: 0 when bundled with other live-session cases (shares boot trace);
  *   standalone VA-A01 is bumped to 1 by reserveRunBudget.
  */
@@ -225,8 +238,8 @@ export function reserveRunBudget({
   }
   const geoUsd = geo ? prepared_budget.geo_quota_usd : 0;
 
-  // Live provider session count includes reconnects AND Gemini's separate
-  // confirmation-judgment connections (see plannedProviderSessionsForCase).
+  // Live provider session count includes reconnects AND the separate
+  // connections for confirmation answers (see plannedProviderSessionsForCase).
   // VA-A01 shares the formal main() boot/session trace when combined with other
   // live-session cases, or consumes 1 session when dispatched standalone.
   // Cost units scale linearly by each connection's max duration vs the 60s
