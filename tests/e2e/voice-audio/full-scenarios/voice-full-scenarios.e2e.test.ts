@@ -47,7 +47,11 @@ import type {
   VoiceCapabilityScope,
   VoiceToolExecutionResult,
 } from "@drts/contracts";
+import { Reflector } from "../../../../apps/api/node_modules/@nestjs/core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { AUTH_ALLOWED_REALMS_KEY } from "../../../../apps/api/src/common/auth/auth.constants";
+import type { BootstrapRequestIdentity } from "../../../../apps/api/src/common/auth/auth.types";
+import { BootstrapAuthGuard } from "../../../../apps/api/src/common/auth/bootstrap-auth.guard";
 import { ComplaintRepository } from "../../../../apps/api/src/modules/complaint/complaint.repository";
 import { ComplaintService } from "../../../../apps/api/src/modules/complaint/complaint.service";
 import type { GeoService } from "../../../../apps/api/src/modules/geo/geo.service";
@@ -296,7 +300,10 @@ describe.skipIf(!connectionString)(
       await h?.close();
     }, 30_000);
 
-    function buildPorts(maskedCallPort?: MaskedCallPort): VoiceDomainToolPorts {
+    function buildPorts(
+      maskedCallPort?: MaskedCallPort,
+      ownedMobilityOverride?: typeof h.ownedMobility,
+    ): VoiceDomainToolPorts {
       const drafts = new VoiceBookingDraftService(
         h.bookingRepo,
         locationService,
@@ -326,7 +333,7 @@ describe.skipIf(!connectionString)(
         undefined,
         {
           locationService,
-          ownedMobility: h.ownedMobility,
+          ownedMobility: ownedMobilityOverride ?? h.ownedMobility,
           ownedMobilityRepository: h.ordersRepo,
           complaints,
           products,
@@ -1091,6 +1098,13 @@ describe.skipIf(!connectionString)(
         await h.handoffService.completeHumanResolutionAndReturnToAi({
           voiceSessionId: session.voiceSessionId,
           handoffId: handoffRef,
+          operator: {
+            actorId: agentId,
+            actorType: "ops_user",
+            realm: "ops",
+            tenantId: session.brandId,
+            scopes: ["callcenter:read", "callcenter:write"],
+          },
           agentId,
           expectedLeaseEpoch: acked.session.leaseEpoch,
           expectedSessionVersion: acked.session.sessionVersion,
@@ -1134,6 +1148,12 @@ describe.skipIf(!connectionString)(
       expect(eventRow.rowCount).toBe(1);
       expect(eventRow.rows[0]!.public_projection.returned_to_ai).toBe(true);
       expect(eventRow.rows[0]!.public_projection.simulated).toBe(true);
+      expect(eventRow.rows[0]!.public_projection.operator_actor_id).toBe(
+        agentId,
+      );
+      expect(eventRow.rows[0]!.public_projection.operator_actor_type).toBe(
+        "ops_user",
+      );
 
       // Step 4e: AI resumes with re-issued leaseEpoch capability token & reads human resolution
       const statusAfterReturn = await callThroughGateway(session, ports, {
@@ -1190,7 +1210,7 @@ describe.skipIf(!connectionString)(
       );
       const orderId = requiredRef(booked.data.booking_ref);
 
-      // 5b: no driver assigned yet
+      // 5b: no driver assigned yet (confirmed empty assignment)
       const noDriver = await callThroughGateway(session, unavailablePorts, {
         name: "contact_driver",
         args: { booking_ref: orderId },
@@ -1198,6 +1218,35 @@ describe.skipIf(!connectionString)(
       expect(noDriver.outcome).toBe("unavailable");
       expect(noDriver.data.contact_status).toBe("no_driver_assigned");
       expect(noDriver.data.driver_assigned).toBe(false);
+
+      // 5b-err (Codex Finding 3 regression): assignment disclosure read error
+      // must NOT be conflated with confirmed unassigned (`no_driver_assigned`).
+      const failingAssignmentMobility = new Proxy(h.ownedMobility, {
+        get(target, prop, receiver) {
+          if (prop === "resolvePersistedPassengerAssignmentDisclosure") {
+            return async () => {
+              throw new Error("simulated_pg_read_timeout");
+            };
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      const lookupErrPorts = buildPorts(
+        new UnavailableMaskedCallPort(),
+        failingAssignmentMobility,
+      );
+      const lookupErr = await callThroughGateway(session, lookupErrPorts, {
+        name: "contact_driver",
+        args: { booking_ref: orderId },
+      });
+      expect(lookupErr.outcome).toBe("unavailable");
+      expect(lookupErr.error_code).toBe("CAPABILITY_UNAVAILABLE");
+      expect(lookupErr.retryable).toBe(true);
+      expect(lookupErr.data.contact_status).toBe("assignment_lookup_failed");
+      expect(lookupErr.data.driver_assigned).toBeNull();
+      expect(lookupErr.suggested_next_actions).toContain("request_handoff");
+      expect(lookupErr.error_message ?? "").not.toContain("尚未指派司機");
 
       // Assign driver (disclosure snapshot holds RAW_DRIVER_PHONE internally)
       const assigned = await assignRealDriver(orderId);
@@ -1683,7 +1732,67 @@ describe.skipIf(!connectionString)(
       expect(handoffRes.outcome, handoffRes.error_message).toBe("ok");
       const handoffRef = requiredRef(handoffRes.data.handoff_ref);
 
+      const reflector = new Reflector();
+      const authGuard = new BootstrapAuthGuard(reflector);
+      expect(
+        reflector.getAllAndOverride<string[]>(AUTH_ALLOWED_REALMS_KEY, [
+          VoiceBookingController.prototype.returnHandoffToAi,
+          VoiceBookingController,
+        ]),
+      ).toEqual(["ops", "platform"]);
+
+      const invokeReturnToAiThroughGuard = async (
+        targetHandoffId: string,
+        headers: Record<string, string>,
+        body: Parameters<VoiceBookingController["returnHandoffToAi"]>[3],
+      ) => {
+        const requestUrl = `/api/callcenter/voice/sessions/${encodeURIComponent(session.voiceSessionId)}/handoffs/${encodeURIComponent(targetHandoffId)}/return-to-ai`;
+        const request: {
+          headers: Record<string, string>;
+          method: string;
+          url: string;
+          originalUrl: string;
+          identity?: BootstrapRequestIdentity | null;
+        } = {
+          headers,
+          method: "POST",
+          url: requestUrl,
+          originalUrl: requestUrl,
+        };
+        const execContext = {
+          switchToHttp: () => ({ getRequest: () => request }),
+          getHandler: () => VoiceBookingController.prototype.returnHandoffToAi,
+          getClass: () => VoiceBookingController,
+        };
+        await authGuard.canActivate(execContext as never);
+        return controller.returnHandoffToAi(
+          session.voiceSessionId,
+          targetHandoffId,
+          request.identity ?? null,
+          body,
+          `req-${randomUUID().slice(0, 8)}`,
+        );
+      };
+
+      const countResolvedEvents = async (targetHandoffId: string) => {
+        const res = await h.pool.query<{ c: string }>(
+          `SELECT COUNT(*)::text AS c
+           FROM voice.application_event
+           WHERE voice_session_id = $1
+             AND handoff_ref = $2
+             AND event_type = 'human_handoff_resolved'`,
+          [session.voiceSessionId, targetHandoffId],
+        );
+        return Number(res.rows[0]!.c);
+      };
+
       const agentId = `ctrl-agent-${randomUUID().slice(0, 8)}`;
+      const authorizedOpsHeaders = {
+        "x-actor-type": "ops_user",
+        "x-realm": "ops",
+        "x-actor-id": agentId,
+        "x-tenant-id": session.brandId,
+      };
       const beforeTakeover = await h.sessionRepo.findSessionById(
         session.voiceSessionId,
       );
@@ -1702,31 +1811,272 @@ describe.skipIf(!connectionString)(
         expectedLeaseEpoch: takeover.reboundLeaseEpoch,
         expectedSessionVersion: takeover.expectedSessionVersion,
       });
+
+      // Finding 1 regression: BEFORE recordMediaActivationAck, status is
+      // connecting / queue connected / mediaAcked=false. Both stale epoch and
+      // current epoch MUST reject with 409 and leave session/queue/events intact.
+      const unackedStatus = await h.handoffService.getHandoffStatus(
+        session.voiceSessionId,
+        handoffRef,
+      );
+      expect(unackedStatus).toMatchObject({
+        status: "connecting",
+        handoffQueueStatus: "connected",
+        mediaAcked: false,
+      });
+      await expect(
+        invokeReturnToAiThroughGuard(handoffRef, authorizedOpsHeaders, {
+          agentId,
+          expectedLeaseEpoch: bridged.leaseEpoch - 1,
+          expectedSessionVersion: bridged.sessionVersion,
+          resolutionSummary: "舊 epoch 不可交還",
+          simulated: true,
+        }),
+      ).rejects.toMatchObject({
+        status: 409,
+        response: { error: { code: "VOICE_SESSION_NOT_OWNER" } },
+      });
+      await expect(
+        invokeReturnToAiThroughGuard(handoffRef, authorizedOpsHeaders, {
+          agentId,
+          expectedLeaseEpoch: bridged.leaseEpoch,
+          expectedSessionVersion: bridged.sessionVersion,
+          resolutionSummary: "媒體未確認不可交還 AI",
+          simulated: true,
+        }),
+      ).rejects.toMatchObject({
+        status: 409,
+        response: { error: { code: "VOICE_HANDOFF_MEDIA_NOT_CONFIRMED" } },
+      });
+      const afterUnackedAttempt = await h.sessionRepo.findSessionById(
+        session.voiceSessionId,
+      );
+      expect(afterUnackedAttempt?.controlOwner).toBe("human");
+      expect(afterUnackedAttempt?.leaseEpoch).toBe(bridged.leaseEpoch);
+      expect(afterUnackedAttempt?.sessionVersion).toBe(bridged.sessionVersion);
+      const unackedRow = await h.pool.query<{
+        queue_status: string;
+        media_ack_at: string | null;
+        summary: Record<string, unknown>;
+      }>(
+        "SELECT queue_status, media_ack_at, summary FROM voice.handoff WHERE handoff_id = $1",
+        [handoffRef],
+      );
+      expect(unackedRow.rows[0]!.queue_status).toBe("connected");
+      expect(unackedRow.rows[0]!.media_ack_at).toBeNull();
+      expect(unackedRow.rows[0]!.summary.returnedToAi).not.toBe(true);
+      expect(await countResolvedEvents(handoffRef)).toBe(0);
+
+      // Now persist media activation ACK and verify `connected`
       const acked = await h.handoffService.recordMediaActivationAck({
         voiceSessionId: session.voiceSessionId,
         handoffRef,
         expectedLeaseEpoch: bridged.leaseEpoch,
         mediaAckVersion: 1,
       });
-
-      const summary = "人工客服已透過控制器完成核對並交還 AI 繼續服務";
-      const returnEnv = await controller.returnHandoffToAi(
+      const ackedStatus = await h.handoffService.getHandoffStatus(
         session.voiceSessionId,
         handoffRef,
+      );
+      expect(ackedStatus).toMatchObject({
+        status: "connected",
+        mediaAcked: true,
+      });
+
+      // Finding 2 regression: real BootstrapAuthGuard + VoiceBookingController
+      // rejects anonymous, non-ops, read-only ops, platform, system, missing
+      // callcenter:write, unauthorized seat (spoofed or omitted body.agentId),
+      // and cross-scope callers with ZERO side effects.
+      const summary = "人工客服已透過控制器完成核對並交還 AI 繼續服務";
+      const validBody = {
+        agentId,
+        expectedLeaseEpoch: acked.session.leaseEpoch,
+        expectedSessionVersion: acked.session.sessionVersion,
+        resolutionSummary: summary,
+        resolutionOutcome: "resolved" as const,
+        handledActions: ["controller_verified_request"],
+        simulated: true,
+      };
+      const rejectionCases: Array<{
+        label: string;
+        headers: Record<string, string>;
+        body?: Parameters<VoiceBookingController["returnHandoffToAi"]>[3];
+        status: number;
+        code: string;
+      }> = [
+        { label: "anonymous", headers: {}, status: 401, code: "AUTH_REQUIRED" },
         {
-          agentId,
-          expectedLeaseEpoch: acked.session.leaseEpoch,
-          expectedSessionVersion: acked.session.sessionVersion,
-          resolutionSummary: summary,
-          resolutionOutcome: "resolved",
-          handledActions: ["controller_verified_request"],
-          simulated: true,
+          label: "driver realm",
+          headers: {
+            "x-actor-type": "driver_user",
+            "x-realm": "driver",
+            "x-actor-id": agentId,
+          },
+          status: 403,
+          code: "AUTH_REALM_DENIED",
         },
-        `req-${randomUUID().slice(0, 8)}`,
+        {
+          label: "partner realm",
+          headers: {
+            "x-actor-type": "partner_api_key",
+            "x-realm": "partner",
+            "x-actor-id": agentId,
+          },
+          status: 403,
+          code: "AUTH_REALM_DENIED",
+        },
+        {
+          label: "tenant realm",
+          headers: {
+            "x-actor-type": "tenant_admin",
+            "x-realm": "tenant",
+            "x-actor-id": agentId,
+            "x-tenant-id": session.brandId,
+          },
+          status: 403,
+          code: "AUTH_REALM_DENIED",
+        },
+        {
+          label: "ops_observer read-only",
+          headers: {
+            "x-actor-type": "ops_observer",
+            "x-realm": "ops",
+            "x-actor-id": agentId,
+            "x-tenant-id": session.brandId,
+          },
+          status: 403,
+          code: "AUTH_SCOPE_DENIED",
+        },
+        {
+          label: "platform_admin default preset",
+          headers: {
+            "x-actor-type": "platform_admin",
+            "x-realm": "platform",
+            "x-actor-id": agentId,
+          },
+          status: 403,
+          code: "AUTH_SCOPE_DENIED",
+        },
+        {
+          label: "platform_admin with callcenter:write",
+          headers: {
+            "x-actor-type": "platform_admin",
+            "x-realm": "platform",
+            "x-actor-id": agentId,
+            "x-scopes": "callcenter:write",
+          },
+          status: 403,
+          code: "VOICE_HANDOFF_OPERATOR_FORBIDDEN",
+        },
+        {
+          label: "system default preset (passes guard, denied by controller)",
+          headers: {
+            "x-actor-type": "system",
+            "x-realm": "system",
+            "x-actor-id": agentId,
+          },
+          status: 403,
+          code: "VOICE_HANDOFF_OPERATOR_FORBIDDEN",
+        },
+        {
+          label: "ops_user missing callcenter:write",
+          headers: {
+            ...authorizedOpsHeaders,
+            "x-scopes": "callcenter:read",
+          },
+          status: 403,
+          code: "AUTH_SCOPE_DENIED",
+        },
+        {
+          label: "unauthorized seat spoofing body.agentId",
+          headers: {
+            ...authorizedOpsHeaders,
+            "x-actor-id": "other-ops-agent",
+          },
+          status: 403,
+          code: "VOICE_HANDOFF_OPERATOR_FORBIDDEN",
+        },
+        {
+          label: "unauthorized seat omitting body.agentId",
+          headers: {
+            ...authorizedOpsHeaders,
+            "x-actor-id": "other-ops-agent",
+          },
+          body: {
+            expectedLeaseEpoch: acked.session.leaseEpoch,
+            expectedSessionVersion: acked.session.sessionVersion,
+            resolutionSummary: summary,
+            simulated: true,
+          },
+          status: 403,
+          code: "VOICE_HANDOFF_OPERATOR_FORBIDDEN",
+        },
+        {
+          label: "cross-scope ops_user",
+          headers: {
+            ...authorizedOpsHeaders,
+            "x-tenant-id": "other-brand-denied",
+          },
+          status: 403,
+          code: "UNAUTHORIZED_BRAND",
+        },
+      ];
+      for (const tc of rejectionCases) {
+        await expect(
+          invokeReturnToAiThroughGuard(
+            handoffRef,
+            tc.headers,
+            tc.body ?? validBody,
+          ),
+          tc.label,
+        ).rejects.toMatchObject({
+          status: tc.status,
+          response: { error: { code: tc.code } },
+        });
+      }
+      const afterAuthRejections = await h.sessionRepo.findSessionById(
+        session.voiceSessionId,
+      );
+      expect(afterAuthRejections?.controlOwner).toBe("human");
+      expect(afterAuthRejections?.leaseEpoch).toBe(acked.session.leaseEpoch);
+      expect(afterAuthRejections?.sessionVersion).toBe(
+        acked.session.sessionVersion,
+      );
+      const stillConnectedRow = await h.pool.query<{ queue_status: string }>(
+        "SELECT queue_status FROM voice.handoff WHERE handoff_id = $1",
+        [handoffRef],
+      );
+      expect(stillConnectedRow.rows[0]!.queue_status).toBe("connected");
+      expect(await countResolvedEvents(handoffRef)).toBe(0);
+
+      // Authorized assigned ops_user succeeds using its real IAM scope preset
+      const returnEnv = await invokeReturnToAiThroughGuard(
+        handoffRef,
+        authorizedOpsHeaders,
+        validBody,
       );
       expect(returnEnv.data.session.controlOwner).toBe("ai");
       expect(returnEnv.data.session.conversationMode).toBe("active");
       expect(returnEnv.data.handoff.status).toBe("completed");
+      const resolvedEventRow = await h.pool.query<{
+        public_projection: Record<string, unknown>;
+      }>(
+        `SELECT public_projection
+         FROM voice.application_event
+         WHERE voice_session_id = $1
+           AND handoff_ref = $2
+           AND event_type = 'human_handoff_resolved'`,
+        [session.voiceSessionId, handoffRef],
+      );
+      expect(resolvedEventRow.rowCount).toBe(1);
+      expect(resolvedEventRow.rows[0]!.public_projection).toMatchObject({
+        agent_id: agentId,
+        operator_actor_id: agentId,
+        operator_actor_type: "ops_user",
+        operator_realm: "ops",
+        operator_tenant_id: session.brandId,
+        brand_id: session.brandId,
+      });
 
       const statusRes = await invokeTool({
         name: "get_handoff_status",
@@ -1741,35 +2091,22 @@ describe.skipIf(!connectionString)(
       // with 409 and produce zero session/event side effects.
       const leaseAfterReturn = returnEnv.data.session.leaseEpoch;
       await expect(
-        controller.returnHandoffToAi(
-          session.voiceSessionId,
-          handoffRef,
-          {
-            agentId,
-            expectedLeaseEpoch: acked.session.leaseEpoch,
-            expectedSessionVersion: acked.session.sessionVersion,
-            resolutionSummary: "重送不應產生副作用",
-            resolutionOutcome: "resolved",
-            handledActions: ["replay_attempt"],
-            simulated: true,
-          },
-          `req-${randomUUID().slice(0, 8)}`,
-        ),
+        invokeReturnToAiThroughGuard(handoffRef, authorizedOpsHeaders, {
+          agentId,
+          expectedLeaseEpoch: acked.session.leaseEpoch,
+          expectedSessionVersion: acked.session.sessionVersion,
+          resolutionSummary: "重送不應產生副作用",
+          resolutionOutcome: "resolved",
+          handledActions: ["replay_attempt"],
+          simulated: true,
+        }),
       ).rejects.toMatchObject({ status: 409 });
 
       const afterReplaySession = await h.sessionRepo.findSessionById(
         session.voiceSessionId,
       );
       expect(afterReplaySession?.leaseEpoch).toBe(leaseAfterReturn);
-      const resolvedEvents = await h.pool.query<{ c: string }>(
-        `SELECT COUNT(*)::text AS c
-         FROM voice.application_event
-         WHERE voice_session_id = $1
-           AND handoff_ref = $2
-           AND event_type = 'human_handoff_resolved'`,
-        [session.voiceSessionId, handoffRef],
-      );
-      expect(Number(resolvedEvents.rows[0]!.c)).toBe(1);
+      expect(await countResolvedEvents(handoffRef)).toBe(1);
 
       // Negative control 2: attempting return-to-ai on a non-connected
       // (cancelled/queued) handoff must reject with 409 and zero side effects.
@@ -1789,19 +2126,14 @@ describe.skipIf(!connectionString)(
         session.voiceSessionId,
       );
       await expect(
-        controller.returnHandoffToAi(
-          session.voiceSessionId,
-          secondHandoffRef,
-          {
-            agentId,
-            expectedLeaseEpoch: beforeNonConnected!.leaseEpoch,
-            expectedSessionVersion: beforeNonConnected!.sessionVersion,
-            resolutionSummary: "尚未接手的交接不應允許 return-to-ai",
-            resolutionOutcome: "resolved",
-            simulated: true,
-          },
-          `req-${randomUUID().slice(0, 8)}`,
-        ),
+        invokeReturnToAiThroughGuard(secondHandoffRef, authorizedOpsHeaders, {
+          agentId,
+          expectedLeaseEpoch: beforeNonConnected!.leaseEpoch,
+          expectedSessionVersion: beforeNonConnected!.sessionVersion,
+          resolutionSummary: "尚未接手的交接不應允許 return-to-ai",
+          resolutionOutcome: "resolved",
+          simulated: true,
+        }),
       ).rejects.toMatchObject({ status: 409 });
       const afterNonConnected = await h.sessionRepo.findSessionById(
         session.voiceSessionId,
@@ -1809,15 +2141,7 @@ describe.skipIf(!connectionString)(
       expect(afterNonConnected?.leaseEpoch).toBe(
         beforeNonConnected?.leaseEpoch,
       );
-      const secondResolvedEvents = await h.pool.query<{ c: string }>(
-        `SELECT COUNT(*)::text AS c
-         FROM voice.application_event
-         WHERE voice_session_id = $1
-           AND handoff_ref = $2
-           AND event_type = 'human_handoff_resolved'`,
-        [session.voiceSessionId, secondHandoffRef],
-      );
-      expect(Number(secondResolvedEvents.rows[0]!.c)).toBe(0);
+      expect(await countResolvedEvents(secondHandoffRef)).toBe(0);
     });
   },
 );

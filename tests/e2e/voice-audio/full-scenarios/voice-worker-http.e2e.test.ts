@@ -57,8 +57,11 @@ import type {
   VoiceToolExecutionRequest,
   VoiceToolExecutionResult,
 } from "@drts/contracts";
+import { Reflector } from "../../../../apps/api/node_modules/@nestjs/core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ApiRequestError } from "../../../../apps/api/src/common/api-envelope";
+import type { BootstrapRequestIdentity } from "../../../../apps/api/src/common/auth/auth.types";
+import { BootstrapAuthGuard } from "../../../../apps/api/src/common/auth/bootstrap-auth.guard";
 import { deepToSnakeCase } from "../../../../apps/api/src/common/snake-case.interceptor";
 import { ComplaintRepository } from "../../../../apps/api/src/modules/complaint/complaint.repository";
 import { ComplaintService } from "../../../../apps/api/src/modules/complaint/complaint.service";
@@ -420,6 +423,7 @@ describe.skipIf(!connectionString)(
       );
 
       // Stand up real HTTP server mirroring apps/api's SnakeCaseInterceptor wire layer.
+      const authGuard = new BootstrapAuthGuard(new Reflector());
       server = createServer(async (req, res) => {
         const requestId = `req-${randomUUID().slice(0, 8)}`;
         const sendJson = (status: number, payload: unknown) => {
@@ -527,12 +531,31 @@ describe.skipIf(!connectionString)(
           if (method === "POST" && returnToAiMatch) {
             const sessionId = decodeURIComponent(returnToAiMatch[1]!);
             const handoffId = decodeURIComponent(returnToAiMatch[2]!);
+            const requestLike: {
+              headers: Record<string, string | string[] | undefined>;
+              method: string;
+              url: string;
+              originalUrl: string;
+              identity?: BootstrapRequestIdentity | null;
+            } = {
+              headers,
+              method,
+              url: pathname,
+              originalUrl: req.url ?? pathname,
+            };
+            await authGuard.canActivate({
+              switchToHttp: () => ({ getRequest: () => requestLike }),
+              getHandler: () =>
+                VoiceBookingController.prototype.returnHandoffToAi,
+              getClass: () => VoiceBookingController,
+            } as never);
             const body = (await readJsonBody(req)) as Parameters<
               VoiceBookingController["returnHandoffToAi"]
-            >[2];
+            >[3];
             const env = await controller.returnHandoffToAi(
               sessionId,
               handoffId,
+              requestLike.identity ?? null,
               body,
               requestId,
             );
@@ -1217,6 +1240,33 @@ describe.skipIf(!connectionString)(
         expectedLeaseEpoch: takeover.reboundLeaseEpoch,
         expectedSessionVersion: takeover.expectedSessionVersion,
       });
+      const returnUrl = `${baseUrl}/callcenter/voice/sessions/${encodeURIComponent(session.voiceSessionId)}/handoffs/${encodeURIComponent(handoffRef)}/return-to-ai`;
+      const opsHeaders = {
+        "content-type": "application/json",
+        "x-actor-type": "ops_user",
+        "x-realm": "ops",
+        "x-actor-id": agentId,
+        "x-tenant-id": session.brandId,
+      };
+      const summary = "人工客服已透過 HTTP 模擬處理完成並交還 AI";
+
+      // Before media ACK, return-to-ai MUST return 409 over real HTTP
+      const unackedResp = await fetch(returnUrl, {
+        method: "POST",
+        headers: opsHeaders,
+        body: JSON.stringify({
+          agentId,
+          expectedLeaseEpoch: bridged.leaseEpoch,
+          expectedSessionVersion: bridged.sessionVersion,
+          resolutionSummary: summary,
+          simulated: true,
+        }),
+      });
+      expect(unackedResp.status).toBe(409);
+      expect(
+        ((await unackedResp.json()) as { error: { code: string } }).error.code,
+      ).toBe("VOICE_HANDOFF_MEDIA_NOT_CONFIRMED");
+
       const acked = await h.handoffService.recordMediaActivationAck({
         voiceSessionId: session.voiceSessionId,
         handoffRef,
@@ -1237,24 +1287,55 @@ describe.skipIf(!connectionString)(
         }),
       ).rejects.toThrow(/voice_session_not_owner|VOICE_SESSION_NOT_OWNER/i);
 
-      // Simulated human seat calls real HTTP return-to-ai endpoint
-      const summary = "人工客服已透過 HTTP 模擬處理完成並交還 AI";
-      const returnResp = await fetch(
-        `${baseUrl}/callcenter/voice/sessions/${encodeURIComponent(session.voiceSessionId)}/handoffs/${encodeURIComponent(handoffRef)}/return-to-ai`,
-        {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            agentId,
-            expectedLeaseEpoch: acked.session.leaseEpoch,
-            expectedSessionVersion: acked.session.sessionVersion,
-            resolutionSummary: summary,
-            resolutionOutcome: "resolved",
-            handledActions: ["verified_special_request"],
-            simulated: true,
-          }),
+      const validPayload = JSON.stringify({
+        agentId,
+        expectedLeaseEpoch: acked.session.leaseEpoch,
+        expectedSessionVersion: acked.session.sessionVersion,
+        resolutionSummary: summary,
+        resolutionOutcome: "resolved",
+        handledActions: ["verified_special_request"],
+        simulated: true,
+      });
+      // Auth negative checks through real BootstrapAuthGuard over HTTP
+      const anonResp = await fetch(returnUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: validPayload,
+      });
+      expect(anonResp.status).toBe(401);
+
+      const systemResp = await fetch(returnUrl, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-actor-type": "system",
+          "x-realm": "system",
+          "x-actor-id": agentId,
         },
-      );
+        body: validPayload,
+      });
+      expect(systemResp.status).toBe(403);
+
+      const wrongSeatResp = await fetch(returnUrl, {
+        method: "POST",
+        headers: { ...opsHeaders, "x-actor-id": "wrong-seat-agent" },
+        body: validPayload,
+      });
+      expect(wrongSeatResp.status).toBe(403);
+
+      const crossTenantResp = await fetch(returnUrl, {
+        method: "POST",
+        headers: { ...opsHeaders, "x-tenant-id": "other-brand-http" },
+        body: validPayload,
+      });
+      expect(crossTenantResp.status).toBe(403);
+
+      // Simulated human seat calls real HTTP return-to-ai endpoint
+      const returnResp = await fetch(returnUrl, {
+        method: "POST",
+        headers: opsHeaders,
+        body: validPayload,
+      });
       expect(returnResp.status).toBe(200);
       const returnJson = (await returnResp.json()) as {
         data: {

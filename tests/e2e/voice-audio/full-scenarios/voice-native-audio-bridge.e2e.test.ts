@@ -46,8 +46,11 @@ import type {
   OwnedOrderRecord,
   VoiceToolExecutionRequest,
 } from "@drts/contracts";
+import { Reflector } from "../../../../apps/api/node_modules/@nestjs/core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ApiRequestError } from "../../../../apps/api/src/common/api-envelope";
+import type { BootstrapRequestIdentity } from "../../../../apps/api/src/common/auth/auth.types";
+import { BootstrapAuthGuard } from "../../../../apps/api/src/common/auth/bootstrap-auth.guard";
 import { deepToSnakeCase } from "../../../../apps/api/src/common/snake-case.interceptor";
 import { ComplaintRepository } from "../../../../apps/api/src/modules/complaint/complaint.repository";
 import { ComplaintService } from "../../../../apps/api/src/modules/complaint/complaint.service";
@@ -410,6 +413,7 @@ describe.skipIf(!connectionString)(
         delegatingMaskedCallPort,
       );
 
+      const authGuard = new BootstrapAuthGuard(new Reflector());
       server = createServer(async (req, res) => {
         const requestId = `req-${randomUUID().slice(0, 8)}`;
         const sendJson = (status: number, payload: unknown) => {
@@ -517,14 +521,33 @@ describe.skipIf(!connectionString)(
               pathname,
             );
           if (method === "POST" && returnToAiMatch) {
+            const requestLike: {
+              headers: Record<string, string | string[] | undefined>;
+              method: string;
+              url: string;
+              originalUrl: string;
+              identity?: BootstrapRequestIdentity | null;
+            } = {
+              headers,
+              method,
+              url: pathname,
+              originalUrl: req.url ?? pathname,
+            };
+            await authGuard.canActivate({
+              switchToHttp: () => ({ getRequest: () => requestLike }),
+              getHandler: () =>
+                VoiceBookingController.prototype.returnHandoffToAi,
+              getClass: () => VoiceBookingController,
+            } as never);
             const body = (await readJsonBody(req)) as Parameters<
               VoiceBookingController["returnHandoffToAi"]
-            >[2];
+            >[3];
             sendJson(
               200,
               await controller.returnHandoffToAi(
                 decodeURIComponent(returnToAiMatch[1]!),
                 decodeURIComponent(returnToAiMatch[2]!),
+                requestLike.identity ?? null,
                 body,
                 requestId,
               ),
@@ -1245,22 +1268,39 @@ describe.skipIf(!connectionString)(
 
         // Simulated human seat resolves via real HTTP return-to-ai endpoint
         const summary = "人工已處理完成並交還同一通音訊橋接 AI";
-        const returnResp = await fetch(
-          `${baseUrl}/callcenter/voice/sessions/${encodeURIComponent(session.voiceSessionId)}/handoffs/${encodeURIComponent(handoffRef)}/return-to-ai`,
-          {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({
-              agentId,
-              expectedLeaseEpoch: acked.session.leaseEpoch,
-              expectedSessionVersion: acked.session.sessionVersion,
-              resolutionSummary: summary,
-              resolutionOutcome: "resolved",
-              handledActions: ["audio_bridge_verified"],
-              simulated: true,
-            }),
+        const returnUrl = `${baseUrl}/callcenter/voice/sessions/${encodeURIComponent(session.voiceSessionId)}/handoffs/${encodeURIComponent(handoffRef)}/return-to-ai`;
+        const returnPayload = JSON.stringify({
+          agentId,
+          expectedLeaseEpoch: acked.session.leaseEpoch,
+          expectedSessionVersion: acked.session.sessionVersion,
+          resolutionSummary: summary,
+          resolutionOutcome: "resolved",
+          handledActions: ["audio_bridge_verified"],
+          simulated: true,
+        });
+        const systemResp = await fetch(returnUrl, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-actor-type": "system",
+            "x-realm": "system",
+            "x-actor-id": agentId,
           },
-        );
+          body: returnPayload,
+        });
+        expect(systemResp.status).toBe(403);
+
+        const returnResp = await fetch(returnUrl, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-actor-type": "ops_user",
+            "x-realm": "ops",
+            "x-actor-id": agentId,
+            "x-tenant-id": session.brandId,
+          },
+          body: returnPayload,
+        });
         expect(returnResp.status).toBe(200);
 
         const statusRes = await bridge.tool({

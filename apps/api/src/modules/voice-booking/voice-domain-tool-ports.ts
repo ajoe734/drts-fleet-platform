@@ -2908,11 +2908,37 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       }
     }
 
-    const order = this.domain?.ownedMobility
-      ? await this.domain.ownedMobility
-          .getOrderForRead(args.booking_ref)
-          .catch(() => null)
-      : null;
+    let order: Awaited<
+      ReturnType<OwnedMobilityService["getOrderForRead"]>
+    > | null = null;
+    if (this.domain?.ownedMobility) {
+      try {
+        order = await this.domain.ownedMobility.getOrderForRead(
+          args.booking_ref,
+        );
+      } catch (err) {
+        if (err instanceof ApiRequestError && err.getStatus() === 404) {
+          order = null;
+        } else {
+          return {
+            tool: "contact_driver",
+            outcome: "unavailable",
+            error_code: "CAPABILITY_UNAVAILABLE",
+            error_message:
+              "目前暫時無法讀取訂單資料，無法確認是否已派車，請稍後重試或轉接人工客服協助。",
+            retryable: true,
+            data: {
+              booking_ref: args.booking_ref,
+              driver_assigned: null,
+              contact_status: "order_lookup_failed",
+              masked_call_available: false,
+            },
+            suggested_next_actions: ["get_booking", "request_handoff"],
+            correlation_ref: corr,
+          };
+        }
+      }
+    }
     if (!order) {
       return this.rejected(
         "contact_driver",
@@ -2938,13 +2964,56 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       );
     }
 
-    const assignment =
+    if (
       typeof this.domain?.ownedMobility
-        ?.resolvePersistedPassengerAssignmentDisclosure === "function"
-        ? await this.domain.ownedMobility
-            .resolvePersistedPassengerAssignmentDisclosure(order.orderId)
-            .catch(() => null)
-        : null;
+        ?.resolvePersistedPassengerAssignmentDisclosure !== "function"
+    ) {
+      return {
+        tool: "contact_driver",
+        outcome: "unavailable",
+        error_code: "CAPABILITY_UNAVAILABLE",
+        error_message:
+          "目前暫時無法確認此訂單的司機派車狀態，無法直接聯絡司機。請稍後重試，或由人工客服協助查詢與聯繫。",
+        retryable: true,
+        data: {
+          booking_ref: order.orderId,
+          driver_assigned: null,
+          contact_status: "assignment_lookup_unavailable",
+          masked_call_available: false,
+        },
+        suggested_next_actions: ["get_booking", "request_handoff"],
+        correlation_ref: corr,
+      };
+    }
+
+    let assignment: Awaited<
+      ReturnType<
+        OwnedMobilityService["resolvePersistedPassengerAssignmentDisclosure"]
+      >
+    >;
+    try {
+      assignment =
+        await this.domain.ownedMobility.resolvePersistedPassengerAssignmentDisclosure(
+          order.orderId,
+        );
+    } catch {
+      return {
+        tool: "contact_driver",
+        outcome: "unavailable",
+        error_code: "CAPABILITY_UNAVAILABLE",
+        error_message:
+          "目前暫時無法確認此訂單的司機派車狀態，無法直接聯絡司機。請稍後重試，或由人工客服協助查詢與聯繫。",
+        retryable: true,
+        data: {
+          booking_ref: order.orderId,
+          driver_assigned: null,
+          contact_status: "assignment_lookup_failed",
+          masked_call_available: false,
+        },
+        suggested_next_actions: ["get_booking", "request_handoff"],
+        correlation_ref: corr,
+      };
+    }
     if (!assignment || !assignment.driver?.driverId) {
       return this.unavailable(
         "contact_driver",

@@ -131,6 +131,15 @@ export interface LateAiToolResultOutcome {
   auditEventId?: string;
 }
 
+export interface HandoffReturnOperator {
+  actorId: string;
+  actorType: string;
+  realm: string;
+  tenantId: string | null;
+  principalId?: string | null;
+  scopes: readonly string[];
+}
+
 export interface RecordHandoffInputCommand {
   voiceSessionId: string;
   expectedSessionVersion: number;
@@ -1631,7 +1640,8 @@ export class VoiceHandoffService {
   async completeHumanResolutionAndReturnToAi(command: {
     voiceSessionId: string;
     handoffId: string;
-    agentId: string;
+    operator: HandoffReturnOperator;
+    agentId?: string;
     expectedLeaseEpoch: number;
     expectedSessionVersion: number;
     resolutionSummary: string;
@@ -1642,6 +1652,21 @@ export class VoiceHandoffService {
     session: VoiceSessionRecord;
     handoff: HandoffQueueItem;
   }> {
+    const operatorId = command.operator?.actorId?.trim() ?? "";
+    if (
+      !operatorId ||
+      command.operator.realm !== "ops" ||
+      command.operator.actorType !== "ops_user" ||
+      !Array.isArray(command.operator.scopes) ||
+      !command.operator.scopes.includes("callcenter:write") ||
+      (command.agentId !== undefined && command.agentId.trim() !== operatorId)
+    ) {
+      throw new ApiRequestError(
+        403,
+        "VOICE_HANDOFF_OPERATOR_FORBIDDEN",
+        "Returning a handoff to AI requires the assigned authenticated callcenter operator.",
+      );
+    }
     const resolutionOutcome = command.resolutionOutcome ?? "resolved";
     const handledActions = (command.handledActions ?? [])
       .map((entry) => entry.trim())
@@ -1657,7 +1682,8 @@ export class VoiceHandoffService {
     const simulated = Boolean(command.simulated);
     const nowIso = new Date().toISOString();
 
-    return this.handoffQueueService.mutateItemWith(
+    let resolvedBrandId = "";
+    const committed = await this.handoffQueueService.mutateItemWith(
       command.handoffId,
       async (item, executor) => {
         const session = await this.sessionRepository.findSessionById(
@@ -1674,14 +1700,35 @@ export class VoiceHandoffService {
         }
         if (
           item.voiceSessionId !== command.voiceSessionId ||
-          item.resourceScopeId !== session.resourceScopeId ||
-          !command.agentId.trim() ||
-          item.assignedAgentId !== command.agentId
+          item.resourceScopeId !== session.resourceScopeId
         ) {
           throw new ApiRequestError(
             409,
             "VOICE_HANDOFF_IDENTITY_MISMATCH",
-            "Handoff session or assigned agent does not match.",
+            "Handoff session or resource scope does not match.",
+          );
+        }
+        const scope = await this.bookingRepository.findResourceScopeById(
+          session.resourceScopeId,
+          executor,
+        );
+        if (
+          !scope ||
+          scope.status !== "active" ||
+          (command.operator.tenantId &&
+            scope.brandId !== command.operator.tenantId)
+        ) {
+          throw new ApiRequestError(
+            403,
+            "UNAUTHORIZED_BRAND",
+            "The voice handoff is outside the operator's active scope.",
+          );
+        }
+        if (item.assignedAgentId && item.assignedAgentId !== operatorId) {
+          throw new ApiRequestError(
+            403,
+            "VOICE_HANDOFF_OPERATOR_FORBIDDEN",
+            "Only the assigned callcenter operator may return this handoff to AI.",
           );
         }
         if (item.status !== "connected") {
@@ -1689,6 +1736,13 @@ export class VoiceHandoffService {
             409,
             "VOICE_HANDOFF_NOT_ACTIVE",
             `Cannot return handoff to AI in '${item.status}' state.`,
+          );
+        }
+        if (!item.assignedAgentId || item.assignedAgentId !== operatorId) {
+          throw new ApiRequestError(
+            403,
+            "VOICE_HANDOFF_OPERATOR_FORBIDDEN",
+            "Only the assigned callcenter operator may return this handoff to AI.",
           );
         }
         if (
@@ -1700,6 +1754,19 @@ export class VoiceHandoffService {
             409,
             "VOICE_SESSION_NOT_OWNER",
             "Session is not currently held by this human handoff lease.",
+          );
+        }
+        const publicStatus = resolvePublicHandoffStatus(item, session);
+        if (
+          !item.mediaAckAt ||
+          publicStatus !== "connected" ||
+          session.conversationMode !== "human" ||
+          session.mediaState !== "active"
+        ) {
+          throw new ApiRequestError(
+            409,
+            "VOICE_HANDOFF_MEDIA_NOT_CONFIRMED",
+            "Cannot return handoff to AI before human media activation is confirmed.",
           );
         }
         if (session.sessionVersion !== command.expectedSessionVersion) {
@@ -1730,9 +1797,15 @@ export class VoiceHandoffService {
           );
         }
 
+        resolvedBrandId = scope.brandId;
         const nextSummary: Record<string, unknown> = {
           ...handoffSummaryFields(item.summary),
           resolvedAt: nowIso,
+          resolvedByActorId: operatorId,
+          resolvedByActorType: command.operator.actorType,
+          resolvedByRealm: command.operator.realm,
+          resolvedByTenantId: command.operator.tenantId,
+          resolvedByBrandId: scope.brandId,
           resolutionSummary,
           resolutionOutcome,
           handledActions,
@@ -1759,7 +1832,12 @@ export class VoiceHandoffService {
               eventType: "human_handoff_resolved",
               publicProjection: {
                 handoff_ref: item.handoffId,
-                agent_id: command.agentId,
+                agent_id: operatorId,
+                operator_actor_id: operatorId,
+                operator_actor_type: command.operator.actorType,
+                operator_realm: command.operator.realm,
+                operator_tenant_id: command.operator.tenantId,
+                brand_id: scope.brandId,
                 resolution_outcome: resolutionOutcome,
                 resolution_summary: resolutionSummary,
                 handled_actions: handledActions,
@@ -1779,6 +1857,29 @@ export class VoiceHandoffService {
         };
       },
     );
+
+    if (this.auditService) {
+      await this.auditService.recordAuditLogAsync({
+        auditId: randomUUID(),
+        tenantId: command.operator.tenantId ?? resolvedBrandId,
+        moduleName: "voice_booking",
+        actionName: "return_handoff_to_ai",
+        resourceType: "voice_handoff",
+        resourceId: committed.handoff.handoffId,
+        actorId: operatorId,
+        actorType: "ops_user",
+        newValuesSummary: {
+          voiceSessionId: committed.session.voiceSessionId,
+          handoffId: committed.handoff.handoffId,
+          operatorActorId: operatorId,
+          returnedLeaseEpoch: committed.session.leaseEpoch,
+          resolutionOutcome,
+          simulated,
+        },
+      });
+    }
+
+    return committed;
   }
 
   /**

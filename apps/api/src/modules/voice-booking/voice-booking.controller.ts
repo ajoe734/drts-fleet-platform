@@ -895,9 +895,10 @@ export class VoiceBookingController {
   async returnHandoffToAi(
     @Param("sessionId") sessionId: string,
     @Param("handoffId") handoffId: string,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
     @Body()
     body: {
-      agentId: string;
+      agentId?: string;
       expectedLeaseEpoch: number;
       expectedSessionVersion: number;
       resolutionSummary: string;
@@ -907,14 +908,29 @@ export class VoiceBookingController {
     },
     @Headers("x-request-id") requestId?: string,
   ) {
+    const operatorId = identity?.actorId?.trim() ?? "";
     if (
-      typeof body?.agentId !== "string" ||
-      !body.agentId.trim() ||
-      !Number.isSafeInteger(body.expectedLeaseEpoch) ||
+      !identity ||
+      !operatorId ||
+      identity.realm !== "ops" ||
+      identity.actorType !== "ops_user" ||
+      !Array.isArray(identity.scopes) ||
+      !identity.scopes.includes("callcenter:write")
+    ) {
+      throw new ApiRequestError(
+        403,
+        "VOICE_HANDOFF_OPERATOR_FORBIDDEN",
+        "Returning a handoff to AI requires an authenticated callcenter operator.",
+      );
+    }
+    if (
+      (body?.agentId !== undefined &&
+        (typeof body.agentId !== "string" || !body.agentId.trim())) ||
+      !Number.isSafeInteger(body?.expectedLeaseEpoch) ||
       body.expectedLeaseEpoch < 1 ||
-      !Number.isSafeInteger(body.expectedSessionVersion) ||
+      !Number.isSafeInteger(body?.expectedSessionVersion) ||
       body.expectedSessionVersion < 1 ||
-      typeof body.resolutionSummary !== "string" ||
+      typeof body?.resolutionSummary !== "string" ||
       !body.resolutionSummary.trim() ||
       (body.resolutionOutcome !== undefined &&
         body.resolutionOutcome !== "resolved" &&
@@ -929,6 +945,13 @@ export class VoiceBookingController {
         "Invalid handoff return-to-ai payload.",
       );
     }
+    if (body.agentId !== undefined && body.agentId.trim() !== operatorId) {
+      throw new ApiRequestError(
+        403,
+        "VOICE_HANDOFF_OPERATOR_FORBIDDEN",
+        "Body agentId must match the authenticated callcenter operator.",
+      );
+    }
     const service = this.requireVoiceApplicationDependency(
       this.voiceHandoffService,
       "voiceHandoffService",
@@ -936,7 +959,15 @@ export class VoiceBookingController {
     const result = await service.completeHumanResolutionAndReturnToAi({
       voiceSessionId: sessionId,
       handoffId,
-      agentId: body.agentId,
+      operator: {
+        actorId: operatorId,
+        actorType: identity.actorType,
+        realm: identity.realm,
+        tenantId: identity.tenantId ?? null,
+        principalId: identity.principalId ?? null,
+        scopes: identity.scopes,
+      },
+      ...(body.agentId !== undefined ? { agentId: body.agentId } : {}),
       expectedLeaseEpoch: body.expectedLeaseEpoch,
       expectedSessionVersion: body.expectedSessionVersion,
       resolutionSummary: body.resolutionSummary,
