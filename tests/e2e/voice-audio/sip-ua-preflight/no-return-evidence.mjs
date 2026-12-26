@@ -7,9 +7,9 @@ import { join } from "node:path";
 // The input WAVs are the exact outputs of #3850 audio.make_inputs.
 const pins = {
   pbx_package_sha256:
-    "778615daaa40e3e26dbf7d85e758fb3d6e4b86496fb0458bcd998213c67e54b6",
+    "a3795d4da93e4823d2b787d2b2dcc8b16b03c00abbd103b7a8ae883ef13f95e7",
   pbx_package_manifest_sha256:
-    "be4d453789ac736f162260d6fea869b48a1819c2fe47137fa64c8c924a122958",
+    "6ddc2db44860fddf243ed1123ddce66dac55bfc3875323c78c5d1821b08b3855",
   timerfd_sha256:
     "6f23b7da49173766de39cfb99009ea89a4f59ba22091501624fef0b0b4d2ada9",
 };
