@@ -53,6 +53,6 @@ echo "[full-scenarios-e2e] Running Vitest full-scenario + worker-HTTP E2E suites
 cd "${REPO_ROOT}"
 timeout 240s ./node_modules/.bin/vitest run \
   --reporter=verbose \
-  tests/e2e/voice-audio/full-scenarios/voice-full-scenarios.e2e.test.ts \
-  tests/e2e/voice-audio/full-scenarios/voice-worker-http.e2e.test.ts \
-  tests/e2e/voice-audio/full-scenarios/voice-native-audio-bridge.e2e.test.ts
+  tests/e2e/voice-audio/full-scenarios/voice-full-scenarios.hosted.test.ts \
+  tests/e2e/voice-audio/full-scenarios/voice-worker-http.hosted.test.ts \
+  tests/e2e/voice-audio/full-scenarios/voice-native-audio-bridge.hosted.test.ts

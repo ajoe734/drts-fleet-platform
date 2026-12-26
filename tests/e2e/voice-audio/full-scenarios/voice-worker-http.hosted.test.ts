@@ -2,7 +2,7 @@
  * Real Worker-over-HTTP <-> apps/api VoiceBookingController <-> Real PostGIS 16
  * E2E Suite for AI Voice Customer Service.
  *
- * Unlike `voice-full-scenarios.e2e.test.ts` (which invokes gateway/controller
+ * Unlike `voice-full-scenarios.hosted.test.ts` (which invokes gateway/controller
  * methods in-process), this suite stands up a real localhost HTTP server
  * implementing the exact `apps/api` wire contract (`SnakeCaseInterceptor` via
  * `deepToSnakeCase`, `{ success: true, data }` / `{ error: { code, message } }`

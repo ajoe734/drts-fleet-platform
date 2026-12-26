@@ -2028,6 +2028,26 @@ describe.skipIf(!connectionString)(
           status: 403,
           code: "UNAUTHORIZED_BRAND",
         },
+        {
+          label: "stale expectedSessionVersion",
+          headers: authorizedOpsHeaders,
+          body: {
+            ...validBody,
+            expectedSessionVersion: acked.session.sessionVersion - 1,
+          },
+          status: 409,
+          code: "VOICE_DRAFT_STALE",
+        },
+        {
+          label: "stale expectedLeaseEpoch",
+          headers: authorizedOpsHeaders,
+          body: {
+            ...validBody,
+            expectedLeaseEpoch: acked.session.leaseEpoch - 1,
+          },
+          status: 409,
+          code: "VOICE_SESSION_NOT_OWNER",
+        },
       ];
       for (const tc of rejectionCases) {
         await expect(
@@ -2113,7 +2133,17 @@ describe.skipIf(!connectionString)(
       const afterReplaySession = await h.sessionRepo.findSessionById(
         session.voiceSessionId,
       );
+      expect(afterReplaySession?.controlOwner).toBe("ai");
       expect(afterReplaySession?.leaseEpoch).toBe(leaseAfterReturn);
+      expect(afterReplaySession?.sessionVersion).toBe(
+        returnEnv.data.session.sessionVersion,
+      );
+      const afterReplayHandoffRow = await h.pool.query<{
+        queue_status: string;
+      }>("SELECT queue_status FROM voice.handoff WHERE handoff_id = $1", [
+        handoffRef,
+      ]);
+      expect(afterReplayHandoffRow.rows[0]!.queue_status).toBe("completed");
       expect(await countResolvedEvents(handoffRef)).toBe(1);
 
       // Negative control 2: attempting return-to-ai on a non-connected
