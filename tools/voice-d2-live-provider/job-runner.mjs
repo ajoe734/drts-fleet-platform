@@ -1,8 +1,6 @@
 import { spawn } from "node:child_process";
-import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { connect } from "node:net";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { hostedC07Query, openC07Fixture } from "./c07-fixture.mjs";
 import { createG08Fixture, hostedG08Query } from "./g08-fixture.mjs";
@@ -456,6 +454,7 @@ export async function sendAbortableAudioFrames(
 }
 
 const PART_BYTES = 160;
+const BYTES_PER_MS = PART_BYTES / 20;
 const partsOf = (chunk) =>
   Array.from({ length: Math.ceil(chunk.length / PART_BYTES) }, (_, i) =>
     chunk.subarray(i * PART_BYTES, (i + 1) * PART_BYTES),
@@ -530,7 +529,12 @@ export function r05ReservationGap(env, plannedSessions) {
  *
  * A worker that cannot do it answers /health all the same. /ready tells what
  * its own configuration lets it do (computeVoiceRuntimeReadiness in its
- * server.ts), but not whether the speech service in this Job is running.
+ * server.ts), but not whether it can use the speech service in this Job. So
+ * that gets the worker's own kind of request, without a key and without a text
+ * to speak. `fetch` refuses the same URLs here as there, and trusts the same
+ * certificates. Any answer will do, but one that is the same whatever the
+ * worker asks for: there is nothing at this path, nothing works there now, or
+ * it is elsewhere, where nobody has reserved anything.
  */
 async function findReadbackObstacle(workerPort, env) {
   const signal = AbortSignal.timeout(2_000);
@@ -543,17 +547,17 @@ async function findReadbackObstacle(workerPort, env) {
       ? reason
       : "worker_not_ready";
   }
-  const { hostname, port, protocol } = new URL(env.VOICE_CONFIRMATION_TTS_URL);
-  const socket = connect(
-    Number(port) || (protocol === "https:" ? 443 : 80),
-    hostname,
-  );
-  const reached = await once(socket, "connect", { signal }).then(
-    () => true,
-    () => false,
-  );
-  socket.destroy();
-  return reached ? null : "confirmation_speech_service_unreachable";
+  const speech = await fetch(env.VOICE_CONFIRMATION_TTS_URL, {
+    method: "POST",
+    redirect: "manual",
+    signal,
+  }).catch(() => null);
+  await speech?.body?.cancel();
+  const elsewhere = speech?.status >= 300 && speech.status < 400;
+  const useless = [404, 405, 502, 503, 504].includes(speech?.status);
+  return !speech || elsewhere || useless
+    ? "confirmation_speech_service_unreachable"
+    : null;
 }
 
 /**
@@ -597,10 +601,6 @@ export function createSessionLimit({ reserved, count }) {
   };
 }
 
-// The PBX plays from a queue. When that is empty, a chunk starts with its next
-// tick (ari-loopback-leg.mjs, #maybeStartDrain).
-const PLAYOUT_TICK_MS = 20;
-
 /**
  * Distinguishes authoritative confirmation readbacks from spoken provider
  * prompts so VA-R06 never barges into a readback on its first audible frame
@@ -614,6 +614,10 @@ const PLAYOUT_TICK_MS = 20;
  * session count. Whatever another session plays, flushes or asks the API at
  * the same time neither prompts the caller nor stands for this call's output.
  *
+ * `playback` tells what a media connection plays right now and what waits
+ * behind it (getPlayback in ari-loopback-leg.mjs). Only that can tell what the
+ * caller hears. When a chunk arrived does not.
+ *
  * `maxOutputMs` is how much of the provider's voice was reserved for the call.
  * Whatever the worker plays counts, dropped or not, except the API's own text
  * of a confirmation.
@@ -621,6 +625,7 @@ const PLAYOUT_TICK_MS = 20;
 export function createVaR06SignalRouter({
   bridge,
   caseId = "VA-R06",
+  playback = () => ({ playing: null, queued: [] }),
   maxOutputMs = Infinity,
   signals = new EventTarget(),
   promptQuietMs = 600,
@@ -629,10 +634,6 @@ export function createVaR06SignalRouter({
   let channelId = null;
   // Undefined until bindMedia is called; null while the call has no media.
   let media;
-  // What is still queued for the caller, readbacks included: when it ends, and
-  // when the parts that can be heard are played.
-  let outputEndMs = 0;
-  let audibleOutput = [];
   let providerOutputMs = 0;
   let readbackActive = false;
   let reprepareStarted = false;
@@ -661,10 +662,22 @@ export function createVaR06SignalRouter({
     session_sha256 !== undefined &&
     session_sha256 !== media?.session_sha256;
 
-  const isOutputPlaying = () => {
-    const at = now();
-    audibleOutput = audibleOutput.filter(({ untilMs }) => untilMs > at);
-    return audibleOutput.some(({ fromMs }) => fromMs <= at);
+  /** Which 20ms parts are left of what is being played, this moment's first. */
+  const partsLeft = ({ playing }) => {
+    if (!playing) return [];
+    const played = Math.max(0, now() - playing.startedAtMs) * BYTES_PER_MS;
+    return played < playing.frame.length
+      ? audibleParts(playing.frame).slice(Math.floor(played / PART_BYTES))
+      : [];
+  };
+  const isOutputPlaying = () =>
+    partsLeft(playback(media?.connectionId))[0] === true;
+  const hasOutputLeft = () => {
+    const output = playback(media?.connectionId);
+    return (
+      partsLeft(output).includes(true) ||
+      output.queued.some((frame) => audibleParts(frame).includes(true))
+    );
   };
 
   const cancelPromptTimer = () => {
@@ -735,6 +748,8 @@ export function createVaR06SignalRouter({
      * a pause in it, is not heard.
      */
     isOutputPlaying,
+    /** Some of it can be heard now, or could be later. A flush drops that. */
+    hasOutputLeft,
     /**
      * Listens until the output can be heard. Gives up once none has been
      * queued for as long as it takes to end a prompt.
@@ -742,7 +757,7 @@ export function createVaR06SignalRouter({
     async waitForOutput() {
       let queuedAt = now();
       while (!isOutputPlaying() && now() - queuedAt < promptQuietMs) {
-        if (audibleOutput.length > 0) queuedAt = now();
+        if (hasOutputLeft()) queuedAt = now();
         await new Promise((resolve) => setTimeout(resolve, 5));
       }
     },
@@ -846,8 +861,6 @@ export function createVaR06SignalRouter({
         ariObs.kind === "external_media_flush" &&
         !isOtherConnection(ariObs.connection_id)
       ) {
-        outputEndMs = 0;
-        audibleOutput = [];
         // Real NativeVoiceCallRoute sends FLUSH_MEDIA at the start of every
         // readback; do NOT clear readbackActive here or readback suppression
         // would be disabled while the confirmation is being read aloud.
@@ -876,22 +889,10 @@ export function createVaR06SignalRouter({
           : 160;
       const currentMs = now();
       const audible = typeof payload?.rms === "number" && payload.rms >= 0.01;
-      const parts = payload.audible_parts ?? [audible];
       if (!bridge?.isReadbackPlaying?.(caseId)) {
         providerOutputMs += bytes / 8;
         if (providerOutputMs >= maxOutputMs) emit("output_limit_reached");
       }
-      const startMs =
-        outputEndMs > currentMs ? outputEndMs : currentMs + PLAYOUT_TICK_MS;
-      outputEndMs = startMs + bytes / 8;
-      parts.forEach((heard, i) => {
-        if (!heard) return;
-        const nextMs = startMs + ((i + 1) * PART_BYTES) / 8;
-        audibleOutput.push({
-          fromMs: startMs + (i * PART_BYTES) / 8,
-          untilMs: i === parts.length - 1 ? outputEndMs : nextMs,
-        });
-      });
       if (!notFencedNotified && bridge?.hasOutputNotFenced?.(caseId)) {
         notFencedNotified = true;
         emit("output_not_fenced");
@@ -1303,8 +1304,9 @@ export async function runVaR06ReactiveCaller({
  * The caller waits until the product can be heard, and speaks up then. The
  * interruption is the first audible frame that really went out, and only if
  * `output` (the signal router) says that the product is heard at that moment.
- * That output has to be dropped before the caller's last word is out, and
- * nothing may be heard until the provider begins an answer after that word.
+ * What is left of that output has to be dropped before the caller's last word
+ * is out, and nothing may be heard until the provider begins an answer after
+ * that word.
  *
  * `caseTimeoutMs` is the conversation time reserved for the case, so the call
  * never costs more than that, whatever is still missing. The router does the
@@ -1638,7 +1640,13 @@ async function runJob() {
         carrierEndpointName: carrierEndpoint,
         negotiatedFormat: "ulaw",
       });
-      ariServer.core.on("observation", (ariObs) => {
+      // Whether the worker's command found output that it can drop.
+      let droppedOutput;
+      ariServer.core.on("observation", (row) => {
+        const ariObs =
+          row.kind === "external_media_flush"
+            ? { ...row, dropped_output: droppedOutput }
+            : row;
         bridge.onAriObservation(ariObs);
         activeRouter?.onAriObservation(ariObs);
       });
@@ -1650,6 +1658,9 @@ async function runJob() {
       );
       ariServer.core.handleWorkerMediaFrame = (connectionId, frame) => {
         workerFrame = frame;
+        // The queue is empty once a flush was handled.
+        droppedOutput =
+          typeof frame === "string" ? activeRouter?.hasOutputLeft() : undefined;
         return handleFrame(connectionId, frame);
       };
       ariServer.core.on("outbound_audio", (payload) => {
@@ -1961,6 +1972,7 @@ async function runJob() {
               ? createVaR06SignalRouter({
                   bridge,
                   caseId,
+                  playback: (id) => ariServer.core.getPlayback(id),
                   ...(r05Fixture && {
                     maxOutputMs:
                       EXECUTION_ENVELOPE.perCaseProviderOutputAudioMaxSeconds *

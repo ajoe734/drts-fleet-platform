@@ -1201,7 +1201,13 @@ export function createLiveObservationBridge({
         state.readbackFlushExpected = false;
         return;
       }
-      if (state.callerInterruptedObserved && !state.outputFencedEmitted) {
+      // Nor does one that found nothing left to drop: what the caller had
+      // interrupted was over by itself.
+      if (
+        state.callerInterruptedObserved &&
+        !state.outputFencedEmitted &&
+        ariObs.dropped_output !== false
+      ) {
         state.outputFencedEmitted = true;
         recordEvent({
           case_id: targetCaseId,

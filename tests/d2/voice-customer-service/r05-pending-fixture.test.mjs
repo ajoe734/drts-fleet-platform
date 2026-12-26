@@ -21,7 +21,8 @@
 // vehicle. No provider is contacted, so nothing here is a hosted observation of
 // VA-R05.
 //
-// Run with a PostGIS server, as its superuser, and psql on PATH. Every case
+// Run with a PostGIS server, as its superuser, and psql and openssl on PATH.
+// openssl makes a certificate that is good for one day. Every case
 // makes a database and two logins of its own there, and removes them when it
 // ends, also when it fails. Nothing else on the server is changed:
 //   UV_BOOKING_TEST_DATABASE_URL=postgres://user:password@127.0.0.1:port/db \
@@ -38,12 +39,14 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
+import { createServer as createTlsServer } from "node:https";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { describe } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { runInThisContext } from "node:vm";
+import { AriLoopbackProtocolCore } from "../../../tools/voice-d2-live-provider/ari-loopback-leg.mjs";
 import {
   EXECUTION_ENVELOPE,
   hashOpaqueId,
@@ -649,10 +652,11 @@ test("the flush that starts a confirmation readback is not taken for the fence",
       ask: () => bridge.onApiRequest(present),
       answer: (outcome) =>
         bridge.onApiObservation({ ...present, status_code: 201, outcome }),
-      flush: () => {
+      flush: (dropped_output) => {
         const flush = {
           kind: "external_media_flush",
           connection_id: "connection",
+          dropped_output,
         };
         bridge.onAriObservation(flush);
         router.onAriObservation(flush);
@@ -693,6 +697,16 @@ test("the flush that starts a confirmation readback is not taken for the fence",
     run((on) => (on.ask(), on.answer("rejected"), on.interrupt(), on.flush())),
     1,
     "a refused readback never flushes",
+  );
+  assert.equal(
+    run((on) => (on.interrupt(), on.flush(false))),
+    0,
+    "the output was over by itself",
+  );
+  assert.equal(
+    run((on) => (on.interrupt(), on.flush(false), on.flush(true))),
+    1,
+    "more of it came, and was dropped",
   );
 });
 
@@ -1428,59 +1442,134 @@ test("a confirmation may be read aloud only at a cost that is reserved", () => {
   }
 });
 
+test("the job's PBX tells what it plays, and what still waits behind it", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const [ariUsername, ariPassword] = ["user", "password"];
+  const core = new AriLoopbackProtocolCore({ ariUsername, ariPassword });
+  const { body } = core.handleAriHttpRequest({
+    method: "POST",
+    path: "/ari/channels/externalMedia",
+    authHeader: `Basic ${btoa(`${ariUsername}:${ariPassword}`)}`,
+  });
+  const connectionId = body.channelvars.MEDIA_WEBSOCKET_CONNECTION_ID;
+  const send = (frame) => core.handleWorkerMediaFrame(connectionId, frame);
+  const [first, second, third] = [320, 160, 80].map((bytes) =>
+    new Uint8Array(bytes).fill(0x10),
+  );
+  const nothing = { playing: null, queued: [] };
+  const plays = (at, playing, queued) => {
+    t.mock.timers.tick(at - Date.now());
+    const now = core.getPlayback(connectionId);
+    assert.deepEqual(
+      [now.playing?.startedAtMs, now.playing?.frame, now.queued],
+      [playing?.[0], playing?.[1], queued],
+      `at ${at}`,
+    );
+  };
+  assert.deepEqual(core.getPlayback("nobody's"), nothing);
+  send(first);
+  send(second);
+  send("START_MEDIA_BUFFERING");
+  send("STOP_MEDIA_BUFFERING 00000000-0000-4000-8000-000000000001");
+  send(third);
+  plays(0, null, [first, second, third]);
+  plays(20, [20, first], [second, third]);
+  plays(59, [20, first], [second, third]);
+  plays(60, [60, second], [third]);
+  plays(80, [80, third], []);
+  plays(90, null, []);
+  // Dropped, by a flush or with the line, whether it was being played or not.
+  for (const drop of [
+    () => send("FLUSH_MEDIA"),
+    () => core.closeMediaConnection(connectionId),
+  ]) {
+    send(first);
+    send(second);
+    t.mock.timers.tick(20);
+    assert.equal(core.getPlayback(connectionId).playing.frame, first);
+    drop();
+    assert.deepEqual(core.getPlayback(connectionId), nothing);
+    t.mock.timers.tick(100);
+    assert.deepEqual(core.getPlayback(connectionId), nothing);
+  }
+});
+
 test("output is heard only while it is played, not while it is queued or pauses", async () => {
   let clock = 0;
+  let output = { playing: null, queued: [] };
   const router = createVaR06SignalRouter({
     caseId: CASE_ID,
     now: () => clock,
     promptQuietMs: 40,
+    playback: () => output,
   });
-  const play = (...frames) =>
-    router.onAriOutboundAudio({
-      bytes: frames.length * 160,
-      rms: 0.2,
-      audible_parts: audibleParts(Buffer.concat(frames)),
-    });
   const quiet = new Uint8Array(160).fill(0xff);
+  const queue = (...frames) => {
+    const { playing, queued } = output;
+    output = { playing, queued: [...queued, Buffer.concat(frames)] };
+  };
+  const dequeue = () => {
+    const [frame, ...queued] = output.queued;
+    output = { playing: { frame, startedAtMs: clock }, queued };
+  };
   /** When it is heard, in steps of 10ms from now on. */
-  const heardAt = (until) => {
+  const heardFor = (ms) => {
     const times = [];
-    for (const start = clock; clock < start + until; clock += 10) {
+    for (const start = clock; clock < start + ms; clock += 10) {
       if (router.isOutputPlaying()) times.push(clock - start);
     }
     return times;
   };
-  // The PBX begins at its next tick, 20ms later.
-  play(quiet, quiet, sounding(), quiet, sounding());
-  play(sounding());
-  assert.deepEqual(heardAt(200), [60, 70, 100, 110, 120, 130]);
+  assert.deepEqual([heardFor(20), router.hasOutputLeft()], [[], false]);
+
+  // It arrived long ago. That does not mean that anybody has heard it.
+  queue(quiet, quiet, sounding(), quiet, sounding());
+  queue(sounding(), sounding().subarray(80));
+  assert.deepEqual([heardFor(500), router.hasOutputLeft()], [[], true]);
+  dequeue();
+  assert.deepEqual(heardFor(100), [40, 50, 80, 90]);
+  // Its time is over, and the next one is late.
+  assert.deepEqual([heardFor(60), router.hasOutputLeft()], [[], true]);
+  dequeue();
+  assert.deepEqual(heardFor(100), [0, 10, 20]);
+  assert.equal(router.hasOutputLeft(), false);
+
+  // Of a chunk that ends in silence, nothing is left once the voice is over.
+  queue(sounding(), quiet, quiet);
+  dequeue();
+  assert.equal(router.hasOutputLeft(), true);
+  assert.deepEqual([heardFor(20), router.hasOutputLeft()], [[0, 10], false]);
+  queue(quiet, quiet);
+  assert.equal(router.hasOutputLeft(), false);
   assert.deepEqual(
     audibleParts(new Uint8Array(200).fill(0x10).fill(0xff, 160)),
     [true, false],
   );
-
-  // What was dropped before its turn came is never heard.
-  play(quiet, quiet, sounding());
-  assert.deepEqual(heardAt(40), []);
-  router.onAriObservation({ kind: "external_media_flush" });
-  assert.deepEqual(heardAt(100), []);
+  // The clock was set back in between.
+  output.queued = [Buffer.concat([sounding(), quiet])];
+  dequeue();
+  clock -= 10;
+  assert.equal(router.isOutputPlaying(), true);
 
   // The caller listens for as long as something is queued, and a little more.
-  clock = 0;
-  const wait = (done) => {
-    const ticking = setInterval(() => (clock += 2), 1);
-    return router.waitForOutput().then(() => {
-      clearInterval(ticking);
-      done(clock, router.isOutputPlaying());
-    });
+  const wait = async (step) => {
+    clock = 0;
+    const ticking = setInterval(() => step((clock += 2)), 1);
+    await router.waitForOutput();
+    clearInterval(ticking);
+    return clock;
   };
-  play(...Array.from({ length: 10 }, () => quiet), sounding(), sounding());
-  await wait((at, playing) => {
-    assert.ok(playing && at >= 220, `${at}`);
+  output = { playing: null, queued: [sounding()] };
+  let dequeuedAt;
+  const heardAt = await wait((at) => {
+    if (at < 220 || dequeuedAt) return;
+    dequeuedAt = at;
+    dequeue();
   });
-  clock = 0;
-  router.onAriObservation({ kind: "external_media_flush" });
-  await wait((at, playing) => assert.ok(!playing && at >= 40, `${at}`));
+  assert.ok(router.isOutputPlaying() && heardAt >= dequeuedAt, `${heardAt}`);
+  output = { playing: null, queued: [quiet] };
+  const gaveUpAt = await wait(() => {});
+  assert.ok(!router.isOutputPlaying() && gaveUpAt >= 40, `${gaveUpAt}`);
   router.dispose();
 });
 
@@ -1488,7 +1577,13 @@ test("only this call's own media can prompt, be interrupted or be fenced", () =>
   let clock = 0;
   const now = () => clock;
   const bridge = createLiveObservationBridge({ now, startedAtMs: 0 });
-  const router = createVaR06SignalRouter({ bridge, caseId: CASE_ID, now });
+  const played = {};
+  const router = createVaR06SignalRouter({
+    bridge,
+    caseId: CASE_ID,
+    now,
+    playback: (id) => played[id] ?? { playing: null, queued: [] },
+  });
   const heard = [];
   for (const type of [
     "output_fenced",
@@ -1502,8 +1597,11 @@ test("only this call's own media can prompt, be interrupted or be fenced", () =>
   const audio = (connectionId) => {
     bridge.onAriOutboundAudio?.({ connectionId, bytes: 160, rms: 0.2 });
     router.onAriOutboundAudio({ connectionId, bytes: 160, rms: 0.2 });
+    const playing = { frame: sounding(), startedAtMs: clock };
+    played[connectionId] = { playing, queued: [] };
   };
   const flush = (connection_id) => {
+    delete played[connection_id];
     const event = { kind: "external_media_flush", connection_id };
     bridge.onAriObservation(event);
     router.onAriObservation(event);
@@ -1527,7 +1625,7 @@ test("only this call's own media can prompt, be interrupted or be fenced", () =>
   // Before the call has its media, whatever is heard belongs to another call.
   router.bindMedia(null);
   audio("other");
-  clock += 20;
+  clock += 10;
   assert.equal(router.isOutputPlaying(), false);
 
   router.bindMedia({ connectionId: "own", sessionId: "own-session" });
@@ -1539,12 +1637,12 @@ test("only this call's own media can prompt, be interrupted or be fenced", () =>
   bridge.onMediaConnected({ caseId: CASE_ID, connectionId: "own" });
   audio("other");
   answer("other-session");
-  clock += 20;
+  clock += 10;
   assert.deepEqual(heard, []);
   assert.equal(router.isOutputPlaying(), false);
 
   audio("own");
-  clock += 20;
+  clock += 10;
   assert.deepEqual(heard, ["provider_audible_frame"]);
   assert.equal(router.isOutputPlaying(), true);
   interrupt();
@@ -2184,6 +2282,7 @@ const HOSTED_TRANSPORT = "providers/native-voice/hosted-native-websocket.js";
 // decide: which tool comes next, once it heard the caller say certain words.
 // R05_TEST_WORKER names what is different while the operation is open.
 const WORKER = `
+import { randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { appendFileSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -2350,6 +2449,21 @@ async function answerCall(channelId, dnis) {
   };
   media.onclose = end;
   ends.set(channelId, end);
+  /** Resolves once the PBX has played all that was sent so far. */
+  const playedAll = () => new Promise((resolve) => {
+    const id = randomUUID();
+    media.addEventListener("message", ({ data }) => {
+      if (data === "MEDIA_BUFFERING_COMPLETED " + id) resolve();
+    });
+    media.send("START_MEDIA_BUFFERING");
+    media.send("STOP_MEDIA_BUFFERING " + id);
+  });
+  /** Resolves when the caller speaks up. */
+  const callerSpeaks = () => new Promise((resolve) =>
+    media.addEventListener("message", ({ data }) => {
+      if (typeof data !== "string" && new Uint8Array(data).some((byte) => byte !== 0xff))
+        resolve(true);
+    }));
   source.emit("media.started", { sessionId, format: "ulaw" });
   source.emit("media.ready", { sessionId });
   source.emit("call.media_attached", { sessionId });
@@ -2382,19 +2496,19 @@ async function answerCall(channelId, dnis) {
           response: { id: responseId, metadata, status: "completed", output: [item] },
         });
       });
-    const say = async (ms) => {
+    const say = async (ms, step = 200, every = 100) => {
       const number = ++sequence;
       const responseId = (speaking = "resp_" + number);
       begin(responseId);
       await sleep(50);
       // Ahead of the playout, as a provider sends it.
-      for (let at = 0; at < ms && speaking === responseId; at += 200) {
-        saidLast = voiceOf(number, Math.min(200, ms - at));
+      for (let at = 0; at < ms && speaking === responseId; at += step) {
+        saidLast = voiceOf(number, Math.min(step, ms - at));
         receive("response.output_audio.delta", {
           response_id: responseId, item_id: responseId, output_index: 0,
           content_index: 0, delta: Buffer.from(saidLast).toString("base64"),
         });
-        await sleep(100);
+        await sleep(every);
       }
       if (speaking !== responseId) return;
       speaking = null;
@@ -2480,6 +2594,37 @@ async function answerCall(channelId, dnis) {
           // Both in one chunk, which is loud enough as a whole.
           media.send(Buffer.concat([silence(800), voiceOf(0, 200)]));
           return say(3000);
+        case "speaks after a silence, 10ms at a time": {
+          packets(silence(1600), 80).forEach((part) => media.send(part));
+          // Whoever speaks up before the silence is over has heard nothing.
+          const tooEarly = Promise.race([callerSpeaks(), playedAll()]);
+          void say(3000);
+          if (await tooEarly) await hangUp();
+          return;
+        }
+        case "drops speech that waits behind many small packets":
+          // A tenth of a second in all. The PBX needs a timer for each, though.
+          packets(silence(100), 1).forEach((part) => media.send(part));
+          await say(200);
+          await sleep(200);
+          return media.send("FLUSH_MEDIA");
+        case "drops its output only when that is over":
+        case "drops its output only when nothing but silence is left": {
+          deaf = true;
+          // Never far ahead of what is played.
+          void say(20_000, 20, 20);
+          await once(source, "flushed");
+          const id = speaking;
+          speaking = null;
+          receive("response.done", { response: { id, status: "cancelled" } });
+          const over = playedAll();
+          // Most of it is still queued then.
+          if (wrong.includes("silence"))
+            packets(silence(2000), 160).forEach((part) => media.send(part));
+          await over;
+          deaf = false;
+          return media.send("FLUSH_MEDIA");
+        }
         case "drops speech that nobody heard yet":
           media.send(silence(800));
           media.send(voice(200));
@@ -2678,6 +2823,7 @@ async function startApi(h, { onPending, refuseAdmissions = false } = {}) {
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "null");
       if (pathname === "/speech") {
         // Not of the API: a synthesiser that costs nothing.
+        if (!body) return answer(400, {});
         readAloud.push(body.input);
         return res.end(speech24kHz());
       }
@@ -4027,6 +4173,8 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
   for (const [worker, heardAfterMs] of [
     // The caller has to wait for it: what is queued cannot be interrupted.
     ["speaks after a silence", 800],
+    // Each packet is played a little late, so a lot of them take much longer.
+    ["speaks after a silence, 10ms at a time", 1_600],
     // The new answer may be a readback, and nothing else.
     ["asks the question again at once", 0],
     ["asks for a tool while the caller speaks", 0],
@@ -4062,11 +4210,22 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
       chain: [ACCEPTED],
       stop: "nothing_to_interrupt",
     },
-    {
-      worker: "drops speech that nobody heard yet",
+    ...[
+      "drops speech that nobody heard yet",
+      "drops speech that waits behind many small packets",
+    ].map((worker) => ({
+      worker,
       chain: [ACCEPTED],
       stop: "nothing_to_interrupt",
-    },
+    })),
+    ...[
+      "drops its output only when that is over",
+      "drops its output only when nothing but silence is left",
+    ].map((worker) => ({
+      worker,
+      chain: [ACCEPTED, INTERRUPTED],
+      stop: "output_not_fenced",
+    })),
     ...[
       "plays old output after the caller's last word",
       "plays old output and drops that as well",
@@ -4267,6 +4426,107 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
           );
         }
       }),
+  );
+  /** A speech service of the job's own, and what it was asked. */
+  async function withSpeech(tls, run) {
+    const asked = [];
+    const handler = async (req, res) => {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const body = Buffer.concat(chunks).toString("utf8");
+      asked.push({ key: req.headers.authorization, body });
+      const [, status] = /^\/answers-(\d+)$/.exec(req.url) ?? [];
+      if (status) {
+        return res.writeHead(status, { location: "/speech" }).end();
+      }
+      if (!body) return res.writeHead(400).end();
+      res.end(speech24kHz());
+    };
+    const server = tls ? createTlsServer(tls, handler) : createServer(handler);
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      await run(`127.0.0.1:${server.address().port}`, asked);
+    } finally {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  }
+  /** For 127.0.0.1, until tomorrow. Nobody trusts it unless told to. */
+  function makeCertificate(dir) {
+    const [key, cert] = ["key.pem", "cert.pem"].map((name) => join(dir, name));
+    const { status, stderr } = spawnSync("openssl", [
+      ...["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1"],
+      ...["-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1"],
+      ...["-keyout", key, "-out", cert],
+    ]);
+    assert.equal(status, 0, `${stderr}`);
+    return { file: cert, key: readFileSync(key), cert: readFileSync(cert) };
+  }
+  // Something listens at each of these addresses, but the worker could not have
+  // it read anything aloud. It is not told the key, nor given a text.
+  onProduct(
+    "job-runner calls nobody when the speech service cannot be used where it is said to be",
+    () =>
+      withProduct(async ({ h, dir, serviceFile }) => {
+        const refuse = async (url, asked, answers) => {
+          const job = await refused("confirmation_speech_service_unreachable", {
+            h,
+            dir,
+            serviceFile,
+            readback: { VOICE_CONFIRMATION_TTS_URL: url },
+          });
+          assert.deepEqual(
+            [job.synthesized, job.admitted, job.readAloud],
+            [0, 0, 0],
+            url,
+          );
+          assert.deepEqual(
+            asked.splice(0),
+            answers ? [{ key: undefined, body: "" }] : [],
+            url,
+          );
+        };
+        await withSpeech(null, async (host, asked) => {
+          await refuse(`https://${host}/speech`, asked);
+          await refuse(`http://test@${host}/speech`, asked);
+          for (const status of [404, 405, 503, 307]) {
+            await refuse(`http://${host}/answers-${status}`, asked, true);
+          }
+        });
+        await withSpeech(makeCertificate(dir), async (host, asked) => {
+          await refuse(`https://${host}/speech`, asked);
+          await refuse(`http://${host}/speech`, asked);
+        });
+      }),
+  );
+  onProduct("job-runner has a speech service used that it can trust", () =>
+    withProduct(async ({ h, dir, serviceFile }) => {
+      const { file, ...tls } = makeCertificate(dir);
+      await withSpeech(tls, async (host, asked) => {
+        const job = await runJob({
+          h,
+          dir,
+          serviceFile,
+          readback: {
+            VOICE_CONFIRMATION_TTS_URL: `https://${host}/speech`,
+            NODE_EXTRA_CA_CERTS: file,
+          },
+        });
+        const row = job.rows[CASE_ID];
+        assert.deepEqual(
+          [row.status, job.chain, job.boot.fixture_gaps],
+          ["pass", CHAIN, {}],
+          row.reason,
+        );
+        const [check, ...readAloud] = asked;
+        assert.deepEqual(check, { key: undefined, body: "" });
+        assert.equal(readAloud.length, 4);
+        for (const { key, body } of readAloud) {
+          assert.equal(key, "Bearer synthetic");
+          assert.ok(JSON.parse(body).input);
+        }
+      });
+    }),
   );
   // Its configuration, or the speech service, keeps the worker from reading
   // aloud. It is alive all the same.
