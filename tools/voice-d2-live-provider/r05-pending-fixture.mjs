@@ -261,16 +261,12 @@ export function createR05PendingFixture({
   let channel = null;
   let replacement = null;
   let agedExpiry = null;
-  let hold = null;
+  let staging = null;
+  let released = null;
   let disposed = false;
 
   const wait = () => new Promise((resolve) => setTimeout(resolve, pollMs));
   const callBindings = () => ({ account, channel });
-  const releaseHold = async () => {
-    const held = hold;
-    hold = null;
-    await held?.session.rollback();
-  };
 
   async function restoreEvidence() {
     if (!replacement || agedExpiry === null) return false;
@@ -286,6 +282,46 @@ export function createR05PendingFixture({
       })
       .catch(() => null);
     return restored === replacement.expires;
+  }
+
+  async function arrangePending(proposalSha256) {
+    const found = await database
+      .query(findReplacement, callBindings())
+      .catch(() => null);
+    if (!found || hashOpaqueId(found.proposal) !== proposalSha256) {
+      return false;
+    }
+    replacement = found;
+    const { session, operation, intent, pickup, expires } = found;
+    const pgSession = database.openSession({ session, operation, intent });
+    try {
+      if ((await pgSession.ask(holdReplacement)) === 1) {
+        agedExpiry = await database.query(agePickup, {
+          ...callBindings(),
+          session,
+          pickup,
+          current: expires,
+        });
+      }
+    } catch {
+      agedExpiry = null;
+    }
+    if (agedExpiry === null) {
+      await pgSession.rollback();
+      return false;
+    }
+    const deadline = Date.now() + holdTimeoutMs;
+    const cancelOneStatement = async () => {
+      while (!disposed && Date.now() < deadline) {
+        if ((await pgSession.ask(cancelBlockedStatement)) > 0) return;
+        await wait();
+      }
+    };
+    // The lock must not outlive the one statement it is for.
+    released = cancelOneStatement()
+      .catch(() => {})
+      .then(() => pgSession.rollback());
+    return true;
   }
 
   return {
@@ -311,47 +347,11 @@ export function createR05PendingFixture({
      * of no other, will be left open.
      */
     async stagePending(proposalSha256) {
-      if (!channel || disposed || replacement) return false;
-      const found = await database
-        .query(findReplacement, callBindings())
-        .catch(() => null);
-      if (!found || hashOpaqueId(found.proposal) !== proposalSha256) {
-        return false;
-      }
-      replacement = found;
-      const { session, operation, intent, pickup, expires } = found;
-      const pgSession = database.openSession({ session, operation, intent });
-      hold = { session: pgSession, interrupted: Promise.resolve(false) };
-      try {
-        if ((await pgSession.ask(holdReplacement)) !== 1) {
-          await releaseHold();
-          return false;
-        }
-        agedExpiry = await database.query(agePickup, {
-          ...callBindings(),
-          session,
-          pickup,
-          current: expires,
-        });
-      } catch {
-        agedExpiry = null;
-      }
-      if (agedExpiry === null) {
-        await releaseHold();
-        return false;
-      }
-      const deadline = Date.now() + holdTimeoutMs;
-      hold.interrupted = (async () => {
-        let cancelled = 0;
-        while (!disposed && cancelled === 0 && Date.now() < deadline) {
-          cancelled = await pgSession.ask(cancelBlockedStatement);
-          if (cancelled === 0) await wait();
-        }
-        return cancelled === 1;
-      })().catch(() => false);
-      // The lock must not outlive the one statement it is for.
-      void hold.interrupted.then(releaseHold);
-      return true;
+      if (!channel || disposed || replacement || staging) return false;
+      staging = arrangePending(proposalSha256);
+      const arranged = await staging;
+      staging = null;
+      return arranged;
     },
 
     restoreEvidence,
@@ -396,8 +396,8 @@ export function createR05PendingFixture({
     /** Lets go of the lock and gives the call its evidence back. */
     async dispose() {
       disposed = true;
-      await hold?.interrupted;
-      await releaseHold();
+      await staging;
+      await released;
       if (agedExpiry !== null) await restoreEvidence();
     },
   };

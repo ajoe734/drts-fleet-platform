@@ -94,7 +94,7 @@ async function call({ answers = {}, fixture = {}, caller = {} } = {}) {
     tool("present_confirmation", { proposal_ref_sha256: proposal });
     emit("readback_completed");
   };
-  const pending = (row = {}) => {
+  const leftOpen = (row = {}) =>
     tool("respond_to_confirmation", {
       proposal_ref_sha256: "replacement",
       outcome: "pending",
@@ -103,9 +103,11 @@ async function call({ answers = {}, fixture = {}, caller = {} } = {}) {
       operation_ref_sha256: hashOpaqueId("operation"),
       ...row,
     });
+  const pending = (row) => {
+    leftOpen(row);
     emit("provider_audible_frame");
   };
-  const events = { emit, tool, committed, presented, pending };
+  const events = { emit, committed, presented, leftOpen, pending };
   const steps = {
     requestFirst: () => presented("original"),
     confirmFirst: committed,
@@ -201,6 +203,12 @@ test("the caller stops at the first thing that is missing and says nothing more"
       "confirmFirst",
     ],
     [
+      "the reserved time ran out while waiting for a vehicle",
+      { fixture: { waitForAssignedOriginal: () => new Promise(() => {}) } },
+      "timeout",
+      "confirmFirst",
+    ],
+    [
       "the pending state could not be arranged",
       { fixture: { stagePending: no } },
       "fixture_unavailable",
@@ -234,6 +242,19 @@ test("the caller stops at the first thing that is missing and says nothing more"
         answers: {
           confirmReplacement: ({ pending }) =>
             pending({ proposal_ref_sha256: "other" }),
+        },
+      },
+      "timeout",
+      "confirmReplacement",
+    ],
+    [
+      "the product says nothing that could be interrupted",
+      {
+        answers: {
+          confirmReplacement: ({ emit, leftOpen }) => {
+            emit("provider_audible_frame");
+            leftOpen();
+          },
         },
       },
       "timeout",
@@ -867,6 +888,31 @@ test(
         assert.deepEqual(await call.snapshot(), untouched);
         assert.equal(await fixture.stagePending(proposal), false);
 
+        // So does a call that ends while the pending answer is being arranged,
+        // even if the lock takes its time to go.
+        const cut = createR05PendingFixture({
+          database: {
+            ...database,
+            openSession: (bindings) => {
+              const pgSession = database.openSession(bindings);
+              return {
+                ...pgSession,
+                rollback: async () => {
+                  await new Promise((resolve) => setTimeout(resolve, 500));
+                  await pgSession.rollback();
+                },
+              };
+            },
+          },
+          account: ACCOUNT,
+        });
+        cut.bindChannel("channel");
+        const staging = cut.stagePending(proposal);
+        await cut.dispose();
+        assert.equal(await locksHeld(h), 0);
+        assert.equal(await staging, true);
+        assert.deepEqual(await call.snapshot(), untouched);
+
         // The lock gives up by itself as well.
         const brief = createR05PendingFixture({
           database,
@@ -1057,6 +1103,12 @@ const events = new WebSocket(env.VOICE_PBX_ARI_WS_BASE_URL + "/ari/events?" +
     app: env.VOICE_PBX_STASIS_APP_NAME,
     api_key: env.VOICE_PBX_ARI_USERNAME + ":" + env.VOICE_PBX_ARI_PASSWORD,
   }));
+// "dies" leaves the job's sockets half open, as a crashed worker does.
+if (env.R05_TEST_WORKER !== "dies")
+  process.once("SIGTERM", () => {
+    events.onclose = () => process.exit(0);
+    events.close();
+  });
 events.onmessage = ({ data }) => {
   const event = JSON.parse(data);
   if (event.type === "StasisStart" && event.args.length === 2)
@@ -1264,13 +1316,15 @@ test(
         [CASE_ID]: "operation_not_open",
       });
 
-      // The database is there, but Gemini's connections are not reserved.
+      // The database is there, but Gemini's connections are not reserved. The
+      // report names every case although the worker dies at the end.
       const gemini = await runJob({
         h,
         dir,
         serviceFile,
         provider: "gemini_live",
         cases: `VA-R01,${CASE_ID},VA-R06`,
+        worker: "dies",
       });
       assert.deepEqual(
         Object.values(gemini.rows).map(({ case_id, status, reason }) => [

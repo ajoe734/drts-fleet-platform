@@ -1864,7 +1864,7 @@ function evaluateLateTerminalReceipt(
     [terminalAnswer, ...(terminalAnswer.related_operations ?? [])].some(
       (stated) =>
         sameDigest(stated, accepted, "operation_ref_sha256") &&
-        stated.operation_status === finalRead.state,
+        stated.operation_status === "succeeded",
     );
   const passed = terminalOk && (!requirePersistedOperation || persistedOk);
 

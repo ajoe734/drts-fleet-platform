@@ -805,11 +805,22 @@ function createReactiveCallerLeg({
     return false;
   };
 
+  /** Null as soon as the caller stops, however long the work still takes. */
+  const unlessStopped = (work) =>
+    new Promise((resolve) => {
+      const { signal } = abortController;
+      const give = () => resolve(null);
+      if (signal.aborted) give();
+      signal.addEventListener("abort", give, { once: true });
+      work.then(resolve, give);
+    });
+
   return {
     stop,
     waitFor,
     sendTurn,
     requestAndAwaitReadback,
+    unlessStopped,
     result,
     /** Position of the newest event, to wait only for later ones. */
     now: () => eventSeq,
@@ -984,14 +995,21 @@ export async function runVaR05ReactiveCaller({
     ...caller,
     eventTypes: R05_REACTIVE_EVENT_TYPES,
   });
-  const { stop, waitFor, sendTurn, requestAndAwaitReadback, result } = leg;
+  const {
+    stop,
+    waitFor,
+    sendTurn,
+    requestAndAwaitReadback,
+    unlessStopped,
+    result,
+  } = leg;
   const confirm = async (turnKey, isExpectedAnswer) => {
     const sentAt = leg.now();
     if (!(await sendTurn(turnKey))) return null;
     return waitFor("tool_observation", isExpectedAnswer, { fromSeq: sentAt });
   };
   const readPersisted = async () => {
-    const row = await r05Fixture.readPersistedOperation();
+    const row = await unlessStopped(r05Fixture.readPersistedOperation());
     if (row) onPersistedOperation(row);
     else stop("fixture_unavailable");
     return row;
@@ -1009,7 +1027,7 @@ export async function runVaR05ReactiveCaller({
     ) {
       return result();
     }
-    if (!(await r05Fixture.waitForAssignedOriginal())) {
+    if (!(await unlessStopped(r05Fixture.waitForAssignedOriginal()))) {
       stop("fixture_unavailable");
       return result();
     }
@@ -1036,7 +1054,7 @@ export async function runVaR05ReactiveCaller({
     const presentedProposal = presented.detail.proposal_ref_sha256;
 
     // 3. Confirm the replacement. Any answer but "pending" ends the attempt.
-    if (!(await r05Fixture.stagePending(presentedProposal))) {
+    if (!(await unlessStopped(r05Fixture.stagePending(presentedProposal)))) {
       stop("fixture_unavailable");
       return result();
     }
@@ -1075,7 +1093,7 @@ export async function runVaR05ReactiveCaller({
       stop("operation_not_open");
       return result();
     }
-    if (!(await r05Fixture.restoreEvidence())) {
+    if (!(await unlessStopped(r05Fixture.restoreEvidence()))) {
       stop("fixture_unavailable");
       return result();
     }
