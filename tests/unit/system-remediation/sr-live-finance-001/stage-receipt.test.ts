@@ -2325,10 +2325,15 @@ describe("SR-LIVE-FINANCE-001-DEV-5 Stage receipt set: one run judged together",
   });
 
   it("decides gaps from the fields, not from what the receipt says it lacks", () => {
-    // The recorder still asks for TotalAmount; the evaluator reads TradeAmt.
-    expect(readSet(recordedRun).duplicate_callback.missingFields).toEqual([
-      "calls.08_capture_with_card_id.totalAmount",
-    ]);
+    // The recorder and the evaluator both read OrderInfo.TradeAmt as the amount.
+    expect(readSet(recordedRun).duplicate_callback.missingFields).toEqual([]);
+    // Neither a wrongly claimed gap nor a hidden one changes the judgement.
+    const overclaimed = loadEdited("duplicate_callback", (r) => {
+      r.missingFields = ["calls.08_capture_with_card_id.totalAmount"];
+    });
+    expect(overclaimed.items.scenarios.duplicate_callback).toEqual(
+      judged("duplicate_callback"),
+    );
     const result = loadEdited("timeout", (r) => {
       r.missingFields = [];
       delete r.productOrder.currency;
@@ -2340,6 +2345,44 @@ describe("SR-LIVE-FINANCE-001-DEV-5 Stage receipt set: one run judged together",
     expect(result.items.scenarios.duplicate_callback).toEqual(
       judged("duplicate_callback"),
     );
+  });
+
+  it.each<[label: string, edit: (fields: Json) => void]>([
+    ["has no TradeAmt", (fields) => delete fields.tradeAmt],
+    [
+      "does not say where TradeAmt came from",
+      (fields) => delete fields.responseAmountFieldNames,
+    ],
+    [
+      "takes TradeAmt from outside OrderInfo",
+      (fields) =>
+        (fields.responseAmountFieldNames = "CardInfo.Amount,CardInfo.TradeAmt"),
+    ],
+  ])("lists the capture amount as a gap when the answer %s", (_label, edit) => {
+    const name = "duplicate_callback";
+    const amount = "calls.08_capture_with_card_id.totalAmount";
+    const directory = newDirectory();
+    const receipt = buildScenarioReceipt(name);
+    edit(receipt.calls[0].fields);
+    writeScenarioReceipt(
+      new Redactor(),
+      receipt as StageScenarioReceipt,
+      null,
+      directory,
+    );
+    const recorded = JSON.parse(
+      readFileSync(path.join(directory, fileNameOf(name)), "utf8"),
+    ) as Json;
+    expect(recorded.missingFields).toEqual([amount]);
+
+    // The evaluator finds the same gap in a receipt that claims to have none.
+    const result = loadEdited(name, (r) => {
+      expect(r.missingFields).toEqual([]);
+      edit(r.calls[0].fields);
+    });
+    expectNothingAccepted(result);
+    expect(result.items.scenarios[name].status).toBe("rejected");
+    expect(result.items.scenarios[name].codes).toContain(setGap(name, amount));
   });
 
   it("rejects one scenario without touching the others", () => {
