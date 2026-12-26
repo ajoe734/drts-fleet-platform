@@ -672,6 +672,7 @@ export async function openCall({
     }, "negotiation_timeout");
     ready = true;
     const state = peer.state;
+    const baseline = { content: state.content, audioProfile: negotiated };
     let booking;
     return Object.freeze({
       runId,
@@ -687,7 +688,7 @@ export async function openCall({
           system,
           directory,
           profile,
-          baseline: { content: state.content, audioProfile: negotiated },
+          baseline,
           signal,
         });
         return booking.booked;
@@ -697,7 +698,7 @@ export async function openCall({
         return booking.verifyDispatch(signal);
       },
       audioProfile: () => negotiated,
-      content: () => state.content,
+      content: () => structuredClone(baseline.content),
       profile: () => sessionProfile(state),
       async diagnose(signal) {
         check();

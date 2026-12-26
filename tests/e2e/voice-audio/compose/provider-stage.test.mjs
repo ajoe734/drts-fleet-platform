@@ -176,7 +176,7 @@ async function withSession(kind, exercise) {
   async function connect() {
     const socket = createConnection({
       host: "127.0.0.1",
-      port: peer.port ?? 18094,
+      port: peer.port,
     });
     sockets.push(socket);
     let expired = false;
@@ -213,7 +213,6 @@ async function withSession(kind, exercise) {
   } finally {
     for (const socket of sockets) socket.destroy();
     await peer.close();
-    await new Promise((resolve) => setTimeout(resolve, 25));
     if (peer.open) assert.equal(peer.open(), 0);
     else assert.equal(peer.state.peer.stats().open, 0);
   }
@@ -283,4 +282,56 @@ test("a new booking dialogue connection must also match the original baseline", 
     );
     assert.equal(peer.state.failed, true);
   });
+});
+
+test("an activated provider rejects a tool change disguised as a VAD hold", async () => {
+  await withSession("provider", async ({ peer, session, baseline, update }) => {
+    assert.equal(await update(session), "session.updated");
+    peer.state.content.tools[0].parameters.type = "array";
+    peer.activate();
+    const { input } = session.audio;
+    input.turn_detection.create_response = false;
+    assert.equal(
+      await update({ type: "realtime", audio: { input }, tools: [] }),
+      undefined,
+    );
+    assert.equal(peer.state.failed, true);
+    assert.deepEqual(peer.state.content, baseline);
+  });
+});
+
+test("booking rejects drift on the first dialogue acknowledgement", async () => {
+  await withSession("booking", async ({ session, peer, update }) => {
+    session.instructions += " drift";
+    assert.equal(await update(session), undefined);
+    assert.equal(peer.state.failed, true);
+    assert.equal(peer.state.ready, false);
+  });
+});
+
+test("input-only answer transcription cannot replace the booking dialogue", async () => {
+  await withSession(
+    "booking",
+    async ({ peer, session, connect, update, checks }) => {
+      assert.equal(await update(session), "session.updated");
+      const second = await connect();
+      assert.equal(
+        await second({
+          type: "realtime",
+          audio: {
+            input: {
+              format: session.audio.input.format,
+              turn_detection: null,
+              transcription: { model: "synthetic" },
+            },
+          },
+        }),
+        "session.updated",
+      );
+      assert.equal(checks(), 1);
+      assert.equal(peer.state.ready, true);
+      assert.equal(await second(session), undefined);
+      assert.equal(peer.state.failed, true);
+    },
+  );
 });

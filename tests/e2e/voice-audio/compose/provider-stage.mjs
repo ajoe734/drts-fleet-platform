@@ -2,6 +2,7 @@
 // model crosses the boundary. The transport does not forward auth headers or
 // open the provider URL. The peer lives in the same network-less namespace.
 import { once } from "node:events";
+import { isDeepStrictEqual } from "node:util";
 import { createConnection, createServer } from "node:net";
 import { createInterface } from "node:readline";
 
@@ -55,11 +56,41 @@ export function sessionContent(session, formatTime) {
       suffix,
     );
   if (
+    !lines.join("\n").trim() ||
     !parts ||
     formatTime(new Date(parts[1] + "T" + parts[2] + ":00+08:00")) !== suffix
   )
     return;
   return { instructions: lines.join("\n"), tools: session.tools };
+}
+
+const pcmu = (format) => isDeepStrictEqual(format, { type: "audio/pcmu" });
+
+// Both isolated peers echo the update, including partial updates. The Worker
+// toggles create_response while collecting an answer. Only that exact patch
+// can inherit the previously acknowledged instructions, tools and output.
+function dialogueSession(update, first) {
+  const input = update?.audio?.input;
+  if (update?.type !== "realtime" || !pcmu(input?.format))
+    throw Error("session_drift");
+  if (pcmu(update.audio.output?.format)) return update;
+  const create_response = input.turn_detection?.create_response;
+  const detection = first?.audio.input.turn_detection;
+  if (
+    !detection ||
+    typeof create_response !== "boolean" ||
+    !isDeepStrictEqual(update, {
+      type: "realtime",
+      audio: {
+        input: {
+          format: first.audio.input.format,
+          turn_detection: { ...detection, create_response },
+        },
+      },
+    })
+  )
+    throw Error("session_drift");
+  return first;
 }
 
 // This is a deterministic session, even though the wire and the Worker's
@@ -75,8 +106,8 @@ export function sessionProfile({ profile, model, session, socket, peer }) {
     !profile.matchesModel(model) ||
     !profile.matchesProtocol("ga") ||
     session?.type !== "realtime" ||
-    session.audio?.input?.format?.type !== "audio/pcmu" ||
-    session.audio?.output?.format?.type !== "audio/pcmu"
+    !pcmu(session.audio?.input?.format) ||
+    !pcmu(session.audio?.output?.format)
   )
     return;
   return {
@@ -95,20 +126,37 @@ export async function listenProvider({
   tools,
   formatTime,
   cutReturn = false,
+  listenPort = port,
 }) {
   const { createProviderDouble } =
     await import("../asterisk/isolated/provider-double.mjs");
   const peer = createProviderDouble({ reply: true });
-  const state = { profile, peer, tools, outputBytes: 0 };
+  let first, baseline;
+  const state = {
+    profile,
+    peer,
+    tools,
+    outputBytes: 0,
+    get content() {
+      return structuredClone(baseline);
+    },
+    get session() {
+      return structuredClone(first);
+    },
+  };
   let transport;
   let pending = [];
   let bytes = 0;
   const server = createServer((socket) => {
-    socket.on("error", () => socket.destroy());
-    if (state.socket) {
+    const fail = () => {
       state.failed = true;
-      return socket.destroy();
-    }
+      pending = null;
+      transport?.close();
+      state.socket?.destroy();
+      socket.destroy();
+    };
+    socket.on("error", fail);
+    if (state.socket) return fail();
     state.socket = socket;
     const write = (data) => socket.write(data + "\n");
     socket.on("close", () => {
@@ -127,6 +175,7 @@ export async function listenProvider({
             write("open");
           });
           transport.addEventListener("message", ({ data }) => {
+            if (state.failed) return;
             // Use the existing double's VAD and response framing. The first
             // smoke step calls the read-only knowledge tool on this wire.
             const reply = JSON.parse(data);
@@ -139,12 +188,24 @@ export async function listenProvider({
               state.outputBytes += Buffer.from(reply.delta, "base64").length;
               if (cutReturn) return;
             }
-            tools.hook("message", data);
             if (reply.type === "session.created") state.id = reply.session.id;
             if (reply.type === "session.updated") {
-              state.session = reply.session;
-              state.content = sessionContent(reply.session, formatTime);
+              try {
+                const session = dialogueSession(reply.session, first);
+                const content = sessionContent(session, formatTime);
+                if (
+                  !content ||
+                  !sessionProfile({ ...state, session }) ||
+                  (baseline && !isDeepStrictEqual(content, baseline))
+                )
+                  return fail();
+                first ??= session;
+                baseline ??= content;
+              } catch {
+                return fail();
+              }
             }
+            tools.hook("message", data);
             write(data);
           });
           return;
@@ -158,14 +219,14 @@ export async function listenProvider({
         tools.hook("sent", data);
         transport.send(data);
       } catch {
-        state.failed = true;
-        socket.destroy();
+        fail();
       }
     });
   });
-  server.listen(port, host);
+  server.listen(listenPort, host);
   await once(server, "listening");
   return {
+    port: server.address().port,
     state,
     activate() {
       if (
@@ -224,6 +285,7 @@ export async function listenBooking({
   makeTools,
   profile,
   checkSession,
+  listenPort = port,
 }) {
   const { startProviderPeer } =
     await import("../faults/isolated/provider-peer.mjs");
@@ -238,21 +300,25 @@ export async function listenBooking({
   const sockets = new Map();
   const tools = { events: [], failures: [] };
   const state = { tools, notes, ready: false };
+  const fail = () => {
+    state.failed = true;
+    state.ready = false;
+    for (const socket of sockets.keys()) socket.destroy();
+  };
   const server = createServer((socket) => {
+    if (state.failed) return socket.destroy();
     sockets.set(socket, null);
     const collector = makeTools();
     const observe = (direction, frame) => {
       const at = collector.events.length;
       collector.hook(direction, frame);
       tools.events.push(...collector.events.slice(at));
-      if (collector.failures.length) state.failed = true;
+      if (collector.failures.length) fail();
     };
     let ws,
+      first,
+      transcription = false,
       main = false;
-    const fail = () => {
-      state.failed = true;
-      socket.destroy();
-    };
     socket.on("error", fail);
     socket.once("close", () => {
       observe("close");
@@ -261,12 +327,18 @@ export async function listenBooking({
     });
     createInterface({ input: socket }).on("line", (data) => {
       try {
+        if (state.failed) return;
         if (ws) {
           observe("sent", data);
           return ws.send(data);
         }
         const hello = JSON.parse(data);
-        if (!key || hello.key !== key || !profile.matchesModel(hello.model))
+        if (
+          !key ||
+          hello.key !== key ||
+          !profile.matchesModel(hello.model) ||
+          !profile.matchesProtocol("ga")
+        )
           return fail();
         main = !state.opened;
         state.opened = true;
@@ -282,11 +354,44 @@ export async function listenBooking({
         ws.onclose = () => socket.end();
         ws.onmessage = ({ data: frame }) => {
           try {
+            if (state.failed) return;
             const event = JSON.parse(frame);
-            if (main && !state.ready && event.type === "session.updated") {
-              checkSession(event.session);
-              state.ready = true;
+            if (event.type === "session.updated") {
+              const update = event.session;
+              const input = update?.audio?.input;
+              // openai-answer-transcript.ts uses an auxiliary input-only
+              // socket. It must never become a dialogue or supply its tools.
+              if (transcription) return fail();
+              if (
+                !main &&
+                !first &&
+                input?.turn_detection === null &&
+                pcmu(input.format) &&
+                input.transcription?.model &&
+                isDeepStrictEqual(update, {
+                  type: "realtime",
+                  audio: {
+                    input: {
+                      format: input.format,
+                      turn_detection: null,
+                      transcription: input.transcription,
+                    },
+                  },
+                })
+              ) {
+                transcription = true;
+              } else {
+                const session = dialogueSession(update, first);
+                checkSession(session);
+                first ??= session;
+                if (main) state.ready = true;
+              }
             }
+            if (
+              (!first || transcription) &&
+              event.type === "response.function_call_arguments.done"
+            )
+              return fail();
             observe("message", frame);
             socket.write(frame + "\n");
           } catch {
@@ -299,18 +404,30 @@ export async function listenBooking({
     });
   });
   try {
-    server.listen(port, host);
+    server.listen(listenPort, host);
     await once(server, "listening");
   } catch (error) {
     await peer.close();
     throw error;
   }
   return {
+    port: server.address().port,
     state,
     open: () => sockets.size + peer.open(),
     async close() {
+      // Closing the WebSocket server can resolve before the upgraded sockets'
+      // close handlers. Wait for both sides before reporting cleanup.
+      const closed = [
+        ...sockets.keys(),
+        ...peer.sessions
+          .filter((session) => !session.closed)
+          .map((session) => session.connection.socket),
+      ].map(
+        (socket) => new Promise((resolve) => socket.once("close", resolve)),
+      );
       for (const socket of sockets.keys()) socket.destroy();
       await Promise.all([
+        ...closed,
         peer.close(),
         new Promise((resolve) => server.close(resolve)),
       ]);
