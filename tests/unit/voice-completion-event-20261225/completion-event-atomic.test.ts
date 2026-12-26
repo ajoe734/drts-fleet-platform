@@ -110,8 +110,11 @@ function makeSingleEffectHarness(options: SingleEffectHarnessOptions) {
   const now = new Date().toISOString();
   const expiresAt = new Date(Date.now() + 300_000).toISOString();
 
-  const payload: Record<string, unknown> = options.payload ?? {
-    bookingRef: DEFAULT_ORDER_ID,
+  const payload: Record<string, unknown> = {
+    ...(options.payload ?? { bookingRef: DEFAULT_ORDER_ID }),
+    ...(options.effect === "create_booking"
+      ? { scopeOwner: { brandId: DEFAULT_BRAND_ID, operatingUnitId: null } }
+      : {}),
   };
   const payloadHash = computePayloadHash(payload);
 

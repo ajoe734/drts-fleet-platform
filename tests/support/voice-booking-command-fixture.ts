@@ -10,6 +10,7 @@ export function voiceCommandFixture() {
   const now = new Date().toISOString();
   const expiry = new Date(Date.now() + 120_000).toISOString();
   const scopeId = randomUUID();
+  const brandId = `test-brand-${scopeId}`;
   const callId = randomUUID();
   const checkpointId = randomUUID();
   const playbackId = randomUUID();
@@ -32,6 +33,7 @@ export function voiceCommandFixture() {
   const snapshot: {
     bookingRequirements: BookingRequirements;
     bookingQualification: BookingQualification;
+    scopeOwner: { brandId: string; operatingUnitId: string | null };
   } = {
     bookingRequirements: {
       passengerCount: 2,
@@ -71,6 +73,7 @@ export function voiceCommandFixture() {
         reasonMessages: [],
       },
     },
+    scopeOwner: { brandId, operatingUnitId: null },
   };
   const request: CommitVoiceBooking = {
     voiceSessionId: randomUUID(),
@@ -84,7 +87,7 @@ export function voiceCommandFixture() {
     controlCutoff: { mediaEpoch: 0, controlSequence: 1 },
   };
   const authority = {
-    brandId: `test-brand-${scopeId}`,
+    brandId,
     resourceScopeId: scopeId,
     providerAccountId: "test-provider",
     actorId: "voice-principal",
