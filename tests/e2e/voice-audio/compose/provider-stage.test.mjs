@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { createConnection } from "node:net";
+import { createInterface } from "node:readline";
 import {
   createProviderStageFactory,
+  listenBooking,
+  listenProvider,
   sessionContent,
   sessionProfile,
 } from "./provider-stage.mjs";
@@ -121,4 +125,162 @@ test("an open deterministic socket and acknowledged GA session must agree with t
     { profile: { ...profile, matchesProtocol: () => false } },
   ])
     assert.equal(sessionProfile({ ...state, ...drift }), undefined);
+});
+
+// The peer, native projection and clock formatter are real. Only the
+// Worker's end of the local socket is driven by this test.
+async function withSession(kind, exercise) {
+  const modules = isolatedSystem.loadProduct().loadCallModules();
+  const formatTime = modules.formatTaipeiCurrentTimeContext;
+  const instructions = (time) =>
+    modules.buildMainDialogueSystemInstructions(() => new Date(time));
+  const session = {
+    type: "realtime",
+    instructions: instructions("2026-12-31T15:59:59Z"),
+    tools: [{ name: "resolve_location", parameters: { type: "object" } }],
+    audio: {
+      input: {
+        format: { type: "audio/pcmu" },
+        turn_detection: { type: "server_vad", create_response: true },
+      },
+      output: { format: { type: "audio/pcmu" } },
+    },
+  };
+  const baseline = structuredClone(sessionContent(session, formatTime));
+  const profile = modules.resolveWorkerProfile({
+    NODE_ENV: "test",
+    VOICE_NATIVE_ROUTE_ENABLED: "true",
+    VOICE_NATIVE_PROVIDER: "openai_realtime",
+    VOICE_NATIVE_REALTIME_API_KEY: "synthetic",
+  });
+  const now = () => Math.floor(performance.now());
+  const makeTools = () =>
+    modules.createNativeToolEvidenceConnection("openai", now);
+  const settings = { key: "isolated", profile, listenPort: 0 };
+  let checks = 0;
+  const peer =
+    kind === "provider"
+      ? await listenProvider({ ...settings, formatTime, tools: makeTools() })
+      : await listenBooking({
+          ...settings,
+          clips: [],
+          script: {},
+          now,
+          makeTools,
+          checkSession(update) {
+            checks++;
+            assert.deepEqual(sessionContent(update, formatTime), baseline);
+          },
+        });
+  const sockets = [];
+  async function connect() {
+    const socket = createConnection({
+      host: "127.0.0.1",
+      port: peer.port ?? 18094,
+    });
+    sockets.push(socket);
+    let expired = false;
+    socket.setTimeout(5000, () => {
+      expired = true;
+      socket.destroy();
+    });
+    const it = createInterface({ input: socket })[Symbol.asyncIterator]();
+    const read = async () => {
+      const line = await it.next();
+      assert.equal(expired, false, "peer timed out");
+      return line.value;
+    };
+    const send = (value) => socket.write(JSON.stringify(value) + "\n");
+    send({ key: settings.key, model: "gpt-realtime" });
+    assert.equal(await read(), "open");
+    assert.equal(JSON.parse(await read()).type, "session.created");
+    return async (update) => {
+      send({ type: "session.update", session: update });
+      const ack = await read();
+      return ack && JSON.parse(ack).type;
+    };
+  }
+  try {
+    await exercise({
+      peer,
+      session,
+      baseline,
+      connect,
+      update: await connect(),
+      checks: () => checks,
+      nextTime: instructions("2026-12-31T16:00:00Z"),
+    });
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await peer.close();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    if (peer.open) assert.equal(peer.open(), 0);
+    else assert.equal(peer.state.peer.stats().open, 0);
+  }
+}
+
+for (const kind of ["provider", "booking"]) {
+  for (const [field, change] of [
+    ["instructions", (s) => (s.instructions = "DRIFT\n" + s.instructions)],
+    ["tool parameters", (s) => (s.tools[0].parameters.type = "array")],
+    ["input format", (s) => (s.audio.input.format.type = "audio/pcm")],
+    ["output format", (s) => (s.audio.output.format.type = "audio/pcma")],
+  ])
+    test(`${kind} stops on acknowledged-session drift in ${field}`, async () => {
+      await withSession(kind, async ({ peer, session, baseline, update }) => {
+        assert.equal(await update(session), "session.updated");
+        change(session);
+        const reply = await update(session);
+        if (kind === "provider") {
+          assert.deepEqual(peer.state.content, baseline);
+          assert.throws(() => peer.activate(), /unconfirmed_session/);
+        } else assert.equal(peer.state.ready, false);
+        assert.equal(peer.state.failed, true);
+        assert.equal(reply, undefined);
+      });
+    });
+
+  test(`${kind} permits a verified clock rollover and input-only VAD hold and release`, async () => {
+    await withSession(
+      kind,
+      async ({ peer, session, baseline, nextTime, update, checks }) => {
+        assert.equal(await update(session), "session.updated");
+        assert.equal(
+          await update({ ...session, instructions: nextTime }),
+          "session.updated",
+        );
+        for (const create_response of [false, true]) {
+          const input = structuredClone(session.audio.input);
+          input.turn_detection.create_response = create_response;
+          assert.equal(
+            await update({ type: "realtime", audio: { input } }),
+            "session.updated",
+          );
+        }
+        if (kind === "provider") {
+          assert.deepEqual(peer.state.content, baseline);
+          peer.activate();
+        } else {
+          assert.equal(checks(), 4);
+          assert.equal(peer.state.ready, true);
+        }
+        assert.ok(!peer.state.failed);
+      },
+    );
+  });
+}
+
+test("a new booking dialogue connection must also match the original baseline", async () => {
+  await withSession("booking", async ({ peer, session, connect, update }) => {
+    assert.equal(await update(session), "session.updated");
+    const second = await connect();
+    assert.equal(
+      await second({
+        ...session,
+        instructions: "DRIFT\n" + session.instructions,
+      }),
+      undefined,
+    );
+    assert.equal(peer.state.failed, true);
+  });
 });
