@@ -702,9 +702,10 @@ describe("V18 respond_to_confirmation after a valid order pre-read", () => {
       expect(finalize).not.toHaveBeenCalled();
       expect(h.repository.bindIntentResource).not.toHaveBeenCalled();
       expect(h.repository.upsertCallResourceLink).not.toHaveBeenCalled();
-      expect(h.repository.appendApplicationEvent).not.toHaveBeenCalledWith(
-        expect.objectContaining({ eventType: `${effect}_completed` }),
-      );
+      for (const [event] of vi.mocked(h.repository.appendApplicationEvent).mock
+        .calls) {
+        expect(event?.eventType).not.toBe(`${effect}_completed`);
+      }
     },
   );
 
@@ -755,7 +756,14 @@ describe("V18 respond_to_confirmation after a valid order pre-read", () => {
       );
       expect(h.repository.appendApplicationEvent).toHaveBeenCalledWith(
         expect.objectContaining({ eventType: `${effect}_completed` }),
+        h.confirmationTx,
       );
+      const completedCalls = vi
+        .mocked(h.repository.appendApplicationEvent)
+        .mock.calls.filter(
+          ([event]) => event?.eventType === `${effect}_completed`,
+        );
+      expect(completedCalls).toHaveLength(1);
     },
   );
 });
