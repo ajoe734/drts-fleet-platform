@@ -7146,11 +7146,7 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
       } finally {
         vi.restoreAllMocks();
       }
-      expect(realReadbackMoney).toEqual({
-        status: "failed",
-        error: "card_declined",
-        retryable: false,
-      });
+      expect(realReadbackMoney).toEqual({ status: "unknown" });
       expect(records[0]!.httpStatus).toBe(200);
       expect(records[0]!.transCode).toBe(1);
       expect(records[0]!.responseVerified).toBe(true);
@@ -7162,13 +7158,12 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
         readbackCount: 1,
         now: new Date(0),
       });
-      expect(disp.status).toBe("manual_recovery");
-      expect(disp.nextOperation).toBeNull();
-      expect(disp.error).toBe("card_declined");
+      expect(disp.status).toBe("failed");
+      expect(disp.nextOperation).toBe("readback");
+      expect(disp.error).toBe("unknown");
 
-      // Counterexample 1: verified rtnCode=null, tradeStatus="2" cannot claim resolved_captured_via_readback,
-      // and verified {} (missing tradeStatus) cannot claim resolved_failed_via_readback;
-      // while rtnCode=null, tradeStatus="2" as unresolved_readback_pending records source ambiguity
+      // Counterexample 1: verified rtnCode=null, tradeStatus="2" cannot claim resolved_captured_via_readback
+      // or resolved_failed_via_readback; as unresolved_readback_pending it is unambiguously unknown.
       const ce1 = buildSyntheticBundle();
       const t1 = ce1.scenarios[2]!;
       t1.timeoutResolution = "resolved_captured_via_readback";
@@ -7223,11 +7218,11 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
         { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
       );
       expect(ambiguousNullRtnReport.offlineCorrelationPassed).toBe(true);
-      expect(ambiguousNullRtnReport.missingEvidence).toContain(
+      expect(ambiguousNullRtnReport.missingEvidence).not.toContain(
         "capture_readback_trade_status_source_unrecorded_by_masker",
       );
 
-      // Positive control 1: verified rtnCode=null, tradeStatus="2" honestly reported as resolved_failed_via_readback
+      // Counterexample 1b: verified rtnCode=null, tradeStatus="2" claimed as resolved_failed_via_readback is rejected
       const pos1 = buildSyntheticBundle();
       const tp = pos1.scenarios[2]!;
       tp.timeoutResolution = "resolved_failed_via_readback";
@@ -7256,13 +7251,13 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
           },
         }),
       ];
-      expect(
-        evaluateSrLiveFinanceEvidence(pos1, {
-          expectedCandidateSha: CURRENT_CANDIDATE_SHA,
-        }).offlineCorrelationPassed,
-      ).toBe(true);
+      const pos1Report = evaluateSrLiveFinanceEvidence(pos1, {
+        expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+      });
+      expect(pos1Report.offlineCorrelationPassed).toBe(false);
+      expect(pos1Report.rejectionCodes).toContain("pax_source_call_mismatch");
 
-      // Counterexample 2: verified empty {} initial capture claimed as timeout unknown
+      // Positive control 2: verified empty {} initial capture (rtnCode=null) is indeterminate timeout unknown
       const ce2 = buildSyntheticBundle();
       ce2.scenarios[2]!.calls = [
         {
@@ -7284,10 +7279,9 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
       const ce2Report = evaluateSrLiveFinanceEvidence(ce2, {
         expectedCandidateSha: CURRENT_CANDIDATE_SHA,
       });
-      expect(ce2Report.offlineCorrelationPassed).toBe(false);
-      expect(ce2Report.rejectionCodes).toContain("pax_source_call_mismatch");
+      expect(ce2Report.offlineCorrelationPassed).toBe(true);
 
-      // Positive control 2: verified empty {} initial capture in declined scenario -> card_declined
+      // Counterexample 2: verified empty {} initial capture (rtnCode=null) claimed as declined card_declined is rejected
       const pos2 = buildSyntheticBundle();
       pos2.scenarios[1]!.calls = [
         {
@@ -7306,11 +7300,11 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
           error: null,
         },
       ];
-      expect(
-        evaluateSrLiveFinanceEvidence(pos2, {
-          expectedCandidateSha: CURRENT_CANDIDATE_SHA,
-        }).offlineCorrelationPassed,
-      ).toBe(true);
+      const pos2Report = evaluateSrLiveFinanceEvidence(pos2, {
+        expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+      });
+      expect(pos2Report.offlineCorrelationPassed).toBe(false);
+      expect(pos2Report.rejectionCodes).toContain("pax_source_call_mismatch");
     });
   });
 
@@ -8629,11 +8623,7 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
           TotalAmount: 85,
         },
       );
-      expect(dCapRun.result).toEqual({
-        status: "failed",
-        error: "card_declined",
-        retryable: false,
-      });
+      expect(dCapRun.result).toEqual({ status: "unknown" });
 
       const tMtn = deriveEcpayMerchantTradeNo(
         `pax:capture:${TIMEOUT_ORDER_ID}`,
@@ -8647,27 +8637,32 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
           TotalAmount: 85,
         },
       );
-      expect(tReadRun.result).toEqual({
-        status: "failed",
-        error: "card_declined",
-        retryable: false,
-      });
+      expect(tReadRun.result).toEqual({ status: "unknown" });
       const disp = captureDisposition(PAX_STAGE_CAPTURE_POLICY, {
         result: tReadRun.result,
         attemptCount: 1,
         readbackCount: 1,
         now: new Date(0),
       });
-      expect(disp.status).toBe("manual_recovery");
-      expect(disp.nextOperation).toBeNull();
+      expect(disp.status).toBe("failed");
+      expect(disp.nextOperation).toBe("readback");
 
-      // Honest d and t with TradeNo-missing RtnCode=1 pass
-      const honestMissingTradeNo = buildSyntheticBundle();
-      const d = honestMissingTradeNo.scenarios[1]!;
+      // Claiming declined/card_declined or resolved_failed_via_readback from TradeNo-missing RtnCode=1 is rejected
+      const claimedDeclined = buildSyntheticBundle();
+      const d = claimedDeclined.scenarios[1]!;
       d.paymentOutcome.tradeNo_sha12 = null;
       d.calls = dCapRun.records as unknown as Record<string, unknown>[];
+      const claimedDeclinedReport = evaluateSrLiveFinanceEvidence(
+        claimedDeclined,
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(claimedDeclinedReport.offlineCorrelationPassed).toBe(false);
+      expect(claimedDeclinedReport.rejectionCodes).toContain(
+        "pax_source_call_mismatch",
+      );
 
-      const t = honestMissingTradeNo.scenarios[2]!;
+      const claimedFailedReadback = buildSyntheticBundle();
+      const t = claimedFailedReadback.scenarios[2]!;
       t.timeoutResolution = "resolved_failed_via_readback";
       t.paymentOutcome.status = "failed";
       t.paymentOutcome.errorCode = "card_declined";
@@ -8696,6 +8691,24 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
           },
           error: null,
         },
+        ...(tReadRun.records as unknown as Record<string, unknown>[]),
+      ];
+      const claimedFailedReport = evaluateSrLiveFinanceEvidence(
+        claimedFailedReadback,
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(claimedFailedReport.offlineCorrelationPassed).toBe(false);
+      expect(claimedFailedReport.rejectionCodes).toContain(
+        "pax_source_call_mismatch",
+      );
+
+      // Honest unresolved_readback_pending (unknown) with TradeNo-missing RtnCode=1 readback passes offline correlation
+      const honestMissingTradeNo = buildSyntheticBundle();
+      const tu = honestMissingTradeNo.scenarios[2]!;
+      tu.paymentOutcome.readbackCount = 1;
+      tu.paymentOutcome.tradeNo_sha12 = null;
+      tu.calls = [
+        t.calls[0]!,
         ...(tReadRun.records as unknown as Record<string, unknown>[]),
       ];
       const honestReport = evaluateSrLiveFinanceEvidence(honestMissingTradeNo, {
@@ -9080,7 +9093,9 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
       const uOk1 = await runRecordedUnbind(1);
       expect(uOk1.unbound).toBe(true);
       const uOk252 = await runRecordedUnbind(10100252);
-      expect(uOk252.unbound).toBe(true);
+      expect(uOk252.unbound).toBe(false);
+      const uFail5100088 = await runRecordedUnbind(5100088);
+      expect(uFail5100088.unbound).toBe(false);
 
       const makeValidControllerUnbindBundle = () => {
         const b = buildSyntheticBundle();
@@ -9112,20 +9127,34 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
         return b;
       };
 
-      // Positive control: valid controller unbind with rtnCode 1 and rtnCode 10100252
-      for (const rec of [uOk1.records, uOk252.records]) {
-        const okB = makeValidControllerUnbindBundle();
-        okB.scenarios[0]!.steps![0]!.startedAt = rec[0]!.startedAt;
-        okB.scenarios[0]!.steps![0]!.finishedAt = recordsFinishIso(rec);
-        okB.scenarios[0]!.calls = [
-          makeCaptureCall(okB.scenarios[0]!),
+      // Positive control: valid controller unbind with rtnCode 1 only
+      const okB = makeValidControllerUnbindBundle();
+      okB.scenarios[0]!.steps![0]!.startedAt = uOk1.records[0]!.startedAt;
+      okB.scenarios[0]!.steps![0]!.finishedAt = recordsFinishIso(uOk1.records);
+      okB.scenarios[0]!.calls = [
+        makeCaptureCall(okB.scenarios[0]!),
+        ...(uOk1.records as unknown as Record<string, unknown>[]),
+      ];
+      expect(
+        evaluateSrLiveFinanceEvidence(okB, {
+          expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+        }).offlineCorrelationPassed,
+      ).toBe(true);
+
+      // Counterexamples: controller unbind claiming success with rtnCode 10100252 or 5100088 must be rejected
+      for (const rec of [uOk252.records, uFail5100088.records]) {
+        const badUnbind = makeValidControllerUnbindBundle();
+        badUnbind.scenarios[0]!.steps![0]!.startedAt = rec[0]!.startedAt;
+        badUnbind.scenarios[0]!.steps![0]!.finishedAt = recordsFinishIso(rec);
+        badUnbind.scenarios[0]!.calls = [
+          makeCaptureCall(badUnbind.scenarios[0]!),
           ...(rec as unknown as Record<string, unknown>[]),
         ];
-        expect(
-          evaluateSrLiveFinanceEvidence(okB, {
-            expectedCandidateSha: CURRENT_CANDIDATE_SHA,
-          }).offlineCorrelationPassed,
-        ).toBe(true);
+        const badRep = evaluateSrLiveFinanceEvidence(badUnbind, {
+          expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+        });
+        expect(badRep.offlineCorrelationPassed).toBe(false);
+        expect(badRep.rejectionCodes).toContain("pax_source_call_mismatch");
       }
 
       // Counterexamples: single-field mutations on passed 10_unbind_stage_card
@@ -10252,7 +10281,7 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
         httpStatus: 200,
         transCode: 1,
         transMsg: null,
-        rtnCode: 10100252,
+        rtnCode: 1,
         rtnMsg: null,
         responseVerified: true,
         fields: {},
@@ -10265,7 +10294,7 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
         }).offlineCorrelationPassed,
       ).toBe(false);
 
-      // Positive control 3: 09 before 10 with rtnCode=10100252 passes
+      // Positive control 3: 09 before 10 with rtnCode=1 passes
       const ordered = structuredClone(outOfOrder);
       ordered.scenarios[0]!.calls = [
         makeCaptureCall(ordered.scenarios[0]!),
@@ -10277,6 +10306,23 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
           expectedCandidateSha: CURRENT_CANDIDATE_SHA,
         }).offlineCorrelationPassed,
       ).toBe(true);
+
+      // Counterexample: 09 before 10 with unbind rtnCode=10100252 is still rejected
+      const ordered252 = structuredClone(outOfOrder);
+      ordered252.scenarios[0]!.calls = [
+        makeCaptureCall(ordered252.scenarios[0]!),
+        ...refundCalls,
+        {
+          ...unbindCall,
+          rtnCode: 10100252,
+          startedAt: "2026-12-13T00:00:03.000Z",
+        },
+      ];
+      expect(
+        evaluateSrLiveFinanceEvidence(ordered252, {
+          expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+        }).offlineCorrelationPassed,
+      ).toBe(false);
     });
   });
 
@@ -12563,7 +12609,7 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
         "RtnCode",
       );
 
-      // Counterexample 2: inner payload { RtnCode: 1 } only -> service/controller returns failed without method
+      // Counterexample 2: inner payload { RtnCode: 1 } only -> service/controller returns unknown without method
       const onlyRtnCodeEnv = buildEcpayEnvelope({
         merchantId,
         hashKey,
@@ -12576,7 +12622,7 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
       )) as {
         data: { status: string; method?: unknown };
       };
-      expect(onlyRtnRes.data.status).toBe("failed");
+      expect(onlyRtnRes.data.status).toBe("unknown");
       expect(onlyRtnRes.data.method).toBeUndefined();
       const diagOnlyRtn = diagnoseEnvelopeVerification({
         raw: JSON.stringify(onlyRtnCodeEnv),
@@ -15412,6 +15458,7 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
       const runPreSubmitProcessOrder = async (opts: {
         methodActive: boolean;
         hasPriorDecline: boolean;
+        priorFailure?: "card_declined" | "invalid_method" | null;
       }) => {
         let fetchCount = 0;
         let finishedDecision: Record<string, unknown> | null = null;
@@ -15460,7 +15507,14 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
                     readbackCount: 0,
                     operationId: "op-r14-f6",
                   }),
-                  hasPriorDeclineForMethod: async () => opts.hasPriorDecline,
+                  ...(opts.priorFailure !== undefined
+                    ? {
+                        getPriorFailureForMethod: async () => opts.priorFailure,
+                      }
+                    : {
+                        hasPriorDeclineForMethod: async () =>
+                          opts.hasPriorDecline,
+                      }),
                   finish: async (
                     _claim: unknown,
                     decision: Record<string, unknown>,
@@ -15507,6 +15561,12 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
           methodActive: true,
           hasPriorDecline: true,
           expectedError: "card_declined" as const,
+        },
+        {
+          methodActive: true,
+          hasPriorDecline: true,
+          priorFailure: "invalid_method" as const,
+          expectedError: "invalid_method" as const,
         },
       ]) {
         const res = await runPreSubmitProcessOrder(spec);
@@ -15558,8 +15618,7 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
           httpStatus: 200,
           transCode: 1,
           transMsg: null,
-          rtnCode:
-            spec.expectedError === "invalid_method" ? 10100058 : 10100001,
+          rtnCode: spec.expectedError === "invalid_method" ? 5100088 : 10100001,
           rtnMsg: "Declined",
           responseVerified: true,
           fields: {
@@ -22286,6 +22345,281 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
         expect(rejected.offlineCorrelationPassed).toBe(false);
         expect(JSON.stringify(rejected)).not.toContain(SYNTHETIC_MOBILE);
       }
+    });
+  });
+
+  describe("PAX-PAYMENT-CORE-20261009-DEV-7: 5100088, 10100252, contradictory decline fields & 10300066 readback", () => {
+    const makeDeclineCall = (
+      mtn: string,
+      rtnCode: number,
+      rtnMsg: string,
+    ): Record<string, unknown> => ({
+      step: "08_capture_with_card_id",
+      endpoint: "/Merchant/CreatePaymentWithCardID",
+      host: new URL(ECPAY_STAGE_BASE_URL).host,
+      startedAt: "2026-12-13T00:00:00.000Z",
+      durationMs: 10,
+      httpStatus: 200,
+      transCode: 1,
+      transMsg: "Success!",
+      rtnCode,
+      rtnMsg,
+      responseVerified: true,
+      fields: {
+        merchantTradeNo_sha12: mtn,
+        totalAmount: "85",
+      },
+      error: null,
+    });
+
+    it("requires /40262 auto-unbound codes (5100088, 10100251, 10100255, 10100256) -> invalid_method and decline codes (10100252, 10100254, 10100248) -> card_declined consistently", () => {
+      for (const [rtnCode, rtnMsg, rightErr, wrongErr] of [
+        [
+          5100088,
+          "The BindCard does not exist.",
+          "invalid_method",
+          "card_declined",
+        ],
+        [
+          10100251,
+          "卡片已失效，系統已自動解綁，請客戶重新綁卡後再交易",
+          "invalid_method",
+          "card_declined",
+        ],
+        [
+          10100255,
+          "卡片已失效，系統已自動解綁，請客戶重新綁卡後再交易",
+          "invalid_method",
+          "card_declined",
+        ],
+        [
+          10100256,
+          "卡片已失效，系統已自動解綁，請客戶重新綁卡後再交易",
+          "invalid_method",
+          "card_declined",
+        ],
+        [10100252, "額度不足", "card_declined", "invalid_method"],
+        [
+          10100254,
+          "請聯繫發卡行確認交易限制",
+          "card_declined",
+          "invalid_method",
+        ],
+        [
+          10100248,
+          "請客戶聯繫發卡行確認原因",
+          "card_declined",
+          "invalid_method",
+        ],
+      ] as const) {
+        const okBundle = buildSyntheticBundle();
+        const okDeclined = okBundle.scenarios[1]!;
+        okDeclined.paymentOutcome.errorCode = rightErr;
+        okDeclined.paymentOutcome.tradeNo_sha12 = null;
+        okDeclined.calls = [
+          makeDeclineCall(
+            okDeclined.paymentOutcome.merchantTradeNo_sha12!,
+            rtnCode,
+            rtnMsg,
+          ),
+        ];
+        const okReport = evaluateSrLiveFinanceEvidence(okBundle, {
+          expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+        });
+        expect(okReport.offlineCorrelationPassed).toBe(true);
+        expect(okReport.liveAcceptancePassed).toBe(false);
+
+        const badBundle = structuredClone(okBundle);
+        badBundle.scenarios[1]!.paymentOutcome.errorCode = wrongErr;
+        const badReport = evaluateSrLiveFinanceEvidence(badBundle, {
+          expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+        });
+        expect(badReport.offlineCorrelationPassed).toBe(false);
+        expect(badReport.rejectionCodes).toContain("pax_source_call_mismatch");
+      }
+    });
+
+    it("rejects contradictory decline.ledgerErrorCode, decline.providerRtnCode, and step-08 ledgerErrorCode", () => {
+      const base = () => {
+        const b = buildSyntheticBundle();
+        const d = b.scenarios[1]!;
+        d.paymentOutcome.errorCode = "invalid_method";
+        d.paymentOutcome.tradeNo_sha12 = null;
+        d.calls = [
+          makeDeclineCall(
+            d.paymentOutcome.merchantTradeNo_sha12!,
+            5100088,
+            "The BindCard does not exist.",
+          ),
+        ];
+        d.steps = [
+          {
+            name: "08_capture_with_card_id",
+            status: "failed",
+            startedAt: "2026-12-13T00:00:00.000Z",
+            finishedAt: "2026-12-13T00:00:01.000Z",
+            outcome: {
+              orderId: d.productOrder.orderId,
+              paymentId: d.productOrder.paymentId,
+              status: "manual_recovery",
+              amountMinor: 8500,
+              amountTwd: 85,
+              attemptCount: 1,
+              need3D: 0,
+              merchantTradeNo_sha12: d.paymentOutcome.merchantTradeNo_sha12,
+              tradeNo_sha12: null,
+              providerCaptureRef_sha12: null,
+              ledgerErrorCode: "invalid_method",
+            },
+            error: "capture_failed:invalid_method",
+          },
+        ];
+        (d as unknown as Record<string, unknown>).decline = {
+          providerRtnCode: 5100088,
+          ledgerErrorCode: "invalid_method",
+        };
+        return b;
+      };
+
+      expect(
+        evaluateSrLiveFinanceEvidence(base(), {
+          expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+        }).offlineCorrelationPassed,
+      ).toBe(true);
+
+      const badDeclineErr = base();
+      (
+        (badDeclineErr.scenarios[1] as unknown as Record<string, unknown>)
+          .decline as Record<string, unknown>
+      ).ledgerErrorCode = "card_declined";
+      expect(
+        evaluateSrLiveFinanceEvidence(badDeclineErr, {
+          expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+        }).rejectionCodes,
+      ).toContain("pax_source_call_mismatch");
+
+      const badDeclineCode = base();
+      (
+        (badDeclineCode.scenarios[1] as unknown as Record<string, unknown>)
+          .decline as Record<string, unknown>
+      ).providerRtnCode = 10100252;
+      expect(
+        evaluateSrLiveFinanceEvidence(badDeclineCode, {
+          expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+        }).rejectionCodes,
+      ).toContain("pax_source_call_mismatch");
+
+      const badStepErr = base();
+      (
+        badStepErr.scenarios[1]!.steps![0]!.outcome as Record<string, unknown>
+      ).ledgerErrorCode = "card_declined";
+      expect(
+        evaluateSrLiveFinanceEvidence(badStepErr, {
+          expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+        }).rejectionCodes,
+      ).toContain("pax_source_step_mismatch");
+    });
+
+    it("accepts 10300066 readCapture only as unresolved_readback_pending and rejects terminal claims", () => {
+      const makeReadback10300066 = (
+        b: SrLiveFinanceEvidenceBundle,
+      ): Record<string, unknown>[] => {
+        const t = b.scenarios[2]!;
+        return [
+          {
+            step: "08_capture_with_card_id",
+            endpoint: "/Merchant/CreatePaymentWithCardID",
+            host: new URL(ECPAY_STAGE_BASE_URL).host,
+            startedAt: "2026-12-13T00:00:00.000Z",
+            durationMs: 10,
+            httpStatus: 200,
+            transCode: 1,
+            transMsg: "Success!",
+            rtnCode: 10300066,
+            rtnMsg: "交易結果待確認",
+            responseVerified: true,
+            fields: {
+              merchantTradeNo_sha12: t.paymentOutcome.merchantTradeNo_sha12,
+              totalAmount: "85",
+            },
+            error: null,
+          },
+          {
+            step: "08_capture_with_card_id",
+            endpoint: "/1.0.0/Cashier/QueryTrade",
+            host: new URL(ECPAY_STAGE_PAYMENT_BASE_URL).host,
+            startedAt: "2026-12-13T00:00:01.000Z",
+            durationMs: 10,
+            httpStatus: 200,
+            transCode: 1,
+            transMsg: "Success!",
+            rtnCode: 10300066,
+            rtnMsg: "交易結果待確認",
+            responseVerified: true,
+            fields: {
+              merchantTradeNo_sha12: t.paymentOutcome.merchantTradeNo_sha12,
+              totalAmount: "85",
+            },
+            error: null,
+          },
+        ];
+      };
+
+      const pendingOk = buildSyntheticBundle();
+      pendingOk.scenarios[2]!.paymentOutcome.status = "pending";
+      pendingOk.scenarios[2]!.paymentOutcome.readbackCount = 1;
+      pendingOk.scenarios[2]!.calls = makeReadback10300066(pendingOk);
+      expect(
+        evaluateSrLiveFinanceEvidence(pendingOk, {
+          expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+        }).offlineCorrelationPassed,
+      ).toBe(true);
+
+      const claimedFailed = buildSyntheticBundle();
+      const tf = claimedFailed.scenarios[2]!;
+      tf.timeoutResolution = "resolved_failed_via_readback";
+      tf.paymentOutcome.status = "failed";
+      tf.paymentOutcome.errorCode = "card_declined";
+      tf.paymentOutcome.readbackCount = 1;
+      tf.paymentOutcome.nextOperation = null;
+      tf.paymentOutcome.tradeNo_sha12 = null;
+      tf.dualLedger.chargeRecord.status = "manual_recovery";
+      tf.dualLedger.chargeRecord.idempotencyOutcome = "failed";
+      tf.dualLedger.billingPayment.status = "manual_recovery";
+      tf.calls = makeReadback10300066(claimedFailed);
+      expect(
+        evaluateSrLiveFinanceEvidence(claimedFailed, {
+          expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+        }).rejectionCodes,
+      ).toContain("pax_source_call_mismatch");
+
+      const claimedCaptured = buildSyntheticBundle();
+      const tc = claimedCaptured.scenarios[2]!;
+      tc.timeoutResolution = "resolved_captured_via_readback";
+      tc.paymentOutcome.status = "completed";
+      tc.paymentOutcome.errorCode = null;
+      tc.paymentOutcome.readbackCount = 1;
+      tc.paymentOutcome.nextOperation = null;
+      tc.paymentOutcome.tradeNo_sha12 = syntheticDigest12("dev7-10300066-cap");
+      tc.paymentOutcome.providerCaptureRef_sha12 = syntheticDigest12(
+        "dev7-10300066-cap-ref",
+      );
+      tc.dualLedger.chargeRecord.status = "captured";
+      tc.dualLedger.chargeRecord.idempotencyOutcome = "completed";
+      tc.dualLedger.chargeRecord.providerCaptureRef_sha12 =
+        tc.paymentOutcome.providerCaptureRef_sha12;
+      tc.dualLedger.billingPayment.status = "captured";
+      tc.dualLedger.billingPayment.providerPaymentRef_sha12 =
+        tc.paymentOutcome.providerCaptureRef_sha12;
+      tc.dualLedger.electronicReceipt.verified = true;
+      tc.dualLedger.electronicReceipt.receiptHtmlContainsMaskedCard = true;
+      tc.dualLedger.electronicReceipt.receiptPdfMagicHeader = "%PDF-1.7";
+      tc.calls = makeReadback10300066(claimedCaptured);
+      expect(
+        evaluateSrLiveFinanceEvidence(claimedCaptured, {
+          expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+        }).rejectionCodes,
+      ).toContain("pax_source_call_mismatch");
     });
   });
 });

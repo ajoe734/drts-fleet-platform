@@ -4,13 +4,17 @@
 
 ## 基線與可用 ref
 
-**2026-12-25 重查**（`VOICE-E2E-CI-001`），以 `gh api`、`gh workflow list --all` 及兩個 ref 的 `git ls-tree` 核對。下方第二、三點是 12/15 的紀錄，其中 main 的部分已被本段取代。
+**2026-12-26 重查**（`VOICE-E2E-COMPOSE-001-DEV-28`）。GitHub Actions 已登錄 [voice-audio-e2e.yml](../../../../.github/workflows/voice-audio-e2e.yml)，狀態為 `active`。基準 `origin/dev` 的 `1524bb18b553e9dd117feca695e88d60ceef8109` 已有[離線工作](#已接線的離線工作)。受保護的預設分支 `main` 在 `90dee3b4fe9bb95b72b8e1be9429b745d5bb35f3` 還沒有這個檔案，須等已審工作流程推廣至 main 才能從該版本手動觸發。
+
+GitHub 環境 `voice-audio-d2` 已建立，唯一必要審核者為 `ajoe734`（id `169176954`）。每次仍需本人核准該次執行，並提供與 provider 回執相符的[控制端證據](d2-approval.md#手動預檢)。環境存在、工作流程啟用或測試通過都不能取代具名回執。
+
+**2026-12-25 紀錄**（`VOICE-E2E-CI-001`）
 
 - 預設分支仍是 `main`，位於 `9a39214850edec8d63216aba708de79bab31feea`，main 與 dev 都受保護。
 - main 的 `ci.yml` 已有 `voice-audio-d1`，觸發條件與 dev 相同，草稿 PR 也會執行。
 - `voice-d2-live-provider-probe.yml` 與 `voice-sip-llm-sim.yml` 已在 main，也已登錄並啟用。它們仍是各自卡片的入口，不能當作本提案的授權或結果。
-- 當時兩個 ref 都沒有 `voice-audio-e2e.yml`。dev 從 `VOICE-E2E-COMPOSE-001-DEV-26` 起有這個檔案，只接離線清單，見[已接線的離線工作](#已接線的離線工作)。其餘工作仍無已啟用入口。
-- GitHub 環境沒有 `voice-audio-d2`。D2 工作要等有權限的人建立這個環境並指定核准人。工作流若引用不存在的環境，GitHub 會自動建立一個沒有保護規則的環境，所以 COMPOSE 接線前必須先建好並讀回保護規則。
+
+**2026-12-15 基線**（後續狀態見上方重查）
 
 - `eb593b7c5d3272c31c563809f3cb30466c13679c` (#4002) 是基線祖先，至基線的 `ci/` 無差異。沿用 [discovery](README.md) 的獨立收集與逐案比對。[COMPOSE](../compose/smoke-plan.mjs) 的 `buildSmokePlan(loadCaseMap())` 只投影十步，維持 `not_run`，第 3 步沿用第 2 步收據，R04 仍只支援 D1。不能把已定價的 R03 預檢推算成 smoke 或 77 案 D2 通過。
 - 以 `gh repo view --json defaultBranchRef`、`gh workflow list --all` 及兩個 ref 的 `git ls-tree` 核對。預設分支 `main` 位於 `35cf3d43d0b3e3965809ad8219b7f0f5639702e5`，已登錄 [ci.yml](../../../../.github/workflows/ci.yml)。此版 main 沒有 dev 的 `voice-audio-d1` job。dev 上該 job 僅在 PR 且 `scope.outputs.voice_audio_api_db` 為 true 時執行，檢查 PR head tree 是否有 api-db。
@@ -23,20 +27,18 @@
 
 ## 提案與接回順序
 
-離線清單已移到正式工作流程。[hosted-workflow.yml.example](hosted-workflow.yml.example) 位於 `ci/`，只剩 `postgis`、`media`、`d2` 三個未接線的工作，每一步都是 `exit 1`。預設 `permissions: {}`，沒有 push、排程或 `pull_request_target`。PR 只取事件的 `pull_request.head.sha`，不接受 dispatch 覆寫。
-
-接線 `media` 或 `d2` 的人須先加上手動請求的檢查：只接受受保護的 `refs/heads/main` 作為控制程式來源，候選必須是完整且非零的 SHA，profile 必須在清單內。提案原本的 `select` 工作有這段檢查，隨離線清單移走後，正式檔只保留 PR 與 push 兩種事件。舊版可從 `4e0fce4b9ed494d1f464df6245fc6531e2a43dd2` 的提案檔取得。
+正式工作流程分開執行 `offline` 和 `d2`。PR 只取事件的 `pull_request.head.sha`，不接受 dispatch 覆寫。[hosted-workflow.yml.example](hosted-workflow.yml.example) 只剩未接線的 `postgis` 和 `media`，仍使用 `permissions: {}` 並以 `exit 1` 停止。
 
 | Profile                      | 來源與時限                                   | COMPOSE 接回點與結果                                                                                                                                                                                                                                                                                                |
 | ---------------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `D1_contract_unit`           | 向 dev/main 的 PR 與合併進 dev，15 分        | **已接線**。隔離且無外連的合成音訊／RTP、adapter、schema 負例。以同一候選完整檔案樹做 `discoverOfflineFiles`，從獨立預收集結果 `buildOfflinePlan`，實跑後 `verifyOfflineReport`。空集合、漏案、重複、失敗、取消、略過或 `offlinePassed !== true` 均拒絕。另列 `missing.modules`，不得從報告回填計畫或推算完整覆蓋。 |
 | `D1_real_db`                 | PR 獨立 gate，20 分                          | 以 [ci.yml 的 voice-audio-d1](../../../../.github/workflows/ci.yml) 為準，消費同一 PR head、run 及 attempt 的 [fixture.hosted.test.ts](../api-db/fixture.hosted.test.ts) 隔離 PostGIS 收據。缺件、版本不符或 skip 均不給分。提案不另開 DB。                                                                         |
 | `media_only_deterministic`   | 手動明選，10 分                              | 只讀合成軌跡，分開做返回音訊正例及停用返回負例。沿用新版診斷名稱，歷史 evidence 標籤不重寫。沒有 provider、真人或電話，live 為 0。                                                                                                                                                                                  |
-| `D2_sip_audio_live_provider` | 手動明選，受保護環境 `voice-audio-d2`，30 分 | 只提出隔離 synthetic D2。授權與費用全部成立後，由 COMPOSE 唯一入口接正式 SCENARIO。D3 人聲、真席位、外撥、PSTN、D4 pilot / cutover 均排除，不使用正式資料、真 PSP 或 SMS。                                                                                                                                          |
+| `D2_sip_audio_live_provider` | 手動明選，受保護環境 `voice-audio-d2`，30 分 | **已接核准與預算預檢**。通話與正式 SCENARIO 仍由 COMPOSE 原卡整合。D3 人聲、真席位、外撥、PSTN、D4 pilot / cutover 均排除，不使用正式資料、真 PSP 或 SMS。                                                                                                                                                          |
 
 ### 已接線的離線工作
 
-`VOICE-E2E-COMPOSE-001-DEV-26` 新增 [voice-audio-e2e.yml](../../../../.github/workflows/voice-audio-e2e.yml)，檢查名稱是 **Voice audio offline list**。它只有一個工作，唯一的執行入口是 [run-offline.mjs](run-offline.mjs)，權限只有 `contents: read`，沒有密鑰、雲端登入、服務、上傳或手動觸發。
+`VOICE-E2E-COMPOSE-001-DEV-26` 新增 [voice-audio-e2e.yml](../../../../.github/workflows/voice-audio-e2e.yml)，檢查名稱是 **Voice audio offline list**。這個 `offline` 工作的唯一入口是 [run-offline.mjs](run-offline.mjs)，權限只有 `contents: read`，沒有密鑰、雲端登入、服務、上傳或手動觸發。
 
 | 事件               | 檢查的版本                                 | 新提交時                               |
 | ------------------ | ------------------------------------------ | -------------------------------------- |
@@ -79,6 +81,14 @@
   GitHub bus 把失敗的工作流程算成候選失敗。遇到前兩種失敗，合併已含本卡的 dev 後重新推送，不要當成該 PR 的缺陷退修。
 
 - 這只完成 `dedicated_ci_wiring` 的離線部分。該驗收鍵、PostGIS 收據、媒體、D2 與任何通話驗收都仍屬原卡 `VOICE-E2E-COMPOSE-001`。
+
+### 手動 D2 預檢
+
+`workflow_dispatch` 只收 `candidate_sha` 和 `profile`。選擇 `D2_sip_audio_live_provider` 時，`d2` 工作使用環境與併發群組 `voice-audio-d2`，不取消進行中的工作。PR 和 push 的取消規則只作用於 `offline`。
+
+1. 只接受受保護的 `refs/heads/main`、首次執行和完整非零的 40 位小寫十六進位 SHA。控制程式固定為該次 main 的 `github.sha`，候選另行 checkout。兩邊都核對 HEAD 和乾淨工作樹，含未追蹤檔、忽略檔和 Git 索引旗標。只執行控制程式。
+2. `d2` 只有 `contents: read`、`actions: read`。由 [run.mjs](../run.mjs) 的 `--d2-preflight` 呼叫 [d2-approval.mjs](d2-approval.mjs) 讀回這一次的核准歷史和環境保護，交給 `preflightApprovedD2` 核對獨立鎖定的候選、收據、範圍、費率、單次 US$5 與累計 US$20 上限。缺件或檢查失敗即退出，不上傳。
+3. 預檢成功只上傳白名單投影並掃描過的 `d2-preflight.json`，依 SHA、run 和 attempt 分隔，保留 7 天。沒有啟動資源、預留款項或呼叫 provider。真正執行的清理與 [bundle 摘要](upload-summary.md) 仍歸 COMPOSE 原卡。
 
 ### 離線函式
 

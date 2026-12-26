@@ -251,6 +251,11 @@ async function forwardNextRequest(req, res, requestUrl) {
     forwardAuthorization: true,
   });
   if (originConsumer) headers.set(RUNTIME_ORIGIN_HEADER, requestUrl.origin);
+  // fetch gives the child its loopback Host, and Next runs a Server Action only
+  // when the browser's Origin equals the forwarded host. Without this, every
+  // such form ended in "Invalid Server Actions request" (500). The value is the
+  // authority checked in ingressOrigin; a caller's own copy is dropped above.
+  headers.set("x-forwarded-host", requestUrl.host);
   const body =
     method === "GET" || method === "HEAD"
       ? undefined

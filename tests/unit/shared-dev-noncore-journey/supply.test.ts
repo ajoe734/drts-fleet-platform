@@ -1805,4 +1805,136 @@ describe("Travel tour", () => {
     ])
       expect(text).not.toContain(secret);
   });
+
+  it("retries PUT document upload on transient 503 DOCUMENT_SCANNER_UNAVAILABLE", async () => {
+    const client = await start();
+    const ledger = memoryLedger();
+    const admin = await openSession(client, ledger, "admin");
+    let remainingOutages = 2;
+    let retriedPath: string | null = null;
+    fake.tamper = (route, reply) => {
+      if (
+        /^PUT \/api\/uploads\/submission-[a-f0-9-]+\/file$/.test(route) &&
+        remainingOutages > 0 &&
+        (!retriedPath || retriedPath === route)
+      ) {
+        retriedPath = route;
+        remainingOutages -= 1;
+        reply.status = 503;
+        reply.error = "DOCUMENT_SCANNER_UNAVAILABLE";
+      }
+    };
+    let clock = 0;
+    const sleeps: number[] = [];
+    const supply = new SupplyBuilder(
+      client,
+      ledger,
+      admin,
+      { runId: "run-scanner-retry", tenantId: TENANT },
+      {
+        timeoutMs: 10_000,
+        intervalMs: 2_000,
+        now: () => clock,
+        sleep: async (ms) => {
+          sleeps.push(ms);
+          clock += ms;
+        },
+      },
+    );
+    const fleet = await supply.fleet();
+    const pair = await supply.pair(fleet, "travel_agency_transfer");
+    expect(pair.driverId).toBeTruthy();
+    expect(remainingOutages).toBe(0);
+    expect(retriedPath).toBeTruthy();
+    const targetPrefix = retriedPath!.slice(4);
+    const retriedPuts = fake.calls.filter(
+      (call) =>
+        call.method === "PUT" && call.path.split("?")[0] === targetPrefix,
+    ).length;
+    expect(retriedPuts).toBeGreaterThanOrEqual(3);
+    expect(sleeps).toEqual([2_000, 2_000]);
+  });
+
+  it("fails immediately without retry on non-scanner upload errors", async () => {
+    for (const [status, error] of [
+      [422, "DOCUMENT_SCAN_REJECTED"],
+      [503, "DOCUMENT_STORAGE_UNAVAILABLE"],
+    ] as const) {
+      const client = await start();
+      const ledger = memoryLedger();
+      const admin = await openSession(client, ledger, "admin");
+      fake.calls = [];
+      fake.tamper = (route, reply) => {
+        if (/^PUT \/api\/uploads\/submission-[a-f0-9-]+\/file$/.test(route)) {
+          reply.status = status;
+          reply.error = error;
+        }
+      };
+      const sleeps: number[] = [];
+      const supply = new SupplyBuilder(
+        client,
+        ledger,
+        admin,
+        { runId: `run-no-retry-${status}`, tenantId: TENANT },
+        {
+          timeoutMs: 10_000,
+          intervalMs: 2_000,
+          sleep: async (ms) => {
+            sleeps.push(ms);
+          },
+        },
+      );
+      const fleet = await supply.fleet();
+      const stopped = await stopOf(
+        supply.pair(fleet, "travel_agency_transfer"),
+      );
+      expect(stopped.code).toBe("REQUEST_REFUSED");
+      expect(stopped.facts).toMatchObject({ status, apiCode: error });
+      const putCount = fake.calls.filter(
+        (call) =>
+          call.method === "PUT" && call.path.startsWith("/api/uploads/"),
+      ).length;
+      expect(putCount).toBe(1);
+      expect(sleeps).toEqual([]);
+      await fake.stop();
+    }
+  });
+
+  it("stops retrying PUT document upload once the scanner retry budget expires", async () => {
+    const client = await start();
+    const ledger = memoryLedger();
+    const admin = await openSession(client, ledger, "admin");
+    fake.calls = [];
+    fake.tamper = (route, reply) => {
+      if (/^PUT \/api\/uploads\/submission-[a-f0-9-]+\/file$/.test(route)) {
+        reply.status = 503;
+        reply.error = "DOCUMENT_SCANNER_UNAVAILABLE";
+      }
+    };
+    let clock = 0;
+    const sleeps: number[] = [];
+    const supply = new SupplyBuilder(
+      client,
+      ledger,
+      admin,
+      { runId: "run-scanner-exhaust", tenantId: TENANT },
+      {
+        timeoutMs: 5_000,
+        intervalMs: 2_000,
+        now: () => clock,
+        sleep: async (ms) => {
+          sleeps.push(ms);
+          clock += ms;
+        },
+      },
+    );
+    const fleet = await supply.fleet();
+    const stopped = await stopOf(supply.pair(fleet, "travel_agency_transfer"));
+    expect(stopped.code).toBe("REQUEST_REFUSED");
+    expect(stopped.facts).toMatchObject({
+      status: 503,
+      apiCode: "DOCUMENT_SCANNER_UNAVAILABLE",
+    });
+    expect(sleeps).toEqual([2_000, 2_000, 1_000]);
+  });
 });

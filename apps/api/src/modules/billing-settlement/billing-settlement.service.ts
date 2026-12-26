@@ -232,6 +232,11 @@ type StoredTenantInvoice = TenantInvoiceRecord & {
   artifactDownloadMetadata: ControlledDownloadMetadata;
 };
 
+type TenantInvoicePeriod = Pick<
+  StoredTenantInvoice,
+  "tenantId" | "periodStart" | "periodEnd"
+>;
+
 type ReimbursementBatchFilters = {
   status?: ReimbursementBatchRecord["status"];
   periodMonth?: string;
@@ -1492,18 +1497,71 @@ export class BillingSettlementService implements OnModuleInit {
     this.assertTenantScope(tenantId, command.tenantId);
     this.assertClosedPeriod(command.periodStart, command.periodEnd);
 
-    const existingInvoice = this.tenantInvoices.find(
-      (invoice) =>
-        invoice.tenantId === command.tenantId &&
-        invoice.periodStart === command.periodStart &&
-        invoice.periodEnd === command.periodEnd,
-    );
-    if (existingInvoice) {
-      return this.cloneInvoice(
-        this.ensureTenantInvoiceArtifact(existingInvoice),
-      );
+    let invoice: StoredTenantInvoice;
+    // Other requests may invoice these trips at any point. Then this one looks
+    // again: it answers with the invoice of its own period, or bills the rest.
+    for (;;) {
+      const existingInvoice = await this.findTenantInvoiceForPeriod(command);
+      if (existingInvoice) {
+        return this.cloneInvoice(
+          this.ensureTenantInvoiceArtifact(existingInvoice),
+        );
+      }
+      const trips = await this.listTripsToInvoice(command);
+      if (trips.length > 0) {
+        invoice = await this.buildTenantInvoice(command, trips);
+        if (await this.saveTenantInvoiceOnce(invoice)) break;
+      } else if (!(await this.findTenantInvoiceForPeriod(command))) {
+        throw this.tenantInvoiceRefusal(
+          command,
+          "Every eligible trip in the requested billing period is already on an invoice.",
+        );
+      }
     }
+    this.auditNotificationService.recordNotification({
+      tenantId: command.tenantId,
+      channel: "ops_notice",
+      title: "Tenant invoice generated",
+      message: `Invoice ${invoice.invoiceId} was generated for ${command.periodStart} to ${command.periodEnd}.`,
+      status: "unread",
+    });
+    this.recordAudit(
+      {
+        actorId: null,
+        actorType: "system",
+        tenantId: command.tenantId,
+        moduleName: "billing-settlement",
+        actionName: "generate_tenant_invoice",
+        resourceType: "tenant_invoice",
+        resourceId: invoice.invoiceId,
+        newValuesSummary: {
+          status: invoice.status,
+          lineCount: invoice.lines.length,
+          artifactUrl: invoice.artifactUrl,
+          artifactDownloadExpiresAt: invoice.artifactDownloadMetadata.expiresAt,
+          artifactDownloadKeyId: invoice.artifactDownloadMetadata.keyId,
+        },
+      },
+      requestId,
+    );
 
+    return this.cloneInvoice(invoice);
+  }
+
+  private tenantInvoiceRefusal(
+    { tenantId, periodStart, periodEnd }: GenerateTenantInvoiceCommand,
+    message: string,
+  ) {
+    return new ApiRequestError(
+      HttpStatus.BAD_REQUEST,
+      "VALIDATION_ERROR",
+      message,
+      { tenantId, periodStart, periodEnd },
+    );
+  }
+
+  /** The period's finished trips that are not on an invoice; may be none. */
+  private async listTripsToInvoice(command: GenerateTenantInvoiceCommand) {
     const eligibleTrips = (
       await this.listTenantInvoiceTripsInPeriod(
         command.tenantId,
@@ -1512,20 +1570,23 @@ export class BillingSettlementService implements OnModuleInit {
         { requireAuthoritativeRead: true },
       )
     ).filter((trip) => trip.eligibleForTenantInvoice);
-
     if (eligibleTrips.length === 0) {
-      throw new ApiRequestError(
-        HttpStatus.BAD_REQUEST,
-        "VALIDATION_ERROR",
+      throw this.tenantInvoiceRefusal(
+        command,
         "No eligible trips found for the requested billing period.",
-        {
-          tenantId: command.tenantId,
-          periodStart: command.periodStart,
-          periodEnd: command.periodEnd,
-        },
       );
     }
+    const invoiced = await this.findInvoicedOrderIds(
+      command.tenantId,
+      eligibleTrips.map((trip) => trip.orderId),
+    );
+    return eligibleTrips.filter((trip) => !invoiced.has(trip.orderId));
+  }
 
+  private async buildTenantInvoice(
+    command: GenerateTenantInvoiceCommand,
+    eligibleTrips: readonly BillingSettlementTripRecord[],
+  ): Promise<StoredTenantInvoice> {
     const lines: InvoiceLineRecord[] = eligibleTrips.map((trip) => ({
       lineId: `invoice-line-${randomUUID()}`,
       orderId: trip.orderId,
@@ -1578,7 +1639,7 @@ export class BillingSettlementService implements OnModuleInit {
       ttlMinutes: this.downloadExpiryMinutes,
       signatureVersion: this.downloadSignatureVersion,
     });
-    const invoice: StoredTenantInvoice = {
+    return {
       invoiceId,
       tenantId: command.tenantId,
       periodStart: command.periodStart,
@@ -1592,42 +1653,91 @@ export class BillingSettlementService implements OnModuleInit {
       updatedAt: now,
       artifactDownloadMetadata,
     };
+  }
 
+  /** What this instance knows; only complete when there is no database. */
+  private findHeldTenantInvoice(period: TenantInvoicePeriod) {
+    return this.tenantInvoices.find(
+      (invoice) =>
+        invoice.tenantId === period.tenantId &&
+        invoice.periodStart === period.periodStart &&
+        invoice.periodEnd === period.periodEnd,
+    );
+  }
+
+  /** Asks the database: another instance may have issued this period. */
+  private async findTenantInvoiceForPeriod(period: TenantInvoicePeriod) {
+    const repository = this.billingSettlementRepository;
+    return repository?.isEnabled() &&
+      typeof repository.findInvoiceForPeriod === "function"
+      ? repository.findInvoiceForPeriod(period)
+      : this.findHeldTenantInvoice(period);
+  }
+
+  private findHeldInvoicedOrderIds(
+    tenantId: string,
+    orderIds: readonly string[],
+  ) {
+    const invoiced = new Set(
+      this.tenantInvoices
+        .filter((invoice) => invoice.tenantId === tenantId)
+        .flatMap((invoice) => invoice.lines.map((line) => line.orderId)),
+    );
+    return orderIds.filter((orderId) => invoiced.has(orderId));
+  }
+
+  /** A trip is billed once, whatever period the invoice that has it covers. */
+  private async findInvoicedOrderIds(
+    tenantId: string,
+    orderIds: readonly string[],
+  ): Promise<Set<string>> {
+    const repository = this.billingSettlementRepository;
+    return new Set(
+      repository?.isEnabled() &&
+        typeof repository.listInvoicedOrderIds === "function"
+        ? await repository.listInvoicedOrderIds(tenantId, orderIds)
+        : this.findHeldInvoicedOrderIds(tenantId, orderIds),
+    );
+  }
+
+  /**
+   * Saves the invoice, or returns false when one of its trips got onto another
+   * invoice meanwhile. This instance lists it only after it is saved: a failed
+   * save must not answer the next request as if an invoice existed.
+   */
+  private async saveTenantInvoiceOnce(
+    invoice: StoredTenantInvoice,
+  ): Promise<boolean> {
+    const repository = this.billingSettlementRepository;
+    if (
+      repository?.isEnabled() &&
+      typeof repository.createInvoiceIfAbsent === "function"
+    ) {
+      try {
+        if (
+          !(await repository.createInvoiceIfAbsent(this.cloneInvoice(invoice)))
+        )
+          return false;
+      } catch (error) {
+        repository.reportPersistenceFailure(error, "generate_tenant_invoice");
+        throw error;
+      }
+    } else {
+      await this.persistChanges(
+        { tenantInvoices: [this.cloneInvoice(invoice)] },
+        "generate_tenant_invoice",
+      );
+      // No await between this look and the listing below.
+      if (
+        this.findHeldInvoicedOrderIds(
+          invoice.tenantId,
+          invoice.lines.map((line) => line.orderId),
+        ).length > 0
+      )
+        return false;
+    }
     this.tenantInvoices = [this.cloneInvoice(invoice), ...this.tenantInvoices];
-    await this.persistChanges(
-      {
-        tenantInvoices: [this.cloneInvoice(invoice)],
-      },
-      "generate_tenant_invoice",
-    );
-    this.auditNotificationService.recordNotification({
-      tenantId: command.tenantId,
-      channel: "ops_notice",
-      title: "Tenant invoice generated",
-      message: `Invoice ${invoiceId} was generated for ${command.periodStart} to ${command.periodEnd}.`,
-      status: "unread",
-    });
-    this.recordAudit(
-      {
-        actorId: null,
-        actorType: "system",
-        tenantId: command.tenantId,
-        moduleName: "billing-settlement",
-        actionName: "generate_tenant_invoice",
-        resourceType: "tenant_invoice",
-        resourceId: invoiceId,
-        newValuesSummary: {
-          status: invoice.status,
-          lineCount: invoice.lines.length,
-          artifactUrl: invoice.artifactUrl,
-          artifactDownloadExpiresAt: artifactDownloadMetadata.expiresAt,
-          artifactDownloadKeyId: artifactDownloadMetadata.keyId,
-        },
-      },
-      requestId,
-    );
-
-    return this.cloneInvoice(invoice);
+    return true;
   }
 
   private buildInvoiceLineDescription(trip: BillingSettlementTripRecord) {

@@ -1520,13 +1520,25 @@ describe("SR-LIVE-FINANCE-001-DEV-5 Stage receipt set: one run judged together",
       "refunded_ledger_missing_refund_receipt",
     ],
   };
+  /**
+   * Stage run 51726694004 historically recorded `5100088` ("The BindCard does
+   * not exist.") as `card_declined`. The historical receipt stays unmodified;
+   * the fixed evaluator now rejects it as `pax_source_call_mismatch` so it
+   * cannot pass as new-version evidence.
+   */
+  const HISTORICAL_MISCLASSIFICATION: Partial<Record<Name, string[]>> = {
+    declined: ["pax_source_call_mismatch"],
+  };
   const missing = (name: Name) => ({
     status: "missing",
     codes: [`missing_scenario:${name}`],
   });
   /** The evaluator's verdict on an unchanged receipt of the run. */
   const judged = (name: Name) => {
-    const rejections = SINGLE_REFUND_RECORD[name] ?? [];
+    const rejections = [
+      ...(SINGLE_REFUND_RECORD[name] ?? []),
+      ...(HISTORICAL_MISCLASSIFICATION[name] ?? []),
+    ];
     return {
       status: rejections.length > 0 ? "rejected" : "correlated_offline",
       codes: [...rejections, ...REMAINING[name]],
@@ -1963,6 +1975,7 @@ describe("SR-LIVE-FINANCE-001-DEV-5 Stage receipt set: one run judged together",
         ...new Set([
           "missing_sandbox_authorization",
           ...Object.values(SINGLE_REFUND_RECORD).flat(),
+          ...Object.values(HISTORICAL_MISCLASSIFICATION).flat(),
         ]),
       ].sort(),
     );
@@ -2022,7 +2035,7 @@ describe("SR-LIVE-FINANCE-001-DEV-5 Stage receipt set: one run judged together",
         ...stepOutcome(receipts[name], "09_refund_attempt"),
       };
       expect(rejectedWith(ownRefund).sort()).toEqual(
-        refunded.filter((other) => other !== name).sort(),
+        [...refunded.filter((other) => other !== name), "declined"].sort(),
       );
     }
   });
@@ -2481,4 +2494,85 @@ describe("SR-LIVE-FINANCE-001-DEV-5 Stage receipt set: one run judged together",
       }
     }
   }, 120_000);
+
+  it("preserves historical 51726694004 facts, rejects them as new-version evidence, and accepts consistent 5100088 invalid_method receipts", () => {
+    // 1. Historical 51726694004 declined receipt retains raw 5100088 + card_declined and is rejected.
+    const historical = readSet(recordedRun).declined;
+    expect(historical.calls[0].rtnCode).toBe(5100088);
+    expect(historical.decline.providerRtnCode).toBe(5100088);
+    expect(historical.decline.ledgerErrorCode).toBe("card_declined");
+    expect(historical.paymentOutcome.errorCode).toBe("card_declined");
+    const historicalResult = loadPath(writeEvidence(historical));
+    expect(historicalResult.items.scenarios.declined).toEqual({
+      status: "rejected",
+      codes: ["pax_source_call_mismatch"],
+    });
+    expectNothingAccepted(historicalResult);
+
+    // 2. Consistent new-version 5100088 + invalid_method receipt correlates offline (never satisfies live gates).
+    const makeFixed = () => {
+      const receipt = structuredClone(historical);
+      receipt.paymentOutcome.errorCode = "invalid_method";
+      receipt.decline.ledgerErrorCode = "invalid_method";
+      const captureStep = stepOutcome(receipt, "08_capture_with_card_id");
+      captureStep.ledgerErrorCode = "invalid_method";
+      receipt.steps.find(
+        (s: Json) => s.name === "08_capture_with_card_id",
+      ).error = "capture_failed:invalid_method";
+      return receipt;
+    };
+    const fixedResult = loadPath(writeEvidence(makeFixed()));
+    expect(fixedResult.items.scenarios.declined).toEqual({
+      status: "correlated_offline",
+      codes: [],
+    });
+    expectNothingAccepted(fixedResult);
+
+    // 3. Any contradiction between decline, step 08, paymentOutcome, and call rtnCode is rejected.
+    for (const mutate of [
+      (r: Json) => (r.decline.ledgerErrorCode = "card_declined"),
+      (r: Json) => (r.decline.providerRtnCode = 10100252),
+      (r: Json) =>
+        (stepOutcome(r, "08_capture_with_card_id").ledgerErrorCode =
+          "card_declined"),
+      (r: Json) => (r.calls[0].rtnCode = 10100252),
+    ]) {
+      const contradictory = makeFixed();
+      mutate(contradictory);
+      const res = loadPath(writeEvidence(contradictory));
+      expect(res.items.scenarios.declined.status).toBe("rejected");
+      expectNothingAccepted(res);
+    }
+
+    // 4. All /40262 auto-unbound codes (5100088, 10100251, 10100255, 10100256)
+    // correlate offline only with invalid_method and reject card_declined.
+    for (const code of [5100088, 10100251, 10100255, 10100256]) {
+      const okReceipt = makeFixed();
+      okReceipt.calls[0].rtnCode = code;
+      okReceipt.decline.providerRtnCode = code;
+      const okResult = loadPath(writeEvidence(okReceipt));
+      expect(okResult.items.scenarios.declined).toEqual({
+        status: "correlated_offline",
+        codes: [],
+      });
+      expectNothingAccepted(okResult);
+
+      const wrongErrReceipt = makeFixed();
+      wrongErrReceipt.calls[0].rtnCode = code;
+      wrongErrReceipt.decline.providerRtnCode = code;
+      wrongErrReceipt.paymentOutcome.errorCode = "card_declined";
+      wrongErrReceipt.decline.ledgerErrorCode = "card_declined";
+      stepOutcome(wrongErrReceipt, "08_capture_with_card_id").ledgerErrorCode =
+        "card_declined";
+      wrongErrReceipt.steps.find(
+        (s: Json) => s.name === "08_capture_with_card_id",
+      ).error = "capture_failed:card_declined";
+      const wrongErrResult = loadPath(writeEvidence(wrongErrReceipt));
+      expect(wrongErrResult.items.scenarios.declined).toEqual({
+        status: "rejected",
+        codes: ["pax_source_call_mismatch"],
+      });
+      expectNothingAccepted(wrongErrResult);
+    }
+  });
 });

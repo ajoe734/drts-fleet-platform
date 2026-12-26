@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { computePayloadHash } from "../../../apps/api/src/common/idempotency/canonical-json";
 import { fixture } from "./fixture";
 
 describe("VA-B11 guarded replacement through the production voice ports", () => {
@@ -106,6 +107,55 @@ describe("VA-B11 guarded replacement through the production voice ports", () => 
       expect(h.proposals.get(ref)?.status).toBe("awaiting_confirmation");
       expect(h.cancel).toHaveBeenCalledTimes(step === "create" ? 1 : 0);
       expect(h.create).not.toHaveBeenCalled();
+    },
+  );
+
+  // A plan stored before plans named the owner of the scope names none. The
+  // scope row can also be given to others without a new scope version.
+  it.each([
+    ["cancel", "no owner"],
+    ["cancel", "another owner"],
+    ["create", "no owner"],
+    ["create", "another owner"],
+  ])(
+    "stops at the %s confirmation when the new plan names %s",
+    async (step, named) => {
+      const h = fixture();
+      const { oldRef, newRef } = await h.pair();
+      const spoil = () => {
+        if (named === "another owner")
+          return Object.assign(h.scope, { operatingUnitId: "unit_b" });
+        const plan = h.proposals.get(newRef)!;
+        const cancellation = h.proposals.get(oldRef)!;
+        expect(plan.payload.scopeOwner).toEqual({
+          brandId: "brand",
+          operatingUnitId: null,
+        });
+        delete plan.payload.scopeOwner;
+        plan.payloadHash = computePayloadHash(plan.payload);
+        cancellation.payload.replacementHash = plan.payloadHash;
+        cancellation.payloadHash = computePayloadHash(cancellation.payload);
+        for (const slot of h.slots.values())
+          slot.snapshot_hash = cancellation.payloadHash;
+      };
+      if (step === "cancel") spoil();
+      await h.arm(oldRef);
+      const cancelled = await h.confirm(oldRef);
+      if (step === "cancel") {
+        // The new booking could not follow, so the original order stays.
+        expect(cancelled.error_code).toBe("CAPABILITY_UNAVAILABLE");
+        expect(h.cancel).not.toHaveBeenCalled();
+        expect(h.order.status).toBe("created");
+      } else {
+        expect(cancelled.data.status).toBe("cancelled");
+        spoil();
+        await h.arm(newRef);
+        const created = await h.confirm(newRef, "yes-create");
+        expect(created.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
+        expect(created.error_message).toContain("服務範圍已變動");
+      }
+      expect(h.create).not.toHaveBeenCalled();
+      expect(h.commands).toHaveLength(0);
     },
   );
 

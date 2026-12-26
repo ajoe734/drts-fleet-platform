@@ -732,14 +732,63 @@ export type SupplyPair = {
 const day = (offset: number) =>
   new Date(Date.now() + offset * 86_400_000).toISOString().slice(0, 10);
 
+export type ScannerRetryOptions = {
+  timeoutMs?: number;
+  intervalMs?: number;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+};
+
+const DEFAULT_SCANNER_RETRY_TIMEOUT_MS = 60_000;
+const DEFAULT_SCANNER_RETRY_INTERVAL_MS = 2_000;
+
 export class SupplyBuilder {
   private pairs = 0;
+  private readonly scannerRetry: Required<ScannerRetryOptions>;
   constructor(
     private readonly client: SharedDevClient,
     private readonly ledger: LedgerStore,
     private readonly admin: string,
     private readonly run: RunIdentity,
-  ) {}
+    scannerRetry: ScannerRetryOptions = {},
+  ) {
+    this.scannerRetry = {
+      timeoutMs: scannerRetry.timeoutMs ?? DEFAULT_SCANNER_RETRY_TIMEOUT_MS,
+      intervalMs: scannerRetry.intervalMs ?? DEFAULT_SCANNER_RETRY_INTERVAL_MS,
+      now: scannerRetry.now ?? (() => Date.now()),
+      sleep:
+        scannerRetry.sleep ??
+        ((ms) => new Promise((resolve) => setTimeout(resolve, ms))),
+    };
+  }
+
+  private async uploadDocumentBytes(
+    fleet: FleetAuthority,
+    path: string,
+    bytes: Buffer,
+  ): Promise<Data> {
+    const { timeoutMs, intervalMs, now, sleep } = this.scannerRetry;
+    const deadline = now() + timeoutMs;
+    for (;;) {
+      try {
+        return (
+          await this.fleetCall(fleet, path, {
+            method: "PUT",
+            bytes,
+          })
+        ).data;
+      } catch (error) {
+        const retryable =
+          error instanceof JourneyStop &&
+          error.code === "REQUEST_REFUSED" &&
+          error.facts.status === 503 &&
+          error.facts.apiCode === "DOCUMENT_SCANNER_UNAVAILABLE";
+        const remaining = deadline - now();
+        if (!retryable || remaining <= 0) throw error;
+        await sleep(Math.min(intervalMs, remaining));
+      }
+    }
+  }
 
   private async adminCall(path: string, body?: unknown): Promise<Data> {
     return (
@@ -928,12 +977,11 @@ export class SupplyBuilder {
         upload.origin === this.client.origins.api,
         "UPLOAD_ORIGIN_UNSUPPORTED",
       );
-      const stored = (
-        await this.fleetCall(fleet, `${upload.pathname}${upload.search}`, {
-          method: "PUT",
-          bytes,
-        })
-      ).data;
+      const stored = await this.uploadDocumentBytes(
+        fleet,
+        `${upload.pathname}${upload.search}`,
+        bytes,
+      );
       demand(stored.scanState === "clean", "DOCUMENT_NOT_CLEAN");
       const confirmed = (
         await this.fleetCall(fleet, `${base}/documents/confirm`, {

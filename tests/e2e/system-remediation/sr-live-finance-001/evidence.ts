@@ -26,8 +26,11 @@ import {
   normalizeEcpayEnvelopeInput,
 } from "../../../../apps/api/src/modules/passenger-app/payment/ecpay-cipher";
 import {
+  ECPAY_CAPTURE_INVALID_METHOD_CODES,
+  ECPAY_CAPTURE_PENDING_CONFIRMATION_CODES,
   ECPAY_STAGE_BASE_URL,
   ECPAY_STAGE_PAYMENT_BASE_URL,
+  ECPAY_UNAVAILABLE_CODES,
   minorUnitsToWholeTwd,
 } from "../../../../apps/api/src/modules/passenger-app/payment/ecpay-payment-provider";
 import { paymentCapturePolicyFromEnv } from "../../../../apps/api/src/modules/passenger-app/payment/payment-capture.config";
@@ -80,11 +83,7 @@ const ECPAY_STAGE_APPROVED_3DS_HOSTS = new Set([
   "cc-stage.ecpay.com.tw",
   ECPAY_STAGE_PAYMENT_HOST,
 ]);
-const ECPAY_CAPTURE_PENDING_CONFIRMATION_CODES = new Set([10300066]);
-const ECPAY_CAPTURE_INVALID_METHOD_CODES = new Set([
-  10100058, 10100252, 10100253, 10100254,
-]);
-const ECPAY_CAPTURE_UNAVAILABLE_CODES = new Set([10100001, 10100002, 99999999]);
+const ECPAY_CAPTURE_UNAVAILABLE_CODES = ECPAY_UNAVAILABLE_CODES;
 const REFUND_CONTROLLER_ENDPOINT =
   "POST /api/passenger-app/platform/rides/:orderId/refund" as const;
 
@@ -2126,7 +2125,7 @@ type ReadbackCallClassification =
     }
   | {
       kind: "pending";
-      hasValidTradeStatus: true;
+      hasValidTradeStatus: boolean;
       unavailableCode: boolean;
       sourceAmbiguous: boolean;
     }
@@ -2242,9 +2241,17 @@ const ALLOWED_TRADE_STATUS_SOURCES = new Set([
 function classifyEcpayReadbackCall(
   q: ParsedReceiptCall,
 ): ReadbackCallClassification {
-  if (!isVerifiedOkEcpayCall(q)) {
+  if (!isVerifiedOkEcpayCall(q) || q.rtnCode === null) {
     return {
       kind: "unknown",
+      hasValidTradeStatus: false,
+      unavailableCode: false,
+      sourceAmbiguous: false,
+    };
+  }
+  if (ECPAY_CAPTURE_PENDING_CONFIRMATION_CODES.has(q.rtnCode)) {
+    return {
+      kind: "pending",
       hasValidTradeStatus: false,
       unavailableCode: false,
       sourceAmbiguous: false,
@@ -2357,6 +2364,15 @@ function classifyEcpayReadbackCall(
       tradeNo_sha12: q.fields.tradeNo_sha12,
       hasValidTradeStatus: true,
       unavailableCode: false,
+      sourceAmbiguous,
+    };
+  }
+  if (tradeStatus === 1) {
+    // Missing TradeNo on RtnCode=1 or contradictory RtnCode!=1 with TradeStatus=1.
+    return {
+      kind: "unknown",
+      hasValidTradeStatus: true,
+      unavailableCode,
       sourceAmbiguous,
     };
   }
@@ -3135,7 +3151,7 @@ function classifyRefundCalls(
     a: ParsedReceiptCall,
     maskedLifecycleUnrecorded = false,
   ): RefundCallsOutcome => {
-    if (!isVerifiedOkEcpayCall(a)) {
+    if (!isVerifiedOkEcpayCall(a) || a.rtnCode === null) {
       return makeUnknown(maskedLifecycleUnrecorded);
     }
     return a.rtnCode === 1
@@ -5067,6 +5083,13 @@ function validatePaxReceiptSteps(
           stepOutcome.merchantTradeNo_sha12 !== outcome.merchantTradeNo_sha12)
       ) {
         rejectionCodes.push("merchant_trade_no_correlation_mismatch");
+      }
+      if (
+        Object.hasOwn(stepOutcome, "ledgerErrorCode") &&
+        stepOutcome.ledgerErrorCode !== undefined &&
+        stepOutcome.ledgerErrorCode !== outcome.errorCode
+      ) {
+        rejectionCodes.push("pax_source_step_mismatch");
       }
       if (
         Object.hasOwn(stepOutcome, "tradeNo_sha12") &&
@@ -7292,7 +7315,7 @@ function validatePaxReceiptCalls(
       }
     }
     const isUnbindCallSucceeded = (c: ParsedReceiptCall): boolean =>
-      isVerifiedOkEcpayCall(c) && (c.rtnCode === 1 || c.rtnCode === 10100252);
+      isVerifiedOkEcpayCall(c) && c.rtnCode === 1;
     if (unbindCalls.length > 2) {
       rejectionCodes.push("pax_source_call_mismatch");
     } else if (unbindCalls.length === 2) {
@@ -7830,42 +7853,65 @@ function validatePaxReceiptCalls(
     } else if (receipt.scenario === "declined") {
       if (
         !isVerifiedOkEnvelope ||
-        (c.rtnCode === 1 && isValidDigest12(c.fields.tradeNo_sha12)) ||
-        (c.rtnCode !== null &&
-          ECPAY_CAPTURE_PENDING_CONFIRMATION_CODES.has(c.rtnCode))
+        c.rtnCode === null ||
+        c.rtnCode === 1 ||
+        ECPAY_CAPTURE_PENDING_CONFIRMATION_CODES.has(c.rtnCode)
       ) {
         rejectionCodes.push("pax_source_call_mismatch");
       } else {
-        const mappedError =
-          c.rtnCode !== null &&
-          ECPAY_CAPTURE_INVALID_METHOD_CODES.has(c.rtnCode)
-            ? "invalid_method"
-            : c.rtnCode !== null &&
-                ECPAY_CAPTURE_UNAVAILABLE_CODES.has(c.rtnCode)
-              ? "unavailable"
-              : "card_declined";
+        const mappedError = ECPAY_CAPTURE_INVALID_METHOD_CODES.has(c.rtnCode)
+          ? "invalid_method"
+          : ECPAY_CAPTURE_UNAVAILABLE_CODES.has(c.rtnCode)
+            ? "unavailable"
+            : "card_declined";
         if (mappedError !== outcome.errorCode) {
           rejectionCodes.push("pax_source_call_mismatch");
         }
       }
     } else if (receipt.scenario === "timeout") {
-      const isPendingCode =
+      const isIndeterminateCode =
         isVerifiedOkEnvelope &&
-        c.rtnCode !== null &&
-        ECPAY_CAPTURE_PENDING_CONFIRMATION_CODES.has(c.rtnCode);
+        (c.rtnCode === null ||
+          ECPAY_CAPTURE_PENDING_CONFIRMATION_CODES.has(c.rtnCode) ||
+          (c.rtnCode === 1 && !isValidDigest12(c.fields.tradeNo_sha12)));
       const isDefinitiveCaptureOrDecline =
-        isVerifiedOkEnvelope && !isPendingCode;
+        isVerifiedOkEnvelope && !isIndeterminateCode;
       if (isDefinitiveCaptureOrDecline) {
         rejectionCodes.push("pax_source_call_mismatch");
       } else if (
         receipt.timeoutResolution === "unresolved_readback_pending" &&
         outcome.readbackCount === 0
       ) {
+        const isPendingCode =
+          isVerifiedOkEnvelope &&
+          c.rtnCode !== null &&
+          ECPAY_CAPTURE_PENDING_CONFIRMATION_CODES.has(c.rtnCode);
         if (isPendingCode && outcome.status !== "pending") {
           rejectionCodes.push("pax_source_call_mismatch");
         } else if (!isPendingCode && outcome.status !== "unknown") {
           rejectionCodes.push("pax_source_call_mismatch");
         }
+      }
+    }
+  }
+
+  if (receipt.scenario === "declined") {
+    const rawDecline = (receipt as unknown as Record<string, unknown>).decline;
+    if (isPlainObject(rawDecline)) {
+      if (
+        Object.hasOwn(rawDecline, "ledgerErrorCode") &&
+        rawDecline.ledgerErrorCode !== undefined &&
+        rawDecline.ledgerErrorCode !== outcome.errorCode
+      ) {
+        rejectionCodes.push("pax_source_call_mismatch");
+      }
+      if (
+        Object.hasOwn(rawDecline, "providerRtnCode") &&
+        rawDecline.providerRtnCode !== undefined &&
+        captureCalls.length === 1 &&
+        rawDecline.providerRtnCode !== captureCalls[0]!.rtnCode
+      ) {
+        rejectionCodes.push("pax_source_call_mismatch");
       }
     }
   }
@@ -7969,6 +8015,8 @@ function validatePaxReceiptCalls(
           if (
             outcome.errorCode !== "card_declined" ||
             !isVerifiedOkEcpayCall(lastQ) ||
+            lastQ.rtnCode === null ||
+            ECPAY_CAPTURE_PENDING_CONFIRMATION_CODES.has(lastQ.rtnCode) ||
             !canHaveNumericOrderInfoTradeStatus ||
             lastClass.unavailableCode
           ) {

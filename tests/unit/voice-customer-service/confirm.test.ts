@@ -808,6 +808,9 @@ describe("VCS-CONFIRM-001 VoiceConfirmationService, utterance evidence, and sing
     h.repository.findReceiptByActionKey = vi.fn(
       async () => ({ status: "succeeded", orderId: "ORD-C5" }) as never,
     );
+    h.repository.findOrdersInSessionScope = vi.fn(
+      async () => new Map([["ORD-C5", liveOrder]]),
+    );
     h.repository.listCallResourceLinks = vi.fn(async () => []);
     h.repository.listActiveIdentityGrants = vi.fn(async () => []);
     h.repository.bindIntentResource = vi.fn(async () => undefined as never);

@@ -14,6 +14,7 @@ import {
   caseProblems,
   evaluate,
   finalize,
+  invoiceStop,
   JourneyStop,
   registerLedgerSecrets,
   REQUIRED_CASES,
@@ -24,6 +25,7 @@ import {
   zeroFares,
   type CaseId,
   type CaseReceipt,
+  type InvoiceSubmit,
   type OrderReceipt,
   type RuntimeSnapshot,
   type SettingReceipt,
@@ -79,11 +81,15 @@ const order = (
     },
     invoice: {
       invoiceId,
+      periodStart: "2026-12-25T01:00:00.000Z",
+      periodEnd: "2026-12-25T01:00:30.000Z",
       lineAmount: fare,
       invoiceAmount: fare,
       lineCount,
       otherLineCount: 0,
       linesSumToTotal: true,
+      invoicesForPeriod: 1,
+      timesInvoiced: 1,
       tenantPageRead: true,
       opsPageRead: true,
     },
@@ -360,6 +366,44 @@ describe("one case", () => {
       "INVOICE_READBACK_MISSING",
     ],
     [
+      "a period that starts one millisecond late",
+      (o) => {
+        o.invoice.periodStart = "2026-12-25T01:00:30.001Z";
+        o.invoice.periodEnd = "2026-12-25T01:00:31.000Z";
+      },
+      "INVOICE_PERIOD_MISSES_ORDER",
+    ],
+    [
+      "a period that ends one millisecond early",
+      (o) => (o.invoice.periodEnd = "2026-12-25T01:00:29.999Z"),
+      "INVOICE_PERIOD_MISSES_ORDER",
+    ],
+    [
+      "no period",
+      (o) => delete (o.invoice as Partial<typeof o.invoice>).periodEnd,
+      "INVOICE_PERIOD_MISSES_ORDER",
+    ],
+    [
+      "a second invoice after the same form was sent again",
+      (o) => (o.invoice.invoicesForPeriod = 2),
+      "INVOICE_REPEATED",
+    ],
+    [
+      "a period that was not sent again",
+      (o) => delete (o.invoice as Partial<typeof o.invoice>).invoicesForPeriod,
+      "INVOICE_REPEATED",
+    ],
+    [
+      "a trip billed again with a later end",
+      (o) => (o.invoice.timesInvoiced = 2),
+      "ORDER_BILLED_TWICE",
+    ],
+    [
+      "trips that were not sent with a later end",
+      (o) => delete (o.invoice as Partial<typeof o.invoice>).timesInvoiced,
+      "ORDER_BILLED_TWICE",
+    ],
+    [
       "the other direction",
       (o) => (o.direction = "dropoff"),
       "WRONG_DIRECTION",
@@ -411,6 +455,88 @@ describe("one case", () => {
       (item, index) => (item.slot = `${index % 2}/x/${index}`),
     );
     expect(caseProblems(twoBatches)).toEqual(["GROUP_SHAPE"]);
+  });
+});
+
+describe("an invoice page that did not open", () => {
+  const answered: InvoiceSubmit = {
+    sent: true,
+    status: 200,
+    shown: null,
+    refusalCode: null,
+    signedOut: false,
+    recorded: false,
+  };
+  it.each<[string, Partial<InvoiceSubmit>, string]>([
+    [
+      "the browser kept the form back",
+      { sent: false, status: null },
+      "INVOICE_FORM_NOT_SENT invoiceRecorded=false",
+    ],
+    [
+      // Run 51914353293 on shared dev: the site itself refused all four.
+      "the tenant site refused the form",
+      { status: 500, shown: "refused" },
+      "INVOICE_SITE_REFUSED HTTP 500 invoiceRecorded=false",
+    ],
+    [
+      "the billing API refused the period",
+      { shown: "refused", refusalCode: "VALIDATION_ERROR" },
+      "INVOICE_API_REFUSED VALIDATION_ERROR invoiceRecorded=false",
+    ],
+    [
+      "nothing answered, and the register cannot be read either",
+      { status: null, recorded: null },
+      "INVOICE_NO_ANSWER",
+    ],
+    [
+      "nothing answered, but the invoice exists",
+      { status: null, recorded: true },
+      "INVOICE_NO_ANSWER invoiceRecorded=true",
+    ],
+    [
+      "the invoice exists, but its page did not open",
+      { shown: "created", recorded: true },
+      "INVOICE_PAGE_NOT_OPENED invoiceRecorded=true",
+    ],
+    [
+      "the session had ended",
+      { status: 303, signedOut: true },
+      "INVOICE_SIGNED_OUT invoiceRecorded=false",
+    ],
+  ])("says that %s", (_name, seen, message) => {
+    expect(invoiceStop({ ...answered, ...seen }).message).toBe(message);
+  });
+
+  it("keeps anything but an error code out of the stop", () => {
+    for (const refusalCode of [
+      "No eligible trips found",
+      "0900000036",
+      "eyJ.a.b",
+    ])
+      expect(
+        invoiceStop({ ...answered, shown: "refused", refusalCode }).message,
+      ).toBe("INVOICE_API_REFUSED invoiceRecorded=false");
+  });
+
+  it("keeps the reason and the register answer in the receipt", () => {
+    const stop = safeStop(
+      invoiceStop({ ...answered, status: 500 }),
+      "tenant generates the invoice",
+    );
+    const receipt: CaseReceipt = {
+      caseId: "airport_pickup",
+      status: "failed",
+      orders: [],
+      failure: { code: stop.code, ...stop.facts },
+    };
+    expect(receipt.failure).toEqual({
+      code: "INVOICE_SITE_REFUSED",
+      stage: "tenant generates the invoice",
+      status: 500,
+      invoiceRecorded: false,
+    });
+    expect(caseProblems(receipt)).toEqual(["CASE_FAILED:INVOICE_SITE_REFUSED"]);
   });
 });
 

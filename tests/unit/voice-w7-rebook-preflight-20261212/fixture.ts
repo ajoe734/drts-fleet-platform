@@ -342,6 +342,9 @@ export function fixture({ withMatrix = true } = {}) {
     },
     findSessionById: async () => session,
     findResourceScopeById: async () => scope,
+    // This fixture has one scope, and every order belongs to it.
+    findOrdersInSessionScope: async (_sid: string, ids: readonly string[]) =>
+      new Map(ids.map((id) => [id, order])),
     findResolvedLocationByRef: async (_sid: string, ref: string) =>
       ref === "pickup"
         ? pickup

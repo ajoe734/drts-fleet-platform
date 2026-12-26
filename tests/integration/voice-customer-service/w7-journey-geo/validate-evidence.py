@@ -18,6 +18,16 @@ W7 = str(TEST.relative_to(ROOT))
 R03_GLOB = "tests/integration/voice-customer-service/*r03-*.integration.test.ts"
 READBACKS = "passed_with_independent_readbacks"
 ASSERTIONS = "hosted_assertions_passed"
+# Runs before the r03_runs ledger, oldest first. Only journey-geo probes cite them,
+# as "passed" or "failed". Those probes always write readbacks.
+EARLIER_RUNS = (
+    "hosted_r03_original_20",
+    "hosted_r03_repaired_25",
+    "hosted_r03_cancellation_diagnostic_25",
+    "hosted_r03_cancellation_repair_25",
+    "hosted_r03_receipt_repair_25",
+    "hosted_r03_confirmation_rollback_25",
+)
 EXPECTED = {
     "VA-" + value
     for value in (
@@ -103,11 +113,11 @@ def imported_test_code(source, paths):
 def check_labels(rows, runs):
     """A hosted label needs a clean recorded run, and readbacks need their file."""
     for row in rows:
-        weakest = {READBACKS}
+        weakest = set() if row["tests"] else {None}
         for ref in row["tests"]:
             keys = [key for key in ref if key not in {"path", "title"}]
-            # Before r03_runs, journey-geo probes used "passed"; they always write readbacks.
-            require(ref["path"] == W7 or set(keys) <= set(runs), f"Hosted run is not in the ledger: {ref['title']}")
+            earlier = EARLIER_RUNS if ref["path"] == W7 else ()
+            require(set(keys) <= {*runs, *earlier}, f"Hosted run is not in the ledger: {ref['title']}")
             claims = [(ref[key], runs[key]) for key in runs if key in ref]
             for label, run in claims:
                 require(label in {READBACKS, ASSERTIONS}, f"Unknown hosted label: {label!r}")
@@ -119,12 +129,13 @@ def check_labels(rows, runs):
                 entry = run["cited_tests"].get(ref["path"], {}).get(ref["title"])
                 require(entry and entry["reported"] > 0, f"Test is not in the run record: {ref['title']}")
                 require(label == ASSERTIONS or entry.get("readback_file") in run["files"], f"No readback file: {ref['title']}")
-            if claims or ref["path"] != W7:
-                weakest.add(claims[-1][0] if claims else None)
+            # The latest result counts. A citation without one gives no hosted credit.
+            latest = [ref[key] for key in earlier if key in ref][-1:]
+            weakest.add(claims[-1][0] if claims else READBACKS if latest == ["passed"] else None)
         allowed = {None: set(), ASSERTIONS: {ASSERTIONS}, READBACKS: {ASSERTIONS, READBACKS}}
         for field in ("probe_status", "assertions_execution_status"):
             require(
-                row.get(field) not in allowed[READBACKS] or all(row[field] in allowed[label] for label in weakest),
+                "pass" not in str(row.get(field)) or all(row[field] in allowed[label] for label in weakest),
                 f"Case label exceeds its weakest cited test: {row['case_id']}",
             )
 

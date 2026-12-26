@@ -7879,7 +7879,22 @@ export class OwnedMobilityService
       return { ...dispatchJob };
     }
 
-    const liveCandidates = this.listEligibleDispatchCandidates(order);
+    let liveCandidates: DispatchCandidate[];
+    try {
+      liveCandidates = this.listEligibleDispatchCandidates(order);
+    } catch (error) {
+      // Historical dispatch jobs may reference a service product that was later
+      // deactivated (for example after a temporary category is restored to
+      // inactive). Keep the stored snapshot rather than failing the whole
+      // GET /api/dispatch/tasks list read with HTTP 404.
+      if (
+        error instanceof ApiRequestError &&
+        error.code === "SERVICE_PRODUCT_INACTIVE"
+      ) {
+        return { ...dispatchJob };
+      }
+      throw error;
+    }
 
     return {
       ...dispatchJob,
@@ -10455,11 +10470,14 @@ export class OwnedMobilityService
     // the in-memory cache -- but only after the lock (below) confirms this
     // reject is actually legal, so a stale/superseded reject never leaves a
     // phantom attempt behind in memory that was never durably persisted.
-    const buildDispatchAttempt = (): DispatchAttemptRecord => ({
+    const buildDispatchAttempt = (
+      targetTask: Pick<DriverTaskRecord, "dispatchJobId">,
+      targetOrderId: string,
+    ): DispatchAttemptRecord => ({
       attemptId: randomUUID(),
-      dispatchJobId: task.dispatchJobId,
-      orderId: order.orderId,
-      sequence: this.nextAttemptSequence(task.dispatchJobId),
+      dispatchJobId: targetTask.dispatchJobId,
+      orderId: targetOrderId,
+      sequence: this.nextAttemptSequence(targetTask.dispatchJobId),
       outcome: "rejected",
       reasonCode: command.reasonCode,
       createdAt: now,
@@ -10471,14 +10489,52 @@ export class OwnedMobilityService
       // transaction -- a crash between a separately-committed reject and a
       // separately-committed release would strand a held/occupied
       // reservation with no expiry and no path back to "released".
-      const committed = await this.ownedMobilityRepository.withTransaction(
-        async (tx) => {
-          const lockedAssignment =
-            await this.ownedMobilityRepository!.lockDispatchAssignmentForUpdate(
+      // Lock in the shared assignment -> task -> job -> order order when full
+      // CAS bundle locking is available so a stale in-memory order snapshot
+      // can never overwrite a concurrent booking edit or revive a terminal
+      // order.
+      const repository = this.ownedMobilityRepository;
+      const useBundleCas =
+        typeof repository.loadDriverTaskCompletionBundleForUpdate ===
+          "function" && typeof repository.updateOrderWithCas === "function";
+      const committed = await repository.withTransaction(async (tx) => {
+        if (useBundleCas) {
+          let bundle: DriverTaskCompletionBundleRecord | null;
+          try {
+            bundle = await repository.loadDriverTaskCompletionBundleForUpdate(
+              tx,
+              taskId,
+            );
+          } catch (error) {
+            if (
+              !(error instanceof ApiRequestError) ||
+              error.code !== "ASSIGNMENT_TASK_RECONCILIATION_REQUIRED"
+            ) {
+              throw error;
+            }
+            bundle = null;
+          }
+          let lockedAssignment = bundle?.assignment;
+          if (!bundle) {
+            const current = await repository.lockDispatchAssignmentForUpdate(
               tx,
               assignment.assignmentId,
             );
-          if (!lockedAssignment || lockedAssignment.status !== "assigned") {
+            if (current?.status === "assigned") {
+              throw new ApiRequestError(
+                HttpStatus.CONFLICT,
+                "ASSIGNMENT_TASK_RECONCILIATION_REQUIRED",
+                "Active assignment task requires reconciliation.",
+                { taskId },
+              );
+            }
+            lockedAssignment = current ?? undefined;
+          }
+          if (
+            !bundle ||
+            !lockedAssignment ||
+            lockedAssignment.status !== "assigned"
+          ) {
             throw new ApiRequestError(
               HttpStatus.CONFLICT,
               "ASSIGNMENT_NOT_AWAITING_ACCEPTANCE",
@@ -10489,13 +10545,11 @@ export class OwnedMobilityService
               },
             );
           }
-          const lockedTask =
-            await this.ownedMobilityRepository!.lockDriverTaskForUpdate(
-              tx,
-              taskId,
-            );
+          const lockedTask = bundle.task;
+          const currentOrder = bundle.order;
           if (
             lockedAssignment.orderId !== order.orderId ||
+            lockedAssignment.orderId !== currentOrder.orderId ||
             !this.isReconciledAssignmentTask(lockedAssignment, lockedTask)
           ) {
             throw new ApiRequestError(
@@ -10505,11 +10559,24 @@ export class OwnedMobilityService
               { taskId },
             );
           }
+          if (["cancelled", "completed"].includes(currentOrder.status)) {
+            throw new ApiRequestError(
+              HttpStatus.CONFLICT,
+              "ASSIGNMENT_NOT_AWAITING_ACCEPTANCE",
+              "This offer is no longer awaiting driver acceptance.",
+              {
+                assignmentId: lockedAssignment.assignmentId,
+                orderId: currentOrder.orderId,
+                orderStatus: currentOrder.status,
+                status: lockedAssignment.status,
+              },
+            );
+          }
           this.assertOwnedDriverTaskActionAllowed(lockedTask, "reject");
           this.assertDriverTaskTransition(lockedTask, "rejected");
 
           const updatedTask: DriverTaskRecord = {
-            ...lockedTask,
+            ...this.cloneTask(lockedTask, currentOrder),
             status: "rejected",
           };
           const updatedAssignment: DispatchAssignmentRecord = {
@@ -10519,27 +10586,29 @@ export class OwnedMobilityService
             rejectedAt: now,
             updatedAt: now,
           };
-          const updatedOrder: OwnedOrderRecord = {
-            ...order,
-            ...(order.bookingQualification
-              ? {
-                  bookingQualification: structuredClone(
-                    order.bookingQualification,
-                  ),
-                }
-              : {}),
-            status: "redispatch_required",
-            updatedAt: now,
-          };
-          const dispatchAttempt = buildDispatchAttempt();
-          const traceLog = this.appendTrace(order.orderId, "driver.rejected", {
-            taskId,
-            reasonCode: command.reasonCode,
-            reasonNote: command.reasonNote ?? null,
-          });
+          const updatedOrder = this.cloneOrder(currentOrder);
+          updatedOrder.status = "redispatch_required";
+          updatedOrder.updatedAt = now;
+          const dispatchAttempt = buildDispatchAttempt(
+            lockedTask,
+            currentOrder.orderId,
+          );
+          const traceLog = this.buildTraceLog(
+            currentOrder.orderId,
+            "driver.rejected",
+            {
+              taskId,
+              reasonCode: command.reasonCode,
+              reasonNote: command.reasonNote ?? null,
+            },
+          );
 
-          await this.ownedMobilityRepository!.persistOrderWorkflow(tx, {
-            orders: [updatedOrder],
+          updatedOrder.aggregateVersion = await repository.updateOrderWithCas(
+            tx,
+            updatedOrder,
+            currentOrder.aggregateVersion ?? 1,
+          );
+          await repository.persistOrderWorkflow(tx, {
             dispatchAssignments: [updatedAssignment],
             driverTasks: [updatedTask],
             dispatchAttempts: [dispatchAttempt],
@@ -10548,8 +10617,8 @@ export class OwnedMobilityService
           // SD §7.6: a valid reject releases the shared reservation so
           // another dispatch attempt can pick up the same driver/vehicle,
           // atomically with the reject write.
-          await this.ownedMobilityRepository!.releaseDispatchResourceReservations(
-            assignment.assignmentId,
+          await repository.releaseDispatchResourceReservations(
+            lockedAssignment.assignmentId,
             tx,
           );
 
@@ -10558,9 +10627,134 @@ export class OwnedMobilityService
             updatedAssignment,
             updatedOrder,
             dispatchAttempt,
+            traceLog,
+            dispatchJob: bundle.dispatchJob,
           };
-        },
-      );
+        }
+
+        const lockedAssignment =
+          await repository.lockDispatchAssignmentForUpdate(
+            tx,
+            assignment.assignmentId,
+          );
+        if (!lockedAssignment || lockedAssignment.status !== "assigned") {
+          throw new ApiRequestError(
+            HttpStatus.CONFLICT,
+            "ASSIGNMENT_NOT_AWAITING_ACCEPTANCE",
+            "This offer is no longer awaiting driver acceptance.",
+            {
+              assignmentId: assignment.assignmentId,
+              status: lockedAssignment?.status ?? null,
+            },
+          );
+        }
+        const lockedTask = await repository.lockDriverTaskForUpdate(tx, taskId);
+        if (
+          lockedAssignment.orderId !== order.orderId ||
+          !this.isReconciledAssignmentTask(lockedAssignment, lockedTask)
+        ) {
+          throw new ApiRequestError(
+            HttpStatus.CONFLICT,
+            "ASSIGNMENT_TASK_RECONCILIATION_REQUIRED",
+            "Active assignment task requires reconciliation.",
+            { taskId },
+          );
+        }
+        const lockedOrderRow =
+          typeof repository.findOrderForUpdate === "function"
+            ? await repository.findOrderForUpdate(tx, lockedAssignment.orderId)
+            : { order, aggregateVersion: order.aggregateVersion ?? 1 };
+        if (!lockedOrderRow) {
+          throw new ApiRequestError(
+            HttpStatus.CONFLICT,
+            "ASSIGNMENT_TASK_RECONCILIATION_REQUIRED",
+            "Active assignment order requires reconciliation.",
+            { taskId, orderId: lockedAssignment.orderId },
+          );
+        }
+        const currentOrder = lockedOrderRow.order;
+        if (["cancelled", "completed"].includes(currentOrder.status)) {
+          throw new ApiRequestError(
+            HttpStatus.CONFLICT,
+            "ASSIGNMENT_NOT_AWAITING_ACCEPTANCE",
+            "This offer is no longer awaiting driver acceptance.",
+            {
+              assignmentId: lockedAssignment.assignmentId,
+              orderId: currentOrder.orderId,
+              orderStatus: currentOrder.status,
+              status: lockedAssignment.status,
+            },
+          );
+        }
+        this.assertOwnedDriverTaskActionAllowed(lockedTask, "reject");
+        this.assertDriverTaskTransition(lockedTask, "rejected");
+
+        const updatedTask: DriverTaskRecord = {
+          ...this.cloneTask(lockedTask, currentOrder),
+          status: "rejected",
+        };
+        const updatedAssignment: DispatchAssignmentRecord = {
+          ...lockedAssignment,
+          status: "rejected",
+          rejectReasonCode: command.reasonCode,
+          rejectedAt: now,
+          updatedAt: now,
+        };
+        const updatedOrder = this.cloneOrder(currentOrder);
+        updatedOrder.status = "redispatch_required";
+        updatedOrder.updatedAt = now;
+        const dispatchAttempt = buildDispatchAttempt(
+          lockedTask,
+          currentOrder.orderId,
+        );
+        const traceLog = this.buildTraceLog(
+          currentOrder.orderId,
+          "driver.rejected",
+          {
+            taskId,
+            reasonCode: command.reasonCode,
+            reasonNote: command.reasonNote ?? null,
+          },
+        );
+
+        if (typeof repository.updateOrderWithCas === "function") {
+          updatedOrder.aggregateVersion = await repository.updateOrderWithCas(
+            tx,
+            updatedOrder,
+            lockedOrderRow.aggregateVersion,
+          );
+          await repository.persistOrderWorkflow(tx, {
+            dispatchAssignments: [updatedAssignment],
+            driverTasks: [updatedTask],
+            dispatchAttempts: [dispatchAttempt],
+            dispatchTraceLogs: [traceLog],
+          });
+        } else {
+          await repository.persistOrderWorkflow(tx, {
+            orders: [updatedOrder],
+            dispatchAssignments: [updatedAssignment],
+            driverTasks: [updatedTask],
+            dispatchAttempts: [dispatchAttempt],
+            dispatchTraceLogs: [traceLog],
+          });
+        }
+        // SD §7.6: a valid reject releases the shared reservation so
+        // another dispatch attempt can pick up the same driver/vehicle,
+        // atomically with the reject write.
+        await repository.releaseDispatchResourceReservations(
+          lockedAssignment.assignmentId,
+          tx,
+        );
+
+        return {
+          updatedTask,
+          updatedAssignment,
+          updatedOrder,
+          dispatchAttempt,
+          traceLog,
+          dispatchJob: null as DispatchJobRecord | null,
+        };
+      });
 
       this.dispatchAttempts = [
         committed.dispatchAttempt,
@@ -10569,9 +10763,33 @@ export class OwnedMobilityService
       Object.assign(task, committed.updatedTask);
       Object.assign(assignment, committed.updatedAssignment);
       Object.assign(order, committed.updatedOrder);
+      if (committed.dispatchJob) {
+        this.applyReplayedDriverTaskCompletionBundle({
+          order: committed.updatedOrder,
+          task: committed.updatedTask,
+          assignment: committed.updatedAssignment,
+          dispatchJob: committed.dispatchJob,
+        });
+      } else {
+        this.applyAuthoritativeOrder(committed.updatedOrder);
+      }
+      this.dispatchTraceLogs = [committed.traceLog, ...this.dispatchTraceLogs];
     } else {
       this.assertDriverTaskTransition(task, "rejected");
-      const dispatchAttempt = buildDispatchAttempt();
+      if (["cancelled", "completed"].includes(order.status)) {
+        throw new ApiRequestError(
+          HttpStatus.CONFLICT,
+          "ASSIGNMENT_NOT_AWAITING_ACCEPTANCE",
+          "This offer is no longer awaiting driver acceptance.",
+          {
+            assignmentId: assignment.assignmentId,
+            orderId: order.orderId,
+            orderStatus: order.status,
+            status: assignment.status,
+          },
+        );
+      }
+      const dispatchAttempt = buildDispatchAttempt(task, order.orderId);
       this.dispatchAttempts = [dispatchAttempt, ...this.dispatchAttempts];
       task.status = "rejected";
       assignment.status = "rejected";
@@ -10596,9 +10814,11 @@ export class OwnedMobilityService
         "reject_driver_task",
       );
     }
+    const latestOrder = this.requireOrder(order.orderId);
+    const latestTask = this.requireTask(taskId);
     await this.recordAudit(
       {
-        actorId: task.driverId,
+        actorId: latestTask.driverId,
         actorType: "ops_user",
         tenantId: null,
         moduleName: "driver-task",
@@ -10607,18 +10827,18 @@ export class OwnedMobilityService
         resourceId: taskId,
         newValuesSummary: {
           reasonCode: command.reasonCode,
-          status: task.status,
+          status: latestTask.status,
         },
       },
       requestId,
     );
     await this.ownedMobilityTaskEventsService.publishTaskUpdated(
-      task,
-      order,
+      latestTask,
+      latestOrder,
       requestId,
     );
-    await this.publishLatestDispatchJobUpdate(order.orderId, requestId);
-    return this.cloneTask(task);
+    await this.publishLatestDispatchJobUpdate(latestOrder.orderId, requestId);
+    return this.cloneTask(latestTask);
   }
 
   async departDriverTask(

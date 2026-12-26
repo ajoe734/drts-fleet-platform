@@ -234,6 +234,7 @@ function prepare({ place, ports }: ReturnType<typeof createJourneyHarness>) {
   const locations = ["pickup", "dropoff"];
   const payload = {
     qualificationScope,
+    scopeOwner: { brandId: session.brandId, operatingUnitId: null },
     timing,
     passengerCount: requirements.passengerCount,
     requiredCapabilities: requirements.requiredCapabilities,

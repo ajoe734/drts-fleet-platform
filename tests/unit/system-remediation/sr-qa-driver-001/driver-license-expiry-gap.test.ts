@@ -78,14 +78,19 @@ describe("SR-QA-DRIVER-001 C061: vehicle insurance expiry -> dispatch block (pos
       .find((v) => v.vehicleId === "veh-demo-001")!;
     expect(before.insuranceStatus).toBe("valid");
 
-    // policy-demo-001 (veh-demo-001's only seeded policy) is active with
-    // endAt "2026-12-31T23:59:59.000Z". Re-running activation with a
-    // reference time after that endAt exercises the exact same expiry
-    // transition a real end-of-coverage would trigger.
+    // policy-demo-001 (veh-demo-001's only seeded policy) is active with a
+    // seeded endAt. Re-running activation with a reference time after that
+    // endAt exercises the exact same expiry transition a real end-of-coverage
+    // would trigger.
+    const seededPolicy = registry
+      .listPolicies()
+      .find((p) => p.policyId === "policy-demo-001")!;
     const activated = await registry.activateInsurancePolicy(
       "policy-demo-001",
       {
-        activatedAt: "2027-01-15T00:00:00.000Z",
+        activatedAt: new Date(
+          Date.parse(seededPolicy.endAt) + 15 * 24 * 60 * 60 * 1000,
+        ).toISOString(),
       },
     );
     expect(activated.status).toBe("expired");

@@ -2,9 +2,7 @@
 # dev. Two pull requests can each pass and still disagree once both are merged,
 # and a check of the pull request head alone never sees that.
 #
-# No secret, cloud login, service or paid call. The checks that need a database,
-# a call or a live provider are not connected yet. They are described in
-# tests/e2e/voice-audio/ci/hosted-workflow.yml.example.
+# Manual D2 only verifies approval and budget. Neither job starts a provider.
 name: Voice audio E2E
 
 "on":
@@ -67,19 +65,29 @@ name: Voice audio E2E
       - "patches/**"
       - ".npmrc"
       - ".gitignore"
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        type: string
+        required: true
+        description: Full commit SHA locked by the independent controller
+      profile:
+        type: choice
+        required: true
+        options: [D2_sip_audio_live_provider]
+        description: Check approval and budget only. No calls or spending.
 
 permissions:
   contents: read
 
-concurrency:
-  # A new commit stops the older run of its pull request. A merge has a group of
-  # its own, so no version of dev loses its run to the next merge.
-  group: voice-audio-e2e-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: true
-
 jobs:
   offline:
     name: Voice audio offline list
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    concurrency:
+      # Only supersede the older PR head. Each merge gets its own group.
+      group: voice-audio-e2e-${{ github.event.pull_request.number || github.sha }}
+      cancel-in-progress: true
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -135,3 +143,70 @@ jobs:
             --collect-timeout-seconds 180 \
             --run-timeout-seconds 600 \
             --out "$RUNNER_TEMP/voice-audio-offline"
+
+  d2:
+    name: D2 approval and budget preflight
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'D2_sip_audio_live_provider'
+    environment: voice-audio-d2
+    concurrency:
+      group: voice-audio-d2
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+      PROFILE: ${{ inputs.profile }}
+    steps:
+      - name: Require protected main and a first attempt
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$PROFILE" == D2_sip_audio_live_provider ]]
+          [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_REF_PROTECTED" == true ]]
+          [[ "$GITHUB_RUN_ATTEMPT" == 1 && "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ && ! "$CANDIDATE_SHA" =~ ^0{40}$ ]]
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: controller
+          persist-credentials: false
+      # Inspect the candidate separately. Never execute it with controller access.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.candidate_sha }}
+          path: candidate
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with: { node-version: 22.23.2 }
+      - name: Measure both clean checkouts
+        id: measured
+        shell: bash
+        run: |
+          set -euo pipefail
+          require_clean_checkout() {
+            local head changes flags
+            head="$(git -C "$1" rev-parse --verify 'HEAD^{commit}')"
+            [[ "$head" == "$2" ]]
+            changes="$(git -C "$1" status --porcelain=v1 --untracked-files=all --ignored=matching)"
+            flags="$(git -C "$1" ls-files -v | sed '/^H /d')"
+            [[ -z "$changes" && -z "$flags" ]]
+            printf '%s=%s\n' "$1" "$head" >> "$GITHUB_OUTPUT"
+          }
+          require_clean_checkout controller "$GITHUB_SHA"
+          require_clean_checkout candidate "$CANDIDATE_SHA"
+      - name: Verify this run's approvals, environment and preflightApprovedD2
+        env:
+          CHECKOUT_SHA: ${{ steps.measured.outputs.candidate }}
+          GH_TOKEN: ${{ github.token }}
+          D2_CONTROL: ${{ secrets.VOICE_AUDIO_D2_CONTROL }}
+        run: |
+          node controller/tests/e2e/voice-audio/run.mjs --d2-preflight
+      - uses: actions/upload-artifact@v4
+        with:
+          name: voice-audio-d2-preflight-${{ inputs.candidate_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/d2-preflight.json
+          if-no-files-found: error
+          retention-days: 7

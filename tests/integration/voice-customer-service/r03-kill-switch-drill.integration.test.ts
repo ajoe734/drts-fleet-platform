@@ -412,6 +412,10 @@ describe.skipIf(!connectionString)(
                 resourceScopeId: scope.scopeId,
                 scopeVersion: scope.version,
               },
+              scopeOwner: {
+                brandId: scope.brandId,
+                operatingUnitId: scope.operatingUnitId,
+              },
             }
           : payload;
       const locationEvidenceRefs: string[] = [];

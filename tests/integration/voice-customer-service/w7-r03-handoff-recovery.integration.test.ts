@@ -2019,8 +2019,11 @@ describe.skipIf(!connectionString)(
         targetResourceType: "order",
       });
       const createTask2Proposal = async (proposalVersion: 1 | 2) => {
-        const { bookingQualification: q, bookingRequirements: r } =
-          buildW7BookingSnapshot(session);
+        const {
+          bookingQualification: q,
+          bookingRequirements: r,
+          scopeOwner,
+        } = buildW7BookingSnapshot(session);
         const locationEvidenceRefs = await Promise.all(
           (["pickup", "dropoff"] as const).map(async (field) => {
             const location = q[field];
@@ -2056,6 +2059,7 @@ describe.skipIf(!connectionString)(
             resourceScopeId: q.resourceScopeId,
             scopeVersion: q.scopeVersion,
           },
+          scopeOwner,
           pickupLocation: q.pickup,
           dropoffLocation: q.dropoff,
           timing: { mode: q.timingMode },

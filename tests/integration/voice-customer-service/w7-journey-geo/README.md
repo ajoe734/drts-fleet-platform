@@ -42,9 +42,9 @@ B11 的跨產品變更、強制 preflight 與後續追蹤紀錄已由 `w7-r03-re
   任何一項引用測試沒有託管標籤時，案例層為 `not_run`，其他測試的標籤與舊 run 仍有效。
 - 目前 13 案因含有只有斷言的測試而標為 `hosted_assertions_passed`，原 W7 probe 的讀回仍在。
   VA-S05 為 `not_run`：引用的 13 項中，七項舊測試有標籤，DEV-7 的六項沒有。
-- 驗證器的 `check_labels` 目前略過沒有標籤的 W7 引用，所以不會擋下「新測試無標籤、案例層卻寫通過」。
-  本索引第一次加入 DEV-7 測試時就犯了這個錯，由審查發現。驗證器不在 DEV-7 的寫入範圍，修改建議見
-  [DEV-7](#dev-7-補上的-s05-授權測試)。
+- 沒有標籤的 W7 引用也算最弱一級。帳本之前的六個 W7 標籤（`hosted_r03_original_20` 至
+  `hosted_r03_confirmation_rollback_25`）只看最近一次，必須是 `passed`。其他名稱的標籤一律拒絕。
+  案例層任何含 `pass` 的字樣都要有託管結果，沒有引用測試的案例也不能寫通過。
 - 33 案的 `status` 都是 `partial_existing_evidence`。兩種標籤都不是整案通過。
 
 ### 綁定的託管執行
@@ -152,21 +152,17 @@ DEV-7 修改了 `w7-r03-journey-geo.integration.test.ts`，所以上方命令在
 - 錄音內容、簡訊碼、商品與服務區查詢是合成資料。到期、撤銷與 scope 變更以 SQL 寫入：
   `apps/api/src` 沒有撤銷 grant 或修改 resource scope 的程式。呼叫方憑證由正式的簽發服務產生。
 
-**發現一項產品缺陷，尚未修正。** 通話改屬另一個 scope 後，為新 scope 簽發的憑證仍可用舊 scope 的 grant
-讀取並取消先前行程，換成另一個品牌也一樣。`VoiceBookingAuthorizationService` 的 `listAuthorizedOrderIds` 與
-`resolveOrderMutationAuthorization` 只看 grant 的 `allowedResourceRefs`，沒有比對訂單與目前的 scope。
-實際呼叫端是 `VoiceToolGatewayService.executeToolCall`，以及 `VoiceDomainToolPorts` 的查詢、準備取消與確認提交。
-搜尋 `apps/api/src` 與 `infra/migrations`，沒有找到會改寫 `voice.session.resource_scope_id` 的程式，所以目前只有直接改
-資料庫才會發生。SD §4.3 規定跨 scope 存取須有明示的管理授權。修正交回原卡。重現為
-`.local/vcs-journeyqa-001-dev-7/grant-crosses-resource-scope.patch`，未放進測試套件。
+**發現一項產品缺陷，已由 [DEV-8](#dev-8-修正歷史訂單的跨範圍存取) 修正。** 通話改屬另一個 scope 後，為新 scope 簽發的憑證
+當時仍可用舊 scope 的 grant 讀取並取消先前行程，換成另一個品牌也一樣。重現為
+`.local/vcs-journeyqa-001-dev-7/grant-crosses-resource-scope.patch`。
 
-| 驗收項或 finding               | 原始碼                                                               | 舊→新結果                                                                   | 命令與證據                                                                | 未驗項                           |
-| ------------------------------ | -------------------------------------------------------------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------- | -------------------------------- |
-| 受理後改變授權，已受理命令收斂 | `VoiceBookingCommandService.validate`、`VoiceCommandRunnerService`   | 沒有測試 → 六項通過。讓執行端也要求 grant 時，到期與撤銷兩項失敗            | 本機 PostgreSQL 16.4：該檔 31 項通過、0 略過，`round2/w7-journey-geo.log` | 託管 run，見下方                 |
-| 失去授權後的新操作被拒絕       | `listActiveIdentityGrants`、`assertVoiceCapabilityScope`、提交時重驗 | 沒有測試 → 通過。分別移除到期、撤銷、憑證權限與提交時檢查，對應測試都會失敗 | `logs/mut-*.log`：九種修改各有測試失敗，未修改的對照組六項通過            | 退款的確認；真人接手後的退款     |
-| 重播不重複寫入                 | `VoiceCommandRunnerService.execute`                                  | 移除終態直接回放後，六項都失敗                                              | 同上                                                                      | 兩個執行端同時執行同一命令       |
-| owner 與 lease 拒絕            | 既有測試、`w7-r03-handoff-recovery`                                  | 不變                                                                        | 本機：`w7-r03-handoff-recovery` 18 項通過，`round2/handoff-recovery.log`  | 無                               |
-| 舊 grant 跨 scope 使用         | `VoiceBookingAuthorizationService`                                   | 缺陷重現：先前行程被取消為 v2                                               | 上述 patch、`logs/defect.log`                                             | 產品修正與修正後的測試，交回原卡 |
+| 驗收項或 finding               | 原始碼                                                               | 舊→新結果                                                                   | 命令與證據                                                                | 未驗項                       |
+| ------------------------------ | -------------------------------------------------------------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------- | ---------------------------- |
+| 受理後改變授權，已受理命令收斂 | `VoiceBookingCommandService.validate`、`VoiceCommandRunnerService`   | 沒有測試 → 六項通過。讓執行端也要求 grant 時，到期與撤銷兩項失敗            | 本機 PostgreSQL 16.4：該檔 31 項通過、0 略過，`round2/w7-journey-geo.log` | 託管 run，見下方             |
+| 失去授權後的新操作被拒絕       | `listActiveIdentityGrants`、`assertVoiceCapabilityScope`、提交時重驗 | 沒有測試 → 通過。分別移除到期、撤銷、憑證權限與提交時檢查，對應測試都會失敗 | `logs/mut-*.log`：九種修改各有測試失敗，未修改的對照組六項通過            | 退款的確認；真人接手後的退款 |
+| 重播不重複寫入                 | `VoiceCommandRunnerService.execute`                                  | 移除終態直接回放後，六項都失敗                                              | 同上                                                                      | 兩個執行端同時執行同一命令   |
+| owner 與 lease 拒絕            | 既有測試、`w7-r03-handoff-recovery`                                  | 不變                                                                        | 本機：`w7-r03-handoff-recovery` 18 項通過，`round2/handoff-recovery.log`  | 無                           |
+| 舊 grant 跨 scope 使用         | `VoiceBookingAuthorizationService`                                   | 缺陷重現：先前行程被取消為 v2                                               | 上述 patch、`logs/defect.log`                                             | 見 DEV-8                     |
 
 證據在主要 checkout 的 `.local/vcs-journeyqa-001-dev-7/`，未進版本庫。本機結果來自本 VM 的私有 PostGIS 容器，
 沒有啟動產品服務或 Compose，也不能取代託管結果。本機為縮短時間，以單一 `psql` 套用退款測試的 migration。
@@ -175,9 +171,91 @@ DEV-7 修改了 `w7-r03-journey-geo.integration.test.ts`，所以上方命令在
 只作為修改產品碼後測試會失敗的紀錄。
 
 託管結果以本卡 PR 的 `ci-integ` 為準，選檔沿用 `*r03-*.integration.test.ts`。取得後由 VCS-JOURNEYQA-001 在帳本
-`r03_runs` 記錄 run、attempt 與案例數，為六項加上標籤，再提升 VA-S05 的案例層標籤。同時應套用
-`round2/validator-unlabelled-w7.patch`：它讓沒有任何標籤的 W7 引用也算入最弱一級。以它檢查 `74245c563` 的索引會
-拒絕 VA-S05，檢查本版則通過。資料庫證據只計 D1。F4、真實語音與原卡四個驗收鍵仍待驗。
+`r03_runs` 記錄 run、attempt 與案例數，為六項加上標籤，再提升 VA-S05 的案例層標籤。資料庫證據只計 D1。F4、真實語音與原卡四個驗收鍵仍待驗。
+
+### DEV-8 修正歷史訂單的跨範圍存取
+
+由 VCS-JOURNEYQA-001-DEV-8 加入，基準是 `origin/dev` 的 `4cb2e5b09373499ffa3af5139bdf5cb3a499eaa6`。
+成果接回原卡 VCS-JOURNEYQA-001 的 VA-S05，原卡的候選與四個驗收鍵不變。
+
+**現在的規則。** 一張訂單要能證明自己屬於通話目前的 scope，才可以查詢、改單、取消、退款或換車。
+同一通電話剛建立的訂單、歷史 grant 列出的訂單都用同一個檢查：`VoiceBookingRepository.findOrdersInSessionScope`。
+scope 列可以在編號不變的情況下改給別的品牌、營運單位或租戶，所以編號相同、scope 列沒有更新過，或訂單由同一通電話建立，
+都不算證明。訂單要自己寫明下單時的品牌與營運單位。
+
+| 訂單已存的資料                                                | 結果                                                                                                |
+| ------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| 寫明 scope、品牌與營運單位（現在的語音訂單）                  | 編號、品牌、營運單位與租戶都和目前的 scope 相同才可用。只改政策或版本的更新不影響                   |
+| 寫明 scope 與營運單位，沒有寫品牌                             | 該訂單自己的受理收據寫明同一品牌時，同上一列；沒有收據就拒絕                                        |
+| 寫明 scope，但沒有寫營運單位（以前的語音訂單）                | 拒絕，scope 列沒有更新過也一樣。「沒有營運單位」要明寫成空值才算有寫                                |
+| 沒有寫 scope，但寫了品牌與營運單位                            | 品牌、營運單位與租戶都相同才可用。用 grant 查詢時，scope 列還要在簽發後沒有改過，否則要重新驗證身分 |
+| 任一項不同、沒有 scope 資料、訂單不存在、scope 停用或已不存在 | 拒絕。同一通電話建立的訂單也一樣                                                                    |
+
+- 語音下單的兩條路徑都要求 scope 仍屬於乘客確認時的品牌與營運單位。準備當時的值存成 `scopeOwner`，
+  確認、受理與建單時和已用 `FOR SHARE` 鎖住的 scope 列比對，不同就不建單，也不拿現在的值補。沒有 migration。
+  - 提案（`VoiceDomainToolPorts`）：`scopeOwner` 隨提案內容一起受雜湊保護。不同或沒有時，確認回
+    `RESOURCE_NOT_ACCESSIBLE`。
+  - 換車：取消原訂單之前，準備與確認都先檢查新訂單的 `scopeOwner`。新訂單不能成立時，原訂單不會被取消。
+  - 正式命令：`VoiceBookingDraftService` 把 `scopeOwner` 寫進草稿快照。草稿版本與受理證明都只能新增，證明裡的快照雜湊
+    綁定這份草稿。`VoiceBookingCommandService.validate` 在受理與執行時各比對一次，不同或沒有就回
+    `VOICE_QUALIFICATION_STALE`；已受理的命令以拒絕結案一次，不建單。
+  - 訂單把同一個 `scopeOwner` 寫進 `ops.phase1_owned_orders.record` 的 `brandId` 與 `operatingUnitId`，
+    這是既有讀取端已在使用的 JSON 欄位。
+  - 租戶不必另存：`voiceOrdinaryRuntimeMappingSchema` 不接受帶租戶的 scope，所以語音訂單的租戶一定是空的。
+- `VoiceBookingRepository.listActiveIdentityGrants` 每次讀取都重新比對，沒有剩下訂單的 `booking_access` 與
+  `refund_access` 不回傳。簽發 grant 時也只收通過比對的訂單。
+- 確認交易內以 `FOR SHARE` 鎖住 scope 列直到提交。訂單列維持最後才鎖（SD §7.1），並由提交時的版本比對保護。
+- 已提交的操作再次確認時，只回傳該操作自己的結果，不新增任何一列。通話已改屬別的 scope 時也一樣，
+  訂單本身仍不能查詢。
+- 影響：以前的語音訂單沒有寫營運單位，AI 一律不能再查詢或異動，須轉人工。本次沒有回填舊資料，因為舊訂單沒有
+  可以證明當時營運單位的紀錄。上線當下尚未完成的舊提案、舊草稿與已受理的舊命令也沒有這份紀錄，會被拒絕，
+  乘客要重新確認一次。
+- `apps/api/src` 沒有更新 scope 列的程式，也沒有會改寫 `voice.session.resource_scope_id` 的程式。測試以 SQL 模擬。
+
+資料庫測試在 `r03-history-order-auth.integration.test.ts` 的
+`VCS-JOURNEYQA-001-DEV-8 orders of a scope that the call has left`。W7 檔沒有新增標題，只在既有的
+S05、B10 與 L08 的案例內加入斷言：
+
+- 「calls moved」與「revoked refund grant」：加入新 scope。
+- 「changed control owner/lease」：準備後 scope 改給別的品牌、營運單位或租戶，停用，消失，以及確認等待期間改變，都沒有建單。
+  沒有 `scopeOwner` 的舊提案，不論 scope 有沒有改給別人都沒有建單。只改 `granted_by` 時照常建單一張。
+- 「revoked after acceptance」：受理後 scope 改給別的品牌、營運單位或租戶，命令都以拒絕結案一次，沒有訂單。沒有 `scopeOwner` 的
+  舊命令，不論 scope 有沒有改給別人也一樣。同一 scope 另一筆已確認但未受理的命令，受理時拒絕，不寫入任何一列。
+- 「with valid grants」：受理後只改 `granted_by`，命令仍完成一次。
+- S05 與 L08 下單後另核對訂單寫明品牌與營運單位。
+
+舊命令的情況是模擬的：草稿不寫 `scopeOwner`，受理那一次跳過 `validate`，執行時用正式的檢查。
+換車的四種組合（取消或新建的確認，新訂單沒有 `scopeOwner` 或 scope 已改給別的營運單位）也在 `r03-history-order-auth` 檔，
+以已派車的計程車走正式的準備、複誦與確認。拒絕取消時，原計程車留在 `assigned` 的 v1；拒絕新訂單時，原單維持已取消的 v2，
+沒有第二張訂單。兩種拒絕都只改語音自己的紀錄。`voice-w7-rebook-preflight-20261212/workflow.test.ts` 另有記憶體版。
+
+審查退回兩次。首輪退回 `8099b23b0ec61e8fc2503f2c5b82dc009bb793ec`（F1、F2），第二輪退回
+`f77548180ec7b223693e636c97c636c63ae5e8dc`（R1、R2）。`round5/` 是目前版本的結果，`round4/` 是舊版重現與提交前的結果，
+`round3/` 是第二輪候選的結果。
+
+| 驗收項或 finding                                | 原始碼                                                            | 舊→新結果                                                                                                                                                                                                                 | 命令與證據                                                                           | 未驗項                                               |
+| ----------------------------------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ | ---------------------------------------------------- |
+| R1：受理後 scope 改給別的營運單位，命令仍建單   | `VoiceBookingCommandService.validate`、`VoiceBookingDraftService` | `f77548180e`：命令 `succeeded`，新單位多一張訂單。新版：以 `VOICE_QUALIFICATION_STALE` 結案一次，沒有訂單。沒有 `scopeOwner` 的舊命令也一樣；單位沒變的新命令仍完成一次                                                   | `round4/old-f775-r1.log`、`round5/w7-full.log`                                       | 託管 run                                             |
+| R2：舊提案沒有 `scopeOwner` 時拿現在的單位補    | `executeConfirmedProposalEffect`                                  | `f77548180e`：scope 改給別的單位後確認仍為 `ok`。新版：`RESOURCE_NOT_ACCESSIBLE`，沒有訂單、收據或關聯。新提案在單位沒變時仍建單一張                                                                                      | `round4/old-f775-r2.log`、`round5/w7-full.log`                                       | 同上                                                 |
+| 同類：乘客確認後、受理前 scope 改給別人         | `VoiceBookingCommandService.validate`                             | `f77548180e`：改品牌或單位後仍可受理。新版：受理拒絕，不寫入任何一列                                                                                                                                                      | `round4/old-f775-accept.log`、`round4/old-f775-r2-brand.log`、`round5/w7-full.log`   | 同上                                                 |
+| 同類：換車的新訂單不能成立，原訂單仍被取消      | `qualifyReplacement`、`executeConfirmedProposalEffect`            | `f77548180e`：新訂單沒有 `scopeOwner` 時，原計程車仍被取消並釋出派車，之後還能以現在的單位建立新訂單。新版：停在取消的確認，原單留在 v1；取消後才發現時，新訂單被拒絕。scope 已改給別的單位時，兩版都由原單自己的檢查拒絕 | `round5/old-f775-rebook-pg.log`、`round5/hist-new.log`、`round4/old-f775-rebook.log` | 託管 run                                             |
+| 第二輪候選讓「Voice audio offline list」失敗    | `tests/e2e/voice-audio/api-db/dispatch.test.ts`                   | `f77548180e`：假資料庫沒有回答 `findOrdersInSessionScope`，240 項失敗，本機清單漏跑。新版：該目錄四檔 349 項通過                                                                                                          | `round5/api-db.log`                                                                  | 託管 run                                             |
+| F1：scope 列直接改成別的品牌後，舊 grant 仍可用 | `findOrdersInSessionScope`                                        | `8099b23b0e`：仍可查詢。新版：列表、查詢、準備與確認改單或取消都拒絕，重新驗證身分也不開放，訂單留在 v1。改成別的營運單位、別的租戶或移除租戶也一樣。只改政策與版本時，寫明品牌與單位的訂單仍可取消一次                   | `round3/old-8099.log`、`round3/hist-new.log`                                         | 託管 run                                             |
+| F2：同通訂單在租戶不符或缺資料時仍可用          | `listSessionBoundOrderIds`、`keepOrdersInSessionScope`            | `8099b23b0e`：scope 改給租戶或別的營運單位、訂單失去 scope 資料，三種都仍可查詢。新版：查詢、列表與已複誦的取消都拒絕，訂單留在 v1。scope 未變時可以取消，提交為 v2                                                       | 同上                                                                                 | 同上                                                 |
+| 只憑 scope 編號、更新時間或同一通電話放行       | `findOrdersInSessionScope`                                        | `25ae97466f`：scope 列沒有更新過時，只寫編號的訂單仍可使用。新版：缺品牌或營運單位就拒絕，歷史訂單與同通訂單都一樣，補齊後可用                                                                                            | `round3/old-25ae.log`、`round3/hist-new.log`                                         | 同上                                                 |
+| 建單時保存品牌與營運單位，缺權威資料時不建單    | `executeConfirmedProposalEffect`、`VoiceCommandRunnerService`     | `25ae97466f`：兩條路徑都沒有寫營運單位，命令路徑也沒有寫品牌。新版：兩條路徑都寫入。scope 改屬別人、停用或消失時不建單                                                                                                    | `round3/w7-a.log`、`round3/w7-b.log`、`round3/mutants.txt`                           | 同上                                                 |
+| 舊 grant 不能跨 scope、品牌、租戶存取           | `keepGrantsInSessionScope`                                        | `4cb2e5b093`：通話改屬別的 scope 後仍可查詢，已複誦的取消提交為 v2。新版全部拒絕。被拒的確認只留下自己的失敗紀錄，其餘拒絕不改任何一列                                                                                    | `logs/old-confirm.log`、`round3/hist-new.log`                                        | 同上                                                 |
+| 退款不能跨 scope                                | `refund_access` 經同一讀取點                                      | 準備退款回 `RESOURCE_NOT_ACCESSIBLE`；已複誦的退款回 `IDENTITY_REQUIRED`，付款資料不變，PSP 呼叫 0 次                                                                                                                     | `round3/w7-a.log`                                                                    | 同上                                                 |
+| 同 scope 查詢與異動保留，命令只收斂一次         | `listAuthorizedOrderIds`、`resolveOrderMutationAuthorization`     | 回到原 scope 後可以改單與取消，各提交一次；重送與換 scope 後重送都不新增任何一列                                                                                                                                          | `round3/hist-new.log`                                                                | 同上                                                 |
+| 撤銷、逾期、用途不符、資料不足                  | `listUsableBookingGrants`、`findOrdersInSessionScope`             | 逐項拒絕，恢復後又可用                                                                                                                                                                                                    | 同上                                                                                 | 同上                                                 |
+| 交易期間 scope 改變                             | `FOR SHARE OF r`                                                  | 租戶或營運單位改變、scope 撤銷、通話搬移先開始時，確認會等待並拒絕；確認先開始時，scope 的更新要等它提交。拿掉鎖時四項失敗                                                                                                | 同上、`round3/mutants.txt`                                                           | 正式環境的並行量                                     |
+| 索引缺託管回執不得寫通過                        | `validate-evidence.py` 的 `check_labels`                          | `74245c563` 誤標的索引：舊版 exit 0，新版 exit 1。本版索引 exit 0。六次歷史 run 重播的輸出與修改前逐字相同                                                                                                                | `logs/validator-old-new.log`、`logs/validator-historical.log`、索引單元測試          | 帳本之前的六個標籤只有名稱與結果，沒有綁定原始檔摘要 |
+
+- 逐項拿掉一個檢查的修改各有測試失敗，未修改的對照組全過（`round3/mutants.txt`；`scopeOwner` 的檢查在 `round5/mutants.txt`）。
+- 索引尚未引用這些新標題。VA-S05 的 `limits` 仍寫著「Open defect」，`case-index.json` 不在本卡的寫入範圍，
+  由原卡取得託管結果後一併更新。
+- 證據在主要 checkout 的 `.local/vcs-journeyqa-001-dev-8/`，未進版本庫。本機結果來自本 VM 的私有 PostGIS 容器，
+  不能取代託管結果。資料庫證據只計 D1。
 
 ### 查過但不引用的測試
 

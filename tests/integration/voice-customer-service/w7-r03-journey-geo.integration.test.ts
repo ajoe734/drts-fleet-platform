@@ -7,6 +7,7 @@
  * unmocked. Refund fixtures reuse full production migrations and a synthetic
  * PSP. No telephony, model, real geography, real PSP, quota or supply claim.
  */
+import type { Pool } from "pg";
 import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -25,6 +26,7 @@ import {
   type GeoPoint,
   type VoiceAgentToolCall,
 } from "@drts/contracts";
+import { computePayloadHash } from "../../../apps/api/src/common/idempotency/canonical-json";
 import type { GeoService } from "../../../apps/api/src/modules/geo/geo.service";
 import {
   VoiceLocationService,
@@ -60,6 +62,20 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
     let paymentOpened = false;
     type Session = Awaited<ReturnType<typeof h.seedSession>>;
     const observations: Array<{ label: string; rows: unknown[] }> = [];
+
+    /** A new order keeps the brand and operating unit of its scope. */
+    async function storesOrigin(db: Pick<Pool, "query">, orderId: unknown) {
+      const { rows } = await db.query(
+        `SELECT o.record->>'brandId' = r.brand_id AS brand,
+           o.record ? 'operatingUnitId' AND o.record->>'operatingUnitId'
+             IS NOT DISTINCT FROM r.operating_unit_id AS operating_unit
+         FROM ops.phase1_owned_orders o JOIN voice.resource_scope r
+           ON r.scope_id::text = o.record->>'resourceScopeId'
+         WHERE o.order_id=$1`,
+        [orderId],
+      );
+      expect(rows).toEqual([{ brand: true, operating_unit: true }]);
+    }
     const outcomes: Array<{
       test: string;
       status: string;
@@ -768,6 +784,111 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
       expect(await businessState(s)).toEqual([
         { orders: 0, receipts: 0, links: 0, consumed: 0 },
       ]);
+
+      // Nor does a prepared booking become an order once its scope is given to
+      // others, revoked or gone. One change commits while the answer waits.
+      // An `unowned` proposal was stored before proposals named their owner, so
+      // it is refused as well when nothing changed.
+      const give = "UPDATE voice.resource_scope SET";
+      for (const [change, code, how] of [
+        [`${give} brand_id=brand_id||'-b'`, "RESOURCE_NOT_ACCESSIBLE"],
+        [`${give} operating_unit_id='unit-b'`, "RESOURCE_NOT_ACCESSIBLE"],
+        [
+          `${give} runtime_mapping=runtime_mapping||'{"tenantId":"tenant-b"}'`,
+          "CAPABILITY_UNAVAILABLE",
+        ],
+        [`${give} status='revoked'`, "CAPABILITY_UNAVAILABLE"],
+        ["DELETE FROM voice.resource_scope", "VOICE_QUALIFICATION_STALE"],
+        [
+          `${give} operating_unit_id='unit-c'`,
+          "RESOURCE_NOT_ACCESSIBLE",
+          "waits",
+        ],
+        [
+          `${give} operating_unit_id='unit-d'`,
+          "RESOURCE_NOT_ACCESSIBLE",
+          "unowned",
+        ],
+        [`${give} granted_by='other'`, "RESOURCE_NOT_ACCESSIBLE", "unowned"],
+        [`${give} granted_by='other'`, "ok"],
+      ] as [string, string, ("waits" | "unowned")?][]) {
+        const waits = how === "waits";
+        const call = await h.seedSession();
+        const { proposalRef, payload } = await prepare(call, {
+          mode: "on_demand",
+        });
+        if (how === "unowned") {
+          const { scopeOwner, ...former } = payload;
+          expect(scopeOwner).toEqual({
+            brandId: call.brandId,
+            operatingUnitId: null,
+          });
+          await h
+            .read()
+            .query(
+              "UPDATE voice.proposal SET payload=$2, payload_hash=$3 WHERE proposal_ref=$1",
+              [proposalRef, former, computePayloadHash(former)],
+            );
+        }
+        const answer = await present(call, proposalRef);
+        const db = await h.read().connect();
+        try {
+          await db.query("BEGIN");
+          // Foreign keys normally keep a used scope from being deleted.
+          await db.query("SET LOCAL session_replication_role = replica");
+          await db.query(`${change} WHERE scope_id=$1`, [call.scopeId]);
+          await db.query(
+            `UPDATE voice.line_binding l SET brand_id=r.brand_id
+             FROM voice.session s JOIN voice.resource_scope r ON r.scope_id=s.resource_scope_id
+             WHERE s.voice_session_id=$1 AND l.line_binding_id=s.line_binding_id
+               AND l.brand_id<>r.brand_id`,
+            [call.sid],
+          );
+          if (!waits) await db.query("COMMIT");
+          const { rows } = await db.query<{ brand_id: string }>(
+            "SELECT brand_id FROM voice.resource_scope WHERE scope_id=$1",
+            [call.scopeId],
+          );
+          const confirmed = h.ports
+            .executeToolCall(
+              {
+                name: "respond_to_confirmation",
+                args: { proposal_ref: proposalRef, decision: "confirm" },
+              },
+              answer.withAnswer(
+                h.makeCtx(
+                  { ...call, brandId: rows[0]?.brand_id ?? call.brandId },
+                  randomUUID(),
+                ),
+              ),
+            )
+            .then(
+              (result) => result.error_code ?? result.outcome,
+              (error: { code: string }) => error.code,
+            );
+          if (waits) {
+            await vi.waitFor(
+              async () => {
+                const { rowCount } = await h
+                  .read()
+                  .query(
+                    "SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'",
+                  );
+                expect(rowCount).toBe(1);
+              },
+              { timeout: 5_000, interval: 20 },
+            );
+            await db.query("COMMIT");
+          }
+          expect(await confirmed, change).toBe(code);
+        } finally {
+          db.release();
+        }
+        const rows = code === "ok" ? 1 : 0;
+        expect(await businessState(call), change).toMatchObject([
+          { orders: rows, receipts: rows, links: rows },
+        ]);
+      }
     });
 
     describe(
@@ -831,8 +952,13 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
         }
 
         /** A confirmed booking that the formal entry can accept. */
-        async function bookingCommand(session: SeededSession) {
-          const fixture = await c.prepareFormalBookingCommand(session);
+        async function bookingCommand(
+          session: SeededSession,
+          withoutScopeOwner = false,
+        ) {
+          const fixture = await c.prepareFormalBookingCommand(session, {
+            withoutScopeOwner,
+          });
           const { request } = fixture;
           const authority = new VoiceCommandCheckpointAuthority(c.bookingRepo);
           // Fixture: the harness checkpoint has no manifest. The sealed proof
@@ -906,6 +1032,7 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
           );
           return {
             request,
+            commands,
             operationRef: fixture.operationRef,
             accept: (options?: Options) =>
               commands.accept(credential(session, options), request),
@@ -916,8 +1043,10 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
         /**
          * The caller passed a one-time code for an earlier trip, heard the
          * summary of cancelling it and then had a new booking accepted.
+         * `former`: accepted by a version whose drafts did not name the owner
+         * of their scope. Its check is skipped, its stored rows are the same.
          */
-        async function acceptedCall(callerPhone: string) {
+        async function acceptedCall(callerPhone: string, former = false) {
           const earlier = await c.seedHistoricalOrderForSamePhone({
             brandId: "brand-w7",
             phone: callerPhone,
@@ -938,11 +1067,16 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
             toolCall: VoiceAgentToolCall,
             options: Options = {},
             answer: Parameters<W7PgHarness["makeTrustedContext"]>[1] = {},
-          ) =>
-            c.createGatewayForSession(session, options).executeToolCall({
+          ) => {
+            const owner = {
+              ...session,
+              scopeId: options.scopeId ?? session.scopeId,
+            };
+            return c.createGatewayForSession(owner, options).executeToolCall({
               toolCall,
-              trustedContext: c.makeTrustedContext(session, answer),
+              trustedContext: c.makeTrustedContext(owner, answer),
             });
+          };
           async function done(toolCall: VoiceAgentToolCall) {
             const result = await tool(toolCall);
             expect(result.outcome, result.error_message).toBe("ok");
@@ -987,13 +1121,18 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
               }),
           );
 
-          const unsent = await bookingCommand(await callToSameScope());
-          const command = await bookingCommand(session);
+          const unsent = await bookingCommand(await callToSameScope(), former);
+          const command = await bookingCommand(session, former);
+          if (former)
+            vi.spyOn(command.commands, "validate").mockResolvedValueOnce(
+              {} as never,
+            );
           const { commandId, status } = await command.accept();
           expect(status).toBe("pending");
 
           const call = {
             session,
+            bookingRef: booking_ref,
             commandId,
             accept: command.accept,
             execute: () => command.execute(commandId),
@@ -1136,6 +1275,7 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
               "request_dispatch pending",
             ],
           });
+          await storesOrigin(c.pool, receipt.orderId);
           // The caller can still read the result, and a repeated request adds
           // no second command.
           const rows = await everyRow();
@@ -1173,6 +1313,11 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
 
         it("VA-S05: with valid grants an accepted booking completes once and new protected actions are allowed", async () => {
           const call = await acceptedCall("0900000501");
+          // An edit that leaves the owner of the scope alone changes nothing.
+          await c.pool.query(
+            "UPDATE voice.resource_scope SET granted_by='other' WHERE scope_id=$1",
+            [call.session.scopeId],
+          );
           await completesOnce(call);
           // The other scenarios refuse exactly these actions. The synthetic
           // refund policy answers REFUND_NOT_ELIGIBLE once access is granted.
@@ -1313,6 +1458,28 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
           const rows = await everyRow();
           expect(await call.accept({ scopeId })).toEqual(receipt);
           expect(await everyRow()).toEqual(rows);
+
+          // The grants are still valid and still name the earlier trip, but it
+          // belongs to the scope that the call has left.
+          expect(
+            await observe(
+              "grants of the moved call",
+              `SELECT purpose, allowed_resource_refs @> to_jsonb($2::text) AS names_trip,
+                 revoked_at IS NULL AND expires_at > now() AS usable
+               FROM voice.identity_grant WHERE voice_session_id=$1 ORDER BY 1`,
+              [call.session.voiceSessionId, call.bookingRef],
+            ),
+          ).toEqual([
+            { purpose: "booking_access", names_trip: true, usable: true },
+            { purpose: "refund_access", names_trip: true, usable: true },
+          ]);
+          // The rejected booking still holds the confirmation of this call.
+          expect(await call.protectedActions({ scopeId })).toEqual({
+            ...allActions("RESOURCE_NOT_ACCESSIBLE"),
+            respond_to_confirmation: "CONFIRMATION_NOT_ARMED",
+          });
+          expect(await everyRow()).toEqual(rows);
+          expect(await call.earlierTrip()).toEqual(unchangedTrip);
         });
 
         it("VA-S05: a resource scope revoked after acceptance ends access, and the accepted booking is closed once without an order", async () => {
@@ -1324,6 +1491,33 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
           await losesScope(call);
           await closesRejected(call, "VOICE_QUALIFICATION_STALE");
           await losesScope(call);
+
+          // An active scope that now belongs to others is no better. Nor is
+          // one with the same owner when the confirmed draft does not name it.
+          for (const [callerPhone, edit, former] of [
+            ["0900000507", "brand_id=brand_id||'-b'", false],
+            ["0900000508", "operating_unit_id='unit-b'", false],
+            [
+              "0900000511",
+              `runtime_mapping=runtime_mapping||'{"tenantId":"tenant-b"}'`,
+              false,
+            ],
+            ["0900000509", "operating_unit_id='unit-c'", true],
+            ["0900000510", "granted_by='other'", true],
+          ] as const) {
+            const other = await acceptedCall(callerPhone, former);
+            await c.pool.query(
+              `UPDATE voice.resource_scope SET ${edit} WHERE scope_id=$1`,
+              [other.session.scopeId],
+            );
+            await closesRejected(other, "VOICE_QUALIFICATION_STALE");
+            // Nor can the other confirmed booking of this scope be accepted.
+            const rows = await everyRow();
+            await expect(other.acceptAnother()).rejects.toMatchObject({
+              code: "VOICE_QUALIFICATION_STALE",
+            });
+            expect(await everyRow()).toEqual(rows);
+          }
         });
       },
     );
@@ -1425,6 +1619,16 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
       const s = await j.seedSession();
       const { event } = await payment.obligation();
       await payment.chargeService.onTripCompleted(event);
+      // The payment fixture stores a trip without a voice scope. A grant opens
+      // it only in the scope that the trip itself names, with the origin that a
+      // voice order stores.
+      await payment.pool!.query(
+        `UPDATE ops.phase1_owned_orders
+         SET record = record || jsonb_build_object('resourceScopeId',$2::text,'tenantId',NULL,
+           'brandId',$3::text,'operatingUnitId',NULL)
+         WHERE order_id=$1`,
+        [event.orderId, s.scopeId, s.brandId],
+      );
       const grant = await j.repository.createIdentityGrant({
         grantRef: randomUUID(),
         voiceSessionId: s.sid,
@@ -1529,6 +1733,22 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
         arm,
         tightenPolicy: () => {
           policyMax = 100;
+        },
+        /** The call continues in another scope of the same brand. */
+        async moveCall() {
+          const scopeId = randomUUID();
+          await payment.pool!.query(
+            `INSERT INTO voice.resource_scope
+               (scope_id,brand_id,operating_unit_id,granted_by,version,runtime_mapping)
+             SELECT $2::uuid,brand_id,'other-' || $2,granted_by,version,runtime_mapping
+             FROM voice.resource_scope WHERE scope_id=$1`,
+            [s.scopeId, scopeId],
+          );
+          await payment.pool!.query(
+            "UPDATE voice.session SET resource_scope_id=$2 WHERE voice_session_id=$1",
+            [s.sid, scopeId],
+          );
+          s.scopeId = scopeId;
         },
       };
     }
@@ -1666,7 +1886,11 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
     }, 240_000);
 
     it("VA-B10: revoked refund grant and tightened commit policy reject with unchanged payment authorities", async () => {
-      for (const boundary of ["revoked-grant", "tightened-policy"] as const) {
+      for (const boundary of [
+        "revoked-grant",
+        "moved-scope",
+        "tightened-policy",
+      ] as const) {
         const f = await refundFixture();
         const prepared = await f.prepareRefund();
         const ref = String(prepared.data.proposal_ref);
@@ -1676,6 +1900,7 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
             "UPDATE voice.identity_grant SET revoked_at=now() WHERE grant_id=$1",
             [f.grant.grantId],
           );
+        else if (boundary === "moved-scope") await f.moveCall();
         else {
           f.tightenPolicy();
           await payment.pool!.query(
@@ -1686,9 +1911,9 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
         const result = await confirm();
         expect(result.outcome).toBe("rejected");
         expect(result.error_code).toBe(
-          boundary === "revoked-grant"
-            ? "IDENTITY_REQUIRED"
-            : "REFUND_NOT_ELIGIBLE",
+          boundary === "tightened-policy"
+            ? "REFUND_NOT_ELIGIBLE"
+            : "IDENTITY_REQUIRED",
         );
         expect(await f.state()).toEqual(f.before);
         expect(payment.provider.refund.mock.calls).toHaveLength(0);
@@ -1799,6 +2024,7 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
       const p = await prepare(s, { mode: "on_demand" });
       const created = await commit(s, p.proposalRef);
       const id = String(created.data.booking_ref);
+      await storesOrigin(h.read(), id);
       const ctx = await authorizedCtx(s);
       const before = await read(
         "order/receipt before reads",
