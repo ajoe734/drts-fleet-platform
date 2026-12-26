@@ -1421,7 +1421,6 @@ const differs = ({ report }) =>
   report.expectations
     .filter(({ met }) => met === false)
     .map(({ case_id, effect }) => `${case_id}.${effect}`);
-const RINGING_IS_NOT_PUBLISHED = "VA-H01.domain_and_db_receipt";
 
 describe(
   "a handoff that does not connect, through the formal gateway",
@@ -1455,8 +1454,7 @@ describe(
         recording.some(({ type }) => type === "handoff_media_ack"),
         false,
       );
-      // Known difference: the API publishes "connecting" while a phone rings.
-      assert.deepEqual(differs(run1), [RINGING_IS_NOT_PUBLISHED]);
+      assert.deepEqual(differs(run1), []);
     });
 
     test("called again: the second attempt gets the ACK, and the first one no more", async (t) => {
@@ -1500,7 +1498,7 @@ describe(
       assert.deepEqual(differs(run1), []);
     });
 
-    test("VA-H07: a relay that breaks after the completion gets no ACK", async (t) => {
+    test("VA-H07: a relay that breaks after the completion gets no ACK, and the AI comes back", async (t) => {
       const run1 = await failingCall(t, "relay_lost");
       const { report, conduct, seat, recording } = run1;
       assert.deepEqual(report.reasons, []);
@@ -1523,14 +1521,16 @@ describe(
         [seat.failure.late_ai.transmitted, seat.failure.late_ai.discarded],
         [0, 1],
       );
-      // Known differences: silence for the caller, and "queued" is published.
-      assert.deepEqual(differs(run1), [
-        "VA-H07.dialogue_and_audio",
-        "VA-H07.tool_and_session",
-      ]);
+      assert.deepEqual(
+        conduct.statuses
+          .filter(({ atMs }) => atMs >= drop.atMs)
+          .map(({ status }) => status),
+        ["recovering"],
+      );
+      assert.deepEqual(differs(run1), []);
     });
 
-    test("withdrawn while it rings: the seat rings on until the ring time is over", async (t) => {
+    test("withdrawn while it rings: the seat stops long before the ring time is over", async (t) => {
       const run1 = await failingCall(t, "withdrawn", { ringMs: 60_000 });
       const { report, conduct } = run1;
       assert.deepEqual(report.reasons, []);
@@ -1541,12 +1541,16 @@ describe(
         human: false,
       });
       assert.equal(conduct.withdrawal.queueStatus, "bridging");
-      // The Worker does not look at the session again before its 20 s are over.
-      assert.ok(report.withdrawal_to_leg_end_seconds > 17);
-      assert.ok(report.withdrawal_to_leg_end_seconds < 19);
-      const failures = reportsOf(run1, "pbx-dial-failure");
-      assert.ok(failures.length > 0);
-      assert.ok(failures.every(({ accepted }) => !accepted));
+      assert.ok(report.withdrawal_to_leg_end_seconds >= 0);
+      // Nothing that the Worker still says about the old attempt counts.
+      const about = ["pbx-dial-failure", "pbx-takeover", "pbx-drop"];
+      assert.deepEqual(
+        about.flatMap((action) =>
+          reportsOf(run1, action).filter(({ accepted }) => accepted),
+        ),
+        [],
+      );
+      assert.deepEqual(differs(run1), []);
     });
 
     test("withdrawn and then picked up: the takeover is refused and nobody is heard", async (t) => {
@@ -1561,6 +1565,7 @@ describe(
         [false],
       );
       assert.equal(report.seat_legs[0].ended, "pbx_bye");
+      assert.deepEqual(differs(run1), []);
     });
   },
 );
@@ -1618,15 +1623,14 @@ describe("a Worker that fails in the wrong way is found", () => {
       };
     });
     const run1 = await failingCall(t, "relay_lost");
-    assert.ok(run1.report.reasons.includes("media_ack_after_failure"));
-    assert.deepEqual(
-      run1.report.reasons.filter(
-        (reason) =>
-          !["media_ack_after_failure", "published_as_connected"].includes(
-            reason,
-          ),
-      ),
-      [],
-    );
+    // The API believes it. So it does not give the caller back to the AI, and
+    // the caller is left with nobody.
+    assert.deepEqual(run1.report.reasons, [
+      "media_ack_after_failure",
+      "published_as_connected",
+      "caller_did_not_hear_ai",
+      "no_ai_packets",
+      "ai_did_not_hear_caller",
+    ]);
   });
 });

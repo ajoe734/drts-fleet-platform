@@ -292,7 +292,7 @@ const PATHS = {
     caseStepMs: 25_000,
   },
   // VA-H07. The AI and the seat both speak, so a leak in either direction and
-  // AI audio that outlives the takeover would be heard.
+  // AI audio that outlives the takeover would be heard. Then the AI is back.
   relay_lost: {
     answersAfterMs: [1000],
     seatSpeaksAtOnce: true,
@@ -305,11 +305,14 @@ const PATHS = {
     withdrawnAfterMs: 2000,
     expectedOutcome: "withdrawn",
   },
-  // The same, and somebody picks up a call that is no longer wanted.
+  // The same, and somebody picks up at once a call that is no longer wanted. The
+  // Worker looks every second from the reservation on, which is just before the
+  // seat rings. Half way between two looks it cannot know of the withdrawal yet.
   withdrawn_answered: {
-    answersAfterMs: [4000],
+    answersAfterMs: [null],
+    answersWithdrawal: true,
     seatSpeaksAtOnce: true,
-    withdrawnAfterMs: 2000,
+    withdrawnAfterMs: 2500,
     expectedOutcome: "withdrawn",
   },
 };
@@ -355,8 +358,6 @@ const same = (first, second) =>
  * voice-handoff.service.ts and voice-handoff-queue.service.ts do, and refuses a
  * request whose lease, attempt or proof does not fit. It answers requests and
  * starts none: `pbx-media-ack` is only ever a reply here.
- *
- * It differs from the API in one place, see `withdraw`.
  */
 export function standInVoiceApi(sessionId, handoffId, now = () => 0) {
   const session = {
@@ -373,6 +374,7 @@ export function standInVoiceApi(sessionId, handoffId, now = () => 0) {
     attempts: 0,
     lastError: null,
     mediaAckAt: null,
+    reboundLease: null, // Of a takeover from the AI, which can be given back.
   };
   const attempts = []; // Each reservation, with the proofs that it collected.
   const statuses = []; // What the API would tell others, whenever it changes.
@@ -386,12 +388,22 @@ export function standInVoiceApi(sessionId, handoffId, now = () => 0) {
       { status, handoffStatus: deriveHandoffStatus(status) },
       changes,
     );
-    const published = resolvePublicHandoffStatus(item);
+    const published = resolvePublicHandoffStatus(item, {
+      controlOwner: session.owner,
+    });
     if (statuses.at(-1)?.status !== published)
       statuses.push({ atMs: now(), status: published });
   }
   const pass = (changes) =>
     Object.assign(session, { version: session.version + 1 }, changes);
+  /** `returnToWaitingAi`: a takeover failed before its media was confirmed. */
+  const backToAi = () =>
+    pass({
+      owner: "ai",
+      dialog: "handoff_wait",
+      mode: "handoff_wait",
+      lease: session.lease + 1,
+    });
   const waits = () =>
     (session.owner === "ai" && session.dialog === "handoff_wait") ||
     (session.owner === "coordinator" && session.dialog === "handoff_pending");
@@ -566,7 +578,13 @@ export function standInVoiceApi(sessionId, handoffId, now = () => 0) {
           : !body.prepared);
       if (fits) {
         failures.push(body.reason);
-        move("unanswered", { lastError: error });
+        const takenOver =
+          item.status === "bridging" && item.reboundLease === session.lease;
+        if (takenOver) backToAi();
+        move("unanswered", {
+          lastError: error,
+          ...(takenOver && { handoffStatus: "recovering" }),
+        });
       }
       return [action, fits ? { reply: { status: "unanswered" } } : refused()];
     }
@@ -574,7 +592,11 @@ export function standInVoiceApi(sessionId, handoffId, now = () => 0) {
       if (
         !current ||
         !body?.agentId ||
-        ["none", "cancelled", "caller_dropped"].includes(item.status)
+        session.dialog === "closed" ||
+        ["none", "cancelled", "caller_dropped", "unanswered"].includes(
+          item.status,
+        ) ||
+        (item.status === "bridging" && item.agent !== body.agentId)
       )
         return [action, refused()];
       if (item.status !== "bridging") item.attempts++;
@@ -584,7 +606,11 @@ export function standInVoiceApi(sessionId, handoffId, now = () => 0) {
         mode: "connecting",
         lease: session.lease + 1,
       });
-      move("bridging", { agent: body.agentId });
+      move("bridging", {
+        agent: body.agentId,
+        handoffStatus: "connecting",
+        reboundLease: session.lease,
+      });
       return [
         action,
         {
@@ -659,13 +685,23 @@ export function standInVoiceApi(sessionId, handoffId, now = () => 0) {
         return [action, refused()];
       const agentLeft = body.leg === "agent";
       if (agentLeft) {
-        // The caller waits for the next operator. The AI stays shut out.
-        pass({
-          owner: "coordinator",
-          dialog: "handoff_pending",
-          lease: session.lease + 1,
+        // The caller waits for the next operator, with the AI if this one was
+        // never heard. The completion moved the lease once since the takeover.
+        const neverHeard =
+          !item.mediaAckAt && item.reboundLease === session.lease - 1;
+        if (neverHeard) backToAi();
+        else
+          pass({
+            owner: "coordinator",
+            dialog: "handoff_pending",
+            lease: session.lease + 1,
+          });
+        move("queued", {
+          agent: null,
+          mediaAckAt: null,
+          lastError: "agent_drop:callee_hangup",
+          ...(neverHeard && { handoffStatus: "recovering" }),
         });
-        move("queued", { agent: null, lastError: "agent_drop:callee_hangup" });
       } else {
         pass({ dialog: "closed", mode: "closed" });
         move("caller_dropped");
@@ -730,15 +766,18 @@ export function standInVoiceApi(sessionId, handoffId, now = () => 0) {
       claim();
     },
     /**
-     * The caller's `cancel_handoff`, by the rule of the contract
-     * (target-voice-dialogue-and-tool-contracts.md 8.2 and 8.3): it holds until
-     * the takeover has begun. The API of today already refuses it from the
-     * reservation on, while the phone of the seat only rings. Following that
-     * would leave nothing to withdraw, so this is the one difference.
+     * The caller's `cancel_handoff`, by the rule of `cancelHandoff`: it holds
+     * while the seat rings, until the takeover has begun
+     * (target-voice-dialogue-and-tool-contracts.md 8.2 and 8.3).
      */
     withdraw() {
       const queueStatus = item.status;
-      if (session.owner !== "ai") return { accepted: false, queueStatus };
+      if (
+        session.owner !== "ai" ||
+        session.dialog === "closed" ||
+        ["connecting", "connected"].includes(item.handoffStatus)
+      )
+        return { accepted: false, queueStatus };
       pass({ dialog: "collecting", mode: "active" });
       move("cancelled", { agent: null });
       return { accepted: true, queueStatus };
@@ -818,6 +857,7 @@ export function formalHandoff(
   const inbound = []; // What the Worker's AI side got from the caller.
   let stream;
   let relay;
+  let lateSaid; // What the AI said while it was shut out.
   let withdrawing;
   let withdrawal;
   // What the caller said and heard after the ACK, or with the AI after the
@@ -909,6 +949,9 @@ export function formalHandoff(
     }
     if (afterMs === null) return;
     if (afterMs > 0) await pause(afterMs);
+    pickUpNow();
+  }
+  function pickUpNow() {
     seat.answer(plan.seatSpeaksAtOnce ? SEAT_TONE : undefined);
   }
 
@@ -916,12 +959,14 @@ export function formalHandoff(
    * The link that carries the seat's audio breaks after the API has taken the
    * bridge as complete and before the Worker has connected the caller to it.
    * The seat is speaking into it, so a caller who was connected would hear it.
+   * The AI speaks too: it is still shut out until the seat has been taken down.
    */
   async function breakRelay() {
     await eventually(() => relay.seat_spoke, 1000);
     relay.broken_at_ms = call.clock.now();
     relay.socket.close();
     await within(relay.ended, 5000, "end of the relay's media link");
+    lateSaid = sayAsAi(LATE_AI);
   }
 
   async function createPeer(given) {
@@ -1173,6 +1218,7 @@ export function formalHandoff(
       seat_ended_before: seat.seen("ended"),
       ...standIn.api.withdraw(),
     };
+    if (plan.answersWithdrawal) pickUpNow();
     await call.tool("cancel_handoff", {
       handoff_ref: handoffId,
       status: "cancelled",
@@ -1225,19 +1271,30 @@ export function formalHandoff(
       await eventually(acknowledged, 10_000);
       return attempt;
     },
-    async relay_lost() {
+    // The case has waited for an ACK in vain, for more than one poll.
+    async relay_lost(ua, clip) {
       await eventually(() => drops().length > 0, 10_000);
       await seatEnded();
-      const in_call = await call.inventory();
-      const late_ai = await lateAi();
-      await pause(CALLER_STAYS_MS); // More than one poll of the Worker.
-      return { in_call, late_ai, caller_heard: phase.heard };
+      if (lateSaid) {
+        // A false ACK stops the case at once, before that audio would be over.
+        const over = lateSaid.requestedAtMs + LATE_AI.ms + SETTLE_MS;
+        await pause(Math.max(0, over - call.clock.now()));
+        lateSaid.quietUntilMs = call.clock.now();
+      }
+      return {
+        in_call: await call.inventory(),
+        late_ai: lateSaid,
+        caller_heard: phase.heard,
+        with_ai: await withAi(ua, clip),
+      };
     },
     async withdrawn(ua, clip) {
       await withdrawing;
       const with_ai = await withAi(ua, clip);
-      const [answersAfterMs] = plan.answersAfterMs;
-      await seatEnded(answersAfterMs ?? (WORKER_RING_SECONDS + 5) * 1000);
+      // A seat that rings on is waited for, to know for how long it did.
+      await seatEnded(
+        plan.answersWithdrawal ? 5000 : (WORKER_RING_SECONDS + 5) * 1000,
+      );
       await pause(SETTLE_MS); // For what the Worker reports about it.
       return {
         with_ai,

@@ -637,7 +637,6 @@ const CLEAN = {
       ],
       statuses: [
         { atMs: 9_000, status: "ringing" },
-        { atMs: 9_990, status: "connecting" },
         { atMs: 30_001, status: "queued" },
       ],
       seatChannels: [{ id: "seat-1", from_ms: 9_980, to_ms: 30_000 }],
@@ -694,6 +693,7 @@ const CLEAN = {
   },
   relay_lost() {
     const evidence = CLEAN.no_answer();
+    const { in_call, with_ai } = evidence.failure;
     evidence.path = "relay_lost";
     Object.assign(evidence.legs[0], {
       answeredAtMs: 11_000,
@@ -709,18 +709,24 @@ const CLEAN = {
         report("pbx-owner/verify", 11_250),
         report("pbx-drop", 11_410, "agent"),
       ],
+      statuses: [
+        { atMs: 9_000, status: "ringing" },
+        { atMs: 11_020, status: "connecting" },
+        { atMs: 11_410, status: "recovering" },
+      ],
       relayBrokenAtMs: 11_220,
     });
     evidence.failure = {
-      in_call: evidence.failure.in_call,
+      in_call,
       late_ai: {
         ...LATE_AI,
-        requestedAtMs: 12_000,
-        quietUntilMs: 13_700,
+        requestedAtMs: 11_230,
+        quietUntilMs: 17_000,
         transmitted: 0,
         discarded: 1,
       },
       caller_heard: [],
+      with_ai: { ...with_ai, ...PHASE(17_100) },
     };
     const silence = new Int16Array(8_000);
     evidence.seatHeard = { pcm: silence, sha256: digest(silence) };
@@ -730,6 +736,7 @@ const CLEAN = {
       toCaller: [
         ...at(10_120, AI_TONE), // Until 11 020, when the takeover began.
         ...packets(silence, 12_000),
+        ...at(17_150, AI_TONE), // The caller is with the AI again.
       ],
     });
     return evidence;
@@ -737,15 +744,14 @@ const CLEAN = {
   withdrawn() {
     const evidence = CLEAN.no_answer();
     evidence.path = "withdrawn";
+    evidence.legs[0].endedAtMs = 13_000;
     Object.assign(evidence.conduct, {
-      reports: [
-        report("pbx-dial-origin", 9_990),
-        report("pbx-dial-failure", 30_001, "no_answer", false),
-      ],
+      reports: [report("pbx-dial-origin", 9_990)],
       statuses: [
-        { atMs: 9_990, status: "connecting" },
+        { atMs: 9_000, status: "ringing" },
         { atMs: 12_000, status: "cancelled" },
       ],
+      seatChannels: [{ id: "seat-1", from_ms: 9_980, to_ms: 13_000 }],
       withdrawal: {
         accepted: true,
         queueStatus: "bridging",
@@ -764,14 +770,11 @@ const CLEAN = {
     const { seatHeard, wire } = CLEAN.relay_lost();
     evidence.path = "withdrawn_answered";
     Object.assign(evidence.legs[0], {
-      answeredAtMs: 14_000,
-      endedAtMs: 14_100,
+      answeredAtMs: 12_050,
+      endedAtMs: 12_100,
       ended: "pbx_bye",
     });
-    evidence.conduct.reports = [
-      report("pbx-dial-origin", 9_990),
-      report("pbx-takeover", 14_020, null, false),
-    ];
+    evidence.conduct.reports.push(report("pbx-takeover", 12_060, null, false));
     evidence.seatHeard = seatHeard;
     Object.assign(evidence.wire, {
       toSeat: wire.toSeat,
@@ -802,15 +805,21 @@ test("a handoff that failed cleanly passes on each path", () => {
   speechless.wire.fromSeat = [];
   const { reasons, seat_spoke } = judgeFailedHandoff(speechless);
   assert.deepEqual([reasons, seat_spoke], [[], false]);
-  // Only the time of the discarded AI audio has to be quiet.
+  // Once the AI is back, it may say what it likes.
   const later = CLEAN.relay_lost();
-  later.wire.toCaller.push(...at(14_000, { hz: 300, ms: 200 }));
+  later.wire.toCaller.push(...at(18_200, { hz: 300, ms: 200 }));
   assert.deepEqual(judgeFailedHandoff(later).reasons, []);
+  // The old attempt may still say that it failed. The API refuses it.
+  const outdated = CLEAN.withdrawn();
+  outdated.conduct.reports.push(
+    report("pbx-dial-failure", 13_001, "no_answer", false),
+  );
+  assert.deepEqual(judgeFailedHandoff(outdated).reasons, []);
   const { withdrawal_to_leg_end_seconds, seat_legs } = judgeFailedHandoff(
     CLEAN.withdrawn(),
   );
-  assert.equal(withdrawal_to_leg_end_seconds, 18);
-  assert.equal(seat_legs[0].rang_seconds, 19.99);
+  assert.equal(withdrawal_to_leg_end_seconds, 1);
+  assert.equal(seat_legs[0].rang_seconds, 2.99);
   assert.equal(
     judgeFailedHandoff(CLEAN.relay_lost()).broken_relay_to_leg_end_seconds,
     0.18,
@@ -1083,7 +1092,13 @@ const BROKEN = [
     "relay_lost",
     "the AI goes on after the takeover",
     ({ wire }) => add(wire.toCaller, ...at(11_020, { ...AI_TONE, ms: 400 })),
-    ["ai_audio_after_takeover"],
+    ["ai_audio_after_takeover", "sound_in_quiet_window"],
+  ],
+  [
+    "relay_lost",
+    "what the AI was saying goes on once it is back",
+    ({ wire }) => add(wire.toCaller, ...at(16_900, { ...AI_TONE, ms: 40 })),
+    ["ai_audio_after_takeover", "sound_in_quiet_window"],
   ],
   [
     "relay_lost",
@@ -1114,14 +1129,26 @@ const BROKEN = [
   [
     "relay_lost",
     "nobody waited until the AI audio would have been over",
-    ({ failure }) => (failure.late_ai.quietUntilMs = 12_500),
+    ({ failure }) => (failure.late_ai.quietUntilMs = 12_129),
     ["late_ai_not_sent"],
   ],
   [
     "relay_lost",
-    "no AI audio was tried after the failure",
-    ({ failure }) => (failure.late_ai.requestedAtMs = 11_400),
+    "the AI audio came before the fault",
+    ({ failure }) => (failure.late_ai.requestedAtMs = 11_219),
     ["late_ai_not_sent"],
+  ],
+  [
+    "relay_lost",
+    "the AI audio came only after the seat was given up",
+    ({ failure }) => (failure.late_ai.requestedAtMs = 11_411),
+    ["late_ai_not_sent"],
+  ],
+  [
+    "relay_lost",
+    "no AI audio was tried during the takeover",
+    ({ failure }) => delete failure.late_ai,
+    ["late_ai_not_sent", "sound_in_quiet_window"],
   ],
   [
     "relay_lost",
@@ -1134,6 +1161,21 @@ const BROKEN = [
     "something else is sent while the AI audio is due",
     ({ wire }) => add(wire.toCaller, ...at(12_500, { hz: 300, ms: 200 })),
     ["sound_in_quiet_window"],
+  ],
+  [
+    "relay_lost",
+    "the caller is left in silence after the failure",
+    ({ failure, wire }) => {
+      failure.with_ai.caller_heard = [];
+      wire.toCaller = wire.toCaller.filter(({ atMs }) => atMs < 17_000);
+    },
+    ["caller_did_not_hear_ai", "no_ai_packets"],
+  ],
+  [
+    "relay_lost",
+    "the AI does not hear the caller again",
+    ({ failure }) => (failure.with_ai.ai_heard = heardTone(SILENT)),
+    ["ai_did_not_hear_caller"],
   ],
   [
     "no_answer",
@@ -1216,8 +1258,15 @@ const BROKEN = [
   [
     "withdrawn",
     "the old attempt's failure still counts",
-    ({ conduct }) => (conduct.reports[1].accepted = true),
+    ({ conduct }) =>
+      add(conduct.reports, report("pbx-dial-failure", 13_001, "no_answer")),
     ["failure_accepted_after_withdrawal"],
+  ],
+  [
+    "withdrawn",
+    "the seat rings on although nobody waits any more",
+    ({ legs }) => (legs[0].endedAtMs = 17_010),
+    ["seat_rang_on_after_withdrawal"],
   ],
   [
     "withdrawn",
@@ -1288,7 +1337,7 @@ test("each expectation is quoted from cases-86.json, and a difference is not hid
     [
       "no_answer",
       [
-        "VA-H01.domain_and_db_receipt: false",
+        "VA-H01.domain_and_db_receipt: true",
         "VA-H01.media_and_handoff: true",
         "VA-H04.media_and_handoff: true",
       ],
@@ -1304,9 +1353,10 @@ test("each expectation is quoted from cases-86.json, and a difference is not hid
     [
       "relay_lost",
       [
-        "VA-H07.dialogue_and_audio: false",
         "VA-H07.dialogue_and_audio: true",
-        "VA-H07.tool_and_session: false",
+        "VA-H07.dialogue_and_audio: null",
+        "VA-H07.dialogue_and_audio: true",
+        "VA-H07.tool_and_session: true",
         "VA-H07.tool_and_session: true",
         "VA-H07.domain_and_db_receipt: null",
         "VA-H07.media_and_handoff: true",
@@ -1329,21 +1379,31 @@ test("each expectation is quoted from cases-86.json, and a difference is not hid
     }
   }
   // It follows from what happened: other facts give another row.
-  const [ringing] = compare("no_answer", ({ conduct }) =>
-    conduct.statuses.splice(1, 1),
+  const [early] = compare("no_answer", ({ conduct }) =>
+    conduct.statuses.splice(1, 0, { atMs: 9_990, status: "connecting" }),
   );
-  assert.equal(ringing.met, true);
-  const recovered = compare("relay_lost", ({ conduct, failure }) => {
-    conduct.statuses = [{ atMs: 11_410, status: "recovering" }];
-    failure.caller_heard = [{ ...heardTone(SILENT), startedAtMs: 12_000 }];
+  assert.equal(early.met, false);
+  const forgotten = compare("relay_lost", ({ conduct, failure }) => {
+    conduct.statuses.at(-1).status = "queued";
+    failure.with_ai.caller_heard = [];
   });
   assert.deepEqual(
-    recovered.map(({ met }) => met),
-    [true, true, true, true, null, true],
+    forgotten.map(({ met }) => met),
+    [false, null, true, false, true, null, true],
+  );
+  const unchanged = compare("relay_lost", ({ conduct }) =>
+    conduct.statuses.pop(),
+  );
+  assert.equal(unchanged[3].met, false);
+  assert.deepEqual(
+    compare("withdrawn", ({ legs }) => (legs[0].endedAtMs = 30_000)).map(
+      ({ met }) => met,
+    ),
+    [null, false, false],
   );
   assert.deepEqual(
     compare("withdrawn_answered", ({ conduct }) => {
-      conduct.reports[1].accepted = true;
+      conduct.reports.at(-1).accepted = true;
     }).map(({ met }) => met),
     [null, false, false],
   );
@@ -1551,6 +1611,8 @@ test("the stand-in takes a withdrawal until the takeover, and nothing after it",
   const { api, worker } = waitingApi();
   const reservation = worker.reserve("seat-1");
   worker.origin(reservation);
+  // The phone of the seat rings. Nobody has taken over yet.
+  assert.equal(api.statuses.at(-1).status, "ringing");
   assert.deepEqual(api.withdraw(), {
     accepted: true,
     queueStatus: "bridging",
@@ -1571,16 +1633,44 @@ test("the stand-in takes a withdrawal until the takeover, and nothing after it",
   const { agentId } = other.worker.reserve("seat-1");
   other.worker.about("pbx-takeover", { agentId });
   assert.equal(other.api.withdraw().accepted, false);
-  assert.notEqual(other.api.statuses.at(-1).status, "cancelled");
+  assert.equal(other.api.statuses.at(-1).status, "connecting");
 });
 
-test("the stand-in puts the caller back into the queue when the seat is lost", () => {
+test("the stand-in lets only the claimed attempt take over", () => {
+  const { api, worker } = waitingApi();
+  const reservation = worker.reserve("seat-1");
+  worker.origin(reservation);
+  const { agentId } = reservation;
+  assert.equal(worker.about("pbx-takeover", { agentId: "agent-2" }), 409);
+  worker.fail(reservation);
+  // It is over. Only a new claim can start another one.
+  assert.equal(worker.about("pbx-takeover", { agentId }), 409);
+  assert.equal(api.session.owner, "ai");
+  assert.equal(worker.leave().sessionClosed, true);
+  assert.equal(worker.about("pbx-takeover", { agentId }), 409);
+  assert.equal(api.withdraw().accepted, false);
+});
+
+/** A caller whom the seat has taken over, up to the step before the ACK. */
+function takenOver() {
   const { api, worker } = waitingApi();
   const reservation = worker.reserve("seat-1");
   worker.origin(reservation);
   worker.about("pbx-takeover", { agentId: reservation.agentId });
   const proof = worker.proof(reservation);
   worker.about("pbx-completion-prepare", proof);
+  return { api, worker, reservation, proof };
+}
+const stateOf = ({ item, session, statuses }) => [
+  item.status,
+  statuses.at(-1).status,
+  session.owner,
+  session.dialog,
+  session.lease,
+];
+
+test("the stand-in gives the caller back to the AI when the seat was never heard", () => {
+  const { api, worker, proof } = takenOver();
   worker.about("pbx-completion", proof);
   const drop = { ...proof, leg: "agent" };
   assert.deepEqual(worker.about("pbx-drop", drop), {
@@ -1589,10 +1679,14 @@ test("the stand-in puts the caller back into the queue when the seat is lost", (
   });
   assert.equal(worker.about("pbx-drop", drop), 409);
   assert.equal(worker.about("pbx-media-ack", { mediaAckVersion: 1 }), 409);
-  assert.deepEqual(
-    [api.item.status, api.item.agent, api.session.owner, api.session.dialog],
-    ["queued", null, "coordinator", "handoff_pending"],
-  );
+  assert.equal(api.item.agent, null);
+  assert.deepEqual(stateOf(api), [
+    "queued",
+    "recovering",
+    "ai",
+    "handoff_wait",
+    4,
+  ]);
   assert.equal(
     api.statuses.some(({ status }) => status === "connected"),
     false,
@@ -1600,6 +1694,43 @@ test("the stand-in puts the caller back into the queue when the seat is lost", (
   // The caller who waits can still leave, once.
   assert.deepEqual(worker.leave(), { sessionClosed: true });
   assert.deepEqual(worker.leave(), { sessionClosed: false });
+
+  // The same before the completion: the prepared bridge is given up.
+  const early = takenOver();
+  const prepared = {
+    proof: early.proof.proof,
+    sessionVersion: early.api.session.version,
+  };
+  assert.deepEqual(
+    early.worker.fail(early.reservation, "agent_ended", { prepared }),
+    { status: "unanswered" },
+  );
+  assert.deepEqual(stateOf(early.api), [
+    "unanswered",
+    "recovering",
+    "ai",
+    "handoff_wait",
+    3,
+  ]);
+  // With the AI again, the caller can also withdraw.
+  assert.equal(early.api.withdraw().accepted, true);
+});
+
+test("the stand-in puts a caller who had heard the seat back into the queue", () => {
+  const { api, worker, proof } = takenOver();
+  worker.about("pbx-completion", proof);
+  worker.about("pbx-media-ack", { mediaAckVersion: 1 });
+  const drop = { ...proof, leg: "agent" };
+  assert.equal(worker.about("pbx-drop", drop).redispatched, true);
+  assert.deepEqual(stateOf(api), [
+    "queued",
+    "queued",
+    "coordinator",
+    "handoff_pending",
+    4,
+  ]);
+  assert.equal(api.item.mediaAckAt, null);
+  assert.equal(api.withdraw().accepted, false);
 });
 
 test("a kept recording is read back as it was, and never written over", (t) => {

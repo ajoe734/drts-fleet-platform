@@ -682,6 +682,8 @@ function overlap(spans) {
 
 /** AI audio that was already on its way to the PBX when the takeover began. */
 const ON_ITS_WAY_MS = 300;
+/** The Worker looks every second, and one look may take three more. */
+const WITHDRAWN_WITHIN_S = 5;
 const seconds = (from, to) =>
   Number.isFinite(from) && Number.isFinite(to)
     ? Math.round((to - from) / 10) / 100
@@ -800,6 +802,11 @@ export function judgeFailedHandoff({
       "failure_accepted_after_withdrawal",
     );
     need(statuses.at(-1)?.status === "cancelled", "not_published_as_cancelled");
+    need(
+      leg?.endedAtMs == null ||
+        seconds(withdrawal?.at_ms, leg.endedAtMs) <= WITHDRAWN_WITHIN_S,
+      "seat_rang_on_after_withdrawal",
+    );
   } else if (path === "relay_lost") {
     const [prepared] = taken("pbx-completion-prepare");
     const [completed] = taken("pbx-completion");
@@ -855,7 +862,9 @@ export function judgeFailedHandoff({
   let aiAfterTakeoverMs = null;
   if (path === "relay_lost") {
     const from = taken("pbx-takeover")[0]?.atMs ?? 0;
-    const said = callerTone(AI_TONE.hz);
+    // From here on the AI is meant to be heard again.
+    const backAtMs = failure.with_ai?.ai_said.requestedAtMs ?? Infinity;
+    const said = callerTone(AI_TONE.hz, -Infinity, backAtMs);
     need(
       said.some(({ atMs }) => atMs >= from - ON_ITS_WAY_MS && atMs < from),
       "ai_was_not_speaking",
@@ -865,9 +874,11 @@ export function judgeFailedHandoff({
       Math.round((said.at(-1)?.atMs ?? 0) - from),
     );
     need(aiAfterTakeoverMs <= ON_ITS_WAY_MS, "ai_audio_after_takeover");
+    // The AI spoke after the fault and before the seat was given up.
     const late = failure.late_ai;
     need(
-      late?.requestedAtMs >= dropped[0]?.atMs &&
+      late?.requestedAtMs >= relayBrokenAtMs &&
+        late.requestedAtMs <= dropped[0]?.atMs &&
         late.quietUntilMs >= late.requestedAtMs + late.ms,
       "late_ai_not_sent",
     );
@@ -875,35 +886,35 @@ export function judgeFailedHandoff({
     need(
       wire.toCaller.every(
         ({ atMs, pcm }) =>
-          atMs < late?.requestedAtMs ||
+          atMs < from + ON_ITS_WAY_MS ||
           atMs >= late?.quietUntilMs ||
           rms(pcm) < LOUD_RMS,
       ),
       "sound_in_quiet_window",
     );
-  } else {
-    for (const phase of [
-      failure.with_ai,
-      ...(withdrawn ? [failure.with_ai_afterwards] : []),
-    ]) {
-      const heard = (phase?.caller_heard ?? []).map(({ pcm }) =>
-        toneMs(pcm, AI_TONE.hz),
-      );
-      const from = phase?.ai_said.requestedAtMs;
-      need(
-        Math.max(0, ...heard) >= ENOUGH * AI_TONE.ms,
-        "caller_did_not_hear_ai",
-      );
-      need(
-        callerTone(AI_TONE.hz, from, from + AI_TONE.ms + 1000).length > 0,
-        "no_ai_packets",
-      );
-    }
-    const { share } = failure.with_ai?.ai_heard
-      ? findClip(failure.with_ai.ai_heard.pcm, clip.pcm)
-      : { share: 0 };
-    need(share >= ENOUGH, "ai_did_not_hear_caller");
   }
+  // On every path the caller is with the AI in the end.
+  for (const phase of [
+    failure.with_ai,
+    ...(withdrawn ? [failure.with_ai_afterwards] : []),
+  ]) {
+    const heard = (phase?.caller_heard ?? []).map(({ pcm }) =>
+      toneMs(pcm, AI_TONE.hz),
+    );
+    const from = phase?.ai_said.requestedAtMs;
+    need(
+      Math.max(0, ...heard) >= ENOUGH * AI_TONE.ms,
+      "caller_did_not_hear_ai",
+    );
+    need(
+      callerTone(AI_TONE.hz, from, from + AI_TONE.ms + 1000).length > 0,
+      "no_ai_packets",
+    );
+  }
+  const { share } = failure.with_ai?.ai_heard
+    ? findClip(failure.with_ai.ai_heard.pcm, clip.pcm)
+    : { share: 0 };
+  need(share >= ENOUGH, "ai_did_not_hear_caller");
 
   if (again) {
     // The events and requests of the first attempt came again while the seat
@@ -1039,16 +1050,20 @@ export function compareWithCases({
       .filter(({ atMs }) => atMs >= conduct.relayBrokenAtMs)
       .map(({ status }) => status);
     const { transmitted, discarded } = failure.late_ai ?? {};
-    const told = (failure.caller_heard ?? []).filter(
-      ({ startedAtMs }) => startedAtMs > conduct.relayBrokenAtMs,
-    );
     return [
       row(
         "VA-H07",
         "dialogue_and_audio",
-        "the caller hears that the wait goes on or that it recovers",
-        `stretches heard after the fault: ${told.length}; AI audio sent ${transmitted}, dropped ${discarded}`,
-        told.length > 0,
+        "the caller is not left in silence: the AI is there again",
+        `${withAi}; AI audio during the takeover sent ${transmitted}, dropped ${discarded}`,
+        talks,
+      ),
+      row(
+        "VA-H07",
+        "dialogue_and_audio",
+        "none of the words: the AI is a tone here and explains nothing",
+        "not covered",
+        null,
       ),
       row(
         "VA-H07",
@@ -1097,12 +1112,16 @@ export function compareWithCases({
   }
   const { withdrawal } = conduct;
   const ended = `seat leg ended ${verdict.withdrawal_to_leg_end_seconds} s after the withdrawal`;
-  const cleared = without("seat_leg_remains", "takeover_after_withdrawal");
+  const cleared = without(
+    "seat_leg_remains",
+    "takeover_after_withdrawal",
+    "seat_rang_on_after_withdrawal",
+  );
   return [
     row(
       "VA-H05",
       "tool_and_session",
-      "none: the stand-in takes a withdrawal that the API refuses today",
+      "none: the stand-in takes the withdrawal, not the API's own queue and lock",
       `queue item was ${withdrawal?.queueStatus} when the caller withdrew`,
       null,
     ),
