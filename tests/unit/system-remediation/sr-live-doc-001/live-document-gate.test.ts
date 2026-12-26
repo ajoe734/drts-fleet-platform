@@ -16,7 +16,9 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 
 // @ts-expect-error -- TS7016: no declaration file for live-document-samples.mjs
-import { MAX_WAIT_MS } from "../../../e2e/system-remediation/sr-live-doc-001/live-document-samples.mjs";
+import * as samplesModule from "../../../e2e/system-remediation/sr-live-doc-001/live-document-samples.mjs";
+
+const { MAX_GENERATE_MS, MAX_WAIT_MS } = samplesModule;
 
 // Use ESLint's declared YAML dependency without adding a workflow dependency
 // (same approach as ci-integ-voice-r03-gate.test.ts).
@@ -354,10 +356,22 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-4: document samples in the workfl
     expect(samples.if).toBe(
       "${{ github.event.inputs.live_target_origin != '' }}",
     );
+    // The registered origins come from repository variables, not from the
+    // dispatch inputs: the script makes an invoice only when the two agree.
     expect(samples.env).toEqual({
       SR_LIVE_DOC_TENANT_SESSION_TOKEN:
         "${{ steps.tenant_session.outputs.token }}",
+      DEV_CONTROL_PLANE_API_ORIGIN: "${{ vars.DEV_CONTROL_PLANE_API_ORIGIN }}",
+      DEV_TENANT_CONSOLE_ORIGIN: "${{ vars.DEV_TENANT_CONSOLE_ORIGIN }}",
     });
+    expect(jobs.acceptance.env).toMatchObject({
+      DEV_GCP_PROJECT_ID: "${{ vars.DEV_GCP_PROJECT_ID }}",
+      SR_LIVE_DOC_LIVE_API_ORIGIN: "${{ github.event.inputs.live_api_origin }}",
+      SR_LIVE_DOC_LIVE_TENANT_CONSOLE_ORIGIN:
+        "${{ github.event.inputs.live_tenant_console_origin }}",
+    });
+    // A failed step ends the run: no case runs on a missing sample.
+    expect(samples["continue-on-error"]).not.toBe(true);
     expect(samples.run).toBe(
       "./node_modules/.bin/tsx tests/e2e/system-remediation/sr-live-doc-001/live-document-samples.mjs",
     );
@@ -1549,14 +1563,16 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-6: standalone bank check runs fro
       );
       const timeoutMinutes = jobs.acceptance["timeout-minutes"];
       const waitMinutes = MAX_WAIT_MS / 60_000;
+      // One request, of at most a minute, may still run at the limit.
+      const generateMinutes = MAX_GENERATE_MS / 60_000 + 1;
 
       expect(limitSeconds).toBe(480);
       expect(limitSeconds).toBeLessThan(1800);
       expect(limitSeconds).toBeLessThan((timeoutMinutes - waitMinutes) * 60);
-      // prep (4m) + wait (20m) + second-tenant setup (7m) + limit (8m) + cleanup (4m) = 43m
-      expect(4 + waitMinutes + 7 + limitSeconds / 60 + 4).toBeLessThanOrEqual(
-        timeoutMinutes,
-      );
+      // prep (4m) + invoice (3m) + wait (20m) + second-tenant setup (7m) + limit (8m) + cleanup (4m) = 46m
+      expect(
+        4 + generateMinutes + waitMinutes + 7 + limitSeconds / 60 + 4,
+      ).toBeLessThanOrEqual(timeoutMinutes);
       expect(timeoutMinutes).toBeLessThan(60);
     });
 

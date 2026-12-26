@@ -18,8 +18,11 @@ import {
   toApiSuccessEnvelope,
 } from "../../../../apps/api/src/common/api-envelope";
 import { InMemoryDocumentArtifactStore } from "../../../../apps/api/src/common/document-artifacts";
+import type { BootstrapRequestIdentity } from "../../../../apps/api/src/common/auth/auth.types";
+import { SnakeCaseExceptionFilter } from "../../../../apps/api/src/common/snake-case.exception-filter";
 import { deepToSnakeCase } from "../../../../apps/api/src/common/snake-case.interceptor";
 import { AuditNotificationService } from "../../../../apps/api/src/modules/audit-notification/audit-notification.service";
+import { BillingSettlementController } from "../../../../apps/api/src/modules/billing-settlement/billing-settlement.controller";
 import { BillingSettlementService } from "../../../../apps/api/src/modules/billing-settlement/billing-settlement.service";
 import { ControlledDownloadController } from "../../../../apps/api/src/modules/controlled-download/controlled-download.controller";
 import { IncidentService } from "../../../../apps/api/src/modules/incident/incident.service";
@@ -27,11 +30,13 @@ import { PlatformAdminService } from "../../../../apps/api/src/modules/platform-
 import { ReportingFilingService } from "../../../../apps/api/src/modules/reporting-filing/reporting-filing.service";
 import {
   sha256Hex,
+  TENANT_ACCEPTANCE_IDENTITY,
   TENANT_SESSION_ENV_KEY,
   type FetchLike,
 } from "../../../e2e/system-remediation/sr-live-doc-001/live-document-runner";
 import {
   EXPIRY_MARGIN_MS,
+  MAX_GENERATE_MS,
   MAX_WAIT_MS,
   resolveSignedLink,
   runDocumentSamples,
@@ -43,7 +48,8 @@ const repoRoot = resolve(__dirname, "../../../..");
 const MINUTE = 60_000;
 const START = Date.parse("2026-12-24T08:00:00.000Z");
 const CANDIDATE = "a".repeat(40);
-const TENANT = "tenant-demo-001";
+const TENANT = TENANT_ACCEPTANCE_IDENTITY.tenantId;
+const OTHER_TENANT = "10000000-0000-0000-0000-000000000202";
 
 const API = "https://api.example.invalid";
 const TENANT_CONSOLE = "https://tenant.example.invalid";
@@ -51,6 +57,8 @@ const PLATFORM_ADMIN = "https://platform.example.invalid";
 const INVOICES = `${TENANT_CONSOLE}/control-plane-proxy/tenant/invoices`;
 const PLACARDS = `${PLATFORM_ADMIN}/control-plane-proxy/platform-admin/placards`;
 const REPORTS = `${PLATFORM_ADMIN}/control-plane-proxy/reports/jobs`;
+const API_INVOICES = `${API}/api/tenant/invoices`;
+const GENERATE = `${API_INVOICES}/generate`;
 const SERVICES: [string, string][] = [
   ["Tenant console (invoice list)", INVOICES],
   ["Platform admin console (placard list)", PLACARDS],
@@ -61,13 +69,24 @@ const SECRETS = {
   [TENANT_SESSION_ENV_KEY]: "tenant-session.payload.signature",
   SR_LIVE_DOC_ID_TOKEN_TENANT: "google-token-for-tenant-console",
   SR_LIVE_DOC_ID_TOKEN_PLATFORM: "google-token-for-platform-admin",
+  SR_LIVE_DOC_ID_TOKEN_API: "google-token-for-api",
 };
+
+/** What the registered tenant_admin session gives the API's own guards. */
+const TENANT_ADMIN = {
+  realm: "tenant",
+  tenantId: TENANT,
+  actorId: TENANT_ACCEPTANCE_IDENTITY.actorId,
+  scopes: ["tenant:billing:read", "tenant:billing:write"],
+} as BootstrapRequestIdentity;
 
 describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-4: document samples", () => {
   let root: string;
   let billing: BillingSettlementService;
   let platformAdmin: PlatformAdminService;
   let controller: ControlledDownloadController;
+  let billingApi: BillingSettlementController;
+  let identity: BootstrapRequestIdentity;
   // What each list returns. The bodies come from the product services; a test
   // may change one, or replace the whole response.
   let lists: Record<string, () => Promise<unknown>>;
@@ -90,6 +109,7 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-4: document samples", () => {
     calls.push({ url, init });
     const replaced = respond(url);
     if (replaced) return replaced;
+    if (url.startsWith(API)) return callBillingApi(url, init);
     const body = deepToSnakeCase(
       toApiSuccessEnvelope(await lists[url]!()),
     ) as any;
@@ -98,6 +118,63 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-4: document samples", () => {
       headers: { "x-drts-candidate-sha": CANDIDATE },
     });
   }) as unknown as FetchLike;
+
+  /** The product's controller, guards and error format, without the network. */
+  async function callBillingApi(url: string, init: RequestInit) {
+    const headers = { "x-drts-candidate-sha": CANDIDATE };
+    const tenantId = new Headers(init.headers).get("x-tenant-id") ?? undefined;
+    try {
+      const body =
+        url === GENERATE
+          ? await billingApi.generateTenantInvoice(
+              JSON.parse(String(init.body)),
+              tenantId,
+              undefined,
+              identity,
+            )
+          : await billingApi.listTenantInvoices(tenantId, undefined, identity);
+      return Response.json(deepToSnakeCase(body), {
+        status: url === GENERATE ? 201 : 200,
+        headers,
+      });
+    } catch (error) {
+      let response!: Response;
+      const reply = {
+        status: (status: number) => ({
+          json: (body: unknown) =>
+            void (response = Response.json(body, { status, headers })),
+        }),
+      };
+      new SnakeCaseExceptionFilter().catch(error, {
+        switchToHttp: () => ({ getResponse: () => reply }),
+      } as any);
+      return response;
+    }
+  }
+
+  /** One finished trip, reported the way the dispatch module reports it. */
+  const completeTrip = (completedAt: string, tenantId = TENANT) =>
+    billing.handleOwnedMobilityTripCompleted({
+      tenantId,
+      driverId: "drv-demo-001",
+      orderId: `order-${tenantId}-${completedAt}`,
+      completedAt,
+      grossEarning: { currency: "NTD", amountMinor: 120_000 },
+      orderSource: "portal",
+      serviceBucket: "business_dispatch",
+      businessDispatchSubtype: "enterprise_dispatch",
+    } as any);
+
+  /** A tenant that has these trips and no invoice. */
+  async function startWithoutInvoice(...trips: string[]) {
+    await createProduct({ invoiced: false });
+    for (const completedAt of trips) await completeTrip(completedAt);
+  }
+  /** The months of the generate requests, in the order they were sent. */
+  const askedMonths = () =>
+    calls
+      .filter(({ url }) => url === GENERATE)
+      .map(({ init }) => JSON.parse(String(init.body)).periodStart.slice(0, 7));
 
   const run = (sleep?: (ms: number) => Promise<void>) =>
     runDocumentSamples({
@@ -143,7 +220,7 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-4: document samples", () => {
     }
   }
 
-  async function createProduct() {
+  async function createProduct({ invoiced = true } = {}) {
     const audit = new AuditNotificationService();
     const store = new InMemoryDocumentArtifactStore();
     billing = new BillingSettlementService(
@@ -160,11 +237,15 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-4: document samples", () => {
       store,
     );
     controller = new ControlledDownloadController(store);
-    await billing.generateTenantInvoice(TENANT, {
-      tenantId: TENANT,
-      periodStart: "2026-03-01T00:00:00Z",
-      periodEnd: "2026-03-31T23:59:59Z",
-    });
+    billingApi = new BillingSettlementController(billing);
+    if (invoiced) {
+      await completeTrip("2026-03-05T09:40:00.000Z");
+      await billing.generateTenantInvoice(TENANT, {
+        tenantId: TENANT,
+        periodStart: "2026-03-01T00:00:00Z",
+        periodEnd: "2026-03-31T23:59:59Z",
+      });
+    }
 
     const incidents = new IncidentService(audit);
     incidents.createIncident({
@@ -203,8 +284,12 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-4: document samples", () => {
       SR_LIVE_DOC_LIVE_API_ORIGIN: API,
       SR_LIVE_DOC_LIVE_TENANT_CONSOLE_ORIGIN: TENANT_CONSOLE,
       SR_LIVE_DOC_LIVE_PLATFORM_ADMIN_ORIGIN: PLATFORM_ADMIN,
+      DEV_GCP_PROJECT_ID: "drts-dev-devcc-20260825",
+      DEV_CONTROL_PLANE_API_ORIGIN: API,
+      DEV_TENANT_CONSOLE_ORIGIN: TENANT_CONSOLE,
     }))
       vi.stubEnv(name, value);
+    identity = TENANT_ADMIN;
     change = () => {};
     respond = () => undefined;
     calls = [];
@@ -222,6 +307,18 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-4: document samples", () => {
     vi.unstubAllEnvs();
     rmSync(root, { recursive: true, force: true });
   });
+
+  const NO_INVOICE =
+    "Missing: a tenant invoice with a manifest hash and a download link";
+  // The twelve closed months before START, newest first.
+  const ALL_MONTHS = [
+    ...["11", "10", "09", "08", "07", "06", "05", "04", "03", "02", "01"].map(
+      (month) => `2026-${month}`,
+    ),
+    "2025-12",
+  ];
+  const noInvoice = (listed: number, asked: string[]) =>
+    `${NO_INVOICE} (${listed} listed). None was made: no eligible trips in the closed months asked for (${asked.join(", ") || "none"}).`;
 
   /** The run stopped before the wait and set no input. */
   async function expectStopped(...messages: string[]) {
@@ -278,7 +375,9 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-4: document samples", () => {
     }
   });
 
-  it("reads each list once, with the identities the live cases use, and sends nothing else", async () => {
+  it("reads each list once, with the identities the live cases use, and makes no invoice when one is usable", async () => {
+    // A closed month that could be invoiced is not a reason to do it.
+    await completeTrip("2026-11-05T09:40:00.000Z");
     expect(await run()).toBe(0);
     expect(calls.map(({ url }) => url)).toEqual([INVOICES, PLACARDS, REPORTS]);
     for (const { init } of calls) {
@@ -296,6 +395,7 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-4: document samples", () => {
       platform,
       platform,
     ]);
+    expect(billing.listTenantInvoices(TENANT)).toHaveLength(1);
   });
 
   it("does nothing without live_target_origin", async () => {
@@ -371,34 +471,21 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-4: document samples", () => {
   });
 
   describe("missing documents", () => {
-    const NO_INVOICE =
-      "Missing: a tenant invoice with a manifest hash and a download link";
     const NO_PLACARD = "Missing: a placard with a download link";
     const NO_REPORT =
       "Missing: a completed report that has rows and is not limited to one tenant";
 
     it("lists every kind that is missing", async () => {
+      await startWithoutInvoice();
       change = (_url, items) => void items.splice(0);
       await expectStopped(
-        `${NO_INVOICE} (0 listed).`,
+        noInvoice(0, ALL_MONTHS),
         `${NO_PLACARD} (0 listed).`,
         `${NO_REPORT} (0 listed).`,
       );
     });
 
     it.each<[string, string, string, (item: any) => void]>([
-      [
-        "an invoice without a manifest hash",
-        INVOICES,
-        NO_INVOICE,
-        (item) => (item.artifact_download_metadata.manifest_hash = ""),
-      ],
-      [
-        "an invoice without a link",
-        INVOICES,
-        NO_INVOICE,
-        (item) => (item.artifact_url = null),
-      ],
       [
         "a placard without download metadata",
         PLACARDS,
@@ -439,6 +526,478 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-4: document samples", () => {
       };
       expect(await run()).toBe(0);
       expect(written()).not.toContain("JOB-empty");
+    });
+  });
+
+  describe("no usable invoice", () => {
+    const API_LIST = "API (invoice list)";
+    const API_GENERATE = "API (invoice generation)";
+    const made = () => billing.listTenantInvoices(TENANT);
+    const writes = () => calls.filter(({ init }) => init.method);
+    /** Replaces the answer to the generate request, before or after the product acts. */
+    const answerGenerate = (response: () => Response) => {
+      respond = (url) => (url === GENERATE ? response() : undefined);
+    };
+    const errorAnswer =
+      (status: number, code: string, message = "x") =>
+      () =>
+        Response.json(
+          { error: { code, message } },
+          { status, headers: { "x-drts-candidate-sha": CANDIDATE } },
+        );
+    /** The product acts on the request, but its answer is replaced. */
+    const loseAnswer = (replacement: () => Response) => {
+      respond = (url) => {
+        if (url !== GENERATE) return undefined;
+        const { init } = calls.at(-1)!;
+        return (async () => {
+          await callBillingApi(url, init);
+          return replacement();
+        })() as unknown as Response;
+      };
+    };
+
+    it("makes one through the product API for the newest closed month with trips, and hands over the product's own link after it expired", async () => {
+      await startWithoutInvoice(
+        "2026-12-05T09:40:00.000Z", // this month is still open
+        "2026-10-05T09:40:00.000Z",
+        "2026-08-05T09:40:00.000Z",
+      );
+      let link = "";
+      const status = await run(async (ms) => {
+        slept.push(ms);
+        link = invoiceLink();
+        vi.setSystemTime(Date.now() + ms - EXPIRY_MARGIN_MS - 1000);
+        const file = await download(link);
+        expect(file).toMatchObject({ status: 200 });
+        expect(file.sha256).toBe(file.manifestHash);
+        expect(written()).toBe("");
+        vi.setSystemTime(Date.now() + EXPIRY_MARGIN_MS + 1000);
+      });
+
+      expect(output.filter((line) => line.startsWith("::error"))).toEqual([]);
+      expect(status).toBe(0);
+      expect(slept).toEqual([15 * MINUTE + EXPIRY_MARGIN_MS]);
+      expect(written()).toContain(
+        `SR_LIVE_DOC_LIVE_EXPIRED_INVOICE_PATH=${link}\n`,
+      );
+      expect(await download(link)).toEqual({
+        status: 410,
+        code: "CONTROLLED_DOWNLOAD_EXPIRED",
+      });
+
+      expect(calls.map(({ url }) => url)).toEqual([
+        INVOICES,
+        API_INVOICES,
+        GENERATE,
+        GENERATE,
+        INVOICES,
+        PLACARDS,
+        REPORTS,
+      ]);
+      expect(askedMonths()).toEqual(["2026-11", "2026-10"]);
+      expect(JSON.parse(String(calls[3]!.init.body))).toEqual({
+        tenantId: TENANT,
+        periodStart: "2026-10-01T00:00:00.000Z",
+        periodEnd: "2026-10-31T23:59:59.999Z",
+      });
+      expect(calls[3]!.init.headers).toEqual({
+        authorization: `Bearer ${SECRETS[TENANT_SESSION_ENV_KEY]}`,
+        "x-serverless-authorization": `Bearer ${SECRETS.SR_LIVE_DOC_ID_TOKEN_API}`,
+        "x-tenant-id": TENANT,
+        "content-type": "application/json",
+      });
+      // One invoice, for the one trip of that month.
+      expect(made()).toHaveLength(1);
+      expect(made()[0]).toMatchObject({
+        tenantId: TENANT,
+        periodStart: "2026-10-01T00:00:00.000Z",
+        lines: [{ orderId: `order-${TENANT}-2026-10-05T09:40:00.000Z` }],
+      });
+      expect(readFileSync(logFile(), "utf8")).toContain(
+        `Invoice ${made()[0]!.invoiceId}: made by this run for 2026-10.`,
+      );
+    });
+
+    it("says so when no closed month has an eligible trip, and makes nothing", async () => {
+      // Trips that do not count: this month, too long ago, another tenant.
+      await startWithoutInvoice(
+        "2026-12-05T09:40:00.000Z",
+        "2025-11-30T23:59:59.999Z",
+      );
+      await completeTrip("2026-10-05T09:40:00.000Z", OTHER_TENANT);
+      await expectStopped(noInvoice(0, ALL_MONTHS));
+      expect(askedMonths()).toEqual(ALL_MONTHS);
+      expect(made()).toEqual([]);
+    });
+
+    it("does not call another 400 missing trips", async () => {
+      await startWithoutInvoice("2026-10-05T09:40:00.000Z");
+      // The product's other answers with the same code, from the real service.
+      const real = billing.generateTenantInvoice.bind(billing);
+      for (const period of [
+        { periodStart: "x" },
+        { periodEnd: new Date(START + MINUTE).toISOString() },
+      ]) {
+        vi.spyOn(billing, "generateTenantInvoice").mockImplementation(
+          (tenantId, command) => real(tenantId, { ...command, ...period }),
+        );
+        calls = [];
+        output = [];
+        await expectStopped(
+          `${API_GENERATE} did not make an invoice for 2026-11: HTTP 400 (VALIDATION_ERROR).`,
+        );
+        expect(askedMonths()).toEqual(["2026-11"]);
+      }
+      expect(made()).toEqual([]);
+    });
+
+    it.each([
+      ["another code with the same text", 400, "TRIP_READ_FAILED"],
+      ["another status with the same text", 409, "VALIDATION_ERROR"],
+    ])("does not call %s missing trips", async (_name, status, code) => {
+      await startWithoutInvoice();
+      answerGenerate(
+        errorAnswer(
+          status,
+          code,
+          "No eligible trips found for the requested billing period.",
+        ),
+      );
+      await expectStopped(
+        `${API_GENERATE} did not make an invoice for 2026-11: HTTP ${status} (${code}).`,
+      );
+      expect(askedMonths()).toEqual(["2026-11"]);
+    });
+
+    it.each<[string, Partial<BootstrapRequestIdentity>, string, string]>([
+      [
+        "a session of another tenant",
+        { tenantId: OTHER_TENANT },
+        API_LIST,
+        "TENANT_SCOPE_MISMATCH",
+      ],
+      [
+        "a session without billing access",
+        { scopes: [] },
+        API_LIST,
+        "INVOICE_ACCESS_DENIED",
+      ],
+      [
+        "a session that may only read",
+        { scopes: ["tenant:billing:read"] },
+        API_GENERATE,
+        "INVOICE_ACCESS_DENIED",
+      ],
+    ])(
+      "is refused by the product for %s, and says so",
+      async (_name, edit, service, code) => {
+        await startWithoutInvoice("2026-10-05T09:40:00.000Z");
+        await completeTrip("2026-10-05T09:40:00.000Z", OTHER_TENANT);
+        identity = { ...TENANT_ADMIN, ...edit };
+        await expectStopped(
+          `${service} refused this run's identity: HTTP 403 (${code}).`,
+        );
+        expect(writes()).toHaveLength(service === API_GENERATE ? 1 : 0);
+        expect(made()).toEqual([]);
+        expect(billing.listTenantInvoices(OTHER_TENANT)).toEqual([]);
+      },
+    );
+
+    it.each([
+      ["b".repeat(40), "b".repeat(40)],
+      ["", "(not reported)"],
+    ])(
+      "writes nothing when the API itself runs version %j",
+      async (sha, shown) => {
+        await startWithoutInvoice("2026-11-05T09:40:00.000Z");
+        respond = (url) =>
+          url === API_INVOICES
+            ? Response.json(
+                { data: { items: [] } },
+                { headers: { "x-drts-candidate-sha": sha } },
+              )
+            : undefined;
+        await expectStopped(
+          `${API_LIST} runs version ${shown}, not the candidate ${CANDIDATE}.`,
+        );
+        expect(writes()).toEqual([]);
+        expect(made()).toEqual([]);
+      },
+    );
+
+    it.each([
+      [
+        "no eligible trips",
+        400,
+        {
+          error: {
+            code: "VALIDATION_ERROR",
+            message:
+              "No eligible trips found for the requested billing period.",
+          },
+        },
+      ],
+      ["an invoice", 201, { data: { invoice_id: "invoice-x" } }],
+    ])(
+      "does not believe %s from another version",
+      async (_name, status, body) => {
+        await startWithoutInvoice();
+        answerGenerate(() =>
+          Response.json(body, {
+            status,
+            headers: { "x-drts-candidate-sha": "b".repeat(40) },
+          }),
+        );
+        await expectStopped(
+          `${API_GENERATE} runs version ${"b".repeat(40)}, not the candidate ${CANDIDATE}.`,
+        );
+        expect(askedMonths()).toEqual(["2026-11"]);
+      },
+    );
+
+    it.each([
+      ["DEV_GCP_PROJECT_ID", "another-project", "DEV_GCP_PROJECT_ID"],
+      ["DEV_GCP_PROJECT_ID", "", "DEV_GCP_PROJECT_ID"],
+      [
+        "SR_LIVE_DOC_LIVE_API_ORIGIN",
+        "https://api.production.invalid",
+        "SR_LIVE_DOC_LIVE_API_ORIGIN",
+      ],
+      ["DEV_CONTROL_PLANE_API_ORIGIN", "", "SR_LIVE_DOC_LIVE_API_ORIGIN"],
+      [
+        "DEV_TENANT_CONSOLE_ORIGIN",
+        "https://tenant.other.invalid",
+        "SR_LIVE_DOC_LIVE_TENANT_CONSOLE_ORIGIN",
+      ],
+    ])(
+      "sends nothing to the API when %s is %j",
+      async (name, value, reported) => {
+        await startWithoutInvoice("2026-11-05T09:40:00.000Z");
+        vi.stubEnv(name, value);
+        await expectStopped(
+          `${NO_INVOICE} (0 listed). None was made, because this is not the registered shared dev environment: ${reported}.`,
+        );
+        expect(calls.map(({ url }) => url)).toEqual([
+          INVOICES,
+          PLACARDS,
+          REPORTS,
+        ]);
+      },
+    );
+
+    it("still uses a listed invoice outside the registered environment", async () => {
+      vi.stubEnv("DEV_GCP_PROJECT_ID", "");
+      expect(await run()).toBe(0);
+      expect(writes()).toEqual([]);
+    });
+
+    it.each<[string, (item: any) => void]>([
+      [
+        "without a manifest hash",
+        (item) => (item.artifact_download_metadata.manifest_hash = ""),
+      ],
+      ["without a link", (item) => (item.artifact_url = null)],
+      ["that is a draft", (item) => (item.status = "draft")],
+    ])(
+      "does not use an invoice %s, nor bill its month again",
+      async (_name, edit) => {
+        change = (url, items) => {
+          if (url === INVOICES) items.forEach(edit);
+        };
+        await expectStopped(
+          noInvoice(
+            1,
+            ALL_MONTHS.filter((month) => month !== "2026-03"),
+          ),
+        );
+        expect(made()).toHaveLength(1);
+      },
+    );
+
+    it("does not bill a month again when a listed invoice covers part of it, or has no readable period", async () => {
+      await startWithoutInvoice(
+        "2026-11-05T09:40:00.000Z",
+        "2026-10-31T09:40:00.000Z",
+      );
+      await billing.generateTenantInvoice(TENANT, {
+        tenantId: TENANT,
+        periodStart: "2026-10-31T09:00:00.000Z",
+        periodEnd: "2026-11-01T00:00:00.000Z",
+      });
+      change = (url, items) => {
+        if (url === INVOICES) items[0].artifact_url = null;
+      };
+      await expectStopped(
+        noInvoice(
+          1,
+          ALL_MONTHS.filter((month) => !/2026-1[01]/.test(month)),
+        ),
+      );
+
+      output = [];
+      calls = [];
+      respond = (url) =>
+        url === API_INVOICES
+          ? Response.json(
+              { data: { items: [{ tenant_id: TENANT, period_start: "x" }] } },
+              { headers: { "x-drts-candidate-sha": CANDIDATE } },
+            )
+          : undefined;
+      await expectStopped(noInvoice(1, []));
+      expect(made()).toHaveLength(1);
+    });
+
+    it.each([
+      ["Tenant console (invoice list)", INVOICES],
+      [API_LIST, API_INVOICES],
+    ])("refuses another tenant's row in: %s", async (service, list) => {
+      await startWithoutInvoice("2026-11-05T09:40:00.000Z");
+      respond = (url) =>
+        url === list
+          ? Response.json(
+              { data: { items: [{ tenant_id: OTHER_TENANT }] } },
+              { headers: { "x-drts-candidate-sha": CANDIDATE } },
+            )
+          : undefined;
+      await expectStopped(`${service} listed an invoice of another tenant.`);
+      expect(writes()).toEqual([]);
+    });
+
+    it.each([
+      ["tenant", { tenant_id: OTHER_TENANT }],
+      ["start", { period_start: "2026-10-01T00:00:00.000Z" }],
+      ["end", { period_end: "2026-12-31T23:59:59.999Z" }],
+    ])(
+      "refuses a new invoice with another %s, and asks for no other month",
+      async (_name, edit) => {
+        await startWithoutInvoice();
+        answerGenerate(() =>
+          Response.json(
+            {
+              data: {
+                invoice_id: "invoice-x",
+                tenant_id: TENANT,
+                period_start: "2026-11-01T00:00:00.000Z",
+                period_end: "2026-11-30T23:59:59.999Z",
+                ...edit,
+              },
+            },
+            { status: 201, headers: { "x-drts-candidate-sha": CANDIDATE } },
+          ),
+        );
+        await expectStopped(
+          `${API_GENERATE} answered 2026-11 with an invoice of another tenant or period.`,
+        );
+        expect(askedMonths()).toEqual(["2026-11"]);
+      },
+    );
+
+    it.each<[string, (items: any[]) => void, string]>([
+      [
+        "does not list the new invoice",
+        (items) => void items.splice(0),
+        "was made for 2026-11, but the tenant console does not list it.",
+      ],
+      [
+        "lists the new invoice without a link",
+        (items) => items.forEach((item) => (item.artifact_url = null)),
+        "was made for 2026-11, but it has no manifest hash or download link.",
+      ],
+    ])(
+      "stops when the console %s, and asks for no other month",
+      async (_name, edit, message) => {
+        await startWithoutInvoice(
+          "2026-11-05T09:40:00.000Z",
+          "2026-10-05T09:40:00.000Z",
+        );
+        change = (url, items) => {
+          if (url === INVOICES) edit(items);
+        };
+        expect(await run()).toBe(1);
+        expect(made()).toHaveLength(1);
+        expect(output.filter((line) => line.startsWith("::error::"))).toEqual([
+          `::error::Invoice ${made()[0]!.invoiceId} ${message}`,
+        ]);
+        expect(askedMonths()).toEqual(["2026-11"]);
+        expect(slept).toEqual([]);
+        expect(written()).toBe("");
+      },
+    );
+
+    describe("an answer that does not show whether an invoice was made", () => {
+      const unclear: [string, () => Response, string][] = [
+        [
+          "a timeout",
+          () => {
+            throw new DOMException("x", "TimeoutError");
+          },
+          "TimeoutError",
+        ],
+        [
+          "a gateway error",
+          () => new Response("<html>", { status: 504 }),
+          "HTTP 504",
+        ],
+        [
+          "a product error",
+          errorAnswer(500, "INTERNAL_SERVER_ERROR"),
+          "HTTP 500 (INTERNAL_SERVER_ERROR)",
+        ],
+        [
+          "a success without a body",
+          () =>
+            new Response("", {
+              status: 201,
+              headers: { "x-drts-candidate-sha": CANDIDATE },
+            }),
+          "HTTP 201",
+        ],
+      ];
+
+      it.each(unclear)(
+        "%s: uses the invoice the list shows, without asking twice",
+        async (_name, replacement) => {
+          await startWithoutInvoice(
+            "2026-11-05T09:40:00.000Z",
+            "2026-10-05T09:40:00.000Z",
+          );
+          loseAnswer(replacement);
+          expect(await run()).toBe(0);
+          expect(askedMonths()).toEqual(["2026-11"]);
+          expect(made()).toHaveLength(1);
+          expect(written()).toContain(made()[0]!.invoiceId);
+          expect(readFileSync(logFile(), "utf8")).toContain(
+            `Invoice ${made()[0]!.invoiceId}: listed for 2026-11 after the unclear answer.`,
+          );
+        },
+      );
+
+      it.each(unclear)(
+        "%s: stops when the list shows none, without asking twice or for another month",
+        async (_name, replacement, reason) => {
+          await startWithoutInvoice("2026-10-05T09:40:00.000Z");
+          answerGenerate(replacement);
+          await expectStopped(
+            `No invoice is listed for 2026-11 after an unclear answer (${reason}). It may still appear, so the request was not sent again.`,
+          );
+          expect(askedMonths()).toEqual(["2026-11"]);
+          expect(made()).toEqual([]);
+        },
+      );
+    });
+
+    it("stops asking when the time for it is used up", async () => {
+      await startWithoutInvoice("2026-01-05T09:40:00.000Z");
+      respond = (url) => {
+        if (url === GENERATE) vi.setSystemTime(Date.now() + 50_000);
+        return undefined;
+      };
+      await expectStopped(
+        `Asking for a tenant invoice took longer than ${MAX_GENERATE_MS / 1000} s. Closed months without eligible trips so far: 2026-11, 2026-10, 2026-09.`,
+      );
+      expect(askedMonths()).toHaveLength(3);
+      expect(made()).toEqual([]);
     });
   });
 
@@ -609,10 +1168,10 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-4: document samples", () => {
 
   describe("as the workflow runs it", () => {
     /** Starts the script against a loopback server that serves product bodies. */
-    async function runScript(status = 200) {
+    async function runScript({ status = 200, invoiced = true } = {}) {
       // Signed long ago, so the script has nothing to wait for.
       vi.setSystemTime(Date.parse("2026-06-01T00:00:00Z"));
-      await createProduct();
+      await createProduct({ invoiced });
       const bodies = Object.fromEntries(
         await Promise.all(
           Object.entries(lists).map(async ([url, list]) => [
@@ -622,7 +1181,19 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-4: document samples", () => {
         ),
       );
       vi.useRealTimers();
-      const server = createServer((req, res) => {
+      let generateRequests = 0;
+      const server = createServer(async (req, res) => {
+        if (req.url!.startsWith("/api/tenant/invoices")) {
+          const body = await text(req);
+          if (body) generateRequests += 1;
+          const answer = await callBillingApi(`${API}${req.url}`, {
+            headers: req.headers as Record<string, string>,
+            body,
+          });
+          res.writeHead(answer.status, Object.fromEntries(answer.headers));
+          res.end(await answer.text());
+          return;
+        }
         res.writeHead(status, {
           "content-type": "application/json",
           "x-drts-candidate-sha": CANDIDATE,
@@ -652,6 +1223,9 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-4: document samples", () => {
               SR_LIVE_DOC_LIVE_API_ORIGIN: origin,
               SR_LIVE_DOC_LIVE_TENANT_CONSOLE_ORIGIN: origin,
               SR_LIVE_DOC_LIVE_PLATFORM_ADMIN_ORIGIN: origin,
+              DEV_GCP_PROJECT_ID: "drts-dev-devcc-20260825",
+              DEV_CONTROL_PLANE_API_ORIGIN: origin,
+              DEV_TENANT_CONSOLE_ORIGIN: origin,
             } as unknown as NodeJS.ProcessEnv,
             timeout: 30_000,
           },
@@ -661,7 +1235,7 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-4: document samples", () => {
           new Promise((done) => child.on("close", done)),
           child.stdout.resume(),
         ]);
-        return { code, stderr };
+        return { code, stderr, generateRequests };
       } finally {
         server.closeAllConnections();
         await new Promise((closed) => server.close(closed));
@@ -670,7 +1244,11 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-4: document samples", () => {
 
     it("exits 0 and appends the three inputs to GITHUB_ENV", async () => {
       writeFileSync(envFile(), "EARLIER=1\n");
-      expect(await runScript()).toEqual({ code: 0, stderr: "" });
+      expect(await runScript()).toEqual({
+        code: 0,
+        stderr: "",
+        generateRequests: 0,
+      });
       expect(
         written()
           .trim()
@@ -685,10 +1263,22 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-4: document samples", () => {
     });
 
     it("exits non-zero and names the services that refused it", async () => {
-      const { code, stderr } = await runScript(403);
+      const { code, stderr } = await runScript({ status: 403 });
       expect(code).toBe(1);
       for (const [service] of SERVICES)
         expect(stderr).toContain(`${service} refused this run's identity`);
+      expect(written()).toBe("");
+    });
+
+    it("exits non-zero and says so when there is nothing to invoice", async () => {
+      const { code, stderr, generateRequests } = await runScript({
+        invoiced: false,
+      });
+      expect(code).toBe(1);
+      expect(stderr).toMatch(
+        /^::error::Missing: a tenant invoice .* \(0 listed\)\. None was made: no eligible trips in the closed months asked for \((\d{4}-\d\d(, )?){12}\)\.\n$/,
+      );
+      expect(generateRequests).toBe(12);
       expect(written()).toBe("");
     });
   });
