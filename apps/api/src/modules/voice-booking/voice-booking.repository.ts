@@ -1996,11 +1996,9 @@ export class VoiceBookingRepository {
    * by the stored order and scope rows. None does while the scope is not active.
    *
    * A scope row can be given to another brand, operating unit or tenant under
-   * the same id, so an order that names it has to prove what the row was when
-   * the order was made: by its own brand and operating unit, or its receipt for
-   * the brand. For an order without them, the row must not have changed since
-   * (order times are in milliseconds). An order that names no scope has to match
-   * by its own data alone.
+   * the same id. So its id proves nothing, nor does the time of its last change.
+   * The order has to state the brand and operating unit it was made for, also
+   * when it had no operating unit. Its receipt can state the brand instead.
    *
    * In a transaction the scope stays locked against changes until commit. The
    * order row is not locked here: it is the last lock of the fixed order (SD
@@ -2034,36 +2032,28 @@ export class VoiceBookingRepository {
       QueryResultRow & {
         record: OwnedOrderRecord;
         receipt_brand_id: string | null;
-        scope_unchanged: boolean;
       }
     >(
-      `SELECT o.order_id, o.record, c.brand_id AS receipt_brand_id,
-              date_trunc('milliseconds', r.updated_at) <= o.created_at AS scope_unchanged
+      `SELECT o.order_id, o.record, c.brand_id AS receipt_brand_id
        FROM ops.phase1_owned_orders o
-       JOIN voice.resource_scope r ON r.scope_id = $2
        LEFT JOIN voice.command_receipt c ON c.order_id = o.order_id
          AND c.command_id = CASE
            WHEN o.record->>'commandId' ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
            THEN (o.record->>'commandId')::uuid END
        WHERE o.order_id = ANY($1)`,
-      [[...new Set(orderIds)], scope.resourceScopeId],
+      [[...new Set(orderIds)]],
     );
-    for (const { order_id, record, ...origin } of orders.rows) {
-      if (!isOrderWithinVoiceScope(record, scope)) continue;
-      if (orderResourceScopeId(record) !== null) {
-        const own = record as unknown as Record<string, unknown>;
-        const brandId = nonEmptyString(own.brandId) ?? origin.receipt_brand_id;
-        const statesUnit = own.operatingUnitId !== undefined;
-        if (
-          (brandId !== null && brandId !== scope.brandId) ||
-          (statesUnit &&
-            nonEmptyString(own.operatingUnitId) !==
-              nonEmptyString(scope.operatingUnitId)) ||
-          (!origin.scope_unchanged && (brandId === null || !statesUnit))
-        )
-          continue;
-      }
-      inScope.set(String(order_id), record);
+    for (const { order_id, record, receipt_brand_id } of orders.rows) {
+      const own = record as unknown as Record<string, unknown>;
+      const brandId = nonEmptyString(own.brandId) ?? receipt_brand_id;
+      if (
+        isOrderWithinVoiceScope(record, scope) &&
+        brandId === scope.brandId &&
+        own.operatingUnitId !== undefined &&
+        nonEmptyString(own.operatingUnitId) ===
+          nonEmptyString(scope.operatingUnitId)
+      )
+        inScope.set(String(order_id), record);
     }
     return inScope;
   }

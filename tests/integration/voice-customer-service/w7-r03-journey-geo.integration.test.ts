@@ -783,6 +783,77 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
       expect(await businessState(s)).toEqual([
         { orders: 0, receipts: 0, links: 0, consumed: 0 },
       ]);
+
+      // Nor does a prepared booking become an order once its scope is given to
+      // others, revoked or gone. The last change commits while the answer waits.
+      const give = "UPDATE voice.resource_scope SET";
+      for (const [change, code, waits] of [
+        [`${give} brand_id=brand_id||'-b'`, "RESOURCE_NOT_ACCESSIBLE"],
+        [`${give} operating_unit_id='unit-b'`, "RESOURCE_NOT_ACCESSIBLE"],
+        [`${give} status='revoked'`, "CAPABILITY_UNAVAILABLE"],
+        ["DELETE FROM voice.resource_scope", "VOICE_QUALIFICATION_STALE"],
+        [`${give} operating_unit_id='unit-c'`, "RESOURCE_NOT_ACCESSIBLE", true],
+      ] as [string, string, boolean?][]) {
+        const call = await h.seedSession();
+        const { proposalRef } = await prepare(call, { mode: "on_demand" });
+        const answer = await present(call, proposalRef);
+        const db = await h.read().connect();
+        try {
+          await db.query("BEGIN");
+          // Foreign keys normally keep a used scope from being deleted.
+          await db.query("SET LOCAL session_replication_role = replica");
+          await db.query(`${change} WHERE scope_id=$1`, [call.scopeId]);
+          await db.query(
+            `UPDATE voice.line_binding l SET brand_id=r.brand_id
+             FROM voice.session s JOIN voice.resource_scope r ON r.scope_id=s.resource_scope_id
+             WHERE s.voice_session_id=$1 AND l.line_binding_id=s.line_binding_id
+               AND l.brand_id<>r.brand_id`,
+            [call.sid],
+          );
+          if (!waits) await db.query("COMMIT");
+          const { rows } = await db.query<{ brand_id: string }>(
+            "SELECT brand_id FROM voice.resource_scope WHERE scope_id=$1",
+            [call.scopeId],
+          );
+          const confirmed = h.ports
+            .executeToolCall(
+              {
+                name: "respond_to_confirmation",
+                args: { proposal_ref: proposalRef, decision: "confirm" },
+              },
+              answer.withAnswer(
+                h.makeCtx(
+                  { ...call, brandId: rows[0]?.brand_id ?? call.brandId },
+                  randomUUID(),
+                ),
+              ),
+            )
+            .then(
+              (result) => result.error_code ?? result.outcome,
+              (error: { code: string }) => error.code,
+            );
+          if (waits) {
+            await vi.waitFor(
+              async () => {
+                const { rowCount } = await h
+                  .read()
+                  .query(
+                    "SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'",
+                  );
+                expect(rowCount).toBe(1);
+              },
+              { timeout: 5_000, interval: 20 },
+            );
+            await db.query("COMMIT");
+          }
+          expect(await confirmed, change).toBe(code);
+        } finally {
+          db.release();
+        }
+        expect(await businessState(call)).toMatchObject([
+          { orders: 0, receipts: 0, links: 0 },
+        ]);
+      }
     });
 
     describe(
@@ -1368,6 +1439,14 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
           await losesScope(call);
           await closesRejected(call, "VOICE_QUALIFICATION_STALE");
           await losesScope(call);
+
+          // An active scope that now belongs to another brand is no better.
+          const given = await acceptedCall("0900000507");
+          await c.pool.query(
+            "UPDATE voice.resource_scope SET brand_id=brand_id||'-b' WHERE scope_id=$1",
+            [given.session.scopeId],
+          );
+          await closesRejected(given, "VOICE_QUALIFICATION_STALE");
         });
       },
     );

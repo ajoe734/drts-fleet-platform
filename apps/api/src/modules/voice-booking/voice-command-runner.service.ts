@@ -438,9 +438,11 @@ export class VoiceCommandRunnerService
         proof.authority.resourceScopeId,
         tx,
       );
+      if (scope?.brandId !== proof.authority.brandId)
+        throw new Error("Resource scope of the command cannot be proved");
       Object.assign(order, {
-        brandId: proof.authority.brandId,
-        operatingUnitId: scope!.operatingUnitId,
+        brandId: scope.brandId,
+        operatingUnitId: scope.operatingUnitId,
       });
       await this.orders.insertVoiceOrder(tx, order);
 

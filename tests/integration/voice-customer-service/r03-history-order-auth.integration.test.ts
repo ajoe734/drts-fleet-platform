@@ -418,13 +418,11 @@ describe.skipIf(!connectionString)(
       brandId: string;
       operatingUnitId?: string | null;
       tenantId?: string | null;
-      /** Orders are older than some of these scopes only by intent. */
-      age?: string;
     }) {
       const scopeId = randomUUID();
       await pool.query(
-        `INSERT INTO voice.resource_scope (scope_id, brand_id, operating_unit_id, granted_by, version, runtime_mapping, created_at, updated_at)
-         VALUES ($1, $2, $3, 'test', 1, $4::jsonb, now() - $5::interval, now() - $5::interval)`,
+        `INSERT INTO voice.resource_scope (scope_id, brand_id, operating_unit_id, granted_by, version, runtime_mapping)
+         VALUES ($1, $2, $3, 'test', 1, $4::jsonb)`,
         [
           scopeId,
           input.brandId,
@@ -434,7 +432,6 @@ describe.skipIf(!connectionString)(
             serviceProductCode: "taxi_realtime",
             ...(input.tenantId ? { tenantId: input.tenantId } : {}),
           }),
-          input.age ?? "1 year",
         ],
       );
       return scopeId;
@@ -492,6 +489,7 @@ describe.skipIf(!connectionString)(
       status?: OwnedOrderRecord["status"];
       createdAt?: string;
       updatedAt?: string;
+      /** Leaves the brand to the scope row, as the command runner does. */
       usePrepareVoiceOrderShape?: boolean;
     }): Promise<OwnedOrderRecord> {
       const now = input.createdAt ?? new Date().toISOString();
@@ -596,6 +594,15 @@ describe.skipIf(!connectionString)(
       });
 
       const orderId = input.orderId ?? prepared.orderId;
+      // Both ways of making a voice order store whom its scope belonged to.
+      const { rows: owners } = await pool.query<{
+        brandId: string;
+        operatingUnitId: string | null;
+      }>(
+        `SELECT brand_id AS "brandId", operating_unit_id AS "operatingUnitId"
+         FROM voice.resource_scope WHERE scope_id = $1`,
+        [input.scopeId],
+      );
       const record: OwnedOrderRecord & {
         brandId?: string | null;
         resourceScopeId?: string;
@@ -612,6 +619,7 @@ describe.skipIf(!connectionString)(
         cancelledAt: input.status === "cancelled" ? updatedAt : null,
         createdAt: now,
         updatedAt,
+        ...owners[0]!,
         ...(input.usePrepareVoiceOrderShape
           ? {}
           : input.brandId !== undefined
@@ -2845,12 +2853,11 @@ describe.skipIf(!connectionString)(
         };
         type Call = Awaited<ReturnType<typeof createVoiceSession>>;
         /**
-         * `named` is a voice order as it is stored now, `scopeOnly` one from
-         * before the brand and operating unit were stored with it, and
-         * `brandOnly` names no scope.
+         * `named` is a voice order as it is stored now, and `brandOnly` states
+         * its brand and operating unit but names no scope.
          */
-        type Shape = "named" | "scopeOnly" | "brandOnly";
-        const shapes: Shape[] = ["named", "scopeOnly", "brandOnly"];
+        type Shape = "named" | "brandOnly";
+        const shapes: Shape[] = ["named", "brandOnly"];
 
         async function newScope(input: Partial<Omit<Scope, "scopeId">> = {}) {
           const scope = {
@@ -2861,7 +2868,7 @@ describe.skipIf(!connectionString)(
           };
           return {
             ...scope,
-            scopeId: await createScope({ ...scope, age: "0" }),
+            scopeId: await createScope(scope),
           };
         }
 
@@ -2876,11 +2883,6 @@ describe.skipIf(!connectionString)(
             usePrepareVoiceOrderShape: true,
           });
           if (shape === "brandOnly") await dropScopeData(orderId, scope);
-          if (shape === "named")
-            await pool.query(
-              "UPDATE ops.phase1_owned_orders SET record = record || $2::jsonb WHERE order_id = $1",
-              [orderId, originOf(scope)],
-            );
           return orderId;
         }
 
@@ -3038,6 +3040,22 @@ describe.skipIf(!connectionString)(
             "UPDATE voice.resource_scope SET status = 'revoked' WHERE scope_id = $1",
             [scope.scopeId],
           );
+
+        /** The row is gone, which foreign keys normally prevent. */
+        async function removeScope(scope: Scope) {
+          const db = await pool.connect();
+          try {
+            await db.query("BEGIN");
+            await db.query("SET LOCAL session_replication_role = replica");
+            await db.query(
+              "DELETE FROM voice.resource_scope WHERE scope_id = $1",
+              [scope.scopeId],
+            );
+            await db.query("COMMIT");
+          } finally {
+            db.release();
+          }
+        }
 
         /** Nothing about these orders can be read or prepared, and no row changes. */
         async function closed(call: Call, orderIds: string[], code: string) {
@@ -3242,15 +3260,12 @@ describe.skipIf(!connectionString)(
         it("keeps the orders that prove their own origin after an edit that leaves brand, operating unit and tenant alone", async () => {
           const scope = await newScope();
           const phone = newPhone();
-          const [named, scopeOnly, brandOnly] = [
-            await storedOrder(scope, phone, "named"),
-            await storedOrder(scope, phone, "scopeOnly"),
-            await storedOrder(scope, phone, "brandOnly"),
-          ];
+          const named = await storedOrder(scope, phone, "named");
+          const brandOnly = await storedOrder(scope, phone, "brandOnly");
           const call = await verifiedCall(scope, phone);
           const read = (booking_ref: string) =>
             outcome(call, "get_booking", { booking_ref });
-          for (const orderId of [named, scopeOnly, brandOnly])
+          for (const orderId of [named, brandOnly])
             expect(await read(orderId)).toBe("ok");
 
           await editScope(
@@ -3258,13 +3273,11 @@ describe.skipIf(!connectionString)(
             `version = version + 1, runtime_mapping = runtime_mapping || '{"voiceAutoRefundMaxMinor":100}'`,
           );
           expect(await read(named)).toBe("ok");
-          await closed(call, [scopeOnly, brandOnly], "RESOURCE_NOT_ACCESSIBLE");
+          await closed(call, [brandOnly], "RESOURCE_NOT_ACCESSIBLE");
 
           // A new verification proves the scope for an order that names none.
-          // Nothing proves what the scope was when the other one was made.
           await completeOtpViaGateway(call, phone);
           expect(await read(brandOnly)).toBe("ok");
-          await closed(call, [scopeOnly], "RESOURCE_NOT_ACCESSIBLE");
 
           expect(await (await answered(call, cancellationOf(named)))()).toBe(
             "ok",
@@ -3275,34 +3288,76 @@ describe.skipIf(!connectionString)(
           });
         });
 
-        it("goes by the brand of the receipt when the scope row does not show the change", async () => {
-          const scope = await newScope({ tenantId: null });
-          const phone = newPhone();
-          const orderId = await storedOrder(scope, phone, "scopeOnly");
-          const call = await verifiedCall(scope, phone);
-          const receiptOf = async (brandId: string) => {
-            const intentId = randomUUID();
-            await pool.query(
-              `INSERT INTO voice.intent (intent_id, voice_session_id, action, current_draft_version)
-               VALUES ($1, $2, 'create_owned_order', 1)`,
-              [intentId, call.voiceSessionId],
-            );
-            await pool.query(
-              `INSERT INTO voice.command_receipt
-                 (command_id, intent_id, brand_id, call_id, action, payload_hash, status, order_id)
-               SELECT (record->>'commandId')::uuid, $2, $3, $4, 'create_owned_order', 'hash', 'succeeded', order_id
-               FROM ops.phase1_owned_orders WHERE order_id = $1
-               ON CONFLICT (command_id) DO UPDATE SET brand_id = EXCLUDED.brand_id`,
-              [orderId, intentId, brandId, call.callId],
-            );
-          };
-          await receiptOf("brand_before");
-          await closed(call, [orderId], "RESOURCE_NOT_ACCESSIBLE");
-          await receiptOf(scope.brandId);
-          expect(
-            await outcome(call, "get_booking", { booking_ref: orderId }),
-          ).toBe("ok");
-        });
+        it.each(["an earlier call", "the call itself"])(
+          "needs the stored brand and operating unit of an order made by %s, also in a scope that never changed",
+          async (maker) => {
+            const scope = await newScope({ tenantId: null });
+            const phone = newPhone();
+            const { call, orderId } =
+              maker === "the call itself"
+                ? await callWithOwnOrder(scope)
+                : {
+                    orderId: await storedOrder(scope, phone, "named"),
+                    call: await verifiedCall(scope, phone),
+                  };
+            const read = () =>
+              outcome(call, "get_booking", { booking_ref: orderId });
+            const { brandId, operatingUnitId } = scope;
+            const receiptOf = async (brand: string) => {
+              const intentId = randomUUID();
+              await pool.query(
+                `INSERT INTO voice.intent (intent_id, voice_session_id, action, current_draft_version)
+                 VALUES ($1, $2, 'other_action', 1)`,
+                [intentId, call.voiceSessionId],
+              );
+              await pool.query(
+                `WITH named AS (
+                   UPDATE ops.phase1_owned_orders
+                   SET record = record || jsonb_build_object('commandId', $5::text)
+                   WHERE order_id = $1
+                 )
+                 INSERT INTO voice.command_receipt
+                   (command_id, intent_id, brand_id, call_id, action, payload_hash, status, order_id)
+                 VALUES ($5::uuid, $2, $3, $4, 'create_owned_order', 'hash', 'succeeded', $1)`,
+                [orderId, intentId, brand, call.callId, randomUUID()],
+              );
+            };
+            /** Stores exactly these two facts with the order. */
+            const states = (owner: Record<string, unknown>) =>
+              pool.query(
+                `UPDATE ops.phase1_owned_orders
+                 SET record = record - 'brandId' - 'operatingUnitId' || $2::jsonb
+                 WHERE order_id = $1`,
+                [orderId, owner],
+              );
+
+            expect(await read()).toBe("ok");
+            for (const owner of [
+              {},
+              { brandId },
+              { operatingUnitId },
+              { brandId, operatingUnitId: null },
+              { brandId: "brand_before", operatingUnitId },
+            ]) {
+              await states(owner);
+              await closed(call, [orderId], "RESOURCE_NOT_ACCESSIBLE");
+            }
+            // The receipt of the order can state the brand, but not the unit.
+            await receiptOf("brand_before");
+            await states({ operatingUnitId });
+            await closed(call, [orderId], "RESOURCE_NOT_ACCESSIBLE");
+            await receiptOf(brandId);
+            expect(await read()).toBe("ok");
+            await states({});
+            await closed(call, [orderId], "RESOURCE_NOT_ACCESSIBLE");
+            await states({ brandId, operatingUnitId });
+            expect(await read()).toBe("ok");
+            expect(await versionOf(orderId)).toEqual({
+              status: "created",
+              version: 1,
+            });
+          },
+        );
 
         it("refuses them without a usable grant, stored scope data or an active scope", async () => {
           const scope = await newScope();
@@ -3358,14 +3413,19 @@ describe.skipIf(!connectionString)(
           await closed(call, [orderId], "VOICE_SCOPE_DENIED");
           await editScope(scope, "status = 'active'");
           expect(await read()).toBe("ok");
+
+          const confirm = await answered(call, cancellationOf(orderId));
+          await removeScope(scope);
+          await closed(call, [orderId], "VOICE_SCOPE_DENIED");
+          expect(await confirm()).toBe("VOICE_SCOPE_DENIED");
           expect(await versionOf(orderId)).toEqual({
             status: "created",
             version: 1,
           });
         });
 
-        async function callWithOwnOrder() {
-          const scope = await newScope({ tenantId: null });
+        async function callWithOwnOrder(own?: Scope) {
+          const scope = own ?? (await newScope({ tenantId: null }));
           const call = await createVoiceSession(scope);
           const { orderId } = await seedSameCallBoundOrder({
             session: call,

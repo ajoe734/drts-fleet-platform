@@ -2653,20 +2653,18 @@ describe("VOICE-R03-HISTORY-ORDER-AUTH-20261210: historical order authorization 
       order?: Parameters<typeof makeOrder>[0] | null;
       purpose?: string;
       scope?: Record<string, unknown> | null;
-      /** The scope row changed after the order or the grant, compared in SQL. */
-      changedAfter?: "order" | "grant";
+      /** The scope row changed after the grant, compared in SQL. */
+      changedSinceGrant?: boolean;
       receiptBrand?: string;
     };
+    const owned = (owner: Record<string, unknown>) =>
+      owner as Parameters<typeof makeOrder>[0];
+    const origin = { brandId: BRAND_ID, operatingUnitId: null };
     const brandOnly = {
+      ...origin,
       resourceScopeId: null,
       bookingQualification: undefined,
-      brandId: BRAND_ID,
-    } as unknown as Parameters<typeof makeOrder>[0];
-
-    const origin = {
-      brandId: BRAND_ID,
-      operatingUnitId: null,
-    } as unknown as Parameters<typeof makeOrder>[0];
+    };
 
     function repositoryOver(stored: Stored) {
       const statements: string[] = [];
@@ -2686,7 +2684,7 @@ describe("VOICE-R03-HISTORY-ORDER-AUTH-20261210: historical order authorization 
             created_at: new Date(),
           });
         if (sql.includes("FROM voice.identity_grant g"))
-          return stored.changedAfter === "grant"
+          return stored.changedSinceGrant
             ? rows()
             : rows({ grant_id: "grant-1" });
         if (sql.includes("FROM voice.session s"))
@@ -2706,8 +2704,7 @@ describe("VOICE-R03-HISTORY-ORDER-AUTH-20261210: historical order authorization 
             ? rows()
             : rows({
                 order_id: "ord_hist_1",
-                record: makeOrder(stored.order),
-                scope_unchanged: stored.changedAfter === undefined,
+                record: makeOrder(stored.order ?? owned(origin)),
                 receipt_brand_id: stored.receiptBrand ?? null,
               });
         throw new Error(sql);
@@ -2720,68 +2717,93 @@ describe("VOICE-R03-HISTORY-ORDER-AUTH-20261210: historical order authorization 
     }
 
     it.each<[string, Stored, boolean]>([
-      ["names the scope", {}, true],
+      ["names the scope and whom it belonged to", {}, true],
+      [
+        "names the scope and whom it belonged to, and the scope changed later",
+        { changedSinceGrant: true },
+        true,
+      ],
       ["names another scope", { scope: { scope_id: OTHER_SCOPE_ID } }, false],
       [
         "names the scope but another brand",
-        { order: { brandId: OTHER_BRAND_ID } },
+        { order: owned({ ...origin, brandId: OTHER_BRAND_ID }) },
         false,
       ],
-      ["belongs to another tenant", { order: { tenantId: "tenant-b" } }, false],
+      [
+        "belongs to another tenant",
+        { order: owned({ ...origin, tenantId: "tenant-b" }) },
+        false,
+      ],
       [
         "has no tenant in a tenant scope",
         { scope: { runtime_mapping: { tenantId: "tenant-a" } } },
         false,
       ],
-      ["names a scope that changed later", { changedAfter: "order" }, false],
+      ["names only the scope", { order: owned({}) }, false],
       [
-        "has only the brand of a scope that changed later",
-        {
-          order: { ...origin, operatingUnitId: undefined } as typeof origin,
-          changedAfter: "order",
-        },
+        "names the scope and the brand",
+        { order: owned({ brandId: BRAND_ID }) },
         false,
       ],
       [
-        "has the brand and unit of a scope that changed later",
-        { order: origin, changedAfter: "grant" },
-        true,
+        "names the scope and the operating unit",
+        { order: owned({ operatingUnitId: null }) },
+        false,
       ],
       [
-        "has the unit, and its receipt the brand, of a scope that changed later",
+        "has the operating unit, and its receipt the brand",
         {
-          order: { ...origin, brandId: null } as typeof origin,
+          order: owned({ operatingUnitId: null }),
           receiptBrand: BRAND_ID,
-          changedAfter: "grant",
         },
         true,
       ],
       [
         "has a receipt of another brand",
-        { receiptBrand: OTHER_BRAND_ID },
+        {
+          order: owned({ operatingUnitId: null }),
+          receiptBrand: OTHER_BRAND_ID,
+        },
+        false,
+      ],
+      [
+        "has the brand only on its receipt, and no operating unit",
+        { order: owned({}), receiptBrand: BRAND_ID },
         false,
       ],
       [
         "names the scope but was made without its operating unit",
-        { order: origin, scope: { operating_unit_id: "unit-b" } },
+        { scope: { operating_unit_id: "unit-b" } },
         false,
       ],
       [
-        "names no scope but has the brand, and the scope changed before the grant",
-        { order: brandOnly, changedAfter: "order" },
+        "names no scope but whom it belonged to",
+        { order: owned(brandOnly) },
         true,
       ],
       [
-        "names no scope but has the brand, and the scope changed after the grant",
-        { order: brandOnly, changedAfter: "grant" },
+        "names no scope, and the scope changed after the grant",
+        { order: owned(brandOnly), changedSinceGrant: true },
         false,
       ],
       [
-        "has the brand but not the operating unit",
-        { order: brandOnly, scope: { operating_unit_id: "unit-b" } },
+        "names no scope and not the operating unit",
+        { order: owned({ ...brandOnly, operatingUnitId: undefined }) },
         false,
       ],
-      ["has no scope data", { order: { ...brandOnly, brandId: null } }, false],
+      [
+        "names no scope but another operating unit",
+        {
+          order: owned(brandOnly),
+          scope: { operating_unit_id: "unit-b" },
+        },
+        false,
+      ],
+      [
+        "has no scope data",
+        { order: owned({ ...brandOnly, brandId: null }) },
+        false,
+      ],
       ["is not stored", { order: null }, false],
       ["has a scope that is not active", { scope: null }, false],
     ])("an order that %s", async (_order, stored, allowed) => {

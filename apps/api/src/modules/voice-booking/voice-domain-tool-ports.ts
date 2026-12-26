@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
   type BookingQualification,
   type BookingRequirements,
@@ -645,6 +646,14 @@ function parseSealedEventPayload(raw: unknown): SealedEventPayload | null {
     authTag: r.authTag,
   };
 }
+
+/** Whom a scope row belongs to now. The same row can be given to others. */
+const scopeOwnerOf = (
+  scope: Pick<VoiceResourceScopeRecord, "brandId" | "operatingUnitId">,
+) => ({
+  brandId: scope.brandId,
+  operatingUnitId: scope.operatingUnitId ?? null,
+});
 
 class ConfirmedEffectRejectedError extends Error {
   readonly errorCode: VoiceToolErrorCode;
@@ -4205,6 +4214,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         resourceScopeId: scope.scopeId,
         scopeVersion: scope.version,
       },
+      scopeOwner: scopeOwnerOf(scope),
       pickupLocation: pickupLoc,
       dropoffLocation: dropoffLoc,
       timing: args.timing,
@@ -6535,15 +6545,28 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
                 recordingEvidence.recordingEvidenceRef.trim(),
             }
           : null;
-      // `qualifyResolved` locked this scope. The order keeps its brand and
-      // operating unit, because the scope row can be given to others later.
+      // `qualifyResolved` locked this scope. It still has to belong to those the
+      // caller agreed to book with. The order keeps its brand and operating
+      // unit, because the scope row can be given to others later.
       const orderScope = await repo.findResourceScopeById(
         context.claims.resourceScopeId,
         tx,
       );
+      const owner = orderScope && scopeOwnerOf(orderScope);
+      if (
+        !owner ||
+        !isDeepStrictEqual(owner, payload.scopeOwner ?? { ...owner, brandId })
+      ) {
+        return {
+          ok: false,
+          errorCode: "RESOURCE_NOT_ACCESSIBLE",
+          message: rebook
+            ? "原單已取消，服務範圍已變動，未建立新單。請協助追蹤。"
+            : "服務範圍已變動，未建立訂單。請重新確認。",
+        };
+      }
       const confirmationMetadata = {
-        brandId,
-        operatingUnitId: orderScope?.operatingUnitId ?? null,
+        ...owner,
         resourceScopeId: context.claims.resourceScopeId,
         customerConfirmationId: confirmationId,
         bookingActor: {
