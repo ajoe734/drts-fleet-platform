@@ -138,7 +138,7 @@ Worker 端以 GAP3 的 `subscribeNativeProviderObservation` 訂閱原生事件�
 
 ## 驗收證據
 
-基底是 `origin/dev` 的 `ace7a47fea8556ec3a9db353ecbf4fd2f9dff872`。最終 SHA、完整命令輸出與
+基底是 `origin/dev` 的 `3eabe0fa74784848a0f612a056d323b8adaafe42`。最終 SHA、完整命令輸出與
 SHA-256 記在開發機的 `.local/voice-e2e-compose-001-dev-33/`，本輪在其中的 `round2/`。環境是開發 VM、
 Node 22.23.2。測試中的外部替身有供應商 socket、業務 API、SIP 來電端、tcpdump、資料庫、平台區域與
 PBX 版本回應。判定、核准預檢、Worker 程式碼與確認紀錄的 repository 都沒有替身。設定核對另有一組
