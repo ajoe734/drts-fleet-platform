@@ -4,6 +4,8 @@ import type { ReactElement } from "react";
 import type { AppRouterInstance } from "next/dist/shared/lib/app-router-context.shared-runtime";
 import {
   cleanup,
+  configure,
+  getConfig,
   fireEvent,
   render as renderComponent,
   screen,
@@ -17,7 +19,11 @@ import CallbackPage from "../../../apps/passenger-app-web/app/auth/callback/[pro
 import HistoryPage from "../../../apps/passenger-app-web/app/rides/page";
 import RidePage from "../../../apps/passenger-app-web/app/rides/[id]/page";
 import ReceiptPage from "../../../apps/passenger-app-web/app/rides/[id]/receipt/page";
-import { createFixture, origin } from "../pax-web-auth-ui-20261009/fixture";
+import { maskReceiptNo } from "../../../apps/passenger-app-web/components/ride/translations";
+import {
+  createBrowserFetch,
+  origin,
+} from "../pax-web-auth-ui-20261009/fixture";
 import { createRequire } from "node:module";
 import type { INestApplication } from "../../../apps/api/node_modules/@nestjs/common";
 import {
@@ -42,11 +48,11 @@ import {
 import { PassengerOAuthController } from "../../../apps/api/src/modules/passenger-app/oauth/passenger-oauth.controller";
 import { PassengerOAuthService } from "../../../apps/api/src/modules/passenger-app/oauth/passenger-oauth.service";
 import {
-  hostedPaymentEnabled,
-  PaymentPostgresHarness,
   accountSigningFixture,
   simulatedE04,
 } from "../pax-qa-20261009/payment-postgres-harness";
+
+import { RideDatabase } from "./ride-database";
 
 const requireApi = createRequire(resolve("apps/api/package.json"));
 requireApi("reflect-metadata");
@@ -98,27 +104,51 @@ vi.mock("../../../apps/passenger-app-web/lib/auth/navigation", () => ({
   redirectToProvider: navigation.external,
 }));
 
-describe.skipIf(!hostedPaymentEnabled)(
+describe.skipIf(!process.env.PASSENGER_APP_TEST_DATABASE_URL)(
   "personal ride login via Next BFF and passenger HTTP API",
   () => {
-    const h = new PaymentPostgresHarness();
+    const h = new RideDatabase();
     let app: INestApplication | undefined;
-    beforeAll(() => h.open(), 240000);
-    afterAll(() => h.close(), 30000);
-    afterEach(async () => {
-      cleanup();
-      await app?.close();
-      app = undefined;
-      sessionStorage.clear();
+    const originalTimeout = getConfig().asyncUtilTimeout;
+    let api: Awaited<ReturnType<typeof mountApi>>;
+    beforeAll(async () => {
+      configure({ asyncUtilTimeout: 8000 });
+      await h.open();
+      api = await mountApi();
+    }, 120000);
+    afterAll(async () => {
+      configure({ asyncUtilTimeout: originalTimeout });
       vi.unstubAllGlobals();
       vi.unstubAllEnvs();
+      try {
+        await app?.close();
+      } finally {
+        await h.close();
+      }
+    }, 30000);
+    afterEach(() => {
+      cleanup();
+      sessionStorage.clear();
       vi.clearAllMocks();
     });
     async function mountApi() {
-      const { browserFetch, jar } = createFixture();
+      const jar = new Map<string, string>();
+      const browserFetch = createBrowserFetch(jar);
+      vi.stubEnv("DRTS_ENV", "test");
+      vi.stubEnv("DRTS_API_AUTH_AUDIENCE", "");
+      vi.stubEnv(
+        "NEXT_PUBLIC_TERMS_URL",
+        "https://legal.example.invalid/terms",
+      );
+      vi.stubEnv(
+        "NEXT_PUBLIC_PRIVACY_URL",
+        "https://legal.example.invalid/privacy",
+      );
+      vi.stubEnv("NEXT_PUBLIC_TERMS_VERSION", "terms-2026");
+      vi.stubEnv("NEXT_PUBLIC_PRIVACY_VERSION", "privacy-2026");
       accountSigningFixture();
       vi.stubEnv("DRTS_INTERNAL_KEY", "");
-      await h.reset();
+
       const auth = h.authServices();
       vi.stubEnv(
         "OAUTH_REDIRECT_ALLOWLIST",
@@ -197,13 +227,6 @@ describe.skipIf(!hostedPaymentEnabled)(
       });
       return { auth, jar, services, reads };
     }
-    const subjects = {
-      email: "pax@example.test",
-      phone: "+886912345678",
-      google: "qa-google-subject",
-      line: "qa-line-subject",
-      facebook: "42420001",
-    };
     const labels = { google: "Google", line: "LINE", facebook: "Facebook" };
     async function click(name: string) {
       fireEvent.click(await screen.findByRole("button", { name }));
@@ -222,20 +245,27 @@ describe.skipIf(!hostedPaymentEnabled)(
         }),
       );
     }
+    const destinations = ["history", "ride", "receipt"] as const;
+    const providers = ["email", "phone", "google", "line", "facebook"] as const;
     it.each([
-      ["email", "history"],
-      ["email", "ride"],
-      ["email", "receipt"],
-      ["google", "ride"],
-      ["line", "receipt"],
-      ["facebook", "history"],
-      ["phone", "ride"],
-      ["email", "other owner"],
-    ] as const)(
+      ...providers.flatMap((provider) =>
+        destinations.map((kind, index) => [provider, kind, index] as const),
+      ),
+      ["email", "other owner", 3] as const,
+    ])(
       "%s returns after consent to %s",
-      async (provider, kind) => {
-        const { auth, services, jar, reads } = await mountApi();
-        const subject = subjects[provider];
+      async (provider, kind, index) => {
+        const { auth, services, jar, reads } = api;
+        jar.clear();
+        reads.length = 0;
+        // A separate identity per case must pass through the actual consent form.
+        const subject = {
+          email: `pax-${index}@example.test`,
+          phone: `+88691234567${index}`,
+          google: `qa-google-${index}`,
+          line: `qa-line-${index}`,
+          facebook: `4242000${index}`,
+        }[provider];
         const owner =
           kind === "other owner"
             ? await h.account()
@@ -259,7 +289,13 @@ describe.skipIf(!hostedPaymentEnabled)(
         await waitFor(() =>
           expect(reads.sort()).toEqual(endpoints.map((url) => [url, 401])),
         );
-        await click("前往登入");
+        await waitFor(() =>
+          expect(
+            screen.queryByText("正在載入行程") ??
+              screen.queryByText("載入中..."),
+          ).toBeNull(),
+        );
+        fireEvent.click(screen.getByRole("button", { name: "前往登入" }));
         const entry = navigation.push.mock.calls.at(-1)?.[0];
         expect(entry).toMatch(/^\/login\?/);
         cleanup();
@@ -274,7 +310,9 @@ describe.skipIf(!hostedPaymentEnabled)(
               provider === "email" ? "請輸入您的 Email" : "請輸入您的手機號碼",
             ),
             {
-              target: { value: provider === "email" ? subject : "0912345678" },
+              target: {
+                value: provider === "email" ? subject : `091234567${index}`,
+              },
             },
           );
           await click("取得驗證碼");
@@ -292,6 +330,7 @@ describe.skipIf(!hostedPaymentEnabled)(
           const { state, code } = await auth.registerGrant(
             { ...binding, authUrl: navigation.external.mock.calls[0]![0] },
             provider,
+            { subject },
           );
           cleanup();
           navigation.provider = provider;
@@ -332,19 +371,20 @@ describe.skipIf(!hostedPaymentEnabled)(
           expect(document.body.textContent).toContain("ON-" + id),
         );
         if (kind === "receipt") {
-          expect(document.body.textContent).toContain(receipt.receiptNo);
+          expect(document.body.textContent).toContain(
+            maskReceiptNo(receipt.receiptNo),
+          );
+          expect(
+            document.querySelector(
+              `a[href="/api/passenger-app/rides/${id}/receipt/artifacts/pdf"]`,
+            ),
+          ).toBeTruthy();
           expect(document.body.textContent).toContain(
             simulatedE04.fleetOperatorName,
           );
         } else {
-          expect(
-            document.querySelector(
-              'a[href="/rides/' +
-                id +
-                (kind === "ride" ? "/receipt" : "") +
-                '"]',
-            ),
-          ).toBeTruthy();
+          const href = `/rides/${id}${kind === "ride" ? "/receipt" : ""}`;
+          expect(document.querySelector(`a[href="${href}"]`)).toBeTruthy();
         }
       },
       30000,

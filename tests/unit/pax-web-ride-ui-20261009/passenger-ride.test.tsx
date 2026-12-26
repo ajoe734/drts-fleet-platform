@@ -175,6 +175,24 @@ describe("Passenger Ride UI Acceptance", () => {
     expect(screen.queryByText("客訴與遺失物表單")).toBeNull();
   });
 
+  it.each(["ride", "receipt"] as const)(
+    "keeps a 401 for a shared %s out of personal login, even with a UUID token",
+    async (kind) => {
+      const token = "98dab7a1-352b-4c63-811c-6447cc4e2437";
+      const denied = vi
+        .fn()
+        .mockResolvedValue(
+          Response.json({ error: { code: "UNAUTHORIZED" } }, { status: 401 }),
+        );
+      vi.stubGlobal("fetch", denied);
+      render(<PassengerRidePage token={token} authMode="token" kind={kind} />);
+      await screen.findByText("無法取得行程資料");
+      expect(denied.mock.calls[0]![0]).toBe(`/api/passenger-rides/${token}`);
+      expect(screen.queryByText("前往登入")).toBeNull();
+      expect(MockEventSource.instances).toHaveLength(0);
+    },
+  );
+
   it.each(["id", "token"] as const)(
     "does not expose cancelled ride actions when the %s authority read is forbidden",
     async (authMode) => {

@@ -6,7 +6,6 @@ import { usePassengerMessages, usePassengerLocale } from "../../lib/i18n";
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { PassengerApiError } from "@drts/passenger-client";
 import { RideLoginReturn } from "../../components/ride/ride-login-return";
 import { passengerClient } from "../../lib/client";
 import { passengerChrome } from "../../lib/passenger-presentation";
@@ -21,6 +20,10 @@ import {
   P5Btn,
   P5Icon,
 } from "../../components/p5-ui";
+
+function requiresLogin(error: unknown) {
+  return error instanceof Error && "status" in error && error.status === 401;
+}
 
 function formatFare(
   ride: PassengerRideAuthorityView,
@@ -84,11 +87,7 @@ export default function RidesListPage() {
       setHistory(uniqueHistory);
       setNextCursor(historyRes.nextCursor || null);
     } catch (err) {
-      setError(
-        err instanceof PassengerApiError && err.status === 401
-          ? "login"
-          : "unavailable",
-      );
+      setError(requiresLogin(err) ? "login" : "unavailable");
     } finally {
       setLoading(false);
     }
@@ -127,8 +126,7 @@ export default function RidesListPage() {
       });
       setNextCursor(res.nextCursor || null);
     } catch (err) {
-      if (err instanceof PassengerApiError && err.status === 401)
-        setError("login");
+      if (requiresLogin(err)) setError("login");
       else console.error("載入更多失敗", err);
     } finally {
       setLoadingMore(false);
