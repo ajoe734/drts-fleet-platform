@@ -164,6 +164,27 @@ It was never answered, covered the screen from then on, and all 13 scenarios fai
 Both places now wait up to 90 seconds for the question before they tap, or for the App's own screen if nothing is asked.
 A question that never comes with an App that never starts still fails.
 
+### Waiting for the browser confirmation "Continue"
+
+Before opening `ASWebAuthenticationSession` for LINE, Google, or 3DS, iOS asks `“app” Wants to Use “<host>” to Sign In` with a `Continue` button. Three hosted runs on `completed_without_card` failed on the very first unconditional `tapOn: Continue` (`Element not found: Text matching regex: Continue`), with `requests.json` stopping at `seq 45` (`POST /api/passenger-app/payment-methods` -> `200`, `result: "action_required"`) and `threeDs: null` (`3ds.pax-ios.test/verify` never requested). Simulator logs (`device-simulator.log.gz`) and failure screenshots show that in all three runs the App **did** launch the browser (`Requesting remote view controller: SFBrowserServiceViewController; bundleId: com.apple.SafariViewService`, button `繼續付款驗證` disabled with spinner `正在確認付款資料...`):
+
+| Run (job) | Commit | `seq 45` | `payment-verify` tap | `SafariViewService` request / connect | `tapOn: Continue` (duration / wall-clock) | Outcome |
+| --- | --- | --- | --- | --- | --- | --- |
+| `51890813663` (`160432069717`) | `1ad62788` | `03:54:18.138Z` | `03:54:19.082Z` | `03:54:19.634Z` / `Bootstrap success` `03:54:45.489Z` (25.9s) | `24.1s` (`03:54:23.345Z`–`03:54:47.930Z`) | Alert presented `03:54:46.792Z` (`Appeared` `03:54:47.227Z`, +27.6s); visibly on `completed_without_card_failed.png` — **delayed past default `tapOn` timeout** |
+| `51887035038` (`160419500618`) | `0bee713b` | `03:15:40.003Z` | `03:15:41.188Z` | `03:15:41.881Z` / connected `03:15:41.976Z` | `17.4s` (`03:15:45.950Z`–`03:16:03.924Z`) | Still releasing prior `WebContent[27447]` assertion at `03:16:08.958Z`; no alert and no `3ds.pax-ios.test` request within window — **browser launched, prompt not yet shown** |
+| `51855786798` (`160318975630`) | `b3053499` | `22:30:35.353Z` | `22:30:36.524Z` | `22:30:37.195Z` / connected `22:30:37.247Z` | `17.3s` (`22:30:41.145Z`–`22:30:59.028Z`) | No alert and no `3ds.pax-ios.test` request within window — **browser launched, prompt not yet shown** |
+
+All eight browser entry points in `return-flow.yaml` (LINE x4, 3DS x2, Google x2) now replace bare `tapOn: Continue` with one consistent bounded confirmation flow:
+
+1. `extendedWaitUntil` for `Continue|<page heading>` with `timeout: 90000` (headings are unique to `local-service.mjs`: `模擬第三方登入`, `模擬 3DS 驗證（非綠界）`, `模擬 Google 登入（非 Google）`).
+2. If `Continue` is visible, tap `Continue` (non-optional, no blind retry).
+3. If the page heading is visible without `Continue`, query `/served/<page>` and `assertTrue` so skipping `Continue` is allowed **only** when `local-service.mjs` proves this scenario's current `login` or `binding` request was already served (not a stale session or wrong page).
+4. Call `/wait/<page>` and `assertTrue` on `{ served }`, then wait for the page's action button as before.
+
+`local-service.mjs` assigns sequential integer `login` and `binding` numbers (no tokens or opaque IDs are logged) so `login_page`, `three_ds_page`, `google_page`, `google_return_page`, and scenario checks (`readLineSignIn`, `readReturn`, `checkClosedBrowser`, `checkColdStartSignedIn`, `checkSystemEndedLogin`) reject earlier-session browser hits.
+
+Traceability (`DEV-FIX-30B0D7EC0CA19944`, shared issue `passenger-ios-browser-confirmation`): this standalone change leaves `PAX-NATIVE-PRODUCTION-CONNECTION-READBACK-20261123-DEV-4`, its candidate, and in-flight PR #4737 untouched; external acceptance stays with the original parent tasks.
+
 ### Which screen a cold start opens
 
 `+native-intent.ts` sends a cold start to `/`, the App's home route and its only page. What that page shows depends on
