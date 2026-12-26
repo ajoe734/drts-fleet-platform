@@ -15,6 +15,7 @@ import {
   assessPlatformHealth,
   getPlatformHealthSeverity,
 } from "@/components/platform-status-card";
+import type { HeartbeatSyncResult } from "@/lib/driver-location-heartbeat";
 import {
   formatDriverError,
   getDriverClient,
@@ -631,6 +632,10 @@ export default function ShiftScreen() {
       return;
     }
 
+    if (!isDriverIdentityProvisioned()) {
+      return;
+    }
+
     const trimmedOdometer = odometer.trim();
     setSubmitting(true);
     setSubmissionError(null);
@@ -651,20 +656,45 @@ export default function ShiftScreen() {
       setScreenError(null);
       setNow(Date.now());
       clearShiftTrackingRetry();
-      const reconciliation = await reconcileDriverTracking({
+      let initialResolved = false;
+      let resolveInitial!: (trackingResult: HeartbeatSyncResult | null) => void;
+      const initialTrackingReady = new Promise<HeartbeatSyncResult | null>(
+        (resolve) => {
+          resolveInitial = (trackingResult) => {
+            if (initialResolved) {
+              return;
+            }
+            initialResolved = true;
+            resolve(trackingResult);
+          };
+        },
+      );
+      const reconciling = reconcileDriverTracking({
         trigger: "clock_in",
         knownShift: result,
         listTasks: resolveShiftListTasks(client),
         bestEffort: true,
         isProvisioned: isDriverIdentityProvisioned,
+        onInitialTrackingSettled: resolveInitial,
       });
-      if (reconciliation.outcome === "stopped_unprovisioned") {
+      const clockInEpoch = getDriverAvailabilityStateEpoch();
+      void reconciling
+        .then((reconciliation) => {
+          resolveInitial(reconciliation.trackingResult);
+          if (
+            reconciliation.shouldRetry &&
+            getDriverAvailabilityStateEpoch() === clockInEpoch
+          ) {
+            scheduleShiftTrackingRetry(result, clockInEpoch);
+          }
+        })
+        .finally(() => {
+          resolveInitial(null);
+        });
+      const tracking = await initialTrackingReady;
+      if (!isDriverIdentityProvisioned()) {
         return;
       }
-      if (reconciliation.shouldRetry) {
-        scheduleShiftTrackingRetry(result, getDriverAvailabilityStateEpoch());
-      }
-      const tracking = reconciliation.trackingResult;
       if (
         tracking?.status === "permission_denied" &&
         tracking.reason === "BACKGROUND_LOCATION_REQUIRED"
@@ -685,6 +715,10 @@ export default function ShiftScreen() {
   const handleClockOut = async () => {
     if (odometerError) {
       Alert.alert(driverMessage("m1612"), odometerError);
+      return;
+    }
+
+    if (!isDriverIdentityProvisioned()) {
       return;
     }
 

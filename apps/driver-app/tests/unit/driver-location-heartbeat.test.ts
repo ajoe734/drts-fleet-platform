@@ -1105,4 +1105,47 @@ describe("G1 concurrent applyHeartbeatTracking coalescing and safety boundaries"
       vi.resetModules();
     }
   });
+
+  it("reports in-flight pending workState via getTrackedOrPendingDriverHeartbeatWorkState and clears immediately on stop", async () => {
+    const heartbeat = await import("../../lib/driver-location-heartbeat");
+
+    // 1. In-flight online_available apply
+    const availQueueGate = deferred<void>();
+    initializeDriverLocationOfflineQueue.mockImplementationOnce(
+      () => availQueueGate.promise,
+    );
+    const pendingAvail = heartbeat.syncDriverOnlineAvailableHeartbeat();
+    await flushHeartbeatQueue();
+    expect(heartbeat.getActiveDriverHeartbeatWorkState()).toBeNull();
+    expect(heartbeat.getTrackedOrPendingDriverHeartbeatWorkState()).toBe(
+      "available",
+    );
+
+    await heartbeat.stopDriverLocationHeartbeat();
+    expect(heartbeat.getTrackedOrPendingDriverHeartbeatWorkState()).toBeNull();
+    availQueueGate.resolve(undefined);
+    expect((await pendingAvail).status).toBe("idle");
+
+    // 2. In-flight active task apply
+    const taskQueueGate = deferred<void>();
+    initializeDriverLocationOfflineQueue.mockImplementationOnce(
+      () => taskQueueGate.promise,
+    );
+    const pendingTask = heartbeat.syncDriverLocationHeartbeat({
+      taskId: "T-pending-ws",
+      driverId: "driver-1",
+      vehicleId: "veh-1",
+      status: "on_trip",
+    });
+    await flushHeartbeatQueue();
+    expect(heartbeat.getActiveDriverHeartbeatWorkState()).toBeNull();
+    expect(heartbeat.getTrackedOrPendingDriverHeartbeatWorkState()).toBe(
+      "on_trip",
+    );
+
+    await heartbeat.stopDriverLocationHeartbeat();
+    expect(heartbeat.getTrackedOrPendingDriverHeartbeatWorkState()).toBeNull();
+    taskQueueGate.resolve(undefined);
+    expect((await pendingTask).status).toBe("idle");
+  });
 });

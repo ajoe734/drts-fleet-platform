@@ -1144,3 +1144,10 @@ export function getActiveDriverHeartbeatWorkState(): EnvelopeWorkState | null {
     ? null
     : resolveHeartbeatWorkState(activeTaskStatus);
 }
+
+export function getTrackedOrPendingDriverHeartbeatWorkState(): EnvelopeWorkState | null {
+  if (inFlightApply && inFlightApply.epoch === trackingMutationEpoch) {
+    return resolveHeartbeatWorkState(inFlightApply.target.taskStatus);
+  }
+  return getActiveDriverHeartbeatWorkState();
+}

@@ -3757,7 +3757,7 @@ describe("R5 tracking decision matrix (6 triggers x 4 task states x 3 shift resu
     const availability = await import("../../lib/driver-availability-tracking");
     availability.resetDriverTrackingDecisionState();
 
-    // Formal dependency path (no adapter registration or fallbackDeps needed).
+    // Formal dependency path (single formal module import, no indirection).
     const formalOnShift = await availability.reconcileDriverTracking({
       trigger: "trip_end",
       confirmedEndedTaskId: "T-formal-on",
@@ -4113,5 +4113,294 @@ describe("R5 tracking decision matrix (6 triggers x 4 task states x 3 shift resu
       await new Promise((resolve) => setTimeout(resolve, 200));
     });
     expect(heartbeatState(tIdle.heartbeat)).toBe("null/null");
+  });
+
+  it("R8 M4 real race: clock_out during in-flight online_available apply cancels it immediately even when listTasks fails, while live task apply continues", async () => {
+    const availability = await import("../../lib/driver-availability-tracking");
+    const heartbeat = await import("../../lib/driver-location-heartbeat");
+    availability.resetDriverTrackingDecisionState();
+
+    // 1. In-flight available apply held before transportMode leaves "none"
+    const availQueueGate = deferred<void>();
+    initializeDriverLocationOfflineQueue.mockImplementationOnce(
+      () => availQueueGate.promise,
+    );
+    const pendingAvailable = heartbeat.syncDriverOnlineAvailableHeartbeat();
+    await flushQueue();
+    expect(heartbeat.getActiveDriverHeartbeatWorkState()).toBeNull();
+
+    listDriverTasksMock.mockRejectedValueOnce(new Error("503 task lookup"));
+    const clockOutResult = await availability.reconcileDriverTracking({
+      trigger: "clock_out",
+      knownShift: null,
+      isProvisioned: () => true,
+      listTasks: () => listDriverTasksMock(),
+    });
+    expect(clockOutResult.targetWorkState).toBeNull();
+    expect(clockOutResult.shouldRetry).toBe(true);
+
+    availQueueGate.resolve(undefined);
+    const availableSettled = await pendingAvailable;
+    await flushQueue();
+    expect(availableSettled.status).toBe("idle");
+    expect(heartbeatState(heartbeat)).toBe("null/null");
+    expect(startLocationUpdatesAsync).not.toHaveBeenCalled();
+    expect(enqueueDriverLocationEvent).not.toHaveBeenCalled();
+
+    // 2. Control: in-flight LIVE task apply (on_trip/T1) must NOT be cancelled by clock_out
+    const taskQueueGate = deferred<void>();
+    initializeDriverLocationOfflineQueue.mockImplementationOnce(
+      () => taskQueueGate.promise,
+    );
+    const pendingTask = heartbeat.syncDriverLocationHeartbeat({
+      taskId: "T1-inflight-live",
+      driverId: nativeState.driverId,
+      vehicleId: "veh-1",
+      status: "on_trip",
+    });
+    await flushQueue();
+    expect(heartbeat.getActiveDriverHeartbeatWorkState()).toBeNull();
+
+    listDriverTasksMock.mockRejectedValueOnce(new Error("503 task lookup"));
+    const clockOutDuringTask = await availability.reconcileDriverTracking({
+      trigger: "clock_out",
+      knownShift: null,
+      isProvisioned: () => true,
+      listTasks: () => listDriverTasksMock(),
+    });
+    expect(clockOutDuringTask.outcome).toBe("preserved_on_task_error");
+    expect(clockOutDuringTask.targetTaskId).toBe("T1-inflight-live");
+
+    taskQueueGate.resolve(undefined);
+    const taskSettled = await pendingTask;
+    await flushQueue();
+    expect(taskSettled.status).toBe("active");
+    expect(heartbeatState(heartbeat)).toBe("on_trip/T1-inflight-live");
+    await heartbeat.stopDriverLocationHeartbeat();
+  });
+
+  it("R8 M7: ShiftScreen handleClockIn starts available and alerts immediately while listTasks is pending (empty, T2 upgrade, bg denied, live task, clock_out/sign-out)", async () => {
+    vi.useFakeTimers();
+
+    // (a) Slow empty task list -> starts available and alerts before listTasks resolves, no duplicate start
+    await mountRootLayout();
+    const s = await mountShiftScreen();
+    await advanceTimerMs(500);
+    alertMock.mockClear();
+    startLocationUpdatesAsync.mockClear();
+    const slowEmptyList = deferred<Array<Record<string, unknown>>>();
+    listDriverTasksMock.mockImplementationOnce(() => slowEmptyList.promise);
+
+    const punchInBtn = findButtonByText(s.renderer, "上線打卡");
+    expect(punchInBtn).toBeDefined();
+    await act(async () => {
+      void (punchInBtn!.props.onPress as () => unknown)();
+      await flushQueue();
+    });
+    await advanceTimerMs(200);
+    expect(heartbeatState(s.heartbeat)).toBe("available/null");
+    expect(nativeState.osUpdatesRunning).toBe(true);
+    expect(alertMock).toHaveBeenCalledTimes(1);
+    const startCallsBeforeResolve = startLocationUpdatesAsync.mock.calls.length;
+
+    slowEmptyList.resolve([]);
+    await advanceTimerMs(500);
+    expect(heartbeatState(s.heartbeat)).toBe("available/null");
+    expect(startLocationUpdatesAsync.mock.calls.length).toBe(
+      startCallsBeforeResolve,
+    );
+
+    // Clock out to reset for (b)
+    await pressButton(s.renderer, "下線打卡");
+    await advanceTimerMs(300);
+    expect(heartbeatState(s.heartbeat)).toBe("null/null");
+
+    // (b) Slow task list returning T2 -> available & alert immediately, upgrades to assigned/T2 when resolved
+    alertMock.mockClear();
+    const slowT2List = deferred<Array<Record<string, unknown>>>();
+    listDriverTasksMock.mockImplementationOnce(() => slowT2List.promise);
+    const punchInBtnB = findButtonByText(s.renderer, "上線打卡");
+    expect(punchInBtnB).toBeDefined();
+    await act(async () => {
+      void (punchInBtnB!.props.onPress as () => unknown)();
+      await flushQueue();
+    });
+    await advanceTimerMs(200);
+    expect(heartbeatState(s.heartbeat)).toBe("available/null");
+    expect(alertMock).toHaveBeenCalledTimes(1);
+
+    slowT2List.resolve([
+      {
+        ...makeTask("T2-after-clockin", "accepted"),
+        availableActions: [],
+      },
+    ]);
+    await advanceTimerMs(500);
+    expect(heartbeatState(s.heartbeat)).toBe("assigned/T2-after-clockin");
+
+    // (c) Background permission denied -> alerts permission message immediately without hanging on slow list
+    await pressButton(s.renderer, "下線打卡");
+    await advanceTimerMs(300);
+    alertMock.mockClear();
+    const slowPermList = deferred<Array<Record<string, unknown>>>();
+    listDriverTasksMock.mockImplementationOnce(() => slowPermList.promise);
+    const availability = await import("../../lib/driver-availability-tracking");
+    const permSpy = vi
+      .spyOn(s.heartbeat, "syncDriverOnlineAvailableHeartbeat")
+      .mockResolvedValueOnce({
+        status: "permission_denied",
+        reason: "BACKGROUND_LOCATION_REQUIRED",
+        message: "需要背景定位權限",
+        latestUpdate: null,
+      });
+    const punchInBtnC = findButtonByText(s.renderer, "上線打卡");
+    expect(punchInBtnC).toBeDefined();
+    await act(async () => {
+      void (punchInBtnC!.props.onPress as () => unknown)();
+      await flushQueue();
+    });
+    await advanceTimerMs(200);
+    expect(alertMock).toHaveBeenCalledTimes(1);
+    expect(String(alertMock.mock.calls[0]?.[0] ?? "")).toContain("背景定位");
+    permSpy.mockRestore();
+    slowPermList.resolve([]);
+    await advanceTimerMs(300);
+
+    // (d) Already-tracked live task on_trip/T1 is NOT interrupted by clock_in while listTasks is pending
+    nativeState.tasksResponse = [makeTask("T1-live-keep", "on_trip")];
+    await s.heartbeat.syncDriverLocationHeartbeat({
+      taskId: "T1-live-keep",
+      driverId: nativeState.driverId,
+      vehicleId: "veh-1",
+      status: "on_trip",
+    });
+    await pressButton(s.renderer, "下線打卡");
+    await advanceTimerMs(300);
+    expect(heartbeatState(s.heartbeat)).toBe("on_trip/T1-live-keep");
+    alertMock.mockClear();
+    const slowLiveList = deferred<Array<Record<string, unknown>>>();
+    listDriverTasksMock.mockImplementationOnce(() => slowLiveList.promise);
+    const punchInBtnD = findButtonByText(s.renderer, "上線打卡");
+    expect(punchInBtnD).toBeDefined();
+    await act(async () => {
+      void (punchInBtnD!.props.onPress as () => unknown)();
+      await flushQueue();
+    });
+    await advanceTimerMs(200);
+    expect(heartbeatState(s.heartbeat)).toBe("on_trip/T1-live-keep");
+    expect(alertMock).toHaveBeenCalledTimes(1);
+    slowLiveList.resolve([makeTask("T1-live-keep", "on_trip")]);
+    await advanceTimerMs(300);
+    expect(heartbeatState(s.heartbeat)).toBe("on_trip/T1-live-keep");
+
+    // (e) Sign-out while clock_in's slow listTasks is pending -> stops and stays stopped
+    nativeState.tasksResponse = [];
+    await s.heartbeat.stopDriverLocationHeartbeat();
+    await pressButton(s.renderer, "下線打卡");
+    await advanceTimerMs(300);
+    const slowSignOutList = deferred<Array<Record<string, unknown>>>();
+    listDriverTasksMock.mockImplementationOnce(() => slowSignOutList.promise);
+    const punchInBtnE = findButtonByText(s.renderer, "上線打卡");
+    expect(punchInBtnE).toBeDefined();
+    await act(async () => {
+      void (punchInBtnE!.props.onPress as () => unknown)();
+      await flushQueue();
+    });
+    await advanceTimerMs(200);
+    expect(heartbeatState(s.heartbeat)).toBe("available/null");
+    await act(async () => {
+      nativeState.provisioned = false;
+      for (const handler of [...protectedCacheClearHandlers]) {
+        await handler();
+      }
+      await flushQueue();
+    });
+    slowSignOutList.resolve([makeTask("T-late-after-signout", "accepted")]);
+    await advanceTimerMs(500);
+    expect(heartbeatState(s.heartbeat)).toBe("null/null");
+    expect(availability.getDriverAvailabilityStateEpoch()).toBeGreaterThan(0);
+  });
+
+  it("R8 sign-out guard: ShiftScreen handleClockIn and handleClockOut do not acquire client or throw unhandled rejections after sign-out", async () => {
+    const seen: string[] = [];
+    const onUnhandled = (error: unknown) => {
+      seen.push(String((error as Error)?.message ?? error));
+    };
+    const prev = process.listeners("unhandledRejection");
+    process.removeAllListeners("unhandledRejection");
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      // 1. handleClockIn: sign out while evaluateDriverOnlineGateNow awaits permission check
+      nativeState.shiftsResponse = [];
+      const sIn = await mountShiftScreen();
+      await flushQueue();
+      const gatePerm = deferred<{ granted: boolean }>();
+      getForegroundPermissionsAsync.mockImplementationOnce(
+        () => gatePerm.promise,
+      );
+      clockInMock.mockClear();
+      alertMock.mockClear();
+      const punchInBtn = findButtonByText(sIn.renderer, "上線打卡");
+      expect(punchInBtn).toBeDefined();
+      let clockInPromise!: Promise<unknown>;
+      await act(async () => {
+        clockInPromise = Promise.resolve(
+          (punchInBtn!.props.onPress as () => unknown)(),
+        );
+        await flushQueue();
+      });
+      await act(async () => {
+        nativeState.provisioned = false;
+        for (const handler of [...protectedCacheClearHandlers]) {
+          await handler();
+        }
+        await flushQueue();
+      });
+      gatePerm.resolve({ granted: true });
+      await act(async () => {
+        await clockInPromise;
+        await flushQueue();
+      });
+      expect(clockInMock).not.toHaveBeenCalled();
+      expect(heartbeatState(sIn.heartbeat)).toBe("null/null");
+      expect(seen).toEqual([]);
+
+      act(() => {
+        sIn.renderer.unmount();
+      });
+      mountedRenderers.splice(
+        mountedRenderers.indexOf(sIn.renderer as never),
+        1,
+      );
+
+      // 2. handleClockOut: sign out before invoking captured onPress
+      nativeState.provisioned = true;
+      nativeState.shiftsResponse = [makeActiveShiftRecord()];
+      const sOut = await mountShiftScreen();
+      await flushQueue();
+      clockOutMock.mockClear();
+      const punchOutBtn = findButtonByText(sOut.renderer, "下線打卡");
+      expect(punchOutBtn).toBeDefined();
+      const onPressOut = punchOutBtn!.props.onPress as () => unknown;
+      await act(async () => {
+        nativeState.provisioned = false;
+        for (const handler of [...protectedCacheClearHandlers]) {
+          await handler();
+        }
+        await flushQueue();
+      });
+      await act(async () => {
+        await onPressOut();
+        await flushQueue();
+      });
+      expect(clockOutMock).not.toHaveBeenCalled();
+      expect(heartbeatState(sOut.heartbeat)).toBe("null/null");
+      expect(seen).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      for (const listener of prev) {
+        process.on("unhandledRejection", listener as never);
+      }
+    }
   });
 });

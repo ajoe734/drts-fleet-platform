@@ -35,6 +35,7 @@ export type DriverTrackingTaskLike = {
 
 export type DriverHeartbeatSnapshot = {
   workState: EnvelopeWorkState | null;
+  trackedOrPendingWorkState: EnvelopeWorkState | null;
   taskId: string | null;
   trackedOrPendingTaskId: string | null;
   mutationEpoch: number | null;
@@ -53,6 +54,7 @@ export type DriverTrackingObservationResult = {
 
 export type DriverAvailabilityTrackingDeps = {
   getActiveWorkState?: () => EnvelopeWorkState | null;
+  getTrackedOrPendingWorkState?: () => EnvelopeWorkState | null;
   getActiveTaskId?: () => string | null;
   getTrackedOrPendingTaskId?: () => string | null;
   getMutationEpoch?: () => number;
@@ -92,6 +94,7 @@ export type ReconcileDriverTrackingOptions = {
   evaluateTrackingRecovery?: (input: {
     activeAssignment: { taskId: string; driverId: string } | null;
   }) => Promise<unknown>;
+  onInitialTrackingSettled?: (result: HeartbeatSyncResult | null) => void;
   onTaskLookupError?: (error: unknown) => void | Promise<void>;
   onShiftLookupError?: (error: unknown) => void | Promise<void>;
   bestEffort?: boolean;
@@ -131,6 +134,7 @@ export type SyncDriverAvailabilityTrackingOptions = {
 
 type HeartbeatModuleLike = {
   getActiveDriverHeartbeatWorkState?: () => EnvelopeWorkState | null;
+  getTrackedOrPendingDriverHeartbeatWorkState?: () => EnvelopeWorkState | null;
   getActiveDriverHeartbeatTaskId?: () => string | null;
   getTrackedOrPendingDriverHeartbeatTaskId?: () => string | null;
   getDriverHeartbeatMutationEpoch?: () => number;
@@ -205,6 +209,14 @@ function resolveFromAdapter(
     getActiveWorkState:
       deps.getActiveWorkState ??
       readOptionalFn(adapter, "getActiveDriverHeartbeatWorkState"),
+    getTrackedOrPendingWorkState:
+      deps.getTrackedOrPendingWorkState ??
+      (deps.getActiveWorkState !== undefined
+        ? deps.getActiveWorkState
+        : readOptionalFn(
+            adapter,
+            "getTrackedOrPendingDriverHeartbeatWorkState",
+          )),
     getActiveTaskId:
       deps.getActiveTaskId ??
       readOptionalFn(adapter, "getActiveDriverHeartbeatTaskId"),
@@ -269,12 +281,17 @@ function resolveAvailabilityDeps(
 function readSnapshotFromDeps(
   resolved: DriverAvailabilityTrackingDeps,
 ): DriverHeartbeatSnapshot {
+  const workState = resolved.getActiveWorkState?.() ?? null;
+  const trackedOrPendingWorkState = resolved.getTrackedOrPendingWorkState
+    ? resolved.getTrackedOrPendingWorkState()
+    : workState;
   const activeTaskId = resolved.getActiveTaskId?.() ?? null;
   const trackedOrPendingTaskId = resolved.getTrackedOrPendingTaskId
     ? resolved.getTrackedOrPendingTaskId()
     : activeTaskId;
   return {
-    workState: resolved.getActiveWorkState?.() ?? null,
+    workState,
+    trackedOrPendingWorkState,
     taskId: activeTaskId,
     trackedOrPendingTaskId,
     mutationEpoch: resolved.getMutationEpoch?.() ?? null,
@@ -484,6 +501,7 @@ export async function reconcileDriverTracking(
     allowTransitionFromTask = false,
     expectedAvailabilityEpoch = null,
     evaluateTrackingRecovery,
+    onInitialTrackingSettled,
     onTaskLookupError,
     onShiftLookupError,
     bestEffort = false,
@@ -581,7 +599,8 @@ export async function reconcileDriverTracking(
     const noLiveTaskTracked = () => {
       const snap = readSnapshotFromDeps(resolvedDeps);
       return (
-        ((snap.workState === null || snap.workState === "available") &&
+        ((snap.trackedOrPendingWorkState === null ||
+          snap.trackedOrPendingWorkState === "available") &&
           snap.trackedOrPendingTaskId === null) ||
         (useSharedEndedState &&
           hasMatchingConfirmedEndedTask(
@@ -599,10 +618,12 @@ export async function reconcileDriverTracking(
       );
     };
     let stoppedBeforeTaskList = false;
+    let startedAvailableBeforeTaskList = false;
+    let preTaskListTrackingResult: HeartbeatSyncResult | null = null;
     if (
       listTasks &&
       knownShift === null &&
-      initialSnapshot.workState !== null &&
+      initialSnapshot.trackedOrPendingWorkState !== null &&
       noLiveTaskTracked() &&
       mutationEpochMatches()
     ) {
@@ -620,6 +641,37 @@ export async function reconcileDriverTracking(
       if (availabilityStateEpoch !== myAvailabilityEpoch) {
         return discardedStale();
       }
+    }
+    if (
+      listTasks &&
+      knownShift &&
+      trigger === "clock_in" &&
+      noLiveTaskTracked() &&
+      mutationEpochMatches()
+    ) {
+      const starting = requireTransportFn(
+        resolvedDeps,
+        "syncOnlineAvailableHeartbeat",
+        "syncDriverOnlineAvailableHeartbeat",
+      )();
+      startedAvailableBeforeTaskList = true;
+      if (expectedMutationEpoch !== null) {
+        expectedMutationEpoch =
+          readSnapshotFromDeps(resolvedDeps).mutationEpoch;
+      }
+      preTaskListTrackingResult = (await starting) ?? null;
+      if (isProvisioned && !isProvisioned()) {
+        return stopForUnprovisioned();
+      }
+      if (availabilityStateEpoch !== myAvailabilityEpoch) {
+        return discardedStale();
+      }
+      if (cancelled?.()) {
+        return cancelledResult();
+      }
+    }
+    if (listTasks) {
+      onInitialTrackingSettled?.(preTaskListTrackingResult);
     }
 
     let taskBaselineSnapshot = initialSnapshot;
@@ -647,10 +699,23 @@ export async function reconcileDriverTracking(
         }
         await onTaskLookupError?.(error);
         if (knownShift && noLiveTaskTracked() && mutationEpochMatches()) {
+          if (startedAvailableBeforeTaskList) {
+            return {
+              outcome: "synced_available",
+              targetWorkState:
+                preTaskListTrackingResult?.status === "permission_denied"
+                  ? null
+                  : "available",
+              targetTaskId: null,
+              shouldRetry: true,
+              activeShift: knownShift,
+              trackingResult: preTaskListTrackingResult,
+            };
+          }
           const currentSnap = readSnapshotFromDeps(resolvedDeps);
           if (
             trigger !== "shift_refresh" ||
-            currentSnap.workState !== "available"
+            currentSnap.trackedOrPendingWorkState !== "available"
           ) {
             const trackingResult =
               (await requireTransportFn(
@@ -796,8 +861,8 @@ export async function reconcileDriverTracking(
       // Branch B: `listTasks` omitted (compatibility shim / legacy callers).
       if (
         !allowTransitionFromTask &&
-        initialSnapshot.workState !== null &&
-        initialSnapshot.workState !== "available"
+        initialSnapshot.trackedOrPendingWorkState !== null &&
+        initialSnapshot.trackedOrPendingWorkState !== "available"
       ) {
         const isConfirmedEnded =
           useSharedEndedState &&
@@ -876,12 +941,12 @@ export async function reconcileDriverTracking(
         afterShiftSnap.mutationEpoch !== null &&
         afterShiftSnap.mutationEpoch !== initialMutationEpoch;
       const taskTookOver =
-        afterShiftSnap.workState !== null &&
-        afterShiftSnap.workState !== "available" &&
+        afterShiftSnap.trackedOrPendingWorkState !== null &&
+        afterShiftSnap.trackedOrPendingWorkState !== "available" &&
         (afterShiftSnap.trackedOrPendingTaskId !==
           beforeShiftSnap.trackedOrPendingTaskId ||
-          beforeShiftSnap.workState === null ||
-          beforeShiftSnap.workState === "available");
+          beforeShiftSnap.trackedOrPendingWorkState === null ||
+          beforeShiftSnap.trackedOrPendingWorkState === "available");
       if (epochChanged || taskTookOver) {
         return concurrentChangeResult();
       }
@@ -901,8 +966,8 @@ export async function reconcileDriverTracking(
 
     const finalSnap = readSnapshotFromDeps(resolvedDeps);
     const taskTookOverDuringShift =
-      finalSnap.workState !== null &&
-      finalSnap.workState !== "available" &&
+      finalSnap.trackedOrPendingWorkState !== null &&
+      finalSnap.trackedOrPendingWorkState !== "available" &&
       finalSnap.trackedOrPendingTaskId !== null &&
       finalSnap.trackedOrPendingTaskId !== confirmedEndedTaskId &&
       (!useSharedEndedState ||
@@ -912,13 +977,30 @@ export async function reconcileDriverTracking(
         )) &&
       (finalSnap.trackedOrPendingTaskId !==
         taskBaselineSnapshot.trackedOrPendingTaskId ||
-        taskBaselineSnapshot.workState === null ||
-        taskBaselineSnapshot.workState === "available");
+        taskBaselineSnapshot.trackedOrPendingWorkState === null ||
+        taskBaselineSnapshot.trackedOrPendingWorkState === "available");
     if (taskTookOverDuringShift) {
       return concurrentChangeResult();
     }
 
     if (activeShift) {
+      if (
+        startedAvailableBeforeTaskList &&
+        (finalSnap.trackedOrPendingWorkState === "available" ||
+          preTaskListTrackingResult?.status === "permission_denied")
+      ) {
+        return {
+          outcome: "synced_available",
+          targetWorkState:
+            preTaskListTrackingResult?.status === "permission_denied"
+              ? null
+              : "available",
+          targetTaskId: null,
+          shouldRetry: false,
+          activeShift,
+          trackingResult: preTaskListTrackingResult,
+        };
+      }
       const trackingResult =
         (await requireTransportFn(
           resolvedDeps,
@@ -937,10 +1019,11 @@ export async function reconcileDriverTracking(
     }
 
     if (
-      (!stoppedBeforeTaskList || finalSnap.workState !== null) &&
+      (!stoppedBeforeTaskList ||
+        finalSnap.trackedOrPendingWorkState !== null) &&
       (listTasks !== undefined ||
         allowTransitionFromTask ||
-        finalSnap.workState !== null)
+        finalSnap.trackedOrPendingWorkState !== null)
     ) {
       await requireTransportFn(
         resolvedDeps,

@@ -831,6 +831,38 @@ describe("Driver current trip evidence and completion async custody", () => {
     ).toHaveLength(1);
   });
 
+  it("continues tracking B instead of stopping heartbeat when A completes while B is still on_trip", async () => {
+    const h = start();
+    render(<h.Trip />);
+    await ready("task-A");
+    await pick(h, "A");
+    fillFareAndEvidence("A");
+    const stops = h.stopHeartbeat.mock.calls.length;
+    h.syncHeartbeat.mockClear();
+    await completeTrip();
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "完成行程" })).toBeNull(),
+    );
+    await waitFor(() =>
+      expect(h.syncHeartbeat).toHaveBeenCalledWith(
+        expect.objectContaining({
+          taskId: "task-B",
+          status: "on_trip",
+        }),
+      ),
+    );
+    expect(h.stopHeartbeat).toHaveBeenCalledTimes(stops);
+    expect(proofUris()).toEqual([]);
+    expect(screen.queryByLabelText("實際起步費")).toBeNull();
+    expect(h.alerts).toHaveBeenCalledWith(
+      "成功",
+      expect.stringContaining("完成"),
+    );
+    expect(
+      h.requests.filter((request) => request.method === "POST"),
+    ).toHaveLength(1);
+  });
+
   it("ignores A's late completion side effects after its screen unmounts and a new B screen owns tracking", async () => {
     const h = start();
     const first = render(<h.Trip />);
