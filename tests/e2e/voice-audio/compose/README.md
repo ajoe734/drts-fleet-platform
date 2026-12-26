@@ -561,7 +561,43 @@ The API still verifies the Google identity and serves the actual tool results.
   observe an actual refusal. The offline negative controls use boundary
   rows and cannot prove a caller refused in a SIP conversation.
 
-**Scope for the same delivery.** The recording option in
+##### F20 smoke results and ownership
+
+On the development VM at `561dc8985eb4d0c90299fe18652053b778ec2998`,
+`media_only_deterministic` passed step 1 (`sip_basic`) and blocked the
+other nine in order. The CLI exited 2 with zero live passes.
+[`isolated-check.mjs`](./isolated-check.mjs) checks this result in
+`receipt.json` under `entryPoint.results`. Its own exit 0 covers the
+diagnostic, including the separate truncated-return control.
+
+[`driveCall`](./drive-call.mjs) returned `missing_recording_proof` for
+steps 2–3 and `live_not_authorized` for steps 4–10. The table follows
+[`loadSmokePlan()`](./smoke-plan.mjs) and the
+[case owners](../../../../docs/03-runbooks/target-voice-customer-service-task-manifest.json).
+
+| Step                             | Blocked obligation                                                                                                        | Full acceptance owner                             |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------- |
+| 2 · `booking_happy_path`         | VA-B01 confirmed one order. GAP1 must prove consent and paired recording closure on this leg.                             | `VCS-JOURNEYQA-001`                               |
+| 3 · `dispatch_readback`          | VA-B01 reused step 2's receipt. GAP1 must show the pending dispatch reached a job and driver task or offer on that order. | `VCS-JOURNEYQA-001`                               |
+| 4 · `barge_in`                   | VA-C04 needs an audible interruption and invalidation of the old proposal.                                                | `VCS-JOURNEYQA-001`                               |
+| 5 · `ambiguous_location`         | VA-G01, VA-G04 and VA-G05 need actual Geo choices and caller clarification.                                               | `VCS-LANGGEOQA-001`                               |
+| 6 · `mixed_language`             | VA-M01 and VA-M02 need sourced mixed-language audio and D2 responses.                                                     | `VCS-LANGGEOQA-001`                               |
+| 7 · `handoff`                    | VA-H01, VA-H04 and VA-H08 need queue, agent media, acknowledgement and ownership evidence.                                | `VCS-TELEPHONY-001`                               |
+| 8 · `hangup_recovery`            | VA-R09 needs a durable receipt and replay without a second order.                                                         | `VCS-TELEPHONY-001`                               |
+| 9 · `provider_api_fault`         | VA-R06 needs disconnect recovery. The D2 API-timeout variant needs reconciliation after commit. VA-R04 stays D1 support.  | `VCS-INTEGRATION-001` (R06), `VCS-DBQA-001` (R04) |
+| 10 · `reservation_change_cancel` | VA-B02, VA-B03 and VA-B04 need confirmation and consistent reservation, change and cancellation readbacks.                | `VCS-JOURNEYQA-001`                               |
+
+After same-SHA review, CI and merge to `dev`, `VOICE-E2E-COMPOSE-001`
+resumes integration at [`run.mjs`](../run.mjs) and owns the hosted rerun.
+`VOICE-E2E-LIVE-PROVIDER-001` supplies same-session tools and return audio,
+including the C04 checks in `VOICE-E2E-LIVE-PROVIDER-001-DEV-5` and queue
+readback in `VOICE-E2E-LIVE-PROVIDER-001-DEV-6`. `VOICE-E2E-CI-001` owns
+the personal approval, budget and privacy receipts. All ten steps still
+require live evidence under [acceptance §4.2](../../../../docs/04-uat/voice-e2e-audio-simulation-acceptance-20261212.md#42-再擴為既有-10-smoke).
+
+##### Cross-module work tracked separately from DEV-29
+
+**GAP1 — `VOICE-COMPOSE-GAP1-APIDB-SCENARIO-20261226`.** The recording option in
 [`api-db/run-fixture.ts`](../api-db/run-fixture.ts) binds the notice to a
 generated account and line. The staged PJSIP endpoint uses a separate
 `spike-endpoint` binding. Allow the fixture to bind the policy to that
@@ -569,21 +605,34 @@ actual line and test it in `api-db/fixture.hosted.test.ts`. Add a caller
 action in `scenario/ua-caller.mjs` and `scenario/ua_caller.py` to send the
 notice digit after hearing the correct notice. Verify it at the PBX and
 require actual paired recorder closure on this leg. C04's simulated
-recorder cannot certify a recording made by this Asterisk. For a real
-refusal control the corpus needs a licensed refusal turn in
+recorder cannot certify a recording made by this Asterisk. The API reported
+`not_configured`. After hangup, `request_dispatch` was pending with zero jobs,
+assignments and tasks. A separate D1 dispatch cannot satisfy step 3.
+
+**GAP2 — `VOICE-COMPOSE-GAP2-REJECT-CORPUS-20261226`.** The VA-B01
+refusal control needs a licensed synthetic refusal turn with provenance and digest in
 `tests/fixtures/voice-audio-e2e/manifest.json` and the corresponding
 audio assets. Extend `faults/isolated/provider-peer.mjs` to recognize the
 verified refusal separately from unclear speech and check no order, work
-or offer was created. These files are outside the current write scope.
+or offer was created. This is a negative control for step 2.
 
-**Worker scope for review.** No production changes are included. The
-following paths are relative to `apps/voice-media-worker/src/`.
+**GAP3 — `VOICE-COMPOSE-GAP3-WORKER-OBSERVATION-20261226`.** Live
+session pins across the plan require the following observations. DEV-29
+leaves the production Worker unchanged. Paths are relative to
+`apps/voice-media-worker/src/`.
 
 | Source                                                                                                                                      | Required observation and test                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | ------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `providers/native-voice/native-provider-observation.ts` and `hosted-native-websocket.ts`                                                    | Bind a sanitized, acknowledged session snapshot to the connection that produced each tool pair. Currently the projection exposes connection, response and tool events. Test reconnect, missing acknowledgement, subscriber isolation and redaction in `tests/unit/voice-d2-provider-disconnect/disconnect-control.test.ts`.                                                                                                                                                                                                             |
 | `providers/native-voice/openai-realtime-duplex-session.ts`, `gemini-live-duplex-session.ts` and `dialogue/dialogue-provider-composition.ts` | At the actual session update or setup acknowledgment bind the model, endpoint, protocol, baseline instruction and loaded tool digests. Use trusted infrastructure evidence for OpenAI region if unavailable on the wire. Gemini's endpoint can be checked by C04's `observeVertex`. Test mismatched sessions, endpoint versions, clock rollover and changed tool parameters in `tests/unit/voice-agent-tool-schema-parity-20261215/providers.test.ts` and `tests/unit/voice-llm-redesign-20261207/dual-native-provider-wiring.test.ts`. |
 | `server.ts`, `server/pbx-booking-readback.ts` and `server/pbx-booking-readback-evidence.ts`                                                 | Bind playback completion, invalidation, the caller input epoch and session to the real PBX leg. Test interrupted, expired and duplicated completion, a different leg, refusal and early creation in `tests/unit/voice-confirmation-model-misbehaviour-20261222/confirmation-model-misbehaviour.test.ts` and this directory's entry point integration tests.                                                                                                                                                                             |
+
+**GAP4 — `VOICE-COMPOSE-GAP4-RTP-PARALLEL-JITTER-20261226`.** The
+[RTP controls](../rtp/README.md) supporting steps 1 and 4 passed 9/9
+serially. Two three-PBX runs passed 8/9 and 7/9. Delay jitter measured
+229.482 ms and 222.701 ms against the 200 ms limit, with one pairing
+timeout. Both modes need 9/9 at the original limit. These controls cannot
+prove the live VA-C04 interruption.
 
 The hosted check stays marked `COMPOSE` until the execution command and
 these observations are available. No hosted access, budget or customer
