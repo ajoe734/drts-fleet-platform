@@ -12,10 +12,12 @@ describe("updateActiveDispatchBooking", () => {
   };
 
   async function update(rowCounts: number[]) {
-    const query = vi.fn(async (_sql: string, _params: unknown[]) => ({
-      rows: [],
-      rowCount: rowCounts.shift() ?? 0,
-    }));
+    const query = vi.fn<
+      (
+        sql: string,
+        params: unknown[],
+      ) => Promise<{ rows: unknown[]; rowCount: number }>
+    >(async () => ({ rows: [], rowCount: rowCounts.shift() ?? 0 }));
     const repository = new OwnedMobilityRepository({
       isEnabled: () => true,
     } as never);
