@@ -6,7 +6,11 @@ import re
 from datetime import datetime
 from typing import Any, Iterable, Mapping
 
-from .unblock_resolution import MERGED_RUNTIME_ACCEPTANCE_READY, acceptance_review_request_blocks_resume
+from .unblock_resolution import (
+    MERGED_RUNTIME_ACCEPTANCE_READY,
+    acceptance_review_request_blocks_resume,
+    dependencies_recorded_done,
+)
 
 
 # Explicit Chair-only resume basis: the original review candidate's own CI has
@@ -135,8 +139,7 @@ def retained_ci_retry(state: Mapping[str, Any], task: Mapping[str, Any]) -> bool
         "pending_review_decision", "review_decision_intent",
     )) or open_task_blockers(state.get("blockers"), task["id"]):
         return False
-    index = {row["id"]: row for row in state["tasks"]}
-    return all(index.get(dep, {}).get("status") == "done" for dep in task.get("depends_on") or ())
+    return dependencies_recorded_done(state, task)
 
 
 def candidate_ci_blockers_recoverable(

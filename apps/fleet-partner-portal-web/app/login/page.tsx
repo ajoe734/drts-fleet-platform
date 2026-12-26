@@ -1,6 +1,7 @@
 import { CanvasCard, CanvasPageHeader } from "@drts/ui-web";
 import { PortalPasswordLoginForm } from "@drts/ui-web/client";
 import { buildFleetTheme } from "@/lib/fleet-portal-theme";
+import { loginErrorMessage } from "@/lib/login-error-messages";
 import { loginReturnPath } from "@/lib/login-return-path";
 import { buildPortalAuthMessages } from "@/lib/portal-auth-messages";
 import { getServerLocale } from "@/lib/server-locale";
@@ -75,7 +76,8 @@ export default async function FleetLoginPage({
                 lineHeight: 1.5,
               }}
             >
-              <strong>{t("login.error.title", locale)}</strong> {params.error}
+              <strong>{t("login.error.title", locale)}</strong>{" "}
+              {loginErrorMessage(params.error, locale)}
             </div>
           ) : null}
 

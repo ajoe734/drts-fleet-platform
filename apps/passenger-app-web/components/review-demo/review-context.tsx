@@ -1,5 +1,5 @@
 "use client";
-import { t } from "./translations";
+import { usePassengerLocale, usePassengerMessages } from "../../lib/i18n";
 
 import {
   createContext,
@@ -13,7 +13,6 @@ import { usePathname } from "next/navigation";
 import { isDemoMode, subscribeDemo } from "../../lib/demo/store";
 import { isTrialMode, subscribeTrial } from "../../lib/trial/store";
 import { passengerChrome } from "../../lib/passenger-presentation";
-import { trialT } from "../trial/translations";
 
 const ReviewContext = createContext(false);
 const ReviewPendingContext = createContext(false);
@@ -34,6 +33,9 @@ const stripLink = {
 /** One quiet line above the app: the trial is a test environment, and where
  * to go next. The app's own screens stay as the plan draws them. */
 function TrialStrip() {
+  const { trial: trialT } = usePassengerMessages();
+  const { locale } = usePassengerLocale();
+
   return (
     <aside
       aria-label={trialT.bannerLabel}
@@ -56,7 +58,8 @@ function TrialStrip() {
         <strong style={{ color: passengerChrome.text }}>
           {trialT.bannerTitle}
         </strong>
-        ：{trialT.bannerBody}
+        {locale === "en-US" ? ": " : "："}
+        {trialT.bannerBody}
       </span>
       <nav style={{ display: "flex", gap: 10, marginLeft: "auto" }}>
         <Link href="/" style={stripLink}>
@@ -77,6 +80,8 @@ function TrialStrip() {
 }
 
 export function ReviewDemoProvider({ children }: { children: ReactNode }) {
+  const { review: t } = usePassengerMessages();
+
   const pathname = usePathname();
   const demoEntry =
     pathname === "/demo" || pathname?.startsWith("/demo/") === true;
