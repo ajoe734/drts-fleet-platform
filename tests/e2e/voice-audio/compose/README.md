@@ -267,16 +267,15 @@ live execution and dispatch requirements.
 E2E run. It parses the request, calls [`runHarness`](./run-harness.mjs) and
 prints one JSON result on stdout.
 
-**It cannot run a call yet.** `wiring` in `run.mjs` holds the `api_db`, `asterisk`
-and `worker` stages of [`isolated-wiring.mjs`](#isolated-wiring). The `provider`
-stage and the call driver are still missing and belong to `VOICE-E2E-COMPOSE-001`.
-Until both exist, every otherwise valid request is refused with `missing_stage` at
-`provider`, before a factory is called. Nothing has been started by then. The
-command line has no option for supplying substitutes.
+**DEV-29** wires the four factories and [driveCall](./drive-call.mjs) into this
+entry. Run the [isolated check](#isolated-wiring) for a free media diagnostic.
+A deterministic handoff exercises the native adapter, API and database. It earns
+no live, booking or ten-smoke credit. Only an absent injected factory still
+causes `missing_stage`. There is no command-line override for a factory.
 
 ```sh
 node tests/e2e/voice-audio/run.mjs \
-  --candidate "$CANDIDATE_SHA" --profile D1_contract_unit \
+  --candidate "$CANDIDATE_SHA" --profile media_only_deterministic \
   --control control.json --scope approved-scope.json
 ```
 
@@ -409,16 +408,28 @@ and reason:
 
 ### Isolated wiring
 
-[`isolated-wiring.mjs`](./isolated-wiring.mjs) supplies what the first three stage
-factories leave open: it starts and stops one Docker container per stage and reads
-back what runs. `run.mjs` calls it and adds nothing. Every order, deadline and verdict
-stays in the stage modules.
+[`isolated-wiring.mjs`](./isolated-wiring.mjs) starts the three processes and
+binds a run-local provider socket. The Worker container calls the image's
+`main()` with [isolatedTransport](./provider-stage.mjs). The synthetic issuer
+serves only the Worker identity and signing keys, as in the Asterisk check.
+The API still verifies the token, audience, principal, route and permissions.
+The ARI relay copies the Worker's event stream. It creates no channels and
+supplies no ARI responses.
 
 | Stage      | Container                                                                                                                          | Ready when                                                                               | Stopped by                                                                           |
 | ---------- | ---------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
 | `api_db`   | The candidate's API image. The database is one of [`postgres-run.ts`](../api-db/postgres-run.ts), migrated and seeded for this run | `/api/health` answers                                                                    | `SIGTERM`, after 10 s removal. The API must exit with 0 or 143. Then `DROP DATABASE` |
 | `asterisk` | The 45-module package, unpacked for this run from bytes that `verify_pbx.py` has checked                                           | The checks of [`asterisk-driver.mjs`](../asterisk/asterisk-driver.mjs), by `docker exec` | `SIGTERM`, after 5 s removal. Then its directory is deleted                          |
-| `worker`   | The candidate's Worker image with its own command                                                                                  | `/status` reports the ARI connection, and ARI knows the application                      | As in [The `worker` stage](#the-worker-stage)                                        |
+| `worker`   | The candidate's Worker image with the deterministic transport                                                                                  | `/status` reports the ARI connection, and ARI knows the application                      | As in [The `worker` stage](#the-worker-stage)                                        |
+
+The last stage starts the selected PJSUA2 caller with its synthetic WAV.
+Session setup and PCMU packets are needed to read the last seven pins. Until
+the comparison finishes the peer buffers input and cannot request a tool.
+A mismatch, cancellation or deadline disposes the dialog, capture, peer and
+issuer before the Worker, PBX and database. A normal diagnostic requires a
+captured answer, two-way RTP, reply heard by the caller, a handoff tied to
+the same Stasis channel, and a closed session with no booking effects.
+Private logs hold the synthetic PCAP and WAV tracks. Keep them off GitHub.
 
 A container counts as ended only when Docker no longer lists it. If its client ends
 first, it is removed and reported as killed.
@@ -472,22 +483,34 @@ It builds both images from a private clone of the commit, labels them, pushes th
 registry that listens on `127.0.0.1` only and removes everything again. The run itself
 happens in a container without a network. It needs Docker with `buildx`, 26 GiB of free
 disk and about a quarter of an hour. `receipt.json` holds the times, the commit, every field and
-what was left behind. The check has three parts:
+what was left behind. `VOICE_COMPOSE_RUNNER_ID` can select an existing
+Asterisk tools image by its full local image ID. The script mounts the checkout's
+identity and transport modules read-only via `VOICE_COMPOSE_SOURCE`. Only the
+runner has `NET_RAW` for tcpdump inside the private network.
 
-1. `run.mjs` with a valid request. It must refuse at `provider` and start nothing.
-2. `runLifecycle` with the three stages. Each must be acquired and released once. This
-   shows that the stages work. It is not the formal comparison.
-3. `runHarness` with a provider stage and a call driver that are labelled test doubles.
-   This is the formal comparison. Today it stops at `asterisk` with
-   `audioProfile_missing`, and neither double is reached. The approved `dataSha256` and
-   `configSha256` are those of part 2, so equal values here show that they repeat.
+1. The lifecycle acquires all four resources, records the 19 actual fields,
+   and hangs up without releasing any caller input to the deterministic peer.
+   Every repeated observation must match. Only then is `freeze.json` written.
+2. The real CLI uses those measurements in a fresh database. Its resource
+   comparison must match all fields. The driver checks the call, then reports
+   the ten obligations in plan order. `media.json` records the call hashes,
+   RTP counters, tool projections and database effects.
+3. The check requires zero live credit, a blocked CLI result (exit 2), the
+   expected diagnostic receipt and an unchanged inventory. Its own exit 0 is
+   limited to that diagnostic. Any missing evidence fails the check.
 
-Exit code 0 means that all of this happened. It does not mean that the formal
-comparison passed.
+#### Boundary with C04 and hosted D2
 
-The API runs without the identity server and the workload principal that
-[`asterisk/isolated/run.mjs`](../asterisk/isolated/run.mjs) adds. A Worker needs them
-for its first request in a call, so they come with the call driver.
+The Worker transport double in `asterisk/isolated/provider-double.mjs` emits
+`request_handoff`. It cannot choose a location, read back a booking or decide
+what the caller said. The first step requires a non-mutating tool. Neither a
+handoff nor zero orders proves the rejection of an actual proposal.
+`provider/full-booking/runtime.mjs` uses `startSipAriBridge` and its private
+media events. Its `converse`, `capturePresentation` and `offered` must use the
+same call's completed readback, decision and recording before steps 2 and 3
+can pass. Do not run the mock bridge as the PBX or issue booking commands from
+the diagnostic. The original `VOICE-E2E-COMPOSE-001` retains the live run and
+hosted receipts. The protected controller calls `run.mjs --d2-preflight` only.
 
 ### Time limits
 
@@ -496,7 +519,7 @@ for its first request in a call, so they come with the call driver.
 | `api_db` stage      |        200,000 | 180 s for `db-apply.sh` in `postgres-run.ts`, 20 s for seeding and the API. Measured on the development VM: 88 s in all, 77 s of it the migration and 9 s the API. 119 s when the VM was busy                                                                          |
 | `asterisk` stage    |         40,000 | `readyTimeoutMs` in `asterisk/isolated/run.mjs`. Measured: 6 s with the package check                                                                                                                                                                                  |
 | `worker` stage      |         25,000 | 20 s for the ARI connection and 5 s for the readback. Measured: 3 s                                                                                                                                                                                                    |
-| `provider` stage    |         15,000 | Reserved                                                                                                                                                                                                                                                               |
+| `provider` stage    |         15,000 | Session establishment and readback                                                                                                                                                                                                                                                               |
 | `acquireMs`         |        280,000 | The sum of the four                                                                                                                                                                                                                                                    |
 | `callMs`, `drainMs` | 45,000, 10,000 | What is left for ten steps. No call has been measured yet                                                                                                                                                                                                              |
 | `releaseMs`         |         35,000 | `api_db` is the longest: 10 s for `SIGTERM`, 3 s for the removal and 20 s for `DROP DATABASE`. The PBX has 15 s and the Worker 22 s. Measured: 5 s for the Worker and below 1 s for the other two                                                                      |
@@ -563,7 +586,7 @@ delivery and external acceptance. This card changed neither it nor its candidate
 | Same valid request   | Exit | `firstFailure`                         |
 | -------------------- | ---: | -------------------------------------- |
 | Before, `e1d7b71510` |    2 | `request`, `api_db`, `missing_stage`   |
-| Now                  |    2 | `request`, `provider`, `missing_stage` |
+| DEV-27               |    2 | `request`, `provider`, `missing_stage` |
 
 | Acceptance                                     | Evidence                                                                                                                                                                                                                         |
 | ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

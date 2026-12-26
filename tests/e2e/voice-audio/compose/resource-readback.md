@@ -48,33 +48,30 @@ connection string, a token or a prompt.
 | `pbxPackageDigest`  | `asterisk` | The archive that the running PBX was unpacked from                                                             | `sha256:` and `sha256`                                                             | Yes                                                    |
 | `pbxModuleManifest` | `asterisk` | `share/drts-build.json` of the running PBX. Each package file that the process loaded must be in it, unchanged | `artifactRef` of its `sha256`                                                      | Yes                                                    |
 | `corpusSha256`      | `asterisk` | Corpus manifest and recordings that the run loaded for the caller                                              | `manifest`, with each recording's digest taken from the loaded bytes               | Yes                                                    |
-| `audioProfile`      | `asterisk` | The running PBX endpoint                                                                                       | The four observed values                                                           | **No.** Asterisk shows the codec only                  |
-| `workerImageDigest` | `worker`   | The Worker container and its image                                                                             | As `apiImageDigest`                                                                | Yes, as `apiImageDigest`                               |
-| `configSha256`      | `worker`   | Environment of the API and Worker processes, and the running PBX's `etc/`                                      | `manifest`. [Proposed](#definitions-to-confirm)                                    | Yes                                                    |
-| `promptSha256`      | `worker`   | Baseline instructions in the running Worker                                                                    | `sha256` of the baseline text, without the current time that the Worker appends    | **No.** The Worker does not report it                  |
-| `toolSchemaSha256`  | `worker`   | Tool catalog in the running Worker                                                                             | `manifest` of each tool's `name`, `description` and `parameters`, in order         | **No.** The Worker does not report it                  |
-| `provider`          | `provider` | The provider stage's report on its session                                                                     | As reported                                                                        | **No.** There is no `provider` stage yet               |
-| `model`             | `provider` | As `provider`                                                                                                  | As reported                                                                        | **No.** As `provider`                                  |
-| `region`            | `provider` | As `provider`                                                                                                  | As reported                                                                        | **No.** As `provider`                                  |
-| `protocol`          | `provider` | As `provider`                                                                                                  | As reported                                                                        | **No.** As `provider`                                  |
+| `workerImageDigest` | `worker` | The Worker container and its image | As `apiImageDigest` | Yes |
+| `configSha256` | `worker` | Process environments and the PBX's loaded configuration directory | `manifest` of the [stable settings](#definitions-to-confirm) | Yes |
+| `audioProfile` | `provider` | Offer and answer with the UA's Call-ID, negotiated RTP ports and consecutive caller packets | Static PT 0, PCMU/8000/1, observed payload and timestamp delta | Isolated SIP |
+| `promptSha256` | `provider` | Acknowledged Worker instructions | Baseline SHA after verifying the production clock suffix | Isolated session |
+| `toolSchemaSha256` | `provider` | Acknowledged Worker tool list | Ordered manifest of name, description and parameters | Isolated session |
+| `provider` | `provider` | One open socket to the local deterministic peer | `deterministic` | Isolated session only |
+| `model` | `provider` | Model on the actual transport request, checked against the Worker resolver | Requested model in the simulated protocol | No hosted inference |
+| `region` | `provider` | Local peer and loopback socket | `offline` | No cloud region |
+| `protocol` | `provider` | Acknowledged Realtime GA audio formats and Worker profile | `ga` | Isolated session only |
 
-[`isolated-wiring.mjs`](./isolated-wiring.mjs) (`DEV-27`) has the readers for the
-first three stages. For `apiImageDigest` and `workerImageDigest` it passes on only
+[`isolated-wiring.mjs`](./isolated-wiring.mjs) supplies the readers for all four stages. For `apiImageDigest` and `workerImageDigest` it passes on only
 digests of a registry on `127.0.0.1`, since Docker can also give a digest to an image
 that no registry holds.
 
 ### Fields without a source
 
-These stay `missing`. No configured value is put in their place.
-
-| Field                                     | Missing interface                                                                                                                                                                                                                                                                                                                                           |
-| ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `audioProfile`                            | A packet time that the PBX reports before a call. The running package answers `pjsip show endpoint` with `allow : (ulaw)` and nothing else about the format. `core show codecs`, `core show settings` and `rtp show settings` do not have it either. Only a call shows it                                                                                   |
-| `promptSha256`, `toolSchemaSha256`        | A way to ask the running Worker for the baseline instructions and the tool catalog that it would send. `/health`, `/ready` and `/status` have neither. This needs product code in `apps/voice-media-worker`. Since `20cc24bd5` (#4711) the instructions a session gets end with the current Taipei time, so the digest has to be of the baseline part alone |
-| `provider`, `model`, `region`, `protocol` | The `provider` stage, which reports what its session negotiated                                                                                                                                                                                                                                                                                             |
-
-So the formal comparison stops at `asterisk` with `audioProfile_missing`. The comparison
-at `worker` needs both Worker fields as well.
+The seven session readings are available for the isolated diagnostic.
+They cannot stand in for the hosted session. A configured model, region or
+protocol alone cannot identify a live session. `worker-profile.ts` cannot
+confirm OpenAI's deployment region or the Gemini wire version.
+`native-tool-events.ts` projects tool identities and timing. Its source
+does not publish the negotiated model or the acknowledged instructions.
+Missing data still stops the run. For the deterministic adapter, see
+[`sessionContent` and `sessionProfile`](./provider-stage.mjs).
 
 Three values look like readings and are not used, because they only repeat what
 the run was told:
@@ -111,12 +108,8 @@ already hands over.
 
 The repository had no definition of these. The independent review of `DEV-27`
 ([#4714](https://github.com/ajoe734/drts-fleet-platform/pull/4714)) accepted
-`dataSha256` and what `configSha256` covers. Before a `configSha256` is frozen as an
-approved value, `VOICE-E2E-COMPOSE-001` has to correct two things in
-`resource-readback.mjs`. Neither changes the value of today's settings:
-
-- An empty `password=` in a PBX file masks the line after it as well.
-- `…_USE_METADATA_TOKEN` is masked as a secret, so `true` and `false` give one digest.
+`dataSha256` and what `configSha256` covers. DEV-29 confines PBX secret masking to one line. A
+`…_USE_METADATA_TOKEN` switch retains its boolean value in the digest.
 
 **`schemaVersion`** is the highest applied migration version. `scopeShape` wants a
 leading digit, so the `V` is dropped. Older migrations that are missing show in
@@ -247,13 +240,6 @@ results count toward neither hosted nor live acceptance.
 
 ## Handback to `VOICE-E2E-COMPOSE-001`
 
-`DEV-27` wired the readers of `api_db`, `asterisk` and `worker` into `run.mjs` and set
-both labels. Still open:
-
-1. The seven [fields without a source](#fields-without-a-source). Six wait for the
-   `provider` stage and for the Worker to report its content. The packet time needs a
-   decision: read it from the first call, or compare it later than at `asterisk`.
-2. Freeze the approved values from a reviewed run. `smoke_and_freeze_readiness` stays
-   open.
-
-Until 1 is done, a run with these readers stops at `asterisk`.
+See [the isolated replay](README.md#isolated-wiring) for the current verification.
+A diagnostic freeze binds a candidate to what ran locally. An independently
+approved live scope and matching native session are still required.
