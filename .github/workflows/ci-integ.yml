@@ -1149,24 +1149,125 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
+      issues: read
     outputs:
       run_full_ci: ${{ steps.gate.outputs.run_full_ci }}
+      approval_verified: ${{ steps.gate.outputs.approval_verified }}
     steps:
       - id: gate
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_NAME: ${{ github.event_name }}
           EVENT_ACTION: ${{ github.event.action }}
+          BASE_REF: ${{ github.base_ref || 'dev' }}
           PR_DRAFT: ${{ github.event.pull_request.draft }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REPO: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+          INPUT_REF: ${{ inputs.ref }}
         run: |
-          if [ "$EVENT_NAME" = "pull_request" ] && { [ "$PR_DRAFT" = "true" ] || [ "$EVENT_ACTION" != "ready_for_review" ]; }; then
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [[ "$INPUT_REF" =~ ^[0-9a-f]{40}$ ]] && [ "$INPUT_REF" != "$GITHUB_SHA" ]; then
+            echo "::error::Manual dispatch ref ($INPUT_REF) does not match checked-out commit ($GITHUB_SHA)."
+            exit 1
+          fi
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "run_full_ci=true" >> "$GITHUB_OUTPUT"
+            echo "approval_verified=not_applicable" >> "$GITHUB_OUTPUT"
+          elif [ "$PR_DRAFT" = "true" ] || [ "$EVENT_ACTION" != "ready_for_review" ]; then
             echo "run_full_ci=false" >> "$GITHUB_OUTPUT"
+            echo "approval_verified=false" >> "$GITHUB_OUTPUT"
             echo "Unapproved PR head (draft or non-ready_for_review PR event): running fast checkpoint only; full CI starts after same-SHA review approval."
           else
-            echo "run_full_ci=true" >> "$GITHUB_OUTPUT"
+            approved="$(python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          TRUSTED = {"OWNER", "MEMBER", "COLLABORATOR"}
+          MARKER_RE = re.compile(r"<!--\s*pantheon-full-ci-(approval|revoked)\s+pr=([1-9][0-9]*)\s+sha=([0-9a-f]{40})\s*-->")
+          def fetch_list(path):
+              proc = subprocess.run(
+                  ["gh", "api", path, "--paginate", "--slurp"],
+                  capture_output=True, text=True, timeout=30, check=False,
+              )
+              if proc.returncode != 0:
+                  raise RuntimeError(f"gh api failed: {proc.returncode}")
+              payload = json.loads(proc.stdout or "[]")
+              if not isinstance(payload, list):
+                  raise ValueError("expected list")
+              items = []
+              for page in payload:
+                  if isinstance(page, list):
+                      items.extend(page)
+                  else:
+                      items.append(page)
+              return items
+          try:
+              repo = os.environ.get("REPO", "").strip()
+              pr_raw = os.environ.get("PR_NUMBER", "").strip()
+              head_sha = os.environ.get("PR_HEAD_SHA", "").strip()
+              head_repo = os.environ.get("PR_HEAD_REPO", "").strip()
+              if not repo or not re.fullmatch(r"[1-9][0-9]*", pr_raw) or not re.fullmatch(r"[0-9a-f]{40}", head_sha):
+                  raise ValueError("invalid PR metadata")
+              pr_number = int(pr_raw)
+              reviews = fetch_list(f"repos/{repo}/pulls/{pr_number}/reviews?per_page=100")
+              decisive = [
+                  r for r in reviews
+                  if isinstance(r, dict)
+                  and r.get("author_association") in TRUSTED
+                  and isinstance((r.get("user") or {}).get("login"), str)
+                  and (r.get("user") or {}).get("login").strip()
+                  and r.get("state") in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}
+              ]
+              decisive.sort(key=lambda r: (str(r.get("submitted_at") or ""), int(r.get("id") or 0)))
+              latest = {}
+              for r in decisive:
+                  latest[r["user"]["login"].strip().lower()] = r
+              has_changes_requested = any(
+                  r.get("state") == "CHANGES_REQUESTED" and r.get("commit_id") == head_sha
+                  for r in latest.values()
+              )
+              review_approved = (not has_changes_requested) and any(
+                  r.get("state") == "APPROVED" and r.get("commit_id") == head_sha
+                  for r in latest.values()
+              )
+              last_directive = None
+              if bool(head_repo) and head_repo == repo:
+                  comments = fetch_list(f"repos/{repo}/issues/{pr_number}/comments?per_page=100")
+                  trusted_comments = [
+                      c for c in comments
+                      if isinstance(c, dict) and c.get("author_association") in TRUSTED
+                  ]
+                  trusted_comments.sort(key=lambda c: int(c.get("id") or 0))
+                  for c in trusted_comments:
+                      body = c.get("body")
+                      if not isinstance(body, str):
+                          continue
+                      for match in MARKER_RE.finditer(body):
+                          kind, marker_pr, marker_sha = match.group(1), int(match.group(2)), match.group(3)
+                          if marker_pr == pr_number:
+                              last_directive = (kind, marker_pr, marker_sha)
+              attestation_approved = (not has_changes_requested) and last_directive == ("approval", pr_number, head_sha)
+              print("true" if (review_approved or attestation_approved) else "false")
+          except Exception:
+              print("false")
+          PY
+            )"
+            if [ "$approved" = "true" ]; then
+              echo "run_full_ci=true" >> "$GITHUB_OUTPUT"
+              echo "approval_verified=true" >> "$GITHUB_OUTPUT"
+              echo "Same-SHA approval verified for PR #$PR_NUMBER head $PR_HEAD_SHA: running full CI."
+            else
+              echo "run_full_ci=false" >> "$GITHUB_OUTPUT"
+              echo "approval_verified=false" >> "$GITHUB_OUTPUT"
+              echo "Unapproved ready_for_review dev PR head: running fast checkpoint only; full CI starts only after same-SHA review approval."
+            fi
           fi
       - name: Return ready dev PR to draft on unapproved PR event
         id: convert-unapproved-pr-to-draft
-        if: github.event_name == 'pull_request' && github.event.action != 'ready_for_review' && github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
+        if: github.event_name == 'pull_request' && steps.gate.outputs.run_full_ci == 'false' && github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_ACTION: ${{ github.event.action }}
@@ -3029,7 +3130,7 @@ jobs:
     # A draft run passes without running the suite, so it must not report under
     # the required name. When the PR is marked ready on the same commit, that
     # old pass would satisfy branch protection until the real run's job exists.
-    name: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.draft || github.event.action != 'ready_for_review')) && 'ci-integ (draft checkpoint)' || 'ci-integ' }}
+    name: ${{ (github.event_name == 'pull_request' && needs.candidate.outputs.run_full_ci != 'true') && 'ci-integ (draft checkpoint)' || 'ci-integ' }}
     needs:
       [
         candidate,
@@ -3061,7 +3162,7 @@ jobs:
           # silently disable the suite.
           [ '${{ needs.candidate.result }}' = 'success' ] || { echo "Candidate gate failed"; exit 1; }
           if [ '${{ needs.candidate.outputs.run_full_ci }}' != 'true' ]; then
-            if [ '${{ github.event_name }}' = 'pull_request' ] && { [ '${{ github.event.pull_request.draft }}' = 'true' ] || [ '${{ github.event.action }}' != 'ready_for_review' ]; }; then
+            if [ '${{ needs.candidate.outputs.run_full_ci }}' = 'false' ] && [ '${{ github.event_name }}' = 'pull_request' ] && { [ '${{ github.event.pull_request.draft }}' = 'true' ] || [ '${{ needs.candidate.outputs.approval_verified }}' != 'true' ]; }; then
               echo "Pre-approval PR checkpoint accepted; full CI starts only after same-SHA review approval."
               exit 0
             fi

@@ -48,9 +48,12 @@ from control_plane.usecases.task_board_commands import run_task_board_command
 from watch_events import render_wakeup_message
 
 COMMENT_MARKER = "<!-- pantheon-bus -->"
+FULL_CI_APPROVAL_MARKER_FMT = "<!-- pantheon-full-ci-approval pr={pr} sha={sha} -->"
+FULL_CI_REVOKED_MARKER_FMT = "<!-- pantheon-full-ci-revoked pr={pr} sha={sha} -->"
 UI_E2E_WORKFLOW = ".github/workflows/ci-integ.yml"
 UI_E2E_ENVIRONMENT = "ui-e2e-after-approval"
 MAX_PROCESSED_IDS = 2000
+MAX_PRE_APPROVAL_RUN_KEYS = 20
 
 
 class GitHubBusError(RuntimeError):
@@ -101,6 +104,9 @@ def save_bus_state(config: dict[str, Any], state: dict[str, Any]) -> None:
                 entry.get("last_review_hash"),
                 entry.get("last_issue_hash"),
                 entry.get("candidate_stall_observation"),
+                entry.get("full_ci_trigger"),
+                entry.get("full_ci_attested"),
+                entry.get("pre_approval_run_ids"),
             )
         ):
             pruned_tasks[task_id] = entry
@@ -826,6 +832,124 @@ def candidate_approved_for_full_ci(task: dict[str, Any]) -> bool:
     )
 
 
+def _observed_pr_run_ids(observation: dict[str, Any], *, head_sha: str | None = None) -> set[int]:
+    """Collect PR workflow run IDs present in an observation for the given head SHA."""
+    target_sha = head_sha or str(observation.get("headRefOid") or "").strip()
+    non_pr_ids: set[int] = set()
+    ids: set[int] = set()
+    for run in observation.get("workflowRuns") or []:
+        if not isinstance(run, dict):
+            continue
+        rid = run.get("id")
+        if not isinstance(rid, int) or isinstance(rid, bool):
+            continue
+        if run.get("event") != "pull_request":
+            non_pr_ids.add(rid)
+            continue
+        run_sha = str(run.get("head_sha") or "").strip()
+        if not target_sha or not run_sha or run_sha == target_sha:
+            ids.add(rid)
+    for check in observation.get("statusCheckRollup") or []:
+        if not isinstance(check, dict):
+            continue
+        rid = action_run_id(check)
+        if isinstance(rid, int) and not isinstance(rid, bool) and rid not in non_pr_ids:
+            ids.add(rid)
+    return ids
+
+
+def _record_pre_approval_run_ids(
+    entry: dict[str, Any], pr_number: int, head_sha: str, observation: dict[str, Any],
+) -> None:
+    """Remember PR run IDs observed before same-SHA approval triggers full CI."""
+    if not isinstance(pr_number, int) or isinstance(pr_number, bool) or not re.fullmatch(r"[0-9a-f]{40}", head_sha):
+        return
+    observed = _observed_pr_run_ids(observation, head_sha=head_sha)
+    if not observed:
+        return
+    store = entry.get("pre_approval_run_ids")
+    if not isinstance(store, dict):
+        store = {}
+    key = f"{pr_number}:{head_sha}"
+    existing = store.get(key)
+    merged = {
+        rid for rid in (existing if isinstance(existing, list) else [])
+        if isinstance(rid, int) and not isinstance(rid, bool)
+    } | observed
+    store.pop(key, None)
+    store[key] = sorted(merged)
+    while len(store) > MAX_PRE_APPROVAL_RUN_KEYS:
+        store.pop(next(iter(store)))
+    entry["pre_approval_run_ids"] = store
+
+
+def _pre_approval_run_ids_for(entry: dict[str, Any], pr_number: int, head_sha: str) -> set[int]:
+    store = entry.get("pre_approval_run_ids")
+    if not isinstance(store, dict):
+        return set()
+    raw = store.get(f"{pr_number}:{head_sha}")
+    if not isinstance(raw, list):
+        return set()
+    return {rid for rid in raw if isinstance(rid, int) and not isinstance(rid, bool)}
+
+
+def _excluded_pre_trigger_run_ids(
+    bus_state: dict[str, Any], task: dict[str, Any], observation: dict[str, Any],
+) -> set[int]:
+    """Return run IDs observed before this approved generation triggered full CI."""
+    entry = (bus_state.get("tasks") or {}).get(str(task.get("id"))) or {}
+    trigger = entry.get("full_ci_trigger")
+    if not isinstance(trigger, dict):
+        return set()
+    pr_number = observation.get("number")
+    head_sha = str(observation.get("headRefOid") or "").strip()
+    generation = str(task.get("candidate_generation") or "")
+    if (
+        trigger.get("pr") != pr_number
+        or trigger.get("head_sha") != head_sha
+        or str(trigger.get("candidate_generation") or "") != generation
+    ):
+        return set()
+    raw = trigger.get("pre_existing_run_ids")
+    if not isinstance(raw, list):
+        return set()
+    return {rid for rid in raw if isinstance(rid, int) and not isinstance(rid, bool)}
+
+
+def _post_full_ci_approval_attestation(
+    entry: dict[str, Any], repo: str, task: dict[str, Any], pr_number: int, candidate_sha: str,
+) -> None:
+    """Post a SHA-bound approval attestation comment before promoting the PR to ready."""
+    generation = str(task.get("candidate_generation") or "")
+    attested_key = {"pr": pr_number, "head_sha": candidate_sha, "candidate_generation": generation}
+    if entry.get("full_ci_attested") == attested_key:
+        return
+    marker = FULL_CI_APPROVAL_MARKER_FMT.format(pr=pr_number, sha=candidate_sha)
+    body = (
+        f"{COMMENT_MARKER}\n{marker}\n"
+        f"Approved same-SHA candidate `{candidate_sha[:12]}` for full CI."
+    )
+    post_issue_comment(repo, pr_number, body)
+    entry["full_ci_attested"] = attested_key
+
+
+def _post_full_ci_revocation_if_attested(entry: dict[str, Any], repo: str, pr_number: int) -> None:
+    """Revoke any prior approval attestation comment when returning a PR to draft."""
+    attested = entry.get("full_ci_attested")
+    if not isinstance(attested, dict):
+        return
+    attested_sha = str(attested.get("head_sha") or "").strip()
+    if attested.get("pr") != pr_number or not re.fullmatch(r"[0-9a-f]{40}", attested_sha):
+        return
+    marker = FULL_CI_REVOKED_MARKER_FMT.format(pr=pr_number, sha=attested_sha)
+    body = (
+        f"{COMMENT_MARKER}\n{marker}\n"
+        f"Revoked full CI approval for `{attested_sha[:12]}`; returning to draft until fresh same-SHA review approval."
+    )
+    post_issue_comment(repo, pr_number, body)
+    entry.pop("full_ci_attested", None)
+
+
 def convert_pr_to_draft_if_needed(
     config: dict[str, Any],
     bus_state: dict[str, Any],
@@ -835,6 +959,7 @@ def convert_pr_to_draft_if_needed(
     *,
     expected_branch: str | None = None,
     observation: dict[str, Any] | None = None,
+    revoke_attestation: bool = True,
 ) -> bool:
     """Convert a ready PR back to draft when rework or post-approval drift occurs."""
     if observation is None:
@@ -850,10 +975,16 @@ def convert_pr_to_draft_if_needed(
     if observation["isDraft"] is True:
         entry["pr_is_draft"] = True
         entry.pop("full_ci_triggered", None)
+        entry.pop("full_ci_trigger", None)
+        if revoke_attestation:
+            _post_full_ci_revocation_if_attested(entry, repo, number)
         return False
+    if revoke_attestation:
+        _post_full_ci_revocation_if_attested(entry, repo, number)
     run_gh(["pr", "ready", str(number), "--undo", "--repo", repo])
     entry["pr_is_draft"] = True
     entry.pop("full_ci_triggered", None)
+    entry.pop("full_ci_trigger", None)
     write_activity_log(
         config,
         {
@@ -882,7 +1013,12 @@ def _pr_needs_draft_state_sync(
     if observation["isDraft"] is False and _observation_has_only_draft_checks(observation):
         if approved and _requires_dev_mandatory_checks(config, observation):
             entry = (bus_state.get("tasks") or {}).get(str(task["id"])) or {}
-            return entry.get("full_ci_triggered") != {"pr": pr_number, "head_sha": candidate_sha}
+            trigger_key = {
+                "pr": pr_number,
+                "head_sha": candidate_sha,
+                "candidate_generation": str(task.get("candidate_generation") or ""),
+            }
+            return entry.get("full_ci_triggered") != trigger_key
         return task.get("status") == "review" and not approved
     return False
 
@@ -900,11 +1036,23 @@ def _sync_pr_draft_state_for_candidate(
     """Promote draft->ready, cycle approved synchronize-only ready PRs once, or undo unapproved ready PRs."""
     entry = task_bus_entry(bus_state, str(task["id"]))
     approved = candidate_approved_for_full_ci(task)
-    trigger_key = {"pr": pr_number, "head_sha": candidate_sha}
+    generation = str(task.get("candidate_generation") or "")
+    trigger_key = {"pr": pr_number, "head_sha": candidate_sha, "candidate_generation": generation}
+    if not approved:
+        _record_pre_approval_run_ids(entry, pr_number, candidate_sha, observation)
     if observation["isDraft"] and approved:
+        pre_existing = sorted(
+            _pre_approval_run_ids_for(entry, pr_number, candidate_sha)
+            | _observed_pr_run_ids(observation, head_sha=candidate_sha)
+        )
+        _post_full_ci_approval_attestation(entry, repo, task, pr_number, candidate_sha)
         run_gh(["pr", "ready", str(pr_number), "--repo", repo])
         entry["pr_is_draft"] = False
         entry["full_ci_triggered"] = trigger_key
+        entry["full_ci_trigger"] = {
+            **trigger_key,
+            "pre_existing_run_ids": pre_existing,
+        }
         return True, False
     if (
         observation["isDraft"] is False
@@ -913,13 +1061,23 @@ def _sync_pr_draft_state_for_candidate(
         and entry.get("full_ci_triggered") != trigger_key
         and _observation_has_only_draft_checks(observation)
     ):
+        pre_existing = sorted(
+            _pre_approval_run_ids_for(entry, pr_number, candidate_sha)
+            | _observed_pr_run_ids(observation, head_sha=candidate_sha)
+        )
         convert_pr_to_draft_if_needed(
             config, bus_state, repo, task, pr_number,
             expected_branch=candidate_branch, observation=observation,
+            revoke_attestation=False,
         )
+        _post_full_ci_approval_attestation(entry, repo, task, pr_number, candidate_sha)
         run_gh(["pr", "ready", str(pr_number), "--repo", repo])
         entry["pr_is_draft"] = False
         entry["full_ci_triggered"] = trigger_key
+        entry["full_ci_trigger"] = {
+            **trigger_key,
+            "pre_existing_run_ids": pre_existing,
+        }
         write_activity_log(
             config,
             {
@@ -2365,6 +2523,7 @@ def _is_inflight_workflow_run(run: dict[str, Any] | None) -> bool:
 def candidate_ci_status(
     observation: dict[str, Any], *, preferred_url: str = "", waiting_on: list[dict[str, Any]] | None = None,
     failed_attempts: set[str] | None = None, require_dev_checks: bool = False,
+    excluded_run_ids: set[int] | None = None,
 ) -> tuple[str, str]:
     """Map GitHub's check rollup to the small lifecycle vocabulary.
 
@@ -2481,6 +2640,24 @@ def candidate_ci_status(
         # (DEV-FIX-1992273A4B060926 F1d).
         observation["workflowRunLookupFailed"] = True
         return "running", ""
+    excluded = {
+        rid for rid in (excluded_run_ids or set())
+        if isinstance(rid, int) and not isinstance(rid, bool)
+    }
+    if excluded:
+        had_evidence = bool(checks or workflow_runs)
+        checks = [
+            check for check in checks
+            if not isinstance(check, dict) or action_run_id(check) not in excluded
+        ]
+        workflow_runs = [
+            run for run in workflow_runs
+            if not isinstance(run, dict) or run.get("id") not in excluded
+        ]
+        if had_evidence and not checks and not workflow_runs:
+            if waiting_on is not None:
+                waiting_on.append({"name": "post-approval full CI", "status": "QUEUED", "conclusion": None})
+            return "running", ""
     # Recompute the draft-vs-full-CI name set from what actually survived
     # supersession, not the raw pre-supersession rollup: a genuine failing
     # run can itself be evicted by a newer, unrelated run sharing its exact
@@ -2605,6 +2782,7 @@ def candidate_ci_status(
 
 def candidate_ci_recovery_observation_succeeded(
     observation: dict[str, Any], *, failed_run_id: int | None = None, require_dev_checks: bool = False,
+    excluded_run_ids: set[int] | None = None,
 ) -> tuple[bool, str]:
     """Stricter than candidate_ci_status, for explicit CI recovery only.
 
@@ -2616,7 +2794,9 @@ def candidate_ci_recovery_observation_succeeded(
     pr_number = observation.get("number")
     if str(observation.get("state") or "").upper() != "OPEN" or not isinstance(pr_number, int):
         return False, ""
-    ci_status, _ = candidate_ci_status(observation, require_dev_checks=require_dev_checks)
+    ci_status, _ = candidate_ci_status(
+        observation, require_dev_checks=require_dev_checks, excluded_run_ids=excluded_run_ids,
+    )
     if ci_status != "success":
         return False, ""
     try:
@@ -3109,6 +3289,7 @@ def reconcile_candidate_lifecycle(
                 observation,
                 failed_run_id=failed_run_id,
                 require_dev_checks=_requires_dev_mandatory_checks(config, observation),
+                excluded_run_ids=_excluded_pre_trigger_run_ids(bus_state, task, observation),
             )
             if not recovered or not github_actions_run_id(recovery_url, pr_url=task["pr_url"]):
                 changed = _follow_retry_ci(
@@ -3183,6 +3364,7 @@ def reconcile_candidate_lifecycle(
                 if unverified_candidates is not None:
                     unverified_candidates.add(str(task["id"]))
                 entry = task_bus_entry(bus_state, str(task["id"]))
+                _record_pre_approval_run_ids(entry, number, head_sha, observation)
                 entry["review_pr"] = {
                     "number": number,
                     "url": observation.get("url") or task.get("pr_url"),
@@ -3402,12 +3584,17 @@ def reconcile_candidate_lifecycle(
         # re-raises on the already-true flag and `candidate_ci_status`
         # re-sets it to the same value, so this costs one redundant
         # evaluation and changes nothing else.
+        entry = task_bus_entry(bus_state, str(task["id"]))
+        if not candidate_approved_for_full_ci(task):
+            _record_pre_approval_run_ids(entry, number, head_sha, observation)
+        excluded_run_ids = _excluded_pre_trigger_run_ids(bus_state, task, observation)
         waiting_on: list[dict[str, Any]] = []
         failed_attempts: set[str] = set()
         ci_status, ci_run_url = candidate_ci_status(
             observation, preferred_url=str(task.get("ci_run_url") or ""), waiting_on=waiting_on,
             failed_attempts=failed_attempts,
-            require_dev_checks=_requires_dev_mandatory_checks(config, observation))
+            require_dev_checks=_requires_dev_mandatory_checks(config, observation),
+            excluded_run_ids=excluded_run_ids)
         if observation.get("workflowRunLookupFailed"):
             # Isolate it exactly like any other single-candidate read
             # failure: leave the board's existing CI/merge fields untouched
@@ -3497,7 +3684,9 @@ def reconcile_candidate_lifecycle(
         if blocked:
             env["OBSERVED_BLOCKED_CI"] = "1"
             recovered, recovery_url = candidate_ci_recovery_observation_succeeded(
-                observation, require_dev_checks=_requires_dev_mandatory_checks(config, observation),
+                observation,
+                require_dev_checks=_requires_dev_mandatory_checks(config, observation),
+                excluded_run_ids=excluded_run_ids,
             )
             env["OBSERVED_CI_RECOVERY_SUCCESS"] = "1" if recovered else "0"
             if recovered:
@@ -3818,6 +4007,7 @@ def request_candidate_auto_merge(
         # whether that head is still green right now (DEV-FIX-1992273A4B060926).
         live_ci_status, _ = candidate_ci_status(
             observation, require_dev_checks=_requires_dev_mandatory_checks(config, observation),
+            excluded_run_ids=_excluded_pre_trigger_run_ids(bus_state, task, observation),
         )
         if live_ci_status != "success":
             defer(f"live_ci:{live_ci_status}", (

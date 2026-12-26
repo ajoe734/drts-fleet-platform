@@ -106,12 +106,23 @@ class BoundCandidatePRReadinessTests(unittest.TestCase):
             if self.failure == "observe":
                 raise github_bus.GitHubBusOffline("observation unavailable")
             return subprocess.CompletedProcess(["gh", *args], 0, json.dumps(self.observation), "")
+        if args[:4] == ["issue", "comment", str(self.number), "--repo"] and args[4] == self.REPO:
+            return subprocess.CompletedProcess(["gh", *args], 0, "", "")
         if args == self.ready_argv():
             if self.failure == "ready":
                 raise github_bus.GitHubBusError("ready failed")
             self.observation["isDraft"] = False
             return subprocess.CompletedProcess(["gh", *args], 0, "", "")
         self.fail(f"Unexpected GitHub create/edit/search/alternate call: {args}")
+
+    def comment_argv(self, sha: str | None = None):
+        target_sha = sha or self.task["candidate_sha"]
+        marker = github_bus.FULL_CI_APPROVAL_MARKER_FMT.format(pr=self.number, sha=target_sha)
+        body = (
+            f"{github_bus.COMMENT_MARKER}\n{marker}\n"
+            f"Approved same-SHA candidate `{target_sha[:12]}` for full CI."
+        )
+        return ["issue", "comment", str(self.number), "--repo", self.REPO, "--body", body]
 
     def view_argv(self):
         return [
@@ -138,11 +149,11 @@ class BoundCandidatePRReadinessTests(unittest.TestCase):
                 with self.subTest(task=case[0], cache=cache):
                     self.configure_case(case, cache)
                     self.assertTrue(self.upsert())
-                    self.assertEqual(self.calls, [self.view_argv(), self.ready_argv()])
+                    self.assertEqual(self.calls, [self.view_argv(), self.comment_argv(), self.ready_argv()])
                     self.assertEqual(self.state["tasks"][case[0]]["review_pr"], self.bound)
                     # A fresh observation on the next tick proves no redundant ready.
                     self.assertFalse(self.upsert())
-                    self.assertEqual(self.calls, [self.view_argv(), self.ready_argv(), self.view_argv()])
+                    self.assertEqual(self.calls, [self.view_argv(), self.comment_argv(), self.ready_argv(), self.view_argv()])
 
     def test_unapproved_bound_candidate_stays_draft(self) -> None:
         for status_value, reviewed_sha in (
@@ -172,7 +183,7 @@ class BoundCandidatePRReadinessTests(unittest.TestCase):
     def test_bound_handoff_wins_over_stale_cached_pr(self) -> None:
         self.configure_case(self.CASES[0], "stale")
         self.assertTrue(self.upsert())
-        self.assertEqual(self.calls, [self.view_argv(), self.ready_argv()])
+        self.assertEqual(self.calls, [self.view_argv(), self.comment_argv(), self.ready_argv()])
         entry = self.state["tasks"][self.task["id"]]
         self.assertEqual(entry["review_pr"], self.bound)
         self.assertEqual(entry["last_review_hash"], "preserved stale metadata")
@@ -226,9 +237,25 @@ class BoundCandidatePRReadinessTests(unittest.TestCase):
                         self.upsert()
                     expected = [self.view_argv()]
                     if failure == "ready":
-                        expected.append(self.ready_argv())
+                        expected.extend([self.comment_argv(), self.ready_argv()])
                     self.assertEqual(self.calls, expected)
-                    self.assertEqual(self.state, before)
+                    if failure == "ready":
+                        # Attestation comment was already posted before ready failed, so
+                        # only full_ci_attested is recorded to avoid duplicate comments on retry.
+                        entry = self.state["tasks"][self.task["id"]]
+                        before_entry = before["tasks"][self.task["id"]]
+                        self.assertEqual(entry.get("review_pr"), before_entry.get("review_pr"))
+                        self.assertEqual(entry.get("last_review_hash"), before_entry.get("last_review_hash"))
+                        self.assertEqual(
+                            entry.get("full_ci_attested"),
+                            {
+                                "pr": self.number,
+                                "head_sha": self.task["candidate_sha"],
+                                "candidate_generation": str(self.task.get("candidate_generation") or ""),
+                            },
+                        )
+                    else:
+                        self.assertEqual(self.state, before)
                     self.assertEqual(self.task, original_task)
                     self.board.assert_not_called()
                     self.metadata.assert_not_called()
@@ -242,7 +269,10 @@ class BoundCandidatePRReadinessTests(unittest.TestCase):
                         "headRefName": self.task["candidate_branch"],
                     }
                     self.assertTrue(self.upsert())
-                    self.assertEqual(self.calls, expected + [self.view_argv(), self.ready_argv()])
+                    retry_expected = [self.view_argv(), self.ready_argv()]
+                    if failure != "ready":
+                        retry_expected.insert(1, self.comment_argv())
+                    self.assertEqual(self.calls, expected + retry_expected)
 
 
 class GitHubBusCommandTests(unittest.TestCase):
@@ -4283,6 +4313,7 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
 
         self.merge_calls: list[list[str]] = []
         self.ready_calls: list[list[str]] = []
+        self.comment_calls: list[list[str]] = []
         self.merge_scripts: list[Any] = []
         self.view_scripts: dict[int, list[Any]] = {}
         self.list_scripts: dict[str, list[Any]] = {}
@@ -4434,6 +4465,9 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         if args[0] == "pr" and args[1] == "merge":
             self.merge_calls.append(list(args))
             return self._respond(args, self.merge_scripts.pop(0) if self.merge_scripts else None)
+        if args[0] == "issue" and args[1] == "comment":
+            self.comment_calls.append(list(args))
+            return self._respond(args, None)
         if args[0] == "pr" and args[1] == "ready":
             self.ready_calls.append(list(args))
             number = int(args[2])
@@ -10783,20 +10817,29 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
 
     def _event_checks_from_real_workflows(
         self, sha: str, *, event_action: str, is_draft: bool, base_ref: str = "dev",
+        reviews: list[dict[str, Any]] | None = None,
+        comments: list[dict[str, Any]] | None = None,
+        run_id_offset: int = 0,
     ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, str]]:
         """Run the REAL ci.yml and ci-integ.yml `id: gate` scripts and job `name:` expressions."""
         contract = self._workflow_contract()
         ci_out = contract.run_workflow_gate(
-            "ci.yml", event_name="pull_request", event_action=event_action, base_ref=base_ref, pr_draft=is_draft,
+            "ci.yml", event_name="pull_request", event_action=event_action, base_ref=base_ref,
+            pr_draft=is_draft, pr_number=self.PR, head_sha=sha, head_repo=self.REPO, repo=self.REPO,
+            reviews=reviews, comments=comments,
         )
         integ_out = contract.run_workflow_gate(
-            "ci-integ.yml", event_name="pull_request", event_action=event_action, base_ref=base_ref, pr_draft=is_draft,
+            "ci-integ.yml", event_name="pull_request", event_action=event_action, base_ref=base_ref,
+            pr_draft=is_draft, pr_number=self.PR, head_sha=sha, head_repo=self.REPO, repo=self.REPO,
+            reviews=reviews, comments=comments,
         )
         ctx = {
             "github.event_name": "pull_request",
             "github.event.action": event_action,
             "github.base_ref": base_ref,
             "github.event.pull_request.draft": is_draft,
+            "needs.scope.outputs.run_full_ci": ci_out["run_full_ci"],
+            "needs.candidate.outputs.run_full_ci": integ_out["run_full_ci"],
         }
         ci_names = {
             job: contract.expression(contract.scalar(contract.job_block(contract.CI, job), "name", 4), ctx)
@@ -10806,8 +10849,8 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
             contract.scalar(contract.job_block(contract.INTEG, "ci-integ"), "name", 4), ctx,
         )
         day = "2026-12-26T17:"
-        ci_run_id = 9301 if ci_out["run_full_ci"] == "false" else 9401
-        integ_run_id = 9302 if integ_out["run_full_ci"] == "false" else 9402
+        ci_run_id = (9301 if ci_out["run_full_ci"] == "false" else 9401) + run_id_offset
+        integ_run_id = (9302 if integ_out["run_full_ci"] == "false" else 9402) + run_id_offset
         ci_run = {
             "id": ci_run_id, "name": "CI", "workflow_id": 101, "event": "pull_request",
             "path": ".github/workflows/ci.yml", "run_attempt": 1,
@@ -10998,6 +11041,10 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
         }])
         sha2_full, sha2_full_runs, ready_meta = self._event_checks_from_real_workflows(
             self.SHA2, event_action="ready_for_review", is_draft=False,
+            reviews=[{
+                "id": 5, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA2,
+                "author_association": "COLLABORATOR", "submitted_at": "2026-12-26T17:14:00Z",
+            }],
         )
         self.assertEqual(ready_meta["ci_run_full_ci"], "true")
         self.assertEqual(ready_meta["integ_run_full_ci"], "true")
@@ -11059,6 +11106,10 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
         draft_obs = {**sync_obs, "isDraft": True}
         full_obs, full_runs, ready_meta = self._event_checks_from_real_workflows(
             self.SHA2, event_action="ready_for_review", is_draft=False,
+            reviews=[{
+                "id": 6, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA2,
+                "author_association": "COLLABORATOR", "submitted_at": "2026-12-26T17:14:00Z",
+            }],
         )
         self.assertEqual(ready_meta["ci_run_full_ci"], "true")
         self.assertEqual(ready_meta["integ_run_full_ci"], "true")
@@ -11094,10 +11145,23 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
         self.assertEqual(opened_meta["ci_run_full_ci"], "false")
         self.assertEqual(opened_meta["integ_run_full_ci"], "false")
 
-        # 2. Old bus marks PR ready at handoff (before approval) -> GitHub fires ready_for_review.
-        # Real new workflow gates MUST emit run_full_ci=true and all 4 required names (no deadlock).
-        ready_obs, ready_runs, ready_meta = self._event_checks_from_real_workflows(
+        # 2. Old bus marks PR ready at handoff (before approval) -> GitHub fires unapproved ready_for_review.
+        # Real new workflow gates MUST refuse full CI (draft names only) and convert PR back to draft.
+        unapproved_obs, unapproved_runs, unapproved_meta = self._event_checks_from_real_workflows(
             self.SHA1, event_action="ready_for_review", is_draft=False,
+        )
+        self.assertEqual(unapproved_meta["ci_run_full_ci"], "false")
+        self.assertEqual(unapproved_meta["integ_run_full_ci"], "false")
+        self.assertEqual(unapproved_meta["integ_name"], "ci-integ (draft checkpoint)")
+
+        # 3. Reviewer approves same SHA1 on GitHub -> ready_for_review NOW passes the approval gate
+        # with all 4 required names (no deadlock even when paired with old bus that posts no comment).
+        approved_review = [{
+            "id": 7, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA1,
+            "author_association": "COLLABORATOR", "submitted_at": "2026-12-26T17:14:00Z",
+        }]
+        ready_obs, ready_runs, ready_meta = self._event_checks_from_real_workflows(
+            self.SHA1, event_action="ready_for_review", is_draft=False, reviews=approved_review,
         )
         self.assertEqual(ready_meta["ci_run_full_ci"], "true")
         self.assertEqual(ready_meta["integ_run_full_ci"], "true")
@@ -11106,10 +11170,7 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
         self.assertEqual(ready_meta["smoke-acceptance"], "Smoke acceptance")
         self.assertEqual(ready_meta["integ_name"], "ci-integ")
 
-        # 3. Reviewer approves same SHA1 (even while ready PR runs/completes full CI) -> auto-merge.
-        self.harness.queue_reviews(self.PR, [{
-            "id": 7, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA1,
-        }])
+        self.harness.queue_reviews(self.PR, approved_review)
         self.harness.queue_view(self.PR, ready_obs, ready_obs, ready_obs, ready_obs, ready_obs)
         self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": ready_runs}] * 5))
         self.harness.sync()
@@ -11256,6 +11317,10 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
         self.assertEqual(sync_meta["integ_run_full_ci"], "false")
         full_obs, full_runs, ready_meta = self._event_checks_from_real_workflows(
             self.SHA1, event_action="ready_for_review", is_draft=False,
+            reviews=[{
+                "id": 7, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA1,
+                "author_association": "COLLABORATOR", "submitted_at": "2026-12-26T17:14:00Z",
+            }],
         )
         self.assertEqual(ready_meta["ci_run_full_ci"], "true")
         self.assertEqual(ready_meta["integ_run_full_ci"], "true")
@@ -11456,6 +11521,10 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
         self.assertEqual(opened_meta["integ_run_full_ci"], "false")
         _, _, first_ready_meta = self._event_checks_from_real_workflows(
             self.SHA1, event_action="ready_for_review", is_draft=False,
+            reviews=[{
+                "id": 8, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA1,
+                "author_association": "COLLABORATOR", "submitted_at": "2026-12-26T17:14:00Z",
+            }],
         )
         self.assertEqual(first_ready_meta["ci_run_full_ci"], "true")
         self.assertEqual(first_ready_meta["integ_run_full_ci"], "true")
@@ -11472,6 +11541,7 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
             "github.event_name": "pull_request",
             "github.event.action": "synchronize",
             "github.event.pull_request.draft": False,
+            "steps.gate.outputs.run_full_ci": "false",
             "github.event.pull_request.head.repo.full_name": self.REPO,
             "github.repository": self.REPO,
         }
@@ -11514,6 +11584,10 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
         sha2_draft, sha2_draft_runs = self._draft_fast_ci(self.SHA2, is_draft=True)
         sha2_full, sha2_full_runs, second_ready_meta = self._event_checks_from_real_workflows(
             self.SHA2, event_action="ready_for_review", is_draft=False,
+            reviews=[{
+                "id": 9, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA2,
+                "author_association": "COLLABORATOR", "submitted_at": "2026-12-26T17:14:00Z",
+            }],
         )
         self.assertEqual(second_ready_meta["ci_run_full_ci"], "true")
         self.assertEqual(second_ready_meta["integ_run_full_ci"], "true")
@@ -11555,6 +11629,7 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
 
     def _reset_harness(self) -> None:
         self.harness.ready_calls.clear()
+        self.harness.comment_calls.clear()
         self.harness.merge_calls.clear()
         self.harness.view_scripts.clear()
         self.harness.actions_scripts.clear()
@@ -11565,6 +11640,10 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
     def test_dev_task_rejects_mismatched_base_branch_across_ready_reconcile_merge_and_preserves_main(self) -> None:
         full_dev_obs, full_runs, _ = self._event_checks_from_real_workflows(
             self.SHA1, event_action="ready_for_review", is_draft=False, base_ref="dev",
+            reviews=[{
+                "id": 10, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA1,
+                "author_association": "COLLABORATOR", "submitted_at": "2026-12-26T17:14:00Z",
+            }],
         )
         main_3_obs = copy.deepcopy(full_dev_obs)
         main_3_obs["baseRefName"] = "main"
@@ -11714,7 +11793,8 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
                 reviewed_sha=self.SHA1,
                 required_acceptance=["same_sha_independent_review_ci_dev_merge"],
             )])
-            draft_main = {**copy.deepcopy(main_3_obs), "isDraft": True}
+            draft_main, draft_main_runs = self._draft_fast_ci(self.SHA1, is_draft=True)
+            draft_main["baseRefName"] = "main"
             self.harness.queue_view(
                 self.PR,
                 copy.deepcopy(draft_main),
@@ -11722,7 +11802,13 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
                 copy.deepcopy(main_3_obs),
                 copy.deepcopy(main_3_obs),
             )
-            self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(main_3_runs)}] * 4))
+            self.harness.queue_actions_runs(
+                self.SHA1,
+                {"workflow_runs": copy.deepcopy(draft_main_runs)},
+                {"workflow_runs": copy.deepcopy(main_3_runs)},
+                {"workflow_runs": copy.deepcopy(main_3_runs)},
+                {"workflow_runs": copy.deepcopy(main_3_runs)},
+            )
             self.harness.sync()
             self.assertEqual(self.harness.ready_calls, [["pr", "ready", str(self.PR), "--repo", self.REPO]])
             self.assertEqual(
@@ -11746,6 +11832,10 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
         undo_if = contract.scalar(undo_step, "if", 8)
         full_obs, full_runs, ready_meta = self._event_checks_from_real_workflows(
             self.SHA1, event_action="ready_for_review", is_draft=False, base_ref="dev",
+            reviews=[{
+                "id": 7, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA1,
+                "author_association": "COLLABORATOR", "submitted_at": "2026-12-26T17:14:00Z",
+            }],
         )
         self.assertEqual(ready_meta["ci_run_full_ci"], "true")
         self.assertEqual(ready_meta["integ_run_full_ci"], "true")
@@ -11771,6 +11861,7 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
                     "github.event_name": "pull_request",
                     "github.event.action": action,
                     "github.event.pull_request.draft": False,
+                    "steps.gate.outputs.run_full_ci": "false",
                     "github.event.pull_request.head.repo.full_name": self.REPO,
                     "github.repository": self.REPO,
                 }))
@@ -11859,3 +11950,189 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
                     self.harness.merge_calls,
                     [["pr", "merge", str(self.PR), "--repo", self.REPO, "--auto", "--squash"]],
                 )
+
+    def test_race_push_sha2_before_ready_blocks_unapproved_full_ci_and_refuses_preapproval_merge(self) -> None:
+        # Part (a): Real workflow gates reject SHA2 ready_for_review when only SHA1 was attested.
+        sha1_attest = [{
+            "id": 1, "author_association": "OWNER",
+            "body": (
+                f"{github_bus.COMMENT_MARKER}\n"
+                f"{github_bus.FULL_CI_APPROVAL_MARKER_FMT.format(pr=self.PR, sha=self.SHA1)}"
+            ),
+        }]
+        _, _, race_meta = self._event_checks_from_real_workflows(
+            self.SHA2, event_action="ready_for_review", is_draft=False, base_ref="dev",
+            comments=sha1_attest,
+        )
+        self.assertEqual(race_meta["ci_run_full_ci"], "false")
+        self.assertEqual(race_meta["integ_run_full_ci"], "false")
+        self.assertEqual(race_meta["commit-trailers"], "Commit trailers (draft fast check)")
+        self.assertEqual(race_meta["runtime-mirror-guard"], "Runtime mirror guard (draft fast check)")
+        self.assertEqual(race_meta["smoke-acceptance"], "Smoke acceptance (draft fast check)")
+        self.assertEqual(race_meta["integ_name"], "ci-integ (draft checkpoint)")
+
+        # Part (b): Defense-in-depth exact Codex race repro — even if stale pre-approval full runs
+        # already reported all 4 required names on SHA2, approval for SHA2 must NOT merge until
+        # a NEW post-trigger full run completes.
+        self._reset_harness()
+        h = self.harness
+        h.write_tasks([self._task(
+            status="integrating", reviewed_sha=self.SHA1,
+            required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+        )])
+        a, ar, _ = self._event_checks_from_real_workflows(self.SHA1, event_action="opened", is_draft=True)
+        b, br, _ = self._event_checks_from_real_workflows(
+            self.SHA2, event_action="ready_for_review", is_draft=False,
+            reviews=[{
+                "id": 1, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA2,
+                "author_association": "COLLABORATOR", "submitted_at": "2026-12-26T17:14:00Z",
+            }],
+        )
+        bd = {**copy.deepcopy(b), "isDraft": True, "mergeStateStatus": "BLOCKED"}
+
+        # Round 1: outbound reads draft SHA1, pushes ready -> SHA2 arrives -> invalidates & undoes.
+        h.queue_view(self.PR, a, copy.deepcopy(b), *([copy.deepcopy(bd)] * 6), copy.deepcopy(b))
+        h.queue_actions_runs(self.SHA1, {"workflow_runs": copy.deepcopy(ar)})
+        h.queue_actions_runs(self.SHA2, *([{"workflow_runs": copy.deepcopy(br)}] * 8))
+        h.sync()
+        c1 = h.read_task(self.TASK)
+        self.assertEqual(c1["status"], "in_progress")
+        self.assertEqual(h.merge_calls, [])
+        self.assertEqual(
+            h.ready_calls,
+            [
+                ["pr", "ready", str(self.PR), "--repo", self.REPO],
+                ["pr", "ready", str(self.PR), "--undo", "--repo", self.REPO],
+            ],
+        )
+        # SHA1 approval attestation must be revoked when returning to draft.
+        self.assertTrue(any(
+            github_bus.FULL_CI_REVOKED_MARKER_FMT.format(pr=self.PR, sha=self.SHA1) in c[-1]
+            for c in h.comment_calls
+        ))
+
+        # Round 2: SHA2 / gen-2 re-handed off, preserving bus_state -> review/running, no merge.
+        h.write_tasks([self._task(
+            status="review", candidate_generation="gen-2", candidate_sha=self.SHA2,
+            candidate_review_handoff={
+                "owner": "Gemini2", "reviewer": "Codex",
+                "candidate_sha": self.SHA2, "candidate_branch": self.BRANCH, "candidate_generation": "gen-2",
+            },
+            required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+        )])
+        h.sync()
+        c2 = h.read_task(self.TASK)
+        self.assertEqual((c2["status"], c2["ci_status"]), ("review", "running"))
+        self.assertEqual(h.merge_calls, [])
+
+        # Round 3: Codex approves SHA2 -> bus posts SHA2 attestation & promotes ready,
+        # but pre-approval stale `br` runs MUST NOT satisfy CI or trigger merge.
+        h.queue_reviews(self.PR, [{
+            "id": 7, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA2,
+        }])
+        h.sync()
+        c3 = h.read_task(self.TASK)
+        self.assertEqual((c3["status"], c3["ci_status"]), ("integrating", "running"))
+        self.assertEqual(h.merge_calls, [])
+        self.assertTrue(any(
+            github_bus.FULL_CI_APPROVAL_MARKER_FMT.format(pr=self.PR, sha=self.SHA2) in c[-1]
+            for c in h.comment_calls
+        ))
+
+        # Round 4: genuine post-approval full CI runs (distinct run IDs) pass -> single auto-merge.
+        fresh_b, fresh_br, _ = self._event_checks_from_real_workflows(
+            self.SHA2, event_action="ready_for_review", is_draft=False, run_id_offset=100,
+            reviews=[{
+                "id": 7, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA2,
+                "author_association": "COLLABORATOR", "submitted_at": "2026-12-26T17:14:00Z",
+            }],
+        )
+        h.queue_view(self.PR, *([copy.deepcopy(fresh_b)] * 4))
+        h.queue_actions_runs(self.SHA2, *([{"workflow_runs": copy.deepcopy(fresh_br)}] * 4))
+        h.sync()
+        c4 = h.read_task(self.TASK)
+        self.assertEqual((c4["status"], c4["ci_status"]), ("integrating", "success"))
+        self.assertEqual(
+            h.merge_calls,
+            [["pr", "merge", str(self.PR), "--repo", self.REPO, "--auto", "--squash"]],
+        )
+
+    def test_direct_unapproved_ready_for_review_never_authorizes_full_ci_or_merge(self) -> None:
+        contract = self._workflow_contract()
+        candidate_block = contract.job_block(contract.INTEG, "candidate")
+        undo_step = contract.step_block(candidate_block, "Return ready dev PR to draft on unapproved PR event")
+        undo_if = contract.scalar(undo_step, "if", 8)
+
+        self._reset_harness()
+        self.harness.write_tasks([self._task(
+            required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+        )])
+        unauth_obs, unauth_runs, unauth_meta = self._event_checks_from_real_workflows(
+            self.SHA1, event_action="ready_for_review", is_draft=False, base_ref="dev",
+        )
+        self.assertEqual(unauth_meta["ci_run_full_ci"], "false")
+        self.assertEqual(unauth_meta["integ_run_full_ci"], "false")
+        self.assertEqual(unauth_meta["commit-trailers"], "Commit trailers (draft fast check)")
+        self.assertEqual(unauth_meta["runtime-mirror-guard"], "Runtime mirror guard (draft fast check)")
+        self.assertEqual(unauth_meta["smoke-acceptance"], "Smoke acceptance (draft fast check)")
+        self.assertEqual(unauth_meta["integ_name"], "ci-integ (draft checkpoint)")
+        self.assertTrue(contract.expression(undo_if, {
+            "github.event_name": "pull_request",
+            "github.event.action": "ready_for_review",
+            "github.event.pull_request.draft": False,
+            "steps.gate.outputs.run_full_ci": "false",
+            "github.event.pull_request.head.repo.full_name": self.REPO,
+            "github.repository": self.REPO,
+        }))
+
+        # Round 1: unapproved ready PR stays in review/running, converted back to draft, no merge.
+        self.harness.queue_view(self.PR, *([copy.deepcopy(unauth_obs)] * 3))
+        self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(unauth_runs)}] * 3))
+        self.harness.sync()
+        c1 = self.harness.read_task(self.TASK)
+        self.assertEqual((c1["status"], c1["ci_status"]), ("review", "running"))
+        self.assertEqual(
+            self.harness.ready_calls,
+            [["pr", "ready", str(self.PR), "--undo", "--repo", self.REPO]],
+        )
+        self.assertEqual(self.harness.merge_calls, [])
+
+        # Round 2: same-SHA approval -> bus posts attestation & readies once -> authorized full CI -> merge.
+        self.harness.ready_calls.clear()
+        draft_obs = {**copy.deepcopy(unauth_obs), "isDraft": True}
+        auth_obs, auth_runs, auth_meta = self._event_checks_from_real_workflows(
+            self.SHA1, event_action="ready_for_review", is_draft=False, base_ref="dev",
+            reviews=[{
+                "id": 9, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA1,
+                "author_association": "COLLABORATOR", "submitted_at": "2026-12-26T17:14:00Z",
+            }],
+        )
+        self.assertEqual(auth_meta["ci_run_full_ci"], "true")
+        self.assertEqual(auth_meta["integ_run_full_ci"], "true")
+        self.harness.queue_reviews(self.PR, [{
+            "id": 9, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA1,
+        }])
+        self.harness.queue_view(
+            self.PR,
+            copy.deepcopy(draft_obs),
+            copy.deepcopy(draft_obs),
+            copy.deepcopy(draft_obs),
+            copy.deepcopy(auth_obs),
+            copy.deepcopy(auth_obs),
+            copy.deepcopy(auth_obs),
+        )
+        self.harness.queue_actions_runs(
+            self.SHA1,
+            {"workflow_runs": copy.deepcopy(unauth_runs)},
+            {"workflow_runs": copy.deepcopy(unauth_runs)},
+            {"workflow_runs": copy.deepcopy(unauth_runs)},
+            {"workflow_runs": copy.deepcopy(auth_runs)},
+            {"workflow_runs": copy.deepcopy(auth_runs)},
+            {"workflow_runs": copy.deepcopy(auth_runs)},
+        )
+        self.harness.sync()
+        self.assertEqual(self.harness.ready_calls, [["pr", "ready", str(self.PR), "--repo", self.REPO]])
+        self.assertEqual(
+            self.harness.merge_calls,
+            [["pr", "merge", str(self.PR), "--repo", self.REPO, "--auto", "--squash"]],
+        )
