@@ -3751,4 +3751,144 @@ describe("R5 tracking decision matrix (6 triggers x 4 task states x 3 shift resu
       }
     }
   });
+
+  it("falls back to fallbackDeps.stopHeartbeat when no adapter is registered, and prefers registeredHeartbeatAdapter when present", async () => {
+    const availability = await import("../../lib/driver-availability-tracking");
+    availability.registerDriverAvailabilityHeartbeatAdapter(null);
+    availability.resetDriverTrackingDecisionState();
+
+    const fallbackStop = vi.fn(async () => undefined);
+    vi.doMock("@/lib/driver-location-heartbeat", () => ({}));
+    try {
+      const fallbackResult = await availability.reconcileDriverTracking({
+        trigger: "trip_end",
+        confirmedEndedTaskId: "T-fallback",
+        isProvisioned: () => true,
+        listTasks: async () => [],
+        listShifts: async () => [],
+        fallbackDeps: {
+          stopHeartbeat: fallbackStop,
+        },
+      });
+      expect(fallbackResult.outcome).toBe("stopped_off_shift");
+      expect(fallbackStop).toHaveBeenCalledTimes(1);
+
+      const adapterStop = vi.fn(async () => undefined);
+      availability.registerDriverAvailabilityHeartbeatAdapter({
+        getActiveDriverHeartbeatWorkState: () => "available",
+        getActiveDriverHeartbeatTaskId: () => null,
+        getTrackedOrPendingDriverHeartbeatTaskId: () => null,
+        getDriverHeartbeatMutationEpoch: () => 1,
+        stopDriverLocationHeartbeat: adapterStop,
+      });
+
+      const adapterResult = await availability.reconcileDriverTracking({
+        trigger: "trip_end",
+        confirmedEndedTaskId: "T-adapter",
+        isProvisioned: () => true,
+        listTasks: async () => [],
+        listShifts: async () => [],
+        fallbackDeps: {
+          stopHeartbeat: fallbackStop,
+        },
+      });
+      expect(adapterResult.outcome).toBe("stopped_off_shift");
+      expect(adapterStop).toHaveBeenCalledTimes(1);
+      expect(fallbackStop).toHaveBeenCalledTimes(1);
+    } finally {
+      availability.registerDriverAvailabilityHeartbeatAdapter(null);
+      vi.doUnmock("@/lib/driver-location-heartbeat");
+    }
+  });
+
+  it("TripScreen skips redundant listShifts on non-tracked pending_acceptance task when idle or available, but reconciles when task heartbeat active or unprovisioned", async () => {
+    const pendingTask = makeTask("T-pending", "pending_acceptance");
+    nativeState.shiftsResponse = [makeActiveShiftRecord()];
+    nativeState.tasksResponse = [pendingTask];
+    nativeState.params = { taskId: "T-pending" };
+    getOrderMock.mockImplementation(async (id: string) =>
+      makeOrder(`order-${id}`),
+    );
+
+    // 1. Idle runtime -> no redundant listShifts
+    listShiftsMock.mockClear();
+    const tIdle = await mountTripScreen();
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    });
+    expect(listShiftsMock).not.toHaveBeenCalled();
+    act(() => {
+      tIdle.renderer.unmount();
+    });
+    mountedRenderers.splice(
+      mountedRenderers.indexOf(tIdle.renderer as never),
+      1,
+    );
+
+    // 2. online_available runtime -> no redundant listShifts
+    const availability = await import("../../lib/driver-availability-tracking");
+    await availability.reconcileDriverTracking({
+      trigger: "shift_refresh",
+      knownShift: makeActiveShiftRecord(),
+      isProvisioned: () => true,
+      listTasks: async () => [
+        pendingTask as unknown as {
+          taskId: string;
+          driverId: string;
+          status: string;
+        },
+      ],
+    });
+    expect(heartbeatState(tIdle.heartbeat)).toBe("available/null");
+    listShiftsMock.mockClear();
+    const tAvail = await mountTripScreen();
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    });
+    expect(listShiftsMock).not.toHaveBeenCalled();
+    act(() => {
+      tAvail.renderer.unmount();
+    });
+    mountedRenderers.splice(
+      mountedRenderers.indexOf(tAvail.renderer as never),
+      1,
+    );
+
+    // 3. Active task heartbeat in runtime -> must reconcile and query listShifts
+    await tIdle.heartbeat.syncDriverLocationHeartbeat({
+      taskId: "T-prev",
+      driverId: nativeState.driverId,
+      vehicleId: "veh-1",
+      status: "on_trip",
+    });
+    expect(heartbeatState(tIdle.heartbeat)).toBe("on_trip/T-prev");
+    nativeState.tasksResponse = [pendingTask];
+    listShiftsMock.mockClear();
+    const tPrev = await mountTripScreen();
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+    expect(listShiftsMock).toHaveBeenCalled();
+    act(() => {
+      tPrev.renderer.unmount();
+    });
+    mountedRenderers.splice(
+      mountedRenderers.indexOf(tPrev.renderer as never),
+      1,
+    );
+
+    // 4. Unprovisioned -> must stop tracking without crashing
+    await tIdle.heartbeat.syncDriverLocationHeartbeat({
+      taskId: "T-unprov",
+      driverId: nativeState.driverId,
+      vehicleId: "veh-1",
+      status: "on_trip",
+    });
+    nativeState.provisioned = false;
+    await mountTripScreen();
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+    expect(heartbeatState(tIdle.heartbeat)).toBe("null/null");
+  });
 });

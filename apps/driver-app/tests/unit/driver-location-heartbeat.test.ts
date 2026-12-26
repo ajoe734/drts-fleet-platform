@@ -1080,4 +1080,29 @@ describe("G1 concurrent applyHeartbeatTracking coalescing and safety boundaries"
     expect(watchPositionAsync).toHaveBeenCalledTimes(1);
     expect(startLocationUpdatesAsync).toHaveBeenCalledTimes(1);
   });
+
+  it("tolerates partial @/lib/api-client mocks that omit registerProtectedCacheClearHandler", async () => {
+    vi.resetModules();
+    vi.doMock("@/lib/api-client", () => ({
+      formatDriverError: () => "location port error",
+      sanitizeLogMessage: (value: string) => value,
+      isDriverIdentityProvisioned: () => true,
+    }));
+    try {
+      const heartbeat = await import("../../lib/driver-location-heartbeat");
+      heartbeat.initializeDriverLocationHeartbeat();
+      const result = await heartbeat.syncDriverLocationHeartbeat({
+        taskId: "T-partial-mock",
+        driverId: "driver-1",
+        vehicleId: "veh-1",
+        status: "on_trip",
+      });
+      expect(result.status).toBe("active");
+      expect(heartbeat.getActiveDriverHeartbeatTaskId()).toBe("T-partial-mock");
+      await heartbeat.stopDriverLocationHeartbeat();
+    } finally {
+      vi.doUnmock("@/lib/api-client");
+      vi.resetModules();
+    }
+  });
 });

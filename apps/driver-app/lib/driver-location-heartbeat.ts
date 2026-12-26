@@ -119,19 +119,30 @@ let inFlightApply: InFlightApply | null = null;
 let lastSettledApply: SettledApply | null = null;
 let protectedCacheClearUnregister: (() => void) | null = null;
 
+function resolveProtectedCacheClearRegistrar():
+  | typeof registerProtectedCacheClearHandler
+  | null {
+  try {
+    return typeof registerProtectedCacheClearHandler === "function"
+      ? registerProtectedCacheClearHandler
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 function ensureProtectedCacheClearRegistration() {
-  if (
-    protectedCacheClearUnregister ||
-    typeof registerProtectedCacheClearHandler !== "function"
-  ) {
+  if (protectedCacheClearUnregister) {
     return;
   }
-  protectedCacheClearUnregister = registerProtectedCacheClearHandler(
-    async () => {
-      resetDriverTrackingDecisionState();
-      await stopDriverLocationHeartbeat({ skipStateSnapshot: true });
-    },
-  );
+  const registerHandler = resolveProtectedCacheClearRegistrar();
+  if (!registerHandler) {
+    return;
+  }
+  protectedCacheClearUnregister = registerHandler(async () => {
+    resetDriverTrackingDecisionState();
+    await stopDriverLocationHeartbeat({ skipStateSnapshot: true });
+  });
 }
 
 ensureProtectedCacheClearRegistration();

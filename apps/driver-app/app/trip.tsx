@@ -100,6 +100,7 @@ import {
 import {
   getDriverAvailabilityStateEpoch,
   observeDriverTaskListForTracking,
+  readActiveDriverHeartbeatSnapshotSync,
   readDriverTrackingObservationBaseline,
   reconcileDriverTracking,
 } from "@/lib/driver-availability-tracking";
@@ -2121,6 +2122,12 @@ export default function TripScreen() {
         isProvisioned: isDriverIdentityProvisioned,
         cancelled: options?.cancelled,
         bestEffort: true,
+        fallbackDeps: {
+          stopHeartbeat: async () => {
+            await stopDriverLocationHeartbeat();
+          },
+          syncTaskHeartbeat: (task) => syncDriverLocationHeartbeat(task),
+        },
       });
 
       if (result.outcome === "stopped_unprovisioned") {
@@ -2956,10 +2963,14 @@ export default function TripScreen() {
       setDriverMapLocation(null);
       setLocationTrackingState("idle");
       setLocationTrackingMessage(null);
+      const hasRuntimeTrackedTask =
+        readActiveDriverHeartbeatSnapshotSync().trackedOrPendingTaskId !== null;
       if (
         (pendingTrackingRetryRef.current ||
           trackedTripTaskIdRef.current !== null ||
-          (identityReady && !loading)) &&
+          (identityReady &&
+            !loading &&
+            (!isDriverIdentityProvisioned() || hasRuntimeTrackedTask))) &&
         !hasActiveTripEndSync()
       ) {
         void syncTrackingAfterTripEnd({

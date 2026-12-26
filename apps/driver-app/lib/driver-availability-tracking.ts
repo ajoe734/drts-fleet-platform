@@ -94,6 +94,7 @@ export type ReconcileDriverTrackingOptions = {
   onShiftLookupError?: (error: unknown) => void | Promise<void>;
   bestEffort?: boolean;
   deps?: DriverAvailabilityTrackingDeps;
+  fallbackDeps?: DriverAvailabilityTrackingDeps;
 };
 
 export type ReconcileDriverTrackingOutcome =
@@ -125,6 +126,7 @@ export type SyncDriverAvailabilityTrackingOptions = {
   isProvisioned?: () => boolean;
   bestEffort?: boolean;
   deps?: DriverAvailabilityTrackingDeps;
+  fallbackDeps?: DriverAvailabilityTrackingDeps;
 };
 
 type HeartbeatModuleLike = {
@@ -210,6 +212,31 @@ function resolveFromAdapter(
   };
 }
 
+function mergeFallbackDeps(
+  resolved: DriverAvailabilityTrackingDeps,
+  fallbackDeps?: DriverAvailabilityTrackingDeps,
+): DriverAvailabilityTrackingDeps {
+  if (!fallbackDeps) {
+    return resolved;
+  }
+  return {
+    getActiveWorkState:
+      resolved.getActiveWorkState ?? fallbackDeps.getActiveWorkState,
+    getActiveTaskId: resolved.getActiveTaskId ?? fallbackDeps.getActiveTaskId,
+    getTrackedOrPendingTaskId:
+      resolved.getTrackedOrPendingTaskId ??
+      fallbackDeps.getTrackedOrPendingTaskId,
+    getMutationEpoch:
+      resolved.getMutationEpoch ?? fallbackDeps.getMutationEpoch,
+    stopHeartbeat: resolved.stopHeartbeat ?? fallbackDeps.stopHeartbeat,
+    syncOnlineAvailableHeartbeat:
+      resolved.syncOnlineAvailableHeartbeat ??
+      fallbackDeps.syncOnlineAvailableHeartbeat,
+    syncTaskHeartbeat:
+      resolved.syncTaskHeartbeat ?? fallbackDeps.syncTaskHeartbeat,
+  };
+}
+
 function hasInjectedTransportDeps(
   deps: DriverAvailabilityTrackingDeps = {},
 ): boolean {
@@ -232,15 +259,19 @@ async function loadHeartbeatModuleSafe(): Promise<HeartbeatModuleLike | null> {
 
 async function resolveAvailabilityDeps(
   deps: DriverAvailabilityTrackingDeps = {},
+  fallbackDeps?: DriverAvailabilityTrackingDeps,
 ): Promise<DriverAvailabilityTrackingDeps> {
   if (hasInjectedTransportDeps(deps)) {
     return deps;
   }
   if (registeredHeartbeatAdapter) {
-    return resolveFromAdapter(registeredHeartbeatAdapter, deps);
+    return mergeFallbackDeps(
+      resolveFromAdapter(registeredHeartbeatAdapter, deps),
+      fallbackDeps,
+    );
   }
   const mod = await loadHeartbeatModuleSafe();
-  return resolveFromAdapter(mod, deps);
+  return mergeFallbackDeps(resolveFromAdapter(mod, deps), fallbackDeps);
 }
 
 function readSnapshotFromDeps(
@@ -473,6 +504,7 @@ export async function reconcileDriverTracking(
     onShiftLookupError,
     bestEffort = false,
     deps = {},
+    fallbackDeps,
   } = options;
   let expectedMutationEpoch = options.expectedMutationEpoch ?? null;
 
@@ -487,8 +519,11 @@ export async function reconcileDriverTracking(
     const resolvedDeps = hasInjectedTransportDeps(deps)
       ? deps
       : registeredHeartbeatAdapter
-        ? resolveFromAdapter(registeredHeartbeatAdapter, deps)
-        : await resolveAvailabilityDeps(deps);
+        ? mergeFallbackDeps(
+            resolveFromAdapter(registeredHeartbeatAdapter, deps),
+            fallbackDeps,
+          )
+        : await resolveAvailabilityDeps(deps, fallbackDeps);
     const useSharedEndedState = !hasInjectedTransportDeps(deps);
 
     const stopForUnprovisioned =
