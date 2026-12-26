@@ -6246,7 +6246,7 @@ describe("TenantPartnerService stored tenant user changes", () => {
     await change("tenant_ops_admin");
     const seen = cached(service, "member")!;
     // Another instance, whose clock runs ahead, stored a later version.
-    stored.set("member", { ...seen, updatedAt: "2027-01-01T00:00:00.000Z" });
+    stored.set("member", { ...seen, updatedAt: "2037-01-01T00:00:00.000Z" });
     await expect(change("tenant_finance_admin")).rejects.toMatchObject({
       status: 409,
     });
@@ -6255,7 +6255,7 @@ describe("TenantPartnerService stored tenant user changes", () => {
 
     // Our clock is behind that one; the next version still comes after it.
     const next = await change("tenant_finance_admin");
-    expect(next.updatedAt).toBe("2027-01-01T00:00:00.001Z");
+    expect(next.updatedAt).toBe("2037-01-01T00:00:00.001Z");
   });
 
   it("applies the last-admin and self-elevation rules to the stored users", async () => {

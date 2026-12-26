@@ -31,6 +31,7 @@ from common import parse_iso_utc
 UNNAMED_LABEL = "com.docker.volume.anonymous"
 DEFAULTS: dict[str, Any] = {"min_age_hours": 24.0}
 _SHORT_ID = 12
+SIZE_PATTERN = r"[\d.]+[kMGT]?B"
 _UNITS = {"B": 1, "kB": 10 ** 3, "MB": 10 ** 6, "GB": 10 ** 9, "TB": 10 ** 12}
 
 
@@ -46,35 +47,41 @@ def docker_volume_settings(raw: Any) -> dict[str, Any]:
     return settings
 
 
-def _docker(*args: str, timeout: float = 60.0) -> subprocess.CompletedProcess[str]:
+def run_docker(*args: str, timeout: float = 60.0) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["docker", *args], capture_output=True, text=True, check=False, timeout=timeout)
 
 
-def _checked(result: subprocess.CompletedProcess[str]) -> str:
+def checked(result: subprocess.CompletedProcess[str]) -> str:
     if result.returncode != 0:
         raise RuntimeError(f"docker {' '.join(result.args[1:3])} failed: {result.stderr.strip()[:160]}")
     return result.stdout
 
 
+def parse_size(text: Any) -> int | None:
+    """Bytes from what Docker prints, such as `150.5MB`."""
+    match = re.fullmatch(r"([\d.]+)([kMGT]?B)", str(text or ""))
+    return int(float(match[1]) * _UNITS[match[2]]) if match else None
+
+
 def _unused_volumes() -> list[dict[str, Any]]:
-    names = _checked(_docker("volume", "ls", "--quiet", "--filter", "dangling=true")).split()
+    names = checked(run_docker("volume", "ls", "--quiet", "--filter", "dangling=true")).split()
     if not names:
         return []
-    result = _docker("volume", "inspect", *names)
+    result = run_docker("volume", "inspect", *names)
     # One that disappeared since the listing fails the call but not the others.
     if "no such volume" not in result.stderr.lower():
-        _checked(result)
+        checked(result)
     return json.loads(result.stdout)
 
 
 def _sizes() -> dict[str, int]:
     """Bytes by volume name. Docker measures every volume for this, which takes a while."""
-    listed = json.loads(_checked(_docker("system", "df", "-v", "--format", "{{json .Volumes}}", timeout=600.0)))
+    listed = json.loads(checked(run_docker("system", "df", "-v", "--format", "{{json .Volumes}}", timeout=600.0)))
     sizes: dict[str, int] = {}
     for volume in listed or []:
-        match = re.fullmatch(r"([\d.]+)([kMGT]?B)", str(volume.get("Size") or ""))
-        if match:
-            sizes[volume["Name"]] = int(float(match[1]) * _UNITS[match[2]])
+        size = parse_size(volume.get("Size"))
+        if size is not None:
+            sizes[volume["Name"]] = size
     return sizes
 
 
@@ -128,7 +135,7 @@ def sweep_docker_volumes(
                 keep("open_task")
                 continue
             if apply:
-                result = _docker("volume", "rm", name)
+                result = run_docker("volume", "rm", name)
                 refusal = result.stderr.strip()
                 if result.returncode != 0:
                     if "volume is in use" in refusal.lower():
