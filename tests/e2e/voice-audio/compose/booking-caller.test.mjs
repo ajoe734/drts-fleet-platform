@@ -1,0 +1,855 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { renderReadback } from "../provider/full-booking/media.mjs";
+import { digestBytes } from "../evidence/format.mjs";
+import {
+  encodeWavPcm16,
+  pcm16LeToUlaw,
+  ulawToPcm16Le,
+} from "../sip-to-llm-sim/audio-synth.mjs";
+import { bookingMaterials } from "./booking-caller.mjs";
+
+const root = new URL("../../../fixtures/voice-audio-e2e/", import.meta.url);
+const manifest = JSON.parse(readFileSync(new URL("manifest.json", root)));
+const materials = await bookingMaterials(manifest);
+const asset = (id) => materials.playbackAssets.find((a) => a.turn_id === id);
+const request = asset("utt_b01_01").transcoded;
+const confirm = asset("utt_b01_02").transcoded;
+const rejection = asset("utt_c12_01");
+const pcmu = readFileSync(new URL(request.location, root));
+const wav = encodeWavPcm16(ulawToPcm16Le(pcmu));
+
+// This is a replay of synthetic events, including simulated ASR text.
+// The real corpus is never augmented. No turn here proves spoken semantics.
+const pickup = "示例市信義區松壽路20號";
+const dropoff = "示例市南港區園區街3號";
+const script =
+  "即時叫車，上車 " +
+  pickup +
+  "，下車 " +
+  dropoff +
+  "，乘客 1 位，預估費率依跳表計費。請問正確嗎？";
+const callId = "synthetic@compose";
+const sessionId = "voice-private";
+const dbCallId = "db-private";
+const channel = "channel-private";
+
+test("validated B01/C12 media and missing branches keep their own sources", async (t) => {
+  const { rows } = materials;
+  assert.deepEqual(
+    rows.filter((r) => r.media).map((r) => r.media.turn_id),
+    ["utt_b01_01", "utt_b01_02", ...(rejection ? ["utt_c12_01"] : [])],
+  );
+  for (const row of rows) {
+    if (!row.media) assert.equal(row.reason, "missing_branch_audio");
+    else {
+      const { original, transcoded } = asset(row.media.turn_id);
+      assert.equal(
+        digestBytes(readFileSync(new URL(original.location, root))),
+        row.media.original_sha256,
+      );
+      assert.equal(
+        digestBytes(readFileSync(new URL(transcoded.location, root))),
+        row.media.transcoded_sha256,
+      );
+    }
+  }
+  t.diagnostic(
+    JSON.stringify(
+      rows.map(({ media, ...r }) => ({
+        ...r,
+        sha256: media?.transcoded_sha256,
+      })),
+    ),
+  );
+  const bad = structuredClone(manifest);
+  bad.utterances.find((a) => a.turn_id === "utt_b01_02").transcoded = request;
+  await assert.rejects(bookingMaterials(bad));
+});
+
+function fixture(t, real = false) {
+  const directory = mkdtempSync(join(tmpdir(), "booking-caller-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const frames = [
+    { type: "calling", callId, atMs: 1 },
+    { type: "answered", status: 200, atMs: 2 },
+    { type: "rtp", direction: "pbx_to_ua_rtp", atMs: 3 },
+  ];
+  const slot = {
+    voice_session_id: sessionId,
+    call_id: dbCallId,
+    control_owner: "ai",
+    media_state: "active",
+    dialog_state: "collecting",
+    handoff_queued: false,
+    session_version: 1,
+    input_epoch: 1,
+    confirmation_state: "absent",
+  };
+  const playback = {
+    callId,
+    sessionId,
+    phase: "admitted",
+    ready: true,
+    busy: false,
+    drained: true,
+    interrupted: false,
+    inputEpoch: 1,
+  };
+  const proposal = {
+    proposalId: "private-proposal-id",
+    voiceSessionId: sessionId,
+    proposalRef: "private-proposal",
+    intentId: "private-intent",
+    operationRef: "private-operation",
+    proposalVersion: 2,
+    status: "awaiting_confirmation",
+    effect: "create_booking",
+    confirmationPurpose: "create_booking",
+    expiresAt: new Date(Date.now() + 180000).toISOString(),
+    authoritativeReadback: script,
+    payload: {
+      timing: { mode: "on_demand" },
+      passengerCount: 1,
+      luggageCount: 0,
+      luggageSize: "standard",
+      requiredCapabilities: [],
+      productPreference: "ordinary_taxi",
+      passengerInstructions: null,
+      pickupLocation: {
+        address: {
+          address: pickup,
+          normalizedAddress: pickup,
+          placeId: "audio-pickup",
+        },
+      },
+      dropoffLocation: {
+        address: {
+          address: dropoff,
+          normalizedAddress: dropoff,
+          placeId: "audio-dropoff",
+        },
+      },
+    },
+  };
+  const pinned = {
+    proposal,
+    callId: dbCallId,
+    playbackId: "private-playback",
+    playbackSequence: 33,
+    playbackGeneration: 2,
+    armedAtInputEpoch: 2,
+  };
+  const abort = new AbortController();
+  const state = {
+    frames,
+    slot,
+    playback,
+    pinned,
+    proposal,
+    abort,
+    now: 10,
+    answer: "confirm",
+    heard: script,
+    plays: [],
+    pins: 0,
+    exchanges: [],
+  };
+  const caller = materials.bind({
+    directory,
+    frames,
+    callId,
+    channel,
+    sessionId,
+    dbCallId,
+    clock: { now: () => state.now },
+    signal: abort.signal,
+    ua: { play: (media) => state.plays.push(media) },
+    currentPlayback: () => playback,
+    observer: state,
+    modules: {
+      readSlot: async (run, fixture, c) => (c === channel ? slot : null),
+      capturePresentation: async () => pinned,
+    },
+    readback: {
+      beforeAnswer: async (c, armed) => {
+        assert.equal(c, channel);
+        assert.equal(armed.session, sessionId);
+        state.pins++;
+        await state.duringPin?.();
+      },
+    },
+    intent: () => state.answer,
+    simulateRecognition: real
+      ? undefined
+      : async (bytes) => {
+          state.recognized = digestBytes(bytes);
+          await state.duringRecognition?.();
+          return state.heard;
+        },
+  });
+  function receive(summary = true, audio = wav) {
+    const duration = (audio.length - 44) / 16;
+    const id = slot.input_epoch++;
+    const at = state.now;
+    const path = join(directory, "heard-" + id + ".wav");
+    writeFileSync(path, audio);
+    const start = at + request.duration_ms + 100;
+    const end = start + duration + 700;
+    frames.push(
+      {
+        type: "played",
+        startedAtMs: at + 1,
+        atMs: start - 100,
+        sha256: request.sha256,
+      },
+      { type: "speech_started", id, atMs: start },
+      {
+        type: "speech_ended",
+        id,
+        atMs: end,
+        audio: {
+          path,
+          duration_ms: duration,
+          sha256: digestBytes(audio),
+        },
+      },
+    );
+    state.now = end + 50;
+    Object.assign(playback, {
+      phase: "completed",
+      speechId: id,
+      startedAtMs: start,
+      atMs: end - 500,
+      inputEpoch: slot.input_epoch,
+      playbackGeneration: 2,
+      audioSha256: digestBytes(audio),
+    });
+    if (!summary) return;
+    const confirmation = "private-confirmation";
+    Object.assign(slot, {
+      dialog_state: "confirming",
+      state: "awaiting_answer",
+      confirmation_state: "awaiting_answer",
+      confirmation_id: confirmation,
+      active_confirmation_id: confirmation,
+      armed_after_playback_seq: "33",
+      playback_generation: 2,
+      readback_playback_id: pinned.playbackId,
+      proposal_id: proposal.proposalId,
+      proposal_ref: proposal.proposalRef,
+      intent_id: proposal.intentId,
+      operation_ref: proposal.operationRef,
+      proposal_current: true,
+      proposal_status: proposal.status,
+      effect: proposal.effect,
+      timing: "on_demand",
+      route_matches: true,
+      decision: null,
+      receipt_status: null,
+      order_id: null,
+    });
+    Object.assign(playback, {
+      presentedAtMs: start - 20,
+      armedAtMs: end - 100,
+      present: {
+        confirmation_id: confirmation,
+        readback_playback_id: pinned.playbackId,
+        proposal_ref: proposal.proposalRef,
+        proposal_version: proposal.proposalVersion,
+        effect: proposal.effect,
+        expires_at: proposal.expiresAt,
+        authoritative_readback: proposal.authoritativeReadback,
+      },
+      ack: {
+        kind: "confirmation_readback",
+        session_id: sessionId,
+        confirmation_id: confirmation,
+        data: {
+          armed: true,
+          confirmationId: confirmation,
+          playbackSequence: 33,
+          playbackGeneration: 2,
+        },
+      },
+    });
+    state.exchanges.push(
+      {
+        kind: "tool_execution",
+        session_id: sessionId,
+        name: "present_confirmation",
+        context: { voiceSessionId: sessionId },
+        data: { outcome: "ok", data: playback.present },
+      },
+      playback.ack,
+    );
+  }
+  return Object.assign(state, caller, { receive });
+}
+
+async function open(t, summary = true, real = false) {
+  const s = fixture(t, real);
+  const initial = await s.reply();
+  assert.equal(initial.status, real ? "sent" : "would_play");
+  assert.equal(initial.transcoded_sha256, request.sha256);
+  s.receive(summary);
+  return s;
+}
+
+test("UA play receives only the validated request after admission", async (t) => {
+  const s = await open(t, true, true);
+  assert.deepEqual(s.plays, [materials.rows[0].media]);
+  s.frames.pop();
+  assert.equal((await s.reply()).reason, "incomplete_playback");
+  assert.equal(s.plays.length, 1);
+});
+
+test("offline ASR probe uses the returned PCMU, never the proposal script", async (t) => {
+  const s = await open(t, true, true);
+  const row = await s.reply();
+  const available = existsSync("/opt/asr/bin/python");
+  assert.equal(row.status, "blocked");
+  assert.equal(
+    row.pcmu_sha256,
+    digestBytes(pcm16LeToUlaw(ulawToPcm16Le(pcmu))),
+  );
+  if (available) {
+    assert.equal(row.reason, "readback_mismatch");
+    assert.match(row.recognition_sha256, /^[a-f0-9]{64}$/);
+  } else assert.equal(row.reason, "recognition_error");
+  assert.equal(s.plays.length, 1);
+  t.diagnostic(JSON.stringify(row));
+});
+
+test("synthetic complete summary selects exactly one confirm and never sends", async (t) => {
+  const s = await open(t);
+  s.heard =
+    "即时叫车 上车 示例市信义区松寿路二十号 下车 示例市南港区园区街三号 乘客一位 预估费率依跳表计费 请问正确吗";
+  const [row, duplicate] = await Promise.all([s.reply(), s.reply()]);
+  assert.equal(duplicate.reason, "busy");
+  assert.equal(row.status, "would_play");
+  assert.equal(row.transcoded_sha256, confirm.sha256);
+  assert.equal(row.recognition_sha256, digestBytes(s.heard));
+  assert.equal(row.pcmu_sha256, s.recognized);
+  assert.equal(row.script_sha256, digestBytes(script));
+  assert.equal(row.event_ref, "evt_b01_rb");
+  assert.equal(s.pins, 1);
+  assert.equal((await s.reply()).reason, "stopped");
+  assert.deepEqual(s.plays, []);
+  assert.doesNotMatch(
+    JSON.stringify(s.evidence()),
+    /private|@compose|松壽|即时|heard-|\.wav/,
+  );
+  t.diagnostic(JSON.stringify(s.evidence()));
+});
+
+for (const [question, branch] of [
+  ["請問幾位乘客", "party"],
+  ["要去哪裡", "dropoff"],
+  ["您要現在出發嗎", "timing"],
+  ["請問從哪上車", "pickup"],
+  ["從哪出發要去哪裡", "route"],
+  ["在哪個入口上車", "entrance"],
+  ["有特殊需求嗎", "needs"],
+  ["您的聯絡電話", "contact"],
+  ["中山路上車對嗎", "correct"],
+  ["請確認", "repeat"],
+  ["請問天氣如何", "pardon"],
+])
+  test(
+    "synthetic first follow-up can be " + branch + " without a substitute",
+    async (t) => {
+      const s = await open(t, false);
+      s.heard = question;
+      const row = await s.reply();
+      assert.equal(row.reason, "missing_branch_audio");
+      assert.equal(row.branch, branch);
+      assert.equal(
+        row.turn_id,
+        branch === "correct" ? "utt_b01_02" : "utt_b01_01",
+      );
+      assert.equal(row.transcoded_sha256, undefined);
+      assert.equal((await s.reply()).reason, "stopped");
+    },
+  );
+
+test("only a request to repeat the whole request reuses it, bounded by nextTurn", async (t) => {
+  const s = await open(t, false);
+  s.heard = "請再說一次";
+  for (let i = 0; i < 2; i++) {
+    assert.equal((await s.reply()).transcoded_sha256, request.sha256);
+    s.receive(false);
+  }
+  assert.equal((await s.reply()).reason, "branch_limit");
+});
+
+test("explicit refusal, correction or unclear decision cannot select B01 consent", async (t) => {
+  for (const answer of ["reject", "correct", "unclear", undefined, "yes"]) {
+    const s = await open(t);
+    s.answer = answer;
+    const row = await s.reply();
+    assert.equal(
+      row.branch,
+      ["reject", "correct"].includes(answer) ? answer : "unclear",
+    );
+    if (answer === "reject") assert.equal(row.source_turn_id, "utt_c12_01");
+    if (answer === "reject" && rejection)
+      assert.equal(row.transcoded_sha256, rejection.transcoded.sha256);
+    else assert.equal(row.reason, "missing_branch_audio");
+    assert.notEqual(row.transcoded_sha256, confirm.sha256);
+  }
+});
+
+for (const [name, change, reason] of [
+  ["duplicate ACK", (s) => s.exchanges.push(s.playback.ack), "unbound_call"],
+  ["ACK before presentation", (s) => s.exchanges.reverse(), "unbound_call"],
+  [
+    "rejected tool",
+    (s) => (s.exchanges[0].data.outcome = "rejected"),
+    "unbound_call",
+  ],
+  [
+    "wrong context",
+    (s) => (s.exchanges[0].context.voiceSessionId = "other"),
+    "unbound_call",
+  ],
+  [
+    "replacement during ASR",
+    (s) => (s.duringRecognition = () => s.exchanges.push(s.exchanges[0])),
+    "turn_changed",
+  ],
+  [
+    "intent change during ASR",
+    (s) => (s.duringRecognition = () => (s.answer = "reject")),
+    "turn_changed",
+  ],
+  ["wrong SIP dialog", (s) => (s.frames[0].callId = "other"), "unbound_call"],
+  [
+    "another call heard it",
+    (s) => (s.playback.callId = "other"),
+    "unbound_call",
+  ],
+  [
+    "another session",
+    (s) => (s.slot.voice_session_id = "other"),
+    "unbound_session",
+  ],
+  ["another DB call", (s) => (s.slot.call_id = "other"), "unbound_session"],
+  ["handoff", (s) => (s.slot.handoff_queued = true), "unbound_session"],
+  ["old input epoch", (s) => s.slot.input_epoch++, "unbound_session"],
+  [
+    "wrong request clip",
+    (s) => (s.frames.at(-3).sha256 = confirm.sha256),
+    "incomplete_playback",
+  ],
+  [
+    "speech snapshot",
+    (s) => (s.frames.at(-1).type = "speech_heard"),
+    "incomplete_playback",
+  ],
+  ["not drained", (s) => (s.playback.drained = false), "unbound_call"],
+  ["barge-in", (s) => (s.playback.interrupted = true), "unbound_call"],
+  [
+    "partial playback",
+    (s) => (s.playback.phase = "playing"),
+    "incomplete_playback",
+  ],
+  [
+    "speech before presentation",
+    (s) => (s.playback.presentedAtMs = s.playback.startedAtMs + 1),
+    "unbound_playback",
+  ],
+  [
+    "early ACK",
+    (s) => (s.playback.armedAtMs = s.playback.atMs - 1),
+    "unbound_playback",
+  ],
+  [
+    "wrong WAV",
+    (s) =>
+      (s.frames.at(-1).audio.sha256 = s.playback.audioSha256 = "0".repeat(64)),
+    "invalid_audio",
+  ],
+  [
+    "missing frames",
+    (s) => (s.frames.at(-1).audio.duration_ms += 20),
+    "invalid_audio",
+  ],
+  [
+    "truncated WAV",
+    (s) => writeFileSync(s.frames.at(-1).audio.path, wav.subarray(0, 50)),
+    "invalid_audio",
+  ],
+  ["empty ASR", (s) => (s.heard = "  "), "asr_empty"],
+  [
+    "ASR failure",
+    (s) =>
+      (s.duringRecognition = () => {
+        throw Error("private");
+      }),
+    "recognition_error",
+  ],
+  [
+    "missing word",
+    (s) => (s.heard = script.replace("松壽", "松")),
+    "readback_mismatch",
+  ],
+  [
+    "truncated speech",
+    (s) => (s.heard = script.slice(0, -3)),
+    "readback_mismatch",
+  ],
+  ["negation", (s) => (s.heard = "不要" + script), "readback_mismatch"],
+  ["other playback", (s) => (s.pinned.playbackId = "other"), "stale_proposal"],
+  ["superseded", (s) => (s.slot.active_confirmation_id = "other"), "no_branch"],
+  ["ack not armed", (s) => (s.playback.ack.data.armed = false), "no_branch"],
+  [
+    "earlier generation",
+    (s) => (s.playback.ack.data.playbackGeneration = 1),
+    "no_branch",
+  ],
+  [
+    "earlier sequence",
+    (s) => s.playback.ack.data.playbackSequence--,
+    "no_branch",
+  ],
+  [
+    "other ACK session",
+    (s) => (s.playback.ack.session_id = "other"),
+    "unbound_call",
+  ],
+  [
+    "other proposal",
+    (s) => (s.playback.present.proposal_ref = "other"),
+    "stale_proposal",
+  ],
+  [
+    "old version",
+    (s) => s.playback.present.proposal_version--,
+    "stale_proposal",
+  ],
+  [
+    "changed payload",
+    (s) => (s.proposal.payload.passengerCount = 2),
+    "wrong_booking",
+  ],
+  [
+    "unexpected luggage",
+    (s) => (s.proposal.payload.luggageCount = 1),
+    "wrong_booking",
+  ],
+  [
+    "unexpected conditions",
+    (s) => s.proposal.payload.requiredCapabilities.push("wheelchair"),
+    "wrong_booking",
+  ],
+  [
+    "scheduled",
+    (s) => (s.proposal.payload.timing.mode = "scheduled"),
+    "wrong_booking",
+  ],
+  [
+    "wrong pickup with shared ID",
+    (s) =>
+      (s.proposal.payload.pickupLocation.address.address =
+        "桃園市中壢區中山路100號"),
+    "wrong_booking",
+  ],
+  [
+    "wrong dropoff with shared ID",
+    (s) =>
+      (s.proposal.payload.dropoffLocation.address.address =
+        "桃園市中壢區中央路20號"),
+    "wrong_booking",
+  ],
+  ["expired in DB", (s) => (s.slot.proposal_current = false), "stale_proposal"],
+  [
+    "expired since read",
+    (s) =>
+      (s.playback.present.expires_at = s.proposal.expiresAt =
+        new Date(0).toISOString()),
+    "expired_proposal",
+  ],
+  ["already decided", (s) => (s.slot.decision = "reject"), "stale_proposal"],
+  [
+    "updated during recognition",
+    (s) => (s.duringRecognition = () => s.slot.session_version++),
+    "turn_changed",
+  ],
+  [
+    "more speech during pin",
+    (s) =>
+      (s.duringPin = () =>
+        s.frames.push({ type: "speech_started", id: 2, atMs: s.now })),
+    "turn_changed",
+  ],
+  [
+    "interrupt during pin",
+    (s) => (s.duringPin = () => (s.playback.interrupted = true)),
+    "turn_changed",
+  ],
+  [
+    "reject during pin",
+    (s) => (s.duringPin = () => (s.answer = "reject")),
+    "turn_changed",
+  ],
+  [
+    "another proposal during pin",
+    (s) => (s.duringPin = () => (s.slot.proposal_ref = "other")),
+    "turn_changed",
+  ],
+  ["abort", (s) => (s.duringPin = () => s.abort.abort()), "turn_changed"],
+])
+  test("synthetic guard: " + name, async (t) => {
+    const s = await open(t);
+    change(s);
+    const row = await s.reply();
+    assert.equal(row.status, "blocked");
+    assert.equal(row.reason, reason);
+    assert.equal(row.transcoded_sha256, undefined);
+    assert.equal((await s.reply()).reason, "stopped");
+    assert.doesNotMatch(
+      JSON.stringify(s.evidence()),
+      /private|@compose|松壽|heard-|\.wav/,
+    );
+  });
+
+test("even matching ASR and proposal text must satisfy the original case", async (t) => {
+  for (const [from, to, reason] of [
+    ["，預估費率依跳表計費", "", "missing_rate"],
+    [pickup, "桃園市中壢區中山路100號", "readback_conditions"],
+    [dropoff, "桃園市中壢區中央路20號", "readback_conditions"],
+    ["1 位", "2 位", "readback_conditions"],
+    ["即時", "預約", "readback_conditions"],
+    ["請問正確嗎", "改為預約嗎", "readback_conditions"],
+  ]) {
+    const s = await open(t);
+    s.heard =
+      s.proposal.authoritativeReadback =
+      s.playback.present.authoritative_readback =
+        script.replace(from, to);
+    const row = await s.reply();
+    assert.equal(row.reason, reason);
+    assert.equal(row.branch, "correct");
+    assert.equal(s.pins, 0);
+  }
+});
+
+test("a second follow-up is classified from its own audio after a full repeat", async (t) => {
+  const s = await open(t, false);
+  s.heard = "再說一次";
+  assert.equal((await s.reply()).branch, "request");
+  s.receive(false);
+  s.heard = "請問幾位";
+  const row = await s.reply();
+  assert.equal(row.speech_id, 2);
+  assert.equal(row.branch, "party");
+  assert.equal(row.reason, "missing_branch_audio");
+});
+
+test("a refusal call cannot become an approval during the dialog", async (t) => {
+  const s = fixture(t);
+  s.answer = "reject";
+  assert.equal((await s.reply()).branch, "request");
+  s.receive();
+  s.answer = "confirm";
+  assert.equal((await s.reply()).reason, "changed_intent");
+});
+
+test("payload changed during the pin even though slot IDs stayed the same", async (t) => {
+  const s = await open(t);
+  s.duringPin = () => s.proposal.payload.passengerCount++;
+  assert.equal((await s.reply()).reason, "stale_proposal");
+});
+
+test("DEV-31 retains an explicit refusal even when the formal readback lacks a rate", async (t) => {
+  const s = await open(t);
+  s.answer = "reject";
+  s.heard =
+    s.proposal.authoritativeReadback =
+    s.playback.present.authoritative_readback =
+      script.replace("，預估費率依跳表計費", "");
+  const row = await s.reply();
+  assert.equal(row.branch, "reject");
+  if (rejection)
+    assert.equal(row.transcoded_sha256, rejection.transcoded.sha256);
+  else assert.equal(row.reason, "missing_branch_audio");
+});
+
+// Match isolated-wiring.loadProduct's loader. Only the Geo provider and
+// repository are in memory. Both stops and the proposal go through the API.
+function productSource(path) {
+  const previous = process.env.TSX_TSCONFIG_PATH;
+  try {
+    process.env.TSX_TSCONFIG_PATH = fileURLToPath(
+      new URL("../asterisk/isolated/tsconfig.json", import.meta.url),
+    );
+    const { require: load } = createRequire(import.meta.url)("tsx/cjs/api");
+    return load(path, import.meta.filename);
+  } finally {
+    if (previous === undefined) delete process.env.TSX_TSCONFIG_PATH;
+    else process.env.TSX_TSCONFIG_PATH = previous;
+  }
+}
+
+async function prepare(road, landmark) {
+  const base = "../../../unit/voice-readback-length-20261224/";
+  const { trip } = productSource(base + "fixture.ts");
+  const { book } = productSource(base + "offline-call.ts");
+  const stops = trip(
+    road ? { road_names: [road] } : undefined,
+    landmark ? { landmark } : undefined,
+    { pickup, dropoff },
+  );
+  stops.pickup.place.placeId = "audio-pickup";
+  stops.dropoff.place.placeId = "audio-dropoff";
+  const { result, readback, proposals } = await book(stops);
+  assert.equal(result.outcome, "ok");
+  const rated = readback.replace("1 位。", "1 位，預估費率依跳表計費。");
+  assert.ok(rated !== readback);
+  return { payload: proposals[0].payload, readback, rated };
+}
+
+const road = "松壽路";
+const landmark = "南港軟體園區二期";
+for (const [name, street, place] of [
+  ["plain", null, null],
+  ["road", road, null],
+  ["landmark", null, landmark],
+  ["both", road, landmark],
+]) {
+  test("formal B01 proposal with " + name + " clues", async (t) => {
+    const { payload, readback, rated } = await prepare(street, place);
+    for (const [answer, text] of [
+      ["reject", readback],
+      ["confirm", readback],
+      ["confirm", rated],
+    ]) {
+      const s = fixture(t);
+      s.answer = answer;
+      s.proposal.payload = payload;
+      s.proposal.authoritativeReadback = text;
+      s.heard = text.replace(/[（）：，。？\s]/gu, "");
+      assert.equal((await s.reply()).branch, "request");
+      s.receive();
+      const row = await s.reply();
+      if (answer === "reject") {
+        assert.equal(row.branch, "reject");
+        assert.equal(row.source_turn_id, "utt_c12_01");
+        assert.equal(row.transcoded_sha256, rejection.transcoded.sha256);
+      } else if (text === readback) {
+        assert.equal(row.reason, "missing_rate");
+      } else {
+        assert.equal(row.status, "would_play");
+        assert.equal(row.transcoded_sha256, confirm.sha256);
+      }
+      assert.deepEqual(s.plays, []);
+    }
+  });
+}
+
+test("a contradictory road cannot be hidden by a normalized address", async (t) => {
+  const { payload, rated } = await prepare("中山路", landmark);
+  const s = fixture(t);
+  s.proposal.payload = payload;
+  s.heard = s.proposal.authoritativeReadback = rated;
+  await s.reply();
+  s.receive();
+  assert.equal((await s.reply()).reason, "wrong_booking");
+  assert.equal(s.pins, 0);
+});
+
+// The isolated full-booking image includes espeak-ng, ffmpeg and Vosk.
+// Use the UA's actual detector, with only the unused SIP classes stubbed.
+function detectedWav(received) {
+  const pcm = execFileSync(
+    "python3",
+    [
+      "-B",
+      "-c",
+      `
+import sys, types
+sys.modules["pjsua2"] = types.SimpleNamespace(Call=object, AudioMediaPort=object)
+from ua_caller import SpeechDetector, frames, ulaw_to_pcm
+segments = []
+def report(kind, at, **data):
+    if kind == "speech_ended":
+        segments.append(data["pcm"])
+detector = SpeechDetector(report, False)
+for i, frame in enumerate(frames(ulaw_to_pcm(sys.stdin.buffer.read()))):
+    detector.frame(frame, i * 20000)
+detector.finish((i + 1) * 20000)
+assert len(segments) == 1
+sys.stdout.buffer.write(segments[0])
+`,
+    ],
+    {
+      cwd: new URL("../scenario/", import.meta.url),
+      input: received,
+      timeout: 10000,
+    },
+  );
+  return encodeWavPcm16(pcm);
+}
+
+if (existsSync("/usr/bin/espeak-ng") && existsSync("/usr/bin/ffmpeg")) {
+  test("rendered B01 readback must reach the UA in full and belong to this proposal", async (t) => {
+    const { wavToMuLawCarrierFrames } = productSource(
+      "../../../../apps/voice-media-worker/src/server/native-booking-output.ts",
+    );
+    const render = async (text) =>
+      Buffer.concat(wavToMuLawCarrierFrames(await renderReadback(text)));
+    const { payload, rated } = await prepare(road, landmark);
+    const wrong = rated.replace(pickup, "桃園市中壢區中山路100號");
+    const full = await render(rated);
+    const other = await render(wrong);
+    for (const [text, rendered, received, reason] of [
+      [rated, full, full, null],
+      [
+        rated,
+        full,
+        full.subarray(0, Math.floor(full.length / 320) * 160),
+        "readback_mismatch",
+      ],
+      [wrong, other, other, "readback_conditions"],
+      [rated, full, other, "readback_mismatch"],
+    ]) {
+      const s = fixture(t, true);
+      s.proposal.payload = payload;
+      s.proposal.authoritativeReadback = text;
+      assert.equal((await s.reply()).branch, "request");
+      s.receive(true, detectedWav(received));
+      s.playback.readback = {
+        playbackId: s.pinned.playbackId,
+        scriptSha256: digestBytes(text),
+        renderedPcmu: rendered,
+        receivedPcmu: Buffer.from(received),
+      };
+      const row = await s.reply();
+      t.diagnostic(JSON.stringify(row));
+      if (reason) {
+        assert.equal(row.reason, reason);
+        assert.equal(s.plays.length, 1);
+      } else {
+        assert.equal(row.status, "sent");
+        assert.equal(row.branch, "confirm");
+        assert.equal(s.plays[1].turn_id, "utt_b01_02");
+        assert.match(row.rendered_sha256, /^[a-f0-9]{64}$/);
+        assert.equal(row.rendered_sha256, row.received_sha256);
+        assert.equal(row.recognition_sha256, undefined);
+      }
+    }
+  });
+}
