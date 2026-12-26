@@ -206,7 +206,11 @@ describe.skipIf(!connectionString)(
       targetPool: InstanceType<typeof Pool>,
       targetRepo: VoiceBookingRepository,
       targetOrders: OwnedMobilityRepository,
-      options?: { taskRef?: string; operationRef?: string; includeDraftZero?: boolean },
+      options?: {
+        taskRef?: string;
+        operationRef?: string;
+        includeDraftZero?: boolean;
+      },
     ) {
       fault = undefined;
       await targetPool.query(
@@ -396,7 +400,8 @@ describe.skipIf(!connectionString)(
 
         const a06Database = {
           isEnabled: () => true,
-          query: (sql: string, values?: unknown[]) => a06Pool!.query(sql, values),
+          query: (sql: string, values?: unknown[]) =>
+            a06Pool!.query(sql, values),
           connect: () => a06Pool!.connect(),
         } as unknown as DatabaseService;
         const a06Repo = new VoiceBookingRepository(a06Database);
@@ -511,9 +516,9 @@ describe.skipIf(!connectionString)(
           legacySession.request.voiceSessionId,
           "order",
         );
-        expect(backfilledLinks.some((l) => l.resourceRef === executed.orderId)).toBe(
-          true,
-        );
+        expect(
+          backfilledLinks.some((l) => l.resourceRef === executed.orderId),
+        ).toBe(true);
 
         const postIndexes = await a06Pool.query<{ indexname: string }>(
           `SELECT indexname FROM pg_indexes
@@ -678,8 +683,13 @@ describe.skipIf(!connectionString)(
         expect(retryTask.created).toBe(false);
         expect(retryTask.taskRef).toBe(firstTask.taskRef);
 
-        const payloadJson = JSON.stringify({ effect: item.effect, step: "dedup" });
-        const payloadHash = createHash("sha256").update(payloadJson).digest("hex");
+        const payloadJson = JSON.stringify({
+          effect: item.effect,
+          step: "dedup",
+        });
+        const payloadHash = createHash("sha256")
+          .update(payloadJson)
+          .digest("hex");
         const proposalInput = {
           proposalRef,
           taskRef: firstTask.taskRef,
@@ -995,7 +1005,9 @@ describe.skipIf(!connectionString)(
       // Barrier 2: crash after durable accept commit, BEFORE ops.phase1_owned_orders insert -> recovery converges to 1 order
       const f2 = await seedConfirmedBookingFixture(pool, repository, orders);
       const acc2 = await f2.accept();
-      fault = { matches: (sql) => sql.includes("INSERT INTO ops.phase1_owned_orders") };
+      fault = {
+        matches: (sql) => sql.includes("INSERT INTO ops.phase1_owned_orders"),
+      };
       await expect(f2.runner.execute(acc2.commandId)).rejects.toThrow(
         "injected connection loss before write",
       );
@@ -1156,10 +1168,9 @@ describe.skipIf(!connectionString)(
       const currentSession = await sessionRepository.findSessionById(
         f.request.voiceSessionId,
       );
-      const latestSnapshot =
-        await sessionRepository.findLatestDialogueSnapshot(
-          f.request.voiceSessionId,
-        );
+      const latestSnapshot = await sessionRepository.findLatestDialogueSnapshot(
+        f.request.voiceSessionId,
+      );
       const preservedReceipt = await repository.findReceiptByActionKey(
         f.authority.brandId,
         f.callId,
