@@ -399,6 +399,8 @@ export function createLiveObservationBridge({
         outputFencedEmitted: false,
         // Digests of what was played before the output was dropped.
         oldOutput: new Set(),
+        // How often this call's queued output was dropped.
+        flushes: 0,
         // The provider's responses seen so far on the conversation.
         knownResponses: new Set(),
         // The provider began to answer what the caller interrupted with.
@@ -1060,7 +1062,9 @@ export function createLiveObservationBridge({
     }) {
       const targetCaseId = caseId ?? activeCaseId;
       const audible = typeof rms === "number" && rms >= AUDIBLE_RMS_THRESHOLD;
-      if (!targetCaseId || !(audible || parts?.includes(true))) return;
+      // A sound may be heard across two chunks that are both quiet as a whole.
+      const heard = audible || parts?.includes(true) || digests.length > 0;
+      if (!targetCaseId || !heard) return;
       const state = ensureCase(targetCaseId);
       if (
         connectionId &&
@@ -1161,6 +1165,7 @@ export function createLiveObservationBridge({
         return;
       }
       if (ariObs.kind !== "external_media_flush") return;
+      state.flushes += 1;
       state.readback = state.readback === "given" ? "playing" : null;
       // The worker also flushes before it reads a confirmation aloud. That
       // flush makes room for new output and says nothing about the old one.
@@ -1243,6 +1248,14 @@ export function createLiveObservationBridge({
     /** What is played now is the API's own text, not the provider's voice. */
     isReadbackPlaying(caseId) {
       return caseState.get(caseId)?.readback === "playing";
+    },
+
+    /**
+     * Changes whenever what is played next does not continue what was played
+     * before: the output was dropped, or a readback begins or is over.
+     */
+    outputStretch(caseId) {
+      return `${caseState.get(caseId)?.flushes}:${this.isReadbackPlaying(caseId)}`;
     },
 
     hasTerminalReceipt(caseId) {

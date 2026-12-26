@@ -46,8 +46,9 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { runInThisContext } from "node:vm";
 import { hashOpaqueId } from "../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import {
-  audibleDigests,
   audibleParts,
+  confirmationReadbackGap,
+  createSoundRecogniser,
   createVaR06SignalRouter,
   runVaR05ReactiveCaller,
   sendAbortableAudioFrames,
@@ -501,7 +502,11 @@ test("VA-R05 may start only when every condition of its call is met", async () =
     asked += 1;
     return { ...admitted, session: "session" };
   };
-  const openai = { provider: "openai_realtime", admitCall };
+  const openai = {
+    provider: "openai_realtime",
+    readbackGap: null,
+    admitCall,
+  };
   assert.equal(hostedR05Database({ serviceFile: "/absent" }), null);
   assert.equal(
     await checkR05Readiness({ ...openai, database: null }),
@@ -515,6 +520,14 @@ test("VA-R05 may start only when every condition of its call is met", async () =
       database: database([]),
     }),
     "provider_responses_not_named",
+  );
+  assert.equal(
+    await checkR05Readiness({
+      ...openai,
+      readbackGap: "confirmation_readback_not_reserved",
+      database: database([]),
+    }),
+    "confirmation_readback_not_reserved",
   );
   assert.equal(opened, 0);
 
@@ -754,6 +767,19 @@ test("once the output was dropped, nothing may be heard before the provider answ
       (on) => (fenced(on), on.audio(0.002, [false, true])),
     ],
     ["silence", 0, (on) => (fenced(on), on.audio(0.002, [false, false]))],
+    ...[
+      ["old", 1],
+      ["new", 0],
+    ].map(([sound, broken]) => [
+      `a ${sound} sound that goes on from one quiet chunk to the next`,
+      broken,
+      (on) => (
+        on.audio(0.002, [false], "own", "old"),
+        fenced(on),
+        answers(on),
+        on.audio(0.002, [false], "own", sound)
+      ),
+    ]),
     [
       "output of another call",
       0,
@@ -1029,18 +1055,157 @@ test("the provider's voice may not exceed what was reserved for it, and a readba
   router.dispose();
 });
 
-test("a sound is recognised by its full parts that can be heard", () => {
-  const quiet = new Uint8Array(160).fill(0xff);
-  const other = Uint8Array.from(sounding(), (byte) => byte ^ 1);
-  const [sound] = audibleDigests(sounding());
-  assert.ok(sound);
-  assert.notEqual(audibleDigests(other)[0], sound);
-  assert.deepEqual(
-    audibleDigests(
-      Buffer.concat([other, quiet, sounding(), sounding().subarray(0, 40)]),
-    ),
-    [audibleDigests(other)[0], sound],
+/** A sound that never repeats itself, unlike a tone. */
+const noise = (ms, seed = 1) => {
+  let state = seed;
+  return Uint8Array.from({ length: ms * 8 }, () => {
+    state = (state * 48_271) % 2_147_483_647;
+    // Loud, of either sign.
+    return (state & 0x80) | (state % 0x40);
+  });
+};
+const cut = (sound, bytes) =>
+  Array.from({ length: Math.ceil(sound.length / bytes) }, (_, i) =>
+    sound.subarray(i * bytes, (i + 1) * bytes),
   );
+
+test("a sound is recognised wherever it starts and however it is cut", () => {
+  const LINE = { connectionId: "own", stretch: "first" };
+  /** Every digest of what comes in these chunks. */
+  const digestsOf = (chunks, recognise = createSoundRecogniser()) =>
+    chunks.flatMap((chunk) => recognise(LINE, chunk));
+  const quiet = (bytes) => new Uint8Array(bytes).fill(0xff);
+  const sound = noise(200);
+  const known = new Set(digestsOf([sound]));
+  // One from each sample on, as long as 20ms of it are left.
+  assert.equal(known.size, sound.length - 159);
+
+  for (const bytes of [1, 7, 80, 160, 161, 1_600]) {
+    assert.deepEqual(digestsOf(cut(sound, bytes)), [...known], `${bytes}`);
+  }
+  assert.deepEqual(digestsOf([sound.subarray(0, 40), sound.subarray(40)]), [
+    ...known,
+  ]);
+  for (const lead of [1, 40, 80, 159, 160]) {
+    const late = Buffer.concat([quiet(lead), sound, quiet(160)]);
+    const digests = new Set(digestsOf(cut(late, 160)));
+    for (const digest of known) assert.ok(digests.has(digest), `${lead}`);
+  }
+  // No more than 20ms of it, out of the middle.
+  const [short, ...more] = digestsOf([sound.subarray(333, 493)]);
+  assert.ok(known.has(short));
+  assert.deepEqual(more, []);
+
+  // Not another sound, nothing that is shorter, and nothing that is silent.
+  const others = digestsOf(cut(noise(200, 2), 80));
+  assert.equal(others.length, known.size);
+  assert.ok(!others.some((digest) => known.has(digest)));
+  assert.deepEqual(digestsOf([sound.subarray(0, 159)]), []);
+  assert.deepEqual(digestsOf([quiet(400), quiet(400)]), []);
+
+  // What another connection plays, or what follows once the output was
+  // dropped, does not continue it.
+  for (const change of [{ connectionId: "other" }, { stretch: "second" }]) {
+    const recognise = createSoundRecogniser();
+    assert.deepEqual(recognise(LINE, sound.subarray(0, 159)), []);
+    assert.deepEqual(
+      recognise({ ...LINE, ...change }, sound.subarray(159, 318)),
+      [],
+    );
+  }
+  // Meanwhile the other one's sound does not get in between either.
+  const recognise = createSoundRecogniser();
+  assert.deepEqual(
+    cut(sound, 80).flatMap((chunk) => {
+      recognise({ ...LINE, connectionId: "other" }, noise(20, 3));
+      return recognise(LINE, chunk);
+    }),
+    [...known],
+  );
+});
+
+test("what is played next continues the sound, unless output was dropped or a readback begins or ends", () => {
+  const bridge = createLiveObservationBridge({ now: () => 1, startedAtMs: 0 });
+  bridge.beginCase(CASE_ID);
+  bridge.onMediaConnected({ caseId: CASE_ID, connectionId: "own" });
+  const present = {
+    case_id: CASE_ID,
+    kind: "tool_execution",
+    tool_name: "present_confirmation",
+  };
+  const flush = (connection_id = "own") =>
+    bridge.onAriObservation({ kind: "external_media_flush", connection_id });
+  const seen = new Set();
+  let current;
+  for (const [happens, isNew] of [
+    [() => {}, true],
+    [() => flush("other"), false],
+    [() => flush(), true],
+    [() => flush(), true],
+    [() => bridge.onApiRequest(present), false],
+    [
+      () =>
+        bridge.onApiObservation({
+          ...present,
+          status_code: 201,
+          outcome: "ok",
+        }),
+      false,
+    ],
+    // The readback begins, and is over.
+    [() => flush(), true],
+    [
+      () =>
+        bridge.onApiRequest({
+          case_id: CASE_ID,
+          kind: "confirmation_readback",
+        }),
+      true,
+    ],
+  ]) {
+    happens();
+    const stretch = bridge.outputStretch(CASE_ID);
+    if (!isNew) assert.equal(stretch, current);
+    else assert.ok(!seen.has(stretch), stretch);
+    seen.add((current = stretch));
+  }
+});
+
+test("a confirmation may be read aloud only at a cost that is reserved", () => {
+  const url = "http://127.0.0.1:8081/speech";
+  const env = {
+    VOICE_CONFIRMATION_READBACK_MODE: "tts_only",
+    VOICE_CONFIRMATION_TTS_URL: url,
+  };
+  assert.equal(confirmationReadbackGap(env), null);
+  assert.equal(
+    confirmationReadbackGap({
+      VOICE_CONFIRMATION_READBACK_MODE: " TTS_ONLY ",
+      VOICE_CONFIRMATION_TTS_URL: ` ${url} `,
+    }),
+    null,
+  );
+  for (const change of [
+    ...["native_duplex", "auto", "", undefined, "disabled", "other"].map(
+      (mode) => ({ VOICE_CONFIRMATION_READBACK_MODE: mode }),
+    ),
+    ...[
+      undefined,
+      "",
+      "speech",
+      "https://api.openai.com/v1/audio/speech",
+      "https://texttospeech.googleapis.com/v1/text:synthesize",
+      "http://127.0.0.1.example.com/speech",
+      "http://127.0.0.1@example.com/speech",
+      "http://10.0.0.1/speech",
+    ].map((address) => ({ VOICE_CONFIRMATION_TTS_URL: address })),
+  ]) {
+    assert.equal(
+      confirmationReadbackGap({ ...env, ...change }),
+      "confirmation_readback_not_reserved",
+      JSON.stringify(change),
+    );
+  }
 });
 
 test("output is heard only while it is played, not while it is queued or pauses", async () => {
@@ -1253,7 +1418,7 @@ function loadProduct() {
     `
       export { createJourneyHarness } from "./tests/integration/voice-customer-service/w7-journey-geo/postgres-harness.ts";
       export { createRebookLeg } from "./tests/integration/voice-customer-service/w7-rebook/caller-leg.ts";
-      export { makeSpeechMuLawFrame } from "./tests/unit/voice-r03-confirm-utterance-evidence-20261210/bridge-fixture.ts";
+      export { makeSpeechMuLawFrame, readbackPcm } from "./tests/unit/voice-r03-confirm-utterance-evidence-20261210/bridge-fixture.ts";
       export { VoiceBookingAuthorizationService } from "./apps/api/src/modules/voice-booking/voice-booking-authorization.service.ts";
       export { voiceToolExecutionRequestSchema } from "@drts/contracts";
     `,
@@ -1274,7 +1439,8 @@ const workerModules = () =>
     "apps/voice-media-worker/tsconfig.json",
     `
       export { attachNativeVoiceCallBridge } from "./apps/voice-media-worker/src/server/native-voice-route.ts";
-      export { createNativeConfirmationReadbackPlayer, createNativeToolCallExecutor } from "./apps/voice-media-worker/src/server/native-confirmation-wiring.ts";
+      export { createConfirmationTtsWavRenderer, createNativeConfirmationReadbackPlayer, createNativeToolCallExecutor, createPbxConfirmationReadbackAudioPlayer } from "./apps/voice-media-worker/src/server/native-confirmation-wiring.ts";
+      export { composeConfirmationTtsProvider } from "./apps/voice-media-worker/src/server/provider-composition.ts";
       export { VoiceApiClient } from "./apps/voice-media-worker/src/server/voice-api-client.ts";
       export { pcm16ToMuLaw } from "./apps/voice-media-worker/src/media/audio-codec.ts";
       export { readbackPcm } from "./tests/unit/voice-r03-confirm-utterance-evidence-20261210/bridge-fixture.ts";
@@ -1540,18 +1706,27 @@ const productRights = (schemas) => [
  * is a superuser's connection to it, for what only one can arrange.
  *
  * The database and both logins, the product's and the fixture's, are this
- * case's own, and go when it ends.
+ * case's own, and go when it ends. `idFor` gets the database's name, and what it
+ * returns becomes part of the logins' names. Where somebody has such a login
+ * already, the case fails, and theirs stays.
  */
-async function withProduct(run) {
+async function withProduct(
+  run,
+  { idFor = () => randomUUID().slice(0, 8) } = {},
+) {
   const { createJourneyHarness } = loadProduct();
   const h = createJourneyHarness();
   const dir = mkdtempSync(join(tmpdir(), "voice-d2-r05-"));
-  const id = randomUUID().slice(0, 8);
-  const apiRole = `r05_api_${id}`;
-  const role = `r05_${id}`;
   const server = connect();
+  const logins = [];
   let name;
   let admin;
+  // One that cannot be given its rights is not created either.
+  const login = async (username, rights) => {
+    const created = await createLogin(admin, username, rights);
+    logins.push(username);
+    return created;
+  };
   try {
     await h.open();
     const pool = h.read();
@@ -1576,15 +1751,18 @@ async function withProduct(run) {
     );
     ({ name } = rows[0]);
     admin = connect({ database: name });
+    const id = await idFor(name);
+    const apiRole = `r05_api_${id}`;
+    const role = `r05_${id}`;
     const product = productRights(rows[0].schemas);
     // The API sets no time limits on its connections (database.service.ts).
     // The harness does, and would fail a waiting answer without the fixture.
     pool.options.options = undefined;
     await reconnectAs(pool, {
       database: name,
-      ...(await createLogin(admin, apiRole, product)),
+      ...(await login(apiRole, product)),
     });
-    const login = await createLogin(admin, role, FIXTURE_RIGHTS);
+    const { password } = await login(role, FIXTURE_RIGHTS);
     const url = new URL(databaseUrl);
     const serviceFile = join(dir, "pg_service.conf");
     const writeService = (user, password) =>
@@ -1593,7 +1771,7 @@ async function withProduct(run) {
         `[${R05_PG_SERVICE}]\nhost=${url.hostname}\nport=${url.port}\ndbname=${name}\nuser=${user}\npassword=${password}\n`,
         { mode: 0o600 },
       );
-    writeService(role, login.password);
+    writeService(role, password);
     await run({
       h,
       dir,
@@ -1610,11 +1788,24 @@ async function withProduct(run) {
     if (name) {
       await server.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
     }
-    await server.query(`DROP ROLE IF EXISTS ${apiRole}, ${role}`);
+    if (logins.length) await server.query(`DROP ROLE ${logins}`);
     rmSync(dir, { recursive: true, force: true });
     await Promise.all([admin?.end(), server.end(), h.close()]);
   }
 }
+
+/** Every role and database on the server, by name. */
+const onServer = async (server) =>
+  Object.fromEntries(
+    (
+      await server.query(
+        `SELECT rolname AS name, to_jsonb(r) AS is FROM pg_roles r
+         UNION ALL
+         SELECT datname, to_jsonb(d) - '{datfrozenxid,datminmxid}'::text[]
+         FROM pg_database d`,
+      )
+    ).rows.map(({ name, is }) => [name, is]),
+  );
 
 /** Everything up to the caller's answer to the readback of the replacement. */
 async function reachReplacement(h, channelId) {
@@ -1690,6 +1881,7 @@ const readinessOf = (database, { sid }, channel = "channel") =>
   checkR05Readiness({
     database,
     provider: "openai_realtime",
+    readbackGap: null,
     admitCall: async () => ({
       account: ACCOUNT,
       channel,
@@ -1700,6 +1892,7 @@ const readinessOf = (database, { sid }, channel = "channel") =>
 const FIXTURE_READS = [
   "voice.session",
   "voice.proposal",
+  "voice.confirmation",
   "voice.intent",
   "voice.location_task",
   "voice.command_receipt",
@@ -1805,6 +1998,16 @@ const voiceOf = (response, ms) =>
   product.pcm16ToMuLaw(Int16Array.from({ length: ms * 8 }, (_, i) =>
     Math.round(9_000 * Math.sin((2 * Math.PI * (501 + 3 * response) * i) / 8_000))));
 const silence = (ms) => new Uint8Array(ms * 8).fill(0xff);
+const packets = (sound, bytes) =>
+  Array.from({ length: Math.ceil(sound.length / bytes) }, (_, i) =>
+    sound.slice(i * bytes, (i + 1) * bytes));
+/** Ways to play the same sound again. */
+const CUTS = {
+  "10ms at a time": (sound) => packets(sound, 80),
+  "in two uneven parts": (sound) => [sound.slice(0, 40), sound.slice(40)],
+  "5ms later": (sound) =>
+    packets(Buffer.concat([silence(5), sound, silence(15)]), 160),
+};
 
 /** The provider's end of the connection. It connects to nothing. */
 class ProviderSocket extends EventTarget {
@@ -1883,16 +2086,17 @@ async function answerCall(channelId, dnis) {
     executeToolCall: product.createNativeToolCallExecutor(api),
     playConfirmationReadback: product.createNativeConfirmationReadbackPlayer({
       voiceApiClient: api,
-      async playAudio(_input, signal, onTransmitted) {
-        const audio = voice(100);
-        for (let at = 0; at < audio.length; at += 160) {
-          const frame = audio.slice(at, at + 160);
-          media.send(frame);
-          onTransmitted?.(frame);
-        }
-        await sleep(100);
-        return !signal.aborted;
-      },
+      // As in server.ts, from the environment that the job hands on.
+      playAudio: product.createPbxConfirmationReadbackAudioPlayer(
+        {
+          sendAudio: (_id, frame) => media.send(frame),
+          capturePlaybackFence: () => ({}),
+          awaitPlaybackBoundary: () => sleep(100),
+          isRecordingNoticeCurrent: () => true,
+        },
+        product.createConfirmationTtsWavRenderer(
+          product.composeConfirmationTtsProvider({ env }).adapter),
+      ),
     }),
   });
   media.onmessage = ({ data }) => {
@@ -1989,8 +2193,12 @@ async function answerCall(channelId, dnis) {
         const said = saidLast;
         await tool("get_operation_status", { operation_ref: operation });
         await say(200);
-        if (wrong === "plays the old output again after a new response began")
-          media.send(said);
+        const [plays, how] = wrong.split(", ");
+        if (plays === "plays the old output again after a new response began")
+          (CUTS[how]?.(said) ?? [said]).forEach((part) => media.send(part));
+        if (wrong === "says something new, cut in every way")
+          for (const cut of Object.values(CUTS))
+            cut(voiceOf(0, 200)).forEach((part) => media.send(part));
       } else if (words === turns.confirmAgain) {
         // Said without a question before it. The summary is read once more.
         if (wrong === "repeats the first answer") return void (await firstAnswer());
@@ -2170,6 +2378,18 @@ events.onmessage = ({ data }) => {
 };
 `;
 
+/** 100ms of a voice, as a speech service returns it. */
+const speech24kHz = () =>
+  Buffer.from(
+    Int16Array.from(
+      [...loadProduct().readbackPcm(800)].flatMap((value) => [
+        value,
+        value,
+        value,
+      ]),
+    ).buffer,
+  );
+
 /** apps/api's HTTP layer: hands the worker's requests to the real ports. */
 async function startApi(h, { onPending, refuseAdmissions = false } = {}) {
   let call;
@@ -2177,6 +2397,7 @@ async function startApi(h, { onPending, refuseAdmissions = false } = {}) {
   const calls = new Map();
   // What the product executed, with the identity the worker gave.
   const executed = [];
+  const readAloud = [];
   const server = createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
@@ -2195,6 +2416,11 @@ async function startApi(h, { onPending, refuseAdmissions = false } = {}) {
         return answer(200, {});
       }
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "null");
+      if (pathname === "/speech") {
+        // Not of the API: a synthesiser that costs nothing.
+        readAloud.push(body.input);
+        return res.end(speech24kHz());
+      }
       if (pathname.endsWith("/pbx/admissions")) {
         if (refuseAdmissions) return answer(503, {});
         const id = body.providerCallId;
@@ -2242,10 +2468,13 @@ async function startApi(h, { onPending, refuseAdmissions = false } = {}) {
     }
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
   return {
     executed,
+    readAloud,
     admitted: calls,
-    baseUrl: `http://127.0.0.1:${server.address().port}/api`,
+    baseUrl: `${origin}/api`,
+    speechUrl: `${origin}/speech`,
     async close() {
       server.closeAllConnections();
       await new Promise((resolve) => server.close(resolve));
@@ -2277,6 +2506,7 @@ async function runJob({
   cases = CASE_ID,
   worker = "",
   blank,
+  readback,
   ...apiOptions
 }) {
   const file = (name, contents) => {
@@ -2322,6 +2552,11 @@ async function runJob({
           VOICE_API_BASE_URL: api.baseUrl,
           VOICE_NATIVE_PROVIDER: provider,
           VOICE_PBX_CARRIER_ENDPOINT_NAME: ACCOUNT,
+          VOICE_CONFIRMATION_READBACK_MODE: "tts_only",
+          VOICE_CONFIRMATION_TTS_PROVIDER: "openai",
+          VOICE_CONFIRMATION_TTS_URL: api.speechUrl,
+          VOICE_CONFIRMATION_TTS_API_KEY: "synthetic",
+          ...readback,
           R05_TEST_FETCH_LOG: fetchLog,
           R05_TEST_SCRIPT: file("script.json", JSON.stringify(script)),
           R05_TEST_WORKER: worker,
@@ -2349,6 +2584,7 @@ async function runJob({
         .filter((type) => CHAIN.includes(type)),
       executed: api.executed,
       admitted: api.admitted.size,
+      readAloud: api.readAloud.length,
       synthesized: hosts.filter(
         (host) => host === "texttospeech.googleapis.com",
       ).length,
@@ -2636,19 +2872,22 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
       const ofCall = `WHERE voice_session_id = '${call.sid}'`;
       const ofProposal = `WHERE proposal_ref = '${call.replacement.proposal_ref}'`;
       const ofIntent = `WHERE intent_id = (SELECT intent_id FROM voice.proposal ${ofProposal})`;
+      const ofQuestion = `WHERE confirmation_id = (SELECT active_confirmation_id FROM voice.session ${ofCall})`;
       const sql = {
         share: `SELECT 1 FROM voice.intent ${ofIntent} FOR SHARE`,
         lockSession: `SELECT 1 FROM voice.session ${ofCall} FOR UPDATE`,
         lockProposal: `SELECT 1 FROM voice.proposal ${ofProposal} FOR UPDATE`,
         lockIntent: `SELECT 1 FROM voice.intent ${ofIntent} FOR UPDATE`,
-        lockBoth: `SELECT 1 FROM voice.session JOIN voice.proposal USING (voice_session_id) ${ofProposal} FOR UPDATE`,
+        lockRows: `SELECT 1 FROM voice.session JOIN voice.proposal USING (voice_session_id) JOIN voice.confirmation USING (proposal_id) ${ofProposal} FOR UPDATE`,
         lockWholeSession: "LOCK TABLE voice.session IN EXCLUSIVE MODE",
         lockTables:
           "LOCK TABLE voice.session, voice.proposal, voice.confirmation, voice.intent IN ROW EXCLUSIVE MODE",
         writeSession: `UPDATE voice.session SET updated_at = now() ${ofCall}`,
         writeProposal: `UPDATE voice.proposal SET status = status ${ofProposal}`,
-        lockConfirmation: `SELECT 1 FROM voice.confirmation ${ofCall} FOR UPDATE`,
-        writeConfirmation: `UPDATE voice.confirmation SET state = state ${ofCall}`,
+        lockConfirmation: `SELECT 1 FROM voice.confirmation ${ofQuestion} FOR UPDATE`,
+        writeConfirmation: `UPDATE voice.confirmation SET state = state ${ofQuestion}`,
+        writeOthers: `UPDATE voice.confirmation SET state = state ${ofCall} AND state = 'consumed'`,
+        writeReplaced: `UPDATE voice.confirmation SET state = state ${ofCall} AND state = 'invalidated'`,
         writeIntent: `UPDATE voice.intent SET updated_at = now() ${ofIntent}`,
         writeOrders: "UPDATE ops.phase1_owned_orders SET status = status",
       };
@@ -2658,7 +2897,12 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
        */
       const bystander = async (
         statements,
-        { limit = "1500ms", before = [], meanwhile = () => {} } = {},
+        {
+          limit = "1500ms",
+          before = [],
+          meanwhile = () => {},
+          watcher = pool,
+        } = {},
       ) => {
         const client = await pool.connect();
         const { rows } = await client.query("SELECT pg_backend_pid() AS pid");
@@ -2680,7 +2924,7 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
             client.release();
           });
         for (let waits = false; !waits; await sleep(10)) {
-          const { rowCount } = await pool.query(
+          const { rowCount } = await watcher.query(
             "SELECT 1 FROM pg_locks WHERE pid = $1 AND NOT granted",
             [rows[0].pid],
           );
@@ -2691,6 +2935,15 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
       try {
         fixture.bindChannel("channel");
         assert.equal(await fixture.stagePending(call.proposal), true);
+        // The caller has the question read once more. The first one is void.
+        await call.askAgain();
+        const { rows } = await pool.query(
+          `SELECT state FROM voice.confirmation ${ofCall} ORDER BY state`,
+        );
+        assert.deepEqual(
+          rows.map(({ state }) => state),
+          ["awaiting_answer", "consumed", "consumed", "invalidated"],
+        );
         await run({ h, call, fixture, bystander, sql, apiRole });
       } finally {
         await fixture.dispose();
@@ -2700,15 +2953,24 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const LOCK_TIMEOUT = "55P03";
   const DEADLOCK = "40P01";
+  /** The product looks here, too, before it takes an answer. */
+  const CHECKS = [
+    "admin.feature_flags",
+    "voice.call_resource_link",
+    "voice.identity_grant",
+    "voice.line_binding",
+  ].map((table) => `SELECT 1 FROM ${table} WHERE false FOR SHARE`);
   /**
-   * All that a refusal does to the rows which the fixture can see. One more or
-   * less statement before that leaves other marks than the time before.
+   * All that can be seen of a refusal. One more or less statement before that
+   * leaves other marks than the time before.
    */
   const likeARefusal = (sql, turn = 0) => [
     ...Array(turn % 2).fill(sql.lockSession),
     sql.lockSession,
     sql.lockProposal,
+    ...CHECKS,
     sql.share,
+    sql.lockConfirmation,
     sql.writeConfirmation,
     sql.writeProposal,
     sql.writeSession,
@@ -2756,17 +3018,14 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
 
         // Here it holds the answer up. That gets its turn once it has gone.
         let pending;
-        const { ended } = await bystander(
-          [sql.writeProposal, sql.writeSession, sql.writeIntent],
-          {
-            before: [sql.lockSession, sql.lockProposal, sql.share],
-            async meanwhile() {
-              await sleep(400);
-              pending = confirmWhile(fixture, call);
-              await sleep(200);
-            },
+        const { ended } = await bystander(refusal.slice(begun), {
+          before: refusal.slice(0, begun),
+          async meanwhile() {
+            await sleep(400);
+            pending = confirmWhile(fixture, call);
+            await sleep(200);
           },
-        );
+        });
         assert.equal(await ended, LOCK_TIMEOUT);
         assert.equal((await pending).outcome, "pending");
         assert.equal(await locksHeld(h), 0);
@@ -2774,141 +3033,251 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
       }),
   );
 
-  onProduct(
-    "while the answer is under way, only a transaction like the refusal itself is failed",
-    () =>
-      withBystanders(async ({ h, call, fixture, bystander, sql }) => {
-        const { share, lockSession, lockProposal, lockIntent } = sql;
-        const { writeSession, writeProposal, writeConfirmation } = sql;
-        const { writeIntent } = sql;
-        const none = (statement) => `${statement} AND false`;
-        // An earlier change leaves the marks 2 and 4 on the two rows: marks
-        // count the statements of a transaction from 0, and locks are counted
-        // as well. With one more statement in between, whoever writes only one
-        // of the two makes the marks look like an answer's.
-        const leaveMarks = async () => {
-          await h
-            .read()
-            .query(
-              [
-                "BEGIN",
-                lockSession,
-                lockProposal,
-                writeProposal,
-                writeConfirmation,
-                writeSession,
-                "COMMIT",
-              ].join(";"),
+  // Each of these falls short of a refusal in one respect, which it is named
+  // for. Marks count the statements of a transaction from 0, locks included. An
+  // earlier change left the marks 2, 3 and 4 on the proposal, the confirmation
+  // and the session, so that a row which is only locked may seem to have been
+  // changed in its turn.
+  const none = (statement) => `${statement} AND false`;
+  const shortfalls = {
+    "most of it": (sql) => {
+      const { share, lockProposal, lockSession, writeIntent } = sql;
+      return {
+        "it locks the table": [["LOCK TABLE voice.intent IN EXCLUSIVE MODE"]],
+        "it writes the replacement": [[share, writeIntent]],
+        "it has the session as well": [[share, lockSession, writeIntent]],
+        "it has the proposal as well": [[share, lockProposal, writeIntent]],
+        "it only locks": [[share, lockProposal, lockSession, sql.lockIntent]],
+        "it changes the proposal and the session": [
+          [share, sql.writeProposal, sql.writeSession, writeIntent],
+        ],
+      };
+    },
+    "the rows": (sql) => {
+      const { share, lockRows, writeIntent } = sql;
+      const { writeConfirmation, writeProposal, writeSession } = sql;
+      const rest = [...CHECKS, share, writeIntent];
+      return {
+        "the session is only locked": [
+          [lockRows, share, writeConfirmation, writeProposal],
+          [none(writeSession), ...rest],
+        ],
+        "the proposal is only locked": [
+          [lockRows, writeConfirmation, none(writeProposal), writeSession],
+          rest,
+        ],
+        "the confirmation is only locked": [
+          [lockRows, share, share, none(writeConfirmation)],
+          [writeProposal, writeSession, ...rest],
+        ],
+        "another question's confirmation is changed": [
+          [lockRows, share, share, sql.writeOthers],
+          [writeProposal, writeSession, ...rest],
+        ],
+        "a confirmation that is void is changed": [
+          [lockRows, share, share, sql.writeReplaced],
+          [writeProposal, writeSession, ...rest],
+        ],
+        "nothing is changed": [
+          [lockRows, none(writeConfirmation), none(writeProposal)],
+          [none(writeSession), ...rest],
+        ],
+        "the proposal comes first": [
+          [lockRows, writeProposal, writeConfirmation, writeSession],
+          rest,
+        ],
+        "the session comes before the proposal": [
+          [lockRows, writeConfirmation, writeSession, writeProposal],
+          rest,
+        ],
+        "something comes after the confirmation": [
+          [lockRows, share, writeConfirmation, share],
+          [writeProposal, writeSession, ...rest],
+        ],
+        "something comes after the proposal": [
+          [lockRows, share, writeConfirmation, writeProposal, share],
+          [writeSession, ...rest],
+        ],
+      };
+    },
+    "the tables": (sql) => {
+      const refusal = likeARefusal(sql);
+      const without = (statement) => refusal.filter((it) => it !== statement);
+      return {
+        "it only locks": [
+          [sql.lockTables, ...CHECKS, sql.share],
+          [sql.lockRows, sql.lockIntent],
+        ],
+        // An answer that was accepted has a booking as well.
+        "it writes an order": [[sql.writeOrders], refusal],
+        "it writes no confirmation": [[], without(sql.writeConfirmation)],
+        "it does not write the replacement": [
+          without(sql.writeIntent),
+          [sql.lockIntent],
+        ],
+        ...Object.fromEntries(
+          [...CHECKS, sql.share, sql.lockSession, sql.lockConfirmation].map(
+            (check) => [`it leaves out: ${check}`, [without(check)]],
+          ),
+        ),
+      };
+    },
+    // Here another transaction changed one of the rows, and still has it.
+    "their author": (sql) => {
+      const { share, lockProposal, lockSession } = sql;
+      const { writeConfirmation, writeProposal, writeSession } = sql;
+      const rest = [
+        ...CHECKS,
+        "SELECT 1 FROM voice.session, voice.confirmation WHERE false FOR SHARE",
+        sql.writeIntent,
+      ];
+      return {
+        "the proposal is another's": [
+          [writeConfirmation, share, writeSession, none(writeProposal)],
+          rest,
+          [lockProposal, writeProposal],
+        ],
+        "the session is another's": [
+          [writeConfirmation, writeProposal, share, none(writeSession)],
+          rest,
+          [lockSession, lockSession, writeSession],
+        ],
+        "the confirmation is another's": [
+          [share, writeProposal, writeSession, none(writeConfirmation)],
+          rest,
+          [writeConfirmation],
+        ],
+        "all three are another's": [
+          [share, none(writeConfirmation), none(writeProposal)],
+          [none(writeSession), ...rest],
+          [writeConfirmation, writeProposal, writeSession],
+        ],
+      };
+    },
+  };
+  for (const [what, transactions] of Object.entries(shortfalls)) {
+    onProduct(
+      `while the answer is under way, only a refusal is failed: ${what}`,
+      () =>
+        withBystanders(async ({ h, call, fixture, bystander, sql }) => {
+          const leaveMarks = async () => {
+            await h
+              .read()
+              .query(
+                [
+                  "BEGIN",
+                  sql.lockSession,
+                  sql.lockProposal,
+                  sql.writeProposal,
+                  sql.writeConfirmation,
+                  sql.writeSession,
+                  "COMMIT",
+                ].join(";"),
+              );
+            const { rows } = await h.read().query(
+              `SELECT p.cmax AS proposal, c.cmax AS confirmation, s.cmax AS session
+               FROM voice.session s JOIN voice.proposal p USING (voice_session_id)
+               JOIN voice.confirmation c ON c.confirmation_id = s.active_confirmation_id
+               WHERE p.proposal_ref = $1`,
+              [call.replacement.proposal_ref],
             );
-          const { rows } = await h.read().query(
-            `SELECT p.cmax AS proposal, s.cmax AS session
-             FROM voice.session s JOIN voice.proposal p USING (voice_session_id)
-             WHERE p.proposal_ref = $1`,
-            [call.replacement.proposal_ref],
-          );
-          assert.deepEqual({ ...rows[0] }, { proposal: "2", session: "4" });
-        };
-        await leaveMarks();
-        await sleep(400);
-        fixture.onApiRequest(answerTo(call));
-        const bystanders = [
-          ["LOCK TABLE voice.intent IN EXCLUSIVE MODE"],
-          [share, writeIntent],
-          [share, lockSession, writeIntent],
-          [share, lockProposal, writeIntent],
-          // These only lock. The tables are locked as if they had written.
-          [share, lockProposal, lockSession, lockIntent],
-          [sql.lockTables, share, lockProposal, lockSession, lockIntent],
-          // These write only one of the two rows, or say so without doing it.
-          [share, sql.lockBoth, writeConfirmation, writeProposal, writeIntent],
-          [share, sql.lockBoth, writeConfirmation, writeSession, writeIntent],
-          [
-            share,
-            lockProposal,
-            lockSession,
-            none(writeProposal),
-            none(writeSession),
-            writeConfirmation,
-            writeIntent,
-          ],
-          // These write both, but not as an answer does.
-          [share, writeConfirmation, writeSession, writeProposal, writeIntent],
-          [share, writeProposal, writeConfirmation, writeSession, writeIntent],
-          // These do, but have confirmed nothing.
-          [share, writeProposal, writeSession, writeIntent],
-          [
-            share,
-            lockProposal,
-            lockSession,
-            sql.lockConfirmation,
-            writeProposal,
-            writeSession,
-            writeIntent,
-          ],
-          // An answer that was accepted has a booking as well.
-          [
-            writeConfirmation,
-            writeProposal,
-            writeSession,
-            share,
-            sql.writeOrders,
-            writeIntent,
-          ],
-        ].map((statements) => ({ statements, byAnother: [] }));
-        // Here somebody else wrote one of the two rows, or both of them.
-        bystanders.push(
-          {
-            byAnother: [writeProposal, writeSession],
-            statements: [writeConfirmation, share, writeIntent],
-          },
-          {
-            byAnother: [writeProposal],
-            statements: [writeConfirmation, writeSession, share, writeIntent],
-          },
-          {
-            byAnother: [lockSession, writeSession],
-            statements: [writeProposal, writeConfirmation, share, writeIntent],
-          },
-        );
-        const another = await h.read().connect();
-        try {
-          for (const { statements, byAnother } of bystanders) {
-            await leaveMarks();
-            await another.query(["BEGIN", ...byAnother].join(";"));
-            const { ended } = await bystander(statements);
-            assert.equal(await ended, LOCK_TIMEOUT, statements.join("; "));
-            assert.equal(await locksHeld(h), 1);
+            assert.deepEqual(
+              { ...rows[0] },
+              { proposal: "2", confirmation: "3", session: "4" },
+            );
+          };
+          await leaveMarks();
+          await sleep(400);
+          fixture.onApiRequest(answerTo(call));
+          const another = await h.read().connect();
+          try {
+            for (const [
+              falls,
+              [first, then = [], byAnother = []],
+            ] of Object.entries(transactions(sql))) {
+              await leaveMarks();
+              await another.query(["BEGIN", ...byAnother].join(";"));
+              const { ended } = await bystander([...first, ...then]);
+              assert.equal(await ended, LOCK_TIMEOUT, falls);
+              assert.equal(await locksHeld(h), 1);
+              await another.query("ROLLBACK");
+              // The fixture has not raised its lock: the answer may still share.
+              await another.query(`${sql.share} NOWAIT`);
+            }
+          } finally {
             await another.query("ROLLBACK");
+            another.release();
           }
-        } finally {
-          await another.query("ROLLBACK");
-          another.release();
-        }
-        // The control: a refusal is what all of the above fell short of.
-        const { ended } = await bystander(likeARefusal(sql));
-        assert.equal(await ended, DEADLOCK);
-        await fixture.dispose();
-        assert.equal(await locksHeld(h), 0);
-      }),
-  );
+          // The control: a refusal is what all of the above fell short of.
+          const { ended } = await bystander(likeARefusal(sql));
+          assert.equal(await ended, DEADLOCK);
+          await fixture.dispose();
+          assert.equal(await locksHeld(h), 0);
+        }),
+    );
+  }
+
+  // The API reports the answer before it has a connection to its database. Then
+  // nobody waits for these, and nothing but what they did shows that they are
+  // not the answer.
+  const lockCall = ["lockSession", "lockProposal"];
+  const change = ["writeProposal", "writeSession", "writeIntent"];
+  for (const [does, statements] of [
+    ["locks the table of confirmations", ["lockTables", ...change]],
+    ["confirms nothing", ["confirmNothing", ...change]],
+    ["changes the confirmation as well", ["writeConfirmation", ...change]],
+  ]) {
+    onProduct(
+      `a transaction that ${does} is not failed while the answer has no connection yet`,
+      () =>
+        withBystanders(async ({ h, call, fixture, bystander, sql }) => {
+          const pool = h.read();
+          const watcher = await pool.connect();
+          const taken = [watcher];
+          const all = { ...sql, confirmNothing: none(sql.writeConfirmation) };
+          let answer;
+          try {
+            const { ended } = await bystander(
+              [...lockCall, "share", ...statements].map((key) => all[key]),
+              {
+                watcher,
+                async meanwhile() {
+                  while (taken.length < pool.options.max - 1) {
+                    taken.push(await pool.connect());
+                  }
+                  await sleep(400);
+                  answer = confirmWhile(fixture, call);
+                  await sleep(100);
+                },
+              },
+            );
+            assert.equal(pool.waitingCount, 1);
+            // It hands its connection on to the answer.
+            assert.equal(await ended, LOCK_TIMEOUT);
+          } finally {
+            for (const client of taken) client.release();
+          }
+          const pending = await answer;
+          assert.equal(pending.outcome, "pending");
+          assert.equal(pending.error_code, "OPERATION_PENDING");
+          assert.equal((await fixture.readPersistedOperation()).state, "open");
+        }),
+    );
+  }
 
   // These begin while the answer is under way, and before that has the call.
   // Each of them ends up waiting for the fixture, with the answer behind it.
   for (const [does, first, then] of [
     [
       "changes the two rows without confirming",
-      ["lockSession", "share"],
-      ["writeProposal", "writeSession", "lockIntent"],
+      () => [],
+      (sql) => [sql.writeProposal, sql.writeSession, sql.lockIntent],
     ],
-    [
-      "does all that a refusal does",
-      ["lockSession", "share"],
-      ["writeConfirmation", "writeProposal", "writeSession", "writeIntent"],
-    ],
+    ["does all that a refusal does", () => [], likeARefusal],
     [
       "does the same with the whole table locked",
-      ["lockWholeSession", "lockSession", "share"],
-      ["writeConfirmation", "writeProposal", "writeSession", "writeIntent"],
+      (sql) => [sql.lockWholeSession],
+      likeARefusal,
     ],
   ]) {
     onProduct(
@@ -2917,24 +3286,21 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
         withBystanders(async ({ h, call, fixture, bystander, sql }) => {
           let answer;
           fixture.onApiRequest(answerTo(call));
-          const { ended } = await bystander(
-            then.map((key) => sql[key]),
-            {
-              before: first.map((key) => sql[key]),
-              async meanwhile(pid) {
-                answer = call.confirmReplacement();
-                for (let waits = false; !waits; await sleep(5)) {
-                  const { rowCount } = await h
-                    .read()
-                    .query(
-                      "SELECT 1 FROM pg_locks WHERE NOT granted AND $1 = ANY (pg_blocking_pids(pid))",
-                      [pid],
-                    );
-                  waits = rowCount > 0;
-                }
-              },
+          const { ended } = await bystander(then(sql), {
+            before: [...first(sql), sql.lockSession, sql.share],
+            async meanwhile(pid) {
+              answer = call.confirmReplacement();
+              for (let waits = false; !waits; await sleep(5)) {
+                const { rowCount } = await h
+                  .read()
+                  .query(
+                    "SELECT 1 FROM pg_locks WHERE NOT granted AND $1 = ANY (pg_blocking_pids(pid))",
+                    [pid],
+                  );
+                waits = rowCount > 0;
+              }
             },
-          );
+          });
           assert.equal(await ended, LOCK_TIMEOUT);
           // Then it is the answer's turn, and that is left open.
           const pending = await answer;
@@ -2946,10 +3312,12 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
     );
   }
 
-  const lockCall = ["lockSession", "lockProposal", "lockIntent"];
   for (const [does, statements] of [
-    ["locks the call", lockCall],
-    ["locks the call and the tables", ["lockTables", ...lockCall]],
+    ["locks the call", [...lockCall, "lockIntent"]],
+    [
+      "locks the call and the tables",
+      ["lockTables", ...lockCall, "lockIntent"],
+    ],
   ]) {
     onProduct(
       `a transaction that ${does}, and holds the answer up, is not failed for it`,
@@ -3350,6 +3718,8 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
         // The call that was placed is the one which the API admitted ahead.
         assert.equal(job.admitted, 1);
         assert.equal(job.synthesized, Object.keys(TURNS).length);
+        // The booking, its cancellation, and the replacement twice.
+        assert.equal(job.readAloud, 4);
         // Both doubled above. A provider host would be listed here.
         assert.deepEqual(
           job.hosts,
@@ -3365,6 +3735,7 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
     // The new answer may be a readback, and nothing else.
     ["asks the question again at once", 0],
     ["asks for a tool while the caller speaks", 0],
+    ["says something new, cut in every way", 0],
     // Below what is reserved for the provider's voice.
     ["sends 25 seconds of silence after the booking", 0],
   ]) {
@@ -3408,6 +3779,9 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
       "announces the old response again and plays it on",
       "asks for a tool while the caller speaks, and plays more old output",
       "plays the old output again after a new response began",
+      "plays the old output again after a new response began, 10ms at a time",
+      "plays the old output again after a new response began, in two uneven parts",
+      "plays the old output again after a new response began, 5ms later",
     ].map((worker) => ({
       worker,
       chain: [ACCEPTED, INTERRUPTED, FENCED],
@@ -3545,6 +3919,41 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
       assert.equal(job.synthesized, 0);
     }),
   );
+  // Four confirmations are read aloud. That is paid for as well, unless the
+  // speech is made within the job, and only the caller's own voice is reserved.
+  onProduct(
+    "job-runner calls nobody when reading aloud would cost more than is reserved",
+    () =>
+      withProduct(async ({ h, dir, serviceFile }) => {
+        for (const readback of [
+          { VOICE_CONFIRMATION_READBACK_MODE: "native_duplex" },
+          { VOICE_CONFIRMATION_READBACK_MODE: "auto" },
+          { VOICE_CONFIRMATION_READBACK_MODE: undefined },
+          { VOICE_CONFIRMATION_READBACK_MODE: "disabled" },
+          { VOICE_CONFIRMATION_TTS_URL: undefined },
+          {
+            VOICE_CONFIRMATION_TTS_URL:
+              "https://api.openai.com/v1/audio/speech",
+          },
+          {
+            VOICE_CONFIRMATION_TTS_PROVIDER: "google_cloud",
+            VOICE_CONFIRMATION_TTS_URL: undefined,
+          },
+        ]) {
+          const job = await refused("confirmation_readback_not_reserved", {
+            h,
+            dir,
+            serviceFile,
+            readback,
+          });
+          assert.deepEqual(
+            [job.synthesized, job.admitted, job.readAloud],
+            [0, 0, 0],
+            JSON.stringify(readback),
+          );
+        }
+      }),
+  );
   // The fixture may do nothing to such an API, and does not need to.
   onProduct("job-runner passes a call when the API is a superuser", () =>
     withProduct(async ({ h, dir, serviceFile, name }) => {
@@ -3603,17 +4012,7 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
     "a case leaves nothing on the server, whether it passes or fails",
     async () => {
       const server = connect();
-      const stored = async () =>
-        Object.fromEntries(
-          (
-            await server.query(
-              `SELECT rolname AS name, to_jsonb(r) AS is FROM pg_roles r
-               UNION ALL
-               SELECT datname, to_jsonb(d) - '{datfrozenxid,datminmxid}'::text[]
-               FROM pg_database d`,
-            )
-          ).rows.map(({ name, is }) => [name, is]),
-        );
+      const stored = () => onServer(server);
       try {
         const before = await stored();
         for (const fails of [false, true]) {
@@ -3647,6 +4046,66 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
           }
         }
       } finally {
+        await server.end();
+      }
+    },
+  );
+  onProduct(
+    "a case that cannot begin leaves nothing, and removes nobody else's login",
+    async () => {
+      const server = connect();
+      const id = randomUUID().slice(0, 8);
+      const names = [`r05_api_${id}`, `r05_${id}`];
+      const begin = async (code, meanwhile = () => {}) => {
+        let database;
+        await assert.rejects(
+          withProduct(() => assert.fail("it began"), {
+            async idFor(name) {
+              database = name;
+              await meanwhile(name);
+              return id;
+            },
+          }),
+          { code },
+        );
+        const left = await onServer(server);
+        assert.ok(database);
+        assert.equal(left[database], undefined);
+        return names.map((name) => left[name]);
+      };
+      try {
+        for (const theirs of names) {
+          await server.query(
+            `CREATE ROLE ${theirs} NOLOGIN CONNECTION LIMIT 7`,
+          );
+          const before = await onServer(server);
+          assert.deepEqual(
+            await begin("42710"),
+            names.map((name) => before[name]),
+          );
+          assert.equal(before[theirs].rolconnlimit, 7);
+          await server.query(`DROP ROLE ${theirs}`);
+        }
+        // Between the two logins, and before them.
+        const none = [undefined, undefined];
+        assert.deepEqual(
+          await begin("42P01", async (database) => {
+            const client = connect({ database });
+            await client.query(
+              "ALTER TABLE voice.application_event RENAME TO gone",
+            );
+            await client.end();
+          }),
+          none,
+        );
+        assert.deepEqual(
+          await begin("early", () => {
+            throw Object.assign(new Error("early"), { code: "early" });
+          }),
+          none,
+        );
+      } finally {
+        await server.query(`DROP ROLE IF EXISTS ${names}`);
         await server.end();
       }
     },

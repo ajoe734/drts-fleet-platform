@@ -462,13 +462,53 @@ export function audibleParts(chunk) {
   return partsOf(chunk).map(isAudibleFrame);
 }
 /**
- * A digest of each of those, to recognise a sound without keeping it. What is
- * shorter than a part says too little for that.
+ * Digests to recognise a sound by, without keeping it: one of every 20ms that
+ * can be heard, from each sample on. So neither where a sound starts nor how
+ * it was cut into chunks makes it another one.
+ *
+ * A 20ms that began in the chunk before counts too. Only that chunk's last
+ * bytes are kept for this, less than 20ms, and only within one `stretch` of
+ * the output. Give another one once the output was dropped or somebody else
+ * began to speak, so that no digest mixes the two.
  */
-export function audibleDigests(chunk) {
-  return partsOf(chunk)
-    .filter((part) => part.length === PART_BYTES && isAudibleFrame(part))
-    .map((part) => createHash("sha256").update(part).digest("base64"));
+export function createSoundRecogniser() {
+  const lastByConnection = new Map();
+  return ({ connectionId, stretch }, chunk) => {
+    const last = lastByConnection.get(connectionId);
+    const sound = Buffer.concat([
+      last?.stretch === stretch ? last.tail : Buffer.alloc(0),
+      chunk,
+    ]);
+    const tail = Buffer.from(sound.subarray(1 - PART_BYTES));
+    lastByConnection.set(connectionId, { stretch, tail });
+    const digests = [];
+    for (let at = 0; at + PART_BYTES <= sound.length; at += 1) {
+      const part = sound.subarray(at, at + PART_BYTES);
+      if (isAudibleFrame(part)) {
+        digests.push(createHash("sha256").update(part).digest("base64"));
+      }
+    }
+    return digests;
+  };
+}
+
+/**
+ * Null when VA-R05's reservation covers how the worker reads a confirmation
+ * aloud; otherwise what is missing.
+ *
+ * What is reserved is one provider session, and the characters of the caller's
+ * own voice. The worker reads four confirmations aloud. With `native_duplex`
+ * each takes another provider session. With `auto`, or with a speech service
+ * outside this Job, all their text is paid for. A synthesiser inside this Job
+ * uses nothing but its compute time, which is reserved. `tts_only` keeps the
+ * worker from falling back to the provider.
+ */
+export function confirmationReadbackGap(env) {
+  const mode = env.VOICE_CONFIRMATION_READBACK_MODE?.trim().toLowerCase();
+  const url = URL.parse(env.VOICE_CONFIRMATION_TTS_URL?.trim() ?? "");
+  return mode === "tts_only" && url?.hostname === "127.0.0.1"
+    ? null
+    : "confirmation_readback_not_reserved";
 }
 
 // The PBX plays from a queue. When that is empty, a chunk starts with its next
@@ -1488,6 +1528,7 @@ async function runJob() {
       const ariPass = randomBytes(16).toString("hex");
       let activeC07Fixture;
       let activeR05Fixture = null;
+      let recogniseSound = null;
       let activeRouter = null;
       const ariServer = await startAriLoopbackServer({
         ariUsername: ariUser,
@@ -1514,7 +1555,13 @@ async function runJob() {
         const audio = {
           ...payload,
           audible_parts: audibleParts(workerFrame),
-          audible_sha256: audibleDigests(workerFrame),
+          audible_sha256: recogniseSound?.(
+            {
+              connectionId: payload.connectionId,
+              stretch: bridge.outputStretch("VA-R05"),
+            },
+            workerFrame,
+          ),
         };
         bridge.onAriOutboundAudio(audio);
         activeRouter?.onAriOutboundAudio(audio);
@@ -1690,6 +1737,7 @@ async function runJob() {
               const missing = await checkR05Readiness({
                 database: r05Database,
                 provider,
+                readbackGap: confirmationReadbackGap(process.env),
                 admitCall: () =>
                   admitCallAhead({
                     apiBaseUrl: process.env.VOICE_API_BASE_URL.trim(),
@@ -1807,6 +1855,7 @@ async function runJob() {
                 })
               : null;
             activeR05Fixture = r05Fixture;
+            recogniseSound = r05Fixture && createSoundRecogniser();
             activeRouter = reactiveTurns
               ? createVaR06SignalRouter({
                   bridge,
@@ -1961,6 +2010,7 @@ async function runJob() {
               apiProxy.setActiveCase(null);
               activeC07Fixture = null;
               activeR05Fixture = null;
+              recogniseSound = null;
               activeRouter?.dispose();
               activeRouter = null;
               bridge.onSessionClosed({ caseId });

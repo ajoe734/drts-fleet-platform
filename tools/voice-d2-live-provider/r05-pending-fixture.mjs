@@ -55,8 +55,8 @@ const readCapability = `
               WHERE datname = current_database()))),
     'role', (SELECT bool_and(has_table_privilege(name, 'SELECT'))
              FROM unnest(ARRAY[
-               'voice.session', 'voice.proposal', 'voice.intent',
-               'voice.location_task', 'voice.command_receipt',
+               'voice.session', 'voice.proposal', 'voice.confirmation',
+               'voice.intent', 'voice.location_task', 'voice.command_receipt',
                'voice.application_event', 'ops.phase1_owned_orders']) name)
       AND (SELECT bool_and(has_table_privilege(name, 'UPDATE'))
            FROM unnest(ARRAY['voice.intent', 'voice.location_task']) name));
@@ -130,41 +130,83 @@ const holdReplacement = `
     FOR SHARE) held;
 `;
 
+// The replacement's proposal, read aloud, and the call waiting for the answer.
+const QUESTION = `voice.session s
+      JOIN voice.proposal p USING (voice_session_id)
+      JOIN voice.confirmation c ON c.proposal_id = p.proposal_id
+        AND c.confirmation_id = s.active_confirmation_id`;
+const THIS_QUESTION = `s.voice_session_id = :'session'::uuid
+        AND p.proposal_ref = :'proposal'`;
+
 // What the call looks like while nobody answers: how far after the fixture's
 // own transaction the latest one that is under way was begun, and the marks
-// that the last change left on the two rows. Asking also keeps the fixture's
+// that the last change left on the three rows. Asking also keeps the fixture's
 // transaction from being closed as idle.
 const readBaseline = `
   SELECT jsonb_build_object(
     'begun', (SELECT max(-age(l.transactionid)) FROM pg_locks l
               WHERE l.locktype = 'transactionid' AND l.granted),
-    'session', (SELECT s.cmax::text::bigint FROM voice.session s
-                WHERE s.voice_session_id = :'session'::uuid),
-    'proposal', (SELECT p.cmax::text::bigint FROM voice.proposal p
-                 WHERE p.voice_session_id = :'session'::uuid
-                   AND p.proposal_ref = :'proposal'));
+    'session', session, 'proposal', proposal, 'confirmation', confirmation)
+  FROM (VALUES (1)) always LEFT JOIN (
+    SELECT s.cmax::text::bigint AS session, p.cmax::text::bigint AS proposal,
+      c.cmax::text::bigint AS confirmation
+    FROM ${QUESTION}
+    WHERE ${THIS_QUESTION}) marks ON true;
 `;
+
+// The only tables that a refused answer has written, once it comes to store
+// the refusal. A booking that went through waits there too, but has written an
+// order.
+const REFUSAL_WRITES = [
+  "voice.confirmation",
+  "voice.intent",
+  "voice.proposal",
+  "voice.session",
+];
+// Where the product looks, and locks what it finds, before it takes a confirmed
+// answer: the question, whose booking it is, whether the caller may change it,
+// and whether bookings are switched off for this line.
+const ANSWER_CHECKS = [
+  "admin.feature_flags",
+  "voice.call_resource_link",
+  "voice.confirmation",
+  "voice.identity_grant",
+  "voice.intent",
+  "voice.line_binding",
+  "voice.session",
+];
+const listed = (tables) => `ARRAY['${tables.join("', '")}']`;
+const tablesOfAnswer = (mode) => `ARRAY(
+          SELECT n.nspname || '.' || t.relname
+          FROM pg_locks used
+          JOIN pg_class t ON t.oid = used.relation AND t.relkind = 'r'
+          JOIN pg_namespace n ON n.oid = t.relnamespace
+          WHERE used.pid = answer.pid AND used.mode = '${mode}'
+          ORDER BY 1)`;
 
 // Asks for the stronger lock only once the API waits to store its refusal.
 //
-// The API does that in one transaction. It locks the call, shares the
-// replacement, marks the confirmation and the proposal as answered, frees the
-// session in its very next statement, undoes the booking it tried, and then
+// The API does that in one transaction. It locks the call, makes its checks,
+// marks the confirmation, the proposal and the session as answered in three
+// statements that follow each other, undoes the booking it tried, and then
 // writes the replacement, where it meets this fixture's lock.
 //
-// xmax names who changed a row, but also who only locked it. cmax tells them
-// apart. It is the number of the statement that changed the row, and a lock
-// leaves it as it was in the baseline. Whoever wrote or locked anything before
-// the answer was under way is not the answer, whatever else it did. Nor is
-// whoever has not written a confirmation. Nor is a booking that went through,
-// which waits here too, but has written an order.
+// So this looks at the rows of this one question. A lock on their tables would
+// say little, since a statement that finds no row takes the same one. xmax
+// names who changed a row, but also who only locked it. cmax tells them apart.
+// It is the number of the statement that changed the row, and a lock leaves it
+// as it was in the baseline. Whoever has not changed all three rows, one right
+// after the other, is not the answer. Nor is whoever wrote or locked anything
+// before the answer was under way, or wrote any other table, or left out one of
+// the checks.
 //
 // Whoever did all of that may still not be the answer. But the answer locks the
 // call before anything else, so then it waits for them. While anybody waits
 // for them, they are left alone.
 //
-// What cannot be told apart is a second transaction that does all of this
-// while the answer has not yet reached the database.
+// What is left is a transaction that itself gives a complete answer to this
+// very question, in the product's own steps, while the answer has not yet
+// reached the database.
 //
 // The stronger lock has to wait for everybody who shares the replacement. If
 // one of them comes to wait for the fixture as well, that is a circle too, and
@@ -176,36 +218,30 @@ const readBaseline = `
 // the fixture joins in only in the second half of that second, and not at its
 // very end. It stops waiting before the server would look for it, or for
 // anybody who shared the replacement after this was asked.
-const contestRefusal = ({ begun, session, proposal }) => `
+const contestRefusal = ({ begun, session, proposal, confirmation }) => `
   SET LOCAL statement_timeout = '900ms';
   SELECT to_jsonb(count(*)::int) FROM (
     SELECT 1 FROM voice.intent i
     WHERE i.intent_id = :'intent'::uuid AND EXISTS (
       SELECT 1
-      FROM voice.session s
-      JOIN voice.proposal p USING (voice_session_id)
+      FROM ${QUESTION}
       JOIN pg_locks answer ON answer.locktype = 'transactionid'
         AND answer.granted AND answer.mode = 'ExclusiveLock'
         AND answer.transactionid = s.xmax AND answer.transactionid = p.xmax
+        AND answer.transactionid = c.xmax
       JOIN pg_locks waiting ON waiting.pid = answer.pid AND NOT waiting.granted
         AND waiting.transactionid = pg_current_xact_id_if_assigned()::xid
         AND clock_timestamp() - waiting.waitstart
           BETWEEN interval '500 milliseconds' AND interval '900 milliseconds'
-      WHERE s.voice_session_id = :'session'::uuid
-        AND p.proposal_ref = :'proposal'
+      WHERE ${THIS_QUESTION}
         AND -age(answer.transactionid) > ${begun}
         AND s.cmax::text::bigint <> ${session}
         AND p.cmax::text::bigint <> ${proposal}
+        AND c.cmax::text::bigint <> ${confirmation}
         AND s.cmax::text::bigint = p.cmax::text::bigint + 1
-        AND EXISTS (
-          SELECT 1 FROM pg_locks confirmed
-          WHERE confirmed.pid = answer.pid
-            AND confirmed.mode = 'RowExclusiveLock'
-            AND confirmed.relation = 'voice.confirmation'::regclass)
-        AND NOT EXISTS (
-          SELECT 1 FROM pg_locks booked
-          WHERE booked.pid = answer.pid AND booked.mode = 'RowExclusiveLock'
-            AND booked.relation = 'ops.phase1_owned_orders'::regclass)
+        AND p.cmax::text::bigint = c.cmax::text::bigint + 1
+        AND ${tablesOfAnswer("RowExclusiveLock")} = ${listed(REFUSAL_WRITES)}
+        AND ${tablesOfAnswer("RowShareLock")} @> ${listed(ANSWER_CHECKS)}
         AND NOT EXISTS (
           SELECT 1 FROM pg_locks held_up
           WHERE NOT held_up.granted
@@ -356,7 +392,7 @@ const rehearsal = {
     movePickupExpiry,
     holdReplacement,
     readBaseline,
-    contestRefusal({ begun: 0, session: 0, proposal: 0 }),
+    contestRefusal({ begun: 0, session: 0, proposal: 0, confirmation: 0 }),
     readAdmittedSession,
     readPersisted,
     "\\o",
@@ -415,16 +451,25 @@ async function checkDatabase(database) {
  * Null when VA-R05 may start; otherwise what is missing. Runs before anything
  * that costs money.
  *
+ * `readbackGap` is what the reservation lacks to have the confirmations read
+ * aloud, or null.
+ *
  * `admitCall` has the target API admit the call that is about to be placed,
  * and resolves to its `{ account, channel, session }`, or to null. The API
  * keeps one session per provider call, so the call itself gets that same one.
  * It is asked last: until then, nothing is written anywhere.
  */
-export async function checkR05Readiness({ database, provider, admitCall }) {
+export async function checkR05Readiness({
+  database,
+  provider,
+  readbackGap,
+  admitCall,
+}) {
   if (!database) return "fixture_database_not_mounted";
   // Old output that comes back can only be told from the provider's new answer
   // where the provider names its responses. Gemini does not.
   if (provider !== "openai_realtime") return "provider_responses_not_named";
+  if (readbackGap) return readbackGap;
   const missing = await checkDatabase(database);
   if (missing) return missing;
   const admitted = await admitCall().catch(() => null);
