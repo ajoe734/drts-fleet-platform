@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:drts:planned:search-service-knowledge-proposal:v1",
+  "title": "Planned search_service_knowledge proposal v1",
+  "description": "待實作契約。僅有 query；權限、scope、時間與語言由可信後端 envelope 提供。本 schema 不是現有 runtime 已接線的證據。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "name",
+    "args"
+  ],
+  "properties": {
+    "name": {
+      "const": "search_service_knowledge"
+    },
+    "args": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "query"
+      ],
+      "properties": {
+        "query": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500,
+          "pattern": "\\S",
+          "description": "原始字串最多 500 Unicode code points 且須含非空白；通過 strict 驗證後才 trim。不可解讀 query 內 URL 為抓取授權。"
+        }
+      }
+    }
+  }
+}

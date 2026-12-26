@@ -1,0 +1,14 @@
+{
+  "contractVersion": "passenger-knowledge-result.v1",
+  "status": "conflict",
+  "reasonCode": "KNOWLEDGE_CONFLICT",
+  "decisionId": "ad65e747-c13b-5046-a5f2-52129ca7e779",
+  "evidenceSetId": null,
+  "issuedAt": "2026-12-01T08:00:00Z",
+  "expiresAt": "2026-12-01T08:00:20Z",
+  "releaseId": "789a904f-24b2-5dd5-9a16-35f3a3ec703b",
+  "corpusEpoch": 2,
+  "action": "handoff",
+  "clarification": null,
+  "evidence": []
+}
