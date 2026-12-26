@@ -25,6 +25,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { createAsteriskDriver } from "../asterisk/asterisk-driver.mjs";
+import { startAriRelay } from "../asterisk/isolated/ari-relay.mjs";
+import { createProviderStageFactory } from "./provider-stage.mjs";
+import { openCall } from "./drive-call.mjs";
 import { prepareStaging } from "../asterisk/isolated/staging.mjs";
 import { PINS } from "../asterisk/readiness.mjs";
 import { digestBytes, fixtureSha256 } from "../evidence/format.mjs";
@@ -48,6 +51,9 @@ const CORPUS = here("../../../fixtures/voice-audio-e2e/manifest.json");
 
 // Names and ports of the PBX as sip-ua-preflight/config.mjs writes them, and the
 // two service ports that asterisk/isolated/run.mjs uses beside them.
+const RELAY = 18092;
+const IDENTITY = "http://127.0.0.1:18093";
+const EMAIL = "voice-media-worker@isolated.invalid";
 const APP = "media-spike";
 const ENDPOINT = "spike-endpoint";
 const PORTS = Object.freeze({ api: 18080, ari: 18088, worker: 18091 });
@@ -93,6 +99,7 @@ const run = promisify(execFile);
 
 /** The outside world. Tests replace single entries. */
 export const isolatedSystem = Object.freeze({
+  startAriRelay,
   limits: LIMITS,
   environment: process.env,
   spawn,
@@ -126,7 +133,19 @@ export const isolatedSystem = Object.freeze({
     // Its services log to stdout, which belongs to the report of ../run.mjs.
     requireApi("@nestjs/common").Logger.overrideLogger(false);
     const { require: requireTs } = requireApi("tsx/cjs/api");
-    return requireTs(PRODUCT, fileURLToPath(import.meta.url));
+    const load = (path) =>
+      requireTs(here(path), fileURLToPath(import.meta.url));
+    return {
+      ...requireTs(PRODUCT, fileURLToPath(import.meta.url)),
+      loadCallModules: () => ({
+        ...load("../provider/worker-profile.ts"),
+        ...load("../provider/native-tool-events.ts"),
+        ...load("../provider/full-booking/database.ts"),
+        ...load(
+          "../../../../apps/voice-media-worker/src/providers/native-voice/current-time-context.ts",
+        ),
+      }),
+    };
   },
 });
 
@@ -138,6 +157,7 @@ function readSettings(environment) {
     }),
   );
   // Where Docker finds `work`, if this process sees it under another path.
+  settings.source = environment.VOICE_COMPOSE_SOURCE || here("../");
   settings.workSource = environment.VOICE_COMPOSE_WORK_SOURCE || settings.work;
   for (const key of ["apiImage", "workerImage"]) {
     if (!LOOPBACK_IMAGE.test(settings[key])) {
@@ -333,6 +353,16 @@ async function stopApi(system, container) {
 const apiEnvironment = (system, connectionString, fixture) => ({
   NODE_ENV: "test",
   AUTH_MODE: "test",
+  VOICE_ISOLATED_IDENTITY_ORIGIN: IDENTITY,
+  WORKLOAD_IDENTITY_GOOGLE_SERVICE_PRINCIPALS: JSON.stringify([
+    {
+      principalId: "isolated-voice-media-worker",
+      serviceAccountEmail: EMAIL,
+      scopes: ["voice:capability:issue"],
+      allowedTokenAudiences: [`http://${at(PORTS.api)}`],
+      routeScopes: ["* /api/callcenter/*"],
+    },
+  ]),
   API_HOST: "127.0.0.1",
   API_PORT: String(PORTS.api),
   DATABASE_URL: connectionString,
@@ -384,7 +414,7 @@ async function startApi(
   const { seedVoiceAudioRun, VoicePolicyService } = system.loadProduct();
   const fixture = await seedVoiceAudioRun({ runId: dbRunId, database });
   // The Worker reports its PJSIP endpoint as the provider account.
-  await database.withTransaction((tx) =>
+  const line = await database.withTransaction((tx) =>
     new VoicePolicyService(undefined, database).upsertLineBindingDurable(tx, {
       providerAccountId: ENDPOINT,
       dnis: fixture.dnis,
@@ -399,6 +429,11 @@ async function startApi(
     stage: "api_db",
     image: current.settings.apiImage,
     environment: apiEnvironment(system, connectionString, fixture),
+    options: [
+      "--volume",
+      `${current.settings.source}/asterisk/isolated/google-identity.mjs:/identity.mjs:ro`,
+    ],
+    command: ["node", "--import", "/identity.mjs", "dist/main.js"],
   });
   // A failed spawn has no process ID. It shows as no answer below.
   container.on("error", () => {});
@@ -416,7 +451,11 @@ async function startApi(
   }
   return Object.freeze({
     baseUrl: `http://${at(PORTS.api)}/api`,
-    fixture: Object.freeze({ ...fixture }),
+    fixture: Object.freeze({
+      ...fixture,
+      providerAccountId: ENDPOINT,
+      lineBindingId: line.lineBindingId,
+    }),
   });
 }
 
@@ -589,9 +628,7 @@ const SEEDED_ROWS = Object.freeze({
 /**
  * The readers of resource-readback.mjs for one run. They ask Docker, the
  * processes in the run's containers and the run's database. They never see the
- * approved scope. `readAudioProfile`, `readWorkerContent` and `readProvider` are
- * absent because nothing that runs reports those values, see
- * resource-readback.md, "Fields without a source".
+ * approved scope. Session fields are only due after SIP negotiation.
  */
 function createReaders(system, current) {
   const inContainer = (stage, script, ...args) =>
@@ -678,6 +715,9 @@ function createReaders(system, current) {
     },
 
     readCorpus: () => current.corpus,
+    readWorkerContent: (call) => call.content(),
+    readAudioProfile: (call) => call.audioProfile(),
+    readProvider: (call) => call.profile(),
 
     async readSettings(_resource, { stage }) {
       const pairs = (text) => text.split("\0").slice(0, -1);
@@ -726,7 +766,7 @@ function openRun(system, { runId, approvedScope }) {
 }
 
 /**
- * Returns the `api_db`, `asterisk` and `worker` entries of `stageFactories`.
+ * Returns all four entries of `stageFactories`.
  * Every run gets its own containers, database, credentials and readers.
  */
 export function createIsolatedStageFactories({
@@ -738,6 +778,10 @@ export function createIsolatedStageFactories({
     if (!runs.has(input.runId)) runs.set(input.runId, openRun(system, input));
     const current = runs.get(input.runId);
     const stage = createFactory(current)(input);
+    if (stageId === "provider") runs.delete(input.runId);
+    async function closeRelay() {
+      if (stageId === "worker") await current.relay?.close();
+    }
 
     // ../run.mjs exits once it has reported, and with it the attempts to remove
     // a container. So a stage has not failed before its container is gone, or
@@ -758,11 +802,25 @@ export function createIsolatedStageFactories({
     }
     return {
       ...stage,
-      acquireResource: (ctx) =>
-        removedOnFailure(stage.acquireResource(ctx), system.limits.lateRemoval),
+      async acquireResource(ctx) {
+        try {
+          return await removedOnFailure(
+            stage.acquireResource(ctx),
+            system.limits.lateRemoval,
+          );
+        } catch (error) {
+          await closeRelay();
+          throw error;
+        }
+      },
       // Its limits already use up `releaseMs`, and its container was running.
-      releaseResource: (resource, info) =>
-        removedOnFailure(stage.releaseResource(resource, info), 0),
+      async releaseResource(resource, info) {
+        try {
+          await removedOnFailure(stage.releaseResource(resource, info), 0);
+        } finally {
+          await closeRelay();
+        }
+      },
     };
   };
 
@@ -786,7 +844,7 @@ export function createIsolatedStageFactories({
       createAsteriskStageFactory({
         ari: {
           httpBaseUrl: `http://${at(PORTS.ari)}`,
-          wsBaseUrl: `ws://${at(PORTS.ari)}`,
+          wsBaseUrl: `ws://${at(RELAY)}`,
         },
         build({ runNamespaceHash }) {
           const { pbxPackage } = current.settings;
@@ -812,6 +870,11 @@ export function createIsolatedStageFactories({
         env: {
           NODE_ENV: "test",
           VOICE_MEDIA_PORT: String(PORTS.worker),
+          VOICE_ISOLATED_IDENTITY_ORIGIN: IDENTITY,
+          VOICE_NATIVE_ROUTE_ENABLED: "true",
+          VOICE_NATIVE_PROVIDER: "openai_realtime",
+          VOICE_NATIVE_REALTIME_API_KEY: "deterministic-double-no-provider",
+          VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED: "false",
           VOICE_PBX_CARRIER_ENDPOINT_NAME: ENDPOINT,
           VOICE_PBX_NEGOTIATED_FORMAT: "ulaw",
         },
@@ -819,17 +882,55 @@ export function createIsolatedStageFactories({
           ariPassword: current.ariPassword,
           internalKey: system.secret(),
         }),
-        // The image's own command is the built server.js that `entry` names.
-        startWorker: ({ env }) =>
-          startContainer(system, current, {
+        async startWorker({ env }) {
+          current.workerEnv = env;
+          current.events = [];
+          current.relay = await system.startAriRelay({
+            port: RELAY,
+            target: PORTS.ari,
+            onGap: () => {
+              current.gap = true;
+            },
+            onMediaText: () => {},
+            onEvent: (text) => {
+              try {
+                current.events.push(JSON.parse(text));
+              } catch {
+                current.gap = true;
+              }
+            },
+          });
+          const source = current.settings.source;
+          return startContainer(system, current, {
             name: current.nameOf("worker"),
             stage: "worker",
             image: current.settings.workerImage,
             environment: env,
-          }),
+            options: [
+              "--volume",
+              `${source}/asterisk/isolated/google-identity.mjs:/identity.mjs:ro`,
+              "--volume",
+              `${source}/compose/provider-stage.mjs:/provider.mjs:ro`,
+            ],
+            command: [
+              "node",
+              "--import",
+              "/identity.mjs",
+              "--input-type=module",
+              "--eval",
+              'import {main} from "./dist/server.js"; import {isolatedTransport} from "/provider.mjs"; await main({nativeVoiceTransportFactory:isolatedTransport});',
+            ],
+          });
+        },
         probeReady: (request) => probeWorker(system, current, request),
         observeResources: current.readback.worker,
         timeoutMs: system.limits.workerStage,
+      }),
+    ),
+    provider: forRun("provider", (current) =>
+      createProviderStageFactory({
+        open: (input) => openCall({ ...input, current, system, email: EMAIL }),
+        observeResources: current.readback.provider,
       }),
     ),
   };

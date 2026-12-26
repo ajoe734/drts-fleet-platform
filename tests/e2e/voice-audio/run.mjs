@@ -9,6 +9,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { driveCall } from "./compose/drive-call.mjs";
 import { createIsolatedStageFactories } from "./compose/isolated-wiring.mjs";
 import { createLifecycleCancellation } from "./compose/lifecycle.mjs";
 import {
@@ -18,12 +19,9 @@ import {
 } from "./compose/run-harness.mjs";
 import { EvidenceError } from "./evidence/format.mjs";
 
-// Starting a call still needs the `provider` stage and `driveCall`, the next part
-// of VOICE-E2E-COMPOSE-001. Until then every valid request is refused with
-// `missing_stage` at `provider`, before a stage factory is called.
 export const wiring = Object.freeze({
   stageFactories: Object.freeze({ ...createIsolatedStageFactories() }),
-  driveCall: undefined,
+  driveCall,
   // Worst case 280 + 10 * 45 + 10 + 4 * 35 = 880 s, inside the 900 s limit of
   // the execution envelope in tools/voice-d2-live-provider. The basis of each
   // limit is in compose/README.md, "Time limits".
