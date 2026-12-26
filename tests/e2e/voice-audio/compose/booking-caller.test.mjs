@@ -748,7 +748,7 @@ for (const [name, street, place] of [
       if (answer === "reject") {
         assert.equal(row.branch, "reject");
         assert.equal(row.source_turn_id, "utt_c12_01");
-        assert.notEqual(row.transcoded_sha256, confirm.sha256);
+        assert.equal(row.transcoded_sha256, rejection.transcoded.sha256);
       } else if (text === readback) {
         assert.equal(row.reason, "missing_rate");
       } else {

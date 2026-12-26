@@ -1,7 +1,7 @@
 # VA-B01 來電端與回放檢核
 
 VOICE-E2E-COMPOSE-001-DEV-34 處理即時叫車與防止誤建單。基準為
-`origin/dev` 的 `1d64278b5fc468c780f3dc73cfb4b2d80472cbc7`。
+`origin/dev` 的 `ace7a47fea8556ec3a9db353ecbf4fd2f9dff872`。
 依[執行計畫 A1](../../../../docs/03-runbooks/voice-e2e-audio-simulation-execution-plan-20261212.md)
 與[驗收 4.1](../../../../docs/04-uat/voice-e2e-audio-simulation-acceptance-20261212.md)，
 保留 #3885、#4072 的原案例、分母和單一入口。此模組只選擇來電音檔。
@@ -106,9 +106,9 @@ const row = await caller.reply();
 | affirm、repeat、pardon                                          | utt_b01_01 後的核對或澄清          | 缺獨立音檔                                             |
 | confirm                                                         | evt_b01_rb → utt_b01_02            | 音檔可用，須另通過完整覆誦檢核                         |
 | correct、unclear                                                | evt_b01_rb → utt_b01_02 的替代回答 | 缺獨立音檔                                             |
-| reject                                                          | 上述替代回答，來源限定 utt_c12_01  | 基準缺 #4792。合入後只作 DEV-31 技術反例，不改 VA-C12  |
+| reject                                                          | 上述替代回答，來源限定 utt_c12_01  | 可用（#4792）。只作 DEV-31 技術反例，不改 VA-C12       |
 
-基準共 16 個分支，其中 14 個為 `missing_branch_audio`。
+基準共 16 個分支，其中 13 個為 `missing_branch_audio`。
 [policy.nextTurn](../provider/full-booking/policy.mjs) 只判斷分支，不使用 DEV-4 的句子。
 兩個地圖都用 audio-pickup、audio-dropoff，故另核對
 [COMPOSE 合成地址](./isolated-wiring.mjs) 和提案完整條件。南港軟體園區二期在此地圖
