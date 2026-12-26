@@ -400,13 +400,15 @@ class Dialogue {
       const result = JSON.parse(text.slice(text.indexOf("{")));
       note({ settled: result.outcome, status: result.data?.decision_status });
       this.say(
-        /reject/.test(result.data?.decision_status)
-          ? "declined"
-          : this.intent === "change"
-            ? "changed"
-            : this.intent === "cancel"
-              ? "cancelled"
-              : "booked",
+        result.outcome !== "ok" || result.error_code
+          ? "unavailable"
+          : /reject/.test(result.data?.decision_status)
+            ? "declined"
+            : this.intent === "change"
+              ? "changed"
+              : this.intent === "cancel"
+                ? "cancelled"
+                : "booked",
       );
     } else if (code === "CONFIRMATION_ANSWER_DISCARDED") this.say("again");
     else if (this.presented) this.say("waiting");

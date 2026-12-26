@@ -7,9 +7,10 @@ export const speech = {
   changed: { text: "已經幫您修改預約時間，謝謝您。" },
   cancelled: { text: "已經幫您取消預約單，謝謝您。" },
   c01_fee_answer: {
-    text: "已為您查詢取消費用條件，目前僅預覽尚未取消。",
+    text: "目前無法確定取消費用金額，需要由客服確認，目前尚未取消。",
     feeAnswer: true,
   },
+  unavailable: { text: "目前無法為您完成預約，請轉接專人協助。" },
   b02_timing: {
     text: "請問您要預約什麼時間上車？",
     answer: "b02_timing",

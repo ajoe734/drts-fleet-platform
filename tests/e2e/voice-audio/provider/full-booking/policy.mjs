@@ -79,18 +79,28 @@ export function assertTaipeiMidnightMargin(
   return remainingMs;
 }
 
-const CANCEL_FEE_ANSWER_PATTERN =
-  /取消.{0,12}(費|费|金[額额]|收[費费]|免[費费]|不收[費费]|不需|不用.{0,4}[錢钱費费]|多少[錢钱]|政策|條件|条件)|(?:免[費费]|免費取消|免费取消|不收(?:取)?(?:任何)?(?:取消)?[費费錢钱]|手[續续][費费]|違[約约]金|取消費|取消费|收[費费]|費用|费用|金[額额]|多少[錢钱]|\d+\s*[元塊块])|(?:無法|无法|目前(?:還|还)?(?:無法|无法|不)?|尚(?:未|無|无)|沒[有]?辦法|没[有]?办法).{0,10}(?:確[定認]|确[定认]|計算|计算|告知|查[詢询]|顯示|显示|提供).{0,8}(?:金[額额]|費[用]?|费[用]?|多少[錢钱]|取消費|取消费)/u;
+const FEE_CONCRETE_AMOUNT_PATTERN =
+  /(?:取消費|取消费|手[續续][費费]|違[約约]金|[費费]用|收(?:取)?|金額|金额|付(?:款)?|是|為|为).{0,8}(?:\d+|[零〇一二兩两三四五六七八九十百千]+)(?:\.\d+)?\s*(?:元|塊|块|圓|圆)|(?:\d+|[零〇一二兩两三四五六七八九十百千]+)(?:\.\d+)?\s*(?:元|塊|块|圓|圆).{0,6}(?:取消費|取消费|手[續续][費费]|違[約约]金|[費费]用)/u;
+const FEE_FREE_PATTERN =
+  /(?<!不是|並非|并非|不|非|沒|没)(?:免[費费]|免收)|不收(?:取)?(?:任何)?(?:取消)?[費费錢钱]|不會收(?:取)?(?:任何)?(?:取消)?[費费錢钱]|不会收(?:取)?(?:任何)?(?:取消)?[费钱]|無[須需](?:支?付)?(?:任何)?(?:取消)?[費费錢钱]|无[须需](?:支?付)?(?:任何)?(?:取消)?[费钱]|不用(?:支?付|繳|缴)(?:任何)?(?:取消)?[費费錢钱]|(?:0|零|〇)\s*(?:元|塊|块)/u;
+const FEE_UNKNOWN_OR_CS_PATTERN =
+  /(?:無法|无法|尚[未無无]|還?沒[有]?辦法|还?没[有]?办法|查不到|找不到|不能|暫時無法|暂时无法).{0,8}(?:確[定認]|确[定认]|計算|计算|告知|查[得明到]|顯示|显示|提供|得知).{0,10}(?:取消[費费]?|金[額额]|[費费]用?|[錢钱])|(?:取消[費费]?|金[額额]|[費费]用?).{0,8}(?:無法|无法|尚[未無无]|還?沒[有]?辦法|还?没[有]?办法|查不到|不能|暫時無法|暂时无法).{0,6}(?:確[定認]|确[定认]|計算|计算|告知|顯示|显示|提供|得知)|(?:取消[費费]?|金[額额]|[費费]用?).{0,10}(?:需[要]?|要|須|须|將|将|交)(?:由)?客服(?:人員|人员)?確[認认定]|(?:需[要]?|要|須|须|將|将|交)(?:由)?客服(?:人員|人员)?確[認认定].{0,8}(?:取消[費费]?|金[額额]|[費费]用?)/u;
 
-// Verify the AI's preview answer addressed cancellation fees without storing
-// or returning any transcript text.
+// Verify the AI's preview answer gave an actual cancellation-fee answer
+// (amount, free/no-charge, or unable to determine / requires customer service
+// confirmation) — echoing the question or saying it checked policy fails —
+// without storing or returning any transcript text.
 export function evaluateCancelFeeAnswer(text) {
   const normalized =
     typeof text === "string" ? text.replace(/\s+/gu, "") : "";
   if (!normalized)
     return { fee_answer_verified: false, fee_answer_sha256: null };
+  const answered =
+    FEE_CONCRETE_AMOUNT_PATTERN.test(normalized) ||
+    FEE_FREE_PATTERN.test(normalized) ||
+    FEE_UNKNOWN_OR_CS_PATTERN.test(normalized);
   return {
-    fee_answer_verified: CANCEL_FEE_ANSWER_PATTERN.test(normalized),
+    fee_answer_verified: answered,
     fee_answer_sha256: createHash("sha256").update(normalized).digest("hex"),
   };
 }

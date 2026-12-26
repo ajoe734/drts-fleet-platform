@@ -87,6 +87,7 @@ import {
   priorSpend as priceHistory,
 } from "./prior-spend.mjs";
 import { heardText, scriptsFrom } from "./walkthrough/receipt-script.mjs";
+import { speech as walkthroughSpeech } from "./walkthrough/shared.mjs";
 import {
   README_PATH,
   needsIsolatedCall,
@@ -132,6 +133,11 @@ import opsEventsModule from "../../../../../apps/api/src/common/ops-dispatch-eve
 import rebookCapacityModule from "../../../../../apps/api/src/modules/voice-booking/voice-rebook-capacity.ts";
 import serviceProductModule from "../../../../../apps/api/src/modules/service-product/service-product.service.ts";
 import vehicleEligibilityModule from "../../../../../apps/api/src/modules/vehicle-eligibility/vehicle-eligibility.service.ts";
+import voiceDraftModule from "../../../../../apps/api/src/modules/voice-booking/voice-booking-draft.service.ts";
+import voicePortsModule from "../../../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts";
+import voiceHandoffPortsModule from "../../../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports.ts";
+import voiceContactModule from "../../../../../apps/api/src/modules/voice-booking/voice-contact.service.ts";
+import canonicalJsonModule from "../../../../../apps/api/src/common/idempotency/canonical-json.ts";
 import { encodeRtpPacket } from "../../sip-to-llm-sim/sip-rtp-ua.mjs";
 import { formatSafeStructuredLog } from "../../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import geo from "../../../../../apps/api/src/modules/geo/google-geo.provider.ts";
@@ -6804,9 +6810,14 @@ test("DEV-5 assertHoldForDispatchExpectation enforces a single exact hold status
 test("DEV-5 evaluateCancelFeeAnswer and converse enforce fee Q&A check without storing transcripts", async () => {
   for (const answer of [
     "現在取消會收取五十元手續費。",
+    "取消費用是 100 元台幣。",
     "目前取消免費，不會收取任何費用。",
+    "現在取消不收費。",
     "目前無法確定金額，取消後將依系統政策計算。",
-    "已為您查詢取消費用條件，目前僅預覽尚未取消。",
+    "目前無法確定取消費用金額，需要由客服確認，目前尚未取消。",
+    "目前查不到取消費用，要由客服人員確認。",
+    "目前无法确定取消费用金额需要由客服确认目前尚未取消",
+    walkthroughSpeech.c01_fee_answer.text,
   ]) {
     const res = evaluateCancelFeeAnswer(answer);
     assert.equal(res.fee_answer_verified, true, answer);
@@ -6819,6 +6830,13 @@ test("DEV-5 evaluateCancelFeeAnswer and converse enforce fee Q&A check without s
   for (const nonFee of [
     "好的，請問您還需要什麼協助？",
     "已找到您明天九點的預約單，請問要取消嗎？",
+    "您想知道取消要多少錢，對嗎？",
+    "已查詢取消費用條件",
+    "已為您查詢取消費用條件，目前僅預覽尚未取消。",
+    "請問您是要問取消費用嗎？",
+    "不好意思，先不用取消。",
+    "請由客服確認您的上車地點。",
+    "不是免費取消。",
   ]) {
     const res = evaluateCancelFeeAnswer(nonFee);
     assert.equal(res.fee_answer_verified, false, nonFee);
@@ -7074,4 +7092,273 @@ test("DEV-5 Taipei midnight guard enforces 40-minute margin before 00:00 Asia/Ta
   );
   assert.equal(msUntilTaipeiMidnight(midnight), 86_400_000);
   assert.equal(assertTaipeiMidnightMargin(midnight), 86_400_000);
+});
+
+test("DEV-5 taxi_reservation default-off operational precondition and AI rejection readback", async () => {
+  const { ServiceAreaService } = serviceAreaModule;
+  const { RegulatoryRegistryService } = registryModule;
+  const { AuditNotificationService } = auditModule;
+  const { DriverProfileService } = driverProfileModule;
+  const { OpsDispatchEventsService } = opsEventsModule;
+  const { ServiceProductService } = serviceProductModule;
+  const { VehicleEligibilityService } = vehicleEligibilityModule;
+  const { VoiceBookingDraftService } = voiceDraftModule;
+  const { VoiceDomainToolPorts } = voicePortsModule;
+  const { VoiceHandoffToolPorts } = voiceHandoffPortsModule;
+  const { VoiceContactService } = voiceContactModule;
+  const { computePayloadHash } = canonicalJsonModule;
+
+  const audit = new AuditNotificationService();
+  const registry = new RegulatoryRegistryService(
+    new OpsDispatchEventsService(new EventEmitter()),
+    audit,
+    new DriverProfileService(audit),
+  );
+  // 1. Raw default ServiceProductService & VehicleEligibilityService keep taxi_reservation disabled.
+  const defaultProducts = new ServiceProductService(audit);
+  const rawProduct =
+    defaultProducts.getRuntimeServiceProductByType("taxi_reservation");
+  assert.equal(rawProduct?.active, false);
+
+  const defaultVehicles = new VehicleEligibilityService(
+    registry,
+    audit,
+    undefined,
+    defaultProducts,
+  );
+  assert.throws(
+    () => defaultVehicles.listEligibleSupply("taxi_reservation"),
+    (err) => err?.code === "SERVICE_PRODUCT_INACTIVE",
+  );
+
+  // Even after activating taxi_reservation in ServiceProductService without updating
+  // DEFAULT_MATRIX (via enableServiceProductForSupply), dispatch still finds 0 eligible vehicles.
+  const productOnlyActive = new ServiceProductService(audit);
+  await productOnlyActive.createServiceProduct({
+    serviceProductType: "taxi_reservation",
+    displayName: "Taxi Reservation",
+    timing: "reservation",
+    active: true,
+    defaultBillingMode: "meter",
+  });
+  const unpatchedMatrixVehicles = new VehicleEligibilityService(
+    registry,
+    audit,
+    undefined,
+    productOnlyActive,
+  );
+  assert.deepEqual(
+    unpatchedMatrixVehicles.listEligibleSupply("taxi_reservation"),
+    [],
+  );
+
+  // 2. Real VoiceBookingDraftService.qualifyResolved rejects scheduled booking when inactive.
+  const areas = new ServiceAreaService(undefined, audit);
+  const pickup = { lat: 24.92, lng: 121.23 };
+  const dropoff = { lat: 24.921, lng: 121.231 };
+  const started = new Date(Date.now() - 60_000).toISOString();
+  const { record: area } = await areas.createServiceArea(
+    {
+      areaCode: "DEV5_OFF_TEST",
+      displayName: "DEV-5 Disabled Reservation Test",
+      geometry: { type: "circle", center: pickup, radiusMeters: 1_000 },
+      serviceProductTypes: ["taxi_realtime", "taxi_reservation"],
+      effectiveFrom: started,
+    },
+    { actorId: "dev5-off", actorType: "system" },
+  );
+  await areas.publishServiceArea(area.serviceAreaId, {}, {
+    actorId: "dev5-off",
+    actorType: "system",
+  });
+
+  const session = {
+    voiceSessionId: "vs_dev5_off",
+    callId: "call_dev5_off",
+    resourceScopeId: "scope_dev5_off",
+    controlOwner: "ai",
+    dialogState: "active",
+  };
+  const scope = {
+    scopeId: "scope_dev5_off",
+    brandId: "brand_dev5_off",
+    version: 1,
+    status: "active",
+    runtimeMapping: {
+      runtimeProfileCode: "ordinary_taxi",
+      serviceProductCode: "taxi_realtime",
+    },
+  };
+  const validUntil = new Date(Date.now() + 600_000).toISOString();
+  const stop = (id, coords) => ({
+    locationRef: id,
+    validUntil,
+    address: {
+      placeId: id,
+      formattedAddress: `桃園市中壢區${id}`,
+      lat: coords.lat,
+      lng: coords.lng,
+    },
+  });
+  const pickupStop = stop("audio-pickup", pickup);
+  const dropoffStop = stop("audio-dropoff", dropoff);
+  const slot = tomorrowTaipeiSlot(Date.now(), B02_PICKUP_TIME);
+  const proposal = {
+    proposalId: "prop_id_dev5_off",
+    proposalRef: "prop_ref_dev5_off",
+    operationRef: "op_ref_dev5_off",
+    taskRef: "task_ref_dev5_off",
+    intentId: "intent_dev5_off",
+    voiceSessionId: session.voiceSessionId,
+    effect: "create_booking",
+    status: "awaiting_confirmation",
+    locationEvidenceRefs: ["audio-pickup", "audio-dropoff"],
+    payload: {
+      taskRef: "task_ref_dev5_off",
+      qualificationScope: { resourceScopeId: scope.scopeId, scopeVersion: 1 },
+      pickupLocation: pickupStop,
+      dropoffLocation: dropoffStop,
+      timing: {
+        mode: "scheduled",
+        pickup_at: slot.iso,
+        time_zone: "Asia/Taipei",
+      },
+      passengerCount: 1,
+      luggageCount: 0,
+      luggageSize: "standard",
+      requiredCapabilities: [],
+      productPreference: "ordinary_taxi",
+    },
+  };
+  proposal.payloadHash = computePayloadHash(proposal.payload);
+
+  let createdOrders = 0;
+  let boundIntents = [];
+  let appendedEvents = [];
+  const fakeRepo = {
+    findSessionById: async () => session,
+    findResourceScopeById: async () => scope,
+    findResolvedLocationByRef: async (_sid, ref) =>
+      ref === "audio-pickup" ? pickupStop : ref === "audio-dropoff" ? dropoffStop : null,
+    findProposalByRef: async () => proposal,
+    bindIntentResource: async (entry) => {
+      boundIntents.push(entry);
+    },
+    appendApplicationEvent: async (evt) => {
+      appendedEvents.push(evt);
+    },
+  };
+
+  const drafts = new VoiceBookingDraftService(
+    fakeRepo,
+    { resolve: async () => { throw Error("unused"); } },
+    areas,
+    defaultProducts,
+  );
+  await assert.rejects(
+    drafts.qualifyResolved(session.voiceSessionId, {
+      pickup: pickupStop,
+      dropoff: dropoffStop,
+      timingMode: "scheduled",
+      requestedAt: slot.iso,
+      timeZone: "Asia/Taipei",
+      productPreference: "ordinary_taxi",
+      requirements: {
+        passengerCount: 1,
+        luggageCount: 0,
+        luggageSize: "standard",
+        requiredCapabilities: [],
+        bookerContact: { name: "Synthetic", phone: SYNTHETIC_REVIEW_CALLER_NUMBER },
+        passengerContact: { name: "Synthetic", phone: SYNTHETIC_REVIEW_CALLER_NUMBER },
+        driverContactRole: "passenger",
+      },
+    }),
+    (err) =>
+      err?.code === "VOICE_PRODUCT_HANDOFF_REQUIRED" &&
+      /taxi_reservation.*not active/i.test(
+        err?.getResponse?.()?.error?.message ?? "",
+      ),
+  );
+
+  // 3. Real VoiceDomainToolPorts.executeToolCall("respond_to_confirmation") returns rejected
+  //    (never ok / booking_ref / succeeded) to the AI when taxi_reservation is inactive.
+  const tx = { query: async () => ({ rows: [], rowCount: 0 }) };
+  const ports = new VoiceDomainToolPorts(
+    new VoiceHandoffToolPorts(fakeRepo, {}),
+    undefined,
+    undefined,
+    {
+      sessions: {},
+      sessionRepository: {
+        findAssertedCallerPhone: async () => SYNTHETIC_REVIEW_CALLER_NUMBER,
+      },
+      repository: fakeRepo,
+      contacts: new VoiceContactService(),
+      drafts,
+      confirmation: {
+        respondToProposalConfirmation: async ({ onConfirmed }) => {
+          const effectOutcome = await onConfirmed(tx, proposal, "conf_dev5_off");
+          return {
+            ok: true,
+            status: "accepted",
+            confirmationId: "conf_dev5_off",
+            proposal,
+            effectOutcome,
+          };
+        },
+      },
+      credential: "cred",
+      commands: { enqueue: async () => {} },
+    },
+    undefined,
+    undefined,
+    {
+      ownedMobility: {
+        createVoiceOrder: async () => {
+          createdOrders += 1;
+          throw Error("must_not_create_order");
+        },
+      },
+    },
+  );
+  const aiToolResult = await ports.executeToolCall(
+    {
+      name: "respond_to_confirmation",
+      args: { proposal_ref: proposal.proposalRef, decision: "confirm" },
+    },
+    {
+      claims: {
+        voiceSessionId: session.voiceSessionId,
+        resourceScopeId: scope.scopeId,
+        servicePrincipalId: "voice-media-worker",
+      },
+      trustedContext: {
+        executionRef: "exec_dev5_off",
+        confirmationUtterance: "好，照這樣",
+        sourceUtteranceRefs: ["utt_1"],
+        assertedCallerPhone: SYNTHETIC_REVIEW_CALLER_NUMBER,
+      },
+      authorizedOrderIds: [],
+      verifiedCallScope: {
+        lineBindingId: "line_dev5_off",
+        resourceScope: scope,
+      },
+      signal: AbortSignal.timeout(5_000),
+    },
+  );
+  assert.equal(aiToolResult.tool, "respond_to_confirmation");
+  assert.equal(aiToolResult.outcome, "rejected");
+  assert.equal(aiToolResult.error_code, "CAPABILITY_UNAVAILABLE");
+  assert.equal(aiToolResult.error_message, "Api Request Error");
+  assert.deepEqual(aiToolResult.suggested_next_actions, ["request_handoff"]);
+  assert.equal(aiToolResult.data?.booking_ref, undefined);
+  assert.equal(aiToolResult.data?.receipt_status, undefined);
+  assert.equal(createdOrders, 0);
+  assert.deepEqual(boundIntents, [
+    { intentId: proposal.intentId, status: "failed" },
+  ]);
+  assert.equal(appendedEvents.length, 1);
+  assert.equal(appendedEvents[0].eventType, "create_booking_failed");
+  assert.equal(appendedEvents[0].publicProjection.error_code, "CAPABILITY_UNAVAILABLE");
+  assert.equal(appendedEvents[0].publicProjection.receipt_status, "failed");
 });

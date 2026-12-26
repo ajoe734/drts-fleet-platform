@@ -784,6 +784,9 @@ export async function readScheduledBooking(
     } else if (assignments.some((a) => a.status === "assigned")) {
       throw Error("unexpected_immediate_offer");
     }
+    const deadlinesNull =
+      rec.modifiableUntil === null && rec.cancelableUntil === null;
+    if (!deadlinesNull) throw Error("unexpected_reservation_deadlines");
     const summary = {
       order_sha256: hash(order.order_id),
       proposal_sha256: hash(slot.proposal_ref!),
@@ -794,6 +797,7 @@ export async function readScheduledBooking(
       dispatch_semantics: rec.dispatchSemantics,
       service_product_code: rec.serviceProductCode,
       pickup_matches_taipei: true,
+      deadlines_null: deadlinesNull,
       dispatch_expectation: dispatchExpectation,
       ...hold,
       jobs: jobs.length,
@@ -943,6 +947,9 @@ export async function readChangedBooking(
     );
     if (!assignmentMatches || !taskMatches)
       throw Error("dispatch_qualification_stale");
+    const deadlinesNull =
+      rec.modifiableUntil === null && rec.cancelableUntil === null;
+    if (!deadlinesNull) throw Error("unexpected_reservation_deadlines");
     const summary = {
       order_sha256: hash(previousOrderId),
       proposal_sha256: hash(slot.proposal_ref!),
@@ -952,6 +959,7 @@ export async function readChangedBooking(
       order_version: orderVersion,
       order_status: order.status,
       pickup_matches_taipei: true,
+      deadlines_null: deadlinesNull,
       assignment_matches_order: assignmentMatches,
       task_matches_order: taskMatches,
       dispatch_expectation: dispatchExpectation,
