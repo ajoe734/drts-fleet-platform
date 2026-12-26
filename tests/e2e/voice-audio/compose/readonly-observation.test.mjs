@@ -178,7 +178,8 @@ test("one acknowledged deterministic tool pair matches the formal admission, exe
   assert.equal(proof.api.executedTool, name);
   assert.equal(proof.api.requestIdHash, digestBytes(requestId));
   assert.equal(proof.api.sessionHash, digestBytes(session));
-  assert.equal(proof.api.channelHash, digestBytes(channel));
+  assert.equal(proof.admission.channelHash, digestBytes(channel));
+  assert.equal(proof.api.sessionHash, proof.admission.sessionHash);
   assert.equal(proof.connectionHash, input.state.tools.events[0].sessionIdHash);
   assert.equal(proof.api.toolCallIdHash, proof.toolCallIdHash);
   assert.equal(
@@ -240,6 +241,7 @@ for (const [label, options, code = "readonly_api_mismatch"] of [
     "unsuccessful execution",
     { mutate: ({ result }) => (result.outcome = "unavailable") },
   ],
+  ["empty knowledge payload", { mutate: ({ result }) => (result.data = {}) }],
   ["missing execution result", { mutate: ({ result }) => delete result.data }],
   [
     "unrelated execution reference",
@@ -278,12 +280,14 @@ test("reject missing, foreign, reordered and duplicate observations even with on
     (t) => t.events.push(t.events[1]),
     (t) => t.events.reverse(),
     (t) => (t.events[1].sessionIdHash = digestBytes("another")),
-    (t) => (t.pairs[1].event.connection_sha256 = digestBytes("another")),
-    (t) => (t.pairs[0].acknowledged = undefined),
-    (t) => (t.pairs[0].acknowledged.after_sequence = t.pairs[0].event.sequence),
-    (t) => (t.pairs[0].acknowledged.connection_sha256 = digestBytes("another")),
+    (t) => (t.native[1].event.connection_sha256 = digestBytes("another")),
+    (t) => (t.native[0].acknowledged = undefined),
     (t) =>
-      (t.pairs[0].acknowledged.tool_schema_sha256 = digestBytes("another")),
+      (t.native[0].acknowledged.after_sequence = t.native[0].event.sequence),
+    (t) =>
+      (t.native[0].acknowledged.connection_sha256 = digestBytes("another")),
+    (t) =>
+      (t.native[0].acknowledged.tool_schema_sha256 = digestBytes("another")),
     (t) => (t.outputs.length = 0),
     (t) => t.outputs.push(t.outputs[0]),
   ]) {

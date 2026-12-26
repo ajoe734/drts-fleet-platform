@@ -22,8 +22,8 @@ export function createReadonlyTools(modules, clock) {
     import.meta.filename,
   );
   const collector = modules.createNativeToolEvidenceCollector();
-  const pairs = [];
-  const argumentsHashes = [];
+  const native = [];
+  const argumentHashes = [];
   const outputs = [];
   let acknowledged;
   const project = createNativeProviderProjection(
@@ -34,7 +34,7 @@ export function createReadonlyTools(modules, clock) {
         event.event_type === "arguments_complete" ||
         event.event_type === "tool_result_sent"
       )
-        pairs.push({ event, acknowledged });
+        native.push({ event, acknowledged });
     },
     (ack) => {
       // listenProvider validates the only permitted partial update (VAD).
@@ -45,8 +45,8 @@ export function createReadonlyTools(modules, clock) {
   return {
     events: collector.events,
     failures: collector.failures,
-    pairs,
-    argumentsHashes,
+    native,
+    argumentHashes,
     outputs,
     hook(phase, data) {
       project(phase, data);
@@ -56,7 +56,7 @@ export function createReadonlyTools(modules, clock) {
         phase === "message" &&
         frame.type === "response.function_call_arguments.done"
       )
-        argumentsHashes.push(manifestSha256(JSON.parse(frame.arguments)));
+        argumentHashes.push(manifestSha256(JSON.parse(frame.arguments)));
       if (phase === "sent" && frame.item?.type === "function_call_output") {
         const { item } = frame;
         const result = JSON.parse(item.output);
@@ -72,19 +72,17 @@ export function createReadonlyTools(modules, clock) {
 }
 
 function successful(row) {
-  return row?.status_code >= 200 && row.status_code < 300;
+  return (
+    Number.isInteger(row?.status_code) &&
+    row.status_code >= 200 &&
+    row.status_code < 300
+  );
 }
 
-export function readonlyReceipt({
-  state,
-  api,
-  session,
-  channel,
-  candidateSha,
-}) {
-  const { events, failures, pairs, outputs, argumentsHashes } = state.tools;
+function socketEvidence(state) {
+  const { events, failures, native, outputs, argumentHashes } = state.tools;
   const [call, output] = events;
-  const [proposal, sent] = pairs;
+  const [proposal, sent] = native;
   const ack = proposal?.acknowledged;
   const stats = state.peer.stats();
   check(
@@ -102,18 +100,18 @@ export function readonlyReceipt({
       output.kind === "tool_output" &&
       call.sessionIdHash === output.sessionIdHash &&
       call.toolCallIdHash === output.toolCallIdHash &&
-      pairs.length === 2 &&
+      native.length === 2 &&
       proposal.event.event_type === "arguments_complete" &&
       sent.event.event_type === "tool_result_sent" &&
       proposal.event.sequence < sent.event.sequence &&
-      pairs.every(
+      native.every(
         ({ event }) =>
           event.connection_sha256 === call.sessionIdHash &&
           event.call_id_sha256 === call.toolCallIdHash &&
           event.tool_name === knowledge &&
           event.provider_turn_sha256 === proposal.event.provider_turn_sha256,
       ) &&
-      argumentsHashes.length === 1 &&
+      argumentHashes.length === 1 &&
       outputs.length === 1 &&
       outputs[0].callHash === call.toolCallIdHash &&
       outputs[0].tool === knowledge &&
@@ -140,6 +138,26 @@ export function readonlyReceipt({
     "readonly_ack_mismatch",
   );
 
+  return {
+    call,
+    output,
+    ack,
+    proposal: proposal.event,
+    sent: sent.event,
+    argsHash: argumentHashes[0],
+    returned: outputs[0],
+  };
+}
+
+export function readonlyReceipt({
+  state,
+  api,
+  session,
+  channel,
+  candidateSha,
+}) {
+  const { call, output, ack, proposal, sent, argsHash, returned } =
+    socketEvidence(state);
   const { admissions, requests, executions, exchanges, sha } = api;
   const [admission] = admissions;
   const [observed] = executions;
@@ -151,12 +169,15 @@ export function readonlyReceipt({
     !sha.sha_mismatch_detected &&
       sha.last_observed_api_sha === candidateSha &&
       admissions.length === 1 &&
+      admission.kind === "pbx_admission" &&
       successful(admission) &&
       admission.provider_call_sha256 === digestBytes(channel) &&
       admission.admitted_session_sha256 === digestBytes(session) &&
       requests.length === 1 &&
       executions.length === 1 &&
       exchanges.length === 1 &&
+      observed.kind === "tool_execution" &&
+      exchange.kind === "tool_execution" &&
       call.atMs <= requests[0] &&
       requests[0] <= observed.atMs &&
       observed.atMs <= output.atMs &&
@@ -166,7 +187,16 @@ export function readonlyReceipt({
       !observed.error_code &&
       observed.has_receipt === false &&
       observed.session_sha256 === admission.admitted_session_sha256 &&
-      exchange.session_id === session &&
+      observed.tool_name === knowledge &&
+      exchange.name === knowledge &&
+      exchange.argumentsHash === argsHash &&
+      exchange.requestIdHash,
+    "readonly_api_mismatch",
+  );
+  // A second transport is forbidden by listenProvider. The first native
+  // connection has generation 1. GAP3 scopes turn IDs to that connection.
+  check(
+    exchange.session_id === session &&
       context?.voiceSessionId === session &&
       observed.generation === 1 &&
       context.providerConnectionGeneration === observed.generation &&
@@ -176,23 +206,22 @@ export function readonlyReceipt({
       context.providerResponseId &&
       observed.provider_turn_sha256 ===
         digestBytes(context.providerResponseId) &&
-      proposal.event.provider_turn_sha256 ===
+      proposal.provider_turn_sha256 ===
         digestBytes(call.sessionIdHash + ":" + context.providerResponseId) &&
-      observed.tool_name === knowledge &&
-      exchange.name === knowledge &&
-      exchange.argumentsHash === argumentsHashes[0] &&
-      exchange.requestIdHash &&
       voiceToolExecutionResultSchema.safeParse(result).success &&
       result.tool === knowledge &&
       result.outcome === "ok" &&
       !result.error_code &&
-      result.correlation_ref === context.executionRef,
+      result.correlation_ref === context.executionRef &&
+      result.data.status &&
+      Array.isArray(result.data.evidence) &&
+      result.data.correlation_id,
     "readonly_api_mismatch",
   );
   // VoiceApiClient preserves wire keys here. submitToolResult sends exactly
   // JSON.stringify(envelope.data), including data and correlation_ref.
   const resultHash = digestBytes(JSON.stringify(result));
-  check(outputs[0].resultHash === resultHash, "readonly_result_mismatch");
+  check(returned.resultHash === resultHash, "readonly_result_mismatch");
   return {
     selection: "deterministic_peer_rewrite",
     from: state.rewrite.from,
@@ -202,15 +231,22 @@ export function readonlyReceipt({
     acknowledgedAfter: ack.after_sequence,
     baselineHash: ack.baseline_instructions_sha256,
     toolSchemaHash: ack.tool_schema_sha256,
-    callSequence: proposal.event.sequence,
-    outputSequence: sent.event.sequence,
+    callSequence: proposal.sequence,
+    outputSequence: sent.sequence,
     toolCallIdHash: call.toolCallIdHash,
-    turnHash: proposal.event.provider_turn_sha256,
-    outputHash: outputs[0].resultHash,
+    turnHash: proposal.provider_turn_sha256,
+    returnedTool: returned.tool,
+    outputHash: returned.resultHash,
+    admission: {
+      channelHash: admission.provider_call_sha256,
+      sessionHash: admission.admitted_session_sha256,
+      statusCode: admission.status_code,
+    },
     api: {
       source: "formal_api",
       requestIdHash: exchange.requestIdHash,
-      channelHash: admission.provider_call_sha256,
+      requestedAtMs: requests[0],
+      observedAtMs: observed.atMs,
       sessionHash: observed.session_sha256,
       toolCallIdHash: observed.call_id_sha256,
       responseHash: observed.provider_turn_sha256,
