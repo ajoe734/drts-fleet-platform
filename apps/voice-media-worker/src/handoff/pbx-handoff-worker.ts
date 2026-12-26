@@ -130,11 +130,10 @@ async function processHandoff(
   // only legacy handoff_pending / connecting fences immediately.
   if (!isWaitingHandoff && !gateway.fencePendingHumanHandoff(voiceSessionId))
     return "wait";
-  // The API returned a failed takeover to the AI. Its audio opens again once
-  // no phone of that attempt is left.
+  // The API returned a failed takeover to the AI.
   if (
     isWaitingHandoff &&
-    (await gateway.reopenWaitingCallAudio?.(voiceSessionId)) === false
+    gateway.reopenWaitingCallAudio?.(voiceSessionId) === false
   )
     return "wait";
 

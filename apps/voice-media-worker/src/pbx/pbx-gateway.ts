@@ -169,7 +169,7 @@ export class PbxGateway extends EventEmitter {
   private readonly handoffLifetime = new AbortController();
   private readonly pendingRetiredHandoffs = new Set<HandoffRelay>();
   /** Agent channels this gateway has ended and ARI may still list, by session.
-   * Until they are gone a fenced AI stays fenced and no phone is dialled. */
+   * Until they are gone no other phone is dialled for the call. */
   private readonly retiringAgentChannels = new Map<string, Set<string>>();
   /** The outcome of a dial whose channel has not gone yet, by session. */
   private readonly heldDials = new Map<string, ReservedHumanHandoffDial>();
@@ -517,12 +517,12 @@ export class PbxGateway extends EventEmitter {
   }
 
   /** Opens the AI's audio again after the API returned the waiting call to
-   * it. Returns false while a phone or relay of the failed attempt is left. */
-  async reopenWaitingCallAudio(sessionId: string): Promise<boolean> {
+   * it, which it does only for a phone that has gone. Returns false while a
+   * relay of the failed attempt is left. */
+  reopenWaitingCallAudio(sessionId: string): boolean {
     const connectionId = this.sessionToConnection.get(sessionId);
     if (connectionId === undefined || !this.carrierHandoff.has(connectionId)) return true;
-    const clear = () => this.carrierHandoff.get(connectionId) === null && !this.hasLocalHandoffRelay(connectionId);
-    if (!clear() || !await this.retireAgentChannels(sessionId) || !clear()) return false;
+    if (this.carrierHandoff.get(connectionId) !== null || this.hasLocalHandoffRelay(connectionId)) return false;
     this.carrierHandoff.delete(connectionId);
     return true;
   }

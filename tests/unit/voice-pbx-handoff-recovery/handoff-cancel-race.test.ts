@@ -480,6 +480,20 @@ describe("what the caller hears about a handoff", () => {
     );
   });
 
+  it("does not carry the ACK of a dropped operator into the next attempt", async () => {
+    const { call, ref } = await ringing();
+    await call.takeover(ref);
+    await call.complete(ref);
+    await call.ack(ref);
+    await call.queue.handleCallDrop(ref, "callee_hangup", true);
+    await call.queue.redispatch(ref);
+    expect(call.row(ref)).toMatchObject({
+      queue_status: "queued",
+      media_ack_at: null,
+      media_ack_version: null,
+    });
+  });
+
   it("needs the session only to tell a coordinator's caller from one with the AI", () => {
     const item = { status: "bridging", mediaAckAt: null } as const;
     for (const [handoffStatus, controlOwner, expected] of [

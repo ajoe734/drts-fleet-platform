@@ -462,6 +462,8 @@ async function connect(
   options: {
     /** How long each seat channel outlives the DELETE that ends it. */
     lingerMs?: number[];
+    /** This many DELETEs of a seat channel are answered and do nothing. */
+    lostHangups?: number;
     /** The relay's media never greets: the bridge cannot be prepared. */
     muteRelay?: () => boolean;
   } = {},
@@ -606,7 +608,7 @@ async function connect(
         const linger = seat ? (options.lingerMs?.[index] ?? 0) : 0;
         if (seat) {
           seat.hangups.push(Date.now());
-          if (seat.hangups.length > 1)
+          if (seat.hangups.length !== 1 + (options.lostHangups ?? 0))
             return new Response(null, { status: 204 });
         }
         if (linger === 0) remove(id!);
@@ -782,6 +784,17 @@ async function connect(
     sent,
     accepted: (operation: string) =>
       sent(operation).filter(({ status }) => status === 200),
+    /** The API cannot be reached for one operation, from its first request
+     * on: either the request or its reply is lost. */
+    outage(operation: string, lost: "request" | "reply", ms: number) {
+      let end = 0;
+      intercept.set(operation, async (send) => {
+        end ||= Date.now() + ms;
+        if (Date.now() >= end) return send();
+        if (lost === "reply") await send();
+        throw new Error(`${operation} ${lost} lost`);
+      });
+    },
     /** Frames the caller heard from `from` between two times. */
     frames: (from: "ai" | "seat", since = 0, until = Infinity) =>
       heard.filter((f) => f.from === from && f.at >= since && f.at < until)
@@ -941,6 +954,43 @@ describe("nobody answers", () => {
     call.channels.delete(seat.id);
     await call.rings(2, NEXT_POLL_MS * 3);
     expect(reasons(call).filter(([status]) => status === 200)).toEqual([]);
+  });
+
+  it("keeps looking when an earlier dial of the call has not ended yet", async () => {
+    const call = await connect();
+    vi.spyOn(call.gateway.controller, "dialHumanHandoff").mockResolvedValueOnce(
+      {
+        status: "dial_in_progress",
+      },
+    );
+    const handoffRef = await call.requestHuman();
+    await call.claim();
+    await until(() => call.accepted("pbx-dial-failure").length === 1, 15_000);
+    expect(call.item(handoffRef)).toMatchObject({
+      queue_status: "unanswered",
+      last_error: "pbx_dial:agent_ended",
+    });
+    await call.claim();
+    await call.rings(1);
+  });
+
+  it("reports the attempt later when the API could not be reached at first", async () => {
+    const call = await connect();
+    call.outage("pbx-dial-failure", "request", 4_000);
+    const { handoffRef, seat } = await call.ring();
+    seat.end(17);
+    await until(() => call.accepted("pbx-dial-failure").length === 1, 15_000);
+    await pass(NEXT_POLL_MS * 2);
+    expect(call.accepted("pbx-dial-failure")).toHaveLength(1);
+    expect(call.item(handoffRef)).toMatchObject({
+      queue_status: "unanswered",
+      last_error: "pbx_dial:agent_ended",
+    });
+    expect(call.session()).toMatchObject({
+      control_owner: "ai",
+      lease_epoch: 0,
+    });
+    expect(call.frames("ai", seat.goneAt!, seat.goneAt! + 5_000)).toBe(250);
   });
 
   it("does not report twice when the first reply is lost", async () => {
@@ -1304,6 +1354,7 @@ describe("the phone is picked up but its media does not start", () => {
       await pass(NEXT_POLL_MS * 2);
 
       expect(call.accepted("pbx-drop")).toHaveLength(1);
+      expect(call.accepted("pbx-drop-receipt")).toHaveLength(lost ? 1 : 0);
       expect(reasons(call)).toEqual([]);
       expect(call.session()).toMatchObject({
         control_owner: "ai",
@@ -1339,6 +1390,107 @@ describe("the phone is picked up but its media does not start", () => {
     },
   );
 
+  // Each step has a different record of the attempt to recover from. The first
+  // hangup is lost as well, so the phone has to be ended again.
+  it.each([
+    ["pbx-takeover", "request", "queued", 0],
+    ["pbx-takeover", "reply", "recovering", 2],
+    ["pbx-completion-prepare", "request", "recovering", 2],
+    ["pbx-completion-prepare", "reply", "recovering", 2],
+    ["pbx-completion", "request", "recovering", 2],
+    ["verify", "request", "recovering", 3],
+    ["verify", "reply", "recovering", 3],
+  ] as const)(
+    "returns the caller to the AI after an outage at %s, %s lost",
+    async (operation, lost, status, leaseEpoch) => {
+      const call = await connect({ lingerMs: [1_000], lostHangups: 1 });
+      call.outage(operation, lost, 8_000);
+      const { handoffRef, seat } = await call.ring();
+      seat.answer();
+      const reported = () => [
+        ...call.accepted("pbx-dial-failure"),
+        ...call.accepted("pbx-drop"),
+      ];
+      await until(() => reported().length > 0, 15_000);
+      expect(reported()[0]!.at).toBeGreaterThanOrEqual(seat.goneAt!);
+      await pass(NEXT_POLL_MS * 3);
+
+      expect(reported()).toHaveLength(1);
+      expect(call.session()).toMatchObject({
+        control_owner: "ai",
+        dialog_state: "handoff_wait",
+        conversation_mode: "handoff_wait",
+        lease_epoch: leaseEpoch,
+      });
+      expect(await call.status(handoffRef)).toMatchObject({
+        status,
+        canCancel: true,
+        mediaAcked: false,
+      });
+      expect(call.frames("seat")).toBe(0);
+      expect(call.frames("ai", Date.now() - 200)).toBeGreaterThan(5);
+      expect(call.aiListens()).toBe(true);
+      expectNothingLeftOver(call);
+
+      await call.claim();
+      (await call.rings(2)).answer();
+      await until(() => call.accepted("pbx-media-ack").length === 1);
+    },
+  );
+
+  it("connects when only the reply that the human owns the call was lost", async () => {
+    const call = await connect();
+    call.outage("pbx-completion", "reply", 500);
+    const { handoffRef, seat } = await call.ring();
+    seat.answer();
+    await until(() => call.accepted("pbx-media-ack").length === 1, 10_000);
+    expect(await call.status(handoffRef)).toMatchObject({
+      status: "connected",
+    });
+    expect(call.session()).toMatchObject({
+      control_owner: "human",
+      lease_epoch: 2,
+    });
+    expect(call.seats).toHaveLength(1);
+  });
+
+  it.each([0, 300, 2_000, 8_000])(
+    "queues the caller again when the relay breaks during the conversation and the phone stays %i ms",
+    async (lingerMs) => {
+      const call = await connect({ lingerMs: [lingerMs] });
+      const { handoffRef, seat } = await call.ring();
+      seat.answer();
+      await until(() => call.accepted("pbx-media-ack").length === 1);
+      await pass(500);
+      call.relays[0]!.socket.fire("close");
+      await until(() => call.accepted("pbx-drop").length === 1, 15_000);
+      expect(call.accepted("pbx-drop")[0]!.at).toBeGreaterThanOrEqual(
+        seat.goneAt!,
+      );
+      await pass(NEXT_POLL_MS * 2);
+
+      expect(call.accepted("pbx-drop")).toHaveLength(1);
+      expect(call.item(handoffRef)).toMatchObject({
+        queue_status: "queued",
+        redispatch_count: 1,
+      });
+      expect(call.session()).toMatchObject({
+        control_owner: "coordinator",
+        dialog_state: "handoff_pending",
+        lease_epoch: 3,
+      });
+      expect(
+        call.frames("ai", call.accepted("pbx-takeover")[0]!.at + 100),
+      ).toBe(0);
+      expect(call.aiListens()).toBe(false);
+      expectNothingLeftOver(call);
+
+      await call.claim();
+      (await call.rings(2)).answer();
+      await until(() => call.accepted("pbx-media-ack").length === 2);
+    },
+  );
+
   it("does not take the ACK of an earlier conversation for a new one", async () => {
     const call = await connect();
     const { handoffRef, seat } = await call.ring();
@@ -1348,6 +1500,12 @@ describe("the phone is picked up but its media does not start", () => {
     seat.end(16);
     await until(() => call.accepted("pbx-drop").length === 1);
     expect(await call.status(handoffRef)).toMatchObject({ mediaAcked: false });
+    // It stays on record for the conversation that ended.
+    expect(call.item(handoffRef).summary).toMatchObject({
+      pbxEndedMediaAck: { bridgeAttempt: 1, leaseEpoch: 2, mediaAckVersion: 1 },
+    });
+    // These two did talk: the caller goes back to the queue, not to the AI.
+    expect(call.session()).toMatchObject({ control_owner: "coordinator" });
 
     await call.claim();
     const second = await call.rings(2);
