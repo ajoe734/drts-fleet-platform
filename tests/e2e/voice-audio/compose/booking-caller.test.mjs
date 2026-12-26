@@ -773,7 +773,15 @@ test("a contradictory road cannot be hidden by a normalized address", async (t) 
 
 // The isolated full-booking image includes espeak-ng, ffmpeg and Vosk.
 // Use the UA's actual detector, with only the unused SIP classes stubbed.
-function detectedWav(received) {
+function detectedWav(received, lead, middleOnly) {
+  // Shift only the UA's 20 ms frames, leaving the RTP payloads intact.
+  const input = lead
+    ? Buffer.concat([
+        Buffer.alloc(lead, 0xff),
+        received,
+        Buffer.alloc(160 - lead, 0xff),
+      ])
+    : received;
   const pcm = execFileSync(
     "python3",
     [
@@ -797,10 +805,16 @@ sys.stdout.buffer.write(segments[0])
     ],
     {
       cwd: new URL("../scenario/", import.meta.url),
-      input: received,
+      input,
       timeout: 10000,
     },
   );
+  // Keep a frame-aligned interior excerpt of the actual detected speech.
+  if (middleOnly) {
+    const trim = Math.floor(pcm.length / (4 * 320)) * 320;
+    assert.ok(trim > 0);
+    return encodeWavPcm16(pcm.subarray(trim, -trim));
+  }
   return encodeWavPcm16(pcm);
 }
 
@@ -815,40 +829,44 @@ if (existsSync("/usr/bin/espeak-ng") && existsSync("/usr/bin/ffmpeg")) {
     const wrong = rated.replace(pickup, "桃園市中壢區中山路100號");
     const full = await render(rated);
     const other = await render(wrong);
-    for (const [text, rendered, received, reason] of [
-      [rated, full, full, null],
-      [
-        rated,
-        full,
-        full.subarray(0, Math.floor(full.length / 320) * 160),
-        "readback_mismatch",
-      ],
-      [wrong, other, other, "readback_conditions"],
-      [rated, full, other, "readback_mismatch"],
-    ]) {
-      const s = fixture(t, true);
-      s.proposal.payload = payload;
-      s.proposal.authoritativeReadback = text;
-      assert.equal((await s.reply()).branch, "request");
-      s.receive(true, detectedWav(received));
-      s.playback.readback = {
-        playbackId: s.pinned.playbackId,
-        scriptSha256: digestBytes(text),
-        renderedPcmu: rendered,
-        receivedPcmu: Buffer.from(received),
-      };
-      const row = await s.reply();
-      t.diagnostic(JSON.stringify(row));
-      if (reason) {
-        assert.equal(row.reason, reason);
-        assert.equal(s.plays.length, 1);
-      } else {
-        assert.equal(row.status, "sent");
-        assert.equal(row.branch, "confirm");
-        assert.equal(s.plays[1].turn_id, "utt_b01_02");
-        assert.match(row.rendered_sha256, /^[a-f0-9]{64}$/);
-        assert.equal(row.rendered_sha256, row.received_sha256);
-        assert.equal(row.recognition_sha256, undefined);
+    for (const lead of [0, 40]) {
+      for (const [text, rendered, received, reason, middleOnly = false] of [
+        [rated, full, full, null],
+        [
+          rated,
+          full,
+          full.subarray(0, Math.floor(full.length / 320) * 160),
+          "readback_mismatch",
+        ],
+        [wrong, other, other, "readback_conditions"],
+        [rated, full, other, "readback_mismatch"],
+        [rated, full, full, "readback_mismatch", true],
+      ]) {
+        const s = fixture(t, true);
+        s.proposal.payload = payload;
+        s.proposal.authoritativeReadback = text;
+        assert.equal((await s.reply()).branch, "request");
+        s.receive(true, detectedWav(received, lead, middleOnly));
+        s.playback.readback = {
+          playbackId: s.pinned.playbackId,
+          scriptSha256: digestBytes(text),
+          renderedPcmu: rendered,
+          receivedPcmu: Buffer.from(received),
+        };
+        const row = await s.reply();
+        t.diagnostic(JSON.stringify({ lead, middleOnly, ...row }));
+        if (reason) {
+          assert.equal(row.status, "blocked");
+          assert.equal(row.reason, reason);
+          assert.equal(s.plays.length, 1);
+        } else {
+          assert.equal(row.status, "sent");
+          assert.equal(row.branch, "confirm");
+          assert.equal(s.plays[1].turn_id, "utt_b01_02");
+          assert.match(row.rendered_sha256, /^[a-f0-9]{64}$/);
+          assert.equal(row.rendered_sha256, row.received_sha256);
+          assert.equal(row.recognition_sha256, undefined);
+        }
       }
     }
   });
