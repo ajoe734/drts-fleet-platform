@@ -336,6 +336,8 @@ export function reconcileDriverStatementRecord(statement) {
   }
   const gross = minorOf(
     firstDefined(statement, [
+      "grossEarning",
+      "gross_earning",
       "grossAmount",
       "gross_amount",
       "grossMinor",
@@ -344,6 +346,8 @@ export function reconcileDriverStatementRecord(statement) {
   );
   const fee = minorOf(
     firstDefined(statement, [
+      "serviceFee",
+      "service_fee",
       "platformFee",
       "platform_fee",
       "feeMinor",
@@ -352,6 +356,7 @@ export function reconcileDriverStatementRecord(statement) {
   );
   const subsidy = minorOf(
     firstDefined(statement, [
+      "subsidy",
       "subsidyAmount",
       "subsidy_amount",
       "subsidyMinor",
@@ -384,16 +389,95 @@ export function reconcileDriverStatementRecord(statement) {
     };
   }
   const expectedNet = gross - fee + subsidy + adjustment;
-  const ok = net === expectedNet;
+  const headerOk = net === expectedNet;
+  let linesOk = true;
+  let lineCount = 0;
+  let lineNetSum = null;
+  if (Array.isArray(statement.lines) && statement.lines.length > 0) {
+    lineCount = statement.lines.length;
+    let gSum = 0;
+    let fSum = 0;
+    let sSum = 0;
+    let nSum = 0;
+    for (const line of statement.lines) {
+      const lg = minorOf(
+        firstDefined(line, [
+          "grossEarning",
+          "gross_earning",
+          "grossAmount",
+          "gross_amount",
+          "grossMinor",
+          "gross_minor",
+        ]),
+      );
+      const lf = minorOf(
+        firstDefined(line, [
+          "serviceFee",
+          "service_fee",
+          "platformFee",
+          "platform_fee",
+          "feeMinor",
+          "fee_minor",
+        ]) ?? 0,
+      );
+      const ls = minorOf(
+        firstDefined(line, [
+          "subsidy",
+          "subsidyAmount",
+          "subsidy_amount",
+          "subsidyMinor",
+          "subsidy_minor",
+        ]) ?? 0,
+      );
+      const ln = minorOf(
+        firstDefined(line, [
+          "netAmount",
+          "net_amount",
+          "netPayoutMinor",
+          "net_payout_minor",
+          "netMinor",
+          "net_minor",
+        ]),
+      );
+      if (lg === null || lf === null || ls === null || ln === null) {
+        return {
+          ok: false,
+          reason: "missing_driver_statement_line_amounts",
+          lineCount,
+        };
+      }
+      if (ln !== lg - lf + ls) {
+        return {
+          ok: false,
+          reason: "driver_line_arithmetic_mismatch",
+          lineCount,
+        };
+      }
+      gSum += lg;
+      fSum += lf;
+      sSum += ls;
+      nSum += ln;
+    }
+    lineNetSum = nSum;
+    linesOk =
+      gSum === gross && fSum === fee && sSum === subsidy && nSum === net;
+  }
+  const ok = headerOk && linesOk;
   return {
     ok,
-    reason: ok ? null : "driver_net_arithmetic_mismatch",
+    reason: ok
+      ? null
+      : !headerOk
+        ? "driver_net_arithmetic_mismatch"
+        : "driver_statement_lines_sum_mismatch",
     grossMinor: gross,
     feeMinor: fee,
     subsidyMinor: subsidy,
     adjustmentMinor: adjustment,
     netMinor: net,
     expectedNetMinor: expectedNet,
+    lineCount,
+    ...(lineNetSum !== null ? { lineNetSumMinor: lineNetSum } : {}),
   };
 }
 

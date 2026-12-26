@@ -130,7 +130,7 @@ describe("finish-line shared-dev acceptance helpers", () => {
     ).toMatchObject({ ok: false, reason: "statement_total_mismatch" });
   });
 
-  it("reconciles driver statement gross minus fee plus subsidy equals net (camel & snake)", () => {
+  it("reconciles driver statement gross minus fee plus subsidy equals net (camel, snake, and lines)", () => {
     expect(
       reconcileDriverStatementRecord({
         grossAmount: 50000,
@@ -147,6 +147,47 @@ describe("finish-line shared-dev acceptance helpers", () => {
         net_payout_minor: 45500,
       }),
     ).toMatchObject({ ok: true, netMinor: 45500 });
+    expect(
+      reconcileDriverStatementRecord({
+        gross_earning: { amount_minor: 140000, currency: "TWD" },
+        service_fee: { amount_minor: 14000, currency: "TWD" },
+        subsidy: { amount_minor: 20000, currency: "TWD" },
+        net_amount: { amount_minor: 146000, currency: "TWD" },
+        lines: [
+          {
+            gross_earning: { amount_minor: 80000, currency: "TWD" },
+            service_fee: { amount_minor: 8000, currency: "TWD" },
+            subsidy: { amount_minor: 10000, currency: "TWD" },
+            net_amount: { amount_minor: 82000, currency: "TWD" },
+          },
+          {
+            gross_earning: { amount_minor: 60000, currency: "TWD" },
+            service_fee: { amount_minor: 6000, currency: "TWD" },
+            subsidy: { amount_minor: 10000, currency: "TWD" },
+            net_amount: { amount_minor: 64000, currency: "TWD" },
+          },
+        ],
+      }),
+    ).toMatchObject({ ok: true, lineCount: 2, lineNetSumMinor: 146000 });
+    expect(
+      reconcileDriverStatementRecord({
+        gross_earning: { amount_minor: 140000, currency: "TWD" },
+        service_fee: { amount_minor: 14000, currency: "TWD" },
+        subsidy: { amount_minor: 20000, currency: "TWD" },
+        net_amount: { amount_minor: 146000, currency: "TWD" },
+        lines: [
+          {
+            gross_earning: { amount_minor: 80000, currency: "TWD" },
+            service_fee: { amount_minor: 8000, currency: "TWD" },
+            subsidy: { amount_minor: 10000, currency: "TWD" },
+            net_amount: { amount_minor: 82000, currency: "TWD" },
+          },
+        ],
+      }),
+    ).toMatchObject({
+      ok: false,
+      reason: "driver_statement_lines_sum_mismatch",
+    });
     expect(
       reconcileDriverStatementRecord({
         gross_amount: 50000,
