@@ -124,6 +124,7 @@ function exampleBooking() {
   const answer = {
     ...armed,
     decision: "confirm",
+    orderId: "order",
     receivedFrames: 12,
     inputEpoch: 1,
     utterance: {
@@ -327,6 +328,7 @@ function exampleBooking() {
     reject: () => {
       append("respond_to_confirmation");
       answer.decision = "reject";
+      delete answer.orderId;
       Object.assign(slot, {
         decision: "reject",
         state: "invalidated",
@@ -369,6 +371,7 @@ test("C04 rejects a missing query, crossed tool outputs, a premature write or a 
   }
   for (const corrupt of [
     (b) => (b.answer.inputEpoch = 0),
+    (b) => (b.answer.orderId = "another"),
     (b) => (b.slot.input_epoch = 2),
     (b) => (b.answer.utterance.echoFiltered = false),
     (b) => (b.answer.utterance.callerLegId = "other"),
@@ -544,4 +547,19 @@ test("C04 accepts a job that first appears between BYE and the first dispatch re
   assert.deepEqual(await b.readback.dispatch(undefined, 0), {
     status: "passed",
   });
+});
+
+test("a finalized recording alone cannot grant a pending dispatch credit", async () => {
+  const b = exampleBooking();
+  await b.present();
+  b.confirm();
+  b.dispatchJob(false);
+  await b.readback.booking(b.answer);
+  assert.equal(
+    (await b.readback.afterHangup(undefined, {}, 0)).status,
+    "passed",
+  );
+  assert.equal((await b.readback.dispatch(undefined, 0)).status, "blocked");
+  b.journal[0].payload.endMs++;
+  await assert.rejects(b.readback.dispatch(undefined, 0), /unbound_recording/u);
 });

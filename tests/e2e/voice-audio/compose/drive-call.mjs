@@ -379,7 +379,8 @@ export function bookingReadback(run, fixture, store, tools) {
           s.state === "consumed" &&
           s.decision === "confirm" &&
           s.receipt_status === "succeeded" &&
-          s.order_id,
+          s.order_id &&
+          s.order_id === answer.orderId,
         "unconfirmed_booking",
       );
       const presentation = {
@@ -413,7 +414,10 @@ export function bookingReadback(run, fixture, store, tools) {
       );
       if (snapshot.dispatchWorkStatus === "pending" && !job)
         store.assertAwaitingFirstDispatch(snapshot);
-      checkBookingCounts(await store.effects(run), Boolean(job));
+      const counts = await store.effects(run);
+      // The runner can commit just after the snapshot. An early result
+      // still needs a full set of effects and a later offer verification.
+      checkBookingCounts(counts, Boolean(job || counts.jobs));
       accepted = structuredClone({
         presentation,
         job,
@@ -467,6 +471,7 @@ export function bookingReadback(run, fixture, store, tools) {
           "dispatch_mismatch",
         );
         trace.effects = await store.effects(run);
+        checkBookingCounts(trace.effects, Boolean(trace.effects.jobs));
         // A commit may land between reads. Re-read until the work, slot and
         // settlement agree, then use the transactional offer verifier.
         if (
@@ -475,7 +480,7 @@ export function bookingReadback(run, fixture, store, tools) {
           Boolean(s.job_id) !== Boolean(trace.effects.jobs)
         )
           return;
-        checkBookingCounts(trace.effects, Boolean(s.job_id));
+        if (s.job_id) accepted.job ??= s.job_id;
         if (
           !close ||
           !evidenceRef ||
@@ -498,7 +503,6 @@ export function bookingReadback(run, fixture, store, tools) {
             offer.assignment_sha256,
           "dispatch_mismatch",
         );
-        accepted.job = s.job_id;
         trace.offer = offer;
         await effects(1);
         return { status: "passed" };
@@ -1093,6 +1097,7 @@ async function runBooking({
       session: armed.session,
       confirmation: armed.confirmation,
       decision: decision.decision,
+      orderId: result.order_id,
       receivedFrames,
       inputEpoch: result.input_epoch,
       utterance: heardByWorker,

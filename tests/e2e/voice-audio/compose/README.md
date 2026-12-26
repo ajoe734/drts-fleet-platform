@@ -546,13 +546,23 @@ The API still verifies the Google identity and serves the actual tool results.
   channel and bridge inventories to be empty. Without handoff or recording
   the API intentionally keeps the session open for a late handoff.
 - Bind the subsequent caller frames and the API's accepted decision to
-  that playback. Supply the decision, principal, source utterance and
-  recorder closure to `booking`. A refusal must leave all seven counts
-  at zero. `dispatch` rereads the same confirmation, order, recording,
-  dispatch job, assignment and driver task using `offered`.
-- The isolated B01 diagnostic stops at pending dispatch. `booking.json`
-  records the original session and receipt evidence. It cannot grant a
-  live pass. The fixture has no consent policy for the staged SIP endpoint.
+  that playback. Before BYE, `booking` pins the original presentation,
+  command, order, dispatch work and any existing job. A refusal requires
+  `invalidated` and `reject`, plus zero effects across all seven counters.
+  The driver checks those counters again after hangup.
+- After BYE, `afterHangup` allows up to eight seconds for the recorder
+  closure. It reads the original inbound carrier and the Worker's recording
+  journal. The closure must match the session, call, brand, recording and
+  leg. Its actual `endedAt` and `endMs` supply C04's `recorderClose`.
+  The carrier can end while the dialogue remains open. Missing closure
+  blocks the booking step. `booking.json` contains the receipt hashes.
+- Step 3 has its own cancellation signal and allows up to 38 seconds for
+  recording finalization and the same dispatch work to complete. A job
+  may first appear after BYE. `offered` verifies the job, assignment and
+  driver task on that order. `dispatch.json` records the final settlement
+  and any verified offer. The diagnostic accepts a verified offer or a
+  blocked pending request with no job. Neither grants live credit.
+  The fixture has no consent policy for the staged SIP endpoint.
   Do not issue dispatch directly or substitute a recording from a different call.
   `apps/api/src/modules/voice-booking/voice-command-runner.service.ts` gates
   the offer on recording compliance.
@@ -560,6 +570,14 @@ The API still verifies the Google identity and serves the actual tool results.
   frozen corpus contains no VA-B01 refusal clip. A rejection test must
   observe an actual refusal. The offline negative controls use boundary
   rows and cannot prove a caller refused in a SIP conversation.
+
+The isolated peer keeps the first acknowledged instructions and tool
+catalogue for both calls. Each dialogue update must match those values
+and both PCMU formats. Only the verified Taipei clock lines vary in the
+instructions. The Worker's input-only VAD hold and release can reuse the
+first acknowledgement. The separate transcription socket cannot supply
+dialogue tools. Drift closes the sockets and stops the run.
+[Socket tests](./provider-stage.test.mjs) exercise both peers locally.
 
 ##### F20 smoke results and ownership
 
