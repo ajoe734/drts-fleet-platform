@@ -832,10 +832,13 @@ export class NativeVoiceCallRoute {
   // proposal_ref of the readback currently being armed/played by
   // `activeReadbackCancel` -- cleared everywhere that cancel is cleared.
   private armedConfirmationProposalRef: string | undefined;
-  // proposal_ref of an admitted `present_confirmation` currently queued or
-  // executing (before `armedConfirmationProposalRef` is set) -- closes the
-  // race where back-to-back Gemini tool calls slip past the gate.
-  private pendingConfirmationProposalRef: string | undefined;
+  // call_id and proposal_ref of an admitted `present_confirmation` currently
+  // queued or executing (before `armedConfirmationProposalRef` is set) --
+  // closes the race where back-to-back Gemini tool calls slip past the gate.
+  // Keyed by call_id so an outer settle() cannot clobber a same-proposal retry.
+  private pendingConfirmation:
+    | { callId: string; proposalRef: string }
+    | undefined;
   // Maps prepared `proposal_ref` -> canonical `prepare_*` signature so
   // duplicate `prepare_*` calls emitted by Gemini Live while that exact
   // proposal's confirmation is pending/playing/armed/collecting can be
@@ -1608,7 +1611,7 @@ export class NativeVoiceCallRoute {
     this.activeReadbackCancel?.abort(READBACK_CALLER_SPOKE);
     this.activeReadbackCancel = undefined;
     this.armedConfirmationProposalRef = undefined;
-    this.pendingConfirmationProposalRef = undefined;
+    this.pendingConfirmation = undefined;
     this.notice?.abort();
     // The caller took the turn. The model answers, as after an interruption.
     if (this.readbackRetry) {
@@ -2152,7 +2155,7 @@ export class NativeVoiceCallRoute {
   private retireConnection(flush = true): void {
     this.clearRecentOutput();
     this.toolConnection.abort();
-    this.pendingConfirmationProposalRef = undefined;
+    this.pendingConfirmation = undefined;
     this.preparedProposalSignatures.clear();
     this.activeToolExecutions = 0;
     this.responseTriggerPending = false;
@@ -2680,7 +2683,7 @@ export class NativeVoiceCallRoute {
     this.expireStaleReadback();
     if (this.duplexSession.candidateId === "gemini_live") {
       if (
-        this.pendingConfirmationProposalRef !== undefined ||
+        this.pendingConfirmation !== undefined ||
         this.armedConfirmationProposalRef !== undefined
       )
         return CONFIRMATION_READBACK_BUSY_INSTRUCTION;
@@ -2734,7 +2737,7 @@ export class NativeVoiceCallRoute {
     if (!signature) return undefined;
     this.expireStaleReadback();
     const activeProposalRef =
-      this.pendingConfirmationProposalRef ??
+      this.pendingConfirmation?.proposalRef ??
       this.armedConfirmationProposalRef ??
       (this.completedReadback &&
       (!this.completedReadback.answerAttempted ||
@@ -2867,13 +2870,16 @@ export class NativeVoiceCallRoute {
     // the retry budget invites.
     const duplicatePresentInstruction =
       !preemptsIsolatedConfirmation &&
+      !workerCall &&
       (this.duplexSession.candidateId === "gemini_live" ||
         this.completedReadback?.discardNotice?.phase === "limit") &&
       event.proposal.name === "present_confirmation"
         ? this.presentConfirmationGate(event.proposal.args.proposal_ref)
         : undefined;
     const duplicatePrepareProposalRef =
-      !preemptsIsolatedConfirmation && !duplicatePresentInstruction
+      !preemptsIsolatedConfirmation &&
+      !workerCall &&
+      !duplicatePresentInstruction
         ? this.duplicatePrepareGate(event.proposal)
         : undefined;
     const admittedPresentProposalRef =
@@ -2893,7 +2899,10 @@ export class NativeVoiceCallRoute {
         ? undefined
         : this.claimConfirmation(event);
     if (admittedPresentProposalRef !== undefined) {
-      this.pendingConfirmationProposalRef = admittedPresentProposalRef;
+      this.pendingConfirmation = {
+        callId,
+        proposalRef: admittedPresentProposalRef,
+      };
     }
     const confirming =
       event.proposal.name === "respond_to_confirmation" &&
@@ -2924,7 +2933,12 @@ export class NativeVoiceCallRoute {
     const def = VOICE_AGENT_TOOL_REGISTRY[event.proposal.name];
     const isMutation = def?.concurrency !== "parallel_read";
     // The model acts on the task itself. Its own call decides what follows.
-    if (isMutation && !workerCall && !duplicatePrepareProposalRef)
+    if (
+      isMutation &&
+      !workerCall &&
+      !duplicatePresentInstruction &&
+      !duplicatePrepareProposalRef
+    )
       this.cancelReadbackRetry();
     this.activeToolExecutions += 1;
     this.responseTriggerPending = true;
@@ -3306,6 +3320,9 @@ export class NativeVoiceCallRoute {
       }
       if (workerCall) {
         if (result.outcome !== "ok") {
+          if (this.pendingConfirmation?.callId === callId) {
+            this.pendingConfirmation = undefined;
+          }
           this.readbackNotPresented(event.proposal, result);
           return;
         }
@@ -3534,17 +3551,19 @@ export class NativeVoiceCallRoute {
             result.data.proposal_ref ?? null,
             result.data.confirmation_id ?? null,
           );
-        else this.readbackFailed(event.proposal.args.proposal_ref);
+        else {
+          if (this.pendingConfirmation?.callId === callId) {
+            this.pendingConfirmation = undefined;
+          }
+          this.readbackFailed(event.proposal.args.proposal_ref);
+        }
       }
     };
 
     const settle = (task: Promise<void>) =>
       task.finally(() => {
-        if (
-          admittedPresentProposalRef !== undefined &&
-          this.pendingConfirmationProposalRef === admittedPresentProposalRef
-        ) {
-          this.pendingConfirmationProposalRef = undefined;
+        if (this.pendingConfirmation?.callId === callId) {
+          this.pendingConfirmation = undefined;
         }
         if (connection.aborted || !isConnectionCurrent()) return;
         this.toolsEndedAt = Date.now();
@@ -3757,11 +3776,21 @@ export class NativeVoiceCallRoute {
     const startedAt = Date.now();
     let timer: ReturnType<typeof setTimeout>;
     const check = () => {
-      const left =
-        Math.max(
-          this.lastHeardAt() + CALL_SILENCE_LIMIT_MS,
-          startedAt + MIN_READBACK_START_MS,
-        ) - Date.now();
+      const heardLimit = this.lastHeardAt() + CALL_SILENCE_LIMIT_MS;
+      const defaultDeadline = Math.max(
+        heardLimit,
+        startedAt + MIN_READBACK_START_MS,
+      );
+      // Once the model has already ignored MAX_SILENT_PROMPTS prompts, a newly
+      // stalled readback must not push silence past the existing handoff due time.
+      const deadline =
+        this.silentPrompts >= MAX_SILENT_PROMPTS
+          ? Math.min(
+              defaultDeadline,
+              Math.max(heardLimit, this.promptedAt + MODEL_REPLY_WAIT_MS),
+            )
+          : defaultDeadline;
+      const left = deadline - Date.now();
       if (left <= 0) readback.abort(READBACK_STALLED);
       else timer = setTimeout(check, left);
     };
@@ -3783,6 +3812,13 @@ export class NativeVoiceCallRoute {
     const askedAt = Date.now();
     if (askedAt - this.lastHeardAt() < READBACK_HOLD_AFTER_MS)
       return this.presentAgain(proposalRef);
+    // The model has already ignored MAX_SILENT_PROMPTS prompts; asking it to
+    // announce a retry or handoff would only add another silent wait.
+    if (this.silentPrompts >= MAX_SILENT_PROMPTS) {
+      this.readbackFailures = undefined;
+      this.handOver("silence");
+      return;
+    }
     // Let the model ask the caller to wait, and let it finish.
     this.promptModel("confirmation_readback_retrying");
     const retry: NonNullable<typeof this.readbackRetry> = {
@@ -4196,7 +4232,7 @@ export class NativeVoiceCallRoute {
   private shutDown(): void {
     if (this.closed) return;
     this.closed = true;
-    this.pendingConfirmationProposalRef = undefined;
+    this.pendingConfirmation = undefined;
     this.preparedProposalSignatures.clear();
     clearTimeout(this.silenceTimer);
     this.silenceTimer = undefined;

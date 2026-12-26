@@ -2788,6 +2788,124 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
     }
   });
 
+  it("admits a worker retry present_confirmation after readback failure while still gating duplicate model calls during the retry", async () => {
+    let releaseRetryPresent!: () => void;
+    const retryPresentGate = new Promise<void>((resolve) => {
+      releaseRetryPresent = resolve;
+    });
+    let presentExecuteCount = 0;
+    const sockets: Wire[] = [];
+    const route = new NativeVoiceCallRoute({
+      sessionId: "sess_retry_present_gate",
+      scopeId: "gemini-preempt-scope",
+      principalId: "native_voice_provider",
+      pbx: { sendAudio: () => undefined, flush: () => undefined },
+      outputSampleRateHz: 8_000,
+      createDuplexSession: () =>
+        new GeminiLiveDuplexSession(
+          () => {
+            const s = new Wire();
+            sockets.push(s);
+            return s;
+          },
+          {
+            url: "wss://fixture.invalid",
+            headers: {},
+            model: "models/test",
+            voice: "Aoede",
+          },
+        ),
+      executeToolCall: async (proposal) => {
+        if (proposal.name === "present_confirmation") {
+          presentExecuteCount += 1;
+          if (presentExecuteCount === 2) {
+            await retryPresentGate;
+          }
+          return {
+            tool: "present_confirmation",
+            outcome: "ok",
+            data: {
+              proposal_ref: PROPOSAL_REF,
+              confirmation_id: `conf_retry_${presentExecuteCount}`,
+              authoritative_readback: "預約確認摘要",
+              expires_at: new Date(Date.now() + 180_000).toISOString(),
+            },
+            correlation_ref: `corr_retry_${presentExecuteCount}`,
+          };
+        }
+        return {
+          tool: proposal.name,
+          outcome: "ok",
+          data: {},
+          correlation_ref: "corr_other",
+        };
+      },
+      playConfirmationReadback: async () => presentExecuteCount >= 2,
+    });
+    try {
+      const primary = sockets[0]!;
+      primary.open();
+      primary.message({ setupComplete: { sessionId: "primary-retry" } });
+      await tick();
+
+      // Model initiates present_confirmation; playback fails (non-barge-in)
+      // so readbackFailed() synchronously queues a worker { retry: true }
+      // present_confirmation for the same proposal_ref before outer settle().
+      primary.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "firstPresentFail",
+              name: "present_confirmation",
+              args: { proposal_ref: PROPOSAL_REF },
+            },
+          ],
+        },
+      });
+      await tick();
+      await tick();
+      await tick();
+
+      // Worker retry MUST have been admitted and started executing.
+      expect(presentExecuteCount).toBe(2);
+
+      // Outer settle() already ran; verify it did NOT clobber the retry's
+      // pendingConfirmation guard when the model sends a duplicate call.
+      primary.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "dupDuringRetry",
+              name: "present_confirmation",
+              args: { proposal_ref: PROPOSAL_REF },
+            },
+          ],
+        },
+      });
+      await tick();
+      await tick();
+
+      expect(presentExecuteCount).toBe(2);
+      expect(
+        primary.sent.some(
+          (frame) =>
+            JSON.stringify(frame).includes("dupDuringRetry") &&
+            JSON.stringify(frame).includes(
+              "確認摘要正在播放或已播放。請靜待來電者回答，不要再呼叫 present_confirmation。",
+            ),
+        ),
+      ).toBe(true);
+
+      releaseRetryPresent();
+      await tick();
+      await tick();
+      expect(presentExecuteCount).toBe(2);
+    } finally {
+      releaseRetryPresent();
+      route.close();
+    }
+  });
+
   it("short-circuits duplicate prepare_booking with identical args while confirmation is playing or armed", async () => {
     const sockets: Wire[] = [];
     let releasePlayback!: () => void;
