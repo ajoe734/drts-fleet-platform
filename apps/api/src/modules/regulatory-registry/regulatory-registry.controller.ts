@@ -9,6 +9,7 @@ import {
   Post,
   Query,
 } from "@nestjs/common";
+import { Throttle } from "@nestjs/throttler";
 
 import type {
   ActivateInsurancePolicyCommand,
@@ -41,6 +42,7 @@ import {
   RequireScopes,
 } from "../../common/auth/auth.decorators";
 import type { BootstrapRequestIdentity } from "../../common/auth/auth.types";
+import { READ_HEAVY_RATE_LIMIT } from "../../common/throttling/rate-limit.constants";
 import type {
   DisclosureSubjectType,
   DisclosureReviewCommand,
@@ -179,6 +181,7 @@ export class RegulatoryRegistryController {
   }
 
   @Get("drivers")
+  @Throttle(READ_HEAVY_RATE_LIMIT)
   listDrivers(
     @Headers("x-request-id") requestId?: string,
     @Query("driverIds") driverIds?: string,
