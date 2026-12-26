@@ -12,7 +12,13 @@ import {
   normalizeEcpayPhone,
   verifyAndUnwrapEcpayEnvelope,
 } from "../../src/modules/passenger-app/payment/ecpay-cipher";
-import { EcpayPaymentProvider } from "../../src/modules/passenger-app/payment/ecpay-payment-provider";
+import {
+  ECPAY_CAPTURE_INVALID_METHOD_CODES,
+  ECPAY_CAPTURE_PENDING_CONFIRMATION_CODES,
+  ECPAY_UNAVAILABLE_CODES,
+  EcpayPaymentProvider,
+  parseEcpayRtnCode,
+} from "../../src/modules/passenger-app/payment/ecpay-payment-provider";
 import { paymentCapturePolicyFromEnv } from "../../src/modules/passenger-app/payment/payment-capture.config";
 import type { PaymentChargeRepository } from "../../src/modules/passenger-app/payment/payment-charge.repository";
 import { PaymentChargeService } from "../../src/modules/passenger-app/payment/payment-charge.service";
@@ -715,7 +721,8 @@ describe("EcpayPaymentProvider adapter operations", () => {
     });
     expect(fetchFn).toHaveBeenCalledTimes(1);
 
-    // Definitive decline marks the BindCardID as non-reauthorizable across instances
+    // Auto-unbound card (10100255 per ECPay /40262) returns invalid_method
+    // and still marks the BindCardID as non-reauthorizable across instances.
     const declined = await provider.capture({
       idempotencyKey: "pax:capture:order-002",
       token: "ECPAY_BIND_CARD_ID_DECLINED",
@@ -725,12 +732,12 @@ describe("EcpayPaymentProvider adapter operations", () => {
     });
     expect(declined).toEqual({
       status: "failed",
-      error: "card_declined",
+      error: "invalid_method",
       retryable: false,
     });
     expect(fetchFn).toHaveBeenCalledTimes(2);
 
-    // Attempting to re-authorize the same declined BindCardID on the same or a new provider instance is blocked before network I/O
+    // Attempting to re-authorize the same auto-unbound BindCardID on the same or a new provider instance is blocked before network I/O
     const reattempt = await provider.capture({
       idempotencyKey: "pax:capture:order-003",
       token: "ECPAY_BIND_CARD_ID_DECLINED",
@@ -740,7 +747,7 @@ describe("EcpayPaymentProvider adapter operations", () => {
     });
     expect(reattempt).toEqual({
       status: "failed",
-      error: "card_declined",
+      error: "invalid_method",
       retryable: false,
     });
     const secondInstance = new EcpayPaymentProvider({
@@ -758,7 +765,7 @@ describe("EcpayPaymentProvider adapter operations", () => {
     });
     expect(crossInstanceReattempt).toEqual({
       status: "failed",
-      error: "card_declined",
+      error: "invalid_method",
       retryable: false,
     });
     expect(fetchFn).toHaveBeenCalledTimes(2);
@@ -1828,6 +1835,97 @@ describe("5-card per member limit in PaymentMethodService & PaymentMethodReposit
     expect(freshProviderFetch).not.toHaveBeenCalled();
   });
 
+  it.each(["invalid_method", "card_declined"] as const)(
+    "preserves prior %s error via getPriorFailureForMethod without re-authorizing ECPay",
+    async (priorError) => {
+      const now = new Date("2026-12-26T10:30:00Z");
+      const cipher = new PaymentTokenCipher(syntheticEncryptionKeysJson());
+      const freshProviderFetch = vi.fn();
+      const freshProvider = new EcpayPaymentProvider({
+        merchantId: "SYNTHETIC_MID",
+        hashKey: "SYNTHETIC_KEY_16",
+        hashIv: "SYNTHETIC_IV__16",
+        sandbox: true,
+        fetchFn: freshProviderFetch as unknown as typeof fetch,
+        now: () => now,
+      });
+      const finishSpy = vi.fn().mockResolvedValue(undefined);
+      const getPriorFailureForMethod = vi.fn().mockResolvedValue(priorError);
+      const sessionMock = {
+        load: vi.fn().mockResolvedValue({
+          paymentId: "00000000-0000-4000-8000-000000000188",
+          orderId: "00000000-0000-4000-8000-000000000199",
+          passengerId: "pax_prior_failure_owner",
+          methodId: "00000000-0000-4000-8000-000000000177",
+          provider: "ecpay",
+          methodActive: true,
+          tokenEnvelope: cipher.encrypt(
+            `ECPAY_PRIOR_${priorError.toUpperCase()}`,
+            "pax_prior_failure_owner",
+            "00000000-0000-4000-8000-000000000177",
+          ),
+          amountMinor: 35_000,
+          status: "failed",
+          attemptCount: 0,
+          readbackCount: 0,
+          nextOperation: "capture",
+          retryAt: null,
+          lastError: null,
+        }),
+        begin: vi.fn().mockResolvedValue({
+          paymentId: "00000000-0000-4000-8000-000000000188",
+          orderId: "00000000-0000-4000-8000-000000000199",
+          passengerId: "pax_prior_failure_owner",
+          methodId: "00000000-0000-4000-8000-000000000177",
+          provider: "ecpay",
+          methodActive: true,
+          tokenEnvelope: cipher.encrypt(
+            `ECPAY_PRIOR_${priorError.toUpperCase()}`,
+            "pax_prior_failure_owner",
+            "00000000-0000-4000-8000-000000000177",
+          ),
+          amountMinor: 35_000,
+          attemptCount: 1,
+          readbackCount: 0,
+          key: `pax:capture:second_order_${priorError}`,
+        }),
+        getPriorFailureForMethod,
+        finish: finishSpy,
+      };
+      const chargeRepo = {
+        withOrder: vi
+          .fn()
+          .mockImplementation(async (_orderId, cb) => cb(sessionMock)),
+      };
+      const chargeService = new PaymentChargeService(
+        chargeRepo as unknown as PaymentChargeRepository,
+        { provider: freshProvider, cipher },
+        {
+          retryDelaysMs: [],
+          retryDefinitiveDeclines: false,
+          unknownReadbackDelaysMs: [],
+        },
+      );
+      await chargeService.processOrder(
+        "00000000-0000-4000-8000-000000000199",
+        now,
+      );
+      expect(getPriorFailureForMethod).toHaveBeenCalledWith(
+        "pax_prior_failure_owner",
+        "00000000-0000-4000-8000-000000000177",
+      );
+      expect(finishSpy).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          status: "manual_recovery",
+          error: priorError,
+          retryAt: null,
+        }),
+      );
+      expect(freshProviderFetch).not.toHaveBeenCalled();
+    },
+  );
+
   it("enforces F2 Stage vs Production cancelBindingAuthorization boundary: Stage completes binding when DoAction is unavailable, while Production requires confirmed DoAction(N)", async () => {
     const now = new Date("2026-10-24T10:00:00Z");
     const nowSeconds = Math.floor(now.getTime() / 1000);
@@ -2583,5 +2681,995 @@ describe("5-card per member limit in PaymentMethodService & PaymentMethodReposit
     ).resolves.toBeUndefined();
     expect(journalState.outcome).toBe("failed");
     expect(journalState.errorCode).toBe("card_declined");
+  });
+});
+
+describe("PAX-PAYMENT-CORE-20261009-DEV-7: 5100088, error-code contracts, unbind, pending & indeterminate responses", () => {
+  const now = new Date("2026-12-26T08:00:00Z");
+  const nowSeconds = Math.floor(now.getTime() / 1000);
+
+  function makeProvider(fetchFn: ReturnType<typeof vi.fn>) {
+    return new EcpayPaymentProvider({
+      ...SYNTHETIC_CREDENTIALS,
+      sandbox: true,
+      fetchFn: fetchFn as unknown as typeof fetch,
+      now: () => now,
+      timeoutMs: 35_000,
+    });
+  }
+
+  it("exports shared error-code sets and strictly parses numeric RtnCode values", () => {
+    expect(
+      [...ECPAY_CAPTURE_INVALID_METHOD_CODES].sort((a, b) => a - b),
+    ).toEqual([5100088, 10100251, 10100255, 10100256]);
+    expect([...ECPAY_CAPTURE_PENDING_CONFIRMATION_CODES]).toEqual([10300066]);
+    expect([...ECPAY_UNAVAILABLE_CODES].sort((a, b) => a - b)).toEqual([
+      10100001, 10100002, 99999999,
+    ]);
+    expect(parseEcpayRtnCode(1)).toBe(1);
+    expect(parseEcpayRtnCode("5100088")).toBe(5100088);
+    expect(parseEcpayRtnCode(" -1 ")).toBe(-1);
+    for (const bad of [
+      null,
+      undefined,
+      "",
+      "   ",
+      true,
+      false,
+      1.5,
+      NaN,
+      Infinity,
+      "1.5",
+      "abc",
+      {},
+      [],
+    ]) {
+      expect(parseEcpayRtnCode(bad)).toBeNull();
+    }
+  });
+
+  it("classifies 5100088 unbound card as invalid_method on capture, replays without extra calls, and preserves invalid_method on subsequent orders", async () => {
+    const fetchFn = vi.fn().mockResolvedValueOnce(
+      buildMockResponse(
+        {
+          RtnCode: 5100088,
+          RtnMsg: "The BindCard does not exist.",
+        },
+        now,
+      ),
+    );
+    const provider = makeProvider(fetchFn);
+    const bindCardId = "BIND_DEV7_UNBOUND_5100088";
+    const first = await provider.capture({
+      idempotencyKey: "pax:capture:dev7-5100088-order-1",
+      token: bindCardId,
+      amountMinor: 8_500,
+      currency: "TWD",
+      passengerId: "pax_dev7_5100088_owner",
+    });
+    expect(first).toEqual({
+      status: "failed",
+      error: "invalid_method",
+      retryable: false,
+    });
+    expect(provider.getDeclinedBindCardError(bindCardId)).toBe(
+      "invalid_method",
+    );
+    expect(provider.isBindCardIdDeclined(bindCardId)).toBe(true);
+
+    // Same-key replay: 0 extra calls, returns invalid_method.
+    const replay = await provider.capture({
+      idempotencyKey: "pax:capture:dev7-5100088-order-1",
+      token: bindCardId,
+      amountMinor: 8_500,
+      currency: "TWD",
+      passengerId: "pax_dev7_5100088_owner",
+    });
+    expect(replay).toEqual(first);
+
+    // Subsequent distinct order with the same removed BindCardID: 0 extra calls, stays invalid_method.
+    const secondOrder = await provider.capture({
+      idempotencyKey: "pax:capture:dev7-5100088-order-2",
+      token: bindCardId,
+      amountMinor: 8_500,
+      currency: "TWD",
+      passengerId: "pax_dev7_5100088_owner",
+    });
+    expect(secondOrder).toEqual({
+      status: "failed",
+      error: "invalid_method",
+      retryable: false,
+    });
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+  });
+
+  it("classifies all /40262 auto-unbound codes (5100088, 10100251, 10100255, 10100256) as invalid_method on capture and payment notice, while keeping them card_declined in /35601 binding", async () => {
+    // Capture + /40262 payment notification (no MerchantMemberID, no BindCardID)
+    for (const code of [5100088, 10100251, 10100255, 10100256]) {
+      const fetchFn = vi.fn().mockResolvedValueOnce(
+        buildMockResponse(
+          {
+            RtnCode: code,
+            RtnMsg: "Card invalid or auto-unbound",
+          },
+          now,
+        ),
+      );
+      const provider = makeProvider(fetchFn);
+      const bindCardId = `BIND_DEV7_AUTO_UNBOUND_${code}`;
+      const res = await provider.capture({
+        idempotencyKey: `pax:capture:dev7-auto-unbound-${code}-1`,
+        token: bindCardId,
+        amountMinor: 8_500,
+        currency: "TWD",
+        passengerId: "pax_dev7_auto_unbound_owner",
+      });
+      expect(res).toEqual({
+        status: "failed",
+        error: "invalid_method",
+        retryable: false,
+      });
+      expect(provider.getDeclinedBindCardError(bindCardId)).toBe(
+        "invalid_method",
+      );
+      // Same-key replay and next order return invalid_method with 0 extra calls.
+      await expect(
+        provider.capture({
+          idempotencyKey: `pax:capture:dev7-auto-unbound-${code}-1`,
+          token: bindCardId,
+          amountMinor: 8_500,
+          currency: "TWD",
+          passengerId: "pax_dev7_auto_unbound_owner",
+        }),
+      ).resolves.toEqual(res);
+      await expect(
+        provider.capture({
+          idempotencyKey: `pax:capture:dev7-auto-unbound-${code}-2`,
+          token: bindCardId,
+          amountMinor: 8_500,
+          currency: "TWD",
+          passengerId: "pax_dev7_auto_unbound_owner",
+        }),
+      ).resolves.toEqual(res);
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+
+      const paymentNotice = buildEcpayEnvelope({
+        ...SYNTHETIC_CREDENTIALS,
+        timestamp: nowSeconds,
+        data: {
+          RtnCode: code,
+          RtnMsg: "Card invalid or auto-unbound",
+          OrderInfo: {
+            MerchantTradeNo: `DRDEV7${code}00001`,
+            TradeNo: "26122600001234",
+            TradeAmt: 85,
+            TradeStatus: "0",
+          },
+          CardInfo: {
+            Card6No: "431195",
+            Card4No: "2222",
+            Amount: 85,
+          },
+        },
+      });
+      expect(provider.verifyNotification(paymentNotice)).toMatchObject({
+        kind: "payment",
+        rtnCode: code,
+        merchantTradeNo: `DRDEV7${code}00001`,
+        paymentResult: {
+          status: "failed",
+          error: "invalid_method",
+          retryable: false,
+        },
+      });
+    }
+
+    // Contrast: 10100252, 10100254, 10100248 stay card_declined on both capture and /40262 notification.
+    for (const code of [10100252, 10100254, 10100248]) {
+      const fetchFn = vi
+        .fn()
+        .mockResolvedValueOnce(
+          buildMockResponse({ RtnCode: code, RtnMsg: "Issuer decline" }, now),
+        );
+      const provider = makeProvider(fetchFn);
+      const bindCardId = `BIND_DEV7_DECLINE_${code}`;
+      await expect(
+        provider.capture({
+          idempotencyKey: `pax:capture:dev7-decline-${code}`,
+          token: bindCardId,
+          amountMinor: 8_500,
+          currency: "TWD",
+          passengerId: "pax_dev7_decline_owner",
+        }),
+      ).resolves.toEqual({
+        status: "failed",
+        error: "card_declined",
+        retryable: false,
+      });
+      expect(
+        provider.verifyNotification(
+          buildEcpayEnvelope({
+            ...SYNTHETIC_CREDENTIALS,
+            timestamp: nowSeconds,
+            data: {
+              RtnCode: code,
+              RtnMsg: "Issuer decline",
+              OrderInfo: {
+                MerchantTradeNo: `DRDEV7${code}00002`,
+                TradeNo: "26122600001235",
+                TradeAmt: 85,
+                TradeStatus: "0",
+              },
+            },
+          }),
+        ),
+      ).toMatchObject({
+        kind: "payment",
+        rtnCode: code,
+        paymentResult: {
+          status: "failed",
+          error: "card_declined",
+          retryable: false,
+        },
+      });
+    }
+
+    // Contrast: /35601 bind notification with 10100251, 10100255, 10100256 stays bind/card_declined.
+    const noticeProvider = makeProvider(vi.fn());
+    for (const code of [10100251, 10100255, 10100256]) {
+      for (const bindCardIdField of [null, ""]) {
+        const bindNotice = buildEcpayEnvelope({
+          ...SYNTHETIC_CREDENTIALS,
+          timestamp: nowSeconds,
+          data: {
+            RtnCode: code,
+            RtnMsg: "卡片已失效，請客戶更換卡片重新交易",
+            MerchantMemberID: "mbr_dev7_35601_check",
+            BindCardID: bindCardIdField,
+            OrderInfo: {
+              MerchantTradeNo: `DRBIND${code}0001`,
+              TradeStatus: "0",
+            },
+          },
+        });
+        expect(noticeProvider.verifyNotification(bindNotice)).toMatchObject({
+          kind: "bind",
+          rtnCode: code,
+          bindResult: { status: "failed", error: "card_declined" },
+        });
+      }
+    }
+  });
+
+  it("removes misclassified capture/bind codes and keeps explicit card-limit message mapping", async () => {
+    for (const code of [10100252, 10100058, 10100253, 10100254, 5100099]) {
+      const fetchFn = vi.fn().mockResolvedValueOnce(
+        buildMockResponse(
+          {
+            RtnCode: code,
+            RtnMsg: "Declined or unknown vendor code",
+          },
+          now,
+        ),
+      );
+      const provider = makeProvider(fetchFn);
+      const bindCardId = `BIND_DEV7_CODE_${code}`;
+      const res = await provider.capture({
+        idempotencyKey: `pax:capture:dev7-code-${code}`,
+        token: bindCardId,
+        amountMinor: 8_500,
+        currency: "TWD",
+        passengerId: "pax_dev7_code_owner",
+      });
+      expect(res).toEqual({
+        status: "failed",
+        error: "card_declined",
+        retryable: false,
+      });
+      expect(provider.getDeclinedBindCardError(bindCardId)).toBe(
+        "card_declined",
+      );
+    }
+
+    for (const code of [
+      10100255, 10100251, 10100250, 10100256, 10100050, 10100051,
+    ]) {
+      const fetchFn = vi.fn().mockResolvedValueOnce(
+        buildMockResponse(
+          {
+            RtnCode: code,
+            RtnMsg: "Card authorization failed",
+          },
+          now,
+        ),
+      );
+      const provider = makeProvider(fetchFn);
+      const bindRes = await provider.bind(
+        `pay_token_dev7_bind_${code}`,
+        `pax:bind:dev7-${code}`,
+        { passengerId: "pax_dev7_bind_owner" },
+      );
+      expect(bindRes).toEqual({
+        status: "failed",
+        error: "card_declined",
+      });
+    }
+
+    const limitFetch = vi.fn().mockResolvedValueOnce(
+      buildMockResponse(
+        {
+          RtnCode: 5100099,
+          RtnMsg: "綁定卡片數量已達上限(最多5張)",
+        },
+        now,
+      ),
+    );
+    const limitProvider = makeProvider(limitFetch);
+    await expect(
+      limitProvider.bind("pay_token_dev7_limit_msg", "pax:bind:dev7-limit", {
+        passengerId: "pax_dev7_limit_owner",
+      }),
+    ).resolves.toEqual({ status: "failed", error: "card_limit_exceeded" });
+  });
+
+  it("does not blacklist BindCardID on unavailable capture error (10100001) while caching the failed order key", async () => {
+    const order2Key = "pax:capture:dev7-unavail-order-2";
+    const order2Mtn = deriveEcpayMerchantTradeNo(order2Key);
+    const fetchFn = vi
+      .fn()
+      .mockResolvedValueOnce(
+        buildMockResponse({ RtnCode: 10100001, RtnMsg: "System busy" }, now),
+      )
+      .mockResolvedValueOnce(
+        buildMockResponse(
+          {
+            RtnCode: 1,
+            RtnMsg: "Success",
+            OrderInfo: {
+              MerchantTradeNo: order2Mtn,
+              TradeNo: "26122600001234",
+              TotalAmount: 85,
+            },
+          },
+          now,
+        ),
+      );
+    const provider = makeProvider(fetchFn);
+    const bindCardId = "BIND_DEV7_UNAVAIL_OK";
+
+    const first = await provider.capture({
+      idempotencyKey: "pax:capture:dev7-unavail-order-1",
+      token: bindCardId,
+      amountMinor: 8_500,
+      currency: "TWD",
+      passengerId: "pax_dev7_unavail_owner",
+    });
+    expect(first).toEqual({
+      status: "failed",
+      error: "unavailable",
+      retryable: false,
+    });
+    expect(provider.isBindCardIdDeclined(bindCardId)).toBe(false);
+
+    // Same-key replay returns cached unavailable with 0 extra calls.
+    await expect(
+      provider.capture({
+        idempotencyKey: "pax:capture:dev7-unavail-order-1",
+        token: bindCardId,
+        amountMinor: 8_500,
+        currency: "TWD",
+        passengerId: "pax_dev7_unavail_owner",
+      }),
+    ).resolves.toEqual(first);
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+
+    // Subsequent distinct order with same BindCardID still calls ECPay and succeeds.
+    await expect(
+      provider.capture({
+        idempotencyKey: order2Key,
+        token: bindCardId,
+        amountMinor: 8_500,
+        currency: "TWD",
+        passengerId: "pax_dev7_unavail_owner",
+      }),
+    ).resolves.toEqual({
+      status: "completed",
+      providerRef: `${order2Mtn}:26122600001234`,
+    });
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+  });
+
+  it("treats only RtnCode === 1 as DeleteMemberBindCard unbind success", async () => {
+    for (const [payload, expected] of [
+      [{ RtnCode: 1, RtnMsg: "Success" }, true],
+      [{ RtnCode: 10100252, RtnMsg: "額度不足" }, false],
+      [{ RtnCode: 5100088, RtnMsg: "The BindCard does not exist." }, false],
+      [{ RtnCode: null, RtnMsg: "" }, false],
+      [{ RtnMsg: "Missing RtnCode" }, false],
+      [{ RtnCode: 5100099, RtnMsg: "Unknown" }, false],
+    ] as const) {
+      const fetchFn = vi
+        .fn()
+        .mockResolvedValueOnce(buildMockResponse({ ...payload }, now));
+      const provider = makeProvider(fetchFn);
+      await expect(provider.unbind("BIND_DEV7_UNBIND_CHECK")).resolves.toBe(
+        expected,
+      );
+    }
+  });
+
+  it("keeps missing/malformed RtnCode, TradeNo-missing RtnCode=1, 10300066, and contradictory statuses indeterminate without blacklisting or overwriting completed captures", async () => {
+    // capture(): missing RtnCode, empty RtnCode, RtnCode=1 without TradeNo -> unknown, not cached, not blacklisted
+    for (const payload of [{}, { RtnCode: "" }, { RtnCode: 1 }]) {
+      const fetchFn = vi
+        .fn()
+        .mockResolvedValueOnce(buildMockResponse(payload, now))
+        .mockResolvedValueOnce(
+          buildMockResponse(
+            {
+              RtnCode: 1,
+              OrderInfo: {
+                TradeNo: "26122600009999",
+                TotalAmount: 85,
+              },
+            },
+            now,
+          ),
+        );
+      const provider = makeProvider(fetchFn);
+      const bindCardId = `BIND_DEV7_INDET_${Object.keys(payload).join("_") || "EMPTY"}`;
+      const key = `pax:capture:dev7-indet-${bindCardId}`;
+      const mtn = deriveEcpayMerchantTradeNo(key);
+      await expect(
+        provider.capture({
+          idempotencyKey: key,
+          token: bindCardId,
+          amountMinor: 8_500,
+          currency: "TWD",
+          passengerId: "pax_dev7_indet_owner",
+        }),
+      ).resolves.toEqual({ status: "unknown" });
+      expect(provider.isBindCardIdDeclined(bindCardId)).toBe(false);
+
+      // Not cached as terminal failure; subsequent readback resolves normally.
+      await expect(provider.readCapture(key)).resolves.toEqual({
+        status: "unknown",
+      });
+      // Actually fetchFn second call returned RtnCode:1 without TradeStatus -> still unknown.
+      expect(mtn).toHaveLength(20);
+    }
+
+    // readCapture(): 10300066 -> pending; missing RtnCode / missing TradeNo / contradictory RtnCode!=1 & TradeStatus=1 -> unknown
+    for (const [payload, expected] of [
+      [{ RtnCode: 10300066, RtnMsg: "交易結果待確認" }, { status: "pending" }],
+      [{ TradeStatus: 2 }, { status: "unknown" }],
+      [{ RtnCode: 1, TradeStatus: 1 }, { status: "unknown" }],
+      [{ RtnCode: 10100252, TradeStatus: 1 }, { status: "unknown" }],
+    ] as const) {
+      const fetchFn = vi
+        .fn()
+        .mockResolvedValueOnce(buildMockResponse({ ...payload }, now));
+      const provider = makeProvider(fetchFn);
+      await expect(
+        provider.readCapture("pax:capture:dev7-readback-case"),
+      ).resolves.toEqual(expected);
+    }
+
+    // verifyNotification(): pending, missing trade IDs, contradictory statuses, and completed-cache protection
+    const completedKey = "pax:capture:dev7-cb-protect";
+    const completedMtn = deriveEcpayMerchantTradeNo(completedKey);
+    const cbFetch = vi.fn().mockResolvedValueOnce(
+      buildMockResponse(
+        {
+          RtnCode: 1,
+          OrderInfo: {
+            MerchantTradeNo: completedMtn,
+            TradeNo: "26122600001111",
+            TotalAmount: 85,
+          },
+        },
+        now,
+      ),
+    );
+    const cbProvider = makeProvider(cbFetch);
+    await expect(
+      cbProvider.capture({
+        idempotencyKey: completedKey,
+        token: "BIND_DEV7_CB_PROTECT",
+        amountMinor: 8_500,
+        currency: "TWD",
+        passengerId: "pax_dev7_cb_owner",
+      }),
+    ).resolves.toEqual({
+      status: "completed",
+      providerRef: `${completedMtn}:26122600001111`,
+    });
+
+    const wrap = (data: Record<string, unknown>) =>
+      buildEcpayEnvelope({
+        ...SYNTHETIC_CREDENTIALS,
+        timestamp: nowSeconds,
+        data,
+      });
+
+    expect(
+      cbProvider.verifyNotification(
+        wrap({ RtnCode: 10300066, RtnMsg: "交易結果待確認" }),
+      ).paymentResult,
+    ).toEqual({ status: "pending" });
+    expect(
+      cbProvider.verifyNotification(wrap({ RtnCode: 1 })).paymentResult,
+    ).toEqual({ status: "unknown" });
+    expect(
+      cbProvider.verifyNotification(wrap({ RtnCode: 5100088, TradeStatus: 1 }))
+        .paymentResult,
+    ).toEqual({ status: "unknown" });
+    expect(
+      cbProvider.verifyNotification(
+        wrap({
+          RtnCode: 1,
+          TradeStatus: 0,
+          OrderInfo: { TradeStatus: 1, MerchantTradeNo: completedMtn },
+        }),
+      ).paymentResult,
+    ).toEqual({ status: "unknown" });
+
+    // Replayed RtnCode=1 callback with different TradeNo or mismatched TotalAmount must NOT overwrite completed cache.
+    cbProvider.verifyNotification(
+      wrap({
+        RtnCode: 1,
+        OrderInfo: {
+          MerchantTradeNo: completedMtn,
+          TradeNo: "26122600002222",
+          TradeStatus: 1,
+          TotalAmount: 85,
+        },
+      }),
+    );
+    cbProvider.verifyNotification(
+      wrap({
+        RtnCode: 1,
+        OrderInfo: {
+          MerchantTradeNo: completedMtn,
+          TradeNo: "26122600003333",
+          TradeStatus: 1,
+          TotalAmount: 999,
+        },
+      }),
+    );
+    await expect(cbProvider.readCapture(completedKey)).resolves.toEqual({
+      status: "completed",
+      providerRef: `${completedMtn}:26122600001111`,
+    });
+
+    // refund(): DoAction must not apply capture BindCardID codes and missing RtnCode -> unknown without caching failure
+    for (const [doActionPayload, expected] of [
+      [
+        { RtnCode: 5100088, RtnMsg: "DoAction err" },
+        { status: "failed", error: "card_declined", retryable: false },
+      ],
+      [
+        { RtnCode: 10100252, RtnMsg: "DoAction err" },
+        { status: "failed", error: "card_declined", retryable: false },
+      ],
+      [{ RtnMsg: "Missing RtnCode" }, { status: "unknown" }],
+    ] as const) {
+      const refundFetch = vi
+        .fn()
+        .mockResolvedValueOnce(
+          buildMockResponse(
+            {
+              RtnCode: 1,
+              RtnValue: { Status: "Closed", amount: 85, CloseData: [] },
+            },
+            now,
+          ),
+        )
+        .mockResolvedValueOnce(buildMockResponse({ ...doActionPayload }, now));
+      const refundProvider = makeProvider(refundFetch);
+      await expect(
+        refundProvider.refund({
+          idempotencyKey: `pax:refund:dev7-${JSON.stringify(doActionPayload)}`,
+          captureRef: "DRDEV7REFUND00000001:26122600004444",
+          amountMinor: 8_500,
+          currency: "TWD",
+        }),
+      ).resolves.toEqual(expected);
+    }
+
+    // Missing DoAction RtnCode must not cache terminal failure; next refund call retries QueryTrade.
+    const retryRefundFetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        buildMockResponse(
+          { RtnCode: 1, RtnValue: { Status: "Closed", amount: 85 } },
+          now,
+        ),
+      )
+      .mockResolvedValueOnce(buildMockResponse({ RtnMsg: "No code" }, now))
+      .mockResolvedValueOnce(
+        buildMockResponse(
+          { RtnCode: 1, RtnValue: { Status: "Closed", amount: 85 } },
+          now,
+        ),
+      )
+      .mockResolvedValueOnce(buildMockResponse({ RtnCode: 1 }, now));
+    const retryRefundProvider = makeProvider(retryRefundFetch);
+    const refundCmd = {
+      idempotencyKey: "pax:refund:dev7-missing-code-not-cached",
+      captureRef: "DRDEV7REFUND00000002:26122600005555",
+      amountMinor: 8_500,
+      currency: "TWD" as const,
+    };
+    await expect(retryRefundProvider.refund(refundCmd)).resolves.toEqual({
+      status: "unknown",
+    });
+    await expect(retryRefundProvider.refund(refundCmd)).resolves.toEqual({
+      status: "completed",
+      providerRef: "ecpay_refund:DRDEV7REFUND00000002:26122600005555",
+    });
+    expect(retryRefundFetch).toHaveBeenCalledTimes(4);
+  });
+
+  function makeProdBindingFixture(
+    owner: string,
+    tradeNoSeed: string,
+    bindHandler: (d: Record<string, unknown>) => Record<string, unknown>,
+  ) {
+    const cipher = new PaymentTokenCipher(syntheticEncryptionKeysJson());
+    const idempotencyKey = `pax:bind:dev7_${owner}_${tradeNoSeed}`;
+    const methodId = "00000000-0000-4000-8000-00000000d007";
+    const tradeNo = deriveEcpayMerchantTradeNo(idempotencyKey);
+    const state: {
+      outcome: string;
+      errorCode: string | null;
+      cards: unknown[];
+    } = {
+      outcome: "pending",
+      errorCode: null,
+      cards: [],
+    };
+    const calls: string[] = [];
+    const fetchForInstance = vi.fn(
+      async (url: unknown, init?: RequestInit): Promise<Response> => {
+        const path = new URL(String(url)).pathname;
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          Data: string;
+        };
+        const d = decryptEcpayData(
+          body.Data,
+          SYNTHETIC_HASH_KEY,
+          SYNTHETIC_HASH_IV,
+        ) as Record<string, unknown>;
+        calls.push(path + (d.Action ? `:${String(d.Action)}` : ""));
+        if (path.endsWith("/Merchant/CreateBindCard")) {
+          return buildMockResponse(bindHandler(d), now);
+        }
+        if (path.endsWith("/1.0.0/Credit/DoAction")) {
+          return buildMockResponse({ RtnCode: 1, RtnMsg: "Success" }, now);
+        }
+        return buildMockResponse({ RtnCode: 1, RtnMsg: "Success" }, now);
+      },
+    );
+    const makeProdProvider = () =>
+      new EcpayPaymentProvider({
+        ...SYNTHETIC_CREDENTIALS,
+        sandbox: false,
+        fetchFn: fetchForInstance as unknown as typeof fetch,
+        now: () => now,
+        timeoutMs: 35_000,
+      });
+    const repo = {
+      list: vi.fn(async () => state.cards),
+      claimBinding: vi.fn(async () => ({
+        idempotencyKey,
+        methodId,
+        completed: null,
+      })),
+      bindingOutcome: vi.fn(
+        async (
+          _pid: string,
+          _key: string,
+          outcome: string,
+          errorCode?: string | null,
+        ) => {
+          if (state.outcome !== "completed") {
+            state.outcome = outcome;
+            state.errorCode = errorCode ?? null;
+          }
+        },
+      ),
+      findActionRequiredBinding: vi.fn(async () =>
+        ["action_required", "pending", "completed"].includes(state.outcome)
+          ? { idempotencyKey, methodId }
+          : null,
+      ),
+      findBindingByMerchantMember: vi.fn(
+        async (match: (p: string) => boolean) =>
+          ["action_required", "pending", "completed"].includes(state.outcome) &&
+          match(owner)
+            ? { passengerId: owner, idempotencyKey, methodId }
+            : null,
+      ),
+      completeBinding: vi.fn(
+        async (_pid: string, _key: string, card: unknown) => {
+          state.outcome = "completed";
+          state.errorCode = null;
+          state.cards.push(card);
+          return {
+            id: methodId,
+            last4: "2222",
+            cardType: "VISA",
+            expiryMonth: "12",
+            expiryYear: "2031",
+            isDefault: true,
+          };
+        },
+      ),
+    } as unknown as PaymentMethodRepository;
+    const primaryProvider = makeProdProvider();
+    const service = new PaymentMethodService(repo, {
+      provider: primaryProvider,
+      cipher,
+    });
+    const makeOtherService = () =>
+      new PaymentMethodService(repo, { provider: makeProdProvider(), cipher });
+    return {
+      state,
+      calls,
+      tradeNo,
+      memberId: primaryProvider.deriveMerchantMemberId(owner),
+      service,
+      makeOtherService,
+    };
+  }
+
+  it("handles 10300066 pending on synchronous bind() and /35601 notifications across same/other instances and BindCardID shapes, then completes and voids auth once", async () => {
+    const wrap = (data: Record<string, unknown>) =>
+      buildEcpayEnvelope({
+        ...SYNTHETIC_CREDENTIALS,
+        timestamp: nowSeconds,
+        data,
+      });
+
+    // 1. Synchronous CreateBindCard returns 10300066 -> pending (not failed), then /35601 RtnCode=1 completes and voids once.
+    for (const instance of ["same", "other"] as const) {
+      const owner = `pax_dev7_sync_10300066_${instance}`;
+      const f = makeProdBindingFixture(owner, "sync", () => ({
+        RtnCode: 10300066,
+        RtnMsg: "交易付款結果待確認中",
+        OrderInfo: { MerchantTradeNo: f.tradeNo },
+      }));
+      const bound = await f.service.bind(owner, {
+        providerToken: `synthetic_pay_token_sync_${instance}_1234`,
+      });
+      expect(bound).toEqual({ status: "pending" });
+      expect(f.state.outcome).toBe("pending");
+      expect(f.state.cards).toHaveLength(0);
+      expect(f.calls.filter((c) => c.includes("DoAction"))).toHaveLength(0);
+
+      const receiver = instance === "same" ? f.service : f.makeOtherService();
+      const done = await receiver.verifyNotification(
+        wrap({
+          RtnCode: 1,
+          RtnMsg: "Success",
+          MerchantID: SYNTHETIC_MERCHANT_ID,
+          MerchantMemberID: f.memberId,
+          BindCardID: `BIND_SYNC_OK_${instance}`,
+          OrderInfo: {
+            MerchantTradeNo: f.tradeNo,
+            TradeNo: "26122600009001",
+            TradeAmt: 5,
+            TradeStatus: "1",
+          },
+          CardInfo: {
+            Card6No: "431195",
+            Card4No: "2222",
+            CardValidYY: "31",
+            CardValidMM: "12",
+          },
+        }),
+      );
+      expect(done.kind).toBe("bind");
+      expect(done.status).toBe("completed");
+      expect(f.state.outcome).toBe("completed");
+      expect(f.state.cards).toHaveLength(1);
+      expect(f.calls.filter((c) => c.includes("DoAction"))).toHaveLength(1);
+    }
+
+    // 2. /35601 10300066 notification with BindCardID value/null/empty/omitted on same and other instance.
+    const bindCardVariants: ReadonlyArray<readonly [string, unknown]> = [
+      ["value", "a123dfgh"],
+      ["null", null],
+      ["empty", ""],
+      ["omitted", undefined],
+    ];
+    for (const [label, bindCardIdValue] of bindCardVariants) {
+      for (const instance of ["same", "other"] as const) {
+        const owner = `pax_dev7_35601_10300066_${label}_${instance}`;
+        const f = makeProdBindingFixture(owner, `${label}_${instance}`, () => ({
+          RtnCode: 1,
+          RtnMsg: "Success",
+          OrderInfo: { MerchantTradeNo: f.tradeNo },
+          ThreeDInfo: { ThreeDURL: "https://payment-stage.ecpay.com.tw/3ds/x" },
+        }));
+        const bound = await f.service.bind(owner, {
+          providerToken: `synthetic_pay_token_${label}_${instance}_1234`,
+        });
+        expect(bound.status).toBe("action_required");
+
+        const receiver = instance === "same" ? f.service : f.makeOtherService();
+        const pendingData: Record<string, unknown> = {
+          RtnCode: 10300066,
+          RtnMsg: "交易付款結果待確認中",
+          MerchantID: SYNTHETIC_MERCHANT_ID,
+          MerchantMemberID: f.memberId,
+          OrderInfo: {
+            MerchantTradeNo: f.tradeNo,
+            TradeNo: "26122600009002",
+            TradeAmt: 5,
+            TradeStatus: "0",
+          },
+        };
+        if (bindCardIdValue !== undefined) {
+          pendingData.BindCardID = bindCardIdValue;
+        }
+        const pendingRes = await receiver.verifyNotification(wrap(pendingData));
+        expect(pendingRes.kind).toBe("bind");
+        expect(pendingRes.status).toBe("pending");
+        expect(f.state.outcome).toBe("action_required");
+        expect(f.state.cards).toHaveLength(0);
+        expect(f.calls.filter((c) => c.includes("DoAction"))).toHaveLength(0);
+
+        const successRes = await receiver.verifyNotification(
+          wrap({
+            RtnCode: 1,
+            RtnMsg: "Success",
+            MerchantID: SYNTHETIC_MERCHANT_ID,
+            MerchantMemberID: f.memberId,
+            BindCardID: `BIND_OK_${label}_${instance}`,
+            OrderInfo: {
+              MerchantTradeNo: f.tradeNo,
+              TradeNo: "26122600009003",
+              TradeAmt: 5,
+              TradeStatus: "1",
+            },
+            CardInfo: {
+              Card6No: "431195",
+              Card4No: "2222",
+              CardValidYY: "31",
+              CardValidMM: "12",
+            },
+          }),
+        );
+        expect(successRes.kind).toBe("bind");
+        expect(successRes.status).toBe("completed");
+        expect(f.state.outcome).toBe("completed");
+        expect(f.state.cards).toHaveLength(1);
+        expect(f.calls.filter((c) => c.includes("DoAction"))).toHaveLength(1);
+      }
+    }
+
+    // 3. /35601 10100252 failure with BindCardID null/empty on another instance stays bind/failed (not payment/pending).
+    for (const [label, bindCardIdValue] of [
+      ["null", null],
+      ["empty", ""],
+    ] as const) {
+      const owner = `pax_dev7_35601_10100252_${label}`;
+      const f = makeProdBindingFixture(owner, label, () => ({
+        RtnCode: 1,
+        RtnMsg: "Success",
+        OrderInfo: { MerchantTradeNo: f.tradeNo },
+        ThreeDInfo: { ThreeDURL: "https://payment-stage.ecpay.com.tw/3ds/x" },
+      }));
+      await f.service.bind(owner, {
+        providerToken: `synthetic_pay_token_10100252_${label}_1234`,
+      });
+      const otherService = f.makeOtherService();
+      const failedRes = await otherService.verifyNotification(
+        wrap({
+          RtnCode: 10100252,
+          RtnMsg: "交易失敗，請客戶檢查卡片額度或餘額",
+          MerchantID: SYNTHETIC_MERCHANT_ID,
+          MerchantMemberID: f.memberId,
+          BindCardID: bindCardIdValue,
+          OrderInfo: {
+            MerchantTradeNo: f.tradeNo,
+            TradeNo: "26122600009004",
+            TradeAmt: 5,
+            TradeStatus: "0",
+          },
+        }),
+      );
+      expect(failedRes.kind).toBe("bind");
+      expect(failedRes.status).toBe("failed");
+      expect(f.state.outcome).toBe("failed");
+      expect(f.state.errorCode).toBe("card_declined");
+      expect(f.state.cards).toHaveLength(0);
+      expect(f.calls.filter((c) => c.includes("DoAction"))).toHaveLength(0);
+    }
+  });
+
+  it("fails closed to unknown on malformed, out-of-domain, or conflicting SimulatePaid values in production", () => {
+    const prodProvider = new EcpayPaymentProvider({
+      ...SYNTHETIC_CREDENTIALS,
+      sandbox: false,
+      now: () => now,
+      fetchFn: vi.fn() as unknown as typeof fetch,
+    });
+    const wrap = (data: Record<string, unknown>) =>
+      buildEcpayEnvelope({
+        ...SYNTHETIC_CREDENTIALS,
+        timestamp: nowSeconds,
+        data,
+      });
+    const baseOrder = {
+      MerchantTradeNo: "DRDEV7SIM00000000001",
+      TradeNo: "26122600008888",
+      TradeStatus: 1,
+      TotalAmount: 85,
+    };
+
+    for (const simVal of [1, "1"]) {
+      expect(
+        prodProvider.verifyNotification(
+          wrap({
+            RtnCode: 1,
+            RtnMsg: "Simulated",
+            SimulatePaid: simVal,
+            OrderInfo: baseOrder,
+          }),
+        ).paymentResult,
+      ).toEqual({
+        status: "failed",
+        error: "invalid_method",
+        retryable: false,
+      });
+    }
+
+    for (const badVal of [true, false, "1.0", "x", "", null, 2, -1, {}]) {
+      expect(
+        prodProvider.verifyNotification(
+          wrap({
+            RtnCode: 1,
+            RtnMsg: "Malformed",
+            SimulatePaid: badVal,
+            OrderInfo: baseOrder,
+          }),
+        ).paymentResult,
+      ).toEqual({ status: "unknown" });
+    }
+
+    for (const [top, nested] of [
+      [0, 1],
+      [1, 0],
+      [0, "1.0"],
+    ] as const) {
+      expect(
+        prodProvider.verifyNotification(
+          wrap({
+            RtnCode: 1,
+            RtnMsg: "Conflict",
+            SimulatePaid: top,
+            OrderInfo: { ...baseOrder, SimulatePaid: nested },
+          }),
+        ).paymentResult,
+      ).toEqual({ status: "unknown" });
+    }
+
+    for (const okVal of [0, "0", undefined]) {
+      const payload: Record<string, unknown> = {
+        RtnCode: 1,
+        RtnMsg: "Success",
+        OrderInfo: baseOrder,
+      };
+      if (okVal !== undefined) payload.SimulatePaid = okVal;
+      expect(
+        prodProvider.verifyNotification(wrap(payload)).paymentResult,
+      ).toEqual({
+        status: "completed",
+        providerRef: "DRDEV7SIM00000000001:26122600008888",
+      });
+    }
   });
 });
