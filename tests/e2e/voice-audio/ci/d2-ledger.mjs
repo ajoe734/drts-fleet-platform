@@ -4,10 +4,12 @@ import {
   controlledArtifact,
   hash,
   list,
+  nat,
   positive,
   shape,
   timestamp,
 } from "../evidence/format.mjs";
+import { verifyArtifactBytes } from "../evidence/store.mjs";
 import {
   MAX_READBACK_AGE_SECONDS,
   preflightApprovedD2,
@@ -108,12 +110,12 @@ async function manualRuns(get) {
       run.workflow_id === workflowId &&
         run.repository.full_name === repository &&
         run.path === `.github/workflows/${workflow}` &&
-        typeof run.event === "string" &&
-        run.event.length > 0,
+        ["push", "pull_request", "workflow_dispatch"].includes(run.event),
     );
     if (run.event !== "workflow_dispatch") continue;
     positive(run.run_attempt, "run_attempt");
     commitSha(run.head_sha, "head_sha");
+    requireEvidence(run.head_sha !== "0".repeat(40));
     runs.push(run);
   }
   return runs;
@@ -139,14 +141,19 @@ async function d2Jobs(get, runs, current) {
             job.run_id === runId &&
             job.run_attempt === attempt &&
             job.head_sha === run.head_sha &&
-            typeof job.name === "string" &&
-            job.name.trim() !== "",
+            [jobName, "Voice audio offline list"].includes(job.name),
         );
         ids.add(job.id);
         if (job.name !== jobName) continue;
         const id = key({ runId, attempt });
         requireEvidence(!jobs.has(id));
-        if (id === key(current)) {
+        if (job.status === "completed") {
+          requireEvidence(
+            id !== key(current) &&
+              typeof job.conclusion === "string" &&
+              job.conclusion !== "",
+          );
+        } else {
           requireEvidence(
             ["waiting", "queued", "pending", "in_progress"].includes(
               job.status,
@@ -171,30 +178,32 @@ function stoppedBeforePreflight(job) {
     !Array.isArray(job.steps)
   )
     return false;
-  let skipped = false;
-  for (const [index, step] of job.steps.entries()) {
-    if (step.number !== index + 1 || step.status !== "completed") return false;
-    const neverStarted =
-      step.conclusion === "skipped" && step.started_at === null;
-    if (
-      step.name ===
+  const { steps } = job;
+  if (
+    steps.length < 8 ||
+    steps[7].name !== "Run actions/upload-artifact@v4" ||
+    steps[0].name !== "Set up job" ||
+    steps[0].conclusion !== "success" ||
+    steps[1].name !== "Require protected main and a first attempt" ||
+    !["failure", "cancelled"].includes(steps[1].conclusion) ||
+    steps[2].name !== "Run actions/checkout@v4" ||
+    steps[3].name !== "Run actions/checkout@v4" ||
+    steps[4].name !== "Run actions/setup-node@v4" ||
+    steps[5].name !== "Measure both clean checkouts" ||
+    steps[6].name !==
       "Verify this run's approvals, environment and preflightApprovedD2"
-    ) {
-      if (skipped || !neverStarted) return false;
-      skipped = true;
-    } else if (
-      !neverStarted &&
-      !(index === 0 && step.name === "Set up job") &&
-      !(
-        index === 1 &&
-        step.name === "Require protected main and a first attempt"
-      ) &&
-      !(index === job.steps.length - 1 && step.name === "Complete job")
-    ) {
-      return false;
-    }
-  }
-  return skipped;
+  )
+    return false;
+  return steps.every(
+    (step, i) =>
+      step.number === i + 1 &&
+      step.status === "completed" &&
+      (i < 2 ||
+        (i === steps.length - 1 && step.name === "Complete job") ||
+        (step.conclusion === "skipped" &&
+          step.started_at === null &&
+          step.completed_at === null)),
+  );
 }
 
 const pinShape = shape({
@@ -205,8 +214,11 @@ const pinShape = shape({
 });
 
 function inventory(snapshot, jobs, current, validate) {
+  shape({ readAt: timestamp, rows: list(validate), totalCount: nat })(
+    snapshot,
+    "inventory",
+  );
   const { rows, totalCount } = snapshot;
-  list(validate)(rows, "rows");
   requireEvidence(rows.length === totalCount && totalCount === jobs.size - 1);
   const indexed = new Map();
   for (const row of rows) {
@@ -229,6 +241,7 @@ async function readSpend(sources, jobs, current, readAt, observe) {
     (row) => {
       positive(row.runId, "runId");
       positive(row.attempt, "attempt");
+      requireEvidence(row.candidateSha !== "0".repeat(40));
     },
   );
   const pins = inventory(observe(await readPins()), jobs, current, pinShape);
@@ -246,13 +259,20 @@ async function readSpend(sources, jobs, current, readAt, observe) {
     const { uri } = settlementReceipt;
     requireEvidence(!references.has(uri));
     references.add(uri);
-    const { bytes } = observe(await readReceipt(uri));
+    const receipt = observe(await readReceipt(uri));
+    shape({ readAt: timestamp, bytes: supplied })(receipt, "receipt");
+    const { bytes } = receipt;
     // Explicit absence leaves the entire hold in place. An unreadable store
     // or a malformed response is different from a known missing receipt.
     if (bytes === null) continue;
     requireEvidence(bytes instanceof Uint8Array);
-    if (settledUsdMicros !== undefined) {
-      requireEvidence((settledUsdMicros === 0) === stoppedBeforePreflight(job));
+    if (settledUsdMicros === undefined) {
+      // The preflight counts the full hold in this case without reading bytes.
+      verifyArtifactBytes(settlementReceipt, bytes);
+    } else {
+      requireEvidence(job.status === "completed");
+      const stopped = stoppedBeforePreflight(job);
+      requireEvidence(settledUsdMicros === 0 ? stopped : !stopped);
     }
     receipts.set(uri, bytes);
   }
@@ -300,17 +320,22 @@ export async function preflightD2Ledger(request, control, sources) {
     controller(control, "control");
     const { hosted, run, approval } = control;
     requireEvidence(!("history" in approval) && !("now" in hosted.provider));
-    const { get, clock = () => new Date().toISOString() } = sources;
+    const { clock = () => new Date().toISOString() } = sources;
     const readAt = clock();
     timestamp(readAt, "readAt");
     reason = "github_read_failed";
+    const times = [readAt];
+    async function get(url, options) {
+      const response = await sources.get(url, options);
+      const date = response.headers.get("date");
+      if (date !== null) times.push(date);
+      return response;
+    }
     const runs = await manualRuns(get);
     const jobs = await d2Jobs(get, runs, run);
 
     reason = "ledger_unverified";
-    const times = [];
     const spend = await readSpend(sources, jobs, run, readAt, (snapshot) => {
-      timestamp(snapshot.readAt, "readAt");
       times.push(snapshot.readAt);
       return snapshot;
     });
@@ -327,7 +352,7 @@ export async function preflightD2Ledger(request, control, sources) {
     reason = "ledger_stale";
     const now = clock();
     timestamp(now, "now");
-    for (const time of [readAt, ...times]) {
+    for (const time of times) {
       const age = Date.parse(now) - Date.parse(time);
       requireEvidence(age >= 0 && age <= MAX_READBACK_AGE_SECONDS * 1000);
     }

@@ -376,3 +376,319 @@ test("every manual attempt and both page types are read, including rejected, can
   f.records.shift();
   await refused(f, "ledger_unverified");
 });
+
+test("US$5 and US$20 are inclusive, one more microdollar fails the real budget checks", async () => {
+  const f = fixture(5 * USD);
+  for (const runId of [1, 2, 3]) f.past(runId);
+  assert.equal((await accepted(f, 15 * USD)).remainingUsdMicros, 0);
+  f.past(4, { settled: 1 });
+  await refused(f, "total_budget_exhausted");
+  await refused(fixture(5 * USD + 1), "invalid_cost_ceiling");
+});
+
+test("only a verified receipt reduces a hold, including when the amount or receipt is absent", async () => {
+  const f = fixture();
+  f.past(1, { settled: USD });
+  await accepted(f, USD);
+  delete f.records[0].settledUsdMicros;
+  f.pins[0].recordSha256 = manifestSha256(f.records[0]);
+  await accepted(f, 5 * USD);
+  f.receipts.values().next().value.fill(1);
+  await refused(f, "ledger_unverified");
+  f.past(2, { settled: 0 });
+  f.receipts.clear();
+  await accepted(f, 10 * USD);
+  delete f.records[1].settlementReceipt;
+  f.pins[1].recordSha256 = manifestSha256(f.records[1]);
+  await accepted(f, 10 * USD);
+});
+
+function guardFailure() {
+  return [
+    "Set up job",
+    "Require protected main and a first attempt",
+    "Run actions/checkout@v4",
+    "Run actions/checkout@v4",
+    "Run actions/setup-node@v4",
+    "Measure both clean checkouts",
+    "Verify this run's approvals, environment and preflightApprovedD2",
+    "Run actions/upload-artifact@v4",
+  ].map((name, i) => ({
+    number: i + 1,
+    name,
+    status: "completed",
+    conclusion: ["success", "failure"][i] ?? "skipped",
+    started_at: i < 2 ? validFrom : null,
+    completed_at: i < 2 ? validFrom : null,
+  }));
+}
+
+test("a zero receipt also needs explicit non-execution in the same completed job", async () => {
+  const f = fixture();
+  const prior = f.past(1, { settled: 0, conclusion: "failure" });
+  await refused(f, "ledger_unverified");
+  prior.steps = guardFailure();
+  await accepted(f, 0);
+  for (const change of [
+    (j) => j.steps.splice(6, 1),
+    (j) => (j.steps[6].started_at = validFrom),
+    (j) => (j.steps[7].conclusion = "success"),
+    (j) => (j.steps[6].name = "another check"),
+    (j) => Object.assign(j, { status: "in_progress", conclusion: null }),
+    (j) => (j.conclusion = "success"),
+  ]) {
+    Object.assign(prior, {
+      steps: guardFailure(),
+      status: "completed",
+      conclusion: "cancelled",
+    });
+    change(prior);
+    await refused(f, "ledger_unverified");
+  }
+  const contradictory = fixture();
+  contradictory.past(1, { settled: 1, conclusion: "failure" }).steps =
+    guardFailure();
+  await refused(contradictory, "ledger_unverified");
+});
+
+test("independent records and job-bound pins must each match the complete prior inventory", async () => {
+  for (const change of [
+    (f) => f.pins.pop(),
+    (f) => f.records.pop(),
+    (f) => f.records.push({ ...f.records[0], runId: current.runId }),
+    (f) => (f.records[0] = f.records[1]),
+    (f) => (f.pins[0] = f.pins[1]),
+    (f) => (f.pins[0].jobId = f.pins[1].jobId),
+    (f) => (f.records[0].attempt = 2),
+    (f) => (f.pins[0].runId = 22),
+    (f) => (f.pins[0].runId = current.runId),
+    (f) => delete f.pins[0].recordSha256,
+    (f) =>
+      (f.sources.readRecords = () => ({
+        rows: f.records,
+        totalCount: 3,
+        readAt: now,
+      })),
+    (f) =>
+      (f.sources.readReceipt = () => {
+        throw Error("private-store");
+      }),
+    (f) => (f.records[0].settlementReceipt.uri = "https://example.invalid/"),
+    (f) => (f.records[1].settlementReceipt = f.records[0].settlementReceipt),
+  ]) {
+    const f = fixture();
+    f.past(1, { settled: USD });
+    f.past(2);
+    change(f);
+    await refused(f, "ledger_unverified");
+  }
+});
+
+test("tampering, overrun, foreign records and missing earlier attempts reach the canonical ledger checks", async () => {
+  for (const change of [
+    (f) => (f.records[0].reservedUsdMicros -= 1),
+    (f) => (f.pins[0].recordSha256 = id("changed")),
+    (f) => f.receipts.values().next().value.fill(1),
+    (f) => {
+      f.records[0].settledUsdMicros = 10;
+      f.pins[0].recordSha256 = manifestSha256(f.records[0]);
+    },
+  ]) {
+    const f = fixture();
+    f.past(1, { settled: USD });
+    change(f);
+    await refused(f, "ledger_altered");
+  }
+  const f = fixture();
+  f.past(1, { settled: 5 * USD + 1 });
+  await refused(f, "ledger_overrun");
+  f.records[0].taskId = "VOICE-E2E-LIVE-PROVIDER-001";
+  await refused(f, "ledger_foreign");
+  const gap = fixture();
+  gap.past(1, { attempt: 2 });
+  gap.jobs.set(jobsPath(1, 1), [
+    { ...job(1, 1, "skipped"), name: "Voice audio offline list" },
+  ]);
+  await refused(gap, "ledger_missing");
+});
+
+test("stale or future readbacks and a slow history scan fail closed", async () => {
+  for (const source of ["readPins", "readRecords", "readReceipt"]) {
+    const f = fixture();
+    f.past(1, { settled: USD });
+    const read = f.sources[source];
+    for (const delta of [-300000, -300001, 1]) {
+      f.sources[source] = async (...args) => ({
+        ...(await read(...args)),
+        readAt: new Date(Date.parse(now) + delta).toISOString(),
+      });
+      if (delta === -300000) await accepted(f, USD);
+      else await refused(f, "ledger_stale");
+    }
+  }
+  const f = fixture();
+  let first = true;
+  f.sources.clock = () => {
+    if (!first) return now;
+    first = false;
+    return validFrom;
+  };
+  await refused(f, "ledger_stale");
+});
+
+test("GitHub pagination rejects missing, conflicting, repeated or redirected pages without echoing responses", async () => {
+  for (const field of ["workflow_runs", "jobs"]) {
+    for (const change of [
+      (body) => body[field].pop(),
+      (body) => (body.total_count = 2),
+      (body) => {
+        body[field].push(body[field][0]);
+        body.total_count++;
+      },
+      (_, headers) =>
+        (headers.link = '<https://example.invalid/private?page=2>; rel="next"'),
+      (_, headers) =>
+        (headers.link = '<https://api.github.com/private?page=2>; rel="next"'),
+      (_, headers) => (headers.link = "invalid"),
+    ]) {
+      const f = fixture();
+      const { get } = f.sources;
+      f.sources.get = async (...args) => {
+        const response = await get(...args);
+        const body = await response.json();
+        const headers = {};
+        if (body[field]) change(body, headers);
+        return Response.json(body, { headers });
+      };
+      await refused(f, "github_read_failed");
+    }
+  }
+  for (const reply of [
+    () => {
+      throw Error("private-error");
+    },
+    () => new Response("private-content", { status: 403 }),
+    () => new Response("private-content"),
+    () => Response.redirect("https://example.invalid/"),
+  ]) {
+    const f = fixture();
+    f.sources.get = reply;
+    await refused(f, "github_read_failed");
+  }
+});
+
+test("missing next link, repeated ID across pages and a moving attempt during collection all stop the scan", async () => {
+  for (const mode of ["link", "id", "count", "attempt"]) {
+    const f = fixture();
+    f.runs.push(
+      ...Array.from({ length: 100 }, (_, i) => ({
+        ...manual(100 + i),
+        event: "push",
+      })),
+    );
+    const { get } = f.sources;
+    f.sources.get = async (...args) => {
+      const response = await get(...args);
+      if (mode === "link") response.headers.delete("link");
+      if (mode === "id") f.runs[100].id = current.runId;
+      if (mode === "count") f.runs.push({ ...manual(300), event: "push" });
+      if (mode === "attempt") f.runs[0].run_attempt++;
+      return response;
+    };
+    await refused(f, "github_read_failed");
+  }
+});
+
+test("foreign, ambiguous, absent and mismatched run or job identities cannot contribute history", async () => {
+  for (const change of [
+    (f) => (f.runs[0].repository.full_name = "other/repo"),
+    (f) => (f.runs[0].path = ".github/workflows/other.yml"),
+    (f) => (f.runs[0].head_branch = "dev"),
+    (f) => f.runs[1].workflow_id++,
+    (f) => (f.runs[1].run_attempt = "1"),
+    (f) => (f.runs[0].event = "push"),
+    (_, j) => (j.name = jobName + " copy"),
+    (_, j) => (j.run_attempt = 2),
+    (_, j) => (j.run_id = 44),
+    (_, j) => (j.head_sha = candidateSha),
+    (_, j) => (j.conclusion = "cancelled"),
+    (_, j, rows) => rows.push({ ...j, id: 1000 }),
+    (_, j, rows) => rows.pop(),
+  ]) {
+    const f = fixture();
+    f.past(1);
+    const rows = f.jobs.get(jobsPath(current.runId, 1));
+    change(f, rows[0], rows);
+    await refused(f, "github_read_failed");
+  }
+});
+
+test("this run needs its own approval, environment, scope, measured candidate and provider authorization", async () => {
+  for (const [reason, change] of [
+    ["approval_missing", (f) => f.history.pop()],
+    ["approval_missing", (f) => (f.history[0].state = "rejected")],
+    ["approver_mismatch", (f) => f.history[0].user.id++],
+    ["reviewer_missing", (f) => f.settings.protection_rules.pop()],
+    ["github_read_failed", (f) => f.settings.id++],
+    ["excluded_scope", (f) => (f.control.capabilities.sms = true)],
+    [
+      "candidate_mismatch",
+      (f) => (f.control.hosted.checkoutSha = controllerSha),
+    ],
+    ["invalid_authorization", (f) => delete f.control.hosted.provider.receipt],
+    ["invalid_control", (f) => (f.control.approval.history = f.history)],
+    ["invalid_control", (f) => (f.control.environment = f.settings)],
+    ["invalid_control", (f) => (f.control.hosted.provider.now = now)],
+    [
+      "rerun_not_allowed",
+      (f) => {
+        f.control.run.attempt = f.runs[0].run_attempt = 2;
+        f.jobs.set(jobsPath(current.runId, 2), [job(current.runId, 2, null)]);
+        f.jobs.get(jobsPath(current.runId, 1))[0].name =
+          "Voice audio offline list";
+      },
+    ],
+  ]) {
+    const f = fixture();
+    change(f);
+    await refused(f, reason);
+  }
+});
+
+test("a fragment of the skipped steps or a settlement during execution cannot release a hold", async () => {
+  const f = fixture();
+  const prior = f.past(1, { settled: 0, conclusion: "failure" });
+  prior.steps = [{ ...guardFailure()[6], number: 1 }];
+  await refused(f, "ledger_unverified");
+  prior.steps = guardFailure();
+  prior.steps[6].completed_at = validFrom;
+  await refused(f, "ledger_unverified");
+  const running = fixture();
+  running.past(1, { settled: USD, conclusion: null });
+  await refused(running, "ledger_unverified");
+});
+
+test("a stale GitHub response, truncated storage snapshot or ambiguous workflow change is not an empty ledger", async () => {
+  const f = fixture();
+  const { get } = f.sources;
+  f.sources.get = async (...args) => {
+    const response = await get(...args);
+    response.headers.set("date", new Date(validFrom).toUTCString());
+    return response;
+  };
+  await refused(f, "ledger_stale");
+  f.sources.get = get;
+  f.runs.push(manual(23));
+  f.jobs.set(jobsPath(23, 1), [
+    { ...job(23, 1, "failure"), name: "D2 renamed" },
+  ]);
+  await refused(f, "github_read_failed");
+  const partial = fixture();
+  partial.sources.readRecords = () => ({
+    rows: [],
+    totalCount: 0,
+    readAt: now,
+    next: "unread",
+  });
+  await refused(partial, "ledger_unverified");
+});
