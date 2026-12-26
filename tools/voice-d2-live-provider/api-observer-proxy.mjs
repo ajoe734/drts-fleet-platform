@@ -58,6 +58,71 @@ const ALLOWED_DECISION_STATUSES = new Set([
   "unclear",
 ]);
 
+// voiceOperationReceiptViewSchema.state (packages/contracts).
+const ALLOWED_OPERATION_STATUSES = new Set([
+  "accepted",
+  "pending",
+  "succeeded",
+  "rejected",
+  "failed",
+  "unknown",
+]);
+// Where a tool's answer says which state the operation it names is in. A tool
+// that is not listed has no such field, whatever its answer contains.
+// present_confirmation has one only when it refuses: a rebooking proposal that
+// expired or was declined is closed with a "rejected" receipt, and the answer
+// says so (apps/api voice-rebook-confirmation.ts, unsubmittedReplacement).
+const OPERATION_STATUS_FIELDS = new Map([
+  ["get_operation_status", "status"],
+  ["respond_to_confirmation", "receipt_status"],
+  ["present_confirmation", "receipt_status"],
+]);
+// A rebooking is two operations, and those tools' answers also state the
+// one they are not about: the replacement with its receipt's state, and the
+// original booking as cancelled only once the cancellation has succeeded
+// (apps/api voice-rebook-followup.ts).
+const RELATED_OPERATION_STATUS = new Map([
+  ["replacement_operation_ref", (data) => data.replacement_status],
+  [
+    "cancellation_operation_ref",
+    (data) => (data.original_status === "cancelled" ? "succeeded" : undefined),
+  ],
+]);
+
+/**
+ * State of the operation a tool answer names; undefined unless the tool has a
+ * known field for it, the value is a listed state, and the answer names the
+ * operation that was asked about. The observation keeps the asked-for
+ * reference, so another operation's state must not travel under it.
+ */
+function readOperationStatus(reqMeta, data, answeredOperationHash) {
+  const field = OPERATION_STATUS_FIELDS.get(reqMeta.tool_name);
+  if (field === undefined || answeredOperationHash === undefined) {
+    return undefined;
+  }
+  const askedOperationHash = reqMeta.operation_ref_sha256;
+  if (
+    askedOperationHash !== undefined &&
+    askedOperationHash !== answeredOperationHash
+  ) {
+    return undefined;
+  }
+  const status = data[field];
+  return ALLOWED_OPERATION_STATUSES.has(status) ? status : undefined;
+}
+
+/** The states an answer gives of the operations it names by their own field. */
+function readRelatedOperations(reqMeta, data) {
+  if (!OPERATION_STATUS_FIELDS.has(reqMeta.tool_name)) return [];
+  return [...RELATED_OPERATION_STATUS].flatMap(([refField, readStatus]) => {
+    const operationHash = hashIfNonEmpty(data[refField]);
+    const status = readStatus(data);
+    return operationHash && ALLOWED_OPERATION_STATUSES.has(status)
+      ? [{ operation_ref_sha256: operationHash, operation_status: status }]
+      : [];
+  });
+}
+
 function hashIfNonEmpty(value) {
   return typeof value === "string" && value.length > 0
     ? hashOpaqueId(value)
@@ -299,6 +364,8 @@ export function projectToolExecutionObservation({
   let responseTaskRefHash;
   let responseOperationRefHash;
   let decisionStatus;
+  let operationStatus;
+  let relatedOperations = [];
   try {
     const resJson = JSON.parse(responseBodyText);
     const payload =
@@ -349,6 +416,12 @@ export function projectToolExecutionObservation({
       ) {
         decisionStatus = nestedData.decision_status;
       }
+      operationStatus = readOperationStatus(
+        reqMeta,
+        nestedData,
+        responseOperationRefHash,
+      );
+      relatedOperations = readRelatedOperations(reqMeta, nestedData);
     }
     const receiptId =
       payload?.receipt?.receiptId ??
@@ -402,6 +475,10 @@ export function projectToolExecutionObservation({
       ? { operation_ref_sha256: mergedOperationRefHash }
       : {}),
     ...(decisionStatus ? { decision_status: decisionStatus } : {}),
+    ...(operationStatus ? { operation_status: operationStatus } : {}),
+    ...(relatedOperations.length > 0
+      ? { related_operations: relatedOperations }
+      : {}),
     ...(operation ? { operation } : {}),
     status_code: statusCode,
     elapsed_ms: Math.max(0, Math.round(elapsedMs)),

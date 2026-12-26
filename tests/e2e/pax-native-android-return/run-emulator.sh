@@ -287,9 +287,18 @@ NODE
 # Stops everything when a name could still reach the real site. Asked inside the
 # emulator, because that is where the App and Chrome look the names up.
 check_host_names() {
-  # Android starts every app from zygote, so what zygote sees is what counts.
+  # Android starts every app from zygote, so what zygote sees is what counts. A
+  # new app is a copy with the same name until it gets its own; only zygote
+  # itself was started by init, which is process 1.
+  local zygote
+  zygote="$(adb shell "for process in \$(pidof zygote64); do
+      if grep -q '^PPid:[[:space:]]*1\$' /proc/\$process/status; then echo \$process; fi
+    done")"
+  zygote="${zygote//$'\n'/ }"
+  [[ "$zygote" =~ ^[0-9]+$ ]] ||
+    fail "there is not exactly one zygote64 started by init, found: ${zygote:-none}" || return 1
   adb shell "set -e
-    seen=/proc/\$(pidof zygote64)/root/system/etc
+    seen=/proc/$zygote/root/system/etc
     cmp \$seen/hosts $PHONE_FILES/hosts
     cmp \$seen/security/cacerts/$(cat "$WORK/app-ca-name") $PHONE_FILES/app-ca.pem" ||
     fail "apps in the emulator do not get the host names or the certificate" || return 1

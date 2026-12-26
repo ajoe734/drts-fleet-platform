@@ -5,7 +5,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // SIM boundaries: OS/native SDK/storage and HTTP only. Bootstrap, Application,
 // the Firebase adapter, session, push client and lifecycle are actual modules.
 // These tests do not prove APNs/FCM delivery or a built native binary.
-type Message = { data?: Record<string, string> };
+type Message = {
+  notification?: { title?: string; body?: string };
+  data?: Record<string, string>;
+};
 type AlertButton = { text?: string; style?: string; onPress?: () => void };
 const external = vi.hoisted(() => ({
   platform: "ios",
@@ -1298,6 +1301,131 @@ describe("configured native notifications with actual bootstrap, owner clients a
       ACCOUNT_B.drtsPassengerId,
     );
     expect(ack()).toEqual(recordB);
+    expect(f.state.unexpected).toEqual([]);
+  });
+
+  it("shows fixed payment copy only for passenger.payment_recovery_required.v1 and rejects arbitrary pushed text", async () => {
+    const f = httpBoundary();
+    const { tree, runtime } = await configured(f);
+    expect(runtime.getSnapshot().route).toEqual({ kind: "home" });
+
+    const beforePayment = f.rides().length;
+    await nativeWork(() => {
+      for (const listener of [...external.foregroundListeners])
+        listener({
+          notification: { title: "偽造標題", body: "偽造推播內文" },
+          data: {
+            event: "passenger.payment_recovery_required.v1",
+            ride_ref: "sim-owned-payment-recovery",
+            title: "偽造資料標題",
+            body: "偽造資料內文",
+          },
+        });
+    });
+    expect(f.rides()).toHaveLength(beforePayment);
+    expect(runtime.getSnapshot().route).toEqual({ kind: "home" });
+    const paymentAlert = external.alerts.at(-1)!;
+    expect(paymentAlert.title).toBe("付款通知");
+    expect(paymentAlert.message).toBe("此行程付款需要處理，請查看行程");
+    expect(paymentAlert.buttons.map((button) => button.text)).toEqual([
+      "稍後",
+      "查看行程",
+    ]);
+    expect(paymentAlert.buttons[0]!.style).toBe("cancel");
+    for (const untrusted of [
+      "偽造標題",
+      "偽造推播內文",
+      "偽造資料標題",
+      "偽造資料內文",
+    ]) {
+      expect(paymentAlert.title).not.toContain(untrusted);
+      expect(paymentAlert.message).not.toContain(untrusted);
+    }
+    paymentAlert.buttons[0]!.onPress?.();
+    expect(f.rides()).toHaveLength(beforePayment);
+    expect(runtime.getSnapshot().route).toEqual({ kind: "home" });
+    await nativeWork(paymentAlert.buttons[1]!.onPress!);
+    expect(f.rides().at(-1)).toMatchObject({
+      path: "/api/passenger-app/rides/sim-owned-payment-recovery",
+      authorization: `Bearer ${PAIR_A.accessToken}`,
+    });
+    expect(runtime.getSnapshot().route).toEqual({
+      kind: "ride",
+      orderId: "sim-owned-payment-recovery",
+    });
+
+    await press(tree, "app-nav-home");
+
+    const fallbackCases: Array<{
+      message: Message;
+      forbidden: string[];
+      openRideId?: string;
+    }> = [
+      {
+        message: {
+          notification: { title: "任意標題A", body: "任意內文A" },
+          data: {
+            event: "passenger.driver_arrived.v1",
+            ride_ref: "sim-owned-ride-event",
+          },
+        },
+        forbidden: ["任意標題A", "任意內文A"],
+        openRideId: "sim-owned-ride-event",
+      },
+      {
+        message: {
+          notification: { title: "任意標題B", body: "任意內文B" },
+          data: {
+            event: "payment_recovery_required",
+            ride_ref: "sim-owned-internal-name",
+          },
+        },
+        forbidden: ["任意標題B", "任意內文B"],
+      },
+      {
+        message: {
+          notification: { title: "任意標題C", body: "任意內文C" },
+          data: {
+            event: "passenger.unknown.v1",
+            ride_ref: "sim-owned-unknown",
+          },
+        },
+        forbidden: ["任意標題C", "任意內文C"],
+      },
+      {
+        message: {
+          notification: { title: "任意標題D", body: "任意內文D" },
+        },
+        forbidden: ["任意標題D", "任意內文D"],
+      },
+    ];
+
+    for (const fallbackCase of fallbackCases) {
+      await nativeWork(() => {
+        for (const listener of [...external.foregroundListeners])
+          listener(fallbackCase.message);
+      });
+      const alert = external.alerts.at(-1)!;
+      expect(alert.title).toBe("乘車通知");
+      expect(alert.message).toBe("請查看最新乘車資訊");
+      expect(alert.buttons.map((button) => button.text)).toEqual([
+        "稍後",
+        "查看行程",
+      ]);
+      expect(alert.buttons[0]!.style).toBe("cancel");
+      for (const untrusted of fallbackCase.forbidden) {
+        expect(alert.title).not.toContain(untrusted);
+        expect(alert.message).not.toContain(untrusted);
+      }
+      if (fallbackCase.openRideId) {
+        await nativeWork(alert.buttons[1]!.onPress!);
+        expect(runtime.getSnapshot().route).toEqual({
+          kind: "ride",
+          orderId: fallbackCase.openRideId,
+        });
+        await press(tree, "app-nav-home");
+      }
+    }
     expect(f.state.unexpected).toEqual([]);
   });
 });

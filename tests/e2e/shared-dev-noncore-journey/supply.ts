@@ -1,13 +1,15 @@
 /**
- * HTTP side of the shared dev airport/Travel run: sessions, the read-only
- * prerequisite check, SIM supply, the Driver API and canonical readbacks.
+ * HTTP side of the shared dev airport/Travel run: sessions, prerequisites, SIM
+ * supply, the Driver API and canonical readbacks.
  *
- * It never creates, activates or publishes a service product or service area.
+ * A missing service product or airport service area is added for this run only;
+ * cleanup.ts takes it back.
  */
 import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type { PartnerTravelPlan } from "../../../apps/partner-booking-web/lib/partner-booking-form";
 import { camelWire, origin } from "../owned-referral-business-journey/protocol";
-import type { LedgerStore } from "./cleanup";
+import type { Ledger, LedgerStore } from "./cleanup";
 import {
   demand,
   JourneyStop,
@@ -321,10 +323,9 @@ const TRAVEL_POINTS: Point[] = [
   { lat: 25.047924, lng: 121.517081 },
 ];
 export const MAX_LEAD_MINUTES = 5;
-const REQUIRED_PRODUCTS = [
-  "credit_card_airport_transfer",
-  "travel_agency_transfer",
-] as const;
+const AIRPORT_PRODUCT = "credit_card_airport_transfer";
+const TRAVEL_PRODUCT = "travel_agency_transfer";
+type RequiredProduct = typeof AIRPORT_PRODUCT | typeof TRAVEL_PRODUCT;
 /** DEFAULT_RUNTIME_SERVICE_PRODUCTS in apps/api service-product.service.ts. */
 const AIRPORT_DEFAULT = {
   active: true,
@@ -332,69 +333,228 @@ const AIRPORT_DEFAULT = {
   defaultBillingMode: "fixed_fare",
 };
 
+export const SERVICE_PRODUCTS = "/api/admin/service-products";
+export const AREA_DEFINITIONS = "/api/service-area/definitions";
+export const AREA_ADMIN = "/api/service-area/admin/service-areas";
+/** Ends an area whose runner was lost before cleanup. */
+const AREA_LIFETIME_MS = 2 * 3_600_000;
+/** Same boundaries as the isolated run; examples, not an operating area. */
+const AREA_GEOMETRY = {
+  city: {
+    type: "polygon",
+    coordinates: [
+      { lat: 25.0005, lng: 121.4505 },
+      { lat: 25.0005, lng: 121.625 },
+      { lat: 25.125, lng: 121.625 },
+      { lat: 25.125, lng: 121.4505 },
+    ],
+  },
+  airport: {
+    type: "circle",
+    center: { lat: 25.0797, lng: 121.2342 },
+    radiusMeters: 6500,
+  },
+} as const;
+
+/** Is every expected field unchanged, apart from the time of the last write? */
+export const holds = (actual: Data, expected: Data) =>
+  Object.entries(expected).every(
+    ([key, value]) =>
+      key === "updatedAt" || isDeepStrictEqual(actual[key], value),
+  );
+
+/** An area as it was asked for, without what publish and retire add to it. */
+export const holdsArea = (actual: Data, planned: Data) => {
+  const metadata = { ...actual.metadata };
+  delete metadata.lifecycle;
+  return holds({ ...actual, metadata }, planned);
+};
+
 /**
- * Read-only. Lists every missing setting at once, before the first write.
- * Shared settings belong to the environment owner; this run never adds them.
+ * Adds a missing shared setting for the time of one run. The ledger has the
+ * former value and the planned change before each write, and the new id right
+ * after it, so cleanup.ts can take back whatever a stopped run got done.
  */
-export async function requirePrerequisites(
+class SharedSettings {
+  constructor(
+    private readonly client: SharedDevClient,
+    private readonly ledger: LedgerStore,
+    private readonly admin: string,
+    private readonly runId: string,
+  ) {}
+
+  private async call(path: string, method: "GET" | "POST" | "PUT", body = {}) {
+    return (
+      await this.client.call("api", path, {
+        method,
+        bearer: this.admin,
+        ...(method === "GET" ? {} : { body }),
+      })
+    ).data;
+  }
+
+  async product(serviceProductType: RequiredProduct) {
+    const read = async () =>
+      ((await this.call(SERVICE_PRODUCTS, "GET")).items as Data[]).filter(
+        (item) => item.serviceProductType === serviceProductType,
+      );
+    const [before = null, ...more] = await read();
+    // Somebody else was faster; the second check decides.
+    if (before?.active === true || more.length) return;
+    const change: Data = before
+      ? { active: true, timing: "reservation" }
+      : {
+          serviceProductType,
+          displayName: `SIM shared dev ${serviceProductType}`,
+          description: `SIM shared dev acceptance ${this.runId}`,
+          timing: "reservation",
+          active: true,
+          // The API's own values for the Travel product.
+          defaultBillingMode: "partner_settlement",
+          defaultProofRequirements: ["photo", "signoff"],
+        };
+    const own: Ledger["products"][number] = {
+      serviceProductType,
+      serviceProductId: before?.serviceProductId ?? null,
+      before,
+      change,
+      after: null,
+    };
+    await this.ledger.update((state) => {
+      state.products.push(own);
+    });
+    const { resourceId } = before
+      ? await this.call(
+          `${SERVICE_PRODUCTS}/${encodeURIComponent(before.serviceProductId)}`,
+          "PUT",
+          change,
+        )
+      : await this.call(SERVICE_PRODUCTS, "POST", change);
+    demand(
+      resourceId && (!before || resourceId === before.serviceProductId),
+      "PRODUCT_NOT_SAVED",
+      { stage: serviceProductType },
+    );
+    await this.ledger.update(() => {
+      own.serviceProductId = resourceId;
+    });
+    const [after, ...others] = await read();
+    demand(
+      after &&
+        !others.length &&
+        after.serviceProductId === resourceId &&
+        holds(after, { ...before, ...change }),
+      "PRODUCT_READBACK_MISMATCH",
+      { stage: serviceProductType },
+    );
+    await this.ledger.update(() => {
+      own.after = after;
+    });
+  }
+
+  async area(kind: keyof typeof AREA_GEOMETRY) {
+    const from = Date.now() - 60_000;
+    const planned: Data = {
+      // The API keeps codes in capitals.
+      areaCode: `SIM_NONCORE_${kind}_${this.runId}`.toUpperCase(),
+      displayName: `SIM shared dev ${kind} boundary ${this.runId}`,
+      geometry: AREA_GEOMETRY[kind],
+      serviceProductTypes: [AIRPORT_PRODUCT],
+      effectiveFrom: new Date(from).toISOString(),
+      effectiveUntil: new Date(from + AREA_LIFETIME_MS).toISOString(),
+      metadata: {
+        source: "shared-dev-noncore-journey-SIM",
+        fixture: true,
+        runId: this.runId,
+        ...(kind === "airport" ? { airportIataCode: "TPE" } : {}),
+      },
+    };
+    const own: Ledger["areas"][number] = { serviceAreaId: null, planned };
+    await this.ledger.update((state) => {
+      state.areas.push(own);
+    });
+    const { serviceArea } = await this.call(AREA_ADMIN, "POST", planned);
+    demand(
+      serviceArea?.serviceAreaId && serviceArea.areaCode === planned.areaCode,
+      "AREA_NOT_CREATED",
+      { stage: kind },
+    );
+    await this.ledger.update(() => {
+      own.serviceAreaId = serviceArea.serviceAreaId;
+    });
+    await this.call(
+      `${AREA_ADMIN}/${encodeURIComponent(serviceArea.serviceAreaId)}/publish`,
+      "POST",
+      { reason: `SIM shared dev acceptance ${this.runId}` },
+    );
+    const published = (
+      (await this.call(AREA_DEFINITIONS, "GET")).serviceAreas as Data[]
+    ).find((item) => item.serviceAreaId === own.serviceAreaId);
+    demand(
+      published?.status === "active" && holdsArea(published, planned),
+      "AREA_READBACK_MISMATCH",
+      { stage: kind },
+    );
+  }
+}
+
+/** `add` is there only when this run may supply the setting itself. */
+type Gap = { code: string; add: (() => Promise<void>) | undefined };
+
+/** Read-only. Lists every missing setting at once. */
+async function checkPrerequisites(
   client: SharedDevClient,
   admin: string,
   leadMinutes: number,
-  nowMs = Date.now(),
+  settings: SharedSettings,
 ) {
-  const missing: string[] = [];
+  const gaps: Gap[] = [];
+  const gap = (code: string, add?: () => Promise<void>) =>
+    gaps.push({ code, add });
   const read = async (path: string) =>
     (await client.call("api", path, { bearer: admin })).data;
+  const nowMs = Date.now();
+  const outlastsRun = (end: string | null | undefined) =>
+    !end || Date.parse(end) > nowMs + (leadMinutes + 60) * 60_000;
   if (!Number.isInteger(leadMinutes) || leadMinutes > MAX_LEAD_MINUTES)
-    missing.push("BOOKING_LEAD_TIME_TOO_LONG");
+    gap("BOOKING_LEAD_TIME_TOO_LONG");
 
-  const products: Data[] = (await read("/api/admin/service-products")).items;
-  const productOf = (type: (typeof REQUIRED_PRODUCTS)[number]) => {
+  const products: Data[] = (await read(SERVICE_PRODUCTS)).items;
+  const productOf = (type: RequiredProduct): Data[] => {
     const saved = products.filter((item) => item.serviceProductType === type);
     // The list has saved records only. Without one, the API books on its own
     // default: airport active at the published tariff, Travel inactive.
-    return saved.length || type === "travel_agency_transfer"
-      ? saved
-      : [AIRPORT_DEFAULT];
+    return saved.length || type === TRAVEL_PRODUCT ? saved : [AIRPORT_DEFAULT];
   };
-  for (const type of REQUIRED_PRODUCTS) {
+  for (const type of [AIRPORT_PRODUCT, TRAVEL_PRODUCT] as const) {
     const [product, ...more] = productOf(type);
     if (
       product?.active !== true ||
       product.timing !== "reservation" ||
       more.length
     )
-      missing.push(`SERVICE_PRODUCT_NOT_ACTIVE:${type}`);
+      gap(
+        `SERVICE_PRODUCT_NOT_ACTIVE:${type}`,
+        // A product in use belongs to its owner, whatever its timing.
+        !more.length && (!product || product.active === false)
+          ? () => settings.product(type)
+          : undefined,
+      );
   }
-  const [airportProduct] = productOf("credit_card_airport_transfer");
+  const [airportProduct] = productOf(AIRPORT_PRODUCT);
   const airportBillingMode = String(airportProduct!.defaultBillingMode);
   if (airportBillingMode !== "partner_settlement") {
     // The API refuses an airport booking that no published tariff can price.
     const tariffs: Data[] = (
       await read("/api/platform-admin/multi-taxi/fare-versions")
     ).items;
-    const until = nowMs + (leadMinutes + 60) * 60_000;
     if (
       !tariffs.some(
-        (item) =>
-          item.status === "active" &&
-          (!item.effectiveUntil || Date.parse(item.effectiveUntil) > until),
+        (item) => item.status === "active" && outlastsRun(item.effectiveUntil),
       )
     )
-      missing.push("AIRPORT_TARIFF_NOT_PUBLISHED");
+      gap("AIRPORT_TARIFF_NOT_PUBLISHED");
   }
-
-  const areas: Data[] =
-    (await read("/api/service-area/definitions")).serviceAreas ?? [];
-  const airportArea = areas.find(
-    (area) =>
-      area.status === "active" &&
-      area.serviceProductTypes?.includes("credit_card_airport_transfer") &&
-      /^[A-Z]{3}$/.test(String(area.metadata?.airportIataCode ?? "")) &&
-      Date.parse(area.effectiveFrom) <= nowMs &&
-      (!area.effectiveUntil || Date.parse(area.effectiveUntil) > nowMs),
-  );
-  if (!airportArea) missing.push("AIRPORT_AREA_NOT_CONFIGURED");
 
   const health = await read("/api/geo/health");
   const place = async (q: string): Promise<Point | null> => {
@@ -406,52 +566,114 @@ export async function requirePrerequisites(
       ? { lat: point.lat, lng: point.lng }
       : null;
   };
-  let city: Point | null = null;
-  let airport: Point | null = null;
+  let points: { city: Point; airport: Point } | null = null;
   if (health.failClosed === true || health.mode === "disabled")
-    missing.push("MAP_PROVIDER_UNAVAILABLE");
-  else if (airportArea) {
-    city = await place(AIRPORT_SEARCH.city);
-    airport = await place(AIRPORT_SEARCH.airport);
-    if (!city || !airport) missing.push("AIRPORT_ADDRESS_NOT_FOUND");
-    else
-      for (const direction of ["pickup", "dropoff"] as const) {
-        const result = await evaluateAirportRoute(
-          client,
-          admin,
-          direction,
-          direction === "pickup" ? airport : city,
-          direction === "pickup" ? city : airport,
-        );
-        if (result.decision !== "serviceable")
-          missing.push(`AIRPORT_ROUTE_NOT_SERVICEABLE:${direction}`);
-      }
+    gap("MAP_PROVIDER_UNAVAILABLE");
+  else {
+    const city = await place(AIRPORT_SEARCH.city);
+    const airport = await place(AIRPORT_SEARCH.airport);
+    if (city && airport) points = { city, airport };
+    else gap("AIRPORT_ADDRESS_NOT_FOUND");
   }
+
+  const areas = (
+    ((await read(AREA_DEFINITIONS)).serviceAreas ?? []) as Data[]
+  ).filter(
+    (area) =>
+      area.status === "active" &&
+      area.serviceProductTypes?.includes(AIRPORT_PRODUCT) &&
+      Date.parse(area.effectiveFrom) <= nowMs &&
+      outlastsRun(area.effectiveUntil),
+  );
+  const around = async (point: Point | undefined) => {
+    // Without a point the run stops anyway; the map is named above.
+    if (!point) return areas;
+    const { serviceAreaCodes } = await evaluateStops(
+      client,
+      admin,
+      AIRPORT_PRODUCT,
+      point,
+      point,
+    );
+    return areas.filter((area) => serviceAreaCodes?.includes(area.areaCode));
+  };
+  const airportArea = (await around(points?.airport)).find((area) =>
+    /^[A-Z]{3}$/.test(String(area.metadata?.airportIataCode ?? "")),
+  );
+  const [cityArea] = await around(points?.city);
+  if (!airportArea)
+    gap("AIRPORT_AREA_NOT_CONFIGURED", () => settings.area("airport"));
+  if (!cityArea)
+    gap("AIRPORT_CITY_AREA_NOT_CONFIGURED", () => settings.area("city"));
+  if (points && airportArea && cityArea)
+    for (const direction of ["pickup", "dropoff"] as const) {
+      const { city, airport } = points;
+      const result = await evaluateAirportRoute(
+        client,
+        admin,
+        direction,
+        direction === "pickup" ? airport : city,
+        direction === "pickup" ? city : airport,
+      );
+      if (result.decision !== "serviceable")
+        gap(`AIRPORT_ROUTE_NOT_SERVICEABLE:${direction}`);
+    }
   for (const point of TRAVEL_POINTS) {
     const result = await evaluateStops(
       client,
       admin,
-      "travel_agency_transfer",
+      TRAVEL_PRODUCT,
       TRAVEL_POINTS[0]!,
       point,
     );
     if (result.decision !== "serviceable") {
-      missing.push("TRAVEL_ROUTE_NOT_SERVICEABLE");
+      gap("TRAVEL_ROUTE_NOT_SERVICEABLE");
       break;
     }
   }
-  demand(missing.length === 0, "PREREQUISITE_MISSING", {
-    stage: "prerequisites",
-    missing,
-  });
   return {
-    airportBillingMode,
-    mapProviderMode: String(health.mode ?? "unknown"),
-    airportAreaCode: String(airportArea!.areaCode),
-    airportAreaVersion: airportArea!.version as number,
-    points: { city: city!, airport: airport! },
-    leadMinutes,
+    gaps,
+    /** Complete only without a gap. */
+    found: {
+      airportBillingMode,
+      mapProviderMode: String(health.mode ?? "unknown"),
+      airportAreaCode: String(airportArea?.areaCode),
+      airportAreaVersion: airportArea?.version as number,
+      points: points!,
+      leadMinutes,
+    },
   };
+}
+
+/**
+ * Checks everything, adds only what is missing and checks everything again.
+ * Nothing is written while a setting is missing that this run cannot add, and
+ * an existing setting that fits is used as it is.
+ */
+export async function requirePrerequisites(
+  client: SharedDevClient,
+  ledger: LedgerStore,
+  admin: string,
+  run: { runId: string; leadMinutes: number },
+) {
+  const settings = new SharedSettings(client, ledger, admin, run.runId);
+  const check = () =>
+    checkPrerequisites(client, admin, run.leadMinutes, settings);
+  const missing = (gaps: Gap[]) => gaps.map(({ code }) => code);
+  const before = await check();
+  if (!before.gaps.length) return before.found;
+  demand(
+    before.gaps.every(({ add }) => add),
+    "PREREQUISITE_MISSING",
+    { stage: "prerequisites", missing: missing(before.gaps) },
+  );
+  for (const { add } of before.gaps) await add!();
+  const after = await check();
+  demand(!after.gaps.length, "PREREQUISITE_MISSING", {
+    stage: "prerequisites after adding settings",
+    missing: missing(after.gaps),
+  });
+  return after.found;
 }
 
 export async function evaluateAirportRoute(

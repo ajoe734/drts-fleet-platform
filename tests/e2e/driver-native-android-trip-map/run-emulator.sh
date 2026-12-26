@@ -591,6 +591,24 @@ scenario_test_key_shows_google_map() {
   adb install -r -g "$WORK/app-test-key.apk"
   run_flow test_key_shows_google_map
   dump_hierarchy test_key
+
+  # Give slow Google Maps SDK onMapReady / marker rendering one extra chance and
+  # keep the screenshot synchronized with the hierarchy dump.
+  local xml_file="$OUT/hierarchies/test_key.xml"
+  if [[ -f "$xml_file" ]] &&
+    (! grep -q "1. 上車點" "$xml_file" || ! grep -q "2. 下車點" "$xml_file"); then
+    sleep 5
+    adb exec-out screencap -p > "$OUT/screens/test_key_shows_google_map.png" || true
+    dump_hierarchy test_key
+  fi
+
+  # Always capture Scenario 6 logcat and a focused Google Maps diagnostic excerpt
+  # so fake-key rendering limits are backed by runtime evidence.
+  adb logcat -d | gzip > "$OUT/logcat-test_key_shows_google_map.log.gz" || true
+  adb logcat -d |
+    grep -vE "Maestro[[:space:]]*:|Skipping invisible child" |
+    grep -E "Google Maps|GoogleMap|MapsInitializer|Authorization failure|API Key:|API_KEY|AIRMap|AirMap|MapView|MapMarker|gms\.maps|maps_dynamite|maps_core_dynamite|DynamiteModule|GoogleCertificatesRslt" |
+    tail -n 300 > "$OUT/hierarchies/test_key-map-logcat.txt" || true
 }
 
 run_scenario() { # name
@@ -746,14 +764,37 @@ run_tests() {
     fail "the receipt would miss a required version or metadata string"
   }
 
+  local test_key_hierarchy_raw="-"
+  if [[ -f "$OUT/hierarchies/test_key.xml" ]]; then
+    test_key_hierarchy_raw="$OUT/hierarchies/test_key.xml"
+  elif [[ -f "$OUT/hierarchies/test_key.json" ]]; then
+    test_key_hierarchy_raw="$OUT/hierarchies/test_key.json"
+  fi
+  local test_key_screenshot="-"
+  if [[ -f "$OUT/screens/test_key_shows_google_map.png" ]]; then
+    test_key_screenshot="$OUT/screens/test_key_shows_google_map.png"
+  fi
+  local test_key_logcat="-"
+  if [[ -f "$OUT/hierarchies/test_key-map-logcat.txt" ]]; then
+    test_key_logcat="$OUT/hierarchies/test_key-map-logcat.txt"
+  fi
+  node "$SERVICE" inspect-markers \
+    "$test_key_hierarchy_raw" \
+    "$test_key_screenshot" \
+    "$OUT/requests.json" \
+    "$OUT/markers.json" \
+    "$test_key_logcat" || true
+
   local receipt_rc=0
   node "$SERVICE" receipt \
+    --allow-synthetic-key-auth-unobserved \
     "$WORK/build.json" \
     "$OUT/screen-results.tsv" \
     "$OUT/requests.json" \
     "$OUT/hierarchies/no_key-report.json" \
     "$OUT/hierarchies/test_key-report.json" \
-    "$OUT/receipt.json" || receipt_rc=$?
+    "$OUT/receipt.json" \
+    "$OUT/markers.json" || receipt_rc=$?
   sha256sum "$OUT/receipt.json" | tee "$OUT/receipt.sha256"
   return "$receipt_rc"
 }

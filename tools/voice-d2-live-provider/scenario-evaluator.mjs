@@ -1,7 +1,12 @@
 import { evaluateSameTurnResults } from "./same-turn-results.mjs";
 import { PREPARED_CASE_IDS } from "./prepared-case-requirements.mjs";
 import { evaluatePreparedCase } from "./prepared-case-caller.mjs";
-import { D2_CASE_IDS } from "./offline-contract.mjs";
+import {
+  D2_CASE_IDS,
+  OPEN_OPERATION_STATUSES,
+  isPendingOperationAnswer,
+  statesFinalResult,
+} from "./offline-contract.mjs";
 import { MEDIA_ATTACH_STAGES } from "./live-observation-bridge.mjs";
 import { isSafeErrorCode } from "./api-observer-proxy.mjs";
 
@@ -1738,6 +1743,114 @@ function mediaAttachSubchecks(attach) {
 }
 
 /**
+ * VA-R05 is one causal chain on one call: its confirmed operation is left
+ * pending, the caller interrupts, the worker drops its queued output, and only
+ * then does that operation's final receipt arrive.
+ *
+ * Array position is the order. Events may share a millisecond, but a clock
+ * running against that order is a contradiction. Each event has to be there
+ * exactly once: with a second one, nothing says which of the two the chain is
+ * about. The ids link like to like -- session to session, media connection to
+ * media connection, operation to operation -- and both API events have to be
+ * answers the API observer really saw.
+ */
+function evaluateLateTerminalReceipt(caseId, caseEvents, apiObservations) {
+  const position = (event) => caseEvents.indexOf(event);
+  const only = (rows) => (rows.length === 1 ? rows[0] : undefined);
+  const theOnlyEvent = (type) =>
+    only(caseEvents.filter((event) => event.event_type === type));
+  const follows = (event, earlier) =>
+    Boolean(event && earlier) &&
+    position(event) > position(earlier) &&
+    event.elapsed_ms >= earlier.elapsed_ms;
+  const sameDigest = (a, b, field) =>
+    isHexDigest(a?.[field]) && a[field] === b?.[field];
+
+  const answers = apiObservations.filter(
+    (obs) => obs.case_id === caseId && obs.kind === "tool_execution",
+  );
+  // One provider call has one answer, given in the session the event names.
+  const answerBehind = (event) => {
+    const answer = only(
+      answers.filter(
+        (obs) =>
+          isHexDigest(obs.call_id_sha256) &&
+          obs.call_id_sha256 === event?.correlation_sha256,
+      ),
+    );
+    return sameDigest(event, answer, "session_sha256") ? answer : undefined;
+  };
+
+  const accepted = theOnlyEvent("operation_accepted");
+  const interrupted = theOnlyEvent("caller_interrupted");
+  const fenced = theOnlyEvent("output_fenced");
+  const terminal = theOnlyEvent("terminal_receipt_observed");
+
+  const pendingAnswer = answerBehind(accepted);
+  const acceptedOk =
+    isPendingOperationAnswer(pendingAnswer) &&
+    OPEN_OPERATION_STATUSES.has(pendingAnswer.operation_status) &&
+    sameDigest(accepted, pendingAnswer, "operation_ref_sha256");
+
+  // The interrupted leg is one this case opened before the operation.
+  const interruptedOk =
+    acceptedOk &&
+    follows(interrupted, accepted) &&
+    sameDigest(interrupted, accepted, "session_sha256") &&
+    caseEvents.some(
+      (event) =>
+        event.event_type === "session_opened" &&
+        sameDigest(event, interrupted, "correlation_sha256") &&
+        follows(accepted, event),
+    );
+
+  const fencedOk =
+    interruptedOk &&
+    follows(fenced, interrupted) &&
+    sameDigest(fenced, interrupted, "session_sha256") &&
+    sameDigest(fenced, interrupted, "correlation_sha256");
+
+  // A result that any earlier answer already stated is not late, and reading
+  // it again afterwards does not make it late.
+  const terminalAnswer = answerBehind(terminal);
+  const firstFinalAnswer = answers.find(
+    (obs) =>
+      sameDigest(obs, accepted, "session_sha256") &&
+      statesFinalResult(obs, accepted.operation_ref_sha256),
+  );
+  const terminalOk =
+    fencedOk &&
+    follows(terminal, fenced) &&
+    sameDigest(terminal, accepted, "operation_ref_sha256") &&
+    terminalAnswer?.has_receipt === true &&
+    terminalAnswer === firstFinalAnswer &&
+    answers.indexOf(terminalAnswer) > answers.indexOf(pendingAnswer);
+
+  const missing = [
+    "caller_interrupted",
+    "output_fenced",
+    "terminal_receipt_observed",
+  ].some((type) => !caseEvents.some((event) => event.event_type === type));
+  return {
+    status: terminalOk ? "pass" : "fail",
+    reason: terminalOk
+      ? "verified_late_terminal_receipt_after_barge_in_with_output_fence"
+      : missing
+        ? "missing_barge_in_fence_or_terminal_receipt_convergence"
+        : "interruption_chain_out_of_order_or_not_bound",
+    // Each link needs the one before it, so the first false row is the break.
+    subchecks: [
+      { name: "operation_accepted", passed: acceptedOk },
+      { name: "caller_interrupted", passed: interruptedOk },
+      { name: "output_fenced", passed: fencedOk },
+      { name: "terminal_receipt_observed", passed: terminalOk },
+    ],
+    evidence_refs: [`timeline.json#${caseId}`],
+    observed_events_count: caseEvents.length,
+  };
+}
+
+/**
  * Pure, deterministic evaluator for the 8 VCS-INTEGRATION-001 D2 cases.
  *
  * Strict honesty rules (per design §3 and Codex2 review):
@@ -1748,8 +1861,9 @@ function mediaAttachSubchecks(attach) {
  * - VA-R03: Requires real provider same-turn get_booking + search_service_knowledge,
  *   reverse-order API completion (fast before slow), original call IDs preserved,
  *   each sent once. Missing two same-turn calls -> not_run.
- * - VA-R05: Requires genuine API accepted/pending operation, caller barge-in,
- *   output_fenced, and delayed terminal_receipt_observed back to same session.
+ * - VA-R05: Requires a genuine API pending operation, then caller barge-in, then
+ *   output_fenced, then that operation's first final receipt, all bound to one
+ *   session (evaluateLateTerminalReceipt).
  *   Missing pending fixture/readback -> not_run.
  * - VA-R06: Requires provider disconnect on isolated receipt+expired-proposal
  *   session and formal runtime self-recovery (generation+1, snapshot_loaded,
@@ -1891,11 +2005,7 @@ export function evaluateAllCases({
         };
         continue;
       }
-      const accepted = hasEvent("operation_accepted");
-      const interrupted = hasEvent("caller_interrupted");
-      const fenced = hasEvent("output_fenced");
-      const terminal = hasEvent("terminal_receipt_observed");
-      if (!accepted) {
+      if (!hasEvent("operation_accepted")) {
         results[caseId] = {
           status: "not_run",
           reason: mediaNotConnectedReason(),
@@ -1905,21 +2015,11 @@ export function evaluateAllCases({
         };
         continue;
       }
-      const ok = accepted && interrupted && fenced && terminal;
-      results[caseId] = {
-        status: ok ? "pass" : "fail",
-        reason: ok
-          ? "verified_late_terminal_receipt_after_barge_in_with_output_fence"
-          : "missing_barge_in_fence_or_terminal_receipt_convergence",
-        subchecks: [
-          { name: "operation_accepted", passed: accepted },
-          { name: "caller_interrupted", passed: interrupted },
-          { name: "output_fenced", passed: fenced },
-          { name: "terminal_receipt_observed", passed: terminal },
-        ],
-        evidence_refs: ["timeline.json#VA-R05"],
-        observed_events_count: caseEvents.length,
-      };
+      results[caseId] = evaluateLateTerminalReceipt(
+        caseId,
+        caseEvents,
+        apiObservations,
+      );
       continue;
     }
 

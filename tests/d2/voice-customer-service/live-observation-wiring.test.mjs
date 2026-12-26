@@ -205,7 +205,7 @@ test("live-observation-bridge + api-observer-core + ARI core wire VA-A01, VA-A02
               tool: "respond_to_confirmation",
               outcome: "pending",
               error_code: "OPERATION_PENDING",
-              data: { operation_id: "op-r05-001" },
+              data: { operation_ref: "op-r05-001", receipt_status: "unknown" },
             },
           });
         }
@@ -214,7 +214,11 @@ test("live-observation-bridge + api-observer-core + ARI core wire VA-A01, VA-A02
             data: {
               tool: "get_operation_status",
               outcome: "ok",
-              data: { operation_id: "op-r05-001", booking_id: "bk-r05-001" },
+              data: {
+                operation_ref: "op-r05-001",
+                status: "succeeded",
+                resource_ref: "bk-r05-001",
+              },
             },
           });
         }
@@ -376,7 +380,10 @@ test("live-observation-bridge + api-observer-core + ARI core wire VA-A01, VA-A02
     url: "/callcenter/voice/sessions/sess-r05/tool-executions",
     body: Buffer.from(
       JSON.stringify({
-        toolCall: { name: "get_operation_status", args: {} },
+        toolCall: {
+          name: "get_operation_status",
+          args: { operation_ref: "op-r05-001" },
+        },
         trustedContext: {
           providerCallId: "1:call-r05-status",
           providerResponseId: "resp_1:call-r05-status",

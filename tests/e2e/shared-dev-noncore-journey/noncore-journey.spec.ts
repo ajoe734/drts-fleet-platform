@@ -1585,7 +1585,10 @@ test("airport both ways and Travel single and group on one shared dev version", 
     );
     journey = active;
     active.areas = await active.step("prerequisites", () =>
-      requirePrerequisites(client, sessions.admin, leadMinutes),
+      requirePrerequisites(client, ledger, sessions.admin, {
+        runId,
+        leadMinutes,
+      }),
     );
     active.fleet = await active.step("SIM fleet", () => supply.fleet());
     const airport = await active.step("SIM airport entry", () =>
