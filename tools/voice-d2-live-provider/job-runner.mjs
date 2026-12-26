@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { hostedC07Query, openC07Fixture } from "./c07-fixture.mjs";
 import { createG08Fixture, hostedG08Query } from "./g08-fixture.mjs";
@@ -201,6 +201,61 @@ export function resolveProfileModelVersion(provider, env = process.env) {
   );
 }
 
+/** This job's own identity, as apps/api accepts it. Null when there is none. */
+async function fetchWorkloadIdentity(audience, fetchImpl) {
+  const res = await fetchImpl(
+    `${METADATA_ROOT}/instance/service-accounts/default/identity?audience=${encodeURIComponent(audience)}`,
+    {
+      headers: { "Metadata-Flavor": "Google" },
+      signal: AbortSignal.timeout(3000),
+    },
+  );
+  return (res.ok && (await res.text()).trim()) || null;
+}
+
+/**
+ * Has the target API admit a call before it is placed, with the request the
+ * worker will make for the same channel. The API keeps one session per
+ * provider call, so the worker is given that session again. Resolves to null
+ * when the API, at the version under test, does not admit the call.
+ */
+export async function admitCallAhead({
+  apiBaseUrl,
+  audience,
+  expectedCandidateSha,
+  account,
+  channel,
+  dnis,
+  fetchImpl = fetch,
+}) {
+  const identity = audience
+    ? await fetchWorkloadIdentity(audience, fetchImpl)
+    : null;
+  const res = await fetchImpl(
+    `${apiBaseUrl.replace(/\/+$/, "")}/callcenter/voice/pbx/admissions`,
+    {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(identity ? { Authorization: `Bearer ${identity}` } : {}),
+      },
+      body: JSON.stringify({
+        providerAccountId: account,
+        dnis,
+        providerCallId: channel,
+      }),
+      signal: AbortSignal.timeout(10_000),
+    },
+  );
+  const { ok: sameVersion } = evaluateUpstreamShaMatch({
+    expectedCandidateSha,
+    observedHeaderSha: res.headers.get("x-drts-candidate-sha"),
+  });
+  if (!res.ok || !sameVersion) return null;
+  const session = (await res.json())?.data?.sessionId;
+  return typeof session === "string" ? { account, channel, session } : null;
+}
+
 /**
  * Probes upstream API /health read-only and inspects x-drts-candidate-sha
  * without mutating any DB or passenger state.
@@ -244,21 +299,12 @@ export async function probeUpstreamApiHealth({
     ) {
       // Cloud Run IAM frontend rejected unauthenticated access before reaching apps/api.
       try {
-        const idRes = await fetchImpl(
-          `${METADATA_ROOT}/instance/service-accounts/default/identity?audience=${encodeURIComponent(audience)}`,
-          {
-            headers: { "Metadata-Flavor": "Google" },
-            signal: AbortSignal.timeout(3000),
-          },
-        );
-        if (idRes.ok) {
-          const token = (await idRes.text()).trim();
-          if (token) {
-            res = await fetchImpl(healthUrl, {
-              headers: { Authorization: `Bearer ${token}` },
-              signal: AbortSignal.timeout(5000),
-            });
-          }
+        const token = await fetchWorkloadIdentity(audience, fetchImpl);
+        if (token) {
+          res = await fetchImpl(healthUrl, {
+            headers: { Authorization: `Bearer ${token}` },
+            signal: AbortSignal.timeout(5000),
+          });
         }
       } catch {
         // Keep the original IAM rejection response if metadata is unavailable.
@@ -1607,10 +1653,21 @@ async function runJob() {
             }
             const r05Database =
               caseId === "VA-R05" ? hostedR05Database() : null;
+            let r05Channel;
             if (caseId === "VA-R05") {
+              r05Channel = `d2-r05-${randomUUID()}`;
               const missing = await checkR05Readiness({
                 database: r05Database,
                 provider,
+                admitCall: () =>
+                  admitCallAhead({
+                    apiBaseUrl: process.env.VOICE_API_BASE_URL.trim(),
+                    audience: apiAudience,
+                    expectedCandidateSha: inputs.candidate_sha,
+                    account: carrierEndpoint,
+                    channel: r05Channel,
+                    dnis: syntheticDnis,
+                  }),
               });
               if (missing) {
                 workerBoot.fixture_gaps[caseId] = missing;
@@ -1752,7 +1809,7 @@ async function runJob() {
             const { channelId } = ariServer.core.triggerSyntheticInboundCall({
               dnis: syntheticDnis,
               ani: `synthetic-${caseId.toLowerCase()}`,
-              fixtureChannelId: c07Fixture?.channelId,
+              fixtureChannelId: c07Fixture?.channelId ?? r05Channel,
             });
             g08Fixture?.bindChannel(channelId);
             r05Fixture?.bindChannel(channelId);

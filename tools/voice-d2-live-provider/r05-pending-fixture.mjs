@@ -1,8 +1,5 @@
 import { spawn } from "node:child_process";
-import {
-  hashOpaqueId,
-  plannedProviderSessionsForCase,
-} from "./budget-and-privacy.mjs";
+import { hashOpaqueId } from "./budget-and-privacy.mjs";
 import { hostedPgFixtureQuery } from "./g08-fixture.mjs";
 
 /**
@@ -14,28 +11,25 @@ import { hostedPgFixtureQuery } from "./g08-fixture.mjs";
  * and its confirmation can be answered again.
  *
  * This fixture arranges those two conditions for the one call it was opened
- * for. It ages that call's own pickup evidence, so the API refuses, and it
- * cancels one statement: the one with which the API waits to store that
- * refusal, while it answers the confirmation of this very proposal. Nobody
- * else's statement is cancelled.
- * It writes no operation, receipt, confirmation or event: the pending answer
- * and the final result are the product's own.
+ * for. It ages that call's own pickup evidence, so the API refuses. And it
+ * holds a shared lock on the replacement, as the API does while it answers.
+ * When the API then waits to store its refusal, the fixture asks for the
+ * stronger lock as well. Each now waits for the other, and PostgreSQL ends
+ * that by failing the statement of whoever waited first, which is the API's.
+ *
+ * Nobody's statement is cancelled by the fixture, and it needs no right to do
+ * so. PostgreSQL fails a transaction only for being part of such a circle, and
+ * one that merely waits for the replacement, or for the answer, is not.
+ * The fixture writes no operation, receipt, confirmation or event: the pending
+ * answer and the final result are the product's own.
  *
  * Mounting the service file is what lets a hosted run spend money on VA-R05.
  * Before doing that, the reservation in budget-and-privacy.mjs has to cover
- * the call. checkR05Readiness refuses too few connections, and job-runner.mjs
- * hangs up when the reserved conversation time is over.
+ * the call: job-runner.mjs hangs up when the reserved conversation time is
+ * over.
  */
 export const R05_PG_SERVICE = "voice_d2_r05";
 export const R05_PG_SERVICE_FILE = "/var/run/drts-d2-r05/pg_service.conf";
-
-// The caller answers four readbacks: the original trip, its cancellation, the
-// replacement, and the replacement again. Gemini judges each answer on a
-// connection of its own, next to the conversation.
-const CONFIRMED_ANSWERS = 4;
-export function requiredR05ProviderSessions(provider) {
-  return provider === "gemini_live" ? 1 + CONFIRMED_ANSWERS : 1;
-}
 
 // The call holds its lock on one connection and queries on another. The server
 // may still count a third, which was only just closed.
@@ -45,25 +39,33 @@ const THIS_CALL = `s.provider_account_id = :'account'
     AND s.provider_call_id = :'channel'`;
 
 // has_table_privilege with a list is true as soon as one of them is granted,
-// so every right is asked for on its own. pg_signal_backend does not reach the
-// statements of a superuser, so the API must not be one. Its role is not known
-// here: when others are connected, one of them has to be an ordinary role.
+// so every right is asked for on its own.
+// The API and the fixture have to notice their circle after the same time, or
+// it may be the fixture that fails. Nobody can see what the API's connection
+// has set, so the server's default has to hold for every role in this database.
 const readCapability = `
   SELECT jsonb_build_object(
     'writable', current_setting('transaction_read_only') = 'off',
-    'api', (SELECT rolsuper FROM pg_roles WHERE rolname = current_user)
-      OR (SELECT COALESCE(bool_or(NOT r.rolsuper), true)
-          FROM pg_stat_activity a JOIN pg_roles r ON r.oid = a.usesysid
-          WHERE a.datname = current_database() AND r.rolname <> current_user),
-    'role', pg_has_role(current_user, 'pg_signal_backend', 'USAGE')
-      AND has_function_privilege('pg_cancel_backend(integer)', 'EXECUTE')
-      AND (SELECT bool_and(has_table_privilege(name, 'SELECT'))
-           FROM unnest(ARRAY[
-             'voice.session', 'voice.proposal', 'voice.intent',
-             'voice.location_task', 'voice.command_receipt',
-             'voice.application_event', 'ops.phase1_owned_orders']) name)
+    'deadlock',
+      current_setting('deadlock_timeout')::interval = interval '1 second'
+      AND NOT EXISTS (
+        SELECT 1 FROM pg_db_role_setting, unnest(setconfig) setting
+        WHERE setting LIKE 'deadlock_timeout=%' AND setdatabase IN (
+          0, (SELECT oid FROM pg_database
+              WHERE datname = current_database()))),
+    'role', (SELECT bool_and(has_table_privilege(name, 'SELECT'))
+             FROM unnest(ARRAY[
+               'voice.session', 'voice.proposal', 'voice.intent',
+               'voice.location_task', 'voice.command_receipt',
+               'voice.application_event', 'ops.phase1_owned_orders']) name)
       AND (SELECT bool_and(has_table_privilege(name, 'UPDATE'))
            FROM unnest(ARRAY['voice.intent', 'voice.location_task']) name));
+`;
+
+// Whether the API writes to this database shows in a call it just admitted.
+const readAdmittedSession = `
+  SELECT to_jsonb((SELECT s.voice_session_id FROM voice.session s
+                   WHERE ${THIS_CALL}));
 `;
 
 // The product splits a change into cancel and rebook only once a vehicle is
@@ -128,45 +130,68 @@ const holdReplacement = `
     FOR SHARE) held;
 `;
 
-// The API stores a refusal in one transaction: it marks this proposal and its
-// confirmation as answered, frees the session, undoes the booking it tried, and
-// then writes the intent, where it meets this fixture's lock. A row names in
-// xmax who changed it, but also who only locked it. The table tells them apart:
-// SELECT FOR UPDATE takes RowShareLock there, a write RowExclusiveLock. So all
-// four tables must have been written to, and the orders must not: a booking
-// that went through waits here too, and is not cancelled.
-const cancelRefusalWrite = `
-  SELECT to_jsonb(count(*) FILTER (WHERE pg_cancel_backend(pid))::int)
-  FROM (
-    SELECT waiting.pid
-    FROM voice.session s
-    JOIN voice.proposal p USING (voice_session_id)
-    JOIN pg_locks answer ON answer.locktype = 'transactionid'
-      AND answer.granted AND answer.mode = 'ExclusiveLock'
-      AND answer.transactionid = s.xmax AND answer.transactionid = p.xmax
-    JOIN pg_locks waiting ON waiting.pid = answer.pid AND NOT waiting.granted
-      AND waiting.transactionid = pg_current_xact_id_if_assigned()::xid
-    WHERE s.voice_session_id = :'session'::uuid
-      AND p.proposal_ref = :'proposal'
-      AND ARRAY(
-        SELECT wrote.relation::regclass FROM pg_locks wrote
-        WHERE wrote.pid = answer.pid AND wrote.granted
-          AND wrote.mode = 'RowExclusiveLock'
-          AND wrote.relation IN (
-            'voice.session'::regclass, 'voice.proposal'::regclass,
-            'voice.confirmation'::regclass, 'voice.intent'::regclass,
-            'ops.phase1_owned_orders'::regclass)
-        ORDER BY 1
-      ) = ARRAY(
-        SELECT unnest(ARRAY[
-          'voice.session', 'voice.proposal', 'voice.confirmation',
-          'voice.intent']::regclass[])
-        ORDER BY 1)
-  ) refusal;
+// What the call looks like while nobody answers: how far after the fixture's
+// own transaction the latest one that is under way was begun, and the marks
+// that the last change left on the two rows. Asking also keeps the fixture's
+// transaction from being closed as idle.
+const readBaseline = `
+  SELECT jsonb_build_object(
+    'begun', (SELECT max(-age(l.transactionid)) FROM pg_locks l
+              WHERE l.locktype = 'transactionid' AND l.granted),
+    'session', (SELECT s.cmax::text::bigint FROM voice.session s
+                WHERE s.voice_session_id = :'session'::uuid),
+    'proposal', (SELECT p.cmax::text::bigint FROM voice.proposal p
+                 WHERE p.voice_session_id = :'session'::uuid
+                   AND p.proposal_ref = :'proposal'));
 `;
 
-// Keeps the transaction from being closed as idle while nobody answers yet.
-const stayOpen = "SELECT to_jsonb(0);";
+// Asks for the stronger lock only once the API waits to store its refusal.
+//
+// The API does that in one transaction. It locks the call, shares the
+// replacement, marks the confirmation and the proposal as answered, frees the
+// session in its very next statement, undoes the booking it tried, and then
+// writes the replacement, where it meets this fixture's lock.
+//
+// xmax names who changed a row, but also who only locked it. cmax tells them
+// apart. It is the number of the statement that changed the row, and a lock
+// leaves it as it was in the baseline. Whoever wrote or locked anything before
+// the answer was under way is not the answer, whatever else it did. Nor is a
+// booking that went through, which waits here too, but has written an order.
+//
+// So nobody is failed for holding the answer up. What cannot be told apart is
+// a second transaction that begins within the same answer and changes the same
+// two rows in the same way, or locks them after such a change was rolled back.
+// And if it does not share the replacement, not even that one is harmed: then
+// the stronger lock is granted at once.
+//
+// The server looks for a circle once, when somebody has waited for a second,
+// and fails whoever looked. That has to be the API, also on a busy server. So
+// the fixture joins in neither at the start of that second nor at its end.
+const contestRefusal = ({ begun, session, proposal }) => `
+  SELECT to_jsonb(count(*)::int) FROM (
+    SELECT 1 FROM voice.intent i
+    WHERE i.intent_id = :'intent'::uuid AND EXISTS (
+      SELECT 1
+      FROM voice.session s
+      JOIN voice.proposal p USING (voice_session_id)
+      JOIN pg_locks answer ON answer.locktype = 'transactionid'
+        AND answer.granted AND answer.mode = 'ExclusiveLock'
+        AND answer.transactionid = s.xmax AND answer.transactionid = p.xmax
+      JOIN pg_locks waiting ON waiting.pid = answer.pid AND NOT waiting.granted
+        AND waiting.transactionid = pg_current_xact_id_if_assigned()::xid
+        AND clock_timestamp() - waiting.waitstart > interval '400 milliseconds'
+      WHERE s.voice_session_id = :'session'::uuid
+        AND p.proposal_ref = :'proposal'
+        AND -age(answer.transactionid) > ${begun}
+        AND s.cmax::text::bigint <> ${session}
+        AND p.cmax::text::bigint <> ${proposal}
+        AND s.cmax::text::bigint = p.cmax::text::bigint + 1
+        AND NOT EXISTS (
+          SELECT 1 FROM pg_locks booked
+          WHERE booked.pid = answer.pid AND booked.mode = 'RowExclusiveLock'
+            AND booked.relation = 'ops.phase1_owned_orders'::regclass))
+    FOR NO KEY UPDATE) taken;
+`;
 
 const readPersisted = `
   SELECT jsonb_build_object(
@@ -295,7 +320,9 @@ const rehearsal = {
     findReplacement,
     movePickupExpiry,
     holdReplacement,
-    cancelRefusalWrite,
+    readBaseline,
+    contestRefusal({ begun: 0, session: 0, proposal: 0 }),
+    readAdmittedSession,
     readPersisted,
     "\\o",
     "SELECT to_jsonb(true);",
@@ -317,18 +344,8 @@ export function hostedR05Database({
   );
 }
 
-/**
- * Null when VA-R05 may start; otherwise what is missing. Changes nothing, and
- * runs before anything that costs money.
- */
-export async function checkR05Readiness({ database, provider }) {
-  if (!database) return "fixture_database_not_mounted";
-  if (
-    plannedProviderSessionsForCase("VA-R05", provider) <
-    requiredR05ProviderSessions(provider)
-  ) {
-    return "reserved_provider_sessions_too_few";
-  }
+/** Null when the database lets this role do all that the call will ask for. */
+async function checkDatabase(database) {
   const sessions = [];
   const openSession = () => {
     const session = database.openSession(rehearsal.bindings);
@@ -342,12 +359,14 @@ export async function checkR05Readiness({ database, provider }) {
     if (!capable) return "fixture_database_unavailable";
     if (capable.writable !== true) return "fixture_database_read_only";
     if (capable.role !== true) return "fixture_database_role_not_allowed";
-    if (capable.api !== true) return "fixture_database_api_not_cancellable";
+    if (capable.deadlock !== true) {
+      return "fixture_database_deadlock_timeout_changed";
+    }
     if ((await ask(session, rehearsal.sql)) !== true) {
       return "fixture_database_statement_refused";
     }
     while (sessions.length < CONNECTIONS) {
-      if ((await ask(openSession(), stayOpen)) !== 0) {
+      if (!(await ask(openSession(), readBaseline))) {
         return "fixture_database_connections_too_few";
       }
     }
@@ -355,6 +374,31 @@ export async function checkR05Readiness({ database, provider }) {
   } finally {
     await Promise.all(sessions.map((session) => session.rollback()));
   }
+}
+
+/**
+ * Null when VA-R05 may start; otherwise what is missing. Runs before anything
+ * that costs money.
+ *
+ * `admitCall` has the target API admit the call that is about to be placed,
+ * and resolves to its `{ account, channel, session }`, or to null. The API
+ * keeps one session per provider call, so the call itself gets that same one.
+ * It is asked last: until then, nothing is written anywhere.
+ */
+export async function checkR05Readiness({ database, provider, admitCall }) {
+  if (!database) return "fixture_database_not_mounted";
+  // Old output that comes back can only be told from the provider's new answer
+  // where the provider names its responses. Gemini does not.
+  if (provider !== "openai_realtime") return "provider_responses_not_named";
+  const missing = await checkDatabase(database);
+  if (missing) return missing;
+  const admitted = await admitCall().catch(() => null);
+  if (!admitted) return "fixture_call_not_admitted";
+  const { account, channel, session } = admitted;
+  const stored = await database
+    .query(readAdmittedSession, { account, channel })
+    .catch(() => null);
+  return stored === session ? null : "fixture_database_not_used_by_api";
 }
 
 export function createR05PendingFixture({
@@ -418,8 +462,10 @@ export function createR05PendingFixture({
       intent,
     });
     let arranged = false;
+    let baseline;
     try {
       if ((await pgSession.ask(holdReplacement)) === 1) {
+        baseline = await pgSession.ask(readBaseline);
         aged = true;
         arranged = (await movePickup(expires, found.aged)) === found.aged;
       }
@@ -431,15 +477,20 @@ export function createR05PendingFixture({
       return false;
     }
     const deadline = Date.now() + holdTimeoutMs;
-    const cancelOneStatement = async () => {
+    const failOneStatement = async () => {
       while (!disposed && Date.now() < deadline) {
-        const statement = answering ? cancelRefusalWrite : stayOpen;
-        if ((await pgSession.ask(statement)) > 0) return;
+        if (answering) {
+          if ((await pgSession.ask(contestRefusal(baseline))) > 0) return;
+        } else {
+          const now = await pgSession.ask(readBaseline);
+          // The answer may have begun before the server read this.
+          if (!answering) baseline = now;
+        }
         await wait();
       }
     };
     // The lock must not outlive the one statement it is for.
-    released = cancelOneStatement()
+    released = failOneStatement()
       .catch(() => {})
       .then(() => pgSession.rollback());
     return true;

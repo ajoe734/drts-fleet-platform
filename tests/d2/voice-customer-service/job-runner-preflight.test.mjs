@@ -12,6 +12,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
+  admitCallAhead,
   probeUpstreamApiHealth,
   resolveProfileModelVersion,
 } from "../../../tools/voice-d2-live-provider/job-runner.mjs";
@@ -422,4 +423,81 @@ test("resolveProfileModelVersion reports provider-specific model IDs", () => {
     }),
     "gemini-live-custom",
   );
+});
+
+test("admitCallAhead asks as the worker does, and trusts only the version under test", async () => {
+  const run = async ({ audience, answer } = {}) => {
+    const calls = [];
+    const admitted = await admitCallAhead({
+      apiBaseUrl: `${API_BASE_URL}/api/`,
+      audience,
+      expectedCandidateSha: CANDIDATE_SHA,
+      account: "carrier",
+      channel: "d2-r05-channel",
+      dnis: "1001",
+      fetchImpl: async (url, init) => {
+        calls.push({
+          url: String(url),
+          method: init.method,
+          authorization: new Headers(init.headers).get("authorization"),
+          body: init.body && JSON.parse(init.body),
+        });
+        if (new URL(url).hostname === "metadata.google.internal") {
+          return new Response("fake-oidc-token\n");
+        }
+        const {
+          status = 201,
+          sha = CANDIDATE_SHA,
+          data = { sessionId: "session" },
+        } = answer ?? {};
+        return Response.json(
+          { data },
+          { status, headers: sha ? { "x-drts-candidate-sha": sha } : {} },
+        );
+      },
+    });
+    return { admitted, calls };
+  };
+
+  const request = {
+    url: `${API_BASE_URL}/api/callcenter/voice/pbx/admissions`,
+    method: "POST",
+    body: {
+      providerAccountId: "carrier",
+      dnis: "1001",
+      providerCallId: "d2-r05-channel",
+    },
+  };
+  const local = await run();
+  assert.deepEqual(local.admitted, {
+    account: "carrier",
+    channel: "d2-r05-channel",
+    session: "session",
+  });
+  assert.deepEqual(local.calls, [{ ...request, authorization: null }]);
+
+  const hosted = await run({ audience: "https://api.example.invalid" });
+  assert.equal(hosted.admitted.session, "session");
+  assert.match(
+    hosted.calls[0].url,
+    /identity\?audience=https%3A%2F%2Fapi\.example\.invalid$/,
+  );
+  assert.deepEqual(hosted.calls.slice(1), [
+    { ...request, authorization: "Bearer fake-oidc-token" },
+  ]);
+
+  for (const answer of [
+    { status: 403 },
+    { status: 503 },
+    { sha: "0".repeat(40) },
+    { sha: null },
+    { data: {} },
+    { data: null },
+  ]) {
+    assert.equal(
+      (await run({ answer })).admitted,
+      null,
+      JSON.stringify(answer),
+    );
+  }
 });

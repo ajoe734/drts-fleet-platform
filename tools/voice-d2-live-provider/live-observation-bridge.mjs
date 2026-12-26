@@ -395,6 +395,8 @@ export function createLiveObservationBridge({
         acceptedOperation: null,
         callerInterruptedObserved: false,
         outputFencedEmitted: false,
+        // The provider's responses seen so far on the conversation.
+        knownResponses: new Set(),
         // The provider began to answer what the caller interrupted with.
         interruptionAnswered: false,
         outputNotFenced: false,
@@ -949,15 +951,26 @@ export function createLiveObservationBridge({
 
       if (side) return;
 
-      // OpenAI names every response it creates. Gemini does not, and there only
-      // a tool call shows that a new turn has begun.
+      // Only a response that nobody saw before the old output was dropped can
+      // be the answer to the interruption. The same response announced again
+      // is not, nor is one without a name. Gemini names none, so there nothing
+      // counts as a new answer. A name is hashed together with its connection:
+      // after a reconnect, an old response could no longer be told from a new
+      // one, so nothing counts then either.
+      const response = event.provider_turn_sha256;
       if (
-        state.callerInterruptedObserved &&
-        (event.event_type === "response_created" ||
-          (event.provider === "gemini_vertex" &&
-            event.event_type === "arguments_complete"))
+        isHexDigest(response) &&
+        event.connection_sha256 === state.conversationConnection
       ) {
-        state.interruptionAnswered = true;
+        if (
+          state.outputFencedEmitted &&
+          state.providerConnectCount === 1 &&
+          event.event_type === "response_created" &&
+          !state.knownResponses.has(response)
+        ) {
+          state.interruptionAnswered = true;
+        }
+        state.knownResponses.add(response);
       }
 
       // `session_reconnected` has no wire-level equivalent of its own --
