@@ -72,7 +72,7 @@ RUN /opt/asr/bin/pip install --no-cache-dir sherpa-onnx==1.12.40 numpy==2.2.6 op
       e64a5a581d8c2a350d848f51c3121657cd83aa07ed6109172177345874a7244c "$voice/voices.bin" \
       931ab2df2400cd65d580a22402024c2347ced8ae9ea300e545144b1aacc48e14 "$voice/tokens.txt" \
       7daaab53a181be9885b853a8582bf1838186317e5dadacbcef9c426d6fa0da14 "$voice/lexicon-us-en.txt" \
-      fea060803db3e59193987f1a3436f56917bda09f3b3595b6588e46ae60cebf93 "$voice/lexicon-zh.txt" \
+      b8a5355d282c26b2e6b739c79dcf9a899f92abd7af3361f4039684b384da9486 "$voice/lexicon-zh.txt" \
       221c6df10b0931a5629adad671ea48fb7747e034c414b6d2bfa275bc3dd4ea17 sense-voice/LICENSE \
       c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51 sense-voice/model.int8.onnx \
       f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc sense-voice/tokens.txt | sha256sum -c - && \
