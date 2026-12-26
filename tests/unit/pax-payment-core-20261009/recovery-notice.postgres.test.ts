@@ -646,7 +646,6 @@ describe.skipIf(!hostedPaymentEnabled)(
         title: "付款通知",
         body: "此行程付款需要處理，請查看行程",
       };
-      const rideText = { title: "乘車通知", body: "請查看最新乘車資訊" };
       const context = (await h.taxi.findFirstPartyNotificationContextAndTokens(
         noticeId(orderId),
       ))!.context;
@@ -677,10 +676,7 @@ describe.skipIf(!hostedPaymentEnabled)(
           },
         },
       });
-      // The FCM adapter currently sends its own ride text instead of the stored
-      // payment text. Both are fixed strings; which one a passenger should see
-      // is a product fix, not something this test decides.
-      expect([paymentText, rideText]).toContainEqual(notification);
+      expect(notification).toEqual(paymentText);
       const outgoing = JSON.stringify([
         data,
         notification,
