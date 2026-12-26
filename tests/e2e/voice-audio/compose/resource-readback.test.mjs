@@ -565,19 +565,17 @@ test("FIELD_STAGES gives each of the 19 pinned fields the stage that first suppl
         "fixtureSha256",
         "dataSha256",
       ],
-      asterisk: [
-        "pbxPackageDigest",
-        "corpusSha256",
-        "pbxModuleManifest",
-        "audioProfile",
-      ],
-      worker: [
-        "workerImageDigest",
-        "configSha256",
+      asterisk: ["pbxPackageDigest", "corpusSha256", "pbxModuleManifest"],
+      worker: ["workerImageDigest", "configSha256"],
+      provider: [
         "promptSha256",
         "toolSchemaSha256",
+        "provider",
+        "model",
+        "region",
+        "protocol",
+        "audioProfile",
       ],
-      provider: ["provider", "model", "region", "protocol"],
     },
   );
 });
@@ -641,10 +639,13 @@ test("a stage that hands over no resource supplies no field", async () => {
   const readback = createResourceReadback(readersOf(world));
   assert.deepEqual(await readback.api_db(undefined, {}), {});
   assert.deepEqual(Object.keys(await readback.provider({}, {})).sort(), [
+    "audioProfile",
     "model",
+    "promptSha256",
     "protocol",
     "provider",
     "region",
+    "toolSchemaSha256",
   ]);
 });
 
@@ -1167,4 +1168,17 @@ test("without dueFields a stage compares all 19, so a real readback is refused a
     return true;
   });
   assert.deepEqual(released, [resources.get("api_db")]);
+});
+
+test("an empty PBX password cannot mask the next line or a metadata auth switch", async () => {
+  const config = async (codec, enabled) => {
+    const world = makeWorld();
+    world.settings.asterisk["etc/ari.conf"] = `password=  \nallow=${codec}\n`;
+    world.settings.worker.VOICE_API_USE_METADATA_TOKEN = enabled;
+    return (await observe(world)).configSha256;
+  };
+  const original = await config("ulaw", "true");
+  assert.ok(original);
+  assert.notEqual(original, await config("alaw", "true"));
+  assert.notEqual(original, await config("ulaw", "false"));
 });
