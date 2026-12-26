@@ -1,4 +1,4 @@
-import { muLawToPcm16 } from "./audio-codec";
+import { muLawToPcm16, pcm16ToMuLaw } from "./audio-codec";
 
 const FRAME = 160; // 20 ms of mono G.711 μ-law at 8 kHz
 const MIN_INPUT = FRAME / 2;
@@ -347,8 +347,12 @@ interface WhitenedWindow {
 
 // Whitens [first, end) by its own short-term predictor. The samples start
 // where that has seen enough of the past.
-function predict(input: ArrayLike<number>, first: number, end: number) {
-  const P = PREDICTOR_ORDER;
+function predict(
+  input: ArrayLike<number>,
+  first: number,
+  end: number,
+  P = PREDICTOR_ORDER,
+) {
   let mean = 0;
   for (let i = first; i < end; i++) mean += input[i]! / (end - first);
   const r = new Float64Array(P + 1);
@@ -553,10 +557,11 @@ function whitenedCarrier(
   from: number,
   size: number,
 ) {
+  const order = filter.length - 1;
   const copy = new Float64Array(size);
   for (let i = 0; i < size; i++) {
     let sample = 0;
-    for (let k = 0; k <= PREDICTOR_ORDER; k++)
+    for (let k = 0; k <= order; k++)
       sample += filter[k]! * (pcm[from + i - k] ?? 0);
     copy[i] = sample;
   }
@@ -1065,6 +1070,42 @@ const CHECK_COST = 200;
 const MAX_FIT_PRODUCTS = 4_000_000;
 // Reusing cross products must not allow unbounded triple enumeration.
 const MAX_FITS_PER_PACKET = 12;
+
+// In a room that echoes more than it lets through, no three paths explain a
+// return, and one of a few packets is over before any window is full. Still,
+// its strongest path stays where it is for the whole turn, while another voice
+// only resembles ours for a moment. So look at the whole turn once it pauses:
+// first correlate two groups of its voiced packets with all that we said and
+// keep the delays at which both agree best. Two packets in a row go to the
+// same group, because they are alike anyway.
+const GROUPED_PACKETS = 2;
+const MIN_GROUP_AGREEMENT = 0.04;
+// Raw products per delay. A packet may cost 8 million. This one takes 7,989,152
+// at most: 30 seconds of reference, 64 packets and four delays to verify.
+const AGREEMENT_COST = 16;
+const KEPT_DELAYS = 4;
+const DELAY_PEAK = 6; // samples to either side that belong to the same peak
+// Then see how much of the turn each delay explains, counting only what two
+// different packets have in common. 1 is a clean copy. A long predictor also
+// takes the formants away that two voices share, a short one leaves the loud
+// part of the spectrum in place. A return passes both.
+const TURN_PREDICTOR_ORDERS = [2, 16];
+// The limits go by the number of voiced packets, and the second ones are for
+// the pairs that do not follow each other. Of 8,692 real answers, whole or cut
+// short, none came closer than to three quarters of either.
+const TURN_AGREEMENT = [1, 1, 1, 0.15, 0.11, 0.105, 0.105, 0.105, 0.15];
+const APART_AGREEMENT = [
+  1, 1, 1, 0.21, 0.12, 0.08, 0.08, 0.08, 0.08, 0.08, 0.08, 0.05,
+];
+// An answer right after the readback can have the end of that on the line. Our
+// voice may then outweigh a quiet caller where both are whitened. But of what
+// is heard, an echo of 10 % is no more than 0.03.
+const MIN_HEARD_SHARE = 0.05;
+const MAX_TURN_PACKETS = 64; // An echo shows long before 1.3 seconds.
+// What we said is not more than 30 dB louder when it comes back.
+const MAX_ECHO_GAIN = 1_000;
+// Within a word it is quiet for less than that.
+const PAUSE_PACKETS = 3;
 interface PendingFit {
   input: Int16Array;
   sum: number;
@@ -1102,6 +1143,15 @@ class AnswerEchoScan {
   #voiced = 0;
   #indexed = 0;
   #remaining = 0;
+  // Raw products of the two groups at every delay, counted from the start of
+  // the turn, and those of the turn with itself up to two samples apart.
+  readonly #groups = [0, 1].map(() => new Float64Array(this.#sum.length));
+  readonly #own = new Float64Array(3);
+  // The turn itself, and which of its packets are voiced.
+  readonly #turn = new Int16Array(MAX_TURN_PACKETS * FRAME);
+  readonly #turnPackets: number[] = [];
+  #turnStart = 0;
+  #compared = 0;
 
   constructor(
     private readonly pcm: Int16Array,
@@ -1202,16 +1252,35 @@ class AnswerEchoScan {
 
   // The 160 ms window moves on by one packet. So its products at a delay are
   // those at one packet less before, without the oldest and with the newest.
-  // They are exact, and three arrays are read instead of eight.
-  #slide(newest: Float64Array, oldest: Float64Array | undefined) {
+  // They are exact, and three arrays are read instead of eight. In the same
+  // pass, the newest join a group that counts from the start of the turn.
+  // Until 120 ms are sent, all that we said is shorter than the window. Reading
+  // past its end would leave NaN behind where a reset does not reach.
+  #slide(
+    newest: Float64Array,
+    oldest: Float64Array | undefined,
+    group: { products: Float64Array; since: number } | undefined,
+  ) {
     const far = this.#far;
     const ahead = TURN_SAMPLES - FRAME;
-    for (let i = newest.length - ahead - 1; i >= FRAME; i--)
+    let i = newest.length - ahead - 1;
+    if (group) {
+      const { products, since } = group;
+      const first = Math.max(FRAME, since - ahead);
+      for (; i >= first; i--) {
+        const product = newest[i + ahead]!;
+        far[i] = far[i - FRAME]! - (oldest ? oldest[i - FRAME]! : 0) + product;
+        products[i + ahead - since]! += product;
+      }
+      const stop = Math.min(first + ahead, newest.length);
+      for (let k = since; k < stop; k++) products[k - since]! += newest[k]!;
+    }
+    for (; i >= FRAME; i--)
       far[i] =
         far[i - FRAME]! -
         (oldest ? oldest[i - FRAME]! : 0) +
         newest[i + ahead]!;
-    for (let i = 0; i < FRAME; i++) {
+    for (let i = 0; i < FRAME && i + ahead < newest.length; i++) {
       far[i] = 0;
       for (const [k, dots] of this.#dots.entries())
         far[i]! += dots[i + ahead - k * FRAME]!;
@@ -1275,8 +1344,17 @@ class AnswerEchoScan {
     this.#kernel.fill(0);
     this.#scratch.fill(0);
     const size = this.#dots[0]?.length ?? 0;
-    for (const products of [this.#near, this.#far, this.#whitenedPower])
+    for (const products of [
+      this.#near,
+      this.#far,
+      this.#whitenedPower,
+      ...this.#groups,
+    ])
       products.fill(0, 0, size);
+    this.#own.fill(0);
+    this.#turn.fill(0);
+    this.#turnPackets.length = 0;
+    this.#compared = 0;
     this.#dots.length = 0;
     this.#spare = undefined;
   }
@@ -1340,11 +1418,21 @@ class AnswerEchoScan {
     this.#dots.unshift(dots);
     this.#spare = this.#dots[FAR_FRAMES];
     this.#dots.length = Math.min(this.#dots.length, FAR_FRAMES);
-    this.#slide(dots, this.#spare);
+    this.#slide(dots, this.#spare, voiced ? this.#join(input) : undefined);
 
     if (voiced) {
       const variance = power - (sum * sum) / FRAME;
       if (variance < FRAME * MIN_VARIANCE) return undefined;
+    } else if (
+      this.#compared < this.#turnPackets.length &&
+      // Nobody asks again if the lead to an answer is unsure. Saying so would
+      // only forget what was heard, before the windows across the pause fill.
+      quietPacketsLeft !== Infinity &&
+      (quietPacketsLeft <= 0 || (this.#voiced & (2 ** PAUSE_PACKETS - 1)) === 0)
+    ) {
+      // The turn may end here. At the last of its quiet packets it does.
+      this.#compared = this.#turnPackets.length;
+      if (this.#turnReturns(end) !== false) return undefined;
     }
     for (const frames of [NEAR_FRAMES, FAR_FRAMES]) {
       // The elapsed speech span includes internal sub-VAD packets. Do
@@ -1354,6 +1442,153 @@ class AnswerEchoScan {
       if (result !== false) return result;
     }
     return this.#drainFits();
+  }
+
+  /** Adds a voiced packet to the turn, and names the group it belongs to. */
+  #join(packet: Int16Array) {
+    if (this.#speech === 1) this.#turnStart = this.#count;
+    const at = this.#count - this.#turnStart;
+    if (at >= MAX_TURN_PACKETS) return undefined;
+    const nth = Math.floor(this.#turnPackets.length / GROUPED_PACKETS);
+    const since = at * FRAME;
+    const turn = this.#turn;
+    turn.set(packet, since);
+    // Across the start of the packet only if the one before it is voiced, too.
+    const first = this.#turnPackets.at(-1) === at - 1 ? since : since + 2;
+    for (let k = 0; k < 3; k++)
+      for (let i = k ? first : since; i < since + FRAME; i++)
+        this.#own[k]! += turn[i]! * (turn[i - k] ?? 0);
+    this.#turnPackets.push(at);
+    return { products: this.#groups[nth % 2]!, since };
+  }
+
+  /** The delays at which both groups of the turn agree best with what we sent.
+   * Whitened by a predictor of two samples, that takes three products each.
+   * Undefined without the budget for it. */
+  #likelyDelays(end: number): number[] | undefined {
+    const [r0, r1, r2] = this.#own as unknown as [number, number, number];
+    const det = r0 * r0 - r1 * r1;
+    if (!(det > 0)) return undefined;
+    const f1 = (r1 * r2 - r0 * r1) / det;
+    const f2 = (r1 * r1 - r0 * r2) / det;
+    const w0 = 1 + f1 * f1 + f2 * f2;
+    const w1 = f1 + f1 * f2;
+    const w2 = f2;
+    const energy = w0 * r0 + 2 * (w1 * r1 + w2 * r2);
+    this.#remaining -= AGREEMENT_COST * end;
+    if (!(energy > 0) || this.#remaining < 0) return undefined;
+    const [one, two] = this.#groups as [Float64Array, Float64Array];
+    const pcm = this.pcm;
+    const reach = (this.#turnPackets.at(-1)! + 1) * FRAME + 2;
+    const floor = energy / MAX_ECHO_GAIN;
+    const needed = (MIN_GROUP_AGREEMENT * energy) / 4;
+    const sent = (i: number) =>
+      (pcm[i]! + f1 * pcm[i - 1]! + f2 * pcm[i - 2]!) ** 2;
+    // Power of the whitened carrier over the turn at each delay. The filter
+    // reaches two samples past the end.
+    let power = 0;
+    for (let i = 2; i < 2 + reach && i < end; i++) power += sent(i);
+    let least = 0;
+    const best: { a: number; agreement: number }[] = [];
+    for (let a = 2; a < end; a++) {
+      const both =
+        (w0 * one[a]! +
+          w1 * (one[a - 1]! + one[a + 1]!) +
+          w2 * (one[a - 2]! + one[a + 2]!)) *
+        (w0 * two[a]! +
+          w1 * (two[a - 1]! + two[a + 1]!) +
+          w2 * (two[a - 2]! + two[a + 2]!));
+      if (both > needed * floor && both > needed * power) {
+        const agreement = both / Math.max(floor, power);
+        const last = best.at(-1);
+        if (last && a - last.a <= DELAY_PEAK) {
+          if (agreement > last.agreement)
+            best[best.length - 1] = { a, agreement };
+        } else if (best.length < KEPT_DELAYS) best.push({ a, agreement });
+        else if (agreement > least) {
+          best.splice(
+            best.findIndex((kept) => kept.agreement === least),
+            1,
+          );
+          best.push({ a, agreement });
+        }
+        if (best.length === KEPT_DELAYS)
+          least = Math.min(...best.map((kept) => kept.agreement));
+      }
+      power -= sent(a);
+      if (a + reach < end) power += sent(a + reach);
+    }
+    return best.map(({ a }) => a);
+  }
+
+  /** Whether what we said explains the turn so far, from one delay on. */
+  #turnReturns(end: number): boolean | undefined {
+    const packets = this.#turnPackets;
+    const [least, apart] = [TURN_AGREEMENT, APART_AGREEMENT].map(
+      (limits) => limits[Math.min(packets.length, limits.length - 1)]!,
+    ) as [number, number];
+    if (least >= 1) return false;
+    const delays = this.#likelyDelays(end);
+    if (!delays?.length) return delays && false;
+    const size = (packets.at(-1)! + 1) * FRAME;
+    for (const P of TURN_PREDICTOR_ORDERS)
+      this.#remaining -= (P + 1) * (2 + delays.length) * size;
+    if (this.#remaining < 0) return undefined;
+    const turns = TURN_PREDICTOR_ORDERS.map((P) =>
+      predict(this.#turn, 0, size, P),
+    );
+    const returns = delays.some((a) => {
+      const agreed = turns.map(({ filter, samples }) =>
+        this.#agreement(samples, whitenedCarrier(this.pcm, filter, a, size)),
+      );
+      let sent = 0;
+      for (const at of packets) {
+        const start = Math.min(a + at * FRAME, end);
+        sent +=
+          this.#power[Math.min(start + FRAME, end)]! - this.#power[start]!;
+      }
+      const heard = MIN_HEARD_SHARE * this.#own[0]!;
+      return (
+        agreed.every(({ gain }) => gain * gain * sent >= heard) &&
+        (agreed.every(({ all }) => all >= least) ||
+          agreed.every((shares) => shares.apart >= apart))
+      );
+    });
+    for (const { samples } of turns) samples.fill(0);
+    return returns;
+  }
+
+  /** The share of the turn that its voiced packets have in common with a copy:
+   * by all pairs of them, and by those that do not follow each other. And how
+   * loud that copy is in it. */
+  #agreement(samples: Float64Array, copy: Float64Array) {
+    let energy = 0;
+    let power = 0;
+    let sum = 0;
+    let own = 0;
+    let next = 0;
+    let previous = 0;
+    for (const at of this.#turnPackets) {
+      let dot = 0;
+      for (let i = at * FRAME; i < (at + 1) * FRAME; i++) {
+        dot += samples[i]! * copy[i]!;
+        energy += samples[i]! ** 2;
+        power += copy[i]! ** 2;
+      }
+      sum += dot;
+      own += dot * dot;
+      next += 2 * dot * previous;
+      previous = dot;
+    }
+    const n = this.#turnPackets.length;
+    const pairs = sum * sum - own;
+    const most = Math.max(power, energy / MAX_ECHO_GAIN);
+    const whole = energy * most;
+    return {
+      gain: sum / most,
+      all: (pairs * n) / (n - 1) / whole,
+      apart: ((pairs - next) * n * n) / ((n - 1) * (n - 2)) / whole,
+    };
   }
 
   #drainFits(): boolean | undefined {
@@ -2083,7 +2318,9 @@ export class ConfirmationEchoReference {
   }
 
   /** Streaming business confirmation only. Consent and in-playback VAD
-   * still require the independent, single-packet assessment below. */
+   * still require the independent, single-packet assessment below. In the lead
+   * to an answer, where only a definite echo counts, `quietPacketsLeft` is
+   * Infinity. */
   checkAnswerPacket(
     input: Int16Array,
     voiced: boolean,
@@ -2533,3 +2770,48 @@ export class ConfirmationEchoReference {
     this.#audible = false;
   }
 }
+
+/** Checks eight answers of noise against six seconds of noise. V8 only compiles
+ * this code to run fast once it has seen it at work. Without this, that is
+ * while the first caller of a process answers, and one packet of theirs takes
+ * 50 ms or more. Loading the module takes about 0.6 seconds longer instead,
+ * before the process has any call. */
+function warmUp() {
+  const words = 24;
+  let seed = 1;
+  let now = 0;
+  const noise = (packets: number, smooth: number) => {
+    let last = 0;
+    return Int16Array.from({ length: packets * FRAME }, (_, i) => {
+      seed = (seed * 48_271) % 2_147_483_647;
+      last = smooth * last + 6_000 * (seed / 2_147_483_647 - 0.5);
+      return last * (1 + Math.sin(i / 700));
+    });
+  };
+  const sent = noise(300, 0.9);
+  const reference = new RecentCarrierAudio().beginReadback();
+  for (let i = 0; i < sent.length; i += FRAME, now += 20)
+    reference.recordSent(pcm16ToMuLaw(sent.subarray(i, i + FRAME)), now);
+  for (let answer = 0; answer < 8; answer++) {
+    const heard = noise(words, 0.8);
+    // Noise alone leaves little to fit. Compiled for that, the code would have
+    // to be compiled again for a voice.
+    if (answer % 2)
+      heard.forEach((x, i) => (heard[i] = (x + sent[i + 42_000]!) / 2));
+    reference.resetAnswer();
+    for (let i = 0, quiet = 0; quiet <= 15; i++, now += 20) {
+      const voiced = i < words && i % 12 < 8;
+      const packet = heard.slice(i * FRAME, (i + 1) * FRAME);
+      quiet = voiced ? 0 : quiet + 1;
+      const verdict = reference.checkAnswerPacket(
+        voiced ? packet : new Int16Array(FRAME),
+        voiced,
+        now,
+        15 - quiet,
+      );
+      if (verdict !== false) break;
+    }
+  }
+  reference.dispose();
+}
+warmUp();
