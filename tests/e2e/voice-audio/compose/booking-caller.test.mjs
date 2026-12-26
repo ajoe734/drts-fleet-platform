@@ -846,6 +846,7 @@ if (existsSync("/usr/bin/espeak-ng") && existsSync("/usr/bin/ffmpeg")) {
         assert.equal(row.status, "sent");
         assert.equal(row.branch, "confirm");
         assert.equal(s.plays[1].turn_id, "utt_b01_02");
+        assert.match(row.rendered_sha256, /^[a-f0-9]{64}$/);
         assert.equal(row.rendered_sha256, row.received_sha256);
         assert.equal(row.recognition_sha256, undefined);
       }

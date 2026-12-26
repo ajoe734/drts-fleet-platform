@@ -4,9 +4,13 @@ import { isDeepStrictEqual } from "node:util";
 import { validateCorpus } from "../../../fixtures/voice-audio-e2e/validate.mjs";
 import { inspectWav } from "../../../fixtures/voice-audio-e2e/wav.mjs";
 import { digestBytes } from "../evidence/format.mjs";
+import { canonical } from "../faults/isolated/provider-peer.mjs";
 import { startListening } from "../provider/full-booking/caller.mjs";
 import { nextTurn } from "../provider/full-booking/policy.mjs";
-import { pcm16LeToUlaw } from "../sip-to-llm-sim/audio-synth.mjs";
+import {
+  computeUlawRms,
+  pcm16LeToUlaw,
+} from "../sip-to-llm-sim/audio-synth.mjs";
 import { compileCase, indexPlaybackAssets } from "../scenario/timeline.mjs";
 
 // The relation is to the original caller turn, not permission to replay it.
@@ -157,13 +161,37 @@ function words(text) {
     .replace(/一位/gu, "1位");
 }
 
-function checkSummary(proposal, heard, answer) {
-  const script = proposal.authoritativeReadback;
+// The carrier includes the quiet edges that ua_caller.py SpeechDetector
+// drops from heard-N.wav. Match all RTP first, then exactly the UA segment.
+function heardReadback(source, pinned, bytes, row) {
   if (
-    !present(script) ||
-    /[0-9][.,][0-9]/u.test(heard) ||
-    words(script) !== words(heard)
+    source?.playbackId !== pinned.playbackId ||
+    source.scriptSha256 !== row.script_sha256 ||
+    !(source.renderedPcmu instanceof Uint8Array) ||
+    !(source.receivedPcmu instanceof Uint8Array)
   )
+    return false;
+  const rendered = canonical(source.renderedPcmu);
+  const received = canonical(source.receivedPcmu);
+  row.rendered_sha256 = digestBytes(rendered);
+  row.received_sha256 = digestBytes(received);
+  const frame = 160;
+  if (rendered.length % frame || !rendered.equals(received)) return false;
+  let onset = 0,
+    start,
+    end;
+  for (let i = 0; i < received.length; i += frame) {
+    if (computeUlawRms(received.subarray(i, i + frame)) >= 300 / 32768) {
+      if (++onset === 3 && start === undefined) start = i - 2 * frame;
+      end = i + frame;
+    } else onset = 0;
+  }
+  return start !== undefined && received.subarray(start, end).equals(bytes);
+}
+
+function checkSummary(proposal, answer) {
+  const script = proposal.authoritativeReadback;
+  if (!present(script) || /[0-9][.,][0-9]/u.test(script))
     return "readback_mismatch";
   const text = words(script);
   // The case requires a rate and conditions too. Do not supply missing
@@ -291,6 +319,10 @@ async function transcribe(bytes, signal) {
   }
 }
 
+// For an armed summary, currentPlayback().readback must carry the Worker
+// playbackId, the actual TTS input's scriptSha256 and two Uint8Arrays:
+// renderedPcmu from that render and receivedPcmu from this call's ordered
+// inbound RTP payloads. Neither may be derived from the other or from ASR.
 // Bind after admission and recording consent. Frames are the append-only
 // onFrame feed of ONE createUaCaller, starting with "calling". Only that
 // first frame carries a SIP Call-ID. The DB call_id is a different identity.
@@ -476,15 +508,19 @@ function bind(
       !signal.aborted &&
       isDeepStrictEqual(playback, snapshot()) &&
       isDeepStrictEqual(events, feed());
-    let question;
+    const summary = slot.confirmation_state === "awaiting_answer";
+    let bytes, question;
     if (end) {
-      let bytes;
       try {
         bytes = heardAudio(directory, events.at(-2), end);
       } catch {
         return "invalid_audio";
       }
       row.pcmu_sha256 = digestBytes(bytes);
+    }
+    // Without a reference an ASR result can diagnose unexpected speech,
+    // but can never authorize an answer to a presentation.
+    if (end && (!summary || simulation || !playback.readback)) {
       try {
         question = await (simulation ? simulateRecognition : transcribe)(
           bytes,
@@ -498,7 +534,6 @@ function bind(
       if (!unchanged()) return "turn_changed";
     }
 
-    const summary = slot.confirmation_state === "awaiting_answer";
     let pinned;
     if (
       !summary &&
@@ -557,7 +592,11 @@ function bind(
         Object.assign(row, relation("correct"));
         return "wrong_booking";
       }
-      const reason = checkSummary(p, question, answer);
+      const heard = simulation
+        ? !/[0-9][.,][0-9]/u.test(question) &&
+          words(p.authoritativeReadback) === words(question)
+        : heardReadback(playback.readback, pinned, bytes, row);
+      const reason = heard ? checkSummary(p, answer) : "readback_mismatch";
       if (reason) {
         Object.assign(
           row,
