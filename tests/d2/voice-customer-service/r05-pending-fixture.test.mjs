@@ -2892,6 +2892,34 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
         writeOrders: "UPDATE ops.phase1_owned_orders SET status = status",
       };
       /**
+       * Marks count the statements of a transaction from 0, locks included.
+       * These are not the ones that any of the transactions here would leave,
+       * except where a case is about that.
+       */
+      const leaveMarks = async () => {
+        await pool.query(
+          [
+            "BEGIN",
+            sql.lockSession,
+            sql.lockProposal,
+            sql.writeProposal,
+            sql.writeConfirmation,
+            sql.writeSession,
+            "COMMIT",
+          ].join(";"),
+        );
+        const { rows } = await pool.query(
+          `SELECT p.cmax AS proposal, c.cmax AS confirmation, s.cmax AS session
+           FROM voice.session s JOIN voice.proposal p USING (voice_session_id)
+           JOIN voice.confirmation c ON c.confirmation_id = s.active_confirmation_id
+           ${ofProposal}`,
+        );
+        assert.deepEqual(
+          { ...rows[0] },
+          { proposal: "2", confirmation: "3", session: "4" },
+        );
+      };
+      /**
        * Resolves once it waits; `ended` tells how that ended. What comes before
        * `meanwhile` is done first, and then that is called.
        */
@@ -2944,7 +2972,10 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
           rows.map(({ state }) => state),
           ["awaiting_answer", "consumed", "consumed", "invalidated"],
         );
-        await run({ h, call, fixture, bystander, sql, apiRole });
+        await leaveMarks();
+        // Until the fixture has seen them.
+        await sleep(400);
+        await run({ h, call, fixture, bystander, sql, leaveMarks, apiRole });
       } finally {
         await fixture.dispose();
         call.close();
@@ -3034,10 +3065,9 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
   );
 
   // Each of these falls short of a refusal in one respect, which it is named
-  // for. Marks count the statements of a transaction from 0, locks included. An
-  // earlier change left the marks 2, 3 and 4 on the proposal, the confirmation
-  // and the session, so that a row which is only locked may seem to have been
-  // changed in its turn.
+  // for. An earlier change left the marks 2, 3 and 4 on the proposal, the
+  // confirmation and the session, so that a row which is only locked may seem to
+  // have been changed in its turn.
   const none = (statement) => `${statement} AND false`;
   const shortfalls = {
     "most of it": (sql) => {
@@ -3159,35 +3189,8 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
     onProduct(
       `while the answer is under way, only a refusal is failed: ${what}`,
       () =>
-        withBystanders(async ({ h, call, fixture, bystander, sql }) => {
-          const leaveMarks = async () => {
-            await h
-              .read()
-              .query(
-                [
-                  "BEGIN",
-                  sql.lockSession,
-                  sql.lockProposal,
-                  sql.writeProposal,
-                  sql.writeConfirmation,
-                  sql.writeSession,
-                  "COMMIT",
-                ].join(";"),
-              );
-            const { rows } = await h.read().query(
-              `SELECT p.cmax AS proposal, c.cmax AS confirmation, s.cmax AS session
-               FROM voice.session s JOIN voice.proposal p USING (voice_session_id)
-               JOIN voice.confirmation c ON c.confirmation_id = s.active_confirmation_id
-               WHERE p.proposal_ref = $1`,
-              [call.replacement.proposal_ref],
-            );
-            assert.deepEqual(
-              { ...rows[0] },
-              { proposal: "2", confirmation: "3", session: "4" },
-            );
-          };
-          await leaveMarks();
-          await sleep(400);
+        withBystanders(async (staged) => {
+          const { h, call, fixture, bystander, sql, leaveMarks } = staged;
           fixture.onApiRequest(answerTo(call));
           const another = await h.read().connect();
           try {
