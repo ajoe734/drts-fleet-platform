@@ -133,7 +133,7 @@ Worker 端以 GAP3 的 `subscribeNativeProviderObservation` 訂閱原生事件�
 - 程式雜湊只涵蓋 `dist`，不含 `node_modules`。套件由映像摘要固定，`worker` stage 讀回的
   `workerImageDigest` 會核對它。若接線把其他檔案掛到容器的 `node_modules`，本模組看不出來。
 - `readWorkerProgram` 與 PBX、平台共用 10 秒（`environmentTimeoutMs`）。開發 VM 高負載時讀一次映像約
-  0.5 至 1.3 秒。
+  0.5 至 2.8 秒。
 - `VOICE_NATIVE_REALTIME_API_KEY` 等憑證由接線傳入，本模組不取得也不輸出。
 
 ## 驗收證據
