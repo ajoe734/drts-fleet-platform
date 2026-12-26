@@ -2,6 +2,7 @@
 // ExternalMedia commands, voice gate and barge-in rule, with fixed playbacks
 // instead of a model.
 import { randomUUID } from "node:crypto";
+import { pcm16LeToUlaw } from "../sip-to-llm-sim/audio-synth.mjs";
 import { createSpeechGate, externalMedia } from "./production-voice.mjs";
 import {
   FRAME_BYTES,
@@ -13,9 +14,18 @@ import {
 const ADDRESS = "127.0.0.1:18088";
 const APPLICATION = "media-spike";
 const MARK_EVERY = 10;
+// Keep only the just-completed chunk plus the chunk currently playing (400 ms)
+// in the synchronous echo reference: >2.5x the worst-case delay-jitter RTT +
+// bridge + acoustic reflection, without stalling or forcing the long-readback
+// fallback with unplayed future frames.
+export const ECHO_WINDOW_FRAMES = 2 * MARK_EVERY;
 // Longer than any pause inside the corpus utterances in use.
 const TURN_END_FRAMES = 15;
-const WAIT_MS = 15_000;
+const WAIT_MS = 20_000;
+const MIN_STATISTICS_READS = 6;
+const MAX_STATISTICS_READS = 24;
+const MIN_FAST_STATISTICS_READS = 3;
+const FAST_STATISTICS_READ_US = 10_000;
 const STATISTICS = [
   "local_ssrc",
   "remote_ssrc",
@@ -27,9 +37,110 @@ const STATISTICS = [
   "rxjitter",
 ];
 
+let speechGateWarmedUp = false;
+
 export const nowUs = () =>
   Math.round((performance.timeOrigin + performance.now()) * 1000);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Returns the causal `[start, end)` slice of playback frames currently
+ * eligible to echo back: before the first mark only chunk 0 is in playout;
+ * after a mark completes, the just-completed chunk and the next chunk are kept.
+ */
+export function echoWindowRange(
+  lastMarkedFrame,
+  totalFrames,
+  markEvery = MARK_EVERY,
+) {
+  if (totalFrames <= 0) return { start: 0, end: 0 };
+  if (lastMarkedFrame < 0) {
+    return { start: 0, end: Math.min(totalFrames, markEvery) };
+  }
+  return {
+    start: Math.max(0, lastMarkedFrame + 1 - markEvery),
+    end: Math.min(totalFrames, lastMarkedFrame + 1 + markEvery),
+  };
+}
+
+/**
+ * Builds deterministic `Buffer` probes matching `#onAudio`'s frame type so V8
+ * optimizes the short-window speech, reflection-candidate, and exact-echo paths
+ * before a live call arrives.
+ */
+export function createWarmupProbes(referenceFrames) {
+  const synth = (sampleAt) => {
+    const pcm = Buffer.alloc(FRAME_BYTES * 2);
+    for (let i = 0; i < FRAME_BYTES; i += 1) {
+      const sample = Math.max(-32768, Math.min(32767, Math.round(sampleAt(i))));
+      pcm.writeInt16LE(sample, i * 2);
+    }
+    return Buffer.from(pcm16LeToUlaw(pcm)).subarray(0, FRAME_BYTES);
+  };
+  let seed = 17;
+  const ramped = synth(
+    (i) => 3000 * Math.sin((2 * Math.PI * 140 * i) / 8000) * (i / FRAME_BYTES),
+  );
+  const noisyVoiced = synth((i) => {
+    seed = (seed * 48_271) % 2_147_483_647;
+    return (
+      2500 * Math.sin((2 * Math.PI * 210 * i) / 8000) +
+      (seed / 2_147_483_647 - 0.5) * 4000
+    );
+  });
+  const refCopy = Buffer.from(
+    referenceFrames[Math.floor(referenceFrames.length / 2)],
+  ).subarray(0, FRAME_BYTES);
+  return [ramped, noisyVoiced, refCopy];
+}
+
+/** Warms up V8 once per Node process against a short ECHO_WINDOW_FRAMES ref. */
+export function warmUpSpeechGate(gate) {
+  if (speechGateWarmedUp) return;
+  const reference = playbackFrames("warmup-reference", ECHO_WINDOW_FRAMES);
+  gate.startPlayback();
+  for (const frame of reference) gate.recordSent(frame);
+  const probes = createWarmupProbes(reference);
+  for (let run = 0; run < 10; run += 1) {
+    for (const probe of probes) gate.assess(probe);
+  }
+  gate.startPlayback();
+  speechGateWarmedUp = true;
+}
+
+/**
+ * Samples RTP statistics repeatedly so that at least one read is fast enough
+ * to land cleanly between 20 ms packets even under host CPU contention.
+ */
+export async function collectStatistics(
+  readOnce,
+  {
+    sleepFn = sleep,
+    now = nowUs,
+    minReads = MIN_STATISTICS_READS,
+    maxReads = MAX_STATISTICS_READS,
+    minFastReads = MIN_FAST_STATISTICS_READS,
+    fastReadUs = FAST_STATISTICS_READ_US,
+    intervalMs = 7,
+  } = {},
+) {
+  const samples = [];
+  let fastReads = 0;
+  for (let read = 0; read < maxReads; read += 1) {
+    const beforeUs = now();
+    const values = await readOnce();
+    const afterUs = now();
+    samples.push({
+      beforeUs,
+      afterUs,
+      ...Object.fromEntries(STATISTICS.map((key) => [key, values[key]])),
+    });
+    if (afterUs - beforeUs < fastReadUs) fastReads += 1;
+    if (samples.length >= minReads && fastReads >= minFastReads) break;
+    if (read + 1 < maxReads) await sleepFn(intervalMs);
+  }
+  return samples;
+}
 
 async function until(name, test, waitMs = WAIT_MS) {
   const deadline = performance.now() + waitMs;
@@ -86,6 +197,7 @@ export class PbxPeer {
   #speaking = false;
   #quietFrames = 0;
   #marks = new Map();
+  #activePlayback = null;
   #failure;
   #ingress = [];
   #record = { playbacks: [], onsets: [], statistics: [] };
@@ -125,13 +237,8 @@ export class PbxPeer {
   /** Subscribes to the PBX. The UA may call once this settles. */
   async listen() {
     // A worker that has taken calls already runs this check as compiled code.
-    // Do so here too, or the first barge-in would time the compiler.
-    const [warmup] = playbackFrames("warmup", 1);
-    for (const frame of playbackFrames("reference", OLD_FRAMES)) {
-      this.#gate.recordSent(frame);
-    }
-    for (let run = 0; run < 10; run += 1) this.#gate.assess(warmup);
-    this.#gate.startPlayback();
+    // Warm up once per process on the short window and voiced/echo shapes.
+    warmUpSpeechGate(this.#gate);
     // As the worker does. Otherwise the PBX drops the call's events at
     // StasisEnd, before ChannelDestroyed.
     const events = open(
@@ -234,12 +341,23 @@ export class PbxPeer {
         }
         this.#record.onsets.push({ atUs, decidedUs: nowUs() });
         // The worker stops comparing with a playback it has interrupted.
+        this.#activePlayback = null;
         this.#gate.startPlayback();
         this.#phase = "interrupted";
       } else if (this.#phase === "interrupted" && turnEnded) {
         this.#play("new", NEW_FRAMES);
       }
     }
+  }
+
+  #loadEchoWindow(frames, lastMarkedFrame) {
+    this.#gate.startPlayback();
+    const { start, end } = echoWindowRange(
+      lastMarkedFrame,
+      frames.length,
+      MARK_EVERY,
+    );
+    for (let i = start; i < end; i += 1) this.#gate.recordSent(frames[i]);
   }
 
   #play(phase, count) {
@@ -252,11 +370,16 @@ export class PbxPeer {
       marks: [],
     };
     this.#record.playbacks.push(playback);
-    this.#gate.startPlayback();
     const frames = playbackFrames(playback.id, playback.frames);
+    if (frames.length > 0) {
+      this.#activePlayback = { playback, frames };
+      this.#loadEchoWindow(frames, -1);
+    } else {
+      this.#activePlayback = null;
+      this.#gate.startPlayback();
+    }
     for (let start = 0; start < frames.length; start += MARK_EVERY) {
       const chunk = frames.slice(start, start + MARK_EVERY);
-      for (const frame of chunk) this.#gate.recordSent(frame);
       this.#media.send(Buffer.concat(chunk));
       const mark = randomUUID();
       this.#marks.set(mark, { playback, lastFrame: start + chunk.length - 1 });
@@ -267,8 +390,13 @@ export class PbxPeer {
   #onMediaEvent(text, atUs) {
     const [event, id] = text.trim().split(" ");
     if (event !== "MEDIA_MARK_PROCESSED") return;
-    const { playback, lastFrame } = this.#marks.get(id.replace(/^\w+:/, ""));
+    const entry = this.#marks.get(id.replace(/^\w+:/, ""));
+    if (!entry) return;
+    const { playback, lastFrame } = entry;
     playback.marks.push({ lastFrame, atUs });
+    if (this.#activePlayback?.playback === playback) {
+      this.#loadEchoWindow(this.#activePlayback.frames, lastFrame);
+    }
   }
 
   /** Settles when the new playback has left the PBX's queue. */
@@ -289,19 +417,10 @@ export class PbxPeer {
   /** Reads the PBX's own RTP counters, several times so that at least one read
    * falls between two packets. */
   async readStatistics() {
-    for (let read = 0; read < 6; read += 1) {
-      const beforeUs = nowUs();
-      const values = await this.#ari(
-        "GET",
-        `channels/${this.#ids.caller}/rtp_statistics`,
-      );
-      this.#record.statistics.push({
-        beforeUs,
-        afterUs: nowUs(),
-        ...Object.fromEntries(STATISTICS.map((key) => [key, values[key]])),
-      });
-      await sleep(7);
-    }
+    const samples = await collectStatistics(() =>
+      this.#ari("GET", `channels/${this.#ids.caller}/rtp_statistics`),
+    );
+    this.#record.statistics.push(...samples);
   }
 
   /** Waits for the UA's hangup, removes what the peer made, and proves that the

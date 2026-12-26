@@ -392,6 +392,20 @@ test("noise that passes for the interruption is refused", () => {
   assert.throws(() => judge(run), /onset_outside_interruption/u);
 });
 
+test("an echo of the old playback is ignored and does not reset echo checks before the real interruption", () => {
+  const run = synthesize();
+  const echoFrame = playbackFrames("old-id", 6)[5];
+  const echoSlot = 32;
+  const callerPacket = run.rtp.filter(({ from }) => from === 16000)[echoSlot];
+  callerPacket.payload = echoFrame;
+  run.caller.sent[echoSlot] = [run.caller.sent[echoSlot][0], "echo"];
+  run.wavs = { ...run.wavs, echo: wavOf([echoFrame]) };
+  const report = judge(run);
+  assert.equal(report.verdicts.cutoff, "pass");
+  assert.ok(report.cutoff.counts.callerLikelyEchoFrameCount >= 1);
+  assert.equal(report.cutoff.exactUs, 49_000);
+});
+
 test("records that contradict each other on the return audio are inconsistent", () => {
   const run = synthesize({ reachesUa: false });
   run.uaReceivedWav = synthesize().uaReceivedWav;

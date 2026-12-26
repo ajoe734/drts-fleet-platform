@@ -324,16 +324,27 @@ function returnDelayUs(callee, peer) {
 function assessCaller(packets) {
   const gate = createSpeechGate();
   let playback;
+  let speaking = false;
+  let interrupted = false;
   return packets.map((packet) => {
     if (packet.direction === "caller") {
-      return { ...packet, speech: gate.assess(packet.payload) };
+      const speech = gate.assess(packet.payload);
+      const active = speech.speechCandidate && !speech.likelyEcho;
+      const onset = active && !speaking;
+      speaking = active;
+      if (playback && !interrupted && onset) {
+        interrupted = true;
+        gate.startPlayback();
+      }
+      return { ...packet, speech };
     }
     const { playbackIdHash } = packet.attribution ?? {};
     if (playbackIdHash && playbackIdHash !== playback) {
       playback = playbackIdHash;
+      interrupted = false;
       gate.startPlayback();
     }
-    if (playbackIdHash) gate.recordSent(packet.payload);
+    if (playbackIdHash && !interrupted) gate.recordSent(packet.payload);
     return packet;
   });
 }
