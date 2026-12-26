@@ -821,7 +821,15 @@ describe("PAYMENT-DETAIL-MINOR-PRECISION-20261015: canonical minor-unit amount p
     );
     expect(actionButtons.length).toBe(2);
     expect(actionButtons.every((btn) => btn.disabled)).toBe(true);
-    expect(readOnlyView.container.textContent).toContain(
+    const readOnlyActions = readOnlyView.container.querySelector(
+      '[data-testid="payment-recovery-actions"]',
+    )!.textContent!;
+    expect(
+      readOnlyActions.split(
+        "Your account can view billing data but cannot change it.",
+      ),
+    ).toHaveLength(3);
+    expect(readOnlyView.container.textContent).not.toContain(
       "payment_recovery_write_authority_required",
     );
     expect(
@@ -832,6 +840,81 @@ describe("PAYMENT-DETAIL-MINOR-PRECISION-20261015: canonical minor-unit amount p
     ).toBe("NT$12.50");
     await readOnlyView.unmount();
   });
+
+  it.each([
+    [
+      "payment_recovery_outcome_check_pending",
+      { pending_operation: "readback" as const },
+      "系統仍在向金流商查詢這筆扣款是否成功",
+      "still checking with the payment provider",
+    ],
+    [
+      "payment_recovery_automatic_capture_pending",
+      { pending_operation: "capture" as const },
+      "系統已為這筆付款排定自動扣款",
+      "an automatic charge scheduled",
+    ],
+    [
+      "payment_recovery_status_not_eligible",
+      { status: "manual_recovery" as const },
+      "只有付款失敗時才能轉人工處理",
+      "Only a failed payment can be moved",
+    ],
+    [
+      "payment_recovery_pending",
+      { recovery_state: "accepted" as const },
+      "已有補救作業正在處理",
+      "already being handled",
+    ],
+    [
+      "payment_recovery_provider_not_provisioned",
+      { status: "failed" as const },
+      "尚未設定付款補救功能",
+      "not set up in this environment",
+    ],
+    [
+      "a_reason_this_page_does_not_know",
+      { status: "failed" as const },
+      "請重新載入頁面確認付款狀態",
+      "Reload the page to check the payment status",
+    ],
+  ])(
+    "explains %s and the unapproved recapture policy in zh and en without showing a reason code",
+    async (code, row, zhText, enText) => {
+      const h = createHarness({
+        row: buildPaymentRow(row),
+        recoveryPort: {
+          isAvailable: () =>
+            code !== "payment_recovery_provider_not_provisioned",
+          runsPendingOperations: () => true,
+          policyHoldReasonCode: (action) =>
+            action === "retry_capture"
+              ? "payment_recapture_policy_not_approved"
+              : code === "a_reason_this_page_does_not_know"
+                ? code
+                : null,
+        },
+      });
+      for (const [locale, policyText, text] of [
+        ["zh", "重新扣款的政策尚未核定", zhText],
+        ["en", "charging a card again has not been approved", enText],
+      ] as const) {
+        const view = await h.mountDetail("ORD-C074-1250", locale);
+        const actions = view.container.querySelector(
+          '[data-testid="payment-recovery-actions"]',
+        )!;
+        const buttons = Array.from(actions.querySelectorAll("button"));
+        expect(buttons.map((button) => button.disabled)).toEqual([true, true]);
+        expect(actions.textContent).toContain(policyText);
+        expect(actions.textContent).toContain(text);
+        expect(view.container.innerHTML).not.toContain(code);
+        expect(view.container.innerHTML).not.toContain(
+          "payment_recapture_policy_not_approved",
+        );
+        await view.unmount();
+      }
+    },
+  );
 
   it("preserves confirmation, reason prompt validation, idempotency key reuse/reset, receipt banner, and reload on recovery actions", async () => {
     let recoverCallCount = 0;
