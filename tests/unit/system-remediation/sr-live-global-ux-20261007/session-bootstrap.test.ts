@@ -5,7 +5,7 @@
  * tenant console, `gcloud`, the mailbox, and Playwright (`pnpm`). No browser and
  * no product server is started.
  */
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   chmodSync,
   cpSync,
@@ -42,7 +42,6 @@ import {
 } from "../../../e2e/system-remediation/sr-live-global-ux-20261007/inventory";
 import {
   cases,
-  type CaseEvidence,
   type Deployment,
   type Inventory,
   type Plan,
@@ -108,7 +107,7 @@ describe("live-global-ux-acceptance.yml", () => {
   const hosted = workflow.slice(workflow.indexOf("\n  hosted:\n"));
   const step = (name: string) => {
     const [found, ...others] = hosted
-      .split(/\n(?=      - )/)
+      .split(/\n(?= {6}- )/)
       .filter((text) => text.includes(`- name: ${name}\n`));
     expect(others).toEqual([]);
     return found!;
@@ -159,7 +158,7 @@ describe("live-global-ux-acceptance.yml", () => {
 
   it("uploads neither private inputs nor anything outside the two evidence directories", () => {
     const paths = hosted
-      .split(/\n(?=      - )/)
+      .split(/\n(?= {6}- )/)
       .filter((text) => text.includes("actions/upload-artifact"))
       .flatMap((text) =>
         [...text.matchAll(/^\s+(\.\S+)$/gm)].map((match) => match[1]!),
@@ -389,6 +388,7 @@ const root = mkdtempSync(path.join(tmpdir(), "gux-login-"));
 const prepared = path.join(root, "prepared");
 /** The prepared state cut down to one page: 27,000 files per run are slow. */
 const onePage = path.join(root, "one-page");
+const otherOrigin = path.join(root, "other-origin");
 let inventory: Inventory;
 let onePageCases: string[];
 
@@ -411,7 +411,7 @@ const sha = process.env.RUNTIME_SHA;
 if (group === "auth") console.log("${INVOKER_TOKEN}");
 else if (kind === "services")
   console.log(JSON.stringify({ status: {
-    url: "https://" + name + "-r6ykdme3wa-uc.a.run.app",
+    url: "https://" + name + (process.env.OTHER_ORIGIN ?? "-r6ykdme3wa") + "-uc.a.run.app",
     traffic: [{ revisionName: name + "-00042-abc", percent: 100 }],
   } }));
 else
@@ -654,9 +654,9 @@ class Run {
   }
 
   /** The gate step. Returns why it refused, or null. */
-  gate(): string | null {
+  async gate(): Promise<string | null> {
     rmSync(path.join(this.directory, "failure-gate.json"), { force: true });
-    const { status } = runner("gate", this.directory);
+    const status = await runner("gate", this.directory);
     const refused = path.join(this.directory, "failure-gate.json");
     expect(status).toBe(existsSync(refused) ? 1 : 0);
     return existsSync(refused)
@@ -709,15 +709,24 @@ class Run {
 
 const EXPIRY = new Date(Date.now() + 86_400_000).toISOString();
 
-const runner = (command: "prepare" | "gate", directory: string) =>
-  spawnSync(
-    process.execPath,
-    ["--import", "tsx", `${HARNESS}/runner.ts`, command],
-    { env: environment(directory), encoding: "utf8", timeout: 200_000 },
-  );
+/** What a step of the workflow starts. Returns the exit code. */
+const runner = (
+  command: "prepare" | "gate",
+  directory: string,
+  extra: Record<string, string> = {},
+): Promise<number | null> =>
+  new Promise((resolve, reject) => {
+    spawn(
+      process.execPath,
+      ["--import", "tsx", `${HARNESS}/runner.ts`, command],
+      { env: { ...environment(directory), ...extra }, stdio: "ignore" },
+    )
+      .on("error", reject)
+      .on("exit", resolve);
+  });
 
 describe("the workflow's own commands with stand-ins outside", () => {
-  beforeAll(() => {
+  beforeAll(async () => {
     inventory = inventoryAt(HEAD);
     const screen = inventory.screens.find((s) => s.id === VIEWER_SCREEN)!;
     const recipe: Plan["recipes"][string] = {
@@ -758,12 +767,15 @@ describe("the workflow's own commands with stand-ins outside", () => {
       writeFileSync(path.join(files.bin, name), source);
       chmodSync(path.join(files.bin, name), 0o755);
     }
-    const { status, stderr } = runner("prepare", prepared);
+    mkdirSync(otherOrigin);
+    // Together, because each reads the whole source inventory.
+    const [status, refused] = await Promise.all([
+      runner("prepare", prepared),
+      runner("prepare", otherOrigin, { OTHER_ORIGIN: "-other" }),
+    ]);
     const failure = path.join(prepared, "failure-prepare.json");
-    expect(existsSync(failure) ? readFileSync(failure, "utf8") : stderr).toBe(
-      "",
-    );
-    expect(status).toBe(0);
+    expect(existsSync(failure) ? readFileSync(failure, "utf8") : "").toBe("");
+    expect([status, refused]).toEqual([0, 1]);
 
     mkdirSync(path.join(onePage, "cases"), { recursive: true });
     for (const name of readdirSync(prepared).filter((f) => f.endsWith(".json")))
@@ -810,6 +822,14 @@ describe("the workflow's own commands with stand-ins outside", () => {
     expect(missing).toContain("tenant-console-web|tenant_admin");
     // The same role on another origin is not covered by this login.
     expect(missing).toContain("enterprise-dispatch-web|tenant_viewer");
+  });
+
+  it("prepare stops before any invitation when the console has another origin", () => {
+    expect(json(otherOrigin, "failure-prepare.json")).toMatchObject({
+      reason: "controlled login belongs to another origin",
+    });
+    // Without outputs of this step the workflow starts no login.
+    expect(existsSync(path.join(otherOrigin, "step-output"))).toBe(false);
   });
 
   it("runs the cases with the lent login, closes it and still needs the rest", async () => {
@@ -859,7 +879,7 @@ describe("the workflow's own commands with stand-ins outside", () => {
 
     expect(await run.login("cleanup")).toBe(0);
     // An offline receipt never passes for a shared-dev one.
-    expect(run.gate()).toBe("controlled login run receipt missing");
+    expect(await run.gate()).toBe("controlled login run receipt missing");
     const summary = json<{
       expected: number;
       received: number;
@@ -875,7 +895,7 @@ describe("the workflow's own commands with stand-ins outside", () => {
     });
 
     run.treatAsSharedDev();
-    expect(run.gate()).toBe("manual coverage incomplete");
+    expect(await run.gate()).toBe("manual coverage incomplete");
     expect(existsSync(path.join(run.directory, "acceptance.json"))).toBe(false);
     run.expectNoSecrets();
   });
@@ -886,7 +906,10 @@ describe("the workflow's own commands with stand-ins outside", () => {
     run.expectClosed();
     expect(run.receipt.failure).toMatchObject({ code: "command_failed" });
     expect(await run.login("cleanup")).toBe(0);
-    expect(run.gate()).not.toBeNull();
+    run.treatAsSharedDev();
+    expect(await run.gate()).toBe(
+      "controlled login command reported a failure",
+    );
     const summary = json<{
       expected: number;
       received: number;
@@ -929,7 +952,7 @@ describe("the workflow's own commands with stand-ins outside", () => {
     expect(run.member.status).toBe("suspended");
     expect(run.signedIn).toBe(false);
     // The killed run left no finished receipt, so nothing of it is accepted.
-    expect(run.gate()).toBe("controlled login run receipt missing");
+    expect(await run.gate()).toBe("controlled login run receipt missing");
     const summary = json<{
       expected: number;
       received: number;

@@ -1052,13 +1052,6 @@ function finish() {
     },
     applicability,
   );
-  // Also a release change that only the login command noticed.
-  for (const value of controlled.length > 0 ? [receipt, cleanup] : [])
-    assert.equal(
-      getIdentityField(value, "outcome"),
-      "passed",
-      "controlled login command reported a failure",
-    );
   writeJson(`${output}/acceptance.json`, evidence);
 }
 

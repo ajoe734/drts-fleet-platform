@@ -913,6 +913,7 @@ describe("cases that run with the tenant_viewer login of the run", () => {
       schema: CONTROLLED_VIEWER.receiptSchema,
       command: "run",
       evidenceClass: "shared_dev_run",
+      outcome: "passed",
       expectedSha: sha,
       tenantId: CONTROLLED_VIEWER.tenantId,
       role: "tenant_viewer",
@@ -930,6 +931,9 @@ describe("cases that run with the tenant_viewer login of the run", () => {
       [null, cleanup],
       [receipt, null],
       [cleanup, receipt],
+      [receipt, receipt],
+      [{ ...receipt, outcome: "failed" }, cleanup],
+      [receipt, { ...cleanup, outcome: "failed" }],
       [{ ...receipt, evidenceClass: "offline_test" }, cleanup],
       [{ ...receipt, expectedSha: "b".repeat(40) }, cleanup],
       [{ ...receipt, tenantId: "tenant-other" }, cleanup],
@@ -1056,17 +1060,14 @@ describe("cases that run with the tenant_viewer login of the run", () => {
         const addCookies = vi.fn(async () => {
           throw new Error("identity accepted");
         });
-        const newContext = vi.fn(async (_options: object) => ({
-          request: { get },
-          addCookies,
-          close: async () => {},
-        }));
+        const newContext = vi.fn(async (options: object) => {
+          expect(options).toMatchObject({ storageState: session.storageState });
+          return { request: { get }, addCookies, close: async () => {} };
+        });
         await expect(
           registeredTests.get(lent)!({ browser: { newContext } }),
         ).rejects.toThrow("sanitized evidence");
-        expect(newContext.mock.calls[0]![0]).toMatchObject({
-          storageState: session.storageState,
-        });
+        expect(newContext).toHaveBeenCalledTimes(1);
         return { row: row(), accepted: addCookies.mock.calls.length === 1 };
       };
 

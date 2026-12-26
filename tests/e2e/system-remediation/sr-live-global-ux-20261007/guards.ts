@@ -1135,6 +1135,12 @@ export function validateControlledViewerClosed(
       getIdentityField(receipt, "cleanup.member") === "suspended",
     "controlled login was not opened and revoked by this run",
   );
+  // Also a failed case, and a release change that only these commands noticed.
+  assert(
+    getIdentityField(receipt, "outcome") === "passed" &&
+      getIdentityField(cleanup, "outcome") === "passed",
+    "controlled login command reported a failure",
+  );
 }
 
 /** Only a missing input is `blocked`; every other stop is a failure. */
