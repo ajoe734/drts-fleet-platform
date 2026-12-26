@@ -1835,6 +1835,97 @@ describe("5-card per member limit in PaymentMethodService & PaymentMethodReposit
     expect(freshProviderFetch).not.toHaveBeenCalled();
   });
 
+  it.each(["invalid_method", "card_declined"] as const)(
+    "preserves prior %s error via getPriorFailureForMethod without re-authorizing ECPay",
+    async (priorError) => {
+      const now = new Date("2026-12-26T10:30:00Z");
+      const cipher = new PaymentTokenCipher(syntheticEncryptionKeysJson());
+      const freshProviderFetch = vi.fn();
+      const freshProvider = new EcpayPaymentProvider({
+        merchantId: "SYNTHETIC_MID",
+        hashKey: "SYNTHETIC_KEY_16",
+        hashIv: "SYNTHETIC_IV__16",
+        sandbox: true,
+        fetchFn: freshProviderFetch as unknown as typeof fetch,
+        now: () => now,
+      });
+      const finishSpy = vi.fn().mockResolvedValue(undefined);
+      const getPriorFailureForMethod = vi.fn().mockResolvedValue(priorError);
+      const sessionMock = {
+        load: vi.fn().mockResolvedValue({
+          paymentId: "00000000-0000-4000-8000-000000000188",
+          orderId: "00000000-0000-4000-8000-000000000199",
+          passengerId: "pax_prior_failure_owner",
+          methodId: "00000000-0000-4000-8000-000000000177",
+          provider: "ecpay",
+          methodActive: true,
+          tokenEnvelope: cipher.encrypt(
+            `ECPAY_PRIOR_${priorError.toUpperCase()}`,
+            "pax_prior_failure_owner",
+            "00000000-0000-4000-8000-000000000177",
+          ),
+          amountMinor: 35_000,
+          status: "failed",
+          attemptCount: 0,
+          readbackCount: 0,
+          nextOperation: "capture",
+          retryAt: null,
+          lastError: null,
+        }),
+        begin: vi.fn().mockResolvedValue({
+          paymentId: "00000000-0000-4000-8000-000000000188",
+          orderId: "00000000-0000-4000-8000-000000000199",
+          passengerId: "pax_prior_failure_owner",
+          methodId: "00000000-0000-4000-8000-000000000177",
+          provider: "ecpay",
+          methodActive: true,
+          tokenEnvelope: cipher.encrypt(
+            `ECPAY_PRIOR_${priorError.toUpperCase()}`,
+            "pax_prior_failure_owner",
+            "00000000-0000-4000-8000-000000000177",
+          ),
+          amountMinor: 35_000,
+          attemptCount: 1,
+          readbackCount: 0,
+          key: `pax:capture:second_order_${priorError}`,
+        }),
+        getPriorFailureForMethod,
+        finish: finishSpy,
+      };
+      const chargeRepo = {
+        withOrder: vi
+          .fn()
+          .mockImplementation(async (_orderId, cb) => cb(sessionMock)),
+      };
+      const chargeService = new PaymentChargeService(
+        chargeRepo as unknown as PaymentChargeRepository,
+        { provider: freshProvider, cipher },
+        {
+          retryDelaysMs: [],
+          retryDefinitiveDeclines: false,
+          unknownReadbackDelaysMs: [],
+        },
+      );
+      await chargeService.processOrder(
+        "00000000-0000-4000-8000-000000000199",
+        now,
+      );
+      expect(getPriorFailureForMethod).toHaveBeenCalledWith(
+        "pax_prior_failure_owner",
+        "00000000-0000-4000-8000-000000000177",
+      );
+      expect(finishSpy).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          status: "manual_recovery",
+          error: priorError,
+          retryAt: null,
+        }),
+      );
+      expect(freshProviderFetch).not.toHaveBeenCalled();
+    },
+  );
+
   it("enforces F2 Stage vs Production cancelBindingAuthorization boundary: Stage completes binding when DoAction is unavailable, while Production requires confirmed DoAction(N)", async () => {
     const now = new Date("2026-10-24T10:00:00Z");
     const nowSeconds = Math.floor(now.getTime() / 1000);

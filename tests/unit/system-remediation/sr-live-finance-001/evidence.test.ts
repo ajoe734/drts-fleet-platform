@@ -15458,6 +15458,7 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
       const runPreSubmitProcessOrder = async (opts: {
         methodActive: boolean;
         hasPriorDecline: boolean;
+        priorFailure?: "card_declined" | "invalid_method" | null;
       }) => {
         let fetchCount = 0;
         let finishedDecision: Record<string, unknown> | null = null;
@@ -15506,7 +15507,14 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
                     readbackCount: 0,
                     operationId: "op-r14-f6",
                   }),
-                  hasPriorDeclineForMethod: async () => opts.hasPriorDecline,
+                  ...(opts.priorFailure !== undefined
+                    ? {
+                        getPriorFailureForMethod: async () => opts.priorFailure,
+                      }
+                    : {
+                        hasPriorDeclineForMethod: async () =>
+                          opts.hasPriorDecline,
+                      }),
                   finish: async (
                     _claim: unknown,
                     decision: Record<string, unknown>,
@@ -15553,6 +15561,12 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
           methodActive: true,
           hasPriorDecline: true,
           expectedError: "card_declined" as const,
+        },
+        {
+          methodActive: true,
+          hasPriorDecline: true,
+          priorFailure: "invalid_method" as const,
+          expectedError: "invalid_method" as const,
         },
       ]) {
         const res = await runPreSubmitProcessOrder(spec);

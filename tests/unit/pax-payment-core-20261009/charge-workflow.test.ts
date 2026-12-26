@@ -90,6 +90,7 @@ function fixture(policy: PaymentCapturePolicy | undefined = POLICY) {
     outcome: "pending",
   };
   let guest = false;
+  let priorFailure: "card_declined" | "invalid_method" | null = null;
   let fault: ((sql: string) => boolean) | null = null;
   let countFault: ((sql: string) => boolean) | null = null;
   let lockAvailable = true;
@@ -218,8 +219,15 @@ function fixture(policy: PaymentCapturePolicy | undefined = POLICY) {
         )
       )
         journal.outcome = "unknown";
-      else if (sql.startsWith("SELECT 1 FROM passenger.payment_charge_records"))
-        return { rows: [], rowCount: 0 };
+      else if (
+        sql.startsWith(
+          "SELECT last_error_code FROM passenger.payment_charge_records",
+        ) ||
+        sql.startsWith("SELECT 1 FROM passenger.payment_charge_records")
+      )
+        return priorFailure
+          ? { rows: [{ last_error_code: priorFailure }], rowCount: 1 }
+          : { rows: [], rowCount: 0 };
       else if (
         sql.startsWith(
           "UPDATE passenger.payment_idempotency_keys SET outcome=$2",
@@ -264,6 +272,9 @@ function fixture(policy: PaymentCapturePolicy | undefined = POLICY) {
     },
     setGuest: () => {
       guest = true;
+    },
+    setPriorFailure: (error: "card_declined" | "invalid_method" | null) => {
+      priorFailure = error;
     },
     setJournalOwner: (owner: string) => {
       journal.drts_passenger_id = owner;
@@ -968,6 +979,35 @@ describe("PAX-PAYMENT-CORE-20261009-DEV-7: EcpayPaymentProvider ledger & idempot
       expect(f.billing?.status).toBe("captured");
       expect(f.charge?.attempt_count).toBe(1);
       expect(f.journal.outcome).toBe("completed");
+    },
+  );
+
+  it.each(["invalid_method", "card_declined"] as const)(
+    "preserves prior durable %s failure on a subsequent order without calling ECPay",
+    async (priorError) => {
+      const fetchFn = vi.fn().mockRejectedValue(new Error("unexpected fetch"));
+      const { f, service, wholeFareEvent } = ecpayFixture(
+        fetchFn,
+        `prior_${priorError}`,
+      );
+      f.setPriorFailure(priorError);
+
+      await service.onTripCompleted(wholeFareEvent);
+      expect(fetchFn).not.toHaveBeenCalled();
+      expect(f.charge?.status).toBe("manual_recovery");
+      expect(f.billing?.status).toBe("manual_recovery");
+      expect(f.charge?.last_error_code).toBe(priorError);
+      expect(f.charge?.next_operation).toBeNull();
+      expect(f.journal.outcome).toBe("failed");
+      expect(f.journal.error_code).toBe(priorError);
+      const priorQuery = f.calls.find((call) =>
+        call.sql.startsWith(
+          "SELECT last_error_code FROM passenger.payment_charge_records",
+        ),
+      );
+      expect(priorQuery?.sql).toContain(
+        "ORDER BY CASE WHEN last_error_code='invalid_method' THEN 0 ELSE 1 END",
+      );
     },
   );
 });

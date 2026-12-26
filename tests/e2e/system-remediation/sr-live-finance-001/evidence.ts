@@ -2125,7 +2125,7 @@ type ReadbackCallClassification =
     }
   | {
       kind: "pending";
-      hasValidTradeStatus: true;
+      hasValidTradeStatus: boolean;
       unavailableCode: boolean;
       sourceAmbiguous: boolean;
     }
