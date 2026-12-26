@@ -152,14 +152,12 @@ jobs:
           fi
           # Without a public artifact, the download may be a sign-in page.
           magic=""
-          artifact_downloaded="false"
           if curl --fail --silent --location --retry 3 --max-time 600 \
             --output "$RUNNER_TEMP/passenger-artifact" "$artifact_url"; then
             magic="$(head -c 2 "$RUNNER_TEMP/passenger-artifact" | od -An -tx1 | tr -d ' \n')"
           fi
           case "$magic" in
             504b|1f8b)
-              artifact_downloaded="true"
               jq \
                 --argjson bytes "$(stat --format=%s "$RUNNER_TEMP/passenger-artifact")" \
                 --arg sha256 "$(sha256sum "$RUNNER_TEMP/passenger-artifact" | cut -d' ' -f1)" \
@@ -172,11 +170,22 @@ jobs:
               echo "::warning::The build finished; its file needs an Expo sign-in to download, so it was not hashed."
               ;;
           esac
+
+      - name: Verify bundled passenger connection in downloaded artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          receipt="$RUNNER_TEMP/passenger-eas-build-receipt.json"
+          artifact_downloaded="false"
+          if jq --exit-status '(.artifact.sha256 | type == "string" and length > 0) and (.artifact.bytes | type == "number")' "$receipt" > /dev/null 2>&1; then
+            artifact_downloaded="true"
+          fi
           verify_args=(
             --receipt "$receipt"
             --artifact "$RUNNER_TEMP/passenger-artifact"
             --platform "$BUILD_PLATFORM"
             --profile "$BUILD_PROFILE"
+            --commit "${GITHUB_SHA:-}"
             --artifact-downloaded "$artifact_downloaded"
           )
           if [[ -f "$RUNNER_TEMP/passenger-expected-connection.json" ]]; then

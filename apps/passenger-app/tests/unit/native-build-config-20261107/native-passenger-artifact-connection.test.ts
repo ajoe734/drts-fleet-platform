@@ -69,6 +69,7 @@ interface CheckerModule {
     profile: string;
     expected?: ExpectedConnectionRecord | null;
     gitCommitHash?: string | null;
+    expectedGitCommitHash?: string | null;
     artifactDownloaded?: boolean;
     expectedArtifactSha256?: string | null;
     expectedArtifactBytes?: number | null;
@@ -79,6 +80,7 @@ interface CheckerModule {
     platform: "ios" | "android";
     profile: string;
     expectedFilePath?: string | null;
+    expectedGitCommitHash?: string | null;
     artifactDownloaded?: boolean;
   }): ConnectionReadbackReceipt;
 }
@@ -136,8 +138,7 @@ function buildZip(entries: ArchiveEntry[]): Buffer {
   for (const entry of entries) {
     const nameBuf = Buffer.from(entry.name, "utf8");
     const method = entry.method === "store" ? 0 : 8;
-    const compressed =
-      method === 0 ? entry.data : deflateRawSync(entry.data);
+    const compressed = method === 0 ? entry.data : deflateRawSync(entry.data);
     const entryCrc = crc32(entry.data);
 
     const local = Buffer.alloc(30 + nameBuf.length);
@@ -218,12 +219,7 @@ function buildTarGz(entries: ArchiveEntry[]): Buffer {
     for (let i = 0; i < 512; i += 1) {
       sum += header[i]!;
     }
-    header.write(
-      sum.toString(8).padStart(6, "0") + "\0 ",
-      148,
-      8,
-      "ascii",
-    );
+    header.write(sum.toString(8).padStart(6, "0") + "\0 ", 148, 8, "ascii");
     blocks.push(header);
     if (entry.data.length > 0) {
       blocks.push(entry.data);
@@ -240,11 +236,13 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { createRequire } = require("node:module");
 
-const [targetAppRoot, relFile, platform, minifyFlag, preserveEnvFlag] = process.argv.slice(1);
+const [targetAppRoot, relFile, platform, minifyFlag, preserveEnvFlag, sourceOverridePath] = process.argv.slice(1);
 const appRequire = createRequire(path.join(targetAppRoot, "package.json"));
 const metroConfig = appRequire("./metro.config.js");
 const transformWorker = appRequire(metroConfig.transformerPath);
-const sourceBuffer = fs.readFileSync(path.join(targetAppRoot, relFile));
+const sourceBuffer = fs.readFileSync(
+  sourceOverridePath ? sourceOverridePath : path.join(targetAppRoot, relFile),
+);
 
 (async () => {
   const result = await transformWorker.transform(
@@ -326,6 +324,47 @@ function transformModule(
   expect(child.status, child.stderr).toBe(0);
   expect(child.stderr).toBe("");
   transformCache.set(cacheKey, child.stdout);
+  return child.stdout;
+}
+
+function transformSource(
+  relFile: string,
+  sourceText: string,
+  platform: "ios" | "android",
+  publicEnv: Record<string, string>,
+  opts: { minify?: boolean; preserveEnvVars?: boolean } = {},
+): string {
+  const minify = opts.minify ?? true;
+  const preserveEnvVars = opts.preserveEnvVars ?? false;
+  fixtureCounter += 1;
+  const overridePath = path.join(tmpDir, `override-${fixtureCounter}.ts`);
+  writeFileSync(overridePath, sourceText, "utf8");
+  const child = spawnSync(
+    process.execPath,
+    [
+      "-e",
+      ISOLATED_METRO_TRANSFORM,
+      appRoot,
+      relFile,
+      platform,
+      minify ? "true" : "false",
+      preserveEnvVars ? "true" : "false",
+      overridePath,
+    ],
+    {
+      cwd: appRoot,
+      env: {
+        NODE_ENV: "production",
+        BABEL_ENV: "production",
+        ...publicEnv,
+      },
+      encoding: "utf8",
+      timeout: 30_000,
+    },
+  );
+  expect(child.error).toBeUndefined();
+  expect(child.status, child.stderr).toBe(0);
+  expect(child.stderr).toBe("");
   return child.stdout;
 }
 
@@ -571,9 +610,7 @@ describe("Passenger native artifact bundled connection readback", () => {
     // 3. Android APK (configured-preview, assets/index.android.bundle, deflate)
     const apkPath = writeArtifact(
       ".apk",
-      buildZip([
-        { name: "assets/index.android.bundle", data: androidHbc },
-      ]),
+      buildZip([{ name: "assets/index.android.bundle", data: androidHbc }]),
     );
     const apkResult = checker.verifyBundledConnectionArtifact({
       artifactPath: apkPath,
@@ -636,6 +673,7 @@ describe("Passenger native artifact bundled connection readback", () => {
         platform: "ios",
         profile: "production",
         expected: prodExpected,
+        gitCommitHash: COMMIT_SHA,
       });
       expect(jsRes.status, `minify=${minify}`).toBe("verified");
       expect(jsRes.bundle.bundleFormat).toBe("metro-js");
@@ -660,6 +698,7 @@ describe("Passenger native artifact bundled connection readback", () => {
       platform: "android",
       profile: "production",
       expected: prodExpected,
+      gitCommitHash: COMMIT_SHA,
     });
     expect(largeResult.status).toBe("verified");
     expect(largeResult.verified).toBe(true);
@@ -691,6 +730,7 @@ describe("Passenger native artifact bundled connection readback", () => {
       platform: "ios",
       profile: "production",
       expected,
+      gitCommitHash: COMMIT_SHA,
     });
     expect(decoyRes.status).toBe("invalid");
     expect(decoyRes.reason).toBe("bundled_connection_unconfigured");
@@ -717,6 +757,7 @@ describe("Passenger native artifact bundled connection readback", () => {
         platform: "android",
         profile: "production",
         expected,
+        gitCommitHash: COMMIT_SHA,
       });
       expect(res.status).toBe("invalid");
       expect(res.reason).toBe("bundled_connection_unconfigured");
@@ -746,6 +787,7 @@ describe("Passenger native artifact bundled connection readback", () => {
       platform: "ios",
       profile: "production",
       expected,
+      gitCommitHash: COMMIT_SHA,
     });
     expect(uninlinedHbcRes.status).toBe("invalid");
     expect(uninlinedHbcRes.reason).toBe("uninlined_expo_public_env");
@@ -764,6 +806,7 @@ describe("Passenger native artifact bundled connection readback", () => {
       platform: "ios",
       profile: "production",
       expected,
+      gitCommitHash: COMMIT_SHA,
     });
     expect(uninlinedJsRes.status).toBe("invalid");
     expect(uninlinedJsRes.reason).toBe("uninlined_expo_public_env");
@@ -788,6 +831,7 @@ describe("Passenger native artifact bundled connection readback", () => {
       platform: "ios",
       profile: "production",
       expected,
+      gitCommitHash: COMMIT_SHA,
     });
     expect(wrongApiRes.status).toBe("mismatch");
     expect(wrongApiRes.reason).toBe("bundled_api_base_url_mismatch");
@@ -815,6 +859,7 @@ describe("Passenger native artifact bundled connection readback", () => {
       platform: "ios",
       profile: "production",
       expected,
+      gitCommitHash: COMMIT_SHA,
     });
     expect(wrongCbRes.status).toBe("mismatch");
     expect(wrongCbRes.reason).toBe("bundled_oauth_callback_uri_mismatch");
@@ -840,6 +885,7 @@ describe("Passenger native artifact bundled connection readback", () => {
       platform: "ios",
       profile: "production",
       expected,
+      gitCommitHash: COMMIT_SHA,
     });
     expect(bothWrongRes.status).toBe("mismatch");
     expect(bothWrongRes.reason).toBe("bundled_connection_mismatch");
@@ -862,6 +908,7 @@ describe("Passenger native artifact bundled connection readback", () => {
       platform: "ios",
       profile: "production",
       expected,
+      gitCommitHash: COMMIT_SHA,
     });
     expect(wrongModeRes.status).toBe("mismatch");
     expect(wrongModeRes.reason).toBe("bundled_mode_mismatch");
@@ -896,10 +943,210 @@ describe("Passenger native artifact bundled connection readback", () => {
       platform: "ios",
       profile: "production",
       expected,
+      gitCommitHash: COMMIT_SHA,
     });
     expect(intentMismatchRes.status).toBe("mismatch");
     expect(intentMismatchRes.reason).toBe("native_intent_callback_mismatch");
     expect(intentMismatchRes.checks.nativeIntentCallbackMatches).toBe(false);
+  }, 60_000);
+
+  it("rejects Hermes effective-return mutations (M2, M3, M3-unknown), native intent mutations (M5, M6, dynamic), and missing native intent in configured mode (M4)", () => {
+    const prodEnv = {
+      EXPO_PUBLIC_PASSENGER_MODE: "configured",
+      EXPO_PUBLIC_PASSENGER_API_BASE_URL: SYNTH_API_URL,
+      EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI: SYNTH_CALLBACK_URI,
+    };
+    const expected = makeExpected("production", prodEnv);
+    const configSrc = readFileSync(path.join(appRoot, "lib/config.ts"), "utf8");
+    const intentSrc = readFileSync(
+      path.join(appRoot, "app/+native-intent.ts"),
+      "utf8",
+    );
+    const replaceOnce = (src: string, from: string, to: string) => {
+      expect(src.split(from).length - 1, `match count for ${from}`).toBe(1);
+      return src.replace(from, () => to);
+    };
+
+    const goodConfigJs = transformModule("lib/config.ts", "ios", prodEnv);
+    const goodIntentJs = transformModule(
+      "app/+native-intent.ts",
+      "ios",
+      prodEnv,
+    );
+    const verifyHbc = (js: string) =>
+      checker.verifyBundledConnectionArtifact({
+        artifactPath: writeArtifact(
+          ".ipa",
+          buildZip([
+            {
+              name: "Payload/app.app/main.jsbundle",
+              data: compileHermes(js),
+            },
+          ]),
+        ),
+        platform: "ios",
+        profile: "production",
+        expected,
+        gitCommitHash: COMMIT_SHA,
+      });
+
+    // Unchanged control
+    const control = verifyHbc(`${goodConfigJs}\n${goodIntentJs}`);
+    expect(control.status).toBe("verified");
+    expect(control.verified).toBe(true);
+    expect(control.checks.nativeIntentChecked).toBe(true);
+    expect(control.checks.nativeIntentCallbackMatches).toBe(true);
+
+    // M2: readNativePassengerBootstrapConfig returns another callbackUri
+    const m2ConfigJs = transformSource(
+      "lib/config.ts",
+      replaceOnce(
+        configSrc,
+        "    callbackUri,\n    ...(notificationConsentVersion",
+        `    callbackUri: "${SYNTH_OTHER_CALLBACK_URI}",\n    ...(notificationConsentVersion`,
+      ),
+      "ios",
+      prodEnv,
+    );
+    const m2Res = verifyHbc(`${m2ConfigJs}\n${goodIntentJs}`);
+    expect(m2Res.status).toBe("mismatch");
+    expect(m2Res.verified).toBe(false);
+    expect(m2Res.reason).toBe("bundled_oauth_callback_uri_mismatch");
+    assertNoSensitiveLeaks(JSON.stringify(m2Res));
+
+    // M3: readNativePassengerBootstrapConfig rewrites baseUrl after validation
+    const m3ConfigJs = transformSource(
+      "lib/config.ts",
+      replaceOnce(
+        configSrc,
+        "    baseUrl,\n    callbackUri,\n    ...(notificationConsentVersion",
+        '    baseUrl: baseUrl.replace("synth-prod", "synth-wrong"),\n    callbackUri,\n    ...(notificationConsentVersion',
+      ),
+      "ios",
+      prodEnv,
+    );
+    const m3Res = verifyHbc(`${m3ConfigJs}\n${goodIntentJs}`);
+    expect(m3Res.status).toBe("mismatch");
+    expect(m3Res.verified).toBe(false);
+    expect(m3Res.reason).toBe("bundled_api_base_url_mismatch");
+    assertNoSensitiveLeaks(JSON.stringify(m3Res));
+
+    // M3-unknown: readNativePassengerBootstrapConfig returns a dynamically transformed baseUrl
+    const m3UnknownConfigJs = transformSource(
+      "lib/config.ts",
+      replaceOnce(
+        configSrc,
+        "    baseUrl,\n    callbackUri,\n    ...(notificationConsentVersion",
+        "    baseUrl: (globalThis as unknown as { __rewrite: (v: string) => string }).__rewrite(baseUrl),\n    callbackUri,\n    ...(notificationConsentVersion",
+      ),
+      "ios",
+      prodEnv,
+    );
+    const m3UnknownRes = verifyHbc(`${m3UnknownConfigJs}\n${goodIntentJs}`);
+    expect(m3UnknownRes.status).toBe("unknown");
+    expect(m3UnknownRes.verified).toBe(false);
+    expect(m3UnknownRes.reason).toBe(
+      "config_value_not_statically_determinable",
+    );
+    assertNoSensitiveLeaks(JSON.stringify(m3UnknownRes));
+
+    // M5: redirectSystemPath trims expected callback but compares against another callback
+    const m5IntentJs = transformSource(
+      "app/+native-intent.ts",
+      replaceOnce(
+        intentSrc,
+        'if (returnedPath === callbackPath) return initial ? "/" : "";',
+        `if (returnedPath === "${SYNTH_OTHER_CALLBACK_URI}") return initial ? "/" : "";`,
+      ),
+      "ios",
+      prodEnv,
+    );
+    const m5Res = verifyHbc(`${goodConfigJs}\n${m5IntentJs}`);
+    expect(m5Res.status).toBe("mismatch");
+    expect(m5Res.verified).toBe(false);
+    expect(m5Res.reason).toBe("native_intent_callback_mismatch");
+    assertNoSensitiveLeaks(JSON.stringify(m5Res));
+
+    // M6: redirectSystemPath compiled in demo mode inside configured bundle
+    const m6IntentJs = transformModule("app/+native-intent.ts", "ios", {
+      ...prodEnv,
+      EXPO_PUBLIC_PASSENGER_MODE: "demo",
+    });
+    const m6Res = verifyHbc(`${goodConfigJs}\n${m6IntentJs}`);
+    expect(m6Res.status).toBe("mismatch");
+    expect(m6Res.verified).toBe(false);
+    expect(m6Res.reason).toBe("native_intent_callback_mismatch");
+    assertNoSensitiveLeaks(JSON.stringify(m6Res));
+
+    // Dynamic native intent comparison must fail closed as unknown
+    const dynIntentJs = transformSource(
+      "app/+native-intent.ts",
+      replaceOnce(
+        intentSrc,
+        'if (returnedPath === callbackPath) return initial ? "/" : "";',
+        'if (returnedPath === (globalThis as unknown as { __dynamicCallback: string }).__dynamicCallback) return initial ? "/" : "";',
+      ),
+      "ios",
+      prodEnv,
+    );
+    const dynIntentRes = verifyHbc(`${goodConfigJs}\n${dynIntentJs}`);
+    expect(dynIntentRes.status).toBe("unknown");
+    expect(dynIntentRes.verified).toBe(false);
+    expect(dynIntentRes.reason).toBe(
+      "native_intent_not_statically_determinable",
+    );
+    assertNoSensitiveLeaks(JSON.stringify(dynIntentRes));
+
+    // M4 (F3): configured bundle missing redirectSystemPath must return unknown in Hermes & plain JS
+    const m4HbcRes = verifyHbc(goodConfigJs);
+    expect(m4HbcRes.status).toBe("unknown");
+    expect(m4HbcRes.verified).toBe(false);
+    expect(m4HbcRes.acceptanceGapRetained).toBe(true);
+    expect(m4HbcRes.reason).toBe("native_intent_not_found");
+    expect(m4HbcRes.checks.nativeIntentChecked).toBe(false);
+
+    const m4JsRes = checker.verifyBundledConnectionArtifact({
+      artifactPath: writeArtifact(
+        ".ipa",
+        buildZip([
+          {
+            name: "Payload/app.app/main.jsbundle",
+            data: Buffer.from(goodConfigJs, "utf8"),
+          },
+        ]),
+      ),
+      platform: "ios",
+      profile: "production",
+      expected,
+      gitCommitHash: COMMIT_SHA,
+    });
+    expect(m4JsRes.status).toBe("unknown");
+    expect(m4JsRes.verified).toBe(false);
+    expect(m4JsRes.acceptanceGapRetained).toBe(true);
+    expect(m4JsRes.reason).toBe("native_intent_not_found");
+    expect(m4JsRes.checks.nativeIntentChecked).toBe(false);
+
+    // Demo bundle missing redirectSystemPath remains verified
+    const demoNoIntentJs = transformModule("lib/config.ts", "ios", {
+      EXPO_PUBLIC_PASSENGER_MODE: "demo",
+    });
+    const demoNoIntentRes = checker.verifyBundledConnectionArtifact({
+      artifactPath: writeArtifact(
+        ".ipa",
+        buildZip([
+          {
+            name: "Payload/app.app/main.jsbundle",
+            data: compileHermes(demoNoIntentJs),
+          },
+        ]),
+      ),
+      platform: "ios",
+      profile: "preview",
+      expected: null,
+      gitCommitHash: COMMIT_SHA,
+    });
+    expect(demoNoIntentRes.status).toBe("verified");
+    expect(demoNoIntentRes.verified).toBe(true);
   }, 60_000);
 
   it("fails closed on missing files, unsupported formats, corrupt archives, duplicate candidates, and unparseable Hermes bytecode", () => {
@@ -939,6 +1186,7 @@ describe("Passenger native artifact bundled connection readback", () => {
         platform,
         profile: "production",
         expected,
+        gitCommitHash: COMMIT_SHA,
       });
       expect(res.status, label).toBe("unknown");
       expect(res.reason, label).toBe("unsupported_archive_format");
@@ -950,6 +1198,7 @@ describe("Passenger native artifact bundled connection readback", () => {
       platform: "ios",
       profile: "production",
       expected,
+      gitCommitHash: COMMIT_SHA,
     });
     expect(corruptZip.reason).toBe("corrupt_archive");
 
@@ -961,6 +1210,7 @@ describe("Passenger native artifact bundled connection readback", () => {
       platform: "ios",
       profile: "production",
       expected,
+      gitCommitHash: COMMIT_SHA,
     });
     expect(corruptGz.reason).toBe("corrupt_archive");
 
@@ -968,11 +1218,14 @@ describe("Passenger native artifact bundled connection readback", () => {
     const emptyEntry = checker.verifyBundledConnectionArtifact({
       artifactPath: writeArtifact(
         ".ipa",
-        buildZip([{ name: "Payload/app.app/Info.plist", data: Buffer.from("x") }]),
+        buildZip([
+          { name: "Payload/app.app/Info.plist", data: Buffer.from("x") },
+        ]),
       ),
       platform: "ios",
       profile: "production",
       expected,
+      gitCommitHash: COMMIT_SHA,
     });
     expect(emptyEntry.reason).toBe("bundle_entry_missing");
 
@@ -984,6 +1237,7 @@ describe("Passenger native artifact bundled connection readback", () => {
       platform: "android",
       profile: "production",
       expected,
+      gitCommitHash: COMMIT_SHA,
     });
     expect(wrongPlatformBundle.reason).toBe("bundle_entry_missing");
 
@@ -999,6 +1253,7 @@ describe("Passenger native artifact bundled connection readback", () => {
       platform: "ios",
       profile: "production",
       expected,
+      gitCommitHash: COMMIT_SHA,
     });
     expect(dupIpa.reason).toBe("duplicate_bundle_candidates");
 
@@ -1013,6 +1268,7 @@ describe("Passenger native artifact bundled connection readback", () => {
       platform: "android",
       profile: "production",
       expected,
+      gitCommitHash: COMMIT_SHA,
     });
     expect(dupAndroid.reason).toBe("duplicate_bundle_candidates");
 
@@ -1031,6 +1287,7 @@ describe("Passenger native artifact bundled connection readback", () => {
       platform: "ios",
       profile: "production",
       expected,
+      gitCommitHash: COMMIT_SHA,
     });
     expect(dupJsRes.reason).toBe("duplicate_config_reader_candidates");
 
@@ -1047,6 +1304,7 @@ describe("Passenger native artifact bundled connection readback", () => {
       platform: "ios",
       profile: "production",
       expected,
+      gitCommitHash: COMMIT_SHA,
     });
     expect(dupHbcRes.reason).toBe("duplicate_config_reader_candidates");
 
@@ -1066,6 +1324,7 @@ describe("Passenger native artifact bundled connection readback", () => {
       platform: "ios",
       profile: "production",
       expected,
+      gitCommitHash: COMMIT_SHA,
     });
     expect(missingReaderRes.reason).toBe("config_reader_not_found");
 
@@ -1080,13 +1339,16 @@ describe("Passenger native artifact bundled connection readback", () => {
       platform: "ios",
       profile: "production",
       expected,
+      gitCommitHash: COMMIT_SHA,
     });
     expect(badVerRes.status).toBe("unknown");
     expect(badVerRes.reason).toBe("unsupported_hermes_bytecode_version");
     expect(badVerRes.bundle.hermesBytecodeVersion).toBe(97);
 
     // 9. Truncated/corrupt Hermes bytecode v96
-    const corruptHbc = Buffer.from(validHbc.subarray(0, Math.floor(validHbc.length / 2)));
+    const corruptHbc = Buffer.from(
+      validHbc.subarray(0, Math.floor(validHbc.length / 2)),
+    );
     const corruptHbcRes = checker.verifyBundledConnectionArtifact({
       artifactPath: writeArtifact(
         ".ipa",
@@ -1095,6 +1357,7 @@ describe("Passenger native artifact bundled connection readback", () => {
       platform: "ios",
       profile: "production",
       expected,
+      gitCommitHash: COMMIT_SHA,
     });
     expect(corruptHbcRes.status).toBe("unknown");
     expect(corruptHbcRes.reason).toBe("unparseable_hermes_bytecode");
@@ -1122,6 +1385,7 @@ describe("Passenger native artifact bundled connection readback", () => {
       platform: "ios",
       profile: "production",
       expected,
+      gitCommitHash: COMMIT_SHA,
     });
     expect(dynamicRes.status).toBe("unknown");
     expect(dynamicRes.reason).toBe("config_value_not_statically_determinable");
@@ -1135,6 +1399,7 @@ describe("Passenger native artifact bundled connection readback", () => {
       platform: "ios",
       profile: "production",
       expected: null,
+      gitCommitHash: COMMIT_SHA,
     });
     expect(missingExpectedRes.status).toBe("unknown");
     expect(missingExpectedRes.reason).toBe("expected_connection_missing");
@@ -1249,9 +1514,103 @@ describe("Passenger native artifact bundled connection readback", () => {
     assertNoSensitiveLeaks(
       cliTamper.stdout + cliTamper.stderr + JSON.stringify(tamperedParsed),
     );
+
+    // F4 (N1): null gitCommitHash must fail closed
+    const n1Res = checker.verifyBundledConnectionArtifact({
+      artifactPath: ipaPath,
+      platform: "ios",
+      profile: "production",
+      expected: JSON.parse(expectedText) as ExpectedConnectionRecord,
+      gitCommitHash: null,
+    });
+    expect(n1Res.status).toBe("unknown");
+    expect(n1Res.verified).toBe(false);
+    expect(n1Res.reason).toBe("receipt_commit_missing");
+    assertNoSensitiveLeaks(JSON.stringify(n1Res));
+
+    // F4 (N2-N4): receipt platform mismatch, profile mismatch, missing artifact hash
+    const bindingCases: Array<{
+      label: string;
+      patch: Record<string, unknown>;
+      expectedReason: string;
+    }> = [
+      {
+        label: "N2-platform",
+        patch: { platform: "ANDROID" },
+        expectedReason: "receipt_platform_mismatch",
+      },
+      {
+        label: "N3-profile",
+        patch: { buildProfile: "configured-preview" },
+        expectedReason: "receipt_profile_mismatch",
+      },
+      {
+        label: "N4-artifact-missing",
+        patch: { artifact: undefined },
+        expectedReason: "receipt_artifact_hash_missing",
+      },
+    ];
+    for (const tc of bindingCases) {
+      const rp = path.join(tmpDir, `receipt-${tc.label}.json`);
+      const body: Record<string, unknown> = {
+        exitCode: 0,
+        platform: "IOS",
+        status: "FINISHED",
+        buildProfile: "production",
+        gitCommitHash: COMMIT_SHA,
+        artifact: { bytes: ipaBuf.length, sha256: sha256(ipaBuf) },
+        ...tc.patch,
+      };
+      if (tc.patch.artifact === undefined) delete body.artifact;
+      writeFileSync(rp, JSON.stringify(body), "utf8");
+      const res = checker.updateBuildReceiptWithConnectionReadback({
+        receiptPath: rp,
+        artifactPath: ipaPath,
+        platform: "ios",
+        profile: "production",
+        expectedFilePath: expectedPath,
+        artifactDownloaded: true,
+      });
+      expect(res.status, tc.label).toBe("unknown");
+      expect(res.verified, tc.label).toBe(false);
+      expect(res.reason, tc.label).toBe(tc.expectedReason);
+      assertNoSensitiveLeaks(JSON.stringify(res));
+    }
+
+    // F4: CLI --commit mismatch against receipt.gitCommitHash must exit 1
+    const cliCommitMismatch = runCli([
+      "--receipt",
+      receiptPath,
+      "--artifact",
+      ipaPath,
+      "--platform",
+      "ios",
+      "--profile",
+      "production",
+      "--commit",
+      "b".repeat(40),
+      "--expected-file",
+      expectedPath,
+      "--artifact-downloaded",
+      "true",
+    ]);
+    expect(cliCommitMismatch.status).toBe(1);
+    const mismatchParsed = JSON.parse(readFileSync(receiptPath, "utf8")) as {
+      connectionReadback: ConnectionReadbackReceipt;
+    };
+    expect(mismatchParsed.connectionReadback.status).toBe("unknown");
+    expect(mismatchParsed.connectionReadback.verified).toBe(false);
+    expect(mismatchParsed.connectionReadback.reason).toBe(
+      "receipt_commit_mismatch",
+    );
+    assertNoSensitiveLeaks(
+      cliCommitMismatch.stdout +
+        cliCommitMismatch.stderr +
+        JSON.stringify(mismatchParsed),
+    );
   }, 60_000);
 
-  it("wires build-passenger-native.yml to reuse the single build, env:exec, downloaded artifact, and redacted receipt", () => {
+  it("wires build-passenger-native.yml to reuse the single build, env:exec, downloaded artifact, and redacted receipt in an isolated post-build step", () => {
     const workflow = readFileSync(workflowPath, "utf8");
     const easBuildCalls = workflow.match(/eas-cli@21\.4\.0 build\b/g) ?? [];
     const easEnvExecCalls =
@@ -1261,14 +1620,37 @@ describe("Passenger native artifact bundled connection readback", () => {
     expect(workflow).toContain(
       "node scripts/check-bundled-connection.mjs --capture-expected",
     );
-    expect(workflow).toContain('node scripts/check-bundled-connection.mjs "${verify_args[@]}"');
-    expect(workflow).toContain('--artifact "$RUNNER_TEMP/passenger-artifact"');
-    expect(workflow).toContain('--receipt "$receipt"');
-    expect(workflow).toContain('rm -f "$RUNNER_TEMP/passenger-expected-connection.json"');
 
-    const uploadSection = workflow.slice(
-      workflow.indexOf("Preserve the redacted configuration and build receipt"),
+    const buildStepStart = workflow.indexOf(
+      "Complete hosted native build without publishing the build page",
     );
+    const verifyStepStart = workflow.indexOf(
+      "Verify bundled passenger connection in downloaded artifact",
+    );
+    const uploadStepStart = workflow.indexOf(
+      "Preserve the redacted configuration and build receipt",
+    );
+    expect(buildStepStart).toBeGreaterThan(-1);
+    expect(verifyStepStart).toBeGreaterThan(buildStepStart);
+    expect(uploadStepStart).toBeGreaterThan(verifyStepStart);
+
+    const buildSection = workflow.slice(buildStepStart, verifyStepStart);
+    expect(buildSection).not.toContain("check-bundled-connection.mjs");
+
+    const verifySection = workflow.slice(verifyStepStart, uploadStepStart);
+    expect(verifySection).toContain(
+      'node scripts/check-bundled-connection.mjs "${verify_args[@]}"',
+    );
+    expect(verifySection).toContain(
+      '--artifact "$RUNNER_TEMP/passenger-artifact"',
+    );
+    expect(verifySection).toContain('--receipt "$receipt"');
+    expect(verifySection).toContain('--commit "${GITHUB_SHA:-}"');
+    expect(verifySection).toContain(
+      'rm -f "$RUNNER_TEMP/passenger-expected-connection.json"',
+    );
+
+    const uploadSection = workflow.slice(uploadStepStart);
     expect(uploadSection).toContain("passenger-eas-config.log");
     expect(uploadSection).toContain("passenger-eas-build-receipt.json");
     expect(uploadSection).not.toContain("passenger-expected-connection.json");
