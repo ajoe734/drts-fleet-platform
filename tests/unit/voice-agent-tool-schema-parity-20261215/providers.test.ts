@@ -224,6 +224,15 @@ const flows: [string, object, object, string[]][] = [
     { contact_ref: "private-ref", phone: "private-phone" },
     ["contact_ref", "callback_window", "pending_goal"],
   ],
+  [
+    "contact_driver",
+    {
+      booking_ref: "booking",
+      reason: "pickup_coordination",
+    },
+    { booking_ref: "private-ref", phone: "private-phone" },
+    ["booking_ref"],
+  ],
 ];
 
 it("describes the search requirement that rejects a mode + field only call", () => {
@@ -244,7 +253,7 @@ it("describes the search requirement that rejects a mode + field only call", () 
 
 it("exercises every declared tool through both native sessions", () => {
   const catalog = buildProviderToolCatalog();
-  expect(catalog).toHaveLength(19);
+  expect(catalog).toHaveLength(20);
   expect(new Set(flows.map(([name]) => name))).toEqual(
     new Set(catalog.map((tool) => tool.name)),
   );

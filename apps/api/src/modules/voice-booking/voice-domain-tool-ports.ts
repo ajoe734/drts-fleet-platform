@@ -156,6 +156,7 @@ import {
 import { VoiceSessionRepository } from "./voice-session.repository";
 import { VoiceSessionService } from "./voice-session.service";
 import type { VoiceToolDomainPorts } from "./voice-tool-gateway.service";
+import type { MaskedCallPort } from "../multi-taxi/masked-call.port";
 
 const prepareTaskKinds = {
   prepare_booking: "booking",
@@ -1087,8 +1088,8 @@ function isOrderCancelableWindow(order: OwnedOrderRecord): {
 }
 
 /**
- * Single authoritative domain tool execution port covering all 19 canonical
- * tools (Doc 3 §2). Zero mock cancellation or hardcoded fees.
+ * Single authoritative domain tool execution port covering all 20 canonical
+ * tools (Doc 3 §2 + contact_driver). Zero mock cancellation or hardcoded fees.
  */
 export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
   constructor(
@@ -1122,6 +1123,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       otp?: PassengerOtpService;
       callbacks?: VoiceCallbackService;
       handoffService?: VoiceHandoffService;
+      maskedCallPort?: MaskedCallPort;
     },
   ) {}
 
@@ -1216,6 +1218,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
 
       case "prepare_callback":
         return this.handlePrepareCallback(toolCall.args, context);
+
+      case "contact_driver":
+        return this.handleContactDriver(toolCall.args, context);
     }
   }
 
@@ -2864,6 +2869,180 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       },
       corr,
     );
+  }
+
+  private async handleContactDriver(
+    args: Extract<VoiceAgentToolCall, { name: "contact_driver" }>["args"],
+    context: Parameters<VoiceToolDomainPorts["executeToolCall"]>[1],
+  ): Promise<VoiceToolExecutionResult> {
+    const corr = context.trustedContext.executionRef;
+    const repo = this.booking?.repository;
+    if (!context.authorizedOrderIds.includes(args.booking_ref)) {
+      return this.rejected(
+        "contact_driver",
+        "RESOURCE_NOT_ACCESSIBLE",
+        "The requested booking is not accessible under this session.",
+        corr,
+        {},
+        ["begin_identity_verification", "request_handoff"],
+      );
+    }
+    if (repo && typeof repo.isEnabled === "function" && repo.isEnabled()) {
+      const auth = await new VoiceBookingAuthorizationService(
+        repo,
+        this.domain?.ownedMobilityRepository,
+      ).resolveOrderMutationAuthorization({
+        voiceSessionId: context.claims.voiceSessionId,
+        resourceScopeId: context.claims.resourceScopeId,
+        orderId: args.booking_ref,
+      });
+      if (!auth.authorized) {
+        return this.rejected(
+          "contact_driver",
+          "RESOURCE_NOT_ACCESSIBLE",
+          "The requested booking is not accessible under this session.",
+          corr,
+          {},
+          ["begin_identity_verification", "request_handoff"],
+        );
+      }
+    }
+
+    const order = this.domain?.ownedMobility
+      ? await this.domain.ownedMobility
+          .getOrderForRead(args.booking_ref)
+          .catch(() => null)
+      : null;
+    if (!order) {
+      return this.rejected(
+        "contact_driver",
+        "RESOURCE_NOT_ACCESSIBLE",
+        "Order not found.",
+        corr,
+      );
+    }
+
+    if (isClosedOrder(order)) {
+      return this.rejected(
+        "contact_driver",
+        "ORDER_VERSION_CHANGED",
+        "此訂單已結束或已取消，無法直接聯絡司機；如有遺失物或後續需求可建立客服案件或轉接人工。",
+        corr,
+        {
+          booking_ref: order.orderId,
+          status: order.status,
+          driver_assigned: false,
+          contact_status: "order_closed",
+        },
+        ["prepare_customer_case", "request_handoff"],
+      );
+    }
+
+    const assignment =
+      typeof this.domain?.ownedMobility
+        ?.resolvePersistedPassengerAssignmentDisclosure === "function"
+        ? await this.domain.ownedMobility
+            .resolvePersistedPassengerAssignmentDisclosure(order.orderId)
+            .catch(() => null)
+        : null;
+    if (!assignment || !assignment.driver?.driverId) {
+      return this.unavailable(
+        "contact_driver",
+        "目前尚未指派司機，無法直接聯絡司機。您可稍後再查詢派車進度，或由人工客服協助。",
+        corr,
+        {
+          booking_ref: order.orderId,
+          driver_assigned: false,
+          contact_status: "no_driver_assigned",
+          masked_call_available: false,
+        },
+        ["get_booking", "request_handoff"],
+      );
+    }
+
+    const maskedCallPort = this.domain?.maskedCallPort;
+    if (!maskedCallPort?.isAvailable()) {
+      return this.unavailable(
+        "contact_driver",
+        "目前尚未開通隱碼直撥司機服務，無法直接轉接司機，可為您轉接人工客服協助聯繫。",
+        corr,
+        {
+          booking_ref: order.orderId,
+          assignment_id: assignment.assignmentId,
+          driver_assigned: true,
+          contact_status: "masked_call_not_provisioned",
+          masked_call_available: false,
+        },
+        ["request_handoff"],
+      );
+    }
+
+    try {
+      // Deliberately identifier-only: raw driver phone never enters API/LLM/logs.
+      const session = await maskedCallPort.createSession(
+        {
+          orderId: order.orderId,
+          assignmentId: assignment.assignmentId,
+          driverId: assignment.driver.driverId,
+          passengerSubjectRef: context.claims.voiceSessionId,
+        },
+        { requestId: corr },
+      );
+      const nowIso = new Date().toISOString();
+      if (repo && typeof repo.appendApplicationEvent === "function") {
+        await repo
+          .appendApplicationEvent({
+            eventRef: `evt_driver_contact_${randomUUID()}`,
+            voiceSessionId: context.claims.voiceSessionId,
+            causationRef: corr,
+            eventType: "driver_contact_session_created",
+            publicProjection: {
+              booking_ref: order.orderId,
+              assignment_id: assignment.assignmentId,
+              contact_mode: "masked_call",
+              provider_name: session.providerName,
+              expires_at: session.expiresAt,
+              reason: args.reason ?? null,
+            },
+            occurredAt: nowIso,
+          })
+          .catch(() => undefined);
+      }
+      return this.ok(
+        "contact_driver",
+        {
+          booking_ref: order.orderId,
+          assignment_id: assignment.assignmentId,
+          driver_assigned: true,
+          contact_status: "masked_session_ready",
+          contact_mode: "masked_call",
+          masked_contact_uri: session.contactUri,
+          expires_at: session.expiresAt,
+          provider_name: session.providerName,
+          reason: args.reason ?? null,
+          data_as_of: nowIso,
+        },
+        corr,
+      );
+    } catch {
+      return {
+        tool: "contact_driver",
+        outcome: "unavailable",
+        error_code: "CAPABILITY_UNAVAILABLE",
+        error_message:
+          "隱碼通話服務暫時無法建立司機連線，請稍後重試或轉接人工客服協助。",
+        retryable: true,
+        data: {
+          booking_ref: order.orderId,
+          assignment_id: assignment.assignmentId,
+          driver_assigned: true,
+          contact_status: "masked_call_provider_error",
+          masked_call_available: false,
+        },
+        suggested_next_actions: ["request_handoff"],
+        correlation_ref: corr,
+      };
+    }
   }
 
   private async hasDialogueSnapshot(sid: string): Promise<boolean> {
