@@ -177,16 +177,31 @@ function heardReadback(source, pinned, bytes, row) {
   row.received_sha256 = digestBytes(received);
   const frame = 160;
   if (rendered.length % frame || !rendered.equals(received)) return false;
+
+  // PJSUA2 can start its 20 ms frames between RTP packet boundaries.
+  // Use the recording only to recover that phase. Scan the entire playback
+  // on the UA clock so an exact match in the middle cannot authorize a reply.
+  const heard = canonical(bytes);
+  const offset = received.indexOf(heard);
+  if (offset < 0) return false;
+  const phase = offset % frame;
+  const aligned = phase
+    ? Buffer.concat([
+        Buffer.alloc(frame - phase, 0xff),
+        received,
+        Buffer.alloc(phase, 0xff),
+      ])
+    : received;
   let onset = 0,
     start,
     end;
-  for (let i = 0; i < received.length; i += frame) {
-    if (computeUlawRms(received.subarray(i, i + frame)) >= 300 / 32768) {
+  for (let i = 0; i < aligned.length; i += frame) {
+    if (computeUlawRms(aligned.subarray(i, i + frame)) >= 300 / 32768) {
       if (++onset === 3 && start === undefined) start = i - 2 * frame;
       end = i + frame;
     } else onset = 0;
   }
-  return start !== undefined && received.subarray(start, end).equals(bytes);
+  return start !== undefined && aligned.subarray(start, end).equals(heard);
 }
 
 function checkSummary(proposal, answer) {
