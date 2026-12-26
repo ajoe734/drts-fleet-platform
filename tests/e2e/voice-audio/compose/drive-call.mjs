@@ -1,5 +1,6 @@
-// One real PJSUA2 dialog, through the staged PBX and the image's main().
-// Only the remote identity issuer and native socket are deterministic.
+// Real PJSUA2 dialogs through the staged PBX and the image's main().
+// Synthetic external boundaries are identity, geocoding and native sockets.
+import { createServer as createHttpServer } from "node:http";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { wholeRecords, callerRtp } from "../faults/isolated/media.mjs";
@@ -259,6 +260,40 @@ export function bookingReadback(run, fixture, store, tools) {
           answer.sourceUtteranceRefs[0],
         "unconfirmed_booking",
       );
+      if (!s.job_id) {
+        const counts = await store.effects(run);
+        requireCheck(
+          ["orders", "receipts", "consumed", "dispatch"].every(
+            (k) => counts[k] === 1,
+          ) && ["jobs", "tasks", "assignments"].every((k) => counts[k] === 0),
+          "unexpected_booking",
+        );
+        const snapshot = await store
+          .bindVoiceAudioReadback(run, fixture)
+          .createdBooking({
+            sessionId: s.voice_session_id,
+            confirmationId: s.confirmation_id,
+            intentId: s.intent_id,
+            proposalRef: s.proposal_ref,
+            operationRef: s.operation_ref,
+            orderId: s.order_id,
+            expectOffer: false,
+            presentation: {
+              ...pinned.presentation,
+              assertedCallerPhone: "+886900000123",
+              principalId: answer.principalId,
+              sourceUtteranceRefs: answer.sourceUtteranceRefs,
+            },
+          });
+        store.assertAwaitingFirstDispatch(snapshot);
+        accepted = structuredClone({
+          order: s.order_id,
+          answer,
+          receipt: snapshot.receiptId,
+          work: snapshot.dispatchWorkId,
+        });
+        return { status: "blocked", reason: "missing_recording_proof" };
+      }
       await effects(1);
       accepted = structuredClone({ order: s.order_id, job: s.job_id, answer });
       return { status: "passed" };
@@ -817,11 +852,22 @@ async function runBooking({
     requireCheck(receivedFrames >= 0.8 * playback.frames, "unheard_readback");
     trace.receivedFrames = receivedFrames;
     trace.session = digestBytes(slot.voice_session_id);
+    const exchanges = current.observer.exchanges;
+    const [ack, ...others] = exchanges.filter(
+      (e) =>
+        e.kind === "confirmation_readback" &&
+        e.session_id === slot.voice_session_id &&
+        e.confirmation_id === slot.confirmation_id,
+    );
+    requireCheck(
+      ack?.data?.armed === true && !others.length,
+      "missing_playback_ack",
+    );
     const armed = {
-      session: slot.voice_session_id,
-      confirmation: slot.confirmation_id,
-      sequence: Number(slot.armed_after_playback_seq),
-      generation: slot.playback_generation,
+      session: ack.session_id,
+      confirmation: ack.confirmation_id,
+      sequence: ack.data.playback_sequence ?? ack.data.playbackSequence,
+      generation: ack.data.playback_generation ?? ack.data.playbackGeneration,
     };
     await readback.beforeAnswer(links.caller, armed);
     trace.before = await modules.effects(run);
@@ -842,6 +888,32 @@ async function runBooking({
         result.order_id &&
         result.voice_session_id === armed.session,
       "unbound_answer",
+    );
+    const [exchange, ...duplicates] = exchanges.filter(
+      (e) =>
+        e.name === "respond_to_confirmation" &&
+        e.session_id === armed.session &&
+        e.decision === "confirm" &&
+        e.data?.outcome === "ok",
+    );
+    const context = exchange?.context;
+    const heardByWorker = context?.confirmationUtterance;
+    const called = state.notes.find(
+      (n) => n.type === "called" && n.call?.name === "respond_to_confirmation",
+    );
+    requireCheck(
+      !duplicates.length &&
+        context?.voiceSessionId === armed.session &&
+        called?.call?.args?.decision === "confirm" &&
+        called.call.args.proposal_ref === slot.proposal_ref &&
+        called.call.done.call_id === context.providerCallId &&
+        called.call.done.response_id === context.providerResponseId &&
+        heardByWorker?.confirmationId === armed.confirmation &&
+        heardByWorker.playbackGeneration === armed.generation &&
+        heardByWorker.startedAfterPlaybackSeq === armed.sequence &&
+        context.sourceUtteranceRefs?.length === 1 &&
+        context.sourceUtteranceRefs[0] === heardByWorker.sourceUtteranceRef,
+      "decision_drift",
     );
     trace.order = digestBytes(result.order_id);
     trace.confirmation = digestBytes(armed.confirmation);
@@ -891,6 +963,17 @@ async function runBooking({
       "booking_not_closed",
     );
     const settled = await modules.readSettlement(run, armed.session);
+    const answer = {
+      session: armed.session,
+      confirmation: armed.confirmation,
+      decision: decision.decision,
+      receivedFrames,
+      firstInputEpoch: result.input_epoch,
+      principalId: "isolated-voice-media-worker",
+      sourceUtteranceRefs: context.sourceUtteranceRefs,
+    };
+    const booked = await readback.booking(answer);
+    trace.booking = booked.status;
     trace.settlement = settled.report;
     trace.effects = await modules.effects(run);
     return {
@@ -944,4 +1027,62 @@ async function runBooking({
       "booking_cleanup",
     );
   }
+}
+
+// The Worker keeps the original audience. The observer only forwards API
+// requests in this network, with the existing upstream SHA check enabled.
+export async function observeBookingApi({ baseUrl, candidateSha, port }) {
+  const { createApiObserverCore, classifyVoiceApiEndpoint } =
+    await import("../../../../tools/voice-d2-live-provider/api-observer-proxy.mjs");
+  const exchanges = [];
+  const core = createApiObserverCore({
+    upstreamBaseUrl: baseUrl,
+    expectedCandidateSha: candidateSha,
+  });
+  const server = createHttpServer(async (req, res) => {
+    try {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const body = Buffer.concat(chunks);
+      const path = new URL(req.url, baseUrl).pathname;
+      const endpoint = classifyVoiceApiEndpoint(req.method, path);
+      const reply = await core.handleRequest({
+        method: req.method,
+        url: req.url,
+        headers: req.headers,
+        body,
+      });
+      if (
+        ["tool_execution", "confirmation_readback"].includes(endpoint.kind) &&
+        reply.statusCode >= 200 &&
+        reply.statusCode < 300
+      ) {
+        const request = JSON.parse(body);
+        const data = JSON.parse(reply.body).data;
+        exchanges.push({
+          ...endpoint,
+          name: request.toolCall?.name,
+          decision: request.toolCall?.args?.decision,
+          context: request.trustedContext,
+          data,
+        });
+      }
+      res.writeHead(reply.statusCode, reply.headers);
+      res.end(reply.body);
+    } catch {
+      res.destroy();
+    }
+  });
+  server.listen(port, "127.0.0.1");
+  await once(server, "listening");
+  return {
+    exchanges,
+    async close() {
+      const done = once(server, "close");
+      server.close();
+      server.closeAllConnections();
+      await done;
+      requireCheck(!core.getShaStatus().sha_mismatch_detected, "api_sha_drift");
+    },
+  };
 }

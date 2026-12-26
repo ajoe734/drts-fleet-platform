@@ -310,6 +310,7 @@ function world(behaviour = {}, limits = {}) {
   };
 
   const system = {
+    observeBookingApi: async () => ({ close: async () => {} }),
     startAriRelay: async () => ({ close: async () => {} }),
     limits: Object.freeze({
       ...LIMITS,

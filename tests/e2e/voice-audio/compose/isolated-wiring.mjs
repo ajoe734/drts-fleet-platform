@@ -28,7 +28,7 @@ import { promisify } from "node:util";
 import { createAsteriskDriver } from "../asterisk/asterisk-driver.mjs";
 import { startAriRelay } from "../asterisk/isolated/ari-relay.mjs";
 import { createProviderStageFactory } from "./provider-stage.mjs";
-import { openCall } from "./drive-call.mjs";
+import { openCall, observeBookingApi } from "./drive-call.mjs";
 import {
   amendTemplate,
   prepareStaging,
@@ -106,6 +106,7 @@ export const isolatedSystem = Object.freeze({
   startAriRelay,
   limits: LIMITS,
   environment: process.env,
+  observeBookingApi,
   spawn,
   /** Runs a program to its end and resolves with `{ stdout, stderr }`. */
   command: (file, args, options) =>
@@ -145,6 +146,7 @@ export const isolatedSystem = Object.freeze({
         ...load("../provider/worker-profile.ts"),
         ...load("../provider/native-tool-events.ts"),
         ...load("../provider/full-booking/database.ts"),
+        ...load("../api-db/readback.ts"),
         ...load(
           "../../../../apps/voice-media-worker/src/providers/native-voice/current-time-context.ts",
         ),
@@ -356,6 +358,7 @@ async function stopApi(system, container) {
 
 const apiEnvironment = (system, connectionString, fixture) => ({
   NODE_ENV: "test",
+  DRTS_CANDIDATE_SHA: system.environment.VOICE_ISOLATED_CANDIDATE_SHA,
   AUTH_MODE: "test",
   VOICE_FAULT_PLACES: JSON.stringify([
     {
@@ -821,10 +824,17 @@ export function createIsolatedStageFactories({
   const forRun = (stageId, createFactory) => (input) => {
     if (!runs.has(input.runId)) runs.set(input.runId, openRun(system, input));
     const current = runs.get(input.runId);
+    current.candidateSha = input.candidateSha;
     const stage = createFactory(current)(input);
     if (stageId === "provider") runs.delete(input.runId);
     async function closeRelay() {
-      if (stageId === "worker") await current.relay?.close();
+      if (stageId === "worker") {
+        try {
+          await current.relay?.close();
+        } finally {
+          await current.observer?.close();
+        }
+      }
     }
 
     // ../run.mjs exits once it has reported, and with it the attempts to remove
@@ -927,6 +937,13 @@ export function createIsolatedStageFactories({
           internalKey: system.secret(),
         }),
         async startWorker({ env }) {
+          const proxy = 18095;
+          current.observer = await system.observeBookingApi({
+            baseUrl: env.VOICE_API_BASE_URL,
+            candidateSha: current.candidateSha,
+            port: proxy,
+          });
+          env = { ...env, VOICE_API_BASE_URL: "http://" + at(proxy) + "/api" };
           current.workerEnv = env;
           current.events = [];
           current.relay = await system.startAriRelay({
