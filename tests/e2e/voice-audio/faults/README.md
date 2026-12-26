@@ -33,6 +33,15 @@ tests/e2e/voice-audio/faults/isolated/run-isolated.sh "$EVIDENCE" "$PBX_PACKAGE"
 
 因此這裡證明的是故障、恢復與交易。語音模型的理解能力、真人、PSTN 及共用環境都不在內。
 
+### DEV-29 缺口②：拒絕語料與 provider-peer 決策（VOICE-COMPOSE-GAP2-REJECT-CORPUS-20261226）
+
+| Finding／驗收 | 正式路徑與修正 | 舊版重現 → 修後核對 | 環境／限制 |
+| --- | --- | --- | --- |
+| 明確拒絕音訊未登錄 | `tests/fixtures/voice-audio-e2e/sources.mjs` 的 `ttsSeeds` 與 `manifest.json`：VA-C12 `utt_c12_01`，Kokoro 2.0.4 voice 68、`synthetic_tts`／`synthetic_test_only`，WAV SHA-256 `68490c6b104f8a9bdfa08059e86c7c0a79be5c68978db1f10136d4f5961ed7d3`，PCMU SHA-256 `f8087bd0d3e42824bfd49eb1656acb5ee91b4f08eaa4ff5566bcbe4a58fef837`；腳本取 `cases-86.json` C12 原句，雜湊 `4e7a3151faf722490f3135d920b834807ed1fd6d51ffaf05ec6fc34d020a7892` | 舊版無此輪 → manifest 驗證固定配方／雙格式 SHA；`seed.mjs --check` 核對原檔及轉碼 | 本機合成錄音，非真人。尚未做雙辨識器多位置語意量測，不代表模型聽懂。 |
+| provider-peer 未回 `reject`，疑義有誤判風險 | `Session.answer` 依 `createRecogniser` 實際收到的音訊及 `script.reject` 白名單送正式 `respond_to_confirmation({proposal_ref, decision})`；非同意、非明確拒絕仍 `unclear`。 | `provider-peer-reject.test.mjs` 透過真 loopback HTTP Upgrade／masked audio 的 `response.create` 呼叫正式 Session：基準 `84ef2d6ccd399791c782f130ac2fe0d296a95958` 的回傳 `unclear`≠`reject`（測試退出 1；0 skip）；修後 `reject`／`confirm`／`unclear` 各一筆，拒絕案無任何 `confirm`／`prepare_booking` 請求。 | 僅離線 provider-peer 和語料；外部 API／PG 訂單與真實通話沒有在此 mock 驗收。`run.mjs` 原 11 故障案例未加拒絕劇本，只有提供已登錄 reject clip 與 `script.reject` 的呼叫端啟用此分支。 |
+
+候選 SHA、限時語料與 faults 回歸結果須在同輪提交和交審時核對；review、hosted CI、dev merge 由 candidate lifecycle 續接，不以本機測試冒充。
+
 ### 案例
 
 固定種子 `voice-fault-20261225`。每案都由當次觀測到的事件觸發，不預設時間。

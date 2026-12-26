@@ -576,6 +576,20 @@ export const ttsSeeds = Object.freeze(
         "5b12056d5d106529401b58f9d907464a7e3ca751359eb78f2edd71837877bcbc",
       semanticTags: [],
     },
+    {
+      name: "c12-reject-booking",
+      caseId: "VA-C12",
+      turnId: "utt_c12_01",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "4e7a3151faf722490f3135d920b834807ed1fd6d51ffaf05ec6fc34d020a7892",
+      wavSha256:
+        "68490c6b104f8a9bdfa08059e86c7c0a79be5c68978db1f10136d4f5961ed7d3",
+      pcmuSha256:
+        "f8087bd0d3e42824bfd49eb1656acb5ee91b4f08eaa4ff5566bcbe4a58fef837",
+      semanticTags: ["negation"],
+    },
   ].map(Object.freeze),
 );
 
