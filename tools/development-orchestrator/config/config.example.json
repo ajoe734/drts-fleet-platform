@@ -54,7 +54,8 @@
       "protected_idle_hours": 72,
       "archive_min_free_gb": 20,
       "pytest_idle_hours": 24,
-      "pytest_keep_runs": 3
+      "pytest_keep_runs": 3,
+      "docker_volumes": { "enabled": false, "min_age_hours": 24, "exclude": [] }
     }
   },
   "worker_retry": {
