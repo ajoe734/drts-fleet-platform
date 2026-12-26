@@ -7879,7 +7879,22 @@ export class OwnedMobilityService
       return { ...dispatchJob };
     }
 
-    const liveCandidates = this.listEligibleDispatchCandidates(order);
+    let liveCandidates: DispatchCandidate[];
+    try {
+      liveCandidates = this.listEligibleDispatchCandidates(order);
+    } catch (error) {
+      // Historical dispatch jobs may reference a service product that was later
+      // deactivated (for example after a temporary category is restored to
+      // inactive). Keep the stored snapshot rather than failing the whole
+      // GET /api/dispatch/tasks list read with HTTP 404.
+      if (
+        error instanceof ApiRequestError &&
+        error.code === "SERVICE_PRODUCT_INACTIVE"
+      ) {
+        return { ...dispatchJob };
+      }
+      throw error;
+    }
 
     return {
       ...dispatchJob,
