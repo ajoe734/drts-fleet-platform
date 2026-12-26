@@ -109,8 +109,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-integ-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/dev' }}
+  group: ci-integ-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CI: true
@@ -1141,25 +1141,522 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  # Owner checkpoints are intentionally cheap. A review candidate is the first
-  # immutable SHA that may start the full integration gate.
+  # Owner checkpoints are intentionally cheap. A PR runs full CI only after
+  # independent same-SHA review approval promotes it from draft to ready.
   candidate:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+      issues: read
     outputs:
       run_full_ci: ${{ steps.gate.outputs.run_full_ci }}
+      approval_verified: ${{ steps.gate.outputs.approval_verified }}
     steps:
       - id: gate
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          BASE_REF: ${{ github.base_ref || 'dev' }}
           PR_DRAFT: ${{ github.event.pull_request.draft }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          GITHUB_SHA: ${{ github.sha }}
+          INPUT_REF: ${{ inputs.ref }}
         run: |
-          if [ "$EVENT_NAME" = "pull_request" ] && [ "$PR_DRAFT" = "true" ]; then
-            echo "run_full_ci=false" >> "$GITHUB_OUTPUT"
-            echo "Draft PR: waiting for the owner to hand off an immutable candidate."
-          else
-            echo "run_full_ci=true" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [[ "$INPUT_REF" =~ ^[0-9a-f]{40}$ ]] && [ "$INPUT_REF" != "$GITHUB_SHA" ]; then
+            echo "::error::Manual dispatch ref ($INPUT_REF) does not match checked-out commit ($GITHUB_SHA)."
+            exit 1
           fi
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "run_full_ci=true" >> "$GITHUB_OUTPUT"
+            echo "approval_verified=not_applicable" >> "$GITHUB_OUTPUT"
+          elif [ "$PR_DRAFT" = "true" ] || [ "$EVENT_ACTION" != "ready_for_review" ]; then
+            echo "run_full_ci=false" >> "$GITHUB_OUTPUT"
+            echo "approval_verified=false" >> "$GITHUB_OUTPUT"
+            echo "Unapproved PR head (draft or non-ready_for_review PR event): running fast checkpoint only; full CI starts after same-SHA review approval."
+          else
+            approved="$(python3 - <<'PY'
+          from datetime import datetime
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import time
+          TRUSTED = {"OWNER", "MEMBER", "COLLABORATOR"}
+          MARKER_RE = re.compile(r"<!--\s*pantheon-full-ci-(approval|revoked)\s+pr=([1-9][0-9]*)\s+sha=([0-9a-f]{40})\s*-->")
+          def parse_iso_utc(raw):
+              if not isinstance(raw, str):
+                  return None
+              text = raw.strip()
+              if not text:
+                  return None
+              if text.endswith("Z"):
+                  text = text[:-1] + "+00:00"
+              try:
+                  dt = datetime.fromisoformat(text)
+              except ValueError:
+                  return None
+              if dt.tzinfo is None:
+                  return None
+              return dt
+          def fetch_json(path):
+              last_err = None
+              for attempt in range(2):
+                  proc = subprocess.run(
+                      ["gh", "api", path, "--paginate", "--slurp"],
+                      capture_output=True, text=True, timeout=30, check=False,
+                  )
+                  if proc.returncode == 0:
+                      payload = json.loads(proc.stdout or "[]")
+                      if not isinstance(payload, list):
+                          raise ValueError("expected list")
+                      return payload
+                  last_err = f"gh api failed: {proc.returncode}"
+                  if attempt == 0:
+                      time.sleep(0.05)
+              raise RuntimeError(last_err or "gh api failed")
+          def fetch_object(path):
+              last_err = None
+              for attempt in range(2):
+                  proc = subprocess.run(
+                      ["gh", "api", path],
+                      capture_output=True, text=True, timeout=30, check=False,
+                  )
+                  if proc.returncode == 0:
+                      payload = json.loads(proc.stdout or "{}")
+                      if not isinstance(payload, dict):
+                          raise ValueError("expected object")
+                      return payload
+                  last_err = f"gh api failed: {proc.returncode}"
+                  if attempt == 0:
+                      time.sleep(0.05)
+              raise RuntimeError(last_err or "gh api failed")
+          def fetch_list(path):
+              payload = fetch_json(path)
+              items = []
+              for page in payload:
+                  if isinstance(page, list):
+                      items.extend(page)
+                  else:
+                      items.append(page)
+              return items
+          def fetch_workflow_runs(path):
+              payload = fetch_json(path)
+              runs = []
+              for page in payload:
+                  if isinstance(page, dict) and isinstance(page.get("workflow_runs"), list):
+                      runs.extend(page["workflow_runs"])
+                  elif isinstance(page, list):
+                      runs.extend(page)
+                  else:
+                      raise ValueError("expected workflow_runs list")
+              return runs
+          def fetch_jobs(path):
+              payload = fetch_json(path)
+              jobs = []
+              for page in payload:
+                  if isinstance(page, dict) and isinstance(page.get("jobs"), list):
+                      jobs.extend(page["jobs"])
+                  elif isinstance(page, list):
+                      jobs.extend(page)
+                  else:
+                      raise ValueError("expected jobs list")
+              return jobs
+          try:
+              repo = os.environ.get("REPO", "").strip()
+              pr_raw = os.environ.get("PR_NUMBER", "").strip()
+              head_sha = os.environ.get("PR_HEAD_SHA", "").strip()
+              head_repo = os.environ.get("PR_HEAD_REPO", "").strip()
+              run_id_raw = os.environ.get("RUN_ID", "").strip()
+              if (
+                  not repo
+                  or not re.fullmatch(r"[1-9][0-9]*", pr_raw)
+                  or not re.fullmatch(r"[0-9a-f]{40}", head_sha)
+                  or not re.fullmatch(r"[1-9][0-9]*", run_id_raw)
+              ):
+                  raise ValueError("invalid PR metadata")
+              pr_number = int(pr_raw)
+              current_run_id = int(run_id_raw)
+              reviews = fetch_list(f"repos/{repo}/pulls/{pr_number}/reviews?per_page=100")
+              decisive = [
+                  r for r in reviews
+                  if isinstance(r, dict)
+                  and r.get("author_association") in TRUSTED
+                  and isinstance((r.get("user") or {}).get("login"), str)
+                  and (r.get("user") or {}).get("login").strip()
+                  and r.get("state") in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}
+              ]
+              decisive.sort(key=lambda r: (str(r.get("submitted_at") or ""), int(r.get("id") or 0)))
+              latest = {}
+              for r in decisive:
+                  latest[r["user"]["login"].strip().lower()] = r
+              has_changes_requested = any(
+                  r.get("state") == "CHANGES_REQUESTED" and r.get("commit_id") == head_sha
+                  for r in latest.values()
+              )
+              review_approved = (not has_changes_requested) and any(
+                  r.get("state") == "APPROVED" and r.get("commit_id") == head_sha
+                  for r in latest.values()
+              )
+              last_directive = None
+              if bool(head_repo) and head_repo == repo:
+                  comments = fetch_list(f"repos/{repo}/issues/{pr_number}/comments?per_page=100")
+                  trusted_comments = [
+                      c for c in comments
+                      if isinstance(c, dict) and c.get("author_association") in TRUSTED
+                  ]
+                  trusted_comments.sort(key=lambda c: int(c.get("id") or 0))
+                  for c in trusted_comments:
+                      body = c.get("body")
+                      if not isinstance(body, str):
+                          continue
+                      for match in MARKER_RE.finditer(body):
+                          kind, marker_pr, marker_sha = match.group(1), int(match.group(2)), match.group(3)
+                          if marker_pr == pr_number:
+                              last_directive = (kind, marker_pr, marker_sha)
+              attestation_approved = (not has_changes_requested) and last_directive == ("approval", pr_number, head_sha)
+              bridge_approved = False
+              if (
+                  (not review_approved)
+                  and (not attestation_approved)
+                  and (not has_changes_requested)
+                  and bool(head_repo)
+                  and head_repo == repo
+                  and last_directive != ("revoked", pr_number, head_sha)
+              ):
+                  runs = fetch_workflow_runs(
+                      f"repos/{repo}/actions/runs?head_sha={head_sha}&event=pull_request&per_page=100"
+                  )
+                  current_run = next(
+                      (r for r in runs if isinstance(r, dict) and r.get("id") == current_run_id),
+                      None,
+                  )
+                  if current_run is None:
+                      current_run = fetch_object(f"repos/{repo}/actions/runs/{current_run_id}")
+                  current_created_at = parse_iso_utc(
+                      current_run.get("created_at") if isinstance(current_run, dict) else None
+                  )
+                  if current_created_at is None:
+                      raise ValueError("missing current run created_at")
+                  matching_runs = []
+                  for r in runs:
+                      if not isinstance(r, dict):
+                          continue
+                      rid = r.get("id")
+                      if not isinstance(rid, int) or isinstance(rid, bool) or rid >= current_run_id:
+                          continue
+                      if r.get("event") != "pull_request" or r.get("head_sha") != head_sha:
+                          continue
+                      run_path = str(r.get("path") or "").strip()
+                      run_name = str(r.get("name") or "").strip()
+                      if not (run_path == ".github/workflows/ci-integ.yml" or (not run_path and run_name == "CI (integration trunk)")):
+                          continue
+                      run_status = str(r.get("status") or "").strip().lower()
+                      run_conclusion = str(r.get("conclusion") or "").strip().lower()
+                      if run_status != "completed" or run_conclusion not in {"success", "cancelled"}:
+                          continue
+                      prs = r.get("pull_requests")
+                      if not isinstance(prs, list) or not any(isinstance(p, dict) and p.get("number") == pr_number for p in prs):
+                          continue
+                      matching_runs.append(r)
+                  matching_runs.sort(key=lambda r: int(r["id"]), reverse=True)
+                  for r in matching_runs[:10]:
+                      run_conclusion = str(r.get("conclusion") or "").strip().lower()
+                      if run_conclusion == "success":
+                          bridge_done_at = parse_iso_utc(r.get("updated_at"))
+                          if bridge_done_at is None or bridge_done_at > current_created_at:
+                              continue
+                      else:
+                          jobs = fetch_jobs(f"repos/{repo}/actions/runs/{r['id']}/jobs?per_page=100")
+                          bridge_started = [
+                              dt for dt in (
+                                  parse_iso_utc(j.get("started_at"))
+                                  for j in jobs
+                                  if isinstance(j, dict)
+                                  and j.get("name") == "Await local approval (transition bridge)"
+                                  and str(j.get("status") or "").strip().lower() == "completed"
+                                  and str(j.get("conclusion") or "").strip().lower() in {"success", "cancelled"}
+                              )
+                              if dt is not None
+                          ]
+                          if not bridge_started or min(bridge_started) > current_created_at:
+                              continue
+                      approvals = fetch_list(f"repos/{repo}/actions/runs/{r['id']}/approvals")
+                      if any(
+                          isinstance(a, dict)
+                          and str(a.get("state") or "").lower() == "approved"
+                          and isinstance((a.get("user") or {}).get("login"), str)
+                          and (a.get("user") or {}).get("login").strip()
+                          and any(
+                              isinstance(e, dict) and e.get("name") == "ui-e2e-after-approval"
+                              for e in (a.get("environments") or [])
+                          )
+                          for a in approvals
+                      ):
+                          bridge_approved = True
+                          break
+              print("true" if (review_approved or attestation_approved or bridge_approved) else "false")
+          except Exception as exc:
+              print(f"approval query error: {type(exc).__name__}", file=sys.stderr)
+              print("error")
+          PY
+            )"
+            if [ "$approved" = "true" ]; then
+              echo "run_full_ci=true" >> "$GITHUB_OUTPUT"
+              echo "approval_verified=true" >> "$GITHUB_OUTPUT"
+              echo "Same-SHA approval verified for PR #$PR_NUMBER head $PR_HEAD_SHA: running full CI."
+            elif [ "$approved" = "false" ]; then
+              echo "run_full_ci=false" >> "$GITHUB_OUTPUT"
+              echo "approval_verified=false" >> "$GITHUB_OUTPUT"
+              echo "Unapproved ready_for_review dev PR head: running fast checkpoint only; full CI starts only after same-SHA review approval."
+            else
+              echo "::error::Unable to verify same-SHA approval for PR #$PR_NUMBER head $PR_HEAD_SHA (GitHub API query error); failing gate so it can be retried without emitting draft-only success."
+              exit 1
+            fi
+          fi
+      - name: Return ready dev PR to draft on unapproved PR event
+        id: convert-unapproved-pr-to-draft
+        if: github.event_name == 'pull_request' && github.event.action != 'ready_for_review' && steps.gate.outputs.run_full_ci == 'false' && github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_ACTION: ${{ github.event.action }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NODE_ID: ${{ github.event.pull_request.node_id }}
+          EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          meta="$(gh pr view "$PR_NUMBER" --repo "$REPO" --json state,isDraft,headRefOid)"
+          should_undo="$(python3 -c '
+          import json, sys
+          d = json.loads(sys.argv[1])
+          print("true" if d.get("state") == "OPEN" and d.get("isDraft") is False and d.get("headRefOid") == sys.argv[2] else "false")
+          ' "$meta" "$EXPECTED_HEAD_SHA")"
+          if [ "$should_undo" != "true" ]; then
+            echo "Skipping draft conversion (PR already draft, closed, or head advanced)."
+            exit 0
+          fi
+          if gh api graphql \
+            -f query='mutation($id: ID!) { convertPullRequestToDraft(input: {pullRequestId: $id}) { pullRequest { isDraft } } }' \
+            -f id="$PR_NODE_ID"; then
+            echo "Converted ready dev PR #$PR_NUMBER back to draft for unapproved ${EVENT_ACTION} head $EXPECTED_HEAD_SHA."
+          else
+            echo "::warning::Unable to convert PR #$PR_NUMBER back to draft via GITHUB_TOKEN; orchestrator bus will handle draft/ready transition."
+          fi
+
+  # Transition bridge for the installed orchestrator release (which promotes at
+  # handoff and calls `release_ui_e2e()` on `ui-e2e-after-approval` after local
+  # `ai-status.sh approve`, without posting a GitHub review or attestation
+  # comment). Intentionally omitted from `ci-integ.needs` so the draft
+  # checkpoint finishes while this run stays `waiting` for `release_ui_e2e`.
+  approval-bridge:
+    name: Await local approval (transition bridge)
+    needs: candidate
+    if: github.event_name == 'pull_request' && github.event.action == 'ready_for_review' && github.event.pull_request.draft == false && needs.candidate.outputs.run_full_ci == 'false' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: ui-e2e-after-approval
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Return ready dev PR to draft after transition bridge approval
+        id: bridge-draft-transition
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NODE_ID: ${{ github.event.pull_request.node_id }}
+          EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import time
+
+          MAX_ATTEMPTS = 3
+          RETRY_DELAYS = (0.5, 1.5)
+          ENV_NAME = "ui-e2e-after-approval"
+          MUTATION = "mutation($id: ID!) { convertPullRequestToDraft(input: {pullRequestId: $id}) { pullRequest { isDraft } } }"
+
+          repo = os.environ.get("REPO", "").strip()
+          run_id = os.environ.get("RUN_ID", "").strip()
+          pr_number = os.environ.get("PR_NUMBER", "").strip()
+          pr_node_id = os.environ.get("PR_NODE_ID", "").strip()
+          expected_head_sha = os.environ.get("EXPECTED_HEAD_SHA", "").strip()
+
+          if (
+              not repo
+              or not re.fullmatch(r"[1-9][0-9]*", run_id)
+              or not re.fullmatch(r"[1-9][0-9]*", pr_number)
+              or not pr_node_id
+              or not re.fullmatch(r"[0-9a-f]{40}", expected_head_sha)
+          ):
+              print("::error::Invalid PR/run metadata for approval-bridge draft transition.", file=sys.stderr)
+              sys.exit(1)
+
+          def fail(msg):
+              print(f"::error::{msg}", file=sys.stderr)
+              sys.exit(1)
+
+          def run_gh_json(args, *, expect_type, label):
+              last_err = ""
+              for attempt in range(1, MAX_ATTEMPTS + 1):
+                  proc = subprocess.run(
+                      ["gh", *args],
+                      capture_output=True, text=True, timeout=30, check=False,
+                  )
+                  if proc.returncode == 0:
+                      try:
+                          payload = json.loads(proc.stdout or "")
+                      except ValueError as exc:
+                          last_err = f"{label} returned invalid JSON ({type(exc).__name__})"
+                      else:
+                          if isinstance(payload, expect_type):
+                              return payload
+                          last_err = f"{label} returned unexpected JSON type {type(payload).__name__}"
+                  else:
+                      detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+                      snippet = detail[0][:160] if detail else f"exit {proc.returncode}"
+                      last_err = f"{label} failed (rc={proc.returncode}): {snippet}"
+                  if attempt < MAX_ATTEMPTS:
+                      time.sleep(RETRY_DELAYS[attempt - 1])
+              fail(f"{last_err} after {MAX_ATTEMPTS} attempts.")
+
+          def fetch_pr_state():
+              meta = run_gh_json(
+                  ["pr", "view", pr_number, "--repo", repo, "--json", "state,isDraft,headRefOid"],
+                  expect_type=dict,
+                  label=f"PR #{pr_number} view",
+              )
+              state = meta.get("state")
+              is_draft = meta.get("isDraft")
+              head_oid = meta.get("headRefOid")
+              if not isinstance(state, str) or not isinstance(is_draft, bool) or not isinstance(head_oid, str):
+                  fail(f"PR #{pr_number} view returned invalid state/isDraft/headRefOid fields.")
+              return state, is_draft, head_oid
+
+          payload = run_gh_json(
+              ["api", f"repos/{repo}/actions/runs/{run_id}/approvals", "--paginate", "--slurp"],
+              expect_type=list,
+              label=f"run {run_id} approvals query",
+          )
+          items = []
+          for page in payload:
+              if isinstance(page, list):
+                  items.extend(page)
+              elif isinstance(page, dict):
+                  items.append(page)
+              else:
+                  fail(f"run {run_id} approvals query returned unexpected page type {type(page).__name__}.")
+
+          approved = any(
+              isinstance(a, dict)
+              and str(a.get("state") or "").lower() == "approved"
+              and isinstance((a.get("user") or {}).get("login"), str)
+              and (a.get("user") or {}).get("login").strip()
+              and any(
+                  isinstance(e, dict) and e.get("name") == ENV_NAME
+                  for e in (a.get("environments") or [])
+              )
+              for a in items
+          )
+          if not approved:
+              print(
+                  f"::warning::No {ENV_NAME} deployment approval recorded on run {run_id} "
+                  "(environment protection rules may be absent); skipping draft conversion to "
+                  "avoid ready/draft flapping while keeping full CI blocked."
+              )
+              print("Skipping draft conversion (bridge_state=unapproved).")
+              sys.exit(0)
+
+          print(f"Transition bridge approval observed on run {run_id} for PR #{pr_number} head {expected_head_sha}.")
+          last_mutation_err = ""
+          for attempt in range(1, MAX_ATTEMPTS + 1):
+              state, is_draft, head_oid = fetch_pr_state()
+              if state != "OPEN" or is_draft is True or head_oid != expected_head_sha:
+                  if attempt == 1:
+                      print(
+                          f"Skipping draft conversion (PR already draft, closed, or head advanced: "
+                          f"state={state}, isDraft={str(is_draft).lower()}, headRefOid={head_oid})."
+                      )
+                  elif state == "OPEN" and is_draft is True and head_oid == expected_head_sha:
+                      print(
+                          f"Verified ready dev PR #{pr_number} is now draft for head {expected_head_sha} "
+                          f"(bridge_state=approved, verified on retry attempt {attempt})."
+                      )
+                  else:
+                      print(
+                          f"Skipping draft conversion retry (PR closed or head advanced: "
+                          f"state={state}, isDraft={str(is_draft).lower()}, headRefOid={head_oid})."
+                      )
+                  sys.exit(0)
+
+              proc = subprocess.run(
+                  ["gh", "api", "graphql", "-f", f"query={MUTATION}", "-f", f"id={pr_node_id}"],
+                  capture_output=True, text=True, timeout=30, check=False,
+              )
+              if proc.returncode == 0:
+                  try:
+                      body = json.loads(proc.stdout or "")
+                  except ValueError as exc:
+                      last_mutation_err = f"convertPullRequestToDraft returned invalid JSON ({type(exc).__name__})"
+                  else:
+                      errors = body.get("errors") if isinstance(body, dict) else None
+                      pr_data = (
+                          ((body.get("data") or {}).get("convertPullRequestToDraft") or {}).get("pullRequest")
+                          if isinstance(body, dict)
+                          else None
+                      )
+                      if not errors and isinstance(pr_data, dict) and pr_data.get("isDraft") is True:
+                          print(
+                              f"Converted ready dev PR #{pr_number} back to draft for head "
+                              f"{expected_head_sha} (bridge_state=approved)."
+                          )
+                          sys.exit(0)
+                      if errors:
+                          last_mutation_err = "convertPullRequestToDraft returned GraphQL errors"
+                      else:
+                          last_mutation_err = "convertPullRequestToDraft did not confirm isDraft=true"
+              else:
+                  detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+                  snippet = detail[0][:160] if detail else f"exit {proc.returncode}"
+                  last_mutation_err = f"convertPullRequestToDraft failed (rc={proc.returncode}): {snippet}"
+              if attempt < MAX_ATTEMPTS:
+                  time.sleep(RETRY_DELAYS[attempt - 1])
+
+          state, is_draft, head_oid = fetch_pr_state()
+          if state == "OPEN" and is_draft is True and head_oid == expected_head_sha:
+              print(
+                  f"Verified ready dev PR #{pr_number} is now draft for head {expected_head_sha} "
+                  "(bridge_state=approved, verified after final check)."
+              )
+              sys.exit(0)
+          if state != "OPEN" or head_oid != expected_head_sha:
+              print(
+                  f"Skipping draft conversion after head move or close: "
+                  f"state={state}, isDraft={str(is_draft).lower()}, headRefOid={head_oid}."
+              )
+              sys.exit(0)
+          fail(
+              f"Failed to convert approved ready dev PR #{pr_number} back to draft for head "
+              f"{expected_head_sha} after {MAX_ATTEMPTS} attempts: {last_mutation_err}."
+          )
+          PY
 
   # One fail-safe classifier owns product/tool scope for both CI workflows.
   # Unknown paths, workflow changes, empty diffs, and non-PR events run the full
@@ -2009,16 +2506,14 @@ jobs:
   # it in a second runner removes a serialized 39-route tail from every CI run.
   #
   # The four ui-*-e2e jobs use over half of a full run's runner minutes. On a
-  # PR they wait, without holding a runner, until the environment
-  # `ui-e2e-after-approval` is approved; the GitHub bus does that once the
-  # reviewer has approved this exact SHA. `ci-integ` needs `e2e`, so the
-  # required check stays pending until they pass. The name is empty for pushes
-  # to dev and dispatches, which means no environment and no wait.
+  # PR, full `ci-integ` (including these four jobs via `run_full_ci == 'true'`)
+  # starts only after the reviewer has approved this exact SHA and the GitHub
+  # bus promoted the PR out of draft. The former second `ui-e2e-after-approval`
+  # environment gate is removed so approved candidates do not wait twice.
   # See docs/ops/branch-strategy.md section 11.6.
   ui-route-e2e:
     needs: [candidate, changes]
     if: needs.candidate.outputs.run_full_ci == 'true' && needs.changes.outputs.e2e == 'true'
-    environment: ${{ github.event_name == 'pull_request' && 'ui-e2e-after-approval' || '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     services:
@@ -2316,7 +2811,6 @@ jobs:
   ui-shared-order-e2e:
     needs: [candidate, changes]
     if: needs.candidate.outputs.run_full_ci == 'true' && needs.changes.outputs.e2e == 'true'
-    environment: ${{ github.event_name == 'pull_request' && 'ui-e2e-after-approval' || '' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -2614,7 +3108,6 @@ jobs:
   ui-bureau-acceptance-e2e:
     needs: [candidate, changes]
     if: needs.candidate.outputs.run_full_ci == 'true' && needs.changes.outputs.e2e == 'true'
-    environment: ${{ github.event_name == 'pull_request' && 'ui-e2e-after-approval' || '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     services:
@@ -2788,7 +3281,6 @@ jobs:
   ui-airport-shared-order-e2e:
     needs: [candidate, changes]
     if: needs.candidate.outputs.run_full_ci == 'true' && needs.changes.outputs.e2e == 'true'
-    environment: ${{ github.event_name == 'pull_request' && 'ui-e2e-after-approval' || '' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -3001,7 +3493,7 @@ jobs:
     # A draft run passes without running the suite, so it must not report under
     # the required name. When the PR is marked ready on the same commit, that
     # old pass would satisfy branch protection until the real run's job exists.
-    name: ${{ github.event.pull_request.draft && 'ci-integ (draft checkpoint)' || 'ci-integ' }}
+    name: ${{ (github.event_name == 'pull_request' && needs.candidate.outputs.run_full_ci == 'false') && 'ci-integ (draft checkpoint)' || 'ci-integ' }}
     needs:
       [
         candidate,
@@ -3033,8 +3525,12 @@ jobs:
           # silently disable the suite.
           [ '${{ needs.candidate.result }}' = 'success' ] || { echo "Candidate gate failed"; exit 1; }
           if [ '${{ needs.candidate.outputs.run_full_ci }}' != 'true' ]; then
-            echo "Owner checkpoint draft accepted; full CI starts only for a locked candidate."
-            exit 0
+            if [ '${{ needs.candidate.outputs.run_full_ci }}' = 'false' ] && [ '${{ github.event_name }}' = 'pull_request' ] && { [ '${{ github.event.pull_request.draft }}' = 'true' ] || [ '${{ needs.candidate.outputs.approval_verified }}' != 'true' ]; }; then
+              echo "Pre-approval PR checkpoint accepted; full CI starts only after same-SHA review approval."
+              exit 0
+            fi
+            echo "::error::Full CI was skipped or did not complete on a full-CI event."
+            exit 1
           fi
           [ '${{ needs.changes.result }}' = 'success' ] || { echo "Change scope gate failed"; exit 1; }
 

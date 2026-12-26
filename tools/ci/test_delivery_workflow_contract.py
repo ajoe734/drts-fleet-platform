@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import json
 import os
 import re
 import subprocess
@@ -40,9 +41,11 @@ def scalar(block: str, key: str, indent: int) -> str:
 def expression(text: str, context: dict[str, object]) -> object:
     """Evaluate only the boolean/comparison subset used by these jobs."""
     text = text.removeprefix("${{").removesuffix("}}").strip()
-    text = re.sub(r"\b(?:github|needs|matrix|steps)\.[\w.-]+",
+    text = re.sub(r"\b(?:github|needs|matrix|steps|inputs)\.[\w.-]+",
                   lambda match: repr(context[match.group()]), text)
     text = text.replace("&&", " and ").replace("||", " or ")
+    text = re.sub(r"(?<!['\"])\btrue\b(?!['\"])", "True", text)
+    text = re.sub(r"(?<!['\"])\bfalse\b(?!['\"])", "False", text)
     tree = ast.parse(text, mode="eval")
     allowed = (ast.Expression, ast.BoolOp, ast.And, ast.Or, ast.Compare,
                ast.Eq, ast.NotEq, ast.Constant)
@@ -52,10 +55,264 @@ def expression(text: str, context: dict[str, object]) -> object:
     return eval(compile(tree, "<workflow expression>", "eval"), {"__builtins__": {}})
 
 
+def eval_template(template: str, context: dict[str, object]) -> str:
+    """Render a workflow string containing one or more `${{ ... }}` expressions."""
+    return re.sub(
+        r"\$\{\{\s*(.*?)\s*\}\}",
+        lambda match: str(expression(match.group(1), context)),
+        template,
+    )
+
+
+def extract_gate_script(workflow_text: str, job_name: str) -> str:
+    """Extract the exact shell script of the `id: gate` step in `job_name`."""
+    block = job_block(workflow_text, job_name)
+    match = re.search(
+        r"^      - id: gate\n(?:        [^\n]*\n)*?        run: \|\n((?:(?:          [^\n]*|)\n)+)",
+        block,
+        re.MULTILINE,
+    )
+    if not match:
+        raise AssertionError(f"Missing id: gate run script in {job_name}")
+    return "\n".join(line[10:] if len(line) >= 10 else "" for line in match.group(1).splitlines())
+
+
+def run_workflow_gate(
+    workflow: str,
+    *,
+    event_name: str,
+    event_action: str = "",
+    base_ref: str = "",
+    pr_draft: bool | None = None,
+    pr_number: int = 4799,
+    head_sha: str = "a" * 40,
+    head_repo: str = "org/repo",
+    repo: str = "org/repo",
+    reviews: list[dict[str, object]] | None = None,
+    comments: list[dict[str, object]] | None = None,
+    workflow_runs: list[dict[str, object]] | None = None,
+    run_approvals: dict[int, list[dict[str, object]]] | None = None,
+    run_jobs: dict[int, list[dict[str, object]]] | None = None,
+    run_id: int | None = None,
+    run_created_at: str | None = None,
+    github_sha: str | None = None,
+    expected_sha: str = "",
+    input_ref: str = "dev",
+    gh_fail: bool = False,
+    gh_raw_output: str | None = None,
+    expect_rc: int = 0,
+) -> dict[str, str]:
+    """Execute the real `ci.yml` or `ci-integ.yml` `id: gate` script with bash -e."""
+    if workflow == "ci.yml":
+        script = extract_gate_script(CI, "scope")
+        wf_path = ".github/workflows/ci.yml"
+    elif workflow == "ci-integ.yml":
+        script = extract_gate_script(INTEG, "candidate")
+        wf_path = ".github/workflows/ci-integ.yml"
+    else:
+        raise ValueError(f"Unknown workflow: {workflow}")
+    runs_list = list(workflow_runs or [])
+    if run_id is not None:
+        effective_run_id = run_id
+    else:
+        in_progress_same_wf = [
+            int(r["id"]) for r in runs_list
+            if isinstance(r, dict)
+            and isinstance(r.get("id"), int)
+            and not isinstance(r.get("id"), bool)
+            and r.get("path") == wf_path
+            and str(r.get("status") or "").lower() != "completed"
+        ]
+        if in_progress_same_wf:
+            effective_run_id = max(in_progress_same_wf)
+        else:
+            all_ids = [
+                int(r["id"]) for r in runs_list
+                if isinstance(r, dict) and isinstance(r.get("id"), int) and not isinstance(r.get("id"), bool)
+            ]
+            effective_run_id = max(all_ids, default=9000) + 100
+    if run_created_at is not None:
+        effective_created_at = run_created_at
+    else:
+        timestamps = [
+            str(r[k]) for r in runs_list
+            if isinstance(r, dict)
+            for k in ("created_at", "updated_at")
+            if isinstance(r.get(k), str) and r.get(k)
+        ]
+        if timestamps:
+            from datetime import datetime, timedelta
+            parsed = []
+            for ts in timestamps:
+                norm = ts[:-1] + "+00:00" if ts.endswith("Z") else ts
+                try:
+                    dt = datetime.fromisoformat(norm)
+                except ValueError:
+                    continue
+                if dt.tzinfo is not None:
+                    parsed.append(dt)
+            if parsed:
+                effective_created_at = (max(parsed) + timedelta(seconds=60)).isoformat().replace("+00:00", "Z")
+            else:
+                effective_created_at = "2026-12-26T17:19:00Z"
+        else:
+            effective_created_at = "2026-12-26T17:19:00Z"
+    with tempfile.TemporaryDirectory(prefix="workflow-gate-") as tmp:
+        output_path = Path(tmp) / "github-output"
+        reviews_path = Path(tmp) / "reviews.json"
+        comments_path = Path(tmp) / "comments.json"
+        runs_path = Path(tmp) / "runs.json"
+        current_run_path = Path(tmp) / "current_run.json"
+        approvals_dir = Path(tmp) / "approvals"
+        jobs_dir = Path(tmp) / "jobs"
+        approvals_dir.mkdir()
+        jobs_dir.mkdir()
+        reviews_path.write_text(json.dumps([reviews or []]), encoding="utf-8")
+        comments_path.write_text(json.dumps([comments or []]), encoding="utf-8")
+        runs_path.write_text(json.dumps([{"workflow_runs": runs_list}]), encoding="utf-8")
+        current_run_path.write_text(
+            json.dumps({"id": effective_run_id, "created_at": effective_created_at, "path": wf_path}),
+            encoding="utf-8",
+        )
+        for rid, items in (run_approvals or {}).items():
+            (approvals_dir / f"{rid}.json").write_text(json.dumps([items]), encoding="utf-8")
+        for rid, items in (run_jobs or {}).items():
+            (jobs_dir / f"{rid}.json").write_text(json.dumps([{"jobs": items}]), encoding="utf-8")
+        gh_bin = Path(tmp) / "gh"
+        if gh_fail:
+            gh_script = "#!/usr/bin/env bash\necho 'gh error' >&2\nexit 1\n"
+        elif gh_raw_output is not None:
+            raw_path = Path(tmp) / "raw.txt"
+            raw_path.write_text(gh_raw_output, encoding="utf-8")
+            gh_script = f"#!/usr/bin/env bash\ncat {raw_path}\n"
+        else:
+            gh_script = (
+                "#!/usr/bin/env bash\n"
+                "if [ \"$1\" = \"api\" ]; then\n"
+                "  case \"$2\" in\n"
+                f"    */pulls/*/reviews*) cat {reviews_path} ;;\n"
+                f"    */issues/*/comments*) cat {comments_path} ;;\n"
+                f"    */actions/runs\\?head_sha=*) cat {runs_path} ;;\n"
+                "    */actions/runs/*/approvals*)\n"
+                "      rid=$(echo \"$2\" | sed -E 's#.*/actions/runs/([0-9]+)/approvals.*#\\1#')\n"
+                f"      if [ -f {approvals_dir}/$rid.json ]; then cat {approvals_dir}/$rid.json; else echo '[[]]'; fi\n"
+                "      ;;\n"
+                "    */actions/runs/*/jobs*)\n"
+                "      rid=$(echo \"$2\" | sed -E 's#.*/actions/runs/([0-9]+)/jobs.*#\\1#')\n"
+                f"      if [ -f {jobs_dir}/$rid.json ]; then cat {jobs_dir}/$rid.json; else echo '[{{\"jobs\":[]}}]'; fi\n"
+                "      ;;\n"
+                f"    */actions/runs/[0-9]*) cat {current_run_path} ;;\n"
+                "    *) echo '[]' ;;\n"
+                "  esac\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 9\n"
+            )
+        gh_bin.write_text(gh_script, encoding="utf-8")
+        gh_bin.chmod(0o755)
+        env = {
+            **os.environ,
+            "PATH": f"{tmp}:{os.environ['PATH']}",
+            "GH_TOKEN": "stub-token",
+            "EVENT_NAME": event_name,
+            "EVENT_ACTION": event_action,
+            "BASE_REF": base_ref,
+            "PR_DRAFT": "" if pr_draft is None else str(pr_draft).lower(),
+            "PR_NUMBER": str(pr_number),
+            "PR_HEAD_SHA": head_sha,
+            "PR_HEAD_REPO": head_repo,
+            "REPO": repo,
+            "RUN_ID": str(effective_run_id),
+            "GITHUB_SHA": github_sha if github_sha is not None else head_sha,
+            "EXPECTED_SHA": expected_sha,
+            "INPUT_REF": input_ref,
+            "GITHUB_OUTPUT": str(output_path),
+        }
+        result = subprocess.run(["bash", "-e", "-c", script], capture_output=True, text=True, env=env)
+        if result.returncode != expect_rc:
+            raise AssertionError(
+                f"{workflow} gate exited {result.returncode} (expected {expect_rc}): {result.stdout}{result.stderr}"
+            )
+        if expect_rc != 0:
+            return {"_stdout": result.stdout, "_stderr": result.stderr}
+        outputs: dict[str, str] = {}
+        if output_path.exists():
+            for line in output_path.read_text(encoding="utf-8").splitlines():
+                if "=" in line:
+                    key, value = line.split("=", 1)
+                    outputs[key] = value
+        return outputs
+
+
+def simulate_concurrency(
+    events: list[tuple[str, dict[str, object]]],
+    group_template: str,
+    cancel_expr: str,
+) -> list[str]:
+    """Simulate GitHub Actions concurrency (max 1 running + 1 pending per group).
+
+    Per GitHub Docs, `cancel-in-progress: false` protects only the running run;
+    a third queued run in the same group cancels/replaces the pending run.
+    Returns the ordered list of cancelled run labels.
+    """
+    groups: dict[str, dict[str, str | None]] = {}
+    cancelled: list[str] = []
+    for label, ctx in events:
+        group = eval_template(group_template, ctx)
+        cancel_in_progress = bool(expression(cancel_expr, ctx))
+        slot = groups.setdefault(group, {"running": None, "pending": None})
+        if cancel_in_progress:
+            if slot["pending"] is not None:
+                cancelled.append(slot["pending"])
+                slot["pending"] = None
+            if slot["running"] is not None:
+                cancelled.append(slot["running"])
+            slot["running"] = label
+        else:
+            if slot["running"] is None:
+                slot["running"] = label
+            else:
+                if slot["pending"] is not None:
+                    cancelled.append(slot["pending"])
+                slot["pending"] = label
+    return cancelled
+
+
 def enabled(block: str, indent: int, context: dict[str, object]) -> bool:
     if not re.search(rf"^{' ' * indent}if:", block, re.MULTILINE):
         return True
     return bool(expression(scalar(block, "if", indent), context))
+
+
+# Workspace packages delegated from ci.yml product_fast_checks to ci-integ.yml
+# typecheck on ready dev PRs (identical command, Node/pnpm, --maxWorkers=1).
+DELEGATED_WORKSPACE_PACKAGES = (
+    "@drts/agency-portal-web",
+    "@drts/channel-partner-portal-web",
+    "@drts/driver-app",
+    "@drts/enterprise-dispatch-web",
+    "@drts/fleet-partner-portal-web",
+    "@drts/ops-console-web",
+    "@drts/partner-booking-web",
+    "@drts/platform-admin-web",
+    "@drts/referral-embed-web",
+    "@drts/tenant-console-web",
+    "@drts/shared-test-fixtures",
+    "@drts/ui-web",
+    "@drts/passenger-client",
+)
+REQUIRED_CHECK_SPECS = {
+    "commit-trailers": ("Commit trailers", "Commit trailers (draft fast check)"),
+    "runtime-mirror-guard": ("Runtime mirror guard", "Runtime mirror guard (draft fast check)"),
+    "smoke-acceptance": ("Smoke acceptance", "Smoke acceptance (draft fast check)"),
+}
+
+
+def top_level_concurrency(text: str) -> str:
+    match = re.search(r"^concurrency:\n((?:  [^\n]*\n)+)", text, re.MULTILINE)
+    if not match:
+        raise AssertionError("Missing top-level concurrency block")
+    return match.group(1)
 
 
 class StaticCheckOwnershipTests(unittest.TestCase):
@@ -65,6 +322,7 @@ class StaticCheckOwnershipTests(unittest.TestCase):
             "github.base_ref": base,
             "github.event.pull_request.draft": draft,
             "needs.scope.outputs.product": str(product).lower(),
+            "needs.scope.outputs.run_full_ci": str(not draft).lower(),
             "needs.changes.outputs.product": str(product).lower(),
             "needs.candidate.outputs.run_full_ci": str(not draft).lower(),
         }
@@ -84,18 +342,41 @@ class StaticCheckOwnershipTests(unittest.TestCase):
             result[check] = int(ci_enabled) + int(integ_enabled)
         return result
 
-    def test_ready_and_draft_dev_product_prs_execute_each_static_check_once(self) -> None:
-        for draft in (False, True):
-            with self.subTest(draft=draft):
-                self.assertEqual(set(self.owners("pull_request", "dev", draft, True).values()), {1})
+    def test_ready_dev_product_prs_execute_each_static_check_once(self) -> None:
+        self.assertEqual(set(self.owners("pull_request", "dev", False, True).values()), {1})
 
-    def test_tool_only_dev_prs_keep_unscoped_security_and_classification(self) -> None:
-        for draft in (False, True):
-            with self.subTest(draft=draft):
-                self.assertEqual(self.owners("pull_request", "dev", draft, False), {
+    def test_draft_dev_prs_run_fast_checks_only(self) -> None:
+        for product in (True, False):
+            with self.subTest(product=product):
+                self.assertEqual(self.owners("pull_request", "dev", True, product), {
                     "lint": 0, "typecheck": 0, "i18n-guard": 0,
-                    "dependency-security": 1, "repo-classification": 1,
+                    "dependency-security": 0, "repo-classification": 1,
                 })
+                context = {
+                    "github.event_name": "pull_request",
+                    "github.base_ref": "dev",
+                    "github.event.pull_request.draft": True,
+                    "needs.scope.outputs.product": str(product).lower(),
+                    "needs.scope.outputs.run_full_ci": "false",
+                    "needs.scope.outputs.voice_audio_api_db": "true",
+                }
+                for heavy_job in ("product_fast_checks", "product_root_unit", "product_api_unit", "voice-audio-d1"):
+                    self.assertFalse(enabled(job_block(CI, heavy_job), 4, context), heavy_job)
+                # `!cancelled()` is evaluated with the same run_full_ci guard.
+                smoke_if = scalar(job_block(CI, "product_smoke_acceptance"), "if", 4)
+                self.assertIn("needs.scope.outputs.run_full_ci == 'true'", smoke_if)
+                for fast_job in (
+                    "scope", "commit-trailers", "runtime-mirror-guard", "spec-source-archive",
+                    "canonical-consistency", "bff-only-imports", "verify-internal-key-exceptions",
+                    "no-real-institutions",
+                ):
+                    self.assertTrue(enabled(job_block(CI, fast_job), 4, context), fast_job)
+
+    def test_tool_only_ready_dev_prs_keep_unscoped_security_and_classification(self) -> None:
+        self.assertEqual(self.owners("pull_request", "dev", False, False), {
+            "lint": 0, "typecheck": 0, "i18n-guard": 0,
+            "dependency-security": 1, "repo-classification": 1,
+        })
 
     def test_main_and_manual_ci_keep_their_own_checks(self) -> None:
         for event, base in (("pull_request", "main"), ("push", ""), ("workflow_dispatch", "")):
@@ -110,6 +391,422 @@ class StaticCheckOwnershipTests(unittest.TestCase):
             self.assertIn(event, trigger)
         self.assertNotIn("paths", trigger)
 
+    def test_push_and_manual_dispatch_runs_are_never_cancelled(self) -> None:
+        for workflow_name, text, push_ref in (
+            ("ci.yml", CI, "refs/heads/main"),
+            ("ci-integ.yml", INTEG, "refs/heads/dev"),
+        ):
+            block = top_level_concurrency(text)
+            group_template = scalar(block, "group", 2)
+            cancel_expr = scalar(block, "cancel-in-progress", 2)
+            with self.subTest(workflow=workflow_name, scenario="three_pushes_same_ref"):
+                events = [
+                    (f"push-{i}", {
+                        "github.workflow": workflow_name,
+                        "github.event_name": "push",
+                        "github.ref": push_ref,
+                        "github.run_id": str(1000 + i),
+                    })
+                    for i in (1, 2, 3)
+                ]
+                self.assertEqual(simulate_concurrency(events, group_template, cancel_expr), [])
+                groups = [eval_template(group_template, ctx) for _, ctx in events]
+                self.assertEqual(len(set(groups)), 3)
+            with self.subTest(workflow=workflow_name, scenario="mixed_push_and_dispatch_same_ref"):
+                events = [
+                    ("push-1", {"github.workflow": workflow_name, "github.event_name": "push",
+                                "github.ref": push_ref, "github.run_id": "2001"}),
+                    ("dispatch-2", {"github.workflow": workflow_name, "github.event_name": "workflow_dispatch",
+                                    "github.ref": push_ref, "github.run_id": "2002"}),
+                    ("dispatch-3", {"github.workflow": workflow_name, "github.event_name": "workflow_dispatch",
+                                    "github.ref": push_ref, "github.run_id": "2003"}),
+                ]
+                self.assertEqual(simulate_concurrency(events, group_template, cancel_expr), [])
+            with self.subTest(workflow=workflow_name, scenario="dispatch_does_not_collide_with_pr"):
+                events = [
+                    ("pr-1", {"github.workflow": workflow_name, "github.event_name": "pull_request",
+                              "github.ref": "refs/pull/4799/merge", "github.run_id": "3001"}),
+                    ("dispatch-1", {"github.workflow": workflow_name, "github.event_name": "workflow_dispatch",
+                                    "github.ref": "refs/heads/feature", "github.run_id": "3002"}),
+                ]
+                self.assertEqual(simulate_concurrency(events, group_template, cancel_expr), [])
+            with self.subTest(workflow=workflow_name, scenario="pr_runs_share_group_and_cancel_stale"):
+                events = [
+                    ("pr-1", {"github.workflow": workflow_name, "github.event_name": "pull_request",
+                              "github.ref": "refs/pull/4799/merge", "github.run_id": "4001"}),
+                    ("pr-2", {"github.workflow": workflow_name, "github.event_name": "pull_request",
+                              "github.ref": "refs/pull/4799/merge", "github.run_id": "4002"}),
+                ]
+                self.assertEqual(simulate_concurrency(events, group_template, cancel_expr), ["pr-1"])
+            for event, expected in (("pull_request", True), ("push", False), ("workflow_dispatch", False)):
+                with self.subTest(workflow=workflow_name, event=event):
+                    self.assertEqual(expression(cancel_expr, {"github.event_name": event}), expected)
+
+        # Shared-environment mutual exclusion stays intact on all 5 mutating dispatch jobs.
+        expected_shared_groups = {
+            "dev-ops-enablement": "shared-dev-owned-referral-business-journey",
+            "owned-referral-business-journey": "shared-dev-owned-referral-business-journey",
+            "shared-agency-acceptance": "shared-dev-agency-role-trip-locale",
+            "fleet-human-role-hosted": "shared-dev-fleet-human-role-hosted",
+            "shared-bureau-acceptance": "shared-dev-pax-bureau-acceptance",
+        }
+        for job, expected_group in expected_shared_groups.items():
+            with self.subTest(shared_env_job=job):
+                block = job_block(INTEG, job)
+                self.assertIn(f"group: {expected_group}", block)
+                self.assertIn("cancel-in-progress: false", block)
+
+    def test_event_entry_gates_restrict_unapproved_dev_pr_events_to_fast_checks(self) -> None:
+        head_sha = "a" * 40
+        approved_review = [{
+            "id": 1, "state": "APPROVED", "commit_id": head_sha,
+            "author_association": "COLLABORATOR", "submitted_at": "2026-12-26T18:00:00Z",
+            "user": {"login": "Codex"},
+        }]
+        matrix = (
+            # (workflow, event_name, action, base_ref, draft, reviews, expected_full)
+            ("ci.yml", "pull_request", "opened", "dev", True, None, "false"),
+            ("ci.yml", "pull_request", "synchronize", "dev", True, None, "false"),
+            ("ci.yml", "pull_request", "reopened", "dev", True, None, "false"),
+            ("ci.yml", "pull_request", "opened", "dev", False, None, "false"),
+            ("ci.yml", "pull_request", "synchronize", "dev", False, None, "false"),
+            ("ci.yml", "pull_request", "reopened", "dev", False, None, "false"),
+            ("ci.yml", "pull_request", "ready_for_review", "dev", False, None, "false"),
+            ("ci.yml", "pull_request", "ready_for_review", "dev", False, approved_review, "true"),
+            ("ci.yml", "pull_request", "opened", "main", True, None, "false"),
+            ("ci.yml", "pull_request", "opened", "main", False, None, "true"),
+            ("ci.yml", "pull_request", "reopened", "main", False, None, "true"),
+            ("ci.yml", "pull_request", "synchronize", "main", False, None, "true"),
+            ("ci.yml", "pull_request", "ready_for_review", "main", False, None, "true"),
+            ("ci.yml", "push", "", "main", None, None, "true"),
+            ("ci.yml", "workflow_dispatch", "", "dev", None, None, "true"),
+            ("ci-integ.yml", "pull_request", "opened", "dev", True, None, "false"),
+            ("ci-integ.yml", "pull_request", "synchronize", "dev", True, None, "false"),
+            ("ci-integ.yml", "pull_request", "reopened", "dev", True, None, "false"),
+            ("ci-integ.yml", "pull_request", "opened", "dev", False, None, "false"),
+            ("ci-integ.yml", "pull_request", "synchronize", "dev", False, None, "false"),
+            ("ci-integ.yml", "pull_request", "reopened", "dev", False, None, "false"),
+            ("ci-integ.yml", "pull_request", "ready_for_review", "dev", False, None, "false"),
+            ("ci-integ.yml", "pull_request", "ready_for_review", "dev", False, approved_review, "true"),
+            ("ci-integ.yml", "push", "", "dev", None, None, "true"),
+            ("ci-integ.yml", "workflow_dispatch", "", "dev", None, None, "true"),
+        )
+        for workflow, event, action, base_ref, draft, reviews, expected_full in matrix:
+            with self.subTest(workflow=workflow, event=event, action=action, base=base_ref, draft=draft,
+                              approved=bool(reviews)):
+                outputs = run_workflow_gate(
+                    workflow, event_name=event, event_action=action, base_ref=base_ref,
+                    pr_draft=draft, head_sha=head_sha, reviews=reviews,
+                )
+                self.assertEqual(outputs.get("run_full_ci"), expected_full)
+                ctx = {
+                    "github.event_name": event,
+                    "github.event.action": action,
+                    "github.base_ref": base_ref,
+                    "github.event.pull_request.draft": draft,
+                    "needs.scope.outputs.run_full_ci": outputs.get("run_full_ci"),
+                    "needs.candidate.outputs.run_full_ci": outputs.get("run_full_ci"),
+                }
+                if workflow == "ci.yml":
+                    for job, (required_name, draft_name) in REQUIRED_CHECK_SPECS.items():
+                        name_expr = scalar(job_block(CI, job), "name", 4)
+                        expected_name = required_name if expected_full == "true" else draft_name
+                        self.assertEqual(expression(name_expr, ctx), expected_name, job)
+                else:
+                    name_expr = scalar(job_block(INTEG, "ci-integ"), "name", 4)
+                    expected_name = "ci-integ" if expected_full == "true" else "ci-integ (draft checkpoint)"
+                    self.assertEqual(expression(name_expr, ctx), expected_name)
+
+    def test_ready_for_review_requires_same_sha_approval_or_trusted_attestation(self) -> None:
+        sha1 = "a" * 40
+        sha2 = "b" * 40
+        approved_sha1 = [{
+            "id": 1, "state": "APPROVED", "commit_id": sha1,
+            "author_association": "OWNER", "submitted_at": "2026-12-26T18:00:00Z",
+            "user": {"login": "ajoe734"},
+        }]
+        approved_then_changes = approved_sha1 + [{
+            "id": 2, "state": "CHANGES_REQUESTED", "commit_id": sha1,
+            "author_association": "OWNER", "submitted_at": "2026-12-26T18:05:00Z",
+            "user": {"login": "ajoe734"},
+        }]
+        untrusted_review = [{
+            "id": 3, "state": "APPROVED", "commit_id": sha1,
+            "author_association": "CONTRIBUTOR", "submitted_at": "2026-12-26T18:00:00Z",
+            "user": {"login": "outsider"},
+        }]
+        trusted_attest_sha1 = [{
+            "id": 10, "author_association": "OWNER",
+            "body": f"<!-- pantheon-bus -->\n<!-- pantheon-full-ci-approval pr=4799 sha={sha1} -->\nApproved.",
+        }]
+        revoked_attest_sha1 = trusted_attest_sha1 + [{
+            "id": 11, "author_association": "OWNER",
+            "body": f"<!-- pantheon-bus -->\n<!-- pantheon-full-ci-revoked pr=4799 sha={sha1} -->\nRevoked.",
+        }]
+        untrusted_attest_sha1 = [{
+            "id": 12, "author_association": "NONE",
+            "body": f"<!-- pantheon-full-ci-approval pr=4799 sha={sha1} -->",
+        }]
+        def make_integ_run(
+            rid: int = 8101,
+            *,
+            pr: int = 4799,
+            sha: str = sha1,
+            path: str = ".github/workflows/ci-integ.yml",
+            name: str = "CI (integration trunk)",
+            status: str = "completed",
+            conclusion: str | None = "success",
+            created_at: str | None = "2026-12-26T17:15:00Z",
+            updated_at: str | None = "2026-12-26T17:18:00Z",
+        ) -> dict[str, object]:
+            return {
+                "id": rid, "name": name, "path": path, "event": "pull_request",
+                "head_sha": sha, "pull_requests": [{"number": pr}],
+                "status": status, "conclusion": conclusion,
+                "created_at": created_at, "updated_at": updated_at,
+            }
+
+        def make_approval(*, state: str = "approved", env_name: str = "ui-e2e-after-approval", login: str = "ajoe734") -> dict[str, object]:
+            return {
+                "state": state, "user": {"login": login},
+                "environments": [{"name": env_name}],
+            }
+
+        scope_block = job_block(CI, "scope")
+        self.assertLess(
+            scope_block.index("      - id: gate\n"),
+            scope_block.index("      - uses: actions/checkout@v4"),
+            "ci.yml scope must evaluate id: gate before checkout and unit tests",
+        )
+
+        cancelled_bridge_jobs = {
+            8101: [{
+                "name": "Await local approval (transition bridge)",
+                "status": "completed",
+                "conclusion": "success",
+                "started_at": "2026-12-26T17:16:00Z",
+            }],
+        }
+        cases = (
+            ("no_approval", sha1, "org/repo", [], [], None, None, None, None, None, False, None, 0, "false", "false"),
+            ("approved_same_sha", sha1, "org/repo", approved_sha1, [], None, None, None, None, None, False, None, 0, "true", "true"),
+            ("approved_sha1_head_sha2_race", sha2, "org/repo", approved_sha1, [], None, None, None, None, None, False, None, 0, "false", "false"),
+            ("changes_requested_supersedes", sha1, "org/repo", approved_then_changes, [], None, None, None, None, None, False, None, 0, "false", "false"),
+            ("untrusted_review", sha1, "org/repo", untrusted_review, [], None, None, None, None, None, False, None, 0, "false", "false"),
+            ("trusted_attest_same_sha", sha1, "org/repo", [], trusted_attest_sha1, None, None, None, None, None, False, None, 0, "true", "true"),
+            ("attest_sha1_head_sha2_race", sha2, "org/repo", [], trusted_attest_sha1, None, None, None, None, None, False, None, 0, "false", "false"),
+            ("attest_revoked", sha1, "org/repo", [], revoked_attest_sha1, None, None, None, None, None, False, None, 0, "false", "false"),
+            ("attest_fork_rejected", sha1, "fork/repo", [], trusted_attest_sha1, None, None, None, None, None, False, None, 0, "false", "false"),
+            ("attest_untrusted_author", sha1, "org/repo", [], untrusted_attest_sha1, None, None, None, None, None, False, None, 0, "false", "false"),
+            ("attest_blocked_by_changes_req", sha1, "org/repo", approved_then_changes, trusted_attest_sha1, None, None, None, None, None, False, None, 0, "false", "false"),
+            ("bridge_approved_same_sha", sha1, "org/repo", [], [], [make_integ_run()], {8101: [make_approval()]}, None, 9301, "2026-12-26T17:19:00Z", False, None, 0, "true", "true"),
+            ("bridge_still_waiting", sha1, "org/repo", [], [], [make_integ_run(status="waiting", conclusion=None)], {8101: [make_approval()]}, None, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
+            ("bridge_still_in_progress", sha1, "org/repo", [], [], [make_integ_run(status="in_progress", conclusion=None)], {8101: [make_approval()]}, None, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
+            ("bridge_failed", sha1, "org/repo", [], [], [make_integ_run(status="completed", conclusion="failure")], {8101: [make_approval()]}, None, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
+            ("bridge_same_ready_newer_or_equal_id", sha1, "org/repo", [], [], [make_integ_run(rid=9500)], {9500: [make_approval()]}, None, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
+            ("bridge_same_ready_completed_after_current_created", sha1, "org/repo", [], [], [make_integ_run(rid=9300, updated_at="2026-12-26T17:18:00Z")], {9300: [make_approval()]}, None, 9301, "2026-12-26T17:15:00Z", False, None, 0, "false", "false"),
+            ("bridge_cancelled_after_bridge_started_before_current", sha1, "org/repo", [], [], [make_integ_run(status="completed", conclusion="cancelled")], {8101: [make_approval()]}, cancelled_bridge_jobs, 9301, "2026-12-26T17:19:00Z", False, None, 0, "true", "true"),
+            ("bridge_cancelled_without_bridge_job_start", sha1, "org/repo", [], [], [make_integ_run(status="completed", conclusion="cancelled")], {8101: [make_approval()]}, {8101: []}, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
+            ("bridge_missing_timestamps", sha1, "org/repo", [], [], [make_integ_run(updated_at=None)], {8101: [make_approval()]}, None, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
+            ("bridge_wrong_pr", sha1, "org/repo", [], [], [make_integ_run(pr=9999)], {8101: [make_approval()]}, None, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
+            ("bridge_sha1_head_sha2_race", sha2, "org/repo", [], [], [make_integ_run(sha=sha1)], {8101: [make_approval()]}, None, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
+            ("bridge_wrong_workflow", sha1, "org/repo", [], [], [make_integ_run(path=".github/workflows/other.yml", name="Other")], {8101: [make_approval()]}, None, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
+            ("bridge_wrong_environment", sha1, "org/repo", [], [], [make_integ_run()], {8101: [make_approval(env_name="other-env")]}, None, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
+            ("bridge_rejected", sha1, "org/repo", [], [], [make_integ_run()], {8101: [make_approval(state="rejected")]}, None, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
+            ("bridge_fork_rejected", sha1, "fork/repo", [], [], [make_integ_run()], {8101: [make_approval()]}, None, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
+            ("bridge_blocked_by_changes_req", sha1, "org/repo", approved_then_changes, [], [make_integ_run()], {8101: [make_approval()]}, None, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
+            ("bridge_blocked_by_revoked_attest", sha1, "org/repo", [], revoked_attest_sha1, [make_integ_run()], {8101: [make_approval()]}, None, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
+            ("bridge_empty_approvals_unapproved", sha1, "org/repo", [], [], [make_integ_run()], {8101: []}, None, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
+            ("gh_api_failure_fails_gate_explicitly", sha1, "org/repo", [], [], None, None, None, None, None, True, None, 1, None, None),
+            ("malformed_json_fails_gate_explicitly", sha1, "org/repo", [], [], None, None, None, None, None, False, "{not-json", 1, None, None),
+        )
+        for workflow in ("ci.yml", "ci-integ.yml"):
+            for label, head_sha, head_repo, reviews, comments, wf_runs, approvals, r_jobs, r_id, r_created, gh_fail, raw, expect_rc, exp_full, exp_auth in cases:
+                with self.subTest(workflow=workflow, case=label):
+                    out = run_workflow_gate(
+                        workflow,
+                        event_name="pull_request",
+                        event_action="ready_for_review",
+                        base_ref="dev",
+                        pr_draft=False,
+                        pr_number=4799,
+                        head_sha=head_sha,
+                        head_repo=head_repo,
+                        repo="org/repo",
+                        reviews=reviews,
+                        comments=comments,
+                        workflow_runs=wf_runs,
+                        run_approvals=approvals,
+                        run_jobs=r_jobs,
+                        run_id=r_id,
+                        run_created_at=r_created,
+                        gh_fail=gh_fail,
+                        gh_raw_output=raw,
+                        expect_rc=expect_rc,
+                    )
+                    if expect_rc == 0:
+                        self.assertEqual(out.get("run_full_ci"), exp_full)
+                        self.assertEqual(out.get("approval_verified"), exp_auth)
+                    else:
+                        self.assertIn("approval query error:", out.get("_stderr", ""))
+
+        # Gate query failure (run_full_ci == '') must keep REQUIRED check names
+        # (never draft names) and fail closed in both aggregate scripts.
+        gate_fail_ctx = {
+            "github.event_name": "pull_request",
+            "github.event.action": "ready_for_review",
+            "github.base_ref": "dev",
+            "github.event.pull_request.draft": False,
+            "needs.scope.outputs.run_full_ci": "",
+            "needs.candidate.outputs.run_full_ci": "",
+        }
+        for job, (required_name, _) in REQUIRED_CHECK_SPECS.items():
+            self.assertEqual(expression(scalar(job_block(CI, job), "name", 4), gate_fail_ctx), required_name)
+        self.assertEqual(expression(scalar(job_block(INTEG, "ci-integ"), "name", 4), gate_fail_ctx), "ci-integ")
+
+        smoke_script = step_block(job_block(CI, "smoke-acceptance"), "Aggregate scoped smoke gate").split("        run: |\n", 1)[1]
+        smoke_res = subprocess.run(
+            ["bash", "-e", "-c", smoke_script], capture_output=True, text=True,
+            env={
+                **os.environ, "SCOPE_RESULT": "failure", "RUN_FULL_CI": "",
+                "APPROVAL_VERIFIED": "", "EVENT_NAME": "pull_request",
+                "EVENT_ACTION": "ready_for_review", "BASE_REF": "dev",
+                "PR_DRAFT": "false", "PRODUCT_REQUIRED": "true",
+                "PRODUCT_SMOKE_RESULT": "skipped",
+            },
+        )
+        self.assertNotEqual(smoke_res.returncode, 0)
+
+        integ_script = step_block(job_block(INTEG, "ci-integ"), "Aggregate").split("        run: |\n", 1)[1]
+        integ_vals = {key: "skipped" for key in re.findall(r"\$\{\{ ([\w.-]+) \}\}", integ_script)}
+        integ_vals.update({
+            "needs.candidate.result": "failure",
+            "needs.candidate.outputs.run_full_ci": "",
+            "needs.candidate.outputs.approval_verified": "",
+            "github.event_name": "pull_request",
+            "github.event.action": "ready_for_review",
+            "github.event.pull_request.draft": "false",
+        })
+        integ_rendered = re.sub(r"\$\{\{ ([\w.-]+) \}\}", lambda m: integ_vals[m.group(1)], integ_script)
+        integ_res = subprocess.run(["bash", "-e", "-c", integ_rendered], capture_output=True, text=True)
+        self.assertNotEqual(integ_res.returncode, 0)
+
+    def test_manual_dispatch_supports_dev_base_expected_sha_and_postgis_voice_audio(self) -> None:
+        self.assertIn("base_ref:", CI)
+        self.assertIn("expected_sha:", CI)
+        for option in ("- main", "- dev"):
+            self.assertIn(option, CI.split("workflow_dispatch:", 1)[1].split("permissions:", 1)[0])
+
+        head_sha = "c" * 40
+        other_sha = "d" * 40
+        # ci.yml expected_sha check + ci-integ.yml 40-hex inputs.ref check.
+        self.assertEqual(
+            run_workflow_gate("ci.yml", event_name="workflow_dispatch", github_sha=head_sha, expected_sha=head_sha)["run_full_ci"],
+            "true",
+        )
+        self.assertEqual(
+            run_workflow_gate("ci.yml", event_name="workflow_dispatch", github_sha=head_sha, expected_sha="")["run_full_ci"],
+            "true",
+        )
+        run_workflow_gate("ci.yml", event_name="workflow_dispatch", github_sha=head_sha, expected_sha=other_sha, expect_rc=1)
+        run_workflow_gate("ci.yml", event_name="workflow_dispatch", github_sha=head_sha, expected_sha="not-a-sha", expect_rc=1)
+        self.assertEqual(
+            run_workflow_gate("ci-integ.yml", event_name="workflow_dispatch", github_sha=head_sha, input_ref="dev")["run_full_ci"],
+            "true",
+        )
+        self.assertEqual(
+            run_workflow_gate("ci-integ.yml", event_name="workflow_dispatch", github_sha=head_sha, input_ref=head_sha)["run_full_ci"],
+            "true",
+        )
+        run_workflow_gate("ci-integ.yml", event_name="workflow_dispatch", github_sha=head_sha, input_ref=other_sha, expect_rc=1)
+
+        # Base selection in commit-trailers, canonical-consistency, and runtime-mirror-guard.
+        for job_name, step_name, expected_key in (
+            ("commit-trailers", "Determine base ref + auto-publish exception", "base=origin/"),
+            ("runtime-mirror-guard", "Determine base ref", "ref=origin/"),
+        ):
+            script = step_block(job_block(CI, job_name), step_name).split("        run: |\n", 1)[1]
+            script_body = "\n".join(line[10:] for line in script.splitlines() if line.startswith("          ") or not line.strip())
+            for pr_base, input_base, want_base, want_rc in (
+                ("", "dev", "dev", 0),
+                ("", "main", "main", 0),
+                ("", "", "main", 0),
+                ("dev", "main", "dev", 0),
+                ("", "bad-ref", "", 1),
+            ):
+                with self.subTest(job=job_name, pr_base=pr_base, input_base=input_base), tempfile.TemporaryDirectory() as tmp:
+                    out_file = Path(tmp) / "out"
+                    rendered = (
+                        script_body
+                        .replace("${{ github.event.pull_request.base.ref || inputs.base_ref || 'main' }}", pr_base or input_base or "main")
+                        .replace("${{ github.event.pull_request.number }}", "")
+                    )
+                    res = subprocess.run(
+                        ["bash", "-e", "-c", rendered],
+                        capture_output=True, text=True,
+                        env={**os.environ, "GITHUB_OUTPUT": str(out_file)},
+                    )
+                    self.assertEqual(res.returncode, want_rc, res.stdout + res.stderr)
+                    if want_rc == 0:
+                        text = out_file.read_text(encoding="utf-8")
+                        self.assertIn(f"base_ref={want_base}", text)
+                        self.assertIn(f"{expected_key}{want_base}", text)
+
+        canon_step = step_block(job_block(CI, "canonical-consistency"), "Check what this change asserts against what is there")
+        self.assertIn("${{ github.event.pull_request.base.ref || inputs.base_ref || 'main' }}", canon_step)
+        self.assertIn('main|dev) ;;', canon_step)
+
+        # PostGIS voice-audio-d1 + scope check + smoke-acceptance gate run on workflow_dispatch AND PRs.
+        va_step_if = scalar(step_block(job_block(CI, "scope"), "Check PR head for the voice audio API DB module"), "if", 8)
+        va_job_if = scalar(job_block(CI, "voice-audio-d1"), "if", 4)
+        va_smoke_if = scalar(step_block(job_block(CI, "smoke-acceptance"), "Require isolated voice audio D1 when the PR head has the module"), "if", 8)
+        for event, run_full, present, expect_step, expect_job, expect_smoke in (
+            ("workflow_dispatch", "true", "true", True, True, True),
+            ("workflow_dispatch", "true", "false", True, False, True),
+            ("pull_request", "true", "true", True, True, True),
+            ("pull_request", "false", "true", True, False, False),
+            ("push", "true", "true", False, False, False),
+        ):
+            ctx = {
+                "github.event_name": event,
+                "needs.scope.outputs.run_full_ci": run_full,
+                "needs.scope.outputs.voice_audio_api_db": present,
+            }
+            with self.subTest(event=event, run_full=run_full, present=present):
+                self.assertEqual(bool(expression(va_step_if, ctx)), expect_step)
+                self.assertEqual(bool(expression(va_job_if, ctx)), expect_job)
+                self.assertEqual(bool(expression(va_smoke_if, ctx)), expect_smoke)
+        va_job = job_block(CI, "voice-audio-d1")
+        self.assertIn("PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}", va_job)
+        self.assertIn("ref: ${{ github.event.pull_request.head.sha || github.sha }}", va_job)
+
+    def test_workspace_package_deduplication_preserves_full_coverage(self) -> None:
+        ci_fast = job_block(CI, "product_fast_checks")
+        integ_typecheck = job_block(INTEG, "typecheck")
+        self.assertNotIn("continue-on-error", integ_typecheck)
+        self.assertIn("--maxWorkers=1", integ_typecheck)
+        for pkg in DELEGATED_WORKSPACE_PACKAGES:
+            with self.subTest(package=pkg):
+                self.assertIn(pkg, integ_typecheck)
+        agency_step = step_block(ci_fast, "Agency portal unit tests")
+        ws_step = step_block(ci_fast, "Run existing workspace package unit tests")
+        for event, base, expected in (("pull_request", "dev", False),
+                                      ("pull_request", "main", True),
+                                      ("push", "", True),
+                                      ("workflow_dispatch", "", True)):
+            ctx = {"github.event_name": event, "github.base_ref": base}
+            with self.subTest(event=event, base=base):
+                self.assertEqual(enabled(agency_step, 8, ctx), expected)
+                self.assertEqual(enabled(ws_step, 8, ctx), expected)
+        # Bank console (strict vitest without --passWithNoTests) and native
+        # passenger (typecheck + artifact consumed by product_smoke_acceptance)
+        # stay enabled in ci.yml.
+        bank_step = step_block(ci_fast, "Bank console unit tests")
+        native_step = step_block(ci_fast, "Native passenger App typecheck and unit tests")
+        ready_dev = {"github.event_name": "pull_request", "github.base_ref": "dev"}
+        self.assertTrue(enabled(bank_step, 8, ready_dev))
+        self.assertTrue(enabled(native_step, 8, ready_dev))
+
     def test_integration_owner_runs_the_same_static_commands(self) -> None:
         for job, command in {
             "lint": "pnpm run lint", "typecheck": "pnpm run typecheck",
@@ -123,57 +820,506 @@ class StaticCheckOwnershipTests(unittest.TestCase):
 
     def test_required_integration_aggregate_rejects_each_failed_static_check(self) -> None:
         block = job_block(INTEG, "ci-integ")
+        self.assertEqual(scalar(block, "if", 4), "always()")
         script = step_block(block, "Aggregate").split("        run: |\n", 1)[1]
         # Exercise the actual aggregate shell, including its handling of a
         # failed static job, instead of merely checking that needs lists it.
         for failed in (None, "lint", "typecheck", "i18n-guard", "dependency-security", "repo-classification"):
-            values = {key: "success" for key in re.findall(r"\$\{\{ (needs\.[\w.-]+) \}\}", script)}
+            values = {key: "success" for key in re.findall(r"\$\{\{ ([\w.-]+) \}\}", script)}
             values.update({
                 "needs.candidate.outputs.run_full_ci": "true",
+                "needs.candidate.outputs.approval_verified": "true",
                 "needs.changes.outputs.product": "true",
                 "needs.changes.outputs.orchestrator": "false",
                 "needs.changes.outputs.scope": "product",
+                "github.event_name": "pull_request",
+                "github.event.action": "ready_for_review",
+                "github.event.pull_request.draft": "false",
             })
             if failed:
                 values[f"needs.{failed}.result"] = "failure"
-            rendered = re.sub(r"\$\{\{ (needs\.[\w.-]+) \}\}", lambda m: values[m.group(1)], script)
+            rendered = re.sub(r"\$\{\{ ([\w.-]+) \}\}", lambda m: values[m.group(1)], script)
             with self.subTest(failed=failed):
                 result = subprocess.run(["bash", "-e", "-c", rendered], capture_output=True, text=True)
                 self.assertEqual(result.returncode == 0, failed is None, result.stdout + result.stderr)
 
-    def test_draft_checkpoint_never_reports_the_required_integration_name(self) -> None:
-        # A draft's ci-integ exits 0 without running the suite.
-        name = scalar(job_block(INTEG, "ci-integ"), "name", 4)
-        for draft, expected in ((True, "ci-integ (draft checkpoint)"),
-                                (False, "ci-integ"),
-                                (None, "ci-integ")):  # push and dispatch have no PR
-            with self.subTest(draft=draft):
-                self.assertEqual(
-                    expression(name, {"github.event.pull_request.draft": draft}), expected)
+    def test_required_aggregates_fail_closed_when_full_ci_skipped_on_non_draft(self) -> None:
+        integ_block = job_block(INTEG, "ci-integ")
+        self.assertEqual(scalar(integ_block, "if", 4), "always()")
+        integ_script = step_block(integ_block, "Aggregate").split("        run: |\n", 1)[1]
+        for event, action, draft, run_full_ci, approval_verified, should_pass in (
+            ("pull_request", "opened", "true", "false", "false", True),
+            ("pull_request", "opened", "false", "false", "false", True),
+            ("pull_request", "synchronize", "false", "false", "false", True),
+            ("pull_request", "reopened", "false", "false", "false", True),
+            ("pull_request", "ready_for_review", "false", "false", "false", True),
+            ("pull_request", "ready_for_review", "false", "false", "true", False),
+            ("push", "", "", "false", "not_applicable", False),
+            ("workflow_dispatch", "", "", "false", "not_applicable", False),
+            ("pull_request", "ready_for_review", "false", "", "false", False),
+        ):
+            values = {key: "success" for key in re.findall(r"\$\{\{ ([\w.-]+) \}\}", integ_script)}
+            values.update({
+                "needs.candidate.outputs.run_full_ci": run_full_ci,
+                "needs.candidate.outputs.approval_verified": approval_verified,
+                "needs.changes.outputs.product": "true",
+                "needs.changes.outputs.orchestrator": "false",
+                "needs.changes.outputs.scope": "product",
+                "github.event_name": event,
+                "github.event.action": action,
+                "github.event.pull_request.draft": draft,
+            })
+            rendered = re.sub(r"\$\{\{ ([\w.-]+) \}\}", lambda m: values[m.group(1)], integ_script)
+            with self.subTest(workflow="ci-integ", event=event, action=action, draft=draft,
+                              run_full_ci=run_full_ci, approval_verified=approval_verified):
+                result = subprocess.run(["bash", "-e", "-c", rendered], capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0, should_pass, result.stdout + result.stderr)
 
-    def test_only_ui_e2e_jobs_wait_for_review_approval_and_only_on_pull_requests(self) -> None:
+        smoke_block = job_block(CI, "smoke-acceptance")
+        self.assertEqual(scalar(smoke_block, "if", 4), "always()")
+        smoke_script = step_block(smoke_block, "Aggregate scoped smoke gate").split("        run: |\n", 1)[1]
+        for event, action, base_ref, draft, run_full_ci, approval_verified, smoke_result, should_pass in (
+            ("pull_request", "opened", "dev", "true", "false", "false", "skipped", True),
+            ("pull_request", "opened", "dev", "false", "false", "false", "skipped", True),
+            ("pull_request", "synchronize", "dev", "false", "false", "false", "skipped", True),
+            ("pull_request", "reopened", "dev", "false", "false", "false", "skipped", True),
+            ("pull_request", "ready_for_review", "dev", "false", "false", "false", "skipped", True),
+            ("pull_request", "ready_for_review", "dev", "false", "false", "true", "skipped", False),
+            ("pull_request", "opened", "main", "false", "false", "not_applicable", "skipped", False),
+            ("pull_request", "reopened", "main", "false", "false", "not_applicable", "skipped", False),
+            ("pull_request", "synchronize", "main", "false", "false", "not_applicable", "skipped", False),
+            ("push", "", "main", "", "false", "not_applicable", "skipped", False),
+            ("workflow_dispatch", "", "dev", "", "false", "not_applicable", "skipped", False),
+            ("pull_request", "ready_for_review", "dev", "false", "", "false", "skipped", False),
+            ("pull_request", "ready_for_review", "dev", "false", "true", "true", "cancelled", False),
+            ("pull_request", "ready_for_review", "dev", "false", "true", "true", "skipped", False),
+            ("pull_request", "ready_for_review", "dev", "false", "true", "true", "failure", False),
+            ("pull_request", "ready_for_review", "dev", "false", "true", "true", "success", True),
+        ):
+            env = {
+                **os.environ,
+                "SCOPE_RESULT": "success",
+                "RUN_FULL_CI": run_full_ci,
+                "APPROVAL_VERIFIED": approval_verified,
+                "EVENT_NAME": event,
+                "EVENT_ACTION": action,
+                "BASE_REF": base_ref,
+                "PR_DRAFT": draft,
+                "PRODUCT_REQUIRED": "true",
+                "PRODUCT_SMOKE_RESULT": smoke_result,
+            }
+            with self.subTest(workflow="ci.yml", event=event, action=action, base=base_ref, draft=draft,
+                              run_full_ci=run_full_ci, approval_verified=approval_verified, smoke_result=smoke_result):
+                result = subprocess.run(["bash", "-e", "-c", smoke_script], capture_output=True, text=True, env=env)
+                self.assertEqual(result.returncode == 0, should_pass, result.stdout + result.stderr)
+
+    def test_draft_checkpoint_never_reports_the_required_integration_name(self) -> None:
+        # Draft and unapproved dev PR runs exit 0 without running the suite.
+        name = scalar(job_block(INTEG, "ci-integ"), "name", 4)
+        for event, action, draft, run_full_ci, expected in (
+            ("pull_request", "opened", True, "false", "ci-integ (draft checkpoint)"),
+            ("pull_request", "opened", False, "false", "ci-integ (draft checkpoint)"),
+            ("pull_request", "synchronize", False, "false", "ci-integ (draft checkpoint)"),
+            ("pull_request", "reopened", False, "false", "ci-integ (draft checkpoint)"),
+            ("pull_request", "ready_for_review", False, "false", "ci-integ (draft checkpoint)"),
+            ("pull_request", "ready_for_review", False, "true", "ci-integ"),
+            ("push", "", None, "true", "ci-integ"),
+            ("workflow_dispatch", "", None, "true", "ci-integ"),
+        ):
+            ctx = {
+                "github.event_name": event,
+                "github.event.action": action,
+                "github.event.pull_request.draft": draft,
+                "needs.candidate.outputs.run_full_ci": run_full_ci,
+            }
+            with self.subTest(event=event, action=action, draft=draft, run_full_ci=run_full_ci):
+                self.assertEqual(expression(name, ctx), expected)
+
+    def test_ui_e2e_jobs_gate_on_post_approval_full_ci_without_double_wait(self) -> None:
         ui_jobs = re.findall(r"^  (ui-[\w-]+):$", INTEG, re.MULTILINE)
         self.assertEqual(len(ui_jobs), 4)
-        self.assertEqual(INTEG.count("ui-e2e-after-approval' ||"), len(ui_jobs))
+        self.assertNotIn("environment: ${{ github.event_name == 'pull_request' && 'ui-e2e-after-approval'", INTEG)
         for job in ui_jobs:
-            environment = scalar(job_block(INTEG, job), "environment", 4)
-            for event, expected in (("pull_request", UI_E2E_ENVIRONMENT),
-                                    ("push", ""), ("workflow_dispatch", "")):
-                with self.subTest(job=job, event=event):
-                    self.assertEqual(expression(environment, {"github.event_name": event}), expected)
+            block = job_block(INTEG, job)
+            self.assertIn("needs.candidate.outputs.run_full_ci == 'true' && needs.changes.outputs.e2e == 'true'", block)
+            self.assertNotIn(UI_E2E_ENVIRONMENT, block)
             # The required check must not pass while these jobs are waiting.
             self.assertIn(job, job_block(INTEG, "e2e").split("runs-on:", 1)[0])
         self.assertIn("e2e", job_block(INTEG, "ci-integ").split("runs-on:", 1)[0])
 
     def test_required_names_and_environment_distinct_suites_remain(self) -> None:
-        for job, name in (("commit-trailers", "Commit trailers"),
-                          ("runtime-mirror-guard", "Runtime mirror guard"),
-                          ("smoke-acceptance", "Smoke acceptance")):
-            self.assertEqual(scalar(job_block(CI, job), "name", 4), name)
+        for job, (required_name, draft_name) in REQUIRED_CHECK_SPECS.items():
+            expr = scalar(job_block(CI, job), "name", 4)
+            for event, action, base_ref, draft, run_full_ci, expected in (
+                ("pull_request", "opened", "dev", True, "false", draft_name),
+                ("pull_request", "opened", "dev", False, "false", draft_name),
+                ("pull_request", "synchronize", "dev", False, "false", draft_name),
+                ("pull_request", "reopened", "dev", False, "false", draft_name),
+                ("pull_request", "ready_for_review", "dev", False, "false", draft_name),
+                ("pull_request", "ready_for_review", "dev", False, "true", required_name),
+                ("pull_request", "opened", "main", False, "true", required_name),
+                ("pull_request", "reopened", "main", False, "true", required_name),
+                ("pull_request", "synchronize", "main", False, "true", required_name),
+                ("pull_request", "ready_for_review", "main", False, "true", required_name),
+                ("push", "", "main", None, "true", required_name),
+                ("workflow_dispatch", "", "dev", None, "true", required_name),
+            ):
+                ctx = {
+                    "github.event_name": event,
+                    "github.event.action": action,
+                    "github.base_ref": base_ref,
+                    "github.event.pull_request.draft": draft,
+                    "needs.scope.outputs.run_full_ci": run_full_ci,
+                }
+                with self.subTest(job=job, event=event, action=action, base=base_ref, draft=draft, run_full_ci=run_full_ci):
+                    self.assertEqual(expression(expr, ctx), expected)
         for workflow, jobs in ((CI, ("product_root_unit", "product_api_unit", "product_smoke_acceptance")),
                                (INTEG, ("unit-image", "unit-shard", "unit", "integration", "iam-negative-matrix", "ci-integ"))):
             for job in jobs:
                 self.assertTrue(job_block(workflow, job))
+
+    def test_unapproved_ready_dev_pr_event_converts_pr_back_to_draft_safely(self) -> None:
+        self.assertIn("permissions:\n  contents: read\n", INTEG)
+        candidate = job_block(INTEG, "candidate")
+        self.assertIn("      actions: read\n", candidate)
+        self.assertIn("      pull-requests: write\n", candidate)
+        self.assertIn("      issues: read\n", candidate)
+        self.assertNotIn("actions/checkout", candidate)
+        step = step_block(candidate, "Return ready dev PR to draft on unapproved PR event")
+        cond = scalar(step, "if", 8)
+        for event, action, draft, run_full_ci, head_repo, expected in (
+            ("pull_request", "opened", False, "false", "org/repo", True),
+            ("pull_request", "synchronize", False, "false", "org/repo", True),
+            ("pull_request", "reopened", False, "false", "org/repo", True),
+            ("pull_request", "ready_for_review", False, "false", "org/repo", False),
+            ("pull_request", "ready_for_review", False, "", "org/repo", False),
+            ("pull_request", "ready_for_review", False, "true", "org/repo", False),
+            ("pull_request", "opened", True, "false", "org/repo", False),
+            ("pull_request", "synchronize", True, "false", "org/repo", False),
+            ("pull_request", "reopened", True, "false", "org/repo", False),
+            ("pull_request", "opened", False, "false", "fork/repo", False),
+            ("pull_request", "synchronize", False, "false", "fork/repo", False),
+            ("pull_request", "reopened", False, "false", "fork/repo", False),
+            ("pull_request", "ready_for_review", False, "false", "fork/repo", False),
+            ("push", "", False, "true", "org/repo", False),
+            ("workflow_dispatch", "", False, "true", "org/repo", False),
+        ):
+            ctx = {
+                "github.event_name": event,
+                "github.event.action": action,
+                "github.event.pull_request.draft": draft,
+                "steps.gate.outputs.run_full_ci": run_full_ci,
+                "github.event.pull_request.head.repo.full_name": head_repo,
+                "github.repository": "org/repo",
+            }
+            with self.subTest(event=event, action=action, draft=draft, run_full_ci=run_full_ci, head_repo=head_repo):
+                self.assertEqual(bool(expression(cond, ctx)), expected)
+
+        run_lines = step.split("        run: |\n", 1)[1].splitlines()
+        script_lines = []
+        for line in run_lines:
+            if line and not line.startswith("          "):
+                break
+            script_lines.append(line[10:])
+        script = "\n".join(script_lines)
+        head_sha = "a" * 40
+        moved_sha = "b" * 40
+        for label, state, is_draft, actual_sha, expect_mutation in (
+            ("ready_same_head", "OPEN", False, head_sha, True),
+            ("already_draft", "OPEN", True, head_sha, False),
+            ("head_moved", "OPEN", False, moved_sha, False),
+            ("closed_pr", "CLOSED", False, head_sha, False),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory(prefix="sync-undo-") as tmp:
+                log_path = Path(tmp) / "gh.log"
+                gh_bin = Path(tmp) / "gh"
+                draft_json = "true" if is_draft else "false"
+                gh_bin.write_text(
+                    f"#!/usr/bin/env bash\n"
+                    f"echo \"$*\" >> {log_path}\n"
+                    f"if [ \"$1\" = \"pr\" ] && [ \"$2\" = \"view\" ]; then\n"
+                    f"  printf '{{\"state\":\"{state}\",\"isDraft\":{draft_json},\"headRefOid\":\"{actual_sha}\"}}'\n"
+                    f"  exit 0\n"
+                    f"fi\n"
+                    f"if [ \"$1\" = \"api\" ] && [ \"$2\" = \"graphql\" ]; then\n"
+                    f"  printf '{{\"data\":{{\"convertPullRequestToDraft\":{{\"pullRequest\":{{\"isDraft\":true}}}}}}}}'\n"
+                    f"  exit 0\n"
+                    f"fi\n"
+                    f"exit 9\n",
+                    encoding="utf-8",
+                )
+                gh_bin.chmod(0o755)
+                env = {
+                    **os.environ,
+                    "PATH": f"{tmp}:{os.environ['PATH']}",
+                    "GH_TOKEN": "stub-token",
+                    "EVENT_ACTION": "opened",
+                    "PR_NUMBER": "4799",
+                    "PR_NODE_ID": "PR_node_4799",
+                    "EXPECTED_HEAD_SHA": head_sha,
+                    "REPO": "org/repo",
+                }
+                result = subprocess.run(["bash", "-e", "-c", script], capture_output=True, text=True, env=env)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                calls = log_path.read_text(encoding="utf-8")
+                self.assertEqual("convertPullRequestToDraft" in calls, expect_mutation, calls)
+
+        # approval-bridge transition job handles ready_for_review cleanly without
+        # blocking `ci-integ (draft checkpoint)` or gating `ui-*-e2e` jobs.
+        bridge = job_block(INTEG, "approval-bridge")
+        self.assertIn("    environment: ui-e2e-after-approval\n", bridge)
+        self.assertIn("    timeout-minutes: 10\n", bridge)
+        self.assertIn("      actions: read\n", bridge)
+        self.assertIn("      contents: read\n", bridge)
+        self.assertIn("      pull-requests: write\n", bridge)
+        self.assertNotIn("actions/checkout", bridge)
+        self.assertNotIn("approval-bridge", job_block(INTEG, "ci-integ").split("runs-on:", 1)[0])
+        bridge_if = scalar(bridge, "if", 4)
+        for event, action, draft, run_full_ci, head_repo, expected in (
+            ("pull_request", "ready_for_review", False, "false", "org/repo", True),
+            ("pull_request", "ready_for_review", False, "", "org/repo", False),
+            ("pull_request", "ready_for_review", False, "true", "org/repo", False),
+            ("pull_request", "synchronize", False, "false", "org/repo", False),
+            ("pull_request", "ready_for_review", True, "false", "org/repo", False),
+            ("pull_request", "ready_for_review", False, "false", "fork/repo", False),
+        ):
+            ctx = {
+                "github.event_name": event,
+                "github.event.action": action,
+                "github.event.pull_request.draft": draft,
+                "needs.candidate.outputs.run_full_ci": run_full_ci,
+                "github.event.pull_request.head.repo.full_name": head_repo,
+                "github.repository": "org/repo",
+            }
+            with self.subTest(bridge_if=True, event=event, action=action, draft=draft, run_full_ci=run_full_ci, head_repo=head_repo):
+                self.assertEqual(bool(expression(bridge_if, ctx)), expected)
+
+        bridge_step = step_block(bridge, "Return ready dev PR to draft after transition bridge approval")
+        bridge_run_lines = bridge_step.split("        run: |\n", 1)[1].splitlines()
+        bridge_script_lines = []
+        for line in bridge_run_lines:
+            if line and not line.startswith("          "):
+                break
+            bridge_script_lines.append(line[10:])
+        bridge_script = "\n".join(bridge_script_lines)
+        approved_json = '[[{"state":"approved","user":{"login":"ajoe734"},"environments":[{"name":"ui-e2e-after-approval"}]}]]'
+        for label, approvals_json, state, is_draft, actual_sha, expect_mutation, expect_msg in (
+            ("bridge_approved", approved_json, "OPEN", False, head_sha, True, "bridge_state=approved"),
+            ("bridge_unapproved", "[[]]", "OPEN", False, head_sha, False, "bridge_state=unapproved"),
+            ("bridge_already_draft", approved_json, "OPEN", True, head_sha, False, "Skipping draft conversion"),
+            ("bridge_head_moved", approved_json, "OPEN", False, moved_sha, False, "Skipping draft conversion"),
+            ("bridge_closed_pr", approved_json, "CLOSED", False, head_sha, False, "Skipping draft conversion"),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory(prefix="bridge-undo-") as tmp:
+                log_path = Path(tmp) / "gh.log"
+                approvals_path = Path(tmp) / "approvals.json"
+                approvals_path.write_text(approvals_json, encoding="utf-8")
+                gh_bin = Path(tmp) / "gh"
+                draft_json = "true" if is_draft else "false"
+                gh_bin.write_text(
+                    f"#!/usr/bin/env bash\n"
+                    f"echo \"$*\" >> {log_path}\n"
+                    f"if [ \"$1\" = \"api\" ] && [[ \"$2\" == */approvals ]]; then\n"
+                    f"  cat {approvals_path}\n"
+                    f"  exit 0\n"
+                    f"fi\n"
+                    f"if [ \"$1\" = \"pr\" ] && [ \"$2\" = \"view\" ]; then\n"
+                    f"  printf '{{\"state\":\"{state}\",\"isDraft\":{draft_json},\"headRefOid\":\"{actual_sha}\"}}'\n"
+                    f"  exit 0\n"
+                    f"fi\n"
+                    f"if [ \"$1\" = \"api\" ] && [ \"$2\" = \"graphql\" ]; then\n"
+                    f"  printf '{{\"data\":{{\"convertPullRequestToDraft\":{{\"pullRequest\":{{\"isDraft\":true}}}}}}}}'\n"
+                    f"  exit 0\n"
+                    f"fi\n"
+                    f"exit 9\n",
+                    encoding="utf-8",
+                )
+                gh_bin.chmod(0o755)
+                env = {
+                    **os.environ,
+                    "PATH": f"{tmp}:{os.environ['PATH']}",
+                    "GH_TOKEN": "stub-token",
+                    "PR_NUMBER": "4799",
+                    "PR_NODE_ID": "PR_node_4799",
+                    "EXPECTED_HEAD_SHA": head_sha,
+                    "REPO": "org/repo",
+                    "RUN_ID": "8101",
+                }
+                result = subprocess.run(["bash", "-e", "-c", bridge_script], capture_output=True, text=True, env=env)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(expect_msg, result.stdout)
+                calls = log_path.read_text(encoding="utf-8")
+                self.assertEqual("convertPullRequestToDraft" in calls, expect_mutation, calls)
+                if label == "bridge_unapproved":
+                    self.assertEqual(calls.count("/approvals"), 1, calls)
+
+        # Retry, verification, and fail-loud behavior for approval-bridge transient/persistent failures.
+        recovery_cases = (
+            # (label, approvals_mode, view_seq, gql_seq, expect_rc, expect_out, expect_err, expect_gql_calls)
+            (
+                "approvals_503_once_then_approved",
+                "fail_once",
+                [f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}'],
+                [('0', '{"data":{"convertPullRequestToDraft":{"pullRequest":{"isDraft":true}}}}')],
+                0, "bridge_state=approved", "", 1,
+            ),
+            (
+                "approvals_503_persistent_fails_loud",
+                "fail_always",
+                [f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}'],
+                [('0', '{"data":{"convertPullRequestToDraft":{"pullRequest":{"isDraft":true}}}}')],
+                1, "", "::error::", 0,
+            ),
+            (
+                "graphql_fail_once_then_succeeds",
+                "ok",
+                [
+                    f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}',
+                    f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}',
+                ],
+                [
+                    ('1', 'HTTP 503'),
+                    ('0', '{"data":{"convertPullRequestToDraft":{"pullRequest":{"isDraft":true}}}}'),
+                ],
+                0, "Converted ready dev PR #4799 back to draft", "", 2,
+            ),
+            (
+                "graphql_is_draft_false_then_succeeds",
+                "ok",
+                [
+                    f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}',
+                    f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}',
+                ],
+                [
+                    ('0', '{"data":{"convertPullRequestToDraft":{"pullRequest":{"isDraft":false}}}}'),
+                    ('0', '{"data":{"convertPullRequestToDraft":{"pullRequest":{"isDraft":true}}}}'),
+                ],
+                0, "Converted ready dev PR #4799 back to draft", "", 2,
+            ),
+            (
+                "graphql_errors_then_succeeds",
+                "ok",
+                [
+                    f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}',
+                    f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}',
+                ],
+                [
+                    ('0', '{"errors":[{"message":"transient"}]}'),
+                    ('0', '{"data":{"convertPullRequestToDraft":{"pullRequest":{"isDraft":true}}}}'),
+                ],
+                0, "Converted ready dev PR #4799 back to draft", "", 2,
+            ),
+            (
+                "graphql_fail_then_server_already_draft",
+                "ok",
+                [
+                    f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}',
+                    f'{{"state":"OPEN","isDraft":true,"headRefOid":"{head_sha}"}}',
+                ],
+                [('1', 'timeout')],
+                0, "verified on retry attempt 2", "", 1,
+            ),
+            (
+                "graphql_fail_then_head_moved",
+                "ok",
+                [
+                    f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}',
+                    f'{{"state":"OPEN","isDraft":false,"headRefOid":"{moved_sha}"}}',
+                ],
+                [('1', 'timeout')],
+                0, "Skipping draft conversion retry", "", 1,
+            ),
+            (
+                "graphql_fail_persistent_fails_loud",
+                "ok",
+                [
+                    f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}',
+                    f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}',
+                    f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}',
+                    f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}',
+                ],
+                [('1', 'HTTP 503'), ('1', 'HTTP 503'), ('1', 'HTTP 503')],
+                1, "", "::error::Failed to convert approved ready dev PR #4799", 3,
+            ),
+            (
+                "graphql_is_draft_false_persistent_fails_loud",
+                "ok",
+                [
+                    f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}',
+                    f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}',
+                    f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}',
+                    f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}',
+                ],
+                [
+                    ('0', '{"data":{"convertPullRequestToDraft":{"pullRequest":{"isDraft":false}}}}'),
+                    ('0', '{"data":{"convertPullRequestToDraft":{"pullRequest":{"isDraft":false}}}}'),
+                    ('0', '{"data":{"convertPullRequestToDraft":{"pullRequest":{"isDraft":false}}}}'),
+                ],
+                1, "", "did not confirm isDraft=true", 3,
+            ),
+        )
+        for label, app_mode, view_seq, gql_seq, expect_rc, expect_out, expect_err, expect_gql_calls in recovery_cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory(prefix="bridge-retry-") as tmp:
+                tmp_path = Path(tmp)
+                log_path = tmp_path / "gh.log"
+                app_count_path = tmp_path / "app.count"
+                view_count_path = tmp_path / "view.count"
+                gql_count_path = tmp_path / "gql.count"
+                (tmp_path / "approvals.json").write_text(approved_json, encoding="utf-8")
+                for i, payload in enumerate(view_seq):
+                    (tmp_path / f"view_{i}.json").write_text(payload, encoding="utf-8")
+                for i, (rc, payload) in enumerate(gql_seq):
+                    (tmp_path / f"gql_{i}.rc").write_text(rc, encoding="utf-8")
+                    (tmp_path / f"gql_{i}.out").write_text(payload, encoding="utf-8")
+                gh_bin = tmp_path / "gh"
+                gh_bin.write_text(
+                    f"#!/usr/bin/env bash\n"
+                    f"echo \"$*\" >> {log_path}\n"
+                    f"if [ \"$1\" = \"api\" ] && [[ \"$2\" == */approvals ]]; then\n"
+                    f"  n=$(cat {app_count_path} 2>/dev/null || echo 0)\n"
+                    f"  echo $((n + 1)) > {app_count_path}\n"
+                    f"  if [ \"{app_mode}\" = \"fail_always\" ] || ([ \"{app_mode}\" = \"fail_once\" ] && [ \"$n\" -eq 0 ]); then\n"
+                    f"    echo 'HTTP 503' >&2; exit 1\n"
+                    f"  fi\n"
+                    f"  cat {tmp_path}/approvals.json; exit 0\n"
+                    f"fi\n"
+                    f"if [ \"$1\" = \"pr\" ] && [ \"$2\" = \"view\" ]; then\n"
+                    f"  n=$(cat {view_count_path} 2>/dev/null || echo 0)\n"
+                    f"  echo $((n + 1)) > {view_count_path}\n"
+                    f"  f=\"{tmp_path}/view_${{n}}.json\"\n"
+                    f"  if [ ! -f \"$f\" ]; then f=\"{tmp_path}/view_$(( {len(view_seq)} - 1 )).json\"; fi\n"
+                    f"  cat \"$f\"; exit 0\n"
+                    f"fi\n"
+                    f"if [ \"$1\" = \"api\" ] && [ \"$2\" = \"graphql\" ]; then\n"
+                    f"  n=$(cat {gql_count_path} 2>/dev/null || echo 0)\n"
+                    f"  echo $((n + 1)) > {gql_count_path}\n"
+                    f"  rc=$(cat \"{tmp_path}/gql_${{n}}.rc\")\n"
+                    f"  if [ \"$rc\" != \"0\" ]; then cat \"{tmp_path}/gql_${{n}}.out\" >&2; exit \"$rc\"; fi\n"
+                    f"  cat \"{tmp_path}/gql_${{n}}.out\"; exit 0\n"
+                    f"fi\n"
+                    f"exit 9\n",
+                    encoding="utf-8",
+                )
+                gh_bin.chmod(0o755)
+                env = {
+                    **os.environ,
+                    "PATH": f"{tmp}:{os.environ['PATH']}",
+                    "GH_TOKEN": "stub-token",
+                    "PR_NUMBER": "4799",
+                    "PR_NODE_ID": "PR_node_4799",
+                    "EXPECTED_HEAD_SHA": head_sha,
+                    "REPO": "org/repo",
+                    "RUN_ID": "8101",
+                }
+                result = subprocess.run(["bash", "-e", "-c", bridge_script], capture_output=True, text=True, env=env)
+                self.assertEqual(result.returncode, expect_rc, result.stdout + result.stderr)
+                if expect_out:
+                    self.assertIn(expect_out, result.stdout)
+                if expect_err:
+                    self.assertIn(expect_err, result.stderr)
+                    self.assertNotIn("bridge_state=unapproved", result.stdout)
+                calls = log_path.read_text(encoding="utf-8") if log_path.exists() else ""
+                self.assertEqual(calls.count("convertPullRequestToDraft"), expect_gql_calls, calls)
 
 
 class ParallelImageBuildTests(unittest.TestCase):

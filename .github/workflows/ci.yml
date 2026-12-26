@@ -16,14 +16,28 @@ on:
       - "dev"
   push:
     branches: [main]
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: "Target base branch for commit-trailers, canonical-consistency, and runtime-mirror-guard (use dev for a dev candidate; defaults to main)"
+        required: false
+        default: "main"
+        type: choice
+        options:
+          - main
+          - dev
+      expected_sha:
+        description: "Optional full 40-char commit SHA to verify against github.sha before running manual checks"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CI: true
@@ -41,13 +55,297 @@ jobs:
     name: Change scope
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+      issues: read
     outputs:
       scope: ${{ steps.classify.outputs.scope }}
       product: ${{ steps.classify.outputs.product }}
       orchestrator: ${{ steps.classify.outputs.orchestrator }}
       e2e: ${{ steps.classify.outputs.e2e }}
       voice_audio_api_db: ${{ steps.voice-audio-api-db.outputs.present }}
+      run_full_ci: ${{ steps.gate.outputs.run_full_ci }}
+      approval_verified: ${{ steps.gate.outputs.approval_verified }}
     steps:
+      - id: gate
+        name: Determine whether full CI should run
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          BASE_REF: ${{ github.base_ref }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          GITHUB_SHA: ${{ github.sha }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$EXPECTED_SHA" ]; then
+            if ! [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]] || [ "$EXPECTED_SHA" != "$GITHUB_SHA" ]; then
+              echo "::error::Manual dispatch expected_sha ($EXPECTED_SHA) does not match checked-out commit ($GITHUB_SHA)."
+              exit 1
+            fi
+          fi
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "run_full_ci=true" >> "$GITHUB_OUTPUT"
+            echo "approval_verified=not_applicable" >> "$GITHUB_OUTPUT"
+          elif [ "$PR_DRAFT" = "true" ]; then
+            echo "run_full_ci=false" >> "$GITHUB_OUTPUT"
+            echo "approval_verified=false" >> "$GITHUB_OUTPUT"
+            echo "Draft PR head: running fast checks only; full CI starts after same-SHA review approval."
+          elif [ "$BASE_REF" != "dev" ]; then
+            echo "run_full_ci=true" >> "$GITHUB_OUTPUT"
+            echo "approval_verified=not_applicable" >> "$GITHUB_OUTPUT"
+          elif [ "$EVENT_ACTION" != "ready_for_review" ]; then
+            echo "run_full_ci=false" >> "$GITHUB_OUTPUT"
+            echo "approval_verified=false" >> "$GITHUB_OUTPUT"
+            echo "Unapproved non-ready_for_review dev PR event: running fast checks only; full CI starts after same-SHA review approval."
+          else
+            approved="$(python3 - <<'PY'
+          from datetime import datetime
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import time
+          TRUSTED = {"OWNER", "MEMBER", "COLLABORATOR"}
+          MARKER_RE = re.compile(r"<!--\s*pantheon-full-ci-(approval|revoked)\s+pr=([1-9][0-9]*)\s+sha=([0-9a-f]{40})\s*-->")
+          def parse_iso_utc(raw):
+              if not isinstance(raw, str):
+                  return None
+              text = raw.strip()
+              if not text:
+                  return None
+              if text.endswith("Z"):
+                  text = text[:-1] + "+00:00"
+              try:
+                  dt = datetime.fromisoformat(text)
+              except ValueError:
+                  return None
+              if dt.tzinfo is None:
+                  return None
+              return dt
+          def fetch_json(path):
+              last_err = None
+              for attempt in range(2):
+                  proc = subprocess.run(
+                      ["gh", "api", path, "--paginate", "--slurp"],
+                      capture_output=True, text=True, timeout=30, check=False,
+                  )
+                  if proc.returncode == 0:
+                      payload = json.loads(proc.stdout or "[]")
+                      if not isinstance(payload, list):
+                          raise ValueError("expected list")
+                      return payload
+                  last_err = f"gh api failed: {proc.returncode}"
+                  if attempt == 0:
+                      time.sleep(0.05)
+              raise RuntimeError(last_err or "gh api failed")
+          def fetch_object(path):
+              last_err = None
+              for attempt in range(2):
+                  proc = subprocess.run(
+                      ["gh", "api", path],
+                      capture_output=True, text=True, timeout=30, check=False,
+                  )
+                  if proc.returncode == 0:
+                      payload = json.loads(proc.stdout or "{}")
+                      if not isinstance(payload, dict):
+                          raise ValueError("expected object")
+                      return payload
+                  last_err = f"gh api failed: {proc.returncode}"
+                  if attempt == 0:
+                      time.sleep(0.05)
+              raise RuntimeError(last_err or "gh api failed")
+          def fetch_list(path):
+              payload = fetch_json(path)
+              items = []
+              for page in payload:
+                  if isinstance(page, list):
+                      items.extend(page)
+                  else:
+                      items.append(page)
+              return items
+          def fetch_workflow_runs(path):
+              payload = fetch_json(path)
+              runs = []
+              for page in payload:
+                  if isinstance(page, dict) and isinstance(page.get("workflow_runs"), list):
+                      runs.extend(page["workflow_runs"])
+                  elif isinstance(page, list):
+                      runs.extend(page)
+                  else:
+                      raise ValueError("expected workflow_runs list")
+              return runs
+          def fetch_jobs(path):
+              payload = fetch_json(path)
+              jobs = []
+              for page in payload:
+                  if isinstance(page, dict) and isinstance(page.get("jobs"), list):
+                      jobs.extend(page["jobs"])
+                  elif isinstance(page, list):
+                      jobs.extend(page)
+                  else:
+                      raise ValueError("expected jobs list")
+              return jobs
+          try:
+              repo = os.environ.get("REPO", "").strip()
+              pr_raw = os.environ.get("PR_NUMBER", "").strip()
+              head_sha = os.environ.get("PR_HEAD_SHA", "").strip()
+              head_repo = os.environ.get("PR_HEAD_REPO", "").strip()
+              run_id_raw = os.environ.get("RUN_ID", "").strip()
+              if (
+                  not repo
+                  or not re.fullmatch(r"[1-9][0-9]*", pr_raw)
+                  or not re.fullmatch(r"[0-9a-f]{40}", head_sha)
+                  or not re.fullmatch(r"[1-9][0-9]*", run_id_raw)
+              ):
+                  raise ValueError("invalid PR metadata")
+              pr_number = int(pr_raw)
+              current_run_id = int(run_id_raw)
+              reviews = fetch_list(f"repos/{repo}/pulls/{pr_number}/reviews?per_page=100")
+              decisive = [
+                  r for r in reviews
+                  if isinstance(r, dict)
+                  and r.get("author_association") in TRUSTED
+                  and isinstance((r.get("user") or {}).get("login"), str)
+                  and (r.get("user") or {}).get("login").strip()
+                  and r.get("state") in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}
+              ]
+              decisive.sort(key=lambda r: (str(r.get("submitted_at") or ""), int(r.get("id") or 0)))
+              latest = {}
+              for r in decisive:
+                  latest[r["user"]["login"].strip().lower()] = r
+              has_changes_requested = any(
+                  r.get("state") == "CHANGES_REQUESTED" and r.get("commit_id") == head_sha
+                  for r in latest.values()
+              )
+              review_approved = (not has_changes_requested) and any(
+                  r.get("state") == "APPROVED" and r.get("commit_id") == head_sha
+                  for r in latest.values()
+              )
+              last_directive = None
+              if bool(head_repo) and head_repo == repo:
+                  comments = fetch_list(f"repos/{repo}/issues/{pr_number}/comments?per_page=100")
+                  trusted_comments = [
+                      c for c in comments
+                      if isinstance(c, dict) and c.get("author_association") in TRUSTED
+                  ]
+                  trusted_comments.sort(key=lambda c: int(c.get("id") or 0))
+                  for c in trusted_comments:
+                      body = c.get("body")
+                      if not isinstance(body, str):
+                          continue
+                      for match in MARKER_RE.finditer(body):
+                          kind, marker_pr, marker_sha = match.group(1), int(match.group(2)), match.group(3)
+                          if marker_pr == pr_number:
+                              last_directive = (kind, marker_pr, marker_sha)
+              attestation_approved = (not has_changes_requested) and last_directive == ("approval", pr_number, head_sha)
+              bridge_approved = False
+              if (
+                  (not review_approved)
+                  and (not attestation_approved)
+                  and (not has_changes_requested)
+                  and bool(head_repo)
+                  and head_repo == repo
+                  and last_directive != ("revoked", pr_number, head_sha)
+              ):
+                  runs = fetch_workflow_runs(
+                      f"repos/{repo}/actions/runs?head_sha={head_sha}&event=pull_request&per_page=100"
+                  )
+                  current_run = next(
+                      (r for r in runs if isinstance(r, dict) and r.get("id") == current_run_id),
+                      None,
+                  )
+                  if current_run is None:
+                      current_run = fetch_object(f"repos/{repo}/actions/runs/{current_run_id}")
+                  current_created_at = parse_iso_utc(
+                      current_run.get("created_at") if isinstance(current_run, dict) else None
+                  )
+                  if current_created_at is None:
+                      raise ValueError("missing current run created_at")
+                  matching_runs = []
+                  for r in runs:
+                      if not isinstance(r, dict):
+                          continue
+                      rid = r.get("id")
+                      if not isinstance(rid, int) or isinstance(rid, bool) or rid >= current_run_id:
+                          continue
+                      if r.get("event") != "pull_request" or r.get("head_sha") != head_sha:
+                          continue
+                      run_path = str(r.get("path") or "").strip()
+                      run_name = str(r.get("name") or "").strip()
+                      if not (run_path == ".github/workflows/ci-integ.yml" or (not run_path and run_name == "CI (integration trunk)")):
+                          continue
+                      run_status = str(r.get("status") or "").strip().lower()
+                      run_conclusion = str(r.get("conclusion") or "").strip().lower()
+                      if run_status != "completed" or run_conclusion not in {"success", "cancelled"}:
+                          continue
+                      prs = r.get("pull_requests")
+                      if not isinstance(prs, list) or not any(isinstance(p, dict) and p.get("number") == pr_number for p in prs):
+                          continue
+                      matching_runs.append(r)
+                  matching_runs.sort(key=lambda r: int(r["id"]), reverse=True)
+                  for r in matching_runs[:10]:
+                      run_conclusion = str(r.get("conclusion") or "").strip().lower()
+                      if run_conclusion == "success":
+                          bridge_done_at = parse_iso_utc(r.get("updated_at"))
+                          if bridge_done_at is None or bridge_done_at > current_created_at:
+                              continue
+                      else:
+                          jobs = fetch_jobs(f"repos/{repo}/actions/runs/{r['id']}/jobs?per_page=100")
+                          bridge_started = [
+                              dt for dt in (
+                                  parse_iso_utc(j.get("started_at"))
+                                  for j in jobs
+                                  if isinstance(j, dict)
+                                  and j.get("name") == "Await local approval (transition bridge)"
+                                  and str(j.get("status") or "").strip().lower() == "completed"
+                                  and str(j.get("conclusion") or "").strip().lower() in {"success", "cancelled"}
+                              )
+                              if dt is not None
+                          ]
+                          if not bridge_started or min(bridge_started) > current_created_at:
+                              continue
+                      approvals = fetch_list(f"repos/{repo}/actions/runs/{r['id']}/approvals")
+                      if any(
+                          isinstance(a, dict)
+                          and str(a.get("state") or "").lower() == "approved"
+                          and isinstance((a.get("user") or {}).get("login"), str)
+                          and (a.get("user") or {}).get("login").strip()
+                          and any(
+                              isinstance(e, dict) and e.get("name") == "ui-e2e-after-approval"
+                              for e in (a.get("environments") or [])
+                          )
+                          for a in approvals
+                      ):
+                          bridge_approved = True
+                          break
+              print("true" if (review_approved or attestation_approved or bridge_approved) else "false")
+          except Exception as exc:
+              print(f"approval query error: {type(exc).__name__}", file=sys.stderr)
+              print("error")
+          PY
+            )"
+            if [ "$approved" = "true" ]; then
+              echo "run_full_ci=true" >> "$GITHUB_OUTPUT"
+              echo "approval_verified=true" >> "$GITHUB_OUTPUT"
+              echo "Same-SHA approval verified for PR #$PR_NUMBER head $PR_HEAD_SHA: running full CI."
+            elif [ "$approved" = "false" ]; then
+              echo "run_full_ci=false" >> "$GITHUB_OUTPUT"
+              echo "approval_verified=false" >> "$GITHUB_OUTPUT"
+              echo "Unapproved ready_for_review dev PR head: running fast checks only; full CI starts only after same-SHA review approval."
+            else
+              echo "::error::Unable to verify same-SHA approval for PR #$PR_NUMBER head $PR_HEAD_SHA (GitHub API query error); failing gate so it can be retried without emitting draft-only success."
+              exit 1
+            fi
+          fi
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -96,9 +394,9 @@ jobs:
         run: python3 tools/ci/check_test_coverage.py
       - name: Check PR head for the voice audio API DB module
         id: voice-audio-api-db
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
         env:
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           # The hosted receipt must describe the PR head. Scope's checkout is
           # the merge ref, so look at the head tree explicitly.
@@ -124,7 +422,8 @@ jobs:
             --github-output "$GITHUB_OUTPUT"
 
   commit-trailers:
-    name: Commit trailers
+    name: ${{ (github.event_name == 'pull_request' && needs.scope.outputs.run_full_ci == 'false') && 'Commit trailers (draft fast check)' || 'Commit trailers' }}
+    needs: scope
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -137,7 +436,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          base="${{ github.event.pull_request.base.ref || 'main' }}"
+          base="${{ github.event.pull_request.base.ref || inputs.base_ref || 'main' }}"
+          case "$base" in
+            main|dev) ;;
+            *) echo "::error::Unsupported base ref: $base"; exit 1 ;;
+          esac
+          echo "base_ref=$base" >> "$GITHUB_OUTPUT"
           echo "base=origin/$base" >> "$GITHUB_OUTPUT"
           # Auto-publish PRs collect already-validated commits from a *-dev
           # branch; per-commit trailer validation is redundant + would fail
@@ -153,7 +457,7 @@ jobs:
       - name: Validate trailers on every commit in the PR
         if: steps.ctx.outputs.skip != 'true'
         run: |
-          git fetch origin "${{ github.event.pull_request.base.ref || 'main' }}" --quiet
+          git fetch origin "${{ steps.ctx.outputs.base_ref }}" --quiet
           python3 tools/ci/git/check_commit_trailers.py --base ${{ steps.ctx.outputs.base }} --head HEAD
       - name: Auto-publish bypass acknowledged
         if: steps.ctx.outputs.skip == 'true'
@@ -184,9 +488,11 @@ jobs:
 
   dependency-security:
     name: Dependency security
+    needs: scope
     # Ready dev PRs require ci-integ, which runs this same check once.
-    # Keep CI's existing checks on drafts and on main/dispatch events.
-    if: github.event_name != 'pull_request' || github.base_ref != 'dev' || github.event.pull_request.draft
+    # Draft PRs run fast checks only; full CI starts after same-SHA approval.
+    # Keep CI's existing checks on main/dispatch events.
+    if: needs.scope.outputs.run_full_ci == 'true' && (github.event_name != 'pull_request' || github.base_ref != 'dev')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -221,7 +527,11 @@ jobs:
           # Diff-scoped: prevents new drift without failing on the debt already
           # in the tree. The repository-wide view runs on a schedule in
           # canonical-consistency-audit.yml.
-          base="${{ github.event.pull_request.base.ref || 'main' }}"
+          base="${{ github.event.pull_request.base.ref || inputs.base_ref || 'main' }}"
+          case "$base" in
+            main|dev) ;;
+            *) echo "::error::Unsupported base ref: $base"; exit 1 ;;
+          esac
           git fetch origin "$base" --quiet
           python3 tools/ci/git/check_canonical_consistency.py --ci --base "origin/$base" --head HEAD
 
@@ -253,7 +563,8 @@ jobs:
         run: ./scripts/ci/check-no-real-institutions.sh
 
   runtime-mirror-guard:
-    name: Runtime mirror guard
+    name: ${{ (github.event_name == 'pull_request' && needs.scope.outputs.run_full_ci == 'false') && 'Runtime mirror guard (draft fast check)' || 'Runtime mirror guard' }}
+    needs: scope
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -264,20 +575,22 @@ jobs:
       - name: Determine base ref
         id: base
         run: |
-          if [ -n "${{ github.event.pull_request.base.ref }}" ]; then
-            echo "ref=origin/${{ github.event.pull_request.base.ref }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "ref=origin/main" >> "$GITHUB_OUTPUT"
-          fi
+          base="${{ github.event.pull_request.base.ref || inputs.base_ref || 'main' }}"
+          case "$base" in
+            main|dev) ;;
+            *) echo "::error::Unsupported base ref: $base"; exit 1 ;;
+          esac
+          echo "base_ref=$base" >> "$GITHUB_OUTPUT"
+          echo "ref=origin/$base" >> "$GITHUB_OUTPUT"
       - name: Validate no runtime mirrors in PR diff
         run: |
-          git fetch origin "${{ github.event.pull_request.base.ref || 'main' }}" --quiet
+          git fetch origin "${{ steps.base.outputs.base_ref }}" --quiet
           python3 tools/ci/git/check_staged_generated_files.py --range ${{ steps.base.outputs.ref }} HEAD
 
   i18n-guard:
     name: i18n guard
     needs: scope
-    if: needs.scope.outputs.product == 'true' && (github.event_name != 'pull_request' || github.base_ref != 'dev' || github.event.pull_request.draft)
+    if: needs.scope.outputs.run_full_ci == 'true' && needs.scope.outputs.product == 'true' && (github.event_name != 'pull_request' || github.base_ref != 'dev')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -307,7 +620,7 @@ jobs:
   product_fast_checks:
     name: Product fast checks (lint/typecheck/native passenger)
     needs: scope
-    if: needs.scope.outputs.product == 'true'
+    if: needs.scope.outputs.run_full_ci == 'true' && needs.scope.outputs.product == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -325,7 +638,7 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Lint
         # ci-integ's required aggregate owns lint/typecheck on ready dev PRs.
-        if: github.event_name != 'pull_request' || github.base_ref != 'dev' || github.event.pull_request.draft
+        if: github.event_name != 'pull_request' || github.base_ref != 'dev'
         run: pnpm run lint
       - name: Reject cross-app relative imports
         run: node tools/ci/check-cross-app-imports.mjs
@@ -347,7 +660,7 @@ jobs:
           fi
 
       - name: Typecheck
-        if: github.event_name != 'pull_request' || github.base_ref != 'dev' || github.event.pull_request.draft
+        if: github.event_name != 'pull_request' || github.base_ref != 'dev'
         run: pnpm run typecheck
       - name: Native passenger App typecheck and unit tests
         run: |
@@ -361,6 +674,8 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
       - name: Agency portal unit tests
+        # Ready dev PRs run this identically in ci-integ typecheck (--maxWorkers=1).
+        if: github.event_name != 'pull_request' || github.base_ref != 'dev'
         run: pnpm --filter @drts/agency-portal-web exec vitest run --config vitest.config.ts --maxWorkers=1 --reporter=default --reporter=json --outputFile.json=agency-portal-web-test-results.json
       - name: Bank console unit tests
         run: pnpm --filter @drts/bank-console-web exec vitest run --config vitest.config.ts --maxWorkers=1 --reporter=default --reporter=json --outputFile.json=bank-console-web-test-results.json
@@ -375,6 +690,8 @@ jobs:
           retention-days: 7
 
       - name: Run existing workspace package unit tests
+        # Ready dev PRs run these 12 packages identically in ci-integ typecheck (--maxWorkers=1).
+        if: github.event_name != 'pull_request' || github.base_ref != 'dev'
         shell: bash
         run: |
           set -euo pipefail
@@ -399,7 +716,7 @@ jobs:
           done
           exit "$result"
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && (github.event_name != 'pull_request' || github.base_ref != 'dev')
         with:
           name: product-fast-checks-workspace-units-${{ github.sha }}-${{ github.run_id }}
           path: workspace-unit-test-results/*.json
@@ -411,9 +728,9 @@ jobs:
     needs: scope
     # Same delegation as dependency-security/i18n-guard: a non-draft PR to dev
     # runs the identical root suite once, in CI (integration trunk) "Unit
-    # tests", which also enforces the PostgreSQL report gates below. PRs to
-    # main, drafts and pushes still run it here.
-    if: needs.scope.outputs.product == 'true' && (github.event_name != 'pull_request' || github.base_ref != 'dev' || github.event.pull_request.draft)
+    # tests", which also enforces the PostgreSQL report gates below. Draft PRs
+    # run fast checks only. PRs to main, pushes and dispatches still run it here.
+    if: needs.scope.outputs.run_full_ci == 'true' && needs.scope.outputs.product == 'true' && (github.event_name != 'pull_request' || github.base_ref != 'dev')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -482,7 +799,7 @@ jobs:
   product_api_unit:
     name: Product API unit tests (shard ${{ matrix.shard }}/2)
     needs: scope
-    if: needs.scope.outputs.product == 'true'
+    if: needs.scope.outputs.run_full_ci == 'true' && needs.scope.outputs.product == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -569,7 +886,7 @@ jobs:
     needs: [scope, product_fast_checks, product_root_unit, product_api_unit]
     # !cancelled(): still runs when product_root_unit was skipped by design
     # (delegated to ci-integ); every upstream result is checked explicitly.
-    if: ${{ !cancelled() && needs.scope.outputs.product == 'true' }}
+    if: ${{ !cancelled() && needs.scope.outputs.run_full_ci == 'true' && needs.scope.outputs.product == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -705,7 +1022,7 @@ jobs:
   voice-audio-d1:
     name: Voice audio D1 (isolated PostGIS)
     needs: scope
-    if: github.event_name == 'pull_request' && needs.scope.outputs.voice_audio_api_db == 'true'
+    if: needs.scope.outputs.run_full_ci == 'true' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && needs.scope.outputs.voice_audio_api_db == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     services:
@@ -723,12 +1040,12 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     env:
-      PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       VOICE_AUDIO_FIXTURE: tests/e2e/voice-audio/api-db/fixture.hosted.test.ts
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - name: Verify hosted fixture and source
         run: |
@@ -975,7 +1292,7 @@ jobs:
           retention-days: 7
 
   smoke-acceptance:
-    name: Smoke acceptance
+    name: ${{ (github.event_name == 'pull_request' && needs.scope.outputs.run_full_ci == 'false') && 'Smoke acceptance (draft fast check)' || 'Smoke acceptance' }}
     needs: [scope, product_smoke_acceptance, voice-audio-d1]
     # Stays `always()`, although a cancelled run then still waits for a runner
     # to schedule this job. Smoke acceptance is a required check on dev, and
@@ -988,10 +1305,24 @@ jobs:
       - name: Aggregate scoped smoke gate
         env:
           SCOPE_RESULT: ${{ needs.scope.result }}
+          RUN_FULL_CI: ${{ needs.scope.outputs.run_full_ci }}
+          APPROVAL_VERIFIED: ${{ needs.scope.outputs.approval_verified }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          BASE_REF: ${{ github.base_ref }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
           PRODUCT_REQUIRED: ${{ needs.scope.outputs.product }}
           PRODUCT_SMOKE_RESULT: ${{ needs.product_smoke_acceptance.result }}
         run: |
           [ "$SCOPE_RESULT" = "success" ] || { echo "Change scope classification failed"; exit 1; }
+          if [ "$RUN_FULL_CI" != "true" ]; then
+            if [ "$RUN_FULL_CI" = "false" ] && [ "$EVENT_NAME" = "pull_request" ] && { [ "$PR_DRAFT" = "true" ] || { [ "$BASE_REF" = "dev" ] && [ "$APPROVAL_VERIFIED" != "true" ]; }; }; then
+              echo "Pre-approval fast checks passed; full CI starts only after same-SHA review approval."
+              exit 0
+            fi
+            echo "::error::Full CI was skipped or did not complete on a full-CI event."
+            exit 1
+          fi
           if [ "$PRODUCT_REQUIRED" = "true" ]; then
             [ "$PRODUCT_SMOKE_RESULT" = "success" ] || { echo "Product smoke failed: $PRODUCT_SMOKE_RESULT"; exit 1; }
             echo "Product smoke acceptance passed."
@@ -1000,7 +1331,7 @@ jobs:
             echo "Product smoke is not applicable to scope '${{ needs.scope.outputs.scope }}'."
           fi
       - name: Require isolated voice audio D1 when the PR head has the module
-        if: github.event_name == 'pull_request'
+        if: (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && needs.scope.outputs.run_full_ci == 'true'
         env:
           VOICE_AUDIO_PRESENT: ${{ needs.scope.outputs.voice_audio_api_db }}
           VOICE_AUDIO_RESULT: ${{ needs.voice-audio-d1.result }}
