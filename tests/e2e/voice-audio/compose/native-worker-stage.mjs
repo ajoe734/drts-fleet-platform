@@ -3,8 +3,8 @@
 // a Worker may reach a provider, and with that Worker's own observation.
 //
 // Building the factory reads the approval, the budget and the settings and
-// throws, so nothing at all has started. The platform and the PBX can only be
-// asked once they run, which is still before the Worker starts. This module
+// throws, so nothing at all has started. The platform, the PBX and the approved
+// image are asked later, which is still before the Worker starts. This module
 // grants nothing: run-harness.mjs refuses a live scope before it gets here.
 // Usage, codes and limits are in native-readonly.md.
 

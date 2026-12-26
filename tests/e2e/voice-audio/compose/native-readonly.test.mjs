@@ -27,6 +27,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, before, mock, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { validateCorpus } from "../../../fixtures/voice-audio-e2e/validate.mjs";
 import { startAriLoopbackServer } from "../../../../tools/voice-d2-live-provider/ari-loopback-leg.mjs";
 import { ENTITY_ID } from "../asterisk/isolated/staging.mjs";
 import { PINS } from "../asterisk/readiness.mjs";
@@ -1175,6 +1176,15 @@ test("a program is all of its build, and a link in it is no file of it", () => {
   assert.notEqual(readProgram(same).programSha256, programSha256);
   rmSync(join(dirname(same), "extra.js"));
   assert.equal(readProgram(same).programSha256, programSha256);
+  // A linked module loads its neighbours from where the link leads.
+  const module = "providers/native-voice/hosted-native-websocket.js";
+  const inside = join(dirname(same), module);
+  rmSync(inside);
+  symlinkSync(join(dirname(production), module), inside);
+  assert.notEqual(readProgram(same).programSha256, programSha256);
+  rmSync(inside);
+  cpSync(join(dirname(production), module), inside);
+  assert.equal(readProgram(same).programSha256, programSha256);
   rmSync(join(dirname(same), "providers"), { recursive: true });
   symlinkSync(
     join(dirname(production), "providers"),
@@ -1200,6 +1210,9 @@ const speech = readFileSync(
     manifestUrl,
   ),
 );
+/** The real corpus, checked once. That takes most of the time of a call. */
+let checkedCorpus;
+const checkCorpus = (...given) => (checkedCorpus ??= validateCorpus(...given));
 const SILENCE = Buffer.alloc(160, 0xff);
 /** 1 s of speech from the middle of the clip, so that every frame is audible. */
 const spokenFrames = Array.from({ length: 50 }, (_, at) =>
@@ -1522,7 +1535,7 @@ function callWorld(provider, change = {}) {
             ...input,
             current,
             system,
-            parts: { createUaCaller },
+            parts: { createUaCaller, validateCorpus: checkCorpus },
           }),
         // The other pinned fields are read by the merged readers. Here they
         // only have to be there.
@@ -1674,11 +1687,10 @@ for (const [name, [code, change]] of Object.entries(refusedDials)) {
   test(`${name}: ${code}, and nobody dials`, async () => {
     const world = callWorld("openai_realtime", change);
     await assert.rejects(world.stage().acquireResource(world.ctx), { code });
-    assert.equal(world.log.includes("dial"), false);
-    // Whatever was started for the call has ended.
-    assert.equal(
-      world.log.includes("capture"),
-      world.log.includes("capture stopped"),
+    // What is known beforehand does not even start a capture.
+    assert.deepEqual(
+      world.log,
+      change.capturing ? ["capture", "capture stopped"] : [],
     );
     assert.throws(world.receipt, { code: "ENOENT" });
   });
@@ -1717,6 +1729,11 @@ const failedCalls = {
   "a confirmation on the session": [
     "side_effect",
     { slot: { confirmation_id: "confirmation" } },
+  ],
+  "an order of the session": ["side_effect", { slot: { order_id: "order" } }],
+  "a handoff of the session": [
+    "side_effect",
+    { slot: { handoff_queued: true } },
   ],
   // readSlot() joins only a confirmation of a new booking.
   "an open confirmation of a cancellation": [

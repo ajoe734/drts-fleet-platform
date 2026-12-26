@@ -507,6 +507,27 @@ test("a scope that is exchanged after its check starts no Worker", async () => {
   assert.equal(stage.log.includes("start"), false);
 });
 
+test("an approval holds only for its own run, candidate and scope", async () => {
+  const run = approved();
+  const stage = setUp({ run });
+  const built = stage.build();
+  const resource = await built.acquireResource(stage.ctx);
+  const { authorizationProblem } = resource.native;
+  const own = { runId, candidateSha, approvedScope: run.approvedScope };
+  assert.equal(authorizationProblem(own), null);
+  for (const other of [
+    { runId: "another-run" },
+    { candidateSha: "0".repeat(40) },
+    { approvedScope: { ...run.approvedScope, modelVersion: "another" } },
+  ])
+    assert.equal(
+      authorizationProblem({ ...own, ...other }),
+      "foreign_authorization",
+      Object.keys(other)[0],
+    );
+  await built.releaseResource(resource, {});
+});
+
 test("one approval starts one Worker, whose connections are counted", async () => {
   const stage = setUp();
   const built = stage.build();

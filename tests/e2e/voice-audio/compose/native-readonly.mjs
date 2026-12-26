@@ -955,12 +955,12 @@ export async function openNativeReadonlyCall({
           need(
             slot.confirmation_state === "absent" &&
               slot.active_confirmation_id === null &&
-              !slot.confirmation_id &&
+              slot.confirmation_id === null &&
+              slot.order_id === null &&
+              slot.handoff_queued === false &&
               // Without a database it would find nothing.
               confirmations.isEnabled() &&
-              !(await confirmations.findActiveSessionConfirmation(id)) &&
-              !slot.handoff_queued &&
-              !slot.order_id,
+              !(await confirmations.findActiveSessionConfirmation(id)),
             "side_effect",
           );
           return id;
