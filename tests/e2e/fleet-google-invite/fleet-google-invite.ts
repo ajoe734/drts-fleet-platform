@@ -30,6 +30,7 @@ export const ALLOWED_FLEET_ENTRY_SLUG = "fleet-demo-001";
 export const FLEET_INVITE_ROLE_CODE = "fleet_partner_ops";
 export const ALLOWLIST_SECRET_NAME = "drts-dev-smtp-recipient-allowlist";
 export const FLEET_GOOGLE_INVITE_SCHEMA = "fleet-google-invite/v1";
+export const CLOUD_RUN_LOG_LIMIT = 1000;
 
 const API_SERVICE_NAME = "drts-dev-api";
 const FLEET_SERVICE_NAME = "drts-dev-fleet-partner-portal-web";
@@ -93,6 +94,7 @@ export interface SanitizedRequestLog {
   pathname: string;
   status: number;
   hasTokenQuery: boolean;
+  latencyMs?: number;
 }
 
 export type ReadCloudRunLogs = (
@@ -394,6 +396,12 @@ export function validateTargetEnv(
     }
     membershipId = rawMembershipId;
   }
+  if (rawAction === "deactivate" && !membershipId) {
+    throw new FleetGoogleInviteError(
+      "missing_membership_id",
+      "FLEET_GOOGLE_INVITE_MEMBERSHIP_ID is required for deactivate.",
+    );
+  }
   const inviteeEmail = parseInviteeEmail(env.FLEET_GOOGLE_INVITEE_EMAIL);
   return {
     action: rawAction,
@@ -587,6 +595,9 @@ export async function checkServingAllowlist(options: {
 // Leak scanner
 // ---------------------------------------------------------------------------
 
+const STANDARD_UUID_RE =
+  /(?<![A-Za-z0-9-])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![A-Za-z0-9-])/gi;
+
 const EXTRA_LEAK_PATTERNS: readonly (readonly [string, RegExp])[] = [
   [
     "cookie_value",
@@ -603,7 +614,18 @@ export function findFleetInviteLeaks(
   text: string,
   forbiddenSecrets: readonly (string | undefined)[] = [],
 ): string[] {
-  const kinds = new Set<string>(findEvidenceLeaks(text));
+  const kinds = new Set<string>();
+  const baseLeaks = findEvidenceLeaks(text);
+  for (const kind of baseLeaks) {
+    if (kind === "recovery_code") {
+      const withoutUuids = text.replace(STANDARD_UUID_RE, " ");
+      if (findEvidenceLeaks(withoutUuids).includes("recovery_code")) {
+        kinds.add(kind);
+      }
+      continue;
+    }
+    kinds.add(kind);
+  }
   for (const [kind, pattern] of EXTRA_LEAK_PATTERNS) {
     if (pattern.test(text)) kinds.add(kind);
   }
@@ -627,6 +649,32 @@ export function findFleetInviteLeaks(
 // Cloud Run request log sanitizer
 // ---------------------------------------------------------------------------
 
+export function buildCloudRunLogFilter(query: CloudRunLogQuery): string {
+  let requestClause: string;
+  if (query.serviceName === FLEET_SERVICE_NAME) {
+    requestClause =
+      'httpRequest.requestMethod="GET" AND httpRequest.requestUrl=~"^https://[^/]+(/|/api/auth/(login|callback|session))([?].*)?$"';
+  } else if (query.serviceName === API_SERVICE_NAME) {
+    requestClause =
+      '(httpRequest.requestMethod="GET" OR httpRequest.requestMethod="POST") AND httpRequest.requestUrl=~"^https://[^/]+/api/auth/(partner/login|partner/callback-session|session)([?].*)?$"';
+  } else {
+    throw new FleetGoogleInviteError(
+      "cloud_run_logs_invalid_service",
+      "Cloud Run log query service is not allowed.",
+    );
+  }
+  return [
+    'resource.type="cloud_run_revision"',
+    `resource.labels.service_name="${query.serviceName}"`,
+    `resource.labels.revision_name="${query.revision}"`,
+    requestClause,
+    `timestamp>="${query.startIso}"`,
+    `timestamp<="${query.endIso}"`,
+  ].join(" AND ");
+}
+
+const LATENCY_SECONDS_RE = /^(\d+(?:\.\d+)?)s$/;
+
 export function sanitizeCloudRunRequestLogs(
   rawLogs: unknown,
   serviceName: string,
@@ -636,6 +684,12 @@ export function sanitizeCloudRunRequestLogs(
     throw new FleetGoogleInviteError(
       "cloud_run_logs_invalid",
       "Cloud Run request log readback returned an invalid payload.",
+    );
+  }
+  if (rawLogs.length >= CLOUD_RUN_LOG_LIMIT) {
+    throw new FleetGoogleInviteError(
+      "cloud_run_logs_truncated",
+      `Cloud Run request log query reached the ${CLOUD_RUN_LOG_LIMIT}-entry limit; narrow FLEET_GOOGLE_INVITE_SINCE and retry.`,
     );
   }
   const sanitized: SanitizedRequestLog[] = [];
@@ -681,6 +735,11 @@ export function sanitizeCloudRunRequestLogs(
     } catch {
       continue;
     }
+    const rawLatency = asNonEmptyString(httpRequest?.latency);
+    const latencyMatch = rawLatency ? LATENCY_SECONDS_RE.exec(rawLatency) : null;
+    const latencyMs = latencyMatch
+      ? Math.round(Number(latencyMatch[1]) * 1000)
+      : undefined;
     sanitized.push({
       insertId,
       timestamp,
@@ -690,6 +749,9 @@ export function sanitizeCloudRunRequestLogs(
       pathname: parsedUrl.pathname,
       status,
       hasTokenQuery: parsedUrl.searchParams.has("token"),
+      ...(latencyMs !== undefined && Number.isFinite(latencyMs)
+        ? { latencyMs }
+        : {}),
     });
   }
   return sanitized;
@@ -1125,29 +1187,54 @@ export async function runSendAction(options: {
     });
   };
 
+  const beforeInvitationIds = new Set(
+    matchingInvitations.map((inv) => inv.invitationId),
+  );
   const sendAttemptedAtMs = nowMs();
+
+  const findCreatedInvitation = (
+    items: readonly FleetStaffInvitationItem[],
+  ): FleetStaffInvitationItem | null => {
+    const created = items
+      .filter((inv) => {
+        if (inv.email.toLowerCase() !== emailLower) return false;
+        if (beforeInvitationIds.has(inv.invitationId)) return false;
+        const createdMs = Date.parse(inv.createdAt);
+        return (
+          Number.isFinite(createdMs) && createdMs >= sendAttemptedAtMs - 60_000
+        );
+      })
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+    return created[0] ?? null;
+  };
+
+  const readbackAfterPostOnce = async (): Promise<{
+    items: FleetStaffInvitationItem[] | null;
+    failed: boolean;
+  }> => {
+    try {
+      const items = await listInvitations(api, target.expectedSha);
+      return { items, failed: false };
+    } catch {
+      return { items: null, failed: true };
+    }
+  };
+
   let response: Awaited<ReturnType<LiveApi["send"]>>;
   try {
     response = await sendOnce();
   } catch {
     // Uncertain outcome: do NOT retry; read back invitations once.
-    const readbackInvitations = await listInvitations(
-      api,
-      target.expectedSha,
-    ).catch(() => [] as FleetStaffInvitationItem[]);
-    const emailMatches = readbackInvitations
-      .filter((inv) => inv.email.toLowerCase() === emailLower)
-      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
-    const found =
-      emailMatches.find((inv) => Date.parse(inv.createdAt) >= sendAttemptedAtMs - 5_000) ??
-      emailMatches[0] ??
-      null;
+    const rb = await readbackAfterPostOnce();
+    const found = rb.items ? findCreatedInvitation(rb.items) : null;
     return {
       exitCode: 1,
       receipt: {
         ...makeBaseReceipt("send", target.expectedSha, before, nowMs),
         outcome: "uncertain_after_send",
-        reason: "send_request_error",
+        reason: rb.failed
+          ? "send_request_error_readback_failed"
+          : "send_request_error",
         httpStatus: null,
         errorCode: null,
         postAttempts,
@@ -1163,7 +1250,34 @@ export async function runSendAction(options: {
     };
   }
 
-  verifySha(response.candidateSha, target.expectedSha);
+  // Missing or mismatched SHA header on the POST response (e.g. proxy 504):
+  // do NOT abort before reading back and recording the send receipt.
+  if (response.candidateSha !== target.expectedSha) {
+    const rb = await readbackAfterPostOnce();
+    const found = rb.items ? findCreatedInvitation(rb.items) : null;
+    return {
+      exitCode: 1,
+      receipt: {
+        ...makeBaseReceipt("send", target.expectedSha, before, nowMs),
+        outcome: "uncertain_after_send",
+        reason: rb.failed
+          ? "post_response_sha_mismatch_readback_failed"
+          : "post_response_sha_mismatch",
+        httpStatus: response.status,
+        errorCode: null,
+        postAttempts,
+        allowlistSecretVersion: secretVersion,
+        invitationId: found?.invitationId ?? null,
+        membershipId: found?.membershipId ?? null,
+        principalId: null,
+        deliveryStatus: found?.deliveryStatus ?? null,
+        deliveryOutcome: null,
+        sentAt: found?.createdAt ?? null,
+        expiresAt: found?.expiresAt ?? null,
+      },
+    };
+  }
+
   const body = asRecord(normalizeApiResponse(response.body));
 
   if (response.status === 409) {
@@ -1192,14 +1306,14 @@ export async function runSendAction(options: {
     };
   }
 
-  if (response.status !== 201) {
+  if (response.status >= 400 && response.status < 500) {
     const errorCode = isSafeCode(asRecord(body?.error)?.code);
     return {
       exitCode: 1,
       receipt: {
         ...makeBaseReceipt("send", target.expectedSha, before, nowMs),
         outcome: "send_failed",
-        reason: "invitation_request_failed",
+        reason: "invitation_request_rejected",
         httpStatus: response.status,
         errorCode,
         postAttempts,
@@ -1215,6 +1329,33 @@ export async function runSendAction(options: {
     };
   }
 
+  if (response.status !== 201) {
+    const errorCode = isSafeCode(asRecord(body?.error)?.code);
+    const rb = await readbackAfterPostOnce();
+    const found = rb.items ? findCreatedInvitation(rb.items) : null;
+    return {
+      exitCode: 1,
+      receipt: {
+        ...makeBaseReceipt("send", target.expectedSha, before, nowMs),
+        outcome: "uncertain_after_send",
+        reason: rb.failed
+          ? "invitation_request_failed_readback_failed"
+          : "invitation_request_failed",
+        httpStatus: response.status,
+        errorCode,
+        postAttempts,
+        allowlistSecretVersion: secretVersion,
+        invitationId: found?.invitationId ?? null,
+        membershipId: found?.membershipId ?? null,
+        principalId: null,
+        deliveryStatus: found?.deliveryStatus ?? null,
+        deliveryOutcome: null,
+        sentAt: found?.createdAt ?? null,
+        expiresAt: found?.expiresAt ?? null,
+      },
+    };
+  }
+
   const data = asRecord(body?.data);
   const issuedInv = parseInvitation(data?.invitation);
   const issuedMember = asRecord(data?.member);
@@ -1223,13 +1364,33 @@ export async function runSendAction(options: {
   const issuedMembershipId =
     issuedInv?.membershipId ?? asNonEmptyString(issuedMember?.membershipId);
 
-  const afterInvitations = await listInvitations(api, target.expectedSha);
+  const rb = await readbackAfterPostOnce();
+  if (rb.failed || !rb.items) {
+    return {
+      exitCode: 1,
+      receipt: {
+        ...makeBaseReceipt("send", target.expectedSha, before, nowMs),
+        outcome: "uncertain_after_send",
+        reason: "post_send_readback_failed",
+        httpStatus: 201,
+        errorCode: null,
+        postAttempts,
+        allowlistSecretVersion: secretVersion,
+        invitationId: issuedInv?.invitationId ?? null,
+        membershipId: issuedMembershipId ?? null,
+        principalId,
+        deliveryStatus: issuedInv?.deliveryStatus ?? null,
+        deliveryOutcome,
+        sentAt: issuedInv?.createdAt ?? null,
+        expiresAt: issuedInv?.expiresAt ?? null,
+      },
+    };
+  }
+
   const persisted =
     (issuedInv
-      ? afterInvitations.find(
-          (inv) => inv.invitationId === issuedInv.invitationId,
-        )
-      : null) ?? null;
+      ? rb.items.find((inv) => inv.invitationId === issuedInv.invitationId)
+      : findCreatedInvitation(rb.items)) ?? null;
 
   const deliveryStatus =
     persisted?.deliveryStatus ?? issuedInv?.deliveryStatus ?? null;
@@ -1442,6 +1603,15 @@ export async function runReadbackAction(options: {
       endIso: readbackStartedAt,
     }),
   ]);
+  if (
+    fleetLogs.length >= CLOUD_RUN_LOG_LIMIT ||
+    apiLogs.length >= CLOUD_RUN_LOG_LIMIT
+  ) {
+    throw new FleetGoogleInviteError(
+      "cloud_run_logs_truncated",
+      `Cloud Run request log query reached the ${CLOUD_RUN_LOG_LIMIT}-entry limit; narrow FLEET_GOOGLE_INVITE_SINCE and retry.`,
+    );
+  }
 
   const inWindow = (iso: string) => {
     const ms = Date.parse(iso);
@@ -1643,34 +1813,57 @@ export async function runReadbackAction(options: {
         .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp))[0] ??
       null;
 
-    const apiSessionReadback =
-      apiLogs
-        .filter(
-          (log) =>
-            log.method === "GET" &&
-            log.pathname === "/api/auth/session" &&
-            log.status === 200 &&
-            Date.parse(log.timestamp) >= evMs - 1_000 &&
-            Date.parse(log.timestamp) < readbackStartedMs,
-        )
-        .sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp))[0] ??
-      null;
-    const fleetCorroboration = fleetCallback
-      ? (fleetLogs
+    const fleetCallbackMs = fleetCallback
+      ? Date.parse(fleetCallback.timestamp)
+      : Number.NaN;
+    const fleetCandidates = Number.isFinite(fleetCallbackMs)
+      ? fleetLogs
           .filter(
             (log) =>
               log.method === "GET" &&
               (log.pathname === "/" || log.pathname === "/api/auth/session") &&
               log.status === 200 &&
-              Date.parse(log.timestamp) >= Date.parse(fleetCallback.timestamp) &&
+              Date.parse(log.timestamp) >= fleetCallbackMs &&
               Date.parse(log.timestamp) < readbackStartedMs,
           )
-          .sort(
-            (a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp),
-          )[0] ?? null)
-      : null;
+          .sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp))
+      : [];
+    const apiSessionCandidates = Number.isFinite(fleetCallbackMs)
+      ? apiLogs
+          .filter(
+            (log) =>
+              log.method === "GET" &&
+              log.pathname === "/api/auth/session" &&
+              log.status === 200 &&
+              Date.parse(log.timestamp) >= fleetCallbackMs &&
+              Date.parse(log.timestamp) >= evMs - 1_000 &&
+              Date.parse(log.timestamp) < readbackStartedMs,
+          )
+          .sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp))
+      : [];
 
-    if (!apiSessionReadback) {
+    let apiSessionReadback: SanitizedRequestLog | null = null;
+    let fleetCorroboration: SanitizedRequestLog | null = null;
+    for (const fleetReq of fleetCandidates) {
+      const fleetMs = Date.parse(fleetReq.timestamp);
+      const minApiMs = fleetMs - 500;
+      const maxApiMs =
+        fleetReq.latencyMs !== undefined
+          ? fleetMs + fleetReq.latencyMs + 500
+          : fleetMs + 10_000;
+      const matchingApi = apiSessionCandidates.find((apiReq) => {
+        const apiMs = Date.parse(apiReq.timestamp);
+        return apiMs >= minApiMs && apiMs <= maxApiMs;
+      });
+      if (matchingApi) {
+        fleetCorroboration = fleetReq;
+        apiSessionReadback = matchingApi;
+        break;
+      }
+    }
+    if (!fleetCorroboration || !apiSessionReadback) {
+      fleetCorroboration = fleetCandidates[0] ?? null;
+      apiSessionReadback = null;
       unmet.push("post_login_session_readback_not_observed");
     }
 
@@ -1737,6 +1930,12 @@ export async function runDeactivateAction(options: {
 }): Promise<ActionResult<DeactivateReceipt>> {
   const { target, before, api, deployment, forbiddenSecrets } = options;
   const nowMs = options.nowMs ?? Date.now;
+  if (!target.membershipId) {
+    throw new FleetGoogleInviteError(
+      "missing_membership_id",
+      "FLEET_GOOGLE_INVITE_MEMBERSHIP_ID is required for deactivate.",
+    );
+  }
   verifyRuntimeSnapshot(before, target.expectedSha);
   await recheckApiAndFleetRevisions(deployment, before, target.expectedSha);
 
@@ -1749,37 +1948,17 @@ export async function runDeactivateAction(options: {
     (inv) => inv.email.toLowerCase() === emailLower,
   );
 
-  let targetMembershipId: string;
-  if (target.membershipId) {
-    if (
-      !matchingInvitations.some(
-        (inv) => inv.membershipId === target.membershipId,
-      )
-    ) {
-      throw new FleetGoogleInviteError(
-        "membership_id_not_owned_by_invitee",
-        "Requested membershipId does not belong to the configured invitee.",
-      );
-    }
-    targetMembershipId = target.membershipId;
-  } else {
-    const uniqueIds = [
-      ...new Set(matchingInvitations.map((inv) => inv.membershipId)),
-    ];
-    if (uniqueIds.length === 0) {
-      throw new FleetGoogleInviteError(
-        "no_matching_member_or_invitation",
-        "No Fleet invitation or membership matches the configured invitee.",
-      );
-    }
-    if (uniqueIds.length > 1) {
-      throw new FleetGoogleInviteError(
-        "ambiguous_membership_id",
-        "Multiple memberships match the configured invitee; specify FLEET_GOOGLE_INVITE_MEMBERSHIP_ID.",
-      );
-    }
-    targetMembershipId = uniqueIds[0]!;
+  if (
+    !matchingInvitations.some(
+      (inv) => inv.membershipId === target.membershipId,
+    )
+  ) {
+    throw new FleetGoogleInviteError(
+      "membership_id_not_owned_by_invitee",
+      "Requested membershipId does not belong to the configured invitee.",
+    );
   }
+  const targetMembershipId = target.membershipId;
 
   const member = humanRoles.find(
     (role) => role.membershipId === targetMembershipId,

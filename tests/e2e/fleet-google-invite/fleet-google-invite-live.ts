@@ -12,7 +12,7 @@
  * shared-dev-password-journey-live.ts without modifying it.
  */
 import { execFile } from "node:child_process";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -26,8 +26,10 @@ import {
   type RuntimeSnapshot,
 } from "../agency-portal-business/shared-dev-password-journey-live";
 import {
+  CLOUD_RUN_LOG_LIMIT,
   FleetGoogleInviteError,
   SHARED_DEV_PROJECT,
+  buildCloudRunLogFilter,
   checkServingAllowlist,
   findFleetInviteLeaks,
   runDeactivateAction,
@@ -90,14 +92,7 @@ const defaultReadSecret: GcloudDependencies["readSecret"] = async (
 const defaultReadCloudRunLogs: ReadCloudRunLogs = async (
   query: CloudRunLogQuery,
 ) => {
-  const filter = [
-    'resource.type="cloud_run_revision"',
-    `resource.labels.service_name="${query.serviceName}"`,
-    `resource.labels.revision_name="${query.revision}"`,
-    "httpRequest.requestMethod:*",
-    `timestamp>="${query.startIso}"`,
-    `timestamp<="${query.endIso}"`,
-  ].join(" AND ");
+  const filter = buildCloudRunLogFilter(query);
   let parsed: unknown;
   try {
     const { stdout } = await execFileAsync(
@@ -107,7 +102,7 @@ const defaultReadCloudRunLogs: ReadCloudRunLogs = async (
         "read",
         filter,
         `--project=${SHARED_DEV_PROJECT}`,
-        "--limit=1000",
+        `--limit=${CLOUD_RUN_LOG_LIMIT}`,
         "--format=json",
       ],
       { timeout: 45_000, maxBuffer: 16 * 1024 * 1024 },
@@ -210,6 +205,10 @@ export async function runFleetGoogleInviteLiveCommand(
         "Use preflight, send, readback, deactivate, or scan.",
       );
     }
+
+    // Clear any prior receipt (e.g. a preflight "passed" receipt) so a failed
+    // run can never leave behind a stale passed receipt for upload.
+    await rm(file("receipt.json"), { force: true });
 
     const target = validateTargetEnv(
       env,

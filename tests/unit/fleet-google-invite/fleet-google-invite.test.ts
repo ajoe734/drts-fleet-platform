@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
   existsSync,
   mkdtempSync,
@@ -24,10 +25,12 @@ import {
   ALLOWED_FLEET_ENTRY_SLUG,
   ALLOWED_FLEET_PARTNER_ID,
   ALLOWLIST_SECRET_NAME,
+  CLOUD_RUN_LOG_LIMIT,
   FLEET_INVITE_ROLE_CODE,
   FleetGoogleInviteError,
   SHARED_DEV_PROJECT,
   SHARED_DEV_REGION,
+  buildCloudRunLogFilter,
   checkServingAllowlist,
   findFleetInviteLeaks,
   parseInviteeEmail,
@@ -356,7 +359,12 @@ describe("target env and invitee email validation", () => {
     for (const action of ["readback", "deactivate"] as const) {
       const code = await runFleetGoogleInviteLiveCommand(
         "preflight",
-        makeBaseEnv({ FLEET_GOOGLE_INVITE_ACTION: action }),
+        makeBaseEnv({
+          FLEET_GOOGLE_INVITE_ACTION: action,
+          ...(action === "deactivate"
+            ? { FLEET_GOOGLE_INVITE_MEMBERSHIP_ID: MEMBERSHIP_ID }
+            : {}),
+        }),
         {
           evidenceDir: dir,
           print: (line) => printed.push(line),
@@ -695,6 +703,411 @@ describe("runSendAction", () => {
     ).rejects.toMatchObject({ code: "runtime_revision_changed" });
     expect(requests).toHaveLength(0);
   });
+
+  it("handles definite 4xx rejection as send_failed without extra readback", async () => {
+    let inviteCalls = 0;
+    let getInviteCalls = 0;
+    const { api } = makeFakeApi(async (req) => {
+      if (req.method === "GET" && req.path.includes("/invitations")) {
+        getInviteCalls += 1;
+        return { status: 200, candidateSha: SHA, body: { data: { items: [] } } };
+      }
+      if (req.method === "GET") {
+        return { status: 200, candidateSha: SHA, body: { data: { items: [] } } };
+      }
+      if (req.path === "/api/identity/step-up-proofs") {
+        return { status: 201, candidateSha: SHA, body: { data: { step_up_reference: "stepup_400ref0001" } } };
+      }
+      inviteCalls += 1;
+      return {
+        status: 400,
+        candidateSha: SHA,
+        body: { error: { code: "INVALID_REQUEST" } },
+      };
+    });
+    const result = await runSendAction({
+      target: target(),
+      before: makeSnapshot(),
+      api,
+      deployment: makeDeploymentChecker(),
+      ...makeAllowlistGcloud(),
+      forbiddenSecrets: [INVITEE],
+      nowMs: now,
+    });
+    expect(inviteCalls).toBe(1);
+    expect(getInviteCalls).toBe(1);
+    expect(result.exitCode).toBe(1);
+    expect(result.receipt).toMatchObject({
+      action: "send",
+      outcome: "send_failed",
+      reason: "invitation_request_rejected",
+      httpStatus: 400,
+      errorCode: "INVALID_REQUEST",
+      postAttempts: 1,
+      invitationId: null,
+    });
+  });
+
+  it("P2a: reads back once and reports invitation_id when API answers 500 after creating the invitation", async () => {
+    const dir = makeTempDir();
+    writeFileSync(path.join(dir, "runtime-before.json"), JSON.stringify(makeSnapshot()));
+    let clock = Date.parse("2026-12-26T16:00:00.000Z");
+    let invitations: unknown[] = [];
+    let roles: unknown[] = [];
+    let invitePosts = 0;
+    let inviteGets = 0;
+    const created = makeInvitation({ createdAt: new Date(clock).toISOString() });
+    const replace = {
+      ...makeAllowlistGcloud(),
+      nowMs: () => clock,
+      describe: async (name: string) => {
+        const service: LiveService =
+          name === "drts-dev-api"
+            ? "api"
+            : name === "drts-dev-fleet-partner-portal-web"
+              ? "fleet"
+              : "admin";
+        return makeServiceMetadata(service);
+      },
+      api: {
+        nowMs: () => clock,
+        fetch: (async (url: URL, init?: RequestInit) => {
+          clock += 100;
+          if (url.pathname === "/control-plane-proxy/auth/token") {
+            return Response.json(
+              { token: "admin-tok", session_id: "sid-admin" },
+              { status: 201, headers: { "x-drts-candidate-sha": SHA } },
+            );
+          }
+          if (url.pathname === "/api/auth/session") {
+            return Response.json(
+              {
+                data: {
+                  active: true,
+                  identity: {
+                    principal_id: "admin-p",
+                    realm: "platform",
+                    actor_type: "platform_admin",
+                    session_id: "sid-admin",
+                  },
+                },
+              },
+              { headers: { "x-drts-candidate-sha": SHA } },
+            );
+          }
+          if (url.pathname === "/api/auth/logout") {
+            return Response.json({ data: { revoked: true } }, { headers: { "x-drts-candidate-sha": SHA } });
+          }
+          if (url.pathname === "/api/identity/step-up-proofs") {
+            return Response.json(
+              { data: { step_up_reference: "stepup_p2aref0001" } },
+              { status: 201, headers: { "x-drts-candidate-sha": SHA } },
+            );
+          }
+          if (url.pathname.endsWith("/invitations") && init?.method === "POST") {
+            invitePosts += 1;
+            invitations = [created];
+            roles = [makeRole({ status: "invited" })];
+            return Response.json({}, { status: 500, headers: { "x-drts-candidate-sha": SHA } });
+          }
+          if (url.pathname.endsWith("/invitations")) {
+            inviteGets += 1;
+            return Response.json({ data: { items: invitations } }, { headers: { "x-drts-candidate-sha": SHA } });
+          }
+          return Response.json({ data: { items: roles } }, { headers: { "x-drts-candidate-sha": SHA } });
+        }) as typeof fetch,
+      },
+    };
+    const env = makeBaseEnv({ FLEET_GOOGLE_INVITE_ACTION: "send" });
+    expect(await runFleetGoogleInviteLiveCommand("preflight", env, { evidenceDir: dir, replace, print: () => {} })).toBe(0);
+    const code = await runFleetGoogleInviteLiveCommand("send", env, { evidenceDir: dir, replace, print: () => {} });
+    expect(code).toBe(1);
+    expect(invitePosts).toBe(1);
+    expect(inviteGets).toBe(2);
+    const receipt = JSON.parse(readFileSync(path.join(dir, "receipt.json"), "utf8"));
+    expect(receipt).toMatchObject({
+      action: "send",
+      outcome: "uncertain_after_send",
+      postAttempts: 1,
+      httpStatus: 500,
+      invitationId: INVITATION_ID,
+      membershipId: MEMBERSHIP_ID,
+      deliveryStatus: "delivered",
+    });
+    expect(await runFleetGoogleInviteLiveCommand("scan", env, { evidenceDir: dir, print: () => {} })).toBe(0);
+  });
+
+  it("P2b: overwrites preflight receipt and reads back when proxy answers 504 without SHA header", async () => {
+    const dir = makeTempDir();
+    writeFileSync(path.join(dir, "runtime-before.json"), JSON.stringify(makeSnapshot()));
+    let clock = Date.parse("2026-12-26T16:00:00.000Z");
+    let invitations: unknown[] = [];
+    let invitePosts = 0;
+    const created = makeInvitation({ createdAt: new Date(clock).toISOString() });
+    const replace = {
+      ...makeAllowlistGcloud(),
+      nowMs: () => clock,
+      describe: async (name: string) => {
+        const service: LiveService =
+          name === "drts-dev-api"
+            ? "api"
+            : name === "drts-dev-fleet-partner-portal-web"
+              ? "fleet"
+              : "admin";
+        return makeServiceMetadata(service);
+      },
+      api: {
+        nowMs: () => clock,
+        fetch: (async (url: URL, init?: RequestInit) => {
+          clock += 100;
+          if (url.pathname === "/control-plane-proxy/auth/token") {
+            return Response.json(
+              { token: "admin-tok", session_id: "sid-admin" },
+              { status: 201, headers: { "x-drts-candidate-sha": SHA } },
+            );
+          }
+          if (url.pathname === "/api/auth/session") {
+            return Response.json(
+              {
+                data: {
+                  active: true,
+                  identity: {
+                    principal_id: "admin-p",
+                    realm: "platform",
+                    actor_type: "platform_admin",
+                    session_id: "sid-admin",
+                  },
+                },
+              },
+              { headers: { "x-drts-candidate-sha": SHA } },
+            );
+          }
+          if (url.pathname === "/api/auth/logout") {
+            return Response.json({ data: { revoked: true } }, { headers: { "x-drts-candidate-sha": SHA } });
+          }
+          if (url.pathname === "/api/identity/step-up-proofs") {
+            return Response.json(
+              { data: { step_up_reference: "stepup_p2bref0001" } },
+              { status: 201, headers: { "x-drts-candidate-sha": SHA } },
+            );
+          }
+          if (url.pathname.endsWith("/invitations") && init?.method === "POST") {
+            invitePosts += 1;
+            invitations = [created];
+            return new Response("{}", { status: 504 });
+          }
+          if (url.pathname.endsWith("/invitations")) {
+            return Response.json({ data: { items: invitations } }, { headers: { "x-drts-candidate-sha": SHA } });
+          }
+          return Response.json({ data: { items: [] } }, { headers: { "x-drts-candidate-sha": SHA } });
+        }) as typeof fetch,
+      },
+    };
+    const env = makeBaseEnv({ FLEET_GOOGLE_INVITE_ACTION: "send" });
+    expect(await runFleetGoogleInviteLiveCommand("preflight", env, { evidenceDir: dir, replace, print: () => {} })).toBe(0);
+    const code = await runFleetGoogleInviteLiveCommand("send", env, { evidenceDir: dir, replace, print: () => {} });
+    expect(code).toBe(1);
+    expect(invitePosts).toBe(1);
+    const receipt = JSON.parse(readFileSync(path.join(dir, "receipt.json"), "utf8"));
+    expect(receipt).toMatchObject({
+      action: "send",
+      outcome: "uncertain_after_send",
+      reason: "post_response_sha_mismatch",
+      postAttempts: 1,
+      httpStatus: 504,
+      invitationId: INVITATION_ID,
+      membershipId: MEMBERSHIP_ID,
+    });
+    expect(await runFleetGoogleInviteLiveCommand("scan", env, { evidenceDir: dir, print: () => {} })).toBe(0);
+  });
+
+  it("P2c: retains 201 invitation fields and overwrites preflight receipt when post-send list returns 503", async () => {
+    const dir = makeTempDir();
+    writeFileSync(path.join(dir, "runtime-before.json"), JSON.stringify(makeSnapshot()));
+    let clock = Date.parse("2026-12-26T16:00:00.000Z");
+    let posted = false;
+    const created = makeInvitation({ createdAt: new Date(clock).toISOString() });
+    const replace = {
+      ...makeAllowlistGcloud(),
+      nowMs: () => clock,
+      describe: async (name: string) => {
+        const service: LiveService =
+          name === "drts-dev-api"
+            ? "api"
+            : name === "drts-dev-fleet-partner-portal-web"
+              ? "fleet"
+              : "admin";
+        return makeServiceMetadata(service);
+      },
+      api: {
+        nowMs: () => clock,
+        fetch: (async (url: URL, init?: RequestInit) => {
+          clock += 100;
+          if (url.pathname === "/control-plane-proxy/auth/token") {
+            return Response.json(
+              { token: "admin-tok", session_id: "sid-admin" },
+              { status: 201, headers: { "x-drts-candidate-sha": SHA } },
+            );
+          }
+          if (url.pathname === "/api/auth/session") {
+            return Response.json(
+              {
+                data: {
+                  active: true,
+                  identity: {
+                    principal_id: "admin-p",
+                    realm: "platform",
+                    actor_type: "platform_admin",
+                    session_id: "sid-admin",
+                  },
+                },
+              },
+              { headers: { "x-drts-candidate-sha": SHA } },
+            );
+          }
+          if (url.pathname === "/api/auth/logout") {
+            return Response.json({ data: { revoked: true } }, { headers: { "x-drts-candidate-sha": SHA } });
+          }
+          if (url.pathname === "/api/identity/step-up-proofs") {
+            return Response.json(
+              { data: { step_up_reference: "stepup_p2cref0001" } },
+              { status: 201, headers: { "x-drts-candidate-sha": SHA } },
+            );
+          }
+          if (url.pathname.endsWith("/invitations") && init?.method === "POST") {
+            posted = true;
+            return Response.json(
+              {
+                data: {
+                  invitation: {
+                    invitation_id: created.invitationId,
+                    membership_id: created.membershipId,
+                    fleet_partner_id: created.fleetPartnerId,
+                    entry_slug: created.entrySlug,
+                    email: created.email,
+                    role_code: created.roleCode,
+                    delivery_status: created.deliveryStatus,
+                    expires_at: created.expiresAt,
+                    accepted_at: null,
+                    revoked_at: null,
+                    created_at: created.createdAt,
+                  },
+                  member: { membership_id: MEMBERSHIP_ID, principal_id: PRINCIPAL_ID },
+                  delivery_outcome: "sent",
+                },
+              },
+              { status: 201, headers: { "x-drts-candidate-sha": SHA } },
+            );
+          }
+          if (url.pathname.endsWith("/invitations")) {
+            return posted
+              ? Response.json({ error: { code: "UNAVAILABLE" } }, { status: 503, headers: { "x-drts-candidate-sha": SHA } })
+              : Response.json({ data: { items: [] } }, { headers: { "x-drts-candidate-sha": SHA } });
+          }
+          return Response.json({ data: { items: [] } }, { headers: { "x-drts-candidate-sha": SHA } });
+        }) as typeof fetch,
+      },
+    };
+    const env = makeBaseEnv({ FLEET_GOOGLE_INVITE_ACTION: "send" });
+    expect(await runFleetGoogleInviteLiveCommand("preflight", env, { evidenceDir: dir, replace, print: () => {} })).toBe(0);
+    const code = await runFleetGoogleInviteLiveCommand("send", env, { evidenceDir: dir, replace, print: () => {} });
+    expect(code).toBe(1);
+    const receipt = JSON.parse(readFileSync(path.join(dir, "receipt.json"), "utf8"));
+    expect(receipt).toMatchObject({
+      action: "send",
+      outcome: "uncertain_after_send",
+      reason: "post_send_readback_failed",
+      httpStatus: 201,
+      postAttempts: 1,
+      invitationId: INVITATION_ID,
+      membershipId: MEMBERSHIP_ID,
+      principalId: PRINCIPAL_ID,
+      deliveryStatus: "delivered",
+      sentAt: created.createdAt,
+      expiresAt: created.expiresAt,
+    });
+    expect(await runFleetGoogleInviteLiveCommand("scan", env, { evidenceDir: dir, print: () => {} })).toBe(0);
+  });
+
+  it("P3: does not report an older revoked invitation when POST throws before reaching the API", async () => {
+    const oldRevoked = makeInvitation({
+      invitationId: "invitation_old",
+      createdAt: "2026-12-20T10:00:00.000Z",
+      expiresAt: "2026-12-23T10:00:00.000Z",
+      revokedAt: "2026-12-21T10:00:00.000Z",
+    });
+    let inviteCalls = 0;
+    const { api } = makeFakeApi(async (req) => {
+      if (req.method === "GET" && req.path.includes("/invitations")) {
+        return { status: 200, candidateSha: SHA, body: { data: { items: [oldRevoked] } } };
+      }
+      if (req.method === "GET" && req.path.includes("/human-roles")) {
+        return { status: 200, candidateSha: SHA, body: { data: { items: [makeRole({ status: "disabled" })] } } };
+      }
+      if (req.path === "/api/identity/step-up-proofs") {
+        return { status: 201, candidateSha: SHA, body: { data: { step_up_reference: "stepup_p3ref0001" } } };
+      }
+      inviteCalls += 1;
+      throw new TypeError("fetch failed");
+    });
+    const result = await runSendAction({
+      target: target(),
+      before: makeSnapshot(),
+      api,
+      deployment: makeDeploymentChecker(),
+      ...makeAllowlistGcloud(),
+      forbiddenSecrets: [INVITEE],
+      nowMs: now,
+    });
+    expect(inviteCalls).toBe(1);
+    expect(result.exitCode).toBe(1);
+    expect(result.receipt).toMatchObject({
+      action: "send",
+      outcome: "uncertain_after_send",
+      reason: "send_request_error",
+      postAttempts: 1,
+      invitationId: null,
+      membershipId: null,
+      deliveryStatus: null,
+      sentAt: null,
+      expiresAt: null,
+    });
+  });
+
+  it("clears stale preflight passed receipt when send, readback, or deactivate fails early", async () => {
+    for (const action of ["send", "readback", "deactivate"] as const) {
+      const dir = makeTempDir();
+      writeFileSync(path.join(dir, "runtime-before.json"), JSON.stringify(makeSnapshot()));
+      const env = makeBaseEnv({
+        FLEET_GOOGLE_INVITE_ACTION: action,
+        ...(action === "deactivate"
+          ? { FLEET_GOOGLE_INVITE_MEMBERSHIP_ID: MEMBERSHIP_ID }
+          : {}),
+      });
+      const replace = makeAllowlistGcloud();
+      expect(
+        await runFleetGoogleInviteLiveCommand("preflight", env, {
+          evidenceDir: dir,
+          replace,
+          print: () => {},
+        }),
+      ).toBe(0);
+      expect(existsSync(path.join(dir, "receipt.json"))).toBe(true);
+      const failCode = await runFleetGoogleInviteLiveCommand(
+        action,
+        makeBaseEnv({
+          FLEET_GOOGLE_INVITE_ACTION: action,
+          PWD_JOURNEY_API_ID_TOKEN: "",
+          ...(action === "deactivate"
+            ? { FLEET_GOOGLE_INVITE_MEMBERSHIP_ID: MEMBERSHIP_ID }
+            : {}),
+        }),
+        { evidenceDir: dir, replace, print: () => {} },
+      );
+      expect(failCode).toBe(1);
+      expect(existsSync(path.join(dir, "receipt.json"))).toBe(false);
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -982,6 +1395,225 @@ describe("runReadbackAction", () => {
     expect(JSON.stringify(sanitized)).not.toContain("secretcode");
     expect(JSON.stringify(sanitized)).not.toContain("secretstate");
   });
+
+  it("P1: remains not_established across repeated readback runs when user never opened the Fleet portal", async () => {
+    const dir = makeTempDir();
+    writeFileSync(path.join(dir, "runtime-before.json"), JSON.stringify(makeSnapshot()));
+    let clock = Date.parse("2026-12-26T16:15:00.000Z");
+    const fx = makeReadbackFixtures();
+    fx.fleetLogs = fx.fleetLogs.filter((l) => l.insertId !== "f_home");
+    fx.apiLogs = fx.apiLogs.filter((l) => l.insertId !== "a_session");
+    const apiLogs = [...fx.apiLogs];
+    let logSeq = 10;
+    const replace = {
+      nowMs: () => clock,
+      describe: async (name: string) => {
+        const service: LiveService =
+          name === "drts-dev-api"
+            ? "api"
+            : name === "drts-dev-fleet-partner-portal-web"
+              ? "fleet"
+              : "admin";
+        return makeServiceMetadata(service);
+      },
+      readCloudRunLogs: async (q: { serviceName: string }) =>
+        q.serviceName === "drts-dev-api" ? apiLogs : fx.fleetLogs,
+      api: {
+        nowMs: () => clock,
+        fetch: (async (url: URL) => {
+          clock += 100;
+          if (url.pathname === "/control-plane-proxy/auth/token") {
+            return Response.json(
+              { token: "admin-tok", session_id: "sid-admin" },
+              { status: 201, headers: { "x-drts-candidate-sha": SHA } },
+            );
+          }
+          if (url.pathname === "/api/auth/session") {
+            apiLogs.push(
+              makeLog({
+                insertId: `admin_sess_${++logSeq}`,
+                timestamp: new Date(clock).toISOString(),
+                method: "GET",
+                pathname: "/api/auth/session",
+                status: 200,
+              }),
+            );
+            return Response.json(
+              {
+                data: {
+                  active: true,
+                  identity: {
+                    principal_id: "admin-p",
+                    realm: "platform",
+                    actor_type: "platform_admin",
+                    session_id: "sid-admin",
+                  },
+                },
+              },
+              { headers: { "x-drts-candidate-sha": SHA } },
+            );
+          }
+          if (url.pathname === "/api/auth/logout") {
+            return Response.json({ data: { revoked: true } }, { headers: { "x-drts-candidate-sha": SHA } });
+          }
+          if (url.pathname.includes("/invitations")) {
+            return Response.json({ data: { items: [fx.invitation] } }, { headers: { "x-drts-candidate-sha": SHA } });
+          }
+          if (url.pathname.includes("/human-roles")) {
+            return Response.json({ data: { items: [fx.role] } }, { headers: { "x-drts-candidate-sha": SHA } });
+          }
+          if (url.pathname.includes("/security-events")) {
+            return Response.json({ data: { items: fx.events } }, { headers: { "x-drts-candidate-sha": SHA } });
+          }
+          return Response.json({ data: fx.sessions }, { headers: { "x-drts-candidate-sha": SHA } });
+        }) as typeof fetch,
+      },
+    };
+    const env = makeBaseEnv({ FLEET_GOOGLE_INVITE_ACTION: "readback" });
+    expect(await runFleetGoogleInviteLiveCommand("readback", env, { evidenceDir: dir, replace, print: () => {} })).toBe(1);
+    const first = JSON.parse(readFileSync(path.join(dir, "receipt.json"), "utf8"));
+    expect(first.established).toBe(false);
+    expect(first.unmetReasons).toContain("post_login_session_readback_not_observed");
+
+    clock += 60_000;
+    expect(await runFleetGoogleInviteLiveCommand("readback", env, { evidenceDir: dir, replace, print: () => {} })).toBe(1);
+    const second = JSON.parse(readFileSync(path.join(dir, "receipt.json"), "utf8"));
+    expect(second.established).toBe(false);
+    expect(second.unmetReasons).toContain("post_login_session_readback_not_observed");
+  });
+
+  it("P1b: rejects standalone API /api/auth/session 200 without corroborating Fleet request", async () => {
+    const fx = makeReadbackFixtures();
+    fx.fleetLogs = fx.fleetLogs.filter((l) => l.insertId !== "f_home");
+    fx.apiLogs = fx.apiLogs.map((l) =>
+      l.insertId === "a_session" ? { ...l, timestamp: "2026-12-26T16:14:00.000Z" } : l,
+    );
+    const result = await runReadbackAction({
+      target: target(),
+      before: makeSnapshot(),
+      api: makeReadbackApi(fx),
+      deployment: makeDeploymentChecker(),
+      readCloudRunLogs: async (q) =>
+        q.serviceName === "drts-dev-api" ? fx.apiLogs : fx.fleetLogs,
+      nowMs: now,
+    });
+    expect(result.exitCode).toBe(1);
+    expect(result.receipt.established).toBe(false);
+    expect(result.receipt.sameRevisionPostLoginSessionReadback.fleetCorroboration).toBeNull();
+    expect(result.receipt.unmetReasons).toContain("post_login_session_readback_not_observed");
+  });
+
+  it("requires API /api/auth/session 200 to fall within the Fleet request time span", async () => {
+    const fx = makeReadbackFixtures();
+    fx.fleetLogs = fx.fleetLogs.map((l) =>
+      l.insertId === "f_home" ? { ...l, latencyMs: 300 } : l,
+    );
+    fx.apiLogs = fx.apiLogs.map((l) =>
+      l.insertId === "a_session" ? { ...l, timestamp: "2026-12-26T16:10:03.000Z" } : l,
+    );
+    const outsideWithLatency = await runReadbackAction({
+      target: target(),
+      before: makeSnapshot(),
+      api: makeReadbackApi(fx),
+      deployment: makeDeploymentChecker(),
+      readCloudRunLogs: async (q) =>
+        q.serviceName === "drts-dev-api" ? fx.apiLogs : fx.fleetLogs,
+      nowMs: now,
+    });
+    expect(outsideWithLatency.exitCode).toBe(1);
+    expect(outsideWithLatency.receipt.unmetReasons).toContain(
+      "post_login_session_readback_not_observed",
+    );
+
+    const fxNoLatency = makeReadbackFixtures();
+    fxNoLatency.apiLogs = fxNoLatency.apiLogs.map((l) =>
+      l.insertId === "a_session" ? { ...l, timestamp: "2026-12-26T16:10:15.000Z" } : l,
+    );
+    const outsideDefault = await runReadbackAction({
+      target: target(),
+      before: makeSnapshot(),
+      api: makeReadbackApi(fxNoLatency),
+      deployment: makeDeploymentChecker(),
+      readCloudRunLogs: async (q) =>
+        q.serviceName === "drts-dev-api" ? fxNoLatency.apiLogs : fxNoLatency.fleetLogs,
+      nowMs: now,
+    });
+    expect(outsideDefault.exitCode).toBe(1);
+    expect(outsideDefault.receipt.unmetReasons).toContain(
+      "post_login_session_readback_not_observed",
+    );
+
+    const fxFleetSession = makeReadbackFixtures();
+    fxFleetSession.fleetLogs = fxFleetSession.fleetLogs.map((l) =>
+      l.insertId === "f_home"
+        ? { ...l, pathname: "/api/auth/session", latencyMs: 400 }
+        : l,
+    );
+    const insideFleetSession = await runReadbackAction({
+      target: target(),
+      before: makeSnapshot(),
+      api: makeReadbackApi(fxFleetSession),
+      deployment: makeDeploymentChecker(),
+      readCloudRunLogs: async (q) =>
+        q.serviceName === "drts-dev-api" ? fxFleetSession.apiLogs : fxFleetSession.fleetLogs,
+      nowMs: now,
+    });
+    expect(insideFleetSession.exitCode).toBe(0);
+    expect(insideFleetSession.receipt.established).toBe(true);
+  });
+
+  it("restricts Cloud Run log queries to needed paths and fails closed at the 1000-entry limit", async () => {
+    const fleetFilter = buildCloudRunLogFilter({
+      serviceName: "drts-dev-fleet-partner-portal-web",
+      revision: FLEET_REV,
+      startIso: "2026-12-26T16:00:00.000Z",
+      endIso: "2026-12-26T16:15:00.000Z",
+    });
+    expect(fleetFilter).toContain('resource.labels.service_name="drts-dev-fleet-partner-portal-web"');
+    expect(fleetFilter).toContain("(/|/api/auth/(login|callback|session))");
+
+    const apiFilter = buildCloudRunLogFilter({
+      serviceName: "drts-dev-api",
+      revision: API_REV,
+      startIso: "2026-12-26T16:00:00.000Z",
+      endIso: "2026-12-26T16:15:00.000Z",
+    });
+    expect(apiFilter).toContain('resource.labels.service_name="drts-dev-api"');
+    expect(apiFilter).toContain("/api/auth/(partner/login|partner/callback-session|session)");
+
+    const rawFull = Array.from({ length: CLOUD_RUN_LOG_LIMIT }, (_, i) => ({
+      insertId: `log_${i}`,
+      timestamp: "2026-12-26T16:10:00.000Z",
+      resource: {
+        type: "cloud_run_revision",
+        labels: { service_name: "drts-dev-api", revision_name: API_REV },
+      },
+      httpRequest: {
+        requestMethod: "GET",
+        requestUrl: "https://host.example/api/auth/session",
+        status: 200,
+      },
+    }));
+    expect(() =>
+      sanitizeCloudRunRequestLogs(rawFull, "drts-dev-api", API_REV),
+    ).toThrowError(expect.objectContaining({ code: "cloud_run_logs_truncated" }));
+
+    const fx = makeReadbackFixtures();
+    const sanitizedFull = Array.from({ length: CLOUD_RUN_LOG_LIMIT }, (_, i) =>
+      makeLog({ insertId: `s_${i}` }),
+    );
+    await expect(
+      runReadbackAction({
+        target: target(),
+        before: makeSnapshot(),
+        api: makeReadbackApi(fx),
+        deployment: makeDeploymentChecker(),
+        readCloudRunLogs: async (q) =>
+          q.serviceName === "drts-dev-api" ? sanitizedFull : fx.fleetLogs,
+        nowMs: now,
+      }),
+    ).rejects.toMatchObject({ code: "cloud_run_logs_truncated" });
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -990,7 +1622,13 @@ describe("runReadbackAction", () => {
 
 describe("runDeactivateAction", () => {
   const target = (extra: Partial<LiveEnv> = {}) =>
-    validateTargetEnv(makeBaseEnv({ FLEET_GOOGLE_INVITE_ACTION: "deactivate", ...extra }));
+    validateTargetEnv(
+      makeBaseEnv({
+        FLEET_GOOGLE_INVITE_ACTION: "deactivate",
+        FLEET_GOOGLE_INVITE_MEMBERSHIP_ID: MEMBERSHIP_ID,
+        ...extra,
+      }),
+    );
   const now = () => Date.parse("2026-12-26T16:30:00.000Z");
 
   it("revokes pending invitations, deactivates member, and confirms readback", async () => {
@@ -1140,6 +1778,91 @@ describe("runDeactivateAction", () => {
     expect(result.receipt.outcome).toBe("verification_failed");
     expect(result.receipt.remainingActiveSessions).toBe(1);
   });
+
+  it("P4: refuses deactivate without membership_id before any write and leaves existing active member untouched", async () => {
+    const dir = makeTempDir();
+    writeFileSync(path.join(dir, "runtime-before.json"), JSON.stringify(makeSnapshot()));
+    let memberStatus = "active";
+    const posts: string[] = [];
+    const replace = {
+      ...makeAllowlistGcloud(),
+      describe: async (name: string) => {
+        const service: LiveService =
+          name === "drts-dev-api"
+            ? "api"
+            : name === "drts-dev-fleet-partner-portal-web"
+              ? "fleet"
+              : "admin";
+        return makeServiceMetadata(service);
+      },
+      api: {
+        nowMs: now,
+        fetch: (async (url: URL, init?: RequestInit) => {
+          if (init?.method === "POST" && !/step-up|logout|auth\/token/.test(url.pathname)) {
+            posts.push(url.pathname);
+          }
+          if (url.pathname === "/control-plane-proxy/auth/token") {
+            return Response.json(
+              { token: "admin-tok", session_id: "sid-admin" },
+              { status: 201, headers: { "x-drts-candidate-sha": SHA } },
+            );
+          }
+          if (url.pathname === "/api/auth/session") {
+            return Response.json(
+              {
+                data: {
+                  active: true,
+                  identity: {
+                    principal_id: "admin-p",
+                    realm: "platform",
+                    actor_type: "platform_admin",
+                    session_id: "sid-admin",
+                  },
+                },
+              },
+              { headers: { "x-drts-candidate-sha": SHA } },
+            );
+          }
+          if (url.pathname === "/api/auth/logout") {
+            return Response.json({ data: { revoked: true } }, { headers: { "x-drts-candidate-sha": SHA } });
+          }
+          if (url.pathname.endsWith("/invitations")) {
+            return Response.json(
+              { data: { items: [makeInvitation({ acceptedAt: "2026-11-01T11:00:00.000Z" })] } },
+              { headers: { "x-drts-candidate-sha": SHA } },
+            );
+          }
+          if (url.pathname.endsWith("/human-roles")) {
+            return Response.json(
+              { data: { items: [makeRole({ status: memberStatus })] } },
+              { headers: { "x-drts-candidate-sha": SHA } },
+            );
+          }
+          if (url.pathname.endsWith("/deactivate")) {
+            memberStatus = "disabled";
+            return Response.json({ data: { status: "disabled" } }, { status: 201, headers: { "x-drts-candidate-sha": SHA } });
+          }
+          return Response.json({ data: { items: [] } }, { headers: { "x-drts-candidate-sha": SHA } });
+        }) as typeof fetch,
+      },
+    };
+    const sendCode = await runFleetGoogleInviteLiveCommand(
+      "send",
+      makeBaseEnv({ FLEET_GOOGLE_INVITE_ACTION: "send" }),
+      { evidenceDir: dir, replace, print: () => {} },
+    );
+    expect(sendCode).toBe(1);
+    const deactivateOut: string[] = [];
+    const deactCode = await runFleetGoogleInviteLiveCommand(
+      "deactivate",
+      makeBaseEnv({ FLEET_GOOGLE_INVITE_ACTION: "deactivate" }),
+      { evidenceDir: dir, replace, print: (line) => deactivateOut.push(line) },
+    );
+    expect(deactCode).toBe(1);
+    expect(deactivateOut.join("\n")).toContain("FLEET_GOOGLE_INVITE_MEMBERSHIP_ID is required");
+    expect(posts).toEqual([]);
+    expect(memberStatus).toBe("active");
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1164,8 +1887,32 @@ describe("leak scan", () => {
     ["Cookie header", "Cookie: foo=bar", []],
     ["Bearer header", "Bearer some-token", []],
     ["Google access token", "ya29.a0AfH6SMBx12345", []],
+    ["recovery code", "ABCD-2345", []],
+    ["multi-segment recovery code", "2345-6789-ABCD", []],
+    ["recovery code alongside UUID", "00000000-2345-4678-89ab-000000000000 ABCD-2345", []],
   ])("detects %s", (_label, text, secrets) => {
     expect(findFleetInviteLeaks(text, secrets).length).toBeGreaterThan(0);
+  });
+
+  it("does not trigger recovery_code false positives on standard or prefixed UUIDs", () => {
+    expect(
+      findFleetInviteLeaks(
+        JSON.stringify([
+          "00000000-2345-4678-89ab-000000000000",
+          "membership_00000000-2345-4678-89ab-000000000000",
+          "principal_11111111-2345-4678-9abc-111111111111",
+          "invitation_22222222-3456-4789-abcd-222222222222",
+        ]),
+        [],
+      ),
+    ).toEqual([]);
+
+    let hits = 0;
+    for (let i = 0; i < 5_000; i += 1) {
+      const sample = JSON.stringify(Array.from({ length: 5 }, () => randomUUID()));
+      if (findFleetInviteLeaks(sample, []).length > 0) hits += 1;
+    }
+    expect(hits).toBe(0);
   });
 
   it("fails scan command without printing leaked values", async () => {
@@ -1401,6 +2148,17 @@ describe("shared-dev-password-journey workflow contract", () => {
         FLEET_GOOGLE_INVITE_MEMBERSHIP_ID: "bad/id",
       }).status,
     ).not.toBe(0);
+    expect(
+      runStep0({
+        FLEET_GOOGLE_INVITE_ACTION: "deactivate",
+      }).status,
+    ).not.toBe(0);
+    expect(
+      runStep0({
+        FLEET_GOOGLE_INVITE_ACTION: "deactivate",
+        FLEET_GOOGLE_INVITE_MEMBERSHIP_ID: "membership_1",
+      }).status,
+    ).toBe(0);
   });
 
   it("masks original and lowercased invitee email and prints nothing else", () => {
