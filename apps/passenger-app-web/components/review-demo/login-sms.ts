@@ -19,7 +19,7 @@ async function requestReviewSms(
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(command),
-    signal,
+    ...(signal ? { signal } : {}),
   });
   const body = await response.json();
   if (!response.ok)
