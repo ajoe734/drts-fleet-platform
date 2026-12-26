@@ -790,6 +790,7 @@ export function standInVoiceApi(sessionId, handoffId, now = () => 0) {
         "",
       );
       const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      const atMs = now(); // Before anything that it changes.
       const [action, result] = answer(
         method,
         path,
@@ -801,7 +802,7 @@ export function standInVoiceApi(sessionId, handoffId, now = () => 0) {
         throw new Error(`No stand-in for ${method} ${path}`);
       }
       const status = result.status ?? 201;
-      requests.push({ action, method, path, status, body, by, atMs: now() });
+      requests.push({ action, method, path, status, body, by, atMs });
       return { ...result, status };
     },
   };

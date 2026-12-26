@@ -167,7 +167,7 @@ tests/e2e/voice-audio/scenario/run-isolated.sh NEW_PRIVATE_EVIDENCE_DIRECTORY PB
 | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 席位腿         | `wrong_number_of_seat_legs`、`more_than_one_seat_leg`、`seat_leg_remains`、`seat_not_withdrawn_while_ringing`、`seat_got_no_bye`、`seat_rang_on_after_withdrawal`（撤回後超過 5 秒仍未結束） |
 | 乘客與資源     | `caller_did_not_stay`、`relay_or_bridge_remains`、`pbx_resources_remain`                                                                                                                     |
-| 沒有假接通     | `media_ack_after_failure`、`published_as_connected`、`takeover_without_answer`、`takeover_after_withdrawal`                                                                                  |
+| 沒有假接通     | `media_ack_after_failure`、`published_as_connected`、`connecting_before_takeover`（席位只是在響鈴就公布接通中）、`takeover_without_answer`、`takeover_after_withdrawal`                      |
 | 失敗回報       | `failure_not_reported`、`failure_not_reported_once`、`failure_accepted_after_withdrawal`                                                                                                     |
 | 故障確實發生   | `bridge_was_not_prepared`、`fault_not_injected`、`not_withdrawn_while_ringing`、`not_published_as_cancelled`、`seat_did_not_speak`、`ai_was_not_speaking`                                    |
 | 誰聽到誰       | `seat_got_audio`、`seat_heard_somebody`、`caller_heard_seat`、`caller_did_not_hear_ai`、`no_ai_packets`、`ai_did_not_hear_caller`                                                            |

@@ -1015,6 +1015,19 @@ const BROKEN = [
     ["published_as_connected"],
   ],
   [
+    "no_answer",
+    "it is published as connecting while the seat only rings",
+    ({ conduct }) =>
+      conduct.statuses.splice(1, 0, { atMs: 9_990, status: "connecting" }),
+    ["connecting_before_takeover"],
+  ],
+  [
+    "relay_lost",
+    "it is published as connecting before the seat has taken over",
+    ({ conduct }) => (conduct.statuses[1].atMs = 11_019),
+    ["connecting_before_takeover"],
+  ],
+  [
     "relay_lost",
     "the bridge was never completed",
     ({ conduct }) => conduct.reports.splice(3, 1),

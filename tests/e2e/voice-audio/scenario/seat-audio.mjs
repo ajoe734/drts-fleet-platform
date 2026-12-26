@@ -788,6 +788,13 @@ export function judgeFailedHandoff({
     !statuses.some(({ status }) => status === "connected"),
     "published_as_connected",
   );
+  const takenAtMs = taken("pbx-takeover")[0]?.atMs ?? Infinity;
+  need(
+    statuses.every(
+      ({ status, atMs }) => status !== "connecting" || atMs >= takenAtMs,
+    ),
+    "connecting_before_takeover",
+  );
   const [failures, dropped] = [sent("pbx-dial-failure"), sent("pbx-drop")];
   if (withdrawn) {
     need(
