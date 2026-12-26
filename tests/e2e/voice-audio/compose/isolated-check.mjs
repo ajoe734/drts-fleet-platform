@@ -374,11 +374,14 @@ if (Object.values(checks).every(Boolean)) {
   };
   save("freeze.json", {
     fields,
+    measuredNamespaceHash: scope.runNamespaceHash,
+    replayNamespaceHash: frozen.runNamespaceHash,
     scopeSha256: manifestSha256(frozen),
     candidateSha,
   });
   save("control.json", control);
   entryPoint = await runEntryPoint(frozen);
+  save("positive.json", entryPoint);
   if (
     entryPoint.results.passed.some((s) => s.id === "sip_basic") &&
     entryPoint.cleanup.every((s) => s.status === "released")
@@ -409,6 +412,31 @@ checks.diagnostic =
   entryPoint.results.passed.map((s) => s.id).join() === "sip_basic" &&
   existsSync(media) &&
   JSON.parse(read(media)).runId === entryPoint.runId;
+const bookingPath =
+  entryPoint &&
+  `${env.VOICE_COMPOSE_LOGS}/call-${entryPoint.runId}/booking.json`;
+const booking =
+  bookingPath && existsSync(bookingPath) ? JSON.parse(read(bookingPath)) : null;
+const pending = {
+  orders: 1,
+  jobs: 0,
+  assignments: 0,
+  tasks: 0,
+  dispatch: 1,
+  receipts: 1,
+  consumed: 1,
+};
+checks.confirmedPending =
+  booking?.booking === "blocked" &&
+  booking.receivedFrames > 0 &&
+  booking.decision === "confirm" &&
+  booking.receipt === "succeeded" &&
+  booking.uaToPbx?.lostPackets === 0 &&
+  booking.pbxToUa?.lostPackets === 0 &&
+  Object.entries(pending).every(
+    ([key, count]) =>
+      booking.before?.[key] === 0 && booking.effects?.[key] === count,
+  );
 const cutMedia =
   negative && `${env.VOICE_COMPOSE_LOGS}/call-${negative.runId}/media.json`;
 checks.truncated =

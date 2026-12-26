@@ -3,7 +3,12 @@ import { test } from "node:test";
 import { encodeRtpPacket } from "../sip-to-llm-sim/sip-rtp-ua.mjs";
 import { ENTITY_ID } from "../asterisk/isolated/staging.mjs";
 import { digestBytes } from "../evidence/format.mjs";
-import { packetProfile, checkBridge, bookingReadback } from "./drive-call.mjs";
+import {
+  packetProfile,
+  checkBridge,
+  bookingReadback,
+  carrierEnded,
+} from "./drive-call.mjs";
 
 function packets({
   codec = "PCMU/8000",
@@ -316,4 +321,34 @@ test("a pending request is checked by command and work IDs and never counts as a
   assert.deepEqual(await b.readback.dispatch(), expected);
   b.slot.order_id = "swapped";
   await assert.rejects(b.readback.dispatch(), /dispatch_mismatch/u);
+});
+
+test("hangup requires one ended inbound leg for the exact session, account and Stasis channel", async () => {
+  for (const [rows, expected] of [
+    [[], false],
+    [[{ ended: false }], false],
+    [[{ ended: true }, { ended: true }], false],
+    [[{ ended: true }], true],
+  ]) {
+    const database = {
+      async query(sql, args) {
+        assert.match(sql, /ended_at IS NOT NULL AND ended_at >= started_at/);
+        assert.match(
+          sql,
+          /FROM voice\.call_leg WHERE voice_session_id=\$1 AND provider_account_id=\$2\s+AND provider_leg_id=\$3 AND leg_role='inbound_carrier'/,
+        );
+        assert.deepEqual(args, ["session", "account", "channel"]);
+        return { rows };
+      },
+    };
+    assert.equal(
+      await carrierEnded(
+        { database },
+        { providerAccountId: "account" },
+        "channel",
+        "session",
+      ),
+      expected,
+    );
+  }
 });
