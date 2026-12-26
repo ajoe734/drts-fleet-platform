@@ -102,7 +102,7 @@
     },
     {
       "id": "passenger-native-build-preflight",
-      "pattern": "^apps/passenger-app/scripts/check-build-connection\\.mjs$",
+      "pattern": "^apps/passenger-app/scripts/check-(?:build|bundled)-connection\\.mjs$",
       "classification": "product_operations",
       "status": "active"
     },
