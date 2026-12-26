@@ -130,6 +130,19 @@ async function boundSession(run, fixture, readSlot, channel) {
   return slot;
 }
 
+// With neither a pending handoff nor an active recorder, the production
+// closePbxHandoffCarrier records only the inbound leg's end. The session
+// remains available for a racing enqueue. Never infer closure from BYE.
+export async function carrierEnded(run, fixture, channel, session) {
+  const { rows } = await run.database.query(
+    `SELECT ended_at IS NOT NULL AND ended_at >= started_at AS ended
+   FROM voice.call_leg WHERE voice_session_id=$1 AND provider_account_id=$2
+     AND provider_leg_id=$3 AND leg_role='inbound_carrier'`,
+    [session, fixture.providerAccountId, channel],
+  );
+  return rows.length === 1 && rows[0].ended === true;
+}
+
 const effectNames = [
   "orders",
   "jobs",
@@ -639,7 +652,12 @@ export async function openCall({
             );
             return (
               ended.voice_session_id === receipt.voice_session_id &&
-              ended.media_state === "ended" &&
+              (await carrierEnded(
+                run,
+                api.fixture,
+                links.caller,
+                receipt.voice_session_id,
+              )) &&
               (await current.emptyPbx(signal))
             );
           },
@@ -992,7 +1010,7 @@ async function runBooking({
     await wait(
       async () =>
         !peer.open() &&
-        (await read(armed.confirmation))?.media_state === "ended" &&
+        (await carrierEnded(run, fixture, links.caller, armed.session)) &&
         (await current.emptyPbx(signal)),
       "booking_not_closed",
     );
