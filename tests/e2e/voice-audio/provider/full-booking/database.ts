@@ -74,8 +74,8 @@ export async function effects({ database }: VoiceAudioDatabaseRun) {
     (SELECT count(*)::int FROM voice.work_item WHERE work_type='request_dispatch') dispatch,
     (SELECT count(*)::int FROM voice.command_receipt WHERE action='create_owned_order') receipts,
     (SELECT count(*)::int FROM voice.confirmation WHERE state='consumed') consumed,
-    (SELECT count(*)::int FROM voice.command_receipt WHERE action='change_booking') change_receipts,
-    (SELECT count(*)::int FROM voice.command_receipt WHERE action='cancel_booking') cancel_receipts,
+    (SELECT count(*)::int FROM voice.intent WHERE action='change_booking' AND status='committed') change_receipts,
+    (SELECT count(*)::int FROM voice.intent WHERE action='cancel_booking' AND status='committed') cancel_receipts,
     (SELECT count(*)::int FROM voice.identity_grant WHERE revoked_at IS NULL AND account_verified = true) identity_grants`);
   if (!rows[0]) throw Error("counts_unavailable");
   return rows[0];
@@ -204,9 +204,12 @@ export async function readSlot(
              AND h.state IN ('queued','claimed','active')) AS handoff_queued,
            EXISTS (SELECT FROM voice.proposal cp WHERE cp.voice_session_id=s.voice_session_id
              AND cp.effect='cancel_booking' AND cp.status <> 'consumed') AS has_unarmed_cancel_preview,
-           EXISTS (SELECT FROM voice.command_receipt mr WHERE mr.call_id=s.call_id
+           (EXISTS (SELECT FROM voice.command_receipt mr WHERE mr.call_id=s.call_id
              AND mr.action IN ('create_owned_order','change_booking','cancel_booking')
-             AND mr.status='succeeded') AS call_has_commit_receipt,
+             AND mr.status='succeeded')
+            OR EXISTS (SELECT FROM voice.intent mi WHERE mi.voice_session_id=s.voice_session_id
+             AND mi.action IN ('change_booking','cancel_booking')
+             AND mi.status='committed')) AS call_has_commit_receipt,
            (SELECT count(*)::int FROM voice.identity_grant ig
              WHERE ig.voice_session_id=s.voice_session_id
                AND ig.revoked_at IS NULL
@@ -222,7 +225,15 @@ export async function readSlot(
             p.payload->>'passengerCount'='1') AS route_matches,
            p.intent_id,p.proposal_ref,p.operation_ref,p.status AS proposal_status,
            p.expires_at > now() AS proposal_current,
-           r.status AS receipt_status,r.order_id,
+           CASE WHEN p.effect='create_booking' THEN r.status
+                WHEN r.status IS NOT NULL THEN r.status
+                WHEN i.status='committed' THEN 'succeeded'
+                WHEN i.status='failed' THEN 'failed'
+                WHEN i.status='abandoned' THEN 'rejected'
+                ELSE NULL END AS receipt_status,
+           CASE WHEN p.effect='create_booking' THEN r.order_id
+                ELSE coalesce(r.order_id, CASE WHEN i.status='committed' THEN i.bound_order_id ELSE NULL END)
+                END AS order_id,
            target_o.status AS order_status,
            (target_o.record->>'aggregateVersion')::int AS order_version,
            coalesce(target_o.record->>'reservationWindowStart', target_o.record#>>'{bookingQualification,requestedAt}') AS order_pickup_at,
@@ -237,6 +248,7 @@ export async function readSlot(
            OR c.confirmation_purpose=$6::varchar)
     LEFT JOIN voice.proposal p ON p.proposal_id=c.proposal_id
       AND p.voice_session_id=s.voice_session_id AND p.intent_id=c.intent_id
+    LEFT JOIN voice.intent i ON i.intent_id=p.intent_id AND i.voice_session_id=s.voice_session_id
     LEFT JOIN voice.command_receipt r ON r.intent_id=p.intent_id AND r.call_id=s.call_id
       AND r.action = CASE p.effect WHEN 'create_booking' THEN 'create_owned_order' ELSE p.effect END
     LEFT JOIN ops.phase1_owned_orders target_o ON target_o.order_id = $7::varchar
@@ -874,16 +886,16 @@ export async function readChangedBooking(
       throw Error("proposal_state_mismatch");
     const { rows: receipts } = await tx.query<{
       status: string;
-      order_id: string;
+      order_id: string | null;
     }>(
-      `SELECT status, order_id FROM voice.command_receipt
+      `SELECT status, bound_order_id AS order_id FROM voice.intent
         WHERE intent_id = $1 AND action = 'change_booking'`,
       [slot.intent_id],
     );
     const [receipt] = receipts;
     if (
       receipts.length !== 1 ||
-      receipt?.status !== "succeeded" ||
+      receipt?.status !== "committed" ||
       receipt.order_id !== previousOrderId
     )
       throw Error("change_receipt_mismatch");
@@ -1016,8 +1028,14 @@ export async function readCancelPreviewSnapshot(
       [input.voiceSessionId],
     );
     const { rows: receipts } = await tx.query<{ count: number }>(
-      `SELECT count(*)::int AS count FROM voice.command_receipt
-        WHERE order_id = $1 AND action = 'cancel_booking'`,
+      `SELECT (
+         (SELECT count(*)::int FROM voice.command_receipt
+           WHERE order_id = $1 AND action = 'cancel_booking')
+         +
+         (SELECT count(*)::int FROM voice.intent
+           WHERE (bound_order_id = $1 OR target_resource_ref = $1)
+             AND action = 'cancel_booking' AND status = 'committed')
+       ) AS count`,
       [input.orderId],
     );
     const { rows: orders } = await tx.query<OrderRow>(
@@ -1088,16 +1106,16 @@ export async function readCancelledBooking(
       throw Error("cancel_proposal_mismatch");
     const { rows: receipts } = await tx.query<{
       status: string;
-      order_id: string;
+      order_id: string | null;
     }>(
-      `SELECT status, order_id FROM voice.command_receipt
+      `SELECT status, bound_order_id AS order_id FROM voice.intent
         WHERE intent_id = $1 AND action = 'cancel_booking'`,
       [slot.intent_id],
     );
     const [receipt] = receipts;
     if (
       receipts.length !== 1 ||
-      receipt?.status !== "succeeded" ||
+      receipt?.status !== "committed" ||
       receipt.order_id !== previousOrderId
     )
       throw Error("cancel_receipt_mismatch");

@@ -540,7 +540,7 @@ export async function converse({
       // Every judgment, question and summary has its own bound in the worker.
       // Give up when nothing the caller could observe has moved for a while.
       const state = [
-        live.prompts.length,
+        live.prompts.filter((p) => p.kind !== "silence").length,
         live.answers.length,
         live.decision?.callHash,
         s?.confirmation_state,

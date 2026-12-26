@@ -155,7 +155,10 @@ export async function readbackSpeech(
   await once(server, "listening");
   return {
     endpoint: `http://${host}:${server.address().port}/synthesize`,
-    close: () => new Promise((resolve) => server.close(resolve)),
+    close() {
+      server.closeAllConnections();
+      return new Promise((resolve) => server.close(resolve));
+    },
   };
 }
 
