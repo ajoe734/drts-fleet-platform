@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import {
   type DurableApplicationEvent,
+  type OwnedOrderRecord,
   type PreparedProposal,
   type VoiceOperationReceiptView,
   type VoiceProposalEffect,
@@ -310,6 +311,135 @@ export type VoiceResourceScopeRecord = {
   status: string;
   version: number;
 };
+
+export interface VoiceHistoricalOrderScope {
+  resourceScopeId: string;
+  brandId: string;
+  operatingUnitId?: string | null;
+  tenantId?: string | null;
+}
+
+export function nonEmptyString(value: unknown): string | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/**
+ * Extracts the authoritative tenant identifier from a `voice.resource_scope`
+ * runtime mapping when present (null for consumer brand scopes without tenant).
+ */
+export function extractTenantIdFromRuntimeMapping(
+  runtimeMapping: Record<string, unknown> | null | undefined,
+): string | null {
+  return nonEmptyString(runtimeMapping?.tenantId);
+}
+
+/** The resource scope an order names itself, or `null` if it names none. */
+function orderResourceScopeId(order: OwnedOrderRecord): string | null {
+  return (
+    nonEmptyString(
+      (order as unknown as Record<string, unknown>).resourceScopeId,
+    ) ?? nonEmptyString(order.bookingQualification?.resourceScopeId)
+  );
+}
+
+/**
+ * Fails closed unless an order is strictly bound to the voice session's
+ * brand, optional operating unit, resource scope, and tenant.
+ */
+export function isOrderWithinVoiceScope(
+  order: OwnedOrderRecord,
+  scope: VoiceHistoricalOrderScope,
+  resolvedScopeMeta?: {
+    scopeId?: string | null;
+    brandId?: string | null;
+    operatingUnitId?: string | null;
+  } | null,
+): boolean {
+  const sessionBrandId = nonEmptyString(scope.brandId);
+  const sessionScopeId = nonEmptyString(scope.resourceScopeId);
+  if (!sessionBrandId || !sessionScopeId) {
+    return false;
+  }
+
+  const sessionTenantId = nonEmptyString(scope.tenantId);
+  const orderTenantId = nonEmptyString(order.tenantId);
+  if (orderTenantId !== sessionTenantId) {
+    return false;
+  }
+
+  const rawRecord = order as unknown as Record<string, unknown>;
+  const explicitBrandId = nonEmptyString(rawRecord.brandId);
+  const explicitOperatingUnitId = nonEmptyString(rawRecord.operatingUnitId);
+  const orderScopeId = orderResourceScopeId(order);
+  const resolvedScopeId = nonEmptyString(resolvedScopeMeta?.scopeId);
+  const resolvedBrandId = nonEmptyString(resolvedScopeMeta?.brandId);
+  const resolvedOperatingUnitId = nonEmptyString(
+    resolvedScopeMeta?.operatingUnitId,
+  );
+  const hasResolvedScopeMeta = Boolean(
+    resolvedScopeId || resolvedBrandId || resolvedOperatingUnitId,
+  );
+  const sessionOperatingUnitId = nonEmptyString(scope.operatingUnitId);
+
+  if (explicitBrandId && explicitBrandId !== sessionBrandId) {
+    return false;
+  }
+  if (resolvedBrandId && resolvedBrandId !== sessionBrandId) {
+    return false;
+  }
+  if (resolvedScopeId && resolvedScopeId !== sessionScopeId) {
+    return false;
+  }
+  if (
+    explicitOperatingUnitId !== null &&
+    explicitOperatingUnitId !== sessionOperatingUnitId
+  ) {
+    return false;
+  }
+  if (
+    hasResolvedScopeMeta &&
+    resolvedOperatingUnitId !== sessionOperatingUnitId
+  ) {
+    return false;
+  }
+
+  if (orderScopeId !== null) {
+    return orderScopeId === sessionScopeId;
+  }
+
+  return (
+    explicitBrandId === sessionBrandId &&
+    explicitOperatingUnitId === sessionOperatingUnitId
+  );
+}
+
+/**
+ * How a stored order relates to a call's resource scope: `named` names that
+ * scope, `matched` names none but has its brand, operating unit and tenant,
+ * and `foreign` names another scope, brand, operating unit or tenant.
+ */
+export type VoiceOrderScopeRelation = "named" | "matched" | "foreign";
+
+function namesOtherVoiceScope(
+  order: OwnedOrderRecord,
+  scope: VoiceHistoricalOrderScope,
+): boolean {
+  const raw = order as unknown as Record<string, unknown>;
+  const pairs: [unknown, unknown][] = [
+    [orderResourceScopeId(order), scope.resourceScopeId],
+    [raw.brandId, scope.brandId],
+    [raw.operatingUnitId, scope.operatingUnitId],
+    [order.tenantId, scope.tenantId],
+  ];
+  return pairs.some(([own, current]) => {
+    const value = nonEmptyString(own);
+    return value !== null && value !== nonEmptyString(current);
+  });
+}
 
 export type VoiceRecordingCheckpointRecord = {
   checkpointId: string;
@@ -1819,7 +1949,124 @@ export class VoiceBookingRepository {
            ORDER BY created_at DESC${executor ? " FOR SHARE" : ""}`,
           [voiceSessionId],
         );
-    return res.rows.map(mapIdentityGrantRow);
+    return this.keepGrantsInSessionScope(
+      voiceSessionId,
+      res.rows.map(mapIdentityGrantRow),
+      executor,
+    );
+  }
+
+  /**
+   * Removes the orders that a grant may not open in the call's current scope,
+   * and the grants that are left without any. All readers of booking and
+   * refund grants pass through here, so none can rely on the stored list alone.
+   *
+   * `voice.identity_grant` does not store the scope it was issued for. At issue
+   * every order in it belonged to that scope, so an order that names its scope
+   * proves it. An order known only by brand and operating unit does not, because
+   * a revoked scope can be replaced by another one for the same pair. Only one
+   * scope per pair is active at a time, so it is accepted when the current scope
+   * has not changed since the grant was issued. Otherwise the caller has to be
+   * verified again.
+   */
+  private async keepGrantsInSessionScope(
+    voiceSessionId: string,
+    grants: VoiceIdentityGrantRecord[],
+    executor?: VoiceQueryExecutor,
+  ): Promise<VoiceIdentityGrantRecord[]> {
+    const opensOrders = (grant: VoiceIdentityGrantRecord) =>
+      (grant.purpose === "booking_access" ||
+        grant.purpose === "refund_access") &&
+      grant.allowedResourceRefs.length > 0;
+    const forOrders = grants.filter(opensOrders);
+    if (forOrders.length === 0) return grants;
+
+    const relations = await this.relateOrdersToSessionScope(
+      voiceSessionId,
+      forOrders.flatMap((grant) => grant.allowedResourceRefs),
+      executor,
+    );
+    const sinceScopeChange = new Set<string>();
+    if ([...relations.values()].includes("matched")) {
+      const { rows } = await (
+        executor ?? this.requireDatabase()
+      ).query<QueryResultRow>(
+        `SELECT g.grant_id FROM voice.identity_grant g
+         JOIN voice.session s ON s.voice_session_id = g.voice_session_id
+         JOIN voice.resource_scope r ON r.scope_id = s.resource_scope_id
+         WHERE g.grant_id = ANY($1::uuid[]) AND r.updated_at <= g.created_at`,
+        [forOrders.map((grant) => grant.grantId)],
+      );
+      for (const row of rows) sinceScopeChange.add(String(row.grant_id));
+    }
+
+    return grants.flatMap((grant) => {
+      if (!opensOrders(grant)) return [grant];
+      const allowedResourceRefs = grant.allowedResourceRefs.filter((ref) => {
+        const relation = relations.get(ref);
+        return (
+          relation === "named" ||
+          (relation === "matched" && sinceScopeChange.has(grant.grantId))
+        );
+      });
+      return allowedResourceRefs.length > 0
+        ? [{ ...grant, allowedResourceRefs }]
+        : [];
+    });
+  }
+
+  /**
+   * Relates the given orders to the call's current resource scope, by the
+   * stored order and scope rows. An order is left out when it is not stored,
+   * when its own data does not settle the question, or while the scope is not
+   * active.
+   *
+   * In a transaction the scope stays locked against changes until commit. The
+   * order row is not locked here: it is the last lock of the fixed order (SD
+   * §7.1), and the commit compares the order version under that lock.
+   */
+  async relateOrdersToSessionScope(
+    voiceSessionId: string,
+    orderIds: readonly string[],
+    executor?: VoiceQueryExecutor,
+  ): Promise<Map<string, VoiceOrderScopeRelation>> {
+    const relations = new Map<string, VoiceOrderScopeRelation>();
+    if (!this.isEnabled() || orderIds.length === 0) return relations;
+    const db = executor ?? this.requireDatabase();
+    const scopes = await db.query<VoiceResourceScopeRow>(
+      `SELECT r.* FROM voice.session s
+       JOIN voice.resource_scope r ON r.scope_id = s.resource_scope_id
+       WHERE s.voice_session_id = $1 AND r.status = 'active'${
+         executor ? " FOR SHARE OF r" : ""
+       }`,
+      [voiceSessionId],
+    );
+    if (!scopes.rows[0]) return relations;
+    const row = mapResourceScopeRow(scopes.rows[0]);
+    const scope: VoiceHistoricalOrderScope = {
+      resourceScopeId: row.scopeId,
+      brandId: row.brandId,
+      operatingUnitId: row.operatingUnitId,
+      tenantId: extractTenantIdFromRuntimeMapping(row.runtimeMapping),
+    };
+    const orders = await db.query<
+      QueryResultRow & { record: OwnedOrderRecord }
+    >(
+      `SELECT order_id, record FROM ops.phase1_owned_orders
+       WHERE order_id = ANY($1)`,
+      [[...new Set(orderIds)]],
+    );
+    for (const { order_id, record } of orders.rows) {
+      if (isOrderWithinVoiceScope(record, scope)) {
+        relations.set(
+          String(order_id),
+          orderResourceScopeId(record) !== null ? "named" : "matched",
+        );
+      } else if (namesOtherVoiceScope(record, scope)) {
+        relations.set(String(order_id), "foreign");
+      }
+    }
+    return relations;
   }
 
   async findLocationTaskByRef(

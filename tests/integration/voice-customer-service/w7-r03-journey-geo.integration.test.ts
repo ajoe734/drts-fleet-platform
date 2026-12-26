@@ -938,11 +938,16 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
             toolCall: VoiceAgentToolCall,
             options: Options = {},
             answer: Parameters<W7PgHarness["makeTrustedContext"]>[1] = {},
-          ) =>
-            c.createGatewayForSession(session, options).executeToolCall({
+          ) => {
+            const owner = {
+              ...session,
+              scopeId: options.scopeId ?? session.scopeId,
+            };
+            return c.createGatewayForSession(owner, options).executeToolCall({
               toolCall,
-              trustedContext: c.makeTrustedContext(session, answer),
+              trustedContext: c.makeTrustedContext(owner, answer),
             });
+          };
           async function done(toolCall: VoiceAgentToolCall) {
             const result = await tool(toolCall);
             expect(result.outcome, result.error_message).toBe("ok");
@@ -994,6 +999,7 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
 
           const call = {
             session,
+            bookingRef: booking_ref,
             commandId,
             accept: command.accept,
             execute: () => command.execute(commandId),
@@ -1313,6 +1319,28 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
           const rows = await everyRow();
           expect(await call.accept({ scopeId })).toEqual(receipt);
           expect(await everyRow()).toEqual(rows);
+
+          // The grants are still valid and still name the earlier trip, but it
+          // belongs to the scope that the call has left.
+          expect(
+            await observe(
+              "grants of the moved call",
+              `SELECT purpose, allowed_resource_refs @> to_jsonb($2::text) AS names_trip,
+                 revoked_at IS NULL AND expires_at > now() AS usable
+               FROM voice.identity_grant WHERE voice_session_id=$1 ORDER BY 1`,
+              [call.session.voiceSessionId, call.bookingRef],
+            ),
+          ).toEqual([
+            { purpose: "booking_access", names_trip: true, usable: true },
+            { purpose: "refund_access", names_trip: true, usable: true },
+          ]);
+          // The rejected booking still holds the confirmation of this call.
+          expect(await call.protectedActions({ scopeId })).toEqual({
+            ...allActions("RESOURCE_NOT_ACCESSIBLE"),
+            respond_to_confirmation: "CONFIRMATION_NOT_ARMED",
+          });
+          expect(await everyRow()).toEqual(rows);
+          expect(await call.earlierTrip()).toEqual(unchangedTrip);
         });
 
         it("VA-S05: a resource scope revoked after acceptance ends access, and the accepted booking is closed once without an order", async () => {
@@ -1425,6 +1453,14 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
       const s = await j.seedSession();
       const { event } = await payment.obligation();
       await payment.chargeService.onTripCompleted(event);
+      // The payment fixture stores a trip without a voice scope. A grant opens
+      // it only in the scope that the trip itself names.
+      await payment.pool!.query(
+        `UPDATE ops.phase1_owned_orders
+         SET record = record || jsonb_build_object('resourceScopeId',$2::text,'tenantId',NULL)
+         WHERE order_id=$1`,
+        [event.orderId, s.scopeId],
+      );
       const grant = await j.repository.createIdentityGrant({
         grantRef: randomUUID(),
         voiceSessionId: s.sid,
@@ -1529,6 +1565,22 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
         arm,
         tightenPolicy: () => {
           policyMax = 100;
+        },
+        /** The call continues in another scope of the same brand. */
+        async moveCall() {
+          const scopeId = randomUUID();
+          await payment.pool!.query(
+            `INSERT INTO voice.resource_scope
+               (scope_id,brand_id,operating_unit_id,granted_by,version,runtime_mapping)
+             SELECT $2::uuid,brand_id,'other-' || $2,granted_by,version,runtime_mapping
+             FROM voice.resource_scope WHERE scope_id=$1`,
+            [s.scopeId, scopeId],
+          );
+          await payment.pool!.query(
+            "UPDATE voice.session SET resource_scope_id=$2 WHERE voice_session_id=$1",
+            [s.sid, scopeId],
+          );
+          s.scopeId = scopeId;
         },
       };
     }
@@ -1666,7 +1718,11 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
     }, 240_000);
 
     it("VA-B10: revoked refund grant and tightened commit policy reject with unchanged payment authorities", async () => {
-      for (const boundary of ["revoked-grant", "tightened-policy"] as const) {
+      for (const boundary of [
+        "revoked-grant",
+        "moved-scope",
+        "tightened-policy",
+      ] as const) {
         const f = await refundFixture();
         const prepared = await f.prepareRefund();
         const ref = String(prepared.data.proposal_ref);
@@ -1676,6 +1732,7 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
             "UPDATE voice.identity_grant SET revoked_at=now() WHERE grant_id=$1",
             [f.grant.grantId],
           );
+        else if (boundary === "moved-scope") await f.moveCall();
         else {
           f.tightenPolicy();
           await payment.pool!.query(
@@ -1686,9 +1743,9 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
         const result = await confirm();
         expect(result.outcome).toBe("rejected");
         expect(result.error_code).toBe(
-          boundary === "revoked-grant"
-            ? "IDENTITY_REQUIRED"
-            : "REFUND_NOT_ELIGIBLE",
+          boundary === "tightened-policy"
+            ? "REFUND_NOT_ELIGIBLE"
+            : "IDENTITY_REQUIRED",
         );
         expect(await f.state()).toEqual(f.before);
         expect(payment.provider.refund.mock.calls).toHaveLength(0);

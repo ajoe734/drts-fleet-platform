@@ -7,6 +7,7 @@ import {
   type VoiceAgentToolCall,
   type VoiceCapabilityTokenClaims,
 } from "@drts/contracts";
+import type { DatabaseService } from "../../../apps/api/src/common/db";
 import type { VoiceCapabilityGuard } from "../../../apps/api/src/common/auth/voice-capability.guard";
 import {
   OwnedMobilityRepository,
@@ -20,6 +21,7 @@ import {
   isOrderWithinVoiceScope,
   resolveOrderOwnershipRoleForPhone,
 } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
+import { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import { VoiceBookingDraftService } from "../../../apps/api/src/modules/voice-booking/voice-booking-draft.service";
 import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
 import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
@@ -2642,6 +2644,137 @@ describe("VOICE-R03-HISTORY-ORDER-AUTH-20261210: historical order authorization 
 
       const listInWait = await h.runTool("list_bookings", {}, "r13_list_wait");
       expect(listInWait.outcome).toBe("needs_identity");
+    });
+  });
+
+  // VCS-JOURNEYQA-001-DEV-8: the real repository over the rows it would read.
+  describe("grants in the current resource scope of the call", () => {
+    type Stored = {
+      order?: Parameters<typeof makeOrder>[0] | null;
+      purpose?: string;
+      scope?: Record<string, unknown> | null;
+      /** Whether the scope row is as old as the grant, compared in SQL. */
+      scopeUnchanged?: boolean;
+    };
+    const brandOnly = {
+      resourceScopeId: null,
+      bookingQualification: undefined,
+      brandId: BRAND_ID,
+    } as unknown as Parameters<typeof makeOrder>[0];
+
+    function repositoryOver(stored: Stored) {
+      const statements: string[] = [];
+      const query = async (sql: string) => {
+        statements.push(sql);
+        const rows = (...found: unknown[]) => ({ rows: found });
+        if (sql.includes("SELECT * FROM voice.identity_grant"))
+          return rows({
+            grant_id: "grant-1",
+            grant_ref: "grant-ref-1",
+            voice_session_id: SESSION_ID,
+            purpose: stored.purpose ?? "booking_access",
+            actor_role: "passenger",
+            verified_method: "sms_otp",
+            allowed_resource_refs: ["ord_hist_1"],
+            expires_at: new Date(Date.now() + 60_000),
+            created_at: new Date(),
+          });
+        if (sql.includes("FROM voice.identity_grant g"))
+          return stored.scopeUnchanged ? rows({ grant_id: "grant-1" }) : rows();
+        if (sql.includes("JOIN voice.resource_scope r"))
+          return stored.scope === null
+            ? rows()
+            : rows({
+                scope_id: SCOPE_ID,
+                brand_id: BRAND_ID,
+                operating_unit_id: null,
+                runtime_mapping: {},
+                status: "active",
+                version: 1,
+                ...stored.scope,
+              });
+        if (sql.includes("FROM ops.phase1_owned_orders"))
+          return stored.order === null
+            ? rows()
+            : rows({ order_id: "ord_hist_1", record: makeOrder(stored.order) });
+        throw new Error(sql);
+      };
+      const repository = new VoiceBookingRepository({
+        isEnabled: () => true,
+        query,
+      } as unknown as DatabaseService);
+      return { repository, query, statements };
+    }
+
+    it.each<[string, Stored, boolean]>([
+      ["names the scope", {}, true],
+      ["names another scope", { scope: { scope_id: OTHER_SCOPE_ID } }, false],
+      [
+        "names the scope but another brand",
+        { order: { brandId: OTHER_BRAND_ID } },
+        false,
+      ],
+      ["belongs to another tenant", { order: { tenantId: "tenant-b" } }, false],
+      [
+        "has no tenant in a tenant scope",
+        { scope: { runtime_mapping: { tenantId: "tenant-a" } } },
+        false,
+      ],
+      [
+        "has the brand of an unchanged scope",
+        { order: brandOnly, scopeUnchanged: true },
+        true,
+      ],
+      ["has the brand of a changed scope", { order: brandOnly }, false],
+      [
+        "has the brand but not the operating unit",
+        {
+          order: brandOnly,
+          scope: { operating_unit_id: "unit-b" },
+          scopeUnchanged: true,
+        },
+        false,
+      ],
+      [
+        "has no scope data",
+        { order: { ...brandOnly, brandId: null }, scopeUnchanged: true },
+        false,
+      ],
+      ["is not stored", { order: null, scopeUnchanged: true }, false],
+      ["has a scope that is not active", { scope: null }, false],
+    ])("an order that %s", async (_order, stored, allowed) => {
+      for (const purpose of ["booking_access", "refund_access"] as const) {
+        const { repository, query, statements } = repositoryOver({
+          ...stored,
+          purpose,
+        });
+        for (const executor of [undefined, { query } as never]) {
+          statements.length = 0;
+          const grants = await repository.listActiveIdentityGrants(
+            SESSION_ID,
+            purpose,
+            executor,
+          );
+          expect(grants.map((grant) => grant.allowedResourceRefs)).toEqual(
+            allowed ? [["ord_hist_1"]] : [],
+          );
+          // Only a transaction can keep the scope from changing.
+          expect(statements.some((sql) => sql.includes("FOR SHARE OF r"))).toBe(
+            Boolean(executor),
+          );
+        }
+      }
+    });
+
+    it("leaves grants that open no order as they are", async () => {
+      const { repository, statements } = repositoryOver({
+        purpose: "case_access",
+        scope: { scope_id: OTHER_SCOPE_ID },
+      });
+      expect(
+        await repository.listActiveIdentityGrants(SESSION_ID, "case_access"),
+      ).toHaveLength(1);
+      expect(statements).toHaveLength(1);
     });
   });
 });

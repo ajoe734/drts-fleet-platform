@@ -17,10 +17,18 @@ import {
   type HistoricalOrderWithScopeMeta,
 } from "../owned-mobility/owned-mobility.repository";
 import {
+  extractTenantIdFromRuntimeMapping,
+  isOrderWithinVoiceScope,
+  nonEmptyString,
   VoiceBookingRepository,
   type VoiceCallResourceLinkRecord,
+  type VoiceHistoricalOrderScope,
+  type VoiceIdentityGrantRecord,
   type VoiceQueryExecutor,
 } from "./voice-booking.repository";
+
+export { extractTenantIdFromRuntimeMapping, isOrderWithinVoiceScope };
+export type { VoiceHistoricalOrderScope };
 
 export const CALL_RESOURCE_LINK_OWNERSHIP_GRANT_BOUND_OPERATION =
   "grant_bound_operation";
@@ -36,7 +44,8 @@ export function isSessionOriginOrderLink(
   link: Pick<Partial<VoiceCallResourceLinkRecord>, "ownershipSource">,
 ): boolean {
   return (
-    link.ownershipSource !== CALL_RESOURCE_LINK_OWNERSHIP_GRANT_BOUND_OPERATION &&
+    link.ownershipSource !==
+      CALL_RESOURCE_LINK_OWNERSHIP_GRANT_BOUND_OPERATION &&
     link.ownershipSource !== "backfill_call_session"
   );
 }
@@ -61,13 +70,6 @@ export function resolveSessionConversationMode(session: {
   );
 }
 
-export interface VoiceHistoricalOrderScope {
-  resourceScopeId: string;
-  brandId: string;
-  operatingUnitId?: string | null;
-  tenantId?: string | null;
-}
-
 export interface AuthorizedHistoricalOrderEntry {
   orderId: string;
   actorRole: "passenger" | "booker";
@@ -81,24 +83,6 @@ export interface ResolvedHistoricalOrdersResult {
     booker: string[];
   };
   actorRole: "passenger" | "booker" | null;
-}
-
-function nonEmptyString(value: unknown): string | null {
-  if (typeof value !== "string") {
-    return null;
-  }
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : null;
-}
-
-/**
- * Extracts the authoritative tenant identifier from a `voice.resource_scope`
- * runtime mapping when present (null for consumer brand scopes without tenant).
- */
-export function extractTenantIdFromRuntimeMapping(
-  runtimeMapping: Record<string, unknown> | null | undefined,
-): string | null {
-  return nonEmptyString(runtimeMapping?.tenantId);
 }
 
 /**
@@ -138,79 +122,6 @@ export function resolveOrderOwnershipRoleForPhone(
   }
 
   return null;
-}
-
-/**
- * Fails closed unless an order is strictly bound to the voice session's
- * brand, optional operating unit, resource scope, and tenant.
- */
-export function isOrderWithinVoiceScope(
-  order: OwnedOrderRecord,
-  scope: VoiceHistoricalOrderScope,
-  resolvedScopeMeta?: {
-    scopeId?: string | null;
-    brandId?: string | null;
-    operatingUnitId?: string | null;
-  } | null,
-): boolean {
-  const sessionBrandId = nonEmptyString(scope.brandId);
-  const sessionScopeId = nonEmptyString(scope.resourceScopeId);
-  if (!sessionBrandId || !sessionScopeId) {
-    return false;
-  }
-
-  const sessionTenantId = nonEmptyString(scope.tenantId);
-  const orderTenantId = nonEmptyString(order.tenantId);
-  if (orderTenantId !== sessionTenantId) {
-    return false;
-  }
-
-  const rawRecord = order as unknown as Record<string, unknown>;
-  const explicitBrandId = nonEmptyString(rawRecord.brandId);
-  const explicitOperatingUnitId = nonEmptyString(rawRecord.operatingUnitId);
-  const orderScopeId =
-    nonEmptyString(rawRecord.resourceScopeId) ??
-    nonEmptyString(order.bookingQualification?.resourceScopeId);
-  const resolvedScopeId = nonEmptyString(resolvedScopeMeta?.scopeId);
-  const resolvedBrandId = nonEmptyString(resolvedScopeMeta?.brandId);
-  const resolvedOperatingUnitId = nonEmptyString(
-    resolvedScopeMeta?.operatingUnitId,
-  );
-  const hasResolvedScopeMeta = Boolean(
-    resolvedScopeId || resolvedBrandId || resolvedOperatingUnitId,
-  );
-  const sessionOperatingUnitId = nonEmptyString(scope.operatingUnitId);
-
-  if (explicitBrandId && explicitBrandId !== sessionBrandId) {
-    return false;
-  }
-  if (resolvedBrandId && resolvedBrandId !== sessionBrandId) {
-    return false;
-  }
-  if (resolvedScopeId && resolvedScopeId !== sessionScopeId) {
-    return false;
-  }
-  if (
-    explicitOperatingUnitId !== null &&
-    explicitOperatingUnitId !== sessionOperatingUnitId
-  ) {
-    return false;
-  }
-  if (
-    hasResolvedScopeMeta &&
-    resolvedOperatingUnitId !== sessionOperatingUnitId
-  ) {
-    return false;
-  }
-
-  if (orderScopeId !== null) {
-    return orderScopeId === sessionScopeId;
-  }
-
-  return (
-    explicitBrandId === sessionBrandId &&
-    explicitOperatingUnitId === sessionOperatingUnitId
-  );
 }
 
 /**
@@ -409,6 +320,16 @@ export class VoiceBookingAuthorizationService {
       }
     }
 
+    // An order made earlier in the call stays with the scope it names. Here the
+    // call itself proves the ownership, so an order without scope data is kept.
+    if (typeof this.repository.relateOrdersToSessionScope === "function") {
+      const relations = await this.repository.relateOrdersToSessionScope(
+        voiceSessionId,
+        [...orderIds],
+        executor,
+      );
+      return [...orderIds].filter((id) => relations.get(id) !== "foreign");
+    }
     return [...orderIds];
   }
 
@@ -431,45 +352,54 @@ export class VoiceBookingAuthorizationService {
       ),
     );
 
-    if (typeof this.repository.listActiveIdentityGrants === "function") {
-      const grants = executor
-        ? await this.repository.listActiveIdentityGrants(
-            voiceSessionId,
-            "booking_access",
-            executor,
-          )
-        : await this.repository.listActiveIdentityGrants(
-            voiceSessionId,
-            "booking_access",
-          );
-      const nowMs = Date.now();
-      for (const grant of grants) {
-        if (grant.purpose && grant.purpose !== "booking_access") {
-          continue;
-        }
-        if (grant.revokedAt) {
-          continue;
-        }
-        if (grant.expiresAt !== undefined) {
-          const expiresMs = Date.parse(grant.expiresAt);
-          if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) {
-            continue;
-          }
-        }
-        // Never treat `accountVerified === true` as a wildcard; only grant
-        // explicit resource refs authorized by ownership and scope checks.
-        if (!Array.isArray(grant.allowedResourceRefs)) {
-          continue;
-        }
-        for (const ref of grant.allowedResourceRefs) {
-          if (typeof ref === "string" && ref.trim().length > 0) {
-            orderIds.add(ref);
-          }
+    for (const grant of await this.listUsableBookingGrants(
+      voiceSessionId,
+      executor,
+    )) {
+      for (const ref of grant.allowedResourceRefs) {
+        if (typeof ref === "string" && ref.trim().length > 0) {
+          orderIds.add(ref);
         }
       }
     }
 
     return [...orderIds];
+  }
+
+  /**
+   * The `booking_access` grants this call can use now, for reading and for
+   * changing alike. The repository has already removed the orders outside the
+   * call's current resource scope from them.
+   */
+  private async listUsableBookingGrants(
+    voiceSessionId: string,
+    executor?: VoiceQueryExecutor,
+  ): Promise<VoiceIdentityGrantRecord[]> {
+    if (typeof this.repository.listActiveIdentityGrants !== "function") {
+      return [];
+    }
+    const grants = executor
+      ? await this.repository.listActiveIdentityGrants(
+          voiceSessionId,
+          "booking_access",
+          executor,
+        )
+      : await this.repository.listActiveIdentityGrants(
+          voiceSessionId,
+          "booking_access",
+        );
+    const nowMs = Date.now();
+    return grants.filter((grant) => {
+      if (grant.purpose && grant.purpose !== "booking_access") return false;
+      if (grant.revokedAt) return false;
+      if (grant.expiresAt !== undefined) {
+        const expiresMs = Date.parse(grant.expiresAt);
+        if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) return false;
+      }
+      // Never treat `accountVerified === true` as a wildcard; only grant
+      // explicit resource refs authorized by ownership and scope checks.
+      return Array.isArray(grant.allowedResourceRefs);
+    });
   }
 
   /**
@@ -514,49 +444,21 @@ export class VoiceBookingAuthorizationService {
       };
     }
 
-    if (typeof this.repository.listActiveIdentityGrants === "function") {
-      const grants = input.executor
-        ? await this.repository.listActiveIdentityGrants(
-            input.voiceSessionId,
-            "booking_access",
-            input.executor,
-          )
-        : await this.repository.listActiveIdentityGrants(
-            input.voiceSessionId,
-            "booking_access",
-          );
-      const nowMs = Date.now();
-      for (const grant of grants) {
-        if (grant.purpose && grant.purpose !== "booking_access") {
-          continue;
-        }
-        if (grant.revokedAt) {
-          continue;
-        }
-        if (grant.expiresAt !== undefined) {
-          const expiresMs = Date.parse(grant.expiresAt);
-          if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) {
-            continue;
-          }
-        }
-        if (
-          !Array.isArray(grant.allowedResourceRefs) ||
-          !grant.allowedResourceRefs.includes(input.orderId)
-        ) {
-          continue;
-        }
-        if (
-          input.expectedGrantRef &&
-          grant.grantRef !== input.expectedGrantRef
-        ) {
-          continue;
-        }
-        return {
-          authorized: true,
-          source: "grant_bound",
-          grantRef: grant.grantRef,
-        };
+    for (const grant of await this.listUsableBookingGrants(
+      input.voiceSessionId,
+      input.executor,
+    )) {
+      if (!grant.allowedResourceRefs.includes(input.orderId)) {
+        continue;
       }
+      if (input.expectedGrantRef && grant.grantRef !== input.expectedGrantRef) {
+        continue;
+      }
+      return {
+        authorized: true,
+        source: "grant_bound",
+        grantRef: grant.grantRef,
+      };
     }
 
     return {
@@ -636,7 +538,11 @@ export class VoiceBookingAuthorizationService {
       typeof this.repository.findResourceScopeById === "function"
         ? await this.repository.findResourceScopeById(input.resourceScopeId)
         : null;
-    if (resourceScope && resourceScope.status && resourceScope.status !== "active") {
+    if (
+      resourceScope &&
+      resourceScope.status &&
+      resourceScope.status !== "active"
+    ) {
       return emptyResult();
     }
 
@@ -661,7 +567,9 @@ export class VoiceBookingAuthorizationService {
       1,
       Math.min(
         MAX_HISTORICAL_ORDER_LOOKBACK_DAYS,
-        Math.trunc(input.lookbackDays ?? DEFAULT_HISTORICAL_ORDER_LOOKBACK_DAYS),
+        Math.trunc(
+          input.lookbackDays ?? DEFAULT_HISTORICAL_ORDER_LOOKBACK_DAYS,
+        ),
       ),
     );
     const createdSince = new Date(nowMs - lookbackDays * 86_400_000);
@@ -676,7 +584,11 @@ export class VoiceBookingAuthorizationService {
     let candidates: HistoricalOrderWithScopeMeta[] = [];
     const ownedRepo =
       input.ownedMobilityRepository ?? this.ownedMobilityRepository;
-    if (ownedRepo && typeof ownedRepo.isEnabled === "function" && ownedRepo.isEnabled()) {
+    if (
+      ownedRepo &&
+      typeof ownedRepo.isEnabled === "function" &&
+      ownedRepo.isEnabled()
+    ) {
       candidates = await ownedRepo.listHistoricalOrdersWithScopeByContactPhone({
         phone: input.verifiedPhone,
         brandId,
@@ -759,7 +671,10 @@ export class VoiceBookingAuthorizationService {
       ) {
         continue;
       }
-      const role = resolveOrderOwnershipRoleForPhone(order, input.verifiedPhone);
+      const role = resolveOrderOwnershipRoleForPhone(
+        order,
+        input.verifiedPhone,
+      );
       if (!role) {
         continue;
       }
@@ -854,6 +769,17 @@ export class VoiceBookingAuthorizationService {
           403,
           "VOICE_RESOURCE_NOT_ACCESSIBLE",
           "Requested order is outside the authorized booking grant.",
+        );
+      }
+      // A stored grant that opens this order was already found above.
+      if (
+        typeof this.repository.isEnabled === "function" &&
+        this.repository.isEnabled()
+      ) {
+        throw new ApiRequestError(
+          403,
+          "VOICE_RESOURCE_NOT_ACCESSIBLE",
+          "Requested order is outside the resource scope of this call.",
         );
       }
       return { orderId, grantedBy: "identity_grant" };
