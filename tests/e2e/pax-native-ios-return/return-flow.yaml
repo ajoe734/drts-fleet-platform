@@ -8,6 +8,11 @@
 # in `cold_start_signed_out`, Safari in `cold_start_signed_in`. Both wait for that
 # question, or for the App if nothing is asked. Left unanswered it covers the
 # screen for every later scenario. The optional tap alone gives up after 7 seconds.
+# Before opening Safari for LINE, Google, or 3DS, iOS asks "Continue". All eight
+# entry points wait up to 90s for `Continue|<page heading>`: tapping Continue
+# when shown, or skipping it only when the target page heading is visible and
+# `/served/<page>` proves this scenario's current login/binding request was served,
+# then asserting `/wait/<page>` reports `{ served: true }`.
 appId: com.cctechsupport.drts.passenger
 name: pax-native-ios-return
 ---
@@ -48,8 +53,22 @@ name: pax-native-ios-return
           timeout: 90000
       - tapOn:
           id: auth-oauth-line
-      - tapOn: Continue
-      - evalScript: ${http.get(CONTROL + '/wait/login_page')}
+      - extendedWaitUntil:
+          visible: Continue|模擬第三方登入
+          timeout: 90000
+      - runFlow:
+          when:
+            visible: Continue
+          commands:
+            - tapOn: Continue
+      - runFlow:
+          when:
+            visible: 模擬第三方登入
+          commands:
+            - evalScript: ${output.browserServed = json(http.get(CONTROL + '/served/login_page').body)}
+            - assertTrue: ${output.browserServed.served}
+      - evalScript: ${output.browserPage = json(http.get(CONTROL + '/wait/login_page').body)}
+      - assertTrue: ${output.browserPage.served}
       - extendedWaitUntil:
           visible: 以測試帳號登入
           timeout: 60000
@@ -153,8 +172,22 @@ name: pax-native-ios-return
       - evalScript: ${http.get(CONTROL + '/mark/signed_out')}
       - tapOn:
           id: auth-oauth-line
-      - tapOn: Continue
-      - evalScript: ${http.get(CONTROL + '/wait/login_page')}
+      - extendedWaitUntil:
+          visible: Continue|模擬第三方登入
+          timeout: 90000
+      - runFlow:
+          when:
+            visible: Continue
+          commands:
+            - tapOn: Continue
+      - runFlow:
+          when:
+            visible: 模擬第三方登入
+          commands:
+            - evalScript: ${output.browserServed = json(http.get(CONTROL + '/served/login_page').body)}
+            - assertTrue: ${output.browserServed.served}
+      - evalScript: ${output.browserPage = json(http.get(CONTROL + '/wait/login_page').body)}
+      - assertTrue: ${output.browserPage.served}
       - extendedWaitUntil:
           visible: 以測試帳號登入
           timeout: 60000
@@ -215,8 +248,22 @@ name: pax-native-ios-return
       - assertVisible: 尚需完成外部驗證，付款結果待確認。
       - tapOn:
           id: payment-verify
-      - tapOn: Continue
-      - evalScript: ${http.get(CONTROL + '/wait/three_ds_page')}
+      - extendedWaitUntil:
+          visible: Continue|模擬 3DS 驗證（非綠界）
+          timeout: 90000
+      - runFlow:
+          when:
+            visible: Continue
+          commands:
+            - tapOn: Continue
+      - runFlow:
+          when:
+            visible: 模擬 3DS 驗證（非綠界）
+          commands:
+            - evalScript: ${output.browserServed = json(http.get(CONTROL + '/served/three_ds_page').body)}
+            - assertTrue: ${output.browserServed.served}
+      - evalScript: ${output.browserPage = json(http.get(CONTROL + '/wait/three_ds_page').body)}
+      - assertTrue: ${output.browserPage.served}
       - extendedWaitUntil:
           visible: 完成驗證
           timeout: 60000
@@ -386,8 +433,22 @@ name: pax-native-ios-return
       - takeScreenshot: account_switch_pending_signed_out
       - tapOn:
           id: auth-oauth-line
-      - tapOn: Continue
-      - evalScript: ${http.get(CONTROL + '/wait/login_page')}
+      - extendedWaitUntil:
+          visible: Continue|模擬第三方登入
+          timeout: 90000
+      - runFlow:
+          when:
+            visible: Continue
+          commands:
+            - tapOn: Continue
+      - runFlow:
+          when:
+            visible: 模擬第三方登入
+          commands:
+            - evalScript: ${output.browserServed = json(http.get(CONTROL + '/served/login_page').body)}
+            - assertTrue: ${output.browserServed.served}
+      - evalScript: ${output.browserPage = json(http.get(CONTROL + '/wait/login_page').body)}
+      - assertTrue: ${output.browserPage.served}
       - extendedWaitUntil:
           visible: 以第二位乘客登入
           timeout: 60000
@@ -548,8 +609,22 @@ name: pax-native-ios-return
           id: app-nav-account
       - tapOn:
           id: auth-oauth-line
-      - tapOn: Continue
-      - evalScript: ${http.get(CONTROL + '/wait/login_page')}
+      - extendedWaitUntil:
+          visible: Continue|模擬第三方登入
+          timeout: 90000
+      - runFlow:
+          when:
+            visible: Continue
+          commands:
+            - tapOn: Continue
+      - runFlow:
+          when:
+            visible: 模擬第三方登入
+          commands:
+            - evalScript: ${output.browserServed = json(http.get(CONTROL + '/served/login_page').body)}
+            - assertTrue: ${output.browserServed.served}
+      - evalScript: ${output.browserPage = json(http.get(CONTROL + '/wait/login_page').body)}
+      - assertTrue: ${output.browserPage.served}
       - extendedWaitUntil:
           visible: 以測試帳號登入
           timeout: 60000
@@ -669,8 +744,22 @@ name: pax-native-ios-return
           timeout: 30000
       - tapOn:
           id: payment-verify
-      - tapOn: Continue
-      - evalScript: ${http.get(CONTROL + '/wait/three_ds_page')}
+      - extendedWaitUntil:
+          visible: Continue|模擬 3DS 驗證（非綠界）
+          timeout: 90000
+      - runFlow:
+          when:
+            visible: Continue
+          commands:
+            - tapOn: Continue
+      - runFlow:
+          when:
+            visible: 模擬 3DS 驗證（非綠界）
+          commands:
+            - evalScript: ${output.browserServed = json(http.get(CONTROL + '/served/three_ds_page').body)}
+            - assertTrue: ${output.browserServed.served}
+      - evalScript: ${output.browserPage = json(http.get(CONTROL + '/wait/three_ds_page').body)}
+      - assertTrue: ${output.browserPage.served}
       - extendedWaitUntil:
           visible: 完成驗證
           timeout: 60000
@@ -713,8 +802,22 @@ name: pax-native-ios-return
       - evalScript: ${http.get(CONTROL + '/mark/google_signed_out')}
       - tapOn:
           id: auth-oauth-google
-      - tapOn: Continue
-      - evalScript: ${http.get(CONTROL + '/wait/google_page')}
+      - extendedWaitUntil:
+          visible: Continue|模擬 Google 登入（非 Google）
+          timeout: 90000
+      - runFlow:
+          when:
+            visible: Continue
+          commands:
+            - tapOn: Continue
+      - runFlow:
+          when:
+            visible: 模擬 Google 登入（非 Google）
+          commands:
+            - evalScript: ${output.browserServed = json(http.get(CONTROL + '/served/google_page').body)}
+            - assertTrue: ${output.browserServed.served}
+      - evalScript: ${output.browserPage = json(http.get(CONTROL + '/wait/google_page').body)}
+      - assertTrue: ${output.browserPage.served}
       - extendedWaitUntil:
           visible: 以測試帳號登入
           timeout: 60000
@@ -771,8 +874,22 @@ name: pax-native-ios-return
       - evalScript: ${http.get(CONTROL + '/mark/google_cancel_shown')}
       - tapOn:
           id: auth-oauth-google
-      - tapOn: Continue
-      - evalScript: ${http.get(CONTROL + '/wait/google_page')}
+      - extendedWaitUntil:
+          visible: Continue|模擬 Google 登入（非 Google）
+          timeout: 90000
+      - runFlow:
+          when:
+            visible: Continue
+          commands:
+            - tapOn: Continue
+      - runFlow:
+          when:
+            visible: 模擬 Google 登入（非 Google）
+          commands:
+            - evalScript: ${output.browserServed = json(http.get(CONTROL + '/served/google_page').body)}
+            - assertTrue: ${output.browserServed.served}
+      - evalScript: ${output.browserPage = json(http.get(CONTROL + '/wait/google_page').body)}
+      - assertTrue: ${output.browserPage.served}
       - extendedWaitUntil:
           visible: 以測試帳號登入
           timeout: 60000

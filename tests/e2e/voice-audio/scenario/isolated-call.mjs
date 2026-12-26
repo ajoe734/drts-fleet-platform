@@ -9,17 +9,23 @@ import { formalReply } from "./formal-wire.mjs";
 import { formalHandoff, nativeBoundary, seatCall } from "./isolated-seat.mjs";
 import {
   BYE_FIELDS,
+  LEG_FIELDS,
   RTP_FIELDS,
   byesOf,
   decodeUlaw,
   isLoud,
   reportCall,
+  reportFailedCall,
   rtpOf,
+  seatLegsOf,
   tone,
 } from "./seat-audio.mjs";
 import { indexPlaybackAssets } from "./timeline.mjs";
 import { createUaCaller } from "./ua-caller.mjs";
-import { executeAndVerifyCase } from "./verification.mjs";
+import {
+  executeAndVerifyCase,
+  verifyHandoffLifecycle,
+} from "./verification.mjs";
 
 // Drives executeCase with the real PJSUA2 caller and the pinned Asterisk inside
 // run-isolated.sh. The assistant is a tone, and the Voice API and provider
@@ -27,9 +33,9 @@ import { executeAndVerifyCase } from "./verification.mjs";
 // playback and hangup wiring. It is not a provider call and not a case pass.
 //
 // Exit 0: every call did what is expected, both formal handoffs reached their
-// media ACK, and the caller and the seat UA then heard each other. Exit 3: the
-// calls are fine and a formal handoff did not reach it. Any other status: a
-// call failed.
+// media ACK, the caller and the seat UA then heard each other, and each formal
+// handoff that had to fail did so cleanly. Exit 3: the calls are fine and one of
+// the two formal handoffs did not reach its ACK. Any other status: a call failed.
 
 const PBX = "127.0.0.1:18088";
 const APP = "media-spike";
@@ -60,6 +66,17 @@ const { playbackAssets } = await validateCorpus(
 );
 const playbackIndex = indexPlaybackAssets(playbackAssets);
 const hashId = createCorrelationHasher(randomBytes(32));
+const { cases } = JSON.parse(
+  readFileSync(
+    new URL(
+      "../../../fixtures/voice-customer-service/cases-86.json",
+      import.meta.url,
+    ),
+    "utf8",
+  ),
+);
+const effectsOf = (caseId) =>
+  cases.find(({ case_id }) => case_id === caseId).expected_effects;
 // What the caller says to the seat. No step of VA-H08 plays this clip.
 const { transcoded: talk } = playbackAssets.find(
   ({ turn_id }) => turn_id === "utt_c04_01",
@@ -97,6 +114,21 @@ async function ari(method, path, query = {}) {
   );
   const text = await response.text();
   return text ? JSON.parse(text) : null;
+}
+/** What the PBX holds while the caller is still on the line. */
+async function inventory(carrierId) {
+  const [channels, bridges] = await Promise.all([
+    ari("GET", "channels"),
+    ari("GET", "bridges"),
+  ]);
+  return {
+    channels: channels.map(({ id, name, state }) => ({
+      name,
+      state,
+      caller: id === carrierId,
+    })),
+    bridges: bridges.map(({ channels: members }) => members.length),
+  };
 }
 /** What the PBX still holds once it has had time to let go of a call. */
 async function remains() {
@@ -281,6 +313,11 @@ function talkOnTheWire(file, toRunMs) {
       SIP_PORTS,
       toRunMs,
     ),
+    legs: seatLegsOf(
+      captured(file, sip, `sip && udp.port==${SEAT_SIP}`, LEG_FIELDS),
+      SIP_PORTS,
+      toRunMs,
+    ),
   };
 }
 
@@ -304,6 +341,72 @@ function speechOnTheWire(file) {
     last[from] = atMs;
   }
   return { packets, starts };
+}
+
+/**
+ * What a formal call shows about the seat: the two-way talk after an ACK, how a
+ * handoff failed, or both when the second attempt got through.
+ */
+function reportSeat({ script, seat, recording, remaining, pcap, startedAt }) {
+  const { rtp, byes, legs } = talkOnTheWire(
+    pcap,
+    (epochMs) => epochMs - startedAt,
+  );
+  const conduct = script.conduct();
+  const attempt = script.attempt();
+  const attemptHash = (number) =>
+    hashId("handoff_attempt", `${conduct.handoffId}/${number}`);
+  const [first, second] = [attemptHash(1), attemptHash(2)];
+  const twoWay =
+    seat.talk &&
+    reportCall({
+      first: script.first,
+      seat,
+      attempt,
+      recording: seat.failure
+        ? recording.filter(({ attemptIdHash }) => attemptIdHash !== first)
+        : recording,
+      hashId,
+      clip: talkClip,
+      rtp,
+      byes,
+      remaining,
+    });
+  // The case stops with the first attempt, so the second one is judged here.
+  const lifecycle =
+    twoWay &&
+    seat.failure &&
+    verifyHandoffLifecycle({
+      events: recording,
+      callIdHash: recording[0].callIdHash,
+      attemptIdHash: second,
+      expectedOutcome: "connected",
+      caseId: "VA-H08",
+    });
+  const connected = lifecycle && {
+    ...twoWay,
+    passed:
+      twoWay.passed && lifecycle.passed && twoWay.attempt_id_hash === second,
+    bridge_attempt: attempt.completion?.bridgeAttempt ?? null,
+    lifecycle_reasons: lifecycle.reasons,
+  };
+  return {
+    twoWay: connected ?? twoWay,
+    failed:
+      seat.failure &&
+      reportFailedCall({
+        path: script.path,
+        seat,
+        conduct,
+        clip: talkClip,
+        rtp,
+        byes,
+        legs,
+        remaining,
+        effectsOf,
+        connected,
+      }),
+  };
 }
 
 // ---- One call ---------------------------------------------------------------
@@ -385,7 +488,7 @@ async function call(name, caseId, script) {
         source: line.source,
         send: line.send,
         clock,
-        timeoutMs: 15_000,
+        timeoutMs: script.caseStepMs ?? 15_000,
         signal: AbortSignal.timeout(60_000),
       },
       script.verify,
@@ -412,6 +515,7 @@ async function call(name, caseId, script) {
       },
       carrierId,
       clock,
+      inventory: () => inventory(carrierId),
       seen: (type) => line.recording().some((event) => event.type === type),
       sessionId: SESSION,
       tool: (name, data) => tool(api, name, {}, { outcome: "ok", data }),
@@ -427,21 +531,20 @@ async function call(name, caseId, script) {
     // What the caller's hangup left to clean up is the Worker's to clean.
     if (script.closed) seat = await script.closed(seat);
     // The Worker still runs, so this is what it cleaned up for this one call.
-    const remaining = seat?.talk && (await remains());
+    const judged = Boolean(seat?.talk || seat?.failure);
+    const remaining = judged && (await remains());
     await stopCapture();
     const pcap = join(directory, "call.pcap");
-    const twoWay =
-      seat?.talk &&
-      reportCall({
-        first: script.first,
-        seat,
-        attempt: script.attempt(),
-        recording: line.recording(),
-        hashId,
-        clip: talkClip,
-        ...talkOnTheWire(pcap, (epochMs) => epochMs - startedAt),
-        remaining,
-      });
+    const { twoWay, failed } = judged
+      ? reportSeat({
+          script,
+          seat,
+          recording: line.recording(),
+          remaining,
+          pcap,
+          startedAt,
+        })
+      : {};
     const { packets, starts } = speechOnTheWire(pcap);
     const [answeredAt] = starts.caller;
     const askedAt = starts.assistant.findLast((at) => at < answeredAt);
@@ -466,6 +569,7 @@ async function call(name, caseId, script) {
       ...(seat && {
         seat: { ...seat, sip: seatSip(pcap) },
         ...(twoWay && { two_way: twoWay }),
+        ...(failed && { failed_handoff: failed }),
         handoff: {
           passed: verification.handoff.passed,
           observed_state: verification.handoff.observedState,
@@ -586,6 +690,26 @@ const calls = [
 ];
 const formalCalls = calls.slice(-2);
 const [formal] = formalCalls;
+// The same Worker, and handoffs that must not connect: why the case stops, and
+// what its verification then sees. Only the second attempt gets through.
+const failedCalls = [];
+for (const [name, path, reason, state] of [
+  ["formal-no-answer", "no_answer", "no_answer", "expired"],
+  ["formal-second-attempt", "second_attempt", "no_answer", "expired"],
+  ["formal-relay-lost", "relay_lost", "event_timeout", "wait"],
+  ["formal-withdrawn", "withdrawn", "handoff_withdrawn", "cancelled"],
+  [
+    "formal-withdrawn-then-answered",
+    "withdrawn_answered",
+    "handoff_withdrawn",
+    "cancelled",
+  ],
+])
+  failedCalls.push({
+    item: await call(name, "VA-H08", formalHandoff(nativeBoundary(), { path })),
+    reason,
+    state,
+  });
 const reachedAck = ({ seat, handoff }) =>
   seat.missing === null && handoff.passed;
 const formalReached = formalCalls.every(reachedAck);
@@ -633,7 +757,31 @@ writeFileSync(
           agentToCallerPackets: report?.audio.agentToCallerPackets ?? 0,
         })),
       },
-      calls,
+      // The same seat UA and stand-in. No row says that a VA-H case passed, and
+      // `met: false` is a difference from cases-86.json that has to be reported.
+      failed_handoffs: {
+        seat: "simulator",
+        voice_api: "stand_in",
+        human_agents: 0,
+        cases_passed: 0,
+        calls: failedCalls.map(
+          ({ item: { name, failed_handoff: report } }) => ({
+            name,
+            passed: report.passed,
+            reasons: report.reasons,
+            seat_legs: report.seat_legs,
+            withdrawal_to_leg_end_seconds: report.withdrawal_to_leg_end_seconds,
+            broken_relay_to_leg_end_seconds:
+              report.broken_relay_to_leg_end_seconds,
+            ai_audio_after_takeover_ms: report.ai_audio_after_takeover_ms,
+            seat_recording_sha256: report.seat_recording_sha256,
+            caller_recording_sha256: report.caller_recording_sha256,
+            ai_recording_sha256: report.ai_recording_sha256,
+            expectations: report.expectations,
+          }),
+        ),
+      },
+      calls: [...calls, ...failedCalls.map(({ item }) => item)],
     },
     null,
     2,
@@ -684,7 +832,10 @@ console.log(`Barge-in on the wire after ${wireMs} ms, R05 after ${overMs} ms`);
 
 // One application name has one event connection, and it is the Worker's. A
 // second one would have replaced it. The Worker leaves nothing of its own.
-for (const { name, seat } of formalCalls)
+for (const { name, seat } of [
+  ...formalCalls,
+  ...failedCalls.map(({ item }) => item),
+])
   assert(
     seat.ari_event_connections === 1 &&
       seat.unexpected_requests.length === 0 &&
@@ -711,8 +862,34 @@ for (const [{ name, seat, handoff }, state, reasons, sip, connected] of [
       seat.exit.code === 0,
     `${name}: ${JSON.stringify({ seat, handoff })}`,
   );
+for (const { item, reason, state } of failedCalls) {
+  const { name, seat, handoff, two_way: second, failed_handoff: report } = item;
+  assert(
+    item.reason === reason &&
+      item.rejections.length === 0 &&
+      !item.diagnostics.failure &&
+      handoff.observed_state === state &&
+      seat.exit.code === 0,
+    `${name}: ${item.reason} ${JSON.stringify({ handoff, seat, diagnostics: item.diagnostics })}`,
+  );
+  assert(
+    report.passed && (report.path !== "second_attempt" || second?.passed),
+    `${name}: ${JSON.stringify({ reasons: report.reasons, second, legs: report.seat_legs })}`,
+  );
+  const { withdrawal_to_leg_end_seconds: after } = report;
+  console.log(
+    `${name}: as clean as it has to be${after === null ? "" : `, seat leg ended ${after} s after the withdrawal`}`,
+  );
+  for (const { case_id, effect, part, observed, met } of report.expectations)
+    if (met === false)
+      console.log(
+        `  DIFFERS from ${case_id} ${effect} (${part}). Here: ${observed}`,
+      );
+}
 assert(
-  calls.every(({ handoff }) => !handoff?.counts_as_human_service),
+  [...calls, ...failedCalls.map(({ item }) => item)].every(
+    ({ handoff }) => !handoff?.counts_as_human_service,
+  ),
   "A seat UA was counted as a human agent",
 );
 console.log(

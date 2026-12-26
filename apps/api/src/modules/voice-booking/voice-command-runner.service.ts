@@ -432,6 +432,9 @@ export class VoiceCommandRunnerService
         current.callId,
       );
       if (finalizedRecording) Object.assign(order, finalizedRecording);
+      // `validate` locked the scope and it still belongs to these. The order
+      // keeps them, because the scope row can be given to others later.
+      Object.assign(order, snapshot.scopeOwner);
       await this.orders.insertVoiceOrder(tx, order);
 
       const call = await tx.query(

@@ -8,8 +8,10 @@ import { assertAutonomousServiceArea } from "../service-area/autonomous-service-
 import { ServiceProductService } from "../service-product/service-product.service";
 import type { QualifiedVoiceBookingSnapshot } from "../owned-mobility/voice-booking-qualification";
 import {
+  scopeOwnerOf,
   VoiceBookingRepository,
   type VoiceQueryExecutor,
+  type VoiceScopeOwner,
   type VoiceRecordingCheckpointRecord,
   type VoiceCommandReceiptRecord,
 } from "./voice-booking.repository";
@@ -484,10 +486,17 @@ export class VoiceBookingCommandService {
     const snapshot =
       draft.canonicalSnapshot as unknown as QualifiedVoiceBookingSnapshot & {
         pickupNotes?: string;
+        scopeOwner?: VoiceScopeOwner;
       };
     const q = snapshot.bookingQualification;
+    // The scope row can be given to others under the same id and version. The
+    // caller confirmed this snapshot, so only the owner it names may get the
+    // order, at acceptance and at execution. An older one names none.
+    const scopeOwner = scope && scopeOwnerOf(scope);
     commandGate(
       scope &&
+        scopeOwner &&
+        isDeepStrictEqual(snapshot.scopeOwner, scopeOwner) &&
         scope.brandId === a.brandId &&
         scope.status === "active" &&
         voiceOrdinaryRuntimeMappingSchema.safeParse(scope.runtimeMapping)
@@ -520,7 +529,7 @@ export class VoiceBookingCommandService {
         requestedAt: q.requestedAt,
       }),
     );
-    return snapshot;
+    return { ...snapshot, scopeOwner };
   }
 
   async enqueue(

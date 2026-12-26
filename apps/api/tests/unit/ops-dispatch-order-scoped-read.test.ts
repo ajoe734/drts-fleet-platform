@@ -1,4 +1,6 @@
+import { HttpStatus } from "@nestjs/common";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ApiRequestError } from "../../src/common/api-envelope";
 import { OwnedMobilityRepository } from "../../src/modules/owned-mobility/owned-mobility.repository";
 import { OwnedMobilityController } from "../../src/modules/owned-mobility/owned-mobility.controller";
 import { ApiClient } from "../../../../packages/api-client/src/index";
@@ -339,5 +341,102 @@ describe("ordinary dispatch exact-order reads", () => {
     await expect(
       consumer.listDriverTasksForRead(order.orderId),
     ).rejects.toThrow("task storage unavailable");
+  });
+  it("preserves historical jobs whose service product is inactive while propagating other errors", async () => {
+    const { service } = buildOwnedMobilityServiceForTest({ candidates: [] });
+    const activeOrder = await createTestPassengerOrder(service);
+    const inactiveOrder = await createTestPassengerOrder(service);
+    const activeDispatch = await service.dispatchOrder(activeOrder.orderId, {
+      mode: "auto",
+    });
+    const inactiveDispatch = await service.dispatchOrder(
+      inactiveOrder.orderId,
+      { mode: "auto" },
+    );
+    const storedInactiveJob = {
+      ...service
+        .listDispatchJobs()
+        .find((job) => job.dispatchJobId === inactiveDispatch.dispatchJobId)!,
+      latestEtaMinutes: 17,
+    };
+    const storedActiveJob = {
+      ...service
+        .listDispatchJobs()
+        .find((job) => job.dispatchJobId === activeDispatch.dispatchJobId)!,
+      latestEtaMinutes: 9,
+    };
+
+    const listEligibleSupply = vi.fn((serviceProduct: string) => {
+      if (serviceProduct === "travel_agency_transfer") {
+        throw new ApiRequestError(
+          HttpStatus.NOT_FOUND,
+          "SERVICE_PRODUCT_INACTIVE",
+          "Service product is not active.",
+          { serviceProduct },
+        );
+      }
+      return [{ etaMinutes: 4 }];
+    });
+    const resolveServiceProductForOwnedOrder = vi.fn(
+      (order: { orderId: string }) =>
+        order.orderId === inactiveOrder.orderId
+          ? "travel_agency_transfer"
+          : "standard_taxi_reservation",
+    );
+    const consumer = buildOwnedMobilityServiceForTest({
+      candidates: [],
+    }).service;
+    const query = vi.fn(async (sql: string) => ({
+      rows: sql.includes("phase1_dispatch_jobs")
+        ? [{ record: storedInactiveJob }, { record: storedActiveJob }]
+        : sql.includes("phase1_owned_orders")
+          ? [{ record: inactiveOrder }, { record: activeOrder }]
+          : [],
+    }));
+    const repository = new OwnedMobilityRepository({
+      isEnabled: () => true,
+      query,
+    } as never);
+    Object.assign(consumer, {
+      ownedMobilityRepository: repository,
+      vehicleEligibilityService: {
+        resolveServiceProductForOwnedOrder,
+        listEligibleSupply,
+      },
+    });
+
+    const jobs = await consumer.listDispatchJobsForRead();
+    expect(jobs).toHaveLength(2);
+    expect(
+      jobs.find((job) => job.dispatchJobId === inactiveDispatch.dispatchJobId),
+    ).toMatchObject({
+      dispatchJobId: inactiveDispatch.dispatchJobId,
+      latestEtaMinutes: 17,
+    });
+    expect(
+      jobs.find((job) => job.dispatchJobId === activeDispatch.dispatchJobId),
+    ).toMatchObject({
+      dispatchJobId: activeDispatch.dispatchJobId,
+      latestEtaMinutes: 4,
+    });
+
+    listEligibleSupply.mockImplementationOnce(() => {
+      throw new ApiRequestError(
+        HttpStatus.INTERNAL_SERVER_ERROR,
+        "SUPPLY_READ_FAILED",
+        "Supply read failed.",
+      );
+    });
+    await expect(consumer.listDispatchJobsForRead()).rejects.toMatchObject({
+      status: 500,
+      code: "SUPPLY_READ_FAILED",
+    });
+
+    listEligibleSupply.mockImplementationOnce(() => {
+      throw new Error("unexpected eligibility crash");
+    });
+    await expect(consumer.listDispatchJobsForRead()).rejects.toThrow(
+      "unexpected eligibility crash",
+    );
   });
 });

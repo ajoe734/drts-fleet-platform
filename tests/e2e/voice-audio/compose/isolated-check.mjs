@@ -1,18 +1,8 @@
-// Runs the three wired stages for real inside run-isolated.sh's container and
-// writes receipt.json. It is a check of the wiring, not a second entry point:
-//
-// 1. `runLifecycle` alone, to show that the stages of ../run.mjs acquire and
-//    release. Its readback is recorded, but this is not the formal comparison.
-// 2. `runHarness`, the formal comparison, with a provider stage and a call
-//    driver that are test doubles. It stops at the first field without a source.
-// 3. ../run.mjs itself, which must refuse the same request before any start.
-//
-// The exit code is 0 if all of that happened and nothing stayed behind. It does
-// not mean that the formal comparison passed.
-
+// Measure the isolated build once, then invoke the real CLI against those
+// measurements in a fresh database. Neither run grants hosted/live credit.
 import { execFile, spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { isDeepStrictEqual, promisify } from "node:util";
 import {
@@ -21,6 +11,7 @@ import {
   digestBytes,
   manifestSha256,
 } from "../evidence/format.mjs";
+import { SMOKE_STEP_IDS } from "./smoke-plan.mjs";
 import { wiring } from "../run.mjs";
 import {
   createIsolatedStageFactories,
@@ -31,18 +22,14 @@ import { runLifecycle } from "./lifecycle.mjs";
 import { FIELD_STAGES } from "./resource-readback.mjs";
 import {
   createMonotonicScheduler,
-  formatReport,
   REQUIRED_STAGE_IDS,
-  runHarness,
 } from "./run-harness.mjs";
 
 const run = promisify(execFile);
 const [evidence] = process.argv.slice(2);
 const { env } = process;
 const candidateSha = env.VOICE_ISOLATED_CANDIDATE_SHA;
-const STAGES = REQUIRED_STAGE_IDS.slice(0, 3);
-// No interface of the running parts reports these. See resource-readback.md.
-const WITHOUT_SOURCE = ["audioProfile", "promptSha256", "toolSchemaSha256"];
+const STAGES = REQUIRED_STAGE_IDS;
 const read = (path) => readFileSync(path);
 const save = (name, value) =>
   writeFileSync(`${evidence}/${name}`, `${JSON.stringify(value, null, 2)}\n`, {
@@ -61,7 +48,7 @@ const system = {
     return value;
   },
   spawn(...args) {
-    starts += 1;
+    if (args[0] === "docker") starts += 1;
     return spawn(...args);
   },
 };
@@ -188,7 +175,7 @@ const newScope = (values) => ({
   model: "scripted",
   region: "offline",
   protocol: "v1",
-  profile: "D1_contract_unit",
+  profile: "media_only_deterministic",
   audioProfile: {
     codec: "PCMU",
     sampleRateHz: 8000,
@@ -198,7 +185,7 @@ const newScope = (values) => ({
   costCeilingUsdMicros: 0,
 });
 
-/** The three stages without the formal comparison: acquire, read, release. */
+/** All stages without the formal comparison: acquire, read, release. */
 async function runStages(approvedScope) {
   const scheduler = createMonotonicScheduler();
   const factories = createIsolatedStageFactories({ system });
@@ -272,58 +259,24 @@ async function runStages(approvedScope) {
   };
 }
 
-/** The formal comparison. Provider and call driver are doubles that only count. */
-async function runFormal(approvedScope, control) {
-  const calls = { providerAcquired: 0, callsDriven: 0 };
-  const result = await runHarness({
-    runId: randomUUID(),
-    request: { candidateSha, profile: approvedScope.profile },
-    control,
-    approvedScope,
-    stageFactories: {
-      ...createIsolatedStageFactories({ system }),
-      provider: () => ({
-        timeoutMs: 15_000,
-        async acquireResource() {
-          calls.providerAcquired += 1;
-          return {};
-        },
-        observeResources: async () => ({}),
-        releaseResource: async () => {},
-      }),
-    },
-    async driveCall() {
-      calls.callsDriven += 1;
-      return { status: "blocked", reason: "test_double" };
-    },
-    timeouts: wiring.timeouts,
-  });
-  return { ...JSON.parse(formatReport(result)), testDoubles: calls };
-}
-
 /** The real entry point with a request that is valid in every other way. */
-async function runEntryPoint(approvedScope, control) {
-  save("scope.json", approvedScope);
-  save("control.json", control);
-  const outcome = await run(process.execPath, [
-    "tests/e2e/voice-audio/run.mjs",
-    ...["--candidate", candidateSha, "--profile", approvedScope.profile],
-    ...["--control", `${evidence}/control.json`],
-    ...["--scope", `${evidence}/scope.json`],
-  ]).then(
+async function runEntryPoint(approvedScope, cut = false) {
+  const path = cut ? "cut-scope.json" : "scope.json";
+  save(path, approvedScope);
+  const outcome = await run(
+    process.execPath,
+    [
+      "tests/e2e/voice-audio/run.mjs",
+      ...["--candidate", candidateSha, "--profile", approvedScope.profile],
+      ...["--control", `${evidence}/control.json`],
+      ...["--scope", `${evidence}/${path}`],
+    ],
+    { env: { ...env, VOICE_COMPOSE_FAULT: cut ? "cut_return" : "" } },
+  ).then(
     ({ stdout }) => ({ exitCode: 0, stdout }),
     ({ code, stdout }) => ({ exitCode: code, stdout }),
   );
-  const { status, firstFailure, liveAuthorized, livePasses, stages } =
-    JSON.parse(outcome.stdout);
-  return {
-    exitCode: outcome.exitCode,
-    status,
-    firstFailure,
-    liveAuthorized,
-    livePasses,
-    stages,
-  };
+  return { exitCode: outcome.exitCode, ...JSON.parse(outcome.stdout) };
 }
 
 /** Where each pinned field stands. A value is only ever one that was read. */
@@ -368,7 +321,7 @@ function filesWithSecrets(directory) {
 const startedAt = new Date().toISOString();
 const expected = await independentValues();
 const control = {
-  event: "pull_request",
+  event: "workflow_dispatch",
   candidateSha,
   checkoutSha: candidateSha,
 };
@@ -385,92 +338,185 @@ process.stdout.write = (...args) => {
 const before = await inventory();
 
 const scope = newScope(expected);
-const entryPoint = await runEntryPoint(scope, control);
-const afterEntryPoint = await inventory();
-
 const lifecycle = await runStages(scope);
 const afterLifecycle = await inventory();
-const startsInLifecycle = starts;
 expected.runNamespaceHash = scope.runNamespaceHash;
 const fields = fieldTable(expected, lifecycle);
-
-// The digests that only a migrated database and a running PBX can give are
-// frozen from the run above. The second run must reproduce them.
-const formalScope = newScope({
-  ...expected,
-  dataSha256: fields.dataSha256.value ?? digestBytes("not known"),
-  configSha256: fields.configSha256.value ?? digestBytes("not known"),
-});
-const formal = await runFormal(formalScope, control);
-const after = await inventory();
-
+save("lifecycle.json", lifecycle);
 const missing = Object.keys(fields).filter(
-  (field) => fields[field].state === "missing",
+  (k) => !["equal", "read"].includes(fields[k].state),
 );
 const checks = {
-  entryPointRefusedAtProvider:
-    entryPoint.exitCode === 2 &&
-    entryPoint.firstFailure.reason === "missing_stage" &&
-    entryPoint.firstFailure.stageId === "provider" &&
-    entryPoint.liveAuthorized === false &&
-    entryPoint.livePasses === 0,
-  entryPointStartedNothing: isDeepStrictEqual(afterEntryPoint, before),
-  eachStageAcquiredAndReleasedOnce:
+  acquiredAndReleased:
     lifecycle.status === "ready" &&
-    startsInLifecycle === STAGES.length &&
+    starts === 3 &&
     STAGES.every(
       (id) =>
         lifecycle.ms[id].acquire.length === 1 &&
-        lifecycle.ms[id].release.length === 1,
+        lifecycle.ms[id].release.length === 1 &&
+        lifecycle.ms[id].release[0] < wiring.timeouts.releaseMs,
     ) &&
     lifecycle.cleanup.length === STAGES.length &&
-    lifecycle.cleanup.every(({ status }) => status === "released"),
-  releasesWithinLimit: STAGES.every((id) =>
-    lifecycle.ms[id].release.every((ms) => ms < wiring.timeouts.releaseMs),
-  ),
-  readableFieldsMatch: Object.values(fields).every(({ state }) =>
-    ["equal", "read", "missing", "no_stage"].includes(state),
-  ),
-  // Only a comparison without a difference lets a stage count as acquired.
-  apiDbComparedEqual:
-    formal.stages[0]?.id === "api_db" && formal.stages[0].status === "acquired",
-  onlyKnownFieldsMissing: isDeepStrictEqual(
-    [...missing].sort(),
-    [...WITHOUT_SOURCE].sort(),
-  ),
-  formalComparisonStoppedAtAudioProfile:
-    formal.firstFailure?.stageId === "asterisk" &&
-    formal.firstFailure.error?.reason === "audioProfile_missing" &&
-    formal.testDoubles.providerAcquired === 0 &&
-    formal.testDoubles.callsDriven === 0,
-  nothingWrittenToStdout: stdoutWrites === 0,
-  nothingLeftAfterLifecycle: isDeepStrictEqual(afterLifecycle, before),
-  nothingLeftAtTheEnd: isDeepStrictEqual(after, before),
+    lifecycle.cleanup.every((s) => s.status === "released"),
+  measuredAll: Object.keys(fields).length === 19 && !missing.length,
+  cleanAfterMeasurement: isDeepStrictEqual(before, afterLifecycle),
 };
-save("lifecycle.json", lifecycle);
-save("formal-comparison.json", formal);
+let entryPoint = null;
+let negative = null;
+if (Object.values(checks).every(Boolean)) {
+  const measured = Object.fromEntries(
+    Object.entries(fields).map(([name, field]) => [name, field.value]),
+  );
+  const frozen = {
+    ...scope,
+    ...measured,
+    runNamespaceHash: randomBytes(32).toString("hex"),
+  };
+  save("freeze.json", {
+    fields,
+    measuredNamespaceHash: scope.runNamespaceHash,
+    replayNamespaceHash: frozen.runNamespaceHash,
+    scopeSha256: manifestSha256(frozen),
+    candidateSha,
+  });
+  save("control.json", control);
+  entryPoint = await runEntryPoint(frozen);
+  save("positive.json", entryPoint);
+  if (
+    entryPoint.results.passed.some((s) => s.id === "sip_basic") &&
+    entryPoint.cleanup.every((s) => s.status === "released")
+  ) {
+    negative = await runEntryPoint(
+      { ...frozen, runNamespaceHash: randomBytes(32).toString("hex") },
+      true,
+    );
+  }
+}
+const after = await inventory();
+const media =
+  entryPoint && `${env.VOICE_COMPOSE_LOGS}/call-${entryPoint.runId}/media.json`;
+checks.pinned =
+  entryPoint?.stages.map((s) => s.id).join() === STAGES.join() &&
+  entryPoint.stages.every((s) => s.status === "acquired") &&
+  entryPoint.cleanup.length === 4 &&
+  entryPoint.cleanup.every((s) => s.status === "released");
+const bookingLog = (name) => {
+  const path =
+    entryPoint &&
+    `${env.VOICE_COMPOSE_LOGS}/call-${entryPoint.runId}/${name}.json`;
+  return path && existsSync(path) ? JSON.parse(read(path)) : null;
+};
+const booking = bookingLog("booking");
+const dispatch = bookingLog("dispatch");
+const recorded = booking?.booking === "passed";
+const offered = dispatch?.result?.status === "passed";
+const passed = [SMOKE_STEP_IDS[0]];
+if (recorded) passed.push(SMOKE_STEP_IDS[1]);
+if (offered) passed.push(SMOKE_STEP_IDS[2]);
+const blocked = SMOKE_STEP_IDS.filter((id) => !passed.includes(id)).map(
+  (id) => ({
+    id,
+    reason:
+      SMOKE_STEP_IDS.indexOf(id) < 3
+        ? "missing_recording_proof"
+        : "live_not_authorized",
+  }),
+);
+checks.diagnostic =
+  entryPoint?.exitCode === 2 &&
+  entryPoint.status === "blocked" &&
+  !entryPoint.firstFailure &&
+  !entryPoint.liveAuthorized &&
+  entryPoint.livePasses === 0 &&
+  entryPoint.candidateSha === candidateSha &&
+  isDeepStrictEqual(entryPoint.results.blocked, blocked) &&
+  isDeepStrictEqual(
+    entryPoint.results.passed.map((s) => s.id),
+    passed,
+  ) &&
+  existsSync(media) &&
+  JSON.parse(read(media)).runId === entryPoint.runId;
+const effects = {
+  orders: 1,
+  jobs: Number(offered),
+  assignments: Number(offered),
+  tasks: Number(offered),
+  dispatch: 1,
+  receipts: 1,
+  consumed: 1,
+};
+// A blocked diagnostic must still show the original pending request.
+// A pass needs the actual offer and closure verified on that receipt.
+const offer = dispatch?.offer;
+checks.confirmedBooking = Boolean(
+  booking?.receivedFrames > 0 &&
+  booking.decision === "confirm" &&
+  booking.receipt === "succeeded" &&
+  booking.command &&
+  booking.work &&
+  booking.uaToPbx?.lostPackets === 0 &&
+  booking.pbxToUa?.lostPackets === 0 &&
+  Object.keys(effects).every((key) => booking.before?.[key] === 0) &&
+  isDeepStrictEqual(dispatch?.effects, effects) &&
+  (recorded
+    ? booking.closure && dispatch.closure === booking.closure
+    : booking.booking === "blocked") &&
+  (offered
+    ? dispatch.closure &&
+      dispatch.settlement?.recording === "completed" &&
+      dispatch.settlement.dispatch === "completed" &&
+      dispatch.settlement.order_bound &&
+      offer?.receipt_sha256 === booking.command &&
+      offer.work_sha256 === booking.work &&
+      offer.order_sha256 === booking.order &&
+      offer.confirmation_sha256 === booking.confirmation &&
+      offer.job_sha256 &&
+      offer.task_sha256 &&
+      offer.assignment_sha256
+    : dispatch.result?.status === "blocked" &&
+      dispatch.result.reason === "missing_recording_proof" &&
+      dispatch.settlement?.dispatch === "pending" &&
+      !offer),
+);
+const cutMedia =
+  negative && `${env.VOICE_COMPOSE_LOGS}/call-${negative.runId}/media.json`;
+checks.truncated =
+  negative?.exitCode === 1 &&
+  negative.runId !== entryPoint.runId &&
+  negative.candidateSha === candidateSha &&
+  negative.firstFailure?.stepId === "sip_basic" &&
+  negative.firstFailure.error?.code === "return_truncated" &&
+  negative.cleanup.length === 4 &&
+  negative.cleanup.every((s) => s.status === "released") &&
+  existsSync(cutMedia) &&
+  JSON.parse(read(cutMedia)).cutReturn === true;
+checks.nothingWrittenToStdout = stdoutWrites === 0;
+checks.nothingLeftAtTheEnd = isDeepStrictEqual(before, after);
 checks.noSecretInEvidence = filesWithSecrets(evidence).length === 0;
 save("receipt.json", {
   startedAt,
   finishedAt: new Date().toISOString(),
   candidateSha,
   environment: "isolated containers on the development VM",
-  // The formal comparison did not pass. It stopped at the field named here.
-  formalComparison: {
-    passed: false,
-    stageId: formal.firstFailure?.stageId ?? null,
-    reason: formal.firstFailure?.error?.reason ?? null,
-    provider: "test double, not reached",
-    callDriver: "test double, not reached",
-  },
   checks,
   fields,
   stageMs: lifecycle.ms,
-  inventory: { before, afterEntryPoint, afterLifecycle, after },
+  inventory: { before, afterLifecycle, after },
   entryPoint,
+  negative,
 });
 const failed = Object.keys(checks).filter((name) => !checks[name]);
 console.log(
-  JSON.stringify({ failed, missing, formal: formal.firstFailure }, null, 2),
+  JSON.stringify(
+    {
+      failed,
+      missing,
+      acquire: lifecycle.firstFailure,
+      formal: entryPoint?.firstFailure,
+      cut: negative?.firstFailure,
+    },
+    null,
+    2,
+  ),
 );
 process.exitCode = failed.length ? 1 : 0;

@@ -22,6 +22,7 @@ import { PaymentMethodService } from "../../../apps/api/src/modules/passenger-ap
 import { PaymentRefundRepository } from "../../../apps/api/src/modules/passenger-app/payment/payment-refund.repository";
 import { PaymentRefundService } from "../../../apps/api/src/modules/passenger-app/payment/payment-refund.service";
 import { PaymentTokenCipher } from "../../../apps/api/src/modules/passenger-app/payment/payment-token-cipher";
+import { captureDisposition } from "../../../apps/api/src/modules/passenger-app/payment/payment-capture.policy";
 import {
   hostedPaymentEnabled,
   syntheticPolicy,
@@ -1399,6 +1400,7 @@ class SimulatedEcpay {
       readbackAnswers?: boolean;
       chargesRemovedCards?: boolean;
       returnsMoney?: boolean;
+      captureFailure?: { rtnCode: number; rtnMsg: string };
     } = {},
   ) {}
 
@@ -1445,7 +1447,12 @@ class SimulatedEcpay {
         this.removedCards.has(cardId) &&
         this.behaviour.chargesRemovedCards !== true
       )
-        return { RtnCode: 10100252, RtnMsg: "交易失敗" };
+        return { RtnCode: 5100088, RtnMsg: "The BindCard does not exist." };
+      if (this.behaviour.captureFailure)
+        return {
+          RtnCode: this.behaviour.captureFailure.rtnCode,
+          RtnMsg: this.behaviour.captureFailure.rtnMsg,
+        };
       const tradeNo = `2612${String(randomInt(1e11, 1e12))}`;
       this.charged.set(merchantTradeNo, tradeNo);
       return {
@@ -1630,8 +1637,8 @@ function validReceipt(scenario: StageScenario): StageScenarioReceipt {
   const calls: Record<StageScenario, EcpayCallRecord[]> = {
     declined: [
       recordedCall(step, CAPTURE_PATH, {
-        rtnCode: 10100252,
-        rtnMsg: "交易失敗",
+        rtnCode: 5100088,
+        rtnMsg: "The BindCard does not exist.",
       }),
     ],
     timeout: [
@@ -1940,10 +1947,113 @@ describe("SR-LIVE-FINANCE-001-DEV-4 Stage scenarios without ECPay", () => {
   it("declined: a card removed at ECPay is refused with the provider's own code", async () => {
     const ecpay = new SimulatedEcpay();
     const stage = providerThrough(ecpay, false);
+    const key = `pax:capture:${ORDER_ID}`;
+    const merchantTradeNo = deriveEcpayMerchantTradeNo(key);
     expect(await stage.provider.unbind("SIM_CARD_REMOVED")).toBe(true);
+    const first = await stage.capture(key, "SIM_CARD_REMOVED");
+    expect(first).toMatchObject({
+      status: "failed",
+      error: "invalid_method",
+      retryable: false,
+    });
+    expect(stage.calls.at(-1)).toMatchObject({
+      endpoint: CAPTURE_PATH,
+      httpStatus: 200,
+      responseVerified: true,
+      rtnCode: 5100088,
+    });
+    expect(stage.observed.fault()).toBeNull();
+    expect(stage.observed.authorizedTrade()).toBeNull();
+    expect(ecpay.charged.size).toBe(0);
+
+    // Same key replay and subsequent order on the same removed card return
+    // invalid_method without sending another capture request to ECPay.
+    expect(await stage.capture(key, "SIM_CARD_REMOVED")).toEqual({
+      status: "failed",
+      error: "invalid_method",
+      retryable: false,
+    });
     expect(
-      await stage.capture(`pax:capture:${ORDER_ID}`, "SIM_CARD_REMOVED"),
-    ).toMatchObject({ status: "failed", error: "invalid_method" });
+      await stage.capture(
+        "pax:capture:removed-card-second-order",
+        "SIM_CARD_REMOVED",
+      ),
+    ).toEqual({
+      status: "failed",
+      error: "invalid_method",
+      retryable: false,
+    });
+    expect(ecpay.requests.filter((p) => p === CAPTURE_PATH)).toHaveLength(1);
+    expect(ecpay.charged.size).toBe(0);
+
+    // Notification, retry/recovery disposition, and finance validator agree.
+    expect(
+      stage.provider.verifyNotification(
+        buildSignedEcpayEnvelope({
+          RtnCode: 5100088,
+          RtnMsg: "The BindCard does not exist.",
+          OrderInfo: { MerchantTradeNo: merchantTradeNo, TradeStatus: 0 },
+        }),
+      ),
+    ).toMatchObject({
+      kind: "payment",
+      rtnCode: 5100088,
+      paymentResult: {
+        status: "failed",
+        error: "invalid_method",
+        retryable: false,
+      },
+    });
+    expect(
+      captureDisposition(syntheticPolicy, {
+        result: first,
+        attemptCount: 1,
+        readbackCount: 0,
+        now: new Date("2026-12-26T00:00:00.000Z"),
+      }),
+    ).toMatchObject({
+      status: "manual_recovery",
+      error: "invalid_method",
+      nextOperation: null,
+      retryAt: null,
+      requestRecoveryNotice: true,
+    });
+
+    const consistent = validReceipt("declined");
+    expect(
+      validatePaymentScenarioReceipt(
+        consistent as unknown as PaymentScenarioReceipt,
+        SCENARIO_ENV.PAX_PSP_SANDBOX_CANDIDATE_SHA,
+      ).rejectionCodes,
+    ).not.toContain("pax_source_call_mismatch");
+
+    const contradicted = validReceipt("declined");
+    contradicted.paymentOutcome.errorCode = "card_declined";
+    contradicted.decline!.ledgerErrorCode = "card_declined";
+    expect(
+      validatePaymentScenarioReceipt(
+        contradicted as unknown as PaymentScenarioReceipt,
+        SCENARIO_ENV.PAX_PSP_SANDBOX_CANDIDATE_SHA,
+      ).rejectionCodes,
+    ).toContain("pax_source_call_mismatch");
+  });
+
+  it("declined: 10100252 insufficient funds maps to card_declined consistently across capture, notification, recovery, and finance validator", async () => {
+    const ecpay = new SimulatedEcpay({
+      captureFailure: { rtnCode: 10100252, rtnMsg: "額度不足" },
+    });
+    const stage = providerThrough(ecpay, false);
+    const bindCardId = "SIM_CARD_INSUFFICIENT_FUNDS_10100252";
+    const keyA = "pax:capture:insufficient-funds-10100252-a";
+    const keyB = "pax:capture:insufficient-funds-10100252-b";
+    const merchantTradeNo = deriveEcpayMerchantTradeNo(keyA);
+
+    const first = await stage.capture(keyA, bindCardId);
+    expect(first).toEqual({
+      status: "failed",
+      error: "card_declined",
+      retryable: false,
+    });
     expect(stage.calls.at(-1)).toMatchObject({
       endpoint: CAPTURE_PATH,
       httpStatus: 200,
@@ -1953,6 +2063,79 @@ describe("SR-LIVE-FINANCE-001-DEV-4 Stage scenarios without ECPay", () => {
     expect(stage.observed.fault()).toBeNull();
     expect(stage.observed.authorizedTrade()).toBeNull();
     expect(ecpay.charged.size).toBe(0);
+
+    // Same key replay and second order on the same declined card do not resend capture.
+    expect(await stage.capture(keyA, bindCardId)).toEqual({
+      status: "failed",
+      error: "card_declined",
+      retryable: false,
+    });
+    expect(await stage.capture(keyB, bindCardId)).toEqual({
+      status: "failed",
+      error: "card_declined",
+      retryable: false,
+    });
+    expect(ecpay.requests.filter((p) => p === CAPTURE_PATH)).toHaveLength(1);
+    expect(ecpay.charged.size).toBe(0);
+
+    expect(
+      stage.provider.verifyNotification(
+        buildSignedEcpayEnvelope({
+          RtnCode: 10100252,
+          RtnMsg: "額度不足",
+          OrderInfo: { MerchantTradeNo: merchantTradeNo, TradeStatus: 0 },
+        }),
+      ),
+    ).toMatchObject({
+      kind: "payment",
+      rtnCode: 10100252,
+      paymentResult: {
+        status: "failed",
+        error: "card_declined",
+        retryable: false,
+      },
+    });
+    expect(
+      captureDisposition(syntheticPolicy, {
+        result: first,
+        attemptCount: 1,
+        readbackCount: 0,
+        now: new Date("2026-12-26T00:00:00.000Z"),
+      }),
+    ).toMatchObject({
+      status: "manual_recovery",
+      error: "card_declined",
+      nextOperation: null,
+      retryAt: null,
+      requestRecoveryNotice: true,
+    });
+
+    const receipt = validReceipt("declined");
+    receipt.calls[0]!.rtnCode = 10100252;
+    receipt.calls[0]!.rtnMsg = "額度不足";
+    receipt.paymentOutcome.errorCode = "card_declined";
+    receipt.decline!.ledgerErrorCode = "card_declined";
+    receipt.steps[0]!.error = "capture_failed:card_declined";
+    expect(evaluateStageScenario(receipt)).toEqual([]);
+    expect(
+      validatePaymentScenarioReceipt(
+        receipt as unknown as PaymentScenarioReceipt,
+        SCENARIO_ENV.PAX_PSP_SANDBOX_CANDIDATE_SHA,
+      ).rejectionCodes,
+    ).not.toContain("pax_source_call_mismatch");
+
+    const contradicted = validReceipt("declined");
+    contradicted.calls[0]!.rtnCode = 10100252;
+    contradicted.calls[0]!.rtnMsg = "額度不足";
+    contradicted.paymentOutcome.errorCode = "invalid_method";
+    contradicted.decline!.ledgerErrorCode = "invalid_method";
+    contradicted.steps[0]!.error = "capture_failed:invalid_method";
+    expect(
+      validatePaymentScenarioReceipt(
+        contradicted as unknown as PaymentScenarioReceipt,
+        SCENARIO_ENV.PAX_PSP_SANDBOX_CANDIDATE_SHA,
+      ).rejectionCodes,
+    ).toContain("pax_source_call_mismatch");
   });
 
   it("records an expected refusal as a failed step and still returns its value", async () => {
@@ -2325,6 +2508,10 @@ describe.skipIf(!hostedPaymentEnabled)(
         attemptCount: 1,
         readbackCount: 0,
       });
+      expect(receipt.decline?.ledgerErrorCode).toBe("invalid_method");
+      expect(
+        receipt.calls.find((call) => call.endpoint === CAPTURE_PATH)?.rtnCode,
+      ).toBe(5100088);
       expect(ecpay.charged.size).toBe(0);
       expect(receipt.testInitiatedCalls.map((call) => call.endpoint)).toEqual([
         "/Merchant/DeleteMemberBindCard",

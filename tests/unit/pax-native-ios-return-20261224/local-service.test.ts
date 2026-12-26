@@ -14,8 +14,10 @@ import {
   type RequestListener,
   type Server,
 } from "node:http";
+import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
+import { runInNewContext } from "node:vm";
 import { NextRequest } from "next/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NATIVE_PASSENGER_PAYMENT_RETURN_URI } from "../../../apps/passenger-app/app/+native-intent";
@@ -65,6 +67,7 @@ interface RequestEvent {
     cards?: number;
     result?: string;
     login?: number | null;
+    binding?: number | null;
     scripts?: string;
   };
 }
@@ -282,8 +285,11 @@ class AppUnderTest {
     await this.payment.getMethods();
   }
 
-  async signIn(button = A_BUTTON) {
-    const { start, page } = await this.openLine();
+  async finishLine(
+    start: Awaited<ReturnType<NativePassengerSession["oauthStart"]>>,
+    button = A_BUTTON,
+  ) {
+    const page = await send(start.authUrl);
     const link = new RegExp(`href="([^"]+)">${button}</a>`)
       .exec(page.text)![1]!
       .replace(/&amp;/g, "&");
@@ -297,6 +303,11 @@ class AppUnderTest {
       transactionId: start.transactionId,
     });
     return this.passenger.getAccount();
+  }
+
+  async signIn(button = A_BUTTON) {
+    const { start } = await this.openLine();
+    return this.finishLine(start, button);
   }
 
   /** Up to Google's page. */
@@ -1528,7 +1539,8 @@ describe("Android's own scenarios", () => {
     });
     expect(next.transactionId).toBeTruthy();
     expect(await control("wait/login_page")).toEqual({ served: false });
-    await app.signIn();
+    await app.finishLine(next);
+    expect(await control("wait/login_page")).toEqual({ served: true });
     expect(checkScenario("system_ended_login", service.events)).toMatchObject({
       passed: true,
       problems: [],
@@ -2032,5 +2044,705 @@ describe("the simulator flow and the checks describe the same steps", () => {
     expect(read(`${E2E}/run-simulator.sh`)).toContain(
       `EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI=${OAUTH_CALLBACK_URI}`,
     );
+  });
+});
+
+describe("iOS browser confirmation (Continue) across all eight entry points", () => {
+  type Command = string | Record<string, any>;
+  interface Step {
+    kind: string;
+    value: any;
+  }
+  const load = createRequire(import.meta.url);
+  const yaml = createRequire(load.resolve("eslint/package.json"))("js-yaml");
+  const flowSource = read(`${E2E}/return-flow.yaml`);
+  const docs = yaml.loadAll(flowSource) as [unknown, Command[]];
+
+  const flattenCommands = (list: Command[]): Step[] =>
+    list.flatMap((command) => {
+      if (typeof command === "string") return [{ kind: command, value: null }];
+      const [kind, value] = Object.entries(command)[0]!;
+      return [{ kind, value }];
+    });
+
+  function scenarioCommands(scenario: string): Step[] {
+    const pick = (list: Command[]): Step[] =>
+      list.flatMap((command) => {
+        if (typeof command === "string")
+          return [{ kind: command, value: null }];
+        const [kind, value] = Object.entries(command)[0]!;
+        if (kind === "runFlow" && typeof value.when?.true === "string") {
+          const runs = Boolean(
+            runInNewContext(value.when.true.slice(2, -1), {
+              SCENARIO: scenario,
+            }),
+          );
+          return runs ? pick(value.commands) : [];
+        }
+        return [{ kind, value }];
+      });
+    return pick(docs[1]);
+  }
+
+  function findAllConfirmationBlocks(list: Command[]): Step[][] {
+    const found: Step[][] = [];
+    const scan = (commands: Command[]) => {
+      const steps = flattenCommands(commands);
+      for (let i = 0; i < steps.length; i += 1) {
+        const step = steps[i]!;
+        if (
+          step.kind === "extendedWaitUntil" &&
+          String(step.value?.visible ?? "").startsWith("Continue|")
+        )
+          found.push(steps.slice(i, i + 6));
+        if (step.kind === "runFlow" && Array.isArray(step.value?.commands))
+          scan(step.value.commands);
+      }
+    };
+    scan(list);
+    return found;
+  }
+
+  /**
+   * Minimal Maestro interpreter for one extracted browser confirmation block.
+   * Executes real HTTP calls to local-service.mjs (`/served/<page>` and
+   * `/wait/<page>`) while reading screen state from `getVisible()`.
+   */
+  async function runConfirmationBlock(
+    block: Step[],
+    options: {
+      pollTexts: () => Promise<string[]>;
+      maxWaitPolls?: number;
+      onTapContinue?: () => Promise<void>;
+    },
+  ): Promise<{
+    tappedContinue: boolean;
+    skippedContinue: boolean;
+    failedAt: string;
+    error: string;
+  }> {
+    const maxPolls = options.maxWaitPolls ?? 5;
+    let tappedContinue = false;
+    let skippedContinue = false;
+    const output: Record<string, any> = {};
+    const isVisible = (pattern: string, texts: string[]) => {
+      const re = new RegExp(`^(?:${pattern})$`);
+      return texts.some((text) => re.test(text));
+    };
+    const evalMaestro = async (expr: string) => {
+      const assign =
+        /^\$\{output\.(\w+)\s*=\s*json\(http\.get\(CONTROL \+ '([^']+)'\)\.body\)\}$/.exec(
+          expr,
+        );
+      if (!assign) throw new Error(`unsupported Maestro expression: ${expr}`);
+      const [, key, controlPath] = assign;
+      const body = await control(controlPath!.replace(/^\//, ""));
+      output[key!] = body;
+    };
+    const assertMaestro = (expr: string) => {
+      const field = /^\$\{output\.(\w+)\.(\w+)\}$/.exec(expr);
+      if (!field) throw new Error(`unsupported assertTrue: ${expr}`);
+      const [, key, prop] = field;
+      if (output[key!]?.[prop!] !== true)
+        throw new Error(
+          `assertTrue failed: ${expr} => ${output[key!]?.[prop!]}`,
+        );
+    };
+
+    const [
+      waitPrompt,
+      ifContinue,
+      ifPage,
+      waitServer,
+      assertServer,
+      waitButton,
+    ] = block as [Step, Step, Step, Step, Step, Step];
+
+    let texts: string[] = [];
+    let matched = false;
+    for (let poll = 0; poll < maxPolls; poll += 1) {
+      texts = await options.pollTexts();
+      if (isVisible(waitPrompt.value.visible, texts)) {
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      return {
+        tappedContinue,
+        skippedContinue,
+        failedAt: "waitPrompt",
+        error: `timeout waiting for ${waitPrompt.value.visible}`,
+      };
+    }
+
+    if (isVisible(ifContinue.value.when.visible, texts)) {
+      tappedContinue = true;
+      await options.onTapContinue?.();
+      texts = await options.pollTexts();
+    }
+    if (isVisible(ifPage.value.when.visible, texts)) {
+      if (!tappedContinue) skippedContinue = true;
+      try {
+        for (const sub of flattenCommands(ifPage.value.commands)) {
+          if (sub.kind === "evalScript") await evalMaestro(sub.value);
+          else if (sub.kind === "assertTrue") assertMaestro(sub.value);
+        }
+      } catch (error) {
+        return {
+          tappedContinue,
+          skippedContinue,
+          failedAt: "ifPage",
+          error: (error as Error).message,
+        };
+      }
+    }
+    try {
+      await evalMaestro(waitServer.value);
+      assertMaestro(assertServer.value);
+    } catch (error) {
+      return {
+        tappedContinue,
+        skippedContinue,
+        failedAt: "waitServer",
+        error: (error as Error).message,
+      };
+    }
+    let buttonVisible = false;
+    for (let poll = 0; poll < maxPolls; poll += 1) {
+      texts = await options.pollTexts();
+      if (isVisible(waitButton.value.visible, texts)) {
+        buttonVisible = true;
+        break;
+      }
+    }
+    if (!buttonVisible) {
+      return {
+        tappedContinue,
+        skippedContinue,
+        failedAt: "waitButton",
+        error: `timeout waiting for ${waitButton.value.visible}`,
+      };
+    }
+    return { tappedContinue, skippedContinue, failedAt: "", error: "" };
+  }
+
+  const EXPECTED_SPECS = [
+    { wait: "login_page", heading: "模擬第三方登入", count: 4 },
+    { wait: "three_ds_page", heading: "模擬 3DS 驗證（非綠界）", count: 2 },
+    { wait: "google_page", heading: "模擬 Google 登入（非 Google）", count: 2 },
+  ] as const;
+
+  const extractBlockFor = (scenario: string, wait: string, occurrence = 0) => {
+    const steps = scenarioCommands(scenario);
+    const matches = steps.flatMap((step, index) =>
+      step.kind === "extendedWaitUntil" &&
+      String(step.value?.visible ?? "").startsWith("Continue|") &&
+      steps[index + 3]?.value?.includes(`/wait/${wait}'`)
+        ? [steps.slice(index, index + 6)]
+        : [],
+    );
+    expect(matches.length).toBeGreaterThan(occurrence);
+    return matches[occurrence]!;
+  };
+
+  it("replaces every unconditional tapOn Continue across all 8 entry points", async () => {
+    const blocks = findAllConfirmationBlocks(docs[1]);
+    expect(blocks).toHaveLength(8);
+    // AST walk: every tapOn targeting Continue must live only inside
+    // runFlow { when: { visible: "Continue" }, commands: [{ tapOn: "Continue" }] }.
+    let conditionalContinueTaps = 0;
+    const isContinueTap = (command: Command) => {
+      if (typeof command !== "object" || command === null) return false;
+      if (!("tapOn" in command)) return false;
+      const target = command.tapOn;
+      return (
+        target === "Continue" ||
+        (typeof target === "object" &&
+          target !== null &&
+          target.text === "Continue")
+      );
+    };
+    const walkContinueTaps = (list: Command[], insideGuard: boolean) => {
+      for (const command of list) {
+        if (isContinueTap(command)) {
+          expect(insideGuard, JSON.stringify(command)).toBe(true);
+          expect(command).toEqual({ tapOn: "Continue" });
+          conditionalContinueTaps += 1;
+        } else if (
+          typeof command === "object" &&
+          command !== null &&
+          "runFlow" in command
+        ) {
+          const rf = command.runFlow;
+          const guarded =
+            JSON.stringify(rf.when) ===
+              JSON.stringify({ visible: "Continue" }) &&
+            JSON.stringify(rf.commands) ===
+              JSON.stringify([{ tapOn: "Continue" }]);
+          walkContinueTaps(rf.commands, guarded);
+        }
+      }
+    };
+    walkContinueTaps(docs[1], false);
+    expect(conditionalContinueTaps).toBe(8);
+    const counts: Record<string, number> = {};
+    for (const block of blocks) {
+      const [
+        waitPrompt,
+        ifContinue,
+        ifPage,
+        waitServer,
+        assertServer,
+        waitButton,
+      ] = block as [Step, Step, Step, Step, Step, Step];
+      const heading = String(waitPrompt.value.visible).split("|")[1]!;
+      const spec = EXPECTED_SPECS.find((entry) => entry.heading === heading);
+      expect(spec, heading).toBeDefined();
+      counts[spec!.wait] = (counts[spec!.wait] ?? 0) + 1;
+      expect(waitPrompt.value).toEqual({
+        visible: `Continue|${spec!.heading}`,
+        timeout: 90000,
+      });
+      expect(ifContinue.value).toEqual({
+        when: { visible: "Continue" },
+        commands: [{ tapOn: "Continue" }],
+      });
+      expect(ifPage.value).toEqual({
+        when: { visible: spec!.heading },
+        commands: [
+          {
+            evalScript: `\${output.browserServed = json(http.get(CONTROL + '/served/${spec!.wait}').body)}`,
+          },
+          { assertTrue: "${output.browserServed.served}" },
+        ],
+      });
+      expect(waitServer).toEqual({
+        kind: "evalScript",
+        value: `\${output.browserPage = json(http.get(CONTROL + '/wait/${spec!.wait}').body)}`,
+      });
+      expect(assertServer).toEqual({
+        kind: "assertTrue",
+        value: "${output.browserPage.served}",
+      });
+      expect(waitButton.kind).toBe("extendedWaitUntil");
+      expect(waitButton.value.timeout).toBe(60000);
+    }
+    expect(counts).toEqual({
+      login_page: 4,
+      three_ds_page: 2,
+      google_page: 2,
+    });
+    // /served/<name> knows every /wait/<name> and rejects unknown names.
+    for (const name of [
+      "login_page",
+      "card_form",
+      "three_ds_page",
+      "return_page",
+      "cold_start",
+      "google_page",
+      "google_return_page",
+    ])
+      expect(await control(`served/${name}`)).toEqual({ served: false });
+    const unknown = await fetch(`http://127.0.0.1:${controlPort}/served/bogus`);
+    expect(unknown.status).toBe(404);
+  });
+
+  it("handles delayed Continue prompts for 3DS, LINE, and Google", async () => {
+    const app = new AppUnderTest();
+    // 3DS (completed_without_card)
+    await app.signIn();
+    await control("scenario/completed_without_card");
+    const threeDsUrl = await app.bind();
+    let polls = 0;
+    let browserOpened = false;
+    const threeDsResult = await runConfirmationBlock(
+      extractBlockFor("completed_without_card", "three_ds_page"),
+      {
+        pollTexts: async () => {
+          polls += 1;
+          if (browserOpened) return ["模擬 3DS 驗證（非綠界）", "完成驗證"];
+          return polls >= 3 ? ["Continue"] : ["正在確認付款資料..."];
+        },
+        onTapContinue: async () => {
+          expect((await send(threeDsUrl)).status).toBe(200);
+          browserOpened = true;
+        },
+      },
+    );
+    expect(threeDsResult).toEqual({
+      tappedContinue: true,
+      skippedContinue: false,
+      failedAt: "",
+      error: "",
+    });
+    await answer3ds(threeDsUrl, "完成驗證");
+    await control("mark/return_tap");
+    await app.payment.getMethods();
+    await control("mark/requery");
+    await app.payment.getMethods();
+    expect(
+      checkScenario("completed_without_card", service.events),
+    ).toMatchObject({
+      passed: true,
+      problems: [],
+    });
+
+    // LINE (login_return)
+    const lineApp = new AppUnderTest();
+    await control("scenario/login_return");
+    const line = await lineApp.session.oauthStart({
+      provider: "line",
+      redirectUri: OAUTH_CALLBACK_URI,
+      purpose: "login",
+    });
+    polls = 0;
+    browserOpened = false;
+    const lineResult = await runConfirmationBlock(
+      extractBlockFor("login_return", "login_page"),
+      {
+        pollTexts: async () => {
+          polls += 1;
+          if (browserOpened) return ["模擬第三方登入", A_BUTTON];
+          return polls >= 3 ? ["Continue"] : ["登入或註冊"];
+        },
+        onTapContinue: async () => {
+          const reply = await send(line.authUrl);
+          expect(reply.status).toBe(200);
+          const link = new RegExp(`href="([^"]+)">${A_BUTTON}</a>`)
+            .exec(reply.text)![1]!
+            .replace(/&amp;/g, "&");
+          const query = new URLSearchParams(link.split("?")[1]);
+          await lineApp.session.oauthCallback({
+            provider: "line",
+            code: query.get("code")!,
+            state: query.get("state")!,
+            transactionId: line.transactionId,
+          });
+          await lineApp.passenger.getAccount();
+          browserOpened = true;
+        },
+      },
+    );
+    expect(lineResult).toEqual({
+      tappedContinue: true,
+      skippedContinue: false,
+      failedAt: "",
+      error: "",
+    });
+    expect(checkScenario("login_return", service.events)).toMatchObject({
+      passed: true,
+      problems: [],
+    });
+
+    // Google (google_login_return)
+    const googleApp = new AppUnderTest();
+    await control("scenario/google_login_return");
+    await control("mark/google_signed_out");
+    const google = await googleApp.session.oauthStart({
+      provider: "google",
+      redirectUri: OAUTH_CALLBACK_URI,
+      purpose: "login",
+    });
+    polls = 0;
+    browserOpened = false;
+    let googlePageReply: Reply | undefined;
+    const googleResult = await runConfirmationBlock(
+      extractBlockFor("google_login_return", "google_page"),
+      {
+        pollTexts: async () => {
+          polls += 1;
+          if (browserOpened) return ["模擬 Google 登入（非 Google）", A_BUTTON];
+          return polls >= 3 ? ["Continue"] : ["登入或註冊"];
+        },
+        onTapContinue: async () => {
+          googlePageReply = await send(google.authUrl);
+          expect(googlePageReply.status).toBe(200);
+          browserOpened = true;
+        },
+      },
+    );
+    expect(googleResult).toEqual({
+      tappedContinue: true,
+      skippedContinue: false,
+      failedAt: "",
+      error: "",
+    });
+    const { fields } = await answerGoogle(googlePageReply!, "以測試帳號登入");
+    await googleApp.finishGoogle(google.transactionId, {
+      code: fields.get("code")!,
+      state: fields.get("state")!,
+    });
+    expect(checkScenario("google_login_return", service.events)).toMatchObject({
+      passed: true,
+      problems: [],
+    });
+  });
+
+  it("allows skipping Continue only when the current session page was served directly", async () => {
+    const app = new AppUnderTest();
+    await app.signIn();
+    await control("scenario/completed_without_card");
+    const threeDsUrl = await app.bind();
+    expect((await send(threeDsUrl)).status).toBe(200);
+    const result = await runConfirmationBlock(
+      extractBlockFor("completed_without_card", "three_ds_page"),
+      {
+        pollTexts: async () => ["模擬 3DS 驗證（非綠界）", "完成驗證"],
+      },
+    );
+    expect(result).toEqual({
+      tappedContinue: false,
+      skippedContinue: true,
+      failedAt: "",
+      error: "",
+    });
+    await answer3ds(threeDsUrl, "完成驗證");
+    await control("mark/return_tap");
+    await app.payment.getMethods();
+    await control("mark/requery");
+    await app.payment.getMethods();
+    expect(
+      checkScenario("completed_without_card", service.events),
+    ).toMatchObject({
+      passed: true,
+      problems: [],
+    });
+  });
+
+  it("fails when the App never launches the browser", async () => {
+    const app = new AppUnderTest();
+    await app.signIn();
+    await control("scenario/completed_without_card");
+    await app.bind();
+    expect(await control("served/three_ds_page")).toEqual({ served: false });
+    expect(await control("wait/three_ds_page")).toEqual({ served: false });
+    const result = await runConfirmationBlock(
+      extractBlockFor("completed_without_card", "three_ds_page"),
+      {
+        pollTexts: async () => ["正在確認付款資料..."],
+        maxWaitPolls: 3,
+      },
+    );
+    expect(result.failedAt).toBe("waitPrompt");
+    expect(result.tappedContinue).toBe(false);
+    expect(result.skippedContinue).toBe(false);
+    expect(
+      checkScenario("completed_without_card", service.events).problems,
+    ).toContain("missing: 3DS page opened in the payment browser");
+    const receipt = buildReceipt({
+      build: { commit: "a".repeat(40) },
+      ui: { completed_without_card: "failed" },
+      events: service.events,
+    });
+    expect(
+      receipt.scenarios.find(
+        (s: any) => s.scenario === "completed_without_card",
+      ),
+    ).toMatchObject({ screen: "failed", server: "failed", passed: false });
+  });
+
+  it("fails on wrong browser page even if its heading text matches", async () => {
+    const app = new AppUnderTest();
+    await app.signIn();
+    // 3DS scenario opens wrong path on 3ds host (404) and return page on web host
+    await control("scenario/completed_without_card");
+    await app.bind();
+    expect((await send(`https://${HOSTS.threeDs}/other`)).status).toBe(404);
+    expect(
+      (
+        await send(
+          `https://${HOSTS.web}/account/payment-methods?ecpay_3ds=completed`,
+        )
+      ).status,
+    ).toBe(200);
+    expect(await control("served/three_ds_page")).toEqual({ served: false });
+    expect(await control("wait/three_ds_page")).toEqual({ served: false });
+    const spoofing3ds = await runConfirmationBlock(
+      extractBlockFor("completed_without_card", "three_ds_page"),
+      {
+        pollTexts: async () => ["模擬 3DS 驗證（非綠界）", "完成驗證"],
+      },
+    );
+    expect(spoofing3ds.failedAt).toBe("ifPage");
+    expect(spoofing3ds.error).toContain("assertTrue failed");
+    expect(
+      checkScenario("completed_without_card", service.events).problems,
+    ).toContain("missing: 3DS page opened in the payment browser");
+
+    // LINE scenario starts LINE login but opens Google page instead
+    await control("scenario/login_return");
+    await app.session.oauthStart({
+      provider: "line",
+      redirectUri: OAUTH_CALLBACK_URI,
+      purpose: "login",
+    });
+    const google = await app.openGoogle();
+    expect(google.page.status).toBe(200);
+    expect(await control("served/login_page")).toEqual({ served: false });
+    expect(
+      (
+        await runConfirmationBlock(
+          extractBlockFor("login_return", "login_page"),
+          {
+            pollTexts: async () => ["模擬第三方登入", A_BUTTON],
+          },
+        )
+      ).failedAt,
+    ).toBe("ifPage");
+    expect(checkScenario("login_return", service.events).problems).toContain(
+      "missing: sign-in page opened in the browser",
+    );
+
+    // Google scenario starts Google login but opens LINE page instead
+    await control("scenario/google_login_return");
+    await control("mark/google_signed_out");
+    await app.session.oauthStart({
+      provider: "google",
+      redirectUri: OAUTH_CALLBACK_URI,
+      purpose: "login",
+    });
+    const line = await app.openLine();
+    expect(line.page.status).toBe(200);
+    expect(await control("served/google_page")).toEqual({ served: false });
+    expect(
+      (
+        await runConfirmationBlock(
+          extractBlockFor("google_login_return", "google_page"),
+          {
+            pollTexts: async () => ["模擬 Google 登入（非 Google）", A_BUTTON],
+          },
+        )
+      ).failedAt,
+    ).toBe("ifPage");
+    expect(
+      checkScenario("google_login_return", service.events).problems,
+    ).toContain("missing: simulated Google page opened in the browser");
+  });
+
+  it("rejects stale pages from earlier sessions in the same scenario", async () => {
+    const app = new AppUnderTest();
+    // 1) pending_dismissed: 1st bind's 3DS URL must not satisfy 2nd bind
+    await control("scenario/pending_dismissed");
+    await control("mark/signed_out");
+    await app.signIn();
+    const firstBind3ds = await app.bind();
+    await answer3ds(firstBind3ds, "取消驗證");
+    await control("mark/return_tap");
+    await app.payment.getMethods();
+    await control("mark/cold_start");
+    await app.openHome();
+    await control("mark/cold_start_seen");
+    await app.payment.getMethods();
+    await control("mark/dismiss_pending");
+    await app.bind(); // 2nd bind (binding #2)
+    expect((await send(firstBind3ds)).status).toBe(200); // stale binding #1
+    expect(await control("served/three_ds_page")).toEqual({ served: false });
+    expect(await control("wait/three_ds_page")).toEqual({ served: false });
+    expect(
+      (
+        await runConfirmationBlock(
+          extractBlockFor("pending_dismissed", "three_ds_page", 1),
+          { pollTexts: async () => ["模擬 3DS 驗證（非綠界）", "完成驗證"] },
+        )
+      ).failedAt,
+    ).toBe("ifPage");
+    // Only binding #1 appeared after binding #2, so server check must still fail
+    const pendingProblems = checkScenario(
+      "pending_dismissed",
+      service.events,
+    ).problems;
+    expect(pendingProblems).toContain(
+      "missing: 3DS page opened in the payment browser",
+    );
+
+    // 2) account_switch_pending: 1st LINE login URL must not satisfy 2nd login
+    const switchApp = new AppUnderTest();
+    await control("scenario/account_switch_pending");
+    await control("mark/signed_out");
+    const firstLine = await switchApp.openLine();
+    expect(firstLine.page.status).toBe(200);
+    await switchApp.session.oauthStart({
+      provider: "line",
+      redirectUri: OAUTH_CALLBACK_URI,
+      purpose: "login",
+    }); // 2nd LINE oauthStart
+    expect((await send(firstLine.start.authUrl)).status).toBe(200); // stale login
+    expect(await control("served/login_page")).toEqual({ served: false });
+    expect(await control("wait/login_page")).toEqual({ served: false });
+    expect(
+      (
+        await runConfirmationBlock(
+          extractBlockFor("account_switch_pending", "login_page", 1),
+          { pollTexts: async () => ["模擬第三方登入", B_BUTTON] },
+        )
+      ).failedAt,
+    ).toBe("ifPage");
+
+    // 3) google_cancelled: 1st Google login URL must not satisfy 2nd login
+    const googleApp = new AppUnderTest();
+    await control("scenario/google_cancelled");
+    await control("mark/google_signed_out");
+    const firstGoogle = await googleApp.openGoogle();
+    await answerGoogle(firstGoogle.page, "取消登入");
+    await control("mark/google_cancel_shown");
+    await googleApp.session.oauthStart({
+      provider: "google",
+      redirectUri: OAUTH_CALLBACK_URI,
+      purpose: "login",
+    }); // 2nd Google oauthStart
+    expect((await send(firstGoogle.start.authUrl)).status).toBe(200); // stale login
+    expect(await control("served/google_page")).toEqual({ served: false });
+    expect(await control("wait/google_page")).toEqual({ served: false });
+    expect(
+      (
+        await runConfirmationBlock(
+          extractBlockFor("google_cancelled", "google_page", 1),
+          {
+            pollTexts: async () => ["模擬 Google 登入（非 Google）", A_BUTTON],
+          },
+        )
+      ).failedAt,
+    ).toBe("ifPage");
+    expect(
+      checkScenario("google_cancelled", service.events).problems,
+    ).toContain("missing: simulated Google page opened in the browser");
+  });
+
+  it("fails on timeout both before Continue and after tapping Continue without retry", async () => {
+    const app = new AppUnderTest();
+    await app.signIn();
+    await control("scenario/completed_without_card");
+    await app.bind();
+    let tapCount = 0;
+    const preTapTimeout = await runConfirmationBlock(
+      extractBlockFor("completed_without_card", "three_ds_page"),
+      {
+        pollTexts: async () => ["正在確認付款資料..."],
+        maxWaitPolls: 2,
+        onTapContinue: async () => {
+          tapCount += 1;
+        },
+      },
+    );
+    expect(preTapTimeout.failedAt).toBe("waitPrompt");
+    expect(tapCount).toBe(0);
+
+    const postTapTimeout = await runConfirmationBlock(
+      extractBlockFor("completed_without_card", "three_ds_page"),
+      {
+        pollTexts: async () =>
+          tapCount === 0 ? ["Continue"] : ["正在載入..."],
+        onTapContinue: async () => {
+          tapCount += 1;
+        },
+      },
+    );
+    expect(postTapTimeout.failedAt).toBe("waitServer");
+    expect(postTapTimeout.error).toContain("assertTrue failed");
+    expect(tapCount).toBe(1);
+    expect(
+      checkScenario("completed_without_card", service.events).problems,
+    ).toContain("missing: 3DS page opened in the payment browser");
   });
 });

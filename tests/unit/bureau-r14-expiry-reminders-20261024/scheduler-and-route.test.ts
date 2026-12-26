@@ -138,11 +138,14 @@ describe("BUREAU-R14: Scheduled Reconciliation Route & Provisioning Scripts", ()
     const kid = `r14-scheduler-key-${++keyCounter}`;
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () =>
-        new Response(
-          JSON.stringify({ keys: [{ kty: jwk.kty, kid, n: jwk.n, e: jwk.e }] }),
-          { status: 200 },
-        ),
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              keys: [{ kty: jwk.kty, kid, n: jwk.n, e: jwk.e }],
+            }),
+            { status: 200 },
+          ),
       ),
     );
     const now = Math.floor(Date.now() / 1000);
@@ -231,8 +234,19 @@ describe("BUREAU-R14: Scheduled Reconciliation Route & Provisioning Scripts", ()
       scopes: ["regulatory:write"],
     });
 
+    const seededPolicy = service
+      .listPolicies()
+      .find((policy) => policy.policyId === "policy-demo-001");
+    expect(seededPolicy).toBeDefined();
+    const firstRunAsOf = new Date(
+      Date.parse(seededPolicy!.endAt) - 21 * 24 * 60 * 60 * 1000,
+    ).toISOString();
+    const secondRunAsOf = new Date(
+      Date.parse(firstRunAsOf) + 60 * 1000,
+    ).toISOString();
+
     const response = await scheduledController.run(
-      { asOf: "2026-12-10T00:00:00.000Z" },
+      { asOf: firstRunAsOf },
       req.identity as never,
       "req-r14-sched-001",
     );
@@ -261,7 +275,7 @@ describe("BUREAU-R14: Scheduled Reconciliation Route & Provisioning Scripts", ()
     const allowedSecond = await guard.canActivate(context2);
     expect(allowedSecond).toBe(true);
     const secondResponse = await scheduledController.run(
-      { asOf: "2026-12-10T00:01:00.000Z" },
+      { asOf: secondRunAsOf },
       req2.identity as never,
       "req-r14-sched-002",
     );
@@ -283,30 +297,24 @@ describe("BUREAU-R14: Scheduled Reconciliation Route & Provisioning Scripts", ()
     const controller = new RegulatoryExpiryScheduledController(service);
 
     await expect(
-      controller.run(
-        {},
-        {
-          actorId: "ops-user-1",
-          actorType: "ops_user",
-          realm: "ops",
-          scopes: ["regulatory:write"],
-        } as never,
-      ),
+      controller.run({}, {
+        actorId: "ops-user-1",
+        actorType: "ops_user",
+        realm: "ops",
+        scopes: ["regulatory:write"],
+      } as never),
     ).rejects.toMatchObject({
       status: 403,
       code: "AUTHZ_SCOPE_DENIED",
     });
 
     await expect(
-      controller.run(
-        {},
-        {
-          actorId: "dev-scheduler",
-          actorType: "system",
-          realm: "system",
-          scopes: ["notification-delivery:drain"],
-        } as never,
-      ),
+      controller.run({}, {
+        actorId: "dev-scheduler",
+        actorType: "system",
+        realm: "system",
+        scopes: ["notification-delivery:drain"],
+      } as never),
     ).rejects.toMatchObject({
       status: 403,
       code: "AUTHZ_SCOPE_DENIED",
@@ -349,9 +357,7 @@ describe("BUREAU-R14: Scheduled Reconciliation Route & Provisioning Scripts", ()
     expect(updated.ok).toBe(true);
     expect(
       updated.calls.some((c) =>
-        c.includes(
-          "scheduler jobs update http drts-dev-regulatory-expiry-run",
-        ),
+        c.includes("scheduler jobs update http drts-dev-regulatory-expiry-run"),
       ),
     ).toBe(true);
   });
