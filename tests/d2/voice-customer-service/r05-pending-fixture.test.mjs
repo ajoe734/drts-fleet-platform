@@ -22,7 +22,7 @@
 // VA-R05.
 //
 // Run with a throwaway PostGIS server, as its superuser, and psql on PATH. This
-// adds PostGIS to the server's template1:
+// adds PostGIS to the server's template1, and a role for the product:
 //   UV_BOOKING_TEST_DATABASE_URL=postgres://user:password@127.0.0.1:port/db \
 //     node --test tests/d2/voice-customer-service/r05-pending-fixture.test.mjs
 // D2_R05_JOB_RUNNER may name another checkout's job-runner.mjs to compare with.
@@ -40,7 +40,7 @@ import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import test, { after, describe } from "node:test";
+import test, { describe } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { runInThisContext } from "node:vm";
 import { hashOpaqueId } from "../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
@@ -854,7 +854,7 @@ test("only this call's own media can prompt, be interrupted or be fenced", () =>
 
 // --- The product, on an isolated database -------------------------------
 
-const API_ROLE = `r05_api_${randomUUID().slice(0, 8)}`;
+const API_ROLE = "r05_api";
 const connect = (pathname = new URL(databaseUrl).pathname) => {
   const { Pool } = createRequire(new URL("apps/api/package.json", root))("pg");
   const url = new URL(databaseUrl);
@@ -875,7 +875,8 @@ function prepareServer() {
     await template.end();
     const server = connect();
     await server.query(
-      `CREATE ROLE ${API_ROLE} LOGIN CREATEDB PASSWORD 'synthetic'`,
+      `DO $$ BEGIN CREATE ROLE ${API_ROLE} LOGIN CREATEDB PASSWORD 'synthetic';
+       EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$`,
     );
     await server.end();
     const url = new URL(databaseUrl);
@@ -884,12 +885,6 @@ function prepareServer() {
     process.env.UV_BOOKING_TEST_DATABASE_URL = url.href;
   })());
 }
-after(async () => {
-  if (!serverReady) return;
-  const server = connect();
-  await server.query(`DROP ROLE IF EXISTS ${API_ROLE}`);
-  await server.end();
-});
 
 const bundles = new Map();
 /** The repository's own TypeScript, as one CommonJS module. */
@@ -1645,7 +1640,8 @@ async function answerCall(channelId, dnis) {
           await sleep(100);
           return media.send("FLUSH_MEDIA");
         case "speaks after a silence":
-          media.send(silence(800));
+          // Both in one chunk, which is loud enough as a whole.
+          media.send(Buffer.concat([silence(800), voice(200)]));
           return say(3000);
         case "drops speech that nobody heard yet":
           media.send(silence(800));
@@ -2247,10 +2243,9 @@ describe("with the product", { concurrency: 4, timeout: 240_000 }, () => {
           `SELECT 1 FROM voice.session ${session} FOR UPDATE`,
           `SELECT 1 FROM voice.proposal ${proposal} FOR UPDATE`,
         ];
-        const writeBoth = [
-          `UPDATE voice.session SET updated_at = now() ${session}`,
-          `UPDATE voice.proposal SET status = status ${proposal}`,
-        ];
+        const writeSession = `UPDATE voice.session SET updated_at = now() ${session}`;
+        const writeProposal = `UPDATE voice.proposal SET status = status ${proposal}`;
+        const writeBoth = [writeSession, writeProposal];
         const writeConfirmation = `UPDATE voice.confirmation SET state = state ${session}`;
         const writeIntent = `UPDATE voice.intent SET updated_at = now() ${intent}`;
         const HAS_WRITTEN = "SELECT pg_current_xact_id()";
@@ -2266,6 +2261,15 @@ describe("with the product", { concurrency: 4, timeout: 240_000 }, () => {
           // It wrote the confirmation, but of the proposal it only has a lock.
           [[...lockBoth, writeConfirmation], writeIntent],
           [writeBoth, writeIntent],
+          // It wrote to all the tables, but not about this call or proposal.
+          [
+            [`${writeSession} AND false`, writeProposal, writeConfirmation],
+            writeIntent,
+          ],
+          [
+            [writeSession, `${writeProposal} AND false`, writeConfirmation],
+            writeIntent,
+          ],
           // An answer that was accepted has a booking as well.
           [
             [
@@ -2344,6 +2348,27 @@ describe("with the product", { concurrency: 4, timeout: 240_000 }, () => {
           call.close();
         }
       }),
+  );
+
+  onProduct("the lock outlasts a caller who takes their time", () =>
+    withProduct(async ({ h, serviceFile }) => {
+      const call = await reachReplacement(h, "channel");
+      const fixture = createR05PendingFixture({
+        database: hostedR05Database({ serviceFile }),
+        account: ACCOUNT,
+      });
+      try {
+        fixture.bindChannel("channel");
+        assert.equal(await fixture.stagePending(call.proposal), true);
+        // The server closes a transaction that is idle for five seconds.
+        await new Promise((resolve) => setTimeout(resolve, 6_000));
+        assert.equal(await locksHeld(h), 1);
+        assert.equal((await confirmWhile(fixture, call)).outcome, "pending");
+      } finally {
+        await fixture.dispose();
+        call.close();
+      }
+    }),
   );
 
   onProduct("an answer that the product accepts is not cancelled", () =>
