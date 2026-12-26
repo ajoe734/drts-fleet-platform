@@ -51,6 +51,7 @@ type Region = (() => Promise<string | undefined>) | null;
 function compose(
   provider: NativeVoiceProviderKind,
   platformRegion: Region = async () => "us-central1",
+  dial: (endpoint: string) => string | undefined = (endpoint) => endpoint,
 ) {
   const env = {
     VOICE_NATIVE_ROUTE_ENABLED: "true",
@@ -65,8 +66,10 @@ function compose(
   vi.stubGlobal(
     "WebSocket",
     class extends MemorySocket {
-      constructor(readonly url: string) {
+      readonly url: string | undefined;
+      constructor(endpoint: string) {
         super();
+        this.url = dial(endpoint);
         sockets.push(this);
       }
     },
@@ -118,8 +121,8 @@ async function connectOpenAi(
   return { ...call, socket, accept };
 }
 
-async function connectGemini() {
-  const call = compose(GEMINI);
+async function connectGemini(dial?: (endpoint: string) => string | undefined) {
+  const call = compose(GEMINI, undefined, dial);
   const accept = () => {
     const socket = call.sockets.at(-1)!;
     socket.open();
@@ -380,6 +383,26 @@ describe("Gemini", () => {
     expect(events.at(-1)?.event_type).toBe("provider_disconnected");
     expect(sessions).toEqual([]);
   });
+
+  it.each([
+    ["another host", () => "ws://127.0.0.1:4010/", "127.0.0.1:4010"],
+    [
+      "another version of the endpoint",
+      (endpoint: string) => endpoint.replace("v1beta1", "v1"),
+      "europe-west4-aiplatform.googleapis.com",
+    ],
+    ["an unknown address", () => undefined, undefined],
+  ])(
+    "claims no endpoint protocol or region for a socket on %s",
+    async (_name, dial, host) => {
+      const { sessions } = observe();
+      await connectGemini(dial);
+      expect(sessions).toHaveLength(1);
+      expect(sessions[0]!.endpoint_host).toBe(host);
+      for (const field of ["protocol", "region", "region_source"])
+        expect(sessions[0]).not.toHaveProperty(field);
+    },
+  );
 
   it("gives the same tool digest as OpenAI for the same catalog", async () => {
     const { sessions } = observe();

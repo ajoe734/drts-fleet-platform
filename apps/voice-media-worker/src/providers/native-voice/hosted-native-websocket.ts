@@ -84,23 +84,32 @@ export function closeObservedNativeProviderConnection(
   return connection !== undefined;
 }
 
-/** Adds what only the dialed endpoint and the platform can tell. */
+/** Adds what only the socket's address and the platform can tell. A harness
+ * can put its own socket on another address, which is no provider endpoint. */
 function createSessionReporter(
   target: HostedNativeVoiceTarget,
   endpoint: string,
+  socket: NetworkTransportSocket & { readonly url?: unknown },
   platformRegion: WorkerPlatformRegion | undefined,
   report: (session: NativeProviderSessionObservation) => void,
 ) {
-  const endpoint_host = new URL(endpoint).host;
-  if (target.provider === "gemini_vertex")
+  const dialed =
+    typeof socket.url === "string" && URL.canParse(socket.url)
+      ? new URL(socket.url)
+      : undefined;
+  const host = dialed ? { endpoint_host: dialed.host } : {};
+  if (target.provider === "gemini_vertex") {
+    const facts =
+      dialed?.href === new URL(endpoint).href
+        ? ({
+            protocol: target.apiVersion,
+            region: target.location,
+            region_source: "provider_endpoint",
+          } as const)
+        : {};
     return (session: AcknowledgedProviderSession) =>
-      report({
-        ...session,
-        endpoint_host,
-        protocol: target.apiVersion,
-        region: target.location,
-        region_source: "provider_endpoint",
-      });
+      report({ ...session, ...host, ...facts });
+  }
   // Asked for while the socket opens. The record waits for the answer, so a
   // slow platform cannot make a known region look unknown.
   const region = Promise.resolve()
@@ -110,7 +119,7 @@ function createSessionReporter(
     void region.then((value) =>
       report({
         ...session,
-        endpoint_host,
+        ...host,
         ...(value ? { region: value, region_source: "worker_platform" } : {}),
       }),
     );
@@ -119,6 +128,7 @@ function createSessionReporter(
 function observeConnection(
   target: HostedNativeVoiceTarget,
   endpoint: string,
+  socket: NetworkTransportSocket,
   close: () => void,
   platformRegion: WorkerPlatformRegion | undefined,
 ) {
@@ -155,11 +165,16 @@ function observeConnection(
       deliver(event, (subscription) => subscription.event);
     },
     subscriptions.some((key) => observers.get(key)?.session)
-      ? createSessionReporter(target, endpoint, platformRegion, (session) =>
-          deliver(
-            Object.freeze(session),
-            (subscription) => subscription.session,
-          ),
+      ? createSessionReporter(
+          target,
+          endpoint,
+          socket,
+          platformRegion,
+          (session) =>
+            deliver(
+              Object.freeze(session),
+              (subscription) => subscription.session,
+            ),
         )
       : undefined,
   );
@@ -266,6 +281,7 @@ export function createHostedNativeVoiceTransportFactory(
         observeConnection(
           pinned,
           endpoint,
+          socket,
           () => transport.close(),
           platformRegion,
         ),

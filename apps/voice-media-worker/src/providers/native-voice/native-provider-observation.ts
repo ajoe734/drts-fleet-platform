@@ -52,7 +52,8 @@ export interface NativeProviderSessionObservation {
    * acknowledgement. Later events ran on this session, or on a newer record. */
   readonly after_sequence: number;
   readonly acknowledgement: "session.updated" | "setupComplete";
-  readonly endpoint_host: string;
+  /** The address that the socket itself reports. */
+  readonly endpoint_host?: string;
   readonly protocol?: "ga" | "v1" | "v1beta1";
   readonly model?: string;
   /** `provider_endpoint`: the regional endpoint which this socket is connected
