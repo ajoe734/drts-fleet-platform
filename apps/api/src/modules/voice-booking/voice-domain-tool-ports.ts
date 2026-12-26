@@ -5099,13 +5099,11 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     // time-only edit before recording a replacement request in that case.
     const checkTime =
       args.changes.timing && !replacing && !changesVehicleNeeds(args.changes);
+    const editNeedsCheck =
+      assessment.kind === "edit" && (args.changes.timing || routeNeedsCheck);
     // Legacy orders can preview an edit, but changeQualification still
     // requires the snapshot at confirmation before any order mutation.
-    if (
-      previous &&
-      (checkTime ||
-        (assessment.kind === "edit" && (args.changes.timing || routeNeedsCheck)))
-    ) {
+    if (previous && (checkTime || editNeedsCheck)) {
       if (typeof drafts?.previewChange !== "function")
         return this.unavailable(
           "prepare_booking_change",
