@@ -12,7 +12,7 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { ENTITY_ID } from "../asterisk/isolated/staging.mjs";
 import { PINS } from "../asterisk/readiness.mjs";
-import { LIVE, manifestSha256 } from "../evidence/format.mjs";
+import { hash, LIVE, manifestSha256 } from "../evidence/format.mjs";
 import { preflightProvider } from "../provider/preflight.mjs";
 import {
   isNativeProvider,
@@ -23,9 +23,11 @@ import {
   redirectsIn,
   workerIdentityProblem,
 } from "./native-readonly.mjs";
+import { REVISION_LABEL } from "./resource-readback.mjs";
 import { createWorkerStageFactory } from "./worker-stage.mjs";
 
-const DEFAULT_ENVIRONMENT_TIMEOUT_MS = 5_000;
+// Also starts the container of createWorkerProgramReader().
+const DEFAULT_ENVIRONMENT_TIMEOUT_MS = 10_000;
 
 export class NativeWorkerStageError extends Error {
   constructor(reason) {
@@ -46,8 +48,13 @@ const KNOWN_AFTER_CONNECTING = Object.freeze({
   gemini_live: "protocol",
 });
 
-/** Throws unless this exact run is approved, paid for and still in time. */
-function checkApproval({ candidateSha, approvedScope }, approval, nowMs) {
+/**
+ * Throws unless this exact run is approved, paid for and still in time. The
+ * window and the identity are fixed here: `authorizationProblem` compares later
+ * inputs and the clock with them, and never reads the request again.
+ */
+function checkApproval(stageInput, approval, nowMs) {
+  const { runId, candidateSha, approvedScope } = stageInput;
   const { executionAuthorization, budgetReservation, ...planned } =
     approvedScope;
   need(
@@ -70,13 +77,25 @@ function checkApproval({ candidateSha, approvedScope }, approval, nowMs) {
     manifestSha256(planned) === manifestSha256(run.scope),
     "authorization_scope_mismatch",
   );
-  // The preflight compares the window with the time that the caller gave it.
-  const inTime = () => {
+  const from = Date.parse(run.validFrom);
+  const until = Date.parse(run.validUntil);
+  const scopeSha256 = manifestSha256(approvedScope);
+
+  /** Null, or why this is not the approved run, or not now. */
+  function authorizationProblem(input) {
+    if (
+      input.runId !== runId ||
+      input.candidateSha !== candidateSha ||
+      manifestSha256(input.approvedScope) !== scopeSha256
+    )
+      return "foreign_authorization";
+    // The preflight compares the window with the time that the caller gave it.
     const now = nowMs();
-    return now >= Date.parse(run.validFrom) && now < Date.parse(run.validUntil);
-  };
-  need(inTime(), "outside_authorization_window");
-  return { sessions: plan.sessions, inTime };
+    return now >= from && now < until ? null : "outside_authorization_window";
+  }
+  const problem = authorizationProblem(stageInput);
+  need(!problem, problem);
+  return { sessions: plan.sessions, authorizationProblem };
 }
 
 /** Throws unless main() would dial the approved provider with these settings. */
@@ -114,6 +133,64 @@ async function checkPbx(asterisk, readAsteriskInfo, signal) {
   );
 }
 
+/**
+ * What the approved image holds. No answer of the Worker that is to be judged
+ * can take the place of this one.
+ */
+async function checkProgram(
+  { candidateSha, workerImageDigest },
+  readWorkerProgram,
+  signal,
+) {
+  const program = await readWorkerProgram({ signal });
+  need(
+    program.candidateSha === candidateSha &&
+      program.workerImageDigest === workerImageDigest,
+    "unverified_worker_program",
+  );
+  const { entrySha256, programSha256 } = program;
+  hash(entrySha256, "entrySha256");
+  hash(programSha256, "programSha256");
+  return Object.freeze({ entrySha256, programSha256 });
+}
+
+/**
+ * A `readWorkerProgram` for an image that is pinned by its digest. Node of the
+ * image itself reads the files, in a container of its own that never runs
+ * main() and gets nothing from the run but native-readonly.mjs.
+ *
+ * @param image `<name>@sha256:<digest>`, as the Worker is started from.
+ * @param observerSource Where Docker finds native-readonly.mjs on its host.
+ * @param command `(file, args, options)`: `command` of isolated-wiring.mjs.
+ */
+export function createWorkerProgramReader({ image, observerSource, command }) {
+  const [, workerImageDigest] = /@(sha256:[a-f0-9]{64})$/u.exec(image) ?? [];
+  if (!workerImageDigest) throw new TypeError("image must have a digest");
+  const script = `import { readProgram } from "/native-readonly.mjs";
+    console.log(JSON.stringify(readProgram("dist/server.js")));`;
+
+  return async function readWorkerProgram({ signal }) {
+    const docker = async (...args) =>
+      JSON.parse((await command("docker", args, { signal })).stdout);
+    const [[{ Config }], program] = await Promise.all([
+      docker("image", "inspect", image),
+      docker(
+        ...["run", "--rm", "--pull", "never", "--network", "none"],
+        ...["--read-only", "--cap-drop", "ALL"],
+        ...["--security-opt", "no-new-privileges"],
+        ...["--volume", `${observerSource}:/native-readonly.mjs:ro`],
+        ...["--entrypoint", "node", image],
+        ...["--input-type=module", "--eval", script],
+      ),
+    ]);
+    return {
+      candidateSha: Config.Labels[REVISION_LABEL],
+      workerImageDigest,
+      ...program,
+    };
+  };
+}
+
 /** `node` as the Worker's own process, with exactly the given environment. */
 export const spawnNativeWorker = ({ nodeArgs, entry, cwd, env, stdio }) =>
   spawn(process.execPath, [...nodeArgs, entry], {
@@ -131,6 +208,8 @@ export const spawnNativeWorker = ({ nodeArgs, entry, cwd, env, stdio }) =>
  * @param checkWorkerProfileConsistency From ../provider/worker-profile.ts.
  * @param readPlatformRegion `({ signal })`: createCloudRunRegionReader().
  * @param readAsteriskInfo `({ ari, signal })`: GET /ari/asterisk/info.
+ * @param readWorkerProgram `({ signal })`: createWorkerProgramReader(), or
+ *   another source of the approved build that is not the Worker to be started.
  * @param startWorker As in worker-stage.mjs, with `nodeArgs` added. It has to
  *   run `node <nodeArgs> dist/server.js` and nothing else.
  * @param observerUrl Where the Worker finds native-readonly.mjs.
@@ -141,6 +220,7 @@ export function createNativeWorkerStageFactory({
   checkWorkerProfileConsistency,
   readPlatformRegion,
   readAsteriskInfo,
+  readWorkerProgram,
   startWorker = spawnNativeWorker,
   probeReady,
   observerPort = NATIVE_OBSERVER_PORT,
@@ -153,6 +233,7 @@ export function createNativeWorkerStageFactory({
     checkWorkerProfileConsistency,
     readPlatformRegion,
     readAsteriskInfo,
+    readWorkerProgram,
     startWorker,
     probeReady,
   })) {
@@ -163,13 +244,19 @@ export function createNativeWorkerStageFactory({
   return function nativeWorkerStageFactory(stageInput) {
     const { runId, candidateSha, approvedScope } = stageInput;
     const settings = Object.freeze({ ...env });
-    const { sessions, inTime } = checkApproval(stageInput, approval, nowMs);
+    const { sessions, authorizationProblem } = checkApproval(
+      stageInput,
+      approval,
+      nowMs,
+    );
     checkSettings(approvedScope, settings, checkWorkerProfileConsistency);
-    const { region } = approvedScope;
+    const { region, workerImageDigest } = approvedScope;
 
     const key = randomBytes(32).toString("hex");
     const nodeArgs = Object.freeze(["--import", observerUrl]);
     let listener;
+    let started = false;
+    let refusal = null;
     const reported = () => listener.observation.worker !== null;
     const inner = createWorkerStageFactory({
       ...options,
@@ -178,7 +265,12 @@ export function createNativeWorkerStageFactory({
         [OBSERVER_ENV.key]: key,
         [OBSERVER_ENV.port]: String(listener.port),
       }),
-      startWorker: (request) => startWorker({ ...request, nodeArgs }),
+      startWorker(request) {
+        // The earlier stages and the checks below took their time.
+        refusal = authorizationProblem(stageInput);
+        need(!refusal, refusal);
+        return startWorker({ ...request, nodeArgs });
+      },
       // main() is ready only if it runs under the observation.
       probeReady: async (request) =>
         reported() ? probeReady(request) : undefined,
@@ -186,6 +278,7 @@ export function createNativeWorkerStageFactory({
     // The resource of worker-stage.mjs knows its own state by identity.
     const inners = new WeakMap();
 
+    /** Resolves with the program that the Worker has to be. */
     async function checkEnvironment(resources) {
       const signal = AbortSignal.timeout(environmentTimeoutMs);
       const expired = new Promise((_, reject) =>
@@ -198,7 +291,15 @@ export function createNativeWorkerStageFactory({
             ? error
             : new NativeWorkerStageError(reason);
         });
-      await Promise.all([
+      const [program] = await Promise.all([
+        answered(
+          checkProgram(
+            { candidateSha, workerImageDigest },
+            readWorkerProgram,
+            signal,
+          ),
+          "unverified_worker_program",
+        ),
         answered(
           checkPbx(resources?.get("asterisk"), readAsteriskInfo, signal),
           "unsupported_pbx",
@@ -212,18 +313,21 @@ export function createNativeWorkerStageFactory({
           "unsupported_platform",
         ),
       ]);
+      return program;
     }
 
     async function acquireResource(ctx) {
       need(!ctx?.cancelled?.(), "cancelled");
-      await checkEnvironment(ctx?.resources);
-      // The earlier stages and the checks above took their time.
-      need(inTime(), "outside_authorization_window");
+      // Another Worker would count the approved connections from zero again.
+      need(!started, "worker_already_started");
+      started = true;
+      const program = await checkEnvironment(ctx?.resources);
       listener = await listenNativeWorker({ key, port: observerPort });
       try {
         const resource = await inner.acquireResource(ctx);
         const problem = workerIdentityProblem(listener.observation, {
           observerUrl,
+          program,
         });
         if (problem) {
           await inner.releaseResource(resource);
@@ -235,6 +339,7 @@ export function createNativeWorkerStageFactory({
             runId,
             candidateSha,
             approvedSessions: sessions,
+            authorizationProblem,
             observation: listener.observation,
           }),
         });
@@ -242,6 +347,8 @@ export function createNativeWorkerStageFactory({
         return outer;
       } catch (error) {
         await listener.close();
+        // worker-stage.mjs reports a refused start as `start_threw`.
+        need(!refusal, refusal);
         throw error;
       }
     }

@@ -11,9 +11,16 @@
 
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from "node:fs";
 import { createRequire } from "node:module";
 import { connect, createServer } from "node:net";
+import { basename, dirname, join, relative } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -40,6 +47,32 @@ export const redirectsIn = (env) =>
 const digest = (value) => createHash("sha256").update(value).digest("hex");
 export const observerSha256 = () =>
   digest(readFileSync(new URL(import.meta.url)));
+
+/**
+ * The digests of a Worker's entry and of its whole build. main() loads its own
+ * modules from beside the entry, so a double in one of them shows as well. The
+ * packages in node_modules are not covered. For them the image's digest counts.
+ */
+export function readProgram(entry) {
+  // Node loads a linked entry, and with it the modules, from its real place.
+  const main = realpathSync(entry);
+  const root = dirname(main);
+  const files = readdirSync(root, { recursive: true, withFileTypes: true })
+    .filter((item) => !item.isDirectory())
+    .map((item) => {
+      const path = join(item.parentPath, item.name);
+      // A link leads out of the build, so it never equals a file of it.
+      return [
+        relative(root, path),
+        item.isFile() ? digest(readFileSync(path)) : null,
+      ];
+    })
+    .sort(([a], [b]) => (a < b ? -1 : 1));
+  return {
+    entrySha256: digest(readFileSync(main)),
+    programSha256: digest(JSON.stringify([basename(main), files])),
+  };
+}
 
 export class NativeReadonlyError extends Error {
   constructor(code) {
@@ -152,7 +185,8 @@ export function extendProjection(projection) {
 
 /** Runs before main(). If this throws, the Worker does not start. */
 async function observeWorker() {
-  const [, entry] = process.argv;
+  const entry = realpathSync(process.argv[1]);
+  const { entrySha256, programSha256 } = readProgram(entry);
   const loadWorker = createRequire(entry);
   const native = "./providers/native-voice/";
   extendProjection(loadWorker(`${native}native-provider-observation.js`));
@@ -177,7 +211,8 @@ async function observeWorker() {
     worker: {
       exec_argv: process.execArgv,
       entry,
-      entry_sha256: digest(readFileSync(entry)),
+      entry_sha256: entrySha256,
+      program_sha256: programSha256,
       observer_sha256: observerSha256(),
       redirects: redirectsIn(process.env),
     },
@@ -256,10 +291,11 @@ export async function listenNativeWorker({ key, port = NATIVE_OBSERVER_PORT }) {
 }
 
 /**
- * Null, or why the process that reported is not the production Worker. `entry`
- * is the path which the start command gives to Node.
+ * Null, or why the process that reported is not the production Worker.
+ * `program` is readProgram() of the approved build. It has to come from another
+ * source than this process, whose name and path say nothing about its content.
  */
-export function workerIdentityProblem(observation, { observerUrl }) {
+export function workerIdentityProblem(observation, { observerUrl, program }) {
   const { worker, failures } = observation;
   if (failures.length > 0) return failures[0];
   if (!worker) return "missing_worker";
@@ -267,8 +303,10 @@ export function workerIdentityProblem(observation, { observerUrl }) {
   // `--eval` or a second `--import` could hand main() a double.
   if (flag !== "--import" || preload !== observerUrl || others.length > 0)
     return "injected_worker_command";
-  if (!/(?:^|\/)dist\/server\.js$/u.test(worker.entry))
+  if (!program?.entrySha256 || worker.entry_sha256 !== program.entrySha256)
     return "unknown_worker_entry";
+  if (!program.programSha256 || worker.program_sha256 !== program.programSha256)
+    return "changed_worker_program";
   if (worker.observer_sha256 !== observerSha256()) return "foreign_observer";
   return worker.redirects.length > 0 ? "redirected_worker" : null;
 }
@@ -285,22 +323,44 @@ const PROVIDERS = Object.freeze({
     host: () => "api.openai.com",
     // OpenAI answers with the dated snapshot behind the alias it was asked for.
     model: (reported) => reported?.replace(/-\d{4}-\d\d-\d\d$/u, ""),
-    callId: ({ providerCallId }) => providerCallId,
+    callOf: ({ providerCallId, providerConnectionGeneration }) => ({
+      wireId: providerCallId,
+      generation: providerConnectionGeneration,
+    }),
   },
   gemini_live: {
     wire: "gemini_vertex",
     region_source: "provider_endpoint",
     host: ({ region }) => `${region}-aiplatform.googleapis.com`,
     model: (reported) => reported,
-    // The Worker puts the number of its connection in front of Gemini's ID.
-    callId: ({ providerCallId }) => /^\d+:(.+)$/su.exec(providerCallId)?.[1],
+    // The Worker also puts the connection's number in front of Gemini's ID.
+    callOf({ providerCallId, providerConnectionGeneration }) {
+      const [, prefix, wireId] = /^(\d+):(.+)$/su.exec(providerCallId) ?? [];
+      const agreed = prefix === String(providerConnectionGeneration);
+      return {
+        wireId,
+        generation: agreed ? providerConnectionGeneration : undefined,
+      };
+    },
   },
 });
 export const isNativeProvider = (provider) =>
   Object.hasOwn(PROVIDERS, provider);
 
+// The sessions of both providers count their own connections from 1. A call that
+// is accepted here has only one.
+const FIRST_CONNECTION = 1;
+
 const of = (events, type) =>
   events.filter(({ event_type }) => event_type === type);
+
+/**
+ * How many provider connections the Worker has reported in all. One that is
+ * closed, or that failed before it was open, has been spent as well.
+ */
+const connectionsSpent = ({ events, sessions }) =>
+  new Set([...events, ...sessions].map((record) => record.connection_sha256))
+    .size;
 
 /**
  * Whether a digest is that of the product's own instructions at some minute
@@ -432,12 +492,22 @@ export function judgeTools({
     );
     need(session.after_sequence < call.sequence, "tool_before_session");
     const requests = exchanges.filter(({ context }) => {
-      const wireId = rules.callId(context ?? {});
+      const { wireId } = rules.callOf(context ?? {});
       return wireId !== undefined && digest(wireId) === id;
     });
     need(requests.length === 1, "unmatched_api_request");
     const [{ kind, name, session_id, context, data }] = requests;
     need(kind === "tool_execution" && name === call.tool_name, "renamed_tool");
+    // The native side of the request: this connection and this very call.
+    need(
+      rules.callOf(context).generation === FIRST_CONNECTION,
+      "foreign_native_generation",
+    );
+    need(
+      context.executionRef === `exec_${context.providerCallId}`,
+      "foreign_execution",
+    );
+    // Its database side. The two identities have nothing in common.
     need(
       voiceSessionId &&
         session_id === voiceSessionId &&
@@ -464,7 +534,13 @@ export function judgeTools({
       result.output_sha256 === digest(JSON.stringify(data)),
       "changed_tool_result",
     );
-    need(data?.outcome === "ok", "tool_not_ok");
+    // The API has to name what it ran. An equal digest only says that the
+    // Worker has passed the answer on, right or wrong.
+    need(
+      data?.tool === name && data.correlation_ref === context.executionRef,
+      "foreign_tool_result",
+    );
+    need(data.outcome === "ok", "tool_not_ok");
     return {
       name,
       call_id_sha256: id,
@@ -662,7 +738,24 @@ export async function openNativeReadonlyCall({
     native?.runId === runId && native.candidateSha === candidateSha,
     "foreign_worker",
   );
-  need(native.approvedSessions >= 1, "no_approved_session");
+  const { observation } = native;
+  /**
+   * The approval that the Worker was started with, in the window that was fixed
+   * then, and enough of its connections for `more` than have been spent.
+   */
+  function checkApproval({ more }) {
+    const problem = native.authorizationProblem({
+      runId,
+      candidateSha,
+      approvedScope,
+    });
+    need(problem === null, problem ?? "worker_not_approved");
+    need(
+      connectionsSpent(observation) + more <= native.approvedSessions,
+      "no_approved_session",
+    );
+  }
+  checkApproval({ more: 1 });
   const parts = { ...(await loadParts()), ...replacements };
   const modules = system.loadProduct().loadCallModules();
   const build = modules.buildMainDialogueSystemInstructions;
@@ -690,7 +783,6 @@ export async function openNativeReadonlyCall({
 
   // Records of an earlier call are not this call's. One that is still open
   // would report under its own connection, which the judge refuses.
-  const { observation } = native;
   const start = {
     events: observation.events.length,
     sessions: observation.sessions.length,
@@ -746,6 +838,8 @@ export async function openNativeReadonlyCall({
     need(!current.gap, "pbx_events_lost");
     need(!capture.failed, "capture_failed");
     need(observation.failures.length === 0, observation.failures[0]);
+    // Once the window has closed, only hanging up is left.
+    if (!ending) checkApproval({ more: 0 });
     need(heard("malformed").length === 0, "caller_failed");
     need(ending || heard("closed").length === 0, "call_dropped");
   }
@@ -762,6 +856,8 @@ export async function openNativeReadonlyCall({
 
   try {
     await wait(() => capture.listening, "capture_timeout", { limitMs: 2000 });
+    // The last moment before the call costs anything.
+    checkApproval({ more: 1 });
     dialled = true;
     ua.dial(callId);
     const { session, audio } = await wait(
@@ -848,14 +944,26 @@ export async function openNativeReadonlyCall({
           current.events.slice(start.stasis),
           callId,
         );
+        const confirmations = new modules.VoiceBookingRepository(database);
         const readSession = async () => {
           const slot = await modules.readSlot(run, api.fixture, links.caller);
-          need(slot?.voice_session_id, "no_voice_session");
+          const id = slot?.voice_session_id;
+          need(id, "no_voice_session");
+          // readSlot() joins only the confirmation of a new booking. A question
+          // about any other change shows in the session's own two columns and in
+          // the open records of the session.
           need(
-            !slot.handoff_queued && !slot.confirmation_id && !slot.order_id,
+            slot.confirmation_state === "absent" &&
+              slot.active_confirmation_id === null &&
+              !slot.confirmation_id &&
+              // Without a database it would find nothing.
+              confirmations.isEnabled() &&
+              !(await confirmations.findActiveSessionConfirmation(id)) &&
+              !slot.handoff_queued &&
+              !slot.order_id,
             "side_effect",
           );
-          return slot.voice_session_id;
+          return id;
         };
         const voiceSessionId = await readSession();
 
@@ -901,6 +1009,8 @@ export async function openNativeReadonlyCall({
           rms: parts.computeUlawRms,
         });
         const effects = await readEffects();
+        const used = connectionsSpent(observation);
+        need(used <= native.approvedSessions, "no_approved_session");
 
         const hash = (value) => digest(`${runId}:${value}`);
         const track = ({ counters, wav }) => ({
@@ -919,9 +1029,10 @@ export async function openNativeReadonlyCall({
           livePasses: 0,
           candidateSha,
           run: hash(runId),
-          sessions: { approved: native.approvedSessions, used: 1 },
+          sessions: { approved: native.approvedSessions, used },
           worker: {
             entrySha256: observation.worker.entry_sha256,
+            programSha256: observation.worker.program_sha256,
             observerSha256: observation.worker.observer_sha256,
           },
           provider: {

@@ -11,6 +11,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import {
+  cpSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -39,6 +40,7 @@ import {
 import { pricingSha256 } from "../provider/preflight.mjs";
 import { encodeRtpPacket } from "../sip-to-llm-sim/sip-rtp-ua.mjs";
 import { driveCall, observeBookingApi } from "./drive-call.mjs";
+import { isolatedSystem } from "./isolated-wiring.mjs";
 import {
   CANARY_QUESTION,
   createNativeProviderStageFactory,
@@ -51,6 +53,7 @@ import {
   OBSERVER_ENV,
   observerSha256,
   openNativeReadonlyCall,
+  readProgram,
   workerIdentityProblem,
 } from "./native-readonly.mjs";
 import {
@@ -78,6 +81,8 @@ const workerRoot = fileURLToPath(
   new URL("../../../../apps/voice-media-worker/", import.meta.url),
 );
 const production = join(scratch, "worker/dist/server.js");
+/** The same sources, built apart. What a run approves comes from here only. */
+const approvedBuild = join(scratch, "approved/dist/server.js");
 const scripted = join(scratch, "scripted/dist/server.js");
 const loadWorker = createRequire(production);
 const digest = (value) => digestBytes(value);
@@ -85,13 +90,16 @@ const digest = (value) => digestBytes(value);
 const candidateSha = "ab".repeat(20);
 const runId = "native-readonly-run";
 const VOICE_SESSION = "7d3c3a52-4f0e-4b0a-9f3a-0c6d5b1c2a10";
-/** What the business API answers, with keys in an order of its own. */
-const API_RESULT = {
-  tool: "search_service_knowledge",
+/**
+ * What the business API answers to one request, by the contract of
+ * voice-domain-tool-ports.ts and with keys in an order of its own.
+ */
+const apiResult = ({ toolCall, trustedContext }) => ({
+  tool: toolCall.name,
   outcome: "ok",
   data: { zulu: "取消費用說明", alpha: [1, { deep: null }] },
-  correlation_ref: "synthetic",
-};
+  correlation_ref: trustedContext.executionRef,
+});
 
 /**
  * The provider half of one call, spoken over an in-memory socket to the real
@@ -194,8 +202,11 @@ const freePort = async () => {
   return port;
 };
 
-/** The three requests of a tool call. The proxy before it is the harness's. */
-async function startApi() {
+/**
+ * The three requests of a tool call. The proxy before it is the harness's.
+ * `answer` replaces members of what the tool answers.
+ */
+async function startApi(answer) {
   const requests = [];
   const server = createHttpServer(async (req, res) => {
     const chunks = [];
@@ -203,7 +214,7 @@ async function startApi() {
     const { pathname } = new URL(req.url, "http://127.0.0.1");
     requests.push(`${req.method} ${pathname}`);
     const body = pathname.endsWith("/tool-executions")
-      ? API_RESULT
+      ? { ...apiResult(JSON.parse(Buffer.concat(chunks))), ...answer }
       : pathname.endsWith("/capabilities")
         ? { token: "synthetic" }
         : {
@@ -228,8 +239,8 @@ async function startApi() {
 }
 
 /** Runs the script under the real preload and returns what the harness got. */
-async function record(provider, env = {}) {
-  const api = await startApi();
+async function record(provider, { env = {}, answer } = {}) {
+  const api = await startApi(answer);
   const port = await freePort();
   const observer = await observeBookingApi({
     baseUrl: api.baseUrl,
@@ -284,8 +295,6 @@ before(async () => {
   const source = join(workerRoot, "src");
   for (const path of readdirSync(source, { recursive: true })) {
     if (!path.endsWith(".ts")) continue;
-    const target = join(dirname(production), path.replace(/ts$/u, "js"));
-    mkdirSync(dirname(target), { recursive: true });
     const { outputText } = ts.transpileModule(
       readFileSync(join(source, path), "utf8"),
       {
@@ -296,7 +305,11 @@ before(async () => {
         },
       },
     );
-    writeFileSync(target, outputText);
+    for (const entry of [production, approvedBuild]) {
+      const target = join(dirname(entry), path.replace(/ts$/u, "js"));
+      mkdirSync(dirname(target), { recursive: true });
+      writeFileSync(target, outputText);
+    }
   }
   symlinkSync(
     join(workerRoot, "node_modules"),
@@ -349,6 +362,9 @@ const PROFILES = {
   },
 };
 const providers = Object.keys(PROFILES);
+const { VoiceBookingRepository } = isolatedSystem
+  .loadProduct()
+  .loadCallModules();
 const audioProfile = {
   codec: "PCMU",
   sampleRateHz: 8000,
@@ -394,6 +410,12 @@ const factsOf = (provider) => ({
 });
 const event = ({ observation }, type) =>
   observation.events.find(({ event_type }) => event_type === type);
+/** The change as if the Worker had sent it on: the digests still agree. */
+const answered = (change) => (facts) => {
+  const [{ data }] = facts.exchanges;
+  Object.assign(data, change);
+  event(facts, "tool_result_sent").output_sha256 = digest(JSON.stringify(data));
+};
 
 for (const provider of providers) {
   test(`${provider}: the real Worker code joins the model's choice, one API request and the same result on one connection`, () => {
@@ -401,6 +423,16 @@ for (const provider of providers) {
     const { observation, exchanges } = facts;
     assert.deepEqual(observation.failures, []);
     assert.equal(exchanges.length, 1);
+    // The API's own answer to this request, and not a fixed text.
+    const callId = provider === "gemini_live" ? "1:call-1" : "call-1";
+    assert.equal(exchanges[0].context.providerCallId, callId);
+    assert.deepEqual(
+      exchanges[0].data,
+      apiResult({
+        toolCall: { name: "search_service_knowledge" },
+        trustedContext: { executionRef: `exec_${callId}` },
+      }),
+    );
     const turn = judgeTools(facts);
     // The API client keeps the order of the keys, so the text is the same.
     assert.deepEqual(turn.tools, [
@@ -412,7 +444,7 @@ for (const provider of providers) {
               provider_turn_sha256: digest(`${turn.connection}:resp-1`),
             }
           : {}),
-        output_sha256: digest(JSON.stringify(API_RESULT)),
+        output_sha256: digest(JSON.stringify(exchanges[0].data)),
         outcome: "ok",
         sequence: turn.tools[0].sequence,
       },
@@ -583,6 +615,41 @@ const refusals = {
       exchanges[0].context.voiceSessionId = "another-session";
     },
   ],
+  "a request of a later connection": [
+    "foreign_native_generation",
+    ({ exchanges }) => {
+      exchanges[0].context.providerConnectionGeneration = 2;
+    },
+  ],
+  "a request that names no connection": [
+    "foreign_native_generation",
+    ({ exchanges }) => {
+      delete exchanges[0].context.providerConnectionGeneration;
+    },
+  ],
+  "a request that was executed for another call": [
+    "foreign_execution",
+    (facts) => {
+      facts.exchanges[0].context.executionRef = "exec_other";
+      answered({ correlation_ref: "exec_other" })(facts);
+    },
+  ],
+  "the result of another tool": [
+    "foreign_tool_result",
+    answered({ tool: "get_booking" }),
+  ],
+  "the result of another execution": [
+    "foreign_tool_result",
+    answered({ correlation_ref: "exec_other" }),
+  ],
+  "a result without its tool": [
+    "foreign_tool_result",
+    answered({ tool: undefined }),
+  ],
+  "a result without its execution": [
+    "foreign_tool_result",
+    answered({ correlation_ref: undefined }),
+  ],
   "no result on the connection": [
     "unmatched_tool_result",
     ({ observation }) => {
@@ -635,10 +702,7 @@ for (const [name, [code, change]] of Object.entries(refusals)) {
 test("an answer that the API refused is not a successful tool", () => {
   for (const provider of providers) {
     const facts = factsOf(provider);
-    facts.exchanges[0].data.outcome = "unavailable";
-    event(facts, "tool_result_sent").output_sha256 = digest(
-      JSON.stringify(facts.exchanges[0].data),
-    );
+    answered({ outcome: "unavailable" })(facts);
     assert.throws(() => judgeTools(facts), { code: "tool_not_ok" });
   }
 });
@@ -693,6 +757,47 @@ for (const [name, [code, change]] of Object.entries(openAiRefusals)) {
   });
 }
 
+/** Gemini's call ID in the API request carries the connection's number too. */
+for (const [name, generation, providerCallId] of [
+  ["another number before the call ID", 1, "2:call-1"],
+  ["both numbers of a later connection", 2, "2:call-1"],
+  ["a number that is written differently", 1, "01:call-1"],
+]) {
+  test(`gemini_live: ${name} is refused as foreign_native_generation`, () => {
+    const facts = factsOf("gemini_live");
+    const [{ context }] = facts.exchanges;
+    context.providerConnectionGeneration = generation;
+    context.providerCallId = providerCallId;
+    context.executionRef = `exec_${providerCallId}`;
+    answered({ correlation_ref: context.executionRef })(facts);
+    assert.throws(() => judgeTools(facts), {
+      code: "foreign_native_generation",
+    });
+  });
+}
+
+test("the real Worker code sends on a mismatched API answer with an equal digest, and the judge refuses it", async () => {
+  await Promise.all(
+    [
+      ["openai", { tool: "get_booking" }],
+      ["openai", { correlation_ref: "exec_call-2" }],
+      ["gemini", { tool: "get_booking" }],
+      ["gemini", { correlation_ref: "exec_1:call-2" }],
+    ].map(async ([name, answer]) => {
+      const facts = {
+        ...factsOf(name === "openai" ? "openai_realtime" : "gemini_live"),
+        ...(await record(name, { answer })),
+      };
+      const [{ data }] = facts.exchanges;
+      assert.equal(
+        event(facts, "tool_result_sent").output_sha256,
+        digest(JSON.stringify(data)),
+      );
+      assert.throws(() => judgeTools(facts), { code: "foreign_tool_result" });
+    }),
+  );
+});
+
 test("the same call ID twice is ambiguous, and an update without content is not a session", () => {
   const facts = factsOf("openai_realtime");
   const { events, sessions } = facts.observation;
@@ -723,7 +828,7 @@ test("the same call ID twice is ambiguous, and an update without content is not 
 
 test("a socket on another address is refused even if it speaks the protocol", async () => {
   const { observation } = await record("openai", {
-    SCRIPT_URL: "ws://127.0.0.1:18094/v1/realtime",
+    env: { SCRIPT_URL: "ws://127.0.0.1:18094/v1/realtime" },
   });
   assert.equal(observation.sessions[0].endpoint_host, "127.0.0.1:18094");
   assert.throws(
@@ -866,6 +971,11 @@ async function mainStage({
         executionAuthorization,
       },
     },
+    readWorkerProgram: async () => ({
+      candidateSha,
+      workerImageDigest: scope.workerImageDigest,
+      ...readProgram(approvedBuild),
+    }),
     // The table of these refusals is in native-worker-stage.test.mjs.
     checkWorkerProfileConsistency: () => ({
       reason: "region_unconfirmed",
@@ -928,15 +1038,25 @@ async function readStatus(port) {
   return JSON.parse(body);
 }
 
+/** If the stage accepts after all, this fails and still leaves nothing open. */
+const refuses = (stage, ctx, expected) =>
+  assert.rejects(async () => {
+    const resource = await stage.acquireResource(ctx);
+    await stage.releaseResource(resource, {});
+  }, expected);
+
 test("the real main() starts under the observer, subscribes to ARI and drains on release", async () => {
   const { stage, ctx, ari, child, status } = await mainStage();
+  let resource;
   try {
-    const resource = await stage.acquireResource(ctx);
+    resource = await stage.acquireResource(ctx);
     const { worker, events, sessions, failures } = resource.native.observation;
     assert.deepEqual(worker, {
       exec_argv: ["--import", NATIVE_OBSERVER_URL],
       entry: production,
-      entry_sha256: digest(readFileSync(production)),
+      // As in the approved build, which nothing has started.
+      entry_sha256: digest(readFileSync(approvedBuild)),
+      program_sha256: readProgram(approvedBuild).programSha256,
       observer_sha256: observerSha256(),
       redirects: [],
     });
@@ -946,6 +1066,7 @@ test("the real main() starts under the observer, subscribes to ARI and drains on
     await stage.releaseResource(resource, {});
     assert.equal(child().exitCode, 0);
   } finally {
+    if (resource) await stage.releaseResource(resource, {});
     child()?.kill("SIGKILL");
     await ari.close();
   }
@@ -967,7 +1088,7 @@ test("a main() that is started with an injected transport is refused", async () 
       ),
   });
   try {
-    await assert.rejects(stage.acquireResource(ctx), {
+    await refuses(stage, ctx, {
       code: "native_worker_refused",
       reason: "injected_worker_command",
     });
@@ -976,6 +1097,90 @@ test("a main() that is started with an injected transport is refused", async () 
     child()?.kill("SIGKILL");
     await ari.close();
   }
+});
+
+/** Another build under the same name. `change` makes it hand over a double. */
+function doubleBuild(name, change) {
+  const entry = join(scratch, name, "dist/server.js");
+  cpSync(dirname(production), dirname(entry), { recursive: true });
+  symlinkSync(
+    join(workerRoot, "node_modules"),
+    join(scratch, name, "node_modules"),
+  );
+  change(entry);
+  return entry;
+}
+const injected = {
+  "a wrapper of the same name that injects a transport into main()": [
+    "unknown_worker_entry",
+    (entry) =>
+      writeFileSync(
+        entry,
+        `require(${JSON.stringify(production)}).main({
+           nativeVoiceTransportFactory: () => { throw Error("synthetic"); } });`,
+      ),
+  ],
+  "the approved entry beside a module that was replaced": [
+    "changed_worker_program",
+    (entry) => {
+      const module = join(
+        dirname(entry),
+        "providers/native-voice/hosted-native-websocket.js",
+      );
+      writeFileSync(
+        module,
+        `${readFileSync(module, "utf8")}
+         exports.createHostedNativeVoiceTransportFactory = () => () => {
+           throw Error("synthetic"); };`,
+      );
+    },
+  ],
+};
+for (const [name, [reason, change]] of Object.entries(injected)) {
+  test(`${name} is refused as ${reason} and leaves nothing behind`, async () => {
+    const entry = doubleBuild(reason, change);
+    let request;
+    const { stage, ctx, ari, child, status } = await mainStage({
+      start: (given) => spawnNativeWorker((request = { ...given, entry })),
+    });
+    try {
+      await refuses(stage, ctx, {
+        code: "native_worker_refused",
+        reason,
+      });
+      // It did run, and only its content gives it away.
+      assert.equal(status().pbx.ariConnected, true);
+      assert.deepEqual(request.nodeArgs, ["--import", NATIVE_OBSERVER_URL]);
+      assert.notEqual(child().exitCode ?? child().signalCode, null);
+      const socket = connect(request.env[OBSERVER_ENV.port], "127.0.0.1");
+      await assert.rejects(once(socket, "connect"), { code: "ECONNREFUSED" });
+    } finally {
+      child()?.kill("SIGKILL");
+      await ari.close();
+    }
+  });
+}
+
+test("a program is all of its build, and a link in it is no file of it", () => {
+  const same = doubleBuild("same", () => {});
+  assert.deepEqual(readProgram(same), readProgram(approvedBuild));
+  // The entry counts as the file that Node loads, wherever its link lies.
+  mkdirSync(join(scratch, "linked/dist"), { recursive: true });
+  const link = join(scratch, "linked/dist/server.js");
+  symlinkSync(same, link);
+  assert.deepEqual(readProgram(link), readProgram(approvedBuild));
+
+  const { programSha256 } = readProgram(same);
+  writeFileSync(join(dirname(same), "extra.js"), "");
+  assert.notEqual(readProgram(same).programSha256, programSha256);
+  rmSync(join(dirname(same), "extra.js"));
+  assert.equal(readProgram(same).programSha256, programSha256);
+  rmSync(join(dirname(same), "providers"), { recursive: true });
+  symlinkSync(
+    join(dirname(production), "providers"),
+    join(dirname(same), "providers"),
+  );
+  assert.notEqual(readProgram(same).programSha256, programSha256);
 });
 
 // ---------------------------------------------------------------------------
@@ -1098,11 +1303,34 @@ function callWorld(provider, change = {}) {
   const scope = approvedScope(provider);
   const all = facts.observation;
   const observation = {
-    worker: { entry_sha256: id("entry"), observer_sha256: id("observer") },
-    events: [],
+    worker: {
+      entry_sha256: id("entry"),
+      program_sha256: id("program"),
+      observer_sha256: id("observer"),
+    },
+    events: (change.earlier ?? []).map((record) => ({
+      provider: all.events[0].provider,
+      sequence: 1,
+      at_ms: askedByMs - 50_000,
+      ...record,
+    })),
     sessions: [],
     failures: [],
   };
+  // The window that native-worker-stage.mjs has pinned. Its own check is in
+  // native-worker-stage.test.mjs.
+  const approval = { problem: null };
+  // As readSlot() reads a session that has only been asked for information.
+  const slot = {
+    voice_session_id: VOICE_SESSION,
+    handoff_queued: false,
+    confirmation_state: "absent",
+    active_confirmation_id: null,
+    confirmation_id: null,
+    order_id: null,
+    ...change.slot,
+  };
+  const confirmations = change.confirmations ?? [];
   const callId = `${runId}@native-readonly`;
   const logs = mkdtempSync(join(scratch, "logs-"));
   const pcap = `${logs}/native-${runId}/call.pcap`;
@@ -1130,9 +1358,10 @@ function callWorld(provider, change = {}) {
       loadCallModules: () => ({
         buildMainDialogueSystemInstructions: build,
         effects: async () => ({ ...effects }),
+        VoiceBookingRepository,
         readSlot: async (_run, _fixture, channel) => {
           assert.equal(channel, "channel");
-          return { voice_session_id: VOICE_SESSION, ...change.slot };
+          return { ...slot };
         },
       }),
     }),
@@ -1140,6 +1369,7 @@ function callWorld(provider, change = {}) {
       assert.equal(file, "tcpdump");
       assert.equal(args.at(-2), pcap);
       log.push("capture");
+      change.capturing?.({ observation, approval });
       const child = Object.assign(new EventEmitter(), {
         pid: 1,
         exitCode: null,
@@ -1202,7 +1432,14 @@ function callWorld(provider, change = {}) {
         onFrame({ type: "played", sha256 });
         current.observer.exchanges.push(...facts.exchanges);
         observation.events.push(...all.events.splice(0, all.events.length - 1));
-        change.answering?.({ observation, current, effects, onFrame });
+        change.answering?.({
+          observation,
+          current,
+          effects,
+          onFrame,
+          approval,
+          slot,
+        });
         setTimeout(() => {
           onFrame({ type: "speech_started" });
           onFrame({ type: "speech_ended" });
@@ -1211,7 +1448,13 @@ function callWorld(provider, change = {}) {
       hangup() {
         log.push("hangup");
         observation.events.push(...all.events.splice(0));
-        change.ended?.({ observation, effects });
+        change.ended?.({
+          observation,
+          effects,
+          approval,
+          slot,
+          confirmations,
+        });
         onFrame({ type: "closed" });
         exited.resolve({ code: change.callerExit ?? 0 });
       },
@@ -1227,7 +1470,12 @@ function callWorld(provider, change = {}) {
           dbRunId: "db-run",
           api: { fixture: { providerAccountId: "spike-endpoint" } },
           database: {
-            query: async (_sql, values) => {
+            isEnabled: () => change.database !== false,
+            query: async (sql, values) => {
+              if (/FROM voice\.confirmation\b/u.test(sql)) {
+                assert.deepEqual(values, [VOICE_SESSION]);
+                return { rows: confirmations };
+              }
               assert.deepEqual(values, [
                 VOICE_SESSION,
                 "spike-endpoint",
@@ -1246,6 +1494,14 @@ function callWorld(provider, change = {}) {
             runId,
             candidateSha,
             approvedSessions: 1,
+            authorizationProblem(input) {
+              assert.deepEqual(input, {
+                runId,
+                candidateSha,
+                approvedScope: scope,
+              });
+              return approval.problem;
+            },
             observation,
             ...change.native,
           },
@@ -1324,10 +1580,13 @@ for (const provider of providers) {
     assert.equal(receipt.livePasses, 0);
     assert.equal(receipt.candidateSha, candidateSha);
     assert.deepEqual(receipt.sessions, { approved: 1, used: 1 });
-    assert.equal(
-      receipt.tools[0].output_sha256,
-      digest(JSON.stringify(API_RESULT)),
-    );
+    const [{ data }] = factsOf(provider).exchanges;
+    assert.equal(receipt.tools[0].output_sha256, digest(JSON.stringify(data)));
+    assert.deepEqual(receipt.worker, {
+      entrySha256: id("entry"),
+      programSha256: id("program"),
+      observerSha256: id("observer"),
+    });
     assert.ok(receipt.rtp.askedFrames >= 25 && receipt.rtp.answerFrames >= 25);
     assert.ok(Object.values(receipt.effects).every((count) => count === 0));
     const text = JSON.stringify(receipt);
@@ -1339,6 +1598,108 @@ for (const provider of providers) {
     await assert.rejects(drive(call), { code: "call_already_ended" });
   });
 }
+
+const closed = (label) => [
+  { connection_sha256: id(label), event_type: "provider_connected" },
+  {
+    connection_sha256: id(label),
+    event_type: "provider_disconnected",
+    termination: "close",
+    sequence: 2,
+  },
+];
+test("a second connection within the call ends it at once if only one is approved", async () => {
+  const world = callWorld("openai_realtime", {
+    answering: ({ observation }) => observation.events.push(...closed("more")),
+  });
+  const call = await world.stage().acquireResource(world.ctx);
+  await assert.rejects(drive(call), { code: "no_approved_session" });
+  await call.close();
+  assert.throws(world.receipt, { code: "ENOENT" });
+});
+
+test("a connection that an earlier call has closed stays spent", async () => {
+  const world = callWorld("openai_realtime", {
+    native: { approvedSessions: 2 },
+    earlier: closed("earlier"),
+  });
+  const call = await world.stage().acquireResource(world.ctx);
+  assert.deepEqual(await drive(call), { status: "passed" });
+  assert.deepEqual(world.receipt().sessions, { approved: 2, used: 2 });
+});
+
+/** What has to hold at the last moment before the call costs anything. */
+const refusedDials = {
+  "one approved connection that an earlier call has used": [
+    "no_approved_session",
+    { earlier: closed("earlier") },
+  ],
+  "one approved connection that an earlier call failed to open": [
+    "no_approved_session",
+    { earlier: closed("earlier").slice(1) },
+  ],
+  "two approved connections that earlier calls have used": [
+    "no_approved_session",
+    {
+      native: { approvedSessions: 2 },
+      earlier: [...closed("first"), ...closed("second")],
+    },
+  ],
+  "an approved connection that is used while the capture starts": [
+    "no_approved_session",
+    {
+      capturing: ({ observation }) =>
+        observation.events.push(...closed("late")),
+    },
+  ],
+  "an approval without a number of connections": [
+    "no_approved_session",
+    { native: { approvedSessions: undefined } },
+  ],
+  "a window that closes while the capture starts": [
+    "outside_authorization_window",
+    {
+      capturing: ({ approval }) =>
+        (approval.problem = "outside_authorization_window"),
+    },
+  ],
+  "a Worker that is lost while the capture starts": [
+    "worker_lost",
+    {
+      capturing: ({ observation }) => observation.failures.push("worker_lost"),
+    },
+  ],
+};
+for (const [name, [code, change]] of Object.entries(refusedDials)) {
+  test(`${name}: ${code}, and nobody dials`, async () => {
+    const world = callWorld("openai_realtime", change);
+    await assert.rejects(world.stage().acquireResource(world.ctx), { code });
+    assert.equal(world.log.includes("dial"), false);
+    // Whatever was started for the call has ended.
+    assert.equal(
+      world.log.includes("capture"),
+      world.log.includes("capture stopped"),
+    );
+    assert.throws(world.receipt, { code: "ENOENT" });
+  });
+}
+
+/** A row of voice.confirmation that asks to cancel a booking. */
+const openConfirmation = (state = "awaiting_answer") => ({
+  confirmation_id: "7d3c3a52-4f0e-4b0a-9f3a-0c6d5b1c2a11",
+  voice_session_id: VOICE_SESSION,
+  action: "cancel_booking",
+  confirmation_purpose: "cancel_booking",
+  confirmation_method: "speech_llm",
+  state,
+  expires_at: new Date(),
+  created_at: new Date(),
+});
+const openSlot = {
+  active_confirmation_id: openConfirmation().confirmation_id,
+  confirmation_state: "awaiting_answer",
+};
+const noSlot = { active_confirmation_id: null, confirmation_state: "absent" };
 
 const failedCalls = {
   "a Worker of another run": [
@@ -1356,6 +1717,76 @@ const failedCalls = {
   "a confirmation on the session": [
     "side_effect",
     { slot: { confirmation_id: "confirmation" } },
+  ],
+  // readSlot() joins only a confirmation of a new booking.
+  "an open confirmation of a cancellation": [
+    "side_effect",
+    {
+      slot: {
+        active_confirmation_id: openConfirmation().confirmation_id,
+        confirmation_state: "readback_playing",
+      },
+      confirmations: [openConfirmation("readback_playing")],
+    },
+  ],
+  "a session that only names a confirmation": [
+    "side_effect",
+    { slot: { active_confirmation_id: openSlot.active_confirmation_id } },
+  ],
+  "a session that only waits for an answer": [
+    "side_effect",
+    { slot: { confirmation_state: "awaiting_answer" } },
+  ],
+  "a session that has settled a confirmation": [
+    "side_effect",
+    { slot: { confirmation_state: "invalidated" } },
+  ],
+  "a session that does not say whether it waits": [
+    "side_effect",
+    { slot: { confirmation_state: undefined } },
+  ],
+  "a session that does not say what it waits for": [
+    "side_effect",
+    { slot: { active_confirmation_id: undefined } },
+  ],
+  "a confirmation record that the session does not name": [
+    "side_effect",
+    { confirmations: [openConfirmation("accepted")] },
+  ],
+  "a session whose confirmation records cannot be read": [
+    "side_effect",
+    { database: false },
+  ],
+  "a confirmation that is gone after the hangup": [
+    "side_effect",
+    {
+      answering: ({ slot }) => Object.assign(slot, openSlot),
+      ended: ({ slot }) => Object.assign(slot, noSlot),
+    },
+  ],
+  "a confirmation that opens with the hangup": [
+    "side_effect",
+    { ended: ({ slot }) => Object.assign(slot, openSlot) },
+  ],
+  "a confirmation record that appears with the hangup": [
+    "side_effect",
+    { ended: ({ confirmations }) => confirmations.push(openConfirmation()) },
+  ],
+  "a window that closes during the call": [
+    "outside_authorization_window",
+    {
+      answering: ({ approval }) =>
+        (approval.problem = "outside_authorization_window"),
+    },
+  ],
+  "a request of another connection of the Worker": [
+    "foreign_native_generation",
+    {
+      answering: ({ current }) => {
+        current.observer.exchanges[0].context.providerCallId = "2:call-1";
+      },
+    },
+    "gemini_live",
   ],
   // Without waiting for an answer that cannot be observed any more.
   "a Worker that is lost before its result": [
@@ -1412,16 +1843,32 @@ const failedCalls = {
     },
   ],
 };
-for (const [name, [code, change]] of Object.entries(failedCalls)) {
+for (const [name, [code, change, provider]] of Object.entries(failedCalls)) {
   test(`${name} fails the step as ${code} and leaves no receipt`, async () => {
-    const world = callWorld("openai_realtime", change);
+    const world = callWorld(provider ?? "openai_realtime", change);
+    let call;
     await assert.rejects(
-      async () => drive(await world.stage().acquireResource(world.ctx)),
+      async () => {
+        call = await world.stage().acquireResource(world.ctx);
+        return drive(call);
+      },
       { code },
     );
+    // The release that follows a failed step. It needs no approval.
+    await call?.close().catch(() => {});
+    assert.equal(world.log.includes("dial"), world.log.includes("hangup"));
     assert.throws(world.receipt, { code: "ENOENT" });
   });
 }
+
+test("a window that closes once the caller has hung up does not undo the call", async () => {
+  const world = callWorld("openai_realtime", {
+    ended: ({ approval }) =>
+      (approval.problem = "outside_authorization_window"),
+  });
+  const call = await world.stage().acquireResource(world.ctx);
+  assert.deepEqual(await drive(call), { status: "passed" });
+});
 
 test("the provider stage refuses a deterministic scope and an unchecked Worker", async () => {
   const world = callWorld("openai_realtime");

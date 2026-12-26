@@ -5,15 +5,15 @@
 // native-readonly.test.mjs starts the real main(). Sockets stay on loopback.
 
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { EventEmitter, once } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mock, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { inspect } from "node:util";
+import { inspect, promisify } from "node:util";
 import { AriLoopbackProtocolCore } from "../../../../tools/voice-d2-live-provider/ari-loopback-leg.mjs";
 import { ENTITY_ID } from "../asterisk/isolated/staging.mjs";
 import { PINS } from "../asterisk/readiness.mjs";
@@ -28,11 +28,19 @@ import {
 import { pricingSha256 } from "../provider/preflight.mjs";
 import { isolatedSystem } from "./isolated-wiring.mjs";
 import {
+  CANARY_QUESTION,
+  createNativeProviderStageFactory,
   NATIVE_OBSERVER_URL,
   OBSERVER_ENV,
   observerSha256,
+  openNativeReadonlyCall,
+  readProgram,
 } from "./native-readonly.mjs";
-import { createNativeWorkerStageFactory } from "./native-worker-stage.mjs";
+import {
+  createNativeWorkerStageFactory,
+  createWorkerProgramReader,
+} from "./native-worker-stage.mjs";
+import { REVISION_LABEL } from "./resource-readback.mjs";
 import { REQUIRED_STAGE_IDS, runHarness } from "./run-harness.mjs";
 
 const fetchGuard = mock.method(globalThis, "fetch", () =>
@@ -151,8 +159,17 @@ const production = {
   exec_argv: ["--import", NATIVE_OBSERVER_URL],
   entry: "/app/dist/server.js",
   entry_sha256: id("entry"),
+  program_sha256: id("program"),
   observer_sha256: observerSha256(),
   redirects: [],
+};
+
+/** What the approved image holds, read without this Worker. */
+const approvedProgram = {
+  candidateSha,
+  workerImageDigest: `sha256:${id("worker")}`,
+  entrySha256: id("entry"),
+  programSha256: id("program"),
 };
 
 /** A process double that reports like `observeWorker()`. */
@@ -177,6 +194,10 @@ class WorkerDouble extends EventEmitter {
   }
 }
 
+/** Also ends what a failed test still holds. Releasing twice is harmless. */
+const held = [];
+test.after(() => Promise.all(held.map((release) => release())));
+
 /** The stage of one run and what it did to the world outside. */
 function setUp({ run = approved(), worker, options = {}, ...world } = {}) {
   const log = [];
@@ -198,6 +219,11 @@ function setUp({ run = approved(), worker, options = {}, ...world } = {}) {
     readAsteriskInfo: async () => {
       log.push("pbx");
       return world.pbx ?? realPbx;
+    },
+    readWorkerProgram: async (request) => {
+      log.push("program");
+      assert.deepEqual(Object.keys(request), ["signal"]);
+      return Object.hasOwn(world, "program") ? world.program : approvedProgram;
     },
     startWorker(request) {
       log.push("start");
@@ -234,13 +260,22 @@ function setUp({ run = approved(), worker, options = {}, ...world } = {}) {
     log,
     factory,
     ctx: { resources, cancelled: () => world.cancelled ?? false },
-    build: () =>
-      factory({
+    build() {
+      const stage = factory({
         runId,
         candidateSha,
         profile: "native_readonly",
         approvedScope: run.approvedScope,
-      }),
+      });
+      return {
+        ...stage,
+        async acquireResource(ctx) {
+          const resource = await stage.acquireResource(ctx);
+          held.push(() => stage.releaseResource(resource, {}));
+          return resource;
+        },
+      };
+    },
   };
   return setUpResult;
 }
@@ -268,7 +303,12 @@ for (const [name, run] of [
     assert.deepEqual(stage.log, []);
 
     const resource = await built.acquireResource(stage.ctx);
-    assert.deepEqual(stage.log.toSorted(), ["pbx", "platform", "start"]);
+    assert.deepEqual(stage.log.toSorted(), [
+      "pbx",
+      "platform",
+      "program",
+      "start",
+    ]);
     assert.equal(stage.log.at(-1), "start");
     const { request } = stage;
     assert.deepEqual(request.nodeArgs, ["--import", NATIVE_OBSERVER_URL]);
@@ -398,19 +438,209 @@ for (const [name, [reason, run]] of Object.entries(refusedApprovals)) {
   });
 }
 
-test("the window is compared with this host's clock, not the controller's", async () => {
-  const late = Date.parse("2026-01-01T13:00:00.000Z");
-  const reason = "outside_authorization_window";
-  const expired = setUp({ options: { nowMs: () => late } });
-  assert.throws(expired.build, { reason });
+const FROM = Date.parse("2026-01-01T11:00:00.000Z");
+const UNTIL = Date.parse("2026-01-01T13:00:00.000Z");
+const reason = "outside_authorization_window";
 
-  // It can also close while the earlier stages start.
+test("the window is compared with this host's clock, not the controller's", () => {
+  for (const nowMs of [FROM - 1, UNTIL, NaN]) {
+    const stage = setUp({ options: { nowMs: () => nowMs } });
+    assert.throws(stage.build, { reason });
+    assert.deepEqual(stage.log, []);
+  }
+  for (const nowMs of [FROM, UNTIL - 1])
+    assert.ok(setUp({ options: { nowMs: () => nowMs } }).build());
+});
+
+/** The environment is checked at `checkedAt`, and then the Worker starts. */
+async function startAt(startedAt, change = () => {}) {
+  const run = approved();
   let now = NOW;
-  const closing = setUp({ options: { nowMs: () => now } });
-  const built = closing.build();
-  now = late;
-  await assert.rejects(built.acquireResource(closing.ctx), { reason });
-  assert.equal(closing.log.includes("start"), false);
+  const stage = setUp({
+    run,
+    options: {
+      nowMs: () => now,
+      readPlatformRegion: async () => {
+        now = startedAt;
+        change(run);
+        return "us-central1";
+      },
+    },
+  });
+  const built = stage.build();
+  const { child, request } = stage;
+  assert.equal(child ?? request, undefined);
+  return { stage, built };
+}
+
+test("the window that is still open during the checks can be closed when the Worker starts", async () => {
+  const { stage, built } = await startAt(UNTIL);
+  await assert.rejects(built.acquireResource(stage.ctx), {
+    code: "native_worker_refused",
+    reason,
+  });
+  assert.equal(stage.log.includes("start"), false);
+
+  const inTime = await startAt(UNTIL - 1);
+  const resource = await inTime.built.acquireResource(inTime.stage.ctx);
+  assert.equal(inTime.stage.log.at(-1), "start");
+  await inTime.built.releaseResource(resource, {});
+});
+
+test("an approval that is prolonged after its check gives no more time", async () => {
+  const later = new Date(UNTIL + 60_000).toISOString();
+  const { stage, built } = await startAt(UNTIL, ({ approval }) => {
+    approval.request.run.validUntil = later;
+    approval.controller.receipt.run.validUntil = later;
+  });
+  await assert.rejects(built.acquireResource(stage.ctx), { reason });
+  assert.equal(stage.log.includes("start"), false);
+});
+
+test("a scope that is exchanged after its check starts no Worker", async () => {
+  const { stage, built } = await startAt(NOW, ({ approvedScope }) => {
+    approvedScope.executionAuthorization = artifactRef(id("another run"));
+  });
+  await assert.rejects(built.acquireResource(stage.ctx), {
+    reason: "foreign_authorization",
+  });
+  assert.equal(stage.log.includes("start"), false);
+});
+
+test("one approval starts one Worker, whose connections are counted", async () => {
+  const stage = setUp();
+  const built = stage.build();
+  const resource = await built.acquireResource(stage.ctx);
+  await assert.rejects(built.acquireResource(stage.ctx), {
+    reason: "worker_already_started",
+  });
+  assert.equal(stage.log.filter((entry) => entry === "start").length, 1);
+  assert.equal(resource.isRunning(), true);
+  await built.releaseResource(resource, {});
+});
+
+/**
+ * The real worker stage and the real provider stage behind it. Only the caller,
+ * tcpdump and the counts are doubles. The Worker is acquired 1 ms before the
+ * window closes.
+ */
+async function dialAt({ change, scope } = {}) {
+  const run = approved();
+  const clock = { now: UNTIL - 1 };
+  const world = setUp({ run, options: { nowMs: () => clock.now } });
+  const stage = world.build();
+  const logs = mkdtempSync(join(tmpdir(), "voice-native-window-"));
+  const calls = [];
+  const worker = await stage.acquireResource(world.ctx);
+  try {
+    world.ctx.resources.set("worker", worker);
+    const input = {
+      runId,
+      candidateSha,
+      approvedScope: scope ?? run.approvedScope,
+    };
+    const none = Object.fromEntries(
+      [
+        ...["orders", "jobs", "assignments", "tasks"],
+        ...["dispatch", "receipts", "consumed"],
+      ].map((name) => [name, 0]),
+    );
+    const system = {
+      now: () => performance.now(),
+      loadProduct: () => ({
+        loadCallModules: () => ({ effects: async () => none }),
+      }),
+      spawn() {
+        const child = Object.assign(new EventEmitter(), {
+          pid: 1,
+          exitCode: null,
+          signalCode: null,
+          stderr: new EventEmitter(),
+          kill() {
+            child.exitCode = 0;
+            child.emit("exit", 0, null);
+          },
+        });
+        setImmediate(() => {
+          change?.({ clock, run });
+          child.stderr.emit("data", "listening on lo");
+        });
+        return child;
+      },
+    };
+    const parts = {
+      validateCorpus: async () => ({
+        playbackAssets: [
+          {
+            case_id: CANARY_QUESTION.caseId,
+            turn_id: CANARY_QUESTION.turnId,
+            transcoded: { sha256: id("clip") },
+          },
+        ],
+      }),
+      // This caller leaves at once, so a call that is dialled is dropped.
+      createUaCaller: ({ onFrame }) => ({
+        dial() {
+          calls.push("dial");
+          onFrame({ type: "closed" });
+        },
+        hangup: () => calls.push("hangup"),
+        exited: Promise.resolve({ code: 0 }),
+      }),
+    };
+    const current = {
+      settings: { logs },
+      corpus: { manifest: {} },
+      events: [],
+      observer: { exchanges: [] },
+    };
+    const provider = createNativeProviderStageFactory({
+      open: ({ ctx }) =>
+        openNativeReadonlyCall({ ...input, ctx, current, system, parts }),
+    })(input);
+    const failure = await provider.acquireResource(world.ctx).then(
+      () => assert.fail("this caller cannot connect"),
+      ({ code }) => code,
+    );
+    return { failure, calls };
+  } finally {
+    await stage.releaseResource(worker, {});
+    rmSync(logs, { recursive: true, force: true });
+  }
+}
+
+test("the last moment of the window still dials, and the next one does not", async () => {
+  assert.deepEqual(await dialAt(), {
+    failure: "call_dropped",
+    calls: ["dial", "hangup"],
+  });
+  for (const change of [
+    ({ clock }) => (clock.now = UNTIL),
+    ({ clock, run }) => {
+      clock.now = UNTIL;
+      const { request, controller } = run.approval;
+      for (const { validUntil } of [request.run, controller.receipt.run])
+        assert.equal(Date.parse(validUntil), UNTIL);
+      request.run.validUntil = new Date(UNTIL + 60_000).toISOString();
+      controller.receipt.run.validUntil = request.run.validUntil;
+    },
+  ])
+    assert.deepEqual(await dialAt({ change }), {
+      failure: reason,
+      calls: [],
+    });
+});
+
+test("the provider stage dials only for the scope that the Worker was approved for", async () => {
+  const { approvedScope } = approved();
+  for (const scope of [
+    { ...approvedScope, executionAuthorization: artifactRef(id("another")) },
+    { ...approvedScope, model: "gpt-realtime-mini" },
+  ])
+    assert.deepEqual(await dialAt({ scope }), {
+      failure: "foreign_authorization",
+      calls: [],
+    });
 });
 
 const refusedSettings = {
@@ -532,6 +762,41 @@ const refusedEnvironments = {
     "unsupported_platform",
     { region: "europe-west1" },
   ],
+  "an approved image that cannot be read": [
+    "unverified_worker_program",
+    { options: { readWorkerProgram: () => Promise.reject(Error("secret")) } },
+  ],
+  "an approved image that is never read": [
+    "unverified_worker_program",
+    {
+      options: {
+        readWorkerProgram: () => new Promise(() => {}),
+        environmentTimeoutMs: 50,
+      },
+    },
+  ],
+  "no word about the approved image": [
+    "unverified_worker_program",
+    { program: undefined },
+  ],
+  "the program of another image": [
+    "unverified_worker_program",
+    {
+      program: { ...approvedProgram, workerImageDigest: `sha256:${id("api")}` },
+    },
+  ],
+  "the program of another candidate": [
+    "unverified_worker_program",
+    { program: { ...approvedProgram, candidateSha: "cd".repeat(20) } },
+  ],
+  "an approved image without the digest of its entry": [
+    "unverified_worker_program",
+    { program: { ...approvedProgram, entrySha256: undefined } },
+  ],
+  "an approved image without the digest of its program": [
+    "unverified_worker_program",
+    { program: { ...approvedProgram, programSha256: "unknown" } },
+  ],
   "a cancelled run": ["cancelled", { cancelled: true }],
 };
 for (const [name, [reason, world]] of Object.entries(refusedEnvironments)) {
@@ -560,7 +825,22 @@ const wrongWorkers = {
     "injected_worker_command",
     { exec_argv: ["--import", "/double.mjs", ...production.exec_argv] },
   ],
-  "another entry": ["unknown_worker_entry", { entry: "/app/dist/double.js" }],
+  "another entry of the same name": [
+    "unknown_worker_entry",
+    { entry_sha256: id("wrapper"), program_sha256: id("wrapper program") },
+  ],
+  "another module beside its entry": [
+    "changed_worker_program",
+    { program_sha256: id("double") },
+  ],
+  "no digest of its entry": [
+    "unknown_worker_entry",
+    { entry_sha256: undefined },
+  ],
+  "no digest of its program": [
+    "changed_worker_program",
+    { program_sha256: undefined },
+  ],
   "another observer": ["foreign_observer", { observer_sha256: id("other") }],
   "a redirect that its image sets": [
     "redirected_worker",
@@ -593,6 +873,71 @@ for (const [name, worker] of Object.entries({
     assert.equal(await listens(stage.request.env[OBSERVER_ENV.port]), false);
   });
 }
+
+test("the approved program is read from the approved image in a container of its own", async () => {
+  const image = `127.0.0.1:5000/drts-voice-media-worker@${approvedProgram.workerImageDigest}`;
+  const workdir = mkdtempSync(join(tmpdir(), "voice-native-image-"));
+  try {
+    mkdirSync(join(workdir, "dist/providers"), { recursive: true });
+    writeFileSync(join(workdir, "dist/server.js"), "main");
+    writeFileSync(join(workdir, "dist/providers/socket.js"), "socket");
+    const commands = [];
+    const read = (revision) =>
+      createWorkerProgramReader({
+        image,
+        observerSource: "/host/native-readonly.mjs",
+        async command(file, args, { signal }) {
+          assert.equal(file, "docker");
+          assert.equal(signal.aborted, false);
+          commands.push(args);
+          if (args[0] === "image")
+            return {
+              stdout: JSON.stringify([
+                { Config: { Labels: { [REVISION_LABEL]: revision } } },
+              ]),
+            };
+          // The very program of the container, on this host's Node.
+          const at = args.indexOf(image);
+          const observer = new URL("native-readonly.mjs", import.meta.url);
+          return promisify(execFile)(
+            process.execPath,
+            args
+              .slice(at + 1)
+              .map((arg) => arg.replace("/native-readonly.mjs", observer.href)),
+            { cwd: workdir, env: {} },
+          );
+        },
+      })({ signal: AbortSignal.timeout(20_000) });
+    assert.deepEqual(await read(candidateSha), {
+      candidateSha,
+      workerImageDigest: approvedProgram.workerImageDigest,
+      ...readProgram(join(workdir, "dist/server.js")),
+    });
+    assert.deepEqual(commands[0], ["image", "inspect", image]);
+    const run = commands[1];
+    const options = run.slice(0, run.indexOf(image));
+    assert.deepEqual(options, [
+      ...["run", "--rm", "--pull", "never", "--network", "none"],
+      ...["--read-only", "--cap-drop", "ALL"],
+      ...["--security-opt", "no-new-privileges"],
+      ...["--volume", "/host/native-readonly.mjs:/native-readonly.mjs:ro"],
+      ...["--entrypoint", "node"],
+    ]);
+    assert.equal((await read("cd".repeat(20))).candidateSha, "cd".repeat(20));
+  } finally {
+    rmSync(workdir, { recursive: true });
+  }
+  // A tag can move under the run.
+  assert.throws(
+    () =>
+      createWorkerProgramReader({
+        image: "127.0.0.1:5000/drts-voice-media-worker:latest",
+        observerSource: "/host/native-readonly.mjs",
+        command: () => assert.fail("nothing to read"),
+      }),
+    TypeError,
+  );
+});
 
 test("the harness still refuses every live run and calls no native factory", async () => {
   const run = approved();
