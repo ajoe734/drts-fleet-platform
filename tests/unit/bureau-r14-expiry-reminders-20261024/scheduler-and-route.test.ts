@@ -231,8 +231,19 @@ describe("BUREAU-R14: Scheduled Reconciliation Route & Provisioning Scripts", ()
       scopes: ["regulatory:write"],
     });
 
+    const seededPolicy = service
+      .listPolicies()
+      .find((policy) => policy.policyId === "policy-demo-001");
+    expect(seededPolicy).toBeDefined();
+    const firstRunAsOf = new Date(
+      Date.parse(seededPolicy!.endAt) - 21 * 24 * 60 * 60 * 1000,
+    ).toISOString();
+    const secondRunAsOf = new Date(
+      Date.parse(firstRunAsOf) + 60 * 1000,
+    ).toISOString();
+
     const response = await scheduledController.run(
-      { asOf: "2026-12-10T00:00:00.000Z" },
+      { asOf: firstRunAsOf },
       req.identity as never,
       "req-r14-sched-001",
     );
@@ -261,7 +272,7 @@ describe("BUREAU-R14: Scheduled Reconciliation Route & Provisioning Scripts", ()
     const allowedSecond = await guard.canActivate(context2);
     expect(allowedSecond).toBe(true);
     const secondResponse = await scheduledController.run(
-      { asOf: "2026-12-10T00:01:00.000Z" },
+      { asOf: secondRunAsOf },
       req2.identity as never,
       "req-r14-sched-002",
     );
