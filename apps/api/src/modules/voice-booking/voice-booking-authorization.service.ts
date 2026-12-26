@@ -213,6 +213,17 @@ export class VoiceBookingAuthorizationService {
       }
     }
 
+    const inScope = await this.keepOrdersInSessionScope(
+      voiceSessionId,
+      verifiedOrderIds,
+    );
+    if (inScope.length !== verifiedOrderIds.length) {
+      throw new ApiRequestError(
+        403,
+        "VOICE_SCOPE_DENIED",
+        "Bound order is outside the resource scope of this call.",
+      );
+    }
     return verifiedOrderIds[0] ?? null;
   }
 
@@ -320,17 +331,35 @@ export class VoiceBookingAuthorizationService {
       }
     }
 
-    // An order made earlier in the call stays with the scope it names. Here the
-    // call itself proves the ownership, so an order without scope data is kept.
-    if (typeof this.repository.relateOrdersToSessionScope === "function") {
-      const relations = await this.repository.relateOrdersToSessionScope(
-        voiceSessionId,
-        [...orderIds],
-        executor,
-      );
-      return [...orderIds].filter((id) => relations.get(id) !== "foreign");
+    return this.keepOrdersInSessionScope(
+      voiceSessionId,
+      [...orderIds],
+      executor,
+    );
+  }
+
+  /**
+   * Keeps the orders that provably belong to the call's current scope. That the
+   * call itself made an order does not replace this proof.
+   */
+  private async keepOrdersInSessionScope(
+    voiceSessionId: string,
+    orderIds: string[],
+    executor?: VoiceQueryExecutor,
+  ): Promise<string[]> {
+    // Without a database there are no stored orders or scopes to compare.
+    if (
+      typeof this.repository.findOrdersInSessionScope !== "function" ||
+      !this.repository.isEnabled()
+    ) {
+      return orderIds;
     }
-    return [...orderIds];
+    const inScope = await this.repository.findOrdersInSessionScope(
+      voiceSessionId,
+      orderIds,
+      executor,
+    );
+    return orderIds.filter((id) => inScope.has(id));
   }
 
   /**
@@ -655,9 +684,18 @@ export class VoiceBookingAuthorizationService {
       booker: [],
     };
     const seen = new Set<string>();
+    const inSessionScope = new Set(
+      await this.keepOrdersInSessionScope(
+        input.voiceSessionId,
+        candidates.map(({ order }) => order.orderId),
+      ),
+    );
 
     for (const candidate of candidates) {
       const { order } = candidate;
+      if (!inSessionScope.has(order.orderId)) {
+        continue;
+      }
       const createdMs = Date.parse(order.createdAt);
       if (!Number.isFinite(createdMs) || createdMs < createdSinceMs) {
         continue;

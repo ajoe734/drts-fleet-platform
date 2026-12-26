@@ -7,6 +7,7 @@
  * unmocked. Refund fixtures reuse full production migrations and a synthetic
  * PSP. No telephony, model, real geography, real PSP, quota or supply claim.
  */
+import type { Pool } from "pg";
 import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -60,6 +61,20 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
     let paymentOpened = false;
     type Session = Awaited<ReturnType<typeof h.seedSession>>;
     const observations: Array<{ label: string; rows: unknown[] }> = [];
+
+    /** A new order keeps the brand and operating unit of its scope. */
+    async function storesOrigin(db: Pick<Pool, "query">, orderId: unknown) {
+      const { rows } = await db.query(
+        `SELECT o.record->>'brandId' = r.brand_id AS brand,
+           o.record ? 'operatingUnitId' AND o.record->>'operatingUnitId'
+             IS NOT DISTINCT FROM r.operating_unit_id AS operating_unit
+         FROM ops.phase1_owned_orders o JOIN voice.resource_scope r
+           ON r.scope_id::text = o.record->>'resourceScopeId'
+         WHERE o.order_id=$1`,
+        [orderId],
+      );
+      expect(rows).toEqual([{ brand: true, operating_unit: true }]);
+    }
     const outcomes: Array<{
       test: string;
       status: string;
@@ -1142,6 +1157,7 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
               "request_dispatch pending",
             ],
           });
+          await storesOrigin(c.pool, receipt.orderId);
           // The caller can still read the result, and a repeated request adds
           // no second command.
           const rows = await everyRow();
@@ -1454,12 +1470,14 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
       const { event } = await payment.obligation();
       await payment.chargeService.onTripCompleted(event);
       // The payment fixture stores a trip without a voice scope. A grant opens
-      // it only in the scope that the trip itself names.
+      // it only in the scope that the trip itself names, with the origin that a
+      // voice order stores.
       await payment.pool!.query(
         `UPDATE ops.phase1_owned_orders
-         SET record = record || jsonb_build_object('resourceScopeId',$2::text,'tenantId',NULL)
+         SET record = record || jsonb_build_object('resourceScopeId',$2::text,'tenantId',NULL,
+           'brandId',$3::text,'operatingUnitId',NULL)
          WHERE order_id=$1`,
-        [event.orderId, s.scopeId],
+        [event.orderId, s.scopeId, s.brandId],
       );
       const grant = await j.repository.createIdentityGrant({
         grantRef: randomUUID(),
@@ -1856,6 +1874,7 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
       const p = await prepare(s, { mode: "on_demand" });
       const created = await commit(s, p.proposalRef);
       const id = String(created.data.booking_ref);
+      await storesOrigin(h.read(), id);
       const ctx = await authorizedCtx(s);
       const before = await read(
         "order/receipt before reads",

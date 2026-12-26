@@ -2653,13 +2653,19 @@ describe("VOICE-R03-HISTORY-ORDER-AUTH-20261210: historical order authorization 
       order?: Parameters<typeof makeOrder>[0] | null;
       purpose?: string;
       scope?: Record<string, unknown> | null;
-      /** Whether the scope row is as old as the grant, compared in SQL. */
-      scopeUnchanged?: boolean;
+      /** The scope row changed after the order or the grant, compared in SQL. */
+      changedAfter?: "order" | "grant";
+      receiptBrand?: string;
     };
     const brandOnly = {
       resourceScopeId: null,
       bookingQualification: undefined,
       brandId: BRAND_ID,
+    } as unknown as Parameters<typeof makeOrder>[0];
+
+    const origin = {
+      brandId: BRAND_ID,
+      operatingUnitId: null,
     } as unknown as Parameters<typeof makeOrder>[0];
 
     function repositoryOver(stored: Stored) {
@@ -2680,8 +2686,10 @@ describe("VOICE-R03-HISTORY-ORDER-AUTH-20261210: historical order authorization 
             created_at: new Date(),
           });
         if (sql.includes("FROM voice.identity_grant g"))
-          return stored.scopeUnchanged ? rows({ grant_id: "grant-1" }) : rows();
-        if (sql.includes("JOIN voice.resource_scope r"))
+          return stored.changedAfter === "grant"
+            ? rows()
+            : rows({ grant_id: "grant-1" });
+        if (sql.includes("FROM voice.session s"))
           return stored.scope === null
             ? rows()
             : rows({
@@ -2696,7 +2704,12 @@ describe("VOICE-R03-HISTORY-ORDER-AUTH-20261210: historical order authorization 
         if (sql.includes("FROM ops.phase1_owned_orders"))
           return stored.order === null
             ? rows()
-            : rows({ order_id: "ord_hist_1", record: makeOrder(stored.order) });
+            : rows({
+                order_id: "ord_hist_1",
+                record: makeOrder(stored.order),
+                scope_unchanged: stored.changedAfter === undefined,
+                receipt_brand_id: stored.receiptBrand ?? null,
+              });
         throw new Error(sql);
       };
       const repository = new VoiceBookingRepository({
@@ -2720,27 +2733,56 @@ describe("VOICE-R03-HISTORY-ORDER-AUTH-20261210: historical order authorization 
         { scope: { runtime_mapping: { tenantId: "tenant-a" } } },
         false,
       ],
+      ["names a scope that changed later", { changedAfter: "order" }, false],
       [
-        "has the brand of an unchanged scope",
-        { order: brandOnly, scopeUnchanged: true },
-        true,
-      ],
-      ["has the brand of a changed scope", { order: brandOnly }, false],
-      [
-        "has the brand but not the operating unit",
+        "has only the brand of a scope that changed later",
         {
-          order: brandOnly,
-          scope: { operating_unit_id: "unit-b" },
-          scopeUnchanged: true,
+          order: { ...origin, operatingUnitId: undefined } as typeof origin,
+          changedAfter: "order",
         },
         false,
       ],
       [
-        "has no scope data",
-        { order: { ...brandOnly, brandId: null }, scopeUnchanged: true },
+        "has the brand and unit of a scope that changed later",
+        { order: origin, changedAfter: "grant" },
+        true,
+      ],
+      [
+        "has the unit, and its receipt the brand, of a scope that changed later",
+        {
+          order: { ...origin, brandId: null } as typeof origin,
+          receiptBrand: BRAND_ID,
+          changedAfter: "grant",
+        },
+        true,
+      ],
+      [
+        "has a receipt of another brand",
+        { receiptBrand: OTHER_BRAND_ID },
         false,
       ],
-      ["is not stored", { order: null, scopeUnchanged: true }, false],
+      [
+        "names the scope but was made without its operating unit",
+        { order: origin, scope: { operating_unit_id: "unit-b" } },
+        false,
+      ],
+      [
+        "names no scope but has the brand, and the scope changed before the grant",
+        { order: brandOnly, changedAfter: "order" },
+        true,
+      ],
+      [
+        "names no scope but has the brand, and the scope changed after the grant",
+        { order: brandOnly, changedAfter: "grant" },
+        false,
+      ],
+      [
+        "has the brand but not the operating unit",
+        { order: brandOnly, scope: { operating_unit_id: "unit-b" } },
+        false,
+      ],
+      ["has no scope data", { order: { ...brandOnly, brandId: null } }, false],
+      ["is not stored", { order: null }, false],
       ["has a scope that is not active", { scope: null }, false],
     ])("an order that %s", async (_order, stored, allowed) => {
       for (const purpose of ["booking_access", "refund_access"] as const) {

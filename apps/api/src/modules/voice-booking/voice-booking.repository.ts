@@ -417,30 +417,6 @@ export function isOrderWithinVoiceScope(
   );
 }
 
-/**
- * How a stored order relates to a call's resource scope: `named` names that
- * scope, `matched` names none but has its brand, operating unit and tenant,
- * and `foreign` names another scope, brand, operating unit or tenant.
- */
-export type VoiceOrderScopeRelation = "named" | "matched" | "foreign";
-
-function namesOtherVoiceScope(
-  order: OwnedOrderRecord,
-  scope: VoiceHistoricalOrderScope,
-): boolean {
-  const raw = order as unknown as Record<string, unknown>;
-  const pairs: [unknown, unknown][] = [
-    [orderResourceScopeId(order), scope.resourceScopeId],
-    [raw.brandId, scope.brandId],
-    [raw.operatingUnitId, scope.operatingUnitId],
-    [order.tenantId, scope.tenantId],
-  ];
-  return pairs.some(([own, current]) => {
-    const value = nonEmptyString(own);
-    return value !== null && value !== nonEmptyString(current);
-  });
-}
-
 export type VoiceRecordingCheckpointRecord = {
   checkpointId: string;
   callId: string;
@@ -1981,13 +1957,15 @@ export class VoiceBookingRepository {
     const forOrders = grants.filter(opensOrders);
     if (forOrders.length === 0) return grants;
 
-    const relations = await this.relateOrdersToSessionScope(
+    const inScope = await this.findOrdersInSessionScope(
       voiceSessionId,
       forOrders.flatMap((grant) => grant.allowedResourceRefs),
       executor,
     );
+    const namesScope = (orderId: string) =>
+      orderResourceScopeId(inScope.get(orderId)!) !== null;
     const sinceScopeChange = new Set<string>();
-    if ([...relations.values()].includes("matched")) {
+    if (![...inScope.keys()].every(namesScope)) {
       const { rows } = await (
         executor ?? this.requireDatabase()
       ).query<QueryResultRow>(
@@ -2002,13 +1980,11 @@ export class VoiceBookingRepository {
 
     return grants.flatMap((grant) => {
       if (!opensOrders(grant)) return [grant];
-      const allowedResourceRefs = grant.allowedResourceRefs.filter((ref) => {
-        const relation = relations.get(ref);
-        return (
-          relation === "named" ||
-          (relation === "matched" && sinceScopeChange.has(grant.grantId))
-        );
-      });
+      const allowedResourceRefs = grant.allowedResourceRefs.filter(
+        (ref) =>
+          inScope.has(ref) &&
+          (namesScope(ref) || sinceScopeChange.has(grant.grantId)),
+      );
       return allowedResourceRefs.length > 0
         ? [{ ...grant, allowedResourceRefs }]
         : [];
@@ -2016,22 +1992,27 @@ export class VoiceBookingRepository {
   }
 
   /**
-   * Relates the given orders to the call's current resource scope, by the
-   * stored order and scope rows. An order is left out when it is not stored,
-   * when its own data does not settle the question, or while the scope is not
-   * active.
+   * The given orders that provably belong to the call's current resource scope,
+   * by the stored order and scope rows. None does while the scope is not active.
+   *
+   * A scope row can be given to another brand, operating unit or tenant under
+   * the same id, so an order that names it has to prove what the row was when
+   * the order was made: by its own brand and operating unit, or its receipt for
+   * the brand. For an order without them, the row must not have changed since
+   * (order times are in milliseconds). An order that names no scope has to match
+   * by its own data alone.
    *
    * In a transaction the scope stays locked against changes until commit. The
    * order row is not locked here: it is the last lock of the fixed order (SD
    * §7.1), and the commit compares the order version under that lock.
    */
-  async relateOrdersToSessionScope(
+  async findOrdersInSessionScope(
     voiceSessionId: string,
     orderIds: readonly string[],
     executor?: VoiceQueryExecutor,
-  ): Promise<Map<string, VoiceOrderScopeRelation>> {
-    const relations = new Map<string, VoiceOrderScopeRelation>();
-    if (!this.isEnabled() || orderIds.length === 0) return relations;
+  ): Promise<Map<string, OwnedOrderRecord>> {
+    const inScope = new Map<string, OwnedOrderRecord>();
+    if (!this.isEnabled() || orderIds.length === 0) return inScope;
     const db = executor ?? this.requireDatabase();
     const scopes = await db.query<VoiceResourceScopeRow>(
       `SELECT r.* FROM voice.session s
@@ -2041,7 +2022,7 @@ export class VoiceBookingRepository {
        }`,
       [voiceSessionId],
     );
-    if (!scopes.rows[0]) return relations;
+    if (!scopes.rows[0]) return inScope;
     const row = mapResourceScopeRow(scopes.rows[0]);
     const scope: VoiceHistoricalOrderScope = {
       resourceScopeId: row.scopeId,
@@ -2050,23 +2031,41 @@ export class VoiceBookingRepository {
       tenantId: extractTenantIdFromRuntimeMapping(row.runtimeMapping),
     };
     const orders = await db.query<
-      QueryResultRow & { record: OwnedOrderRecord }
-    >(
-      `SELECT order_id, record FROM ops.phase1_owned_orders
-       WHERE order_id = ANY($1)`,
-      [[...new Set(orderIds)]],
-    );
-    for (const { order_id, record } of orders.rows) {
-      if (isOrderWithinVoiceScope(record, scope)) {
-        relations.set(
-          String(order_id),
-          orderResourceScopeId(record) !== null ? "named" : "matched",
-        );
-      } else if (namesOtherVoiceScope(record, scope)) {
-        relations.set(String(order_id), "foreign");
+      QueryResultRow & {
+        record: OwnedOrderRecord;
+        receipt_brand_id: string | null;
+        scope_unchanged: boolean;
       }
+    >(
+      `SELECT o.order_id, o.record, c.brand_id AS receipt_brand_id,
+              date_trunc('milliseconds', r.updated_at) <= o.created_at AS scope_unchanged
+       FROM ops.phase1_owned_orders o
+       JOIN voice.resource_scope r ON r.scope_id = $2
+       LEFT JOIN voice.command_receipt c ON c.order_id = o.order_id
+         AND c.command_id = CASE
+           WHEN o.record->>'commandId' ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+           THEN (o.record->>'commandId')::uuid END
+       WHERE o.order_id = ANY($1)`,
+      [[...new Set(orderIds)], scope.resourceScopeId],
+    );
+    for (const { order_id, record, ...origin } of orders.rows) {
+      if (!isOrderWithinVoiceScope(record, scope)) continue;
+      if (orderResourceScopeId(record) !== null) {
+        const own = record as unknown as Record<string, unknown>;
+        const brandId = nonEmptyString(own.brandId) ?? origin.receipt_brand_id;
+        const statesUnit = own.operatingUnitId !== undefined;
+        if (
+          (brandId !== null && brandId !== scope.brandId) ||
+          (statesUnit &&
+            nonEmptyString(own.operatingUnitId) !==
+              nonEmptyString(scope.operatingUnitId)) ||
+          (!origin.scope_unchanged && (brandId === null || !statesUnit))
+        )
+          continue;
+      }
+      inScope.set(String(order_id), record);
     }
-    return relations;
+    return inScope;
   }
 
   async findLocationTaskByRef(
