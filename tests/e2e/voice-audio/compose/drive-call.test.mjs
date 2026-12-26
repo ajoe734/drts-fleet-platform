@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { encodeRtpPacket } from "../sip-to-llm-sim/sip-rtp-ua.mjs";
 import { ENTITY_ID } from "../asterisk/isolated/staging.mjs";
-import { packetProfile, checkBridge } from "./drive-call.mjs";
+import { digestBytes } from "../evidence/format.mjs";
+import { packetProfile, checkBridge, bookingReadback } from "./drive-call.mjs";
 
 function packets({
   codec = "PCMU/8000",
@@ -88,4 +89,197 @@ test("Stasis and both sides of a single ExternalMedia bridge must identify this 
   );
   events.at(-1).bridge.id = "foreign";
   assert.throws(() => checkBridge(events, "dialog"), /unbound_bridge/u);
+});
+
+// Synthetic boundary rows. The isolated runner uses C04's own SQL readers.
+function exampleBooking() {
+  const slot = {
+    voice_session_id: "session",
+    call_id: "call",
+    confirmation_id: "id",
+    proposal_ref: "ref",
+    readback_playback_id: "play",
+    armed_after_playback_seq: "3",
+    playback_generation: 4,
+    effect: "create_booking",
+    timing: "on_demand",
+    route_matches: true,
+    state: "awaiting_answer",
+  };
+  const armed = {
+    session: "session",
+    confirmation: "id",
+    sequence: 3,
+    generation: 4,
+  };
+  const answer = {
+    ...armed,
+    decision: "confirm",
+    receivedFrames: 12,
+    firstInputEpoch: 2,
+    principalId: "principal",
+    sourceUtteranceRefs: ["caller"],
+    hangup: { voiceSessionId: "session", pbxCarrierLegId: "leg" },
+  };
+  const tools = { events: [], failures: [] };
+  const append = (toolName) => {
+    const shared = {
+      atMs: tools.events.length,
+      sessionIdHash: "connection",
+      toolCallIdHash: String(tools.events.length),
+    };
+    tools.events.push(
+      { ...shared, kind: "tool_call", toolName },
+      { ...shared, kind: "tool_output" },
+    );
+  };
+  ["resolve_location", "prepare_booking", "present_confirmation"].forEach(
+    append,
+  );
+  const counts = {};
+  const fill = (n) => {
+    for (const key of [
+      "orders",
+      "jobs",
+      "assignments",
+      "tasks",
+      "dispatch",
+      "receipts",
+      "consumed",
+    ])
+      counts[key] = n;
+  };
+  fill(0);
+  const store = {
+    readSlot: async (run, fixture, channel, confirmation) => {
+      assert.equal(channel, "channel");
+      assert.equal(
+        confirmation,
+        slot.state === "awaiting_answer" ? undefined : "id",
+      );
+      return slot;
+    },
+    capturePresentation: async (run, row, binding) => {
+      assert.equal(row.state, "awaiting_answer");
+      assert.equal(binding, armed);
+      return {
+        callId: "call",
+        playbackId: "play",
+        playbackSequence: 3,
+        playbackGeneration: 4,
+        armedAtInputEpoch: 1,
+        proposal: { proposalRef: "ref" },
+      };
+    },
+    effects: async () => counts,
+    readSettlement: async () => ({
+      legId: "leg",
+      report: {
+        session_open: false,
+        order_bound: true,
+        dispatch: "completed",
+        recording: "completed",
+      },
+    }),
+    offered: async (run, fixture, row, presentation) => {
+      assert.equal(presentation.playbackId, "play");
+      assert.deepEqual(presentation.sourceUtteranceRefs, ["caller"]);
+      return {
+        order_sha256: digestBytes("order"),
+        job_sha256: digestBytes("job"),
+        confirmation_sha256: digestBytes("id"),
+        task_sha256: digestBytes("task"),
+        assignment_sha256: digestBytes("assignment"),
+      };
+    },
+  };
+  const readback = bookingReadback({}, {}, store, tools);
+  return {
+    slot,
+    answer,
+    tools,
+    counts,
+    readback,
+    present: () => readback.beforeAnswer("channel", armed),
+    confirm: () => {
+      append("respond_to_confirmation");
+      fill(1);
+      Object.assign(slot, {
+        decision: "confirm",
+        state: "consumed",
+        receipt_status: "succeeded",
+        order_id: "order",
+        job_id: "job",
+      });
+    },
+    reject: () => {
+      append("respond_to_confirmation");
+      answer.decision = "reject";
+      Object.assign(slot, {
+        decision: "reject",
+        state: "invalidated",
+        confirmation_state: "invalidated",
+      });
+    },
+  };
+}
+
+test("C04 reads the original presentation and the same confirmed receipt through dispatch", async () => {
+  const b = exampleBooking();
+  await b.present();
+  b.confirm();
+  assert.deepEqual(await b.readback.booking(b.answer), { status: "passed" });
+  assert.deepEqual(await b.readback.dispatch(), { status: "passed" });
+  b.slot.job_id = "another";
+  await assert.rejects(b.readback.dispatch(), /dispatch_mismatch/u);
+});
+
+test("C04 rejects a missing query, crossed tool outputs, a premature write or a stale answer", async () => {
+  for (const corrupt of [
+    (b) => b.tools.events.splice(0, 2),
+    (b) => (b.tools.events[1].sessionIdHash = "foreign"),
+    (b) => b.counts.orders++,
+    (b) => delete b.counts.receipts,
+  ]) {
+    const b = exampleBooking();
+    corrupt(b);
+    await assert.rejects(b.present());
+  }
+  for (const corrupt of [
+    (b) => (b.answer.firstInputEpoch = 1),
+    (b) => (b.answer.receivedFrames = 0),
+    (b) => b.slot.playback_generation++,
+    (b) => (b.slot.proposal_ref = "other"),
+    (b) => (b.slot.decision = "reject"),
+    (b) => b.counts.tasks++,
+    (b) => b.counts.orders++,
+  ]) {
+    const b = exampleBooking();
+    await b.present();
+    b.confirm();
+    corrupt(b);
+    await assert.rejects(b.readback.booking(b.answer));
+  }
+  const b = exampleBooking();
+  b.counts.receipts++;
+  await assert.rejects(b.readback.booking(), /unexpected_booking/u);
+});
+
+test("a refusal requires the invalidated slot and zero effects, and cannot grant dispatch credit", async () => {
+  const b = exampleBooking();
+  await b.present();
+  b.reject();
+  assert.deepEqual(await b.readback.booking(b.answer), {
+    status: "blocked",
+    reason: "booking_rejected",
+  });
+  assert.deepEqual(await b.readback.dispatch(), {
+    status: "blocked",
+    reason: "missing_booking_receipt",
+  });
+  for (const key of Object.keys(b.counts)) {
+    b.counts[key] = 1;
+    await assert.rejects(b.readback.booking(b.answer), /unexpected_booking/u);
+    b.counts[key] = 0;
+  }
 });
