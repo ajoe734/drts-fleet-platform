@@ -132,6 +132,11 @@ async function runFormalRefusal(
   run: VoiceAudioDatabaseRun,
   fixture: VoiceAudioFixture,
   admission: Awaited<ReturnType<typeof admitSyntheticCall>>,
+  options?: {
+    beforeClose?: (
+      session: Awaited<ReturnType<VoiceSessionService["getSession"]>>,
+    ) => Promise<void>;
+  },
 ) {
   const { database } = run;
   const { sessionId } = admission;
@@ -357,6 +362,9 @@ async function runFormalRefusal(
   });
 
   const current = await sessionService.getSession(sessionId);
+  if (options?.beforeClose) {
+    await options.beforeClose(current);
+  }
   const legId = admission.carrierLegId;
   if (!legId) throw new Error("Admission did not create a carrier leg");
   await sessionService.closeSessionWithFinalizeRecording({
@@ -498,6 +506,8 @@ describe.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
           expect(consentOutcome.postCall.dispatchAcceptanceEligible).toBe(true);
           expect(consentOutcome.postCall.savedBeforeSession).toBe(true);
           expect(consentOutcome.postCall.sessionMatched).toBe(true);
+          expect(consentOutcome.postCall.callEnded).toBe(true);
+          expect(consentOutcome.postCall.controlsVerified).toBe(true);
           expect(consentOutcome.postCall.reasons).toEqual([]);
           expect(consentOutcome.postCall.controls).toEqual({
             own: {
@@ -613,6 +623,28 @@ describe.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
             refusalRun,
             refusalFixture,
             refusalAdmission,
+            {
+              beforeClose: async (openSession) => {
+                // Finding (2): verifying while voice.session is still open must fail with call_not_ended.
+                const midCall = await verifyPostCallDispatchIsolation({
+                  run: refusalRun,
+                  handle: refusalPre.handle,
+                  candidateSha: CANDIDATE_SHA,
+                  call: {
+                    callBinding: refusalCallBinding,
+                    voiceSessionId: openSession.voiceSessionId,
+                    callId: openSession.callId,
+                    providerCallId: openSession.providerCallId,
+                  },
+                  expectedOutcome: "refusal",
+                  otherFixture: consentFixture,
+                });
+                expect(midCall.passed).toBe(false);
+                expect(midCall.callEnded).toBe(false);
+                expect(midCall.dispatchAcceptanceEligible).toBe(false);
+                expect(midCall.reasons).toContain("call_not_ended");
+              },
+            },
           );
           const refusalPost = await verifyPostCallDispatchIsolation({
             run: refusalRun,
@@ -629,6 +661,8 @@ describe.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
             publicReceiptPath: join(dir, "refusal-postcall.json"),
           });
           expect(refusalPost.passed).toBe(true);
+          expect(refusalPost.callEnded).toBe(true);
+          expect(refusalPost.controlsVerified).toBe(true);
           expect(refusalPost.verdict).toBe("verified_refusal_no_dispatch");
           expect(refusalPost.dispatchAcceptanceEligible).toBe(false);
           expect(refusalPost.controls.own).toEqual({
@@ -651,6 +685,46 @@ describe.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
             "zero_dispatch_not_acceptance",
           );
 
+          // Finding (3): refusal with non-null CRM linked_order_id must fail.
+          const origRefusalCrm = await refusalRun.database.query<{
+            record: unknown;
+          }>("SELECT record FROM crm.phase1_call_sessions WHERE call_id = $1", [
+            refusalSession.callId,
+          ]);
+          try {
+            await refusalRun.database.query(
+              `UPDATE crm.phase1_call_sessions
+                  SET record = jsonb_set(record, '{linkedOrderId}', '"unexpected-refusal-order"'::jsonb)
+                WHERE call_id = $1`,
+              [refusalSession.callId],
+            );
+            const badRefusalLink = await verifyPostCallDispatchIsolation({
+              run: refusalRun,
+              handle: refusalPre.handle,
+              candidateSha: CANDIDATE_SHA,
+              call: {
+                callBinding: refusalCallBinding,
+                voiceSessionId: refusalSession.voiceSessionId,
+                callId: refusalSession.callId,
+                providerCallId: refusalSession.providerCallId,
+              },
+              expectedOutcome: "refusal",
+              otherFixture: consentFixture,
+            });
+            expect(badRefusalLink.passed).toBe(false);
+            expect(badRefusalLink.reasons).toContain(
+              "crm_order_linkage_mismatch",
+            );
+          } finally {
+            await refusalRun.database.query(
+              `UPDATE crm.phase1_call_sessions SET record = $2::jsonb WHERE call_id = $1`,
+              [
+                refusalSession.callId,
+                JSON.stringify(origRefusalCrm.rows[0]!.record),
+              ],
+            );
+          }
+
           // Treating zero-dispatch refusal DB as consent must fail.
           const zeroAsConsent = await verifyPostCallDispatchIsolation({
             run: refusalRun,
@@ -665,6 +739,7 @@ describe.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
               dispatchJobId: "nonexistent-job",
             },
             expectedOutcome: "consent",
+            otherFixture: consentFixture,
           });
           expect(zeroAsConsent.passed).toBe(false);
           expect(zeroAsConsent.reasons).toContain(
@@ -688,6 +763,7 @@ describe.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
               dispatchJobId: consentLinked.dispatch_job_id,
             },
             expectedOutcome: "consent",
+            otherFixture: consentFixture,
           });
           expect(swappedDb.passed).toBe(false);
           expect(swappedDb.reasons).toEqual(
@@ -730,6 +806,7 @@ describe.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
               dispatchJobId: consentLinked.dispatch_job_id,
             },
             expectedOutcome: "consent",
+            otherFixture: refusalFixture,
           });
           expect(tampered.passed).toBe(false);
           expect(tampered.reasons).toContain("allowlist_hash_mismatch");
@@ -756,6 +833,7 @@ describe.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
               dispatchJobId: consentLinked.dispatch_job_id,
             },
             expectedOutcome: "consent",
+            otherFixture: refusalFixture,
           });
           expect(lateResult.passed).toBe(false);
           expect(lateResult.savedBeforeSession).toBe(false);
@@ -797,7 +875,7 @@ describe.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
             },
           );
 
-          const verifyConsent = () =>
+          const verifyConsent = (otherFixture?: VoiceAudioFixture) =>
             verifyPostCallDispatchIsolation({
               run: consentRun,
               handle: {
@@ -807,10 +885,139 @@ describe.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
               candidateSha: CANDIDATE_SHA,
               call: consentCall,
               expectedOutcome: "consent",
+              ...(otherFixture !== undefined ? { otherFixture } : {}),
             });
 
-          // Baseline clean pass.
-          expect((await verifyConsent()).passed).toBe(true);
+          // Baseline clean pass with disjoint peer fixture.
+          expect((await verifyConsent(refusalFixture)).passed).toBe(true);
+
+          // Finding (1): omitting peer fixture must reject on real migrated PostGIS.
+          const noPeer = await verifyConsent();
+          expect(noPeer.passed).toBe(false);
+          expect(noPeer.controlsVerified).toBe(false);
+          expect(noPeer.controls).toBeNull();
+          expect(noPeer.dispatchAcceptanceEligible).toBe(false);
+          expect(noPeer.reasons).toContain("missing_peer_fixture");
+          expect(() => assertDispatchIsolationAcceptance(noPeer)).toThrow(
+            "missing_peer_fixture",
+          );
+
+          // Finding (2): active voice.session or non-contract CRM status must reject.
+          try {
+            await consentRun.database.query(
+              `UPDATE voice.session SET dialog_state = 'awaiting_dispatch', media_state = 'active' WHERE voice_session_id = $1`,
+              [consentLinked.voice_session_id],
+            );
+            const activeSession = await verifyConsent(refusalFixture);
+            expect(activeSession.passed).toBe(false);
+            expect(activeSession.callEnded).toBe(false);
+            expect(activeSession.dispatchAcceptanceEligible).toBe(false);
+            expect(activeSession.reasons).toContain("call_not_ended");
+            expect(() =>
+              assertDispatchIsolationAcceptance(activeSession),
+            ).toThrow("call_not_ended");
+          } finally {
+            await consentRun.database.query(
+              `UPDATE voice.session SET dialog_state = 'closed', media_state = 'ended' WHERE voice_session_id = $1`,
+              [consentLinked.voice_session_id],
+            );
+          }
+
+          const origConsentCrm = await consentRun.database.query<{
+            status: string;
+            record: unknown;
+          }>(
+            "SELECT status, record FROM crm.phase1_call_sessions WHERE call_id = $1",
+            [consentLinked.call_id],
+          );
+          try {
+            await consentRun.database.query(
+              `UPDATE crm.phase1_call_sessions
+                  SET status = 'in_progress',
+                      record = jsonb_set(record, '{status}', '"in_progress"'::jsonb)
+                WHERE call_id = $1`,
+              [consentLinked.call_id],
+            );
+            const badCrmStatus = await verifyConsent(refusalFixture);
+            expect(badCrmStatus.passed).toBe(false);
+            expect(badCrmStatus.callEnded).toBe(false);
+            expect(badCrmStatus.reasons).toContain("call_not_ended");
+          } finally {
+            await consentRun.database.query(
+              `UPDATE crm.phase1_call_sessions SET status = $2, record = $3::jsonb WHERE call_id = $1`,
+              [
+                consentLinked.call_id,
+                origConsentCrm.rows[0]!.status,
+                JSON.stringify(origConsentCrm.rows[0]!.record),
+              ],
+            );
+          }
+
+          // Finding (3): V0088 generated linked_order_id & voice_session_id validation on real PostGIS.
+          try {
+            // Contradictory generated linked_order_id must fail.
+            await consentRun.database.query(
+              `UPDATE crm.phase1_call_sessions
+                  SET record = jsonb_set(record, '{linkedOrderId}', '"foreign-order-1"'::jsonb)
+                WHERE call_id = $1`,
+              [consentLinked.call_id],
+            );
+            const genBadOrder = await consentRun.database.query<{
+              linked_order_id: string | null;
+            }>(
+              "SELECT linked_order_id FROM crm.phase1_call_sessions WHERE call_id = $1",
+              [consentLinked.call_id],
+            );
+            expect(genBadOrder.rows[0]!.linked_order_id).toBe(
+              "foreign-order-1",
+            );
+            const contradictoryOrder = await verifyConsent(refusalFixture);
+            expect(contradictoryOrder.passed).toBe(false);
+            expect(contradictoryOrder.reasons).toContain(
+              "crm_order_linkage_mismatch",
+            );
+
+            // Matching generated linked_order_id must pass.
+            await consentRun.database.query(
+              `UPDATE crm.phase1_call_sessions
+                  SET record = jsonb_set(record, '{linkedOrderId}', to_jsonb($2::text))
+                WHERE call_id = $1`,
+              [consentLinked.call_id, consentLinked.order_id],
+            );
+            const matchedOrder = await verifyConsent(refusalFixture);
+            expect(matchedOrder.passed).toBe(true);
+            expect(matchedOrder.dispatchAcceptanceEligible).toBe(true);
+
+            // Clearing record.voiceSessionId sets generated voice_session_id IS NULL (FK-safe) and must fail.
+            await consentRun.database.query(
+              `UPDATE crm.phase1_call_sessions
+                  SET record = record - 'voiceSessionId'
+                WHERE call_id = $1`,
+              [consentLinked.call_id],
+            );
+            const genNullSession = await consentRun.database.query<{
+              voice_session_id: string | null;
+            }>(
+              "SELECT voice_session_id::text AS voice_session_id FROM crm.phase1_call_sessions WHERE call_id = $1",
+              [consentLinked.call_id],
+            );
+            expect(genNullSession.rows[0]!.voice_session_id).toBeNull();
+            const missingVoiceSession = await verifyConsent(refusalFixture);
+            expect(missingVoiceSession.passed).toBe(false);
+            expect(missingVoiceSession.sessionMatched).toBe(false);
+            expect(missingVoiceSession.reasons).toContain(
+              "cross_call_mismatch",
+            );
+          } finally {
+            await consentRun.database.query(
+              `UPDATE crm.phase1_call_sessions SET status = $2, record = $3::jsonb WHERE call_id = $1`,
+              [
+                consentLinked.call_id,
+                origConsentCrm.rows[0]!.status,
+                JSON.stringify(origConsentCrm.rows[0]!.record),
+              ],
+            );
+          }
 
           // 1. Direct row edit: task driverId swapped -> outsideDriver === 1.
           const origTask = await consentRun.database.query<{ record: unknown }>(
@@ -821,7 +1028,7 @@ describe.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
               `UPDATE ops.phase1_driver_tasks
                   SET record = jsonb_set(record, '{driverId}', '"foreign-driver"'::jsonb)`,
             );
-            const res = await verifyConsent();
+            const res = await verifyConsent(refusalFixture);
             expect(res.passed).toBe(false);
             expect(res.counts.outsideDriver).toBe(1);
             expect(res.reasons).toContain("outside_driver_detected");
@@ -841,7 +1048,7 @@ describe.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
               `UPDATE ops.phase1_owned_orders
                   SET record = (record - 'resourceScopeId') #- '{bookingQualification,resourceScopeId}'`,
             );
-            const res = await verifyConsent();
+            const res = await verifyConsent(refusalFixture);
             expect(res.passed).toBe(false);
             expect(res.counts.outsideScope).toBe(2);
             expect(res.anomalies.missingOrderScope).toBe(1);
@@ -859,7 +1066,7 @@ describe.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
               `UPDATE ops.phase1_owned_orders
                   SET record = jsonb_set(record, '{resourceScopeId}', '"conflicting-scope"'::jsonb)`,
             );
-            const res = await verifyConsent();
+            const res = await verifyConsent(refusalFixture);
             expect(res.passed).toBe(false);
             expect(res.counts.outsideScope).toBe(2);
             expect(res.anomalies.conflictingOrderFields).toBe(1);
@@ -877,7 +1084,7 @@ describe.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
               `INSERT INTO ops.phase1_dispatch_jobs (dispatch_job_id, order_id, status, created_at, updated_at, record)
                VALUES ('orphan-job-1', 'missing-order-1', 'matching', now(), now(), '{"dispatchJobId":"orphan-job-1","orderId":"missing-order-1"}'::jsonb)`,
             );
-            const res = await verifyConsent();
+            const res = await verifyConsent(refusalFixture);
             expect(res.passed).toBe(false);
             expect(res.anomalies.orphanJobs).toBe(1);
             expect(res.counts.outsideScope).toBeGreaterThanOrEqual(1);
@@ -894,7 +1101,7 @@ describe.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
               `INSERT INTO reg.phase1_registry_drivers (driver_id, full_name, work_state, licenses_valid, updated_at, record)
                VALUES ('foreign-driver-1', 'Foreign', 'offline', false, now(), '{"driverId":"foreign-driver-1"}'::jsonb)`,
             );
-            const res = await verifyConsent();
+            const res = await verifyConsent(refusalFixture);
             expect(res.passed).toBe(false);
             expect(res.counts.totalDrivers).toBe(2);
             expect(res.counts.otherDrivers).toBe(1);
@@ -906,7 +1113,7 @@ describe.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
           }
 
           // After all restores, baseline still passes untouched.
-          expect((await verifyConsent()).passed).toBe(true);
+          expect((await verifyConsent(refusalFixture)).passed).toBe(true);
         });
       });
     }, 480_000);

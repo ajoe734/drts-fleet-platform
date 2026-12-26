@@ -71,10 +71,17 @@ export const DISPATCH_ISOLATION_SQL = deepFreeze({
        provider_call_id,
        resource_scope_id::text AS resource_scope_id,
        line_binding_id::text AS line_binding_id,
+       dialog_state,
+       media_state,
        (extract(epoch FROM created_at) * 1000000)::bigint::text AS created_at_epoch_us
   FROM voice.session`,
   crmCallSessions: `SELECT call_id,
        status,
+       record->>'status' AS record_status,
+       linked_order_id,
+       record->>'linkedOrderId' AS record_linked_order_id,
+       voice_session_id::text AS voice_session_id,
+       record->>'voiceSessionId' AS record_voice_session_id,
        record->>'callId' AS record_call_id
   FROM crm.phase1_call_sessions`,
   resourceScopes: `SELECT scope_id::text AS scope_id,
@@ -1180,6 +1187,7 @@ function summarizeControl(evaluation) {
 
 function matchesControlExpected(actual, expected) {
   return (
+    isPlainObject(actual) &&
     actual.orders === expected.orders &&
     actual.jobs === expected.jobs &&
     actual.assignments === expected.assignments &&
@@ -1190,6 +1198,81 @@ function matchesControlExpected(actual, expected) {
     actual.otherScopes === expected.otherScopes &&
     actual.otherDrivers === expected.otherDrivers &&
     actual.otherVehicles === expected.otherVehicles
+  );
+}
+
+function normalizeOptionalCrmField(columnValue, recordValue) {
+  const colPresent = columnValue !== null && columnValue !== undefined;
+  const recPresent = recordValue !== null && recordValue !== undefined;
+  if (!colPresent && !recPresent) {
+    return { present: false, valid: true, value: null };
+  }
+  if (
+    colPresent !== recPresent ||
+    !isExactNonEmptyString(columnValue) ||
+    columnValue !== recordValue
+  ) {
+    return { present: true, valid: false, value: null };
+  }
+  return { present: true, valid: true, value: columnValue };
+}
+
+function matchesFullControlMatrix(controls, expectedOutcome) {
+  if (!isPlainObject(controls)) return false;
+  const base =
+    expectedOutcome === "consent"
+      ? {
+          orders: 1,
+          jobs: 1,
+          assignments: 1,
+          tasks: 1,
+          outsideScope: 0,
+          outsideDriver: 0,
+          outsideVehicle: 0,
+          otherScopes: 0,
+          otherDrivers: 0,
+          otherVehicles: 0,
+        }
+      : {
+          orders: 0,
+          jobs: 0,
+          assignments: 0,
+          tasks: 0,
+          outsideScope: 0,
+          outsideDriver: 0,
+          outsideVehicle: 0,
+          otherScopes: 0,
+          otherDrivers: 0,
+          otherVehicles: 0,
+        };
+  const dScope = expectedOutcome === "consent" ? 4 : 0;
+  const dPair = expectedOutcome === "consent" ? 2 : 0;
+  return (
+    matchesControlExpected(controls.own, base) &&
+    matchesControlExpected(controls.swapScope, {
+      ...base,
+      outsideScope: dScope,
+      otherScopes: 1,
+    }) &&
+    matchesControlExpected(controls.swapDriver, {
+      ...base,
+      outsideDriver: dPair,
+      otherDrivers: 1,
+    }) &&
+    matchesControlExpected(controls.swapVehicle, {
+      ...base,
+      outsideVehicle: dPair,
+      otherVehicles: 1,
+    }) &&
+    matchesControlExpected(controls.swapAll, {
+      ...base,
+      outsideScope: dScope,
+      outsideDriver: dPair,
+      outsideVehicle: dPair,
+      otherScopes: 1,
+      otherDrivers: 1,
+      otherVehicles: 1,
+    })
   );
 }
 
@@ -1333,8 +1416,10 @@ export async function verifyPostCallDispatchIsolation({
   let savedBeforeSession = false;
   let sessionCreatedAtEpochUs = null;
   let sessionMatched = false;
+  let callEnded = false;
+  let controlsVerified = false;
 
-  // 3. Session & CRM call identity + strict timing check.
+  // 3. Session & CRM call identity + strict timing & post-hangup checks.
   if (snapshot.sessions.length !== 1) {
     addReason("unexpected_session_count");
   }
@@ -1357,14 +1442,60 @@ export async function verifyPostCallDispatchIsolation({
     }
 
     const crm = snapshot.crmCallSessions[0];
+    const hasSingleCrm = snapshot.crmCallSessions.length === 1;
+    const sessionEnded =
+      session?.dialog_state === "closed" && session?.media_state === "ended";
+    const crmStatusAllowed =
+      hasSingleCrm && (crm?.status === "closed" || crm?.status === "active");
+    const crmStatusConsistent =
+      crmStatusAllowed && crm?.record_status === crm?.status;
+    callEnded = sessionEnded && crmStatusConsistent;
+    if (!sessionEnded || (hasSingleCrm && !crmStatusAllowed)) {
+      addReason("call_not_ended");
+    }
+    if (
+      hasSingleCrm &&
+      crmStatusAllowed &&
+      crm?.record_status !== crm?.status
+    ) {
+      addReason("conflicting_field_detected");
+    }
+
     const callFieldsOk =
       isExactNonEmptyString(call.voiceSessionId) &&
       isExactNonEmptyString(call.callId) &&
       isExactNonEmptyString(call.providerCallId);
+    const crmVoiceSession = normalizeOptionalCrmField(
+      crm?.voice_session_id,
+      crm?.record_voice_session_id,
+    );
+    const crmVoiceSessionOk =
+      crmVoiceSession.present &&
+      crmVoiceSession.valid &&
+      crmVoiceSession.value === call.voiceSessionId;
     const crmOk =
-      snapshot.crmCallSessions.length === 1 &&
+      hasSingleCrm &&
       crm?.call_id === call.callId &&
-      crm?.record_call_id === call.callId;
+      crm?.record_call_id === call.callId &&
+      crmVoiceSessionOk;
+
+    if (hasSingleCrm) {
+      const crmLinkedOrder = normalizeOptionalCrmField(
+        crm?.linked_order_id,
+        crm?.record_linked_order_id,
+      );
+      const crmLinkedOrderOk =
+        expectedOutcome === "consent"
+          ? !crmLinkedOrder.present ||
+            (crmLinkedOrder.valid &&
+              isExactNonEmptyString(call.orderId) &&
+              crmLinkedOrder.value === call.orderId)
+          : !crmLinkedOrder.present;
+      if (!crmLinkedOrderOk) {
+        addReason("crm_order_linkage_mismatch");
+      }
+    }
+
     const providerOk =
       !frozen ||
       ((frozen.providerAccountId === null ||
@@ -1384,6 +1515,10 @@ export async function verifyPostCallDispatchIsolation({
     if (!sessionMatched) {
       addReason("cross_call_mismatch");
     }
+  }
+
+  if (otherFixture === undefined || otherFixture === null) {
+    addReason("missing_peer_fixture");
   }
 
   // 4. Full-table unfiltered evaluation against frozen pre-call allowlist.
@@ -1518,8 +1653,8 @@ export async function verifyPostCallDispatchIsolation({
       addReason("order_linkage_mismatch");
     }
 
-    // 5. Optional control matrix with a strictly disjoint peer seed.
-    if (otherFixture !== undefined) {
+    // 5. Mandatory control matrix with a strictly disjoint peer seed.
+    if (otherFixture !== undefined && otherFixture !== null) {
       const otherValid =
         isPlainObject(otherFixture) &&
         isExactNonEmptyString(otherFixture.runId) &&
@@ -1564,62 +1699,9 @@ export async function verifyPostCallDispatchIsolation({
         );
         controls = { own, swapScope, swapDriver, swapVehicle, swapAll };
 
-        const base =
-          expectedOutcome === "consent"
-            ? {
-                orders: 1,
-                jobs: 1,
-                assignments: 1,
-                tasks: 1,
-                outsideScope: 0,
-                outsideDriver: 0,
-                outsideVehicle: 0,
-                otherScopes: 0,
-                otherDrivers: 0,
-                otherVehicles: 0,
-              }
-            : {
-                orders: 0,
-                jobs: 0,
-                assignments: 0,
-                tasks: 0,
-                outsideScope: 0,
-                outsideDriver: 0,
-                outsideVehicle: 0,
-                otherScopes: 0,
-                otherDrivers: 0,
-                otherVehicles: 0,
-              };
-        const dScope = expectedOutcome === "consent" ? 4 : 0;
-        const dPair = expectedOutcome === "consent" ? 2 : 0;
-
-        if (
-          !matchesControlExpected(own, base) ||
-          !matchesControlExpected(swapScope, {
-            ...base,
-            outsideScope: dScope,
-            otherScopes: 1,
-          }) ||
-          !matchesControlExpected(swapDriver, {
-            ...base,
-            outsideDriver: dPair,
-            otherDrivers: 1,
-          }) ||
-          !matchesControlExpected(swapVehicle, {
-            ...base,
-            outsideVehicle: dPair,
-            otherVehicles: 1,
-          }) ||
-          !matchesControlExpected(swapAll, {
-            ...base,
-            outsideScope: dScope,
-            outsideDriver: dPair,
-            outsideVehicle: dPair,
-            otherScopes: 1,
-            otherDrivers: 1,
-            otherVehicles: 1,
-          })
-        ) {
+        if (matchesFullControlMatrix(controls, expectedOutcome)) {
+          controlsVerified = true;
+        } else {
           addReason("control_matrix_mismatch");
         }
       }
@@ -1642,7 +1724,8 @@ export async function verifyPostCallDispatchIsolation({
     : expectedOutcome === "consent"
       ? "verified_dispatch_isolated"
       : "verified_refusal_no_dispatch";
-  const dispatchAcceptanceEligible = passed && expectedOutcome === "consent";
+  const dispatchAcceptanceEligible =
+    passed && expectedOutcome === "consent" && controlsVerified && callEnded;
 
   const receipt = deepFreeze({
     schemaVersion: DISPATCH_ISOLATION_SCHEMA_VERSION,
@@ -1679,6 +1762,8 @@ export async function verifyPostCallDispatchIsolation({
     sessionCreatedAtEpochUs,
     savedBeforeSession,
     sessionMatched,
+    callEnded,
+    controlsVerified,
     counts,
     anomalies,
     controls,
@@ -1731,6 +1816,18 @@ export function assertDispatchIsolationAcceptance(receipt) {
     receipt.counts.tasks !== 1
   ) {
     throw new DispatchIsolationError("zero_dispatch_not_acceptance");
+  }
+  if (receipt.callEnded !== true) {
+    throw new DispatchIsolationError("call_not_ended");
+  }
+  if (!receipt.controls) {
+    throw new DispatchIsolationError("missing_peer_fixture");
+  }
+  if (
+    receipt.controlsVerified !== true ||
+    !matchesFullControlMatrix(receipt.controls, "consent")
+  ) {
+    throw new DispatchIsolationError("control_matrix_mismatch");
   }
   return receipt;
 }

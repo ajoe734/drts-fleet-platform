@@ -100,6 +100,7 @@ function makeConsentSnapshot(
   fixture = FIXTURE_A,
   call = CALL_A,
   createdUs = "2000000",
+  { sessionOverrides = {}, crmOverrides = {} } = {},
 ) {
   return {
     sessions: [
@@ -110,14 +111,23 @@ function makeConsentSnapshot(
         provider_call_id: call.providerCallId,
         resource_scope_id: fixture.scopeId,
         line_binding_id: fixture.lineBindingId,
+        dialog_state: "closed",
+        media_state: "ended",
         created_at_epoch_us: createdUs,
+        ...sessionOverrides,
       },
     ],
     crmCallSessions: [
       {
         call_id: call.callId,
         status: "closed",
+        record_status: "closed",
+        linked_order_id: null,
+        record_linked_order_id: null,
+        voice_session_id: call.voiceSessionId,
+        record_voice_session_id: call.voiceSessionId,
         record_call_id: call.callId,
+        ...crmOverrides,
       },
     ],
     resourceScopes: [
@@ -213,6 +223,7 @@ function makeRefusalSnapshot(
   fixture = FIXTURE_A,
   call = CALL_A,
   createdUs = "2000000",
+  { sessionOverrides = {}, crmOverrides = {} } = {},
 ) {
   return {
     ...makeBlankSnapshot(fixture),
@@ -224,14 +235,23 @@ function makeRefusalSnapshot(
         provider_call_id: call.providerCallId,
         resource_scope_id: fixture.scopeId,
         line_binding_id: fixture.lineBindingId,
+        dialog_state: "closed",
+        media_state: "ended",
         created_at_epoch_us: createdUs,
+        ...sessionOverrides,
       },
     ],
     crmCallSessions: [
       {
         call_id: call.callId,
         status: "closed",
+        record_status: "closed",
+        linked_order_id: null,
+        record_linked_order_id: null,
+        voice_session_id: call.voiceSessionId,
+        record_voice_session_id: call.voiceSessionId,
         record_call_id: call.callId,
+        ...crmOverrides,
       },
     ],
   };
@@ -661,6 +681,8 @@ describe("verifyPostCallDispatchIsolation", () => {
     assert.equal(receipt.dispatchAcceptanceEligible, true);
     assert.equal(receipt.savedBeforeSession, true);
     assert.equal(receipt.sessionMatched, true);
+    assert.equal(receipt.callEnded, true);
+    assert.equal(receipt.controlsVerified, true);
     assert.deepEqual(receipt.reasons, []);
     assert.deepEqual(receipt.controls, {
       own: {
@@ -787,6 +809,7 @@ describe("verifyPostCallDispatchIsolation", () => {
       candidateSha: CANDIDATE_SHA,
       call: CALL_A,
       expectedOutcome: "consent",
+      otherFixture: FIXTURE_B,
     });
     assert.equal(wrongOutcome.passed, false);
     assert.ok(wrongOutcome.reasons.includes("zero_dispatch_not_acceptance"));
@@ -814,6 +837,7 @@ describe("verifyPostCallDispatchIsolation", () => {
         candidateSha: CANDIDATE_SHA,
         call: CALL_A,
         expectedOutcome: "consent",
+        otherFixture: FIXTURE_B,
       });
       assert.equal(res.passed, false);
       assert.equal(res.savedBeforeSession, false);
@@ -829,6 +853,7 @@ describe("verifyPostCallDispatchIsolation", () => {
       candidateSha: CANDIDATE_SHA,
       call: CALL_A,
       expectedOutcome: "consent",
+      otherFixture: FIXTURE_B,
     });
     assert.equal(oidRes.passed, false);
     assert.ok(oidRes.reasons.includes("database_oid_mismatch"));
@@ -841,6 +866,7 @@ describe("verifyPostCallDispatchIsolation", () => {
       candidateSha: CANDIDATE_SHA,
       call: CALL_A,
       expectedOutcome: "consent",
+      otherFixture: FIXTURE_B,
     });
     assert.equal(dbRes.passed, false);
     assert.ok(dbRes.reasons.includes("database_mismatch"));
@@ -857,6 +883,7 @@ describe("verifyPostCallDispatchIsolation", () => {
         providerCallId: "other-ch",
       },
       expectedOutcome: "consent",
+      otherFixture: FIXTURE_B,
     });
     assert.equal(crossCall.passed, false);
     assert.ok(crossCall.reasons.includes("candidate_sha_mismatch"));
@@ -894,6 +921,7 @@ describe("verifyPostCallDispatchIsolation", () => {
       candidateSha: CANDIDATE_SHA,
       call: CALL_A,
       expectedOutcome: "consent",
+      otherFixture: FIXTURE_B,
     });
     assert.equal(backfillRes.passed, false);
     assert.ok(backfillRes.reasons.includes("registry_driver_mismatch"));
@@ -907,6 +935,7 @@ describe("verifyPostCallDispatchIsolation", () => {
       candidateSha: CANDIDATE_SHA,
       call: CALL_A,
       expectedOutcome: "consent",
+      otherFixture: FIXTURE_B,
     });
     assert.equal(writableRes.passed, false);
     assert.ok(writableRes.reasons.includes("allowlist_not_readonly"));
@@ -920,6 +949,7 @@ describe("verifyPostCallDispatchIsolation", () => {
       candidateSha: CANDIDATE_SHA,
       call: CALL_A,
       expectedOutcome: "consent",
+      otherFixture: FIXTURE_B,
     });
     assert.equal(tamperedRes.passed, false);
     assert.ok(tamperedRes.reasons.includes("allowlist_hash_mismatch"));
@@ -933,6 +963,7 @@ describe("verifyPostCallDispatchIsolation", () => {
       candidateSha: CANDIDATE_SHA,
       call: CALL_A,
       expectedOutcome: "consent",
+      otherFixture: FIXTURE_B,
     });
     assert.equal(missingRes.passed, false);
     assert.ok(missingRes.reasons.includes("allowlist_missing"));
@@ -947,6 +978,7 @@ describe("verifyPostCallDispatchIsolation", () => {
       candidateSha: CANDIDATE_SHA,
       call: CALL_A,
       expectedOutcome: "consent",
+      otherFixture: FIXTURE_B,
     });
     assert.equal(symlinkRes.passed, false);
     assert.ok(symlinkRes.reasons.includes("allowlist_not_regular_file"));
@@ -1110,6 +1142,7 @@ describe("verifyPostCallDispatchIsolation", () => {
         candidateSha: CANDIDATE_SHA,
         call: CALL_A,
         expectedOutcome: "consent",
+        otherFixture: FIXTURE_B,
       });
       assert.equal(res.passed, false, `Case ${idx} (${c.name}) must fail`);
       c.check(res);
@@ -1123,6 +1156,330 @@ describe("verifyPostCallDispatchIsolation", () => {
     const ev = evaluateFullTableSnapshot(s, FIXTURE_A);
     assert.equal(ev.anomalies.orphanAssignments, 1);
     assert.equal(ev.anomalies.conflictingTaskFields, 1);
+  });
+
+  test("rejects missing peer fixture and enforces control matrix in assertDispatchIsolationAcceptance", async () => {
+    const dir = makeTempDir();
+    const allowlistPath = join(dir, "allowlist.json");
+    const fake = makeFakeDatabase({ snapshot: makeBlankSnapshot() });
+
+    const { handle } = await freezePreCallAllowlist({
+      run: { runId: RUN_ID_A, database: fake.database },
+      fixture: FIXTURE_A,
+      candidateSha: CANDIDATE_SHA,
+      callBinding: CALL_A.callBinding,
+      allowlistPath,
+    });
+
+    // Consent without otherFixture must reject.
+    fake.setSnapshot(makeConsentSnapshot(FIXTURE_A, CALL_A, "2000000"));
+    const consentNoPeer = await verifyPostCallDispatchIsolation({
+      run: { runId: RUN_ID_A, database: fake.database },
+      handle,
+      candidateSha: CANDIDATE_SHA,
+      call: CALL_A,
+      expectedOutcome: "consent",
+    });
+    assert.equal(consentNoPeer.passed, false);
+    assert.equal(consentNoPeer.verdict, "rejected");
+    assert.equal(consentNoPeer.dispatchAcceptanceEligible, false);
+    assert.equal(consentNoPeer.controlsVerified, false);
+    assert.equal(consentNoPeer.controls, null);
+    assert.ok(consentNoPeer.reasons.includes("missing_peer_fixture"));
+    assert.throws(
+      () => assertDispatchIsolationPassed(consentNoPeer),
+      (err) => err.code === "missing_peer_fixture",
+    );
+    assert.throws(
+      () => assertDispatchIsolationAcceptance(consentNoPeer),
+      (err) => err.code === "missing_peer_fixture",
+    );
+
+    // Refusal without otherFixture must reject.
+    const refusalCall = {
+      callBinding: CALL_A.callBinding,
+      voiceSessionId: CALL_A.voiceSessionId,
+      callId: CALL_A.callId,
+      providerCallId: CALL_A.providerCallId,
+    };
+    fake.setSnapshot(makeRefusalSnapshot(FIXTURE_A, refusalCall, "2000000"));
+    const refusalNoPeer = await verifyPostCallDispatchIsolation({
+      run: { runId: RUN_ID_A, database: fake.database },
+      handle,
+      candidateSha: CANDIDATE_SHA,
+      call: refusalCall,
+      expectedOutcome: "refusal",
+    });
+    assert.equal(refusalNoPeer.passed, false);
+    assert.equal(refusalNoPeer.controlsVerified, false);
+    assert.ok(refusalNoPeer.reasons.includes("missing_peer_fixture"));
+
+    // Crafted consent receipt missing controls or with wrong 4/2/2 matrix must fail acceptance.
+    fake.setSnapshot(makeConsentSnapshot(FIXTURE_A, CALL_A, "2000000"));
+    const valid = await verifyPostCallDispatchIsolation({
+      run: { runId: RUN_ID_A, database: fake.database },
+      handle,
+      candidateSha: CANDIDATE_SHA,
+      call: CALL_A,
+      expectedOutcome: "consent",
+      otherFixture: FIXTURE_B,
+    });
+    assert.throws(
+      () => assertDispatchIsolationAcceptance({ ...valid, controls: null }),
+      (err) => err.code === "missing_peer_fixture",
+    );
+    assert.throws(
+      () =>
+        assertDispatchIsolationAcceptance({
+          ...valid,
+          controlsVerified: true,
+          controls: {
+            ...valid.controls,
+            swapScope: { ...valid.controls.swapScope, outsideScope: 3 },
+          },
+        }),
+      (err) => err.code === "control_matrix_mismatch",
+    );
+  });
+
+  test("rejects active/half-closed calls and CRM status drift while allowing closed voice.session with active CRM row", async () => {
+    const dir = makeTempDir();
+    const allowlistPath = join(dir, "allowlist.json");
+    const fake = makeFakeDatabase({ snapshot: makeBlankSnapshot() });
+
+    const { handle } = await freezePreCallAllowlist({
+      run: { runId: RUN_ID_A, database: fake.database },
+      fixture: FIXTURE_A,
+      candidateSha: CANDIDATE_SHA,
+      callBinding: CALL_A.callBinding,
+      allowlistPath,
+    });
+
+    // Active call + non-contract CRM status in_progress must reject.
+    fake.setSnapshot(
+      makeConsentSnapshot(FIXTURE_A, CALL_A, "2000000", {
+        sessionOverrides: { dialog_state: "active", media_state: "active" },
+        crmOverrides: { status: "in_progress", record_status: "in_progress" },
+      }),
+    );
+    const activeCall = await verifyPostCallDispatchIsolation({
+      run: { runId: RUN_ID_A, database: fake.database },
+      handle,
+      candidateSha: CANDIDATE_SHA,
+      call: CALL_A,
+      expectedOutcome: "consent",
+      otherFixture: FIXTURE_B,
+    });
+    assert.equal(activeCall.passed, false);
+    assert.equal(activeCall.callEnded, false);
+    assert.equal(activeCall.dispatchAcceptanceEligible, false);
+    assert.ok(activeCall.reasons.includes("call_not_ended"));
+    assert.throws(
+      () => assertDispatchIsolationAcceptance(activeCall),
+      (err) => err.code === "call_not_ended",
+    );
+
+    // Half-closed session states must reject.
+    for (const sessionOverrides of [
+      { dialog_state: "closed", media_state: "active" },
+      { dialog_state: "collecting", media_state: "ended" },
+    ]) {
+      fake.setSnapshot(
+        makeConsentSnapshot(FIXTURE_A, CALL_A, "2000000", { sessionOverrides }),
+      );
+      const halfClosed = await verifyPostCallDispatchIsolation({
+        run: { runId: RUN_ID_A, database: fake.database },
+        handle,
+        candidateSha: CANDIDATE_SHA,
+        call: CALL_A,
+        expectedOutcome: "consent",
+        otherFixture: FIXTURE_B,
+      });
+      assert.equal(halfClosed.passed, false);
+      assert.equal(halfClosed.callEnded, false);
+      assert.ok(halfClosed.reasons.includes("call_not_ended"));
+    }
+
+    // Closed voice.session + CRM status 'active' matches production closeSessionWithFinalizeRecording (V0148).
+    fake.setSnapshot(
+      makeConsentSnapshot(FIXTURE_A, CALL_A, "2000000", {
+        crmOverrides: { status: "active", record_status: "active" },
+      }),
+    );
+    const prodClosed = await verifyPostCallDispatchIsolation({
+      run: { runId: RUN_ID_A, database: fake.database },
+      handle,
+      candidateSha: CANDIDATE_SHA,
+      call: CALL_A,
+      expectedOutcome: "consent",
+      otherFixture: FIXTURE_B,
+    });
+    assert.equal(prodClosed.passed, true);
+    assert.equal(prodClosed.callEnded, true);
+    assert.equal(prodClosed.dispatchAcceptanceEligible, true);
+
+    // Closed voice.session + invalid CRM status 'in_progress' must reject.
+    fake.setSnapshot(
+      makeConsentSnapshot(FIXTURE_A, CALL_A, "2000000", {
+        crmOverrides: { status: "in_progress", record_status: "in_progress" },
+      }),
+    );
+    const badCrmStatus = await verifyPostCallDispatchIsolation({
+      run: { runId: RUN_ID_A, database: fake.database },
+      handle,
+      candidateSha: CANDIDATE_SHA,
+      call: CALL_A,
+      expectedOutcome: "consent",
+      otherFixture: FIXTURE_B,
+    });
+    assert.equal(badCrmStatus.passed, false);
+    assert.equal(badCrmStatus.callEnded, false);
+    assert.ok(badCrmStatus.reasons.includes("call_not_ended"));
+
+    // CRM column vs JSONB status drift must reject.
+    fake.setSnapshot(
+      makeConsentSnapshot(FIXTURE_A, CALL_A, "2000000", {
+        crmOverrides: { status: "closed", record_status: "active" },
+      }),
+    );
+    const statusDrift = await verifyPostCallDispatchIsolation({
+      run: { runId: RUN_ID_A, database: fake.database },
+      handle,
+      candidateSha: CANDIDATE_SHA,
+      call: CALL_A,
+      expectedOutcome: "consent",
+      otherFixture: FIXTURE_B,
+    });
+    assert.equal(statusDrift.passed, false);
+    assert.equal(statusDrift.callEnded, false);
+    assert.ok(statusDrift.reasons.includes("conflicting_field_detected"));
+  });
+
+  test("validates V0088 CRM generated linked_order_id and voice_session_id linkage", async () => {
+    const dir = makeTempDir();
+    const allowlistPath = join(dir, "allowlist.json");
+    const fake = makeFakeDatabase({ snapshot: makeBlankSnapshot() });
+
+    const { handle } = await freezePreCallAllowlist({
+      run: { runId: RUN_ID_A, database: fake.database },
+      fixture: FIXTURE_A,
+      candidateSha: CANDIDATE_SHA,
+      callBinding: CALL_A.callBinding,
+      allowlistPath,
+    });
+
+    // Matching CRM linked_order_id passes consent.
+    fake.setSnapshot(
+      makeConsentSnapshot(FIXTURE_A, CALL_A, "2000000", {
+        crmOverrides: {
+          linked_order_id: CALL_A.orderId,
+          record_linked_order_id: CALL_A.orderId,
+        },
+      }),
+    );
+    const matched = await verifyPostCallDispatchIsolation({
+      run: { runId: RUN_ID_A, database: fake.database },
+      handle,
+      candidateSha: CANDIDATE_SHA,
+      call: CALL_A,
+      expectedOutcome: "consent",
+      otherFixture: FIXTURE_B,
+    });
+    assert.equal(matched.passed, true);
+
+    // Contradictory CRM linked_order_id fails consent.
+    fake.setSnapshot(
+      makeConsentSnapshot(FIXTURE_A, CALL_A, "2000000", {
+        crmOverrides: {
+          linked_order_id: "foreign-order",
+          record_linked_order_id: "foreign-order",
+        },
+      }),
+    );
+    const badOrder = await verifyPostCallDispatchIsolation({
+      run: { runId: RUN_ID_A, database: fake.database },
+      handle,
+      candidateSha: CANDIDATE_SHA,
+      call: CALL_A,
+      expectedOutcome: "consent",
+      otherFixture: FIXTURE_B,
+    });
+    assert.equal(badOrder.passed, false);
+    assert.ok(badOrder.reasons.includes("crm_order_linkage_mismatch"));
+
+    // Column-vs-JSONB empty-string drift fails consent.
+    fake.setSnapshot(
+      makeConsentSnapshot(FIXTURE_A, CALL_A, "2000000", {
+        crmOverrides: {
+          linked_order_id: null,
+          record_linked_order_id: "",
+        },
+      }),
+    );
+    const emptyOrderDrift = await verifyPostCallDispatchIsolation({
+      run: { runId: RUN_ID_A, database: fake.database },
+      handle,
+      candidateSha: CANDIDATE_SHA,
+      call: CALL_A,
+      expectedOutcome: "consent",
+      otherFixture: FIXTURE_B,
+    });
+    assert.equal(emptyOrderDrift.passed, false);
+    assert.ok(emptyOrderDrift.reasons.includes("crm_order_linkage_mismatch"));
+
+    // Non-null CRM linked_order_id fails refusal.
+    const refusalCall = {
+      callBinding: CALL_A.callBinding,
+      voiceSessionId: CALL_A.voiceSessionId,
+      callId: CALL_A.callId,
+      providerCallId: CALL_A.providerCallId,
+    };
+    fake.setSnapshot(
+      makeRefusalSnapshot(FIXTURE_A, refusalCall, "2000000", {
+        crmOverrides: {
+          linked_order_id: "unexpected-order",
+          record_linked_order_id: "unexpected-order",
+        },
+      }),
+    );
+    const refusalOrder = await verifyPostCallDispatchIsolation({
+      run: { runId: RUN_ID_A, database: fake.database },
+      handle,
+      candidateSha: CANDIDATE_SHA,
+      call: refusalCall,
+      expectedOutcome: "refusal",
+      otherFixture: FIXTURE_B,
+    });
+    assert.equal(refusalOrder.passed, false);
+    assert.ok(refusalOrder.reasons.includes("crm_order_linkage_mismatch"));
+
+    // Missing, mismatched, or drifted CRM voice_session_id fails with cross_call_mismatch.
+    for (const crmOverrides of [
+      { voice_session_id: null, record_voice_session_id: null },
+      {
+        voice_session_id: "other-session-uuid",
+        record_voice_session_id: "other-session-uuid",
+      },
+      {
+        voice_session_id: CALL_A.voiceSessionId,
+        record_voice_session_id: "other-session-uuid",
+      },
+    ]) {
+      fake.setSnapshot(
+        makeConsentSnapshot(FIXTURE_A, CALL_A, "2000000", { crmOverrides }),
+      );
+      const badVoiceSession = await verifyPostCallDispatchIsolation({
+        run: { runId: RUN_ID_A, database: fake.database },
+        handle,
+        candidateSha: CANDIDATE_SHA,
+        call: CALL_A,
+        expectedOutcome: "consent",
+        otherFixture: FIXTURE_B,
+      });
+      assert.equal(badVoiceSession.passed, false);
+      assert.equal(badVoiceSession.sessionMatched, false);
+      assert.ok(badVoiceSession.reasons.includes("cross_call_mismatch"));
+    }
   });
 });
 
