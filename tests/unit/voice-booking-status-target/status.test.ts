@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
+import type { VoiceCapabilityGuard } from "../../../apps/api/src/common/auth/voice-capability.guard";
+import { VoiceBookingAuthorizationService } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
 import { VoiceDispatchProjectionService } from "../../../apps/api/src/modules/voice-booking/voice-dispatch-projection.service";
+import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
+import { VoiceToolGatewayService } from "../../../apps/api/src/modules/voice-booking/voice-tool-gateway.service";
 import type {
   NativeVoiceTransportEvent,
   NativeVoiceTransportLike,
@@ -103,6 +107,20 @@ function makeProposal(
     itemId: "item-1",
     callId: "call-1",
     proposal: { name, args },
+  };
+}
+
+function productionStatusPayload(
+  bookingRef: string,
+  status: unknown,
+  dispatchAnnouncement: string,
+): Record<string, unknown> {
+  return {
+    booking_ref: bookingRef,
+    status,
+    dispatch_announcement: dispatchAnnouncement,
+    pickup_address: "台北車站",
+    dropoff_address: "松山機場",
   };
 }
 
@@ -769,6 +787,257 @@ describe("VCS-INTEGRATION-001-DEV-9: bind booking status authority to requested 
         );
       },
     );
+
+    const statusToolPaths = [
+      ["get_booking", { booking_ref: "target" }],
+      ["list_bookings", {}],
+    ] as const;
+
+    it.each(
+      statusToolPaths.flatMap(([toolName, args]) =>
+        (
+          [
+            ["dispatch_timeout vs accepted ETA 7", "dispatch_timeout", "司機已接單，預計 7 分鐘到達"],
+            ["dispatch_timeout vs accepted", "dispatch_timeout", "司機已接單"],
+            ["dispatch_failed vs accepted ETA 7", "dispatch_failed", "司機已接單，預計 7 分鐘到達"],
+            ["dispatch_failed vs accepted", "dispatch_failed", "司機已接單"],
+            ["driver_accepted vs waiting for driver", "driver_accepted", "正在等候司機確認"],
+            ["enroute_pickup vs waiting for driver", "enroute_pickup", "正在等候司機確認"],
+            ["arrived_pickup vs waiting for driver", "arrived_pickup", "正在等候司機確認"],
+            ["completed vs waiting for driver", "completed", "正在等候司機確認"],
+            ["cancelled vs waiting for driver", "cancelled", "正在等候司機確認"],
+            ["dispatch_timeout vs waiting for driver", "dispatch_timeout", "正在等候司機確認"],
+            ["dispatch_failed vs waiting for driver", "dispatch_failed", "正在等候司機確認"],
+            ["no_supply vs waiting for driver", "no_supply", "正在等候司機確認"],
+            ["cancelled vs matching", "cancelled", "已受理，正在找車"],
+            ["completed vs matching", "completed", "已受理，正在找車"],
+            ["dispatch_timeout vs matching", "dispatch_timeout", "已受理，正在找車"],
+            ["dispatch_failed vs matching", "dispatch_failed", "已受理，正在找車"],
+            ["driver_accepted vs matching", "driver_accepted", "已受理，正在找車"],
+            ["no_supply vs matching", "no_supply", "已受理，正在找車"],
+            ["ready_for_dispatch vs terminal stopped", "ready_for_dispatch", "已停止／本次無法供車"],
+            ["driver_accepted vs terminal stopped", "driver_accepted", "已停止／本次無法供車"],
+            ["delayed_queue vs terminal stopped", "delayed_queue", "已停止／本次無法供車"],
+            ["redispatch_required vs terminal stopped", "redispatch_required", "已停止／本次無法供車"],
+            ["ready_for_dispatch vs cancelled", "ready_for_dispatch", "訂單已取消"],
+            ["driver_accepted vs cancelled", "driver_accepted", "訂單已取消"],
+            ["delayed_queue vs cancelled", "delayed_queue", "訂單已取消"],
+            ["redispatch_required vs cancelled", "redispatch_required", "訂單已取消"],
+            ["ready_for_dispatch vs completed", "ready_for_dispatch", "行程已完成"],
+            ["driver_accepted vs completed", "driver_accepted", "行程已完成"],
+            ["delayed_queue vs completed", "delayed_queue", "行程已完成"],
+            ["redispatch_required vs completed", "redispatch_required", "行程已完成"],
+            ["dispatch_timeout vs arrived", "dispatch_timeout", "車輛已到指定上車點"],
+            ["cancelled vs arrived", "cancelled", "車輛已到指定上車點"],
+            ["ready_for_dispatch vs arrived", "ready_for_dispatch", "車輛已到指定上車點"],
+            ["driver_accepted vs retrying", "driver_accepted", "仍在找車或重新安排"],
+            ["cancelled vs retrying", "cancelled", "仍在找車或重新安排"],
+            ["completed vs retrying", "completed", "仍在找車或重新安排"],
+            ["driver_accepted vs manual_intervention", "driver_accepted", "正在轉由調度協助"],
+            ["cancelled vs manual_intervention", "cancelled", "正在轉由調度協助"],
+            ["completed vs manual_intervention", "completed", "正在轉由調度協助"],
+            ["unknown status vs accepted ETA 7", "unknown", "司機已接單，預計 7 分鐘到達"],
+            ["empty status vs accepted", "", "司機已接單"],
+            ["null status vs waiting for driver", null, "正在等候司機確認"],
+            ["padded status vs accepted", " driver_accepted ", "司機已接單"],
+          ] as const
+        ).map(([caseLabel, status, announcement]) => [
+          toolName,
+          args,
+          caseLabel,
+          status,
+          announcement,
+        ] as const),
+      ),
+    )(
+      "rejects production-shaped contradiction via %s (%s)",
+      async (toolName, args, _caseLabel, status, announcement) => {
+        const row = productionStatusPayload("target", status, announcement);
+        const harness = buildApiHarness({
+          onToolExecution: () => ({
+            tool: toolName,
+            outcome: "ok",
+            data: toolName === "get_booking" ? row : { bookings: [row] },
+            correlation_ref: "exec-prod-conflict",
+          }),
+        });
+        const frames = await harness.authority(
+          {
+            sessionId: SESSION_ID,
+            responseId: "turn-1",
+            proposals: [makeProposal(toolName, args)] as never,
+            verifiedInput: baseVerifiedInput,
+          },
+          new AbortController().signal,
+        );
+        expect(frames).toBeUndefined();
+        expect(harness.renderWav).not.toHaveBeenCalled();
+        const toolCalls = harness.calls.filter((call) =>
+          call.path.endsWith("/tool-executions"),
+        );
+        expect(toolCalls).toHaveLength(1);
+        expect(
+          harness.calls.some((call) => call.path.endsWith("/pbx-booking-receipt")),
+        ).toBe(false);
+      },
+    );
+
+    it.each([
+      [
+        "conflicting driver_task_status vs driverTaskStatus",
+        {
+          booking_ref: "target",
+          status: "driver_accepted",
+          driver_task_status: "accepted",
+          driverTaskStatus: "pending_acceptance",
+          dispatch_announcement: "司機已接單",
+        },
+      ],
+      [
+        "conflicting assignment_status vs assignmentStatus",
+        {
+          booking_ref: "target",
+          status: "driver_accepted",
+          assignment_status: "accepted",
+          assignmentStatus: "assigned",
+          dispatch_announcement: "司機已接單",
+        },
+      ],
+      [
+        "non-string projection",
+        {
+          booking_ref: "target",
+          status: "driver_accepted",
+          projection: 123,
+          dispatch_announcement: "司機已接單",
+        },
+      ],
+      [
+        "empty projection",
+        {
+          booking_ref: "target",
+          status: "driver_accepted",
+          projection: "",
+          dispatch_announcement: "司機已接單",
+        },
+      ],
+      [
+        "padded projection",
+        {
+          booking_ref: "target",
+          status: "driver_accepted",
+          projection: " accepted ",
+          dispatch_announcement: "司機已接單",
+        },
+      ],
+      [
+        "matching with active driver_task_status",
+        {
+          booking_ref: "target",
+          status: "ready_for_dispatch",
+          driver_task_status: "accepted",
+          dispatch_announcement: "已受理，正在找車",
+        },
+      ],
+      [
+        "cancelled with accepted assignment_status",
+        {
+          booking_ref: "target",
+          status: "cancelled",
+          assignment_status: "accepted",
+          dispatch_announcement: "訂單已取消",
+        },
+      ],
+    ])(
+      "rejects malformed or aliased conflicting status fields (%s)",
+      async (_label, data) => {
+        const harness = buildApiHarness({
+          onToolExecution: () => ({
+            tool: "get_booking",
+            outcome: "ok",
+            data,
+            correlation_ref: "exec-malformed-status",
+          }),
+        });
+        const frames = await harness.authority(
+          {
+            sessionId: SESSION_ID,
+            responseId: "turn-1",
+            proposals: [makeProposal("get_booking", { booking_ref: "target" })] as never,
+            verifiedInput: baseVerifiedInput,
+          },
+          new AbortController().signal,
+        );
+        expect(frames).toBeUndefined();
+        expect(harness.renderWav).not.toHaveBeenCalled();
+        expect(
+          harness.calls.some((call) => call.path.endsWith("/pbx-booking-receipt")),
+        ).toBe(false);
+      },
+    );
+
+    it.each(
+      statusToolPaths.flatMap(([toolName, args]) =>
+        (
+          [
+            ["assigned offered", "assigned", "正在等候司機確認", matchingReceipt, "正在等候司機確認"],
+            ["ready_for_dispatch offered", "ready_for_dispatch", "正在等候司機確認", matchingReceipt, "正在等候司機確認"],
+            ["preassigned offered", "preassigned", "正在等候司機確認", matchingReceipt, "正在等候司機確認"],
+            ["driver_accepted", "driver_accepted", "司機已接單", matchingReceipt, "司機已接單"],
+            ["driver_accepted ETA 7", "driver_accepted", "司機已接單，預計 7 分鐘到達", matchingReceipt, "司機已接單，預計 7 分鐘到達"],
+            ["active fallback ETA 7", "active", "司機已接單，預計 7 分鐘到達", matchingReceipt, "司機已接單，預計 7 分鐘到達"],
+            ["ready_for_dispatch matching with receipt", "ready_for_dispatch", "已受理，正在找車", matchingReceipt, "已受理，正在找車"],
+            ["ready_for_dispatch matching without receipt", "ready_for_dispatch", "已受理，正在找車", null, "正在找車"],
+            ["completed", "completed", "行程已完成", matchingReceipt, "行程已完成"],
+            ["cancelled", "cancelled", "訂單已取消", matchingReceipt, "訂單已取消"],
+            ["dispatch_timeout stopped", "dispatch_timeout", "已停止／本次無法供車", matchingReceipt, "已停止／本次無法供車"],
+            ["dispatch_failed stopped", "dispatch_failed", "已停止／本次無法供車", matchingReceipt, "已停止／本次無法供車"],
+            ["no_supply stopped", "no_supply", "已停止／本次無法供車", matchingReceipt, "已停止／本次無法供車"],
+            ["redispatch_required retrying", "redispatch_required", "仍在找車或重新安排", matchingReceipt, "仍在找車或重新安排"],
+            ["delayed_queue retrying", "delayed_queue", "仍在找車或重新安排", matchingReceipt, "仍在找車或重新安排"],
+            ["exception_hold manual_intervention", "exception_hold", "正在轉由調度協助", matchingReceipt, "正在轉由調度協助"],
+            ["arrived_pickup arrived", "arrived_pickup", "車輛已到指定上車點", matchingReceipt, "車輛已到指定上車點"],
+          ] as const
+        ).map(([caseLabel, status, announcement, receipt, expectedText]) => [
+          toolName,
+          args,
+          caseLabel,
+          status,
+          announcement,
+          receipt,
+          expectedText,
+        ] as const),
+      ),
+    )(
+      "allows legitimate production-shaped payload via %s (%s)",
+      async (toolName, args, _caseLabel, status, announcement, receipt, expectedText) => {
+        const row = productionStatusPayload("target", status, announcement);
+        const harness = buildApiHarness({
+          receipt,
+          onToolExecution: () => ({
+            tool: toolName,
+            outcome: "ok",
+            data: toolName === "get_booking" ? row : { bookings: [row] },
+            correlation_ref: "exec-prod-ok",
+          }),
+        });
+        const signal = new AbortController().signal;
+        const frames = await harness.authority(
+          {
+            sessionId: SESSION_ID,
+            responseId: "turn-1",
+            proposals: [makeProposal(toolName, args)] as never,
+            verifiedInput: baseVerifiedInput,
+          },
+          signal,
+        );
+        expect(frames).toHaveLength(1);
+        expect(harness.renderWav).toHaveBeenCalledExactlyOnceWith(
+          { sessionId: SESSION_ID, text: expectedText },
+          signal,
+        );
+      },
+    );
   });
 
   describe("6. Receipt vs dispatch sync and desync", () => {
@@ -1104,6 +1373,300 @@ describe("VCS-INTEGRATION-001-DEV-9: bind booking status authority to requested 
       });
       expect(result.renderWav).not.toHaveBeenCalled();
       expect(result.sent).toHaveLength(0);
+    });
+  });
+
+  describe("9. Real VoiceApiClient -> VoiceToolGatewayService -> VoiceDomainToolPorts -> VoiceDispatchProjectionService -> authority -> renderer", () => {
+    type SnapshotBundle = {
+      order: Record<string, unknown>;
+      job?: Record<string, unknown> | null;
+      assignment?: Record<string, unknown> | null;
+      task?: Record<string, unknown> | null;
+    };
+
+    function buildFullPipelineHarness(options: {
+      authorizedOrderIds?: string[];
+      readOrder: Record<string, unknown>;
+      projectionSnapshot: SnapshotBundle;
+    }) {
+      const observedAt = "2026-12-26T22:45:00.000Z";
+      const authorizedOrderIds = options.authorizedOrderIds ?? ["target"];
+      const repo = {
+        isEnabled: () => false,
+        findSessionById: vi.fn(async () => ({
+          ...baseSession,
+          callId: "call-synth-1",
+          lineBindingId: "line-synth-1",
+          conversationMode: "active",
+        })),
+        findResourceScopeById: vi.fn(async () => ({
+          resourceScopeId: SCOPE_ID,
+          brandId: "brand-synth-1",
+          status: "active",
+          runtimeMapping: {},
+        })),
+        listSessionIntents: vi.fn(async () => []),
+        listCallResourceLinks: vi.fn(async () =>
+          authorizedOrderIds.map((resourceRef) => ({
+            resourceRef,
+            ownershipSource: "call_created",
+          })),
+        ),
+        listActiveIdentityGrants: vi.fn(async () => []),
+      };
+      const authorization = new VoiceBookingAuthorizationService(repo as never);
+      const projectionOwnedMobility = {
+        requireOrder: vi.fn((orderId: string) => {
+          if (orderId !== options.projectionSnapshot.order.orderId) {
+            throw new Error("not_found");
+          }
+          return options.projectionSnapshot.order;
+        }),
+        getActiveDispatchJobForOrder: vi.fn(
+          () => options.projectionSnapshot.job ?? null,
+        ),
+        getLatestDispatchJobForOrder: vi.fn(
+          () => options.projectionSnapshot.job ?? null,
+        ),
+        getActiveDispatchAssignmentForOrder: vi.fn(
+          () => options.projectionSnapshot.assignment ?? null,
+        ),
+        getActiveDriverTaskForAssignment: vi.fn(
+          () => options.projectionSnapshot.task ?? null,
+        ),
+      };
+      const projectionService = new VoiceDispatchProjectionService(
+        projectionOwnedMobility as never,
+      );
+      const readOwnedMobility = {
+        getOrderForRead: vi.fn(async (orderId: string) =>
+          orderId === options.readOrder.orderId ? options.readOrder : null,
+        ),
+      };
+      const domainPorts = new VoiceDomainToolPorts(
+        {} as never,
+        undefined,
+        projectionService,
+        undefined,
+        undefined,
+        undefined,
+        { ownedMobility: readOwnedMobility as never },
+      );
+      const guard = {
+        authenticate: vi.fn(async () => ({
+          voiceSessionId: SESSION_ID,
+          resourceScopeId: SCOPE_ID,
+          routeProfileVersion: baseSession.routeProfileVersion,
+          leaseEpoch: baseSession.leaseEpoch,
+          scopes: ["session_execute", "order_read_bound"],
+        })),
+      } as unknown as VoiceCapabilityGuard;
+      const gateway = new VoiceToolGatewayService(
+        guard,
+        repo as never,
+        authorization,
+        domainPorts,
+        {
+          headers: { authorization: "Bearer cap-token" },
+          deadline: Date.now() + 10_000,
+          signal: new AbortController().signal,
+        },
+      );
+      const toolResponses: unknown[] = [];
+      const renderWav = vi.fn<NativeBookingWavRenderer>(async () => closedWav());
+      const client = new VoiceApiClient(
+        {
+          baseUrl: "https://fixture-api.invalid",
+          fetchImpl: async (input, init) => {
+            const request = new Request(input, init);
+            const path = new URL(request.url).pathname;
+            const sessionPath = `/callcenter/voice/sessions/${SESSION_ID}`;
+            if (request.method === "GET" && path === sessionPath) {
+              return Response.json({ data: { session: baseSession } });
+            }
+            if (request.method === "POST" && path === "/callcenter/voice/capabilities") {
+              return Response.json({ data: { token: "cap-token" } });
+            }
+            if (request.method === "POST" && path === `${sessionPath}/tool-executions`) {
+              const body = await request.json();
+              const result = await gateway.executeToolCall(body);
+              toolResponses.push(result);
+              return Response.json({ data: result });
+            }
+            throw new Error(`Unexpected request: ${request.method} ${path}`);
+          },
+        },
+        { getToken: async () => "workload-token" },
+      );
+      const authority = createNativeBookingStatusAuthority(client, renderWav);
+      return { authority, renderWav, toolResponses, observedAt };
+    }
+
+    const acceptedSnapshot: SnapshotBundle = {
+      order: { orderId: "target", status: "driver_accepted", aggregateVersion: 3 },
+      job: { status: "assigned", latestEtaMinutes: 7 },
+      assignment: {
+        assignmentId: "asg-target",
+        status: "accepted",
+        acceptedAt: "2026-12-26T22:45:00.000Z",
+      },
+      task: {
+        taskId: "task-target",
+        status: "accepted",
+        acceptedAt: "2026-12-26T22:45:00.000Z",
+      },
+    };
+    const offeredSnapshot: SnapshotBundle = {
+      order: { orderId: "target", status: "assigned", aggregateVersion: 2 },
+      job: { status: "matching" },
+      assignment: {
+        assignmentId: "asg-target",
+        status: "assigned",
+        acceptedAt: null,
+      },
+      task: {
+        taskId: "task-target",
+        status: "pending_acceptance",
+        acceptedAt: null,
+      },
+    };
+
+    const dualPipelinePaths = [
+      ["get_booking", { booking_ref: "target" }],
+      ["list_bookings", {}],
+    ] as const;
+
+    it.each(
+      dualPipelinePaths.flatMap(([toolName, args]) => [
+        [
+          toolName,
+          args,
+          "status=dispatch_timeout with accepted ETA 7 projection",
+          { orderId: "target", status: "dispatch_timeout", aggregateVersion: 4 },
+          acceptedSnapshot,
+        ] as const,
+        [
+          toolName,
+          args,
+          "status=dispatch_failed with accepted ETA 7 projection",
+          { orderId: "target", status: "dispatch_failed", aggregateVersion: 4 },
+          acceptedSnapshot,
+        ] as const,
+        [
+          toolName,
+          args,
+          "status=driver_accepted with offered pending_acceptance projection",
+          { orderId: "target", status: "driver_accepted", aggregateVersion: 4 },
+          offeredSnapshot,
+        ] as const,
+      ]),
+    )(
+      "stops before renderWav on split-read contradiction via %s (%s)",
+      async (toolName, args, _label, readOrder, projectionSnapshot) => {
+        const harness = buildFullPipelineHarness({ readOrder, projectionSnapshot });
+        const frames = await harness.authority(
+          {
+            sessionId: SESSION_ID,
+            responseId: "turn-pipeline-conflict",
+            proposals: [makeProposal(toolName, args, "turn-pipeline-conflict")] as never,
+            verifiedInput: baseVerifiedInput,
+          },
+          new AbortController().signal,
+        );
+        expect(harness.toolResponses).toHaveLength(1);
+        expect(harness.toolResponses[0]).toMatchObject({
+          tool: toolName,
+          outcome: "ok",
+        });
+        expect(frames).toBeUndefined();
+        expect(harness.renderWav).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(
+      dualPipelinePaths.flatMap(([toolName, args]) => [
+        [
+          toolName,
+          args,
+          "normal offered",
+          offeredSnapshot.order,
+          offeredSnapshot,
+          "正在等候司機確認",
+        ] as const,
+        [
+          toolName,
+          args,
+          "normal accepted ETA 7",
+          acceptedSnapshot.order,
+          acceptedSnapshot,
+          "司機已接單，預計 7 分鐘到達",
+        ] as const,
+      ]),
+    )(
+      "renders matching projection via %s (%s)",
+      async (toolName, args, _label, readOrder, projectionSnapshot, expectedText) => {
+        const harness = buildFullPipelineHarness({ readOrder, projectionSnapshot });
+        const signal = new AbortController().signal;
+        const frames = await harness.authority(
+          {
+            sessionId: SESSION_ID,
+            responseId: "turn-pipeline-ok",
+            proposals: [makeProposal(toolName, args, "turn-pipeline-ok")] as never,
+            verifiedInput: baseVerifiedInput,
+          },
+          signal,
+        );
+        expect(harness.toolResponses).toHaveLength(1);
+        expect(frames).toHaveLength(1);
+        expect(harness.renderWav).toHaveBeenCalledExactlyOnceWith(
+          { sessionId: SESSION_ID, text: expectedText },
+          signal,
+        );
+      },
+    );
+
+    it.each(dualPipelinePaths)(
+      "rejects cancelled order paired with accepted projection via %s",
+      async (toolName, args) => {
+        const harness = buildFullPipelineHarness({
+          readOrder: { orderId: "target", status: "cancelled", aggregateVersion: 4 },
+          projectionSnapshot: acceptedSnapshot,
+        });
+        const frames = await harness.authority(
+          {
+            sessionId: SESSION_ID,
+            responseId: "turn-pipeline-cancelled",
+            proposals: [makeProposal(toolName, args, "turn-pipeline-cancelled")] as never,
+            verifiedInput: baseVerifiedInput,
+          },
+          new AbortController().signal,
+        );
+        expect(harness.toolResponses).toHaveLength(1);
+        expect(frames).toBeUndefined();
+        expect(harness.renderWav).not.toHaveBeenCalled();
+      },
+    );
+
+    it("rejects unauthorized get_booking with RESOURCE_NOT_ACCESSIBLE without rendering", async () => {
+      const harness = buildFullPipelineHarness({
+        authorizedOrderIds: ["other"],
+        readOrder: acceptedSnapshot.order,
+        projectionSnapshot: acceptedSnapshot,
+      });
+      const frames = await harness.authority(
+        {
+          sessionId: SESSION_ID,
+          responseId: "turn-pipeline-unauth",
+          proposals: [makeProposal("get_booking", { booking_ref: "target" }, "turn-pipeline-unauth")] as never,
+          verifiedInput: baseVerifiedInput,
+        },
+        new AbortController().signal,
+      );
+      expect(frames).toBeUndefined();
+      expect(harness.renderWav).not.toHaveBeenCalled();
+      expect(harness.toolResponses).toMatchObject([
+        { outcome: "rejected", error_code: "RESOURCE_NOT_ACCESSIBLE" },
+      ]);
     });
   });
 });

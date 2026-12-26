@@ -98,19 +98,145 @@ export function wavToMuLawCarrierFrames(
 }
 
 const ACCEPTED_ANNOUNCEMENT_WITH_ETA = /^司機已接單，預計 \d{1,4} 分鐘到達$/;
-const ACCEPTED_CONFLICTING_ORDER_STATUSES = new Set([
-  "created",
-  "ready_for_dispatch",
-  "matching",
-  "offered",
+type DispatchAnnouncementRule = {
+  projection: string;
+  allowedStatuses: ReadonlySet<string>;
+  allowedDriverTaskStatuses?: ReadonlySet<string>;
+  disallowedDriverTaskStatuses?: ReadonlySet<string>;
+  allowedAssignmentStatuses?: ReadonlySet<string>;
+  disallowedAssignmentStatuses?: ReadonlySet<string>;
+};
+const ACTIVE_OR_COMPLETED_DRIVER_TASK_STATUSES = new Set([
   "pending_acceptance",
-  "delayed_queue",
-  "redispatch_required",
-  "exception_hold",
-  "no_supply",
-  "cancelled",
+  "accepted",
+  "enroute_pickup",
+  "arrived_pickup",
+  "on_trip",
+  "proof_pending",
   "completed",
-  "unknown",
+]);
+const ACTIVE_OR_COMPLETED_ASSIGNMENT_STATUSES = new Set([
+  "assigned",
+  "accepted",
+  "completed",
+]);
+const ACCEPTED_ANNOUNCEMENT_RULE: DispatchAnnouncementRule = {
+  projection: "accepted",
+  allowedStatuses: new Set(["assigned", "driver_accepted", "enroute_pickup", "active"]),
+  allowedDriverTaskStatuses: new Set(["accepted"]),
+  allowedAssignmentStatuses: new Set(["accepted"]),
+};
+const DISPATCH_ANNOUNCEMENT_RULES = new Map<string, DispatchAnnouncementRule>([
+  [
+    "正在等候司機確認",
+    {
+      projection: "offered",
+      allowedStatuses: new Set([
+        "ready_for_dispatch",
+        "preassigned",
+        "assigned",
+        "active",
+      ]),
+      allowedDriverTaskStatuses: new Set(["pending_acceptance"]),
+      allowedAssignmentStatuses: new Set(["assigned"]),
+    },
+  ],
+  [
+    "已受理，正在找車",
+    {
+      projection: "matching",
+      allowedStatuses: new Set([
+        "created",
+        "recording_pending",
+        "ready_for_dispatch",
+        "preassigned",
+        "assigned",
+        "active",
+      ]),
+      disallowedDriverTaskStatuses: ACTIVE_OR_COMPLETED_DRIVER_TASK_STATUSES,
+      disallowedAssignmentStatuses: ACTIVE_OR_COMPLETED_ASSIGNMENT_STATUSES,
+    },
+  ],
+  [
+    "車輛已到指定上車點",
+    {
+      projection: "arrived",
+      allowedStatuses: new Set([
+        "driver_accepted",
+        "enroute_pickup",
+        "arrived_pickup",
+        "on_trip",
+        "proof_pending",
+        "completed",
+        "active",
+      ]),
+      allowedDriverTaskStatuses: new Set([
+        "arrived_pickup",
+        "on_trip",
+        "proof_pending",
+        "completed",
+      ]),
+    },
+  ],
+  [
+    "正在轉由調度協助",
+    {
+      projection: "manual_intervention",
+      allowedStatuses: new Set(["exception_hold", "no_supply", "active"]),
+      disallowedDriverTaskStatuses: ACTIVE_OR_COMPLETED_DRIVER_TASK_STATUSES,
+      disallowedAssignmentStatuses: ACTIVE_OR_COMPLETED_ASSIGNMENT_STATUSES,
+    },
+  ],
+  [
+    "仍在找車或重新安排",
+    {
+      projection: "retrying",
+      allowedStatuses: new Set([
+        "delayed_queue",
+        "redispatch_required",
+        "created",
+        "ready_for_dispatch",
+        "preassigned",
+        "assigned",
+        "active",
+      ]),
+      disallowedDriverTaskStatuses: ACTIVE_OR_COMPLETED_DRIVER_TASK_STATUSES,
+      disallowedAssignmentStatuses: ACTIVE_OR_COMPLETED_ASSIGNMENT_STATUSES,
+    },
+  ],
+  [
+    "已停止／本次無法供車",
+    {
+      projection: "terminal",
+      allowedStatuses: new Set([
+        "no_supply",
+        "dispatch_failed",
+        "dispatch_timeout",
+        "cancelled",
+        "active",
+      ]),
+      disallowedDriverTaskStatuses: ACTIVE_OR_COMPLETED_DRIVER_TASK_STATUSES,
+      disallowedAssignmentStatuses: ACTIVE_OR_COMPLETED_ASSIGNMENT_STATUSES,
+    },
+  ],
+  [
+    "行程已完成",
+    {
+      projection: "terminal",
+      allowedStatuses: new Set(["completed", "active"]),
+      allowedDriverTaskStatuses: new Set(["completed"]),
+      allowedAssignmentStatuses: new Set(["completed"]),
+    },
+  ],
+  [
+    "訂單已取消",
+    {
+      projection: "terminal",
+      allowedStatuses: new Set(["cancelled", "active"]),
+      disallowedDriverTaskStatuses: ACTIVE_OR_COMPLETED_DRIVER_TASK_STATUSES,
+      disallowedAssignmentStatuses: ACTIVE_OR_COMPLETED_ASSIGNMENT_STATUSES,
+    },
+  ],
 ]);
 const LIST_BOOKINGS_ALLOWED_KEYS = new Set(["from", "to", "status", "hint"]);
 const MAX_OPAQUE_REF_CHARS = 160;
@@ -259,48 +385,100 @@ function extractAuthorizedBookingRecord(
   return { bookingRef, record: onlyBooking };
 }
 
-function optionalStringField(value: unknown): string | undefined {
-  return typeof value === "string" ? value : undefined;
+function parseOptionalStatusField(
+  value: unknown,
+  allowNull: boolean,
+): { ok: true; value: string | undefined } | { ok: false } {
+  if (value === undefined || (allowNull && value === null)) {
+    return { ok: true, value: undefined };
+  }
+  if (typeof value !== "string") return { ok: false };
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed !== value) return { ok: false };
+  return { ok: true, value: trimmed };
+}
+
+function parseAliasedOptionalStatusField(
+  primary: unknown,
+  secondary: unknown,
+): { ok: true; value: string | undefined } | { ok: false } {
+  const first = parseOptionalStatusField(primary, true);
+  if (!first.ok) return { ok: false };
+  const second = parseOptionalStatusField(secondary, true);
+  if (!second.ok) return { ok: false };
+  if (
+    first.value !== undefined &&
+    second.value !== undefined &&
+    first.value !== second.value
+  ) {
+    return { ok: false };
+  }
+  return { ok: true, value: first.value ?? second.value };
 }
 
 function isConsistentDispatchAnnouncement(
   record: Record<string, unknown>,
   text: string,
 ): boolean {
-  const status = optionalStringField(record.status);
-  const projection = optionalStringField(record.projection);
-  const driverTaskStatus = optionalStringField(
-    record.driver_task_status ?? record.driverTaskStatus,
+  const parsedStatus = parseOptionalStatusField(record.status, false);
+  const parsedProjection = parseOptionalStatusField(record.projection, true);
+  const parsedDriverTaskStatus = parseAliasedOptionalStatusField(
+    record.driver_task_status,
+    record.driverTaskStatus,
   );
-  const assignmentStatus = optionalStringField(
-    record.assignment_status ?? record.assignmentStatus,
+  const parsedAssignmentStatus = parseAliasedOptionalStatusField(
+    record.assignment_status,
+    record.assignmentStatus,
   );
+  if (
+    !parsedStatus.ok ||
+    !parsedProjection.ok ||
+    !parsedDriverTaskStatus.ok ||
+    !parsedAssignmentStatus.ok
+  ) {
+    return false;
+  }
 
-  if (
-    status === "cancelled" &&
-    text !== "訂單已取消" &&
-    text !== "已停止／本次無法供車"
-  ) {
-    return false;
-  }
-  if (
-    status === "completed" &&
-    text !== "行程已完成" &&
-    text !== "車輛已到指定上車點"
-  ) {
-    return false;
-  }
-  if (text === "司機已接單" || ACCEPTED_ANNOUNCEMENT_WITH_ETA.test(text)) {
-    if (projection !== undefined && projection !== "accepted") return false;
-    if (driverTaskStatus !== undefined && driverTaskStatus !== "accepted")
+  const rule =
+    text === "司機已接單" || ACCEPTED_ANNOUNCEMENT_WITH_ETA.test(text)
+      ? ACCEPTED_ANNOUNCEMENT_RULE
+      : DISPATCH_ANNOUNCEMENT_RULES.get(text);
+  if (!rule) return false;
+
+  const status = parsedStatus.value;
+  const projection = parsedProjection.value;
+  const driverTaskStatus = parsedDriverTaskStatus.value;
+  const assignmentStatus = parsedAssignmentStatus.value;
+
+  if (projection !== undefined && projection !== rule.projection) return false;
+  if (status !== undefined && !rule.allowedStatuses.has(status)) return false;
+  if (driverTaskStatus !== undefined) {
+    if (
+      rule.allowedDriverTaskStatuses &&
+      !rule.allowedDriverTaskStatuses.has(driverTaskStatus)
+    ) {
       return false;
-    if (assignmentStatus !== undefined && assignmentStatus !== "accepted")
+    }
+    if (
+      rule.disallowedDriverTaskStatuses &&
+      rule.disallowedDriverTaskStatuses.has(driverTaskStatus)
+    ) {
       return false;
-    if (status !== undefined && ACCEPTED_CONFLICTING_ORDER_STATUSES.has(status))
-      return false;
+    }
   }
-  if (text === "正在等候司機確認") {
-    if (projection !== undefined && projection !== "offered") return false;
+  if (assignmentStatus !== undefined) {
+    if (
+      rule.allowedAssignmentStatuses &&
+      !rule.allowedAssignmentStatuses.has(assignmentStatus)
+    ) {
+      return false;
+    }
+    if (
+      rule.disallowedAssignmentStatuses &&
+      rule.disallowedAssignmentStatuses.has(assignmentStatus)
+    ) {
+      return false;
+    }
   }
   return true;
 }
