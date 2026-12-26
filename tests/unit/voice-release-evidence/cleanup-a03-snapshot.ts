@@ -50,7 +50,10 @@ export function readSnapshot(sha: string, cwd: string) {
       const contents = result.subarray(offset, offset + size);
       offset += size;
       if (result[offset++] !== 10) throw new Error("truncated_blob");
-      if (!isUtf8(contents) || contents.includes(0) && !/\.[cm]?[jt]sx?$/i.test(file)) {
+      if (
+        !isUtf8(contents) ||
+        (contents.includes(0) && !/\.[cm]?[jt]sx?$/i.test(file))
+      ) {
         if (
           !/\.(?:png|jpe?g|webp|gif|ico|wav|ulaw|otf|ttf|woff2?|pdf|zip|gz|keystore|jar)$/i.test(
             file,
@@ -67,9 +70,7 @@ export function readSnapshot(sha: string, cwd: string) {
   }
   for (const entry of entries) {
     const match =
-      /^100(?:644|755) blob ([0-9a-f]{40}) +(\d+)\t([^\p{Cc}]+)$/u.exec(
-        entry,
-      );
+      /^100(?:644|755) blob ([0-9a-f]{40}) +(\d+)\t([^\p{Cc}]+)$/u.exec(entry);
     if (!match) throw new Error("unsupported_entry");
     const size = Number(match[2]);
     if (bytes + size > 24 * 1024 * 1024) flush();
