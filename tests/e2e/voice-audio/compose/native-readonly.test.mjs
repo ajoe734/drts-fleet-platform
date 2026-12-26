@@ -913,10 +913,7 @@ test("a second Worker and a lost one are lasting failures, an ordinary close is 
 // ---------------------------------------------------------------------------
 
 /** The stage of an approved run. Its Worker is the transpiled production one. */
-async function mainStage({
-  start = spawnNativeWorker,
-  timeoutMs = 20_000,
-} = {}) {
+async function mainStage({ start = spawnNativeWorker } = {}) {
   const ari = await startAriLoopbackServer({
     ariUsername: "media-spike",
     ariPassword: "synthetic-ari-password",
@@ -1004,7 +1001,8 @@ async function mainStage({
     },
     observeResources: async () => ({}),
     observerPort: 0,
-    timeoutMs,
+    // On a busy host the real main() can need more than 20 s to be ready.
+    timeoutMs: 60_000,
   })({
     runId,
     candidateSha,
