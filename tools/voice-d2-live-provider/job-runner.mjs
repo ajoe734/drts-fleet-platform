@@ -4,6 +4,7 @@ import { randomBytes } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { hostedC07Query, openC07Fixture } from "./c07-fixture.mjs";
 import { createG08Fixture, hostedG08Query } from "./g08-fixture.mjs";
+import { createR06Fixture, hostedR06Query } from "./r06-fixture.mjs";
 import { preparedUtterance } from "./prepared-case-caller.mjs";
 import {
   PREPARED_CASE_IDS,
@@ -14,6 +15,7 @@ import {
   EXECUTION_ENVELOPE,
   formatSafeStructuredLog,
   hashOpaqueId,
+  plannedProviderSessionsForCase,
   reserveRunBudget,
   scanObjectForDeniedPatterns,
 } from "./budget-and-privacy.mjs";
@@ -34,6 +36,11 @@ import { createLiveObservationBridge } from "./live-observation-bridge.mjs";
 import { evaluateAllCases } from "./scenario-evaluator.mjs";
 import {
   callerPcmDigest,
+  ensureLeadingSilenceFrames,
+  ensureTrailingSilenceFrames,
+  MIN_LEADING_SILENCE_FRAMES,
+  MIN_TRAILING_SILENCE_FRAMES,
+  synthesizeMultiTurnCaller,
   synthesizePreparedCaller,
   SYNTHETIC_AUDIO_CATALOG_VERSION,
   SYNTHETIC_UTTERANCES,
@@ -309,6 +316,605 @@ export function requestProviderDisconnect({ bridge, worker, workerBoot }) {
   );
 }
 
+const R06_NON_COMMIT_DECISIONS = new Set(["reject", "correct", "unclear"]);
+const R06_NON_COMMIT_STATUSES = new Set(["rejected", "corrected", "unclear"]);
+const R06_REACTIVE_EVENT_TYPES = Object.freeze([
+  "readback_completed",
+  "tool_observation",
+  "provider_prompt_completed",
+  "provider_disconnected",
+  "session_reconnected",
+  "snapshot_loaded",
+  "proposal_revalidated",
+  "handoff_observed",
+  "call_ended",
+]);
+
+/**
+ * Sends outbound synthetic caller frames on the ARI loopback media WebSocket,
+ * stopping immediately when `signal` aborts (handoff, hangup, or timeout).
+ */
+export async function sendAbortableAudioFrames(
+  ariServer,
+  connectionId,
+  frames,
+  intervalMs = 20,
+  signal = null,
+) {
+  if (signal?.aborted) return;
+  const ws = ariServer?.core?.mediaSockets?.get(connectionId);
+  if (!ws) {
+    for (const frame of frames) {
+      if (signal?.aborted) break;
+      await ariServer.sendSyntheticAudioFrames(
+        connectionId,
+        [frame],
+        intervalMs,
+      );
+    }
+    return;
+  }
+  const waitInterval = () =>
+    new Promise((resolve) => {
+      if (signal?.aborted || intervalMs <= 0) {
+        resolve();
+        return;
+      }
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, intervalMs);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  for (const frame of frames) {
+    if (signal?.aborted || ws.closed) break;
+    ws.sendBinary(frame);
+    await waitInterval();
+  }
+}
+
+/**
+ * Distinguishes authoritative confirmation readbacks from spoken provider
+ * prompts so VA-R06 never barges into a readback on its first audible frame
+ * and waits for provider prompts to finish playout plus a quiet settle window.
+ * Conversation disconnects and reconnects are read strictly from the bridge,
+ * so Gemini confirmation-judgment side-connection closes never fire false
+ * `provider_disconnected` signals.
+ */
+export function createVaR06SignalRouter({
+  bridge,
+  signals = new EventTarget(),
+  promptQuietMs = 600,
+  now = () => Date.now(),
+} = {}) {
+  let channelId = null;
+  let readbackActive = false;
+  let reprepareStarted = false;
+  let inFlightTools = 0;
+  let playoutEndMs = 0;
+  let lastAudibleEndMs = 0;
+  let heardAudiblePrompt = false;
+  let responseDoneSeen = false;
+  let promptTimer = null;
+  let disconnectedNotified = false;
+  let reconnectedNotified = false;
+  let snapshotNotified = false;
+  let revalidatedNotified = false;
+
+  const emit = (type, detail) => {
+    signals.dispatchEvent(new CustomEvent(type, { detail }));
+  };
+
+  const cancelPromptTimer = () => {
+    if (promptTimer !== null) {
+      clearTimeout(promptTimer);
+      promptTimer = null;
+    }
+  };
+
+  const resetPromptSpeech = () => {
+    cancelPromptTimer();
+    playoutEndMs = 0;
+    lastAudibleEndMs = 0;
+    heardAudiblePrompt = false;
+    responseDoneSeen = false;
+  };
+
+  const canCompletePrompt = () =>
+    heardAudiblePrompt &&
+    !readbackActive &&
+    !reprepareStarted &&
+    inFlightTools === 0;
+
+  const schedulePromptCompleted = () => {
+    cancelPromptTimer();
+    if (!canCompletePrompt()) return;
+    const remainingPlayoutMs = Math.max(0, lastAudibleEndMs - now());
+    const quietDelayMs = responseDoneSeen
+      ? Math.min(promptQuietMs, 100)
+      : promptQuietMs;
+    promptTimer = setTimeout(() => {
+      promptTimer = null;
+      if (!canCompletePrompt()) return;
+      resetPromptSpeech();
+      emit("provider_prompt_completed");
+    }, remainingPlayoutMs + quietDelayMs);
+  };
+
+  const handleApiFailure = (obs) => {
+    if (obs?.case_id !== "VA-R06") return;
+    if (obs.failed_kind === "tool_execution") {
+      inFlightTools = Math.max(0, inFlightTools - 1);
+      if (obs.tool_name === "present_confirmation") {
+        readbackActive = false;
+      } else if (obs.tool_name === "prepare_booking") {
+        reprepareStarted = false;
+      }
+      if (canCompletePrompt()) {
+        schedulePromptCompleted();
+      }
+    }
+  };
+
+  return {
+    signals,
+    setChannelId(id) {
+      channelId = typeof id === "string" && id.length > 0 ? id : null;
+    },
+    dispose() {
+      cancelPromptTimer();
+      readbackActive = false;
+      reprepareStarted = false;
+      inFlightTools = 0;
+      resetPromptSpeech();
+    },
+    onApiFailure: handleApiFailure,
+    onApiRequest(reqMeta) {
+      if (reqMeta?.case_id !== "VA-R06" || reqMeta.kind !== "tool_execution") {
+        return;
+      }
+      inFlightTools += 1;
+      cancelPromptTimer();
+      if (reqMeta.tool_name === "present_confirmation") {
+        readbackActive = true;
+        resetPromptSpeech();
+      } else if (
+        disconnectedNotified &&
+        reqMeta.tool_name === "prepare_booking"
+      ) {
+        reprepareStarted = true;
+        resetPromptSpeech();
+      }
+    },
+    onApiObservation(obs) {
+      if (obs?.case_id !== "VA-R06") return;
+      if (obs.kind === "upstream_failure") {
+        handleApiFailure(obs);
+        return;
+      }
+      const is2xx =
+        typeof obs.status_code === "number" &&
+        obs.status_code >= 200 &&
+        obs.status_code < 300;
+      if (obs.kind === "tool_execution") {
+        inFlightTools = Math.max(0, inFlightTools - 1);
+        if (obs.tool_name === "present_confirmation") {
+          if (is2xx && obs.outcome === "ok" && !obs.error_code) {
+            readbackActive = true;
+            resetPromptSpeech();
+          } else {
+            readbackActive = false;
+          }
+        } else if (
+          obs.tool_name === "prepare_booking" &&
+          is2xx &&
+          obs.outcome === "ok" &&
+          !obs.error_code &&
+          disconnectedNotified &&
+          typeof obs.generation === "number" &&
+          obs.generation >= 2
+        ) {
+          reprepareStarted = true;
+          resetPromptSpeech();
+        }
+        emit("tool_observation", obs);
+        if (obs.tool_name === "request_handoff") {
+          readbackActive = false;
+          resetPromptSpeech();
+          emit("handoff_observed", obs);
+        } else if (canCompletePrompt()) {
+          schedulePromptCompleted();
+        }
+      } else if (obs.kind === "confirmation_readback") {
+        readbackActive = false;
+        resetPromptSpeech();
+        if (is2xx && obs.readback_armed === true) {
+          reprepareStarted = false;
+          emit("readback_completed", {
+            confirmation_id_sha256: obs.confirmation_id_sha256,
+          });
+        }
+      } else if (obs.kind === "handoff" && is2xx) {
+        readbackActive = false;
+        resetPromptSpeech();
+        emit("handoff_observed", obs);
+      }
+      if (!snapshotNotified && bridge?.hasSnapshotLoaded("VA-R06")) {
+        snapshotNotified = true;
+        emit("snapshot_loaded");
+      }
+      if (!revalidatedNotified && bridge?.hasProposalRevalidated("VA-R06")) {
+        revalidatedNotified = true;
+        emit("proposal_revalidated");
+      }
+    },
+    onAriObservation(ariObs) {
+      if (!ariObs || typeof ariObs !== "object") return;
+      if (ariObs.kind === "external_media_flush") {
+        // Real NativeVoiceCallRoute sends FLUSH_MEDIA at the start of every
+        // readback; do NOT clear readbackActive here or readback suppression
+        // would be disabled while the confirmation is being read aloud.
+        resetPromptSpeech();
+      }
+      if (
+        channelId &&
+        (ariObs.kind === "carrier_stasis_end" ||
+          ariObs.kind === "ari_channel_hungup") &&
+        ariObs.channel_id === channelId
+      ) {
+        readbackActive = false;
+        resetPromptSpeech();
+        emit("call_ended");
+      }
+    },
+    onAriOutboundAudio(payload) {
+      if (readbackActive) return;
+      const bytes =
+        typeof payload?.bytes === "number" && payload.bytes > 0
+          ? payload.bytes
+          : 160;
+      const currentMs = now();
+      playoutEndMs = Math.max(currentMs, playoutEndMs) + bytes / 8;
+      if (typeof payload?.rms === "number" && payload.rms >= 0.01) {
+        heardAudiblePrompt = true;
+        lastAudibleEndMs = playoutEndMs;
+        responseDoneSeen = false;
+        schedulePromptCompleted();
+      }
+    },
+    onProviderWireObservation(event) {
+      if (
+        !disconnectedNotified &&
+        bridge?.hasProviderDisconnected("VA-R06")
+      ) {
+        disconnectedNotified = true;
+        readbackActive = false;
+        reprepareStarted = false;
+        inFlightTools = 0;
+        resetPromptSpeech();
+        emit("provider_disconnected");
+      }
+      if (!reconnectedNotified && bridge?.hasSessionReconnected("VA-R06")) {
+        reconnectedNotified = true;
+        emit("session_reconnected");
+      }
+      if (event?.event_type === "response_done" && canCompletePrompt()) {
+        responseDoneSeen = true;
+        schedulePromptCompleted();
+      }
+    },
+  };
+}
+
+/**
+ * Event-driven reactive caller for VA-R06. Sends each scripted turn strictly
+ * in response to observed product events (readback armed, commit receipt,
+ * finished provider prompt, disconnect, reconnect, snapshot restore,
+ * re-prepared readback), replies once to a pre-readback clarification prompt
+ * (stopping immediately on a repeated prompt), guarantees leading and trailing
+ * silence on every turn, buffers events that arrive while audio frames are
+ * still being sent, enforces VA-R06's 120s pre- and post-disconnect
+ * conversation session timeouts (240s combined cap across 2 conversation
+ * sessions), never calls reconnect or injects snapshots, and stops sending
+ * immediately on handoff, hangup, timeout, unexpected follow-up prompt, or
+ * unstaged expiry.
+ */
+export async function runVaR06ReactiveCaller({
+  turns,
+  sendFrames,
+  signals,
+  r06Fixture,
+  maxCallerFrames = EXECUTION_ENVELOPE.perCaseSyntheticCallerAudioMaxSeconds *
+    50,
+  preDisconnectTimeoutMs = EXECUTION_ENVELOPE.vaR06ConversationSessionMaxSeconds *
+    1_000,
+  postDisconnectTimeoutMs = EXECUTION_ENVELOPE.vaR06ConversationSessionMaxSeconds *
+    1_000,
+  caseTimeoutMs = preDisconnectTimeoutMs + postDisconnectTimeoutMs,
+  minLeadingSilenceFrames = MIN_LEADING_SILENCE_FRAMES,
+  minTrailingSilenceFrames = MIN_TRAILING_SILENCE_FRAMES,
+}) {
+  const sentTurns = [];
+  let framesSent = 0;
+  let stopped = null;
+  const abortController = new AbortController();
+  const eventLog = [];
+  let eventSeq = 0;
+  let activeWaiter = null;
+  let preDisconnectTimer = null;
+  let postDisconnectTimer = null;
+  let caseTimer = null;
+
+  const clearTimers = () => {
+    if (preDisconnectTimer !== null) {
+      clearTimeout(preDisconnectTimer);
+      preDisconnectTimer = null;
+    }
+    if (postDisconnectTimer !== null) {
+      clearTimeout(postDisconnectTimer);
+      postDisconnectTimer = null;
+    }
+    if (caseTimer !== null) {
+      clearTimeout(caseTimer);
+      caseTimer = null;
+    }
+  };
+
+  const stop = (status) => {
+    if (stopped) return;
+    stopped = status;
+    clearTimers();
+    abortController.abort();
+    const waiter = activeWaiter;
+    activeWaiter = null;
+    waiter?.resolve(null);
+  };
+
+  const armPostDisconnectTimer = () => {
+    if (stopped) return;
+    if (preDisconnectTimer !== null) {
+      clearTimeout(preDisconnectTimer);
+      preDisconnectTimer = null;
+    }
+    if (postDisconnectTimer === null) {
+      postDisconnectTimer = setTimeout(
+        () => stop("timeout"),
+        postDisconnectTimeoutMs,
+      );
+    }
+  };
+
+  const listeners = new Map();
+  for (const type of R06_REACTIVE_EVENT_TYPES) {
+    const listener = (event) => {
+      if (type === "handoff_observed") {
+        stop("handoff_stopped");
+        return;
+      }
+      if (type === "call_ended") {
+        stop("call_ended");
+        return;
+      }
+      if (stopped) return;
+      if (type === "provider_disconnected") {
+        armPostDisconnectTimer();
+      }
+      const entry = {
+        seq: ++eventSeq,
+        type,
+        detail: event?.detail,
+        event,
+      };
+      eventLog.push(entry);
+      if (
+        activeWaiter &&
+        entry.seq > activeWaiter.fromSeq &&
+        activeWaiter.types.includes(type) &&
+        activeWaiter.predicate(entry.event)
+      ) {
+        const waiter = activeWaiter;
+        activeWaiter = null;
+        waiter.resolve(entry);
+      }
+    };
+    listeners.set(type, listener);
+    signals.addEventListener(type, listener);
+  }
+
+  caseTimer = setTimeout(() => stop("timeout"), caseTimeoutMs);
+  preDisconnectTimer = setTimeout(() => stop("timeout"), preDisconnectTimeoutMs);
+
+  const waitFor = (eventTypes, predicate = () => true, { fromSeq = 0 } = {}) =>
+    new Promise((resolve) => {
+      if (stopped) {
+        resolve(null);
+        return;
+      }
+      const types = Array.isArray(eventTypes) ? eventTypes : [eventTypes];
+      for (const entry of eventLog) {
+        if (
+          entry.seq > fromSeq &&
+          types.includes(entry.type) &&
+          predicate(entry.event)
+        ) {
+          resolve(entry);
+          return;
+        }
+      }
+      activeWaiter = { types, predicate, fromSeq, resolve };
+    });
+
+  const isJob1Commit = (e) => {
+    const obs = e?.detail;
+    return (
+      obs?.kind === "tool_execution" &&
+      obs.tool_name === "respond_to_confirmation" &&
+      obs.status_code >= 200 &&
+      obs.status_code < 300 &&
+      obs.outcome === "ok" &&
+      !obs.error_code &&
+      obs.has_receipt === true &&
+      !R06_NON_COMMIT_DECISIONS.has(obs.confirmation_decision) &&
+      !R06_NON_COMMIT_STATUSES.has(obs.decision_status)
+    );
+  };
+
+  const sendTurn = async (key) => {
+    if (stopped || abortController.signal.aborted) return false;
+    const turn = turns?.[key];
+    if (!turn || !Array.isArray(turn.frames) || turn.frames.length === 0) {
+      stop("fixture_unavailable");
+      return false;
+    }
+    const paddedFrames = ensureTrailingSilenceFrames(
+      ensureLeadingSilenceFrames(turn.frames, minLeadingSilenceFrames),
+      minTrailingSilenceFrames,
+    );
+    if (framesSent + paddedFrames.length > maxCallerFrames) {
+      stop("audio_budget_exceeded");
+      return false;
+    }
+    sentTurns.push(key);
+    for (let i = 0; i < paddedFrames.length; i += 1) {
+      if (stopped || abortController.signal.aborted) return false;
+      framesSent += 1;
+      await sendFrames([paddedFrames[i]], {
+        signal: abortController.signal,
+        turnKey: key,
+        frameIndex: i,
+        frameCount: paddedFrames.length,
+      });
+      if (stopped || abortController.signal.aborted) return false;
+    }
+    return !stopped;
+  };
+
+  const result = () => ({
+    status: stopped,
+    sent_turns: sentTurns,
+    frames_sent: framesSent,
+  });
+
+  const requestAndAwaitReadback = async (turnKey) => {
+    let seq = eventSeq;
+    if (!(await sendTurn(turnKey))) return false;
+    const first = await waitFor(
+      ["readback_completed", "provider_prompt_completed"],
+      undefined,
+      { fromSeq: seq },
+    );
+    if (!first) return false;
+    if (first.type === "readback_completed") return true;
+    // System asked a clarifying question before preparing readback: send one
+    // fixed reply if available, and fail closed immediately if it asks again.
+    if (
+      !Array.isArray(turns?.clarifyLocation?.frames) ||
+      turns.clarifyLocation.frames.length === 0
+    ) {
+      stop("unexpected_followup_prompt");
+      return false;
+    }
+    seq = eventSeq;
+    if (!(await sendTurn("clarifyLocation"))) return false;
+    const afterClarify = await waitFor(
+      ["readback_completed", "provider_prompt_completed"],
+      undefined,
+      { fromSeq: seq },
+    );
+    if (!afterClarify) return false;
+    if (afterClarify.type === "readback_completed") return true;
+    stop("unexpected_followup_prompt");
+    return false;
+  };
+
+  try {
+    // 1. Request Job 1 and wait for its readback to arm (allowing one clarification).
+    if (!(await requestAndAwaitReadback("requestFirst"))) return result();
+
+    // 2. Confirm Job 1, wait for commit receipt, then wait for the system's
+    // spoken result prompt to finish (never firing before the commit).
+    const s2 = eventSeq;
+    if (!(await sendTurn("confirmFirst"))) return result();
+    const committed = await waitFor("tool_observation", isJob1Commit, {
+      fromSeq: s2,
+    });
+    if (!committed) return result();
+    if (
+      !(await waitFor("provider_prompt_completed", undefined, {
+        fromSeq: committed.seq,
+      }))
+    ) {
+      return result();
+    }
+
+    // 3. Request Job 2 and wait for its readback to arm with staged expiry
+    // (allowing one clarification).
+    if (!(await requestAndAwaitReadback("requestSecond"))) return result();
+    if (r06Fixture?.isExpiredStaged() !== true) {
+      stop("fixture_unavailable");
+      return result();
+    }
+
+    // 4. Answer the expired Job 2 proposal; wait for controlled disconnect.
+    const s4 = eventSeq;
+    if (!(await sendTurn("confirmSecondExpired"))) return result();
+    const disc = await waitFor("provider_disconnected", undefined, {
+      fromSeq: s4,
+    });
+    if (!disc) return result();
+
+    // 5. Wait for the product itself to reconnect AND restore snapshot
+    // (regardless of arrival order).
+    const rec = await waitFor("session_reconnected", undefined, {
+      fromSeq: disc.seq,
+    });
+    if (!rec) return result();
+    const snap = await waitFor("snapshot_loaded", undefined, {
+      fromSeq: disc.seq,
+    });
+    if (!snap) return result();
+    const afterRecoverySeq = Math.max(rec.seq, snap.seq);
+
+    // 6. Wait for re-prepared Job 2 readback, asking to resume only if the
+    // model finishes a spoken prompt before re-preparing.
+    const next = await waitFor(
+      ["readback_completed", "provider_prompt_completed"],
+      undefined,
+      { fromSeq: afterRecoverySeq },
+    );
+    if (!next) return result();
+    if (next.type === "provider_prompt_completed") {
+      const s5 = eventSeq;
+      if (!(await sendTurn("resumeAfterReconnect"))) return result();
+      if (!(await waitFor("readback_completed", undefined, { fromSeq: s5 }))) {
+        return result();
+      }
+    }
+
+    // 7. Confirm the re-prepared Job 2 proposal and wait for revalidation.
+    const s6 = eventSeq;
+    if (!(await sendTurn("confirmSecondRevalidated"))) return result();
+    if (!(await waitFor("proposal_revalidated", undefined, { fromSeq: s6 }))) {
+      return result();
+    }
+    return {
+      status: "completed",
+      sent_turns: sentTurns,
+      frames_sent: framesSent,
+    };
+  } finally {
+    clearTimers();
+    activeWaiter = null;
+    for (const [type, listener] of listeners.entries()) {
+      signals.removeEventListener(type, listener);
+    }
+  }
+}
+
 async function runJob() {
   const startedAtMs = Date.now();
   const executedAt = new Date(startedAtMs).toISOString();
@@ -432,6 +1038,8 @@ async function runJob() {
       // Boot unmodified candidate worker against Job-local ARI loopback + transparent API proxy.
       const ariUser = `d2-${randomBytes(6).toString("hex")}`;
       const ariPass = randomBytes(16).toString("hex");
+      let activeC07Fixture;
+      let activeR06Router = null;
       const ariServer = await startAriLoopbackServer({
         ariUsername: ariUser,
         ariPassword: ariPass,
@@ -439,12 +1047,14 @@ async function runJob() {
         carrierEndpointName: carrierEndpoint,
         negotiatedFormat: "ulaw",
       });
-      ariServer.core.on("observation", (ariObs) =>
-        bridge.onAriObservation(ariObs),
-      );
-      ariServer.core.on("outbound_audio", (payload) =>
-        bridge.onAriOutboundAudio(payload),
-      );
+      ariServer.core.on("observation", (ariObs) => {
+        bridge.onAriObservation(ariObs);
+        activeR06Router?.onAriObservation(ariObs);
+      });
+      ariServer.core.on("outbound_audio", (payload) => {
+        bridge.onAriOutboundAudio(payload);
+        activeR06Router?.onAriOutboundAudio(payload);
+      });
       let ariWsConnected = false;
       ariServer.core.on("ari_ws_connected", () => {
         ariWsConnected = true;
@@ -454,13 +1064,20 @@ async function runJob() {
       const onObservation = (obs) => {
         bridge.onApiObservation(obs);
         requestProviderDisconnect({ bridge, worker: workerChild, workerBoot });
+        activeR06Router?.onApiObservation(obs);
       };
       const apiProxy = await startApiObserverProxy({
         upstreamBaseUrl: process.env.VOICE_API_BASE_URL.trim(),
         expectedCandidateSha: inputs.candidate_sha,
         requireExactShaMatch: true,
-        onRequest: (reqMeta) => bridge.onApiRequest(reqMeta),
+        onRequest: (reqMeta) => {
+          bridge.onApiRequest(reqMeta);
+          activeR06Router?.onApiRequest(reqMeta);
+        },
         onObservation,
+        onUpstreamFailure: (failure) => {
+          activeR06Router?.onApiFailure(failure);
+        },
       });
 
       const workerPort = 15000 + Math.floor(Math.random() * 5000);
@@ -481,7 +1098,6 @@ async function runJob() {
       );
       const workerEnv = { ...process.env };
       delete workerEnv.D2_PREPARED_GRANT_BASE64;
-      let activeC07Fixture;
       const workerChild = spawn(
         process.execPath,
         [
@@ -528,6 +1144,7 @@ async function runJob() {
             if (observation) bridge.onProviderSchemaRejection(observation);
           } else if (row?.kind === "provider_wire_observation") {
             bridge.onProviderWireObservation(row.event);
+            activeR06Router?.onProviderWireObservation(row.event);
           } else if (row?.kind === "provider_connection_close_result") {
             workerBoot.provider_disconnect =
               row.closed === true ? "closed" : "not_closed";
@@ -597,7 +1214,20 @@ async function runJob() {
                 continue;
               }
             }
-            if (sessionsUsed >= sessionBudgetCap) break;
+            if (caseId === "VA-R05") {
+              // Normal booking never returns contract outcome:"pending" from
+              // apps/api (only rebook savepoint uncertainty at
+              // voice-domain-tool-ports.ts:6042 does). Do not burn a paid
+              // session until a real pending fixture & durable-event observer
+              // exist.
+              fixtureStatus[caseId] = "fixture_unavailable";
+              continue;
+            }
+            const caseSessions = plannedProviderSessionsForCase(
+              caseId,
+              provider,
+            );
+            if (sessionsUsed + caseSessions > sessionBudgetCap) break;
 
             bridge.beginCase(caseId);
 
@@ -619,10 +1249,15 @@ async function runJob() {
             const g08Ready =
               caseId !== "VA-G08" ||
               (await g08Query?.("SELECT 1;").catch(() => null)) === 1;
+            const r06Query = caseId === "VA-R06" ? hostedR06Query() : null;
+            const r06Ready =
+              caseId !== "VA-R06" ||
+              (await r06Query?.("SELECT 1;").catch(() => null)) === 1;
             if (
               !utterance ||
               !ttsToken ||
               !g08Ready ||
+              !r06Ready ||
               (caseId === "VA-C07" && !c07Fixture)
             ) {
               fixtureStatus[caseId] = "fixture_unavailable";
@@ -631,6 +1266,7 @@ async function runJob() {
             }
 
             let synth;
+            let r06Turns = null;
             let bargeInSynth = null;
             let followUp;
             try {
@@ -639,6 +1275,9 @@ async function runJob() {
                   utterance,
                   ttsToken,
                 );
+              } else if (caseId === "VA-R06" && utterance.turns) {
+                r06Turns = await synthesizeMultiTurnCaller(utterance, ttsToken);
+                synth = r06Turns.requestFirst;
               } else
                 synth = await synthesizeUtteranceViaCloudTts({
                   text: utterance.text,
@@ -673,7 +1312,7 @@ async function runJob() {
               continue;
             }
 
-            sessionsUsed += 1;
+            sessionsUsed += caseSessions;
             executedSyntheticCalls += 1;
 
             let activeConnectionId = null;
@@ -722,10 +1361,21 @@ async function runJob() {
                   account: carrierEndpoint,
                 })
               : null;
+            const r06Fixture = r06Query
+              ? createR06Fixture({
+                  query: r06Query,
+                  dnis: syntheticDnis,
+                  account: carrierEndpoint,
+                })
+              : null;
+            activeR06Router = r06Turns
+              ? createVaR06SignalRouter({ bridge })
+              : null;
             apiProxy.setActiveCase(caseId, {
               faultProfile,
               g08Fixture,
               c07Fixture,
+              r06Fixture,
               g11Descriptions: grant?.g11_geo_sandbox_search_descriptions,
               onBeforeDelayedResponse:
                 caseId === "VA-R05" ? triggerBargeInOnce : null,
@@ -754,16 +1404,37 @@ async function runJob() {
               fixtureChannelId: c07Fixture?.channelId,
             });
             g08Fixture?.bindChannel(channelId);
+            r06Fixture?.bindChannel(channelId);
+            if (activeR06Router) activeR06Router.setChannelId(channelId);
 
             try {
               const connectionId = await mediaConnected;
               activeConnectionId = connectionId;
               bridge.onMediaConnected({ caseId, connectionId });
-              await ariServer.sendSyntheticAudioFrames(
-                connectionId,
-                synth.frames,
-                20,
-              );
+              if (caseId === "VA-R06" && r06Turns && activeR06Router) {
+                const outcome = await runVaR06ReactiveCaller({
+                  turns: r06Turns,
+                  signals: activeR06Router.signals,
+                  r06Fixture,
+                  sendFrames: (frames, meta) =>
+                    sendAbortableAudioFrames(
+                      ariServer,
+                      connectionId,
+                      frames,
+                      20,
+                      meta?.signal,
+                    ).catch(() => undefined),
+                });
+                if (outcome.status === "fixture_unavailable") {
+                  fixtureStatus[caseId] = "fixture_unavailable";
+                }
+              } else {
+                await ariServer.sendSyntheticAudioFrames(
+                  connectionId,
+                  synth.frames,
+                  20,
+                );
+              }
 
               if (prepared) {
                 await new Promise((resolve) =>
@@ -789,7 +1460,9 @@ async function runJob() {
               }
 
               // Bounded provider response window (<= 12s within 60s per-case cap).
-              if (caseId === "VA-R05") {
+              if (caseId === "VA-R06") {
+                // Already waited reactively inside runVaR06ReactiveCaller.
+              } else if (caseId === "VA-R05") {
                 const waitEnd = Date.now() + 12_000;
                 while (Date.now() < waitEnd) {
                   if (bridge.hasOperationAccepted("VA-R05") && !bargeInSent) {
@@ -823,6 +1496,8 @@ async function runJob() {
               await apiProxy.waitForIdle(2_000);
               apiProxy.setActiveCase(null);
               activeC07Fixture = null;
+              activeR06Router?.dispose();
+              activeR06Router = null;
               bridge.onSessionClosed({ caseId });
               bridge.endCase(caseId);
             }
