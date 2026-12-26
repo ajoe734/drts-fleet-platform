@@ -35,6 +35,16 @@ test("the isolated driver accounts for the ordered plan without granting D2 cred
       {
         runId,
         candidateSha,
+        readback: {
+          booking: async () => ({
+            status: "blocked",
+            reason: "missing_booking_playback",
+          }),
+          dispatch: async () => ({
+            status: "blocked",
+            reason: "missing_booking_receipt",
+          }),
+        },
         async diagnose(stopping) {
           assert.equal(stopping, signal);
           calls++;

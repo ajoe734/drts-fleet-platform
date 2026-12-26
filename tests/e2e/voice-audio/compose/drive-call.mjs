@@ -121,6 +121,190 @@ async function boundSession(run, fixture, readSlot, channel) {
   return slot;
 }
 
+const effectNames = [
+  "orders",
+  "jobs",
+  "assignments",
+  "tasks",
+  "dispatch",
+  "receipts",
+  "consumed",
+];
+function checkEffects(counts, expected) {
+  requireCheck(
+    effectNames.every((name) => counts?.[name] === expected),
+    "unexpected_booking",
+  );
+}
+
+// A completed tool is a pair on one native connection. Check order at the
+// time of the readback, before accepting an answer or looking for an order.
+function completedTools({ events, failures }) {
+  requireCheck(!failures.length && events.length % 2 === 0, "incomplete_tool");
+  const names = [];
+  const seen = new Set();
+  for (let i = 0; i < events.length; i += 2) {
+    const call = events[i],
+      output = events[i + 1];
+    const id = call.sessionIdHash + ":" + call.toolCallIdHash;
+    requireCheck(
+      call.kind === "tool_call" &&
+        output.kind === "tool_output" &&
+        call.sessionIdHash &&
+        call.sessionIdHash === output.sessionIdHash &&
+        call.toolCallIdHash &&
+        call.toolCallIdHash === output.toolCallIdHash &&
+        !seen.has(id) &&
+        output.atMs >= call.atMs,
+      "unbound_tool_output",
+    );
+    seen.add(id);
+    names.push(call.toolName);
+  }
+  return names;
+}
+
+// The C04 store reads the current run's database. Keep the original
+// presentation in memory. Never reconstruct one from a consumed row.
+export function bookingReadback(run, fixture, store, tools) {
+  let pinned, accepted;
+  const effects = async (n) => checkEffects(await store.effects(run), n);
+  async function reread() {
+    const { channel, armed, presentation: p } = pinned;
+    const s = await store.readSlot(run, fixture, channel, armed.confirmation);
+    requireCheck(
+      s?.voice_session_id === armed.session &&
+        s.call_id === p.callId &&
+        s.confirmation_id === armed.confirmation &&
+        s.proposal_ref === p.proposal.proposalRef &&
+        s.readback_playback_id === p.playbackId &&
+        s.playback_generation === p.playbackGeneration &&
+        s.armed_after_playback_seq != null &&
+        Number(s.armed_after_playback_seq) === p.playbackSequence &&
+        s.effect === "create_booking" &&
+        s.route_matches &&
+        s.timing === "on_demand",
+      "unbound_presentation",
+    );
+    return s;
+  }
+  return Object.freeze({
+    async beforeAnswer(channel, armed) {
+      const names = completedTools(tools);
+      requireCheck(
+        !pinned &&
+          channel &&
+          armed?.session &&
+          armed.confirmation &&
+          names.length >= 3 &&
+          names.slice(0, -2).every((n) => n === "resolve_location") &&
+          names.at(-2) === "prepare_booking" &&
+          names.at(-1) === "present_confirmation" &&
+          tools.events.every(
+            (e) => e.sessionIdHash === tools.events[0].sessionIdHash,
+          ),
+        "invalid_booking_sequence",
+      );
+      const slot = await store.readSlot(run, fixture, channel);
+      const presentation = await store.capturePresentation(run, slot, armed);
+      await effects(0);
+      pinned = structuredClone({ channel, armed, presentation, names });
+    },
+    async booking(answer) {
+      if (!pinned) {
+        await effects(0);
+        return { status: "blocked", reason: "missing_booking_playback" };
+      }
+      const names = completedTools(tools);
+      requireCheck(
+        !accepted &&
+          names.length === pinned.names.length + 1 &&
+          pinned.names.every((n, i) => names[i] === n) &&
+          names.at(-1) === "respond_to_confirmation" &&
+          answer?.confirmation === pinned.armed.confirmation &&
+          answer.session === pinned.armed.session &&
+          answer.receivedFrames > 0 &&
+          answer.firstInputEpoch > pinned.presentation.armedAtInputEpoch,
+        "unconfirmed_booking",
+      );
+      const s = await reread();
+      if (answer.decision === "reject") {
+        await effects(0);
+        requireCheck(
+          s.state === "invalidated" &&
+            s.decision === "reject" &&
+            s.confirmation_state === "invalidated" &&
+            !s.order_id &&
+            !s.active_confirmation_id,
+          "invalid_rejection",
+        );
+        return { status: "blocked", reason: "booking_rejected" };
+      }
+      requireCheck(
+        answer.decision === "confirm" &&
+          s.state === "consumed" &&
+          s.decision === "confirm" &&
+          s.receipt_status === "succeeded" &&
+          s.order_id &&
+          answer.principalId &&
+          answer.sourceUtteranceRefs?.length === 1 &&
+          answer.sourceUtteranceRefs[0],
+        "unconfirmed_booking",
+      );
+      await effects(1);
+      accepted = structuredClone({ order: s.order_id, job: s.job_id, answer });
+      return { status: "passed" };
+    },
+    async dispatch() {
+      if (!accepted) {
+        await effects(0);
+        return { status: "blocked", reason: "missing_booking_receipt" };
+      }
+      const s = await reread();
+      const { answer, order, job } = accepted;
+      const { legId, report } = await store.readSettlement(
+        run,
+        s.voice_session_id,
+      );
+      requireCheck(
+        s.order_id === order &&
+          job &&
+          s.job_id === job &&
+          s.receipt_status === "succeeded" &&
+          !report.session_open &&
+          report.order_bound &&
+          report.dispatch === "completed" &&
+          report.recording === "completed" &&
+          answer.hangup?.voiceSessionId === s.voice_session_id &&
+          answer.hangup.pbxCarrierLegId === legId,
+        "dispatch_mismatch",
+      );
+      const receipt = await store.offered(
+        run,
+        fixture,
+        s,
+        {
+          ...pinned.presentation,
+          principalId: answer.principalId,
+          sourceUtteranceRefs: answer.sourceUtteranceRefs,
+        },
+        answer.hangup,
+      );
+      requireCheck(
+        receipt.order_sha256 === digestBytes(order) &&
+          receipt.job_sha256 === digestBytes(job) &&
+          receipt.confirmation_sha256 ===
+            digestBytes(pinned.armed.confirmation) &&
+          receipt.task_sha256 &&
+          receipt.assignment_sha256,
+        "dispatch_mismatch",
+      );
+      await effects(1);
+      return { status: "passed" };
+    },
+  });
+}
+
 async function finish(child, command) {
   if (!child?.pid) return;
   const exited = () => child.exitCode !== null || child.signalCode !== null;
@@ -280,6 +464,7 @@ export async function openCall({
       runId,
       candidateSha,
       close,
+      readback: bookingReadback(run, api.fixture, modules, state.tools),
       audioProfile: () => negotiated,
       content: () => state.content,
       profile: () => sessionProfile(state),
@@ -365,10 +550,7 @@ export async function openCall({
           signal,
         );
         const effects = await modules.effects(run);
-        requireCheck(
-          Object.values(effects).every((n) => n === 0),
-          "unexpected_booking",
-        );
+        checkEffects(effects, 0);
         const track = (name) => {
           const { wav, counters } = captured[name];
           if (!wav && cutReturn && name === "pbxToUa") return counters;
@@ -435,11 +617,7 @@ export async function driveCall({
     await call.diagnose(signal);
     return { status: "passed" };
   }
-  return {
-    status: "blocked",
-    reason:
-      step.id === "dispatch_readback"
-        ? "missing_booking_receipt"
-        : "live_not_authorized",
-  };
+  if (step.id === "booking_happy_path") return call.readback.booking();
+  if (step.id === "dispatch_readback") return call.readback.dispatch();
+  return { status: "blocked", reason: "live_not_authorized" };
 }
