@@ -133,14 +133,18 @@ async function boundSession(run, fixture, readSlot, channel) {
 // With neither a pending handoff nor an active recorder, the production
 // closePbxHandoffCarrier records only the inbound leg's end. The session
 // remains available for a racing enqueue. Never infer closure from BYE.
-export async function carrierEnded(run, fixture, channel, session) {
+async function inboundCarrier(run, fixture, channel, session) {
   const { rows } = await run.database.query(
-    `SELECT ended_at IS NOT NULL AND ended_at >= started_at AS ended
+    `SELECT leg_id, ended_at IS NOT NULL AND ended_at >= started_at AS ended
    FROM voice.call_leg WHERE voice_session_id=$1 AND provider_account_id=$2
      AND provider_leg_id=$3 AND leg_role='inbound_carrier'`,
     [session, fixture.providerAccountId, channel],
   );
-  return rows.length === 1 && rows[0].ended === true;
+  return rows.length === 1 ? rows[0] : undefined;
+}
+
+export async function carrierEnded(run, fixture, channel, session) {
+  return (await inboundCarrier(run, fixture, channel, session))?.ended === true;
 }
 
 const effectNames = [
@@ -186,6 +190,36 @@ function completedTools({ events, failures }) {
   return names;
 }
 
+function checkBookingCounts(counts, hasJob) {
+  for (const name of effectNames) {
+    const expected = ["jobs", "assignments", "tasks"].includes(name)
+      ? Number(hasJob)
+      : 1;
+    requireCheck(counts?.[name] === expected, "unexpected_booking");
+  }
+}
+
+const missingRecording = {
+  status: "blocked",
+  reason: "missing_recording_proof",
+};
+
+// Give each smoke step its own cancellation and leave room for cleanup within
+// the harness deadline. Only incomplete observations can be retried.
+async function pollSettlement(signal, limit, read) {
+  const deadline = performance.now() + limit;
+  do {
+    signal?.throwIfAborted();
+    const result = await read();
+    signal?.throwIfAborted();
+    if (result) return result;
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) break;
+    await delay(Math.min(250, remaining), undefined, { signal });
+  } while (performance.now() < deadline);
+  return missingRecording;
+}
+
 // The C04 store reads the current run's database. Keep the original
 // presentation in memory. Never reconstruct one from a consumed row.
 export function bookingReadback(run, fixture, store, tools) {
@@ -199,6 +233,9 @@ export function bookingReadback(run, fixture, store, tools) {
         s.call_id === p.callId &&
         s.confirmation_id === armed.confirmation &&
         s.proposal_ref === p.proposal.proposalRef &&
+        s.proposal_id === p.proposal.proposalId &&
+        s.intent_id === p.proposal.intentId &&
+        s.operation_ref === p.proposal.operationRef &&
         s.readback_playback_id === p.playbackId &&
         s.playback_generation === p.playbackGeneration &&
         s.armed_after_playback_seq != null &&
@@ -209,6 +246,59 @@ export function bookingReadback(run, fixture, store, tools) {
       "unbound_presentation",
     );
     return s;
+  }
+  // Ordinary PBX hangup ends the carrier but can leave the session open.
+  // Use the Worker's persisted recorder cutoff, never the BYE time or the
+  // length of our packet capture. C04 verifies it again in createdBooking.
+  async function recorderClose(legId) {
+    const { channel, armed, presentation } = pinned;
+    const carrier = await inboundCarrier(run, fixture, channel, armed.session);
+    requireCheck(
+      carrier?.ended === true && legId && carrier.leg_id === legId,
+      "unbound_carrier",
+    );
+    const journal = await new store.VoiceBookingRepository(
+      run.database,
+    ).readRecordingContinuation(armed.session);
+    const [closure, ...others] = journal.filter((e) => e.kind === "closure");
+    if (!closure) {
+      requireCheck(!accepted.close, "lost_recording");
+      return;
+    }
+    const { endedAt, endMs } = closure.payload;
+    const close = {
+      voiceSessionId: armed.session,
+      pbxCarrierLegId: legId,
+      endedAt,
+      endMs,
+    };
+    requireCheck(
+      !others.length &&
+        closure.eventKey === "closure" &&
+        closure.scope.brandId === fixture.brandId &&
+        closure.scope.callId === presentation.callId &&
+        closure.scope.legId === legId &&
+        closure.scope.recordingId ===
+          digestBytes(JSON.stringify([armed.session, legId])) &&
+        Number.isFinite(Date.parse(endedAt)) &&
+        Number.isSafeInteger(endMs) &&
+        endMs > 0 &&
+        (!accepted.close || isDeepStrictEqual(accepted.close, close)),
+      "unbound_recording",
+    );
+    accepted.close = close;
+    return close;
+  }
+
+  async function settlement(trace) {
+    const state = await store.readSettlement(run, pinned.armed.session);
+    const { report } = state;
+    trace.settlement = report;
+    for (const status of [report.recording, report.dispatch])
+      requireCheck(!["failed", "dead_letter"].includes(status), "work_failed");
+    const close = await recorderClose(state.legId);
+    if (close) trace.closure = digestBytes(JSON.stringify(close));
+    return { ...state, close };
   }
   return Object.freeze({
     async beforeAnswer(channel, armed) {
@@ -257,6 +347,21 @@ export function bookingReadback(run, fixture, store, tools) {
       );
       const s = await reread();
       requireCheck(s.input_epoch === answer.inputEpoch, "stale_epoch");
+      const attestation = answer.utterance;
+      requireCheck(
+        attestation?.echoFiltered === true &&
+          attestation.callerLegId === answer.session &&
+          attestation.confirmationId === answer.confirmation &&
+          attestation.startedAfterPlaybackSeq ===
+            pinned.presentation.playbackSequence &&
+          attestation.playbackGeneration ===
+            pinned.presentation.playbackGeneration &&
+          attestation.sourceUtteranceRef === answer.sourceUtteranceRefs?.[0] &&
+          answer.principalId &&
+          answer.sourceUtteranceRefs?.length === 1 &&
+          answer.sourceUtteranceRefs[0],
+        "unconfirmed_booking",
+      );
       if (answer.decision === "reject") {
         await effects(0);
         requireCheck(
@@ -269,72 +374,84 @@ export function bookingReadback(run, fixture, store, tools) {
         );
         return { status: "blocked", reason: "booking_rejected" };
       }
-      const attestation = answer.utterance;
       requireCheck(
-        attestation?.echoFiltered === true &&
-          attestation.callerLegId === answer.session &&
-          attestation.confirmationId === answer.confirmation &&
-          attestation.startedAfterPlaybackSeq ===
-            pinned.presentation.playbackSequence &&
-          attestation.playbackGeneration ===
-            pinned.presentation.playbackGeneration &&
-          attestation.sourceUtteranceRef === answer.sourceUtteranceRefs?.[0] &&
-          answer.decision === "confirm" &&
+        answer.decision === "confirm" &&
           s.state === "consumed" &&
           s.decision === "confirm" &&
           s.receipt_status === "succeeded" &&
-          s.order_id &&
-          answer.principalId &&
-          answer.sourceUtteranceRefs?.length === 1 &&
-          answer.sourceUtteranceRefs[0],
+          s.order_id,
         "unconfirmed_booking",
       );
-      if (!s.job_id) {
-        const counts = await store.effects(run);
-        requireCheck(
-          ["orders", "receipts", "consumed", "dispatch"].every(
-            (k) => counts[k] === 1,
-          ) && ["jobs", "tasks", "assignments"].every((k) => counts[k] === 0),
-          "unexpected_booking",
-        );
-        const snapshot = await store
-          .bindVoiceAudioReadback(run, fixture)
-          .createdBooking({
-            sessionId: s.voice_session_id,
-            confirmationId: s.confirmation_id,
-            intentId: s.intent_id,
-            proposalRef: s.proposal_ref,
-            operationRef: s.operation_ref,
-            orderId: s.order_id,
-            expectOffer: false,
-            presentation: {
-              ...pinned.presentation,
-              assertedCallerPhone: "+886900000123",
-              principalId: answer.principalId,
-              sourceUtteranceRefs: answer.sourceUtteranceRefs,
-            },
-          });
-        store.assertAwaitingFirstDispatch(snapshot);
-        accepted = structuredClone({
-          order: s.order_id,
-          answer,
-          receipt: snapshot.receiptId,
-          work: snapshot.dispatchWorkId,
+      const presentation = {
+        ...pinned.presentation,
+        assertedCallerPhone: "+886900000123",
+        principalId: answer.principalId,
+        sourceUtteranceRefs: answer.sourceUtteranceRefs,
+      };
+      // Pin the command and work even if the runner already created a job.
+      // This read precedes BYE and must not assume any recorder closure.
+      const snapshot = await store
+        .bindVoiceAudioReadback(run, fixture)
+        .createdBooking({
+          sessionId: s.voice_session_id,
+          confirmationId: s.confirmation_id,
+          intentId: s.intent_id,
+          proposalRef: s.proposal_ref,
+          operationRef: s.operation_ref,
+          orderId: s.order_id,
+          expectOffer: false,
+          presentation,
         });
-        return { status: "blocked", reason: "missing_recording_proof" };
-      }
-      await effects(1);
-      accepted = structuredClone({ order: s.order_id, job: s.job_id, answer });
+      const job = snapshot.dispatchJobs[0]?.id;
+      requireCheck(
+        snapshot.orderId === s.order_id &&
+          snapshot.receiptId &&
+          snapshot.dispatchWorkId &&
+          snapshot.dispatchJobs.length <= 1 &&
+          (!s.job_id || job === s.job_id),
+        "unbound_receipt",
+      );
+      if (snapshot.dispatchWorkStatus === "pending" && !job)
+        store.assertAwaitingFirstDispatch(snapshot);
+      checkBookingCounts(await store.effects(run), Boolean(job));
+      accepted = structuredClone({
+        presentation,
+        job,
+        order: s.order_id,
+        receipt: snapshot.receiptId,
+        work: snapshot.dispatchWorkId,
+      });
       return { status: "passed" };
     },
-    async dispatch() {
+    async afterHangup(signal, trace, limit = 8000) {
+      if (!accepted) {
+        await effects(0);
+        return { status: "blocked", reason: "booking_rejected" };
+      }
+      trace.command = digestBytes(accepted.receipt);
+      trace.work = digestBytes(accepted.work);
+      return pollSettlement(signal, limit, async () => {
+        const { close } = await settlement(trace);
+        if (close) return { status: "passed" };
+      });
+    },
+    async dispatch(signal, limit = 38_000, trace = {}) {
       if (!accepted) {
         await effects(0);
         return { status: "blocked", reason: "missing_booking_receipt" };
       }
-      const s = await reread();
-      const { answer, order, job } = accepted;
-      if (!job) {
+      const { order, presentation, receipt, work } = accepted;
+      return pollSettlement(signal, limit, async () => {
+        const { close, report, evidenceRef } = await settlement(trace);
+        const s = await reread();
+        requireCheck(
+          s.order_id === order &&
+            s.state === "consumed" &&
+            s.decision === "confirm" &&
+            s.receipt_status === "succeeded" &&
+            (!accepted.job || s.job_id === accepted.job),
+          "dispatch_mismatch",
+        );
         const { rows } = await run.database.query(
           `SELECT w.status FROM voice.command_receipt r
             JOIN voice.work_item w ON w.command_id=r.command_id
@@ -342,68 +459,50 @@ export function bookingReadback(run, fixture, store, tools) {
             WHERE r.command_id=$2 AND r.call_id=$3 AND r.intent_id=$4
               AND r.action='create_owned_order' AND r.status='succeeded'
               AND r.order_id=$5 AND w.work_id=$6`,
-          [
-            s.voice_session_id,
-            accepted.receipt,
-            s.call_id,
-            s.intent_id,
-            order,
-            accepted.work,
-          ],
+          [s.voice_session_id, receipt, s.call_id, s.intent_id, order, work],
         );
-        const counts = await store.effects(run);
         requireCheck(
           rows.length === 1 &&
-            rows[0].status === "pending" &&
-            s.order_id === order &&
-            !s.job_id &&
-            ["orders", "receipts", "consumed", "dispatch"].every(
-              (k) => counts[k] === 1,
-            ) &&
-            ["jobs", "tasks", "assignments"].every((k) => counts[k] === 0),
+            ["pending", "leased", "completed"].includes(rows[0].status),
           "dispatch_mismatch",
         );
-        return { status: "blocked", reason: "missing_recording_proof" };
-      }
-      const { legId, report } = await store.readSettlement(
-        run,
-        s.voice_session_id,
-      );
-      requireCheck(
-        s.order_id === order &&
-          job &&
-          s.job_id === job &&
-          s.receipt_status === "succeeded" &&
-          !report.session_open &&
-          report.order_bound &&
-          report.dispatch === "completed" &&
-          report.recording === "completed" &&
-          answer.hangup?.voiceSessionId === s.voice_session_id &&
-          answer.hangup.pbxCarrierLegId === legId,
-        "dispatch_mismatch",
-      );
-      const receipt = await store.offered(
-        run,
-        fixture,
-        s,
-        {
-          ...pinned.presentation,
-          principalId: answer.principalId,
-          sourceUtteranceRefs: answer.sourceUtteranceRefs,
-        },
-        answer.hangup,
-      );
-      requireCheck(
-        receipt.order_sha256 === digestBytes(order) &&
-          receipt.job_sha256 === digestBytes(job) &&
-          receipt.confirmation_sha256 ===
-            digestBytes(pinned.armed.confirmation) &&
-          receipt.task_sha256 &&
-          receipt.assignment_sha256,
-        "dispatch_mismatch",
-      );
-      await effects(1);
-      return { status: "passed" };
+        trace.effects = await store.effects(run);
+        // A commit may land between reads. Re-read until the work, slot and
+        // settlement agree, then use the transactional offer verifier.
+        if (
+          report.dispatch !== rows[0].status ||
+          s.work_status !== rows[0].status ||
+          Boolean(s.job_id) !== Boolean(trace.effects.jobs)
+        )
+          return;
+        checkBookingCounts(trace.effects, Boolean(s.job_id));
+        if (
+          !close ||
+          !evidenceRef ||
+          report.recording !== "completed" ||
+          !report.order_bound ||
+          report.dispatch !== "completed" ||
+          !s.job_id
+        )
+          return;
+        const offer = await store.offered(run, fixture, s, presentation, close);
+        requireCheck(
+          offer.order_sha256 === digestBytes(order) &&
+            offer.receipt_sha256 === digestBytes(receipt) &&
+            offer.work_sha256 === digestBytes(work) &&
+            offer.work === "completed" &&
+            offer.job_sha256 === digestBytes(s.job_id) &&
+            offer.confirmation_sha256 ===
+              digestBytes(pinned.armed.confirmation) &&
+            offer.task_sha256 &&
+            offer.assignment_sha256,
+          "dispatch_mismatch",
+        );
+        accepted.job = s.job_id;
+        trace.offer = offer;
+        await effects(1);
+        return { status: "passed" };
+      });
     },
   });
 }
@@ -593,9 +692,9 @@ export async function openCall({
         });
         return booking.booked;
       },
-      async dispatch() {
+      async dispatch(signal) {
         requireCheck(booking, "missing_booking");
-        return booking.verifyDispatch();
+        return booking.verifyDispatch(signal);
       },
       audioProfile: () => negotiated,
       content: () => state.content,
@@ -749,7 +848,7 @@ export async function driveCall({
     return { status: "passed" };
   }
   if (step.id === "booking_happy_path") return call.book(signal);
-  if (step.id === "dispatch_readback") return call.dispatch();
+  if (step.id === "dispatch_readback") return call.dispatch(signal);
   return { status: "blocked", reason: "live_not_authorized" };
 }
 
@@ -785,6 +884,8 @@ async function runBooking({
     consent: "utt_b01_02",
     stops: { pickup: "松壽路20號", dropoff: "南港軟體園區二期" },
   };
+  // GAP2 can select a validated refusal turn here. Never translate unclear
+  // speech or a missing receipt into a rejection.
   const clips = [script.request, script.consent].map((id) => {
     const { case_id, transcoded } = playbackAssets.find(
       (t) => t.turn_id === id && t.case_id === "VA-B01",
@@ -935,25 +1036,26 @@ async function runBooking({
     const result = await wait(
       async () => {
         const s = await read(armed.confirmation);
+        if (s?.state === "invalidated" && s.decision === "reject") return s;
         return s?.state === "consumed" && s.receipt_status === "succeeded" && s;
       },
       "booking_timeout",
       12500,
     );
-    const decision = state.notes.find((n) => n.type === "judged");
+    const [decision, ...extra] = state.notes.filter((n) => n.type === "judged");
+    const rejected = result.state === "invalidated";
     requireCheck(
-      decision?.clip === script.consent &&
-        decision.decision === "confirm" &&
-        result.order_id &&
+      !extra.length &&
+        decision?.clip === clips[1].id &&
+        decision.decision === (rejected ? "reject" : "confirm") &&
+        result.decision === decision.decision &&
+        (rejected ? !result.order_id : result.order_id) &&
         result.voice_session_id === armed.session,
       "unbound_answer",
     );
     const [exchange, ...duplicates] = exchanges.filter(
       (e) =>
-        e.name === "respond_to_confirmation" &&
-        e.session_id === armed.session &&
-        e.decision === "confirm" &&
-        e.data?.outcome === "ok",
+        e.name === "respond_to_confirmation" && e.session_id === armed.session,
     );
     const context = exchange?.context;
     const heardByWorker = context?.confirmationUtterance;
@@ -963,7 +1065,9 @@ async function runBooking({
     requireCheck(
       !duplicates.length &&
         context?.voiceSessionId === armed.session &&
-        called?.call?.args?.decision === "confirm" &&
+        exchange.decision === decision.decision &&
+        exchange.data?.outcome === "ok" &&
+        called?.call?.args?.decision === decision.decision &&
         called.call.args.proposal_ref === slot.proposal_ref &&
         called.call.done.call_id === context.providerCallId &&
         called.call.done.response_id === context.providerResponseId &&
@@ -976,19 +1080,14 @@ async function runBooking({
         context.sourceUtteranceRefs[0] === heardByWorker.sourceUtteranceRef,
       "decision_drift",
     );
-    trace.order = digestBytes(result.order_id);
+    if (!rejected) trace.order = digestBytes(result.order_id);
     trace.confirmation = digestBytes(armed.confirmation);
     trace.receipt = result.receipt_status;
     trace.decision = result.decision;
     trace.effects = await modules.effects(run);
-    requireCheck(
-      trace.effects.orders === 1 &&
-        trace.effects.receipts === 1 &&
-        trace.effects.consumed === 1 &&
-        trace.effects.dispatch === 1,
-      "booking_count",
-    );
-    await wait(() => heard().length >= 2, "booking_response_timeout", 7000);
+    if (rejected) checkEffects(trace.effects, 0);
+    else
+      await wait(() => heard().length >= 2, "booking_response_timeout", 7000);
     const answer = {
       session: armed.session,
       confirmation: armed.confirmation,
@@ -1001,8 +1100,7 @@ async function runBooking({
     };
     trace.armedEpoch = slot.input_epoch;
     trace.answerEpoch = result.input_epoch;
-    const booked = await readback.booking(answer);
-    trace.booking = booked.status;
+    const confirmation = await readback.booking(answer);
     ua.hangup();
     hangup = true;
     await wait(() => frames.some((f) => f.type === "closed"), "ua_not_closed");
@@ -1035,10 +1133,42 @@ async function runBooking({
         (await current.emptyPbx(signal)),
       "booking_not_closed",
     );
-    const settled = await modules.readSettlement(run, armed.session);
-    trace.settlement = settled.report;
+    const booked = await readback.afterHangup(signal, trace);
+    requireCheck(
+      !state.failed &&
+        !current.gap &&
+        (rejected
+          ? confirmation.reason === "booking_rejected" &&
+            booked.reason === confirmation.reason
+          : confirmation.status === "passed"),
+      "booking_interrupted",
+    );
+    trace.booking = booked.status;
     trace.effects = await modules.effects(run);
-    return { booked, verifyDispatch: readback.dispatch };
+    return {
+      booked,
+      async verifyDispatch(dispatchSignal) {
+        const dispatchTrace = {};
+        try {
+          const result = await readback.dispatch(
+            dispatchSignal,
+            undefined,
+            dispatchTrace,
+          );
+          dispatchTrace.result = result;
+          return result;
+        } finally {
+          writeFileSync(
+            directory + "/dispatch.json",
+            JSON.stringify(dispatchTrace, null, 2),
+            {
+              flag: "wx",
+              mode: 0o600,
+            },
+          );
+        }
+      },
+    };
   } catch (error) {
     // A line number in this pinned checkout locates failed invariants
     // without exporting a stack, a database value or a provider payload.

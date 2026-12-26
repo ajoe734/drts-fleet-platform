@@ -147,6 +147,9 @@ export const isolatedSystem = Object.freeze({
         ...load("../provider/native-tool-events.ts"),
         ...load("../provider/full-booking/database.ts"),
         ...load("../api-db/readback.ts"),
+        VoiceBookingRepository: load(
+          "../../../../apps/api/src/modules/voice-booking/voice-booking.repository.ts",
+        ).VoiceBookingRepository,
         ...load(
           "../../../../apps/voice-media-worker/src/providers/native-voice/current-time-context.ts",
         ),

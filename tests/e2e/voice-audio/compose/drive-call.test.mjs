@@ -166,16 +166,28 @@ function exampleBooking() {
       counts[key] = n;
   };
   fill(0);
-  const journal = [{
-    kind: "closure", eventKey: "closure",
-    scope: { brandId: "brand", callId: "call", legId: "leg",
-      recordingId: digestBytes(JSON.stringify(["session", "leg"])) },
-    payload: { endedAt: "2026-12-26T00:00:00.000Z", endMs: 25000 },
-  }];
+  const journal = [
+    {
+      kind: "closure",
+      eventKey: "closure",
+      scope: {
+        brandId: "brand",
+        callId: "call",
+        legId: "leg",
+        recordingId: digestBytes(JSON.stringify(["session", "leg"])),
+      },
+      payload: { endedAt: "2026-12-26T00:00:00.000Z", endMs: 25000 },
+    },
+  ];
   const settlement = {
     legId: "leg",
     evidenceRef: "manifest",
-    report: {session_open: true, order_bound: true, dispatch: "completed", recording: "completed"},
+    report: {
+      session_open: true,
+      order_bound: true,
+      dispatch: "completed",
+      recording: "completed",
+    },
   };
   const offered = {
     order_sha256: digestBytes("order"),
@@ -190,7 +202,7 @@ function exampleBooking() {
   const store = {
     VoiceBookingRepository: class {
       async readRecordingContinuation(id) {
-        assert.equal(id,"session");
+        assert.equal(id, "session");
         return journal;
       }
     },
@@ -211,7 +223,12 @@ function exampleBooking() {
         playbackSequence: 3,
         playbackGeneration: 4,
         armedAtInputEpoch: 1,
-        proposal: { proposalRef: "ref", proposalId: "proposal", intentId: "intent", operationRef: "operation" },
+        proposal: {
+          proposalRef: "ref",
+          proposalId: "proposal",
+          intentId: "intent",
+          operationRef: "operation",
+        },
       };
     },
     effects: async () => counts,
@@ -220,8 +237,10 @@ function exampleBooking() {
       assert.equal(presentation.playbackId, "play");
       assert.deepEqual(presentation.sourceUtteranceRefs, ["caller"]);
       assert.deepEqual(hangup, {
-        voiceSessionId: "session", pbxCarrierLegId: "leg",
-        endedAt: "2026-12-26T00:00:00.000Z", endMs: 25000,
+        voiceSessionId: "session",
+        pbxCarrierLegId: "leg",
+        endedAt: "2026-12-26T00:00:00.000Z",
+        endMs: 25000,
       });
       return offered;
     },
@@ -232,17 +251,18 @@ function exampleBooking() {
         assert.equal(input.orderId, "order");
         return {
           orderId: input.orderId,
-          receiptId: "receipt", dispatchWorkId: "work",
+          receiptId: "receipt",
+          dispatchWorkId: "work",
           dispatchWorkStatus: slot.work_status,
-          dispatchJobs: slot.job_id ? [{id: slot.job_id}] : [],
+          dispatchJobs: slot.job_id ? [{ id: slot.job_id }] : [],
         };
       },
     }),
     assertAwaitingFirstDispatch: (snapshot) =>
       assert.equal(snapshot.dispatchWorkStatus, "pending"),
   };
-  const work = {status: "completed"};
-  const carrier = {leg_id:"leg", ended:true};
+  const work = { status: "completed" };
+  const carrier = { leg_id: "leg", ended: true };
   const run = {
     database: {
       query: async (sql, args) => {
@@ -251,23 +271,46 @@ function exampleBooking() {
           return { rows: [carrier] };
         }
         assert.match(sql, /JOIN voice.work_item/u);
-        assert.deepEqual(args, ["session","receipt","call","intent","order","work"]);
+        assert.deepEqual(args, [
+          "session",
+          "receipt",
+          "call",
+          "intent",
+          "order",
+          "work",
+        ]);
         return { rows: [work] };
       },
     },
   };
-  const readback = bookingReadback(run, {providerAccountId:"account", brandId:"brand"}, store, tools);
+  const readback = bookingReadback(
+    run,
+    { providerAccountId: "account", brandId: "brand" },
+    store,
+    tools,
+  );
   function dispatchJob(ready) {
     slot.job_id = ready ? "job" : null;
-    work.status = slot.work_status = settlement.report.dispatch = ready ? "completed" : "pending";
-    for (const key of ["jobs", "assignments", "tasks"]) counts[key] = Number(ready);
+    work.status =
+      slot.work_status =
+      settlement.report.dispatch =
+        ready ? "completed" : "pending";
+    for (const key of ["jobs", "assignments", "tasks"])
+      counts[key] = Number(ready);
   }
   return {
     slot,
     answer,
     tools,
     counts,
-    readback, store, settlement, journal, offered, dispatchJob, carrier, work,
+    readback,
+    store,
+    settlement,
+    journal,
+    offered,
+    dispatchJob,
+    carrier,
+    work,
     present: () => readback.beforeAnswer("channel", armed),
     confirm: () => {
       append("respond_to_confirmation");
@@ -298,7 +341,17 @@ test("C04 reads the original presentation and the same confirmed receipt through
   await b.present();
   b.confirm();
   assert.deepEqual(await b.readback.booking(b.answer), { status: "passed" });
-  assert.deepEqual(await b.readback.dispatch(), { status: "passed" });
+  const trace = {};
+  assert.deepEqual(await b.readback.afterHangup(undefined, trace, 0), {
+    status: "passed",
+  });
+  const dispatched = {};
+  assert.deepEqual(await b.readback.dispatch(undefined, 0, dispatched), {
+    status: "passed",
+  });
+  assert.equal(dispatched.offer.receipt_sha256, trace.command);
+  assert.equal(dispatched.offer.work_sha256, trace.work);
+  assert.equal(dispatched.closure, trace.closure);
   b.slot.job_id = "another";
   await assert.rejects(b.readback.dispatch(), /dispatch_mismatch/u);
 });
@@ -348,6 +401,10 @@ test("a refusal requires the invalidated slot and zero effects, and cannot grant
     status: "blocked",
     reason: "booking_rejected",
   });
+  assert.equal(
+    (await b.readback.afterHangup(undefined, {}, 0)).reason,
+    "booking_rejected",
+  );
   assert.deepEqual(await b.readback.dispatch(), {
     status: "blocked",
     reason: "missing_booking_receipt",
@@ -375,51 +432,57 @@ test("C04 follows the same receipt from pending through recorder closure and a l
     }
     return b.settlement;
   };
-  assert.deepEqual(await b.readback.dispatch(undefined, 1500), {status:"passed"});
+  assert.deepEqual(await b.readback.dispatch(undefined, 1500), {
+    status: "passed",
+  });
   assert.ok(reads >= 2);
 });
 
 test("C04 checks the ended carrier, journal, confirmed order, receipt and work even for an early job", async () => {
   for (const corrupt of [
-    b => b.slot.order_id = "swapped",
-    b => b.slot.intent_id = "swapped",
-    b => b.slot.decision = "reject",
-    b => b.settlement.legId = "other",
-    b => b.carrier.leg_id = "other",
-    b => b.carrier.ended = false,
-    b => b.journal[0].scope.legId = "other",
-    b => b.journal[0].scope.recordingId = "other",
-    b => b.journal[0].payload.endMs = 0,
-    b => delete b.journal[0].payload.endedAt,
-    b => b.journal.push(b.journal[0]),
-    b => b.offered.receipt_sha256 = digestBytes("other"),
-    b => b.offered.work_sha256 = digestBytes("other"),
-    b => b.settlement.report.dispatch = "dead_letter",
-    b => b.settlement.report.recording = "failed",
-    b => b.counts.assignments++,
+    (b) => (b.slot.order_id = "swapped"),
+    (b) => (b.slot.intent_id = "swapped"),
+    (b) => (b.slot.decision = "reject"),
+    (b) => (b.settlement.legId = "other"),
+    (b) => (b.carrier.leg_id = "other"),
+    (b) => (b.carrier.ended = false),
+    (b) => (b.journal[0].scope.legId = "other"),
+    (b) => (b.journal[0].scope.recordingId = "other"),
+    (b) => (b.journal[0].payload.endMs = 0),
+    (b) => delete b.journal[0].payload.endedAt,
+    (b) => b.journal.push(b.journal[0]),
+    (b) => (b.offered.receipt_sha256 = digestBytes("other")),
+    (b) => (b.offered.work_sha256 = digestBytes("other")),
+    (b) => (b.settlement.report.dispatch = "dead_letter"),
+    (b) => (b.settlement.report.recording = "failed"),
+    (b) => b.counts.assignments++,
   ]) {
     const b = exampleBooking();
     await b.present();
     b.confirm();
     await b.readback.booking(b.answer);
     corrupt(b);
-    await assert.rejects(b.readback.dispatch(undefined,0), undefined, String(corrupt));
+    await assert.rejects(
+      b.readback.dispatch(undefined, 0),
+      undefined,
+      String(corrupt),
+    );
   }
 });
 
 test("C04 cannot replace a missing closure or evidence with a BYE or a job", async () => {
-  for(const corrupt of [
-    b => b.journal.pop(),
-    b => delete b.settlement.evidenceRef,
-    b => b.settlement.report.order_bound = false,
-    b => b.settlement.report.recording = "pending",
+  for (const corrupt of [
+    (b) => b.journal.pop(),
+    (b) => delete b.settlement.evidenceRef,
+    (b) => (b.settlement.report.order_bound = false),
+    (b) => (b.settlement.report.recording = "pending"),
   ]) {
     const b = exampleBooking();
     await b.present();
     b.confirm();
     await b.readback.booking(b.answer);
     corrupt(b);
-    assert.equal((await b.readback.dispatch(undefined,0)).status, "blocked");
+    assert.equal((await b.readback.dispatch(undefined, 0)).status, "blocked");
   }
 });
 
@@ -432,10 +495,13 @@ test("a pending request is checked by command and work IDs and never counts as a
   b.settlement.report.recording = null;
   await b.readback.booking(b.answer);
   const expected = { status: "blocked", reason: "missing_recording_proof" };
-  assert.deepEqual(await b.readback.dispatch(undefined,0), expected);
-  await assert.rejects(b.readback.dispatch(AbortSignal.abort()),{name:"AbortError"});
+  assert.deepEqual(await b.readback.afterHangup(undefined, {}, 0), expected);
+  assert.deepEqual(await b.readback.dispatch(undefined, 0), expected);
+  await assert.rejects(b.readback.dispatch(AbortSignal.abort()), {
+    name: "AbortError",
+  });
   b.slot.order_id = "swapped";
-  await assert.rejects(b.readback.dispatch(undefined,0), /dispatch_mismatch/u);
+  await assert.rejects(b.readback.dispatch(undefined, 0), /dispatch_mismatch/u);
 });
 
 test("hangup requires one ended inbound leg for the exact session, account and Stasis channel", async () => {
@@ -475,5 +541,7 @@ test("C04 accepts a job that first appears between BYE and the first dispatch re
   b.dispatchJob(false);
   await b.readback.booking(b.answer);
   b.dispatchJob(true);
-  assert.deepEqual(await b.readback.dispatch(undefined,0), {status:"passed"});
+  assert.deepEqual(await b.readback.dispatch(undefined, 0), {
+    status: "passed",
+  });
 });
