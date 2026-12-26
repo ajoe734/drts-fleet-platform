@@ -661,6 +661,12 @@ test("the flush that starts a confirmation readback is not taken for the fence",
         bridge.onAriObservation(flush);
         router.onAriObservation(flush);
       },
+      sound: (follows_output) =>
+        bridge.onAriOutboundAudio({
+          connectionId: "connection",
+          rms: 0.2,
+          follows_output,
+        }),
     });
     router.dispose();
     assert.equal(bridge.hasOutputFenced(CASE_ID), heard.length === 1);
@@ -702,6 +708,18 @@ test("the flush that starts a confirmation readback is not taken for the fence",
     run((on) => (on.interrupt(), on.flush(false))),
     0,
     "the output was over by itself",
+  );
+  assert.equal(
+    run((on) => (on.interrupt(), on.sound(false), on.flush(true))),
+    0,
+    "only what was said after that was dropped",
+  );
+  assert.equal(
+    run(
+      (on) => (on.sound(false), on.interrupt(), on.sound(true), on.flush(true)),
+    ),
+    1,
+    "the interrupted output went on until it was dropped",
   );
   assert.equal(
     run((on) => (on.interrupt(), on.flush(false), on.flush(true))),
@@ -2618,7 +2636,8 @@ async function answerCall(channelId, dnis) {
           await sleep(200);
           return media.send("FLUSH_MEDIA");
         case "drops its output only when that is over":
-        case "drops its output only when nothing but silence is left": {
+        case "drops its output only when nothing but silence is left":
+        case "drops only what it says after its output is over": {
           deaf = true;
           // Never far ahead of what is played.
           void say(20_000, 20, 20);
@@ -2631,6 +2650,11 @@ async function answerCall(channelId, dnis) {
           if (wrong.includes("silence"))
             packets(silence(2000), 160).forEach((part) => media.send(part));
           await over;
+          if (wrong.includes("after")) {
+            // All at once, and most of it is still queued at the flush.
+            void say(1000, 1000);
+            await sleep(200);
+          }
           deaf = false;
           return media.send("FLUSH_MEDIA");
         }
@@ -4239,6 +4263,7 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
     ...[
       "drops its output only when that is over",
       "drops its output only when nothing but silence is left",
+      "drops only what it says after its output is over",
     ].map((worker) => ({
       worker,
       chain: [ACCEPTED, INTERRUPTED],

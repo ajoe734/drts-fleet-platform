@@ -1667,6 +1667,8 @@ async function runJob() {
         const audio = {
           ...payload,
           audible_parts: audibleParts(workerFrame),
+          // It joins the queue only after this.
+          follows_output: activeRouter?.hasOutputLeft(),
           audible_sha256: recogniseSound?.(
             {
               connectionId: payload.connectionId,

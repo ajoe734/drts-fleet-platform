@@ -394,6 +394,8 @@ export function createLiveObservationBridge({
         // The answer that left the operation open, once one was seen.
         acceptedOperation: null,
         callerInterruptedObserved: false,
+        // What the caller interrupted was heard to its end.
+        interruptedOutputOver: false,
         // The caller has said all of what they interrupted with.
         interruptionOver: false,
         outputFencedEmitted: false,
@@ -1084,6 +1086,7 @@ export function createLiveObservationBridge({
       rms,
       audible_parts: parts,
       audible_sha256: digests = [],
+      follows_output: followsOutput,
     }) {
       const targetCaseId = caseId ?? activeCaseId;
       const audible = typeof rms === "number" && rms >= AUDIBLE_RMS_THRESHOLD;
@@ -1097,6 +1100,10 @@ export function createLiveObservationBridge({
         hashOpaqueId(connectionId) !== state.sessionConnectionHash
       ) {
         return;
+      }
+      // Nothing was left to hear when this came, so it is something else.
+      if (state.callerInterruptedObserved && followsOutput === false) {
+        state.interruptedOutputOver = true;
       }
       // The old output was dropped. Either nothing new can have been said yet,
       // or this very sound was played before, whoever announces it now.
@@ -1201,11 +1208,12 @@ export function createLiveObservationBridge({
         state.readbackFlushExpected = false;
         return;
       }
-      // Nor does one that found nothing left to drop: what the caller had
-      // interrupted was over by itself.
+      // Nor does one that found nothing left to drop, or only what was said
+      // later: what the caller had interrupted was over by itself.
       if (
         state.callerInterruptedObserved &&
         !state.outputFencedEmitted &&
+        !state.interruptedOutputOver &&
         ariObs.dropped_output !== false
       ) {
         state.outputFencedEmitted = true;
