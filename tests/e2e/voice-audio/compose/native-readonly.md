@@ -110,17 +110,18 @@ Worker 端以 GAP3 的 `subscribeNativeProviderObservation` 訂閱原生事件�
 
 ## 驗收證據
 
-基底是 `origin/dev` 的 `1d64278b5fc468c780f3dc73cfb4b2d80472cbc7`。最終 SHA、完整命令輸出與
+基底是 `origin/dev` 的 `ace7a47fea8556ec3a9db353ecbf4fd2f9dff872`。最終 SHA、完整命令輸出與
 SHA-256 記在開發機的 `.local/voice-e2e-compose-001-dev-33/`。環境是開發 VM、Node 22.23.2。
 外部邊界的替身有供應商 socket、業務 API、SIP 來電端、tcpdump、資料庫、平台區域與 PBX
-版本回應。判定、核准預檢與 Worker 程式碼都沒有替身。
+版本回應。判定、核准預檢與 Worker 程式碼都沒有替身。設定核對另有一組測試使用正式的
+`checkWorkerProfileConsistency`，啟動正式 `main()` 的測試則代入固定結果。
 
 | 驗收項                   | 原始碼依據與修改位置                                                                                       | 舊版與修正版                                                                                           | 測試                                                                     | 未驗項與限制                     |
 | ------------------------ | ---------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------ | -------------------------------- |
 | 1. 原生 Worker stage     | `isolated-wiring.mjs` 寫死 hosted transport `false` 並以 `--eval` 注入替身。新增 `native-worker-stage.mjs` | 舊：只有注入替身的啟動方式。新：只接受 `node --import <觀測檔> dist/server.js`，注入時停止             | `native-worker-stage.test.mjs`，另以轉譯後的正式 `main()` 啟動並正常結束 | 未建 Worker 映像，未在容器中執行 |
 | 2. 原生事件與 API 的對應 | `provider-stage.mjs` 會改工具名稱，GAP3 沒有輸出摘要。新增 `native-readonly.mjs`                           | 舊：`tool_result_sent` 只有呼叫與工具名稱。新：同一事件有 `output_sha256`，並與 API 回應相符           | `native-readonly.test.mjs`，OpenAI 與 Gemini 正式 session 各一次         | 真模型、真 RTP 與真資料庫未執行  |
-| 3. 離線拒絕路徑          | 同上兩個檔案，`run-harness.mjs` 未改                                                                       | 跨執行、第二個 socket、呼叫或結果錯配、替身、ARI 模擬器、缺授權或預算，都以固定代碼停止                | 兩個測試檔。逐項移除檢查後，對應測試會失敗                               | 無                               |
-| 4. 正式入口仍拒絕 live   | `run.mjs`                                                                                                  | 以核准的 live scope 執行 `../run.mjs`，結束碼 2、`live_not_authorized`、`livePasses` 0、沒有啟動 stage | `native-worker-stage.test.mjs` 最後一項                                  | 完整 CI、獨立審查與合併在交付後  |
+| 3. 離線拒絕路徑          | 同上兩個檔案，`run-harness.mjs` 未改                                                                       | 跨執行、第二個 socket、呼叫或結果錯配、替身、ARI 模擬器、缺授權或預算，都以固定代碼停止                | 兩個測試檔。逐項移除其中 73 處檢查或設定，每次都有測試失敗               | 無                               |
+| 4. 正式入口仍拒絕 live   | `../run.mjs`，未改                                                                                         | 以核准的 live scope 執行 `../run.mjs`，結束碼 2、`live_not_authorized`、`livePasses` 0、沒有啟動 stage | `native-worker-stage.test.mjs` 最後一項                                  | 完整 CI、獨立審查與合併在交付後  |
 
 ```bash
 pnpm --filter '@drts/api^...' run build
