@@ -232,6 +232,11 @@ type StoredTenantInvoice = TenantInvoiceRecord & {
   artifactDownloadMetadata: ControlledDownloadMetadata;
 };
 
+type TenantInvoicePeriod = Pick<
+  StoredTenantInvoice,
+  "tenantId" | "periodStart" | "periodEnd"
+>;
+
 type ReimbursementBatchFilters = {
   status?: ReimbursementBatchRecord["status"];
   periodMonth?: string;
@@ -1492,12 +1497,7 @@ export class BillingSettlementService implements OnModuleInit {
     this.assertTenantScope(tenantId, command.tenantId);
     this.assertClosedPeriod(command.periodStart, command.periodEnd);
 
-    const existingInvoice = this.tenantInvoices.find(
-      (invoice) =>
-        invoice.tenantId === command.tenantId &&
-        invoice.periodStart === command.periodStart &&
-        invoice.periodEnd === command.periodEnd,
-    );
+    const existingInvoice = await this.findTenantInvoiceForPeriod(command);
     if (existingInvoice) {
       return this.cloneInvoice(
         this.ensureTenantInvoiceArtifact(existingInvoice),
@@ -1593,13 +1593,10 @@ export class BillingSettlementService implements OnModuleInit {
       artifactDownloadMetadata,
     };
 
-    this.tenantInvoices = [this.cloneInvoice(invoice), ...this.tenantInvoices];
-    await this.persistChanges(
-      {
-        tenantInvoices: [this.cloneInvoice(invoice)],
-      },
-      "generate_tenant_invoice",
-    );
+    const recorded = await this.storeTenantInvoiceOnce(invoice);
+    if (recorded.invoiceId !== invoiceId) {
+      return this.cloneInvoice(this.ensureTenantInvoiceArtifact(recorded));
+    }
     this.auditNotificationService.recordNotification({
       tenantId: command.tenantId,
       channel: "ops_notice",
@@ -1628,6 +1625,56 @@ export class BillingSettlementService implements OnModuleInit {
     );
 
     return this.cloneInvoice(invoice);
+  }
+
+  /** What this instance knows; only complete when there is no database. */
+  private findHeldTenantInvoice(period: TenantInvoicePeriod) {
+    return this.tenantInvoices.find(
+      (invoice) =>
+        invoice.tenantId === period.tenantId &&
+        invoice.periodStart === period.periodStart &&
+        invoice.periodEnd === period.periodEnd,
+    );
+  }
+
+  /** Asks the database: another instance may have issued this period. */
+  private async findTenantInvoiceForPeriod(period: TenantInvoicePeriod) {
+    const repository = this.billingSettlementRepository;
+    return repository?.isEnabled()
+      ? repository.findInvoiceForPeriod(period)
+      : this.findHeldTenantInvoice(period);
+  }
+
+  /**
+   * Saves the invoice unless its period got one meanwhile, and returns the one
+   * that counts. This instance lists it only after it is saved: a failed save
+   * must not answer the next request as if an invoice existed.
+   */
+  private async storeTenantInvoiceOnce(
+    invoice: StoredTenantInvoice,
+  ): Promise<StoredTenantInvoice> {
+    const repository = this.billingSettlementRepository;
+    let recorded: StoredTenantInvoice | undefined;
+    if (repository?.isEnabled()) {
+      try {
+        recorded = await repository.createInvoiceIfAbsent(
+          this.cloneInvoice(invoice),
+        );
+      } catch (error) {
+        repository.reportPersistenceFailure(error, "generate_tenant_invoice");
+        throw error;
+      }
+    } else {
+      await this.persistChanges(
+        { tenantInvoices: [this.cloneInvoice(invoice)] },
+        "generate_tenant_invoice",
+      );
+      // No await between this look and the listing below.
+      recorded = this.findHeldTenantInvoice(invoice);
+    }
+    if (recorded && recorded.invoiceId !== invoice.invoiceId) return recorded;
+    this.tenantInvoices = [this.cloneInvoice(invoice), ...this.tenantInvoices];
+    return invoice;
   }
 
   private buildInvoiceLineDescription(trip: BillingSettlementTripRecord) {

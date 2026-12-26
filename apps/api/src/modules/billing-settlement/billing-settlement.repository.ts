@@ -1189,6 +1189,48 @@ export class BillingSettlementRepository {
       .filter((invoice) => invoice.tenantId === tenantId);
   }
 
+  /** The invoice this tenant already has for exactly this period. */
+  async findInvoiceForPeriod(
+    invoice: Pick<
+      StoredTenantInvoiceRecord,
+      "tenantId" | "periodStart" | "periodEnd"
+    >,
+    executor: Pick<DatabaseService, "query"> = this.databaseService!,
+  ): Promise<StoredTenantInvoiceRecord | null> {
+    const result = await executor.query<JsonRecordRow>(
+      `SELECT record FROM billing.phase1_tenant_invoices
+        WHERE tenant_id = $1 AND period_start = $2 AND period_end = $3
+        ORDER BY created_at, invoice_id
+        LIMIT 1`,
+      [invoice.tenantId, invoice.periodStart, invoice.periodEnd],
+    );
+    return result.rows[0]
+      ? this.parseRecord<StoredTenantInvoiceRecord>(
+          result.rows[0].record,
+          "billing.phase1_tenant_invoices",
+        )
+      : null;
+  }
+
+  /**
+   * Saves a new invoice unless the period already has one, and returns the one
+   * that counts. The lock makes requests on any API instance decide in turn.
+   */
+  async createInvoiceIfAbsent(
+    invoice: StoredTenantInvoiceRecord,
+  ): Promise<StoredTenantInvoiceRecord> {
+    return this.databaseService!.withTransaction(async (client) => {
+      await client.query(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        [`tenant-invoice:${invoice.tenantId}`],
+      );
+      const existing = await this.findInvoiceForPeriod(invoice, client);
+      if (existing) return existing;
+      await this.persistChanges({ tenantInvoices: [invoice] }, client);
+      return invoice;
+    });
+  }
+
   async findInvoiceForMail(tenantId: string, invoiceId: string) {
     const result = await this.databaseService!.query<JsonRecordRow>(
       `SELECT record FROM billing.phase1_tenant_invoices WHERE tenant_id = $1 AND invoice_id = $2`,

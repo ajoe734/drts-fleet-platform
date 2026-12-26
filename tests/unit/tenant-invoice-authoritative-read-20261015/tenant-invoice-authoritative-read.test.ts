@@ -254,9 +254,15 @@ async function createAuthoritativeReadHarness(options?: {
       sql.includes("FROM billing.phase1_tenant_invoices") &&
       sql.includes("WHERE tenant_id = $1")
     ) {
-      const [requestedTenantId] = values as [string];
+      const [requestedTenantId, periodStart, periodEnd] = values as string[];
       const rows = [...state.persistedInvoices.values()]
         .filter((invoice) => invoice.tenantId === requestedTenantId)
+        .filter(
+          (invoice) =>
+            !sql.includes("period_start = $2") ||
+            (invoice.periodStart === periodStart &&
+              invoice.periodEnd === periodEnd),
+        )
         .sort((left, right) => right.createdAt.localeCompare(left.createdAt))
         .map((invoice) => ({ record: structuredClone(invoice) }));
       return { rows };
@@ -295,6 +301,8 @@ async function createAuthoritativeReadHarness(options?: {
   const databaseService = {
     isEnabled: () => true,
     query,
+    withTransaction: (run: (client: { query: typeof query }) => unknown) =>
+      run({ query }),
   } as unknown as DatabaseService;
 
   const repository = new BillingSettlementRepository(databaseService);
