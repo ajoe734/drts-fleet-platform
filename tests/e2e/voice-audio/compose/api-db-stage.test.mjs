@@ -23,12 +23,14 @@ import {
   digestBytes,
   fixtureSha256,
 } from "../evidence/format.mjs";
+import { wiring } from "../run.mjs";
 import {
   ApiDbStageError,
   createApiDbStageFactory,
   DEFAULT_API_DB_TIMEOUT_MS,
 } from "./api-db-stage.mjs";
 import { createAsteriskStageFactory } from "./asterisk-stage.mjs";
+import { LIMITS } from "./isolated-wiring.mjs";
 import {
   createLifecycleCancellation,
   createManualScheduler,
@@ -882,11 +884,27 @@ test("DB cleanup failure after migration cancellation reports api_db_cleanup_fai
 });
 
 // ---------------------------------------------------------------------------
-// 5. 180 s migration budget vs run.mjs 180 s acquireMs budget
+// 5. Slow migrations under the limits of run.mjs
 // ---------------------------------------------------------------------------
 
-test("180s migration exhausts run.mjs 180s acquireMs budget and late arrival cleans up once", async () => {
-  const ns = freshNamespace("timeout-180s-migration");
+test("run.mjs gives every stage its whole limit and stays within 900 s", () => {
+  const { acquireMs, callMs, drainMs, releaseMs } = wiring.timeouts;
+  const { apiDbStage, asteriskStage, workerStage } = LIMITS;
+  const providerStage = 15_000; // Reserved in compose/README.md.
+  assert.equal(
+    apiDbStage + asteriskStage + workerStage + providerStage,
+    acquireMs,
+  );
+  const worstCase =
+    acquireMs +
+    SMOKE_STEP_IDS.length * callMs +
+    drainMs +
+    REQUIRED_STAGE_IDS.length * releaseMs;
+  assert.equal(worstCase, 880_000);
+});
+
+test("a 200 s migration exhausts the stage limit and late arrival cleans up once", async () => {
+  const ns = freshNamespace("timeout-200s-migration");
   const approvedScope = makeScope(ns);
   const events = [];
   const scheduler = createManualScheduler(0);
@@ -900,14 +918,14 @@ test("180s migration exhausts run.mjs 180s acquireMs budget and late arrival cle
 
   const apiDbFactory = createApiDbStageFactory({
     env: {},
-    timeoutMs: 180_000,
+    timeoutMs: LIMITS.apiDbStage,
     withDatabase: async (_env, use) => {
       markMigrationStarted();
       await new Promise((resolve) => {
         finishMigration = resolve;
       });
       await use({
-        runId: "db-slow-180s",
+        runId: "db-slow-200s",
         database: {},
         connectionString: SECRET_URL,
         schema: makeSchema(approvedScope),
@@ -934,18 +952,13 @@ test("180s migration exhausts run.mjs 180s acquireMs budget and late arrival cle
       asteriskFactory,
       events,
       scheduler,
-      timeouts: {
-        acquireMs: 180_000,
-        callMs: 60_000,
-        drainMs: 10_000,
-        releaseMs: 25_000,
-      },
+      timeouts: wiring.timeouts,
     }),
   );
 
-  // Let api_db start migrating, then advance to the exact 180s budget boundary.
+  // Let api_db start migrating, then advance to the exact limit of the stage.
   await migrationStarted;
-  scheduler.advance(180_000);
+  scheduler.advance(200_000);
   // Now resolve the late migration.
   finishMigration();
 
@@ -967,7 +980,7 @@ test("180s migration exhausts run.mjs 180s acquireMs budget and late arrival cle
   ]);
 });
 
-test("170s migration leaves only 10s for later stages under run.mjs 180s acquireMs budget", async () => {
+test("an overall limit below the sum of the stages cuts a later stage short", async () => {
   const ns = freshNamespace("timeout-170s-plus-15s");
   const approvedScope = makeScope(ns);
   const events = [];
@@ -1044,12 +1057,7 @@ test("170s migration leaves only 10s for later stages under run.mjs 180s acquire
       asteriskFactory,
       events,
       scheduler,
-      timeouts: {
-        acquireMs: 180_000,
-        callMs: 60_000,
-        drainMs: 10_000,
-        releaseMs: 25_000,
-      },
+      timeouts: { ...wiring.timeouts, acquireMs: 180_000 },
     }),
   );
 
@@ -1297,7 +1305,7 @@ test("errors from withDatabase, startApi, observeResources, and env never leak D
 });
 
 // ---------------------------------------------------------------------------
-// 8. Formal run.mjs wiring remains unchanged (missing_stage)
+// 8. Cancellation, and the formal run.mjs request (missing_stage at provider)
 // ---------------------------------------------------------------------------
 
 test("pre-cancelled acquireResource rejects without starting DB or API", async () => {
@@ -1681,7 +1689,7 @@ test("withDatabase passing an invalid dbRun without schema rejects with api_db_i
   assertNoSecrets(formatReport(result));
 });
 
-test("formal run.mjs entry point still refuses valid requests with missing_stage", () => {
+test("formal run.mjs entry point still refuses valid requests, now at the provider stage", () => {
   const ns = freshNamespace("run-mjs-wiring");
   const controlPath = join(scratch, "control.json");
   const scopePath = join(scratch, "scope.json");
@@ -1716,6 +1724,7 @@ test("formal run.mjs entry point still refuses valid requests with missing_stage
   assert.equal(report.status, "blocked");
   assert.equal(report.firstFailure.phase, "request");
   assert.equal(report.firstFailure.reason, "missing_stage");
+  assert.equal(report.firstFailure.stageId, "provider");
   assert.equal(report.liveAuthorized, false);
   assert.equal(report.livePasses, 0);
 });
