@@ -795,14 +795,15 @@ function appendVoiceMetricsHealthDegradation(
 
 function buildWorkspaceAction(
   hasActiveSession: boolean,
+  disabledReasonCodeOverride?: string,
 ): ResourceActionDescriptor {
-  const disabledReasonCode = hasActiveSession
-    ? "active_session_exists"
-    : undefined;
+  const disabledReasonCode =
+    disabledReasonCodeOverride ??
+    (hasActiveSession ? "active_session_exists" : undefined);
 
   return {
     action: "open_call_session",
-    enabled: !hasActiveSession,
+    enabled: !disabledReasonCode,
     riskLevel: "low",
     ...(disabledReasonCode ? { disabledReasonCode } : {}),
   };
@@ -1166,7 +1167,7 @@ export default function CallcenterPage() {
     useState<EmptyReason | null>(null);
   const [callbackEmptyReason, setCallbackEmptyReason] =
     useState<EmptyReason | null>(null);
-  const [, setSessionEmptyNextAction] =
+  const [sessionEmptyNextAction, setSessionEmptyNextAction] =
     useState<ResourceActionDescriptor | null>(null);
   const [, setCallbackEmptyNextAction] =
     useState<ResourceActionDescriptor | null>(null);
@@ -1424,8 +1425,26 @@ export default function CallcenterPage() {
       ? (sessionEmptyReason ?? callbackEmptyReason ?? emptyReason)
       : emptyReason;
   const emptyCopy = getEmptyStateCopy(t, effectiveEmptyReason);
+  const openSessionPermissionDenied =
+    effectiveEmptyReason === "permission_denied" ||
+    (sessionEmptyNextAction?.action === "open_call_session" &&
+      !sessionEmptyNextAction.enabled);
+  // One active session per agent: a colleague's, an unassigned or an AI call
+  // must not stop this agent from answering.
+  const intakeAgentId = intakeForm.agentId?.trim() ?? "";
+  const hasActiveSessionForIntakeAgent =
+    intakeAgentId.length > 0 &&
+    sessions.some(
+      (session) =>
+        session.status === "active" &&
+        session.agentId?.trim() === intakeAgentId,
+    );
   const workspaceAction = buildWorkspaceAction(
-    sessions.some((session) => session.status === "active"),
+    hasActiveSessionForIntakeAgent,
+    openSessionPermissionDenied
+      ? (sessionEmptyNextAction?.disabledReasonCode ??
+          "compliance_scope_required")
+      : undefined,
   );
   const activeRefresh =
     queueView === "callback" ? callbackRefresh : sessionRefresh;
@@ -2081,7 +2100,7 @@ export default function CallcenterPage() {
           <CanvasBtn
             key="open-session"
             onClick={() => setShowIntake((current) => !current)}
-            disabled={!workspaceAction.enabled}
+            disabled={openSessionPermissionDenied}
             variant="primary"
           >
             {showIntake
@@ -2322,7 +2341,13 @@ export default function CallcenterPage() {
               >
                 {workspaceAction.enabled
                   ? t("callcenter.intake.ready")
-                  : t("callcenter.intake.blockedByActiveSession")}
+                  : workspaceAction.disabledReasonCode ===
+                      "active_session_exists"
+                    ? t("callcenter.intake.blockedByActiveSession")
+                    : getDisabledReasonLabel(
+                        t,
+                        workspaceAction.disabledReasonCode,
+                      )}
               </CanvasPill>
             }
           >
@@ -2330,12 +2355,17 @@ export default function CallcenterPage() {
               style={intakeGridStyle}
               onSubmit={(event) => {
                 event.preventDefault();
+                if (!intakeAgentId) {
+                  return;
+                }
                 void runGuardedAction(
                   "open-intake",
                   workspaceAction,
                   async () => {
-                    const created =
-                      await getOpsClient().openCallSession(intakeForm);
+                    const created = await getOpsClient().openCallSession({
+                      ...intakeForm,
+                      agentId: intakeAgentId,
+                    });
                     setShowIntake(false);
                     setIntakeForm(INITIAL_INTAKE_FORM);
                     setSelectedCallId(created.callId);
@@ -2440,7 +2470,7 @@ export default function CallcenterPage() {
               <div style={{ display: "flex", alignItems: "end" }}>
                 <ActionButton
                   theme={theme}
-                  disabled={!workspaceAction.enabled}
+                  disabled={!workspaceAction.enabled || !intakeAgentId}
                   helper={getActionHelper(t, workspaceAction)}
                   busy={busyKey === "open-intake"}
                   label={
@@ -3006,7 +3036,7 @@ export default function CallcenterPage() {
                       <CanvasBtn
                         theme={theme}
                         variant="primary"
-                        disabled={!workspaceAction.enabled}
+                        disabled={openSessionPermissionDenied}
                         onClick={() => setShowIntake(true)}
                       >
                         {getActionLabel(t, "open_call_session")}
