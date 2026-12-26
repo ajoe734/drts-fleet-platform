@@ -432,6 +432,16 @@ export class VoiceCommandRunnerService
         current.callId,
       );
       if (finalizedRecording) Object.assign(order, finalizedRecording);
+      // `validate` locked this scope. The order keeps its brand and operating
+      // unit, because the scope row can be given to others later.
+      const scope = await repository.findResourceScopeById(
+        proof.authority.resourceScopeId,
+        tx,
+      );
+      Object.assign(order, {
+        brandId: proof.authority.brandId,
+        operatingUnitId: scope!.operatingUnitId,
+      });
       await this.orders.insertVoiceOrder(tx, order);
 
       const call = await tx.query(

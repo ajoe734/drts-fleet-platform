@@ -6535,8 +6535,15 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
                 recordingEvidence.recordingEvidenceRef.trim(),
             }
           : null;
+      // `qualifyResolved` locked this scope. The order keeps its brand and
+      // operating unit, because the scope row can be given to others later.
+      const orderScope = await repo.findResourceScopeById(
+        context.claims.resourceScopeId,
+        tx,
+      );
       const confirmationMetadata = {
         brandId,
+        operatingUnitId: orderScope?.operatingUnitId ?? null,
         resourceScopeId: context.claims.resourceScopeId,
         customerConfirmationId: confirmationId,
         bookingActor: {
