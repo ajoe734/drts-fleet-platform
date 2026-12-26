@@ -27,7 +27,6 @@ const license = "voice_e2e_internal_evaluation";
 // format and playback only. Replacing one moves it to `kokoroTurns`.
 const espeakTurns = [
   "utt_l01_01",
-  "utt_r05_01",
   "utt_b01_01",
   "utt_b02_01",
   "utt_b03_01",
@@ -36,7 +35,6 @@ const espeakTurns = [
   "utt_g04_01",
   "utt_g05_01",
   "utt_l01_02",
-  "utt_l01_03",
   "utt_c02_01",
   "utt_c03_01",
   "utt_c03_02",
@@ -44,6 +42,7 @@ const espeakTurns = [
 // Kokoro recordings that both offline recognisers heard at most silence offsets,
 // except utt_c12_01: they write its 訂 as 定, so it proves no understanding.
 const kokoroTurns = [
+  "utt_r05_01",
   "utt_b01_02",
   "utt_b02_02",
   "utt_b03_02",
@@ -51,6 +50,7 @@ const kokoroTurns = [
   "utt_b04_02",
   "utt_c04_01",
   "utt_g05_02",
+  "utt_l01_03",
   "utt_c02_02",
   "utt_c05_01",
   "utt_h05_01",
@@ -511,7 +511,6 @@ test("rejects the full manifest when either file of a DEV-12 or Kokoro clip is r
   await validateCorpus(manifestFor(...utterances), { assetRoot });
   for (const turnId of [
     "utt_l01_02",
-    "utt_l01_03",
     "utt_c02_01",
     "utt_c03_01",
     "utt_c03_02",

@@ -77,16 +77,17 @@ export const ttsSeeds = Object.freeze(
       ],
     },
     {
-      name: "r05-barge-in",
+      name: "r05-barge-in-kokoro",
       caseId: "VA-R05",
       turnId: "utt_r05_01",
       source: "voice_d2_live_provider_3752",
+      kokoroVoice: 37,
       inputSha256:
         "61164fb671929b61ac5df2586e3b6d5a4f6bc5f34ac52d71bb5cdf3af2cd3007",
       wavSha256:
-        "2ccdc72a79f9de6c5c0a0b0fc61897731c2aea7ef6500a13e9fd5e9484a31214",
+        "797ee27cf8b5718c149dae47e4f674712850f2d0c2c85fe0becd5372b71a9b16",
       pcmuSha256:
-        "a20c707d5568070f111882a30c1ad4a7a9b5b2d35dc8584a78a9504cac1d5ffe",
+        "edbeeac4200337118b0e56f578c4999db1b17608bd7179819b8cf6805133ba09",
       semanticTags: ["progress_inquiry"],
     },
     {
@@ -298,16 +299,17 @@ export const ttsSeeds = Object.freeze(
       semanticTags: ["pickup_clue"],
     },
     {
-      name: "l01-booking-confirm",
+      name: "l01-booking-confirm-kokoro",
       caseId: "VA-L01",
       turnId: "utt_l01_03",
       source: "cases_86",
+      kokoroVoice: 63,
       inputSha256:
         "475c596fc8b9a75e780b0eee0779bf92ef4555906b98caac5efb6f618d451e3f",
       wavSha256:
-        "6394d7a34aa75c55c5a973121dd9d6e30ccb88410cf2b8bd84b8fb69782f5f5b",
+        "17fb2eed8b8db469195fc1bd3c39fd097cad2f56098fa28b40ab9985d712b7f0",
       pcmuSha256:
-        "bd6d9748c935771ee84713d374ab3e4d28aff27a9ec64616d1582d091b286bd1",
+        "a74c47f0dadf7c3272a71f7eae42c6f9414d14eca1d1f1a18a4d17f830c26019",
       semanticTags: ["time", "confirmation"],
     },
     {
@@ -610,6 +612,18 @@ export const ttsSeeds = Object.freeze(
 export const calibrationSeeds = Object.freeze(
   [
     {
+      name: "r05-barge-in",
+      caseId: "VA-R05",
+      turnId: "utt_r05_01",
+      source: "voice_d2_live_provider_3752",
+      inputSha256:
+        "61164fb671929b61ac5df2586e3b6d5a4f6bc5f34ac52d71bb5cdf3af2cd3007",
+      wavSha256:
+        "2ccdc72a79f9de6c5c0a0b0fc61897731c2aea7ef6500a13e9fd5e9484a31214",
+      pcmuSha256:
+        "a20c707d5568070f111882a30c1ad4a7a9b5b2d35dc8584a78a9504cac1d5ffe",
+    },
+    {
       name: "b01-confirm",
       caseId: "VA-B01",
       turnId: "utt_b01_02",
@@ -692,6 +706,18 @@ export const calibrationSeeds = Object.freeze(
         "8f90d18f1ddf79f2e25d08051991ebdd2c63e687843cc3927c9b7386e02eaf22",
       pcmuSha256:
         "e23dc0e1e0c5b73f1267a08ff7a667f377b1d4aa6fe7ed826c5ed3f73646aaa4",
+    },
+    {
+      name: "l01-booking-confirm",
+      caseId: "VA-L01",
+      turnId: "utt_l01_03",
+      source: "cases_86",
+      inputSha256:
+        "475c596fc8b9a75e780b0eee0779bf92ef4555906b98caac5efb6f618d451e3f",
+      wavSha256:
+        "6394d7a34aa75c55c5a973121dd9d6e30ccb88410cf2b8bd84b8fb69782f5f5b",
+      pcmuSha256:
+        "bd6d9748c935771ee84713d374ab3e4d28aff27a9ec64616d1582d091b286bd1",
     },
     {
       name: "c02-confirm",
