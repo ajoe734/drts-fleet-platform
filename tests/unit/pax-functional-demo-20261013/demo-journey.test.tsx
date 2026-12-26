@@ -25,6 +25,14 @@ import {
 import type { DemoState } from "../../../apps/passenger-app-web/lib/demo/types";
 
 // Use real package source with the app's Next context; no client or demo transport is replaced.
+const requestHeaders = vi.hoisted(() => () => ({
+  cookies: async () => new Map(),
+}));
+vi.mock(
+  "../../../apps/passenger-app-web/node_modules/next/headers",
+  requestHeaders,
+);
+vi.mock("next/headers", requestHeaders);
 vi.mock(
   "@drts/passenger-client",
   async () => import("../../../packages/passenger-client/src/index"),
@@ -168,7 +176,7 @@ describe("explicit demo journey through actual page clients and browser transpor
     expect(getDemoState()?.paymentMethods).toHaveLength(1);
 
     page.unmount();
-    page = mount(<Home />);
+    page = mount(await Home());
     await screen.findByRole("button", { name: "我已閱讀並同意" });
     click("我已閱讀並同意");
     await screen.findByRole("combobox", { name: "示範上車地點" });
@@ -214,7 +222,7 @@ describe("explicit demo journey through actual page clients and browser transpor
     expect(saved.paymentMethods).toEqual([method]);
 
     page.unmount();
-    page = mount(<Home />);
+    page = mount(await Home());
     await screen.findByRole("combobox", { name: "示範上車地點" });
     expect(screen.queryByRole("button", { name: "我已閱讀並同意" })).toBeNull();
     expect(getDemoState()?.rides).toEqual([ride]);
