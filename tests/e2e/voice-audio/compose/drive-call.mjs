@@ -441,7 +441,14 @@ export async function openCall({
     ready = false;
   const caller = {};
   let closing;
-  function close(order = "abort") {
+  async function close() {
+    try {
+      await endDialog();
+    } finally {
+      await identity?.close();
+    }
+  }
+  function endDialog(order = "abort") {
     return (closing ??= (async () => {
       const errors = [];
       for (const release of [
@@ -457,7 +464,6 @@ export async function openCall({
             await waitFor(() => !peer.state.peer.stats().open, "open_session");
         },
         () => peer?.close(),
-        () => identity?.close(),
       ]) {
         try {
           await release();
@@ -551,7 +557,6 @@ export async function openCall({
           modules,
           current,
           system,
-          email,
           directory,
           profile,
           baseline: { content: state.content, audioProfile: negotiated },
@@ -589,7 +594,7 @@ export async function openCall({
           modules.readSlot,
           links.caller,
         );
-        await close("hangup");
+        await endDialog("hangup");
         const bytes = readFileSync(pcap);
         const captured = readCapture(bytes);
         requireCheck(
@@ -635,15 +640,7 @@ export async function openCall({
             return (
               ended.voice_session_id === receipt.voice_session_id &&
               ended.media_state === "ended" &&
-              [links.caller, links.media].every((id) =>
-                current.events.some(
-                  (e) => e.type === "ChannelDestroyed" && e.channel.id === id,
-                ),
-              ) &&
-              current.events.some(
-                (e) =>
-                  e.type === "BridgeDestroyed" && e.bridge.id === links.bridge,
-              )
+              (await current.emptyPbx(signal))
             );
           },
           "hangup_incomplete",
@@ -730,7 +727,6 @@ async function runBooking({
   modules,
   current,
   system,
-  email,
   directory,
   profile,
   baseline,
@@ -785,13 +781,11 @@ async function runBooking({
     clock,
     onFrame: (frame) => frames.push(frame),
   });
-  let identity,
-    peer,
+  let peer,
     capture,
     started = false,
     hangup = false;
   try {
-    identity = await startIdentityServer({ port: 18093, email });
     peer = await listenBooking({
       key: current.workerEnv.VOICE_MEDIA_INTERNAL_KEY,
       clips,
@@ -999,9 +993,7 @@ async function runBooking({
       async () =>
         !peer.open() &&
         (await read(armed.confirmation))?.media_state === "ended" &&
-        current.events.some(
-          (e) => e.type === "BridgeDestroyed" && e.bridge.id === links.bridge,
-        ),
+        (await current.emptyPbx(signal)),
       "booking_not_closed",
     );
     const settled = await modules.readSettlement(run, armed.session);
@@ -1024,7 +1016,6 @@ async function runBooking({
       started ? ua.exited : null,
       finish(capture),
       peer?.close(),
-      identity?.close(),
     ]);
     writeFileSync(directory + "/booking.json", JSON.stringify(trace, null, 2), {
       flag: "wx",

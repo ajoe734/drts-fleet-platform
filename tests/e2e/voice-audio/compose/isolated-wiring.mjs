@@ -937,6 +937,24 @@ export function createIsolatedStageFactories({
           internalKey: system.secret(),
         }),
         async startWorker({ env }) {
+          current.emptyPbx = async (signal) => {
+            const login = Buffer.from(APP + ":" + current.ariPassword).toString(
+              "base64",
+            );
+            const read = (path) =>
+              getJson(
+                system,
+                env.VOICE_PBX_ARI_HTTP_BASE_URL + "/ari/" + path,
+                { headers: { authorization: "Basic " + login }, signal },
+              );
+            const lists = await Promise.all([
+              read("channels"),
+              read("bridges"),
+            ]);
+            return lists.every(
+              (items) => Array.isArray(items) && items.length === 0,
+            );
+          };
           const proxy = 18095;
           current.observer = await system.observeBookingApi({
             baseUrl: env.VOICE_API_BASE_URL,
