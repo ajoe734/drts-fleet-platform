@@ -16,6 +16,7 @@ import { SupplyReadinessService } from "../../../apps/api/src/modules/fleet-part
 import { SupplyReviewService } from "../../../apps/api/src/modules/fleet-partner/supply-review.service";
 import { SupplySubmissionRepository } from "../../../apps/api/src/modules/fleet-partner/supply-submission.repository";
 import { SupplySubmissionService } from "../../../apps/api/src/modules/fleet-partner/supply-submission.service";
+import type { SupplySubmissionDetail } from "../../../apps/api/src/modules/fleet-partner/supply-submission.types";
 import { RegulatoryRegistryRepository } from "../../../apps/api/src/modules/regulatory-registry/regulatory-registry.repository";
 import { RegulatoryRegistryService } from "../../../apps/api/src/modules/regulatory-registry/regulatory-registry.service";
 
@@ -1437,6 +1438,7 @@ describe("vehicle service category after an approved renewal", () => {
     seeded: Seeded,
     submissionType: VehicleRenewal,
     codes?: string[],
+    edit?: (created: SupplySubmissionDetail) => Promise<unknown>,
   ) {
     const created = await ctx.submissionService.createRenewalDraft(
       seeded.fleetPartnerId,
@@ -1450,6 +1452,7 @@ describe("vehicle service category after an approved renewal", () => {
       },
     );
     const submissionId = created.submission.submissionId;
+    await edit?.(created);
     await seeded.addVerifiedDoc(
       submissionId,
       submissionType === "contract_update"
@@ -1710,6 +1713,266 @@ describe("vehicle service category after an approved renewal", () => {
     });
     expect(candidateFor(ctx, seeded)).toEqual(["standard_taxi"]);
   });
+
+  /** What the fleet form fills in, and sends back unless someone changes it. */
+  async function offeredCodes(ctx: Context, seeded: Seeded) {
+    const { vehicles } = await ctx.submissionService.listRenewalTargets(
+      seeded.fleetPartnerId,
+    );
+    return vehicles.find((row) => row.vehicleId === seeded.canonicalVehicleId)!
+      .supportedServiceProductCodes;
+  }
+
+  /** The services, record and dispatch result that no renewal below may move. */
+  async function currentServices(ctx: Context, seeded: Seeded) {
+    const { vehicle, contract } = recorded(ctx, seeded);
+    return {
+      vehicle,
+      contract,
+      candidate: candidateFor(ctx, seeded),
+      offered: await offeredCodes(ctx, seeded),
+    };
+  }
+
+  const TAXI = {
+    vehicle: ["standard_taxi"],
+    contract: "standard_taxi",
+    candidate: ["standard_taxi"],
+    offered: ["taxi_realtime"],
+  };
+  const BUSINESS = {
+    vehicle: ["business_dispatch"],
+    contract: "business_dispatch",
+    candidate: ["business_dispatch"],
+    offered: ["enterprise_dispatch"],
+  };
+  const MIXED = {
+    vehicle: BOTH,
+    contract: BOTH.join(","),
+    candidate: BOTH,
+    offered: ["travel_partner", "taxi_reservation"],
+  };
+
+  describe.each([
+    ["taxi", TAXI, ["enterprise_dispatch"]],
+    ["taxi", TAXI, ["taxi_realtime", "insurance_replacement"]],
+    ["business", BUSINESS, ["taxi_realtime"]],
+    ["business", BUSINESS, ["insurance_replacement"]],
+    ["business", BUSINESS, ["enterprise_dispatch", "taxi_realtime"]],
+    ["mixed", MIXED, ["taxi_realtime"]],
+    ["mixed", MIXED, ["enterprise_dispatch"]],
+  ])("%s vehicle", (_name, services, insuranceCodes) => {
+    it.each(["omits the services", "returns what the form offered"])(
+      `after an insurance renewal naming ${insuranceCodes.join("+")}, keeps its services when a contract renewal %s`,
+      async (route) => {
+        const { ctx, seeded } = await seedVehicle(services === BUSINESS);
+        if (services === MIXED) {
+          await (
+            await openVehicleRenewal(
+              ctx,
+              seeded,
+              "contract_update",
+              services.offered,
+            )
+          )();
+        }
+        await (
+          await openVehicleRenewal(
+            ctx,
+            seeded,
+            "insurance_update",
+            insuranceCodes,
+          )
+        )();
+        const approveContract = await openVehicleRenewal(
+          ctx,
+          seeded,
+          "contract_update",
+          route === "omits the services"
+            ? undefined
+            : await offeredCodes(ctx, seeded),
+        );
+        await approveContract();
+        expect(await currentServices(ctx, seeded)).toEqual(services);
+
+        // Nor does the next insurance renewal start from the old insurance one.
+        let started: string[] | undefined;
+        await (
+          await openVehicleRenewal(
+            ctx,
+            seeded,
+            "insurance_update",
+            undefined,
+            async (created) => {
+              started = created.vehicleDraft!.supportedServiceProductCodes;
+            },
+          )
+        )();
+        expect(started).toEqual(services.offered);
+        expect(await currentServices(ctx, seeded)).toEqual(services);
+      },
+    );
+  });
+
+  it.each(["renewal", "vehicle"])(
+    "keeps the services when an insurance draft is edited through the %s update to name others",
+    async (route) => {
+      const { ctx, seeded } = await seedVehicle(false);
+      await (
+        await openVehicleRenewal(
+          ctx,
+          seeded,
+          "insurance_update",
+          undefined,
+          async ({ submission, vehicleDraft }) => {
+            const { submissionId, revisionNo } = submission;
+            const supportedServiceProductCodes = ["enterprise_dispatch"];
+            const { submissionId: _id, ...fields } = vehicleDraft!;
+            const edited =
+              route === "renewal"
+                ? await ctx.submissionService.updateRenewalDraft(
+                    seeded.fleetPartnerId,
+                    submissionId,
+                    "fleet-manager-1",
+                    {
+                      expectedRevisionNo: revisionNo,
+                      vehicleDraft: { supportedServiceProductCodes },
+                    },
+                  )
+                : await ctx.submissionService.updateVehicleDraft(
+                    seeded.fleetPartnerId,
+                    submissionId,
+                    "fleet-manager-1",
+                    {
+                      ...fields,
+                      supportedServiceProductCodes,
+                      expectedRevisionNo: revisionNo,
+                    },
+                  );
+            expect(edited.vehicleDraft!.supportedServiceProductCodes).toEqual(
+              supportedServiceProductCodes,
+            );
+          },
+        )
+      )();
+      await (
+        await openVehicleRenewal(ctx, seeded, "contract_update")
+      )();
+      expect(await currentServices(ctx, seeded)).toEqual(TAXI);
+    },
+  );
+
+  it("follows an edit to the contract draft only when the edit names services", async () => {
+    const { ctx, seeded } = await seedVehicle(false);
+    await (
+      await openVehicleRenewal(ctx, seeded, "insurance_update", [
+        "enterprise_dispatch",
+      ])
+    )();
+    const renewContract = async (edit: {
+      luggageCapacity: number;
+      supportedServiceProductCodes?: string[];
+    }) =>
+      (
+        await openVehicleRenewal(
+          ctx,
+          seeded,
+          "contract_update",
+          undefined,
+          ({ submission }) =>
+            ctx.submissionService.updateRenewalDraft(
+              seeded.fleetPartnerId,
+              submission.submissionId,
+              "fleet-manager-1",
+              {
+                expectedRevisionNo: submission.revisionNo,
+                vehicleDraft: edit,
+              },
+            ),
+        )
+      )();
+
+    await renewContract({ luggageCapacity: 3 });
+    expect(await currentServices(ctx, seeded)).toEqual(TAXI);
+    await renewContract({
+      luggageCapacity: 3,
+      supportedServiceProductCodes: ["enterprise_dispatch"],
+    });
+    expect(await currentServices(ctx, seeded)).toEqual(BUSINESS);
+  });
+
+  it("starts from the last approved change of services, not from an insurance renewal after it", async () => {
+    const { ctx, seeded } = await seedVehicle(false);
+    const renew = async (...args: [VehicleRenewal, string[]?]) => {
+      // Approvals are ordered by their time, which has millisecond precision.
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      await (
+        await openVehicleRenewal(ctx, seeded, ...args)
+      )();
+    };
+    await renew("contract_update", ["enterprise_dispatch"]);
+    await renew("contract_update", ["insurance_replacement"]);
+    await renew("insurance_update", ["taxi_realtime"]);
+    await renew("contract_update");
+    expect(await currentServices(ctx, seeded)).toEqual({
+      ...BUSINESS,
+      offered: ["insurance_replacement"],
+    });
+  });
+
+  /** Stands in for drafts approved before renewals updated the vehicle. */
+  async function rewriteApprovedCodes(
+    ctx: Context,
+    seeded: Seeded,
+    submissionType: "vehicle_onboarding" | "contract_update",
+    codes: string[],
+  ) {
+    const state = await ctx.submissionRepository.loadState();
+    const rewritten = state.submissions
+      .filter((row) => row.submissionType === submissionType)
+      .map((row) => ({
+        ...state.vehicleDrafts.find(
+          (draft) => draft.submissionId === row.submissionId,
+        )!,
+        supportedServiceProductCodes: codes,
+      }));
+    expect(rewritten).toHaveLength(1);
+    await ctx.submissionRepository.persistChanges({ vehicleDrafts: rewritten });
+  }
+
+  it("keeps the official services when an older contract draft on file disagrees with them", async () => {
+    const { ctx, seeded } = await seedVehicle(false);
+    await (
+      await openVehicleRenewal(ctx, seeded, "contract_update")
+    )();
+    await rewriteApprovedCodes(ctx, seeded, "contract_update", [
+      "enterprise_dispatch",
+    ]);
+    expect(await currentServices(ctx, seeded)).toEqual(TAXI);
+    await (
+      await openVehicleRenewal(ctx, seeded, "contract_update")
+    )();
+    expect(await currentServices(ctx, seeded)).toEqual(TAXI);
+  });
+
+  it.each([
+    [false, ["insurance_replacement"], TAXI],
+    [false, [], TAXI],
+    [true, ["taxi_realtime"], { ...BUSINESS, offered: ["business_dispatch"] }],
+  ] as const)(
+    "names the official category itself when no approved draft matches it (enterprise_dispatch: %s, on file: %j)",
+    async (businessDispatch, onFile, services) => {
+      const { ctx, seeded } = await seedVehicle(businessDispatch);
+      await rewriteApprovedCodes(ctx, seeded, "vehicle_onboarding", [
+        ...onFile,
+      ]);
+      expect(await currentServices(ctx, seeded)).toEqual(services);
+      await (
+        await openVehicleRenewal(ctx, seeded, "contract_update")
+      )();
+      expect(await currentServices(ctx, seeded)).toEqual(services);
+    },
+  );
 
   it("leaves vehicle and contract untouched when the approval cannot be saved", async () => {
     const { ctx, seeded } = await seedVehicle(false);
