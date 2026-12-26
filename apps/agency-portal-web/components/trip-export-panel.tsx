@@ -92,7 +92,7 @@ export function TripExportPanel({
   const statusReqVersionRef = useRef(0);
   const downloadReqVersionRef = useRef(0);
   const activeJobIdRef = useRef<string | null>(null);
-  // The job can commit before its access log fails with 503. Keep the key
+  // A response can be lost after the job and its log commit. Keep the key
   // for retries of this request until the form receives its job ID.
   const pendingCreateRef = useRef<{
     request: string;

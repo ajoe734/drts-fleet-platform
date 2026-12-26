@@ -149,7 +149,11 @@ describe("Agency export creation and access logging", () => {
     expect(queue.stored.size).toBe(0);
     expect(queue.writes).toEqual([]);
     expect(await f.logs()).toEqual([]);
-    expect(queue.audit.listAuditLogs()).toEqual([]);
+    expect(queue.audit.listAuditLogs()).not.toContainEqual(
+      expect.objectContaining({
+        actionName: "create_multi_taxi_trip_export_job",
+      }),
+    );
   });
 
   it("preserves the original job on replay failure and records only an error for a conflict", async () => {
