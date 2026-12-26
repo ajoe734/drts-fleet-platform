@@ -10,9 +10,11 @@ import {
   reconcileChannelStatementCsv,
   reconcileDriverStatementRecord,
   reconcileSettlementStatementTotals,
+  resolveControlledDownloadUrl,
   runFinishLineAcceptance,
   sha256Hex,
   summarizeIsolationChecks,
+  verifyControlledPdfDownload,
   verifyPdfArtifactDigest,
 } from "../../e2e/finish-line-20261226/run-finish-line-acceptance.mjs";
 
@@ -197,6 +199,49 @@ describe("finish-line shared-dev acceptance helpers", () => {
     ).toMatchObject({ ok: false, reason: "driver_net_arithmetic_mismatch" });
   });
 
+  it("resolves controlled download URLs and verifies driver-statement PDF manifest hash", () => {
+    expect(
+      resolveControlledDownloadUrl(
+        "/downloads/report/s1?sig=abc",
+        "http://127.0.0.1:4001/",
+      ),
+    ).toBe("http://127.0.0.1:4001/api/downloads/report/s1?sig=abc");
+    expect(
+      resolveControlledDownloadUrl(
+        "/api/downloads/report/s1?sig=abc",
+        "http://127.0.0.1:4001",
+      ),
+    ).toBe("http://127.0.0.1:4001/api/downloads/report/s1?sig=abc");
+    expect(
+      resolveControlledDownloadUrl(
+        "https://api.example.test/api/downloads/report/s1?sig=abc",
+        "http://127.0.0.1:4001",
+      ),
+    ).toBe("https://api.example.test/api/downloads/report/s1?sig=abc");
+    expect(
+      resolveControlledDownloadUrl("", "http://127.0.0.1:4001"),
+    ).toBeNull();
+
+    const pdf = Buffer.from("%PDF-1.7\ndriver-statement");
+    const hash = sha256Hex(pdf);
+    const pdfHeaders = new Headers({ "content-type": "application/pdf" });
+    expect(verifyControlledPdfDownload(pdf, pdfHeaders, hash)).toMatchObject({
+      ok: true,
+      manifestHashMatch: true,
+      computedSha256: hash,
+    });
+    expect(
+      verifyControlledPdfDownload(
+        Buffer.from("%PDF-1.7\ntampered"),
+        pdfHeaders,
+        hash,
+      ),
+    ).toMatchObject({ ok: false, reason: "manifest_hash_mismatch" });
+    expect(
+      verifyControlledPdfDownload(Buffer.from("not-a-pdf"), pdfHeaders, hash),
+    ).toMatchObject({ ok: false, reason: "invalid_pdf_response" });
+  });
+
   it("verifies PDF magic header and SHA-256 digest and rejects tampered bytes", () => {
     const bytes = Buffer.from("%PDF-1.7\nhello");
     const digest = sha256Hex(bytes);
@@ -254,6 +299,9 @@ describe("finish-line shared-dev acceptance helpers", () => {
   it("passes end-to-end via ops proxy F11 + bank CSV F14 + snake_case channel F14 without auth on public API routes", async () => {
     const pdfBytes = Buffer.from("%PDF-1.7\nstatement-bytes");
     const pdfDigest = sha256Hex(pdfBytes);
+    const driverPdfBytes = Buffer.from("%PDF-1.7\ndriver-statement-bytes");
+    const driverPdfDigest = sha256Hex(driverPdfBytes);
+    const driverSignedUrl = `/downloads/report/stmt-1?manifest_hash=${driverPdfDigest}&sig=redacted-test-sig`;
     const channelCsv = [
       "Statement ID,Period,Trip ID,Completed at,Partner entry,Fare,Share rate type,Share rate value,Share amount,Manifest SHA-256",
       "rs-1,2026-11,t1,2026-11-01,yuhe,TWD 100.00,percent,10,TWD 10.00,abc",
@@ -399,9 +447,26 @@ describe("finish-line shared-dev acceptance helpers", () => {
           ),
         "http://127.0.0.1:4004/control-plane-proxy/driver-statements/stmt-1":
           () =>
-            new Response(JSON.stringify({ data: { statement_id: "stmt-1" } }), {
-              status: 200,
-            }),
+            new Response(
+              JSON.stringify({
+                data: {
+                  statement_id: "stmt-1",
+                  artifact_url: driverSignedUrl,
+                  artifact_download_metadata: {
+                    manifest_hash: driverPdfDigest,
+                  },
+                },
+              }),
+              { status: 200 },
+            ),
+        [`http://127.0.0.1:4001/api${driverSignedUrl}`]: (init) => {
+          const auth = new Headers(init?.headers).get("authorization");
+          if (auth) return new Response("", { status: 403 });
+          return new Response(driverPdfBytes, {
+            status: 200,
+            headers: { "content-type": "application/pdf" },
+          });
+        },
         "http://127.0.0.1:4005/": () => new Response("", { status: 403 }),
       });
     };
@@ -426,6 +491,12 @@ describe("finish-line shared-dev acceptance helpers", () => {
     expect(ok.f02_f03_readback.activeProviders).toEqual(["email", "phone"]);
     expect(ok.f11_driver_earnings_statements.status).toBe("passed");
     expect(ok.f11_driver_earnings_statements.mode).toBe("ops_proxy");
+    expect(ok.f11_driver_earnings_statements.artifactDownload).toMatchObject({
+      httpStatus: 200,
+      ok: true,
+      manifestHashMatch: true,
+    });
+    expect(JSON.stringify(ok)).not.toContain("sig=");
     expect(ok.f14_statement_reconciliation.bank.status).toBe("passed");
     expect(ok.f14_statement_reconciliation.channel.status).toBe("passed");
     expect(ok.f18_isolation.ok).toBe(true);

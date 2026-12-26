@@ -481,6 +481,50 @@ export function reconcileDriverStatementRecord(statement) {
   };
 }
 
+export function resolveControlledDownloadUrl(rawUrl, apiOrigin) {
+  const trimmed = String(rawUrl ?? "").trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+    return trimmed;
+  }
+  const base = String(apiOrigin ?? "").replace(/\/+$/, "");
+  if (trimmed.startsWith("/api/")) {
+    return `${base}${trimmed}`;
+  }
+  return `${base}/api${trimmed.startsWith("/") ? "" : "/"}${trimmed}`;
+}
+
+export function verifyControlledPdfDownload(
+  bytes,
+  headers,
+  expectedManifestHash,
+) {
+  const contentType = String(headers.get("content-type") ?? "");
+  const isPdf =
+    contentType.toLowerCase().includes("application/pdf") &&
+    bytes.subarray(0, 4).toString("latin1") === "%PDF";
+  const computedSha256 = sha256Hex(bytes);
+  const expected = String(expectedManifestHash ?? "").trim();
+  const hashPresent = HEX_SHA256_RE.test(expected);
+  const manifestHashMatch =
+    hashPresent && computedSha256 === expected.toLowerCase();
+  const ok = isPdf && manifestHashMatch;
+  return {
+    ok,
+    reason: !isPdf
+      ? "invalid_pdf_response"
+      : !hashPresent
+        ? "missing_manifest_hash"
+        : !manifestHashMatch
+          ? "manifest_hash_mismatch"
+          : null,
+    contentType,
+    bytes: bytes.length,
+    computedSha256,
+    manifestHashMatch,
+  };
+}
+
 export function verifyPdfArtifactDigest(bytes, headers) {
   const contentType = String(headers.get("content-type") ?? "");
   const declaredSha = String(
@@ -749,6 +793,43 @@ export async function runFinishLineAcceptance(config, fetchImpl = fetch) {
     const reconciliations = targets.map((item) =>
       reconcileDriverStatementRecord(item),
     );
+    const detailStatement = detailRes?.body?.data ?? items[0] ?? null;
+    const artifactMeta =
+      firstDefined(detailStatement, [
+        "artifactDownloadMetadata",
+        "artifact_download_metadata",
+      ]) ?? null;
+    const rawArtifactUrl =
+      firstDefined(detailStatement, ["artifactUrl", "artifact_url"]) ??
+      firstDefined(artifactMeta, ["downloadUrl", "download_url"]) ??
+      null;
+    const expectedManifestHash =
+      firstDefined(artifactMeta, ["manifestHash", "manifest_hash"]) ?? null;
+    const downloadUrl = resolveControlledDownloadUrl(rawArtifactUrl, apiOrigin);
+    let artifactDownload;
+    if (downloadUrl) {
+      // Controlled downloads are `@OpenRoute()` and authenticated by HMAC sig.
+      const pdfRes = await fetchImpl(downloadUrl);
+      const pdfBytes = Buffer.from(await pdfRes.arrayBuffer());
+      const checked = verifyControlledPdfDownload(
+        pdfBytes,
+        pdfRes.headers,
+        expectedManifestHash,
+      );
+      artifactDownload = {
+        httpStatus: pdfRes.status,
+        ...checked,
+        ...(pdfRes.status !== 200
+          ? { ok: false, reason: `http_${pdfRes.status}` }
+          : {}),
+      };
+    } else {
+      artifactDownload = {
+        httpStatus: null,
+        ok: false,
+        reason: "missing_artifact_url",
+      };
+    }
     const summaryOk = summaryRes.status === 200;
     const byPlatformOk = byPlatformRes.status === 200;
     const listOk = statementsRes.status === 200;
@@ -769,7 +850,12 @@ export async function runFinishLineAcceptance(config, fetchImpl = fetch) {
     f11 = {
       mode: "ops_proxy",
       status:
-        summaryOk && byPlatformOk && listOk && detailOk && mathOk
+        summaryOk &&
+        byPlatformOk &&
+        listOk &&
+        detailOk &&
+        mathOk &&
+        artifactDownload.ok
           ? "passed"
           : "failed",
       summaryStatus: summaryRes.status,
@@ -778,6 +864,7 @@ export async function runFinishLineAcceptance(config, fetchImpl = fetch) {
       detailStatus: detailRes?.status ?? null,
       statementCount: items.length,
       hasArtifactField,
+      artifactDownload,
       reconciliations,
     };
   } else {
@@ -1133,6 +1220,9 @@ export function renderSummaryMarkdown(receipt) {
     "",
     "## F11 Driver Earnings & Statements",
     `- Status: **${receipt.f11_driver_earnings_statements.status}** (mode=${receipt.f11_driver_earnings_statements.mode})` +
+      (receipt.f11_driver_earnings_statements.artifactDownload
+        ? ` (pdf=${receipt.f11_driver_earnings_statements.artifactDownload.ok}, bytes=${receipt.f11_driver_earnings_statements.artifactDownload.bytes ?? 0}, reason=${receipt.f11_driver_earnings_statements.artifactDownload.reason ?? "none"})`
+        : "") +
       (receipt.f11_driver_earnings_statements.reason
         ? ` (${receipt.f11_driver_earnings_statements.reason})`
         : ""),
