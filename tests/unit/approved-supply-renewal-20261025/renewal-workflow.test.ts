@@ -1827,7 +1827,6 @@ describe("vehicle service category after an approved renewal", () => {
           async ({ submission, vehicleDraft }) => {
             const { submissionId, revisionNo } = submission;
             const supportedServiceProductCodes = ["enterprise_dispatch"];
-            const { submissionId: _id, ...fields } = vehicleDraft!;
             const edited =
               route === "renewal"
                 ? await ctx.submissionService.updateRenewalDraft(
@@ -1844,7 +1843,7 @@ describe("vehicle service category after an approved renewal", () => {
                     submissionId,
                     "fleet-manager-1",
                     {
-                      ...fields,
+                      ...vehicleDraft!,
                       supportedServiceProductCodes,
                       expectedRevisionNo: revisionNo,
                     },
