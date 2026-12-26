@@ -1640,7 +1640,8 @@ export class BillingSettlementService implements OnModuleInit {
   /** Asks the database: another instance may have issued this period. */
   private async findTenantInvoiceForPeriod(period: TenantInvoicePeriod) {
     const repository = this.billingSettlementRepository;
-    return repository?.isEnabled()
+    return repository?.isEnabled() &&
+      typeof repository.findInvoiceForPeriod === "function"
       ? repository.findInvoiceForPeriod(period)
       : this.findHeldTenantInvoice(period);
   }
@@ -1655,7 +1656,10 @@ export class BillingSettlementService implements OnModuleInit {
   ): Promise<StoredTenantInvoice> {
     const repository = this.billingSettlementRepository;
     let recorded: StoredTenantInvoice | undefined;
-    if (repository?.isEnabled()) {
+    if (
+      repository?.isEnabled() &&
+      typeof repository.createInvoiceIfAbsent === "function"
+    ) {
       try {
         recorded = await repository.createInvoiceIfAbsent(
           this.cloneInvoice(invoice),
