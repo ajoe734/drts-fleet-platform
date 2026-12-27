@@ -454,7 +454,7 @@ describe("SR-PLACARD-001: placard download lifecycle, self-healing, and authoriz
     );
   });
 
-  it("prefers live placards with active public info sources over retired ones", () => {
+  it("selects a live placard only when both it and its source are published", () => {
     const activeDraft = {
       placardVersionId: "placard-active-draft",
       publishedAt: null,
@@ -484,11 +484,12 @@ describe("SR-PLACARD-001: placard download lifecycle, self-healing, and authoriz
     );
     expect(preferred?.placardVersionId).toBe("placard-active-published");
 
-    // Falls back gracefully if all published sources are retired
-    const fallback = getPreferredLivePlacard(
-      [retiredPublished, activeDraft],
-      publicInfoById,
-    );
-    expect(fallback?.placardVersionId).toBe("placard-retired-published");
+    expect(
+      getPreferredLivePlacard([retiredPublished, activeDraft], publicInfoById),
+    ).toBeNull();
+    expect(
+      getPreferredLivePlacard([retiredPublished], publicInfoById),
+    ).toBeNull();
+    expect(getPreferredLivePlacard([activeDraft], publicInfoById)).toBeNull();
   });
 });
