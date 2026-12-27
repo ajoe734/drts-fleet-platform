@@ -1,3 +1,5 @@
+import { scanTextForLeaks } from "./privacy-sanitizer.mjs";
+
 export const PRICING_SCHEDULE_VERSION =
   "2026-12-27.voice-provider-comparison.v3";
 
@@ -2490,6 +2492,34 @@ function addTokenTotals(target, delta) {
   }
 }
 
+export const OPENAI_NONFATAL_CANCEL_RACE_ERROR_CODE =
+  "response_cancel_not_active";
+
+const SAFE_DIAGNOSTIC_IDENTIFIER_RE = /^[A-Za-z0-9._:-]{1,96}$/;
+
+function sanitizeDiagnosticIdentifier(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || !SAFE_DIAGNOSTIC_IDENTIFIER_RE.test(trimmed)) return null;
+  if (!scanTextForLeaks(trimmed).ok) return null;
+  return trimmed;
+}
+
+export function isNonFatalOpenAiCancelRaceObservation(obs) {
+  if (!obs || typeof obs !== "object") return false;
+  if (obs.provider !== "openai_realtime") return false;
+  if (obs.kind !== "provider_error") return false;
+  if (obs.error_source !== "top_level_error") return false;
+  if (obs.error_code !== OPENAI_NONFATAL_CANCEL_RACE_ERROR_CODE) return false;
+  if (obs.nonfatal_cancel_race !== true) return false;
+  if (obs.response_failed === true) return false;
+  if (obs.response_status === "failed") return false;
+  if (obs.has_attached_usage === true) return false;
+  if (obs.has_failure_state === true) return false;
+  if (obs.usage !== undefined && obs.usage !== null) return false;
+  return true;
+}
+
 function isFailedResponseObservation(obs) {
   if (!obs || typeof obs !== "object") return false;
   if (obs.response_failed === true) return true;
@@ -3080,6 +3110,8 @@ export class CostMeter {
       missingUsageResponses: 0,
       unmeteredConnections: 0,
       invalidUsageCount: 0,
+      nonfatalDiagnosticCount: 0,
+      nonfatalDiagnostics: [],
       hungUpReason: null,
       timer: null,
     };
@@ -3839,6 +3871,52 @@ export class CostMeter {
     };
   }
 
+  recordNonFatalProviderDiagnostic(
+    callId,
+    { connectionId = "default", obs = null } = {},
+  ) {
+    const active = this.activeCall;
+    if (!active || active.callId !== callId) {
+      return {
+        ok: false,
+        ignored: true,
+        nonfatal: true,
+        hangup: false,
+        reason: "no_matching_active_call",
+      };
+    }
+    active.nonfatalDiagnosticCount += 1;
+    if (active.nonfatalDiagnostics.length < 32) {
+      active.nonfatalDiagnostics.push({
+        kind: "provider_error",
+        error_source: "top_level_error",
+        error_code: OPENAI_NONFATAL_CANCEL_RACE_ERROR_CODE,
+        error_type: sanitizeDiagnosticIdentifier(obs?.error_type),
+        connection_id: sanitizeDiagnosticIdentifier(connectionId) ?? "default",
+      });
+    }
+    if (this.stopped) {
+      return {
+        ok: false,
+        ignored: true,
+        nonfatal: true,
+        hangup: false,
+        reason: this.stopReason,
+        diagnostic_code: OPENAI_NONFATAL_CANCEL_RACE_ERROR_CODE,
+        nonfatal_diagnostic_count: active.nonfatalDiagnosticCount,
+      };
+    }
+    return {
+      ok: true,
+      ignored: false,
+      nonfatal: true,
+      hangup: false,
+      reason: null,
+      diagnostic_code: OPENAI_NONFATAL_CANCEL_RACE_ERROR_CODE,
+      nonfatal_diagnostic_count: active.nonfatalDiagnosticCount,
+    };
+  }
+
   recordProviderObservation(callId, obs) {
     if (!obs || typeof obs !== "object") return { ok: false, ignored: true };
     const connId =
@@ -3984,6 +4062,15 @@ export class CostMeter {
         return { ok: false, hangup: true, reason: this.stopReason };
       }
       case "provider_error": {
+        if (
+          this.provider === "openai_realtime" &&
+          isNonFatalOpenAiCancelRaceObservation(obs)
+        ) {
+          return this.recordNonFatalProviderDiagnostic(callId, {
+            connectionId: connId,
+            obs,
+          });
+        }
         const reason = resolveProviderErrorReason(obs, "unknown");
         this.stopped = true;
         this.stopReason = this.stopReason ?? reason;
@@ -4612,6 +4699,8 @@ export class CostMeter {
         usage_status: "missing",
         missing_usage_responses: active.missingUsageResponses,
         unmetered_connections: active.unmeteredConnections,
+        nonfatal_diagnostic_count: active.nonfatalDiagnosticCount,
+        nonfatal_diagnostics: active.nonfatalDiagnostics.map((d) => ({ ...d })),
         tokens: active.tokens,
         cost_usd: null,
         upper_bound_charged_usd: active.callCostUsd,
@@ -4673,6 +4762,8 @@ export class CostMeter {
         usage_status: usageStatus,
         missing_usage_responses: active.missingUsageResponses,
         unmetered_connections: active.unmeteredConnections,
+        nonfatal_diagnostic_count: active.nonfatalDiagnosticCount,
+        nonfatal_diagnostics: active.nonfatalDiagnostics.map((d) => ({ ...d })),
         tokens: active.tokens,
         cost_usd: active.callCostUsd,
         upper_bound_charged_usd: active.upperBoundAdjustmentUsd,
@@ -4705,6 +4796,8 @@ export class CostMeter {
       usage_status: usageStatus,
       missing_usage_responses: 0,
       unmetered_connections: 0,
+      nonfatal_diagnostic_count: active.nonfatalDiagnosticCount,
+      nonfatal_diagnostics: active.nonfatalDiagnostics.map((d) => ({ ...d })),
       tokens: active.tokens,
       cost_usd: chargedUsd,
       upper_bound_charged_usd: 0,
@@ -4754,7 +4847,13 @@ export class CostMeter {
       transcription_cost_usd: this.transcriptionCostUsd,
       transcription_duration_seconds: this.transcriptionDurationSeconds,
       call_count: this.calls.length,
-      calls: this.calls.map((c) => ({ ...c, tokens: { ...c.tokens } })),
+      calls: this.calls.map((c) => ({
+        ...c,
+        tokens: { ...c.tokens },
+        nonfatal_diagnostics: (c.nonfatal_diagnostics ?? []).map((d) => ({
+          ...d,
+        })),
+      })),
       google_ledger: this.googleLedger ? this.googleLedger.getSummary() : null,
     };
   }

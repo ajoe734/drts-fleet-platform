@@ -11,6 +11,10 @@ import {
   // @ts-expect-error -- untyped harness module
 } from "../../../tools/voice-provider-comparison/ledger-store.mjs";
 import {
+  handleWorkerUsageIpcMessage,
+  // @ts-expect-error -- untyped harness module
+} from "../../../tools/voice-provider-comparison/live-driver.mjs";
+import {
   assessComparisonBudgetCapacity,
   DEFAULT_MAPS_DESTINATIONS_ENABLED,
   DEFAULT_MAX_CALL_DURATION_MS,
@@ -28,8 +32,10 @@ import {
   estimatePerResponseReservationUsd,
   estimateWorstCaseMapsCallsForTool,
   GoogleSharedBudgetLedger,
+  isNonFatalOpenAiCancelRaceObservation,
   MAX_RETRIES,
   normalizeProviderUsage,
+  OPENAI_NONFATAL_CANCEL_RACE_ERROR_CODE,
   parseOpenAiTranscriptionUsagePayload,
   resolveOpenAiTranscriptionPricing,
   UNMETERED_RESPONSE_UPPER_BOUND_USD,
@@ -43,6 +49,7 @@ import {
   createSessionTokenLimitState,
   enforceOutgoingFrameTokenLimits,
   estimateConservativeTextTokens,
+  extractGeminiFrameObservations,
   extractGeminiUsageObservation,
   extractOpenAiUsageObservation,
   installUsageObserverOnTransportFactory,
@@ -3395,5 +3402,591 @@ process.stdout.write(JSON.stringify({ dialed, stopped: report.providers.openai_r
     );
     expect(state.openaiInstructionsTokens).toBe(savedInstrTokens);
     expect(state.openaiToolsTokens).toBe(savedToolsTokens);
+  });
+
+  it("treats ONLY benign OpenAI top-level response_cancel_not_active race as nonfatal diagnostic while keeping all fatal, attached-usage, failed-status, Gemini, and missing-usage errors hard-stopped", () => {
+    const rawSecretMsg =
+      "Cancellation failed: no active response sk-1234567890abcdef123456 0912345678";
+
+    // 1. Extraction & classification matrix
+    const benignObs = extractOpenAiUsageObservation({
+      type: "error",
+      event_id: "evt_cancel_race",
+      error: {
+        type: "invalid_request_error",
+        code: OPENAI_NONFATAL_CANCEL_RACE_ERROR_CODE,
+        message: rawSecretMsg,
+      },
+    });
+    expect(benignObs).toEqual({
+      kind: "provider_error",
+      provider: "openai_realtime",
+      error_source: "top_level_error",
+      error_code: "response_cancel_not_active",
+      error_type: "invalid_request_error",
+      nonfatal_cancel_race: true,
+    });
+    expect(isNonFatalOpenAiCancelRaceObservation(benignObs)).toBe(true);
+    expect(assertSafeComparisonReport(benignObs)).toEqual(benignObs);
+    expect(JSON.stringify(benignObs)).not.toContain("sk-123456");
+    expect(JSON.stringify(benignObs)).not.toContain("0912345678");
+    expect(JSON.stringify(benignObs)).not.toContain("Cancellation failed");
+
+    // Attached usage or failure state disqualifies top-level error exemption
+    for (const badTopLevel of [
+      {
+        type: "error",
+        usage: { input_tokens: 1, output_tokens: 0, total_tokens: 1 },
+        error: {
+          type: "invalid_request_error",
+          code: "response_cancel_not_active",
+        },
+      },
+      {
+        type: "error",
+        error: {
+          type: "invalid_request_error",
+          code: "response_cancel_not_active",
+          usage: { input_tokens: 1, output_tokens: 0, total_tokens: 1 },
+        },
+      },
+      {
+        type: "error",
+        status: "failed",
+        error: {
+          type: "invalid_request_error",
+          code: "response_cancel_not_active",
+        },
+      },
+      {
+        type: "error",
+        response_failed: true,
+        error: {
+          type: "invalid_request_error",
+          code: "response_cancel_not_active",
+        },
+      },
+      {
+        type: "error",
+        response: { status: "failed" },
+        error: {
+          type: "invalid_request_error",
+          code: "response_cancel_not_active",
+        },
+      },
+      {
+        type: "error",
+        response: {
+          usage: { input_tokens: 1, output_tokens: 0, total_tokens: 1 },
+        },
+        error: {
+          type: "invalid_request_error",
+          code: "response_cancel_not_active",
+        },
+      },
+      {
+        type: "error",
+        error: {
+          type: "insufficient_quota",
+          code: "credit_balance_exhausted",
+        },
+      },
+      {
+        type: "error",
+        error: {
+          type: "server_error",
+          code: "server_error",
+        },
+      },
+      {
+        type: "error",
+        error: {
+          type: "invalid_request_error",
+        },
+      },
+    ]) {
+      const obs = extractOpenAiUsageObservation(badTopLevel);
+      expect(obs.nonfatal_cancel_race).toBeUndefined();
+      expect(isNonFatalOpenAiCancelRaceObservation(obs)).toBe(false);
+    }
+
+    // response.done(status=failed, status_details.error.code=response_cancel_not_active) stays fatal
+    for (const usage of [
+      { input_tokens: 90, output_tokens: 10, total_tokens: 100 },
+      null,
+    ]) {
+      const failedDoneObs = extractOpenAiUsageObservation({
+        type: "response.done",
+        response: {
+          id: "r_failed_same_code",
+          status: "failed",
+          status_details: {
+            type: "failed",
+            error: {
+              type: "invalid_request_error",
+              code: "response_cancel_not_active",
+              message: rawSecretMsg,
+            },
+          },
+          usage,
+        },
+      });
+      expect(failedDoneObs.response_failed).toBe(true);
+      expect(failedDoneObs.error_code).toBe("response_cancel_not_active");
+      expect(isNonFatalOpenAiCancelRaceObservation(failedDoneObs)).toBe(false);
+    }
+
+    // Gemini error with same code stays fatal
+    const geminiObs = extractGeminiFrameObservations({
+      error: {
+        code: "response_cancel_not_active",
+        type: "invalid_request_error",
+      },
+    });
+    expect(geminiObs).toHaveLength(1);
+    expect(isNonFatalOpenAiCancelRaceObservation(geminiObs[0])).toBe(false);
+
+    // Crafted synthetic observations missing error_source or nonfatal_cancel_race fail closed
+    expect(
+      isNonFatalOpenAiCancelRaceObservation({
+        kind: "provider_error",
+        provider: "openai_realtime",
+        error_code: "response_cancel_not_active",
+      }),
+    ).toBe(false);
+    expect(
+      isNonFatalOpenAiCancelRaceObservation({
+        kind: "provider_error",
+        provider: "openai_realtime",
+        error_source: "top_level_error",
+        error_code: "response_cancel_not_active",
+      }),
+    ).toBe(false);
+
+    const runFormalPath = (
+      label: string,
+      sequence: (ctx: {
+        emit: (frame: Record<string, unknown>) => void;
+        ws: { send: (payload: string) => void; close: () => void };
+        rawSock: EventTarget;
+      }) => void,
+      provider: "openai_realtime" | "gemini_live" = "openai_realtime",
+      closeAfterNextSend = false,
+    ) => {
+      const d = makeTempDir(`drts-vpc-cancel-race-${label}-`);
+      const lp = path.join(d, "ledger.json");
+      initLedgerFile(lp, { openaiCapUsd: 5, googleCapUsd: 2 });
+      const handle = createPersistentLedgerHandle(lp);
+      const meter = handle.createProviderCostMeter({
+        provider,
+        modelId:
+          provider === "openai_realtime"
+            ? "gpt-realtime-2.1"
+            : "gemini-live-2.5-flash-native-audio",
+        capUsd: provider === "openai_realtime" ? 5 : 2,
+        maxCalls: 1,
+        maxResponsesPerCall: 10,
+        openaiSecretVersion: "2",
+      });
+      const hangups: string[] = [];
+      const failures: string[] = [];
+      const observations: Record<string, unknown>[] = [];
+      const sent: string[] = [];
+
+      class FakeSocket extends EventTarget {
+        send(payload: string) {
+          sent.push(payload);
+        }
+        close() {
+          this.dispatchEvent(new Event("close"));
+        }
+      }
+      const rawSock = new FakeSocket();
+      const hostedWebsocketModule: {
+        createHostedNativeVoiceTransportFactory: (
+          target: Record<string, unknown>,
+          opts: Record<string, unknown>,
+        ) => (url: string, headers: Record<string, unknown>) => FakeSocket;
+      } = {
+        createHostedNativeVoiceTransportFactory: () => () => rawSock,
+      };
+      expect(
+        meter.beginCall("CALL_1_S1_S2", {
+          onForceHangup: (r: string) => hangups.push(r),
+        }).ok,
+      ).toBe(true);
+
+      const restore = installUsageObserverOnTransportFactory({
+        hostedWebsocketModule,
+        report: (obs: Record<string, unknown>) => {
+          observations.push(obs);
+          handleWorkerUsageIpcMessage(null, obs, {
+            activeCallId: "CALL_1_S1_S2",
+            recordObservation: (m: Record<string, unknown>) =>
+              meter.recordProviderObservation("CALL_1_S1_S2", m),
+          });
+        },
+        onProviderFailure: (reason: string) => failures.push(reason),
+      });
+      const factory =
+        hostedWebsocketModule.createHostedNativeVoiceTransportFactory(
+          {
+            provider: provider === "openai_realtime" ? "openai" : "gemini",
+            modelId:
+              provider === "openai_realtime"
+                ? "gpt-realtime-2.1"
+                : "gemini-live-2.5-flash-native-audio",
+          },
+          {},
+        );
+      const ws = factory(
+        "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1",
+        {},
+      );
+      const emit = (frame: Record<string, unknown>) => {
+        rawSock.dispatchEvent(
+          new MessageEvent("message", { data: JSON.stringify(frame) }),
+        );
+      };
+      rawSock.dispatchEvent(new Event("open"));
+      let seqError: string | null = null;
+      try {
+        sequence({ emit, ws, rawSock });
+      } catch (err) {
+        seqError = err instanceof Error ? err.message : String(err);
+      }
+      let nextSendError: string | null = null;
+      try {
+        ws.send(JSON.stringify({ type: "response.create" }));
+      } catch (err) {
+        nextSendError = err instanceof Error ? err.message : String(err);
+      }
+      if (closeAfterNextSend) {
+        rawSock.dispatchEvent(new Event("close"));
+      }
+      const end = meter.endCall("CALL_1_S1_S2", { connectedToProvider: true });
+      restore();
+      return {
+        meter,
+        ledger: loadLedgerFile(lp),
+        hangups,
+        failures,
+        observations,
+        sent,
+        seqError,
+        nextSendError,
+        end,
+      };
+    };
+
+    // 2. Exact Codex2 cancel-race repro + continuation through completed & cancelled turns
+    const benign = runFormalPath(
+      "benign-continue",
+      ({ emit, ws }) => {
+        emit({ type: "response.created", response: { id: "resp_a" } });
+        emit({
+          type: "response.done",
+          response: {
+            id: "resp_a",
+            status: "completed",
+            usage: { input_tokens: 90, output_tokens: 10, total_tokens: 100 },
+          },
+        });
+        emit({ type: "response.created", response: { id: "resp_b" } });
+        ws.send(
+          JSON.stringify({ type: "response.cancel", response_id: "resp_b" }),
+        );
+        emit({
+          type: "response.done",
+          response: {
+            id: "resp_b",
+            status: "completed",
+            usage: { input_tokens: 90, output_tokens: 10, total_tokens: 100 },
+          },
+        });
+        emit({
+          type: "error",
+          event_id: "evt_cancel_race",
+          error: {
+            type: "invalid_request_error",
+            code: "response_cancel_not_active",
+            message: rawSecretMsg,
+          },
+        });
+        // Subsequent sends on the same socket succeed and bill accurately.
+        ws.send(
+          JSON.stringify({
+            type: "conversation.item.create",
+            item: {
+              type: "message",
+              role: "user",
+              content: [{ type: "input_text", text: "next turn" }],
+            },
+          }),
+        );
+        ws.send(JSON.stringify({ type: "response.create" }));
+        emit({ type: "response.created", response: { id: "resp_c" } });
+        emit({
+          type: "response.done",
+          response: {
+            id: "resp_c",
+            status: "completed",
+            usage: { input_tokens: 90, output_tokens: 10, total_tokens: 100 },
+          },
+        });
+        emit({ type: "response.created", response: { id: "resp_d" } });
+        emit({
+          type: "response.done",
+          response: {
+            id: "resp_d",
+            status: "cancelled",
+            status_details: { type: "cancelled", reason: "turn_detected" },
+            usage: { input_tokens: 90, output_tokens: 10, total_tokens: 100 },
+          },
+        });
+      },
+      "openai_realtime",
+      true,
+    );
+    expect(benign.seqError).toBeNull();
+    expect(benign.nextSendError).toBeNull();
+    expect(benign.failures).toEqual([]);
+    expect(benign.hangups).toEqual([]);
+    expect(benign.meter.stopped).toBe(false);
+    expect(benign.end.ok).toBe(true);
+    expect(benign.end.callSummary.usage_status).toBe("reported");
+    expect(benign.end.callSummary.usage_event_count).toBe(4);
+    expect(benign.end.callSummary.cost_usd).toBe(0.01408);
+    expect(benign.end.callSummary.upper_bound_charged_usd).toBe(0);
+    expect(benign.end.callSummary.nonfatal_diagnostic_count).toBe(1);
+    expect(benign.end.callSummary.nonfatal_diagnostics).toEqual([
+      {
+        kind: "provider_error",
+        error_source: "top_level_error",
+        error_code: "response_cancel_not_active",
+        error_type: "invalid_request_error",
+        connection_id: "conn-1",
+      },
+    ]);
+    expect(
+      assertSafeComparisonReport(benign.end.callSummary.nonfatal_diagnostics),
+    ).toEqual(benign.end.callSummary.nonfatal_diagnostics);
+    expect(benign.ledger.global_hard_stop.stopped).toBe(false);
+    expect(benign.ledger.openai_realtime.spent_usd).toBe(0.01408);
+
+    // 3. Fatal contrasts on the same formal path
+    for (const [label, errorFrame, expectedReason] of [
+      [
+        "credit-exhausted",
+        {
+          type: "error",
+          error: {
+            type: "insufficient_quota",
+            code: "credit_balance_exhausted",
+            message: rawSecretMsg,
+          },
+        },
+        "provider_error:credit_balance_exhausted",
+      ],
+      [
+        "unknown-code",
+        {
+          type: "error",
+          error: {
+            type: "server_error",
+            code: "server_error",
+            message: rawSecretMsg,
+          },
+        },
+        "provider_error:server_error",
+      ],
+      [
+        "attached-usage",
+        {
+          type: "error",
+          usage: { input_tokens: 1, output_tokens: 0, total_tokens: 1 },
+          error: {
+            type: "invalid_request_error",
+            code: "response_cancel_not_active",
+          },
+        },
+        "provider_error:response_cancel_not_active",
+      ],
+      [
+        "attached-failed-status",
+        {
+          type: "error",
+          status: "failed",
+          error: {
+            type: "invalid_request_error",
+            code: "response_cancel_not_active",
+          },
+        },
+        "provider_error:response_cancel_not_active",
+      ],
+    ] as const) {
+      const res = runFormalPath(label, ({ emit }) => {
+        emit({ type: "response.created", response: { id: "resp_a" } });
+        emit({
+          type: "response.done",
+          response: {
+            id: "resp_a",
+            status: "completed",
+            usage: { input_tokens: 90, output_tokens: 10, total_tokens: 100 },
+          },
+        });
+        emit(errorFrame);
+      });
+      expect(res.failures).toEqual([expectedReason]);
+      expect(res.hangups).toContain(expectedReason);
+      expect(res.nextSendError).toBe(expectedReason);
+      expect(res.meter.stopped).toBe(true);
+      expect(res.meter.stopReason).toBe(expectedReason);
+      expect(res.ledger.global_hard_stop.stopped).toBe(true);
+      expect(res.ledger.global_hard_stop.reason).toBe(expectedReason);
+    }
+
+    // 4. response.done(status=failed, status_details.error.code=response_cancel_not_active) stays blocked & hung up
+    for (const [label, usage] of [
+      [
+        "done-failed-usage",
+        { input_tokens: 90, output_tokens: 10, total_tokens: 100 },
+      ],
+      ["done-failed-null", null],
+    ] as const) {
+      const res = runFormalPath(label, ({ emit }) => {
+        emit({ type: "response.created", response: { id: "resp_a" } });
+        emit({
+          type: "response.done",
+          response: {
+            id: "resp_a",
+            status: "completed",
+            usage: { input_tokens: 90, output_tokens: 10, total_tokens: 100 },
+          },
+        });
+        emit({ type: "response.created", response: { id: "resp_b" } });
+        emit({
+          type: "response.done",
+          response: {
+            id: "resp_b",
+            status: "failed",
+            status_details: {
+              type: "failed",
+              error: {
+                type: "invalid_request_error",
+                code: "response_cancel_not_active",
+                message: rawSecretMsg,
+              },
+            },
+            usage,
+          },
+        });
+      });
+      expect(res.failures).toEqual([
+        "provider_error:response_cancel_not_active",
+      ]);
+      expect(res.hangups).toContain(
+        "provider_error:response_cancel_not_active",
+      );
+      expect(res.nextSendError).toBe(
+        "provider_error:response_cancel_not_active",
+      );
+      expect(res.meter.stopped).toBe(true);
+      expect(res.ledger.global_hard_stop.stopped).toBe(true);
+      expect(res.ledger.global_hard_stop.reason).toBe(
+        "provider_error:response_cancel_not_active",
+      );
+    }
+
+    // 5. Unsettled response before cancel-race error is NOT cleared (missing usage still stops & charges upper bound)
+    const unsettled = runFormalPath(
+      "unsettled-response",
+      ({ emit, ws, rawSock }) => {
+        emit({ type: "response.created", response: { id: "resp_a" } });
+        emit({
+          type: "response.done",
+          response: {
+            id: "resp_a",
+            status: "completed",
+            usage: { input_tokens: 90, output_tokens: 10, total_tokens: 100 },
+          },
+        });
+        emit({ type: "response.created", response: { id: "resp_b" } });
+        ws.send(
+          JSON.stringify({ type: "response.cancel", response_id: "resp_b" }),
+        );
+        emit({
+          type: "error",
+          error: {
+            type: "invalid_request_error",
+            code: "response_cancel_not_active",
+          },
+        });
+        rawSock.dispatchEvent(new Event("close"));
+      },
+    );
+    expect(unsettled.end.ok).toBe(false);
+    expect(unsettled.end.callSummary.usage_status).toBe("partial_missing");
+    expect(unsettled.end.callSummary.missing_usage_responses).toBe(1);
+    expect(unsettled.end.callSummary.upper_bound_charged_usd).toBe(
+      UNMETERED_RESPONSE_UPPER_BOUND_USD.openai_realtime,
+    );
+    expect(unsettled.end.callSummary.nonfatal_diagnostic_count).toBe(1);
+    expect(unsettled.ledger.global_hard_stop.stopped).toBe(true);
+    expect(unsettled.ledger.global_hard_stop.reason).toBe(
+      "unreconciled_in_flight_response",
+    );
+
+    // 6. Zero usage with only cancel-race error still stops on close/endCall
+    const zeroUsage = runFormalPath("zero-usage", ({ emit, rawSock }) => {
+      emit({
+        type: "error",
+        error: {
+          type: "invalid_request_error",
+          code: "response_cancel_not_active",
+        },
+      });
+      rawSock.dispatchEvent(new Event("close"));
+    });
+    expect(zeroUsage.end.ok).toBe(false);
+    expect(zeroUsage.ledger.global_hard_stop.stopped).toBe(true);
+    expect(zeroUsage.ledger.global_hard_stop.reason).toBe(
+      "unmetered_provider_connection",
+    );
+
+    // 7. Gemini CostMeter still hard-stops even if crafted with OpenAI cancel-race metadata
+    {
+      const d = makeTempDir("drts-vpc-cancel-race-gemini-");
+      const lp = path.join(d, "ledger.json");
+      initLedgerFile(lp, { openaiCapUsd: 5, googleCapUsd: 2 });
+      const handle = createPersistentLedgerHandle(lp);
+      const hangups: string[] = [];
+      const meter = handle.createProviderCostMeter({
+        provider: "gemini_live",
+        modelId: "gemini-live-2.5-flash-native-audio",
+        capUsd: 2,
+        maxCalls: 1,
+        maxResponsesPerCall: 5,
+      });
+      expect(
+        meter.beginCall("CALL_1_S1_S2", {
+          onForceHangup: (r: string) => hangups.push(r),
+        }).ok,
+      ).toBe(true);
+      const res = meter.recordProviderObservation("CALL_1_S1_S2", {
+        kind: "provider_error",
+        provider: "openai_realtime",
+        error_source: "top_level_error",
+        error_code: "response_cancel_not_active",
+        error_type: "invalid_request_error",
+        nonfatal_cancel_race: true,
+      });
+      expect(res.ok).toBe(false);
+      expect(res.hangup).toBe(true);
+      expect(res.reason).toBe("provider_error:response_cancel_not_active");
+      expect(hangups).toContain("provider_error:response_cancel_not_active");
+      expect(meter.stopped).toBe(true);
+      expect(loadLedgerFile(lp).global_hard_stop.stopped).toBe(true);
+    }
   });
 });
