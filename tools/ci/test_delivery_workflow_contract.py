@@ -96,6 +96,9 @@ def run_workflow_gate(
     run_jobs: dict[int, list[dict[str, object]]] | None = None,
     run_id: int | None = None,
     run_created_at: str | None = None,
+    pr_updated_at: str | None = None,
+    run_attempt: int = 1,
+    run_started_at: str | None = None,
     github_sha: str | None = None,
     expected_sha: str = "",
     input_ref: str = "dev",
@@ -171,8 +174,16 @@ def run_workflow_gate(
         reviews_path.write_text(json.dumps([reviews or []]), encoding="utf-8")
         comments_path.write_text(json.dumps([comments or []]), encoding="utf-8")
         runs_path.write_text(json.dumps([{"workflow_runs": runs_list}]), encoding="utf-8")
+        current_run_obj: dict[str, object] = {
+            "id": effective_run_id,
+            "created_at": effective_created_at,
+            "path": wf_path,
+            "run_attempt": run_attempt,
+        }
+        if run_started_at is not None:
+            current_run_obj["run_started_at"] = run_started_at
         current_run_path.write_text(
-            json.dumps({"id": effective_run_id, "created_at": effective_created_at, "path": wf_path}),
+            json.dumps(current_run_obj),
             encoding="utf-8",
         )
         for rid, items in (run_approvals or {}).items():
@@ -222,8 +233,11 @@ def run_workflow_gate(
             "PR_NUMBER": str(pr_number),
             "PR_HEAD_SHA": head_sha,
             "PR_HEAD_REPO": head_repo,
+            "PR_UPDATED_AT": pr_updated_at or "",
             "REPO": repo,
             "RUN_ID": str(effective_run_id),
+            "RUN_ATTEMPT": str(run_attempt),
+            "CURRENT_WORKFLOW_PATH": wf_path,
             "GITHUB_SHA": github_sha if github_sha is not None else head_sha,
             "EXPECTED_SHA": expected_sha,
             "INPUT_REF": input_ref,
@@ -1310,6 +1324,14 @@ class StaticCheckOwnershipTests(unittest.TestCase):
                     f"  cat {approvals_path}\n"
                     f"  exit 0\n"
                     f"fi\n"
+                    f"if [ \"$1\" = \"api\" ] && [[ \"$2\" == */actions/runs\\?* ]]; then\n"
+                    f"  echo '[{{\"workflow_runs\":[]}}]'\n"
+                    f"  exit 0\n"
+                    f"fi\n"
+                    f"if [ \"$1\" = \"api\" ] && [[ \"$2\" == */jobs* ]]; then\n"
+                    f"  echo '[{{\"jobs\":[]}}]'\n"
+                    f"  exit 0\n"
+                    f"fi\n"
                     f"if [ \"$1\" = \"pr\" ] && [ \"$2\" = \"view\" ]; then\n"
                     f"  printf '{{\"state\":\"{state}\",\"isDraft\":{draft_json},\"headRefOid\":\"{actual_sha}\"}}'\n"
                     f"  exit 0\n"
@@ -1470,6 +1492,12 @@ class StaticCheckOwnershipTests(unittest.TestCase):
                     f"  fi\n"
                     f"  cat {tmp_path}/approvals.json; exit 0\n"
                     f"fi\n"
+                    f"if [ \"$1\" = \"api\" ] && [[ \"$2\" == */actions/runs\\?* ]]; then\n"
+                    f"  echo '[{{\"workflow_runs\":[]}}]'; exit 0\n"
+                    f"fi\n"
+                    f"if [ \"$1\" = \"api\" ] && [[ \"$2\" == */jobs* ]]; then\n"
+                    f"  echo '[{{\"jobs\":[]}}]'; exit 0\n"
+                    f"fi\n"
                     f"if [ \"$1\" = \"pr\" ] && [ \"$2\" = \"view\" ]; then\n"
                     f"  n=$(cat {view_count_path} 2>/dev/null || echo 0)\n"
                     f"  echo $((n + 1)) > {view_count_path}\n"
@@ -1507,6 +1535,311 @@ class StaticCheckOwnershipTests(unittest.TestCase):
                     self.assertNotIn("bridge_state=unapproved", result.stdout)
                 calls = log_path.read_text(encoding="utf-8") if log_path.exists() else ""
                 self.assertEqual(calls.count("convertPullRequestToDraft"), expect_gql_calls, calls)
+
+        # approval-bridge skips draft conversion when sibling ci.yml full-CI run is already active,
+        # while still converting when sibling ci.yml only has draft fast checks.
+        for label, sib_jobs, expect_mutation, expect_marker in (
+            (
+                "bridge_skips_when_ci_full_active",
+                [{"name": "Product fast checks (lint/typecheck/native passenger)", "status": "in_progress", "conclusion": None}],
+                False,
+                "bridge_state=sibling_full_ci_active",
+            ),
+            (
+                "bridge_converts_when_ci_draft_only",
+                [
+                    {"name": "Commit trailers (draft fast check)", "status": "completed", "conclusion": "success"},
+                    {"name": "Product fast checks (lint/typecheck/native passenger)", "status": "completed", "conclusion": "skipped"},
+                ],
+                True,
+                "Converted ready dev PR #4799 back to draft",
+            ),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory(prefix="bridge-sib-") as tmp:
+                tp = Path(tmp)
+                log_path = tp / "gh.log"
+                (tp / "approvals.json").write_text(approved_json, encoding="utf-8")
+                (tp / "runs.json").write_text(json.dumps([{"workflow_runs": [{
+                    "id": 9401, "name": "CI", "path": ".github/workflows/ci.yml",
+                    "event": "pull_request", "head_sha": head_sha,
+                    "pull_requests": [{"number": 4799}],
+                    "status": "in_progress", "conclusion": None,
+                }]}]), encoding="utf-8")
+                (tp / "jobs.json").write_text(json.dumps([{"jobs": sib_jobs}]), encoding="utf-8")
+                gh_bin = tp / "gh"
+                gh_bin.write_text(
+                    f"#!/usr/bin/env bash\n"
+                    f"echo \"$*\" >> {log_path}\n"
+                    f"if [ \"$1\" = \"api\" ] && [[ \"$2\" == */approvals ]]; then cat {tp}/approvals.json; exit 0; fi\n"
+                    f"if [ \"$1\" = \"api\" ] && [[ \"$2\" == */actions/runs\\?* ]]; then cat {tp}/runs.json; exit 0; fi\n"
+                    f"if [ \"$1\" = \"api\" ] && [[ \"$2\" == */jobs* ]]; then cat {tp}/jobs.json; exit 0; fi\n"
+                    f"if [ \"$1\" = \"pr\" ] && [ \"$2\" = \"view\" ]; then printf '{{\"state\":\"OPEN\",\"isDraft\":false,\"headRefOid\":\"{head_sha}\"}}'; exit 0; fi\n"
+                    f"if [ \"$1\" = \"api\" ] && [ \"$2\" = \"graphql\" ]; then printf '{{\"data\":{{\"convertPullRequestToDraft\":{{\"pullRequest\":{{\"isDraft\":true}}}}}}}}'; exit 0; fi\n"
+                    f"exit 9\n",
+                    encoding="utf-8",
+                )
+                gh_bin.chmod(0o755)
+                result = subprocess.run(["bash", "-e", "-c", bridge_script], capture_output=True, text=True, env={
+                    **os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "GH_TOKEN": "stub-token",
+                    "PR_NUMBER": "4799", "PR_NODE_ID": "PR_node_4799",
+                    "EXPECTED_HEAD_SHA": head_sha, "REPO": "org/repo", "RUN_ID": "8101",
+                })
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(expect_marker, result.stdout)
+                calls = log_path.read_text(encoding="utf-8")
+                self.assertEqual("convertPullRequestToDraft" in calls, expect_mutation, calls)
+
+    def test_gate_shared_cutoff_rerun_and_sibling_authorization(self) -> None:
+        sha1 = "a" * 40
+        sha2 = "b" * 40
+        late_review = [{
+            "id": 7, "state": "APPROVED", "commit_id": sha1,
+            "author_association": "COLLABORATOR", "submitted_at": "2026-12-26T17:15:01Z",
+            "user": {"login": "Codex"},
+        }]
+        changes_req = late_review + [{
+            "id": 8, "state": "CHANGES_REQUESTED", "commit_id": sha1,
+            "author_association": "COLLABORATOR", "submitted_at": "2026-12-26T17:15:02Z",
+            "user": {"login": "Codex"},
+        }]
+        # Shared PR_UPDATED_AT=17:15:00Z keeps both gates false even when run B starts at 17:15:01Z.
+        ci_out = run_workflow_gate(
+            "ci.yml", event_name="pull_request", event_action="ready_for_review", base_ref="dev",
+            pr_draft=False, head_sha=sha1, reviews=late_review,
+            run_created_at="2026-12-26T17:15:00Z", pr_updated_at="2026-12-26T17:15:00Z",
+        )
+        integ_out = run_workflow_gate(
+            "ci-integ.yml", event_name="pull_request", event_action="ready_for_review", base_ref="dev",
+            pr_draft=False, head_sha=sha1, reviews=late_review,
+            run_created_at="2026-12-26T17:15:01Z", pr_updated_at="2026-12-26T17:15:00Z",
+        )
+        self.assertEqual((ci_out["run_full_ci"], integ_out["run_full_ci"]), ("false", "false"))
+
+        # run_attempt=2 authorizes late same-SHA approval, rejects SHA2 / CHANGES_REQUESTED / unapproved.
+        for wf in ("ci.yml", "ci-integ.yml"):
+            self.assertEqual(run_workflow_gate(
+                wf, event_name="pull_request", event_action="ready_for_review", base_ref="dev",
+                pr_draft=False, head_sha=sha1, reviews=late_review,
+                run_created_at="2026-12-26T17:15:00Z", run_attempt=2, run_started_at="2026-12-26T17:16:00Z",
+            )["run_full_ci"], "true")
+            self.assertEqual(run_workflow_gate(
+                wf, event_name="pull_request", event_action="ready_for_review", base_ref="dev",
+                pr_draft=False, head_sha=sha2, reviews=late_review,
+                run_created_at="2026-12-26T17:15:00Z", run_attempt=2, run_started_at="2026-12-26T17:16:00Z",
+            )["run_full_ci"], "false")
+            self.assertEqual(run_workflow_gate(
+                wf, event_name="pull_request", event_action="ready_for_review", base_ref="dev",
+                pr_draft=False, head_sha=sha1, reviews=changes_req,
+                run_created_at="2026-12-26T17:15:00Z", run_attempt=2, run_started_at="2026-12-26T17:16:00Z",
+            )["run_full_ci"], "false")
+            self.assertEqual(run_workflow_gate(
+                wf, event_name="pull_request", event_action="ready_for_review", base_ref="dev",
+                pr_draft=False, head_sha=sha1, reviews=[],
+                run_created_at="2026-12-26T17:15:00Z", run_attempt=2, run_started_at="2026-12-26T17:16:00Z",
+            )["run_full_ci"], "false")
+
+        # sibling_authorized: when sibling already runs full CI and review is approved now, authorize;
+        # skipped full-job names, unapproved, or CHANGES_REQUESTED stay false.
+        sib_integ_run = {
+            "id": 9402, "name": "CI (integration trunk)", "path": ".github/workflows/ci-integ.yml",
+            "event": "pull_request", "head_sha": sha1, "pull_requests": [{"number": 4799}],
+            "status": "in_progress", "conclusion": None,
+        }
+        self.assertEqual(run_workflow_gate(
+            "ci.yml", event_name="pull_request", event_action="ready_for_review", base_ref="dev",
+            pr_draft=False, head_sha=sha1, reviews=late_review,
+            workflow_runs=[sib_integ_run],
+            run_jobs={9402: [{"name": "lint", "status": "in_progress", "conclusion": None}]},
+            run_id=9301, run_created_at="2026-12-26T17:15:00Z",
+        )["run_full_ci"], "true")
+        self.assertEqual(run_workflow_gate(
+            "ci.yml", event_name="pull_request", event_action="ready_for_review", base_ref="dev",
+            pr_draft=False, head_sha=sha1, reviews=late_review,
+            workflow_runs=[sib_integ_run],
+            run_jobs={9402: [{"name": "lint", "status": "completed", "conclusion": "skipped"}]},
+            run_id=9301, run_created_at="2026-12-26T17:15:00Z",
+        )["run_full_ci"], "false")
+        self.assertEqual(run_workflow_gate(
+            "ci.yml", event_name="pull_request", event_action="ready_for_review", base_ref="dev",
+            pr_draft=False, head_sha=sha1, reviews=changes_req,
+            workflow_runs=[sib_integ_run],
+            run_jobs={9402: [{"name": "lint", "status": "in_progress", "conclusion": None}]},
+            run_id=9301, run_created_at="2026-12-26T17:15:00Z",
+        )["run_full_ci"], "false")
+
+    def test_sync_sibling_full_ci_job_contract_and_execution(self) -> None:
+        head_sha = "a" * 40
+        moved_sha = "b" * 40
+        ci_sync = job_block(CI, "sync-sibling-full-ci")
+        integ_sync = job_block(INTEG, "sync-sibling-full-ci")
+        self.assertIn("    timeout-minutes: 10\n", ci_sync)
+        self.assertIn("    timeout-minutes: 10\n", integ_sync)
+        self.assertIn("      actions: write\n", ci_sync)
+        self.assertIn("      actions: write\n", integ_sync)
+        self.assertNotIn("actions/checkout", ci_sync)
+        self.assertNotIn("actions/checkout", integ_sync)
+        self.assertNotIn("sync-sibling-full-ci", job_block(CI, "smoke-acceptance").split("runs-on:", 1)[0])
+        self.assertNotIn("sync-sibling-full-ci", job_block(INTEG, "ci-integ").split("runs-on:", 1)[0])
+
+        ci_py = re.search(r"python3 - <<'PY'\n(.*?)\n          PY", ci_sync, re.DOTALL)
+        integ_py = re.search(r"python3 - <<'PY'\n(.*?)\n          PY", integ_sync, re.DOTALL)
+        self.assertIsNotNone(ci_py)
+        self.assertIsNotNone(integ_py)
+        self.assertEqual(ci_py.group(1), integ_py.group(1), "sync-sibling-full-ci Python must match byte-for-byte")
+
+        for wf_blk, needs_key, wf_if_expected in (
+            (ci_sync, "needs.scope.outputs.run_full_ci", True),
+            (integ_sync, "needs.candidate.outputs.run_full_ci", True),
+        ):
+            cond = scalar(wf_blk, "if", 4)
+            for event, action, draft, base, head_repo, run_full, exp in (
+                ("pull_request", "ready_for_review", False, "dev", "org/repo", "true", wf_if_expected),
+                ("pull_request", "ready_for_review", False, "dev", "org/repo", "false", False),
+                ("pull_request", "synchronize", False, "dev", "org/repo", "true", False),
+                ("pull_request", "ready_for_review", True, "dev", "org/repo", "true", False),
+                ("pull_request", "ready_for_review", False, "main", "org/repo", "true", False),
+                ("pull_request", "ready_for_review", False, "dev", "fork/repo", "true", False),
+            ):
+                ctx = {
+                    "github.event_name": event, "github.event.action": action,
+                    "github.event.pull_request.draft": draft, "github.base_ref": base,
+                    "github.event.pull_request.head.repo.full_name": head_repo,
+                    "github.repository": "org/repo", needs_key: run_full,
+                }
+                self.assertEqual(bool(expression(cond, ctx)), exp, (needs_key, event, action, draft, base, head_repo, run_full))
+
+        step = step_block(ci_sync, "Rerun draft-only sibling workflow once if asymmetric ready_for_review occurred")
+        run_lines = step.split("        run: |\n", 1)[1].splitlines()
+        script = "\n".join(line[10:] for line in run_lines if not line or line.startswith("          "))
+
+        def exec_sync(
+            current_wf: str,
+            runs: list[dict[str, object]],
+            jobs_by_id: dict[int, list[dict[str, object]]],
+            *,
+            view_seq: list[str] | None = None,
+            run_seq: list[dict[str, object]] | None = None,
+            cancel_rc: int = 0,
+            rerun_rc: int = 0,
+        ) -> tuple[subprocess.CompletedProcess[str], str]:
+            with tempfile.TemporaryDirectory(prefix="sync-sib-") as tmp:
+                tp = Path(tmp)
+                log_path = tp / "gh.log"
+                (tp / "runs.json").write_text(json.dumps([{"workflow_runs": runs}]), encoding="utf-8")
+                jdir = tp / "jobs"
+                jdir.mkdir()
+                for rid, jobs in jobs_by_id.items():
+                    (jdir / f"{rid}.json").write_text(json.dumps([{"jobs": jobs}]), encoding="utf-8")
+                vseq = view_seq or [f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}']
+                for i, v in enumerate(vseq):
+                    (tp / f"v_{i}.json").write_text(v, encoding="utf-8")
+                rseq = run_seq or [{"id": 9302, "status": "completed", "run_attempt": 1}]
+                for i, r in enumerate(rseq):
+                    (tp / f"r_{i}.json").write_text(json.dumps(r), encoding="utf-8")
+                gh_bin = tp / "gh"
+                gh_bin.write_text(
+                    f"#!/usr/bin/env bash\n"
+                    f"echo \"$*\" >> {log_path}\n"
+                    f"if [ \"$1\" = \"api\" ] && [[ \"$2\" == */actions/runs\\?* ]]; then cat {tp}/runs.json; exit 0; fi\n"
+                    f"if [ \"$1\" = \"api\" ] && [[ \"$2\" == */jobs* ]]; then\n"
+                    f"  rid=$(echo \"$2\" | sed -E 's#.*/actions/runs/([0-9]+)/jobs.*#\\1#')\n"
+                    f"  if [ -f {jdir}/$rid.json ]; then cat {jdir}/$rid.json; else echo '[{{\"jobs\":[]}}]'; fi; exit 0\n"
+                    f"fi\n"
+                    f"if [ \"$1\" = \"api\" ] && [ \"$2\" = \"--method\" ] && [ \"$3\" = \"POST\" ] && [[ \"$4\" == */cancel ]]; then\n"
+                    f"  if [ \"{cancel_rc}\" -ne 0 ]; then echo 'HTTP 503' >&2; fi; exit {cancel_rc}\n"
+                    f"fi\n"
+                    f"if [ \"$1\" = \"api\" ] && [ \"$2\" = \"--method\" ] && [ \"$3\" = \"POST\" ] && [[ \"$4\" == */rerun ]]; then\n"
+                    f"  if [ \"{rerun_rc}\" -ne 0 ]; then echo 'HTTP 503' >&2; fi; exit {rerun_rc}\n"
+                    f"fi\n"
+                    f"if [ \"$1\" = \"api\" ] && [[ \"$2\" == */actions/runs/[0-9]* ]]; then\n"
+                    f"  n=$(cat {tp}/r.n 2>/dev/null || echo 0); echo $((n+1)) > {tp}/r.n\n"
+                    f"  f=\"{tp}/r_${{n}}.json\"\n"
+                    f"  if [ ! -f \"$f\" ]; then f=\"{tp}/r_$(( {len(rseq)} - 1 )).json\"; fi\n"
+                    f"  cat \"$f\"; exit 0\n"
+                    f"fi\n"
+                    f"if [ \"$1\" = \"pr\" ] && [ \"$2\" = \"view\" ]; then\n"
+                    f"  n=$(cat {tp}/v.n 2>/dev/null || echo 0); echo $((n+1)) > {tp}/v.n\n"
+                    f"  f=\"{tp}/v_${{n}}.json\"\n"
+                    f"  if [ ! -f \"$f\" ]; then f=\"{tp}/v_$(( {len(vseq)} - 1 )).json\"; fi\n"
+                    f"  cat \"$f\"; exit 0\n"
+                    f"fi\n"
+                    f"exit 9\n",
+                    encoding="utf-8",
+                )
+                gh_bin.chmod(0o755)
+                proc = subprocess.run(["bash", "-e", "-c", script], capture_output=True, text=True, env={
+                    **os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "GH_TOKEN": "stub",
+                    "REPO": "org/repo", "PR_NUMBER": "4799", "EXPECTED_HEAD_SHA": head_sha,
+                    "CURRENT_WORKFLOW_PATH": current_wf,
+                    "SIBLING_RECONCILE_RETRY_DELAYS": "0",
+                    "SIBLING_RECONCILE_POLL_ATTEMPTS": "3",
+                    "SIBLING_RECONCILE_POLL_DELAY": "0",
+                })
+                return proc, log_path.read_text(encoding="utf-8") if log_path.exists() else ""
+
+        ci_draft_run = {"id": 9301, "name": "CI", "path": ".github/workflows/ci.yml", "event": "pull_request", "head_sha": head_sha, "pull_requests": [{"number": 4799}], "status": "completed", "conclusion": "success", "run_attempt": 1}
+        ci_draft_jobs = {9301: [{"name": "Smoke acceptance (draft fast check)", "status": "completed", "conclusion": "success"}]}
+        integ_wait_run = {"id": 9302, "name": "CI (integration trunk)", "path": ".github/workflows/ci-integ.yml", "event": "pull_request", "head_sha": head_sha, "pull_requests": [{"number": 4799}], "status": "waiting", "conclusion": None, "run_attempt": 1}
+        integ_wait_jobs = {9302: [{"name": "Await local approval (transition bridge)", "status": "waiting", "conclusion": None}]}
+
+        with self.subTest(case="completed_draft_ci_reruns_once"):
+            proc, log = exec_sync(".github/workflows/ci-integ.yml", [ci_draft_run], ci_draft_jobs)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(log.count("/rerun"), 1, log)
+            self.assertEqual(log.count("/cancel"), 0, log)
+
+        with self.subTest(case="waiting_draft_integ_cancels_polls_reruns_once"):
+            proc, log = exec_sync(
+                ".github/workflows/ci.yml", [integ_wait_run], integ_wait_jobs,
+                run_seq=[{"id": 9302, "status": "in_progress", "run_attempt": 1}, {"id": 9302, "status": "completed", "run_attempt": 1}],
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(log.count("/cancel"), 1, log)
+            self.assertEqual(log.count("/rerun"), 1, log)
+
+        with self.subTest(case="already_full_sibling_noop"):
+            proc, log = exec_sync(".github/workflows/ci-integ.yml", [ci_draft_run], {9301: [{"name": "Smoke acceptance", "status": "completed", "conclusion": "success"}]})
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(log.count("/rerun"), 0, log)
+
+        with self.subTest(case="attempt2_noop"):
+            proc, log = exec_sync(".github/workflows/ci-integ.yml", [{**ci_draft_run, "run_attempt": 2}], ci_draft_jobs)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(log.count("/rerun"), 0, log)
+
+        with self.subTest(case="head_moved_initially_noop"):
+            proc, log = exec_sync(".github/workflows/ci-integ.yml", [ci_draft_run], ci_draft_jobs, view_seq=[f'{{"state":"OPEN","isDraft":false,"headRefOid":"{moved_sha}"}}'])
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(log.count("/rerun"), 0, log)
+
+        with self.subTest(case="head_moved_mid_cancel_noop"):
+            proc, log = exec_sync(
+                ".github/workflows/ci.yml", [integ_wait_run], integ_wait_jobs,
+                view_seq=[
+                    f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}',
+                    f'{{"state":"OPEN","isDraft":false,"headRefOid":"{moved_sha}"}}',
+                ],
+                run_seq=[{"id": 9302, "status": "completed", "run_attempt": 1}],
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(log.count("/cancel"), 1, log)
+            self.assertEqual(log.count("/rerun"), 0, log)
+
+        with self.subTest(case="concurrent_rerun_attempt2_exits_0"):
+            proc, log = exec_sync(
+                ".github/workflows/ci-integ.yml", [ci_draft_run], ci_draft_jobs,
+                rerun_rc=1, run_seq=[{"id": 9301, "status": "completed", "run_attempt": 2}],
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("concurrently", proc.stdout)
+
+        with self.subTest(case="persistent_rerun_error_fails_loud"):
+            proc, log = exec_sync(
+                ".github/workflows/ci-integ.yml", [ci_draft_run], ci_draft_jobs,
+                rerun_rc=1, run_seq=[{"id": 9301, "status": "completed", "run_attempt": 1}],
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("::error::", proc.stderr)
 
 
 class ParallelImageBuildTests(unittest.TestCase):

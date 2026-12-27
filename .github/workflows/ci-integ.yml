@@ -1165,8 +1165,11 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_UPDATED_AT: ${{ github.event.pull_request.updated_at }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          CURRENT_WORKFLOW_PATH: .github/workflows/ci-integ.yml
           GITHUB_SHA: ${{ github.sha }}
           INPUT_REF: ${{ inputs.ref }}
         run: |
@@ -1291,6 +1294,29 @@ jobs:
               )
               if current_created_at is None:
                   raise ValueError("missing current run created_at")
+              run_attempt = 1
+              run_attempt_raw = os.environ.get("RUN_ATTEMPT", "").strip()
+              if re.fullmatch(r"[1-9][0-9]*", run_attempt_raw):
+                  run_attempt = max(run_attempt, int(run_attempt_raw))
+              api_attempt = current_run.get("run_attempt") if isinstance(current_run, dict) else None
+              if isinstance(api_attempt, int) and not isinstance(api_attempt, bool) and api_attempt >= 1:
+                  run_attempt = max(run_attempt, api_attempt)
+              if run_attempt >= 2:
+                  run_started_at = parse_iso_utc(
+                      current_run.get("run_started_at") if isinstance(current_run, dict) else None
+                  )
+                  cutoff = (
+                      run_started_at
+                      if run_started_at is not None and run_started_at >= current_created_at
+                      else None
+                  )
+              else:
+                  pr_updated_at = parse_iso_utc(os.environ.get("PR_UPDATED_AT"))
+                  cutoff = (
+                      pr_updated_at
+                      if pr_updated_at is not None and pr_updated_at <= current_created_at
+                      else current_created_at
+                  )
               reviews = fetch_list(f"repos/{repo}/pulls/{pr_number}/reviews?per_page=100")
               decisive = [
                   r for r in reviews
@@ -1307,10 +1333,14 @@ jobs:
                   login = r["user"]["login"].strip().lower()
                   latest[login] = r
                   submitted_at = parse_iso_utc(r.get("submitted_at"))
-                  if submitted_at is not None and submitted_at <= current_created_at:
+                  if submitted_at is not None and (cutoff is None or submitted_at <= cutoff):
                       latest_before_run[login] = r
               has_changes_requested = any(
                   r.get("state") == "CHANGES_REQUESTED" and r.get("commit_id") == head_sha
+                  for r in latest.values()
+              )
+              review_approved_now = (not has_changes_requested) and any(
+                  r.get("state") == "APPROVED" and r.get("commit_id") == head_sha
                   for r in latest.values()
               )
               review_approved = (not has_changes_requested) and any(
@@ -1349,13 +1379,24 @@ jobs:
                           if marker_pr == pr_number:
                               directive = (kind, marker_pr, marker_sha)
                               last_directive = directive
-                              if effective_at is not None and effective_at <= current_created_at:
+                              if effective_at is not None and (cutoff is None or effective_at <= cutoff):
                                   last_directive_before_run = directive
+              attestation_approved_now = (
+                  (not has_changes_requested)
+                  and last_directive == ("approval", pr_number, head_sha)
+              )
               attestation_approved = (
                   (not has_changes_requested)
                   and last_directive_before_run == ("approval", pr_number, head_sha)
                   and last_directive == ("approval", pr_number, head_sha)
               )
+              runs_cache = {}
+              def get_pr_runs():
+                  if "runs" not in runs_cache:
+                      runs_cache["runs"] = fetch_workflow_runs(
+                          f"repos/{repo}/actions/runs?head_sha={head_sha}&event=pull_request&per_page=100"
+                      )
+                  return runs_cache["runs"]
               bridge_approved = False
               if (
                   (not review_approved)
@@ -1365,9 +1406,7 @@ jobs:
                   and head_repo == repo
                   and last_directive != ("revoked", pr_number, head_sha)
               ):
-                  runs = fetch_workflow_runs(
-                      f"repos/{repo}/actions/runs?head_sha={head_sha}&event=pull_request&per_page=100"
-                  )
+                  runs = get_pr_runs()
                   matching_runs = []
                   for r in runs:
                       if not isinstance(r, dict):
@@ -1420,13 +1459,13 @@ jobs:
                               )
                               if dt is not None
                           ]
-                          if not bridge_started or min(bridge_started) > current_created_at:
+                          if not bridge_started or (cutoff is not None and min(bridge_started) > cutoff):
                               continue
                       else:
                           if run_status != "completed" or run_conclusion != "success":
                               continue
                           bridge_done_at = parse_iso_utc(r.get("updated_at"))
-                          if bridge_done_at is None or bridge_done_at > current_created_at:
+                          if bridge_done_at is None or (cutoff is not None and bridge_done_at > cutoff):
                               continue
                       approvals = fetch_list(f"repos/{repo}/actions/runs/{r['id']}/approvals")
                       if any(
@@ -1442,7 +1481,93 @@ jobs:
                       ):
                           bridge_approved = True
                           break
-              print("true" if (review_approved or attestation_approved or bridge_approved) else "false")
+              sibling_authorized = False
+              if (
+                  (not review_approved)
+                  and (not attestation_approved)
+                  and (not bridge_approved)
+                  and (review_approved_now or attestation_approved_now)
+                  and (not has_changes_requested)
+                  and bool(head_repo)
+                  and head_repo == repo
+                  and last_directive != ("revoked", pr_number, head_sha)
+              ):
+                  CI_FULL_JOB_NAMES = {
+                      "Commit trailers",
+                      "Runtime mirror guard",
+                      "Smoke acceptance",
+                      "Product fast checks (lint/typecheck/native passenger)",
+                      "Product root unit tests",
+                      "Product API unit tests",
+                      "Product smoke acceptance",
+                      "Voice audio D1 (isolated PostGIS)",
+                  }
+                  INTEG_FULL_JOB_NAMES = {
+                      "ci-integ",
+                      "lint",
+                      "typecheck",
+                      "Unit test API image",
+                      "Unit tests (shard 1)",
+                      "Unit tests (shard 2)",
+                      "Unit tests (shard 3)",
+                      "Unit tests (shard 4)",
+                      "integration",
+                      "iam-negative-matrix",
+                      "build",
+                      "orchestrator-tests",
+                      "cross-surface-e2e",
+                      "ui-route-e2e",
+                      "ui-shared-order-e2e",
+                      "ui-airport-shared-order-e2e",
+                      "ui-bureau-acceptance-e2e",
+                  }
+                  current_wf = str(current_run.get("path") or os.environ.get("CURRENT_WORKFLOW_PATH") or "").strip()
+                  if current_wf == ".github/workflows/ci.yml":
+                      sib_path, sib_name, sib_full_names = ".github/workflows/ci-integ.yml", "CI (integration trunk)", INTEG_FULL_JOB_NAMES
+                  elif current_wf == ".github/workflows/ci-integ.yml":
+                      sib_path, sib_name, sib_full_names = ".github/workflows/ci.yml", "CI", CI_FULL_JOB_NAMES
+                  else:
+                      sib_path, sib_name, sib_full_names = "", "", set()
+                  if sib_path:
+                      sib_runs = []
+                      for r in get_pr_runs():
+                          if not isinstance(r, dict):
+                              continue
+                          rid = r.get("id")
+                          if not isinstance(rid, int) or isinstance(rid, bool) or rid == current_run_id:
+                              continue
+                          if r.get("event") != "pull_request" or r.get("head_sha") != head_sha:
+                              continue
+                          run_path = str(r.get("path") or "").strip()
+                          run_name = str(r.get("name") or "").strip()
+                          if not (run_path == sib_path or (not run_path and run_name == sib_name)):
+                              continue
+                          run_status = str(r.get("status") or "").strip().lower()
+                          run_conclusion = str(r.get("conclusion") or "").strip().lower()
+                          if not (
+                              run_status == "in_progress"
+                              or (run_status == "completed" and run_conclusion != "cancelled")
+                          ):
+                              continue
+                          prs = r.get("pull_requests")
+                          if not isinstance(prs, list) or not any(isinstance(p, dict) and p.get("number") == pr_number for p in prs):
+                              continue
+                          sib_runs.append(r)
+                      sib_runs.sort(key=lambda r: int(r["id"]), reverse=True)
+                      for r in sib_runs[:10]:
+                          jobs = fetch_jobs(f"repos/{repo}/actions/runs/{r['id']}/jobs?per_page=100")
+                          if any(
+                              isinstance(j, dict)
+                              and j.get("name") in sib_full_names
+                              and not (
+                                  str(j.get("status") or "").strip().lower() == "completed"
+                                  and str(j.get("conclusion") or "").strip().lower() == "skipped"
+                              )
+                              for j in jobs
+                          ):
+                              sibling_authorized = True
+                              break
+              print("true" if (review_approved or attestation_approved or bridge_approved or sibling_authorized) else "false")
           except Exception as exc:
               print(f"approval query error: {type(exc).__name__}", file=sys.stderr)
               print("error")
@@ -1748,6 +1873,76 @@ jobs:
               sys.exit(0)
 
           print(f"Transition bridge approval observed on run {run_id} for PR #{pr_number} head {expected_head_sha}.")
+          CI_FULL_JOB_NAMES = {
+              "Commit trailers",
+              "Runtime mirror guard",
+              "Smoke acceptance",
+              "Product fast checks (lint/typecheck/native passenger)",
+              "Product root unit tests",
+              "Product API unit tests",
+              "Product smoke acceptance",
+              "Voice audio D1 (isolated PostGIS)",
+          }
+          def sibling_ci_full_active():
+              runs_payload = run_gh_json(
+                  ["api", f"repos/{repo}/actions/runs?head_sha={expected_head_sha}&event=pull_request&per_page=100", "--paginate", "--slurp"],
+                  expect_type=list,
+                  label="sibling ci.yml runs query",
+              )
+              runs = []
+              for page in runs_payload:
+                  if isinstance(page, dict) and isinstance(page.get("workflow_runs"), list):
+                      runs.extend(page["workflow_runs"])
+                  elif isinstance(page, list):
+                      runs.extend(page)
+                  else:
+                      fail("sibling ci.yml runs query returned unexpected page shape.")
+              candidates = []
+              for r in runs:
+                  if not isinstance(r, dict):
+                      continue
+                  rid = r.get("id")
+                  if not isinstance(rid, int) or isinstance(rid, bool):
+                      continue
+                  if r.get("event") != "pull_request" or r.get("head_sha") != expected_head_sha:
+                      continue
+                  run_path = str(r.get("path") or "").strip()
+                  run_name = str(r.get("name") or "").strip()
+                  if not (run_path == ".github/workflows/ci.yml" or (not run_path and run_name == "CI")):
+                      continue
+                  if str(r.get("status") or "").strip().lower() not in {"queued", "in_progress"}:
+                      continue
+                  prs = r.get("pull_requests")
+                  if not isinstance(prs, list) or not any(isinstance(p, dict) and p.get("number") == int(pr_number) for p in prs):
+                      continue
+                  candidates.append(r)
+              candidates.sort(key=lambda r: int(r["id"]), reverse=True)
+              for r in candidates[:10]:
+                  rid = int(r["id"])
+                  jobs_payload = run_gh_json(
+                      ["api", f"repos/{repo}/actions/runs/{rid}/jobs?per_page=100", "--paginate", "--slurp"],
+                      expect_type=list,
+                      label=f"sibling ci.yml run {rid} jobs query",
+                  )
+                  jobs = []
+                  for page in jobs_payload:
+                      if isinstance(page, dict) and isinstance(page.get("jobs"), list):
+                          jobs.extend(page["jobs"])
+                      elif isinstance(page, list):
+                          jobs.extend(page)
+                      else:
+                          fail(f"sibling ci.yml run {rid} jobs query returned unexpected page shape.")
+                  if any(
+                      isinstance(j, dict)
+                      and j.get("name") in CI_FULL_JOB_NAMES
+                      and not (
+                          str(j.get("status") or "").strip().lower() == "completed"
+                          and str(j.get("conclusion") or "").strip().lower() == "skipped"
+                      )
+                      for j in jobs
+                  ):
+                      return rid
+              return None
           last_mutation_err = ""
           for attempt in range(1, MAX_ATTEMPTS + 1):
               state, is_draft, head_oid = fetch_pr_state()
@@ -1768,6 +1963,14 @@ jobs:
                           f"state={state}, isDraft={str(is_draft).lower()}, headRefOid={head_oid})."
                       )
                   sys.exit(0)
+              if attempt == 1:
+                  active_ci_rid = sibling_ci_full_active()
+                  if active_ci_rid is not None:
+                      print(
+                          f"Skipping draft conversion (bridge_state=sibling_full_ci_active): "
+                          f"sibling ci.yml full-CI run {active_ci_rid} is already active for head {expected_head_sha}."
+                      )
+                      sys.exit(0)
 
               proc = subprocess.run(
                   ["gh", "api", "graphql", "-f", f"query={MUTATION}", "-f", f"id={pr_node_id}"],
@@ -3716,3 +3919,328 @@ jobs:
 
           [ '${{ needs.e2e.result }}' = 'success' ] || { echo "Required E2E aggregate failed: ${{ needs.e2e.result }}"; exit 1; }
           echo "All checks required for scope '${{ needs.changes.outputs.scope }}' passed."
+
+  sync-sibling-full-ci:
+    name: Sync sibling full CI
+    needs: [candidate, ci-integ]
+    if: github.event_name == 'pull_request' && github.event.action == 'ready_for_review' && github.event.pull_request.draft == false && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && needs.candidate.outputs.run_full_ci == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Rerun draft-only sibling workflow once if asymmetric ready_for_review occurred
+        id: sync-sibling
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CURRENT_WORKFLOW_PATH: .github/workflows/ci-integ.yml
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import time
+
+          CI_FULL_JOB_NAMES = {
+              "Commit trailers",
+              "Runtime mirror guard",
+              "Smoke acceptance",
+              "Product fast checks (lint/typecheck/native passenger)",
+              "Product root unit tests",
+              "Product API unit tests",
+              "Product smoke acceptance",
+              "Voice audio D1 (isolated PostGIS)",
+          }
+          CI_DRAFT_JOB_NAMES = {
+              "Commit trailers (draft fast check)",
+              "Runtime mirror guard (draft fast check)",
+              "Smoke acceptance (draft fast check)",
+          }
+          INTEG_FULL_JOB_NAMES = {
+              "ci-integ",
+              "lint",
+              "typecheck",
+              "Unit test API image",
+              "Unit tests (shard 1)",
+              "Unit tests (shard 2)",
+              "Unit tests (shard 3)",
+              "Unit tests (shard 4)",
+              "integration",
+              "iam-negative-matrix",
+              "build",
+              "orchestrator-tests",
+              "cross-surface-e2e",
+              "ui-route-e2e",
+              "ui-shared-order-e2e",
+              "ui-airport-shared-order-e2e",
+              "ui-bureau-acceptance-e2e",
+          }
+          INTEG_DRAFT_JOB_NAMES = {
+              "ci-integ (draft checkpoint)",
+              "Await local approval (transition bridge)",
+          }
+
+          def parse_delays(raw, default):
+              if not raw:
+                  return default
+              vals = []
+              for part in raw.split(","):
+                  part = part.strip()
+                  if not part:
+                      continue
+                  vals.append(max(0.0, float(part)))
+              return tuple(vals) if vals else default
+
+          MAX_ATTEMPTS = 3
+          RETRY_DELAYS = parse_delays(os.environ.get("SIBLING_RECONCILE_RETRY_DELAYS"), (0.5, 1.5))
+          POLL_ATTEMPTS = max(1, int(os.environ.get("SIBLING_RECONCILE_POLL_ATTEMPTS") or "12"))
+          POLL_DELAY = max(0.0, float(os.environ.get("SIBLING_RECONCILE_POLL_DELAY") or "5.0"))
+
+          repo = os.environ.get("REPO", "").strip()
+          pr_number_raw = os.environ.get("PR_NUMBER", "").strip()
+          expected_head_sha = os.environ.get("EXPECTED_HEAD_SHA", "").strip()
+          current_wf = os.environ.get("CURRENT_WORKFLOW_PATH", "").strip()
+
+          if (
+              not repo
+              or not re.fullmatch(r"[1-9][0-9]*", pr_number_raw)
+              or not re.fullmatch(r"[0-9a-f]{40}", expected_head_sha)
+              or current_wf not in {".github/workflows/ci.yml", ".github/workflows/ci-integ.yml"}
+          ):
+              print("::error::Invalid metadata for sync-sibling-full-ci.", file=sys.stderr)
+              sys.exit(1)
+
+          pr_number = int(pr_number_raw)
+          if current_wf == ".github/workflows/ci.yml":
+              sib_path, sib_name = ".github/workflows/ci-integ.yml", "CI (integration trunk)"
+              sib_full_names, sib_draft_names = INTEG_FULL_JOB_NAMES, INTEG_DRAFT_JOB_NAMES
+          else:
+              sib_path, sib_name = ".github/workflows/ci.yml", "CI"
+              sib_full_names, sib_draft_names = CI_FULL_JOB_NAMES, CI_DRAFT_JOB_NAMES
+
+          def fail(msg):
+              print(f"::error::{msg}", file=sys.stderr)
+              sys.exit(1)
+
+          def delay_for(attempt):
+              idx = min(attempt - 1, len(RETRY_DELAYS) - 1)
+              return RETRY_DELAYS[idx]
+
+          def run_gh_json(args, *, expect_type, label):
+              last_err = ""
+              for attempt in range(1, MAX_ATTEMPTS + 1):
+                  proc = subprocess.run(
+                      ["gh", *args],
+                      capture_output=True, text=True, timeout=30, check=False,
+                  )
+                  if proc.returncode == 0:
+                      try:
+                          payload = json.loads(proc.stdout or "")
+                      except ValueError as exc:
+                          last_err = f"{label} returned invalid JSON ({type(exc).__name__})"
+                      else:
+                          if isinstance(payload, expect_type):
+                              return payload
+                          last_err = f"{label} returned unexpected JSON type {type(payload).__name__}"
+                  else:
+                      detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+                      snippet = detail[0][:160] if detail else f"exit {proc.returncode}"
+                      last_err = f"{label} failed (rc={proc.returncode}): {snippet}"
+                  if attempt < MAX_ATTEMPTS:
+                      time.sleep(delay_for(attempt))
+              fail(f"{last_err} after {MAX_ATTEMPTS} attempts.")
+
+          def fetch_workflow_runs():
+              payload = run_gh_json(
+                  ["api", f"repos/{repo}/actions/runs?head_sha={expected_head_sha}&event=pull_request&per_page=100", "--paginate", "--slurp"],
+                  expect_type=list,
+                  label="workflow runs query",
+              )
+              runs = []
+              for page in payload:
+                  if isinstance(page, dict) and isinstance(page.get("workflow_runs"), list):
+                      runs.extend(page["workflow_runs"])
+                  elif isinstance(page, list):
+                      runs.extend(page)
+                  else:
+                      fail("workflow runs query returned unexpected page shape.")
+              return runs
+
+          def fetch_jobs(run_id):
+              payload = run_gh_json(
+                  ["api", f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100", "--paginate", "--slurp"],
+                  expect_type=list,
+                  label=f"run {run_id} jobs query",
+              )
+              jobs = []
+              for page in payload:
+                  if isinstance(page, dict) and isinstance(page.get("jobs"), list):
+                      jobs.extend(page["jobs"])
+                  elif isinstance(page, list):
+                      jobs.extend(page)
+                  else:
+                      fail(f"run {run_id} jobs query returned unexpected page shape.")
+              return jobs
+
+          def fetch_run(run_id):
+              return run_gh_json(
+                  ["api", f"repos/{repo}/actions/runs/{run_id}"],
+                  expect_type=dict,
+                  label=f"run {run_id} query",
+              )
+
+          def fetch_pr_state():
+              meta = run_gh_json(
+                  ["pr", "view", str(pr_number), "--repo", repo, "--json", "state,isDraft,headRefOid"],
+                  expect_type=dict,
+                  label=f"PR #{pr_number} view",
+              )
+              state = meta.get("state")
+              is_draft = meta.get("isDraft")
+              head_oid = meta.get("headRefOid")
+              if not isinstance(state, str) or not isinstance(is_draft, bool) or not isinstance(head_oid, str):
+                  fail(f"PR #{pr_number} view returned invalid state/isDraft/headRefOid fields.")
+              return state, is_draft, head_oid
+
+          def is_non_skipped(job):
+              return (
+                  isinstance(job, dict)
+                  and not (
+                      str(job.get("status") or "").strip().lower() == "completed"
+                      and str(job.get("conclusion") or "").strip().lower() == "skipped"
+                  )
+              )
+
+          all_runs = fetch_workflow_runs()
+          sib_runs = []
+          for r in all_runs:
+              if not isinstance(r, dict):
+                  continue
+              rid = r.get("id")
+              if not isinstance(rid, int) or isinstance(rid, bool):
+                  continue
+              if r.get("event") != "pull_request" or r.get("head_sha") != expected_head_sha:
+                  continue
+              run_path = str(r.get("path") or "").strip()
+              run_name = str(r.get("name") or "").strip()
+              if not (run_path == sib_path or (not run_path and run_name == sib_name)):
+                  continue
+              prs = r.get("pull_requests")
+              if not isinstance(prs, list) or not any(isinstance(p, dict) and p.get("number") == pr_number for p in prs):
+                  continue
+              sib_runs.append(r)
+
+          if not sib_runs:
+              print(f"No sibling {sib_path} PR runs found for PR #{pr_number} head {expected_head_sha}; skipping.")
+              sys.exit(0)
+
+          sib_runs.sort(key=lambda r: int(r["id"]), reverse=True)
+          jobs_by_id = {}
+          for r in sib_runs[:10]:
+              rid = int(r["id"])
+              jobs = [j for j in fetch_jobs(rid) if is_non_skipped(j)]
+              jobs_by_id[rid] = jobs
+              status = str(r.get("status") or "").strip().lower()
+              conclusion = str(r.get("conclusion") or "").strip().lower()
+              if status == "completed" and conclusion == "cancelled":
+                  continue
+              if any(j.get("name") in sib_full_names for j in jobs):
+                  print(f"Sibling workflow already has full-CI run {rid}; skipping.")
+                  sys.exit(0)
+
+          latest = sib_runs[0]
+          sid = int(latest["id"])
+          attempt = latest.get("run_attempt")
+          if isinstance(attempt, int) and not isinstance(attempt, bool) and attempt >= 2:
+              print(f"Latest sibling run {sid} already at attempt {attempt}; skipping.")
+              sys.exit(0)
+
+          latest_jobs = jobs_by_id.get(sid, [])
+          has_full_job = any(j.get("name") in sib_full_names for j in latest_jobs)
+          has_draft_job = any(j.get("name") in sib_draft_names for j in latest_jobs)
+          if not has_draft_job or has_full_job:
+              print(f"Latest sibling run {sid} is not draft-only (has_draft={has_draft_job}, has_full={has_full_job}); skipping.")
+              sys.exit(0)
+
+          state, is_draft, head_oid = fetch_pr_state()
+          if state != "OPEN" or is_draft is not False or head_oid != expected_head_sha:
+              print(f"Skipping sibling rerun (state={state}, isDraft={str(is_draft).lower()}, headRefOid={head_oid}).")
+              sys.exit(0)
+
+          latest_status = str(latest.get("status") or "").strip().lower()
+          if latest_status in {"waiting", "in_progress", "queued"}:
+              cancel_err = ""
+              cancel_ok = False
+              for try_idx in range(1, MAX_ATTEMPTS + 1):
+                  proc = subprocess.run(
+                      ["gh", "api", "--method", "POST", f"repos/{repo}/actions/runs/{sid}/cancel"],
+                      capture_output=True, text=True, timeout=30, check=False,
+                  )
+                  if proc.returncode == 0:
+                      cancel_ok = True
+                      break
+                  detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+                  snippet = detail[0][:160] if detail else f"exit {proc.returncode}"
+                  cancel_err = f"cancel run {sid} failed (rc={proc.returncode}): {snippet}"
+                  cur = fetch_run(sid)
+                  if str(cur.get("status") or "").strip().lower() == "completed":
+                      cancel_ok = True
+                      latest_status = "completed"
+                      break
+                  if try_idx < MAX_ATTEMPTS:
+                      time.sleep(delay_for(try_idx))
+              if not cancel_ok:
+                  fail(f"{cancel_err} after {MAX_ATTEMPTS} attempts.")
+
+              if latest_status != "completed":
+                  completed = False
+                  for poll_idx in range(1, POLL_ATTEMPTS + 1):
+                      cur = fetch_run(sid)
+                      cur_status = str(cur.get("status") or "").strip().lower()
+                      if cur_status == "completed":
+                          completed = True
+                          latest_status = "completed"
+                          break
+                      if poll_idx < POLL_ATTEMPTS and POLL_DELAY > 0:
+                          time.sleep(POLL_DELAY)
+                  if not completed:
+                      fail(f"Sibling run {sid} did not reach completed status after cancel ({POLL_ATTEMPTS} polls).")
+
+              state, is_draft, head_oid = fetch_pr_state()
+              if state != "OPEN" or is_draft is not False or head_oid != expected_head_sha:
+                  print(f"Skipping sibling rerun after cancel (state={state}, isDraft={str(is_draft).lower()}, headRefOid={head_oid}).")
+                  sys.exit(0)
+
+          if latest_status != "completed":
+              print(f"Latest sibling run {sid} has unexpected status {latest_status}; skipping.")
+              sys.exit(0)
+
+          rerun_err = ""
+          for try_idx in range(1, MAX_ATTEMPTS + 1):
+              proc = subprocess.run(
+                  ["gh", "api", "--method", "POST", f"repos/{repo}/actions/runs/{sid}/rerun"],
+                  capture_output=True, text=True, timeout=30, check=False,
+              )
+              if proc.returncode == 0:
+                  print(f"Requested single rerun of draft-only sibling run {sid} for PR #{pr_number} head {expected_head_sha}.")
+                  sys.exit(0)
+              detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+              snippet = detail[0][:160] if detail else f"exit {proc.returncode}"
+              rerun_err = f"rerun run {sid} failed (rc={proc.returncode}): {snippet}"
+              cur = fetch_run(sid)
+              cur_attempt = cur.get("run_attempt")
+              if isinstance(cur_attempt, int) and not isinstance(cur_attempt, bool) and cur_attempt >= 2:
+                  print(f"Sibling run {sid} already reached attempt {cur_attempt} concurrently; skipping.")
+                  sys.exit(0)
+              if try_idx < MAX_ATTEMPTS:
+                  time.sleep(delay_for(try_idx))
+          fail(f"{rerun_err} after {MAX_ATTEMPTS} attempts.")
+          PY

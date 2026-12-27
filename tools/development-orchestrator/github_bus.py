@@ -2694,6 +2694,15 @@ SUCCESSFUL_WORKFLOW_CONCLUSIONS = frozenset({"SUCCESS", "SKIPPED", "NEUTRAL"})
 # once full CI actually runs, reports plainly as `ci-integ`
 # (DEV-FIX-1992273A4B060926 F1).
 DRAFT_CHECKPOINT_CHECK_NAME = "ci-integ (draft checkpoint)"
+TRANSITION_BRIDGE_CHECK_NAME = "Await local approval (transition bridge)"
+UI_E2E_JOB_NAMES = frozenset(
+    {
+        "ui-route-e2e",
+        "ui-shared-order-e2e",
+        "ui-bureau-acceptance-e2e",
+        "ui-airport-shared-order-e2e",
+    }
+)
 DRAFT_CI_SMOKE_CHECK_NAME = "Smoke acceptance (draft fast check)"
 FULL_SMOKE_CHECK_NAME = "Smoke acceptance"
 DRAFT_CI_CHECK_NAMES = frozenset(
@@ -2703,7 +2712,7 @@ DRAFT_CI_CHECK_NAMES = frozenset(
         DRAFT_CI_SMOKE_CHECK_NAME,
     }
 )
-ALL_DRAFT_CHECK_NAMES = frozenset({DRAFT_CHECKPOINT_CHECK_NAME}) | DRAFT_CI_CHECK_NAMES
+ALL_DRAFT_CHECK_NAMES = frozenset({DRAFT_CHECKPOINT_CHECK_NAME, TRANSITION_BRIDGE_CHECK_NAME}) | DRAFT_CI_CHECK_NAMES
 REQUIRED_CI_CHECK_NAMES = frozenset(
     {
         "Commit trailers",
@@ -2712,6 +2721,23 @@ REQUIRED_CI_CHECK_NAMES = frozenset(
     }
 )
 FULL_CI_CHECK_NAME = "ci-integ"
+INTEG_FULL_CI_INDICATOR_NAMES = frozenset(
+    {
+        FULL_CI_CHECK_NAME,
+        "lint",
+        "typecheck",
+        "Unit test API image",
+        "Unit tests (shard 1)",
+        "Unit tests (shard 2)",
+        "Unit tests (shard 3)",
+        "Unit tests (shard 4)",
+        "integration",
+        "iam-negative-matrix",
+        "build",
+        "orchestrator-tests",
+        "cross-surface-e2e",
+    }
+) | UI_E2E_JOB_NAMES
 MANDATORY_SUCCESS_CHECK_NAMES = frozenset({FULL_CI_CHECK_NAME}) | REQUIRED_CI_CHECK_NAMES
 MANDATORY_DEV_CHECK_WORKFLOWS: dict[str, tuple[str, str]] = {
     "Commit trailers": ("CI", ".github/workflows/ci.yml"),
@@ -3090,6 +3116,7 @@ def candidate_ci_status(
     draft_only = (
         observation.get("isDraft") is True
         or (DRAFT_CHECKPOINT_CHECK_NAME in check_names and FULL_CI_CHECK_NAME not in check_names)
+        or (TRANSITION_BRIDGE_CHECK_NAME in check_names and FULL_CI_CHECK_NAME not in check_names)
         or (bool(check_names & DRAFT_CI_CHECK_NAMES) and FULL_SMOKE_CHECK_NAME not in check_names)
     )
     # A draft-checkpoint run's own check/run-level outcome is never
@@ -3526,18 +3553,8 @@ def release_ui_e2e(
     if task_branch and obs_branch and obs_branch != task_branch:
         return False
     target_branch = task_branch or obs_branch
-    trigger = entry.get("full_ci_trigger")
-    trigger_matches = (
-        isinstance(trigger, dict)
-        and trigger.get("pr") == observation.get("number")
-        and trigger.get("head_sha") == task.get("candidate_sha")
-        and str(trigger.get("candidate_generation") or "") == str(task.get("candidate_generation") or "")
-    )
-    draft_run_ids = (
-        _draft_checkpoint_run_ids(observation.get("statusCheckRollup") or [])
-        if trigger_matches
-        else set()
-    )
+    checks = observation.get("statusCheckRollup") or []
+    draft_run_ids = _draft_checkpoint_run_ids(checks)
     for run in observation.get("workflowRuns") or []:
         if (
             run.get("head_sha") != task.get("candidate_sha")
@@ -3548,6 +3565,30 @@ def release_ui_e2e(
             or (draft_run_ids and run.get("id") in draft_run_ids)
         ):
             continue
+        run_checks = [
+            check for check in checks
+            if isinstance(check, dict) and action_run_id(check) == run.get("id")
+        ]
+        # Legacy ui-*-e2e jobs all `needs: [candidate, changes]`, whereas the
+        # transition `approval-bridge` only `needs: candidate`. Wait if `changes`
+        # is visible for this run and has not completed with SUCCESS yet.
+        if any(
+            check.get("name") == "changes"
+            and (
+                str(check.get("status") or "").upper() != "COMPLETED"
+                or str(check.get("conclusion") or "").upper() != "SUCCESS"
+            )
+            for check in run_checks
+        ):
+            continue
+        has_confirmed_full_or_ui_e2e = any(
+            check.get("name") in INTEG_FULL_CI_INDICATOR_NAMES
+            and not (
+                str(check.get("status") or "").upper() == "COMPLETED"
+                and str(check.get("conclusion") or "").upper() == "SKIPPED"
+            )
+            for check in run_checks
+        )
         # A rerun asks for approval again, so remember the attempt as well.
         attempt = f"{run['id']}:{run.get('run_attempt')}"
         if entry.get("ui_e2e_released") == attempt:
@@ -3560,6 +3601,42 @@ def release_ui_e2e(
             ]
             if not waiting:
                 continue
+            if not has_confirmed_full_or_ui_e2e:
+                jobs_payload = gh_json(["api", f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100"])
+                jobs_list: list[Any] | None = None
+                if isinstance(jobs_payload, dict) and isinstance(jobs_payload.get("jobs"), list):
+                    jobs_list = jobs_payload["jobs"]
+                elif isinstance(jobs_payload, list):
+                    collected: list[Any] = []
+                    valid_pages = True
+                    for page in jobs_payload:
+                        if isinstance(page, dict) and isinstance(page.get("jobs"), list):
+                            collected.extend(page["jobs"])
+                        elif isinstance(page, dict) and "name" in page and "status" in page:
+                            collected.append(page)
+                        else:
+                            valid_pages = False
+                            break
+                    if valid_pages:
+                        jobs_list = collected
+                if not isinstance(jobs_list, list):
+                    continue
+                non_skipped_jobs = [
+                    job for job in jobs_list
+                    if isinstance(job, dict)
+                    and not (
+                        str(job.get("status") or "").lower() == "completed"
+                        and str(job.get("conclusion") or "").lower() == "skipped"
+                    )
+                ]
+                if any(job.get("name") in ALL_DRAFT_CHECK_NAMES for job in non_skipped_jobs):
+                    continue
+                if not any(
+                    job.get("name") in UI_E2E_JOB_NAMES
+                    and str(job.get("status") or "").lower() in {"waiting", "queued", "in_progress"}
+                    for job in non_skipped_jobs
+                ):
+                    continue
             run_gh([
                 "api", "--method", "POST", path, "-f", "state=approved",
                 "-f", f"comment=Released by the GitHub bus for {task['id']}",
