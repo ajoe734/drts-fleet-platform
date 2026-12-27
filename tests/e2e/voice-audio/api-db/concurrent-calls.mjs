@@ -247,15 +247,27 @@ export function reconcileLocalBatch(plan, observations) {
     );
     // Pin identities independently before the caller answers, never derive
     // them from the post-answer DB or a historical session decision.
-    for (const k of ["confirmationIdSha256", "proposalIdSha256", "intentIdSha256", "proposalRefSha256", "operationRefSha256", "playbackIdSha256"]) {
-      check(hash(observed[k]) && observed[k] === db[k], "database_decision_mismatch");
+    for (const k of [
+      "confirmationIdSha256",
+      "proposalIdSha256",
+      "intentIdSha256",
+      "proposalRefSha256",
+      "operationRefSha256",
+      "playbackIdSha256",
+    ]) {
+      check(
+        hash(observed[k]) && observed[k] === db[k],
+        "database_decision_mismatch",
+      );
     }
     check(
-      Number.isSafeInteger(observed.playbackSequence) && observed.playbackSequence >= 0 &&
-      Number.isSafeInteger(observed.playbackGeneration) && observed.playbackGeneration >= 0 &&
-      db.playbackSequence === observed.playbackSequence &&
-      db.playbackGeneration === observed.playbackGeneration &&
-      db.bookingDecision === want.outcome,
+      Number.isSafeInteger(observed.playbackSequence) &&
+        observed.playbackSequence >= 0 &&
+        Number.isSafeInteger(observed.playbackGeneration) &&
+        observed.playbackGeneration >= 0 &&
+        db.playbackSequence === observed.playbackSequence &&
+        db.playbackGeneration === observed.playbackGeneration &&
+        db.bookingDecision === want.outcome,
       "database_decision_mismatch",
     );
     for (const k of [...identities, ...booked]) {
@@ -315,7 +327,8 @@ export function reconcileLocalBatch(plan, observations) {
 // Invoke in the same read-only database snapshot as the established seven effects() counters.
 // Only the aggregate and hashed identities leave the isolated transaction.
 export async function readConcurrentCall(tx, readEffects, pinned) {
-  const { rows } = await tx.query(`SELECT
+  const { rows } = await tx.query(
+    `SELECT
    current_setting('transaction_read_only')='on' AND
       current_setting('transaction_isolation') IN ('repeatable read','serializable') AS snapshot,
    current_database() AS db_name,
@@ -331,7 +344,8 @@ export async function readConcurrentCall(tx, readEffects, pinned) {
    pc.readback_playback_id AS pinned_playback_id, pc.playback_generation AS pinned_generation,
    pc.armed_after_playback_seq::text AS pinned_sequence,
    p.proposal_ref AS pinned_proposal_ref, p.operation_ref AS pinned_operation_ref,
-   p.effect AS pinned_effect, p.intent_id::text AS proposal_intent_id,
+   p.effect AS pinned_effect, p.status AS pinned_proposal_status,
+   p.intent_id::text AS proposal_intent_id,
    p.voice_session_id::text AS proposal_session_id, p.confirmation_purpose AS proposal_purpose,
    (SELECT count(*)=1 AND count(*) FILTER (
        WHERE leg.voice_session_id=s.voice_session_id
@@ -385,7 +399,8 @@ export async function readConcurrentCall(tx, readEffects, pinned) {
    LEFT JOIN ops.phase1_dispatch_jobs j ON j.order_id=o.order_id
    WHERE (c.linked_order_id IS NULL OR c.linked_order_id=o.order_id)
      AND (c.record->>'linkedOrderId' IS NULL OR c.record->>'linkedOrderId'=o.order_id)`,
-  [pinned?.confirmationId ?? null]);
+    [pinned?.confirmationId ?? null],
+  );
   check(rows.length === 1, "not_single_linked_session");
   const r = rows[0];
   check(r.snapshot === true, "read_only_snapshot_required");
@@ -410,7 +425,8 @@ export async function readConcurrentCall(tx, readEffects, pinned) {
     "unlinked_dispatch",
   );
   // A historical refusal is not the independently pinned answered confirmation.
-  const pinMatches = pinned &&
+  const pinMatches =
+    pinned &&
     r.voice_session_id === pinned.sessionId &&
     r.pinned_confirmation_id === pinned.confirmationId &&
     r.pinned_proposal_id === pinned.proposalId &&
@@ -418,23 +434,28 @@ export async function readConcurrentCall(tx, readEffects, pinned) {
     r.pinned_proposal_ref === pinned.proposalRef &&
     r.pinned_operation_ref === pinned.operationRef &&
     r.pinned_playback_id === pinned.playbackId &&
-    r.pinned_sequence != null && Number(r.pinned_sequence) === pinned.playbackSequence &&
+    r.pinned_sequence != null &&
+    Number(r.pinned_sequence) === pinned.playbackSequence &&
     r.pinned_generation === pinned.playbackGeneration &&
     r.proposal_intent_id === pinned.intentId &&
     r.proposal_session_id === pinned.sessionId &&
-    r.pinned_effect === 'create_booking' && r.proposal_purpose === 'create_booking' &&
-    r.pinned_action === 'create_booking' && r.pinned_purpose === 'create_booking' &&
-    r.pinned_method === 'speech_llm' &&
-    r.no_active_confirmation === true && r.pending_answers === 0;
-  const pinnedHash = (key) => r[key] == null ? null : digest(r[key]);
+    r.pinned_effect === "create_booking" &&
+    r.proposal_purpose === "create_booking" &&
+    r.pinned_action === "create_booking" &&
+    r.pinned_purpose === "create_booking" &&
+    r.pinned_method === "speech_llm" &&
+    r.no_active_confirmation === true &&
+    r.pending_answers === 0;
+  const pinnedHash = (key) => (r[key] == null ? null : digest(r[key]));
   return {
-    confirmationIdSha256: pinnedHash('pinned_confirmation_id'),
-    proposalIdSha256: pinnedHash('pinned_proposal_id'),
-    intentIdSha256: pinnedHash('pinned_intent_id'),
-    proposalRefSha256: pinnedHash('pinned_proposal_ref'),
-    operationRefSha256: pinnedHash('pinned_operation_ref'),
-    playbackIdSha256: pinnedHash('pinned_playback_id'),
-    playbackSequence: r.pinned_sequence == null ? null : Number(r.pinned_sequence),
+    confirmationIdSha256: pinnedHash("pinned_confirmation_id"),
+    proposalIdSha256: pinnedHash("pinned_proposal_id"),
+    intentIdSha256: pinnedHash("pinned_intent_id"),
+    proposalRefSha256: pinnedHash("pinned_proposal_ref"),
+    operationRefSha256: pinnedHash("pinned_operation_ref"),
+    playbackIdSha256: pinnedHash("pinned_playback_id"),
+    playbackSequence:
+      r.pinned_sequence == null ? null : Number(r.pinned_sequence),
     playbackGeneration: r.pinned_generation,
     databaseNameSha256: digest(r.db_name),
     databaseOidSha256: digest(r.db_oid),
@@ -447,14 +468,21 @@ export async function readConcurrentCall(tx, readEffects, pinned) {
     // and must be backed by this session's invalidated/reject (not a receipt).
     bookingDecision:
       counts.orders === 1 &&
-      pinMatches && r.pinned_state === 'consumed' &&
-      r.pinned_decision === 'confirm' && r.confirmation_state === 'consumed' &&
-      r.linked_confirm === true && r.order_confirmation_id === r.pinned_confirmation_id &&
+      pinMatches &&
+      r.pinned_state === "consumed" &&
+      r.pinned_decision === "confirm" &&
+      r.pinned_proposal_status === "consumed" &&
+      r.confirmation_state === "consumed" &&
+      r.linked_confirm === true &&
+      r.order_confirmation_id === r.pinned_confirmation_id &&
       r.consumed_decisions === 1
         ? "consent"
-        : counts.orders === 0 && pinMatches &&
-            r.pinned_state === 'invalidated' && r.pinned_decision === 'reject' &&
-            r.confirmation_state === 'invalidated' &&
+        : counts.orders === 0 &&
+            pinMatches &&
+            r.pinned_state === "invalidated" &&
+            r.pinned_decision === "reject" &&
+            r.pinned_proposal_status === "prepared" &&
+            r.confirmation_state === "invalidated" &&
             r.consumed_decisions === 0 &&
             r.rejected_decisions === 1 &&
             r.contrary_refusals === 0

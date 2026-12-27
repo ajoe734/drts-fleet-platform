@@ -11,7 +11,11 @@ import { VoiceHandoffService } from "../../../../apps/api/src/modules/voice-book
 import { VoiceSessionRepository } from "../../../../apps/api/src/modules/voice-booking/voice-session.repository";
 import { VoiceSessionService } from "../../../../apps/api/src/modules/voice-booking/voice-session.service";
 import { VoiceToolGatewayService } from "../../../../apps/api/src/modules/voice-booking/voice-tool-gateway.service";
-import { effects, readSettlement, readSlot } from "../provider/full-booking/database";
+import {
+  effects,
+  readSettlement,
+  readSlot,
+} from "../provider/full-booking/database";
 import { verifyBooking } from "./booking-probe";
 import {
   withVoiceAudioDatabase,
@@ -206,9 +210,15 @@ type Observation = {
 };
 
 type Pin = {
-  sessionId: string; confirmationId: string; proposalId: string; intentId: string;
-  proposalRef: string; operationRef: string; playbackId: string;
-  playbackSequence: number; playbackGeneration: number;
+  sessionId: string;
+  confirmationId: string;
+  proposalId: string;
+  intentId: string;
+  proposalRef: string;
+  operationRef: string;
+  playbackId: string;
+  playbackSequence: number;
+  playbackGeneration: number;
 };
 const pinHashes = (pin: Pin) => ({
   confirmationIdSha256: hash(pin.confirmationId),
@@ -220,7 +230,11 @@ const pinHashes = (pin: Pin) => ({
   playbackSequence: pin.playbackSequence,
   playbackGeneration: pin.playbackGeneration,
 });
-function reconcilePair(consent: Observation, refusal: Observation, pins: [Pin, Pin]) {
+function reconcilePair(
+  consent: Observation,
+  refusal: Observation,
+  pins: [Pin, Pin],
+) {
   const candidateSha = "a".repeat(40),
     batchId = "local-postgres",
     clockId = "one-host";
@@ -374,10 +388,13 @@ function reconcilePair(consent: Observation, refusal: Observation, pins: [Pin, P
 async function ordinaryHangup(run: VoiceAudioDatabaseRun, consent: boolean) {
   const { db, fixture, admission, providerCallId } = await admit(run);
   let pin: Pin | undefined;
-  const pinnedSnapshot = () => db.withTransaction(async (tx) => {
-    await tx.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
-    return readConcurrentCall(tx, effects, pin);
-  });
+  const pinnedSnapshot = (probe = pin) =>
+    db.withTransaction(async (tx) => {
+      await tx.query(
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+      );
+      return readConcurrentCall(tx, effects, probe);
+    });
   const sessions = new VoiceSessionRepository(db);
   const service = new VoiceSessionService(sessions);
   const session = await service.getSession(admission.sessionId);
@@ -430,9 +447,12 @@ async function ordinaryHangup(run: VoiceAudioDatabaseRun, consent: boolean) {
         expect(slot?.active_confirmation_id).toBe(slot?.confirmation_id);
         pin = {
           sessionId: slot!.voice_session_id,
-          confirmationId: slot!.confirmation_id!, proposalId: slot!.proposal_id!,
-          intentId: slot!.intent_id!, proposalRef: slot!.proposal_ref!,
-          operationRef: slot!.operation_ref!, playbackId: slot!.readback_playback_id!,
+          confirmationId: slot!.confirmation_id!,
+          proposalId: slot!.proposal_id!,
+          intentId: slot!.intent_id!,
+          proposalRef: slot!.proposal_ref!,
+          operationRef: slot!.operation_ref!,
+          playbackId: slot!.readback_playback_id!,
           playbackSequence: Number(slot!.armed_after_playback_seq),
           playbackGeneration: slot!.playback_generation!,
         };
@@ -608,6 +628,29 @@ it.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
           }
           expect(await which.snapshot()).toEqual(which.after);
         }
+        // A different confirmation/proposal/intent cannot be substituted for
+        // either outcome, even if the linked order and seven effects are intact.
+        for (const which of [yes, no]) {
+          for (const key of [
+            "confirmationId",
+            "proposalId",
+            "intentId",
+          ] as const) {
+            const wrong = await which.snapshot({
+              ...which.pin,
+              [key]: randomUUID(),
+            });
+            expect(wrong.bookingDecision).toBeNull();
+            expect(wrong.effects).toEqual(which.after.effects);
+            expect(() =>
+              reconcilePair(
+                which === yes ? wrong : yes.after,
+                which === no ? wrong : no.after,
+                [yes.pin, no.pin],
+              ),
+            ).toThrow("database_decision_mismatch");
+          }
+        }
         // The seven effects remain identical when the presented confirmation
         // loses its proposal, action, effect, playback or decision. Read back
         // the formal tables after each one-row change and restore each value.
@@ -617,25 +660,39 @@ it.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
             ["voice.confirmation", "action", "cancel_booking"],
             ["voice.confirmation", "readback_playback_id", randomUUID()],
             ["voice.proposal", "effect", "cancel_booking"],
+            ["voice.proposal", "status", "invalidated"],
           ] as const) {
-            const idField = table === "voice.proposal" ? "proposal_id" : "confirmation_id";
-            const id = table === "voice.proposal" ? which.pin.proposalId : which.pin.confirmationId;
+            const idField =
+              table === "voice.proposal" ? "proposal_id" : "confirmation_id";
+            const id =
+              table === "voice.proposal"
+                ? which.pin.proposalId
+                : which.pin.confirmationId;
             const original = await which.db.query<Record<string, unknown>>(
-              `SELECT ${field} FROM ${table} WHERE ${idField}=$1`, [id],
+              `SELECT ${field} FROM ${table} WHERE ${idField}=$1`,
+              [id],
             );
             expect(original.rows).toHaveLength(1);
-            await which.db.query(`UPDATE ${table} SET ${field}=$1 WHERE ${idField}=$2`, [bad, id]);
+            await which.db.query(
+              `UPDATE ${table} SET ${field}=$1 WHERE ${idField}=$2`,
+              [bad, id],
+            );
             try {
               const reread = await which.snapshot();
               expect(reread.bookingDecision).toBeNull();
               expect(reread.effects).toEqual(which.after.effects);
-              expect(() => reconcilePair(
-                which === yes ? reread : yes.after,
-                which === no ? reread : no.after,
-                [yes.pin, no.pin],
-              )).toThrow("database_decision_mismatch");
+              expect(() =>
+                reconcilePair(
+                  which === yes ? reread : yes.after,
+                  which === no ? reread : no.after,
+                  [yes.pin, no.pin],
+                ),
+              ).toThrow("database_decision_mismatch");
             } finally {
-              await which.db.query(`UPDATE ${table} SET ${field}=$1 WHERE ${idField}=$2`, [original.rows[0]![field], id]);
+              await which.db.query(
+                `UPDATE ${table} SET ${field}=$1 WHERE ${idField}=$2`,
+                [original.rows[0]![field], id],
+              );
             }
             expect(await which.snapshot()).toEqual(which.after);
           }
@@ -647,26 +704,57 @@ it.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
            to_jsonb(c)||jsonb_build_object('confirmation_id',gen_random_uuid(),
            'created_at',c.created_at-interval '1 minute',
            'readback_playback_id',gen_random_uuid()))).* FROM voice.confirmation c
-           WHERE confirmation_id=$1 RETURNING confirmation_id`, [no.pin.confirmationId],
+           WHERE confirmation_id=$1 RETURNING confirmation_id`,
+          [no.pin.confirmationId],
         );
         expect(old.rows).toHaveLength(1);
         try {
-          await no.db.query("UPDATE voice.confirmation SET decision=NULL WHERE confirmation_id=$1", [no.pin.confirmationId]);
+          await no.db.query(
+            "UPDATE voice.confirmation SET decision=NULL WHERE confirmation_id=$1",
+            [no.pin.confirmationId],
+          );
           const reread = await no.snapshot();
           expect(reread.bookingDecision).toBeNull();
           expect(reread.effects).toEqual(no.after.effects);
-          expect(() => reconcilePair(yes.after, reread, [yes.pin, no.pin])).toThrow("database_decision_mismatch");
+          expect(() =>
+            reconcilePair(yes.after, reread, [yes.pin, no.pin]),
+          ).toThrow("database_decision_mismatch");
         } finally {
-          await no.db.query("UPDATE voice.confirmation SET decision='reject' WHERE confirmation_id=$1", [no.pin.confirmationId]);
-          await no.db.query("DELETE FROM voice.confirmation WHERE confirmation_id=$1", [old.rows[0]!.confirmation_id]);
+          await no.db.query(
+            "UPDATE voice.confirmation SET decision='reject' WHERE confirmation_id=$1",
+            [no.pin.confirmationId],
+          );
+          await no.db.query(
+            "DELETE FROM voice.confirmation WHERE confirmation_id=$1",
+            [old.rows[0]!.confirmation_id],
+          );
         }
         expect(await no.snapshot()).toEqual(no.after);
-        // Leaving a new answer pending cannot be mistaken for a complete refusal.
-        await no.db.query("UPDATE voice.session SET active_confirmation_id=$1, confirmation_state='awaiting_answer' WHERE voice_session_id=$2", [no.pin.confirmationId, no.sessionId]);
+        // Leaving a second answer pending cannot be mistaken for a complete
+        // refusal merely because an older invalidated/reject row still exists.
+        const pending = await no.db.query<{ confirmation_id: string }>(
+          `INSERT INTO voice.confirmation SELECT (jsonb_populate_record(NULL::voice.confirmation,
+           to_jsonb(c)||jsonb_build_object('confirmation_id',gen_random_uuid(),
+           'state','awaiting_answer','decision',NULL,'readback_playback_id',gen_random_uuid()))).*
+           FROM voice.confirmation c WHERE confirmation_id=$1 RETURNING confirmation_id`,
+          [no.pin.confirmationId],
+        );
+        expect(pending.rows).toHaveLength(1);
+        await no.db.query(
+          "UPDATE voice.session SET active_confirmation_id=$1, confirmation_state='awaiting_answer' WHERE voice_session_id=$2",
+          [pending.rows[0]!.confirmation_id, no.sessionId],
+        );
         try {
           expect((await no.snapshot()).bookingDecision).toBeNull();
         } finally {
-          await no.db.query("UPDATE voice.session SET active_confirmation_id=NULL, confirmation_state='invalidated' WHERE voice_session_id=$1", [no.sessionId]);
+          await no.db.query(
+            "UPDATE voice.session SET active_confirmation_id=NULL, confirmation_state='invalidated' WHERE voice_session_id=$1",
+            [no.sessionId],
+          );
+          await no.db.query(
+            "DELETE FROM voice.confirmation WHERE confirmation_id=$1",
+            [pending.rows[0]!.confirmation_id],
+          );
         }
         expect(await no.snapshot()).toEqual(no.after);
         // An unrelated call's evidence reference (or no reference) cannot
@@ -702,18 +790,18 @@ it.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
           livePasses: 0,
         });
         expect(Object.values(report.totals)).toEqual(Array(7).fill(1));
-        expect(() => reconcilePair(yes.before, no.after, [yes.pin, no.pin])).toThrow(
-          "inbound_carrier_not_ended",
-        );
-        expect(() => reconcilePair(yes.after, no.before)).toThrow(
-          "inbound_carrier_not_ended",
-        );
-        expect(() => reconcilePair(yes.partial, no.after)).toThrow(
-          "recording_mismatch",
-        );
-        expect(() => reconcilePair(yes.after, no.partial)).toThrow(
-          "recording_mismatch",
-        );
+        expect(() =>
+          reconcilePair(yes.before, no.after, [yes.pin, no.pin]),
+        ).toThrow("inbound_carrier_not_ended");
+        expect(() =>
+          reconcilePair(yes.after, no.before, [yes.pin, no.pin]),
+        ).toThrow("inbound_carrier_not_ended");
+        expect(() =>
+          reconcilePair(yes.partial, no.after, [yes.pin, no.pin]),
+        ).toThrow("recording_mismatch");
+        expect(() =>
+          reconcilePair(yes.after, no.partial, [yes.pin, no.pin]),
+        ).toThrow("recording_mismatch");
       });
     });
   },

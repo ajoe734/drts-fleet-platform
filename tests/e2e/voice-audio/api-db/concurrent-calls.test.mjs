@@ -91,7 +91,14 @@ function example(size = 3) {
     };
     const recordingIdSha256 = hash("rec");
     const presentation = Object.fromEntries(
-      ["confirmationIdSha256", "proposalIdSha256", "intentIdSha256", "proposalRefSha256", "operationRefSha256", "playbackIdSha256"].map((k) => [k, hash(k)]),
+      [
+        "confirmationIdSha256",
+        "proposalIdSha256",
+        "intentIdSha256",
+        "proposalRefSha256",
+        "operationRefSha256",
+        "playbackIdSha256",
+      ].map((k) => [k, hash(k)]),
     );
     presentation.playbackSequence = 10 + i;
     presentation.playbackGeneration = 1;
