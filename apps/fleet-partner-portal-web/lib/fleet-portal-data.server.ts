@@ -410,6 +410,10 @@ export function scopeDriverRows(
   );
 }
 
+function canAcceptDispatch(driver: FleetDriver): boolean {
+  return driver.dispatchEligible ?? driver.status === "available";
+}
+
 export function computeDriverTabCounts(
   scopedRows: FleetDriver[],
   flags?: {
@@ -422,9 +426,7 @@ export function computeDriverTabCounts(
 
   return {
     all: scopedRows.length,
-    available: scopedRows.filter(
-      (r) => r.dispatchEligible ?? r.status === "available",
-    ).length,
+    available: scopedRows.filter(canAcceptDispatch).length,
     missingDocs: docsAvailable
       ? scopedRows.filter(
           (r) =>
@@ -452,10 +454,7 @@ export function filterDriversForTab(
   const trainingAvailable = flags?.trainingAvailable ?? false;
 
   return scopedRows.filter((r) => {
-    if (
-      activeTabKey === "available" &&
-      !(r.dispatchEligible ?? r.status === "available")
-    ) {
+    if (activeTabKey === "available" && !canAcceptDispatch(r)) {
       return false;
     }
     if (activeTabKey === "missingDocs") {
@@ -1046,9 +1045,7 @@ export async function loadDashboard(
   const offlineDriverCount = driversView.rows.filter(
     (d) => d.status === "offline",
   ).length;
-  const dispatchableDriverCount = driversView.rows.filter(
-    (d) => d.dispatchEligible ?? d.status === "available",
-  ).length;
+  const dispatchableDrivers = driversView.rows.filter(canAcceptDispatch);
   const completedTripsCount = tripsView.rows.filter(
     (t) => t.status === "completed",
   ).length;
@@ -1102,7 +1099,7 @@ export async function loadDashboard(
   const supply =
     driversError === null
       ? services.map((svc) => {
-          const count = driversView.rows.filter((d) =>
+          const count = dispatchableDrivers.filter((d) =>
             d.svc.includes(svc),
           ).length;
           const pct =
@@ -1204,11 +1201,7 @@ export async function loadDashboard(
       offline: offlineDriverCount.toLocaleString("en-US"),
     };
 
-    dispatchable = (
-      dashboardRecord
-        ? dashboardRecord.dispatchEligibleDriverCount
-        : dispatchableDriverCount
-    ).toLocaleString("en-US");
+    dispatchable = dispatchableDrivers.length.toLocaleString("en-US");
   } else if (dashboardRecord) {
     driverCount = dashboardRecord.activeDriverCount.toLocaleString("en-US");
     driverStatusSummary = {
