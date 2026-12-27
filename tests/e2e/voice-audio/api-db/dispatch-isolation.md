@@ -99,7 +99,7 @@ timeout 60s pnpm exec eslint tests/e2e/voice-audio/api-db --max-warnings=0
 timeout 30s pnpm exec prettier --check \
   tests/e2e/voice-audio/api-db/dispatch-isolation.mjs \
   tests/e2e/voice-audio/api-db/dispatch-isolation.test.mjs \
-  tests/e2e/voice-audio/api-db/dispatch-isolation.postgres.test.ts \
+  tests/e2e/voice-audio/api-db/dispatch-isolation.postgres.hosted.test.ts \
   tests/e2e/voice-audio/api-db/dispatch-isolation.md
 timeout 120s env NODE_OPTIONS=--max-old-space-size=4096 \
   pnpm exec tsc --noEmit -p tests/e2e/voice-audio/api-db/tsconfig.json --pretty false
@@ -109,7 +109,9 @@ timeout 120s env -u VOICE_AUDIO_PG_CONTROL_URL -u DATABASE_URL -u UV_BOOKING_TES
 
 ### Isolated PostGIS regression (`--network none --read-only --tmpfs`)
 
-Uses the existing local image `drts-voice-asterisk:local` (PostgreSQL 16 + PostGIS + native `psql`), mounts the checkout read-only, runs PostgreSQL purely on RAM `--tmpfs`, executes `dispatch-isolation.postgres.test.ts` with `VOICE_AUDIO_HOSTED_PG=1`, verifies zero leftover `voice_audio_*` databases, and removes the container cleanly (`docker rm -fv` on EXIT).
+This PostGIS suite requires the isolated database. Its `*.hosted.test.ts` suffix follows the offline discovery contract. Run it explicitly below. The D1 workflow selects its own fixture.
+
+Uses the existing local image `drts-voice-asterisk:local` (PostgreSQL 16 + PostGIS + native `psql`), mounts the checkout read-only, runs PostgreSQL purely on RAM `--tmpfs`, executes `dispatch-isolation.postgres.hosted.test.ts` with `VOICE_AUDIO_HOSTED_PG=1`, verifies zero leftover `voice_audio_*` databases, and removes the container cleanly (`docker rm -fv` on EXIT).
 
 ```bash
 docker run --rm --init --name "$cid" --network none --read-only --pull=never \
@@ -129,7 +131,7 @@ docker run --rm --init --name "$cid" --network none --read-only --pull=never \
     VOICE_AUDIO_HOSTED_PG=1 \
       VOICE_AUDIO_PG_CONTROL_URL="postgresql://postgres:$(cat /pg/pw)@127.0.0.1:5432/voice_audio_control" \
       timeout -k 5s 300s node ./node_modules/vitest/vitest.mjs run \
-        tests/e2e/voice-audio/api-db/dispatch-isolation.postgres.test.ts --no-cache --reporter=default
+        tests/e2e/voice-audio/api-db/dispatch-isolation.postgres.hosted.test.ts --no-cache --reporter=default
     PGPASSWORD=$(cat /pg/pw) psql --host=127.0.0.1 --username=postgres -d voice_audio_control -tA \
       -c "SELECT COUNT(*) FROM pg_database WHERE datname LIKE '\''voice_audio_%'\'' AND datname <> '\''voice_audio_control'\'';"
     pg_ctl --pgdata=/pg/data --mode=fast --wait stop
