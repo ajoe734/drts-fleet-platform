@@ -1,6 +1,6 @@
-import { transcodeWavToPcmu } from "../../fixtures/voice-audio-e2e/wav.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { transcodeWavToPcmu } from "../../fixtures/voice-audio-e2e/wav.mjs";
 import {
   artifactRef,
   DETERMINISTIC,

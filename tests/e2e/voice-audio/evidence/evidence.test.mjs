@@ -1,9 +1,9 @@
-import { transcodeWavToPcmu } from "../../../fixtures/voice-audio-e2e/wav.mjs";
 import assert from "node:assert/strict";
 import { mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { transcodeWavToPcmu } from "../../../fixtures/voice-audio-e2e/wav.mjs";
 import {
   artifactRef,
   DETERMINISTIC,
@@ -70,6 +70,14 @@ const candidateSha = "ab".repeat(20);
 const source = "synthetic_tts";
 const caseId = "VA-B01";
 
+function inputAudio(sampleAt) {
+  const bytes = wav(467, sampleAt);
+  return {
+    wav: artifact(bytes),
+    transcoded: artifact(transcodeWavToPcmu(bytes).bytes),
+  };
+}
+
 function transport(deterministic, key = "one") {
   const callIdHash = hash(`${key}-call`);
   const channelIdHash = hash(`${key}-channel`);
@@ -78,7 +86,6 @@ function transport(deterministic, key = "one") {
   const providerSessionIdHash = hash(`${key}-provider`);
   const responseIdHash = hash(`${key}-response`);
   const workerSessionIdHash = sessionIdHash;
-  const sourceWav = wav(467, callerSample);
   const track = (direction) => ({
     channelIdHash,
     source: direction === "caller" ? "ua_to_pbx_rtp" : "pbx_to_ua_rtp",
@@ -154,8 +161,9 @@ function transport(deterministic, key = "one") {
         inputs: [
           {
             source,
-            wav: artifact(sourceWav),
-            transcoded: artifact(transcodeWavToPcmu(sourceWav).bytes),
+            ...(deterministic
+              ? { wav: trace("input"), transcoded: trace("pcmu") }
+              : inputAudio(callerSample)),
             provenance: trace("provenance"),
             encoding: "PCMU_8000_MONO_20MS",
             transcodeProfileSha256: hash("transcode"),
@@ -2174,8 +2182,22 @@ test("formal handoff keeps the caller and agent bridges separate and requires me
   });
 });
 
+test("source WAV binding rejects missing format", async () => {
+  const { bundle, pins } = example();
+  bundle.cases[0].execution.observed.media.inputs[0].wav = trace("not-a-wav");
+  resealCases(bundle);
+  assert.equal(validateBundle(bundle, pins).structuralLivePasses, 1);
+  await assert.rejects(
+    verifyBundleArtifacts(bundle, pins, (uri) => artifactBytes.get(uri)),
+    {
+      name: "EvidenceError",
+      code: "invalid_input_wav",
+      message: "artifact: invalid_input_wav",
+    },
+  );
+});
+
 for (const scenario of [
-  "missing format",
   "wrong first",
   "wrong last",
   "mutated while resolving",
@@ -2186,10 +2208,9 @@ for (const scenario of [
     const good = inputs[0];
     const wrong = {
       ...good,
-      transcoded: artifact(transcodeWavToPcmu(wav(467, assistantSample)).bytes),
+      transcoded: inputAudio(assistantSample).transcoded,
     };
-    if (scenario === "missing format") good.wav = trace("not-a-wav");
-    else if (scenario === "wrong first") inputs.unshift(wrong);
+    if (scenario === "wrong first") inputs.unshift(wrong);
     else inputs.push(wrong);
     resealCases(bundle);
     assert.equal(validateBundle(bundle, pins).structuralLivePasses, 1);
@@ -2200,10 +2221,8 @@ for (const scenario of [
         return artifactBytes.get(uri);
       }),
       {
-        code:
-          scenario === "missing format"
-            ? "invalid_input_wav"
-            : "input_transcode_mismatch",
+        code: "input_transcode_mismatch",
+        message: "artifact: input_transcode_mismatch",
       },
     );
   });
@@ -2212,29 +2231,74 @@ for (const scenario of [
 test("source WAV binding checks padded input and repeated references using byte views", async () => {
   const { bundle, pins } = example();
   const { inputs } = bundle.cases[0].execution.observed.media;
-  const bytes = wav(467, assistantSample);
-  const second = {
-    ...inputs[0],
-    wav: artifact(bytes),
-    transcoded: artifact(transcodeWavToPcmu(bytes).bytes),
-  };
+  const second = { ...inputs[0], ...inputAudio(assistantSample) };
+  const pcmu = artifactBytes.get(second.transcoded.uri);
+  assert.equal(pcmu.length, 24 * 160);
+  assert.ok(pcmu.subarray(467 * 8).every((byte) => byte === 0xff));
   inputs.push(second, { ...inputs[0] });
   resealCases(bundle);
-  const result = await verifyBundleArtifacts(
-    bundle,
-    pins,
-    (uri) => new Uint8Array(artifactBytes.get(uri)),
-  );
+  const result = await verifyBundleArtifacts(bundle, pins, (uri) => {
+    const bytes = artifactBytes.get(uri);
+    const view = new Uint8Array(bytes.length + 2).subarray(1, -1);
+    view.set(bytes);
+    return view;
+  });
   assert.equal(result.livePasses, 1);
 });
 
-test("source WAV binding also verifies stored PCMU bytes", async () => {
-  const { bundle, pins } = example();
-  const [{ transcoded }] = bundle.cases[0].execution.observed.media.inputs;
+for (const key of ["wav", "transcoded"]) {
+  test(`source WAV binding rejects replaced ${key} bytes`, async () => {
+    const { bundle, pins } = example();
+    const [input] = bundle.cases[0].execution.observed.media.inputs;
+    const replacement = inputAudio(assistantSample)[key];
+    await assert.rejects(
+      verifyBundleArtifacts(bundle, pins, (uri) =>
+        artifactBytes.get(uri === input[key].uri ? replacement.uri : uri),
+      ),
+      { code: "artifact_digest_mismatch" },
+    );
+  });
+}
+
+// Both labels use synthetic waveforms and simulated provenance only.
+function a01Input(audioSource) {
+  const { bundle } = example({ caseKey: "VA-A01" });
+  const [input] = bundle.cases[0].execution.observed.media.inputs;
+  bundle.plan.cases[0].audioSource = audioSource;
+  input.source = audioSource;
+  if (audioSource === "human_consented")
+    input.consent = trace("fixture-consent");
+  return seal(bundle.run.scope, bundle.plan.cases, bundle.cases);
+}
+
+for (const audioSource of ["synthetic_tts", "human_consented"]) {
+  test(`VA-A01 verifies a single ${audioSource} input before resolver changes`, async () => {
+    const { bundle, pins } = a01Input(audioSource);
+    const [input] = bundle.cases[0].execution.observed.media.inputs;
+    const matched = await verifyBundleArtifacts(bundle, pins, (uri) =>
+      artifactBytes.get(uri),
+    );
+    assert.equal(matched.livePasses, 1);
+    const original = input.wav;
+    input.wav = inputAudio(assistantSample).wav;
+    resealCases(bundle);
+    assert.equal(validateBundle(bundle, pins).structuralLivePasses, 1);
+    await assert.rejects(
+      verifyBundleArtifacts(bundle, pins, (uri) => {
+        input.wav = original;
+        return artifactBytes.get(uri);
+      }),
+      { code: "input_transcode_mismatch" },
+    );
+  });
+}
+
+test("VA-A01 requires consent even for a valid WAV and PCMU pair", async () => {
+  const { bundle, pins } = a01Input("human_consented");
+  delete bundle.cases[0].execution.observed.media.inputs[0].consent;
+  resealCases(bundle);
   await assert.rejects(
-    verifyBundleArtifacts(bundle, pins, (uri) =>
-      uri === transcoded.uri ? Buffer.from("changed") : artifactBytes.get(uri),
-    ),
-    { code: "artifact_digest_mismatch" },
+    verifyBundleArtifacts(bundle, pins, (uri) => artifactBytes.get(uri)),
+    { code: "input_provenance_mismatch" },
   );
 });
