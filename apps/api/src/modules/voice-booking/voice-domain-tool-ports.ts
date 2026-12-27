@@ -270,65 +270,84 @@ function validSelection(
 
 type StopField = "pickup" | "dropoff";
 
-/** As loose as the negations in voice-location.service.ts. */
-const REJECTION = /[不別勿沒非錯]|無法|禁止|避[開免]|除了/u;
-/** 中山路, but not 路口, 對街, 旁邊的路口 or 十字路口: those are a road next to
- * something else. */
-const NAMED_ROAD =
-  /[^\s、在到去停往從進走等靠的是要請把了條個段邊面方側旁口對壁前後同原哪那這大小公死岔叉字馬車網鐵道](?:路|街|大道)/u;
-/** The clause is about that road, and does not ask to stop there. */
-const ROAD_FIRST = new RegExp(
-  `^[^停等請在到是有]*${NAMED_ROAD.source}[^停等請到]*$`,
+/** Any sign that the caller rejects something. Loose on purpose: a false match
+ * only keeps more of the caller's words. */
+const REJECTION =
+  /[不勿沒錯莫甭禁拒避免]|(?<!特)別|非(?!常)|無(?!障礙)|除了|[除以之]外|遠離|離開/u;
+/** 「下雨的話，中山路不要停」, 「中山路不要停，對面可以」: without its other half,
+ * the rejection is no longer what the caller said. */
+const CONDITION =
+  /[若倘但才就再先時]|(?<!不)可以|如果|假如|要是|的話|只[有要]|否則|可是|[以之][前後]|[早晚]上/u;
+/** The road names that towns in Taiwan share. A road that is neither here nor in
+ * the selected address may be a 通路 or a 產業道路, which only the rest of the
+ * description can place. */
+const SHARED_ROAD =
+  /^(?:中[正山華央興]|民[生權族主]|自[由強]|三民|大同|仁愛|信義|光復|成功|和平|忠孝|建國|文化|博愛|復興)[東西南北]?[一二三四五六]?(?:路|街|大道)(?:[一二三四五六七八九十]段)?(?:[\d一二三四五六七八九十百]+號)?$/u;
+const NO_STOP = "(?:不要|不能|不可以?|別|勿|請勿|禁止)";
+const CROWD = "[很太好有多人車排隊擠塞窄]+";
+/** A landmark and where the road is from there: 全家門口, 醫院旁邊那條. The name
+ * has no part of a building and no verb in it. 「別停北門請到全家門口的中正路」
+ * rejects 北門. */
+const NEAR_LANDMARK =
+  "[^\\s，、的停等請到在去來往走開進改換要是我你他她它那這該此其另前後左右上下東西南北正側門口邊面]{2,4}(?:門口|旁邊|對面|附近)(?:那[邊裡條])?";
+/** 「不要停在<road>」. Only a description of that road may stand before it. */
+const REJECTS_ROAD = new RegExp(
+  `^(?:我|請)?(?:${NO_STOP}|不是|避[開免])(?:停車?|開|走)?(?:在|到|進)?` +
+    `(?:(?:${NEAR_LANDMARK}(?:、?${CROWD})?|${CROWD})的)?(?<places>[^的]+)$`,
   "u",
 );
-const ROAD_ALONE = /(?:路|街|大道)(?:口|[那這][邊裡])?$/u;
-const DO_NOT_STOP = /^請?(?:不[要能可]以?|別|勿|禁止)停車?$/u;
-/** 那裡, 這邊 or 該處 for something said elsewhere. 中山路那邊 and 全家旁邊那條
- * name it themselves. */
-const POINTS_AWAY =
-  /(?:^|[\s、在到去停往從進走等靠的是要請把了開讓別勿])(?:[那這該此其它他她]|同一|上述|前述)/u;
+/** 「<road>不要停」, with at most the traffic as the reason. */
+const ROAD_REJECTED = new RegExp(
+  `^(?<places>.+?)(?:[那這]邊)?(?:${CROWD})?(?:(?:${NO_STOP}|無法)停車?|不對|錯了?)$`,
+  "u",
+);
 
-/**
- * Whether the required part of a note rejects a place without naming it:
- * 「不要停在那裡」, 「人太多，不要停」, 「請停中山路口別停門口」. Only a named road
- * counts. An entrance, a number or a side belongs to something said before, and
- * next to the address it is heard as a part of that address.
- */
-function rejectsUnnamedPlace({ text, must }: SpokenStop["notes"][number]) {
-  return must.split("，").some((clause, i, clauses) => {
-    const at = clause.search(REJECTION);
-    if (at < 0) return false;
-    if (POINTS_AWAY.test(clause)) return true;
-    if (
-      NAMED_ROAD.test(clause.slice(at)) ||
-      ROAD_FIRST.test(clause.slice(0, at))
-    )
-      return false;
-    // 「中正路那邊，不要停」 is one statement with a pause in it.
-    const before = clauses[i - 1] ?? "";
-    return !(
-      DO_NOT_STOP.test(clause) &&
-      ROAD_ALONE.test(before) &&
-      ROAD_FIRST.test(before) &&
-      text.includes(`${before}，${clause}`)
+/** Whether every place in this list is a road known by its own name. */
+function namesRoads(places: string | undefined, address: string) {
+  return !!places?.split("、").every((place) => {
+    if (SHARED_ROAD.test(place)) return true;
+    const at = address.indexOf(place);
+    return (
+      /..(?:路|街|大道)(?:\d+號)?$/u.test(place) &&
+      (at === 0 || /[市縣區鄉鎮里村]/u.test(address[at - 1] ?? ""))
     );
   });
 }
 
 /**
- * A shortened readback keeps the `must` of each note. A negation in there can
- * refer to anything else the caller said about the stop, before or after it or
- * in another clue. Without those words the caller would confirm that the driver
- * avoids another place, often the chosen one. So nothing of that stop is left
- * out, and a trip that does not fit then is refused as too long.
+ * Whether a shortened readback may leave out other words of this stop. Without
+ * them the caller could hear a rejection of another place, often the chosen
+ * one. That is safe only when nothing is rejected, or when each rejection is one
+ * of the two sentences above, with the road that it rejects in the same clause.
+ * Every other wording is undecided, and so is 「醫院正門，中正路那邊，不要停」.
+ * This reads all of the caller's words: a rejection without an address in it is
+ * not in `must`.
  */
-function withRejectedPlace(stop: SpokenStop): SpokenStop {
-  return stop.notes.some(rejectsUnnamedPlace)
-    ? {
+function mayShorten({ address, notes }: SpokenStop) {
+  if (!notes.some(({ text }) => REJECTION.test(text))) return true;
+  if (notes.some(({ text }) => CONDITION.test(text))) return false;
+  return notes.every(({ text, must }) => {
+    const kept = must.split("，");
+    return text.split("，").every((clause) => {
+      if (!REJECTION.test(clause)) return true;
+      const said = clause.replace(/^地標：/u, "");
+      const match = REJECTS_ROAD.exec(said) ?? ROAD_REJECTED.exec(said);
+      return (
+        kept.includes(clause) && namesRoads(match?.groups?.places, address)
+      );
+    });
+  });
+}
+
+/** Leaves nothing out of a stop that may not be shortened. A trip that does not
+ * fit then is refused as too long. */
+function withWholeRejection(stop: SpokenStop): SpokenStop {
+  return mayShorten(stop)
+    ? stop
+    : {
         ...stop,
         notes: stop.notes.map((note) => ({ ...note, must: note.text })),
-      }
-    : stop;
+      };
 }
 
 /** What the caller hears for a stop. A row without the spoken form falls back
@@ -341,7 +360,7 @@ function spokenStop(
     | { readback?: SpokenStop }
     | null
     | undefined;
-  if (plan?.readback) return withRejectedPlace(plan.readback);
+  if (plan?.readback) return withWholeRejection(plan.readback);
   const address = location?.address as
     | VoiceResolvedLocation["address"]
     | undefined;
@@ -713,6 +732,27 @@ function parseSealedEventPayload(raw: unknown): SealedEventPayload | null {
     authTag: r.authTag,
   };
 }
+
+/** Why a summary that promised the meter can no longer be used. */
+const FARE_REFUSAL: Record<
+  "other" | "withdrawn",
+  {
+    errorCode: VoiceToolErrorCode;
+    message: string;
+    suggestedNextActions: VoiceAgentToolCall["name"][];
+  }
+> = {
+  other: {
+    errorCode: "PROPOSAL_EXPIRED",
+    message: "計費方式已變動，未建立訂單。請重新準備並確認。",
+    suggestedNextActions: ["prepare_booking"],
+  },
+  withdrawn: {
+    errorCode: "CAPABILITY_UNAVAILABLE",
+    message: "這項叫車服務已停止提供，未建立訂單。請轉人工協助。",
+    suggestedNextActions: ["request_handoff"],
+  },
+};
 
 class ConfirmedEffectRejectedError extends Error {
   readonly errorCode: VoiceToolErrorCode;
@@ -4625,8 +4665,15 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     const spokenNeeds = (brief: boolean) =>
       needs.length ? `，需求 ${sayNeeds(needs, brief)}` : "";
     // A replacement has its own two summaries, and its original order may have
-    // been charged differently. Only a new booking states its fare here.
-    const metered = !request && (await this.meteredBooking(args, scope));
+    // been charged differently. Only a new booking states its fare here. An
+    // unknown fare is left out rather than promised.
+    const metered =
+      !request &&
+      (await this.currentFareBasis(
+        args.timing.mode,
+        args.product_preference,
+        scope,
+      ).catch(() => "unknown")) === "meter";
     const fare = metered ? "，預估費率依跳表計費" : "";
     const authoritativeReadback = fitReadback(
       (say, brief) =>
@@ -4725,78 +4772,61 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
   }
 
   /**
-   * Whether this order will be charged by the meter. No fixed price on the
+   * How an order of this product is charged, from what
+   * prepareRuntimeProfileServiceProduct loaded last. No fixed price on the
    * order only shows that no amount was agreed. The catalog must also sell the
-   * product by the meter alone. Reads what prepareRuntimeProfileServiceProduct
-   * loaded last.
+   * product by the meter alone. `withdrawn`: the product is not sold at all.
    */
-  private chargedByMeter(
+  private fareBasisOf(
     order: Pick<OwnedOrderRecord, "fixedPrice" | "quotedFare">,
     runtimeProfileCode: BookingQualification["runtimeProfileCode"],
     serviceProductCode: BookingQualification["serviceProductCode"],
-  ) {
-    const products = this.domain?.products;
-    const product =
-      products?.getRuntimeServiceProductByType(serviceProductCode);
-    if (
-      !products ||
-      !product?.active ||
-      product.timing !== "realtime" ||
-      product.defaultBillingMode !== "meter" ||
-      !product.meterRequired ||
-      product.fixedFareAllowed ||
-      order.fixedPrice ||
-      order.quotedFare
-    )
-      return false;
+  ): "meter" | "other" | "withdrawn" {
+    const products = this.domain!.products!;
+    const product = products.getRuntimeServiceProductByType(serviceProductCode);
+    if (!product?.active || product.timing !== "realtime") return "withdrawn";
     try {
       products.assertRuntimeProfileServiceProductActive(
         runtimeProfileCode,
         serviceProductCode,
       );
-      return true;
     } catch (error) {
-      if (error instanceof ApiRequestError) return false;
+      if (error instanceof ApiRequestError) return "withdrawn";
       throw error;
     }
+    return product.defaultBillingMode === "meter" &&
+      product.meterRequired &&
+      !product.fixedFareAllowed &&
+      !order.fixedPrice &&
+      !order.quotedFare
+      ? "meter"
+      : "other";
   }
 
   /**
-   * Whether the summary of a new booking may say that the meter applies. Only
-   * an immediate ordinary taxi is decided here. For everything else, and when
-   * the catalog cannot be read, the fare is unknown and the summary leaves it
-   * out rather than promise one.
+   * How a new booking would be charged now. Only an immediate ordinary taxi is
+   * decided here. Throws when the catalog cannot be read: that says nothing
+   * about the fare.
    */
-  private async meteredBooking(
-    args: Pick<
-      Extract<VoiceAgentToolCall, { name: "prepare_booking" }>["args"],
-      "timing" | "product_preference"
-    >,
-    scope: VoiceResourceScopeRecord,
+  private async currentFareBasis(
+    timingMode: unknown,
+    productPreference: string | undefined,
+    scope: VoiceResourceScopeRecord | null,
   ) {
     const mapping = voiceOrdinaryRuntimeMappingSchema.safeParse(
-      scope.runtimeMapping,
+      scope?.runtimeMapping,
     );
-    if (
-      args.timing.mode !== "on_demand" ||
-      scope.status !== "active" ||
-      !mapping.success
-    )
-      return false;
+    if (scope?.status !== "active" || !mapping.success) return "withdrawn";
+    if (timingMode !== "on_demand") return "other";
     const profile = mapping.data.runtimeProfileCode;
     const product = "taxi_realtime";
     // Same rule as qualifyResolved, which refuses any other preference.
-    const preference = args.product_preference?.trim() || profile;
-    if (preference !== profile && preference !== product) return false;
-    try {
-      await this.domain?.products?.prepareRuntimeProfileServiceProduct(
-        profile,
-        product,
-      );
-    } catch {
-      return false;
-    }
-    return this.chargedByMeter(newVoiceOrderDefaults(), profile, product);
+    const preference = productPreference?.trim() || profile;
+    if (preference !== profile && preference !== product) return "other";
+    const products = this.domain?.products;
+    if (!products) throw new Error("Service product catalog unavailable.");
+    await products.prepareRuntimeProfileServiceProduct(profile, product);
+    return this.fareBasisOf(newVoiceOrderDefaults(), profile, product);
   }
 
   // The catalogs are locked and qualifyResolved has refreshed the same
@@ -6543,6 +6573,13 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             { revalidation_required: true, task_ref: booking.taskRef },
             ["prepare_booking"],
           );
+    if (
+      booking?.voiceSessionId === sid &&
+      booking.payload?.fareBasis === "meter"
+    ) {
+      const refused = await this.refuseStaleFare(booking, context);
+      if (refused) return refused;
+    }
     const res = await this.booking.confirmation.presentProposalConfirmation({
       voiceSessionId: context.claims.voiceSessionId,
       proposalRef,
@@ -6578,6 +6615,83 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       },
       corr,
       ["respond_to_confirmation"],
+    );
+  }
+
+  /**
+   * A summary that promises the meter is only played while that is true. Once
+   * the catalog says otherwise, the proposal and its open confirmation are
+   * retired together. A catalog that cannot be read changes nothing: the
+   * summary is neither played nor retired. A change after this check is found
+   * when the caller answers.
+   */
+  private async refuseStaleFare(
+    proposal: VoiceProposalRecord,
+    context: Parameters<VoiceToolDomainPorts["executeToolCall"]>[1],
+  ): Promise<VoiceToolExecutionResult | undefined> {
+    const repo = this.booking!.repository;
+    const { voiceSessionId: sid, resourceScopeId } = context.claims;
+    const { executionRef: corr, leaseEpoch } = context.trustedContext;
+    const { timing, productPreference } = proposal.payload as {
+      timing?: { mode?: unknown };
+      productPreference?: string;
+    };
+    let basis: Awaited<ReturnType<VoiceDomainToolPorts["currentFareBasis"]>>;
+    try {
+      basis = await this.currentFareBasis(
+        timing?.mode,
+        productPreference,
+        await repo.findResourceScopeById(resourceScopeId),
+      );
+    } catch {
+      return this.unavailable(
+        "present_confirmation",
+        "目前無法核對計費方式，摘要尚未播放。請再試一次，仍無法核對時請轉人工協助。",
+        corr,
+        {},
+        ["present_confirmation", "request_handoff"],
+      );
+    }
+    if (basis === "meter") return;
+    const retired = await repo.withTransaction(async (tx) => {
+      const session = await repo.findSessionById(sid, tx, true);
+      const current = await repo.findProposalByRef(proposal.proposalRef, tx);
+      // presentProposalConfirmation refuses these itself, for its own reason.
+      if (
+        session?.controlOwner !== "ai" ||
+        session.dialogState === "closed" ||
+        session.leaseEpoch !== leaseEpoch ||
+        session.conversationMode === "handoff_wait" ||
+        !current ||
+        ["invalidated", "expired", "consumed"].includes(current.status)
+      )
+        return false;
+      await repo.updateProposalStatus(current.proposalId, "invalidated", tx);
+      await tx.query(
+        `UPDATE voice.confirmation SET state = 'invalidated'
+         WHERE voice_session_id = $1 AND proposal_id = $2
+           AND state IN ('readback_playing', 'awaiting_answer')`,
+        [sid, current.proposalId],
+      );
+      // Another request of this call may be waiting for its own answer.
+      await tx.query(
+        `UPDATE voice.session SET confirmation_state = 'invalidated',
+           active_confirmation_id = NULL, session_version = session_version + 1
+         WHERE voice_session_id = $1 AND active_confirmation_id IN
+           (SELECT confirmation_id FROM voice.confirmation WHERE proposal_id = $2)`,
+        [sid, current.proposalId],
+      );
+      return true;
+    });
+    if (!retired) return;
+    const { errorCode, message, suggestedNextActions } = FARE_REFUSAL[basis];
+    return this.rejected(
+      "present_confirmation",
+      errorCode,
+      message,
+      corr,
+      { revalidation_required: true, task_ref: proposal.taskRef },
+      suggestedNextActions,
     );
   }
 
@@ -7154,6 +7268,15 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             message: "原單已取消，新方案資格已變動，未建立新單。請協助追蹤。",
           };
         }
+        // The meter was promised for a product that is no longer sold. Only the
+        // catalog and the scope say so, never a failed read, which is thrown.
+        if (
+          metered &&
+          err instanceof ApiRequestError &&
+          (err.code === "VOICE_PRODUCT_HANDOFF_REQUIRED" ||
+            err.code === "MULTI_TAXI_SERVICE_PRODUCT_NOT_ALLOWED")
+        )
+          return { ok: false, ...FARE_REFUSAL.withdrawn, revalidate: true };
         const mapped = this.mapQualificationError(err);
         if (mapped) return mapped;
         throw err;
@@ -7303,22 +7426,15 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           qualification.runtimeProfileCode,
           qualification.serviceProductCode,
         );
-      if (
+      const basis =
         metered &&
-        !this.chargedByMeter(
+        this.fareBasisOf(
           order,
           qualification.runtimeProfileCode,
           qualification.serviceProductCode,
-        )
-      ) {
-        return {
-          ok: false,
-          errorCode: "PROPOSAL_EXPIRED",
-          message: "計費方式已變動，未建立訂單。請重新準備並確認。",
-          revalidate: true,
-          suggestedNextActions: ["prepare_booking"],
-        };
-      }
+        );
+      if (basis && basis !== "meter")
+        return { ok: false, ...FARE_REFUSAL[basis], revalidate: true };
       if (
         rebook &&
         (!this.stillQualified(qualifyResult) ||

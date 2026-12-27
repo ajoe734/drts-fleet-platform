@@ -133,6 +133,50 @@ describe("an immediate ordinary taxi", () => {
     expect(shorter.proposals).toHaveLength(1);
   });
 
+  // Each of these was read without the words that say which entrance is meant,
+  // and only because the fare had to fit.
+  it.each([
+    [
+      "請停中山路正門",
+      "隔壁醫院的正門是救護車專用而且經常有車進出",
+      "別停正門擋住救護車的通路",
+    ],
+    [
+      "請停中山路北門",
+      "隔壁醫院的北門是救護車專用而且經常有救護車進出",
+      "別停北門請在中山路等我",
+    ],
+    [
+      "請停在醫院北門",
+      "對面的急診入口是救護車專用而且每天經常有很多救護車快速進出",
+      "不要停在那裡",
+    ],
+  ])("never reads %s without its reason", async (stop, reason, rejects) => {
+    const all = `${stop}，${reason}，${rejects}`;
+    const stops = trip({ entrance_description: all });
+    const without = await book(
+      stops,
+      {},
+      { products: taxiCatalog({ fixedFareAllowed: true }) },
+    );
+    expect(without.readback).toContain(`（乘客描述：${all}）`);
+    expect(without.readback).not.toMatch(PRICE);
+
+    const { result, proposals } = await book(stops);
+    expect(result).toMatchObject({
+      outcome: "needs_input",
+      data: { reason: "readback_too_long" },
+      suggested_next_actions: ["resolve_location", "request_handoff"],
+    });
+    expect(proposals).toHaveLength(0);
+
+    const said = `${stop}，${reason.slice(0, 9)}，${rejects}`;
+    const shorter = await book(trip({ entrance_description: said }));
+    expect(shorter.readback).toContain(`（乘客描述：${said}）`);
+    expect(shorter.readback).toContain(`${FARE}。`);
+    expect(shorter.proposals).toHaveLength(1);
+  });
+
   it("asks for a shorter description rather than leave the fare out", async () => {
     // A need is always read whole. Find one that only fits without the fare.
     const brief = (need: string, fare: string) =>

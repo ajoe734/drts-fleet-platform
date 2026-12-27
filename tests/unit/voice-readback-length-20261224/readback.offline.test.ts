@@ -275,14 +275,6 @@ describe("a shortened note is never cut inside a clause", () => {
       },
     );
 
-    it("keeps a negation with the road in the clause before it", async () => {
-      const said = "中正路那邊，不要停";
-      const clues = { entrance_description: `${LONG.pickup}，${said}` };
-      expect(await heardFor(trip(clues, { landmark: LONG.dropoff }))).toEqual([
-        said,
-      ]);
-    });
-
     // What is rejected is in the other words, or was the address itself. On
     // its own, the negation would reject the place that was read before it.
     it.each<[string, (other: string) => VoiceLocationClues, string]>([
@@ -395,11 +387,40 @@ describe("a shortened note is never cut inside a clause", () => {
         }),
         "@，不要停那裡",
       ],
+      // A road in the same clause is not always the rejected place.
+      ...[
+        "請停中山路正門，@，別停正門擋住救護車的通路",
+        "請停中山路北門，@，別停北門請在中山路等我",
+        "請停中山路北門，@，別停北門請停中山路",
+        "請停中山路北門，@，別停北門請到很多人的中山路",
+        "請停中山路北門，@，別停北門改全家門口的中正路",
+        "請停中山路正門，@，不要停在醫院通路",
+        "請停中山路正門，@，不要停在旁邊的小路",
+        "請停中山路正門，@，不要停在它對面的中正路",
+        "請停中山路正門，@，中山路正門不要停",
+        // No address at all, so nothing of it is required.
+        "請停在醫院北門，@，不要停在那裡",
+        // A pause leaves open which of the places before it is rejected.
+        "請停中山路北門，@，中正路那邊，不要停",
+        "請停在醫院北門，@，那邊禁停",
+        "@，大樓旁邊的便利商店門口人太多了不要停",
+        // The other clause changes what is rejected.
+        "@，下雨的話，中正路不要停",
+        "@，中正路不要停，對面可以",
+      ].map((said): [string, (other: string) => VoiceLocationClues, string] => [
+        said,
+        (other) => ({ entrance_description: said.replace("@", other) }),
+        said,
+      ]),
     ])(
       "never reads a negation without its place, %s",
       async (_name, clues, said) => {
         const heard = (other: string) =>
-          trip(clues(other), { landmark: LONG.dropoff });
+          trip(
+            clues(other),
+            { landmark: LONG.dropoff },
+            { dropoff: "中央路20號" },
+          );
         const short = "旁邊是急診入口";
         expect(await heardFor(heard(short))).toEqual([
           said.replace("@", short),
@@ -412,15 +433,30 @@ describe("a shortened note is never cut inside a clause", () => {
       },
     );
 
-    it("leaves out a clause that cannot be read whole", async () => {
+    it.each([
+      "大樓旁邊的便利商店門口有很多人在排隊",
+      // Nothing is rejected here.
+      "無障礙坡道旁邊有一個非常大的特別招牌",
+    ])("leaves out all of %s", async (entrance_description) => {
       expect(
         await heardFor(
-          trip(
-            { entrance_description: "大樓旁邊的便利商店門口人太多了不要停" },
-            { landmark: LONG.dropoff },
-          ),
+          trip({ entrance_description }, { landmark: LONG.dropoff }),
         ),
       ).toEqual([]);
+    });
+
+    it("knows a road by the selected address, not by its last word", async () => {
+      const said = "松壽路不要停";
+      const stops = (pickup: string) =>
+        trip(
+          { entrance_description: `${LONG.pickup}，${said}` },
+          { landmark: LONG.dropoff },
+          { pickup },
+        );
+      expect(await heardFor(stops("臺北市信義區松壽路20號"))).toEqual([said]);
+      expect((await prepare(stops(PICKUP))).data.reason).toBe(
+        "readback_too_long",
+      );
     });
 
     it("asks for shorter words when a required clause is too long", async () => {

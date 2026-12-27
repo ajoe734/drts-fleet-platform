@@ -92,6 +92,18 @@ describe.skipIf(!connectionString)(
       });
     };
 
+    const sellTaxis = async (active: boolean) => {
+      await admin().updateServiceProduct(realtimeId, { active });
+    };
+    const allowTaxis = async (active: boolean) => {
+      await admin().upsertRuntimeProfilePolicy({
+        runtimeProfileCode: "ordinary_taxi",
+        serviceProductCode: "taxi_realtime",
+        active,
+        effectiveFrom: "2026-01-01T00:00:00.000Z",
+      });
+    };
+
     beforeAll(async () => {
       await h.open();
       for (const code of ["taxi_realtime", "taxi_reservation"] as const) {
@@ -120,7 +132,11 @@ describe.skipIf(!connectionString)(
         return read.apply(this, args);
       });
     }, 60_000);
-    afterEach(() => sellTaxisBy("meter"));
+    afterEach(async () => {
+      await sellTaxisBy("meter");
+      await sellTaxis(true);
+      await allowTaxis(true);
+    });
     afterAll(async () => {
       vi.restoreAllMocks();
       await h.close();
@@ -279,11 +295,15 @@ describe.skipIf(!connectionString)(
     });
 
     /** An immediate ride whose summary promised the meter, not yet answered. */
-    async function hearMeter(call?: Call) {
+    async function hearMeter(call?: Call, taskRef?: string) {
       const c = call ?? (await h.startCall());
-      const pickup = await stop(c, "pickup");
-      const dropoff = await stop(c, "dropoff");
-      const prepared = await c.book(pickup.ref, dropoff.ref);
+      const pickup = await stop(c, "pickup", undefined, PICKUP, taskRef);
+      const dropoff = await stop(c, "dropoff", undefined, DROPOFF, taskRef);
+      const prepared = await c.book(
+        pickup.ref,
+        dropoff.ref,
+        taskRef ? { task_ref: taskRef } : {},
+      );
       const heard = await present(c, prepared);
       expect(heard.heard).toContain(FARE);
       const task = String(prepared.data.task_ref);
@@ -509,6 +529,235 @@ describe.skipIf(!connectionString)(
         ride,
         await ride.c.answer(ride.proposalRef, ride.id, "confirm"),
       );
+    });
+
+    /** Ways to end the meter for this ride, and what the caller is offered. */
+    const NEW_PRICE = {
+      error_code: "PROPOSAL_EXPIRED",
+      suggested_next_actions: ["prepare_booking"],
+    };
+    const NOT_SOLD = {
+      error_code: "CAPABILITY_UNAVAILABLE",
+      suggested_next_actions: ["request_handoff"],
+    };
+    const ENDS: [string, () => Promise<unknown>, typeof NEW_PRICE][] = [
+      ["a fixed price", () => sellTaxisBy("fixed_fare"), NEW_PRICE],
+      ["a product that is switched off", () => sellTaxis(false), NOT_SOLD],
+      ["a policy that is switched off", () => allowTaxis(false), NOT_SOLD],
+      [
+        "a fixed price and no product",
+        () => sellTaxisBy("fixed_fare").then(() => sellTaxis(false)),
+        NOT_SOLD,
+      ],
+    ];
+    /** An immediate ride that is prepared and not played yet. */
+    async function prepareMeter(call?: Call) {
+      const c = call ?? (await h.startCall());
+      const pickup = await stop(c, "pickup");
+      const dropoff = await stop(c, "dropoff");
+      const prepared = await c.book(pickup.ref, dropoff.ref);
+      expect(prepared.data.authoritative_readback).toContain(FARE);
+      return {
+        c,
+        pickup,
+        dropoff,
+        task: String(prepared.data.task_ref),
+        proposalRef: String(prepared.data.proposal_ref),
+      };
+    }
+    const proposalStatus = async (proposalRef: string) =>
+      (
+        await h
+          .read()
+          .query("SELECT status FROM voice.proposal WHERE proposal_ref=$1", [
+            proposalRef,
+          ])
+      ).rows[0].status as string;
+    /** Neither playing nor answering it again can lead to an order. */
+    async function expectUnusable(c: Call, proposalRef: string) {
+      const played = await confirmations(c);
+      expect(await c.direct(presentCall(proposalRef))).toMatchObject({
+        outcome: "rejected",
+        error_code: "PROPOSAL_EXPIRED",
+      });
+      expect(await confirmations(c)).toBe(played);
+      expect(
+        await c.direct({
+          name: "respond_to_confirmation",
+          args: { proposal_ref: proposalRef, decision: "confirm" },
+        }),
+      ).toMatchObject({
+        outcome: "rejected",
+        error_code: "CONFIRMATION_NOT_ARMED",
+      });
+      expect((await c.counts()).orders).toBe(0);
+    }
+    /** Without the media worker, which remembers what the API refused. */
+    const presentCall = (proposal_ref: string) => ({
+      name: "present_confirmation" as const,
+      args: { proposal_ref },
+    });
+
+    it.each(ENDS)(
+      "never plays a promise that %s has ended",
+      async (_, end, offer) => {
+        const { c, task, proposalRef } = await prepareMeter();
+        await end();
+        expect(await c.direct(presentCall(proposalRef))).toMatchObject({
+          outcome: "rejected",
+          ...offer,
+          data: { revalidation_required: true, task_ref: task },
+        });
+        expect(await confirmations(c)).toBe(0);
+        expect(await proposalStatus(proposalRef)).toBe("invalidated");
+        await expectUnusable(c, proposalRef);
+
+        // The old summary stays closed when the meter returns. The same task
+        // can be prepared again, and only that summary books the ride.
+        await sellTaxisBy("meter");
+        await sellTaxis(true);
+        await allowTaxis(true);
+        await expectUnusable(c, proposalRef);
+        const again = await hearMeter(c, task);
+        expect(again.proposalRef).not.toBe(proposalRef);
+        const made = await c.answer(again.proposalRef, again.id, "confirm");
+        expect(made.outcome, JSON.stringify(made)).toBe("ok");
+        expect((await c.counts()).orders).toBe(1);
+      },
+    );
+
+    it.each(ENDS)(
+      "retires a played promise at the answer after %s",
+      async (_, end, offer) => {
+        const { c, id, proposalRef, task } = await hearMeter();
+        await end();
+        expect(await c.answer(proposalRef, id, "confirm")).toMatchObject({
+          outcome: "rejected",
+          ...offer,
+          data: { revalidation_required: true, task_ref: task },
+        });
+        expect(await stateOf(c, id)).toEqual(RETIRED);
+        await expectUnusable(c, proposalRef);
+      },
+    );
+
+    it.each(ENDS)(
+      "does not repeat a played promise after %s",
+      async (_, end, offer) => {
+        const { c, id, proposalRef } = await hearMeter();
+        await end();
+        expect(await c.direct(presentCall(proposalRef))).toMatchObject({
+          outcome: "rejected",
+          ...offer,
+        });
+        expect(await stateOf(c, id)).toEqual(RETIRED);
+        await expectUnusable(c, proposalRef);
+      },
+    );
+
+    it("leaves the question that is open for another request", async () => {
+      const c = await h.startCall();
+      const other = await c.tool({
+        name: "prepare_customer_case",
+        args: {
+          mode: "create",
+          category: "general_inquiry",
+          description: "詢問遺失物",
+        },
+      });
+      const ride = await prepareMeter(c);
+      const asked = await present(c, other);
+      await sellTaxis(false);
+      expect(await c.direct(presentCall(ride.proposalRef))).toMatchObject({
+        outcome: "rejected",
+        ...NOT_SOLD,
+      });
+      expect(await proposalStatus(ride.proposalRef)).toBe("invalidated");
+      expect(await stateOf(c, asked.id)).toEqual({
+        proposal: "awaiting_confirmation",
+        confirmation: "readback_playing",
+        session: "readback_playing",
+        slot: asked.id,
+      });
+      const filed = await c.answer(asked.proposalRef, asked.id, "confirm");
+      expect(filed.outcome, JSON.stringify(filed)).toBe("ok");
+    });
+
+    it("keeps the summary of a ride that is already booked", async () => {
+      const { c, id, proposalRef } = await hearMeter();
+      const made = await c.answer(proposalRef, id, "confirm");
+      expect(made.outcome, JSON.stringify(made)).toBe("ok");
+      await sellTaxis(false);
+      expect(await c.direct(presentCall(proposalRef))).toMatchObject({
+        outcome: "rejected",
+        error_code: "PROPOSAL_EXPIRED",
+        data: {},
+      });
+      expect(await stateOf(c, id)).toMatchObject({
+        proposal: "consumed",
+        confirmation: "consumed",
+      });
+    });
+
+    it("does not take an unreadable catalog for a new price", async () => {
+      const { c, proposalRef } = await prepareMeter();
+      const unreadable = () =>
+        vi
+          .spyOn(live.repository, "findRuntimeContext")
+          .mockRejectedValueOnce(new Error("connection lost"));
+      unreadable();
+      expect(await c.present(proposalRef)).toMatchObject({
+        outcome: "unavailable",
+        error_code: "CAPABILITY_UNAVAILABLE",
+        suggested_next_actions: ["present_confirmation", "request_handoff"],
+      });
+      expect(await confirmations(c)).toBe(0);
+      expect(await proposalStatus(proposalRef)).toBe("prepared");
+
+      // The same summary can be played once the catalog is back. A failure
+      // while the caller answers leaves the question open.
+      const shown = await c.present(proposalRef);
+      expect(shown.outcome, JSON.stringify(shown)).toBe("ok");
+      const id = String(shown.data.confirmation_id);
+      unreadable();
+      const done = await c
+        .answer(proposalRef, id, "confirm")
+        .catch((error: Error) => ({ outcome: error.message }));
+      expect(done.outcome).not.toBe("ok");
+      expect((await c.counts()).orders).toBe(0);
+      expect(await stateOf(c, id)).toEqual({
+        proposal: "awaiting_confirmation",
+        confirmation: "awaiting_answer",
+        session: "awaiting_answer",
+        slot: id,
+      });
+      const again = await c.present(proposalRef);
+      expect(again.outcome, JSON.stringify(again)).toBe("ok");
+      const made = await c.answer(
+        proposalRef,
+        String(again.data.confirmation_id),
+        "confirm",
+      );
+      expect(made.outcome, JSON.stringify(made)).toBe("ok");
+      expect((await c.counts()).orders).toBe(1);
+    });
+
+    it("stores no order for a rejection that lost its place", async () => {
+      for (const said of [
+        "請停中山路正門，隔壁醫院的正門是救護車專用而且經常有車進出，別停正門擋住救護車的通路",
+        "請停中山路北門，隔壁醫院的北門是救護車專用而且經常有救護車進出，別停北門請在中山路等我",
+        "請停在醫院北門，對面的急診入口是救護車專用而且每天經常有很多救護車快速進出，不要停在那裡",
+      ]) {
+        const c = await h.startCall();
+        const pickup = await stop(c, "pickup", { entrance_description: said });
+        const dropoff = await stop(c, "dropoff");
+        expect(await c.book(pickup.ref, dropoff.ref)).toMatchObject({
+          outcome: "needs_input",
+          data: { reason: "readback_too_long" },
+        });
+        expect(await c.counts()).toEqual({ orders: 0, proposals: 0 });
+        expect(await confirmations(c)).toBe(0);
+      }
     });
 
     it("reads a contradiction, and a refusal creates nothing", async () => {
