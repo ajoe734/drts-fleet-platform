@@ -487,6 +487,8 @@ function ActionButton({
   onClick,
   disabled = false,
   type = "button",
+  target,
+  rel,
   dataDrtOperation,
 }: {
   href?: string;
@@ -498,6 +500,8 @@ function ActionButton({
   onClick?: () => void;
   disabled?: boolean;
   type?: "button" | "submit" | "reset";
+  target?: "_blank" | "_top";
+  rel?: string;
   dataDrtOperation?: string;
 }) {
   // A disabled action reads as unavailable in every variant, not as a
@@ -549,8 +553,14 @@ function ActionButton({
     );
   }
 
-  return href.startsWith("tel:") ? (
-    <a href={href} data-drt-operation={dataDrtOperation} style={style}>
+  return href.startsWith("tel:") || target ? (
+    <a
+      href={href}
+      target={target}
+      rel={target === "_blank" ? (rel ?? "noopener noreferrer") : rel}
+      data-drt-operation={dataDrtOperation}
+      style={style}
+    >
       {content}
     </a>
   ) : (
@@ -1590,6 +1600,8 @@ function FallbackScreen({ context }: { context: EmbedContext }) {
               label="前往獨立叫車網站"
               theme={theme}
               iconRight="ext"
+              target="_blank"
+              rel="noopener noreferrer"
             />
           ) : null}
           <ActionButton

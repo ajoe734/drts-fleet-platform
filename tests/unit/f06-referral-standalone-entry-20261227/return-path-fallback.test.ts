@@ -29,8 +29,8 @@ describe("F06 referral fallback source preservation in return-path", () => {
     expect(consumeAuthReturnPath()).toBe("/");
   });
 
-  it("omits ref_entry_host when absent or whitespace-only", () => {
-    for (const host of [undefined, "", "   "]) {
+  it("omits ref_entry_host when absent, whitespace-only, or unknown-host placeholder", () => {
+    for (const host of [undefined, "", "   ", "unknown-host", "UNKNOWN-HOST"]) {
       const search = new URLSearchParams({
         ref_source: "referral_embed_fallback",
         ref_entry_slug: "yuhe-residence",

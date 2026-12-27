@@ -60,7 +60,9 @@ function fallbackSource(search?: SearchParamReader | null): string {
     ref_entry_slug: slug,
   });
   const host = search?.get("ref_entry_host")?.trim();
-  if (host) params.set("ref_entry_host", host);
+  if (host && host.toLowerCase() !== "unknown-host") {
+    params.set("ref_entry_host", host);
+  }
   return params.toString();
 }
 

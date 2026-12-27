@@ -126,4 +126,47 @@ describe("SR-REFERRAL-001: referral embed fallback entry resolution", () => {
     const url = new URL(entry!.url);
     expect(url.searchParams.has("ref_entry_host")).toBe(false);
   });
+
+  it.each([
+    "unknown-host",
+    "UNKNOWN-HOST",
+    "   ",
+    "not a host",
+    "https://partner.example/path",
+    "user:pass@partner.example",
+  ])("omits ref_entry_host for placeholder or invalid host '%s'", (badHost) => {
+    process.env.REFERRAL_EMBED_STANDALONE_URL =
+      "https://ride.drts.com.tw/login";
+
+    const entry = resolveStandaloneFallbackEntry({
+      entrySlug: "yuhe-residence",
+      entryHost: badHost,
+      currentHost: "refer.smarttransport.tw",
+    });
+
+    expect(entry).not.toBeNull();
+    const url = new URL(entry!.url);
+    expect(url.searchParams.get("ref_source")).toBe("referral_embed_fallback");
+    expect(url.searchParams.get("ref_entry_slug")).toBe("yuhe-residence");
+    expect(url.searchParams.has("ref_entry_host")).toBe(false);
+  });
+
+  it.each([
+    ["localhost:37519", "localhost:37519"],
+    ["App.Fabrikam-Living.Example", "app.fabrikam-living.example"],
+    ["  https://App.Fabrikam-Living.Example  ", "app.fabrikam-living.example"],
+  ])("normalizes valid entry host '%s' to '%s'", (rawHost, expectedHost) => {
+    process.env.REFERRAL_EMBED_STANDALONE_URL =
+      "https://ride.drts.com.tw/login";
+
+    const entry = resolveStandaloneFallbackEntry({
+      entrySlug: "yuhe-residence",
+      entryHost: rawHost,
+      currentHost: "refer.smarttransport.tw",
+    });
+
+    expect(entry).not.toBeNull();
+    const url = new URL(entry!.url);
+    expect(url.searchParams.get("ref_entry_host")).toBe(expectedHost);
+  });
 });
