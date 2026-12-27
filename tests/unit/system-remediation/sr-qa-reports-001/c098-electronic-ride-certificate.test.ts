@@ -1,7 +1,7 @@
 import { createRequire } from "node:module";
 import { dirname } from "node:path";
 
-import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
+import { getDocument, OPS } from "pdfjs-dist/legacy/build/pdf.mjs";
 import { describe, expect, it, vi } from "vitest";
 
 import { ApiRequestError } from "../../../../apps/api/src/common/api-envelope";
@@ -104,7 +104,7 @@ describe("C098: 多元計程車電子證明 HTML/PDF 渲染與下載驗收", () 
     expect(html).toContain("本文件由已保存的 canonical 電子乘車證明紀錄產生。");
   });
 
-  it("專屬渲染器產製真 PDF-1.7 格式證明檔，內含 MSung-Light CJK CIDFont 與 XMP 中繼資料", () => {
+  it("專屬渲染器產製真 PDF-1.7 格式證明檔，內嵌中文字型、備援字型與 XMP 中繼資料", () => {
     const artifact = renderCertificateArtifact(mockCertificateView, "pdf");
 
     expect(artifact.contentType).toBe("application/pdf");
@@ -115,7 +115,11 @@ describe("C098: 多元計程車電子證明 HTML/PDF 渲染與下載驗收", () 
     expect(pdfHeader).toContain("%PDF-1.7");
 
     const pdfString = pdfBuffer.toString("binary");
-    // 驗證內嵌 CJK CIDFont 定義
+    // 驗證字型程式已嵌入檔案，紙面不靠閱讀器自備的字型
+    expect(pdfString).toMatch(/\/FontName \/[A-Z]{6}\+NotoSansCJKtc-Regular /);
+    expect(pdfString).toContain("/FontFile3 7 0 R");
+    expect(pdfString).toContain("/Subtype /CIDFontType0C");
+    // 驗證封裝字型沒有的字所用的備援字型
     expect(pdfString).toContain("/BaseFont /MSung-Light");
     expect(pdfString).toContain("/Encoding /UniCNS-UTF16-H");
     expect(pdfString).toContain("/CIDFontType0");
@@ -183,12 +187,22 @@ describe("C098: 多元計程車電子證明 HTML/PDF 渲染與下載驗收", () 
 const PAGE = { width: 595, height: 842, left: 44, top: 800, bottom: 42 };
 const LINE_HEIGHT = 15;
 const LINES_PER_PAGE = 51;
-/** 字型未宣告寬度，每個字都佔預設的一個全形字寬（10pt）。 */
+/** 每行可放的全形字數（每字 10pt）。 */
 const GLYPHS_PER_LINE = 50;
-/** 證明使用 Adobe 預定義編碼，PDF.js 需要自帶的對照表才能讀出文字。 */
 const PDFJS_ROOT = dirname(
   createRequire(import.meta.url).resolve("pdfjs-dist/package.json"),
 );
+/** PDF.js 在 Node 畫頁面時使用的同一個畫布套件。 */
+const { createCanvas } = createRequire(`${PDFJS_ROOT}/package.json`)(
+  "@napi-rs/canvas",
+) as {
+  createCanvas(
+    width: number,
+    height: number,
+  ): {
+    getContext(kind: "2d"): CanvasRenderingContext2D;
+  };
+};
 
 interface VisibleLine {
   page: number;
@@ -198,22 +212,29 @@ interface VisibleLine {
   text: string;
 }
 
-/** 以 PDF.js 讀出紙面看得到的文字；落在頁面外的字形不會出現在結果裡。 */
-async function readVisibleLines(pdf: Buffer) {
-  const task = getDocument({
+/** 不提供系統字型，等同閱讀器沒有任何中文字型。 */
+function openPdf(pdf: Buffer) {
+  return getDocument({
     data: new Uint8Array(pdf),
     cMapUrl: `${PDFJS_ROOT}/cmaps/`,
     cMapPacked: true,
     useSystemFonts: false,
     disableFontFace: true,
   });
+}
+
+/** 以 PDF.js 讀出紙面看得到的文字；落在頁面外的字形不會出現在結果裡。 */
+async function readVisibleLines(pdf: Buffer) {
+  const task = openPdf(pdf);
   try {
     const document = await task.promise;
     const lines: VisibleLine[] = [];
     for (let number = 1; number <= document.numPages; number += 1) {
       const page = await document.getPage(number);
       expect(page.view).toEqual([0, 0, PAGE.width, PAGE.height]);
-      for (const item of (await page.getTextContent()).items) {
+      for (const item of (
+        await page.getTextContent({ disableNormalization: true })
+      ).items) {
         if (!("str" in item) || item.width === 0) continue;
         const [left, y] = [
           Number(item.transform[4]),
@@ -237,9 +258,83 @@ async function readVisibleLines(pdf: Buffer) {
   }
 }
 
-/** PDF.js 依 Adobe-CNS1 對照表把遮碼圓點讀成同形的 U+2027；空白不影響可見內容。 */
+interface DrawnCharacter {
+  char: string;
+  line: number;
+  /** 這個字所在格子裡，深色像素的相對位置；空字串表示紙上是空白。 */
+  ink: string;
+}
+
+/** 以 PDF.js 把每一頁畫成點陣圖，逐字取出紙上的墨點。 */
+async function readDrawnCharacters(pdf: Buffer) {
+  const SCALE = 2;
+  const task = openPdf(pdf);
+  try {
+    const document = await task.promise;
+    const drawn: DrawnCharacter[] = [];
+    let line = 0;
+    for (let number = 1; number <= document.numPages; number += 1) {
+      const page = await document.getPage(number);
+      const viewport = page.getViewport({ scale: SCALE });
+      const canvas = createCanvas(viewport.width, viewport.height);
+      const context = canvas.getContext("2d");
+      await page.render({ canvas: null, canvasContext: context, viewport })
+        .promise;
+      const pixels = context.getImageData(
+        0,
+        0,
+        viewport.width,
+        viewport.height,
+      ).data;
+      const { fnArray, argsArray } = await page.getOperatorList();
+      let [x, y, leading, size] = [0, 0, 0, 0];
+      fnArray.forEach((operator, index) => {
+        const args = argsArray[index];
+        if (operator === OPS.moveText) [x, y] = args;
+        if (operator === OPS.setLeading) leading = args[0];
+        if (operator === OPS.setFont) size = args[1];
+        if (operator === OPS.nextLine) {
+          [x, y] = [PAGE.left, y - leading];
+          line += 1;
+        }
+        if (operator !== OPS.showText) return;
+        for (const glyph of args[0]) {
+          const width = (glyph.width * size) / 1000;
+          const ink: string[] = [];
+          const top = Math.round((PAGE.height - y - 9.5) * SCALE);
+          const left = Math.round(x * SCALE);
+          for (let row = 0; row < 12.5 * SCALE; row += 1) {
+            for (let column = 0; column < width * SCALE; column += 1) {
+              const offset = ((top + row) * viewport.width + left + column) * 4;
+              if (pixels[offset]! < 160) ink.push(`${row},${column}`);
+            }
+          }
+          drawn.push({ char: glyph.unicode, line, ink: ink.join(" ") });
+          x += width;
+        }
+      });
+    }
+    return drawn;
+  } finally {
+    await task.destroy();
+  }
+}
+
+/** 每個非空白字在紙上都有墨點，且依序就是 HTML 的完整內容。 */
+async function expectFullyDrawn(view: CertificateSupportView) {
+  const drawn = (
+    await readDrawnCharacters(renderCertificateArtifact(view, "pdf").buffer)
+  ).filter(({ char }) => compact(char) !== "");
+  expect(drawn.filter(({ ink }) => ink === "")).toEqual([]);
+  expect(drawn.map(({ char }) => char).join("")).toBe(
+    compact(expectedRows(view).join("")),
+  );
+  return drawn;
+}
+
+/** 空白不影響可見內容。 */
 function compact(text: string) {
-  return text.replace(/\s+/g, "").replaceAll("\u2027", "•");
+  return text.replace(/\s+/g, "");
 }
 
 /** 證明上應有的每一列，直接取自同一份證明的 HTML 檔。 */
@@ -288,7 +383,6 @@ async function expectFullyVisible(view: CertificateSupportView) {
   expect(compact(visible.lines.map((line) => line.text).join(""))).toBe(
     compact(expected.join("")),
   );
-  expect(writtenLines(pdf).join("")).toBe(expected.join(""));
   return { ...visible, pdf };
 }
 
@@ -320,16 +414,31 @@ const completeCertificateView: CertificateSupportView = {
   },
 };
 
-describe("C098: PDF 紙面上的完整內容", () => {
+// 每項都要把頁面畫成點陣圖，忙碌的機器上可能超過預設的 5 秒。
+describe("C098: PDF 紙面上的完整內容", { timeout: 30_000 }, () => {
   it("訂單與行程兩個完整 UUID 都在紙內，且各自沒有被拆開", async () => {
-    const { pageCount, lines } = await expectFullyVisible(
+    const { pageCount, lines, pdf } = await expectFullyVisible(
       completeCertificateView,
+    );
+    await expectFullyDrawn(completeCertificateView);
+    expect(writtenLines(pdf).join("")).toBe(
+      expectedRows(completeCertificateView).join(""),
     );
 
     expect(pageCount).toBe(1);
     for (const id of [ORDER_UUID, TRIP_UUID]) {
       expect(lines.filter((line) => line.text.includes(id))).toHaveLength(1);
     }
+  });
+
+  it("行末放不下的編號整個移到下一行，不從中間切開", async () => {
+    const id = "c3f8a1d2-5b6e-4f70-9a81-2d4c6e8f0b13";
+    const { lines } = await expectFullyVisible({
+      ...completeCertificateView,
+      routeSummary: `${"甲".repeat(40)} ${id}`,
+    });
+
+    expect(lines.filter((line) => line.text === id)).toHaveLength(1);
   });
 
   it("中英文長欄位換行並跨頁，每欄依序完整，頁樹與交叉參照正確", async () => {
@@ -342,7 +451,7 @@ describe("C098: PDF 紙面上的完整內容", () => {
         "新北市淡水區合成街８８號綜合醫療服務大樓復健科專用接送停靠處",
       ]
         .join(" → ")
-        .repeat(8),
+        .repeat(24),
       consumerServicePhone: "02-2944-0985 轉 12345 合成客服中心 ".repeat(5),
       e04Snapshot: {
         ...completeCertificateView.e04Snapshot!,
@@ -387,36 +496,117 @@ describe("C098: PDF 紙面上的完整內容", () => {
       routeSummary: "合".repeat(130),
     });
 
-    expect(Math.max(...lines.map((line) => line.text.length))).toBe(
-      GLYPHS_PER_LINE,
+    expect(
+      Math.max(...lines.map((line) => line.text.replace(/[^合]/g, "").length)),
+    ).toBe(GLYPHS_PER_LINE);
+  });
+
+  it("罕用字「𠮷」在紙上印出原字，不是空白、方框或「吉」", async () => {
+    const routes = ["𠮷祥路1號 → 站前2號", "吉祥路1號 → 站前2號", "\uE123祥路"];
+    const [rare, common, box] = await Promise.all(
+      routes.map(async (routeSummary, index) => {
+        const view = { ...completeCertificateView, routeSummary };
+        const drawn =
+          index === 0
+            ? await expectFullyDrawn(view)
+            : await readDrawnCharacters(
+                renderCertificateArtifact(view, "pdf").buffer,
+              );
+        // 路線的第一個字不會出現在其他欄位。
+        const first = drawn.findIndex(
+          ({ char }) => char === Array.from(routeSummary)[0],
+        );
+        return { first: drawn[first]!, next: drawn[first + 1]! };
+      }),
     );
+
+    expect(rare!.first.char).toBe("𠮷");
+    expect(rare!.next.char).toBe("祥");
+    expect(box!.first.ink).not.toBe("");
+    expect(rare!.first.ink).not.toBe(common!.first.ink);
+    expect(rare!.first.ink).not.toBe(box!.first.ink);
+    expect(rare!.next).toEqual(common!.next);
   });
 
   it.each([0, 1])(
-    "罕用字與組合字不會從字的中間切開（起點偏移 %i）",
-    (offset) => {
+    "罕用字與組合字換行時字形完整，不會從字的中間切開（起點偏移 %i）",
+    async (offset) => {
       const view: CertificateSupportView = {
         ...completeCertificateView,
-        routeSummary: `${"X".repeat(offset)}${"𠮷".repeat(60)}${"e\u0301".repeat(60)}`,
+        routeSummary: `${"甲".repeat(offset)}${"𠮷祥".repeat(60)}${"e\u0301".repeat(90)}`,
       };
-      const lines = writtenLines(renderCertificateArtifact(view, "pdf").buffer);
+      await expectFullyVisible(view);
+      const drawn = await expectFullyDrawn(view);
 
-      for (const line of lines) {
-        expect(Array.from(line).length).toBeLessThanOrEqual(GLYPHS_PER_LINE);
-        expect(line).not.toMatch(/\p{Cs}|^\p{M}/u);
-      }
-      expect(lines.join("")).toBe(expectedRows(view).join(""));
+      expect(drawn.filter(({ char }) => char === "𠮷")).toHaveLength(60);
+      // 兩個偏移分別讓「𠮷」落在行首與行尾。
+      const edges = drawn.filter(
+        ({ char, line }, index) =>
+          char === "𠮷" && drawn[offset ? index + 1 : index - 1]!.line !== line,
+      );
+      expect(edges.length).toBeGreaterThan(0);
+      // 組合符號必須和它的主字在同一行。
+      const accents = drawn.flatMap(({ char, line }, index) =>
+        /\p{M}/u.test(char) ? [{ line, base: drawn[index - 1]!.line }] : [],
+      );
+      expect(accents).toHaveLength(90);
+      expect(accents.filter(({ line, base }) => line !== base)).toEqual([]);
     },
   );
+
+  it("字型內共用字形的不同文字都各自印出", async () => {
+    await expectFullyDrawn({
+      ...completeCertificateView,
+      routeSummary: "香\u2FB9路 → 立\u2F74街・合成•車站",
+    });
+  });
+
+  it("欄位內的換行與隱形字元不會印成方框，也不會吃掉旁邊的字", async () => {
+    const drawn = await readDrawnCharacters(
+      renderCertificateArtifact(
+        {
+          ...completeCertificateView,
+          routeSummary: "上車\r\n地址\u200B一\uFEFF → 下車\t地址二",
+        },
+        "pdf",
+      ).buffer,
+    );
+
+    const hidden = drawn.filter(({ char }) => /[\p{Cc}\p{Cf}]/u.test(char));
+    expect(hidden).toHaveLength(5);
+    expect(hidden.filter(({ ink }) => ink !== "")).toEqual([]);
+    expect(drawn.map(({ char }) => char).join("")).toContain(
+      "上車\r\n地址\u200B一\uFEFF → 下車\t地址二",
+    );
+  });
+
+  it("封裝字型沒有的字在紙上附上 Unicode 編號，不會無聲消失", async () => {
+    const view: CertificateSupportView = {
+      ...completeCertificateView,
+      routeSummary: "番仔𧃽12號 → 𪹚龍路 造\uE123字 ≒3公里",
+    };
+    const pdf = renderCertificateArtifact(view, "pdf").buffer;
+    const drawn = await readDrawnCharacters(pdf);
+
+    expect(drawn.map(({ char }) => char).join("")).toContain(
+      "番仔𧃽[U+270FD]12號 → 𪹚[U+2AE5A]龍路 造\uE123[U+E123]字 ≒[U+2252]3公里",
+    );
+    // 只有交給閱讀器自備字型的「≒」可能沒有墨點，它的編號仍印在紙上。
+    expect(
+      drawn.filter(({ char, ink }) => compact(char) !== "" && ink === ""),
+    ).toMatchObject([{ char: "≒" }]);
+    expect(pdf.toString("utf8")).toContain(
+      `drts:routeSummary="${view.routeSummary}"`,
+    );
+  });
 
   it("內容恰好填滿一頁時不多出空白頁，多一行才換到第二頁", async () => {
     const base = await expectFullyVisible({
       ...completeCertificateView,
       routeSummary: "甲",
     });
-    const full =
-      GLYPHS_PER_LINE * (LINES_PER_PAGE - base.lines.length + 1) -
-      "路線: ".length;
+    // 欄名「路線: 」佔去第一行兩個全形字的位置。
+    const full = GLYPHS_PER_LINE * (LINES_PER_PAGE - base.lines.length + 1) - 2;
 
     const exact = await expectFullyVisible({
       ...completeCertificateView,

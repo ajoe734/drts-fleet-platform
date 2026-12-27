@@ -759,8 +759,8 @@ describe("captured E04 downstream mapping and authorized downloads (SQL fixtures
       ...(row.record as Record<string, unknown>),
       tripId,
       routeSummary:
-        "合成縣合成市中央路一段七號轉運站東側候車區 → Synthetic Library Accessible Entrance No. 12".repeat(
-          20,
+        "合成縣合成市𠮷祥路一段七號轉運站東側候車區 → Synthetic Library Accessible Entrance No. 12".repeat(
+          40,
         ),
       e04Snapshot: {
         ...structuredClone(capture),
@@ -1057,12 +1057,11 @@ async function visiblePdfPages(bytes: Buffer): Promise<string[]> {
   }
 }
 
-/** Ignores spacing, HTML escaping, and the look-alike code PDF.js gives "•". */
+/** Ignores spacing and HTML escaping. */
 function compactVisible(text: string): string {
   return text
     .replaceAll("&lt;", "<")
     .replaceAll("&gt;", ">")
-    .replaceAll("\u2027", "•")
     .replace(/\s+/g, "");
 }
 
