@@ -24,6 +24,7 @@ import { getServerLocale } from "@/lib/server-locale";
 import {
   type Locale,
   type TranslationKey,
+  loginErrorMessage,
   t as translate,
 } from "@/lib/translations";
 
@@ -75,10 +76,14 @@ const GATE_ROUTE: Record<EnterpriseGateKind, string> = {
 
 export async function EnterpriseGatePage({
   kind,
+  loginError,
 }: {
   kind: EnterpriseGateKind;
+  /** `?error=` from a failed sign-in; explained in words, never echoed. */
+  loginError?: string | string[] | undefined;
 }) {
   const locale = await getServerLocale();
+  const errorMessage = loginErrorMessage(loginError, locale);
   const gate = getEnterpriseGate(kind, locale);
   const { icon, tone } = GATE_ICON[kind];
   const toneFg =
@@ -113,6 +118,11 @@ export async function EnterpriseGatePage({
             {gate.subtitle}
           </EPill>
         </div>
+        {errorMessage ? (
+          <div role="alert" style={{ marginTop: 16 }}>
+            <EBanner t={t} tone="danger" body={errorMessage} />
+          </div>
+        ) : null}
         <div
           style={{
             marginTop: 16,

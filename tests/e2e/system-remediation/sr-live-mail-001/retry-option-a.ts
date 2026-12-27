@@ -46,6 +46,65 @@ export const retryTestSources = [
   },
 ] as const;
 
+const retryEvidenceStages = [
+  "permanent_failure",
+  "historical_tests",
+  "historical_log",
+  "service_revision",
+  "scheduler_log",
+  "request_log",
+  "retry_evidence_failed",
+] as const;
+type RetryEvidenceStage = (typeof retryEvidenceStages)[number];
+const retryFailureReasons = [
+  "evidence_rejected",
+  "permission_denied",
+  "read_failed",
+] as const;
+type RetryFailureReason = (typeof retryFailureReasons)[number];
+
+/** Only these fixed codes leave this module. Command output, stderr and
+ * assertion text can carry upstream messages, addresses or tokens. */
+export class RetryEvidenceError extends Error {
+  readonly stage: RetryEvidenceStage;
+  readonly reason: RetryFailureReason;
+
+  constructor(stage: unknown, reason: unknown) {
+    const safeStage =
+      retryEvidenceStages.find((known) => known === stage) ??
+      "retry_evidence_failed";
+    const safeReason =
+      retryFailureReasons.find((known) => known === reason) ?? "read_failed";
+    super(
+      `Retry evidence check failed; stage=${safeStage}; reason=${safeReason}.`,
+    );
+    this.stage = safeStage;
+    this.reason = safeReason;
+  }
+}
+
+function failureReason(error: unknown): RetryFailureReason {
+  if (error instanceof assert.AssertionError) return "evidence_rejected";
+  const stderr = (error as { stderr?: unknown } | null)?.stderr;
+  return typeof stderr === "string" &&
+    /PERMISSION_DENIED|does not have permission|Resource not accessible by integration/.test(
+      stderr,
+    )
+    ? "permission_denied"
+    : "read_failed";
+}
+
+async function atStage<T>(
+  stage: RetryEvidenceStage,
+  check: () => T | Promise<T>,
+): Promise<T> {
+  try {
+    return await check();
+  } catch (error) {
+    throw new RetryEvidenceError(stage, failureReason(error));
+  }
+}
+
 type Command = (file: string, args: string[]) => Promise<string>;
 const command: Command = async (file, args) => {
   const { stdout } = await promisify(execFile)(file, args, {
@@ -111,6 +170,177 @@ export function verifiedRunLogs(
   }));
 }
 
+async function verifyHistoricalTests(config: MailRunnerConfig, run: Command) {
+  const tests = [];
+  for (const source of retryTestSources) {
+    await atStage("historical_tests", async () => {
+      // GitHub squash merges do not retain the reviewed head as an ancestor.
+      // Verify the immutable PR mapping, then the actual merge ancestry.
+      const pull = JSON.parse(
+        await run("gh", ["api", `repos/${repository}/pulls/${source.pr}`]),
+      );
+      assert(
+        pull.merged === true &&
+          pull.head?.sha === source.sha &&
+          pull.merge_commit_sha === source.merge &&
+          pull.base?.ref === "dev",
+        "Dependency reviewed head does not match its merged PR",
+      );
+      await run("git", [
+        "merge-base",
+        "--is-ancestor",
+        source.merge,
+        config.candidateSha,
+      ]);
+      const metadata = JSON.parse(
+        await run("gh", [
+          "api",
+          `repos/${repository}/actions/runs/${source.run}`,
+        ]),
+      );
+      assert(
+        metadata.head_sha === source.sha &&
+          metadata.status === "completed" &&
+          metadata.conclusion === "success",
+        "Dependency candidate CI is not successful",
+      );
+      const job = JSON.parse(
+        await run("gh", [
+          "api",
+          `repos/${repository}/actions/jobs/${source.job}`,
+        ]),
+      );
+      assert(
+        job.run_id === source.run &&
+          job.head_sha === source.sha &&
+          job.status === "completed" &&
+          job.conclusion === "success",
+        "Dependency test job mismatch",
+      );
+    });
+    const suites = await atStage("historical_log", async () =>
+      // gh >= 2.97.0 exits 1 with no output when a response holds terminal
+      // escape sequences, and every Actions job log does. The log is parsed,
+      // not shown.
+      verifiedTestLog(
+        await run("gh", [
+          "api",
+          `repos/${repository}/actions/jobs/${source.job}/logs`,
+          "--allow-escape-sequences",
+        ]),
+        source.suites,
+      ),
+    );
+    tests.push({
+      candidate_sha: source.sha,
+      merge_sha: source.merge,
+      job_url: `https://github.com/${repository}/actions/runs/${source.run}/job/${source.job}`,
+      pr_url: `https://github.com/${repository}/pull/${source.pr}`,
+      suites,
+    });
+  }
+  return tests;
+}
+export type HistoricalRetryTests = Awaited<
+  ReturnType<typeof verifyHistoricalTests>
+>;
+
+/** Reads the current revision and its recent drains; never reuse a result. */
+async function readLiveDrains(config: MailRunnerConfig, run: Command) {
+  const cloud = async (...args: string[]) =>
+    JSON.parse(
+      await run("gcloud", [...args, `--project=${project}`, "--format=json"]),
+    );
+  const { revision, created } = await atStage("service_revision", async () => {
+    const service = await cloud(
+      "run",
+      "services",
+      "describe",
+      "drts-dev-api",
+      `--region=${region}`,
+    );
+    const traffic = service.status?.traffic;
+    assert(
+      Array.isArray(traffic) &&
+        traffic.length === 1 &&
+        traffic[0].percent === 100,
+      "Ambiguous retry target revision",
+    );
+    const revision = traffic[0].revisionName;
+    assert(
+      typeof revision === "string" &&
+        /^drts-dev-api-[a-z0-9-]+$/.test(revision),
+      "Invalid revision",
+    );
+    const deployment = await cloud(
+      "run",
+      "revisions",
+      "describe",
+      revision,
+      `--region=${region}`,
+    );
+    const environment = deployment.spec?.containers?.[0]?.env;
+    assert(
+      Array.isArray(environment) &&
+        environment.some(
+          (entry: { name: string; value?: string }) =>
+            entry.name === "DRTS_CANDIDATE_SHA" &&
+            entry.value === config.candidateSha,
+        ),
+      "Retry revision candidate mismatch",
+    );
+    const created = Date.parse(deployment.metadata?.creationTimestamp);
+    assert(Number.isFinite(created), "Missing revision creation time");
+    return { revision, created };
+  });
+  const end = new Date().toISOString();
+  const start = new Date(
+    Math.max(created, Date.parse(end) - 15 * 60_000),
+  ).toISOString();
+  const window = `timestamp>="${start}" AND timestamp<="${end}"`;
+  const scheduler = await atStage("scheduler_log", async () =>
+    schedulerCorroboration(
+      await cloud(
+        "logging",
+        "read",
+        `resource.type="cloud_scheduler_job" AND resource.labels.job_id="drts-dev-mail-outbox-drain" AND ${window}`,
+        "--limit=100",
+      ),
+      start,
+      end,
+    ),
+  );
+  const requests = await atStage("request_log", async () =>
+    verifiedRunLogs(
+      await cloud(
+        "logging",
+        "read",
+        `resource.type="cloud_run_revision" AND resource.labels.revision_name="${revision}" AND httpRequest.status=201 AND ${window}`,
+        "--limit=1000",
+      ),
+      revision,
+      config.apiOrigin,
+      start,
+      end,
+    ),
+  );
+  return { start, end, scheduler, requests };
+}
+
+/** Every option A check that needs no delivery ID. Run it before anything
+ * revokes, resends or mails, so unreadable evidence costs nothing. All commands
+ * are read-only. Only the immutable historical tests are returned for reuse;
+ * observeDisclosedRetry reads the live Scheduler and Cloud Run logs again.
+ */
+export async function preflightDisclosedRetry(
+  config: MailRunnerConfig,
+  run: Command = command,
+): Promise<HistoricalRetryTests> {
+  const tests = await verifyHistoricalTests(config, run);
+  await readLiveDrains(config, run);
+  return tests;
+}
+
 /** User option A, 2026-10-05: historical tests + live scheduler availability +
  * live permanent-failure tracking. This deliberately does NOT prove a live
  * retryable SMTP failure. All commands are read-only; there is no drain call.
@@ -119,156 +349,39 @@ export async function observeDisclosedRetry(
   config: MailRunnerConfig,
   negativeId: string,
   negative: DeliveryReceipt,
+  tests: HistoricalRetryTests,
   recorder: UatEvidenceRecorder,
   run: Command = command,
 ) {
-  assert(
-    /^[a-f0-9-]{36}$/.test(negativeId),
-    "Invalid permanent failure delivery ID",
-  );
-  const attempts = negative.readback?.attempts;
-  assert(
-    negative.status === "failed" &&
-      !negative.providerMessageId &&
-      negative.errorCode === "SMTP_RECIPIENT_NOT_ALLOWLISTED" &&
-      negative.readback?.delivery_id === negativeId &&
-      negative.readback?.tenant_id === config.tenantId &&
-      Array.isArray(attempts) &&
-      attempts.length === 1 &&
-      attempts[0].outcome === "failed" &&
-      attempts[0].retryable === false &&
-      attempts[0].error_code === "SMTP_RECIPIENT_NOT_ALLOWLISTED" &&
-      attempts[0].acknowledgement === null,
-    "Missing durable non-retryable live failure",
-  );
-
-  const tests = [];
-  for (const source of retryTestSources) {
-    // GitHub squash merges do not retain the reviewed head as an ancestor.
-    // Verify the immutable PR mapping, then the actual merge ancestry.
-    const pull = JSON.parse(
-      await run("gh", ["api", `repos/${repository}/pulls/${source.pr}`]),
-    );
+  await atStage("permanent_failure", () => {
     assert(
-      pull.merged === true &&
-        pull.head?.sha === source.sha &&
-        pull.merge_commit_sha === source.merge &&
-        pull.base?.ref === "dev",
-      "Dependency reviewed head does not match its merged PR",
+      /^[a-f0-9-]{36}$/.test(negativeId),
+      "Invalid permanent failure delivery ID",
     );
-    await run("git", [
-      "merge-base",
-      "--is-ancestor",
-      source.merge,
-      config.candidateSha,
-    ]);
-    const metadata = JSON.parse(
-      await run("gh", [
-        "api",
-        `repos/${repository}/actions/runs/${source.run}`,
-      ]),
-    );
+    const attempts = negative.readback?.attempts;
     assert(
-      metadata.head_sha === source.sha &&
-        metadata.status === "completed" &&
-        metadata.conclusion === "success",
-      "Dependency candidate CI is not successful",
+      negative.status === "failed" &&
+        !negative.providerMessageId &&
+        negative.errorCode === "SMTP_RECIPIENT_NOT_ALLOWLISTED" &&
+        negative.readback?.delivery_id === negativeId &&
+        negative.readback?.tenant_id === config.tenantId &&
+        Array.isArray(attempts) &&
+        attempts.length === 1 &&
+        attempts[0].outcome === "failed" &&
+        attempts[0].retryable === false &&
+        attempts[0].error_code === "SMTP_RECIPIENT_NOT_ALLOWLISTED" &&
+        attempts[0].acknowledgement === null,
+      "Missing durable non-retryable live failure",
     );
-    const job = JSON.parse(
-      await run("gh", [
-        "api",
-        `repos/${repository}/actions/jobs/${source.job}`,
-      ]),
-    );
-    assert(
-      job.run_id === source.run &&
-        job.head_sha === source.sha &&
-        job.status === "completed" &&
-        job.conclusion === "success",
-      "Dependency test job mismatch",
-    );
-    const log = await run("gh", [
-      "api",
-      `repos/${repository}/actions/jobs/${source.job}/logs`,
-    ]);
-    tests.push({
-      candidate_sha: source.sha,
-      merge_sha: source.merge,
-      job_url: `https://github.com/${repository}/actions/runs/${source.run}/job/${source.job}`,
-      pr_url: `https://github.com/${repository}/pull/${source.pr}`,
-      suites: verifiedTestLog(log, source.suites),
-    });
-  }
-
-  const cloud = async (...args: string[]) =>
-    JSON.parse(
-      await run("gcloud", [...args, `--project=${project}`, "--format=json"]),
-    );
-  const service = await cloud(
-    "run",
-    "services",
-    "describe",
-    "drts-dev-api",
-    `--region=${region}`,
-  );
-  const traffic = service.status?.traffic;
-  assert(
-    Array.isArray(traffic) &&
-      traffic.length === 1 &&
-      traffic[0].percent === 100,
-    "Ambiguous retry target revision",
-  );
-  const revision = traffic[0].revisionName;
-  assert(
-    typeof revision === "string" && /^drts-dev-api-[a-z0-9-]+$/.test(revision),
-    "Invalid revision",
-  );
-  const deployment = await cloud(
-    "run",
-    "revisions",
-    "describe",
-    revision,
-    `--region=${region}`,
-  );
-  const environment = deployment.spec?.containers?.[0]?.env;
-  assert(
-    Array.isArray(environment) &&
-      environment.some(
-        (entry: { name: string; value?: string }) =>
-          entry.name === "DRTS_CANDIDATE_SHA" &&
-          entry.value === config.candidateSha,
-      ),
-    "Retry revision candidate mismatch",
-  );
-  const created = Date.parse(deployment.metadata?.creationTimestamp);
-  assert(Number.isFinite(created), "Missing revision creation time");
-  const end = new Date().toISOString();
-  const start = new Date(
-    Math.max(created, Date.parse(end) - 15 * 60_000),
-  ).toISOString();
-  const window = `timestamp>="${start}" AND timestamp<="${end}"`;
-  const scheduler = schedulerCorroboration(
-    await cloud(
-      "logging",
-      "read",
-      `resource.type="cloud_scheduler_job" AND resource.labels.job_id="drts-dev-mail-outbox-drain" AND ${window}`,
-      "--limit=100",
+  });
+  await atStage("historical_tests", () =>
+    assert.deepEqual(
+      tests.map((test) => test.merge_sha),
+      retryTestSources.map((source) => source.merge),
+      "Missing preflighted dependency tests",
     ),
-    start,
-    end,
   );
-  const requests = verifiedRunLogs(
-    await cloud(
-      "logging",
-      "read",
-      `resource.type="cloud_run_revision" AND resource.labels.revision_name="${revision}" AND httpRequest.status=201 AND ${window}`,
-      "--limit=1000",
-    ),
-    revision,
-    config.apiOrigin,
-    start,
-    end,
-  );
+  const { start, end, scheduler, requests } = await readLiveDrains(config, run);
   recorder.recordResourceId("retry_option_a", negativeId, {
     candidate_sha: config.candidateSha,
     mode: "historical_tests_plus_live_scheduler",

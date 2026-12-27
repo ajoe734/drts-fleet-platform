@@ -3,6 +3,7 @@ import {
   clearDriverJobsSnapshot,
   setDriverJobsCacheSession,
 } from "./driver-jobs-cache";
+import { driverClientOptions } from "./driver-fetch";
 /**
  * Driver App API client factory and token lifecycle authority.
  *
@@ -98,7 +99,7 @@ export const driverStorage = {
   },
 };
 
-const publicClient = createPublicClient(API_URL);
+const publicClient = createPublicClient(API_URL, driverClientOptions);
 
 let client: ApiClient | null = null;
 let driverClientProxy: ApiClient | null = null;
@@ -177,9 +178,13 @@ function applySession(
   }
   provisionedSession = session;
   client = session
-    ? createDriverBearerClient(API_URL, session.accessToken)
+    ? createDriverBearerClient(
+        API_URL,
+        session.accessToken,
+        driverClientOptions,
+      )
     : DEV_DRIVER_ID
-      ? createDriverClient(API_URL, DEV_DRIVER_ID)
+      ? createDriverClient(API_URL, DEV_DRIVER_ID, driverClientOptions)
       : null;
   setDriverLocaleOwner(nextDriverId);
   setDriverJobsCacheSession(nextDriverId, options);
@@ -940,7 +945,11 @@ export async function revokeDriverDeviceBinding(): Promise<void> {
 
   try {
     const session = provisionedSession;
-    const bearerClient = createDriverBearerClient(API_URL, session.accessToken);
+    const bearerClient = createDriverBearerClient(
+      API_URL,
+      session.accessToken,
+      driverClientOptions,
+    );
     await bearerClient.revokeDriverDeviceBinding({
       bindingId: session.bindingId,
       deviceId: session.deviceId,

@@ -26,7 +26,7 @@ const failedPayment = {
     {
       action: "retry_capture",
       enabled: false,
-      disabledReasonCode: "payment_recovery_command_pending",
+      disabledReasonCode: "payment_recapture_policy_not_approved",
       riskLevel: "medium",
     },
   ],
@@ -100,8 +100,11 @@ test("covers loading, audit timeline, safe reference, and failed state", async (
   await expect(page.getByText(/failed/).first()).toBeVisible();
   await expect(page.getByText(/retry_capture/)).toBeVisible();
   await expect(
-    page.getByText(/payment_recovery_command_pending/),
+    page.getByText(/重新扣款的政策尚未核定|has not been approved/),
   ).toBeVisible();
+  await expect(page.locator("body")).not.toContainText(
+    "payment_recapture_policy_not_approved",
+  );
   await expect(page.locator("body")).not.toContainText("mark_paid");
   await expect(page.locator("body")).not.toContainText(
     "pay_provider_secret_88f2",
@@ -252,7 +255,12 @@ test("executes only an enabled backend descriptor and refreshes authoritative st
   await page.getByRole("button", { name: /retry_capture/ }).click();
 
   await expect(page.getByText(/audit-payment-ui-001/)).toBeVisible();
-  await expect(page.getByText(/payment_recovery_pending/)).toBeVisible();
+  await expect(
+    page.getByText(/已有補救作業正在處理|already being handled/),
+  ).toBeVisible();
+  await expect(page.locator("body")).not.toContainText(
+    "payment_recovery_pending",
+  );
   expect(commandRequests[0]?.idempotencyKey).toBeTruthy();
   expect(commandRequests[0]?.body).toBeNull();
 });

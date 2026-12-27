@@ -1,8 +1,12 @@
+import { spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
+import { fileURLToPath } from "node:url";
 import jwt from "jsonwebtoken";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PassengerJwtService } from "../../../apps/api/src/common/auth/passenger-jwt.service";
+import { deepToSnakeCase } from "../../../apps/api/src/common/snake-case.interceptor";
 import { PassengerAccountService } from "../../../apps/api/src/modules/passenger-app/account/passenger-account.service";
+import { isSupportedNativePassengerOAuthCallbackUri } from "../../../apps/api/src/modules/passenger-app/oauth/oauth-provider.config";
 import { PassengerOAuthController } from "../../../apps/api/src/modules/passenger-app/oauth/passenger-oauth.controller";
 import { PassengerOAuthService } from "../../../apps/api/src/modules/passenger-app/oauth/passenger-oauth.service";
 import { NotificationDeliveryService } from "../../../apps/api/src/modules/notification-delivery/notification-delivery.service";
@@ -280,7 +284,10 @@ describe("GET /passenger-app/auth/providers", () => {
       // Production OTP and notification services decide availability; only
       // persistence and external mail/SMS transports are test boundaries.
       const f = fixture(configuration);
-      expect(f.controller.providers().data).toEqual({ providers: expected });
+      expect(f.controller.providers().data).toEqual({
+        providers: expected,
+        nativeCallbackUris: [],
+      });
       expect(fetch).not.toHaveBeenCalled();
     },
   );
@@ -317,6 +324,223 @@ describe("GET /passenger-app/auth/providers", () => {
       "facebook",
     );
   });
+});
+
+const NATIVE_CALLBACK = "drtspassenger://oauth/callback";
+const NATIVE_CALLBACKS = [
+  "drtspassenger://auth",
+  "drtspassenger://auth/callback",
+  "drtspassenger://oauth",
+  NATIVE_CALLBACK,
+];
+
+describe("native app callbacks reported with the login providers", () => {
+  const PAYMENT_RETURN = "drtspassenger://payment-methods/return";
+  const FACEBOOK_CALLBACK =
+    "https://ride.smarttransport.tw/auth/callback/facebook";
+  const configureFacebook = () => {
+    vi.stubEnv("FACEBOOK_APP_ID", "pax-facebook-app-id");
+    vi.stubEnv("FACEBOOK_APP_SECRET", "pax-facebook-app-secret");
+  };
+  const disableGoogle = () => vi.stubEnv("GOOGLE_OAUTH_CLIENT_SECRET", "");
+  const disableLine = () => vi.stubEnv("LINE_CHANNEL_SECRET", "");
+
+  it.each<[string, () => void, string[], string[]]>([
+    ["nothing is allowed", () => {}, [], []],
+    [
+      "the native callback is not allowed",
+      () => {},
+      [GOOGLE_CALLBACK, LINE_CALLBACK],
+      [],
+    ],
+    ["Google has no HTTPS callback", () => {}, [NATIVE_CALLBACK], []],
+    [
+      "only LINE and Facebook have an HTTPS callback",
+      configureFacebook,
+      [NATIVE_CALLBACK, LINE_CALLBACK, FACEBOOK_CALLBACK],
+      [],
+    ],
+    [
+      "both callbacks are allowed",
+      () => {},
+      [NATIVE_CALLBACK, GOOGLE_CALLBACK],
+      [NATIVE_CALLBACK],
+    ],
+    [
+      "both are allowed for all three providers",
+      configureFacebook,
+      [GOOGLE_CALLBACK, FACEBOOK_CALLBACK, LINE_CALLBACK, NATIVE_CALLBACK],
+      [NATIVE_CALLBACK],
+    ],
+    [
+      "every native callback is allowed, one of them twice",
+      () => {},
+      [...NATIVE_CALLBACKS, NATIVE_CALLBACK, GOOGLE_CALLBACK],
+      NATIVE_CALLBACKS,
+    ],
+    [
+      "LINE is the only provider and needs no HTTPS callback",
+      disableGoogle,
+      [NATIVE_CALLBACK],
+      [NATIVE_CALLBACK],
+    ],
+    [
+      "no provider is configured",
+      () => {
+        disableGoogle();
+        disableLine();
+      },
+      [NATIVE_CALLBACK, GOOGLE_CALLBACK],
+      [],
+    ],
+    [
+      "the other entries are no login callback of the app",
+      disableGoogle,
+      [
+        GOOGLE_CALLBACK,
+        PAYMENT_RETURN,
+        "drtspassenger://auth/callback/extra",
+        "com.googleusercontent.apps.unit:/oauth2redirect",
+        "anotherapp://auth/callback",
+      ],
+      [],
+    ],
+  ])("when %s", async (_label, configure, allowlist, expected) => {
+    configure();
+    vi.stubEnv("OAUTH_REDIRECT_ALLOWLIST", allowlist.join(" , "));
+    const f = fixture();
+    const { providers, nativeCallbackUris } = f.controller.providers().data;
+    expect(nativeCallbackUris).toEqual(expected);
+    expect(f.oauthStore.rows.size).toBe(0);
+
+    // The report must agree with what a login from the app would get.
+    const oauthProviders = providers.filter(
+      (provider) => provider !== "email" && provider !== "phone",
+    );
+    for (const redirectUri of NATIVE_CALLBACKS) {
+      const starts = await Promise.allSettled(
+        oauthProviders.map((provider) =>
+          f.oauth.start(
+            provider,
+            { provider, redirectUri, purpose: "login" },
+            null,
+          ),
+        ),
+      );
+      expect(
+        starts.length > 0 &&
+          starts.every(({ status }) => status === "fulfilled"),
+        redirectUri,
+      ).toBe(expected.includes(redirectUri));
+    }
+    expect(fetch).not.toHaveBeenCalled();
+  });
+});
+
+// The build check runs before install, so it has its own copy of the callback
+// rule and reads the serialized answer. Both run here against the real API code.
+describe("Passenger App build check against this API", () => {
+  const ANSWER_FROM_API = `
+    globalThis.fetch = async (url) =>
+      new Response(
+        new URL(url).pathname === "/health"
+          ? '{"environment":"production"}'
+          : process.env.PROVIDERS_ANSWER,
+      );
+  `;
+  function buildCheck(profile: string, callbackUri: string, answer = "") {
+    const { status, stderr } = spawnSync(
+      process.execPath,
+      [
+        "--import",
+        `data:text/javascript,${encodeURIComponent(ANSWER_FROM_API)}`,
+        fileURLToPath(
+          new URL(
+            "../../../apps/passenger-app/scripts/check-build-connection.mjs",
+            import.meta.url,
+          ),
+        ),
+      ],
+      {
+        env: {
+          NODE_ENV: "test",
+          PROVIDERS_ANSWER: answer,
+          EAS_BUILD_PROFILE: profile,
+          EXPO_PUBLIC_PASSENGER_MODE: "configured",
+          EXPO_PUBLIC_PASSENGER_API_BASE_URL: "https://api.example.invalid",
+          EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI: callbackUri,
+          EXPO_PUBLIC_PASSENGER_TERMS_URL: "https://legal.example.invalid/t",
+          EXPO_PUBLIC_PASSENGER_PRIVACY_URL: "https://legal.example.invalid/p",
+          EXPO_PUBLIC_PASSENGER_TERMS_VERSION: "unit-1",
+          EXPO_PUBLIC_PASSENGER_PRIVACY_VERSION: "unit-1",
+        },
+        encoding: "utf8",
+        timeout: 10_000,
+      },
+    );
+    return { status, stderr };
+  }
+
+  it.each([
+    ...NATIVE_CALLBACKS.map((uri) => [uri, true] as const),
+    ["drtspassenger://payment-methods/return", false],
+    ["drtspassenger://", false],
+    ["drtspassenger://callback", false],
+    ["drtspassenger://auth/", false],
+    ["drtspassenger://auth/callback/", false],
+    ["drtspassenger://auth/callback/extra", false],
+    ["drtspassenger://auth/callback?next=home", false],
+    ["drtspassenger://auth/callback#top", false],
+    ["drtspassenger:///auth/callback", false],
+    ["drtspassenger:auth/callback", false],
+    ["drtspassenger://user@auth/callback", false],
+    ["drtspassenger://auth.example.invalid/callback", false],
+    ["drtspassenger://AUTH/callback", false],
+    ["DRTSPASSENGER://auth/callback", false],
+    ["xdrtspassenger://auth/callback", false],
+    ["anotherapp://auth/callback", false],
+    ["com.googleusercontent.apps.unit:/oauth2redirect", false],
+    [GOOGLE_CALLBACK, false],
+    ["http://localhost:3000/auth/callback/google", false],
+    ["auth/callback", false],
+    [`${NATIVE_CALLBACK},${GOOGLE_CALLBACK}`, false],
+    [`${NATIVE_CALLBACK}\n${NATIVE_CALLBACK}`, false],
+  ] as const)("both sides agree on %j", (callbackUri, supported) => {
+    expect(isSupportedNativePassengerOAuthCallbackUri(callbackUri)).toBe(
+      supported,
+    );
+    const { status, stderr } = buildCheck("configured-preview", callbackUri);
+    expect(status, stderr).toBe(supported ? 0 : 1);
+    if (!supported)
+      expect(stderr).toContain("EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI");
+  });
+
+  it.each<[string, string[], boolean]>([
+    ["both callbacks", [NATIVE_CALLBACK, GOOGLE_CALLBACK], true],
+    ["no native callback", [GOOGLE_CALLBACK, LINE_CALLBACK], false],
+    ["no HTTPS callback for Google", [NATIVE_CALLBACK, LINE_CALLBACK], false],
+    [
+      "another native callback",
+      ["drtspassenger://auth/callback", GOOGLE_CALLBACK],
+      false,
+    ],
+  ])(
+    "a production build follows the API's allowlist with %s",
+    (_label, allowlist, accepted) => {
+      vi.stubEnv("OAUTH_REDIRECT_ALLOWLIST", allowlist.join(","));
+      // AppModule sends every answer through this serializer.
+      const answer = JSON.stringify(
+        deepToSnakeCase(fixture().controller.providers()),
+      );
+      const { status, stderr } = buildCheck(
+        "production",
+        NATIVE_CALLBACK,
+        answer,
+      );
+      expect(status, stderr).toBe(accepted ? 0 : 1);
+      if (!accepted) expect(stderr).toContain("OAUTH_REDIRECT_ALLOWLIST");
+    },
+  );
 });
 
 describe("OAuth start: provider gating, allowlist, link binding", () => {

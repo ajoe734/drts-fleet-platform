@@ -1,3 +1,5 @@
+import type { LocalizedResource } from "../locale-config";
+
 /** zh-TW copy follows canonical p5-account-screens.jsx A-01..A-15. */
 const zhTW = {
   login: "登入智行叫車",
@@ -104,6 +106,7 @@ const zhTW = {
   accountDeletionGoLogin: "前往登入",
   accountDeletionGoAccount: "前往我的帳號",
   accountDeletionSupportHint: "若無法登入帳號或需要人工協助，請致電客服專線：",
+  accountDeletionSupportCall: "聯絡客服",
   accountDeletionClearedTitle: "刪除後會立即清除或停用的資料",
   accountDeletionClearedProfile:
     "帳號個人資料與聯絡設定：清空顯示名稱、聯絡手機、已驗證手機與已驗證 Email，重設聯絡手機驗證狀態與聯絡同意，並將帳號狀態標記為已刪除。",
@@ -140,6 +143,151 @@ export function t(key: keyof typeof zhTW) {
 export function providerLabel(provider: string) {
   return zhTW[provider as keyof typeof zhTW] ?? provider;
 }
-export function supportCallLabel(phone: string) {
-  return `聯絡客服 ${phone}`;
-}
+
+export { zhTW };
+
+export const enUS: LocalizedResource<typeof zhTW> = {
+  login: "Sign in to the passenger app",
+  welcome: "Welcome to the passenger app",
+  social: "Or sign in with a social account",
+  unavailable: "Sign-in methods are currently unavailable during maintenance.",
+  load: "Loading...",
+  retry: "Retry",
+  back: "Back",
+  cancel: "Cancel",
+  phone: "Mobile number",
+  email: "Email",
+  google: "Google",
+  facebook: "Facebook",
+  line: "LINE",
+  phoneLogin: "Sign in with mobile number",
+  emailLogin: "Sign in with email",
+  phonePrompt: "Enter your mobile number",
+  emailPrompt: "Enter your email address",
+  request: "Get verification code",
+  codeTitle: "Enter verification code",
+  codeLabel: "6-digit verification code",
+  codeSent: "Verification code sent to",
+  verify: "Verify",
+  resend: "Resend verification code",
+  expired: "This code has expired. Request a new code.",
+  invalid: "Incorrect verification code",
+  attempts: "Attempts remaining for this operation",
+  locked: "Attempt limit reached. Request a new code.",
+  rate: "Too many requests. Please try again later.",
+  noSms: "SMS is not enabled, so a verification code cannot be sent.",
+  failed: "The operation failed. Please retry.",
+  conflict: "This identity is already linked to another passenger account.",
+  firstLogin: "First sign-in",
+  consentHeading: "Welcome. Please agree to the terms of service.",
+  consentIntro:
+    "To provide ride bookings, we need your agreement to our terms of service and privacy policy.",
+  consent: "I have read and agree to the",
+  terms: "Terms of service",
+  and: "and",
+  privacy: "Privacy policy",
+  continue: "Continue",
+  refuse: "Decline and sign out",
+  consentReadFailed: "Unable to read your consent record. Please retry.",
+  consentWriteFailed: "Unable to save. Please retry.",
+  legalUnavailable:
+    "The terms of service and privacy policy are unavailable. Please try again later.",
+  oauth: "Authorized sign-in",
+  redirect: "Redirecting to",
+  returnToPassengerApp: "Return to the passenger app",
+  oauthProcessing: "Verifying authorization...",
+  oauthSuccess: "Signed in. Returning to the app...",
+  denied: "You cancelled social-account authorization.",
+  oauthFailed:
+    "Third-party sign-in failed. Retry or choose another sign-in method.",
+  linkFailed: "Unable to link this identity.",
+  account: "My account",
+  profile: "Personal details",
+  name: "Display name",
+  contactPhone: "Contact mobile number",
+  verified: "(Verified)",
+  unverified: "(Unverified)",
+  unset: "Not set",
+  verifyPhone: "Verify contact mobile number",
+  edit: "Edit details",
+  save: "Save",
+  manage: "Manage sign-in methods",
+  bound: "Linked",
+  add: "Add sign-in method",
+  link: "Link",
+  unlink: "Unlink",
+  lastIdentity:
+    "Unable to unlink. Your account must retain at least one sign-in method.",
+  logout: "Sign out",
+  logoutTitle: "Confirm sign-out",
+  logoutPrompt: "Are you sure you want to sign out?",
+  delete: "Delete account",
+  deletePrompt: "Are you sure you want to delete your account?",
+  deleteWarning:
+    "After deletion, you cannot sign in to the passenger app and all linked sign-in methods will be removed.",
+  retained:
+    "Your past trip and financial transaction records will be retained for the period required by law, but will be disassociated from your identity.",
+  deleteConfirm: "Confirm account deletion",
+  debt: "Settle outstanding payments before deleting your account.",
+  deleted: "Account deleted",
+  deletedSuccess: "Your account has been deleted.",
+  home: "Return to home",
+  payments: "Manage payment methods",
+  history: "Trip history",
+  changedSession:
+    "Your sign-in status or contact mobile number changed. Please try again.",
+  accountDeletionPublicBadge: "Public information",
+  accountDeletionHeading: "How to delete your account",
+  accountDeletionIntro:
+    "This page explains how to delete an account used in the passenger app and on the passenger website, which data is actually cleared or kept, and what happens when payments are outstanding. You must sign in and delete the account yourself from My account. This page does not offer deletion without signing in.",
+  accountDeletionAppStepsTitle: "Delete your account in the passenger app",
+  accountDeletionAppStep1:
+    "Open the passenger app and sign in to your account.",
+  accountDeletionAppStep2: "From the booking home screen, open My account.",
+  accountDeletionAppStep3:
+    "Select Delete account, read the explanation, then select the button that confirms the deletion. You can select the button that keeps your account to cancel.",
+  accountDeletionWebStepsTitle: "Delete your account on the passenger website",
+  accountDeletionWebStep1:
+    "Select Go to sign-in below and sign in with a method already linked to your account.",
+  accountDeletionWebStep2:
+    "After you sign in and agree to the terms, you return to My account automatically. If you are already signed in on this browser, you can select Go to my account below.",
+  accountDeletionWebStep3:
+    "At the bottom of My account, select Delete account, read the explanation, then select Confirm account deletion. You can select Cancel to stop.",
+  accountDeletionActionsTitle: "Online request links and support",
+  accountDeletionGoLogin: "Go to sign-in",
+  accountDeletionGoAccount: "Go to my account",
+  accountDeletionSupportHint:
+    "If you cannot sign in or need help from a person, call support:",
+  accountDeletionSupportCall: "Call support",
+  accountDeletionClearedTitle:
+    "Data cleared or disabled immediately after deletion",
+  accountDeletionClearedProfile:
+    "Personal details and contact settings: your display name, contact mobile number, verified mobile number and verified email are cleared; the contact number verification status and contact consent are reset; and the account is marked as deleted.",
+  accountDeletionClearedLogins:
+    "All linked sign-in methods: linked identities such as mobile number, email, Google, Facebook and LINE are deleted. You can no longer sign in with the original account.",
+  accountDeletionClearedSessions:
+    "Sign-in sessions and device information: all sign-in sessions are revoked, and the browser information (User-Agent) recorded in them is cleared.",
+  accountDeletionClearedAppLocal:
+    "Push devices and data stored in the app: in the same transaction as the deletion, every active push device of the account on the server is marked as disabled (revoked). The records are not deleted and the original push tokens are not cleared. After a successful deletion in the app, the session, unfinished card-linking data and push device record stored on the device are also cleared. They are kept if the deletion fails.",
+  accountDeletionRetainedTitle: "Data kept after deletion",
+  accountDeletionRetainedAccount:
+    "Anonymized account record and agreed versions: the internal account ID, the creation and deletion times, the version numbers of the terms of service, privacy policy and fee information you agreed to, and the revoked session records (without browser information).",
+  accountDeletionRetainedTrips:
+    "Trips, reservations, dispatch and electronic ride receipts: reservation records, fare estimate snapshots, past orders (including the passenger contact name and phone number saved when the order was placed), related dispatch and notification records, and electronic ride receipts (including pickup and drop-off locations, times and fares).",
+  accountDeletionRetainedPayments:
+    "Payment and card records: payment and charge records are kept. The current deletion process does not clear existing card token records and does not ask the payment provider to unlink your cards. To remove a card first, delete it under Manage payment methods before you delete your account.",
+  accountDeletionRetainedComplaints:
+    "Complaints, ratings and system audit records: past complaint cases, trip ratings, related contact consent records and system audit logs.",
+  accountDeletionRetainedAuthPush:
+    "Verification and push device history: hashed one-time code records, third-party authorization transaction records, and push device history on the server. Deleting the account marks all its active devices as disabled, but does not delete the records or clear the push tokens.",
+  accountDeletionRetentionPeriodNote:
+    "How long the data above is kept and how it is removed afterwards have not been decided. The publisher will decide and announce this in the official privacy policy.",
+  accountDeletionUnpaidTitle:
+    "You cannot delete an account with outstanding payments or unfinished trips",
+  accountDeletionUnpaidDetail:
+    "If the account still has a trip that is neither completed nor cancelled, or a completed trip that has not been successfully charged or refunded, the system refuses the deletion and rolls it back. Your account and current sign-in stay unchanged.",
+  accountDeletionUnpaidStep1:
+    "If you have an unfinished reservation or a trip in progress, wait for it to be completed and charged, or cancel it in the usual way.",
+  accountDeletionUnpaidStep2:
+    "If a charge failed or a payment is outstanding, sign in, check your card under Manage payment methods, and call support for help with settling it. Updating a card does not automatically charge earlier unpaid trips again. Once everything is settled, you can delete the account again.",
+};

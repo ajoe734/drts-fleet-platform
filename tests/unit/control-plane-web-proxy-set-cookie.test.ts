@@ -171,7 +171,10 @@ describe("web runtime wrapper forwards every Set-Cookie", () => {
   it("adds no set-cookie header to a response that sets none", async () => {
     // The login start fails upstream here (UNEXPECTED) and sets no cookie.
     const response = await browserGet("/api/auth/tenant/login", "");
-    expect(response.status).toBe(500);
+    expect(response.status).toBe(307);
+    expect(response.headers.get("location")).toBe(
+      `${origin}/login?error=AUTH_CALLBACK_UNAVAILABLE`,
+    );
     expect(response.headers.has("set-cookie")).toBe(false);
   });
 });

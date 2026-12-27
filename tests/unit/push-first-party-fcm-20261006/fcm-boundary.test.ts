@@ -96,6 +96,65 @@ describe("FCM production provider boundary", () => {
       ].sort(),
     );
   });
+  it("sends only the frozen payment recovery title and body while keeping data, TTL and collapse keys intact", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-10-07T00:00:00Z"));
+    const expiresAt = new Date(Date.now() + 60000).toISOString();
+    const input = {
+      notification: {
+        title: "付款通知",
+        body: "此行程付款需要處理，請查看行程",
+        image: "https://forbidden.example.invalid/img.png",
+        phone: "0900000000",
+      },
+      data: {
+        notification_id: "n-pay-1",
+        event: "passenger.payment_recovery_required.v1",
+        ride_ref: "r-pay-1",
+        event_sequence: "2",
+        expires_at: expiresAt,
+        extra_secret: "forbidden",
+      },
+    } as any;
+    expect(await provider.send(input, target, async () => true)).toMatchObject({
+      kind: "accepted",
+      messageId: name,
+    });
+    const body = JSON.parse(fetchStub.mock.calls[0]![1].body).message;
+    expect(body.notification).toEqual({
+      title: "付款通知",
+      body: "此行程付款需要處理，請查看行程",
+    });
+    expect(Object.keys(body.notification).sort()).toEqual(["body", "title"]);
+    expect(body.data).toEqual({
+      notification_id: "n-pay-1",
+      event: "passenger.payment_recovery_required.v1",
+      ride_ref: "r-pay-1",
+      event_sequence: "2",
+      expires_at: expiresAt,
+    });
+    expect(body.android).toEqual({ ttl: "60s", collapse_key: "r-pay-1" });
+    expect(body.apns).toEqual({
+      headers: {
+        "apns-expiration": String(Date.parse(expiresAt) / 1000),
+        "apns-collapse-id": "r-pay-1",
+      },
+    });
+  });
+  it("preserves frozen ride text for non-payment events and strips extra notification fields", async () => {
+    const input = message();
+    input.notification.extra = "forbidden";
+    expect(await provider.send(input, target, async () => true)).toMatchObject({
+      kind: "accepted",
+      messageId: name,
+    });
+    const body = JSON.parse(fetchStub.mock.calls[0]![1].body).message;
+    expect(body.notification).toEqual({
+      title: "乘車通知",
+      body: "請查看最新乘車資訊",
+    });
+    expect(Object.keys(body.notification).sort()).toEqual(["body", "title"]);
+  });
   it("never sends expired messages", async () => {
     const input = message();
     input.data.expires_at = new Date(Date.now() - 1000).toISOString();

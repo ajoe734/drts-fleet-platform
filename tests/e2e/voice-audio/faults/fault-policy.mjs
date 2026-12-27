@@ -406,6 +406,8 @@ function verifiedReplay(trigger, observed, readback) {
       recovery.booking.callState !== "closed"
     );
 
+  if (closed == null) return openReplay(trigger, observed);
+
   if (
     !originalCheckpoint(closed, trigger) ||
     closed.atMs < fault.atMs ||
@@ -433,6 +435,28 @@ function verifiedReplay(trigger, observed, readback) {
   } catch {
     return false;
   }
+}
+
+// Without a handoff the product keeps the voice session of a caller who hung up.
+// Nobody owns it anew, so the same request is not refused. It has to lead to the
+// same order, and only after the API was told that the caller's leg has ended.
+function openReplay(
+  trigger,
+  { before, fault, carrierEnded, replay, recovery },
+) {
+  return (
+    originalCheckpoint(carrierEnded, trigger) &&
+    carrierEnded.sessionClosed === false &&
+    carrierEnded.atMs >= fault.atMs &&
+    originalCheckpoint(replay, trigger) &&
+    replay.atMs >= carrierEnded.atMs &&
+    replay.atMs <= recovery.atMs &&
+    replay.outcome === "idempotent_replay" &&
+    replay.orderId === before.booking.orderId &&
+    recovery.booking.hangup === null &&
+    id(recovery.booking.callState) &&
+    recovery.booking.callState !== "closed"
+  );
 }
 
 function acknowledged(trigger, fault, recovery) {

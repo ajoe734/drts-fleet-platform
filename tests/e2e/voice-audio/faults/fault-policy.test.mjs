@@ -285,6 +285,77 @@ test("recovery one millisecond before the deadline passes, exactly at it fails",
   assert.equal(hangup(data).reason, "recovery_timeout");
 });
 
+// Without a handoff the product keeps the session of a caller who hung up.
+function keptSession() {
+  const data = observations();
+  return {
+    ...data,
+    closed: undefined,
+    carrierEnded: { ...scope, atMs: 23, sessionClosed: false },
+    replay: {
+      ...data.replay,
+      outcome: "idempotent_replay",
+      orderId: "order",
+    },
+    recovery: {
+      ...data.recovery,
+      booking: { ...data.before.booking, callState: "awaiting_dispatch" },
+    },
+  };
+}
+
+test("a hangup that keeps the session is reconciled by a replay of the same order", () => {
+  assert.deepEqual(hangup(keptSession()), hangup(observations()));
+  assert.equal(hangup(keptSession()).ok, true);
+});
+
+for (const [what, change] of [
+  ["no word of the end of the call", (data) => delete data.carrierEnded],
+  [
+    "a closed session",
+    ({ carrierEnded }) => (carrierEnded.sessionClosed = true),
+  ],
+  [
+    "a session that nobody looked at",
+    ({ carrierEnded }) => delete carrierEnded.sessionClosed,
+  ],
+  [
+    "the end of another connection",
+    ({ carrierEnded }) => (carrierEnded.connectionIdHash = "9".repeat(64)),
+  ],
+  ["an end before the hangup", ({ carrierEnded }) => (carrierEnded.atMs = 20)],
+  ["no replay", (data) => delete data.replay],
+  ["a replay before the end", ({ replay }) => (replay.atMs = 22)],
+  ["a replay after the recovery", ({ replay }) => (replay.atMs = 70)],
+  ["a replay of another turn", ({ replay }) => (replay.turnId = "utt_r09_01")],
+  ["a second booking", ({ replay }) => (replay.outcome = "ok")],
+  [
+    "the refusal of a session that changed hands",
+    ({ replay }) => (replay.outcome = "voice_session_not_owner"),
+  ],
+  ["another operation", ({ replay }) => (replay.operationRef = "other")],
+  ["another order", ({ replay }) => (replay.orderId = "other")],
+  ["a replay that names no order", ({ replay }) => delete replay.orderId],
+  [
+    "a booking whose call is closed after all",
+    ({ recovery }) => (recovery.booking.callState = "closed"),
+  ],
+  [
+    "a booking that records a hangup",
+    ({ recovery }) =>
+      (recovery.booking.hangup = observations().closed.booking.hangup),
+  ],
+])
+  test(`a hangup that keeps the session is not reconciled by ${what}`, () => {
+    const data = keptSession();
+    change(data);
+    const { ok, firstFailedStage, reason } = hangup(data);
+    assert.deepEqual(
+      [ok, firstFailedStage, reason],
+      [false, "receipt", "replay_mismatch"],
+    );
+  });
+
 test("seed fixes media positions and same-time priority across all nine faults", () => {
   const config = { ...plan, faults: FAULT_KINDS, mediaWindow: 3 };
   const events = [

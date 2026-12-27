@@ -1,4 +1,6 @@
 "use client";
+import { usePassengerLocale, usePassengerMessages } from "../../lib/i18n";
+import { localizePassengerText } from "../../lib/locale-presentation";
 import { passengerFetch } from "../../lib/runtime-fetch";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useRouter } from "next/navigation";
@@ -19,7 +21,7 @@ import {
 } from "../../../../packages/passenger-client/src/payment/state";
 import type { PassengerPaymentFieldsAvailability } from "@drts/passenger-client";
 import { AuthScreen, AuthAlert, P5Btn, P5Card, P5 } from "../auth/ui";
-import { PAY_T as T } from "../../lib/payment/translations";
+
 import { ECPAY_ACTION_ORIGINS } from "./ecpay-csp";
 import { EcpayHostedFields } from "./ecpay-hosted-fields";
 
@@ -57,6 +59,7 @@ export function buildNativePassengerPaymentReturnHref(
 }
 
 function ecpay3dsReturnNotice(
+  T: ReturnType<typeof usePassengerMessages>["payment"],
   status: Ecpay3dsReturnStatus,
   hasWebSession: boolean,
 ): string {
@@ -91,6 +94,14 @@ export function PaymentMethodsScreen({
   ecpay3dsReturn,
   nativeReturnUri,
 }: PaymentMethodsScreenProps) {
+  const { payment: T } = usePassengerMessages();
+  const { locale } = usePassengerLocale();
+  const cardLabel = (method: PassengerPaymentMethod) =>
+    paymentMethodLabel({
+      ...method,
+      cardType: localizePassengerText(method.cardType, locale),
+    });
+
   const readReturnStatus = () =>
     ecpay3dsReturn !== undefined
       ? parseEcpay3dsReturnStatus(ecpay3dsReturn)
@@ -392,7 +403,7 @@ export function PaymentMethodsScreen({
             <AuthAlert
               kind={ecpayReturnStatus === "failed" ? "danger" : "warn"}
             >
-              {ecpay3dsReturnNotice(ecpayReturnStatus, false)}
+              {ecpay3dsReturnNotice(T, ecpayReturnStatus, false)}
             </AuthAlert>
             <a
               href={nativeAppReturnHref}
@@ -419,7 +430,7 @@ export function PaymentMethodsScreen({
       {ecpayReturnStatus !== null && (
         <>
           <AuthAlert kind={ecpayReturnStatus === "failed" ? "danger" : "warn"}>
-            {ecpay3dsReturnNotice(ecpayReturnStatus, true)}
+            {ecpay3dsReturnNotice(T, ecpayReturnStatus, true)}
           </AuthAlert>
           <a href={nativeAppReturnHref} data-testid="payment-native-app-return">
             {T.returnToAppPaymentMethods}
@@ -468,7 +479,7 @@ export function PaymentMethodsScreen({
                 >
                   <div>
                     <div style={{ fontFamily: P5.mono, fontWeight: 700 }}>
-                      {paymentMethodLabel(method)}
+                      {cardLabel(method)}
                     </div>
                     <p style={{ color: P5.mut, fontSize: 12 }}>
                       {T.expiry} {method.expiryMonth}/{method.expiryYear}
@@ -532,7 +543,7 @@ export function PaymentMethodsScreen({
         <>
           <h2>{T.removeQuestion}</h2>
           <p style={{ fontFamily: P5.mono, fontWeight: 700 }}>
-            {paymentMethodLabel(target)}
+            {cardLabel(target)}
           </p>
           <P5Btn
             disabled={busy}

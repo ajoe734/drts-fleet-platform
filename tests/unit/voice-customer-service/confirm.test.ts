@@ -80,6 +80,7 @@ function makeConfirmationSqlHarness(options: {
     call_id: `call_${sid}`,
     provider_account_id: "acct-1",
     resource_scope_id: "scope-taxi-1",
+    line_binding_id: "line-1",
     control_owner: "ai",
     dialog_state: "confirming",
     media_state: "active",
@@ -206,14 +207,19 @@ function makeConfirmationSqlHarness(options: {
       }
 
       if (
-        sql.includes("FROM voice.session WHERE voice_session_id = $1 FOR UPDATE")
+        sql.includes(
+          "FROM voice.session WHERE voice_session_id = $1 FOR UPDATE",
+        )
       ) {
         return result(
           "SELECT",
           values[0] === sid ? [{ voice_session_id: sid }] : [],
         );
       }
-      if (sql.includes("FROM voice.session WHERE voice_session_id = $1") && !sql.includes("UPDATE voice.confirmation")) {
+      if (
+        sql.includes("FROM voice.session WHERE voice_session_id = $1") &&
+        !sql.includes("UPDATE voice.confirmation")
+      ) {
         return result("SELECT", values[0] === sid ? [session] : []);
       }
       if (sql.includes("FROM voice.intent WHERE intent_id = $1")) {
@@ -310,7 +316,9 @@ function makeConfirmationSqlHarness(options: {
         sql.includes("UPDATE voice.confirmation") &&
         sql.includes("SET state = 'consumed'")
       ) {
-        const c = confirmations.find((row) => row.confirmation_id === values[0]);
+        const c = confirmations.find(
+          (row) => row.confirmation_id === values[0],
+        );
         if (c) {
           c.state = "consumed";
           c.decision = "confirm";
@@ -337,7 +345,9 @@ function makeConfirmationSqlHarness(options: {
       }
       if (
         sql.includes("FROM voice.confirmation") &&
-        sql.includes("state IN ('readback_playing', 'awaiting_answer', 'accepted')")
+        sql.includes(
+          "state IN ('readback_playing', 'awaiting_answer', 'accepted')",
+        )
       ) {
         const active = confirmations
           .filter(
@@ -366,6 +376,20 @@ function makeConfirmationSqlHarness(options: {
         }
         session.session_version = Number(session.session_version) + 1;
         return result("UPDATE", []);
+      }
+      if (sql.includes("FROM voice.line_binding")) {
+        return result("SELECT", [
+          {
+            line_binding_id: String(values[0] ?? "line-1"),
+            dnis: "0255501001",
+            brand_id: "brand-1",
+          },
+        ]);
+      }
+      if (sql.includes("FROM admin.feature_flags")) {
+        return sql.includes("ANY($1")
+          ? result("SELECT", [])
+          : result("SELECT", [{ enabled: false }]);
       }
       return result("SELECT", []);
     },
@@ -425,7 +449,11 @@ function makeConfirmationSqlHarness(options: {
     seedConfirmation(row: Row) {
       confirmations.push(row);
     },
-    seedDurableReceipt(operationRef: string, orderId: string, effect = "create_booking") {
+    seedDurableReceipt(
+      operationRef: string,
+      orderId: string,
+      effect = "create_booking",
+    ) {
       receipts.set(operationRef, {
         intent_id: `intent_${operationRef}`,
         task_ref: `task_${operationRef}`,
@@ -454,7 +482,9 @@ describe("VCS-CONFIRM-001 VoiceConfirmationService, utterance evidence, and sing
   it("completes present -> playback completed -> confirm once with idempotent replay (VA-C01, VA-C02, VA-R07)", async () => {
     const h = makeConfirmationSqlHarness({
       voiceSessionId: "vs-c1",
-      proposals: [{ proposalRef: "prop_create_booking_1", effect: "create_booking" }],
+      proposals: [
+        { proposalRef: "prop_create_booking_1", effect: "create_booking" },
+      ],
     });
     const trusted = makeTrustedContext("vs-c1");
     const onConfirmed = vi.fn(async () => {
@@ -585,7 +615,10 @@ describe("VCS-CONFIRM-001 VoiceConfirmationService, utterance evidence, and sing
       decision: "confirm",
       trustedContext: makeTrustedContext("vs-c2", {
         ...armed.trustedWithEvidence,
-        confirmationUtterance: { ...validUtterance, startedAfterPlaybackSeq: 0 },
+        confirmationUtterance: {
+          ...validUtterance,
+          startedAfterPlaybackSeq: 0,
+        },
       }),
       onConfirmed,
     });
@@ -712,7 +745,11 @@ describe("VCS-CONFIRM-001 VoiceConfirmationService, utterance evidence, and sing
         {
           proposalRef: "prop_cancel_c5",
           effect: "cancel_booking",
-          payload: { bookingRef: "ORD-C5", reason: "改搭高鐵", expectedAggregateVersion: 3 },
+          payload: {
+            bookingRef: "ORD-C5",
+            reason: "改搭高鐵",
+            expectedAggregateVersion: 3,
+          },
         },
       ],
     });
@@ -761,12 +798,18 @@ describe("VCS-CONFIRM-001 VoiceConfirmationService, utterance evidence, and sing
         boundOrderId: "ORD-C5",
       } as never,
     ]);
-    h.repository.findResourceScopeById = vi.fn(async () => ({
-      scopeId: "scope-taxi-1",
-      brandId: "brand-1",
-    }) as never);
+    h.repository.findResourceScopeById = vi.fn(
+      async () =>
+        ({
+          scopeId: "scope-taxi-1",
+          brandId: "brand-1",
+        }) as never,
+    );
     h.repository.findReceiptByActionKey = vi.fn(
       async () => ({ status: "succeeded", orderId: "ORD-C5" }) as never,
+    );
+    h.repository.findOrdersInSessionScope = vi.fn(
+      async () => new Map([["ORD-C5", liveOrder]]),
     );
     h.repository.listCallResourceLinks = vi.fn(async () => []);
     h.repository.listActiveIdentityGrants = vi.fn(async () => []);
@@ -817,7 +860,9 @@ describe("VCS-CONFIRM-001 VoiceConfirmationService, utterance evidence, and sing
         },
       ),
     ).rejects.toThrow("DB connection timeout");
-    expect(h.getProposal("prop_cancel_c5")?.status).toBe("awaiting_confirmation");
+    expect(h.getProposal("prop_cancel_c5")?.status).toBe(
+      "awaiting_confirmation",
+    );
 
     const retryOk = await ports.executeToolCall(
       {
@@ -918,11 +963,10 @@ describe("VCS-CONFIRM-001 VoiceConfirmationService, utterance evidence, and sing
             },
           },
         );
-        const { h, result, bind, link, event } =
-          await confirmWithStoredPayload(
-            { bookingRef: "ORD-V16", detail: { a: 1, b: 3 } },
-            domain,
-          );
+        const { h, result, bind, link, event } = await confirmWithStoredPayload(
+          { bookingRef: "ORD-V16", detail: { a: 1, b: 3 } },
+          domain,
+        );
         expect(voiceToolExecutionResultSchema.parse(result)).toMatchObject({
           outcome: "rejected",
           error_code: "CAPABILITY_UNAVAILABLE",
@@ -1203,6 +1247,7 @@ describe("VCS-CONFIRM-001 VoiceConfirmationService, utterance evidence, and sing
                 call_id: "call-sql-1",
                 provider_account_id: "acct-1",
                 resource_scope_id: "scope-1",
+                line_binding_id: "line-sql-1",
                 control_owner: "ai",
                 dialog_state: "confirming",
                 media_state: "active",
@@ -1392,6 +1437,32 @@ describe("VCS-CONFIRM-001 VoiceConfirmationService, utterance evidence, and sing
             fields: [],
             rows: [],
           };
+        }
+        if (sql.includes("FROM voice.line_binding")) {
+          return {
+            command: "SELECT",
+            rowCount: 1,
+            oid: 0,
+            fields: [],
+            rows: [
+              {
+                line_binding_id: String(values[0] ?? "line-sql-1"),
+                dnis: "0255501001",
+                brand_id: "brand-1",
+              },
+            ],
+          };
+        }
+        if (sql.includes("FROM admin.feature_flags")) {
+          return sql.includes("ANY($1")
+            ? { command: "SELECT", rowCount: 0, oid: 0, fields: [], rows: [] }
+            : {
+                command: "SELECT",
+                rowCount: 1,
+                oid: 0,
+                fields: [],
+                rows: [{ enabled: false }],
+              };
         }
         return { command: "SELECT", rowCount: 0, oid: 0, fields: [], rows: [] };
       },

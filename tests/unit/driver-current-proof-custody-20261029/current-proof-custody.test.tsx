@@ -374,6 +374,8 @@ function createHarness(initial: DriverTaskRecord[], requestedTaskId?: string) {
         }
         return response(selected);
       }
+      if (method === "GET" && pathname === "/api/shift-attendance/shifts")
+        return response({ items: [] });
       throw new Error(`Unspecified fetch port: ${method} ${pathname}`);
     },
   );
@@ -801,7 +803,7 @@ describe("Driver current trip evidence and completion async custody", () => {
   });
 
   it("retains the current A successful completion stop and terminal UI cleanup behaviour", async () => {
-    const h = start();
+    const h = createHarness([task("task-A", "on_trip")], "task-A");
     render(<h.Trip />);
     await ready("task-A");
     await pick(h, "A");
@@ -812,10 +814,44 @@ describe("Driver current trip evidence and completion async custody", () => {
     await waitFor(() =>
       expect(screen.queryByRole("button", { name: "完成行程" })).toBeNull(),
     );
-    expect(h.stopHeartbeat.mock.calls.length).toBeGreaterThan(stops);
+    await waitFor(() =>
+      expect(h.stopHeartbeat.mock.calls.length).toBeGreaterThan(stops),
+    );
     expect(h.clearIntervalSpy.mock.calls.some(([id]) => id === clock)).toBe(
       true,
     );
+    expect(proofUris()).toEqual([]);
+    expect(screen.queryByLabelText("實際起步費")).toBeNull();
+    expect(h.alerts).toHaveBeenCalledWith(
+      "成功",
+      expect.stringContaining("完成"),
+    );
+    expect(
+      h.requests.filter((request) => request.method === "POST"),
+    ).toHaveLength(1);
+  });
+
+  it("continues tracking B instead of stopping heartbeat when A completes while B is still on_trip", async () => {
+    const h = start();
+    render(<h.Trip />);
+    await ready("task-A");
+    await pick(h, "A");
+    fillFareAndEvidence("A");
+    const stops = h.stopHeartbeat.mock.calls.length;
+    h.syncHeartbeat.mockClear();
+    await completeTrip();
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "完成行程" })).toBeNull(),
+    );
+    await waitFor(() =>
+      expect(h.syncHeartbeat).toHaveBeenCalledWith(
+        expect.objectContaining({
+          taskId: "task-B",
+          status: "on_trip",
+        }),
+      ),
+    );
+    expect(h.stopHeartbeat).toHaveBeenCalledTimes(stops);
     expect(proofUris()).toEqual([]);
     expect(screen.queryByLabelText("實際起步費")).toBeNull();
     expect(h.alerts).toHaveBeenCalledWith(

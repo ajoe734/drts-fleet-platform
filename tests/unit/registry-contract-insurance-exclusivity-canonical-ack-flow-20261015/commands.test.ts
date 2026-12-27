@@ -631,18 +631,37 @@ describe("real healthy supply, restart, uncertain outcome and lawful transitions
     "%s expiry cannot be waived by activation/approval",
     async (family) => {
       const f = setup();
+      const seedEndAt =
+        family === "contract"
+          ? f.service
+              .listContracts()
+              .find((c) => c.contractId === "contract-demo-001")?.endAt
+          : f.service
+              .listPolicies()
+              .find((p) => p.policyId === "policy-demo-001")?.endAt;
+      expect(seedEndAt).toBeDefined();
+      const afterExpiryMs = Date.parse(seedEndAt!) + 32 * 24 * 60 * 60 * 1000;
+      const afterExpiry = new Date(afterExpiryMs).toISOString();
+      const driverValidUntil = new Date(
+        afterExpiryMs + 365 * 24 * 60 * 60 * 1000,
+      ).toISOString();
       enable(f);
+      await f.service.updateDriverLicenses("drv-demo-001", {
+        licenseExpiry: driverValidUntil,
+        professionalDriverLicenseExpiry: driverValidUntil,
+        taxiDriverRegistrationExpiry: driverValidUntil,
+      });
       if (family === "contract")
         await f.controller.activateContract("contract-demo-001", {
-          approvedAt: "2027-02-01T00:00:00.000Z",
+          approvedAt: afterExpiry,
         });
       else
         await f.controller.activateInsurancePolicy("policy-demo-001", {
-          activatedAt: "2027-02-01T00:00:00.000Z",
+          activatedAt: afterExpiry,
         });
       // The original rules evaluate against the supplied activation time and on
       // later reads against wall-clock; move that same real clock to expiry.
-      vi.setSystemTime("2027-02-01T00:00:00.000Z");
+      vi.setSystemTime(afterExpiry);
       blocked(f.service);
       blocked(await restore(f));
     },

@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   CONSERVATIVE_PRICING_SCHEDULE,
+  EXECUTION_ENVELOPE,
   MAX_DISPATCH_BUDGET_USD,
   formatSafeStructuredLog,
   hashOpaqueId,
+  plannedProviderSessionDurationsForCase,
   reserveRunBudget,
   scanObjectForDeniedPatterns,
   scanTextForDeniedPatterns,
@@ -25,18 +27,78 @@ test("dry-run reserves bounded Cloud Run Job compute with zero provider sessions
   );
 });
 
-test("live 8-case Gemini run accounts for VA-R06 reconnect session and stays under US$5", () => {
-  const res = reserveRunBudget({
+test("live 8-case Gemini run exceeds 8-session cap due to confirmation-judgment connections; 2-batch plan and OpenAI stay within caps", () => {
+  const allGemini = reserveRunBudget({
     cases: [...D2_CASE_IDS],
     dry_run: false,
     provider: "gemini_live",
     includes_tts: true,
   });
-  assert.equal(res.ok, true);
-  // 7 live-session cases (VA-A01 shares boot/static) + 1 extra reconnect session for VA-R06 = 8.
-  assert.equal(res.planned_provider_sessions, 8);
+  assert.equal(allGemini.ok, false);
+  assert.equal(allGemini.reason, "budget_exhausted");
+  assert.equal(allGemini.detail_code, "session_count_exceeds_envelope");
+  // 5 other live cases (VA-A01 shared) + VA-R05 (1+1) + VA-R06 (2+3) = 12.
+  assert.equal(allGemini.planned_provider_sessions, 12);
+
+  assert.equal(EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds, 60);
+  assert.equal(EXECUTION_ENVELOPE.vaR06ConversationSessionMaxSeconds, 120);
+  assert.deepEqual(
+    plannedProviderSessionDurationsForCase("VA-R06", "gemini_live"),
+    [120, 120, 60, 60, 60],
+  );
+  assert.deepEqual(
+    plannedProviderSessionDurationsForCase("VA-R06", "openai_realtime"),
+    [120, 120],
+  );
+
+  const batch1 = reserveRunBudget({
+    cases: [
+      "VA-R01",
+      "VA-R03",
+      "VA-R05",
+      "VA-A01",
+      "VA-A02",
+      "VA-A04",
+      "VA-A05",
+    ],
+    dry_run: false,
+    provider: "gemini_live",
+    includes_tts: true,
+  });
+  assert.equal(batch1.ok, true);
+  assert.equal(batch1.planned_provider_sessions, 7);
+  assert.equal(batch1.reserved_usd, 0.36633);
   assert.ok(
-    res.reserved_usd > 0 && res.reserved_usd <= MAX_DISPATCH_BUDGET_USD,
+    batch1.reserved_usd > 0 && batch1.reserved_usd <= MAX_DISPATCH_BUDGET_USD,
+  );
+
+  const batch2 = reserveRunBudget({
+    cases: ["VA-R06"],
+    dry_run: false,
+    provider: "gemini_live",
+    includes_tts: true,
+  });
+  assert.equal(batch2.ok, true);
+  assert.equal(batch2.planned_provider_sessions, 5);
+  // 2 x 120s conversation sessions (4 units) + 3 x 60s judgment sessions (3 units) = 7 units.
+  assert.equal(batch2.reserved_usd, 0.33433);
+  assert.ok(
+    batch2.reserved_usd > 0 && batch2.reserved_usd <= MAX_DISPATCH_BUDGET_USD,
+  );
+
+  const allOpenai = reserveRunBudget({
+    cases: [...D2_CASE_IDS],
+    dry_run: false,
+    provider: "openai_realtime",
+    includes_tts: true,
+  });
+  assert.equal(allOpenai.ok, true);
+  assert.equal(allOpenai.planned_provider_sessions, 8);
+  // 2 x 120s VA-R06 conversation sessions add 2 extra 60s cost units (10 units total).
+  assert.equal(allOpenai.reserved_usd, 1.96865);
+  assert.ok(
+    allOpenai.reserved_usd > 0 &&
+      allOpenai.reserved_usd <= MAX_DISPATCH_BUDGET_USD,
   );
 });
 

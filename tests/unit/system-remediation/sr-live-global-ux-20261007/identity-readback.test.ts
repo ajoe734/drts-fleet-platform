@@ -29,10 +29,12 @@ import {
 import * as referralSessions from "../../../../apps/referral-embed-web/lib/embed-partner-session";
 import {
   getIdentityField,
+  CONTROLLED_VIEWER,
   validateSessions,
   verifyIdentityReadback,
 } from "../../../e2e/system-remediation/sr-live-global-ux-20261007/guards";
 import { inventoryAt } from "../../../e2e/system-remediation/sr-live-global-ux-20261007/inventory";
+import { openControlledViewer } from "../../../e2e/system-remediation/sr-live-global-ux-20261007/session-bootstrap";
 import type {
   Deployment,
   Session,
@@ -1659,5 +1661,118 @@ describe("Partner normal-ingress same-SSR identity reader adapter", () => {
       expect(() =>
         verifyIdentityReadback(session, [attributes], changed),
       ).toThrow();
+  });
+});
+
+// The API's own token service and the tenant console's own session handler; only
+// the network between them is a stand-in.
+describe("tenant_viewer login of the run against the product's session readback", () => {
+  const head = "e".repeat(40);
+  const app = "tenant-console-web";
+  const service = "drts-dev-tenant-console-web";
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  });
+
+  async function fixture(identity: { tenantId?: string; roles?: string[] }) {
+    vi.stubEnv("NODE_ENV", "test");
+    vi.stubEnv("JWT_KEY_RING_JSON", "");
+    vi.stubEnv("JWT_SECRET", "gux-viewer-unit-jwt-secret");
+    const jwt = new JwtAuthService(new IdentityRepository());
+    const issued = await jwt.issueSessionToken(
+      {
+        authMode: "jwt_bearer",
+        actorType: "tenant_admin",
+        actorId: "tenant_user_viewer",
+        realm: "tenant",
+        tenantId: identity.tenantId ?? CONTROLLED_VIEWER.tenantId,
+        partnerId: null,
+        roleFamilies: ["tenant"],
+        roles: identity.roles ?? ["tenant_viewer"],
+        scopes: ["tenant:billing:read"],
+        amr: ["pwd"],
+        acr: "aal1",
+      } as never,
+      { expiresIn: "8h" } as never,
+    );
+    const { GET } =
+      await import("../../../../apps/tenant-console-web/app/api/auth/[...auth]/route");
+    vi.stubGlobal("fetch", async (_url: string, init?: RequestInit) => {
+      const token = new Headers(init?.headers)
+        .get("authorization")
+        ?.replace("Bearer ", "");
+      const payload = token
+        ? await jwt.verifyAccessToken(token).catch(() => null)
+        : null;
+      return payload
+        ? Response.json(
+            deepToSnakeCase(
+              toApiSuccessEnvelope({
+                active: true,
+                identity: jwt.toRequestIdentity(payload),
+              }),
+            ),
+          )
+        : Response.json({ error: { code: "JWT_INVALID" } }, { status: 401 });
+    });
+    const open = () =>
+      openControlledViewer({
+        token: issued.token,
+        invokerToken: "invoker",
+        approvalRef: "REVIEWED-PLAN",
+        inventory: {
+          runtimeSha: head,
+          surfaces: [
+            { app, service, roles: ["tenant_viewer"], roleSource: "catalog" },
+          ],
+          screens: [],
+          excluded: {},
+        },
+        deployment: {
+          project: "drts-dev-devcc-20260825",
+          region: "us-central1",
+          runtimeSha: head,
+          observedAt: "2026-12-26T00:00:00.000Z",
+          services: [
+            { app, service, origin: CONTROLLED_VIEWER.origin, revisions: [] },
+          ],
+        },
+        fetch: async (url, init) => {
+          const answer = await GET(
+            new NextRequest(String(url), init as never),
+            {
+              params: Promise.resolve({ auth: ["session"] }),
+            },
+          );
+          answer.headers.set("x-drts-candidate-sha", head);
+          return answer;
+        },
+      });
+    return { jwt, issued, open };
+  }
+
+  it("accepts the live session and refuses the same one once it is revoked", async () => {
+    const { jwt, issued, open } = await fixture({});
+    await expect(open()).resolves.toMatchObject({
+      identity: {
+        expectedSubject: "tenant_user_viewer",
+        expectedTenantId: CONTROLLED_VIEWER.tenantId,
+      },
+    });
+    expect(await jwt.revokeCurrentSession(issued.sessionId)).toMatchObject({
+      status: "revoked",
+    });
+    await expect(open()).rejects.toThrow("identity readback HTTP 200 required");
+  });
+
+  it.each([
+    [{ tenantId: "tenant-demo-001" }, "identity tenant mismatch"],
+    [{ roles: ["tenant_admin"] }, "identity role mismatch"],
+    [{ roles: ["tenant_viewer", "tenant_admin"] }, "beyond the case role"],
+  ])("refuses a real session of %j", async (identity, reason) => {
+    const { open } = await fixture(identity);
+    await expect(open()).rejects.toThrow(reason);
   });
 });

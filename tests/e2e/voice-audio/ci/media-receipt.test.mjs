@@ -128,9 +128,9 @@ function fixture(t, reverse) {
     candidate_sha: identity.candidateSha,
     ua_version: "2.17",
     pbx_package_sha256:
-      "77a9f65f480c41d05183e7b51cb77bfdb9313c67712ce746161cbbf42964baa7",
+      "a3795d4da93e4823d2b787d2b2dcc8b16b03c00abbd103b7a8ae883ef13f95e7",
     pbx_package_manifest_sha256:
-      "38b941471bc23900be82f14260be7a832360c8ea822aad417d6a07eb173dbdbb",
+      "6ddc2db44860fddf243ed1123ddce66dac55bfc3875323c78c5d1821b08b3855",
     timerfd_sha256:
       "6f23b7da49173766de39cfb99009ea89a4f59ba22091501624fef0b0b4d2ada9",
     mode: "no-return",

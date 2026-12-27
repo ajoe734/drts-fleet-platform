@@ -2420,33 +2420,150 @@ jobs:
 
       - name: Prepare the real three-role shared-order journeys
         run: |
-          PGPASSWORD=postgres psql \
-            postgresql://postgres:postgres@localhost:5432/postgres \
-            -v ON_ERROR_STOP=1 \
-            -c 'DROP DATABASE IF EXISTS drts_route_suite;' \
-            -c 'CREATE DATABASE drts_route_suite;'
-          pnpm db:migrate
-          pnpm db:seed
-          mkdir -p .artifacts/pax-review-shared-order
-          sudo find /etc/apt/sources.list.d -maxdepth 1 -type f \
-            \( -iname "*google*" -o -iname "*chrome*" \) \
-            -exec mv "{}" "{}.disabled" \; || true
-          pnpm exec playwright install --with-deps chromium
-          # Build the exact production Driver mount plus the existing standalone
-          # Driver Web surface. Neither export starts a dev server on this VM.
-          EXPO_PUBLIC_API_URL=/api/review-driver-api \
-            EXPO_PUBLIC_REVIEW_DEMO=true EXPO_PUBLIC_REVIEW_BASE_PATH=/review-driver \
-            pnpm --filter @drts/driver-app exec expo export -p web --output-dir dist
-          mkdir -p apps/passenger-app-web/public/review-driver
-          cp -R apps/driver-app/dist/. apps/passenger-app-web/public/review-driver/
-          pnpm --filter @drts/passenger-app-web... build
-          DRTS_API_URL=http://127.0.0.1:3001 pnpm --filter @drts/partner-booking-web... build
-          DRTS_API_URL=http://127.0.0.1:3001 NEXT_PUBLIC_API_URL=/control-plane-proxy pnpm --filter @drts/tenant-console-web... build
-          EXPO_PUBLIC_API_URL=http://127.0.0.1:3001 \
-            EXPO_PUBLIC_REVIEW_DEMO=true EXPO_PUBLIC_REVIEW_BASE_PATH= \
-            pnpm --filter @drts/driver-app exec expo export -p web --output-dir dist
-          pnpm exec tsc -p tests/unit/pax-review-shared-order-demo-20261015/tsconfig.driver-tests.json --noEmit
-          pnpm exec vitest run --config tests/unit/pax-review-shared-order-demo-20261015/driver-vitest.config.ts
+          set -euo pipefail
+          prep_logs="$(mktemp -d)"
+          trap 'rm -rf "$prep_logs"' EXIT
+
+          # Track 1: reset, migrate, and seed the disposable database.
+          (
+            set -euo pipefail
+            echo "[prep:db] start $(date -u +%H:%M:%SZ)"
+            PGPASSWORD=postgres psql \
+              postgresql://postgres:postgres@localhost:5432/postgres \
+              -v ON_ERROR_STOP=1 \
+              -c 'DROP DATABASE IF EXISTS drts_route_suite;' \
+              -c 'CREATE DATABASE drts_route_suite;'
+            pnpm db:migrate
+            pnpm db:seed
+            echo "[prep:db] done $(date -u +%H:%M:%SZ)"
+          ) > "$prep_logs/db.log" 2>&1 &
+          pid_db=$!
+
+          # Track 2: isolate broken external APT sources and install Chromium.
+          (
+            set -euo pipefail
+            echo "[prep:browser] start $(date -u +%H:%M:%SZ)"
+            mkdir -p .artifacts/pax-review-shared-order
+            sudo find /etc/apt/sources.list.d -maxdepth 1 -type f \
+              \( -iname "*google*" -o -iname "*chrome*" \) \
+              -exec mv "{}" "{}.disabled" \; || true
+            # ubuntu-24.04 hosted runners ship packages.microsoft.com/ubuntu/24.04/prod,
+            # which can stall or return 403 Forbidden during apt-get update. Isolate only
+            # that unrelated external APT source without relaxing APT verification.
+            for src in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+              if [ -e "$src" ] && sudo grep -qF "packages.microsoft.com/ubuntu/24.04/prod" "$src"; then
+                sudo mv "$src" "${src}.disabled"
+              fi
+            done
+            if [ -f /etc/apt/sources.list ] && sudo grep -qE '^[^#]*packages\.microsoft\.com/ubuntu/24\.04/prod' /etc/apt/sources.list; then
+              sudo sed -i -E '/^[^#]*packages\.microsoft\.com\/ubuntu\/24\.04\/prod/s/^/# /' /etc/apt/sources.list
+            fi
+            pnpm exec playwright install --with-deps chromium
+            echo "[prep:browser] done $(date -u +%H:%M:%SZ)"
+          ) > "$prep_logs/browser.log" 2>&1 &
+          pid_browser=$!
+
+          # Track 3: build shared workspace deps once, then overlap independent
+          # app builds, both Driver Web exports (sequential within driver-app),
+          # and the driver unit checks.
+          (
+            set -euo pipefail
+            echo "[prep:builds] shared deps start $(date -u +%H:%M:%SZ)"
+            pnpm --filter @drts/passenger-app-web^... \
+              --filter @drts/partner-booking-web^... \
+              --filter @drts/tenant-console-web^... \
+              --filter @drts/driver-app^... \
+              build
+            echo "[prep:builds] shared deps done $(date -u +%H:%M:%SZ)"
+
+            # 3a: mounted Driver export -> copy into Passenger public/ ->
+            # overlap Passenger build with standalone Driver export.
+            (
+              set -euo pipefail
+              EXPO_PUBLIC_API_URL=/api/review-driver-api \
+                EXPO_PUBLIC_REVIEW_DEMO=true EXPO_PUBLIC_REVIEW_BASE_PATH=/review-driver \
+                pnpm --filter @drts/driver-app exec expo export -p web --output-dir dist
+              mkdir -p apps/passenger-app-web/public/review-driver
+              cp -R apps/driver-app/dist/. apps/passenger-app-web/public/review-driver/
+              (
+                set -euo pipefail
+                pnpm --filter @drts/passenger-app-web build
+              ) > "$prep_logs/passenger-web.log" 2>&1 &
+              pid_pax=$!
+              (
+                set -euo pipefail
+                EXPO_PUBLIC_API_URL=http://127.0.0.1:3001 \
+                  EXPO_PUBLIC_REVIEW_DEMO=true EXPO_PUBLIC_REVIEW_BASE_PATH= \
+                  pnpm --filter @drts/driver-app exec expo export -p web --output-dir dist
+              ) > "$prep_logs/driver-standalone.log" 2>&1 &
+              pid_driver=$!
+              sub_rc=0
+              wait "$pid_pax" || sub_rc=1
+              echo "--- passenger-app-web build ---"
+              cat "$prep_logs/passenger-web.log"
+              wait "$pid_driver" || sub_rc=1
+              echo "--- driver-app standalone export ---"
+              cat "$prep_logs/driver-standalone.log"
+              exit "$sub_rc"
+            ) > "$prep_logs/pax-driver.log" 2>&1 &
+            pid_pax_driver=$!
+
+            # 3b: partner-booking-web build.
+            (
+              set -euo pipefail
+              DRTS_API_URL=http://127.0.0.1:3001 pnpm --filter @drts/partner-booking-web build
+            ) > "$prep_logs/partner-web.log" 2>&1 &
+            pid_partner=$!
+
+            # 3c: tenant-console-web build.
+            (
+              set -euo pipefail
+              DRTS_API_URL=http://127.0.0.1:3001 NEXT_PUBLIC_API_URL=/control-plane-proxy pnpm --filter @drts/tenant-console-web build
+            ) > "$prep_logs/tenant-web.log" 2>&1 &
+            pid_tenant=$!
+
+            # 3d: driver unit typecheck and tests.
+            (
+              set -euo pipefail
+              pnpm exec tsc -p tests/unit/pax-review-shared-order-demo-20261015/tsconfig.driver-tests.json --noEmit
+              pnpm exec vitest run --config tests/unit/pax-review-shared-order-demo-20261015/driver-vitest.config.ts
+            ) > "$prep_logs/driver-tests.log" 2>&1 &
+            pid_driver_tests=$!
+
+            build_rc=0
+            for pair in \
+              "pax-driver:$pid_pax_driver:$prep_logs/pax-driver.log" \
+              "partner-web:$pid_partner:$prep_logs/partner-web.log" \
+              "tenant-web:$pid_tenant:$prep_logs/tenant-web.log" \
+              "driver-tests:$pid_driver_tests:$prep_logs/driver-tests.log"; do
+              IFS=: read -r label pid logfile <<< "$pair"
+              if ! wait "$pid"; then
+                echo "::error::[prep:builds:$label] failed"
+                build_rc=1
+              fi
+              echo "--- $label ---"
+              cat "$logfile"
+            done
+            echo "[prep:builds] done $(date -u +%H:%M:%SZ) rc=$build_rc"
+            exit "$build_rc"
+          ) > "$prep_logs/builds.log" 2>&1 &
+          pid_builds=$!
+
+          rc=0
+          for pair in \
+            "db:$pid_db:$prep_logs/db.log" \
+            "browser:$pid_browser:$prep_logs/browser.log" \
+            "builds:$pid_builds:$prep_logs/builds.log"; do
+            IFS=: read -r label pid logfile <<< "$pair"
+            if ! wait "$pid"; then
+              echo "::error::[prep:$label] failed"
+              rc=1
+            fi
+            echo "::group::prep:$label"
+            cat "$logfile"
+            echo "::endgroup::"
+          done
+          exit "$rc"
       # GITHUB_ENV is applied only to subsequent Actions steps, not the
       # shell that just ran the seed. Keep setup fresh and visible to Playwright.
       - name: Seed normal tenant sessions immediately before shared-order acceptance
@@ -2454,8 +2571,12 @@ jobs:
           # Same authoritative normal tenant/admin fixture used by Tenant UAT.
           ./apps/api/node_modules/.bin/tsx tests/e2e/system-remediation/sr-qa-tenant-001/appmodule-acceptance-seed.ts
       - name: Run the real three-role shared-order journeys
-        run: |
-          pnpm exec playwright test -c playwright.pax-review-noncore-shared-order.config.ts
+        env:
+          # Overlaps the Passenger file with the single Partner journeys, then
+          # runs the travel group case alone. See the config for why. The
+          # airport job spreads the same config and does not set this.
+          PAX_REVIEW_NONCORE_PARALLEL_LANES: "true"
+        run: pnpm exec playwright test -c playwright.pax-review-noncore-shared-order.config.ts
       - name: Run additional real booking, accepted-cancellation and no-contact rating branches
         run: pnpm exec playwright test -c playwright.pax-review-additional-branches.config.ts
       - name: Upload additional passenger branch evidence
@@ -2529,42 +2650,100 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Verify four-portal password hosted journey fixture authenticator, redaction and boundary checks
         run: pnpm exec vitest run tests/unit/agency-portal-business
-      - name: Migrate and seed the disposable hosted database
+      - name: Prepare database, builds, Driver export, and Chromium in parallel
         run: |
-          PGPASSWORD=postgres psql \
-            postgresql://postgres:postgres@localhost:5432/postgres \
-            -v ON_ERROR_STOP=1 \
-            -c 'DROP DATABASE IF EXISTS drts_bureau_acceptance;' \
-            -c 'CREATE DATABASE drts_bureau_acceptance;'
-          pnpm db:migrate
-          pnpm db:seed
-      - name: Build the original API and Passenger application
-        run: |
-          pnpm --filter @drts/api build
-          pnpm --filter @drts/passenger-app-web... build
-      - name: Build the Driver Web standalone export
-        run: |
-          EXPO_PUBLIC_API_URL=http://127.0.0.1:3001 \
-            EXPO_PUBLIC_REVIEW_DEMO=true EXPO_PUBLIC_REVIEW_BASE_PATH= \
-            pnpm --filter @drts/driver-app exec expo export -p web --output-dir dist
-      - name: Install Chromium in the hosted runner
-        run: |
-          sudo find /etc/apt/sources.list.d -maxdepth 1 -type f \
-            \( -iname "*google*" -o -iname "*chrome*" \) \
-            -exec mv "{}" "{}.disabled" \; || true
-          # ubuntu-24.04 hosted runners ship packages.microsoft.com/ubuntu/24.04/prod,
-          # which can return 403 Forbidden during apt-get update. Isolate only that
-          # unrelated external APT source so Playwright installs Chromium deps from
-          # Ubuntu packages without altering any Ubuntu repository or test step.
-          for src in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
-            if [ -e "$src" ] && sudo grep -qF "packages.microsoft.com/ubuntu/24.04/prod" "$src"; then
-              sudo mv "$src" "${src}.disabled"
+          set -euo pipefail
+          prep_logs="$(mktemp -d)"
+          trap 'rm -rf "$prep_logs"' EXIT
+
+          # Track 1: migrate and seed the disposable hosted database.
+          (
+            set -euo pipefail
+            echo "[prep:db] start $(date -u +%H:%M:%SZ)"
+            PGPASSWORD=postgres psql \
+              postgresql://postgres:postgres@localhost:5432/postgres \
+              -v ON_ERROR_STOP=1 \
+              -c 'DROP DATABASE IF EXISTS drts_bureau_acceptance;' \
+              -c 'CREATE DATABASE drts_bureau_acceptance;'
+            pnpm db:migrate
+            pnpm db:seed
+            echo "[prep:db] done $(date -u +%H:%M:%SZ)"
+          ) > "$prep_logs/db.log" 2>&1 &
+          pid_db=$!
+
+          # Track 2: isolate broken external APT sources and install Chromium.
+          (
+            set -euo pipefail
+            echo "[prep:browser] start $(date -u +%H:%M:%SZ)"
+            sudo find /etc/apt/sources.list.d -maxdepth 1 -type f \
+              \( -iname "*google*" -o -iname "*chrome*" \) \
+              -exec mv "{}" "{}.disabled" \; || true
+            # ubuntu-24.04 hosted runners ship packages.microsoft.com/ubuntu/24.04/prod,
+            # which can return 403 Forbidden during apt-get update. Isolate only that
+            # unrelated external APT source so Playwright installs Chromium deps from
+            # Ubuntu packages without altering any Ubuntu repository or test step.
+            for src in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+              if [ -e "$src" ] && sudo grep -qF "packages.microsoft.com/ubuntu/24.04/prod" "$src"; then
+                sudo mv "$src" "${src}.disabled"
+              fi
+            done
+            if [ -f /etc/apt/sources.list ] && sudo grep -qE '^[^#]*packages\.microsoft\.com/ubuntu/24\.04/prod' /etc/apt/sources.list; then
+              sudo sed -i -E '/^[^#]*packages\.microsoft\.com\/ubuntu\/24\.04\/prod/s/^/# /' /etc/apt/sources.list
             fi
+            pnpm exec playwright install --with-deps chromium
+            echo "[prep:browser] done $(date -u +%H:%M:%SZ)"
+          ) > "$prep_logs/browser.log" 2>&1 &
+          pid_browser=$!
+
+          # Track 3: build shared deps and API once, then overlap Passenger build
+          # and standalone Driver Web export.
+          (
+            set -euo pipefail
+            echo "[prep:builds] shared deps + api start $(date -u +%H:%M:%SZ)"
+            pnpm --filter @drts/api... \
+              --filter @drts/passenger-app-web^... \
+              --filter @drts/driver-app^... \
+              build
+            echo "[prep:builds] shared deps + api done $(date -u +%H:%M:%SZ)"
+            (
+              set -euo pipefail
+              pnpm --filter @drts/passenger-app-web build
+            ) > "$prep_logs/passenger-web.log" 2>&1 &
+            pid_pax=$!
+            (
+              set -euo pipefail
+              EXPO_PUBLIC_API_URL=http://127.0.0.1:3001 \
+                EXPO_PUBLIC_REVIEW_DEMO=true EXPO_PUBLIC_REVIEW_BASE_PATH= \
+                pnpm --filter @drts/driver-app exec expo export -p web --output-dir dist
+            ) > "$prep_logs/driver-standalone.log" 2>&1 &
+            pid_driver=$!
+            build_rc=0
+            wait "$pid_pax" || build_rc=1
+            echo "--- passenger-app-web build ---"
+            cat "$prep_logs/passenger-web.log"
+            wait "$pid_driver" || build_rc=1
+            echo "--- driver-app standalone export ---"
+            cat "$prep_logs/driver-standalone.log"
+            echo "[prep:builds] done $(date -u +%H:%M:%SZ) rc=$build_rc"
+            exit "$build_rc"
+          ) > "$prep_logs/builds.log" 2>&1 &
+          pid_builds=$!
+
+          rc=0
+          for pair in \
+            "db:$pid_db:$prep_logs/db.log" \
+            "browser:$pid_browser:$prep_logs/browser.log" \
+            "builds:$pid_builds:$prep_logs/builds.log"; do
+            IFS=: read -r label pid logfile <<< "$pair"
+            if ! wait "$pid"; then
+              echo "::error::[prep:$label] failed"
+              rc=1
+            fi
+            echo "::group::prep:$label"
+            cat "$logfile"
+            echo "::endgroup::"
           done
-          if [ -f /etc/apt/sources.list ] && sudo grep -qE '^[^#]*packages\.microsoft\.com/ubuntu/24\.04/prod' /etc/apt/sources.list; then
-            sudo sed -i -E '/^[^#]*packages\.microsoft\.com\/ubuntu\/24\.04\/prod/s/^/# /' /etc/apt/sources.list
-          fi
-          pnpm exec playwright install --with-deps chromium
+          exit "$rc"
       - name: Run OTP, cancellation, reliability, aftercare and matching bureau branches
         run: pnpm exec playwright test -c playwright.pax-bureau-acceptance.config.ts
       - name: Run the Agency portal business journey using the completed Passenger trip

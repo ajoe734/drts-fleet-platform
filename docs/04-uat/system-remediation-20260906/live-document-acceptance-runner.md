@@ -100,7 +100,8 @@ deployed target (once one exists), supply:
 
 ```
 gh workflow run live-document-acceptance.yml \
-  -f candidate_sha=<40-char candidate SHA> \
+  --ref dev \
+  -f candidate_sha=<40-char deployed candidate SHA> \
   -f live_target_origin=https://<authorized bank-console origin> \
   -f live_api_origin=https://<API origin> \
   -f live_tenant_console_origin=https://<tenant console origin> \
@@ -110,10 +111,14 @@ gh workflow run live-document-acceptance.yml \
   -f bank_login_source=<stored_cookie or shared_dev_demo_login>
 ```
 
+`--ref dev` is required because the repository's default branch is `main`, while
+the reviewed live-mode runner and `second-tenant-session.ts` live on `dev`.
 with `SR_LIVE_DOC_LIVE_PUBLIC_KEY_PEM` (the authorized bank signing public key --
-never a private key) and `SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT`
-configured as repository secrets. The invoice, placard and report are not inputs.
-See "Document samples" below.
+never a private key) configured as a repository secret. The cross-tenant session
+is no longer stored as a GitHub secret: live mode wraps `vitest` with
+`tests/e2e/shared-dev-second-tenant/second-tenant-session.ts run --` (dedicated
+test tenant `sr_live_doc_second_tenant` / `tenant-sr-live-doc-second-tenant`).
+The invoice, placard and report are not inputs. See "Document samples" below.
 
 ### Bank login source
 
@@ -152,10 +157,49 @@ tampering, and forged sessions are rejected with HTTP 403 without file content:
 
 ```
 gh workflow run live-document-acceptance.yml \
+  --ref dev \
   -f candidate_sha=<40-char deployed candidate SHA> \
   -f shared_dev_bank_check_origin=https://<shared dev bank-console origin>
 ```
 
+`--ref dev` is required because the repository's default branch is `main`, while
+the reviewed standalone bank-check tool lives on `dev`.
+
+- **Reviewed tool checkout (replaces deploy-first limitation):** in both
+  standalone bank check mode (`shared_dev_bank_check_origin != ''`) and live
+  acceptance mode (`live_target_origin != ''`), `actions/checkout` checks out
+  `github.sha` (the workflow's own reviewed commit) instead of `candidate_sha`,
+  and `verify_checkout` requires `HEAD == WORKFLOW_SHA` and that `WORKFLOW_SHA`
+  is an ancestor of `refs/remotes/origin/dev` before authenticating to GCP or
+  calling shared dev. This replaces the previous limitation that required
+  waiting for shared dev to be redeployed with `shared-dev-bank-check.mjs` or
+  `second-tenant-session.ts`. The tested deployment is still bound by
+  `CANDIDATE_SHA`: every HTTP response must report
+  `x-drts-candidate-sha == CANDIDATE_SHA`, and missing or mismatched headers
+  (including reporting `WORKFLOW_SHA`) exit non-zero. Runner-validation and
+  `shared_dev_artifact_roundtrip` modes (and `push` runs) still check out
+  `candidate_sha` (or `github.sha` on push) and keep `HEAD == CANDIDATE_SHA`
+  unchanged. No toggle switch was added to `workflow_dispatch.inputs`.
+- **Separated version records and offline-test attribution:** in standalone bank
+  check mode (`shared_dev_bank_check`) and live acceptance mode
+  (`live_acceptance`), `run-status.json` (and `shared-dev-bank-check.json` for
+  bank check) record `candidate_sha` (deployed version under test),
+  `workflow_sha` and `tool_sha` (both equal to the reviewed workflow commit
+  checked out and executed), `verify_artifact_path`, and
+  `verify_artifact_sha256` separately; the tool SHA is never written into
+  `candidate_sha`. Because the same run executes the offline `sr-live-doc-001`
+  suite from the checked-out commit, `run-status.json` explicitly records
+  `checkout_target: "workflow_sha"`, `checked_out_sha`,
+  `offline_tests_subject: "tool_version"`, and
+  `offline_tests_sha: <workflow_sha>` in both modes. In
+  `runner_validation` and `shared_dev_artifact_roundtrip`, `run-status.json`
+  records `tool_sha: <candidate_sha>` (matching the checked-out commit whose
+  tools and tests actually ran), `checkout_target: "candidate_sha"`,
+  `offline_tests_subject: "candidate_version"`, and
+  `offline_tests_sha: <candidate_sha>`, while `workflow_sha` still records
+  `github.sha`. In `rejected_inputs`, `run-status.json` records `tool_sha: null`
+  alongside `checkout_target: null`, `offline_tests_subject: null`, and
+  `offline_tests_sha: null` (while `workflow_sha` still records `github.sha`).
 - **Mutually exclusive with `live_target_origin`:** supplying both fails
   immediately in `validate_inputs` and records `mode: "rejected_inputs"` and
   `status: "failed"` in `run-status.json` (never `"live_acceptance"`), so
@@ -240,16 +284,19 @@ When `live_target_origin` is supplied, the step `document_samples`
 (`live-document-samples.mjs`) finds the invoice, placard and report for the live
 cases. It runs after the Tenant session is issued and before the test step. It:
 
-1. Reads each of three lists once, with the origins and headers the cases use:
-   the Tenant invoice list, the platform admin placard list and the platform
-   admin report list. The invoice list is read with the Tenant session above.
+1. Reads three lists with the origins and headers the cases use: the Tenant
+   invoice list, the platform admin placard list and the platform admin report
+   list. The invoice list is read with the Tenant session above. No list is read
+   after the wait.
 2. Requires status 200 and `x-drts-candidate-sha` equal to `candidate_sha`. A
    401, a 403, another status or another version ends the run, and the message
-   names the service.
-3. Takes the first invoice with a manifest hash and a link, the first placard
-   with a link, and the first completed report that has rows. A report made for
-   one tenant is not used, because the report case requires the Tenant session to
-   be refused. Every kind that is missing is listed.
+   names the service. Every listed invoice must belong to tenant `...0201`.
+3. Takes the first invoice that has a manifest hash and a link and is not a
+   draft, the first placard with a link, and the first completed report that has
+   rows. A report made for one tenant is not used, because the report case
+   requires the Tenant session to be refused. When no invoice is usable, the
+   product is asked to make one, as described below. Every kind that is still
+   missing is listed.
 4. Keeps the links exactly as the product signed them and checks that each one
    names its own record, manifest hash and expiry.
 5. Waits until 30 seconds after the later expiry. It waits at most 20 minutes in
@@ -259,18 +306,54 @@ cases. It runs after the Tenant session is issued and before the test step. It:
    `GITHUB_ENV`.
 
 Each failure exits non-zero before anything is written to `GITHUB_ENV`, and the
-test step does not run. The step reads no signing secret and sends only GET
-requests. The product itself renews a link that has expired when a list is read,
-as it does for any console user.
+test step does not run. The step reads no signing secret. The product itself
+renews a link that has expired when a list is read, as it does for any console
+user.
+
+**When no invoice is usable.** The step asks the product to invoice one closed
+month, through `POST /api/tenant/invoices/generate` and with the same Tenant
+session. This is the only thing it writes. It never creates or changes a trip,
+and it does not touch the database. It:
+
+1. Writes only on shared dev. `DEV_GCP_PROJECT_ID` must be
+   `drts-dev-devcc-20260825`, and the API and tenant console origins of the
+   dispatch must equal the repository variables `DEV_CONTROL_PLANE_API_ORIGIN`
+   and `DEV_TENANT_CONSOLE_ORIGIN`.
+2. Reads the invoice list from the API itself first. The console reports only
+   its own version, so this checks the version of the API and the tenant of the
+   session before anything is written.
+3. Asks for the last 12 closed UTC months, newest first, one request each. It
+   leaves out a month that a listed invoice covers in whole or in part, so no
+   trip is billed twice. It stops at the first invoice and asks for no further
+   month after 2 minutes.
+4. Goes on to the next month only when the product answers "no eligible trips":
+   status 400, code `VALIDATION_ERROR` and exactly that message. The product uses
+   the same code for a period that is invalid or still open.
+5. Never sends a request again. After no answer, a 5xx or a success without an
+   invoice, it reads the console's list once. If that lists an invoice for
+   exactly that month it is used, otherwise the run stops.
+6. Takes the new invoice from the console's list, with the link the product
+   signed. The link check, the wait and the masking above apply to it unchanged.
+
+How to read the result in `execution-log.txt`:
+
+| Line                                                                                          | Meaning                                                                                                 |
+| :-------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------ |
+| `Invoice <id>: made by this run for <month>.`                                                 | This run made the invoice. A later run finds it in the list.                                            |
+| `Missing: a tenant invoice … None was made: no eligible trips in the closed months asked for` | The environment has nothing to invoice. It needs a finished `business_dispatch` trip in a closed month. |
+| `… refused this run's identity: HTTP 401` or `403`                                            | Access problem. This says nothing about trips.                                                          |
+| `… runs version <sha>, not the candidate <sha>`                                               | Another version is deployed.                                                                            |
+| `… this is not the registered shared dev environment: <setting>`                              | Nothing was sent to the API.                                                                            |
+| `… did not make an invoice for <month>: HTTP <status> (<code>)`                               | The product refused for another reason.                                                                 |
+| `No invoice is listed for <month> after an unclear answer`                                    | It may still appear. Check the list before another run.                                                 |
 
 `execution-log.txt` gets the ids, expiry times and errors, without links.
 `run-status.json` has the outcome as `document_samples_outcome`. The status step
 removes both links, and any other `sig=` value, from the uploaded files.
 
-**Time limits.** The job limit is 40 minutes: the previous 20 plus the longest
-wait. Past jobs without live cases took under two and a half minutes (runs
-45097641526 and 45124285777). The credentials outlast it, so nothing is issued
-again after the wait:
+**Time limits.** The job limit is 48 minutes, of which 20 are the longest wait
+and 3 are for making an invoice; the comment at `timeout-minutes` has the other
+parts. The credentials outlast it, so nothing is issued again after the wait:
 
 | Credential                       | Valid for | Source                                                                                                                                          |
 | :------------------------------- | :-------- | :---------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -351,11 +434,11 @@ During the upgrade for DOC-LIVE-RUNNER-UPGRADE-20261005 against current candidat
 
 A run without any of these exits non-zero, and none of them may be made up. The Tenant session above replaces none of them:
 
-| Session                                                                       | Status on 2026-12-24                                                                                                          |
-| :---------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------- |
-| `SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT` (another tenant, billing role) | **Missing.** The repository has no such secret, and no way to issue one was found. See "A second tenant on shared dev" below. |
-| `SR_LIVE_DOC_LIVE_SESSION_COOKIE` (`bank_finance`)                            | No such secret. The run can obtain it only when `shared_dev_demo_login` is chosen.                                            |
-| `SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER` (`bank_ops_viewer`)         | As above.                                                                                                                     |
+| Session                                                                       | Status on 2026-12-24                                                                                                                                                                                                                                               |
+| :---------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT` (another tenant, billing role) | **Issued ephemerally at runtime since SR-LIVE-DOC-001-DEV-7.** No longer read from GitHub secrets; `harness` wraps `vitest` with `second-tenant-session.ts run --` against dedicated test tenant `sr_live_doc_second_tenant` (`tenant-sr-live-doc-second-tenant`). |
+| `SR_LIVE_DOC_LIVE_SESSION_COOKIE` (`bank_finance`)                            | No such secret. The run can obtain it only when `shared_dev_demo_login` is chosen.                                                                                                                                                                                 |
+| `SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER` (`bank_ops_viewer`)         | As above.                                                                                                                                                                                                                                                          |
 
 Only the names of the repository's secrets were listed, never a value.
 
@@ -647,7 +730,7 @@ found.** Nothing was added.
 | :-------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Demo data                               | `S0002__demo_operational_seed.sql` defines tenant `...0202` (`TEN_PREMIUMCARD`). All four seeded tenant users (`V0029`, `V0085`) belong to `...0201`.          |
 | Tenant session of the deploy account    | The documented grants (`internal-key-exceptions.md` §7.9.1) are two actors, both in `...0201`.                                                                 |
-| Test members created by other workflows | `shared-dev-password-journey.yml` and the live mail workflow use `...0201`. The variable for a second tenant in `live-invoice-mail-acceptance.yml` is not set. |
+| Test members created by other workflows | `shared-dev-password-journey.yml` and the live mail workflow use `...0201`. At that time, `live-invoice-mail-acceptance.yml` did not have a second tenant yet. |
 | Repository secrets, names only          | No cross-tenant session. The only `SR_LIVE_DOC_` secret is the bank public key.                                                                                |
 | Bank console demo login                 | It signs a bank console cookie. The invoice and report cases need a Tenant console session, so it does not help here.                                          |
 
@@ -720,3 +803,290 @@ Passing proves only public-key pairing, valid PDF signature, and route denials.
 The three real role sessions, the five official live acceptance cases, and the
 four acceptance keys on `DOC-LIVE-RUNNER-UPGRADE-20261005` / `SR-LIVE-DOC-001`
 all remain pending.
+
+### Update 2026-12-25: Standalone bank check runs from reviewed tool version on dev (DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-6)
+
+**Base & gap check.** Base is `origin/dev`
+`6c7b625cf0c729ed1a5a1fdaf76672cac2590149` (fast-forwarded from initial worktree
+base `7bd3d8251fdece9cc03d592d79dc5ed3891e2d93`; the single intervening commit
+`6c7b625c` only touched `apps/voice-media-worker` / voice tests). Confirmed:
+
+- `bde55b162bba97ddde78918c77f9175c41dd8897` (`DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-5`)
+  is an ancestor of `origin/dev`, with zero commits since `bde55b16` touching
+  `.github/workflows/live-document-acceptance.yml`,
+  `tests/e2e/system-remediation/sr-live-doc-001/`, or
+  `tests/unit/system-remediation/sr-live-doc-001/` (no duplicate fix).
+- Deployed shared dev commit `1e57a54869ea6a17f5418d46a9ce986a2087b65e` does not
+  contain `tests/e2e/system-remediation/sr-live-doc-001/shared-dev-bank-check.mjs`.
+- `tests/unit/system-remediation/sr-bank-003/verify_artifact.py` SHA-256 is
+  `a9d0cd24b937eeeac2b548f48bc7f32501368952852b439d1545f4c10d833dde` (identical
+  at `1e57a548` and `HEAD`, and untouched by this change).
+- The repository's default branch is `main`, whose copy of
+  `.github/workflows/live-document-acceptance.yml` predates
+  `shared_dev_bank_check_origin`; standalone bank-check dispatches must pass
+  `--ref dev`.
+
+**Audit for `HEAD == CANDIDATE_SHA` assumptions in existing tests.** Grepped all
+files under `tests/unit/system-remediation/sr-live-doc-001/` and
+`tests/e2e/system-remediation/sr-live-doc-001/` for `HEAD`, `rev-parse`,
+`CANDIDATE_SHA`, `WORKFLOW_SHA`, `GITHUB_SHA`, and `resolveRuntimeShaBinding`:
+
+- Only `local-stack-acceptance.mjs` checks `CANDIDATE_SHA` against
+  `git rev-parse HEAD` (its unit test passes synthetic SHA arguments directly).
+  It is a local Docker entry point and is not run by
+  `.github/workflows/live-document-acceptance.yml`.
+- All 8 test files executed by the workflow were also run empirically with
+  `CANDIDATE_SHA=1e57a54869ea6a17f5418d46a9ce986a2087b65e`,
+  `WORKFLOW_SHA=$(git rev-parse HEAD)`, and
+  `SR_LIVE_DOC_SHARED_DEV_BANK_CHECK_ORIGIN=https://bank.example.invalid`:
+  **371 passed, 5 skipped (the 5 live cases only), 0 failed**. No existing test
+  outside the task scope required modification.
+
+#### §0.7 Acceptance evidence (offline, development VM)
+
+| Finding / Acceptance item                                                                                                               | Source & modification                                                                                                         | Before (TDD red) -> After                                                                                                                                                                                                                                                                                                    | Command, exit code, env & evidence                                                                                                                                    | Unverified / external limit                                    |
+| :-------------------------------------------------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------- |
+| Base `origin/dev` SHA & `bde55b16` ancestor, no duplicate fix                                                                           | `origin/dev` `6c7b625cf0c729ed1a5a1fdaf76672cac2590149`                                                                       | Ancestor `bde55b16` confirmed; `1e57a548` lacks `shared-dev-bank-check.mjs`; 0 intervening commits on workflow/sr-live-doc-001                                                                                                                                                                                               | `git merge-base --is-ancestor`, `git log`, `git ls-tree`, exit 0 (development VM)                                                                                     | None                                                           |
+| Offline repro before fix: missing `shared-dev-bank-check.mjs` on deployed SHA                                                           | `tests/unit/system-remediation/sr-live-doc-001/live-document-gate.test.ts` (temp git fixture + real workflow steps)           | 4 failed / 53 passed: checkout resolved `deployedSha` without `shared-dev-bank-check.mjs`, ref expr mismatched, `verify_checkout` exited 0 on `HEAD != WORKFLOW_SHA`, `run-status.json` lacked separated fields -> 57 passed                                                                                                 | `.local/doc-live-runner-upgrade-20261005-dev-6/01-tdd-red-gate.log` (TDD red) -> `vitest run .../live-document-gate.test.ts`, exit 0 (development VM)                 | None                                                           |
+| Only `shared_dev_bank_check_origin != ''` checks out `github.sha`; no toggle added                                                      | `.github/workflows/live-document-acceptance.yml` (`checkout.with.ref`); `workflow_dispatch.inputs` unchanged (9 inputs)       | Old `candidate_sha \|\| github.sha` -> `shared_dev_bank_check_origin != '' && github.sha \|\| candidate_sha \|\| github.sha`                                                                                                                                                                                                 | `live-document-gate.test.ts` evaluates all 4 input combinations + confirms 9 inputs, exit 0 (development VM)                                                          | Hosted workflow dispatch not run here                          |
+| Bank check verifies `HEAD == WORKFLOW_SHA` and `origin/dev` ancestry; other modes keep `HEAD == CANDIDATE_SHA`                          | `.github/workflows/live-document-acceptance.yml` (`verify_checkout` immediately after `checkout`, before `auth`)              | Old step ran after `id_token_platform` and required `HEAD == CANDIDATE_SHA` -> mode-aware check with `origin/dev` ancestry gate for bank-check only                                                                                                                                                                          | `live-document-gate.test.ts` tests mismatch, invalid SHA, unmerged SHA, missing `origin/dev` ref (all exit 1) and non-bank-check unmerged candidate (exit 0), exit 0  | Hosted workflow checkout not run here                          |
+| Deployed SHA still verified by `x-drts-candidate-sha == CANDIDATE_SHA` on every response                                                | `shared-dev-bank-check.mjs` + `live-document-runner.ts` (unchanged checks) + `shared-dev-bank-check.test.ts`                  | Added explicit counterexample returning tool `workflowSha` on `/statements` and PDF 200 -> exits 1 with `x-drts-candidate-sha` error                                                                                                                                                                                         | `vitest run .../shared-dev-bank-check.test.ts` (45 passed), exit 0 (development VM)                                                                                   | Live shared dev response headers pending approved run          |
+| Receipt & `run-status.json` separate `candidate_sha`, `workflow_sha`/`tool_sha`, `verify_artifact_sha256`, and offline-test attribution | `.github/workflows/live-document-acceptance.yml` (`Record run status`); `shared-dev-bank-check.mjs` (`runSharedDevBankCheck`) | Added `tool_sha`, `checkout_target`, `checked_out_sha`, `offline_tests_subject` (`tool_version` vs `candidate_version`), `offline_tests_sha`, `verify_artifact_path`, `verify_artifact_sha256`, `validate_inputs_outcome`, `verify_checkout_outcome`; fails closed on invalid `WORKFLOW_SHA` or missing `verify_artifact.py` | `live-document-gate.test.ts` (57 passed) & `shared-dev-bank-check.test.ts` (45 passed), exit 0 (development VM)                                                       | Live receipt artifact pending approved run                     |
+| Existing negative tests (wrong key, `UNSIGNED`, missing statement, SHA mismatch) retained and passing                                   | `tests/unit/system-remediation/sr-live-doc-001/shared-dev-bank-check.test.ts`                                                 | All 40 prior cases retained + 5 new DEV-6 cases (45 passed)                                                                                                                                                                                                                                                                  | `vitest run` full 8-file suite, exit 0 (development VM)                                                                                                               | None                                                           |
+| Receipt keeps `role_source: "dev_demo_login"`, `official_acceptance_satisfied: false`, and 3 missing real role sessions                 | `shared-dev-bank-check.mjs` (`MISSING_REAL_ROLE_SESSIONS`, `DEMO_LOGIN_LIMITATION`)                                           | Unchanged fields verified in happy-path and CLI tests                                                                                                                                                                                                                                                                        | `shared-dev-bank-check.test.ts`, exit 0 (development VM)                                                                                                              | Human / official role-session acceptance pending               |
+| Five live cases & gate unchanged; `verify_artifact.py` & product code untouched                                                         | `git diff --name-only origin/dev` lists only the 5 `write_scopes` files                                                       | Gate step untouched; 5 live case names match                                                                                                                                                                                                                                                                                 | `git diff --name-only origin/dev` & workflow `gate` step (`371 passed, 5 of 5 live cases skipped`), exit 0                                                            | None                                                           |
+| Full `sr-live-doc-001` unit + offline e2e suite green with only 5 live skips                                                            | All 8 suites executed with `CANDIDATE_SHA=1e57a548...` and `WORKFLOW_SHA=HEAD`                                                | 361 passed / 5 skipped (baseline) -> 371 passed / 5 skipped (+5 gate, +5 bank-check)                                                                                                                                                                                                                                         | `vitest run` + workflow `gate` step + `eslint --max-warnings=0` + `prettier --check` + scoped `tsc --noEmit`, exit 0 (development VM)                                 | Full-repo `typecheck` and hosted CI pending after push/handoff |
+| Docs updated with `--ref dev` trigger and replacement of deploy-first limitation                                                        | `docs/04-uat/system-remediation-20260906/live-document-acceptance-runner.md`                                                  | Updated "Standalone shared-dev bank statement check" and added this update                                                                                                                                                                                                                                                   | Content & Prettier check, exit 0                                                                                                                                      | None                                                           |
+| Round 1 reopen on `4a02d3aef` (PR #4611) — Required 1: `tool_sha` wrong outside bank-check mode                                         | `.github/workflows/live-document-acceptance.yml` (`Record run status`), `live-document-gate.test.ts`, this doc                | On `4a02d3aef`: `live_acceptance` and `runner_validation` recorded `tool_sha=workflow_sha` (Claude2 `sim.log` & `02-round1-reopen-red.log`, exit 1) -> fixed to `workflow_sha` in bank-check mode, `candidate_sha` in other modes, `null` in `rejected_inputs` (matching `offline_tests_sha`); `workflow_sha` unchanged      | `.local/doc-live-runner-upgrade-20261005-dev-6/02-round1-reopen-red.log` (exit 1) -> `vitest run` full 8-file suite + `Record run status` mode probe (development VM) | Hosted CI pending after Round 2 push/handoff                   |
+| Round 1 reopen on `4a02d3aef` (PR #4611) — Required 2: `VERIFY_CHECKOUT_OUTCOME` / `VALIDATE_INPUTS_OUTCOME` env wiring untested        | `tests/unit/system-remediation/sr-live-doc-001/live-document-gate.test.ts`                                                    | Previously deleting those `env` lines left all 57 tests green -> now asserts `VERIFY_CHECKOUT_OUTCOME`, `VALIDATE_INPUTS_OUTCOME`, `WORKFLOW_SHA`, `CANDIDATE_SHA`, `validateInputsStep.id`, and `verify_checkout` lacks `continue-on-error: true`                                                                           | `vitest run .../live-document-gate.test.ts`, exit 0 (development VM)                                                                                                  | None                                                           |
+| Round 1 reopen on `4a02d3aef` (PR #4611) — Nit: header comment line 10 omitted standalone bank-check exception                          | `.github/workflows/live-document-acceptance.yml` (lines 10-16)                                                                | Previously stated checkout always uses candidate SHA -> updated to note standalone shared-dev bank check exception                                                                                                                                                                                                           | `prettier --check .github/workflows/live-document-acceptance.yml`, exit 0                                                                                             | None                                                           |
+| Claude2 independent review, CI, and merge to `dev` on same SHA                                                                          | PR #4611 (Round 2 handoff after fixing `4a02d3aef`)                                                                           | Round 1 reopened on `4a02d3aef` -> all findings fixed locally, pending single push + handoff                                                                                                                                                                                                                                 | Pending                                                                                                                                                               | Hosted CI + Claude2 review + merge to `dev`                    |
+
+**Return to original cards (`DOC-LIVE-RUNNER-UPGRADE-20261005` and `SR-LIVE-DOC-001`).**
+This card replaces the prior requirement in the DEV-5 update above to wait for a
+shared-dev redeployment containing `shared-dev-bank-check.mjs`. Once Claude2
+review, CI, and merge to `dev` complete, record the full merge SHA back on both
+`DOC-LIVE-RUNNER-UPGRADE-20261005` and `SR-LIVE-DOC-001`. When no deployment or
+other shared acceptance run is active, the Supervisor schedules one live run via
+`SR-LIVE-DOC-001`:
+
+```sh
+gh workflow run live-document-acceptance.yml \
+  --ref dev \
+  -f candidate_sha=<full 40-char SHA currently deployed on shared dev> \
+  -f shared_dev_bank_check_origin=https://<shared dev bank-console origin>
+```
+
+Required repository configuration: `DEV_GCP_PROJECT_ID`, `DEV_WIF_PROVIDER`,
+`DEV_WIF_SERVICE_ACCOUNT`, and `SR_LIVE_DOC_LIVE_PUBLIC_KEY_PEM`. No workflow
+was triggered, no deployment or data creation occurred, and no local service,
+browser, or Docker container was started for this card. The three real role
+sessions, five official live acceptance cases, and four acceptance keys on
+`DOC-LIVE-RUNNER-UPGRADE-20261005` / `SR-LIVE-DOC-001` remain pending.
+
+### Update 2026-12-25: Wire second-tenant temporary login and dedicated test tenant into live mode (SR-LIVE-DOC-001-DEV-7)
+
+**Base & gap check.** Base is `origin/dev`
+`b718227c787f91354d122c4a2d816116ba573ee7`. Verified ancestors in `origin/dev`:
+`462719e06c1fad64707eaf0fd32915a2b3bd7c15` (`SR-LIVE-DOC-001-DEV-6`) and
+`31566ea94eb642e1497478f5bbeb253a187d9b25`
+(`DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-6`). Zero intervening commits touched
+`.github/workflows/live-document-acceptance.yml`,
+`tests/e2e/shared-dev-second-tenant/`, or `tests/unit/shared-dev-second-tenant/`
+(no duplicate wiring).
+
+**Full-repo secret grep.**
+`git grep -n "secrets\.SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT"` returns
+**0 matches** in workflows or product/runner code (the only match is the
+negative assertion string in
+`tests/unit/system-remediation/sr-live-doc-001/live-document-runner.test.ts:2862`).
+`SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT` remains only as the child-process
+environment variable name passed by `second-tenant-session.ts run --` to
+`vitest` (and read by `live-document-acceptance.test.ts`,
+`live-document-runner.ts`, `local-stack-acceptance.mjs`, and
+`shared-dev-bank-check.mjs`).
+
+**Time budget (job `timeout-minutes: 45`, Google ID token TTL: 60 min).**
+
+| Phase                                                           | Budget                               |
+| :-------------------------------------------------------------- | :----------------------------------- |
+| Prep (checkout, install, WIF auth, bank login, tenant session)  | ~4 min                               |
+| Wait for sampled document links to expire (`MAX_WAIT_MS`)       | 20 min                               |
+| Second-tenant setup (check/create tenant, invite, mail, login)  | ~7 min                               |
+| `vitest` under wrapper (`SECOND_TENANT_TIME_LIMIT_SECONDS=480`) | 8 min                                |
+| Cleanup, revoke, status record, artifact upload                 | ~4 min                               |
+| **Total**                                                       | **43 min <= 45 min < 60 min ID TTL** |
+
+**ID token replay safety.** Live mode mints dedicated tokens
+`id_token_second_tenant_api` (audience
+`https://drts-dev-api-r6ykdme3wa-uc.a.run.app`, matching `liveOrigin("api")`)
+and `id_token_second_tenant_admin` (audience
+`https://drts-dev-platform-admin-web-r6ykdme3wa-uc.a.run.app`, matching
+`liveOrigin("admin")`). Neither is written to `GITHUB_ENV` or passed to the
+`vitest` child process. They cannot trigger `WORKLOAD_ASSERTION_REPLAYED`:
+
+- `tests/e2e/agency-portal-business/shared-dev-password-journey-live.ts:363`
+  sends the invoker tokens solely in `x-serverless-authorization` (for Cloud Run
+  IAM ingress), never in `x-drts-google-id-token`.
+- `apps/api/src/modules/auth/google-workload-identity.adapter.ts:27,302-322`
+  reads only `x-drts-google-id-token` and calls
+  `consumeWorkloadIdentityAssertion` there.
+- `apps/api/src/modules/auth/auth.controller.ts:2306,2593` performs the one-shot
+  exchange assertion check only on `POST /api/auth/token`.
+- `apps/api/src/common/auth/bootstrap-auth.guard.ts:879-902` runs the Google
+  ID token fallback only when `policy.allowedRealms` is strictly `["system"]`;
+  all tenant/platform routes ignore it.
+- `apps/platform-admin-web/app/control-plane-proxy/[...path]/route.ts:116-196`
+  strips incoming auth headers via blocklist and mints its own metadata identity
+  token when proxying to the API.
+
+**Sequential execution policy.** Live mode shares
+`concurrency.group: shared-dev-password-journey` (`cancel-in-progress: false`)
+with `.github/workflows/shared-dev-password-journey.yml` and
+`.github/workflows/live-invoice-mail-acceptance.yml`; all other modes keep
+`live-document-acceptance-<candidate_sha || github.sha>`. Because the test
+mailbox is shared, **`shared-dev-password-journey.yml`,
+`live-invoice-mail-acceptance.yml`, `live-mail-acceptance.yml`,
+`deploy-dev.yml`, and live `live-document-acceptance.yml` must execute
+sequentially (never concurrently).**
+
+**`SR-LIVE-INVOICE-MAIL-20261007` reuse.** `SR-LIVE-INVOICE-MAIL-20261007-DEV-3`
+(2026-12-25) wired the invoice mail acceptance to the same dedicated test tenant
+(`tenant-sr-live-doc-second-tenant`) and to the temporary `tenant_viewer` login
+from `second-tenant-session.ts run --`. When DEV-7 was delivered, that workflow
+could not reuse either: it accepted only a UUID tenant ID, needed a
+`tenant_admin` registered in dev WIF, and required the second tenant to have a
+downloadable invoice or eligible trips. All three requirements have been removed.
+See `SR-LIVE-INVOICE-MAIL-20261007.md` for the replacement checks and limits.
+
+#### §0.7 Acceptance evidence (offline, development VM)
+
+| Finding / Acceptance item                                                   | Source & modification                                                                                                         | Before (TDD red) -> After                                                                                                                                                   | Command, exit code, env & evidence                                                                  | Unverified / external limit                          |
+| :-------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------- | :--------------------------------------------------- |
+| Base SHA `b718227c`, ancestors `462719e0` & `31566ea9`, no duplicate wiring | `git merge-base --is-ancestor`, `git log`                                                                                     | Confirmed ancestors; 0 intervening commits on workflow or second-tenant files                                                                                               | `git rev-parse`, `git merge-base --is-ancestor`, exit 0 (development VM)                            | None                                                 |
+| TDD red before fix: live mode lacks cross-tenant login                      | `live-document-runner.test.ts` (`SR-LIVE-DOC-001-DEV-7`)                                                                      | Failed on unmodified workflow: `secrets.SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT` present, no wrapper, `listMissingLiveInputs` returned cross-tenant -> green           | `.local/sr-live-doc-001-dev-7/01-tdd-red.log` (exit 1) -> `vitest run`, exit 0 (development VM)     | None                                                 |
+| Ephemeral cross-tenant session via `run --`, child env only                 | `.github/workflows/live-document-acceptance.yml` (`harness`), `live-document-runner.test.ts`                                  | Wraps `vitest` with `second-tenant-session.ts run --`, `tee` outside; parent env has no session, child env has `listMissingLiveInputs == []`                                | `vitest run .../live-document-runner.test.ts` (136 passed), exit 0 (development VM)                 | Real shared dev run pending                          |
+| Zero reads of `secrets.SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT`        | `.github/workflows/live-document-acceptance.yml` (env & redaction list removed)                                               | Removed secret mapping with no fallback; full-repo grep returns 0 workflow/code secret reads                                                                                | `git grep -n "secrets\.SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT"` (test assertion only), exit 0 | None                                                 |
+| `always()` cleanup step & fail-closed status gating                         | `.github/workflows/live-document-acceptance.yml` (`second_tenant_cleanup`, `Record run status`), `live-document-gate.test.ts` | Runs on failure/timeout/cancel (`always()`), no `continue-on-error`; `run-status.json` fails if step non-success or either receipt missing/unconfirmed                      | `vitest run .../live-document-gate.test.ts` (61 passed), exit 0 (development VM)                    | Actual GitHub cancellation grace window untested     |
+| Dedicated test tenant create-once/reuse, no 0202, no SQL/seed/migration     | `tests/e2e/shared-dev-second-tenant/second-tenant-session.ts` (`SECOND_TENANT_SPEC`, `findTenant`, `ensureTenant`)            | Replaced `0202` with `sr_live_doc_second_tenant` (`tenant-sr-live-doc-second-tenant`, `.invalid` email); creates once via `sendPrivileged`, reuses on rerun, 0 emails       | `vitest run .../second-tenant-session.test.ts` (110 passed), exit 0 (development VM)                | Real shared dev tenant creation pending              |
+| Stops without modification on name mismatch, inactive, or wrong ID/code     | `second-tenant-session.ts`, `second-tenant-session.test.ts`                                                                   | Tested `tenant_name_mismatch`, `tenant_not_active`, `tenant_mismatch`, `tenant_create_failed`, duplicate match, and cleanup edge cases -> 0 member writes, 0 emails         | `vitest run .../second-tenant-session.test.ts`, exit 0 (development VM)                             | None                                                 |
+| New tenant `tenant_viewer` gets 404 invoice / 403 report                    | `second-tenant-session.test.ts` (`new World({ createTenant: false })`)                                                        | Freshly created dedicated tenant returns `200 []`, `404 NOT_FOUND`, `403 REPORT_JOB_TENANT_SCOPE_FORBIDDEN` (counterexample without scopes returns `403 AUTH_SCOPE_DENIED`) | `vitest run .../second-tenant-session.test.ts`, exit 0 (development VM)                             | Live deployed check pending                          |
+| Live mode checks out `origin/dev` tool SHA; separate `run-status.json`      | `.github/workflows/live-document-acceptance.yml` (`checkout`, `verify_checkout`, `Record run status`)                         | Live mode checks `HEAD == WORKFLOW_SHA` + `origin/dev` ancestry; `candidate_sha` stays deployed SHA, `tool_sha` & `offline_tests_sha` record `workflow_sha`                 | `vitest run .../live-document-gate.test.ts`, exit 0 (development VM)                                | Hosted checkout pending                              |
+| Offline & standalone bank-check modes unchanged; negative cases kept        | `live-document-gate.test.ts`, `shared-dev-bank-check.test.ts`, `live-document-samples.test.ts`                                | All existing modes and negative cases remain green; `runner_validation` keeps `tool_sha == candidate_sha`                                                                   | Full 9-file suite (`490 passed, 5 skipped, 0 failed`), exit 0 (development VM)                      | None                                                 |
+| Shared concurrency group in live mode only                                  | `.github/workflows/live-document-acceptance.yml` (`concurrency`)                                                              | Matches `shared-dev-password-journey` (`cancel-in-progress: false`) in live mode; per-SHA group otherwise                                                                   | `vitest run .../live-document-gate.test.ts`, exit 0 (development VM)                                | Hosted queue serialization untested                  |
+| Budget < job timeout < 60m ID token lifetime; replay-safe tokens            | Workflow `timeout-minutes: 45`, `SECOND_TENANT_TIME_LIMIT_SECONDS=480`, `id_token_second_tenant_api/admin`                    | 43m <= 45m < 60m; real `GoogleWorkloadIdentityAdapter` + `BootstrapAuthGuard` test proves one-shot replay rejection and zero collision with `x-serverless-authorization`    | `vitest run .../live-document-runner.test.ts` + source citations above, exit 0 (development VM)     | Hosted token minting pending                         |
+| All 9 uploaded files redact sessions/tokens/emails/passwords/invites        | Workflow `Record run status` (fixed escaped-JSON password & `%2B` email regex; moved `roundtrip_path` into JSON redaction)    | Counterexample confirms opaque ID tokens survive without env vars; with full env all 9 uploaded files contain 0 planted secrets                                             | `vitest run .../live-document-runner.test.ts`, exit 0 (development VM)                              | GitHub Actions `::add-mask::` rendering untested     |
+| Five live cases unchanged; gate, types, lint, prettier, workflow syntax     | `live-document-acceptance.test.ts` & `gate` untouched; 7 files inside `write_scopes`                                          | 15 passed / 5 skipped (only the 5 live cases); scoped `tsc`, `eslint --max-warnings=0`, `prettier --check`, YAML/`bash -n`/`py_compile`, `test_workflow_timeouts.py` all 0  | All checks executed on development VM, exit 0                                                       | Full-repo `typecheck` & hosted CI pending after push |
+| No trigger/deploy/mail/acceptance keys; Claude2 review & CI before merge    | Offline dev only; draft PR against `dev`                                                                                      | Not triggered, not deployed, no mail sent, 0 formal acceptance keys recorded                                                                                                | Pending push, draft PR, CI, and Claude2 review                                                      | Hosted CI + Claude2 review + merge to `dev`          |
+
+**Return to original cards (`SR-LIVE-DOC-001` and `DOC-LIVE-RUNNER-UPGRADE-20261005`).**
+After Claude2 review, CI, and merge to `dev`, record the full merge SHA back on
+both cards. When no deployment or other shared-mailbox workflow is running, the
+Supervisor triggers live mode with:
+
+```sh
+gh workflow run live-document-acceptance.yml \
+  --ref dev \
+  -f candidate_sha=a8a8440a91ed3a017dd55e4f47660e9f7bf948ef \
+  -f live_target_origin=https://drts-dev-bank-console-web-r6ykdme3wa-uc.a.run.app \
+  -f live_api_origin=https://drts-dev-api-r6ykdme3wa-uc.a.run.app \
+  -f live_tenant_console_origin=https://drts-dev-tenant-console-web-r6ykdme3wa-uc.a.run.app \
+  -f live_platform_admin_origin=https://drts-dev-platform-admin-web-r6ykdme3wa-uc.a.run.app \
+  -f live_bank_code=<authorized bank tenant code> \
+  -f live_statement_path=/artifacts/statements/<authorized statement id>.pdf \
+  -f bank_login_source=<stored_cookie or shared_dev_demo_login>
+```
+
+(Replace `candidate_sha` if shared dev has moved beyond `publish/v2026.12.25.0`.)
+Still missing before formal acceptance on `SR-LIVE-DOC-001` /
+`DOC-LIVE-RUNNER-UPGRADE-20261005`: one approved hosted live run, verification
+that `pwd-tenant` is in `drts-dev-smtp-recipient-allowlist`, shared dev document
+sample availability (invoice, placard, report), confirmation that
+`SR_LIVE_DOC_LIVE_PUBLIC_KEY_PEM` matches the deployed bank signing key, and
+Claude2's decision on `shared_dev_demo_login` vs two stored bank cookies. No
+formal acceptance key is recorded by this card.
+
+### Update 2026-12-26: The runner makes a missing invoice through the product (DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-8)
+
+**Base.** `origin/dev` `5aa3009506ccc9191984a34dd0aea4b3f2de5449`. It contains
+`79e61b74` (DEV-4, the sample step) and `0119c364` (SR-LIVE-DOC-001-DEV-7).
+
+**What failed.** The formal run 51871442058 (job 160369363015) against
+`a8a8440a91ed3a017dd55e4f47660e9f7bf948ef` stopped in `document_samples` with
+`Missing: a tenant invoice with a manifest hash and a download link (0 listed).`
+None of the five live cases ran. The placard and the report were available. The
+record is in the section `SR-LIVE-DOC-001-DEV-8` of `SR-LIVE-DOC-001.md`, in
+commit `95104acd64c7865eda8d358a449c6fcd975b1db6`, merged to `dev` as
+`e7b3ece6f3f72056b97247c319122f5852dd302a` (#4739) after this card's base. The seed
+writes
+`billing.tenant_invoices`, but the product lists `billing.phase1_tenant_invoices`,
+which only the generate API fills. The step could only read, so it could never
+get past an empty list.
+
+**Interface differences found.** `invoice-fixture.ts` is the fixture of
+`SR-LIVE-INVOICE-MAIL-20261007`. It stays as it is and is not imported here:
+
+| Point                 | `live-document-samples.mjs` (base)                     | `invoice-fixture.ts`                                   | Now in `live-document-samples.mjs`                                     |
+| :-------------------- | :----------------------------------------------------- | :----------------------------------------------------- | :--------------------------------------------------------------------- |
+| Where it reads        | Tenant console, session cookie                         | API, bearer session and `x-tenant-id`                  | Console as before; the API only when an invoice has to be made         |
+| Field names           | As sent (`artifact_url`)                               | Converted (`artifactUrl`)                              | As sent                                                                |
+| No usable invoice     | Stops                                                  | Asks for 12 closed months                              | Asks for the same 12 months                                            |
+| "No eligible trips"   | Not handled                                            | Any 400 with `VALIDATION_ERROR`                        | Also the exact message; an invalid or open period has the same code    |
+| No clear answer, 5xx  | Not handled                                            | Stops                                                  | Reads the list once, then stops; never sends again                     |
+| Unusable new invoice  | Not handled                                            | Goes on to the next month, which can make several      | Stops                                                                  |
+| Months already billed | Not handled                                            | Asked for again                                        | Left out                                                               |
+| Target                | Any origin                                             | Allowed origins, project and tenant (`validateTarget`) | Making one needs the registered project, API origin and console origin |
+| Link                  | Kept, used after its own expiry                        | Downloaded at once, not kept                           | Kept, used after its own expiry                                        |
+| File behind the link  | Checked by the invoice case, after the link is renewed | Downloaded and hashed before selection                 | Unchanged                                                              |
+
+The generate contract is the same in the deployed version and in the base:
+`git diff a8a8440a 5aa30095 -- apps/api/src/modules/billing-settlement` is empty.
+`generateTenantInvoice` recognises a repeated period only in the memory of the
+instance that answers. A lost request that is sent again can therefore make a
+second invoice, which is why the step never does that.
+
+#### §0.7 Acceptance evidence (offline, development VM)
+
+The tests use the product's `BillingSettlementController`, its service, its error
+format, its PDF and its download controller. Trips enter through the product's
+own trip-completed handler. The network, the clock, the wait and the database are
+stood in for. Logs are in
+`.local/doc-live-runner-upgrade-20261005-dev-8/` of the main workspace.
+
+| Acceptance item                                       | Change and test                                                                                                | Before → after                                                                                                                                                                    | Not shown here                            |
+| :---------------------------------------------------- | :------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :---------------------------------------- |
+| Base and interface differences recorded               | This section                                                                                                   | Not applicable                                                                                                                                                                    | None                                      |
+| Empty list with status 200 reproduced offline         | `makes one through the product API …` run against the base script                                              | Base: exit 1 with `(0 listed)` although October has an eligible trip; 40 failed, 52 passed (`01-red-before-fix.log`) → 92 passed                                                  | None                                      |
+| A usable invoice is kept, with its link               | `findInvoice`; `reads each list once … makes no invoice when one is usable`                                    | Three GET requests, no POST, still one invoice; the link written is the text the product signed                                                                                   | None                                      |
+| Only the registered tenant, environment and version   | `makeInvoice`, `readInvoices`; `sends nothing to the API when …`, `writes nothing when the API itself runs …`  | Another project, API origin, console origin, API version or tenant: no POST. The three repository variables, read on 2026-12-26, match the origins and project of run 51871442058 | None                                      |
+| No trips, no access and wrong version told apart      | `hasNoEligibleTrips`, `requireAccess`, `requireCandidate`; `says so when no closed month …`, `is refused by …` | Different messages, exit 1 each; also run as the workflow's own command (12 requests, exit 1). Other 400s and the same text from another version are not "no trips"               | None                                      |
+| No database write, no change to trips or invoices     | The only POST is the generate API; `nor bill its month again`                                                  | Months with a listed invoice are left out. An unclear answer never leads to a second request                                                                                      | None                                      |
+| Real expiry, five cases, signature and role negatives | `live-document-acceptance.test.ts`, `live-document-runner.ts` and the gate step are untouched                  | The new link works one second before its expiry and answers 410 afterwards. The end-to-end file still has 15 passed and 5 skipped                                                 | The five live cases did not run           |
+| Offline tests for all outcomes                        | `live-document-samples.test.ts`, `live-document-gate.test.ts`                                                  | 53 cases before, 92 now. Weakening 28 safeguards and selection rules of the new code, one at a time, made at least one case fail each time (`06-mutants.txt`)                     | None                                      |
+| CI, Gemini2's review and merge                        | One candidate                                                                                                  | Pending when this was written                                                                                                                                                     | Recorded by the candidate lifecycle       |
+| No formal run, deployment or acceptance key           | Nothing was dispatched and shared dev was not contacted                                                        | Not applicable                                                                                                                                                                    | One authorised formal run is still needed |
+
+```sh
+pnpm exec vitest run tests/unit/system-remediation/sr-live-doc-001/ tests/e2e/system-remediation/sr-live-doc-001/ --no-file-parallelism --maxConcurrency=1
+```
+
+Result on the development VM, run as three groups at the same time: 8 files, 419
+passed, 5 skipped (the five live cases), 0 failed, exit 0 (`02-samples-gate.log`,
+`03-runner-e2e.log`, `04-other.log`). ESLint with no warnings, Prettier, a scoped
+`tsc` over the two changed test files (`05-tsc-scoped.log`) and
+`tools/ci/test_workflow_timeouts.py` exit 0. The full typecheck runs in CI.
+
+**Still unknown.** Whether tenant `...0201` has a finished `business_dispatch`
+trip in a closed month on shared dev. The seeds have none: they never write
+`ops.phase1_driver_tasks`, and a local database with only the seeds answered "no
+eligible trips" for all 12 months (`SR-LIVE-DOC-001-DEV-8`,
+`.local/sr-live-doc-001-dev-8/repro/result.txt`). If shared dev has none either,
+the next formal run stops with the "no eligible trips" line above, and the trip
+has to come from a real product journey. A trip that finishes in December 2026
+counts from 2027-01-01 00:00 UTC. This card does not create one.
+
+**Return to the original cards.** `DOC-LIVE-RUNNER-UPGRADE-20261005` keeps its
+candidate `992975969b8e32c402d9a776ee7b090c20724a82`, its review and its four
+acceptance keys. After the merge, the merge SHA is recorded on this card and on
+`SR-LIVE-DOC-001`, where the next formal run uses `--ref dev` as before. This card
+records no acceptance key.

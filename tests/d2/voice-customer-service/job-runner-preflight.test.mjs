@@ -157,7 +157,12 @@ for (const audience of [undefined, ""]) {
  * Runs the real job entrypoint offline. fetch and socket listening are doubled,
  * and the worker is a script that records its API settings and exits.
  */
-function runJobOffline({ audience, dryRun }) {
+function runJobOffline({
+  audience,
+  dryRun,
+  cases = "VA-A02",
+  workerReady = false,
+}) {
   const dir = mkdtempSync(join(tmpdir(), "voice-d2-job-runner-"));
   try {
     const preload = join(dir, "preload.mjs");
@@ -190,6 +195,10 @@ globalThis.fetch = async (input, init = {}) => {
     return authorized
       ? new Response("{}", { headers: { "x-drts-candidate-sha": "${CANDIDATE_SHA}" } })
       : new Response("Forbidden", { status: 403 });
+  if (${JSON.stringify(workerReady)} && url.hostname === "127.0.0.1" && url.pathname === "/health")
+    return new Response("{}", { status: 200 });
+  if (${JSON.stringify(workerReady)} && url.hostname === "127.0.0.1" && url.pathname === "/ready")
+    return new Response("{}", { status: 503 });
   throw new Error("offline_network_disabled");
 };
 `,
@@ -223,7 +232,7 @@ if (VOICE_API_BASE_URL)
         env: {
           PATH: process.env.PATH ?? "",
           CANDIDATE_SHA,
-          CASES: "VA-A02",
+          CASES: cases,
           DRY_RUN: String(dryRun),
           D2_CANDIDATE_ROOT: join(dir, "absent"),
           D2_WORKER_ENTRYPOINT: dryRun ? join(dir, "absent.mjs") : worker,
@@ -246,6 +255,7 @@ if (VOICE_API_BASE_URL)
     const bundle = JSON.parse(run.stdout.trim().split("\n").at(-1));
     assert.equal(bundle.d2_harness_channel, "sanitized_bundle");
     return {
+      bundle,
       preflight: bundle.manifest.iam_preflight,
       fetched: readFileSync(fetchLog, "utf8")
         .trim()
@@ -286,6 +296,30 @@ test("the job probes health and starts its worker with VOICE_API_WORKLOAD_AUDIEN
     VOICE_API_BASE_URL: "http://127.0.0.1:4000/api",
     VOICE_API_WORKLOAD_AUDIENCE: API_BASE_URL,
   });
+});
+
+test("live VA-R05 and VA-R06 without fixture pgservice report fixture_unavailable without starting synthetic calls", () => {
+  const { bundle, fetched } = runJobOffline({
+    audience: API_BASE_URL,
+    dryRun: false,
+    cases: "VA-R05,VA-R06",
+    workerReady: true,
+  });
+  const byId = Object.fromEntries(
+    bundle.case_results.case_results.map((row) => [row.case_id, row]),
+  );
+  assert.equal(byId["VA-R05"].status, "not_run");
+  assert.equal(byId["VA-R05"].reason, "fixture_unavailable");
+  assert.equal(byId["VA-R06"].status, "not_run");
+  assert.equal(byId["VA-R06"].reason, "fixture_unavailable");
+  assert.equal(
+    bundle.manifest.iam_preflight.worker_boot.executed_synthetic_calls,
+    0,
+  );
+  assert.equal(
+    fetched.some(({ url }) => url.includes("texttospeech.googleapis.com")),
+    false,
+  );
 });
 
 test("without VOICE_API_WORKLOAD_AUDIENCE the job reports the IAM rejection and asks for no token", () => {

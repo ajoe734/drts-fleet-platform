@@ -9,7 +9,7 @@ import { REALM_COLORS } from "@drts/ui-tokens";
 import { getTenantSession } from "@/lib/api-client";
 import { sanitizeReturnPath } from "@/lib/auth/session";
 import { getServerLocale } from "@/lib/server-locale";
-import { t } from "@/lib/translations";
+import { type Locale, type TranslationKey, t } from "@/lib/translations";
 import { PortalLoginFormSection } from "@/components/portal-login-form";
 
 export const dynamic = "force-dynamic";
@@ -20,14 +20,29 @@ const th = buildCanvasTheme({
   density: "compact",
 });
 
+const LOGIN_ERROR_KEYS: Record<string, TranslationKey> = {
+  AUTH_STATE_MISMATCH: "login.error.stateMismatch",
+  AUTH_STATE_EXPIRED: "login.error.stateExpired",
+  AUTH_LOGIN_CANCELLED: "login.error.cancelled",
+  AUTH_CALLBACK_UNAVAILABLE: "login.error.unavailable",
+  AUTH_SESSION_EXCHANGE_DENIED: "login.error.exchangeDenied",
+};
+
+function loginErrorMessage(error: string, locale: Locale): string {
+  // `error` comes from the URL, so only the codes listed above may match.
+  const key = Object.hasOwn(LOGIN_ERROR_KEYS, error)
+    ? LOGIN_ERROR_KEYS[error]
+    : undefined;
+  return t(key ?? "login.error.default", locale);
+}
+
 export default async function LoginPage({
   searchParams,
 }: {
   searchParams?: Promise<{
     redirect_uri?: string;
     return_url?: string;
-    error?: string;
-    message?: string;
+    error?: string | string[];
   }>;
 }) {
   const session = await getTenantSession();
@@ -41,6 +56,7 @@ export default async function LoginPage({
 
   const locale = await getServerLocale();
   const tenantColors = REALM_COLORS.tenant.dark;
+  const error = Array.isArray(params.error) ? params.error[0] : params.error;
 
   return (
     <main
@@ -85,8 +101,9 @@ export default async function LoginPage({
             subtitle={t("login.subtitle", locale)}
           />
 
-          {params.error ? (
+          {error ? (
             <div
+              role="alert"
               style={{
                 marginTop: 16,
                 padding: "12px 16px",
@@ -98,10 +115,7 @@ export default async function LoginPage({
                 lineHeight: 1.5,
               }}
             >
-              <strong>{t("login.error.title", locale)}</strong> {params.error}
-              {params.message ? (
-                <p style={{ marginTop: 4 }}>{params.message}</p>
-              ) : null}
+              {loginErrorMessage(error, locale)}
             </div>
           ) : null}
 

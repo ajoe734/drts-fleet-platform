@@ -1,12 +1,13 @@
 /**
- * SR-LIVE-FINANCE-001-DEV-2 — reads the submitted finance evidence file and the
+ * SR-LIVE-FINANCE-001-DEV-2 — reads the submitted finance evidence and the
  * independently supplied candidate SHA from the environment, then hands both to
  * `evaluateSrLiveFinanceEvidence`. All acceptance rules stay in `evidence.ts`;
  * this module only adds codes for unusable input.
  *
- * A raw ECPay Stage receipt (`pax-psp-sandbox-evidence/v1`) is also accepted as
- * the evidence file. `stage-receipt.ts` converts it first; the same evaluator
- * then judges it.
+ * The evidence path may also name raw ECPay Stage receipts
+ * (`pax-psp-sandbox-evidence/v1`): the unpacked artifact directory of one run,
+ * or a single receipt. `stage-receipt.ts` converts them first; the same
+ * evaluator then judges all of them at once.
  *
  * Every value it returns is a fixed code, an acceptance key or a boolean. File
  * paths, SHAs, parser messages and evidence values are never returned.
@@ -15,7 +16,7 @@
  * shared config cannot compile the Nest parameter decorators that `evidence.ts`
  * pulls in through `payment-method.service.ts`.
  */
-import { readFileSync, statSync } from "node:fs";
+import { readFileSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -25,6 +26,7 @@ import {
   SR_LIVE_FINANCE_REQUIRED_ACCEPTANCE_KEYS,
   evaluateSrLiveFinanceEvidence,
   isValidFullSha,
+  validatePaymentScenarioReceipt,
   type GateEvaluation,
   type SrLiveFinanceEvaluationReport,
   type SrLiveFinanceEvidenceBundle,
@@ -32,9 +34,11 @@ import {
   type SrLiveFinanceRequiredAcceptanceKey,
 } from "./evidence";
 import {
-  convertStageReceipt,
+  convertStageReceipts,
   isStageReceipt,
+  type JsonObject,
   type StageReceiptConversion,
+  type StageReceiptGaps,
   type StageReceiptRefusalCode,
 } from "./stage-receipt";
 
@@ -47,6 +51,7 @@ export type SrLiveFinanceInputCode =
   | "evidence_file_unreadable"
   | "evidence_json_invalid"
   | "evidence_evaluation_failed"
+  | "stage_receipt_unrecognized"
   | StageReceiptRefusalCode;
 
 export type SrLiveFinanceLoadState =
@@ -109,42 +114,94 @@ function readExpectedCandidateSha(env: NodeJS.ProcessEnv): {
     : { sha: "", codes: ["candidate_sha_invalid_format"] };
 }
 
-function readSubmittedEvidence(env: NodeJS.ProcessEnv): {
+interface SubmittedEvidence {
   submitted: boolean;
   value: unknown;
+  /** Set when the submission consists of Stage receipts, not a bundle. */
+  stageReceipts: readonly JsonObject[] | null;
   codes: SrLiveFinanceInputCode[];
-} {
-  const evidencePath = env.DRTS_LIVE_FINANCE_EVIDENCE_PATH?.trim() || "";
-  if (!evidencePath) {
-    return {
-      submitted: false,
-      value: null,
-      codes: ["evidence_path_not_provided"],
-    };
-  }
+}
 
+/** The recorder names its receipts `evidence.json` and `evidence-<scenario>.json`. */
+const STAGE_RECEIPT_FILE_NAME = /^evidence(?:-.+)?\.json$/;
+
+function noEvidence(
+  code: SrLiveFinanceInputCode,
+  submitted: boolean,
+): SubmittedEvidence {
+  return { submitted, value: null, stageReceipts: null, codes: [code] };
+}
+
+function readJsonFile(
+  file: string,
+): { value: unknown } | { code: SrLiveFinanceInputCode } {
   let text: string;
   try {
-    if (!statSync(evidencePath).isFile()) {
-      return {
-        submitted: true,
-        value: null,
-        codes: ["evidence_file_unreadable"],
-      };
+    text = readFileSync(file, "utf8");
+  } catch {
+    return { code: "evidence_file_unreadable" };
+  }
+  try {
+    return { value: JSON.parse(text) as unknown };
+  } catch {
+    // V8 parser messages quote the input, so the error itself is dropped.
+    return { code: "evidence_json_invalid" };
+  }
+}
+
+/** One unusable receipt file makes the directory unusable as a whole. */
+function readStageReceiptDirectory(files: readonly string[]) {
+  const stageReceipts: JsonObject[] = [];
+  for (const file of files) {
+    const read = readJsonFile(file);
+    if ("code" in read) {
+      return noEvidence(read.code, true);
     }
-    text = readFileSync(evidencePath, "utf8");
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ENOENT"
-      ? { submitted: false, value: null, codes: ["evidence_file_not_found"] }
-      : { submitted: true, value: null, codes: ["evidence_file_unreadable"] };
+    if (!isStageReceipt(read.value)) {
+      return noEvidence("stage_receipt_unrecognized", true);
+    }
+    stageReceipts.push(read.value);
+  }
+  return stageReceipts.length > 0
+    ? { submitted: true, value: null, stageReceipts, codes: [] }
+    : noEvidence("evidence_file_not_found", false);
+}
+
+function readSubmittedEvidence(env: NodeJS.ProcessEnv): SubmittedEvidence {
+  const evidencePath = env.DRTS_LIVE_FINANCE_EVIDENCE_PATH?.trim() || "";
+  if (!evidencePath) {
+    return noEvidence("evidence_path_not_provided", false);
   }
 
   try {
-    return { submitted: true, value: JSON.parse(text) as unknown, codes: [] };
-  } catch {
-    // V8 parser messages quote the input, so the error itself is dropped.
-    return { submitted: true, value: null, codes: ["evidence_json_invalid"] };
+    const stats = statSync(evidencePath);
+    if (stats.isDirectory()) {
+      return readStageReceiptDirectory(
+        readdirSync(evidencePath)
+          .filter((name) => STAGE_RECEIPT_FILE_NAME.test(name))
+          .sort()
+          .map((name) => path.join(evidencePath, name)),
+      );
+    }
+    if (!stats.isFile()) {
+      return noEvidence("evidence_file_unreadable", true);
+    }
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT"
+      ? noEvidence("evidence_file_not_found", false)
+      : noEvidence("evidence_file_unreadable", true);
   }
+
+  const read = readJsonFile(evidencePath);
+  if ("code" in read) {
+    return noEvidence(read.code, true);
+  }
+  return {
+    submitted: true,
+    value: read.value,
+    stageReceipts: isStageReceipt(read.value) ? [read.value] : null,
+    codes: [],
+  };
 }
 
 /**
@@ -189,29 +246,69 @@ function resolveState(
     : "missing_evidence";
 }
 
-function toGapCodes(fields: readonly string[]): string[] {
-  return fields.map((field) => `stage_receipt_field_missing:${field}`);
+type ScenarioCodes = Partial<Record<SrLiveFinancePaymentScenario, string[]>>;
+
+function toGapCodes(
+  stage: StageReceiptConversion | null,
+  ...kinds: readonly (keyof StageReceiptGaps)[]
+): ScenarioCodes {
+  return Object.fromEntries(
+    Object.entries(stage?.gaps ?? {}).map(([scenario, gaps]) => [
+      scenario,
+      kinds.flatMap((kind) =>
+        gaps[kind].map(
+          (field) => `stage_receipt_field_missing:${scenario}:${field}`,
+        ),
+      ),
+    ]),
+  );
 }
 
-/** Where each evaluator field the Stage receipt lacks counts as a gap. */
+/** Where each evaluator field a Stage receipt lacks counts as a gap. */
 function stageFieldGaps(
   stage: StageReceiptConversion | null,
 ): Partial<Record<SrLiveFinanceRequiredAcceptanceKey, string[]>> {
-  return stage
-    ? {
-        payment_recovery_reconciliation: toGapCodes([
-          ...stage.missingScenarioFields,
-          ...stage.missingRefundFields,
-        ]),
-        live_candidate_sha: toGapCodes(stage.missingProvenanceFields),
-      }
-    : {};
+  return {
+    payment_recovery_reconciliation: Object.values(
+      toGapCodes(stage, "scenarioFields", "refundFields"),
+    ).flat(),
+    live_candidate_sha: Object.values(
+      toGapCodes(stage, "provenanceFields"),
+    ).flat(),
+  };
+}
+
+/**
+ * The evaluator lists missing evidence for all scenarios together, so each
+ * receipt is read once more to say which scenario a code belongs to. A code the
+ * joint report does not hold is dropped: that report stays the only judgement.
+ */
+function missingEvidenceByScenario(
+  bundle: SrLiveFinanceEvidenceBundle,
+  report: SrLiveFinanceEvaluationReport,
+): ScenarioCodes {
+  const codes: ScenarioCodes = {};
+  const scenarios: unknown = bundle?.scenarios;
+  for (const receipt of Array.isArray(scenarios) ? scenarios : []) {
+    const scenario = SR_LIVE_FINANCE_PAYMENT_SCENARIOS.find(
+      (name) => name === receipt?.scenario,
+    );
+    if (scenario) {
+      codes[scenario] = validatePaymentScenarioReceipt(
+        receipt,
+        report.expectedCandidateSha,
+      ).missingEvidence.filter((code) => report.missingEvidence.includes(code));
+    }
+  }
+  return codes;
 }
 
 function listItems(
   report: SrLiveFinanceEvaluationReport,
-  successGaps: readonly string[],
+  stage: StageReceiptConversion | null,
+  scenarioMissingEvidence: ScenarioCodes,
 ): SrLiveFinanceItems {
+  const scenarioGaps = toGapCodes(stage, "scenarioFields");
   return {
     scenarios: Object.fromEntries(
       SR_LIVE_FINANCE_PAYMENT_SCENARIOS.map((scenario) => {
@@ -224,11 +321,20 @@ function listItems(
                 status: valid ? "correlated_offline" : "rejected",
                 codes: [
                   ...rejectionCodes,
-                  // A Stage receipt never fills any other scenario.
-                  ...(scenario === "success" ? successGaps : []),
+                  ...(scenarioMissingEvidence[scenario] ?? []),
+                  ...(scenarioGaps[scenario] ?? []),
                 ],
               }
-            : { status: "missing", codes: [`missing_scenario:${scenario}`] },
+            : {
+                status: "missing",
+                codes: [
+                  `missing_scenario:${scenario}`,
+                  // Says which receipt of a refused set was at fault.
+                  ...(stage?.refusals ?? [])
+                    .filter((refusal) => refusal.scenario === scenario)
+                    .map((refusal) => refusal.code),
+                ],
+              },
         ];
       }),
     ) as SrLiveFinanceItems["scenarios"],
@@ -244,26 +350,29 @@ export function loadAndEvaluateFinanceEvidenceFromEnv(
 ): SrLiveFinanceLoadResult {
   const expected = readExpectedCandidateSha(env);
   const evidence = readSubmittedEvidence(env);
-  const stage = isStageReceipt(evidence.value)
-    ? convertStageReceipt(evidence.value, expected.sha)
+  const stage = evidence.stageReceipts
+    ? convertStageReceipts(evidence.stageReceipts, expected.sha)
     : null;
-  const stageRefused = stage !== null && stage.refusalCodes.length > 0;
+  const refusalCodes = [
+    ...new Set((stage?.refusals ?? []).map(({ code }) => code)),
+  ];
   const stageGaps = stageFieldGaps(stage);
   const inputCodes: SrLiveFinanceInputCode[] = [
     ...evidence.codes,
-    ...(stage?.refusalCodes ?? []),
+    ...refusalCodes,
     ...expected.codes,
   ];
   const options = { expectedCandidateSha: expected.sha };
 
+  const bundle = evidence.submitted
+    ? (stage?.bundle ?? (evidence.value as SrLiveFinanceEvidenceBundle))
+    : emptyInventory(expected.sha);
+
   let report: SrLiveFinanceEvaluationReport;
+  let scenarioMissingEvidence: ScenarioCodes = {};
   try {
-    report = evaluateSrLiveFinanceEvidence(
-      evidence.submitted
-        ? (stage?.bundle ?? (evidence.value as SrLiveFinanceEvidenceBundle))
-        : emptyInventory(expected.sha),
-      options,
-    );
+    report = evaluateSrLiveFinanceEvidence(bundle, options);
+    scenarioMissingEvidence = missingEvidenceByScenario(bundle, report);
   } catch {
     // An uncaught error could print evidence values, so only a code survives.
     inputCodes.push("evidence_evaluation_failed");
@@ -284,7 +393,7 @@ export function loadAndEvaluateFinanceEvidenceFromEnv(
           // refused Stage receipt is rejected for every key.
           status: !evidence.submitted
             ? "missing_evidence"
-            : stageRefused
+            : refusalCodes.length > 0
               ? "rejected"
               : gate.status,
           codes: [...inputCodes, ...gate.reasons, ...(stageGaps[key] ?? [])],
@@ -303,7 +412,7 @@ export function loadAndEvaluateFinanceEvidenceFromEnv(
       ...Object.values(stageGaps).flat(),
     ],
     gates,
-    items: listItems(report, toGapCodes(stage?.missingScenarioFields ?? [])),
+    items: listItems(report, stage, scenarioMissingEvidence),
   };
 }
 

@@ -3121,7 +3121,10 @@ export const RESERVATION_HOLD_VALID_TRANSITIONS: Record<
 > = {
   none: ["requested"],
   requested: ["released", "redispatch_queue", "exception_hold"],
-  released: [],
+  // Assignment releases the hold before the driver answers. When that offer
+  // is rejected or lapses and nobody else is eligible, the no-supply outcome
+  // takes the hold back. Closed orders are refused before this table is read.
+  released: ["redispatch_queue", "exception_hold"],
   redispatch_queue: ["requested", "released", "exception_hold"],
   exception_hold: ["requested", "released"],
 } as const;

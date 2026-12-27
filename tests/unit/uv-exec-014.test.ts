@@ -223,11 +223,12 @@ async function harness(method: "speech" | "dtmf" = "speech") {
     },
     reader,
   );
+  const scopeOwner = { brandId: "brand", operatingUnitId: "unit" };
   const qualify = vi.fn(async () => {
     const next = snapshot();
     next.bookingQualification.dropoff.address.normalizedAddress =
       "台北市仁愛路99號";
-    return next;
+    return { ...next, scopeOwner };
   });
   const service = new VoiceConfirmationService(
     repo as unknown as VoiceBookingRepository,
@@ -648,6 +649,10 @@ describe("UV-EXEC-014 corrections and disconnect", () => {
       h.draft.canonicalSnapshot.bookingQualification.dropoff.address
         .normalizedAddress,
     ).toBe("台北市仁愛路99號");
+    // Acceptance and execution refuse a draft that does not keep its owner.
+    expect(h.draft.canonicalSnapshot).toMatchObject({
+      scopeOwner: { brandId: "brand", operatingUnitId: "unit" },
+    });
     expect(
       h.query.mock.calls.some(([sql]) =>
         /UPDATE voice.command_receipt/.test(sql),

@@ -1846,29 +1846,93 @@ describe("SR-QA-WEBHOOK-001: Verification Suite", () => {
         "licenses_invalid",
       );
 
-      // Expiring licenses scan finds expiring/expired licenses
+      expect(initialDriver!.licenseExpiry).toBeTruthy();
+      const driverExpiryMs = Date.parse(initialDriver!.licenseExpiry!);
+      const seededPolicy = regulatoryRegistryService
+        .listPolicies()
+        .find((p) => p.policyId === "policy-demo-001");
+      expect(seededPolicy).toBeDefined();
+      const policyExpiryMs = Date.parse(seededPolicy!.endAt);
+
+      // Expiring licenses scan finds expiring/expired licenses within a 60-day window
+      const dayMs = 24 * 60 * 60 * 1000;
+      const driverScanRefMs = driverExpiryMs - 30 * dayMs;
       const expiringDrivers =
         regulatoryRegistryService.listExpiringDriverLicenses(
           60,
-          Date.parse("2027-12-01T00:00:00.000Z"),
+          driverScanRefMs,
         );
       expect(expiringDrivers.length).toBeGreaterThan(0);
+      expect(expiringDrivers.map((d) => d.driverId)).toContain("drv-demo-001");
+      expect(expiringDrivers.map((d) => d.driverId)).toContain("drv-demo-004");
 
-      // Expiring policies scan
+      const driversOutsideWindow =
+        regulatoryRegistryService.listExpiringDriverLicenses(
+          60,
+          driverExpiryMs - 120 * dayMs,
+        );
+      expect(driversOutsideWindow.map((d) => d.driverId)).not.toContain(
+        "drv-demo-001",
+      );
+
+      // Expiring policies scan within a 60-day window (positive + negative)
+      const policyScanRefMs = policyExpiryMs - 30 * dayMs;
       const expiringPolicies = regulatoryRegistryService.listExpiringPolicies(
-        365 * 5,
+        60,
+        policyScanRefMs,
       );
       expect(expiringPolicies.length).toBeGreaterThan(0);
+      expect(expiringPolicies.map((p) => p.policyId)).toContain(
+        "policy-demo-001",
+      );
+      expect(expiringPolicies.map((p) => p.policyId)).not.toContain(
+        "policy-demo-002",
+      );
+
+      const policiesOutsideWindow =
+        regulatoryRegistryService.listExpiringPolicies(
+          60,
+          policyExpiryMs - 120 * dayMs,
+        );
+      expect(policiesOutsideWindow.map((p) => p.policyId)).not.toContain(
+        "policy-demo-001",
+      );
 
       // Renew driver license with future date: restores dispatch eligibility
+      const renewedExpiry = new Date(
+        driverExpiryMs + 365 * dayMs,
+      ).toISOString();
       const renewedDriver =
         await regulatoryRegistryService.updateDriverLicenses("drv-demo-001", {
-          licenseExpiry: "2028-12-31T23:59:59.000Z",
+          licenseExpiry: renewedExpiry,
+          professionalDriverLicenseExpiry: renewedExpiry,
+          taxiDriverRegistrationExpiry: renewedExpiry,
         });
       expect(renewedDriver.dispatchEligible).toBe(true);
       expect(renewedDriver.licensesValid).toBe(true);
       expect(renewedDriver.eligibilityBlockedReasons).not.toContain(
         "licenses_invalid",
+      );
+
+      const expiringDriversAfterRenewal =
+        regulatoryRegistryService.listExpiringDriverLicenses(
+          60,
+          driverScanRefMs,
+        );
+      expect(expiringDriversAfterRenewal.map((d) => d.driverId)).not.toContain(
+        "drv-demo-001",
+      );
+      expect(expiringDriversAfterRenewal.map((d) => d.driverId)).toContain(
+        "drv-demo-004",
+      );
+
+      const expiringDriversAtRenewedWindow =
+        regulatoryRegistryService.listExpiringDriverLicenses(
+          60,
+          Date.parse(renewedExpiry) - 30 * dayMs,
+        );
+      expect(expiringDriversAtRenewedWindow.map((d) => d.driverId)).toContain(
+        "drv-demo-001",
       );
     });
   });

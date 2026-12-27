@@ -372,6 +372,21 @@ describe("Native raw auth and persisted session (external boundaries injected)",
     expect(await f.session.snapshot()).toBeNull();
   });
 
+  it("preserves the authoritative invalid_grant error when store.clear() fails during refresh", async () => {
+    const f = fixture(
+      async () => response(401, { error: { code: "invalid_grant" } }),
+      pair,
+    );
+    f.store.clear.mockRejectedValueOnce(new Error("storage unavailable"));
+    await expect(f.session.refresh()).rejects.toMatchObject({
+      status: 401,
+      code: "invalid_grant",
+    });
+    expect(f.store.clear).toHaveBeenCalledTimes(1);
+    expect(f.stored()).toEqual(pair);
+    expect((await f.session.snapshot())?.tokens).toEqual(pair);
+  });
+
   it("does not overwrite a newly adopted own pair with an older pending rotation", async () => {
     const started = deferred<void>();
     const finish = deferred<void>();
@@ -394,6 +409,138 @@ describe("Native raw auth and persisted session (external boundaries injected)",
     finish.resolve();
     expect(await outcome).toBeInstanceOf(NativePassengerSessionChangedError);
     expect(f.stored()).toEqual(replacement);
+  });
+
+  it("rejects clear() with a stale generation after another session is adopted without clearing the new tokens", async () => {
+    const f = fixture(async () => response(200, { data: {} }), pair);
+    const before = await f.session.snapshot();
+    expect(before).not.toBeNull();
+    const replacement = {
+      accessToken: "fixture-new-login",
+      refreshToken: "fixture-new-refresh",
+    };
+    await f.session.adopt(replacement);
+    await expect(f.session.clear(before!.generation)).rejects.toBeInstanceOf(
+      NativePassengerSessionChangedError,
+    );
+    expect(f.store.clear).not.toHaveBeenCalled();
+    expect(f.stored()).toEqual(replacement);
+    expect((await f.session.snapshot())?.tokens).toEqual(replacement);
+  });
+
+  it("keeps the same generation across token refresh so clear() removes rotated tokens", async () => {
+    const f = fixture(async (url) => {
+      if (url.endsWith("/auth/refresh")) {
+        return response(200, {
+          data: {
+            access_token: rotated.accessToken,
+            refresh_token: rotated.refreshToken,
+          },
+        });
+      }
+      return response(200, { data: {} });
+    }, pair);
+    const before = await f.session.snapshot();
+    expect(before).not.toBeNull();
+    await expect(f.session.refresh(before!)).resolves.toEqual(rotated);
+    const afterRefresh = await f.session.snapshot();
+    expect(afterRefresh?.generation).toBe(before!.generation);
+    expect(afterRefresh?.tokens).toEqual(rotated);
+    await f.session.clear(before!.generation);
+    expect(f.stored()).toBeNull();
+    expect(await f.session.snapshot()).toBeNull();
+  });
+
+  it("preserves generation when store.clear() fails so retry with the same expectedGeneration succeeds", async () => {
+    const f = fixture(async () => response(200, { data: {} }), pair);
+    const before = await f.session.snapshot();
+    expect(before).not.toBeNull();
+    f.store.clear.mockRejectedValueOnce(new Error("storage unavailable"));
+    await expect(f.session.clear(before!.generation)).rejects.toThrow(
+      "storage unavailable",
+    );
+    expect(f.stored()).toEqual(pair);
+    expect((await f.session.snapshot())?.generation).toBe(before!.generation);
+    await f.session.clear(before!.generation);
+    expect(f.store.clear).toHaveBeenCalledTimes(2);
+    expect(f.stored()).toBeNull();
+    expect(await f.session.snapshot()).toBeNull();
+  });
+
+  it("preserves generation when adopt() fails store.write() so a subsequent clear(expectedGeneration) still clears the original pair", async () => {
+    const f = fixture(async () => response(200, { data: {} }), pair);
+    const before = await f.session.snapshot();
+    expect(before).not.toBeNull();
+    const replacement = {
+      accessToken: "fixture-new-login",
+      refreshToken: "fixture-new-refresh",
+    };
+    f.store.write.mockRejectedValueOnce(new Error("storage write unavailable"));
+    await expect(
+      f.session.adopt(replacement, before!.generation),
+    ).rejects.toThrow("storage write unavailable");
+    expect(f.stored()).toEqual(pair);
+    expect((await f.session.snapshot())?.generation).toBe(before!.generation);
+    await f.session.clear(before!.generation);
+    expect(f.store.clear).toHaveBeenCalledTimes(1);
+    expect(f.stored()).toBeNull();
+    expect(await f.session.snapshot()).toBeNull();
+  });
+
+  it("rejects stale clear() without calling store.clear() when adopt() is awaiting store.write()", async () => {
+    const writeStarted = deferred<void>();
+    const releaseWrite = deferred<void>();
+    const f = fixture(async () => response(200, { data: {} }), pair);
+    const before = await f.session.snapshot();
+    expect(before).not.toBeNull();
+    const replacement = {
+      accessToken: "fixture-new-login",
+      refreshToken: "fixture-new-refresh",
+    };
+    f.store.write.mockImplementationOnce(async (tokens) => {
+      writeStarted.resolve();
+      await releaseWrite.promise;
+      await f.store.write.getMockImplementation()?.(tokens);
+    });
+    const adopting = f.session.adopt(replacement);
+    await writeStarted.promise;
+    const clearing = f.session.clear(before!.generation);
+    const clearOutcome = clearing.then(
+      () => null,
+      (error: unknown) => error,
+    );
+    releaseWrite.resolve();
+    await adopting;
+    expect(await clearOutcome).toBeInstanceOf(
+      NativePassengerSessionChangedError,
+    );
+    expect(f.store.clear).not.toHaveBeenCalled();
+    expect(f.stored()).toEqual(replacement);
+    expect((await f.session.snapshot())?.tokens).toEqual(replacement);
+  });
+
+  it("serializes adopt() after an in-flight store.clear() so the new session persists cleanly", async () => {
+    const clearStarted = deferred<void>();
+    const releaseClear = deferred<void>();
+    const f = fixture(async () => response(200, { data: {} }), pair);
+    const before = await f.session.snapshot();
+    expect(before).not.toBeNull();
+    const replacement = {
+      accessToken: "fixture-new-login",
+      refreshToken: "fixture-new-refresh",
+    };
+    f.store.clear.mockImplementationOnce(async () => {
+      clearStarted.resolve();
+      await releaseClear.promise;
+    });
+    const clearing = f.session.clear(before!.generation);
+    await clearStarted.promise;
+    const adopting = f.session.adopt(replacement);
+    releaseClear.resolve();
+    await clearing;
+    await adopting;
+    expect(f.stored()).toEqual(replacement);
+    expect((await f.session.snapshot())?.tokens).toEqual(replacement);
   });
 
   it("does not adopt a raw logged_in pair if the injected persistence operation fails", async () => {

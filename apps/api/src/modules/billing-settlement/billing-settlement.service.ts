@@ -161,6 +161,12 @@ const DEFAULT_TENANT_SERVICE_PROGRAM_ID = "tenant-program-enterprise-dispatch";
 const PAYMENT_RECOVERY_PROVIDER_NOT_PROVISIONED =
   "payment_recovery_provider_not_provisioned";
 const PAYMENT_RECOVERY_PENDING = "payment_recovery_pending";
+const PAYMENT_RECOVERY_STATUS_NOT_ELIGIBLE =
+  "payment_recovery_status_not_eligible";
+const PAYMENT_RECOVERY_OUTCOME_CHECK_PENDING =
+  "payment_recovery_outcome_check_pending";
+const PAYMENT_RECOVERY_AUTOMATIC_CAPTURE_PENDING =
+  "payment_recovery_automatic_capture_pending";
 const PAYMENT_RECOVERY_WRITE_AUTHORITY_REQUIRED =
   "payment_recovery_write_authority_required";
 const PAYMENT_RECOVERY_ACTION_SET = new Set<string>(PAYMENT_RECOVERY_ACTIONS);
@@ -225,6 +231,11 @@ export type BillingSettlementTripRecord = {
 type StoredTenantInvoice = TenantInvoiceRecord & {
   artifactDownloadMetadata: ControlledDownloadMetadata;
 };
+
+type TenantInvoicePeriod = Pick<
+  StoredTenantInvoice,
+  "tenantId" | "periodStart" | "periodEnd"
+>;
 
 type ReimbursementBatchFilters = {
   status?: ReimbursementBatchRecord["status"];
@@ -1106,27 +1117,21 @@ export class BillingSettlementService implements OnModuleInit {
       );
     }
 
-    const descriptor = this.buildPaymentRecoveryDescriptors(
+    const disabledReasonCode = this.paymentRecoveryDisabledReason(
+      action,
       payment,
       identity,
-    ).find((candidate) => candidate.action === action);
-    if (!descriptor?.enabled) {
+    );
+    if (disabledReasonCode) {
       throw new ApiRequestError(
         HttpStatus.CONFLICT,
-        descriptor?.disabledReasonCode ?? "PAYMENT_RECOVERY_NOT_AVAILABLE",
+        disabledReasonCode,
         "Payment recovery is not available for this payment.",
         {
           orderId: normalizedOrderId,
           action,
           status: payment.status,
         },
-      );
-    }
-    if (descriptor.requiresReason && !reason) {
-      throw new ApiRequestError(
-        HttpStatus.BAD_REQUEST,
-        "PAYMENT_RECOVERY_REASON_REQUIRED",
-        "A reason is required for this payment recovery action.",
       );
     }
 
@@ -1492,18 +1497,71 @@ export class BillingSettlementService implements OnModuleInit {
     this.assertTenantScope(tenantId, command.tenantId);
     this.assertClosedPeriod(command.periodStart, command.periodEnd);
 
-    const existingInvoice = this.tenantInvoices.find(
-      (invoice) =>
-        invoice.tenantId === command.tenantId &&
-        invoice.periodStart === command.periodStart &&
-        invoice.periodEnd === command.periodEnd,
-    );
-    if (existingInvoice) {
-      return this.cloneInvoice(
-        this.ensureTenantInvoiceArtifact(existingInvoice),
-      );
+    let invoice: StoredTenantInvoice;
+    // Other requests may invoice these trips at any point. Then this one looks
+    // again: it answers with the invoice of its own period, or bills the rest.
+    for (;;) {
+      const existingInvoice = await this.findTenantInvoiceForPeriod(command);
+      if (existingInvoice) {
+        return this.cloneInvoice(
+          this.ensureTenantInvoiceArtifact(existingInvoice),
+        );
+      }
+      const trips = await this.listTripsToInvoice(command);
+      if (trips.length > 0) {
+        invoice = await this.buildTenantInvoice(command, trips);
+        if (await this.saveTenantInvoiceOnce(invoice)) break;
+      } else if (!(await this.findTenantInvoiceForPeriod(command))) {
+        throw this.tenantInvoiceRefusal(
+          command,
+          "Every eligible trip in the requested billing period is already on an invoice.",
+        );
+      }
     }
+    this.auditNotificationService.recordNotification({
+      tenantId: command.tenantId,
+      channel: "ops_notice",
+      title: "Tenant invoice generated",
+      message: `Invoice ${invoice.invoiceId} was generated for ${command.periodStart} to ${command.periodEnd}.`,
+      status: "unread",
+    });
+    this.recordAudit(
+      {
+        actorId: null,
+        actorType: "system",
+        tenantId: command.tenantId,
+        moduleName: "billing-settlement",
+        actionName: "generate_tenant_invoice",
+        resourceType: "tenant_invoice",
+        resourceId: invoice.invoiceId,
+        newValuesSummary: {
+          status: invoice.status,
+          lineCount: invoice.lines.length,
+          artifactUrl: invoice.artifactUrl,
+          artifactDownloadExpiresAt: invoice.artifactDownloadMetadata.expiresAt,
+          artifactDownloadKeyId: invoice.artifactDownloadMetadata.keyId,
+        },
+      },
+      requestId,
+    );
 
+    return this.cloneInvoice(invoice);
+  }
+
+  private tenantInvoiceRefusal(
+    { tenantId, periodStart, periodEnd }: GenerateTenantInvoiceCommand,
+    message: string,
+  ) {
+    return new ApiRequestError(
+      HttpStatus.BAD_REQUEST,
+      "VALIDATION_ERROR",
+      message,
+      { tenantId, periodStart, periodEnd },
+    );
+  }
+
+  /** The period's finished trips that are not on an invoice; may be none. */
+  private async listTripsToInvoice(command: GenerateTenantInvoiceCommand) {
     const eligibleTrips = (
       await this.listTenantInvoiceTripsInPeriod(
         command.tenantId,
@@ -1512,20 +1570,23 @@ export class BillingSettlementService implements OnModuleInit {
         { requireAuthoritativeRead: true },
       )
     ).filter((trip) => trip.eligibleForTenantInvoice);
-
     if (eligibleTrips.length === 0) {
-      throw new ApiRequestError(
-        HttpStatus.BAD_REQUEST,
-        "VALIDATION_ERROR",
+      throw this.tenantInvoiceRefusal(
+        command,
         "No eligible trips found for the requested billing period.",
-        {
-          tenantId: command.tenantId,
-          periodStart: command.periodStart,
-          periodEnd: command.periodEnd,
-        },
       );
     }
+    const invoiced = await this.findInvoicedOrderIds(
+      command.tenantId,
+      eligibleTrips.map((trip) => trip.orderId),
+    );
+    return eligibleTrips.filter((trip) => !invoiced.has(trip.orderId));
+  }
 
+  private async buildTenantInvoice(
+    command: GenerateTenantInvoiceCommand,
+    eligibleTrips: readonly BillingSettlementTripRecord[],
+  ): Promise<StoredTenantInvoice> {
     const lines: InvoiceLineRecord[] = eligibleTrips.map((trip) => ({
       lineId: `invoice-line-${randomUUID()}`,
       orderId: trip.orderId,
@@ -1578,7 +1639,7 @@ export class BillingSettlementService implements OnModuleInit {
       ttlMinutes: this.downloadExpiryMinutes,
       signatureVersion: this.downloadSignatureVersion,
     });
-    const invoice: StoredTenantInvoice = {
+    return {
       invoiceId,
       tenantId: command.tenantId,
       periodStart: command.periodStart,
@@ -1592,42 +1653,91 @@ export class BillingSettlementService implements OnModuleInit {
       updatedAt: now,
       artifactDownloadMetadata,
     };
+  }
 
+  /** What this instance knows; only complete when there is no database. */
+  private findHeldTenantInvoice(period: TenantInvoicePeriod) {
+    return this.tenantInvoices.find(
+      (invoice) =>
+        invoice.tenantId === period.tenantId &&
+        invoice.periodStart === period.periodStart &&
+        invoice.periodEnd === period.periodEnd,
+    );
+  }
+
+  /** Asks the database: another instance may have issued this period. */
+  private async findTenantInvoiceForPeriod(period: TenantInvoicePeriod) {
+    const repository = this.billingSettlementRepository;
+    return repository?.isEnabled() &&
+      typeof repository.findInvoiceForPeriod === "function"
+      ? repository.findInvoiceForPeriod(period)
+      : this.findHeldTenantInvoice(period);
+  }
+
+  private findHeldInvoicedOrderIds(
+    tenantId: string,
+    orderIds: readonly string[],
+  ) {
+    const invoiced = new Set(
+      this.tenantInvoices
+        .filter((invoice) => invoice.tenantId === tenantId)
+        .flatMap((invoice) => invoice.lines.map((line) => line.orderId)),
+    );
+    return orderIds.filter((orderId) => invoiced.has(orderId));
+  }
+
+  /** A trip is billed once, whatever period the invoice that has it covers. */
+  private async findInvoicedOrderIds(
+    tenantId: string,
+    orderIds: readonly string[],
+  ): Promise<Set<string>> {
+    const repository = this.billingSettlementRepository;
+    return new Set(
+      repository?.isEnabled() &&
+        typeof repository.listInvoicedOrderIds === "function"
+        ? await repository.listInvoicedOrderIds(tenantId, orderIds)
+        : this.findHeldInvoicedOrderIds(tenantId, orderIds),
+    );
+  }
+
+  /**
+   * Saves the invoice, or returns false when one of its trips got onto another
+   * invoice meanwhile. This instance lists it only after it is saved: a failed
+   * save must not answer the next request as if an invoice existed.
+   */
+  private async saveTenantInvoiceOnce(
+    invoice: StoredTenantInvoice,
+  ): Promise<boolean> {
+    const repository = this.billingSettlementRepository;
+    if (
+      repository?.isEnabled() &&
+      typeof repository.createInvoiceIfAbsent === "function"
+    ) {
+      try {
+        if (
+          !(await repository.createInvoiceIfAbsent(this.cloneInvoice(invoice)))
+        )
+          return false;
+      } catch (error) {
+        repository.reportPersistenceFailure(error, "generate_tenant_invoice");
+        throw error;
+      }
+    } else {
+      await this.persistChanges(
+        { tenantInvoices: [this.cloneInvoice(invoice)] },
+        "generate_tenant_invoice",
+      );
+      // No await between this look and the listing below.
+      if (
+        this.findHeldInvoicedOrderIds(
+          invoice.tenantId,
+          invoice.lines.map((line) => line.orderId),
+        ).length > 0
+      )
+        return false;
+    }
     this.tenantInvoices = [this.cloneInvoice(invoice), ...this.tenantInvoices];
-    await this.persistChanges(
-      {
-        tenantInvoices: [this.cloneInvoice(invoice)],
-      },
-      "generate_tenant_invoice",
-    );
-    this.auditNotificationService.recordNotification({
-      tenantId: command.tenantId,
-      channel: "ops_notice",
-      title: "Tenant invoice generated",
-      message: `Invoice ${invoiceId} was generated for ${command.periodStart} to ${command.periodEnd}.`,
-      status: "unread",
-    });
-    this.recordAudit(
-      {
-        actorId: null,
-        actorType: "system",
-        tenantId: command.tenantId,
-        moduleName: "billing-settlement",
-        actionName: "generate_tenant_invoice",
-        resourceType: "tenant_invoice",
-        resourceId: invoiceId,
-        newValuesSummary: {
-          status: invoice.status,
-          lineCount: invoice.lines.length,
-          artifactUrl: invoice.artifactUrl,
-          artifactDownloadExpiresAt: artifactDownloadMetadata.expiresAt,
-          artifactDownloadKeyId: artifactDownloadMetadata.keyId,
-        },
-      },
-      requestId,
-    );
-
-    return this.cloneInvoice(invoice);
+    return true;
   }
 
   private buildInvoiceLineDescription(trip: BillingSettlementTripRecord) {
@@ -6699,68 +6809,61 @@ export class BillingSettlementService implements OnModuleInit {
     payment: MultiTaxiPaymentExceptionRecord,
     identity: BootstrapRequestIdentity | null,
   ): ResourceActionDescriptor[] {
-    const hasWriteAuthority =
-      identity?.realm === "platform" &&
-      identity.scopes.includes("billing:write");
-    const recoveryPending =
-      payment.recoveryState === "processing" ||
-      payment.recoveryState === "accepted";
-
-    return payment.availableActions.flatMap((descriptor) => {
-      const normalizedAction = descriptor.action
-        .trim()
-        .toLowerCase()
-        .replace(/[-\s]+/g, "_");
-      if (!PAYMENT_RECOVERY_ACTION_SET.has(normalizedAction)) {
-        return [];
-      }
-      const action = normalizedAction as PaymentRecoveryAction;
-      const normalizedDescriptor = {
-        ...descriptor,
+    return PAYMENT_RECOVERY_ACTIONS.map((action) => {
+      const disabledReasonCode = this.paymentRecoveryDisabledReason(
         action,
+        payment,
+        identity,
+      );
+      return {
+        action,
+        enabled: disabledReasonCode === null,
+        ...(disabledReasonCode ? { disabledReasonCode } : {}),
+        riskLevel: "medium",
       };
-
-      if (!descriptor.enabled) {
-        return [normalizedDescriptor];
-      }
-      if (payment.status !== "failed") {
-        return [
-          {
-            ...normalizedDescriptor,
-            enabled: false,
-            disabledReasonCode: "payment_recovery_status_not_eligible",
-          },
-        ];
-      }
-      if (recoveryPending) {
-        return [
-          {
-            ...normalizedDescriptor,
-            enabled: false,
-            disabledReasonCode: PAYMENT_RECOVERY_PENDING,
-          },
-        ];
-      }
-      if (!hasWriteAuthority) {
-        return [
-          {
-            ...normalizedDescriptor,
-            enabled: false,
-            disabledReasonCode: PAYMENT_RECOVERY_WRITE_AUTHORITY_REQUIRED,
-          },
-        ];
-      }
-      if (!this.paymentRecoveryPort.isAvailable(action)) {
-        return [
-          {
-            ...normalizedDescriptor,
-            enabled: false,
-            disabledReasonCode: PAYMENT_RECOVERY_PROVIDER_NOT_PROVISIONED,
-          },
-        ];
-      }
-      return [normalizedDescriptor];
     });
+  }
+
+  /** The one decision behind both the listed actions and their execution. */
+  private paymentRecoveryDisabledReason(
+    action: PaymentRecoveryAction,
+    payment: MultiTaxiPaymentExceptionRecord,
+    identity: BootstrapRequestIdentity | null,
+  ): string | null {
+    const policyHold = this.paymentRecoveryPort.policyHoldReasonCode(action);
+    if (policyHold) {
+      return policyHold;
+    }
+    if (payment.status !== "failed") {
+      return PAYMENT_RECOVERY_STATUS_NOT_ELIGIBLE;
+    }
+    if (
+      payment.recoveryState === "processing" ||
+      payment.recoveryState === "accepted"
+    ) {
+      return PAYMENT_RECOVERY_PENDING;
+    }
+    // Taking over now would drop the pending operation, and with it a capture
+    // the PSP may already have completed. When captures are off, nobody will
+    // run it and waiting would leave the payment stuck.
+    if (
+      payment.pendingOperation &&
+      this.paymentRecoveryPort.runsPendingOperations()
+    ) {
+      return payment.pendingOperation === "readback"
+        ? PAYMENT_RECOVERY_OUTCOME_CHECK_PENDING
+        : PAYMENT_RECOVERY_AUTOMATIC_CAPTURE_PENDING;
+    }
+    if (
+      identity?.realm !== "platform" ||
+      !identity.scopes.includes("billing:write")
+    ) {
+      return PAYMENT_RECOVERY_WRITE_AUTHORITY_REQUIRED;
+    }
+    if (!this.paymentRecoveryPort.isAvailable(action)) {
+      return PAYMENT_RECOVERY_PROVIDER_NOT_PROVISIONED;
+    }
+    return null;
   }
 
   private async persistChanges(

@@ -91,6 +91,52 @@ describe("bank-console proxy auth boundary", () => {
     );
   });
 
+  it("keeps a failed sign-in's reason on the login page after an earlier sign-out", () => {
+    const response = proxy(
+      requestFor(
+        "/login?error=AUTH_SESSION_EXCHANGE_DENIED",
+        "drts_bank_console_signed_out=1",
+      ),
+    );
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("location")).toBeNull();
+    expect(response.headers.get("set-cookie")).toBeNull();
+    expect(response.headers.get("cache-control")).toBe("no-store, max-age=0");
+  });
+
+  it.each(["/", "/bookings", "/login/other", "/api/users"])(
+    "does not let an error param open %s after sign-out",
+    (path) => {
+      const response = proxy(
+        requestFor(
+          `${path}?error=AUTH_SESSION_EXCHANGE_DENIED`,
+          "drts_bank_console_signed_out=1",
+        ),
+      );
+
+      expect(response.status).toBe(307);
+      expect(response.headers.get("location")).toBe(
+        "https://bank-console.test/login?signedOut=1",
+      );
+    },
+  );
+
+  it("still signs out on the login page when signedOut=1 comes with an error", () => {
+    const response = proxy(
+      requestFor(
+        "/login?signedOut=1&error=AUTH_SESSION_EXCHANGE_DENIED",
+        "drts_bank_console_role=bank_finance",
+      ),
+    );
+
+    expect(response.status).toBe(200);
+    expect(response.cookies.get("drts_bank_console_signed_out")?.value).toBe(
+      "1",
+    );
+    expect(response.cookies.get("drts_bank_console_role")?.value).toBe("");
+  });
+
   it("does not refresh sign-out state from a cookie-only RSC prefetch", () => {
     const response = proxy(
       requestFor(

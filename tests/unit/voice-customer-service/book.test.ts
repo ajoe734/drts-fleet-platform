@@ -654,6 +654,62 @@ describe("VCS-BOOK-001: VoiceDomainToolPorts prepare_booking never creates an or
     expect(createVoiceOrder).not.toHaveBeenCalled();
   });
 
+  it("asks for the pickup time again, without a proposal, outside 5 minutes to 30 days", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const nowMs = Date.parse("2026-12-26T01:00:00.000Z");
+      vi.setSystemTime(nowMs);
+      const { repository, proposals } = makeRepositoryDouble();
+      const { run } = makeBookPorts({
+        repository,
+        proposals,
+        drafts: makeRealDraftService(repository),
+        ownedMobility: {
+          createVoiceOrder: vi.fn(),
+        } as unknown as OwnedMobilityService,
+      });
+      const prepareAt = (pickupMs: number) =>
+        run(
+          "prepare_booking",
+          {
+            pickup_location_ref: "locref_pickup",
+            dropoff_location_ref: "locref_dropoff",
+            timing: {
+              mode: "scheduled",
+              pickup_at: new Date(pickupMs).toISOString(),
+              time_zone: "Asia/Taipei",
+            },
+            passenger_count: 1,
+          },
+          `exec-time-${pickupMs}`,
+        );
+      const first = nowMs + 5 * 60_000;
+      const last = nowMs + 30 * 24 * 60 * 60_000;
+
+      for (const bad of [nowMs - 60_000, first, last + 1]) {
+        const result = await prepareAt(bad);
+        expect(result.outcome).toBe("rejected");
+        expect(result.error_code).toBe("PICKUP_NOT_SERVICEABLE");
+        expect(result.data).toEqual({
+          reason: "pickup_time_out_of_range",
+          current_time: "2026-12-26T09:00:00+08:00",
+        });
+        expect(result.error_message).toContain(
+          "請重新詢問乘客上車的日期與時間",
+        );
+      }
+      expect(proposals.size).toBe(0);
+
+      for (const good of [first + 1, last]) {
+        const result = await prepareAt(good);
+        expect(result.outcome, result.error_message).toBe("ok");
+      }
+      expect(proposals.size).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("rejects with LOCATION_AMBIGUOUS and resolve_location suggestion when a location ref has not been resolved", async () => {
     const { repository, proposals } = makeRepositoryDouble();
     const { run } = makeBookPorts({

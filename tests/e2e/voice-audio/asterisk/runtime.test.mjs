@@ -10,6 +10,32 @@ import {
   stopRuntime,
 } from "./runtime.mjs";
 
+// Limits for every case here that expects a normal stop or cancel. runtime.mjs
+// times a stop with the real clock, so a limit of a few tens of milliseconds
+// fails at random on a loaded machine. The fake processes exit as soon as they
+// are signalled, so these long limits are never waited out. A case that checks a
+// deadline keeps its own short limit.
+const STOP_GRACE_MS = 5_000;
+const STOP_TIMEOUT_MS = 10_000;
+// How long a call that must not hang may take.
+const HANG_LIMIT_MS = 5_000;
+
+// Clears its own timer, so a settled call leaves no timer for a later case to count.
+async function settlesWithinLimit(promise) {
+  let timer;
+  const hung = new Promise((resolve) => {
+    timer = setTimeout(() => resolve({ settled: false }), HANG_LIMIT_MS);
+  });
+  try {
+    return await Promise.race([
+      promise.then((result) => ({ settled: true, result })),
+      hung,
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function h(label) {
   return digestBytes(Buffer.from(label));
 }
@@ -147,6 +173,7 @@ function driverFor(process, overrides = {}) {
     now: clock.now,
     sleep: clock.sleep,
     pollIntervalMs: 5,
+    stopGraceMs: STOP_GRACE_MS,
     ...overrides,
   };
 }
@@ -294,6 +321,7 @@ test("startRuntime refuses a second start under a namespace that already reached
     build: build(ns),
     driver,
     readyTimeoutMs: 1000,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   assert.equal(first.status, "ready");
   const second = await startRuntime({
@@ -340,6 +368,7 @@ test("startRuntime bounds the pre-start wait and releases the process exactly on
     build: build(ns),
     driver,
     readyTimeoutMs: 37,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   assert.equal(result.status, "failed");
   assert.equal(result.reason, "ready_timeout");
@@ -361,6 +390,7 @@ test("startRuntime rejects pre-start evidence that fails checkPreStart's own jud
     build: build(ns),
     driver,
     readyTimeoutMs: 1000,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   assert.equal(result.status, "failed");
   assert.equal(result.reason, "pre_start_rejected");
@@ -379,6 +409,7 @@ test("startRuntime rejects pre-start evidence recorded under a different run", a
     build: build(ns),
     driver,
     readyTimeoutMs: 1000,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   assert.equal(result.reason, "pre_start_rejected");
   assert.ok(
@@ -414,6 +445,7 @@ test("startRuntime treats a process error while waiting for ready as a partial f
     build: build(ns),
     driver,
     readyTimeoutMs: 5000,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   process_.emit("error", new Error("boom"));
   const result = await startPromise;
@@ -451,6 +483,7 @@ test("cancelRuntime stops an in-flight start before it becomes ready, releasing 
     build: build(ns),
     driver,
     readyTimeoutMs: 5000,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   await new Promise((resolve) => setImmediate(resolve));
   const cancelled = await cancelRuntime(ns);
@@ -476,6 +509,7 @@ test("cancelRuntime after ready is a no-op that leaves the process running", asy
     build: build(ns),
     driver,
     readyTimeoutMs: 1000,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   assert.equal(started.status, "ready");
   const cancelled = await cancelRuntime(ns);
@@ -503,6 +537,7 @@ test("a cancellation that lands immediately after a passing probe still wins ove
     build: build(ns),
     driver,
     readyTimeoutMs: 1000,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   assert.equal(result.status, "cancelled");
   await pendingCancel;
@@ -520,6 +555,7 @@ test("stopRuntime releases a ready runtime's process exactly once across duplica
     build: build(ns),
     driver,
     readyTimeoutMs: 1000,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   const first = await stopRuntime(ns);
   assert.equal(first.status, "stopped");
@@ -541,6 +577,7 @@ test("stopRuntime escalates to SIGKILL and waits for exit when the process delay
     build: build(ns),
     driver,
     readyTimeoutMs: 1000,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   const result = await stopRuntime(ns);
   assert.equal(result.status, "stopped");
@@ -556,6 +593,7 @@ test("stopRuntime refuses a namespace that is still starting", async () => {
     build: build(ns),
     driver,
     readyTimeoutMs: 5000,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   const premature = await stopRuntime(ns);
   assert.equal(premature.ok, false);
@@ -587,12 +625,14 @@ test("stopping and cancelling one namespace never touches another namespace's pr
       build: build(nsA),
       driver: driverA,
       readyTimeoutMs: 1000,
+      stopTimeoutMs: STOP_TIMEOUT_MS,
     }),
     startRuntime({
       isolation: isolation(nsB),
       build: build(nsB),
       driver: driverB,
       readyTimeoutMs: 1000,
+      stopTimeoutMs: STOP_TIMEOUT_MS,
     }),
   ]);
   assert.equal(resultA.status, "ready");
@@ -627,6 +667,7 @@ test("startRuntime rejects a process handle already claimed under another namesp
     build: build(nsA),
     driver: driverA,
     readyTimeoutMs: 1000,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   assert.equal(resultA.status, "ready");
 
@@ -716,6 +757,7 @@ test("startRuntime's ready wait is bounded even when probePreStart's returned pr
     build: build(ns),
     driver,
     readyTimeoutMs: 15,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   assert.equal(result.status, "failed");
   assert.equal(result.reason, "ready_timeout");
@@ -733,6 +775,7 @@ test("cancelRuntime interrupts a startRuntime whose probePreStart never resolves
     build: build(ns),
     driver,
     readyTimeoutMs: 5000,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   await new Promise((resolve) => setImmediate(resolve));
   const cancelled = await cancelRuntime(ns);
@@ -759,12 +802,14 @@ test("a probe that resolves only after the deadline has already passed is a time
     now: clock.now,
     sleep: clock.sleep,
     pollIntervalMs: 5,
+    stopGraceMs: STOP_GRACE_MS,
   };
   const result = await startRuntime({
     isolation: isolation(ns),
     build: build(ns),
     driver,
     readyTimeoutMs: 15,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   assert.equal(result.status, "failed");
   assert.equal(result.reason, "ready_timeout");
@@ -805,6 +850,7 @@ test("startRuntime treats a probePreStart that throws synchronously as a bounded
     build: build(ns),
     driver,
     readyTimeoutMs: 1000,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   assert.equal(result.status, "failed");
   assert.equal(result.reason, "pre_start_probe_error");
@@ -824,6 +870,7 @@ test("startRuntime treats a probePreStart that returns a rejected promise as a b
     build: build(ns),
     driver,
     readyTimeoutMs: 1000,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   assert.equal(result.status, "failed");
   assert.equal(result.reason, "pre_start_probe_error");
@@ -856,6 +903,7 @@ test("startRuntime treats a probePreStart that throws an error whose own message
     build: build(ns),
     driver,
     readyTimeoutMs: 1000,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   assert.equal(result.status, "failed");
   assert.equal(result.reason, "pre_start_probe_error");
@@ -880,6 +928,7 @@ test("startRuntime treats a probePreStart whose rejected promise carries a throw
     build: build(ns),
     driver,
     readyTimeoutMs: 1000,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   assert.equal(result.status, "failed");
   assert.equal(result.reason, "pre_start_probe_error");
@@ -900,6 +949,7 @@ test("two concurrent stopRuntime calls on a slow-to-exit process resolve to the 
     build: build(ns),
     driver,
     readyTimeoutMs: 1000,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   const [first, second] = await Promise.all([stopRuntime(ns), stopRuntime(ns)]);
   assert.equal(first, second);
@@ -919,6 +969,7 @@ test("two concurrent cancelRuntime calls on the same in-flight start resolve to 
     build: build(ns),
     driver,
     readyTimeoutMs: 5000,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   await new Promise((resolve) => setImmediate(resolve));
   const [first, second] = await Promise.all([
@@ -964,6 +1015,7 @@ test("startRuntime rejects a differently-wrapped handle that aliases an already-
       probePreStart: () => preStart(nsA),
     }),
     readyTimeoutMs: 1000,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   assert.equal(resultA.status, "ready");
 
@@ -1085,14 +1137,16 @@ test("cancelRuntime interrupts a startRuntime waiting on its own poll-cadence sl
   const driver = {
     spawn: adoptable(process_),
     probePreStart: () => undefined,
-    pollIntervalMs: 250,
+    pollIntervalMs: 2 * HANG_LIMIT_MS,
+    stopGraceMs: STOP_GRACE_MS,
   };
   const started = Date.now();
   const startPromise = startRuntime({
     isolation: isolation(ns),
     build: build(ns),
     driver,
-    readyTimeoutMs: 300,
+    readyTimeoutMs: 3 * HANG_LIMIT_MS,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   // Let the first probe (which returns undefined) run and fall through into
   // the poll-cadence sleep before cancelling.
@@ -1102,7 +1156,7 @@ test("cancelRuntime interrupts a startRuntime waiting on its own poll-cadence sl
   const result = await startPromise;
   assert.equal(result.status, "cancelled");
   assert.ok(
-    Date.now() - started < 200,
+    Date.now() - started < HANG_LIMIT_MS,
     "a cancellation must not wait out the rest of the current poll interval",
   );
   assert.deepEqual(process_.calls, ["SIGTERM"]);
@@ -1123,6 +1177,7 @@ test("startRuntime settles as a bounded driver_error, never an unhandled rejecti
     build: build(ns),
     driver,
     readyTimeoutMs: 1000,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   assert.equal(result.status, "failed");
   assert.equal(result.reason, "driver_error");
@@ -1151,6 +1206,7 @@ test("startRuntime settles as a bounded driver_error when the driver's now throw
     build: build(ns),
     driver,
     readyTimeoutMs: 1000,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   assert.equal(result.status, "failed");
   assert.equal(result.reason, "driver_error");
@@ -1180,6 +1236,7 @@ test("a driver that reentrantly cancels from inside spawn() still signals the pr
     build: build(ns),
     driver,
     readyTimeoutMs: 1000,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   assert.equal(result.status, "cancelled");
   const cancelResult = await pendingCancel;
@@ -1213,14 +1270,14 @@ test("a driver whose kill() reentrantly stops the same namespace still sends exa
     // setImmediate-scheduled exit, and a 3ms real timer can occasionally
     // beat `setImmediate` to the next loop iteration under a loaded test
     // run, which this test must not flake on.
-    stopGraceMs: 200,
+    stopGraceMs: STOP_GRACE_MS,
   });
   await startRuntime({
     isolation: isolation(ns),
     build: build(ns),
     driver,
     readyTimeoutMs: 1000,
-    stopTimeoutMs: 1000,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   const outerResult = await stopRuntime(ns);
   const innerResult = await process_.innerStopPromise;
@@ -1237,14 +1294,14 @@ test("stopRuntime clears its own grace/backstop timers after an immediate confir
   const process_ = new FakeProcess();
   const driver = driverFor(process_, {
     probePreStart: () => preStart(ns),
-    stopGraceMs: 250,
+    stopGraceMs: STOP_GRACE_MS,
   });
   await startRuntime({
     isolation: isolation(ns),
     build: build(ns),
     driver,
     readyTimeoutMs: 1000,
-    stopTimeoutMs: 300,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   const before = process
     .getActiveResourcesInfo()
@@ -1337,7 +1394,7 @@ test("a cancellation landing after a passing probe's value is already decided in
     // a few-ms real timer can occasionally beat setImmediate to the next
     // loop iteration under a loaded test run, which this test must not
     // flake on (it asserts exactly one SIGTERM, never an escalation).
-    stopGraceMs: 200,
+    stopGraceMs: STOP_GRACE_MS,
   };
   // See the round-7 F3 fix comment on the sibling exit-race test above:
   // this test's own race is purely about microtask ordering, not about the
@@ -1350,7 +1407,7 @@ test("a cancellation landing after a passing probe's value is already decided in
     build: build(ns),
     driver,
     readyTimeoutMs: 2000,
-    stopTimeoutMs: 1000,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   await tick(5);
   assert.equal(inspectRuntime(ns).status, "starting");
@@ -1374,14 +1431,14 @@ test("the deadline passing after a passing probe's value is already decided inte
     // A generous real-timer margin — see the sibling cancellation test
     // above; `terminate()`'s grace/kill waits are always real timers,
     // never this driver's own (fake) `now()`.
-    stopGraceMs: 200,
+    stopGraceMs: STOP_GRACE_MS,
   };
   const startPromise = startRuntime({
     isolation: isolation(ns),
     build: build(ns),
     driver,
     readyTimeoutMs: 15,
-    stopTimeoutMs: 1000,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   await tick(5);
   assert.equal(inspectRuntime(ns).status, "starting");
@@ -1450,6 +1507,7 @@ test("a genuinely new process that reuses a pid already confirmed exited under a
     build: build(nsA),
     driver: driverA,
     readyTimeoutMs: 1000,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   const stoppedA = await stopRuntime(nsA);
   assert.equal(stoppedA.status, "stopped");
@@ -1461,6 +1519,7 @@ test("a genuinely new process that reuses a pid already confirmed exited under a
     build: build(nsB),
     driver: driverB,
     readyTimeoutMs: 1000,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   assert.equal(resultB.status, "ready");
   const stoppedB = await stopRuntime(nsB);
@@ -1509,6 +1568,7 @@ test("startRuntime settles as a bounded process_monitoring_unavailable failure, 
     build: build(ns),
     driver,
     readyTimeoutMs: 1000,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   assert.equal(result.status, "failed");
   assert.equal(result.reason, "process_monitoring_unavailable");
@@ -1557,6 +1617,7 @@ test("stopRuntime still resolves to a bounded result when detaching exit trackin
     build: build(ns),
     driver,
     readyTimeoutMs: 1000,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   const result = await stopRuntime(ns);
   assert.equal(result.status, "stopped");
@@ -1634,13 +1695,15 @@ test("cancelRuntime clears the poll-cadence sleep's own real timer instead of le
   const driver = {
     spawn: adoptable(process_),
     probePreStart: () => undefined,
-    pollIntervalMs: 250,
+    pollIntervalMs: 2 * HANG_LIMIT_MS,
+    stopGraceMs: STOP_GRACE_MS,
   };
   const startPromise = startRuntime({
     isolation: isolation(ns),
     build: build(ns),
     driver,
-    readyTimeoutMs: 300,
+    readyTimeoutMs: 3 * HANG_LIMIT_MS,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   // Let the first probe (which returns undefined) run and fall through into
   // the poll-cadence sleep before cancelling.
@@ -1685,12 +1748,13 @@ test("stopRuntime still signals a driver handle that is itself a thenable, inste
     build: build(ns),
     driver,
     readyTimeoutMs: 1000,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   assert.equal(started.status, "ready");
   const stoppedAt = Date.now();
   const result = await stopRuntime(ns);
   assert.ok(
-    Date.now() - stoppedAt < 500,
+    Date.now() - stoppedAt < HANG_LIMIT_MS,
     "stop must not deadlock on a driver handle that is itself a thenable",
   );
   assert.equal(result.status, "stopped");
@@ -1717,6 +1781,7 @@ test("startRuntime rejects a driver replaying the exact same already-released pr
     build: build(nsA),
     driver: driverA,
     readyTimeoutMs: 1000,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   assert.equal(resultA.status, "ready");
   const stoppedA = await stopRuntime(nsA);
@@ -1763,6 +1828,7 @@ test("rejecting a handle actively owned by another, still-live namespace does no
     build: build(nsA),
     driver: driverA,
     readyTimeoutMs: 1000,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   assert.equal(resultA.status, "ready");
   assert.equal(processA.listenerCount("error"), 1);
@@ -1812,6 +1878,7 @@ test("stopped process handles are released for garbage collection, not retained 
       build: build(ns),
       driver,
       readyTimeoutMs: 1000,
+      stopTimeoutMs: STOP_TIMEOUT_MS,
     });
     assert.equal(started.status, "ready");
     const stopped = await stopRuntime(ns);
@@ -1896,6 +1963,7 @@ test("a late real exit after an unconfirmed stop is still recorded, eventually f
     build: build(nsB),
     driver: driverFor(processB, { probePreStart: () => preStart(nsB) }),
     readyTimeoutMs: 1000,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   assert.equal(
     resultB.status,
@@ -1970,12 +2038,14 @@ test("startRuntime settles as a bounded driver_error, never an unhandled throw, 
     probePreStart: () => preStart(ns),
     ...clock,
     pollIntervalMs: 5,
+    stopGraceMs: STOP_GRACE_MS,
   };
   const result = await startRuntime({
     isolation: isolation(ns),
     build: build(ns),
     driver,
     readyTimeoutMs: 1000,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   assert.equal(result.status, "failed");
   assert.equal(result.reason, "driver_error");
@@ -1998,12 +2068,14 @@ test("a cancellation triggered reentrantly from inside the driver's final pre-co
     probePreStart: () => preStart(ns),
     ...clock,
     pollIntervalMs: 5,
+    stopGraceMs: STOP_GRACE_MS,
   };
   const result = await startRuntime({
     isolation: isolation(ns),
     build: build(ns),
     driver,
     readyTimeoutMs: 1000,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   assert.equal(result.status, "cancelled");
   assert.deepEqual(process_.calls, ["SIGTERM"]);
@@ -2109,10 +2181,10 @@ test("a never-before-seen handle whose only observed evidence claims a different
       spawn: adoptable(process_),
       probePreStart: () => preStart(foreign),
       pollIntervalMs: 1,
-      stopGraceMs: 40,
+      stopGraceMs: STOP_GRACE_MS,
     },
     readyTimeoutMs: 500,
-    stopTimeoutMs: 150,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   assert.equal(result.status, "failed");
   assert.equal(result.reason, "pre_start_rejected");
@@ -2136,10 +2208,10 @@ test("startRuntime still reaches ready and signals normally once observed eviden
       spawn: adoptable(process_),
       probePreStart: () => preStart(ns),
       pollIntervalMs: 1,
-      stopGraceMs: 40,
+      stopGraceMs: STOP_GRACE_MS,
     },
     readyTimeoutMs: 500,
-    stopTimeoutMs: 150,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   assert.equal(result.status, "ready");
   const stopped = await stopRuntime(ns);
@@ -2169,10 +2241,10 @@ test("cancelRuntime still signals a process whose pre-start probe never resolved
       spawn: adoptable(process_),
       probePreStart: () => new Promise(() => {}),
       pollIntervalMs: 1,
-      stopGraceMs: 40,
+      stopGraceMs: STOP_GRACE_MS,
     },
     readyTimeoutMs: 500,
-    stopTimeoutMs: 150,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   await new Promise((resolve) => setImmediate(resolve));
   const cancelled = await cancelRuntime(ns);
@@ -2212,10 +2284,7 @@ test("startRuntime settles as a bounded process_identity_missing failure, never 
   assert.equal(inspectRuntime(ns).status, "failed");
   const stopped = await stopRuntime(ns);
   assert.equal(stopped.reason, "process_identity_missing");
-  const cancelled = await Promise.race([
-    cancelRuntime(ns).then((r) => ({ settled: true, result: r })),
-    new Promise((resolve) => setTimeout(() => resolve({ settled: false }), 80)),
-  ]);
+  const cancelled = await settlesWithinLimit(cancelRuntime(ns));
   assert.equal(
     cancelled.settled,
     true,
@@ -2317,6 +2386,7 @@ test("repeatedly rejecting the same replayed handle across several new namespace
     build: build(ns1),
     driver: driverFor(process_, { probePreStart: () => preStart(ns1) }),
     readyTimeoutMs: 1000,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   await stopRuntime(ns1);
   assert.equal(process_.listenerCount("error"), 0);
@@ -2353,6 +2423,7 @@ test("rejecting a different handle that merely aliases an actively-owned pid sti
     build: build(nsActive),
     driver: driverFor(active, { probePreStart: () => preStart(nsActive) }),
     readyTimeoutMs: 1000,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
 
   const ns = freshNamespace();
@@ -2389,10 +2460,10 @@ test("the default real clock bounds an unresolving probe by the caller's own rea
       spawn: adoptable(process_),
       probePreStart: () => new Promise(() => {}),
       pollIntervalMs: 1,
-      stopGraceMs: 40,
+      stopGraceMs: STOP_GRACE_MS,
     },
     readyTimeoutMs: 15,
-    stopTimeoutMs: 150,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   const elapsedMs = Date.now() - startedAtMs;
   assert.equal(result.status, "failed");
@@ -2502,10 +2573,10 @@ test("a cancellation triggered as a side effect of reading pre-start evidence wi
       spawn: adoptable(process_),
       probePreStart: () => evidence,
       pollIntervalMs: 1,
-      stopGraceMs: 40,
+      stopGraceMs: STOP_GRACE_MS,
     },
     readyTimeoutMs: 500,
-    stopTimeoutMs: 150,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   const result = await startPromise;
   const cancelResult = await cancelPromise;
@@ -2534,10 +2605,10 @@ test("a throwing pre-start evidence getter settles as a bounded driver_error wit
       spawn: adoptable(process_),
       probePreStart: () => evidence,
       pollIntervalMs: 1,
-      stopGraceMs: 40,
+      stopGraceMs: STOP_GRACE_MS,
     },
     readyTimeoutMs: 500,
-    stopTimeoutMs: 150,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   assert.equal(result.status, "failed");
   assert.equal(result.reason, "driver_error");
@@ -2573,10 +2644,10 @@ test("a reentrant startRuntime call for the same namespace from inside checkBuil
             spawn: adoptable(innerProcess),
             probePreStart: () => preStart(ns),
             pollIntervalMs: 1,
-            stopGraceMs: 40,
+            stopGraceMs: STOP_GRACE_MS,
           },
           readyTimeoutMs: 500,
-          stopTimeoutMs: 150,
+          stopTimeoutMs: STOP_TIMEOUT_MS,
         });
       }
       return PINS.asteriskVersion;
@@ -2589,10 +2660,10 @@ test("a reentrant startRuntime call for the same namespace from inside checkBuil
       spawn: adoptable(outerProcess),
       probePreStart: () => preStart(ns),
       pollIntervalMs: 1,
-      stopGraceMs: 40,
+      stopGraceMs: STOP_GRACE_MS,
     },
     readyTimeoutMs: 500,
-    stopTimeoutMs: 150,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   const innerResult = await innerResultPromise;
   assert.equal(outerResult.status, "ready");
@@ -2675,11 +2746,11 @@ for (const [label, driverOverrides, expected] of [
         spawn: adoptable(process_),
         probePreStart: () => preStart(foreign),
         pollIntervalMs: 1,
-        stopGraceMs: 40,
+        stopGraceMs: STOP_GRACE_MS,
         ...driverOverrides(ns),
       },
       readyTimeoutMs: 500,
-      stopTimeoutMs: 150,
+      stopTimeoutMs: STOP_TIMEOUT_MS,
     });
     assert.equal(result.status, expected.status);
     if (expected.reason) assert.equal(result.reason, expected.reason);
@@ -2713,10 +2784,10 @@ test("a never-before-seen handle whose evidence claims a different execution is 
       spawn: adoptable(process_),
       probePreStart: () => preStart(foreign),
       pollIntervalMs: 1,
-      stopGraceMs: 40,
+      stopGraceMs: STOP_GRACE_MS,
     },
     readyTimeoutMs: 500,
-    stopTimeoutMs: 150,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   assert.equal(result.reason, "pre_start_rejected");
   assert.equal(result.cleanupConfirmed, true);
@@ -2758,12 +2829,7 @@ for (const [label, spawnReturn] of [
     });
     assert.equal(result.status, "failed");
     assert.equal(result.reason, "process_identity_missing");
-    const cancelled = await Promise.race([
-      cancelRuntime(ns).then((r) => ({ settled: true, result: r })),
-      new Promise((resolve) =>
-        setTimeout(() => resolve({ settled: false }), 80),
-      ),
-    ]);
+    const cancelled = await settlesWithinLimit(cancelRuntime(ns));
     assert.equal(
       cancelled.settled,
       true,
@@ -2825,10 +2891,7 @@ test("startRuntime settles as a bounded build_check_error, never an unhandled th
   });
   assert.equal(result.status, "failed");
   assert.equal(result.reason, "build_check_error");
-  const cancelled = await Promise.race([
-    cancelRuntime(ns).then((r) => ({ settled: true, result: r })),
-    new Promise((resolve) => setTimeout(() => resolve({ settled: false }), 80)),
-  ]);
+  const cancelled = await settlesWithinLimit(cancelRuntime(ns));
   assert.equal(cancelled.settled, true);
 });
 
@@ -2862,10 +2925,7 @@ test("a reentrant cancelRuntime call from inside a rejected build evidence read 
     readyTimeoutMs: 500,
     stopTimeoutMs: 150,
   });
-  const raced = await Promise.race([
-    startPromise.then((r) => ({ settled: true, result: r })),
-    new Promise((resolve) => setTimeout(() => resolve({ settled: false }), 80)),
-  ]);
+  const raced = await settlesWithinLimit(startPromise);
   assert.equal(raced.settled, true);
   assert.equal(raced.result.status, "failed");
   assert.equal(raced.result.reason, "build_rejected");
@@ -2906,11 +2966,11 @@ test("a pre-start evidence getter that blocks synchronously for longer than read
       spawn: adoptable(process_),
       probePreStart: () => observed,
       pollIntervalMs: 1,
-      stopGraceMs: 40,
+      stopGraceMs: STOP_GRACE_MS,
       now: () => 0,
     },
     readyTimeoutMs: 15,
-    stopTimeoutMs: 150,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   const elapsedMs = Date.now() - startedAtMs;
   assert.equal(result.status, "failed");
@@ -2985,7 +3045,7 @@ test("a reentrant startRuntime call for the same namespace from inside driver.no
     spawn: adoptable(outerProcess),
     probePreStart: () => preStart(ns),
     pollIntervalMs: 1,
-    stopGraceMs: 40,
+    stopGraceMs: STOP_GRACE_MS,
   };
   Object.defineProperty(driverObj, "now", {
     get() {
@@ -2998,10 +3058,10 @@ test("a reentrant startRuntime call for the same namespace from inside driver.no
             spawn: adoptable(innerProcess),
             probePreStart: () => preStart(ns),
             pollIntervalMs: 1,
-            stopGraceMs: 40,
+            stopGraceMs: STOP_GRACE_MS,
           },
           readyTimeoutMs: 500,
-          stopTimeoutMs: 150,
+          stopTimeoutMs: STOP_TIMEOUT_MS,
         });
       }
       return () => 0;
@@ -3013,7 +3073,7 @@ test("a reentrant startRuntime call for the same namespace from inside driver.no
     build: build(ns),
     driver: driverObj,
     readyTimeoutMs: 500,
-    stopTimeoutMs: 150,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   const innerResult = await innerResultPromise;
   assert.equal(outerResult.status, "ready");
@@ -3210,12 +3270,7 @@ for (const [label, propertyName] of [
     assert.equal(result.status, "failed");
     assert.equal(result.reason, "process_authorization_mismatch");
     assert.deepEqual(process_.calls, []);
-    const cancelled = await Promise.race([
-      cancelRuntime(ns).then((r) => ({ settled: true, result: r })),
-      new Promise((resolve) =>
-        setTimeout(() => resolve({ settled: false }), 80),
-      ),
-    ]);
+    const cancelled = await settlesWithinLimit(cancelRuntime(ns));
     assert.equal(
       cancelled.settled,
       true,
@@ -3247,10 +3302,10 @@ test("startRuntime does not reject a handle that self-reports this round's own a
       spawn: () => process_,
       probePreStart: () => preStart(ns),
       pollIntervalMs: 1,
-      stopGraceMs: 40,
+      stopGraceMs: STOP_GRACE_MS,
     },
     readyTimeoutMs: 500,
-    stopTimeoutMs: 150,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   assert.equal(result.status, "ready");
   const stopped = await stopRuntime(ns);
@@ -3302,12 +3357,7 @@ for (const [label, legitimate] of [
     assert.equal(result.status, "failed");
     assert.equal(result.reason, "driver_error");
     assert.deepEqual(process_.calls, []);
-    const cancelled = await Promise.race([
-      cancelRuntime(ns).then((r) => ({ settled: true, result: r })),
-      new Promise((resolve) =>
-        setTimeout(() => resolve({ settled: false }), 100),
-      ),
-    ]);
+    const cancelled = await settlesWithinLimit(cancelRuntime(ns));
     assert.equal(
       cancelled.settled,
       true,
@@ -3331,10 +3381,10 @@ test("startRuntime settles as a bounded pre_start_probe_error, never an unhandle
       spawn: adoptable(process_),
       probePreStart: () => Promise.reject(Object.create(null)),
       pollIntervalMs: 1,
-      stopGraceMs: 40,
+      stopGraceMs: STOP_GRACE_MS,
     },
     readyTimeoutMs: 500,
-    stopTimeoutMs: 150,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   assert.equal(result.status, "failed");
   assert.equal(result.reason, "pre_start_probe_error");
@@ -3373,10 +3423,10 @@ for (const [label, probeFor] of [
           probePreStart: () => probeFor(ns, foreign),
           now: () => process_.spawnTime ?? Date.now(),
           pollIntervalMs: 1,
-          stopGraceMs: 40,
+          stopGraceMs: STOP_GRACE_MS,
         },
         readyTimeoutMs: 500,
-        stopTimeoutMs: 150,
+        stopTimeoutMs: STOP_TIMEOUT_MS,
       });
       if (result.status === "ready") {
         const stopped = await stopRuntime(ns);
@@ -3685,10 +3735,10 @@ test("startRuntime does not reject a handle that self-reports this round's own a
       spawn: () => process_,
       probePreStart: () => preStart(ns),
       pollIntervalMs: 1,
-      stopGraceMs: 40,
+      stopGraceMs: STOP_GRACE_MS,
     },
     readyTimeoutMs: 500,
-    stopTimeoutMs: 150,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   assert.equal(result.status, "ready");
   const stopResult = await stopRuntime(ns);
@@ -3856,10 +3906,10 @@ test("rejecting a handle via process_authorization_mismatch does not stack an ex
       spawn: () => process_,
       probePreStart: () => preStart(nsOwner),
       pollIntervalMs: 1,
-      stopGraceMs: 40,
+      stopGraceMs: STOP_GRACE_MS,
     },
     readyTimeoutMs: 500,
-    stopTimeoutMs: 150,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   assert.equal(ownerResult.status, "ready");
   assert.equal(process_.listenerCount("error"), 1);
@@ -3871,10 +3921,10 @@ test("rejecting a handle via process_authorization_mismatch does not stack an ex
       spawn: () => process_,
       probePreStart: () => preStart(nsOther),
       pollIntervalMs: 1,
-      stopGraceMs: 40,
+      stopGraceMs: STOP_GRACE_MS,
     },
     readyTimeoutMs: 500,
-    stopTimeoutMs: 150,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   assert.equal(otherResult.status, "failed");
   assert.equal(otherResult.reason, "process_authorization_mismatch");
@@ -3923,10 +3973,10 @@ test("a probe rejection's own error, and anything it carries as cause, becomes c
           throw probeError;
         },
         pollIntervalMs: 1,
-        stopGraceMs: 40,
+        stopGraceMs: STOP_GRACE_MS,
       },
       readyTimeoutMs: 500,
-      stopTimeoutMs: 150,
+      stopTimeoutMs: STOP_TIMEOUT_MS,
     });
     assert.equal(result.status, "failed");
     assert.equal(result.reason, "pre_start_probe_error");
@@ -3976,10 +4026,10 @@ test("a ready-then-stopped attempt's own pre-start evidence becomes collectible 
         spawn: adoptable(process_),
         probePreStart: () => evidence,
         pollIntervalMs: 1,
-        stopGraceMs: 40,
+        stopGraceMs: STOP_GRACE_MS,
       },
       readyTimeoutMs: 500,
-      stopTimeoutMs: 150,
+      stopTimeoutMs: STOP_TIMEOUT_MS,
     });
     assert.equal(result.status, "ready");
     const stopResult = await stopRuntime(ns);
@@ -4058,6 +4108,7 @@ test("startRuntime treats a process error whose own message getter throws as a b
     build: build(ns),
     driver,
     readyTimeoutMs: 5000,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   const thrown = Object.defineProperty(new Error("placeholder"), "message", {
     get() {
@@ -4286,10 +4337,10 @@ test("startRuntime passes driver.spawn() a frozen authorizedIdentity snapshot it
       },
       probePreStart: () => preStart(ns),
       pollIntervalMs: 1,
-      stopGraceMs: 40,
+      stopGraceMs: STOP_GRACE_MS,
     },
     readyTimeoutMs: 500,
-    stopTimeoutMs: 150,
+    stopTimeoutMs: STOP_TIMEOUT_MS,
   });
   assert.equal(result.status, "ready");
   assert.deepEqual(received, isolation(ns));

@@ -74,37 +74,29 @@ describe("fleet auth BFF /api/auth/login", () => {
     );
   });
 
-  it("returns 503 FLEET_SELECTOR_REQUIRED without calling the API when DRTS_FLEET_PARTNER_ID is unset", async () => {
-    delete process.env[FLEET_PARTNER_ID_ENV];
-    const fetchMock = vi.fn();
-    global.fetch = fetchMock;
+  it.each([
+    { name: "unset", value: undefined },
+    { name: "blank", value: "   " },
+  ])(
+    "returns to /login with FLEET_SELECTOR_REQUIRED without calling the API when DRTS_FLEET_PARTNER_ID is $name",
+    async ({ value }) => {
+      if (value === undefined) delete process.env[FLEET_PARTNER_ID_ENV];
+      else process.env[FLEET_PARTNER_ID_ENV] = value;
+      const fetchMock = vi.fn();
+      global.fetch = fetchMock;
 
-    const response = await authGet(
-      new NextRequest(`${ORIGIN}/api/auth/login?redirect_uri=/dashboard`),
-      authContext("login"),
-    );
+      const response = await authGet(
+        new NextRequest(`${ORIGIN}/api/auth/login?redirect_uri=/dashboard`),
+        authContext("login"),
+      );
 
-    expect(response.status).toBe(503);
-    expect(await response.json()).toMatchObject({
-      error: "FLEET_SELECTOR_REQUIRED",
-    });
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
-
-  it("returns 503 FLEET_SELECTOR_REQUIRED when DRTS_FLEET_PARTNER_ID is blank", async () => {
-    process.env[FLEET_PARTNER_ID_ENV] = "   ";
-    const fetchMock = vi.fn();
-    global.fetch = fetchMock;
-
-    const response = await authGet(
-      new NextRequest(`${ORIGIN}/api/auth/login?redirect_uri=/dashboard`),
-      authContext("login"),
-    );
-
-    expect(response.status).toBe(503);
-    expect(await response.json()).toMatchObject({
-      error: "FLEET_SELECTOR_REQUIRED",
-    });
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
+      expect(response.status).toBe(307);
+      expect(response.headers.get("location")).toBe(
+        `${ORIGIN}/login?error=FLEET_SELECTOR_REQUIRED`,
+      );
+      expect(response.cookies.get("drts_session")).toBeUndefined();
+      expect(response.cookies.get("drts_csrf")).toBeUndefined();
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
 });

@@ -2274,6 +2274,16 @@ describe("shared-dev-trip-record.mjs main() offline replay", () => {
       exporterCreatePayload?: Record<string, unknown>;
       tripRowOverride?: Record<string, unknown>;
       detailRowOverride?: Record<string, unknown>;
+      secondFixture?: {
+        agencyId: string;
+        recordId: string;
+        orderId: string;
+        tripId: string;
+        serviceDate: string;
+      };
+      secondTripRowOverride?: Record<string, unknown>;
+      secondDetailRowOverride?: Record<string, unknown>;
+      failDetailRecordIds?: string[];
       statusPayloadOverride?: Record<string, unknown>;
       downloadInnerOverride?: Record<string, unknown>;
       foreignExportJob?: { agencyId: string; jobId: string };
@@ -2302,6 +2312,9 @@ describe("shared-dev-trip-record.mjs main() offline replay", () => {
       orderId: SCOPE.orderId,
       tripId: SCOPE.tripId,
       serviceDate: "2026-11-20",
+      ...(options?.secondFixture
+        ? { secondFixture: options.secondFixture }
+        : {}),
       ...(options?.foreignExportJob
         ? { foreignExportJob: options.foreignExportJob }
         : {}),
@@ -2387,6 +2400,7 @@ describe("shared-dev-trip-record.mjs main() offline replay", () => {
 
     const createRoleContextStub = () => {
       let activeRole: "viewer" | "exporter" = "viewer";
+      let activeRecordId = SCOPE.recordId;
       let currentUrl = new URL("https://fixture.invalid/");
       let purposeValue = "";
       let alertText: string | null = null;
@@ -2418,6 +2432,17 @@ describe("shared-dev-trip-record.mjs main() offline replay", () => {
         retain_until: "2030-01-01T00:00:00Z",
         ...(options?.tripRowOverride ?? {}),
       };
+      const secondFixture = options?.secondFixture ?? null;
+      const secondTripRow = secondFixture
+        ? {
+            ...tripRow,
+            record_id: secondFixture.recordId,
+            order_id: secondFixture.orderId,
+            trip_id: secondFixture.tripId,
+            order_no_masked: "ORD...02",
+            ...(options?.secondTripRowOverride ?? {}),
+          }
+        : null;
       const sandboxCsvBytes =
         tripRow.toll_minor === 0
           ? CSV_BYTES
@@ -2494,16 +2519,59 @@ describe("shared-dev-trip-record.mjs main() offline replay", () => {
           get: async (target: string) => {
             const u = new URL(target);
             if (u.pathname === "/api/agency/trip-records") {
+              const reqRecordId = u.searchParams.get("recordId");
+              if (
+                reqRecordId &&
+                options?.failDetailRecordIds?.includes(reqRecordId)
+              ) {
+                throw new Error(
+                  'page.goto: Timeout 60000ms exceeded.\nCall log:\n  - navigating to "https://fixture.invalid/trip-records"',
+                );
+              }
+              const matchedRow =
+                secondFixture &&
+                secondTripRow &&
+                reqRecordId === secondFixture.recordId
+                  ? secondTripRow
+                  : tripRow;
               return {
                 status: () => 200,
-                json: async () => ({ data: { total: 1, items: [tripRow] } }),
+                json: async () => ({ data: { total: 1, items: [matchedRow] } }),
               };
             }
             if (u.pathname === `/api/agency/trip-records/${SCOPE.recordId}`) {
+              if (options?.failDetailRecordIds?.includes(SCOPE.recordId)) {
+                throw new Error(
+                  'page.goto: Timeout 60000ms exceeded.\nCall log:\n  - navigating to "https://fixture.invalid/trip-records"',
+                );
+              }
               return {
                 status: () => 200,
                 json: async () => ({
                   data: { ...tripRow, ...(options?.detailRowOverride ?? {}) },
+                }),
+              };
+            }
+            if (
+              secondFixture &&
+              secondTripRow &&
+              u.pathname ===
+                `/api/agency/trip-records/${secondFixture.recordId}`
+            ) {
+              if (
+                options?.failDetailRecordIds?.includes(secondFixture.recordId)
+              ) {
+                throw new Error(
+                  'page.goto: Timeout 60000ms exceeded.\nCall log:\n  - navigating to "https://fixture.invalid/trip-records"',
+                );
+              }
+              return {
+                status: () => 200,
+                json: async () => ({
+                  data: {
+                    ...secondTripRow,
+                    ...(options?.secondDetailRowOverride ?? {}),
+                  },
                 }),
               };
             }
@@ -2543,6 +2611,13 @@ describe("shared-dev-trip-record.mjs main() offline replay", () => {
               },
             };
           }
+          if (selector === 'input[name="recordId"]') {
+            return {
+              fill: async (val: string) => {
+                activeRecordId = val;
+              },
+            };
+          }
           if (selector === 'button[type="submit"]') {
             return {
               click: async () => {
@@ -2552,7 +2627,7 @@ describe("shared-dev-trip-record.mjs main() offline replay", () => {
                     data: { ok: true },
                   });
                 } else if (currentUrl.pathname === "/trip-records") {
-                  currentUrl.searchParams.set("recordId", SCOPE.recordId);
+                  currentUrl.searchParams.set("recordId", activeRecordId);
                 } else if (currentUrl.pathname === "/reports/daily-dispatch") {
                   currentUrl.searchParams.set("serviceDateFrom", "2026-11-20");
                   currentUrl.searchParams.set("serviceDateTo", "2026-11-20");
@@ -2587,14 +2662,20 @@ describe("shared-dev-trip-record.mjs main() offline replay", () => {
             };
           }
           if (selector === "main dt") {
+            const detailTarget =
+              secondFixture &&
+              secondTripRow &&
+              currentUrl.pathname.endsWith(`/${secondFixture.recordId}`)
+                ? secondTripRow
+                : tripRow;
             return {
               filter: (opts: { hasText: RegExp }) => ({
                 locator: () => {
                   const re = opts.hasText;
                   let text = "";
-                  if (re.test("Record ID")) text = SCOPE.recordId;
+                  if (re.test("Record ID")) text = detailTarget.record_id;
                   else if (re.test("Order ID / Trip ID"))
-                    text = `${SCOPE.orderId} / ${SCOPE.tripId}`;
+                    text = `${detailTarget.order_id} / ${detailTarget.trip_id}`;
                   else if (re.test("Route Source (Provenance)"))
                     text = "Driver GPS trajectory";
                   else if (re.test("Collected Fare"))
@@ -2621,9 +2702,11 @@ describe("shared-dev-trip-record.mjs main() offline replay", () => {
           if (selector.startsWith("main a[href=")) {
             return {
               click: async () => {
-                currentUrl = new URL(
-                  `https://fixture.invalid/trip-records/${SCOPE.recordId}`,
-                );
+                const match = /^main a\[href="([^"]+)"\]$/.exec(selector);
+                const targetPath = match
+                  ? match[1]!
+                  : `/trip-records/${activeRecordId}`;
+                currentUrl = new URL(`https://fixture.invalid${targetPath}`);
               },
             };
           }
@@ -2954,11 +3037,21 @@ describe("shared-dev-trip-record.mjs main() offline replay", () => {
     const results = new Map(
       missingJob.parsed.checks.map((c) => [c.check as string, c]),
     );
-    expect(results.get(FOREIGN_CHECKS[0]!)).toEqual({
+    const foreignStatusCheck = results.get(FOREIGN_CHECKS[0]!);
+    expect(foreignStatusCheck).toEqual({
       check: FOREIGN_CHECKS[0],
       status: "fail",
       reason: "non-owned-export-job-does-not-exist",
+      failureOrigin: "independent",
+      startedOffsetMs: expect.any(Number),
+      durationMs: expect.any(Number),
     });
+    expect(Number.isFinite(foreignStatusCheck?.startedOffsetMs)).toBe(true);
+    expect(
+      foreignStatusCheck?.startedOffsetMs as number,
+    ).toBeGreaterThanOrEqual(0);
+    expect(Number.isFinite(foreignStatusCheck?.durationMs)).toBe(true);
+    expect(foreignStatusCheck?.durationMs as number).toBeGreaterThanOrEqual(0);
     expect(results.get(FOREIGN_CHECKS[1]!)?.status).toBe("pass");
     // Only the observed refusal is reported to the audit evaluator.
     expect(
@@ -2969,6 +3062,120 @@ describe("shared-dev-trip-record.mjs main() offline replay", () => {
         .map((entry) => entry.operationKey)
         .filter((key) => key.endsWith("_denied")),
     ).toEqual(["exporter:export_download_denied"]);
+  });
+
+  it("marks daily dispatch cascading when detail refresh fails and independent when a row exists with incomplete correlation fields", async () => {
+    const secondFixture = {
+      agencyId: AGENCY_ID,
+      recordId: "mtr_fixture_second",
+      orderId: "order_fixture_second",
+      tripId: "trip_fixture_second",
+      serviceDate: "2026-11-20",
+    };
+
+    // Direction 1: detail refresh fails -> daily dispatch & controlled export cascade
+    const cascaded = await runWithTripRecordSandbox(null, {
+      secondFixture,
+      failDetailRecordIds: [SCOPE.recordId, secondFixture.recordId],
+    }).run();
+    expect(cascaded.caughtError?.message).toBe("probe-has-failed-checks");
+    expect(cascaded.parsed.status).toBe("fail");
+    const cascadedByCheck = new Map(
+      cascaded.parsed.checks.map((c) => [c.check as string, c]),
+    );
+    for (const role of ["viewer", "exporter"] as const) {
+      expect(cascadedByCheck.get(`${role}:R11-detail-refresh`)).toMatchObject({
+        status: "fail",
+        reason: "navigation-timeout",
+        failureOrigin: "independent",
+      });
+      expect(
+        cascadedByCheck.get(`${role}:R11-detail-refresh`)?.cascadedFrom,
+      ).toBeUndefined();
+
+      expect(
+        cascadedByCheck.get(`${role}:R13-dated-daily-dispatch`),
+      ).toMatchObject({
+        status: "fail",
+        reason: "detail-prerequisite",
+        failureOrigin: "cascading",
+        cascadedFrom: [`${role}:R11-detail-refresh`],
+      });
+      expect(
+        cascadedByCheck.get(`${role}:R11-controlled-export`),
+      ).toMatchObject({
+        status: "fail",
+        reason: "detail-prerequisite",
+        failureOrigin: "cascading",
+        cascadedFrom: [`${role}:R11-detail-refresh`],
+      });
+
+      expect(
+        cascadedByCheck.get(`${role}:R11-second-fixture-detail-refresh`),
+      ).toMatchObject({
+        status: "fail",
+        reason: "navigation-timeout",
+        failureOrigin: "independent",
+      });
+      expect(
+        cascadedByCheck.get(`${role}:R11-second-fixture-detail-refresh`)
+          ?.cascadedFrom,
+      ).toBeUndefined();
+
+      expect(
+        cascadedByCheck.get(`${role}:R13-second-fixture-dated-daily-dispatch`),
+      ).toMatchObject({
+        status: "fail",
+        reason: "second-detail-prerequisite",
+        failureOrigin: "cascading",
+        cascadedFrom: [`${role}:R11-second-fixture-detail-refresh`],
+      });
+    }
+
+    // Direction 2: detail refresh passes with row missing correlation fields -> independent failure
+    const incomplete = await runWithTripRecordSandbox(null, {
+      secondFixture,
+      detailRowOverride: { dropoff_at: null },
+      secondDetailRowOverride: { dropoff_at: null },
+    }).run();
+    expect(incomplete.caughtError?.message).toBe("probe-has-failed-checks");
+    expect(incomplete.parsed.status).toBe("fail");
+    const incompleteByCheck = new Map(
+      incomplete.parsed.checks.map((c) => [c.check as string, c]),
+    );
+    for (const role of ["viewer", "exporter"] as const) {
+      expect(incompleteByCheck.get(`${role}:R11-detail-refresh`)?.status).toBe(
+        "pass",
+      );
+      expect(
+        incompleteByCheck.get(`${role}:R13-dated-daily-dispatch`),
+      ).toMatchObject({
+        status: "fail",
+        reason: "daily-dispatch-trip-correlation-fields-required",
+        failureOrigin: "independent",
+      });
+      expect(
+        incompleteByCheck.get(`${role}:R13-dated-daily-dispatch`)?.cascadedFrom,
+      ).toBeUndefined();
+
+      expect(
+        incompleteByCheck.get(`${role}:R11-second-fixture-detail-refresh`)
+          ?.status,
+      ).toBe("pass");
+      expect(
+        incompleteByCheck.get(
+          `${role}:R13-second-fixture-dated-daily-dispatch`,
+        ),
+      ).toMatchObject({
+        status: "fail",
+        reason: "daily-dispatch-trip-correlation-fields-required",
+        failureOrigin: "independent",
+      });
+      expect(
+        incompleteByCheck.get(`${role}:R13-second-fixture-dated-daily-dispatch`)
+          ?.cascadedFrom,
+      ).toBeUndefined();
+    }
   });
 
   it("fails main() when AGENCY_ACCESS_AUDIT_EVIDENCE_PATH reports a cross-SHA bundle or a viewer-created persistent job", async () => {

@@ -7,7 +7,9 @@ import {
   evaluatePlatformAdminAuditCheck,
 } from "./shared-dev-access-audit.mjs";
 import {
+  PROBE_FAILURE_CODES,
   api,
+  assertHttpStatus,
   assertRecord,
   body,
   check,
@@ -163,9 +165,13 @@ async function publicEntries(browser, cfg, record) {
           for (const width of [1280, 390])
             viewports.push(await viewportAndFocus(page, width));
           const response = await page.reload({ waitUntil: "domcontentloaded" });
+          assertHttpStatus(
+            response,
+            200,
+            PROBE_FAILURE_CODES.HTTP_STATUS_MISMATCH,
+          );
           check(
-            response.status() === 200 &&
-              response.headers()["x-drts-candidate-sha"] === cfg.runtimeSha,
+            response.headers()["x-drts-candidate-sha"] === cfg.runtimeSha,
             "public-reload-sha",
           );
           await expect(
@@ -271,9 +277,9 @@ export async function verifyLocaleDetail(page, cfg, row, locale, expectImpl) {
   for (const width of [1280, 390])
     viewports.push(await viewportAndFocus(page, width));
   const response = await page.reload({ waitUntil: "domcontentloaded" });
+  assertHttpStatus(response, 200, PROBE_FAILURE_CODES.HTTP_STATUS_MISMATCH);
   check(
-    response.status() === 200 &&
-      response.headers()["x-drts-candidate-sha"] === cfg.runtimeSha,
+    response.headers()["x-drts-candidate-sha"] === cfg.runtimeSha,
     "detail-locale-refresh-sha",
   );
   await expect(
@@ -582,19 +588,23 @@ export async function main() {
           });
         }
         for (const locale of ["zh", "en"]) {
-          await record(`${role}:detail:${locale}`, async () => {
-            check(row, "detail-prerequisite");
-            await visit(
-              page,
-              `/trip-records/${encodeURIComponent(cfg.fixture.recordId)}`,
-              cfg,
-            );
-            await language(page, locale, COPY[locale].detail);
-            return {
-              ...(await verifyLocaleDetail(page, cfg, row, locale)),
-              fixtureSlot: "primary",
-            };
-          });
+          await record(
+            `${role}:detail:${locale}`,
+            async () => {
+              check(row, "detail-prerequisite");
+              await visit(
+                page,
+                `/trip-records/${encodeURIComponent(cfg.fixture.recordId)}`,
+                cfg,
+              );
+              await language(page, locale, COPY[locale].detail);
+              return {
+                ...(await verifyLocaleDetail(page, cfg, row, locale)),
+                fixtureSlot: "primary",
+              };
+            },
+            { prerequisiteChecks: [`${role}:locale-detail-via-list`] },
+          );
           if (cfg.secondFixture) {
             const secondCfg = { ...cfg, fixture: cfg.secondFixture };
             await record(
@@ -617,10 +627,16 @@ export async function main() {
                   fixtureSlot: "secondary",
                 };
               },
+              {
+                prerequisiteChecks: [`${role}:second-fixture-detail-via-list`],
+              },
             );
           }
-          await record(`${role}:null-collected-zero-toll:${locale}`, async () =>
-            resolveNullZeroSubcase(page, cfg, row, secondRow, locale),
+          await record(
+            `${role}:null-collected-zero-toll:${locale}`,
+            async () =>
+              resolveNullZeroSubcase(page, cfg, row, secondRow, locale),
+            { prerequisiteChecks: [`${role}:locale-detail-via-list`] },
           );
           for (const kind of ["invalid", "window"])
             await record(`${role}:${kind}:${locale}`, () =>

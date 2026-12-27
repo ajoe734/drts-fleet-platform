@@ -26,6 +26,7 @@ import type {
   FleetSupplyRenewalTargetDriver,
   FleetSupplyRenewalTargetVehicle,
   FleetSupplyRenewalTargetsResponse,
+  ServiceProductType,
   SupplyDocumentRecord,
   SupplyReadinessReasonCode,
   SupplyRenewalSubmissionType,
@@ -120,6 +121,18 @@ const PRODUCT_OPTIONS = [
   { code: "insurance_replacement", key: "service.insurance" },
   { code: "travel_partner", key: "service.travel" },
 ] as const;
+
+// Existing drivers and vehicles may carry formal contract codes that are not
+// among the options above. They are shown by name and submitted unchanged.
+const SERVICE_PRODUCT_LABEL_KEYS: Record<ServiceProductType, string> = {
+  taxi_realtime: "service.realtime",
+  taxi_reservation: "service.taxiReservation",
+  enterprise_dispatch: "service.enterpriseDispatch",
+  credit_card_airport_transfer: "service.creditCardAirportTransfer",
+  insurance_replacement_vehicle: "service.insuranceReplacementVehicle",
+  travel_agency_transfer: "service.travelAgencyTransfer",
+  third_party_forwarded_order: "service.thirdPartyForwardedOrder",
+};
 
 const DOCUMENT_LABEL_KEYS: Record<string, string> = {
   professional_driver_license: "supply.document.professional_driver_license",
@@ -509,16 +522,30 @@ function useDraftGuard(dirty: boolean): { confirmLeave: () => boolean } {
 
 function ProductChecklist({
   selected,
+  original = [],
   onChange,
 }: {
   selected: string[];
+  /** Codes on the record being edited; they stay listed after being unchecked. */
+  original?: readonly string[] | undefined;
   onChange: (value: string[]) => void;
 }) {
   const theme = buildFleetTheme();
   const { t } = useTranslation();
+  const listedCodes = new Set<string>(PRODUCT_OPTIONS.map(({ code }) => code));
+  const otherCodes = [...new Set([...original, ...selected])].filter(
+    (code) => !listedCodes.has(code),
+  );
+  const options = [
+    ...PRODUCT_OPTIONS.map(({ code, key }) => ({ code, label: t(key) })),
+    ...otherCodes.map((code) => {
+      const key = (SERVICE_PRODUCT_LABEL_KEYS as Record<string, string>)[code];
+      return { code, label: key ? t(key) : code };
+    }),
+  ];
   return (
     <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-      {PRODUCT_OPTIONS.map((option) => {
+      {options.map((option) => {
         const checked = selected.includes(option.code);
         return (
           <label
@@ -547,7 +574,7 @@ function ProductChecklist({
                 )
               }
             />
-            {t(option.key)}
+            {option.label}
           </label>
         );
       })}
@@ -1721,12 +1748,18 @@ export function NewSupplyRenewalForm({
               form={driverForm}
               setForm={setDriverForm}
               formKey="new-renewal-driver"
+              originalProductCodes={
+                initialDriverForm.supportedServiceProductCodes
+              }
             />
           ) : (
             <VehicleDraftFields
               form={vehicleForm}
               setForm={setVehicleForm}
               formKey="new-renewal-vehicle"
+              originalProductCodes={
+                initialVehicleForm.supportedServiceProductCodes
+              }
               plateReadOnly
             />
           )}
@@ -1817,6 +1850,7 @@ function DriverDraftFields({
   form,
   setForm,
   formKey = "detail",
+  originalProductCodes,
   showOnboardingEmail = false,
   emailReadOnly = false,
 }: {
@@ -1824,6 +1858,7 @@ function DriverDraftFields({
   setForm: Dispatch<SetStateAction<DriverDraftInput>>;
   /** Unique key for this form instance; used as prefix for stable field IDs (R23). */
   formKey?: string;
+  originalProductCodes?: readonly string[] | undefined;
   showOnboardingEmail?: boolean;
   emailReadOnly?: boolean;
 }) {
@@ -2009,6 +2044,7 @@ function DriverDraftFields({
         </div>
         <ProductChecklist
           selected={form.supportedServiceProductCodes}
+          original={originalProductCodes}
           onChange={(value) =>
             updateDraft({ supportedServiceProductCodes: value })
           }
@@ -2022,12 +2058,14 @@ function VehicleDraftFields({
   form,
   setForm,
   formKey = "detail",
+  originalProductCodes,
   plateReadOnly = false,
 }: {
   form: VehicleDraftInput;
   setForm: Dispatch<SetStateAction<VehicleDraftInput>>;
   /** Unique key for this form instance; used as prefix for stable field IDs (R23). */
   formKey?: string;
+  originalProductCodes?: readonly string[] | undefined;
   plateReadOnly?: boolean;
 }) {
   const { t } = useTranslation();
@@ -2234,6 +2272,7 @@ function VehicleDraftFields({
         </div>
         <ProductChecklist
           selected={form.supportedServiceProductCodes}
+          original={originalProductCodes}
           onChange={(value) =>
             updateDraft({ supportedServiceProductCodes: value })
           }
@@ -2767,6 +2806,9 @@ export function SupplySubmissionDetailView({
               <DriverDraftFields
                 form={driverForm}
                 setForm={setDriverDraftSafe}
+                originalProductCodes={
+                  detail.driverDraft?.supportedServiceProductCodes
+                }
                 showOnboardingEmail={
                   detail.submission.submissionType === "driver_onboarding"
                 }
@@ -2776,6 +2818,9 @@ export function SupplySubmissionDetailView({
               <VehicleDraftFields
                 form={vehicleForm}
                 setForm={setVehicleDraftSafe}
+                originalProductCodes={
+                  detail.vehicleDraft?.supportedServiceProductCodes
+                }
                 plateReadOnly={isVehicleRenewalSubmissionType(
                   detail.submission.submissionType,
                 )}

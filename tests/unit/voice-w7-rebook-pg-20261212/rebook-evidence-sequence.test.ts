@@ -1288,3 +1288,174 @@ describe("per-command evidence", () => {
     expect(() => f.check(f.steps)).toThrow();
   });
 });
+
+describe("post-commit tracking separation on create_booking_completed", () => {
+  const trackingKeys = [
+    "original_booking_ref",
+    "original_status",
+    "cancellation_operation_ref",
+    "replacement_operation_ref",
+    "replacement_status",
+    "followup_ref",
+    "followup_status",
+    "message",
+  ] as const;
+
+  function buildSuccessTracking(
+    keys: RebookConfirmationKeys,
+    observation: RebookFollowupObservation,
+  ): Record<string, unknown> {
+    const { progress, response } = observation.result;
+    return {
+      original_booking_ref: keys.originalOrderId,
+      original_status: "cancelled",
+      cancellation_operation_ref: keys.cancellation.operationRef,
+      replacement_operation_ref: keys.replacement.operationRef,
+      replacement_status: progress.creation?.state ?? "unknown",
+      ...(progress.pendingEvent
+        ? { followup_ref: progress.pendingEvent.eventRef }
+        : {}),
+      followup_status: progress.resolvedEvent
+        ? "resolved"
+        : progress.pendingEvent
+          ? "pending"
+          : progress.kind === "not_needed"
+            ? "not_needed"
+            : "unknown",
+      message: response.message,
+    };
+  }
+
+  async function resolvedSequenceWithTracking(
+    mutateRetryData?: (data: Record<string, unknown>) => void,
+  ) {
+    const f = journey();
+    const rollback = await f.command("drafting");
+    const rawRetry = await f.issueCommand("succeeded");
+    Object.assign(
+      rawRetry.response!.data,
+      buildSuccessTracking(f.keys, rawRetry),
+    );
+    mutateRetryData?.(rawRetry.response!.data);
+    const retry = await f.collect(rawRetry);
+    const replay = await f.command("succeeded", "sync", true);
+    return { f, rollback, retry, replay, steps: [rollback, retry, replay] };
+  }
+
+  it("accepts a reply carrying all post-commit tracking fields while the event carries none (resolved)", async () => {
+    const { f, retry, steps } = await resolvedSequenceWithTracking();
+    for (const field of trackingKeys) {
+      expect(retry.response!.data).toHaveProperty(field);
+      expect(retry.rows.events[0]!.public_projection).not.toHaveProperty(field);
+    }
+    f.check(steps);
+  });
+
+  it("accepts an immediate-success reply carrying tracking fields without followup_ref while the event carries none", async () => {
+    const f = journey();
+    const rawFirst = await f.issueCommand("succeeded");
+    const tracking = buildSuccessTracking(f.keys, rawFirst);
+    expect(tracking).not.toHaveProperty("followup_ref");
+    expect(tracking.followup_status).toBe("not_needed");
+    Object.assign(rawFirst.response!.data, tracking);
+    const first = await f.collect(rawFirst);
+    const replay = await f.command("succeeded", "sync", true);
+    const check = () =>
+      assertRebookEvidenceSequence(
+        f.plan,
+        f.pair,
+        f.armed,
+        [first, replay],
+        "immediate-success",
+      );
+    check();
+  });
+
+  it.each(trackingKeys)(
+    "rejects a wrong post-commit tracking value for %s",
+    async (field) => {
+      const { f, steps } = await resolvedSequenceWithTracking((data) => {
+        data[field] = "wrong";
+      });
+      expect(() => f.check(steps)).toThrow();
+    },
+  );
+
+  it.each(trackingKeys)(
+    "rejects a reply missing one post-commit tracking field (%s)",
+    async (field) => {
+      const { f, steps } = await resolvedSequenceWithTracking((data) => {
+        delete data[field];
+      });
+      expect(() => f.check(steps)).toThrow();
+    },
+  );
+
+  it("rejects a reply carrying only a single tracking field (message)", async () => {
+    const f = journey();
+    const rollback = await f.command("drafting");
+    const rawRetry = await f.issueCommand("succeeded");
+    rawRetry.response!.data.message = rawRetry.result.response.message;
+    const retry = await f.collect(rawRetry);
+    const replay = await f.command("succeeded", "sync", true);
+    expect(() => f.check([rollback, retry, replay])).toThrow(
+      "missing tracking field",
+    );
+  });
+
+  it("rejects an unexpected followup_ref on immediate-success", async () => {
+    const f = journey();
+    const rawFirst = await f.issueCommand("succeeded");
+    Object.assign(rawFirst.response!.data, {
+      ...buildSuccessTracking(f.keys, rawFirst),
+      followup_ref: "evt_unexpected_followup",
+    });
+    const first = await f.collect(rawFirst);
+    const replay = await f.command("succeeded", "sync", true);
+    expect(() =>
+      assertRebookEvidenceSequence(
+        f.plan,
+        f.pair,
+        f.armed,
+        [first, replay],
+        "immediate-success",
+      ),
+    ).toThrow("unexpected followup_ref");
+  });
+
+  it.each(trackingKeys)(
+    "rejects create_booking_completed polluted with tracking field %s (with tracking reply)",
+    async (field) => {
+      const { f, retry, replay, steps } = await resolvedSequenceWithTracking();
+      for (const rows of [
+        retry.rows,
+        retry.readback!.rows,
+        replay.rows,
+        replay.readback!.rows,
+      ]) {
+        rows.events[0]!.public_projection[field] = retry.response!.data[field];
+      }
+      expect(() => f.check(steps)).toThrow(
+        `unexpected tracking field in event: ${field}`,
+      );
+    },
+  );
+
+  it.each(trackingKeys)(
+    "rejects create_booking_completed polluted with tracking field %s (without tracking reply)",
+    async (field) => {
+      const f = await sequence();
+      for (const rows of [
+        f.retry.rows,
+        f.retry.readback!.rows,
+        f.replay.rows,
+        f.replay.readback!.rows,
+      ]) {
+        rows.events[0]!.public_projection[field] = "polluted";
+      }
+      expect(() => f.check(f.steps)).toThrow(
+        `unexpected tracking field in event: ${field}`,
+      );
+    },
+  );
+});

@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "taskId": "VOICE-E2E-CI-001",
+  "profile": "D2_sip_audio_live_provider",
+  "environment": "voice-audio-d2",
+  "approver": { "login": "ajoe734", "id": 169176954 },
+  "perRunUsdMicros": 5000000,
+  "totalUsdMicros": 20000000,
+  "excluded": [
+    "humanAudio",
+    "pilot",
+    "outboundCall",
+    "pstn",
+    "productionData",
+    "realPsp",
+    "sms"
+  ],
+  "source": {
+    "taskId": "VOICE-E2E-CI-001",
+    "recordedAt": "2026-12-25T09:58:29Z",
+    "kind": "relayed_user_decision",
+    "note": "互動工作階段轉述使用者的決定，原文在原卡 next 開頭。這不是具名回執，也不授權執行。"
+  }
+}

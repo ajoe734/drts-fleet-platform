@@ -763,6 +763,17 @@ const en = {
   "login.title": "Bank console sign-in",
   "login.lead":
     "Choose an issuer tenant and operator persona for the dev demo. Production identity is expected to come from the issuer SSO / bank session.",
+  "login.error.stateMismatch":
+    "This sign-in does not match the one you started. Please sign in again.",
+  "login.error.stateExpired":
+    "The sign-in expired or its state was lost. Please sign in again.",
+  "login.error.cancelled":
+    "Google sign-in was cancelled. Sign in again to continue.",
+  "login.error.unavailable":
+    "The sign-in service is temporarily unavailable. Please try again later.",
+  "login.error.exchangeDenied":
+    "Google sign-in could not be completed. Check that you are using the Google account that was invited, then try again. If your invitation link has expired or was already used, ask your administrator to send a new one.",
+  "login.error.default": "Sign-in failed. Please try again.",
   "login.signedOutNotice":
     "You are signed out. Bank-console data stays hidden until you pick an account below.",
   "login.chooseBank": "Issuer tenant",
@@ -1502,6 +1513,13 @@ const zh: Record<keyof typeof en, string> = {
   "login.title": "銀行後台登入",
   "login.lead":
     "在 dev demo 選擇發卡行租戶與操作員 persona。正式環境身分應由發卡行 SSO／銀行 session 交付。",
+  "login.error.stateMismatch": "登入狀態不符，請重新登入。",
+  "login.error.stateExpired": "登入已逾時或登入狀態已遺失，請重新登入。",
+  "login.error.cancelled": "您已取消 Google 登入。如要繼續，請重新登入。",
+  "login.error.unavailable": "登入服務暫時無法使用，請稍後再試。",
+  "login.error.exchangeDenied":
+    "無法完成 Google 登入。請確認使用的是受邀的 Google 帳號後再試一次；若邀請連結已失效或已使用過，請聯絡管理員重新寄送邀請。",
+  "login.error.default": "登入失敗，請重新嘗試。",
   "login.signedOutNotice":
     "你目前已登出；重新選擇帳號前，銀行後台資料會保持隱藏。",
   "login.chooseBank": "發卡行租戶",

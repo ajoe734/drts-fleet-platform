@@ -1,7 +1,12 @@
 import { evaluateSameTurnResults } from "./same-turn-results.mjs";
 import { PREPARED_CASE_IDS } from "./prepared-case-requirements.mjs";
 import { evaluatePreparedCase } from "./prepared-case-caller.mjs";
-import { D2_CASE_IDS } from "./offline-contract.mjs";
+import {
+  D2_CASE_IDS,
+  OPEN_OPERATION_STATUSES,
+  isPendingOperationAnswer,
+  statesFinalResult,
+} from "./offline-contract.mjs";
 import { MEDIA_ATTACH_STAGES } from "./live-observation-bridge.mjs";
 import { isSafeErrorCode } from "./api-observer-proxy.mjs";
 
@@ -199,6 +204,22 @@ const READ_ONLY_RECONCILIATION_TOOL_NAMES = new Set([
   "get_booking",
   "list_bookings",
 ]);
+// Preparing/presenting a draft or resolving a location does NOT commit a
+// domain mutation. Re-preparing an uncommitted draft after reconnect (e.g.
+// VA-R06's expired second booking) must not false-fail
+// old_operation_not_redispatched_after_reconnect.
+const PREPARATION_ONLY_TOOL_NAMES = new Set([
+  "prepare_booking",
+  "prepare_booking_change",
+  "prepare_booking_cancellation",
+  "prepare_customer_case",
+  "prepare_refund",
+  "prepare_callback",
+  "present_confirmation",
+  "resolve_location",
+]);
+const NON_COMMIT_DECISIONS = new Set(["reject", "correct", "unclear"]);
+const NON_COMMIT_STATUSES = new Set(["rejected", "corrected", "unclear"]);
 
 const SUCCESSFUL_DISPATCH_OUTCOMES = new Set([
   "ok",
@@ -1722,6 +1743,114 @@ function mediaAttachSubchecks(attach) {
 }
 
 /**
+ * VA-R05 is one causal chain on one call: its confirmed operation is left
+ * pending, the caller interrupts, the worker drops its queued output, and only
+ * then does that operation's final receipt arrive.
+ *
+ * Array position is the order. Events may share a millisecond, but a clock
+ * running against that order is a contradiction. Each event has to be there
+ * exactly once: with a second one, nothing says which of the two the chain is
+ * about. The ids link like to like -- session to session, media connection to
+ * media connection, operation to operation -- and both API events have to be
+ * answers the API observer really saw.
+ */
+function evaluateLateTerminalReceipt(caseId, caseEvents, apiObservations) {
+  const position = (event) => caseEvents.indexOf(event);
+  const only = (rows) => (rows.length === 1 ? rows[0] : undefined);
+  const theOnlyEvent = (type) =>
+    only(caseEvents.filter((event) => event.event_type === type));
+  const follows = (event, earlier) =>
+    Boolean(event && earlier) &&
+    position(event) > position(earlier) &&
+    event.elapsed_ms >= earlier.elapsed_ms;
+  const sameDigest = (a, b, field) =>
+    isHexDigest(a?.[field]) && a[field] === b?.[field];
+
+  const answers = apiObservations.filter(
+    (obs) => obs.case_id === caseId && obs.kind === "tool_execution",
+  );
+  // One provider call has one answer, given in the session the event names.
+  const answerBehind = (event) => {
+    const answer = only(
+      answers.filter(
+        (obs) =>
+          isHexDigest(obs.call_id_sha256) &&
+          obs.call_id_sha256 === event?.correlation_sha256,
+      ),
+    );
+    return sameDigest(event, answer, "session_sha256") ? answer : undefined;
+  };
+
+  const accepted = theOnlyEvent("operation_accepted");
+  const interrupted = theOnlyEvent("caller_interrupted");
+  const fenced = theOnlyEvent("output_fenced");
+  const terminal = theOnlyEvent("terminal_receipt_observed");
+
+  const pendingAnswer = answerBehind(accepted);
+  const acceptedOk =
+    isPendingOperationAnswer(pendingAnswer) &&
+    OPEN_OPERATION_STATUSES.has(pendingAnswer.operation_status) &&
+    sameDigest(accepted, pendingAnswer, "operation_ref_sha256");
+
+  // The interrupted leg is one this case opened before the operation.
+  const interruptedOk =
+    acceptedOk &&
+    follows(interrupted, accepted) &&
+    sameDigest(interrupted, accepted, "session_sha256") &&
+    caseEvents.some(
+      (event) =>
+        event.event_type === "session_opened" &&
+        sameDigest(event, interrupted, "correlation_sha256") &&
+        follows(accepted, event),
+    );
+
+  const fencedOk =
+    interruptedOk &&
+    follows(fenced, interrupted) &&
+    sameDigest(fenced, interrupted, "session_sha256") &&
+    sameDigest(fenced, interrupted, "correlation_sha256");
+
+  // A result that any earlier answer already stated is not late, and reading
+  // it again afterwards does not make it late.
+  const terminalAnswer = answerBehind(terminal);
+  const firstFinalAnswer = answers.find(
+    (obs) =>
+      sameDigest(obs, accepted, "session_sha256") &&
+      statesFinalResult(obs, accepted.operation_ref_sha256),
+  );
+  const terminalOk =
+    fencedOk &&
+    follows(terminal, fenced) &&
+    sameDigest(terminal, accepted, "operation_ref_sha256") &&
+    terminalAnswer?.has_receipt === true &&
+    terminalAnswer === firstFinalAnswer &&
+    answers.indexOf(terminalAnswer) > answers.indexOf(pendingAnswer);
+
+  const missing = [
+    "caller_interrupted",
+    "output_fenced",
+    "terminal_receipt_observed",
+  ].some((type) => !caseEvents.some((event) => event.event_type === type));
+  return {
+    status: terminalOk ? "pass" : "fail",
+    reason: terminalOk
+      ? "verified_late_terminal_receipt_after_barge_in_with_output_fence"
+      : missing
+        ? "missing_barge_in_fence_or_terminal_receipt_convergence"
+        : "interruption_chain_out_of_order_or_not_bound",
+    // Each link needs the one before it, so the first false row is the break.
+    subchecks: [
+      { name: "operation_accepted", passed: acceptedOk },
+      { name: "caller_interrupted", passed: interruptedOk },
+      { name: "output_fenced", passed: fencedOk },
+      { name: "terminal_receipt_observed", passed: terminalOk },
+    ],
+    evidence_refs: [`timeline.json#${caseId}`],
+    observed_events_count: caseEvents.length,
+  };
+}
+
+/**
  * Pure, deterministic evaluator for the 8 VCS-INTEGRATION-001 D2 cases.
  *
  * Strict honesty rules (per design §3 and Codex2 review):
@@ -1732,8 +1861,9 @@ function mediaAttachSubchecks(attach) {
  * - VA-R03: Requires real provider same-turn get_booking + search_service_knowledge,
  *   reverse-order API completion (fast before slow), original call IDs preserved,
  *   each sent once. Missing two same-turn calls -> not_run.
- * - VA-R05: Requires genuine API accepted/pending operation, caller barge-in,
- *   output_fenced, and delayed terminal_receipt_observed back to same session.
+ * - VA-R05: Requires a genuine API pending operation, then caller barge-in, then
+ *   output_fenced, then that operation's first final receipt, all bound to one
+ *   session (evaluateLateTerminalReceipt).
  *   Missing pending fixture/readback -> not_run.
  * - VA-R06: Requires provider disconnect on isolated receipt+expired-proposal
  *   session and formal runtime self-recovery (generation+1, snapshot_loaded,
@@ -1875,11 +2005,7 @@ export function evaluateAllCases({
         };
         continue;
       }
-      const accepted = hasEvent("operation_accepted");
-      const interrupted = hasEvent("caller_interrupted");
-      const fenced = hasEvent("output_fenced");
-      const terminal = hasEvent("terminal_receipt_observed");
-      if (!accepted) {
+      if (!hasEvent("operation_accepted")) {
         results[caseId] = {
           status: "not_run",
           reason: mediaNotConnectedReason(),
@@ -1889,21 +2015,11 @@ export function evaluateAllCases({
         };
         continue;
       }
-      const ok = accepted && interrupted && fenced && terminal;
-      results[caseId] = {
-        status: ok ? "pass" : "fail",
-        reason: ok
-          ? "verified_late_terminal_receipt_after_barge_in_with_output_fence"
-          : "missing_barge_in_fence_or_terminal_receipt_convergence",
-        subchecks: [
-          { name: "operation_accepted", passed: accepted },
-          { name: "caller_interrupted", passed: interrupted },
-          { name: "output_fenced", passed: fenced },
-          { name: "terminal_receipt_observed", passed: terminal },
-        ],
-        evidence_refs: ["timeline.json#VA-R05"],
-        observed_events_count: caseEvents.length,
-      };
+      results[caseId] = evaluateLateTerminalReceipt(
+        caseId,
+        caseEvents,
+        apiObservations,
+      );
       continue;
     }
 
@@ -1979,12 +2095,32 @@ export function evaluateAllCases({
       const r06ToolObservations = apiObservations.filter(
         (o) => o.case_id === caseId && o.kind === "tool_execution",
       );
+      const taskByOperation = new Map();
+      for (const obs of r06ToolObservations) {
+        const opHash = isHexDigest(obs.operation_ref_sha256)
+          ? obs.operation_ref_sha256
+          : isHexDigest(obs.receipt_sha256)
+            ? obs.receipt_sha256
+            : null;
+        if (opHash && isHexDigest(obs.task_ref_sha256)) {
+          taskByOperation.set(opHash, obs.task_ref_sha256);
+        }
+      }
       const completedReceiptsBeforeDisconnect = new Set();
+      const completedTasksBeforeDisconnect = new Set();
       for (const obs of r06ToolObservations) {
         if (
           READ_ONLY_RECONCILIATION_TOOL_NAMES.has(obs.tool_name) ||
+          PREPARATION_ONLY_TOOL_NAMES.has(obs.tool_name) ||
           !isSuccessfulDispatchObservation(obs) ||
           !isHexDigest(obs.receipt_sha256)
+        ) {
+          continue;
+        }
+        if (
+          obs.tool_name === "respond_to_confirmation" &&
+          (NON_COMMIT_DECISIONS.has(obs.confirmation_decision) ||
+            NON_COMMIT_STATUSES.has(obs.decision_status))
         ) {
           continue;
         }
@@ -2004,23 +2140,33 @@ export function evaluateAllCases({
           continue;
         }
         completedReceiptsBeforeDisconnect.add(obs.receipt_sha256);
+        const opHash = isHexDigest(obs.operation_ref_sha256)
+          ? obs.operation_ref_sha256
+          : obs.receipt_sha256;
+        completedReceiptsBeforeDisconnect.add(opHash);
+        const taskHash = isHexDigest(obs.task_ref_sha256)
+          ? obs.task_ref_sha256
+          : taskByOperation.get(opHash);
+        if (taskHash) completedTasksBeforeDisconnect.add(taskHash);
       }
       let oldOperationRedispatched = false;
       if (reconnected) {
         for (const obs of r06ToolObservations) {
-          if (
-            READ_ONLY_RECONCILIATION_TOOL_NAMES.has(obs.tool_name) ||
-            !isHexDigest(obs.receipt_sha256) ||
-            !completedReceiptsBeforeDisconnect.has(obs.receipt_sha256)
-          ) {
+          if (READ_ONLY_RECONCILIATION_TOOL_NAMES.has(obs.tool_name)) {
             continue;
           }
-          // Checks every tool_dispatched row sharing this call's
-          // correlation, not just the FIRST -- a call_id_sha256 genuinely
-          // reused across two dispatches (never possible on the real wire,
-          // but never trusted either) must never hide a later, post-
-          // reconnect redispatch behind an earlier, pre-reconnect one that
-          // `.find()` would have returned first.
+          const matchesReceipt =
+            isHexDigest(obs.receipt_sha256) &&
+            completedReceiptsBeforeDisconnect.has(obs.receipt_sha256);
+          const matchesOp =
+            isHexDigest(obs.operation_ref_sha256) &&
+            completedReceiptsBeforeDisconnect.has(obs.operation_ref_sha256);
+          const matchesTask =
+            isHexDigest(obs.task_ref_sha256) &&
+            completedTasksBeforeDisconnect.has(obs.task_ref_sha256);
+          if (!matchesReceipt && !matchesOp && !matchesTask) {
+            continue;
+          }
           const dispatchRows = caseEvents.filter(
             (e) =>
               e.event_type === "tool_dispatched" &&
@@ -2034,11 +2180,6 @@ export function evaluateAllCases({
           }
         }
       }
-      // VOICE-W7-D2-PROVIDER-OBSERVATIONS-20261212 round 2, [R2-F4](b): a
-      // case with ZERO genuine pre-disconnect completed MUTATING operations
-      // has nothing to prove "not redone" against -- this subcheck must
-      // never vacuously count as satisfied just because the redispatch loop
-      // above never ran.
       const oldOperationNotRedone =
         completedReceiptsBeforeDisconnect.size > 0 && !oldOperationRedispatched;
 
@@ -2048,6 +2189,12 @@ export function evaluateAllCases({
         proposalRevalidated &&
         staleRejected &&
         oldOperationNotRedone;
+      const missingProductStaleObs =
+        reconnected &&
+        snapshotLoaded &&
+        proposalRevalidated &&
+        oldOperationNotRedone &&
+        !staleRejected;
       results[caseId] = {
         status: ok ? "pass" : "fail",
         reason: ok
@@ -2056,7 +2203,9 @@ export function evaluateAllCases({
             ? "runtime_did_not_reconnect_after_provider_disconnect"
             : !oldOperationNotRedone
               ? "old_operation_redispatched_after_reconnect"
-              : "missing_snapshot_revalidation_or_stale_generation_fence",
+              : missingProductStaleObs
+                ? "missing_product_stale_generation_observation"
+                : "missing_snapshot_revalidation_or_stale_generation_fence",
         subchecks: [
           { name: "provider_disconnected", passed: disconnected },
           {
@@ -2065,7 +2214,16 @@ export function evaluateAllCases({
           },
           { name: "authoritative_snapshot_loaded", passed: snapshotLoaded },
           { name: "expired_proposal_revalidated", passed: proposalRevalidated },
-          { name: "stale_generation_rejected", passed: staleRejected },
+          {
+            name: "stale_generation_rejected",
+            passed: staleRejected,
+            ...(!staleRejected
+              ? {
+                  required_product_observation:
+                    "apps/voice-media-worker/src/server/native-voice-route.ts silent stale-generation drop emits no external observation",
+                }
+              : {}),
+          },
           {
             name: "old_operation_not_redispatched_after_reconnect",
             passed: oldOperationNotRedone,

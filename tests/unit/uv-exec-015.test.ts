@@ -73,13 +73,25 @@ function replayHarness(status: "pending" | "succeeded" | "rejected") {
  * to end through `VoiceBookingCommandService.accept`, rather than mocking
  * the service's own methods. Only the SQL text distinguishes a lock/flag
  * read from a write so a stopped flag can be asserted to write nothing. */
-function mutationStopHarness() {
+function mutationStopHarness(overrides?: {
+  brandId?: string;
+  lineBindingId?: string;
+  dnis?: string;
+}) {
   const f = voiceCommandFixture();
+  const brandId = overrides?.brandId ?? f.authority.brandId;
+  const lineBindingId = overrides?.lineBindingId ?? "line-fixture-1";
+  const dnis = overrides?.dnis ?? "0255501001";
   const authority = { enabled: false as unknown, failing: false };
+  const scopedFlags = new Map<string, boolean>();
+  const scopedAuthority = { failing: false };
+  const lineAuthority = { failing: false, dnis: dnis as unknown };
   let committedCommandId: string | undefined;
   const mutations: string[] = [];
   const session = {
     ...f.authority,
+    brandId,
+    lineBindingId,
     voiceSessionId: f.request.voiceSessionId,
     callId: f.callId,
     dialogState: "confirming",
@@ -159,8 +171,47 @@ function mutationStopHarness() {
   const query = vi.fn(async (sql: string, values: unknown[] = []) => {
     const text = sql.replace(/\s+/g, " ").trim();
     if (text.startsWith("SET LOCAL")) return { rows: [], rowCount: 0 };
+    if (text.startsWith("INSERT INTO admin.feature_flags")) {
+      const [key, enabled] = values as [string, boolean];
+      if (key === "voice.admissionStopped") {
+        authority.enabled = enabled;
+      } else {
+        scopedFlags.set(key, enabled);
+      }
+      return {
+        rows: [
+          {
+            flag_key: key,
+            enabled,
+            description: String(values[2] ?? ""),
+            updated_at: new Date(),
+          },
+        ],
+        rowCount: 1,
+      };
+    }
+    if (
+      text.includes("FROM voice.line_binding") &&
+      text.includes("FOR SHARE")
+    ) {
+      if (lineAuthority.failing)
+        throw new Error("secret-fixture-line-connection-string");
+      return {
+        rows: lineAuthority.dnis === null ? [] : [{ dnis: lineAuthority.dnis }],
+        rowCount: lineAuthority.dnis === null ? 0 : 1,
+      };
+    }
     if (text.includes("FROM admin.feature_flags")) {
       expect(text).toContain("tenant_id IS NULL FOR SHARE");
+      if (text.includes("flag_key = ANY($1::text[])")) {
+        if (scopedAuthority.failing)
+          throw new Error("secret-fixture-scoped-connection-string");
+        const keys = (values[0] as string[]) ?? [];
+        const rows = keys
+          .filter((key) => scopedFlags.has(key))
+          .map((key) => ({ flag_key: key, enabled: scopedFlags.get(key)! }));
+        return { rows, rowCount: rows.length };
+      }
       if (authority.failing)
         throw new Error("secret-fixture-connection-string");
       return { rows: [{ enabled: authority.enabled }], rowCount: 1 };
@@ -213,6 +264,7 @@ function mutationStopHarness() {
     }),
   };
   const policy = new VoicePolicyService();
+  const tx = { query } as unknown as VoiceQueryExecutor;
   const commands = new VoiceBookingCommandService(
     repository as never,
     evidence as never,
@@ -221,7 +273,22 @@ function mutationStopHarness() {
     access,
     policy,
   );
-  return { f, authority, mutations, commands, access, policy, repository };
+  return {
+    f,
+    brandId,
+    lineBindingId,
+    dnis,
+    authority,
+    scopedFlags,
+    scopedAuthority,
+    lineAuthority,
+    mutations,
+    commands,
+    access,
+    policy,
+    tx,
+    repository,
+  };
 }
 
 describe("UV-PBX-004-BOOKING-COMMAND-STOP command mutation stop", () => {
@@ -287,17 +354,83 @@ describe("UV-PBX-004-BOOKING-COMMAND-STOP command mutation stop", () => {
     expect(h.mutations).toEqual([]);
   });
 
-  it("also stops via the local in-memory kill switch even when the shared flag allows", async () => {
+  it("stops via durable brand, lineBindingId, and dnis kill switches and recovers immediately across replicas", async () => {
     const h = mutationStopHarness();
-    h.authority.enabled = false;
-    h.policy.activateKillSwitch({
-      scope: "global",
-      reason: "fixture-stop",
-      activatedBy: "fixture-operator",
+    const replicaB = new VoicePolicyService();
+
+    // 1. Line stop by lineBindingId blocks already-admitted session command
+    await h.policy.setKillSwitchDurable(h.tx, {
+      scope: "line",
+      scopeId: h.lineBindingId,
+      active: true,
+      reason: "fixture-line-stop",
+      actorId: "fixture-operator",
     });
     await expect(
       h.commands.accept("reader", h.f.request),
     ).rejects.toMatchObject({ code: "VOICE_COMMAND_MUTATION_STOPPED" });
+    expect(h.mutations).toEqual([]);
+
+    // Deactivated by replica B -> replica A (h.commands) recovers immediately
+    await replicaB.setKillSwitchDurable(h.tx, {
+      scope: "line",
+      scopeId: h.lineBindingId,
+      active: false,
+      reason: "fixture-line-clear",
+      actorId: "fixture-operator",
+    });
+
+    // 2. Line stop by DNIS also blocks already-admitted session command
+    await h.policy.setKillSwitchDurable(h.tx, {
+      scope: "line",
+      scopeId: h.dnis,
+      active: true,
+      reason: "fixture-dnis-stop",
+      actorId: "fixture-operator",
+    });
+    await expect(
+      h.commands.accept("reader", h.f.request),
+    ).rejects.toMatchObject({ code: "VOICE_COMMAND_MUTATION_STOPPED" });
+    expect(h.mutations).toEqual([]);
+
+    // Deactivated by replica B -> unaffected line succeeds immediately
+    await replicaB.setKillSwitchDurable(h.tx, {
+      scope: "line",
+      scopeId: h.dnis,
+      active: false,
+      reason: "fixture-dnis-clear",
+      actorId: "fixture-operator",
+    });
+
+    // 3. Unaffected brand/line kill switches do not block this session
+    await h.policy.setKillSwitchDurable(h.tx, {
+      scope: "brand",
+      scopeId: "other-brand",
+      active: true,
+      reason: "other-brand-stop",
+      actorId: "fixture-operator",
+    });
+    await h.policy.setKillSwitchDurable(h.tx, {
+      scope: "line",
+      scopeId: "0299999999",
+      active: true,
+      reason: "other-line-stop",
+      actorId: "fixture-operator",
+    });
+    const accepted = await h.commands.accept("reader", h.f.request);
+    expect(accepted.status).toBe("pending");
+  });
+
+  it("fails closed when line binding DNIS cannot be read from database", async () => {
+    const h = mutationStopHarness();
+    h.lineAuthority.failing = true;
+    const failure = await h.commands
+      .accept("reader", h.f.request)
+      .catch((error: Error) => error);
+    expect(failure).toMatchObject({
+      code: "VOICE_COMMAND_STOP_STATE_UNAVAILABLE",
+    });
+    expect(String(failure)).not.toContain("secret-fixture");
     expect(h.mutations).toEqual([]);
   });
 });

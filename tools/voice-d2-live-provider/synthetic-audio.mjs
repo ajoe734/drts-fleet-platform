@@ -37,7 +37,16 @@ export const SYNTHETIC_UTTERANCES = Object.freeze({
   "VA-R06": Object.freeze({
     case_id: "VA-R06",
     language_code: "cmn-TW",
-    text: "請幫我查詢目前這通通話裡已經完成的預約紀錄。",
+    text: "預約明天上午九點台北車站東三門到松山機場一位。",
+    turns: Object.freeze({
+      requestFirst: "預約明天上午九點台北車站東三門到松山機場一位。",
+      confirmFirst: "我確認。",
+      requestSecond: "再訂明天下午三點板橋車站到桃園機場第一航廈一位。",
+      confirmSecondExpired: "我確認。",
+      resumeAfterReconnect: "請重新準備。",
+      confirmSecondRevalidated: "確認送出。",
+      clarifyLocation: "選第一個。",
+    }),
   }),
   "VA-A04": Object.freeze({
     case_id: "VA-A04",
@@ -65,7 +74,11 @@ export function getUtteranceProvenance(
     language_code: entry.language_code,
     text_sha256: createHash("sha256")
       .update(
-        entry.follow_up ? [entry.text, entry.follow_up].join("\n") : entry.text,
+        entry.turns
+          ? Object.values(entry.turns).join("\n")
+          : entry.follow_up
+            ? [entry.text, entry.follow_up].join("\n")
+            : entry.text,
         "utf8",
       )
       .digest("hex"),
@@ -99,6 +112,146 @@ export async function synthesizePreparedCaller(
     turns.push({ frames });
   }
   return turns;
+}
+
+// Product confirmation detection (native-voice-route.ts) requires at least
+// DEFAULT_INPUT_SILENCE_DURATION_MS (300ms) of quiet inbound packets after an
+// utterance (and after the preceding turn) before calling
+// requestConfirmationDecision(). Keep 400ms (20 x 20ms frames) so every turn
+// clears the boundary with a 100ms margin.
+export const ULAW_SILENCE_BYTE = 0xff;
+export const QUIET_FRAME_RMS_THRESHOLD = 0.001;
+// Lead every turn with at least 100ms (5 x 20ms frames) of mu-law silence so
+// the caller's first audible sample never races ahead of the HTTP
+// readback-completed response and accidentally triggers barge-in on the worker.
+export const MIN_LEADING_SILENCE_MS = 100;
+export const MIN_LEADING_SILENCE_FRAMES = MIN_LEADING_SILENCE_MS / 20;
+
+export const MIN_TRAILING_SILENCE_MS = 400;
+export const MIN_TRAILING_SILENCE_FRAMES = MIN_TRAILING_SILENCE_MS / 20;
+
+export function createUlawSilenceFrame(frameSize = 160) {
+  return new Uint8Array(frameSize).fill(ULAW_SILENCE_BYTE);
+}
+
+export function countLeadingQuietFrames(
+  frames,
+  quietRmsThreshold = QUIET_FRAME_RMS_THRESHOLD,
+) {
+  if (!Array.isArray(frames) || frames.length === 0) return 0;
+  let count = 0;
+  for (let i = 0; i < frames.length; i += 1) {
+    if (computeUlawRms(frames[i]) < quietRmsThreshold) {
+      count += 1;
+    } else {
+      break;
+    }
+  }
+  return count;
+}
+
+export function ensureLeadingSilenceFrames(
+  frames,
+  minQuietFrames = MIN_LEADING_SILENCE_FRAMES,
+  quietRmsThreshold = QUIET_FRAME_RMS_THRESHOLD,
+) {
+  if (!Array.isArray(frames)) return [];
+  const leading = countLeadingQuietFrames(frames, quietRmsThreshold);
+  const missing = Math.max(0, minQuietFrames - leading);
+  if (missing === 0) return [...frames];
+  const prefix = [];
+  for (let i = 0; i < missing; i += 1) {
+    prefix.push(createUlawSilenceFrame());
+  }
+  return [...prefix, ...frames];
+}
+
+export function countTrailingQuietFrames(
+  frames,
+  quietRmsThreshold = QUIET_FRAME_RMS_THRESHOLD,
+) {
+  if (!Array.isArray(frames) || frames.length === 0) return 0;
+  let count = 0;
+  for (let i = frames.length - 1; i >= 0; i -= 1) {
+    if (computeUlawRms(frames[i]) < quietRmsThreshold) {
+      count += 1;
+    } else {
+      break;
+    }
+  }
+  return count;
+}
+
+export function ensureTrailingSilenceFrames(
+  frames,
+  minQuietFrames = MIN_TRAILING_SILENCE_FRAMES,
+  quietRmsThreshold = QUIET_FRAME_RMS_THRESHOLD,
+) {
+  if (!Array.isArray(frames)) return [];
+  const trailing = countTrailingQuietFrames(frames, quietRmsThreshold);
+  const missing = Math.max(0, minQuietFrames - trailing);
+  if (missing === 0) return [...frames];
+  const out = [...frames];
+  for (let i = 0; i < missing; i += 1) {
+    out.push(createUlawSilenceFrame());
+  }
+  return out;
+}
+
+// Synthesize all turns of a multi-turn caller script (e.g. VA-R06) before
+// admission. All turns share one 20-second caller envelope (including trailing
+// silence frames required by the worker) and one per-case TTS character
+// reservation.
+export async function synthesizeMultiTurnCaller(
+  entry,
+  accessToken,
+  synthesize = synthesizeUtteranceViaCloudTts,
+  {
+    minLeadingSilenceFrames = MIN_LEADING_SILENCE_FRAMES,
+    minTrailingSilenceFrames = MIN_TRAILING_SILENCE_FRAMES,
+  } = {},
+) {
+  if (!entry?.turns || typeof entry.turns !== "object") {
+    throw new Error("caller_turns_missing");
+  }
+  const pairs = Object.entries(entry.turns);
+  const totalChars = pairs.reduce(
+    (sum, [, text]) => sum + (typeof text === "string" ? text.length : 0),
+    0,
+  );
+  if (
+    totalChars > CONSERVATIVE_PRICING_SCHEDULE.cloud_tts_max_chars_per_case
+  ) {
+    throw new Error("caller_text_budget_exceeded");
+  }
+  let remaining = EXECUTION_ENVELOPE.perCaseSyntheticCallerAudioMaxSeconds * 50;
+  const synthesized = {};
+  for (const [key, text] of pairs) {
+    const result = await synthesize({
+      text,
+      languageCode: entry.language_code,
+      accessToken,
+    });
+    if (!Array.isArray(result?.frames) || result.frames.length === 0) {
+      throw new Error("caller_audio_budget_exceeded");
+    }
+    const frames = ensureTrailingSilenceFrames(
+      ensureLeadingSilenceFrames(result.frames, minLeadingSilenceFrames),
+      minTrailingSilenceFrames,
+    );
+    if (frames.length > remaining) {
+      throw new Error("caller_audio_budget_exceeded");
+    }
+    remaining -= frames.length;
+    synthesized[key] = {
+      ...result,
+      frames,
+      duration_ms: frames.length * 20,
+      leading_silence_frames: countLeadingQuietFrames(frames),
+      trailing_silence_frames: countTrailingQuietFrames(frames),
+    };
+  }
+  return synthesized;
 }
 
 // Digest the actual bounded, padded frames sent on the caller leg as PCM16LE.

@@ -38,11 +38,20 @@ interface FetchRecord {
   headers: Record<string, string>;
 }
 
+interface CallbackProbe {
+  status: number | null;
+  sessionCookieIssued: boolean;
+  locationOrigin: string | null;
+  locationPathname: string | null;
+  errorParam: string | null;
+  passed: boolean;
+}
+
 interface EntryReport {
   key: "tenant" | "enterprise";
   origin: string;
   expectedRedirectUri: string;
-  expectedMismatchPath: string;
+  expectedFailurePath: string;
   passed: boolean;
   beforeSha: string | null;
   loginSha: string | null;
@@ -76,24 +85,9 @@ interface EntryReport {
   callbackNegatives: {
     passed: boolean;
     errors: string[];
-    missingCode: {
-      status: number | null;
-      sessionCookieIssued: boolean;
-      passed: boolean;
-    };
-    missingCookie: {
-      status: number | null;
-      sessionCookieIssued: boolean;
-      passed: boolean;
-    };
-    stateMismatch: {
-      status: number | null;
-      sessionCookieIssued: boolean;
-      locationOrigin: string | null;
-      locationPathname: string | null;
-      errorParam: string | null;
-      passed: boolean;
-    };
+    missingCode: CallbackProbe;
+    missingCookie: CallbackProbe;
+    stateMismatch: CallbackProbe;
   };
   googleAuthorization: {
     skipped: boolean;
@@ -346,22 +340,17 @@ function createMockFetch(behavior: MockBehavior = {}) {
       }
       const code = url.searchParams.get("code");
       const state = url.searchParams.get("state");
-      if (!code) {
-        return makeResponse(
-          400,
-          JSON.stringify({ error: "AUTH_SESSION_EXCHANGE_DENIED" }),
-        );
-      }
-      if (!state || !cookie.includes("drts_tenant_oidc_state=")) {
-        return makeResponse(
-          400,
-          JSON.stringify({ error: "AUTH_SESSION_EXCHANGE_DENIED" }),
-        );
-      }
+      const error = !code
+        ? "AUTH_LOGIN_FAILED"
+        : !state || !cookie.includes("drts_tenant_oidc_state=")
+          ? "AUTH_STATE_EXPIRED"
+          : "AUTH_STATE_MISMATCH";
       const failurePath =
         url.origin === TENANT_ORIGIN ? "/login" : "/auth-required";
       return makeResponse(307, "", {
-        location: `${url.origin}${failurePath}?error=AUTH_STATE_MISMATCH&message=State+mismatch`,
+        location: `${url.origin}${failurePath}?error=${error}`,
+        "set-cookie":
+          "drts_tenant_oidc_state=; Path=/api/auth; Max-Age=0; Secure; HttpOnly; SameSite=lax",
       });
     }
 
@@ -530,19 +519,41 @@ describe("verify-tenant-google-login-entry.mjs", () => {
     expect(parsed.entries.tenant.login.redirectUri).toBe(
       `${TENANT_ORIGIN}/api/auth/tenant/callback`,
     );
-    expect(
-      parsed.entries.tenant.callbackNegatives.stateMismatch.locationPathname,
-    ).toBe("/login");
+    expect(parsed.entries.tenant.callbackNegatives).toMatchObject({
+      missingCode: {
+        status: 307,
+        locationOrigin: TENANT_ORIGIN,
+        locationPathname: "/login",
+        errorParam: "AUTH_LOGIN_FAILED",
+      },
+      missingCookie: {
+        status: 307,
+        locationOrigin: TENANT_ORIGIN,
+        locationPathname: "/login",
+        errorParam: "AUTH_STATE_EXPIRED",
+      },
+      stateMismatch: {
+        status: 307,
+        locationOrigin: TENANT_ORIGIN,
+        locationPathname: "/login",
+        errorParam: "AUTH_STATE_MISMATCH",
+      },
+    });
     expect(parsed.entries.tenant.googleAuthorization.verdict).toBe("accepted");
 
     expect(parsed.entries.enterprise.passed).toBe(true);
     expect(parsed.entries.enterprise.login.redirectUri).toBe(
       `${ENTERPRISE_ORIGIN}/api/auth/tenant/callback`,
     );
-    expect(
-      parsed.entries.enterprise.callbackNegatives.stateMismatch
-        .locationPathname,
-    ).toBe("/auth-required");
+    for (const probe of ["missingCode", "missingCookie", "stateMismatch"])
+      expect(
+        parsed.entries.enterprise.callbackNegatives[
+          probe as "missingCode" | "missingCookie" | "stateMismatch"
+        ],
+      ).toMatchObject({
+        locationOrigin: ENTERPRISE_ORIGIN,
+        locationPathname: "/auth-required",
+      });
     expect(parsed.entries.enterprise.googleAuthorization.verdict).toBe(
       "accepted",
     );
@@ -863,11 +874,14 @@ describe("verify-tenant-google-login-entry.mjs", () => {
       false,
     );
 
-    // Missing cookie returns 400 but leaks session cookie
+    // Missing cookie redirects correctly but leaks a session cookie
     const leakedSession = createMockFetch({
       callbackOverride: (_origin, url, cookie) => {
         if (url.searchParams.get("code") && !cookie) {
-          return makeResponse(400, "{}", {
+          const failurePath =
+            url.origin === TENANT_ORIGIN ? "/login" : "/auth-required";
+          return makeResponse(307, "", {
+            location: `${url.origin}${failurePath}?error=AUTH_STATE_EXPIRED`,
             "set-cookie":
               "drts_tenant_session=SHOULD_NOT_APPEAR_12345; HttpOnly; Secure",
           });
@@ -911,6 +925,113 @@ describe("verify-tenant-google-login-entry.mjs", () => {
     expect(
       r3.report.entries.tenant.callbackNegatives.stateMismatch.passed,
     ).toBe(false);
+  });
+
+  describe.each([
+    { probe: "missingCode", error: "AUTH_LOGIN_FAILED" },
+    { probe: "missingCookie", error: "AUTH_STATE_EXPIRED" },
+    { probe: "stateMismatch", error: "AUTH_STATE_MISMATCH" },
+  ] as const)("callback $probe on one entry", ({ probe, error }) => {
+    const probeOf = (url: URL, cookie: string) =>
+      !url.searchParams.get("code")
+        ? "missingCode"
+        : cookie
+          ? "stateMismatch"
+          : "missingCookie";
+    const good = `${ENTERPRISE_ORIGIN}/auth-required?error=${error}`;
+
+    it.each([
+      {
+        name: "still answers raw JSON",
+        answer: () =>
+          makeResponse(
+            400,
+            JSON.stringify({ error: "AUTH_SESSION_EXCHANGE_DENIED" }),
+            { "content-type": "application/json" },
+          ),
+        message: "expected 302/307, got 400",
+      },
+      {
+        name: "redirects to another domain",
+        answer: () =>
+          makeResponse(307, "", {
+            location: `https://evil.example.com/auth-required?error=${error}`,
+          }),
+        message: `expected origin ${ENTERPRISE_ORIGIN}, got https://evil.example.com`,
+      },
+      {
+        name: "issues a session cookie",
+        answer: () =>
+          makeResponse(307, "", {
+            location: good,
+            "set-cookie": "drts_tenant_session=SHOULD_NOT_APPEAR_12345; Path=/",
+          }),
+        message: "unexpectedly issued a session cookie",
+      },
+      {
+        name: "uses the other entry's failure page",
+        answer: () =>
+          makeResponse(307, "", {
+            location: `${ENTERPRISE_ORIGIN}/login?error=${error}`,
+          }),
+        message: "expected path /auth-required, got /login",
+      },
+      {
+        name: "reports another code",
+        answer: () =>
+          makeResponse(307, "", {
+            location: `${ENTERPRISE_ORIGIN}/auth-required?error=OTHER`,
+          }),
+        message: `expected error=${error}, got OTHER`,
+      },
+      {
+        name: "adds an upstream message to the address",
+        answer: () =>
+          makeResponse(307, "", { location: `${good}&message=UPSTREAM_TEXT` }),
+        message: "redirect carries more than the error code",
+      },
+    ])("exits non-zero when it $name", async ({ answer, message }) => {
+      const { runCli } = await loadVerifier();
+      const { fetchImpl, records } = createMockFetch({
+        callbackOverride: (origin, url, cookie) =>
+          origin === ENTERPRISE_ORIGIN && probeOf(url, cookie) === probe
+            ? answer()
+            : null,
+      });
+      let out = "";
+      const code = await runCli(
+        [
+          "--tenant-origin",
+          TENANT_ORIGIN,
+          "--enterprise-origin",
+          ENTERPRISE_ORIGIN,
+          "--json",
+        ],
+        { fetchImpl, stdout: (t) => (out += t) },
+      );
+      expect(code).toBe(1);
+      const report = JSON.parse(out) as VerificationReport;
+      const name = probe.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
+      expect(report.errors).toContain(
+        `enterprise: callback ${name} ${message}`,
+      );
+      // Only this probe fails, so the exit code is due to this answer.
+      expect(report.entries.tenant.passed).toBe(true);
+      expect(
+        Object.entries(report.entries.enterprise.callbackNegatives)
+          .filter(
+            ([, value]) =>
+              typeof value === "object" &&
+              !Array.isArray(value) &&
+              !(value as CallbackProbe).passed,
+          )
+          .map(([key]) => key),
+      ).toEqual([probe]);
+      expect(out).not.toContain("SHOULD_NOT_APPEAR_12345");
+      expect(out).not.toContain("UPSTREAM_TEXT");
+      expect(records.some((r) => r.url.includes("evil.example"))).toBe(false);
+      assertZeroCanaryLeak(out);
+    });
   });
 
   it("classifies Google responses as rejected, indeterminate, or accepted and stops outside accounts.google.com", async () => {

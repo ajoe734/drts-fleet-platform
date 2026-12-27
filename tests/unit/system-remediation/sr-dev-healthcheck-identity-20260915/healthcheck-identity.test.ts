@@ -453,7 +453,7 @@ describe("SR-DEV-HEALTHCHECK-IDENTITY-20260915: dev deployment health check iden
     // Attach repo
     (testService as any).ownedMobilityRepository = mockRepo;
 
-    const order = createTestPassengerOrder(testService);
+    const order = await createTestPassengerOrder(testService);
     // Explicitly test an order in "created" status (as produced by tenant booking creation)
     testService.requireOrder(order.orderId).status = "created";
 
@@ -508,7 +508,7 @@ describe("SR-DEV-HEALTHCHECK-IDENTITY-20260915: dev deployment health check iden
       const { service: testService } = buildOwnedMobilityServiceForTest();
       (testService as any).ownedMobilityRepository = mockRepo;
 
-      const order = createTestPassengerOrder(testService);
+      const order = await createTestPassengerOrder(testService);
       testService.requireOrder(order.orderId).status = nonTimeoutableStatus;
       const initialAttemptCount = testService.requireOrder(
         order.orderId,
@@ -550,7 +550,7 @@ describe("SR-DEV-HEALTHCHECK-IDENTITY-20260915: dev deployment health check iden
         await import("../sr-qa-dispatch-001/test-support");
 
       const { service: testService } = buildOwnedMobilityServiceForTest();
-      const order = createTestPassengerOrder(testService);
+      const order = await createTestPassengerOrder(testService);
       testService.requireOrder(order.orderId).status = nonTimeoutableStatus;
       const initialAttemptCount = testService.requireOrder(
         order.orderId,
@@ -606,7 +606,7 @@ describe("SR-DEV-HEALTHCHECK-IDENTITY-20260915: dev deployment health check iden
       const { service: testService } = buildOwnedMobilityServiceForTest();
       (testService as any).ownedMobilityRepository = mockRepo;
 
-      const order = createTestPassengerOrder(testService);
+      const order = await createTestPassengerOrder(testService);
       testService.requireOrder(order.orderId).status = timeoutableStatus;
 
       const result = await testService.handleDispatchTimeout(

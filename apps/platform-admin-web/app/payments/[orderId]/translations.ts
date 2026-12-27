@@ -155,3 +155,45 @@ export function paymentActionLabel(locale: Locale, action: string) {
   }
   return action;
 }
+
+const disabledReasonCopy: Record<Locale, Record<string, string>> = {
+  en: {
+    payment_recapture_policy_not_approved:
+      "The policy for charging a card again has not been approved.",
+    payment_recovery_outcome_check_pending:
+      "The system is still checking with the payment provider whether this charge went through.",
+    payment_recovery_automatic_capture_pending:
+      "The system has an automatic charge scheduled for this payment.",
+    payment_recovery_status_not_eligible:
+      "Only a failed payment can be moved to manual recovery.",
+    payment_recovery_pending:
+      "A recovery request for this payment is already being handled.",
+    payment_recovery_write_authority_required:
+      "Your account can view billing data but cannot change it.",
+    payment_recovery_provider_not_provisioned:
+      "Payment recovery is not set up in this environment.",
+  },
+  zh: {
+    payment_recapture_policy_not_approved:
+      "重新扣款的政策尚未核定，目前不能重新扣款。",
+    payment_recovery_outcome_check_pending:
+      "系統仍在向金流商查詢這筆扣款是否成功，查完前不能轉人工處理。",
+    payment_recovery_automatic_capture_pending:
+      "系統已為這筆付款排定自動扣款，執行前不能轉人工處理。",
+    payment_recovery_status_not_eligible: "只有付款失敗時才能轉人工處理。",
+    payment_recovery_pending: "這筆付款已有補救作業正在處理。",
+    payment_recovery_write_authority_required:
+      "你的帳號只能查看帳務資料，不能變更。",
+    payment_recovery_provider_not_provisioned: "這個環境尚未設定付款補救功能。",
+  },
+};
+
+/** Why an action is disabled, never the server's code itself. */
+export function paymentDisabledReason(locale: Locale, code?: string) {
+  return (
+    (code && disabledReasonCopy[locale][code]) ||
+    (locale === "zh"
+      ? "目前不能執行這個動作，請重新載入頁面確認付款狀態。"
+      : "This action is not available now. Reload the page to check the payment status.")
+  );
+}

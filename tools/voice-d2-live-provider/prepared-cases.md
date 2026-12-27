@@ -2,17 +2,19 @@
 
 Use the existing manual `voice-d2-live-provider-probe.yml` dispatch after it is
 registered on the default branch. Its default remains the original eight cases.
-Resolve the reviewed tool ref and the separately frozen F4 product SHA. The
-workflow checks both checkouts and the Job checks the serving API revision.
+Resolve the reviewed tool ref and the currently registered frozen candidate from
+`tools/voice-d2-live-provider/current-candidate.json`. The workflow checks both
+checkouts and the Job checks the serving API revision.
 An isolated synthetic route is required. No carrier test number is involved.
 
 ## Offline plan
 
-From the reviewed harness checkout, with `F4_SHA` set to the full lowercase
-product commit, this only validates fixture integrity and prints requirements.
+From the reviewed harness checkout, with `CURRENT_CANDIDATE_SHA` set to the full
+lowercase product commit registered in `tools/voice-d2-live-provider/current-candidate.json`,
+this only validates fixture integrity and prints requirements.
 
 ```sh
-CANDIDATE_SHA="$F4_SHA" CASES=VA-C07,VA-G08,VA-G11 DRY_RUN=true \
+CANDIDATE_SHA="$CURRENT_CANDIDATE_SHA" CASES=VA-C07,VA-G08,VA-G11 DRY_RUN=true \
   node tools/voice-d2-live-provider/offline-contract.mjs
 ```
 
@@ -34,7 +36,7 @@ approval metadata. Keep credentials and personal data out of the grant.
 
 | Fields                                                                  | Required values                                                                                                                                                                                                                                                  |
 | ----------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `release`, `candidate_sha`, `tool_sha`, `cases`                         | `F4`, full product SHA, full workflow SHA, exact ordered array of dispatched IDs                                                                                                                                                                                 |
+| `release`, `candidate_sha`, `tool_sha`, `cases`                         | Registered `release` and full `candidate_sha` from `tools/voice-d2-live-provider/current-candidate.json`, full workflow SHA, exact ordered array of dispatched IDs                                                                                               |
 | `approval_sha256`, `approver_sha256`, `runtime_principal_sha256`        | Lowercase 64-hex digests for approval, named approver and trimmed workload principal                                                                                                                                                                             |
 | `project_id`, `region`, `provider`, `model`                             | Current verified shared dev target, `gemini_live`, `gemini-live-2.5-flash-native-audio`                                                                                                                                                                          |
 | `hosted_pg`, `data_scope`, `valid_from`, `valid_until`, `max_micro_usd` | true, `isolated_synthetic`, ISO timestamps, approved integer per-run cap up to 5000000                                                                                                                                                                           |
@@ -53,7 +55,7 @@ hosted task. The same command takes `CASE_IDS=VA-C07`, `CASE_IDS=VA-G08`,
 
 ```sh
 gh workflow run voice-d2-live-provider-probe.yml -R ajoe734/drts-fleet-platform \
-  --ref "$TOOL_REF" -f candidate_sha="$F4_SHA" -f cases="$CASE_IDS" -f dry_run=false
+  --ref "$TOOL_REF" -f candidate_sha="$CURRENT_CANDIDATE_SHA" -f cases="$CASE_IDS" -f dry_run=false
 ```
 
 The runner sends two bounded audio turns per case through the candidate
@@ -84,7 +86,8 @@ ref. The runner compares the actual tool argument with the exact ref.
 Set the protected dev variable `VOICE_D2_C07_PGSERVICE_SECRET_VERSION` to a
 pinned Secret Manager `name:version` holding a libpq service file with a
 `[voice_d2_c07]` entry. Give the Job principal read access to the pinned
-secret and use a SELECT-only role on the isolated synthetic F4 database,
+secret and use a SELECT-only role on the isolated synthetic database for the
+currently registered candidate,
 limited to the columns read from `voice.session`, `voice.line_binding`,
 `voice.proposal` and `voice.confirmation`. For Cloud SQL use
 `/cloudsql/<instance-connection-name>` as the service host. The runner
@@ -105,7 +108,8 @@ misstates the ref leaves the corresponding evidence pending.
 Set the protected dev variable `VOICE_D2_G08_PGSERVICE_SECRET_VERSION` to the
 Secret Manager `name:version` with a numeric version. Its payload is a libpq
 service file with a `[voice_d2_g08]` entry. Point it at the isolated synthetic
-PostgreSQL database used by the serving F4 API. When using the existing Cloud
+PostgreSQL database used by the serving API for the currently registered
+candidate. When using the existing Cloud
 SQL mount, use `/cloudsql/<instance-connection-name>` as the service host. Set
 the database and dedicated fixture role in that service entry and give the
 Job principal read access to the pinned secret. Scope that role to the

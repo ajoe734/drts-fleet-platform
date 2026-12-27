@@ -108,7 +108,7 @@ export function loadGoogleMaps(browserKey: string): Promise<MapsApiLike> {
     const params = new URLSearchParams({
       key: browserKey,
       v: "weekly",
-      language: "zh-TW",
+      language: document.documentElement.lang === "en-US" ? "en" : "zh-TW",
       region: "TW",
       callback: "__drtsPassengerMapsReady",
     });

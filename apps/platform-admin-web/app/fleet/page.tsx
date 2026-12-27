@@ -504,6 +504,26 @@ function openExternal(href: string) {
   window.open(href, "_blank", "noopener,noreferrer");
 }
 
+function computeDefaultContractPeriod(now: Date): {
+  startAt: string;
+  endAt: string;
+} {
+  const year = now.getUTCFullYear();
+  const month = now.getUTCMonth();
+  const day = now.getUTCDate();
+  const nextYear = year + 1;
+  const maxDayInNextYearMonth = new Date(
+    Date.UTC(nextYear, month + 1, 0),
+  ).getUTCDate();
+  const endDay = Math.min(day, maxDayInNextYearMonth);
+  return {
+    startAt: new Date(Date.UTC(year, month, day)).toISOString().slice(0, 10),
+    endAt: new Date(Date.UTC(nextYear, month, endDay))
+      .toISOString()
+      .slice(0, 10),
+  };
+}
+
 export default function FleetPage() {
   const { locale, t } = useTranslation();
   const client = usePlatformAdminClient();
@@ -727,15 +747,15 @@ export default function FleetPage() {
             if (!partnerId?.trim()) {
               return;
             }
-            const today = new Date().toISOString().slice(0, 10);
+            const { startAt, endAt } = computeDefaultContractPeriod(new Date());
             const command: CreateVehicleContractCommand = {
               vehicleId: vehicleId.trim(),
               partnerId: partnerId.trim(),
               partnerType: "fleet_partner",
               contractType: "standard",
               serviceScope: "standard_taxi",
-              startAt: today,
-              endAt: "2026-12-31",
+              startAt,
+              endAt,
             };
             await client.createContract(command);
             await loadFleet();
@@ -1014,73 +1034,72 @@ export default function FleetPage() {
     URL.revokeObjectURL(url);
   }, [blockedDrivers]);
 
-  const statusFilterOptions = useMemo<Array<{ value: string; label: string }>>(
-    () => {
-      const base = [{ value: "all", label: t("fleetUi.filterStatusAll") }];
-      switch (activeTab) {
-        case "vehicles":
-          return [
-            ...base,
-            {
-              value: "dispatchable",
-              label: t("fleetUi.filterStatus.dispatchable"),
-            },
-            { value: "blocked", label: t("fleetUi.filterStatus.blocked") },
-            {
-              value: "insurance_expired",
-              label: t("fleetUi.filterStatus.insuranceExpired"),
-            },
-            {
-              value: "exclusivity_pending",
-              label: t("fleetUi.filterStatus.exclusivityPending"),
-            },
-          ];
-        case "drivers":
-          return [
-            ...base,
-            { value: "active", label: t("fleetUi.filterStatus.active") },
-            { value: "suspended", label: t("fleetUi.filterStatus.suspended") },
-            { value: "retired", label: t("fleetUi.filterStatus.retired") },
-            { value: "blocked", label: t("fleetUi.filterStatus.blocked") },
-          ];
-        case "contracts":
-          return [
-            ...base,
-            { value: "active", label: t("fleetUi.filterStatus.active") },
-            { value: "pending", label: t("fleetUi.filterStatus.pending") },
-            { value: "expired", label: t("fleetUi.filterStatus.expired") },
-            {
-              value: "terminated",
-              label: t("fleetUi.filterStatus.terminated"),
-            },
-          ];
-        case "device_binding":
-          return [
-            ...base,
-            { value: "active", label: t("fleetUi.filterStatus.active") },
-            { value: "revoked", label: t("fleetUi.filterStatus.revoked") },
-          ];
-        case "exclusivity":
-          return [
-            ...base,
-            { value: "draft", label: t("fleetUi.filterStatus.draft") },
-            { value: "pending", label: t("fleetUi.filterStatus.pending") },
-            { value: "approved", label: t("fleetUi.filterStatus.approved") },
-            { value: "rejected", label: t("fleetUi.filterStatus.rejected") },
-          ];
-        case "offboarding":
-          return [
-            ...base,
-            {
-              value: "debranding_pending",
-              label: t("fleetUi.filterStatus.debrandingPending"),
-            },
-            { value: "completed", label: t("fleetUi.filterStatus.completed") },
-          ];
-      }
-    },
-    [activeTab, t],
-  );
+  const statusFilterOptions = useMemo<
+    Array<{ value: string; label: string }>
+  >(() => {
+    const base = [{ value: "all", label: t("fleetUi.filterStatusAll") }];
+    switch (activeTab) {
+      case "vehicles":
+        return [
+          ...base,
+          {
+            value: "dispatchable",
+            label: t("fleetUi.filterStatus.dispatchable"),
+          },
+          { value: "blocked", label: t("fleetUi.filterStatus.blocked") },
+          {
+            value: "insurance_expired",
+            label: t("fleetUi.filterStatus.insuranceExpired"),
+          },
+          {
+            value: "exclusivity_pending",
+            label: t("fleetUi.filterStatus.exclusivityPending"),
+          },
+        ];
+      case "drivers":
+        return [
+          ...base,
+          { value: "active", label: t("fleetUi.filterStatus.active") },
+          { value: "suspended", label: t("fleetUi.filterStatus.suspended") },
+          { value: "retired", label: t("fleetUi.filterStatus.retired") },
+          { value: "blocked", label: t("fleetUi.filterStatus.blocked") },
+        ];
+      case "contracts":
+        return [
+          ...base,
+          { value: "active", label: t("fleetUi.filterStatus.active") },
+          { value: "pending", label: t("fleetUi.filterStatus.pending") },
+          { value: "expired", label: t("fleetUi.filterStatus.expired") },
+          {
+            value: "terminated",
+            label: t("fleetUi.filterStatus.terminated"),
+          },
+        ];
+      case "device_binding":
+        return [
+          ...base,
+          { value: "active", label: t("fleetUi.filterStatus.active") },
+          { value: "revoked", label: t("fleetUi.filterStatus.revoked") },
+        ];
+      case "exclusivity":
+        return [
+          ...base,
+          { value: "draft", label: t("fleetUi.filterStatus.draft") },
+          { value: "pending", label: t("fleetUi.filterStatus.pending") },
+          { value: "approved", label: t("fleetUi.filterStatus.approved") },
+          { value: "rejected", label: t("fleetUi.filterStatus.rejected") },
+        ];
+      case "offboarding":
+        return [
+          ...base,
+          {
+            value: "debranding_pending",
+            label: t("fleetUi.filterStatus.debrandingPending"),
+          },
+          { value: "completed", label: t("fleetUi.filterStatus.completed") },
+        ];
+    }
+  }, [activeTab, t]);
 
   const pageActions = useMemo<Record<TabKey, ResourceActionDescriptor[]>>(
     () => ({
@@ -1813,7 +1832,9 @@ export default function FleetPage() {
             <CanvasBtn
               theme={theme}
               icon="filter"
-              variant={filtersExpanded || hasActiveFilter ? "primary" : "secondary"}
+              variant={
+                filtersExpanded || hasActiveFilter ? "primary" : "secondary"
+              }
               onClick={() => setFiltersExpanded((prev) => !prev)}
             >
               {filtersExpanded ? t("fleetUi.filterHide") : t("fleetUi.filter")}

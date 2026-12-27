@@ -8,6 +8,11 @@
 **Execution Reference**: `docs/03-runbooks/stage1-5-identity-access-account-security-execution-tasks-20260801.md`  
 **Last Updated**: 2026-08-05
 
+<!-- Prettier is turned off for the rest of this file. It would change recorded
+identifiers and regexes (EXCP_002 becomes EXCP*002) and rewrite JSON blocks that
+tests and operators read. Check new text on its own instead. -->
+<!-- prettier-ignore-start -->
+
 ---
 
 ## 1. Overview & Security Policy
@@ -430,7 +435,9 @@ order:
    only `x-actor-id` differs between the two, and the resulting *session's*
    role still comes out as `tenant_ops_admin` for `...902` from the durable
    tenant-user fixture lookup, not from this header or this grant) -- and
-   sets `WORKLOAD_IDENTITY_CI_TENANT_ACTOR_ENABLED=true`.
+   sets `WORKLOAD_IDENTITY_CI_TENANT_ACTOR_ENABLED=true`. (This was the first
+   population and is done for dev, see §9. The secret now has a live value:
+   change it only as §7.9.1 says.)
 2. A real dev deploy of this candidate (or later) confirms
    `AUTH_LEGACY_INTERNAL_KEY_USED` for INTERNAL_KEY_EXCP_002 stops
    appearing in `apps/api` logs / `internalKeyMetrics` for all nine
@@ -614,7 +621,9 @@ narrowing at all, because it would look enforced in the registry JSON while
 not being enforced in `verifyServicePrincipal` at request time.
 
 **Corrected ops action for dev**: the registry can and should carry at most
-two entries, not nine:
+two entries, not nine. (This sized the first population for callers #1-9. The
+live value has gained other entries since, starting with Entry C in §8, so do
+not cut it back to these two; §7.9.1 says how to change it.)
 
 | Entry | `serviceAccountEmail` | `routeScopes` | Covers |
 | --- | --- | --- | --- |
@@ -815,7 +824,15 @@ active and unremoved, same as every prior round in this section.
 | §7.6's corrected 2-entry registry plan would make the shared-proxy SA's own grant (entry A) also gate `POST auth/token`'s `ciTenantActorGrants` matching, which requires the caller's literal `x-actor-type` header to equal the registered grant's `actorType` -- but the two registered grants in §7.2 item 1 and §7.6 table row B were documented with `actorType: "tenant_admin"` for actorId `...901` and `actorType: "tenant_ops_admin"` for actorId `...902`, while `deploy-dev.yml`'s two `POST /api/auth/token` calls (lines 1653 and 1674) both literally send `x-actor-type: tenant_admin` -- only `x-actor-id` differs (`部署CI授權的actorType與實際header一致`) | `docs/02-architecture/internal-key-exceptions.md` §7.2 item 1 and §7.6's entry-B table row: corrected both to state the `...902` grant also uses `actorType: "tenant_admin"`, matching the header `deploy-dev.yml` actually sends. The *session role* that results for `...902` (`tenant_ops_admin`) is unaffected -- it comes from `TenantPartnerService.findTenantUser`'s durable fixture lookup by `(tenantId, actorId)` in `auth.controller.ts`, not from the bootstrap `x-actor-type` header or this grant's `actorType` field, which only gate `resolveCiTenantActorGrant`'s tuple match. No `apps/api` code changed for this finding -- `resolveCiTenantActorGrant`'s exact-tuple-match logic (`google-workload-identity.adapter.ts:489-496`) was already correct; only the ops-facing documentation of what to register was wrong. | Before: following §7.2/§7.6 literally, ops would have registered `{tenantId: "...201", actorType: "tenant_ops_admin", actorId: "...902"}`. The real request's tuple is `{tenantId: "...201", actorType: "tenant_admin", actorId: "...902"}` (from the header `deploy-dev.yml` sends) -- `actorType` would never match, so `resolveCiTenantActorGrant` returns `null`, and `auth.controller.ts:486-491` throws `WORKLOAD_CI_TENANT_ACTOR_DENIED` (403) for the Tenant Ops dispatch session every single run, once the gate is enabled. After: the doc's two documented grants both say `actorType: "tenant_admin"`, matching the header; the pasteable JSON in this section below reflects the fix directly. | `tests/unit/internal-key-wif-configuration.test.ts` "both operational-acceptance POST /api/auth/token calls send the literal x-actor-type header actually documented for their ciTenantActorGrants entry" parses both header lines from the live `deploy-dev.yml` and asserts both equal `tenant_admin`; "documents both ciTenantActorGrants entries (actorId ...901 and ...902) with actorType tenant_admin, matching the workflow header" asserts the doc text for both entries and asserts the old wrong `tenant_ops_admin`-grant phrasing is gone from both places it previously appeared. | Not run: an actual populated registry against a live `deploy-dev.yml` run (same reservation as §7.5/§7.6/§7.8 -- populating the GCP secret and enabling the gate are human-operator actions outside this sandbox's write reach). This finding was caught by re-deriving the real request tuple from the workflow file and comparing it character-for-character against the doc's prior text, not by exercising a live run. |
 | Once ops populates the registry (even correctly, per this section's corrected 2-entry plan), any future caller whose Google-signed token verifies (good signature, issuer, audience) but whose service-account email is not yet one of the two registered entries gets `WORKLOAD_PRINCIPAL_NOT_REGISTERED` (403) from `verifyServicePrincipal`, and both `InternalKeyMiddleware` and `auth.controller.ts`'s prior `catch` blocks re-threw everything except `WORKLOAD_IDENTITY_GOOGLE_NOT_CONFIGURED` -- so that 403 was hard, with no fallback to the legacy `x-drts-internal-key` the caller may also be dual-sending, for every route that caller's traffic touches (`註冊表未列出的呼叫者不會讓dev網站整體失效`) | `apps/api/src/modules/auth/google-workload-identity.adapter.ts`: new exported `isGoogleWorkloadIdentityPrincipalNotRegistered(error)` helper (mirrors the existing `isGoogleWorkloadIdentityNotConfigured`, checking `error.code === "WORKLOAD_PRINCIPAL_NOT_REGISTERED"`). `internal-key.middleware.ts`'s `validateInternalKey` and `auth.controller.ts`'s `issueToken` both now treat this the same as "registry not configured yet": fall through to the still-fully-enforced legacy `x-drts-internal-key` check instead of hard-denying. Every *other* verification failure for an already-registered principal (bad signature, issuer mismatch, audience mismatch, replay on the session-issuance path, route scope denial) is unchanged and still fails closed -- this widening is scoped to exactly one error code, not "any WIF failure falls back". | Before: a ninth caller (or a typo'd/rotated service-account email on an existing one) dual-sending a verified-but-unregistered Google assertion alongside a perfectly valid internal key would still get a hard 403 on every request -- the internal key was never even inspected. After: the same request resolves successfully via the internal-key path. Security property preserved: falling through does not grant any bypass -- the internal key is independently and fully validated on the fallback path exactly as it is today for any caller that never sent a Google token at all. | `tests/unit/internal-key.middleware.test.ts` "does not let an unregistered caller's Google assertion take the whole route down when a valid internal key is also present" (registry populated with one *other* SA, proxy request); `apps/api/tests/unit/auth-bootstrap.test.ts` "falls back to the internal key when the registry is populated but does not list this caller's service account" (same scenario through `POST /api/auth/token`). The adjacent boundary test "still fails closed for a registered principal's genuinely invalid assertion (wrong audience) even with a valid internal key present" confirms the widening did not accidentally cover audience mismatch, issuer mismatch, or route scope denial for a principal that *is* registered. | Audience mismatch and route-scope denial for an *already-registered* principal are deliberately left fail-closed (not widened) even though a misconfigured `allowedTokenAudiences` entry (e.g. after a Cloud Run redeploy changes the origin, see the `DEV_IAP_CLIENT_ID` caveat in §7.6/§7.7) could in principle also take down every caller sharing that entry. That scenario is a real but distinct configuration-drift risk this task was not asked to solve and did not investigate further; ops should treat the §7.6 "re-verify the live Cloud Run URL" guidance as load-bearing, not optional. |
 
-### 7.9.1 Pasteable `WORKLOAD_IDENTITY_GOOGLE_SERVICE_PRINCIPALS` registry (verified 2026-10-01)
+### 7.9.1 `WORKLOAD_IDENTITY_GOOGLE_SERVICE_PRINCIPALS` registry JSON for entries A and B (new project or test reference only; values verified 2026-10-01)
+
+**Do not paste this JSON over the live secret.** It is only for creating the
+secret in a new project that has none, with that project's own accounts and
+audience, or for tests to compare against. The live dev value holds entries,
+routes and scopes this JSON lacks, and replacing it stops those callers. To
+change a secret that already exists, follow section 2 of
+`docs/03-runbooks/dev-scheduled-tasks-20261001.md`: it starts from the
+live value and adds only what is missing.
 
 Both values below were independently re-verified from this sandbox's
 read-only `gcloud` credentials (no secret values were read; no GCP/GitHub
@@ -846,7 +863,7 @@ writes were made):
   `https://drts-dev-api-r6ykdme3wa-uc.a.run.app` at the time of this
   writing. Cloud Run service URLs are stable for the life of the service
   (they do not change per revision/deploy), but ops should re-run this exact
-  command before pasting the JSON below if there is any doubt. If
+  command before using the JSON below if there is any doubt. If
   `vars.DEV_IAP_CLIENT_ID` is ever set, only **Entry A**'s
   `allowedTokenAudiences` must switch to that client ID (callers #1-8 read
   `DRTS_API_AUTH_AUDIENCE`, which is only populated from `DEV_IAP_CLIENT_ID`);
@@ -891,11 +908,12 @@ writes were made):
 ]
 ```
 
-To apply: `WORKLOAD_IDENTITY_GOOGLE_SERVICE_PRINCIPALS=<the JSON above,
-compacted to one line>` as the Cloud Run secret value mounted by
-`deploy-dev.yml`'s `api_secrets` step (`${secret_prefix}-workload-identity-google-service-principals`,
-per §7.5), alongside setting
-`vars.DEV_WORKLOAD_IDENTITY_CI_TENANT_ACTOR_ENABLED=true`. This section
+The API reads the value from
+`WORKLOAD_IDENTITY_GOOGLE_SERVICE_PRINCIPALS=<secret value>`, which
+`deploy-dev.yml`'s `api_secrets` step mounts from the secret
+`${secret_prefix}-workload-identity-google-service-principals` (§7.5). A first
+creation also needs `vars.DEV_WORKLOAD_IDENTITY_CI_TENANT_ACTOR_ENABLED=true`,
+and stores the JSON compacted to one line. This section
 documents the values; it does not and cannot write the GCP secret or GitHub
 variable itself (same reservation as every prior round in this section).
 
@@ -1056,14 +1074,23 @@ assertion from this service account presented at `POST /api/auth/token`
 is rejected by the route-scope check before `ciTenantActorGrants` is ever
 consulted.
 
-### 8.2 Full three-entry pasteable registry JSON
+### 8.2 Full three-entry registry JSON (new project or test reference only)
+
+**Do not paste this JSON over the live secret.** It is only for creating the
+`WORKLOAD_IDENTITY_GOOGLE_SERVICE_PRINCIPALS` secret in a new project that has
+none, with that project's own accounts and audience, or for tests to compare
+against. The live dev value holds content this JSON lacks, at least the driver
+onboarding route and scope, and replacing it would stop that job.
+
+To give the scheduler its routes and scopes in a secret that already exists,
+follow section 2 of `docs/03-runbooks/dev-scheduled-tasks-20261001.md`.
+It starts from the live value, adds only what is missing, and keeps everything
+else. Writing the secret is always a separate operator step:
+`infra/gcp/dev/scheduler/provision-dev-scheduler.sh` creates the service account
+but never reads or writes the secret.
 
 Entries A and B below are copied verbatim from §7.9.1 (unchanged by this
-task); Entry C is new. This is the complete value for ops to paste as the
-`WORKLOAD_IDENTITY_GOOGLE_SERVICE_PRINCIPALS` secret once
-`infra/gcp/dev/scheduler/provision-dev-scheduler.sh` has created the
-service account (the secret write itself is a separate operator step this
-task does not perform — see the runbook, `docs/03-runbooks/dev-scheduled-tasks-20261001.md`):
+task); Entry C is new:
 
 ```json
 [
@@ -1539,11 +1566,23 @@ referral-embed-handoff issuance route with that identity will fail
 `WORKLOAD_ROUTE_SCOPE_DENIED` (403) until entry B's `routeScopes` also
 includes the issuance route. This task cannot write to the live
 `WORKLOAD_IDENTITY_GOOGLE_SERVICE_PRINCIPALS` GCP secret (guardrail), so the
-exact change ops/Supervisor must apply before deploying this candidate is:
-entry B's `routeScopes` becomes
-`["POST auth/token", "POST partner/ingress/referral-embed-handoff"]`,
-i.e. the full registry (replacing §8.2's three-entry JSON, entries A and C
-unchanged):
+change is left to ops/Supervisor: add the one route
+`POST partner/ingress/referral-embed-handoff` to the `routeScopes` of the live
+`dev-ci-deployer` entry, if it is not already there.
+
+Make that change the same way as section 2 of
+`docs/03-runbooks/dev-scheduled-tasks-20261001.md`: start from the
+live value, add only what is missing, keep every other entry, route, scope and
+field, and check that nobody else changed the secret in between. The commands
+in that section only change the `dev-scheduler` entry, so running them does
+**not** add this route; the `dev-ci-deployer` entry needs its own addition. It
+needs no new `scopes`.
+
+**Do not paste this JSON over the live secret.** It is only for creating the
+secret in a new project that has none, with that project's own accounts and
+audience, or for tests to compare against. It lacks content the live value
+holds, at least the driver onboarding route and scope. It is §8.2's JSON with
+the route added to entry B:
 
 ```json
 [
@@ -1599,8 +1638,8 @@ whether this registry update has landed yet and runs the full
 issue/consume/replay/cross-host lifecycle only once it has; before that, it
 still makes the real call and asserts the precise fail-closed
 `WORKLOAD_ROUTE_SCOPE_DENIED` rejection, but does not fail the deploy for
-it. The registry update above is still the exact, correct value ops must
-eventually apply to get full smoke-test coverage of the issuance route --
+it. Adding the route above is still the change ops must eventually make to
+get full smoke-test coverage of the issuance route --
 only the deploy-gating consequence of *when* it's applied has changed.
 Original R0 text, kept for history: before this registry update lands,
 deploying this candidate would turn the "Verify referral handoff session
@@ -1732,7 +1771,7 @@ behavior as a repair.
 Per AI_COLLABORATION_GUIDE §0.7's same-defect-two-rounds procedure (now
 triggered a third time on this exact finding), the reviewer localized the
 precise, closed boundary of what this task's owner can do: §10.3 already
-specifies the exact registry JSON ops must apply (`github-actions-deployer`'s
+specifies the exact registry change ops must make (`github-actions-deployer`'s
 `routeScopes` gains `"POST partner/ingress/referral-embed-handoff"`), and
 §10.5's F1 investigation already confirmed via
 `infra/gcp/dev/provision-dev-project.sh`'s actual IAM bindings that this
@@ -2033,8 +2072,12 @@ wrong principals here.
      (operator-chosen, e.g. `staging-web-runtime`), `allowedTokenAudiences`
      (step 2), `routeScopes: ["* *"]` (the shared identity services every
      proxy, so no caller-specific narrowing is possible here either — same
-     reasoning as §7.6 Entry A for dev). Store the compacted single-line
-     JSON as the secret's value.
+     reasoning as §7.6 Entry A for dev). If the secret does not exist yet,
+     create it with the compacted single-line JSON. If it already exists,
+     never replace its value with this template: start from the live value and
+     add only what is missing, as section 2 of
+     `docs/03-runbooks/dev-scheduled-tasks-20261001.md` does for dev (its
+     commands name the dev project and entry, so do not run them here as is).
   4. Re-run `deploy-staging.yml` only after confirming the registry secret
      exists — this task's guardrails do not permit triggering that run from
      here.
@@ -2066,7 +2109,8 @@ missing value.
   if that repository variable is set to something other than `drts-prod`).
 - **GCP project**: `vars.PROD_GCP_PROJECT_ID` — 待填, read the actual
   repository variable value before provisioning.
-- **Steps for ops to populate it**: same method as §13.2 steps 1-4,
+- **Steps for ops to populate it**: same method as §13.2 steps 1-4 (including
+  step 3's rule for a secret that already exists),
   substituting `vars.PROD_GCP_PROJECT_ID` / `vars.PROD_GCP_REGION` and
   `vars.PROD_GCP_RUNTIME_SERVICE_ACCOUNT` (`deploy-prod.yml:46`, no fallback
   chain — required, the workflow fails closed at its own config-validation
@@ -3057,3 +3101,5 @@ merge-base touches unrelated, non-overlapping regions plus removes line
 this document independently returns zero matches. No GCP resource,
 secret, or GitHub variable touched; no local server or Docker started; no
 `git merge`, rebase, or force push run.
+
+<!-- prettier-ignore-end -->

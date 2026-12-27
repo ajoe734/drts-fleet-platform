@@ -1,0 +1,161 @@
+# What the driver sees and taps, one STEP per run.
+#
+# run-emulator.sh passes STEP, ROLE (whose workspace it must be) and CONTROL. It
+# also does everything outside the screen: it opens and clears the App, opens the
+# links and takes the pictures.
+#
+# `/mark/<name>` writes into the same log as the App's requests, so
+# local-service.mjs can compare what was shown with what the API and the database
+# did. Each mark comes after the assertions it stands for. `/type/` lets the
+# service type a contact or a code, so none is ever in this file or in a log of
+# Maestro. `/wait/<n>` returns once the App has n answers to a registration.
+#
+# Maestro compares a text with the whole text on the screen. No `launchApp` here:
+# it would end the App and grant its permissions.
+appId: com.cctechsupport.drts.driver
+name: driver-native-android-activation
+---
+# --- Nobody is signed in --------------------------------------------------------
+- runFlow:
+    when:
+      true: ${STEP == 'signed_out'}
+    commands:
+      - extendedWaitUntil:
+          visible: 裝置未啟用
+          timeout: 120000
+      - assertNotVisible: 建議動作|下一步動作
+      - evalScript: ${http.get(CONTROL + '/mark/signed_out')}
+
+# --- The driver is signed in and works ------------------------------------------
+# The tabs are also there when nobody is signed in, but the settings page is not.
+# It asks the API whose profile this is; a new driver's profile has no name yet.
+- runFlow:
+    when:
+      true: ${STEP == 'workspace'}
+    commands:
+      - runFlow:
+          when:
+            visible: 返回工作台
+          commands:
+            - tapOn: 返回工作台
+      # Before any tab is tapped: the App has to come here by itself.
+      - extendedWaitUntil:
+          visible: 建議動作|下一步動作
+          timeout: 120000
+      - tapOn:
+          id: driver-tab-settings
+      - scrollUntilVisible:
+          element: 尚未填寫司機姓名
+          timeout: 60000
+      - assertNotVisible: 裝置未啟用
+      - tapOn:
+          id: driver-tab-workbench
+      - scrollUntilVisible:
+          element: 建議動作|下一步動作
+          timeout: 60000
+      - assertNotVisible: 裝置未啟用
+      - evalScript: ${http.get(CONTROL + '/mark/workspace_' + ROLE)}
+
+# --- What a link shows when it does not sign anybody in -------------------------
+- runFlow:
+    when:
+      true: ${STEP == 'already_signed_in'}
+    commands:
+      - extendedWaitUntil:
+          visible: 此裝置已有司機登入。如需綁定其他帳號，請先在設定登出。
+          timeout: 120000
+      - assertVisible: 返回工作台
+      - assertNotVisible: 手動輸入註冊碼
+      - assertNotVisible: 正在驗證並啟用此裝置…
+      - evalScript: ${http.get(CONTROL + '/mark/already_signed_in')}
+- runFlow:
+    when:
+      true: ${STEP == 'refused'}
+    commands:
+      - extendedWaitUntil:
+          visible: 無法驗證裝置。手動註冊請核對車隊登記手機和最新的六位數註冊碼。啟用連結或註冊碼若已過期或使用過，請聯絡車隊。
+          timeout: 120000
+      - assertVisible: 手動輸入註冊碼
+      - assertNotVisible: 返回工作台
+      - evalScript: ${http.get(CONTROL + '/mark/refused')}
+- runFlow:
+    when:
+      true: ${STEP == 'suspended'}
+    commands:
+      - extendedWaitUntil:
+          visible: 此司機帳號已被停權，暫時無法登入系統。
+          timeout: 120000
+      - assertVisible: 手動輸入註冊碼
+      - assertNotVisible: 返回工作台
+      - evalScript: ${http.get(CONTROL + '/mark/suspended')}
+
+# --- The code typed by hand -----------------------------------------------------
+# "0912 345 678" is the hint in the empty field, not a number that was typed.
+- runFlow:
+    when:
+      true: ${['manual_code', 'wrong_codes'].includes(STEP)}
+    commands:
+      - scrollUntilVisible:
+          element: 0912 345 678
+          timeout: 60000
+      - tapOn: 0912 345 678
+      - evalScript: ${http.get(CONTROL + '/type/contact')}
+- runFlow:
+    when:
+      true: ${STEP == 'manual_code'}
+    commands:
+      - scrollUntilVisible:
+          element: 裝置註冊碼
+      - tapOn: 裝置註冊碼
+      - evalScript: ${http.get(CONTROL + '/type/code')}
+      - scrollUntilVisible:
+          element: 註冊此裝置
+      - tapOn: 註冊此裝置
+      - evalScript: ${http.get(CONTROL + '/wait/1')}
+      - extendedWaitUntil:
+          notVisible: 裝置未啟用
+          timeout: 60000
+
+# Five wrong codes, then the right one.
+- runFlow:
+    when:
+      true: ${STEP == 'wrong_codes'}
+    commands:
+      - evalScript: ${output.tries = 0}
+      - repeat:
+          times: 6
+          commands:
+            - evalScript: ${output.tries = output.tries + 1}
+            - scrollUntilVisible:
+                element: 裝置註冊碼
+            - tapOn: 裝置註冊碼
+            - eraseText: 6
+            - evalScript: "${http.get(CONTROL + (output.tries < 6 ? '/type/wrong-code' : '/type/code'))}"
+            - scrollUntilVisible:
+                element: 註冊此裝置
+            - tapOn: 註冊此裝置
+            - evalScript: ${http.get(CONTROL + '/wait/' + output.tries)}
+            - scrollUntilVisible:
+                element: 無法驗證裝置。手動註冊請核對車隊登記手機和最新的六位數註冊碼。啟用連結或註冊碼若已過期或使用過，請聯絡車隊。
+                direction: UP
+                timeout: 30000
+            - evalScript: ${http.get(CONTROL + '/mark/refused')}
+      # So that the picture of this screen shows no contact.
+      - tapOn:
+          text: 登記手機號碼
+          index: 1
+      - eraseText: 12
+      - scrollUntilVisible:
+          element: 無法驗證裝置。手動註冊請核對車隊登記手機和最新的六位數註冊碼。啟用連結或註冊碼若已過期或使用過，請聯絡車隊。
+          direction: UP
+
+# --- The same link in a browser, without the App --------------------------------
+- runFlow:
+    when:
+      true: ${STEP == 'browser_page'}
+    commands:
+      - extendedWaitUntil:
+          visible: 在 DRTS 司機 App 完成驗證
+          timeout: 90000
+      - assertVisible: 請在已安裝 DRTS 司機 App 的手機上開啟收到的連結。你也可以在 App 的裝置註冊頁輸入建檔手機和六位數代碼。
+      - evalScript: ${http.get(CONTROL + '/mark/browser_page')}

@@ -97,7 +97,7 @@ function withoutRunValues(runId) {
 
 const SECRET_NAME = /KEY|SECRET|PASSWORD|TOKEN|CREDENTIAL/iu;
 const SECRET_LINE =
-  /^(\s*\w*(?:key|secret|password|token|credential)\w*\s*=>?\s*).*$/gimu;
+  /^([ \t]*\w*(?:key|secret|password|token|credential)\w*[ \t]*=>?[ \t]*)\S.*$/gimu;
 const URL_LOGIN = /(:\/\/)[^/@\s"]+@/gu;
 // Set by the container or the shell, not by the run.
 const HOST_NAMES = new Set(["HOME", "HOSTNAME", "PATH", "PWD", "SHLVL", "_"]);
@@ -109,7 +109,12 @@ function stableSettings(settings, stable) {
       .filter(([name]) => !HOST_NAMES.has(name))
       .map(([name, value]) => {
         need(typeof value === "string");
-        if (value && SECRET_NAME.test(name)) return [name, "<secret>"];
+        if (
+          value &&
+          SECRET_NAME.test(name) &&
+          !name.endsWith("_USE_METADATA_TOKEN")
+        )
+          return [name, "<secret>"];
         return [
           name,
           stable(
@@ -268,19 +273,19 @@ const SOURCES = {
     },
   ],
   promptSha256: [
-    "worker",
+    "provider",
     hash,
     async (run) => {
-      const { instructions } = await run.read("readWorkerContent", "worker");
+      const { instructions } = await run.read("readWorkerContent", "provider");
       need(isText(instructions));
       return digestBytes(instructions);
     },
   ],
   toolSchemaSha256: [
-    "worker",
+    "provider",
     hash,
     async (run) => {
-      const { tools } = await run.read("readWorkerContent", "worker");
+      const { tools } = await run.read("readWorkerContent", "provider");
       need(Array.isArray(tools) && tools.length > 0);
       return manifestSha256(
         tools.map(({ name, description, parameters }) => {
@@ -291,9 +296,9 @@ const SOURCES = {
     },
   ],
   audioProfile: [
-    "asterisk",
+    "provider",
     audioProfile,
-    async (run) => ({ ...(await run.read("readAudioProfile", "asterisk")) }),
+    async (run) => ({ ...(await run.read("readAudioProfile", "provider")) }),
   ],
   ...Object.fromEntries(
     ["provider", "model", "region", "protocol"].map((name) => [

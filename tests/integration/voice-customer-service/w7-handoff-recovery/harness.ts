@@ -253,6 +253,8 @@ export interface W7PgHarness {
       timingMode?: "on_demand" | "scheduled";
       requestedAtIso?: string;
       passengerPhone?: string;
+      /** A draft from before drafts named the owner of their scope. */
+      withoutScopeOwner?: boolean;
     },
   ) => Promise<AcceptedBookingHandle>;
   seedHistoricalOrderForSamePhone: (input: {
@@ -476,6 +478,7 @@ export function buildW7BookingSnapshot(
   const snapshot: {
     bookingRequirements: BookingRequirements;
     bookingQualification: BookingQualification;
+    scopeOwner?: { brandId: string; operatingUnitId: string };
     pickupNotes: string;
   } = {
     bookingRequirements: {
@@ -542,9 +545,15 @@ export function buildW7BookingSnapshot(
       validatedAt: nowIso,
       validUntil,
     },
+    // As `seedW7Session` stores the scope.
+    scopeOwner: {
+      brandId: session.brandId,
+      operatingUnitId: `w7-${session.scopeId}`,
+    },
     pickupNotes: "W7 synthetic test",
   };
 
+  if (options?.withoutScopeOwner) delete snapshot.scopeOwner;
   return snapshot;
 }
 
@@ -872,6 +881,7 @@ function buildW7PgHarness(
       timingMode?: "on_demand" | "scheduled";
       requestedAtIso?: string;
       passengerPhone?: string;
+      withoutScopeOwner?: boolean;
     },
   ): Promise<AcceptedBookingHandle> {
     const intentId = randomUUID();

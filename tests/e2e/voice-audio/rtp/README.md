@@ -911,3 +911,25 @@ timeout 60s node --test tests/e2e/voice-audio/rtp/pbx-evaluate.test.mjs
 - 執行環境是開發 VM 上的隔離容器，不是 GitHub hosted runner，也不是 shared dev 或正式 PBX。
 - 對端沒有模型，也不經過 worker 的 `StasisCallController`。結果證明媒體路徑與量測方法，不證明正式 worker 能接通電話。
 - `buildTrackEvidence` 的抖動取自 PCAP。PBX 與 UA 用不同時鐘各自平滑，只並列於 `report.json`。
+
+## VOICE-COMPOSE-GAP4-RTP-PARALLEL-JITTER-20261226
+
+承接 `VOICE-E2E-COMPOSE-001-DEV-29`（`561dc8985e`）紀錄之缺口④。本輪於開發 VM 以基準 `84ef2d6ccd399791c782f130ac2fe0d296a95958` 與釘選 45 模組 PBX 套件（`.local/dev-fix-b212534fdbda69c5/pbx-45-1/check-1/drts-pbx.tar.gz`，`source_commit=d510477491d437356e8e8e7acea1af24`）重現三 PBX 並行隔離實測失敗，定位並修正根因。**未放寬 `CUTOFF_DEADLINE_MS = 200` 門檻、未移除或序列化 `run-isolated.sh` 的三 PBX 並行群組，亦未停用 `VoiceVadEchoGate` / `ConfirmationEchoReference` 或 `answer_resembles_caller` 檢查。**
+
+### 根因與修正
+
+1. **預先寫入 200 幀未來播放音訊（`pbx-peer.mjs`）**：`#play("old", OLD_FRAMES)` 在 Asterisk 播放第 0 幀前即同步寫入全部 200 幀（4.0 s）進 `this.#gate`，觸發 `ConfirmationEchoReference` 長讀回分支（`#scanLongReadback`），單幀比對耗時 74–187 ms（並行競爭下 219–399 ms）且耗盡預算（`echoChecked: false`）。修正為依 `MEDIA_MARK_PROCESSED` 推動之因果視窗 `echoWindowRange`（保留前一段已完成 10 幀 + 當前播放 10 幀，共 `ECHO_WINDOW_FRAMES = 20` 幀 / 400 ms，涵蓋 `delay-jitter` 最壞 RTT + bridge + 聲學殘響），並於插話成立時清除 `#activePlayback` 防止遲到 mark 重填參考音。
+2. **冷 V8 JIT 與重複暖機（`pbx-peer.mjs`）**：原 `listen()` 每通都以單幀寬頻噪音對 200 幀暖機，未編譯短視窗與人聲諧波路徑；三並行容器的 `barge-in`、`barge-in-paired`、`delay-jitter` 同時為行程第 0 通而集體撞上冷 JIT。修正為每行程只執行一次的 4 輪多參考音共振峰／噪音／回音 `Buffer` 暖機（`warmUpSpeechGate`），並將 `WAIT_MS` 對齊 `run-pbx.mjs` / `scripted_caller.py` 的 `20_000` ms。
+3. **`assessCaller` 未在插話後重置參考音（`pbx-evaluate.mjs`）**：`assessCaller` 未比照 `PbxPeer` 在首個非回音插話起點後重置舊播放參考音，導致 `judgeCall` 對剩餘約 110 幀重複執行 `isLikelyEcho`（單通 10.8–17.9 s，三通合計 40.1 s 佔滿 CPU 餓死並行容器）。修正後比照 `PbxPeer` 狀態機，僅於確認非回音 onset 後重置舊參考音，新播放開始時重新啟用；`judgeCall` 耗時降至 `barge-in` 0.74 s、`delay-jitter` 0.45 s、`barge-in-paired` 5.69 s（其餘為保留之 `answer_resembles_caller` 檢查）。
+4. **並行排程與 1 ms 擷取偏移（`pbx-peer.mjs`、`pbx-evaluate.mjs`）**：
+   - `collectStatistics` 在初始 ARI 讀取較慢時繼續取樣（最多 24 次、直到取得至少 6 次且含 3 次 `< 10 ms` 的快速讀取）。
+   - `pbx-capture.mjs` 允許最多 1 ms 的跨 CPU 擷取偏移；`originMs` 改取 `Math.floor(Math.min(call.answeredUs, firstPacketUs) / 1000)`，避免跨毫秒邊界出現負 `arrivalMs` 觸發 `invalid_arrival_time`。
+   - `compareCounters` 對 UA 收包下界採用 `UA_READ_GUARD_US = 5_000` us（允許迴路排程競爭下 5 ms 內的在途封包尚未被 PJSUA2 讀取），PBX `READ_GUARD_US` 與 UA 上界仍維持 `500` us。
+
+### 驗證結果（§0.7 對照）
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| 三 PBX 並行 `cutoff > 200 ms` 逾限 | `pbx-peer.mjs`（`echoWindowRange`、`warmUpSpeechGate`、`#loadEchoWindow`）、`pbx-evaluate.mjs`（`assessCaller`） | 基準 `84ef2d6ccd` 兩輪皆 6/9：`repro-1` `barge-in` 251.47/262.69 ms、`barge-in-paired` 327.24 ms（`interrupt_cutoff_fail`）、`delay-jitter` 399.08/460.65 ms；`repro-2` `barge-in` 218.96/225.98 ms、`barge-in-paired` 233.67 ms（`interrupt_cutoff_fail`）、`delay-jitter` 285.07/325.30 ms → 修正 `b2fe82c8c5`：`fix-v2-par-1` 9/9（60.70／35.76／185.03 ms）、`fix-v2-par-2` 9/9（31.45／58.47／158.71 ms）、`fix-v2-par-4` 9/9（36.98／84.26／85.93 ms）、`fix-v2-seq-1` 9/9（16.77／71.10／72.87 ms） | `run-isolated.sh`（退出 0）；`.local/voice-compose-gap4-repro-{1,2}`（`SHA256SUMS` 前 16 碼 `5f12d1a78b5292b7`、`02c2f9457dbbdaba`）、`fix-v2-par-{1,2,4}`（`7628e8425f0f2bd7`、`0dd5168d487f0b42`、`f571147fdb5dc4ca`）、`fix-v2-seq-1`（`1a30abe14c9ba5fc`）；`judge-saved.mjs` 對 `par-4` 9/9 通過（退出 0）；`docker ps -a --filter ancestor=drts-voice-rtp:local` 為空 | `fix-v2-par-3`（`21d2edbb5533225d`）`barge-in` 27.37 ms、`barge-in-paired` 120.04 ms 通過，`delay-jitter` 決策 61.42 ms／截止 127 ms，因核心 `netem delay 40ms 8ms` 隨機抖動導致 `callee seq 55731` 早 `seq 55730` 1.56 ms 到達而正確判 `blocked`（`reordered_packets_present`），屬網路模擬隨機特性，未修改 `pbx-scenarios.mjs` |
+| 並行擷取偏移與 UA 在途封包計數 | `pbx-evaluate.mjs`（`originMs`、`UA_READ_GUARD_US`）、`pbx-peer.mjs`（`collectStatistics`） | 中繼 `019e727930` `fix-par-2` 7/9：`loss` 因 `packet 0` 早於 `answeredUs` 446 us 報 `invalid_arrival_time`，`barge-in-paired` 因 `seq 27410` 早於 `before_us` 849 us 報 `ua_receive_counter_mismatch` → 修正後三並行與序列皆無此錯 | 新增回歸見 `pbx-peer-barge-in.test.mjs`、`pbx-evaluate.test.mjs`；`node --test tests/e2e/voice-audio/rtp/*.test.mjs` 437/437（0 fail / 0 skip，退出 0）、Vitest `interrupt-cutoff-measurement.test.ts` 6/6（退出 0）、ESLint `--max-warnings=0` 與 Prettier（退出 0） | 開發 VM 隔離容器實測，非 hosted CI / shared dev / 正式 PBX |
+| `same_sha_independent_review_ci_dev_merge` | 本 PR 分支 `gemini2/voice-compose-gap4-rtp-parallel-jitter-20261226` | 交 Codex 同 SHA 獨審、完整 CI 並合併 `dev` | 候選 SHA 與最後一次並行實測見 PR 與 handoff | 待 Codex 獨審、CI 與 `dev` 合併 |

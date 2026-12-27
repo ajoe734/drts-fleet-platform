@@ -451,6 +451,8 @@ export interface ApiClientConfig {
   timeout?: number;
   /** Optional path transform applied before concatenating with baseUrl. */
   pathTransform?: (path: string) => string;
+  /** Sends the requests. Default: the global fetch, looked up at each call. */
+  fetch?: (url: string, init: RequestInit) => Promise<Response>;
 }
 
 export interface RequestOptions {
@@ -690,11 +692,35 @@ function parseApiErrorEnvelope(body: string): ApiErrorEnvelope["error"] | null {
   return null;
 }
 
+function forwardAbortSignal(
+  controller: AbortController,
+  externalSignal?: AbortSignal,
+): () => void {
+  if (!externalSignal) {
+    return () => {};
+  }
+
+  const abortFromExternal = () => {
+    controller.abort(externalSignal.reason);
+  };
+
+  if (externalSignal.aborted) {
+    abortFromExternal();
+    return () => {};
+  }
+
+  externalSignal.addEventListener("abort", abortFromExternal, { once: true });
+  return () => {
+    externalSignal.removeEventListener("abort", abortFromExternal);
+  };
+}
+
 export class ApiClient {
   readonly baseUrl: string;
   readonly defaultHeaders: Record<string, string>;
   readonly timeout: number;
   readonly pathTransform: ((path: string) => string) | undefined;
+  private readonly customFetch: ApiClientConfig["fetch"];
 
   constructor(config: ApiClientConfig) {
     this.baseUrl = config.baseUrl.replace(/\/$/, "");
@@ -704,6 +730,12 @@ export class ApiClient {
     };
     this.timeout = config.timeout ?? 30000;
     this.pathTransform = config.pathTransform;
+    this.customFetch = config.fetch;
+  }
+
+  private send(url: string, init: RequestInit): Promise<Response> {
+    const { customFetch } = this;
+    return customFetch ? customFetch(url, init) : fetch(url, init);
   }
 
   /**
@@ -801,6 +833,7 @@ export class ApiClient {
     const requestPath = this.pathTransform ? this.pathTransform(path) : path;
     const url = `${this.baseUrl}${requestPath}`;
     const controller = new AbortController();
+    const detachAbortSignal = forwardAbortSignal(controller, options?.signal);
     const timeoutId = setTimeout(() => controller.abort(), this.timeout);
 
     try {
@@ -818,16 +851,14 @@ export class ApiClient {
       const init: RequestInit = {
         method,
         headers,
-        signal: options?.signal
-          ? AbortSignal.any([controller.signal, options.signal])
-          : controller.signal,
+        signal: controller.signal,
       };
 
       if (options?.body !== undefined) {
         init.body = JSON.stringify(options.body);
       }
 
-      const response = await fetch(url, init);
+      const response = await this.send(url, init);
 
       if (!response.ok) {
         const errorText = await response.text();
@@ -852,6 +883,7 @@ export class ApiClient {
       return (await response.json()) as ApiSuccessEnvelope<T>;
     } finally {
       clearTimeout(timeoutId);
+      detachAbortSignal();
     }
   }
 
@@ -1798,13 +1830,10 @@ export class ApiClient {
     command: DriverCompleteTaskCommand,
     options?: RequestOptions,
   ): Promise<DriverTaskRecord> {
-    return this.post<DriverTaskRecord>(
-      `/api/driver/tasks/${taskId}/complete`,
-      {
-        body: command,
-        ...(options?.headers ? { headers: options.headers } : {}),
-      },
-    );
+    return this.post<DriverTaskRecord>(`/api/driver/tasks/${taskId}/complete`, {
+      body: command,
+      ...(options?.headers ? { headers: options.headers } : {}),
+    });
   }
 
   // ── Phase 2: Safety Operator ──
@@ -2966,9 +2995,10 @@ export class ApiClient {
     const path = `${reference.pathname}${reference.search}`;
     const requestPath = this.pathTransform ? this.pathTransform(path) : path;
     const controller = new AbortController();
+    const detachAbortSignal = forwardAbortSignal(controller, options?.signal);
     const timeoutId = setTimeout(() => controller.abort(), this.timeout);
     try {
-      const response = await fetch(`${this.baseUrl}${requestPath}`, {
+      const response = await this.send(`${this.baseUrl}${requestPath}`, {
         method: "GET",
         cache: "no-store",
         redirect: "error",
@@ -2977,9 +3007,7 @@ export class ApiClient {
           ...options?.headers,
           "X-Request-Id": createRequestToken(),
         },
-        signal: options?.signal
-          ? AbortSignal.any([controller.signal, options.signal])
-          : controller.signal,
+        signal: controller.signal,
       });
       if (!response.ok) {
         const body = await response.text();
@@ -3005,6 +3033,7 @@ export class ApiClient {
       return content;
     } finally {
       clearTimeout(timeoutId);
+      detachAbortSignal();
     }
   }
 
@@ -3196,7 +3225,7 @@ export class ApiClient {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), this.timeout);
     try {
-      const response = await fetch(`${this.baseUrl}${requestPath}`, {
+      const response = await this.send(`${this.baseUrl}${requestPath}`, {
         method: "GET",
         cache: "no-store",
         redirect: "error",
@@ -5786,8 +5815,10 @@ export function createOpsClient(baseUrl: string, actorId: string): ApiClient {
 export function createDriverClient(
   baseUrl: string,
   driverId: string,
+  options?: Pick<ApiClientConfig, "fetch" | "timeout">,
 ): ApiClient {
   return new ApiClient({
+    ...options,
     baseUrl,
     defaultHeaders: {
       "x-actor-type": "driver_user",
@@ -5800,8 +5831,10 @@ export function createDriverClient(
 export function createDriverBearerClient(
   baseUrl: string,
   accessToken: string,
+  options?: Pick<ApiClientConfig, "fetch" | "timeout">,
 ): ApiClient {
   return new ApiClient({
+    ...options,
     baseUrl,
     defaultHeaders: {
       Authorization: `Bearer ${accessToken}`,
@@ -5849,8 +5882,11 @@ export function createFleetPartnerPortalClient(
   });
 }
 
-export function createPublicClient(baseUrl: string): ApiClient {
-  return new ApiClient({ baseUrl });
+export function createPublicClient(
+  baseUrl: string,
+  options?: Pick<ApiClientConfig, "fetch" | "timeout">,
+): ApiClient {
+  return new ApiClient({ ...options, baseUrl });
 }
 
 export function createPlatformAdminClient(

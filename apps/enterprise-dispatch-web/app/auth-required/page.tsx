@@ -1,5 +1,10 @@
 import { EnterpriseGatePage } from "@/components/enterprise-state-page";
 
-export default function AuthRequiredPage() {
-  return <EnterpriseGatePage kind="auth-required" />;
+export default async function AuthRequiredPage({
+  searchParams,
+}: {
+  searchParams?: Promise<{ error?: string | string[] }>;
+}) {
+  const params = await searchParams;
+  return <EnterpriseGatePage kind="auth-required" loginError={params?.error} />;
 }

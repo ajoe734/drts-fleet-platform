@@ -5,8 +5,16 @@
 //   docs/02-architecture/phase1_delta_sd_supply_eligibility_mobile_reporting_20260619.md
 //   §2 Contracts 設計
 //
-// This module only declares the contract shapes. Service logic, command wiring,
-// and persistence are implemented by the downstream execution waves.
+// This module declares the contract shapes and the pure rules that several apps
+// must share. Service logic, command wiring, and persistence are implemented by
+// the downstream execution waves.
+
+import {
+  BUSINESS_DISPATCH_SUBTYPES,
+  PHASE1_SERVICE_BUCKETS,
+  SERVICE_PRODUCT_TYPES,
+  type Phase1ServiceBucket,
+} from "./index";
 
 // ---------------------------------------------------------------------------
 // §2.1 Supply Submission
@@ -37,6 +45,56 @@ export function isSupplyRenewalSubmissionType(
     typeof value === "string" &&
     (SUPPLY_RENEWAL_SUBMISSION_TYPES as readonly string[]).includes(value)
   );
+}
+
+/**
+ * Codes that are not formal product codes (SERVICE_PRODUCT_TYPES) but are
+ * accepted from, or already stored in, supply drafts. Keys are lower case.
+ */
+const INFORMAL_SERVICE_CODE_BUCKETS: ReadonlyMap<string, Phase1ServiceBucket> =
+  new Map([
+    // Fleet portal options
+    ["business_dispatch", "business_dispatch"],
+    ["airport_transfer", "business_dispatch"],
+    ["insurance_replacement", "business_dispatch"],
+    ["travel_partner", "business_dispatch"],
+    // Short codes in review seeds and fixtures
+    ["business", "business_dispatch"],
+    ["airport", "business_dispatch"],
+    ["realtime", "standard_taxi"],
+    ["standard_taxi", "standard_taxi"],
+    ["taxi", "standard_taxi"],
+    // Named by the earlier rule; no draft that uses them is known
+    ["premium", "business_dispatch"],
+    ["premium_taxi", "business_dispatch"],
+  ]);
+
+// The lists come from ./index, which re-exports this module, so they may only
+// be read when the function runs and not while the modules are loading.
+function serviceCodeBucket(code: string): Phase1ServiceBucket | undefined {
+  const normalized = code.trim().toLowerCase();
+  const isIn = (codes: readonly string[]) => codes.includes(normalized);
+  if (isIn(BUSINESS_DISPATCH_SUBTYPES)) return "business_dispatch";
+  if (isIn(SERVICE_PRODUCT_TYPES)) return "standard_taxi";
+  return INFORMAL_SERVICE_CODE_BUCKETS.get(normalized);
+}
+
+/**
+ * Service categories that approving a submission writes to the official driver,
+ * vehicle and contract records: every category the codes cover, in the order of
+ * PHASE1_SERVICE_BUCKETS. An unlisted code adds no category, and codes that
+ * cover none are approved as standard taxi. This is the only copy of the rule:
+ * approval and the review page's comparison must keep calling it so they cannot
+ * disagree.
+ */
+export function mapServiceProductCodesToBuckets(
+  serviceProductCodes: readonly string[],
+): Phase1ServiceBucket[] {
+  const covered = new Set(serviceProductCodes.map(serviceCodeBucket));
+  const buckets = PHASE1_SERVICE_BUCKETS.filter((bucket) =>
+    covered.has(bucket),
+  );
+  return buckets.length > 0 ? buckets : ["standard_taxi"];
 }
 
 export type SupplySubmissionStatus =

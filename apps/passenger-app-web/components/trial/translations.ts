@@ -1,3 +1,5 @@
+import type { LocalizedResource } from "../../lib/locale-config";
+
 /** zh-TW copy for the self-serve trial (/trial). */
 export const trialT = {
   title: "智行叫車 線上試用",
@@ -35,3 +37,41 @@ export const trialT = {
   ],
   backToTrial: "回到試用",
 } as const;
+
+export const enUS: LocalizedResource<typeof trialT> = {
+  title: "SmartTransport online trial",
+  intro:
+    "This is a test environment. No real vehicle will be dispatched and you will not be charged. Starting the trial creates a test account and links a test payment card.",
+  stepsTitle: "Try the complete journey",
+  steps: [
+    "Book a ride and confirm the fare",
+    "View the assigned driver, vehicle and live location",
+    "Complete the ride and receive an electronic ride certificate",
+    "Rate the ride or submit a complaint",
+  ],
+  start: "Start trial",
+  starting: "Creating your test account…",
+  binding: "Linking a test payment card…",
+  failed: "Unable to start the trial. Please try again later.",
+  retry: "Try again",
+  termsLink: "Test environment information",
+  bannerLabel: "Online trial",
+  bannerTitle: "Test environment",
+  bannerBody: "No vehicle dispatch or charges",
+  bookingNav: "Book a ride",
+  historyNav: "My rides",
+  paymentNav: "Payment methods",
+  restart: "Start over",
+  consentNotice:
+    "This information concerns the test environment, which demonstrates the booking process and does not provide actual transport services.",
+  paymentNotice:
+    "Trial accounts use a test payment card. No real charge is made.",
+  termsTitle: "Test environment information",
+  termsBody: [
+    "This SmartTransport test environment demonstrates the booking process and does not provide actual transport services.",
+    "Accounts, bookings, rides, payments and ratings created during the trial are test data. No real vehicles are dispatched, no real charges are made, and no text messages or notifications are sent to real people.",
+    "Drivers, vehicles and payment cards are test data. Do not enter real card numbers, identification numbers or personal information.",
+    "Electronic ride certificates are for demonstration only and cannot be used for reimbursement or any other official purpose.",
+  ],
+  backToTrial: "Back to trial",
+};

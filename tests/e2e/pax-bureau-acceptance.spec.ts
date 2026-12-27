@@ -30,7 +30,14 @@ import {
  * Other original UC01-16 branches continue in the sibling specs, under the
  * same task and test-helper scope. Unexecuted cases remain unverified.
  */
-test.describe.configure({ mode: "serial" });
+// Each OTP/consent case uses a dedicated rehearsal phone and fresh
+// BrowserContext. Preserve serial execution for shared-dev runs; in isolated
+// hosted CI, run in parallel so real 5-minute expiry and 60-second cooldown
+// waits do not block unrelated cases.
+test.describe.configure({
+  mode:
+    process.env.PAX_REVIEW_SHARED_DEV_SMOKE === "true" ? "serial" : "parallel",
+});
 test.use({ extraHTTPHeaders: roleHeaders("pax") });
 
 test("consent gate blocks continue until checked, and refusal revokes the session", async ({

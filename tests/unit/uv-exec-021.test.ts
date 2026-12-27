@@ -43,7 +43,10 @@ describe("UV-EXEC-021 Data Retention, Access Audit, Versioning & Emergency Suspe
 
     it("handles recording refusal by routing to approved alternative flow without recording", () => {
       const policyService = new VoicePolicyService();
-      const result = policyService.evaluateDisclosureConsent(false, "refuse_recording");
+      const result = policyService.evaluateDisclosureConsent(
+        false,
+        "refuse_recording",
+      );
 
       expect(result.acknowledged).toBe(false);
       expect(result.refusalType).toBe("recording_refused");
@@ -57,7 +60,10 @@ describe("UV-EXEC-021 Data Retention, Access Audit, Versioning & Emergency Suspe
 
     it("handles AI service refusal by transferring to human agent with audit version", () => {
       const policyService = new VoicePolicyService();
-      const result = policyService.evaluateDisclosureConsent(false, "refuse_ai");
+      const result = policyService.evaluateDisclosureConsent(
+        false,
+        "refuse_ai",
+      );
 
       expect(result.acknowledged).toBe(false);
       expect(result.refusalType).toBe("ai_service_refused");
@@ -120,8 +126,12 @@ describe("UV-EXEC-021 Data Retention, Access Audit, Versioning & Emergency Suspe
 
       expect(result.hasSensitiveData).toBe(true);
       expect(result.policyAction).toBe("warn_and_redirect");
-      expect(result.warningAnnouncement).toContain("不會在電話中要求您提供信用卡卡號或個人密碼");
-      expect(result.warningAnnouncement).toContain("請勿在通話中口述敏感付款資訊");
+      expect(result.warningAnnouncement).toContain(
+        "不會在電話中要求您提供信用卡卡號或個人密碼",
+      );
+      expect(result.warningAnnouncement).toContain(
+        "請勿在通話中口述敏感付款資訊",
+      );
       expect(result.maskedText).not.toContain("4111 2222 3333 4444");
     });
 
@@ -142,7 +152,9 @@ describe("UV-EXEC-021 Data Retention, Access Audit, Versioning & Emergency Suspe
         },
       };
 
-      const sanitized = policyService.sanitizeGeneralLog(logPayload) as typeof logPayload;
+      const sanitized = policyService.sanitizeGeneralLog(
+        logPayload,
+      ) as typeof logPayload;
 
       expect(sanitized.userUtterance).not.toContain("4111222233334444");
       expect(sanitized.userUtterance).not.toContain("9876");
@@ -182,16 +194,30 @@ describe("UV-EXEC-021 Data Retention, Access Audit, Versioning & Emergency Suspe
     it("enforces statutory ceilings: transcripts capped at 180 days, audio capped at 180 days", () => {
       const retentionService = new VoiceRetentionService();
 
-      const transcriptPolicy = retentionService.assertRetentionDefined("voice_transcript");
-      expect(transcriptPolicy.hotRetentionDays + (transcriptPolicy.archiveRetentionDays ?? 0)).toBe(180);
+      const transcriptPolicy =
+        retentionService.assertRetentionDefined("voice_transcript");
+      expect(
+        transcriptPolicy.hotRetentionDays +
+          (transcriptPolicy.archiveRetentionDays ?? 0),
+      ).toBe(180);
 
-      const audioPolicy = retentionService.assertRetentionDefined("voice_recording_audio");
-      expect(audioPolicy.hotRetentionDays + (audioPolicy.archiveRetentionDays ?? 0)).toBe(180);
+      const audioPolicy = retentionService.assertRetentionDefined(
+        "voice_recording_audio",
+      );
+      expect(
+        audioPolicy.hotRetentionDays + (audioPolicy.archiveRetentionDays ?? 0),
+      ).toBe(180);
 
-      const evidencePolicy = retentionService.assertRetentionDefined("voice_booking_evidence");
-      expect(evidencePolicy.hotRetentionDays + (evidencePolicy.archiveRetentionDays ?? 0)).toBe(730);
+      const evidencePolicy = retentionService.assertRetentionDefined(
+        "voice_booking_evidence",
+      );
+      expect(
+        evidencePolicy.hotRetentionDays +
+          (evidencePolicy.archiveRetentionDays ?? 0),
+      ).toBe(730);
 
-      const liveBufferPolicy = retentionService.assertRetentionDefined("voice_live_buffer");
+      const liveBufferPolicy =
+        retentionService.assertRetentionDefined("voice_live_buffer");
       expect(liveBufferPolicy.hotRetentionDays).toBe(1);
       expect(liveBufferPolicy.archiveTier).toBe("hot_only");
     });
@@ -267,7 +293,12 @@ describe("UV-EXEC-021 Data Retention, Access Audit, Versioning & Emergency Suspe
 
       expect(hold.status).toBe("active");
       expect(hold.caseNumber).toBe("CASE-2026-09-001");
-      expect(retentionService.isSubjectUnderHold("voice_transcript", "turn-held-001")).toBe(true);
+      expect(
+        retentionService.isSubjectUnderHold(
+          "voice_transcript",
+          "turn-held-001",
+        ),
+      ).toBe(true);
 
       // Record is 200 days old (past 180 days threshold)
       const now = Date.now();
@@ -309,7 +340,12 @@ describe("UV-EXEC-021 Data Retention, Access Audit, Versioning & Emergency Suspe
       );
 
       // Hold remains active
-      expect(retentionService.isSubjectUnderHold("voice_recording_audio", "audio-held-001")).toBe(true);
+      expect(
+        retentionService.isSubjectUnderHold(
+          "voice_recording_audio",
+          "audio-held-001",
+        ),
+      ).toBe(true);
     });
 
     it("allows platform_admin to release legal hold, restoring purge eligibility", () => {
@@ -331,7 +367,12 @@ describe("UV-EXEC-021 Data Retention, Access Audit, Versioning & Emergency Suspe
       });
 
       expect(released.status).toBe("released");
-      expect(retentionService.isSubjectUnderHold("voice_recording_audio", "audio-held-002")).toBe(false);
+      expect(
+        retentionService.isSubjectUnderHold(
+          "voice_recording_audio",
+          "audio-held-002",
+        ),
+      ).toBe(false);
     });
 
     it("executes purge sweep correctly skipping held records and recording audit evidence", () => {
@@ -381,8 +422,14 @@ describe("UV-EXEC-021 Data Retention, Access Audit, Versioning & Emergency Suspe
       expect(applyReport.mode).toBe("apply");
       expect(applyReport.purgedCount).toBe(2);
       expect(applyReport.skippedHeldCount).toBe(1);
-      expect(applyReport.results.find((r) => r.subjectRef === "turn-held-sweep")?.action).toBe("skipped_held");
-      expect(applyReport.results.find((r) => r.subjectRef === "turn-fresh-1")?.action).toBe("not_expired");
+      expect(
+        applyReport.results.find((r) => r.subjectRef === "turn-held-sweep")
+          ?.action,
+      ).toBe("skipped_held");
+      expect(
+        applyReport.results.find((r) => r.subjectRef === "turn-fresh-1")
+          ?.action,
+      ).toBe("not_expired");
 
       // Verify audit trail exists
       const history = retentionService.getPurgeHistory("voice_transcript");
@@ -454,12 +501,17 @@ describe("UV-EXEC-021 Data Retention, Access Audit, Versioning & Emergency Suspe
 
       expect(result.authorized).toBe(true);
       expect(result.signedUrl).toBeDefined();
-      expect(result.signedUrl).toContain("https://storage.drts.internal/download/voice_recording_audio/audio-rec-101");
+      expect(result.signedUrl).toContain(
+        "https://storage.drts.internal/download/voice_recording_audio/audio-rec-101",
+      );
       expect(result.signedUrl).toContain("token=");
       expect(result.expiresAt).toBeDefined();
 
       // Access audit record is emitted
-      const auditTrail = retentionService.getAccessAuditHistory("voice_recording_audio", "audio-rec-101");
+      const auditTrail = retentionService.getAccessAuditHistory(
+        "voice_recording_audio",
+        "audio-rec-101",
+      );
       expect(auditTrail.length).toBe(1);
       expect(auditTrail[0]?.action).toBe("download");
       expect(auditTrail[0]?.operatorId).toBe("admin-audit-01");
@@ -590,7 +642,8 @@ describe("UV-EXEC-021 Data Retention, Access Audit, Versioning & Emergency Suspe
 
     it("allows verified provider that meets all compliance terms", () => {
       const policyService = new VoicePolicyService();
-      const verified = policyService.verifyProviderDataTerms("twm-telephony-v1");
+      const verified =
+        policyService.verifyProviderDataTerms("twm-telephony-v1");
       expect(verified.verified).toBe(true);
       expect(verified.trainingOptOutVerified).toBe(true);
       expect(verified.dataResidencyVerified).toBe(true);
@@ -598,117 +651,218 @@ describe("UV-EXEC-021 Data Retention, Access Audit, Versioning & Emergency Suspe
   });
 
   // ============================================================================
-  // Suite 8: Admission Kill Switch & In-Flight Preservation (kill_switch_pending_recovery_evidence)
+  // Suite 8: Durable DB-Authoritative Kill Switch & Cross-Replica Recovery
   // ============================================================================
-  describe("8. Admission Kill Switch & In-Flight Preservation (kill_switch_pending_recovery_evidence)", () => {
-    it("suspends new admissions when global kill switch is active, recording overflow for CTI billing reconciliation", async () => {
-      const policyService = new VoicePolicyService();
+  describe("8. Durable DB-Authoritative Kill Switch & Cross-Replica Recovery", () => {
+    function createDurableFlagDb() {
+      const flags = new Map<
+        string,
+        {
+          flag_key: string;
+          enabled: boolean;
+          description: string;
+          updated_at: Date;
+        }
+      >([
+        [
+          "voice.admissionStopped",
+          {
+            flag_key: "voice.admissionStopped",
+            enabled: false,
+            description: "seed-open",
+            updated_at: new Date(),
+          },
+        ],
+      ]);
+      const query = async (sql: string, values: unknown[] = []) => {
+        const text = sql.replace(/\s+/g, " ").trim();
+        if (text.startsWith("INSERT INTO admin.feature_flags")) {
+          const [flagKey, enabled, description] = values as [
+            string,
+            boolean,
+            string,
+          ];
+          const row = {
+            flag_key: flagKey,
+            enabled,
+            description,
+            updated_at: new Date(),
+          };
+          flags.set(flagKey, row);
+          return { rows: [row], rowCount: 1 };
+        }
+        if (text.includes("flag_key = $1 AND tenant_id IS NULL FOR SHARE")) {
+          const row = flags.get(String(values[0]));
+          return {
+            rows: row ? [{ enabled: row.enabled }] : [],
+            rowCount: row ? 1 : 0,
+          };
+        }
+        if (text.includes("flag_key = ANY($1::text[])")) {
+          const keys = (values[0] as string[]) ?? [];
+          const rows = keys
+            .map((key) => flags.get(key))
+            .filter((row): row is NonNullable<typeof row> => Boolean(row))
+            .map((row) => ({ flag_key: row.flag_key, enabled: row.enabled }));
+          return { rows, rowCount: rows.length };
+        }
+        if (text.includes("flag_key LIKE $2")) {
+          return { rows: Array.from(flags.values()), rowCount: flags.size };
+        }
+        throw new Error(`Unexpected SQL: ${text}`);
+      };
+      return { query, flags };
+    }
 
-      policyService.activateKillSwitch({
+    it("suspends and restores PBX admission and command mutations solely from durable DB state", async () => {
+      const db = createDurableFlagDb();
+      const replicaA = new VoicePolicyService();
+      const replicaB = new VoicePolicyService();
+
+      await replicaA.setKillSwitchDurable(db as never, {
         scope: "global",
+        active: true,
         reason: "Severe network latency on CTI trunk",
-        activatedBy: "ops-commander",
-        fallbackRoute: "backup_human_queue",
+        actorId: "ops-commander",
       });
 
-      const admission = await policyService.evaluateCallAdmission({
-        providerAccountId: "twm-acc-01",
-        providerCallId: "call-inbound-999",
-        dnis: "0800000123",
+      await expect(
+        replicaA.assertPbxAdmissionAllowed(db as never, {
+          brandId: "brand-alpha",
+          lineId: "line-1",
+          dnis: "0800000123",
+        }),
+      ).rejects.toMatchObject({
+        status: 503,
+        code: "VOICE_PBX_ADMISSION_STOPPED",
       });
 
-      expect(admission.admitted).toBe(false);
-      expect(admission.outcome).toBe("overflow");
-      expect(admission.reason).toBe("KILL_SWITCH_ACTIVE");
-      expect(admission.fallbackRoute).toBe("backup_human_queue");
-      expect(admission.admissionRecord.outcome).toBe("overflow");
-      expect(admission.admissionRecord.reason).toContain("Severe network latency");
-
-      // Deactivating restores admission
-      policyService.deactivateKillSwitch("global");
-      const admittedAfter = await policyService.evaluateCallAdmission({
-        providerAccountId: "twm-acc-01",
-        providerCallId: "call-inbound-1000",
-        dnis: "0800000123",
-      });
-      expect(admittedAfter.admitted).toBe(true);
-      expect(admittedAfter.outcome).toBe("admitted");
-    });
-
-    it("supports granular brand/language kill switches", async () => {
-      const policyService = new VoicePolicyService();
-
-      // Deactivate Hakka language due to TTS model degradation
-      policyService.activateKillSwitch({
-        scope: "language",
-        scopeId: "hakka",
-        reason: "Hakka TTS voice degradation under investigation",
-        activatedBy: "quality-team",
-        fallbackRoute: "transfer_hakka_agent",
+      await expect(
+        replicaB.assertCommandMutationAllowed(db as never, {
+          brandId: "brand-alpha",
+          lineId: "line-1",
+          dnis: "0800000123",
+        }),
+      ).rejects.toMatchObject({
+        status: 503,
+        code: "VOICE_COMMAND_MUTATION_STOPPED",
       });
 
-      // Mandarin admission succeeds
-      const mandarinAdmission = await policyService.evaluateCallAdmission({
-        providerAccountId: "twm-acc-01",
-        providerCallId: "call-cmn",
-        dnis: "0800000123",
-        language: "cmn",
-      });
-      expect(mandarinAdmission.admitted).toBe(true);
-
-      // Hakka admission triggers overflow to backup route
-      const hakkaAdmission = await policyService.evaluateCallAdmission({
-        providerAccountId: "twm-acc-01",
-        providerCallId: "call-hak",
-        dnis: "0800000123",
-        language: "hakka",
-      });
-      expect(hakkaAdmission.admitted).toBe(false);
-      expect(hakkaAdmission.outcome).toBe("overflow");
-      expect(hakkaAdmission.fallbackRoute).toBe("transfer_hakka_agent");
-    });
-
-    it("preserves in-flight sessions and pending command receipts even when admission kill switch is engaged", () => {
-      const policyService = new VoicePolicyService();
-
-      // Engage global kill switch
-      policyService.activateKillSwitch({
+      // Replica B clears -> Replica A immediately recovers without restart
+      await replicaB.setKillSwitchDurable(db as never, {
         scope: "global",
-        reason: "Emergency maintenance",
-        activatedBy: "platform-ops",
+        active: false,
+        reason: "CTI trunk recovered",
+        actorId: "ops-commander",
       });
 
-      // Simulated pending commands from active sessions
-      const inFlightCommands = [
-        {
-          commandId: "cmd-uuid-001",
-          voiceSessionId: "sess-001",
-          status: "pending",
-          orderId: null,
-          intentId: "intent-001",
-        },
-        {
-          commandId: "cmd-uuid-002",
-          voiceSessionId: "sess-002",
-          status: "succeeded",
-          orderId: "order-assigned-102",
-          intentId: "intent-002",
-        },
-      ];
+      await expect(
+        replicaA.assertPbxAdmissionAllowed(db as never, {
+          brandId: "brand-alpha",
+          lineId: "line-1",
+          dnis: "0800000123",
+        }),
+      ).resolves.toBeUndefined();
+      await expect(
+        replicaA.assertCommandMutationAllowed(db as never, {
+          brandId: "brand-alpha",
+          lineId: "line-1",
+          dnis: "0800000123",
+        }),
+      ).resolves.toBeUndefined();
+    });
 
-      // Reconciling pending commands completes successfully and is not dropped
-      const reconciled = policyService.reconcilePendingCommandsUnderKillSwitch(inFlightCommands);
+    it("enforces brand and line/DNIS isolation and rejects unsupported language scope", async () => {
+      const db = createDurableFlagDb();
+      const replicaA = new VoicePolicyService();
+      const replicaB = new VoicePolicyService();
 
-      expect(reconciled.length).toBe(2);
-      expect(reconciled[0]?.commandId).toBe("cmd-uuid-001");
-      expect(reconciled[0]?.reconciled).toBe(true);
-      expect(reconciled[0]?.status).toBe("succeeded");
-      expect(reconciled[0]?.orderId).toBeDefined();
+      await expect(
+        replicaA.setKillSwitchDurable(db as never, {
+          scope: "language",
+          scopeId: "hakka",
+          active: true,
+          reason: "Unsupported language scope",
+          actorId: "quality-team",
+        }),
+      ).rejects.toMatchObject({
+        status: 400,
+        code: "VOICE_KILL_SWITCH_SCOPE_NOT_RUNTIME_ENFORCED",
+      });
 
-      expect(reconciled[1]?.commandId).toBe("cmd-uuid-002");
-      expect(reconciled[1]?.reconciled).toBe(true);
-      expect(reconciled[1]?.status).toBe("succeeded");
-      expect(reconciled[1]?.orderId).toBe("order-assigned-102");
+      await replicaA.setKillSwitchDurable(db as never, {
+        scope: "brand",
+        scopeId: "brand-alpha",
+        active: true,
+        reason: "Brand alpha incident",
+        actorId: "ops-commander",
+      });
+      await expect(
+        replicaA.assertCommandMutationAllowed(db as never, {
+          brandId: "brand-alpha",
+          lineId: "line-1",
+          dnis: "0800000123",
+        }),
+      ).rejects.toMatchObject({ code: "VOICE_COMMAND_MUTATION_STOPPED" });
+      await expect(
+        replicaA.assertCommandMutationAllowed(db as never, {
+          brandId: "brand-beta",
+          lineId: "line-2",
+          dnis: "0800000456",
+        }),
+      ).resolves.toBeUndefined();
+
+      await replicaB.setKillSwitchDurable(db as never, {
+        scope: "brand",
+        scopeId: "brand-alpha",
+        active: false,
+        reason: "Brand alpha recovered",
+        actorId: "ops-commander",
+      });
+      await expect(
+        replicaA.assertCommandMutationAllowed(db as never, {
+          brandId: "brand-alpha",
+          lineId: "line-1",
+          dnis: "0800000123",
+        }),
+      ).resolves.toBeUndefined();
+
+      await replicaA.setKillSwitchDurable(db as never, {
+        scope: "line",
+        scopeId: "0800000123",
+        active: true,
+        reason: "DNIS maintenance",
+        actorId: "ops-commander",
+      });
+      await expect(
+        replicaA.assertCommandMutationAllowed(db as never, {
+          brandId: "brand-alpha",
+          lineId: "line-1",
+          dnis: "0800000123",
+        }),
+      ).rejects.toMatchObject({ code: "VOICE_COMMAND_MUTATION_STOPPED" });
+      await expect(
+        replicaA.assertCommandMutationAllowed(db as never, {
+          brandId: "brand-alpha",
+          lineId: "line-2",
+          dnis: "0800000456",
+        }),
+      ).resolves.toBeUndefined();
+    });
+
+    it("removes in-memory kill-switch APIs and fake reconcilePendingCommandsUnderKillSwitch", () => {
+      const policyService = new VoicePolicyService() as unknown as Record<
+        string,
+        unknown
+      >;
+      expect(policyService.activateKillSwitch).toBeUndefined();
+      expect(policyService.deactivateKillSwitch).toBeUndefined();
+      expect(policyService.isKillSwitchActive).toBeUndefined();
+      expect(policyService.syncScopedKillSwitchesDurable).toBeUndefined();
+      expect(policyService.evaluateCallAdmission).toBeUndefined();
+      expect(
+        policyService.reconcilePendingCommandsUnderKillSwitch,
+      ).toBeUndefined();
     });
   });
 });

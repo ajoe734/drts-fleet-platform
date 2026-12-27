@@ -73,6 +73,21 @@ function validateCsrfAndOrigin(request: NextRequest): NextResponse | null {
   return null;
 }
 
+/** The only codes a failure page receives; each app explains them in the
+ * reader's language. */
+type LoginFailureCode =
+  | "AUTH_LOGIN_CANCELLED"
+  | "AUTH_LOGIN_FAILED"
+  | "AUTH_STATE_EXPIRED"
+  | "AUTH_STATE_MISMATCH"
+  | "AUTH_CALLBACK_UNAVAILABLE"
+  | "AUTH_SESSION_EXCHANGE_DENIED";
+
+/** An outage or a rate limit says nothing about the account or invitation. */
+function isRefusal(status: number): boolean {
+  return status >= 400 && status < 500 && status !== 429;
+}
+
 async function getAuth(
   request: NextRequest,
   context: { params: Promise<{ auth: string[] }> },
@@ -80,6 +95,17 @@ async function getAuth(
 ) {
   const { auth = [] } = await context.params;
   const actionPath = auth.join("/");
+  // A person is looking at a failed login, so it goes back to the host's own
+  // failure page. Only one of our codes travels: never the authorization code,
+  // state, invitation token or anything the API or provider said.
+  const failToLogin = (errorCode: LoginFailureCode) => {
+    const loginUrl = new URL(loginFailurePath, resolveBrowserOrigin(request));
+    loginUrl.searchParams.set("error", errorCode);
+    const failure = NextResponse.redirect(loginUrl);
+    failure.headers.set("Referrer-Policy", "no-referrer");
+    failure.headers.set("Cache-Control", "no-store");
+    return failure;
+  };
 
   // 1. /api/auth/tenant/login or /api/auth/login
   if (actionPath === "tenant/login" || actionPath === "login") {
@@ -131,14 +157,15 @@ async function getAuth(
         typeof stateToken !== "string" ||
         stateToken.trim().length === 0
       ) {
-        return NextResponse.json(
-          {
-            error: data?.error?.code || "AUTH_LOGIN_FAILED",
-            message:
-              data?.error?.message ||
-              "Could not generate tenant login URL or missing API-issued state token",
-          },
-          { status: res.status && res.status >= 400 ? res.status : 500 },
+        if (!isRefusal(res.status)) {
+          return failToLogin("AUTH_CALLBACK_UNAVAILABLE");
+        }
+        // The exchange-denied text also covers an invitation that no longer
+        // works; without an invitation there is no account to refuse yet.
+        return failToLogin(
+          invitationToken
+            ? "AUTH_SESSION_EXCHANGE_DENIED"
+            : "AUTH_LOGIN_FAILED",
         );
       }
 
@@ -158,17 +185,8 @@ async function getAuth(
         getOidcStateCookieOptions(isSecure),
       );
       return redirectRes;
-    } catch (error) {
-      return NextResponse.json(
-        {
-          error: "AUTH_LOGIN_UNAVAILABLE",
-          message:
-            error instanceof Error
-              ? error.message
-              : "Upstream authentication service unavailable",
-        },
-        { status: 503 },
-      );
+    } catch {
+      return failToLogin("AUTH_CALLBACK_UNAVAILABLE");
     }
   }
 
@@ -180,61 +198,35 @@ async function getAuth(
       TENANT_OIDC_STATE_COOKIE_NAME,
     )?.value;
 
+    // The attempt is over either way, so its state cookie goes too.
+    const failCallback = (errorCode: LoginFailureCode) => {
+      const failure = failToLogin(errorCode);
+      failure.cookies.set(TENANT_OIDC_STATE_COOKIE_NAME, "", {
+        ...getOidcStateCookieOptions(isSecureEnvironment(request)),
+        maxAge: 0,
+        expires: new Date(0),
+      });
+      return failure;
+    };
+
     if (!code) {
-      return NextResponse.json(
-        {
-          error: "AUTH_SESSION_EXCHANGE_DENIED",
-          message:
-            "Authorization code is required in callback query parameters.",
-        },
-        { status: 400 },
-      );
-    }
-
-    if (!state) {
-      return NextResponse.json(
-        {
-          error: "AUTH_SESSION_EXCHANGE_DENIED",
-          message:
-            "Authorization state is required in callback query parameters.",
-        },
-        { status: 400 },
-      );
-    }
-
-    if (!stateCookie) {
-      return NextResponse.json(
-        {
-          error: "AUTH_SESSION_EXCHANGE_DENIED",
-          message:
-            "OIDC state cookie missing or expired. Managed HttpOnly BFF state boundary enforced.",
-        },
-        { status: 400 },
+      return failCallback(
+        request.nextUrl.searchParams.get("error") === "access_denied"
+          ? "AUTH_LOGIN_CANCELLED"
+          : "AUTH_LOGIN_FAILED",
       );
     }
 
     const statePayload = decodeStateEnvelope(stateCookie);
-    if (!statePayload || !statePayload.stateToken) {
-      return NextResponse.json(
-        {
-          error: "AUTH_SESSION_EXCHANGE_DENIED",
-          message: "OIDC state envelope is invalid or expired.",
-        },
-        { status: 400 },
-      );
+    if (!state || !statePayload) {
+      return failCallback("AUTH_STATE_EXPIRED");
     }
 
     const { stateToken, returnUrl, codeVerifier } = statePayload;
     const expectedState = statePayload.state || stateToken;
 
     if (state !== expectedState && state !== stateToken) {
-      const loginUrl = new URL(loginFailurePath, resolveBrowserOrigin(request));
-      loginUrl.searchParams.set("error", "AUTH_STATE_MISMATCH");
-      loginUrl.searchParams.set(
-        "message",
-        "State token does not match authorization state",
-      );
-      return NextResponse.redirect(loginUrl);
+      return failCallback("AUTH_STATE_MISMATCH");
     }
 
     const callbackUrl = `${resolveBrowserOrigin(request)}/api/auth/tenant/callback`;
@@ -267,12 +259,10 @@ async function getAuth(
         payload?.session_token ?? payload?.access_token ?? payload?.token;
 
       if (!exchangeRes.ok || !accessToken) {
-        return NextResponse.json(
-          {
-            error: data?.error?.code || "AUTH_SESSION_EXCHANGE_DENIED",
-            message: data?.error?.message || "OIDC session exchange failed",
-          },
-          { status: exchangeRes.status || 400 },
+        return failCallback(
+          isRefusal(exchangeRes.status)
+            ? "AUTH_SESSION_EXCHANGE_DENIED"
+            : "AUTH_CALLBACK_UNAVAILABLE",
         );
       }
 
@@ -306,17 +296,8 @@ async function getAuth(
       });
 
       return response;
-    } catch (error) {
-      return NextResponse.json(
-        {
-          error: "AUTH_CALLBACK_UNAVAILABLE",
-          message:
-            error instanceof Error
-              ? error.message
-              : "Authentication callback service unavailable",
-        },
-        { status: 503 },
-      );
+    } catch {
+      return failCallback("AUTH_CALLBACK_UNAVAILABLE");
     }
   }
 
@@ -397,8 +378,7 @@ async function postAuth(
       typeof body?.invitationToken === "string"
         ? body.invitationToken.trim()
         : "";
-    const password =
-      typeof body?.password === "string" ? body.password : "";
+    const password = typeof body?.password === "string" ? body.password : "";
     if (!invitationToken || invitationToken.length > 512 || !password) {
       return NextResponse.json(
         {
@@ -458,7 +438,11 @@ async function postAuth(
   // 0e. /api/auth/sessions/:sid/revoke (self-service, not realm-prefixed)
   const revokeMatch = actionPath.match(/^sessions\/([^/]+)\/revoke$/);
   if (revokeMatch && revokeMatch[1]) {
-    return handleRevokeSession(request, revokeMatch[1], tenantCredentialConfig());
+    return handleRevokeSession(
+      request,
+      revokeMatch[1],
+      tenantCredentialConfig(),
+    );
   }
 
   // 1. /api/auth/logout

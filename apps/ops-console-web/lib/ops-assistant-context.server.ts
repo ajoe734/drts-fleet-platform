@@ -8,7 +8,6 @@
 
 import type { IdentityContext, UiHealthEnvelope } from "@drts/contracts";
 import { resolveRuntimeHealth } from "@drts/ui-web";
-import { getServerOpsClient } from "./api-client.server";
 import type { OpsAssistantIdentity } from "../components/ops-assistant/context-envelope";
 
 export const UNVERIFIED_HEALTH_IMPACT = "health_not_yet_checked";
@@ -53,23 +52,23 @@ function bootstrapIdentity(): OpsAssistantIdentity {
 }
 
 /**
- * Resolve the §5 identity slice from the live identity context, falling back to
- * the bootstrap identity on any failure.
+ * Map an already-fetched `IdentityContext` into the §5 assistant identity
+ * slice, falling back to the bootstrap identity when no authenticated
+ * identity is available.
  */
-export async function resolveOpsAssistantIdentity(): Promise<OpsAssistantIdentity> {
+export function resolveOpsAssistantIdentity(
+  identity?: Pick<IdentityContext, "actorType" | "realm" | "tenantId"> | null,
+): OpsAssistantIdentity {
   const env = resolveEnv();
-  try {
-    const client = await getServerOpsClient();
-    const identity = (await client.getIdentityContext()) as IdentityContext;
-    return {
-      actorType: identity.actorType,
-      realm: identity.realm,
-      ...(identity.tenantId ? { tenant: identity.tenantId } : {}),
-      env,
-    };
-  } catch {
+  if (!identity || !identity.actorType || !identity.realm) {
     return bootstrapIdentity();
   }
+  return {
+    actorType: identity.actorType,
+    realm: identity.realm,
+    ...(identity.tenantId ? { tenant: identity.tenantId } : {}),
+    env,
+  };
 }
 
 /**

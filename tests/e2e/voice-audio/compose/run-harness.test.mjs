@@ -3,7 +3,14 @@
 // selection, request preflight, pins and lifecycle are the real modules.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -911,6 +918,7 @@ const argv = (changes = {}) =>
 
 function cli(args, path = entry) {
   const ran = spawnSync(process.execPath, [path, ...args], {
+    env: {},
     encoding: "utf8",
     timeout: 20_000,
   });
@@ -921,7 +929,7 @@ const drifted = json("drifted.json", { ...control, checkoutSha: otherSha });
 const garbled = join(scratch, "garbled.json");
 writeFileSync(garbled, `{"password": "${SECRET}`);
 const commands = [
-  ["no real stage is wired yet", argv(), "missing_stage"],
+  ["an empty scope", argv({ scope: json("empty.json", {}) }), "invalid_scope"],
   ["another checkout", argv({ control: drifted }), "candidate_mismatch"],
   ["a live profile", argv({ profile: LIVE }), "live_not_authorized"],
   ["no arguments", [], "invalid_request"],
@@ -941,12 +949,100 @@ for (const [name, args, reason] of commands) {
   });
 }
 
+// Loaded into run.mjs before its own modules. Every way to start a process, to
+// reach a database or to open a port is reported instead of carried out.
+const guard = `data:text/javascript,${encodeURIComponent(`
+  import childProcess from "node:child_process";
+  import { writeSync } from "node:fs";
+  import { syncBuiltinESMExports } from "node:module";
+  import net from "node:net";
+  const refuse = (name) => () => {
+    writeSync(2, "STARTED " + name + "\\n");
+    throw new Error("refused by the test");
+  };
+  for (const name of ["exec", "execFile", "execFileSync", "execSync", "fork", "spawn", "spawnSync"])
+    childProcess[name] = refuse(name);
+  net.Socket.prototype.connect = refuse("connect");
+  net.Server.prototype.listen = refuse("listen");
+  syncBuiltinESMExports();
+`)}`;
+const isolated = new URL("isolated-wiring.mjs", import.meta.url).href;
+
+test("a wired request refuses a shared host network before any process or socket", () => {
+  const work = join(scratch, "work");
+  const logs = join(scratch, "logs");
+  for (const path of [work, logs]) mkdirSync(path);
+  const digestRef = `127.0.0.1:5000/image@sha256:${id("image")}`;
+  const ran = spawnSync(
+    process.execPath,
+    ["--import", guard, entry, ...argv()],
+    {
+      encoding: "utf8",
+      timeout: 20_000,
+      // The isolation check must run before the first real dependency.
+      env: {
+        ...process.env,
+        VOICE_AUDIO_HOSTED_PG: "1",
+        VOICE_AUDIO_PG_CONTROL_URL:
+          "postgresql://postgres:hunter2@127.0.0.1:5432/voice_audio_control",
+        VOICE_COMPOSE_API_IMAGE: digestRef,
+        VOICE_COMPOSE_WORKER_IMAGE: digestRef,
+        VOICE_COMPOSE_PBX_IMAGE: digestRef,
+        VOICE_COMPOSE_PBX_PACKAGE: controlFile,
+        VOICE_COMPOSE_NETWORK: "host",
+        VOICE_COMPOSE_WORK: work,
+        VOICE_COMPOSE_LOGS: logs,
+      },
+    },
+  );
+  assert.equal(ran.status, EXIT_CODES.failed);
+  const report = JSON.parse(ran.stdout);
+  assert.equal(report.firstFailure.phase, "acquire");
+  assert.equal(report.firstFailure.stageId, "api_db");
+  assert.equal(report.firstFailure.error.code, "api_db_env_failed");
+  assertNoLiveCredit(report);
+  assert.deepEqual(
+    report.stages.map((s) => s.status),
+    ["failed", "skipped", "skipped", "skipped"],
+  );
+  assert.deepEqual(report.cleanup, []);
+  assert.doesNotMatch(ran.stderr, /STARTED /u);
+  assert.ok(!(ran.stdout + ran.stderr).includes("hunter2"));
+  assert.deepEqual([...readdirSync(work), ...readdirSync(logs)], []);
+});
+
+test("the guard of the test above sees every start that the wiring can make", () => {
+  const code = `
+    import { isolatedSystem as system } from ${JSON.stringify(isolated)};
+    import { connect } from "node:net";
+    for (const start of [
+      () => system.spawn("docker", []),
+      () => system.command("docker", []),
+      () => system.commandSync("docker", []),
+      () => system.claimPort(18080),
+      () => connect(5432, "127.0.0.1"),
+    ]) try { await start(); } catch {}
+  `;
+  const ran = spawnSync(
+    process.execPath,
+    ["--import", guard, "--input-type=module", "--eval", code],
+    { encoding: "utf8", timeout: 20_000 },
+  );
+  assert.deepEqual(ran.stderr.match(/STARTED \w+/gu), [
+    "STARTED spawn",
+    "STARTED execFile",
+    "STARTED execFileSync",
+    "STARTED listen",
+    "STARTED connect",
+  ]);
+});
+
 test("run.mjs still runs when it is started through a symlink", () => {
   const link = join(scratch, "linked-run.mjs");
   symlinkSync(entry, link);
   const { status, report } = cli(argv(), link);
-  assert.equal(status, EXIT_CODES.blocked);
-  assert.equal(report.firstFailure.reason, "missing_stage");
+  assert.equal(status, EXIT_CODES.failed);
+  assert.equal(report.firstFailure.error.code, "api_db_env_failed");
 });
 
 // A child process that imports run.mjs and supplies simulated resources. The
@@ -976,7 +1072,12 @@ function child(driveCall) {
   const ran = spawn(
     process.execPath,
     ["--input-type=module", "--eval", script],
-    { stdio: ["ignore", "pipe", "pipe"], timeout: 20_000 },
+    {
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 20_000,
+      // Node warns that infra/gcp/voice-pbx has no module type of its own.
+      env: { ...process.env, NODE_NO_WARNINGS: "1" },
+    },
   );
   ran.stdout.setEncoding("utf8");
   ran.stderr.setEncoding("utf8");

@@ -134,7 +134,7 @@ describe("RegulatoryRegistryService", () => {
       contractType: "service_fleet_contract",
       serviceScope: "standard_taxi",
       startAt: "2026-01-01T00:00:00.000Z",
-      endAt: "2026-12-31T23:59:59.000Z",
+      endAt: "2036-12-31T23:59:59.000Z",
     });
     await service.activateContract(contract.contractId, {
       approvedBy: "platform-admin-demo-002",
@@ -148,7 +148,7 @@ describe("RegulatoryRegistryService", () => {
       insurerName: "Demo Insurance",
       coverageAmount: 3000000,
       startAt: "2026-01-01T00:00:00.000Z",
-      endAt: "2026-12-31T23:59:59.000Z",
+      endAt: "2036-12-31T23:59:59.000Z",
     });
     await service.activateInsurancePolicy(policy.policyId, {
       activatedAt: "2026-01-01T00:00:00.000Z",
@@ -270,7 +270,7 @@ describe("RegulatoryRegistryService", () => {
       contractType: "service_fleet_contract",
       serviceScope: "standard_taxi",
       startAt: "2026-01-01T00:00:00.000Z",
-      endAt: "2026-12-31T23:59:59.000Z",
+      endAt: "2036-12-31T23:59:59.000Z",
     });
     await service.activateContract(contract.contractId, {
       approvedAt: "2026-01-01T00:00:00.000Z",

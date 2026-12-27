@@ -15,7 +15,6 @@ const ports = vi.hoisted(() => ({
   getPlatformPresence: vi.fn(),
   listShifts: vi.fn(),
   listUnifiedDriverTasks: vi.fn(),
-  getFeatureFlags: vi.fn(),
   getIdentityContext: vi.fn(),
   isFeatureEnabled: vi.fn(),
   storage: new Map<string, string>(),
@@ -102,7 +101,6 @@ vi.mock("@/lib/api-client", () => ({
     error instanceof Error ? error.message : "Registration failed",
   getDriverAuthState: () => "provisioned",
   getDriverClient: () => ({
-    getFeatureFlags: ports.getFeatureFlags,
     getIdentityContext: ports.getIdentityContext,
     listUnifiedDriverTasks: ports.listUnifiedDriverTasks,
     listDriverTasks: async () => [],
@@ -339,7 +337,6 @@ describe("OnboardingScreen platform readiness, 7 binding states, and bindable em
     ports.getPlatformPresence.mockReset();
     ports.listShifts.mockReset();
     ports.listUnifiedDriverTasks.mockReset();
-    ports.getFeatureFlags.mockReset();
     ports.getIdentityContext.mockReset();
     ports.isFeatureEnabled.mockReset();
     ports.storage.clear();
@@ -348,7 +345,6 @@ describe("OnboardingScreen platform readiness, 7 binding states, and bindable em
     setDriverLocaleOwner(ports.driverId);
     commitDriverLocale("zh-TW", ports.driverId);
 
-    ports.getFeatureFlags.mockResolvedValue({ "driver-app.shift": true });
     ports.getIdentityContext.mockResolvedValue({ driverId: ports.driverId });
     ports.listUnifiedDriverTasks.mockResolvedValue([]);
     ports.isFeatureEnabled.mockResolvedValue(true);

@@ -62,6 +62,12 @@ interface CreatedBooking {
     playbackSequence: number;
     armedAtInputEpoch?: number;
     sourceUtteranceRefs: string[];
+    /** Catalog revisions read when the summary was presented. The model's own
+     * prepare_booking does not store them in the proposal as D1's probe does. */
+    catalog?: {
+      runtimePolicyUpdatedAt: string;
+      serviceProductUpdatedAt: string;
+    };
     proposal: Pick<
       VoiceProposalRecord,
       | "proposalId"
@@ -91,6 +97,17 @@ interface CreatedBooking {
       occurredAt: string;
       payload: unknown;
     };
+  };
+  /** An ordinary caller hangup without a handoff. The API records the end of
+   * the carrier leg but leaves the session open, so only the recorder's own
+   * closure starts finalize_recording. Mutually exclusive with `close`. */
+  recorderClose?: {
+    voiceSessionId: string;
+    pbxCarrierLegId: string;
+    recordingId: string;
+    /** End of the captured media, observed at the recording source. */
+    endedAt: string;
+    endMs: number;
   };
 }
 
@@ -227,11 +244,35 @@ function isLegacyProposal(proposal: VoiceProposalRecord) {
   );
 }
 
-function verifyRequirements(
+/** The two catalog revisions the order must have been qualified against.
+ * D1's probe stores them in its own proposal. The production tool does not, so
+ * its caller must have read them from the database at presentation. */
+function confirmedCatalog(
+  payload: VoiceProposalRecord["payload"],
+  observed: NonNullable<CreatedBooking["presentation"]>["catalog"],
+) {
+  const { runtimePolicyUpdatedAt, serviceProductUpdatedAt } = payload;
+  const stored = { runtimePolicyUpdatedAt, serviceProductUpdatedAt };
+  if (
+    runtimePolicyUpdatedAt === undefined &&
+    serviceProductUpdatedAt === undefined
+  ) {
+    requireState(observed, "Missing catalog revisions for the booking");
+    return observed;
+  }
+  requireState(
+    !observed || isDeepStrictEqual(observed, stored),
+    "Observed catalog revisions differ from the confirmed proposal",
+  );
+  return stored;
+}
+
+export function verifyRequirements(
   order: OwnedOrderRecord,
   proposal: VoiceProposalRecord,
   assertedCaller: string | null,
   originalCaller?: string,
+  catalog?: NonNullable<CreatedBooking["presentation"]>["catalog"],
 ) {
   // The active assignment and task can both inherit a corrupted order.
   // Validate the stored shape and eligibility before checking the defaults
@@ -244,7 +285,8 @@ function verifyRequirements(
     // qualifyResolved issues a fresh UUID and binds both catalog revisions.
     // The original presentation pins the scope and revisions independently.
     const q = order.bookingQualification;
-    const { runtimePolicyUpdatedAt, serviceProductUpdatedAt } = payload;
+    const { runtimePolicyUpdatedAt, serviceProductUpdatedAt } =
+      confirmedCatalog(payload, catalog);
     requireState(
       q &&
         Number.isSafeInteger(q.scopeVersion) &&
@@ -738,7 +780,11 @@ export async function readHangup(
     orderId,
     recordingWorkId,
     close,
-  }: Pick<CreatedBooking, "intentId" | "orderId" | "recordingWorkId" | "close">,
+    recorderClose,
+  }: Pick<
+    CreatedBooking,
+    "intentId" | "orderId" | "recordingWorkId" | "close" | "recorderClose"
+  >,
   voice: VoiceBookingRepository,
 ) {
   const { voiceSessionId, callId } = session;
@@ -775,7 +821,9 @@ export async function readHangup(
     );
   }
   const finalizations = work.filter((row) => row.work_id !== recordingWorkId);
-  if (!close) {
+  requireState(!close || !recorderClose, "Expected one kind of closure");
+  const observed = close ?? recorderClose;
+  if (!observed) {
     requireState(
       session.dialogState !== "closed" &&
         !events.length &&
@@ -786,24 +834,33 @@ export async function readHangup(
   }
 
   const event = events[0];
-  const expected = close.closeEvent;
+  const expected = close?.closeEvent;
   requireState(
-    close.voiceSessionId === voiceSessionId &&
-      session.dialogState === "closed" &&
-      session.mediaState === "ended" &&
-      session.lastAppliedControlSequence === expected.sequence &&
-      events.length === 1 &&
-      event?.event_id &&
-      event.provider_account_id === session.providerAccountId &&
-      event.leg_id === close.pbxCarrierLegId &&
-      event.source === expected.source &&
-      event.source_event_id === expected.sourceEventId &&
-      event.event_type === expected.eventType &&
-      event.sequence === String(expected.sequence) &&
-      event.occurred_at.toISOString() === expected.occurredAt &&
-      isDeepStrictEqual(event.payload, expected.payload),
-    "Expected one matching durable close event",
+    observed.voiceSessionId === voiceSessionId,
+    "Expected the closure of this session",
   );
+  if (!close || !expected)
+    requireState(
+      session.dialogState !== "closed" && !events.length,
+      "Expected an ordinary hangup without a session closure",
+    );
+  else
+    requireState(
+      session.dialogState === "closed" &&
+        session.mediaState === "ended" &&
+        session.lastAppliedControlSequence === expected.sequence &&
+        events.length === 1 &&
+        event?.event_id &&
+        event.provider_account_id === session.providerAccountId &&
+        event.leg_id === close.pbxCarrierLegId &&
+        event.source === expected.source &&
+        event.source_event_id === expected.sourceEventId &&
+        event.event_type === expected.eventType &&
+        event.sequence === String(expected.sequence) &&
+        event.occurred_at.toISOString() === expected.occurredAt &&
+        isDeepStrictEqual(event.payload, expected.payload),
+      "Expected one matching durable close event",
+    );
   const item = finalizations[0];
   // The close producer uses one context for the whole call. Its first
   // order can differ from the booking whose receipt we just verified.
@@ -844,43 +901,48 @@ export async function readHangup(
   const scope = {
     brandId,
     callId,
-    recordingId: close.recordingId,
-    legId: close.pbxCarrierLegId,
+    recordingId: observed.recordingId,
+    legId: observed.pbxCarrierLegId,
   };
   requireState(
-    typeof close.recordingId === "string" &&
-      close.recordingId.trim() &&
-      (!closure ||
-        (closures.length === 1 &&
+    typeof observed.recordingId === "string" &&
+      observed.recordingId.trim() &&
+      (closure
+        ? closures.length === 1 &&
           closure.eventKey === "closure" &&
-          isDeepStrictEqual(closure.scope, scope))),
+          isDeepStrictEqual(closure.scope, scope) &&
+          (!recorderClose ||
+            (closure.payload.endedAt === recorderClose.endedAt &&
+              closure.payload.endMs === recorderClose.endMs))
+        : !recorderClose),
     "Expected one matching recording closure",
   );
-  const sessionPayload = {
+  const sessionPayload = expected && {
     voiceSessionId,
     callId,
     brandId,
     linkedOrderId: context.linkedOrderId,
-    recordingId: close.recordingId,
+    recordingId: observed.recordingId,
     closedAt: expected.occurredAt,
   };
   // Both PBX handoff close paths omit the recorder ID. Only a matching
   // journal closure can resolve the explicit null in the original work.
   const handoffClose =
-    expected.sourceEventId === `session-close:${voiceSessionId}` &&
+    expected?.sourceEventId === `session-close:${voiceSessionId}` &&
     expected.eventType === "call.ended" &&
     ((expected.source === "media_worker" && expected.payload === null) ||
       (expected.source === "pbx_handoff" &&
         session.providerCallId &&
         isDeepStrictEqual(expected.payload, {
           carrierChannelId: session.providerCallId,
-          carrierLegId: close.pbxCarrierLegId,
+          carrierLegId: observed.pbxCarrierLegId,
         })));
   const sessionFirst =
-    isDeepStrictEqual(payload, sessionPayload) ||
-    (closure &&
-      handoffClose &&
-      isDeepStrictEqual(payload, { ...sessionPayload, recordingId: null }));
+    sessionPayload &&
+    (isDeepStrictEqual(payload, sessionPayload) ||
+      (closure &&
+        handoffClose &&
+        isDeepStrictEqual(payload, { ...sessionPayload, recordingId: null })));
   const recorderFirst =
     closure && isDeepStrictEqual(payload, { ...scope, voiceSessionId });
   requireState(
@@ -897,8 +959,8 @@ export async function readHangup(
       session.sessionVersion > 0 &&
       (session.recordingState === "finalizing" ||
         session.recordingState === "finalized") &&
-      (item.status === "pending" ||
-        item.status === "leased" ||
+      ((!recorderClose &&
+        (item.status === "pending" || item.status === "leased")) ||
         (item.status === "completed" &&
           closure &&
           session.recordingState === "finalized")),
@@ -909,10 +971,11 @@ export async function readHangup(
     recordingState: session.recordingState,
     completion:
       item.status === "completed"
-        ? await readCompletion(tx, item, callId, close.recordingId)
+        ? await readCompletion(tx, item, callId, observed.recordingId)
         : null,
-    eventId: event.event_id,
-    sourceEventId: event.source_event_id,
+    // Null only when the recorder alone closed the call.
+    eventId: event?.event_id ?? null,
+    sourceEventId: event?.source_event_id ?? null,
     workId: item.work_id,
     dedupeKey: item.dedupe_key,
     workPayloadSha256: computePayloadHash(payload),
@@ -1087,6 +1150,7 @@ export function bindVoiceAudioReadback(
           proposal,
           await sessions.findAssertedCallerPhone(session.voiceSessionId),
           input.presentation?.assertedCallerPhone,
+          input.presentation?.catalog,
         );
         const qualificationSha256 = verifyQualification(
           order,

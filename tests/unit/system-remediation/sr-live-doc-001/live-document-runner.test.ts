@@ -53,6 +53,17 @@ import {
   verifySessionRole,
 } from "../../../../apps/bank-console-web/lib/session";
 import {
+  liveOrigin,
+  MailboxHelperError,
+} from "../../../e2e/agency-portal-business/shared-dev-password-journey-live";
+import {
+  SECOND_TENANT_ID,
+  SECOND_TENANT_MEMBER,
+  SECOND_TENANT_SESSION_ENV,
+  SECOND_TENANT_SPEC,
+  runSecondTenantCommand,
+} from "../../../e2e/shared-dev-second-tenant/second-tenant-session";
+import {
   assertRejectedResponse,
   BANK_LOGIN_ROLES,
   BANK_LOGIN_SOURCES,
@@ -1587,6 +1598,16 @@ describe(
           "test-report.json",
           JSON.stringify({ failureMessages: [leak], success: true }),
         );
+        const secondTenantDir = join(
+          root,
+          ".artifacts/shared-dev-second-tenant",
+        );
+        mkdirSync(secondTenantDir, { recursive: true });
+        for (const name of ["receipt.json", "cleanup.json"])
+          writeFileSync(
+            join(secondTenantDir, name),
+            JSON.stringify({ note: token }),
+          );
         const result = await recordStep({
           [TENANT_SESSION_ENV_KEY]: token,
           TENANT_SESSION_OUTCOME: "success",
@@ -1601,13 +1622,21 @@ describe(
         )
           .trim()
           .split("\n")
-          .map((path) => path.trim().split("/").pop()!);
-        expect(readdirSync(evidenceDir()).sort()).toEqual([...uploaded].sort());
-        for (const name of uploaded)
+          .map((entry) => entry.trim());
+        const evidenceUploaded = uploaded
+          .filter((entry) =>
+            entry.startsWith(".artifacts/live-document-acceptance/"),
+          )
+          .map((entry) => entry.split("/").pop()!);
+        expect(readdirSync(evidenceDir()).sort()).toEqual(
+          [...evidenceUploaded].sort(),
+        );
+        for (const relPath of uploaded) {
           expect(
-            readFileSync(join(evidenceDir(), name), "utf8"),
-            name,
+            readFileSync(join(root, relPath), "utf8"),
+            relPath,
           ).not.toContain(token);
+        }
         const report = JSON.parse(
           readFileSync(join(evidenceDir(), "test-report.json"), "utf8"),
         );
@@ -1663,9 +1692,8 @@ describe(
     it("wires the session into the workflow without a stored tenant cookie", () => {
       expect(workflowText).not.toMatch(/SESSION_COOKIE_TENANT\b/);
       const crossTenant = "SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT";
-      expect(acceptance.env[crossTenant]).toBe(
-        `\${{ secrets.${crossTenant} }}`,
-      );
+      expect(workflowText).not.toContain(`secrets.${crossTenant}`);
+      expect(acceptance.env).not.toHaveProperty(crossTenant);
 
       const mint = step("id_token_tenant_session");
       const session = step("tenant_session");
@@ -2750,14 +2778,24 @@ describe(
       )
         .trim()
         .split("\n")
-        .map((path) => path.trim().split("/").pop()!);
-      expect(readdirSync(evidenceDir()).sort()).toEqual([...uploaded].sort());
-      for (const name of uploaded) {
-        const content = readFileSync(join(evidenceDir(), name), "utf8");
+        .map((entry) => entry.trim());
+      const evidenceUploaded = uploaded
+        .filter((entry) =>
+          entry.startsWith(".artifacts/live-document-acceptance/"),
+        )
+        .map((entry) => entry.split("/").pop()!);
+      expect(readdirSync(evidenceDir()).sort()).toEqual(
+        [...evidenceUploaded].sort(),
+      );
+      for (const relPath of uploaded) {
+        if (!existsSync(join(root, relPath))) continue;
+        const content = readFileSync(join(root, relPath), "utf8");
         for (const secret of [...forms, idToken])
-          expect(content, name).not.toContain(secret);
-        if (name !== "run-status.json")
-          expect(content.match(/leak \[REDACTED\] end/g), name).toHaveLength(7);
+          expect(content, relPath).not.toContain(secret);
+        if (relPath !== ".artifacts/live-document-acceptance/run-status.json")
+          expect(content.match(/leak \[REDACTED\] end/g), relPath).toHaveLength(
+            7,
+          );
       }
       expect(
         JSON.parse(
@@ -2803,3 +2841,553 @@ describe(
     });
   },
 );
+
+describe("SR-LIVE-DOC-001-DEV-7: second-tenant temporary login in live mode", () => {
+  it("supplies the cross-tenant session via second-tenant-session.ts instead of a GitHub secret", () => {
+    const missingWithoutWrapper = listMissingLiveInputs({
+      [TENANT_SESSION_ENV_KEY]: "header.payload.tenant",
+      SR_LIVE_DOC_LIVE_SESSION_COOKIE: "bank_finance:acme.sig",
+      SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER:
+        "bank_ops_viewer:acme.sig",
+      SR_LIVE_DOC_LIVE_API_ORIGIN: "https://api.example.invalid",
+      SR_LIVE_DOC_LIVE_TENANT_CONSOLE_ORIGIN: "https://tenant.example.invalid",
+      SR_LIVE_DOC_LIVE_PLATFORM_ADMIN_ORIGIN: "https://admin.example.invalid",
+      SR_LIVE_DOC_LIVE_EXPIRED_INVOICE_PATH: "/invoice",
+      SR_LIVE_DOC_LIVE_PLACARD_PATH: "/placard",
+      SR_LIVE_DOC_LIVE_REPORT_PATH: "/report",
+    });
+    expect(missingWithoutWrapper).toEqual([
+      "SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT",
+    ]);
+
+    expect(workflowText).not.toContain(
+      "secrets.SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT",
+    );
+    expect(acceptance.env).not.toHaveProperty(
+      "SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT",
+    );
+    const harness = step("harness");
+    expect(harness.run).toContain(
+      "tests/e2e/shared-dev-second-tenant/second-tenant-session.ts",
+    );
+    expect(harness.run).toContain("run --");
+    expect(harness.run).toMatch(
+      /second-tenant-session\.ts[\s\S]*run -- "\$\{vitest_cmd\[@\]\}"[\s\S]*\|\s*tee -a/,
+    );
+    expect(harness.env).toMatchObject({
+      EXPECTED_RUNTIME_SHA:
+        "${{ github.event.inputs.candidate_sha || github.sha }}",
+      SECOND_TENANT_API_ID_TOKEN:
+        "${{ steps.id_token_second_tenant_api.outputs.id_token }}",
+      SECOND_TENANT_ADMIN_ID_TOKEN:
+        "${{ steps.id_token_second_tenant_admin.outputs.id_token }}",
+      SECOND_TENANT_TIME_LIMIT_SECONDS: "480",
+    });
+  });
+
+  it("mints dedicated API and platform-admin ID tokens matching liveOrigin without exporting them to GITHUB_ENV", () => {
+    const apiMint = step("id_token_second_tenant_api");
+    const adminMint = step("id_token_second_tenant_admin");
+    expect(apiMint.if).toBe(
+      "${{ github.event.inputs.live_target_origin != '' }}",
+    );
+    expect(adminMint.if).toBe(
+      "${{ github.event.inputs.live_target_origin != '' }}",
+    );
+    expect(apiMint.with).toMatchObject({
+      token_format: "id_token",
+      id_token_audience: liveOrigin("api"),
+      create_credentials_file: false,
+      export_environment_variables: false,
+    });
+    expect(adminMint.with).toMatchObject({
+      token_format: "id_token",
+      id_token_audience: liveOrigin("admin"),
+      create_credentials_file: false,
+      export_environment_variables: false,
+    });
+    const inject = step("Inject ID tokens into environment");
+    expect(inject.run).not.toContain("id_token_second_tenant_api");
+    expect(inject.run).not.toContain("id_token_second_tenant_admin");
+    expect(step("id_token_tenant_session").id).not.toBe(apiMint.id);
+    expect(step("id_token_api").id).not.toBe(apiMint.id);
+    expect(step("id_token_platform").id).not.toBe(adminMint.id);
+    expect(stepIndex("id_token_second_tenant_api")).toBeLessThan(
+      stepIndex("Inject ID tokens into environment"),
+    );
+    expect(stepIndex("id_token_second_tenant_admin")).toBeLessThan(
+      stepIndex("Inject ID tokens into environment"),
+    );
+  });
+
+  it("uses replay-safe x-serverless-authorization tokens that do not collide with one-shot workload assertions", async () => {
+    const identity = new IdentityRepository();
+    const { privateKey, publicKey } = generateKeyPairSync("rsa", {
+      modulusLength: 2048,
+    });
+    const apiAud = liveOrigin("api");
+    const now = Math.floor(Date.now() / 1000);
+    const makeJwt = (jti: string) => {
+      const b64 = (obj: unknown) =>
+        Buffer.from(JSON.stringify(obj)).toString("base64url");
+      const unsigned = `${b64({ alg: "RS256", typ: "JWT", kid: "k1" })}.${b64({
+        iss: "https://accounts.google.com",
+        sub: "svc-sub-1",
+        aud: apiAud,
+        email: "deployer@example.invalid",
+        email_verified: true,
+        iat: now,
+        exp: now + 3600,
+        jti,
+      })}`;
+      const sig = sign(
+        "RSA-SHA256",
+        Buffer.from(unsigned),
+        privateKey,
+      ).toString("base64url");
+      return `${unsigned}.${sig}`;
+    };
+    const tenantExchangeAssertion = makeJwt("one-shot-exchange");
+    const secondTenantApiToken = makeJwt("second-tenant-invoker");
+
+    const realFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", (async (input: string, init?: RequestInit) =>
+      String(input).startsWith("https://www.googleapis.com/")
+        ? Response.json({
+            keys: [
+              {
+                ...publicKey.export({ format: "jwk" }),
+                kid: "k1",
+                alg: "RS256",
+                use: "sig",
+              },
+            ],
+          })
+        : realFetch(input, init)) as typeof fetch);
+    vi.stubEnv(
+      "WORKLOAD_IDENTITY_GOOGLE_SERVICE_PRINCIPALS",
+      JSON.stringify([
+        {
+          principalId: "offline-deployer",
+          serviceAccountEmail: "deployer@example.invalid",
+          allowedTokenAudiences: [apiAud],
+          routeScopes: ["POST auth/token"],
+          roles: ["system"],
+          scopes: [],
+        },
+      ]),
+    );
+    const adapter = new GoogleWorkloadIdentityAdapter(identity);
+
+    try {
+      // The exchange assertion is consumed once and replayed requests are rejected.
+      await adapter.verifyServicePrincipal(
+        { "x-drts-google-id-token": tenantExchangeAssertion },
+        { requestPath: "/api/auth/token", requestMethod: "POST" },
+      );
+      await expect(
+        adapter.verifyServicePrincipal(
+          { "x-drts-google-id-token": tenantExchangeAssertion },
+          { requestPath: "/api/auth/token", requestMethod: "POST" },
+        ),
+      ).rejects.toMatchObject({ code: "WORKLOAD_ASSERTION_REPLAYED" });
+
+      // The separate second-tenant invoker token travels in x-serverless-authorization
+      // and is ignored by GoogleWorkloadIdentityAdapter's header check and by
+      // BootstrapAuthGuard's system-only fallback on non-system routes.
+      const guard = new BootstrapAuthGuard(
+        { getAllAndOverride: () => undefined } as never,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        adapter,
+      );
+      const tryFallback = (
+        guard as unknown as {
+          tryGoogleWorkloadIdentityFallback(
+            token: string,
+            url: string,
+            method: string,
+            policy: { allowedRealms: string[]; routeKey?: string },
+          ): Promise<unknown>;
+        }
+      ).tryGoogleWorkloadIdentityFallback.bind(guard);
+      for (let i = 0; i < 2; i++) {
+        expect(
+          await tryFallback(
+            secondTenantApiToken,
+            "/api/platform-admin/tenants",
+            "GET",
+            { allowedRealms: ["platform"] },
+          ),
+        ).toBeNull();
+      }
+      // Even if passed directly, the distinct token was never consumed.
+      await expect(
+        adapter.verifyServicePrincipal(
+          { "x-drts-google-id-token": secondTenantApiToken },
+          { requestPath: "/api/auth/token", requestMethod: "POST" },
+        ),
+      ).resolves.toMatchObject({ principalId: "offline-deployer" });
+    } finally {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("delivers SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT only inside the child process env", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "wf-second-tenant-"));
+    const childFile = join(dir, "child-env.json");
+    const sha = "a".repeat(40);
+    const sessionJwt = "hdr.pld.cross-session-sig";
+    const apiToken = "api-invoker-tok";
+    const adminToken = "admin-invoker-tok";
+    const mailbox = "box@mail.drts.test";
+    const recipient = "box+pwd-tenant@mail.drts.test";
+    let memberStatus = "invited";
+    const expiresAt = "2026-12-25T12:00:00.000Z";
+    const fakeFetch: typeof fetch = async (input, init = {}) => {
+      const url = new URL(String(input));
+      const p = url.pathname;
+      const m = init.method ?? "GET";
+      const h = { "x-drts-candidate-sha": sha };
+      if (url.origin === liveOrigin("admin"))
+        return Response.json(
+          { token: "adm-tok", sessionId: "adm-s" },
+          { headers: h },
+        );
+      if (p === "/api/auth/session" && url.origin === liveOrigin("api")) {
+        const auth = new Headers(init.headers).get("x-drts-authorization");
+        if (auth === `Bearer ${sessionJwt}`)
+          return Response.json(
+            { error: { code: "JWT_INVALID" } },
+            { status: 401, headers: h },
+          );
+        return Response.json(
+          {
+            data: {
+              active: true,
+              identity: {
+                principal_id: "adm-p",
+                realm: "platform",
+                actor_type: "platform_admin",
+                session_id: "adm-s",
+              },
+            },
+          },
+          { headers: h },
+        );
+      }
+      if (p === "/api/auth/logout")
+        return Response.json({ data: { revoked: true } }, { headers: h });
+      if (p === "/api/platform-admin/tenants" && m === "GET")
+        return Response.json(
+          {
+            data: {
+              items: [
+                {
+                  id: SECOND_TENANT_ID,
+                  code: SECOND_TENANT_SPEC.code,
+                  name: SECOND_TENANT_SPEC.name,
+                  status: "active",
+                },
+              ],
+            },
+          },
+          { headers: h },
+        );
+      if (p === "/api/identity/step-up-proofs")
+        return Response.json(
+          { data: { step_up_reference: "stepup-ref" } },
+          { headers: h },
+        );
+      if (p === "/api/tenant/users" && m === "GET")
+        return Response.json(
+          {
+            data: {
+              items:
+                memberStatus === "none"
+                  ? []
+                  : [
+                      {
+                        user_id: "u1",
+                        email: recipient,
+                        display_name: SECOND_TENANT_MEMBER.displayName,
+                        role_code: SECOND_TENANT_MEMBER.roleCode,
+                        status: memberStatus,
+                      },
+                    ],
+            },
+          },
+          { headers: h },
+        );
+      if (p === "/api/tenant/users/u1/role" && m === "POST") {
+        memberStatus = JSON.parse(String(init.body)).status;
+        return Response.json(
+          { data: { status: memberStatus } },
+          { headers: h },
+        );
+      }
+      if (p === "/api/tenant/users/u1/invitation/resend")
+        return Response.json(
+          { data: { delivery_status: "delivered", expires_at: expiresAt } },
+          { headers: h },
+        );
+      if (p === "/api/auth/tenant/invitation/accept-with-password")
+        return Response.json({ data: { ok: true } }, { headers: h });
+      if (p === "/api/auth/tenant/password-login")
+        return new Response(JSON.stringify({ data: { ok: true } }), {
+          status: 200,
+          headers: {
+            ...h,
+            "content-type": "application/json",
+            "set-cookie": `drts_tenant_session=${sessionJwt}; Path=/; HttpOnly`,
+          },
+        });
+      if (p === "/api/auth/session" && url.origin === liveOrigin("tenant"))
+        return Response.json(
+          {
+            data: {
+              active: true,
+              identity: {
+                realm: "tenant",
+                tenant_id: SECOND_TENANT_ID,
+                roles: ["tenant_viewer"],
+                scopes: ["tenant:billing:read"],
+              },
+            },
+          },
+          { headers: h },
+        );
+      throw new Error(`unexpected ${url.origin} ${m} ${p}`);
+    };
+    const parentEnv: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH,
+      GITHUB_ACTIONS: "true",
+      DEV_GCP_PROJECT_ID: "drts-dev-devcc-20260825",
+      DEV_GCP_REGION: "us-central1",
+      EXPECTED_RUNTIME_SHA: sha,
+      SECOND_TENANT_API_ID_TOKEN: apiToken,
+      SECOND_TENANT_ADMIN_ID_TOKEN: adminToken,
+      [TENANT_SESSION_ENV_KEY]: "header.payload.tenant",
+      SR_LIVE_DOC_LIVE_SESSION_COOKIE: "bank_finance:acme.sig",
+      SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER: "viewer:acme.sig",
+      SR_LIVE_DOC_LIVE_API_ORIGIN: "https://api.example.invalid",
+      SR_LIVE_DOC_LIVE_TENANT_CONSOLE_ORIGIN: "https://tenant.example.invalid",
+      SR_LIVE_DOC_LIVE_PLATFORM_ADMIN_ORIGIN: "https://admin.example.invalid",
+      SR_LIVE_DOC_LIVE_EXPIRED_INVOICE_PATH: "/inv",
+      SR_LIVE_DOC_LIVE_PLACARD_PATH: "/pl",
+      SR_LIVE_DOC_LIVE_REPORT_PATH: "/rp",
+    };
+    try {
+      const printed: string[] = [];
+      const code = await runSecondTenantCommand(
+        [
+          "run",
+          "--",
+          process.execPath,
+          "-e",
+          `require("node:fs").writeFileSync(${JSON.stringify(childFile)}, JSON.stringify(process.env));`,
+        ],
+        parentEnv,
+        {
+          evidenceDir: dir,
+          print: (line) => printed.push(line),
+          replace: {
+            fetch: fakeFetch,
+            describe: async (name) => {
+              const service = (["api", "admin", "tenant"] as const).find(
+                (key) => liveOrigin(key).startsWith(`https://${name}-`),
+              )!;
+              const rev = `${name}-00001-abc`;
+              return {
+                spec: {
+                  template: {
+                    spec: {
+                      containers: [
+                        { env: [{ name: "DRTS_CANDIDATE_SHA", value: sha }] },
+                      ],
+                    },
+                  },
+                },
+                status: {
+                  url: liveOrigin(service),
+                  latestReadyRevisionName: rev,
+                  latestCreatedRevisionName: rev,
+                  traffic: [{ revisionName: rev, percent: 100 }],
+                },
+              };
+            },
+            askMailbox: async (req) => {
+              if (req.mode === "resolve")
+                return {
+                  mailbox,
+                  recipients: { tenant: recipient },
+                };
+              if (req.mode === "baseline") return { baseline_uid: 1 };
+              if (req.mode === "observe")
+                return {
+                  uid: 2,
+                  recipients: [recipient],
+                  subject: "You're invited to join your DRTS tenant workspace",
+                  link: `${liveOrigin("tenant")}/invite?token=ti_abc123456789`,
+                  expires_at: expiresAt,
+                };
+              throw new MailboxHelperError("unexpected");
+            },
+          },
+        },
+      );
+      expect(code, printed.join("\n")).toBe(0);
+      expect(parentEnv[SECOND_TENANT_SESSION_ENV]).toBeUndefined();
+      const childEnv = JSON.parse(readFileSync(childFile, "utf8"));
+      expect(childEnv[SECOND_TENANT_SESSION_ENV]).toBe(sessionJwt);
+      expect(childEnv.SECOND_TENANT_API_ID_TOKEN).toBeUndefined();
+      expect(childEnv.SECOND_TENANT_ADMIN_ID_TOKEN).toBeUndefined();
+      expect(listMissingLiveInputs(childEnv)).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("redacts sessions, ID tokens, emails, passwords, and invitation links from all 9 uploaded files", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "wf-redact-9-"));
+    try {
+      const fakeJwt =
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJmYWtlIn0.sig_part_0123456789";
+      const fakeSession = "opaque-cross-tenant-session-value-999";
+      const fakeApiId = "opaque-second-tenant-api-id-token-123";
+      const fakeAdminId = "opaque-second-tenant-admin-id-token-456";
+      const fakeEmail = "test.user+pwd-tenant@mail.drts.test";
+      const fakeEmailEncoded = encodeURIComponent(fakeEmail);
+      const fakePassword = "Aa7!superSecretPasswordXYZ";
+      const fakeInviteUrl =
+        "https://drts-dev-tenant-console-web-r6ykdme3wa-uc.a.run.app/invite?token=ti_secretInviteToken987654";
+
+      const planted = [
+        `cookie: drts_tenant_session=${fakeSession}`,
+        `jwt: ${fakeJwt}`,
+        `api_id: ${fakeApiId}`,
+        `admin_id: ${fakeAdminId}`,
+        `email: ${fakeEmail} encoded=${fakeEmailEncoded}`,
+        JSON.stringify({ password: fakePassword }),
+        `invite: ${fakeInviteUrl}`,
+      ].join("\n");
+
+      const uploadedPaths = String(
+        step("Upload execution log, test report, evidence, and run status")
+          .with!.path,
+      )
+        .trim()
+        .split("\n")
+        .map((line) => line.trim());
+      expect(uploadedPaths).toHaveLength(9);
+      expect(uploadedPaths).toContain(
+        ".artifacts/shared-dev-second-tenant/receipt.json",
+      );
+      expect(uploadedPaths).toContain(
+        ".artifacts/shared-dev-second-tenant/cleanup.json",
+      );
+
+      const writePlanted = () => {
+        for (const relPath of uploadedPaths) {
+          if (relPath.endsWith("/run-status.json")) continue;
+          const full = join(dir, relPath);
+          mkdirSync(join(full, ".."), { recursive: true });
+          writeFileSync(
+            full,
+            relPath.endsWith(".json")
+              ? JSON.stringify({
+                  note: planted,
+                  cleanup: { confirmed: true },
+                })
+              : planted,
+          );
+        }
+      };
+
+      const baseStatusEnv = {
+        CANDIDATE_SHA: "a".repeat(40),
+        WORKFLOW_SHA: "b".repeat(40),
+        INSTALL_OUTCOME: "success",
+        HARNESS_OUTCOME: "success",
+        GATE_OUTCOME: "success",
+        TENANT_SESSION_OUTCOME: "skipped",
+        TENANT_SESSION_REVOKE_OUTCOME: "skipped",
+        SECOND_TENANT_CLEANUP_OUTCOME: "success",
+        SHARED_DEV_ROUNDTRIP_ENABLED: "false",
+        SHARED_DEV_ROUNDTRIP_OUTCOME: "skipped",
+        SHARED_DEV_BANK_CHECK_ENABLED: "false",
+        SHARED_DEV_BANK_CHECK_OUTCOME: "skipped",
+        LIVE_TARGET_SUPPLIED: "true",
+      };
+
+      // Counterexample: without the two second-tenant ID token env vars, opaque
+      // tokens planted in receipt.json survive (proves the redaction list is non-vacuous).
+      writePlanted();
+      const unredacted = await runWorkflowStep(
+        "Record run status",
+        baseStatusEnv,
+        dir,
+      );
+      expect(unredacted.status).toBe(0);
+      const unredactedReceipt = readFileSync(
+        join(dir, ".artifacts/shared-dev-second-tenant/receipt.json"),
+        "utf8",
+      );
+      expect(unredactedReceipt).toContain(fakeApiId);
+      expect(unredactedReceipt).toContain(fakeAdminId);
+
+      // Re-plant all 9 files and run with the workflow's full redaction env.
+      writePlanted();
+      const recorded = await runWorkflowStep(
+        "Record run status",
+        {
+          ...baseStatusEnv,
+          SECOND_TENANT_API_ID_TOKEN: fakeApiId,
+          SECOND_TENANT_ADMIN_ID_TOKEN: fakeAdminId,
+        },
+        dir,
+      );
+      expect(recorded.stderr).toBe("");
+      expect(recorded.status).toBe(0);
+
+      for (const relPath of uploadedPaths) {
+        const content = readFileSync(join(dir, relPath), "utf8");
+        for (const secret of [
+          fakeJwt,
+          fakeSession,
+          fakeApiId,
+          fakeAdminId,
+          fakeEmail,
+          fakeEmailEncoded,
+          fakePassword,
+          fakeInviteUrl,
+          "ti_secretInviteToken987654",
+        ])
+          expect(content, relPath).not.toContain(secret);
+      }
+      expect(
+        JSON.parse(
+          readFileSync(
+            join(dir, ".artifacts/live-document-acceptance/run-status.json"),
+            "utf8",
+          ),
+        ),
+      ).toMatchObject({
+        mode: "live_acceptance",
+        status: "passed",
+        second_tenant_cleanup_outcome: "success",
+        second_tenant_receipt_present: true,
+        second_tenant_receipt_cleanup_confirmed: true,
+        second_tenant_cleanup_evidence_present: true,
+        second_tenant_cleanup_confirmed: true,
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

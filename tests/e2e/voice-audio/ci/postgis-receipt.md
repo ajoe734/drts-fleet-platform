@@ -14,7 +14,9 @@ COMPOSE 在 [preflightHostedPlan](hosted-plan.mjs) 之後獨立核對來源，�
 
 來源與消費端可能是兩個 workflow。不要用消費端的 `GITHUB_RUN_ID`、`GITHUB_RUN_ATTEMPT`、PR merge ref 或最新一次成功紀錄補值。來源重跑時另行固定 attempt 和上傳身分，重新取得全部證據，舊 attempt 的成功 job 不可沿用。
 
-**COMPOSE 接線缺件**：現行 [.github/workflows/ci.yml](../../../../.github/workflows/ci.yml) 的 `voice-audio-d1` 只核對 `PR_HEAD_SHA` 並輸出 `sourceSha` 與 `schema.migrationSha256`，尚未獨立量測並回傳 `checkoutSha`、`workerSha`、`apiSha`、`schemaSha`；[hosted-workflow.yml.example](hosted-workflow.yml.example) 的 `jobs.postgis` 仍為佔位 `exit 1`。在 COMPOSE 與來源 workflow 補齊五項獨立量測來源前，`verifyPostgisReceipt` 一律拒絕（`realDbPassed: false`、`passed: 0`），`jobs.postgis` 須維持阻擋（`exit 1`）。
+**來源端已量測元件版本**：[#4614](https://github.com/ajoe734/drts-fleet-platform/pull/4614)（`d16c8ef729c28973adf8a14322973c03e19b4150`）起，[ci.yml](../../../../.github/workflows/ci.yml) 的 `voice-audio-d1` 在測試後以 `git rev-parse` 逐目錄量測 `checkoutSha`、`workerSha`、`apiSha`、`schemaSha`。目錄有修改、有隱藏的索引旗標，或版本與 PR head 不同，該工作即失敗。結果連同 run 與 attempt 寫入 `postgis-component-revisions.json`，另外上傳為 `postgis-component-revisions-<head>-<run>-<attempt>`，保留七天。`workerSha` 只代表原始碼版本，該工作不執行 worker（`workerExecuted: false`）。
+
+**COMPOSE 接線缺件**：還沒有程式取回這兩份上傳，也沒有控制端保存 `control` 的鎖定值並呼叫 `verifyPostgisReceipt`。[hosted-workflow.yml.example](hosted-workflow.yml.example) 的 `jobs.postgis` 因此仍為佔位 `exit 1`。接線前須維持阻擋，缺任一版本欄位時 `verifyPostgisReceipt` 一律拒絕（`realDbPassed: false`、`passed: 0`）。
 
 ## COMPOSE 呼叫
 
@@ -127,4 +129,4 @@ timeout 15s git diff --check origin/dev...HEAD
 | 移除舊缺欄入口、更新呼叫端與明列 COMPOSE 接線缺件        | [postgis-receipt.test.mjs](postgis-receipt.test.mjs)、本文 `控制端須保存的證據` 與 `COMPOSE 接線缺件`                                   | 全庫 `git grep` 確認無未更新呼叫端；無任何相容旁路或自動補值；已明列 `ci.yml` 與 `jobs.postgis` 缺件                                                                                                            | `callers.log` 與最終候選 SHA 分目錄語法、ESLint、Prettier、分類、歸檔、trailers 與 diff check 結果                               | 來源生產端補齊五項獨立量測前維持阻擋（`exit 1`）   |
 | 同候選獨立審查、CI 與 `dev` 合併交回母卡                 | 僅異動本卡 8 個 `write_scopes` 檔案；最終候選 SHA 與草稿 PR 見 handoff                                                                  | 程式、測試與文件已完成                                                                                                                                                                                          | 最終候選 SHA 分目錄複驗與 handoff 之 `CANDIDATE_SHA`／PR head 核對                                                               | 待 Claude2 同版獨審、完整 CI、`dev` 合併與母卡驗收 |
 
-母卡 `VOICE-E2E-CI-001` 接回位置：由 COMPOSE（`tests/e2e/voice-audio/compose/`）既有負責人在 `hosted-workflow.yml.example` 的 `jobs.postgis` 接線，並於來源流程補齊五個獨立非零同版 SHA（`candidateSha`、`checkoutSha`、`workerSha`、`apiSha`、`schemaSha`）的量測與保管後呼叫 `verifyPostgisReceipt`。本卡不修改母卡、COMPOSE 或 `.github/workflows/ci.yml`。
+母卡 `VOICE-E2E-CI-001` 接回位置：由 COMPOSE（`tests/e2e/voice-audio/compose/`）既有負責人在 `hosted-workflow.yml.example` 的 `jobs.postgis` 接線，保管五個獨立非零同版 SHA（`candidateSha`、`checkoutSha`、`workerSha`、`apiSha`、`schemaSha`）後呼叫 `verifyPostgisReceipt`。後四項的來源量測已由 #4614 補齊，見[控制端須保存的證據](#控制端須保存的證據)。本卡不修改母卡、COMPOSE 或 `.github/workflows/ci.yml`。

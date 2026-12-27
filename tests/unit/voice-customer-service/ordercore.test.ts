@@ -19,6 +19,7 @@ import { OwnedMobilityTaskEventsService } from "../../../apps/api/src/modules/ow
 import { RegulatoryRegistryService } from "../../../apps/api/src/modules/regulatory-registry/regulatory-registry.service";
 import { applyVoiceBookingQualification } from "../../../apps/api/src/modules/owned-mobility/voice-booking-qualification";
 import { prepareVoiceOrder } from "../../../apps/api/src/modules/owned-mobility/voice-order-preparation";
+import { buildVoiceBookingResultSmsBody } from "../../../apps/api/src/modules/voice-booking/voice-booking-result-sms";
 
 /**
  * VCS-ORDERCORE-001 -- exercises the real OwnedMobility prepare/commit seam
@@ -435,12 +436,18 @@ describe("VCS-ORDERCORE-001: voice-order-preparation.ts derives dispatchSemantic
     expect(prepared.dispatchSemantics).toBe("realtime");
     expect(prepared.timingMode).toBe("on_demand");
     expect(prepared.runtimeProfileCode).toBe("ordinary_taxi");
+    expect(prepared.reservationHoldStatus).toBe("none");
+    expect(prepared.reservationHoldId).toBeNull();
+    expect(prepared.reservationHoldExpiresAt).toBeNull();
+    expect(prepared.reservationWindowStart).toBeNull();
+    expect(prepared.reservationWindowEnd).toBeNull();
   });
 
   it("builds a reservation order for a scheduled qualification snapshot instead of throwing VOICE_PRODUCT_HANDOFF_REQUIRED", () => {
     // Before the fix this hardcoded dispatchSemantics: "realtime" regardless
     // of the snapshot, so every scheduled booking failed
     // applyVoiceBookingQualification's isScheduledReservation branch.
+    const requestedAt = new Date(Date.now() + 3600_000).toISOString();
     const prepared = prepareVoiceOrder({
       commandId: "cmd_2",
       callId: "call_2",
@@ -455,7 +462,7 @@ describe("VCS-ORDERCORE-001: voice-order-preparation.ts derives dispatchSemantic
         bookingQualification: makeQualification({
           timingMode: "scheduled",
           serviceProductCode: "taxi_reservation",
-          requestedAt: new Date(Date.now() + 3600_000).toISOString(),
+          requestedAt,
         }),
         bookingRequirements: makeBookingRequirements(),
       },
@@ -463,6 +470,24 @@ describe("VCS-ORDERCORE-001: voice-order-preparation.ts derives dispatchSemantic
     expect(prepared.dispatchSemantics).toBe("reservation");
     expect(prepared.timingMode).toBe("scheduled");
     expect(prepared.serviceProductCode).toBe("taxi_reservation");
+    expect(prepared.reservationHoldStatus).toBe("requested");
+    expect(prepared.reservationHoldId).toEqual(expect.any(String));
+    expect(prepared.reservationHoldId?.length).toBeGreaterThan(0);
+    expect(prepared.reservationWindowStart).toBe(requestedAt);
+    expect(prepared.reservationWindowEnd).toBe(
+      new Date(Date.parse(requestedAt) + 30 * 60_000).toISOString(),
+    );
+    expect(prepared.reservationHoldExpiresAt).toBe(
+      prepared.reservationWindowEnd,
+    );
+    const sms = buildVoiceBookingResultSmsBody({
+      bookingStatus: "succeeded",
+      orderId: prepared.orderId,
+      errorCode: null,
+      order: prepared,
+    });
+    expect(sms).toContain("預約時間 ");
+    expect(sms).not.toContain("即時叫車");
   });
 });
 

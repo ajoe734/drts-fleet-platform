@@ -470,6 +470,21 @@ function booking({
             .map(({ orderId }) => ({ order_id: orderId })),
         };
       }
+      // Authorization reads whom each order belongs to. Answer as for an intact
+      // order, so that the readback has to find every damaged one itself.
+      if (sql.includes("AS receipt_brand_id"))
+        return {
+          rows: (args[0] as string[]).map((orderId) => ({
+            order_id: orderId,
+            record: {
+              tenantId: null,
+              resourceScopeId: fixture.scopeId,
+              brandId: fixture.brandId,
+              operatingUnitId: null,
+            },
+            receipt_brand_id: null,
+          })),
+        };
       expect(args).toEqual([input.orderId]);
       return result({ record: graph });
     }

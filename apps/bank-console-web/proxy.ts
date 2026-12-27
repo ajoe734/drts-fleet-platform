@@ -142,6 +142,11 @@ export function proxy(request: NextRequest) {
   }
 
   if (isSignedOutCookie && !hasSessionCookie) {
+    // A failed sign-in lands here with its reason in `error`. Normalizing the
+    // URL would drop it and tell the person only that they signed out.
+    if (isLoginPath && nextUrl.searchParams.has("error")) {
+      return withNoStore(NextResponse.next());
+    }
     return redirectToSignedOutLogin(request, {
       persistCookie: !isPrefetch,
     });

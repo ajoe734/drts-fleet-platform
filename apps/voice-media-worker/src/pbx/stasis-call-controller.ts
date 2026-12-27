@@ -540,6 +540,19 @@ export class StasisCallController extends EventEmitter {
     }
   }
 
+  /** Asterisk accepts a DELETE before the channel has gone, so one look can
+   * still find it. Look again until `signal` ends, and repeat the hangup in
+   * case the first one was lost. An unreadable channel has not gone. */
+  async retireHandoffChannel(channelId: string, signal: AbortSignal): Promise<boolean> {
+    if (!this.ariClient.getChannel) return false;
+    for (let look = 1; !signal.aborted; look++) {
+      if (await this.verifyHandoffChannelGone(channelId, signal)) return true;
+      if (look % 10 === 0) await this.safeHangup(channelId);
+      await delay(100, undefined, { signal, ref: false }).catch(() => undefined);
+    }
+    return false;
+  }
+
   prepareHumanHandoffBridge(
     leg: PbxAnsweredAgentLeg,
     signal: AbortSignal,

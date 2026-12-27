@@ -166,11 +166,34 @@ describe("VA-B11 cross-product tracking through the gateway", () => {
       replacement_status: "succeeded",
       message: "原訂單已取消。新訂單已建立。後續追蹤已完成。",
     };
-    expect(success.data).toMatchObject(closed);
-    expect(
-      h.events.find((event) => event.eventType === "create_booking_completed")
-        ?.publicProjection,
-    ).toEqual(success.data);
+    const completedProjection = h.events.find(
+      (event) => event.eventType === "create_booking_completed",
+    )?.publicProjection;
+    const expectedCommittedProjection = {
+      effect: "create_booking",
+      booking_ref: success.data.booking_ref,
+      operation_ref: h.createOp,
+      task_ref: h.proposals.get(h.newRef)!.taskRef,
+      status: "created",
+      receipt_status: "succeeded",
+    };
+    const expectedTracking = {
+      original_booking_ref: h.order.orderId,
+      original_status: "cancelled",
+      cancellation_operation_ref: h.cancelOp,
+      replacement_operation_ref: h.createOp,
+      ...closed,
+    };
+    expect(typeof success.data.booking_ref).toBe("string");
+    expect(String(success.data.booking_ref).length).toBeGreaterThan(0);
+    expect(completedProjection).toEqual(expectedCommittedProjection);
+    expect(success.data).toEqual({
+      ...expectedCommittedProjection,
+      ...expectedTracking,
+    });
+    for (const field of ["followup_ref", "followup_status", "message"]) {
+      expect(completedProjection).not.toHaveProperty(field);
+    }
     expect((await h.call(ref)).data).toMatchObject({
       ...closed,
       status: "resolved",

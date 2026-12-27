@@ -44,6 +44,7 @@ ALLOWED_RESTART_TYPES = frozenset({
     "controlled_restart",
     "controlled_revision_restart",
     "controlled_instance_restart",
+    "deployment_rollout",
 })
 
 EPOCH_UTC = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)

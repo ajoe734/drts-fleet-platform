@@ -39,6 +39,16 @@ if (expectedMode === "configured") {
     );
   }
 
+  // Keep in step with isSupportedNativePassengerOAuthCallbackUri in the API's
+  // oauth-provider.config.ts. The App trims the value too.
+  const callbackUri =
+    process.env.EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI.trim();
+  if (!/^drtspassenger:\/\/(?:auth|oauth)(?:\/callback)?$/.test(callbackUri)) {
+    throw new Error(
+      "Invalid Passenger App build configuration: EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI is not a login callback that the App supports. The native release runbook lists them.",
+    );
+  }
+
   // Same names and order as configuredLegalPolicy in app.config.ts. The app
   // opens these links exactly as written, so their spelling is checked too.
   // Build logs are public: the message names variables and never shows a value.
@@ -85,14 +95,15 @@ if (expectedMode === "configured") {
     );
   }
 
-  if (profile === "production") await checkProductionApi(apiBaseUrl);
+  if (profile === "production")
+    await checkProductionApi(apiBaseUrl, callbackUri);
 }
 
 /**
  * The shared dev API answers the same requests with HTTP 200, so the status
  * cannot tell the two apart. Only the environment that /health reports can.
  */
-async function checkProductionApi(apiBaseUrl) {
+async function checkProductionApi(apiBaseUrl, callbackUri) {
   // Joined the same way as PassengerNativeAuthClient in packages/passenger-client.
   const baseUrl = apiBaseUrl.replace(/\/+$/, "");
   // Build logs are public: a message never includes the address, the response
@@ -132,8 +143,26 @@ async function checkProductionApi(apiBaseUrl) {
   }
 
   const providersPath = "/api/passenger-app/auth/providers";
-  const providers = (await readJson(providersPath))?.data?.providers;
+  // The API sends its field names in snake_case.
+  const { providers, native_callback_uris: nativeCallbackUris } =
+    (await readJson(providersPath))?.data ?? {};
   if (!Array.isArray(providers) || providers.length === 0) {
     throw failure(`${providersPath} lists no login provider`);
+  }
+
+  // Email and phone logins never leave the App, so they need no callback.
+  const needsCallback = ["google", "facebook", "line"].some((provider) =>
+    providers.includes(provider),
+  );
+  if (!needsCallback) return;
+  if (!Array.isArray(nativeCallbackUris)) {
+    throw failure(
+      `${providersPath} does not report the native login callbacks it accepts; deploy an API version that reports them first`,
+    );
+  }
+  if (!nativeCallbackUris.includes(callbackUri)) {
+    throw new Error(
+      "EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI is not accepted by every Google, Facebook and LINE login of the production API. Add this callback to OAUTH_REDIRECT_ALLOWLIST on the API; Google also needs its HTTPS callback there.",
+    );
   }
 }

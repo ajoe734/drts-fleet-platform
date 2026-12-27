@@ -47,6 +47,7 @@ Primary artifacts:
 Control-plane rule:
 
 - any work item that the supervisor considers part of the official remaining backlog must be recorded in `ai-status.json`
+- the official remaining backlog is limited to the dispatch scope in [AGENTS.md](AGENTS.md); other findings are noted on the original card and get no card of their own
 - the dashboard is never allowed to infer hidden backlog from prose, memory, or chat-only statements
 - canonical implementation tasks are not allowed to move to `done` without recorded commit evidence
 

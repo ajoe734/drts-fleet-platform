@@ -12,6 +12,18 @@ import {
 } from "@/lib/auth/constants";
 import { encodeStateEnvelope } from "@/lib/auth/session";
 
+/** A failed login goes to /login with one code and never creates a session. */
+function expectLoginFailure(response: Response, code: string) {
+  expect(response.status).toBe(307);
+  expect(response.headers.get("location")).toBe(
+    `http://localhost:3004/login?error=${code}`,
+  );
+  const cookies = response.headers.getSetCookie();
+  for (const name of [TENANT_SESSION_COOKIE_NAME, TENANT_CSRF_COOKIE_NAME]) {
+    expect(cookies.some((c) => c.startsWith(`${name}=`))).toBe(false);
+  }
+}
+
 describe("Tenant Auth BFF Route Handlers", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -61,10 +73,8 @@ describe("Tenant Auth BFF Route Handlers", () => {
         params: Promise.resolve({ auth: ["tenant", "login"] }),
       });
 
-      expect(response.status).toBe(500);
-      const data = await response.json();
-      expect(data.error).toBe("AUTH_LOGIN_FAILED");
-      expect(data.message).toContain("missing API-issued state token");
+      expectLoginFailure(response, "AUTH_CALLBACK_UNAVAILABLE");
+      expect(response.headers.getSetCookie()).toEqual([]);
     });
 
     it("fails closed when backend login request fails", async () => {
@@ -83,9 +93,8 @@ describe("Tenant Auth BFF Route Handlers", () => {
         params: Promise.resolve({ auth: ["tenant", "login"] }),
       });
 
-      expect(response.status).toBe(502);
-      const data = await response.json();
-      expect(data.error).toBe("IDP_UNAVAILABLE");
+      expectLoginFailure(response, "AUTH_CALLBACK_UNAVAILABLE");
+      expect(response.headers.getSetCookie()).toEqual([]);
     });
   });
 
@@ -136,7 +145,7 @@ describe("Tenant Auth BFF Route Handlers", () => {
       );
     });
 
-    it("rejects callback with 400 when code is missing from query param", async () => {
+    it("rejects callback when code is missing from query param", async () => {
       const stateEnvelope = encodeStateEnvelope({
         stateToken: "state-xyz",
         returnUrl: "/settings",
@@ -155,13 +164,10 @@ describe("Tenant Auth BFF Route Handlers", () => {
         params: Promise.resolve({ auth: ["tenant", "callback"] }),
       });
 
-      expect(response.status).toBe(400);
-      const data = await response.json();
-      expect(data.error).toBe("AUTH_SESSION_EXCHANGE_DENIED");
-      expect(data.message).toContain("Authorization code is required");
+      expectLoginFailure(response, "AUTH_LOGIN_FAILED");
     });
 
-    it("rejects callback with 400 when state is missing from query param (does NOT bypass comparison)", async () => {
+    it("rejects callback when state is missing from query param (does NOT bypass comparison)", async () => {
       const stateEnvelope = encodeStateEnvelope({
         stateToken: "state-xyz",
         returnUrl: "/settings",
@@ -180,13 +186,10 @@ describe("Tenant Auth BFF Route Handlers", () => {
         params: Promise.resolve({ auth: ["tenant", "callback"] }),
       });
 
-      expect(response.status).toBe(400);
-      const data = await response.json();
-      expect(data.error).toBe("AUTH_SESSION_EXCHANGE_DENIED");
-      expect(data.message).toContain("Authorization state is required");
+      expectLoginFailure(response, "AUTH_STATE_EXPIRED");
     });
 
-    it("rejects callback with 400 when state cookie is missing", async () => {
+    it("rejects callback when state cookie is missing", async () => {
       const request = new NextRequest(
         "http://localhost:3004/api/auth/tenant/callback?code=oauth-code-123&state=state-xyz",
       );
@@ -195,13 +198,10 @@ describe("Tenant Auth BFF Route Handlers", () => {
         params: Promise.resolve({ auth: ["tenant", "callback"] }),
       });
 
-      expect(response.status).toBe(400);
-      const data = await response.json();
-      expect(data.error).toBe("AUTH_SESSION_EXCHANGE_DENIED");
-      expect(data.message).toContain("OIDC state cookie missing or expired");
+      expectLoginFailure(response, "AUTH_STATE_EXPIRED");
     });
 
-    it("rejects callback with 400 when state cookie contains unsigned or invalid envelope", async () => {
+    it("rejects callback when state cookie contains unsigned or invalid envelope", async () => {
       const rawJson = JSON.stringify({
         stateToken: "state-xyz",
         returnUrl: "/",
@@ -219,10 +219,7 @@ describe("Tenant Auth BFF Route Handlers", () => {
         params: Promise.resolve({ auth: ["tenant", "callback"] }),
       });
 
-      expect(response.status).toBe(400);
-      const data = await response.json();
-      expect(data.error).toBe("AUTH_SESSION_EXCHANGE_DENIED");
-      expect(data.message).toContain("invalid or expired");
+      expectLoginFailure(response, "AUTH_STATE_EXPIRED");
     });
 
     it("rejects callback if state does not match state cookie", async () => {
@@ -244,10 +241,7 @@ describe("Tenant Auth BFF Route Handlers", () => {
         params: Promise.resolve({ auth: ["tenant", "callback"] }),
       });
 
-      expect(response.status).toBe(307);
-      expect(response.headers.get("location")).toContain(
-        "/login?error=AUTH_STATE_MISMATCH",
-      );
+      expectLoginFailure(response, "AUTH_STATE_MISMATCH");
     });
   });
 

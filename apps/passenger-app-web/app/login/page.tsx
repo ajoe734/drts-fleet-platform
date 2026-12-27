@@ -1,4 +1,5 @@
 "use client";
+import { usePassengerAuth } from "../../lib/i18n";
 import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import type { AuthProvider } from "@drts/passenger-client";
@@ -12,12 +13,13 @@ import {
   readAuthReturnTarget,
   saveAuthReturnTarget,
 } from "../../lib/auth/return-path";
-import { providerLabel, t } from "../../lib/auth/translations";
 import { AuthScreen, AuthAlert, P5Btn, P5 } from "../../components/auth/ui";
 import { OtpFlow } from "../../components/auth/otp-flow";
 import { ConsentGate } from "../../components/auth/consent-gate";
 
 function LoginContent() {
+  const { t, providerLabel } = usePassengerAuth();
+
   const router = useRouter();
   const search = useSearchParams();
   const [client] = useState(createAuthClient);
@@ -181,6 +183,8 @@ function LoginContent() {
 }
 
 export default function LoginPage() {
+  const { t } = usePassengerAuth();
+
   return (
     <Suspense
       fallback={

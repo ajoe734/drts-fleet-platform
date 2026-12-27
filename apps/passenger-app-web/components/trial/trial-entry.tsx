@@ -1,5 +1,6 @@
 "use client";
 
+import { usePassengerMessages } from "../../lib/i18n";
 import { useCallback, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -16,7 +17,6 @@ import {
   useReviewDemo,
   useReviewDemoPending,
 } from "../review-demo/review-context";
-import { trialT } from "./translations";
 
 /** One of the review backend's synthetic phones (0900000000–0900000099)
  * not yet tried by this start. */
@@ -57,6 +57,8 @@ async function trialAccountCanBook() {
  * opens booking. Every step uses the ordinary passenger APIs.
  */
 export function TrialEntry() {
+  const { trial: trialT } = usePassengerMessages();
+
   const router = useRouter();
   const review = useReviewDemo();
   const reviewPending = useReviewDemoPending();

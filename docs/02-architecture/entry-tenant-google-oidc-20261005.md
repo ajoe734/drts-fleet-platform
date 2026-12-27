@@ -268,11 +268,51 @@ force push。上列完整回歸及 typechecks 均在合併後實作執行。
   轉成 `delivered`。本次只修 fixture 使用相同 canonical 值，保留正式 schema、
   production repository 及原本三項交易斷言，沒有新增／放寬 migration 或 mock DB。
 
-| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、版本與證據 | 未驗項與具體限制 |
-| --- | --- | --- | --- | --- |
-| F4：PG 邀請 fixture 在交易前違反 delivery status constraint | `apps/api/tests/unit/tenant-google-invitation.pg.test.ts:fixture`；migration V0068、canonical invitation contract、`issueTenantInvitation` | 舊候選 hosted 3 fail 均停在 fixture；修正後須由新 SHA hosted CI 驗證 | `pnpm --filter @drts/api test -- --no-file-parallelism --maxConcurrency=1`；舊 run 完整結果已讀；本機 `.local/entry-tenant-google-oidc/ci-37330026292-{failed,product}.log` | 本 VM 無 PG 且禁止啟動服務；本機 skip 不算通過，hosted 結果另記 PR／machine truth |
-| 外部 Google 帳號依邀請綁定：並發一次性、錯 email／tenant 不耗 proof、subject 衝突全回滾 | `IdentityRepository.acceptTenantOidcInvitation`、正式 migrations、原三個 PG tests | 原斷言全部保留；等待正式 PG 環境執行結果 | 新候選完整 SHA 由 PR head 與 handoff 鎖定 | 真實 OAuth、跨主機 browser acceptance 仍待 operator／共享 dev |
-| 同候選 SHA CI／獨立 review | 前候選 Claude2 approval；CI failure 已讀 | 新 fixture commit 必須重新取得同 SHA CI 與 Claude2 review | PR #2320，禁止沿用舊 SHA approval 當新候選證據 | draft integration 37330026268 跳過產品 gates，不列驗收；owner 不結案 |
+| Finding／驗收項                                                                         | 原始碼依據與修改位置                                                                                                                       | 舊版重現 → 修正版結果                                                | 命令、版本與證據                                                                                                                                                            | 未驗項與具體限制                                                                  |
+| --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| F4：PG 邀請 fixture 在交易前違反 delivery status constraint                             | `apps/api/tests/unit/tenant-google-invitation.pg.test.ts:fixture`；migration V0068、canonical invitation contract、`issueTenantInvitation` | 舊候選 hosted 3 fail 均停在 fixture；修正後須由新 SHA hosted CI 驗證 | `pnpm --filter @drts/api test -- --no-file-parallelism --maxConcurrency=1`；舊 run 完整結果已讀；本機 `.local/entry-tenant-google-oidc/ci-37330026292-{failed,product}.log` | 本 VM 無 PG 且禁止啟動服務；本機 skip 不算通過，hosted 結果另記 PR／machine truth |
+| 外部 Google 帳號依邀請綁定：並發一次性、錯 email／tenant 不耗 proof、subject 衝突全回滾 | `IdentityRepository.acceptTenantOidcInvitation`、正式 migrations、原三個 PG tests                                                          | 原斷言全部保留；等待正式 PG 環境執行結果                             | 新候選完整 SHA 由 PR head 與 handoff 鎖定                                                                                                                                   | 真實 OAuth、跨主機 browser acceptance 仍待 operator／共享 dev                     |
+| 同候選 SHA CI／獨立 review                                                              | 前候選 Claude2 approval；CI failure 已讀                                                                                                   | 新 fixture commit 必須重新取得同 SHA CI 與 Claude2 review            | PR #2320，禁止沿用舊 SHA approval 當新候選證據                                                                                                                              | draft integration 37330026268 跳過產品 gates，不列驗收；owner 不結案              |
 
 本輪沒有修改產品碼／UI／部署設定，沒有啟動本機服務、瀏覽器或 Docker，
 沒有建立 OAuth client 或部署。修正以普通 commit／push 保留已發布歷史。
+
+## 登入失敗改導回說明頁（ENTRY-TENANT-GOOGLE-OIDC-20261005-DEV-2）
+
+基準：`origin/dev` `61ecf581791d1c10a0a5f85ef59ebfdf4416f0dc`，交審前以一般合併同步到
+`517f13c8f561bc1d08b4e4c4cbefe7c33e8a6f46`。原卡的候選、獨審與三項待驗不變。
+
+租戶後台、企業派車與銀行後台共用 `packages/tenant-auth/src/route-handlers.ts`。
+Google 登入失敗時看到回應的是人，所以登入發起與回呼的每一種失敗都用 `307`
+導回該入口的失敗頁，不再回 JSON。失敗頁仍由 `createTenantAuthHandlers` 的參數決定：
+租戶與銀行是 `/login`，企業派車是 `/auth-required`。
+
+| 情境                                                       | 代碼                           | 頁面說明的重點                               |
+| ---------------------------------------------------------- | ------------------------------ | -------------------------------------------- |
+| Google 回 `error=access_denied`                            | `AUTH_LOGIN_CANCELLED`         | 已取消，可重新登入                           |
+| 其他沒有 `code` 的回呼；沒有邀請權杖時 API 以 4xx 拒絕發起 | `AUTH_LOGIN_FAILED`            | 一般失敗說明                                 |
+| 沒有 `state`，或狀態 cookie 缺少、過期、被竄改             | `AUTH_STATE_EXPIRED`           | 登入已逾時                                   |
+| `state` 與 cookie 不符                                     | `AUTH_STATE_MISMATCH`          | 登入狀態不符                                 |
+| API 以 4xx 拒絕換取工作階段，或拒絕以邀請權杖發起登入      | `AUTH_SESSION_EXCHANGE_DENIED` | 請用受邀帳號；邀請連結失效時請管理員重新寄送 |
+| 連線失敗、5xx、429，或 API 回成功但缺必要欄位              | `AUTH_CALLBACK_UNAVAILABLE`    | 服務暫時無法使用                             |
+
+- 網址只帶上表的代碼。API 的代碼與訊息、授權碼、`state`、邀請權杖都不寫入網址。
+  API 回的任何 4xx 代碼（含 `IAM_MEMBERSHIP_NOT_ACTIVE`）都換成同一個代碼，
+  所以畫面不會透露帳號是否存在。API 的錯誤代碼與狀態碼沒有改。
+- 失敗回應不發工作階段或 CSRF cookie，並帶 `Cache-Control: no-store`。企業派車與銀行另帶
+  `Referrer-Policy: no-referrer`；租戶後台的 `middleware.ts` 會把每個回應改成
+  `strict-origin-when-cross-origin`。回呼只回導向、不是頁面，瀏覽器不會把回呼網址當成
+  `Referer` 送出，三個入口都已用瀏覽器核對。回呼失敗另外清除 `drts_tenant_oidc_state`，
+  同一組授權碼與 `state` 再送一次會得到 `AUTH_STATE_EXPIRED`，不會再呼叫 API。
+- 頁面只用網址的 `error` 查固定清單，查不到就顯示一般說明，不顯示網址帶入的文字。
+  租戶登入頁不再讀 `message`。
+- API 在發起登入時不檢查邀請是否有效（`generateLoginParameters` 只存雜湊），
+  失效的邀請要到回呼才被拒絕，因此「請管理員重新寄送」寫在
+  `AUTH_SESSION_EXCHANGE_DENIED` 的說明裡，兩個時點都看得到。
+- 畫面沿用現有元件與色彩：企業派車用 `EBanner`，租戶與銀行用原有的提示框樣式。
+  企業派車沒有 `error` 時的畫面不變，`kind` 仍是字面值 `auth-required`。
+- 銀行後台的 `proxy.ts` 會把登出過的瀏覽器導回 `/login?signedOut=1`，原本連帶丟掉
+  `error`，登出後再登入失敗的人只看得到「已登出」。現在路徑正好是 `/login` 且帶 `error`
+  時直接顯示登入頁：不建立工作階段，也不清除登出標記。其他路徑帶 `error` 仍導回登入頁，
+  `signedOut=1` 的行為不變。
+- 機關與機隊入口有自己的處理程式，本次沒有改動。

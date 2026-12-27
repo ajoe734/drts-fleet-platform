@@ -8,8 +8,10 @@ import { assertAutonomousServiceArea } from "../service-area/autonomous-service-
 import { ServiceProductService } from "../service-product/service-product.service";
 import type { QualifiedVoiceBookingSnapshot } from "../owned-mobility/voice-booking-qualification";
 import {
+  scopeOwnerOf,
   VoiceBookingRepository,
   type VoiceQueryExecutor,
+  type VoiceScopeOwner,
   type VoiceRecordingCheckpointRecord,
   type VoiceCommandReceiptRecord,
 } from "./voice-booking.repository";
@@ -264,9 +266,48 @@ export class VoiceBookingCommandService {
       // UV-PBX-004-BOOKING-COMMAND-STOP: the global stop flag only fences new
       // admissions; an already-admitted AI session still reaches this point.
       // Reject before any write, but never block a replay of an already
-      // accepted receipt above.
+      // accepted receipt above. Check global, brand, lineBindingId, and dnis
+      // from the database with FOR SHARE; fail closed if unavailable.
+      if (
+        !this.policy ||
+        typeof this.policy.assertCommandMutationAllowed !== "function"
+      ) {
+        throw new ApiRequestError(
+          503,
+          "VOICE_COMMAND_STOP_STATE_UNAVAILABLE",
+          "Voice command control is unavailable.",
+        );
+      }
+      const lineId = locked.session.lineBindingId?.trim();
+      if (!lineId) {
+        throw new ApiRequestError(
+          503,
+          "VOICE_COMMAND_STOP_STATE_UNAVAILABLE",
+          "Voice command control is unavailable.",
+        );
+      }
+      let dnis: string;
+      try {
+        const lineResult = await tx.query<{ dnis: unknown }>(
+          "SELECT dnis FROM voice.line_binding WHERE line_binding_id = $1 FOR SHARE",
+          [lineId],
+        );
+        const rawDnis = lineResult.rows[0]?.dnis;
+        if (typeof rawDnis !== "string" || !rawDnis.trim()) {
+          throw new Error("missing_line_binding_dnis");
+        }
+        dnis = rawDnis.trim();
+      } catch {
+        throw new ApiRequestError(
+          503,
+          "VOICE_COMMAND_STOP_STATE_UNAVAILABLE",
+          "Voice command control is unavailable.",
+        );
+      }
       await this.policy.assertCommandMutationAllowed(tx, {
         brandId: authority.brandId,
+        lineId,
+        dnis,
       });
       const s = locked.session;
       commandGate(
@@ -445,10 +486,17 @@ export class VoiceBookingCommandService {
     const snapshot =
       draft.canonicalSnapshot as unknown as QualifiedVoiceBookingSnapshot & {
         pickupNotes?: string;
+        scopeOwner?: VoiceScopeOwner;
       };
     const q = snapshot.bookingQualification;
+    // The scope row can be given to others under the same id and version. The
+    // caller confirmed this snapshot, so only the owner it names may get the
+    // order, at acceptance and at execution. An older one names none.
+    const scopeOwner = scope && scopeOwnerOf(scope);
     commandGate(
       scope &&
+        scopeOwner &&
+        isDeepStrictEqual(snapshot.scopeOwner, scopeOwner) &&
         scope.brandId === a.brandId &&
         scope.status === "active" &&
         voiceOrdinaryRuntimeMappingSchema.safeParse(scope.runtimeMapping)
@@ -481,7 +529,7 @@ export class VoiceBookingCommandService {
         requestedAt: q.requestedAt,
       }),
     );
-    return snapshot;
+    return { ...snapshot, scopeOwner };
   }
 
   async enqueue(

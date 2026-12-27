@@ -2,6 +2,8 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { CookieJar } from "jsdom";
+import type { ReactElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NextRequest, NextResponse } from "next/server";
 import * as contracts from "../../../packages/contracts/src/index";
@@ -57,7 +59,9 @@ const auth = load<ReturnType<typeof authHandlers.createTenantAuthHandlers>>(
 
 // Run the actual Bank wrapper, shared handlers/state signing and transport.
 // Only backend login/exchange responses are simulated; no socket is opened.
-async function pendingLogin() {
+async function pendingLogin(
+  exchange = () => Response.json({ session_token: "new-managed-session" }),
+) {
   vi.stubEnv("BFF_STATE_SECRET", "bank-entry-regression-state-secret");
   vi.stubEnv("DRTS_API_URL", "https://api.example");
   vi.stubEnv("DRTS_API_AUTH_AUDIENCE", "");
@@ -76,7 +80,7 @@ async function pendingLogin() {
       expect(new Headers(init?.headers).get("x-oidc-state-token")).toBe(
         "api-issued-state-token",
       );
-      return Response.json({ session_token: "new-managed-session" });
+      return exchange();
     }
     throw new Error(`Unexpected network request: ${url}`);
   });
@@ -149,10 +153,10 @@ describe("Bank actual proxy managed-session entry lifecycle", () => {
       );
       flow.apply(proxy(req), req.url);
       const callback = await flow.callback();
-      expect(callback.status).toBe(400);
-      expect(await callback.json()).toMatchObject({
-        error: "AUTH_SESSION_EXCHANGE_DENIED",
-      });
+      expect(callback.status).toBe(307);
+      expect(callback.headers.get("location")).toBe(
+        `${flow.origin}/login?error=AUTH_STATE_EXPIRED`,
+      );
       expect(flow.network).toHaveBeenCalledTimes(1);
       expect(
         flow.jar.getCookieStringSync(`${flow.origin}/api/auth`),
@@ -194,6 +198,38 @@ describe("Bank actual proxy managed-session entry lifecycle", () => {
       ).not.toContain(`${constants.TENANT_OIDC_STATE_COOKIE_NAME}=`);
     },
   );
+  it("a refused Google account lands on the bank login page without a session", async () => {
+    const flow = await pendingLogin(() =>
+      Response.json(
+        {
+          error: {
+            code: "AUTH_SESSION_EXCHANGE_DENIED",
+            message: "upstream detail",
+          },
+        },
+        { status: 403 },
+      ),
+    );
+    const callback = await flow.callback();
+    expect(callback.status).toBe(307);
+    const landing = callback.headers.get("location")!;
+    expect(landing).toBe(
+      `${flow.origin}/login?error=AUTH_SESSION_EXCHANGE_DENIED`,
+    );
+    expect(
+      callback.cookies.get(constants.TENANT_SESSION_COOKIE_NAME),
+    ).toBeUndefined();
+    expect(
+      flow.jar.getCookieStringSync(`${flow.origin}/api/auth`),
+    ).not.toContain(`${constants.TENANT_OIDC_STATE_COOKIE_NAME}=`);
+    // The bank proxy lets the browser reach the page that explains the code.
+    const { pathname, search } = new URL(landing);
+    const page = proxy(
+      flow.request(`${pathname}${search}`, { "sec-fetch-dest": "document" }),
+    );
+    expect(page.headers.get("location")).toBeNull();
+    expect(page.headers.get("x-middleware-next")).toBe("1");
+  });
   it.each([
     "tenant/login",
     "tenant/callback",
@@ -261,5 +297,54 @@ describe("Bank actual proxy managed-session entry lifecycle", () => {
         "https://bank.example/login?signedOut=1",
       );
     }
+  });
+});
+
+describe("Bank login page explains a failed managed sign-in", () => {
+  type SearchParams = Record<string, string | string[]>;
+  const LoginPage = load<{
+    default: (props: {
+      searchParams?: Promise<SearchParams>;
+    }) => Promise<ReactElement>;
+  }>(resolve(appRoot, "app/login/page.tsx")).default;
+  const { t } = load<{ t: (key: string, locale: "zh" | "en") => string }>(
+    resolve(appRoot, "lib/translations.ts"),
+  );
+  const render = async (searchParams: SearchParams) =>
+    renderToStaticMarkup(
+      await LoginPage({ searchParams: Promise.resolve(searchParams) }),
+    );
+  const alertPattern =
+    /<div[^>]*role="alert"[^>]*><strong>([^<]*)<\/strong><\/div>/;
+  const alertText = (html: string) => {
+    const text = alertPattern.exec(html)?.[1];
+    return text?.replaceAll("&#x27;", "'");
+  };
+
+  describe.each(["zh", "en"] as const)("locale=%s", (locale) => {
+    it.each([
+      ["AUTH_SESSION_EXCHANGE_DENIED", "login.error.exchangeDenied"],
+      ["AUTH_LOGIN_CANCELLED", "login.error.cancelled"],
+      ["AUTH_LOGIN_FAILED", "login.error.default"],
+      ["AUTH_STATE_EXPIRED", "login.error.stateExpired"],
+      ["AUTH_STATE_MISMATCH", "login.error.stateMismatch"],
+      ["AUTH_CALLBACK_UNAVAILABLE", "login.error.unavailable"],
+      ["<b>canary-from-url</b>", "login.error.default"],
+      ["constructor", "login.error.default"],
+    ])("explains %s without showing the code", async (code, key) => {
+      const html = await render({ locale, error: code });
+      expect(alertText(html)).toBe(t(key, locale));
+      expect(html).not.toContain(code);
+      expect(html).not.toContain("canary-from-url");
+    });
+    it("changes nothing else on the page, including the demo sign-in forms", async () => {
+      const plain = await render({ locale });
+      expect(plain).not.toContain('role="alert"');
+      const failed = await render({ locale, error: "AUTH_LOGIN_FAILED" });
+      expect(failed.replace(alertPattern, "")).toBe(plain);
+      expect(
+        plain.match(/<form action="\/api\/auth\/login" method="POST">/g),
+      ).toHaveLength(3);
+    });
   });
 });

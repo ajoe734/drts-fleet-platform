@@ -415,7 +415,9 @@ function mainDialogueResult(
     ) {
       // Replacement prechecks may require another prepare step first.
       data.readback_instruction =
-        "確認摘要由系統播放。請立即呼叫 present_confirmation，不要自行朗讀摘要。";
+        result.tool === "prepare_booking_cancellation"
+          ? "確認摘要由系統播放，不要自行朗讀摘要。若乘客只是詢問取消費用或取消條件，請依 policy_note 與費用欄位回答並等待乘客決定，不要呼叫 present_confirmation；只有在乘客明確表示要取消時，才呼叫 present_confirmation。"
+          : "確認摘要由系統播放。請立即呼叫 present_confirmation，不要自行朗讀摘要。";
     }
   }
   return { ...result, data };

@@ -1,3 +1,5 @@
+import type { LocalizedResource } from "../../lib/locale-config";
+
 /** zh-TW copy for the bureau-review reference page follows the Passenger app's existing translation resources. */
 export const t = {
   title: "新北市交通局審查入口",
@@ -128,3 +130,139 @@ export const t = {
   archiveSuffix:
     "）作為補充，可向負責單位索取；本頁的案例清單本身已是可直接閱讀的完整紀錄，不是離線包的替代摘要。",
 } as const;
+
+export const enUS: LocalizedResource<typeof t> = {
+  title: "New Taipei City Transportation Department review entry",
+  statusIntroPrefix:
+    "This reference page is read-only. It does not create or cancel orders, dispatch vehicles or operate the driver interface. The linked ",
+  statusIntroAnd: " and ",
+  statusIntroSuffix:
+    " are the existing interactive passenger entry points. Sign in and operate as the passenger concerned.",
+  accessHeading: "Access and scope",
+  accessAvailableIntro:
+    "This service can currently be opened in an ordinary browser without a Google account, technical token or credential file: ",
+  loginLinkDesc:
+    "— The passenger's own sign-in, using a phone number or existing account and its existing verification method. This is not a Transportation Department account.",
+  reviewLinkDesc:
+    "— Existing shared-rehearsal controls, which must first be enabled by the responsible team.",
+  noPublicUrlPrefix:
+    "This environment has no configured public URL yet. An ordinary browser cannot currently reach ",
+  noPublicUrlMid:
+    " through a public URL for this service. The responsible team must first configure the domain, DNS and certificate (see ",
+  noPublicUrlSuffix:
+    "). This page will then show usable URLs. Until then, this page itself is not evidence that the 403 access restriction has been resolved.",
+  driverScopeNote:
+    "Driver rehearsal and dispatch controls are outside this public entry's scope. Even when the URLs above are public, ordinary users and Transportation Department reviewers cannot view or operate driver functions through this entry. They can use only the passenger's existing sign-in, booking and ride pages.",
+  fullConfigPrefix:
+    "Complete deployment settings, permission details and operating commands are kept in ",
+  fullConfigSuffix:
+    ". This page presents only the access information and scope relevant to ordinary users.",
+  currentCasesHeading: "Current operating procedures (UC01–UC16)",
+  currentCasesIntro:
+    "The following 16 cases contain 83 operating steps. Each case lists checks, expected results, available evidence and missing prerequisites. Letters such as A, B and C identify rehearsal scenarios. The same letter in different versions does not identify the same order, and each cancellation scenario uses a separate order. Listed steps do not imply a pass. GitHub-isolated verification, shared-environment runs and formal external prerequisites are recorded separately.",
+  currentActorsNote:
+    "This development rehearsal uses synthetic phone numbers and explicitly labeled simulated SMS codes; no real SMS is sent. The passenger uses ordinary personal sign-in. Existing authorized dispatch, driver and support staff collaborate on the other roles.",
+  currentEvidenceHeading: "Data sources and executed scope for this run",
+  currentHostedSummary: (tests: number, facts: number, images: number) =>
+    `${tests} tests passed in the GitHub-isolated environment, with 0 failures, 0 skips and 0 retries; ${facts} data records and ${images} original images were retained. This does not mean all 16 cases passed and is separate from the shared-environment runs below. Verification source version: `,
+  currentSharedSummary: (tests: number, facts: number, images: number) =>
+    `${tests} tests passed in the shared environment on the same version, with 0 failures, 0 skips and 0 retries; ${facts} data records and ${images} original images were retained. The test count is neither an order count nor proof that all 16 cases passed. Executed source version: `,
+  currentSharedBatchLabel: "; verification batch: ",
+  currentSharedLimits:
+    "This run did not execute publication with incomplete driver or vehicle data, or induce a shared Google service failure. Each case explicitly identifies what was not executed. Payment-failure, low-rating and other branches not rerun retain their original-version evidence and gaps. Simulated SMS, drivers, vehicles, locations and payments do not establish real transport or official credentials.",
+  currentDeploymentBatchLabel: "; deployment batch: ",
+  currentIndexLabel: "Current 16-case index",
+  currentStepsLabel: "Current actions and checks: ",
+  currentVerifiedLabel: "Checked evidence: ",
+  currentMissingLabel: "Missing or outside scope: ",
+  sharedRunHeading: "Previously checked shared-environment run (61fa)",
+  sharedRunSourceLabel: "Executed source version: ",
+  sharedRunCheckedAtLabel: "Checked at (UTC): ",
+  sharedRunBatchLabel: "Verification batch: ",
+  sharedRunScope:
+    "These are completed core and additional flow records. The source version identifies the code used for this run; it does not identify the currently running page version or establish that the entire verification batch is complete.",
+  sharedRunSummary: (
+    orders: number,
+    coreStages: number,
+    additionalStages: number,
+    tests: number,
+    retries: number,
+  ) =>
+    `${orders} new rehearsal orders, with ${coreStages} + ${additionalStages} = ${coreStages + additionalStages} stages; ${tests} tests passed, with no failures or skips and ${retries} test retries. This does not mean all 16 cases passed, and these counts cannot be combined with the historical steps below.`,
+  sharedRunGroupHeader: "Check",
+  sharedRunResultHeader: "Result for this run",
+  sharedRunLimitsHeader: "Still outside scope",
+  sharedRunChecks: [
+    {
+      label: "First sign-in and terms",
+      result:
+        "The ordinary phone verification-code flow successfully signed in. The first-use terms dialog appeared, and the same account saved and read back the terms and privacy versions. SMS delivery was explicitly simulated.",
+      limits:
+        "Unchecked or declined consent, wrong or expired codes, resend, sign-out and expired sessions still need separate checks. The positive result includes actual page actions and account readback, but no original image of the terms dialog.",
+    },
+    {
+      label: "Fares, payments and cancellations",
+      result:
+        "Orders A, B and E each had a rehearsal fare of TWD85. B used the same payment record from the first failure to the second successful attempt. After cancellation, the five original orders C, D, F, G and H had no ride charge, payment or rating record. Abandoning the arrival-stage cancellation confirmation sent no cancellation; confirming made all three roles agree, and the original vehicle and driver became available for the next order.",
+      limits:
+        "Cancellation rejection after boarding or while waiting for supporting documents still needs original-page and same-order data checks. Simulated payments do not establish actual card settlement or completed refunds.",
+    },
+    {
+      label: "Matching and acceptance deadlines",
+      result:
+        "The 90-second threshold is the matching-job timeout before assignment; 60 seconds is the acceptance deadline for an assigned task. They apply according to job and assignment status and cannot be simplified to immediate versus advance booking. This passenger entry still supports advance bookings only.",
+      limits:
+        "These two flow groups did not complete an actual 90-second matching-timeout check. Other dedicated quote-expiry, acceptance-timeout and rejected-dispatch recovery results are not included in the 108 stages here.",
+    },
+    {
+      label: "Driver, address and connection recovery",
+      result:
+        "Reassignment kept the original order and updated its license plate. F used Google address search and reverse geocoding in this run. Denying location permission triggered no reverse lookup; an out-of-area address created no order; restoring a valid address allowed normal booking and cancellation. H paused simulated locations, showed a delay on the original page and updated after resuming. G reassigned the same order after the original driver's rejection.",
+      limits:
+        "Missing required driver data, map failures, timeouts or zero candidates, disconnection or a lost response during submission, duplicate requests and cross-device use remain incomplete. G's replacement-driver ride screen was not captured. Simulated locations do not establish real road positioning.",
+    },
+    {
+      label: "Documents, ratings, complaints and special services",
+      result:
+        "A and B retained four HTML documents tied to their orders. Two were complete synthetic ride certificates, explicitly marked unofficial. A's lost-property case completed internal notes, assignment, resolution, closure and five audit receipts. A low rating with contact consent created a case; E without contact consent created none. An attempted rating change was rejected and the original score stayed unchanged. Refreshing history retained the original three orders.",
+      limits:
+        "Document not-ready or failure recovery, official issuance and operator details, fare and service complaints, real contact and return of lost property still need verification. Welfare and accessible-service products, eligibility, supply and applicable journeys remain required; ordinary bookings or synthetic documents do not replace them.",
+    },
+    {
+      label: "Cancellation, completion and phone prompts",
+      result:
+        "Original images show that A's tracking ended after completion. The main states for C's cancellation and G's rejection were correct, and the rehearsal area showed no active task. The pre-booking contact-phone prompt appeared only once, explicitly separated sign-in verification from contact verification, and offered an account-management link.",
+      limits:
+        "C and G's tracking cards were outside the original image bounds, so their visibility is unproven. A's original image also did not show its full order ID. These narrow terminal-state and prompt results do not establish every ride branch.",
+    },
+  ],
+  sharedRunCancellationPolicy:
+    "Current policy: cancellation has no fee when allowed, with checks for incorrect or additional charges. Refunds are checked separately only when a charge was actually made. An uncharged cancellation needs no fabricated refund. Historical pending checks mentioning cancellation fees or refunds below do not introduce a cancellation-fee rule.",
+  sharedRunSimulationLimits:
+    "External driver and vehicle qualifications, driver locations, payments and notifications remain explicitly simulated. Internal orders, identity, fares, dispatches, payments and cases use their original flows. These results do not establish real transport, a connected phone call or official operating credentials.",
+  verifiedCasesHeading: "Historical verified-case summary (48d94)",
+  historicalScopeNote:
+    "The original 48d94 snapshot below is preserved in full. Its references to this version, verified results and missing coverage describe that historical rehearsal and do not directly describe current conditions. Newer checks above supplement only what was actually checked; they neither rewrite old results nor erase remaining gaps.",
+  sourceSnapshotLabel: "Source snapshot: ",
+  sourceSnapshotSeparator: "); checked at ",
+  stageGroupHeader: "Stage group",
+  stepCountHeader: "Step count",
+  resultHeader: "Result",
+  totalLabel: "Total",
+  caseListHeading: "Historical case list (UC01–UC16, archived original)",
+  caseListIntro:
+    "Expand each case to read its prerequisites, steps, expected outcomes, actual checks and missing coverage. Status text is written separately for every case rather than replaced with a single pass/fail label that could conceal its specific gaps.",
+  scenarioLabel: "Scenario: ",
+  preconditionLabel: "Prerequisites: ",
+  stepsLabel: "Steps: ",
+  expectedLabel: "Expected result: ",
+  verifiedLabel: "Actual checks: ",
+  missingLabel: "Not yet covered: ",
+  archiveHeading:
+    "Complete historical original images and offline archive (48d94)",
+  archivePrefix:
+    "Detailed actions and checks are listed case by case above. Original screenshots are also available in a hash-verified offline demonstration archive (",
+  archiveMid: " files, SHA-256 ",
+  archiveSuffix:
+    ") from the responsible team. The case list on this page is itself a complete readable record, rather than a substitute summary of the offline archive.",
+};

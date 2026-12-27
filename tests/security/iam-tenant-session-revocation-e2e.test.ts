@@ -207,6 +207,9 @@ describe("IAM-OP-AUTH-E2E-001: Session Revocation, Downgrade, Suspension & Isola
   const otherTenantId = "tenant-security-002";
 
   let oidcServer: MockOidcServer;
+  /** What the API itself answered to refused callback exchanges. The browser
+   * only sees a redirect, so the API contract is asserted from here. */
+  let exchangeRefusals: { status: number; code: string | undefined }[] = [];
   let auditService: AuditNotificationService;
   let identityRepository: IdentityRepository;
   let tenantPartnerService: TenantPartnerService;
@@ -219,6 +222,7 @@ describe("IAM-OP-AUTH-E2E-001: Session Revocation, Downgrade, Suspension & Isola
   let seededOtherAdminUser: { userId: string; email: string };
 
   beforeEach(async () => {
+    exchangeRefusals = [];
     process.env = { ...originalEnv };
     process.env.DRTS_ENV = "production";
     process.env.APP_ENV = "production";
@@ -434,6 +438,10 @@ describe("IAM-OP-AUTH-E2E-001: Session Revocation, Downgrade, Suspension & Isola
             headers: { "Content-Type": "application/json" },
           });
         } catch (err: any) {
+          exchangeRefusals.push({
+            status: err?.getStatus?.(),
+            code: err?.getResponse?.()?.error?.code,
+          });
           return new Response(
             JSON.stringify(err?.getResponse?.() || { error: err?.message }),
             {
@@ -1091,7 +1099,30 @@ describe("IAM-OP-AUTH-E2E-001: Session Revocation, Downgrade, Suspension & Isola
       return { authState, codeChallenge, nonce, stateCookie };
     }
 
-    // ── Negative Case 1: Tampered State Cookie -> 400 ─────────────────────────
+    // A person is looking at these responses: each goes back to /login with one
+    // code, creates no session and ends the attempt. Only an exchange denial
+    // reached the API, whose own answer stays 403 AUTH_SESSION_EXCHANGE_DENIED.
+    function expectDenied(
+      res: Awaited<ReturnType<typeof tenantAuthGet>>,
+      code: string,
+    ) {
+      expect(exchangeRefusals.splice(0)).toEqual(
+        code === "AUTH_SESSION_EXCHANGE_DENIED" ? [{ status: 403, code }] : [],
+      );
+      expect(res.status).toBe(307);
+      expect(res.headers.get("location")).toBe(
+        `https://tenant.drts.internal/login?error=${code}`,
+      );
+      expect(res.cookies.get(TENANT_SESSION_COOKIE_NAME)).toBeUndefined();
+      expect(res.cookies.get(TENANT_CSRF_COOKIE_NAME)).toBeUndefined();
+      expect(res.cookies.get(TENANT_OIDC_STATE_COOKIE_NAME)).toMatchObject({
+        value: "",
+        maxAge: 0,
+        path: "/api/auth",
+      });
+    }
+
+    // ── Negative Case 1: Tampered State Cookie -> AUTH_STATE_EXPIRED ──────────
     {
       const { authState, codeChallenge, nonce, stateCookie } =
         await startLogin();
@@ -1114,9 +1145,7 @@ describe("IAM-OP-AUTH-E2E-001: Session Revocation, Downgrade, Suspension & Isola
       const tamperedCookieRes = await tenantAuthGet(tamperedCookieReq, {
         params: Promise.resolve({ auth: ["tenant", "callback"] }),
       });
-      expect(tamperedCookieRes.status).toBe(400);
-      const err = await tamperedCookieRes.json();
-      expect(err.error).toBe("AUTH_SESSION_EXCHANGE_DENIED");
+      expectDenied(tamperedCookieRes, "AUTH_STATE_EXPIRED");
     }
 
     // ── Negative Case 2: State Parameter Mismatch -> Redirect /login ──────────
@@ -1141,9 +1170,7 @@ describe("IAM-OP-AUTH-E2E-001: Session Revocation, Downgrade, Suspension & Isola
       const stateMismatchRes = await tenantAuthGet(stateMismatchReq, {
         params: Promise.resolve({ auth: ["tenant", "callback"] }),
       });
-      expect(stateMismatchRes.status).toBe(307);
-      const redirectLoc = stateMismatchRes.headers.get("location");
-      expect(redirectLoc).toContain("error=AUTH_STATE_MISMATCH");
+      expectDenied(stateMismatchRes, "AUTH_STATE_MISMATCH");
     }
 
     // ── Negative Case 3: PKCE Verifier Mismatch (Tampered in State Envelope) ──
@@ -1176,9 +1203,7 @@ describe("IAM-OP-AUTH-E2E-001: Session Revocation, Downgrade, Suspension & Isola
       const pkceMismatchRes = await tenantAuthGet(pkceMismatchReq, {
         params: Promise.resolve({ auth: ["tenant", "callback"] }),
       });
-      expect(pkceMismatchRes.status).toBe(403);
-      const err = await pkceMismatchRes.json();
-      expect(err.error).toBe("AUTH_SESSION_EXCHANGE_DENIED");
+      expectDenied(pkceMismatchRes, "AUTH_SESSION_EXCHANGE_DENIED");
     }
 
     // ── Negative Case 4: PKCE Challenge Mismatch (Auth code issued for wrong challenge)
@@ -1203,9 +1228,7 @@ describe("IAM-OP-AUTH-E2E-001: Session Revocation, Downgrade, Suspension & Isola
       const wrongChallengeRes = await tenantAuthGet(wrongChallengeReq, {
         params: Promise.resolve({ auth: ["tenant", "callback"] }),
       });
-      expect(wrongChallengeRes.status).toBe(403);
-      const err = await wrongChallengeRes.json();
-      expect(err.error).toBe("AUTH_SESSION_EXCHANGE_DENIED");
+      expectDenied(wrongChallengeRes, "AUTH_SESSION_EXCHANGE_DENIED");
     }
 
     // ── Negative Case 5: Nonce Mismatch (IdP ID token nonce mismatch) ─────────
@@ -1230,9 +1253,7 @@ describe("IAM-OP-AUTH-E2E-001: Session Revocation, Downgrade, Suspension & Isola
       const wrongNonceRes = await tenantAuthGet(wrongNonceReq, {
         params: Promise.resolve({ auth: ["tenant", "callback"] }),
       });
-      expect(wrongNonceRes.status).toBe(403);
-      const err = await wrongNonceRes.json();
-      expect(err.error).toBe("AUTH_SESSION_EXCHANGE_DENIED");
+      expectDenied(wrongNonceRes, "AUTH_SESSION_EXCHANGE_DENIED");
     }
 
     // ── Negative Case 6: Missing Nonce (IdP ID token lacks nonce claim) ───────
@@ -1259,9 +1280,7 @@ describe("IAM-OP-AUTH-E2E-001: Session Revocation, Downgrade, Suspension & Isola
       const missingNonceRes = await tenantAuthGet(missingNonceReq, {
         params: Promise.resolve({ auth: ["tenant", "callback"] }),
       });
-      expect(missingNonceRes.status).toBe(403);
-      const err = await missingNonceRes.json();
-      expect(err.error).toBe("AUTH_SESSION_EXCHANGE_DENIED");
+      expectDenied(missingNonceRes, "AUTH_SESSION_EXCHANGE_DENIED");
     }
 
     // ── Happy Path: Successful First Exchange & State Replay ──────────────────
@@ -1293,7 +1312,7 @@ describe("IAM-OP-AUTH-E2E-001: Session Revocation, Downgrade, Suspension & Isola
         "https://tenant.drts.internal/dashboard",
       );
 
-      // State Replay -> Already consumed -> 403 AUTH_SESSION_EXCHANGE_DENIED
+      // State Replay -> Already consumed -> AUTH_SESSION_EXCHANGE_DENIED
       const replayCallbackReq = new NextRequest(
         `https://tenant.drts.internal/api/auth/tenant/callback?code=${authCode}&state=${authState}`,
         {
@@ -1305,9 +1324,7 @@ describe("IAM-OP-AUTH-E2E-001: Session Revocation, Downgrade, Suspension & Isola
       const replayCallbackRes = await tenantAuthGet(replayCallbackReq, {
         params: Promise.resolve({ auth: ["tenant", "callback"] }),
       });
-      expect(replayCallbackRes.status).toBe(403);
-      const replayErr = await replayCallbackRes.json();
-      expect(replayErr.error).toBe("AUTH_SESSION_EXCHANGE_DENIED");
+      expectDenied(replayCallbackRes, "AUTH_SESSION_EXCHANGE_DENIED");
     }
   });
 });

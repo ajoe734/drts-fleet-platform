@@ -1,10 +1,19 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import {
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { runInThisContext } from "node:vm";
 import { test } from "node:test";
 import { createApiObserverCore } from "../../../tools/voice-d2-live-provider/api-observer-proxy.mjs";
@@ -28,7 +37,9 @@ import {
   preparedBudget,
   preparedCaseRequirements,
   preparedScenario,
+  readCurrentCandidate,
   readPreparedGrant,
+  validatePreparedGrant,
 } from "../../../tools/voice-d2-live-provider/prepared-case-requirements.mjs";
 import { buildCaseResultsReport } from "../../../tools/voice-d2-live-provider/report-builder.mjs";
 import { evaluateAllCases } from "../../../tools/voice-d2-live-provider/scenario-evaluator.mjs";
@@ -38,12 +49,17 @@ import {
   synthesizePreparedCaller,
 } from "../../../tools/voice-d2-live-provider/synthetic-audio.mjs";
 
-const candidate_sha = "a".repeat(40);
+const currentCandidateUrl = new URL(
+  "../../../tools/voice-d2-live-provider/current-candidate.json",
+  import.meta.url,
+);
+const currentCandidate = JSON.parse(readFileSync(currentCandidateUrl, "utf8"));
+const candidate_sha = currentCandidate.candidate_sha;
 const tool_sha = "b".repeat(40);
 const principal = "c".repeat(64);
 const cases = PREPARED_CASE_IDS;
 const receipt = {
-  release: "F4",
+  release: currentCandidate.release,
   candidate_sha,
   tool_sha,
   cases,
@@ -1436,4 +1452,302 @@ test("manual dispatch checkout pins, trusted job linkage and no fabricated pass 
   }
   results.case_results.at(-1).status = "pass";
   assert.equal(matchesPreparedRun(bundle, inputs, expected), false);
+});
+
+const f5Sha = "5".repeat(40);
+const f5Candidate = { release: "F5", candidate_sha: f5Sha };
+
+function assertCandidateRegistryMatchesDoc(candidate, docMarkdown) {
+  const sectionStart = docMarkdown.search(/^## 3\./m);
+  assert.ok(sectionStart >= 0, "release candidate doc missing section 3");
+  const afterStart = docMarkdown.slice(sectionStart);
+  const nextHeading = afterStart.slice(5).search(/^## /m);
+  const section =
+    nextHeading >= 0 ? afterStart.slice(0, nextHeading + 5) : afterStart;
+  const rows = [];
+  for (const rawLine of section.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith("|")) continue;
+    const cells = line
+      .split("|")
+      .slice(1, -1)
+      .map((cell) => cell.trim());
+    if (cells.length < 3) continue;
+    if (cells[0] === "候選" || cells.every((cell) => /^:?-{3,}:?$/.test(cell)))
+      continue;
+    const strip = (value) => value.replace(/[*`]/g, "").trim();
+    rows.push({
+      release: strip(cells[0]),
+      candidate_sha: strip(cells[1]),
+      status: strip(cells[2]),
+    });
+  }
+  const activeRows = rows.filter((row) => row.status.includes("目前有效基線"));
+  assert.equal(
+    activeRows.length,
+    1,
+    `expected exactly 1 active baseline row, found ${activeRows.length}`,
+  );
+  assert.equal(activeRows[0].release, candidate.release);
+  assert.equal(activeRows[0].candidate_sha, candidate.candidate_sha);
+}
+
+test("pure grant validation follows registered candidate transitions and rejects mismatches and invalid registries", () => {
+  assert.deepEqual(readCurrentCandidate(), currentCandidate);
+  assert.deepEqual(Object.keys(currentCandidate).sort(), [
+    "candidate_sha",
+    "release",
+  ]);
+  const requirementsSource = readFileSync(
+    new URL(
+      "../../../tools/voice-d2-live-provider/prepared-case-requirements.mjs",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  assert.doesNotMatch(requirementsSource, /["']F\d+["']/);
+  assert.ok(!requirementsSource.includes(currentCandidate.candidate_sha));
+
+  const f5GrantEnv = env({ release: "F5", candidate_sha: f5Sha });
+  const accepted = validatePreparedGrant(f5Sha, cases, f5Candidate, f5GrantEnv);
+  assert.equal(accepted.release, "F5");
+  assert.equal(accepted.candidate_sha, f5Sha);
+
+  // Old candidate, release mismatch, receipt SHA mismatch, dispatched SHA mismatch,
+  // and matching unregistered SHA must all be denied.
+  for (const [dispatchedSha, overrides] of [
+    [f5Sha, { release: currentCandidate.release, candidate_sha }],
+    [candidate_sha, { release: currentCandidate.release, candidate_sha }],
+    [f5Sha, { release: "F4", candidate_sha: f5Sha }],
+    [f5Sha, { release: "F6", candidate_sha: f5Sha }],
+    [f5Sha, { release: "F5", candidate_sha }],
+    [candidate_sha, { release: "F5", candidate_sha: f5Sha }],
+    ["9".repeat(40), { release: "F5", candidate_sha: "9".repeat(40) }],
+  ]) {
+    assert.throws(
+      () =>
+        validatePreparedGrant(
+          dispatchedSha,
+          cases,
+          f5Candidate,
+          env(overrides),
+        ),
+      /separate_case_authorization_required/,
+    );
+  }
+
+  for (const badCandidate of [
+    null,
+    undefined,
+    "F5",
+    [],
+    {},
+    { release: "F5" },
+    { candidate_sha: f5Sha },
+    { release: "", candidate_sha: f5Sha },
+    { release: "F0", candidate_sha: f5Sha },
+    { release: "F5", candidate_sha: "A".repeat(40) },
+    { release: "F5", candidate_sha: "abc" },
+    { release: "F5", candidate_sha: f5Sha, extra: true },
+  ]) {
+    assert.throws(
+      () => validatePreparedGrant(f5Sha, cases, badCandidate, f5GrantEnv),
+      /separate_case_authorization_required/,
+    );
+  }
+});
+
+test("malformed registered values stay denied when grant and dispatch carry the same values", () => {
+  for (const bad of [
+    { release: "", candidate_sha: f5Sha },
+    { release: "F0", candidate_sha: f5Sha },
+    { release: "F5", candidate_sha: "abc" },
+    { release: "F5", candidate_sha: "A".repeat(40) },
+  ]) {
+    assert.throws(
+      () => validatePreparedGrant(bad.candidate_sha, cases, bad, env(bad)),
+      /separate_case_authorization_required/,
+    );
+  }
+});
+
+test("official grant entrypoints read only checked-in registry and fail closed on missing or malformed files", async () => {
+  const f5GrantEnv = env({ release: "F5", candidate_sha: f5Sha });
+  const overrideEnv = {
+    ...f5GrantEnv,
+    CURRENT_CANDIDATE_PATH: "/tmp/override.json",
+    D2_CURRENT_CANDIDATE_PATH: "/tmp/override.json",
+    CURRENT_CANDIDATE_JSON: JSON.stringify(f5Candidate),
+    CURRENT_CANDIDATE_RELEASE: "F5",
+    CURRENT_CANDIDATE_SHA: f5Sha,
+    CANDIDATE_RELEASE: "F5",
+    RELEASE: "F5",
+  };
+  assert.throws(
+    () => readPreparedGrant(f5Sha, cases, overrideEnv),
+    /separate_case_authorization_required/,
+  );
+  assert.throws(
+    () => preparedBudget(f5Sha, cases, overrideEnv),
+    /separate_case_authorization_required/,
+  );
+
+  // Even when dispatched SHA and receipt SHA match each other and release matches,
+  // differing from current-candidate.json must fail closed.
+  for (const fn of [readPreparedGrant, preparedBudget]) {
+    assert.throws(
+      () => fn(tool_sha, cases, env({ candidate_sha: tool_sha })),
+      /separate_case_authorization_required/,
+    );
+  }
+
+  const workDir = mkdtempSync(join(tmpdir(), "voice-d2-candidate-registry-"));
+  try {
+    const toolDir = join(workDir, "tools", "voice-d2-live-provider");
+    mkdirSync(toolDir, { recursive: true });
+    const reqTarget = join(toolDir, "prepared-case-requirements.mjs");
+    copyFileSync(
+      new URL(
+        "../../../tools/voice-d2-live-provider/prepared-case-requirements.mjs",
+        import.meta.url,
+      ),
+      reqTarget,
+    );
+    mkdirSync(join(workDir, "tests"), { recursive: true });
+    symlinkSync(
+      fileURLToPath(new URL("../../../tests/fixtures", import.meta.url)),
+      join(workDir, "tests", "fixtures"),
+    );
+
+    const isolated = await import(pathToFileURL(reqTarget).href);
+    const registryPath = join(toolDir, "current-candidate.json");
+
+    // Missing registry file
+    for (const fn of [isolated.readPreparedGrant, isolated.preparedBudget]) {
+      assert.throws(
+        () => fn(f5Sha, cases, f5GrantEnv),
+        /separate_case_authorization_required/,
+      );
+    }
+
+    // Malformed registry files
+    for (const content of [
+      "{invalid",
+      "",
+      "null",
+      "[]",
+      "{}",
+      JSON.stringify({ release: "F5" }),
+      JSON.stringify({ candidate_sha: f5Sha }),
+      JSON.stringify({ release: "", candidate_sha: f5Sha }),
+      JSON.stringify({ release: "F5", candidate_sha: "abc" }),
+      JSON.stringify({ release: "F5", candidate_sha: "A".repeat(40) }),
+      JSON.stringify({ release: "F5", candidate_sha: f5Sha, extra: 1 }),
+    ]) {
+      writeFileSync(registryPath, content, "utf8");
+      for (const fn of [isolated.readPreparedGrant, isolated.preparedBudget]) {
+        assert.throws(
+          () => fn(f5Sha, cases, f5GrantEnv),
+          /separate_case_authorization_required/,
+        );
+      }
+    }
+
+    // Valid F5 registry file accepts F5 grant and rejects previous F4 grant
+    writeFileSync(registryPath, JSON.stringify(f5Candidate), "utf8");
+    assert.equal(
+      isolated.readPreparedGrant(f5Sha, cases, f5GrantEnv).release,
+      "F5",
+    );
+    assert.equal(
+      isolated.preparedBudget(f5Sha, cases, f5GrantEnv).max_budget_usd,
+      5,
+    );
+    assert.throws(
+      () => isolated.readPreparedGrant(candidate_sha, cases, env()),
+      /separate_case_authorization_required/,
+    );
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("three-case dry-run requires no grant and emits no grant content", () => {
+  const runner = fileURLToPath(
+    new URL(
+      "../../../tools/voice-d2-live-provider/offline-contract.mjs",
+      import.meta.url,
+    ),
+  );
+  const probe = spawnSync(process.execPath, [runner], {
+    encoding: "utf8",
+    timeout: 10_000,
+    env: {
+      CANDIDATE_SHA: candidate_sha,
+      CASES: cases.join(","),
+      DRY_RUN: "true",
+      D2_PREPARED_GRANT_BASE64: "",
+    },
+  });
+  assert.ifError(probe.error);
+  assert.equal(probe.status, 0, probe.stderr);
+  const output = probe.stdout + probe.stderr;
+  const plan = JSON.parse(probe.stdout);
+  assert.equal(plan.dry_run, true);
+  assert.equal(plan.prepared_case_requirements.length, 3);
+  assert.equal(plan.prepared_budget, undefined);
+  for (const privateValue of [
+    ...Object.values(receipt.c07_fixture),
+    receipt.geo_sandbox_search_description,
+    ...Object.values(receipt.g11_geo_sandbox_search_descriptions),
+  ]) {
+    assert.ok(!output.includes(privateValue));
+  }
+});
+
+test("current-candidate.json matches the unique active baseline row in release candidate doc section 3", () => {
+  const releaseDoc = readFileSync(
+    new URL(
+      "../../../docs/04-uat/voice-customer-service-release-candidate.md",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  assertCandidateRegistryMatchesDoc(currentCandidate, releaseDoc);
+
+  const activeStatus = "**已凍結（目前有效基線）**";
+  const activeLines = releaseDoc
+    .split("\n")
+    .filter((line) => line.startsWith("|") && line.includes(activeStatus));
+  assert.equal(activeLines.length, 1);
+  const [activeLine] = activeLines;
+  const oldLine = activeLine.replace(activeStatus, "**已由 F5 取代**");
+  const f5Row = `| **F5** | \`${f5Sha}\` | ${activeStatus} | test |`;
+  const swap = (lines) => releaseDoc.replace(activeLine, () => lines);
+  const docWithF5Active = swap(`${oldLine}\n${f5Row}`);
+  const docWithTwoActive = swap(`${activeLine}\n${f5Row}`);
+  const docWithNoActive = swap(oldLine);
+
+  // Single-side updates and malformed active markers must fail.
+  assert.throws(() =>
+    assertCandidateRegistryMatchesDoc(f5Candidate, releaseDoc),
+  );
+  assert.throws(() =>
+    assertCandidateRegistryMatchesDoc(
+      { release: currentCandidate.release, candidate_sha: f5Sha },
+      releaseDoc,
+    ),
+  );
+  assert.throws(() =>
+    assertCandidateRegistryMatchesDoc(currentCandidate, docWithF5Active),
+  );
+  assert.throws(() =>
+    assertCandidateRegistryMatchesDoc(currentCandidate, docWithTwoActive),
+  );
+  assert.throws(() =>
+    assertCandidateRegistryMatchesDoc(currentCandidate, docWithNoActive),
+  );
+
+  // Synchronized update passes.
+  assertCandidateRegistryMatchesDoc(f5Candidate, docWithF5Active);
 });

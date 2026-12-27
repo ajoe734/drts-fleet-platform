@@ -10,6 +10,7 @@ import type {
   ServiceAreaAdminMutationResponse,
   ServiceAreaBoundaryRecord,
 } from "@drts/contracts";
+import { isDriverAffiliationCurrentlyActive } from "../fleet-human-role-hosted/protocol";
 import { PartnerFixture } from "../system-remediation/sr-partner-notify-qa-20260917/partner-fixture";
 
 type Data = Record<string, any>;
@@ -351,19 +352,46 @@ export class NoncoreTravelFixture {
       "professional_driver_license",
       "taxi_driver_registration",
     ]);
-    // Approval provides canonical registration, not the separate own-Fleet
-    // driver affiliation. Establish that existing durable relation normally.
-    await call(
-      `admin/drivers/${encodeURIComponent(driver.canonicalDriverId)}/fleet-affiliations`,
+    const driverAffiliations = await call<{
+      items?: Array<{
+        affiliationId?: string;
+        driverId?: string;
+        fleetPartnerId?: string;
+        affiliationType?: string;
+        effectiveFrom?: string;
+        effectiveUntil?: string | null;
+      }>;
+    }>(
+      `admin/fleet-partners/${encodeURIComponent(fleet.fleetPartnerId)}/drivers`,
       this.platform,
-      "POST",
-      {
-        fleetPartnerId: fleet.fleetPartnerId,
-        affiliationType: "contracted_under",
-        effectiveFrom: `${from}T00:00:00.000Z`,
-        effectiveUntil: `${until}T23:59:59.000Z`,
-      },
     );
+    const asOf = new Date().toISOString();
+    const activeDriverAffiliations = (driverAffiliations.items ?? []).filter(
+      (item) =>
+        typeof item.driverId === "string" &&
+        item.driverId === driver.canonicalDriverId &&
+        typeof item.fleetPartnerId === "string" &&
+        item.fleetPartnerId === fleet.fleetPartnerId &&
+        typeof item.effectiveFrom === "string" &&
+        isDriverAffiliationCurrentlyActive(
+          {
+            driverId: item.driverId,
+            fleetPartnerId: item.fleetPartnerId,
+            effectiveFrom: item.effectiveFrom,
+            effectiveUntil: item.effectiveUntil ?? null,
+          },
+          asOf,
+        ),
+    );
+    expect(
+      activeDriverAffiliations,
+      `Expected exactly 1 active approval-provisioned driver affiliation for ${driver.canonicalDriverId} in ${fleet.fleetPartnerId}`,
+    ).toHaveLength(1);
+    expect(activeDriverAffiliations[0]).toMatchObject({
+      driverId: driver.canonicalDriverId,
+      fleetPartnerId: fleet.fleetPartnerId,
+      affiliationType: "contracted_under",
+    });
     const vehicleDraft = await fleetCall(
       "fleet-partner/supply-submissions/vehicles",
       "POST",

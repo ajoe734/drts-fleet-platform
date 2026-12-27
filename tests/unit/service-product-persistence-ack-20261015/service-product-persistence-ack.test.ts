@@ -192,7 +192,7 @@ describe("SERVICE-PRODUCT-PERSISTENCE-ACK-20261015: canonical write ACK and erro
           serviceProductCode: "taxi_reservation",
           active: true,
           effectiveFrom: "2026-01-01T00:00:00.000Z",
-          effectiveUntil: "2027-01-01T00:00:00.000Z",
+          effectiveUntil: "2036-12-31T23:59:59.000Z",
         },
         "req-ack-policy-01",
       ),
@@ -330,7 +330,7 @@ describe("SERVICE-PRODUCT-PERSISTENCE-ACK-20261015: canonical write ACK and erro
             serviceProductCode: "credit_card_airport_transfer",
             active: true,
             effectiveFrom: "2026-01-01T00:00:00.000Z",
-            effectiveUntil: "2027-01-01T00:00:00.000Z",
+            effectiveUntil: "2036-12-31T23:59:59.000Z",
           },
           "req-policy-fail",
         ),
@@ -348,7 +348,7 @@ describe("SERVICE-PRODUCT-PERSISTENCE-ACK-20261015: canonical write ACK and erro
         serviceProductCode: "credit_card_airport_transfer",
         active: true,
         effectiveFrom: "2026-01-01T00:00:00.000Z",
-        effectiveUntil: "2027-01-01T00:00:00.000Z",
+        effectiveUntil: "2036-12-31T23:59:59.000Z",
       },
       "req-policy-retry-ok",
     );
@@ -529,7 +529,7 @@ describe("SERVICE-PRODUCT-PERSISTENCE-ACK-20261015: canonical write ACK and erro
         serviceProductCode: "taxi_realtime",
         active: true,
         effectiveFrom: "2026-01-01T00:00:00.000Z",
-        effectiveUntil: "2027-01-01T00:00:00.000Z",
+        effectiveUntil: "2036-12-31T23:59:59.000Z",
       },
       "req-mem-policy",
     );
@@ -566,7 +566,7 @@ describe("SERVICE-PRODUCT-PERSISTENCE-ACK-20261015: canonical write ACK and erro
       serviceProductCode: "insurance_replacement_vehicle",
       active: true,
       effectiveFrom: "2026-01-01T00:00:00.000Z",
-      effectiveUntil: "2027-01-01T00:00:00.000Z",
+      effectiveUntil: "2036-12-31T23:59:59.000Z",
     });
     expect(syncPolicy).not.toBeInstanceOf(Promise);
     expect(syncPolicy.active).toBe(true);

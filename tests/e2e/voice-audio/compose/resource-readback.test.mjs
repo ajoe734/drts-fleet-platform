@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
 import { Socket } from "node:net";
-import { after, mock, test } from "node:test";
+import { after, describe, it, mock, test } from "node:test";
 import { inspect } from "node:util";
 import {
   artifactRef,
@@ -565,19 +565,17 @@ test("FIELD_STAGES gives each of the 19 pinned fields the stage that first suppl
         "fixtureSha256",
         "dataSha256",
       ],
-      asterisk: [
-        "pbxPackageDigest",
-        "corpusSha256",
-        "pbxModuleManifest",
-        "audioProfile",
-      ],
-      worker: [
-        "workerImageDigest",
-        "configSha256",
+      asterisk: ["pbxPackageDigest", "corpusSha256", "pbxModuleManifest"],
+      worker: ["workerImageDigest", "configSha256"],
+      provider: [
         "promptSha256",
         "toolSchemaSha256",
+        "provider",
+        "model",
+        "region",
+        "protocol",
+        "audioProfile",
       ],
-      provider: ["provider", "model", "region", "protocol"],
     },
   );
 });
@@ -641,10 +639,13 @@ test("a stage that hands over no resource supplies no field", async () => {
   const readback = createResourceReadback(readersOf(world));
   assert.deepEqual(await readback.api_db(undefined, {}), {});
   assert.deepEqual(Object.keys(await readback.provider({}, {})).sort(), [
+    "audioProfile",
     "model",
+    "promptSha256",
     "protocol",
     "provider",
     "region",
+    "toolSchemaSha256",
   ]);
 });
 
@@ -708,13 +709,15 @@ test("changing the approved values changes the verdict and never the readback", 
   assert.deepEqual([seen[1], seen[3]], ["match", "candidateSha_mismatch"]);
 });
 
-test("each field that drifts in the running resource stops the run", async (t) => {
-  assert.deepEqual(
-    Object.keys(DRIFT).sort(),
-    PINNED_FIELDS.filter((name) => name !== "runNamespaceHash").sort(),
-  );
+describe("each field that drifts in the running resource stops the run", () => {
+  it("has a change for every field", () => {
+    assert.deepEqual(
+      Object.keys(DRIFT).sort(),
+      PINNED_FIELDS.filter((name) => name !== "runNamespaceHash").sort(),
+    );
+  });
   for (const [name, change] of Object.entries(DRIFT)) {
-    await t.test(name, async () => {
+    it(name, async () => {
       const world = makeWorld();
       change(world);
       const { fields } = await assertRefused(
@@ -730,11 +733,13 @@ test("each field that drifts in the running resource stops the run", async (t) =
   }
 });
 
-test("each field without a usable source is missing and never filled in", async (t) => {
-  assert.deepEqual(Object.keys(LOSS).sort(), [...PINNED_FIELDS].sort());
+describe("each field without a usable source is missing and never filled in", () => {
+  it("has a loss for every field", () => {
+    assert.deepEqual(Object.keys(LOSS).sort(), [...PINNED_FIELDS].sort());
+  });
   for (const [name, losses] of Object.entries(LOSS)) {
     for (const [label, change] of losses) {
-      await t.test(`${name}: ${label}`, async () => {
+      it(`${name}: ${label}`, async () => {
         const world = makeWorld();
         change(world);
         assert.equal(Object.hasOwn(await observe(world), name), false);
@@ -1040,9 +1045,9 @@ test("with the real readback at all four stages, a matching run makes its calls 
   ]);
 });
 
-test("each drifted field stops runHarness at the stage where it is due", async (t) => {
+describe("each drifted field stops runHarness at the stage where it is due", () => {
   for (const [name, change] of Object.entries(DRIFT)) {
-    await t.test(name, async () => {
+    it(name, async () => {
       const world = makeWorld();
       change(world);
       const error = assertStoppedAt(
@@ -1060,10 +1065,10 @@ test("each drifted field stops runHarness at the stage where it is due", async (
   }
 });
 
-test("each missing field stops runHarness at the stage where it is due", async (t) => {
+describe("each missing field stops runHarness at the stage where it is due", () => {
   for (const [name, losses] of Object.entries(LOSS)) {
     for (const [label, change, stage = FIELD_STAGES[name]] of losses) {
-      await t.test(`${name}: ${label}`, async () => {
+      it(`${name}: ${label}`, async () => {
         const world = makeWorld();
         change(world);
         const error = assertStoppedAt(
@@ -1077,7 +1082,7 @@ test("each missing field stops runHarness at the stage where it is due", async (
   }
 });
 
-test("a resource of another execution stops runHarness at its own stage", async (t) => {
+describe("a resource of another execution stops runHarness at its own stage", () => {
   const foreign = makeWorld({ namespace: id("another run") });
   for (const [stage, reason] of [
     ["api_db", "runNamespaceHash_cross_run"],
@@ -1085,7 +1090,7 @@ test("a resource of another execution stops runHarness at its own stage", async 
     ["asterisk", "runNamespaceHash_missing"],
     ["worker", "runNamespaceHash_missing"],
   ]) {
-    await t.test(stage, async () => {
+    it(stage, async () => {
       const world = makeWorld();
       world.containers[stage] = foreign.containers[stage];
       const run = await runFormal(world, realReadback(world));
@@ -1094,7 +1099,7 @@ test("a resource of another execution stops runHarness at its own stage", async 
   }
 });
 
-test("every stage compares the earlier fields again", async (t) => {
+describe("every stage compares the earlier fields again", () => {
   const foreign = makeWorld({ namespace: id("another run") });
   for (const [index, stage] of REQUIRED_STAGE_IDS.slice(1).entries()) {
     for (const [name, reason, change] of [
@@ -1105,7 +1110,7 @@ test("every stage compares the earlier fields again", async (t) => {
       ],
       ["a new migration", "schemaVersion_mismatch", DRIFT.schemaVersion],
     ]) {
-      await t.test(`${name} after ${REQUIRED_STAGE_IDS[index]}`, async () => {
+      it(`${name} after ${REQUIRED_STAGE_IDS[index]}`, async () => {
         const world = makeWorld();
         const readback = createResourceReadback(readersOf(world));
         const run = await runFormal(world, (current) => (resource, ctx) => {
@@ -1163,4 +1168,17 @@ test("without dueFields a stage compares all 19, so a real readback is refused a
     return true;
   });
   assert.deepEqual(released, [resources.get("api_db")]);
+});
+
+test("an empty PBX password cannot mask the next line or a metadata auth switch", async () => {
+  const config = async (codec, enabled) => {
+    const world = makeWorld();
+    world.settings.asterisk["etc/ari.conf"] = `password=  \nallow=${codec}\n`;
+    world.settings.worker.VOICE_API_USE_METADATA_TOKEN = enabled;
+    return (await observe(world)).configSha256;
+  };
+  const original = await config("ulaw", "true");
+  assert.ok(original);
+  assert.notEqual(original, await config("alaw", "true"));
+  assert.notEqual(original, await config("ulaw", "false"));
 });

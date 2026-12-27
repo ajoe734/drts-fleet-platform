@@ -11,6 +11,7 @@ import {
   handlePartnerTotpEnroll,
   type FleetCredentialConfig,
 } from "../../../../lib/portal-credential-handlers";
+import type { LoginErrorCode } from "../../../../lib/login-error-messages";
 
 const SESSION_COOKIE_NAME = "drts_session";
 const CSRF_COOKIE_NAME = "drts_csrf";
@@ -129,6 +130,28 @@ function sanitizeReturnPath(rawReturnUrl: string, origin: string): string {
   }
 }
 
+// A person is looking at the answer to GET login and callback, so every failure
+// goes back to /login, which explains the code in their language. Only a code
+// from this app's own list travels: never the authorization code, the state,
+// the invitation token or anything the API wrote.
+function failToLogin(request: NextRequest, error: LoginErrorCode) {
+  const loginUrl = new URL("/login", browserOrigin(request));
+  loginUrl.searchParams.set("error", error);
+  const response = NextResponse.redirect(loginUrl);
+  response.cookies.delete("drts_oidc_state");
+  return response;
+}
+
+// A 4xx with the API's own error code is the API refusing this login. Any other
+// failure (5xx, rate limit, Cloud Run's own 403) says nothing about the person.
+function isApiRefusal(res: Response, data: any): boolean {
+  return (
+    res.status >= 400 &&
+    res.status < 500 &&
+    typeof data?.error?.code === "string"
+  );
+}
+
 export async function GET(
   request: NextRequest,
   context: { params: Promise<{ auth: string[] }> },
@@ -153,80 +176,75 @@ export async function GET(
     // login path above, which is scoped to exactly this deployment's fleet.
     const invitationToken = request.nextUrl.searchParams.get("token")?.trim();
 
-    let res: Response;
-    if (invitationToken) {
-      res = await apiFetch("/api/auth/partner/invitation-login", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          invitationToken,
-          redirectUri: callbackUrl,
-          ...(partnerId ? { partnerId } : {}),
-        }),
-      });
-    } else {
-      if (!partnerId) {
-        return NextResponse.json(
-          {
-            error: "FLEET_SELECTOR_REQUIRED",
-            message:
-              "Missing fleet scope configuration: DRTS_FLEET_PARTNER_ID is required.",
-          },
-          { status: 503 },
+    if (!invitationToken && !partnerId) {
+      return failToLogin(request, "FLEET_SELECTOR_REQUIRED");
+    }
+
+    try {
+      const res = invitationToken
+        ? await apiFetch("/api/auth/partner/invitation-login", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              invitationToken,
+              redirectUri: callbackUrl,
+              ...(partnerId ? { partnerId } : {}),
+            }),
+          })
+        : await apiFetch(
+            `/api/auth/partner/login?${new URLSearchParams({
+              redirect_uri: callbackUrl,
+              partner_id: partnerId,
+            })}`,
+          );
+      const data = await res.json();
+
+      if (!res.ok || !data?.data?.authorization_url) {
+        if (!isApiRefusal(res, data)) {
+          return failToLogin(request, "AUTH_CALLBACK_UNAVAILABLE");
+        }
+        // AUTH_SESSION_EXCHANGE_DENIED here means the API does not allow this
+        // site's callback address; a new invitation would not help.
+        return failToLogin(
+          request,
+          invitationToken && data.error.code !== "AUTH_SESSION_EXCHANGE_DENIED"
+            ? "INVITATION_INVALID"
+            : "AUTH_LOGIN_FAILED",
         );
       }
-      const query = new URLSearchParams({
-        redirect_uri: callbackUrl,
-        partner_id: partnerId,
+
+      const { authorization_url, state_token } = data.data;
+      const cookiePayload = JSON.stringify({
+        stateToken: state_token,
+        returnUrl,
       });
-      res = await apiFetch(`/api/auth/partner/login?${query}`);
+
+      const redirectRes = NextResponse.redirect(authorization_url);
+      redirectRes.cookies.set("drts_oidc_state", cookiePayload, {
+        httpOnly: true,
+        secure: isSecureEnvironment(request),
+        sameSite: "lax",
+        maxAge: 600,
+        path: "/",
+      });
+      return redirectRes;
+    } catch {
+      return failToLogin(request, "AUTH_CALLBACK_UNAVAILABLE");
     }
-    const data = await res.json();
-
-    if (!res.ok || !data.data?.authorization_url) {
-      return NextResponse.json(
-        {
-          error: data.error?.code || "AUTH_LOGIN_FAILED",
-          message:
-            data.error?.message ||
-            (invitationToken
-              ? "Could not generate invitation login URL"
-              : "Could not generate partner login URL"),
-        },
-        { status: res.status && res.status >= 400 ? res.status : 500 },
-      );
-    }
-
-    const { authorization_url, state_token } = data.data;
-    const cookiePayload = JSON.stringify({
-      stateToken: state_token,
-      returnUrl,
-    });
-
-    const redirectRes = NextResponse.redirect(authorization_url);
-    redirectRes.cookies.set("drts_oidc_state", cookiePayload, {
-      httpOnly: true,
-      secure: isSecureEnvironment(request),
-      sameSite: "lax",
-      maxAge: 600,
-      path: "/",
-    });
-    return redirectRes;
   }
 
   if (action === "callback") {
-    const code = request.nextUrl.searchParams.get("code") || "";
-    const state = request.nextUrl.searchParams.get("state") || "";
+    const code = request.nextUrl.searchParams.get("code")?.trim() || "";
+    const state = request.nextUrl.searchParams.get("state")?.trim() || "";
+    const providerError = request.nextUrl.searchParams.get("error");
     const stateCookie = request.cookies.get("drts_oidc_state")?.value || "";
 
-    if (!stateCookie) {
-      return NextResponse.json(
-        {
-          error: "AUTH_SESSION_EXCHANGE_DENIED",
-          message:
-            "OIDC state cookie missing or expired. Managed HttpOnly BFF state boundary enforced.",
-        },
-        { status: 400 },
+    if (providerError || !code) {
+      return failToLogin(
+        request,
+        providerError === "access_denied"
+          ? "AUTH_LOGIN_CANCELLED"
+          : "AUTH_LOGIN_FAILED",
       );
     }
 
@@ -243,63 +261,71 @@ export async function GET(
       stateToken = stateCookie;
     }
 
-    const callbackUrl = `${browserOrigin(request)}/api/auth/callback`;
-
-    const exchangeRes = await apiFetch("/api/auth/partner/callback-session", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-oidc-state-token": stateToken,
-      },
-      body: JSON.stringify({
-        provider: "oidc",
-        callbackUrl,
-        code,
-        state,
-        ...(pkceVerifier ? { pkceVerifier } : {}),
-      }),
-    });
-
-    const data = await exchangeRes.json();
-    if (!exchangeRes.ok || !data.data?.access_token) {
-      return NextResponse.json(
-        {
-          error: data.error?.code || "AUTH_SESSION_EXCHANGE_DENIED",
-          message:
-            data.error?.message || "Partner OIDC session exchange failed",
-        },
-        { status: exchangeRes.status },
-      );
+    // Whether the state matches is for the API to decide; without both halves
+    // there is nothing for it to compare.
+    if (!state || !stateToken) {
+      return failToLogin(request, "AUTH_STATE_EXPIRED");
     }
 
-    const session = data.data;
-    const csrfToken = randomBytes(32).toString("base64url");
-    const targetRedirect = sanitizeReturnPath(
-      returnUrl,
-      browserOrigin(request),
-    );
-    const response = NextResponse.redirect(
-      new URL(targetRedirect, browserOrigin(request)),
-    );
+    const callbackUrl = `${browserOrigin(request)}/api/auth/callback`;
 
-    response.cookies.set(SESSION_COOKIE_NAME, session.access_token, {
-      httpOnly: true,
-      secure: isSecureEnvironment(request),
-      sameSite: "lax",
-      maxAge: 8 * 60 * 60,
-      path: "/",
-    });
+    try {
+      const exchangeRes = await apiFetch("/api/auth/partner/callback-session", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-oidc-state-token": stateToken,
+        },
+        body: JSON.stringify({
+          provider: "oidc",
+          callbackUrl,
+          code,
+          state,
+          ...(pkceVerifier ? { pkceVerifier } : {}),
+        }),
+      });
 
-    response.cookies.set(CSRF_COOKIE_NAME, csrfToken, {
-      httpOnly: false,
-      secure: isSecureEnvironment(request),
-      sameSite: "lax",
-      maxAge: 8 * 60 * 60,
-      path: "/",
-    });
+      const data = await exchangeRes.json();
+      if (!exchangeRes.ok || !data?.data?.access_token) {
+        return failToLogin(
+          request,
+          isApiRefusal(exchangeRes, data)
+            ? "AUTH_SESSION_EXCHANGE_DENIED"
+            : "AUTH_CALLBACK_UNAVAILABLE",
+        );
+      }
 
-    response.cookies.delete("drts_oidc_state");
-    return response;
+      const session = data.data;
+      const csrfToken = randomBytes(32).toString("base64url");
+      const targetRedirect = sanitizeReturnPath(
+        returnUrl,
+        browserOrigin(request),
+      );
+      const response = NextResponse.redirect(
+        new URL(targetRedirect, browserOrigin(request)),
+      );
+
+      response.cookies.set(SESSION_COOKIE_NAME, session.access_token, {
+        httpOnly: true,
+        secure: isSecureEnvironment(request),
+        sameSite: "lax",
+        maxAge: 8 * 60 * 60,
+        path: "/",
+      });
+
+      response.cookies.set(CSRF_COOKIE_NAME, csrfToken, {
+        httpOnly: false,
+        secure: isSecureEnvironment(request),
+        sameSite: "lax",
+        maxAge: 8 * 60 * 60,
+        path: "/",
+      });
+
+      response.cookies.delete("drts_oidc_state");
+      return response;
+    } catch {
+      return failToLogin(request, "AUTH_CALLBACK_UNAVAILABLE");
+    }
   }
 
   if (action === "session") {

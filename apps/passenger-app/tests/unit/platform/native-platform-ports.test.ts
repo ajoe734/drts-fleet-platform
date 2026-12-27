@@ -5,7 +5,7 @@ vi.mock("expo-secure-store", () => ({
   deleteItemAsync: vi.fn(),
 }));
 vi.mock("expo-web-browser", () => ({ openAuthSessionAsync: vi.fn() }));
-vi.mock("expo-linking", () => ({ openURL: vi.fn() }));
+vi.mock("expo-linking", () => ({ openURL: vi.fn(), getLinkingURL: vi.fn() }));
 vi.mock("expo-modules-core", () => ({
   uuid: { v4: vi.fn(() => "native-uuid") },
 }));
@@ -19,6 +19,7 @@ import {
   NATIVE_PASSENGER_PAYMENT_RETURN_URI,
   isNativePassengerPaymentReturnUri,
   createNativePassengerInitialRouteIntent,
+  createNativePassengerPaymentReturns,
   createNativePassengerPendingPaymentBindStore,
   createNativePassengerSecureStore,
   createNativePassengerOAuthBrowser,
@@ -87,6 +88,9 @@ function modules() {
       openURL: vi
         .fn<NativePassengerExpoModules["linking"]["openURL"]>()
         .mockResolvedValue(true),
+      getLinkingURL: vi
+        .fn<NativePassengerExpoModules["linking"]["getLinkingURL"]>()
+        .mockReturnValue(null),
     },
     appState: {
       currentState: "active",
@@ -610,32 +614,152 @@ describe("cold payment return intent and minimal pending bind store", () => {
     ).toBe(false);
     expect(isNativePassengerPaymentReturnUri(null)).toBe(false);
 
-    const getInitialURL = vi
-      .fn<() => Promise<string | null>>()
-      .mockResolvedValue(
-        `${NATIVE_PASSENGER_PAYMENT_RETURN_URI}?ecpay_3ds=failed`,
-      );
+    const taken = vi.fn(async () => true);
     const consume = createNativePassengerInitialRouteIntent({
-      openURL: vi.fn(),
-      getInitialURL,
+      take: taken,
+      expectNext: vi.fn(),
     });
     expect(await consume()).toBe("payment");
     expect(await consume()).toBeNull();
-    expect(getInitialURL).toHaveBeenCalledTimes(1);
-
-    const oauthConsume = createNativePassengerInitialRouteIntent({
-      openURL: vi.fn(),
-      getInitialURL: vi.fn(async () => "drtspassenger://auth/callback?code=1"),
+    expect(taken).toHaveBeenCalledTimes(1);
+    const nothing = createNativePassengerInitialRouteIntent({
+      take: async () => false,
+      expectNext: vi.fn(),
     });
-    expect(await oauthConsume()).toBeNull();
+    expect(await nothing()).toBeNull();
+  });
+  describe("payment return links", () => {
+    const KEY = "drts.passenger.payment.return.v1";
+    const LINK = `${NATIVE_PASSENGER_PAYMENT_RETURN_URI}?ecpay_3ds=completed`;
+    /** A phone that keeps what is stored, and the last link the App received. */
+    function phone(link: string | null) {
+      const kept = new Map<string, string>();
+      const { m } = modules();
+      const s = m.secureStore;
+      vi.mocked(s.getItemAsync).mockImplementation(
+        async (key) => kept.get(key) ?? null,
+      );
+      vi.mocked(s.setItemAsync).mockImplementation(async (key, value) => {
+        kept.set(key, value);
+      });
+      vi.mocked(s.deleteItemAsync).mockImplementation(async (key) => {
+        kept.delete(key);
+      });
+      const receives = (url: string | null) =>
+        vi.mocked(m.linking.getLinkingURL).mockReturnValue(url);
+      receives(link);
+      /** The App as it starts: nothing but the phone's store survives. */
+      const start = () =>
+        createNativePassengerPlatformPorts({
+          baseUrl: "https://api.invalid",
+          callbackUri: "drtspassenger://auth",
+          modules: m,
+        });
+      const opens = () => start().consumeInitialRouteIntent!();
+      const verify = async () => {
+        const { paymentBrowser } = start();
+        if (paymentBrowser.status !== "ready") throw Error("no browser");
+        return paymentBrowser.port.openAction("https://3ds.invalid");
+      };
+      return { m, kept, receives, start, opens, verify };
+    }
 
-    const failingConsume = createNativePassengerInitialRouteIntent({
-      openURL: vi.fn(),
-      getInitialURL: vi.fn(async () => {
+    it("opens the payment screen once for a link, and again for another one", async () => {
+      const { kept, receives, opens } = phone(LINK);
+      expect(await opens()).toBe("payment");
+      expect(kept.get(KEY)).toBe(
+        JSON.stringify({ kind: "payment_return_used", url: LINK }),
+      );
+      expect(await opens()).toBeNull();
+      expect(await opens()).toBeNull();
+      receives(`${NATIVE_PASSENGER_PAYMENT_RETURN_URI}?ecpay_3ds=failed`);
+      expect(await opens()).toBe("payment");
+      expect(await opens()).toBeNull();
+    });
+    it("remembers nothing about any other link", async () => {
+      const { m, kept, receives, opens } = phone(null);
+      expect(await opens()).toBeNull();
+      receives("drtspassenger://auth/callback?code=secret-code");
+      expect(await opens()).toBeNull();
+      vi.mocked(m.linking.getLinkingURL).mockImplementation(() => {
         throw new Error("linking unavailable");
-      }),
+      });
+      expect(await opens()).toBeNull();
+      expect(kept.size).toBe(0);
     });
-    expect(await failingConsume()).toBeNull();
+    it("counts the same link as new after the App has opened a 3DS page", async () => {
+      const { m, receives, opens, verify } = phone(LINK);
+      expect(await opens()).toBe("payment");
+      // Android ends the App while the 3DS page is open: no answer ever comes.
+      const open = deferred<never>();
+      vi.mocked(m.browser.openAuthSessionAsync).mockReturnValueOnce(
+        open.promise,
+      );
+      receives(null);
+      void verify();
+      await vi.waitFor(() =>
+        expect(m.browser.openAuthSessionAsync).toHaveBeenCalledTimes(1),
+      );
+      receives(LINK);
+      expect(await opens()).toBe("payment");
+      expect(await opens()).toBeNull();
+    });
+    it.each([
+      ["returned", async () => ({ type: "success", url: LINK })],
+      ["given up", async () => ({ type: "dismiss" })],
+      [
+        "failed to open",
+        async () => {
+          throw new Error("no browser on this phone");
+        },
+      ],
+    ])(
+      "leaves no link for a later start when the 3DS page has %s",
+      async (_end, answer) => {
+        const { m, opens, verify } = phone(LINK);
+        expect(await opens()).toBe("payment");
+        vi.mocked(m.browser.openAuthSessionAsync).mockImplementation(
+          answer as never,
+        );
+        await verify().catch(() => {});
+        expect(await opens()).toBeNull();
+      },
+    );
+    it("leaves no link for a later sign-in when nobody is signed in", async () => {
+      const signedOut = phone(LINK);
+      expect(await signedOut.start().store.read()).toBeNull();
+      expect(await signedOut.opens()).toBeNull();
+
+      const signedIn = phone(LINK);
+      const ports = signedIn.start();
+      await ports.store.write(pair);
+      expect(await ports.store.read()).toEqual(pair);
+      expect(signedIn.kept.has(KEY)).toBe(false);
+      // A session that turns out to be revoked is cleared, not read again.
+      await ports.store.clear();
+      expect(await signedIn.opens()).toBeNull();
+    });
+    it("keeps working when the phone cannot store what was used", async () => {
+      const { m, start, opens, verify } = phone(LINK);
+      const broken = async () => {
+        throw new Error("secure store unavailable");
+      };
+      vi.mocked(m.secureStore.deleteItemAsync).mockImplementation(broken);
+      vi.mocked(m.secureStore.setItemAsync).mockImplementation(broken);
+      expect(await opens()).toBe("payment");
+      expect(await verify()).toEqual({ type: "cancelled" });
+      expect(await start().store.read()).toBeNull();
+      vi.mocked(m.secureStore.getItemAsync).mockImplementation(broken);
+      expect(
+        await createNativePassengerPaymentReturns(
+          m.linking,
+          m.secureStore,
+        ).take(),
+      ).toBe(true);
+      // The session itself is not covered up.
+      await expect(start().store.read()).rejects.toThrow("unavailable");
+      await expect(start().store.clear()).rejects.toThrow("unavailable");
+    });
   });
   it("stores only minimal owner-scoped pending bind fields and ignores unrelated JSON payloads", async () => {
     const s = storage();

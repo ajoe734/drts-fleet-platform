@@ -1929,6 +1929,61 @@ export class OwnedMobilityRepository {
   }
 
   /**
+   * Copies an order's confirmed booking conditions onto its active assignment
+   * and driver task. Run it in the transaction that changed the order, with
+   * both rows locked by `loadOrderCancellationForUpdate`. Only the booking
+   * fields are written: status, deadlines, driver and vehicle stay as stored.
+   * A closed or replaced offer keeps its history, so a missing active row is
+   * a conflict that must roll the order change back too.
+   */
+  async updateActiveDispatchBooking(
+    executor: OwnedMobilityQueryExecutor,
+    assignment: Pick<
+      DispatchAssignmentRecord,
+      "assignmentId" | "taskId" | "orderId"
+    >,
+    order: Pick<
+      OwnedOrderRecord,
+      "bookingQualification" | "bookingRequirements" | "serviceProductCode"
+    >,
+  ): Promise<void> {
+    const now = new Date().toISOString();
+    const booking = {
+      bookingQualification: order.bookingQualification,
+      bookingRequirements: order.bookingRequirements,
+      serviceProductCode: order.serviceProductCode,
+    };
+    const { assignmentId, taskId, orderId } = assignment;
+    const assignments = await executor.query(
+      `UPDATE ops.phase1_dispatch_assignments
+       SET updated_at = $4::timestamptz, record = record || $5::jsonb
+       WHERE assignment_id = $1 AND task_id = $2 AND order_id = $3
+         AND status IN ('assigned', 'accepted')`,
+      [
+        assignmentId,
+        taskId,
+        orderId,
+        now,
+        JSON.stringify({ ...booking, updatedAt: now }),
+      ],
+    );
+    const tasks = await executor.query(
+      `UPDATE ops.phase1_driver_tasks
+       SET updated_at = $4::timestamptz, record = record || $5::jsonb
+       WHERE assignment_id = $1 AND task_id = $2 AND order_id = $3
+         AND status IN ('pending_acceptance', 'accepted')`,
+      [assignmentId, taskId, orderId, now, JSON.stringify(booking)],
+    );
+    if (assignments.rowCount !== 1 || tasks.rowCount !== 1)
+      throw new ApiRequestError(
+        409,
+        "DISPATCH_ASSIGNMENT_CHANGED",
+        "The active assignment changed before the booking update.",
+        { orderId, assignmentId },
+      );
+  }
+
+  /**
    * Inserts a brand-new order row for the pure-prepare voice command path.
    * Unlike `persistOrderWorkflow`'s blind `ON CONFLICT ... DO UPDATE` upsert
    * (used by legacy fire-and-forget writers), this never overwrites an

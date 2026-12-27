@@ -4,6 +4,15 @@
 # once the server has sent that page, or for `cold_start` once the App has sent a
 # request (or after 3 minutes): the screen is left alone while a web view or the
 # App starts. The step after it still decides on the screen.
+# iOS asks "Open" the first time another program opens the App: the simulator tool
+# in `cold_start_signed_out`, Safari in `cold_start_signed_in`. Both wait for that
+# question, or for the App if nothing is asked. Left unanswered it covers the
+# screen for every later scenario. The optional tap alone gives up after 7 seconds.
+# Before opening Safari for LINE, Google, or 3DS, iOS asks "Continue". All eight
+# entry points wait up to 90s for `Continue|<page heading>`: tapping Continue
+# when shown, or skipping it only when the target page heading is visible and
+# `/served/<page>` proves this scenario's current login/binding request was served,
+# then asserting `/wait/<page>` reports `{ served: true }`.
 appId: com.cctechsupport.drts.passenger
 name: pax-native-ios-return
 ---
@@ -15,6 +24,9 @@ name: pax-native-ios-return
       - stopApp
       - evalScript: ${http.get(CONTROL + '/mark/cold_start')}
       - openLink: drtspassenger://payment-methods/return?ecpay_3ds=completed
+      - extendedWaitUntil:
+          visible: Open|登入或註冊
+          timeout: 90000
       - tapOn:
           text: Open
           optional: true
@@ -41,8 +53,22 @@ name: pax-native-ios-return
           timeout: 90000
       - tapOn:
           id: auth-oauth-line
-      - tapOn: Continue
-      - evalScript: ${http.get(CONTROL + '/wait/login_page')}
+      - extendedWaitUntil:
+          visible: Continue|模擬第三方登入
+          timeout: 90000
+      - runFlow:
+          when:
+            visible: Continue
+          commands:
+            - tapOn: Continue
+      - runFlow:
+          when:
+            visible: 模擬第三方登入
+          commands:
+            - evalScript: ${output.browserServed = json(http.get(CONTROL + '/served/login_page').body)}
+            - assertTrue: ${output.browserServed.served}
+      - evalScript: ${output.browserPage = json(http.get(CONTROL + '/wait/login_page').body)}
+      - assertTrue: ${output.browserPage.served}
       - extendedWaitUntil:
           visible: 以測試帳號登入
           timeout: 60000
@@ -101,10 +127,80 @@ name: pax-native-ios-return
       - takeScreenshot: running_login_link
       - evalScript: ${http.get(CONTROL + '/mark/links_done')}
 
+# --- The last five sign out in the App first, so none depends on another --------
+- runFlow:
+    when:
+      true: ${['account_switch_pending', 'pending_dismissed', 'google_login_return', 'google_manual_return', 'google_cancelled'].includes(SCENARIO)}
+    commands:
+      - launchApp
+      - extendedWaitUntil:
+          visible:
+            id: app-nav-account|auth-oauth-google
+          timeout: 90000
+      # Signed in by the scenario before this one.
+      - runFlow:
+          when:
+            visible:
+              id: app-nav-account
+          commands:
+            - extendedWaitUntil:
+                notVisible:
+                  id: booking-loading
+                timeout: 30000
+            - tapOn:
+                id: app-nav-account
+            - scrollUntilVisible:
+                element:
+                  id: account-logout
+                  enabled: true
+                timeout: 60000
+            - tapOn:
+                id: account-logout
+      - extendedWaitUntil:
+          visible:
+            id: auth-oauth-google
+            enabled: true
+          timeout: 60000
+      - assertNotVisible:
+          id: app-nav-account
+
+# Both scenarios about an unconfirmed check start with a sign-in of their own.
+- runFlow:
+    when:
+      true: ${['account_switch_pending', 'pending_dismissed'].includes(SCENARIO)}
+    commands:
+      - evalScript: ${http.get(CONTROL + '/mark/signed_out')}
+      - tapOn:
+          id: auth-oauth-line
+      - extendedWaitUntil:
+          visible: Continue|模擬第三方登入
+          timeout: 90000
+      - runFlow:
+          when:
+            visible: Continue
+          commands:
+            - tapOn: Continue
+      - runFlow:
+          when:
+            visible: 模擬第三方登入
+          commands:
+            - evalScript: ${output.browserServed = json(http.get(CONTROL + '/served/login_page').body)}
+            - assertTrue: ${output.browserServed.served}
+      - evalScript: ${output.browserPage = json(http.get(CONTROL + '/wait/login_page').body)}
+      - assertTrue: ${output.browserPage.served}
+      - extendedWaitUntil:
+          visible: 以測試帳號登入
+          timeout: 60000
+      - tapOn: 以測試帳號登入
+      - extendedWaitUntil:
+          visible:
+            id: app-nav-account
+          timeout: 60000
+
 # --- Every 3DS scenario makes its own binding and opens the 3DS page -----------
 - runFlow:
     when:
-      true: ${['completed_without_card', 'completed', 'cancelled_3ds', 'closed_browser', 'cold_start_signed_in'].includes(SCENARIO)}
+      true: ${['completed_without_card', 'completed', 'cancelled_3ds', 'closed_browser', 'cold_start_signed_in', 'account_switch_pending', 'pending_dismissed'].includes(SCENARIO)}
     commands:
       - launchApp
       - extendedWaitUntil:
@@ -152,8 +248,22 @@ name: pax-native-ios-return
       - assertVisible: 尚需完成外部驗證，付款結果待確認。
       - tapOn:
           id: payment-verify
-      - tapOn: Continue
-      - evalScript: ${http.get(CONTROL + '/wait/three_ds_page')}
+      - extendedWaitUntil:
+          visible: Continue|模擬 3DS 驗證（非綠界）
+          timeout: 90000
+      - runFlow:
+          when:
+            visible: Continue
+          commands:
+            - tapOn: Continue
+      - runFlow:
+          when:
+            visible: 模擬 3DS 驗證（非綠界）
+          commands:
+            - evalScript: ${output.browserServed = json(http.get(CONTROL + '/served/three_ds_page').body)}
+            - assertTrue: ${output.browserServed.served}
+      - evalScript: ${output.browserPage = json(http.get(CONTROL + '/wait/three_ds_page').body)}
+      - assertTrue: ${output.browserPage.served}
       - extendedWaitUntil:
           visible: 完成驗證
           timeout: 60000
@@ -162,9 +272,9 @@ name: pax-native-ios-return
 # --- Answer 3DS, then choose "return to the App" on the formal page ------------
 - runFlow:
     when:
-      true: ${['completed_without_card', 'completed', 'cancelled_3ds'].includes(SCENARIO)}
+      true: ${['completed_without_card', 'completed', 'cancelled_3ds', 'account_switch_pending', 'pending_dismissed'].includes(SCENARIO)}
     commands:
-      - tapOn: "${SCENARIO == 'cancelled_3ds' ? '取消驗證' : '完成驗證'}"
+      - tapOn: "${['cancelled_3ds', 'account_switch_pending', 'pending_dismissed'].includes(SCENARIO) ? '取消驗證' : '完成驗證'}"
       - evalScript: ${http.get(CONTROL + '/wait/return_page')}
       - extendedWaitUntil:
           visible: 返回 App 付款方式
@@ -196,7 +306,7 @@ name: pax-native-ios-return
 
 - runFlow:
     when:
-      true: ${SCENARIO == 'completed_without_card' || SCENARIO == 'cancelled_3ds'}
+      true: ${['completed_without_card', 'cancelled_3ds', 'account_switch_pending', 'pending_dismissed'].includes(SCENARIO)}
     commands:
       - assertVisible:
           id: payment-error
@@ -231,6 +341,9 @@ name: pax-native-ios-return
       - takeScreenshot: cold_start_signed_in_safari
       - evalScript: ${http.get(CONTROL + '/mark/cold_start')}
       - tapOn: 返回 App 付款方式
+      - extendedWaitUntil:
+          visible: Open|重新查詢付款方式
+          timeout: 90000
       - tapOn:
           text: Open
           optional: true
@@ -289,49 +402,422 @@ name: pax-native-ios-return
           id: payment-pending
       - takeScreenshot: completed_without_card_listed_later
 
-# --- Google: sign out in the App first, then open the simulated Google page ----
+# --- Another passenger signs in while the check is unconfirmed ------------------
+# Each passenger has one card from the start. If A's check reached B, the App would
+# take B's own card for the new one and show success, so the checks below see it.
+- runFlow:
+    when:
+      true: ${SCENARIO == 'account_switch_pending'}
+    commands:
+      - assertVisible:
+          id: payment-pending
+      - assertNotVisible:
+          id: payment-success
+      - takeScreenshot: account_switch_pending_a
+      - tapOn:
+          id: app-nav-account
+      - scrollUntilVisible:
+          element:
+            id: account-logout
+            enabled: true
+          timeout: 60000
+      - tapOn:
+          id: account-logout
+      - extendedWaitUntil:
+          visible:
+            id: auth-oauth-line
+            enabled: true
+          timeout: 60000
+      - assertNotVisible:
+          id: app-nav-account
+      - takeScreenshot: account_switch_pending_signed_out
+      - tapOn:
+          id: auth-oauth-line
+      - extendedWaitUntil:
+          visible: Continue|模擬第三方登入
+          timeout: 90000
+      - runFlow:
+          when:
+            visible: Continue
+          commands:
+            - tapOn: Continue
+      - runFlow:
+          when:
+            visible: 模擬第三方登入
+          commands:
+            - evalScript: ${output.browserServed = json(http.get(CONTROL + '/served/login_page').body)}
+            - assertTrue: ${output.browserServed.served}
+      - evalScript: ${output.browserPage = json(http.get(CONTROL + '/wait/login_page').body)}
+      - assertTrue: ${output.browserPage.served}
+      - extendedWaitUntil:
+          visible: 以第二位乘客登入
+          timeout: 60000
+      - tapOn: 以第二位乘客登入
+      - extendedWaitUntil:
+          visible:
+            id: app-nav-account
+          timeout: 60000
+      - tapOn:
+          id: app-nav-account
+      - scrollUntilVisible:
+          element:
+            id: app-nav-payment
+          timeout: 60000
+      - evalScript: ${http.get(CONTROL + '/mark/b_payment_screen')}
+      - tapOn:
+          id: app-nav-payment
+      - extendedWaitUntil:
+          visible:
+            id: payment-label-sim-card-b-own
+          timeout: 30000
+      - extendedWaitUntil:
+          notVisible:
+            id: payment-loading
+          timeout: 30000
+      - assertVisible:
+          id: payment-add
+          enabled: true
+      - assertNotVisible:
+          id: payment-label-sim-card-own
+      - assertNotVisible:
+          id: payment-pending
+      - assertNotVisible:
+          id: payment-success
+      - takeScreenshot: account_switch_pending_b
+      # B can add a card: the form opens and can be sent. Nothing is sent as B.
+      - tapOn:
+          id: payment-add
+      - evalScript: ${http.get(CONTROL + '/wait/card_form')}
+      - extendedWaitUntil:
+          visible:
+            id: payment-bind
+            enabled: true
+          timeout: 60000
+      - assertNotVisible:
+          id: payment-pending
+      - takeScreenshot: account_switch_pending_b_form
+      - tapOn:
+          id: payment-back
+      - extendedWaitUntil:
+          visible:
+            id: payment-add
+            enabled: true
+          timeout: 30000
+      # The very link that brought A back, while the App is open and to start it.
+      - evalScript: ${http.get(CONTROL + '/mark/old_link_opened')}
+      - openLink: drtspassenger://payment-methods/return?ecpay_3ds=failed
+      - tapOn:
+          text: Open
+          optional: true
+      - extendedWaitUntil:
+          visible:
+            id: payment-refresh
+          timeout: 30000
+      - tapOn:
+          id: payment-refresh
+      - extendedWaitUntil:
+          visible:
+            id: payment-label-sim-card-b-own
+          timeout: 30000
+      - extendedWaitUntil:
+          notVisible:
+            id: payment-loading
+          timeout: 30000
+      - assertVisible:
+          id: payment-add
+          enabled: true
+      - assertNotVisible:
+          id: payment-label-sim-card-own
+      - assertNotVisible:
+          id: payment-pending
+      - assertNotVisible:
+          id: payment-success
+      - takeScreenshot: account_switch_pending_b_old_link
+      - stopApp
+      - evalScript: ${http.get(CONTROL + '/mark/cold_start')}
+      - openLink: drtspassenger://payment-methods/return?ecpay_3ds=failed
+      - tapOn:
+          text: Open
+          optional: true
+      - evalScript: ${http.get(CONTROL + '/wait/cold_start')}
+      - extendedWaitUntil:
+          visible:
+            id: native-passenger-application
+          timeout: 90000
+      # Home or payment methods: a used link opens home, and only Android tells the
+      # App that A used this one. Both screens lead to the account screen.
+      - extendedWaitUntil:
+          visible:
+            id: app-nav-account
+          timeout: 30000
+      - extendedWaitUntil:
+          notVisible:
+            id: booking-loading|payment-loading
+          timeout: 30000
+      - assertNotVisible: Unmatched Route
+      - assertNotVisible:
+          id: payment-label-sim-card-own
+      - assertNotVisible:
+          id: payment-pending
+      - assertNotVisible:
+          id: payment-success
+      - takeScreenshot: account_switch_pending_b_cold_start
+      - evalScript: ${http.get(CONTROL + '/mark/cold_start_seen')}
+      - tapOn:
+          id: app-nav-account
+      - scrollUntilVisible:
+          element:
+            id: app-nav-payment
+          timeout: 60000
+      - evalScript: ${http.get(CONTROL + '/mark/b_payment_screen_again')}
+      - tapOn:
+          id: app-nav-payment
+      - extendedWaitUntil:
+          visible:
+            id: payment-label-sim-card-b-own
+          timeout: 30000
+      - extendedWaitUntil:
+          notVisible:
+            id: payment-loading
+          timeout: 30000
+      - assertVisible:
+          id: payment-add
+          enabled: true
+      - assertNotVisible:
+          id: payment-label-sim-card-own
+      - assertNotVisible:
+          id: payment-pending
+      - assertNotVisible:
+          id: payment-success
+      - takeScreenshot: account_switch_pending_b_again
+      # Signing out made the App forget the check, so A sees no success either.
+      - tapOn:
+          id: app-nav-account
+      - scrollUntilVisible:
+          element:
+            id: account-logout
+            enabled: true
+          timeout: 60000
+      - tapOn:
+          id: account-logout
+      - extendedWaitUntil:
+          visible:
+            id: auth-oauth-line
+            enabled: true
+          timeout: 60000
+      - assertNotVisible:
+          id: app-nav-account
+      - tapOn:
+          id: auth-oauth-line
+      - extendedWaitUntil:
+          visible: Continue|模擬第三方登入
+          timeout: 90000
+      - runFlow:
+          when:
+            visible: Continue
+          commands:
+            - tapOn: Continue
+      - runFlow:
+          when:
+            visible: 模擬第三方登入
+          commands:
+            - evalScript: ${output.browserServed = json(http.get(CONTROL + '/served/login_page').body)}
+            - assertTrue: ${output.browserServed.served}
+      - evalScript: ${output.browserPage = json(http.get(CONTROL + '/wait/login_page').body)}
+      - assertTrue: ${output.browserPage.served}
+      - extendedWaitUntil:
+          visible: 以測試帳號登入
+          timeout: 60000
+      - tapOn: 以測試帳號登入
+      - extendedWaitUntil:
+          visible:
+            id: app-nav-account
+          timeout: 60000
+      - tapOn:
+          id: app-nav-account
+      - scrollUntilVisible:
+          element:
+            id: app-nav-payment
+          timeout: 60000
+      - evalScript: ${http.get(CONTROL + '/mark/a_payment_screen')}
+      - tapOn:
+          id: app-nav-payment
+      - extendedWaitUntil:
+          visible:
+            id: payment-label-sim-card-own
+          timeout: 30000
+      - extendedWaitUntil:
+          notVisible:
+            id: payment-loading
+          timeout: 30000
+      - assertVisible:
+          id: payment-add
+          enabled: true
+      - assertNotVisible:
+          id: payment-label-sim-card-b-own
+      - assertNotVisible:
+          id: payment-pending
+      - assertNotVisible:
+          id: payment-success
+      - takeScreenshot: account_switch_pending_a_again
+
+# --- The passenger closes the unconfirmed check and binds a card after all ------
+- runFlow:
+    when:
+      true: ${SCENARIO == 'pending_dismissed'}
+    commands:
+      - assertVisible:
+          id: payment-pending
+      - assertNotVisible:
+          id: payment-success
+      - takeScreenshot: pending_dismissed_cancelled
+      - stopApp
+      - evalScript: ${http.get(CONTROL + '/mark/cold_start')}
+      - launchApp
+      - evalScript: ${http.get(CONTROL + '/wait/cold_start')}
+      - extendedWaitUntil:
+          visible:
+            id: app-nav-account
+          timeout: 90000
+      - assertNotVisible:
+          id: payment-refresh
+      - evalScript: ${http.get(CONTROL + '/mark/cold_start_seen')}
+      - tapOn:
+          id: app-nav-account
+      - scrollUntilVisible:
+          element:
+            id: app-nav-payment
+          timeout: 60000
+      - tapOn:
+          id: app-nav-payment
+      - extendedWaitUntil:
+          visible:
+            id: payment-dismiss-pending
+          timeout: 30000
+      - extendedWaitUntil:
+          notVisible:
+            id: payment-loading
+          timeout: 30000
+      # No card can be added or removed until the passenger closes the check.
+      - assertVisible:
+          id: payment-pending
+      - assertNotVisible:
+          id: payment-success
+      - assertVisible:
+          id: payment-label-sim-card-own
+      - assertVisible:
+          id: payment-remove-sim-card-own
+          enabled: false
+      - assertVisible:
+          id: payment-add
+          enabled: false
+      - takeScreenshot: pending_dismissed_opened_again
+      - evalScript: ${http.get(CONTROL + '/mark/dismiss_pending')}
+      - tapOn:
+          id: payment-dismiss-pending
+      - extendedWaitUntil:
+          visible:
+            id: payment-add
+            enabled: true
+          timeout: 15000
+      - assertNotVisible:
+          id: payment-pending
+      - assertNotVisible:
+          id: payment-success
+      - assertVisible:
+          id: payment-remove-sim-card-own
+          enabled: true
+      - takeScreenshot: pending_dismissed_closed
+      - tapOn:
+          id: payment-add
+      - evalScript: ${http.get(CONTROL + '/wait/card_form')}
+      - extendedWaitUntil:
+          visible:
+            id: payment-bind
+            enabled: true
+          timeout: 60000
+      - tapOn:
+          id: payment-bind
+      - extendedWaitUntil:
+          visible:
+            id: payment-verify
+          timeout: 30000
+      - tapOn:
+          id: payment-verify
+      - extendedWaitUntil:
+          visible: Continue|模擬 3DS 驗證（非綠界）
+          timeout: 90000
+      - runFlow:
+          when:
+            visible: Continue
+          commands:
+            - tapOn: Continue
+      - runFlow:
+          when:
+            visible: 模擬 3DS 驗證（非綠界）
+          commands:
+            - evalScript: ${output.browserServed = json(http.get(CONTROL + '/served/three_ds_page').body)}
+            - assertTrue: ${output.browserServed.served}
+      - evalScript: ${output.browserPage = json(http.get(CONTROL + '/wait/three_ds_page').body)}
+      - assertTrue: ${output.browserPage.served}
+      - extendedWaitUntil:
+          visible: 完成驗證
+          timeout: 60000
+      - tapOn: 完成驗證
+      - evalScript: ${http.get(CONTROL + '/wait/return_page')}
+      - extendedWaitUntil:
+          visible: 返回 App 付款方式
+          timeout: 60000
+      - evalScript: ${http.get(CONTROL + '/mark/return_tap')}
+      - tapOn: 返回 App 付款方式
+      - extendedWaitUntil:
+          visible:
+            id: payment-refresh
+          timeout: 30000
+      - extendedWaitUntil:
+          notVisible:
+            id: payment-loading
+          timeout: 30000
+      - assertVisible:
+          id: payment-success
+          text: 付款方式已依伺服器結果更新。
+      - assertNotVisible:
+          id: payment-pending
+      - assertVisible:
+          id: payment-label-sim-card-own
+      - assertVisible:
+          id: payment-label-sim-card-pending_dismissed
+      - assertVisible:
+          id: payment-add
+          enabled: true
+      - takeScreenshot: pending_dismissed_app
+
+# --- Google: open the simulated Google page ------------------------------------
 # LINE above returns straight to the App. Google returns to the passenger web
 # site's own /auth/callback/google page, and that page opens the App.
 - runFlow:
     when:
       true: ${['google_login_return', 'google_manual_return', 'google_cancelled'].includes(SCENARIO)}
     commands:
-      - launchApp
-      - extendedWaitUntil:
-          visible:
-            id: app-nav-account|auth-oauth-google
-          timeout: 90000
-      # Signed in by the scenario before this one.
-      - runFlow:
-          when:
-            visible:
-              id: app-nav-account
-          commands:
-            - extendedWaitUntil:
-                notVisible:
-                  id: booking-loading
-                timeout: 30000
-            - tapOn:
-                id: app-nav-account
-            - scrollUntilVisible:
-                element:
-                  id: account-logout
-                  enabled: true
-                timeout: 60000
-            - tapOn:
-                id: account-logout
-      - extendedWaitUntil:
-          visible:
-            id: auth-oauth-google
-            enabled: true
-          timeout: 60000
-      - assertNotVisible:
-          id: app-nav-account
       - evalScript: ${http.get(CONTROL + '/mark/google_signed_out')}
       - tapOn:
           id: auth-oauth-google
-      - tapOn: Continue
-      - evalScript: ${http.get(CONTROL + '/wait/google_page')}
+      - extendedWaitUntil:
+          visible: Continue|模擬 Google 登入（非 Google）
+          timeout: 90000
+      - runFlow:
+          when:
+            visible: Continue
+          commands:
+            - tapOn: Continue
+      - runFlow:
+          when:
+            visible: 模擬 Google 登入（非 Google）
+          commands:
+            - evalScript: ${output.browserServed = json(http.get(CONTROL + '/served/google_page').body)}
+            - assertTrue: ${output.browserServed.served}
+      - evalScript: ${output.browserPage = json(http.get(CONTROL + '/wait/google_page').body)}
+      - assertTrue: ${output.browserPage.served}
       - extendedWaitUntil:
           visible: 以測試帳號登入
           timeout: 60000
@@ -388,8 +874,22 @@ name: pax-native-ios-return
       - evalScript: ${http.get(CONTROL + '/mark/google_cancel_shown')}
       - tapOn:
           id: auth-oauth-google
-      - tapOn: Continue
-      - evalScript: ${http.get(CONTROL + '/wait/google_page')}
+      - extendedWaitUntil:
+          visible: Continue|模擬 Google 登入（非 Google）
+          timeout: 90000
+      - runFlow:
+          when:
+            visible: Continue
+          commands:
+            - tapOn: Continue
+      - runFlow:
+          when:
+            visible: 模擬 Google 登入（非 Google）
+          commands:
+            - evalScript: ${output.browserServed = json(http.get(CONTROL + '/served/google_page').body)}
+            - assertTrue: ${output.browserServed.served}
+      - evalScript: ${output.browserPage = json(http.get(CONTROL + '/wait/google_page').body)}
+      - assertTrue: ${output.browserPage.served}
       - extendedWaitUntil:
           visible: 以測試帳號登入
           timeout: 60000

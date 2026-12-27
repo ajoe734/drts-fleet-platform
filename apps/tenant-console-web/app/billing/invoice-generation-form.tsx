@@ -135,7 +135,12 @@ export function InvoiceGenerationForm({
       </fieldset>
       {!enabled ? <p>{t("billing.generate.unavailable", locale)}</p> : null}
       {result ? (
-        <p role={result.ok ? "status" : "alert"}>{result.message}</p>
+        <p
+          role={result.ok ? "status" : "alert"}
+          data-refusal-code={result.ok ? undefined : result.refusalCode}
+        >
+          {result.message}
+        </p>
       ) : null}
       {result?.ok ? (
         <a href={result.href}>{t("billing.generate.open", locale)}</a>

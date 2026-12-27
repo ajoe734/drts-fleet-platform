@@ -4246,7 +4246,17 @@ const en = {
   "login.title": "Tenant Console Sign-In",
   "login.subtitle":
     "Sign in with your organization's managed OIDC identity to access tenant operations, billing, and fulfillment controls.",
-  "login.error.title": "Authentication Error:",
+  "login.error.stateMismatch":
+    "This sign-in does not match the one you started. Please sign in again.",
+  "login.error.stateExpired":
+    "The sign-in expired or its state was lost. Please sign in again.",
+  "login.error.cancelled":
+    "Google sign-in was cancelled. Sign in again to continue.",
+  "login.error.unavailable":
+    "The sign-in service is temporarily unavailable. Please try again later.",
+  "login.error.exchangeDenied":
+    "Google sign-in could not be completed. Check that you are using the Google account that was invited, then try again. If your invitation link has expired or was already used, ask your administrator to send a new one.",
+  "login.error.default": "Sign-in failed. Please try again.",
   "login.tenantIdLabel": "Tenant ID / Hint (Optional)",
   "login.tenantIdPlaceholder": "e.g. tenant-acme-001",
   "login.submit": "Sign in with OIDC",
@@ -8361,7 +8371,13 @@ const zh: Record<keyof typeof en, string> = {
   "login.title": "租戶後台登入",
   "login.subtitle":
     "使用貴組織的受控 OIDC 身分登入，以存取租戶營運、帳單與履約控制。",
-  "login.error.title": "驗證錯誤：",
+  "login.error.stateMismatch": "登入狀態不符，請重新登入。",
+  "login.error.stateExpired": "登入已逾時或登入狀態已遺失，請重新登入。",
+  "login.error.cancelled": "您已取消 Google 登入。如要繼續，請重新登入。",
+  "login.error.unavailable": "登入服務暫時無法使用，請稍後再試。",
+  "login.error.exchangeDenied":
+    "無法完成 Google 登入。請確認使用的是受邀的 Google 帳號後再試一次；若邀請連結已失效或已使用過，請聯絡管理員重新寄送邀請。",
+  "login.error.default": "登入失敗，請重新嘗試。",
   "login.tenantIdLabel": "租戶 ID / 提示（選填）",
   "login.tenantIdPlaceholder": "例如 tenant-acme-001",
   "login.submit": "透過 OIDC 登入",

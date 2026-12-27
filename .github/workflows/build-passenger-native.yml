@@ -85,8 +85,9 @@ jobs:
           environment="$(jq -er --arg profile "$BUILD_PROFILE" '.build[$profile].environment' eas.json)"
           export EAS_BUILD_PROFILE="$BUILD_PROFILE"
           export EXPO_PUBLIC_PASSENGER_MODE="$(jq -er --arg profile "$BUILD_PROFILE" '.build[$profile].env.EXPO_PUBLIC_PASSENGER_MODE' eas.json)"
+          export PASSENGER_EXPECTED_CONNECTION_FILE="$RUNNER_TEMP/passenger-expected-connection.json"
           npx --yes eas-cli@21.4.0 env:exec "$environment" \
-            'node scripts/check-build-connection.mjs' --non-interactive
+            'node scripts/check-build-connection.mjs && node scripts/check-bundled-connection.mjs --capture-expected' --non-interactive
 
       - name: Resolve selected native build configuration
         shell: bash
@@ -169,6 +170,33 @@ jobs:
               echo "::warning::The build finished; its file needs an Expo sign-in to download, so it was not hashed."
               ;;
           esac
+
+      - name: Verify bundled passenger connection in downloaded artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          receipt="$RUNNER_TEMP/passenger-eas-build-receipt.json"
+          artifact_downloaded="false"
+          if jq --exit-status '(.artifact.sha256 | type == "string" and length > 0) and (.artifact.bytes | type == "number")' "$receipt" > /dev/null 2>&1; then
+            artifact_downloaded="true"
+          fi
+          verify_args=(
+            --receipt "$receipt"
+            --artifact "$RUNNER_TEMP/passenger-artifact"
+            --platform "$BUILD_PLATFORM"
+            --profile "$BUILD_PROFILE"
+            --commit "${GITHUB_SHA:-}"
+            --artifact-downloaded "$artifact_downloaded"
+          )
+          if [[ -f "$RUNNER_TEMP/passenger-expected-connection.json" ]]; then
+            verify_args+=(--expected-file "$RUNNER_TEMP/passenger-expected-connection.json")
+          fi
+          verify_exit=0
+          node scripts/check-bundled-connection.mjs "${verify_args[@]}" || verify_exit=$?
+          rm -f "$RUNNER_TEMP/passenger-expected-connection.json"
+          if (( verify_exit != 0 )); then
+            exit "$verify_exit"
+          fi
 
       - name: Preserve the redacted configuration and build receipt
         if: ${{ always() }}
