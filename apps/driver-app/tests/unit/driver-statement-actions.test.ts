@@ -13,6 +13,7 @@ import {
 import type { DriverStatementRecord } from "@drts/contracts";
 
 const boundary = vi.hoisted(() => ({
+  apiBase: "https://driver.invalid",
   get: vi.fn(),
   getList: vi.fn(),
   getPlatformEarningsSummary: vi.fn(),
@@ -41,6 +42,7 @@ vi.mock("react-native-safe-area-context", () => ({
 }));
 vi.mock("expo-router", () => ({ Redirect: "Redirect" }));
 vi.mock("@/lib/api-client", () => ({
+  resolveDriverApiBaseUrl: () => boundary.apiBase,
   getDriverClient: () => ({ ...boundary, isFeatureEnabled: async () => true }),
   isDriverIdentityProvisioned: () => true,
   registerProtectedCacheClearHandler: () => () => {},
@@ -171,6 +173,7 @@ async function mount(element: React.ReactElement): Promise<Renderer> {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  boundary.apiBase = "https://driver.invalid";
   boundary.get.mockReset().mockResolvedValue(freshRecord());
   boundary.getList.mockReset().mockResolvedValue([record()]);
   boundary.getPlatformEarningsSummary.mockReset().mockResolvedValue({
@@ -346,45 +349,81 @@ describe("Driver monthly statement detail and download", () => {
     expect(boundary.openURL).not.toHaveBeenCalled();
   });
 
-  it("re-reads the statement before opening its refreshed server-issued download URL", async () => {
-    const oldMetadata = {
-      kind: "report",
-      subjectId: "statement /driver-1",
-      manifestHash: "hash",
-      host: "example.invalid",
-      keyId: "key",
-      signedAt: "2000-01-01T00:00:00Z",
-      expiresAt: "2000-01-02T00:00:00Z",
-      ttlMinutes: 60,
-      signatureVersion: 1,
-      signature: "old",
-      downloadUrl: "https://example.invalid/expired.pdf",
-      immutable: true as const,
-    };
-    boundary.getList.mockResolvedValue([
-      record({ artifactDownloadMetadata: oldMetadata }),
-    ]);
-    boundary.get.mockResolvedValue(
-      record({
-        artifactDownloadMetadata: {
-          ...oldMetadata,
-          expiresAt: "2099-01-01T00:00:00Z",
-          signature: "new",
-          downloadUrl: "https://example.invalid/refreshed.pdf?signature=new",
-        },
-      }),
-    );
-    const renderer = await mount(React.createElement(EarningsScreen));
-    await press(renderer, copy.download);
-    expect(boundary.get).toHaveBeenCalledWith(
-      "/api/driver/profile/statements/statement%20%2Fdriver-1",
-    );
-    expect(boundary.openURL).toHaveBeenCalledWith(
-      "https://example.invalid/refreshed.pdf?signature=new",
-    );
-    expect(boundary.openURL).toHaveBeenCalledTimes(1);
-    expect(allText(renderer)).not.toContain("下載成功");
-  });
+  it.each([
+    {
+      apiBase: "https://driver.invalid",
+      downloadUrl:
+        "/downloads/report/id%2F1?signed_at=2026-10-15T04%3A00%3A00.000Z&sig=a%2Bb&v=1&v=2",
+      expected:
+        "https://driver.invalid/api/downloads/report/id%2F1?signed_at=2026-10-15T04%3A00%3A00.000Z&sig=a%2Bb&v=1&v=2",
+    },
+    {
+      apiBase: "https://driver.invalid/api",
+      downloadUrl:
+        "/downloads/report/id%2F1?signed_at=2026-10-15T04%3A00%3A00.000Z&sig=a%2Bb&v=1&v=2",
+      expected:
+        "https://driver.invalid/api/downloads/report/id%2F1?signed_at=2026-10-15T04%3A00%3A00.000Z&sig=a%2Bb&v=1&v=2",
+    },
+    {
+      apiBase: "https://driver.invalid",
+      downloadUrl:
+        "/api/downloads/report/id%2F1?signed_at=2026-10-15T04%3A00%3A00.000Z&sig=a%2Bb&v=1&v=2",
+      expected:
+        "https://driver.invalid/api/downloads/report/id%2F1?signed_at=2026-10-15T04%3A00%3A00.000Z&sig=a%2Bb&v=1&v=2",
+    },
+    {
+      apiBase: "https://driver.invalid/api/",
+      downloadUrl:
+        "/api/downloads/report/id%2F1?signed_at=2026-10-15T04%3A00%3A00.000Z&sig=a%2Bb&v=1&v=2",
+      expected:
+        "https://driver.invalid/api/downloads/report/id%2F1?signed_at=2026-10-15T04%3A00%3A00.000Z&sig=a%2Bb&v=1&v=2",
+    },
+    {
+      apiBase: "https://driver.invalid",
+      downloadUrl: "https://example.invalid/refreshed.pdf?signature=new",
+      expected: "https://example.invalid/refreshed.pdf?signature=new",
+    },
+  ])(
+    "re-reads the statement and opens only the refreshed server-issued download URL ($apiBase -> $downloadUrl)",
+    async ({ apiBase, downloadUrl, expected }) => {
+      boundary.apiBase = apiBase;
+      const oldMetadata = {
+        kind: "report",
+        subjectId: "statement /driver-1",
+        manifestHash: "hash",
+        host: "example.invalid",
+        keyId: "key",
+        signedAt: "2000-01-01T00:00:00Z",
+        expiresAt: "2000-01-02T00:00:00Z",
+        ttlMinutes: 60,
+        signatureVersion: 1,
+        signature: "old",
+        downloadUrl: "https://example.invalid/expired.pdf",
+        immutable: true as const,
+      };
+      boundary.getList.mockResolvedValue([
+        record({ artifactDownloadMetadata: oldMetadata }),
+      ]);
+      boundary.get.mockResolvedValue(
+        record({
+          artifactDownloadMetadata: {
+            ...oldMetadata,
+            expiresAt: "2099-01-01T00:00:00Z",
+            signature: "new",
+            downloadUrl,
+          },
+        }),
+      );
+      const renderer = await mount(React.createElement(EarningsScreen));
+      await press(renderer, copy.download);
+      expect(boundary.get).toHaveBeenCalledWith(
+        "/api/driver/profile/statements/statement%20%2Fdriver-1",
+      );
+      expect(boundary.openURL).toHaveBeenCalledWith(expected);
+      expect(boundary.openURL).toHaveBeenCalledTimes(1);
+      expect(allText(renderer)).not.toContain("下載成功");
+    },
+  );
 
   it("never opens the cached artifact when the current download read is denied", async () => {
     boundary.get.mockRejectedValue(new Error("Statement access denied"));
@@ -436,15 +475,34 @@ describe("Driver monthly statement detail and download", () => {
   });
 
   it("reports an opener failure and retries with another fresh statement read", async () => {
+    boundary.getList.mockResolvedValue([
+      record({ artifactUrl: "/downloads/report/stale?sig=old" }),
+    ]);
+    boundary.get
+      .mockResolvedValueOnce(
+        record({ artifactUrl: "/downloads/report/try-1?sig=first%2B1" }),
+      )
+      .mockResolvedValueOnce(
+        record({ artifactUrl: "/downloads/report/try-2?sig=second%2B2" }),
+      );
     boundary.openURL
       .mockRejectedValueOnce(new Error("Could not open document"))
       .mockResolvedValueOnce(undefined);
     const renderer = await mount(React.createElement(EarningsScreen));
     await press(renderer, copy.download);
     expect(allText(renderer)).toContain("Could not open document");
+    expect(boundary.openURL).toHaveBeenCalledWith(
+      "https://driver.invalid/api/downloads/report/try-1?sig=first%2B1",
+    );
     await press(renderer, copy.download);
-    expect(boundary.get).toHaveBeenCalledTimes(2);
-    expect(boundary.openURL).toHaveBeenCalledTimes(2);
+    expect(boundary.get.mock.calls).toEqual([
+      ["/api/driver/profile/statements/statement%20%2Fdriver-1"],
+      ["/api/driver/profile/statements/statement%20%2Fdriver-1"],
+    ]);
+    expect(boundary.openURL.mock.calls).toEqual([
+      ["https://driver.invalid/api/downloads/report/try-1?sig=first%2B1"],
+      ["https://driver.invalid/api/downloads/report/try-2?sig=second%2B2"],
+    ]);
     expect(allText(renderer)).not.toContain("Could not open document");
   });
 
