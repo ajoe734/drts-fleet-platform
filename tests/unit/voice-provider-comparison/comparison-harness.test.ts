@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createServer } from "node:http";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -8,6 +9,12 @@ import {
   loadAndVerifyAudioPack,
   // @ts-expect-error -- untyped harness module
 } from "../../../tools/voice-provider-comparison/audio-pack.mjs";
+import {
+  computeOrdersSnapshotSha256,
+  createPostgresDbAdapter,
+  startGoogleTtsAccountingProxy,
+  // @ts-expect-error -- untyped harness module
+} from "../../../tools/voice-provider-comparison/live-driver.mjs";
 import {
   CostMeter,
   GoogleSharedBudgetLedger,
@@ -621,5 +628,229 @@ describe("voice provider comparison harness (offline)", () => {
     }
     expect(liveExitCode).toBe(2);
     expect(JSON.parse(liveStderr).error).toBe("paid_execution_blocked");
+  });
+
+  it("F1 (R2): rejects non-isolated PG targets, restores baseline orders between providers, and restores admissionStopped flag on normal/trial/reject/throw", async () => {
+    expect(() =>
+      createPostgresDbAdapter({
+        pgContainer: "drts-prod-postgres",
+        pgHost: "127.0.0.1",
+      }),
+    ).toThrow(/refusing_db_reset_non_isolated_target/);
+    expect(() =>
+      createPostgresDbAdapter({
+        pgContainer: "vpc-test-pg",
+        pgHost: "10.0.0.5",
+      }),
+    ).toThrow(/refusing_db_reset_non_loopback_host/);
+
+    let flag = { existed: true, enabled: true, description: "initial-paused" };
+    let orders: Array<Record<string, unknown>> = [];
+    const mockExec = (
+      _cmd: string,
+      args: string[],
+      opts?: { input?: string },
+    ) => {
+      const sql = opts?.input ?? args[args.length - 1] ?? "";
+      if (sql.includes("SELECT to_regclass('ops.phase1_owned_orders')")) {
+        return "t";
+      }
+      if (sql.includes("SELECT to_regclass(")) {
+        return "f";
+      }
+      if (sql.includes("information_schema.columns")) {
+        return JSON.stringify([
+          "order_id",
+          "order_no",
+          "status",
+          "order_source",
+          "created_at",
+        ]);
+      }
+      if (sql.includes("jsonb_agg(to_jsonb(t))")) {
+        return JSON.stringify(orders);
+      }
+      if (sql.includes("jsonb_build_object(\n        'enabled'")) {
+        return JSON.stringify({
+          enabled: flag.enabled,
+          description: flag.description,
+        });
+      }
+      if (sql.includes("jsonb_build_object(\n        'order_id'")) {
+        return JSON.stringify(orders);
+      }
+      if (sql.includes("DELETE FROM ops.phase1_owned_orders;")) {
+        orders = [];
+      }
+      if (sql.includes("SET enabled = true")) {
+        flag = { ...flag, enabled: true };
+      } else if (sql.includes("SET enabled = false")) {
+        flag = { ...flag, enabled: false };
+      }
+      return "";
+    };
+
+    const db = createPostgresDbAdapter({
+      pgContainer: "vpc-isolated-pg",
+      pgHost: "127.0.0.1",
+      execImpl: mockExec,
+    });
+    const init = await db.resetDbState();
+    const cond = buildSameConditionDescriptor({
+      candidateSha: VALID_SHA,
+      audioPackSha256: VALID_AUDIO_SHA,
+      initialDbStateSha256: init.initialDbStateSha256,
+    });
+    expect(init.initialDbStateSha256).toBe(computeOrdersSnapshotSha256([]));
+
+    // Normal dual-provider run where provider 1 writes a cancelled order.
+    const report = await runSameConditionComparison({
+      condition: cond,
+      providers: [
+        { provider: "openai_realtime", modelId: "gpt-realtime-2.1" },
+        {
+          provider: "gemini_live",
+          modelId: "gemini-live-2.5-flash-native-audio",
+        },
+      ],
+      authorization: makeValidAuth({ approvedMaxCallsPerProvider: 1 }),
+      createCostMeter: ({
+        provider,
+        modelId,
+      }: {
+        provider: string;
+        modelId: string;
+      }) =>
+        new CostMeter({
+          provider,
+          modelId,
+          capUsd: provider === "openai_realtime" ? 5 : 2,
+          maxCalls: 1,
+        }),
+      resetDbState: () => db.resetDbState(),
+      callDriver: {
+        runCallGroup: async ({
+          provider,
+          recordUsage,
+        }: {
+          provider: string;
+          recordUsage: (u: Record<string, unknown>) => unknown;
+        }) => {
+          if (provider === "openai_realtime") {
+            orders.push({
+              order_id: "ord-1",
+              order_no: "NO-1",
+              status: "cancelled",
+              order_source: "voice",
+              created_at: "2026-12-27T00:00:00Z",
+            });
+            recordUsage({
+              input_tokens: 90,
+              output_tokens: 10,
+              total_tokens: 100,
+            });
+          } else {
+            recordUsage({
+              promptTokenCount: 261,
+              responseTokenCount: 40,
+              thoughtsTokenCount: 112,
+              totalTokenCount: 413,
+            });
+          }
+          return { connectedToProvider: true, observationsByScenario: {} };
+        },
+      },
+    });
+    expect(report.same_condition_parity_verified).toBe(true);
+    expect(flag.enabled).toBe(true);
+
+    // Exception path MUST still restore admissionStopped=true.
+    await expect(
+      runSameConditionComparison({
+        condition: cond,
+        providers: [
+          { provider: "openai_realtime", modelId: "gpt-realtime-2.1" },
+        ],
+        authorization: makeValidAuth({
+          providers: ["openai_realtime"],
+          approvedMaxCallsPerProvider: 1,
+        }),
+        createCostMeter: ({
+          provider,
+          modelId,
+        }: {
+          provider: string;
+          modelId: string;
+        }) => new CostMeter({ provider, modelId, capUsd: 5, maxCalls: 1 }),
+        resetDbState: () => db.resetDbState(),
+        callDriver: {
+          runCallGroup: async () => {
+            throw new Error("boom");
+          },
+        },
+      }),
+    ).resolves.toBeDefined();
+    expect(flag.enabled).toBe(true);
+
+    // Rejected-by-cap path restores admissionStopped=true.
+    await runSameConditionComparison({
+      condition: cond,
+      providers: [{ provider: "openai_realtime", modelId: "gpt-realtime-2.1" }],
+      authorization: makeValidAuth({
+        providers: ["openai_realtime"],
+        approvedCapsUsd: { openai_realtime: 0.001, gemini_live: 2 },
+        approvedMaxCallsPerProvider: 1,
+      }),
+      createCostMeter: ({
+        provider,
+        modelId,
+      }: {
+        provider: string;
+        modelId: string;
+      }) => new CostMeter({ provider, modelId, capUsd: 5, maxCalls: 1 }),
+      resetDbState: () => db.resetDbState(),
+      callDriver: { runCallGroup: async () => ({}) },
+    });
+    expect(flag.enabled).toBe(true);
+  });
+
+  it("F4 (R2): loopback TTS accounting proxy retains reservation on upstream timeout and emits stop", async () => {
+    const hangingServer = createServer(() => {
+      // Intentionally never responds to trigger proxy timeout.
+    });
+    await new Promise<void>((resolve) =>
+      hangingServer.listen(0, "127.0.0.1", resolve),
+    );
+    const addr = hangingServer.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+
+    const gLedger = new GoogleSharedBudgetLedger({ capUsd: 2 });
+    const stops: string[] = [];
+    const proxy = await startGoogleTtsAccountingProxy({
+      targetUrl: `http://127.0.0.1:${port}/v1/text:synthesize`,
+      googleLedger: gLedger,
+      getActiveProvider: () => "openai_realtime",
+      onBudgetStop: (reason: string) => stops.push(reason),
+      upstreamTimeoutMs: 120,
+    });
+
+    try {
+      const resp = await fetch(proxy.url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ input: { text: "A".repeat(1000) } }),
+      });
+      expect(resp.status).toBe(502);
+      expect(gLedger.stopped).toBe(true);
+      expect(gLedger.stopReason).toBe("google_tts_upstream_outcome_unknown");
+      expect(gLedger.unsettledReservedUsd).toBeGreaterThan(0);
+      expect(stops).toContain("google_tts_upstream_outcome_unknown");
+    } finally {
+      await proxy.close();
+      hangingServer.closeAllConnections?.();
+      await new Promise<void>((resolve) =>
+        hangingServer.close(() => resolve()),
+      );
+    }
   });
 });

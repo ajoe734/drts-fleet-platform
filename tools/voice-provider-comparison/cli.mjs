@@ -441,44 +441,57 @@ async function main() {
         pgContainer: args["pg-container"],
       });
 
-  const initialDb = await dbAdapter.resetDbState();
-  const timeouts = {
-    ...SHARED_COMPARISON_TIMEOUTS,
-    call_max_ms: maxCallSeconds * 1000,
-  };
-  const condition = buildSameConditionDescriptor({
-    candidateSha: actualRepoSha,
-    audioPackSha256,
-    initialDbStateSha256: initialDb.initialDbStateSha256,
-    timeouts,
-  });
+  const effectiveOpenAiCap = Math.min(
+    openaiCapUsd,
+    consent.approved_caps_usd.openai_realtime,
+  );
+  const effectiveGoogleCap = Math.min(
+    geminiCapUsd,
+    consent.approved_caps_usd.gemini_live,
+  );
 
-  const googleLedger = ledgerHandle.createGoogleSharedLedger();
-  const driver = createLiveVoiceComparisonDriver({
-    repoRoot: args["repo-root"],
-    audioDir: args["audio-dir"],
-    apiBaseUrl: args["api-base-url"],
-    dbAdapter,
-    gcpProject:
-      typeof args["gcp-project"] === "string"
-        ? args["gcp-project"].trim()
-        : null,
-    openaiSecretName:
-      typeof args["openai-secret-name"] === "string"
-        ? args["openai-secret-name"].trim()
-        : "drts-dev-voice-openai-api-key",
-    openaiSecretVersion: auth.openaiSecretVersion,
-    geminiLocation:
-      typeof args["gemini-location"] === "string"
-        ? args["gemini-location"].trim()
-        : "us-central1",
-    timeouts,
-    localFakeEndpoints,
-    googleLedger,
-    allowRealExternalNetwork: !localFakeEndpoints,
-  });
-
+  let driver = null;
   try {
+    const initialDb = await dbAdapter.resetDbState();
+    const timeouts = {
+      ...SHARED_COMPARISON_TIMEOUTS,
+      call_max_ms: maxCallSeconds * 1000,
+    };
+    const condition = buildSameConditionDescriptor({
+      candidateSha: actualRepoSha,
+      audioPackSha256,
+      initialDbStateSha256: initialDb.initialDbStateSha256,
+      timeouts,
+    });
+
+    const googleLedger = ledgerHandle.createGoogleSharedLedger({
+      capUsd: effectiveGoogleCap,
+    });
+    driver = createLiveVoiceComparisonDriver({
+      repoRoot: args["repo-root"],
+      audioDir: args["audio-dir"],
+      apiBaseUrl: args["api-base-url"],
+      dbAdapter,
+      gcpProject:
+        typeof args["gcp-project"] === "string"
+          ? args["gcp-project"].trim()
+          : null,
+      openaiSecretName:
+        typeof args["openai-secret-name"] === "string"
+          ? args["openai-secret-name"].trim()
+          : "drts-dev-voice-openai-api-key",
+      openaiSecretVersion: auth.openaiSecretVersion,
+      geminiLocation:
+        typeof args["gemini-location"] === "string"
+          ? args["gemini-location"].trim()
+          : "us-central1",
+      timeouts,
+      localFakeEndpoints,
+      googleLedger,
+      allowRealExternalNetwork: !localFakeEndpoints,
+      cleanBuildWorker: args["no-clean-build"] !== true,
+    });
+
     const providerEntries = providers.map((provider) => ({
       provider,
       modelId: provider === "openai_realtime" ? openaiModel : geminiModel,
@@ -495,6 +508,10 @@ async function main() {
         ledgerHandle.createProviderCostMeter({
           provider: entry.provider,
           modelId: entry.modelId,
+          capUsd:
+            entry.provider === "openai_realtime"
+              ? Math.min(effectiveOpenAiCap, entry.approvedCapUsd)
+              : Math.min(effectiveGoogleCap, entry.approvedCapUsd),
           maxCallDurationMs: maxCallSeconds * 1000,
           maxResponsesPerCall,
           maxCalls: auth.approvedMaxCallsPerProvider,
@@ -507,11 +524,13 @@ async function main() {
         }),
       callDriver: driver,
       resetDbState: () => dbAdapter.resetDbState(),
+      restoreDbState: () => dbAdapter.restoreOriginalState?.(),
       runS7KillSwitch: (ctx) => driver.runS7KillSwitch(ctx),
     });
     writeJsonOutput(args.output, report);
   } finally {
-    await driver.close();
+    await driver?.close();
+    await dbAdapter.restoreOriginalState?.();
   }
 }
 

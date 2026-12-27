@@ -1,5 +1,5 @@
 export const PRICING_SCHEDULE_VERSION =
-  "2026-12-26.voice-provider-comparison.v2";
+  "2026-12-27.voice-provider-comparison.v3";
 
 export const DEFAULT_PROVIDER_BUDGET_CAPS_USD = Object.freeze({
   openai_realtime: 5.0,
@@ -11,6 +11,15 @@ export const MAX_ALLOWED_CALL_DURATION_MS = 3_600_000;
 export const DEFAULT_MAX_RESPONSES_PER_CALL = 30;
 export const MAX_ALLOWED_RESPONSES_PER_CALL = 500;
 export const MAX_RETRIES = 0;
+
+/**
+ * Explicit enforceable worst-case per-turn token ceilings (used instead of
+ * unenforceable average ratios or 55% duration heuristics).
+ */
+export const DEFAULT_OPENAI_MAX_PROMPT_TEXT_TOKENS_PER_TURN = 16_000;
+export const DEFAULT_OPENAI_MAX_OUTPUT_TOKENS_PER_RESPONSE = 4_096;
+export const DEFAULT_GEMINI_MAX_PROMPT_TOKENS_PER_TURN = 2_000;
+export const DEFAULT_GEMINI_MAX_OUTPUT_TOKENS_PER_RESPONSE = 4_096;
 
 export const SUPPORTED_OPENAI_MODELS = Object.freeze([
   "gpt-realtime",
@@ -49,12 +58,11 @@ export const PROVIDER_UNIT_PRICING = Object.freeze({
     cached_text_input_usd_per_million: 0.4,
     audio_input_tokens_per_second: 10,
     audio_output_tokens_per_second: 20,
-    base_prompt_text_tokens_per_turn: 1_200,
-    conservative_text_input_tokens_per_call: 4_000,
-    conservative_text_output_tokens_per_call: 800,
+    max_prompt_text_tokens_per_turn:
+      DEFAULT_OPENAI_MAX_PROMPT_TEXT_TOKENS_PER_TURN,
+    max_output_tokens_per_response:
+      DEFAULT_OPENAI_MAX_OUTPUT_TOKENS_PER_RESPONSE,
     text_output_tokens_per_turn: 100,
-    audio_output_tokens_per_response_max: 300,
-    conservative_context_audio_multiplier: 1.5,
   }),
   gemini_live: Object.freeze({
     audio_input_usd_per_million: 3.0,
@@ -65,14 +73,12 @@ export const PROVIDER_UNIT_PRICING = Object.freeze({
     cached_text_input_usd_per_million: 0.125,
     audio_input_tokens_per_second: 32,
     audio_output_tokens_per_second: 32,
-    base_prompt_tokens_per_turn: 1_200,
+    max_prompt_tokens_per_turn: DEFAULT_GEMINI_MAX_PROMPT_TOKENS_PER_TURN,
     context_tokens_per_second: 75,
     output_overhead_tokens_per_turn: 120,
-    audio_output_tokens_per_response_max: 320,
+    max_output_tokens_per_response:
+      DEFAULT_GEMINI_MAX_OUTPUT_TOKENS_PER_RESPONSE,
     max_confirmation_child_connections: 3,
-    conservative_text_input_tokens_per_call: 12_000,
-    conservative_text_output_tokens_per_call: 12_000,
-    conservative_context_audio_multiplier: 1.25,
   }),
 });
 
@@ -101,6 +107,7 @@ export const GOOGLE_ANCILLARY_PRICING = Object.freeze({
   maps_geocode_usd_per_1000_requests: 5.0,
   maps_places_autocomplete_usd_per_1000_requests: 17.0,
   maps_places_search_usd_per_1000_requests: 32.0,
+  maps_destinations_usd_per_1000_requests: 32.0,
   maps_default_usd_per_1000_requests: 32.0,
 });
 
@@ -108,6 +115,7 @@ const MAPS_SKU_RATE_KEY = Object.freeze({
   geocode: "maps_geocode_usd_per_1000_requests",
   places_autocomplete: "maps_places_autocomplete_usd_per_1000_requests",
   places_search: "maps_places_search_usd_per_1000_requests",
+  destinations: "maps_destinations_usd_per_1000_requests",
   default: "maps_default_usd_per_1000_requests",
 });
 
@@ -206,6 +214,51 @@ export function computeGoogleMapsCostUsd(
     throw new Error("invalid_maps_pricing");
   }
   return ceilUsdMicros((requestCount / 1_000) * rate);
+}
+
+/**
+ * Computes the enforceable worst-case Google Maps SKU breakdown for a voice
+ * tool execution, matching `GeoProviderConfigService.googleDestinations()`
+ * (at most 3 Destinations requests per search / 1 per resolve).
+ */
+export function estimateWorstCaseMapsCallsForTool(
+  toolName,
+  toolInput = {},
+  { destinationsEnabled = true, maxDestinationsPerSearch = 3 } = {},
+) {
+  const maxDest = destinationsEnabled
+    ? Math.max(0, Math.min(3, Math.floor(maxDestinationsPerSearch)))
+    : 0;
+  const mode =
+    isPlainObject(toolInput) && typeof toolInput.mode === "string"
+      ? toolInput.mode.trim().toLowerCase()
+      : null;
+
+  if (toolName === "resolve_location") {
+    if (mode === "select") {
+      return [
+        { sku: "geocode", requestCount: 1 },
+        ...(maxDest > 0 ? [{ sku: "destinations", requestCount: 1 }] : []),
+      ];
+    }
+    return [
+      { sku: "geocode", requestCount: 1 },
+      ...(maxDest > 0 ? [{ sku: "destinations", requestCount: maxDest }] : []),
+    ];
+  }
+  if (toolName === "geocode_address") {
+    return [
+      { sku: "geocode", requestCount: 1 },
+      ...(maxDest > 0 ? [{ sku: "destinations", requestCount: maxDest }] : []),
+    ];
+  }
+  if (toolName === "estimate_fare") {
+    return [
+      { sku: "default", requestCount: 1 },
+      { sku: "geocode", requestCount: 2 },
+    ];
+  }
+  return [{ sku: "default", requestCount: 1 }];
 }
 
 /**
@@ -403,7 +456,6 @@ export function parseGeminiUsagePayload(raw) {
     hasCandidatesCount &&
     raw.responseTokenCount !== raw.candidatesTokenCount
   ) {
-    // Reject conflicting output counts to avoid silent under- or double-counting.
     return null;
   }
 
@@ -556,16 +608,92 @@ export function computeUsageCostUsd(
 }
 
 /**
- * Conservative worst-case single-call USD upper bound accounting for
- * quadratic multi-turn context re-computation (zero caching), full call
- * duration, maximum enforceable responses per call, and Gemini confirmation
- * child connections. Throws if the usage envelope is unbounded.
+ * Enforceable worst-case USD cost of ONE single response at full call duration
+ * and configured/default output token ceiling, with zero caching and zero
+ * average-ratio heuristics.
+ */
+export function estimateMaxSingleResponseCostUsd({
+  provider,
+  modelId,
+  maxCallDurationMs = DEFAULT_MAX_CALL_DURATION_MS,
+  maxPromptTextTokensPerTurn,
+  maxOutputTokensPerResponse,
+  pricingSchedule = PROVIDER_UNIT_PRICING,
+}) {
+  if (
+    !isPositiveFiniteNumber(maxCallDurationMs) ||
+    maxCallDurationMs > MAX_ALLOWED_CALL_DURATION_MS
+  ) {
+    throw new Error("unbounded_call_usage_envelope:max_call_duration_ms");
+  }
+  const rates =
+    modelId && pricingSchedule === PROVIDER_UNIT_PRICING
+      ? resolveModelPricing(provider, modelId)
+      : pricingSchedule?.[provider];
+  if (!rates) {
+    throw new Error(`pricing_unavailable_for_provider:${String(provider)}`);
+  }
+  const maxSeconds = maxCallDurationMs / 1000;
+  if (provider === "gemini_live") {
+    const promptBase =
+      maxPromptTextTokensPerTurn ??
+      rates.max_prompt_tokens_per_turn ??
+      DEFAULT_GEMINI_MAX_PROMPT_TOKENS_PER_TURN;
+    const maxOutputTokens =
+      maxOutputTokensPerResponse ??
+      rates.max_output_tokens_per_response ??
+      DEFAULT_GEMINI_MAX_OUTPUT_TOKENS_PER_RESPONSE;
+    if (!isPositiveInt(promptBase) || !isPositiveInt(maxOutputTokens)) {
+      throw new Error("unbounded_call_usage_envelope:token_ceiling");
+    }
+    const maxInputTokens =
+      promptBase + maxSeconds * (rates.context_tokens_per_second ?? 75);
+    const computed =
+      (maxInputTokens / 1_000_000) * rates.audio_input_usd_per_million +
+      (maxOutputTokens / 1_000_000) * rates.audio_output_usd_per_million;
+    return Math.max(
+      UNMETERED_RESPONSE_UPPER_BOUND_USD.gemini_live,
+      ceilUsdMicros(computed),
+    );
+  }
+  if (provider === "openai_realtime") {
+    const promptText =
+      maxPromptTextTokensPerTurn ??
+      rates.max_prompt_text_tokens_per_turn ??
+      DEFAULT_OPENAI_MAX_PROMPT_TEXT_TOKENS_PER_TURN;
+    const maxAudioOut =
+      maxOutputTokensPerResponse ??
+      rates.max_output_tokens_per_response ??
+      DEFAULT_OPENAI_MAX_OUTPUT_TOKENS_PER_RESPONSE;
+    if (!isPositiveInt(promptText) || !isPositiveInt(maxAudioOut)) {
+      throw new Error("unbounded_call_usage_envelope:token_ceiling");
+    }
+    const maxAudioIn = maxSeconds * rates.audio_input_tokens_per_second;
+    const computed =
+      (promptText / 1_000_000) * rates.text_input_usd_per_million +
+      (maxAudioIn / 1_000_000) * rates.audio_input_usd_per_million +
+      (maxAudioOut / 1_000_000) * rates.audio_output_usd_per_million;
+    return Math.max(
+      UNMETERED_RESPONSE_UPPER_BOUND_USD.openai_realtime,
+      ceilUsdMicros(computed),
+    );
+  }
+  throw new Error(`pricing_unavailable_for_provider:${String(provider)}`);
+}
+
+/**
+ * Enforceable worst-case single-call USD upper bound. Removes unenforceable
+ * average-proportion heuristics (no 0.55 duration ratio, no (turns+1)/2
+ * triangular average, no 1,200-token prompt assumption). Every turn is bounded
+ * at full context ceiling with zero caching. Throws if the envelope is unbounded.
  */
 export function estimateConservativeCallUpperBoundUsd({
   provider,
   modelId,
   maxCallDurationMs = DEFAULT_MAX_CALL_DURATION_MS,
   maxResponsesPerCall = DEFAULT_MAX_RESPONSES_PER_CALL,
+  maxPromptTextTokensPerTurn,
+  maxOutputTokensPerResponse,
   pricingSchedule = PROVIDER_UNIT_PRICING,
 }) {
   if (
@@ -588,20 +716,35 @@ export function estimateConservativeCallUpperBoundUsd({
     throw new Error(`pricing_unavailable_for_provider:${String(provider)}`);
   }
 
+  const singleTurnWorstCase = estimateMaxSingleResponseCostUsd({
+    provider,
+    modelId,
+    maxCallDurationMs,
+    maxPromptTextTokensPerTurn,
+    maxOutputTokensPerResponse,
+    pricingSchedule,
+  });
+
   const maxSeconds = maxCallDurationMs / 1000;
   const turns = maxResponsesPerCall;
-  const turnMultiplier = (turns + 1) / 2;
 
   if (provider === "gemini_live") {
-    const basePrompt = rates.base_prompt_tokens_per_turn ?? 1_200;
+    const promptBase =
+      maxPromptTextTokensPerTurn ??
+      rates.max_prompt_tokens_per_turn ??
+      DEFAULT_GEMINI_MAX_PROMPT_TOKENS_PER_TURN;
+    const maxOutPerResp =
+      maxOutputTokensPerResponse ??
+      rates.max_output_tokens_per_response ??
+      DEFAULT_GEMINI_MAX_OUTPUT_TOKENS_PER_RESPONSE;
     const contextPerSec = rates.context_tokens_per_second ?? 75;
-    const cumulativeContext = maxSeconds * contextPerSec;
-    const totalInputTokens =
-      turns * basePrompt + turnMultiplier * cumulativeContext;
-    const outputOverhead = rates.output_overhead_tokens_per_turn ?? 120;
+    const totalInputTokens = turns * (promptBase + maxSeconds * contextPerSec);
     const totalOutputTokens =
-      maxSeconds * 0.55 * rates.audio_output_tokens_per_second +
-      turns * outputOverhead;
+      Math.max(
+        maxOutPerResp,
+        maxSeconds * rates.audio_output_tokens_per_second,
+      ) +
+      turns * (rates.output_overhead_tokens_per_turn ?? 120);
     const childConnections = rates.max_confirmation_child_connections ?? 3;
     const childConnectionsUsd =
       childConnections * UNMETERED_CONNECTION_UPPER_BOUND_USD.gemini_live;
@@ -609,89 +752,43 @@ export function estimateConservativeCallUpperBoundUsd({
       (totalInputTokens / 1_000_000) * rates.audio_input_usd_per_million +
       (totalOutputTokens / 1_000_000) * rates.audio_output_usd_per_million +
       childConnectionsUsd;
-    return ceilUsdMicros(cost);
+    return Math.max(singleTurnWorstCase, ceilUsdMicros(cost));
   }
 
   if (provider === "openai_realtime") {
-    const basePromptText = rates.base_prompt_text_tokens_per_turn ?? 1_200;
-    const cumulativeAudioIn = maxSeconds * rates.audio_input_tokens_per_second;
-    const reSentAudioIn = turnMultiplier * cumulativeAudioIn;
-    const totalTextIn = turns * basePromptText;
-    const totalAudioOut =
-      maxSeconds * 0.55 * rates.audio_output_tokens_per_second;
+    const promptText =
+      maxPromptTextTokensPerTurn ??
+      rates.max_prompt_text_tokens_per_turn ??
+      DEFAULT_OPENAI_MAX_PROMPT_TEXT_TOKENS_PER_TURN;
+    const maxOutPerResp =
+      maxOutputTokensPerResponse ??
+      rates.max_output_tokens_per_response ??
+      DEFAULT_OPENAI_MAX_OUTPUT_TOKENS_PER_RESPONSE;
+    const totalAudioIn =
+      turns * maxSeconds * rates.audio_input_tokens_per_second;
+    const totalTextIn = turns * promptText;
+    const totalAudioOut = Math.max(
+      maxOutPerResp,
+      maxSeconds * rates.audio_output_tokens_per_second,
+    );
     const totalTextOut = turns * (rates.text_output_tokens_per_turn ?? 100);
     const cost =
-      (reSentAudioIn / 1_000_000) * rates.audio_input_usd_per_million +
+      (totalAudioIn / 1_000_000) * rates.audio_input_usd_per_million +
       (totalTextIn / 1_000_000) * rates.text_input_usd_per_million +
       (totalAudioOut / 1_000_000) * rates.audio_output_usd_per_million +
       (totalTextOut / 1_000_000) * rates.text_output_usd_per_million;
-    return ceilUsdMicros(cost);
+    return Math.max(singleTurnWorstCase, ceilUsdMicros(cost));
   }
 
-  throw new Error(`pricing_unavailable_for_provider:${String(provider)}`);
-}
-
-/**
- * Estimates the worst-case USD cost of ONE additional response at end-of-call
- * context size. Used to hang up BEFORE crossing the provider cap mid-call.
- */
-export function estimateMaxSingleResponseCostUsd({
-  provider,
-  modelId,
-  maxCallDurationMs = DEFAULT_MAX_CALL_DURATION_MS,
-  pricingSchedule = PROVIDER_UNIT_PRICING,
-}) {
-  if (
-    !isPositiveFiniteNumber(maxCallDurationMs) ||
-    maxCallDurationMs > MAX_ALLOWED_CALL_DURATION_MS
-  ) {
-    throw new Error("unbounded_call_usage_envelope:max_call_duration_ms");
-  }
-  const rates =
-    modelId && pricingSchedule === PROVIDER_UNIT_PRICING
-      ? resolveModelPricing(provider, modelId)
-      : pricingSchedule?.[provider];
-  if (!rates) {
-    throw new Error(`pricing_unavailable_for_provider:${String(provider)}`);
-  }
-  const maxSeconds = maxCallDurationMs / 1000;
-  if (provider === "gemini_live") {
-    const basePrompt = rates.base_prompt_tokens_per_turn ?? 1_200;
-    const contextPerSec = rates.context_tokens_per_second ?? 75;
-    const maxInputTokens = basePrompt + maxSeconds * contextPerSec;
-    const maxOutputTokens =
-      (rates.audio_output_tokens_per_response_max ?? 320) +
-      (rates.output_overhead_tokens_per_turn ?? 120);
-    const computed =
-      (maxInputTokens / 1_000_000) * rates.audio_input_usd_per_million +
-      (maxOutputTokens / 1_000_000) * rates.audio_output_usd_per_million;
-    return Math.max(
-      UNMETERED_RESPONSE_UPPER_BOUND_USD.gemini_live,
-      ceilUsdMicros(computed),
-    );
-  }
-  if (provider === "openai_realtime") {
-    const basePromptText = rates.base_prompt_text_tokens_per_turn ?? 1_200;
-    const maxAudioIn = maxSeconds * rates.audio_input_tokens_per_second;
-    const maxAudioOut = rates.audio_output_tokens_per_response_max ?? 300;
-    const maxTextOut = rates.text_output_tokens_per_turn ?? 100;
-    const computed =
-      ((maxAudioIn / 1_000_000) * rates.audio_input_usd_per_million +
-        (basePromptText / 1_000_000) * rates.text_input_usd_per_million +
-        (maxAudioOut / 1_000_000) * rates.audio_output_usd_per_million +
-        (maxTextOut / 1_000_000) * rates.text_output_usd_per_million) *
-      2;
-    return Math.max(
-      UNMETERED_RESPONSE_UPPER_BOUND_USD.openai_realtime,
-      ceilUsdMicros(computed),
-    );
-  }
   throw new Error(`pricing_unavailable_for_provider:${String(provider)}`);
 }
 
 /**
  * Shared Google budget ledger covering Vertex Gemini Live, Cloud TTS, and Maps
- * across BOTH OpenAI and Gemini comparison runs under a single hard cap (US$2).
+ * (including Destinations) across BOTH OpenAI and Gemini comparison runs under
+ * a single hard cap (US$2). Supports cross-process atomic persistence via
+ * `persistentAdapter` and permanent retention of uncertain post-dispatch
+ * reservations.
  */
 export class GoogleSharedBudgetLedger {
   constructor({
@@ -705,6 +802,7 @@ export class GoogleSharedBudgetLedger {
     priorMapsRequestCount = 0,
     pricing = GOOGLE_ANCILLARY_PRICING,
     onMutation = null,
+    persistentAdapter = null,
   } = {}) {
     if (!isPositiveFiniteNumber(capUsd)) {
       throw new Error("invalid_google_cap_usd");
@@ -720,6 +818,7 @@ export class GoogleSharedBudgetLedger {
     this.capUsd = capUsd;
     this.pricing = pricing;
     this.onMutation = typeof onMutation === "function" ? onMutation : null;
+    this.persistentAdapter = persistentAdapter ?? null;
 
     this.vertexSpentUsd = ceilUsdMicros(priorVertexSpentUsd);
     this.ttsSpentUsd = ceilUsdMicros(priorTtsSpentUsd);
@@ -738,11 +837,82 @@ export class GoogleSharedBudgetLedger {
 
     this.activeReservations = new Map();
     this.reservationSeq = 0;
+    this.stopListeners = new Set();
     this.stopped = false;
     this.stopReason = null;
     if (this.spentUsd >= this.capUsd) {
       this.stopped = true;
       this.stopReason = "google_budget_exhausted_prior_spend";
+    }
+  }
+
+  addStopListener(listener) {
+    if (typeof listener !== "function") return () => {};
+    this.stopListeners.add(listener);
+    return () => {
+      this.stopListeners.delete(listener);
+    };
+  }
+
+  #emitStop(reason) {
+    for (const listener of [...this.stopListeners]) {
+      try {
+        listener(reason);
+      } catch {
+        // Never mask a budget stop with a listener error.
+      }
+    }
+  }
+
+  #applyGoogleStateSnapshot(g) {
+    if (!g) return;
+    const wasStopped = this.stopped;
+    this.vertexSpentUsd = ceilUsdMicros(g.vertex_spent_usd);
+    this.ttsSpentUsd = ceilUsdMicros(g.tts_spent_usd);
+    this.mapsSpentUsd = ceilUsdMicros(g.maps_spent_usd);
+    this.unsettledReservedUsd = ceilUsdMicros(g.unsettled_reserved_usd);
+    this.ttsCharsTotal = isNonNegativeInt(g.tts_chars_total)
+      ? g.tts_chars_total
+      : this.ttsCharsTotal;
+    this.ttsRequestCount = isNonNegativeInt(g.tts_request_count)
+      ? g.tts_request_count
+      : this.ttsRequestCount;
+    this.mapsRequestCount = isNonNegativeInt(g.maps_request_count)
+      ? g.maps_request_count
+      : this.mapsRequestCount;
+    if (g.maps_by_sku && isPlainObject(g.maps_by_sku)) {
+      this.mapsBySku = { ...g.maps_by_sku };
+    }
+    if (g.stopped) {
+      this.stopped = true;
+      this.stopReason =
+        this.stopReason ?? g.stop_reason ?? "google_ledger_previously_stopped";
+    } else if (this.spentUsd >= this.capUsd && !this.stopped) {
+      this.stopped = true;
+      this.stopReason = "google_budget_exhausted_prior_spend";
+    }
+    if (!wasStopped && this.stopped) {
+      this.#emitStop(this.stopReason);
+    }
+  }
+
+  syncFromDisk() {
+    if (!this.persistentAdapter?.readGoogleState) return;
+    this.#applyGoogleStateSnapshot(this.persistentAdapter.readGoogleState());
+  }
+
+  applyCapCeiling(capUsd) {
+    if (!isPositiveFiniteNumber(capUsd)) {
+      throw new Error("invalid_google_cap_usd");
+    }
+    const wasStopped = this.stopped;
+    this.capUsd = Math.min(this.capUsd, capUsd);
+    if (this.spentUsd >= this.capUsd && !this.stopped) {
+      this.stopped = true;
+      this.stopReason = "google_budget_exhausted_prior_spend";
+    }
+    if (!wasStopped && this.stopped) {
+      this.#emitStop(this.stopReason);
     }
   }
 
@@ -761,6 +931,11 @@ export class GoogleSharedBudgetLedger {
   }
 
   get committedUsd() {
+    // When persistentAdapter is active, disk unsettled_reserved_usd already
+    // holds all active + permanently retained uncertain reservations.
+    if (this.persistentAdapter) {
+      return ceilUsdMicros(this.spentUsd + this.unsettledReservedUsd);
+    }
     return ceilUsdMicros(
       this.spentUsd + this.unsettledReservedUsd + this.activeReservedUsd,
     );
@@ -783,9 +958,33 @@ export class GoogleSharedBudgetLedger {
     });
   }
 
+  #normalizeMapsItems({ requestCount = 1, sku = "default", items = null }) {
+    if (Array.isArray(items) && items.length > 0) {
+      return items.map((entry) => {
+        const c = entry?.requestCount;
+        const s = entry?.sku ?? "default";
+        return {
+          sku: s,
+          requestCount: c,
+          costUsd: computeGoogleMapsCostUsd(c, s, this.pricing),
+        };
+      });
+    }
+    return [
+      {
+        sku,
+        requestCount,
+        costUsd: computeGoogleMapsCostUsd(requestCount, sku, this.pricing),
+      },
+    ];
+  }
+
   canReserve(amountUsd, reasonCode = "google_budget_cap_exceeded") {
     if (!isNonNegativeFiniteNumber(amountUsd)) {
       throw new Error("invalid_google_reservation_amount");
+    }
+    if (this.persistentAdapter) {
+      this.syncFromDisk();
     }
     if (this.stopped) {
       return {
@@ -800,10 +999,27 @@ export class GoogleSharedBudgetLedger {
     if (this.committedUsd >= this.capUsd || projected > this.capUsd) {
       this.stopped = true;
       this.stopReason = reasonCode;
-      this.#notify("budget_stop", {
-        reason: reasonCode,
-        requestedUsd: amountUsd,
-      });
+      if (this.persistentAdapter) {
+        const { googleState } = this.persistentAdapter.mutateGoogleState(
+          (g, root) => {
+            g.stopped = true;
+            g.stop_reason = g.stop_reason ?? reasonCode;
+            root.entries.push({
+              ts: new Date().toISOString(),
+              event: "google:budget_stop",
+              reason: reasonCode,
+              requested_usd: ceilUsdMicros(amountUsd),
+            });
+          },
+        );
+        this.#applyGoogleStateSnapshot(googleState);
+      } else {
+        this.#notify("budget_stop", {
+          reason: reasonCode,
+          requestedUsd: amountUsd,
+        });
+        this.#emitStop(reasonCode);
+      }
       return {
         allowed: false,
         reason: reasonCode,
@@ -825,10 +1041,89 @@ export class GoogleSharedBudgetLedger {
 
   reserveTts({ chars, sourceProvider = "unknown", label = null }) {
     const costUsd = computeGoogleTtsCostUsd(chars, this.pricing);
-    const check = this.canReserve(
-      costUsd,
-      "google_budget_cap_exceeded_before_tts",
-    );
+    const reasonCode = "google_budget_cap_exceeded_before_tts";
+
+    if (this.persistentAdapter) {
+      const { result, googleState } = this.persistentAdapter.mutateGoogleState(
+        (g, root) => {
+          const totalSpent = ceilUsdMicros(
+            g.vertex_spent_usd + g.tts_spent_usd + g.maps_spent_usd,
+          );
+          const committed = ceilUsdMicros(
+            totalSpent + g.unsettled_reserved_usd,
+          );
+          const effCap = Math.min(this.capUsd, g.cap_usd);
+          if (g.stopped || this.stopped) {
+            return {
+              ok: false,
+              allowed: false,
+              reason:
+                g.stop_reason ??
+                this.stopReason ??
+                "google_ledger_previously_stopped",
+              committed_usd: committed,
+              cap_usd: effCap,
+              requested_usd: costUsd,
+            };
+          }
+          const projected = ceilUsdMicros(committed + costUsd);
+          if (committed >= effCap || projected > effCap) {
+            g.stopped = true;
+            g.stop_reason = g.stop_reason ?? reasonCode;
+            root.entries.push({
+              ts: new Date().toISOString(),
+              event: "google:budget_stop",
+              reason: reasonCode,
+              requested_usd: costUsd,
+            });
+            return {
+              ok: false,
+              allowed: false,
+              reason: reasonCode,
+              committed_usd: committed,
+              projected_usd: projected,
+              cap_usd: effCap,
+              requested_usd: costUsd,
+            };
+          }
+          const reservationId = this.#nextReservationId("tts");
+          g.unsettled_reserved_usd = ceilUsdMicros(
+            g.unsettled_reserved_usd + costUsd,
+          );
+          root.entries.push({
+            ts: new Date().toISOString(),
+            event: "google:reserve_tts",
+            reservation_id: reservationId,
+            amount_usd: costUsd,
+            chars,
+          });
+          this.activeReservations.set(reservationId, {
+            kind: "tts",
+            amountUsd: costUsd,
+            chars,
+            sourceProvider,
+            label,
+          });
+          return {
+            ok: true,
+            allowed: true,
+            reservationId,
+            reserved_usd: costUsd,
+            committed_usd: projected,
+            cap_usd: effCap,
+          };
+        },
+      );
+      this.#applyGoogleStateSnapshot(googleState);
+      if (!result.ok) {
+        this.stopped = true;
+        this.stopReason = this.stopReason ?? result.reason;
+        this.#emitStop(this.stopReason);
+      }
+      return result;
+    }
+
+    const check = this.canReserve(costUsd, reasonCode);
     if (!check.allowed) {
       return { ok: false, allowed: false, ...check };
     }
@@ -864,6 +1159,45 @@ export class GoogleSharedBudgetLedger {
     const chars = actualChars !== undefined ? actualChars : res.chars;
     const actualCostUsd = computeGoogleTtsCostUsd(chars, this.pricing);
     this.activeReservations.delete(reservationId);
+
+    if (this.persistentAdapter) {
+      const { googleState } = this.persistentAdapter.mutateGoogleState(
+        (g, root) => {
+          g.unsettled_reserved_usd = Math.max(
+            0,
+            ceilUsdMicros(g.unsettled_reserved_usd - res.amountUsd),
+          );
+          g.tts_spent_usd = ceilUsdMicros(g.tts_spent_usd + actualCostUsd);
+          g.tts_chars_total += chars;
+          g.tts_request_count += 1;
+          const totalSpent = ceilUsdMicros(
+            g.vertex_spent_usd + g.tts_spent_usd + g.maps_spent_usd,
+          );
+          if (totalSpent >= Math.min(this.capUsd, g.cap_usd) && !g.stopped) {
+            g.stopped = true;
+            g.stop_reason = "google_budget_cap_reached_after_tts";
+          }
+          root.entries.push({
+            ts: new Date().toISOString(),
+            event: "google:commit_tts",
+            reservation_id: reservationId,
+            cost_usd: actualCostUsd,
+            total_spent_usd: totalSpent,
+            stopped: g.stopped,
+          });
+        },
+      );
+      this.#applyGoogleStateSnapshot(googleState);
+      return {
+        ok: !this.stopped,
+        cost_usd: actualCostUsd,
+        total_spent_usd: this.spentUsd,
+        stopped: this.stopped,
+        stop_reason: this.stopReason,
+      };
+    }
+
+    const wasStopped = this.stopped;
     this.ttsSpentUsd = ceilUsdMicros(this.ttsSpentUsd + actualCostUsd);
     this.ttsCharsTotal += chars;
     this.ttsRequestCount += 1;
@@ -877,6 +1211,9 @@ export class GoogleSharedBudgetLedger {
       chars,
       sourceProvider: res.sourceProvider,
     });
+    if (!wasStopped && this.stopped) {
+      this.#emitStop(this.stopReason);
+    }
     return {
       ok: !this.stopped,
       cost_usd: actualCostUsd,
@@ -889,14 +1226,112 @@ export class GoogleSharedBudgetLedger {
   reserveMaps({
     requestCount = 1,
     sku = "default",
+    items = null,
     sourceProvider = "unknown",
     label = null,
   } = {}) {
-    const costUsd = computeGoogleMapsCostUsd(requestCount, sku, this.pricing);
-    const check = this.canReserve(
-      costUsd,
-      "google_budget_cap_exceeded_before_maps",
+    const normalizedItems = this.#normalizeMapsItems({
+      requestCount,
+      sku,
+      items,
+    });
+    const costUsd = ceilUsdMicros(
+      normalizedItems.reduce((sum, entry) => sum + entry.costUsd, 0),
     );
+    const totalCount = normalizedItems.reduce(
+      (sum, entry) => sum + entry.requestCount,
+      0,
+    );
+    const reasonCode = "google_budget_cap_exceeded_before_maps";
+
+    if (this.persistentAdapter) {
+      const { result, googleState } = this.persistentAdapter.mutateGoogleState(
+        (g, root) => {
+          const totalSpent = ceilUsdMicros(
+            g.vertex_spent_usd + g.tts_spent_usd + g.maps_spent_usd,
+          );
+          const committed = ceilUsdMicros(
+            totalSpent + g.unsettled_reserved_usd,
+          );
+          const effCap = Math.min(this.capUsd, g.cap_usd);
+          if (g.stopped || this.stopped) {
+            return {
+              ok: false,
+              allowed: false,
+              reason:
+                g.stop_reason ??
+                this.stopReason ??
+                "google_ledger_previously_stopped",
+              committed_usd: committed,
+              cap_usd: effCap,
+              requested_usd: costUsd,
+            };
+          }
+          const projected = ceilUsdMicros(committed + costUsd);
+          if (committed >= effCap || projected > effCap) {
+            g.stopped = true;
+            g.stop_reason = g.stop_reason ?? reasonCode;
+            root.entries.push({
+              ts: new Date().toISOString(),
+              event: "google:budget_stop",
+              reason: reasonCode,
+              requested_usd: costUsd,
+            });
+            return {
+              ok: false,
+              allowed: false,
+              reason: reasonCode,
+              committed_usd: committed,
+              projected_usd: projected,
+              cap_usd: effCap,
+              requested_usd: costUsd,
+            };
+          }
+          const reservationId = this.#nextReservationId("maps");
+          g.unsettled_reserved_usd = ceilUsdMicros(
+            g.unsettled_reserved_usd + costUsd,
+          );
+          root.entries.push({
+            ts: new Date().toISOString(),
+            event: "google:reserve_maps",
+            reservation_id: reservationId,
+            amount_usd: costUsd,
+            request_count: totalCount,
+          });
+          this.activeReservations.set(reservationId, {
+            kind: "maps",
+            amountUsd: costUsd,
+            requestCount: totalCount,
+            sku:
+              normalizedItems.length === 1 ? normalizedItems[0].sku : "mixed",
+            items: normalizedItems,
+            sourceProvider,
+            label,
+          });
+          return {
+            ok: true,
+            allowed: true,
+            reservationId,
+            reserved_usd: costUsd,
+            committed_usd: projected,
+            cap_usd: effCap,
+            items: normalizedItems.map(({ sku: s, requestCount: c }) => ({
+              sku: s,
+              requestCount: c,
+            })),
+          };
+        },
+      );
+      this.#applyGoogleStateSnapshot(googleState);
+      if (!result.ok) {
+        this.stopped = true;
+        this.stopReason = this.stopReason ?? result.reason;
+        this.#emitStop(this.stopReason);
+      }
+      return result;
+    }
+
+    const check = this.canReserve(costUsd, reasonCode);
     if (!check.allowed) {
       return { ok: false, allowed: false, ...check };
     }
@@ -904,16 +1339,17 @@ export class GoogleSharedBudgetLedger {
     this.activeReservations.set(reservationId, {
       kind: "maps",
       amountUsd: costUsd,
-      requestCount,
-      sku,
+      requestCount: totalCount,
+      sku: normalizedItems.length === 1 ? normalizedItems[0].sku : "mixed",
+      items: normalizedItems,
       sourceProvider,
       label,
     });
     this.#notify("reserve_maps", {
       reservationId,
       amountUsd: costUsd,
-      requestCount,
-      sku,
+      requestCount: totalCount,
+      sku: normalizedItems.length === 1 ? normalizedItems[0].sku : "mixed",
       sourceProvider,
     });
     return {
@@ -923,26 +1359,89 @@ export class GoogleSharedBudgetLedger {
       reserved_usd: costUsd,
       committed_usd: this.committedUsd,
       cap_usd: this.capUsd,
+      items: normalizedItems.map(({ sku: s, requestCount: c }) => ({
+        sku: s,
+        requestCount: c,
+      })),
     };
   }
 
-  commitMaps(reservationId, { actualRequestCount, sku } = {}) {
+  commitMaps(reservationId, { actualRequestCount, sku, actualItems } = {}) {
     const res = this.activeReservations.get(reservationId);
     if (!res || res.kind !== "maps") {
       throw new Error(`unknown_maps_reservation:${String(reservationId)}`);
     }
-    const count =
-      actualRequestCount !== undefined ? actualRequestCount : res.requestCount;
-    const effectiveSku = sku ?? res.sku;
-    const actualCostUsd = computeGoogleMapsCostUsd(
-      count,
-      effectiveSku,
-      this.pricing,
+    let committedItems;
+    if (Array.isArray(actualItems) && actualItems.length > 0) {
+      committedItems = this.#normalizeMapsItems({ items: actualItems });
+    } else if (actualRequestCount !== undefined || sku !== undefined) {
+      committedItems = this.#normalizeMapsItems({
+        requestCount: actualRequestCount ?? res.requestCount,
+        sku: sku ?? (res.sku !== "mixed" ? res.sku : "default"),
+      });
+    } else {
+      committedItems = res.items;
+    }
+    const actualCostUsd = ceilUsdMicros(
+      committedItems.reduce((sum, entry) => sum + entry.costUsd, 0),
+    );
+    const totalCount = committedItems.reduce(
+      (sum, entry) => sum + entry.requestCount,
+      0,
     );
     this.activeReservations.delete(reservationId);
+
+    if (this.persistentAdapter) {
+      const { googleState } = this.persistentAdapter.mutateGoogleState(
+        (g, root) => {
+          g.unsettled_reserved_usd = Math.max(
+            0,
+            ceilUsdMicros(g.unsettled_reserved_usd - res.amountUsd),
+          );
+          g.maps_spent_usd = ceilUsdMicros(g.maps_spent_usd + actualCostUsd);
+          g.maps_request_count += totalCount;
+          g.maps_by_sku = isPlainObject(g.maps_by_sku)
+            ? { ...g.maps_by_sku }
+            : {};
+          for (const item of committedItems) {
+            g.maps_by_sku[item.sku] =
+              (g.maps_by_sku[item.sku] ?? 0) + item.requestCount;
+          }
+          const totalSpent = ceilUsdMicros(
+            g.vertex_spent_usd + g.tts_spent_usd + g.maps_spent_usd,
+          );
+          if (totalSpent >= Math.min(this.capUsd, g.cap_usd) && !g.stopped) {
+            g.stopped = true;
+            g.stop_reason = "google_budget_cap_reached_after_maps";
+          }
+          root.entries.push({
+            ts: new Date().toISOString(),
+            event: "google:commit_maps",
+            reservation_id: reservationId,
+            cost_usd: actualCostUsd,
+            request_count: totalCount,
+            total_spent_usd: totalSpent,
+            stopped: g.stopped,
+          });
+        },
+      );
+      this.#applyGoogleStateSnapshot(googleState);
+      return {
+        ok: !this.stopped,
+        cost_usd: actualCostUsd,
+        total_spent_usd: this.spentUsd,
+        stopped: this.stopped,
+        stop_reason: this.stopReason,
+      };
+    }
+
+    const wasStopped = this.stopped;
     this.mapsSpentUsd = ceilUsdMicros(this.mapsSpentUsd + actualCostUsd);
-    this.mapsRequestCount += count;
-    this.mapsBySku[effectiveSku] = (this.mapsBySku[effectiveSku] ?? 0) + count;
+    this.mapsRequestCount += totalCount;
+    for (const item of committedItems) {
+      this.mapsBySku[item.sku] =
+        (this.mapsBySku[item.sku] ?? 0) + item.requestCount;
+    }
     if (this.spentUsd >= this.capUsd && !this.stopped) {
       this.stopped = true;
       this.stopReason = "google_budget_cap_reached_after_maps";
@@ -950,10 +1449,12 @@ export class GoogleSharedBudgetLedger {
     this.#notify("commit_maps", {
       reservationId,
       actualCostUsd,
-      requestCount: count,
-      sku: effectiveSku,
+      requestCount: totalCount,
       sourceProvider: res.sourceProvider,
     });
+    if (!wasStopped && this.stopped) {
+      this.#emitStop(this.stopReason);
+    }
     return {
       ok: !this.stopped,
       cost_usd: actualCostUsd,
@@ -963,19 +1464,150 @@ export class GoogleSharedBudgetLedger {
     };
   }
 
-  releaseReservation(reservationId) {
-    const existed = this.activeReservations.delete(reservationId);
-    if (existed) {
-      this.#notify("release_reservation", { reservationId });
+  /**
+   * Permanently retains a reservation when an upstream Google request was
+   * already dispatched and its outcome (timeout/network error) is unknown.
+   * Stops the shared ledger and notifies all subscribed meters.
+   */
+  retainUncertainReservation(
+    reservationId,
+    { reason = "google_upstream_outcome_unknown" } = {},
+  ) {
+    const res = this.activeReservations.get(reservationId);
+    if (!res) return false;
+    this.activeReservations.delete(reservationId);
+
+    if (this.persistentAdapter) {
+      const { googleState } = this.persistentAdapter.mutateGoogleState(
+        (g, root) => {
+          // Reservation stays inside g.unsettled_reserved_usd permanently!
+          g.stopped = true;
+          g.stop_reason = g.stop_reason ?? reason;
+          root.entries.push({
+            ts: new Date().toISOString(),
+            event: "google:retain_uncertain_reservation",
+            reservation_id: reservationId,
+            retained_usd: res.amountUsd,
+            reason,
+          });
+        },
+      );
+      this.#applyGoogleStateSnapshot(googleState);
+      return true;
     }
-    return existed;
+
+    this.unsettledReservedUsd = ceilUsdMicros(
+      this.unsettledReservedUsd + res.amountUsd,
+    );
+    this.stopped = true;
+    this.stopReason = this.stopReason ?? reason;
+    this.#notify("retain_uncertain_reservation", {
+      reservationId,
+      retainedUsd: res.amountUsd,
+      reason,
+    });
+    this.#emitStop(this.stopReason);
+    return true;
+  }
+
+  /**
+   * Releases an active reservation ONLY when a request was definitively NOT
+   * dispatched upstream. Never call after fetch() has started.
+   */
+  releaseReservation(reservationId) {
+    const res = this.activeReservations.get(reservationId);
+    if (!res) return false;
+    this.activeReservations.delete(reservationId);
+    if (this.persistentAdapter) {
+      const { googleState } = this.persistentAdapter.mutateGoogleState(
+        (g, root) => {
+          g.unsettled_reserved_usd = Math.max(
+            0,
+            ceilUsdMicros(g.unsettled_reserved_usd - res.amountUsd),
+          );
+          root.entries.push({
+            ts: new Date().toISOString(),
+            event: "google:release_reservation",
+            reservation_id: reservationId,
+            released_usd: res.amountUsd,
+          });
+        },
+      );
+      this.#applyGoogleStateSnapshot(googleState);
+      return true;
+    }
+    this.#notify("release_reservation", { reservationId });
+    return true;
   }
 
   reserveVertexCall(callId, upperBoundUsd) {
-    const check = this.canReserve(
-      upperBoundUsd,
-      "google_budget_exhausted_before_call",
-    );
+    const reasonCode = "google_budget_exhausted_before_call";
+    if (this.persistentAdapter) {
+      const { result, googleState } = this.persistentAdapter.mutateGoogleState(
+        (g, root) => {
+          const totalSpent = ceilUsdMicros(
+            g.vertex_spent_usd + g.tts_spent_usd + g.maps_spent_usd,
+          );
+          const committed = ceilUsdMicros(
+            totalSpent + g.unsettled_reserved_usd,
+          );
+          const effCap = Math.min(this.capUsd, g.cap_usd);
+          if (g.stopped || this.stopped) {
+            return {
+              ok: false,
+              allowed: false,
+              reason:
+                g.stop_reason ??
+                this.stopReason ??
+                "google_ledger_previously_stopped",
+              committed_usd: committed,
+              cap_usd: effCap,
+            };
+          }
+          const projected = ceilUsdMicros(committed + upperBoundUsd);
+          if (committed >= effCap || projected > effCap) {
+            g.stopped = true;
+            g.stop_reason = g.stop_reason ?? reasonCode;
+            root.entries.push({
+              ts: new Date().toISOString(),
+              event: "google:budget_stop",
+              reason: reasonCode,
+              requested_usd: ceilUsdMicros(upperBoundUsd),
+            });
+            return {
+              ok: false,
+              allowed: false,
+              reason: reasonCode,
+              committed_usd: committed,
+              projected_usd: projected,
+              cap_usd: effCap,
+            };
+          }
+          const key = `vertex:${callId}`;
+          g.unsettled_reserved_usd = ceilUsdMicros(
+            g.unsettled_reserved_usd + ceilUsdMicros(upperBoundUsd),
+          );
+          this.activeReservations.set(key, {
+            kind: "vertex",
+            callId,
+            amountUsd: ceilUsdMicros(upperBoundUsd),
+            originalUpperBoundUsd: ceilUsdMicros(upperBoundUsd),
+            recordedSpendUsd: 0,
+            sourceProvider: "gemini_live",
+          });
+          return { ok: true, allowed: true, reservationId: key };
+        },
+      );
+      this.#applyGoogleStateSnapshot(googleState);
+      if (!result.ok) {
+        this.stopped = true;
+        this.stopReason = this.stopReason ?? result.reason;
+        this.#emitStop(this.stopReason);
+      }
+      return result;
+    }
+
+    const check = this.canReserve(upperBoundUsd, reasonCode);
     if (!check.allowed) {
       return { ok: false, allowed: false, ...check };
     }
@@ -994,6 +1626,39 @@ export class GoogleSharedBudgetLedger {
 
   recordVertexIncrementalSpend(callId, deltaUsd) {
     if (!isNonNegativeFiniteNumber(deltaUsd)) return;
+    if (this.persistentAdapter) {
+      const key = `vertex:${callId}`;
+      const res = this.activeReservations.get(key);
+      let releaseUsd = 0;
+      if (res) {
+        const nextRecorded = ceilUsdMicros(res.recordedSpendUsd + deltaUsd);
+        const nextRemaining = Math.max(
+          0,
+          ceilUsdMicros(res.originalUpperBoundUsd - nextRecorded),
+        );
+        releaseUsd = Math.max(0, ceilUsdMicros(res.amountUsd - nextRemaining));
+        res.recordedSpendUsd = nextRecorded;
+        res.amountUsd = nextRemaining;
+      }
+      const { googleState } = this.persistentAdapter.mutateGoogleState((g) => {
+        g.vertex_spent_usd = ceilUsdMicros(g.vertex_spent_usd + deltaUsd);
+        g.unsettled_reserved_usd = Math.max(
+          0,
+          ceilUsdMicros(g.unsettled_reserved_usd - releaseUsd),
+        );
+        const totalSpent = ceilUsdMicros(
+          g.vertex_spent_usd + g.tts_spent_usd + g.maps_spent_usd,
+        );
+        if (totalSpent >= Math.min(this.capUsd, g.cap_usd) && !g.stopped) {
+          g.stopped = true;
+          g.stop_reason = "budget_cap_exceeded_mid_call";
+        }
+      });
+      this.#applyGoogleStateSnapshot(googleState);
+      return;
+    }
+
+    const wasStopped = this.stopped;
     this.vertexSpentUsd = ceilUsdMicros(this.vertexSpentUsd + deltaUsd);
     const key = `vertex:${callId}`;
     const res = this.activeReservations.get(key);
@@ -1008,9 +1673,53 @@ export class GoogleSharedBudgetLedger {
       this.stopped = true;
       this.stopReason = "budget_cap_exceeded_mid_call";
     }
+    if (!wasStopped && this.stopped) {
+      this.#emitStop(this.stopReason);
+    }
   }
 
   settleVertexCall(callId, { additionalChargedUsd = 0 } = {}) {
+    const key = `vertex:${callId}`;
+    const res = this.activeReservations.get(key);
+    this.activeReservations.delete(key);
+
+    if (this.persistentAdapter) {
+      const remainingOnDisk = res?.amountUsd ?? 0;
+      const { googleState } = this.persistentAdapter.mutateGoogleState(
+        (g, root) => {
+          g.unsettled_reserved_usd = Math.max(
+            0,
+            ceilUsdMicros(g.unsettled_reserved_usd - remainingOnDisk),
+          );
+          if (
+            isNonNegativeFiniteNumber(additionalChargedUsd) &&
+            additionalChargedUsd > 0
+          ) {
+            g.vertex_spent_usd = ceilUsdMicros(
+              g.vertex_spent_usd + additionalChargedUsd,
+            );
+          }
+          const totalSpent = ceilUsdMicros(
+            g.vertex_spent_usd + g.tts_spent_usd + g.maps_spent_usd,
+          );
+          if (totalSpent >= Math.min(this.capUsd, g.cap_usd) && !g.stopped) {
+            g.stopped = true;
+            g.stop_reason = "google_budget_exhausted_after_call";
+          }
+          root.entries.push({
+            ts: new Date().toISOString(),
+            event: "google:settle_vertex",
+            call_id: callId,
+            total_spent_usd: totalSpent,
+            stopped: g.stopped,
+          });
+        },
+      );
+      this.#applyGoogleStateSnapshot(googleState);
+      return;
+    }
+
+    const wasStopped = this.stopped;
     if (
       isNonNegativeFiniteNumber(additionalChargedUsd) &&
       additionalChargedUsd > 0
@@ -1019,9 +1728,6 @@ export class GoogleSharedBudgetLedger {
         this.vertexSpentUsd + additionalChargedUsd,
       );
     }
-    const key = `vertex:${callId}`;
-    const res = this.activeReservations.get(key);
-    this.activeReservations.delete(key);
     if (this.spentUsd >= this.capUsd && !this.stopped) {
       this.stopped = true;
       this.stopReason = "google_budget_exhausted_after_call";
@@ -1031,6 +1737,9 @@ export class GoogleSharedBudgetLedger {
       originalReservedUsd: res?.originalUpperBoundUsd ?? 0,
       additionalChargedUsd,
     });
+    if (!wasStopped && this.stopped) {
+      this.#emitStop(this.stopReason);
+    }
   }
 
   getSummary() {
@@ -1041,7 +1750,7 @@ export class GoogleSharedBudgetLedger {
       maps_spent_usd: this.mapsSpentUsd,
       total_spent_usd: this.spentUsd,
       unsettled_reserved_usd: this.unsettledReservedUsd,
-      active_reserved_usd: this.activeReservedUsd,
+      active_reserved_usd: this.persistentAdapter ? 0 : this.activeReservedUsd,
       remaining_usd: this.remainingUsd,
       tts_chars_total: this.ttsCharsTotal,
       tts_request_count: this.ttsRequestCount,
@@ -1081,6 +1790,8 @@ export class CostMeter {
     perCallCapUsd = null,
     maxCallDurationMs = DEFAULT_MAX_CALL_DURATION_MS,
     maxResponsesPerCall = DEFAULT_MAX_RESPONSES_PER_CALL,
+    maxPromptTextTokensPerTurn,
+    maxOutputTokensPerResponse,
     nextCallUpperBoundUsd,
     midCallHeadroomUsd,
     priorSpentUsd = 0,
@@ -1089,6 +1800,8 @@ export class CostMeter {
     maxCalls = null,
     requireKnownModelPricing = false,
     googleLedger = null,
+    secretVersion = null,
+    persistentAdapter = null,
     onLedgerMutation = null,
     pricingSchedule = PROVIDER_UNIT_PRICING,
     now = () => Date.now(),
@@ -1146,21 +1859,23 @@ export class CostMeter {
         modelId: trimmedModelId,
         maxCallDurationMs,
         maxResponsesPerCall,
+        maxPromptTextTokensPerTurn,
+        maxOutputTokensPerResponse,
         pricingSchedule,
       });
     if (!isPositiveFiniteNumber(upperBound)) {
       throw new Error("invalid_next_call_upper_bound_usd");
     }
 
-    const defaultHeadroom = Math.min(
-      estimateMaxSingleResponseCostUsd({
-        provider,
-        modelId: trimmedModelId,
-        maxCallDurationMs,
-        pricingSchedule,
-      }),
-      ceilUsdMicros(upperBound * 0.5),
-    );
+    // Never clamp worst-case single-response headroom below its enforceable ceiling.
+    const defaultHeadroom = estimateMaxSingleResponseCostUsd({
+      provider,
+      modelId: trimmedModelId,
+      maxCallDurationMs,
+      maxPromptTextTokensPerTurn,
+      maxOutputTokensPerResponse,
+      pricingSchedule,
+    });
     const headroom =
       midCallHeadroomUsd !== undefined ? midCallHeadroomUsd : defaultHeadroom;
     if (!isNonNegativeFiniteNumber(headroom)) {
@@ -1178,9 +1893,12 @@ export class CostMeter {
     this.priorSpentUsd = ceilUsdMicros(priorSpentUsd);
     this.unsettledReservedUsd = ceilUsdMicros(priorUnsettledReservedUsd);
     this.priorCallsDialed = priorCallsDialed;
+    this.diskCallsDialed = priorCallsDialed;
     this.maxCalls = maxCalls;
+    this.secretVersion = secretVersion;
     this.pricingSchedule = pricingSchedule;
     this.now = now;
+    this.persistentAdapter = persistentAdapter ?? null;
     this.onLedgerMutation =
       typeof onLedgerMutation === "function" ? onLedgerMutation : null;
 
@@ -1209,9 +1927,107 @@ export class CostMeter {
       this.stopped = true;
       this.stopReason = "budget_exhausted_prior_spend";
     }
+
+    // Bind BOTH OpenAI and Gemini meters to the shared Google ledger stop signal.
+    if (this.googleLedger) {
+      this.googleLedger.addStopListener((reason) => {
+        this.stopped = true;
+        this.stopReason =
+          this.stopReason ?? reason ?? "google_ledger_previously_stopped";
+        this.#triggerHangup(this.stopReason);
+      });
+      if (this.googleLedger.stopped) {
+        this.stopped = true;
+        this.stopReason =
+          this.stopReason ??
+          this.googleLedger.stopReason ??
+          "google_ledger_previously_stopped";
+      }
+    }
+  }
+
+  #syncFromDisk() {
+    if (!this.persistentAdapter?.syncState) return;
+    const fresh = this.persistentAdapter.syncState();
+    if (!fresh) return;
+    if (fresh.google_shared?.stopped) {
+      this.stopped = true;
+      this.stopReason =
+        this.stopReason ??
+        fresh.google_shared.stop_reason ??
+        "google_ledger_previously_stopped";
+    }
+    this.googleLedger?.syncFromDisk?.();
+    if (this.provider === "openai_realtime" && fresh.openai_realtime) {
+      const oai = fresh.openai_realtime;
+      this.spentUsd = ceilUsdMicros(oai.spent_usd);
+      this.unsettledReservedUsd = ceilUsdMicros(oai.unsettled_reserved_usd);
+      this.diskCallsDialed = oai.calls_dialed;
+      if (oai.stopped) {
+        this.stopped = true;
+        this.stopReason =
+          this.stopReason ??
+          oai.stop_reason ??
+          "openai_ledger_previously_stopped";
+      }
+    } else if (this.provider === "gemini_live" && fresh.google_shared) {
+      const g = fresh.google_shared;
+      this.spentUsd = ceilUsdMicros(
+        g.vertex_spent_usd + g.tts_spent_usd + g.maps_spent_usd,
+      );
+      this.unsettledReservedUsd = ceilUsdMicros(g.unsettled_reserved_usd);
+      this.diskCallsDialed = g.calls_dialed;
+      if (g.stopped) {
+        this.stopped = true;
+        this.stopReason =
+          this.stopReason ??
+          g.stop_reason ??
+          "google_ledger_previously_stopped";
+      }
+    }
+  }
+
+  #persistStopIfNeeded(reason) {
+    if (!this.persistentAdapter?.persistStop) return;
+    this.persistentAdapter.persistStop({
+      provider: this.provider,
+      reason,
+    });
+  }
+
+  applyCapCeiling(capUsd) {
+    if (!isPositiveFiniteNumber(capUsd)) {
+      throw new Error("invalid_cap_usd");
+    }
+    this.capUsd = Math.min(this.capUsd, capUsd);
+    if (this.provider === "gemini_live" && this.googleLedger) {
+      this.googleLedger.applyCapCeiling(this.capUsd);
+    }
+    if (this.spentUsd >= this.capUsd && !this.stopped) {
+      this.stopped = true;
+      this.stopReason = "budget_exhausted_prior_spend";
+    }
+  }
+
+  applyMaxCallsCeiling(maxCalls) {
+    if (maxCalls === null || maxCalls === undefined) return;
+    if (!isPositiveInt(maxCalls)) {
+      throw new Error("invalid_max_calls");
+    }
+    this.maxCalls =
+      this.maxCalls === null ? maxCalls : Math.min(this.maxCalls, maxCalls);
   }
 
   get committedUsd() {
+    if (this.persistentAdapter) {
+      const diskCommitted = ceilUsdMicros(
+        this.spentUsd + this.unsettledReservedUsd,
+      );
+      if (this.provider === "gemini_live" && this.googleLedger) {
+        return Math.max(diskCommitted, this.googleLedger.committedUsd);
+      }
+      return diskCommitted;
+    }
     const localCommitted = ceilUsdMicros(
       this.spentUsd +
         this.unsettledReservedUsd +
@@ -1228,7 +2044,9 @@ export class CostMeter {
   }
 
   get totalCallsDialed() {
-    return this.priorCallsDialed + this.callsStarted;
+    return this.persistentAdapter
+      ? this.diskCallsDialed
+      : this.priorCallsDialed + this.callsStarted;
   }
 
   #ensureGoogleLedger() {
@@ -1236,11 +2054,18 @@ export class CostMeter {
       this.googleLedger = new GoogleSharedBudgetLedger({
         capUsd: DEFAULT_PROVIDER_BUDGET_CAPS_USD.gemini_live,
       });
+      this.googleLedger.addStopListener((reason) => {
+        this.stopped = true;
+        this.stopReason =
+          this.stopReason ?? reason ?? "google_ledger_previously_stopped";
+        this.#triggerHangup(this.stopReason);
+      });
     }
     return this.googleLedger;
   }
 
   canStartNextCall(callId = "next") {
+    this.#syncFromDisk();
     if (this.stopped) {
       return {
         allowed: false,
@@ -1277,10 +2102,13 @@ export class CostMeter {
         next_call_upper_bound_usd: this.nextCallUpperBoundUsd,
       };
     }
-    if (this.provider === "gemini_live" && this.googleLedger) {
+    // Check shared Google ledger stop for BOTH OpenAI and Gemini!
+    if (this.googleLedger) {
+      this.googleLedger.syncFromDisk?.();
       if (this.googleLedger.stopped) {
         this.stopped = true;
-        this.stopReason = this.googleLedger.stopReason;
+        this.stopReason =
+          this.googleLedger.stopReason ?? "google_ledger_previously_stopped";
         return {
           allowed: false,
           call_id: callId,
@@ -1291,22 +2119,25 @@ export class CostMeter {
           next_call_upper_bound_usd: this.nextCallUpperBoundUsd,
         };
       }
-      const googleProjected = ceilUsdMicros(
-        this.googleLedger.committedUsd + this.nextCallUpperBoundUsd,
-      );
-      if (googleProjected > this.googleLedger.capUsd) {
-        this.stopped = true;
-        this.stopReason = "budget_exhausted_before_call";
-        return {
-          allowed: false,
-          call_id: callId,
-          reason: this.stopReason,
-          spent_usd: this.googleLedger.spentUsd,
-          committed_usd: this.googleLedger.committedUsd,
-          projected_usd: googleProjected,
-          cap_usd: this.googleLedger.capUsd,
-          next_call_upper_bound_usd: this.nextCallUpperBoundUsd,
-        };
+      if (this.provider === "gemini_live") {
+        const googleProjected = ceilUsdMicros(
+          this.googleLedger.committedUsd + this.nextCallUpperBoundUsd,
+        );
+        if (googleProjected > this.googleLedger.capUsd) {
+          this.stopped = true;
+          this.stopReason = "budget_exhausted_before_call";
+          this.#persistStopIfNeeded(this.stopReason);
+          return {
+            allowed: false,
+            call_id: callId,
+            reason: this.stopReason,
+            spent_usd: this.googleLedger.spentUsd,
+            committed_usd: this.googleLedger.committedUsd,
+            projected_usd: googleProjected,
+            cap_usd: this.googleLedger.capUsd,
+            next_call_upper_bound_usd: this.nextCallUpperBoundUsd,
+          };
+        }
       }
     }
     const projected = ceilUsdMicros(
@@ -1315,6 +2146,7 @@ export class CostMeter {
     if (this.committedUsd >= this.capUsd || projected > this.capUsd) {
       this.stopped = true;
       this.stopReason = "budget_exhausted_before_call";
+      this.#persistStopIfNeeded(this.stopReason);
       return {
         allowed: false,
         call_id: callId,
@@ -1365,8 +2197,22 @@ export class CostMeter {
       0,
       ceilUsdMicros(active.reservedUsd - active.callCostUsd),
     );
-    if (this.provider === "gemini_live" && this.googleLedger) {
-      this.googleLedger.recordVertexIncrementalSpend(active.callId, charged);
+    if (this.provider === "gemini_live") {
+      if (this.persistentAdapter?.recordVertexIncrementalSpend) {
+        const releaseUsd = Math.min(active.diskReservedRemainingUsd, charged);
+        active.diskReservedRemainingUsd = Math.max(
+          0,
+          ceilUsdMicros(active.diskReservedRemainingUsd - releaseUsd),
+        );
+        this.persistentAdapter.recordVertexIncrementalSpend({
+          callId: active.callId,
+          deltaUsd: charged,
+          reservationReleaseUsd: releaseUsd,
+        });
+        this.googleLedger?.syncFromDisk?.();
+      } else if (this.googleLedger) {
+        this.googleLedger.recordVertexIncrementalSpend(active.callId, charged);
+      }
     }
     return charged;
   }
@@ -1385,6 +2231,9 @@ export class CostMeter {
         error: false,
         usageCount: 0,
         missingUsageCount: 0,
+        inFlightTurn: false,
+        turnHasUsage: false,
+        chargedUnmetered: false,
         startedResponses: new Set(),
       };
       active.connections.set(id, conn);
@@ -1397,7 +2246,25 @@ export class CostMeter {
     if (!check.allowed) {
       return { ok: false, reason: check.reason, check };
     }
-    if (this.provider === "gemini_live" && this.googleLedger) {
+
+    // Atomic cross-process reservation under file lock when persistentAdapter is attached.
+    if (this.persistentAdapter?.acquireCallReservation) {
+      const reserve = this.persistentAdapter.acquireCallReservation({
+        provider: this.provider,
+        callId,
+        reservedUsd: this.nextCallUpperBoundUsd,
+        effectiveCapUsd: this.capUsd,
+        maxCalls: this.maxCalls,
+        secretVersion: this.secretVersion,
+      });
+      if (!reserve.ok) {
+        this.#syncFromDisk();
+        this.stopped = true;
+        this.stopReason = reserve.reason;
+        return { ok: false, reason: reserve.reason, check: reserve };
+      }
+      this.#syncFromDisk();
+    } else if (this.provider === "gemini_live" && this.googleLedger) {
       const reserve = this.googleLedger.reserveVertexCall(
         callId,
         this.nextCallUpperBoundUsd,
@@ -1408,6 +2275,7 @@ export class CostMeter {
         return { ok: false, reason: reserve.reason, check: reserve };
       }
     }
+
     const startedAtMs = this.now();
     this.callsStarted += 1;
     const active = {
@@ -1416,6 +2284,7 @@ export class CostMeter {
       onForceHangup: typeof onForceHangup === "function" ? onForceHangup : null,
       reservedUsd: this.nextCallUpperBoundUsd,
       remainingReservedUsd: this.nextCallUpperBoundUsd,
+      diskReservedRemainingUsd: this.nextCallUpperBoundUsd,
       usageEventCount: 0,
       tokens: emptyTokenTotals(),
       callCostUsd: 0,
@@ -1433,6 +2302,7 @@ export class CostMeter {
       if (this.activeCall !== active) return;
       this.stopped = true;
       this.stopReason = "call_duration_exceeded";
+      this.#persistStopIfNeeded("call_duration_exceeded");
       this.#triggerHangup("call_duration_exceeded");
     }, this.maxCallDurationMs);
     if (typeof active.timer.unref === "function") active.timer.unref();
@@ -1455,6 +2325,14 @@ export class CostMeter {
     return { ok: true, connectionId: conn.id };
   }
 
+  recordTurnActivity(callId, connectionId = "default") {
+    const active = this.activeCall;
+    if (!active || active.callId !== callId) return { ok: false };
+    const conn = this.#getOrCreateConnection(active, connectionId);
+    conn.inFlightTurn = true;
+    return { ok: true, connectionId: conn.id };
+  }
+
   recordConnectionClose(
     callId,
     connectionId = "default",
@@ -1465,6 +2343,51 @@ export class CostMeter {
     const conn = this.#getOrCreateConnection(active, connectionId);
     conn.closed = true;
     if (error) conn.error = true;
+
+    // 1. Reconcile any started OpenAI responses on this connection ONCE.
+    if (conn.startedResponses.size > 0) {
+      const missingIds = [...conn.startedResponses];
+      conn.startedResponses.clear();
+      for (const id of missingIds) {
+        active.openResponses.delete(id);
+      }
+      conn.inFlightTurn = false;
+      conn.turnHasUsage = false;
+      conn.missingUsageCount += missingIds.length;
+      active.missingUsageResponses += missingIds.length;
+      const charged = this.#chargeAdjustment(
+        active,
+        missingIds.length * UNMETERED_RESPONSE_UPPER_BOUND_USD[this.provider],
+      );
+      this.stopped = true;
+      this.stopReason =
+        this.stopReason ??
+        (error
+          ? "provider_connection_error_unmetered"
+          : "unreconciled_in_flight_response");
+      this.#persistStopIfNeeded(this.stopReason);
+      this.#triggerHangup(this.stopReason);
+      return {
+        ok: false,
+        hangup: true,
+        reason: this.stopReason,
+        charged_upper_bound_usd: charged,
+      };
+    }
+
+    // 2. Reconcile any in-flight Gemini turn that produced output without usage ONCE.
+    if (conn.inFlightTurn && !conn.turnHasUsage) {
+      conn.inFlightTurn = false;
+      conn.turnHasUsage = false;
+      return this.recordResponseMissingUsage(callId, {
+        connectionId: conn.id,
+        reason: error
+          ? "provider_connection_error_unmetered"
+          : "unreconciled_in_flight_turn",
+      });
+    }
+
+    // 3. Reconcile an opened connection that closed with zero usage reports.
     if (conn.opened && conn.usageCount === 0 && !conn.chargedUnmetered) {
       conn.chargedUnmetered = true;
       active.unmeteredConnections += 1;
@@ -1478,6 +2401,7 @@ export class CostMeter {
         (error
           ? "provider_connection_error_unmetered"
           : "unmetered_provider_connection");
+      this.#persistStopIfNeeded(this.stopReason);
       this.#triggerHangup(this.stopReason);
       return {
         ok: false,
@@ -1486,9 +2410,11 @@ export class CostMeter {
         charged_upper_bound_usd: charged,
       };
     }
+
     if (error) {
       this.stopped = true;
       this.stopReason = this.stopReason ?? "provider_connection_error";
+      this.#persistStopIfNeeded(this.stopReason);
       this.#triggerHangup(this.stopReason);
       return {
         ok: false,
@@ -1524,10 +2450,13 @@ export class CostMeter {
     if (!active || active.callId !== callId) {
       return { ok: false, hangup: false, reason: "no_matching_active_call" };
     }
+    const conn = this.#getOrCreateConnection(active, connectionId);
     if (responseId) {
       active.openResponses.delete(responseId);
+      conn.startedResponses.delete(responseId);
     }
-    const conn = this.#getOrCreateConnection(active, connectionId);
+    conn.inFlightTurn = false;
+    conn.turnHasUsage = false;
     conn.missingUsageCount += 1;
     active.missingUsageResponses += 1;
     const charged = this.#chargeAdjustment(
@@ -1536,6 +2465,7 @@ export class CostMeter {
     );
     this.stopped = true;
     this.stopReason = this.stopReason ?? reason;
+    this.#persistStopIfNeeded(this.stopReason);
     this.#triggerHangup(reason);
     return {
       ok: false,
@@ -1566,6 +2496,8 @@ export class CostMeter {
           connectionId: connId,
           responseId: obs.response_id_sha256,
         });
+      case "provider_turn_activity":
+        return this.recordTurnActivity(callId, connId);
       case "provider_usage":
         return this.recordUsageEvent(callId, obs.usage, {
           connectionId: connId,
@@ -1577,14 +2509,34 @@ export class CostMeter {
           responseId: obs.response_id_sha256 ?? null,
           reason: "partial_missing_usage_report",
         });
-      case "provider_turn_complete":
-        if (obs.has_usage === false) {
+      case "provider_turn_complete": {
+        const active = this.activeCall;
+        if (!active || active.callId !== callId) {
+          return { ok: false, ignored: true };
+        }
+        const conn = this.#getOrCreateConnection(active, connId);
+        const accounted = obs.has_usage === true || conn.turnHasUsage === true;
+        conn.turnHasUsage = false;
+        conn.inFlightTurn = false;
+        if (!accounted) {
           return this.recordResponseMissingUsage(callId, {
             connectionId: connId,
             reason: "partial_missing_usage_report",
           });
         }
-        return { ok: true, ignored: true };
+        return { ok: true, ignored: false };
+      }
+      case "google_budget_stop": {
+        const reason =
+          typeof obs.reason === "string" && obs.reason
+            ? obs.reason
+            : "google_budget_cap_exceeded";
+        this.stopped = true;
+        this.stopReason = this.stopReason ?? reason;
+        this.#persistStopIfNeeded(this.stopReason);
+        this.#triggerHangup(this.stopReason);
+        return { ok: false, hangup: true, reason: this.stopReason };
+      }
       default:
         return { ok: true, ignored: true };
     }
@@ -1603,8 +2555,10 @@ export class CostMeter {
         reason: "no_matching_active_call",
       };
     }
+    const conn = this.#getOrCreateConnection(active, connectionId);
     if (responseId) {
       active.openResponses.delete(responseId);
+      conn.startedResponses.delete(responseId);
     }
     const normalized = normalizeProviderUsage(this.provider, rawUsage);
     if (!normalized) {
@@ -1615,6 +2569,7 @@ export class CostMeter {
       );
       this.stopped = true;
       this.stopReason = "invalid_usage_report";
+      this.#persistStopIfNeeded("invalid_usage_report");
       this.#triggerHangup("invalid_usage_report");
       return {
         ok: false,
@@ -1629,8 +2584,9 @@ export class CostMeter {
       this.pricingSchedule,
       this.modelId,
     );
-    const conn = this.#getOrCreateConnection(active, connectionId);
     conn.usageCount += 1;
+    conn.turnHasUsage = true;
+    conn.inFlightTurn = false;
 
     active.usageEventCount += 1;
     addTokenTotals(active.tokens, normalized);
@@ -1645,14 +2601,55 @@ export class CostMeter {
       0,
       ceilUsdMicros(active.reservedUsd - active.callCostUsd),
     );
-    if (this.provider === "gemini_live" && this.googleLedger) {
-      this.googleLedger.recordVertexIncrementalSpend(callId, eventCostUsd);
+    if (this.provider === "gemini_live") {
+      if (this.persistentAdapter?.recordVertexIncrementalSpend) {
+        const releaseUsd = Math.min(
+          active.diskReservedRemainingUsd,
+          eventCostUsd,
+        );
+        active.diskReservedRemainingUsd = Math.max(
+          0,
+          ceilUsdMicros(active.diskReservedRemainingUsd - releaseUsd),
+        );
+        this.persistentAdapter.recordVertexIncrementalSpend({
+          callId,
+          deltaUsd: eventCostUsd,
+          reservationReleaseUsd: releaseUsd,
+        });
+        this.googleLedger?.syncFromDisk?.();
+      } else if (this.googleLedger) {
+        this.googleLedger.recordVertexIncrementalSpend(callId, eventCostUsd);
+      }
+    }
+
+    // Check shared Google ledger stop for BOTH providers!
+    if (this.googleLedger) {
+      this.googleLedger.syncFromDisk?.();
+      if (this.googleLedger.stopped) {
+        this.stopped = true;
+        this.stopReason =
+          this.stopReason ??
+          this.googleLedger.stopReason ??
+          "google_ledger_previously_stopped";
+        this.#persistStopIfNeeded(this.stopReason);
+        this.#triggerHangup(this.stopReason);
+        return {
+          ok: false,
+          hangup: true,
+          reason: this.stopReason,
+          event_cost_usd: eventCostUsd,
+          call_cost_usd: active.callCostUsd,
+          spent_usd: this.spentUsd,
+          cap_usd: this.capUsd,
+        };
+      }
     }
 
     if (active.usageEventCount > this.maxResponsesPerCall) {
       this.stopped = true;
       this.stopReason = "max_responses_per_call_exceeded";
-      this.#triggerHangup("max_responses_per_call_exceeded");
+      this.#persistStopIfNeeded(this.stopReason);
+      this.#triggerHangup(this.stopReason);
       return {
         ok: false,
         hangup: true,
@@ -1677,34 +2674,59 @@ export class CostMeter {
         : this.midCallHeadroomUsd;
 
     const exceededTotal = effectiveSpent >= this.capUsd;
-    const exceededHeadroom =
-      !exceededTotal &&
-      effectiveHeadroom > 0 &&
-      ceilUsdMicros(effectiveSpent + effectiveHeadroom) > this.capUsd;
     const exceededPerCall =
       this.perCallCapUsd !== null && active.callCostUsd >= this.perCallCapUsd;
+    if (exceededTotal || exceededPerCall) {
+      const reason = exceededTotal
+        ? "budget_cap_exceeded_mid_call"
+        : "per_call_budget_cap_exceeded";
+      this.stopped = true;
+      this.stopReason = reason;
+      this.#persistStopIfNeeded(reason);
+      this.#triggerHangup(reason);
+      return {
+        ok: false,
+        hangup: true,
+        reason,
+        event_cost_usd: eventCostUsd,
+        call_cost_usd: active.callCostUsd,
+        spent_usd: this.spentUsd,
+        headroom_usd: effectiveHeadroom,
+        cap_usd: this.capUsd,
+      };
+    }
+
+    // Reached exact response cap for this call: hang up NOW before an (N+1)th
+    // response can be emitted. Does not stop subsequent calls if budget allows.
+    if (active.usageEventCount === this.maxResponsesPerCall) {
+      this.#triggerHangup("max_responses_per_call_reached");
+      return {
+        ok: true,
+        hangup: true,
+        reason: "max_responses_per_call_reached",
+        event_cost_usd: eventCostUsd,
+        call_cost_usd: active.callCostUsd,
+        spent_usd: this.spentUsd,
+        cap_usd: this.capUsd,
+      };
+    }
+
+    const exceededHeadroom =
+      effectiveHeadroom > 0 &&
+      ceilUsdMicros(effectiveSpent + effectiveHeadroom) > this.capUsd;
     const exceededPerCallHeadroom =
       this.perCallCapUsd !== null &&
-      !exceededPerCall &&
       effectiveHeadroom > 0 &&
       ceilUsdMicros(active.callCostUsd + effectiveHeadroom) >
         this.perCallCapUsd;
 
-    if (
-      exceededTotal ||
-      exceededHeadroom ||
-      exceededPerCall ||
-      exceededPerCallHeadroom
-    ) {
-      const reason = exceededTotal
-        ? "budget_cap_exceeded_mid_call"
-        : exceededHeadroom
-          ? "budget_headroom_exhausted_mid_call"
-          : exceededPerCall
-            ? "per_call_budget_cap_exceeded"
-            : "per_call_headroom_exhausted_mid_call";
+    if (exceededHeadroom || exceededPerCallHeadroom) {
+      const reason = exceededHeadroom
+        ? "budget_headroom_exhausted_mid_call"
+        : "per_call_headroom_exhausted_mid_call";
       this.stopped = true;
       this.stopReason = reason;
+      this.#persistStopIfNeeded(reason);
       this.#triggerHangup(reason);
       return {
         ok: false,
@@ -1739,6 +2761,7 @@ export class CostMeter {
     if (!res.ok) {
       this.stopped = true;
       this.stopReason = res.reason;
+      this.#persistStopIfNeeded(res.reason);
       this.#triggerHangup(res.reason);
     }
     return res;
@@ -1750,6 +2773,7 @@ export class CostMeter {
     if (res.stopped) {
       this.stopped = true;
       this.stopReason = res.stop_reason;
+      this.#persistStopIfNeeded(res.stop_reason);
       this.#triggerHangup(res.stop_reason);
     }
     return res;
@@ -1761,17 +2785,24 @@ export class CostMeter {
     return this.commitGoogleTts(reserve.reservationId, { actualChars: chars });
   }
 
-  reserveGoogleMaps({ requestCount = 1, sku = "default", label = null } = {}) {
+  reserveGoogleMaps({
+    requestCount = 1,
+    sku = "default",
+    items = null,
+    label = null,
+  } = {}) {
     const ledger = this.#ensureGoogleLedger();
     const res = ledger.reserveMaps({
       requestCount,
       sku,
+      items,
       sourceProvider: this.provider,
       label,
     });
     if (!res.ok) {
       this.stopped = true;
       this.stopReason = res.reason;
+      this.#persistStopIfNeeded(res.reason);
       this.#triggerHangup(res.reason);
     }
     return res;
@@ -1783,6 +2814,7 @@ export class CostMeter {
     if (res.stopped) {
       this.stopped = true;
       this.stopReason = res.stop_reason;
+      this.#persistStopIfNeeded(res.stop_reason);
       this.#triggerHangup(res.stop_reason);
     }
     return res;
@@ -1791,13 +2823,52 @@ export class CostMeter {
   recordGoogleMapsUsage({
     requestCount = 1,
     sku = "default",
+    items = null,
     label = null,
   } = {}) {
-    const reserve = this.reserveGoogleMaps({ requestCount, sku, label });
+    const reserve = this.reserveGoogleMaps({
+      requestCount,
+      sku,
+      items,
+      label,
+    });
     if (!reserve.ok) return reserve;
     return this.commitGoogleMaps(reserve.reservationId, {
-      actualRequestCount: requestCount,
-      sku,
+      actualRequestCount: items ? undefined : requestCount,
+      sku: items ? undefined : sku,
+      actualItems: items ?? undefined,
+    });
+  }
+
+  #settlePersistence(active, { chargedUsd, usageStatus }) {
+    if (this.persistentAdapter?.settleCall) {
+      this.persistentAdapter.settleCall({
+        provider: this.provider,
+        callId: active.callId,
+        reservedUsd: active.reservedUsd,
+        remainingReservedOnDisk: active.diskReservedRemainingUsd,
+        chargedUsd,
+        deltaSpendNotYetPersisted: 0,
+        usageStatus,
+        stopped: this.stopped,
+        stopReason: this.stopReason,
+        secretVersion: this.secretVersion,
+      });
+      this.#syncFromDisk();
+    } else if (this.provider === "gemini_live" && this.googleLedger) {
+      this.googleLedger.settleVertexCall(active.callId, {
+        additionalChargedUsd: 0,
+      });
+    }
+    this.onLedgerMutation?.({
+      event: "end_call",
+      provider: this.provider,
+      callId: active.callId,
+      reservedUsd: active.reservedUsd,
+      chargedUsd,
+      usageStatus,
+      stopped: this.stopped,
+      stopReason: this.stopReason,
     });
   }
 
@@ -1826,34 +2897,59 @@ export class CostMeter {
     const durationSeconds =
       Math.round(Math.max(0, endedAtMs - active.startedAtMs)) / 1000;
 
-    let additionalChargedUsd = 0;
+    // Sync shared Google ledger stop state for BOTH providers before finalizing.
+    if (this.googleLedger) {
+      this.googleLedger.syncFromDisk?.();
+      if (this.googleLedger.stopped) {
+        this.stopped = true;
+        this.stopReason =
+          this.stopReason ??
+          this.googleLedger.stopReason ??
+          "google_ledger_previously_stopped";
+      }
+    }
+
+    // Reconcile any in-flight Gemini turns that never closed or reported usage.
+    for (const conn of active.connections.values()) {
+      if (conn.inFlightTurn && !conn.turnHasUsage) {
+        conn.inFlightTurn = false;
+        conn.missingUsageCount += 1;
+        active.missingUsageResponses += 1;
+        this.#chargeAdjustment(
+          active,
+          UNMETERED_RESPONSE_UPPER_BOUND_USD[this.provider],
+        );
+        if (!this.stopped) {
+          this.stopped = true;
+          this.stopReason = "unreconciled_in_flight_turn";
+        }
+      }
+    }
 
     // Reconcile any unclosed connections that never reported valid usage.
     for (const conn of active.connections.values()) {
       if (conn.opened && conn.usageCount === 0 && !conn.chargedUnmetered) {
         conn.chargedUnmetered = true;
         active.unmeteredConnections += 1;
-        additionalChargedUsd = ceilUsdMicros(
-          additionalChargedUsd +
-            this.#chargeAdjustment(
-              active,
-              UNMETERED_CONNECTION_UPPER_BOUND_USD[this.provider],
-            ),
+        this.#chargeAdjustment(
+          active,
+          UNMETERED_CONNECTION_UPPER_BOUND_USD[this.provider],
         );
+        if (!this.stopped) {
+          this.stopped = true;
+          this.stopReason = "unmetered_provider_connection";
+        }
       }
     }
 
-    // Reconcile any in-flight responses that never reported usage before hangup.
+    // Reconcile any in-flight OpenAI responses that never reported usage before hangup.
     if (connectedToProvider && active.openResponses.size > 0) {
       const missingCount = active.openResponses.size;
       active.missingUsageResponses += missingCount;
       active.openResponses.clear();
-      additionalChargedUsd = ceilUsdMicros(
-        additionalChargedUsd +
-          this.#chargeAdjustment(
-            active,
-            missingCount * UNMETERED_RESPONSE_UPPER_BOUND_USD[this.provider],
-          ),
+      this.#chargeAdjustment(
+        active,
+        missingCount * UNMETERED_RESPONSE_UPPER_BOUND_USD[this.provider],
       );
       if (!this.stopped) {
         this.stopped = true;
@@ -1869,16 +2965,11 @@ export class CostMeter {
       this.missingUsageCalls += 1;
       const chargeGap = Math.max(0, active.reservedUsd - active.callCostUsd);
       if (chargeGap > 0) {
-        additionalChargedUsd = ceilUsdMicros(
-          additionalChargedUsd + this.#chargeAdjustment(active, chargeGap),
-        );
+        this.#chargeAdjustment(active, chargeGap);
       }
       if (!this.stopped) {
         this.stopped = true;
         this.stopReason = "missing_usage_report";
-      }
-      if (this.provider === "gemini_live" && this.googleLedger) {
-        this.googleLedger.settleVertexCall(callId, { additionalChargedUsd: 0 });
       }
       const callSummary = {
         call_id: active.callId,
@@ -1894,15 +2985,9 @@ export class CostMeter {
         hung_up_reason: active.hungUpReason ?? "missing_usage_report",
       };
       this.calls.push(callSummary);
-      this.onLedgerMutation?.({
-        event: "end_call",
-        provider: this.provider,
-        callId,
-        reservedUsd: active.reservedUsd,
+      this.#settlePersistence(active, {
         chargedUsd: active.callCostUsd,
         usageStatus: "missing",
-        stopped: this.stopped,
-        stopReason: this.stopReason,
       });
       return {
         ok: false,
@@ -1930,9 +3015,7 @@ export class CostMeter {
             ceilUsdMicros(minCharge - active.upperBoundAdjustmentUsd),
           );
           if (delta > 0) {
-            additionalChargedUsd = ceilUsdMicros(
-              additionalChargedUsd + this.#chargeAdjustment(active, delta),
-            );
+            this.#chargeAdjustment(active, delta);
           }
         }
       }
@@ -1943,9 +3026,6 @@ export class CostMeter {
             ? "unmetered_provider_connection"
             : "partial_missing_usage_report"
           : "unreconciled_interrupted_call";
-      }
-      if (this.provider === "gemini_live" && this.googleLedger) {
-        this.googleLedger.settleVertexCall(callId, { additionalChargedUsd: 0 });
       }
       const usageStatus = partialMissing
         ? "partial_missing"
@@ -1965,15 +3045,9 @@ export class CostMeter {
           active.hungUpReason ?? interruptionReason ?? this.stopReason,
       };
       this.calls.push(callSummary);
-      this.onLedgerMutation?.({
-        event: "end_call",
-        provider: this.provider,
-        callId,
-        reservedUsd: active.reservedUsd,
+      this.#settlePersistence(active, {
         chargedUsd: active.callCostUsd,
         usageStatus,
-        stopped: this.stopped,
-        stopReason: this.stopReason,
       });
       return {
         ok: false,
@@ -1982,38 +3056,33 @@ export class CostMeter {
       };
     }
 
-    if (this.provider === "gemini_live" && this.googleLedger) {
-      this.googleLedger.settleVertexCall(callId, { additionalChargedUsd: 0 });
-    }
-
+    const chargedUsd = connectedToProvider ? active.callCostUsd : 0;
+    const usageStatus = connectedToProvider
+      ? "reported"
+      : "not_applicable_no_provider_connection";
     const callSummary = {
       call_id: active.callId,
       connected_to_provider: Boolean(connectedToProvider),
       duration_seconds: durationSeconds,
       usage_event_count: active.usageEventCount,
-      usage_status: connectedToProvider
-        ? "reported"
-        : "not_applicable_no_provider_connection",
+      usage_status: usageStatus,
       missing_usage_responses: 0,
       unmetered_connections: 0,
       tokens: active.tokens,
-      cost_usd: connectedToProvider ? active.callCostUsd : 0,
+      cost_usd: chargedUsd,
       upper_bound_charged_usd: 0,
       hung_up_reason: active.hungUpReason,
     };
     this.calls.push(callSummary);
-    this.onLedgerMutation?.({
-      event: "end_call",
-      provider: this.provider,
-      callId,
-      reservedUsd: active.reservedUsd,
-      chargedUsd: connectedToProvider ? active.callCostUsd : 0,
-      usageStatus: callSummary.usage_status,
-      stopped: this.stopped,
-      stopReason: this.stopReason,
-    });
+    this.#settlePersistence(active, { chargedUsd, usageStatus });
 
-    if (active.hungUpReason) {
+    if (this.stopped) {
+      return { ok: false, reason: this.stopReason, callSummary };
+    }
+    if (
+      active.hungUpReason &&
+      active.hungUpReason !== "max_responses_per_call_reached"
+    ) {
       return { ok: false, reason: active.hungUpReason, callSummary };
     }
     return { ok: true, reason: null, callSummary };

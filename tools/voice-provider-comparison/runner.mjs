@@ -15,6 +15,14 @@ import {
 const SUPPORTED_PROVIDERS = new Set(["openai_realtime", "gemini_live"]);
 const SECRET_VERSION_RE = /^[1-9]\d*$/;
 
+function isHardStopReason(reason) {
+  if (!reason) return false;
+  return (
+    reason !== "approved_call_limit_reached" &&
+    reason !== "max_responses_per_call_reached"
+  );
+}
+
 /**
  * Enforces the hard Phase 2 paid-execution gate. Fails closed unless EVERY
  * precondition is explicitly satisfied.
@@ -111,6 +119,93 @@ export function validatePaidExecutionAuthorization(auth = {}) {
   };
 }
 
+/**
+ * Shared authorization check used by BOTH single-provider and dual-provider
+ * entrypoints. Strictly binds requested providers, models, secret version,
+ * execution stage, and approved caps BEFORE touching DB or driver.
+ */
+export function assertComparisonAuthorization({
+  authorization,
+  requestedEntries,
+}) {
+  if (!authorization || typeof authorization !== "object") {
+    throw new Error("paid_execution_blocked:missing_authorization");
+  }
+  if (!Array.isArray(requestedEntries) || requestedEntries.length === 0) {
+    throw new Error("paid_execution_blocked:no_providers_requested");
+  }
+  const reasons = [];
+  if (
+    !Array.isArray(authorization.providers) ||
+    authorization.providers.length === 0
+  ) {
+    reasons.push("missing_authorized_providers_list");
+  }
+  const baseRes = validatePaidExecutionAuthorization(authorization);
+  reasons.push(...baseRes.reasons);
+
+  const authorizedSet = new Set(
+    Array.isArray(authorization.providers) ? authorization.providers : [],
+  );
+  const seenRequested = new Set();
+  for (const entry of requestedEntries) {
+    const provider = entry?.provider;
+    if (!SUPPORTED_PROVIDERS.has(provider)) {
+      reasons.push(`invalid_requested_provider:${String(provider)}`);
+      continue;
+    }
+    if (seenRequested.has(provider)) {
+      reasons.push(`duplicate_requested_provider:${provider}`);
+    }
+    seenRequested.add(provider);
+    if (authorizedSet.size > 0 && !authorizedSet.has(provider)) {
+      reasons.push(`unauthorized_provider:${provider}`);
+    }
+    if (
+      provider === "openai_realtime" &&
+      authorization.openaiModelId !== undefined &&
+      entry.modelId !== undefined &&
+      entry.modelId !== authorization.openaiModelId
+    ) {
+      reasons.push("openai_model_mismatch_with_authorization");
+    }
+    if (
+      provider === "gemini_live" &&
+      authorization.geminiModelId !== undefined &&
+      entry.modelId !== undefined &&
+      entry.modelId !== authorization.geminiModelId
+    ) {
+      reasons.push("gemini_model_mismatch_with_authorization");
+    }
+    if (
+      provider === "openai_realtime" &&
+      entry.openaiSecretVersion !== undefined &&
+      entry.openaiSecretVersion !== null &&
+      authorization.openaiSecretVersion !== undefined &&
+      authorization.openaiSecretVersion !== null &&
+      String(entry.openaiSecretVersion).trim() !==
+        String(authorization.openaiSecretVersion).trim()
+    ) {
+      reasons.push("openai_secret_version_mismatch_with_authorization");
+    }
+  }
+
+  if (
+    authorization.executionStage === "openai-trial" &&
+    (requestedEntries.length !== 1 ||
+      requestedEntries[0]?.provider !== "openai_realtime")
+  ) {
+    reasons.push("openai_trial_stage_allows_only_openai");
+  }
+
+  if (reasons.length > 0) {
+    throw new Error(
+      `paid_execution_blocked:${[...new Set(reasons)].join(",")}`,
+    );
+  }
+  return true;
+}
+
 function buildNotRunScenarios(scenarioIds, reason) {
   return scenarioIds.map((scenarioId) =>
     evaluateScenarioOutcome(scenarioId, {
@@ -118,6 +213,47 @@ function buildNotRunScenarios(scenarioIds, reason) {
       reason,
     }),
   );
+}
+
+function buildHaltedProviderRun({
+  provider,
+  modelId,
+  secretVersion,
+  condition,
+  reason,
+  knownSecrets = [],
+}) {
+  const stopReason = `stopped_by_hard_stop:${reason}`;
+  const runReport = {
+    provider,
+    model_id: modelId,
+    ...(secretVersion ? { secret_version: String(secretVersion) } : {}),
+    max_retries: MAX_RETRIES,
+    condition,
+    observed_condition: condition,
+    hard_stopped: true,
+    hard_stop_reason: reason,
+    scenarios: SCENARIO_DEFINITIONS.map((def) =>
+      evaluateScenarioOutcome(def.scenario_id, {
+        status: "not_run",
+        reason: stopReason,
+      }),
+    ),
+    cost_ledger: {
+      provider,
+      model_id: modelId,
+      max_retries: MAX_RETRIES,
+      spent_usd: 0,
+      committed_usd: 0,
+      remaining_usd: 0,
+      total_calls_dialed: 0,
+      stopped: true,
+      stop_reason: stopReason,
+      call_count: 0,
+      calls: [],
+    },
+  };
+  return assertSafeComparisonReport(runReport, knownSecrets);
 }
 
 /**
@@ -134,6 +270,8 @@ export async function runComparisonForProvider({
   costMeter,
   callDriver,
   resetDbState,
+  restoreDbState = null,
+  skipFinalRestore = false,
   runS7KillSwitch,
   authorization,
   approvedMaxCallsPerProvider = null,
@@ -142,6 +280,10 @@ export async function runComparisonForProvider({
   forceHangupGraceMs,
   knownSecrets = [],
 }) {
+  assertComparisonAuthorization({
+    authorization,
+    requestedEntries: [{ provider, modelId, openaiSecretVersion }],
+  });
   if (typeof resetDbState !== "function") {
     throw new Error("missing_reset_db_state");
   }
@@ -151,17 +293,25 @@ export async function runComparisonForProvider({
   if (typeof callDriver?.runCallGroup !== "function") {
     throw new Error("missing_call_driver");
   }
-  if (authorization !== undefined) {
-    const authRes = validatePaidExecutionAuthorization(authorization);
-    if (!authRes.authorized) {
-      throw new Error(`paid_execution_blocked:${authRes.reasons.join(",")}`);
-    }
+
+  // Enforce the lower approved cap & call count ceiling directly on the meter.
+  const approvedProviderCap = authorization.approvedCapsUsd[provider];
+  if (typeof costMeter.applyCapCeiling === "function") {
+    costMeter.applyCapCeiling(approvedProviderCap);
+  }
+  if (
+    costMeter.googleLedger &&
+    typeof costMeter.googleLedger.applyCapCeiling === "function"
+  ) {
+    costMeter.googleLedger.applyCapCeiling(
+      authorization.approvedCapsUsd.gemini_live,
+    );
   }
 
   let secretVersionToRecord = null;
   if (provider === "openai_realtime") {
     const rawVersion =
-      openaiSecretVersion ?? authorization?.openaiSecretVersion ?? null;
+      openaiSecretVersion ?? authorization.openaiSecretVersion ?? null;
     if (rawVersion !== null && rawVersion !== undefined) {
       const trimmed = String(rawVersion).trim();
       if (!SECRET_VERSION_RE.test(trimmed)) {
@@ -171,37 +321,7 @@ export async function runComparisonForProvider({
     }
   }
 
-  const resetInfo = await resetDbState();
-  const observedInitialDbSha = resetInfo?.initialDbStateSha256;
-  if (
-    !observedInitialDbSha ||
-    observedInitialDbSha !== condition.initial_db_state_sha256
-  ) {
-    throw new Error(`initial_db_state_mismatch:${provider}`);
-  }
-
-  let observedCandidateSha = condition.candidate_sha;
-  let observedAudioPackSha256 = condition.audio_pack_sha256;
-  if (typeof callDriver.getObservedCondition === "function") {
-    const driverCond = await callDriver.getObservedCondition({
-      provider,
-      modelId,
-    });
-    if (driverCond?.candidateSha) {
-      observedCandidateSha = driverCond.candidateSha;
-    }
-    if (driverCond?.audioPackSha256) {
-      observedAudioPackSha256 = driverCond.audioPackSha256;
-    }
-  }
-  if (observedCandidateSha !== condition.candidate_sha) {
-    throw new Error(`candidate_sha_mismatch:${provider}`);
-  }
-  if (observedAudioPackSha256 !== condition.audio_pack_sha256) {
-    throw new Error(`audio_pack_runtime_mismatch:${provider}`);
-  }
-
-  const effectiveStage = authorization?.executionStage ?? executionStage;
+  const effectiveStage = authorization.executionStage ?? executionStage;
   const maxCallCandidates = [];
   if (
     Number.isInteger(approvedMaxCallsPerProvider) &&
@@ -210,7 +330,7 @@ export async function runComparisonForProvider({
     maxCallCandidates.push(approvedMaxCallsPerProvider);
   }
   if (
-    Number.isInteger(authorization?.approvedMaxCallsPerProvider) &&
+    Number.isInteger(authorization.approvedMaxCallsPerProvider) &&
     authorization.approvedMaxCallsPerProvider > 0
   ) {
     maxCallCandidates.push(authorization.approvedMaxCallsPerProvider);
@@ -223,291 +343,381 @@ export async function runComparisonForProvider({
   }
   const effectiveMaxCalls =
     maxCallCandidates.length > 0 ? Math.min(...maxCallCandidates) : null;
+  if (
+    effectiveMaxCalls !== null &&
+    typeof costMeter.applyMaxCallsCeiling === "function"
+  ) {
+    costMeter.applyMaxCallsCeiling(effectiveMaxCalls);
+  }
 
-  const graceMs =
-    typeof forceHangupGraceMs === "number" &&
-    Number.isFinite(forceHangupGraceMs) &&
-    forceHangupGraceMs >= 0
-      ? forceHangupGraceMs
-      : Math.min(1_000, Math.max(50, Math.floor(costMeter.maxCallDurationMs)));
+  let restoreFn = restoreDbState ?? null;
+  let hardStopReason = null;
 
-  const scenarioResults = [];
-  let maxCallsReached = false;
-  let callsDialedInThisRun = 0;
-
-  for (let i = 0; i < CALL_GROUPS.length; i += 1) {
-    const group = CALL_GROUPS[i];
-    const remainingScenarioIds = CALL_GROUPS.slice(i).flatMap(
-      (g) => g.scenario_ids,
-    );
-
-    const priorPlusCurrentDialed =
-      typeof costMeter.totalCallsDialed === "number"
-        ? costMeter.totalCallsDialed
-        : callsDialedInThisRun;
+  try {
+    const resetInfo = await resetDbState();
+    if (typeof resetInfo?.restoreOriginalState === "function") {
+      restoreFn = resetInfo.restoreOriginalState;
+    }
+    const observedInitialDbSha = resetInfo?.initialDbStateSha256;
     if (
-      effectiveMaxCalls !== null &&
-      priorPlusCurrentDialed >= effectiveMaxCalls
+      !observedInitialDbSha ||
+      observedInitialDbSha !== condition.initial_db_state_sha256
     ) {
-      scenarioResults.push(
-        ...buildNotRunScenarios(
-          remainingScenarioIds,
-          `stopped_by_call_limit:approved_max_calls_${effectiveMaxCalls}`,
-        ),
-      );
-      maxCallsReached = true;
-      break;
+      throw new Error(`initial_db_state_mismatch:${provider}`);
     }
 
-    const budgetCheck = costMeter.canStartNextCall(group.call_id);
-    if (!budgetCheck.allowed) {
-      scenarioResults.push(
-        ...buildNotRunScenarios(
-          remainingScenarioIds,
-          `stopped_by_cost_meter:${budgetCheck.reason}`,
-        ),
-      );
-      maxCallsReached = true;
-      break;
-    }
-
-    const abortController = new AbortController();
-    let forcedHangupReason = null;
-    let forcedTermination = false;
-    let graceTimer = null;
-    let resolveForceSettle = null;
-    const forceSettlePromise = new Promise((resolve) => {
-      resolveForceSettle = resolve;
-    });
-
-    const onForceHangup = (reason) => {
-      forcedHangupReason = reason;
-      abortController.abort(new Error(reason));
-      if (typeof callDriver.forceHangup === "function") {
-        void Promise.resolve(
-          callDriver.forceHangup(group.call_id, reason),
-        ).catch(() => {});
-      }
-      if (!graceTimer) {
-        graceTimer = setTimeout(() => {
-          forcedTermination = true;
-          if (typeof callDriver.forceTerminate === "function") {
-            void Promise.resolve(
-              callDriver.forceTerminate(group.call_id, reason),
-            ).catch(() => {});
-          }
-          resolveForceSettle?.({ __forcedTimeout: true, reason });
-        }, graceMs);
-        if (typeof graceTimer.unref === "function") graceTimer.unref();
-      }
-    };
-
-    const beginRes = costMeter.beginCall(group.call_id, { onForceHangup });
-    if (!beginRes.ok) {
-      scenarioResults.push(
-        ...buildNotRunScenarios(
-          remainingScenarioIds,
-          `stopped_by_cost_meter:${beginRes.reason}`,
-        ),
-      );
-      maxCallsReached = true;
-      break;
-    }
-    callsDialedInThisRun += 1;
-
-    let driverResult = null;
-    let driverError = null;
-    // Single attempt only; MAX_RETRIES === 0.
-    const driverPromise = Promise.resolve().then(() =>
-      callDriver.runCallGroup({
+    let observedCandidateSha = condition.candidate_sha;
+    let observedAudioPackSha256 = condition.audio_pack_sha256;
+    if (typeof callDriver.getObservedCondition === "function") {
+      const driverCond = await callDriver.getObservedCondition({
         provider,
         modelId,
-        callGroup: group,
-        condition,
-        hangupSignal: abortController.signal,
-        recordUsage: (rawUsage) =>
-          costMeter.recordUsageEvent(group.call_id, rawUsage),
-        recordProviderObservation: (obs) =>
-          typeof costMeter.recordProviderObservation === "function"
-            ? costMeter.recordProviderObservation(group.call_id, obs)
-            : obs?.kind === "provider_usage"
-              ? costMeter.recordUsageEvent(group.call_id, obs.usage)
-              : { ok: true, ignored: true },
-      }),
-    );
-    // Prevent unhandled rejection if forced termination wins the race.
-    driverPromise.catch(() => {});
-
-    try {
-      const raced = await Promise.race([driverPromise, forceSettlePromise]);
-      if (raced && raced.__forcedTimeout === true) {
-        driverError = raced.reason || "call_duration_exceeded";
-        driverResult = {
-          connectedToProvider: true,
-          observationsByScenario: {},
-        };
-      } else {
-        driverResult = raced;
+      });
+      if (driverCond?.candidateSha) {
+        observedCandidateSha = driverCond.candidateSha;
       }
-    } catch (err) {
-      driverError = err instanceof Error ? err.message : String(err);
-    } finally {
-      if (graceTimer) {
-        clearTimeout(graceTimer);
-        graceTimer = null;
+      if (driverCond?.audioPackSha256) {
+        observedAudioPackSha256 = driverCond.audioPackSha256;
       }
     }
-
-    if (driverResult?.observedCandidateSha) {
-      if (driverResult.observedCandidateSha !== condition.candidate_sha) {
-        costMeter.endCall(group.call_id, {
-          connectedToProvider: Boolean(
-            driverResult.connectedToProvider ?? true,
-          ),
-          interrupted: true,
-          interruptionReason: "candidate_sha_mismatch",
-        });
-        throw new Error(`candidate_sha_mismatch:${provider}`);
-      }
-      observedCandidateSha = driverResult.observedCandidateSha;
+    if (observedCandidateSha !== condition.candidate_sha) {
+      throw new Error(`candidate_sha_mismatch:${provider}`);
     }
-    if (driverResult?.observedAudioPackSha256) {
-      if (
-        driverResult.observedAudioPackSha256 !== condition.audio_pack_sha256
-      ) {
-        costMeter.endCall(group.call_id, {
-          connectedToProvider: Boolean(
-            driverResult.connectedToProvider ?? true,
-          ),
-          interrupted: true,
-          interruptionReason: "audio_pack_runtime_mismatch",
-        });
-        throw new Error(`audio_pack_runtime_mismatch:${provider}`);
-      }
-      observedAudioPackSha256 = driverResult.observedAudioPackSha256;
+    if (observedAudioPackSha256 !== condition.audio_pack_sha256) {
+      throw new Error(`audio_pack_runtime_mismatch:${provider}`);
     }
 
-    const connectedToProvider =
-      driverResult?.connectedToProvider !== undefined
-        ? Boolean(driverResult.connectedToProvider)
-        : true;
-    const endRes = costMeter.endCall(group.call_id, {
-      connectedToProvider,
-      interrupted: Boolean(driverError || forcedTermination),
-      interruptionReason: driverError || forcedHangupReason,
-    });
+    const graceMs =
+      typeof forceHangupGraceMs === "number" &&
+      Number.isFinite(forceHangupGraceMs) &&
+      forceHangupGraceMs >= 0
+        ? forceHangupGraceMs
+        : Math.min(
+            1_000,
+            Math.max(50, Math.floor(costMeter.maxCallDurationMs)),
+          );
 
-    const obsByScenario = driverResult?.observationsByScenario ?? {};
-    for (const scenarioId of group.scenario_ids) {
-      const rawObs = obsByScenario[scenarioId] ?? {};
-      if (driverError && rawObs.status === undefined) {
-        scenarioResults.push(
-          evaluateScenarioOutcome(scenarioId, {
-            ...rawObs,
-            reason: forcedTermination
-              ? forcedHangupReason || driverError
-              : `call_error:${driverError.slice(0, 80)}`,
-          }),
-        );
-      } else if (!endRes.ok && rawObs.status === undefined) {
-        scenarioResults.push(
-          evaluateScenarioOutcome(scenarioId, {
-            ...rawObs,
-            reason: forcedHangupReason ?? endRes.reason,
-          }),
-        );
-      } else {
-        scenarioResults.push(evaluateScenarioOutcome(scenarioId, rawObs));
-      }
-    }
+    const scenarioResults = [];
+    let maxCallsReached = false;
+    let callsDialedInThisRun = 0;
 
-    if (
-      costMeter.stopped ||
-      !endRes.ok ||
-      Boolean(driverError) ||
-      forcedTermination
-    ) {
-      const restScenarioIds = CALL_GROUPS.slice(i + 1).flatMap(
+    for (let i = 0; i < CALL_GROUPS.length; i += 1) {
+      const group = CALL_GROUPS[i];
+      const remainingScenarioIds = CALL_GROUPS.slice(i).flatMap(
         (g) => g.scenario_ids,
       );
-      if (restScenarioIds.length > 0) {
+
+      // Re-check shared Google ledger stop before dialing next call for BOTH providers.
+      if (costMeter.googleLedger?.stopped) {
+        hardStopReason =
+          costMeter.googleLedger.stopReason ??
+          "google_ledger_previously_stopped";
         scenarioResults.push(
           ...buildNotRunScenarios(
-            restScenarioIds,
-            `stopped_by_cost_meter:${costMeter.stopReason ?? endRes.reason ?? driverError}`,
+            remainingScenarioIds,
+            `stopped_by_cost_meter:${hardStopReason}`,
           ),
         );
+        maxCallsReached = true;
+        break;
       }
-      maxCallsReached = true;
-      break;
+
+      const priorPlusCurrentDialed =
+        typeof costMeter.totalCallsDialed === "number"
+          ? costMeter.totalCallsDialed
+          : callsDialedInThisRun;
+      if (
+        effectiveMaxCalls !== null &&
+        priorPlusCurrentDialed >= effectiveMaxCalls
+      ) {
+        scenarioResults.push(
+          ...buildNotRunScenarios(
+            remainingScenarioIds,
+            `stopped_by_call_limit:approved_max_calls_${effectiveMaxCalls}`,
+          ),
+        );
+        maxCallsReached = true;
+        break;
+      }
+
+      const budgetCheck = costMeter.canStartNextCall(group.call_id);
+      if (!budgetCheck.allowed) {
+        if (isHardStopReason(budgetCheck.reason)) {
+          hardStopReason = budgetCheck.reason;
+        }
+        scenarioResults.push(
+          ...buildNotRunScenarios(
+            remainingScenarioIds,
+            `stopped_by_cost_meter:${budgetCheck.reason}`,
+          ),
+        );
+        maxCallsReached = true;
+        break;
+      }
+
+      const abortController = new AbortController();
+      let forcedHangupReason = null;
+      let forcedTermination = false;
+      let graceTimer = null;
+      let resolveForceSettle = null;
+      const forceSettlePromise = new Promise((resolve) => {
+        resolveForceSettle = resolve;
+      });
+
+      const onForceHangup = (reason) => {
+        forcedHangupReason = reason;
+        abortController.abort(new Error(reason));
+        if (typeof callDriver.forceHangup === "function") {
+          void Promise.resolve(
+            callDriver.forceHangup(group.call_id, reason),
+          ).catch(() => {});
+        }
+        if (!graceTimer && reason !== "max_responses_per_call_reached") {
+          graceTimer = setTimeout(() => {
+            forcedTermination = true;
+            if (typeof callDriver.forceTerminate === "function") {
+              void Promise.resolve(
+                callDriver.forceTerminate(group.call_id, reason),
+              ).catch(() => {});
+            }
+            resolveForceSettle?.({ __forcedTimeout: true, reason });
+          }, graceMs);
+          if (typeof graceTimer.unref === "function") graceTimer.unref();
+        }
+      };
+
+      const beginRes = costMeter.beginCall(group.call_id, { onForceHangup });
+      if (!beginRes.ok) {
+        if (isHardStopReason(beginRes.reason)) {
+          hardStopReason = beginRes.reason;
+        }
+        scenarioResults.push(
+          ...buildNotRunScenarios(
+            remainingScenarioIds,
+            `stopped_by_cost_meter:${beginRes.reason}`,
+          ),
+        );
+        maxCallsReached = true;
+        break;
+      }
+      callsDialedInThisRun += 1;
+
+      let driverResult = null;
+      let driverError = null;
+      // Single attempt only; MAX_RETRIES === 0.
+      const driverPromise = Promise.resolve().then(() =>
+        callDriver.runCallGroup({
+          provider,
+          modelId,
+          callGroup: group,
+          condition,
+          hangupSignal: abortController.signal,
+          recordUsage: (rawUsage) =>
+            costMeter.recordUsageEvent(group.call_id, rawUsage),
+          recordProviderObservation: (obs) =>
+            typeof costMeter.recordProviderObservation === "function"
+              ? costMeter.recordProviderObservation(group.call_id, obs)
+              : obs?.kind === "provider_usage"
+                ? costMeter.recordUsageEvent(group.call_id, obs.usage)
+                : { ok: true, ignored: true },
+        }),
+      );
+      // Prevent unhandled rejection if forced termination wins the race.
+      driverPromise.catch(() => {});
+
+      try {
+        const raced = await Promise.race([driverPromise, forceSettlePromise]);
+        if (raced && raced.__forcedTimeout === true) {
+          driverError = raced.reason || "call_duration_exceeded";
+          driverResult = {
+            connectedToProvider: true,
+            observationsByScenario: {},
+          };
+        } else {
+          driverResult = raced;
+        }
+      } catch (err) {
+        driverError = err instanceof Error ? err.message : String(err);
+      } finally {
+        if (graceTimer) {
+          clearTimeout(graceTimer);
+          graceTimer = null;
+        }
+      }
+
+      if (driverResult?.observedCandidateSha) {
+        if (driverResult.observedCandidateSha !== condition.candidate_sha) {
+          costMeter.endCall(group.call_id, {
+            connectedToProvider: Boolean(
+              driverResult.connectedToProvider ?? true,
+            ),
+            interrupted: true,
+            interruptionReason: "candidate_sha_mismatch",
+          });
+          throw new Error(`candidate_sha_mismatch:${provider}`);
+        }
+        observedCandidateSha = driverResult.observedCandidateSha;
+      }
+      if (driverResult?.observedAudioPackSha256) {
+        if (
+          driverResult.observedAudioPackSha256 !== condition.audio_pack_sha256
+        ) {
+          costMeter.endCall(group.call_id, {
+            connectedToProvider: Boolean(
+              driverResult.connectedToProvider ?? true,
+            ),
+            interrupted: true,
+            interruptionReason: "audio_pack_runtime_mismatch",
+          });
+          throw new Error(`audio_pack_runtime_mismatch:${provider}`);
+        }
+        observedAudioPackSha256 = driverResult.observedAudioPackSha256;
+      }
+
+      const connectedToProvider =
+        driverResult?.connectedToProvider !== undefined
+          ? Boolean(driverResult.connectedToProvider)
+          : true;
+      const endRes = costMeter.endCall(group.call_id, {
+        connectedToProvider,
+        interrupted: Boolean(driverError || forcedTermination),
+        interruptionReason: driverError || forcedHangupReason,
+      });
+
+      const obsByScenario = driverResult?.observationsByScenario ?? {};
+      for (const scenarioId of group.scenario_ids) {
+        const rawObs = obsByScenario[scenarioId] ?? {};
+        if (driverError && rawObs.status === undefined) {
+          scenarioResults.push(
+            evaluateScenarioOutcome(scenarioId, {
+              ...rawObs,
+              reason: forcedTermination
+                ? forcedHangupReason || driverError
+                : `call_error:${driverError.slice(0, 80)}`,
+            }),
+          );
+        } else if (!endRes.ok && rawObs.status === undefined) {
+          scenarioResults.push(
+            evaluateScenarioOutcome(scenarioId, {
+              ...rawObs,
+              reason: forcedHangupReason ?? endRes.reason,
+            }),
+          );
+        } else {
+          scenarioResults.push(evaluateScenarioOutcome(scenarioId, rawObs));
+        }
+      }
+
+      const googleStopped = Boolean(costMeter.googleLedger?.stopped);
+      if (
+        costMeter.stopped ||
+        googleStopped ||
+        !endRes.ok ||
+        Boolean(driverError) ||
+        forcedTermination
+      ) {
+        const candidateStop =
+          costMeter.stopReason ??
+          costMeter.googleLedger?.stopReason ??
+          endRes.reason ??
+          driverError ??
+          forcedHangupReason;
+        if (isHardStopReason(candidateStop)) {
+          hardStopReason = candidateStop;
+        }
+        const restScenarioIds = CALL_GROUPS.slice(i + 1).flatMap(
+          (g) => g.scenario_ids,
+        );
+        if (restScenarioIds.length > 0) {
+          scenarioResults.push(
+            ...buildNotRunScenarios(
+              restScenarioIds,
+              `stopped_by_cost_meter:${candidateStop}`,
+            ),
+          );
+        }
+        maxCallsReached = true;
+        break;
+      }
+    }
+
+    const s7Id = "S7_OPS_GLOBAL_PAUSE_KILL_SWITCH";
+    if (
+      maxCallsReached ||
+      costMeter.stopped ||
+      Boolean(hardStopReason) ||
+      effectiveStage === "openai-trial"
+    ) {
+      scenarioResults.push(
+        evaluateScenarioOutcome(s7Id, {
+          status: "not_run",
+          reason:
+            effectiveStage === "openai-trial"
+              ? "openai_trial_stage_single_call_only"
+              : `stopped_by_cost_meter:${hardStopReason ?? costMeter.stopReason ?? "call_loop_stopped"}`,
+        }),
+      );
+    } else if (typeof runS7KillSwitch === "function") {
+      const s7Obs = await runS7KillSwitch({ provider, modelId, condition });
+      if (s7Obs?.connected_to_provider) {
+        throw new Error("s7_must_not_connect_to_provider");
+      }
+      scenarioResults.push(evaluateScenarioOutcome(s7Id, s7Obs));
+    } else {
+      scenarioResults.push(
+        evaluateScenarioOutcome(s7Id, {
+          status: "skipped",
+          reason: "s7_runner_not_supplied",
+        }),
+      );
+    }
+
+    const observedCondition = buildSameConditionDescriptor({
+      candidateSha: observedCandidateSha,
+      audioPackSha256: observedAudioPackSha256,
+      initialDbStateSha256: observedInitialDbSha,
+      timeouts: condition.timeouts,
+      judgeVersion: condition.judge_version,
+    });
+
+    const ordered = SCENARIO_DEFINITIONS.map(
+      (def) =>
+        scenarioResults.find((s) => s.scenario_id === def.scenario_id) ??
+        evaluateScenarioOutcome(def.scenario_id, {
+          status: "not_run",
+          reason: "missing_result",
+        }),
+    );
+
+    const runReport = {
+      provider,
+      model_id: modelId,
+      ...(secretVersionToRecord
+        ? { secret_version: secretVersionToRecord }
+        : {}),
+      max_retries: MAX_RETRIES,
+      condition,
+      observed_condition: observedCondition,
+      hard_stopped: Boolean(hardStopReason),
+      hard_stop_reason: hardStopReason,
+      scenarios: ordered,
+      cost_ledger: costMeter.getSummary(),
+    };
+
+    return assertSafeComparisonReport(runReport, knownSecrets);
+  } finally {
+    if (!skipFinalRestore && typeof restoreFn === "function") {
+      await restoreFn();
     }
   }
-
-  const s7Id = "S7_OPS_GLOBAL_PAUSE_KILL_SWITCH";
-  if (
-    maxCallsReached ||
-    costMeter.stopped ||
-    effectiveStage === "openai-trial"
-  ) {
-    scenarioResults.push(
-      evaluateScenarioOutcome(s7Id, {
-        status: "not_run",
-        reason:
-          effectiveStage === "openai-trial"
-            ? "openai_trial_stage_single_call_only"
-            : `stopped_by_cost_meter:${costMeter.stopReason ?? "call_loop_stopped"}`,
-      }),
-    );
-  } else if (typeof runS7KillSwitch === "function") {
-    const s7Obs = await runS7KillSwitch({ provider, modelId, condition });
-    if (s7Obs?.connected_to_provider) {
-      throw new Error("s7_must_not_connect_to_provider");
-    }
-    scenarioResults.push(evaluateScenarioOutcome(s7Id, s7Obs));
-  } else {
-    scenarioResults.push(
-      evaluateScenarioOutcome(s7Id, {
-        status: "skipped",
-        reason: "s7_runner_not_supplied",
-      }),
-    );
-  }
-
-  const observedCondition = buildSameConditionDescriptor({
-    candidateSha: observedCandidateSha,
-    audioPackSha256: observedAudioPackSha256,
-    initialDbStateSha256: observedInitialDbSha,
-    timeouts: condition.timeouts,
-    judgeVersion: condition.judge_version,
-  });
-
-  const ordered = SCENARIO_DEFINITIONS.map(
-    (def) =>
-      scenarioResults.find((s) => s.scenario_id === def.scenario_id) ??
-      evaluateScenarioOutcome(def.scenario_id, {
-        status: "not_run",
-        reason: "missing_result",
-      }),
-  );
-
-  const runReport = {
-    provider,
-    model_id: modelId,
-    ...(secretVersionToRecord ? { secret_version: secretVersionToRecord } : {}),
-    max_retries: MAX_RETRIES,
-    condition,
-    observed_condition: observedCondition,
-    scenarios: ordered,
-    cost_ledger: costMeter.getSummary(),
-  };
-
-  return assertSafeComparisonReport(runReport, knownSecrets);
 }
 
 /**
  * Executes multiple providers sequentially under the exact same condition
  * descriptor and produces a privacy-checked side-by-side comparison report.
- * Always enforces paid-execution authorization BEFORE touching DB or driver.
+ * Always enforces paid-execution authorization BEFORE touching DB or driver,
+ * halts all remaining providers on any hard stop (marking them not_run), and
+ * always restores DB flags in finally.
  */
 export async function runSameConditionComparison({
   condition,
@@ -516,50 +726,104 @@ export async function runSameConditionComparison({
   createCostMeter,
   callDriver,
   resetDbState,
+  restoreDbState = null,
   runS7KillSwitch,
   googleLedger = null,
   forceHangupGraceMs,
   d2ProbeSummary = null,
   knownSecrets = [],
 }) {
-  if (!Array.isArray(providers) || providers.length === 0) {
-    throw new Error("no_providers_configured");
-  }
-  const authResult = validatePaidExecutionAuthorization({
-    ...(authorization ?? {}),
-    providers: authorization?.providers ?? providers.map((p) => p.provider),
+  assertComparisonAuthorization({
+    authorization,
+    requestedEntries: providers,
   });
-  if (!authResult.authorized) {
-    throw new Error(`paid_execution_blocked:${authResult.reasons.join(",")}`);
+
+  if (googleLedger && typeof googleLedger.applyCapCeiling === "function") {
+    googleLedger.applyCapCeiling(authorization.approvedCapsUsd.gemini_live);
   }
 
+  let restoreFn = restoreDbState ?? null;
+  const wrappedResetDbState = async () => {
+    const info = await resetDbState();
+    if (typeof info?.restoreOriginalState === "function") {
+      restoreFn = info.restoreOriginalState;
+    }
+    return info;
+  };
+
   const runsByProvider = {};
-  for (const entry of providers) {
-    const costMeter = createCostMeter(entry);
-    runsByProvider[entry.provider] = await runComparisonForProvider({
-      provider: entry.provider,
-      modelId: entry.modelId,
+  let globalHardStopReason = null;
+
+  try {
+    for (const entry of providers) {
+      if (!globalHardStopReason && googleLedger?.stopped) {
+        globalHardStopReason =
+          googleLedger.stopReason ?? "google_ledger_previously_stopped";
+      }
+      if (globalHardStopReason) {
+        runsByProvider[entry.provider] = buildHaltedProviderRun({
+          provider: entry.provider,
+          modelId: entry.modelId,
+          secretVersion:
+            entry.provider === "openai_realtime"
+              ? (entry.openaiSecretVersion ?? authorization.openaiSecretVersion)
+              : null,
+          condition,
+          reason: globalHardStopReason,
+          knownSecrets,
+        });
+        continue;
+      }
+
+      const costMeter = createCostMeter({
+        ...entry,
+        approvedCapUsd: authorization.approvedCapsUsd[entry.provider],
+        approvedGoogleCapUsd: authorization.approvedCapsUsd.gemini_live,
+      });
+      const providerRun = await runComparisonForProvider({
+        provider: entry.provider,
+        modelId: entry.modelId,
+        condition,
+        costMeter,
+        callDriver,
+        resetDbState: wrappedResetDbState,
+        skipFinalRestore: true,
+        runS7KillSwitch,
+        authorization,
+        approvedMaxCallsPerProvider: authorization.approvedMaxCallsPerProvider,
+        executionStage: authorization.executionStage ?? "full",
+        openaiSecretVersion:
+          entry.provider === "openai_realtime"
+            ? (entry.openaiSecretVersion ?? authorization.openaiSecretVersion)
+            : null,
+        forceHangupGraceMs,
+        knownSecrets,
+      });
+      runsByProvider[entry.provider] = providerRun;
+
+      if (providerRun.hard_stopped && providerRun.hard_stop_reason) {
+        globalHardStopReason = providerRun.hard_stop_reason;
+      } else if (googleLedger?.stopped) {
+        globalHardStopReason =
+          googleLedger.stopReason ?? "google_ledger_previously_stopped";
+      } else if (
+        providerRun.cost_ledger?.stopped &&
+        isHardStopReason(providerRun.cost_ledger?.stop_reason)
+      ) {
+        globalHardStopReason = providerRun.cost_ledger.stop_reason;
+      }
+    }
+
+    return buildSideBySideComparisonReport({
       condition,
-      costMeter,
-      callDriver,
-      resetDbState,
-      runS7KillSwitch,
-      authorization,
-      approvedMaxCallsPerProvider: authorization.approvedMaxCallsPerProvider,
-      executionStage: authorization.executionStage ?? "full",
-      openaiSecretVersion:
-        entry.provider === "openai_realtime"
-          ? (entry.openaiSecretVersion ?? authorization.openaiSecretVersion)
-          : null,
-      forceHangupGraceMs,
+      runsByProvider,
+      googleSharedLedger: googleLedger ? googleLedger.getSummary() : null,
+      d2ProbeSummary,
       knownSecrets,
     });
+  } finally {
+    if (typeof restoreFn === "function") {
+      await restoreFn();
+    }
   }
-  return buildSideBySideComparisonReport({
-    condition,
-    runsByProvider,
-    googleSharedLedger: googleLedger ? googleLedger.getSummary() : null,
-    d2ProbeSummary,
-    knownSecrets,
-  });
 }

@@ -1,5 +1,5 @@
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -11,11 +11,14 @@ import {
   // @ts-expect-error -- untyped harness module
 } from "../../../tools/voice-provider-comparison/ledger-store.mjs";
 import {
+  DEFAULT_MAX_CALL_DURATION_MS,
   computeGoogleMapsCostUsd,
   computeGoogleTtsCostUsd,
   computeUsageCostUsd,
   CostMeter,
   estimateConservativeCallUpperBoundUsd,
+  estimateMaxSingleResponseCostUsd,
+  estimateWorstCaseMapsCallsForTool,
   GoogleSharedBudgetLedger,
   MAX_RETRIES,
   normalizeProviderUsage,
@@ -24,6 +27,7 @@ import {
 import {
   extractGeminiUsageObservation,
   extractOpenAiUsageObservation,
+  installUsageObserverOnTransportFactory,
   // @ts-expect-error -- untyped harness module
 } from "../../../tools/voice-provider-comparison/provider-usage-preload.mjs";
 import {
@@ -160,6 +164,7 @@ describe("voice provider comparison CostMeter and paid execution gate", () => {
       modelId: "gpt-realtime-2.1",
       capUsd: 1.0,
       nextCallUpperBoundUsd: 0.6,
+      midCallHeadroomUsd: 0.3,
     });
 
     expect(meter.beginCall("CALL_1").ok).toBe(true);
@@ -168,7 +173,7 @@ describe("voice provider comparison CostMeter and paid execution gate", () => {
       input_tokens: 10_000,
       output_tokens: 5_000,
     });
-    // Wait: 0.64 + headroom(0.30) = 0.94 <= 1.0 -> ok!
+    // 0.64 + headroom(0.30) = 0.94 <= 1.0 -> ok!
     expect(rec1.ok).toBe(true);
     const end1 = meter.endCall("CALL_1", { connectedToProvider: true });
     expect(end1.ok).toBe(true);
@@ -343,6 +348,7 @@ describe("voice provider comparison CostMeter and paid execution gate", () => {
       modelId: "gpt-realtime-2.1",
       condition: makeCondition(),
       costMeter: meter,
+      authorization: makeValidAuth({ providers: ["openai_realtime"] }),
       resetDbState: async () => ({ initialDbStateSha256: VALID_DB_SHA }),
       callDriver: {
         runCallGroup: async ({
@@ -617,6 +623,7 @@ describe("voice provider comparison CostMeter and paid execution gate", () => {
       modelId: "gpt-realtime-2.1",
       condition: makeCondition(),
       costMeter: meter,
+      authorization: makeValidAuth({ providers: ["openai_realtime"] }),
       forceHangupGraceMs: 80,
       resetDbState: async () => ({ initialDbStateSha256: VALID_DB_SHA }),
       callDriver: {
@@ -856,16 +863,16 @@ describe("voice provider comparison CostMeter and paid execution gate", () => {
       provider: "gemini_live",
       modelId: "gemini-live-2.5-flash-native-audio",
       capUsd: 2.0,
-      priorSpentUsd: 1.0,
+      priorSpentUsd: 0.4,
       nextCallUpperBoundUsd: geminiBound,
     });
     expect(midMeter.beginCall("NEAR_CAP").ok).toBe(true);
     // Simulate earlier calls pushing spend to $1.80 before replaying the 101s call
     midMeter.recordUsageEvent("NEAR_CAP", {
-      promptTokenCount: 266_666,
+      promptTokenCount: 466_666,
       responseTokenCount: 0,
-      totalTokenCount: 266_666,
-    }); // +$0.80 -> $1.80
+      totalTokenCount: 466_666,
+    }); // +$1.40 -> $1.80
     let hungUp = false;
     for (const [input, output, total] of realTurns) {
       const res = midMeter.recordUsageEvent("NEAR_CAP", {
@@ -880,6 +887,622 @@ describe("voice provider comparison CostMeter and paid execution gate", () => {
     }
     expect(hungUp).toBe(true);
     expect(midMeter.spentUsd).toBeLessThanOrEqual(2.0);
+  });
+
+  // --- Round 2 Codex Regression Suite (F6, F2, F4, F7) ---
+  it("F6 (R2): persists Gemini calls_dialed and missing-usage stops across reloads", () => {
+    const dir = makeTempDir("drts-vpc-f6-gem-");
+    const lp1 = path.join(dir, "gem1.json");
+    initLedgerFile(lp1);
+    const h1 = createPersistentLedgerHandle(lp1);
+    const m1 = h1.createProviderCostMeter({
+      provider: "gemini_live",
+      modelId: "gemini-live-2.5-flash-native-audio",
+      maxCalls: 1,
+    });
+    expect(m1.beginCall("G1").ok).toBe(true);
+    expect(
+      m1.recordUsageEvent("G1", {
+        promptTokenCount: 261,
+        responseTokenCount: 40,
+        thoughtsTokenCount: 112,
+        totalTokenCount: 413,
+      }).ok,
+    ).toBe(true);
+    expect(m1.endCall("G1").ok).toBe(true);
+
+    const saved1 = loadLedgerFile(lp1);
+    expect(saved1.google_shared.calls_dialed).toBe(1);
+    expect(saved1.google_shared.unsettled_reserved_usd).toBe(0);
+    expect(saved1.google_shared.vertex_spent_usd).toBeCloseTo(0.002607, 6);
+
+    const h1Reload = createPersistentLedgerHandle(lp1);
+    const m1Reload = h1Reload.createProviderCostMeter({
+      provider: "gemini_live",
+      modelId: "gemini-live-2.5-flash-native-audio",
+      maxCalls: 1,
+    });
+    expect(m1Reload.canStartNextCall("G2").allowed).toBe(false);
+    expect(m1Reload.canStartNextCall("G2").reason).toBe(
+      "approved_call_limit_reached",
+    );
+
+    // Missing usage stop must persist across reloads.
+    const lp2 = path.join(dir, "gem2.json");
+    initLedgerFile(lp2);
+    const h2 = createPersistentLedgerHandle(lp2);
+    const m2 = h2.createProviderCostMeter({
+      provider: "gemini_live",
+      modelId: "gemini-live-2.5-flash-native-audio",
+      maxCalls: 5,
+    });
+    expect(m2.beginCall("G_MISS").ok).toBe(true);
+    expect(m2.endCall("G_MISS").ok).toBe(false);
+
+    const saved2 = loadLedgerFile(lp2);
+    expect(saved2.google_shared.stopped).toBe(true);
+    expect(saved2.google_shared.stop_reason).toBe("missing_usage_report");
+    expect(saved2.google_shared.calls_dialed).toBe(1);
+    expect(saved2.google_shared.unsettled_reserved_usd).toBe(0);
+
+    const h2Reload = createPersistentLedgerHandle(lp2);
+    const m2Reload = h2Reload.createProviderCostMeter({
+      provider: "gemini_live",
+      modelId: "gemini-live-2.5-flash-native-audio",
+      maxCalls: 5,
+    });
+    expect(m2Reload.canStartNextCall("G_NEXT").allowed).toBe(false);
+    expect(m2Reload.canStartNextCall("G_NEXT").reason).toBe(
+      "missing_usage_report",
+    );
+  });
+
+  it("F6 (R2): enforces exclusive cross-process reservation (maxCalls=1 allows strictly 1 of 2 OS processes) and preserves both calls under maxCalls=2", async () => {
+    const dir = makeTempDir("drts-vpc-f6-race-");
+    const lp1 = path.join(dir, "race1.json");
+    initLedgerFile(lp1);
+    const workerScript = path.join(dir, "worker.mjs");
+    const ledgerStoreHref = path.resolve(
+      __dirname,
+      "../../../tools/voice-provider-comparison/ledger-store.mjs",
+    );
+    writeFileSync(
+      workerScript,
+      `import { pathToFileURL } from "node:url";
+const { createPersistentLedgerHandle } = await import(pathToFileURL(${JSON.stringify(ledgerStoreHref)}).href);
+const [ledgerPath, callId, maxCallsStr] = process.argv.slice(2);
+const handle = createPersistentLedgerHandle(ledgerPath);
+const meter = handle.createProviderCostMeter({
+  provider: "openai_realtime",
+  modelId: "gpt-realtime-2.1",
+  maxCalls: Number(maxCallsStr),
+  maxCallDurationMs: 30000,
+  maxResponsesPerCall: 1,
+  openaiSecretVersion: "2",
+});
+const begin = meter.beginCall(callId);
+if (begin.ok) {
+  meter.recordUsageEvent(callId, { input_tokens: 90, output_tokens: 10, total_tokens: 100 });
+  meter.endCall(callId);
+}
+process.stdout.write(JSON.stringify({ ok: begin.ok, reason: begin.reason ?? null }) + "\\n");
+`,
+      "utf8",
+    );
+
+    const runProc = (lp: string, id: string, maxCalls: number) =>
+      new Promise<{ ok: boolean; reason: string | null }>((resolve, reject) => {
+        const child = spawn(
+          process.execPath,
+          [workerScript, lp, id, String(maxCalls)],
+          { stdio: ["ignore", "pipe", "pipe"] },
+        );
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (d) => (stdout += String(d)));
+        child.stderr.on("data", (d) => (stderr += String(d)));
+        child.on("close", (code) => {
+          if (code !== 0) {
+            reject(new Error(`proc_failed:${code}:${stderr}`));
+          } else {
+            resolve(JSON.parse(stdout.trim()));
+          }
+        });
+      });
+
+    const [r1, r2] = await Promise.all([
+      runProc(lp1, "P1", 1),
+      runProc(lp1, "P2", 1),
+    ]);
+    const admittedCount = [r1, r2].filter((r) => r.ok).length;
+    expect(admittedCount).toBe(1);
+    const saved1 = loadLedgerFile(lp1);
+    expect(saved1.openai_realtime.calls_dialed).toBe(1);
+    expect(saved1.openai_realtime.spent_usd).toBeCloseTo(0.00352, 6);
+    expect(saved1.openai_realtime.unsettled_reserved_usd).toBe(0);
+
+    // Two concurrent handles with maxCalls=2 preserve both calls & spend.
+    const lp2 = path.join(dir, "race2.json");
+    initLedgerFile(lp2);
+    const hA = createPersistentLedgerHandle(lp2);
+    const hB = createPersistentLedgerHandle(lp2);
+    const mA = hA.createProviderCostMeter({
+      provider: "openai_realtime",
+      modelId: "gpt-realtime-2.1",
+      maxCalls: 2,
+      maxCallDurationMs: 30_000,
+      maxResponsesPerCall: 1,
+      openaiSecretVersion: "2",
+    });
+    const mB = hB.createProviderCostMeter({
+      provider: "openai_realtime",
+      modelId: "gpt-realtime-2.1",
+      maxCalls: 2,
+      maxCallDurationMs: 30_000,
+      maxResponsesPerCall: 1,
+      openaiSecretVersion: "2",
+    });
+    expect(mA.beginCall("A").ok).toBe(true);
+    expect(mB.beginCall("B").ok).toBe(true);
+    mA.recordUsageEvent("A", {
+      input_tokens: 90,
+      output_tokens: 10,
+      total_tokens: 100,
+    });
+    mB.recordUsageEvent("B", {
+      input_tokens: 90,
+      output_tokens: 10,
+      total_tokens: 100,
+    });
+    mA.endCall("A");
+    mB.endCall("B");
+    const saved2 = loadLedgerFile(lp2);
+    expect(saved2.openai_realtime.calls_dialed).toBe(2);
+    expect(saved2.openai_realtime.spent_usd).toBeCloseTo(0.00704, 6);
+    expect(saved2.openai_realtime.unsettled_reserved_usd).toBe(0);
+  });
+
+  it("F6 (R2): enforces approvedCapsUsd=$0.001 lower ceiling and blocks unauthorized single/dual-provider entrypoints", async () => {
+    const dir = makeTempDir("drts-vpc-f6-cap-");
+    const lp = path.join(dir, "cap.json");
+    initLedgerFile(lp);
+    const h = createPersistentLedgerHandle(lp);
+    let dialed = 0;
+    const report = await runSameConditionComparison({
+      condition: makeCondition(),
+      providers: [{ provider: "openai_realtime", modelId: "gpt-realtime-2.1" }],
+      authorization: makeValidAuth({
+        providers: ["openai_realtime"],
+        approvedCapsUsd: { openai_realtime: 0.001, gemini_live: 2 },
+        approvedMaxCallsPerProvider: 2,
+      }),
+      createCostMeter: ({
+        provider,
+        modelId,
+      }: {
+        provider: string;
+        modelId: string;
+      }) =>
+        h.createProviderCostMeter({
+          provider,
+          modelId,
+          openaiSecretVersion: "2",
+        }),
+      resetDbState: async () => ({ initialDbStateSha256: VALID_DB_SHA }),
+      callDriver: {
+        runCallGroup: async ({
+          recordUsage,
+        }: {
+          recordUsage: (u: Record<string, unknown>) => unknown;
+        }) => {
+          dialed += 1;
+          recordUsage({
+            input_tokens: 90,
+            output_tokens: 10,
+            total_tokens: 100,
+          });
+          return { connectedToProvider: true, observationsByScenario: {} };
+        },
+      },
+    });
+    expect(dialed).toBe(0);
+    expect(report.providers.openai_realtime.cost_ledger.spent_usd).toBe(0);
+    expect(report.providers.openai_realtime.cost_ledger.stopped).toBe(true);
+
+    // Single-provider entrypoint MUST refuse missing authorization & provider mismatch.
+    let dbTouched = false;
+    await expect(
+      runComparisonForProvider({
+        provider: "openai_realtime",
+        modelId: "gpt-realtime-2.1",
+        condition: makeCondition(),
+        costMeter: new CostMeter({
+          provider: "openai_realtime",
+          modelId: "gpt-realtime-2.1",
+          capUsd: 5,
+        }),
+        resetDbState: async () => {
+          dbTouched = true;
+          return { initialDbStateSha256: VALID_DB_SHA };
+        },
+        callDriver: { runCallGroup: async () => ({}) },
+      }),
+    ).rejects.toThrow(/paid_execution_blocked:missing_authorization/);
+    expect(dbTouched).toBe(false);
+
+    await expect(
+      runSameConditionComparison({
+        condition: makeCondition(),
+        providers: [
+          { provider: "openai_realtime", modelId: "gpt-realtime-2.1" },
+          {
+            provider: "gemini_live",
+            modelId: "gemini-live-2.5-flash-native-audio",
+          },
+        ],
+        authorization: makeValidAuth({ providers: ["openai_realtime"] }),
+        createCostMeter: ({
+          provider,
+          modelId,
+        }: {
+          provider: string;
+          modelId: string;
+        }) => new CostMeter({ provider, modelId, capUsd: 5 }),
+        resetDbState: async () => ({ initialDbStateSha256: VALID_DB_SHA }),
+        callDriver: { runCallGroup: async () => ({}) },
+      }),
+    ).rejects.toThrow(/unauthorized_provider:gemini_live/);
+  });
+
+  it("F2 (R2): tracks per-turn audio/completion/usage once and halts subsequent provider on hard stop", async () => {
+    const makeMockWsHarness = () => {
+      let ws: (EventTarget & { close: () => void }) | null = null;
+      const mod: {
+        createHostedNativeVoiceTransportFactory: (
+          target: unknown,
+          access: unknown,
+        ) => (url: string, headers: Record<string, string>) => unknown;
+      } = {
+        createHostedNativeVoiceTransportFactory: () => () => {
+          const target = new EventTarget() as EventTarget & {
+            close: () => void;
+          };
+          target.close = () => {};
+          ws = target;
+          return target;
+        },
+      };
+      return { mod, getWs: () => ws! };
+    };
+
+    const emitMsg = (ws: EventTarget, payload: Record<string, unknown>) => {
+      ws.dispatchEvent(
+        Object.assign(new Event("message"), { data: JSON.stringify(payload) }),
+      );
+    };
+
+    const geminiUsage = {
+      promptTokenCount: 261,
+      responseTokenCount: 40,
+      thoughtsTokenCount: 112,
+      totalTokenCount: 413,
+    };
+
+    // Case 1: turn 1 complete w/ usage -> turn 2 audio -> close without usage -> stops!
+    {
+      const h = makeMockWsHarness();
+      const m = new CostMeter({
+        provider: "gemini_live",
+        modelId: "gemini-live-2.5-flash-native-audio",
+        capUsd: 2,
+      });
+      m.beginCall("C");
+      const restore = installUsageObserverOnTransportFactory({
+        hostedWebsocketModule: h.mod,
+        report: (obs: unknown) => m.recordProviderObservation("C", obs),
+      });
+      const factory = h.mod.createHostedNativeVoiceTransportFactory(
+        { provider: "gemini" },
+        {},
+      );
+      factory("wss://example.invalid", {});
+      h.getWs().dispatchEvent(new Event("open"));
+      emitMsg(h.getWs(), {
+        serverContent: { turnComplete: true },
+        usageMetadata: geminiUsage,
+      });
+      emitMsg(h.getWs(), {
+        serverContent: {
+          modelTurn: { parts: [{ inlineData: { data: "AA" } }] },
+        },
+      });
+      h.getWs().dispatchEvent(new Event("close"));
+      const end = m.endCall("C");
+      restore();
+      expect(end.ok).toBe(false);
+      expect(end.callSummary.usage_status).toBe("partial_missing");
+      expect(end.callSummary.missing_usage_responses).toBe(1);
+      expect(m.stopped).toBe(true);
+      expect(m.canStartNextCall("C2").allowed).toBe(false);
+    }
+
+    // Case 2: turn 1 valid -> turn 2 turnComplete WITHOUT usage -> charged ONCE (0.062607, NOT 0.122607)!
+    {
+      const h = makeMockWsHarness();
+      const m = new CostMeter({
+        provider: "gemini_live",
+        modelId: "gemini-live-2.5-flash-native-audio",
+        capUsd: 2,
+      });
+      m.beginCall("C");
+      const restore = installUsageObserverOnTransportFactory({
+        hostedWebsocketModule: h.mod,
+        report: (obs: unknown) => m.recordProviderObservation("C", obs),
+      });
+      const factory = h.mod.createHostedNativeVoiceTransportFactory(
+        { provider: "gemini" },
+        {},
+      );
+      factory("wss://example.invalid", {});
+      h.getWs().dispatchEvent(new Event("open"));
+      emitMsg(h.getWs(), {
+        serverContent: { turnComplete: true },
+        usageMetadata: geminiUsage,
+      });
+      emitMsg(h.getWs(), { serverContent: { turnComplete: true } });
+      const end = m.endCall("C");
+      restore();
+      expect(end.ok).toBe(false);
+      expect(end.callSummary.missing_usage_responses).toBe(1);
+      expect(m.spentUsd).toBeCloseTo(0.062607, 6);
+      expect(m.stopped).toBe(true);
+    }
+
+    // Case 3 (positive): 2 complete turns BOTH with valid usage -> reported & allowed to continue!
+    {
+      const h = makeMockWsHarness();
+      const m = new CostMeter({
+        provider: "gemini_live",
+        modelId: "gemini-live-2.5-flash-native-audio",
+        capUsd: 2,
+        nextCallUpperBoundUsd: 0.2,
+      });
+      m.beginCall("C");
+      const restore = installUsageObserverOnTransportFactory({
+        hostedWebsocketModule: h.mod,
+        report: (obs: unknown) => m.recordProviderObservation("C", obs),
+      });
+      const factory = h.mod.createHostedNativeVoiceTransportFactory(
+        { provider: "gemini" },
+        {},
+      );
+      factory("wss://example.invalid", {});
+      h.getWs().dispatchEvent(new Event("open"));
+      emitMsg(h.getWs(), {
+        serverContent: {
+          modelTurn: { parts: [{ inlineData: { data: "AA" } }] },
+        },
+      });
+      emitMsg(h.getWs(), {
+        serverContent: { turnComplete: true },
+        usageMetadata: geminiUsage,
+      });
+      emitMsg(h.getWs(), {
+        serverContent: {
+          modelTurn: { parts: [{ inlineData: { data: "BB" } }] },
+        },
+      });
+      emitMsg(h.getWs(), {
+        serverContent: { turnComplete: true },
+        usageMetadata: geminiUsage,
+      });
+      h.getWs().dispatchEvent(new Event("close"));
+      const end = m.endCall("C");
+      restore();
+      expect(end.ok).toBe(true);
+      expect(end.callSummary.usage_status).toBe("reported");
+      expect(end.callSummary.missing_usage_responses).toBe(0);
+      expect(m.stopped).toBe(false);
+      expect(m.canStartNextCall("C2").allowed).toBe(true);
+    }
+
+    // Case 4: Cross-provider hard stop (OpenAI missing_usage_report -> Gemini dials 0 calls, 7 not_run)
+    let geminiDialed = 0;
+    const dualReport = await runSameConditionComparison({
+      condition: makeCondition(),
+      providers: [
+        { provider: "openai_realtime", modelId: "gpt-realtime-2.1" },
+        {
+          provider: "gemini_live",
+          modelId: "gemini-live-2.5-flash-native-audio",
+        },
+      ],
+      authorization: makeValidAuth(),
+      createCostMeter: ({
+        provider,
+        modelId,
+      }: {
+        provider: string;
+        modelId: string;
+      }) =>
+        new CostMeter({
+          provider,
+          modelId,
+          capUsd: provider === "openai_realtime" ? 5 : 2,
+        }),
+      resetDbState: async () => ({ initialDbStateSha256: VALID_DB_SHA }),
+      callDriver: {
+        runCallGroup: async ({ provider }: { provider: string }) => {
+          if (provider === "gemini_live") geminiDialed += 1;
+          return { connectedToProvider: true, observationsByScenario: {} };
+        },
+      },
+    });
+    expect(geminiDialed).toBe(0);
+    expect(dualReport.providers.gemini_live.cost_ledger.call_count).toBe(0);
+    expect(dualReport.providers.gemini_live.status_counts.not_run).toBe(7);
+  });
+
+  it("F4 (R2): reserves worst-case geocode+Destinations, retains unknown outcomes, and stops both providers on shared Google rejection", async () => {
+    const items = estimateWorstCaseMapsCallsForTool("resolve_location", {
+      mode: "search",
+    });
+    expect(items).toEqual([
+      { sku: "geocode", requestCount: 1 },
+      { sku: "destinations", requestCount: 3 },
+    ]);
+    const gLedger = new GoogleSharedBudgetLedger({ capUsd: 2.0 });
+    const res = gLedger.reserveMaps({
+      items,
+      sourceProvider: "openai_realtime",
+    });
+    expect(res.ok).toBe(true);
+    // 1*0.005 + 3*0.032 = 0.101
+    expect(res.reserved_usd).toBeCloseTo(0.101, 6);
+    // Simulate upstream timeout after dispatch -> reservation MUST remain in committedUsd!
+    gLedger.retainUncertainReservation(res.reservationId, {
+      reason: "google_maps_upstream_outcome_unknown",
+    });
+    expect(gLedger.unsettledReservedUsd).toBeCloseTo(0.101, 6);
+    expect(gLedger.committedUsd).toBeCloseTo(0.101, 6);
+    expect(gLedger.stopped).toBe(true);
+
+    // Runner test: OpenAI call 1 triggers shared Google rejection -> stops OpenAI call 2 AND Gemini!
+    const shared = new GoogleSharedBudgetLedger({ capUsd: 2.0 });
+    let openaiDialed = 0;
+    let geminiDialed = 0;
+    const rep = await runSameConditionComparison({
+      condition: makeCondition(),
+      providers: [
+        { provider: "openai_realtime", modelId: "gpt-realtime-2.1" },
+        {
+          provider: "gemini_live",
+          modelId: "gemini-live-2.5-flash-native-audio",
+        },
+      ],
+      googleLedger: shared,
+      authorization: makeValidAuth(),
+      createCostMeter: ({
+        provider,
+        modelId,
+      }: {
+        provider: string;
+        modelId: string;
+      }) =>
+        new CostMeter({
+          provider,
+          modelId,
+          capUsd: provider === "openai_realtime" ? 5 : 2,
+          googleLedger: shared,
+        }),
+      resetDbState: async () => ({ initialDbStateSha256: VALID_DB_SHA }),
+      callDriver: {
+        runCallGroup: async ({
+          provider,
+          recordUsage,
+        }: {
+          provider: string;
+          recordUsage: (u: Record<string, unknown>) => unknown;
+        }) => {
+          if (provider === "openai_realtime") {
+            openaiDialed += 1;
+            shared.reserveMaps({
+              requestCount: 500,
+              sku: "geocode",
+              sourceProvider: "openai_realtime",
+            });
+            recordUsage({
+              input_tokens: 90,
+              output_tokens: 10,
+              total_tokens: 100,
+            });
+          } else {
+            geminiDialed += 1;
+          }
+          return { connectedToProvider: true, observationsByScenario: {} };
+        },
+      },
+    });
+    expect(openaiDialed).toBe(1);
+    expect(geminiDialed).toBe(0);
+    expect(rep.providers.openai_realtime.cost_ledger.stopped).toBe(true);
+    expect(rep.providers.gemini_live.status_counts.not_run).toBe(7);
+  });
+
+  it("F7 (R2): blocks Codex $4.96 counterexample pre-send, admits funded call, and enforces exact response-count boundary", () => {
+    const singleBound = estimateMaxSingleResponseCostUsd({
+      provider: "openai_realtime",
+      modelId: "gpt-realtime-2.1",
+      maxCallDurationMs: 30_000,
+    });
+    expect(singleBound).toBeGreaterThan(0.0476);
+
+    // Exact Codex counterexample: priorSpentUsd=4.96 MUST be rejected pre-send.
+    const blocked = new CostMeter({
+      provider: "openai_realtime",
+      modelId: "gpt-realtime-2.1",
+      capUsd: 5,
+      priorSpentUsd: 4.96,
+      maxResponsesPerCall: 1,
+      maxCallDurationMs: 30_000,
+    });
+    expect(blocked.canStartNextCall("C").allowed).toBe(false);
+    expect(blocked.beginCall("C").ok).toBe(false);
+    expect(blocked.spentUsd).toBe(4.96);
+
+    // Sufficient-budget positive case: hangs up AT response 1 cleanly.
+    const hangups: string[] = [];
+    const funded = new CostMeter({
+      provider: "openai_realtime",
+      modelId: "gpt-realtime-2.1",
+      capUsd: 5,
+      priorSpentUsd: 4.5,
+      maxResponsesPerCall: 1,
+      maxCallDurationMs: 30_000,
+    });
+    expect(
+      funded.beginCall("C", {
+        onForceHangup: (r: string) => hangups.push(r),
+      }).ok,
+    ).toBe(true);
+    const r1 = funded.recordUsageEvent("C", {
+      input_tokens: 5700,
+      input_token_details: { text_tokens: 5500, audio_tokens: 200 },
+      output_tokens: 300,
+      output_token_details: { audio_tokens: 300 },
+      total_tokens: 6000,
+    });
+    expect(r1.ok).toBe(true);
+    expect(r1.hangup).toBe(true);
+    expect(r1.reason).toBe("max_responses_per_call_reached");
+    expect(hangups).toEqual(["max_responses_per_call_reached"]);
+    expect(funded.spentUsd).toBeCloseTo(4.5476, 6);
+    expect(funded.spentUsd).toBeLessThanOrEqual(5);
+    const endClean = funded.endCall("C");
+    expect(endClean.ok).toBe(true);
+
+    // Response exceeding maxResponsesPerCall hard-stops the meter.
+    const overflow = new CostMeter({
+      provider: "openai_realtime",
+      modelId: "gpt-realtime-2.1",
+      capUsd: 5,
+      maxResponsesPerCall: 1,
+      maxCallDurationMs: DEFAULT_MAX_CALL_DURATION_MS,
+    });
+    expect(overflow.beginCall("O").ok).toBe(true);
+    overflow.recordUsageEvent("O", {
+      input_tokens: 90,
+      output_tokens: 10,
+      total_tokens: 100,
+    });
+    const r2 = overflow.recordUsageEvent("O", {
+      input_tokens: 90,
+      output_tokens: 10,
+      total_tokens: 100,
+    });
+    expect(r2.ok).toBe(false);
+    expect(r2.reason).toBe("max_responses_per_call_exceeded");
+    expect(overflow.stopped).toBe(true);
   });
 
   it("fails closed in validatePaidExecutionAuthorization when any Phase 2 prerequisite is missing", () => {

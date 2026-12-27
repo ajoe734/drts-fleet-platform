@@ -1,5 +1,4 @@
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -14,8 +13,11 @@ import {
   // @ts-expect-error -- untyped harness module
 } from "../../../tools/voice-provider-comparison/ledger-store.mjs";
 import {
+  BUILD_PROVENANCE_FILENAME,
+  buildCleanWorkerForCandidate,
   createLiveVoiceComparisonDriver,
   resolveRepoCandidateSha,
+  verifyCompiledWorkerProvenance,
   // @ts-expect-error -- untyped harness module
 } from "../../../tools/voice-provider-comparison/live-driver.mjs";
 import {
@@ -56,28 +58,7 @@ afterEach(() => {
 
 describe("voice provider comparison compiled-worker end-to-end (offline loopback)", () => {
   beforeAll(() => {
-    const contractsDist = path.join(
-      REPO_ROOT,
-      "packages/contracts/dist/index.js",
-    );
-    const workerDist = path.join(
-      REPO_ROOT,
-      "apps/voice-media-worker/dist/server.js",
-    );
-    if (!existsSync(contractsDist)) {
-      execFileSync("pnpm", ["--filter", "@drts/contracts", "build"], {
-        cwd: REPO_ROOT,
-        stdio: "pipe",
-        timeout: 120_000,
-      });
-    }
-    if (!existsSync(workerDist)) {
-      execFileSync("pnpm", ["--filter", "@drts/voice-media-worker", "build"], {
-        cwd: REPO_ROOT,
-        stdio: "pipe",
-        timeout: 120_000,
-      });
-    }
+    buildCleanWorkerForCandidate(REPO_ROOT);
   }, 150_000);
 
   it("F1+F3: runs compiled worker against local fake providers for both OpenAI and Gemini with zero paid calls and forwards real usage via preload IPC", async () => {
@@ -309,6 +290,20 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
           provider: "openai_realtime",
           modelId: "gpt-realtime-2.1",
           condition: wrongCondition,
+          authorization: {
+            mode: "live",
+            executePaid: true,
+            userConsentRecorded: true,
+            openaiKeyVerifiedFree: true,
+            approvedCapsUsd: { openai_realtime: 5, gemini_live: 2 },
+            approvedMaxCallsPerProvider: 1,
+            providers: ["openai_realtime"],
+            openaiModelId: "gpt-realtime-2.1",
+            openaiSecretVersion: "2",
+            ledgerLoaded: true,
+            executionStage: "full",
+            openaiTrialVerified: true,
+          },
           costMeter: new CostMeter({
             provider: "openai_realtime",
             modelId: "gpt-realtime-2.1",
@@ -334,6 +329,20 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
         provider: "openai_realtime",
         modelId: "gpt-realtime-2.1",
         condition: realCondition,
+        authorization: {
+          mode: "live",
+          executePaid: true,
+          userConsentRecorded: true,
+          openaiKeyVerifiedFree: true,
+          approvedCapsUsd: { openai_realtime: 5, gemini_live: 2 },
+          approvedMaxCallsPerProvider: 1,
+          providers: ["openai_realtime"],
+          openaiModelId: "gpt-realtime-2.1",
+          openaiSecretVersion: "2",
+          ledgerLoaded: true,
+          executionStage: "full",
+          openaiTrialVerified: true,
+        },
         costMeter: new CostMeter({
           provider: "openai_realtime",
           modelId: "gpt-realtime-2.1",
@@ -347,6 +356,28 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
       expect(tamperReport.scenarios[0].reason).toContain(
         "audio_pack_runtime_mismatch",
       );
+
+      // Stale dist provenance check: wrong candidate_sha MUST be rejected.
+      const provPath = path.join(
+        REPO_ROOT,
+        "apps/voice-media-worker/dist",
+        BUILD_PROVENANCE_FILENAME,
+      );
+      const origProv = JSON.stringify(
+        verifyCompiledWorkerProvenance(REPO_ROOT).provenance,
+        null,
+        2,
+      );
+      try {
+        const fakeProv = JSON.parse(origProv);
+        fakeProv.candidate_sha = wrongSha;
+        writeFileSync(provPath, JSON.stringify(fakeProv, null, 2) + "\n");
+        expect(() => verifyCompiledWorkerProvenance(REPO_ROOT)).toThrow(
+          /stale_or_unverified_worker_dist:candidate_sha_mismatch/,
+        );
+      } finally {
+        writeFileSync(provPath, origProv + "\n");
+      }
     } finally {
       await driver.close();
       await fakeOpenAi.close();
@@ -404,6 +435,20 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
         provider: "openai_realtime",
         modelId: "gpt-realtime-2.1",
         condition,
+        authorization: {
+          mode: "live",
+          executePaid: true,
+          userConsentRecorded: true,
+          openaiKeyVerifiedFree: true,
+          approvedCapsUsd: { openai_realtime: 5, gemini_live: 2 },
+          approvedMaxCallsPerProvider: 5,
+          providers: ["openai_realtime"],
+          openaiModelId: "gpt-realtime-2.1",
+          openaiSecretVersion: "2",
+          ledgerLoaded: true,
+          executionStage: "full",
+          openaiTrialVerified: true,
+        },
         costMeter: new CostMeter({
           provider: "openai_realtime",
           modelId: "gpt-realtime-2.1",

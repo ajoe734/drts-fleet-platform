@@ -1,6 +1,73 @@
+import { createHash } from "node:crypto";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { hashOpaqueValue } from "./privacy-sanitizer.mjs";
+
+const BUILD_PROVENANCE_FILENAME = ".voice-compare-build-provenance.json";
+const TRACKED_DIST_MODULES = [
+  "server.js",
+  "providers/native-voice/hosted-native-websocket.js",
+  "providers/native-voice/openai-realtime-duplex-session.js",
+  "dialogue/dialogue-provider-composition.js",
+];
+
+function computeDistIdentityFromDisk(workerDist) {
+  const files = [];
+  const walk = (dir) => {
+    for (const ent of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walk(full);
+      } else if (
+        ent.isFile() &&
+        ent.name.endsWith(".js") &&
+        ent.name !== BUILD_PROVENANCE_FILENAME
+      ) {
+        files.push(full);
+      }
+    }
+  };
+  walk(workerDist);
+  files.sort((a, b) =>
+    relative(workerDist, a)
+      .replaceAll("\\", "/")
+      .localeCompare(relative(workerDist, b).replaceAll("\\", "/")),
+  );
+  const hash = createHash("sha256");
+  const moduleDigests = {};
+  for (const full of files) {
+    const rel = relative(workerDist, full).replaceAll("\\", "/");
+    const buf = readFileSync(full);
+    hash.update(rel);
+    hash.update("\0");
+    hash.update(buf);
+    hash.update("\0");
+    if (TRACKED_DIST_MODULES.includes(rel)) {
+      moduleDigests[rel] = createHash("sha256").update(buf).digest("hex");
+    }
+  }
+  const entryPath = join(workerDist, "server.js");
+  const entrySha256 = existsSync(entryPath)
+    ? createHash("sha256").update(readFileSync(entryPath)).digest("hex")
+    : null;
+  let provenance = null;
+  const provPath = join(workerDist, BUILD_PROVENANCE_FILENAME);
+  if (existsSync(provPath)) {
+    try {
+      provenance = JSON.parse(readFileSync(provPath, "utf8"));
+    } catch {
+      provenance = null;
+    }
+  }
+  return {
+    dist_sha256: hash.digest("hex"),
+    entry_sha256: entrySha256,
+    module_digests: moduleDigests,
+    provenance_candidate_sha: provenance?.candidate_sha ?? null,
+    provenance_sources_sha256: provenance?.sources_sha256 ?? null,
+  };
+}
 
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -48,6 +115,19 @@ export function extractOpenAiUsageObservation(frame) {
       kind: "provider_response_start",
       provider: "openai_realtime",
       response_id_sha256: responseId ? hashOpaqueValue(responseId) : null,
+    };
+  }
+  if (
+    (frame.type === "response.output_audio.delta" ||
+      frame.type === "response.output_text.delta") &&
+    typeof frame.response_id === "string" &&
+    frame.response_id.length > 0
+  ) {
+    return {
+      kind: "provider_response_start",
+      provider: "openai_realtime",
+      response_id_sha256: hashOpaqueValue(frame.response_id),
+      from_delta: true,
     };
   }
   if (frame.type === "response.done") {
@@ -182,12 +262,24 @@ export function extractGeminiUsageObservation(frame) {
 
 /**
  * Extracts all sanitized observations from a single Gemini Live frame,
- * including `provider_usage` and `provider_turn_complete` so turns completing
- * without usage metadata can be caught deterministically.
+ * including `provider_turn_activity`, `provider_usage`, and
+ * `provider_turn_complete` so turns producing output without usage metadata
+ * are caught deterministically (and charged strictly once).
  */
 export function extractGeminiFrameObservations(frame) {
   if (!isPlainObject(frame)) return [];
   const observations = [];
+  const hasModelTurnActivity =
+    (isPlainObject(frame.serverContent) &&
+      (isPlainObject(frame.serverContent.modelTurn) ||
+        frame.serverContent.generationComplete === true)) ||
+    isPlainObject(frame.toolCall);
+  if (hasModelTurnActivity) {
+    observations.push({
+      kind: "provider_turn_activity",
+      provider: "gemini_live",
+    });
+  }
   const usageObs = extractGeminiUsageObservation(frame);
   if (usageObs) observations.push(usageObs);
   if (
@@ -247,7 +339,43 @@ export function installUsageObserverOnTransportFactory({
       const connectionId = `conn-${connSeq}`;
       const entry = { transport, connectionId, provider };
       let turnReceivedUsage = false;
+      let turnHasActivity = false;
+      const seenOpenAiResponseIds = new Set();
       activeTransports.add(entry);
+
+      // Wire-enforce OpenAI max_output_tokens ceiling when configured.
+      const configuredMaxOut = Number(
+        process.env.VOICE_COMPARE_OPENAI_MAX_OUTPUT_TOKENS,
+      );
+      if (
+        provider === "openai_realtime" &&
+        Number.isSafeInteger(configuredMaxOut) &&
+        configuredMaxOut > 0 &&
+        typeof transport.send === "function"
+      ) {
+        const origSend = transport.send.bind(transport);
+        transport.send = (payload) => {
+          if (typeof payload === "string") {
+            try {
+              const parsed = JSON.parse(payload);
+              if (
+                parsed?.type === "session.update" &&
+                isPlainObject(parsed.session) &&
+                (parsed.session.max_output_tokens === undefined ||
+                  parsed.session.max_output_tokens === "inf" ||
+                  (typeof parsed.session.max_output_tokens === "number" &&
+                    parsed.session.max_output_tokens > configuredMaxOut))
+              ) {
+                parsed.session.max_output_tokens = configuredMaxOut;
+                return origSend(JSON.stringify(parsed));
+              }
+            } catch {
+              // Forward unmodified if not JSON.
+            }
+          }
+          return origSend(payload);
+        };
+      }
 
       const safeReport = (obs) => {
         try {
@@ -278,27 +406,42 @@ export function installUsageObserverOnTransportFactory({
           const frame = JSON.parse(event.data);
           if (provider === "openai_realtime") {
             const obs = extractOpenAiUsageObservation(frame);
-            if (obs) safeReport(obs);
+            if (!obs) return;
+            if (obs.kind === "provider_response_start") {
+              const rid = obs.response_id_sha256;
+              if (rid && seenOpenAiResponseIds.has(rid)) return;
+              if (rid) seenOpenAiResponseIds.add(rid);
+              const { from_delta: _fd, ...cleanObs } = obs;
+              safeReport(cleanObs);
+              return;
+            }
+            if (
+              (obs.kind === "provider_usage" ||
+                obs.kind === "provider_usage_missing") &&
+              obs.response_id_sha256
+            ) {
+              seenOpenAiResponseIds.delete(obs.response_id_sha256);
+            }
+            safeReport(obs);
           } else {
             const observations = extractGeminiFrameObservations(frame);
             for (const obs of observations) {
-              if (obs.kind === "provider_usage") {
+              if (obs.kind === "provider_turn_activity") {
+                if (!turnHasActivity) {
+                  turnHasActivity = true;
+                  safeReport(obs);
+                }
+              } else if (obs.kind === "provider_usage") {
                 turnReceivedUsage = true;
+                turnHasActivity = false;
                 safeReport(obs);
               } else if (obs.kind === "provider_turn_complete") {
                 safeReport({
                   ...obs,
                   has_usage: turnReceivedUsage || obs.has_usage,
                 });
-                if (!turnReceivedUsage && !obs.has_usage) {
-                  safeReport({
-                    kind: "provider_usage_missing",
-                    provider: "gemini_live",
-                    response_id_sha256: null,
-                    response_status: "turn_complete_without_usage",
-                  });
-                }
                 turnReceivedUsage = false;
+                turnHasActivity = false;
               }
             }
           }
@@ -463,10 +606,12 @@ if (
       },
     });
     if (process.connected) {
+      const identity = computeDistIdentityFromDisk(workerDist);
       process.send(
         {
           kind: "worker_runtime_identity",
           worker_entry: workerEntry,
+          ...identity,
           pid: process.pid,
         },
         () => {},
