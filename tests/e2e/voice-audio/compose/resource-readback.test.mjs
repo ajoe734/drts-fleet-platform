@@ -1182,3 +1182,119 @@ test("an empty PBX password cannot mask the next line or a metadata auth switch"
   assert.notEqual(original, await config("alaw", "true"));
   assert.notEqual(original, await config("ulaw", "false"));
 });
+
+// Hold all independent reads until the next turn. No timing threshold or
+// simulated clock can make a serial read pass this test.
+function gatedProvider(world, fail) {
+  const readers = readersOf(world);
+  const started = [],
+    finished = [],
+    unblock = [];
+  let reachedDatabase = false,
+    released = false;
+  const resources = resourcesOf(world);
+  const prior = resources.get("api_db").database.query;
+  resources.get("api_db").database.query = async (...args) => {
+    reachedDatabase = true;
+    return prior(...args);
+  };
+  for (const method of ["inspectContainer", "readPbxPackage", "readSettings"]) {
+    const read = readers[method];
+    readers[method] = async (resource, info) => {
+      const name = method + "/" + info.stage;
+      started.push(name);
+      if (name === fail) throw new Error("untrusted input");
+      if (!released) await new Promise((resolve) => unblock.push(resolve));
+      finished.push(name);
+      return read(resource, info);
+    };
+  }
+  const result = createResourceReadback(readers).provider(
+    resources.get("provider"),
+    { resources },
+  );
+  return {
+    started,
+    finished,
+    result,
+    query: () => reachedDatabase,
+    release() {
+      released = true;
+      for (const resolve of unblock.reverse()) resolve();
+    },
+  };
+}
+const allReads = [
+  "inspectContainer/api_db",
+  "inspectContainer/asterisk",
+  "inspectContainer/worker",
+  "readPbxPackage/asterisk",
+  "readSettings/api_db",
+  "readSettings/asterisk",
+  "readSettings/worker",
+];
+test("the provider overlaps the seven container and PBX reads, once each, and retains all pins", async () => {
+  const world = makeWorld();
+  const expected = await observe(world);
+  const g = gatedProvider(world);
+  await new Promise((resolve) => setImmediate(resolve));
+  g.release();
+  assert.deepEqual(g.started.toSorted(), allReads.toSorted());
+  assert.equal(g.query(), false);
+  const result = await g.result;
+  assert.equal(g.query(), true);
+  assert.deepEqual(g.finished, g.started.toReversed());
+  assert.deepEqual(result, expected);
+  assert.equal(Object.keys(result).length, 19);
+});
+for (const failed of [
+  "readSettings/api_db",
+  "readSettings/asterisk",
+  "readSettings/worker",
+  "readPbxPackage/asterisk",
+  "inspectContainer/worker",
+]) {
+  test(
+    "the provider waits for every read, including after failure of " + failed,
+    async () => {
+      const world = makeWorld();
+      const expected = await observe(world);
+      const g = gatedProvider(world, failed);
+      let settled = false;
+      const read = g.result.then((v) => {
+        settled = true;
+        return v;
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      g.release();
+      assert.equal(settled, false);
+      assert.equal(g.query(), false);
+      assert.deepEqual(g.started.toSorted(), allReads.toSorted());
+      const result = await read;
+      assert.equal(g.finished.length, 6);
+      assert.equal(g.started.length, 7);
+      assert.equal(JSON.stringify(result).includes("untrusted input"), false);
+      const missing = failed.startsWith("readSettings")
+        ? ["configSha256"]
+        : failed.startsWith("inspect")
+          ? ["runNamespaceHash", "candidateSha", "workerImageDigest"]
+          : ["pbxModuleManifest", "pbxPackageDigest"];
+      const retained = Object.fromEntries(
+        Object.entries(expected).filter(([k]) => !missing.includes(k)),
+      );
+      assert.deepEqual(result, retained);
+      assert.deepEqual(await observe(world), expected);
+    },
+  );
+}
+test("provider observations never share a cached settings read", async () => {
+  const world = makeWorld();
+  const readers = readersOf(world);
+  const resources = resourcesOf(world);
+  const read = createResourceReadback(readers).provider;
+  const before = await read(resources.get("provider"), { resources });
+  world.settings.worker.VOICE_NEW_FLAG = "true";
+  const after = await read(resources.get("provider"), { resources });
+  assert.notEqual(before.configSha256, after.configSha256);
+  assert.deepEqual({ ...before, configSha256: after.configSha256 }, after);
+});
