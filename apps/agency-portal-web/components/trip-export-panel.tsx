@@ -92,6 +92,12 @@ export function TripExportPanel({
   const statusReqVersionRef = useRef(0);
   const downloadReqVersionRef = useRef(0);
   const activeJobIdRef = useRef<string | null>(null);
+  // A response can be lost after the job and its log commit. Keep the key
+  // for retries of this request until the form receives its job ID.
+  const pendingCreateRef = useRef<{
+    request: string;
+    idempotencyKey: string;
+  } | null>(null);
   // The page lists no jobs, so a create that fails must give the last shown
   // job and its link back.
   const lastJobRef = useRef<{
@@ -300,11 +306,22 @@ export function TripExportPanel({
           setJobId(null);
           setJobStatus(null);
           setDownloadUrl(null);
+          const request = JSON.stringify([scope, purpose.trim()]);
+          if (pendingCreateRef.current?.request !== request) {
+            pendingCreateRef.current = {
+              request,
+              idempotencyKey: newIdempotencyKey(),
+            };
+          }
           const result = await call<{ job_id: string; status: string }>(
             "trip-records/export-jobs",
             {
               method: "POST",
-              body: { scope, purpose, idempotencyKey: newIdempotencyKey() },
+              body: {
+                scope,
+                purpose,
+                idempotencyKey: pendingCreateRef.current.idempotencyKey,
+              },
             },
           );
           if (
@@ -323,6 +340,7 @@ export function TripExportPanel({
           }
           const nextJobId = result.body?.data?.job_id ?? null;
           const nextJobStatus = result.body?.data?.status ?? null;
+          if (nextJobId) pendingCreateRef.current = null;
           activeJobIdRef.current = nextJobId;
           setJobId(nextJobId);
           setJobStatus(nextJobStatus);
