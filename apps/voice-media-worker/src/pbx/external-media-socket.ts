@@ -57,11 +57,22 @@ const READBACK_REFILL_MS = 1_000;
 /** Both allowed carrier codecs are 8 kHz, 8-bit G.711. */
 const CARRIER_BYTES_PER_MS = 8;
 
+function settle(entry: QueuedAudio, transmitted: boolean): void {
+  if (entry.done) return;
+  entry.done = true;
+  if (transmitted) entry.onTransmitted?.();
+  else entry.onDiscarded?.();
+}
+
 interface QueuedAudio {
   chunk: Uint8Array;
   sent: boolean;
+  /** Set once exactly one of the two callbacks has been called. */
+  done?: boolean;
   onTransmitted?: () => void;
   onDiscarded?: () => void;
+  /** A marker, not audio: ends the response audio queued before it. */
+  segmentEnd?: "complete" | "discard";
 }
 
 /**
@@ -101,6 +112,13 @@ export class ExternalMediaSocket {
    * write. The PBX drops a tail shorter than its frame size, so it is never
    * sent alone nor counted as playable time. */
   private frameCarry: Uint8Array = new Uint8Array(0);
+  /** Who owns each byte of `frameCarry`, in order. An entry settles only
+   * when its last byte has left in a whole frame; discarding the carry
+   * discards them instead, so no callback ever reports unsent audio. */
+  private carryOwners: { entry: QueuedAudio; bytes: number }[] = [];
+  /** What the last idle clock was started with, so a fence that only
+   * paused it (human handoff) can restore the same authorised clock. */
+  private resumablePlayout?: { format: string; current: () => boolean };
   private readbackTimer?: ReturnType<typeof setTimeout>;
   private playout?: {
     frame: Uint8Array;
@@ -142,11 +160,12 @@ export class ExternalMediaSocket {
    */
   private handleTransportDetach(reason: string): void {
     this.stopPairedPlayout();
-    this.frameCarry = new Uint8Array(0);
+    delete this.resumablePlayout;
+    this.discardCarry();
     this.closed = true;
     this.invalidatePlaybackBoundary();
     const discarded = this.queue.splice(0, this.queue.length);
-    for (const entry of discarded) entry.onDiscarded?.();
+    for (const entry of discarded) settle(entry, false);
     this.callbacks.onClosed?.(reason);
   }
 
@@ -294,7 +313,10 @@ export class ExternalMediaSocket {
       !this.queue.length && !this.pendingBoundary && !this.playbackCapture?.sentAudio;
     this.invalidatePlaybackBoundary();
     const discarded = this.queue.splice(0, this.queue.length);
-    for (const entry of discarded) entry.onDiscarded?.();
+    for (const entry of discarded) settle(entry, false);
+    // The old tail must never reach the next response, even when the wire
+    // command below fails, so it goes before anything can throw.
+    this.discardCarry();
     if (this.closed) {
       throw new Error(
         "pbx_media_flush_failed: ExternalMediaSocket is already closed.",
@@ -313,7 +335,6 @@ export class ExternalMediaSocket {
     if (idle) idle.onlyClockFrames = true;
     // The PBX drops its whole queue (chan_websocket.c L880-L888).
     this.playedUntil = 0;
-    this.frameCarry = new Uint8Array(0);
     // A cleared queue can miss the next 20 ms bridge tick before our timer
     // runs, including when a caller barges in with no pending response.
     this.refillPairedPlayout();
@@ -324,6 +345,7 @@ export class ExternalMediaSocket {
    * Only the wire gets idle frames. They never mark a playback fence sent,
    * settle queued speech, stand in for received audio or write a recording. */
   startPairedPlayout(format: string, current: () => boolean): void {
+    this.resumablePlayout = { format, current };
     const size = this.optimalFrameSize;
     if (
       this.playout ||
@@ -341,6 +363,54 @@ export class ExternalMediaSocket {
     timer.unref();
     this.playout = { frame, current, timer, onlyClockFrames: false };
     this.refillPairedPlayout();
+  }
+
+  /** Restores the idle clock a human-handoff fence stopped, once the call
+   * is back with the AI. Starts nothing unless the original authorisation
+   * still holds (`current()` is re-evaluated) on this same open leg. */
+  resumePairedPlayout(): void {
+    const saved = this.resumablePlayout;
+    if (!saved || this.playout || this.closed) return;
+    this.startPairedPlayout(saved.format, saved.current);
+  }
+
+  /** Marks the end of one response's audio. `complete` finishes a trailing
+   * partial frame with idle samples so the heard speech is on the wire and
+   * settles as sent; `discard` (cancelled response) drops the tail and
+   * reports it as never sent, so it cannot join the next response. */
+  endAudioSegment(mode: "complete" | "discard"): void {
+    if (this.closed) return;
+    // Audio still queued (XOFF, before MEDIA_START) belongs to the segment
+    // too, so the end waits behind it in order.
+    if (this.queue.length) {
+      this.queue.push({ chunk: new Uint8Array(0), sent: false, segmentEnd: mode });
+      return;
+    }
+    this.endAudioSegmentNow(mode);
+  }
+
+  private endAudioSegmentNow(mode: "complete" | "discard"): void {
+    if (!this.frameCarry.length) return;
+    const size = this.optimalFrameSize;
+    const idle = this.playout;
+    if (mode === "discard" || !size || !idle) {
+      this.discardCarry();
+      return;
+    }
+    const pad = new Uint8Array(size - this.frameCarry.length).fill(idle.frame[0] ?? 0xff);
+    try {
+      this.transmitAudio(pad);
+    } catch {
+      this.discardCarry();
+      throw new Error("pbx_media_segment_end_failed");
+    }
+  }
+
+  private discardCarry(): void {
+    this.frameCarry = new Uint8Array(0);
+    const owners = this.carryOwners;
+    this.carryOwners = [];
+    for (const { entry } of owners) settle(entry, false);
   }
 
   private stopPairedPlayout(): void {
@@ -495,10 +565,13 @@ export class ExternalMediaSocket {
     return true;
   }
 
-  private transmitAudio(input: Uint8Array): void {
+  /** Returns true when `entry` (if any) is fully on the wire; false when
+   * part of it still waits in the frame carry. */
+  private transmitAudio(input: Uint8Array, entry?: QueuedAudio): boolean {
     if (this.playout) this.playout.onlyClockFrames = false;
     const size = this.optimalFrameSize;
     let chunk = input;
+    let settled = true;
     // Only an authorized, clocked leg re-frames; fenced readbacks keep their
     // strict check below and every other leg sends chunks unchanged.
     if (size && this.playout && !this.playbackCapture) {
@@ -509,24 +582,50 @@ export class ExternalMediaSocket {
         chunk = joined;
       }
       const whole = chunk.byteLength - (chunk.byteLength % size);
-      this.frameCarry = chunk.slice(whole);
+      const owners = this.carryOwners;
+      if (entry) owners.push({ entry, bytes: input.byteLength });
+      const tail = chunk.slice(whole);
       chunk = chunk.subarray(0, whole);
-    }
-    if (chunk.byteLength !== 0) {
+      if (chunk.byteLength !== 0) {
+        try {
+          this.socket.send(chunk);
+        } catch (error) {
+          this.discardCarry();
+          this.invalidatePlaybackBoundary();
+          throw error;
+        }
+      }
+      this.frameCarry = tail;
+      // Only entries whose last byte went out in a whole frame settle.
+      let left = whole;
+      while (owners.length && owners[0]!.bytes <= left) {
+        const done = owners.shift()!;
+        left -= done.bytes;
+        if (done.entry !== entry) {
+          done.entry.sent = true;
+          settle(done.entry, true);
+        }
+      }
+      if (owners.length) owners[0]!.bytes -= left;
+      settled = !owners.some((o) => o.entry === entry);
+      chunk = chunk.subarray(0, whole);
+    } else if (chunk.byteLength !== 0) {
       try {
         this.socket.send(chunk);
       } catch (error) {
-        this.frameCarry = new Uint8Array(0);
+        this.discardCarry();
         this.invalidatePlaybackBoundary();
         throw error;
       }
+    }
+    if (chunk.byteLength !== 0) {
       // Only whole frames the PBX will queue count as playable time.
       this.playedUntil =
         Math.max(this.playedUntil, performance.now()) +
         chunk.byteLength / CARRIER_BYTES_PER_MS;
     }
     const capture = this.playbackCapture;
-    if (!capture) return;
+    if (!capture) return settled;
     // Unless media buffering is active, Asterisk 22.12.0 drops a tail shorter
     // than its frame size and reports nothing (chan_websocket.c L1104-L1137),
     // so no later marker can reveal the loss.
@@ -537,9 +636,10 @@ export class ExternalMediaSocket {
       this.frameCarry.length !== 0
     ) {
       this.invalidatePlaybackBoundary();
-      return;
+      return settled;
     }
     capture.sentAudio = true;
+    return settled;
   }
 
   private flushQueue(): void {
@@ -547,16 +647,29 @@ export class ExternalMediaSocket {
       const entry = this.queue[0];
       if (!entry || this.readbackMustWait()) return;
       this.queue.shift();
-      this.transmitAudio(entry.chunk);
+      if (entry.segmentEnd) {
+        this.endAudioSegmentNow(entry.segmentEnd);
+        continue;
+      }
+      let settled: boolean;
+      try {
+        settled = this.transmitAudio(entry.chunk, entry);
+      } catch (error) {
+        // A send that threw leaves nothing owed to this entry's callbacks.
+        settle(entry, false);
+        throw error;
+      }
+      if (!settled) continue;
       entry.sent = true;
-      entry.onTransmitted?.();
+      settle(entry, true);
     }
   }
 
   close(): void {
     if (this.closed) return;
     this.stopPairedPlayout();
-    this.frameCarry = new Uint8Array(0);
+    delete this.resumablePlayout;
+    this.discardCarry();
     this.closed = true;
     this.invalidatePlaybackBoundary();
     try {

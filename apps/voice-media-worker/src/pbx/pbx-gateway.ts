@@ -558,7 +558,17 @@ export class PbxGateway extends EventEmitter {
     if (connectionId === undefined || !this.carrierHandoff.has(connectionId)) return true;
     if (this.carrierHandoff.get(connectionId) !== null || this.hasLocalHandoffRelay(connectionId)) return false;
     this.carrierHandoff.delete(connectionId);
+    // The fence stopped the idle clock. Resume it only for the same open leg
+    // whose recording authorisation still holds; nothing is re-armed here.
+    this.mediaSockets.get(connectionId)?.resumePairedPlayout();
     return true;
+  }
+
+  /** Called when one response's audio ends (`complete`) or is cancelled
+   * (`discard`), so a partial trailing frame cannot join the next one. */
+  endAudioSegment(sessionId: string, mode: "complete" | "discard"): void {
+    const connectionId = this.sessionToConnection.get(sessionId);
+    this.mediaSockets.get(connectionId ?? "")?.endAudioSegment(mode);
   }
 
   private hasLocalHandoffRelay(connectionId: string): boolean {

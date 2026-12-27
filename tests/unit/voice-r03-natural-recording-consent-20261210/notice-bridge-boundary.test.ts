@@ -733,6 +733,49 @@ it.each(["handoff", "socket close", "stop"] as const)(
   },
 );
 
+describe("returning a fenced call to the AI", () => {
+  it("restores the same authorised clock and whole frames, once", async () => {
+    const { gateway, media } = await pairedGateway();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    expect(gateway.fencePendingHumanHandoff(sessionId)).toBe(true);
+    vi.advanceTimersByTime(500);
+    media.sent.length = 0;
+    vi.advanceTimersByTime(500);
+    expect(media.sent).toEqual([]);
+    expect(gateway.reopenWaitingCallAudio(sessionId)).toBe(true);
+    expect(media.sent.length).toBeGreaterThan(0);
+    expectIdle(media.sent.filter((x) => typeof x !== "string"));
+    gateway.sendAudio(sessionId, Buffer.alloc(80, 1), vi.fn());
+    gateway.sendAudio(sessionId, Buffer.alloc(80, 2), vi.fn());
+    expect(media.sent.filter((x) => x instanceof Uint8Array && x[0] === 1 && x.length === 160)).toHaveLength(1);
+    expect(gateway.reopenWaitingCallAudio(sessionId)).toBe(true);
+    expect(vi.getTimerCount()).toBe(1);
+  });
+  it("sends no silence while the fence holds or the leg is gone", async () => {
+    const { gateway, media } = await pairedGateway();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    expect(gateway.fencePendingHumanHandoff(sessionId)).toBe(true);
+    media.sent.length = 0;
+    vi.advanceTimersByTime(500);
+    expect(media.sent).toEqual([]);
+    media.emit("close", {});
+    media.sent.length = 0;
+    gateway.reopenWaitingCallAudio(sessionId);
+    vi.advanceTimersByTime(500);
+    expect(media.sent).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+  it("does not start a clock for a call that never had an authorised one", async () => {
+    const { gateway, media } = await pairedGateway();
+    expect(gateway.fencePendingHumanHandoff(sessionId)).toBe(true);
+    media.sent.length = 0;
+    expect(gateway.reopenWaitingCallAudio(sessionId)).toBe(true);
+    vi.advanceTimersByTime(500);
+    expect(media.sent).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
 it.each(["carrier", "media"] as const)(
   "stops idle playout on the destroyed %s leg before StasisEnd",
   async (leg) => {
@@ -956,23 +999,132 @@ describe("sub-frame speech chunks on an authorized leg", () => {
   const speech = (n: number, v: number) => Buffer.alloc(n, v);
   const bytes = (sent: Wire["sent"]) =>
     sent.filter((x): x is Uint8Array => typeof x !== "string");
-  it("sends only whole frames in order and never counts a dropped tail as playable", async () => {
+  const spoken = (sent: Wire["sent"]) =>
+    bytes(sent).filter((x) => x.some((y) => y !== 0xff && y !== 0xd5));
+  it("settles only after the whole frame is sent (80+80)", async () => {
+    const { gateway, media } = await pairedGateway();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    gateway.flush(sessionId);
+    media.sent.length = 0;
+    const a = vi.fn(), b = vi.fn();
+    expect(gateway.sendAudio(sessionId, speech(80, 1), a)).toBe("queued");
+    expect(a).not.toHaveBeenCalled();
+    expect(spoken(media.sent)).toHaveLength(0);
+    expect(gateway.sendAudio(sessionId, speech(80, 2), b)).toBeUndefined();
+    expect(a).toHaveBeenCalledOnce();
+    expect(b).toHaveBeenCalledOnce();
+    const frames = spoken(media.sent);
+    expect(frames).toHaveLength(1);
+    expect(frames[0]).toHaveLength(160);
+    expect([...frames[0]!.subarray(0, 80)].every((x) => x === 1)).toBe(true);
+    expect([...frames[0]!.subarray(80)].every((x) => x === 2)).toBe(true);
+  });
+  it("holds the unsent part of 240 bytes until the next 80 complete it", async () => {
+    const { gateway, media } = await pairedGateway();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    gateway.flush(sessionId);
+    media.sent.length = 0;
+    const a = vi.fn(), b = vi.fn();
+    gateway.sendAudio(sessionId, speech(240, 1), a);
+    expect(spoken(media.sent).map((x) => x.length)).toEqual([160]);
+    expect(a).not.toHaveBeenCalled();
+    gateway.sendAudio(sessionId, speech(80, 2), b);
+    expect(a).toHaveBeenCalledOnce();
+    expect(b).toHaveBeenCalledOnce();
+    expect(spoken(media.sent).map((x) => x.length)).toEqual([160, 160]);
+  });
+  it("discards a half frame on interruption and never reports it sent", async () => {
+    const { gateway, media } = await pairedGateway();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    gateway.flush(sessionId);
+    const sent = vi.fn(), dropped = vi.fn();
+    gateway.sendAudio(sessionId, speech(80, 1), sent, dropped);
+    gateway.flush(sessionId);
+    expect(sent).not.toHaveBeenCalled();
+    expect(dropped).toHaveBeenCalledOnce();
+    media.sent.length = 0;
+    gateway.sendAudio(sessionId, speech(160, 3), vi.fn());
+    expect(spoken(media.sent).map((x) => x.every((y) => y === 3))).toEqual([true]);
+    gateway.flush(sessionId);
+    expect(sent).not.toHaveBeenCalled();
+    expect(dropped).toHaveBeenCalledOnce();
+  });
+  it("keeps a frame tail queued under XOFF and settles it once on XON", async () => {
+    const { gateway, media } = await pairedGateway();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    gateway.flush(sessionId);
+    media.receive("MEDIA_XOFF");
+    media.sent.length = 0;
+    const a = vi.fn();
+    gateway.sendAudio(sessionId, speech(240, 1), a);
+    expect(spoken(media.sent)).toHaveLength(0);
+    media.receive("MEDIA_XON");
+    expect(spoken(media.sent).map((x) => x.length)).toEqual([160]);
+    expect(a).not.toHaveBeenCalled();
+    gateway.endAudioSegment(sessionId, "discard");
+    expect(a).not.toHaveBeenCalled();
+  });
+  it("applies a segment end in order behind audio queued under XOFF", async () => {
+    const { gateway, media } = await pairedGateway();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    gateway.flush(sessionId);
+    media.receive("MEDIA_XOFF");
+    const a = vi.fn(), dropped = vi.fn();
+    gateway.sendAudio(sessionId, speech(240, 1), a, dropped);
+    gateway.endAudioSegment(sessionId, "discard");
+    gateway.sendAudio(sessionId, speech(160, 2), vi.fn());
+    media.sent.length = 0;
+    media.receive("MEDIA_XON");
+    expect(a).not.toHaveBeenCalled();
+    expect(dropped).toHaveBeenCalledOnce();
+    expect(spoken(media.sent).map((x) => [x.length, x[0]])).toEqual([[160, 1], [160, 2]]);
+  });
+  it("completes a finished response's tail with idle samples and settles once", async () => {
     const { gateway, media } = await pairedGateway();
     await gateway.activateAuthorizedRecording(sessionId, "consented");
     gateway.flush(sessionId);
     media.sent.length = 0;
     const a = vi.fn();
-    const b = vi.fn();
     gateway.sendAudio(sessionId, speech(80, 1), a);
+    gateway.endAudioSegment(sessionId, "complete");
     expect(a).toHaveBeenCalledOnce();
-    expect(bytes(media.sent).filter((x) => x[0] === 1)).toHaveLength(0);
-    gateway.sendAudio(sessionId, speech(80, 2), b);
-    expect(b).toHaveBeenCalledOnce();
-    const speechFrames = bytes(media.sent).filter((x) => x[0] === 1 || x[79] === 2);
-    expect(speechFrames).toHaveLength(1);
-    expect(speechFrames[0]).toHaveLength(160);
-    expect([...speechFrames[0]!.subarray(0, 80)].every((x) => x === 1)).toBe(true);
-    expect([...speechFrames[0]!.subarray(80)].every((x) => x === 2)).toBe(true);
+    expect(spoken(media.sent).map((x) => x.length)).toEqual([160]);
+    gateway.endAudioSegment(sessionId, "complete");
+    expect(a).toHaveBeenCalledOnce();
+  });
+  it("isolates a cancelled response's tail from the next response", async () => {
+    const { gateway, media } = await pairedGateway();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    gateway.flush(sessionId);
+    media.sent.length = 0;
+    const old = vi.fn(), dropped = vi.fn();
+    gateway.sendAudio(sessionId, speech(80, 1), old, dropped);
+    gateway.endAudioSegment(sessionId, "discard");
+    expect(dropped).toHaveBeenCalledOnce();
+    gateway.sendAudio(sessionId, speech(160, 2), vi.fn());
+    const out = spoken(media.sent);
+    expect(out).toHaveLength(1);
+    expect(out[0]!.every((x) => x === 2)).toBe(true);
+    expect(old).not.toHaveBeenCalled();
+  });
+  it("drops the local tail even when FLUSH_MEDIA throws", async () => {
+    const { gateway, media } = await pairedGateway();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    gateway.flush(sessionId);
+    const old = vi.fn(), dropped = vi.fn();
+    gateway.sendAudio(sessionId, speech(80, 1), old, dropped);
+    const send = media.send;
+    media.send = ((d: unknown) => {
+      if (d === "FLUSH_MEDIA" || String(d).includes("FLUSH_MEDIA")) throw new Error("boom");
+      return send.call(media, d as never);
+    }) as typeof media.send;
+    expect(() => gateway.flush(sessionId)).toThrow();
+    media.send = send;
+    expect(dropped).toHaveBeenCalledOnce();
+    media.sent.length = 0;
+    gateway.sendAudio(sessionId, speech(160, 2), vi.fn());
+    const out = spoken(media.sent);
+    expect(out.every((x) => x.every((y) => y === 2))).toBe(true);
   });
   it("drops a pending tail on flush so it never leaks into the next speech", async () => {
     const { gateway, media } = await pairedGateway();
