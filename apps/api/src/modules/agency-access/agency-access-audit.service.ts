@@ -204,29 +204,28 @@ export class AgencyAccessAuditService {
   ): Promise<AgencyAccessLogRecord> {
     this.assertAvailable();
     try {
-      return await this.accessLogRepository.append(
-        {
-          agencyId: subject.agencyId,
-          principalId: subject.principalId,
-          membershipId: subject.membershipId,
-          sessionId: subject.sessionId,
-          action: entry.action,
-          resourceType: entry.resourceType,
-          routeKey: entry.routeKey,
-          resourceId: entry.resourceId ?? null,
-          filter: { ...(entry.filter ?? {}) },
-          rowCount:
-            entry.outcome === "success" ? (entry.rowCount ?? null) : null,
-          totalCount: entry.totalCount ?? null,
-          outcome: entry.outcome,
-          reasonCode: entry.reasonCode ?? null,
-          exportManifestHash: entry.exportManifestHash ?? null,
-          requestId: normalizeText(meta.requestId ?? null),
-          sourceIpPrefix: toSourceIpPrefix(meta.sourceIp ?? null),
-          userAgentHash: hashValue(meta.userAgent ?? null),
-        },
-        client,
-      );
+      const input = {
+        agencyId: subject.agencyId,
+        principalId: subject.principalId,
+        membershipId: subject.membershipId,
+        sessionId: subject.sessionId,
+        action: entry.action,
+        resourceType: entry.resourceType,
+        routeKey: entry.routeKey,
+        resourceId: entry.resourceId ?? null,
+        filter: { ...(entry.filter ?? {}) },
+        rowCount: entry.outcome === "success" ? (entry.rowCount ?? null) : null,
+        totalCount: entry.totalCount ?? null,
+        outcome: entry.outcome,
+        reasonCode: entry.reasonCode ?? null,
+        exportManifestHash: entry.exportManifestHash ?? null,
+        requestId: normalizeText(meta.requestId ?? null),
+        sourceIpPrefix: toSourceIpPrefix(meta.sourceIp ?? null),
+        userAgentHash: hashValue(meta.userAgent ?? null),
+      };
+      return client
+        ? await this.accessLogRepository.append(input, client)
+        : await this.accessLogRepository.append(input);
     } catch (error) {
       this.logger.warn(
         `Agency access log write failed (${entry.routeKey}): ${
