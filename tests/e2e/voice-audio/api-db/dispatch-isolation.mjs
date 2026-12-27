@@ -75,6 +75,11 @@ export const DISPATCH_ISOLATION_SQL = deepFreeze({
        media_state,
        (extract(epoch FROM created_at) * 1000000)::bigint::text AS created_at_epoch_us
   FROM voice.session`,
+  callLegs: `SELECT voice_session_id::text AS voice_session_id,
+       provider_account_id, provider_leg_id, leg_role,
+       (extract(epoch FROM started_at) * 1000000)::bigint::text AS started_at_epoch_us,
+       (extract(epoch FROM ended_at) * 1000000)::bigint::text AS ended_at_epoch_us
+  FROM voice.call_leg`,
   crmCallSessions: `SELECT call_id,
        status,
        record->>'status' AS record_status,
@@ -293,6 +298,7 @@ async function readAllTables(tx) {
   const identity = identityResult.rows[0];
   const [
     sessions,
+    callLegs,
     crmCallSessions,
     resourceScopes,
     registryDrivers,
@@ -303,6 +309,7 @@ async function readAllTables(tx) {
     tasks,
   ] = await Promise.all([
     tx.query(DISPATCH_ISOLATION_SQL.sessions),
+    tx.query(DISPATCH_ISOLATION_SQL.callLegs),
     tx.query(DISPATCH_ISOLATION_SQL.crmCallSessions),
     tx.query(DISPATCH_ISOLATION_SQL.resourceScopes),
     tx.query(DISPATCH_ISOLATION_SQL.registryDrivers),
@@ -316,6 +323,7 @@ async function readAllTables(tx) {
     identity,
     snapshot: {
       sessions: sessions.rows,
+      callLegs: callLegs.rows,
       crmCallSessions: crmCallSessions.rows,
       resourceScopes: resourceScopes.rows,
       registryDrivers: registryDrivers.rows,
@@ -445,6 +453,7 @@ export function evaluateFullTableSnapshot(snapshot, allowlist, options = {}) {
     ? snapshot.registryVehicles
     : [];
   const sessions = Array.isArray(snapshot.sessions) ? snapshot.sessions : [];
+  const callLegs = Array.isArray(snapshot.callLegs) ? snapshot.callLegs : [];
   const crmCallSessions = Array.isArray(snapshot.crmCallSessions)
     ? snapshot.crmCallSessions
     : [];
@@ -837,6 +846,7 @@ export function evaluateFullTableSnapshot(snapshot, allowlist, options = {}) {
 
   const counts = {
     sessions: sessions.length,
+    callLegs: callLegs.length,
     crmCallSessions: crmCallSessions.length,
     orders: orders.length,
     jobs: jobs.length,
@@ -1059,6 +1069,7 @@ export async function freezePreCallAllowlist({
 
   if (
     counts.sessions !== 0 ||
+    counts.callLegs !== 0 ||
     counts.crmCallSessions !== 0 ||
     counts.orders !== 0 ||
     counts.jobs !== 0 ||
@@ -1443,14 +1454,39 @@ export async function verifyPostCallDispatchIsolation({
 
     const crm = snapshot.crmCallSessions[0];
     const hasSingleCrm = snapshot.crmCallSessions.length === 1;
-    const sessionEnded =
-      session?.dialog_state === "closed" && session?.media_state === "ended";
+    // Ordinary hangup ends only the inbound carrier. The API can keep
+    // the session open for a late handoff. A half-closed pair is invalid.
+    const legs = (
+      Array.isArray(snapshot.callLegs) ? snapshot.callLegs : []
+    ).filter((row) => row?.leg_role === "inbound_carrier");
+    const [leg] = legs;
+    const coherentSession =
+      isExactNonEmptyString(session?.dialog_state) &&
+      isExactNonEmptyString(session?.media_state) &&
+      (session.dialog_state === "closed") === (session.media_state === "ended");
+    const carrierEnded =
+      legs.length === 1 &&
+      isExactNonEmptyString(leg.voice_session_id) &&
+      leg.voice_session_id === session?.voice_session_id &&
+      leg.voice_session_id === call.voiceSessionId &&
+      isExactNonEmptyString(leg.provider_account_id) &&
+      leg.provider_account_id === session.provider_account_id &&
+      isExactNonEmptyString(leg.provider_leg_id) &&
+      leg.provider_leg_id === session.provider_call_id &&
+      leg.provider_leg_id === call.providerCallId &&
+      isValidEpochUs(leg.started_at_epoch_us) &&
+      isValidEpochUs(leg.ended_at_epoch_us) &&
+      BigInt(leg.ended_at_epoch_us) >= BigInt(leg.started_at_epoch_us);
     const crmStatusAllowed =
       hasSingleCrm && (crm?.status === "closed" || crm?.status === "active");
     const crmStatusConsistent =
       crmStatusAllowed && crm?.record_status === crm?.status;
-    callEnded = sessionEnded && crmStatusConsistent;
-    if (!sessionEnded || (hasSingleCrm && !crmStatusAllowed)) {
+    callEnded = coherentSession && carrierEnded && crmStatusConsistent;
+    if (
+      !coherentSession ||
+      !carrierEnded ||
+      (hasSingleCrm && !crmStatusAllowed)
+    ) {
       addReason("call_not_ended");
     }
     if (

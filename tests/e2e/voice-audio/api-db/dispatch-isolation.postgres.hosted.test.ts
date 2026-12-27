@@ -417,6 +417,7 @@ describe.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
   "dispatch isolation verifier on real migrated PostGIS",
   () => {
     afterEach(() => {
+      vi.restoreAllMocks();
       vi.unstubAllEnvs();
       while (readOnlyFiles.length > 0) {
         const path = readOnlyFiles.pop()!;
@@ -430,6 +431,140 @@ describe.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
         rmSync(tempDirs.pop()!, { recursive: true, force: true });
       }
     });
+
+    it("checks the actual carrier end after ordinary hangup, including an open session", async () => {
+      const dir = makeTempDir();
+      await withVoiceAudioDatabase(process.env, async (accept) => {
+        const a = await seedVoiceAudioRun(accept);
+        await withVoiceAudioDatabase(process.env, async (decline) => {
+          const b = await seedVoiceAudioRun(decline);
+          for (const [expectedOutcome, run, fixture, otherFixture] of [
+            ["consent", accept, a, b],
+            ["refusal", decline, b, a],
+          ] as const) {
+            stubAdmissionEnv(fixture, randomBytes(32).toString("hex"));
+            const callBinding = `sip-${randomUUID()}@isolated`;
+            const { handle } = await freezePreCallAllowlist({
+              run,
+              fixture,
+              candidateSha: CANDIDATE_SHA,
+              callBinding,
+              allowlistPath: trackReadOnly(
+                join(dir, expectedOutcome + ".json"),
+              ),
+            });
+            const admission = await admitSyntheticCall(
+              run,
+              fixture,
+              `ch-${randomUUID()}`,
+            );
+            // Reach the committed decision without the probe's normal explicit
+            // session finalization. Use the production gateway hangup path below.
+            const boundary = new Error("Stop before explicit close");
+            if (expectedOutcome === "consent") {
+              const guard = vi
+                .spyOn(
+                  VoiceSessionService.prototype,
+                  "closeSessionWithFinalizeRecording",
+                )
+                .mockRejectedValueOnce(boundary);
+              try {
+                await expect(
+                  verifyBooking(run, fixture, admission),
+                ).rejects.toBe(boundary);
+              } finally {
+                guard.mockRestore();
+              }
+            } else {
+              await expect(
+                runFormalRefusal(run, fixture, admission, {
+                  beforeClose: async () => {
+                    throw boundary;
+                  },
+                }),
+              ).rejects.toBe(boundary);
+            }
+            const sessions = new VoiceSessionRepository(run.database);
+            const service = new VoiceSessionService(sessions);
+            const current = await service.getSession(admission.sessionId);
+            const linked =
+              expectedOutcome === "consent"
+                ? await readCommittedConsentLinkage(run)
+                : undefined;
+            const call = {
+              callBinding,
+              voiceSessionId: current.voiceSessionId,
+              callId: current.callId,
+              providerCallId: current.providerCallId,
+              ...(linked
+                ? {
+                    orderId: linked.order_id,
+                    dispatchJobId: linked.dispatch_job_id,
+                  }
+                : {}),
+            };
+            const read = () =>
+              verifyPostCallDispatchIsolation({
+                run,
+                handle,
+                candidateSha: CANDIDATE_SHA,
+                call,
+                expectedOutcome,
+                otherFixture,
+              });
+            const rejectLive = async () => {
+              const check = await read();
+              expect(check.passed).toBe(false);
+              expect(check.callEnded).toBe(false);
+              expect(check.dispatchAcceptanceEligible).toBe(false);
+              expect(check.reasons).toContain("call_not_ended");
+            };
+            await rejectLive();
+            const handoff = new VoiceHandoffService(
+              sessions,
+              service,
+              new VoiceBookingRepository(run.database),
+              new VoiceHandoffQueueService(
+                new VoiceHandoffQueueRepository(run.database),
+              ),
+            );
+            const legId = admission.carrierLegId;
+            if (!legId) throw new Error("Missing carrier");
+            const end = await handoff.closePbxHandoffCarrier({
+              voiceSessionId: current.voiceSessionId,
+              resourceScopeId: fixture.scopeId,
+              routeProfileVersion: fixture.routeProfileVersion,
+              leaseEpoch: current.leaseEpoch,
+              carrierChannelId: current.providerCallId,
+              carrierLegId: legId,
+              occurredAt: new Date().toISOString(),
+            });
+            expect(end.sessionClosed).toBe(false);
+            const post = await read();
+            expect(post.passed).toBe(true);
+            expect(post.callEnded).toBe(true);
+            expect(post.controlsVerified).toBe(true);
+            expect(post.dispatchAcceptanceEligible).toBe(
+              expectedOutcome === "consent",
+            );
+            if (expectedOutcome === "consent")
+              assertDispatchIsolationAcceptance(post);
+            // Fault injection only in this disposable DB. A closed session
+            // must never substitute for an end marker on the inbound leg.
+            await run.database.query(
+              "UPDATE voice.session SET dialog_state='closed', media_state='ended' WHERE voice_session_id=$1",
+              [current.voiceSessionId],
+            );
+            expect((await read()).passed).toBe(true);
+            await run.database.query(
+              "UPDATE voice.call_leg SET ended_at=NULL WHERE leg_id=$1",
+              [legId],
+            );
+            await rejectLive();
+          }
+        });
+      });
+    }, 480_000);
 
     it("verifies consent + refusal twin DBs, full control matrix, cross-DB/tamper/backfill refusal, and COMPOSE hook", async () => {
       const dir = makeTempDir();
@@ -625,7 +760,7 @@ describe.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
             refusalAdmission,
             {
               beforeClose: async (openSession) => {
-                // Finding (2): verifying while voice.session is still open must fail with call_not_ended.
+                // Finding (2): verifying before the carrier ends must fail with call_not_ended.
                 const midCall = await verifyPostCallDispatchIsolation({
                   run: refusalRun,
                   handle: refusalPre.handle,
@@ -902,10 +1037,10 @@ describe.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
             "missing_peer_fixture",
           );
 
-          // Finding (2): active voice.session or non-contract CRM status must reject.
+          // Finding (2): a half-closed session or non-contract CRM status must reject.
           try {
             await consentRun.database.query(
-              `UPDATE voice.session SET dialog_state = 'awaiting_dispatch', media_state = 'active' WHERE voice_session_id = $1`,
+              `UPDATE voice.session SET dialog_state = 'closed', media_state = 'active' WHERE voice_session_id = $1`,
               [consentLinked.voice_session_id],
             );
             const activeSession = await verifyConsent(refusalFixture);

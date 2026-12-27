@@ -75,6 +75,7 @@ function sha256(value) {
 function makeBlankSnapshot(fixture = FIXTURE_A) {
   return {
     sessions: [],
+    callLegs: [],
     crmCallSessions: [],
     resourceScopes: [
       {
@@ -115,6 +116,16 @@ function makeConsentSnapshot(
         media_state: "ended",
         created_at_epoch_us: createdUs,
         ...sessionOverrides,
+      },
+    ],
+    callLegs: [
+      {
+        voice_session_id: call.voiceSessionId,
+        provider_account_id: fixture.providerAccountId,
+        provider_leg_id: call.providerCallId,
+        leg_role: "inbound_carrier",
+        started_at_epoch_us: createdUs,
+        ended_at_epoch_us: createdUs,
       },
     ],
     crmCallSessions: [
@@ -241,6 +252,16 @@ function makeRefusalSnapshot(
         ...sessionOverrides,
       },
     ],
+    callLegs: [
+      {
+        voice_session_id: call.voiceSessionId,
+        provider_account_id: fixture.providerAccountId,
+        provider_leg_id: call.providerCallId,
+        leg_role: "inbound_carrier",
+        started_at_epoch_us: createdUs,
+        ended_at_epoch_us: createdUs,
+      },
+    ],
     crmCallSessions: [
       {
         call_id: call.callId,
@@ -297,6 +318,9 @@ function makeFakeDatabase({
     }
     if (sql === DISPATCH_ISOLATION_SQL.sessions) {
       return { rows: structuredClone(currentSnapshot.sessions) };
+    }
+    if (sql === DISPATCH_ISOLATION_SQL.callLegs) {
+      return { rows: structuredClone(currentSnapshot.callLegs) };
     }
     if (sql === DISPATCH_ISOLATION_SQL.crmCallSessions) {
       return { rows: structuredClone(currentSnapshot.crmCallSessions) };
@@ -411,6 +435,7 @@ describe("DISPATCH_ISOLATION_SQL static audit", () => {
 
     const unfilteredKeys = [
       "sessions",
+      "callLegs",
       "crmCallSessions",
       "resourceScopes",
       "registryDrivers",
@@ -482,6 +507,7 @@ describe("freezePreCallAllowlist", () => {
     assert.equal(receipt.savedAtDbEpochUs, "1000500");
     assert.deepEqual(receipt.counts, {
       sessions: 0,
+      callLegs: 0,
       crmCallSessions: 0,
       orders: 0,
       jobs: 0,
@@ -532,6 +558,11 @@ describe("freezePreCallAllowlist", () => {
           ...makeBlankSnapshot(),
           sessions: [{ voice_session_id: "old" }],
         },
+        expected: "precall_not_blank",
+      },
+      {
+        name: "pre-existing voice leg of any role",
+        snapshot: { ...makeBlankSnapshot(), callLegs: [{ leg_role: "agent" }] },
         expected: "precall_not_blank",
       },
       {
@@ -1240,6 +1271,64 @@ describe("verifyPostCallDispatchIsolation", () => {
         }),
       (err) => err.code === "control_matrix_mismatch",
     );
+  });
+
+  test("accepts a single ended inbound carrier with an open session and rejects false hangups", async () => {
+    const fake = makeFakeDatabase();
+    const run = { runId: RUN_ID_A, database: fake.database };
+    const { handle } = await freezePreCallAllowlist({
+      run,
+      fixture: FIXTURE_A,
+      candidateSha: CANDIDATE_SHA,
+      callBinding: CALL_A.callBinding,
+      allowlistPath: join(makeTempDir(), "carrier.json"),
+    });
+    const verify = async (snapshot) => {
+      fake.setSnapshot(snapshot);
+      return verifyPostCallDispatchIsolation({
+        run,
+        handle,
+        candidateSha: CANDIDATE_SHA,
+        call: CALL_A,
+        expectedOutcome: "consent",
+        otherFixture: FIXTURE_B,
+      });
+    };
+    const open = makeConsentSnapshot(FIXTURE_A, CALL_A, "2000000", {
+      sessionOverrides: { dialog_state: "admitted", media_state: "active" },
+      crmOverrides: { status: "active", record_status: "active" },
+    });
+    const [leg] = open.callLegs;
+    const other = { ...leg, leg_role: "agent", provider_leg_id: "agent-leg" };
+    for (const callLegs of [[leg], [other, leg]]) {
+      const ok = await verify({ ...open, callLegs });
+      assert.equal(ok.passed, true);
+      assert.equal(ok.callEnded, true);
+      assertDispatchIsolationAcceptance(ok);
+    }
+    for (const callLegs of [
+      [],
+      [other],
+      [leg, leg],
+      [leg, { ...leg, provider_leg_id: "other" }],
+      ...[
+        { provider_account_id: "other" },
+        { voice_session_id: "other" },
+        { provider_leg_id: "other" },
+        { ended_at_epoch_us: null },
+        { started_at_epoch_us: null },
+        { ended_at_epoch_us: "1999999" },
+        { ended_at_epoch_us: "2000000.5" },
+      ].map((m) => [{ ...leg, ...m }]),
+    ]) {
+      for (const snapshot of [open, makeConsentSnapshot()]) {
+        const result = await verify({ ...snapshot, callLegs });
+        assert.equal(result.passed, false);
+        assert.equal(result.callEnded, false);
+        assert.equal(result.dispatchAcceptanceEligible, false);
+        assert.ok(result.reasons.includes("call_not_ended"));
+      }
+    }
   });
 
   test("rejects active/half-closed calls and CRM status drift while allowing closed voice.session with active CRM row", async () => {
