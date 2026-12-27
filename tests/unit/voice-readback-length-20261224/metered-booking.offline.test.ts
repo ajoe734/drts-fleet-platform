@@ -9,9 +9,10 @@ import {
   estimateReadbackMs,
   MAX_READBACK_MS,
 } from "../../../apps/api/src/modules/voice-booking/voice-confirmation.service";
-import { DROPOFF, LONG, PICKUP, trip } from "./fixture";
+import { DROPOFF, PICKUP, place, trip } from "./fixture";
 import {
   book,
+  LOOKS,
   ORDER_ID,
   startCall,
   taxiCatalog,
@@ -87,8 +88,8 @@ describe("an immediate ordinary taxi", () => {
   it("keeps the fare and every required detail when shortened", async () => {
     const { readback } = await book(
       trip(
-        { entrance_description: `${LONG.pickup}，在中正路二百號` },
-        { landmark: LONG.dropoff },
+        { entrance_description: `${LOOKS}，在中正路二百號` },
+        { entrance_description: LOOKS },
       ),
       { passenger_count: 3, required_capabilities: ["wheelchair"] },
     );
@@ -175,6 +176,54 @@ describe("an immediate ordinary taxi", () => {
     expect(shorter.readback).toContain(`（乘客描述：${said}）`);
     expect(shorter.readback).toContain(`${FARE}。`);
     expect(shorter.proposals).toHaveLength(1);
+  });
+
+  // Each of these lost its condition, its only accessible entrance or the side of
+  // the road, and only because the fare had to fit.
+  it.each([
+    [
+      "請停中山路口，萬一救護車正在醫院急診室的門口進出，中山路不要停，請繞到醫院後門來接我",
+      "請停中山路口，萬一救護車進出，中山路不要停，請繞到醫院後門接我",
+    ],
+    [
+      "請停在醫院的北門，急診室大門是救護車專用的出入口，輪椅乘客只能從北門的無障礙坡道上車",
+      "請停在醫院的北門，輪椅乘客只能從北門的無障礙坡道上車",
+    ],
+    [
+      "請停在中山路口，大門前有很多救護車正在進出而且經常有車併排，務必停在對面超商門口接我",
+      "請停在中山路口，務必停在對面超商門口接我",
+    ],
+  ])("never reads a part of %s", async (all, shorter) => {
+    for (const metadata of [
+      { curbsideStopAllowed: true },
+      { curbsideStopAllowed: true, requiresEntranceSelection: true },
+    ]) {
+      const stops = (entrance_description: string) => {
+        const made = trip({ entrance_description });
+        made.pickup.place = place("P", PICKUP, metadata);
+        return made;
+      };
+      const without = await book(
+        stops(all),
+        {},
+        { products: taxiCatalog({ fixedFareAllowed: true }) },
+      );
+      expect(without.readback).toContain(`（乘客描述：${all}）`);
+
+      const { result, proposals, driver } = await book(stops(all));
+      expect(result).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "readback_too_long" },
+        suggested_next_actions: ["resolve_location", "request_handoff"],
+      });
+      expect(proposals).toHaveLength(0);
+      expect(driver.pickup).toContain(all);
+
+      const again = await book(stops(shorter));
+      expect(again.readback).toContain(`（乘客描述：${shorter}）`);
+      expect(again.readback).toContain(`${FARE}。`);
+      expect(again.proposals).toHaveLength(1);
+    }
   });
 
   it("asks for a shorter description rather than leave the fare out", async () => {

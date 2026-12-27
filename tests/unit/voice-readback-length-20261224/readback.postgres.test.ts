@@ -23,12 +23,14 @@ import { VoiceBookingDraftService } from "../../../apps/api/src/modules/voice-bo
 import {
   estimateReadbackMs,
   MAX_READBACK_MS,
+  VoiceConfirmationService,
 } from "../../../apps/api/src/modules/voice-booking/voice-confirmation.service";
 import {
   connectionString,
   createCallHarness,
 } from "../voice-location-select-missed-20261223/postgres-call";
 import { DROPOFF, LONG, PICKUP, place, trip, type Field } from "./fixture";
+import { LOOKS } from "./offline-call";
 
 /** Taipei wall clock, written independently of the production formatter. */
 const heardTime = (iso: string) => {
@@ -148,8 +150,11 @@ describe.skipIf(!connectionString)(
       clues?: VoiceLocationClues,
       address = field === "pickup" ? PICKUP : DROPOFF,
       taskRef?: string,
+      metadata?: Record<string, unknown>,
     ) {
-      c.geo.answers[field] = [place(field === "pickup" ? "P" : "D", address)];
+      c.geo.answers[field] = [
+        place(field === "pickup" ? "P" : "D", address, metadata),
+      ];
       const found = await c.resolve({
         mode: "search",
         field,
@@ -296,6 +301,12 @@ describe.skipIf(!connectionString)(
 
     /** An immediate ride whose summary promised the meter, not yet answered. */
     async function hearMeter(call?: Call, taskRef?: string) {
+      const ride = await hearRide(call, taskRef);
+      expect(ride.heard).toContain(FARE);
+      return ride;
+    }
+    /** An immediate ride at the price of the moment, not yet answered. */
+    async function hearRide(call?: Call, taskRef?: string) {
       const c = call ?? (await h.startCall());
       const pickup = await stop(c, "pickup", undefined, PICKUP, taskRef);
       const dropoff = await stop(c, "dropoff", undefined, DROPOFF, taskRef);
@@ -305,7 +316,6 @@ describe.skipIf(!connectionString)(
         taskRef ? { task_ref: taskRef } : {},
       );
       const heard = await present(c, prepared);
-      expect(heard.heard).toContain(FARE);
       const task = String(prepared.data.task_ref);
       return { c, pickup, dropoff, task, ...heard };
     }
@@ -461,74 +471,87 @@ describe.skipIf(!connectionString)(
       });
     });
 
-    it("keeps the price until the confirmed order is stored", async () => {
-      const { c, id, proposalRef } = await hearMeter();
-      let changed = false;
-      let ordersAtChange = -1;
-      let change = Promise.resolve();
-      afterQualification(async () => {
-        change = sellTaxisBy("fixed_fare").then(async () => {
-          changed = true;
-          ordersAtChange = (await c.counts()).orders;
+    /** Which price the caller heard, and which one replaces it. */
+    describe.each([
+      ["meter", "fixed_fare"],
+      ["fixed_fare", "meter"],
+    ] as const)("a summary for %s, then %s", (heardMode, nextMode) => {
+      async function hear() {
+        await sellTaxisBy(heardMode);
+        const ride = await hearRide();
+        expect(ride.heard.includes(FARE)).toBe(heardMode === "meter");
+        return ride;
+      }
+
+      it("keeps the price until the confirmed order is stored", async () => {
+        const { c, id, proposalRef } = await hear();
+        let changed = false;
+        let ordersAtChange = -1;
+        let change = Promise.resolve();
+        afterQualification(async () => {
+          change = sellTaxisBy(nextMode).then(async () => {
+            changed = true;
+            ordersAtChange = (await c.counts()).orders;
+          });
+          await until(async () => changed || (await productLocks(false)) > 0);
         });
-        await until(async () => changed || (await productLocks(false)) > 0);
-      });
-      const done = await c.answer(proposalRef, id, "confirm");
-      await change;
-      expect(done.outcome, JSON.stringify(done)).toBe("ok");
-      expect((await c.counts()).orders).toBe(1);
-      expect(ordersAtChange).toBe(1);
-      const now = await live.repository.findRuntimeContext(
-        "ordinary_taxi",
-        "taxi_realtime",
-      );
-      expect(now.record?.defaultBillingMode).toBe("fixed_fare");
-    });
-
-    it("waits for a price change that began first, then refuses", async () => {
-      const ride = await hearMeter();
-      let commit = () => {};
-      const change = sellTaxisBy(
-        "fixed_fare",
-        new Promise((resolve) => (commit = resolve)),
-      );
-      await until(
-        async () => (await productLocks(true, "ShareRowExclusiveLock")) > 0,
-      );
-      let answered = false;
-      const answer = ride.c
-        .answer(ride.proposalRef, ride.id, "confirm")
-        .finally(() => (answered = true));
-      await until(async () => answered || (await productLocks(false)) > 0);
-      commit();
-      await change;
-      await expectRefused(ride, await answer);
-    });
-
-    it("does not trust an older price that another call read back late", async () => {
-      const ride = await hearMeter();
-      const before = await live.repository.findRuntimeContext(
-        "ordinary_taxi",
-        "taxi_realtime",
-      );
-      await sellTaxisBy("fixed_fare");
-      afterQualification(async () => {
-        vi.spyOn(live.repository, "findRuntimeContext").mockResolvedValueOnce(
-          before,
-        );
-        await live.service.prepareRuntimeProfileServiceProduct(
+        const done = await c.answer(proposalRef, id, "confirm");
+        await change;
+        expect(done.outcome, JSON.stringify(done)).toBe("ok");
+        expect((await c.counts()).orders).toBe(1);
+        expect(ordersAtChange).toBe(1);
+        const now = await live.repository.findRuntimeContext(
           "ordinary_taxi",
           "taxi_realtime",
         );
-        expect(
-          live.service.getRuntimeServiceProductByType("taxi_realtime")
-            ?.defaultBillingMode,
-        ).toBe("meter");
+        expect(now.record?.defaultBillingMode).toBe(nextMode);
       });
-      await expectRefused(
-        ride,
-        await ride.c.answer(ride.proposalRef, ride.id, "confirm"),
-      );
+
+      it("waits for a price change that began first, then refuses", async () => {
+        const ride = await hear();
+        let commit = () => {};
+        const change = sellTaxisBy(
+          nextMode,
+          new Promise((resolve) => (commit = resolve)),
+        );
+        await until(
+          async () => (await productLocks(true, "ShareRowExclusiveLock")) > 0,
+        );
+        let answered = false;
+        const answer = ride.c
+          .answer(ride.proposalRef, ride.id, "confirm")
+          .finally(() => (answered = true));
+        await until(async () => answered || (await productLocks(false)) > 0);
+        commit();
+        await change;
+        await expectRefused(ride, await answer);
+      });
+
+      it("does not trust an older price that another call read back late", async () => {
+        const ride = await hear();
+        const before = await live.repository.findRuntimeContext(
+          "ordinary_taxi",
+          "taxi_realtime",
+        );
+        await sellTaxisBy(nextMode);
+        afterQualification(async () => {
+          vi.spyOn(live.repository, "findRuntimeContext").mockResolvedValueOnce(
+            before,
+          );
+          await live.service.prepareRuntimeProfileServiceProduct(
+            "ordinary_taxi",
+            "taxi_realtime",
+          );
+          expect(
+            live.service.getRuntimeServiceProductByType("taxi_realtime")
+              ?.defaultBillingMode,
+          ).toBe(heardMode);
+        });
+        await expectRefused(
+          ride,
+          await ride.c.answer(ride.proposalRef, ride.id, "confirm"),
+        );
+      });
     });
 
     /** Ways to end the meter for this ride, and what the caller is offered. */
@@ -678,6 +701,144 @@ describe.skipIf(!connectionString)(
       },
     );
 
+    const unreadable = () =>
+      vi
+        .spyOn(live.repository, "findRuntimeContext")
+        .mockRejectedValueOnce(new Error("connection lost"));
+    /** The stops of the B01 call, as booking-caller.test.mjs has them. */
+    const B01 = {
+      pickup: "示例市信義區松壽路20號",
+      dropoff: "示例市南港區園區街3號",
+    };
+    /** An immediate ride whose summary cannot say how it is charged: another
+     * price applied, or the price could not be read. */
+    async function prepareSilent(why: "another price" | "unreadable") {
+      const c = await h.startCall();
+      const pickup = await stop(c, "pickup", undefined, B01.pickup);
+      const dropoff = await stop(c, "dropoff", undefined, B01.dropoff);
+      if (why === "unreadable") unreadable();
+      else await sellTaxisBy("fixed_fare");
+      const prepared = await c.book(pickup.ref, dropoff.ref);
+      expect(prepared.outcome, JSON.stringify(prepared)).toBe("ok");
+      expect(prepared.data.authoritative_readback).toBe(
+        `請確認本次即時叫車：上車地點 ${B01.pickup}，下車地點 ${B01.dropoff}，乘客 1 位。如果資料正確請告訴我確認。`,
+      );
+      return {
+        c,
+        pickup,
+        dropoff,
+        prepared,
+        task: String(prepared.data.task_ref),
+        proposalRef: String(prepared.data.proposal_ref),
+      };
+    }
+    /** The same request hears the fare, and only that answer books the ride. */
+    async function expectBookedByMeter({
+      c,
+      pickup,
+      dropoff,
+      task,
+      proposalRef,
+    }: Awaited<ReturnType<typeof prepareSilent>>) {
+      await expectUnusable(c, proposalRef);
+      const again = await c.book(pickup.ref, dropoff.ref, { task_ref: task });
+      expect(again.data.task_ref).toBe(task);
+      const heard = await present(c, again);
+      expect(heard.proposalRef).not.toBe(proposalRef);
+      expect(heard.heard).toBe(
+        `請確認本次即時叫車：上車地點 ${B01.pickup}，下車地點 ${B01.dropoff}，乘客 1 位${FARE}如果資料正確請告訴我確認。`,
+      );
+      expect((await c.counts()).orders).toBe(0);
+      const made = await c.answer(heard.proposalRef, heard.id, "confirm");
+      expect(made.outcome, JSON.stringify(made)).toBe("ok");
+      expect((await c.counts()).orders).toBe(1);
+      expect(await order(c)).toMatchObject({
+        serviceProductCode: "taxi_realtime",
+        timingMode: "on_demand",
+        fixedPrice: false,
+        quotedFare: null,
+      });
+    }
+
+    it.each(["another price", "unreadable"] as const)(
+      "never plays a summary without the fare once the meter applies (%s)",
+      async (why) => {
+        const ride = await prepareSilent(why);
+        await sellTaxisBy("meter");
+        expect(
+          await ride.c.direct(presentCall(ride.proposalRef)),
+        ).toMatchObject({
+          outcome: "rejected",
+          ...NEW_PRICE,
+          data: { revalidation_required: true, task_ref: ride.task },
+        });
+        expect(await confirmations(ride.c)).toBe(0);
+        expect(await proposalStatus(ride.proposalRef)).toBe("invalidated");
+        await expectBookedByMeter(ride);
+      },
+    );
+
+    it("refuses the answer when the meter applies after the readback", async () => {
+      const ride = await prepareSilent("another price");
+      const { id } = await present(ride.c, ride.prepared);
+      // The readback is over and stored as such. The caller has not answered.
+      const complete =
+        VoiceConfirmationService.prototype.markProposalReadbackCompleted;
+      const spy = vi
+        .spyOn(
+          VoiceConfirmationService.prototype,
+          "markProposalReadbackCompleted",
+        )
+        .mockImplementation(async function (
+          this: VoiceConfirmationService,
+          ...args
+        ) {
+          spy.mockRestore();
+          const done = await complete.apply(this, args);
+          expect(await stateOf(ride.c, id)).toMatchObject({
+            confirmation: "awaiting_answer",
+            slot: id,
+          });
+          await sellTaxisBy("meter");
+          return done;
+        });
+      await expectRefused(
+        { ...ride, id, heard: "" },
+        await ride.c.answer(ride.proposalRef, id, "confirm"),
+      );
+      await expectBookedByMeter(ride);
+    });
+
+    it("does not repeat a summary without the fare once the meter applies", async () => {
+      const ride = await prepareSilent("another price");
+      const { id } = await present(ride.c, ride.prepared);
+      await sellTaxisBy("meter");
+      expect(await ride.c.direct(presentCall(ride.proposalRef))).toMatchObject({
+        outcome: "rejected",
+        ...NEW_PRICE,
+      });
+      expect(await stateOf(ride.c, id)).toEqual(RETIRED);
+      await expectBookedByMeter(ride);
+    });
+
+    it("does not take an unknown fare for the meter", async () => {
+      const ride = await prepareSilent("unreadable");
+      unreadable();
+      expect(await ride.c.direct(presentCall(ride.proposalRef))).toMatchObject({
+        outcome: "unavailable",
+        suggested_next_actions: ["present_confirmation", "request_handoff"],
+      });
+      expect(await confirmations(ride.c)).toBe(0);
+      expect(await proposalStatus(ride.proposalRef)).toBe("prepared");
+
+      // The catalog is back with another price, so the summary was right.
+      await sellTaxisBy("fixed_fare");
+      const { id } = await present(ride.c, ride.prepared);
+      const made = await ride.c.answer(ride.proposalRef, id, "confirm");
+      expect(made.outcome, JSON.stringify(made)).toBe("ok");
+      expect((await ride.c.counts()).orders).toBe(1);
+    });
+
     it("leaves the question that is open for another request", async () => {
       const c = await h.startCall();
       const other = await c.tool({
@@ -724,10 +885,6 @@ describe.skipIf(!connectionString)(
 
     it("does not take an unreadable catalog for a new price", async () => {
       const { c, proposalRef } = await prepareMeter();
-      const unreadable = () =>
-        vi
-          .spyOn(live.repository, "findRuntimeContext")
-          .mockRejectedValueOnce(new Error("connection lost"));
       unreadable();
       expect(await c.present(proposalRef)).toMatchObject({
         outcome: "unavailable",
@@ -765,14 +922,24 @@ describe.skipIf(!connectionString)(
       expect((await c.counts()).orders).toBe(1);
     });
 
-    it("stores no order for a rejection that lost its place", async () => {
+    it("stores no order for a description that cannot be read whole", async () => {
       for (const said of [
+        "請停中山路口，萬一救護車正在醫院急診室的門口進出，中山路不要停，請繞到醫院後門來接我",
+        "請停在醫院的北門，急診室大門是救護車專用的出入口，輪椅乘客只能從北門的無障礙坡道上車",
+        "請停在中山路口，大門前有很多救護車正在進出而且經常有車併排，務必停在對面超商門口接我",
         "請停中山路正門，隔壁醫院的正門是救護車專用而且經常有車進出，別停正門擋住救護車的通路",
         "請停中山路北門，隔壁醫院的北門是救護車專用而且經常有救護車進出，別停北門請在中山路等我",
         "請停在醫院北門，對面的急診入口是救護車專用而且每天經常有很多救護車快速進出，不要停在那裡",
       ]) {
         const c = await h.startCall();
-        const pickup = await stop(c, "pickup", { entrance_description: said });
+        const pickup = await stop(
+          c,
+          "pickup",
+          { entrance_description: said },
+          undefined,
+          undefined,
+          { curbsideStopAllowed: true, requiresEntranceSelection: true },
+        );
         const dropoff = await stop(c, "dropoff");
         expect(await c.book(pickup.ref, dropoff.ref)).toMatchObject({
           outcome: "needs_input",
@@ -786,9 +953,9 @@ describe.skipIf(!connectionString)(
     it("reads a contradiction, and a refusal creates nothing", async () => {
       const c = await h.startCall();
       const pickup = await stop(c, "pickup", {
-        entrance_description: `${LONG.pickup}，在中正路二百號`,
+        entrance_description: `${LOOKS}，在中正路二百號`,
       });
-      const dropoff = await stop(c, "dropoff", { landmark: LONG.dropoff });
+      const dropoff = await stop(c, "dropoff", { entrance_description: LOOKS });
       const { heard, proposalRef, id } = await present(
         c,
         await c.book(pickup.ref, dropoff.ref),
@@ -886,12 +1053,12 @@ describe.skipIf(!connectionString)(
       const c = await h.startCall();
       const words = "不要停在全家門口那邊的中正路";
       const pickup = await stop(c, "pickup", {
-        entrance_description: `${LONG.pickup}，${words}`,
+        entrance_description: `${LOOKS}，${words}`,
       });
       // Rejects the selected address, with the place first.
       const rejects = "中央路不要停";
       const dropoff = await stop(c, "dropoff", {
-        entrance_description: `${LONG.dropoff}，${rejects}`,
+        entrance_description: `${LOOKS}，${rejects}`,
       });
       const booked = await present(c, await c.book(pickup.ref, dropoff.ref));
       expect(booked.heard).toContain(`${PICKUP}（乘客描述：${words}）`);
@@ -901,10 +1068,10 @@ describe.skipIf(!connectionString)(
       expect(made.outcome, JSON.stringify(made)).toBe("ok");
       const bookingRef = String(made.data.booking_ref);
       expect((await order(c)).pickup.address).toBe(
-        `${PICKUP}（乘客描述：${LONG.pickup}，${words}）`,
+        `${PICKUP}（乘客描述：${LOOKS}，${words}）`,
       );
       expect((await order(c)).dropoff.address).toBe(
-        `${DROPOFF}（乘客描述：${LONG.dropoff}，${rejects}）`,
+        `${DROPOFF}（乘客描述：${LOOKS}，${rejects}）`,
       );
 
       const cancel = await c.tool({

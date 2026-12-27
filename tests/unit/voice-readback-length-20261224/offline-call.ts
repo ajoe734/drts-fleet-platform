@@ -20,6 +20,14 @@ const SID = "44444444-4444-4444-8444-444444444444";
 const SCOPE_ID = "55555555-5555-4555-8555-555555555555";
 export const ORDER_ID = "3f2a9c1b-7d4e-4a52-9b1c-0d6e8f7a1234";
 
+/** How the passenger looks. A readback that is too long may leave out this, and
+ * nothing else that the caller said. */
+export const LOOKS = Array(2)
+  .fill(
+    "乘客穿深紅色外套和黑色長褲，戴白色帽子和黑色眼鏡，背綠色背包和灰色圍巾",
+  )
+  .join("，");
+
 type Row = Record<string, unknown> & {
   locationTaskRef: string;
   taskRef: string;

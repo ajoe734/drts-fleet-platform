@@ -270,21 +270,22 @@ function validSelection(
 
 type StopField = "pickup" | "dropoff";
 
-/** Any sign that the caller rejects or corrects something. Loose on purpose: a
- * false match only keeps more of the caller's words. They come from speech
- * recognition and a model, so simplified characters, Taiwanese and English
- * count as well. */
-const REJECTION =
-  /[不勿沒没錯错莫甭毋嘸唔袂禁拒避免絕绝改才]|(?<!特)[別别]|非(?!常)|無(?!障礙)|无(?!障碍)|除了|[除以之]外|[遠远][離离]|[離离][開开]|\bno(?:t|ne)?\b|n['’]t\b/iu;
-/** 「下雨的話，中山路不要停」, 「中山路不要停，對面可以」: without its other half,
- * the rejection is no longer what the caller said. */
-const CONDITION =
-  /[若倘但才就再先時]|(?<!不)可以|如果|假如|要是|的話|只[有要]|否則|可是|[以之][前後]|[早晚]上/u;
+/** How the passenger looks, as one whole clause: 「我穿紅色外套」. These are the
+ * only words that a readback which is too long may leave out. They name no
+ * place, no condition and no request, and the driver still receives them. */
+const WEARS = "(?:身?穿|戴|背|撐)著?";
+const GARMENT =
+  "(?:一[件頂副個把條雙])?(?:[深淺]?(?:紅|粉紅|橘|黃|綠|藍|紫|黑|白|灰|棕|咖啡)色?的?)?" +
+  "(?:外套|上衣|襯衫|衣服|長褲|短褲|褲子|裙子|洋裝|帽子|眼鏡|圍巾|鞋子|背包|雨傘)";
+const APPEARANCE = new RegExp(
+  `^(?:我|乘客)?${WEARS}${GARMENT}(?:[和跟、]?(?:${WEARS})?${GARMENT})*$`,
+  "u",
+);
 /** The road names that towns in Taiwan share. A road that is neither here nor in
  * the selected address may be a 通路 or a 產業道路, which only the rest of the
  * description can place. */
 const SHARED_ROAD =
-  /^(?:中[正山華央興]|民[生權族主]|自[由強]|三民|大同|仁愛|信義|光復|成功|和平|忠孝|建國|文化|博愛|復興)[東西南北]?[一二三四五六]?(?:路|街|大道)(?:[一二三四五六七八九十]段)?(?:[\d一二三四五六七八九十百]+號)?$/u;
+  /^(?:中[正山華央興]|民[生權族主]|自[由強]|三民|大同|仁愛|信義|光復|成功|和平|忠孝|建國|文化|博愛|復興)[東西南北]?[一二三四五六]?(?:路|街|大道)(?:[一二三四五六七八九十]段)?(?:[\d一二三四五六七八九十百]+號(?:之\d+)?)?$/u;
 const NO_STOP = "(?:不要|不能|不可以?|別|勿|請勿|禁止)";
 const CROWD = "[很太好有多人車排隊擠塞窄]+";
 /** A landmark and where the road is from there: 全家門口, 醫院旁邊那條. The name
@@ -316,40 +317,47 @@ function namesRoads(places: string | undefined, address: string) {
   });
 }
 
-/**
- * Whether a shortened readback may leave out other words of this stop. Without
- * them the caller could hear a rejection of another place, often the chosen
- * one. That is safe only when nothing is rejected, or when each rejection is one
- * of the two sentences above, with the road that it rejects in the same clause.
- * Every other wording is undecided, and so is 「醫院正門，中正路那邊，不要停」.
- * This reads all of the caller's words: a rejection without an address in it is
- * not in `must`.
- */
-function mayShorten({ address, notes }: SpokenStop) {
-  if (!notes.some(({ text }) => REJECTION.test(text))) return true;
-  if (notes.some(({ text }) => CONDITION.test(text))) return false;
-  return notes.every(({ text, must }) => {
-    const kept = must.split("，");
-    return text.split("，").every((clause) => {
-      if (!REJECTION.test(clause)) return true;
-      const said = clause.replace(/^地標：/u, "");
-      const match = REJECTS_ROAD.exec(said) ?? ROAD_REJECTED.exec(said);
-      return (
-        kept.includes(clause) && namesRoads(match?.groups?.places, address)
-      );
-    });
-  });
+/** Whether a clause means the same whatever was said next to it: an address, or
+ * one of the two sentences above. */
+function standsAlone(clause: string, address: string) {
+  if (clause.startsWith("道路：")) return true;
+  const said = clause.replace(/^地標：/u, "");
+  const rejected = REJECTS_ROAD.exec(said) ?? ROAD_REJECTED.exec(said);
+  return namesRoads(
+    rejected
+      ? rejected.groups?.places
+      : said.replace(/^在?(?:\p{Script=Han}{1,3}[市縣區鄉鎮])*/u, ""),
+    address,
+  );
 }
 
-/** Leaves nothing out of a stop that may not be shortened. A trip that does not
- * fit then is refused as too long. */
-function withWholeRejection(stop: SpokenStop): SpokenStop {
-  return mayShorten(stop)
-    ? stop
-    : {
-        ...stop,
-        notes: stop.notes.map((note) => ({ ...note, must: note.text })),
-      };
+/**
+ * Decides which words of a stop a shortened readback may leave out: only how the
+ * passenger looks, and only when every other clause stands alone. Where to stop,
+ * from which side, by which entrance and under which condition cannot be told
+ * from an aside by its wording, so all of that is read. So is everything next to
+ * a clause that is not known here: 「我穿紅色外套，不對，是藍色的」. A trip that does
+ * not fit then is refused as too long, and the caller describes it again. The
+ * lists only allow leaving out. A word that is missing from them is read.
+ */
+function withRequiredWords(stop: SpokenStop): SpokenStop {
+  const clausesOf = (text: string) => text.split("，");
+  const decided = stop.notes
+    .flatMap(({ text }) => clausesOf(text))
+    .every(
+      (clause) => APPEARANCE.test(clause) || standsAlone(clause, stop.address),
+    );
+  return {
+    ...stop,
+    notes: stop.notes.map((note) => ({
+      ...note,
+      must: decided
+        ? clausesOf(note.text)
+            .filter((clause) => !APPEARANCE.test(clause))
+            .join("，")
+        : note.text,
+    })),
+  };
 }
 
 /** What the caller hears for a stop. A row without the spoken form falls back
@@ -362,7 +370,7 @@ function spokenStop(
     | { readback?: SpokenStop }
     | null
     | undefined;
-  if (plan?.readback) return withWholeRejection(plan.readback);
+  if (plan?.readback) return withRequiredWords(plan.readback);
   const address = location?.address as
     | VoiceResolvedLocation["address"]
     | undefined;
@@ -735,12 +743,13 @@ function parseSealedEventPayload(raw: unknown): SealedEventPayload | null {
   };
 }
 
-/** Why a summary that promised the meter can no longer be used. A new price
- * needs a new summary. A service that is no longer sold needs a person. */
+/** Why the summary of an immediate ride can no longer be used. A summary that
+ * does not say how the ride is charged now needs to be replaced. A service that
+ * is no longer sold needs a person. */
 const FARE_REFUSAL = {
-  other: {
+  outdated: {
     errorCode: "PROPOSAL_EXPIRED",
-    message: "計費方式已變動，未建立訂單。請重新準備並確認。",
+    message: "摘要與目前的計費方式不符，未建立訂單。請重新準備並確認。",
     suggestedNextActions: ["prepare_booking"],
     revalidate: true,
   },
@@ -760,6 +769,23 @@ const FARE_REFUSAL = {
     qualificationRejected?: true;
   }
 >;
+
+type FareBasis = "meter" | "other" | "withdrawn";
+
+/** Compares what a summary says about the fare with how the ride is charged now,
+ * in both directions. A summary that says nothing was right for another price,
+ * or was prepared while the price could not be read. It promises nothing, so
+ * only the meter makes it outdated. */
+function fareRefusal(
+  payload: VoiceProposalRecord["payload"],
+  basis: FareBasis,
+) {
+  const saysMeter = payload.fareBasis === "meter";
+  if (saysMeter === (basis === "meter")) return;
+  return FARE_REFUSAL[
+    saysMeter && basis === "withdrawn" ? "withdrawn" : "outdated"
+  ];
+}
 
 class ConfirmedEffectRejectedError extends Error {
   readonly errorCode: VoiceToolErrorCode;
@@ -4673,7 +4699,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       needs.length ? `，需求 ${sayNeeds(needs, brief)}` : "";
     // A replacement has its own two summaries, and its original order may have
     // been charged differently. Only a new booking states its fare here. An
-    // unknown fare is left out rather than promised.
+    // unknown fare is left out rather than promised, and checked again before
+    // the summary is played and before the order.
     const metered =
       !request &&
       (await this.currentFareBasis(
@@ -4788,7 +4815,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     order: Pick<OwnedOrderRecord, "fixedPrice" | "quotedFare">,
     runtimeProfileCode: BookingQualification["runtimeProfileCode"],
     serviceProductCode: BookingQualification["serviceProductCode"],
-  ): "meter" | "other" | "withdrawn" {
+  ): FareBasis {
     const products = this.domain!.products!;
     const product = products.getRuntimeServiceProductByType(serviceProductCode);
     if (!product?.active || product.timing !== "realtime") return "withdrawn";
@@ -4819,7 +4846,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     timingMode: unknown,
     productPreference: string | undefined,
     scope: VoiceResourceScopeRecord | null,
-  ) {
+  ): Promise<FareBasis> {
     const mapping = voiceOrdinaryRuntimeMappingSchema.safeParse(
       scope?.runtimeMapping,
     );
@@ -6569,7 +6596,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       booking?.voiceSessionId === sid &&
       booking.effect === "create_booking" &&
       !isRebook(booking)
-    )
+    ) {
       for (const ref of booking.locationEvidenceRefs)
         if (await this.isReplacedStop(sid, ref))
           return this.rejected(
@@ -6580,10 +6607,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             { revalidation_required: true, task_ref: booking.taskRef },
             ["prepare_booking"],
           );
-    if (
-      booking?.voiceSessionId === sid &&
-      booking.payload?.fareBasis === "meter"
-    ) {
       const refused = await this.refuseStaleFare(booking, context);
       if (refused) return refused;
     }
@@ -6626,11 +6649,11 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
   }
 
   /**
-   * A summary that promises the meter is only played while that is true. Once
-   * the catalog says otherwise, the proposal and its open confirmation are
-   * retired together. A catalog that cannot be read changes nothing: the
-   * summary is neither played nor retired. A change after this check is found
-   * when the caller answers.
+   * The summary of an immediate ride is only played while it agrees with the
+   * catalog about the meter, see fareRefusal. Otherwise the proposal and its
+   * open confirmation are retired together. A catalog that cannot be read
+   * changes nothing: the summary is neither played nor retired. A change after
+   * this check is found when the caller answers.
    */
   private async refuseStaleFare(
     proposal: VoiceProposalRecord,
@@ -6643,7 +6666,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       timing?: { mode?: unknown };
       productPreference?: string;
     };
-    let basis: Awaited<ReturnType<VoiceDomainToolPorts["currentFareBasis"]>>;
+    if (timing?.mode !== "on_demand") return;
+    // Without a catalog no summary states a fare, and no order can be priced.
+    if (!this.domain?.products && !proposal.payload.fareBasis) return;
+    let basis: FareBasis;
     try {
       basis = await this.currentFareBasis(
         timing?.mode,
@@ -6659,7 +6685,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         ["present_confirmation", "request_handoff"],
       );
     }
-    if (basis === "meter") return;
+    const refusal = fareRefusal(proposal.payload, basis);
+    if (!refusal) return;
     const retired = await repo.withTransaction(async (tx) => {
       const session = await repo.findSessionById(sid, tx, true);
       const current = await repo.findProposalByRef(proposal.proposalRef, tx);
@@ -6691,7 +6718,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       return true;
     });
     if (!retired) return;
-    const { errorCode, message, suggestedNextActions } = FARE_REFUSAL[basis];
+    const { errorCode, message, suggestedNextActions } = refusal;
     return this.rejected(
       "present_confirmation",
       errorCode,
@@ -7225,9 +7252,12 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         ? await readCapacity(this.domain, tx)
         : null;
       const metered = payload.fareBasis === "meter";
+      // Only a new immediate ride has a summary that can state the meter.
+      const checksFare =
+        metered || (!rebook && !isScheduled && !!this.domain.products);
       // Another instance can change the price while this one confirms. A change
       // that commits first is read below. A later one waits for this order.
-      if ((rebook || metered) && tx) await lockRebookProducts(tx);
+      if ((rebook || checksFare) && tx) await lockRebookProducts(tx);
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
       let requestedAtIso = nowIso;
@@ -7422,24 +7452,26 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         createdAt: nowIso,
         updatedAt: nowIso,
       };
-      // The caller agreed to the meter, so an order charged in any other way
-      // needs a new summary. The locked catalog is read again and checked
-      // before anything else can run: the service keeps one copy for all calls,
-      // and a slower read that began before the lock can put an old record back.
-      if (metered)
+      // The caller agreed to what the summary says about the fare, so an order
+      // charged in another way needs a new summary. The locked catalog is read
+      // again and checked before anything else can run: the service keeps one
+      // copy for all calls, and a slower read that began before the lock can put
+      // an old record back.
+      if (checksFare) {
         await this.domain.products?.prepareRuntimeProfileServiceProduct(
           qualification.runtimeProfileCode,
           qualification.serviceProductCode,
         );
-      const basis =
-        metered &&
-        this.fareBasisOf(
-          order,
-          qualification.runtimeProfileCode,
-          qualification.serviceProductCode,
+        const refusal = fareRefusal(
+          payload,
+          this.fareBasisOf(
+            order,
+            qualification.runtimeProfileCode,
+            qualification.serviceProductCode,
+          ),
         );
-      if (basis && basis !== "meter")
-        return { ok: false, ...FARE_REFUSAL[basis] };
+        if (refusal) return { ok: false, ...refusal };
+      }
       if (
         rebook &&
         (!this.stillQualified(qualifyResult) ||

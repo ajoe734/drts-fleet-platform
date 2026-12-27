@@ -15,7 +15,7 @@ import {
 } from "../../../apps/api/src/modules/voice-booking/voice-confirmation.service";
 import { encodeAsteriskWavFromPcm16 } from "../../../apps/voice-media-worker/src/server/provider-composition";
 import { DROPOFF, LONG, PICKUP, place, trip, type Stops } from "./fixture";
-import { book, ORDER_ID, startCall } from "./offline-call";
+import { book, LOOKS, ORDER_ID, startCall } from "./offline-call";
 
 /** The paid run was recorded before the summary stated a fare. */
 const RECORDED = `請確認本次即時叫車：上車地點 ${PICKUP}，下車地點 ${DROPOFF}，乘客 1 位。如果資料正確請告訴我確認。`;
@@ -165,24 +165,28 @@ describe("what contradicts the address is always read", () => {
     async (_, clues, heard) => {
       const { readback, driver } = await book(
         trip(
-          clues.entrance_description
-            ? { ...clues, landmark: LONG.pickup }
-            : { ...clues, entrance_description: LONG.pickup },
-          { landmark: LONG.dropoff },
+          {
+            ...clues,
+            entrance_description: [LOOKS, clues.entrance_description]
+              .filter(Boolean)
+              .join("，"),
+          },
+          { entrance_description: LOOKS },
         ),
         SCHEDULED,
       );
       expect(estimateReadbackMs(readback)).toBeLessThanOrEqual(MAX_READBACK_MS);
       expect(readback).toContain(heard);
+      expect(readback).not.toContain("外套");
       expect(readback).toContain("其他描述會交給司機。");
-      expect(driver.pickup).toContain(LONG.pickup);
-      expect(driver.dropoff).toContain(LONG.dropoff);
+      expect(driver.pickup).toContain(LOOKS);
+      expect(driver.dropoff).toContain(LOOKS);
     },
   );
 
   it("finds the contradiction inside a very long description", async () => {
     const { readback } = await book(
-      trip({ entrance_description: `${LONG.pickup}，在中正路二百號` }),
+      trip({ entrance_description: `${LOOKS}，在中正路二百號` }),
     );
     expect(estimateReadbackMs(readback)).toBeLessThanOrEqual(MAX_READBACK_MS);
     expect(readback).toContain("在中正路二百號");
@@ -213,11 +217,40 @@ const WHOLE_CLAUSES = [
   "不要停在全家門口那邊的中正路",
   "我不是在很多人排隊的中正路二百號",
   "不要開進全家旁邊那條很窄的中正路",
-  "在捷運中壢站5號出口的手扶梯旁邊等",
-  "在很大間的家樂福對面的中正路口等車",
   "不要停在全家門口、很多人排隊的中正路",
   // The address is on 中山路, so this contradicts it too.
   "不要停在很多人排隊的中正路、中山路",
+];
+
+/** Where, how or when to stop, and what looks like an aside but may decide it.
+ * None of these can be told from its wording to be unnecessary. */
+const REQUIRED = [
+  // The conditions, entrances and sides of the review of 9e73100599.
+  "請停中山路口",
+  "請停在醫院的北門",
+  "萬一救護車正在急診室門口進出",
+  "請繞到醫院後門來接我",
+  "急診室大門是救護車專用的出入口",
+  "輪椅乘客只能從北門的坡道上車",
+  "大門前有很多救護車正在進出",
+  "務必停在對面超商門口接我",
+  // Others of the same kinds.
+  "在捷運中壢站5號出口的手扶梯旁邊等",
+  "在很大間的家樂福對面的中正路口等車",
+  "除非正門封閉",
+  "看到警衛時請靠右側",
+  "電梯在地下一樓東側",
+  "無障礙坡道旁邊有一個非常大的特別招牌",
+  "大樓旁邊的便利商店門口有很多人在排隊",
+  "我在白色大樓的後面等",
+  "外婆拄拐杖需要扶上車",
+  "帶一隻導盲犬",
+  "到了請先打電話",
+  // Appearance, but as part of a condition or a request.
+  "看到有人穿紅色外套就停",
+  "穿紅色外套的人才是乘客",
+  "请停在后门",
+  "please use the north gate",
 ];
 
 /** The caller rejects the selected address itself, 中山路100號. The place comes
@@ -266,14 +299,73 @@ describe("a shortened note is never cut inside a clause", () => {
       "reads all of %s when shortened",
       async (words) => {
         // Shortened because of the other stop, then because of its own length.
-        for (const entrance_description of [words, `${LONG.pickup}，${words}`])
+        for (const entrance_description of [
+          words,
+          `${LOOKS}，${words}`,
+          `${words}，${LOOKS}`,
+        ])
           expect(
             await heardFor(
-              trip({ entrance_description }, { landmark: LONG.dropoff }),
+              trip({ entrance_description }, { entrance_description: LOOKS }),
             ),
           ).toEqual([words]);
       },
     );
+
+    it.each(REQUIRED)("never leaves out %s", async (words) => {
+      const stops = (entrance_description: string) =>
+        trip(
+          { entrance_description },
+          { entrance_description: LOOKS },
+          { dropoff: "中央路20號" },
+        );
+      const short = "我穿紅色外套";
+      for (const said of [words, `${words}，${short}`, `${short}，${words}`])
+        expect(await heardFor(stops(said))).toEqual([said]);
+      for (const said of [`${words}，${LOOKS}`, `${LOOKS}，${words}`])
+        expect(await prepare(stops(said))).toMatchObject({
+          outcome: "needs_input",
+          data: { reason: "readback_too_long" },
+          suggested_next_actions: ["resolve_location", "request_handoff"],
+        });
+    });
+
+    it("reads every clause of a description, or none of the trip", async () => {
+      let heard = 0;
+      let refused = 0;
+      for (const first of REQUIRED)
+        for (const second of REQUIRED) {
+          if (first === second) continue;
+          const said = `${first}，中山路不要停，${second}`;
+          const result = await prepare(trip({ entrance_description: said }));
+          if (result.outcome === "ok") {
+            const text = String(result.data.authoritative_readback);
+            expect(notesIn(text)).toEqual([said]);
+            expect(text).not.toContain("其他描述會交給司機。");
+            heard++;
+          } else {
+            expect(result.data.reason).toBe("readback_too_long");
+            refused++;
+          }
+        }
+      // Both happen, so neither branch above is empty.
+      expect(heard).toBeGreaterThan(0);
+      expect(refused).toBeGreaterThan(0);
+    });
+
+    it("keeps the side of the road that the caller chose", async () => {
+      const stops = (entrance_description: string) =>
+        trip(
+          { relation: "opposite", entrance_description },
+          { entrance_description: LOOKS },
+          { dropoff: "中央路20號" },
+        );
+      const [said] = await heardFor(stops("我穿紅色外套"));
+      expect(said).toContain("對面");
+      expect((await prepare(stops(LOOKS))).data.reason).toBe(
+        "readback_too_long",
+      );
+    });
 
     // What is rejected is in the other words, or was the address itself. On
     // its own, the negation would reject the place that was read before it.
@@ -429,39 +521,40 @@ describe("a shortened note is never cut inside a clause", () => {
         const heard = (other: string) =>
           trip(
             clues(other),
-            { landmark: LONG.dropoff },
+            { entrance_description: LOOKS },
             { dropoff: "中央路20號" },
           );
-        const short = "旁邊是急診入口";
-        expect(await heardFor(heard(short))).toEqual([
-          said.replace("@", short),
-        ]);
-        expect(await prepare(heard(LONG.pickup))).toMatchObject({
-          outcome: "needs_input",
-          data: { reason: "readback_too_long" },
-          suggested_next_actions: ["resolve_location", "request_handoff"],
-        });
+        for (const short of ["旁邊是急診入口", "我穿紅色外套"])
+          expect(await heardFor(heard(short))).toEqual([
+            said.replace("@", short),
+          ]);
+        for (const long of [LONG.pickup, LOOKS])
+          expect(await prepare(heard(long))).toMatchObject({
+            outcome: "needs_input",
+            data: { reason: "readback_too_long" },
+            suggested_next_actions: ["resolve_location", "request_handoff"],
+          });
       },
     );
 
     it.each([
-      "大樓旁邊的便利商店門口有很多人在排隊",
-      // Nothing is rejected here.
-      "無障礙坡道旁邊有一個非常大的特別招牌",
-    ])("leaves out all of %s", async (entrance_description) => {
+      LOOKS,
+      "我穿著一件淺藍色的襯衫跟牛仔色",
+      "身穿黑色洋裝、戴眼鏡和一頂白帽子，撐黃色雨傘",
+    ])("leaves out %s only when it knows every word", async (said) => {
       expect(
         await heardFor(
-          trip({ entrance_description }, { landmark: LONG.dropoff }),
+          trip({ entrance_description: said }, { entrance_description: LOOKS }),
         ),
-      ).toEqual([]);
+      ).toEqual(said.includes("牛仔色") ? [said] : []);
     });
 
     it("knows a road by the selected address, not by its last word", async () => {
       const said = "松壽路不要停";
       const stops = (pickup: string) =>
         trip(
-          { entrance_description: `${LONG.pickup}，${said}` },
-          { landmark: LONG.dropoff },
+          { entrance_description: `${LOOKS}，${said}` },
+          { entrance_description: LOOKS },
           { pickup },
         );
       expect(await heardFor(stops("臺北市信義區松壽路20號"))).toEqual([said]);
@@ -489,7 +582,7 @@ describe("the readback fits, and never by leaving out a required detail", () => 
     dropoff: "新北市板橋區縣民大道二段七號板橋車站一樓東側大廳",
   };
   const cases = [trip(), trip(undefined, undefined, longer)].flatMap((base) =>
-    [undefined, LONG.pickup, `${LONG.pickup}，在中正路二百號`].flatMap((note) =>
+    [undefined, LOOKS, `${LOOKS}，在中正路二百號`].flatMap((note) =>
       [{}, SCHEDULED].flatMap((when) =>
         [[], ["wheelchair", "child_seat"]].map((needs) => ({
           base,
@@ -511,7 +604,7 @@ describe("the readback fits, and never by leaving out a required detail", () => 
         },
         dropoff: {
           ...base.dropoff,
-          ...(note ? { clues: { landmark: LONG.dropoff } } : {}),
+          ...(note ? { clues: { entrance_description: LOOKS } } : {}),
         },
       };
       const { result, readback, proposals } = await book(stops, {
@@ -687,8 +780,8 @@ describe("changing a booking", () => {
   it("keeps a contradiction and shortens the rest", async () => {
     const result = await change(
       trip(
-        { road_names: ["中正路"], entrance_description: LONG.pickup },
-        { landmark: LONG.dropoff },
+        { road_names: ["中正路"], entrance_description: LOOKS },
+        { entrance_description: LOOKS },
       ),
     );
     const heard = String(result.data.authoritative_readback);
