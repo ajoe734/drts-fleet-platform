@@ -481,6 +481,7 @@ export class PbxGateway extends EventEmitter {
     chunk: Uint8Array,
     onTransmitted?: () => void,
     onDiscarded?: () => void,
+    playbackFence?: PbxPlaybackFence,
   ): void | "queued" {
     const connectionId = this.sessionToConnection.get(sessionId);
     const socket = connectionId
@@ -494,7 +495,7 @@ export class PbxGateway extends EventEmitter {
       onDiscarded?.();
       return "queued";
     }
-    return socket.sendAudio(chunk, onTransmitted, onDiscarded);
+    return socket.sendAudio(chunk, onTransmitted, onDiscarded, playbackFence);
   }
 
   /** UV-NATIVE-002 barge-in: discards this session's locally queued
@@ -1012,7 +1013,7 @@ export class PbxGateway extends EventEmitter {
       const playbackDeadline = AbortSignal.any([deadline, AbortSignal.timeout(12_000)]);
       for (let offset = 0; offset < audio.length; offset += carrier.optimalFrameSize) {
         if (!current()) return;
-        await this.sendCallbackPromptFrame(socket, audio.subarray(offset, offset + carrier.optimalFrameSize), playbackDeadline);
+        await this.sendCallbackPromptFrame(socket, audio.subarray(offset, offset + carrier.optimalFrameSize), playbackDeadline, fence);
       }
       const marker = await socket.awaitPlaybackBoundary(fence, playbackDeadline);
       const observation = await this.controller.observeRecordingNoticeTime(sessionId, carrierLegId, playbackDeadline);
@@ -1050,6 +1051,7 @@ export class PbxGateway extends EventEmitter {
     socket: ExternalMediaSocket,
     frame: Uint8Array,
     signal: AbortSignal,
+    fence?: PbxPlaybackFence,
   ): Promise<void> {
     signal.throwIfAborted();
     await new Promise<void>((resolve, reject) => {
@@ -1060,7 +1062,7 @@ export class PbxGateway extends EventEmitter {
       const abort = () => finish(signal.reason);
       signal.addEventListener("abort", abort, { once: true });
       try {
-        socket.sendAudio(frame, () => finish(), () => finish(new Error("pbx_callback_prompt_frame_discarded")));
+        socket.sendAudio(frame, () => finish(), () => finish(new Error("pbx_callback_prompt_frame_discarded")), fence);
       } catch (error) {
         finish(error);
       }

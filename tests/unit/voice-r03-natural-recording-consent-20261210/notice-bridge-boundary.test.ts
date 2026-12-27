@@ -18,10 +18,20 @@ import { MEDIA_WEBSOCKET_CONNECTION_ID_VAR } from "../../../apps/voice-media-wor
 import { ExternalMediaSocket } from "../../../apps/voice-media-worker/src/pbx/external-media-socket";
 import { PbxGateway } from "../../../apps/voice-media-worker/src/pbx/pbx-gateway";
 import type { PbxWebSocketEvent } from "../../../apps/voice-media-worker/src/pbx/pbx-websocket-transport";
+import type { VoiceMediaOutputFence } from "../../../apps/voice-media-worker/src/media/output-fence";
 import type {
   NativeAudioDuplexSession,
   NativeVoiceDuplexEvent,
+  NativeVoiceTransportEvent,
+  NativeVoiceTransportFactory,
+  NativeVoiceTransportLike,
 } from "../../../apps/voice-media-worker/src/providers/native-voice/duplex-transport";
+import {
+  DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE,
+  OpenAiRealtimeDuplexSession,
+  type OpenAiRealtimeGaServerEvent,
+} from "../../../apps/voice-media-worker/src/providers/native-voice/openai-realtime-duplex-session";
+import { wavToMuLawCarrierFrames } from "../../../apps/voice-media-worker/src/server/native-booking-output";
 import {
   createNativeConfirmationReadbackPlayer,
   createNativeDuplexConfirmationReadbackAudioPlayer,
@@ -3140,4 +3150,607 @@ describe("readback audio players release abandoned playback fences on failure or
       assertRecoveredReframingAndIdle(gateway, media, captureId);
     }
   });
+});
+
+describe("releasePlaybackFence discards queued frames owned by the released fence only", () => {
+  it("drops queued frame 501 once on release, keeps other segments, and preserves physical flush failure reporting", () => {
+    const media = new Wire();
+    let failFlush = false;
+    const origSend = media.send.bind(media);
+    media.send = (data: string | Uint8Array) => {
+      media.sent.push(data);
+      if (failFlush && data === "FLUSH_MEDIA") {
+        throw new Error("simulated transport failure");
+      }
+      void origSend;
+    };
+    const socket = new ExternalMediaSocket(
+      "conn-1",
+      media,
+      {
+        handleExternalMediaTextFrame: (_cid, text) => {
+          if (text.startsWith("MEDIA_START ")) {
+            return {
+              kind: "media_start",
+              sessionId,
+              optimalFrameSize: 160,
+              format: "ulaw",
+            };
+          }
+          if (text === "MEDIA_XOFF") return { kind: "xoff" };
+          if (text === "MEDIA_XON") return { kind: "xon" };
+          return { kind: "rejected", reason: "unexpected" };
+        },
+      },
+      { isConnectionCurrent: () => true },
+    );
+    onTestFinished(() => socket.close());
+    media.receive(
+      `MEDIA_START connection_id:conn-1 channel:${external.name} channel_id:${external.id} format:ulaw optimal_frame_size:160 ptime:20 passthrough:false unbuffered:false`,
+    );
+    socket.startPairedPlayout("ulaw", () => true);
+
+    const fence1 = socket.capturePlaybackFence();
+    const speechFrame = (marker: number) =>
+      new Uint8Array(160).fill(marker).fill(0xaa, 0, 1);
+
+    // Send until readbackMustWait() holds the next fenced frame in the queue.
+    const queuedFrame = speechFrame(0x55);
+    const queuedSent = vi.fn();
+    const queuedDrop = vi.fn();
+    let held = false;
+    for (let i = 0; i < 600; i++) {
+      const status = socket.sendAudio(
+        i === 599 ? queuedFrame : speechFrame(0x11),
+        i === 599 ? queuedSent : undefined,
+        i === 599 ? queuedDrop : undefined,
+        fence1,
+      );
+      if (status === "queued") {
+        held = true;
+        // Re-record callbacks on the first actually held frame.
+        if (i !== 599) {
+          const nextStatus = socket.sendAudio(
+            queuedFrame,
+            queuedSent,
+            queuedDrop,
+            fence1,
+          );
+          expect(nextStatus).toBe("queued");
+        }
+        break;
+      }
+    }
+    expect(held).toBe(true);
+
+    // Queue an untagged other-segment frame behind fence1's queued frame.
+    const otherFrame = speechFrame(0x33);
+    const otherSent = vi.fn();
+    const otherDrop = vi.fn();
+    expect(socket.sendAudio(otherFrame, otherSent, otherDrop)).toBe("queued");
+
+    const mark = media.sent.length;
+    socket.releasePlaybackFence(fence1);
+    const afterRelease = media.sent.slice(mark);
+
+    expect(queuedSent).not.toHaveBeenCalled();
+    expect(queuedDrop).toHaveBeenCalledTimes(1);
+    expect(otherSent).toHaveBeenCalledTimes(1);
+    expect(otherDrop).not.toHaveBeenCalled();
+    expect(
+      afterRelease.some(
+        (x) =>
+          typeof x !== "string" &&
+          x.byteLength === 160 &&
+          Buffer.from(x).equals(queuedFrame),
+      ),
+    ).toBe(false);
+    expect(
+      afterRelease.some(
+        (x) =>
+          typeof x !== "string" &&
+          x.byteLength === 160 &&
+          Buffer.from(x).equals(otherFrame),
+      ),
+    ).toBe(true);
+    expect(afterRelease).not.toContain("FLUSH_MEDIA");
+
+    // Late write with released fence or forged copy is discarded once without touching wire.
+    const lateMark = media.sent.length;
+    const lateDrop = vi.fn();
+    const forgedDrop = vi.fn();
+    expect(socket.sendAudio(queuedFrame, vi.fn(), lateDrop, fence1)).toBe(
+      "queued",
+    );
+    expect(
+      socket.sendAudio(queuedFrame, vi.fn(), forgedDrop, { ...fence1 }),
+    ).toBe("queued");
+    expect(lateDrop).toHaveBeenCalledTimes(1);
+    expect(forgedDrop).toHaveBeenCalledTimes(1);
+    expect(media.sent.slice(lateMark)).toEqual([]);
+
+    // Subsequent physical flush still sends FLUSH_MEDIA (and throws on failure)
+    // without double-settling fence1's already-discarded frame.
+    failFlush = true;
+    const flushMark = media.sent.length;
+    expect(() => socket.flush()).toThrow("simulated transport failure");
+    expect(media.sent.slice(flushMark)).toContain("FLUSH_MEDIA");
+    expect(queuedDrop).toHaveBeenCalledTimes(1);
+  });
+
+  it("discards fenced queued frames under MEDIA_XOFF without emitting wire frames and preserves untagged audio for MEDIA_XON", async () => {
+    const { gateway, media } = await pairedGateway();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+
+    const fence = gateway.capturePlaybackFence(sessionId);
+    media.receive("MEDIA_XOFF");
+
+    const fencedFrame = new Uint8Array(160).fill(0x44);
+    const fencedSent = vi.fn();
+    const fencedDrop = vi.fn();
+    expect(
+      gateway.sendAudio(sessionId, fencedFrame, fencedSent, fencedDrop, fence),
+    ).toBe("queued");
+
+    const otherFrame = new Uint8Array(160).fill(0x22);
+    const otherSent = vi.fn();
+    const otherDrop = vi.fn();
+    expect(
+      gateway.sendAudio(sessionId, otherFrame, otherSent, otherDrop),
+    ).toBe("queued");
+
+    media.sent.length = 0;
+    // Note: MEDIA_XOFF already cleared playbackCapture, so releasePlaybackFence
+    // must still evict fence's queued frame while emitting nothing under XOFF.
+    gateway.releasePlaybackFence(sessionId, fence);
+    expect(fencedSent).not.toHaveBeenCalled();
+    expect(fencedDrop).toHaveBeenCalledTimes(1);
+    expect(otherSent).not.toHaveBeenCalled();
+    expect(otherDrop).not.toHaveBeenCalled();
+    expect(media.sent).toEqual([]);
+
+    media.receive("MEDIA_XON");
+    expect(fencedSent).not.toHaveBeenCalled();
+    expect(fencedDrop).toHaveBeenCalledTimes(1);
+    expect(otherSent).toHaveBeenCalledTimes(1);
+    expect(otherDrop).not.toHaveBeenCalled();
+    const speech = media.sent.filter(
+      (x): x is Uint8Array => typeof x !== "string" && x[0] !== 0xff,
+    );
+    expect(speech).toHaveLength(1);
+    expect(Buffer.from(speech[0]!)).toEqual(Buffer.from(otherFrame));
+  });
+
+  it("preserves a newer fence's queued frames when late cleanup releases an older fence", () => {
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "performance"],
+    });
+    onTestFinished(() => vi.useRealTimers());
+
+    const media = new Wire();
+    const socket = new ExternalMediaSocket(
+      "conn-1",
+      media,
+      {
+        handleExternalMediaTextFrame: (_cid, text) => {
+          if (text.startsWith("MEDIA_START ")) {
+            return {
+              kind: "media_start",
+              sessionId,
+              optimalFrameSize: 160,
+              format: "ulaw",
+            };
+          }
+          if (text === "MEDIA_XOFF") return { kind: "xoff" };
+          if (text === "MEDIA_XON") return { kind: "xon" };
+          return { kind: "rejected", reason: "unexpected" };
+        },
+      },
+      { isConnectionCurrent: () => true },
+    );
+    onTestFinished(() => socket.close());
+    media.receive(
+      `MEDIA_START connection_id:conn-1 channel:${external.name} channel_id:${external.id} format:ulaw optimal_frame_size:160 ptime:20 passthrough:false unbuffered:false`,
+    );
+
+    const fence1 = socket.capturePlaybackFence();
+    const fence2 = socket.capturePlaybackFence();
+    const f2Frame = new Uint8Array(160).fill(0x66);
+    const f2Sent = vi.fn();
+    const f2Drop = vi.fn();
+
+    // Fill until readbackMustWait() holds a frame owned by fence2.
+    let held = false;
+    for (let i = 0; i < 600; i++) {
+      const status = socket.sendAudio(
+        new Uint8Array(160).fill(0x11),
+        undefined,
+        undefined,
+        fence2,
+      );
+      if (status === "queued") {
+        held = true;
+        break;
+      }
+    }
+    expect(held).toBe(true);
+    expect(socket.sendAudio(f2Frame, f2Sent, f2Drop, fence2)).toBe("queued");
+
+    // Releasing superseded fence1 or a forged copy of fence2 must not touch fence2.
+    socket.releasePlaybackFence(fence1);
+    socket.releasePlaybackFence({ ...fence2 });
+    expect(socket.isPlaybackFenceCurrent(fence2)).toBe(true);
+    expect(f2Drop).not.toHaveBeenCalled();
+
+    // Once the readback refill timer runs, fence2's queued frame transmits normally.
+    vi.advanceTimersByTime(2_000);
+    expect(f2Sent).toHaveBeenCalledTimes(1);
+    expect(f2Drop).not.toHaveBeenCalled();
+  });
+});
+
+class ReadbackFakeTransport implements NativeVoiceTransportLike {
+  static readonly CONNECTING = 0;
+  static readonly OPEN = 1;
+  static readonly CLOSED = 3;
+
+  readyState: number = ReadbackFakeTransport.CONNECTING;
+  readonly sent: Array<Uint8Array | string> = [];
+  private readonly listeners: Record<
+    string,
+    Array<(event: NativeVoiceTransportEvent) => void>
+  > = {};
+  private readonly buffered: Record<string, NativeVoiceTransportEvent[]> = {};
+
+  constructor(
+    readonly url: string,
+    readonly headers: Readonly<Record<string, string>>,
+  ) {}
+
+  send(data: Uint8Array | string): void {
+    if (this.readyState !== ReadbackFakeTransport.OPEN) {
+      throw new Error(
+        `Cannot send: transport is not OPEN (readyState=${this.readyState}).`,
+      );
+    }
+    this.sent.push(data);
+  }
+
+  close(): void {
+    if (this.readyState === ReadbackFakeTransport.CLOSED) return;
+    this.readyState = ReadbackFakeTransport.CLOSED;
+    this.fire("close", {});
+  }
+
+  addEventListener(
+    type: "open" | "message" | "close" | "error",
+    listener: (event: NativeVoiceTransportEvent) => void,
+  ): void {
+    (this.listeners[type] ??= []).push(listener);
+    const queued = this.buffered[type];
+    if (queued?.length) {
+      this.buffered[type] = [];
+      for (const event of queued) listener(event);
+    }
+  }
+
+  open(): void {
+    this.readyState = ReadbackFakeTransport.OPEN;
+    this.fire("open", {});
+  }
+
+  serverEvent(event: OpenAiRealtimeGaServerEvent): void {
+    this.fire("message", { data: JSON.stringify(event) });
+  }
+
+  fire(type: string, event: NativeVoiceTransportEvent): void {
+    const list = this.listeners[type];
+    if (list?.length) {
+      for (const listener of list) listener(event);
+    } else {
+      (this.buffered[type] ??= []).push(event);
+    }
+  }
+
+  sentClientEvents(): Array<Record<string, unknown>> {
+    return this.sent.map((entry) =>
+      JSON.parse(
+        typeof entry === "string" ? entry : Buffer.from(entry).toString("utf8"),
+      ),
+    );
+  }
+}
+
+describe("long confirmation readback barge-in sends zero stale queued bytes for both players", () => {
+  const cases = (["duplex", "wav"] as const).flatMap((mode) =>
+    (
+      [
+        [100, false, false],
+        [600, true, false],
+        [600, false, false],
+        [1200, false, false],
+        [600, false, true],
+      ] as const
+    ).map(([frameCount, xoff, failFlush]) => ({
+      mode,
+      frameCount,
+      xoff,
+      failFlush,
+    })),
+  );
+
+  it.each(cases)(
+    "mode=$mode frames=$frameCount xoff=$xoff failFlush=$failFlush",
+    async ({ mode, frameCount, xoff, failFlush }) => {
+      const waitFor = (ms: number) =>
+        new Promise<void>((resolve) => setTimeout(resolve, ms));
+      const until = async (predicate: () => boolean) => {
+        for (let i = 0; i < 100 && !predicate(); i++) await waitFor(5);
+        expect(predicate()).toBe(true);
+      };
+
+      const sentRecords: Array<{
+        data: string | Uint8Array;
+        aborted: boolean | undefined;
+      }> = [];
+      let readbackSignal: AbortSignal | undefined;
+      let shouldFailFlush = false;
+      const media = new Wire();
+      media.send = (data: string | Uint8Array) => {
+        sentRecords.push({ data, aborted: readbackSignal?.aborted });
+        media.sent.push(data);
+        if (shouldFailFlush && data === "FLUSH_MEDIA") {
+          throw new Error("simulated transport failure");
+        }
+      };
+
+      const gateway = setupGateway(
+        media,
+        async () => undefined,
+        async () => ({ close: () => undefined }),
+      );
+      const transports: ReadbackFakeTransport[] = [];
+      const createDuplexSession = (
+        _sid: string,
+        fence: VoiceMediaOutputFence,
+      ) => {
+        const transportFactory: NativeVoiceTransportFactory = (
+          url,
+          headers,
+        ) => {
+          const transport = new ReadbackFakeTransport(url, headers);
+          transports.push(transport);
+          return transport;
+        };
+        return new OpenAiRealtimeDuplexSession(
+          transportFactory,
+          "wss://api.openai.test/v1/realtime?model=test",
+          "test-token",
+          DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE,
+          { fence },
+        );
+      };
+
+      const acks: string[] = [];
+      const voiceApiClient = {
+        getSession: async () => ({ session: { ...scope, mode: "active" } }),
+        issueCapability: async () => ({ token: "fixture" }),
+        executeToolCall: async (
+          _id: string,
+          _token: string,
+          req: { trustedContext: { executionRef: string } },
+        ) => ({
+          tool: "present_confirmation",
+          outcome: "ok",
+          data: {
+            proposal_ref: "prop_wire_1",
+            confirmation_id: "confirm-fixture",
+            readback_playback_id: "rb1",
+            authoritative_readback: "行程摘要",
+            confirmation_state: "readback_playing",
+          },
+          correlation_ref: req.trustedContext.executionRef,
+        }),
+        markConfirmationReadbackCompleted: async (
+          id: string,
+          _token: string,
+          confirmationId: string,
+          input: Record<string, unknown>,
+        ) => {
+          acks.push(id);
+          return { armed: true, confirmationId, ...input };
+        },
+      };
+
+      const bytes = frameCount * 160;
+      const wav = makeValidAsteriskWav(bytes);
+      const frames = wavToMuLawCarrierFrames(wav)!;
+      expect(frames.length).toBe(frameCount);
+
+      const playAudio =
+        mode === "duplex"
+          ? createNativeDuplexConfirmationReadbackAudioPlayer(
+              gateway,
+              createDuplexSession,
+            )
+          : createPbxConfirmationReadbackAudioPlayer(
+              gateway,
+              async () => wav,
+            );
+      const play = createNativeConfirmationReadbackPlayer({
+        voiceApiClient: voiceApiClient as never,
+        playAudio,
+      });
+      const bridge = attachNativeVoiceCallBridge(gateway, {
+        decision: { enabled: true, reason: "" },
+        createDuplexSession,
+        executeToolCall: createNativeToolCallExecutor(voiceApiClient as never),
+        playConfirmationReadback: (id, result, signal, meta) => {
+          readbackSignal = signal;
+          return play(id, result, signal, meta);
+        },
+      });
+      try {
+        await gateway.controller.handleEvent({
+          ...carrier,
+          type: "StasisStart",
+          args: ["100", "200"],
+        });
+        await gateway.controller.handleEvent({
+          type: "StasisStart",
+          application: carrier.application,
+          args: [sessionId],
+          channel: external,
+        });
+        media.receive(
+          `MEDIA_START connection_id:conn-1 channel:${external.name} channel_id:${external.id} format:ulaw optimal_frame_size:160 ptime:20 passthrough:false unbuffered:false`,
+        );
+        const provider = transports[0]!;
+        provider.open();
+        await Promise.resolve();
+        provider.serverEvent({
+          event_id: "evt-ready",
+          type: "session.created",
+          session: { type: "realtime", id: "simulated" },
+        });
+        await gateway.activateAuthorizedRecording(sessionId, "consented");
+        expect(
+          gateway.controller.bookingPlaybackContext(sessionId)?.captureId,
+        ).toBeTruthy();
+
+        const fence = gateway.capturePlaybackFence(sessionId);
+        gateway.sendAudio(sessionId, noticeAudio);
+        const pending = gateway.awaitPlaybackBoundary(
+          sessionId,
+          fence,
+          new AbortController().signal,
+        );
+        const marker = String(sentRecords.at(-1)!.data).split(" ")[1];
+        await waitFor(180);
+        media.receive(`MEDIA_BUFFERING_COMPLETED ${marker}`);
+        await pending;
+        expect(gateway.isRecordingNoticeCurrent(sessionId, fence)).toBe(true);
+
+        const start = sentRecords.length;
+        const capture =
+          gateway.controller.bookingPlaybackContext(sessionId)?.captureId;
+        const done = (
+          wire: ReadbackFakeTransport,
+          id: string,
+          status: "completed" | "failed" = "completed",
+        ) =>
+          wire.serverEvent({
+            type: "response.done",
+            event_id: `end-${id}`,
+            response: { id, status },
+          });
+        provider.serverEvent({
+          event_id: "evt_resp_created_resp_call_1",
+          type: "response.created",
+          response: { id: "resp_call_1", status: "in_progress" },
+        });
+        provider.serverEvent({
+          type: "response.function_call_arguments.done",
+          event_id: "evt-present",
+          response_id: "resp_call_1",
+          item_id: "item_fc_1",
+          call_id: "call_present_1",
+          name: "present_confirmation",
+          arguments: JSON.stringify({ proposal_ref: "prop_wire_1" }),
+        });
+        done(provider, "resp_call_1");
+
+        if (mode === "duplex") {
+          await until(() => transports.length === 2);
+          const isolated = transports[1]!;
+          isolated.open();
+          await Promise.resolve();
+          isolated.serverEvent({
+            event_id: "ready2",
+            type: "session.created",
+            session: { type: "realtime", id: "isolated" },
+          });
+          await until(() =>
+            isolated.sentClientEvents().some((x) => x.type === "response.create"),
+          );
+          isolated.serverEvent({
+            event_id: "evt_resp_created_resp_readback",
+            type: "response.created",
+            response: { id: "resp_readback", status: "in_progress" },
+          });
+          for (let i = 0; i < frames.length; i += 10) {
+            isolated.serverEvent({
+              event_id: `rb-delta-${i}`,
+              type: "response.output_audio.delta",
+              response_id: "resp_readback",
+              item_id: "item-reading",
+              output_index: 0,
+              content_index: 0,
+              delta: Buffer.concat(frames.slice(i, i + 10)).toString("base64"),
+            });
+          }
+          done(isolated, "resp_readback");
+        }
+
+        const isSpeech = (x: { data: string | Uint8Array }) =>
+          typeof x.data !== "string" && x.data.some((b) => b !== 0xff);
+        const speech = () => sentRecords.slice(start).filter(isSpeech);
+        await until(() => speech().length > 0);
+        const before = speech().length;
+        const stopped = sentRecords
+          .slice(start)
+          .some(
+            (x) =>
+              typeof x.data === "string" &&
+              x.data.startsWith("STOP_MEDIA_BUFFERING "),
+          );
+        expect(stopped).toBe(before === frames.length);
+        expect(
+          speech().every(
+            (x, i) => !x.aborted && Buffer.from(x.data).equals(frames[i]!),
+          ),
+        ).toBe(true);
+
+        const routeFence = bridge.get(sessionId)?.fence;
+        expect(routeFence).toBeDefined();
+        const clearSpy = vi.spyOn(routeFence!, "localClear");
+
+        if (xoff) media.receive("MEDIA_XOFF");
+        const mark = sentRecords.length;
+        shouldFailFlush = failFlush;
+        media.receive(Uint8Array.from({ length: 160 }, (_, i) => (i % 2 ? 0 : 128)));
+        if (xoff) media.receive("MEDIA_XON");
+        await waitFor(60);
+
+        const wire = sentRecords.slice(mark);
+        const stale = wire.filter(isSpeech);
+        const interrupted = provider
+          .sentClientEvents()
+          .some((x) => JSON.stringify(x).includes("confirmation_readback_interrupted"));
+
+        expect(interrupted).toBe(true);
+        expect(acks).toEqual([]);
+        expect(stale).toEqual([]);
+        expect(wire.filter((x) => x.aborted === true && isSpeech(x))).toEqual(
+          [],
+        );
+        expect(wire.findIndex((x) => x.data === "FLUSH_MEDIA")).toBe(0);
+        expect(gateway.getOutboundFrameLayout(sessionId)).toEqual({
+          frameSize: 160,
+          pendingTailBytes: 0,
+        });
+        expect(
+          gateway.controller.bookingPlaybackContext(sessionId)?.captureId,
+        ).toBe(capture);
+        expect(clearSpy).toHaveBeenCalled();
+        expect(clearSpy.mock.results[0]?.value.result).toBe(
+          failFlush ? "unknown" : "cleared",
+        );
+        shouldFailFlush = false;
+      } finally {
+        bridge.close();
+        gateway.stop();
+      }
+    },
+  );
 });

@@ -331,9 +331,10 @@ async function sendCarrierFrame(
   frame: Uint8Array,
   signal: AbortSignal,
   onTransmitted?: (frame: Uint8Array) => void,
+  fence?: PbxPlaybackFence,
 ): Promise<boolean> {
   if (signal.aborted) return false;
-  return await new Promise<boolean>((resolve) => {
+  return await new Promise<boolean>((resolve, reject) => {
     let settled = false;
     const finish = (ok: boolean) => {
       if (settled) return;
@@ -353,12 +354,23 @@ async function sendCarrierFrame(
     };
     const onAbort = () => finish(false);
     signal.addEventListener("abort", onAbort, { once: true });
-    const status = pbxGateway.sendAudio(
-      sessionId,
-      frame,
-      () => finish(true),
-      () => finish(false),
-    );
+    let status: void | "queued";
+    try {
+      status = pbxGateway.sendAudio(
+        sessionId,
+        frame,
+        () => finish(true),
+        () => finish(false),
+        fence,
+      );
+    } catch (error) {
+      if (!settled) {
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+      }
+      reject(error);
+      return;
+    }
     if (status !== "queued") {
       finish(true);
     }
@@ -521,6 +533,7 @@ export function createPbxConfirmationReadbackAudioPlayer(
           frame,
           signal,
           onTransmitted,
+          fence,
         );
         if (!sent) return false;
       }
@@ -818,6 +831,7 @@ export function createNativeDuplexConfirmationReadbackAudioPlayer(
           frame,
           signal,
           onTransmitted,
+          fence,
         );
         if (!sent) return false;
       }

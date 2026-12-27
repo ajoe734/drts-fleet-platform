@@ -78,6 +78,8 @@ interface QueuedAudio {
   onDiscarded?: () => void;
   /** A marker, not audio: ends the response audio queued before it. */
   segmentEnd?: "complete" | "discard";
+  /** Controlled playback fence that owns this queued frame, if any. */
+  playbackFence?: PbxPlaybackFence;
 }
 
 /**
@@ -299,8 +301,13 @@ export class ExternalMediaSocket {
     chunk: Uint8Array,
     onTransmitted?: () => void,
     onDiscarded?: () => void,
+    playbackFence?: PbxPlaybackFence,
   ): void | "queued" {
     if (!this.ensureConnectionCurrent()) {
+      onDiscarded?.();
+      return "queued";
+    }
+    if (playbackFence && this.playbackCapture?.fence !== playbackFence) {
       onDiscarded?.();
       return "queued";
     }
@@ -313,6 +320,7 @@ export class ExternalMediaSocket {
       sent: false,
       ...(onTransmitted ? { onTransmitted } : {}),
       ...(onDiscarded ? { onDiscarded } : {}),
+      ...(playbackFence ? { playbackFence } : {}),
     };
     this.queue.push(entry);
     this.flushQueue();
@@ -663,14 +671,36 @@ export class ExternalMediaSocket {
     return fence;
   }
 
+  private discardQueuedFenceEntries(fence: PbxPlaybackFence): QueuedAudio[] {
+    const discarded: QueuedAudio[] = [];
+    let kept = 0;
+    for (const entry of this.queue) {
+      if (entry.playbackFence === fence) {
+        discarded.push(entry);
+      } else {
+        this.queue[kept++] = entry;
+      }
+    }
+    this.queue.length = kept;
+    return discarded;
+  }
+
   /** Revokes an uncompleted playback reservation for `fence` only.
    * Late cleanup for an already-settled, invalidated, or superseded fence is
    * a no-op so it can never disrupt a newer readback or the paired playout
    * clock on this leg. */
   releasePlaybackFence(fence: PbxPlaybackFence): void {
+    const discarded = this.discardQueuedFenceEntries(fence);
     const capture = this.playbackCapture;
-    if (!capture || capture.fence !== fence) return;
-    if (!this.ensureConnectionCurrent()) return;
+    const ownsCapture = Boolean(capture && capture.fence === fence);
+    if (!ownsCapture) {
+      for (const entry of discarded) settle(entry, false);
+      return;
+    }
+    if (!this.ensureConnectionCurrent()) {
+      for (const entry of discarded) settle(entry, false);
+      return;
+    }
     this.playbackGeneration++;
     delete this.playbackCapture;
     clearTimeout(this.readbackTimer);
@@ -678,6 +708,7 @@ export class ExternalMediaSocket {
     this.pendingBoundary?.finish(
       new Error("pbx_playback_boundary_invalidated"),
     );
+    for (const entry of discarded) settle(entry, false);
     if (this.ready && !this.paused && this.ensureConnectionCurrent()) {
       if (this.queue.length) {
         try {
@@ -876,7 +907,16 @@ export class ExternalMediaSocket {
     while (this.ready && !this.paused) {
       if (!this.ensureConnectionCurrent()) return;
       const entry = this.queue[0];
-      if (!entry || this.readbackMustWait()) return;
+      if (!entry) return;
+      if (
+        entry.playbackFence &&
+        this.playbackCapture?.fence !== entry.playbackFence
+      ) {
+        this.queue.shift();
+        settle(entry, false);
+        continue;
+      }
+      if (this.readbackMustWait()) return;
       this.queue.shift();
       if (entry.segmentEnd) {
         this.endAudioSegmentNow(entry.segmentEnd);
