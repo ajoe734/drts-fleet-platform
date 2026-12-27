@@ -1,20 +1,35 @@
 import { EventEmitter } from "node:events";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   PLATFORM_CODE_LINE_TAXI,
   type ForwardedOrderRecord,
 } from "@drts/contracts";
+import { EventEmitter2 } from "../../../apps/api/node_modules/eventemitter2";
 import type { BootstrapRequestIdentity } from "../../../apps/api/src/common/auth";
 import type { DatabaseService } from "../../../apps/api/src/common/db";
 import { OpsDispatchEventsService } from "../../../apps/api/src/common/ops-dispatch-events.service";
 import { AuditNotificationService } from "../../../apps/api/src/modules/audit-notification/audit-notification.service";
+import { CallcenterService } from "../../../apps/api/src/modules/callcenter/callcenter.service";
 import { DriverProfileService } from "../../../apps/api/src/modules/driver-profile/driver-profile.service";
+import { DriverSettingsService } from "../../../apps/api/src/modules/driver-settings/driver-settings.service";
 import { ForwarderController } from "../../../apps/api/src/modules/forwarder/forwarder.controller";
-import { ForwarderRepository } from "../../../apps/api/src/modules/forwarder/forwarder.repository";
+import {
+  blocksOwnedAcceptance,
+  ForwarderRepository,
+  lockAndCheckForwardedTrip,
+} from "../../../apps/api/src/modules/forwarder/forwarder.repository";
 import { ForwarderService } from "../../../apps/api/src/modules/forwarder/forwarder.service";
 import { SandboxAdapter } from "../../../apps/api/src/modules/forwarder/sandbox.adapter";
 import { FORWARDER_SANDBOX_FIXTURES as f } from "../../../apps/api/src/modules/forwarder/sandbox.fixtures";
+import { OwnedMobilityTaskEventsService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility-task-events.service";
+import { OwnedMobilityService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
+import { PlatformPresenceService } from "../../../apps/api/src/modules/platform-presence/platform-presence.service";
 import { RegulatoryRegistryService } from "../../../apps/api/src/modules/regulatory-registry/regulatory-registry.service";
+import { ShiftAttendanceService } from "../../../apps/api/src/modules/shift-attendance/shift-attendance.service";
+import {
+  createEnterpriseFareRepositoryStub,
+  createEnterpriseGeoServiceStub,
+} from "../enterprise-booking-quote-from-pricing-20261209/fare-geo-fixture";
 
 const driverId = "drv-demo-001";
 const confirm = {
@@ -5687,6 +5702,759 @@ describe("C034 ordered platform outcomes in a forwarded offer", () => {
         nextReq("ud-conf"),
       );
       expect(db.readDurable(idDual)?.acceptedDriverId).toBeNull();
+    }
+  });
+});
+
+describe("unified effective forwarded occupancy (Round 10)", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+  });
+
+  const driver2 = "drv-demo-004";
+  const pickup = { address: "Test pickup", lat: 24.25, lng: 120.52 };
+  const fixedNow = "2026-12-27T12:00:00.000Z";
+
+  async function createOwnedAcceptanceFixture(
+    options: {
+      distanceKm?: number | null;
+      autoAccept?: boolean;
+    } = {},
+  ) {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(fixedNow));
+    vi.stubEnv("DRTS_OWNED_AUTO_ACCEPT_ALLOWED", "true");
+
+    const events = new EventEmitter2();
+    const audit = new AuditNotificationService();
+    const dispatchEvents = new OpsDispatchEventsService(events);
+    const profiles = new DriverProfileService(audit);
+    const registry = new RegulatoryRegistryService(
+      dispatchEvents,
+      audit,
+      profiles,
+    );
+    const settings = new DriverSettingsService(audit);
+    const presence = new PlatformPresenceService();
+    const shifts = new ShiftAttendanceService(audit);
+    const adapter = new SandboxAdapter();
+    const forwarder = new ForwarderService(registry, audit, [adapter]);
+    const args: ConstructorParameters<typeof OwnedMobilityService> = [
+      registry,
+      audit,
+      new CallcenterService(audit),
+      new OwnedMobilityTaskEventsService(events),
+      dispatchEvents,
+    ];
+    args[18] = presence;
+    args[24] = createEnterpriseGeoServiceStub();
+    args[25] = createEnterpriseFareRepositoryStub();
+    args[28] = settings;
+    args[29] = shifts;
+    args[30] = forwarder;
+    const mobility = new OwnedMobilityService(...args);
+
+    const distanceKm = options.distanceKm ?? 2;
+    if (options.autoAccept) {
+      profiles.recordDeviceBinding(driverId, {
+        bindingId: "binding-r10",
+        deviceId: "driver-phone-r10",
+        deviceLabel: null,
+        status: "active",
+        issuedAt: fixedNow,
+        refreshedAt: fixedNow,
+        revokedAt: null,
+      });
+      await shifts.clockIn({ driverId, vehicleId: "veh-demo-001" });
+      await registry.recordDriverLocationBatch({
+        items: [
+          {
+            eventId: "6c21077f-b086-473d-8bce-a4fd85c18499",
+            driverId,
+            deviceId: "driver-phone-r10",
+            vehicleId: "veh-demo-001",
+            taskId: null,
+            sequenceNo: 1,
+            recordedAt: fixedNow,
+            lat: pickup.lat,
+            lng: pickup.lng,
+            accuracyM: 10,
+            workState: "available",
+            appState: "foreground",
+            transportMode: "foreground",
+            networkType: "unknown",
+          },
+        ],
+      });
+      await settings.updateSettings(driverId, {
+        autoAcceptByPlatform: { owned: true },
+      });
+    } else if (distanceKm !== null) {
+      await registry.recordDriverLocation({
+        driverId,
+        lat: pickup.lat + (distanceKm / 6371) * (180 / Math.PI),
+        lng: pickup.lng,
+        accuracyM: 10,
+      });
+    }
+
+    const { orderId } = await mobility.createPassengerOrder({
+      pickup,
+      dropoff: { address: "Test destination", lat: 24.27, lng: 120.55 },
+      passenger: { name: "Probe rider", phone: "0900000000" },
+    });
+
+    const createManualPendingTask = async () => {
+      const { dispatchJobId } = await mobility.dispatchOrder(orderId, {
+        mode: "auto",
+      });
+      await settings.updateSettings(driverId, {
+        maxAcceptRadius: 1,
+        autoAcceptByPlatform: { owned: true },
+      });
+      const [pair] = await mobility.listDispatchCandidates(dispatchJobId);
+      const { taskId } = await mobility.assignDispatch({
+        dispatchJobId,
+        driverId,
+        vehicleId: pair!.vehicleId,
+      });
+      expect(mobility.getDriverTask(taskId).status).toBe("pending_acceptance");
+      return taskId;
+    };
+
+    const createForwarded = async (
+      tag: string,
+      candidates = [driverId, driver2],
+    ) => {
+      const { mirrorOrderId } = await forwarder.ingestExternalOrder({
+        ...f.inboundOrder,
+        externalOrderId: `R10-${tag}-${Date.now()}`,
+        payload: {
+          ...f.inboundOrder.payload,
+          serviceBucket: "business_dispatch",
+        },
+      });
+      await forwarder.broadcastOrder(mirrorOrderId, {
+        candidateDriverIds: candidates,
+      });
+      return mirrorOrderId;
+    };
+
+    return {
+      mobility,
+      forwarder,
+      adapter,
+      orderId,
+      createManualPendingTask,
+      createForwarded,
+    };
+  }
+
+  function createSharedOccupancyDb() {
+    const table = new Map<string, ForwardedOrderRecord>();
+    const query = vi.fn(
+      async (
+        text: string,
+        values?: readonly unknown[],
+      ): Promise<{ rows: unknown[]; rowCount: number }> => {
+        if (text.trimStart().startsWith("SELECT pg_advisory_xact_lock")) {
+          return { rows: [], rowCount: 1 };
+        }
+        if (!text.includes("ops.phase1_forwarded_orders")) {
+          return { rows: [], rowCount: 0 };
+        }
+        if (text.includes("INSERT")) {
+          const [mirrorOrderId, , , , , , recordJson] = values as unknown[];
+          table.set(
+            String(mirrorOrderId),
+            JSON.parse(String(recordJson)) as ForwardedOrderRecord,
+          );
+          return { rows: [], rowCount: 1 };
+        }
+        if (text.includes("UPDATE") && text.includes("'state', 'dispatched'")) {
+          const [
+            mirrorOrderId,
+            instanceId,
+            offerEpoch,
+            driverIdVal,
+            claimId,
+            dispatchedAt,
+          ] = values as [string, string, number, string, string, string];
+          const existing = table.get(String(mirrorOrderId));
+          const claim = existing?.acceptRelayClaims?.[driverIdVal];
+          if (
+            existing &&
+            existing.status === "broadcasted" &&
+            claim &&
+            claim.instanceId === instanceId &&
+            Number(claim.offerEpoch) === Number(offerEpoch) &&
+            claim.driverId === driverIdVal &&
+            claim.claimId === claimId &&
+            (claim.state ?? "claimed") !== "dispatched"
+          ) {
+            const updated = structuredClone(existing);
+            updated.acceptRelayClaims = {
+              ...(updated.acceptRelayClaims ?? {}),
+              [driverIdVal]: { ...claim, state: "dispatched", dispatchedAt },
+            };
+            table.set(String(mirrorOrderId), updated);
+            return {
+              rows: [{ record: structuredClone(updated) }],
+              rowCount: 1,
+            };
+          }
+          return { rows: [], rowCount: 0 };
+        }
+        if (text.includes("UPDATE") && text.includes("acceptRelayClaims")) {
+          const [mirrorOrderId, claimJson, , driverIdVal] = values as [
+            string,
+            string,
+            number,
+            string,
+          ];
+          const existing = table.get(String(mirrorOrderId));
+          if (existing && existing.status === "broadcasted") {
+            const updated = structuredClone(existing);
+            updated.acceptRelayClaims = {
+              ...(updated.acceptRelayClaims ?? {}),
+              [driverIdVal]: JSON.parse(String(claimJson)),
+            };
+            table.set(String(mirrorOrderId), updated);
+            return { rows: [], rowCount: 1 };
+          }
+          return { rows: [], rowCount: 0 };
+        }
+        if (
+          text.includes("SELECT") &&
+          text.includes(
+            "WHERE status IN ('broadcasted','accept_pending','confirmed_by_platform','sync_failed')",
+          )
+        ) {
+          const targetDriver = String(values?.[0] ?? "");
+          const matching = [...table.values()].filter((row) => {
+            if (
+              ![
+                "broadcasted",
+                "accept_pending",
+                "confirmed_by_platform",
+                "sync_failed",
+              ].includes(row.status)
+            ) {
+              return false;
+            }
+            const nativeState = (
+              row as ForwardedOrderRecord & {
+                nativeEventOrderState?: {
+                  confirmedLocalDriverId?: string | null;
+                } | null;
+              }
+            ).nativeEventOrderState;
+            return (
+              row.acceptedDriverId === targetDriver ||
+              Boolean(
+                row.acceptRelayClaims &&
+                Object.prototype.hasOwnProperty.call(
+                  row.acceptRelayClaims,
+                  targetDriver,
+                ),
+              ) ||
+              row.acceptRelayClaim?.driverId === targetDriver ||
+              nativeState?.confirmedLocalDriverId === targetDriver
+            );
+          });
+          return {
+            rows: matching.map((record) => ({
+              record: structuredClone(record),
+            })),
+            rowCount: matching.length,
+          };
+        }
+        if (text.includes("SELECT") && text.includes("WHERE mirror_order_id")) {
+          const found = table.get(String(values?.[0]));
+          return found
+            ? { rows: [{ record: structuredClone(found) }], rowCount: 1 }
+            : { rows: [], rowCount: 0 };
+        }
+        if (text.includes("SELECT") && text.includes("platform_code")) {
+          const [platformCode, externalOrderId] = values as [string, string];
+          const found = [...table.values()].find(
+            (row) =>
+              row.platformCode === platformCode &&
+              row.externalOrderId === externalOrderId,
+          );
+          return found
+            ? { rows: [{ record: structuredClone(found) }], rowCount: 1 }
+            : { rows: [], rowCount: 0 };
+        }
+        if (text.includes("SELECT")) {
+          const all = [...table.values()].map((record) => ({
+            record: structuredClone(record),
+          }));
+          return { rows: all, rowCount: all.length };
+        }
+        return { rows: [], rowCount: 0 };
+      },
+    );
+    const db = {
+      isEnabled: () => true,
+      query,
+      withTransaction: async <T>(
+        fn: (tx: Pick<DatabaseService, "query">) => Promise<T>,
+      ) => fn({ query } as unknown as Pick<DatabaseService, "query">),
+    } as unknown as DatabaseService;
+
+    const newInstance = async () => {
+      const repo = new ForwarderRepository(db);
+      const audit = new AuditNotificationService();
+      const registry = new RegulatoryRegistryService(
+        new OpsDispatchEventsService(new EventEmitter() as never),
+        audit,
+        new DriverProfileService(audit),
+      );
+      const service = new ForwarderService(
+        registry,
+        audit,
+        [new SandboxAdapter()],
+        repo,
+      );
+      await service.onModuleInit();
+      const ctrl = new ForwarderController(service, audit, registry);
+      return { repo, service, ctrl };
+    };
+
+    return {
+      db,
+      table,
+      newInstance,
+      pgBusy: (driver: string) => lockAndCheckForwardedTrip(db, driver),
+      readDurable: (id: string) => table.get(id) ?? null,
+    };
+  }
+
+  it("allows manual and auto owned acceptance when another driver wins, while fencing explicit local winner and releasing lost_race / no-local-winner", async () => {
+    // 1. only1 -> platform confirms 004 -> manual acceptDriverTask SUCCEEDS
+    {
+      const { mobility, forwarder, createManualPendingTask, createForwarded } =
+        await createOwnedAcceptanceFixture();
+      const taskId = await createManualPendingTask();
+      const mirrorId = await createForwarded("only1-manual");
+      await forwarder.relayDriverAccept(mirrorId, { driverId });
+      expect(forwarder.hasForwardedAcceptance(driverId)).toBe(true);
+      await forwarder.syncNativeStatus(mirrorId, {
+        nativeStatus: "confirmed_by_platform",
+        payload: { providerSequence: 1, acceptedDriverId: driver2 },
+      });
+      const order = forwarder.getOrder(mirrorId);
+      expect(forwarder.listDriverTaskViews(driverId)).toEqual([]);
+      expect(forwarder.hasForwardedAcceptance(driverId)).toBe(false);
+      expect(blocksOwnedAcceptance(order, driverId)).toBe(false);
+      expect(blocksOwnedAcceptance(order, driver2)).toBe(false);
+      await mobility.acceptDriverTask(taskId, { acceptedAt: fixedNow });
+      expect(mobility.getDriverTask(taskId).status).toBe("accepted");
+      expect(
+        mobility.getOrder(mobility.getDriverTask(taskId).orderId).status,
+      ).toBe("driver_accepted");
+    }
+
+    // 2. only1 -> platform confirms 004 -> auto-accept SUCCEEDS
+    {
+      const { mobility, forwarder, orderId, createForwarded } =
+        await createOwnedAcceptanceFixture({ autoAccept: true });
+      const mirrorId = await createForwarded("only1-auto");
+      await forwarder.relayDriverAccept(mirrorId, { driverId });
+      await forwarder.syncNativeStatus(mirrorId, {
+        nativeStatus: "confirmed_by_platform",
+        payload: { providerSequence: 1, acceptedDriverId: driver2 },
+      });
+      expect(forwarder.hasForwardedAcceptance(driverId)).toBe(false);
+      const offer = await mobility.executeAutoDispatch(orderId);
+      expect(mobility.getDriverTask(offer.taskId!).status).toBe("accepted");
+      expect(mobility.getOrder(orderId).status).toBe("driver_accepted");
+    }
+
+    // 3. Control: explicit 001 wins -> 409 DRIVER_ALREADY_ACCEPTED (including after reportSyncFailure)
+    {
+      const { mobility, forwarder, createManualPendingTask, createForwarded } =
+        await createOwnedAcceptanceFixture();
+      const taskId = await createManualPendingTask();
+      const mirrorId = await createForwarded("explicit-win");
+      await forwarder.relayDriverAccept(mirrorId, { driverId });
+      await forwarder.syncNativeStatus(mirrorId, {
+        nativeStatus: "confirmed_by_platform",
+        payload: { providerSequence: 1, acceptedDriverId: driverId },
+      });
+      expect(forwarder.hasForwardedAcceptance(driverId)).toBe(true);
+      await expect(
+        mobility.acceptDriverTask(taskId, { acceptedAt: fixedNow }),
+      ).rejects.toMatchObject({ status: 409, code: "DRIVER_ALREADY_ACCEPTED" });
+      await forwarder.reportSyncFailure(mirrorId, {
+        errorCode: "SIM",
+        errorMessage: "SIM",
+        retryable: true,
+      });
+      expect(forwarder.hasForwardedAcceptance(driverId)).toBe(true);
+      await expect(
+        mobility.acceptDriverTask(taskId, { acceptedAt: fixedNow }),
+      ).rejects.toMatchObject({ status: 409, code: "DRIVER_ALREADY_ACCEPTED" });
+    }
+
+    // 4. Control: lost_race -> allowed (including after reportSyncFailure)
+    {
+      const { mobility, forwarder, createManualPendingTask, createForwarded } =
+        await createOwnedAcceptanceFixture();
+      const taskId = await createManualPendingTask();
+      const mirrorId = await createForwarded("lost-race");
+      await forwarder.relayDriverAccept(mirrorId, { driverId });
+      await forwarder.syncNativeStatus(mirrorId, {
+        nativeStatus: "lost_race",
+        payload: { providerSequence: 1 },
+      });
+      await forwarder.reportSyncFailure(mirrorId, {
+        errorCode: "SIM",
+        errorMessage: "SIM",
+        retryable: true,
+      });
+      expect(forwarder.hasForwardedAcceptance(driverId)).toBe(false);
+      await mobility.acceptDriverTask(taskId, { acceptedAt: fixedNow });
+      expect(mobility.getDriverTask(taskId).status).toBe("accepted");
+    }
+
+    // 5. Control: no local winner (confirmed without driverId after dual accept) -> allowed
+    {
+      const {
+        mobility,
+        forwarder,
+        adapter,
+        createManualPendingTask,
+        createForwarded,
+      } = await createOwnedAcceptanceFixture();
+      const taskId = await createManualPendingTask();
+      const mirrorId = await createForwarded("no-local-winner");
+      let go!: () => void;
+      let n = 0;
+      const barrier = new Promise<void>((resolve) => {
+        go = resolve;
+      });
+      const origAccept = adapter.accept.bind(adapter);
+      adapter.accept = async (input) => {
+        if (++n === 2) go();
+        await barrier;
+        return origAccept(input);
+      };
+      try {
+        await Promise.all([
+          forwarder.relayDriverAccept(mirrorId, { driverId }),
+          forwarder.relayDriverAccept(mirrorId, { driverId: driver2 }),
+        ]);
+      } finally {
+        adapter.accept = origAccept;
+      }
+      await forwarder.syncNativeStatus(mirrorId, {
+        nativeStatus: "confirmed_by_platform",
+        payload: { providerSequence: 1 },
+      });
+      expect(forwarder.hasForwardedAcceptance(driverId)).toBe(false);
+      expect(forwarder.hasForwardedAcceptance(driver2)).toBe(false);
+      await forwarder.reportSyncFailure(mirrorId, {
+        errorCode: "SIM",
+        errorMessage: "SIM",
+        retryable: true,
+      });
+      expect(forwarder.hasForwardedAcceptance(driverId)).toBe(false);
+      expect(forwarder.hasForwardedAcceptance(driver2)).toBe(false);
+      await mobility.acceptDriverTask(taskId, { acceptedAt: fixedNow });
+      expect(mobility.getDriverTask(taskId).status).toBe("accepted");
+    }
+  });
+
+  it("keeps memory, PG lockAndCheckForwardedTrip, and driver task views consistent across claims, sync_failed masking, corrections, completions, replays, and new rounds", async () => {
+    const db = createSharedOccupancyDb();
+    const a = await db.newInstance();
+    const b = await db.newInstance();
+    const c = await db.newInstance();
+    let reqSeq = 0;
+    const req = (prefix = "occ") => `${prefix}-${++reqSeq}`;
+    const expectBusy = async (expected: [boolean, boolean], label: string) => {
+      const fresh = await db.newInstance();
+      const mem = [
+        fresh.service.hasForwardedAcceptance(driverId),
+        fresh.service.hasForwardedAcceptance(driver2),
+      ];
+      const pg = [await db.pgBusy(driverId), await db.pgBusy(driver2)];
+      expect({ label, mem, pg }).toEqual({
+        label,
+        mem: expected,
+        pg: expected,
+      });
+      return fresh;
+    };
+    const makeOrder = async (tag: string) => {
+      const id = (
+        await a.ctrl.ingestInboundOrder(
+          {
+            ...f.inboundOrder,
+            externalOrderId: `R10-OCC-${tag}-${Date.now()}-${reqSeq}`,
+            payload: {
+              ...f.inboundOrder.payload,
+              serviceBucket: "business_dispatch",
+            },
+          },
+          req("ing"),
+        )
+      ).data.mirrorOrderId;
+      await a.ctrl.broadcastOrder(
+        id,
+        { candidateDriverIds: [driverId, driver2] },
+        req("bc"),
+      );
+      return id;
+    };
+    const dualAccept = async (id: string) => {
+      let go!: () => void;
+      let n = 0;
+      const barrier = new Promise<void>((resolve) => {
+        go = resolve;
+      });
+      await Promise.all(
+        [a, b].map(async (inst, j) => {
+          const ad = inst.service.findAdapter(f.inboundOrder.platformCode)!;
+          const orig = ad.accept.bind(ad);
+          ad.accept = async (q) => {
+            if (++n === 2) go();
+            await barrier;
+            return orig(q);
+          };
+          try {
+            await inst.service.relayDriverAccept(
+              id,
+              { driverId: j === 0 ? driverId : driver2 },
+              req("take"),
+            );
+          } finally {
+            ad.accept = orig;
+          }
+        }),
+      );
+    };
+
+    // 1. Provisional claimed claim does NOT occupy; dispatched claim DOES occupy
+    {
+      const id = await makeOrder("claims");
+      const base = structuredClone(db.readDurable(id)!);
+      db.table.set(id, {
+        ...base,
+        acceptRelayClaims: {
+          [driverId]: {
+            offerEpoch: 1,
+            driverId,
+            requestId: "r-claimed",
+            instanceId: "i1",
+            claimId: "c-claimed",
+            state: "claimed",
+            claimedAt: fixedNow,
+            dispatchedAt: null,
+          },
+        },
+      });
+      await expectBusy([false, false], "provisional claimed");
+
+      db.table.set(id, {
+        ...base,
+        acceptRelayClaims: {
+          [driverId]: {
+            offerEpoch: 1,
+            driverId,
+            requestId: "r-dispatched",
+            instanceId: "i1",
+            claimId: "c-dispatched",
+            state: "dispatched",
+            claimedAt: fixedNow,
+            dispatchedAt: fixedNow,
+          },
+        },
+      });
+      await expectBusy([true, false], "in-flight dispatched");
+      db.table.delete(id);
+    }
+
+    // 2. Dual accept -> undecided -> confirm 004 -> reportSyncFailure -> newer correction 001 (sync & recon) -> completed -> reportSyncFailure -> replay rejected
+    {
+      const id = await makeOrder("dual-lifecycle");
+      await dualAccept(id);
+      await expectBusy([true, true], "dual accept undecided");
+
+      await a.ctrl.reportSyncFailure(
+        id,
+        { errorCode: "SIM", errorMessage: "SIM", retryable: true },
+        req("pre-fail"),
+      );
+      await expectBusy([true, true], "pre-outcome sync_failed still fences");
+
+      await c.ctrl.syncNativeStatus(
+        id,
+        {
+          nativeStatus: "confirmed_by_platform",
+          payload: { providerSequence: 1, acceptedDriverId: driver2 },
+        },
+        req("c1-004"),
+      );
+      const afterConfirm = await expectBusy([false, true], "confirmed 004");
+      expect(
+        await afterConfirm.service.listDriverTaskViewsForRead(driverId),
+      ).toEqual([]);
+      expect(
+        (await afterConfirm.service.listDriverTaskViewsForRead(driver2)).map(
+          (v) => v.localStatus,
+        ),
+      ).toEqual(["confirmed_by_platform"]);
+
+      await a.ctrl.reportSyncFailure(
+        id,
+        { errorCode: "SIM", errorMessage: "SIM", retryable: true },
+        req("masked-004"),
+      );
+      await expectBusy([false, true], "confirmed 004 masked by sync_failed");
+
+      // Legal newer correction via completeReconciliation switches winner to 001
+      await b.ctrl.completeReconciliation(
+        id,
+        {
+          nativeStatus: "confirmed_by_platform",
+          mismatchCount: 0,
+          payload: { providerSequence: 2, acceptedDriverId: driverId },
+        },
+        req("recon-001"),
+      );
+      await expectBusy([true, false], "newer recon confirmed 001");
+
+      // Stale replay of #1 for 004 must fail 409 and NOT change occupancy
+      await expect(
+        c.ctrl.syncNativeStatus(
+          id,
+          {
+            nativeStatus: "confirmed_by_platform",
+            payload: { providerSequence: 1, acceptedDriverId: driver2 },
+          },
+          req("stale-004"),
+        ),
+      ).rejects.toMatchObject({ code: "FORWARDED_ORDER_ALREADY_RESOLVED" });
+      await expectBusy([true, false], "after stale #1 rejected");
+
+      // Completed #3 releases, stays released after reportSyncFailure
+      await c.ctrl.syncNativeStatus(
+        id,
+        { nativeStatus: "completed", payload: { providerSequence: 3 } },
+        req("done-3"),
+      );
+      await expectBusy([false, false], "completed");
+      await a.ctrl.reportSyncFailure(
+        id,
+        { errorCode: "SIM", errorMessage: "SIM", retryable: true },
+        req("done-fail"),
+      );
+      await expectBusy([false, false], "completed masked by sync_failed");
+
+      // Re-broadcast starts round 2 cleanly with no epoch 1 occupancy leak
+      await a.ctrl.broadcastOrder(
+        id,
+        { candidateDriverIds: [driverId, driver2] },
+        req("bc-r2"),
+      );
+      await expectBusy([false, false], "round 2 broadcasted");
+      await a.service.relayDriverAccept(id, { driverId }, req("r2-take"));
+      await expectBusy([true, false], "round 2 accepted 001");
+      db.table.delete(id);
+    }
+
+    // 3. Cancelled after confirmed 001 + reportSyncFailure stays released
+    {
+      const id = await makeOrder("cancel-after-confirm");
+      await a.service.relayDriverAccept(id, { driverId }, req("cac-take"));
+      await c.ctrl.syncNativeStatus(
+        id,
+        {
+          nativeStatus: "confirmed_by_platform",
+          payload: { providerSequence: 1, acceptedDriverId: driverId },
+        },
+        req("cac-conf"),
+      );
+      await expectBusy([true, false], "cac confirmed 001");
+      await c.ctrl.syncNativeStatus(
+        id,
+        {
+          nativeStatus: "cancelled_by_platform",
+          payload: { providerSequence: 2 },
+        },
+        req("cac-cancel"),
+      );
+      await expectBusy([false, false], "cac cancelled");
+      await a.ctrl.reportSyncFailure(
+        id,
+        { errorCode: "SIM", errorMessage: "SIM", retryable: true },
+        req("cac-fail"),
+      );
+      await expectBusy([false, false], "cac cancelled masked by sync_failed");
+      db.table.delete(id);
+    }
+
+    // 4. Legacy sync_failed row (no nativeEventOrderState) with recordedPlatformOutcome confirmed + null acceptedDriverId
+    {
+      const id = await makeOrder("legacy-masked-nonlocal");
+      const base = structuredClone(db.readDurable(id)!);
+      db.table.set(id, {
+        ...base,
+        status: "sync_failed",
+        acceptedDriverId: null,
+        acceptRelayClaims: {
+          [driverId]: {
+            offerEpoch: 1,
+            driverId,
+            requestId: "r-legacy",
+            instanceId: "i1",
+            claimId: "c-legacy",
+            state: "dispatched",
+            claimedAt: fixedNow,
+            dispatchedAt: fixedNow,
+          },
+        },
+        lastSyncError: {
+          code: "SIM",
+          message: "SIM",
+          retryable: true,
+          failedAt: fixedNow,
+          nativeStatus: "confirmed_by_platform",
+          payload: { recordedPlatformOutcome: "confirmed_by_platform" },
+        },
+      });
+      await expectBusy([false, false], "legacy masked non-local confirmation");
+      db.table.delete(id);
+    }
+
+    // 5. SQL pre-filter matches nativeEventOrderState.confirmedLocalDriverId directly
+    {
+      const id = await makeOrder("prefilter-confirmed-local");
+      const base = structuredClone(db.readDurable(id)!);
+      const record = {
+        ...base,
+        status: "sync_failed" as const,
+        acceptedDriverId: null,
+        acceptRelayClaim: null,
+        acceptRelayClaims: null,
+        nativeEventOrderState: {
+          offerEpoch: 1,
+          outcome: "confirmed_by_platform" as const,
+          maxSequence: 1,
+          maxOccurredAtKey: null,
+          latestEventRef: null,
+          seenEventRefs: [],
+          confirmationDecision: "local" as const,
+          confirmedLocalDriverId: driver2,
+        },
+      };
+      db.table.set(id, record as ForwardedOrderRecord);
+      await expectBusy([false, true], "prefilter confirmedLocalDriverId");
+      db.table.delete(id);
     }
   });
 });

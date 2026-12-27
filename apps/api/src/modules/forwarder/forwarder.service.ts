@@ -57,9 +57,13 @@ import {
 } from "./forwarder-adapter.interface";
 import {
   blocksOwnedAcceptance,
+  FORWARDER_PLATFORM_OUTCOMES,
   ForwardedOrderWriteConflictError,
   ForwarderRepository,
   resolveEffectiveForwardedOfferEpoch,
+  resolveForwardedRoundConfirmationState,
+  resolveRecordedForwardedPlatformOutcome,
+  type ForwardedRoundConfirmationState,
   type PersistForwarderChanges,
 } from "./forwarder.repository";
 import {
@@ -95,9 +99,7 @@ const FORWARDER_SYNC_STATUS_MAP: Record<
   cancelled_by_platform: "cancelled_by_platform",
 };
 
-const PLATFORM_OUTCOMES: ReadonlySet<unknown> = new Set(
-  Object.values(FORWARDER_SYNC_STATUS_MAP),
-);
+const PLATFORM_OUTCOMES: ReadonlySet<unknown> = FORWARDER_PLATFORM_OUTCOMES;
 
 interface ForwardedPreBroadcastEventDescriptor {
   nativeStatus: string;
@@ -3016,33 +3018,8 @@ export class ForwarderService implements OnModuleInit {
   private resolveRoundConfirmationState(
     canonical: ForwardedOrderRecord,
     offerEpoch: number,
-  ):
-    | { state: "undecided"; driverId: null }
-    | { state: "confirmed_local"; driverId: string }
-    | { state: "confirmed_non_local"; driverId: null } {
-    const committed = this.readCommittedNativeEventOrderState(canonical);
-    if (committed && committed.offerEpoch === offerEpoch) {
-      if (committed.confirmationDecision === "local") {
-        const localDriverId =
-          committed.confirmedLocalDriverId ?? canonical.acceptedDriverId;
-        return localDriverId
-          ? { state: "confirmed_local", driverId: localDriverId }
-          : { state: "confirmed_non_local", driverId: null };
-      }
-      if (committed.confirmationDecision === "non_local") {
-        return { state: "confirmed_non_local", driverId: null };
-      }
-    }
-    const committedOutcome = this.recordedPlatformOutcome(canonical);
-    if (
-      committedOutcome === "confirmed_by_platform" ||
-      committedOutcome === "completed_synced"
-    ) {
-      return canonical.acceptedDriverId !== null
-        ? { state: "confirmed_local", driverId: canonical.acceptedDriverId }
-        : { state: "confirmed_non_local", driverId: null };
-    }
-    return { state: "undecided", driverId: null };
+  ): ForwardedRoundConfirmationState {
+    return resolveForwardedRoundConfirmationState(canonical, offerEpoch);
   }
 
   private resolveConfirmationAttribution(
@@ -5128,6 +5105,15 @@ export class ForwarderService implements OnModuleInit {
   private nativeOrderDrivers(order: ForwardedOrderRecord) {
     const drivers = new Set<string>();
     if (order.acceptedDriverId) drivers.add(order.acceptedDriverId);
+    const confirmedLocalDriverId = (
+      order as ForwardedOrderRecordWithNativeOrder
+    ).nativeEventOrderState?.confirmedLocalDriverId;
+    if (
+      typeof confirmedLocalDriverId === "string" &&
+      confirmedLocalDriverId.trim().length > 0
+    ) {
+      drivers.add(confirmedLocalDriverId.trim());
+    }
     // A provisional claim can become dispatched while we wait for its
     // driver's lock. Include both claim formats, but never trust a webhook
     // payload on its own to select a driver.
@@ -5183,28 +5169,7 @@ export class ForwarderService implements OnModuleInit {
   private recordedPlatformOutcome(
     order: ForwardedOrderRecord | undefined,
   ): ForwardedOrderStatus | null {
-    if (!order) {
-      return null;
-    }
-    if (order.status !== "sync_failed") {
-      return PLATFORM_OUTCOMES.has(order.status)
-        ? (order.status as ForwardedOrderStatus)
-        : null;
-    }
-    const errorOutcome = order.lastSyncError?.payload?.recordedPlatformOutcome;
-    if (PLATFORM_OUTCOMES.has(errorOutcome)) {
-      return errorOutcome as ForwardedOrderStatus;
-    }
-    const stored = (order as ForwardedOrderRecordWithNativeOrder)
-      .nativeEventOrderState;
-    if (
-      stored &&
-      stored.offerEpoch === this.resolveRestoredOfferEpoch(order) &&
-      PLATFORM_OUTCOMES.has(stored.outcome)
-    ) {
-      return stored.outcome;
-    }
-    return null;
+    return resolveRecordedForwardedPlatformOutcome(order);
   }
 
   /**
