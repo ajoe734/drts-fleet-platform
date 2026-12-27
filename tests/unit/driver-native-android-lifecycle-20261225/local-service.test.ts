@@ -1198,6 +1198,24 @@ const WRONG: [scenario: string, what: string, problem: string, Change][] = [
   ],
   [
     "force_stopped",
+    "one of the two offline moves before stop had no queued position",
+    "no position from place ",
+    (log, own) => {
+      const removed = queued(own, "before_stop").pop()!;
+      never(log, [removed.eventId]);
+    },
+  ],
+  [
+    "force_stopped",
+    "only one offline move happened before stop",
+    "the emulator moved 1 times offline before the stop, not 2",
+    (log, own) => {
+      const firstPoint = own.find((e) => e.fact === "point")!;
+      return without(log, firstPoint);
+    },
+  ],
+  [
+    "force_stopped",
     "nothing new after opening",
     "no new position after the App was opened again",
     (_log, own) => {
@@ -2136,6 +2154,42 @@ describe("run-emulator.sh", () => {
     expect(arrived.text).toContain("went on");
     expect(arrived.calls.join("\n")).not.toContain("/fact");
   });
+  it("rejects missing or corrupt SQLite queue files instead of returning an empty queue", async () => {
+    await expect(readQueue(path.join(work, "missing.db"))).rejects.toThrow();
+
+    const corruptFile = path.join(work, "corrupt.db");
+    writeFileSync(corruptFile, "not a sqlite database");
+    await expect(readQueue(corruptFile)).rejects.toThrow();
+  });
+
+  it("fails is_queued_from_here and note_queue on read error or missing position", () => {
+    const readFail = run("LNG=121.560\nis_queued_from_here", {
+      adb: "exit 1",
+    });
+    expect(readFail.status).not.toBe(0);
+
+    const noteFail = run("note_queue before_stop", {
+      adb: "exit 1",
+      curl: noted,
+    });
+    expect(noteFail.status).not.toBe(0);
+    expect(noteFail.calls.join("\n")).not.toContain("/fact");
+
+    const missingLng = run(
+      `read_queue() { echo '[{"eventId":"a:1","lng":121.500}]'; }
+      LNG=121.560
+      is_queued_from_here`,
+    );
+    expect(missingLng.status).not.toBe(0);
+
+    const presentLng = run(
+      `read_queue() { echo '[{"eventId":"a:1","lng":121.5601}]'; }
+      LNG=121.560
+      is_queued_from_here`,
+    );
+    expect(presentLng.status).toBe(0);
+  });
+
   it("does not call it offline while Android still has a network", () => {
     const { status, text } = run("wait_for x 2 is_offline; echo went on", {
       adb: 'echo "Active default network: 101"',

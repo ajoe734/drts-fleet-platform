@@ -583,9 +583,23 @@ function checkForceStopped(run) {
     remembered,
     `${inside.length} positions claim to be from while the App was stopped`,
   );
+  const beforePoints = run.between(offline, before).filter(isFact("point"));
+  run.need(
+    beforePoints.length >= 2,
+    `the emulator moved ${beforePoints.length} times offline before the stop, not 2`,
+  );
   const ids = queuedIds(before);
   run.need(ids.length >= 1, "nothing was waiting when the App was stopped");
-  run.order(run.allCounted(ids, "positions waiting before the stop"));
+  const beforePositions = run.allCounted(
+    ids,
+    "positions waiting before the stop",
+  );
+  const missingBefore = missingPlaces(beforePoints, beforePositions);
+  run.need(
+    missingBefore.length === 0,
+    `no position from place ${list(missingBefore)}, passed offline before the stop`,
+  );
+  run.order(beforePositions);
   run.step("the App showed its home", isMark("home_shown"), reopened);
   run.need(
     reopened &&

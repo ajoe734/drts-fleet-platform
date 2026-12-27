@@ -8,6 +8,8 @@ import {
 
 type DriverHeartbeatAssignment = DriverTrackingTaskLike | null;
 
+export type DriverIdentityBootstrapResult = "synced" | "routed" | "retry";
+
 type DriverIdentityBootstrapDeps = {
   /**
    * Which lifecycle trigger invoked this bootstrap check.
@@ -44,7 +46,7 @@ type DriverIdentityBootstrapDeps = {
 
 export async function syncDriverIdentityBootstrap(
   deps: DriverIdentityBootstrapDeps,
-): Promise<"synced" | "routed"> {
+): Promise<DriverIdentityBootstrapResult> {
   const handleUnprovisionedIdentity = async (): Promise<
     "continue" | "hold" | "routed"
   > => {
@@ -118,7 +120,7 @@ export async function syncDriverIdentityBootstrap(
       return unprovisionedResult === "routed" ? "routed" : "synced";
     }
 
-    if (lookupFailed) {
+    if (lookupFailed || result.shouldRetry) {
       const unprovisionedResult = await handleUnprovisionedIdentity();
       if (unprovisionedResult === "routed") {
         return "routed";
@@ -126,7 +128,16 @@ export async function syncDriverIdentityBootstrap(
       if (unprovisionedResult === "hold") {
         return "synced";
       }
-      deps.onWarning?.(lookupError);
+      if (lookupFailed) {
+        deps.onWarning?.(lookupError);
+      }
+      if (
+        result.shouldRetry &&
+        !deps.cancelled?.() &&
+        deps.isDriverIdentityProvisioned()
+      ) {
+        return "retry";
+      }
     }
 
     return "synced";
@@ -138,8 +149,11 @@ export async function syncDriverIdentityBootstrap(
     if (unprovisionedIdentityResult === "hold") {
       return "synced";
     }
+    if (deps.cancelled?.()) {
+      return "synced";
+    }
 
     deps.onWarning?.(error);
-    return "synced";
+    return deps.isDriverIdentityProvisioned() ? "retry" : "synced";
   }
 }
