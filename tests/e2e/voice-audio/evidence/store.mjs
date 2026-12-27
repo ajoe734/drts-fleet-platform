@@ -16,6 +16,7 @@ import {
   providerInputDeliveryProjection,
   runShape,
 } from "./format.mjs";
+import { transcodeWavToPcmu } from "../../../fixtures/voice-audio-e2e/wav.mjs";
 import { validateBundle } from "./validate.mjs";
 
 // Load the worker's shared decoder from its CommonJS package with Node 22.
@@ -308,6 +309,7 @@ export async function verifyBundleArtifacts(bundle, pins, resolveArtifact) {
   check(typeof resolveArtifact === "function", "artifact", "resolver_required");
   const references = new Map();
   const trackWavs = new Map();
+  const inputTranscodes = new Map();
   const confirmationChecks = [];
   // Snapshot the byte checks alongside the references before awaiting the resolver.
   for (const record of bundle.cases) {
@@ -315,6 +317,13 @@ export async function verifyBundleArtifacts(bundle, pins, resolveArtifact) {
     const { observed } = record.execution;
     const { media, confirmations, provider } = observed;
     const live = record.evidenceLabel === LIVE;
+    if (live) {
+      for (const { wav, transcoded } of media.inputs) {
+        const expected = inputTranscodes.get(wav.sha256) ?? new Set();
+        expected.add(transcoded.sha256);
+        inputTranscodes.set(wav.sha256, expected);
+      }
+    }
     const output = media.assistantOutput;
     const segments = { caller: [], assistant: [] };
     for (const event of provider.events) {
@@ -417,6 +426,20 @@ export async function verifyBundleArtifacts(bundle, pins, resolveArtifact) {
       check(false, "artifact", "artifact_unavailable");
     }
     verifyArtifactBytes(reference, bytes);
+    const expected = inputTranscodes.get(reference.sha256);
+    if (expected) {
+      let pcmu;
+      try {
+        pcmu = transcodeWavToPcmu(Buffer.from(bytes)).bytes;
+      } catch {
+        check(false, "artifact", "invalid_input_wav");
+      }
+      check(
+        expected.size === 1 && expected.has(digestBytes(pcmu)),
+        "artifact",
+        "input_transcode_mismatch",
+      );
+    }
     const claims = trackWavs.get(reference.sha256);
     if (claims) verifyTrackWav(bytes, claims);
   }
