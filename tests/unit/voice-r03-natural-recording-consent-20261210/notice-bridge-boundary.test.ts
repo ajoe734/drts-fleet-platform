@@ -3,7 +3,15 @@ import { EventEmitter, once } from "node:events";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, expect, it, onTestFinished, vi } from "vitest";
+import {
+  afterAll,
+  beforeAll,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 
 import { composeNativeVoiceDuplexSessionFactory } from "../../../apps/voice-media-worker/src/dialogue/dialogue-provider-composition";
 import { MEDIA_WEBSOCKET_CONNECTION_ID_VAR } from "../../../apps/voice-media-worker/src/pbx/external-media-protocol";
@@ -79,18 +87,35 @@ class Wire extends EventEmitter {
 
 // Replace ARI I/O, admission and the PBX WebSocket transports.
 // The controller correlates the actual Stasis legs, playback nonce and DTMF.
-function setupGateway(media: Wire) {
+type AttachFixture = () => Promise<{ close(): void }>;
+
+function setupGateway(
+  media: Wire,
+  armPairedRecording?: () => Promise<void>,
+  attach?: AttachFixture,
+) {
   const gateway: PbxGateway = new PbxGateway(
     {
       stasisAppName: carrier.application,
       carrierEndpointName: "carrier-trunk",
       negotiatedFormat: "ulaw",
+      pairedRecording: !!armPairedRecording,
       ariHttpBaseUrl: "https://pbx.invalid",
       ariWsBaseUrl: "wss://pbx.invalid",
       ariUsername: "fixture",
       ariPassword: "fixture",
     },
     {
+      ...(armPairedRecording && {
+        verifyPairedRecordingBridge: async () => {},
+        armPairedRecording,
+        readPairedRecording: async () => {
+          throw new Error("Unexpected active capture read");
+        },
+        readFinalPairedRecording: async () => {
+          throw new Error("Unexpected final capture read");
+        },
+      }),
       answerChannel: async () => {},
       hangupChannel: async () => {},
       createBridge: async (id) => ({ id }),
@@ -139,6 +164,15 @@ function setupGateway(media: Wire) {
     },
     () => media,
     () => new Wire(),
+    armPairedRecording
+      ? (id, leg, token, current) =>
+          id === sessionId &&
+          leg === "carrier-leg" &&
+          token === "consented" &&
+          current()
+            ? (attach?.() ?? Promise.resolve({ close: vi.fn() }))
+            : Promise.resolve(undefined)
+      : undefined,
   );
   return gateway;
 }
@@ -482,3 +516,747 @@ it.each(["already closed", "close outstanding"] as const)(
     expect(call.bridge.get(sessionId)).toBeUndefined();
   },
 );
+
+async function pairedGateway(
+  arm = async (): Promise<void> => {},
+  attach?: AttachFixture,
+) {
+  const media = new Wire();
+  const gateway = setupGateway(media, arm, attach);
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "performance"] });
+  onTestFinished(() => {
+    gateway.stop();
+    vi.useRealTimers();
+  });
+  await gateway.controller.handleEvent({
+    ...carrier,
+    type: "StasisStart",
+    args: ["100", "200"],
+  });
+  await gateway.controller.handleEvent({
+    type: "StasisStart",
+    application: carrier.application,
+    args: [sessionId],
+    channel: external,
+  });
+  media.receive(
+    `MEDIA_START connection_id:conn-1 channel:${external.name} channel_id:${external.id} format:ulaw optimal_frame_size:160 ptime:20 passthrough:false unbuffered:false`,
+  );
+  return { gateway, media };
+}
+
+function expectIdle(frames: Wire["sent"]) {
+  expect(frames.length).toBeGreaterThan(0);
+  const silence = new Uint8Array(160).fill(0xff);
+  for (const frame of frames) expect(frame).toEqual(silence);
+}
+
+it.each(["armed", "failed", "cancelled"] as const)(
+  "starts idle playout only after a current recording arm (%s)",
+  async (outcome) => {
+    const events = new EventEmitter();
+    const entered = once(events, "arming");
+    const arm = vi.fn(async () => {
+      events.emit("arming");
+      await once(events, "release");
+      if (outcome === "failed") throw new Error("PBX rejected the arm");
+    });
+    const { gateway, media } = await pairedGateway(arm);
+    await gateway.activateAuthorizedRecording(sessionId, "denied");
+    expect(arm).not.toHaveBeenCalled();
+    const controller = new AbortController();
+    const activation = gateway.activateAuthorizedRecording(
+      sessionId,
+      "consented",
+      controller.signal,
+    );
+    await entered;
+    // The controller already has a capture ID while ARI is still pending.
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    vi.advanceTimersByTime(400);
+    expect(media.sent).toEqual([]);
+    if (outcome === "cancelled") controller.abort();
+    events.emit("release");
+    await activation;
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    expect(arm).toHaveBeenCalledOnce();
+    vi.advanceTimersByTime(400);
+    if (outcome === "armed") {
+      expectIdle(media.sent);
+      expect(
+        gateway.controller.bookingPlaybackContext(sessionId),
+      ).toMatchObject({
+        disclosureReady: false,
+      });
+    } else {
+      expect(media.sent).toEqual([]);
+      expect(vi.getTimerCount()).toBe(0);
+    }
+  },
+);
+
+it.each(["armed", "failed"] as const)(
+  "ignores reentry in the same turn as attachment resolution (%s)",
+  async (outcome) => {
+    const events = new EventEmitter();
+    const attaching = once(events, "attaching");
+    const arming = once(events, "arming");
+    const attach = vi.fn(
+      () =>
+        new Promise<{ close(): void }>((resolve) => {
+          events.once("attached", () => resolve({ close: vi.fn() }));
+          events.emit("attaching");
+        }),
+    );
+    const arm = vi.fn(async () => {
+      events.emit("arming");
+      await once(events, "release");
+      if (outcome === "failed") throw new Error("PBX rejected the arm");
+    });
+    const { gateway, media } = await pairedGateway(arm, attach);
+    const first = gateway.activateAuthorizedRecording(sessionId, "consented");
+    await attaching;
+
+    // Resolve the exact promise the controller awaits. Do not yield here.
+    // The duplicate enters before the capture ID exists, but its continuation
+    // can see that ID while the original ARI arm is still pending.
+    events.emit("attached");
+    const duplicate = gateway.activateAuthorizedRecording(
+      sessionId,
+      "consented",
+    );
+    await arming;
+    vi.advanceTimersByTime(400);
+    const earlyFrames = media.sent.length;
+    const earlyTimers = vi.getTimerCount();
+    events.emit("release");
+    await Promise.all([first, duplicate]);
+    vi.advanceTimersByTime(400);
+
+    expect(attach).toHaveBeenCalledOnce();
+    expect(arm).toHaveBeenCalledOnce();
+    if (outcome === "failed") {
+      expect(vi.getTimerCount()).toBe(0);
+      expect(media.sent).toEqual([]);
+    } else {
+      expectIdle(media.sent);
+      expect(vi.getTimerCount()).toBe(1);
+    }
+    expect(earlyFrames).toBe(0);
+    expect(earlyTimers).toBe(0);
+  },
+);
+
+it("requires actual speech and its own playback marker despite idle frames", async () => {
+  const { gateway, media } = await pairedGateway();
+  const inbound = vi.fn();
+  gateway.on("audio.inbound", inbound);
+  await gateway.activateAuthorizedRecording(sessionId, "consented");
+  const fence = gateway.capturePlaybackFence(sessionId);
+  const signal = new AbortController().signal;
+  const before = media.sent.length;
+  vi.advanceTimersByTime(240);
+  expectIdle(media.sent.slice(before));
+  await expect(
+    gateway.awaitPlaybackBoundary(sessionId, fence, signal),
+  ).rejects.toThrow("pbx_playback_boundary_audio_missing");
+  expectIdle(media.sent);
+
+  media.sent.length = 0;
+  gateway.sendAudio(sessionId, noticeAudio);
+  vi.advanceTimersByTime(240);
+  expect(media.sent).toEqual([noticeAudio]);
+  const completed = vi.fn();
+  const boundary = gateway.awaitPlaybackBoundary(sessionId, fence, signal);
+  void boundary.then(completed);
+  expect(media.sent).toEqual([
+    noticeAudio,
+    "START_MEDIA_BUFFERING",
+    expect.stringMatching(/^STOP_MEDIA_BUFFERING /),
+  ]);
+  const markerId = String(media.sent.at(-1)).split(" ")[1];
+  media.receive(
+    "MEDIA_BUFFERING_COMPLETED 11111111-1111-4111-8111-111111111111",
+  );
+  await vi.advanceTimersByTimeAsync(240);
+  expectIdle(media.sent.slice(3));
+  expect(completed).not.toHaveBeenCalled();
+  media.receive(`MEDIA_BUFFERING_COMPLETED ${markerId}`);
+  await expect(boundary).resolves.toEqual({
+    connectionId: "conn-1",
+    sessionId,
+    markerId,
+  });
+  expect(inbound).not.toHaveBeenCalled();
+});
+
+it("refills immediately on barge-in but keeps speech first across XOFF/XON", async () => {
+  const { gateway, media } = await pairedGateway();
+  await gateway.activateAuthorizedRecording(sessionId, "consented");
+  expectIdle(media.sent);
+  media.sent.length = 0;
+  gateway.flush(sessionId);
+  expect(media.sent[0]).toBe("FLUSH_MEDIA");
+  expectIdle(media.sent.slice(1));
+  media.receive("MEDIA_XOFF");
+  media.sent.length = 0;
+  const transmitted = vi.fn();
+  expect(gateway.sendAudio(sessionId, noticeAudio, transmitted)).toBe("queued");
+  vi.advanceTimersByTime(500);
+  expect(media.sent).toEqual([]);
+  expect(transmitted).not.toHaveBeenCalled();
+  media.receive("MEDIA_XON");
+  expect(media.sent[0]).toEqual(noticeAudio);
+  expectIdle(media.sent.slice(1));
+  expect(transmitted).toHaveBeenCalledOnce();
+});
+
+it.each(["handoff", "socket close", "stop"] as const)(
+  "stops paired playout and releases its timer on %s",
+  async (reason) => {
+    const { gateway, media } = await pairedGateway();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    expectIdle(media.sent);
+    media.sent.length = 0;
+    if (reason === "handoff") {
+      expect(gateway.fencePendingHumanHandoff(sessionId)).toBe(true);
+      expect(media.sent).toEqual(["FLUSH_MEDIA"]);
+    } else if (reason === "socket close") {
+      media.emit("close", {});
+    } else {
+      gateway.stop();
+    }
+    const sent = media.sent.slice();
+    vi.advanceTimersByTime(500);
+    expect(media.sent).toEqual(sent);
+    expect(vi.getTimerCount()).toBe(0);
+  },
+);
+
+describe("returning a fenced call to the AI", () => {
+  it("restores the same authorised clock and whole frames, once", async () => {
+    const { gateway, media } = await pairedGateway();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    expect(gateway.fencePendingHumanHandoff(sessionId)).toBe(true);
+    vi.advanceTimersByTime(500);
+    media.sent.length = 0;
+    vi.advanceTimersByTime(500);
+    expect(media.sent).toEqual([]);
+    expect(gateway.reopenWaitingCallAudio(sessionId)).toBe(true);
+    expect(media.sent.length).toBeGreaterThan(0);
+    expectIdle(media.sent.filter((x) => typeof x !== "string"));
+    gateway.sendAudio(sessionId, Buffer.alloc(80, 1), vi.fn());
+    gateway.sendAudio(sessionId, Buffer.alloc(80, 2), vi.fn());
+    expect(media.sent.filter((x) => x instanceof Uint8Array && x[0] === 1 && x.length === 160)).toHaveLength(1);
+    expect(gateway.reopenWaitingCallAudio(sessionId)).toBe(true);
+    expect(vi.getTimerCount()).toBe(1);
+  });
+  it("sends no silence while the fence holds or the leg is gone", async () => {
+    const { gateway, media } = await pairedGateway();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    expect(gateway.fencePendingHumanHandoff(sessionId)).toBe(true);
+    media.sent.length = 0;
+    vi.advanceTimersByTime(500);
+    expect(media.sent).toEqual([]);
+    media.emit("close", {});
+    media.sent.length = 0;
+    gateway.reopenWaitingCallAudio(sessionId);
+    vi.advanceTimersByTime(500);
+    expect(media.sent).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+  it("does not start a clock for a call that never had an authorised one", async () => {
+    const { gateway, media } = await pairedGateway();
+    expect(gateway.fencePendingHumanHandoff(sessionId)).toBe(true);
+    media.sent.length = 0;
+    expect(gateway.reopenWaitingCallAudio(sessionId)).toBe(true);
+    vi.advanceTimersByTime(500);
+    expect(media.sent).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+it.each(["carrier", "media"] as const)(
+  "stops idle playout on the destroyed %s leg before StasisEnd",
+  async (leg) => {
+    const { gateway, media } = await pairedGateway();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    expectIdle(media.sent);
+    const context = gateway.controller.bookingPlaybackContext(sessionId);
+    expect(context?.captureId).toBeTruthy();
+    const destroyed = {
+      type: "ChannelDestroyed" as const,
+      application: carrier.application,
+      channel: leg === "carrier" ? carrier.channel : external,
+      cause: 16,
+    };
+    media.sent.length = 0;
+    await gateway.controller.handleEvent({
+      ...destroyed,
+      channel: { ...destroyed.channel, id: "other-call" },
+    });
+    vi.advanceTimersByTime(200);
+    expectIdle(media.sent);
+    media.sent.length = 0;
+    await gateway.controller.handleEvent(destroyed);
+    vi.advanceTimersByTime(400);
+    expect(media.sent).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(gateway.controller.bookingPlaybackContext(sessionId)).toEqual(
+      context,
+    );
+  },
+);
+
+it("keeps a destroyed bridge silent when a pending arm succeeds late", async () => {
+  const events = new EventEmitter();
+  const arming = once(events, "arming");
+  const { gateway, media } = await pairedGateway(async () => {
+    events.emit("arming");
+    await once(events, "release");
+  });
+  const result = gateway.activateAuthorizedRecording(sessionId, "consented");
+  await arming;
+  await gateway.controller.handleEvent({
+    type: "ChannelDestroyed",
+    application: carrier.application,
+    channel: external,
+    cause: 16,
+  });
+  events.emit("release");
+  await result;
+  vi.advanceTimersByTime(400);
+  expect(media.sent).toEqual([]);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it.each(["carrier", "media"] as const)(
+  "rejects late consent on a destroyed %s leg",
+  async (leg) => {
+    const attach = vi.fn(async () => ({ close: vi.fn() }));
+    const arm = vi.fn(async () => {});
+    const { gateway, media } = await pairedGateway(arm, attach);
+    await gateway.controller.handleEvent({
+      type: "ChannelDestroyed",
+      application: carrier.application,
+      channel: leg === "carrier" ? carrier.channel : external,
+      cause: 16,
+    });
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    expect([attach.mock.calls.length, arm.mock.calls.length]).toEqual([0, 0]);
+    expect(
+      gateway.controller.bookingPlaybackContext(sessionId),
+    ).toBeUndefined();
+    expect(
+      gateway.controller.recordingNoticeContext(sessionId),
+    ).toBeUndefined();
+    expect(media.sent).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+  },
+);
+
+it("rejects late attachment after the media leg is destroyed", async () => {
+  const close = vi.fn();
+  const events = new EventEmitter();
+  const attaching = once(events, "attaching");
+  const arm = vi.fn(async () => {});
+  const { gateway, media } = await pairedGateway(arm, async () => {
+    events.emit("attaching");
+    await once(events, "release");
+    return { close };
+  });
+  const result = gateway.activateAuthorizedRecording(sessionId, "consented");
+  await attaching;
+  await gateway.controller.handleEvent({
+    type: "ChannelDestroyed",
+    application: carrier.application,
+    channel: external,
+    cause: 16,
+  });
+  events.emit("release");
+  await result;
+  expect(close).toHaveBeenCalledOnce();
+  expect(arm).not.toHaveBeenCalled();
+  expect(gateway.controller.bookingPlaybackContext(sessionId)).toBeUndefined();
+  expect(media.sent).toEqual([]);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+describe("paired silence after a PBX flush", () => {
+  it("keeps the clock going during repeated clears but invalidates the local fence", async () => {
+    const { gateway, media } = await pairedGateway();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    gateway.flush(sessionId);
+    expect(media.sent).toContain("FLUSH_MEDIA");
+    media.sent.length = 0;
+    const fence = gateway.capturePlaybackFence(sessionId);
+    gateway.flush(sessionId);
+    expect(gateway.isRecordingNoticeCurrent(sessionId, fence)).toBe(false);
+    for (let i = 0; i < 40; i++) {
+      vi.advanceTimersByTime(100);
+      gateway.flush(sessionId);
+    }
+    expectIdle(media.sent);
+    expect(media.sent.length).toBeLessThanOrEqual(202);
+  });
+  it("flushes every transmitted application chunk even if its bytes are silence", async () => {
+    const { gateway, media } = await pairedGateway();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    gateway.flush(sessionId);
+    media.sent.length = 0;
+    for (const frame of [noticeAudio, Buffer.alloc(160, 0xff), freshFrame]) {
+      const sent = vi.fn();
+      gateway.sendAudio(sessionId, frame, sent);
+      expect(sent).toHaveBeenCalledOnce();
+      vi.advanceTimersByTime(220);
+      gateway.flush(sessionId);
+      gateway.flush(sessionId);
+    }
+    expect(media.sent.filter((x) => x === "FLUSH_MEDIA")).toHaveLength(3);
+  });
+  it("physically cancels a pending playback marker and ignores its late acknowledgement", async () => {
+    const { gateway, media } = await pairedGateway();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    gateway.flush(sessionId);
+    const fence = gateway.capturePlaybackFence(sessionId);
+    gateway.sendAudio(sessionId, noticeAudio);
+    const pending = gateway.awaitPlaybackBoundary(
+      sessionId,
+      fence,
+      new AbortController().signal,
+    );
+    const marker = String(media.sent.at(-1)).split(" ")[1];
+    media.sent.length = 0;
+    gateway.flush(sessionId);
+    media.receive("MEDIA_BUFFERING_COMPLETED " + marker);
+    await expect(pending).rejects.toThrow("pbx_playback_boundary_invalidated");
+    expect(media.sent[0]).toEqual("FLUSH_MEDIA");
+    expect(gateway.isRecordingNoticeCurrent(sessionId, fence)).toBe(false);
+  });
+  it("rejects a physical clear if the first paired refill closes the socket", async () => {
+    const { gateway, media } = await pairedGateway();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    media.sent.length = 0;
+    vi.spyOn(media, "send").mockImplementation((frame) => {
+      if (typeof frame !== "string") throw new Error("idle wire failure");
+      media.sent.push(frame);
+    });
+    expect(() => gateway.flush(sessionId)).toThrow("pbx_media_flush_failed");
+    expect(media.sent[0]).toBe("FLUSH_MEDIA");
+    expect(media.close).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(() => gateway.flush(sessionId)).toThrow("pbx_media_flush_failed");
+  });
+  it("never treats a failed clear as proof of idle", async () => {
+    const { gateway, media } = await pairedGateway();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    gateway.flush(sessionId);
+    gateway.sendAudio(sessionId, noticeAudio);
+    media.sent.length = 0;
+    const send = vi.spyOn(media, "send").mockImplementationOnce(() => {
+      throw new Error("wire failure");
+    });
+    expect(() => gateway.flush(sessionId)).toThrow("wire failure");
+    send.mockRestore();
+    gateway.flush(sessionId);
+    expect(media.sent[0]).toBe("FLUSH_MEDIA");
+  });
+  it("discards queued audio under XOFF and never skips a handoff clear", async () => {
+    const { gateway, media } = await pairedGateway();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    gateway.flush(sessionId);
+    media.receive("MEDIA_XOFF");
+    const discard = vi.fn(),
+      sent = vi.fn();
+    media.sent.length = 0;
+    expect(gateway.sendAudio(sessionId, noticeAudio, sent, discard)).toBe(
+      "queued",
+    );
+    gateway.flush(sessionId);
+    expect(discard).toHaveBeenCalledOnce();
+    expect(media.sent).toEqual(["FLUSH_MEDIA"]);
+    media.receive("MEDIA_XON");
+    expect(sent).not.toHaveBeenCalled();
+    media.sent.length = 0;
+    expect(gateway.fencePendingHumanHandoff(sessionId)).toBe(true);
+    expect(media.sent).toEqual(["FLUSH_MEDIA"]);
+    vi.advanceTimersByTime(400);
+    expect(media.sent).toEqual(["FLUSH_MEDIA"]);
+  });
+  it("does not acknowledge clears on detached sockets or on calls without authorized paired playout", async () => {
+    const { gateway, media } = await pairedGateway();
+    gateway.flush(sessionId);
+    gateway.flush(sessionId);
+    expect(media.sent).toEqual(["FLUSH_MEDIA", "FLUSH_MEDIA"]);
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    gateway.flush(sessionId);
+    media.emit("close", {});
+    expect(() => gateway.flush(sessionId)).toThrow();
+  });
+});
+
+describe("sub-frame speech chunks on an authorized leg", () => {
+  const speech = (n: number, v: number) => Buffer.alloc(n, v);
+  const bytes = (sent: Wire["sent"]) =>
+    sent.filter((x): x is Uint8Array => typeof x !== "string");
+  const spoken = (sent: Wire["sent"]) =>
+    bytes(sent).filter((x) => x.some((y) => y !== 0xff && y !== 0xd5));
+  it("settles only after the whole frame is sent (80+80)", async () => {
+    const { gateway, media } = await pairedGateway();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    gateway.flush(sessionId);
+    media.sent.length = 0;
+    const a = vi.fn(), b = vi.fn();
+    expect(gateway.sendAudio(sessionId, speech(80, 1), a)).toBe("queued");
+    expect(a).not.toHaveBeenCalled();
+    expect(spoken(media.sent)).toHaveLength(0);
+    expect(gateway.sendAudio(sessionId, speech(80, 2), b)).toBeUndefined();
+    expect(a).toHaveBeenCalledOnce();
+    expect(b).toHaveBeenCalledOnce();
+    const frames = spoken(media.sent);
+    expect(frames).toHaveLength(1);
+    expect(frames[0]).toHaveLength(160);
+    expect([...frames[0]!.subarray(0, 80)].every((x) => x === 1)).toBe(true);
+    expect([...frames[0]!.subarray(80)].every((x) => x === 2)).toBe(true);
+  });
+  it("holds the unsent part of 240 bytes until the next 80 complete it", async () => {
+    const { gateway, media } = await pairedGateway();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    gateway.flush(sessionId);
+    media.sent.length = 0;
+    const a = vi.fn(), b = vi.fn();
+    gateway.sendAudio(sessionId, speech(240, 1), a);
+    expect(spoken(media.sent).map((x) => x.length)).toEqual([160]);
+    expect(a).not.toHaveBeenCalled();
+    gateway.sendAudio(sessionId, speech(80, 2), b);
+    expect(a).toHaveBeenCalledOnce();
+    expect(b).toHaveBeenCalledOnce();
+    expect(spoken(media.sent).map((x) => x.length)).toEqual([160, 160]);
+  });
+  it("discards a half frame on interruption and never reports it sent", async () => {
+    const { gateway, media } = await pairedGateway();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    gateway.flush(sessionId);
+    const sent = vi.fn(), dropped = vi.fn();
+    gateway.sendAudio(sessionId, speech(80, 1), sent, dropped);
+    gateway.flush(sessionId);
+    expect(sent).not.toHaveBeenCalled();
+    expect(dropped).toHaveBeenCalledOnce();
+    media.sent.length = 0;
+    gateway.sendAudio(sessionId, speech(160, 3), vi.fn());
+    expect(spoken(media.sent).map((x) => x.every((y) => y === 3))).toEqual([true]);
+    gateway.flush(sessionId);
+    expect(sent).not.toHaveBeenCalled();
+    expect(dropped).toHaveBeenCalledOnce();
+  });
+  it("keeps a frame tail queued under XOFF and settles it once on XON", async () => {
+    const { gateway, media } = await pairedGateway();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    gateway.flush(sessionId);
+    media.receive("MEDIA_XOFF");
+    media.sent.length = 0;
+    const a = vi.fn();
+    gateway.sendAudio(sessionId, speech(240, 1), a);
+    expect(spoken(media.sent)).toHaveLength(0);
+    media.receive("MEDIA_XON");
+    expect(spoken(media.sent).map((x) => x.length)).toEqual([160]);
+    expect(a).not.toHaveBeenCalled();
+    gateway.endAudioSegment(sessionId, "discard");
+    expect(a).not.toHaveBeenCalled();
+  });
+  it("applies a segment end in order behind audio queued under XOFF", async () => {
+    const { gateway, media } = await pairedGateway();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    gateway.flush(sessionId);
+    media.receive("MEDIA_XOFF");
+    const a = vi.fn(), dropped = vi.fn();
+    gateway.sendAudio(sessionId, speech(240, 1), a, dropped);
+    gateway.endAudioSegment(sessionId, "discard");
+    gateway.sendAudio(sessionId, speech(160, 2), vi.fn());
+    media.sent.length = 0;
+    media.receive("MEDIA_XON");
+    expect(a).not.toHaveBeenCalled();
+    expect(dropped).toHaveBeenCalledOnce();
+    expect(spoken(media.sent).map((x) => [x.length, x[0]])).toEqual([[160, 1], [160, 2]]);
+  });
+  it("completes a finished response's tail with idle samples and settles once", async () => {
+    const { gateway, media } = await pairedGateway();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    gateway.flush(sessionId);
+    media.sent.length = 0;
+    const a = vi.fn();
+    gateway.sendAudio(sessionId, speech(80, 1), a);
+    gateway.endAudioSegment(sessionId, "complete");
+    expect(a).toHaveBeenCalledOnce();
+    expect(spoken(media.sent).map((x) => x.length)).toEqual([160]);
+    gateway.endAudioSegment(sessionId, "complete");
+    expect(a).toHaveBeenCalledOnce();
+  });
+  it("isolates a cancelled response's tail from the next response", async () => {
+    const { gateway, media } = await pairedGateway();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    gateway.flush(sessionId);
+    media.sent.length = 0;
+    const old = vi.fn(), dropped = vi.fn();
+    gateway.sendAudio(sessionId, speech(80, 1), old, dropped);
+    gateway.endAudioSegment(sessionId, "discard");
+    expect(dropped).toHaveBeenCalledOnce();
+    gateway.sendAudio(sessionId, speech(160, 2), vi.fn());
+    const out = spoken(media.sent);
+    expect(out).toHaveLength(1);
+    expect(out[0]!.every((x) => x === 2)).toBe(true);
+    expect(old).not.toHaveBeenCalled();
+  });
+  it("drops the local tail even when FLUSH_MEDIA throws", async () => {
+    const { gateway, media } = await pairedGateway();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    gateway.flush(sessionId);
+    const old = vi.fn(), dropped = vi.fn();
+    gateway.sendAudio(sessionId, speech(80, 1), old, dropped);
+    const send = media.send;
+    media.send = ((d: unknown) => {
+      if (d === "FLUSH_MEDIA" || String(d).includes("FLUSH_MEDIA")) throw new Error("boom");
+      return send.call(media, d as never);
+    }) as typeof media.send;
+    expect(() => gateway.flush(sessionId)).toThrow();
+    media.send = send;
+    expect(dropped).toHaveBeenCalledOnce();
+    media.sent.length = 0;
+    gateway.sendAudio(sessionId, speech(160, 2), vi.fn());
+    const out = spoken(media.sent);
+    expect(out.every((x) => x.every((y) => y === 2))).toBe(true);
+  });
+  it("drops a pending tail on flush so it never leaks into the next speech", async () => {
+    const { gateway, media } = await pairedGateway();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    gateway.sendAudio(sessionId, speech(80, 1), vi.fn());
+    gateway.flush(sessionId);
+    media.sent.length = 0;
+    gateway.sendAudio(sessionId, speech(160, 3), vi.fn());
+    const out = bytes(media.sent).filter((x) => x.some((y) => y === 3 || y === 1));
+    expect(out).toHaveLength(1);
+    expect(out[0]!.every((x) => x === 3)).toBe(true);
+  });
+});
+
+describe("paired silence after a confirmed marker", () => {
+  async function prompt(armed = true) {
+    const { gateway, media } = await pairedGateway();
+    if (armed)
+      await gateway.activateAuthorizedRecording(sessionId, "consented");
+    const fence = gateway.capturePlaybackFence(sessionId);
+    gateway.sendAudio(sessionId, noticeAudio);
+    const controller = new AbortController();
+    const pending = gateway.awaitPlaybackBoundary(
+      sessionId,
+      fence,
+      controller.signal,
+    );
+    expect(media.sent.at(-2)).toBe("START_MEDIA_BUFFERING");
+    const marker = String(media.sent.at(-1)).split(" ")[1];
+    const reply = () => media.receive("MEDIA_BUFFERING_COMPLETED " + marker);
+    media.sent.length = 0;
+    return { gateway, media, fence, controller, pending, reply };
+  }
+
+  it("keeps clock frames after a matching STOP but invalidates the local fence", async () => {
+    const { gateway, media, fence, pending, reply } = await prompt();
+    vi.advanceTimersByTime(400);
+    expectIdle(media.sent);
+    reply();
+    await pending;
+    expect(gateway.isRecordingNoticeCurrent(sessionId, fence)).toBe(true);
+    media.sent.length = 0;
+    gateway.flush(sessionId);
+    expect(gateway.isRecordingNoticeCurrent(sessionId, fence)).toBe(false);
+    vi.advanceTimersByTime(200);
+    gateway.flush(sessionId);
+    expectIdle(media.sent);
+  });
+
+  it.each(["before", "after"] as const)(
+    "physically clears application silence sent %s the acknowledgement",
+    async (when) => {
+      const { gateway, media, pending, reply } = await prompt();
+      const send = () => gateway.sendAudio(sessionId, Buffer.alloc(160, 0xff));
+      if (when === "before") send();
+      reply();
+      await pending;
+      if (when === "after") send();
+      vi.advanceTimersByTime(400);
+      reply();
+      media.sent.length = 0;
+      gateway.flush(sessionId);
+      expect(media.sent[0]).toBe("FLUSH_MEDIA");
+    },
+  );
+
+  it("requires a clear after an attempted write throws during marker flight", async () => {
+    const { gateway, media, pending, reply } = await prompt();
+    vi.spyOn(media, "send").mockImplementationOnce(() => {
+      throw new Error("wire");
+    });
+    expect(() => gateway.sendAudio(sessionId, freshFrame)).toThrow("wire");
+    reply();
+    await expect(pending).rejects.toThrow("pbx_playback_boundary_invalidated");
+    gateway.flush(sessionId);
+    expect(media.sent[0]).toBe("FLUSH_MEDIA");
+  });
+
+  it.each(["abort", "mismatch", "xoff"] as const)(
+    "requires a clear after %s even on a late reply",
+    async (cause) => {
+      const { gateway, media, pending, controller, reply } = await prompt();
+      if (cause === "abort") controller.abort();
+      if (cause === "mismatch")
+        media.receive(
+          "MEDIA_BUFFERING_COMPLETED 11111111-1111-4111-8111-111111111111",
+        );
+      if (cause === "xoff") {
+        media.receive("MEDIA_XOFF");
+        media.receive("MEDIA_XON");
+      }
+      media.sent.length = 0;
+      gateway.flush(sessionId);
+      reply();
+      await expect(pending).rejects.toThrow(
+        /pbx_playback_boundary_(invalidated|aborted)/,
+      );
+      expect(media.sent[0]).toBe("FLUSH_MEDIA");
+    },
+  );
+
+  it("does not adopt a marker issued before paired recording was armed", async () => {
+    const { gateway, media, pending, reply } = await prompt(false);
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    reply();
+    await pending;
+    media.sent.length = 0;
+    gateway.flush(sessionId);
+    expect(media.sent[0]).toBe("FLUSH_MEDIA");
+  });
+
+  it.each(["handoff", "xoff", "write failure"] as const)(
+    "loses clearance on %s after acknowledgement",
+    async (cause) => {
+      const { gateway, media, pending, reply } = await prompt();
+      reply();
+      await pending;
+      if (cause === "xoff") {
+        media.receive("MEDIA_XOFF");
+        media.receive("MEDIA_XON");
+      }
+      if (cause === "write failure") {
+        vi.spyOn(media, "send").mockImplementationOnce(() => {
+          throw new Error("wire");
+        });
+        expect(() => gateway.sendAudio(sessionId, freshFrame)).toThrow("wire");
+      }
+      media.sent.length = 0;
+      if (cause === "handoff")
+        expect(gateway.fencePendingHumanHandoff(sessionId)).toBe(true);
+      else gateway.flush(sessionId);
+      expect(media.sent[0]).toBe("FLUSH_MEDIA");
+    },
+  );
+});
