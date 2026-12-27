@@ -4,6 +4,7 @@ import { AuditNotificationService } from "../../../apps/api/src/modules/audit-no
 import { BillingSettlementService } from "../../../apps/api/src/modules/billing-settlement/billing-settlement.service";
 import { BillingSettlementRepository } from "../../../apps/api/src/modules/billing-settlement/billing-settlement.repository";
 import { settlementChannelKeyForTrip } from "../../../apps/api/src/modules/billing-settlement/settlement-matrix";
+import { FleetPartnerService } from "../../../apps/api/src/modules/fleet-partner/fleet-partner.service";
 import type { OwnedMobilityTripCompletedEvent } from "../../../apps/api/src/modules/owned-mobility/owned-mobility-events";
 
 const issuer = "f14-issuer";
@@ -136,6 +137,52 @@ describe("completion is one UTC instant across statements", () => {
     ).toEqual(pairs);
     expect(batches[0]!.totalAmount.amountMinor).toBe(12346);
   });
+
+  it("keeps fleet lines in the driver's UTC month when the statement is rebuilt", async () => {
+    const billing = new BillingSettlementService(
+      new AuditNotificationService(),
+    );
+    await billing.publishDriverFeePlan({
+      planName: "Fleet month",
+      version: "f14-fleet",
+      serviceFeeBps: 1500,
+      reimbursementMode: "platform_funded",
+    });
+    const fleet = new FleetPartnerService(
+      billing,
+      { listOrders: () => [] } as never,
+      {
+        listDrivers: () => [],
+        listVehicles: () => [],
+        listSupplyPairs: () => [],
+      } as never,
+    );
+    for (const event of [
+      card("earlier", "2026-10-01T00:30:00+08:00"),
+      card("later", "2026-09-30T17:00:00Z"),
+    ]) {
+      await billing.handleOwnedMobilityTripCompleted({
+        ...event,
+        driverId: "drv-demo-001",
+      });
+    }
+    const fleetId = "fleet-demo-001";
+    const trips = await fleet.listPortalTrips(fleetId, "2026-09");
+    const statements = await fleet.listFleetPartnerStatements(
+      fleetId,
+      "2026-09",
+    );
+    expect(statements).toHaveLength(1);
+    expect(statements[0]!.lines.map((line) => line.orderId)).toEqual([
+      "later",
+      "earlier",
+    ]);
+    expect(trips.map((trip) => trip.orderId)).toEqual(["later", "earlier"]);
+    expect(trips.every((trip) => trip.sponsorFunded)).toBe(true);
+    expect(await fleet.listFleetPartnerStatements(fleetId, "2026-10")).toEqual(
+      [],
+    );
+  });
 });
 
 describe("referral attribution belongs to the booked order", () => {
@@ -145,6 +192,40 @@ describe("referral attribution belongs to the booked order", () => {
     businessDispatchSubtype: "enterprise_dispatch",
     referralAttributed: true,
   };
+  it("finds a replayed referral once in the UTC month and excludes other entries", async () => {
+    const service = new BillingSettlementService(
+      new AuditNotificationService(),
+    );
+    const slug = "referral-demo-community";
+    const event = {
+      ...card("referral-utc", "2026-10-01T00:30:00+08:00"),
+      tenantId: "tenant-demo-001",
+      businessDispatchSubtype: "enterprise_dispatch" as const,
+      partnerId: "partner-referral-demo-001",
+      partnerProgramId: null,
+      partnerEntrySlug: slug,
+      benefitReference: null,
+      eligibilityVerificationId: null,
+      issuerAuthorizationRef: null,
+      grossEarning: { currency: PLATFORM_CURRENCY, amountMinor: 28000 },
+    };
+    await service.handleOwnedMobilityTripCompleted(event);
+    await service.handleOwnedMobilityTripCompleted(event);
+    await service.handleOwnedMobilityTripCompleted({
+      ...event,
+      orderId: "elsewhere",
+      partnerEntrySlug: "other-entry",
+    });
+    const list = await service.listReferralStatements(slug);
+    const september = await service.getReferralStatement(slug, "2026-09");
+    expect(list.find((row) => row.period === "2026-09")).toEqual(september);
+    expect(september.lines.map((line) => line.tripId)).toEqual([event.orderId]);
+    expect(september.totals.gmv.amountMinor).toBe(28000);
+    expect(september.totals.shareTotal.amountMinor).toBe(4200);
+    expect((await service.getReferralStatement(slug, "2026-10")).lines).toEqual(
+      [],
+    );
+  });
   it("preserves issuer, legacy, forwarded, phone and enterprise classifications", () => {
     expect(settlementChannelKeyForTrip(referral)).toBe("partner_referral");
     expect(
