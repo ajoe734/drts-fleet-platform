@@ -176,7 +176,15 @@ async function mount(options: MountOptions = {}) {
     apiBaseUrl: "http://unit.invalid",
   };
   const Page = loadCallcenterPage();
-  render(<Page />);
+  // Settle the immediate mock response before the first role lookup. Keep
+  // tests that explicitly hold a response in control of the pending state.
+  if (!options.sessionsResponse && options.waitForInitialLoad !== false) {
+    await React.act(async () => {
+      render(<Page />);
+    });
+  } else {
+    render(<Page />);
+  }
   if (
     options.waitForInitialLoad !== false &&
     initialSessions.length > 0 &&
@@ -195,33 +203,31 @@ async function mount(options: MountOptions = {}) {
 }
 
 function queryButtonsByLabel(matcher: string | RegExp): HTMLButtonElement[] {
-  // Full-page role lookups re-compute accessible names for unrelated controls
-  // on every poll. Skip plain-text buttons (including simple span wrappers
-  // with no ARIA/alt/title/form/svg descendants) whose text cannot match.
-  // Let Testing Library decide visibility, roles and names in each remaining group.
-  const matchesText = (value: string) =>
-    typeof matcher === "string" ? value === matcher : matcher.test(value);
+  // A decorative or hidden span can interrupt the raw text without
+  // contributing to the accessible name. Only exclude plain spans if a
+  // character required by the literal label is missing entirely.
+  const literal =
+    typeof matcher === "string"
+      ? matcher
+      : matcher.flags === "" && /^[a-zA-Z0-9 ]+$/.test(matcher.source)
+        ? matcher.source
+        : "";
+  const required = Array.from(literal.replace(/\s/g, ""));
   const groups = new Set<HTMLElement>();
   for (const button of document.querySelectorAll<HTMLButtonElement>(
-    'button, [role~="button"]',
+    'button, [role~="button"], input[type="button"], input[type="submit"], input[type="reset"], input[type="image"]',
   )) {
     const text = (button.textContent ?? "").replace(/\s+/g, " ").trim();
-    const spacedText =
-      button.childElementCount === 0
-        ? text
-        : Array.from(button.childNodes, (node) => node.textContent ?? "")
-            .join(" ")
-            .replace(/\s+/g, " ")
-            .trim();
     if (
+      button.tagName !== "INPUT" &&
       !button.matches("[aria-label], [aria-labelledby], [title], [id]") &&
       !button.closest("label") &&
-      (button.childElementCount === 0 ||
-        !button.querySelector(
-          "[aria-label], [aria-labelledby], [title], [alt], [role], input, textarea, select, svg",
-        )) &&
-      !matchesText(text) &&
-      !matchesText(spacedText)
+      (button.childElementCount === 0
+        ? !(typeof matcher === "string" ? text === matcher : matcher.test(text))
+        : required.some((char) => !text.includes(char)) &&
+          !button.querySelector(
+            ":not(span), [aria-label], [aria-labelledby], [title], [role]",
+          ))
     )
       continue;
     if (button.parentElement) groups.add(button.parentElement);
