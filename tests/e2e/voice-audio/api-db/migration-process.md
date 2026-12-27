@@ -41,6 +41,14 @@ Key properties:
   while `exited === false`. After `exited === true`, only signal `0` is used to
   poll `process.kill(-pid, 0)` until `ESRCH` (up to
   `MIGRATION_GROUP_REAP_MAX_ATTEMPTS = 100` polls at `10 ms`).
+- **Per-invocation private `TMPDIR`**: Each call creates a fresh `0700`
+  `voice-migration-tmp-*` directory under the caller's `TMPDIR` (or
+  `os.tmpdir()`), passes it as `TMPDIR` to the supervised process group, and
+  removes only that private directory in `finally` after pipe close and
+  process-group `ESRCH` settlement — before returning or rejecting. Thus
+  `db-apply.sh`'s `mktemp` metadata and `tee` stderr files are never left
+  behind at ledger verification or `DROP DATABASE` even under `SIGKILL`, while
+  peer files in the caller's `TMPDIR` remain untouched.
 - **Immediate startup-error settlement**: The `error` event settles the promise
   immediately instead of waiting for `close` or the timeout.
 - **Preserved invariants**: `psql --version` (`5_000 ms`),

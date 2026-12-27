@@ -2,7 +2,9 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -375,6 +377,138 @@ done
           maxBufferBytes: -1,
         }),
       ).rejects.toThrow("buffer limit must be positive");
+      expectSentinelAlive(peer);
+    });
+
+    it("isolates and cleans per-invocation private TMPDIR across normal, non-zero, timeout, overflow, and startup error", async () => {
+      const callerTmp = join(dir, "caller-tmp");
+      mkdirSync(callerTmp, { mode: 0o700 });
+      const peerFile = join(callerTmp, "peer-sentinel.txt");
+      writeFileSync(peerFile, "peer-intact");
+
+      const limit = 64 * 1024;
+      const cases = [
+        {
+          name: "normal",
+          body: "exit 0",
+          timeoutMs: 5_000,
+          maxBufferBytes: MIGRATION_MAX_BUFFER_BYTES,
+          shouldFail: false,
+          expectSpawned: true,
+        },
+        {
+          name: "non-zero",
+          body: "exit 19",
+          timeoutMs: 5_000,
+          maxBufferBytes: MIGRATION_MAX_BUFFER_BYTES,
+          shouldFail: true,
+          expectSpawned: true,
+        },
+        {
+          name: "timeout",
+          body: 'sleep 10 & wait "$!"',
+          timeoutMs: 300,
+          maxBufferBytes: MIGRATION_MAX_BUFFER_BYTES,
+          shouldFail: true,
+          expectSpawned: true,
+        },
+        {
+          name: "overflow",
+          body: `head -c ${limit + 1} /dev/zero; sleep 10 & wait "$!"`,
+          timeoutMs: 5_000,
+          maxBufferBytes: limit,
+          shouldFail: true,
+          expectSpawned: true,
+        },
+        {
+          name: "startup-error",
+          body: "exit 0",
+          shell: join(dir, "does-not-exist-shell"),
+          timeoutMs: 5_000,
+          maxBufferBytes: MIGRATION_MAX_BUFFER_BYTES,
+          shouldFail: true,
+          expectSpawned: false,
+        },
+      ];
+
+      for (const testCase of cases) {
+        const tmpRecord = join(dir, "child-tmpdir");
+        const modeRecord = join(dir, "child-tmpdir-mode");
+        rmSync(tmpRecord, { force: true });
+        rmSync(modeRecord, { force: true });
+        rmSync(join(dir, "group"), { force: true });
+        const script = writeFixtureScript(`
+printf '%s' "$TMPDIR" >child-tmpdir
+stat -c '%a' "$TMPDIR" >child-tmpdir-mode
+tmp_file="$(mktemp)"
+printf '%s %s\\n' "${SYNTHETIC_MARKER}" "$DATABASE_URL" >"$tmp_file"
+${testCase.body}
+`);
+        let caught: unknown;
+        try {
+          await runIsolatedMigrationCommand({
+            command: "bash",
+            args: [script],
+            cwd: dir,
+            env: {
+              ...MINIMAL_ENV,
+              DATABASE_URL: SYNTHETIC_URL,
+              TMPDIR: callerTmp,
+            },
+            ...(testCase.shell !== undefined ? { shell: testCase.shell } : {}),
+            timeoutMs: testCase.timeoutMs,
+            maxBufferBytes: testCase.maxBufferBytes,
+          });
+        } catch (error) {
+          caught = error;
+        }
+
+        if (testCase.shouldFail) {
+          expectRedactedError(caught);
+          expect((caught as Error).stack ?? "").not.toContain(callerTmp);
+        } else {
+          expect(caught).toBeUndefined();
+        }
+
+        if (testCase.expectSpawned) {
+          const observedTmpDir = readFileSync(tmpRecord, "utf8");
+          const observedMode = readFileSync(modeRecord, "utf8").trim();
+          expect(
+            observedTmpDir.startsWith(`${callerTmp}/voice-migration-tmp-`),
+          ).toBe(true);
+          expect(observedMode).toBe("700");
+          expect(existsSync(observedTmpDir)).toBe(false);
+          const group = Number(readFileSync(join(dir, "group"), "utf8").trim());
+          expect(isGroupGone(group)).toBe(true);
+        }
+
+        expect(readdirSync(callerTmp, { recursive: true }).map(String)).toEqual(
+          ["peer-sentinel.txt"],
+        );
+        expect(readFileSync(peerFile, "utf8")).toBe("peer-intact");
+        expectSentinelAlive(peer);
+      }
+    });
+
+    it("rejects non-existent env.TMPDIR with a redacted error", async () => {
+      const missingTmp = join(dir, "missing-tmpdir-secret");
+      let caught: unknown;
+      try {
+        await runIsolatedMigrationCommand({
+          command: "true",
+          args: [],
+          cwd: dir,
+          env: { ...MINIMAL_ENV, TMPDIR: missingTmp },
+          timeoutMs: 5_000,
+          maxBufferBytes: MIGRATION_MAX_BUFFER_BYTES,
+        });
+      } catch (error) {
+        caught = error;
+      }
+      expectRedactedError(caught);
+      expect((caught as Error).stack ?? "").not.toContain(
+        "missing-tmpdir-secret",
+      );
       expectSentinelAlive(peer);
     });
   },

@@ -2,9 +2,12 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import {
+  chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -132,6 +135,7 @@ describe.skipIf(process.platform === "win32")(
   () => {
     let originalCwd: string;
     let originalPath: string | undefined;
+    let originalTmpDir: string | undefined;
     let workDir: string;
     let peer: ChildProcess;
     let peerDone: Promise<unknown[]>;
@@ -139,6 +143,7 @@ describe.skipIf(process.platform === "win32")(
     beforeEach(() => {
       originalCwd = process.cwd();
       originalPath = process.env.PATH;
+      originalTmpDir = process.env.TMPDIR;
       workDir = mkdtempSync(join(tmpdir(), "voice-pg-run-lifecycle-"));
       mkdirSync(join(workDir, "operations/database"), { recursive: true });
       mkdirSync(join(workDir, "infra/migrations"), { recursive: true });
@@ -163,6 +168,11 @@ describe.skipIf(process.platform === "win32")(
       vi.restoreAllMocks();
       process.chdir(originalCwd);
       process.env.PATH = originalPath;
+      if (originalTmpDir === undefined) {
+        delete process.env.TMPDIR;
+      } else {
+        process.env.TMPDIR = originalTmpDir;
+      }
       try {
         if (peer.exitCode === null && peer.signalCode === null) {
           peer.kill("SIGTERM");
@@ -175,7 +185,7 @@ describe.skipIf(process.platform === "win32")(
       }
     });
 
-    function setupMockPool() {
+    function setupMockPool(callerTmpDir?: string) {
       const end = vi
         .spyOn(Pool.prototype, "end")
         .mockImplementation(async () => {});
@@ -187,6 +197,13 @@ describe.skipIf(process.platform === "win32")(
       let groupGoneAtDrop: boolean | null = null;
       let liveAtLedger: number[] = [];
       let groupGoneAtLedger: boolean | null = null;
+      let tmpEntriesAtDrop: string[] = [];
+      let tmpEntriesAtLedger: string[] = [];
+
+      const snapshotTmp = () =>
+        callerTmpDir
+          ? readdirSync(callerTmpDir, { recursive: true }).map(String).sort()
+          : [];
 
       const snapshotProcessState = () => {
         const pids = readRecordedPids(join(workDir, "pids"));
@@ -213,6 +230,7 @@ describe.skipIf(process.platform === "win32")(
           const state = snapshotProcessState();
           liveAtLedger = state.live;
           groupGoneAtLedger = state.groupGone;
+          tmpEntriesAtLedger = snapshotTmp();
           return {
             rows: [
               {
@@ -230,6 +248,7 @@ describe.skipIf(process.platform === "win32")(
           const state = snapshotProcessState();
           liveAtDrop = state.live;
           groupGoneAtDrop = state.groupGone;
+          tmpEntriesAtDrop = snapshotTmp();
           dropped = true;
           oid = undefined;
           return { rows: [] };
@@ -251,8 +270,27 @@ describe.skipIf(process.platform === "win32")(
           groupGoneAtDrop,
           liveAtLedger,
           groupGoneAtLedger,
+          tmpEntriesAtDrop,
+          tmpEntriesAtLedger,
         }),
       };
+    }
+
+    function installRealDbApply() {
+      for (const file of ["db-apply.sh", "db-common.sh"]) {
+        const dest = join(workDir, "operations/database", file);
+        copyFileSync(join(originalCwd, "operations/database", file), dest);
+        chmodSync(dest, 0o700);
+      }
+    }
+
+    function createCallerTmpDir() {
+      const callerTmpDir = join(workDir, "caller-tmp");
+      mkdirSync(callerTmpDir, { mode: 0o700 });
+      const peerFile = join(callerTmpDir, "peer-file.txt");
+      writeFileSync(peerFile, "peer-file-content");
+      process.env.TMPDIR = callerTmpDir;
+      return { callerTmpDir, peerFile };
     }
 
     function writeDbApply(body: string) {
@@ -450,6 +488,189 @@ head -c ${MIGRATION_MAX_BUFFER_BYTES + 1} /dev/zero
       expect(err.cause).toBeUndefined();
       expect(use).not.toHaveBeenCalled();
       expect(pool.state().dropped).toBe(true);
+      expect(peer.pid).toBeGreaterThan(1);
+      expect(isPidAlive(peer.pid!)).toBe(true);
+    });
+
+    it("restores caller TMPDIR on real db-apply.sh timeout without affecting peer files or processes", async () => {
+      installRealDbApply();
+      const { callerTmpDir, peerFile } = createCallerTmpDir();
+      const pool = setupMockPool(callerTmpDir);
+      writeFileSync(
+        join(workDir, "psql"),
+        `#!/bin/bash
+if [[ $1 == --version ]]; then
+  printf 'psql (PostgreSQL) 16.16\\n'
+  exit 0
+fi
+if [[ $* == *" -tAc "* ]]; then
+  printf 'f\\n'
+  exit 0
+fi
+if [[ $* == *" -f "* ]]; then
+  : > psql-invoked
+  printf '%s %s\\n' "${SYNTHETIC_MARKER}" "$DATABASE_URL" >&2
+  sleep 20
+  exit 1
+fi
+exit 98
+`,
+        { mode: 0o700 },
+      );
+
+      const spy = vi
+        .spyOn(migrationProcessRunner, "run")
+        .mockImplementation(async (options) => {
+          if (options.command === "psql") {
+            expect(options.args).toEqual(["--version"]);
+            expect(options.timeoutMs).toBe(MIGRATION_PSQL_CHECK_TIMEOUT_MS);
+            expect(options.maxBufferBytes).toBe(MIGRATION_MAX_BUFFER_BYTES);
+            return runIsolatedMigrationCommand(options);
+          }
+          expect(options.command).toBe("bash");
+          expect(options.args).toEqual(["operations/database/db-apply.sh"]);
+          expect(options.timeoutMs).toBe(MIGRATION_APPLY_TIMEOUT_MS);
+          expect(options.maxBufferBytes).toBe(MIGRATION_MAX_BUFFER_BYTES);
+          expect(options.env?.PGCONNECT_TIMEOUT).toBe("10");
+          expect(options.env?.DATABASE_URL).toMatch(
+            /^postgresql:\/\/synthetic@127\.0\.0\.1\/voice_audio_[0-9a-f]{32}$/,
+          );
+          return runIsolatedMigrationCommand({ ...options, timeoutMs: 800 });
+        });
+
+      const use = vi.fn();
+      let caught: unknown;
+      try {
+        await withVoiceAudioDatabase(env, use);
+      } catch (error) {
+        caught = error;
+      }
+
+      expect(caught).toBeInstanceOf(Error);
+      const err = caught as Error & { cause?: unknown };
+      expect(err.message).toBe(
+        "Official voice audio database migration failed",
+      );
+      expect(err.stack ?? "").not.toContain(SYNTHETIC_MARKER);
+      expect(err.stack ?? "").not.toContain("postgresql://");
+      expect(err.cause).toBeUndefined();
+      expect(use).not.toHaveBeenCalled();
+      expect(spy).toHaveBeenCalledTimes(2);
+      expect(existsSync(join(workDir, "psql-invoked"))).toBe(true);
+
+      const snapshot = pool.state();
+      expect(snapshot.dropped).toBe(true);
+      expect(snapshot.tmpEntriesAtDrop).toEqual(["peer-file.txt"]);
+      expect(
+        readdirSync(callerTmpDir, { recursive: true }).map(String).sort(),
+      ).toEqual(["peer-file.txt"]);
+      expect(readFileSync(peerFile, "utf8")).toBe("peer-file-content");
+      expect(peer.pid).toBeGreaterThan(1);
+      expect(isPidAlive(peer.pid!)).toBe(true);
+    });
+
+    it("restores caller TMPDIR on real db-apply.sh output overflow (>8 MiB) under production limits", async () => {
+      installRealDbApply();
+      const { callerTmpDir, peerFile } = createCallerTmpDir();
+      const pool = setupMockPool(callerTmpDir);
+      writeFileSync(
+        join(workDir, "psql"),
+        `#!/bin/bash
+if [[ $1 == --version ]]; then
+  printf 'psql (PostgreSQL) 16.16\\n'
+  exit 0
+fi
+if [[ $* == *" -tAc "* ]]; then
+  printf 'f\\n'
+  exit 0
+fi
+if [[ $* == *" -f "* ]]; then
+  : > psql-invoked
+  printf '%s %s\\n' "${SYNTHETIC_MARKER}" "$DATABASE_URL" >&2
+  head -c ${MIGRATION_MAX_BUFFER_BYTES + 1} /dev/zero
+  sleep 15
+  exit 1
+fi
+exit 98
+`,
+        { mode: 0o700 },
+      );
+
+      const use = vi.fn();
+      let caught: unknown;
+      const start = performance.now();
+      try {
+        await withVoiceAudioDatabase(env, use);
+      } catch (error) {
+        caught = error;
+      }
+
+      expect(performance.now() - start).toBeLessThan(5_000);
+      expect(caught).toBeInstanceOf(Error);
+      const err = caught as Error & { cause?: unknown };
+      expect(err.message).toBe(
+        "Official voice audio database migration failed",
+      );
+      expect(err.stack ?? "").not.toContain(SYNTHETIC_MARKER);
+      expect(err.stack ?? "").not.toContain("postgresql://");
+      expect(err.cause).toBeUndefined();
+      expect(use).not.toHaveBeenCalled();
+      expect(existsSync(join(workDir, "psql-invoked"))).toBe(true);
+
+      const snapshot = pool.state();
+      expect(snapshot.dropped).toBe(true);
+      expect(snapshot.tmpEntriesAtDrop).toEqual(["peer-file.txt"]);
+      expect(
+        readdirSync(callerTmpDir, { recursive: true }).map(String).sort(),
+      ).toEqual(["peer-file.txt"]);
+      expect(readFileSync(peerFile, "utf8")).toBe("peer-file-content");
+      expect(peer.pid).toBeGreaterThan(1);
+      expect(isPidAlive(peer.pid!)).toBe(true);
+    });
+
+    it("restores caller TMPDIR on real db-apply.sh normal completion before ledger and DROP", async () => {
+      installRealDbApply();
+      const { callerTmpDir, peerFile } = createCallerTmpDir();
+      const pool = setupMockPool(callerTmpDir);
+      writeFileSync(
+        join(workDir, "psql"),
+        `#!/bin/bash
+if [[ $1 == --version ]]; then
+  printf 'psql (PostgreSQL) 16.16\\n'
+  exit 0
+fi
+if [[ $* == *" -tAc "* ]]; then
+  printf 'f\\n'
+  exit 0
+fi
+if [[ $* == *" -f "* ]]; then
+  : > psql-invoked
+  exit 0
+fi
+exit 98
+`,
+        { mode: 0o700 },
+      );
+
+      let schemaObserved: unknown;
+      await withVoiceAudioDatabase(env, async (run) => {
+        schemaObserved = run.schema;
+      });
+
+      expect(existsSync(join(workDir, "psql-invoked"))).toBe(true);
+      expect(schemaObserved).toMatchObject({
+        postgres: "16.16",
+        postgis: "3.4.3",
+        migrationCount: 1,
+      });
+      const snapshot = pool.state();
+      expect(snapshot.tmpEntriesAtLedger).toEqual(["peer-file.txt"]);
+      expect(snapshot.dropped).toBe(true);
+      expect(snapshot.tmpEntriesAtDrop).toEqual(["peer-file.txt"]);
+      expect(
+        readdirSync(callerTmpDir, { recursive: true }).map(String).sort(),
+      ).toEqual(["peer-file.txt"]);
+      expect(readFileSync(peerFile, "utf8")).toBe("peer-file-content");
       expect(peer.pid).toBeGreaterThan(1);
       expect(isPidAlive(peer.pid!)).toBe(true);
     });
