@@ -63,6 +63,18 @@ export class VoiceHandoffToolPorts {
     'const cases = {"an endpoint that runs no tool": { request: { endpoint: "handoffs" } }};',
   routeRoot:
     "apps/ops-console-web/app/api/callcenter/voice/sessions/[sessionId]/handoffs/",
+  managementAssertion:
+    'expect(management).toContainEqual(expect.objectContaining({name:"returnHandoffToAi",method:"POST",path:"sessions/:sessionId/handoffs/:handoffId/return-to-ai",}),);',
+  returnRoute:
+    '@Post("sessions/:sessionId/handoffs/:handoffId/return-to-ai") resume(){}',
+  returnPolicy:
+    'const map = {"POST sessions/:sessionId/handoffs/:handoffId/return-to-ai":"management"};',
+  returnTest:
+    "const requestUrl = `/sessions/${s}/handoffs/${encodeURIComponent(targetHandoffId)}/return-to-ai`;",
+  returnRegex:
+    "/^\\/callcenter\\/voice\\/sessions\\/([^/]+)\\/handoffs\\/([^/]+)\\/return-to-ai$/.exec(pathname);",
+  negative:
+    'const other = { kind: "other", session_id: null }; for (const invalid of [`${session}/handoffs`, `${session}/handoffs/h/pbx-unknown`]) { assert.deepEqual(classifyVoiceApiEndpoint("POST", invalid), other, invalid); }',
   env: "LeGaCy_VoiCe_MODE=private-marker",
   flag: 'const cfg = process.env["Voice_Engine_V2"]',
   yaml: "env: {INTENT_ROUTING_ENABLED: true}",
@@ -471,6 +483,56 @@ it("checks the decorated methods independently from mentions of the PBX paths", 
   expect(unresolved).toMatchObject([{ rule: "route", file: controller }]);
 });
 
+it("distinguishes the POST return action from PBX and from lookalikes", () => {
+  const files = fixture();
+  const policy = "tests/security/iam-route-inventory.test.ts";
+  const hosted =
+    "tests/e2e/voice-audio/full-scenarios/voice-full-scenarios.hosted.test.ts";
+  const original = files.get(controller)!;
+  const add = (route: string) =>
+    files.set(controller, original.replace(/\n}$/, "\n" + route + "\n}"));
+  add(examples.returnRoute);
+  files.set(policy, examples.returnPolicy);
+  files.set(hosted, examples.returnTest + examples.returnRegex);
+  const clean = auditReferences(files);
+  expect(clean.unresolved).toEqual([]);
+  expect(clean.pbxRegistrations).toHaveLength(11);
+  expect(
+    clean.references.filter((r) => r.kind === "return_to_ai"),
+  ).toHaveLength(4);
+  add(examples.returnRoute.replace("Post", "Get"));
+  files.set(policy, examples.returnPolicy.replace("management", "other"));
+  files.set(
+    hosted,
+    examples.returnTest.replace("return-to-ai", "return-to-ai/extra") +
+      examples.returnRegex.replace("ai$", "ai"),
+  );
+  expect(auditReferences(files).unresolved).toHaveLength(4);
+  add(examples.returnRoute.replace("return-to-ai", "return-to-ai-extra"));
+  expect(auditReferences(files).unresolved).toHaveLength(4);
+});
+
+it("recognizes only the observer's negative assertion and still reports adjacent old calls", () => {
+  const files = fixture();
+  const observer =
+    "tests/d2/voice-customer-service/loopback-and-scenarios.test.mjs";
+  const check = (body: string) => {
+    files.set(observer, "function check(){" + body + "}");
+    return auditReferences(files).unresolved;
+  };
+  expect(check(examples.negative)).toHaveLength(0);
+  expect(check(examples.negative + examples.template)).toHaveLength(1);
+  expect(check(examples.negative.replace('"other"', '"handoff"'))).toHaveLength(
+    2,
+  );
+  expect(
+    check(examples.negative.replace("deepEqual", "notDeepEqual")),
+  ).toHaveLength(2);
+  expect(
+    check(examples.negative.replace("invalid);", "invalid); fetch(invalid);")),
+  ).toHaveLength(2);
+});
+
 function repository() {
   const cwd = mkdtempSync(join(tmpdir(), "a03-"));
   onTestFinished(() => rmSync(cwd, { recursive: true, force: true }));
@@ -746,3 +808,23 @@ it("reads the exact commit, refuses missing evidence and never substitutes HEAD,
   rmSync(join(cwd, ".git", "objects", blob.slice(0, 2), blob.slice(2)));
   check([clean], 2);
 }, 60_000);
+
+it("binds the return management test to its exact method and assertion", () => {
+  const files = fixture();
+  const auth = "apps/api/tests/unit/voice-worker-route-auth.test.ts";
+  for (const invalid of [
+    examples.managementAssertion.replace("POST", "GET"),
+    examples.managementAssertion.replace(
+      "toContainEqual",
+      "not.toContainEqual",
+    ),
+    examples.managementAssertion.replace("returnHandoffToAi", "other"),
+    examples.managementAssertion.replace("return-to-ai", "return-to-ai/extra"),
+    examples.managementAssertion + examples.template,
+  ]) {
+    files.set(auth, invalid);
+    expect(auditReferences(files).unresolved).toHaveLength(1);
+  }
+  files.set(auth, examples.managementAssertion);
+  expect(auditReferences(files).unresolved).toEqual([]);
+});

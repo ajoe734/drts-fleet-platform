@@ -30,7 +30,10 @@ const actions = [
   "takeover",
   "media-ack",
 ];
-const prefix = "sessions/:sessionId/handoffs/:handoffId/pbx-";
+const prefix = "sessions/:sessionId/handoffs/:handoffId/";
+const returnRoute = prefix + "return-to-ai";
+const observerTest =
+  "tests/d2/voice-customer-service/loopback-and-scenarios.test.mjs";
 
 // Superset of compose.test.ts, VOICE-LLM-09 and the §3 flag search.
 // Include relative/barrel imports and symbols even without a class declaration.
@@ -294,7 +297,91 @@ function fileRouteKind(file: string) {
     : "retired_path";
 }
 
+// Only the template values in the rejection table are negative controls.
+// Report a changed expectation or any additional use of the loop variable.
+function rejectedByObserver(node: ts.Node) {
+  const literal = ts.findAncestor(node, ts.isTemplateExpression);
+  if (!literal || !ts.isArrayLiteralExpression(literal.parent)) return false;
+  const loop = literal.parent.parent;
+  if (
+    !ts.isForOfStatement(loop) ||
+    loop.expression !== literal.parent ||
+    loop.initializer.getText() !== "const invalid" ||
+    !ts.isBlock(loop.parent) ||
+    !ts.isBlock(loop.statement) ||
+    loop.statement.statements.length !== 1
+  )
+    return false;
+  const assertion = loop.statement.statements[0]?.getText() ?? "";
+  return (
+    /^assert\.deepEqual\(\s*classifyVoiceApiEndpoint\("POST",\s*invalid\),\s*other,\s*invalid,?\s*\);$/.test(
+      assertion,
+    ) &&
+    loop.parent.statements.some(
+      (s) =>
+        s.end < loop.getStart() &&
+        s.getText() === 'const other = { kind: "other", session_id: null };',
+    )
+  );
+}
+
+function isReturnRoute(file: string, node: ts.Node, after: string) {
+  if (
+    file === controller &&
+    ts.isStringLiteralLike(node) &&
+    node.text === returnRoute
+  ) {
+    const call = node.parent;
+    return (
+      ts.isCallExpression(call) &&
+      ts.isDecorator(call.parent) &&
+      call.expression.getText() === "Post" &&
+      call.arguments.length === 1
+    );
+  }
+  if (
+    file === "tests/security/iam-route-inventory.test.ts" &&
+    ts.isStringLiteral(node)
+  )
+    return (
+      ts.isPropertyAssignment(node.parent) &&
+      node.parent.name === node &&
+      node.text === "POST " + returnRoute &&
+      node.parent.initializer.getText() === '"management"'
+    );
+  if (
+    file === "apps/api/tests/unit/voice-worker-route-auth.test.ts" &&
+    ts.isStringLiteral(node) &&
+    node.text === returnRoute
+  ) {
+    const statement = ts.findAncestor(node, ts.isExpressionStatement);
+    return (
+      statement?.getText().replace(/\s/g, "") ===
+      'expect(management).toContainEqual(expect.objectContaining({name:"returnHandoffToAi",method:"POST",path:"' +
+        returnRoute +
+        '",}),);'
+    );
+  }
+  if (!file.startsWith("tests/e2e/voice-audio/full-scenarios/")) return false;
+  if (ts.isRegularExpressionLiteral(node))
+    return (
+      node.getText() ===
+        String.raw`/^\/callcenter\/voice\/sessions\/([^/]+)\/handoffs\/([^/]+)\/return-to-ai$/` &&
+      ts.isPropertyAccessExpression(node.parent) &&
+      node.parent.name.text === "exec"
+    );
+  return (
+    ts.isTemplateMiddle(node) &&
+    /^\/\$\{encodeURIComponent\((?:targetHandoffId|handoffRef)\)\}\/return-to-ai`/.test(
+      after,
+    )
+  );
+}
+
 function routeKind(file: string, node: ts.Node | undefined, after: string) {
+  if (node && isReturnRoute(file, node, after)) return "return_to_ai";
+  if (file === observerTest && node && rejectedByObserver(node))
+    return "regression_guard";
   const action = pbx.exec(after)?.[1];
   if (action && actions.includes(action)) return "pbx_child";
   if (
@@ -307,6 +394,12 @@ function routeKind(file: string, node: ts.Node | undefined, after: string) {
   )
     return "id_normalization";
   if (node && isTestPath(file)) {
+    if (file === observerTest) {
+      const observed = /^\/h\/pbx-([\w-]+(?:\/verify)?)(?=["'`])/.exec(
+        after,
+      )?.[1];
+      return observed && actions.includes(observed) ? "pbx_test" : undefined;
+    }
     if (
       /^\/(?:h|handoff-1|handoff-protected)\/pbx-/.test(after) ||
       /^\/(?:\$\{(?:first\.handoffRef|id)\}|h-1)\/\$\{(?:action|operation)\}/.test(
@@ -658,7 +751,9 @@ function registrations(source: ts.SourceFile, issues: string[]) {
           !ts.isStringLiteralLike(arg)
         )
           continue;
-        const action = actions.find((name) => arg.text === prefix + name);
+        const action = actions.find(
+          (name) => arg.text === prefix + "pbx-" + name,
+        );
         if (action)
           registered.push({
             action,
