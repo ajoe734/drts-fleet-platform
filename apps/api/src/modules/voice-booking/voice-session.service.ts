@@ -101,13 +101,26 @@ export function confirmedMediaPatch(
     : {};
 }
 
-/** Marks the exact live inbound PBX leg ended. The caller holds the session
- * row lock and has matched the leg to it. */
+type CarrierCall = Pick<
+  VoiceSessionRecord,
+  "voiceSessionId" | "callId" | "providerAccountId" | "providerCallId"
+>;
+
+/** Marks the exact live inbound PBX leg ended, and with it the call the
+ * operator sees. The voice session stays as it is. The caller holds the
+ * session row lock and has matched the leg to it. */
 export async function endInboundCarrierLeg(
-  session: Pick<
-    VoiceSessionRecord,
-    "voiceSessionId" | "providerAccountId" | "providerCallId"
-  >,
+  session: CarrierCall,
+  carrierLegId: string,
+  occurredAt: string,
+  executor: VoiceQueryExecutor,
+): Promise<void> {
+  await markInboundCarrierLegEnded(session, carrierLegId, occurredAt, executor);
+  await closeCrmCallOfEndedCarrier(session, carrierLegId, executor);
+}
+
+async function markInboundCarrierLegEnded(
+  session: CarrierCall,
   carrierLegId: string,
   occurredAt: string,
   executor: VoiceQueryExecutor,
@@ -133,6 +146,42 @@ export async function endInboundCarrierLeg(
       "The exact inbound PBX carrier leg could not be closed.",
     );
   }
+}
+
+/**
+ * The callcenter lists a call by its CRM record. Closes the record of the AI
+ * call whose inbound leg has ended, at the time saved on that leg. An earlier
+ * close, another session's record and a call without this leg are left alone.
+ * Lock order: the caller already holds the session row.
+ */
+async function closeCrmCallOfEndedCarrier(
+  session: CarrierCall,
+  carrierLegId: string,
+  executor: VoiceQueryExecutor,
+): Promise<void> {
+  await executor.query(
+    `UPDATE crm.phase1_call_sessions c
+       SET status = 'closed', updated_at = now(),
+           record = c.record || jsonb_build_object(
+             'status', 'closed',
+             'endedAt', COALESCE(
+               NULLIF(c.record->>'endedAt', ''),
+               to_char(leg.ended_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+             ),
+             'flags', CASE
+               WHEN c.record->'flags' @> '["closed"]'::jsonb THEN c.record->'flags'
+               WHEN jsonb_typeof(c.record->'flags') = 'array'
+                 THEN (c.record->'flags') || '["closed"]'::jsonb
+               ELSE '["closed"]'::jsonb
+             END
+           )
+      FROM voice.call_leg leg
+     WHERE c.call_id = $1 AND c.voice_session_id = $2
+       AND c.source_channel = 'voice_agent' AND c.status = 'active'
+       AND leg.leg_id = $3 AND leg.voice_session_id = c.voice_session_id
+       AND leg.leg_role = 'inbound_carrier' AND leg.ended_at IS NOT NULL`,
+    [session.callId, session.voiceSessionId, carrierLegId],
+  );
 }
 
 export type ControlCutoff = {
@@ -1173,8 +1222,8 @@ export class VoiceSessionService {
   }
 
   /**
-   * SD §5.1/§7.3: ending media only stops new passenger commands. This only
-   * ever touches `dialog_state`/`media_state` -- it deliberately leaves
+   * SD §5.1/§7.3: ending media only stops new passenger commands. This
+   * ends the dialogue, conversation and media state -- it deliberately leaves
    * `commit_status`, `voice.command_receipt` and `voice.confirmation`
    * untouched, so an already durably-accepted command keeps reconciling
    * after the call ends. Idempotent: closing an already-closed session is a
@@ -1305,7 +1354,7 @@ export class VoiceSessionService {
             "Closing a PBX leg requires durable storage.",
           );
         if (!command.pbxCarrierLegAlreadyEnded)
-          await endInboundCarrierLeg(
+          await markInboundCarrierLegEnded(
             session,
             command.pbxCarrierLegId,
             occurredAt,
@@ -1346,6 +1395,7 @@ export class VoiceSessionService {
         {
           dialogState: "closed",
           mediaState: "ended",
+          conversationMode: "closed",
           recordingState:
             session.recordingState === "finalized" ? "finalized" : "finalizing",
           lastAppliedControlSequence: sequence,
@@ -1359,6 +1409,8 @@ export class VoiceSessionService {
           "Session revision changed while closing; retry.",
         );
       }
+      if (tx && command.pbxCarrierLegId)
+        await closeCrmCallOfEndedCarrier(session, command.pbxCarrierLegId, tx);
 
       // 3. Enqueue finalize_recording into voice.work_item
       const dedupeKey = `finalize_recording:ai:${session.voiceSessionId}`;
@@ -1429,8 +1481,8 @@ export class VoiceSessionService {
   }
 
   /**
-   * SD §5.1/§7.3: ending media only stops new passenger commands. This only
-   * ever touches `dialog_state`/`media_state` -- it deliberately leaves
+   * SD §5.1/§7.3: ending media only stops new passenger commands. This
+   * ends the dialogue, conversation and media state -- it deliberately leaves
    * `commit_status`, `voice.command_receipt` and `voice.confirmation`
    * untouched, so an already durably-accepted command keeps reconciling
    * after the call ends. Idempotent: closing an already-closed session is a

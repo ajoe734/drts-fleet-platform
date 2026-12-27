@@ -1,0 +1,624 @@
+/**
+ * VCS-TELEPHONY-001-DEV-11: a PBX call that has ended leaves the operator's
+ * active list, whichever way it ended.
+ *
+ * Calls are created by the formal PBX admission and ended by the formal
+ * hangup services. The operator's view is read through `CallcenterService`,
+ * as the callcenter page does. The PBX, the recorder and its object storage
+ * are simulated. Nothing here changes a call's status by SQL.
+ *
+ * Needs `UV_BOOKING_TEST_DATABASE_URL`; a skipped run is not evidence.
+ */
+import { randomUUID } from "node:crypto";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
+
+import { CallcenterRepository } from "../../../apps/api/src/modules/callcenter/callcenter.repository";
+import { CallcenterService } from "../../../apps/api/src/modules/callcenter/callcenter.service";
+import { VoiceCommandRunnerService } from "../../../apps/api/src/modules/voice-booking/voice-command-runner.service";
+import { VoiceLineScopeService } from "../../../apps/api/src/modules/voice-booking/voice-line-scope.service";
+import { VoicePbxAdmissionService } from "../../../apps/api/src/modules/voice-booking/voice-pbx-admission.service";
+import { VoicePolicyService } from "../../../apps/api/src/modules/voice-booking/voice-policy.service";
+import {
+  createW7PgHarness,
+  WORKLOAD_IDENTITY,
+  type SeededSession,
+  type W7PgHarness,
+} from "./w7-handoff-recovery/harness";
+
+const connectionString = process.env.UV_BOOKING_TEST_DATABASE_URL;
+const line = { providerAccountId: "r03-crm-close", dnis: "1001" };
+const brandId = "r03-crm-close";
+const callerPhone = "0900000511";
+const agentId = "agent-crm-close";
+const endpointName = "PJSIP_agent_crm_close";
+
+describe.skipIf(!connectionString)(
+  "R03 ended PBX calls in the callcenter (PostgreSQL)",
+  () => {
+    let pg: W7PgHarness;
+    let admission: VoicePbxAdmissionService;
+    let callcenter: CallcenterService;
+    let lineBindingId: string;
+    let routeProfileId: string;
+
+    beforeAll(async () => {
+      pg = await createW7PgHarness(connectionString!);
+      routeProfileId = randomUUID();
+      vi.stubEnv("VOICE_PBX_ROUTE_PROFILE_ID", routeProfileId);
+      vi.stubEnv("VOICE_PBX_ROUTE_PROFILE_VERSION", "1");
+      vi.stubEnv(
+        "VOICE_PBX_HANDOFF_OPERATOR_ENDPOINTS",
+        JSON.stringify([{ brandId, operatorId: agentId, endpointName }]),
+      );
+      await pg.pool.query(
+        `INSERT INTO voice.resource_scope (brand_id, granted_by, runtime_mapping)
+         VALUES ($1, 'r03', $2::jsonb)`,
+        [
+          brandId,
+          JSON.stringify({
+            runtimeProfileCode: "ordinary_taxi",
+            serviceProductCode: "taxi_realtime",
+          }),
+        ],
+      );
+      const policy = new VoicePolicyService(pg.bookingRepo, pg.database);
+      ({ lineBindingId } = await policy.upsertLineBindingDurable(undefined, {
+        ...line,
+        brandId,
+        operatingProfileId: "r03",
+      }));
+      await policy.publishRouteProfileDurable(undefined, {
+        profileId: routeProfileId,
+        version: 1,
+        languages: ["zh-TW"],
+        models: {},
+        capabilities: {},
+        retryPolicy: {},
+        humanFallback: {},
+        recordingPolicy: {},
+      });
+      admission = new VoicePbxAdmissionService(
+        new VoiceLineScopeService(pg.bookingRepo),
+        pg.bookingRepo,
+        pg.capabilityService,
+        policy,
+      );
+      callcenter = new CallcenterService(
+        pg.auditService,
+        new CallcenterRepository(pg.database),
+        pg.bookingRepo,
+        undefined,
+        pg.handoffQueueService,
+      );
+    }, 60_000);
+
+    afterEach(() => vi.restoreAllMocks());
+
+    afterAll(async () => {
+      vi.unstubAllEnvs();
+      await pg?.close();
+    });
+
+    async function admit() {
+      const providerCallId = randomUUID();
+      const { sessionId, carrierLegId } = await admission.admitCall(
+        WORKLOAD_IDENTITY,
+        { ...line, providerCallId, assertedCallerPhone: callerPhone },
+      );
+      const session = await pg.sessionService.getSession(sessionId);
+      const { rows } = await pg.pool.query<{ started_at: Date }>(
+        "SELECT started_at FROM voice.call_leg WHERE leg_id = $1",
+        [carrierLegId],
+      );
+      const at = (offset: number) =>
+        new Date(rows[0]!.started_at.getTime() + offset).toISOString();
+      const seeded: SeededSession = {
+        voiceSessionId: sessionId,
+        callId: session.callId,
+        ...line,
+        providerCallId,
+        brandId,
+        scopeId: session.resourceScopeId,
+        lineBindingId,
+        routeProfileId,
+        callerPhone,
+      };
+      return {
+        ...seeded,
+        at,
+        carrierLegId: carrierLegId!,
+        hangup: {
+          voiceSessionId: sessionId,
+          resourceScopeId: session.resourceScopeId,
+          routeProfileVersion: session.routeProfileVersion,
+          leaseEpoch: session.leaseEpoch,
+          carrierChannelId: providerCallId,
+          carrierLegId: carrierLegId!,
+          occurredAt: at(2000),
+        },
+      };
+    }
+
+    type Call = Awaited<ReturnType<typeof admit>>;
+
+    const requestHuman = (call: Call) =>
+      pg.handoffService.enqueueWaitingHandoff({
+        voiceSessionId: call.voiceSessionId,
+        initiatedBy: "customer_request",
+        reasonSummary: "乘客要求真人",
+        customerGoal: "找真人客服",
+        expectedLeaseEpoch: call.hangup.leaseEpoch,
+      });
+
+    /** Rings an agent, joins the call and saves that the agent is heard. */
+    async function connectHuman(call: Call) {
+      const { handoffRef } = await requestHuman(call);
+      await pg.handoffQueueService.assignAgent(handoffRef, agentId);
+      const takeover = await pg.handoffService.beginTakeover({
+        voiceSessionId: call.voiceSessionId,
+        handoffRef,
+        agentId,
+        expectedLeaseEpoch: call.hangup.leaseEpoch,
+      });
+      const pbx = {
+        routeProfileVersion: 1,
+        proof: {
+          carrierChannelId: call.providerCallId,
+          agentChannelId: `agent-${randomUUID()}`,
+          relayChannelId: `relay-${randomUUID()}`,
+          bridgeId: `bridge-${randomUUID()}`,
+          endpointName,
+        },
+      };
+      const completion = {
+        voiceSessionId: call.voiceSessionId,
+        handoffId: handoffRef,
+        expectedSessionVersion: takeover.expectedSessionVersion,
+        expectedLeaseEpoch: takeover.reboundLeaseEpoch,
+        agentId,
+        resourceScopeId: call.scopeId,
+        expectedBridgeAttempt: takeover.expectedBridgeAttempt,
+        pbx,
+      };
+      await pg.handoffService.preparePbxHandoffCompletion(completion);
+      const { leaseEpoch } =
+        await pg.handoffService.completeHandoffToHuman(completion);
+      await pg.handoffService.recordMediaActivationAck({
+        voiceSessionId: call.voiceSessionId,
+        handoffRef,
+        expectedLeaseEpoch: leaseEpoch,
+        mediaAckVersion: 1,
+      });
+      return (leg: "caller" | "agent") =>
+        pg.handoffService.handlePostBridgeDrop({
+          voiceSessionId: call.voiceSessionId,
+          handoffId: handoffRef,
+          resourceScopeId: call.scopeId,
+          expectedLeaseEpoch: leaseEpoch,
+          expectedSessionVersion: undefined,
+          expectedBridgeAttempt: takeover.expectedBridgeAttempt,
+          agentId,
+          hangupReason: leg === "caller" ? "caller_hangup" : "callee_hangup",
+          callerStillConnected: leg === "agent",
+          pbx,
+        });
+    }
+
+    /** Admission needs a scope without an operating unit, and the harness's
+     * draft names one. Set it for the booking only. */
+    async function acceptBooking(call: Call) {
+      const owner = (unit: string | null) =>
+        pg.pool.query(
+          "UPDATE voice.resource_scope SET operating_unit_id = $2 WHERE scope_id = $1",
+          [call.scopeId, unit],
+        );
+      onTestFinished(async () => void (await owner(null)));
+      await owner(`w7-${call.scopeId}`);
+      const booking = await pg.prepareFormalBookingCommand(call);
+      const accepted = await booking.accept();
+      expect(accepted.status).toBe("pending");
+      return { ...booking, commandId: accepted.commandId };
+    }
+
+    /** Everything a hangup may or may not touch, straight from the tables. */
+    const stored = async (call: Pick<SeededSession, "voiceSessionId">) =>
+      (
+        await pg.pool.query<{
+          crm: Record<string, unknown> & { record: Record<string, unknown> };
+          session: Record<string, unknown>;
+          leg_ended_at: Date | null;
+          close_events: number;
+          work: string[] | null;
+        }>(
+          `SELECT to_jsonb(c) AS crm, to_jsonb(s) AS session,
+             (SELECT max(leg.ended_at) FROM voice.call_leg leg
+                WHERE leg.voice_session_id = s.voice_session_id) AS leg_ended_at,
+             (SELECT count(*)::int FROM voice.session_event e
+                WHERE e.voice_session_id = s.voice_session_id AND e.event_type = 'call.ended') AS close_events,
+             (SELECT array_agg(w.work_type ORDER BY w.work_type) FROM voice.work_item w
+                WHERE w.voice_session_id = s.voice_session_id) AS work
+           FROM voice.session s JOIN crm.phase1_call_sessions c ON c.call_id = s.call_id
+           WHERE s.voice_session_id = $1`,
+          [call.voiceSessionId],
+        )
+      ).rows[0]!;
+
+    /** What the callcenter page gets for one call, from the list and the
+     * detail. Both must agree. */
+    async function shown(call: Pick<SeededSession, "callId">) {
+      const detail = await callcenter.getCallSessionForRead(call.callId);
+      const listed = (await callcenter.listCallSessionsForRead()).filter(
+        (row) => row.callId === call.callId,
+      );
+      expect(listed).toEqual([detail]);
+      return detail;
+    }
+
+    async function expectActive(call: Call) {
+      const view = await shown(call);
+      expect(view).toMatchObject({ status: "active", endedAt: null });
+      expect(view.flags).not.toContain("closed");
+      expect((await stored(call)).crm.status).toBe("active");
+    }
+
+    async function expectEnded(call: Call, endedAt: string) {
+      const view = await shown(call);
+      expect(view).toMatchObject({ status: "closed", endedAt });
+      expect(view.flags.filter((flag) => flag === "closed")).toHaveLength(1);
+      const row = await stored(call);
+      expect(row.crm).toMatchObject({
+        status: "closed",
+        record: { status: "closed", endedAt },
+      });
+      return { view, row };
+    }
+
+    async function expectSessionClosed(call: Call, endedAt: string) {
+      const { view, row } = await expectEnded(call, endedAt);
+      expect(view.conversationMode).toBe("closed");
+      expect(row.session).toMatchObject({
+        dialog_state: "closed",
+        media_state: "ended",
+        conversation_mode: "closed",
+      });
+      expect(row.close_events).toBe(1);
+      expect(
+        row.work?.filter((work) => work === "finalize_recording"),
+      ).toHaveLength(1);
+      return row;
+    }
+
+    it("shows a call that ended without a handoff as ended, and leaves its session for a late handoff", async () => {
+      const call = await admit();
+      const other = await admit();
+      await expectActive(call);
+      const before = await stored(call);
+
+      await expect(
+        pg.handoffService.closePbxHandoffCarrier(call.hangup),
+      ).resolves.toEqual({ sessionClosed: false });
+      const { row } = await expectEnded(call, call.hangup.occurredAt);
+      expect(row.leg_ended_at).toEqual(new Date(call.hangup.occurredAt));
+      // Only the call record ends. A handoff request may still be on its way,
+      // and recording and dispatch keep their own triggers.
+      expect(row).toMatchObject({
+        session: before.session,
+        close_events: 0,
+        work: null,
+      });
+      const { status, endedAt, flags, ...kept } = before.crm.record;
+      expect(row.crm.record).toEqual({
+        ...kept,
+        status: "closed",
+        endedAt: call.hangup.occurredAt,
+        flags: [...(flags as string[]), "closed"],
+      });
+      expect([status, endedAt]).toEqual(["active", null]);
+      await expectActive(other);
+
+      // The same hangup again, with another clock reading, changes nothing.
+      await expect(
+        pg.handoffService.closePbxHandoffCarrier({
+          ...call.hangup,
+          occurredAt: call.at(60_000),
+        }),
+      ).resolves.toEqual({ sessionClosed: false });
+      expect(await stored(call)).toEqual(row);
+
+      // The late request closes the session and keeps the time of the hangup.
+      await expect(requestHuman(call)).rejects.toMatchObject({
+        code: "VOICE_SESSION_NOT_FOUND",
+      });
+      await expectSessionClosed(call, call.hangup.occurredAt);
+      await expectActive(other);
+    });
+
+    it("closes a call that ends while waiting for a human", async () => {
+      const call = await admit();
+      await requestHuman(call);
+      await expectActive(call);
+      await expect(
+        pg.handoffService.closePbxHandoffCarrier(call.hangup),
+      ).resolves.toEqual({ sessionClosed: true });
+      const closed = await expectSessionClosed(call, call.hangup.occurredAt);
+      await expect(
+        pg.handoffService.closePbxHandoffCarrier(call.hangup),
+      ).resolves.toEqual({ sessionClosed: false });
+      expect(await stored(call)).toEqual(closed);
+    });
+
+    it("keeps the call active when only the agent leaves, and closes it when the caller does", async () => {
+      const agentLeft = await admit();
+      const dropAgent = await connectHuman(agentLeft);
+      await expectActive(agentLeft);
+      await expect(dropAgent("agent")).resolves.toMatchObject({
+        sessionClosed: false,
+        redispatched: true,
+      });
+      await expectActive(agentLeft);
+
+      const call = await admit();
+      const drop = await connectHuman(call);
+      expect((await shown(call)).conversationMode).toBe("human");
+      await expect(drop("caller")).resolves.toMatchObject({
+        sessionClosed: true,
+      });
+      const { leg_ended_at } = await stored(call);
+      const closed = await expectSessionClosed(
+        call,
+        leg_ended_at!.toISOString(),
+      );
+      await expect(drop("caller")).resolves.toMatchObject({
+        sessionClosed: true,
+      });
+      expect(await stored(call)).toEqual(closed);
+      await expectActive(agentLeft);
+    });
+
+    it.each(["ordinary hangup", "hangup while waiting"] as const)(
+      "still completes the accepted order and the recording: %s",
+      async (kind) => {
+        const call = await admit();
+        const booking = await acceptBooking(call);
+        if (kind === "hangup while waiting") await requestHuman(call);
+        await pg.handoffService.closePbxHandoffCarrier(call.hangup);
+        await expectEnded(call, call.hangup.occurredAt);
+
+        const { orderId } = await booking.runner.execute(booking.commandId);
+        expect(orderId).toBeTruthy();
+        const recording = {
+          brandId,
+          callId: call.callId,
+          recordingId: `recording-${call.voiceSessionId}`,
+          legId: call.carrierLegId,
+        };
+        const endedAt = call.hangup.occurredAt;
+        await pg.bookingRepo.appendRecordingContinuation(call.voiceSessionId, {
+          kind: "closure",
+          eventKey: "closure",
+          scope: recording,
+          payload: {
+            closedEventId: "recorder-closed",
+            endedAt,
+            endMs: 1000,
+            checkpointRefs: [],
+          },
+        });
+        const recorder = new VoiceCommandRunnerService(
+          booking.commands,
+          pg.ordersRepo,
+          pg.dispatchExecutor,
+          undefined,
+          undefined,
+          {
+            finalizeRecording: async ({ scope }) => ({
+              recordingId: scope.recordingId,
+              scope: { ...scope, legId: scope.legId! },
+              manifestRef: {
+                objectKey: `simulated/${scope.recordingId}`,
+                objectVersion: "1",
+                checksum: "a".repeat(64),
+                byteLength: 128,
+                durableAt: call.at(3000),
+              },
+              coverage: {
+                startMs: 0,
+                endMs: 1000,
+                channels: ["inbound", "outbound"],
+                closedEventId: "recorder-closed",
+                endedAt,
+              },
+              verifiedAt: call.at(4000),
+            }),
+          },
+        );
+        // Earlier cases left work without a recording. It fails and waits.
+        const finished: unknown[] = [];
+        for (;;) {
+          const done = await recorder.runOnce({
+            supportedTypes: ["finalize_recording"],
+          });
+          if (!done) break;
+          if (done.success) finished.push(done.result);
+          else expect(done.error).toContain("identity_unavailable");
+        }
+        expect(finished).toMatchObject([{ callId: call.callId }]);
+
+        const { view, row } = await expectEnded(call, endedAt);
+        expect(view).toMatchObject({
+          linkedOrderId: orderId,
+          recordingId: recording.recordingId,
+          recordingState: "ready",
+        });
+        expect(row.session).toMatchObject({ recording_state: "finalized" });
+        for (const work of ["finalize_recording", "request_dispatch"])
+          expect(row.work?.filter((type) => type === work)).toHaveLength(1);
+        const orders = await pg.pool.query(
+          `SELECT o.order_id, o.record->>'recordingId' AS recording_id, r.status
+           FROM ops.phase1_owned_orders o JOIN voice.command_receipt r USING (order_id)
+           WHERE o.call_id = $1`,
+          [call.callId],
+        );
+        expect(orders.rows).toEqual([
+          {
+            order_id: orderId,
+            recording_id: recording.recordingId,
+            status: "succeeded",
+          },
+        ]);
+      },
+    );
+
+    it("refuses another leg, channel, lease, scope or version without ending either call", async () => {
+      const call = await admit();
+      const other = await admit();
+      const refused = async () => {
+        const before = await stored(call);
+        for (const mismatch of [
+          { carrierLegId: other.carrierLegId },
+          { carrierChannelId: other.providerCallId },
+          { leaseEpoch: call.hangup.leaseEpoch + 1 },
+          { resourceScopeId: randomUUID() },
+          { routeProfileVersion: 2 },
+        ])
+          await expect(
+            pg.handoffService.closePbxHandoffCarrier({
+              ...call.hangup,
+              ...mismatch,
+            }),
+            JSON.stringify(mismatch),
+          ).rejects.toMatchObject({ code: "VOICE_SESSION_NOT_OWNER" });
+        expect(await stored(call)).toEqual(before);
+        await expectActive(call);
+        await expectActive(other);
+      };
+      await refused();
+      await requestHuman(call);
+      await refused();
+    });
+
+    it.each(["ordinary hangup", "hangup while waiting"] as const)(
+      "saves the leg, the session and the call together or not at all: %s",
+      async (kind) => {
+        const call = await admit();
+        if (kind === "hangup while waiting") await requestHuman(call);
+        const before = await stored(call);
+        // The commit is lost after every write of the hangup succeeded.
+        const connect = pg.database.connect.bind(pg.database);
+        vi.spyOn(pg.database, "connect").mockImplementation(async () => {
+          const client = await connect();
+          return new Proxy(client, {
+            get(target, key) {
+              if (key === "query")
+                return (...args: Parameters<typeof target.query>) =>
+                  String(args[0]) === "COMMIT"
+                    ? Promise.reject(new Error("commit lost"))
+                    : target.query(...args);
+              const value = Reflect.get(target, key);
+              return typeof value === "function" ? value.bind(target) : value;
+            },
+          });
+        });
+        await expect(
+          pg.handoffService.closePbxHandoffCarrier(call.hangup),
+        ).rejects.toThrow("commit lost");
+        vi.restoreAllMocks();
+        expect(await stored(call)).toEqual(before);
+        await expectActive(call);
+
+        await pg.handoffService.closePbxHandoffCarrier(call.hangup);
+        await expectEnded(call, call.hangup.occurredAt);
+      },
+    );
+
+    it("keeps an operator's earlier close, and an operator's later write keeps the call ended", async () => {
+      const closedFirst = await admit();
+      await callcenter.closeCallSessionForWrite(closedFirst.callId, {
+        endedAt: closedFirst.at(1100),
+      });
+      const { crm } = await stored(closedFirst);
+      await pg.handoffService.closePbxHandoffCarrier(closedFirst.hangup);
+      expect((await stored(closedFirst)).crm).toEqual(crm);
+      await expectEnded(closedFirst, closedFirst.at(1100));
+
+      const call = await admit();
+      await pg.handoffService.closePbxHandoffCarrier(call.hangup);
+      await callcenter.markRecordingPendingForWrite(call.callId, { agentId });
+      const { view } = await expectEnded(call, call.hangup.occurredAt);
+      expect(view.agentId).toBe(agentId);
+      await expect(
+        callcenter.takeoverAiCallSession(call.callId, { operatorId: agentId }),
+      ).rejects.toMatchObject({ code: "SESSION_CLOSED" });
+    });
+
+    it("does not end the record of another session, a call answered by a person, or a call whose leg is still up", async () => {
+      const call = await admit();
+      const human = await callcenter.openCallSessionForWrite({
+        callType: "booking",
+        callerPhone,
+        agentId,
+      });
+      // A second voice session on the same call record. Only the linked one
+      // may end it. The record this session was seeded with is not needed.
+      const second = await pg.seedSession({
+        brandId: "r03-crm-close-second",
+        withCarrierLeg: true,
+      });
+      await pg.pool.query(
+        "UPDATE voice.session SET call_id = $1 WHERE voice_session_id = $2",
+        [call.callId, second.voiceSessionId],
+      );
+      await pg.pool.query(
+        "DELETE FROM crm.phase1_call_sessions WHERE call_id = $1",
+        [second.callId],
+      );
+      const { rows } = await pg.pool.query<{ leg_id: string }>(
+        "SELECT leg_id FROM voice.call_leg WHERE voice_session_id = $1",
+        [second.voiceSessionId],
+      );
+      await pg.handoffService.closePbxHandoffCarrier({
+        voiceSessionId: second.voiceSessionId,
+        resourceScopeId: second.scopeId,
+        routeProfileVersion: 1,
+        leaseEpoch: 1,
+        carrierChannelId: second.providerCallId,
+        carrierLegId: rows[0]!.leg_id,
+        occurredAt: new Date(Date.now() + 1000).toISOString(),
+      });
+      expect((await stored(second)).leg_ended_at).not.toBeNull();
+      await expectActive(call);
+
+      // Closing a session without naming a PBX leg settles only the session.
+      const noLeg = await admit();
+      const { crm, session } = await stored(noLeg);
+      await pg.sessionService.closeSession(
+        noLeg.voiceSessionId,
+        Number(session.session_version),
+      );
+      const after = await stored(noLeg);
+      expect(after.leg_ended_at).toBeNull();
+      expect(after.session).toMatchObject({
+        dialog_state: "closed",
+        media_state: "ended",
+        conversation_mode: "closed",
+      });
+      expect(after.crm).toMatchObject({ status: "active", record: crm.record });
+
+      await pg.handoffService.closePbxHandoffCarrier(call.hangup);
+      await expectEnded(call, call.hangup.occurredAt);
+      expect(await shown(human)).toMatchObject({
+        status: "active",
+        endedAt: null,
+      });
+    });
+  },
+);
