@@ -47,7 +47,11 @@ jq -r '.references[] | [.file, .line, .column, .kind, .rule] | @tsv' "$report"
 
 ## 交接核對
 
-基線 `ace7a47fea8556ec3a9db353ecbf4fd2f9dff872` 尚無此入口。原本只比對具名路徑的檢查會漏掉以 session 變數組成的通用路徑。基線的 [D2 代理測試](../../d2/voice-customer-service/loopback-and-scenarios.test.mjs#L793)、[故障注入代理測試](../../e2e/voice-audio/faults/fault-api-controls.test.mjs#L693) 與 [觀測器](../../../tools/voice-d2-live-provider/api-observer-proxy.mjs#L219) 仍有對應引用。這三處交獨審判讀，無法據此推論正式 API 仍註冊通用路由。
+基線 `ace7a47fea8556ec3a9db353ecbf4fd2f9dff872` 留有三處舊引用。[觀測器](../../../tools/voice-d2-live-provider/api-observer-proxy.mjs) 現只記錄控制器已登記的轉接 POST 動作。[分類測試](../../d2/voice-customer-service/loopback-and-scenarios.test.mjs) 和[故障注入測試](../../e2e/voice-audio/faults/fault-api-controls.test.mjs) 的正例均使用具名 PBX 子路徑。分類測試的負例只在符合拒絕斷言時列為 `regression_guard`。若將預期改為接受、在迴圈中加上呼叫或另加舊呼叫，必須重新判讀。
+
+`VCS-RELEASE-001-DEV-7` 在 #4819 與 #4805 合併後重查。觀測器核對 3 個工作階段動作、11 個帶轉接識別碼的 PBX 動作及 1 個 `return-to-ai` 動作。工具名稱對照 20 項契約，包含 `contact_driver`。兩處正例若單獨換成通用入口、未知 PBX 動作或多餘子路徑，掃描器會列出該筆 `test_dependency`。
+
+`return_to_ai` 另列控制器 POST 宣告、管理端路由盤點、API 權限測試與完整情境測試。權限測試只辨認以 POST、指定處理函式與完整路徑核對管理路由的正向斷言。完整情境測試核對整個 URL 樣板中的工作階段及轉接識別碼，或比對路徑的正規表示式。11 個 PBX 註冊仍逐一查核。這些靜態引用不能證明實際轉接、恢復對話或費用。獨立審查與正式 hosted 驗收仍由原案負責。
 
 [合成測試](./cleanup-a03.test.ts) 用小型本機 Git 儲存庫驗證乾淨版、錯版、替換物件、暫存與未追蹤變更、缺失 blob、解碼與解析錯誤。另測同檔正反例、公開回報去識別、處置缺漏與重複、前端範圍、舊模組和路由重新引入。環境、命令、最終 SHA、數量與清場見開發 VM 的 `.local/vcs-release-001-dev-6/`。`same_sha_independent_review_ci_dev_merge` 由原卡同一候選的獨立審查、正式 CI 及合併紀錄核對。
 
@@ -60,3 +64,5 @@ D=tests/unit/voice-release-evidence
 timeout 130 pnpm exec vitest run "$D/cleanup-a03.test.ts" --maxWorkers=1
 timeout 240 pnpm exec vitest run "$D" --maxWorkers=1
 ```
+
+DEV-7 的開發 VM 證據沿用主工作區 `.local/voice-3502-continue-20261226/observer/` 中的 `dev-7-<基線 SHA>/`。正式合併後應按實際合併版本再次核對清單、註冊與未解引用。
