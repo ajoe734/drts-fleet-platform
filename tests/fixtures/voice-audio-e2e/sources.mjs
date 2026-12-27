@@ -758,6 +758,118 @@ export const ttsSeeds = Object.freeze(
         "3f798d4ea07722e4b8181bdd18def742dff47531ed3fb2df45b44d3cc8852114",
       semanticTags: ["negation", "special_need"],
     },
+    {
+      name: "h01-request-human",
+      caseId: "VA-H01",
+      turnId: "utt_h01_01",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "2219a2093721fc4f4e328a637f620ca9cde26d4c156af910d3a0d93b8977f350",
+      wavSha256:
+        "4e48dcfa174e6fa2bff464da7d641fa26e94857332b9043ceac1540808ee9073",
+      pcmuSha256:
+        "0edcf0d12ad5597faf7c9a01ca6ba3ea985f2e76f9efb9c1e7035b8bc5773e77",
+      semanticTags: ["negation"],
+    },
+    {
+      name: "h04-queue-cancel",
+      caseId: "VA-H04",
+      turnId: "utt_h04_02",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "20cb714a445c3ea97d5ea5009b632d820af3f6bb1d733483fca4c624efeedf91",
+      wavSha256:
+        "ba23846d65e3dd3f2c7e31f874552e6751fbdfcafba7e65cbfb1639b16f5fe60",
+      pcmuSha256:
+        "e1567c5d50a9aed8b9662e080f03a840b0d93690a1f6a2d93b6ad5c82bfeb1a5",
+      semanticTags: ["negation"],
+    },
+    {
+      name: "m02-confirm-zh",
+      caseId: "VA-M02",
+      turnId: "utt_m02_03",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "62de7371df3eaec0f999c49dfb5d834e9c0f30b226f5a5d317bb027ab1f22897",
+      wavSha256:
+        "058f49979ecea30a403bc4af78737f30cf5d6f44e3eb7527c84efe3121eab32a",
+      pcmuSha256:
+        "ce782d06bafd3d1901b432c6493ff87e08eeb0e8ba1b8920cc2c361a8c33461a",
+      semanticTags: ["confirmation"],
+    },
+    {
+      name: "b05-waiver-fee",
+      caseId: "VA-B05",
+      turnId: "utt_b05_03",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "e81675e3a7b45191821ecdb43672015361d9ab2df84d49ed19292571b9848c24",
+      wavSha256:
+        "96187229da5d8aeb05ee2abf5630f6dc8b6044f8aeb16278ebd8b337bc7324c8",
+      pcmuSha256:
+        "b706b7eb62a02c656909302b7a13161f45827a6c341857a47cc3c718ce528e68",
+      semanticTags: [],
+    },
+    {
+      name: "c06-quoted-yes",
+      caseId: "VA-C06",
+      turnId: "utt_c06_02",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "5863aa8c11bd6410f66f884b7bfa298ee2af510c2cfefda1485791643553be48",
+      wavSha256:
+        "1cc16a3046bd1382d64a0091339b0e68f22b5760ab618c2fcc0b00a1392e2a76",
+      pcmuSha256:
+        "4c5861bb46f20002d19c5a2d1e0ed09b1e28bd5311651076b429defc76251023",
+      semanticTags: [],
+    },
+    {
+      name: "c11-recording-consent",
+      caseId: "VA-C11",
+      turnId: "utt_c11_01",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "5fd8909ed229ce249c4408143d0770f3b10b30799ac119f3ff69bac272a25d5a",
+      wavSha256:
+        "896ce9494d07c739947e533c14cbc2006ed2be1a8b64b3769ee18afc51c666a2",
+      pcmuSha256:
+        "28d5764f39ed9722b81e4f407d89de14346606e155524c67fa55e340ed36be22",
+      semanticTags: [],
+    },
+    {
+      name: "c11-confirm-booking",
+      caseId: "VA-C11",
+      turnId: "utt_c11_02",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "c26504fcf37a5f8fc1e9123b9922a107b1cd479c9919dc76657ed45300f9b714",
+      wavSha256:
+        "a05457d8c125b8240892adf349d5e50e82075c1818c4f5d2da19e916446c2c6a",
+      pcmuSha256:
+        "6cf465b5987378c97beba7f04b5c61f9d3360b54536d3990d71aa6002ac7d325",
+      semanticTags: ["confirmation"],
+    },
+    {
+      name: "c10-expired-yes",
+      caseId: "VA-C10",
+      turnId: "utt_c10_03",
+      source: "cases_86",
+      kokoroVoice: 56,
+      inputSha256:
+        "b179113f283f4b07db8e2849d8aec26f5fc072a4576cd796232f8df6befcd959",
+      wavSha256:
+        "1650b8f1b6f147a58ab3cdcfbce955db502d29afbcb50f80437817938344b7f4",
+      pcmuSha256:
+        "d9fff4293c87fc1ab809e48ef6fc13781c950a1bdf6417e276374c32438d9fc5",
+      semanticTags: ["confirmation"],
+    },
   ].map(Object.freeze),
 );
 
