@@ -198,10 +198,13 @@ describe("production binding service with mocked persistence boundary", () => {
     expect(f.repository.setDefault).toHaveBeenCalledWith(
       OWNER,
       mixed.toLowerCase(),
+      "fake",
     );
     expect(f.repository.remove).toHaveBeenCalledWith(
       OWNER,
       mixed.toLowerCase(),
+      undefined,
+      "fake",
     );
   });
 });
