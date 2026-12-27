@@ -336,6 +336,10 @@ function hasReferralQuote(order: OwnedOrderRecord) {
   const quote = order.referralPassengerLifecycle?.quote;
   return Boolean(
     quote?.quoteId &&
+    quote.tenantId &&
+    quote.entrySlug &&
+    quote.partnerId &&
+    quote.partnerProgramId &&
     quote.tenantId === order.tenantId &&
     quote.entrySlug === order.partnerEntrySlug &&
     quote.partnerId === order.partnerId &&
@@ -1703,6 +1707,7 @@ export class BillingSettlementRepository {
   // The completion event contains the partner identifiers, but the original
   // fare quote remains on the order. Use that record on both warm and cold reads.
   async hasReferralBooking(trip: LiveSettlementTripRecord): Promise<boolean> {
+    if (!this.isEnabled()) return false;
     const result = await this.databaseService!.query<JsonRecordRow>(
       "SELECT record FROM ops.phase1_owned_orders WHERE order_id = $1",
       [trip.orderId],
@@ -1713,6 +1718,9 @@ export class BillingSettlementRepository {
       "ops.phase1_owned_orders",
     );
     return (
+      order.orderId === trip.orderId &&
+      order.orderSource === trip.orderSource &&
+      order.businessDispatchSubtype === trip.businessDispatchSubtype &&
       order.tenantId === trip.tenantId &&
       order.partnerId === trip.partnerId &&
       order.partnerProgramId === trip.partnerProgramId &&

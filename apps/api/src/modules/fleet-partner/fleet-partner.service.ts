@@ -172,6 +172,16 @@ const REVENUE_SHARE_RULE_SEED: FleetPartnerRevenueShareRuleRecord[] = [
   },
 ];
 
+function effectiveAtCompletion(
+  record: DriverFleetAffiliationRecord | FleetPartnerRevenueShareRuleRecord,
+  instant: number,
+) {
+  return (
+    Date.parse(record.effectiveFrom) <= instant &&
+    (!record.effectiveUntil || instant <= Date.parse(record.effectiveUntil))
+  );
+}
+
 type StatementRuleMatch = {
   rule: FleetPartnerRevenueShareRuleRecord;
   affinityScore: number;
@@ -1330,7 +1340,6 @@ export class FleetPartnerService implements OnModuleInit {
         );
         return affiliation !== undefined;
       })
-      .sort((left, right) => right.completedAt.localeCompare(left.completedAt))
       .map((trip) =>
         this.toPortalTripRecord(
           fleetPartnerId,
@@ -1482,6 +1491,7 @@ export class FleetPartnerService implements OnModuleInit {
 
         this.pushLineItem(
           nextStatements,
+          periodMonth,
           affiliation,
           trip,
           driverStatement,
@@ -1507,6 +1517,7 @@ export class FleetPartnerService implements OnModuleInit {
       }
       this.pushLineItem(
         nextStatements,
+        periodMonth,
         usage.sampleAffiliation,
         usage.sampleTrip,
         null,
@@ -1589,6 +1600,7 @@ export class FleetPartnerService implements OnModuleInit {
 
   private pushLineItem(
     bucket: Map<string, FleetPartnerStatementRecord>,
+    periodMonth: string,
     affiliation: DriverFleetAffiliationRecord,
     trip: BillingSettlementTripRecord,
     driverStatement: DriverStatementRecord | null,
@@ -1607,7 +1619,7 @@ export class FleetPartnerService implements OnModuleInit {
     const statement = this.ensureStatement(
       bucket,
       affiliation.fleetPartnerId,
-      this.toPeriodMonth(trip.completedAt),
+      periodMonth,
     );
     const line: FleetPartnerStatementLineRecord = {
       lineId: `fleet-statement-line-${randomUUID()}`,
@@ -1662,6 +1674,7 @@ export class FleetPartnerService implements OnModuleInit {
     affiliations: readonly DriverFleetAffiliationRecord[] = this
       .driverAffiliations,
   ) {
+    const instant = Date.parse(completedAt);
     return affiliations
       .filter((affiliation) => {
         if (affiliation.driverId !== driverId) {
@@ -1673,19 +1686,11 @@ export class FleetPartnerService implements OnModuleInit {
         ) {
           return false;
         }
-        if (affiliation.effectiveFrom > completedAt) {
-          return false;
-        }
-        if (
-          affiliation.effectiveUntil &&
-          affiliation.effectiveUntil < completedAt
-        ) {
-          return false;
-        }
-        return true;
+        return effectiveAtCompletion(affiliation, instant);
       })
-      .sort((left, right) =>
-        right.effectiveFrom.localeCompare(left.effectiveFrom),
+      .sort(
+        (left, right) =>
+          Date.parse(right.effectiveFrom) - Date.parse(left.effectiveFrom),
       )[0];
   }
 
@@ -1868,17 +1873,13 @@ export class FleetPartnerService implements OnModuleInit {
     rules: readonly FleetPartnerRevenueShareRuleRecord[] = this
       .revenueShareRules,
   ): StatementRuleMatch | null {
+    const instant = Date.parse(trip.completedAt);
     const candidateRules = rules
       .filter((rule) => {
         if (rule.fleetPartnerId !== affiliation.fleetPartnerId) {
           return false;
         }
-        if (rule.effectiveFrom > trip.completedAt) {
-          return false;
-        }
-        if (rule.effectiveUntil && rule.effectiveUntil < trip.completedAt) {
-          return false;
-        }
+        if (!effectiveAtCompletion(rule, instant)) return false;
         const affinityScore = this.getRuleAffinityScore(
           rule,
           affiliation,
@@ -1894,7 +1895,10 @@ export class FleetPartnerService implements OnModuleInit {
         if (right.affinityScore !== left.affinityScore) {
           return right.affinityScore - left.affinityScore;
         }
-        return right.rule.effectiveFrom.localeCompare(left.rule.effectiveFrom);
+        return (
+          Date.parse(right.rule.effectiveFrom) -
+          Date.parse(left.rule.effectiveFrom)
+        );
       });
 
     return candidateRules[0] ?? null;
@@ -2603,10 +2607,6 @@ export class FleetPartnerService implements OnModuleInit {
     amounts: ReadonlyArray<{ currency: string; amountMinor: number }>,
   ) {
     return sharedSumMoney(amounts, DEFAULT_CURRENCY);
-  }
-
-  private toPeriodMonth(value: string) {
-    return value.slice(0, 7);
   }
 
   private assertNonBlank(value: string, field: string) {

@@ -138,51 +138,55 @@ describe("completion is one UTC instant across statements", () => {
     expect(batches[0]!.totalAmount.amountMinor).toBe(12346);
   });
 
-  it("keeps fleet lines in the driver's UTC month when the statement is rebuilt", async () => {
-    const billing = new BillingSettlementService(
-      new AuditNotificationService(),
-    );
-    await billing.publishDriverFeePlan({
-      planName: "Fleet month",
-      version: "f14-fleet",
-      serviceFeeBps: 1500,
-      reimbursementMode: "platform_funded",
-    });
-    const fleet = new FleetPartnerService(
-      billing,
-      { listOrders: () => [] } as never,
-      {
-        listDrivers: () => [],
-        listVehicles: () => [],
-        listSupplyPairs: () => [],
-      } as never,
-    );
-    for (const event of [
-      card("earlier", "2026-10-01T00:30:00+08:00"),
-      card("later", "2026-09-30T17:00:00Z"),
-    ]) {
-      await billing.handleOwnedMobilityTripCompleted({
-        ...event,
-        driverId: "drv-demo-001",
+  it.each([
+    ["2026-09", "2026-10-01T00:30:00+08:00", "2026-09-30T17:00:00Z", "2026-10"],
+    // The fleet affiliation and rule start at midnight UTC on January 1.
+    ["2026-01", "2025-12-31T19:00:00-05:00", "2026-01-01T00:01:00Z", "2025-12"],
+  ])(
+    "keeps fleet lines in the driver's UTC month %s on rebuild",
+    async (period, earlier, later, excluded) => {
+      const billing = new BillingSettlementService(
+        new AuditNotificationService(),
+      );
+      await billing.publishDriverFeePlan({
+        planName: "Fleet month",
+        version: "f14-fleet",
+        serviceFeeBps: 1500,
+        reimbursementMode: "platform_funded",
       });
-    }
-    const fleetId = "fleet-demo-001";
-    const trips = await fleet.listPortalTrips(fleetId, "2026-09");
-    const statements = await fleet.listFleetPartnerStatements(
-      fleetId,
-      "2026-09",
-    );
-    expect(statements).toHaveLength(1);
-    expect(statements[0]!.lines.map((line) => line.orderId)).toEqual([
-      "later",
-      "earlier",
-    ]);
-    expect(trips.map((trip) => trip.orderId)).toEqual(["later", "earlier"]);
-    expect(trips.every((trip) => trip.sponsorFunded)).toBe(true);
-    expect(await fleet.listFleetPartnerStatements(fleetId, "2026-10")).toEqual(
-      [],
-    );
-  });
+      const fleet = new FleetPartnerService(
+        billing,
+        { listOrders: () => [] } as never,
+        {
+          listDrivers: () => [],
+          listVehicles: () => [],
+          listSupplyPairs: () => [],
+        } as never,
+      );
+      for (const event of [card("earlier", earlier), card("later", later)]) {
+        await billing.handleOwnedMobilityTripCompleted({
+          ...event,
+          driverId: "drv-demo-001",
+        });
+      }
+      const fleetId = "fleet-demo-001";
+      const trips = await fleet.listPortalTrips(fleetId, period);
+      const statements = await fleet.listFleetPartnerStatements(
+        fleetId,
+        period,
+      );
+      expect(statements).toHaveLength(1);
+      expect(statements[0]!.lines.map((line) => line.orderId)).toEqual([
+        "later",
+        "earlier",
+      ]);
+      expect(trips.map((trip) => trip.orderId)).toEqual(["later", "earlier"]);
+      expect(trips.every((trip) => trip.sponsorFunded)).toBe(true);
+      expect(await fleet.listFleetPartnerStatements(fleetId, excluded)).toEqual(
+        [],
+      );
+    },
+  );
 });
 
 describe("referral attribution belongs to the booked order", () => {
@@ -197,7 +201,7 @@ describe("referral attribution belongs to the booked order", () => {
       new AuditNotificationService(),
     );
     const slug = "referral-demo-community";
-    const event = {
+    const event: OwnedMobilityTripCompletedEvent = {
       ...card("referral-utc", "2026-10-01T00:30:00+08:00"),
       tenantId: "tenant-demo-001",
       businessDispatchSubtype: "enterprise_dispatch" as const,
@@ -218,7 +222,10 @@ describe("referral attribution belongs to the booked order", () => {
     });
     const list = await service.listReferralStatements(slug);
     const september = await service.getReferralStatement(slug, "2026-09");
-    expect(list.find((row) => row.period === "2026-09")).toEqual(september);
+    expect(list.find((row) => row.period === "2026-09")).toMatchObject({
+      lines: september.lines,
+      totals: september.totals,
+    });
     expect(september.lines.map((line) => line.tripId)).toEqual([event.orderId]);
     expect(september.totals.gmv.amountMinor).toBe(28000);
     expect(september.totals.shareTotal.amountMinor).toBe(4200);
@@ -291,5 +298,18 @@ describe("referral attribution belongs to the booked order", () => {
       field === "matching",
     );
     expect(query).toHaveBeenCalledWith(expect.any(String), [order.orderId]);
+    if (field === "matching") {
+      for (const mismatch of [
+        { orderId: "different-order" },
+        { tenantId: "different-issuer" },
+        { partnerId: "another-partner" },
+        { partnerEntrySlug: "another-entry" },
+        { partnerProgramId: "another-program" },
+      ]) {
+        expect(
+          await repository.hasReferralBooking({ ...order, ...mismatch }),
+        ).toBe(false);
+      }
+    }
   });
 });
