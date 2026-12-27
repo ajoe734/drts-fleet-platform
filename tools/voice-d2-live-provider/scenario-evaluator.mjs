@@ -1,4 +1,5 @@
 import { evaluateSameTurnResults } from "./same-turn-results.mjs";
+import { vaA02MatrixProblem } from "./static-inspector.mjs";
 import { PREPARED_CASE_IDS } from "./prepared-case-requirements.mjs";
 import { evaluatePreparedCase } from "./prepared-case-caller.mjs";
 import {
@@ -1937,7 +1938,8 @@ function evaluateLateTerminalReceipt(
  *   proposal_revalidated, stale_generation_rejected). Harness NEVER calls
  *   reconnect() itself. If formal runtime closes without reconnecting -> FAIL.
  * - VA-A01: Static source scan alone is NEVER pass; requires hosted boot trace.
- * - VA-A02: 19-tool schema/catalog/handler matrix + live provider_setup_acknowledged.
+ * - VA-A02: complete tool schema/catalog/handler matrix (count and digest are in
+ *   caller-matrix.json) + live provider_setup_acknowledged.
  * - VA-A04: Unmodified main boot + live provider tool->API/DB->audible output +
  *   handoff subscription + negative subprocess check (missing provider config ->
  *   unavailable / HTTP 503, no fixture fallback).
@@ -2343,7 +2345,9 @@ export function evaluateAllCases({
     }
 
     if (caseId === "VA-A02") {
-      const staticOk = staticInspection?.va_a02?.ok === true;
+      const matrixProblem = vaA02MatrixProblem(staticInspection?.va_a02);
+      const staticOk =
+        staticInspection?.va_a02?.ok === true && matrixProblem === null;
       const setupAck = hasEvent("provider_setup_acknowledged");
       if (!setupAck) {
         results[caseId] = {
@@ -2351,7 +2355,7 @@ export function evaluateAllCases({
           reason: mediaNotConnectedReason(),
           subchecks: [
             {
-              name: "nineteen_tool_schema_and_catalog_matrix",
+              name: "tool_schema_and_catalog_matrix",
               passed: staticOk,
             },
             { name: "live_provider_setup_acknowledged", passed: false },
@@ -2365,10 +2369,10 @@ export function evaluateAllCases({
       results[caseId] = {
         status: ok ? "pass" : "fail",
         reason: ok
-          ? "verified_19_tool_catalog_matrix_and_live_provider_setup_ack"
-          : "tool_catalog_matrix_mismatch",
+          ? "verified_tool_catalog_matrix_and_live_provider_setup_ack"
+          : (matrixProblem ?? "tool_catalog_matrix_mismatch"),
         subchecks: [
-          { name: "nineteen_tool_schema_and_catalog_matrix", passed: staticOk },
+          { name: "tool_schema_and_catalog_matrix", passed: staticOk },
           { name: "live_provider_setup_acknowledged", passed: setupAck },
         ],
         evidence_refs: ["caller-matrix.json#va_a02", "timeline.json#VA-A02"],
