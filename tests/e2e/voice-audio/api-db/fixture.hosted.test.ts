@@ -1188,8 +1188,33 @@ function synthUlawTone(hz: number, durationMs: number): Buffer {
   return Buffer.from(pcm16LeToUlaw(pcm));
 }
 
+// D1 alone synthesizes a post-consent interval. A fast booking can finish
+// before those samples exist. SealedRecorder rejects a PUT before utcEnd.
+async function waitForD1RecordingEnd(consentAtMs: number) {
+  const earliestEndMs = consentAtMs + 500;
+  return vi.waitUntil(
+    () => {
+      const now = Date.now();
+      return now >= earliestEndMs && new Date(now).toISOString();
+    },
+    { timeout: 2_000 },
+  );
+}
+
 // ci.yml checks for exactly one hosted assertion. Register media unit cases only offline.
 if (process.env.VOICE_AUDIO_HOSTED_PG !== "1") {
+  it("waits for the D1 recording interval before closing a fast booking", async () => {
+    const consentAtMs = Date.parse("2026-01-01T00:00:00.123Z");
+    vi.useFakeTimers({ now: consentAtMs });
+    try {
+      const end = Date.parse(await waitForD1RecordingEnd(consentAtMs));
+      expect(end).toBeGreaterThanOrEqual(consentAtMs + 500);
+      expect(end).toBeLessThanOrEqual(Date.now());
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("admits only the staged extension from the current incoming StasisStart", () => {
     const line = "700" + "1".repeat(32);
     const event = {
@@ -2144,9 +2169,7 @@ async function verifySpikeEndpointRecordingDispatch(
   expect(stillWaiting.driverTasks).toHaveLength(0);
 
   const current = await sessionService.getSession(sessionId);
-  const closeAtIso = new Date(
-    Math.max(Date.now(), consentAtMs + 500),
-  ).toISOString();
+  const closeAtIso = await waitForD1RecordingEnd(consentAtMs);
   const close = {
     voiceSessionId: sessionId,
     expectedSessionVersion: current.sessionVersion,
