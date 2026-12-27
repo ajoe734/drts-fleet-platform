@@ -30,6 +30,7 @@ import type { AriClient, AriInstanceIdentity } from "./ari-client";
 import { AriHttpError } from "./ari-http-client";
 import type {
   AriChannel,
+  AriChannelDestroyedEvent,
   AriChannelDtmfReceivedEvent,
   AriChannelHangupRequestEvent,
   AriChannelVarsetEvent,
@@ -255,7 +256,9 @@ interface CallState {
   bridgeId?: string;
   pairedRecordingBridge?: true;
   externalMediaChannelId?: string;
+  externalMediaIdentity?: CarrierChannelIdentity;
   externalMediaConnectionId?: string;
+  bridgeLegDestroyed?: true;
   mediaStartConsumed?: boolean;
   recordingAttachment?: PbxRecordingAttachment;
   pairedCaptureId?: string;
@@ -595,6 +598,9 @@ export class StasisCallController extends EventEmitter {
       case "StasisEnd":
         await this.handleStasisEnd(event);
         return;
+      case "ChannelDestroyed":
+        this.noteDestroyedBridgeLeg(event);
+        return;
       case "ChannelHangupRequest":
         await this.handleHangupRequest(event);
         return;
@@ -887,6 +893,12 @@ export class StasisCallController extends EventEmitter {
       call.pendingExternalMediaChannelIds = undefined;
 
       call.externalMediaChannelId = externalMediaChannel.id;
+      call.externalMediaIdentity = {
+        name: externalMediaChannel.name,
+        ...(externalMediaChannel.creationtime !== undefined
+          ? { creationtime: externalMediaChannel.creationtime }
+          : {}),
+      };
       call.externalMediaConnectionId = connectionId;
       this.externalMediaChannelToCall.set(externalMediaChannel.id, channelId);
       this.connectionIdToCall.set(connectionId, channelId);
@@ -1109,6 +1121,7 @@ export class StasisCallController extends EventEmitter {
     const call = channelId ? this.calls.get(channelId) : undefined;
     if (
       !call ||
+      call.bridgeLegDestroyed ||
       call.phase !== "media_attached" ||
       !call.mediaStartConsumed ||
       !call.recordingEligible ||
@@ -1126,6 +1139,25 @@ export class StasisCallController extends EventEmitter {
       carrierLegId: call.carrierLegId,
       carrierChannelId: call.channelId,
     };
+  }
+
+  /** The media socket can be alive after either bridge leg was destroyed.
+   * Reject further media while retaining the carrier for the final StasisEnd. */
+  isMediaConnectionCurrent(sessionId: string, connectionId: string): boolean {
+    const channelId = this.sessionIdToCall.get(sessionId);
+    const call = channelId ? this.calls.get(channelId) : undefined;
+    return (
+      !!call &&
+      !call.bridgeLegDestroyed &&
+      call.sessionId === sessionId &&
+      call.phase === "media_attached" &&
+      !!call.mediaStartConsumed &&
+      call.externalMediaConnectionId === connectionId &&
+      this.connectionIdToCall.get(connectionId) === channelId &&
+      !!call.externalMediaChannelId &&
+      this.externalMediaChannelToCall.get(call.externalMediaChannelId) ===
+        channelId
+    );
   }
 
   bookingPlaybackContext(sessionId: string) {
@@ -1184,6 +1216,7 @@ export class StasisCallController extends EventEmitter {
     const carrierLegId = call?.carrierLegId;
     if (
       !call ||
+      call.bridgeLegDestroyed ||
       !carrierLegId ||
       call.phase !== "media_attached" ||
       !call.recordingEligible ||
@@ -1197,7 +1230,9 @@ export class StasisCallController extends EventEmitter {
       return;
 
     const isCurrent = () =>
-      this.calls.get(call.channelId) === call && isMediaCurrent();
+      this.calls.get(call.channelId) === call &&
+      !call.bridgeLegDestroyed &&
+      isMediaCurrent();
     call.recordingActivationPending = true;
     try {
       await this.startDirectionalRecording(
@@ -1553,6 +1588,46 @@ export class StasisCallController extends EventEmitter {
     }
   }
 
+  // A ChannelDestroyed may precede StasisEnd. Mark only the exact call so
+  // the later carrier StasisEnd still owns the recording cutoff.
+  private noteDestroyedBridgeLeg(
+    event: AriChannelDestroyedEvent & {
+      asterisk_id?: string;
+      timestamp?: string;
+    },
+  ): void {
+    if (event.application !== this.options.stasisAppName) return;
+    const { channel, timestamp, asterisk_id: node } = event;
+    const owner = this.externalMediaChannelToCall.get(channel.id);
+    const call = this.calls.get(owner ?? channel.id);
+    if (
+      !call?.sessionId ||
+      this.sessionIdToCall.get(call.sessionId) !== call.channelId ||
+      (node !== undefined &&
+        call.asteriskId !== undefined &&
+        (typeof node !== "string" || node.toLowerCase() !== call.asteriskId))
+    )
+      return;
+
+    const expected =
+      owner === undefined ? call.carrierChannel : call.externalMediaIdentity;
+    if (
+      !expected ||
+      !isSameCarrierChannel(expected, channel) ||
+      precedesCarrierCreation(expected, timestamp) ||
+      precedesCarrierCreation(call.carrierChannel, timestamp)
+    )
+      return;
+    if (
+      owner !== undefined &&
+      (call.externalMediaChannelId !== channel.id ||
+        !call.externalMediaConnectionId ||
+        this.connectionIdToCall.get(call.externalMediaConnectionId) !== owner)
+    )
+      return;
+    call.bridgeLegDestroyed = true;
+  }
+
   private async handleStasisEnd(event: AriStasisEndEvent): Promise<void> {
     const channelId = event.channel.id;
     const call = this.calls.get(channelId);
@@ -1827,7 +1902,7 @@ export class StasisCallController extends EventEmitter {
 
   private handleDtmf(event: AriChannelDtmfReceivedEvent): void {
     const call = this.calls.get(event.channel.id);
-    if (!call || !call.sessionId) {
+    if (!call || !call.sessionId || call.bridgeLegDestroyed) {
       // DTMF for a channel this controller never admitted (or has since
       // ended) -- never forwarded.
       return;
@@ -2048,11 +2123,8 @@ export class StasisCallController extends EventEmitter {
         : undefined;
       if (
         !call?.sessionId ||
-        !call.mediaStartConsumed ||
-        call.phase !== "media_attached" ||
-        call.externalMediaConnectionId !== connectionId ||
         call.externalMediaChannelId !== mediaChannelId ||
-        this.externalMediaChannelToCall.get(mediaChannelId) !== inboundChannelId
+        !this.isMediaConnectionCurrent(call.sessionId, connectionId)
       ) {
         return { kind: "rejected", reason: "unmatched_dtmf_end" };
       }
