@@ -124,11 +124,25 @@ static void fail_capture(struct drts_capture *capture)
 }
 
 int AST_OPTIONAL_API_NAME(ast_drts_paired_recording_is_armed)(
-	const char *bridge_id, const char *carrier_id, const char *peer_id)
+	const char *bridge_id, const char *carrier_id, const char *peer_id,
+	const struct drts_paired_clock_window *window)
 {
 	RAII_VAR(struct drts_capture *, capture, find_bridge_capture(bridge_id), ao2_cleanup);
-	return capture && exact_slot_scope(capture, carrier_id, peer_id) &&
-		!atomic_load(&capture->failed) && !atomic_load(&capture->departed);
+	int armed;
+
+	if (!capture || !exact_slot_scope(capture, carrier_id, peer_id) ||
+		atomic_load(&capture->failed) || atomic_load(&capture->departed)) {
+		return 0;
+	}
+	if (!window) {
+		return 1;
+	}
+	ast_mutex_lock(&capture->slot_lock);
+	armed = !atomic_load(&capture->failed) && !capture->timeline.carrier_departed &&
+		!capture->ending &&
+		(!capture->timeline.closing || window->first_sample < capture->timeline.closing_sample);
+	ast_mutex_unlock(&capture->slot_lock);
+	return armed;
 }
 
 void AST_OPTIONAL_API_NAME(ast_drts_paired_recording_written_slot)(
@@ -146,8 +160,14 @@ void AST_OPTIONAL_API_NAME(ast_drts_paired_recording_written_slot)(
 	/* The writer releases this lock before taking spool_lock or doing file I/O. */
 	ast_mutex_lock(&capture->slot_lock);
 	if (!atomic_load(&capture->failed) && !capture->timeline.carrier_departed && !capture->ending) {
-		if (!inbound || !outbound || !carrier_id) {
-			drts_capture_note_gap(&capture->timeline, window);
+		if (!inbound || !outbound) {
+			if (carrier_id) {
+				drts_capture_note_write_failure(&capture->timeline);
+			} else {
+				drts_capture_note_gap(&capture->timeline, window);
+			}
+		} else if (!carrier_id) {
+			drts_capture_note_gap(&capture->timeline, NULL);
 		} else if (capture->pending == SLOT_QUEUE_LEN) {
 			capture->timeline.invalid = true;
 		} else if (drts_capture_accept_window(&capture->timeline, window, sequence, timestamp)) {
@@ -176,6 +196,34 @@ static bool terminal_hangup(struct ast_channel *channel)
 	flags = ast_channel_softhangup_internal_flag(channel);
 	ast_channel_unlock(channel);
 	return (flags & required) != 0;
+}
+
+void AST_OPTIONAL_API_NAME(ast_drts_paired_recording_closing_window)(
+	const char *bridge_id, struct ast_channel *channel,
+	const struct drts_paired_clock_window *window)
+{
+	const char *channel_id = channel ? ast_channel_uniqueid(channel) : NULL;
+	RAII_VAR(struct drts_capture *, capture, find_bridge_capture(bridge_id), ao2_cleanup);
+	bool carrier, carrier_hung_up;
+
+	if (!capture || !channel_id) {
+		return;
+	}
+	carrier = !strcmp(channel_id, capture->scope.carrier);
+	if (!carrier && strcmp(channel_id, capture->scope.peer)) {
+		return;
+	}
+	carrier_hung_up = carrier && terminal_hangup(channel);
+	ast_mutex_lock(&capture->slot_lock);
+	if (carrier && !carrier_hung_up) {
+		capture->timeline.invalid = true;
+	} else {
+		drts_capture_note_closing(&capture->timeline, carrier, window);
+	}
+	if (capture->timeline.invalid) {
+		fail_capture(capture);
+	}
+	ast_mutex_unlock(&capture->slot_lock);
 }
 
 void AST_OPTIONAL_API_NAME(ast_drts_paired_recording_leg_departed)(
@@ -543,8 +591,12 @@ static int recording_write(struct ast_channel *channel, const char *cmd, char *d
 	}
 	capture = ao2_find(registry, scope.bridge, OBJ_SEARCH_KEY);
 	if (capture) {
+		bool closing;
+		ast_mutex_lock(&capture->slot_lock);
+		closing = capture->timeline.closing;
+		ast_mutex_unlock(&capture->slot_lock);
 		return strcmp(capture->capture_id, id) || !exact_slot_scope(capture, scope.carrier, scope.peer)
-			|| atomic_load(&capture->failed) || atomic_load(&capture->departed) ? -1 : 0;
+			|| atomic_load(&capture->failed) || atomic_load(&capture->departed) || closing ? -1 : 0;
 	}
 	if (drts_take_paired_recording_grant(channel, id) || !(capture = capture_alloc(&scope, id))) {
 		return -1;
