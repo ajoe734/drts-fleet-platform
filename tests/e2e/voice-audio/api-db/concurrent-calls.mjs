@@ -400,7 +400,7 @@ export async function readConcurrentCall(tx, readEffects, pinned) {
    LEFT JOIN voice.call_resource_link l ON l.voice_session_id=s.voice_session_id AND l.call_id=s.call_id AND l.resource_type='order'
    LEFT JOIN voice.intent i ON i.intent_id=l.intent_id AND i.voice_session_id=s.voice_session_id AND i.bound_order_id=l.resource_ref
    LEFT JOIN voice.confirmation pc ON pc.voice_session_id=s.voice_session_id AND pc.confirmation_id=$1::uuid
-   LEFT JOIN voice.confirmation cf ON cf.confirmation_id=pc.confirmation_id AND cf.intent_id=i.intent_id
+   LEFT JOIN voice.confirmation cf ON cf.intent_id=i.intent_id
      AND cf.voice_session_id=s.voice_session_id AND cf.state='consumed'
    LEFT JOIN voice.proposal p ON p.proposal_id=pc.proposal_id AND p.voice_session_id=s.voice_session_id AND p.intent_id=pc.intent_id
    LEFT JOIN voice.command_receipt cr ON cr.intent_id=i.intent_id
