@@ -21,7 +21,7 @@ const server={
  'next/headers':'export const cookies=async()=>({get:()=>undefined})',
  'server-locale':'export const getServerLocale=async()=>"zh"',
  'enterprise-session.server':'export const ENTERPRISE_TENANT_SESSION_COOKIE="test";export const resolveEnterpriseSessionContext=async()=>window.F.session;export const loadEnterpriseShellSessionContext=async()=>window.F.session;export const verifyEnterpriseTenantSession=async()=>({session:window.F.session})',
- 'api-client':'export const createEnterpriseDispatchSessionClient=()=>({getBookingDirectory:async()=>({passengers:[],addresses:[],costCenters:window.F.centres}),listCostCenters:async()=>window.F.centres,getBookingPolicyPreview:async()=>window.F.preview});export * from "./lib/enterprise-trip-status";export * from "./lib/enterprise-booking-search";export const getEnterpriseDispatchTenantClient=()=>({getDashboardSummary:async()=>window.F.summary,listBookings:async()=>[window.F.trip]})'
+ 'api-client':'export const ENTERPRISE_DISPATCH_CANCELLATION_REASON="other";export const createEnterpriseDispatchSessionClient=()=>({getBookingDirectory:async()=>({passengers:[],addresses:[],costCenters:window.F.centres}),listCostCenters:async()=>window.F.centres,getBookingPolicyPreview:async()=>window.F.preview});export * from "./lib/enterprise-trip-status";export * from "./lib/enterprise-booking-search";export const getEnterpriseDispatchTenantClient=()=>({getDashboardSummary:async()=>window.F.summary,listBookings:async()=>[window.F.trip],getBooking:async id=>{if(id!==window.F.trip.bookingId)throw Error("unexpected booking id");return window.F.trip}})' 
 }
 async function bundle(){
  const contents=[
@@ -31,14 +31,15 @@ async function bundle(){
  'import {PathnameContext,SearchParamsContext} from "next/dist/shared/lib/hooks-client-context.shared-runtime"',
  'import HomePage from "./app/page"',
  'import TripPage from "./app/trip/page"',
+ 'import DetailPage from "./app/bookings/[bookingId]/page"',
  'import NewPage from "./app/bookings/new/page"',
  'import ReviewPage from "./app/bookings/review/page"',
  'import Layout from "./app/layout"',
  'const router={back:()=>history.back(),forward:()=>history.forward(),prefetch:async()=>{},push:path=>location.assign(path),replace:path=>location.replace(path),refresh:()=>location.reload()}',
  'const query=new URLSearchParams(location.search)',
  'async function mount(){',
- 'const Page=location.pathname==="/"?HomePage:location.pathname==="/trip"?TripPage:location.pathname.endsWith("/review")?ReviewPage:NewPage',
- 'const content=await Page({searchParams:Promise.resolve(Object.fromEntries(query))}); const layout=await Layout({children:content}); const tree=layout.props.children.props.children',
+ 'const Page=location.pathname==="/"?HomePage:location.pathname==="/trip"?TripPage:location.pathname.startsWith("/bookings/")&&!location.pathname.endsWith("/new")&&!location.pathname.endsWith("/review")?DetailPage:location.pathname.endsWith("/review")?ReviewPage:NewPage',
+ 'const content=await Page({params:Promise.resolve({bookingId:location.pathname.split("/").at(-1)}),searchParams:Promise.resolve(Object.fromEntries(query))}); const layout=await Layout({children:content}); const tree=layout.props.children.props.children',
  'createRoot(document.body).render(<AppRouterContext.Provider value={router}><PathnameContext.Provider value={location.pathname}><SearchParamsContext.Provider value={query}>{tree}</SearchParamsContext.Provider></PathnameContext.Provider></AppRouterContext.Provider>)',
  '}',
  'mount().catch(e=>{console.error(e.message);throw e})',
@@ -68,7 +69,7 @@ async function main(){
   await ctx.route('**/*',async route=>{
    const u=new URL(route.request().url())
    if(u.origin===base){
-    if(['/','/trip','/bookings/new','/bookings/review'].includes(u.pathname)){
+    if(['/','/trip','/bookings/new','/bookings/review','/bookings/mobile-trip-1'].includes(u.pathname)){
       const data=JSON.stringify({centres,session,preview,trip,summary:u.searchParams.has('empty')?{...summary,upcomingBookings:[]}:summary})
       const html='<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1"><style>'+app.css+'</style><script>window.F='+data+'</script></head><body><script src="/app.js"></script></body></html>'
       return route.fulfill({contentType:'text/html; charset=utf-8',body:html})
@@ -170,8 +171,13 @@ async function main(){
   }
   const active=page.locator('main a[href="/trip"]').first()
   await active.click()
-  await page.locator('main a[href="/bookings/mobile-trip-1"]').waitFor()
+  const tripDetail=page.getByTestId('enterprise-trip-detail-link')
+  assert.equal(await tripDetail.getAttribute('href'),'/bookings/mobile-trip-1')
   await inspect('active-trip')
+  await tripDetail.click()
+  await page.waitForURL('**/bookings/mobile-trip-1')
+  assert.equal(await page.getByTestId('enterprise-booking-detail-id').innerText(),upcoming.bookingId)
+  run.tripDetail={path:new URL(page.url()).pathname,bookingId:upcoming.bookingId,entered:true}
   await page.goto(base+'/')
   await page.locator('main a[href="/bookings/new"]').first().click()
   await page.waitForURL('**/bookings/new')

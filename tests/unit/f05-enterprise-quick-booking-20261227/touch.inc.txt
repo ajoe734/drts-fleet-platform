@@ -84,11 +84,15 @@ it('R22 trusted touchscreen input with same-record tenant controller readbacks',
   const page=await ctx.newPage()
   page.on('pageerror',(e:any)=>{errors.push(e.name);log('page error',String(e.stack).slice(0,260))})
   page.setDefaultTimeout(4900)
+  let emptyDashboard=false
   await ctx.route('**/*',async(route:any)=>{
    const req=route.request()
    const u=new URL(req.url()),p=u.pathname,m=req.method()
    if(u.origin===base){
-    if(['/','/trip','/bookings','/bookings/new','/bookings/review','/bookings/'+id].includes(p))return route.fulfill({contentType:'text/html; charset=utf-8',body:html})
+    if(['/','/trip','/bookings','/bookings/new','/bookings/review','/bookings/'+id].includes(p)){
+     if(p==='/')emptyDashboard=u.searchParams.has('empty')
+     return route.fulfill({contentType:'text/html; charset=utf-8',body:html})
+    }
     if(p==='/app.js')return route.fulfill({contentType:'application/javascript',body:app.js})
     if(p==='/control-plane-proxy/health')return route.fulfill({json:{status:'ok'}})
     if(p==='/bookings/preview'&&m==='POST')return route.fulfill({json:preview})
@@ -106,6 +110,9 @@ it('R22 trusted touchscreen input with same-record tenant controller readbacks',
       else if(k==='bookings/'+id&&m==='PUT')out=await b.updateTenantBooking(id,req.postDataJSON(),who,tenantId,'update')
       else if(k==='bookings/'+id+'/cancel'&&m==='POST')out=await b.cancelTenantBooking(id,req.postDataJSON(),tenantId,'cancel')
       if(out){
+       // Only the dashboard transport is switched to an isolated empty state;
+       // all booked-state reads and mutations still use the real controller.
+       if(k==='dashboard'&&emptyDashboard)out={...out,data:{...out.data,upcomingBookings:[]}}
        calls.push({action,m,status:out.data?.status,record:out.data?.bookingId?digest(out.data.bookingId):undefined})
        log('api',m,action,out.data?.status??'ok')
        return route.fulfill({json:deepToSnakeCase(out)})
@@ -165,12 +172,26 @@ it('R22 trusted touchscreen input with same-record tenant controller readbacks',
    expect(row.tapped).toBe(true)
    await check()
   }
+  for(const state of ['empty','upcoming']){
+   for(const [entry,mode,airport] of [['self','self',false],['delegate','other',false],['airport','other',true]] as const){
+    await page.goto(base+(state==='empty'?'/?empty=1':'/'))
+    await page.getByTestId(state==='empty'?'enterprise-home-upcoming-empty':'enterprise-home-upcoming-'+id).waitFor()
+    const link=page.locator(`main a[href="/bookings/new?entry=${entry}"]`)
+    const point=await target(link,`quick ${state} ${entry}`)
+    expect(point.hit).toBe(true)
+    expect(point.tapped).toBe(true)
+    expect(point.bodyLeft).toBe(0)
+    expect(point.documentScroll).toBeLessThanOrEqual(390)
+    await page.waitForURL(`**/bookings/new?entry=${entry}`)
+    await page.locator('#enterprise-booking-date').waitFor()
+    expect(new URL(page.url()).pathname+new URL(page.url()).search).toBe(`/bookings/new?entry=${entry}`)
+    expect(await page.locator(`#enterprise-booking-passenger-mode-${mode}`).isChecked()).toBe(true)
+    expect(Boolean(await page.locator('#enterprise-booking-flight').inputValue())).toBe(airport)
+    expect(Boolean(await page.locator('#enterprise-booking-terminal').inputValue())).toBe(airport)
+   }
+  }
   await home()
-  const quick=page.locator('main a[href^="/bookings/new"]').nth(2)
-  await target(quick,'quick delegate before swipe',false)
-  await swipe(362,555,32,555)
-  await target(quick,'quick delegate after swipe',false)
-  const create=await target(page.locator('main a[href^="/bookings/new"]').first(),'general new')
+  const create=await target(page.locator('main a[href="/bookings/new"]').first(),'general new')
   expect(create.tapped).toBe(true)
   const field=(key:string)=>page.locator('#enterprise-booking-'+key)
   await field('date').waitFor()

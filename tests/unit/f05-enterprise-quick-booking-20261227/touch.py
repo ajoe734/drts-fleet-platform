@@ -24,9 +24,9 @@ with tempfile.TemporaryDirectory(prefix='.touch-',dir=base) as d:
         if modules.is_dir():(sub/'node_modules').symlink_to(modules,target_is_directory=True)
     original=(root/case).read_bytes()
     assert original==git('show',sha+':'+case)
-    extra=(base/'touch.inc.ts').read_bytes()
+    extra=(base/'touch.inc.txt').read_bytes()
     (root/case).write_bytes(original+b'\n'+extra)
-    env={k:os.environ[k] for k in ['PATH','HOME','LANG'] if k in os.environ}
+    env={k:os.environ[k] for k in ['PATH','HOME','LANG','PLAYWRIGHT_BROWSERS_PATH'] if k in os.environ}
     env.update(CI='1',TMPDIR=d,TEST_ESBUILD=os.environ['TEST_ESBUILD'],TZ='UTC',NODE_ENV='test',RAYON_NUM_THREADS='1',GOMAXPROCS='1',NO_COLOR='1')
     run=subprocess.run(['node',str(repo/'node_modules/vitest/vitest.mjs'),'run','--no-file-parallelism','--maxWorkers=1','--no-cache','--testTimeout=135000','--reporter=json','--outputFile=out.json',case],cwd=root,env=env,capture_output=True,text=True,timeout=190)
     if (root/'trace').is_file():print((root/'trace').read_text()[-2530:])
