@@ -49,6 +49,7 @@ import { getPassengerRideMapPoints } from "../../lib/ride/passenger-map-points";
 import { usePassengerMapConfig } from "../map/map-config-context";
 import { ComplaintForm } from "./complaint-form";
 import { PassengerTripMap } from "./passenger-trip-map";
+import { RideLoginReturn } from "./ride-login-return";
 import { ReceiptShareActions } from "./receipt-share-actions";
 import { PassengerLanguageSwitch } from "../passenger-language-switch";
 import { P5Icon, P5Notice } from "../p5-ui";
@@ -289,7 +290,7 @@ function EmptyState({
 }: {
   tone: ReturnType<typeof getToneRamp>;
   title: string;
-  detail: string;
+  detail: ReactNode;
 }) {
   return (
     <div
@@ -3548,11 +3549,12 @@ export function PassengerRidePage({
   kind: "ride" | "fares" | "receipt";
 }) {
   const { locale } = usePassengerLocale();
-  const { ride: t } = usePassengerMessages();
+  const { ride: t, auth } = usePassengerMessages();
 
   const [liveSnapshot, setLiveSnapshot] =
     useState<PassengerFixtureSnapshot | null>(null);
-  const [authorityError, setAuthorityError] = useState<string | null>(null);
+  const [authorityError, setAuthorityError] =
+    useState<PassengerAuthorityError | null>(null);
   const [connectionState, setConnectionState] = useState<
     "connecting" | "connected" | "disconnected"
   >("connecting");
@@ -3820,7 +3822,11 @@ export function PassengerRidePage({
           );
           return;
         }
-        setAuthorityError(errCode);
+        setAuthorityError(
+          error instanceof PassengerAuthorityError
+            ? error
+            : new PassengerAuthorityError(500, errCode),
+        );
         setConnectionState("disconnected");
         setLastEventTime(0);
       });
@@ -3846,6 +3852,21 @@ export function PassengerRidePage({
   );
 
   if (!fixture) {
+    if (
+      authMode === "id" &&
+      kind !== "fares" &&
+      authorityError?.status === 401
+    ) {
+      return (
+        <Shell>
+          <EmptyState
+            tone={passengerChrome.info}
+            title={auth.login}
+            detail={<RideLoginReturn target={`${kind}:${token}`} />}
+          />
+        </Shell>
+      );
+    }
     return (
       <Shell>
         <div style={{ minHeight: 760, display: "flex" }}>
@@ -3860,7 +3881,7 @@ export function PassengerRidePage({
             }
             detail={
               authorityError
-                ? t.RideUnavailableDetail(authorityError)
+                ? t.RideUnavailableDetail(authorityError.code)
                 : localizePassengerText("正在向派車系統確認最新狀態。", locale)
             }
           />

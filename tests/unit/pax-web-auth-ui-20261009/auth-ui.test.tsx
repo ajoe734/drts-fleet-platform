@@ -946,6 +946,23 @@ describe("post-login return destination", () => {
     );
   });
 
+  it("forgets an abandoned ride OAuth return on the next ordinary login", async () => {
+    navigation.query = new URLSearchParams({
+      returnTo: "receipt:98dab7a1-352b-4c63-811c-6447cc4e2437",
+    });
+    render(<LoginPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Google" }));
+    await waitFor(() => expect(navigation.external).toHaveBeenCalledOnce());
+    expect(sessionStorage.getItem("pax.auth.return_to")).toBe(
+      navigation.query.get("returnTo"),
+    );
+    cleanup();
+    navigation.query = new URLSearchParams();
+    await completeOtpLogin("email");
+    await waitFor(() => expect(navigation.push.mock.calls).toEqual([["/"]]));
+    expect(sessionStorage.getItem("pax.auth.return_to")).toBeNull();
+  });
+
   it("keeps ordinary login returning to / even if stale returnTo exists in sessionStorage", async () => {
     sessionStorage.setItem("pax.auth.return_to", "account");
     navigation.query = new URLSearchParams();
