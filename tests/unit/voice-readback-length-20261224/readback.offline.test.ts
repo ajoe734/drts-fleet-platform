@@ -300,6 +300,13 @@ describe("a shortened note is never cut inside a clause", () => {
         "@，請停中山路口，不要停在那裡",
       ],
       [
+        "in a clause that also names a road",
+        (other) => ({
+          entrance_description: `${other}，請停中山路口不要停在那裡`,
+        }),
+        "@，請停中山路口不要停在那裡",
+      ],
+      [
         "before another road",
         (other) => ({
           entrance_description: `中正路，${other}，不要停`,

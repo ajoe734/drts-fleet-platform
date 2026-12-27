@@ -6,10 +6,20 @@
  *
  * Skipped without UV_BOOKING_TEST_DATABASE_URL. A skip is not evidence.
  */
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import type { VoiceLocationClues } from "@drts/contracts";
+import type { DatabaseService } from "../../../apps/api/src/common/db";
+import { ServiceProductRepository } from "../../../apps/api/src/modules/service-product/service-product.repository";
 import { ServiceProductService } from "../../../apps/api/src/modules/service-product/service-product.service";
-import type { ServiceProductRecord } from "../../../apps/api/src/modules/service-product/service-product.types";
+import { VoiceBookingDraftService } from "../../../apps/api/src/modules/voice-booking/voice-booking-draft.service";
 import {
   estimateReadbackMs,
   MAX_READBACK_MS,
@@ -35,9 +45,86 @@ describe.skipIf(!connectionString)(
   "readback, confirmation and order agree (PostgreSQL)",
   () => {
     const h = createCallHarness();
-    beforeAll(() => h.open(), 60_000);
-    afterAll(() => h.close(), 60_000);
     type Call = Awaited<ReturnType<typeof h.startCall>>;
+
+    /** The catalog in the database, over its own connections, as every API
+     * instance has it. `beforeCommit` holds back a change. */
+    const catalogRepository = (beforeCommit?: Promise<void>) =>
+      new ServiceProductRepository({
+        isEnabled: () => true,
+        query: (sql: string, values?: unknown[]) => h.read().query(sql, values),
+        connect: async () => {
+          const client = await h.read().connect();
+          return new Proxy(client, {
+            get(target, key) {
+              if (key === "query")
+                return async (sql: string, values?: unknown[]) => {
+                  if (sql === "COMMIT") await beforeCommit;
+                  return target.query(sql, values);
+                };
+              const value = Reflect.get(target, key);
+              return typeof value === "function" ? value.bind(target) : value;
+            },
+          });
+        },
+      } as unknown as DatabaseService);
+    /** The instance where a platform admin edits the catalog. */
+    const admin = (beforeCommit?: Promise<void>) =>
+      new ServiceProductService(
+        { recordAuditLog: () => undefined } as never,
+        catalogRepository(beforeCommit),
+      );
+    /** The instance that serves the call: the harness's own service, which
+     * otherwise keeps its catalog in memory, reads the database here. */
+    const live = { repository: catalogRepository() } as {
+      repository: ServiceProductRepository;
+      service: ServiceProductService;
+    };
+    let realtimeId = "";
+    const sellTaxisBy = async (
+      mode: "meter" | "fixed_fare",
+      beforeCommit?: Promise<void>,
+    ) => {
+      await admin(beforeCommit).updateServiceProduct(realtimeId, {
+        defaultBillingMode: mode,
+        meterRequired: mode === "meter",
+        fixedFareAllowed: mode !== "meter",
+      });
+    };
+
+    beforeAll(async () => {
+      await h.open();
+      for (const code of ["taxi_realtime", "taxi_reservation"] as const) {
+        const { serviceProductId } = await admin().createServiceProduct({
+          serviceProductType: code,
+          displayName: code,
+          timing: code === "taxi_realtime" ? "realtime" : "reservation",
+          active: true,
+          defaultBillingMode: "meter",
+        });
+        if (code === "taxi_realtime") realtimeId = serviceProductId;
+        await admin().upsertRuntimeProfilePolicy({
+          runtimeProfileCode: "ordinary_taxi",
+          serviceProductCode: code,
+          active: true,
+          effectiveFrom: "2026-01-01T00:00:00.000Z",
+        });
+      }
+      const read =
+        ServiceProductService.prototype.prepareRuntimeProfileServiceProduct;
+      vi.spyOn(
+        ServiceProductService.prototype,
+        "prepareRuntimeProfileServiceProduct",
+      ).mockImplementation(function (this: ServiceProductService, ...args) {
+        live.service = Object.assign(this, { repository: live.repository });
+        return read.apply(this, args);
+      });
+    }, 60_000);
+    afterEach(() => sellTaxisBy("meter"));
+    afterAll(async () => {
+      vi.restoreAllMocks();
+      await h.close();
+    }, 60_000);
 
     async function stop(
       c: Call,
@@ -167,24 +254,6 @@ describe.skipIf(!connectionString)(
 
     const FARE = "，預估費率依跳表計費。";
 
-    /** The catalog as another instance changes it, until `restore`. */
-    function sellTaxisBy(change: Partial<ServiceProductRecord>) {
-      const read =
-        ServiceProductService.prototype.getRuntimeServiceProductByType;
-      const spy = vi
-        .spyOn(
-          ServiceProductService.prototype,
-          "getRuntimeServiceProductByType",
-        )
-        .mockImplementation(function (this: ServiceProductService, type) {
-          const product = read.call(this, type);
-          return product && type === "taxi_realtime"
-            ? { ...product, ...change }
-            : product;
-        });
-      return () => spy.mockRestore();
-    }
-
     it("books an immediate ride by the meter, as the caller was told", async () => {
       const c = await h.startCall();
       const { heard, proposalRef, id } = await present(
@@ -209,53 +278,237 @@ describe.skipIf(!connectionString)(
       });
     });
 
-    it("refuses that ride once it is no longer charged by the meter", async () => {
-      const c = await h.startCall();
-      const stops = {
-        pickup: await stop(c, "pickup"),
-        dropoff: await stop(c, "dropoff"),
-      };
-      const prepared = await c.book(stops.pickup.ref, stops.dropoff.ref);
+    /** An immediate ride whose summary promised the meter, not yet answered. */
+    async function hearMeter(call?: Call) {
+      const c = call ?? (await h.startCall());
+      const pickup = await stop(c, "pickup");
+      const dropoff = await stop(c, "dropoff");
+      const prepared = await c.book(pickup.ref, dropoff.ref);
+      const heard = await present(c, prepared);
+      expect(heard.heard).toContain(FARE);
       const task = String(prepared.data.task_ref);
-      const first = await present(c, prepared);
-      expect(first.heard).toContain(FARE);
-      const restore = sellTaxisBy({ defaultBillingMode: "fixed_fare" });
-      try {
-        const done = await c.answer(first.proposalRef, first.id, "confirm");
-        expect(done).toMatchObject({
-          outcome: "rejected",
-          error_code: "PROPOSAL_EXPIRED",
-          suggested_next_actions: ["prepare_booking"],
-          data: { revalidation_required: true, task_ref: task },
+      return { c, pickup, dropoff, task, ...heard };
+    }
+    /** What the database says about a summary and its answer. */
+    const stateOf = async (c: Call, confirmationId: string) =>
+      (
+        await h.read().query(
+          `SELECT p.status AS proposal, c.state AS confirmation,
+                  s.confirmation_state AS session,
+                  s.active_confirmation_id AS slot
+             FROM voice.confirmation c
+             JOIN voice.proposal p USING (proposal_id)
+             JOIN voice.session s ON s.voice_session_id = c.voice_session_id
+            WHERE c.confirmation_id = $1 AND c.voice_session_id = $2`,
+          [confirmationId, c.sid],
+        )
+      ).rows[0] as Record<string, string | null>;
+    const RETIRED = {
+      proposal: "invalidated",
+      confirmation: "invalidated",
+      session: "invalidated",
+      slot: null,
+    };
+    async function expectRefused(
+      { c, id, task }: Awaited<ReturnType<typeof hearMeter>>,
+      done: unknown,
+    ) {
+      expect(done).toMatchObject({
+        outcome: "rejected",
+        error_code: "PROPOSAL_EXPIRED",
+        suggested_next_actions: ["prepare_booking"],
+        data: { revalidation_required: true, task_ref: task },
+      });
+      expect((await c.counts()).orders).toBe(0);
+      expect(await stateOf(c, id)).toEqual(RETIRED);
+    }
+    /** Runs `during` once the next confirmation has checked the product, and
+     * before it writes the order. */
+    function afterQualification(during: () => Promise<void>) {
+      const qualify = VoiceBookingDraftService.prototype.qualifyResolved;
+      const spy = vi
+        .spyOn(VoiceBookingDraftService.prototype, "qualifyResolved")
+        .mockImplementation(async function (
+          this: VoiceBookingDraftService,
+          ...args
+        ) {
+          spy.mockRestore();
+          const result = await qualify.apply(this, args);
+          await during();
+          return result;
         });
-        expect((await c.counts()).orders).toBe(0);
+    }
+    /** Another connection waits for, or holds, a lock on the products. */
+    const productLocks = async (granted: boolean, mode = "%") =>
+      (
+        await h.read().query(
+          `SELECT count(*)::int AS n FROM pg_locks
+            WHERE relation = 'ops.phase1_service_products'::regclass
+              AND granted = $1 AND mode LIKE $2`,
+          [granted, mode],
+        )
+      ).rows[0].n as number;
+    const until = (ready: () => Promise<boolean>) =>
+      vi.waitFor(async () => expect(await ready()).toBe(true), {
+        timeout: 4_000,
+        interval: 20,
+      });
 
-        // The same call hears a summary without that promise, and only an
-        // answer to the new summary books the ride.
-        const again = await present(
-          c,
-          await c.book(stops.pickup.ref, stops.dropoff.ref, {
-            task_ref: task,
-          }),
-        );
-        expect(again.proposalRef).not.toBe(first.proposalRef);
-        expect(again.heard).toContain(PICKUP);
-        expect(again.heard).toContain(DROPOFF);
-        expect(again.heard).not.toMatch(/費率|跳表|計費/u);
-        const { rows } = await h.read().query(
-          `SELECT p.status, c.state
-             FROM voice.confirmation c JOIN voice.proposal p USING (proposal_id)
-            WHERE c.confirmation_id = $1`,
-          [first.id],
-        );
-        expect(rows).toEqual([{ status: "invalidated", state: "invalidated" }]);
-        expect((await c.counts()).orders).toBe(0);
-        const made = await c.answer(again.proposalRef, again.id, "confirm");
-        expect(made.outcome, JSON.stringify(made)).toBe("ok");
-        expect((await c.counts()).orders).toBe(1);
+    it("retires a summary whose price has changed, and only that one", async () => {
+      const c = await h.startCall();
+      const other = await c.tool({
+        name: "prepare_customer_case",
+        args: {
+          mode: "create",
+          category: "general_inquiry",
+          description: "詢問遺失物",
+        },
+      });
+      expect(other.outcome, JSON.stringify(other)).toBe("ok");
+      const ride = await hearMeter(c);
+      const { id, proposalRef, task, pickup, dropoff } = ride;
+      await sellTaxisBy("fixed_fare");
+      await expectRefused(ride, await c.answer(proposalRef, id, "confirm"));
+
+      // At once, without a new summary: it can be neither played nor accepted.
+      const played = await confirmations(c);
+      expect(await c.present(proposalRef)).toMatchObject({
+        outcome: "rejected",
+        error_code: "PROPOSAL_EXPIRED",
+      });
+      expect(await confirmations(c)).toBe(played);
+      expect(
+        await c.direct({
+          name: "respond_to_confirmation",
+          args: { proposal_ref: proposalRef, decision: "confirm" },
+        }),
+      ).toMatchObject({
+        outcome: "rejected",
+        error_code: "CONFIRMATION_NOT_ARMED",
+      });
+      expect(await stateOf(c, id)).toEqual(RETIRED);
+      expect((await c.counts()).orders).toBe(0);
+
+      // The other request of this call is untouched and can still be heard.
+      const asked = await present(c, other);
+      expect(await stateOf(c, asked.id)).toEqual({
+        proposal: "awaiting_confirmation",
+        confirmation: "readback_playing",
+        session: "readback_playing",
+        slot: asked.id,
+      });
+
+      // The same task hears a summary without that promise, and only an
+      // answer to the new summary books the ride.
+      const again = await present(
+        c,
+        await c.book(pickup.ref, dropoff.ref, { task_ref: task }),
+      );
+      expect(again.proposalRef).not.toBe(proposalRef);
+      expect(again.heard).toContain(PICKUP);
+      expect(again.heard).toContain(DROPOFF);
+      expect(again.heard).not.toMatch(/費率|跳表|計費/u);
+      expect((await c.counts()).orders).toBe(0);
+      const made = await c.answer(again.proposalRef, again.id, "confirm");
+      expect(made.outcome, JSON.stringify(made)).toBe("ok");
+      expect((await c.counts()).orders).toBe(1);
+    });
+
+    it("retires nothing when that cannot be stored", async () => {
+      const { c, id, proposalRef } = await hearMeter();
+      await sellTaxisBy("fixed_fare");
+      const update = h.repository.updateProposalStatus.bind(h.repository);
+      const spy = vi
+        .spyOn(h.repository, "updateProposalStatus")
+        .mockImplementation(async (proposalId, status, tx) => {
+          await update(proposalId, status, tx);
+          if (status === "invalidated") throw new Error("connection lost");
+        });
+      try {
+        const done = await c
+          .answer(proposalRef, id, "confirm")
+          .catch((error: Error) => ({ outcome: error.message }));
+        expect(done.outcome).not.toBe("ok");
       } finally {
-        restore();
+        spy.mockRestore();
       }
+      expect((await c.counts()).orders).toBe(0);
+      expect(await stateOf(c, id)).toEqual({
+        proposal: "awaiting_confirmation",
+        confirmation: "awaiting_answer",
+        session: "awaiting_answer",
+        slot: id,
+      });
+    });
+
+    it("keeps the price until the confirmed order is stored", async () => {
+      const { c, id, proposalRef } = await hearMeter();
+      let changed = false;
+      let ordersAtChange = -1;
+      let change = Promise.resolve();
+      afterQualification(async () => {
+        change = sellTaxisBy("fixed_fare").then(async () => {
+          changed = true;
+          ordersAtChange = (await c.counts()).orders;
+        });
+        await until(async () => changed || (await productLocks(false)) > 0);
+      });
+      const done = await c.answer(proposalRef, id, "confirm");
+      await change;
+      expect(done.outcome, JSON.stringify(done)).toBe("ok");
+      expect((await c.counts()).orders).toBe(1);
+      expect(ordersAtChange).toBe(1);
+      const now = await live.repository.findRuntimeContext(
+        "ordinary_taxi",
+        "taxi_realtime",
+      );
+      expect(now.record?.defaultBillingMode).toBe("fixed_fare");
+    });
+
+    it("waits for a price change that began first, then refuses", async () => {
+      const ride = await hearMeter();
+      let commit = () => {};
+      const change = sellTaxisBy(
+        "fixed_fare",
+        new Promise((resolve) => (commit = resolve)),
+      );
+      await until(
+        async () => (await productLocks(true, "ShareRowExclusiveLock")) > 0,
+      );
+      let answered = false;
+      const answer = ride.c
+        .answer(ride.proposalRef, ride.id, "confirm")
+        .finally(() => (answered = true));
+      await until(async () => answered || (await productLocks(false)) > 0);
+      commit();
+      await change;
+      await expectRefused(ride, await answer);
+    });
+
+    it("does not trust an older price that another call read back late", async () => {
+      const ride = await hearMeter();
+      const before = await live.repository.findRuntimeContext(
+        "ordinary_taxi",
+        "taxi_realtime",
+      );
+      await sellTaxisBy("fixed_fare");
+      afterQualification(async () => {
+        vi.spyOn(live.repository, "findRuntimeContext").mockResolvedValueOnce(
+          before,
+        );
+        await live.service.prepareRuntimeProfileServiceProduct(
+          "ordinary_taxi",
+          "taxi_realtime",
+        );
+        expect(
+          live.service.getRuntimeServiceProductByType("taxi_realtime")
+            ?.defaultBillingMode,
+        ).toBe("meter");
+      });
+      await expectRefused(
+        ride,
+        await ride.c.answer(ride.proposalRef, ride.id, "confirm"),
+      );
     });
 
     it("reads a contradiction, and a refusal creates nothing", async () => {
