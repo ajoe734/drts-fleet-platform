@@ -276,7 +276,13 @@ const REJECTION = /[不別勿沒非錯]|無法|禁止|避[開免]|除了/u;
  * something else. */
 const NAMED_ROAD =
   /[^\s、在到去停往從進走等靠的是要請把了條個段邊面方側旁口對壁前後同原哪那這大小公死岔叉字馬車網鐵道](?:路|街|大道)/u;
-const ROAD_ALONE = /^[^停等請在到是有]*(?:路|街|大道)(?:口|[那這][邊裡])?$/u;
+/** The clause is about that road, and does not ask to stop there. */
+const ROAD_FIRST = new RegExp(
+  `^[^停等請在到是有]*${NAMED_ROAD.source}[^停等請到]*$`,
+  "u",
+);
+const ROAD_ALONE = /(?:路|街|大道)(?:口|[那這][邊裡])?$/u;
+const DO_NOT_STOP = /^請?(?:不[要能可]以?|別|勿|禁止)停車?$/u;
 /** 那裡, 這邊 or 該處 for something said elsewhere. 中山路那邊 and 全家旁邊那條
  * name it themselves. */
 const POINTS_AWAY =
@@ -284,20 +290,26 @@ const POINTS_AWAY =
 
 /**
  * Whether the required part of a note rejects a place without naming it:
- * 「不要停在那裡」, 「人太多，不要停」. Only a named road counts. An entrance, a
- * number or a side belongs to something said before, and next to the address it
- * is heard as a part of that address.
+ * 「不要停在那裡」, 「人太多，不要停」, 「請停中山路口別停門口」. Only a named road
+ * counts. An entrance, a number or a side belongs to something said before, and
+ * next to the address it is heard as a part of that address.
  */
 function rejectsUnnamedPlace({ text, must }: SpokenStop["notes"][number]) {
   return must.split("，").some((clause, i, clauses) => {
-    if (!REJECTION.test(clause)) return false;
+    const at = clause.search(REJECTION);
+    if (at < 0) return false;
     if (POINTS_AWAY.test(clause)) return true;
-    if (NAMED_ROAD.test(clause)) return false;
+    if (
+      NAMED_ROAD.test(clause.slice(at)) ||
+      ROAD_FIRST.test(clause.slice(0, at))
+    )
+      return false;
     // 「中正路那邊，不要停」 is one statement with a pause in it.
     const before = clauses[i - 1] ?? "";
     return !(
+      DO_NOT_STOP.test(clause) &&
       ROAD_ALONE.test(before) &&
-      NAMED_ROAD.test(before) &&
+      ROAD_FIRST.test(before) &&
       text.includes(`${before}，${clause}`)
     );
   });

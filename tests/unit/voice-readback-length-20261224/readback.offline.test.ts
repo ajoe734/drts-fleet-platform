@@ -227,6 +227,7 @@ const REJECTS_ADDRESS = [
   "中山路100號不要停",
   "中壢區中山路不要停",
   "中山路人太多不要停",
+  "中山路有很多車不要停",
   "中山路那邊不要停",
   "中山路不對",
   "中山路錯了",
@@ -305,6 +306,27 @@ describe("a shortened note is never cut inside a clause", () => {
           entrance_description: `${other}，請停中山路口不要停在那裡`,
         }),
         "@，請停中山路口不要停在那裡",
+      ],
+      [
+        "in a clause that asks to stop on a road",
+        (other) => ({
+          entrance_description: `${other}，請停中山路口別停門口`,
+        }),
+        "@，請停中山路口別停門口",
+      ],
+      [
+        "in a clause about the traffic of a road",
+        (other) => ({
+          entrance_description: `${other}，中山路來的車不要停在那裡`,
+        }),
+        "@，中山路來的車不要停在那裡",
+      ],
+      [
+        "at an entrance next to a road",
+        (other) => ({
+          entrance_description: `${other}，中正路那邊，不要停在門口`,
+        }),
+        "@，中正路那邊，不要停在門口",
       ],
       [
         "before another road",
