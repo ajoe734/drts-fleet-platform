@@ -558,11 +558,16 @@ export default function FleetPartnerDetailPage() {
           <div style={{ display: "grid", gap: 2 }}>
             <span>{t(formulaKey(row.formula))}</span>
             <span style={mutedTextStyle}>
-              {row.rateBps !== undefined
-                ? `${row.rateBps} bps`
-                : row.fixedAmountMinor !== undefined
-                  ? formatMoneyMinor(locale, row.fixedAmountMinor)
-                  : t("common.noValues")}
+              {row.formula === "tiered_bonus"
+                ? t("fleetPartners.rules.tieredSummary", {
+                    count: row.rateBps ?? 1,
+                    amount: formatMoneyMinor(locale, row.fixedAmountMinor),
+                  })
+                : row.rateBps !== undefined
+                  ? `${row.rateBps} bps`
+                  : row.fixedAmountMinor !== undefined
+                    ? formatMoneyMinor(locale, row.fixedAmountMinor)
+                    : t("common.noValues")}
             </span>
           </div>
         ),
@@ -1245,6 +1250,8 @@ export default function FleetPartnerDetailPage() {
                   onChange={(event) =>
                     setRuleForm((current) => ({
                       ...current,
+                      // A percentage and a monthly trip threshold share the API field.
+                      rateBps: "",
                       formula: event.target
                         .value as FleetPartnerRevenueShareRuleRecord["formula"],
                     }))
@@ -1308,7 +1315,13 @@ export default function FleetPartnerDetailPage() {
                   style={inputStyle(true)}
                 />
               </CanvasField>
-              <CanvasField label={t("fleetPartners.rules.form.rateBps")}>
+              <CanvasField
+                label={t(
+                  ruleForm.formula === "tiered_bonus"
+                    ? "fleetPartners.rules.form.minimumTrips"
+                    : "fleetPartners.rules.form.rateBps",
+                )}
+              >
                 <input
                   value={ruleForm.rateBps}
                   onChange={(event) =>

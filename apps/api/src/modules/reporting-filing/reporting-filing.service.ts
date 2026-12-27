@@ -95,6 +95,7 @@ import {
   parseOpsRevenueExportQuery,
   renderOpsRevenueCsv,
 } from "./ops-revenue-export";
+import { toTaipeiMonth } from "../reporting/operations-metrics";
 import type { DailyDispatchRecordQuery } from "../reporting/reporting.repository";
 import {
   ReportingFilingRepository,
@@ -2850,6 +2851,14 @@ export class ReportingFilingService
       const value = job.filters[camelKey] ?? job.filters[snakeKey];
       return typeof value === "string" && value.trim() ? value.trim() : null;
     };
+    const period = this.extractFilterText(job.filters, ["period"]);
+    // Both report forms use tenant passenger IDs. userId remains the cost center owner.
+    const passengerIds = [
+      "passengerUserId",
+      "passengerId",
+      "passenger_user_id",
+      "passenger_id",
+    ].map((key) => this.extractFilterText(job.filters, [key]));
     const tenantId = filterString("tenantId", "tenant_id");
     const orderId = filterString("orderId", "order_id");
     const userId = filterString("userId", "user_id");
@@ -2885,6 +2894,18 @@ export class ReportingFilingService
       })
       .filter(({ order, resolvedServiceProduct, costCenter }) => {
         if (tenantId && order.tenantId !== tenantId) {
+          return false;
+        }
+        if (
+          period &&
+          toTaipeiMonth(order.reservationWindowStart ?? order.createdAt) !==
+            period
+        ) {
+          return false;
+        }
+        if (
+          passengerIds.some((id) => id && order.passenger?.passengerId !== id)
+        ) {
           return false;
         }
         if (orderId && order.orderId !== orderId) {

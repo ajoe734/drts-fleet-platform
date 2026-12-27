@@ -78,6 +78,7 @@ const {
   providerInputDeliveryProjection,
   VERSION,
 } = load("../../e2e/voice-audio/evidence/format.mjs");
+const { transcodeWavToPcmu } = load("../../fixtures/voice-audio-e2e/wav.mjs");
 const { encodeWavPcm16 } = load(
   "../../e2e/voice-audio/sip-to-llm-sim/audio-synth.mjs",
 );
@@ -211,6 +212,7 @@ function snapshot({
       const volume = index < 400 * 8 ? 1_980 : 2_940;
       return index % 24 < 12 ? volume : -volume;
     };
+    const sourceWav = wav(467, callerSample);
     const track = (direction: string) => ({
       channelIdHash,
       source: direction === "caller" ? "ua_to_pbx_rtp" : "pbx_to_ua_rtp",
@@ -284,8 +286,8 @@ function snapshot({
         inputs: [
           {
             source: "synthetic_tts",
-            wav: trace(`${runKey}-input`),
-            transcoded: trace(`${runKey}-pcmu`),
+            wav: artifact(sourceWav),
+            transcoded: artifact(transcodeWavToPcmu(sourceWav).bytes),
             provenance: trace(`${runKey}-provenance`),
             encoding: "PCMU_8000_MONO_20MS",
             transcodeProfileSha256: hash(`${runKey}-transcode`),

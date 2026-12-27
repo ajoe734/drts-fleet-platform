@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { PartnerCancellation } from "./partner-cancellation";
 import {
   AddressMapPreviewSurface,
   type AddressMapPin,
@@ -8,7 +9,7 @@ import {
   normalisePlatformCurrency,
   type BookingRecord,
   type OwnedOrderRecord,
-  type PartnerOrderProgressRecord,
+  type PartnerOrderReadRecord,
 } from "@drts/contracts";
 import type { PartnerPrincipalReadback } from "@/lib/api-client";
 import { partnerBookingReadHref } from "@/lib/partner-booking-form";
@@ -88,7 +89,8 @@ export function PartnerBookingRecord({
   cancelError,
 }: {
   booking: BookingRecord;
-  order: OwnedOrderRecord & { progress?: PartnerOrderProgressRecord };
+  order: OwnedOrderRecord &
+    Partial<Pick<PartnerOrderReadRecord, "progress" | "cancellationWindow">>;
   entrySlug: string;
   partnerUserRef: string;
   locale: Locale;
@@ -100,10 +102,25 @@ export function PartnerBookingRecord({
   const label = (key: string) => t(key, undefined, locale);
   const tourIncluded =
     booking.businessDispatchSubtype === "travel_agency_transfer";
+  const airport =
+    booking.businessDispatchSubtype === "credit_card_airport_transfer";
+  // The two reads can straddle a cancellation or completion, in either order.
+  const orderStatus =
+    airport && booking.status !== "active" ? booking.status : order.status;
+  const cancelled =
+    booking.status === "cancelled" || (airport && orderStatus === "cancelled");
+  const completed = airport && orderStatus === "completed";
+  const cancelForm =
+    cancelAction && booking.status === "active" && !completed && !cancelled ? (
+      <form action={cancelAction} data-testid="partner-booking-cancel-form">
+        <input type="hidden" name="bookingId" value={booking.bookingId} />
+        <button type="submit">{label("read.cancel")}</button>
+      </form>
+    ) : null;
   const rows = [
     [label("book.create.bookingId"), booking.bookingId],
     [label("book.create.orderId"), order.orderId],
-    [label("read.status"), order.status],
+    [label("read.status"), orderStatus],
     [label("field.reservationWindowStart"), booking.reservationWindowStart],
     [label("field.reservationWindowEnd"), booking.reservationWindowEnd],
     [label("field.pickupAddress"), order.pickup.address],
@@ -231,22 +248,29 @@ export function PartnerBookingRecord({
         {label(screen === "confirmed" ? "read.confirmation" : "read.record")}
       </h1>
       {principal ? <PartnerPrincipalSummary principal={principal} /> : null}
-      {booking.status === "cancelled" ? (
+      {cancelled ? (
         <p role="status" data-testid="partner-booking-cancelled">
           {label("read.cancelled")}
         </p>
       ) : null}
-      {cancelError ? (
+      {completed ? <p role="status">{label("read.completed")}</p> : null}
+      {cancelError && !(airport && cancelled) ? (
         <p role="alert" data-testid="partner-booking-cancel-error">
           {label("read.cancelError")}
         </p>
       ) : null}
-      {cancelAction && booking.status === "active" ? (
-        <form action={cancelAction} data-testid="partner-booking-cancel-form">
-          <input type="hidden" name="bookingId" value={booking.bookingId} />
-          <button type="submit">{label("read.cancel")}</button>
-        </form>
-      ) : null}
+      {airport && cancelForm ? (
+        <PartnerCancellation
+          key={order.orderId + ":" + order.cancellationWindow?.asOf}
+          snapshot={order.cancellationWindow}
+          modifiableUntil={order.modifiableUntil}
+          locale={locale}
+        >
+          {cancelForm}
+        </PartnerCancellation>
+      ) : (
+        cancelForm
+      )}
       <dl>
         {rows.map(([name, value]) => (
           <div key={name}>
