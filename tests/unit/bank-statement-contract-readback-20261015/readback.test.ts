@@ -139,10 +139,13 @@ function harness(
       );
     },
   );
-  vi.stubEnv("DRTS_API_URL", "https://synthetic-bank-api.invalid");
-  vi.stubEnv("DRTS_API_AUTH_AUDIENCE", "");
-  vi.stubEnv("BANK_SESSION_SECRET", "synthetic-bank-readback-session-secret");
-  vi.stubGlobal("fetch", fetchMock);
+  const connect = () => {
+    vi.stubEnv("DRTS_API_URL", "https://synthetic-bank-api.invalid");
+    vi.stubEnv("DRTS_API_AUTH_AUDIENCE", "");
+    vi.stubEnv("BANK_SESSION_SECRET", "synthetic-bank-readback-session-secret");
+    vi.stubGlobal("fetch", fetchMock);
+  };
+  connect();
   let sessionCookie: string | undefined;
   const load = createUiModuleLoader(appRoot, {
     react: React,
@@ -214,7 +217,7 @@ function harness(
       params: Promise.resolve({ period: "2026-10", contractId }),
     };
   };
-  return { load, model, page, props, fetchMock };
+  return { load, model, page, props, fetchMock, connect };
 }
 
 afterEach(() => {
@@ -538,6 +541,8 @@ const serviceContract: contracts.IssuerContractStatusRecord = {
   programCode: "ACME-WORLD-ELITE",
 };
 const detailPath = "app/contracts/[contractId]/page.tsx";
+// The first render in a test compiles every page module it needs.
+const COLD_RENDER_TIMEOUT_MS = 20_000;
 
 describe("C085 contract opened from the list", () => {
   it.each(contractCases)(
@@ -570,6 +575,7 @@ describe("C085 contract opened from the list", () => {
         ).toHaveLength(2);
       }
     },
+    COLD_RENDER_TIMEOUT_MS,
   );
 
   it.each([
@@ -663,11 +669,21 @@ const homeOrder = (index: number, status = "submitted") => ({
   createdAt: "2026-10-15T00:00:00.000Z",
 });
 
+// Loading the page modules is the slow part, so every home case shares one
+// load and only swaps the API answers.
+type HomeOptions = NonNullable<Parameters<typeof harness>[0]>;
+const homeOptions: HomeOptions = {};
+let homeHarness: ReturnType<typeof harness> | undefined;
+
 async function readHome(
-  options: Parameters<typeof harness>[0],
+  options: HomeOptions,
   { role = "bank_ops_viewer", locale = "en" } = {},
 ) {
-  const h = harness({ contractWire: "snake", ...options });
+  for (const key of Object.keys(homeOptions))
+    delete homeOptions[key as keyof HomeOptions];
+  Object.assign(homeOptions, { contractWire: "snake", ...options });
+  const h = (homeHarness ??= harness(homeOptions));
+  h.connect();
   const dom = JSDOM.fragment(
     renderToStaticMarkup(
       await h.page("app/page.tsx")(h.props(role, seedId, locale)),
@@ -720,62 +736,66 @@ describe("R16 bank home: unknown sources, complete counts and SLA wording", () =
     orders: [homeOrder(0), homeOrder(1, "completed")],
   };
 
-  it("separates measured zeros from a source that did not answer", async () => {
-    const empty = await readHome({});
-    expect(empty.degraded).toBe(false);
-    expect(empty.kpis[0]).toEqual([
-      "0",
-      "Reserved 0 · Live 0 · Done 0 · Cancelled 0",
-    ]);
-    expect(empty.kpis[3]).toEqual(["0", "Manual 0 · No-supply 0 · SLA 0"]);
-    expect(empty.badge).toBe("0 open");
-    expect(empty.exceptionNote).toBe("No open exceptions to show.");
-    expect(empty.upcomingEmpty).toBe("No upcoming transfers in this period.");
+  it(
+    "separates measured zeros from a source that did not answer",
+    async () => {
+      const empty = await readHome({});
+      expect(empty.degraded).toBe(false);
+      expect(empty.kpis[0]).toEqual([
+        "0",
+        "Reserved 0 · Live 0 · Done 0 · Cancelled 0",
+      ]);
+      expect(empty.kpis[3]).toEqual(["0", "Manual 0 · No-supply 0 · SLA 0"]);
+      expect(empty.badge).toBe("0 open");
+      expect(empty.exceptionNote).toBe("No open exceptions to show.");
+      expect(empty.upcomingEmpty).toBe("No upcoming transfers in this period.");
 
-    const normal = await readHome(sources);
-    expect(normal.degraded).toBe(false);
-    expect(normal.kpis[0]).toEqual([
-      "2",
-      "Reserved 1 · Live 0 · Done 1 · Cancelled 0",
-    ]);
-    expect(normal.kpis[3]).toEqual(["1", "Manual 0 · No-supply 0 · SLA 1"]);
-    expect(normal.badge).toBe("1 open");
+      const normal = await readHome(sources);
+      expect(normal.degraded).toBe(false);
+      expect(normal.kpis[0]).toEqual([
+        "2",
+        "Reserved 1 · Live 0 · Done 1 · Cancelled 0",
+      ]);
+      expect(normal.kpis[3]).toEqual(["1", "Manual 0 · No-supply 0 · SLA 1"]);
+      expect(normal.badge).toBe("1 open");
 
-    const noOrders = await readHome({ ...sources, unavailable: ["orders"] });
-    expect(noOrders.degraded).toBe(true);
-    expect(noOrders.nav).toBe(1);
-    expect(noOrders.kpis[0]).toEqual([
-      "—",
-      "Reserved — · Live — · Done — · Cancelled —",
-    ]);
-    expect(noOrders.upcomingNote).toBe("Unavailable");
-    expect(noOrders.upcomingEmpty).toContain("could not be loaded");
-    expect(noOrders.upcomingRows).toEqual([]);
-    expect(noOrders.kpis[3]).toEqual(normal.kpis[3]);
-    expect(noOrders.exceptions).toEqual(normal.exceptions);
+      const noOrders = await readHome({ ...sources, unavailable: ["orders"] });
+      expect(noOrders.degraded).toBe(true);
+      expect(noOrders.nav).toBe(1);
+      expect(noOrders.kpis[0]).toEqual([
+        "—",
+        "Reserved — · Live — · Done — · Cancelled —",
+      ]);
+      expect(noOrders.upcomingNote).toBe("Unavailable");
+      expect(noOrders.upcomingEmpty).toContain("could not be loaded");
+      expect(noOrders.upcomingRows).toEqual([]);
+      expect(noOrders.kpis[3]).toEqual(normal.kpis[3]);
+      expect(noOrders.exceptions).toEqual(normal.exceptions);
 
-    const noContracts = await readHome({
-      ...sources,
-      unavailable: ["contracts"],
-    });
-    expect(noContracts.degraded).toBe(true);
-    expect(noContracts.kpis[3]).toEqual([
-      "—",
-      "Manual — · No-supply — · SLA —",
-    ]);
-    expect(noContracts.badge).toBe("Unavailable");
-    expect(noContracts.exceptionNote).toContain("could not be loaded");
-    expect(noContracts.kpis[0]).toEqual(normal.kpis[0]);
-    expect(noContracts.upcomingRows).toEqual(normal.upcomingRows);
+      const noContracts = await readHome({
+        ...sources,
+        unavailable: ["contracts"],
+      });
+      expect(noContracts.degraded).toBe(true);
+      expect(noContracts.kpis[3]).toEqual([
+        "—",
+        "Manual — · No-supply — · SLA —",
+      ]);
+      expect(noContracts.badge).toBe("Unavailable");
+      expect(noContracts.exceptionNote).toContain("could not be loaded");
+      expect(noContracts.kpis[0]).toEqual(normal.kpis[0]);
+      expect(noContracts.upcomingRows).toEqual(normal.upcomingRows);
 
-    const noUsage = await readHome({
-      ...sources,
-      unavailable: ["program-usage"],
-    });
-    expect(noUsage.kpis[0]).toEqual(normal.kpis[0]);
-    expect(noUsage.kpis[3]).toEqual(normal.kpis[3]);
-    expect(noUsage.text).not.toContain("/ 0 trips");
-  });
+      const noUsage = await readHome({
+        ...sources,
+        unavailable: ["program-usage"],
+      });
+      expect(noUsage.kpis[0]).toEqual(normal.kpis[0]);
+      expect(noUsage.kpis[3]).toEqual(normal.kpis[3]);
+      expect(noUsage.text).not.toContain("/ 0 trips");
+    },
+    COLD_RENDER_TIMEOUT_MS,
+  );
 
   it("names a statement outage instead of an empty statement list", async () => {
     const role = "bank_finance";
