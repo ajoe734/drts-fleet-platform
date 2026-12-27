@@ -162,20 +162,17 @@ const DISPATCH_ANNOUNCEMENT_RULES = new Map<string, DispatchAnnouncementRule>([
     {
       projection: "arrived",
       allowedStatuses: new Set([
-        "driver_accepted",
-        "enroute_pickup",
         "arrived_pickup",
         "on_trip",
         "proof_pending",
-        "completed",
         "active",
       ]),
       allowedDriverTaskStatuses: new Set([
         "arrived_pickup",
         "on_trip",
         "proof_pending",
-        "completed",
       ]),
+      allowedAssignmentStatuses: new Set(["accepted"]),
     },
   ],
   [
@@ -194,6 +191,7 @@ const DISPATCH_ANNOUNCEMENT_RULES = new Map<string, DispatchAnnouncementRule>([
       allowedStatuses: new Set([
         "delayed_queue",
         "redispatch_required",
+        "dispatch_timeout",
         "created",
         "ready_for_dispatch",
         "preassigned",
@@ -208,13 +206,7 @@ const DISPATCH_ANNOUNCEMENT_RULES = new Map<string, DispatchAnnouncementRule>([
     "已停止／本次無法供車",
     {
       projection: "terminal",
-      allowedStatuses: new Set([
-        "no_supply",
-        "dispatch_failed",
-        "dispatch_timeout",
-        "cancelled",
-        "active",
-      ]),
+      allowedStatuses: new Set(["dispatch_failed", "active"]),
       disallowedDriverTaskStatuses: ACTIVE_OR_COMPLETED_DRIVER_TASK_STATUSES,
       disallowedAssignmentStatuses: ACTIVE_OR_COMPLETED_ASSIGNMENT_STATUSES,
     },
