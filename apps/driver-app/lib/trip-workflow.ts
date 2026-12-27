@@ -152,21 +152,39 @@ export function getTripExperienceState(
     case "confirmed":
       return "forwarded_confirmed";
     case "completed_synced":
+    case "completed":
       return "forwarded_completed";
     case "lost_race":
     case "taken":
       return "forwarded_lost";
     case "cancelled_by_platform":
+    case "cancelled":
       return "forwarded_cancelled";
     case "sync_failed":
       return "sync_failed";
   }
 
-  if (runtimeStatus === "cancelled" || runtimeStatus === "rejected") {
+  if (runtimeStatus === "sync_failed") {
+    return "sync_failed";
+  }
+
+  if (runtimeStatus === "accept_pending") {
+    return "forwarded_pending";
+  }
+
+  if (runtimeStatus === "lost_race") {
+    return "forwarded_lost";
+  }
+
+  if (
+    runtimeStatus === "cancelled" ||
+    runtimeStatus === "cancelled_by_platform" ||
+    runtimeStatus === "rejected"
+  ) {
     return "forwarded_cancelled";
   }
 
-  if (runtimeStatus === "completed") {
+  if (runtimeStatus === "completed" || runtimeStatus === "completed_synced") {
     return "forwarded_completed";
   }
 
@@ -175,6 +193,7 @@ export function getTripExperienceState(
   }
 
   if (
+    runtimeStatus === "confirmed_by_platform" ||
     runtimeStatus === "accepted" ||
     runtimeStatus === "enroute_pickup" ||
     runtimeStatus === "arrived_pickup" ||

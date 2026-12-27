@@ -1,8 +1,12 @@
 import { EventEmitter } from "node:events";
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   PLATFORM_CODE_LINE_TAXI,
+  type DriverTaskRecord,
   type ForwardedOrderRecord,
+  type UnifiedDriverTaskView,
 } from "@drts/contracts";
 import { EventEmitter2 } from "../../../apps/api/node_modules/eventemitter2";
 import type { BootstrapRequestIdentity } from "../../../apps/api/src/common/auth";
@@ -6283,6 +6287,534 @@ describe("C034 ordered platform outcomes in a forwarded offer", () => {
         nativeStatus: null,
       });
       db.table.delete(id);
+    }
+  });
+
+  it("maps completed nativeStatus and unconfirmed sync_failed consistently across driver trip-workflow and API views (Codex2 Round 12)", async () => {
+    interface TripWorkflowExports {
+      getTripExperienceState: (
+        task: DriverTaskRecord | null,
+        taskView?: UnifiedDriverTaskView | null,
+      ) => string | null;
+      getPrimaryTripAction: (
+        task: DriverTaskRecord | null,
+        experienceState?: string | null,
+      ) => {
+        action: string;
+        label: string;
+        title: string;
+        helperText: string;
+      } | null;
+    }
+
+    const loadTripWorkflowIfPresent =
+      async (): Promise<TripWorkflowExports | null> => {
+        const driverAppRoot = resolve(__dirname, "../../../apps/driver-app");
+        const workflowPath = resolve(driverAppRoot, "lib/trip-workflow.ts");
+        if (!existsSync(driverAppRoot)) {
+          return null;
+        }
+        expect(existsSync(workflowPath)).toBe(true);
+        return (await import(
+          /* @vite-ignore */ workflowPath
+        )) as TripWorkflowExports;
+      };
+
+    const mapUnifiedStatusToTaskRecordStatus = (
+      localStatus: string,
+    ): DriverTaskRecord["status"] => {
+      switch (localStatus) {
+        case "accepted":
+        case "confirmed_by_platform":
+        case "accept_pending":
+          return "accepted";
+        case "enroute_pickup":
+          return "enroute_pickup";
+        case "arrived_pickup":
+          return "arrived_pickup";
+        case "on_trip":
+          return "on_trip";
+        case "proof_pending":
+          return "proof_pending";
+        case "completed":
+        case "completed_synced":
+          return "completed";
+        case "rejected":
+          return "rejected";
+        case "cancelled":
+        case "cancelled_by_platform":
+        case "lost_race":
+          return "cancelled";
+        case "broadcasted":
+        case "pending_acceptance":
+        default:
+          return "pending_acceptance";
+      }
+    };
+
+    const buildDriverTaskRecordFromView = (
+      view: UnifiedDriverTaskView,
+      fallbackDriverId: string | null,
+    ): DriverTaskRecord =>
+      ({
+        taskId: view.taskId,
+        orderId: view.orderId,
+        dispatchJobId: view.taskId,
+        assignmentId: view.taskId,
+        driverId: fallbackDriverId ?? "",
+        vehicleId: "",
+        sourcePlatform:
+          view.orderDomain === "forwarded"
+            ? (view.sourcePlatform ?? "external")
+            : null,
+        routeProvided: false,
+        waypoints: [],
+        status: mapUnifiedStatusToTaskRecordStatus(view.localStatus),
+        acceptedAt: null,
+        departedAt: null,
+        arrivedPickupAt: null,
+        startedAt: null,
+        completedAt: null,
+        actualDistanceKm: null,
+        actualDurationSec: null,
+        fare: null,
+        proof: null,
+        updatedAt: view.updatedAt ?? new Date(0).toISOString(),
+      }) as DriverTaskRecord;
+
+    const workflow = await loadTripWorkflowIfPresent();
+    const db = createTransactionalSqlDouble();
+    const a = await db.newInstance();
+    const driver2 = "drv-demo-004";
+    let seq = 0;
+    const req = (tag: string) => `r12-${tag}-${++seq}`;
+
+    const makeOrder = async (tag: string) => {
+      const created = await a.ctrl.ingestInboundOrder(
+        {
+          platformCode: f.inboundOrder.platformCode,
+          externalOrderId: `F09-r12-${tag}`,
+          payload: {
+            serviceBucket: "standard_taxi",
+            pickup: f.inboundOrder.payload.pickup,
+            dropoff: f.inboundOrder.payload.dropoff,
+          },
+        },
+        req("ingest"),
+      );
+      await a.ctrl.broadcastOrder(
+        created.data.mirrorOrderId,
+        { candidateDriverIds: [driverId, driver2] },
+        req("bc"),
+      );
+      return created.data.mirrorOrderId;
+    };
+
+    const injectOneRollback = (
+      inst: typeof a,
+      match: (order: ForwardedOrderRecord) => boolean,
+    ) => {
+      const orig = inst.repository.persistChanges.bind(inst.repository);
+      inst.repository.persistChanges = async (changes, tx) => {
+        const res = await orig(changes, tx);
+        if (
+          tx &&
+          changes.forwardedOrders?.[0] &&
+          match(changes.forwardedOrders[0])
+        ) {
+          inst.repository.persistChanges = orig;
+          throw new Error("SIM rollback");
+        }
+        return res;
+      };
+    };
+
+    const readDriverView = async (
+      inst: typeof a,
+      targetDriverId: string,
+      orderId: string,
+    ) => {
+      const views =
+        await inst.service.listDriverTaskViewsForRead(targetDriverId);
+      const view = views.find((item) => item.taskId === orderId);
+      expect(view).toBeDefined();
+      return view!;
+    };
+
+    const expectTripState = (
+      view: UnifiedDriverTaskView,
+      targetDriverId: string,
+      expectedState: string,
+      expectedPrimaryAction: string | null = null,
+    ) => {
+      if (!workflow) {
+        return;
+      }
+      const record = buildDriverTaskRecordFromView(view, targetDriverId);
+      const actualState = workflow.getTripExperienceState(record, view);
+      expect(actualState).toBe(expectedState);
+      expect(
+        workflow.getPrimaryTripAction(record, actualState)?.action ?? null,
+      ).toBe(expectedPrimaryAction);
+    };
+
+    // 1. completed_synced (#3 SIM-003) -> reportSyncFailure -> completeReconciliation (#4)
+    {
+      const id = await makeOrder("done-sync-fail");
+      await a.service.relayDriverAccept(id, { driverId }, req("acc"));
+      await a.ctrl.syncNativeStatus(
+        id,
+        {
+          nativeStatus: "completed",
+          payload: { providerSequence: 3, settlementReference: "SIM-003" },
+        },
+        req("comp3"),
+      );
+      await a.ctrl.reportSyncFailure(
+        id,
+        { errorCode: "SIM", errorMessage: "SIM", retryable: true },
+        req("fail"),
+      );
+
+      const cold = await db.newInstance();
+      const order = (await cold.ctrl.listForwardedOrders()).data.items.find(
+        (item) => item.mirrorOrderId === id,
+      )!;
+      expect(order).toMatchObject({
+        status: "sync_failed",
+        lastNativeStatus: "completed",
+        authoritativeSnapshot: { settlementReference: "SIM-003" },
+        reconciliationJob: { status: "queued" },
+      });
+      const view = await readDriverView(cold, driverId, id);
+      expect(view).toMatchObject({
+        nativeStatus: "completed",
+        localStatus: "sync_failed",
+        driverActionState: "blocked",
+        allowedActions: [],
+      });
+      expectTripState(view, driverId, "forwarded_completed", null);
+      expect(cold.service.hasForwardedAcceptance(driverId)).toBe(false);
+
+      const issuesBefore = (
+        await cold.ctrl.listReconciliationIssues()
+      ).data.items.filter((item) => item.mirrorOrderId === id);
+      expect(issuesBefore).toHaveLength(1);
+      await cold.ctrl.completeReconciliation(
+        id,
+        {
+          nativeStatus: "completed",
+          mismatchCount: 0,
+          expectedOfferEpoch: order.offerEpoch,
+          expectedUpdatedAt: order.updatedAt,
+          expectedReconciliationJobId:
+            order.reconciliationJob!.reconciliationJobId,
+          payload: { providerSequence: 4, settlementReference: "SIM-003" },
+        },
+        req("recon4"),
+      );
+      const issuesAfter = (
+        await cold.ctrl.listReconciliationIssues()
+      ).data.items.filter((item) => item.mirrorOrderId === id);
+      expect(issuesAfter).toHaveLength(0);
+      const afterView = await readDriverView(cold, driverId, id);
+      expectTripState(afterView, driverId, "forwarded_completed", null);
+    }
+
+    // 2. completed_synced (#3 SIM-003) -> rolled-back confirmed_by_platform (#4 drv-demo-004)
+    {
+      const id = await makeOrder("done-rb-conf4");
+      await a.service.relayDriverAccept(id, { driverId }, req("acc"));
+      await a.ctrl.syncNativeStatus(
+        id,
+        {
+          nativeStatus: "completed",
+          payload: { providerSequence: 3, settlementReference: "SIM-003" },
+        },
+        req("comp3"),
+      );
+      injectOneRollback(a, (o) => o.status === "confirmed_by_platform");
+      await expect(
+        a.ctrl.syncNativeStatus(
+          id,
+          {
+            nativeStatus: "confirmed_by_platform",
+            payload: { providerSequence: 4, acceptedDriverId: driver2 },
+          },
+          req("conf4-rb"),
+        ),
+      ).rejects.toMatchObject({ status: 502 });
+
+      const cold = await db.newInstance();
+      const order = (await cold.ctrl.listForwardedOrders()).data.items.find(
+        (item) => item.mirrorOrderId === id,
+      )!;
+      expect(order).toMatchObject({
+        status: "sync_failed",
+        lastNativeStatus: "completed",
+        authoritativeSnapshot: { settlementReference: "SIM-003" },
+        lastSyncError: { nativeStatus: "confirmed_by_platform" },
+      });
+      const view = await readDriverView(cold, driverId, id);
+      expect(view).toMatchObject({
+        nativeStatus: "completed",
+        localStatus: "sync_failed",
+        driverActionState: "blocked",
+        allowedActions: [],
+      });
+      expectTripState(view, driverId, "forwarded_completed", null);
+    }
+
+    // 3. Local drv-demo-001 completed (#4 SIM-004) with lost COMMIT ACK
+    {
+      const id = await makeOrder("done-lost-commit");
+      await a.service.relayDriverAccept(id, { driverId }, req("acc"));
+      const origTx = a.repository.withTransaction.bind(a.repository);
+      let dropped = false;
+      a.repository.withTransaction = async (fn) => {
+        const res = await origTx(fn);
+        if (
+          !dropped &&
+          res.executed &&
+          (res.value as { draft?: ForwardedOrderRecord } | undefined)?.draft
+            ?.status === "completed_synced"
+        ) {
+          dropped = true;
+          a.repository.withTransaction = origTx;
+          throw new Error("SIM lost COMMIT ACK");
+        }
+        return res;
+      };
+      await expect(
+        a.ctrl.syncNativeStatus(
+          id,
+          {
+            nativeStatus: "completed",
+            payload: {
+              providerSequence: 4,
+              acceptedDriverId: driverId,
+              settlementReference: "SIM-004",
+            },
+          },
+          req("comp4-lost"),
+        ),
+      ).rejects.toMatchObject({ status: 502 });
+
+      const cold = await db.newInstance();
+      const order = (await cold.ctrl.listForwardedOrders()).data.items.find(
+        (item) => item.mirrorOrderId === id,
+      )!;
+      expect(order).toMatchObject({
+        status: "sync_failed",
+        lastNativeStatus: "completed",
+        authoritativeSnapshot: { settlementReference: "SIM-004" },
+      });
+      const view = await readDriverView(cold, driverId, id);
+      expect(view).toMatchObject({
+        nativeStatus: "completed",
+        localStatus: "sync_failed",
+        driverActionState: "blocked",
+        allowedActions: [],
+      });
+      expectTripState(view, driverId, "forwarded_completed", null);
+    }
+
+    // 4. accept_pending -> reportSyncFailure
+    {
+      const id = await makeOrder("pending-sync-fail");
+      await a.service.relayDriverAccept(id, { driverId }, req("acc"));
+      const beforeView = await readDriverView(a, driverId, id);
+      expectTripState(beforeView, driverId, "forwarded_pending", null);
+
+      await a.ctrl.reportSyncFailure(
+        id,
+        { errorCode: "SIM", errorMessage: "SIM", retryable: true },
+        req("fail"),
+      );
+      const cold = await db.newInstance();
+      const view = await readDriverView(cold, driverId, id);
+      expect(view).toMatchObject({
+        nativeStatus: null,
+        localStatus: "sync_failed",
+        driverActionState: "blocked",
+        allowedActions: [],
+      });
+      expectTripState(view, driverId, "sync_failed", null);
+      expect(cold.service.hasForwardedAcceptance(driverId)).toBe(true);
+    }
+
+    // 5. accept_pending -> rolled-back confirmed_by_platform (#4 drv-demo-004)
+    {
+      const id = await makeOrder("pending-rb-conf4");
+      await a.service.relayDriverAccept(id, { driverId }, req("acc"));
+      injectOneRollback(a, (o) => o.status === "confirmed_by_platform");
+      await expect(
+        a.ctrl.syncNativeStatus(
+          id,
+          {
+            nativeStatus: "confirmed_by_platform",
+            payload: { providerSequence: 4, acceptedDriverId: driver2 },
+          },
+          req("conf4-rb"),
+        ),
+      ).rejects.toMatchObject({ status: 502 });
+
+      const cold = await db.newInstance();
+      const view = await readDriverView(cold, driverId, id);
+      expect(view).toMatchObject({
+        nativeStatus: null,
+        localStatus: "sync_failed",
+        driverActionState: "blocked",
+        allowedActions: [],
+      });
+      expectTripState(view, driverId, "sync_failed", null);
+      expect(cold.service.hasForwardedAcceptance(driverId)).toBe(true);
+    }
+
+    // 6. Control group: cancelled/lost/confirmed sync_failed, broadcasted offer, accept_pending, and direct matrix
+    {
+      const cancelId = await makeOrder("ctrl-cancel");
+      await a.service.relayDriverAccept(cancelId, { driverId }, req("acc"));
+      await a.ctrl.syncNativeStatus(
+        cancelId,
+        {
+          nativeStatus: "cancelled_by_platform",
+          payload: { providerSequence: 3 },
+        },
+        req("can3"),
+      );
+      await a.ctrl.reportSyncFailure(
+        cancelId,
+        { errorCode: "SIM", errorMessage: "SIM", retryable: true },
+        req("can-fail"),
+      );
+      expectTripState(
+        await readDriverView(a, driverId, cancelId),
+        driverId,
+        "forwarded_cancelled",
+        null,
+      );
+
+      const lostId = await makeOrder("ctrl-lost");
+      await a.service.relayDriverAccept(lostId, { driverId }, req("acc"));
+      await a.ctrl.syncNativeStatus(
+        lostId,
+        { nativeStatus: "lost_race", payload: { providerSequence: 3 } },
+        req("lost3"),
+      );
+      await a.ctrl.reportSyncFailure(
+        lostId,
+        { errorCode: "SIM", errorMessage: "SIM", retryable: true },
+        req("lost-fail"),
+      );
+      expectTripState(
+        await readDriverView(a, driverId, lostId),
+        driverId,
+        "forwarded_lost",
+        null,
+      );
+
+      const confId = await makeOrder("ctrl-conf");
+      await a.service.relayDriverAccept(confId, { driverId }, req("acc"));
+      await a.ctrl.syncNativeStatus(
+        confId,
+        {
+          nativeStatus: "confirmed_by_platform",
+          payload: { providerSequence: 3 },
+        },
+        req("conf3"),
+      );
+      await a.ctrl.reportSyncFailure(
+        confId,
+        { errorCode: "SIM", errorMessage: "SIM", retryable: true },
+        req("conf-fail"),
+      );
+      expectTripState(
+        await readDriverView(a, driverId, confId),
+        driverId,
+        "forwarded_confirmed",
+        "depart",
+      );
+
+      const offeredId = await makeOrder("ctrl-offered");
+      const offeredView = await readDriverView(a, driverId, offeredId);
+      expect(offeredView).toMatchObject({
+        nativeStatus: null,
+        localStatus: "broadcasted",
+        allowedActions: ["accept", "reject"],
+      });
+      expectTripState(offeredView, driverId, "forwarded_offered", null);
+
+      const pendingId = await makeOrder("ctrl-pending");
+      await a.service.relayDriverAccept(pendingId, { driverId }, req("acc"));
+      const pendingView = await readDriverView(a, driverId, pendingId);
+      expect(pendingView).toMatchObject({
+        nativeStatus: null,
+        localStatus: "accept_pending",
+      });
+      expectTripState(pendingView, driverId, "forwarded_pending", null);
+
+      if (workflow) {
+        const baseView: UnifiedDriverTaskView = {
+          taskId: "matrix-1",
+          orderId: "matrix-1",
+          orderDomain: "forwarded",
+          sourcePlatform: "forwarder_sandbox",
+          platformDisplayName: "Forwarder Sandbox",
+          externalOrderId: "EXT-MATRIX-1",
+          nativeStatus: null,
+          localStatus: "sync_failed",
+          driverActionState: "blocked",
+          allowedActions: [],
+          routeLocked: true,
+          fareAuthority: "external_platform",
+          settlementAuthority: "external_platform",
+          driverPayoutAuthority: "external_platform",
+          requiresManualFallback: true,
+          requiresReauth: false,
+          syncIssueSummary: null,
+          blockingReason: null,
+          pickupSummary: null,
+          dropoffSummary: null,
+          deadlineAt: null,
+          updatedAt: "2026-12-27T12:00:00.000Z",
+        };
+        const matrix: Array<[string | null, string, string]> = [
+          ["completed", "sync_failed", "forwarded_completed"],
+          ["completed_synced", "sync_failed", "forwarded_completed"],
+          ["cancelled", "sync_failed", "forwarded_cancelled"],
+          ["cancelled_by_platform", "sync_failed", "forwarded_cancelled"],
+          ["lost_race", "sync_failed", "forwarded_lost"],
+          ["taken", "sync_failed", "forwarded_lost"],
+          ["confirmed", "sync_failed", "forwarded_confirmed"],
+          ["confirmed_by_platform", "sync_failed", "forwarded_confirmed"],
+          ["sync_failed", "broadcasted", "sync_failed"],
+          [null, "sync_failed", "sync_failed"],
+          [null, "accept_pending", "forwarded_pending"],
+          [null, "lost_race", "forwarded_lost"],
+          [null, "cancelled_by_platform", "forwarded_cancelled"],
+          [null, "completed_synced", "forwarded_completed"],
+          [null, "confirmed_by_platform", "forwarded_confirmed"],
+          [null, "broadcasted", "forwarded_offered"],
+        ];
+        for (const [nativeStatus, localStatus, expected] of matrix) {
+          const tv: UnifiedDriverTaskView = {
+            ...baseView,
+            nativeStatus,
+            localStatus,
+          };
+          const rec = buildDriverTaskRecordFromView(tv, driverId);
+          expect({
+            nativeStatus,
+            localStatus,
+            actual: workflow.getTripExperienceState(rec, tv),
+          }).toEqual({
+            nativeStatus,
+            localStatus,
+            actual: expected,
+          });
+        }
+      }
     }
   });
 });
