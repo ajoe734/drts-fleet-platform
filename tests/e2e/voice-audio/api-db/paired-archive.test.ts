@@ -62,11 +62,14 @@ function call({ endMs = 80, outbound, beside }: Options = {}) {
     beside?.client ?? new ArchiveTestStore(() => new Date(at(clock.ms)));
   const voiceSessionId = randomUUID();
   const carrierChannelId = randomUUID();
+  const legId = randomUUID();
+  const captureId: string = randomUUID();
   const scope: RecordingScope = {
     brandId: "fixture",
     callId: randomUUID(),
-    legId: randomUUID(),
-    recordingId: randomUUID(),
+    legId,
+    // As issued by the API. The PBX capture has its own UUID.
+    recordingId: sha256(Buffer.from(JSON.stringify([voiceSessionId, legId]))),
   };
   const events: Event[] = [];
   const lose = { kind: "" };
@@ -95,7 +98,7 @@ function call({ endMs = 80, outbound, beside }: Options = {}) {
   };
   const stasisEndAt = at(endMs + 38);
   const full: PbxTerminalPairedCapture = {
-    captureId: scope.recordingId,
+    captureId,
     carrierChannelId,
     startMs: 0,
     endMs,
@@ -113,7 +116,7 @@ function call({ endMs = 80, outbound, beside }: Options = {}) {
     outboundSha256: sha256(tracks.outbound),
   };
   const live = {
-    captureId: scope.recordingId,
+    captureId,
     carrierChannelId,
     startMs: 0,
     endMs: prefixMs,
@@ -122,7 +125,14 @@ function call({ endMs = 80, outbound, beside }: Options = {}) {
     inbound: full.inbound.subarray(0, 16 * prefixMs),
     outbound: full.outbound.subarray(0, 16 * prefixMs),
   };
-  const binding = { voiceSessionId, scope, carrierChannelId, journal, client };
+  const binding = {
+    voiceSessionId,
+    scope,
+    carrierChannelId,
+    captureId,
+    journal,
+    client,
+  };
   return {
     ...{ binding, client, clock, events, full, live, lose, proof, scope },
     tracks,
@@ -237,7 +247,7 @@ it("archives what the Worker decodes and cuts from the PBX recording", async () 
     const bytes = raw.subarray(0, 32 * ms);
     const cursor = parsePbxPairedCaptureCursor(
       JSON.stringify({
-        captureId: c.scope.recordingId,
+        captureId: c.binding.captureId,
         carrierChannelId: c.binding.carrierChannelId,
         rateHz: 8000,
         sampleZeroUtc: at(0),
@@ -247,7 +257,7 @@ it("archives what the Worker decodes and cuts from the PBX recording", async () 
         ...terminal,
       }),
       c.binding.carrierChannelId,
-      c.scope.recordingId,
+      c.binding.captureId,
       terminal ? "terminal" : "active",
     );
     return decodePbxPairedCapture(bytes, cursor!)!;
@@ -296,8 +306,8 @@ it.each<[string, RegExp, (c: Call) => void]>([
     (c) => (c.live.carrierChannelId = randomUUID()),
   ],
   [
-    "another recording",
-    /Capture recording ID/,
+    "another capture",
+    /PBX capture ID/,
     (c) => (c.live.captureId = randomUUID()),
   ],
   [
@@ -325,9 +335,40 @@ it.each<[string, RegExp, (c: Call) => void]>([
     (c) => (c.live.utcStart = "2026-01-01T00:00:00Z"),
   ],
   [
-    "a recording ID the PBX cannot issue",
+    "a capture ID the PBX cannot issue",
     /Archive identity/,
-    (c) => (c.live.captureId = c.scope.recordingId = "recording"),
+    (c) => (c.live.captureId = c.binding.captureId = "recording"),
+  ],
+  [
+    "the recording ID in place of the capture ID",
+    /Archive identity/,
+    (c) => (c.live.captureId = c.binding.captureId = c.scope.recordingId),
+  ],
+  [
+    "the capture ID in place of the recording ID",
+    /Archive identity/,
+    (c) => (c.scope.recordingId = c.binding.captureId),
+  ],
+  [
+    "the recording ID of another leg",
+    /Archive identity/,
+    (c) => (c.scope.legId = randomUUID()),
+  ],
+  [
+    "the recording ID of another session",
+    /Archive identity/,
+    (c) => (c.binding.voiceSessionId = randomUUID()),
+  ],
+  [
+    "a blank leg",
+    /Archive identity/,
+    (c) =>
+      Object.assign(c.scope, {
+        legId: " ",
+        recordingId: sha256(
+          Buffer.from(JSON.stringify([c.binding.voiceSessionId, " "])),
+        ),
+      }),
   ],
   [
     "a capture that has already ended",
@@ -364,9 +405,14 @@ it.each<[string, RegExp, (c: Call) => void, Options?]>([
     (c) => (c.full.carrierChannelId = randomUUID()),
   ],
   [
-    "another recording",
-    /Capture recording ID/,
+    "another capture",
+    /PBX capture ID/,
     (c) => (c.full.captureId = randomUUID()),
+  ],
+  [
+    "the recording ID in place of the capture ID",
+    /PBX capture ID/,
+    (c) => (c.full.captureId = c.scope.recordingId),
   ],
   [
     "swapped tracks",
@@ -537,6 +583,40 @@ it("rejects changed closing evidence on a repeat", async () => {
     c.archive.close(c.full, { ...c.proof, closedEventId: randomUUID() }),
   ).rejects.toThrow(/Closing evidence changed/);
   expect(await c.finalize(c.scope)).toStrictEqual(c.result);
+});
+
+it("keeps the first StasisEnd although the audio end stays the same", async () => {
+  const c = call();
+  const archive = await c.checkpoint();
+  const later = structuredClone({ full: c.full, proof: c.proof });
+  later.proof.stasisEndAt =
+    later.full.stasisEndAt =
+    later.full.terminalCutoff!.stasisEndAt =
+      at(119);
+  // The first close fixes the time even if its write is not acknowledged.
+  const put = c.client.putObjectVersion.bind(c.client);
+  c.client.putObjectVersion = async () => {
+    throw new Error("store unavailable");
+  };
+  await expect(archive.close(c.full, c.proof)).rejects.toThrow(
+    /store unavailable/,
+  );
+  c.client.putObjectVersion = put;
+  await expect(archive.close(later.full, later.proof)).rejects.toThrow(
+    /StasisEnd changed/,
+  );
+  expect(c.client.size).toBe(3);
+  const closed = await archive.close(c.full, c.proof);
+  const result = await closed.finalize(c.scope);
+  // The recording ends with the audio. The event happened later.
+  expect(result.coverage.endedAt).toBe(at(80));
+  expect(c.proof.stasisEndAt).toBe(at(118));
+  await expect(archive.close(later.full, later.proof)).rejects.toThrow(
+    /StasisEnd changed/,
+  );
+  const again = await archive.close(c.full, c.proof);
+  expect(await again.finalize(c.scope)).toStrictEqual(result);
+  expect(c.client.size).toBe(6);
 });
 
 it.each<[string, (c: Call, other: Call) => void]>([
@@ -822,34 +902,195 @@ it.each([
     expect(saved[channel].equals(c.tracks[channel])).toBe(true);
 });
 
-it("binds the final recording to the attached admission only", async () => {
-  const c = call();
-  const admission = { admissionId: "a1", principalId: "worker", epoch: 1 };
-  const add = (kind: "admission" | "attachment", value: typeof admission) =>
+const grant = { admissionId: "a1", principalId: "worker", epoch: 1 };
+const nextGrant = { ...grant, admissionId: "a2", epoch: 2 };
+function admit(
+  c: Call,
+  value: typeof grant,
+  kinds: readonly ("admission" | "attachment")[] = ["admission", "attachment"],
+) {
+  for (const kind of kinds)
     c.events.push({
       kind,
       eventKey: `${kind}:${value.epoch}`,
       scope: c.scope,
-      payload: value,
+      payload: { ...value },
     });
-  add("admission", admission);
+}
+function dropGrants(c: Call) {
+  const rest = c.events.filter(
+    (e) => e.kind !== "admission" && e.kind !== "attachment",
+  );
+  c.events.splice(0, c.events.length, ...rest);
+}
+function finalEvent(c: Call) {
+  const event = c.events.find((e) => e.kind === "finalized");
+  if (event?.kind !== "finalized") throw new Error("Not finalized");
+  return event;
+}
+
+it("binds the final recording to the attached admission only", async () => {
+  const c = call();
+  admit(c, grant, ["admission"]);
   const archive = await c.checkpoint();
   const { finalize } = await archive.close(c.full, c.proof);
   await expect(finalize(c.scope)).rejects.toThrow(
     /consumed_admission_unavailable/,
   );
   expect(c.kinds()).not.toContain("finalized");
-  add("attachment", admission);
+  admit(c, grant, ["attachment"]);
   const result = await finalize(c.scope);
   expect(c.events.at(-1)).toMatchObject({
     kind: "finalized",
     payload: result,
-    authority: admission,
+    authority: grant,
   });
-  add("admission", { ...admission, admissionId: "a2", epoch: 2 });
+  admit(c, nextGrant, ["admission"]);
   await expect(finalize(c.scope)).rejects.toThrow(
     /consumed_admission_unavailable/,
   );
+});
+
+it.each<[string, RegExp, (c: Call) => unknown, typeof grant?]>([
+  [
+    "lost its grant",
+    /Journal final authority/,
+    (c) => delete finalEvent(c).authority,
+    grant,
+  ],
+  [
+    "names another principal",
+    /Journal final authority/,
+    (c) => (finalEvent(c).authority!.principalId = "other"),
+    grant,
+  ],
+  [
+    "belongs to an earlier attachment",
+    /Recording authority changed/,
+    (c) => admit(c, nextGrant),
+    grant,
+  ],
+  [
+    "lost every trace of its grant",
+    /consumed_admission_unavailable/,
+    (c) => {
+      dropGrants(c);
+      delete finalEvent(c).authority;
+    },
+    grant,
+  ],
+  [
+    "had its principal replaced everywhere",
+    /Journal final authority/,
+    (c) => {
+      for (const event of c.events)
+        if (event.kind === "admission" || event.kind === "attachment")
+          event.payload.principalId = "other";
+      finalEvent(c).authority!.principalId = "other";
+    },
+    grant,
+  ],
+  [
+    "names a grant that was never attached",
+    /Journal final authority/,
+    (c) => (finalEvent(c).authority = { ...grant }),
+  ],
+])("rejects a final recording that %s", async (_, reason, change, value) => {
+  const c = call();
+  if (value) admit(c, value);
+  const archive = await c.checkpoint();
+  const closed = await archive.close(c.full, c.proof);
+  const result = await closed.finalize(c.scope);
+  expect(finalEvent(c).authority).toEqual(value);
+  const evidence = closed.evidence();
+  const events = structuredClone(c.events);
+  change(c);
+  await expect(closed.finalize(c.scope)).rejects.toThrow(reason);
+  expect(() => closed.evidence()).toThrow(/not verified/);
+  c.events.splice(0, c.events.length, ...events);
+  expect(await closed.finalize(c.scope)).toStrictEqual(result);
+  expect(closed.evidence()).toEqual(evidence);
+  expect(c.client.size).toBe(6);
+});
+
+it("does not seal an admitted call as one without a grant", async () => {
+  const c = call();
+  admit(c, grant);
+  const archive = await c.checkpoint();
+  const { finalize } = await archive.close(c.full, c.proof);
+  dropGrants(c);
+  await expect(finalize(c.scope)).rejects.toThrow(
+    /consumed_admission_unavailable/,
+  );
+  expect(c.kinds()).not.toContain("finalized");
+});
+
+it("rejects a recording sealed before its grant, also when the grant is lost", async () => {
+  const c = await finalized();
+  admit(c, grant);
+  await expect(c.finalize(c.scope)).rejects.toThrow(
+    /Recording authority changed/,
+  );
+  dropGrants(c);
+  await expect(c.finalize(c.scope)).rejects.toThrow(
+    /consumed_admission_unavailable/,
+  );
+  expect(c.evidence).toThrow(/not verified/);
+});
+
+it("lets the latest attempt decide for every handle of a recording", async () => {
+  const c = await finalized();
+  const second = await c.archive.close(c.full, c.proof);
+  // The new handle read the audio again, but not the manifests.
+  for (const { evidence } of [c, second])
+    expect(evidence).toThrow(/not verified/);
+  await second.finalize(c.scope);
+  const evidence = second.evidence();
+  expect(c.evidence()).toEqual(evidence);
+
+  const read = c.client.getObjectVersion.bind(c.client);
+  const lost = async () => {
+    throw new Error("Unknown recording version");
+  };
+  // Both a failed finalize and a failed close withdraw the evidence.
+  for (const step of [
+    () => second.finalize(c.scope),
+    () => c.finalize(c.scope),
+    () => c.archive.close(c.full, c.proof),
+  ]) {
+    c.client.getObjectVersion = lost;
+    await expect(step()).rejects.toThrow(/unreadable/);
+    expect(c.evidence).toThrow(/not verified/);
+    expect(second.evidence).toThrow(/not verified/);
+    c.client.getObjectVersion = read;
+    expect(await second.finalize(c.scope)).toStrictEqual(c.result);
+    expect(c.evidence()).toEqual(evidence);
+    expect(second.evidence()).toEqual(evidence);
+  }
+
+  c.client.clear();
+  await expect(second.finalize(c.scope)).rejects.toThrow(/unreadable/);
+  expect(c.evidence).toThrow(/not verified/);
+});
+
+it("does not let an older attempt restore evidence after a newer one failed", async () => {
+  const c = await finalized();
+  const second = await c.archive.close(c.full, c.proof);
+  const read = c.client.getObjectVersion.bind(c.client);
+  let resume = () => {};
+  const paused = new Promise<void>((resolve) => (resume = resolve));
+  c.client.getObjectVersion = async (...args) => {
+    await paused;
+    return read(...args);
+  };
+  const older = c.finalize(c.scope);
+  await expect(
+    second.finalize({ ...c.scope, legId: randomUUID() }),
+  ).rejects.toThrow(/Finalize scope/);
+  resume();
+  expect(await older).toStrictEqual(c.result);
+  expect(c.evidence).toThrow(/not verified/);
+  expect(second.evidence).toThrow(/not verified/);
 });
 
 it("leaves evidence without identities after the store is cleared", async () => {

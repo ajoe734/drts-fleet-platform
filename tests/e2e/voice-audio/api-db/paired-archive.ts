@@ -1,5 +1,8 @@
 import { strict as assert } from "node:assert";
-import type { VoiceRecordingFinalization } from "@drts/contracts";
+import type {
+  VoiceRecordingAdmission,
+  VoiceRecordingFinalization,
+} from "@drts/contracts";
 import {
   ASTERISK_WAV_SAMPLE_BYTES,
   ASTERISK_WAV_SAMPLE_RATE,
@@ -33,6 +36,9 @@ const bytesPerMs = samplesPerMs * ASTERISK_WAV_SAMPLE_BYTES;
 export interface PairedArchiveBinding {
   voiceSessionId: string;
   carrierChannelId: string;
+  /** The UUID the PBX recording was armed with. Not the recording ID. */
+  captureId: string;
+  /** Exactly as the API authorized it. */
   scope: RecordingScope;
   journal: RecordingContinuationJournal;
   /** Only the in-memory store. A real bucket client is refused. */
@@ -61,10 +67,10 @@ export interface PairedArchiveEvidence {
 
 function snapshot(
   input: PbxPairedCapture,
-  scope: RecordingScope,
+  captureId: string,
   channelId: string,
 ) {
-  assert.equal(input.captureId, scope.recordingId, "Capture recording ID");
+  assert.equal(input.captureId, captureId, "PBX capture ID");
   assert.equal(input.carrierChannelId, channelId, "Capture carrier channel");
   assert.equal(input.startMs, 0, "Capture must start at zero");
   assert(
@@ -104,16 +110,24 @@ export async function checkpointPairedArchive(
   binding: PairedArchiveBinding,
   active: PbxPairedCapture,
 ) {
-  const { voiceSessionId, carrierChannelId, client, journal } = binding;
+  const { voiceSessionId, carrierChannelId, captureId, client, journal } =
+    binding;
   const scope = Object.freeze({ ...binding.scope });
   assert(client instanceof ArchiveTestStore, "Isolated memory store required");
   assert(
     voiceSessionId.trim() &&
       carrierChannelId.trim() &&
-      isPbxPairedCaptureId(scope.recordingId),
+      isPbxPairedCaptureId(captureId) &&
+      scope.legId.trim() &&
+      // VoicePbxAdmissionService derives the recording ID like this. A match
+      // binds session and leg. It does not show that recording was authorized.
+      scope.recordingId ===
+        recordingChecksum(
+          Buffer.from(JSON.stringify([voiceSessionId, scope.legId])),
+        ),
     "Archive identity",
   );
-  const prefix = snapshot(active, scope, carrierChannelId);
+  const prefix = snapshot(active, captureId, carrierChannelId);
   assert(!prefix.terminalCutoff, "Checkpoint needs an active capture");
   // Refuse before writing. A second checkpoint would break the first closure.
   const started = await journal.read(voiceSessionId, scope);
@@ -133,7 +147,24 @@ export async function checkpointPairedArchive(
         checkpointRefs: RecordingManifestRef[];
       }
     | undefined;
-  let sealed: VoiceRecordingFinalization | undefined;
+  let hungUpAt: string | undefined;
+  let sealed:
+    | {
+        result: VoiceRecordingFinalization;
+        authority: VoiceRecordingAdmission | undefined;
+      }
+    | undefined;
+  // Every close returns a handle to this one recording, so all of them share
+  // the outcome of the latest attempt.
+  let verified: PairedArchiveEvidence | undefined;
+  let attempt = 0;
+  function begin() {
+    verified = undefined;
+    return ++attempt;
+  }
+  // Once an admission was seen, losing it is an error. The recording must not
+  // pass as one that never had a grant.
+  let admitted = started.some((event) => event.kind === "admission");
   const continuation = new RecordingContinuation(store, journal, {
     subscribe() {
       throw new Error("Driver owns PBX event delivery");
@@ -150,6 +181,13 @@ export async function checkpointPairedArchive(
       },
     },
   });
+  async function readAuthority() {
+    const events = await journal.read(voiceSessionId);
+    admitted ||= events.some((event) => event.kind === "admission");
+    return admitted
+      ? continuation.readAttachedAdmission(voiceSessionId, scope)
+      : undefined;
+  }
   async function appendRange(capture: PbxPairedCapture, startMs: number) {
     const segments: RecorderSegment[] = [];
     for (const channel of channels)
@@ -182,7 +220,7 @@ export async function checkpointPairedArchive(
     terminal: PbxTerminalPairedCapture,
     proof: PairedArchiveEnd,
   ) {
-    const end = snapshot(terminal, scope, carrierChannelId);
+    const end = snapshot(terminal, captureId, carrierChannelId);
     const { closedEventId, stasisEndAt, inboundSha256, outboundSha256 } = proof;
     const digests = { inbound: inboundSha256, outbound: outboundSha256 };
     // Every check on the capture runs before the first write.
@@ -227,26 +265,25 @@ export async function checkpointPairedArchive(
       endedAt: end.utcEnd,
       checkpointRefs: [checkpoint],
     };
-    if (closure)
-      assert.deepEqual(requested, closure, "Closing evidence changed");
-    closure = requested;
+    // The first valid close fixes the event, its time and the audio end.
+    closure ??= requested;
+    hungUpAt ??= stasisEndAt;
+    assert.deepEqual(requested, closure, "Closing evidence changed");
+    assert.equal(stasisEndAt, hungUpAt, "StasisEnd changed");
+    begin();
     const tail =
       end.endMs > prefix.endMs ? await appendRange(end, prefix.endMs) : [];
     await continuation.recordClosure(voiceSessionId, scope, "driver");
 
-    let verified: PairedArchiveEvidence | undefined;
     /** Use as the runner's finalizeRecording. Reads every version back. */
     async function finalize(expected: RecordingScope) {
-      verified = undefined;
+      const current = begin();
       assert.deepEqual(expected, scope, "Finalize scope");
-      const history = await journal.read(voiceSessionId);
-      const authority = history.some((event) => event.kind === "admission")
-        ? await continuation.readAttachedAdmission(voiceSessionId, scope)
-        : undefined;
+      const authority = await readAuthority();
       const seal = () =>
         continuation.finalize(voiceSessionId, scope, authority);
-      sealed ??= await seal();
-      const result = sealed;
+      sealed ??= { result: await seal(), authority };
+      const { result } = sealed;
       // The repeat must return the same version, also in a later call.
       assert.deepEqual(await seal(), result, "Final recording changed");
 
@@ -319,22 +356,35 @@ export async function checkpointPairedArchive(
           payloads,
           `Journal ${kind} index`,
         );
-      verified = {
-        storage: "ephemeral_memory",
-        gcsVerified: false,
-        livePasses: 0,
-        prefixMs: prefix.endMs,
-        terminalMs: end.endMs,
-        inboundBytes: end.inbound.byteLength,
-        outboundBytes: end.outbound.byteLength,
-        segments: saved.segments.length,
-        versions: stored.size,
-      };
+      assert.deepEqual(
+        events.filter((e) => e.kind === "finalized").map((e) => e.authority),
+        [sealed.authority],
+        "Journal final authority",
+      );
+      assert.deepEqual(
+        await readAuthority(),
+        sealed.authority,
+        "Recording authority changed",
+      );
+      // A newer attempt decides, also when it already failed.
+      if (current === attempt)
+        verified = {
+          storage: "ephemeral_memory",
+          gcsVerified: false,
+          livePasses: 0,
+          prefixMs: prefix.endMs,
+          terminalMs: end.endMs,
+          inboundBytes: end.inbound.byteLength,
+          outboundBytes: end.outbound.byteLength,
+          segments: saved.segments.length,
+          versions: stored.size,
+        };
       return result;
     }
     return {
       finalize,
-      /** Available only while the latest finalize has verified everything. */
+      /** Available only after the latest finalize of any handle verified
+       * everything. A repeated close needs a new finalize. */
       evidence() {
         assert(verified, "Archive is not verified");
         return { ...verified };
