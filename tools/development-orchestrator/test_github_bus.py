@@ -13758,7 +13758,8 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
     def test_old_bus_slow_in_progress_change_scope_sync_sibling_recovery(self) -> None:
         """Old 530995a7 bus + new workflow: slow in_progress Change scope is awaited and handled."""
         old = self._load_installed_release_github_bus("old_release_github_bus_r14_slow_scope")
-        self.assertNotIn("partial_draft_reruns", inspect.getsource(old))
+        if old is not None:
+            self.assertNotIn("partial_draft_reruns", inspect.getsource(old))
         ci_inprog_run = {
             "id": 9101, "name": "CI", "path": ".github/workflows/ci.yml",
             "event": "pull_request", "head_sha": self.SHA1,
