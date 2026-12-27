@@ -45,25 +45,41 @@ if (!result.ok) throw new Error(result.reason);
 1. 等候使用者本人核准時只保留獨立鎖定的版本與授權索引。受保護工作獲放行後，才重新讀取各來源、GitHub 全部歷史與每次 attempt、收據與費率。開始時間、每份讀回及可用的 HTTP Date 到最終檢查均不得超過五分鐘。過期或時鐘倒退即停止，必須重新取證，不能只刷新時間戳。
 2. DEV-27 只回傳判斷結果。控制端以私有快照留住那次驗過的紀錄、pins 和收據，從 pins 投影 `spend.runs`，加上當次執行。缺結算證據保留全額。單次上限 US$5，累計 US$20，當次以核准上限計。
 3. 依 [手動預檢](d2-approval.md#手動預檢) 在記憶體組裝 `{provider, control}`。兩個 Map 轉為標準 base64 配對清單，檢查解碼內容、欄位與序列化結果。直接呼叫正式 dispatch，讓它重新取得本人核准歷史、環境設定與時間，核對 policy 摘要、已花、當次上限和餘額。不得列印或保存原文、例外、GitHub 回應或傳入的憑證。
-4. **傳輸與記憶體分開處理**。單一 GitHub 環境 secret 的上限仍為 48 KiB（49,152 bytes），現行固定 PBX 的 `drts-build.json` 原件 57,222 bytes，單獨的 base64 已有 76,296 bytes。即使沒有 trace 或歷史，測試的完整輸入也需 85,053 bytes。這份材料不能走單一 secret。應在核准後由受保護的讀取端在同一程序內組裝、呼叫並丟棄。這裡的 `D2_CONTROL` 是函式參數中的字串，不會寫入作業系統環境、檔案、工作輸出或 GitHub。既有 workflow 尚未採用這個讀取端。
-5. **離線預檢的總量限制**。原始材料合計 96 KiB（98,304 bytes），以固定 PBX 原件為基準，另留 41,082 bytes 給原始授權及去識別 trace。歷史收據合計 16 KiB（16,384 bytes），可容納測試中 82 筆短格式結算收據。兩者分帳，依 Uint8Array 可見範圍逐筆累加，複製該筆前檢查，含上限。儲存端也應限制讀取量，避免先下載大型內容。
-6. **完整 JSON 上限**。採 192 KiB（196,608 bytes），約 149 KiB 用於上述兩組原件的 base64，其餘留給索引、URI、授權、紀錄和編碼開銷。此值是獨立上限，兩組原件各自合格仍可能合計超限。先以空字串計量含換行的標準 UTF-8 JSON，再逐份加上 `4 × ceil(bytes / 3)`，確認未超限才建立 base64 字串，最後比對實際序列化長度。這些容量只限定程序內的預檢，不增加單一 secret 容量。超過任何一個上限都整份拒絕，不截短歷史，也不改寫或重新序列化原始證據。
-7. **下游再驗**。DEV-27 及正式 dispatch 仍會驗證所有紀錄和 pins、位元組雜湊、金額、授權與時效。`list` 預設最多 1,024 列，`spend.runs` 包含本次，最多保留 1,023 筆歷史，且仍須滿足所有容量限制。dispatch 解析同一 JSON，逐筆檢查 base64 標準編碼及重複 URI。離線反例分別驗證三種容量的臨界值與多 1 byte，另驗 40 筆歷史的實際大小超過 48 KiB 時仍可在記憶體逐筆核算。
+
+### 單一 secret 與程序內預檢
+
+[現有工作流程](../../../../.github/workflows/voice-audio-e2e.yml) 把一個環境 secret 交給 [run.mjs](../run.mjs)。這條路徑仍受 **48 KiB（49,152 bytes）** 限制。[套件驗證器](../asterisk/isolated/verify_pbx.py) 鎖定的 `drts-build.json` 原件為 57,222 bytes，單獨轉成 base64 已有 76,296 bytes。即使沒有 trace 與歷史，這次測試的完整輸入也有 85,053 bytes，無法放進該 secret。
+
+本介面在同一程序內把 `D2_CONTROL` 字串作為函式參數傳入，用完即丟棄，不寫入系統環境、檔案、工作輸出或 GitHub。既有 workflow 尚未接入核准後的受保護讀取端。本卡未變更 workflow 或設定 secret。
+
+以下是本介面自訂的三項累計上限。等於上限可通過，任何一項超限就整份拒絕。不得刪除歷史、截短或重編原件以符合容量。
+
+| 計量對象        | 上限                     | 依據與拒絕位置                                                                                                                                          |
+| --------------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 本次原始材料    | 96 KiB（98,304 bytes）   | 扣除固定 PBX 後留 41,082 bytes 給原始 provider 回執和去識別 trace。`materials` 超限回 `unverified_materials`。                                          |
+| 歷史結算收據    | 16 KiB（16,384 bytes）   | 95 筆短格式測試收據合計 16,331 bytes，另留 53 bytes 給金額位數。實際按位元組計算，沒有保證筆數。`checkedLedger` 超限由 DEV-27 回 `ledger_unverified`。  |
+| 完整 UTF-8 JSON | 192 KiB（196,608 bytes） | 兩組原件共 112 KiB，base64 約需 149 KiB，剩餘空間供每筆填補、URI、欄位、授權、紀錄與索引使用。兩組原件分別合格仍可能超限，`stage` 回 `unsafe_control`。 |
+
+`boundedCopy` 各自累計 Uint8Array 可見範圍，在複製該筆前檢查，儲存端也應限制讀取量。`stage` 先以空字串計量含結尾換行的 [manifestBytes](../evidence/format.mjs)，逐項加上 `4 × ceil(bytes / 3)`，通過後才編碼，再比對實際長度並掃描敏感內容。
+
+[DEV-27](d2-ledger.mjs) 逐頁讀取 run 和 job，每頁 100 筆，並對照完整費用紀錄和獨立 pins。[dispatch](d2-approval.mjs) 解析整份 JSON，`decodeBytes` 拒絕非標準 base64 及重複 URI。兩次預檢都會重驗授權、金額、時效和原件雜湊。`list` 預設上限 1,024 筆也適用於兩份配對清單及 `spend.runs`。後者包含本次，因此歷史最多 1,023 筆，仍受上述容量限制。
 
 ## 可重跑的離線驗收
 
 [測試](d2-control.test.mjs) 只模擬工作流程輸入、儲存、時鐘與 GitHub HTTP 回應。攔截實際 fetch、socket 和 console。所有通過都只計離線檢查。
 
-| 驗收或觸發情境                             | 原始碼與對照結果                                                                                                                                                                      |
-| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 同候選與獨立資料                           | 基準的 `preflightD2Dispatch` 看不到外部部署映像漂移。第一案重跑原函式仍接受，`checkBindings` 會在讀 GitHub 前拒絕。                                                                   |
-| PBX 清單、控制版本與讀回                   | 中途版本 `bdd591abdf786fe952ee1b31bb3d7a1f362df851` 接受缺模組的目錄、不同 main 的一致 run/job 與第二次核准的舊 HTTP Date。`checkPbx`、`githubReader`、`readbacks` 修正後三案均拒絕。 |
-| 授權、計費與隱私                           | `materials`、`checkedLedger`、`stage` 與兩次正式預檢覆蓋兩個已定價模型、缺件、撤銷、跨次、逾期、漏列、超額、資料過大及敏感位元組。                                                    |
-| `same_sha_independent_review_ci_dev_merge` | 交接時鎖定候選。獨立審查、完整 CI 與 dev 合併由原流程另行收證。                                                                                                                       |
+| 驗收或觸發情境                             | 原始碼與對照結果                                                                                                                                                                                                      |
+| ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 同候選與獨立資料                           | 基準的 `preflightD2Dispatch` 看不到外部部署映像漂移。第一案重跑原函式仍接受，`checkBindings` 會在讀 GitHub 前拒絕。                                                                                                   |
+| PBX 清單、控制版本與讀回                   | 中途版本 `bdd591abdf786fe952ee1b31bb3d7a1f362df851` 接受缺模組的目錄、不同 main 的一致 run/job 與第二次核准的舊 HTTP Date。`checkPbx`、`githubReader`、`readbacks` 修正後三案均拒絕。                                 |
+| 授權、計費與隱私                           | `materials`、`checkedLedger`、`stage` 與兩次正式預檢覆蓋兩個已定價模型、缺件、撤銷、跨次、逾期、漏列、超額、資料過大及敏感位元組。                                                                                    |
+| R1-PBX，PR #4846                           | `0a0a10921409892e290169d608208dac4cdfc541` 在 GitHub 讀回前拒絕固定原件。修正後以同一原件通過帳本、控制端與 dispatch。可攜測試用等長合成清單，含相同鎖檔、模組目錄、69 個 ELF 項目、104 個相依項目和 395 個版本要求。 |
+| 三項容量與歷史完整性                       | 每項均測上限與多 1 byte。原 40 筆歷史組成 65,041 bytes，逐筆核算通過。另保留 40 筆及 91 份 trace，完整 JSON 在 196,608 bytes 通過、196,609 bytes 拒絕。                                                               |
+| `same_sha_independent_review_ci_dev_merge` | 交接時鎖定候選。獨立審查、完整 CI 與 dev 合併由原流程另行收證。                                                                                                                                                       |
 
 ```sh
 d=tests/e2e/voice-audio/ci
-timeout 90s node --test --experimental-test-isolation=none "$d/d2-control.test.mjs"
+timeout 100s node --test "$d/d2-control.test.mjs" "$d/d2-approval.test.mjs" "$d/d2-ledger.test.mjs" "$d/hosted-plan.test.mjs" "$d/../provider/preflight.test.mjs"
 timeout 45s node_modules/.bin/eslint --max-warnings=0 "$d"/d2-control*.mjs
 timeout 40s node_modules/.bin/prettier --check "$d"/d2-control*
 ```
