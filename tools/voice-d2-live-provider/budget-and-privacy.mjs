@@ -409,6 +409,21 @@ export function estimateBoundedWorkloadBudget({
     ) {
       return deny("budget_unverified", "session_bounds_below_baseline");
     }
+    // OpenAI text is only priced as a flat per-session overhead. A declared
+    // text-token bound above the fixed range has no rate, so refuse it rather
+    // than silently ignoring it (SIP layer refuses the same).
+    if (
+      provider === "openai_realtime" &&
+      maxContextTextTokensPerSession !== undefined &&
+      (!isPositiveFiniteNumber(maxContextTextTokensPerSession) ||
+        !isPositiveFiniteNumber(baseTextTokens) ||
+        maxContextTextTokensPerSession > baseTextTokens)
+    ) {
+      return deny(
+        "budget_unverified",
+        "openai_text_tokens_exceed_fixed_overhead_range",
+      );
+    }
     const unitRate = computeProviderUnitUsd({
       provider,
       pricing,

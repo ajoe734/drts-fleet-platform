@@ -504,3 +504,44 @@ test("estimateBoundedWorkloadBudget reuses shared pricing formula and enforces b
     "budget_unverified",
   );
 });
+
+test("estimateBoundedWorkloadBudget refuses OpenAI text tokens beyond the fixed-overhead range (Codex2 #4877)", () => {
+  const session = (maxContextTextTokensPerSession) => ({
+    durationSeconds: 60,
+    audioInputMaxSecondsPerUnit: 20,
+    audioOutputMaxSecondsPerUnit: 30,
+    maxContextTextTokensPerSession,
+  });
+  const base =
+    CONSERVATIVE_PRICING_SCHEDULE.gemini_live_max_context_text_tokens_per_session;
+  const price = (tokens) =>
+    estimateBoundedWorkloadBudget({
+      provider: "openai_realtime",
+      sessions: [session(tokens)],
+      ttsCharsTotal: 400,
+    });
+  // Inside the fixed range the flat per-session overhead still prices it.
+  assert.equal(price(base).ok, true);
+  assert.equal(price(base).estimatedUsdMicros, 220_250);
+  for (const tokens of [base + 1, 1_200_000, 0, -1, Number.NaN, "12000"]) {
+    const refused = price(tokens);
+    assert.equal(refused.ok, false, String(tokens));
+    assert.equal(refused.reason, "budget_unverified", String(tokens));
+    assert.equal(
+      refused.detail_code,
+      "openai_text_tokens_exceed_fixed_overhead_range",
+      String(tokens),
+    );
+    assert.equal(refused.liveAuthorized, false);
+  }
+  // The legacy reserveRunBudget calculation is unchanged.
+  assert.equal(
+    reserveRunBudget({
+      cases: ["VA-R03"],
+      provider: "openai_realtime",
+      includes_tts: true,
+      dry_run: false,
+    }).ok,
+    true,
+  );
+});

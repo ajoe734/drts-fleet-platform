@@ -2,9 +2,13 @@
 // Uses synthetic controller fixtures only. Never imported by any hosted entrypoint.
 // All results remain liveAuthorized: false, livePasses: 0, reservable: false.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { Socket } from "node:net";
 import { after, mock, test } from "node:test";
 import { loadCaseMap } from "../case-map/case-map.mjs";
+import { createResourceReadback } from "../compose/resource-readback.mjs";
 import { preflightApprovedD2 } from "../ci/d2-approval.mjs";
 import {
   LIVE,
@@ -28,11 +32,84 @@ import {
 import {
   inspectSipCase,
   inspectSipWithReadonlyProbe,
-  preflightSipBudget,
+  preflightSipBudget as preflightSipBudgetWith,
   sipBudgetSpecBytes,
   sipBudgetSpecSha256,
   syntheticSipBoundContractForCase,
 } from "./sip-budget.mjs";
+
+// Under `node --import tsx` (SIP_REAL_RESOLVERS=1, and the child that the last
+// test spawns) preflightSipBudget loads the Worker's real resolvers. A plain
+// `node` (the hosted offline runner) cannot load that TypeScript, so there the
+// same resolver contract is injected as the faithful stand-in below.
+const REAL_RESOLVERS = process.env.SIP_REAL_RESOLVERS === "1";
+const STAND_IN_RESOLVERS = {
+  // Mirrors dialogue-provider-composition.ts / worker-profile.ts for the two
+  // pinned profiles: what the real worker resolves from `env`.
+  checkWorkerProfileConsistency(approved, env) {
+    const routeEnabled = env.VOICE_NATIVE_ROUTE_ENABLED === "true";
+    const hostedTransportConfigured =
+      routeEnabled && env.VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED === "true";
+    const hasKey = Boolean(env.VOICE_NATIVE_REALTIME_API_KEY);
+    const hasGemini = Boolean(
+      env.VOICE_NATIVE_GEMINI_PROJECT &&
+      env.VOICE_NATIVE_GEMINI_USE_METADATA_TOKEN === "true",
+    );
+    const mode = env.VOICE_NATIVE_PROVIDER;
+    const provider =
+      mode === "gemini_live" && hasGemini
+        ? "gemini_live"
+        : mode === "openai_realtime" && hasKey
+          ? "openai_realtime"
+          : undefined;
+    const match = (ok) => ({ status: ok ? "match" : "mismatch" });
+    const unconfirmed = { status: "unconfirmed" };
+    const gemini = provider === "gemini_live";
+    return {
+      routeEnabled,
+      hostedTransportConfigured,
+      fields: {
+        provider: match(provider === approved.provider),
+        model: match(
+          gemini
+            ? (env.VOICE_NATIVE_GEMINI_MODEL_ID ||
+                "gemini-live-2.5-flash-native-audio") === approved.model
+            : provider === "openai_realtime" &&
+                approved.model === "gpt-realtime",
+        ),
+        region: gemini
+          ? match(
+              (env.VOICE_NATIVE_GEMINI_LOCATION || "us-central1") ===
+                approved.region,
+            )
+          : unconfirmed,
+        protocol: gemini ? unconfirmed : match(approved.protocol === "ga"),
+      },
+    };
+  },
+  composeConfirmationTtsProvider({ env }) {
+    const explicit = env.VOICE_CONFIRMATION_TTS_PROVIDER?.trim().toLowerCase();
+    const google = ["google_cloud", "google_cloud_tts", "gcp"].includes(
+      explicit,
+    );
+    const project =
+      env.VOICE_CONFIRMATION_TTS_GCP_PROJECT || env.VOICE_NATIVE_GEMINI_PROJECT;
+    if (google && project) {
+      return { productionCapable: true, providerName: "google_cloud_tts" };
+    }
+    if (explicit === "openai" || explicit === "openai_tts") {
+      return { productionCapable: true, providerName: "openai_tts" };
+    }
+    return { productionCapable: false, providerName: "none" };
+  },
+};
+const preflightSipBudget = (request, control, sipControl) =>
+  preflightSipBudgetWith(
+    request,
+    control,
+    sipControl,
+    REAL_RESOLVERS ? undefined : { workerResolvers: STAND_IN_RESOLVERS },
+  );
 
 const offline = () => assert.fail("unexpected network activity");
 const fetchGuard = mock.method(globalThis, "fetch", offline);
@@ -64,10 +141,71 @@ const BASE_TEXT_TOKENS =
 const BASE_TTS_CHARS =
   CONSERVATIVE_PRICING_SCHEDULE.cloud_tts_max_chars_per_case;
 
-const WORKER_ENV = {
+const TTS_ENV = {
+  NODE_ENV: "test",
+  VOICE_NATIVE_ROUTE_ENABLED: "true",
+  VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED: "true",
   VOICE_CONFIRMATION_READBACK_MODE: "tts_only",
   VOICE_CONFIRMATION_TTS_URL: "http://127.0.0.1:8081/speech",
+  VOICE_CONFIRMATION_TTS_PROVIDER: "google_cloud",
+  VOICE_CONFIRMATION_TTS_GCP_PROJECT: "synthetic-project",
+  VOICE_CONFIRMATION_TTS_USE_METADATA_TOKEN: "true",
 };
+// De-identified settings (secrets are only ever "<secret>") that the real
+// worker resolvers accept for each pinned profile.
+const PROVIDER_ENV = {
+  gemini_live: {
+    ...TTS_ENV,
+    VOICE_NATIVE_PROVIDER: "gemini_live",
+    VOICE_NATIVE_GEMINI_PROJECT: "synthetic-project",
+    VOICE_NATIVE_GEMINI_USE_METADATA_TOKEN: "true",
+  },
+  openai_realtime: {
+    ...TTS_ENV,
+    VOICE_NATIVE_PROVIDER: "openai_realtime",
+    VOICE_NATIVE_REALTIME_API_KEY: "<secret>",
+  },
+};
+// An override of null removes the setting.
+function envFor(provider, overrides = {}) {
+  const env = { ...PROVIDER_ENV[provider] };
+  for (const [name, value] of Object.entries(overrides)) {
+    if (value === null) delete env[name];
+    else env[name] = value;
+  }
+  return env;
+}
+const WORKER_ENV = envFor("gemini_live");
+const OTHER_STAGES = {
+  api_db: { POSTGRES_DB: "synthetic" },
+  asterisk: { ASTERISK_ROLE: "synthetic" },
+};
+// scope.configSha256 as compose/resource-readback.mjs builds it: a digest of
+// every process stage's settings, not of the Worker alone.
+const configDigest = (env) =>
+  manifestSha256({
+    api_db: OTHER_STAGES.api_db,
+    asterisk: OTHER_STAGES.asterisk,
+    worker: env,
+  });
+const corpusUrl = new URL(
+  "../../../fixtures/voice-audio-e2e/manifest.json",
+  import.meta.url,
+);
+const corpusManifest = JSON.parse(readFileSync(corpusUrl, "utf8"));
+const corpusFiles = Object.fromEntries(
+  corpusManifest.utterances
+    .flatMap(({ original, transcoded }) => [original, transcoded])
+    .map(({ location }) => [
+      location,
+      readFileSync(new URL(location, corpusUrl)),
+    ]),
+);
+const CORPUS_SHA256 = (
+  await createResourceReadback({
+    readCorpus: () => ({ manifest: corpusManifest, files: corpusFiles }),
+  }).asterisk({}, {})
+).corpusSha256;
 
 function proposal(costCeilingUsdMicros = 5 * USD) {
   return {
@@ -89,8 +227,8 @@ function proposal(costCeilingUsdMicros = 5 * USD) {
       migrationSha256: id("migration"),
       fixtureSha256,
       dataSha256: id("data"),
-      configSha256: manifestSha256(WORKER_ENV),
-      corpusSha256: id("corpus"),
+      configSha256: configDigest(WORKER_ENV),
+      corpusSha256: CORPUS_SHA256,
       promptSha256: id("prompt"),
       toolSchemaSha256: id("tools"),
       environment: "isolated_hosted",
@@ -235,7 +373,9 @@ function defaultCasePlan(caseId, provider, overrides = {}) {
     contract?.requiresGeoQuota || row?.prerequisites?.geo,
   );
   let conversationSessions = 1;
-  let reconnectSessions = 0;
+  // The worker retries a lost session twice (BACKOFF_MS) and never resets:
+  // two reconnects is the only bound that is proven for every case.
+  let reconnectSessions = 2;
   let confirmationOrTranscriptionSessions = 0;
   let recordingConsentMode = "disabled_or_dtmf_only";
   let recordingConsentSessions = 0;
@@ -244,7 +384,7 @@ function defaultCasePlan(caseId, provider, overrides = {}) {
 
   if (caseId === "VA-B01") {
     conversationSessions = 1;
-    reconnectSessions = 0;
+    reconnectSessions = 2;
     confirmationOrTranscriptionSessions = 1;
     bookingReceiptReuse = {
       createdAtStep: 2,
@@ -261,16 +401,16 @@ function defaultCasePlan(caseId, provider, overrides = {}) {
     };
   } else if (caseId === "VA-R06") {
     conversationSessions = 1;
-    reconnectSessions = 1;
+    reconnectSessions = 2;
     confirmationOrTranscriptionSessions = 3;
   } else if (caseId === "VA-R05") {
     if (provider === "gemini_live") {
       conversationSessions = 1;
-      reconnectSessions = 0;
+      reconnectSessions = 2;
       confirmationOrTranscriptionSessions = 1;
     } else {
       conversationSessions = 1;
-      reconnectSessions = 1;
+      reconnectSessions = 2;
       confirmationOrTranscriptionSessions = 5;
     }
   }
@@ -404,11 +544,13 @@ function sipControlFixture(
     caseOverrides = {},
     planChanges = {},
     receiptChanges = {},
-    workerEnv = WORKER_ENV,
+    workerEnv,
+    otherStages = OTHER_STAGES,
   } = {},
 ) {
   const run = pair.request.provider.run;
   const scope = run.scope;
+  workerEnv ??= envFor(scope.provider);
   const resolvedProbeSessions =
     probeSessions ?? (readonlyProbe === "separate_probe" ? 1 : 0);
   const cases =
@@ -427,7 +569,7 @@ function sipControlFixture(
     model: scope.model,
     protocol: scope.protocol,
     region: scope.region,
-    workerConfig: { env: workerEnv },
+    workerConfig: { env: workerEnv, otherStages },
     compute: {
       jobMaxSeconds: EXECUTION_ENVELOPE.taskTimeoutSeconds,
       jobVcpu: 1,
@@ -511,7 +653,9 @@ function sipControlFixture(
 function prepareFor(profile, ids, cap = 5 * USD, entries = []) {
   const run = proposal(cap);
   run.cases = ids;
-  Object.assign(run.scope, profile);
+  Object.assign(run.scope, profile, {
+    configSha256: configDigest(envFor(profile.provider)),
+  });
   return fixture({ run, entries });
 }
 
@@ -545,10 +689,16 @@ for (const profile of PINNED_PRICED_PROFILES) {
     provider +
       " preserves legacy D2 refusal and matches all 13 control scenarios",
     () => {
-      const checkBoth = (pair, expectedReason, label, opts = {}) => {
+      const checkBoth = (
+        pair,
+        expectedReason,
+        label,
+        opts = {},
+        legacyReason = expectedReason,
+      ) => {
         const legacy = assertRefusedNeverAuthorized(
           inspectSipWithReadonlyProbe(pair.request, pair.control),
-          expectedReason,
+          legacyReason,
           `inspect:${provider}:${label}`,
         );
         const bound = assertRefusedNeverAuthorized(
@@ -563,22 +713,41 @@ for (const profile of PINNED_PRICED_PROFILES) {
         return { legacy, bound };
       };
 
-      const price = isGemini ? 123_530 : 416_650;
+      // The legacy entry prices R03 as 2 connections; the SIP plan prices R03
+      // as 3 (conversation + 2 reconnects) plus the probe.
+      const legacyPrice = isGemini ? 123_530 : 416_650;
+      const price = isGemini ? 210_410 : 796_651;
       const base = checkBoth(
         prepareFor(profile, ["VA-R03"]),
         "readonly_probe_not_covered",
         "baseline two connections",
       );
-      assert.equal(base.bound.projectedSessions, 2);
+      assert.equal(base.bound.projectedSessions, 4);
       assert.equal(base.bound.additionalSessionsRequired, 1);
+      assert.equal(base.legacy.projectedSessions, 2);
+      assert.equal(base.legacy.projectedUsdMicros, legacyPrice);
       assert.equal(base.bound.projectedUsdMicros, price);
 
       const short = checkBoth(
         prepareFor(profile, ["VA-R03"], price - 1),
         "readonly_probe_over_ceiling",
         "one micro short",
+        {},
+        "readonly_probe_not_covered",
       );
       assert.equal(short.bound.shortfallUsdMicros, 1);
+      const legacyShortPair = prepareFor(profile, ["VA-R03"], legacyPrice - 1);
+      const legacyShort = {
+        legacy: assertRefusedNeverAuthorized(
+          inspectSipWithReadonlyProbe(
+            legacyShortPair.request,
+            legacyShortPair.control,
+          ),
+          "readonly_probe_over_ceiling",
+          "legacy one micro short",
+        ),
+      };
+      assert.equal(legacyShort.legacy.shortfallUsdMicros, 1);
 
       const exact = checkBoth(
         prepareFor(profile, ["VA-R03"], price),
@@ -736,12 +905,11 @@ for (const profile of PINNED_PRICED_PROFILES) {
     provider +
       " independently estimates VA-B01 via controller-bound SIP plan while keeping legacy preflight refused",
     () => {
-      const b01Price = 23_850 + 2 * unitMicros + 6_400 + 50_000;
-      // Match reserveRunBudget's shared conservative roundUsd (Math.ceil on
-      // IEEE-754 USD total): 3 OpenAI units (0.19 * 3) round up to 570,001 μUSD.
+      // Conversation + two proven reconnects + one confirmation connection.
+      const b01Price = 23_850 + 4 * unitMicros + 6_400 + 50_000;
       const b01WithProbePrice = isGemini
-        ? 23_850 + 3 * unitMicros + 2 * 6_400 + 50_000
-        : 23_850 + 570_001 + 2 * 6_400 + 50_000;
+        ? 23_850 + 5 * unitMicros + 2 * 6_400 + 50_000
+        : 1_036_651;
       const b01Pair = prepareFor(profile, ["VA-B01"]);
 
       // Legacy entrypoints remain refused (budget_unverified).
@@ -766,14 +934,14 @@ for (const profile of PINNED_PRICED_PROFILES) {
         ),
         `${provider} B01 valid synthetic plan`,
       );
-      assert.equal(b01Ok.caseSessions, 2);
+      assert.equal(b01Ok.caseSessions, 4);
       assert.equal(b01Ok.probeSessions, 0);
-      assert.equal(b01Ok.projectedSessions, 2);
+      assert.equal(b01Ok.projectedSessions, 4);
       assert.equal(b01Ok.projectedUsdMicros, b01Price);
       assert.equal(b01Ok.singleBookingReceiptDeduped, true);
       assert.deepEqual(b01Ok.breakdownUsdMicros, {
         cloudRunJobComputeUsdMicros: 23_850,
-        providerSessionsUsdMicros: 2 * unitMicros,
+        providerSessionsUsdMicros: 4 * unitMicros,
         ttsSynthesisUsdMicros: 6_400,
         extraQuotaUsdMicros: 50_000,
       });
@@ -812,7 +980,7 @@ for (const profile of PINNED_PRICED_PROFILES) {
         ),
         `${provider} B01 + covered separate L02 probe`,
       );
-      assert.equal(b01ProbeOk.projectedSessions, 3);
+      assert.equal(b01ProbeOk.projectedSessions, 5);
       assert.equal(b01ProbeOk.projectedUsdMicros, b01WithProbePrice);
 
       assertRefusedNeverAuthorized(
@@ -951,8 +1119,11 @@ for (const profile of PINNED_PRICED_PROFILES) {
       " validates VA-R03 dual-tool separation, anti-self-comparison (+1/-1), Worker floors, and 1-micro estimate mismatch",
     () => {
       const r03Pair = prepareFor(profile, ["VA-R03"]);
-      const r03Price = 23_850 + unitMicros + 6_400;
-      const r03ProbePrice = 23_850 + 2 * unitMicros + 2 * 6_400;
+      // Conversation + two proven reconnects (+ one probe connection).
+      const r03Price = isGemini ? 23_850 + 3 * unitMicros + 6_400 : 600_251;
+      const r03ProbePrice = isGemini
+        ? 23_850 + 4 * unitMicros + 2 * 6_400
+        : 796_651;
 
       // Valid standalone dual-tool VA-R03 synthetic estimate.
       const r03Ok = assertOfflineEstimateOnly(
@@ -963,7 +1134,7 @@ for (const profile of PINNED_PRICED_PROFILES) {
         ),
         `${provider} R03 valid dual-tool plan`,
       );
-      assert.equal(r03Ok.projectedSessions, 1);
+      assert.equal(r03Ok.projectedSessions, 3);
       assert.equal(r03Ok.projectedUsdMicros, r03Price);
 
       // Valid covered L02 separate probe.
@@ -978,7 +1149,7 @@ for (const profile of PINNED_PRICED_PROFILES) {
         ),
         `${provider} R03 + covered separate L02 probe`,
       );
-      assert.equal(r03ProbeOk.projectedSessions, 2);
+      assert.equal(r03ProbeOk.projectedSessions, 4);
       assert.equal(r03ProbeOk.projectedUsdMicros, r03ProbePrice);
 
       // L02 single-tool probe cannot substitute for R03 dual tools.
@@ -1010,15 +1181,9 @@ for (const profile of PINNED_PRICED_PROFILES) {
           r03Pair.control,
           sipControlFixture(r03Pair, {
             readonlyProbe: "none",
-            caseOverrides: {
-              "VA-R03": {
-                reconnectSessions: 1,
-                sessionDurationsSeconds: [60, 60],
-              },
-            },
             receiptChanges: {
-              declaredCaseSessions: 1,
-              declaredTotalSessions: 1,
+              declaredCaseSessions: 2,
+              declaredTotalSessions: 2,
             },
           }),
         ),
@@ -1034,8 +1199,8 @@ for (const profile of PINNED_PRICED_PROFILES) {
           sipControlFixture(r03Pair, {
             readonlyProbe: "none",
             receiptChanges: {
-              declaredCaseSessions: 2,
-              declaredTotalSessions: 2,
+              declaredCaseSessions: 4,
+              declaredTotalSessions: 4,
             },
           }),
         ),
@@ -1054,8 +1219,8 @@ for (const profile of PINNED_PRICED_PROFILES) {
             caseOverrides: {
               "VA-R03": {
                 conversationSessions: 1,
-                reconnectSessions: 1,
-                sessionDurationsSeconds: [60],
+                reconnectSessions: 2,
+                sessionDurationsSeconds: [60, 60],
               },
             },
           }),
@@ -1144,7 +1309,7 @@ for (const profile of PINNED_PRICED_PROFILES) {
             readonlyProbe: "none",
             caseOverrides: {
               "VA-R06": {
-                sessionDurationsSeconds: [120, 60, 60, 60, 60],
+                sessionDurationsSeconds: [120, 60, 60, 60, 60, 60],
               },
             },
           }),
@@ -1217,10 +1382,10 @@ for (const profile of PINNED_PRICED_PROFILES) {
     provider +
       " rejects under-reported duration, compute envelope, WAV clips, and role mismatches (Codex2 #4877 Finding 1)",
     () => {
-      const b01Cap = isGemini ? 167_129 : 460_249;
+      const b01Cap = isGemini ? 254_009 : 840_249;
       const b01ShortPair = prepareFor(profile, ["VA-B01"], b01Cap);
 
-      // Original [60,60] refuses 1 micro-USD short.
+      // Original [60,60,60,60] refuses 1 micro-USD short.
       assertRefusedNeverAuthorized(
         preflightSipBudget(
           b01ShortPair.request,
@@ -1237,7 +1402,9 @@ for (const profile of PINNED_PRICED_PROFILES) {
           b01ShortPair.control,
           sipControlFixture(b01ShortPair, {
             readonlyProbe: "none",
-            caseOverrides: { "VA-B01": { sessionDurationsSeconds: [1, 1] } },
+            caseOverrides: {
+              "VA-B01": { sessionDurationsSeconds: [1, 1, 1, 1] },
+            },
           }),
         ),
         "case_duration_bound_undercount",
@@ -1250,7 +1417,9 @@ for (const profile of PINNED_PRICED_PROFILES) {
           b01ShortPair.control,
           sipControlFixture(b01ShortPair, {
             readonlyProbe: "none",
-            caseOverrides: { "VA-B01": { sessionDurationsSeconds: [60, 1] } },
+            caseOverrides: {
+              "VA-B01": { sessionDurationsSeconds: [60, 60, 60, 1] },
+            },
           }),
         ),
         "case_duration_bound_undercount",
@@ -1265,8 +1434,7 @@ for (const profile of PINNED_PRICED_PROFILES) {
             readonlyProbe: "none",
             caseOverrides: {
               "VA-B01": {
-                reconnectSessions: 1,
-                sessionDurationsSeconds: [60, 1, 60],
+                sessionDurationsSeconds: [60, 1, 60, 60],
               },
             },
           }),
@@ -1298,7 +1466,7 @@ for (const profile of PINNED_PRICED_PROFILES) {
           r03Pair.control,
           sipControlFixture(r03Pair, {
             readonlyProbe: "none",
-            caseOverrides: { "VA-R03": { sessionDurationsSeconds: [1] } },
+            caseOverrides: { "VA-R03": { sessionDurationsSeconds: [1, 1, 1] } },
           }),
         ),
         "case_duration_bound_undercount",
@@ -1306,7 +1474,7 @@ for (const profile of PINNED_PRICED_PROFILES) {
       );
 
       // VA-R06 positive, 1 micro-USD short, [120,120,1,1,1], and swapped role [60,120,120,60,60].
-      const r06Price = isGemini ? 334_330 : 1_360_250;
+      const r06Price = isGemini ? 421_210 : 1_740_250;
       const r06Pair = prepareFor(profile, ["VA-R06"]);
       const r06Ok = assertOfflineEstimateOnly(
         preflightSipBudget(
@@ -1316,7 +1484,7 @@ for (const profile of PINNED_PRICED_PROFILES) {
         ),
         `${provider} R06 valid [120,120,60,60,60]`,
       );
-      assert.equal(r06Ok.projectedSessions, 5);
+      assert.equal(r06Ok.projectedSessions, 6);
       assert.equal(r06Ok.projectedUsdMicros, r06Price);
 
       const r06Short = prepareFor(profile, ["VA-R06"], r06Price - 1);
@@ -1330,9 +1498,9 @@ for (const profile of PINNED_PRICED_PROFILES) {
         `${provider} R06 1 micro short`,
       );
       for (const [label, durations] of [
-        ["R06 [120,120,1,1,1]", [120, 120, 1, 1, 1]],
-        ["R06 [120,60,60,60,60]", [120, 60, 60, 60, 60]],
-        ["R06 swapped role [60,120,120,60,60]", [60, 120, 120, 60, 60]],
+        ["R06 [120,120,120,1,1,1]", [120, 120, 120, 1, 1, 1]],
+        ["R06 [120,60,60,60,60,60]", [120, 60, 60, 60, 60, 60]],
+        ["R06 swapped role [60,120,120,60,60,60]", [60, 120, 120, 60, 60, 60]],
       ]) {
         assertRefusedNeverAuthorized(
           preflightSipBudget(
@@ -1354,7 +1522,7 @@ for (const profile of PINNED_PRICED_PROFILES) {
       const b01Pair = prepareFor(profile, ["VA-B01"]);
       const baseB01Plan = defaultCasePlan("VA-B01", provider);
       const missingClipPlans = structuredClone(baseB01Plan.sessionPlans);
-      delete missingClipPlans[1].audioClips;
+      delete missingClipPlans[3].audioClips;
       assertRefusedNeverAuthorized(
         preflightSipBudget(
           b01Pair.request,
@@ -1398,7 +1566,7 @@ for (const profile of PINNED_PRICED_PROFILES) {
 
       // Role count mismatch and sessionDurationsSeconds vs sessionPlans mismatch.
       const badRolePlans = structuredClone(baseB01Plan.sessionPlans);
-      badRolePlans[1].role = "reconnect";
+      badRolePlans[3].role = "reconnect";
       assertRefusedNeverAuthorized(
         preflightSipBudget(
           b01Pair.request,
@@ -1412,7 +1580,7 @@ for (const profile of PINNED_PRICED_PROFILES) {
         `${provider} B01 role mismatch`,
       );
       const badDurPlans = structuredClone(baseB01Plan.sessionPlans);
-      badDurPlans[1].durationSeconds = 90;
+      badDurPlans[3].durationSeconds = 90;
       assertRefusedNeverAuthorized(
         preflightSipBudget(
           b01Pair.request,
@@ -1557,7 +1725,7 @@ for (const profile of PINNED_PRICED_PROFILES) {
               "VA-B01": {
                 recordingConsentMode: "spoken_bounded",
                 recordingConsentSessions: 2,
-                sessionDurationsSeconds: [60, 60, 60, 60],
+                sessionDurationsSeconds: [60, 60, 60, 60, 60, 60],
               },
             },
           }),
@@ -1593,7 +1761,7 @@ for (const profile of PINNED_PRICED_PROFILES) {
             caseOverrides: {
               "VA-B01": {
                 confirmationOrTranscriptionSessions: 5,
-                sessionDurationsSeconds: [60, 60, 60, 60, 60, 60],
+                sessionDurationsSeconds: [60, 60, 60, 60, 60, 60, 60, 60],
               },
             },
           }),
@@ -1658,7 +1826,7 @@ for (const profile of PINNED_PRICED_PROFILES) {
             caseOverrides: {
               "VA-R03": {
                 confirmationOrTranscriptionSessions: 1,
-                sessionDurationsSeconds: [60, 60],
+                sessionDurationsSeconds: [60, 60, 60, 60],
               },
             },
           }),
@@ -1673,16 +1841,16 @@ for (const profile of PINNED_PRICED_PROFILES) {
 test("VA-R05 contract allows bounded OpenAI 7-session plan with WAV clip and refuses undercount or Gemini", () => {
   const [gemini, openai] = PINNED_PRICED_PROFILES;
   const oR05 = prepareFor(openai, ["VA-R05"]);
-  const r05Price = 1_360_250;
+  const r05Price = 1_550_250;
   const oR05Ok = assertOfflineEstimateOnly(
     preflightSipBudget(
       oR05.request,
       oR05.control,
       sipControlFixture(oR05, { readonlyProbe: "none" }),
     ),
-    "OpenAI VA-R05 valid 7-session plan",
+    "OpenAI VA-R05 valid 8-session plan",
   );
-  assert.equal(oR05Ok.projectedSessions, 7);
+  assert.equal(oR05Ok.projectedSessions, 8);
   assert.equal(oR05Ok.projectedUsdMicros, r05Price);
 
   const oR05Short = prepareFor(openai, ["VA-R05"], r05Price - 1);
@@ -1703,7 +1871,7 @@ test("VA-R05 contract allows bounded OpenAI 7-session plan with WAV clip and ref
         readonlyProbe: "none",
         caseOverrides: {
           "VA-R05": {
-            sessionDurationsSeconds: [60, 60, 60, 60, 60, 60, 1],
+            sessionDurationsSeconds: [60, 60, 60, 60, 60, 60, 60, 1],
           },
         },
       }),
@@ -1745,7 +1913,7 @@ test("protocol limits distinguish Gemini VA-R01 and VA-R05 from OpenAI inside pr
     ),
     "OpenAI VA-R01 synthetic estimate allowed",
   );
-  assert.equal(oR01Res.projectedUsdMicros, 220_250);
+  assert.equal(oR01Res.projectedUsdMicros, 600_251);
 
   const gR05 = prepareFor(gemini, ["VA-R05"]);
   assertRefusedNeverAuthorized(
@@ -1800,9 +1968,9 @@ test("preflightSipBudget enforces independent SIP controller binding and rejects
     "none probe mode",
   );
   assert.equal(noneResult.probeSessions, 0);
-  assert.equal(noneResult.caseSessions, 1);
-  assert.equal(noneResult.projectedSessions, 1);
-  assert.equal(noneResult.projectedUsdMicros, 73_690);
+  assert.equal(noneResult.caseSessions, 3);
+  assert.equal(noneResult.projectedSessions, 3);
+  assert.equal(noneResult.projectedUsdMicros, 160_570);
   assert.equal(noneResult.sipSpecSha256, sipBudgetSpecSha256);
 
   // Missing sipControl.
@@ -1957,10 +2125,23 @@ test("preflightSipBudget enforces independent SIP controller binding and rejects
 
 // ---- Codex2 退修 #4877 (be5eb7c086): readback / DTMF / B01 WAV / OpenAI text ----
 
-function checkSipPlan(profile, cases, env = WORKER_ENV, changes = {}) {
+// `overrides` change the pinned profile's worker settings (null removes one);
+// the run's configSha256 is rebuilt from them, so only the Worker's own
+// consistency with its claimed profile can refuse.
+function checkSipPlan(
+  profile,
+  cases,
+  overrides = {},
+  changes = {},
+  extra = {},
+) {
+  const env = envFor(profile.provider, overrides);
   const run = proposal();
   run.cases = cases;
-  Object.assign(run.scope, profile, { configSha256: manifestSha256(env) });
+  Object.assign(run.scope, profile, {
+    configSha256: configDigest(env),
+    ...extra,
+  });
   const pair = fixture({ run });
   const control = sipControlFixture(pair, {
     readonlyProbe: "none",
@@ -1972,29 +2153,21 @@ function checkSipPlan(profile, cases, env = WORKER_ENV, changes = {}) {
 
 test("readback mode must be the bound job-local tts_only path (B01/R06/R05)", () => {
   for (const profile of PINNED_PRICED_PROFILES) {
-    for (const cases of [
-      ["VA-B01"],
-      ["VA-R06"],
-      ["VA-B01", "VA-R06", "VA-R03"],
-    ]) {
+    for (const cases of [["VA-B01"], ["VA-R06"], ["VA-B01", "VA-R03"]]) {
       assert.equal(checkSipPlan(profile, cases).ok, true, cases.join());
-      for (const env of [
-        {},
+      for (const overrides of [
         {
-          VOICE_CONFIRMATION_READBACK_MODE: "native_duplex",
-          VOICE_CONFIRMATION_TTS_URL: "http://127.0.0.1:8081/speech",
+          VOICE_CONFIRMATION_READBACK_MODE: null,
+          VOICE_CONFIRMATION_TTS_URL: null,
         },
-        { VOICE_CONFIRMATION_READBACK_MODE: "tts_only" },
-        {
-          VOICE_CONFIRMATION_READBACK_MODE: "tts_only",
-          VOICE_CONFIRMATION_TTS_URL: "http://example.com/speech",
-        },
+        { VOICE_CONFIRMATION_READBACK_MODE: "native_duplex" },
+        { VOICE_CONFIRMATION_TTS_URL: null },
+        { VOICE_CONFIRMATION_TTS_URL: "http://example.com/speech" },
       ]) {
-        const result = checkSipPlan(profile, cases, env);
         assertRefusedNeverAuthorized(
-          result,
+          checkSipPlan(profile, cases, overrides),
           "confirmation_readback_not_reserved",
-          cases.join(),
+          cases.join() + JSON.stringify(overrides),
         );
       }
     }
@@ -2002,15 +2175,14 @@ test("readback mode must be the bound job-local tts_only path (B01/R06/R05)", ()
   const openai = PINNED_PRICED_PROFILES.find(
     (p) => p.provider === "openai_realtime",
   );
-  assert.equal(checkSipPlan(openai, ["VA-R05", "VA-R03"]).ok, true);
+  assert.equal(checkSipPlan(openai, ["VA-R05"]).ok, true);
   assertRefusedNeverAuthorized(
-    checkSipPlan(openai, ["VA-R05", "VA-R03"], {
+    checkSipPlan(openai, ["VA-R05"], {
       VOICE_CONFIRMATION_READBACK_MODE: "native_duplex",
-      VOICE_CONFIRMATION_TTS_URL: "http://127.0.0.1:8081/speech",
     }),
     "confirmation_readback_not_reserved",
   );
-  // Worker config must hash to scope.configSha256.
+  // The Worker's stage settings must hash to scope.configSha256.
   const run = proposal();
   run.cases = ["VA-R03"];
   const pair = fixture({ run });
@@ -2026,12 +2198,8 @@ test("readback mode must be the bound job-local tts_only path (B01/R06/R05)", ()
 
 test("an attached recording consent listener (DTMF race) is never counted as zero", () => {
   for (const profile of PINNED_PRICED_PROFILES) {
-    assert.equal(
-      checkSipPlan(profile, ["VA-B01", "VA-R06", "VA-R03"]).ok,
-      true,
-    );
+    assert.equal(checkSipPlan(profile, ["VA-B01", "VA-R03"]).ok, true);
     const result = checkSipPlan(profile, ["VA-R03"], {
-      ...WORKER_ENV,
       VOICE_PBX_RECORDING_NOTICE_DIR: "/virtual",
     });
     assertRefusedNeverAuthorized(result, "unbounded_dtmf_recording_consent");
@@ -2041,17 +2209,27 @@ test("an attached recording consent listener (DTMF race) is never counted as zer
 test("B01 clips: exact role, once, within the 8s executable bound", () => {
   for (const profile of PINNED_PRICED_PROFILES) {
     const plans = defaultCasePlan("VA-B01", profile.provider).sessionPlans;
-    const answer = plans[1].audioClips[0];
+    const answer = plans[3].audioClips[0];
     for (const clips of [
-      plans.flatMap((x) => x.audioClips),
+      plans.flatMap((x) => x.audioClips ?? []),
       Array(5).fill(answer),
       [],
     ]) {
-      const result = checkSipPlan(profile, ["VA-B01"], WORKER_ENV, {
-        "VA-B01": {
-          sessionPlans: [plans[0], { ...plans[1], audioClips: clips }],
+      const result = checkSipPlan(
+        profile,
+        ["VA-B01"],
+        {},
+        {
+          "VA-B01": {
+            sessionPlans: [
+              plans[0],
+              plans[1],
+              plans[2],
+              { ...plans[3], audioClips: clips },
+            ],
+          },
         },
-      });
+      );
       assert.equal(result.ok, false);
       assert.match(
         result.reason,
@@ -2066,15 +2244,273 @@ test("OpenAI text tokens beyond the fixed-overhead range are refused", () => {
     (p) => p.provider === "openai_realtime",
   );
   assert.equal(
-    checkSipPlan(openai, ["VA-R03"], WORKER_ENV, {
-      "VA-R03": { maxContextTextTokensPerSession: 12000 },
-    }).ok,
+    checkSipPlan(
+      openai,
+      ["VA-R03"],
+      {},
+      {
+        "VA-R03": { maxContextTextTokensPerSession: 12000 },
+      },
+    ).ok,
     true,
   );
   assertRefusedNeverAuthorized(
-    checkSipPlan(openai, ["VA-R03"], WORKER_ENV, {
-      "VA-R03": { maxContextTextTokensPerSession: 1200000 },
-    }),
+    checkSipPlan(
+      openai,
+      ["VA-R03"],
+      {},
+      {
+        "VA-R03": { maxContextTextTokensPerSession: 1200000 },
+      },
+    ),
     "budget_unverified",
   );
 });
+
+// ---- Codex2 退修 #4877 (c9291ea051): Worker pricing, scope digests, reconnect ----
+
+test("the Worker's real resolvers must agree with the priced profile (provider/model/region/TTS/transcription)", () => {
+  const [gemini, openai] = PINNED_PRICED_PROFILES;
+  // Positive: each profile with its own consistent settings is estimable.
+  for (const profile of PINNED_PRICED_PROFILES) {
+    assert.equal(checkSipPlan(profile, ["VA-B01"]).ok, true, profile.provider);
+    assert.equal(checkSipPlan(profile, ["VA-R03"]).ok, true, profile.provider);
+  }
+  // A profile priced for one provider cannot ride on the other's settings:
+  // provider_mismatch in worker-profile.ts (R03 would otherwise be priced at
+  // Gemini 160570 instead of OpenAI 600251).
+  const mismatch = (profile, cases, overrides, reason, label) =>
+    assertRefusedNeverAuthorized(
+      checkSipPlan(profile, cases, overrides),
+      reason,
+      label,
+    );
+  for (const [profile, other] of [
+    [openai, gemini],
+    [gemini, openai],
+  ]) {
+    const env = envFor(other.provider);
+    const run = proposal();
+    run.cases = ["VA-R03"];
+    Object.assign(run.scope, profile, { configSha256: configDigest(env) });
+    const pair = fixture({ run });
+    assertRefusedNeverAuthorized(
+      preflightSipBudget(
+        pair.request,
+        pair.control,
+        sipControlFixture(pair, { readonlyProbe: "none", workerEnv: env }),
+      ),
+      "sip_worker_profile_mismatch",
+      `${profile.provider} priced on ${other.provider} settings`,
+    );
+  }
+  mismatch(
+    gemini,
+    ["VA-R03"],
+    { VOICE_NATIVE_GEMINI_MODEL_ID: "gemini-live-1.5-flash" },
+    "sip_worker_profile_mismatch",
+    "gemini other model",
+  );
+  mismatch(
+    gemini,
+    ["VA-R03"],
+    { VOICE_NATIVE_GEMINI_LOCATION: "asia-east1" },
+    "sip_worker_profile_mismatch",
+    "gemini other region",
+  );
+  mismatch(
+    gemini,
+    ["VA-R03"],
+    { VOICE_NATIVE_ROUTE_ENABLED: "false" },
+    "sip_worker_profile_mismatch",
+    "route disabled",
+  );
+  mismatch(
+    openai,
+    ["VA-R03"],
+    { VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED: "false" },
+    "sip_worker_profile_mismatch",
+    "hosted transport disabled",
+  );
+  // The readback speaks through a TTS the budget does not price.
+  for (const profile of PINNED_PRICED_PROFILES) {
+    for (const overrides of [
+      { VOICE_CONFIRMATION_TTS_PROVIDER: "none" },
+      { VOICE_CONFIRMATION_TTS_PROVIDER: "openai" },
+      { VOICE_CONFIRMATION_TTS_PROVIDER: "unsupported_tts" },
+    ]) {
+      mismatch(
+        profile,
+        ["VA-B01"],
+        overrides,
+        "sip_confirmation_tts_not_priced",
+        `${profile.provider} ${JSON.stringify(overrides)}`,
+      );
+    }
+    // Input transcription changes the factory and its cost: refuse always.
+    mismatch(
+      profile,
+      ["VA-R03"],
+      { VOICE_NATIVE_INPUT_TRANSCRIPTION_MODEL: "fixture-unpriced" },
+      "sip_worker_unpriced_input_transcription",
+      `${profile.provider} transcription model`,
+    );
+  }
+  // De-identified settings only: a raw secret is not accepted.
+  const raw = checkSipPlan(openai, ["VA-R03"], {
+    VOICE_NATIVE_REALTIME_API_KEY: "sk-real-looking-value",
+  });
+  assert.equal(raw.ok, false);
+  assert.equal(raw.liveAuthorized, false);
+});
+
+test("scope.configSha256 is the three-stage readback digest and scope.corpusSha256 is bound", () => {
+  const gemini = PINNED_PRICED_PROFILES[0];
+  // Positive: the three-stage digest in the readback's own form.
+  const ok = checkSipPlan(gemini, ["VA-B01"]);
+  assert.equal(ok.ok, true);
+  // A Worker-only digest is the old, wrong binding.
+  assertRefusedNeverAuthorized(
+    checkSipPlan(
+      gemini,
+      ["VA-B01"],
+      {},
+      {},
+      {
+        configSha256: manifestSha256(WORKER_ENV),
+      },
+    ),
+    "sip_worker_config_digest_mismatch",
+    "worker-only digest",
+  );
+  // Any other stage's drift changes the digest.
+  const run = proposal();
+  run.cases = ["VA-B01"];
+  const pair = fixture({ run });
+  assertRefusedNeverAuthorized(
+    preflightSipBudget(
+      pair.request,
+      pair.control,
+      sipControlFixture(pair, {
+        readonlyProbe: "none",
+        otherStages: {
+          ...OTHER_STAGES,
+          asterisk: { ASTERISK_ROLE: "drifted" },
+        },
+      }),
+    ),
+    "sip_worker_config_digest_mismatch",
+    "asterisk stage drift",
+  );
+
+  // Corpus: swapping one recording (b01-confirm-kokoro -> b01-instant-booking)
+  // changes the readback's corpusSha256, and then the old run is refused.
+  const files = { ...corpusFiles };
+  files["seeds/b01-confirm-kokoro.ulaw"] =
+    corpusFiles["seeds/b01-instant-booking.ulaw"];
+  assert.notEqual(
+    files["seeds/b01-confirm-kokoro.ulaw"],
+    corpusFiles["seeds/b01-confirm-kokoro.ulaw"],
+  );
+  return createResourceReadback({
+    readCorpus: () => ({ manifest: corpusManifest, files }),
+  })
+    .asterisk({}, {})
+    .then(({ corpusSha256 }) => {
+      assert.notEqual(corpusSha256, CORPUS_SHA256);
+      for (const profile of PINNED_PRICED_PROFILES) {
+        assertRefusedNeverAuthorized(
+          checkSipPlan(profile, ["VA-B01"], {}, {}, { corpusSha256 }),
+          "sip_corpus_digest_mismatch",
+          `${profile.provider} drifted corpus`,
+        );
+        assertRefusedNeverAuthorized(
+          checkSipPlan(
+            profile,
+            ["VA-R03"],
+            {},
+            {},
+            {
+              corpusSha256: id("unrelated-corpus"),
+            },
+          ),
+          "sip_corpus_digest_mismatch",
+          `${profile.provider} unrelated corpus`,
+        );
+      }
+    });
+});
+
+test("reconnects are priced at the Worker's proven bound of two, never 0 or 1", () => {
+  for (const profile of PINNED_PRICED_PROFILES) {
+    for (const [caseId, base] of [
+      ["VA-B01", 2],
+      ["VA-R03", 2],
+    ]) {
+      for (const reconnectSessions of [0, 1, 3]) {
+        const total = {
+          "VA-B01": 1 + reconnectSessions + 1,
+          "VA-R03": 1 + reconnectSessions,
+        }[caseId];
+        const result = checkSipPlan(
+          profile,
+          [caseId],
+          {},
+          {
+            [caseId]: {
+              reconnectSessions,
+              sessionDurationsSeconds: Array(total).fill(60),
+            },
+          },
+        );
+        assert.equal(result.ok, false, `${caseId}/${reconnectSessions}`);
+        assert.equal(
+          result.reason,
+          reconnectSessions < base
+            ? "case_session_plan_undercount"
+            : "case_session_plan_exceeds_bound",
+          `${caseId}/${reconnectSessions}`,
+        );
+        assert.equal(result.liveAuthorized, false);
+      }
+    }
+    // B01 + R06 + R03 needs 4 + 6 + 3 = 13 connections: never within eight.
+    assertRefusedNeverAuthorized(
+      checkSipPlan(profile, ["VA-B01", "VA-R06", "VA-R03"]),
+      "session_count_exceeds_envelope",
+      `${profile.provider} 13 connections`,
+    );
+    // Eight connections with their reconnects included remain estimable.
+    const bounded = checkSipPlan(profile, ["VA-B01", "VA-R03"]);
+    assert.equal(bounded.ok, true);
+    assert.equal(bounded.projectedSessions, 7);
+  }
+});
+
+if (!REAL_RESOLVERS) {
+  test("the real Worker resolvers (tsx) agree with every plain-node expectation above", () => {
+    // A child of the test runner must not inherit its context, or it would
+    // run as a nested file and print no report.
+    const inherited = { ...process.env };
+    delete inherited.NODE_TEST_CONTEXT;
+    const child = spawnSync(
+      process.execPath,
+      [
+        "--import",
+        "tsx",
+        "--test",
+        "--test-reporter=tap",
+        fileURLToPath(import.meta.url),
+      ],
+      {
+        env: { ...inherited, SIP_REAL_RESOLVERS: "1" },
+        encoding: "utf8",
+        timeout: 120_000,
+        cwd: fileURLToPath(new URL("../../../../", import.meta.url)),
+      },
+    );
+    assert.equal(child.status, 0, child.stdout + child.stderr);
+    assert.match(child.stdout, /^# pass [1-9]\d*$/mu);
+    assert.match(child.stdout, /^# fail 0$/mu);
+  });
+}

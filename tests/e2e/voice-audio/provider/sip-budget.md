@@ -242,3 +242,19 @@ timeout 60s node node_modules/prettier/bin/prettier.cjs --check tools/voice-d2-l
 2. DTMF：`VOICE_PBX_RECORDING_NOTICE_DIR` 有設即 `unbounded_dtmf_recording_consent`；未設才視為 0 條。
 3. B01 WAV：每個片段須屬該角色（對話＝`utt_b01_01`、確認＝`utt_b01_02`）、整案每片段最多一次、確認連線輸入總長 ≤ 8s，否則 `case_audio_clip_mismatch`／`case_audio_input_exceeds_executable_bound`。
 4. OpenAI 文字：`maxContextTextTokensPerSession` 超過 12000（固定 US$0.05 的依據範圍）即 `budget_unverified`；未改舊費率。
+
+## Codex2 獨審退修（#4877，`c9291ea051`）四項修正
+
+> 本節取代前文中與下列四項衝突的數字：B01 現為 4 條（對話 1 + 重連 2 + 確認 1）、R03 為 3 條、R06 為 6 條、OpenAI R05 為 8 條。舊表中的 2 條／167,130 等為 `be5eb7c086` 之前的結果，僅作歷史對照。`workerMinimumFloorForCase` 與 `classifySipCatalog` 的 86／77／9／15 分類輸出未改。
+
+1. **Worker 實際解析與計價一致**。`preflightSipBudget` 以 Worker 自己的解析器（`worker-profile.ts` 的 `checkWorkerProfileConsistency`、`server/provider-composition.ts` 的 `composeConfirmationTtsProvider`）讀去識別的 `workerConfig.env`，從不讀 `process.env`、不連線：
+   - provider／model／region／protocol 任一 `mismatch`、`VOICE_NATIVE_ROUTE_ENABLED` 或 `VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED` 未開、或未確認欄位不是該 provider 連線後才知道的那一欄（OpenAI 的 region、Gemini 的 protocol）→ `sip_worker_profile_mismatch`。例：OpenAI profile 套 Gemini 設定、`VOICE_NATIVE_GEMINI_MODEL_ID=gemini-live-1.5-flash`、`VOICE_NATIVE_GEMINI_LOCATION=asia-east1`。
+   - 設了 `VOICE_NATIVE_INPUT_TRANSCRIPTION_MODEL`（改變 factory 與確認轉錄、無標價）→ `sip_worker_unpriced_input_transcription`。
+   - 含確認連線的案例（B01、R06、R05）：回讀 TTS 必須實際組成 `productionCapable` 且為 `google_cloud_tts`（即 `cloud_tts_usd_per_million_chars` 所標價者）；`none`、`openai`、不支援、缺專案 → `sip_confirmation_tts_not_priced`。
+   - 設定值只收去識別形式：名稱含 KEY／SECRET／PASSWORD／TOKEN／CREDENTIAL（`_USE_METADATA_TOKEN` 除外）者值只能是空字串或 `<secret>`，否則 `invalid_worker_env`。
+   - 解析器是 TypeScript，純 `node` 載不到時，`preflightSipBudget(request, control, sipControl, deps)` 的第 4 個參數 `deps.workerResolvers` 可注入（程式，不是請求資料，作法同 `native-worker-stage.mjs` 的 `checkWorkerProfileConsistency`）；兩者都沒有就 `sip_worker_resolver_unavailable`，一律拒絕。純 `node` 的測試用注入的替身，並由最後一個測試以 `node --import tsx` 重跑同一檔（`SIP_REAL_RESOLVERS=1`）驗證真解析器。
+2. **scope 摘要語義**。`scope.configSha256` 是 `compose/resource-readback.mjs` 對 `{api_db, asterisk, worker}` 三個程序階段去識別設定的摘要，不是 Worker 單獨的摘要：執行計畫 `workerConfig` 改為 `{ env（worker）, otherStages: { api_db, asterisk } }`，三者合算須等於 `scope.configSha256`，否則 `sip_worker_config_digest_mismatch`。`scope.corpusSha256` 另行獨立綁定：由 `tests/fixtures/voice-audio-e2e/manifest.json` 與各錄音檔實際位元組依 readback 同一公式重算，不符 → `sip_corpus_digest_mismatch`（對調 `seeds/b01-confirm-kokoro.ulaw` 與 `seeds/b01-instant-booking.ulaw` 後摘要由 `e240a1f3…` 變為 `4d61147d…`，被拒）。
+3. **重連上界**。`native-provider-recovery.ts` 的 `BACKOFF_MS = [250, 500]` 且 `attempts` 不重置，每通最多重連 2 次，而 SIP 沒有可核實的截斷策略（#4784 的 `createSessionLimit` 只管 job-runner，不限制 SIP）。因此所有契約案例（B01、R03、R06、R05、R01、A02…）一律 `reconnect.min = max = 2`：填 0、1 → `case_session_plan_undercount`，填 3 → `case_session_plan_exceeds_bound`。B01＋R06＋R03＝4＋6＋3＝13 條、`session_count_exceeds_envelope`；B01＋R03＝7 條與 OpenAI R05 單獨 8 條仍可估價。
+4. **OpenAI 文字邊界**。`estimateBoundedWorkloadBudget` 直接收到 `provider="openai_realtime"` 時，`maxContextTextTokensPerSession` 超過 12000（或非正有限數）→ `budget_unverified`／`openai_text_tokens_exceed_fixed_overhead_range`；12000 以內仍以固定 US$0.05 計。未改 `reserveRunBudget`。
+
+新估價（雙模型，`readonlyProbe: none`，μUSD）：B01 254,010 / 840,250；R03 160,570 / 600,251；R06 421,210 / 1,740,250；OpenAI R05 1,550,250；B01＋R03 390,730 / 1,416,650。`liveAuthorized=false`、`livePasses=0`、`reservable=false`、每次 US$5、累計 US$20、8 條上限均不變。

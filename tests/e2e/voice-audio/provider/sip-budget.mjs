@@ -125,7 +125,7 @@ const STANDARD_ROLES_READONLY = (extra = {}) => ({
     minDurationSeconds: EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
   },
   reconnect: {
-    min: 0,
+    min: 2,
     max: 2,
     minDurationSeconds: EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
   },
@@ -164,7 +164,7 @@ const SIP_CASE_BOUND_CONTRACTS = deepFreeze({
         minDurationSeconds: EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
       },
       reconnect: {
-        min: 0,
+        min: 2,
         max: 2,
         minDurationSeconds: EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
       },
@@ -220,7 +220,7 @@ const SIP_CASE_BOUND_CONTRACTS = deepFreeze({
           EXECUTION_ENVELOPE.vaR06ConversationSessionMaxSeconds,
       },
       reconnect: {
-        min: 1,
+        min: 2,
         max: 2,
         minDurationSeconds:
           EXECUTION_ENVELOPE.vaR06ConversationSessionMaxSeconds,
@@ -256,7 +256,7 @@ const SIP_CASE_BOUND_CONTRACTS = deepFreeze({
         minDurationSeconds: EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
       },
       reconnect: {
-        min: 1,
+        min: 2,
         max: 2,
         minDurationSeconds: EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
       },
@@ -1042,14 +1042,17 @@ const bookingReceiptReuseShape = shape({
   step3AdditionalUsdMicros: nat,
 });
 
-const workerEnvRecord = (value, path) => {
+// Same de-identified form as compose/resource-readback.mjs `stableSettings`:
+// a secret-named setting is only ever `<secret>` (or empty), never a value.
+const SECRET_SETTING_NAME = /KEY|SECRET|PASSWORD|TOKEN|CREDENTIAL/iu;
+const settingsRecord = (maxKeys) => (value, path) => {
   check(
     value !== null && typeof value === "object" && !Array.isArray(value),
     path,
     "invalid_worker_env",
   );
   const keys = Object.keys(value);
-  check(keys.length <= 32, path, "invalid_worker_env");
+  check(keys.length <= maxKeys, path, "invalid_worker_env");
   for (const key of keys) {
     check(/^[A-Z][A-Z0-9_]{0,63}$/u.test(key), path, "invalid_worker_env");
     check(
@@ -1057,8 +1060,148 @@ const workerEnvRecord = (value, path) => {
       path,
       "invalid_worker_env",
     );
+    if (SECRET_SETTING_NAME.test(key) && !key.endsWith("_USE_METADATA_TOKEN")) {
+      check(
+        value[key] === "" || value[key] === "<secret>",
+        path,
+        "invalid_worker_env",
+      );
+    }
   }
 };
+const workerEnvRecord = settingsRecord(32);
+const otherStageSettingsRecord = settingsRecord(256);
+
+// Digest of the whole corpus as compose/resource-readback.mjs `corpusSha256`
+// computes it: the manifest, with every recording's digest taken from the
+// bytes on disk. Null (fail closed) if anything cannot be read.
+const expectedCorpusSha256 = (() => {
+  try {
+    const manifestUrl = new URL(
+      "../../../fixtures/voice-audio-e2e/manifest.json",
+      import.meta.url,
+    );
+    const manifest = structuredClone(audioManifest);
+    if (!manifest.utterances?.length) return null;
+    for (const { original, transcoded } of manifest.utterances) {
+      for (const asset of [original, transcoded]) {
+        asset.sha256 = digestBytes(
+          readFileSync(new URL(asset.location, manifestUrl)),
+        );
+      }
+    }
+    return manifestSha256(manifest);
+  } catch {
+    return null;
+  }
+})();
+
+// The worker's own resolvers, loaded without ever reading process.env. They
+// are TypeScript, so a plain `node` (no loader) cannot load them; then every
+// positive estimate is refused instead of trusting the declared profile.
+async function loadWorkerResolvers() {
+  try {
+    const profile = await import("./worker-profile.ts");
+    const tts =
+      await import("../../../../apps/voice-media-worker/src/server/provider-composition.ts");
+    const pick = (ns, name) =>
+      typeof ns[name] === "function" ? ns[name] : ns.default?.[name];
+    const checkWorkerProfileConsistency = pick(
+      profile,
+      "checkWorkerProfileConsistency",
+    );
+    const composeConfirmationTtsProvider = pick(
+      tts,
+      "composeConfirmationTtsProvider",
+    );
+    if (
+      typeof checkWorkerProfileConsistency !== "function" ||
+      typeof composeConfirmationTtsProvider !== "function"
+    ) {
+      return null;
+    }
+    return { checkWorkerProfileConsistency, composeConfirmationTtsProvider };
+  } catch {
+    return null;
+  }
+}
+const defaultWorkerResolvers = await loadWorkerResolvers();
+
+// The resolvers are code, never request data: a caller (a test under a plain
+// `node` that cannot load TypeScript) may pass its own through `deps`, the
+// same way native-worker-stage.mjs takes `checkWorkerProfileConsistency`.
+function resolversFrom(deps) {
+  const injected = deps?.workerResolvers;
+  if (
+    injected &&
+    typeof injected.checkWorkerProfileConsistency === "function" &&
+    typeof injected.composeConfirmationTtsProvider === "function"
+  ) {
+    return injected;
+  }
+  return defaultWorkerResolvers;
+}
+
+// What the worker would really compose from the bound settings, against what
+// the run claims. Mirrors native-worker-stage.mjs `checkSettings`.
+const KNOWN_AFTER_CONNECTING = Object.freeze({
+  openai_realtime: "region",
+  gemini_live: "protocol",
+});
+function workerRuntimeProblem(workerResolvers, scope, env) {
+  if (!workerResolvers) return "sip_worker_resolver_unavailable";
+  let result;
+  try {
+    result = workerResolvers.checkWorkerProfileConsistency(
+      {
+        provider: scope.provider,
+        model: scope.model,
+        region: scope.region,
+        protocol: scope.protocol,
+      },
+      { ...env },
+    );
+  } catch {
+    return "sip_worker_profile_mismatch";
+  }
+  const fieldsWith = (status) =>
+    Object.keys(result.fields).filter(
+      (name) => result.fields[name].status === status,
+    );
+  if (
+    fieldsWith("mismatch").length > 0 ||
+    !result.routeEnabled ||
+    !result.hostedTransportConfigured ||
+    !fieldsWith("unconfirmed").every(
+      (name) => name === KNOWN_AFTER_CONNECTING[scope.provider],
+    )
+  ) {
+    return "sip_worker_profile_mismatch";
+  }
+  // An unpriced input-transcription model changes what the factory does and
+  // what the confirmation transcript costs.
+  if (env.VOICE_NATIVE_INPUT_TRANSCRIPTION_MODEL?.trim()) {
+    return "sip_worker_unpriced_input_transcription";
+  }
+  return null;
+}
+
+// Readback TTS the budget prices ($/1M chars of Google Cloud TTS). Any other
+// composition (none, OpenAI TTS, unsupported) is unpriced or cannot speak.
+function confirmationTtsProblem(workerResolvers, env) {
+  if (!workerResolvers) return "sip_worker_resolver_unavailable";
+  try {
+    const tts = workerResolvers.composeConfirmationTtsProvider({
+      env: { ...env },
+    });
+    return tts.productionCapable === true &&
+      tts.providerName === "google_cloud_tts"
+      ? null
+      : "sip_confirmation_tts_not_priced";
+  } catch {
+    return "sip_confirmation_tts_not_priced";
+  }
+}
 
 // Worker policy derived only from the controller-bound worker env, which must
 // hash to the run's scope.configSha256. Mirrors r05ReservationGap
@@ -1147,7 +1290,13 @@ const sipExecutionPlanShape = shape({
     jobVcpu: integer(1, 16),
     jobMemoryGib: integer(1, 64),
   }),
-  workerConfig: shape({ env: workerEnvRecord }),
+  workerConfig: shape({
+    env: workerEnvRecord,
+    otherStages: shape({
+      api_db: otherStageSettingsRecord,
+      asterisk: otherStageSettingsRecord,
+    }),
+  }),
   readonlyProbe: shape({
     mode: oneOf("none", "separate_probe"),
     sessions: integer(0, 1),
@@ -1687,7 +1836,7 @@ function verifySipControlBinding(request, control, sipControl) {
   };
 }
 
-function evaluateIndependentSipPlan(request, governance, binding) {
+function evaluateIndependentSipPlan(request, governance, binding, deps) {
   const {
     executionPlan,
     bindingReceipt,
@@ -1742,8 +1891,31 @@ function evaluateIndependentSipPlan(request, governance, binding) {
     });
   }
 
-  if (manifestSha256(executionPlan.workerConfig.env) !== scope.configSha256) {
+  // scope.configSha256 is the readback's digest of all three process stages
+  // (compose/resource-readback.mjs), not of the Worker alone.
+  if (
+    manifestSha256({
+      api_db: executionPlan.workerConfig.otherStages.api_db,
+      asterisk: executionPlan.workerConfig.otherStages.asterisk,
+      worker: executionPlan.workerConfig.env,
+    }) !== scope.configSha256
+  ) {
     return refuse("sip_worker_config_digest_mismatch", { runSha256 });
+  }
+  if (
+    expectedCorpusSha256 === null ||
+    scope.corpusSha256 !== expectedCorpusSha256
+  ) {
+    return refuse("sip_corpus_digest_mismatch", { runSha256 });
+  }
+  const workerResolvers = resolversFrom(deps);
+  const runtimeProblem = workerRuntimeProblem(
+    workerResolvers,
+    scope,
+    executionPlan.workerConfig.env,
+  );
+  if (runtimeProblem) {
+    return refuse(runtimeProblem, { runSha256 });
   }
   const workerPolicy = workerConfigPolicy(executionPlan.workerConfig.env);
 
@@ -1809,6 +1981,15 @@ function evaluateIndependentSipPlan(request, governance, binding) {
         runSha256,
         caseId,
       });
+    }
+    if (contract.roles.confirmation_or_transcription.min > 0) {
+      const ttsProblem = confirmationTtsProblem(
+        workerResolvers,
+        executionPlan.workerConfig.env,
+      );
+      if (ttsProblem) {
+        return refuse(ttsProblem, { runSha256, caseId });
+      }
     }
 
     // Prepared and Geo quotas.
@@ -2319,12 +2500,12 @@ export function inspectSipWithReadonlyProbe(request, control) {
 // and priced against an independent controller-bound SIP execution plan while
 // preserving every D2 governance, ledger, cap, and authorization rule.
 // Always returns liveAuthorized: false, livePasses: 0, reservable: false.
-export function preflightSipBudget(request, control, sipControl) {
+export function preflightSipBudget(request, control, sipControl, deps) {
   const governance = verifyD2GovernanceForSip(request, control);
   if (!governance.ok) return governance;
 
   const binding = verifySipControlBinding(request, control, sipControl);
   if (!binding.ok) return refuse(binding.reason);
 
-  return evaluateIndependentSipPlan(request, governance, binding);
+  return evaluateIndependentSipPlan(request, governance, binding, deps);
 }
