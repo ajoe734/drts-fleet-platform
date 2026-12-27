@@ -816,22 +816,22 @@ describe("what the caller asks for next to the stops is always read", () => {
       { passenger_instructions: "請只停在北門。\n南門施工；禁止停車。" },
       "，接送指示：請只停在北門，南門施工，禁止停車",
     ],
-    ["a number of bags", { luggage_count: 2 }, "，標準尺寸行李 2 件"],
+    ["a number of bags", { luggage_count: 2 }, "，標準行李 2 件"],
     [
       "bags of the standard size",
       { luggage_count: 2, luggage_size: "standard" },
-      "，標準尺寸行李 2 件",
+      "，標準行李 2 件",
     ],
     [
       "oversized bags",
       { luggage_count: 1, luggage_size: "oversized" },
-      "，超規尺寸行李 1 件",
+      "，超規行李 1 件",
     ],
     [
       // The order would say this too, so the caller can correct it.
       "a size without a number",
       { luggage_size: "oversized" },
-      "，超規尺寸行李 0 件",
+      "，超規行李 0 件",
     ],
     ["no bags", { luggage_count: 0, luggage_size: "standard" }, ""],
     [
@@ -841,7 +841,7 @@ describe("what the caller asks for next to the stops is always read", () => {
         luggage_count: 2,
         passenger_instructions: "請停北門",
       },
-      "，需求 wheelchair，標準尺寸行李 2 件，接送指示：請停北門",
+      "，需求 wheelchair，標準行李 2 件，接送指示：請停北門",
     ],
   ])("%s", async (_, over, conditions) => {
     const { readback, proposals } = await book(trip(), over);
@@ -880,7 +880,7 @@ describe("what the caller asks for next to the stops is always read", () => {
               },
             );
             const spoken = "timing" in when ? "" : FARE;
-            const conditions = `乘客 1 位${"luggage_count" in bags ? "，超規尺寸行李 2 件" : ""}${passenger_instructions ? `，接送指示：${passenger_instructions}` : ""}${spoken}。`;
+            const conditions = `乘客 1 位${"luggage_count" in bags ? "，超規行李 2 件" : ""}${passenger_instructions ? `，接送指示：${passenger_instructions}` : ""}${spoken}。`;
             const stop = `${PICKUP}${note && note !== LOOKS ? `（乘客描述：${note}）` : ""}`;
             if (result.outcome === "ok") {
               expect(estimateReadbackMs(readback)).toBeLessThanOrEqual(

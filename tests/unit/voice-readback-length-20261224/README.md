@@ -77,12 +77,13 @@
 | 參數                                        | 覆誦（完整與精簡相同）                                         |
 | ------------------------------------------- | -------------------------------------------------------------- |
 | `passenger_instructions`                    | 「，接送指示：請只停在北門，南門施工禁止停車」。整段唸，不縮短 |
-| `luggage_count`、`luggage_size`             | 「，標準尺寸行李 2 件」「，超規尺寸行李 1 件」                 |
+| `luggage_count`、`luggage_size`             | 「，標準行李 2 件」「，超規行李 1 件」                         |
 | 行李 0 件且為標準尺寸                       | 不唸。沒有指定時訂單也是這樣，B01 四組因此不變                 |
-| 只指定超規尺寸，沒有件數                    | 「，超規尺寸行李 0 件」。訂單會這樣存，唸出來才能更正          |
+| 只指定超規尺寸，沒有件數                    | 「，超規行李 0 件」。訂單會這樣存，唸出來才能更正              |
 | `passenger_instructions` 與某一站的描述相同 | 只在該站唸一次，且那段描述不可省略（穿著也一樣）               |
 
 指示與站點描述不一致時（描述說南門，指示說只停北門），兩者都唸，由來電者判斷。程式不從字面猜測是否矛盾，也不替來電者選。
+行李只用一個短句，因為 VA-B02 的預約覆誦要在完整措辭內唸完時間與兩件行李，多說「尺寸」二字就超過 26 秒。
 放不下就回 `readback_too_long`，提示縮短地點描述或接送指示。指示不必重選地點就能改短，所以建議的下一步先列原工具。
 
 ### 3. 改單、取消、客服案件、回撥
@@ -223,7 +224,10 @@ VCS-JOURNEYQA-001-DEV-10。VA-B01 要求覆誦「預估費率與條件」，舊�
 | 1. 沒提費率的摘要，寫入前已查到政策失效仍建單 | `fareRefusal` 先判斷 `withdrawn`；`executeConfirmedProposalEffect` | 建 1 單，或拋出例外且舊確認可重播 → 轉人工、立即作廢、留下失敗紀錄、不能重播、0 單       | PG「a summary without the fare, and the price %s」維持固定價與改為跳表各 7 項，含確認途中到期；「does not keep a promise whose policy ends during the answer」為已說跳表的對照             |
 | 1 的反例                                      | 同上                                                               | 寫入前最後一次讀取失敗 → 整筆復原，原確認仍可作答，不當成失效                            | PG「keeps the question open when the last check cannot be read」。改價但沒有失效仍回 `PROPOSAL_EXPIRED`，穩定跳表仍建 1 單，都是原有測試                                                   |
 | 2. 接送指示與行李寫進訂單，覆誦沒有唸         | `handlePrepareBooking` 的 `conditions`；`sayInstructions`          | 與沒有條件的摘要完全相同 → 完整與精簡都唸，放不下就 `readback_too_long`、0 提案、0 單    | PG「books a ride with %s…」比對摘要與訂單並有拒絕對照、「reads an instruction that differs…」、「stores no order when the instruction…」；offline「what the caller asks for…」含 48 種組合 |
-| 2. 只改接送指示時，摘要沒有內容               | `handlePrepareBookingChange`                                       | 「修改訂單 [代號]：。」 → 「接送指示改為 …」。行李尺寸改唸「標準／超規」，不再唸英文代碼 | PG「changes the instruction only as the caller heard it」確認與拒絕各 1 項；offline「names the new instruction…」                                                                          |
+| 2. 只改接送指示時，摘要沒有內容               | `handlePrepareBookingChange`                                       | 「修改訂單 [代號]：。」 → 「接送指示改為 …」。行李尺寸改唸「標準／超規」，不再唸英文代碼 | PG「changes the instruction only as the caller heard it」確認與拒絕各 1 項；offline「names the new instruction…」；`r03-qualification` 對契約允許的 9 種改單欄位逐一核對覆誦               |
+
+- `r03-qualification` 的「multi-fleet authorization rejects at confirmation…」原本在準備前就改授權，這種摘要現在不會播放，所以把授權改到
+  播放之後，原斷言不變。準備前就改授權的情形另成一項，斷言不播放、作廢、0 單。
 
 ## 26 秒怎麼來的
 

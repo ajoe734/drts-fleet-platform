@@ -821,7 +821,7 @@ for (const [name, over, said] of [
   [
     "luggage",
     { luggage_count: 2, luggage_size: "standard" },
-    "，標準尺寸行李 2 件",
+    "，標準行李 2 件",
   ],
 ])
   test("formal proposal with " + name + " is never confirmed", async (t) => {

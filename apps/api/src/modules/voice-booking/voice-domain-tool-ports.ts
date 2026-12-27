@@ -4734,7 +4734,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       [
         needs.length > 0 && `，需求 ${sayNeeds(needs, brief)}`,
         (luggageCount > 0 || luggageSize !== "standard") &&
-          `，${LUGGAGE_SIZES[luggageSize]}尺寸行李 ${luggageCount} 件`,
+          `，${LUGGAGE_SIZES[luggageSize]}行李 ${luggageCount} 件`,
         instructions && !repeated && `，接送指示：${instructions}`,
       ]
         .filter(Boolean)

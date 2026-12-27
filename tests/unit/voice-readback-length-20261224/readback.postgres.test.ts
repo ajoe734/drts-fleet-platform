@@ -1096,12 +1096,7 @@ describe.skipIf(!connectionString)(
         `，接送指示：${NORTH}`,
         { notes: NORTH, luggageCount: 0 },
       ],
-      [
-        "luggage",
-        BAGS,
-        "，標準尺寸行李 2 件",
-        { notes: null, luggageCount: 2 },
-      ],
+      ["luggage", BAGS, "，標準行李 2 件", { notes: null, luggageCount: 2 }],
     ] as const)(
       "books a ride with %s that the caller heard",
       async (_, over, said, saved) => {
@@ -1135,7 +1130,7 @@ describe.skipIf(!connectionString)(
       );
       const { heard, proposalRef, id } = await present(c, prepared);
       expect(heard).toBe(
-        `即時叫車，上車 ${B01.pickup}（乘客描述：請在南門等我），下車 ${B01.dropoff}，乘客 1 位，標準尺寸行李 2 件，接送指示：${NORTH}${FARE}請問正確嗎？`,
+        `即時叫車，上車 ${B01.pickup}（乘客描述：請在南門等我），下車 ${B01.dropoff}，乘客 1 位，標準行李 2 件，接送指示：${NORTH}${FARE}請問正確嗎？`,
       );
       const made = await c.answer(proposalRef, id, "confirm");
       expect(made.outcome, JSON.stringify(made)).toBe("ok");
