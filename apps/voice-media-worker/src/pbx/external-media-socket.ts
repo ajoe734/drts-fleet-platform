@@ -178,6 +178,10 @@ export class ExternalMediaSocket {
         this.paused = false;
         this.flushQueue();
         return;
+      case "dtmf_end":
+        // Only ARI ChannelDtmfReceived on the admitted carrier can supply
+        // input. This copy leaves playback and flow control untouched.
+        return;
       case "media_buffering_completed":
         if (
           this.sessionId === result.sessionId &&
