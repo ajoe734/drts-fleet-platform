@@ -8,19 +8,19 @@
 
 ## 鎖定版本與不可變邊界
 
-| 項目                              | 鎖定值                                                                                                                                                   |
-| --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `pricingVersion`                  | `2026-12-12.conservative-upper-bound.v1`                                                                                                                 |
-| `pricingSha256`                   | `57ba28ce3b64635e391a806e048fee68faca402ee55ff41c73290da031a2817b`                                                                                       |
-| `sipBudgetSpecVersion` / `specId` | `3` / `voice-sip-budget-v3`                                                                                                                              |
-| `sipBudgetSpecSha256`             | `3b4509bf328e334eae1aee9ef77f9fb66f89da46c730fe581237ca6530e3950f`                                                                                       |
-| `audioManifestSha256`             | `dfd34e4b01f642d9441a0149d9f45a5f3796662b36845c521100a8c69c9f8bff`                                                                                       |
-| `fixtureSha256`（凍結 86 案）     | `2001833b94e5261a6da3b3fdd8682c2d21356dee948f71dc9ebbb940d2664ec5`                                                                                       |
-| `PRICED_JOB_REGION`               | `us-central1`                                                                                                                                            |
-| 鎖定 profile                      | `gemini_live` / `gemini-live-2.5-flash-native-audio` / `v1beta1` / `us-central1`；`openai_realtime` / `gpt-realtime` / `ga` / `us-central1`              |
-| 單次上限 / 累計上限 / 連線上限    | US$5（`5,000,000 μUSD`） / US$20（`20,000,000 μUSD`） / 8 條（`maxTotalProviderSessions = 8`）                                                           |
-| 運算與語音包絡                    | Cloud Run Job 900s × 1 vCPU × 1 GiB（`23,850 μUSD`）；單一單位輸入 20s / 輸出 30s；TTS 400 字元/案（`6,400 μUSD`）；標準連線 60s；`VA-R06` 兩段對話 120s |
-| 舊計算器 2,040 筆雜湊             | `2040 20f4a3e8a7a2849797b902531c77e5209f84ef415e4af83c955e4b19237bab2e`（重構後完全一致）                                                                |
+| 項目                              | 鎖定值                                                                                                                                                                             |
+| --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pricingVersion`                  | `2026-12-12.conservative-upper-bound.v1`                                                                                                                                           |
+| `pricingSha256`                   | `57ba28ce3b64635e391a806e048fee68faca402ee55ff41c73290da031a2817b`                                                                                                                 |
+| `sipBudgetSpecVersion` / `specId` | `3` / `voice-sip-budget-v3`                                                                                                                                                        |
+| `sipBudgetSpecSha256`             | `e9371736e645a93ef0967f6414bb5407bf03a195b87c69d86f2d576c6cfdcb0a`                                                                                                                 |
+| `audioManifestSha256`             | `dfd34e4b01f642d9441a0149d9f45a5f3796662b36845c521100a8c69c9f8bff`                                                                                                                 |
+| `fixtureSha256`（凍結 86 案）     | `2001833b94e5261a6da3b3fdd8682c2d21356dee948f71dc9ebbb940d2664ec5`                                                                                                                 |
+| `PRICED_JOB_REGION`               | `us-central1`                                                                                                                                                                      |
+| 鎖定 profile                      | `gemini_live` / `gemini-live-2.5-flash-native-audio` / `v1beta1` / `us-central1`；`openai_realtime` / `gpt-realtime` / `ga` / `us-central1`                                        |
+| 單次上限 / 累計上限 / 連線上限    | US$5（`5,000,000 μUSD`） / US$20（`20,000,000 μUSD`） / 8 條（`maxTotalProviderSessions = 8`）                                                                                     |
+| 運算與語音包絡                    | Cloud Run Job 900s × 1 vCPU × 1 GiB（`23,850 μUSD`）；單一單位輸入 20s / SIP 輸出 60s（整段連線，不採 30s）；TTS 400 字元/案（`6,400 μUSD`）；標準連線 60s；`VA-R06` 兩段對話 120s |
+| 舊計算器 2,040 筆雜湊             | `2040 20f4a3e8a7a2849797b902531c77e5209f84ef415e4af83c955e4b19237bab2e`（重構後完全一致）                                                                                          |
 
 - 不修改 `cases-86.json`、#3885/#4072 分母、#3752 run 輸入與原八案授權範圍、或 `preflightProvider` / `preflightApprovedD2` / `inspectSipWithReadonlyProbe` 既有放行與拒絕行為（對 `VA-A01`、`VA-B06`、`VA-B01`、`VA-C07`、`VA-G08`、`VA-G11` 等維持拒絕）。
 - `tools/voice-d2-live-provider/budget-and-privacy.mjs` 抽取共用純函式 `computeJobComputeUsd`、`computeProviderUnitUsd`、`computeTtsUsd` 並新增 `estimateBoundedWorkloadBudget`（共用 `roundUsd = Math.ceil(amount * 1e6) / 1e6`，不改 `reserveRunBudget` 行為）。
@@ -267,7 +267,7 @@ timeout 60s node node_modules/prettier/bin/prettier.cjs --check tools/voice-d2-l
 2. **L02 探測計入重連**。探測（`VA-L02`，`search_service_knowledge`）沒有事前截斷，Worker 最多重連 2 次（`native-provider-recovery.ts`），故 `separate_probe` 以 3 條連線計價（`probe.sessions = probeSessions = 3`，各 60s），`readonlyProbePolicy.probeSessions = 3`、`composeReadonlyCanary.maxReconnects = 2`。宣告 1 條 → `invalid_sip_controller_binding`；B01＋R03＋探測 = 10 條 → `session_count_exceeds_envelope`（以前誤算 8 條通過）；B01＋探測 = 7 條仍可估；無探測的 B01＋R03（7 條）維持可估。
 3. **SIP 靜音計入輸入**。UA 在整通電話中持續送框（`scenario/ua_caller.py`、`sip-ua-spike/caller.py`），Worker 轉給 provider，所以每個 60 秒單位的輸入以 60s 計（`max(宣告, 60)`），不再只計 WAV 的 20s；探測同。套用所有案例，不另設未證明上界的路徑。
 4. **新計算器鎖定費率**。`estimateBoundedWorkloadBudget` 只接受與 `CONSERVATIVE_PRICING_SCHEDULE` 逐欄相同的 `pricing`；任何自訂費率、提高的 `gemini_live_max_context_text_tokens_per_session` 或歸零的 OpenAI 文字固定費 → `budget_unverified`／`pricing_schedule_not_locked`。`reserveRunBudget` 未改。
-5. **同 SHA 證據重產**：`sipBudgetSpecSha256 = 3b4509bf…950f`，`classification-86.json`、`verification-summary.json`、`checksums.sha256` 依此 SHA 重產。
+5. **同 SHA 證據重產**：`sipBudgetSpecSha256 = e9371736…cb0a`，`classification-86.json`、`verification-summary.json`、`checksums.sha256` 依此 SHA 重產。
 
 新估價（雙模型，μUSD；括號為連線數）：
 
@@ -280,3 +280,13 @@ timeout 60s node node_modules/prettier/bin/prettier.cjs --check tools/voice-d2-l
 | `VA-B01`＋`VA-R03` |                        417,610（7） |                                 拒絕（10） | 1,696,650（7） |       拒絕（10） |
 
 `liveAuthorized=false`、`livePasses=0`、`reservable=false`、每次 US$5、累計 US$20、8 條上限不變。
+
+## Codex2 #4877 Round 7 退修兩項（ec302e2afe → 本輪）
+
+| 項目                           | 重現                                                                                                                                               | 修正                                                                                                                                                                                                                                                   |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 正式 Worker 三階段讀回無法估價 | stage 先拒呼叫者的 `VOICE_NATIVE_OBSERVER_KEY/PORT`，再自行加入；讀回含遮罩 KEY 與 PORT，舊檢查一律視為轉向，雙模型 R03 皆 `sip_worker_redirected` | `workerRuntimeProblem` 只接受 stage 形狀：兩欄同在、KEY 為 `<secret>`、PORT 為 1–65535 數字；其餘單欄、未遮罩、非數字、`VOICE_NATIVE_REALTIME_URL` 等轉向仍拒；刪欄位則 `sip_worker_config_digest_mismatch`。資源解析時排除這兩欄，digest 仍綁完整讀回 |
+| SIP 輸出 30s 無執行依據        | 三條 wire 各送超量輸出，Worker 全轉送（93s > 90s）                                                                                                 | SIP 輸出每單位改計整段連線 60s（`max(30, 60)`），規格預設與探測同；宣稱 30s 的案例計畫回 `budget_unverified`。US$5 上限下 B01/R03/R06 仍可估，R05 依新價另計                                                                                           |
+
+- 新 `sipBudgetSpecSha256 = e9371736e645a93ef0967f6414bb5407bf03a195b87c69d86f2d576c6cfdcb0a`；`preflight.mjs` 與舊流程未改。
+- 新增回歸：`preflight-sip-budget.test.mjs` 末兩案（stage 欄位可估／偽造拒絕／刪欄 digest 漂移；30s 宣稱被拒），價格期望依 60s 輸出更新。

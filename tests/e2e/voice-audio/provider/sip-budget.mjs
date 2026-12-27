@@ -586,8 +586,10 @@ export const SIP_BUDGET_SPEC = deepFreeze({
     maxWorkerReconnects: 2,
     audioInputMaxSecondsPerUnit:
       EXECUTION_ENVELOPE.perCaseSyntheticCallerAudioMaxSeconds,
-    audioOutputMaxSecondsPerUnit:
+    audioOutputMaxSecondsPerUnit: Math.max(
       EXECUTION_ENVELOPE.perCaseProviderOutputAudioMaxSeconds,
+      EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
+    ),
     maxContextTextTokensPerSession:
       CONSERVATIVE_PRICING_SCHEDULE.gemini_live_max_context_text_tokens_per_session,
     ttsCharsPerCase: CONSERVATIVE_PRICING_SCHEDULE.cloud_tts_max_chars_per_case,
@@ -1185,6 +1187,24 @@ function resolversFrom(deps) {
 
 // What the worker would really compose from the bound settings, against what
 // the run claims. Mirrors native-worker-stage.mjs `checkSettings`.
+function stageObserverFieldsOk(env) {
+  const key = Object.hasOwn(env, OBSERVER_ENV.key);
+  const port = Object.hasOwn(env, OBSERVER_ENV.port);
+  if (!key && !port) return true;
+  return (
+    key &&
+    port &&
+    env[OBSERVER_ENV.key] === "<secret>" &&
+    /^[1-9][0-9]{0,4}$/u.test(String(env[OBSERVER_ENV.port])) &&
+    Number(env[OBSERVER_ENV.port]) <= 65535
+  );
+}
+function withoutStageObserver(env) {
+  const copy = { ...env };
+  delete copy[OBSERVER_ENV.key];
+  delete copy[OBSERVER_ENV.port];
+  return copy;
+}
 const KNOWN_AFTER_CONNECTING = Object.freeze({
   openai_realtime: "region",
   gemini_live: "protocol",
@@ -1192,12 +1212,14 @@ const KNOWN_AFTER_CONNECTING = Object.freeze({
 function workerRuntimeProblem(workerResolvers, scope, env) {
   // Settings that put a double, a proxy or other code between main() and the
   // provider (native-worker-stage.mjs checkSettings): the stage refuses them.
-  if (
-    redirectsIn(env).length > 0 ||
-    Object.values(OBSERVER_ENV).some((name) => Object.hasOwn(env, name))
-  ) {
+  // The formal stage adds exactly VOICE_NATIVE_OBSERVER_KEY (masked) and
+  // VOICE_NATIVE_OBSERVER_PORT to a start-up env it checked to be free of both
+  // (compose/native-worker-stage.mjs), so the read-back shows them in that
+  // shape only. Any other shape is a caller-supplied observer field.
+  if (redirectsIn(env).length > 0 || !stageObserverFieldsOk(env)) {
     return "sip_worker_redirected";
   }
+  env = withoutStageObserver(env);
   if (!workerResolvers) return "sip_worker_resolver_unavailable";
   let result;
   try {
@@ -1569,8 +1591,10 @@ function buildReferenceBreakdown(caseId, provider, durations) {
     ...sessionDecomposition(caseId, provider, durations),
     audioInputMaxSecondsPerUnit:
       EXECUTION_ENVELOPE.perCaseSyntheticCallerAudioMaxSeconds,
-    audioOutputMaxSecondsPerUnit:
+    audioOutputMaxSecondsPerUnit: Math.max(
       EXECUTION_ENVELOPE.perCaseProviderOutputAudioMaxSeconds,
+      EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
+    ),
     ttsMaxChars: CONSERVATIVE_PRICING_SCHEDULE.cloud_tts_max_chars_per_case,
     jobComputeSeconds: EXECUTION_ENVELOPE.taskTimeoutSeconds,
     jobVcpu: 1,
@@ -1969,7 +1993,13 @@ function evaluateIndependentSipPlan(request, governance, binding, deps) {
   const workerPolicy = workerConfigPolicy(executionPlan.workerConfig.env);
 
   const baseAudioIn = EXECUTION_ENVELOPE.perCaseSyntheticCallerAudioMaxSeconds;
-  const baseAudioOut = EXECUTION_ENVELOPE.perCaseProviderOutputAudioMaxSeconds;
+  // Nothing on the SIP path truncates provider output (the Worker forwards the
+  // whole stream; measured 31 s per 60 s wire against a 30 s assumption), so the
+  // only enforceable ceiling is the session's wall clock: price the full unit.
+  const baseAudioOut = Math.max(
+    EXECUTION_ENVELOPE.perCaseProviderOutputAudioMaxSeconds,
+    EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
+  );
   const baseTextTokens =
     CONSERVATIVE_PRICING_SCHEDULE.gemini_live_max_context_text_tokens_per_session;
   const baseTtsChars =

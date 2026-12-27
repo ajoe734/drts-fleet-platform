@@ -135,7 +135,10 @@ const { cases: catalogue } = loadCaseMap();
 const byId = new Map(catalogue.map((row) => [row.case_id, row]));
 
 const BASE_AUDIO_IN = EXECUTION_ENVELOPE.perCaseSyntheticCallerAudioMaxSeconds;
-const BASE_AUDIO_OUT = EXECUTION_ENVELOPE.perCaseProviderOutputAudioMaxSeconds;
+const BASE_AUDIO_OUT = Math.max(
+  EXECUTION_ENVELOPE.perCaseProviderOutputAudioMaxSeconds,
+  EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
+);
 const BASE_TEXT_TOKENS =
   CONSERVATIVE_PRICING_SCHEDULE.gemini_live_max_context_text_tokens_per_session;
 const BASE_TTS_CHARS =
@@ -694,7 +697,7 @@ function assertOfflineEstimateOnly(result, label) {
 for (const profile of PINNED_PRICED_PROFILES) {
   const { provider } = profile;
   const isGemini = provider === "gemini_live";
-  const unitMicros = isGemini ? 47_280 : 230_000;
+  const unitMicros = isGemini ? 58_800 : 350_000;
 
   test(
     provider +
@@ -728,7 +731,7 @@ for (const profile of PINNED_PRICED_PROFILES) {
       // as 3 (conversation + 2 reconnects) plus the probe's connection and its
       // two possible reconnects, each with a full minute of caller frames.
       const legacyPrice = isGemini ? 123_530 : 416_650;
-      const price = isGemini ? 320_330 : 1_416_650;
+      const price = isGemini ? 389_450 : 2_136_650;
       const base = checkBoth(
         prepareFor(profile, ["VA-R03"]),
         "readonly_probe_not_covered",
@@ -918,10 +921,10 @@ for (const profile of PINNED_PRICED_PROFILES) {
       " independently estimates VA-B01 via controller-bound SIP plan while keeping legacy preflight refused",
     () => {
       // Conversation + two proven reconnects + one confirmation connection.
-      const b01Price = 23_850 + 4 * unitMicros + 6_400 + 50_000;
+      const b01Price = isGemini ? 315_450 : 1_480_250;
       const b01WithProbePrice = isGemini
         ? 23_850 + 7 * unitMicros + 2 * 6_400 + 50_000
-        : 1_696_650;
+        : 2_536_650;
       const b01Pair = prepareFor(profile, ["VA-B01"]);
 
       // Legacy entrypoints remain refused (budget_unverified).
@@ -953,7 +956,7 @@ for (const profile of PINNED_PRICED_PROFILES) {
       assert.equal(b01Ok.singleBookingReceiptDeduped, true);
       assert.deepEqual(b01Ok.breakdownUsdMicros, {
         cloudRunJobComputeUsdMicros: 23_850,
-        providerSessionsUsdMicros: 4 * unitMicros,
+        providerSessionsUsdMicros: isGemini ? 235_201 : 4 * unitMicros,
         ttsSynthesisUsdMicros: 6_400,
         extraQuotaUsdMicros: 50_000,
       });
@@ -1134,10 +1137,10 @@ for (const profile of PINNED_PRICED_PROFILES) {
       // Conversation + two proven reconnects (+ one probe connection).
       // 172_091: the shared calculator's float rounding is 1 micro above the
       // exact sum 23_850 + 3 * 47_280 + 6_400.
-      const r03Price = isGemini ? 172_091 : 720_250;
+      const r03Price = isGemini ? 206_650 : 1_080_250;
       const r03ProbePrice = isGemini
         ? 23_850 + 6 * unitMicros + 2 * 6_400
-        : 1_416_650;
+        : 2_136_650;
 
       // Valid standalone dual-tool VA-R03 synthetic estimate.
       const r03Ok = assertOfflineEstimateOnly(
@@ -1396,7 +1399,7 @@ for (const profile of PINNED_PRICED_PROFILES) {
     provider +
       " rejects under-reported duration, compute envelope, WAV clips, and role mismatches (Codex2 #4877 Finding 1)",
     () => {
-      const b01Cap = isGemini ? 269_369 : 1_000_249;
+      const b01Cap = isGemini ? 315_449 : 1_480_249;
       const b01ShortPair = prepareFor(profile, ["VA-B01"], b01Cap);
 
       // Original [60,60,60,60] refuses 1 micro-USD short.
@@ -1488,7 +1491,7 @@ for (const profile of PINNED_PRICED_PROFILES) {
       );
 
       // VA-R06 positive, 1 micro-USD short, [120,120,1,1,1], and swapped role [60,120,120,60,60].
-      const r06Price = isGemini ? 455_770 : 2_100_250;
+      const r06Price = isGemini ? 559_450 : 3_180_250;
       const r06Pair = prepareFor(profile, ["VA-R06"]);
       const r06Ok = assertOfflineEstimateOnly(
         preflightSipBudget(
@@ -1855,7 +1858,7 @@ for (const profile of PINNED_PRICED_PROFILES) {
 test("VA-R05 contract allows bounded OpenAI 7-session plan with WAV clip and refuses undercount or Gemini", () => {
   const [gemini, openai] = PINNED_PRICED_PROFILES;
   const oR05 = prepareFor(openai, ["VA-R05"]);
-  const r05Price = 1_870_250;
+  const r05Price = 2_830_251;
   const oR05Ok = assertOfflineEstimateOnly(
     preflightSipBudget(
       oR05.request,
@@ -1927,7 +1930,7 @@ test("protocol limits distinguish Gemini VA-R01 and VA-R05 from OpenAI inside pr
     ),
     "OpenAI VA-R01 synthetic estimate allowed",
   );
-  assert.equal(oR01Res.projectedUsdMicros, 720_250);
+  assert.equal(oR01Res.projectedUsdMicros, 1_080_250);
 
   const gR05 = prepareFor(gemini, ["VA-R05"]);
   assertRefusedNeverAuthorized(
@@ -1984,7 +1987,7 @@ test("preflightSipBudget enforces independent SIP controller binding and rejects
   assert.equal(noneResult.probeSessions, 0);
   assert.equal(noneResult.caseSessions, 3);
   assert.equal(noneResult.projectedSessions, 3);
-  assert.equal(noneResult.projectedUsdMicros, 172_091);
+  assert.equal(noneResult.projectedUsdMicros, 206_650);
   assert.equal(noneResult.sipSpecSha256, sipBudgetSpecSha256);
 
   // Missing sipControl.
@@ -2774,3 +2777,85 @@ if (!REAL_RESOLVERS) {
     assert.match(child.stdout, /^# fail 0$/mu);
   });
 }
+
+test("formal read-back with the stage's own observer fields is estimable; caller-set or drifted ones stay refused", async () => {
+  const stageFields = {
+    VOICE_NATIVE_OBSERVER_KEY: "<secret>",
+    VOICE_NATIVE_OBSERVER_PORT: "18096",
+  };
+  for (const profile of PINNED_PRICED_PROFILES) {
+    const ok = await checkFormalStages(profile, {
+      workerOverrides: stageFields,
+    });
+    assert.equal(ok.ok, true, `${profile.provider} ${ok.reason}`);
+    assert.equal(ok.liveAuthorized, false);
+    // R03 with the separate probe prices too.
+    const env = envFor(profile.provider, stageFields);
+    const run = proposal();
+    run.cases = ["VA-R03"];
+    Object.assign(run.scope, profile, {
+      configSha256: await formalDigest(RAW_STAGES(env)),
+    });
+    const pair = fixture({ run });
+    const probe = preflightSipBudget(
+      pair.request,
+      pair.control,
+      sipControlFixture(pair, {
+        coveredByControllerApproval: true,
+        workerEnv: env,
+        otherStages: {
+          api_db: DEIDENTIFIED_STAGES(env).api_db,
+          asterisk: DEIDENTIFIED_STAGES(env).asterisk,
+        },
+      }),
+    );
+    assert.equal(probe.ok, true, `${profile.provider} R03 ${probe.reason}`);
+
+    const refused = async (overrides) =>
+      (await checkFormalStages(profile, { workerOverrides: overrides })).reason;
+    // A single field, an unmasked key, a non-port value: not the stage's shape.
+    assert.equal(
+      await refused({ VOICE_NATIVE_OBSERVER_PORT: "18096" }),
+      "sip_worker_redirected",
+    );
+    assert.notEqual(
+      await refused({ ...stageFields, VOICE_NATIVE_OBSERVER_KEY: "k1" }),
+      undefined,
+    ); // refused by the mask check of the controller binding
+    assert.equal(
+      await refused({ ...stageFields, VOICE_NATIVE_OBSERVER_PORT: "evil" }),
+      "sip_worker_redirected",
+    );
+    // A redirect next to the stage fields is still refused.
+    assert.equal(
+      await refused({
+        ...stageFields,
+        VOICE_NATIVE_REALTIME_URL: "wss://example.invalid",
+      }),
+      "sip_worker_redirected",
+    );
+    // Dropping the fields from the read-back changes its digest.
+    const stripped = await checkFormalStages(profile, {
+      workerOverrides: stageFields,
+      stages: DEIDENTIFIED_STAGES(envFor(profile.provider)),
+    });
+    assert.equal(stripped.reason, "sip_worker_config_digest_mismatch");
+  }
+});
+
+test("provider output is priced at the whole session: a 30 s per-unit claim is refused", () => {
+  for (const profile of PINNED_PRICED_PROFILES) {
+    const pair = prepareFor(profile, ["VA-R03"]);
+    const result = preflightSipBudget(
+      pair.request,
+      pair.control,
+      sipControlFixture(pair, {
+        readonlyProbe: "none",
+        caseOverrides: { "VA-R03": { audioOutputMaxSecondsPerUnit: 30 } },
+      }),
+    );
+    assert.equal(result.ok, false, profile.provider);
+    assert.equal(result.reason, "budget_unverified");
+    assert.equal(result.liveAuthorized, false);
+  }
+});
