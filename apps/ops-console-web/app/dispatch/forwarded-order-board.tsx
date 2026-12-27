@@ -143,13 +143,45 @@ function resolveOrderOfferEpoch(order: ForwardedOrderRecord): number {
   );
 }
 
+const NATIVE_TO_MIRROR_STATUS: Record<string, ForwardedOrderStatus> = {
+  confirmed_by_platform: "confirmed_by_platform",
+  completed: "completed_synced",
+  lost_race: "lost_race",
+  cancelled_by_platform: "cancelled_by_platform",
+};
+
+function resolveEffectiveOrderNativeStatus(
+  order: ForwardedOrderRecord,
+): string | null {
+  if (order.status === "broadcasted" || order.status === "received") {
+    return null;
+  }
+  const raw = order.lastNativeStatus?.trim() || null;
+  if (order.status !== "sync_failed") {
+    return raw;
+  }
+  const recordedOutcome =
+    typeof order.lastSyncError?.payload?.recordedPlatformOutcome === "string"
+      ? (order.lastSyncError.payload
+          .recordedPlatformOutcome as ForwardedOrderStatus)
+      : null;
+  if (!recordedOutcome) {
+    return null;
+  }
+  if (raw && NATIVE_TO_MIRROR_STATUS[raw] === recordedOutcome) {
+    return raw;
+  }
+  return recordedOutcome === "completed_synced" ? "completed" : recordedOutcome;
+}
+
 function orderRevisionKey(order: ForwardedOrderRecord): string {
   return JSON.stringify([
     order.mirrorOrderId,
     resolveOrderOfferEpoch(order),
     order.updatedAt,
     order.status,
-    order.lastNativeStatus ?? null,
+    resolveEffectiveOrderNativeStatus(order),
+    order.lastSyncError?.nativeStatus ?? null,
     order.acceptedDriverId ?? null,
     order.manualFallback.required,
     order.reconciliationJob?.reconciliationJobId ?? null,
@@ -810,7 +842,7 @@ export function ForwardedOrderBoard({
         order.platformCode,
         getPlatformDisplayName(order.platformCode) ?? "",
         order.acceptedDriverId ?? "",
-        order.lastNativeStatus ?? "",
+        resolveEffectiveOrderNativeStatus(order) ?? "",
         ...order.candidateDriverIds,
       ]
         .join(" ")
@@ -1054,7 +1086,10 @@ export function ForwardedOrderBoard({
 
     if (mode === "sync") {
       setSyncDraft({
-        nativeStatus: selectedOrder.lastNativeStatus ?? "",
+        nativeStatus:
+          selectedOrder.status === "sync_failed"
+            ? ""
+            : (resolveEffectiveOrderNativeStatus(selectedOrder) ?? ""),
         payloadJson: "",
       });
       return;
@@ -1094,7 +1129,10 @@ export function ForwardedOrderBoard({
     const hasQueuedReconciliation =
       selectedOrder.reconciliationJob?.status === "queued";
     setReconciliationDraft({
-      nativeStatus: selectedOrder.lastNativeStatus ?? "",
+      nativeStatus:
+        selectedOrder.status === "sync_failed"
+          ? ""
+          : (resolveEffectiveOrderNativeStatus(selectedOrder) ?? ""),
       mismatchCount: String(
         hasQueuedReconciliation
           ? (selectedOrder.reconciliationJob?.mismatchCount ?? 0)
@@ -1667,9 +1705,16 @@ export function ForwardedOrderBoard({
                             whiteSpace: "nowrap",
                           }}
                         >
-                          {order.lastNativeStatus
-                            ? formatOpsCodeLabel(locale, order.lastNativeStatus)
-                            : t("common.dash")}
+                          {(() => {
+                            const effectiveNativeStatus =
+                              resolveEffectiveOrderNativeStatus(order);
+                            return effectiveNativeStatus
+                              ? formatOpsCodeLabel(
+                                  locale,
+                                  effectiveNativeStatus,
+                                )
+                              : t("common.dash");
+                          })()}
                         </td>
                         <td style={{ padding: "12px", color: "#0f172a" }}>
                           <div style={{ display: "grid", gap: "4px" }}>
@@ -1813,14 +1858,13 @@ export function ForwardedOrderBoard({
                   />
                   <DetailRow
                     label={t("dispatch.forwarded.detail.nativeStatus")}
-                    value={
-                      selectedOrder.lastNativeStatus
-                        ? formatOpsCodeLabel(
-                            locale,
-                            selectedOrder.lastNativeStatus,
-                          )
-                        : t("common.dash")
-                    }
+                    value={(() => {
+                      const effectiveNativeStatus =
+                        resolveEffectiveOrderNativeStatus(selectedOrder);
+                      return effectiveNativeStatus
+                        ? formatOpsCodeLabel(locale, effectiveNativeStatus)
+                        : t("common.dash");
+                    })()}
                   />
                   <DetailRow
                     label={t("dispatch.forwarded.detail.candidates")}

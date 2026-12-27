@@ -471,8 +471,11 @@ describe("C034 ordered platform outcomes in a forwarded offer", () => {
     });
     expect(s.getOrder(id)).toMatchObject({
       status: "sync_failed",
-      lastNativeStatus: "cancelled_by_platform",
-      lastSyncError: { code: "FORWARDER_PERSISTENCE_ACK_UNCERTAIN" },
+      lastNativeStatus: "confirmed_by_platform",
+      lastSyncError: {
+        code: "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
+        nativeStatus: "cancelled_by_platform",
+      },
     });
 
     await expect(s.syncNativeStatus(id, confirm)).rejects.toMatchObject(
@@ -1932,6 +1935,7 @@ describe("C034 ordered platform outcomes in a forwarded offer", () => {
     };
 
     return {
+      table,
       newInstance,
       readDurable: (id: string) =>
         table.has(id) ? structuredClone(table.get(id)!) : undefined,
@@ -5753,6 +5757,532 @@ describe("C034 ordered platform outcomes in a forwarded offer", () => {
         nextReq("ud-conf"),
       );
       expect(db.readDurable(idDual)?.acceptedDriverId).toBeNull();
+    }
+  });
+
+  it("separates failed sync attempts from effective committed nativeStatus across rollbacks, lost COMMIT ACK, cold readback, and driver views (Codex2 Round 11)", async () => {
+    const db = createTransactionalSqlDouble();
+    const a = await db.newInstance();
+    const b = await db.newInstance();
+    const driver2 = "drv-demo-004";
+    const fixedNow = "2026-12-27T12:00:00.000Z";
+    let seq = 0;
+    const req = (tag: string) => `r11-${tag}-${++seq}`;
+    const makeOrder = async (tag: string) => {
+      const created = await a.ctrl.ingestInboundOrder(
+        {
+          platformCode: f.inboundOrder.platformCode,
+          externalOrderId: `F09-r11-${tag}`,
+          payload: {
+            serviceBucket: "standard_taxi",
+            pickup: f.inboundOrder.payload.pickup,
+            dropoff: f.inboundOrder.payload.dropoff,
+          },
+        },
+        req("ingest"),
+      );
+      await a.ctrl.broadcastOrder(
+        created.data.mirrorOrderId,
+        { candidateDriverIds: [driverId, driver2] },
+        req("bc"),
+      );
+      return created.data.mirrorOrderId;
+    };
+    const injectOneRollback = (
+      inst: typeof a,
+      match: (order: ForwardedOrderRecord) => boolean,
+    ) => {
+      const orig = inst.repository.persistChanges.bind(inst.repository);
+      inst.repository.persistChanges = async (changes, tx) => {
+        const res = await orig(changes, tx);
+        if (
+          tx &&
+          changes.forwardedOrders?.[0] &&
+          match(changes.forwardedOrders[0])
+        ) {
+          inst.repository.persistChanges = orig;
+          throw new Error("SIM rollback");
+        }
+        return res;
+      };
+    };
+
+    // 1. lost_race #3 -> completed #4 (drv-demo-004, SIM-only-004) rollback -> cold readback + exact retry + manual correction
+    {
+      const id = await makeOrder("lost-complete-rb");
+      await a.service.relayDriverAccept(id, { driverId }, req("acc1"));
+      await a.ctrl.syncNativeStatus(
+        id,
+        { nativeStatus: "lost_race", payload: { providerSequence: 3 } },
+        req("lost3"),
+      );
+      injectOneRollback(a, (o) => o.status === "completed_synced");
+      await expect(
+        a.ctrl.syncNativeStatus(
+          id,
+          {
+            nativeStatus: "completed",
+            payload: {
+              providerSequence: 4,
+              acceptedDriverId: driver2,
+              settlementReference: "SIM-only-004",
+            },
+          },
+          req("comp4"),
+        ),
+      ).rejects.toMatchObject({ status: 502 });
+
+      const cold = await db.newInstance();
+      const loaded = (await cold.ctrl.listForwardedOrders()).data.items.find(
+        (item) => item.mirrorOrderId === id,
+      )!;
+      expect(loaded).toMatchObject({
+        status: "sync_failed",
+        lastNativeStatus: "lost_race",
+        acceptedDriverId: driverId,
+        lastSyncError: {
+          code: "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
+          nativeStatus: "completed",
+        },
+        reconciliationJob: { status: "queued" },
+      });
+      expect(cold.service.hasForwardedAcceptance(driverId)).toBe(false);
+      expect(await cold.service.listDriverTaskViewsForRead(driverId)).toEqual([
+        expect.objectContaining({
+          taskId: id,
+          localStatus: "sync_failed",
+          driverActionState: "blocked",
+          nativeStatus: "sync_failed",
+          allowedActions: [],
+        }),
+      ]);
+
+      // Exact retry of #4 succeeds with SIM-only-004 and no local winner
+      const retried = await cold.ctrl.syncNativeStatus(
+        id,
+        {
+          nativeStatus: "completed",
+          expectedOfferEpoch: loaded.offerEpoch,
+          expectedUpdatedAt: loaded.updatedAt,
+          payload: {
+            providerSequence: 4,
+            acceptedDriverId: driver2,
+            settlementReference: "SIM-only-004",
+          },
+        },
+        req("comp4-retry"),
+      );
+      expect(retried.data).toMatchObject({
+        status: "completed_synced",
+        authoritativeSnapshot: {
+          settlementReference: "SIM-only-004",
+          providerSequence: 4,
+        },
+      });
+      expect(db.readDurable(id)).toMatchObject({
+        status: "completed_synced",
+        lastNativeStatus: "completed",
+        acceptedDriverId: null,
+        authoritativeSnapshot: {
+          settlementReference: "SIM-only-004",
+          providerSequence: 4,
+        },
+      });
+      expect(await cold.service.listDriverTaskViewsForRead(driverId)).toEqual(
+        [],
+      );
+
+      // Manual correction via completeReconciliation still succeeds
+      const idCorr = await makeOrder("lost-complete-corr");
+      await a.service.relayDriverAccept(idCorr, { driverId }, req("c-acc1"));
+      await a.ctrl.syncNativeStatus(
+        idCorr,
+        { nativeStatus: "lost_race", payload: { providerSequence: 3 } },
+        req("c-lost3"),
+      );
+      injectOneRollback(a, (o) => o.status === "completed_synced");
+      await expect(
+        a.ctrl.syncNativeStatus(
+          idCorr,
+          {
+            nativeStatus: "completed",
+            payload: {
+              providerSequence: 4,
+              acceptedDriverId: driver2,
+              settlementReference: "SIM-only-004",
+            },
+          },
+          req("c-comp4"),
+        ),
+      ).rejects.toMatchObject({ status: 502 });
+      const corrBefore = db.readDurable(idCorr)!;
+      const corrDone = await b.ctrl.completeReconciliation(
+        idCorr,
+        {
+          nativeStatus: "lost_race",
+          mismatchCount: 0,
+          expectedOfferEpoch: corrBefore.offerEpoch,
+          expectedUpdatedAt: corrBefore.updatedAt,
+          expectedReconciliationJobId:
+            corrBefore.reconciliationJob!.reconciliationJobId,
+          payload: { providerSequence: 5 },
+        },
+        req("c-recon5"),
+      );
+      expect(corrDone.data).toMatchObject({
+        status: "lost_race",
+        reconciliationJob: { status: "completed" },
+      });
+      expect(db.readDurable(idCorr)).toMatchObject({
+        status: "lost_race",
+        lastNativeStatus: "lost_race",
+        acceptedDriverId: driverId,
+        reconciliationJob: { status: "completed" },
+      });
+      db.table.delete(id);
+      db.table.delete(idCorr);
+    }
+
+    // 2. confirmed_by_platform #3 (driver1) -> completed #4 (004, SIM-only-004) rollback
+    {
+      const id = await makeOrder("conf-complete-rb");
+      await a.service.relayDriverAccept(id, { driverId }, req("acc1"));
+      await a.ctrl.syncNativeStatus(
+        id,
+        {
+          nativeStatus: "confirmed_by_platform",
+          payload: { providerSequence: 3 },
+        },
+        req("conf3"),
+      );
+      injectOneRollback(a, (o) => o.status === "completed_synced");
+      await expect(
+        a.ctrl.syncNativeStatus(
+          id,
+          {
+            nativeStatus: "completed",
+            payload: {
+              providerSequence: 4,
+              acceptedDriverId: driver2,
+              settlementReference: "SIM-only-004",
+            },
+          },
+          req("comp4"),
+        ),
+      ).rejects.toMatchObject({ status: 502 });
+      const cold = await db.newInstance();
+      const order = (await cold.ctrl.listForwardedOrders()).data.items.find(
+        (item) => item.mirrorOrderId === id,
+      )!;
+      expect(order).toMatchObject({
+        status: "sync_failed",
+        lastNativeStatus: "confirmed_by_platform",
+        acceptedDriverId: driverId,
+        lastSyncError: { nativeStatus: "completed" },
+      });
+      expect(cold.service.hasForwardedAcceptance(driverId)).toBe(true);
+      const task = (
+        await cold.service.listDriverTaskViewsForRead(driverId)
+      ).find((item) => item.taskId === id);
+      expect(task).toMatchObject({
+        localStatus: "sync_failed",
+        driverActionState: "blocked",
+        nativeStatus: "sync_failed",
+      });
+      db.table.delete(id);
+    }
+
+    // 3. All 4 rollback baselines from Codex2 #2 keep effective lastNativeStatus and expose taskView.nativeStatus = "sync_failed"
+    for (const scenario of [
+      {
+        tag: "cancel3-conf4",
+        setup: async (id: string) => {
+          await a.ctrl.syncNativeStatus(
+            id,
+            {
+              nativeStatus: "cancelled_by_platform",
+              payload: { providerSequence: 3 },
+            },
+            req("can3"),
+          );
+        },
+        failVia: "sync" as const,
+        failNative: "confirmed_by_platform",
+        failPayload: { providerSequence: 4, acceptedDriverId: driver2 },
+        expectedLastNative: "cancelled_by_platform",
+        expectedBusy: false,
+      },
+      {
+        tag: "pending-conf4",
+        setup: async () => {},
+        failVia: "sync" as const,
+        failNative: "confirmed_by_platform",
+        failPayload: { providerSequence: 4, acceptedDriverId: driver2 },
+        expectedLastNative: null,
+        expectedBusy: true,
+      },
+      {
+        tag: "conf3-cancel4",
+        setup: async (id: string) => {
+          await a.ctrl.syncNativeStatus(
+            id,
+            {
+              nativeStatus: "confirmed_by_platform",
+              payload: { providerSequence: 3 },
+            },
+            req("conf3"),
+          );
+        },
+        failVia: "sync" as const,
+        failNative: "cancelled_by_platform",
+        failPayload: { providerSequence: 4 },
+        expectedLastNative: "confirmed_by_platform",
+        expectedBusy: true,
+      },
+      {
+        tag: "lost3-recon-conf4",
+        setup: async (id: string) => {
+          await a.ctrl.syncNativeStatus(
+            id,
+            { nativeStatus: "lost_race", payload: { providerSequence: 3 } },
+            req("lost3"),
+          );
+          await a.ctrl.reportSyncFailure(
+            id,
+            {
+              errorCode: "SIM_RECON_SETUP",
+              errorMessage: "SIM recon rollback",
+              retryable: true,
+            },
+            req("fb"),
+          );
+        },
+        failVia: "reconcile" as const,
+        failNative: "confirmed_by_platform",
+        failPayload: { providerSequence: 4, acceptedDriverId: driver2 },
+        expectedLastNative: "lost_race",
+        expectedBusy: false,
+      },
+    ]) {
+      const id = await makeOrder(scenario.tag);
+      await a.service.relayDriverAccept(id, { driverId }, req("acc"));
+      await scenario.setup(id);
+      const targetStatus =
+        scenario.failNative === "cancelled_by_platform"
+          ? "cancelled_by_platform"
+          : "confirmed_by_platform";
+      injectOneRollback(a, (o) => o.status === targetStatus);
+      if (scenario.failVia === "sync") {
+        await expect(
+          a.ctrl.syncNativeStatus(
+            id,
+            {
+              nativeStatus: scenario.failNative,
+              payload: scenario.failPayload,
+            },
+            req("fail-sync"),
+          ),
+        ).rejects.toMatchObject({ status: 502 });
+      } else {
+        const before = db.readDurable(id)!;
+        await expect(
+          a.ctrl.completeReconciliation(
+            id,
+            {
+              nativeStatus: scenario.failNative,
+              mismatchCount: 0,
+              expectedOfferEpoch: before.offerEpoch,
+              expectedUpdatedAt: before.updatedAt,
+              expectedReconciliationJobId:
+                before.reconciliationJob!.reconciliationJobId,
+              payload: scenario.failPayload,
+            },
+            req("fail-recon"),
+          ),
+        ).rejects.toMatchObject({ status: 502 });
+      }
+
+      const cold = await db.newInstance();
+      const order = (await cold.ctrl.listForwardedOrders()).data.items.find(
+        (item) => item.mirrorOrderId === id,
+      )!;
+      expect(order).toMatchObject({
+        status: "sync_failed",
+        lastNativeStatus: scenario.expectedLastNative,
+        lastSyncError: {
+          code: "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
+          nativeStatus: scenario.failNative,
+        },
+      });
+      expect(cold.service.hasForwardedAcceptance(driverId)).toBe(
+        scenario.expectedBusy,
+      );
+      const taskView = (
+        await cold.service.listDriverTaskViewsForRead(driverId)
+      ).find((item) => item.taskId === id);
+      if (scenario.failVia === "sync" && scenario.tag === "cancel3-conf4") {
+        expect(taskView).toMatchObject({
+          localStatus: "sync_failed",
+          driverActionState: "blocked",
+          nativeStatus: "sync_failed",
+        });
+      } else if (taskView) {
+        expect(taskView).toMatchObject({
+          localStatus: "sync_failed",
+          driverActionState: "blocked",
+          nativeStatus: "sync_failed",
+        });
+      }
+      db.table.delete(id);
+    }
+
+    // 4. Lost COMMIT ACK (ownLostCommit): committed row stays committed in lastNativeStatus and retry completes cleanly
+    {
+      const id = await makeOrder("lost-commit-ack");
+      await a.service.relayDriverAccept(id, { driverId }, req("acc1"));
+      await a.ctrl.syncNativeStatus(
+        id,
+        { nativeStatus: "lost_race", payload: { providerSequence: 3 } },
+        req("lost3"),
+      );
+      const origTx = a.repository.withTransaction.bind(a.repository);
+      let droppedOnce = false;
+      a.repository.withTransaction = async (fn) => {
+        const res = await origTx(fn);
+        if (!droppedOnce && res.executed && res.value) {
+          const val = res.value as { draft?: ForwardedOrderRecord };
+          if (val.draft?.status === "completed_synced") {
+            droppedOnce = true;
+            a.repository.withTransaction = origTx;
+            throw new Error("SIM lost COMMIT ACK");
+          }
+        }
+        return res;
+      };
+      await expect(
+        a.ctrl.syncNativeStatus(
+          id,
+          {
+            nativeStatus: "completed",
+            payload: {
+              providerSequence: 4,
+              acceptedDriverId: driver2,
+              settlementReference: "SIM-only-004",
+            },
+          },
+          req("comp4-lost-ack"),
+        ),
+      ).rejects.toMatchObject({ status: 502 });
+
+      const cold = await db.newInstance();
+      const mid = (await cold.ctrl.listForwardedOrders()).data.items.find(
+        (item) => item.mirrorOrderId === id,
+      )!;
+      expect(mid).toMatchObject({
+        status: "sync_failed",
+        lastNativeStatus: "completed",
+        acceptedDriverId: null,
+        authoritativeSnapshot: {
+          settlementReference: "SIM-only-004",
+        },
+        lastSyncError: {
+          code: "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
+          nativeStatus: "completed",
+        },
+      });
+      expect(await cold.service.listDriverTaskViewsForRead(driverId)).toEqual(
+        [],
+      );
+      const recovered = await cold.ctrl.syncNativeStatus(
+        id,
+        {
+          nativeStatus: "completed",
+          expectedOfferEpoch: mid.offerEpoch,
+          expectedUpdatedAt: mid.updatedAt,
+          payload: {
+            providerSequence: 4,
+            acceptedDriverId: driver2,
+            settlementReference: "SIM-only-004",
+          },
+        },
+        req("comp4-lost-ack-retry"),
+      );
+      expect(recovered.data).toMatchObject({
+        status: "completed_synced",
+        authoritativeSnapshot: {
+          settlementReference: "SIM-only-004",
+        },
+      });
+      expect(db.readDurable(id)).toMatchObject({
+        status: "completed_synced",
+        lastNativeStatus: "completed",
+        acceptedDriverId: null,
+        authoritativeSnapshot: {
+          settlementReference: "SIM-only-004",
+        },
+      });
+      db.table.delete(id);
+    }
+
+    // 5. Legacy poisoned sync_failed row normalization on cold read
+    {
+      const id = await makeOrder("legacy-poisoned");
+      await a.service.relayDriverAccept(id, { driverId }, req("acc1"));
+      const base = structuredClone(db.readDurable(id)!);
+      db.table.set(id, {
+        ...base,
+        status: "sync_failed",
+        lastNativeStatus: "confirmed_by_platform",
+        lastSyncError: {
+          code: "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
+          message: "legacy",
+          retryable: true,
+          failedAt: fixedNow,
+          nativeStatus: null,
+          payload: { recordedPlatformOutcome: "cancelled_by_platform" },
+        },
+      });
+      const cold = await db.newInstance();
+      const loaded = (await cold.ctrl.listForwardedOrders()).data.items.find(
+        (item) => item.mirrorOrderId === id,
+      )!;
+      expect(loaded.lastNativeStatus).toBe("cancelled_by_platform");
+      const task = (
+        await cold.service.listDriverTaskViewsForRead(driverId)
+      ).find((item) => item.taskId === id);
+      expect(task).toMatchObject({
+        localStatus: "sync_failed",
+        driverActionState: "blocked",
+        nativeStatus: "sync_failed",
+      });
+      // Legacy poisoned row with no recordedPlatformOutcome normalizes to null
+      db.table.set(id, {
+        ...base,
+        status: "sync_failed",
+        lastNativeStatus: "confirmed_by_platform",
+        lastSyncError: {
+          code: "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
+          message: "legacy-none",
+          retryable: true,
+          failedAt: fixedNow,
+          nativeStatus: null,
+          payload: {},
+        },
+      });
+      const cold2 = await db.newInstance();
+      const loaded2 = (await cold2.ctrl.listForwardedOrders()).data.items.find(
+        (item) => item.mirrorOrderId === id,
+      )!;
+      expect(loaded2.lastNativeStatus).toBeNull();
+      const task2 = (
+        await cold2.service.listDriverTaskViewsForRead(driverId)
+      ).find((item) => item.taskId === id);
+      expect(task2).toMatchObject({
+        localStatus: "sync_failed",
+        driverActionState: "blocked",
+        nativeStatus: "sync_failed",
+      });
+      db.table.delete(id);
     }
   });
 });

@@ -3250,6 +3250,10 @@ export class ForwarderService implements OnModuleInit {
                 (persisted.status !== local.status ||
                   persisted.acceptedDriverId !== local.acceptedDriverId ||
                   persisted.lastNativeStatus !== local.lastNativeStatus ||
+                  (persisted.lastSyncError?.failedAt ?? null) !==
+                    (local.lastSyncError?.failedAt ?? null) ||
+                  (persisted.lastSyncError?.nativeStatus ?? null) !==
+                    (local.lastSyncError?.nativeStatus ?? null) ||
                   persisted.reconciliationJob?.status !==
                     local.reconciliationJob?.status ||
                   persisted.reconciliationJob?.reconciliationJobId !==
@@ -5161,10 +5165,55 @@ export class ForwarderService implements OnModuleInit {
   }
 
   /**
+   * Resolves the effective committed native status for an order. On a
+   * `sync_failed` order, `lastNativeStatus` must reflect only the last
+   * durably acknowledged platform outcome — never an uncommitted attempt that
+   * rolled back. Legacy poisoned rows whose `lastNativeStatus` disagrees with
+   * `recordedPlatformOutcome` are reconciled back to the committed outcome.
+   */
+  private resolveEffectiveLastNativeStatus(
+    order: ForwardedOrderRecord,
+  ): string | null {
+    if (order.status === "broadcasted" || order.status === "received") {
+      return null;
+    }
+    if (order.status !== "sync_failed") {
+      return order.lastNativeStatus;
+    }
+    const committedOutcome = this.recordedPlatformOutcome(order);
+    if (!committedOutcome) {
+      return null;
+    }
+    const raw = order.lastNativeStatus?.trim() || null;
+    if (
+      raw &&
+      raw in FORWARDER_SYNC_STATUS_MAP &&
+      FORWARDER_SYNC_STATUS_MAP[raw as ForwarderSyncStatus] === committedOutcome
+    ) {
+      return raw;
+    }
+    const committedEventNative =
+      this.readCommittedNativeEventOrderState(order)?.latestCommittedEvent
+        ?.nativeStatus ?? null;
+    if (
+      committedEventNative &&
+      committedEventNative in FORWARDER_SYNC_STATUS_MAP &&
+      FORWARDER_SYNC_STATUS_MAP[committedEventNative as ForwarderSyncStatus] ===
+        committedOutcome
+    ) {
+      return committedEventNative;
+    }
+    return committedOutcome === "completed_synced"
+      ? "completed"
+      : committedOutcome;
+  }
+
+  /**
    * The platform result already recorded for this offer round, if any. A sync
    * failure only masks it, so `markSyncFailed` keeps it in the error payload.
-   * `lastNativeStatus` cannot tell: a rolled-back sync leaves its native
-   * status on the sync-failed fallback too.
+   * Failed attempt metadata lives in `lastSyncError.nativeStatus` and
+   * `lastSyncError.payload.failedCommandRetryContext`, separate from the
+   * effective committed `lastNativeStatus`.
    */
   private recordedPlatformOutcome(
     order: ForwardedOrderRecord | undefined,
@@ -7959,12 +8008,16 @@ export class ForwarderService implements OnModuleInit {
             base.candidateDriverIds.length === 0 &&
             (base.driverActionAudits?.length ?? 0) === 0 &&
             base.acceptedDriverId === null));
+      const attemptedNativeStatus =
+        command.nativeStatus?.trim() ||
+        failedCommandAttempt?.command.nativeStatus?.trim() ||
+        null;
       const lastSyncError: ForwarderSyncErrorRecord = {
         code: command.errorCode,
         message: command.errorMessage,
         retryable: command.retryable,
         failedAt,
-        nativeStatus: command.nativeStatus?.trim() || null,
+        nativeStatus: attemptedNativeStatus,
         payload: {
           ...payload,
           ...(recordedPlatformOutcome ? { recordedPlatformOutcome } : {}),
@@ -7991,14 +8044,7 @@ export class ForwarderService implements OnModuleInit {
         }
       }
       next.status = "sync_failed";
-      if (
-        failedCommandAttempt &&
-        committedBaseline &&
-        draft.lastNativeStatus !== undefined &&
-        base.updatedAt === committedBaseline.updatedAt
-      ) {
-        next.lastNativeStatus = draft.lastNativeStatus;
-      }
+      next.lastNativeStatus = this.resolveEffectiveLastNativeStatus(base);
       next.acceptedDriverId = acceptedDriverId ?? next.acceptedDriverId;
       next.acceptRelayClaim = null;
       next.acceptRelayClaims = this.retainDispatchedAcceptRelayClaimsForEpoch(
@@ -9086,6 +9132,9 @@ export class ForwarderService implements OnModuleInit {
   private normalizeOrder(order: ForwardedOrderRecord): ForwardedOrderRecord {
     return {
       ...order,
+      ...(order.status === "sync_failed"
+        ? { lastNativeStatus: this.resolveEffectiveLastNativeStatus(order) }
+        : {}),
       orderDomain: "forwarded",
       dispatchSemantics: "forwarder_broadcast",
       financeContext: {
@@ -9194,7 +9243,12 @@ export class ForwarderService implements OnModuleInit {
           mirrorPlatform as PlatformCode,
         ),
         externalOrderId: linkedOrder?.externalOrderId ?? null,
-        nativeStatus: linkedOrder?.lastNativeStatus ?? null,
+        nativeStatus:
+          !linkedOrder || linkedOrder.status === "broadcasted"
+            ? null
+            : linkedOrder.status === "sync_failed"
+              ? "sync_failed"
+              : this.resolveEffectiveLastNativeStatus(linkedOrder),
         localStatus: task.status,
         driverActionState: mirrorDriverActionState,
         allowedActions: [],
@@ -9351,7 +9405,11 @@ export class ForwarderService implements OnModuleInit {
       platformDisplayName: this.resolvePlatformDisplayName(order.platformCode),
       externalOrderId: order.externalOrderId,
       nativeStatus:
-        order.status === "broadcasted" ? null : order.lastNativeStatus,
+        order.status === "broadcasted"
+          ? null
+          : order.status === "sync_failed"
+            ? "sync_failed"
+            : this.resolveEffectiveLastNativeStatus(order),
       localStatus: order.status,
       driverActionState: acceptDispatched
         ? "awaiting_platform"

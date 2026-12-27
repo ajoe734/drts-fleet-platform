@@ -948,4 +948,135 @@ describe("forwarded order outcomes and operator draft ownership", () => {
       },
     });
   });
+
+  it("does not display or prefill uncommitted failed nativeStatus on sync_failed orders while keeping same-form retry and explicit reconciliation working (Codex2 Round 11)", async () => {
+    const poisonedFailed: ForwardedOrderRecord = {
+      ...row("rb-order", "sync_failed"),
+      offerEpoch: 1,
+      updatedAt: "2026-05-19T05:05:00Z",
+      lastNativeStatus: "completed",
+      lastSyncError: {
+        code: "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
+        message: "SIM rollback",
+        retryable: true,
+        failedAt: "2026-05-19T05:05:00Z",
+        nativeStatus: "completed",
+        payload: {
+          recordedPlatformOutcome: "lost_race",
+        },
+      },
+      manualFallback: {
+        required: true,
+        reason: "SIM rollback",
+        requestedAt: "2026-05-19T05:05:00Z",
+        requestedBy: null,
+        notes: null,
+      },
+      reconciliationJob: {
+        reconciliationJobId: "SIM-job-rb",
+        mirrorOrderId: "rb-order",
+        externalOrderId: "EXT-rb-order",
+        platformCode,
+        reason: "sync_failed",
+        status: "queued",
+        mismatchCount: 0,
+        notes: "SIM rollback",
+        createdAt: "2026-05-19T05:05:00Z",
+        completedAt: null,
+      },
+    };
+    const api = mount("rb-order", [poisonedFailed]);
+
+    // Table and detail panel display effective committed nativeStatus ("Lost Race"), NOT failed attempt ("Completed")
+    expect(
+      screen.getAllByText("Native status").find((el) => el.tagName !== "TH")
+        ?.nextElementSibling?.textContent,
+    ).toBe("Lost Race");
+    expect(screen.queryByRole("cell", { name: "Completed" })).toBeNull();
+    expect(screen.getByRole("cell", { name: "Lost Race" })).toBeDefined();
+
+    // Newly opening Complete reconciliation leaves Native status empty and blocks blank submit
+    press("Complete reconciliation");
+    const recNativeInput = screen.getByLabelText(
+      "Native status",
+    ) as HTMLInputElement;
+    expect(recNativeInput.value).toBe("");
+    press("Submit");
+    expect(api.post).not.toHaveBeenCalled();
+
+    // Newly opening Force sync native status also leaves Native status empty
+    press("Force sync native status");
+    const syncNativeInput = screen.getByLabelText(
+      "Native status",
+    ) as HTMLInputElement;
+    expect(syncNativeInput.value).toBe("");
+    press("Submit");
+    expect(api.post).not.toHaveBeenCalled();
+
+    // Same-form full retry after 502 keeps nativeStatus and full payload intact
+    const fullPayload = {
+      providerSequence: 4,
+      acceptedDriverId: "drv-demo-004",
+      settlementReference: "SIM-only-004",
+    };
+    api.post
+      .mockRejectedValueOnce(new Error("SIM rollback 502"))
+      .mockResolvedValueOnce({ data: { status: "completed_synced" } });
+    fireEvent.change(syncNativeInput, { target: { value: "completed" } });
+    fireEvent.change(screen.getByLabelText("Snapshot payload JSON"), {
+      target: { value: JSON.stringify(fullPayload) },
+    });
+    press("Submit");
+    await waitFor(() => {
+      expect(screen.getByText("SIM rollback 502")).toBeDefined();
+    });
+    expect(
+      (screen.getByLabelText("Native status") as HTMLInputElement).value,
+    ).toBe("completed");
+    expect(
+      (screen.getByLabelText("Snapshot payload JSON") as HTMLTextAreaElement)
+        .value,
+    ).toBe(JSON.stringify(fullPayload));
+    press("Submit");
+    await waitFor(() => {
+      expect(api.post).toHaveBeenCalledTimes(2);
+    });
+    expect(api.post.mock.calls[0]).toEqual(api.post.mock.calls[1]);
+    expect(api.post.mock.calls[0]?.[1]).toEqual({
+      body: {
+        nativeStatus: "completed",
+        expectedOfferEpoch: 1,
+        expectedUpdatedAt: "2026-05-19T05:05:00Z",
+        payload: fullPayload,
+      },
+    });
+
+    // Explicit manual reconciliation with chosen status & payload still submits cleanly
+    api.post.mockResolvedValueOnce({ data: { status: "lost_race" } });
+    press("Complete reconciliation");
+    fireEvent.change(screen.getByLabelText("Native status"), {
+      target: { value: "lost_race" },
+    });
+    fireEvent.change(screen.getByLabelText("Snapshot payload JSON"), {
+      target: { value: JSON.stringify({ providerSequence: 5 }) },
+    });
+    press("Submit");
+    await waitFor(() => {
+      expect(api.post).toHaveBeenCalledTimes(3);
+    });
+    expect(api.post).toHaveBeenLastCalledWith(
+      "/api/forwarder/orders/rb-order/reconciliation/complete",
+      {
+        body: {
+          nativeStatus: "lost_race",
+          mismatchCount: 0,
+          expectedOfferEpoch: 1,
+          expectedUpdatedAt: "2026-05-19T05:05:00Z",
+          expectedReconciliationJobId: "SIM-job-rb",
+          notes: "SIM rollback",
+          payload: { providerSequence: 5 },
+        },
+      },
+    );
+  });
 });
