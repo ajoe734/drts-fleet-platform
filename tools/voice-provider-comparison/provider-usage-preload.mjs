@@ -7,20 +7,71 @@ function isPlainObject(value) {
 }
 
 /**
- * Extracts ONLY sanitized numeric token usage or error codes from an OpenAI
- * Realtime server frame. Never forwards message text, audio, or transcripts.
+ * Checks whether a URL strictly targets the local loopback interface.
+ * Used to fail closed on any non-loopback endpoint during offline fake-provider
+ * testing.
+ */
+export function isLoopbackUrl(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "ws:" && parsed.protocol !== "http:") {
+      return false;
+    }
+    return parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost";
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeModalityDetails(details) {
+  if (!Array.isArray(details)) return undefined;
+  return details.filter(isPlainObject).map((entry) => ({
+    modality: typeof entry.modality === "string" ? entry.modality : "UNKNOWN",
+    tokenCount: entry.tokenCount,
+  }));
+}
+
+/**
+ * Extracts ONLY sanitized numeric token usage, missing-usage markers, response
+ * lifecycle markers, or error codes from an OpenAI Realtime server frame.
+ * Never forwards message text, audio, or transcripts.
  */
 export function extractOpenAiUsageObservation(frame) {
   if (!isPlainObject(frame)) return null;
-  if (
-    frame.type === "response.done" &&
-    isPlainObject(frame.response) &&
-    isPlainObject(frame.response.usage)
-  ) {
+  if (frame.type === "response.created" && isPlainObject(frame.response)) {
     const responseId =
       typeof frame.response.id === "string" && frame.response.id.length > 0
         ? frame.response.id
         : null;
+    return {
+      kind: "provider_response_start",
+      provider: "openai_realtime",
+      response_id_sha256: responseId ? hashOpaqueValue(responseId) : null,
+    };
+  }
+  if (frame.type === "response.done") {
+    const responseId =
+      isPlainObject(frame.response) &&
+      typeof frame.response.id === "string" &&
+      frame.response.id.length > 0
+        ? frame.response.id
+        : null;
+    const responseStatus =
+      isPlainObject(frame.response) && typeof frame.response.status === "string"
+        ? frame.response.status
+        : null;
+    if (
+      !isPlainObject(frame.response) ||
+      !isPlainObject(frame.response.usage)
+    ) {
+      return {
+        kind: "provider_usage_missing",
+        provider: "openai_realtime",
+        response_id_sha256: responseId ? hashOpaqueValue(responseId) : null,
+        response_status: responseStatus,
+      };
+    }
     const usage = frame.response.usage;
     const sanitizedUsage = {
       total_tokens: usage.total_tokens,
@@ -78,42 +129,49 @@ export function extractOpenAiUsageObservation(frame) {
 
 /**
  * Extracts ONLY sanitized numeric token usage from a Gemini Live server frame.
- * Never forwards text, audio, or transcripts.
+ * Preserves BOTH `responseTokenCount` (Live API) and `candidatesTokenCount`
+ * (Vertex/generateContent), plus `thoughtsTokenCount` and
+ * `toolUsePromptTokenCount`. Never forwards text, audio, or transcripts.
  */
 export function extractGeminiUsageObservation(frame) {
   if (!isPlainObject(frame) || !isPlainObject(frame.usageMetadata)) {
     return null;
   }
   const usage = frame.usageMetadata;
+  const promptTokensDetails = sanitizeModalityDetails(
+    usage.promptTokensDetails,
+  );
+  const responseTokensDetails = sanitizeModalityDetails(
+    usage.responseTokensDetails,
+  );
+  const candidatesTokensDetails = sanitizeModalityDetails(
+    usage.candidatesTokensDetails,
+  );
+  const toolUsePromptTokensDetails = sanitizeModalityDetails(
+    usage.toolUsePromptTokensDetails,
+  );
   const sanitizedUsage = {
     totalTokenCount: usage.totalTokenCount,
     promptTokenCount: usage.promptTokenCount,
-    candidatesTokenCount: usage.candidatesTokenCount,
+    ...(usage.responseTokenCount !== undefined
+      ? { responseTokenCount: usage.responseTokenCount }
+      : {}),
+    ...(usage.candidatesTokenCount !== undefined
+      ? { candidatesTokenCount: usage.candidatesTokenCount }
+      : {}),
+    ...(usage.thoughtsTokenCount !== undefined
+      ? { thoughtsTokenCount: usage.thoughtsTokenCount }
+      : {}),
+    ...(usage.toolUsePromptTokenCount !== undefined
+      ? { toolUsePromptTokenCount: usage.toolUsePromptTokenCount }
+      : {}),
     ...(usage.cachedContentTokenCount !== undefined
       ? { cachedContentTokenCount: usage.cachedContentTokenCount }
       : {}),
-    ...(Array.isArray(usage.promptTokensDetails)
-      ? {
-          promptTokensDetails: usage.promptTokensDetails
-            .filter(isPlainObject)
-            .map((entry) => ({
-              modality:
-                typeof entry.modality === "string" ? entry.modality : "UNKNOWN",
-              tokenCount: entry.tokenCount,
-            })),
-        }
-      : {}),
-    ...(Array.isArray(usage.responseTokensDetails)
-      ? {
-          responseTokensDetails: usage.responseTokensDetails
-            .filter(isPlainObject)
-            .map((entry) => ({
-              modality:
-                typeof entry.modality === "string" ? entry.modality : "UNKNOWN",
-              tokenCount: entry.tokenCount,
-            })),
-        }
-      : {}),
+    ...(promptTokensDetails ? { promptTokensDetails } : {}),
+    ...(responseTokensDetails ? { responseTokensDetails } : {}),
+    ...(candidatesTokensDetails ? { candidatesTokensDetails } : {}),
+    ...(toolUsePromptTokensDetails ? { toolUsePromptTokensDetails } : {}),
   };
   return {
     kind: "provider_usage",
@@ -123,8 +181,32 @@ export function extractGeminiUsageObservation(frame) {
 }
 
 /**
+ * Extracts all sanitized observations from a single Gemini Live frame,
+ * including `provider_usage` and `provider_turn_complete` so turns completing
+ * without usage metadata can be caught deterministically.
+ */
+export function extractGeminiFrameObservations(frame) {
+  if (!isPlainObject(frame)) return [];
+  const observations = [];
+  const usageObs = extractGeminiUsageObservation(frame);
+  if (usageObs) observations.push(usageObs);
+  if (
+    isPlainObject(frame.serverContent) &&
+    frame.serverContent.turnComplete === true
+  ) {
+    observations.push({
+      kind: "provider_turn_complete",
+      provider: "gemini_live",
+      has_usage: Boolean(usageObs),
+    });
+  }
+  return observations;
+}
+
+/**
  * Wraps `createHostedNativeVoiceTransportFactory` so every created transport
- * emits sanitized usage/lifecycle observations without altering wire behavior.
+ * emits sanitized usage/lifecycle observations (including per-connection IDs and
+ * missing-usage markers) and supports deterministic forced close on timeout.
  */
 export function installUsageObserverOnTransportFactory({
   hostedWebsocketModule,
@@ -135,6 +217,23 @@ export function installUsageObserverOnTransportFactory({
   if (typeof original !== "function") {
     throw new Error("missing_createHostedNativeVoiceTransportFactory");
   }
+  let connSeq = 0;
+  const activeTransports = new Set();
+
+  function forceCloseAll(reason = "forced_close") {
+    let closedCount = 0;
+    for (const entry of [...activeTransports]) {
+      activeTransports.delete(entry);
+      try {
+        entry.transport.close(1000, reason);
+        closedCount += 1;
+      } catch {
+        // Best-effort close for stuck sockets.
+      }
+    }
+    return closedCount;
+  }
+
   hostedWebsocketModule.createHostedNativeVoiceTransportFactory = function (
     target,
     ...rest
@@ -144,29 +243,65 @@ export function installUsageObserverOnTransportFactory({
     const factory = original.call(this, target, ...rest);
     return (url, headers) => {
       const transport = factory(url, headers);
-      transport.addEventListener("open", () => {
+      connSeq += 1;
+      const connectionId = `conn-${connSeq}`;
+      const entry = { transport, connectionId, provider };
+      let turnReceivedUsage = false;
+      activeTransports.add(entry);
+
+      const safeReport = (obs) => {
         try {
-          report({ kind: "provider_connection_open", provider });
+          report({ ...obs, connection_id: connectionId });
         } catch {
           // Never interrupt the call on observer errors.
         }
+      };
+
+      transport.addEventListener("open", () => {
+        safeReport({ kind: "provider_connection_open", provider });
+      });
+      transport.addEventListener("error", () => {
+        activeTransports.delete(entry);
+        safeReport({
+          kind: "provider_connection_error",
+          provider,
+          error: true,
+        });
       });
       transport.addEventListener("close", () => {
-        try {
-          report({ kind: "provider_connection_close", provider });
-        } catch {
-          // Never interrupt the call on observer errors.
-        }
+        activeTransports.delete(entry);
+        safeReport({ kind: "provider_connection_close", provider });
       });
       transport.addEventListener("message", (event) => {
         if (typeof event?.data !== "string") return;
         try {
           const frame = JSON.parse(event.data);
-          const obs =
-            provider === "openai_realtime"
-              ? extractOpenAiUsageObservation(frame)
-              : extractGeminiUsageObservation(frame);
-          if (obs) report(obs);
+          if (provider === "openai_realtime") {
+            const obs = extractOpenAiUsageObservation(frame);
+            if (obs) safeReport(obs);
+          } else {
+            const observations = extractGeminiFrameObservations(frame);
+            for (const obs of observations) {
+              if (obs.kind === "provider_usage") {
+                turnReceivedUsage = true;
+                safeReport(obs);
+              } else if (obs.kind === "provider_turn_complete") {
+                safeReport({
+                  ...obs,
+                  has_usage: turnReceivedUsage || obs.has_usage,
+                });
+                if (!turnReceivedUsage && !obs.has_usage) {
+                  safeReport({
+                    kind: "provider_usage_missing",
+                    provider: "gemini_live",
+                    response_id_sha256: null,
+                    response_status: "turn_complete_without_usage",
+                  });
+                }
+                turnReceivedUsage = false;
+              }
+            }
+          }
         } catch {
           // Malformed frames are handled by the adapter itself.
         }
@@ -174,17 +309,147 @@ export function installUsageObserverOnTransportFactory({
       return transport;
     };
   };
-  return () => {
+
+  const restore = () => {
     hostedWebsocketModule.createHostedNativeVoiceTransportFactory = original;
   };
+  restore.forceCloseAll = forceCloseAll;
+  return restore;
+}
+
+/**
+ * Installs loopback-only WebSocket and fetch redirection for offline tests
+ * running the REAL compiled worker against local fake servers. Fails closed
+ * if any connection attempts to reach an external network host.
+ */
+function installLocalFakeNetworkRedirect() {
+  const wsTarget = process.env.VOICE_COMPARE_LOCAL_PROVIDER_WS_URL;
+  if (!isLoopbackUrl(wsTarget) || !wsTarget.startsWith("ws://")) {
+    throw new Error("invalid_local_fake_provider_ws_url");
+  }
+  const OriginalWebSocket = globalThis.WebSocket;
+  if (typeof OriginalWebSocket === "function") {
+    globalThis.WebSocket = class LocalLoopbackWebSocket extends (
+      OriginalWebSocket
+    ) {
+      constructor(requestedUrl, options) {
+        const requestedStr = String(requestedUrl);
+        let parsedRequested;
+        try {
+          parsedRequested = new URL(requestedStr);
+        } catch {
+          throw new Error("local_fake_mode_invalid_websocket_url");
+        }
+        // Allow local loopback telephony sockets (ARI Events WS, ExternalMedia WS)
+        // straight through to their real loopback target.
+        if (
+          parsedRequested.hostname === "127.0.0.1" ||
+          parsedRequested.hostname === "localhost"
+        ) {
+          super(requestedStr, options);
+          this._comparisonRequestedUrl = requestedStr;
+          return;
+        }
+        // Redirect ONLY known voice provider endpoints to the local fake WS server.
+        const isProviderHost =
+          parsedRequested.hostname === "api.openai.com" ||
+          parsedRequested.hostname === "aiplatform.googleapis.com" ||
+          parsedRequested.hostname.endsWith("-aiplatform.googleapis.com");
+        if (!isProviderHost) {
+          throw new Error(
+            `local_fake_mode_blocks_external_websocket:${parsedRequested.hostname}`,
+          );
+        }
+        const redirectUrl = new URL(wsTarget);
+        redirectUrl.searchParams.set("requested_endpoint", requestedStr);
+        if (!isLoopbackUrl(redirectUrl.href)) {
+          throw new Error("local_fake_mode_blocks_external_websocket");
+        }
+        super(redirectUrl.href, options);
+        this._comparisonRequestedUrl = requestedStr;
+      }
+      get requestedEndpoint() {
+        return this._comparisonRequestedUrl;
+      }
+    };
+  }
+
+  const originalFetch = globalThis.fetch;
+  if (typeof originalFetch === "function") {
+    globalThis.fetch = async function localFakeFetch(input, init) {
+      const rawUrl =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : String(input?.url ?? "");
+      let parsed;
+      try {
+        parsed = new URL(rawUrl);
+      } catch {
+        throw new Error("local_fake_mode_invalid_fetch_url");
+      }
+      if (parsed.hostname === "metadata.google.internal") {
+        if (parsed.pathname.includes("/instance/region")) {
+          return new Response("projects/0/regions/us-central1", {
+            status: 200,
+            headers: { "Metadata-Flavor": "Google" },
+          });
+        }
+        if (parsed.pathname.includes("/identity")) {
+          const fakeHeader = Buffer.from(
+            JSON.stringify({ alg: "none", typ: "JWT" }),
+          ).toString("base64url");
+          const fakePayload = Buffer.from(
+            JSON.stringify({
+              sub: "local-fake-worker",
+              aud: parsed.searchParams.get("audience") || "http://127.0.0.1",
+              exp: Math.floor(Date.now() / 1000) + 3600,
+            }),
+          ).toString("base64url");
+          return new Response(`${fakeHeader}.${fakePayload}.local`, {
+            status: 200,
+            headers: { "Metadata-Flavor": "Google" },
+          });
+        }
+        if (parsed.pathname.includes("/token")) {
+          return new Response(
+            JSON.stringify({
+              access_token: "local-fake-metadata-access-token",
+              expires_in: 3600,
+              token_type: "Bearer",
+            }),
+            {
+              status: 200,
+              headers: {
+                "Content-Type": "application/json",
+                "Metadata-Flavor": "Google",
+              },
+            },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      }
+      if (!isLoopbackUrl(parsed.href)) {
+        throw new Error(
+          `local_fake_mode_blocks_external_network:${parsed.hostname}`,
+        );
+      }
+      return originalFetch(input, init);
+    };
+  }
 }
 
 if (
   typeof process.send === "function" &&
   process.env.VOICE_COMPARE_USAGE_OBSERVE === "1"
 ) {
+  if (process.env.VOICE_COMPARE_LOCAL_FAKE_MODE === "1") {
+    installLocalFakeNetworkRedirect();
+  }
   try {
-    const workerDist = dirname(resolve(process.argv[1]));
+    const workerEntry = resolve(process.argv[1]);
+    const workerDist = dirname(workerEntry);
     const hostedWebsocketPath = join(
       workerDist,
       "providers/native-voice/hosted-native-websocket.js",
@@ -196,6 +461,32 @@ if (
       report: (row) => {
         if (process.connected) process.send(row, () => {});
       },
+    });
+    if (process.connected) {
+      process.send(
+        {
+          kind: "worker_runtime_identity",
+          worker_entry: workerEntry,
+          pid: process.pid,
+        },
+        () => {},
+      );
+    }
+    process.on("message", (msg) => {
+      if (msg && msg.kind === "force_close_provider_connections") {
+        const closedCount = restore.forceCloseAll(
+          typeof msg.reason === "string" ? msg.reason : "forced_close",
+        );
+        if (process.connected) {
+          process.send(
+            {
+              kind: "provider_connections_force_closed",
+              closed_count: closedCount,
+            },
+            () => {},
+          );
+        }
+      }
     });
     process.channel.unref();
     process.once("exit", restore);

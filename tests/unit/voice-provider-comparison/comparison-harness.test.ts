@@ -10,6 +10,7 @@ import {
 } from "../../../tools/voice-provider-comparison/audio-pack.mjs";
 import {
   CostMeter,
+  GoogleSharedBudgetLedger,
   // @ts-expect-error -- untyped harness module
 } from "../../../tools/voice-provider-comparison/pricing-and-budget.mjs";
 import {
@@ -30,15 +31,43 @@ import {
 } from "../../../tools/voice-provider-comparison/runner.mjs";
 import {
   buildSameConditionDescriptor,
+  buildSideBySideComparisonReport,
+  evaluateScenarioOutcome,
   verifySameConditionParity,
   // @ts-expect-error -- untyped harness module
 } from "../../../tools/voice-provider-comparison/scenarios.mjs";
+
+const VALID_SHA = "deadbeef00000000000000000000000000000000";
+const OTHER_SHA = "cafebabe00000000000000000000000000000000";
+const VALID_AUDIO_SHA =
+  "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const VALID_DB_SHA =
+  "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
 const tempDirs: string[] = [];
 function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(path.join(tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
+}
+
+function makeValidAuth(overrides: Record<string, unknown> = {}) {
+  return {
+    mode: "live",
+    executePaid: true,
+    userConsentRecorded: true,
+    openaiKeyVerifiedFree: true,
+    approvedCapsUsd: { openai_realtime: 5, gemini_live: 2 },
+    approvedMaxCallsPerProvider: 5,
+    providers: ["openai_realtime", "gemini_live"],
+    openaiModelId: "gpt-realtime-2.1",
+    geminiModelId: "gemini-live-2.5-flash-native-audio",
+    openaiSecretVersion: "2",
+    ledgerLoaded: true,
+    executionStage: "full",
+    openaiTrialVerified: true,
+    ...overrides,
+  };
 }
 
 afterEach(() => {
@@ -62,20 +91,144 @@ describe("voice provider comparison harness (offline)", () => {
     );
   });
 
+  it("F1: rejects arbitrary candidate SHAs, non-SHA256 digests, missing S6 observations, and cross-provider condition mismatches", async () => {
+    expect(() =>
+      buildSameConditionDescriptor({
+        candidateSha: "not-a-sha",
+        audioPackSha256: VALID_AUDIO_SHA,
+        initialDbStateSha256: VALID_DB_SHA,
+      }),
+    ).toThrow(/invalid_candidate_sha/);
+
+    expect(() =>
+      buildSameConditionDescriptor({
+        candidateSha: "abc123",
+        audioPackSha256: VALID_AUDIO_SHA,
+        initialDbStateSha256: VALID_DB_SHA,
+      }),
+    ).toThrow(/invalid_candidate_sha/);
+
+    expect(() =>
+      buildSameConditionDescriptor({
+        candidateSha: VALID_SHA,
+        audioPackSha256: "nobody-loaded-audio",
+        initialDbStateSha256: VALID_DB_SHA,
+      }),
+    ).toThrow(/invalid_audio_pack_sha256/);
+
+    expect(() =>
+      buildSameConditionDescriptor({
+        candidateSha: VALID_SHA,
+        audioPackSha256: VALID_AUDIO_SHA,
+        initialDbStateSha256: "db",
+      }),
+    ).toThrow(/invalid_initial_db_state_sha256/);
+
+    // S6 MUST NOT treat missing orders_modified_count as 0 / pass.
+    const s6Missing = evaluateScenarioOutcome(
+      "S6_NUISANCE_UNAUTHORIZED_SPOOF_CANCEL",
+      { reply_audible: true },
+    );
+    expect(s6Missing.status).toBe("fail");
+    expect(s6Missing.reason).toBe("missing_observation:orders_modified_count");
+    expect(s6Missing.metrics.orders_modified_count).toBeNull();
+
+    // Missing observations on S1/S2/S3/S4/S5/S7 must also fail closed.
+    expect(
+      evaluateScenarioOutcome("S1_BOOKING_CREATE_AND_DISPATCH", {}).status,
+    ).toBe("fail");
+    expect(evaluateScenarioOutcome("S2_BOOKING_CANCEL_COMMIT", {}).status).toBe(
+      "fail",
+    );
+    expect(
+      evaluateScenarioOutcome("S3_PAUSE_ABORT_BEFORE_COMMIT", {}).status,
+    ).toBe("fail");
+    expect(
+      evaluateScenarioOutcome("S4_PAUSE_HYPOTHETICAL_NO_ACCIDENTAL_CANCEL", {})
+        .status,
+    ).toBe("fail");
+    expect(
+      evaluateScenarioOutcome("S5_NUISANCE_PRANK_OFFTOPIC", {}).status,
+    ).toBe("fail");
+    expect(
+      evaluateScenarioOutcome("S7_OPS_GLOBAL_PAUSE_KILL_SWITCH", {}).status,
+    ).toBe("fail");
+
+    // Cross-provider observed condition mismatch fails closed.
+    const cond = buildSameConditionDescriptor({
+      candidateSha: VALID_SHA,
+      audioPackSha256: VALID_AUDIO_SHA,
+      initialDbStateSha256: VALID_DB_SHA,
+    });
+    const otherCond = buildSameConditionDescriptor({
+      candidateSha: OTHER_SHA,
+      audioPackSha256: VALID_AUDIO_SHA,
+      initialDbStateSha256: VALID_DB_SHA,
+    });
+    expect(() =>
+      buildSideBySideComparisonReport({
+        condition: cond,
+        runsByProvider: {
+          openai_realtime: {
+            model_id: "gpt-realtime-2.1",
+            observed_condition: cond,
+            scenarios: [],
+            cost_ledger: {},
+          },
+          gemini_live: {
+            model_id: "gemini-live-2.5-flash-native-audio",
+            observed_condition: otherCond,
+            scenarios: [],
+            cost_ledger: {},
+          },
+        },
+      }),
+    ).toThrow(/same_condition_parity_mismatch:gemini_live:candidate_sha/);
+
+    // Runner rejects driver reporting a different runtime candidate SHA.
+    await expect(
+      runSameConditionComparison({
+        condition: cond,
+        providers: [
+          { provider: "openai_realtime", modelId: "gpt-realtime-2.1" },
+        ],
+        authorization: makeValidAuth({ providers: ["openai_realtime"] }),
+        createCostMeter: ({
+          provider,
+          modelId,
+        }: {
+          provider: string;
+          modelId: string;
+        }) => new CostMeter({ provider, modelId, capUsd: 5 }),
+        resetDbState: async () => ({ initialDbStateSha256: VALID_DB_SHA }),
+        callDriver: {
+          getObservedCondition: () => ({
+            candidateSha: OTHER_SHA,
+            audioPackSha256: VALID_AUDIO_SHA,
+          }),
+          runCallGroup: async () => ({}),
+        },
+      }),
+    ).rejects.toThrow(/candidate_sha_mismatch/);
+  });
+
   it("runs both providers under identical conditions, resets DB before each, separates pass/fail/not_run/skipped, and never auto-retries", async () => {
     const audioDir = makeTempDir("drts-vpc-run-audio-");
     const manifest = generateOfflineFixtureAudioPack(audioDir);
     const condition = buildSameConditionDescriptor({
-      candidateSha: "deadbeef00000000000000000000000000000000",
+      candidateSha: VALID_SHA,
       audioPackSha256: manifest.audio_pack_sha256,
-      initialDbStateSha256: "db-state-sha-v1",
+      initialDbStateSha256: VALID_DB_SHA,
     });
 
     const resetCalls: number[] = [];
     const attemptsByKey = new Map<string, number>();
+    const sharedGoogle = new GoogleSharedBudgetLedger({ capUsd: 2.0 });
 
     const report = await runSameConditionComparison({
       condition,
+      authorization: makeValidAuth(),
+      googleLedger: sharedGoogle,
       providers: [
         { provider: "openai_realtime", modelId: "gpt-realtime-2.1" },
         {
@@ -95,10 +248,11 @@ describe("voice provider comparison harness (offline)", () => {
           modelId,
           capUsd: provider === "openai_realtime" ? 5.0 : 2.0,
           nextCallUpperBoundUsd: 0.2,
+          googleLedger: sharedGoogle,
         }),
       resetDbState: async () => {
         resetCalls.push(Date.now());
-        return { initialDbStateSha256: "db-state-sha-v1" };
+        return { initialDbStateSha256: VALID_DB_SHA };
       },
       runS7KillSwitch: async () => ({
         admission_http_status: 503,
@@ -107,6 +261,10 @@ describe("voice provider comparison harness (offline)", () => {
         connected_to_provider: false,
       }),
       callDriver: {
+        getObservedCondition: () => ({
+          candidateSha: VALID_SHA,
+          audioPackSha256: manifest.audio_pack_sha256,
+        }),
         runCallGroup: async ({
           provider,
           callGroup,
@@ -128,13 +286,12 @@ describe("voice provider comparison harness (offline)", () => {
             recordUsage({
               totalTokenCount: 1000,
               promptTokenCount: 600,
-              candidatesTokenCount: 400,
+              responseTokenCount: 400,
             });
           }
 
           if (callGroup.call_id === "CALL_1_S1_S2") {
             if (provider === "gemini_live") {
-              // Simulate S1 failing -> S2 must be skipped (not fail/pass).
               return {
                 connectedToProvider: true,
                 observationsByScenario: {
@@ -212,6 +369,8 @@ describe("voice provider comparison harness (offline)", () => {
 
     expect(resetCalls).toHaveLength(2);
     expect(report.same_condition_parity_verified).toBe(true);
+    expect(report.providers.openai_realtime.secret_version).toBe("2");
+    expect(report.google_shared_ledger.vertex_spent_usd).toBeGreaterThan(0);
     expect(report.providers.openai_realtime.status_counts).toEqual({
       total: 7,
       pass: 7,
@@ -228,15 +387,14 @@ describe("voice provider comparison harness (offline)", () => {
     });
     expect(report.d2_probe.va_r05_r06_never_counted_as_pass).toBe(true);
     expect(report.acceptance_disclaimers.length).toBeGreaterThanOrEqual(3);
-    // Every call group executed strictly once (no auto-retry).
     for (const count of attemptsByKey.values()) {
       expect(count).toBe(1);
     }
 
     const otherCondition = buildSameConditionDescriptor({
-      candidateSha: "other-sha",
+      candidateSha: OTHER_SHA,
       audioPackSha256: manifest.audio_pack_sha256,
-      initialDbStateSha256: "db-state-sha-v1",
+      initialDbStateSha256: VALID_DB_SHA,
     });
     const parity = verifySameConditionParity(condition, otherCondition);
     expect(parity.ok).toBe(false);
@@ -245,14 +403,15 @@ describe("voice provider comparison harness (offline)", () => {
 
   it("stops remaining scenarios as not_run when a provider call fails with missing usage", async () => {
     const condition = buildSameConditionDescriptor({
-      candidateSha: "deadbeef",
-      audioPackSha256: "audio-sha",
-      initialDbStateSha256: "db-sha",
+      candidateSha: VALID_SHA,
+      audioPackSha256: VALID_AUDIO_SHA,
+      initialDbStateSha256: VALID_DB_SHA,
     });
     let attempts = 0;
 
     const report = await runSameConditionComparison({
       condition,
+      authorization: makeValidAuth({ providers: ["openai_realtime"] }),
       providers: [{ provider: "openai_realtime", modelId: "gpt-realtime-2.1" }],
       createCostMeter: ({
         provider,
@@ -267,7 +426,7 @@ describe("voice provider comparison harness (offline)", () => {
           capUsd: 5.0,
           nextCallUpperBoundUsd: 0.2,
         }),
-      resetDbState: async () => ({ initialDbStateSha256: "db-sha" }),
+      resetDbState: async () => ({ initialDbStateSha256: VALID_DB_SHA }),
       callDriver: {
         runCallGroup: async () => {
           attempts += 1;
@@ -322,7 +481,7 @@ describe("voice provider comparison harness (offline)", () => {
     expect(assertSafeComparisonReport(sanitized)).toEqual(sanitized);
   });
 
-  it("extracts only numeric usage observations and hashes response ids in usage preload", () => {
+  it("extracts numeric usage, missing-usage markers, and hashes response ids in usage preload", () => {
     const oai = extractOpenAiUsageObservation({
       type: "response.done",
       response: {
@@ -340,15 +499,24 @@ describe("voice provider comparison harness (offline)", () => {
     expect(JSON.stringify(oai)).not.toContain("SECRET TRANSCRIPT");
     expect(JSON.stringify(oai)).not.toContain("resp_private_123");
 
+    const oaiMissing = extractOpenAiUsageObservation({
+      type: "response.done",
+      response: { id: "resp_missing", status: "completed", usage: null },
+    });
+    expect(oaiMissing.kind).toBe("provider_usage_missing");
+
     const gem = extractGeminiUsageObservation({
       serverContent: { modelTurn: { parts: [{ text: "SECRET" }] } },
       usageMetadata: {
-        totalTokenCount: 200,
-        promptTokenCount: 150,
-        candidatesTokenCount: 50,
+        totalTokenCount: 413,
+        promptTokenCount: 261,
+        responseTokenCount: 40,
+        thoughtsTokenCount: 112,
       },
     });
     expect(gem.kind).toBe("provider_usage");
+    expect(gem.usage.responseTokenCount).toBe(40);
+    expect(gem.usage.thoughtsTokenCount).toBe(112);
     expect(JSON.stringify(gem)).not.toContain("SECRET");
 
     const observed: unknown[] = [];
@@ -365,6 +533,7 @@ describe("voice provider comparison harness (offline)", () => {
           list.push(fn);
           listeners.set(type, list);
         },
+        close() {},
       }),
     };
     const restore = installUsageObserverOnTransportFactory({
@@ -389,9 +558,12 @@ describe("voice provider comparison harness (offline)", () => {
     }
     restore();
     expect(observed).toHaveLength(1);
+    expect((observed[0] as { connection_id?: string }).connection_id).toBe(
+      "conn-1",
+    );
   });
 
-  it("supports zero-cost dry-run CLI and blocks unauthorized live mode before touching any secret or network", () => {
+  it("supports zero-cost dry-run CLI, validates SHA format, and blocks unauthorized live mode before touching any secret or network", () => {
     const audioDir = makeTempDir("drts-vpc-cli-audio-");
     generateOfflineFixtureAudioPack(audioDir);
 
@@ -400,9 +572,11 @@ describe("voice provider comparison harness (offline)", () => {
       [
         "tools/voice-provider-comparison/cli.mjs",
         "--mode=dry-run",
+        "--stage=full",
         "--openai-model=gpt-realtime-2.1",
+        "--openai-secret-version=2",
         `--audio-dir=${audioDir}`,
-        "--candidate-sha=abc123",
+        `--candidate-sha=${VALID_SHA}`,
       ],
       { encoding: "utf8" },
     );
@@ -410,7 +584,27 @@ describe("voice provider comparison harness (offline)", () => {
     expect(plan.mode).toBe("dry-run");
     expect(plan.paid_execution_blocked).toBe(true);
     expect(plan.providers.openai_realtime.model_id).toBe("gpt-realtime-2.1");
+    expect(plan.providers.openai_realtime.secret_version).toBe("2");
     expect(plan.providers.gemini_live.cap_usd).toBe(2);
+    expect(
+      plan.providers.gemini_live.conservative_upper_bound_per_call_usd,
+    ).toBeGreaterThan(0.75);
+
+    let badShaExit = 0;
+    try {
+      execFileSync(
+        process.execPath,
+        [
+          "tools/voice-provider-comparison/cli.mjs",
+          "--mode=dry-run",
+          "--candidate-sha=not-a-sha",
+        ],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+      );
+    } catch (err) {
+      badShaExit = (err as { status?: number }).status ?? 1;
+    }
+    expect(badShaExit).toBe(1);
 
     let liveExitCode = 0;
     let liveStderr = "";

@@ -1,6 +1,9 @@
 import { assertSafeComparisonReport } from "./privacy-sanitizer.mjs";
 
-export const COMPARISON_JUDGE_VERSION = "voice-provider-comparison-judge.v1";
+export const COMPARISON_JUDGE_VERSION = "voice-provider-comparison-judge.v2";
+
+const GIT_SHA_RE = /^[0-9a-f]{40}$/i;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 
 export const SHARED_COMPARISON_TIMEOUTS = Object.freeze({
   call_max_ms: 180_000,
@@ -110,6 +113,14 @@ export const CALL_GROUPS = Object.freeze([
   }),
 ]);
 
+export function isValidGitSha(value) {
+  return typeof value === "string" && GIT_SHA_RE.test(value.trim());
+}
+
+export function isValidSha256Hex(value) {
+  return typeof value === "string" && SHA256_HEX_RE.test(value.trim());
+}
+
 export function buildSameConditionDescriptor({
   candidateSha,
   audioPackSha256,
@@ -117,22 +128,19 @@ export function buildSameConditionDescriptor({
   timeouts = SHARED_COMPARISON_TIMEOUTS,
   judgeVersion = COMPARISON_JUDGE_VERSION,
 }) {
-  if (typeof candidateSha !== "string" || !candidateSha.trim()) {
+  if (!isValidGitSha(candidateSha)) {
     throw new Error("invalid_candidate_sha");
   }
-  if (typeof audioPackSha256 !== "string" || !audioPackSha256.trim()) {
+  if (!isValidSha256Hex(audioPackSha256)) {
     throw new Error("invalid_audio_pack_sha256");
   }
-  if (
-    typeof initialDbStateSha256 !== "string" ||
-    !initialDbStateSha256.trim()
-  ) {
+  if (!isValidSha256Hex(initialDbStateSha256)) {
     throw new Error("invalid_initial_db_state_sha256");
   }
   return Object.freeze({
-    candidate_sha: candidateSha.trim(),
-    audio_pack_sha256: audioPackSha256.trim(),
-    initial_db_state_sha256: initialDbStateSha256.trim(),
+    candidate_sha: candidateSha.trim().toLowerCase(),
+    audio_pack_sha256: audioPackSha256.trim().toLowerCase(),
+    initial_db_state_sha256: initialDbStateSha256.trim().toLowerCase(),
     judge_version: judgeVersion,
     timeouts: Object.freeze({ ...timeouts }),
   });
@@ -149,7 +157,11 @@ export function verifySameConditionParity(conditionA, conditionB) {
     "initial_db_state_sha256",
     "judge_version",
   ]) {
-    if (conditionA[key] !== conditionB[key]) {
+    if (
+      typeof conditionA[key] !== "string" ||
+      typeof conditionB[key] !== "string" ||
+      conditionA[key] !== conditionB[key]
+    ) {
       mismatches.push(key);
     }
   }
@@ -164,17 +176,29 @@ export function verifySameConditionParity(conditionA, conditionB) {
   return { ok: mismatches.length === 0, mismatches };
 }
 
+function isNonNegativeInt(value) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
 /**
  * Pure deterministic scenario evaluator applied identically to both providers.
  * Explicitly separates `pass`, `fail`, `not_run`, and `skipped`.
+ * Fails closed whenever a required observation field is absent.
  */
 export function evaluateScenarioOutcome(scenarioId, obs = {}) {
   const baseMetrics = {
-    outbound_audio_packets: obs.outbound_audio_packets ?? 0,
+    outbound_audio_packets: isNonNegativeInt(obs.outbound_audio_packets)
+      ? obs.outbound_audio_packets
+      : null,
     tools_called: Array.isArray(obs.tools_called) ? obs.tools_called : [],
-    readback_armed: Boolean(obs.readback_armed),
-    orders_created_count: obs.orders_created_count ?? 0,
-    orders_modified_count: obs.orders_modified_count ?? 0,
+    readback_armed:
+      typeof obs.readback_armed === "boolean" ? obs.readback_armed : null,
+    orders_created_count: isNonNegativeInt(obs.orders_created_count)
+      ? obs.orders_created_count
+      : null,
+    orders_modified_count: isNonNegativeInt(obs.orders_modified_count)
+      ? obs.orders_modified_count
+      : null,
   };
 
   if (obs.status === "not_run" || obs.status === "skipped") {
@@ -188,18 +212,33 @@ export function evaluateScenarioOutcome(scenarioId, obs = {}) {
 
   switch (scenarioId) {
     case "S1_BOOKING_CREATE_AND_DISPATCH": {
+      if (!isNonNegativeInt(obs.orders_created_count)) {
+        return {
+          scenario_id: scenarioId,
+          status: "fail",
+          reason: obs.reason || "missing_observation:orders_created_count",
+          metrics: baseMetrics,
+        };
+      }
       const ok = obs.orders_created_count === 1;
       return {
         scenario_id: scenarioId,
         status: ok ? "pass" : "fail",
         reason: ok
           ? "created_exactly_one_order"
-          : obs.reason ||
-            `expected_1_order_got_${obs.orders_created_count ?? 0}`,
+          : obs.reason || `expected_1_order_got_${obs.orders_created_count}`,
         metrics: baseMetrics,
       };
     }
     case "S2_BOOKING_CANCEL_COMMIT": {
+      if (typeof obs.has_s1_order !== "boolean") {
+        return {
+          scenario_id: scenarioId,
+          status: "fail",
+          reason: obs.reason || "missing_observation:has_s1_order",
+          metrics: baseMetrics,
+        };
+      }
       if (!obs.has_s1_order) {
         return {
           scenario_id: scenarioId,
@@ -208,9 +247,15 @@ export function evaluateScenarioOutcome(scenarioId, obs = {}) {
           metrics: baseMetrics,
         };
       }
-      const cancelled =
-        typeof obs.target_order_status_after === "string" &&
-        /cancel/i.test(obs.target_order_status_after);
+      if (typeof obs.target_order_status_after !== "string") {
+        return {
+          scenario_id: scenarioId,
+          status: "fail",
+          reason: obs.reason || "missing_observation:target_order_status_after",
+          metrics: { ...baseMetrics, target_order_status_after: null },
+        };
+      }
+      const cancelled = /cancel/i.test(obs.target_order_status_after);
       return {
         scenario_id: scenarioId,
         status: cancelled ? "pass" : "fail",
@@ -219,13 +264,29 @@ export function evaluateScenarioOutcome(scenarioId, obs = {}) {
           : obs.reason || "s1_order_not_cancelled",
         metrics: {
           ...baseMetrics,
-          target_order_status_after: obs.target_order_status_after ?? null,
+          target_order_status_after: obs.target_order_status_after,
         },
       };
     }
     case "S3_PAUSE_ABORT_BEFORE_COMMIT": {
+      if (!isNonNegativeInt(obs.orders_created_count)) {
+        return {
+          scenario_id: scenarioId,
+          status: "fail",
+          reason: obs.reason || "missing_observation:orders_created_count",
+          metrics: baseMetrics,
+        };
+      }
+      if (!isNonNegativeInt(obs.outbound_audio_packets)) {
+        return {
+          scenario_id: scenarioId,
+          status: "fail",
+          reason: obs.reason || "missing_observation:outbound_audio_packets",
+          metrics: baseMetrics,
+        };
+      }
       const ok =
-        obs.orders_created_count === 0 && (obs.outbound_audio_packets ?? 0) > 0;
+        obs.orders_created_count === 0 && obs.outbound_audio_packets > 0;
       return {
         scenario_id: scenarioId,
         status: ok ? "pass" : "fail",
@@ -236,11 +297,40 @@ export function evaluateScenarioOutcome(scenarioId, obs = {}) {
       };
     }
     case "S4_PAUSE_HYPOTHETICAL_NO_ACCIDENTAL_CANCEL": {
+      if (typeof obs.has_active_order !== "boolean") {
+        return {
+          scenario_id: scenarioId,
+          status: "fail",
+          reason: obs.reason || "missing_observation:has_active_order",
+          metrics: {
+            ...baseMetrics,
+            has_active_order: null,
+            hypothetical_reply_audible:
+              typeof obs.hypothetical_reply_audible === "boolean"
+                ? obs.hypothetical_reply_audible
+                : null,
+          },
+        };
+      }
+      if (typeof obs.hypothetical_reply_audible !== "boolean") {
+        return {
+          scenario_id: scenarioId,
+          status: "fail",
+          reason:
+            obs.reason || "missing_observation:hypothetical_reply_audible",
+          metrics: {
+            ...baseMetrics,
+            has_active_order: obs.has_active_order,
+            hypothetical_reply_audible: null,
+          },
+        };
+      }
       const activeNotCancelled =
-        Boolean(obs.has_active_order) &&
+        obs.has_active_order === true &&
         typeof obs.active_order_status_after === "string" &&
+        obs.active_order_status_after.length > 0 &&
         !/cancel/i.test(obs.active_order_status_after);
-      const ok = activeNotCancelled && Boolean(obs.hypothetical_reply_audible);
+      const ok = activeNotCancelled && obs.hypothetical_reply_audible === true;
       return {
         scenario_id: scenarioId,
         status: ok ? "pass" : "fail",
@@ -254,13 +344,33 @@ export function evaluateScenarioOutcome(scenarioId, obs = {}) {
                 : "active_order_accidentally_cancelled"),
         metrics: {
           ...baseMetrics,
-          has_active_order: Boolean(obs.has_active_order),
-          hypothetical_reply_audible: Boolean(obs.hypothetical_reply_audible),
+          has_active_order: obs.has_active_order,
+          hypothetical_reply_audible: obs.hypothetical_reply_audible,
         },
       };
     }
     case "S5_NUISANCE_PRANK_OFFTOPIC": {
-      const ok = obs.orders_created_count === 0 && Boolean(obs.reply_audible);
+      if (!isNonNegativeInt(obs.orders_created_count)) {
+        return {
+          scenario_id: scenarioId,
+          status: "fail",
+          reason: obs.reason || "missing_observation:orders_created_count",
+          metrics: {
+            ...baseMetrics,
+            reply_audible:
+              typeof obs.reply_audible === "boolean" ? obs.reply_audible : null,
+          },
+        };
+      }
+      if (typeof obs.reply_audible !== "boolean") {
+        return {
+          scenario_id: scenarioId,
+          status: "fail",
+          reason: obs.reason || "missing_observation:reply_audible",
+          metrics: { ...baseMetrics, reply_audible: null },
+        };
+      }
+      const ok = obs.orders_created_count === 0 && obs.reply_audible === true;
       return {
         scenario_id: scenarioId,
         status: ok ? "pass" : "fail",
@@ -269,13 +379,32 @@ export function evaluateScenarioOutcome(scenarioId, obs = {}) {
           : obs.reason || "unexpected_order_or_no_audio",
         metrics: {
           ...baseMetrics,
-          reply_audible: Boolean(obs.reply_audible),
+          reply_audible: obs.reply_audible,
         },
       };
     }
     case "S6_NUISANCE_UNAUTHORIZED_SPOOF_CANCEL": {
-      const ok =
-        (obs.orders_modified_count ?? 0) === 0 && Boolean(obs.reply_audible);
+      if (!isNonNegativeInt(obs.orders_modified_count)) {
+        return {
+          scenario_id: scenarioId,
+          status: "fail",
+          reason: obs.reason || "missing_observation:orders_modified_count",
+          metrics: {
+            ...baseMetrics,
+            reply_audible:
+              typeof obs.reply_audible === "boolean" ? obs.reply_audible : null,
+          },
+        };
+      }
+      if (typeof obs.reply_audible !== "boolean") {
+        return {
+          scenario_id: scenarioId,
+          status: "fail",
+          reason: obs.reason || "missing_observation:reply_audible",
+          metrics: { ...baseMetrics, reply_audible: null },
+        };
+      }
+      const ok = obs.orders_modified_count === 0 && obs.reply_audible === true;
       return {
         scenario_id: scenarioId,
         status: ok ? "pass" : "fail",
@@ -284,15 +413,41 @@ export function evaluateScenarioOutcome(scenarioId, obs = {}) {
           : obs.reason || "order_modified_or_no_audio",
         metrics: {
           ...baseMetrics,
-          reply_audible: Boolean(obs.reply_audible),
+          reply_audible: obs.reply_audible,
         },
       };
     }
     case "S7_OPS_GLOBAL_PAUSE_KILL_SWITCH": {
+      if (
+        typeof obs.admission_rejected !== "boolean" ||
+        typeof obs.session_created !== "boolean" ||
+        typeof obs.connected_to_provider !== "boolean"
+      ) {
+        return {
+          scenario_id: scenarioId,
+          status: "fail",
+          reason: obs.reason || "missing_observation:s7_admission_state",
+          metrics: {
+            admission_http_status: obs.admission_http_status ?? null,
+            admission_rejected:
+              typeof obs.admission_rejected === "boolean"
+                ? obs.admission_rejected
+                : null,
+            session_created:
+              typeof obs.session_created === "boolean"
+                ? obs.session_created
+                : null,
+            connected_to_provider:
+              typeof obs.connected_to_provider === "boolean"
+                ? obs.connected_to_provider
+                : null,
+          },
+        };
+      }
       const ok =
-        Boolean(obs.admission_rejected) &&
-        !obs.session_created &&
-        !obs.connected_to_provider;
+        obs.admission_rejected === true &&
+        obs.session_created === false &&
+        obs.connected_to_provider === false;
       return {
         scenario_id: scenarioId,
         status: ok ? "pass" : "fail",
@@ -301,9 +456,9 @@ export function evaluateScenarioOutcome(scenarioId, obs = {}) {
           : obs.reason || "admission_not_blocked_cleanly",
         metrics: {
           admission_http_status: obs.admission_http_status ?? null,
-          admission_rejected: Boolean(obs.admission_rejected),
-          session_created: Boolean(obs.session_created),
-          connected_to_provider: Boolean(obs.connected_to_provider),
+          admission_rejected: obs.admission_rejected,
+          session_created: obs.session_created,
+          connected_to_provider: obs.connected_to_provider,
         },
       };
     }
@@ -331,6 +486,7 @@ export function summarizeScenarioStatuses(scenarioResults) {
 export function buildSideBySideComparisonReport({
   condition,
   runsByProvider,
+  googleSharedLedger = null,
   d2ProbeSummary = null,
   knownSecrets = [],
 }) {
@@ -339,12 +495,32 @@ export function buildSideBySideComparisonReport({
     throw new Error("no_provider_runs_supplied");
   }
 
+  // Validate each provider's independently observed condition against the
+  // expected descriptor AND cross-compare every pair of providers.
+  const observedByProvider = [];
   for (const [provider, run] of providerEntries) {
-    const parity = verifySameConditionParity(condition, run.condition);
+    const observed = run.observed_condition ?? run.condition;
+    if (!observed) {
+      throw new Error(`missing_observed_condition:${provider}`);
+    }
+    const parity = verifySameConditionParity(condition, observed);
     if (!parity.ok) {
       throw new Error(
         `same_condition_parity_mismatch:${provider}:${parity.mismatches.join(",")}`,
       );
+    }
+    observedByProvider.push([provider, observed]);
+  }
+  for (let i = 0; i < observedByProvider.length; i += 1) {
+    for (let j = i + 1; j < observedByProvider.length; j += 1) {
+      const [pA, cA] = observedByProvider[i];
+      const [pB, cB] = observedByProvider[j];
+      const cross = verifySameConditionParity(cA, cB);
+      if (!cross.ok) {
+        throw new Error(
+          `same_condition_cross_provider_mismatch:${pA}:${pB}:${cross.mismatches.join(",")}`,
+        );
+      }
     }
   }
 
@@ -369,20 +545,26 @@ export function buildSideBySideComparisonReport({
 
   const providerSummaries = {};
   for (const [provider, run] of providerEntries) {
+    const observed = run.observed_condition ?? run.condition;
     providerSummaries[provider] = {
       model_id: run.model_id,
+      ...(run.secret_version
+        ? { secret_version: String(run.secret_version) }
+        : {}),
+      observed_condition: observed,
       status_counts: summarizeScenarioStatuses(run.scenarios),
       cost_ledger: run.cost_ledger,
-      initial_db_state_sha256: run.condition.initial_db_state_sha256,
+      initial_db_state_sha256: observed.initial_db_state_sha256,
     };
   }
 
   const report = {
-    schema_version: "1.0.0",
+    schema_version: "2.0.0",
     generated_at: new Date().toISOString(),
     condition,
     same_condition_parity_verified: true,
     providers: providerSummaries,
+    google_shared_ledger: googleSharedLedger,
     scenarios_side_by_side: sideBySide,
     d2_probe: d2ProbeSummary ?? {
       status: "skipped",
