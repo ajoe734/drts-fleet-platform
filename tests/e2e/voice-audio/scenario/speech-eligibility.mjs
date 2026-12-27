@@ -158,6 +158,9 @@ export function judgeText(criteria, turn, text) {
       : heard === script,
     exact: heard === script,
     reasons: [...reasons],
+    heardTerms: (turn.required_terms ?? []).filter(
+      (_, i) => !missing.includes(terms[i]),
+    ),
     // For reading only. 二十號 for 20號 never adds to `ok`.
     okIfNumeralsWereEqual:
       !reasons.has("negation_added") &&
@@ -330,6 +333,17 @@ export function judgeRecord(criteria, record) {
         ({ okIfNumeralsWereEqual }) => okIfNumeralsWereEqual,
       ).length,
       reasons,
+      ...(turn.required_terms
+        ? {
+            heard_terms: Object.fromEntries(
+              turn.required_terms.map((term) => [
+                term,
+                results.filter(({ heardTerms }) => heardTerms.includes(term))
+                  .length,
+              ]),
+            ),
+          }
+        : {}),
     };
   }
   const all = Object.values(engines);
@@ -363,9 +377,18 @@ const lowest = ({ engines }, field = "passed") =>
   Math.min(...Object.values(engines).map((engine) => engine[field]));
 const total = ({ engines }, field = "passed") =>
   Object.values(engines).reduce((sum, engine) => sum + engine[field], 0);
+/** Share of the required terms heard, to tell apart recordings that all fail. */
+const termShare = ({ engines }) => {
+  const counts = Object.values(engines).flatMap(({ heard_terms, measured }) =>
+    Object.values(heard_terms ?? {}).map((heard) => [heard, measured]),
+  );
+  const sum = (index) => counts.reduce((acc, row) => acc + row[index], 0);
+  return sum(1) ? sum(0) / sum(1) : 0;
+};
 const byResult = (field) => (a, b) =>
   lowest(b, field) - lowest(a, field) ||
   total(b, field) - total(a, field) ||
+  termShare(b) - termShare(a) ||
   a.attempt_id.localeCompare(b.attempt_id);
 
 /**

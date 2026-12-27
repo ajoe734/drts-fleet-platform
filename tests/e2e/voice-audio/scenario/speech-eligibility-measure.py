@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -154,7 +155,8 @@ def replay(recognisers, manifest, record_file, work):
     if not wav.exists():
         raise SystemExit(f"audio_not_kept: {record_file}")
     pin(wav, record["wav_sha256"])
-    ulaw = work / f"{record['attempt_id']}.ulaw"
+    ulaw = work / "replay.ulaw"
+    ulaw.unlink(missing_ok=True)
     subprocess.run(["node", CORPUS / "wav.mjs", wav, ulaw], check=True, timeout=60)
     pin(ulaw, record["pcmu_sha256"])
     heard, _ = measure(recognisers, ulaw.read_bytes(), plan, True)
@@ -187,6 +189,8 @@ def main():
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO, text=True).strip()
     manifest = json.loads((CORPUS / "manifest.json").read_text())["utterances"]
 
+    # A stopped run must not leave the unpacked model behind.
+    signal.signal(signal.SIGTERM, lambda number, _: sys.exit(128 + number))
     with tempfile.TemporaryDirectory(prefix="speech-eligibility-") as folder:
         work = Path(folder)
         first = describe("utt_b01_01")

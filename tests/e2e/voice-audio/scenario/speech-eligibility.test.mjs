@@ -238,6 +238,14 @@ test("the same number in Chinese numerals is only a diagnostic", () => {
     Paraformer: 11,
     SenseVoice: 11,
   });
+  // The row says which phrases were heard and which one was not.
+  assert.deepEqual(row.closest.engines.SenseVoice.heard_terms, {
+    現在: 11,
+    叫車: 11,
+    示例信義區松壽路20號: 0,
+    示例南港軟體園區二期: 11,
+    一位乘客: 11,
+  });
   // Place names around the number still have to be right.
   const place = judgeText(
     criteria,
@@ -250,6 +258,7 @@ test("the same number in Chinese numerals is only a diagnostic", () => {
 test("same-sounding words are refused and named", () => {
   for (const [turnId, from, to, reason] of [
     ["utt_g01_02", "示例", "市立", "homophone:示例"],
+    ["utt_g01_02", "示例", "是历", "homophone:示例"],
     ["utt_g05_01", "示例", "市立", "homophone:示例"],
     ["utt_c12_01", "訂", "定", "homophone:订"],
     ["utt_c03_02", "訂", "定", "homophone:订"],
