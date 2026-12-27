@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 
 import { Injectable, Optional } from "@nestjs/common";
+import type { PoolClient } from "pg";
 
 import type {
   AgencyAccessLogQuery,
@@ -99,8 +100,11 @@ export class AgencyAccessLogRepository {
     return this.databaseService?.isEnabled() ?? false;
   }
 
-  async append(input: AgencyAccessLogInput): Promise<AgencyAccessLogRecord> {
-    if (!this.isEnabled()) {
+  async append(
+    input: AgencyAccessLogInput,
+    client?: PoolClient,
+  ): Promise<AgencyAccessLogRecord> {
+    if (!client && !this.isEnabled()) {
       const record: AgencyAccessLogRecord = {
         ...input,
         filter: { ...input.filter },
@@ -113,8 +117,7 @@ export class AgencyAccessLogRepository {
       );
       return { ...record, filter: { ...record.filter } };
     }
-    const result = await this.databaseService!.query<AccessLogRow>(
-      `INSERT INTO admin.agency_access_logs (
+    const sql = `INSERT INTO admin.agency_access_logs (
          agency_id, principal_id, membership_id, session_id, action,
          resource_type, route_key, resource_id, filter, row_count,
          total_count, outcome, reason_code, export_manifest_hash,
@@ -123,27 +126,29 @@ export class AgencyAccessLogRepository {
          $1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12, $13, $14,
          $15, $16, $17
        )
-       RETURNING *`,
-      [
-        input.agencyId,
-        input.principalId,
-        input.membershipId,
-        input.sessionId,
-        input.action,
-        input.resourceType,
-        input.routeKey,
-        input.resourceId,
-        JSON.stringify(input.filter),
-        input.rowCount,
-        input.totalCount,
-        input.outcome,
-        input.reasonCode,
-        input.exportManifestHash,
-        input.requestId,
-        input.sourceIpPrefix,
-        input.userAgentHash,
-      ],
-    );
+       RETURNING *`;
+    const values = [
+      input.agencyId,
+      input.principalId,
+      input.membershipId,
+      input.sessionId,
+      input.action,
+      input.resourceType,
+      input.routeKey,
+      input.resourceId,
+      JSON.stringify(input.filter),
+      input.rowCount,
+      input.totalCount,
+      input.outcome,
+      input.reasonCode,
+      input.exportManifestHash,
+      input.requestId,
+      input.sourceIpPrefix,
+      input.userAgentHash,
+    ];
+    const result = client
+      ? await client.query<AccessLogRow>(sql, values)
+      : await this.databaseService!.query<AccessLogRow>(sql, values);
     return fromRow(result.rows[0]!);
   }
 

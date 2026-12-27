@@ -69,6 +69,7 @@ import {
   LINE_OIDC_ENDPOINTS,
 } from "../../../apps/api/src/modules/auth/oidc-id-token-verifier";
 import { FACEBOOK_GRAPH_ORIGIN } from "../../../apps/api/src/modules/passenger-app/oauth/facebook-oauth";
+import { w7PostgresTarget } from "../../integration/voice-customer-service/w7-local-postgres";
 
 type ViLike = (typeof import("vitest"))["vi"];
 const fallbackVi = {
@@ -124,7 +125,7 @@ require("reflect-metadata");
 const { Pool } = require("pg") as typeof import("pg");
 const jwt = require("jsonwebtoken") as typeof import("jsonwebtoken");
 const nativeFetch = globalThis.fetch;
-// Never open a DB or socket on the worker VM, even with an inherited DB URL.
+// Default payment DB/HTTP callers remain hosted-only, even with a W7 opt-in.
 export const hostedPaymentEnabled = process.env.GITHUB_ACTIONS === "true";
 const databaseUrl =
   process.env.PASSENGER_APP_TEST_DATABASE_URL || process.env.DATABASE_URL;
@@ -463,6 +464,15 @@ export class PaymentPostgresHarness {
   owned!: OwnedMobilityRepository;
   private peers: DiagnosedDatabaseService[] = [];
 
+  private w7Target?: ReturnType<typeof w7PostgresTarget>;
+
+  async openForW7(): Promise<void> {
+    const target = w7PostgresTarget();
+    if (!target) throw new Error("W7 requires an explicit PostgreSQL target.");
+    this.w7Target = target;
+    await this.openTemplate(target.url);
+  }
+
   async open(): Promise<void> {
     if (!hostedPaymentEnabled)
       throw new Error("Payment DB/HTTP is GitHub-hosted only.");
@@ -471,6 +481,10 @@ export class PaymentPostgresHarness {
       throw new Error(
         "Hosted Payment QA requires PASSENGER_APP_TEST_DATABASE_URL or DATABASE_URL; missing configuration is a failure.",
       );
+    await this.openTemplate(activeDatabaseUrl);
+  }
+
+  private async openTemplate(activeDatabaseUrl: string): Promise<void> {
     this.admin = new Pool({
       connectionString: activeDatabaseUrl,
       connectionTimeoutMillis: 10000,
@@ -485,7 +499,7 @@ export class PaymentPostgresHarness {
       ["operations/database/db-apply.sh"],
       {
         env: { ...process.env, DATABASE_URL: this.url(this.template) },
-        timeout: 180000,
+        timeout: this.w7Target?.source === "local-postgres" ? 360_000 : 180_000,
         maxBuffer: 16 * 1024 * 1024,
       },
     );
@@ -497,7 +511,9 @@ export class PaymentPostgresHarness {
         checkoutSha: checkout.trim(),
         node: process.version,
         psql: psqlVersion.trim(),
-        runId: process.env.GITHUB_RUN_ID,
+        ...(this.w7Target?.source === "local-postgres"
+          ? { source: this.w7Target.source, runId: null }
+          : { runId: process.env.GITHUB_RUN_ID }),
         ownedDatabase: this.template,
         exitCode: 0,
       })}\n${stdout}\n`,
@@ -555,7 +571,7 @@ export class PaymentPostgresHarness {
   }
 
   private url(name: string): string {
-    const url = new URL(resolveDatabaseUrl()!);
+    const url = new URL(this.w7Target?.url ?? resolveDatabaseUrl()!);
     url.pathname = `/${name}`;
     return url.toString();
   }
@@ -583,6 +599,8 @@ export class PaymentPostgresHarness {
     runtime?: PaymentRuntime;
     capturePolicy?: PaymentCapturePolicy | null;
   }): Promise<void> {
+    if (this.w7Target?.source === "local-postgres" && options?.runtime)
+      throw new Error("Local W7 requires the synthetic payment provider.");
     await this.closeCase();
     const name = `pax_payment_case_${randomUUID().replaceAll("-", "")}`;
     await this.admin!.query(
