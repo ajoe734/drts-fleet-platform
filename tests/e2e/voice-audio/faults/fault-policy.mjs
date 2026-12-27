@@ -406,7 +406,7 @@ function verifiedReplay(trigger, observed, readback) {
       recovery.booking.callState !== "closed"
     );
 
-  if (closed == null) return openReplay(trigger, observed);
+  if (closed == null) return refusedReplay(trigger, observed);
 
   if (
     !originalCheckpoint(closed, trigger) ||
@@ -437,25 +437,28 @@ function verifiedReplay(trigger, observed, readback) {
   }
 }
 
-// Without a handoff the product keeps the voice session of a caller who hung up.
-// Nobody owns it anew, so the same request is not refused. It has to lead to the
-// same order, and only after the API was told that the caller's leg has ended.
-function openReplay(
-  trigger,
-  { before, fault, carrierEnded, replay, recovery },
-) {
+// Without a handoff the hangup itself closes the voice session. In a call without
+// a recorder no closing work follows, so there is no first closed snapshot to
+// compare. The same request has to be refused once the API was told that the
+// caller's leg has ended, and the booking has to be the one from before.
+function refusedReplay(trigger, { fault, carrierEnded, replay, recovery }) {
+  const { callState, hangup } = recovery.booking;
   return (
     originalCheckpoint(carrierEnded, trigger) &&
-    carrierEnded.sessionClosed === false &&
+    carrierEnded.sessionClosed === true &&
     carrierEnded.atMs >= fault.atMs &&
     originalCheckpoint(replay, trigger) &&
     replay.atMs >= carrierEnded.atMs &&
     replay.atMs <= recovery.atMs &&
-    replay.outcome === "idempotent_replay" &&
-    replay.orderId === before.booking.orderId &&
-    recovery.booking.hangup === null &&
-    id(recovery.booking.callState) &&
-    recovery.booking.callState !== "closed"
+    replay.operationRef === trigger.operationRef &&
+    replay.outcome === "refused" &&
+    replay.orderId === undefined &&
+    callState === "closed" &&
+    positive(hangup?.sessionVersion) &&
+    id(hangup.eventId) &&
+    id(hangup.sourceEventId) &&
+    hangup.workId === null &&
+    hangup.completion === null
   );
 }
 

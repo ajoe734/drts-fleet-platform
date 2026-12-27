@@ -116,6 +116,13 @@ export function createCases(run) {
       confirmationId: trustedContext.confirmationUtterance.confirmationId,
       operationRef: presentation.proposal.operationRef,
       orderId: row.orderId,
+      // The leg that the Worker reported as ended. No call here is recorded.
+      ...(call.endedLeg && {
+        unrecordedClose: {
+          voiceSessionId: row.sessionId,
+          pbxCarrierLegId: call.endedLeg,
+        },
+      }),
       expectOffer: false,
       presentation: {
         ...presented,
@@ -995,8 +1002,9 @@ export function createCases(run) {
               pathname.endsWith("/pbx-handoff-carrier-close") && reply,
           ),
         );
+        call.endedLeg = closing.request.carrierLegId;
         await reconcile(call, "receipt_reconciled");
-        const { atMs, outcome, operationRef, orderId } = call.resent;
+        const { atMs, statusCode, outcome, orderId } = call.resent;
         call.observed.carrierEnded = {
           ...call.authority,
           atMs: closing.atMs,
@@ -1005,9 +1013,11 @@ export function createCases(run) {
         call.observed.replay = {
           ...call.authority,
           atMs,
+          statusCode,
           outcome,
-          operationRef,
-          orderId,
+          // A refusal names no operation. This is the one that was asked for.
+          operationRef: call.presentation.proposal.operationRef,
+          ...(orderId && { orderId }),
         };
       },
     },

@@ -106,20 +106,9 @@ type CarrierCall = Pick<
   "voiceSessionId" | "callId" | "providerAccountId" | "providerCallId"
 >;
 
-/** Marks the exact live inbound PBX leg ended, and with it the call the
- * operator sees. The voice session stays as it is. The caller holds the
- * session row lock and has matched the leg to it. */
-export async function endInboundCarrierLeg(
-  session: CarrierCall,
-  carrierLegId: string,
-  occurredAt: string,
-  executor: VoiceQueryExecutor,
-): Promise<void> {
-  await markInboundCarrierLegEnded(session, carrierLegId, occurredAt, executor);
-  await closeCrmCallOfEndedCarrier(session, carrierLegId, executor);
-}
-
-async function markInboundCarrierLegEnded(
+/** Marks the exact live inbound PBX leg ended. The caller holds the session
+ * row lock and has matched the leg to it. */
+async function endInboundCarrierLeg(
   session: CarrierCall,
   carrierLegId: string,
   occurredAt: string,
@@ -338,6 +327,10 @@ export interface CloseSessionWithFinalizeRecordingCommand {
   pbxCarrierLegId?: string | undefined;
   /** The hangup was handled first and already ended `pbxCarrierLegId`. */
   pbxCarrierLegAlreadyEnded?: true | undefined;
+  /** The recorder reports the end of its own recording, and that starts
+   * `finalize_recording`. The close then leaves the recording alone: it
+   * may still be in progress, or the call may have none. */
+  recordingEndsWithRecorder?: true | undefined;
   closeEvent?:
     | {
         source?: string | undefined;
@@ -1321,16 +1314,18 @@ export class VoiceSessionService {
         leaseEpoch: command.expectedLeaseEpoch,
       });
 
-      const recordingContext = tx
-        ? await readVoiceRecordingContext(tx, session.voiceSessionId)
-        : null;
-      if (tx && !recordingContext)
+      const startsFinalization = !command.recordingEndsWithRecorder;
+      const recordingContext =
+        tx && startsFinalization
+          ? await readVoiceRecordingContext(tx, session.voiceSessionId)
+          : null;
+      if (tx && startsFinalization && !recordingContext)
         throw new Error("Voice recording context unavailable");
 
       const closeEvent = command.closeEvent;
       const eventType = closeEvent?.eventType ?? "call.ended";
-      const sequence =
-        closeEvent?.sequence ?? session.lastAppliedControlSequence + 1;
+      const nextSequence = session.lastAppliedControlSequence + 1;
+      let sequence = closeEvent?.sequence ?? nextSequence;
       const mediaEpoch =
         closeEvent?.mediaEpoch ??
         (typeof this.repository.findAppliedMediaEpoch === "function"
@@ -1354,7 +1349,7 @@ export class VoiceSessionService {
             "Closing a PBX leg requires durable storage.",
           );
         if (!command.pbxCarrierLegAlreadyEnded)
-          await markInboundCarrierLegEnded(
+          await endInboundCarrierLeg(
             session,
             command.pbxCarrierLegId,
             occurredAt,
@@ -1362,14 +1357,22 @@ export class VoiceSessionService {
           );
       }
 
-      // 1. Insert session event
+      // 1. Insert session event. An event that was stored but never applied
+      // can hold the next sequence. The close then goes after every stored
+      // event, or the end of the call could never be saved.
       if (tx?.query) {
-        await tx.query(
+        const inserted = await tx.query<{ sequence: string }>(
           `INSERT INTO voice.session_event (
           voice_session_id, leg_id, source, provider_account_id,
           source_event_id, occurred_at, sequence, media_epoch, input_epoch,
           lease_epoch, event_type, payload, payload_ref
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+        ) VALUES ($1, $2, $3, $4, $5, $6, COALESCE(
+          (SELECT max(sequence) + 1 FROM voice.session_event
+            WHERE voice_session_id = $1 AND $14::boolean
+            HAVING bool_or(sequence = $7::bigint)),
+          $7::bigint
+        ), $8, $9, $10, $11, $12, $13)
+        RETURNING sequence`,
           [
             session.voiceSessionId,
             command.pbxCarrierLegId ?? null,
@@ -1384,8 +1387,10 @@ export class VoiceSessionService {
             eventType,
             payload,
             payloadRef,
+            closeEvent?.sequence === undefined,
           ],
         );
+        sequence = Number(inserted.rows[0]?.sequence ?? sequence);
       }
 
       // 2. CAS update session control
@@ -1396,9 +1401,18 @@ export class VoiceSessionService {
           dialogState: "closed",
           mediaState: "ended",
           conversationMode: "closed",
-          recordingState:
-            session.recordingState === "finalized" ? "finalized" : "finalizing",
-          lastAppliedControlSequence: sequence,
+          ...(startsFinalization
+            ? {
+                recordingState:
+                  session.recordingState === "finalized"
+                    ? "finalized"
+                    : "finalizing",
+              }
+            : {}),
+          // Never pass over a stored event that was not applied.
+          ...(closeEvent?.sequence !== undefined || sequence === nextSequence
+            ? { lastAppliedControlSequence: sequence }
+            : {}),
         },
         tx,
       );
@@ -1411,6 +1425,8 @@ export class VoiceSessionService {
       }
       if (tx && command.pbxCarrierLegId)
         await closeCrmCallOfEndedCarrier(session, command.pbxCarrierLegId, tx);
+      if (!startsFinalization)
+        return { session: updated, workItemEnqueued: false, deduped: false };
 
       // 3. Enqueue finalize_recording into voice.work_item
       const dedupeKey = `finalize_recording:ai:${session.voiceSessionId}`;

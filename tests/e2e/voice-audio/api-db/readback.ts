@@ -98,9 +98,9 @@ interface CreatedBooking {
       payload: unknown;
     };
   };
-  /** An ordinary caller hangup without a handoff. The API records the end of
-   * the carrier leg but leaves the session open, so only the recorder's own
-   * closure starts finalize_recording. Mutually exclusive with `close`. */
+  /** An ordinary caller hangup without a handoff. The API closes the session
+   * with its own call.ended event, but only the recorder's closure starts
+   * finalize_recording. Mutually exclusive with `close`. */
   recorderClose?: {
     voiceSessionId: string;
     pbxCarrierLegId: string;
@@ -109,6 +109,9 @@ interface CreatedBooking {
     endedAt: string;
     endMs: number;
   };
+  /** The same hangup in a call without a recorder, so nothing is finalized.
+   * Mutually exclusive with the other two. */
+  unrecordedClose?: { voiceSessionId: string; pbxCarrierLegId: string };
 }
 
 function verifyConfirmation(
@@ -781,9 +784,15 @@ export async function readHangup(
     recordingWorkId,
     close,
     recorderClose,
+    unrecordedClose,
   }: Pick<
     CreatedBooking,
-    "intentId" | "orderId" | "recordingWorkId" | "close" | "recorderClose"
+    | "intentId"
+    | "orderId"
+    | "recordingWorkId"
+    | "close"
+    | "recorderClose"
+    | "unrecordedClose"
   >,
   voice: VoiceBookingRepository,
 ) {
@@ -821,8 +830,11 @@ export async function readHangup(
     );
   }
   const finalizations = work.filter((row) => row.work_id !== recordingWorkId);
-  requireState(!close || !recorderClose, "Expected one kind of closure");
-  const observed = close ?? recorderClose;
+  requireState(
+    [close, recorderClose, unrecordedClose].filter(Boolean).length <= 1,
+    "Expected one kind of closure",
+  );
+  const observed = close ?? recorderClose ?? unrecordedClose;
   if (!observed) {
     requireState(
       session.dialogState !== "closed" &&
@@ -839,28 +851,56 @@ export async function readHangup(
     observed.voiceSessionId === voiceSessionId,
     "Expected the closure of this session",
   );
-  if (!close || !expected)
-    requireState(
-      session.dialogState !== "closed" && !events.length,
-      "Expected an ordinary hangup without a session closure",
+  const carrier = {
+    carrierChannelId: session.providerCallId,
+    carrierLegId: observed.pbxCarrierLegId,
+  };
+  requireState(
+    session.dialogState === "closed" &&
+      session.mediaState === "ended" &&
+      events.length === 1 &&
+      event?.event_id &&
+      event.provider_account_id === session.providerAccountId &&
+      event.leg_id === observed.pbxCarrierLegId &&
+      (expected
+        ? session.lastAppliedControlSequence === expected.sequence &&
+          event.source === expected.source &&
+          event.source_event_id === expected.sourceEventId &&
+          event.event_type === expected.eventType &&
+          event.sequence === String(expected.sequence) &&
+          event.occurred_at.toISOString() === expected.occurredAt &&
+          isDeepStrictEqual(event.payload, expected.payload)
+        : // The hangup without a handoff has only this one shape.
+          session.providerCallId &&
+          event.source === "pbx_handoff" &&
+          event.source_event_id === `session-close:${voiceSessionId}` &&
+          event.event_type === "call.ended" &&
+          isDeepStrictEqual(event.payload, carrier)),
+    "Expected one matching durable close event",
+  );
+  if (!close && !recorderClose) {
+    const recorded = await voice.readRecordingContinuation(
+      voiceSessionId,
+      undefined,
+      tx,
     );
-  else
     requireState(
-      session.dialogState === "closed" &&
-        session.mediaState === "ended" &&
-        session.lastAppliedControlSequence === expected.sequence &&
-        events.length === 1 &&
-        event?.event_id &&
-        event.provider_account_id === session.providerAccountId &&
-        event.leg_id === close.pbxCarrierLegId &&
-        event.source === expected.source &&
-        event.source_event_id === expected.sourceEventId &&
-        event.event_type === expected.eventType &&
-        event.sequence === String(expected.sequence) &&
-        event.occurred_at.toISOString() === expected.occurredAt &&
-        isDeepStrictEqual(event.payload, expected.payload),
-      "Expected one matching durable close event",
+      !finalizations.length &&
+        !recorded.some((entry) => entry.kind === "closure"),
+      "Unexpected recording of a call without a recorder",
     );
+    return {
+      sessionVersion: session.sessionVersion,
+      recordingState: session.recordingState,
+      completion: null,
+      eventId: event.event_id,
+      sourceEventId: event.source_event_id,
+      workId: null,
+      dedupeKey: null,
+      workPayloadSha256: null,
+      closureSha256: null,
+    };
+  }
   const item = finalizations[0];
   // The close producer uses one context for the whole call. Its first
   // order can differ from the booking whose receipt we just verified.
@@ -898,15 +938,16 @@ export async function readHangup(
   );
   const closures = journal.filter((entry) => entry.kind === "closure");
   const closure = closures[0];
+  const { recordingId } = (close ?? recorderClose)!;
   const scope = {
     brandId,
     callId,
-    recordingId: observed.recordingId,
+    recordingId,
     legId: observed.pbxCarrierLegId,
   };
   requireState(
-    typeof observed.recordingId === "string" &&
-      observed.recordingId.trim() &&
+    typeof recordingId === "string" &&
+      recordingId.trim() &&
       (closure
         ? closures.length === 1 &&
           closure.eventKey === "closure" &&
@@ -922,7 +963,7 @@ export async function readHangup(
     callId,
     brandId,
     linkedOrderId: context.linkedOrderId,
-    recordingId: observed.recordingId,
+    recordingId,
     closedAt: expected.occurredAt,
   };
   // Both PBX handoff close paths omit the recorder ID. Only a matching
@@ -933,10 +974,7 @@ export async function readHangup(
     ((expected.source === "media_worker" && expected.payload === null) ||
       (expected.source === "pbx_handoff" &&
         session.providerCallId &&
-        isDeepStrictEqual(expected.payload, {
-          carrierChannelId: session.providerCallId,
-          carrierLegId: observed.pbxCarrierLegId,
-        })));
+        isDeepStrictEqual(expected.payload, carrier)));
   const sessionFirst =
     sessionPayload &&
     (isDeepStrictEqual(payload, sessionPayload) ||
@@ -971,11 +1009,10 @@ export async function readHangup(
     recordingState: session.recordingState,
     completion:
       item.status === "completed"
-        ? await readCompletion(tx, item, callId, observed.recordingId)
+        ? await readCompletion(tx, item, callId, recordingId)
         : null,
-    // Null only when the recorder alone closed the call.
-    eventId: event?.event_id ?? null,
-    sourceEventId: event?.source_event_id ?? null,
+    eventId: event.event_id,
+    sourceEventId: event.source_event_id,
     workId: item.work_id,
     dedupeKey: item.dedupe_key,
     workPayloadSha256: computePayloadHash(payload),

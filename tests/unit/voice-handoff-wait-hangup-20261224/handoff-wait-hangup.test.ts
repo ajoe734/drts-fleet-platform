@@ -611,6 +611,14 @@ const CLOSED = {
   closeEvents: 1,
   recordingWork: 1,
 };
+/** No request was saved, so the hangup closed the call by itself. The
+ * recorder starts the finalization of such a call. */
+const CLOSED_ALONE = {
+  ...CLOSED,
+  queue: undefined,
+  handoff: undefined,
+  recordingWork: 0,
+};
 /** Everything a hangup writes. Orders, receipts and callbacks are not here. */
 const CLOSE_WRITES = [
   "crm.phase1_call_sessions",
@@ -634,15 +642,11 @@ const MISMATCHES: Array<[string, Row, Row]> = [
 
 describe("the hangup is handled before the request for a human commits", () => {
   it.each([
-    ["the tool call", "ai", (f: ReturnType<typeof api>) => f.requestHuman()],
-    [
-      "the key press",
-      "coordinator",
-      (f: ReturnType<typeof api>) => f.pressKeyForHuman(),
-    ],
+    ["the tool call", (f: ReturnType<typeof api>) => f.requestHuman()],
+    ["the key press", (f: ReturnType<typeof api>) => f.pressKeyForHuman()],
   ] as const)(
-    "drops %s that commits after every retry is over",
-    async (_case, owner, request) => {
+    "refuses %s that arrives after every retry is over",
+    async (_case, request) => {
       const f = api();
       const call = await connect(f);
       await call.hangUp();
@@ -655,10 +659,10 @@ describe("the hangup is handled before the request for a human commits", () => {
         (error: { code: string }) => error.code,
       );
 
-      expect(f.read()).toEqual({ ...CLOSED, owner });
+      expect(f.read()).toEqual(CLOSED_ALONE);
       expect(refused).toBe("VOICE_SESSION_NOT_FOUND");
-      // No operator could ever read the item as waiting.
-      expect(f.committedQueue).toEqual(["caller_dropped"]);
+      // No operator could ever read the caller as waiting.
+      expect(f.committedQueue).toEqual([]);
       expect(f.closeEvent()).toMatchObject({
         leg_id: LEG,
         source: "pbx_handoff",
@@ -673,7 +677,7 @@ describe("the hangup is handled before the request for a human commits", () => {
         code: "VOICE_SESSION_NOT_FOUND",
       });
       await call.replayHangUp();
-      expect(f.read()).toEqual({ ...CLOSED, owner });
+      expect(f.read()).toEqual(CLOSED_ALONE);
     },
   );
 
@@ -697,15 +701,19 @@ describe("the hangup is handled before the request for a human commits", () => {
     expect(f.read()).toEqual(CLOSED);
   });
 
-  it("only ends the leg and the call record when nobody asked for a human", async () => {
+  it("closes the call and starts no recording work when nobody asked for a human", async () => {
     const f = api();
     const call = await connect(f);
-    const before = f.read();
     await call.hangUp();
     const after = f.read();
-    expect(after).toEqual({ ...before, legEnded: true });
+    expect(after).toEqual(CLOSED_ALONE);
     expect(f.legEndedAt()).toBe(HUNG_UP_AT);
-    expect(f.writes).toEqual(["voice.call_leg", "crm.phase1_call_sessions"]);
+    expect(f.writes).toEqual([
+      "voice.call_leg",
+      "voice.session_event",
+      "voice.session",
+      "crm.phase1_call_sessions",
+    ]);
 
     // Reported again, with a later time: the first time stands.
     await call.replayHangUp();
@@ -940,11 +948,9 @@ describe("orders, receipts and callbacks accepted before the hangup", () => {
     const f = api();
     const call = await connect(f);
     await call.hangUp();
+    f.writes.length = 0;
     await f.requestHuman().catch(() => undefined);
-    expect(f.read()).toEqual(CLOSED);
-    // Every request for a human withdraws a proposal nobody confirmed yet.
-    expect(written(f.writes)).toEqual(
-      [...CLOSE_WRITES, "voice.confirmation"].sort(),
-    );
+    expect(f.read()).toEqual(CLOSED_ALONE);
+    expect(f.writes).toEqual([]);
   });
 });

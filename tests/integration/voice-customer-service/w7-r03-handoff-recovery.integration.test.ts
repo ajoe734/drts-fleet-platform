@@ -2543,21 +2543,29 @@ describe.skipIf(!connectionString)(
           )
         ).rows[0]!;
       type Hangup = Awaited<ReturnType<typeof seedCaller>>["hangup"];
-      const expectClosed = async (hangup: Hangup) => {
+      const expectClosed = async (
+        hangup: Hangup,
+        left: Record<string, unknown> = {
+          handoffs: [["abandoned", "caller_dropped"]],
+          finalize_items: 1,
+        },
+      ) => {
         const row = await readBack(hangup.voiceSessionId);
         const { carrierChannelId, carrierLegId, occurredAt } = hangup;
         expect(row).toMatchObject({
           dialog_state: "closed",
           media_state: "ended",
           leg_ended_at: new Date(occurredAt),
-          handoffs: [["abandoned", "caller_dropped"]],
           close_events: [
             ["pbx_handoff", carrierLegId, { carrierChannelId, carrierLegId }],
           ],
-          finalize_items: 1,
+          ...left,
         });
         return row;
       };
+      /** Nobody was queued: the recorder starts the finalization itself. */
+      const expectClosedAlone = (hangup: Hangup) =>
+        expectClosed(hangup, { handoffs: null, finalize_items: 0 });
 
       it("leaves the queue and closes once, and keeps the accepted order and callback", async () => {
         const { session, hangup, requestHuman } =
@@ -2626,7 +2634,7 @@ describe.skipIf(!connectionString)(
         });
       });
 
-      it("drops a tool call or a key press that commits after the hangup was handled", async () => {
+      it("refuses a tool call or a key press that arrives after the hangup was handled", async () => {
         for (const [phone, byKeyPress] of [
           ["0900000403", false],
           ["0900000404", true],
@@ -2638,18 +2646,15 @@ describe.skipIf(!connectionString)(
 
           await expect(
             h.handoffService.closePbxHandoffCarrier(hangup),
+          ).resolves.toEqual({ sessionClosed: true });
+          const closed = await expectClosedAlone(hangup);
+          await expect(
+            h.handoffService.closePbxHandoffCarrier({
+              ...hangup,
+              occurredAt: new Date(Date.now() + 60_000).toISOString(),
+            }),
           ).resolves.toEqual({ sessionClosed: false });
-          // Nobody asked for a human yet: only the end of the leg is saved.
-          const recorded = {
-            ...before,
-            leg_ended_at: new Date(hangup.occurredAt),
-          };
-          expect(await readBack(voiceSessionId)).toEqual(recorded);
-          await h.handoffService.closePbxHandoffCarrier({
-            ...hangup,
-            occurredAt: new Date(Date.now() + 60_000).toISOString(),
-          });
-          expect(await readBack(voiceSessionId)).toEqual(recorded);
+          expect(await readBack(voiceSessionId)).toEqual(closed);
 
           await expect(
             byKeyPress
@@ -2661,7 +2666,7 @@ describe.skipIf(!connectionString)(
                 })
               : requestHuman(),
           ).rejects.toMatchObject({ code: "VOICE_SESSION_NOT_FOUND" });
-          await expectClosed(hangup);
+          expect(await readBack(voiceSessionId)).toEqual(closed);
           expect(
             (await h.handoffQueueService.listQueuedItems()).map(
               (item) => item.voiceSessionId,
@@ -2720,18 +2725,20 @@ describe.skipIf(!connectionString)(
             running.get("hangup"),
             running.get("request"),
           ]);
-          // Whoever commits second closes the call.
           expect(hungUp).toEqual({
             status: "fulfilled",
-            value: { sessionClosed: first === "request" },
+            value: { sessionClosed: true },
           });
-          if (first === "request") expect(requested.status).toBe("fulfilled");
-          else
+          if (first === "request") {
+            expect(requested.status).toBe("fulfilled");
+            await expectClosed(hangup);
+          } else {
             expect(requested).toMatchObject({
               status: "rejected",
               reason: { code: "VOICE_SESSION_NOT_FOUND" },
             });
-          await expectClosed(hangup);
+            await expectClosedAlone(hangup);
+          }
         },
       );
 

@@ -271,7 +271,11 @@ try {
           const { attempt, resent } = call;
           const required = {
             lifecycle: result.lifecycle === "pass",
-            resend: !resent || result.resent === "idempotent_replay",
+            // Only the caller who hung up is not there to be answered again.
+            resend:
+              !resent ||
+              result.resent ===
+                (name === "hangup" ? "refused" : "idempotent_replay"),
             recovery: !attempt || result.assessment.ok,
             once: !attempt || result.injectedAgain === 0,
             receipt: !attempt || result.afterReceipt?.status === "succeeded",
@@ -297,7 +301,8 @@ try {
         if (call.resent) {
           result.expired = await cases.resendExpired(call);
           const { outcome, sameReceipt, wrote } = result.expired;
-          if (outcome !== "idempotent_replay" || !sameReceipt || wrote.length)
+          // By now the caller has hung up, which closed the call.
+          if (outcome !== "refused" || !sameReceipt || wrote.length)
             failures.push(`${call.name}: expired resend`);
         }
         await scenarios[call.name].after?.(call);
