@@ -4,12 +4,13 @@
  * filter are the real ones. Storage and the capability check are simulated.
  */
 import { EventEmitter } from "node:events";
-import type { ArgumentsHost } from "@nestjs/common";
 import { describe, expect, it, vi } from "vitest";
 
 import { ApiRequestError } from "../../../apps/api/src/common/api-envelope";
 import { SnakeCaseExceptionFilter } from "../../../apps/api/src/common/snake-case.exception-filter";
 import { VoiceBookingController } from "../../../apps/api/src/modules/voice-booking/voice-booking.controller";
+
+type Host = Parameters<SnakeCaseExceptionFilter["catch"]>[1];
 
 const sessionId = "00000000-0000-4000-8000-000000000001";
 const claims = {
@@ -104,7 +105,7 @@ async function send(
         }),
       }),
     }),
-  } as unknown as ArgumentsHost;
+  } as unknown as Host;
   if (error) new SnakeCaseExceptionFilter().catch(error, host);
   return { error, answer, ran: listAuthorizedOrderIds.mock.calls.length > 0 };
 }

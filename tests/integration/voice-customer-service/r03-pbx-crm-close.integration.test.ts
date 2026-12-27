@@ -806,21 +806,21 @@ describe.skipIf(!connectionString)(
       it.each([
         [
           "a hangup while waiting for a human",
-          async (call: Call) => {
+          async (call: Call): Promise<void> => {
             await requestHuman(call);
             await pg.handoffService.closePbxHandoffCarrier(call.hangup);
           },
         ],
         [
           "a caller who leaves the agent",
-          async (call: Call) =>
+          async (call: Call): Promise<void> =>
             void (await (
               await connectHuman(call)
             )("caller")),
         ],
         [
           "a close that names its version only",
-          async ({ voiceSessionId }: Call) => {
+          async ({ voiceSessionId }: Call): Promise<void> => {
             const { sessionVersion } =
               await pg.sessionService.getSession(voiceSessionId);
             await pg.sessionService.closeSession(
@@ -831,7 +831,7 @@ describe.skipIf(!connectionString)(
         ],
         [
           "a close from before the recording state was kept",
-          async ({ voiceSessionId }: Call) => {
+          async ({ voiceSessionId }: Call): Promise<void> => {
             const { sessionVersion } =
               await pg.sessionService.getSession(voiceSessionId);
             await pg.sessionService.closeSession(
