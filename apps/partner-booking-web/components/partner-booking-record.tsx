@@ -102,9 +102,14 @@ export function PartnerBookingRecord({
   const label = (key: string) => t(key, undefined, locale);
   const tourIncluded =
     booking.businessDispatchSubtype === "travel_agency_transfer";
-  const cancelled = booking.status === "cancelled" || order.status === "cancelled";
-  const completed = booking.status === "completed" || order.status === "completed";
-  const airport = booking.businessDispatchSubtype === "credit_card_airport_transfer";
+  const airport =
+    booking.businessDispatchSubtype === "credit_card_airport_transfer";
+  // The two reads can straddle a cancellation or completion, in either order.
+  const orderStatus =
+    airport && booking.status !== "active" ? booking.status : order.status;
+  const cancelled =
+    booking.status === "cancelled" || (airport && orderStatus === "cancelled");
+  const completed = airport && orderStatus === "completed";
   const cancelForm =
     cancelAction && booking.status === "active" && !completed && !cancelled ? (
       <form action={cancelAction} data-testid="partner-booking-cancel-form">
@@ -115,7 +120,7 @@ export function PartnerBookingRecord({
   const rows = [
     [label("book.create.bookingId"), booking.bookingId],
     [label("book.create.orderId"), order.orderId],
-    [label("read.status"), order.status],
+    [label("read.status"), orderStatus],
     [label("field.reservationWindowStart"), booking.reservationWindowStart],
     [label("field.reservationWindowEnd"), booking.reservationWindowEnd],
     [label("field.pickupAddress"), order.pickup.address],
@@ -248,10 +253,8 @@ export function PartnerBookingRecord({
           {label("read.cancelled")}
         </p>
       ) : null}
-      {completed && airport && !cancelled ? (
-        <p role="status">{label("read.completed")}</p>
-      ) : null}
-      {cancelError && !cancelled ? (
+      {completed ? <p role="status">{label("read.completed")}</p> : null}
+      {cancelError && !(airport && cancelled) ? (
         <p role="alert" data-testid="partner-booking-cancel-error">
           {label("read.cancelError")}
         </p>

@@ -1,3 +1,5 @@
+/** @vitest-environment jsdom */
+import { act, cleanup, render } from "@testing-library/react";
 // Finite page + real BFF unit transport. Not hosted auth/HTTP/PG evidence.
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -30,6 +32,8 @@ vi.mock("next/headers", () => ({
 }));
 
 afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
   clearPartnerEntryAuthorityCacheForTests();
   localeControl.locale = "en";
   embedSessionCookieJar.clear();
@@ -50,7 +54,15 @@ afterEach(() => {
  */
 
 function transport(
-  options: { strict?: boolean; rejectedCookieStatus?: 401 | 403 } = {},
+  options: {
+    strict?: boolean;
+    rejectedCookieStatus?: 401 | 403;
+    loss?: "before" | "after";
+    asOf?: string;
+    missingWindow?: boolean;
+    completed?: boolean;
+    subtype?: "travel_agency_transfer";
+  } = {},
 ) {
   const entry = {
     entrySlug: "sim-cancel",
@@ -61,7 +73,7 @@ function transport(
     displayName: "SIM Cancel Program",
     partnerType: "bank",
     programCode: "SIM",
-    businessDispatchSubtype: "credit_card_airport_transfer",
+    businessDispatchSubtype: options.subtype ?? "credit_card_airport_transfer",
     eligibilityMode: "none",
     authMode: "partner_api_key",
     status: "active",
@@ -222,7 +234,11 @@ function transport(
             },
             { status: cancelFailureStatus },
           );
+        if (options.loss === "before")
+          throw new Error("Request never delivered");
         status = "cancelled";
+        if (options.loss === "after")
+          throw new Error("Reply lost after commit");
         return envelope(record());
       }
       if (url.pathname === "/api/partner/bookings/booking-SIM-cancel")
@@ -230,12 +246,16 @@ function transport(
       if (url.pathname === "/api/partner/orders/SIM-cancel-order")
         return envelope({
           ...record(),
-          status: record().orderStatus,
-          cancellationWindow: {
-            canCancel: canCancel && status === "active",
-            cancelableUntil: "2099-01-01T09:00:00Z",
-            asOf: canCancel ? "2099-01-01T09:00:00Z" : "2099-01-01T09:00:00.001Z",
-          },
+          status: options.completed ? "completed" : record().orderStatus,
+          cancellationWindow: options.missingWindow
+            ? undefined
+            : {
+                canCancel: canCancel && status === "active",
+                cancelableUntil: "2099-01-01T09:00:00Z",
+                asOf: canCancel
+                  ? (options.asOf ?? "2099-01-01T09:00:00Z")
+                  : "2099-01-01T09:00:00.001Z",
+              },
         });
       if (url.pathname === "/api/partner/orders/SIM-cancel-order/receipt")
         return envelope({
@@ -256,7 +276,9 @@ function transport(
     failNextCancel: (status = 409) => {
       cancelFailureStatus = status;
     },
-    closeWindow: () => { canCancel = false; },
+    closeWindow: () => {
+      canCancel = false;
+    },
     getStatus: () => status,
   };
 }
@@ -273,39 +295,6 @@ function args(query: Record<string, string> = {}) {
 }
 
 describe("partner booking confirmed/receipt cancel action", () => {
-  it.each([
-    ["confirmed", ConfirmedPage],
-    ["receipt", ReceiptPage],
-  ] as const)("uses the effective cancellation deadline on %s", async (_, Page) => {
-    const api = transport();
-    const initial: any = await Page(args());
-    const html = renderToStaticMarkup(initial);
-    expect(html).toContain("2099-01-01T09:00:00Z");
-    expect(html).toContain("partner-booking-cancel-form");
-    api.closeWindow();
-    const late = renderToStaticMarkup(await Page(args({ cancelError: "1" })));
-    expect(late).not.toContain("partner-booking-cancel-form");
-    expect(late).toContain("partner-booking-cancel-error");
-    expect(api.cancelRequests).toHaveLength(0);
-  });
-
-  it.each([
-    ["confirmed", ConfirmedPage],
-    ["receipt", ReceiptPage],
-  ] as const)("ignores a stale error on a cancelled %s read", async (_, Page) => {
-    const api = transport();
-    const page: any = await Page(args());
-    const row = page.props.cancelAction ? page : page.props.children[0];
-    const data = new FormData();
-    data.set("bookingId", "booking-SIM-cancel");
-    await expect(row.props.cancelAction(data)).rejects.toHaveProperty("digest");
-    const html = renderToStaticMarkup(await Page(args({ cancelError: "1" })));
-    expect(html).toContain("partner-booking-cancelled");
-    expect(html).not.toContain("partner-booking-cancel-error");
-    expect(html).not.toContain("partner-booking-cancel-form");
-    expect(api.cancelRequests).toHaveLength(1);
-  });
-
   it("renders a cancel control while active, posts the real cancel endpoint with the partner bearer, and redirects back to the same booking", async () => {
     const api = transport();
     const page: any = await ConfirmedPage(args());
@@ -513,7 +502,7 @@ describe("partner booking confirmed/receipt cancel action", () => {
 describe.each([
   ["confirmed", ConfirmedPage],
   ["receipt", ReceiptPage],
-] as const)("%s signed ingress recovery", (screen, Page) => {
+] as const)("%s cancellation and signed ingress recovery", (screen, Page) => {
   const recordElement = (page: any) =>
     screen === "receipt" ? page.props.children[0] : page;
   async function cancel(page: any) {
@@ -528,6 +517,84 @@ describe.each([
     }
     throw new Error("Cancel action did not redirect");
   }
+
+  it("closes an open page just after the inclusive deadline and stays closed on refresh", async () => {
+    const api = transport({ asOf: "2099-01-01T08:59:59.999Z" });
+    const page = await Page(args());
+    vi.useFakeTimers({
+      toFake: ["Date", "performance", "setTimeout", "clearTimeout"],
+    });
+    // The device clock deliberately differs from the API clock.
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    const { container, getByRole, queryByRole } = render(page);
+    expect(container.querySelector("time")?.dateTime).toBe(
+      "2099-01-01T09:00:00Z",
+    );
+    expect(container.querySelector("time")?.textContent).toContain("17:00:00");
+    const button = { name: "Cancel this booking" };
+    expect(getByRole("button", button)).toBeTruthy();
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(getByRole("button", button)).toBeTruthy();
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(queryByRole("button", button)).toBeNull();
+    expect(container.textContent).toContain("can no longer be cancelled");
+    api.closeWindow();
+    const late = renderToStaticMarkup(await Page(args({ cancelError: "1" })));
+    expect(late).not.toContain("partner-booking-cancel-form");
+    expect(late).toContain("partner-booking-cancel-error");
+    expect(late).toContain("2099-01-01T09:00:00Z");
+    expect(api.cancelRequests).toHaveLength(0);
+  });
+
+  it.each(["before", "after"] as const)(
+    "uses the same booking after a network failure %s cancellation, without automatic retry",
+    async (loss) => {
+      const api = transport({ loss });
+      const digest = await cancel(await Page(args()));
+      const target = new URL(digest.split(";")[2]!, "https://local.invalid");
+      expect(target.pathname).toBe("/sim-cancel/" + screen);
+      expect(target.searchParams.get("bookingId")).toBe("booking-SIM-cancel");
+      expect(target.searchParams.get("cancelError")).toBe("1");
+      for (let read = 0; read < 2; read++) {
+        const html = renderToStaticMarkup(
+          await Page(args(Object.fromEntries(target.searchParams))),
+        );
+        expect(html.includes("partner-booking-cancelled")).toBe(
+          loss === "after",
+        );
+        expect(html.includes("partner-booking-cancel-error")).toBe(
+          loss === "before",
+        );
+        expect(html.includes("partner-booking-cancel-form")).toBe(
+          loss === "before",
+        );
+      }
+      expect(api.cancelRequests).toHaveLength(1);
+    },
+  );
+
+  it("respects a completed order even if its booking read was still active", async () => {
+    transport({ completed: true });
+    const html = renderToStaticMarkup(await Page(args()));
+    expect(html).toContain("This trip is complete.");
+    expect(html).not.toContain("partner-booking-cancel-form");
+  });
+
+  it("requests a fresh read for an unknown airport window without blocking other products", async () => {
+    transport({ missingWindow: true });
+    const airport = renderToStaticMarkup(await Page(args()));
+    expect(airport).toContain("Refresh the trip");
+    expect(airport).not.toContain("partner-booking-cancel-form");
+    clearPartnerEntryAuthorityCacheForTests();
+    transport({ missingWindow: true, subtype: "travel_agency_transfer" });
+    expect(renderToStaticMarkup(await Page(args()))).toContain(
+      "partner-booking-cancel-form",
+    );
+  });
 
   it.each([403, 401] as const)(
     "replaces an old cookie rejected with %s using a fresh issuerSession and persists the new session after cancel",
