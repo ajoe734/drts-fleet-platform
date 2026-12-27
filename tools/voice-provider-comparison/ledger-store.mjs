@@ -598,6 +598,123 @@ export function createPersistentLedgerHandle(ledgerPath) {
         throw new Error(`unsupported_provider:${String(provider)}`);
       });
     },
+    reserveAdditionalCallBudget({
+      provider,
+      callId,
+      additionalReservedUsd,
+      effectiveCapUsd,
+    }) {
+      return withLedgerLock(resolved, () => {
+        const fresh = loadLedgerFile(resolved);
+        const globalStop = resolveGlobalHardStop(fresh);
+        if (globalStop.stopped) {
+          return { ok: false, reason: globalStop.reason, state: fresh };
+        }
+        if (fresh.google_shared.stopped) {
+          markGlobalHardStop(
+            fresh,
+            "gemini_live",
+            fresh.google_shared.stop_reason ??
+              "google_ledger_previously_stopped",
+          );
+          saveLedgerFile(resolved, fresh);
+          return {
+            ok: false,
+            reason:
+              fresh.google_shared.stop_reason ??
+              "google_ledger_previously_stopped",
+            state: fresh,
+          };
+        }
+        const addUsd = isPositiveFinite(additionalReservedUsd)
+          ? ceilUsdMicros(additionalReservedUsd)
+          : 0;
+        if (provider === "openai_realtime") {
+          const oai = fresh.openai_realtime;
+          const cap = isPositiveFinite(effectiveCapUsd)
+            ? Math.min(oai.cap_usd, effectiveCapUsd)
+            : oai.cap_usd;
+          if (oai.stopped) {
+            markGlobalHardStop(
+              fresh,
+              "openai_realtime",
+              oai.stop_reason ?? "openai_ledger_previously_stopped",
+            );
+            saveLedgerFile(resolved, fresh);
+            return {
+              ok: false,
+              reason: oai.stop_reason ?? "openai_ledger_previously_stopped",
+              state: fresh,
+            };
+          }
+          const committed = ceilUsdMicros(
+            oai.spent_usd + oai.unsettled_reserved_usd,
+          );
+          if (committed >= cap || ceilUsdMicros(committed + addUsd) > cap) {
+            const reason = "budget_exhausted_before_transcription";
+            if (
+              committed >= oai.cap_usd ||
+              ceilUsdMicros(committed + addUsd) > oai.cap_usd
+            ) {
+              oai.stopped = true;
+              oai.stop_reason = oai.stop_reason ?? reason;
+              markGlobalHardStop(fresh, "openai_realtime", oai.stop_reason);
+              fresh.entries.push({
+                ts: new Date().toISOString(),
+                event: "openai:transcription_budget_stop",
+                call_id: callId,
+                reason: oai.stop_reason,
+                requested_usd: addUsd,
+              });
+              saveLedgerFile(resolved, fresh);
+            }
+            return { ok: false, reason, state: fresh };
+          }
+          oai.unsettled_reserved_usd = ceilUsdMicros(
+            oai.unsettled_reserved_usd + addUsd,
+          );
+          fresh.entries.push({
+            ts: new Date().toISOString(),
+            event: "openai:transcription_reserve",
+            call_id: callId,
+            reserved_usd: addUsd,
+          });
+          saveLedgerFile(resolved, fresh);
+          return { ok: true, reason: null, reserved_usd: addUsd, state: fresh };
+        }
+        if (provider === "gemini_live") {
+          const g = fresh.google_shared;
+          const cap = isPositiveFinite(effectiveCapUsd)
+            ? Math.min(g.cap_usd, effectiveCapUsd)
+            : g.cap_usd;
+          const committed = ceilUsdMicros(
+            g.vertex_spent_usd +
+              g.tts_spent_usd +
+              g.maps_spent_usd +
+              g.unsettled_reserved_usd,
+          );
+          if (committed >= cap || ceilUsdMicros(committed + addUsd) > cap) {
+            const reason = "budget_exhausted_before_transcription";
+            if (
+              committed >= g.cap_usd ||
+              ceilUsdMicros(committed + addUsd) > g.cap_usd
+            ) {
+              g.stopped = true;
+              g.stop_reason = g.stop_reason ?? reason;
+              markGlobalHardStop(fresh, "gemini_live", g.stop_reason);
+              saveLedgerFile(resolved, fresh);
+            }
+            return { ok: false, reason, state: fresh };
+          }
+          g.unsettled_reserved_usd = ceilUsdMicros(
+            g.unsettled_reserved_usd + addUsd,
+          );
+          saveLedgerFile(resolved, fresh);
+          return { ok: true, reason: null, reserved_usd: addUsd, state: fresh };
+        }
+        throw new Error(`unsupported_provider:${String(provider)}`);
+      });
+    },
     recordIncrementalSpend({
       provider,
       deltaUsd = 0,

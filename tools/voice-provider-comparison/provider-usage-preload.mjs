@@ -2,6 +2,10 @@ import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, relative, resolve } from "node:path";
+import {
+  estimateOpenAiTranscriptionReservationUsd,
+  isSupportedOpenAiTranscriptionModel,
+} from "./pricing-and-budget.mjs";
 import { hashOpaqueValue } from "./privacy-sanitizer.mjs";
 
 const BUILD_PROVENANCE_FILENAME = ".voice-compare-build-provenance.json";
@@ -100,12 +104,163 @@ function sanitizeModalityDetails(details) {
 }
 
 /**
- * Extracts ONLY sanitized numeric token usage, missing-usage markers, response
- * lifecycle markers, or error codes from an OpenAI Realtime server frame.
- * Never forwards message text, audio, or transcripts.
+ * Extracts ONLY sanitized numeric token/duration usage, missing-usage markers,
+ * response/transcription lifecycle markers, or error codes from an OpenAI
+ * Realtime server frame. Never forwards message text, audio, or transcripts.
  */
-export function extractOpenAiUsageObservation(frame) {
+function sanitizeOpenAiUsageObject(usage, { allowDuration = false } = {}) {
+  if (!isPlainObject(usage)) return null;
+  if (allowDuration && usage.type === "duration") {
+    return {
+      type: "duration",
+      seconds: usage.seconds,
+    };
+  }
+  return {
+    ...(typeof usage.type === "string" ? { type: usage.type } : {}),
+    total_tokens: usage.total_tokens,
+    input_tokens: usage.input_tokens,
+    output_tokens: usage.output_tokens,
+    ...(isPlainObject(usage.input_token_details)
+      ? {
+          input_token_details: {
+            cached_tokens: usage.input_token_details.cached_tokens,
+            text_tokens: usage.input_token_details.text_tokens,
+            audio_tokens: usage.input_token_details.audio_tokens,
+            ...(isPlainObject(usage.input_token_details.cached_tokens_details)
+              ? {
+                  cached_tokens_details: {
+                    text_tokens:
+                      usage.input_token_details.cached_tokens_details
+                        .text_tokens,
+                    audio_tokens:
+                      usage.input_token_details.cached_tokens_details
+                        .audio_tokens,
+                  },
+                }
+              : {}),
+          },
+        }
+      : {}),
+    ...(isPlainObject(usage.output_token_details)
+      ? {
+          output_token_details: {
+            text_tokens: usage.output_token_details.text_tokens,
+            audio_tokens: usage.output_token_details.audio_tokens,
+          },
+        }
+      : {}),
+  };
+}
+
+function extractSessionTranscriptionModel(session) {
+  if (!isPlainObject(session)) return { present: false, model: null };
+  const gaInput = session.audio?.input;
+  if (isPlainObject(gaInput) && "transcription" in gaInput) {
+    if (gaInput.transcription === null) {
+      return { present: true, model: null, cleared: true };
+    }
+    if (isPlainObject(gaInput.transcription)) {
+      const m =
+        typeof gaInput.transcription.model === "string"
+          ? gaInput.transcription.model.trim()
+          : "";
+      return { present: true, model: m || null, cleared: false };
+    }
+  }
+  if ("input_audio_transcription" in session) {
+    if (session.input_audio_transcription === null) {
+      return { present: true, model: null, cleared: true };
+    }
+    if (isPlainObject(session.input_audio_transcription)) {
+      const m =
+        typeof session.input_audio_transcription.model === "string"
+          ? session.input_audio_transcription.model.trim()
+          : "";
+      return { present: true, model: m || null, cleared: false };
+    }
+  }
+  return { present: false, model: null };
+}
+
+export function extractOpenAiUsageObservation(
+  frame,
+  { transcriptionModel = null, trackCommitted = false } = {},
+) {
   if (!isPlainObject(frame)) return null;
+  if (frame.type === "input_audio_buffer.committed") {
+    if (!trackCommitted && !transcriptionModel) return null;
+    const itemId =
+      typeof frame.item_id === "string" && frame.item_id.length > 0
+        ? frame.item_id
+        : null;
+    return {
+      kind: "provider_transcription_start",
+      provider: "openai_realtime",
+      item_id_sha256: itemId ? hashOpaqueValue(itemId) : null,
+      transcription_model: transcriptionModel,
+    };
+  }
+  if (frame.type === "conversation.item.input_audio_transcription.completed") {
+    // NEVER read, copy, or forward frame.transcript!
+    const itemId =
+      typeof frame.item_id === "string" && frame.item_id.length > 0
+        ? frame.item_id
+        : null;
+    const itemIdSha = itemId ? hashOpaqueValue(itemId) : null;
+    const contentIndex = Number.isSafeInteger(frame.content_index)
+      ? frame.content_index
+      : 0;
+    const transcriptionId = itemIdSha ? `${itemIdSha}:${contentIndex}` : null;
+    const effectiveModel =
+      typeof frame.model === "string" && frame.model.trim()
+        ? frame.model.trim()
+        : transcriptionModel;
+    if (!isPlainObject(frame.usage)) {
+      return {
+        kind: "provider_transcription_usage_missing",
+        provider: "openai_realtime",
+        item_id_sha256: itemIdSha,
+        content_index: contentIndex,
+        transcription_id: transcriptionId,
+        transcription_model: effectiveModel,
+      };
+    }
+    const sanitizedUsage = sanitizeOpenAiUsageObject(frame.usage, {
+      allowDuration: true,
+    });
+    return {
+      kind: "provider_transcription_usage",
+      provider: "openai_realtime",
+      item_id_sha256: itemIdSha,
+      content_index: contentIndex,
+      transcription_id: transcriptionId,
+      transcription_model: effectiveModel,
+      usage: sanitizedUsage,
+    };
+  }
+  if (frame.type === "conversation.item.input_audio_transcription.failed") {
+    const itemId =
+      typeof frame.item_id === "string" && frame.item_id.length > 0
+        ? frame.item_id
+        : null;
+    const itemIdSha = itemId ? hashOpaqueValue(itemId) : null;
+    const contentIndex = Number.isSafeInteger(frame.content_index)
+      ? frame.content_index
+      : 0;
+    const errObj = isPlainObject(frame.error) ? frame.error : null;
+    return {
+      kind: "provider_transcription_failed",
+      provider: "openai_realtime",
+      item_id_sha256: itemIdSha,
+      content_index: contentIndex,
+      transcription_model: transcriptionModel,
+      error_code:
+        errObj && typeof errObj.code === "string" ? errObj.code : null,
+      error_type:
+        errObj && typeof errObj.type === "string" ? errObj.type : null,
+    };
+  }
   if (frame.type === "response.created" && isPlainObject(frame.response)) {
     const responseId =
       typeof frame.response.id === "string" && frame.response.id.length > 0
@@ -152,41 +307,7 @@ export function extractOpenAiUsageObservation(frame) {
         response_status: responseStatus,
       };
     }
-    const usage = frame.response.usage;
-    const sanitizedUsage = {
-      total_tokens: usage.total_tokens,
-      input_tokens: usage.input_tokens,
-      output_tokens: usage.output_tokens,
-      ...(isPlainObject(usage.input_token_details)
-        ? {
-            input_token_details: {
-              cached_tokens: usage.input_token_details.cached_tokens,
-              text_tokens: usage.input_token_details.text_tokens,
-              audio_tokens: usage.input_token_details.audio_tokens,
-              ...(isPlainObject(usage.input_token_details.cached_tokens_details)
-                ? {
-                    cached_tokens_details: {
-                      text_tokens:
-                        usage.input_token_details.cached_tokens_details
-                          .text_tokens,
-                      audio_tokens:
-                        usage.input_token_details.cached_tokens_details
-                          .audio_tokens,
-                    },
-                  }
-                : {}),
-            },
-          }
-        : {}),
-      ...(isPlainObject(usage.output_token_details)
-        ? {
-            output_token_details: {
-              text_tokens: usage.output_token_details.text_tokens,
-              audio_tokens: usage.output_token_details.audio_tokens,
-            },
-          }
-        : {}),
-    };
+    const sanitizedUsage = sanitizeOpenAiUsageObject(frame.response.usage);
     return {
       kind: "provider_usage",
       provider: "openai_realtime",
@@ -607,6 +728,7 @@ export function installUsageObserverOnTransportFactory({
   hostedWebsocketModule,
   report,
   isEgressBlocked = () => null,
+  getProviderBudgetState = () => null,
 }) {
   const original =
     hostedWebsocketModule.createHostedNativeVoiceTransportFactory;
@@ -658,14 +780,21 @@ export function installUsageObserverOnTransportFactory({
       let turnReceivedUsage = false;
       let turnHasActivity = false;
       const seenOpenAiResponseIds = new Set();
+      const seenOpenAiDoneResponseIds = new Set();
+      const seenOpenAiTranscriptionIds = new Set();
+      let configuredTranscriptionModel = null;
+      let configuredTranscriptionActive = false;
+      let configuredInputAudioFormat = "audio/pcmu";
+      let bufferedAudioBytes = 0;
       const sessionTokenState = createSessionTokenLimitState();
       activeTransports.add(entry);
 
       const safeReport = (obs) => {
         try {
-          report({ ...obs, connection_id: connectionId });
+          return report({ ...obs, connection_id: connectionId });
         } catch {
           // Never interrupt the call on observer errors.
+          return undefined;
         }
       };
 
@@ -687,6 +816,7 @@ export function installUsageObserverOnTransportFactory({
         const origSend = transport.send.bind(transport);
         transport.send = (payload) => {
           if (typeof payload === "string") {
+            let guardError = null;
             try {
               const parsed = JSON.parse(payload);
               const enforced = enforceOutgoingFrameTokenLimits(
@@ -728,17 +858,134 @@ export function installUsageObserverOnTransportFactory({
                   error_code: enforced.exceeded.reason,
                   error_type: "input_ceiling_exceeded",
                 });
-                throw new Error(enforced.exceeded.reason);
+                guardError = new Error(enforced.exceeded.reason);
+                throw guardError;
+              }
+              if (provider === "openai_realtime") {
+                if (
+                  parsed.type === "session.update" &&
+                  isPlainObject(parsed.session)
+                ) {
+                  const fmtType = parsed.session.audio?.input?.format?.type;
+                  if (typeof fmtType === "string" && fmtType) {
+                    configuredInputAudioFormat = fmtType;
+                  }
+                  const txInfo = extractSessionTranscriptionModel(
+                    parsed.session,
+                  );
+                  if (txInfo.present) {
+                    if (txInfo.cleared) {
+                      configuredTranscriptionActive = false;
+                      configuredTranscriptionModel = null;
+                    } else {
+                      configuredTranscriptionActive = true;
+                      configuredTranscriptionModel = txInfo.model;
+                      if (
+                        !isSupportedOpenAiTranscriptionModel(
+                          configuredTranscriptionModel,
+                        )
+                      ) {
+                        const reason = `pricing_unavailable_for_transcription_model:${configuredTranscriptionModel || "missing"}`;
+                        safeReport({
+                          kind: "provider_transcription_blocked",
+                          provider,
+                          transcription_model: configuredTranscriptionModel,
+                          reason,
+                        });
+                        guardError = new Error(reason);
+                        throw guardError;
+                      }
+                    }
+                  }
+                } else if (
+                  parsed.type === "input_audio_buffer.append" &&
+                  typeof parsed.audio === "string"
+                ) {
+                  bufferedAudioBytes += Buffer.from(
+                    parsed.audio,
+                    "base64",
+                  ).byteLength;
+                } else if (parsed.type === "input_audio_buffer.clear") {
+                  bufferedAudioBytes = 0;
+                } else if (parsed.type === "input_audio_buffer.commit") {
+                  if (configuredTranscriptionActive) {
+                    if (
+                      !isSupportedOpenAiTranscriptionModel(
+                        configuredTranscriptionModel,
+                      )
+                    ) {
+                      const reason = `pricing_unavailable_for_transcription_model:${configuredTranscriptionModel || "missing"}`;
+                      safeReport({
+                        kind: "provider_transcription_blocked",
+                        provider,
+                        transcription_model: configuredTranscriptionModel,
+                        reason,
+                      });
+                      guardError = new Error(reason);
+                      throw guardError;
+                    }
+                    const estimatedCostUsd =
+                      estimateOpenAiTranscriptionReservationUsd({
+                        modelId: configuredTranscriptionModel,
+                        audioBytes: bufferedAudioBytes,
+                        audioFormat: configuredInputAudioFormat,
+                      });
+                    const budgetState = getProviderBudgetState?.();
+                    if (
+                      budgetState?.stopped ||
+                      (typeof budgetState?.remaining_usd === "number" &&
+                        estimatedCostUsd > budgetState.remaining_usd)
+                    ) {
+                      const reason =
+                        budgetState?.stop_reason ||
+                        "budget_exhausted_before_transcription";
+                      safeReport({
+                        kind: "provider_transcription_blocked",
+                        provider,
+                        transcription_model: configuredTranscriptionModel,
+                        reason,
+                      });
+                      guardError = new Error(reason);
+                      throw guardError;
+                    }
+                    const decision = safeReport({
+                      kind: "provider_transcription_reserve",
+                      provider,
+                      transcription_model: configuredTranscriptionModel,
+                      estimated_audio_bytes: bufferedAudioBytes,
+                      audio_format: configuredInputAudioFormat,
+                      estimated_cost_usd: estimatedCostUsd,
+                    });
+                    if (decision && decision.ok === false) {
+                      guardError = new Error(
+                        decision.reason ||
+                          "budget_exhausted_before_transcription",
+                      );
+                      throw guardError;
+                    }
+                    const blockedNow = isEgressBlocked?.();
+                    if (blockedNow) {
+                      safeReport({
+                        kind: "provider_transcription_blocked",
+                        provider,
+                        transcription_model: configuredTranscriptionModel,
+                        reason: `provider_egress_blocked:${blockedNow}`,
+                      });
+                      guardError = new Error(
+                        `provider_egress_blocked:${blockedNow}`,
+                      );
+                      throw guardError;
+                    }
+                    bufferedAudioBytes = 0;
+                  }
+                }
               }
               if (enforced.modified) {
                 return origSend(JSON.stringify(enforced.frame));
               }
-            } catch (err) {
-              if (
-                err instanceof Error &&
-                err.message.includes("ceiling_exceeded")
-              ) {
-                throw err;
+            } catch {
+              if (guardError) {
+                throw guardError;
               }
               // Forward unmodified if not JSON.
             }
@@ -767,7 +1014,22 @@ export function installUsageObserverOnTransportFactory({
         try {
           const frame = JSON.parse(event.data);
           if (provider === "openai_realtime") {
-            const obs = extractOpenAiUsageObservation(frame);
+            if (
+              (frame.type === "session.created" ||
+                frame.type === "session.updated") &&
+              isPlainObject(frame.session)
+            ) {
+              const txInfo = extractSessionTranscriptionModel(frame.session);
+              if (txInfo.present && !txInfo.cleared && txInfo.model) {
+                configuredTranscriptionActive = true;
+                configuredTranscriptionModel = txInfo.model;
+              }
+              return;
+            }
+            const obs = extractOpenAiUsageObservation(frame, {
+              transcriptionModel: configuredTranscriptionModel,
+              trackCommitted: configuredTranscriptionActive,
+            });
             if (!obs) return;
             if (obs.kind === "provider_response_start") {
               const rid = obs.response_id_sha256;
@@ -778,11 +1040,29 @@ export function installUsageObserverOnTransportFactory({
               return;
             }
             if (
-              (obs.kind === "provider_usage" ||
-                obs.kind === "provider_usage_missing") &&
-              obs.response_id_sha256
+              obs.kind === "provider_usage" ||
+              obs.kind === "provider_usage_missing"
             ) {
-              seenOpenAiResponseIds.delete(obs.response_id_sha256);
+              const rid = obs.response_id_sha256;
+              if (rid) {
+                if (
+                  obs.kind === "provider_usage" &&
+                  seenOpenAiDoneResponseIds.has(rid)
+                ) {
+                  return;
+                }
+                seenOpenAiResponseIds.delete(rid);
+                if (obs.kind === "provider_usage") {
+                  seenOpenAiDoneResponseIds.add(rid);
+                }
+              }
+            }
+            if (obs.kind === "provider_transcription_usage") {
+              const tid = obs.transcription_id ?? obs.item_id_sha256;
+              if (tid) {
+                if (seenOpenAiTranscriptionIds.has(tid)) return;
+                seenOpenAiTranscriptionIds.add(tid);
+              }
             }
             safeReport(obs);
           } else {
@@ -828,6 +1108,7 @@ let providerEgressBlockedReason =
   process.env.VOICE_COMPARE_BLOCK_PROVIDER_EGRESS === "1"
     ? "s7_kill_switch_zero_egress"
     : null;
+let providerBudgetState = null;
 
 function installWebSocketEgressGuard({ report }) {
   const OriginalWebSocket = globalThis.WebSocket;
@@ -1029,6 +1310,7 @@ if (
       hostedWebsocketModule,
       report: sendIpc,
       isEgressBlocked: () => providerEgressBlockedReason,
+      getProviderBudgetState: () => providerBudgetState,
     });
     if (process.connected) {
       const identity = computeDistIdentityFromDisk(workerDist);
@@ -1044,6 +1326,19 @@ if (
     }
     process.on("message", (msg) => {
       if (!msg || typeof msg !== "object") return;
+      if (msg.kind === "update_provider_budget_state") {
+        providerBudgetState = {
+          remaining_usd:
+            typeof msg.remaining_usd === "number" &&
+            Number.isFinite(msg.remaining_usd)
+              ? msg.remaining_usd
+              : null,
+          stopped: Boolean(msg.stopped),
+          stop_reason:
+            typeof msg.stop_reason === "string" ? msg.stop_reason : null,
+        };
+        return;
+      }
       if (msg.kind === "set_provider_egress_blocked") {
         if (msg.blocked) {
           providerEgressBlockedReason =

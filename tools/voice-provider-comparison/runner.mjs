@@ -270,6 +270,8 @@ export async function runComparisonForProvider({
   costMeter,
   callDriver,
   resetDbState,
+  preparedResetInfo = null,
+  activateDbState = null,
   restoreDbState = null,
   skipFinalRestore = false,
   verifyApiBinding = null,
@@ -381,7 +383,12 @@ export async function runComparisonForProvider({
       );
     }
 
-    const resetInfo = await resetDbState({ provider, modelId });
+    const resetInfo = preparedResetInfo
+      ? ((await (typeof activateDbState === "function"
+          ? activateDbState({ provider, modelId })
+          : preparedResetInfo.activate?.({ provider, modelId }))) ??
+        preparedResetInfo)
+      : await resetDbState({ provider, modelId });
     if (typeof resetInfo?.restoreOriginalState === "function") {
       restoreFn = resetInfo.restoreOriginalState;
     }
@@ -394,6 +401,7 @@ export async function runComparisonForProvider({
         modelId,
         resetInfo,
         condition,
+        phase: "before_provider",
       });
       if (!bindingCheck || bindingCheck.ok !== true) {
         throw new Error(
@@ -538,6 +546,31 @@ export async function runComparisonForProvider({
           if (typeof graceTimer.unref === "function") graceTimer.unref();
         }
       };
+
+      // Per-call runtime DB/API/Destinations binding verification BEFORE dialing.
+      if (typeof verifyApiBinding === "function") {
+        const callBindingCheck = await verifyApiBinding({
+          provider,
+          modelId,
+          resetInfo,
+          condition,
+          callId: group.call_id,
+          phase: "before_call",
+        });
+        if (!callBindingCheck || callBindingCheck.ok !== true) {
+          const reason =
+            callBindingCheck?.reason ||
+            `api_binding_verification_failed:${provider}:${group.call_id}`;
+          hardStopReason = reason;
+          costMeter.stopped = true;
+          costMeter.stopReason = costMeter.stopReason ?? reason;
+          costMeter.persistentAdapter?.persistStop?.({
+            provider,
+            reason: costMeter.stopReason,
+          });
+          throw new Error(reason);
+        }
+      }
 
       // Warm up worker runtime (ARI WS only; zero provider connection) AFTER
       // budget/limit admission and BEFORE starting the single-call timer so
@@ -843,6 +876,9 @@ export async function runSameConditionComparison({
   createCostMeter,
   callDriver,
   resetDbState,
+  prepareDbState = null,
+  activateDbState = null,
+  releaseDbState = null,
   restoreDbState = null,
   verifyApiBinding = null,
   runS7KillSwitch,
@@ -868,12 +904,169 @@ export async function runSameConditionComparison({
     }
     return info;
   };
+  const wrappedPrepareDbState = async (ctx) => {
+    const info =
+      typeof prepareDbState === "function"
+        ? await prepareDbState(ctx)
+        : await wrappedResetDbState(ctx);
+    if (typeof info?.restoreOriginalState === "function") {
+      restoreFn = info.restoreOriginalState;
+    }
+    return info;
+  };
 
   const runsByProvider = {};
   let globalHardStopReason = null;
 
   try {
+    // Build all provider cost meters upfront so we can detect pre-existing
+    // hard stops and condition mismatches BEFORE touching DB or spawning APIs.
+    const costMetersByProvider = new Map();
     for (const entry of providers) {
+      const costMeter = createCostMeter({
+        ...entry,
+        approvedCapUsd: authorization.approvedCapsUsd[entry.provider],
+        approvedGoogleCapUsd: authorization.approvedCapsUsd.gemini_live,
+      });
+      costMetersByProvider.set(entry.provider, costMeter);
+
+      if (!globalHardStopReason && googleLedger?.stopped) {
+        globalHardStopReason =
+          googleLedger.stopReason ?? "google_ledger_previously_stopped";
+      }
+      const diskGlobalStop =
+        costMeter?.persistentAdapter?.syncState?.()?.global_hard_stop ?? null;
+      if (!globalHardStopReason && diskGlobalStop?.stopped) {
+        globalHardStopReason = diskGlobalStop.reason ?? "global_hard_stop";
+      }
+      if (
+        !globalHardStopReason &&
+        costMeter?.stopped &&
+        isHardStopReason(costMeter?.stopReason)
+      ) {
+        globalHardStopReason = costMeter.stopReason;
+      }
+    }
+
+    if (globalHardStopReason) {
+      for (const entry of providers) {
+        runsByProvider[entry.provider] = buildHaltedProviderRun({
+          provider: entry.provider,
+          modelId: entry.modelId,
+          secretVersion:
+            entry.provider === "openai_realtime"
+              ? (entry.openaiSecretVersion ?? authorization.openaiSecretVersion)
+              : null,
+          condition,
+          reason: globalHardStopReason,
+          knownSecrets,
+        });
+      }
+      return buildSideBySideComparisonReport({
+        condition,
+        runsByProvider,
+        googleSharedLedger: googleLedger ? googleLedger.getSummary() : null,
+        d2ProbeSummary,
+        knownSecrets,
+      });
+    }
+
+    for (const entry of providers) {
+      const costMeter = costMetersByProvider.get(entry.provider);
+      if (
+        condition?.max_responses_per_call !== undefined &&
+        costMeter?.maxResponsesPerCall !== condition.max_responses_per_call
+      ) {
+        throw new Error(
+          `max_responses_per_call_mismatch:${entry.provider}:expected=${condition.max_responses_per_call}:actual=${costMeter?.maxResponsesPerCall}`,
+        );
+      }
+    }
+
+    // Phase A (Upfront Pre-Flight): prepare AND verify ALL providers' isolated
+    // DB clones, APIs, Destinations settings, and runtime conditions BEFORE the
+    // very first call of ANY provider is dialed. Any misbinding stops with 0
+    // calls and 0 new ledger spend, and `finally` cleans up all clones/APIs.
+    const preparedByProvider = new Map();
+    const seenDbNames = new Set();
+    const seenApiUrls = new Set();
+    for (const entry of providers) {
+      const prepInfo = await wrappedPrepareDbState({
+        provider: entry.provider,
+        modelId: entry.modelId,
+      });
+      const observedInitialDbSha = prepInfo?.initialDbStateSha256;
+      if (
+        !observedInitialDbSha ||
+        observedInitialDbSha !== condition.initial_db_state_sha256
+      ) {
+        throw new Error(`initial_db_state_mismatch:${entry.provider}`);
+      }
+      if (providers.length > 1) {
+        if (prepInfo?.databaseName) {
+          if (seenDbNames.has(prepInfo.databaseName)) {
+            throw new Error(
+              `shared_provider_database_detected:${entry.provider}:${prepInfo.databaseName}`,
+            );
+          }
+          seenDbNames.add(prepInfo.databaseName);
+        }
+        if (prepInfo?.apiBaseUrl) {
+          if (seenApiUrls.has(prepInfo.apiBaseUrl)) {
+            throw new Error(
+              `shared_provider_api_url_detected:${entry.provider}:${prepInfo.apiBaseUrl}`,
+            );
+          }
+          seenApiUrls.add(prepInfo.apiBaseUrl);
+        }
+      }
+      if (typeof callDriver?.setApiBaseUrl === "function") {
+        await callDriver.setApiBaseUrl(
+          prepInfo?.apiBaseUrl ?? null,
+          entry.provider,
+        );
+      }
+      if (typeof verifyApiBinding === "function") {
+        const bindingCheck = await verifyApiBinding({
+          provider: entry.provider,
+          modelId: entry.modelId,
+          resetInfo: prepInfo,
+          condition,
+          phase: "preflight",
+        });
+        if (!bindingCheck || bindingCheck.ok !== true) {
+          throw new Error(
+            bindingCheck?.reason ||
+              `api_binding_verification_failed:${entry.provider}`,
+          );
+        }
+      }
+      if (typeof callDriver?.getObservedCondition === "function") {
+        const driverCond = await callDriver.getObservedCondition({
+          provider: entry.provider,
+          modelId: entry.modelId,
+        });
+        if (
+          driverCond?.candidateSha &&
+          driverCond.candidateSha !== condition.candidate_sha
+        ) {
+          throw new Error(`candidate_sha_mismatch:${entry.provider}`);
+        }
+        if (
+          driverCond?.audioPackSha256 &&
+          driverCond.audioPackSha256 !== condition.audio_pack_sha256
+        ) {
+          throw new Error(`audio_pack_runtime_mismatch:${entry.provider}`);
+        }
+      }
+      preparedByProvider.set(entry.provider, prepInfo);
+    }
+
+    // Phase B (Sequential Execution): run each pre-verified provider on its
+    // own isolated clone & API, preserving per-call binding verification and
+    // halting remaining providers immediately on any hard stop.
+    for (const entry of providers) {
+      const preparedResetInfo = preparedByProvider.get(entry.provider) ?? null;
       if (!globalHardStopReason && googleLedger?.stopped) {
         globalHardStopReason =
           googleLedger.stopReason ?? "google_ledger_previously_stopped";
@@ -890,46 +1083,58 @@ export async function runSameConditionComparison({
           reason: globalHardStopReason,
           knownSecrets,
         });
+        if (typeof releaseDbState === "function") {
+          await releaseDbState({ provider: entry.provider });
+        } else {
+          await preparedResetInfo?.closeApi?.();
+        }
         continue;
       }
 
-      const costMeter = createCostMeter({
-        ...entry,
-        approvedCapUsd: authorization.approvedCapsUsd[entry.provider],
-        approvedGoogleCapUsd: authorization.approvedCapsUsd.gemini_live,
-      });
-      const providerRun = await runComparisonForProvider({
-        provider: entry.provider,
-        modelId: entry.modelId,
-        condition,
-        costMeter,
-        callDriver,
-        resetDbState: wrappedResetDbState,
-        skipFinalRestore: true,
-        verifyApiBinding,
-        runS7KillSwitch,
-        authorization,
-        approvedMaxCallsPerProvider: authorization.approvedMaxCallsPerProvider,
-        executionStage: authorization.executionStage ?? "full",
-        openaiSecretVersion:
-          entry.provider === "openai_realtime"
-            ? (entry.openaiSecretVersion ?? authorization.openaiSecretVersion)
-            : null,
-        forceHangupGraceMs,
-        knownSecrets,
-      });
-      runsByProvider[entry.provider] = providerRun;
+      const costMeter = costMetersByProvider.get(entry.provider);
+      try {
+        const providerRun = await runComparisonForProvider({
+          provider: entry.provider,
+          modelId: entry.modelId,
+          condition,
+          costMeter,
+          callDriver,
+          resetDbState: wrappedResetDbState,
+          preparedResetInfo,
+          activateDbState,
+          skipFinalRestore: true,
+          verifyApiBinding,
+          runS7KillSwitch,
+          authorization,
+          approvedMaxCallsPerProvider:
+            authorization.approvedMaxCallsPerProvider,
+          executionStage: authorization.executionStage ?? "full",
+          openaiSecretVersion:
+            entry.provider === "openai_realtime"
+              ? (entry.openaiSecretVersion ?? authorization.openaiSecretVersion)
+              : null,
+          forceHangupGraceMs,
+          knownSecrets,
+        });
+        runsByProvider[entry.provider] = providerRun;
 
-      if (providerRun.hard_stopped && providerRun.hard_stop_reason) {
-        globalHardStopReason = providerRun.hard_stop_reason;
-      } else if (googleLedger?.stopped) {
-        globalHardStopReason =
-          googleLedger.stopReason ?? "google_ledger_previously_stopped";
-      } else if (
-        providerRun.cost_ledger?.stopped &&
-        isHardStopReason(providerRun.cost_ledger?.stop_reason)
-      ) {
-        globalHardStopReason = providerRun.cost_ledger.stop_reason;
+        if (providerRun.hard_stopped && providerRun.hard_stop_reason) {
+          globalHardStopReason = providerRun.hard_stop_reason;
+        } else if (googleLedger?.stopped) {
+          globalHardStopReason =
+            googleLedger.stopReason ?? "google_ledger_previously_stopped";
+        } else if (
+          providerRun.cost_ledger?.stopped &&
+          isHardStopReason(providerRun.cost_ledger?.stop_reason)
+        ) {
+          globalHardStopReason = providerRun.cost_ledger.stop_reason;
+        }
+      } finally {
+        if (typeof releaseDbState === "function") {
+          await releaseDbState({ provider: entry.provider });
+        } else {
+          await preparedResetInfo?.closeApi?.();
+        }
       }
     }
 

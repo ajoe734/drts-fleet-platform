@@ -65,6 +65,58 @@ export const UNMETERED_RESPONSE_UPPER_BOUND_USD = Object.freeze({
   gemini_live: 0.06,
 });
 
+export const UNMETERED_TRANSCRIPTION_UPPER_BOUND_USD = 0.05;
+
+/**
+ * Per-model USD pricing schedule for OpenAI Realtime input audio transcription
+ * child connections (e.g. `gpt-transcribe` in `openai-answer-transcript.ts`).
+ *
+ * `whisper-1` is duration-only (no token rates); passing token usage for it
+ * fails closed with `pricing_unavailable_for_transcription_model`.
+ */
+export const OPENAI_TRANSCRIPTION_MODEL_PRICING = Object.freeze({
+  "gpt-transcribe": Object.freeze({
+    audio_input_usd_per_million: 6.0,
+    text_input_usd_per_million: 2.5,
+    cached_audio_input_usd_per_million: 6.0,
+    cached_text_input_usd_per_million: 2.5,
+    text_output_usd_per_million: 10.0,
+    audio_output_usd_per_million: 10.0,
+    duration_usd_per_minute: 0.0045,
+  }),
+  "gpt-4o-transcribe": Object.freeze({
+    audio_input_usd_per_million: 6.0,
+    text_input_usd_per_million: 2.5,
+    cached_audio_input_usd_per_million: 6.0,
+    cached_text_input_usd_per_million: 2.5,
+    text_output_usd_per_million: 10.0,
+    audio_output_usd_per_million: 10.0,
+    duration_usd_per_minute: 0.006,
+  }),
+  "gpt-4o-mini-transcribe": Object.freeze({
+    audio_input_usd_per_million: 3.0,
+    text_input_usd_per_million: 1.25,
+    cached_audio_input_usd_per_million: 3.0,
+    cached_text_input_usd_per_million: 1.25,
+    text_output_usd_per_million: 5.0,
+    audio_output_usd_per_million: 5.0,
+    duration_usd_per_minute: 0.003,
+  }),
+  "whisper-1": Object.freeze({
+    audio_input_usd_per_million: null,
+    text_input_usd_per_million: null,
+    cached_audio_input_usd_per_million: null,
+    cached_text_input_usd_per_million: null,
+    text_output_usd_per_million: null,
+    audio_output_usd_per_million: null,
+    duration_usd_per_minute: 0.006,
+  }),
+});
+
+export const SUPPORTED_OPENAI_TRANSCRIPTION_MODELS = Object.freeze(
+  Object.keys(OPENAI_TRANSCRIPTION_MODEL_PRICING),
+);
+
 /**
  * Per-1M-token USD unit pricing.
  * OpenAI rates match the task brief / official gpt-realtime-2.1 docs
@@ -204,6 +256,273 @@ export function resolveModelPricing(
     );
   }
   return PROVIDER_UNIT_PRICING[provider];
+}
+
+export function isSupportedOpenAiTranscriptionModel(modelId) {
+  if (typeof modelId !== "string" || !modelId.trim()) return false;
+  return Object.hasOwn(OPENAI_TRANSCRIPTION_MODEL_PRICING, modelId.trim());
+}
+
+export function resolveOpenAiTranscriptionPricing(modelId) {
+  const trimmed = typeof modelId === "string" ? modelId.trim() : "";
+  if (!trimmed || !Object.hasOwn(OPENAI_TRANSCRIPTION_MODEL_PRICING, trimmed)) {
+    throw new Error(
+      `pricing_unavailable_for_transcription_model:${trimmed || "missing"}`,
+    );
+  }
+  return OPENAI_TRANSCRIPTION_MODEL_PRICING[trimmed];
+}
+
+/**
+ * Parses OpenAI `conversation.item.input_audio_transcription.completed.usage`
+ * into a strict validated breakdown (supporting both `type: "tokens"` and
+ * `type: "duration"`). Never reads or retains transcript text.
+ */
+export function parseOpenAiTranscriptionUsagePayload(raw) {
+  if (!isPlainObject(raw)) return null;
+  if (raw.type === "duration") {
+    if (!isPositiveFiniteNumber(raw.seconds)) return null;
+    return {
+      usage_type: "duration",
+      duration_seconds: raw.seconds,
+      total_tokens: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+      uncached_audio_input_tokens: 0,
+      cached_audio_input_tokens: 0,
+      uncached_text_input_tokens: 0,
+      cached_text_input_tokens: 0,
+      audio_output_tokens: 0,
+      text_output_tokens: 0,
+      breakdown_available: false,
+    };
+  }
+  if (raw.type !== undefined && raw.type !== "tokens") {
+    return null;
+  }
+  const totalTokens = raw.total_tokens;
+  const inputTokens = raw.input_tokens;
+  const outputTokens = raw.output_tokens;
+  if (
+    !isPositiveInt(totalTokens) ||
+    !isNonNegativeInt(inputTokens) ||
+    !isNonNegativeInt(outputTokens)
+  ) {
+    return null;
+  }
+  if (inputTokens + outputTokens > totalTokens) {
+    return null;
+  }
+
+  const inDetails = isPlainObject(raw.input_token_details)
+    ? raw.input_token_details
+    : null;
+  const outDetails = isPlainObject(raw.output_token_details)
+    ? raw.output_token_details
+    : null;
+
+  let cachedAudioInputTokens = 0;
+  let cachedTextInputTokens = 0;
+  let uncachedAudioInputTokens = 0;
+  let uncachedTextInputTokens = 0;
+  let breakdownAvailable = false;
+
+  if (inDetails) {
+    const cachedTotal = inDetails.cached_tokens ?? 0;
+    const textTotal = inDetails.text_tokens;
+    const audioTotal = inDetails.audio_tokens;
+    if (!isNonNegativeInt(cachedTotal) || cachedTotal > inputTokens) {
+      return null;
+    }
+    if (textTotal !== undefined && !isNonNegativeInt(textTotal)) return null;
+    if (audioTotal !== undefined && !isNonNegativeInt(audioTotal)) return null;
+
+    const cachedDetails = isPlainObject(inDetails.cached_tokens_details)
+      ? inDetails.cached_tokens_details
+      : null;
+
+    if (cachedDetails) {
+      const cText = cachedDetails.text_tokens ?? 0;
+      const cAudio = cachedDetails.audio_tokens ?? 0;
+      if (!isNonNegativeInt(cText) || !isNonNegativeInt(cAudio)) return null;
+      if (cText + cAudio > cachedTotal) return null;
+      cachedTextInputTokens = cText;
+      cachedAudioInputTokens = cAudio;
+      const remainderCached = cachedTotal - cText - cAudio;
+      if (remainderCached > 0) {
+        cachedAudioInputTokens += remainderCached;
+      }
+    } else if (cachedTotal > 0) {
+      const textCap = textTotal ?? 0;
+      cachedTextInputTokens = Math.min(cachedTotal, textCap);
+      cachedAudioInputTokens = cachedTotal - cachedTextInputTokens;
+    }
+
+    if (textTotal !== undefined || audioTotal !== undefined) {
+      const reportedAudio = audioTotal ?? 0;
+      const reportedText = textTotal ?? 0;
+      if (reportedAudio + reportedText > inputTokens) {
+        return null;
+      }
+      const unattributedInput = inputTokens - reportedAudio - reportedText;
+      uncachedAudioInputTokens = Math.max(
+        0,
+        reportedAudio - cachedAudioInputTokens,
+      );
+      uncachedTextInputTokens = Math.max(
+        0,
+        reportedText - cachedTextInputTokens,
+      );
+      uncachedAudioInputTokens += unattributedInput;
+      const sumAccounted =
+        uncachedAudioInputTokens +
+        uncachedTextInputTokens +
+        cachedAudioInputTokens +
+        cachedTextInputTokens;
+      if (sumAccounted !== inputTokens) {
+        uncachedAudioInputTokens = Math.max(0, inputTokens - cachedTotal);
+        uncachedTextInputTokens = 0;
+        cachedAudioInputTokens = cachedTotal;
+        cachedTextInputTokens = 0;
+      }
+      breakdownAvailable = true;
+    } else {
+      uncachedAudioInputTokens = inputTokens - cachedTotal;
+      cachedAudioInputTokens = cachedTotal;
+      cachedTextInputTokens = 0;
+    }
+  } else {
+    uncachedAudioInputTokens = inputTokens;
+  }
+
+  let audioOutputTokens = 0;
+  let textOutputTokens = 0;
+  const unattributedTotal = totalTokens - inputTokens - outputTokens;
+  if (outDetails) {
+    const outText = outDetails.text_tokens;
+    const outAudio = outDetails.audio_tokens;
+    if (outText !== undefined && !isNonNegativeInt(outText)) return null;
+    if (outAudio !== undefined && !isNonNegativeInt(outAudio)) return null;
+    if (outText !== undefined || outAudio !== undefined) {
+      const a = outAudio ?? 0;
+      const t = outText ?? 0;
+      if (a + t > outputTokens) return null;
+      audioOutputTokens = a;
+      textOutputTokens = t + (outputTokens - a - t) + unattributedTotal;
+    } else {
+      textOutputTokens = outputTokens + unattributedTotal;
+    }
+  } else {
+    textOutputTokens = outputTokens + unattributedTotal;
+  }
+
+  return {
+    usage_type: "tokens",
+    duration_seconds: 0,
+    total_tokens: totalTokens,
+    input_tokens: inputTokens,
+    output_tokens: outputTokens + unattributedTotal,
+    uncached_audio_input_tokens: uncachedAudioInputTokens,
+    cached_audio_input_tokens: cachedAudioInputTokens,
+    uncached_text_input_tokens: uncachedTextInputTokens,
+    cached_text_input_tokens: cachedTextInputTokens,
+    audio_output_tokens: audioOutputTokens,
+    text_output_tokens: textOutputTokens,
+    breakdown_available: breakdownAvailable,
+  };
+}
+
+export function computeOpenAiTranscriptionCostUsd(modelId, normalizedUsage) {
+  const rates = resolveOpenAiTranscriptionPricing(modelId);
+  if (!isPlainObject(normalizedUsage)) {
+    throw new Error("invalid_transcription_usage");
+  }
+  if (normalizedUsage.usage_type === "duration") {
+    if (
+      !isPositiveFiniteNumber(rates.duration_usd_per_minute) ||
+      !isPositiveFiniteNumber(normalizedUsage.duration_seconds)
+    ) {
+      throw new Error(
+        `pricing_unavailable_for_transcription_model:${String(modelId)}:duration`,
+      );
+    }
+    return ceilUsdMicros(
+      (normalizedUsage.duration_seconds / 60) * rates.duration_usd_per_minute,
+    );
+  }
+  if (
+    !isPositiveFiniteNumber(rates.audio_input_usd_per_million) ||
+    !isPositiveFiniteNumber(rates.text_input_usd_per_million) ||
+    !isPositiveFiniteNumber(rates.text_output_usd_per_million)
+  ) {
+    throw new Error(
+      `pricing_unavailable_for_transcription_model:${String(modelId)}:tokens`,
+    );
+  }
+  const perMillion = 1_000_000;
+  const cachedAudioRate =
+    rates.cached_audio_input_usd_per_million ??
+    rates.audio_input_usd_per_million;
+  const cachedTextRate =
+    rates.cached_text_input_usd_per_million ?? rates.text_input_usd_per_million;
+  const audioOutRate =
+    rates.audio_output_usd_per_million ?? rates.text_output_usd_per_million;
+  const rawCost =
+    (normalizedUsage.uncached_audio_input_tokens / perMillion) *
+      rates.audio_input_usd_per_million +
+    (normalizedUsage.cached_audio_input_tokens / perMillion) * cachedAudioRate +
+    (normalizedUsage.uncached_text_input_tokens / perMillion) *
+      rates.text_input_usd_per_million +
+    (normalizedUsage.cached_text_input_tokens / perMillion) * cachedTextRate +
+    (normalizedUsage.audio_output_tokens / perMillion) * audioOutRate +
+    (normalizedUsage.text_output_tokens / perMillion) *
+      rates.text_output_usd_per_million;
+  if (!Number.isFinite(rawCost) || rawCost < 0) {
+    throw new Error("invalid_computed_transcription_cost");
+  }
+  return ceilUsdMicros(rawCost);
+}
+
+export function estimateOpenAiTranscriptionReservationUsd({
+  modelId,
+  audioBytes = 0,
+  audioFormat = "audio/pcmu",
+  maxOutputTokens = DEFAULT_OPENAI_MAX_OUTPUT_TOKENS_PER_RESPONSE,
+  maxCallDurationMs = DEFAULT_MAX_CALL_DURATION_MS,
+} = {}) {
+  const rates = resolveOpenAiTranscriptionPricing(modelId);
+  const bytesPerSec = audioFormat === "audio/pcm" ? 48_000 : 8_000;
+  const safeBytes =
+    typeof audioBytes === "number" &&
+    Number.isFinite(audioBytes) &&
+    audioBytes > 0
+      ? audioBytes
+      : 0;
+  const audioSeconds =
+    safeBytes > 0
+      ? Math.max(1, safeBytes / bytesPerSec)
+      : Math.max(1, Math.min(30, maxCallDurationMs / 1000));
+  let tokenCost = 0;
+  if (
+    isPositiveFiniteNumber(rates.audio_input_usd_per_million) &&
+    isPositiveFiniteNumber(rates.text_output_usd_per_million)
+  ) {
+    const audioInputTokens = Math.ceil(audioSeconds * 25);
+    const textInputTokens = 500;
+    const outTokens = isPositiveInt(maxOutputTokens)
+      ? maxOutputTokens
+      : DEFAULT_OPENAI_MAX_OUTPUT_TOKENS_PER_RESPONSE;
+    tokenCost =
+      (audioInputTokens / 1_000_000) * rates.audio_input_usd_per_million +
+      (textInputTokens / 1_000_000) *
+        (rates.text_input_usd_per_million ??
+          rates.audio_input_usd_per_million) +
+      (outTokens / 1_000_000) * rates.text_output_usd_per_million;
+  }
+  const durationCost = isPositiveFiniteNumber(rates.duration_usd_per_minute)
+    ? (audioSeconds / 60) * rates.duration_usd_per_minute
+    : 0;
+  return Math.max(0.01, ceilUsdMicros(Math.max(tokenCost, durationCost)));
 }
 
 export function computeGoogleTtsCostUsd(
@@ -2312,6 +2631,9 @@ export class CostMeter {
     this.activeCall = null;
     this.calls = [];
     this.totals = emptyTokenTotals();
+    this.transcriptionTotals = emptyTokenTotals();
+    this.transcriptionCostUsd = 0;
+    this.transcriptionDurationSeconds = 0;
     this.missingUsageCalls = 0;
 
     if (this.spentUsd >= this.capUsd) {
@@ -2664,7 +2986,12 @@ export class CostMeter {
         inFlightTurn: false,
         turnHasUsage: false,
         chargedUnmetered: false,
+        blockedBeforeSend: false,
         startedResponses: new Set(),
+        startedTranscriptions: new Set(),
+        pendingTranscriptionCommits: 0,
+        transcriptionReservedUsd: 0,
+        transcriptionReservationQueue: [],
       };
       active.connections.set(id, conn);
     }
@@ -2715,13 +3042,22 @@ export class CostMeter {
       reservedUsd: this.nextCallUpperBoundUsd,
       remainingReservedUsd: this.nextCallUpperBoundUsd,
       diskReservedRemainingUsd: this.nextCallUpperBoundUsd,
+      mainResponseReservedUsd: this.nextCallUpperBoundUsd,
+      transcriptionReservedUsd: 0,
       usageEventCount: 0,
+      transcriptionUsageCount: 0,
+      transcriptionCostUsd: 0,
+      transcriptionDurationSeconds: 0,
       tokens: emptyTokenTotals(),
+      transcriptionTokens: emptyTokenTotals(),
       callCostUsd: 0,
       upperBoundAdjustmentUsd: 0,
       maxObservedEventCostUsd: 0,
       connections: new Map(),
       openResponses: new Set(),
+      openTranscriptions: new Set(),
+      recordedResponseIds: new Set(),
+      recordedTranscriptionIds: new Set(),
       missingUsageResponses: 0,
       unmeteredConnections: 0,
       invalidUsageCount: 0,
@@ -2805,6 +3141,42 @@ export class CostMeter {
       };
     }
 
+    // 1b. Reconcile any started or committed OpenAI transcription child items ONCE.
+    if (
+      conn.startedTranscriptions.size > 0 ||
+      conn.pendingTranscriptionCommits > 0
+    ) {
+      const missingTxIds = [...conn.startedTranscriptions];
+      const missingCount =
+        missingTxIds.length + conn.pendingTranscriptionCommits;
+      conn.startedTranscriptions.clear();
+      conn.pendingTranscriptionCommits = 0;
+      for (const id of missingTxIds) {
+        active.openTranscriptions.delete(`${conn.id}:${id}`);
+      }
+      this.#releaseAllConnectionTranscriptionReserves(active, conn);
+      conn.missingUsageCount += missingCount;
+      active.missingUsageResponses += missingCount;
+      const charged = this.#chargeAdjustment(
+        active,
+        missingCount * UNMETERED_TRANSCRIPTION_UPPER_BOUND_USD,
+      );
+      this.stopped = true;
+      this.stopReason =
+        this.stopReason ??
+        (error
+          ? "provider_connection_error_unmetered"
+          : "unreconciled_in_flight_transcription");
+      this.#persistStopIfNeeded(this.stopReason);
+      this.#triggerHangup(this.stopReason);
+      return {
+        ok: false,
+        hangup: true,
+        reason: this.stopReason,
+        charged_upper_bound_usd: charged,
+      };
+    }
+
     // 2. Reconcile any in-flight Gemini turn that produced output without usage ONCE.
     if (conn.inFlightTurn && !conn.turnHasUsage) {
       conn.inFlightTurn = false;
@@ -2818,7 +3190,13 @@ export class CostMeter {
     }
 
     // 3. Reconcile an opened connection that closed with zero usage reports.
-    if (conn.opened && conn.usageCount === 0 && !conn.chargedUnmetered) {
+    if (
+      conn.opened &&
+      conn.usageCount === 0 &&
+      conn.missingUsageCount === 0 &&
+      !conn.chargedUnmetered &&
+      !conn.blockedBeforeSend
+    ) {
       conn.chargedUnmetered = true;
       active.unmeteredConnections += 1;
       const charged = this.#chargeAdjustment(
@@ -2853,6 +3231,491 @@ export class CostMeter {
       };
     }
     return { ok: true, hangup: false };
+  }
+
+  #releaseNextTranscriptionReserve(active, conn) {
+    const released = conn.transcriptionReservationQueue.shift() ?? 0;
+    if (released > 0) {
+      conn.transcriptionReservedUsd = Math.max(
+        0,
+        ceilUsdMicros(conn.transcriptionReservedUsd - released),
+      );
+      active.transcriptionReservedUsd = Math.max(
+        0,
+        ceilUsdMicros(active.transcriptionReservedUsd - released),
+      );
+    }
+    return released;
+  }
+
+  #releaseAllConnectionTranscriptionReserves(active, conn) {
+    let total = 0;
+    while (conn.transcriptionReservationQueue.length > 0) {
+      total += conn.transcriptionReservationQueue.shift() ?? 0;
+    }
+    if (total > 0) {
+      conn.transcriptionReservedUsd = Math.max(
+        0,
+        ceilUsdMicros(conn.transcriptionReservedUsd - total),
+      );
+      active.transcriptionReservedUsd = Math.max(
+        0,
+        ceilUsdMicros(active.transcriptionReservedUsd - total),
+      );
+    }
+    return ceilUsdMicros(total);
+  }
+
+  reserveTranscription(
+    callId,
+    {
+      connectionId = "default",
+      transcriptionModel,
+      audioBytes = 0,
+      audioFormat = "audio/pcmu",
+      estimatedCostUsd = null,
+    } = {},
+  ) {
+    const active = this.activeCall;
+    if (!active || active.callId !== callId) {
+      return {
+        ok: false,
+        blocked: true,
+        hangup: false,
+        reason: "no_matching_active_call",
+      };
+    }
+    const conn = this.#getOrCreateConnection(active, connectionId);
+    let computedReserveUsd;
+    try {
+      computedReserveUsd = estimateOpenAiTranscriptionReservationUsd({
+        modelId: transcriptionModel,
+        audioBytes,
+        audioFormat,
+        maxCallDurationMs: this.maxCallDurationMs,
+      });
+    } catch (err) {
+      conn.blockedBeforeSend = true;
+      const reason =
+        err instanceof Error
+          ? err.message
+          : `pricing_unavailable_for_transcription_model:${String(transcriptionModel || "missing")}`;
+      this.stopped = true;
+      this.stopReason = this.stopReason ?? reason;
+      this.#persistStopIfNeeded(this.stopReason);
+      this.#triggerHangup(this.stopReason);
+      return {
+        ok: false,
+        blocked: true,
+        hangup: true,
+        reason: this.stopReason,
+      };
+    }
+    const reserveUsd = Math.max(
+      computedReserveUsd,
+      isPositiveFiniteNumber(estimatedCostUsd)
+        ? ceilUsdMicros(estimatedCostUsd)
+        : 0,
+    );
+    this.#syncFromDisk();
+    if (this.stopped || this.googleLedger?.stopped) {
+      conn.blockedBeforeSend = true;
+      const reason =
+        this.stopReason ??
+        this.googleLedger?.stopReason ??
+        "budget_exhausted_before_transcription";
+      this.stopped = true;
+      this.stopReason = reason;
+      this.#triggerHangup(reason);
+      return { ok: false, blocked: true, hangup: true, reason };
+    }
+    if (this.persistentAdapter?.reserveAdditionalCallBudget) {
+      const res = this.persistentAdapter.reserveAdditionalCallBudget({
+        provider: this.provider,
+        callId,
+        additionalReservedUsd: reserveUsd,
+        effectiveCapUsd: this.capUsd,
+      });
+      if (!res.ok) {
+        this.#syncFromDisk();
+        conn.blockedBeforeSend = true;
+        this.stopped = true;
+        this.stopReason =
+          this.stopReason ??
+          res.reason ??
+          "budget_exhausted_before_transcription";
+        this.#persistStopIfNeeded(this.stopReason);
+        this.#triggerHangup(this.stopReason);
+        return {
+          ok: false,
+          blocked: true,
+          hangup: true,
+          reason: this.stopReason,
+        };
+      }
+      this.#syncFromDisk();
+    } else {
+      const projectedTotal = ceilUsdMicros(this.committedUsd + reserveUsd);
+      const projectedPerCall =
+        this.perCallCapUsd !== null
+          ? ceilUsdMicros(
+              active.callCostUsd + active.transcriptionReservedUsd + reserveUsd,
+            )
+          : 0;
+      if (
+        projectedTotal > this.capUsd ||
+        (this.perCallCapUsd !== null && projectedPerCall > this.perCallCapUsd)
+      ) {
+        conn.blockedBeforeSend = true;
+        this.stopped = true;
+        this.stopReason =
+          this.stopReason ?? "budget_exhausted_before_transcription";
+        this.#triggerHangup(this.stopReason);
+        return {
+          ok: false,
+          blocked: true,
+          hangup: true,
+          reason: this.stopReason,
+        };
+      }
+    }
+    active.reservedUsd = ceilUsdMicros(active.reservedUsd + reserveUsd);
+    active.transcriptionReservedUsd = ceilUsdMicros(
+      active.transcriptionReservedUsd + reserveUsd,
+    );
+    active.remainingReservedUsd = ceilUsdMicros(
+      active.remainingReservedUsd + reserveUsd,
+    );
+    active.diskReservedRemainingUsd = ceilUsdMicros(
+      active.diskReservedRemainingUsd + reserveUsd,
+    );
+    conn.transcriptionReservedUsd = ceilUsdMicros(
+      conn.transcriptionReservedUsd + reserveUsd,
+    );
+    conn.transcriptionReservationQueue.push(reserveUsd);
+    conn.pendingTranscriptionCommits += 1;
+    return { ok: true, reserved_usd: reserveUsd };
+  }
+
+  recordTranscriptionStart(
+    callId,
+    { connectionId = "default", itemId = null, transcriptionModel = null } = {},
+  ) {
+    const active = this.activeCall;
+    if (!active || active.callId !== callId) return { ok: false };
+    const conn = this.#getOrCreateConnection(active, connectionId);
+    if (conn.pendingTranscriptionCommits > 0) {
+      conn.pendingTranscriptionCommits -= 1;
+    }
+    if (transcriptionModel !== null && transcriptionModel !== undefined) {
+      try {
+        resolveOpenAiTranscriptionPricing(transcriptionModel);
+      } catch (err) {
+        const reason =
+          err instanceof Error
+            ? err.message
+            : `pricing_unavailable_for_transcription_model:${String(transcriptionModel)}`;
+        this.stopped = true;
+        this.stopReason = this.stopReason ?? reason;
+        this.#persistStopIfNeeded(this.stopReason);
+        this.#triggerHangup(this.stopReason);
+        return { ok: false, hangup: true, reason: this.stopReason };
+      }
+    }
+    const id =
+      typeof itemId === "string" && itemId.length > 0
+        ? itemId
+        : `tx-anon-${conn.startedTranscriptions.size + active.transcriptionUsageCount + 1}`;
+    conn.startedTranscriptions.add(id);
+    active.openTranscriptions.add(`${conn.id}:${id}`);
+    return { ok: true, itemId: id };
+  }
+
+  recordTranscriptionBlocked(
+    callId,
+    {
+      connectionId = "default",
+      reason = "transcription_blocked_before_send",
+    } = {},
+  ) {
+    const active = this.activeCall;
+    if (!active || active.callId !== callId) {
+      return { ok: false, blocked: true, hangup: false, reason };
+    }
+    const conn = this.#getOrCreateConnection(active, connectionId);
+    conn.blockedBeforeSend = true;
+    this.stopped = true;
+    this.stopReason = this.stopReason ?? reason;
+    this.#persistStopIfNeeded(this.stopReason);
+    this.#triggerHangup(this.stopReason);
+    return { ok: false, blocked: true, hangup: true, reason: this.stopReason };
+  }
+
+  recordTranscriptionMissingUsage(
+    callId,
+    {
+      connectionId = "default",
+      itemId = null,
+      reason = "partial_missing_transcription_usage",
+    } = {},
+  ) {
+    const active = this.activeCall;
+    if (!active || active.callId !== callId) {
+      return { ok: false, hangup: false, reason: "no_matching_active_call" };
+    }
+    const conn = this.#getOrCreateConnection(active, connectionId);
+    if (itemId && conn.startedTranscriptions.has(itemId)) {
+      conn.startedTranscriptions.delete(itemId);
+      active.openTranscriptions.delete(`${conn.id}:${itemId}`);
+    } else if (conn.pendingTranscriptionCommits > 0) {
+      conn.pendingTranscriptionCommits -= 1;
+    }
+    this.#releaseNextTranscriptionReserve(active, conn);
+    conn.missingUsageCount += 1;
+    active.missingUsageResponses += 1;
+    const charged = this.#chargeAdjustment(
+      active,
+      UNMETERED_TRANSCRIPTION_UPPER_BOUND_USD,
+    );
+    this.stopped = true;
+    this.stopReason = this.stopReason ?? reason;
+    this.#persistStopIfNeeded(this.stopReason);
+    this.#triggerHangup(reason);
+    return {
+      ok: false,
+      hangup: true,
+      reason,
+      charged_upper_bound_usd: charged,
+      spent_usd: this.spentUsd,
+    };
+  }
+
+  recordTranscriptionUsageEvent(
+    callId,
+    rawUsage,
+    {
+      connectionId = "default",
+      itemId = null,
+      transcriptionId = null,
+      transcriptionModel = null,
+    } = {},
+  ) {
+    const active = this.activeCall;
+    if (!active || active.callId !== callId) {
+      return {
+        ok: false,
+        hangup: false,
+        reason: "no_matching_active_call",
+      };
+    }
+    const conn = this.#getOrCreateConnection(active, connectionId);
+    const dedupeToken = transcriptionId ?? itemId;
+    const dedupeKey = dedupeToken ? `${conn.id}:${dedupeToken}` : null;
+    if (dedupeKey && active.recordedTranscriptionIds.has(dedupeKey)) {
+      return {
+        ok: true,
+        duplicate: true,
+        hangup: false,
+        reason: null,
+        event_cost_usd: 0,
+        call_cost_usd: active.callCostUsd,
+        spent_usd: this.spentUsd,
+        cap_usd: this.capUsd,
+      };
+    }
+    if (itemId && conn.startedTranscriptions.has(itemId)) {
+      conn.startedTranscriptions.delete(itemId);
+      active.openTranscriptions.delete(`${conn.id}:${itemId}`);
+    } else if (conn.pendingTranscriptionCommits > 0) {
+      conn.pendingTranscriptionCommits -= 1;
+    }
+    const prevReservedUsd = this.persistentAdapter
+      ? active.diskReservedRemainingUsd
+      : active.remainingReservedUsd;
+    this.#releaseNextTranscriptionReserve(active, conn);
+
+    let eventCostUsd;
+    let normalized;
+    try {
+      resolveOpenAiTranscriptionPricing(transcriptionModel);
+      normalized = parseOpenAiTranscriptionUsagePayload(rawUsage);
+      if (!normalized) {
+        throw new Error("invalid_usage_report");
+      }
+      eventCostUsd = computeOpenAiTranscriptionCostUsd(
+        transcriptionModel,
+        normalized,
+      );
+    } catch (err) {
+      const reason =
+        err instanceof Error && err.message
+          ? err.message
+          : "invalid_usage_report";
+      active.invalidUsageCount += 1;
+      const charged = this.#chargeAdjustment(
+        active,
+        UNMETERED_TRANSCRIPTION_UPPER_BOUND_USD,
+      );
+      this.stopped = true;
+      this.stopReason = this.stopReason ?? reason;
+      this.#persistStopIfNeeded(this.stopReason);
+      this.#triggerHangup(this.stopReason);
+      return {
+        ok: false,
+        hangup: true,
+        reason: this.stopReason,
+        charged_upper_bound_usd: charged,
+      };
+    }
+
+    if (dedupeKey) {
+      active.recordedTranscriptionIds.add(dedupeKey);
+    }
+    conn.usageCount += 1;
+    // NOTE: intentionally do NOT increment active.usageEventCount so a
+    // transcription child connection is NEVER counted as an extra dialogue response.
+    active.transcriptionUsageCount += 1;
+    addTokenTotals(active.tokens, normalized);
+    addTokenTotals(this.totals, normalized);
+    addTokenTotals(active.transcriptionTokens, normalized);
+    addTokenTotals(this.transcriptionTotals, normalized);
+    if (normalized.duration_seconds > 0) {
+      active.transcriptionDurationSeconds += normalized.duration_seconds;
+      this.transcriptionDurationSeconds += normalized.duration_seconds;
+    }
+    active.transcriptionCostUsd = ceilUsdMicros(
+      active.transcriptionCostUsd + eventCostUsd,
+    );
+    this.transcriptionCostUsd = ceilUsdMicros(
+      this.transcriptionCostUsd + eventCostUsd,
+    );
+    active.callCostUsd = ceilUsdMicros(active.callCostUsd + eventCostUsd);
+    this.spentUsd = ceilUsdMicros(this.spentUsd + eventCostUsd);
+
+    const nextTotalReserveUsd = ceilUsdMicros(
+      active.mainResponseReservedUsd + active.transcriptionReservedUsd,
+    );
+    const isFinalResponse = nextTotalReserveUsd === 0;
+    let lockedIncRes = null;
+    if (this.persistentAdapter?.recordIncrementalSpend) {
+      lockedIncRes = this.persistentAdapter.recordIncrementalSpend({
+        provider: this.provider,
+        callId,
+        deltaUsd: eventCostUsd,
+        previousReservedUsd: prevReservedUsd,
+        nextResponseReserveUsd: nextTotalReserveUsd,
+        effectiveCapUsd: this.capUsd,
+        nextTurnHeadroomUsd: nextTotalReserveUsd,
+        isFinalResponse,
+      });
+      const updatedReserved =
+        typeof lockedIncRes.newReservedUsd === "number"
+          ? lockedIncRes.newReservedUsd
+          : 0;
+      active.diskReservedRemainingUsd = updatedReserved;
+      active.remainingReservedUsd = updatedReserved;
+      this.#syncFromDisk();
+    } else {
+      const projected = ceilUsdMicros(
+        this.spentUsd + this.unsettledReservedUsd + nextTotalReserveUsd,
+      );
+      if (
+        ceilUsdMicros(this.spentUsd + this.unsettledReservedUsd) <
+          this.capUsd &&
+        (isFinalResponse || projected <= this.capUsd)
+      ) {
+        active.remainingReservedUsd = nextTotalReserveUsd;
+      } else {
+        active.remainingReservedUsd = 0;
+      }
+    }
+
+    if (lockedIncRes?.stopped) {
+      const reason =
+        lockedIncRes.stopReason ??
+        this.stopReason ??
+        "budget_cap_exceeded_mid_call";
+      this.stopped = true;
+      this.stopReason = reason;
+      this.#persistStopIfNeeded(reason);
+      this.#triggerHangup(reason);
+      return {
+        ok: false,
+        hangup: true,
+        reason,
+        event_cost_usd: eventCostUsd,
+        transcription_model: transcriptionModel,
+        call_cost_usd: active.callCostUsd,
+        spent_usd: this.spentUsd,
+        cap_usd: this.capUsd,
+      };
+    }
+
+    const otherReservedUsd = lockedIncRes
+      ? lockedIncRes.otherReservedUsd
+      : Math.max(
+          0,
+          this.persistentAdapter
+            ? ceilUsdMicros(
+                this.unsettledReservedUsd - active.diskReservedRemainingUsd,
+              )
+            : this.unsettledReservedUsd,
+        );
+    const effectiveSpent = ceilUsdMicros(this.spentUsd + otherReservedUsd);
+    const exceededTotal = effectiveSpent >= this.capUsd;
+    const exceededPerCall =
+      this.perCallCapUsd !== null && active.callCostUsd >= this.perCallCapUsd;
+    if (exceededTotal || exceededPerCall) {
+      const reason = exceededTotal
+        ? "budget_cap_exceeded_mid_call"
+        : "per_call_budget_cap_exceeded";
+      this.stopped = true;
+      this.stopReason = reason;
+      this.#persistStopIfNeeded(reason);
+      this.#triggerHangup(reason);
+      return {
+        ok: false,
+        hangup: true,
+        reason,
+        event_cost_usd: eventCostUsd,
+        transcription_model: transcriptionModel,
+        call_cost_usd: active.callCostUsd,
+        spent_usd: this.spentUsd,
+        cap_usd: this.capUsd,
+      };
+    }
+
+    if (
+      active.mainResponseReservedUsd > 0 &&
+      active.usageEventCount < this.maxResponsesPerCall &&
+      ceilUsdMicros(effectiveSpent + nextTotalReserveUsd) > this.capUsd
+    ) {
+      this.stopped = true;
+      this.stopReason = "budget_headroom_exhausted_mid_call";
+      this.#persistStopIfNeeded(this.stopReason);
+      this.#triggerHangup(this.stopReason);
+      return {
+        ok: false,
+        hangup: true,
+        reason: this.stopReason,
+        event_cost_usd: eventCostUsd,
+        transcription_model: transcriptionModel,
+        call_cost_usd: active.callCostUsd,
+        spent_usd: this.spentUsd,
+        cap_usd: this.capUsd,
+      };
+    }
+
+    return {
+      ok: true,
+      hangup: false,
+      reason: null,
+      event_cost_usd: eventCostUsd,
+      transcription_model: transcriptionModel,
+      call_cost_usd: active.callCostUsd,
+      spent_usd: this.spentUsd,
+      cap_usd: this.capUsd,
+    };
   }
 
   recordResponseStart(callId, { connectionId = "default", responseId } = {}) {
@@ -2926,6 +3789,50 @@ export class CostMeter {
           connectionId: connId,
           responseId: obs.response_id_sha256,
         });
+      case "provider_transcription_reserve":
+        return this.reserveTranscription(callId, {
+          connectionId: connId,
+          transcriptionModel: obs.transcription_model,
+          audioBytes: obs.estimated_audio_bytes,
+          audioFormat: obs.audio_format,
+          estimatedCostUsd: obs.estimated_cost_usd,
+        });
+      case "provider_transcription_start":
+        return this.recordTranscriptionStart(callId, {
+          connectionId: connId,
+          itemId: obs.item_id_sha256 ?? null,
+          transcriptionModel: obs.transcription_model ?? null,
+        });
+      case "provider_transcription_usage":
+        return this.recordTranscriptionUsageEvent(callId, obs.usage, {
+          connectionId: connId,
+          itemId: obs.item_id_sha256 ?? null,
+          transcriptionId: obs.transcription_id ?? obs.item_id_sha256 ?? null,
+          transcriptionModel: obs.transcription_model ?? null,
+        });
+      case "provider_transcription_usage_missing":
+        return this.recordTranscriptionMissingUsage(callId, {
+          connectionId: connId,
+          itemId: obs.item_id_sha256 ?? null,
+          reason: "partial_missing_transcription_usage",
+        });
+      case "provider_transcription_failed":
+        return this.recordTranscriptionMissingUsage(callId, {
+          connectionId: connId,
+          itemId: obs.item_id_sha256 ?? null,
+          reason:
+            typeof obs.error_code === "string" && obs.error_code.trim()
+              ? `provider_transcription_failed:${obs.error_code.trim()}`
+              : "provider_transcription_failed",
+        });
+      case "provider_transcription_blocked":
+        return this.recordTranscriptionBlocked(callId, {
+          connectionId: connId,
+          reason:
+            typeof obs.reason === "string" && obs.reason.trim()
+              ? obs.reason.trim()
+              : "transcription_blocked_before_send",
+        });
       case "provider_turn_activity":
         return this.recordTurnActivity(callId, connId);
       case "provider_usage":
@@ -2998,6 +3905,22 @@ export class CostMeter {
       };
     }
     const conn = this.#getOrCreateConnection(active, connectionId);
+    const responseDedupeKey = responseId ? `${conn.id}:${responseId}` : null;
+    if (
+      responseDedupeKey &&
+      active.recordedResponseIds.has(responseDedupeKey)
+    ) {
+      return {
+        ok: true,
+        duplicate: true,
+        hangup: false,
+        reason: null,
+        event_cost_usd: 0,
+        call_cost_usd: active.callCostUsd,
+        spent_usd: this.spentUsd,
+        cap_usd: this.capUsd,
+      };
+    }
     if (responseId) {
       active.openResponses.delete(responseId);
       conn.startedResponses.delete(responseId);
@@ -3026,6 +3949,9 @@ export class CostMeter {
       this.pricingSchedule,
       this.modelId,
     );
+    if (responseDedupeKey) {
+      active.recordedResponseIds.add(responseDedupeKey);
+    }
     conn.usageCount += 1;
     conn.turnHasUsage = true;
     conn.inFlightTurn = false;
@@ -3046,11 +3972,20 @@ export class CostMeter {
             ceilUsdMicros(active.maxObservedEventCostUsd * 1.25),
           )
         : this.perResponseReserveUsd;
-    const isFinalResponse = active.usageEventCount >= this.maxResponsesPerCall;
+    const isFinalMainResponse =
+      active.usageEventCount >= this.maxResponsesPerCall;
     const prevReservedUsd = this.persistentAdapter
       ? active.diskReservedRemainingUsd
       : active.remainingReservedUsd;
-    const nextReserveUsd = isFinalResponse ? 0 : effectiveHeadroomForTurn;
+    const nextMainReserveUsd = isFinalMainResponse
+      ? 0
+      : effectiveHeadroomForTurn;
+    active.mainResponseReservedUsd = nextMainReserveUsd;
+    const nextReserveUsd = ceilUsdMicros(
+      nextMainReserveUsd + active.transcriptionReservedUsd,
+    );
+    const isFinalResponse =
+      isFinalMainResponse && active.transcriptionReservedUsd === 0;
 
     let lockedIncRes = null;
     if (this.persistentAdapter?.recordIncrementalSpend) {
@@ -3444,9 +4379,43 @@ export class CostMeter {
       }
     }
 
+    // Reconcile any unclosed connections that still have pending/started transcriptions.
+    for (const conn of active.connections.values()) {
+      if (
+        conn.startedTranscriptions.size > 0 ||
+        conn.pendingTranscriptionCommits > 0
+      ) {
+        const missingTxIds = [...conn.startedTranscriptions];
+        const missingCount =
+          missingTxIds.length + conn.pendingTranscriptionCommits;
+        conn.startedTranscriptions.clear();
+        conn.pendingTranscriptionCommits = 0;
+        for (const id of missingTxIds) {
+          active.openTranscriptions.delete(`${conn.id}:${id}`);
+        }
+        this.#releaseAllConnectionTranscriptionReserves(active, conn);
+        conn.missingUsageCount += missingCount;
+        active.missingUsageResponses += missingCount;
+        this.#chargeAdjustment(
+          active,
+          missingCount * UNMETERED_TRANSCRIPTION_UPPER_BOUND_USD,
+        );
+        if (!this.stopped) {
+          this.stopped = true;
+          this.stopReason = "unreconciled_in_flight_transcription";
+        }
+      }
+    }
+
     // Reconcile any unclosed connections that never reported valid usage.
     for (const conn of active.connections.values()) {
-      if (conn.opened && conn.usageCount === 0 && !conn.chargedUnmetered) {
+      if (
+        conn.opened &&
+        conn.usageCount === 0 &&
+        conn.missingUsageCount === 0 &&
+        !conn.chargedUnmetered &&
+        !conn.blockedBeforeSend
+      ) {
         conn.chargedUnmetered = true;
         active.unmeteredConnections += 1;
         this.#chargeAdjustment(
@@ -3477,7 +4446,9 @@ export class CostMeter {
 
     const completelyMissing =
       connectedToProvider &&
-      (active.usageEventCount === 0 || active.tokens.total_tokens === 0);
+      ((active.usageEventCount === 0 && active.transcriptionUsageCount === 0) ||
+        (active.tokens.total_tokens === 0 &&
+          active.transcriptionDurationSeconds === 0));
 
     if (completelyMissing) {
       this.missingUsageCalls += 1;
@@ -3494,6 +4465,8 @@ export class CostMeter {
         connected_to_provider: true,
         duration_seconds: durationSeconds,
         usage_event_count: active.usageEventCount,
+        transcription_usage_count: active.transcriptionUsageCount,
+        transcription_cost_usd: active.transcriptionCostUsd,
         usage_status: "missing",
         missing_usage_responses: active.missingUsageResponses,
         unmetered_connections: active.unmeteredConnections,
@@ -3553,6 +4526,8 @@ export class CostMeter {
         connected_to_provider: true,
         duration_seconds: durationSeconds,
         usage_event_count: active.usageEventCount,
+        transcription_usage_count: active.transcriptionUsageCount,
+        transcription_cost_usd: active.transcriptionCostUsd,
         usage_status: usageStatus,
         missing_usage_responses: active.missingUsageResponses,
         unmetered_connections: active.unmeteredConnections,
@@ -3583,6 +4558,8 @@ export class CostMeter {
       connected_to_provider: Boolean(connectedToProvider),
       duration_seconds: durationSeconds,
       usage_event_count: active.usageEventCount,
+      transcription_usage_count: active.transcriptionUsageCount,
+      transcription_cost_usd: active.transcriptionCostUsd,
       usage_status: usageStatus,
       missing_usage_responses: 0,
       unmetered_connections: 0,
@@ -3631,6 +4608,9 @@ export class CostMeter {
       stop_reason: this.stopReason,
       missing_usage_calls: this.missingUsageCalls,
       totals: { ...this.totals },
+      transcription_totals: { ...this.transcriptionTotals },
+      transcription_cost_usd: this.transcriptionCostUsd,
+      transcription_duration_seconds: this.transcriptionDurationSeconds,
       call_count: this.calls.length,
       calls: this.calls.map((c) => ({ ...c, tokens: { ...c.tokens } })),
       google_ledger: this.googleLedger ? this.googleLedger.getSummary() : null,

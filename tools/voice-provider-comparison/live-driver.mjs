@@ -628,7 +628,8 @@ export function createPostgresDbAdapter({
   let isolationVerified = false;
   let baseline = null;
   let activeDb = null;
-  let activeBoundApi = null;
+  let activeProvider = null;
+  const preparedByProvider = new Map();
   let cloneSeq = 0;
   const runToken = randomBytes(4).toString("hex");
   const createdDatabases = [];
@@ -846,19 +847,34 @@ export function createPostgresDbAdapter({
     return baseline;
   }
 
-  async function closeActiveBoundApi() {
-    if (activeBoundApi) {
-      const api = activeBoundApi;
-      activeBoundApi = null;
-      if (typeof api.close === "function") {
-        await api.close();
-      }
+  async function closeProviderApi(provider) {
+    const key = provider || "default";
+    const entry = preparedByProvider.get(key);
+    if (!entry?.boundApi) return;
+    const api = entry.boundApi;
+    entry.boundApi = null;
+    if (typeof api.close === "function") {
+      await api.close();
     }
   }
 
   async function restoreOriginalState() {
-    await closeActiveBoundApi();
+    const closePromises = [];
+    for (const entry of preparedByProvider.values()) {
+      if (entry?.boundApi) {
+        const api = entry.boundApi;
+        entry.boundApi = null;
+        if (typeof api.close === "function") {
+          closePromises.push(Promise.resolve().then(() => api.close()));
+        }
+      }
+    }
+    if (closePromises.length > 0) {
+      await Promise.allSettled(closePromises);
+    }
+    preparedByProvider.clear();
     activeDb = null;
+    activeProvider = null;
     for (const [fixedDb, prevFlag] of savedFixedDbFlags.entries()) {
       if (!SAFE_PG_IDENT_RE.test(fixedDb)) continue;
       try {
@@ -905,9 +921,51 @@ export function createPostgresDbAdapter({
     };
   }
 
-  async function resetDbState({ provider } = {}) {
+  function formatPreparedInfo(entry, actualSha, ordersCount) {
+    return {
+      initialDbStateSha256: actualSha,
+      ordersCount,
+      databaseName: entry.databaseName,
+      databaseUrl: entry.databaseUrl,
+      apiBaseUrl: entry.apiBaseUrl,
+      activate: () => activateProviderEnvironment({ provider: entry.provider }),
+      closeApi: () => closeProviderApi(entry.provider),
+      restoreOriginalState,
+    };
+  }
+
+  async function activateProviderEnvironment({ provider } = {}) {
     const snap = captureBaseline();
-    await closeActiveBoundApi();
+    const key = provider || "default";
+    const entry = preparedByProvider.get(key);
+    if (!entry) {
+      throw new Error(`provider_environment_not_prepared:${key}`);
+    }
+    activeProvider = key;
+    activeDb = entry.databaseName;
+
+    const orders = getOrdersSnapshot(activeDb);
+    const actualSha = computeOrdersSnapshotSha256(orders);
+    if (actualSha !== snap.baselineOrdersSha256) {
+      throw new Error(
+        `baseline_restore_mismatch:expected=${snap.baselineOrdersSha256}:actual=${actualSha}`,
+      );
+    }
+    const actualParity = getVoiceParityDigest(activeDb);
+    if (actualParity !== snap.baselineVoiceParityDigest) {
+      throw new Error(
+        `baseline_voice_parity_mismatch:expected=${snap.baselineVoiceParityDigest}:actual=${actualParity}`,
+      );
+    }
+    return formatPreparedInfo(entry, actualSha, orders.length);
+  }
+
+  async function prepareProviderEnvironment({ provider } = {}) {
+    const snap = captureBaseline();
+    const key = provider || "default";
+    if (preparedByProvider.has(key)) {
+      return activateProviderEnvironment({ provider: key });
+    }
     const fixedDb =
       provider && fixedDbByProvider.has(provider)
         ? fixedDbByProvider.get(provider)
@@ -927,6 +985,7 @@ export function createPostgresDbAdapter({
       );
       createdDatabases.push(targetDb);
     }
+    activeProvider = key;
     activeDb = targetDb;
 
     psql(
@@ -951,10 +1010,11 @@ export function createPostgresDbAdapter({
     }
 
     const databaseUrl = buildDatabaseUrl(activeDb);
+    let boundApi = null;
     let boundApiBaseUrl = null;
     if (typeof bindApiForDatabase === "function") {
       const bound = await bindApiForDatabase({
-        provider: provider ?? "default",
+        provider: key,
         databaseName: activeDb,
         databaseUrl,
         pgContainer: trimmedContainer,
@@ -965,37 +1025,58 @@ export function createPostgresDbAdapter({
       if (!bound || typeof bound.apiBaseUrl !== "string" || !bound.apiBaseUrl) {
         throw new Error(`invalid_bound_api_for_database:${activeDb}`);
       }
-      activeBoundApi = bound;
+      boundApi = bound;
       boundApiBaseUrl = bound.apiBaseUrl;
     }
 
-    return {
-      initialDbStateSha256: actualSha,
-      ordersCount: orders.length,
+    const entry = {
+      provider: key,
       databaseName: activeDb,
       databaseUrl,
+      boundApi,
       apiBaseUrl: boundApiBaseUrl,
-      restoreOriginalState,
+      initialDbStateSha256: actualSha,
+      ordersCount: orders.length,
     };
+    preparedByProvider.set(key, entry);
+    return formatPreparedInfo(entry, actualSha, orders.length);
+  }
+
+  async function resetDbState({ provider } = {}) {
+    const key = provider || "default";
+    if (preparedByProvider.has(key)) {
+      return activateProviderEnvironment({ provider: key });
+    }
+    return prepareProviderEnvironment({ provider: key });
   }
 
   async function verifyApiDatabaseBinding({
-    apiBaseUrl,
+    provider = null,
+    databaseName = null,
+    apiBaseUrl = null,
     expectedMapsDestinationsEnabled = DEFAULT_MAPS_DESTINATIONS_ENABLED,
     authHeaders = {},
     fetchImpl = globalThis.fetch,
     timeoutMs = 10_000,
   } = {}) {
-    if (!activeDb) {
+    const entry = provider ? preparedByProvider.get(provider) : null;
+    const targetDb = databaseName ?? entry?.databaseName ?? activeDb;
+    const targetBoundApi =
+      entry?.boundApi ??
+      (activeProvider
+        ? (preparedByProvider.get(activeProvider)?.boundApi ?? null)
+        : null);
+    const resolvedApiBaseUrl = apiBaseUrl ?? entry?.apiBaseUrl ?? null;
+    if (!targetDb) {
       throw new Error("no_active_clone_database_for_binding_check");
     }
-    if (typeof apiBaseUrl !== "string" || !apiBaseUrl.trim()) {
-      throw new Error(`missing_api_base_url_for_binding_check:${activeDb}`);
+    if (typeof resolvedApiBaseUrl !== "string" || !resolvedApiBaseUrl.trim()) {
+      throw new Error(`missing_api_base_url_for_binding_check:${targetDb}`);
     }
-    const normalizedBase = apiBaseUrl.trim().replace(/\/+$/, "");
+    const normalizedBase = resolvedApiBaseUrl.trim().replace(/\/+$/, "");
     const apiOrigin = new URL(normalizedBase).origin;
     const nonce = `vpc_db_probe_${randomBytes(8).toString("hex")}`;
-    const prevFlag = getAdmissionFlagState(activeDb);
+    const prevFlag = getAdmissionFlagState(targetDb);
     const prevDescEscaped = String(prevFlag.description ?? "").replace(
       /'/g,
       "''",
@@ -1005,7 +1086,7 @@ export function createPostgresDbAdapter({
       `UPDATE admin.feature_flags
        SET description = '${markerDesc}', updated_at = now()
        WHERE flag_key = 'voice.admissionStopped' AND tenant_id IS NULL;`,
-      { database: activeDb },
+      { database: targetDb },
     );
 
     let destinationsProof = null;
@@ -1062,7 +1143,7 @@ export function createPostgresDbAdapter({
 
       if (!observedDesc || !observedDesc.includes(nonce)) {
         throw new Error(
-          `api_db_binding_verification_failed:${activeDb}:marker_not_observed_on_api:status=${String(probeStatus)}`,
+          `api_db_binding_verification_failed:${targetDb}:marker_not_observed_on_api:status=${String(probeStatus)}`,
         );
       }
 
@@ -1107,17 +1188,17 @@ export function createPostgresDbAdapter({
         } else if (effectiveBackend === "mock") {
           destinationsProof = "api_health_mock_backend";
         } else if (
-          activeBoundApi?.env?.GOOGLE_MAPS_DESTINATIONS_ENABLED === "false"
+          targetBoundApi?.env?.GOOGLE_MAPS_DESTINATIONS_ENABLED === "false"
         ) {
           let procVerified = true;
           if (
-            typeof activeBoundApi.pid === "number" &&
-            activeBoundApi.pid > 0 &&
-            existsSync(`/proc/${activeBoundApi.pid}/environ`)
+            typeof targetBoundApi.pid === "number" &&
+            targetBoundApi.pid > 0 &&
+            existsSync(`/proc/${targetBoundApi.pid}/environ`)
           ) {
             try {
               const rawEnv = readFileSync(
-                `/proc/${activeBoundApi.pid}/environ`,
+                `/proc/${targetBoundApi.pid}/environ`,
                 "utf8",
               );
               const entries = rawEnv.split("\0");
@@ -1152,13 +1233,13 @@ export function createPostgresDbAdapter({
         `UPDATE admin.feature_flags
          SET description = '${prevDescEscaped}', updated_at = now()
          WHERE flag_key = 'voice.admissionStopped' AND tenant_id IS NULL;`,
-        { database: activeDb },
+        { database: targetDb },
       );
     }
 
     return {
       ok: true,
-      databaseName: activeDb,
+      databaseName: targetDb,
       apiBaseUrl: normalizedBase,
       nonceVerified: true,
       mapsDestinationsEnabled: Boolean(expectedMapsDestinationsEnabled),
@@ -1167,12 +1248,20 @@ export function createPostgresDbAdapter({
   }
 
   return {
+    activateProviderEnvironment,
     captureBaseline,
-    getActiveBoundApi: () => activeBoundApi,
+    closeProviderApi,
+    getActiveBoundApi: () =>
+      activeProvider
+        ? (preparedByProvider.get(activeProvider)?.boundApi ?? null)
+        : null,
     getActiveDatabaseName: () => activeDb,
+    getPreparedDatabaseName: (provider) =>
+      preparedByProvider.get(provider || "default")?.databaseName ?? null,
     getAdmissionFlagState,
     getOrdersSnapshot,
     getVoiceParityDigest,
+    prepareProviderEnvironment,
     queryActiveDb,
     resetDbState,
     restoreOriginalState,
@@ -1637,8 +1726,8 @@ export function createLiveVoiceComparisonDriver({
   }
 
   let currentApiBaseUrl = apiBaseUrl;
-  let dynamicBoundApiBaseUrl = null;
-  let dynamicBoundProvider = null;
+  let dynamicBoundApiBaseUrlFallback = null;
+  const dynamicBoundApiBaseUrlByProvider = new Map();
   let activeBoundApiBaseUrl = null;
   let runtime = null;
   let activeProvider = null;
@@ -1659,11 +1748,11 @@ export function createLiveVoiceComparisonDriver({
   let observedCandidateSha = null;
 
   function resolveApiBaseUrlForProvider(provider) {
-    if (
-      dynamicBoundApiBaseUrl &&
-      (!dynamicBoundProvider || dynamicBoundProvider === provider)
-    ) {
-      return dynamicBoundApiBaseUrl;
+    if (provider && dynamicBoundApiBaseUrlByProvider.has(provider)) {
+      return dynamicBoundApiBaseUrlByProvider.get(provider);
+    }
+    if (dynamicBoundApiBaseUrlFallback) {
+      return dynamicBoundApiBaseUrlFallback;
     }
     const mapped =
       apiBaseUrlByProvider && typeof apiBaseUrlByProvider === "object"
@@ -2150,18 +2239,30 @@ export function createLiveVoiceComparisonDriver({
     setApiBaseUrl(nextUrl, provider = null) {
       if (typeof nextUrl === "string" && nextUrl.trim()) {
         const trimmed = nextUrl.trim();
-        if (
-          trimmed !== dynamicBoundApiBaseUrl ||
-          (provider ?? null) !== dynamicBoundProvider
-        ) {
-          dynamicBoundApiBaseUrl = trimmed;
-          dynamicBoundProvider = provider ?? null;
+        if (provider) {
+          if (dynamicBoundApiBaseUrlByProvider.get(provider) !== trimmed) {
+            dynamicBoundApiBaseUrlByProvider.set(provider, trimmed);
+            if (activeProvider === provider) {
+              activeBoundApiBaseUrl = null;
+            }
+          }
+        } else if (trimmed !== dynamicBoundApiBaseUrlFallback) {
+          dynamicBoundApiBaseUrlFallback = trimmed;
           activeBoundApiBaseUrl = null;
         }
       } else if (nextUrl === null || nextUrl === undefined) {
-        if (dynamicBoundApiBaseUrl !== null) {
-          dynamicBoundApiBaseUrl = null;
-          dynamicBoundProvider = null;
+        if (provider) {
+          if (dynamicBoundApiBaseUrlByProvider.delete(provider)) {
+            if (activeProvider === provider) {
+              activeBoundApiBaseUrl = null;
+            }
+          }
+        } else if (
+          dynamicBoundApiBaseUrlFallback !== null ||
+          dynamicBoundApiBaseUrlByProvider.size > 0
+        ) {
+          dynamicBoundApiBaseUrlFallback = null;
+          dynamicBoundApiBaseUrlByProvider.clear();
           activeBoundApiBaseUrl = null;
         }
       }

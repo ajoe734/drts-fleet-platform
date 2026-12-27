@@ -18,16 +18,20 @@ import {
   DEFAULT_MAX_RESPONSES_PER_CALL_BY_PROVIDER,
   computeGoogleMapsCostUsd,
   computeGoogleTtsCostUsd,
+  computeOpenAiTranscriptionCostUsd,
   computeUsageCostUsd,
   CostMeter,
   estimateConservativeCallUpperBoundUsd,
   estimateMapsWorstCasePerBookingCallUsd,
   estimateMaxSingleResponseCostUsd,
+  estimateOpenAiTranscriptionReservationUsd,
   estimatePerResponseReservationUsd,
   estimateWorstCaseMapsCallsForTool,
   GoogleSharedBudgetLedger,
   MAX_RETRIES,
   normalizeProviderUsage,
+  parseOpenAiTranscriptionUsagePayload,
+  resolveOpenAiTranscriptionPricing,
   // @ts-expect-error -- untyped harness module
 } from "../../../tools/voice-provider-comparison/pricing-and-budget.mjs";
 import {
@@ -2487,5 +2491,99 @@ process.stdout.write(JSON.stringify({ dialed, stopped: report.providers.openai_r
         (s: { status: string }) => s.status === "pass" || s.status === "fail",
       ),
     ).toBe(false);
+  });
+
+  it("R5-1: prices transcription models by modality and duration, rejects unknown models/token mismatch, and shares the US$5 cap across secret versions 1 and 2", () => {
+    // 1. gpt-transcribe: audio $6/1M, text $2.5/1M, text output $10/1M
+    const parsedGptTx = parseOpenAiTranscriptionUsagePayload({
+      type: "tokens",
+      input_tokens: 1000,
+      output_tokens: 200,
+      total_tokens: 1200,
+      input_token_details: { audio_tokens: 600, text_tokens: 400 },
+    });
+    expect(parsedGptTx).not.toBeNull();
+    // 600*$6 + 400*$2.5 + 200*$10 = 0.0036 + 0.001 + 0.002 = $0.0066
+    expect(
+      computeOpenAiTranscriptionCostUsd("gpt-transcribe", parsedGptTx),
+    ).toBe(0.0066);
+
+    // 2. gpt-4o-mini-transcribe: half rate = $0.0033
+    expect(
+      computeOpenAiTranscriptionCostUsd("gpt-4o-mini-transcribe", parsedGptTx),
+    ).toBe(0.0033);
+
+    // 3. whisper-1: duration-only ($0.006/min -> 30s = $0.003); token payload rejected
+    const parsedDur = parseOpenAiTranscriptionUsagePayload({
+      type: "duration",
+      seconds: 30,
+    });
+    expect(computeOpenAiTranscriptionCostUsd("whisper-1", parsedDur)).toBe(
+      0.003,
+    );
+    expect(() =>
+      computeOpenAiTranscriptionCostUsd("whisper-1", parsedGptTx),
+    ).toThrow(/pricing_unavailable_for_transcription_model:whisper-1:tokens/);
+
+    // 4. Unknown transcription model rejected everywhere.
+    expect(() => resolveOpenAiTranscriptionPricing("gpt-unknown-tx")).toThrow(
+      /pricing_unavailable_for_transcription_model:gpt-unknown-tx/,
+    );
+    expect(() =>
+      estimateOpenAiTranscriptionReservationUsd({ modelId: "gpt-unknown-tx" }),
+    ).toThrow(/pricing_unavailable_for_transcription_model:gpt-unknown-tx/);
+
+    // 5. Rejects zero total_tokens or inconsistent breakdown.
+    expect(
+      parseOpenAiTranscriptionUsagePayload({
+        type: "tokens",
+        total_tokens: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+      }),
+    ).toBeNull();
+    expect(
+      parseOpenAiTranscriptionUsagePayload({
+        type: "tokens",
+        total_tokens: 10,
+        input_tokens: 8,
+        output_tokens: 5,
+      }),
+    ).toBeNull();
+
+    // 6. Spending under OpenAI secret version "1" and switching to "2" shares the SAME US$5 cap.
+    const dir = makeTempDir("drts-vpc-r5-secret-");
+    const ledgerPath = path.join(dir, "ledger.json");
+    initLedgerFile(ledgerPath, { openaiCapUsd: 5, googleCapUsd: 2 });
+    const h1 = createPersistentLedgerHandle(ledgerPath);
+    const m1 = h1.createProviderCostMeter({
+      provider: "openai_realtime",
+      modelId: "gpt-realtime-2.1",
+      capUsd: 5,
+      maxCalls: 5,
+      openaiSecretVersion: "1",
+    });
+    expect(m1.beginCall("c_v1").ok).toBe(true);
+    // Spend $4.60 in version 1 -> triggers headroom stop and persists across versions.
+    m1.recordUsageEvent("c_v1", {
+      total_tokens: 143750,
+      input_tokens: 143750,
+      output_tokens: 0,
+      input_token_details: { audio_tokens: 143750, text_tokens: 0 },
+    });
+    m1.endCall("c_v1", { connectedToProvider: true });
+
+    const h2 = createPersistentLedgerHandle(ledgerPath);
+    const m2 = h2.createProviderCostMeter({
+      provider: "openai_realtime",
+      modelId: "gpt-realtime-2.1",
+      capUsd: 5,
+      maxCalls: 5,
+      openaiSecretVersion: "2",
+    });
+    expect(m2.spentUsd).toBeGreaterThanOrEqual(4.6);
+    expect(m2.canStartNextCall("c_v2").allowed).toBe(false);
+    expect(m2.beginCall("c_v2").ok).toBe(false);
+    expect(h2.getState().openai_realtime.secret_versions_used).toEqual(["1"]);
   });
 });

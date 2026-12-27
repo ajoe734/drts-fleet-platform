@@ -1,10 +1,12 @@
 import {
   existsSync,
   mkdtempSync,
+  readFileSync,
   readdirSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -36,6 +38,10 @@ import {
   CostMeter,
   // @ts-expect-error -- untyped harness module
 } from "../../../tools/voice-provider-comparison/pricing-and-budget.mjs";
+import {
+  installUsageObserverOnTransportFactory,
+  // @ts-expect-error -- untyped harness module
+} from "../../../tools/voice-provider-comparison/provider-usage-preload.mjs";
 import {
   runComparisonForProvider,
   runSameConditionComparison,
@@ -657,5 +663,485 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
       await fakeTts.close();
       await fakeApi.close();
     }
+  }, 60_000);
+
+  it("R5-1: meters and prices compiled OpenAiRealtimeDuplexSession confirmation transcription child connections across both completion orders, deduplicates, and fails closed", async () => {
+    const req = createRequire(import.meta.url);
+    const hostedWsMod = req(
+      path.join(
+        REPO_ROOT,
+        "apps/voice-media-worker/dist/providers/native-voice/hosted-native-websocket.js",
+      ),
+    );
+    const { OpenAiRealtimeDuplexSession, createOpenAiRealtimeDuplexProfile } =
+      req(
+        path.join(
+          REPO_ROOT,
+          "apps/voice-media-worker/dist/providers/native-voice/openai-realtime-duplex-session.js",
+        ),
+      );
+
+    class FakeSocket extends EventTarget {
+      static instances: FakeSocket[] = [];
+      readyState = 0;
+      bufferedAmount = 0;
+      binaryType = "arraybuffer";
+      sent: Array<Record<string, unknown>> = [];
+      closed = false;
+      constructor() {
+        super();
+        FakeSocket.instances.push(this);
+      }
+      send(data: string | Uint8Array) {
+        if (this.closed) return;
+        this.sent.push(
+          typeof data === "string"
+            ? (JSON.parse(data) as Record<string, unknown>)
+            : { binary: true },
+        );
+      }
+      close(code = 1000, reason = "") {
+        if (this.closed) return;
+        this.closed = true;
+        this.readyState = 3;
+        const ev = new Event("close") as Event & {
+          code: number;
+          reason: string;
+        };
+        ev.code = code;
+        ev.reason = reason;
+        this.dispatchEvent(ev);
+      }
+      serverOpen() {
+        this.readyState = 1;
+        this.dispatchEvent(new Event("open"));
+      }
+      serverMessage(obj: Record<string, unknown>) {
+        if (this.closed) return;
+        this.dispatchEvent(
+          new MessageEvent("message", { data: JSON.stringify(obj) }),
+        );
+      }
+    }
+
+    const VALID_SHA = "a".repeat(40);
+    const VALID_AUDIO_SHA = "b".repeat(64);
+    const VALID_DB_SHA = "c".repeat(64);
+
+    const runCase = async ({
+      order = "judgment_first" as "judgment_first" | "transcription_first",
+      transcriptionModel = "gpt-transcribe",
+      includeTranscriptionUsage = true,
+      duplicateEvents = false,
+      disconnectChildBeforeCompleted = false,
+      priorSpentUsd = 0,
+    } = {}) => {
+      FakeSocket.instances = [];
+      const dir = makeTempDir("drts-vpc-r5-tx-");
+      const ledgerPath = path.join(dir, "ledger.json");
+      initLedgerFile(ledgerPath, { openaiCapUsd: 5, googleCapUsd: 2 });
+      if (priorSpentUsd > 0) {
+        const st = JSON.parse(readFileSync(ledgerPath, "utf8")) as {
+          openai_realtime: { spent_usd: number };
+        };
+        st.openai_realtime.spent_usd = priorSpentUsd;
+        writeFileSync(ledgerPath, JSON.stringify(st, null, 2) + "\n");
+      }
+
+      let activeObserver: ((obs: Record<string, unknown>) => unknown) | null =
+        null;
+      const restore = installUsageObserverOnTransportFactory({
+        hostedWebsocketModule: hostedWsMod,
+        report: (obs: Record<string, unknown>) => activeObserver?.(obs),
+      });
+
+      try {
+        const handle = createPersistentLedgerHandle(ledgerPath);
+        const googleLedger = handle.createGoogleSharedLedger();
+        const cond = buildSameConditionDescriptor({
+          candidateSha: VALID_SHA,
+          audioPackSha256: VALID_AUDIO_SHA,
+          initialDbStateSha256: VALID_DB_SHA,
+        });
+
+        let confirmTranscript: string | undefined;
+        let childCommitSentCount = 0;
+
+        const report = await runSameConditionComparison({
+          condition: cond,
+          providers: [
+            { provider: "openai_realtime", modelId: "gpt-realtime-2.1" },
+          ],
+          authorization: {
+            mode: "live",
+            executePaid: true,
+            userConsentRecorded: true,
+            openaiKeyVerifiedFree: true,
+            approvedCapsUsd: { openai_realtime: 5, gemini_live: 2 },
+            approvedMaxCallsPerProvider: 1,
+            providers: ["openai_realtime"],
+            openaiModelId: "gpt-realtime-2.1",
+            openaiSecretVersion: "2",
+            ledgerLoaded: true,
+            executionStage: "openai-trial",
+            openaiTrialVerified: false,
+          },
+          googleLedger,
+          createCostMeter: ({
+            provider,
+            modelId,
+          }: {
+            provider: string;
+            modelId: string;
+          }) =>
+            handle.createProviderCostMeter({
+              provider,
+              modelId,
+              capUsd: 5,
+              maxCalls: 1,
+              openaiSecretVersion: "2",
+              googleLedger,
+            }),
+          resetDbState: async () => ({ initialDbStateSha256: VALID_DB_SHA }),
+          callDriver: {
+            runCallGroup: async ({
+              recordProviderObservation,
+            }: {
+              recordProviderObservation: (
+                obs: Record<string, unknown>,
+              ) => unknown;
+            }) => {
+              activeObserver = recordProviderObservation;
+              const ac = new AbortController();
+              const factory =
+                hostedWsMod.createHostedNativeVoiceTransportFactory(
+                  { provider: "openai", modelId: "gpt-realtime-2.1" },
+                  {
+                    expiresAt: Date.now() + 60_000,
+                    signal: ac.signal,
+                    allowsTarget: () => true,
+                  },
+                  FakeSocket,
+                );
+              const session = new OpenAiRealtimeDuplexSession(
+                factory,
+                "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1",
+                "local-fake-token",
+                createOpenAiRealtimeDuplexProfile("gpt-realtime-2.1"),
+              );
+              const events: Array<{ kind: string; callId?: string }> = [];
+              session.onEvent((e: { kind: string; callId?: string }) =>
+                events.push(e),
+              );
+
+              const connectP = session.connect();
+              const mainWs = FakeSocket.instances[0]!;
+              mainWs.serverOpen();
+              await connectP;
+
+              mainWs.serverMessage({
+                event_id: "evt_sc",
+                type: "session.created",
+                session: {
+                  type: "realtime",
+                  id: "sess_1",
+                },
+              });
+              mainWs.serverMessage({
+                event_id: "evt_su",
+                type: "session.updated",
+                session: {
+                  type: "realtime",
+                  audio: {
+                    input: {
+                      format: { type: "audio/pcmu" },
+                      transcription: {
+                        model: transcriptionModel,
+                        languages: ["zh"],
+                      },
+                    },
+                  },
+                },
+              });
+
+              mainWs.serverMessage({
+                event_id: "evt_rc1",
+                type: "response.created",
+                response: { id: "resp_1", status: "in_progress" },
+              });
+              const done1 = {
+                event_id: "evt_rd1",
+                type: "response.done",
+                response: {
+                  id: "resp_1",
+                  status: "completed",
+                  output: [],
+                  usage: {
+                    input_tokens: 90,
+                    output_tokens: 10,
+                    total_tokens: 100,
+                  },
+                },
+              };
+              mainWs.serverMessage(done1);
+              if (duplicateEvents) mainWs.serverMessage(done1);
+
+              const confAc = new AbortController();
+              session.requestConfirmationDecision(
+                {
+                  requestId: "req_1",
+                  audio: Buffer.alloc(320, 0x7f),
+                  instructions: "judge confirm",
+                },
+                confAc.signal,
+              );
+              const childWs = FakeSocket.instances[1] ?? null;
+
+              const sendMainJudgment = () => {
+                const confArgs = JSON.stringify({
+                  proposal_ref: "prop_1",
+                  decision: "confirm",
+                });
+                mainWs.serverMessage({
+                  event_id: "evt_rc2",
+                  type: "response.created",
+                  response: {
+                    id: "resp_2",
+                    status: "in_progress",
+                    metadata: { confirmation_request_id: "req_1" },
+                  },
+                });
+                mainWs.serverMessage({
+                  event_id: "evt_fc2",
+                  type: "response.function_call_arguments.done",
+                  response_id: "resp_2",
+                  item_id: "item_fc2",
+                  output_index: 1,
+                  call_id: "call_c1",
+                  name: "respond_to_confirmation",
+                  arguments: confArgs,
+                });
+                const done2 = {
+                  event_id: "evt_rd2",
+                  type: "response.done",
+                  response: {
+                    id: "resp_2",
+                    status: "completed",
+                    metadata: { confirmation_request_id: "req_1" },
+                    output: [
+                      { id: "item_r2", type: "reasoning" },
+                      {
+                        id: "item_fc2",
+                        type: "function_call",
+                        name: "respond_to_confirmation",
+                        call_id: "call_c1",
+                        arguments: confArgs,
+                      },
+                    ],
+                    usage: {
+                      input_tokens: 90,
+                      output_tokens: 10,
+                      total_tokens: 100,
+                    },
+                  },
+                };
+                mainWs.serverMessage(done2);
+                if (duplicateEvents) mainWs.serverMessage(done2);
+              };
+
+              const sendChildTranscription = () => {
+                if (!childWs) return;
+                childWs.serverOpen();
+                childCommitSentCount = childWs.sent.filter(
+                  (f) => f.type === "input_audio_buffer.commit",
+                ).length;
+                if (childCommitSentCount === 0) {
+                  childWs.close(1000, "blocked");
+                  return;
+                }
+                childWs.serverMessage({
+                  type: "session.created",
+                  session: { id: "transcription" },
+                });
+                childWs.serverMessage({
+                  type: "input_audio_buffer.committed",
+                  item_id: "i",
+                });
+                if (disconnectChildBeforeCompleted) {
+                  childWs.close(1006, "drop");
+                  return;
+                }
+                const completed = {
+                  type: "conversation.item.input_audio_transcription.completed",
+                  item_id: "i",
+                  content_index: 0,
+                  transcript: "好",
+                  ...(includeTranscriptionUsage
+                    ? {
+                        usage: {
+                          type: "tokens",
+                          input_tokens: 12,
+                          output_tokens: 3,
+                          total_tokens: 15,
+                          input_token_details: {
+                            audio_tokens: 12,
+                            text_tokens: 0,
+                          },
+                        },
+                      }
+                    : {}),
+                };
+                if (duplicateEvents) {
+                  const origClose = childWs.close.bind(childWs);
+                  childWs.close = () => {};
+                  childWs.serverMessage(completed);
+                  childWs.serverMessage(completed);
+                  childWs.close = origClose;
+                  origClose(1000, "done");
+                } else {
+                  childWs.serverMessage(completed);
+                }
+              };
+
+              if (order === "judgment_first") {
+                sendMainJudgment();
+                sendChildTranscription();
+              } else {
+                sendChildTranscription();
+                sendMainJudgment();
+              }
+
+              if (
+                events.some(
+                  (e) => e.kind === "tool_proposal" && e.callId === "call_c1",
+                )
+              ) {
+                confirmTranscript =
+                  await session.confirmationTranscript("call_c1");
+              }
+
+              session.terminate();
+              ac.abort();
+              return { connectedToProvider: true, observationsByScenario: {} };
+            },
+          },
+        });
+
+        const ledgerState = handle.getState();
+        let verifyError: string | null = null;
+        try {
+          recordOpenAiTrialVerification(ledgerPath, {
+            verifiedBy: "r5-test",
+            note: "r5",
+          });
+        } catch (err) {
+          verifyError = err instanceof Error ? err.message : String(err);
+        }
+
+        const serialized = JSON.stringify(report) + JSON.stringify(ledgerState);
+        return {
+          report,
+          ledgerState,
+          call: report.providers.openai_realtime.cost_ledger.calls[0],
+          confirmTranscript,
+          childCommitSentCount,
+          verifyError,
+          hasTranscriptLeak:
+            serialized.includes('"transcript"') || serialized.includes("好"),
+        };
+      } finally {
+        restore();
+      }
+    };
+
+    // Order A (judgment first) & Order B (transcription first) & duplicate events.
+    for (const opts of [
+      { order: "judgment_first" as const },
+      { order: "transcription_first" as const },
+      { order: "judgment_first" as const, duplicateEvents: true },
+    ]) {
+      const res = await runCase(opts);
+      expect(res.confirmTranscript).toBe("好");
+      expect(res.childCommitSentCount).toBe(1);
+      expect(res.call.tokens.total_tokens).toBe(215);
+      expect(res.call.tokens.input_tokens).toBe(192);
+      expect(res.call.tokens.output_tokens).toBe(23);
+      expect(res.call.usage_event_count).toBe(2);
+      expect(res.call.transcription_usage_count).toBe(1);
+      expect(res.call.usage_status).toBe("reported");
+      expect(res.call.missing_usage_responses).toBe(0);
+      expect(res.call.unmetered_connections).toBe(0);
+      expect(res.report.providers.openai_realtime.cost_ledger.spent_usd).toBe(
+        0.007142,
+      );
+      expect(res.ledgerState.openai_realtime.unsettled_reserved_usd).toBe(0);
+      expect(res.ledgerState.openai_realtime.trial_call.completed).toBe(true);
+      expect(res.verifyError).toBeNull();
+      expect(res.hasTranscriptLeak).toBe(false);
+    }
+
+    // Missing transcription usage: fails closed, charges $0.05 once, rejects verification.
+    const missing = await runCase({ includeTranscriptionUsage: false });
+    expect(missing.call.tokens.total_tokens).toBe(200);
+    expect(missing.call.usage_status).toBe("partial_missing");
+    expect(missing.call.missing_usage_responses).toBe(1);
+    expect(missing.call.unmetered_connections).toBe(0);
+    expect(missing.report.providers.openai_realtime.cost_ledger.spent_usd).toBe(
+      0.05704,
+    );
+    expect(missing.ledgerState.openai_realtime.trial_call.completed).toBe(
+      false,
+    );
+    expect(missing.verifyError).toMatch(/partial_missing_transcription_usage/);
+
+    // Child disconnects after commit without completed event.
+    const disconnected = await runCase({
+      disconnectChildBeforeCompleted: true,
+    });
+    expect(disconnected.call.usage_status).toBe("partial_missing");
+    expect(disconnected.call.missing_usage_responses).toBe(1);
+    expect(disconnected.call.unmetered_connections).toBe(0);
+    expect(
+      disconnected.report.providers.openai_realtime.cost_ledger.stop_reason,
+    ).toBe("unreconciled_in_flight_transcription");
+    expect(disconnected.ledgerState.openai_realtime.trial_call.completed).toBe(
+      false,
+    );
+
+    // Unknown transcription model: blocked BEFORE commit frame is ever sent.
+    const unknownModel = await runCase({
+      transcriptionModel: "gpt-transcribe-unknown",
+    });
+    expect(unknownModel.childCommitSentCount).toBe(0);
+    expect(unknownModel.call.unmetered_connections).toBe(0);
+    expect(
+      unknownModel.report.providers.openai_realtime.cost_ledger.stopped,
+    ).toBe(true);
+    expect(
+      unknownModel.report.providers.openai_realtime.cost_ledger.stop_reason,
+    ).toMatch(/pricing_unavailable_for_transcription_model/);
+    expect(unknownModel.ledgerState.openai_realtime.trial_call.completed).toBe(
+      false,
+    );
+
+    // Insufficient OpenAI budget BEFORE commit (transcription_first so main call is still healthy).
+    const lowBudget = await runCase({
+      order: "transcription_first",
+      priorSpentUsd: 4.52,
+    });
+    expect(lowBudget.childCommitSentCount).toBe(0);
+    expect(lowBudget.call.unmetered_connections).toBe(0);
+    expect(lowBudget.report.providers.openai_realtime.cost_ledger.stopped).toBe(
+      true,
+    );
+    expect(
+      lowBudget.report.providers.openai_realtime.cost_ledger.stop_reason,
+    ).toBe("budget_exhausted_before_transcription");
+    expect(
+      lowBudget.report.providers.openai_realtime.cost_ledger.spent_usd,
+    ).toBeLessThanOrEqual(5.0);
+    expect(lowBudget.ledgerState.openai_realtime.trial_call.completed).toBe(
+      false,
+    );
   }, 60_000);
 });

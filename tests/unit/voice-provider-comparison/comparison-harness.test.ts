@@ -898,8 +898,9 @@ describe("voice provider comparison harness (offline)", () => {
     expect(boundCalls).toHaveLength(2);
     expect(boundCalls[0]!.dbName).not.toBe(boundCalls[1]!.dbName);
     expect(boundCalls.every((b) => b.closed)).toBe(true);
-    expect(seenApiUrls).toHaveLength(2);
-    expect(seenApiUrls[0]).not.toBe(seenApiUrls[1]);
+    const uniqueApiUrls = [...new Set(seenApiUrls)];
+    expect(uniqueApiUrls).toHaveLength(2);
+    expect(uniqueApiUrls[0]).not.toBe(uniqueApiUrls[1]);
     expect(seenOrdersByGemini).toEqual([0]);
     // Baseline DB untouched & all clone/template DBs dropped.
     expect(dbs.size).toBe(1);
@@ -1444,5 +1445,205 @@ describe("voice provider comparison harness (offline)", () => {
     } finally {
       await driver.close();
     }
+  });
+
+  it("R5-2: pre-prepares and verifies ALL providers before call #1 so misbinding on either provider, Destinations ON on provider #2, or mid-run drift stops with 0 extra calls and full cleanup", async () => {
+    const cond = buildSameConditionDescriptor({
+      candidateSha: VALID_SHA,
+      audioPackSha256: VALID_AUDIO_SHA,
+      initialDbStateSha256: VALID_DB_SHA,
+    });
+
+    const runMisbindCase = async ({
+      failOnProvider,
+      failReason,
+      failOnPhase = "preflight",
+      failCallId = null,
+    }: {
+      failOnProvider: string;
+      failReason: string;
+      failOnPhase?: string;
+      failCallId?: string | null;
+    }) => {
+      const prepared: Array<{ provider: string; closed: boolean }> = [];
+      let restored = false;
+      const dialed: string[] = [];
+      const verifyPhases: Array<{ provider: string; phase?: string }> = [];
+      const meters = new Map<string, InstanceType<typeof CostMeter>>();
+
+      let thrown: Error | null = null;
+      try {
+        await runSameConditionComparison({
+          condition: cond,
+          providers: [
+            { provider: "openai_realtime", modelId: "gpt-realtime-2.1" },
+            {
+              provider: "gemini_live",
+              modelId: "gemini-live-2.5-flash-native-audio",
+            },
+          ],
+          authorization: makeValidAuth({ approvedMaxCallsPerProvider: 2 }),
+          createCostMeter: ({
+            provider,
+            modelId,
+          }: {
+            provider: string;
+            modelId: string;
+          }) => {
+            const m = new CostMeter({
+              provider,
+              modelId,
+              capUsd: provider === "openai_realtime" ? 5 : 2,
+              maxCalls: 2,
+            });
+            meters.set(provider, m);
+            return m;
+          },
+          prepareDbState: async ({ provider }: { provider: string }) => {
+            const entry = { provider, closed: false };
+            prepared.push(entry);
+            return {
+              initialDbStateSha256: VALID_DB_SHA,
+              databaseName: `vpc_clone_${provider}`,
+              apiBaseUrl: `http://127.0.0.1:${provider === "openai_realtime" ? 18101 : 18102}/api`,
+              activate: async () => ({
+                initialDbStateSha256: VALID_DB_SHA,
+                databaseName: `vpc_clone_${provider}`,
+                apiBaseUrl: `http://127.0.0.1:${provider === "openai_realtime" ? 18101 : 18102}/api`,
+              }),
+              closeApi: async () => {
+                entry.closed = true;
+              },
+            };
+          },
+          resetDbState: async () => ({ initialDbStateSha256: VALID_DB_SHA }),
+          restoreDbState: async () => {
+            restored = true;
+            for (const p of prepared) p.closed = true;
+          },
+          verifyApiBinding: async ({
+            provider,
+            phase,
+            callId,
+          }: {
+            provider: string;
+            phase?: string;
+            callId?: string;
+          }) => {
+            verifyPhases.push({ provider, phase });
+            if (
+              provider === failOnProvider &&
+              phase === failOnPhase &&
+              (failCallId === null || callId === failCallId)
+            ) {
+              return { ok: false, reason: failReason };
+            }
+            return { ok: true };
+          },
+          callDriver: {
+            runCallGroup: async ({
+              provider,
+              callGroup,
+              recordUsage,
+            }: {
+              provider: string;
+              callGroup: { call_id: string };
+              recordUsage: (u: Record<string, unknown>) => unknown;
+            }) => {
+              dialed.push(`${provider}:${callGroup.call_id}`);
+              if (provider === "openai_realtime") {
+                recordUsage({
+                  input_tokens: 90,
+                  output_tokens: 10,
+                  total_tokens: 100,
+                });
+              } else {
+                recordUsage({
+                  promptTokenCount: 261,
+                  responseTokenCount: 40,
+                  thoughtsTokenCount: 112,
+                  totalTokenCount: 413,
+                });
+              }
+              return { connectedToProvider: true, observationsByScenario: {} };
+            },
+          },
+        });
+      } catch (err) {
+        thrown = err instanceof Error ? err : new Error(String(err));
+      }
+      return {
+        thrown,
+        dialed,
+        restored,
+        prepared,
+        verifyPhases,
+        openaiSpent: meters.get("openai_realtime")?.spentUsd ?? 0,
+        geminiSpent: meters.get("gemini_live")?.spentUsd ?? 0,
+      };
+    };
+
+    // 1. First provider misbound -> 0 calls, $0, full cleanup.
+    const firstFail = await runMisbindCase({
+      failOnProvider: "openai_realtime",
+      failReason: "api_db_binding_verification_failed:openai",
+    });
+    expect(firstFail.thrown?.message).toMatch(
+      /api_db_binding_verification_failed:openai/,
+    );
+    expect(firstFail.dialed).toHaveLength(0);
+    expect(firstFail.openaiSpent).toBe(0);
+    expect(firstFail.geminiSpent).toBe(0);
+    expect(firstFail.restored).toBe(true);
+    expect(firstFail.prepared.every((p) => p.closed)).toBe(true);
+
+    // 2. Second provider (gemini_live) misbound -> 0 OpenAI calls, 0 Gemini calls, $0, full cleanup.
+    const secondFail = await runMisbindCase({
+      failOnProvider: "gemini_live",
+      failReason: "api_db_binding_verification_failed:gemini",
+    });
+    expect(secondFail.thrown?.message).toMatch(
+      /api_db_binding_verification_failed:gemini/,
+    );
+    expect(secondFail.dialed).toHaveLength(0);
+    expect(secondFail.openaiSpent).toBe(0);
+    expect(secondFail.geminiSpent).toBe(0);
+    expect(secondFail.restored).toBe(true);
+    expect(secondFail.prepared.every((p) => p.closed)).toBe(true);
+
+    // 3. Second provider has Destinations enabled -> 0 calls, $0, full cleanup.
+    const destFail = await runMisbindCase({
+      failOnProvider: "gemini_live",
+      failReason: "api_maps_destinations_not_disabled:api_reported_enabled",
+    });
+    expect(destFail.thrown?.message).toMatch(
+      /api_maps_destinations_not_disabled/,
+    );
+    expect(destFail.dialed).toHaveLength(0);
+    expect(destFail.openaiSpent).toBe(0);
+    expect(destFail.restored).toBe(true);
+    expect(destFail.prepared.every((p) => p.closed)).toBe(true);
+
+    // 4. Per-call runtime verification catches drift before call 2.
+    const driftFail = await runMisbindCase({
+      failOnProvider: "openai_realtime",
+      failReason: "api_db_binding_verification_failed:mid_run_drift",
+      failOnPhase: "before_call",
+      failCallId: "CALL_2_S3",
+    });
+    expect(driftFail.thrown?.message).toMatch(/mid_run_drift/);
+    expect(driftFail.dialed).toEqual(["openai_realtime:CALL_1_S1_S2"]);
+    expect(
+      driftFail.verifyPhases.some(
+        (v) => v.provider === "gemini_live" && v.phase === "preflight",
+      ),
+    ).toBe(true);
+    expect(
+      driftFail.verifyPhases.some(
+        (v) => v.provider === "openai_realtime" && v.phase === "before_call",
+      ),
+    ).toBe(true);
+    expect(driftFail.restored).toBe(true);
+    expect(driftFail.prepared.every((p) => p.closed)).toBe(true);
   });
 });

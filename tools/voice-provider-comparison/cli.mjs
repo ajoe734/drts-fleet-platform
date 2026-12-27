@@ -707,6 +707,8 @@ export async function runCli(
               apiBaseUrlByProvider?.[provider] ||
               args["api-base-url"];
             return dbAdapter.verifyApiDatabaseBinding({
+              provider,
+              databaseName: resetInfo?.databaseName ?? null,
               apiBaseUrl: targetApiUrl,
               expectedMapsDestinationsEnabled: mapsDestinationsEnabled,
               authHeaders: probeAuthHeaders,
@@ -746,6 +748,18 @@ export async function runCli(
         }),
       callDriver: driver,
       resetDbState: (ctx) => dbAdapter.resetDbState(ctx),
+      prepareDbState:
+        typeof dbAdapter.prepareProviderEnvironment === "function"
+          ? (ctx) => dbAdapter.prepareProviderEnvironment(ctx)
+          : null,
+      activateDbState:
+        typeof dbAdapter.activateProviderEnvironment === "function"
+          ? (ctx) => dbAdapter.activateProviderEnvironment(ctx)
+          : null,
+      releaseDbState:
+        typeof dbAdapter.closeProviderApi === "function"
+          ? (ctx) => dbAdapter.closeProviderApi(ctx?.provider)
+          : null,
       restoreDbState: () => dbAdapter.restoreOriginalState?.(),
       verifyApiBinding,
       runS7KillSwitch: (ctx) => driver.runS7KillSwitch(ctx),
