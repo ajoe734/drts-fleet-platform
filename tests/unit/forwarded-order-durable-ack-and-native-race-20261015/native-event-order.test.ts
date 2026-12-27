@@ -3482,4 +3482,942 @@ describe("C034 ordered platform outcomes in a forwarded offer", () => {
       "SIM-round2",
     );
   });
+
+  it("prevents delayed rollback sync_failed fallback from overwriting committed cancellation, re-broadcast round, or independent new job (Codex2 Round 6 #1)", async () => {
+    const db = createTransactionalSqlDouble();
+    const instA = await db.newInstance();
+    const instB = await db.newInstance();
+    const instC = await db.newInstance();
+
+    // 1a: syncNativeStatus completed #2 rolls back, then A commits cancel #3 before B's fallback runs
+    const id = (
+      await instA.ctrl.ingestInboundOrder(
+        { ...f.inboundOrder, externalOrderId: "F09-r6-d1-sync" },
+        "r6-1a-1",
+      )
+    ).data.mirrorOrderId;
+    await instA.ctrl.broadcastOrder(
+      id,
+      { candidateDriverIds: [driverId] },
+      "r6-1a-2",
+    );
+    await instA.ctrl.acceptForwardedOrder(
+      id,
+      driverIdent(driverId),
+      {},
+      "r6-1a-3",
+    );
+    const confirmed = (
+      await instA.ctrl.syncNativeStatus(
+        id,
+        {
+          nativeStatus: "confirmed_by_platform",
+          payload: { providerSequence: 1, providerEventRef: "r6-1a-c1" },
+        },
+        "r6-1a-4",
+      )
+    ).data;
+    const confirmedDurable = db.readDurable(id)!;
+    await instB.ctrl.listForwardedOrders();
+
+    const origPersistB = instB.repository.persistChanges.bind(instB.repository);
+    const origTxB = instB.repository.withTransaction.bind(instB.repository);
+    const origFindB = instB.repository.findOrderByMirrorId.bind(
+      instB.repository,
+    );
+    let threwCompleted = false;
+    let txCountB = 0;
+    let nonTxFallbackReadCalled = false;
+    instB.repository.persistChanges = async (changes, executor) => {
+      const order = changes.forwardedOrders?.[0];
+      if (!threwCompleted && order?.status === "completed_synced") {
+        threwCompleted = true;
+        throw new Error("simulated completed write rollback");
+      }
+      return origPersistB(changes, executor);
+    };
+    instB.repository.withTransaction = async (fn) => {
+      txCountB += 1;
+      if (txCountB === 2) {
+        // Commit A's cancellation #3 after B's rollback and before B's fallback tx locks the row
+        await instA.ctrl.syncNativeStatus(
+          id,
+          {
+            nativeStatus: "cancelled_by_platform",
+            payload: { providerSequence: 3, providerEventRef: "r6-1a-c3" },
+          },
+          "r6-1a-a-cancel",
+        );
+      }
+      return origTxB(fn);
+    };
+    instB.repository.findOrderByMirrorId = async (
+      mirrorId,
+      executor,
+      forUpdate,
+    ) => {
+      if (threwCompleted && mirrorId === id && !executor) {
+        nonTxFallbackReadCalled = true;
+      }
+      return origFindB(mirrorId, executor, forUpdate);
+    };
+
+    const staleCompletedCmd = {
+      nativeStatus: "completed" as const,
+      expectedOfferEpoch: 1,
+      expectedUpdatedAt: confirmedDurable.updatedAt,
+      payload: { providerSequence: 2, settlementReference: "SIM-stale2" },
+    };
+    await expect(
+      instB.ctrl.syncNativeStatus(id, staleCompletedCmd, "r6-1a-b-complete"),
+    ).rejects.toMatchObject({
+      status: 502,
+      response: {
+        error: {
+          code: "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
+          details: { persisted: false },
+        },
+      },
+    });
+    instB.repository.persistChanges = origPersistB;
+    instB.repository.withTransaction = origTxB;
+    instB.repository.findOrderByMirrorId = origFindB;
+    expect(threwCompleted).toBe(true);
+    expect(txCountB).toBe(2);
+    expect(nonTxFallbackReadCalled).toBe(false);
+    expect(confirmed.status).toBe("confirmed_by_platform");
+
+    // Durable state must remain cancelled_by_platform #3, NOT sync_failed #1
+    const durableAfterB = db.readDurable(id)!;
+    expect(durableAfterB.status).toBe("cancelled_by_platform");
+    expect(durableAfterB.authoritativeSnapshot.providerSequence).toBe(3);
+    expect(durableAfterB.reconciliationJob).toBeNull();
+
+    // Retrying unchanged stale #2 on B and reconstructed C with same requestId must both return 409
+    await expect(
+      instB.ctrl.syncNativeStatus(id, staleCompletedCmd, "r6-1a-b-complete"),
+    ).rejects.toMatchObject({ status: 409 });
+    await expect(
+      instC.ctrl.syncNativeStatus(id, staleCompletedCmd, "r6-1a-b-complete"),
+    ).rejects.toMatchObject({ status: 409 });
+    expect(
+      db.readDurable(id)?.authoritativeSnapshot.settlementReference,
+    ).not.toBe("SIM-stale2");
+    const driverView = await instC.ctrl.listDriverTaskViews(
+      driverIdent(driverId),
+      undefined,
+      "r6-1a-view",
+    );
+    expect(
+      driverView.data.items.find((v) => v.taskId === id)?.driverActionState,
+    ).toBe("read_only");
+
+    // 1b: completeReconciliation rollback fallback must also not overwrite A's committed cancel #3
+    const idRec = (
+      await instA.ctrl.ingestInboundOrder(
+        { ...f.inboundOrder, externalOrderId: "F09-r6-d1-rec" },
+        "r6-1b-1",
+      )
+    ).data.mirrorOrderId;
+    await instA.ctrl.broadcastOrder(
+      idRec,
+      { candidateDriverIds: [driverId] },
+      "r6-1b-2",
+    );
+    await instA.ctrl.acceptForwardedOrder(
+      idRec,
+      driverIdent(driverId),
+      {},
+      "r6-1b-3",
+    );
+    const openFail = (
+      await instA.ctrl.reportSyncFailure(
+        idRec,
+        { errorCode: "SIM_OPEN", errorMessage: "queued", retryable: true },
+        "r6-1b-4",
+      )
+    ).data;
+    const origPersistRec = instB.repository.persistChanges.bind(
+      instB.repository,
+    );
+    const origTxRec = instB.repository.withTransaction.bind(instB.repository);
+    const origFindRec = instB.repository.findOrderByMirrorId.bind(
+      instB.repository,
+    );
+    let threwRec = false;
+    let txCountRec = 0;
+    let nonTxRecFallbackRead = false;
+    instB.repository.persistChanges = async (changes, executor) => {
+      const order = changes.forwardedOrders?.[0];
+      if (!threwRec && order?.status === "completed_synced") {
+        threwRec = true;
+        throw new Error("simulated rec rollback");
+      }
+      return origPersistRec(changes, executor);
+    };
+    instB.repository.withTransaction = async (fn) => {
+      txCountRec += 1;
+      if (txCountRec === 2) {
+        await instA.ctrl.syncNativeStatus(
+          idRec,
+          {
+            nativeStatus: "cancelled_by_platform",
+            payload: { providerSequence: 3, providerEventRef: "r6-1b-c3" },
+          },
+          "r6-1b-a-cancel",
+        );
+      }
+      return origTxRec(fn);
+    };
+    instB.repository.findOrderByMirrorId = async (
+      mirrorId,
+      executor,
+      forUpdate,
+    ) => {
+      if (threwRec && mirrorId === idRec && !executor) {
+        nonTxRecFallbackRead = true;
+      }
+      return origFindRec(mirrorId, executor, forUpdate);
+    };
+    await expect(
+      instB.ctrl.completeReconciliation(
+        idRec,
+        {
+          nativeStatus: "completed",
+          mismatchCount: 0,
+          expectedOfferEpoch: 1,
+          expectedUpdatedAt: openFail.updatedAt,
+          expectedReconciliationJobId:
+            openFail.reconciliationJob!.reconciliationJobId,
+          payload: {
+            providerSequence: 2,
+            settlementReference: "SIM-stale-rec",
+          },
+        },
+        "r6-1b-b-rec",
+      ),
+    ).rejects.toMatchObject({
+      status: 502,
+      response: {
+        error: {
+          code: "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
+          details: { persisted: false },
+        },
+      },
+    });
+    instB.repository.persistChanges = origPersistRec;
+    instB.repository.withTransaction = origTxRec;
+    instB.repository.findOrderByMirrorId = origFindRec;
+    expect(txCountRec).toBe(2);
+    expect(nonTxRecFallbackRead).toBe(false);
+    expect(db.readDurable(idRec)?.status).toBe("cancelled_by_platform");
+    expect(db.readDurable(idRec)?.reconciliationJob?.status).toBe("completed");
+
+    // 1c: A cancels #3 AND re-broadcasts + accepts (epoch 2) before B's rollback fallback locks row
+    const idR2 = (
+      await instA.ctrl.ingestInboundOrder(
+        { ...f.inboundOrder, externalOrderId: "F09-r6-d1-rebroadcast" },
+        "r6-1c-1",
+      )
+    ).data.mirrorOrderId;
+    await instA.ctrl.broadcastOrder(
+      idR2,
+      { candidateDriverIds: [driverId] },
+      "r6-1c-2",
+    );
+    await instA.ctrl.acceptForwardedOrder(
+      idR2,
+      driverIdent(driverId),
+      {},
+      "r6-1c-3",
+    );
+    const r2Conf = db.readDurable(idR2)!;
+    const origPersistR2 = instB.repository.persistChanges.bind(
+      instB.repository,
+    );
+    const origTxR2 = instB.repository.withTransaction.bind(instB.repository);
+    let threwR2 = false;
+    let txCountR2 = 0;
+    instB.repository.persistChanges = async (changes, executor) => {
+      const order = changes.forwardedOrders?.[0];
+      if (!threwR2 && order?.status === "completed_synced") {
+        threwR2 = true;
+        throw new Error("simulated rollback before fallback tx");
+      }
+      return origPersistR2(changes, executor);
+    };
+    instB.repository.withTransaction = async (fn) => {
+      txCountR2 += 1;
+      if (txCountR2 === 2) {
+        // Simulate A committing cancel #3 + broadcast #2 + accept before fallback tx locks the row
+        await instA.ctrl.syncNativeStatus(
+          idR2,
+          {
+            nativeStatus: "cancelled_by_platform",
+            payload: { providerSequence: 3, providerEventRef: "r6-1c-c3" },
+          },
+          "r6-1c-a-cancel",
+        );
+        await instA.ctrl.broadcastOrder(
+          idR2,
+          { candidateDriverIds: [driverId] },
+          "r6-1c-a-bcast2",
+        );
+        await instA.ctrl.acceptForwardedOrder(
+          idR2,
+          driverIdent(driverId),
+          {},
+          "r6-1c-a-acc2",
+        );
+      }
+      return origTxR2(fn);
+    };
+    await expect(
+      instB.ctrl.syncNativeStatus(
+        idR2,
+        {
+          nativeStatus: "completed",
+          expectedOfferEpoch: 1,
+          expectedUpdatedAt: r2Conf.updatedAt,
+          payload: { providerSequence: 2, settlementReference: "SIM-stale-r2" },
+        },
+        "r6-1c-b-comp",
+      ),
+    ).rejects.toMatchObject({
+      status: 502,
+      response: {
+        error: {
+          code: "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
+          details: { persisted: false },
+        },
+      },
+    });
+    instB.repository.persistChanges = origPersistR2;
+    instB.repository.withTransaction = origTxR2;
+    const durableR2 = db.readDurable(idR2)!;
+    expect(durableR2.offerEpoch).toBe(2);
+    expect(durableR2.status).toBe("accept_pending");
+    expect(durableR2.reconciliationJob).toBeNull();
+    const r2View = await instC.ctrl.listDriverTaskViews(
+      driverIdent(driverId),
+      undefined,
+      "r6-1c-view",
+    );
+    expect(
+      r2View.data.items.find((v) => v.taskId === idR2)?.driverActionState,
+    ).not.toBe("blocked");
+
+    // 1d: A cancels #3 AND opens an independent job via reportSyncFailure before B's fallback locks row
+    const idJob = (
+      await instA.ctrl.ingestInboundOrder(
+        { ...f.inboundOrder, externalOrderId: "F09-r6-d1-indep-job" },
+        "r6-1d-1",
+      )
+    ).data.mirrorOrderId;
+    await instA.ctrl.broadcastOrder(
+      idJob,
+      { candidateDriverIds: [driverId] },
+      "r6-1d-2",
+    );
+    await instA.ctrl.acceptForwardedOrder(
+      idJob,
+      driverIdent(driverId),
+      {},
+      "r6-1d-3",
+    );
+    const jobBase = db.readDurable(idJob)!;
+    let indepJobId = "";
+    const origPersistJob = instB.repository.persistChanges.bind(
+      instB.repository,
+    );
+    const origTxJob = instB.repository.withTransaction.bind(instB.repository);
+    let threwJob = false;
+    let txCountJob = 0;
+    instB.repository.persistChanges = async (changes, executor) => {
+      const order = changes.forwardedOrders?.[0];
+      if (!threwJob && order?.status === "completed_synced") {
+        threwJob = true;
+        throw new Error("simulated rollback before fallback tx");
+      }
+      return origPersistJob(changes, executor);
+    };
+    instB.repository.withTransaction = async (fn) => {
+      txCountJob += 1;
+      if (txCountJob === 2) {
+        await instA.ctrl.syncNativeStatus(
+          idJob,
+          {
+            nativeStatus: "cancelled_by_platform",
+            payload: { providerSequence: 3, providerEventRef: "r6-1d-c3" },
+          },
+          "r6-1d-a-cancel",
+        );
+        const indep = (
+          await instA.ctrl.reportSyncFailure(
+            idJob,
+            {
+              errorCode: "SIM_INDEP_JOB",
+              errorMessage: "keep me",
+              retryable: true,
+            },
+            "r6-1d-a-fail",
+          )
+        ).data;
+        indepJobId = indep.reconciliationJob!.reconciliationJobId;
+      }
+      return origTxJob(fn);
+    };
+    await expect(
+      instB.ctrl.syncNativeStatus(
+        idJob,
+        {
+          nativeStatus: "completed",
+          expectedOfferEpoch: 1,
+          expectedUpdatedAt: jobBase.updatedAt,
+          payload: {
+            providerSequence: 2,
+            settlementReference: "SIM-stale-job",
+          },
+        },
+        "r6-1d-b-comp",
+      ),
+    ).rejects.toMatchObject({ status: 502 });
+    instB.repository.persistChanges = origPersistJob;
+    instB.repository.withTransaction = origTxJob;
+    expect(db.readDurable(idJob)?.reconciliationJob?.reconciliationJobId).toBe(
+      indepJobId,
+    );
+    expect(db.readDurable(idJob)?.lastSyncError?.code).toBe("SIM_INDEP_JOB");
+  });
+
+  it("rejects identifiable unsequenced same-request replay when an independent reconciliation job is queued (Codex2 Round 6 #2)", async () => {
+    const db = createTransactionalSqlDouble();
+    const instA = await db.newInstance();
+    const instB = await db.newInstance();
+
+    const id = (
+      await instA.ctrl.ingestInboundOrder(
+        { ...f.inboundOrder, externalOrderId: "F09-r6-d2-unseq-queued" },
+        "r6-2-1",
+      )
+    ).data.mirrorOrderId;
+    await instA.ctrl.broadcastOrder(
+      id,
+      { candidateDriverIds: [driverId] },
+      "r6-2-2",
+    );
+    await instA.ctrl.acceptForwardedOrder(
+      id,
+      driverIdent(driverId),
+      {},
+      "r6-2-3",
+    );
+
+    const origBody = {
+      nativeStatus: "cancelled_by_platform" as const,
+      payload: { reason: "SIM-original" },
+    };
+    await instA.ctrl.syncNativeStatus(id, origBody, "orig");
+    const updatedAfterOrig = db.readDurable(id)!.updatedAt;
+
+    // Resending same body and requestId without expectedUpdatedAt is a pure replay
+    await instB.ctrl.syncNativeStatus(id, origBody, "orig");
+    expect(db.readDurable(id)!.updatedAt).toBe(updatedAfterOrig);
+
+    // Open an independent reconciliation job
+    const indep = (
+      await instA.ctrl.reportSyncFailure(
+        id,
+        {
+          errorCode: "SIM_NEW",
+          errorMessage: "new open issue",
+          retryable: true,
+        },
+        "r6-2-new-fail",
+      )
+    ).data;
+    expect(
+      (await instB.ctrl.listReconciliationIssues()).data.items.filter(
+        (i) => i.mirrorOrderId === id,
+      ),
+    ).toHaveLength(1);
+
+    // Resending same body and requestId must NOT close SIM_NEW
+    await expect(
+      instB.ctrl.syncNativeStatus(id, origBody, "orig"),
+    ).rejects.toMatchObject({
+      status: 409,
+      response: { error: { code: "FORWARDED_ORDER_ALREADY_RESOLVED" } },
+    });
+    expect(db.readDurable(id)?.reconciliationJob?.reconciliationJobId).toBe(
+      indep.reconciliationJob!.reconciliationJobId,
+    );
+    expect(db.readDurable(id)?.reconciliationJob?.status).toBe("queued");
+    expect(
+      (await instB.ctrl.listReconciliationIssues()).data.items.filter(
+        (i) => i.mirrorOrderId === id,
+      ),
+    ).toHaveLength(1);
+
+    // Positive control: a new unsequenced requestId can still amend/resolve
+    await instA.ctrl.syncNativeStatus(
+      id,
+      {
+        nativeStatus: "cancelled_by_platform",
+        payload: { reason: "SIM-amend-resolve" },
+      },
+      "r6-2-new-req",
+    );
+    expect(db.readDurable(id)?.reconciliationJob?.status).toBe("completed");
+    expect(
+      (await instB.ctrl.listReconciliationIssues()).data.items.filter(
+        (i) => i.mirrorOrderId === id,
+      ),
+    ).toHaveLength(0);
+  });
+
+  it("allows unchanged SC-017 and pre-broadcast reconciliation 0->1 retries without optional payload JSON to finish task closure (Codex2 Round 6 #3)", async () => {
+    const db = createTransactionalSqlDouble();
+    const instNormal = await db.newInstance();
+
+    // 3a: SC-017 without optional payload JSON and changing requestId per attempt
+    let sc017Close = 0;
+    const instSc017 = await db.newInstance({
+      registerForwarderSource: vi.fn(),
+      cancelForwarderTasks: vi.fn(async () => {
+        sc017Close += 1;
+        if (sc017Close === 1) throw new Error("sc017 close failed once");
+      }),
+      findDriverTaskForRead: vi.fn(async () => null),
+      listDriverTasksForRead: vi.fn(async () => []),
+      listOrdersForRead: vi.fn(async () => []),
+    });
+    const ing = (
+      await instSc017.ctrl.ingestInboundOrder(
+        { ...f.inboundOrder, externalOrderId: "F09-r6-d3-sc017-nopayload" },
+        "r6-3a-1",
+      )
+    ).data;
+    const sc017Body = {
+      nativeStatus: "cancelled_by_platform" as const,
+      expectedOfferEpoch: 0,
+      expectedUpdatedAt: ing.updatedAt,
+    };
+    await expect(
+      instSc017.ctrl.syncNativeStatus(
+        ing.mirrorOrderId,
+        sc017Body,
+        "sdk-req-1",
+      ),
+    ).rejects.toThrow("sc017 close failed once");
+    expect(sc017Close).toBe(1);
+    const afterCommitSc017 = db.readDurable(ing.mirrorOrderId)!.updatedAt;
+
+    const retrySc017 = await instSc017.ctrl.syncNativeStatus(
+      ing.mirrorOrderId,
+      sc017Body,
+      "sdk-req-2",
+    );
+    expect(retrySc017.data.status).toBe("cancelled_by_platform");
+    expect(sc017Close).toBe(2);
+    expect(db.readDurable(ing.mirrorOrderId)!.updatedAt).toBe(afterCommitSc017);
+
+    // Negative control: different nativeStatus with epoch 0 is rejected
+    await expect(
+      instSc017.ctrl.syncNativeStatus(
+        ing.mirrorOrderId,
+        {
+          nativeStatus: "lost_race",
+          expectedOfferEpoch: 0,
+          expectedUpdatedAt: ing.updatedAt,
+        },
+        "sdk-req-3",
+      ),
+    ).rejects.toMatchObject({ status: 409 });
+
+    // Negative control: after re-broadcast (epoch 2), old epoch 0 retry is rejected
+    await instSc017.ctrl.broadcastOrder(
+      ing.mirrorOrderId,
+      { candidateDriverIds: [driverId] },
+      "r6-3a-bcast",
+    );
+    await expect(
+      instSc017.ctrl.syncNativeStatus(
+        ing.mirrorOrderId,
+        sc017Body,
+        "sdk-req-4",
+      ),
+    ).rejects.toMatchObject({
+      status: 409,
+      response: { error: { code: "FORWARDED_OFFER_SUPERSEDED" } },
+    });
+
+    // 3b: Pre-broadcast engageManualFallback (still epoch 0) -> completeReconciliation cancel #3 -> close fails once -> retry succeeds
+    let recClose = 0;
+    const instRec = await db.newInstance({
+      registerForwarderSource: vi.fn(),
+      cancelForwarderTasks: vi.fn(async () => {
+        recClose += 1;
+        if (recClose === 1)
+          throw new Error("pre-broadcast rec close failed once");
+      }),
+      findDriverTaskForRead: vi.fn(async () => null),
+      listDriverTasksForRead: vi.fn(async () => []),
+      listOrdersForRead: vi.fn(async () => []),
+    });
+    const ingRec = (
+      await instNormal.ctrl.ingestInboundOrder(
+        { ...f.inboundOrder, externalOrderId: "F09-r6-d3-rec-epoch0" },
+        "r6-3b-1",
+      )
+    ).data;
+    const fb = (
+      await instNormal.ctrl.engageManualFallback(
+        ingRec.mirrorOrderId,
+        {
+          reason: "SIM-pre-bcast-fb",
+          expectedOfferEpoch: 0,
+          expectedUpdatedAt: ingRec.updatedAt,
+        },
+        "r6-3b-2",
+      )
+    ).data;
+    expect(fb.offerEpoch ?? 0).toBe(0);
+    const recBody = {
+      nativeStatus: "cancelled_by_platform" as const,
+      mismatchCount: 0,
+      expectedOfferEpoch: 0,
+      expectedUpdatedAt: fb.updatedAt,
+      expectedReconciliationJobId: fb.reconciliationJob!.reconciliationJobId,
+      payload: { providerSequence: 3, providerEventRef: "cancel-3" },
+    };
+    await expect(
+      instRec.ctrl.completeReconciliation(
+        ingRec.mirrorOrderId,
+        recBody,
+        "r6-3b-req",
+      ),
+    ).rejects.toThrow("pre-broadcast rec close failed once");
+    expect(recClose).toBe(1);
+    const afterCommitRec = db.readDurable(ingRec.mirrorOrderId)!.updatedAt;
+
+    const retryRec1 = await instRec.ctrl.completeReconciliation(
+      ingRec.mirrorOrderId,
+      recBody,
+      "r6-3b-req",
+    );
+    expect(retryRec1.data.status).toBe("cancelled_by_platform");
+    expect(recClose).toBe(2);
+    expect(db.readDurable(ingRec.mirrorOrderId)!.updatedAt).toBe(
+      afterCommitRec,
+    );
+
+    const retryRec2 = await instRec.ctrl.completeReconciliation(
+      ingRec.mirrorOrderId,
+      recBody,
+      "r6-3b-req-2",
+    );
+    expect(retryRec2.data.status).toBe("cancelled_by_platform");
+    expect(recClose).toBe(3);
+    expect(db.readDurable(ingRec.mirrorOrderId)!.updatedAt).toBe(
+      afterCommitRec,
+    );
+
+    // Negative control: cross-operation syncNativeStatus cannot replay reconciliation
+    await expect(
+      instRec.ctrl.syncNativeStatus(
+        ingRec.mirrorOrderId,
+        {
+          nativeStatus: "cancelled_by_platform",
+          expectedOfferEpoch: 0,
+          expectedUpdatedAt: fb.updatedAt,
+          payload: { providerSequence: 3, providerEventRef: "cancel-3" },
+        },
+        "r6-3b-cross",
+      ),
+    ).rejects.toMatchObject({ status: 409 });
+
+    // Negative control: after subsequent reportSyncFailure, old recBody is rejected
+    await instRec.ctrl.reportSyncFailure(
+      ingRec.mirrorOrderId,
+      { errorCode: "SIM_AFTER", errorMessage: "after", retryable: true },
+      "r6-3b-after",
+    );
+    await expect(
+      instRec.ctrl.completeReconciliation(
+        ingRec.mirrorOrderId,
+        recBody,
+        "r6-3b-req",
+      ),
+    ).rejects.toMatchObject({ status: 409 });
+  });
+
+  it("preserves original retry identity and reconciliation job chain across consecutive own failures without matching independent jobs (Codex2 Round 6 #4)", async () => {
+    const db = createTransactionalSqlDouble();
+    const instNormal = await db.newInstance();
+
+    // 4a: syncNativeStatus fails persistChanges twice (502 -> 502), 3rd succeeds
+    let syncClose = 0;
+    const instSync = await db.newInstance({
+      registerForwarderSource: vi.fn(),
+      cancelForwarderTasks: vi.fn(async () => {
+        syncClose += 1;
+      }),
+      findDriverTaskForRead: vi.fn(async () => null),
+      listDriverTasksForRead: vi.fn(async () => []),
+      listOrdersForRead: vi.fn(async () => []),
+    });
+    const idSync = (
+      await instNormal.ctrl.ingestInboundOrder(
+        { ...f.inboundOrder, externalOrderId: "F09-r6-d4-sync-2fail" },
+        "r6-4a-1",
+      )
+    ).data.mirrorOrderId;
+    await instNormal.ctrl.broadcastOrder(
+      idSync,
+      { candidateDriverIds: [driverId] },
+      "r6-4a-2",
+    );
+    await instNormal.ctrl.acceptForwardedOrder(
+      idSync,
+      driverIdent(driverId),
+      {},
+      "r6-4a-3",
+    );
+    const t0Sync = db.readDurable(idSync)!.updatedAt;
+    const origPersistSync = instSync.repository.persistChanges.bind(
+      instSync.repository,
+    );
+    let syncFailCount = 0;
+    instSync.repository.persistChanges = async (changes, executor) => {
+      const order = changes.forwardedOrders?.[0];
+      if (order?.status === "cancelled_by_platform" && syncFailCount < 2) {
+        syncFailCount += 1;
+        throw new Error(`simulated sync fail #${syncFailCount}`);
+      }
+      return origPersistSync(changes, executor);
+    };
+    const syncCmd = {
+      nativeStatus: "cancelled_by_platform" as const,
+      expectedOfferEpoch: 1,
+      expectedUpdatedAt: t0Sync,
+      payload: { providerSequence: 3, providerEventRef: "r6-4a-c3" },
+    };
+    await expect(
+      instSync.ctrl.syncNativeStatus(idSync, syncCmd, "r6-4a-req"),
+    ).rejects.toMatchObject({ status: 502 });
+    await expect(
+      instSync.ctrl.syncNativeStatus(idSync, syncCmd, "r6-4a-req"),
+    ).rejects.toMatchObject({ status: 502 });
+    expect(syncFailCount).toBe(2);
+    instSync.repository.persistChanges = origPersistSync;
+
+    const syncOk = await instSync.ctrl.syncNativeStatus(
+      idSync,
+      syncCmd,
+      "r6-4a-req",
+    );
+    expect(syncOk.data.status).toBe("cancelled_by_platform");
+    expect(db.readDurable(idSync)?.reconciliationJob?.status).toBe("completed");
+    expect(syncClose).toBe(1);
+
+    // 4b: completeReconciliation fails persistChanges twice (502 -> 502), 3rd succeeds
+    let recClose = 0;
+    const instRec = await db.newInstance({
+      registerForwarderSource: vi.fn(),
+      cancelForwarderTasks: vi.fn(async () => {
+        recClose += 1;
+        if (recClose === 1) throw new Error("rec close failed once");
+      }),
+      findDriverTaskForRead: vi.fn(async () => null),
+      listDriverTasksForRead: vi.fn(async () => []),
+      listOrdersForRead: vi.fn(async () => []),
+    });
+    const idRec = (
+      await instNormal.ctrl.ingestInboundOrder(
+        { ...f.inboundOrder, externalOrderId: "F09-r6-d4-rec-2fail" },
+        "r6-4b-1",
+      )
+    ).data.mirrorOrderId;
+    await instNormal.ctrl.broadcastOrder(
+      idRec,
+      { candidateDriverIds: [driverId] },
+      "r6-4b-2",
+    );
+    await instNormal.ctrl.acceptForwardedOrder(
+      idRec,
+      driverIdent(driverId),
+      {},
+      "r6-4b-3",
+    );
+    const j1 = (
+      await instNormal.ctrl.reportSyncFailure(
+        idRec,
+        { errorCode: "SIM_J1", errorMessage: "open j1", retryable: true },
+        "r6-4b-4",
+      )
+    ).data;
+    const recCmd = {
+      nativeStatus: "cancelled_by_platform" as const,
+      mismatchCount: 0,
+      expectedOfferEpoch: 1,
+      expectedUpdatedAt: j1.updatedAt,
+      expectedReconciliationJobId: j1.reconciliationJob!.reconciliationJobId,
+      payload: { providerSequence: 3, providerEventRef: "r6-4b-c3" },
+    };
+    const origPersistRec = instRec.repository.persistChanges.bind(
+      instRec.repository,
+    );
+    let recFailCount = 0;
+    instRec.repository.persistChanges = async (changes, executor) => {
+      const order = changes.forwardedOrders?.[0];
+      if (order?.status === "cancelled_by_platform" && recFailCount < 2) {
+        recFailCount += 1;
+        throw new Error(`simulated rec fail #${recFailCount}`);
+      }
+      return origPersistRec(changes, executor);
+    };
+    await expect(
+      instRec.ctrl.completeReconciliation(idRec, recCmd, "r6-4b-req"),
+    ).rejects.toMatchObject({ status: 502 });
+    await expect(
+      instRec.ctrl.completeReconciliation(idRec, recCmd, "r6-4b-req"),
+    ).rejects.toMatchObject({ status: 502 });
+    expect(recFailCount).toBe(2);
+    instRec.repository.persistChanges = origPersistRec;
+
+    // 3rd persists cancel (under JF2) but close throws once; 4th with original T0+J1 replays closure
+    await expect(
+      instRec.ctrl.completeReconciliation(idRec, recCmd, "r6-4b-req"),
+    ).rejects.toThrow("rec close failed once");
+    expect(recClose).toBe(1);
+    const recRetry = await instRec.ctrl.completeReconciliation(
+      idRec,
+      recCmd,
+      "r6-4b-req",
+    );
+    expect(recRetry.data.status).toBe("cancelled_by_platform");
+    expect(recClose).toBe(2);
+    expect(db.readDurable(idRec)?.reconciliationJob?.status).toBe("completed");
+
+    // 4c: Lost COMMIT ACK on Attempt 1, Attempt 2 persists cancel but close throws, Attempt 3 with original T0+J1 succeeds
+    let lostClose = 0;
+    const instLost = await db.newInstance({
+      registerForwarderSource: vi.fn(),
+      cancelForwarderTasks: vi.fn(async () => {
+        lostClose += 1;
+        if (lostClose === 1) throw new Error("lost close failed once");
+      }),
+      findDriverTaskForRead: vi.fn(async () => null),
+      listDriverTasksForRead: vi.fn(async () => []),
+      listOrdersForRead: vi.fn(async () => []),
+    });
+    const idLost = (
+      await instNormal.ctrl.ingestInboundOrder(
+        { ...f.inboundOrder, externalOrderId: "F09-r6-d4-rec-lost" },
+        "r6-4c-1",
+      )
+    ).data.mirrorOrderId;
+    await instNormal.ctrl.broadcastOrder(
+      idLost,
+      { candidateDriverIds: [driverId] },
+      "r6-4c-2",
+    );
+    await instNormal.ctrl.acceptForwardedOrder(
+      idLost,
+      driverIdent(driverId),
+      {},
+      "r6-4c-3",
+    );
+    const j1Lost = (
+      await instNormal.ctrl.reportSyncFailure(
+        idLost,
+        { errorCode: "SIM_J1_L", errorMessage: "open j1", retryable: true },
+        "r6-4c-4",
+      )
+    ).data;
+    const recLostCmd = {
+      nativeStatus: "cancelled_by_platform" as const,
+      mismatchCount: 0,
+      expectedOfferEpoch: 1,
+      expectedUpdatedAt: j1Lost.updatedAt,
+      expectedReconciliationJobId:
+        j1Lost.reconciliationJob!.reconciliationJobId,
+      payload: { providerSequence: 3, providerEventRef: "r6-4c-c3" },
+    };
+    db.loseNextCommitAck(1);
+    await expect(
+      instLost.ctrl.completeReconciliation(idLost, recLostCmd, "r6-4c-req"),
+    ).rejects.toMatchObject({ status: 502 });
+    await expect(
+      instLost.ctrl.completeReconciliation(idLost, recLostCmd, "r6-4c-req"),
+    ).rejects.toThrow("lost close failed once");
+    expect(lostClose).toBe(1);
+    const lostRetry = await instLost.ctrl.completeReconciliation(
+      idLost,
+      recLostCmd,
+      "r6-4c-req",
+    );
+    expect(lostRetry.data.status).toBe("cancelled_by_platform");
+    expect(lostClose).toBe(2);
+
+    // 4d: Negative control — independent reportSyncFailure after Attempt 1 failure must reject original recCmd with 409
+    const idNeg = (
+      await instNormal.ctrl.ingestInboundOrder(
+        { ...f.inboundOrder, externalOrderId: "F09-r6-d4-rec-neg" },
+        "r6-4d-1",
+      )
+    ).data.mirrorOrderId;
+    await instNormal.ctrl.broadcastOrder(
+      idNeg,
+      { candidateDriverIds: [driverId] },
+      "r6-4d-2",
+    );
+    await instNormal.ctrl.acceptForwardedOrder(
+      idNeg,
+      driverIdent(driverId),
+      {},
+      "r6-4d-3",
+    );
+    const j1Neg = (
+      await instNormal.ctrl.reportSyncFailure(
+        idNeg,
+        { errorCode: "SIM_J1_N", errorMessage: "open j1", retryable: true },
+        "r6-4d-4",
+      )
+    ).data;
+    const recNegCmd = {
+      nativeStatus: "cancelled_by_platform" as const,
+      mismatchCount: 0,
+      expectedOfferEpoch: 1,
+      expectedUpdatedAt: j1Neg.updatedAt,
+      expectedReconciliationJobId: j1Neg.reconciliationJob!.reconciliationJobId,
+      payload: { providerSequence: 3, providerEventRef: "r6-4d-c3" },
+    };
+    const origPersistNeg = instRec.repository.persistChanges.bind(
+      instRec.repository,
+    );
+    let failOnceNeg = true;
+    instRec.repository.persistChanges = async (changes, executor) => {
+      const order = changes.forwardedOrders?.[0];
+      if (failOnceNeg && order?.status === "cancelled_by_platform") {
+        failOnceNeg = false;
+        throw new Error("one failure");
+      }
+      return origPersistNeg(changes, executor);
+    };
+    await expect(
+      instRec.ctrl.completeReconciliation(idNeg, recNegCmd, "r6-4d-req"),
+    ).rejects.toMatchObject({ status: 502 });
+    instRec.repository.persistChanges = origPersistNeg;
+
+    await instNormal.ctrl.reportSyncFailure(
+      idNeg,
+      { errorCode: "SIM_INDEP", errorMessage: "indep job", retryable: true },
+      "r6-4d-indep",
+    );
+    await expect(
+      instRec.ctrl.completeReconciliation(idNeg, recNegCmd, "r6-4d-req"),
+    ).rejects.toMatchObject({ status: 409 });
+  });
 });

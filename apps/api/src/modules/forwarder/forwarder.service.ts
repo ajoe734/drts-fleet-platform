@@ -110,6 +110,7 @@ interface ForwardedPreBroadcastEventDescriptor {
 interface ForwardedCommittedEventDescriptor {
   source: "sync" | "reconciliation";
   offerEpoch: number;
+  previousOfferEpoch?: number;
   nativeStatus: string;
   outcome: ForwardedOrderStatus;
   previousUpdatedAt: string;
@@ -121,6 +122,7 @@ interface ForwardedCommittedEventDescriptor {
   providerEventRef: string | null;
   payloadFingerprint: string;
   reconciliationJobId: string | null;
+  acceptedReconciliationJobIds?: string[];
   mismatchCount?: number | null;
   notes?: string | null;
 }
@@ -130,14 +132,17 @@ interface ForwardedFailedCommandRetryContext {
   context: "sync_forwarded_order_status" | "complete_forwarder_reconciliation";
   offerEpoch: number;
   previousUpdatedAt: string;
+  acceptedPreviousUpdatedAts?: string[];
   committedDraftUpdatedAt: string | null;
   failedAt: string;
   previousReconciliationJobId: string | null;
   failureReconciliationJobId: string | null;
+  acceptedReconciliationJobIds?: string[];
   priorOutcomeBeforeCommand: ForwardedOrderStatus | null;
   nativeStatus: string;
   outcome: ForwardedOrderStatus;
   requestId: string | null;
+  acceptedRequestIds?: string[];
   providerSequence: number | null;
   providerOccurredAtKey: string | null;
   providerEventRef: string | null;
@@ -153,6 +158,10 @@ interface FailedCommandAttemptMeta {
     | CompleteForwarderReconciliationCommand;
   requestId?: string | undefined;
   nextStatus: ForwardedOrderStatus;
+  expectedOfferEpoch?: number | undefined;
+  expectedUpdatedAt?: string | undefined;
+  expectedReconciliationJobId?: string | undefined;
+  durableBaseline?: ForwardedOrderRecord | undefined;
 }
 
 interface ForwardedCompletedReconciliationRequest {
@@ -5108,6 +5117,13 @@ export class ForwarderService implements OnModuleInit {
                 ],
               }
             : {}),
+          ...(descriptor.acceptedReconciliationJobIds
+            ? {
+                acceptedReconciliationJobIds: [
+                  ...descriptor.acceptedReconciliationJobIds,
+                ],
+              }
+            : {}),
         }
       : null;
   }
@@ -5180,11 +5196,29 @@ export class ForwarderService implements OnModuleInit {
     ) {
       return null;
     }
+    const readStringArray = (value: unknown): string[] | undefined => {
+      if (!Array.isArray(value)) {
+        return undefined;
+      }
+      const filtered = value.filter(
+        (item): item is string =>
+          typeof item === "string" && item.trim().length > 0,
+      );
+      return filtered.length > 0 ? [...new Set(filtered)] : undefined;
+    };
+    const acceptedPreviousUpdatedAts = readStringArray(
+      obj.acceptedPreviousUpdatedAts,
+    );
+    const acceptedReconciliationJobIds = readStringArray(
+      obj.acceptedReconciliationJobIds,
+    );
+    const acceptedRequestIds = readStringArray(obj.acceptedRequestIds);
     return {
       kind: obj.kind,
       context: obj.context,
       offerEpoch: obj.offerEpoch,
       previousUpdatedAt: obj.previousUpdatedAt,
+      ...(acceptedPreviousUpdatedAts ? { acceptedPreviousUpdatedAts } : {}),
       committedDraftUpdatedAt:
         typeof obj.committedDraftUpdatedAt === "string"
           ? obj.committedDraftUpdatedAt
@@ -5198,6 +5232,7 @@ export class ForwarderService implements OnModuleInit {
         typeof obj.failureReconciliationJobId === "string"
           ? obj.failureReconciliationJobId
           : null,
+      ...(acceptedReconciliationJobIds ? { acceptedReconciliationJobIds } : {}),
       priorOutcomeBeforeCommand: PLATFORM_OUTCOMES.has(
         obj.priorOutcomeBeforeCommand,
       )
@@ -5209,6 +5244,7 @@ export class ForwarderService implements OnModuleInit {
         typeof obj.requestId === "string" && obj.requestId.trim()
           ? obj.requestId.trim()
           : null,
+      ...(acceptedRequestIds ? { acceptedRequestIds } : {}),
       providerSequence: parseNativeSequence(obj.providerSequence),
       providerOccurredAtKey:
         typeof obj.providerOccurredAtKey === "string" &&
@@ -5288,18 +5324,27 @@ export class ForwarderService implements OnModuleInit {
         return false;
       }
     }
+    const acceptedUpdatedAts = new Set<string>([
+      ctx.previousUpdatedAt,
+      order.updatedAt,
+      ...(ctx.acceptedPreviousUpdatedAts ?? []),
+      ...(ctx.committedDraftUpdatedAt ? [ctx.committedDraftUpdatedAt] : []),
+    ]);
     if (
       params.expectedUpdatedAt !== undefined &&
-      params.expectedUpdatedAt !== ctx.previousUpdatedAt &&
-      params.expectedUpdatedAt !== order.updatedAt
+      !acceptedUpdatedAts.has(params.expectedUpdatedAt)
     ) {
       return false;
     }
+    const acceptedJobIds = new Set<string | null>([
+      ctx.previousReconciliationJobId,
+      ctx.failureReconciliationJobId,
+      ...(ctx.acceptedReconciliationJobIds ?? []),
+    ]);
     if (
       params.context === "complete_forwarder_reconciliation" &&
       params.expectedReconciliationJobId !== undefined &&
-      params.expectedReconciliationJobId !== ctx.previousReconciliationJobId &&
-      params.expectedReconciliationJobId !== ctx.failureReconciliationJobId
+      !acceptedJobIds.has(params.expectedReconciliationJobId)
     ) {
       return false;
     }
@@ -5326,13 +5371,19 @@ export class ForwarderService implements OnModuleInit {
       }
     }
     const normalizedReqId = params.requestId?.trim() || null;
+    const matchesPriorUpdatedAt =
+      params.expectedUpdatedAt !== undefined &&
+      (params.expectedUpdatedAt === ctx.previousUpdatedAt ||
+        (ctx.acceptedPreviousUpdatedAts?.includes(params.expectedUpdatedAt) ??
+          false));
     const hasIdentity =
-      (normalizedReqId !== null && ctx.requestId === normalizedReqId) ||
+      (normalizedReqId !== null &&
+        (ctx.requestId === normalizedReqId ||
+          (ctx.acceptedRequestIds?.includes(normalizedReqId) ?? false))) ||
       ctx.providerSequence !== null ||
       ctx.providerEventRef !== null ||
       ctx.providerOccurredAtKey !== null ||
-      (params.expectedUpdatedAt !== undefined &&
-        params.expectedUpdatedAt === ctx.previousUpdatedAt);
+      matchesPriorUpdatedAt;
     return hasIdentity;
   }
 
@@ -5373,22 +5424,29 @@ export class ForwarderService implements OnModuleInit {
       ) {
         return false;
       }
+      const acceptedJobIds = new Set<string | null>([
+        latest.reconciliationJobId,
+        ...(latest.acceptedReconciliationJobIds ?? []),
+      ]);
       if (
         params.expectedReconciliationJobId !== undefined &&
-        params.expectedReconciliationJobId !== latest.reconciliationJobId
+        !acceptedJobIds.has(params.expectedReconciliationJobId)
       ) {
         return false;
       }
     }
     const currentEpoch = this.resolveCurrentOfferEpoch(order);
+    const isPreBroadcastZeroEpochTransition =
+      params.allowPreBroadcastZeroEpoch === true &&
+      params.expectedOfferEpoch === 0 &&
+      latest.previousOfferEpoch === 0 &&
+      latest.offerEpoch === 1 &&
+      currentEpoch === 1 &&
+      this.isPreBroadcastEligibleOrder(order);
     if (
       params.expectedOfferEpoch !== undefined &&
       params.expectedOfferEpoch !== currentEpoch &&
-      !(
-        params.allowPreBroadcastZeroEpoch === true &&
-        params.expectedOfferEpoch === 0 &&
-        this.isPreBroadcastEligibleOrder(order)
-      )
+      !isPreBroadcastZeroEpochTransition
     ) {
       return false;
     }
@@ -5429,15 +5487,16 @@ export class ForwarderService implements OnModuleInit {
       }
     }
     const normalizedReqId = params.requestId?.trim() || null;
+    const sameRequestId =
+      normalizedReqId !== null && latest.requestId === normalizedReqId;
     return (
       latest.providerSequence !== null ||
       latest.providerEventRef !== null ||
       latest.providerOccurredAtKey !== null ||
       acceptedPrevious ||
-      (params.expectedUpdatedAt !== undefined &&
-        params.expectedUpdatedAt === order.updatedAt &&
-        normalizedReqId !== null &&
-        latest.requestId === normalizedReqId)
+      (sameRequestId &&
+        (params.expectedUpdatedAt === undefined ||
+          params.expectedUpdatedAt === order.updatedAt))
     );
   }
 
@@ -5638,11 +5697,13 @@ export class ForwarderService implements OnModuleInit {
     preBroadcastEvent?: ForwardedPreBroadcastEventDescriptor | null,
     meta?: {
       source: "sync" | "reconciliation";
+      previousOfferEpoch?: number | undefined;
       requestId?: string | undefined;
       previousUpdatedAt: string;
       acceptedPreviousUpdatedAts?: string[] | undefined;
       committedUpdatedAt: string;
       reconciliationJobId?: string | null | undefined;
+      acceptedReconciliationJobIds?: string[] | undefined;
       mismatchCount?: number | null | undefined;
       notes?: string | null | undefined;
     },
@@ -5685,6 +5746,9 @@ export class ForwarderService implements OnModuleInit {
       ? {
           source: meta.source,
           offerEpoch,
+          ...(meta.previousOfferEpoch !== undefined
+            ? { previousOfferEpoch: meta.previousOfferEpoch }
+            : {}),
           nativeStatus: command.nativeStatus,
           outcome: nextStatus,
           previousUpdatedAt: meta.previousUpdatedAt,
@@ -5702,6 +5766,13 @@ export class ForwarderService implements OnModuleInit {
           providerEventRef: incomingRef,
           payloadFingerprint: stableSerializePayload(incoming),
           reconciliationJobId: meta.reconciliationJobId ?? null,
+          ...(meta.acceptedReconciliationJobIds?.length
+            ? {
+                acceptedReconciliationJobIds: [
+                  ...new Set(meta.acceptedReconciliationJobIds),
+                ],
+              }
+            : {}),
           ...(meta.source === "reconciliation"
             ? {
                 mismatchCount: meta.mismatchCount ?? null,
@@ -5771,7 +5842,11 @@ export class ForwarderService implements OnModuleInit {
       incomingSyncKey === (committed?.latestSyncRequestKey ?? null);
     const supersededRequest = seenRequest && !sameLatestRequest;
     // A valid sequence can advance twice within a coarse timestamp.
-    const repeat = sameLatestEvent || seq === 0 || (seq === null && time === 0);
+    const repeat =
+      sameLatestEvent ||
+      sameLatestRequest ||
+      seq === 0 ||
+      (seq === null && time === 0);
     const reopensClosedOffer =
       ((prior === "cancelled_by_platform" || prior === "lost_race") &&
         (next === "confirmed_by_platform" || next === "completed_synced")) ||
@@ -6009,6 +6084,21 @@ export class ForwarderService implements OnModuleInit {
         command,
         requestId,
         nextStatus,
+        expectedOfferEpoch,
+        expectedUpdatedAt,
+      };
+      const isOwnPreBroadcastSyncRetry = (canonical: ForwardedOrderRecord) => {
+        const retryCtx = this.readFailedCommandRetryContext(canonical);
+        return (
+          retryCtx?.offerEpoch === 0 &&
+          this.matchesFailedCommandRetryContext(canonical, retryCtx, {
+            context: "sync_forwarded_order_status",
+            command,
+            requestId,
+            expectedOfferEpoch,
+            expectedUpdatedAt,
+          })
+        );
       };
       const resolvePreBroadcastRetryEvent = (
         canonical: ForwardedOrderRecord,
@@ -6033,13 +6123,6 @@ export class ForwarderService implements OnModuleInit {
             expectedUpdatedAt,
           },
         );
-        const preBroadcastRetry =
-          expectedOfferEpoch === 0
-            ? this.classifyPreBroadcastSyncRetry(canonical, command, requestId)
-            : "none";
-        if (!isOwnFailureRetry && preBroadcastRetry === "none") {
-          this.assertExpectedOfferEpoch(canonical, expectedOfferEpoch);
-        }
         const committedOrderState =
           this.readCommittedNativeEventOrderState(canonical);
         if (
@@ -6059,6 +6142,13 @@ export class ForwarderService implements OnModuleInit {
           )
         ) {
           return null;
+        }
+        const preBroadcastRetry =
+          expectedOfferEpoch === 0
+            ? this.classifyPreBroadcastSyncRetry(canonical, command, requestId)
+            : "none";
+        if (!isOwnFailureRetry && preBroadcastRetry === "none") {
+          this.assertExpectedOfferEpoch(canonical, expectedOfferEpoch);
         }
         if (
           !isOwnFailureRetry &&
@@ -6091,12 +6181,17 @@ export class ForwarderService implements OnModuleInit {
           ...(isOwnFailureRetry && retryCtx
             ? [
                 retryCtx.previousUpdatedAt,
+                ...(retryCtx.acceptedPreviousUpdatedAts ?? []),
                 ...(retryCtx.committedDraftUpdatedAt
                   ? [retryCtx.committedDraftUpdatedAt]
                   : []),
               ]
             : []),
         ];
+        const previousOfferEpoch =
+          isOwnFailureRetry && retryCtx
+            ? retryCtx.offerEpoch
+            : this.resolveCurrentOfferEpoch(canonical);
         const restoredEpoch = Math.max(
           draft.offerEpoch ?? 0,
           this.orderOfferEpochs.get(draft.mirrorOrderId) ?? 0,
@@ -6165,6 +6260,7 @@ export class ForwarderService implements OnModuleInit {
             ),
             {
               source: "sync",
+              previousOfferEpoch,
               requestId,
               previousUpdatedAt: canonical.updatedAt,
               acceptedPreviousUpdatedAts,
@@ -6287,6 +6383,7 @@ export class ForwarderService implements OnModuleInit {
         if (typeof this.forwarderRepository?.withTransaction === "function") {
           let txDraft: ForwardedOrderRecord | null = null;
           let txBaseline: ForwardedOrderRecord = canonical;
+          let txStoredBaseline: ForwardedOrderRecord = canonical;
           let txPreBroadcastRetryEvent: ForwardedPreBroadcastEventDescriptor | null =
             null;
           let txPersistAttempted = false;
@@ -6298,6 +6395,7 @@ export class ForwarderService implements OnModuleInit {
                   executor,
                 );
                 txBaseline = current;
+                txStoredBaseline = stored;
                 const preRetryKind =
                   expectedOfferEpoch === 0
                     ? this.classifyPreBroadcastSyncRetry(
@@ -6309,19 +6407,7 @@ export class ForwarderService implements OnModuleInit {
                 txPreBroadcastRetryEvent = resolvePreBroadcastRetryEvent(
                   current,
                   preRetryKind,
-                  this.matchesFailedCommandRetryContext(
-                    current,
-                    this.readFailedCommandRetryContext(current),
-                    {
-                      context: "sync_forwarded_order_status",
-                      command,
-                      requestId,
-                      expectedOfferEpoch,
-                      expectedUpdatedAt,
-                    },
-                  ) &&
-                    this.readFailedCommandRetryContext(current)?.offerEpoch ===
-                      0,
+                  isOwnPreBroadcastSyncRetry(current),
                 );
                 const built = buildSyncDraft(current);
                 if (!built) return { replayed: current };
@@ -6399,7 +6485,10 @@ export class ForwarderService implements OnModuleInit {
                 txBaseline,
                 undefined,
                 txPreBroadcastRetryEvent,
-                failedCommandAttempt,
+                {
+                  ...failedCommandAttempt,
+                  durableBaseline: txStoredBaseline,
+                },
               );
               throw new ApiRequestError(
                 HttpStatus.BAD_GATEWAY,
@@ -6424,6 +6513,7 @@ export class ForwarderService implements OnModuleInit {
         const preBroadcastRetryEvent = resolvePreBroadcastRetryEvent(
           canonical,
           preRetryKind,
+          isOwnPreBroadcastSyncRetry(canonical),
         );
         const built = buildSyncDraft(canonical);
         if (!built) return replay(canonical);
@@ -6474,6 +6564,7 @@ export class ForwarderService implements OnModuleInit {
       const fallbackPreBroadcastRetryEvent = resolvePreBroadcastRetryEvent(
         fallbackCanonical,
         fallbackPreRetryKind,
+        isOwnPreBroadcastSyncRetry(fallbackCanonical),
       );
       const finalBuilt = buildSyncDraft(fallbackCanonical);
       if (!finalBuilt) return replay(fallbackCanonical);
@@ -6531,6 +6622,9 @@ export class ForwarderService implements OnModuleInit {
         command,
         requestId,
         nextStatus,
+        expectedOfferEpoch,
+        expectedUpdatedAt,
+        expectedReconciliationJobId,
       };
       const normalizedNotes = command.notes?.trim() || null;
 
@@ -6550,6 +6644,29 @@ export class ForwarderService implements OnModuleInit {
             notes: normalizedNotes,
           },
         );
+        const committedOrderState =
+          this.readCommittedNativeEventOrderState(canonical);
+        if (
+          !isOwnFailureRetry &&
+          this.matchesCommittedEventReplay(
+            canonical,
+            committedOrderState?.latestCommittedEvent,
+            {
+              source: "reconciliation",
+              nextStatus,
+              command,
+              requestId,
+              expectedOfferEpoch,
+              expectedUpdatedAt,
+              expectedReconciliationJobId,
+              allowPreBroadcastZeroEpoch: true,
+              mismatchCount: command.mismatchCount,
+              notes: normalizedNotes,
+            },
+          )
+        ) {
+          return null;
+        }
         if (!isOwnFailureRetry) {
           this.assertExpectedOfferEpoch(canonical, expectedOfferEpoch);
         }
@@ -6570,8 +6687,6 @@ export class ForwarderService implements OnModuleInit {
           );
         }
 
-        const committedOrderState =
-          this.readCommittedNativeEventOrderState(canonical);
         const processedEntries =
           (canonical as ForwardedOrderRecordWithNativeOrder)
             .completedReconciliationRequests ?? [];
@@ -6602,6 +6717,7 @@ export class ForwarderService implements OnModuleInit {
                   expectedOfferEpoch,
                   expectedUpdatedAt,
                   expectedReconciliationJobId,
+                  allowPreBroadcastZeroEpoch: true,
                   mismatchCount: command.mismatchCount,
                   notes: normalizedNotes,
                 },
@@ -6624,27 +6740,6 @@ export class ForwarderService implements OnModuleInit {
                 canonical.reconciliationJob.reconciliationJobId,
             },
           );
-        }
-
-        if (
-          !isOwnFailureRetry &&
-          this.matchesCommittedEventReplay(
-            canonical,
-            committedOrderState?.latestCommittedEvent,
-            {
-              source: "reconciliation",
-              nextStatus,
-              command,
-              requestId,
-              expectedOfferEpoch,
-              expectedUpdatedAt,
-              expectedReconciliationJobId,
-              mismatchCount: command.mismatchCount,
-              notes: normalizedNotes,
-            },
-          )
-        ) {
-          return null;
         }
 
         if (!isOwnFailureRetry) {
@@ -6684,12 +6779,34 @@ export class ForwarderService implements OnModuleInit {
           ...(isOwnFailureRetry && retryCtx
             ? [
                 retryCtx.previousUpdatedAt,
+                ...(retryCtx.acceptedPreviousUpdatedAts ?? []),
                 ...(retryCtx.committedDraftUpdatedAt
                   ? [retryCtx.committedDraftUpdatedAt]
                   : []),
               ]
             : []),
         ];
+        const acceptedReconciliationJobIds = [
+          ...new Set(
+            [
+              canonical.reconciliationJob.reconciliationJobId,
+              ...(isOwnFailureRetry && retryCtx
+                ? [
+                    retryCtx.previousReconciliationJobId,
+                    retryCtx.failureReconciliationJobId,
+                    ...(retryCtx.acceptedReconciliationJobIds ?? []),
+                  ]
+                : []),
+            ].filter(
+              (jobId): jobId is string =>
+                typeof jobId === "string" && jobId.trim().length > 0,
+            ),
+          ),
+        ];
+        const previousOfferEpoch =
+          isOwnFailureRetry && retryCtx
+            ? retryCtx.offerEpoch
+            : this.resolveCurrentOfferEpoch(canonical);
         const draft = this.cloneOrder(canonical);
         const restoredEpoch = Math.max(
           draft.offerEpoch ?? 0,
@@ -6753,12 +6870,14 @@ export class ForwarderService implements OnModuleInit {
             null,
             {
               source: "reconciliation",
+              previousOfferEpoch,
               requestId,
               previousUpdatedAt: canonical.updatedAt,
               acceptedPreviousUpdatedAts,
               committedUpdatedAt: completedAt,
               reconciliationJobId:
                 canonical.reconciliationJob.reconciliationJobId,
+              acceptedReconciliationJobIds,
               mismatchCount: command.mismatchCount,
               notes: normalizedNotes,
             },
@@ -6901,6 +7020,7 @@ export class ForwarderService implements OnModuleInit {
         if (typeof this.forwarderRepository?.withTransaction === "function") {
           let txDraft: ForwardedOrderRecord | null = null;
           let txBaseline: ForwardedOrderRecord = canonical;
+          let txStoredBaseline: ForwardedOrderRecord = canonical;
           let txPersistAttempted = false;
           try {
             const txOutcome = await this.forwarderRepository.withTransaction(
@@ -6910,6 +7030,7 @@ export class ForwarderService implements OnModuleInit {
                   executor,
                 );
                 txBaseline = current;
+                txStoredBaseline = stored;
                 const built = buildReconciliationDraft(current);
                 if (!built) return { replayed: current };
                 this.clearStaleMirrorWriteAckUncertainty(built.draft);
@@ -6986,7 +7107,10 @@ export class ForwarderService implements OnModuleInit {
                 txBaseline,
                 undefined,
                 undefined,
-                failedCommandAttempt,
+                {
+                  ...failedCommandAttempt,
+                  durableBaseline: txStoredBaseline,
+                },
               );
               throw new ApiRequestError(
                 HttpStatus.BAD_GATEWAY,
@@ -7322,6 +7446,73 @@ export class ForwarderService implements OnModuleInit {
       committedBaseline ?? liveBaseline ?? draft,
     );
     const effectiveAuditRequestId = requestId?.trim() || randomUUID();
+    const matchesCommittedEvent = (
+      left: ForwardedCommittedEventDescriptor | null | undefined,
+      right: ForwardedCommittedEventDescriptor | null | undefined,
+    ): boolean => {
+      if (!left && !right) {
+        return true;
+      }
+      if (!left || !right) {
+        return false;
+      }
+      return (
+        left.source === right.source &&
+        left.offerEpoch === right.offerEpoch &&
+        (left.previousOfferEpoch ?? null) ===
+          (right.previousOfferEpoch ?? null) &&
+        left.nativeStatus === right.nativeStatus &&
+        left.outcome === right.outcome &&
+        left.previousUpdatedAt === right.previousUpdatedAt &&
+        left.committedUpdatedAt === right.committedUpdatedAt &&
+        left.requestId === right.requestId &&
+        left.providerSequence === right.providerSequence &&
+        left.providerOccurredAtKey === right.providerOccurredAtKey &&
+        left.providerEventRef === right.providerEventRef &&
+        left.payloadFingerprint === right.payloadFingerprint &&
+        left.reconciliationJobId === right.reconciliationJobId &&
+        (left.mismatchCount ?? null) === (right.mismatchCount ?? null) &&
+        (left.notes ?? null) === (right.notes ?? null)
+      );
+    };
+    const matchesOrderSnapshot = (
+      candidate: ForwardedOrderRecord,
+      expected: ForwardedOrderRecord,
+    ): boolean =>
+      this.resolveRestoredOfferEpoch(candidate) ===
+        this.resolveRestoredOfferEpoch(expected) &&
+      candidate.updatedAt === expected.updatedAt &&
+      candidate.status === expected.status &&
+      this.recordedPlatformOutcome(candidate) ===
+        this.recordedPlatformOutcome(expected) &&
+      (candidate.reconciliationJob?.reconciliationJobId ?? null) ===
+        (expected.reconciliationJob?.reconciliationJobId ?? null) &&
+      (candidate.reconciliationJob?.status ?? null) ===
+        (expected.reconciliationJob?.status ?? null) &&
+      matchesCommittedEvent(
+        this.readCommittedNativeEventOrderState(candidate)
+          ?.latestCommittedEvent,
+        this.readCommittedNativeEventOrderState(expected)?.latestCommittedEvent,
+      );
+    const isOwnRollback = (candidate: ForwardedOrderRecord): boolean =>
+      Boolean(
+        failedCommandAttempt &&
+        committedBaseline &&
+        (matchesOrderSnapshot(candidate, committedBaseline) ||
+          (failedCommandAttempt.durableBaseline &&
+            matchesOrderSnapshot(
+              candidate,
+              failedCommandAttempt.durableBaseline,
+            ))),
+      );
+    const isOwnLostCommit = (candidate: ForwardedOrderRecord): boolean => {
+      if (!failedCommandAttempt || !committedBaseline) {
+        return false;
+      }
+      const draftLatest =
+        this.readCommittedNativeEventOrderState(draft)?.latestCommittedEvent;
+      return Boolean(draftLatest && matchesOrderSnapshot(candidate, draft));
+    };
 
     const buildSyncFailedDraft = (
       base: ForwardedOrderRecord,
@@ -7424,39 +7615,130 @@ export class ForwarderService implements OnModuleInit {
           failedAt,
         );
       }
-      const isOwnLostCommit = Boolean(
-        failedCommandAttempt &&
-        committedBaseline &&
-        base.updatedAt === draft.updatedAt &&
-        base.status === draft.status,
-      );
-      const isOwnRollback = Boolean(
-        failedCommandAttempt &&
-        committedBaseline &&
-        base.updatedAt === committedBaseline.updatedAt,
-      );
+      const ownLostCommit = isOwnLostCommit(base);
+      const ownRollback = isOwnRollback(base);
       if (
         failedCommandAttempt &&
         committedBaseline &&
-        (isOwnLostCommit || isOwnRollback)
+        (ownLostCommit || ownRollback)
       ) {
         const incoming = failedCommandAttempt.command.payload ?? {};
+        const normalizedAttemptRequestId =
+          failedCommandAttempt.requestId?.trim() || null;
+        const attemptMismatchCount =
+          failedCommandAttempt.context === "complete_forwarder_reconciliation"
+            ? (
+                failedCommandAttempt.command as CompleteForwarderReconciliationCommand
+              ).mismatchCount
+            : undefined;
+        const attemptNotes =
+          failedCommandAttempt.context === "complete_forwarder_reconciliation"
+            ? (
+                failedCommandAttempt.command as CompleteForwarderReconciliationCommand
+              ).notes?.trim() || null
+            : undefined;
+        const prevRetryCtx =
+          committedBaseline.status === "sync_failed"
+            ? this.readFailedCommandRetryContext(committedBaseline)
+            : null;
+        const isConsecutiveOwnFailure =
+          prevRetryCtx !== null &&
+          this.matchesFailedCommandRetryContext(
+            committedBaseline,
+            prevRetryCtx,
+            {
+              context: failedCommandAttempt.context,
+              command: failedCommandAttempt.command,
+              requestId: failedCommandAttempt.requestId,
+              expectedOfferEpoch: failedCommandAttempt.expectedOfferEpoch,
+              expectedUpdatedAt: failedCommandAttempt.expectedUpdatedAt,
+              expectedReconciliationJobId:
+                failedCommandAttempt.expectedReconciliationJobId,
+              mismatchCount: attemptMismatchCount,
+              notes: attemptNotes,
+            },
+          );
+        const dedupeStrings = (
+          values: readonly (string | null | undefined)[],
+        ): string[] => [
+          ...new Set(
+            values.filter(
+              (item): item is string =>
+                typeof item === "string" && item.trim().length > 0,
+            ),
+          ),
+        ];
+        const acceptedPreviousUpdatedAts = isConsecutiveOwnFailure
+          ? dedupeStrings([
+              ...(prevRetryCtx.acceptedPreviousUpdatedAts ?? []),
+              prevRetryCtx.previousUpdatedAt,
+              committedBaseline.updatedAt,
+              prevRetryCtx.committedDraftUpdatedAt,
+              ownLostCommit ? draft.updatedAt : null,
+            ])
+          : dedupeStrings([
+              committedBaseline.updatedAt,
+              ownLostCommit ? draft.updatedAt : null,
+            ]);
+        const acceptedReconciliationJobIds = isConsecutiveOwnFailure
+          ? dedupeStrings([
+              ...(prevRetryCtx.acceptedReconciliationJobIds ?? []),
+              prevRetryCtx.previousReconciliationJobId,
+              prevRetryCtx.failureReconciliationJobId,
+              committedBaseline.reconciliationJob?.reconciliationJobId,
+              next.reconciliationJob?.reconciliationJobId,
+            ])
+          : dedupeStrings([
+              committedBaseline.reconciliationJob?.reconciliationJobId,
+              next.reconciliationJob?.reconciliationJobId,
+            ]);
+        const acceptedRequestIds = isConsecutiveOwnFailure
+          ? dedupeStrings([
+              ...(prevRetryCtx.acceptedRequestIds ?? []),
+              prevRetryCtx.requestId,
+              normalizedAttemptRequestId,
+            ])
+          : dedupeStrings([normalizedAttemptRequestId]);
         const retryContext: ForwardedFailedCommandRetryContext = {
-          kind: isOwnLostCommit ? "lost_commit_ack" : "rollback_fallback",
+          kind:
+            ownLostCommit ||
+            (isConsecutiveOwnFailure && prevRetryCtx.kind === "lost_commit_ack")
+              ? "lost_commit_ack"
+              : "rollback_fallback",
           context: failedCommandAttempt.context,
-          offerEpoch: this.resolveCurrentOfferEpoch(committedBaseline),
-          previousUpdatedAt: committedBaseline.updatedAt,
-          committedDraftUpdatedAt: isOwnLostCommit ? draft.updatedAt : null,
+          offerEpoch: isConsecutiveOwnFailure
+            ? prevRetryCtx.offerEpoch
+            : this.resolveCurrentOfferEpoch(committedBaseline),
+          previousUpdatedAt: isConsecutiveOwnFailure
+            ? prevRetryCtx.previousUpdatedAt
+            : committedBaseline.updatedAt,
+          ...(acceptedPreviousUpdatedAts.length > 0
+            ? { acceptedPreviousUpdatedAts }
+            : {}),
+          committedDraftUpdatedAt: ownLostCommit
+            ? draft.updatedAt
+            : isConsecutiveOwnFailure
+              ? prevRetryCtx.committedDraftUpdatedAt
+              : null,
           failedAt,
-          previousReconciliationJobId:
-            committedBaseline.reconciliationJob?.reconciliationJobId ?? null,
+          previousReconciliationJobId: isConsecutiveOwnFailure
+            ? prevRetryCtx.previousReconciliationJobId
+            : (committedBaseline.reconciliationJob?.reconciliationJobId ??
+              null),
           failureReconciliationJobId:
             next.reconciliationJob?.reconciliationJobId ?? null,
-          priorOutcomeBeforeCommand:
-            this.recordedPlatformOutcome(committedBaseline),
+          ...(acceptedReconciliationJobIds.length > 0
+            ? { acceptedReconciliationJobIds }
+            : {}),
+          priorOutcomeBeforeCommand: isConsecutiveOwnFailure
+            ? prevRetryCtx.priorOutcomeBeforeCommand
+            : this.recordedPlatformOutcome(committedBaseline),
           nativeStatus: failedCommandAttempt.command.nativeStatus,
           outcome: failedCommandAttempt.nextStatus,
-          requestId: failedCommandAttempt.requestId?.trim() || null,
+          requestId: isConsecutiveOwnFailure
+            ? prevRetryCtx.requestId
+            : normalizedAttemptRequestId,
+          ...(acceptedRequestIds.length > 0 ? { acceptedRequestIds } : {}),
           providerSequence: parseNativeSequence(incoming.providerSequence),
           providerOccurredAtKey: parseNativeTimeKey(
             incoming.providerOccurredAt,
@@ -7466,13 +7748,8 @@ export class ForwarderService implements OnModuleInit {
           ...(failedCommandAttempt.context ===
           "complete_forwarder_reconciliation"
             ? {
-                mismatchCount: (
-                  failedCommandAttempt.command as CompleteForwarderReconciliationCommand
-                ).mismatchCount,
-                notes:
-                  (
-                    failedCommandAttempt.command as CompleteForwarderReconciliationCommand
-                  ).notes?.trim() || null,
+                mismatchCount: attemptMismatchCount ?? null,
+                notes: attemptNotes ?? null,
               }
             : {}),
         };
@@ -7574,7 +7851,8 @@ export class ForwarderService implements OnModuleInit {
     let txExecuted = false;
 
     if (
-      preconditionCheck &&
+      (preconditionCheck ||
+        Boolean(failedCommandAttempt && committedBaseline)) &&
       typeof this.forwarderRepository?.withTransaction === "function" &&
       this.isRepositoryPersistenceEnabled()
     ) {
@@ -7589,6 +7867,7 @@ export class ForwarderService implements OnModuleInit {
       for (let lockAttempt = 0; lockAttempt < 4; lockAttempt += 1) {
         let txPersistAttempted = false;
         let lastLockedBase: ForwardedOrderRecord | null = null;
+        let lastLockedRow: ForwardedOrderRecord | null = null;
         let hasDurableRow = false;
         try {
           const txOutcome = await this.forwarderRepository.withTransaction(
@@ -7614,6 +7893,18 @@ export class ForwarderService implements OnModuleInit {
                     "Forwarded order driver changed before the mirror was locked for mark_forwarder_sync_failed",
                   );
                 }
+                lastLockedRow = this.cloneOrder(row);
+                if (
+                  failedCommandAttempt &&
+                  committedBaseline &&
+                  !isOwnRollback(row) &&
+                  !isOwnLostCommit(row)
+                ) {
+                  return {
+                    skipped: true as const,
+                    adopted: this.cloneOrder(row),
+                  };
+                }
                 preconditionCheck?.(row);
               }
               const effectiveBase = row
@@ -7630,12 +7921,20 @@ export class ForwarderService implements OnModuleInit {
                 },
                 executor,
               );
-              return built;
+              return { skipped: false as const, built };
             },
           );
           if (txOutcome.executed) {
+            if (txOutcome.value.skipped) {
+              this.commitOrder(txOutcome.value.adopted);
+              this.hydrateOrderAuditState(txOutcome.value.adopted);
+              return {
+                order: this.cloneOrder(txOutcome.value.adopted),
+                persisted: false,
+              };
+            }
             txExecuted = true;
-            finalBuilt = txOutcome.value;
+            finalBuilt = txOutcome.value.built;
             persisted = true;
             break;
           }
@@ -7643,6 +7942,10 @@ export class ForwarderService implements OnModuleInit {
           break;
         } catch (error) {
           if (error instanceof ApiRequestError) {
+            if (lastLockedRow) {
+              this.commitOrder(this.cloneOrder(lastLockedRow));
+              this.hydrateOrderAuditState(lastLockedRow);
+            }
             throw error;
           }
           if (error instanceof ForwardedOrderWriteConflictError) {
@@ -7691,6 +7994,17 @@ export class ForwarderService implements OnModuleInit {
         } catch {
           // Fall back to the local baseline when readback itself fails.
         }
+      }
+      if (
+        nonTxHasDurableRow &&
+        failedCommandAttempt &&
+        committedBaseline &&
+        !isOwnRollback(nonTxBase) &&
+        !isOwnLostCommit(nonTxBase)
+      ) {
+        this.commitOrder(this.cloneOrder(nonTxBase));
+        this.hydrateOrderAuditState(nonTxBase);
+        return { order: this.cloneOrder(nonTxBase), persisted: false };
       }
       preconditionCheck?.(nonTxBase);
       finalBuilt = buildSyncFailedDraft(nonTxBase, nonTxHasDurableRow);
