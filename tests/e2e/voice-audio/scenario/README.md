@@ -921,3 +921,26 @@ rm -rf -- "$TMP_ISO"
 # 皆於 drts-voice-asterisk:local (--rm --network none) 內啟動 Postgres (--auth=scram-sha-256) 與 Asterisk，
 # 執行 node ./node_modules/vitest/vitest.mjs run tests/e2e/voice-audio/api-db/fixture.hosted.test.ts
 ```
+
+### #4796 重新送審與 #4801 終態封存
+
+F20 電話叫車要能從同一通 SIP 的錄音同意追到派遣。前節的 404 是舊套件的歷史結果。#4801 已隨 `3eabe0fa7478` 整入 dev。本輪以 `d8256af62069` 接回原 PR 的 `390dba94414e` 和 dev `e6fa05dc6dda`，修正提交為 `56a05710349e`。沿用 Codex 對 `136678e767c6` 的四項退修，最後提交與各次執行結果依下列證據目錄的 `README.md`、`sources` 和收據 `sourceSha` 核對。
+
+| 退修與驗收                                 | 觸發條件及修正                                                                                                                                                                                                                  | 開發 VM 證據                                                                                                                    |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| F1 告知                                    | 整合版仍接受 1 秒告知缺最後 20 或 40 ms、缺播放回執、缺 PBX 完成時間或核准雜湊。`sendNoticeConsent` 要求完整覆蓋、同通已播放、實際 WAV 摘要與 `admitCall` 回傳的核准音檔。                                                      | `red.log` 與 `anchor-probe.log`。實際通話另查 `noticeCoverageRatio` 與 `dtmfAfterNoticeMs`。                                    |
+| F2 UA 回執                                 | 去除遺失 `call_id` 時補上本通 ID 的行為。保留 `dtmf_sent` 分流，掛斷時核對 UA 回執、同通道 ARI 收鍵及同 session 的 `PBX_RECORDING_CONSENT` 各一次，逐欄比對 leg、帳號、來源 ID 及事件時間。                                     | `probe.mjs` 用子程序替身重現缺 ID 與提前關閉。真 SIP 收據有三個 `dtmf*Count` 及 `callSourceFailure`。                           |
+| F3 雙軌截止                                | 缺獨立 `StasisEnd` 或錄音 ID 與 capture 不同均須拒絕。正式 Worker 的 `decodePbxPairedCapture` 在封存檔重驗通話中游標所指前綴，`readFinalPairedRecording` 核對終態、截止及雙軌。                                                 | 錨點離線 40 項通過，整合版有 8 項誤放。真通話另核對 `activeSamples`、`activePrefixSha256`、`prefixSha256` 與雙軌長度及摘要。    |
+| F4 線路及同通派遣                          | `seedVoiceAudioRun` 同綁 `spike-endpoint` 與線路，`verifyRealPbxSameCallDispatch` 以 carrier channel ID 核對 API session。掛斷前須為 pending 且 jobs、offers、tasks 都是 0。封存後同一 work 喚醒，同一訂單各 1 且綁定 capture。 | 僅採 `spikeEndpointRecording.mode=real_pbx_same_call` 的巢狀讀回。獨立 D1 應標 `d1_db_regression` 及 `asteriskEvidence=false`。 |
+| `same_sha_independent_review_ci_dev_merge` | 送審時核對原 PR head。                                                                                                                                                                                                          | 本機結果限開發 VM。獨審、完整 CI、合併狀態由原卡追蹤。                                                                          |
+
+在此開發 VM 的乾淨候選工作樹執行下列命令。沿用本機 `drts-voice-asterisk:local`，網路限定 loopback。真 PBX 使用 Asterisk 22.12.0、PJSUA2 2.17 和 SHA-256 為 `a3795d4da93e4823d2b787d2b2dcc8b16b03c00abbd103b7a8ae883ef13f95e7` 的封裝。啟動前需依 `asterisk/isolated/staging.mjs` 建立權限 0700 的 `spool/recording`，設定 `entityid=02:00:00:00:00:01`，保留 spike dialplan。執行器使用暫存 PostGIS、同容器 ARI 及上節的 Vitest 入口，結束核對資料庫、通道、橋接、監聽器及容器清場。
+
+```sh
+D=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/.local/voice-3502-continue-20261226/gap1-resubmit-20261227
+timeout 30s node "$D/probe.mjs"
+timeout -k 20s 655s bash "$D/run.sh" pbx
+timeout -k 20s 655s bash "$D/run.sh" d1
+```
+
+告知使用合成音，乘客確認、位置和 manifest 儲存使用測試替身。真實部分涵蓋隔離 SIP、ARI 成對取樣、掛斷、正式資料表及服務派遣。未驗付費語音、電信外線、持久物件儲存、共享 dev 或 production。客服結案與跨派遣範圍核對分別沿用 VCS-TELEPHONY-001-DEV-11 及 DEV-38。
