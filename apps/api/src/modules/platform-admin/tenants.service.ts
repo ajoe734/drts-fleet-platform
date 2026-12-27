@@ -154,15 +154,19 @@ export class TenantsService implements OnModuleInit {
 
       if (persistedState.platformTenants.length === 0) {
         try {
-          await this.persistChanges(
-            {
-              platformTenants: this.list(),
-            },
-            "module init bootstrap",
-          );
-        } catch {
-          // Persistence failure is already reported by persistChanges;
-          // preserve non-fatal startup semantics.
+          // A peer may have seeded and edited this tenant since loadState.
+          for (const tenant of this.list()) {
+            await this.persistTenant(tenant, null, "module init bootstrap");
+          }
+        } catch (error) {
+          // A concurrent insert won. Keep synchronous readers in sync too.
+          if (
+            error instanceof ApiRequestError &&
+            error.code === "TENANT_CODE_CONFLICT"
+          ) {
+            await this.listForRead();
+          }
+          // Other persistence errors were reported and remain non-fatal.
         }
         return;
       }
@@ -303,11 +307,14 @@ export class TenantsService implements OnModuleInit {
       const quotas = expected.quotas;
       if (
         (expected.name !== undefined && expected.name !== current.name) ||
-        (modules &&
-          (modules.length !== current.enabledModules.length ||
-            modules.some((code) => !current.enabledModules.includes(code)))) ||
+        (modules !== undefined &&
+          (!Array.isArray(modules) ||
+            modules.length !== current.enabledModules.length ||
+            current.enabledModules.some((code) => !modules.includes(code)))) ||
         (quotas &&
-          (["activeDrivers", "monthlyBookings", "monthlyApiCalls"] as const).some(
+          (
+            ["activeDrivers", "monthlyBookings", "monthlyApiCalls"] as const
+          ).some(
             (field) =>
               quotas[field] !== undefined &&
               quotas[field] !== current.quotas[field],

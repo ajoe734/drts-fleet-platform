@@ -141,14 +141,9 @@ export class PlatformAdminRepository {
     scope: "all" | "switchboard" = "all",
   ): Promise<PlatformAdminState> {
     const includePlatform = scope === "all" && this.isEnabled();
-    const [tenantResult, publicInfoVersions, placardVersions, adapterResult] =
+    const [tenants, publicInfoVersions, placardVersions, adapterResult] =
       await Promise.all([
-        includePlatform
-          ? this.databaseService!.query<JsonRecordRow>(
-              `SELECT record FROM admin.phase1_platform_tenants
-           ORDER BY updated_at DESC, created_at DESC`,
-            )
-          : { rows: [] },
+        includePlatform ? this.readPlatformTenants() : [],
         this.listPublicInfoVersionRecords(),
         this.listPlacardVersionRecords(),
         includePlatform
@@ -160,12 +155,7 @@ export class PlatformAdminRepository {
       ]);
 
     return {
-      platformTenants: tenantResult.rows.map((row) =>
-        this.parseRecord<PlatformAdminTenantRecord>(
-          row.record,
-          "admin.phase1_platform_tenants",
-        ),
-      ),
+      platformTenants: tenants,
       publicInfoVersions,
       placardVersions,
       platformAdapters: adapterResult.rows.map((row) =>

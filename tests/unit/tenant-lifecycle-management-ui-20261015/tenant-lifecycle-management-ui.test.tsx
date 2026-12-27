@@ -525,14 +525,19 @@ describe("TENANT-EXISTING-MANAGEMENT-FLOW-20261015: existing-tenant lifecycle UI
             "tenant-lifecycle-error-banner",
           );
           expect(error.textContent).toContain("Tenant changed");
-          expect(screen.queryByTestId("tenant-canonical-ack-banner")).toBeNull();
+          expect(
+            screen.queryByTestId("tenant-canonical-ack-banner"),
+          ).toBeNull();
           expect(month.value).toBe("812");
           await expect(
             harness.controller.updateSettings(id, {
               quotas: { monthlyBookings: 812 },
               expectedSettings: { quotas: { monthlyBookings: 1200 } },
             }),
-          ).rejects.toMatchObject({ status: 409, code: "TENANT_UPDATE_CONFLICT" });
+          ).rejects.toMatchObject({
+            status: 409,
+            code: "TENANT_UPDATE_CONFLICT",
+          });
           expect(harness.service.get(id)).toEqual(peer);
         } else {
           await screen.findByTestId("tenant-canonical-ack-banner");
@@ -551,7 +556,10 @@ describe("TENANT-EXISTING-MANAGEMENT-FLOW-20261015: existing-tenant lifecycle UI
         }
         expect(harness.httpRequests[mark]?.body).toEqual(
           change === "name"
-            ? { name: "Edited title", expectedSettings: { name: "Demo Tenant" } }
+            ? {
+                name: "Edited title",
+                expectedSettings: { name: "Demo Tenant" },
+              }
             : {
                 quotas: { monthlyBookings: 812 },
                 expectedSettings: { quotas: { monthlyBookings: 1200 } },
@@ -1191,6 +1199,24 @@ describe("TENANT-EXISTING-MANAGEMENT-FLOW-20261015: existing-tenant lifecycle UI
           "update_settings.ack",
         ),
       ).toThrow("CROSS_TENANT_REFUSED");
+
+      const requestCount = harness.httpRequests.length;
+      await expect(
+        updateTenantSettingsWithReadback(
+          harness.client,
+          uninvitedTenant.id,
+          {
+            name: "Unrelated draft",
+            activeDrivers: "50",
+            monthlyBookings: "812",
+            monthlyApiCalls: "80000",
+            enabledModules: [...demoTenant.enabledModules],
+          },
+          undefined,
+          demoTenant,
+        ),
+      ).rejects.toThrow("CROSS_TENANT_REFUSED");
+      expect(harness.httpRequests).toHaveLength(requestCount);
 
       const mismatchedClient = Object.assign(harness.client, {
         getPlatformTenant: async () =>

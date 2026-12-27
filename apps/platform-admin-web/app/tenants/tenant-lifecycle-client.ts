@@ -516,7 +516,8 @@ export async function updateTenantSettingsWithReadback(
   }
 
   const command = buildUpdateTenantSettingsCommand(form);
-  if (original?.id === tenantId) {
+  if (original) {
+    assertCanonicalTenantRecord(original, tenantId, "update_settings.original");
     // Only send edits. A peer may have updated other fields since this page loaded.
     const expected: NonNullable<typeof command.expectedSettings> = {};
     if (command.name === original.name) delete command.name;

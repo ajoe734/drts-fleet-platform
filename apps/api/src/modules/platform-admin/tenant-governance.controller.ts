@@ -36,6 +36,9 @@ export class PlatformTenantGovernanceController {
     );
   }
 
+  // Keep the synchronous entry point's guard metadata for existing callers.
+  @RequireRealms("system", "platform")
+  @RequireScopes("tenant:sla:read")
   listSummary(
     page?: string,
     pageSize?: string,

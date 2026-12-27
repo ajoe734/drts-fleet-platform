@@ -1447,8 +1447,7 @@ export default function TenantDetailPage() {
                       !canWriteLifecycle || settingsBusy
                         ? "not-allowed"
                         : "pointer",
-                    opacity:
-                      !canWriteLifecycle || settingsBusy ? 0.6 : 1,
+                    opacity: !canWriteLifecycle || settingsBusy ? 0.6 : 1,
                   }}
                 >
                   {settingsSubmitting

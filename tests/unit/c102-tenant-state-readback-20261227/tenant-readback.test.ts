@@ -73,6 +73,20 @@ async function fixture() {
   return { first, second, a, b, writer, open };
 }
 describe("C102 tenant state across platform services", () => {
+  it("does not overwrite a peer's edits when two instances bootstrap an empty store", async () => {
+    const rows = new Map<string, Tenant>();
+    const lagging = new SharedRows(rows);
+    const empty = await lagging.loadState();
+    const peer = await session(new SharedRows(rows));
+    const seed = peer.service.get("tenant-demo-001");
+    const paused = (await peer.api.suspend(seed.id)).data;
+    // The other instance's initial SELECT preceded the peer's insert and edit.
+    vi.spyOn(lagging, "loadState").mockResolvedValueOnce(empty);
+    const reader = await session(lagging);
+    expect(reader.service.get(seed.id)).toEqual(paused);
+    expect((await reader.api.getTenant(seed.id)).data).toEqual(paused);
+  });
+
   it("reads new rows, quotas, modules and suspension in list, detail and governance without a restart", async () => {
     const { a, b, first, second, writer } = await fixture();
     const c = (
