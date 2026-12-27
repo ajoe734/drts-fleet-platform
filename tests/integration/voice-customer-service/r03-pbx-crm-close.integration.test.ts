@@ -558,6 +558,19 @@ describe.skipIf(!connectionString)(
       await expect(
         callcenter.takeoverAiCallSession(call.callId, { operatorId: agentId }),
       ).rejects.toMatchObject({ code: "SESSION_CLOSED" });
+
+      // A recording reported early leaves the call active with an end time.
+      const recorded = await admit();
+      await callcenter.attachRecordingCallbackForWrite(recorded.callId, {
+        recordingId: `early-${recorded.callId}`,
+        endedAt: recorded.at(1200),
+      });
+      expect(await shown(recorded)).toMatchObject({
+        status: "active",
+        endedAt: recorded.at(1200),
+      });
+      await pg.handoffService.closePbxHandoffCarrier(recorded.hangup);
+      await expectEnded(recorded, recorded.at(1200));
     });
 
     it("does not end the record of another session, a call answered by a person, or a call whose leg is still up", async () => {
@@ -612,6 +625,17 @@ describe.skipIf(!connectionString)(
         conversation_mode: "closed",
       });
       expect(after.crm).toMatchObject({ status: "active", record: crm.record });
+
+      // A record that is not an AI call stays as it is, even when linked.
+      const notVoice = await admit();
+      await pg.pool.query(
+        `UPDATE crm.phase1_call_sessions
+           SET record = record || '{"sourceChannel":"human"}' WHERE call_id = $1`,
+        [notVoice.callId],
+      );
+      await pg.handoffService.closePbxHandoffCarrier(notVoice.hangup);
+      expect((await stored(notVoice)).leg_ended_at).not.toBeNull();
+      await expectActive(notVoice);
 
       await pg.handoffService.closePbxHandoffCarrier(call.hangup);
       await expectEnded(call, call.hangup.occurredAt);
