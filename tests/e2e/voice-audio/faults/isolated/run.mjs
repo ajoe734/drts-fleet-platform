@@ -300,9 +300,15 @@ try {
         const result = summary.calls[call.name];
         if (call.resent) {
           result.expired = await cases.resendExpired(call);
-          const { outcome, sameReceipt, wrote } = result.expired;
-          // By now the caller has hung up, which closed the call.
-          if (outcome !== "refused" || !sameReceipt || wrote.length)
+          const { hangupReported, outcome, sameReceipt, wrote } =
+            result.expired;
+          // By now the caller has hung up, which closes the call as soon as the
+          // API hears of it. Only a Worker that was stopped during its call
+          // cannot tell, and the next one does not either.
+          if (!hangupReported && call.name !== "worker_restart")
+            failures.push(`${call.name}: hangup not reported`);
+          const expected = hangupReported ? "refused" : "idempotent_replay";
+          if (outcome !== expected || !sameReceipt || wrote.length)
             failures.push(`${call.name}: expired resend`);
         }
         await scenarios[call.name].after?.(call);

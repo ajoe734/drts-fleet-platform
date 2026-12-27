@@ -567,6 +567,13 @@ export function createCases(run) {
     };
   }
 
+  /** The API's answer to the Worker's report that the caller hung up. */
+  const carrierClose = (call) =>
+    call.api.find(
+      ({ pathname, reply }) =>
+        pathname.endsWith("/pbx-handoff-carrier-close") && reply,
+    );
+
   /** The confirming request again. The receipt has to stay what it was. */
   const resendExpired = (call) =>
     afterExpiry(call, async (authorization) => {
@@ -577,6 +584,7 @@ export function createCases(run) {
         atMs,
         statusCode,
         outcome,
+        hangupReported: Boolean(carrierClose(call)),
         sameReceipt: isDeepStrictEqual(after.commands, before.commands),
       };
     });
@@ -997,10 +1005,7 @@ export function createCases(run) {
       async active(call) {
         await broken(call, "hangup", "sip_bye");
         const closing = await call.until("the API knows of the hangup", () =>
-          call.api.find(
-            ({ pathname, reply }) =>
-              pathname.endsWith("/pbx-handoff-carrier-close") && reply,
-          ),
+          carrierClose(call),
         );
         call.endedLeg = closing.request.carrierLegId;
         await reconcile(call, "receipt_reconciled");
