@@ -20266,7 +20266,10 @@ export class OwnedMobilityService
         "PARTNER_SCOPE_MISMATCH",
         "Referral entry does not match the current session.",
       );
-    const entry = await this.tenantPartnerService.getPartnerEntry(slug);
+    const entry =
+      typeof this.tenantPartnerService.resolvePartnerEntry === "function"
+        ? await this.tenantPartnerService.resolvePartnerEntry(slug)
+        : await this.tenantPartnerService.getPartnerEntry(slug);
     if (
       entry.status !== "active" ||
       !entry.activeFlag ||

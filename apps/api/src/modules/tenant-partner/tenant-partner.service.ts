@@ -5867,7 +5867,10 @@ export class TenantPartnerService
     periodMonth?: string,
     requestId?: string,
   ): Promise<PartnerReferralDashboardRecord> {
-    const entry = this.requirePartnerReferralPortalEntry(identity, requestId);
+    const entry = await this.requirePartnerReferralPortalEntry(
+      identity,
+      requestId,
+    );
     const statements = await billingSettlementService.listReferralStatements(
       entry.entrySlug,
     );
@@ -5901,7 +5904,10 @@ export class TenantPartnerService
     billingSettlementService: BillingSettlementService,
     requestId?: string,
   ): Promise<PartnerReferralUsagePeriodRecord[]> {
-    const entry = this.requirePartnerReferralPortalEntry(identity, requestId);
+    const entry = await this.requirePartnerReferralPortalEntry(
+      identity,
+      requestId,
+    );
     const statements = await billingSettlementService.listReferralStatements(
       entry.entrySlug,
     );
@@ -5915,7 +5921,10 @@ export class TenantPartnerService
     billingSettlementService: BillingSettlementService,
     requestId?: string,
   ): Promise<PartnerReferralRevenuePeriodRecord[]> {
-    const entry = this.requirePartnerReferralPortalEntry(identity, requestId);
+    const entry = await this.requirePartnerReferralPortalEntry(
+      identity,
+      requestId,
+    );
     const statements = await billingSettlementService.listReferralStatements(
       entry.entrySlug,
     );
@@ -5929,7 +5938,10 @@ export class TenantPartnerService
     billingSettlementService: BillingSettlementService,
     requestId?: string,
   ): Promise<ReferralStatementRecord[]> {
-    const entry = this.requirePartnerReferralPortalEntry(identity, requestId);
+    const entry = await this.requirePartnerReferralPortalEntry(
+      identity,
+      requestId,
+    );
     return billingSettlementService.listReferralStatements(entry.entrySlug);
   }
 
@@ -5939,7 +5951,10 @@ export class TenantPartnerService
     periodMonth: string,
     requestId?: string,
   ): Promise<ReferralStatementRecord> {
-    const entry = this.requirePartnerReferralPortalEntry(identity, requestId);
+    const entry = await this.requirePartnerReferralPortalEntry(
+      identity,
+      requestId,
+    );
     return billingSettlementService.getReferralStatement(
       entry.entrySlug,
       periodMonth,
@@ -14627,7 +14642,7 @@ export class TenantPartnerService
     );
   }
 
-  private requirePartnerReferralPortalEntry(
+  private async requirePartnerReferralPortalEntry(
     identity: IdentityContext | null,
     requestId?: string,
   ) {
@@ -14645,7 +14660,7 @@ export class TenantPartnerService
       );
     }
 
-    const entry = this.requireAccessiblePartnerEntry(
+    const entry = await this.requireCanonicalAccessiblePartnerEntry(
       identity.partnerEntrySlug,
       requestId,
       "authenticate",

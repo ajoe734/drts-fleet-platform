@@ -1,3 +1,8 @@
+import { randomUUID } from "node:crypto";
+import {
+  PASSENGER_FEE_DISCLOSURE_VERSION,
+  type IdentityContext,
+} from "@drts/contracts";
 import {
   afterAll,
   afterEach,
@@ -12,14 +17,25 @@ import {
   PaymentPostgresHarness,
   hostedPaymentEnabled,
 } from "../pax-qa-20261009/payment-postgres-harness";
+import {
+  IdempotencyRepository,
+  IdempotencyService,
+} from "../../../apps/api/src/common/idempotency";
+import { EventEmitter2 } from "../../../apps/api/node_modules/eventemitter2";
+import { BillingSettlementRepository } from "../../../apps/api/src/modules/billing-settlement/billing-settlement.repository";
+import { BillingSettlementService } from "../../../apps/api/src/modules/billing-settlement/billing-settlement.service";
+import { OWNED_MOBILITY_TRIP_COMPLETED_EVENT } from "../../../apps/api/src/modules/owned-mobility/owned-mobility-events";
+import type { OwnedMobilityService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
+import { OwnedMobilityController } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.controller";
+import { TenantPartnerController } from "../../../apps/api/src/modules/tenant-partner/tenant-partner.controller";
+import { TenantPartnerService } from "../../../apps/api/src/modules/tenant-partner/tenant-partner.service";
 import { OwnedMobilityRepository } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.repository";
 import { PassengerFareRepository } from "../../../apps/api/src/modules/passenger-app/fare/passenger-fare.repository";
 import { TenantPartnerRepository } from "../../../apps/api/src/modules/tenant-partner/tenant-partner.repository";
 import { domainFixture } from "./domain-fixture";
 
-// Uses the existing GitHub-hosted disposable DB/migration harness. Never opens
-// PG, HTTP, or a product runtime on this VM. Auth is separately covered by the
-// canonical issuer/guard suite; these cases exercise real storage arbitration.
+// Uses the hosted disposable DB/migration harness. Auth is separately covered
+// by the canonical issuer/guard suite. These cases exercise real storage.
 describe.skipIf(!hostedPaymentEnabled)(
   "Referral R6 native quote/order atomicity",
   () => {
@@ -29,24 +45,29 @@ describe.skipIf(!hostedPaymentEnabled)(
     afterEach(() => vi.restoreAllMocks());
     afterAll(() => h.close(), 30000);
 
-    async function actor() {
+    async function nativeFixture() {
       const f = await domainFixture();
       const database = h.peerDatabase();
       const repo = new OwnedMobilityRepository(database);
-      // The route's real FK must reference the same entry used by the normal
-      // handoff/consent fixture. A memory-only entry cannot satisfy native SQL.
-      await new TenantPartnerRepository(database).persistChanges({
-        partnerEntries: [f.entry],
-      });
       Reflect.set(f.service, "ownedMobilityRepository", repo);
       Reflect.set(
         f.service,
         "referralFareRepository",
         new PassengerFareRepository(database),
       );
-      const who = await f.identity();
-      return { ...f, database, repo, who };
+      return { ...f, database, repo };
     }
+
+    async function actor() {
+      const f = await nativeFixture();
+      // The route's real FK must reference the same entry used by the normal
+      // handoff/consent fixture. A memory-only entry cannot satisfy native SQL.
+      await new TenantPartnerRepository(f.database).persistChanges({
+        partnerEntries: [f.entry],
+      });
+      return { ...f, who: await f.identity() };
+    }
+
     async function counts(quoteId: string) {
       return (
         await h.pool!.query(
@@ -58,6 +79,253 @@ describe.skipIf(!hostedPaymentEnabled)(
         )
       ).rows[0];
     }
+
+    async function completeRide(
+      service: OwnedMobilityService,
+      orderId: string,
+      at: (seconds: number) => string,
+    ) {
+      const mobility = new OwnedMobilityController(
+        service,
+        service.getIdempotencyService(),
+      );
+      const advanceTo = (seconds: number) => {
+        vi.setSystemTime(at(seconds));
+        return new Date().toISOString();
+      };
+      // Dispatch after the reservation lead time, then drive the 900 s route.
+      advanceTo(122);
+      const job = await mobility.dispatchOrder(
+        orderId,
+        { mode: "auto" },
+        undefined,
+        randomUUID(),
+      );
+      const {
+        data: { taskId },
+      } = await mobility.assignDispatch(
+        {
+          dispatchJobId: job.data.dispatchJobId,
+          vehicleId: "vehicle-referral-001",
+          driverId: "driver-referral-001",
+        },
+        undefined,
+        randomUUID(),
+      );
+      await service.acceptDriverTask(taskId, { acceptedAt: advanceTo(123) });
+      await service.departDriverTask(taskId, { departedAt: advanceTo(124) });
+      await service.arrivedPickup(taskId, { arrivedAt: advanceTo(304) });
+      await service.startDriverTask(taskId, { startedAt: advanceTo(324) });
+      const completedAt = advanceTo(1224);
+      await service.completeDriverTask(taskId, {
+        completedAt,
+        actualDistanceKm: 8.4,
+        actualDurationSec: 900,
+        fare: { currency: "NTD", amountMinor: 28000 },
+        actualFareBreakdown: {
+          startMinor: 8500,
+          distanceMinor: 18000,
+          delayMinor: 1500,
+          nightMinor: 0,
+        },
+        proof: { photos: ["cmVmZXJyYWwtcHJvb2Y="] },
+      });
+      return completedAt;
+    }
+
+    it("uses the published program on the first quote, statement and CSV and retains the completed rate", async () => {
+      const f = await nativeFixture();
+      const { service, entry } = f;
+      const slug = entry.entrySlug;
+      const writer = new TenantPartnerRepository(h.database);
+      const prior = {
+        ...entry,
+        programId: "previous-program",
+        entryPath: "/embed/previous",
+      };
+      await writer.persistChanges({ partnerEntries: [prior] });
+      Reflect.set(f.partner, "tenantPartnerRepository", writer);
+      const idempotency = new IdempotencyService(
+        new IdempotencyRepository(f.database),
+      );
+      Reflect.set(service, "idempotencyService", idempotency);
+
+      // Each first request gets a separate pre-publication cache and PG pool.
+      // Identity links and consent use the shared synthetic fixture.
+      const peers = [f.partner];
+      function peer(db = h.peerDatabase()) {
+        const partner = new TenantPartnerService(
+          f.audit,
+          new TenantPartnerRepository(db),
+          undefined,
+          undefined,
+          undefined,
+          f.links,
+          f.handoffs,
+        );
+        peers.push(partner);
+        const billing = new BillingSettlementService(
+          f.audit,
+          new BillingSettlementRepository(db),
+        );
+        const portal = new TenantPartnerController(
+          partner,
+          billing,
+          service,
+          undefined!,
+          idempotency,
+        );
+        return { partner, billing, portal };
+      }
+      const passenger = peer(f.database);
+      const events = new EventEmitter2();
+      events.on(OWNED_MOBILITY_TRIP_COMPLETED_EVENT, (event) =>
+        passenger.billing.handleOwnedMobilityTripCompleted(event),
+      );
+      Reflect.set(service, "eventEmitter", events);
+      Reflect.set(service, "tenantPartnerService", passenger.partner);
+      const reader = peer();
+      const exporter = peer();
+      const start = Date.now();
+      const at = (seconds: number) =>
+        new Date(start + seconds * 1000).toISOString();
+      const publishRate = (value: number, seconds: number) =>
+        f.partner.upsertReferralRevenueShareRule({
+          partnerEntrySlug: slug,
+          rateType: "percent",
+          value,
+          effectiveFrom: at(seconds),
+        });
+
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        vi.setSystemTime(start);
+        await publishRate(15, -86400);
+        for (const instance of peers) {
+          await instance.onModuleInit();
+          expect(instance.getPartnerEntry(slug).programId).toBe(
+            prior.programId,
+          );
+        }
+        expect(
+          (await reader.billing.resolveReferralRevenueShareRule(slug, at(0)))
+            ?.value,
+        ).toBe(15);
+        await f.partner.updatePlatformPartnerEntry(slug, {
+          programId: entry.programId,
+          entryPath: "/embed/current",
+        });
+        await publishRate(20, 0);
+        const who = await f.identity();
+        const quote = await service.quoteReferralPassengerFare(f.route, who);
+        expect(
+          await f.repo.findReferralFareQuoteSnapshotById(quote.quoteId),
+        ).toMatchObject({
+          entrySlug: slug,
+          partnerProgramId: entry.programId,
+        });
+        await service.acknowledgeReferralFees(
+          {
+            disclosureVersion: PASSENGER_FEE_DISCLOSURE_VERSION,
+            acknowledged: true,
+          },
+          who,
+        );
+        const { orderId } = await service.createReferralPassengerBooking(
+          {
+            ...f.route,
+            quoteId: quote.quoteId,
+            feeDisclosureVersion: PASSENGER_FEE_DISCLOSURE_VERSION,
+            feeConfirmed: true,
+            passengerName: "Unit passenger",
+            passengerPhone: "0912345678",
+            idempotencyKey: randomUUID(),
+          },
+          who,
+        );
+
+        const completedAt = await completeRide(service, orderId, at);
+        const order = await f.repo.findOrderById(orderId);
+        expect(order).toMatchObject({
+          status: "completed",
+          partnerProgramId: entry.programId,
+          referralPassengerLifecycle: { quote: { quoteId: quote.quoteId } },
+        });
+
+        const identity: IdentityContext = {
+          actorType: "partner_api_key",
+          actorId: entry.partnerId,
+          realm: "partner",
+          authMode: "partner_api_key",
+          roleFamilies: ["partner"],
+          roles: ["partner"],
+          scopes: ["billing:read"],
+          tenantId: entry.tenantId,
+          partnerId: entry.partnerId,
+          partnerProgramId: entry.programId,
+          partnerEntrySlug: slug,
+          supportedExecutionModes: ["discussion_planning"],
+        };
+        const period = completedAt.slice(0, 7);
+        const statement = async () =>
+          (await reader.portal.getPartnerReferralStatement(identity, period))
+            .data;
+        const download = async () => {
+          const file =
+            await exporter.portal.getPartnerReferralStatementArtifact(
+              identity,
+              period,
+            );
+          const chunks: Buffer[] = [];
+          for await (const chunk of file.getStream())
+            chunks.push(Buffer.from(chunk));
+          return Buffer.concat(chunks);
+        };
+        const detail = await statement();
+        expect(detail.lines).toMatchObject([
+          {
+            tripId: orderId,
+            rateValue: 20,
+            fare: { amountMinor: 28000 },
+            shareAmount: { amountMinor: 5600 },
+          },
+        ]);
+        const csv = await download();
+        const text = csv.toString("utf8");
+        expect(text).toContain(orderId);
+        expect(text).toContain(detail.artifactRef.manifestHash);
+        expect(text).toContain('"percent","20"');
+        expect(text).toContain("56.00");
+
+        const empty = await reader.portal.getPartnerReferralStatement(
+          identity,
+          "2021-02",
+        );
+        expect(empty.data).toMatchObject({
+          lines: [],
+          totals: {
+            tripCount: 0,
+            gmv: { amountMinor: 0 },
+            shareTotal: { amountMinor: 0 },
+          },
+        });
+
+        vi.setSystemTime(at(1225));
+        await publishRate(25, 1225);
+        expect(
+          (await reader.billing.resolveReferralRevenueShareRule(slug, at(1225)))
+            ?.value,
+        ).toBe(25);
+        expect((await statement()).lines).toEqual(detail.lines);
+        expect(await download()).toEqual(csv);
+        expect(await f.repo.findOrderById(orderId)).toEqual(order);
+      } finally {
+        vi.useRealTimers();
+        await service.onModuleDestroy();
+        for (const instance of peers) instance.onModuleDestroy();
+      }
+    });
+
     it("migrates the owned quote and commits one real order/notification route, with a durable expired-quote replay", async () => {
       const f = await actor(),
         command = await f.command(f.who);
