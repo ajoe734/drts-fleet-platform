@@ -299,6 +299,10 @@ export class PbxGateway extends EventEmitter {
   }
 
   private openMediaSocket(sessionId: string, connectionId: string): void {
+    const previousConnectionId = this.sessionToConnection.get(sessionId);
+    const previousSocket = previousConnectionId
+      ? this.mediaSockets.get(previousConnectionId)
+      : undefined;
     const url = new URL(`/media/${connectionId}`, this.config.ariWsBaseUrl);
     const socket = this.mediaSocketFactory(url.toString());
     const mediaSocket = new ExternalMediaSocket(
@@ -307,9 +311,21 @@ export class PbxGateway extends EventEmitter {
       this.controller,
       {
         onReady: (readySessionId) => {
+          if (
+            this.mediaSockets.get(connectionId) !== mediaSocket ||
+            this.sessionToConnection.get(readySessionId) !== connectionId
+          ) {
+            return;
+          }
           this.emit("media.ready", { sessionId: readySessionId });
         },
         onInboundAudio: (audioSessionId, chunk) => {
+          if (
+            this.mediaSockets.get(connectionId) !== mediaSocket ||
+            this.sessionToConnection.get(audioSessionId) !== connectionId
+          ) {
+            return;
+          }
           const handoff = this.carrierHandoff.get(connectionId);
           if (handoff === undefined) {
             this.emit("audio.inbound", { sessionId: audioSessionId, chunk });
@@ -318,34 +334,64 @@ export class PbxGateway extends EventEmitter {
           }
         },
         onClosed: (reason) => {
-          this.closeHandoffMediaForCarrier(connectionId);
-          this.carrierHandoff.delete(connectionId);
-          this.startedCarrierMedia.delete(connectionId);
-          this.carrierRecoveryTracked.delete(connectionId);
-          this.mediaSockets.delete(connectionId);
-          this.sessionToConnection.delete(sessionId);
-          this.heldDials.delete(sessionId);
-          this.retiringAgentChannels.delete(sessionId);
-          this.emit("media.closed", { sessionId, reason });
+          const ownsConnection =
+            this.mediaSockets.get(connectionId) === mediaSocket;
+          const ownsSession =
+            ownsConnection &&
+            this.sessionToConnection.get(sessionId) === connectionId;
+          if (ownsConnection) {
+            this.closeHandoffMediaForCarrier(connectionId);
+            this.carrierHandoff.delete(connectionId);
+            this.startedCarrierMedia.delete(connectionId);
+            this.carrierRecoveryTracked.delete(connectionId);
+            this.mediaSockets.delete(connectionId);
+          }
+          if (ownsSession) {
+            this.sessionToConnection.delete(sessionId);
+            this.heldDials.delete(sessionId);
+            this.retiringAgentChannels.delete(sessionId);
+            this.emit("media.closed", { sessionId, reason });
+          }
         },
       },
     );
     this.mediaSockets.set(connectionId, mediaSocket);
     this.sessionToConnection.set(sessionId, connectionId);
+    if (
+      previousConnectionId &&
+      previousSocket &&
+      previousSocket !== mediaSocket
+    ) {
+      if (previousConnectionId !== connectionId) {
+        this.closeHandoffMediaForCarrier(previousConnectionId);
+        this.carrierHandoff.delete(previousConnectionId);
+        this.startedCarrierMedia.delete(previousConnectionId);
+        this.carrierRecoveryTracked.delete(previousConnectionId);
+        if (this.mediaSockets.get(previousConnectionId) === previousSocket) {
+          this.mediaSockets.delete(previousConnectionId);
+        }
+      }
+      previousSocket.close();
+    }
   }
 
   private closeMediaSocket(sessionId: string): void {
     const connectionId = this.sessionToConnection.get(sessionId);
     if (!connectionId) return;
+    const mediaSocket = this.mediaSockets.get(connectionId);
     this.closeHandoffMediaForCarrier(connectionId);
     this.carrierHandoff.delete(connectionId);
     this.startedCarrierMedia.delete(connectionId);
-    this.mediaSockets.get(connectionId)?.close();
+    mediaSocket?.close();
     this.carrierRecoveryTracked.delete(connectionId);
-    this.mediaSockets.delete(connectionId);
-    this.sessionToConnection.delete(sessionId);
-    this.heldDials.delete(sessionId);
-    this.retiringAgentChannels.delete(sessionId);
+    if (this.mediaSockets.get(connectionId) === mediaSocket) {
+      this.mediaSockets.delete(connectionId);
+    }
+    if (this.sessionToConnection.get(sessionId) === connectionId) {
+      this.sessionToConnection.delete(sessionId);
+      this.heldDials.delete(sessionId);
+      this.retiringAgentChannels.delete(sessionId);
+    }
   }
 
   private closeHandoffMediaForCarrier(connectionId: string): void {
@@ -1578,6 +1624,11 @@ export class PbxGateway extends EventEmitter {
   stop(): void {
     this.handoffLifetime.abort();
     this.controller.cancelHumanHandoffs();
+    const stoppableController: {
+      cancelHumanHandoffs(): void;
+      stop?: () => void;
+    } = this.controller;
+    stoppableController.stop?.();
     for (const relay of this.handoffMedia.values()) relay.close();
     this.eventStream.close();
     for (const socket of this.mediaSockets.values()) socket.close();

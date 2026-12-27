@@ -98,6 +98,7 @@ export class ExternalMediaSocket {
    * chunk-identity bookkeeping of its own. */
   private readonly queue: QueuedAudio[] = [];
   private closed = false;
+  private detached = false;
   private optimalFrameSize: number | undefined;
   private playbackGeneration = 0;
   private playbackCapture?: { fence: PbxPlaybackFence; sentAudio: boolean };
@@ -166,6 +167,8 @@ export class ExternalMediaSocket {
     this.invalidatePlaybackBoundary();
     const discarded = this.queue.splice(0, this.queue.length);
     for (const entry of discarded) settle(entry, false);
+    if (this.detached) return;
+    this.detached = true;
     this.callbacks.onClosed?.(reason);
   }
 
@@ -287,7 +290,8 @@ export class ExternalMediaSocket {
         // proof lifts the limit, so nothing is dropped here because of it.
         this.flushQueue();
       } else {
-        this.queue.shift()?.onDiscarded?.();
+        const evicted = this.queue.shift();
+        if (evicted) settle(evicted, false);
       }
     }
     if (!entry.sent) return "queued";
@@ -379,10 +383,13 @@ export class ExternalMediaSocket {
    * settles as sent; `discard` (cancelled response) drops the tail and
    * reports it as never sent, so it cannot join the next response. */
   endAudioSegment(mode: "complete" | "discard"): void {
-    if (this.closed) return;
+    if (this.closed || (this.playbackCapture && !this.frameCarry.length)) return;
     // Audio still queued (XOFF, before MEDIA_START) belongs to the segment
     // too, so the end waits behind it in order.
-    if (this.queue.length) {
+    if (
+      this.queue.length ||
+      (mode === "complete" && (this.paused || !this.ready))
+    ) {
       this.queue.push({ chunk: new Uint8Array(0), sent: false, segmentEnd: mode });
       return;
     }
@@ -393,7 +400,7 @@ export class ExternalMediaSocket {
     if (!this.frameCarry.length) return;
     const size = this.optimalFrameSize;
     const idle = this.playout;
-    if (mode === "discard" || !size || !idle) {
+    if (mode === "discard" || !size || !idle || this.playbackCapture) {
       this.discardCarry();
       return;
     }
@@ -672,6 +679,8 @@ export class ExternalMediaSocket {
     this.discardCarry();
     this.closed = true;
     this.invalidatePlaybackBoundary();
+    const discarded = this.queue.splice(0, this.queue.length);
+    for (const entry of discarded) settle(entry, false);
     try {
       this.socket.send(buildHangupCommand());
     } catch {

@@ -85,6 +85,10 @@ export interface NativePbxAudioPort {
    * the leg cannot currently confirm the flush (e.g. already closed) --
    * mirrors `VoiceMediaOutputSink.clear()`'s own contract. */
   flush(sessionId: string): void;
+  /** Marks the end of one response's audio (`complete`) or its cancellation
+   * (`discard`) so any buffered sub-frame tail is either padded to a whole
+   * frame on the wire or discarded without leaking into the next response. */
+  endAudioSegment?(sessionId: string, mode: "complete" | "discard"): void;
 }
 
 export interface NativeVoiceToolCallMeta {
@@ -1760,6 +1764,7 @@ export class NativeVoiceCallRoute {
     // settled. Only retire the tracking if it still points at the exact
     // response this barge-in was cancelling.
     if (this.activeResponseId === responseId) {
+      this.endPbxAudioSegment("discard");
       this.activeResponseId = null;
     }
     try {
@@ -1991,6 +1996,12 @@ export class NativeVoiceCallRoute {
         this.receiveNativeTranscript(event.itemId, event.transcript);
         return;
       case "response_started":
+        if (
+          this.activeResponseId &&
+          this.activeResponseId !== event.responseId
+        ) {
+          this.endPbxAudioSegment("discard");
+        }
         this.responseConnectionGeneration = this.providerGeneration();
         this.activeResponseId = event.responseId;
         if (
@@ -2143,6 +2154,9 @@ export class NativeVoiceCallRoute {
       }
       case "response_terminal":
         if (event.responseId === this.activeResponseId) {
+          this.endPbxAudioSegment(
+            event.status === "completed" ? "complete" : "discard",
+          );
           this.activeResponseId = null;
           this.activeItemId = null;
           // Its audio may have ended early, although it is reported as done.
@@ -2174,6 +2188,7 @@ export class NativeVoiceCallRoute {
         return;
       case "cancelled":
         if (event.responseId === this.activeResponseId) {
+          this.endPbxAudioSegment("discard");
           this.abortPendingNativeOutput();
           this.activeResponseId = null;
           this.activeItemId = null;
@@ -2242,6 +2257,16 @@ export class NativeVoiceCallRoute {
     this.toolConnection = new AbortController();
   }
 
+  private endPbxAudioSegment(mode: "complete" | "discard"): void {
+    if (this.options.outputAuthority) return;
+    try {
+      this.options.pbx.endAudioSegment?.(this.options.sessionId, mode);
+    } catch {
+      // ExternalMediaSocket discards carry on wire failure; never abort
+      // response lifecycle cleanup when the leg is closing.
+    }
+  }
+
   private retireConnection(flush = true): void {
     this.clearSilenceHoldTimer();
     this.clearRecentOutput();
@@ -2259,6 +2284,7 @@ export class NativeVoiceCallRoute {
     this.activeReadPromises.clear();
     this.readyConnectionGeneration = 0;
     this.responseConnectionGeneration = undefined;
+    if (this.activeResponseId) this.endPbxAudioSegment("discard");
     this.activeResponseId = null;
     this.activeItemId = null;
     this.confirmedSentAudioMs = 0;
