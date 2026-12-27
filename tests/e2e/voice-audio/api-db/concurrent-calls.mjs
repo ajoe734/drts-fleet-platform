@@ -393,10 +393,14 @@ export async function readConcurrentCall(tx, readEffects) {
     // A linked consumed/confirm belongs to this order. Refusal has no order,
     // and must be backed by this session's invalidated/reject (not a receipt).
     bookingDecision:
-      counts.orders === 1 && r.linked_confirm === true && r.consumed_decisions === 1
+      counts.orders === 1 &&
+      r.linked_confirm === true &&
+      r.consumed_decisions === 1
         ? "consent"
-        : counts.orders === 0 && r.consumed_decisions === 0 &&
-            r.rejected_decisions === 1 && r.contrary_refusals === 0
+        : counts.orders === 0 &&
+            r.consumed_decisions === 0 &&
+            r.rejected_decisions === 1 &&
+            r.contrary_refusals === 0
           ? "refusal"
           : null,
     closed: r.closed,

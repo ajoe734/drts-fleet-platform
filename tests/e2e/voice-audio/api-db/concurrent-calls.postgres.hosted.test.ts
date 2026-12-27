@@ -11,7 +11,7 @@ import { VoiceHandoffService } from "../../../../apps/api/src/modules/voice-book
 import { VoiceSessionRepository } from "../../../../apps/api/src/modules/voice-booking/voice-session.repository";
 import { VoiceSessionService } from "../../../../apps/api/src/modules/voice-booking/voice-session.service";
 import { VoiceToolGatewayService } from "../../../../apps/api/src/modules/voice-booking/voice-tool-gateway.service";
-import { effects } from "../provider/full-booking/database";
+import { effects, readSettlement } from "../provider/full-booking/database";
 import { verifyBooking } from "./booking-probe";
 import {
   withVoiceAudioDatabase,
@@ -506,7 +506,14 @@ async function ordinaryHangup(run: VoiceAudioDatabaseRun, consent: boolean) {
   );
   expect(await snapshot()).toEqual(after);
   expect(after.bookingDecision).toBe(consent ? "consent" : "refusal");
-  return { before, after, partial, db, snapshot, sessionId: admission.sessionId };
+  return {
+    before,
+    after,
+    partial,
+    db,
+    snapshot,
+    sessionId: admission.sessionId,
+  };
 }
 
 it.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
@@ -521,6 +528,9 @@ it.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
           [no.sessionId],
         );
         expect(rejection.rows[0]?.ref).toBeTruthy();
+        const ownRef = await readSettlement(runYes, yes.sessionId);
+        expect(ownRef.evidenceRef).toBeTruthy();
+        expect(rejection.rows[0]?.ref).not.toBe(ownRef.evidenceRef);
         const consentRow = await yes.db.query<{ order_id: string }>(
           "SELECT order_id FROM ops.phase1_owned_orders",
         );
@@ -539,13 +549,24 @@ it.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
           const state = which === yes ? "consumed" : "invalidated";
           const previous = which === yes ? "confirm" : "reject";
           const update = `UPDATE voice.confirmation SET decision=$1 WHERE voice_session_id=$2 AND state=$3 AND confirmation_purpose='create_booking'`;
-          const changed = await which.db.query(update, [decision, which.sessionId, state]);
+          const changed = await which.db.query(update, [
+            decision,
+            which.sessionId,
+            state,
+          ]);
           expect(changed.rowCount).toBe(1);
           try {
             const reread = await which.snapshot();
             expect(reread.bookingDecision).toBeNull();
-            expect(Object.values(reread.effects)).toEqual(Array(7).fill(Number(which === yes)));
-            expect(() => reconcilePair(which === yes ? reread : yes.after, which === no ? reread : no.after)).toThrow("database_decision_mismatch");
+            expect(Object.values(reread.effects)).toEqual(
+              Array(7).fill(Number(which === yes)),
+            );
+            expect(() =>
+              reconcilePair(
+                which === yes ? reread : yes.after,
+                which === no ? reread : no.after,
+              ),
+            ).toThrow("database_decision_mismatch");
           } finally {
             await which.db.query(update, [previous, which.sessionId, state]);
           }
@@ -563,10 +584,13 @@ it.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
           expect(changed.rowCount).toBe(1);
           try {
             expect(await effects(runYes)).toEqual(yes.after.effects);
+            expect(
+              (await readSettlement(runYes, yes.sessionId)).report.order_bound,
+            ).toBe(ref === null ? null : false);
             await expect(yes.snapshot()).rejects.toThrow("unlinked_dispatch");
           } finally {
             await yes.db.query(
-              `UPDATE ops.phase1_owned_orders o SET record=jsonb_set(record,'{recordingEvidenceRef}',to_jsonb(c.record->>'recordingEvidenceRef'))
+              `UPDATE ops.phase1_owned_orders o SET record=jsonb_set(o.record,'{recordingEvidenceRef}',to_jsonb(c.record->>'recordingEvidenceRef'))
                FROM crm.phase1_call_sessions c WHERE o.order_id=$1 AND c.voice_session_id=$2`,
               [orderId, yes.sessionId],
             );
@@ -574,12 +598,25 @@ it.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
           expect(await yes.snapshot()).toEqual(yes.after);
         }
         const report = reconcilePair(yes.after, no.after);
-        expect(report).toMatchObject({ consent: 1, refusal: 1, target: 2, livePasses: 0 });
+        expect(report).toMatchObject({
+          consent: 1,
+          refusal: 1,
+          target: 2,
+          livePasses: 0,
+        });
         expect(Object.values(report.totals)).toEqual(Array(7).fill(1));
-        expect(() => reconcilePair(yes.before, no.after)).toThrow("inbound_carrier_not_ended");
-        expect(() => reconcilePair(yes.after, no.before)).toThrow("inbound_carrier_not_ended");
-        expect(() => reconcilePair(yes.partial, no.after)).toThrow("recording_mismatch");
-        expect(() => reconcilePair(yes.after, no.partial)).toThrow("recording_mismatch");
+        expect(() => reconcilePair(yes.before, no.after)).toThrow(
+          "inbound_carrier_not_ended",
+        );
+        expect(() => reconcilePair(yes.after, no.before)).toThrow(
+          "inbound_carrier_not_ended",
+        );
+        expect(() => reconcilePair(yes.partial, no.after)).toThrow(
+          "recording_mismatch",
+        );
+        expect(() => reconcilePair(yes.after, no.partial)).toThrow(
+          "recording_mismatch",
+        );
       });
     });
   },
