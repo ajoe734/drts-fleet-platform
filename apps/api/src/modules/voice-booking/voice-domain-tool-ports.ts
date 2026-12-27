@@ -270,10 +270,12 @@ function validSelection(
 
 type StopField = "pickup" | "dropoff";
 
-/** Any sign that the caller rejects something. Loose on purpose: a false match
- * only keeps more of the caller's words. */
+/** Any sign that the caller rejects or corrects something. Loose on purpose: a
+ * false match only keeps more of the caller's words. They come from speech
+ * recognition and a model, so simplified characters, Taiwanese and English
+ * count as well. */
 const REJECTION =
-  /[不勿沒錯莫甭禁拒避免]|(?<!特)別|非(?!常)|無(?!障礙)|除了|[除以之]外|遠離|離開/u;
+  /[不勿沒没錯错莫甭毋嘸唔袂禁拒避免絕绝改才]|(?<!特)[別别]|非(?!常)|無(?!障礙)|无(?!障碍)|除了|[除以之]外|[遠远][離离]|[離离][開开]|\bno(?:t|ne)?\b|n['’]t\b/iu;
 /** 「下雨的話，中山路不要停」, 「中山路不要停，對面可以」: without its other half,
  * the rejection is no longer what the caller said. */
 const CONDITION =

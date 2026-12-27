@@ -404,6 +404,17 @@ describe("a shortened note is never cut inside a clause", () => {
         "請停中山路北門，@，中正路那邊，不要停",
         "請停在醫院北門，@，那邊禁停",
         "@，大樓旁邊的便利商店門口人太多了不要停",
+        // The same in simplified characters, Taiwanese and English.
+        "請停中山路正門，@，别停在那裡",
+        "請停中山路正門，@，没有要停那裡",
+        "請停中山路正門，@，請离开那裡",
+        "請停中山路正門，@，毋通停那裡",
+        "請停中山路正門，@，嘸通停那裡",
+        "請停中山路正門，@，袂使停那裡",
+        "請停中山路正門，@，don't stop there",
+        // A correction, which leaves the first place wrong on its own.
+        "請停中山路正門，@，改停後門",
+        "請停中山路正門，@，後門才對",
         // The other clause changes what is rejected.
         "@，下雨的話，中正路不要停",
         "@，中正路不要停，對面可以",
