@@ -5866,7 +5866,7 @@ describe("C034 ordered platform outcomes in a forwarded offer", () => {
         id,
         {
           nativeStatus: "completed",
-          expectedOfferEpoch: loaded.offerEpoch,
+          expectedOfferEpoch: loaded.offerEpoch!,
           expectedUpdatedAt: loaded.updatedAt,
           payload: {
             providerSequence: 4,
@@ -5925,7 +5925,7 @@ describe("C034 ordered platform outcomes in a forwarded offer", () => {
         {
           nativeStatus: "lost_race",
           mismatchCount: 0,
-          expectedOfferEpoch: corrBefore.offerEpoch,
+          expectedOfferEpoch: corrBefore.offerEpoch!,
           expectedUpdatedAt: corrBefore.updatedAt,
           expectedReconciliationJobId:
             corrBefore.reconciliationJob!.reconciliationJobId,
@@ -6095,7 +6095,7 @@ describe("C034 ordered platform outcomes in a forwarded offer", () => {
             {
               nativeStatus: scenario.failNative,
               mismatchCount: 0,
-              expectedOfferEpoch: before.offerEpoch,
+              expectedOfferEpoch: before.offerEpoch!,
               expectedUpdatedAt: before.updatedAt,
               expectedReconciliationJobId:
                 before.reconciliationJob!.reconciliationJobId,
@@ -6201,7 +6201,7 @@ describe("C034 ordered platform outcomes in a forwarded offer", () => {
         id,
         {
           nativeStatus: "completed",
-          expectedOfferEpoch: mid.offerEpoch,
+          expectedOfferEpoch: mid.offerEpoch!,
           expectedUpdatedAt: mid.updatedAt,
           payload: {
             providerSequence: 4,
@@ -6505,7 +6505,7 @@ describe("C034 ordered platform outcomes in a forwarded offer", () => {
         {
           nativeStatus: "completed",
           mismatchCount: 0,
-          expectedOfferEpoch: order.offerEpoch,
+          expectedOfferEpoch: order.offerEpoch!,
           expectedUpdatedAt: order.updatedAt,
           expectedReconciliationJobId:
             order.reconciliationJob!.reconciliationJobId,
@@ -6779,7 +6779,9 @@ describe("C034 ordered platform outcomes in a forwarded offer", () => {
           deadlineAt: null,
           updatedAt: "2026-12-27T12:00:00.000Z",
         };
-        const matrix: Array<[string | null, string, string]> = [
+        const matrix: Array<
+          [string | null, UnifiedDriverTaskView["localStatus"], string]
+        > = [
           ["completed", "sync_failed", "forwarded_completed"],
           ["completed_synced", "sync_failed", "forwarded_completed"],
           ["cancelled", "sync_failed", "forwarded_cancelled"],
@@ -7331,9 +7333,15 @@ describe("unified effective forwarded occupancy (Round 10)", () => {
       });
       await Promise.all(
         [a, b].map(async (inst, j) => {
-          const ad = inst.service.findAdapter(f.inboundOrder.platformCode)!;
+          const ad = (
+            inst.service as unknown as {
+              findAdapter: (p: string) => {
+                accept: (q: unknown) => Promise<unknown>;
+              };
+            }
+          ).findAdapter(f.inboundOrder.platformCode);
           const orig = ad.accept.bind(ad);
-          ad.accept = async (q) => {
+          ad.accept = async (q: unknown) => {
             if (++n === 2) go();
             await barrier;
             return orig(q);
