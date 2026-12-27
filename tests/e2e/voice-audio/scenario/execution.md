@@ -672,7 +672,7 @@ B01 是優先案例，但第一輪同時受上述兩項影響，只有確認句�
 
 12 組單元測試與 1 組整合測試直接以檔名讀取舊錄音，案例是照那些波形量出來的，例如某段第 370 個封包起剛好會被誤認為回音。試著以新錄音覆蓋同名檔後，`unjudged-sound.test.ts` 與 `accuracy.test.ts` 出現斷言失敗。因此新錄音使用 `-kokoro` 檔名，舊檔原位保留並移出 manifest，見[素材說明](../../../fixtures/voice-audio-e2e/README.md)。這些測試的輸入與門檻都沒有改變。
 
-依輪次或從 manifest 選取素材的測試會用到新錄音。`rtp/run-pbx.mjs`、`rtp/judge-saved.mjs` 改用新檔名。`rtp/pbx-evaluate.test.mjs`、`seat-audio.test.mjs` 與 `formal-handoff.test.mjs` 原本寫死舊錄音的起始位置或長度，改為依錄音計算，要求的比例不變。`rtp/pbx-peer-barge-in.test.mjs` 原本取舊錄音的第 1 個音框作為插話起點，改為由語音門檻找出第一個有聲音框，預期判定不變。
+依輪次或從 manifest 選取素材的測試會用到新錄音。`rtp/run-pbx.mjs`、`rtp/judge-saved.mjs` 改用新檔名。`rtp/pbx-evaluate.test.mjs`、`seat-audio.test.mjs` 與 `formal-handoff.test.mjs` 原本寫死舊錄音的起始位置或長度，改為依錄音計算。其中 `formal-handoff.test.mjs` 原本要求 142 個封包收到超過 100 個，現在依相同比例換算，81 個封包須收到至少 58 個，並以邊界測試固定。`rtp/pbx-peer-barge-in.test.mjs` 原本取舊錄音的第 1 個音框作為插話起點，改為由語音門檻找出第一個有聲音框，預期判定不變。
 
 用 `rtp/judge-saved.mjs` 重判本卡以前保存的通話時，須使用產生該次證據的 SHA，因為素材名稱與內容已不同。
 
