@@ -3,8 +3,9 @@ speech-eligibility-criteria.json. It gives no verdict: speech-eligibility.mjs
 judges the raw text. No network, call, provider or corpus write.
 
 Attempts are <turn>:clip for the registered recording, or
-<turn>:<recipe>:<voice>:<take> to synthesise a new one. See
-speech-eligibility.md for the files it needs.
+<turn>:<recipe>:<voice>:<take> to synthesise a new one. With --replay they are
+finished record files: the kept audio is measured again and has to give the same
+text at every position. See speech-eligibility.md for the files it needs.
 """
 import argparse
 import ctypes
@@ -140,11 +141,34 @@ def measure(recognisers, ulaw, plan, full):
     return heard, True
 
 
+def replay(recognisers, manifest, record_file, work):
+    """True when the recording behind a record still sounds the same."""
+    record = json.loads(Path(record_file).read_text(encoding="utf-8"))
+    plan = describe(record["turn_id"])
+    if record["criterion_sha256"] != plan["criterion_sha256"]:
+        raise SystemExit(f"criterion_mismatch: {record_file}")
+    wav = Path(record_file).with_suffix(".wav")
+    if record["origin"] == "corpus":
+        wav = next((CORPUS / entry["original"]["location"] for entry in manifest
+                    if entry["transcoded"]["sha256"] == record["pcmu_sha256"]), wav)
+    if not wav.exists():
+        raise SystemExit(f"audio_not_kept: {record_file}")
+    pin(wav, record["wav_sha256"])
+    ulaw = work / f"{record['attempt_id']}.ulaw"
+    subprocess.run(["node", CORPUS / "wav.mjs", wav, ulaw], check=True, timeout=60)
+    pin(ulaw, record["pcmu_sha256"])
+    heard, _ = measure(recognisers, ulaw.read_bytes(), plan, True)
+    same = heard == record["measurements"]
+    print(record["attempt_id"], "same" if same else "DIFFERENT", flush=True)
+    return same
+
+
 def main():
     cache = Path.home() / ".cache/drts-voice-001"
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("attempts", nargs="+")
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--out", type=Path, help="directory for new records")
+    parser.add_argument("--replay", action="store_true")
     parser.add_argument("--full", action="store_true", help="measure every position")
     parser.add_argument("--cli", type=Path, required=True, help="unpacked sherpa-onnx 2.0.4")
     parser.add_argument("--wheel", type=Path, required=True, help="sherpa-onnx 2.0.4 wheel")
@@ -152,6 +176,9 @@ def main():
     parser.add_argument("--kokoro", type=Path, default=cache / "kokoro-multi-lang-v1_1")
     parser.add_argument("--sense-voice", type=Path, default=cache / "sense-voice")
     options = parser.parse_args()
+    if options.replay == (options.out is not None):
+        parser.error("give either --out or --replay")
+    options.out = options.out or Path.cwd()
     for name in ("out", "cli", "wheel", "paraformer", "kokoro", "sense_voice"):
         setattr(options, name, getattr(options, name).resolve())
     warnings.simplefilter("ignore", DeprecationWarning)
@@ -162,11 +189,14 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="speech-eligibility-") as folder:
         work = Path(folder)
-        first = describe(options.attempts[0].split(":")[0])
+        first = describe("utt_b01_01")
         pin(options.wheel, first["runtime"].rsplit(" ", 1)[1])
         for name, expected in PINS.items():
             pin((options.cli if "/" in name else options.kokoro) / name, expected)
         recognisers = load_recognisers(options, first["engines"], work)
+        if options.replay:
+            same = [replay(recognisers, manifest, file, work) for file in options.attempts]
+            raise SystemExit(0 if all(same) else 1)
         for number, attempt in enumerate(options.attempts):
             turn, recipe, *rest = attempt.split(":")
             clip = recipe == "clip"

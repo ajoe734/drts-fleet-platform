@@ -81,6 +81,9 @@
     },
     "slow-1.4": {
       "extra_args": ["--kokoro-length-scale=1.4"]
+    },
+    "pause-2": {
+      "extra_args": ["--tts-silence-scale=2"]
     }
   },
   "recipe_files": {
