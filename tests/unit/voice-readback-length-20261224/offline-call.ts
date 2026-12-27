@@ -8,6 +8,8 @@ import {
   type VoiceToolExecutionResult,
 } from "@drts/contracts";
 import type { GeoService } from "../../../apps/api/src/modules/geo/geo.service";
+import { ServiceProductService } from "../../../apps/api/src/modules/service-product/service-product.service";
+import type { UpdateServiceProductCommand } from "../../../apps/api/src/modules/service-product/service-product.types";
 import { VoiceLocationService } from "../../../apps/api/src/modules/geo/voice-location.service";
 import type { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
@@ -28,7 +30,37 @@ type Row = Record<string, unknown> & {
   resolvedLocation: { address: Record<string, unknown> } | null;
 };
 
+/** The production service catalog, in memory. By default an immediate taxi is
+ * sold by the meter, as in a deployment that takes voice bookings. */
+export function taxiCatalog(
+  over: UpdateServiceProductCommand = {},
+  policy: { active?: boolean; effectiveUntil?: string } = {},
+) {
+  const products = new ServiceProductService({
+    recordAuditLog: () => undefined,
+  } as never);
+  products.createServiceProduct({
+    serviceProductType: "taxi_realtime",
+    displayName: "一般計程車即時叫車",
+    timing: "realtime",
+    defaultBillingMode: "meter",
+    ...over,
+  } as never);
+  products.upsertRuntimeProfilePolicy({
+    runtimeProfileCode: "ordinary_taxi",
+    serviceProductCode: "taxi_realtime",
+    active: true,
+    effectiveFrom: "2026-01-01T00:00:00.000Z",
+    ...policy,
+  });
+  return products;
+}
+
 export interface CallOptions {
+  /** Null when the catalog is not wired. */
+  products?: ServiceProductService | null;
+  /** Fields of the stored resource scope. */
+  scope?: Record<string, unknown>;
   orderId?: string;
   /** Fields of the stored order, e.g. a known cancellation fee. */
   order?: Record<string, unknown>;
@@ -38,7 +70,13 @@ export interface CallOptions {
 
 export function startCall(
   stops: Stops,
-  { orderId = ORDER_ID, order = {}, caseRef = "" }: CallOptions = {},
+  {
+    products = taxiCatalog(),
+    scope = {},
+    orderId = ORDER_ID,
+    order = {},
+    caseRef = "",
+  }: CallOptions = {},
 ) {
   const places = Object.values(stops).map((stop) => stop.place);
   const geo = {
@@ -86,7 +124,16 @@ export function startCall(
       dialogState: "collecting",
       conversationMode: "active",
     }),
-    findResourceScopeById: async () => ({ scopeId: SCOPE_ID, version: 1 }),
+    findResourceScopeById: async () => ({
+      scopeId: SCOPE_ID,
+      version: 1,
+      status: "active",
+      runtimeMapping: {
+        runtimeProfileCode: "ordinary_taxi",
+        serviceProductCode: "taxi_realtime",
+      },
+      ...scope,
+    }),
     findLocationTaskByRef: async (ref: string) => rows.get(ref) ?? null,
     upsertLocationTask: async (input: Row) => {
       const next = {
@@ -124,6 +171,7 @@ export function startCall(
     undefined,
     undefined,
     {
+      ...(products ? { products } : {}),
       locationService: new VoiceLocationService(geo),
       ownedMobility: {
         getOrderForRead: async () => ({
@@ -208,8 +256,12 @@ export function startCall(
 }
 
 /** Select both stops and prepare the booking. */
-export async function book(stops: Stops, over: Record<string, unknown> = {}) {
-  const call = startCall(stops);
+export async function book(
+  stops: Stops,
+  over: Record<string, unknown> = {},
+  options: CallOptions = {},
+) {
+  const call = startCall(stops, options);
   const pickup = await call.stop("pickup");
   const dropoff = await call.stop("dropoff");
   const result = await call.tool({
