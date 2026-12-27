@@ -1,14 +1,17 @@
-import { execFile } from "node:child_process";
 import { createHash, randomInt, randomUUID } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { promisify } from "node:util";
 import { DatabaseService } from "../../../../apps/api/src/common/db";
+import {
+  MIGRATION_APPLY_TIMEOUT_MS,
+  MIGRATION_MAX_BUFFER_BYTES,
+  MIGRATION_PSQL_CHECK_TIMEOUT_MS,
+  migrationProcessRunner,
+} from "./migration-process";
 
 const { Pool } = createRequire(
   new URL("../../../../apps/api/package.json", import.meta.url),
 )("pg") as typeof import("pg");
-const runFile = promisify(execFile);
 
 /** The compose job must opt in and supply its disposable runner sidecar. */
 export function hostedControlUrl(env: NodeJS.ProcessEnv): URL {
@@ -44,15 +47,23 @@ const sha256 = (value: Buffer | string) =>
 async function migrate(database: DatabaseService, connectionString: string) {
   try {
     // Check native psql before invoking db-apply, which has a developer Docker fallback.
-    await runFile("psql", ["--version"], { timeout: 5_000 });
-    await runFile("bash", ["operations/database/db-apply.sh"], {
+    await migrationProcessRunner.run({
+      command: "psql",
+      args: ["--version"],
+      env: process.env,
+      timeoutMs: MIGRATION_PSQL_CHECK_TIMEOUT_MS,
+      maxBufferBytes: MIGRATION_MAX_BUFFER_BYTES,
+    });
+    await migrationProcessRunner.run({
+      command: "bash",
+      args: ["operations/database/db-apply.sh"],
       env: {
         ...process.env,
         DATABASE_URL: connectionString,
         PGCONNECT_TIMEOUT: "10",
       },
-      timeout: 180_000,
-      maxBuffer: 8 * 1024 * 1024,
+      timeoutMs: MIGRATION_APPLY_TIMEOUT_MS,
+      maxBufferBytes: MIGRATION_MAX_BUFFER_BYTES,
     });
   } catch {
     // execFile failures can carry the environment or unredacted child output.
