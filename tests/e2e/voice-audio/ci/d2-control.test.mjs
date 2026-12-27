@@ -456,3 +456,354 @@ test("verified provider bytes, PBX and trace reach the real dispatch with zero l
     0,
   );
 });
+
+test("only the independently pinned first attempt on protected main can supply selectors", async () => {
+  for (const patch of [
+    { CANDIDATE_SHA: controllerSha, CHECKOUT_SHA: controllerSha },
+    { CHECKOUT_SHA: controllerSha },
+    { GITHUB_SHA: candidateSha },
+    { GITHUB_RUN_ID: "99" },
+    { GITHUB_RUN_ATTEMPT: "2" },
+    { GITHUB_REPOSITORY: "other/repository" },
+    { GITHUB_REF_PROTECTED: "false" },
+    { GITHUB_REF: "refs/heads/dev" },
+    { GITHUB_EVENT_NAME: "push" },
+    { PROFILE: "media_only_deterministic" },
+    { D2_CONTROL: "{}" },
+    { history: [] },
+    { provider: {} },
+    { capabilities: {} },
+    { spend: {} },
+  ]) {
+    const f = fixture();
+    Object.assign(f.env, patch);
+    await refused(f, "invalid_control");
+    assert.equal(f.reads.length, 0);
+  }
+});
+
+test("an existing authorization must be independently active, pinned to this run and bound to this exact provider receipt", async () => {
+  for (const change of [
+    (f) => delete f.grant.approverVerified,
+    (f) => (f.grant.revoked = true),
+    (f) => (f.grant.candidateSha = controllerSha),
+    (f) => f.grant.run.runId++,
+    (f) => f.grant.run.attempt++,
+    (f) => (f.grant.runNamespaceHash = id("other")),
+    (f) => (f.grant.approval.authorizationSha256 = id("other")),
+    (f) => delete f.grant.executionAuthorization,
+    (f) => (f.grant.approval.taskId = "VOICE-E2E-LIVE-PROVIDER-001"),
+    (f) => (f.grant.approval.history = []),
+    (f) => f.grant.costCeilingUsdMicros--,
+    (f) => (f.plan.provider.run.scope.candidateSha = controllerSha),
+    (f) => (f.plan.provider.run.scope.promptSha256 = id("other")),
+  ]) {
+    const f = fixture();
+    change(f);
+    await refused(f, "unverified_materials");
+  }
+  await refused(
+    fixture({ changeReceipt: (r) => (r.decision = "denied") }),
+    "invalid_authorization",
+  );
+  await refused(
+    fixture({
+      changeReceipt: (r) => (r.run.scope.candidateSha = controllerSha),
+    }),
+    "authorization_scope_mismatch",
+  );
+  await refused(
+    fixture({ changeReceipt: (r) => (r.approverIdHash = id("other")) }),
+    "approval_unverified",
+  );
+});
+
+test("deployment readback is independent for every resource, identity and excluded capability", async () => {
+  for (const key of PINNED_FIELDS) {
+    const f = fixture();
+    delete f.deployment.resources[key];
+    await refused(f, "unverified_materials");
+  }
+  for (const key of ["projectIdHash", "runnerIdHash", "runtimePrincipalHash"]) {
+    const f = fixture();
+    f.deployment[key] = id("other");
+    await refused(f, "unverified_materials");
+  }
+  for (const key of Object.keys(fixture().deployment.capabilities)) {
+    const f = fixture();
+    f.deployment.capabilities[key] = true;
+    await refused(f, "excluded_scope");
+    delete f.deployment.capabilities[key];
+    await refused(f, "excluded_scope");
+  }
+  const f = fixture();
+  f.deployment.run.runId++;
+  await refused(f, "unverified_materials");
+});
+
+test("an otherwise consistent receipt cannot price an unknown model, case or region", async () => {
+  for (const changeRun of [
+    (r) => (r.scope.region = "asia-east1"),
+    (r) => (r.scope.model = "unknown-model"),
+    (r) => (r.scope.protocol = "next"),
+    (r) => r.cases.push("VA-B06"),
+  ])
+    await refused(fixture({ changeRun }), "budget_unverified");
+  for (const key of ["provider", "model", "region", "protocol"]) {
+    const f = fixture();
+    f.rates[key] = "other";
+    await refused(f, "unverified_materials");
+  }
+  const f = fixture();
+  f.rates.pricing.sha256 = id("obsolete");
+  await refused(f, "unverified_materials");
+});
+
+test("neither authorization nor pricing may expire before the full task deadline", async () => {
+  await refused(
+    fixture({ changeRun: (r) => (r.validUntil = now) }),
+    "outside_authorization_window",
+  );
+  await refused(
+    fixture({ changeRun: (r) => (r.validFrom = offset(1)) }),
+    "outside_authorization_window",
+  );
+  await refused(
+    fixture({ changeRun: (r) => (r.validUntil = offset(899999)) }),
+    "insufficient_window",
+  );
+  const f = fixture();
+  f.rates.pricing.validUntil = now;
+  await refused(f, "pricing_unverified");
+  f.rates.pricing.validUntil = offset(899999);
+  await refused(f, "insufficient_window");
+  f.rates.pricing.validUntil = offset(900000);
+  f.reads.length = 0;
+  await accepted(f, 0);
+});
+
+test("matching bytes cannot hide a different PBX build, missing module, incomplete catalog or sensitive field", async () => {
+  for (const changePbx of [
+    (m) => (m.asteriskVersion = "22.6.0"),
+    (m) => (m.requiredTimingModule = "res_timing_pthread.so"),
+    (m) => (m.lock.sourceCommit = controllerSha),
+    (m) => m.elf.pop(),
+    (m) => (m.elf[0].external = true),
+    (m) => m.elf.push(m.elf[0]),
+    (m) => (m.elf[0].soname = "private@example.invalid"),
+    (m) => (m.lock.api_key = "synthetic"),
+    (m) => m.catalog.ASTERISK_REQUIRED_MODULES.pop(),
+    (m) => (m.lock.asterisk.version = "22.6.0"),
+    (m) => (m.elf[1].needed = ["Bearer syntheticPrivateValue"]),
+  ])
+    await refused(fixture({ changePbx }), "unverified_materials");
+  for (const change of [
+    (d) => (d.build.preflightExitCode = 1),
+    (d) => (d.build.runNamespaceHash = id("other")),
+    (d) => (d.build.asteriskVersion = "22.6.0"),
+    (d) => (d.resources.pbxPackageDigest = "sha256:" + id("other")),
+    (d) => (d.resources.pbxModuleManifest = artifactRef(id("other"))),
+  ]) {
+    const f = fixture();
+    change(f.deployment);
+    await refused(f, "unverified_materials");
+  }
+});
+
+test("all and only the pinned artifacts are mandatory and opaque or sensitive traces stay out", async () => {
+  for (const index of [0, 1, 2]) {
+    const f = fixture();
+    f.artifacts.rows[index].bytes[0] ^= 1;
+    await refused(f, "unverified_materials");
+    f.artifacts.rows.splice(index, 1);
+    f.artifacts.totalCount--;
+    await refused(f, "unverified_materials");
+  }
+  for (const change of [
+    (a) => a.totalCount++,
+    (a) => {
+      a.totalCount++;
+      a.rows.push(a.rows[0]);
+    },
+    (a) => {
+      a.totalCount++;
+      a.rows.push({
+        reference: artifactRef(id("other")),
+        bytes: Buffer.from("synthetic:other"),
+      });
+    },
+    (a) => (a.rows[2].reference.uri = "https://example.invalid"),
+    (a) => (a.rows[1].bytes = Buffer.alloc(48 * 1024 + 1)),
+  ]) {
+    const f = fixture();
+    change(f.artifacts);
+    await refused(f, "unverified_materials");
+  }
+  for (const traceBytes of [
+    Buffer.from([255, 1]),
+    Buffer.from("private@example.invalid"),
+    manifestBytes({ raw_audio: "synthetic" }),
+    manifestBytes({ caseId: "VA-R06" }),
+  ])
+    await refused(fixture({ traceBytes }), "unverified_materials");
+  const f = fixture();
+  f.artifacts.rows.pop();
+  f.artifacts.totalCount--;
+  f.plan.provider.output = [];
+  await accepted(f, 0);
+});
+
+test("DEV-27 snapshots are taken once, missing settlement retains the hold, and US$20 is inclusive", async () => {
+  const f = fixture();
+  f.past(1, 2 * usd);
+  f.past(2);
+  f.past(3, 3 * usd);
+  f.past(4, usd);
+  f.receipts.delete(f.records[3].settlementReceipt.uri);
+  f.pins.reverse();
+  const counts = { readRecords: 0, readPins: 0, readReceipt: 0 };
+  for (const key of Object.keys(counts)) {
+    const read = f.sources[key];
+    f.sources[key] = (...args) => {
+      counts[key]++;
+      return read(...args);
+    };
+  }
+  await accepted(f, 15 * usd);
+  assert.deepEqual(counts, { readRecords: 1, readPins: 1, readReceipt: 3 });
+  assert.equal(f.records.length, 4);
+  f.past(5, 1);
+  await refused(f, "total_budget_exhausted");
+  await refused(
+    fixture({ changeRun: (r) => r.scope.costCeilingUsdMicros++ }),
+    "invalid_cost_ceiling",
+  );
+  await refused(
+    fixture({ changeRun: (r) => (r.scope.costCeilingUsdMicros = 1) }),
+    "budget_exhausted",
+  );
+});
+
+test("missing records, tampered receipt, partial pins or GitHub history cannot become a lower charge", async () => {
+  for (const [reason, change] of [
+    ["ledger_unverified", (f) => f.records.pop()],
+    ["ledger_unverified", (f) => f.pins.pop()],
+    ["ledger_unverified", (f) => f.pins[0].jobId++],
+    ["ledger_altered", (f) => (f.pins[0].recordSha256 = id("other"))],
+    ["ledger_altered", (f) => f.receipts.values().next().value[0]++],
+    ["ledger_unverified", (f) => f.runs.pop()],
+    ["github_read_failed", (f) => f.runs[0].run_attempt++],
+    ["github_read_failed", (f) => f.runs.splice(0, 1)],
+    [
+      "unverified_materials",
+      (f) => (f.sources.readPins = f.sources.readRecords),
+    ],
+  ]) {
+    const f = fixture();
+    f.past(1, usd);
+    change(f);
+    await refused(f, reason);
+  }
+});
+
+test("size limit includes base64, the receipt and every previous run, with no silent truncation", async () => {
+  const f = fixture();
+  for (let i = 1; i <= 40; i++) f.past(i, 1);
+  await refused(f, "unsafe_control");
+  assert.equal(f.reads.filter((path) => path.endsWith("/approvals")).length, 1);
+});
+
+test("approval must still exist on the second read by preflightD2Dispatch", async () => {
+  const f = fixture();
+  const get = f.sources.get;
+  f.sources.get = async (url, options) => {
+    if (url.endsWith("/approvals") && options.headers.Authorization)
+      f.history.length = 0;
+    return get(url, options);
+  };
+  await refused(f, "approval_missing");
+  assert.equal(f.reads.filter((path) => path.endsWith("/approvals")).length, 2);
+  const g = fixture();
+  g.history.length = 0;
+  await refused(g, "approval_missing");
+  assert.equal(g.reads.filter((path) => path.endsWith("/approvals")).length, 1);
+});
+
+test("approval waits cannot extend the lifetime of any readback", async () => {
+  for (const key of ["plan", "rates", "deployment", "grant", "artifacts"]) {
+    const f = fixture();
+    f[key].readAt = offset(-300001);
+    await refused(f, "stale_control");
+    f[key].readAt = offset(1);
+    await refused(
+      f,
+      key === "plan" ? "invalid_control" : "unverified_materials",
+    );
+  }
+  const f = fixture();
+  f.grant.readAt = offset(-300000);
+  let time = now;
+  f.sources.clock = () => time;
+  const get = f.sources.get;
+  f.sources.get = async (url, options) => {
+    if (url.endsWith("/approvals") && options.headers.Authorization)
+      time = offset(1);
+    return get(url, options);
+  };
+  await refused(f, "stale_control");
+});
+
+test("missing readers, private errors and stale ledger data fail without raw diagnostics", async () => {
+  for (const key of [
+    "get",
+    "readPlan",
+    "readGrant",
+    "readDeployment",
+    "readRates",
+    "readArtifacts",
+    "readRecords",
+    "readPins",
+    "readReceipt",
+  ]) {
+    const f = fixture();
+    delete f.sources[key];
+    assert.equal((await f.evaluate()).ok, false);
+  }
+  const f = fixture();
+  f.sources.readArtifacts = () => {
+    throw Error("private@example.invalid");
+  };
+  await refused(f, "unverified_materials");
+  const g = fixture();
+  g.sources.readRecords = () => ({
+    readAt: offset(-300001),
+    rows: [],
+    totalCount: 0,
+  });
+  await refused(g, "ledger_stale");
+});
+
+test("a matching run and job from a different controller revision cannot stand in for the measured main", async () => {
+  const f = fixture();
+  const get = f.sources.get;
+  f.sources.get = async (url, options) => {
+    const response = await get(url, options);
+    const body = await response.json();
+    for (const row of body.workflow_runs ?? body.jobs ?? [])
+      row.head_sha = candidateSha;
+    return Response.json(body);
+  };
+  await refused(f, "github_read_failed");
+});
+
+test("the final approval read rejects stale HTTP data even if requested just now", async () => {
+  const f = fixture();
+  const get = f.sources.get;
+  f.sources.get = async (url, options) => {
+    const response = await get(url, options);
+    if (url.endsWith("/approvals") && options.headers.Authorization)
+      response.headers.set("date", new Date(offset(-301000)).toUTCString());
+    return response;
+  };
+  await refused(f, "github_read_failed");
+});

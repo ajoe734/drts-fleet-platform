@@ -1,3 +1,9 @@
+import { isDeepStrictEqual } from "node:util";
+import {
+  ASTERISK_PILOT_CUSTOM_MODULES,
+  ASTERISK_REQUIRED_MODULES,
+} from "../../../../infra/gcp/voice-pbx/lib/constants.ts";
+import pbxLock from "../../../../operations/verification/voice-pbx-release-build/inputs.lock.json" with { type: "json" };
 import { scanObjectForDeniedPatterns } from "../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import { PINS, checkBuild } from "../asterisk/readiness.mjs";
 import {
@@ -27,6 +33,7 @@ import {
 import { preflightD2Ledger } from "./d2-ledger.mjs";
 
 const maxControlBytes = 48 * 1024;
+const maxAge = MAX_READBACK_AGE_SECONDS * 1000;
 const need = (ok) => check(ok, "controller", "unverified");
 const supplied = (value) => need(value !== undefined);
 const currentRun = shape({ runId: positive, attempt: oneOf(1) });
@@ -157,6 +164,10 @@ async function checkedLedger(request, control, sources, observe, readAt) {
   return { result, spend: { readAt, runs, records, receipts } };
 }
 
+const catalog = { ASTERISK_REQUIRED_MODULES, ASTERISK_PILOT_CUSTOM_MODULES };
+const library = (name) =>
+  need(typeof name === "string" && /^[a-zA-Z0-9_.+-]{1,128}$/u.test(name));
+
 function checkPbx(bytes, build) {
   // Raw drts-build.json, never a re-serialized subset of the package manifest.
   const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
@@ -167,28 +178,36 @@ function checkPbx(bytes, build) {
       bytes.equals(manifestBytes(manifest)),
   );
   shape({
-    lock: supplied,
+    lock: (value) => need(isDeepStrictEqual(value, pbxLock)),
     asteriskVersion: oneOf(build.asteriskVersion),
     pjprojectVersion: oneOf(build.pjprojectVersion),
     srtpVersion: oneOf(build.srtpVersion),
     requiredTimingModule: oneOf(build.requiredTimingModule),
     runtimeExecuted: oneOf(false),
-    catalog: supplied,
-    buildoptSum: supplied,
+    catalog: (value) => need(isDeepStrictEqual(value, catalog)),
+    buildoptSum: (value) =>
+      need(typeof value === "string" && /^[a-f0-9]{32}$/u.test(value)),
     elf: list(
       shape({
-        file: supplied,
+        file: (path) => {
+          need(typeof path === "string");
+          for (const name of path.split("/")) {
+            library(name);
+            need(name !== "." && name !== "..");
+          }
+        },
         external: bool,
         sha256: hash,
         bytes: positive,
-        soname: supplied,
-        needed: supplied,
-        versionNeeds: supplied,
+        soname: (name) => {
+          if (name !== null) library(name);
+        },
+        needed: list(library),
+        versionNeeds: list(list(library, 2, 2)),
       }),
       1,
     ),
   })(manifest, "manifest");
-  need(manifest.lock.sourceCommit === build.sourceCommit);
   const files = new Map(manifest.elf.map((entry) => [entry.file, entry]));
   need(files.size === manifest.elf.length);
   for (const module of PINS.requiredModules.filter((name) =>
@@ -201,7 +220,7 @@ function checkPbx(bytes, build) {
   }
 }
 
-function materials(snapshot, plan, grant, deployment) {
+function materials(snapshot, plan, grant, deployment, pricing) {
   shape({
     readAt: timestamp,
     totalCount: nat,
@@ -236,6 +255,7 @@ function materials(snapshot, plan, grant, deployment) {
   return {
     candidateSha: plan.candidateSha,
     provider: { executionAuthorization, receipt },
+    pricing,
     artifacts,
   };
 }
@@ -268,34 +288,73 @@ function denied(reason) {
   return { ok: false, reason, liveAuthorized: false, livePasses: 0 };
 }
 
+// Keep one age bound across both preflights, including the time spent
+// waiting for responses. A new request must not renew a cached response.
+function readbacks(time) {
+  let latest = 0;
+  function clock() {
+    const value = time();
+    timestamp(value, "now");
+    need(Date.parse(value) >= latest);
+    latest = Date.parse(value);
+    return value;
+  }
+  const started = clock();
+  let oldest = latest;
+  function record(readAt) {
+    const read = Date.parse(readAt);
+    need(read <= Date.parse(clock()));
+    oldest = Math.min(oldest, read);
+  }
+  function observe(snapshot) {
+    const copy = structuredClone(snapshot);
+    timestamp(copy.readAt, "readAt");
+    record(copy.readAt);
+    return copy;
+  }
+  const fresh = () => Date.parse(clock()) - oldest <= maxAge;
+  return { started, clock, record, observe, fresh };
+}
+
+// DEV-27 binds each job to its run. Also bind the current workflow revision
+// to the measured controller, distinct from the candidate checkout.
+function githubReader(transport, plan, reads) {
+  return async (url, options) => {
+    const response = await transport(url, options);
+    const { headers, status, redirected } = response;
+    need(!redirected);
+    const date = headers.get("date");
+    if (date !== null) {
+      reads.record(date);
+      need(Date.parse(reads.clock()) - Date.parse(date) <= maxAge);
+    }
+    if (!url.includes("/actions/workflows/")) return response;
+    return {
+      headers,
+      status,
+      redirected,
+      async json() {
+        const body = await response.json();
+        for (const row of body.workflow_runs) {
+          if (row.id === plan.run.runId)
+            need(row.head_sha === plan.controllerSha);
+        }
+        return body;
+      },
+    };
+  };
+}
+
 /** Protected controller only. No default transport, ambient env or staging sink. */
 export async function preflightD2Control(workflow, sources) {
   let reason = "invalid_control";
   try {
     const env = structuredClone(workflow);
-    const { clock = () => new Date().toISOString() } = sources;
-    need(typeof sources.get === "function");
-    const started = clock();
-    timestamp(started, "started");
-    let oldest = Date.parse(started);
-    function observe(snapshot) {
-      timestamp(snapshot.readAt, "readAt");
-      const read = Date.parse(snapshot.readAt);
-      const now = clock();
-      timestamp(now, "now");
-      need(read <= Date.parse(now));
-      oldest = Math.min(oldest, read);
-      return structuredClone(snapshot);
-    }
-    function fresh() {
-      const now = clock();
-      timestamp(now, "now");
-      return (
-        Date.parse(now) >= Date.parse(started) &&
-        Date.parse(now) - oldest <= MAX_READBACK_AGE_SECONDS * 1000
-      );
-    }
-
+    const { clock: time = () => new Date().toISOString(), get: transport } =
+      sources;
+    need(typeof transport === "function");
+    const reads = readbacks(time);
+    const { started, observe, fresh, clock } = reads;
     const plan = observe(await sources.readPlan());
     planShape(plan, "plan");
     checkWorkflow(env, plan);
@@ -312,8 +371,9 @@ export async function preflightD2Control(workflow, sources) {
       plan,
       grant,
       deployment,
+      rates.pricing,
     );
-    hosted.pricing = rates.pricing;
+    const get = githubReader(transport, plan, reads);
     if (!fresh()) return denied("stale_control");
 
     const { provider, run, candidateSha } = plan;
@@ -333,7 +393,7 @@ export async function preflightD2Control(workflow, sources) {
           checkoutSha: env.CHECKOUT_SHA,
         },
       },
-      sources,
+      { ...sources, get, clock },
       observe,
       started,
     );
@@ -350,7 +410,7 @@ export async function preflightD2Control(workflow, sources) {
     if (!fresh()) return denied("stale_control");
     const dispatch = await preflightD2Dispatch(
       { ...env, D2_CONTROL },
-      sources.get,
+      get,
       clock,
     );
     if (!dispatch.ok) return dispatch;
