@@ -4,6 +4,7 @@ import {
   CONSERVATIVE_PRICING_SCHEDULE,
   EXECUTION_ENVELOPE,
   MAX_DISPATCH_BUDGET_USD,
+  OPENAI_REALTIME_BATCH_PLAN,
   formatSafeStructuredLog,
   hashOpaqueId,
   plannedProviderSessionDurationsForCase,
@@ -27,7 +28,7 @@ test("dry-run reserves bounded Cloud Run Job compute with zero provider sessions
   );
 });
 
-test("live 8-case Gemini run exceeds 8-session cap due to confirmation-judgment connections; 2-batch plan and OpenAI stay within caps", () => {
+test("a live 8-case run exceeds the 8-session cap due to the connections for confirmation answers; the batch plans stay within caps", () => {
   const allGemini = reserveRunBudget({
     cases: [...D2_CASE_IDS],
     dry_run: false,
@@ -48,7 +49,12 @@ test("live 8-case Gemini run exceeds 8-session cap due to confirmation-judgment 
   );
   assert.deepEqual(
     plannedProviderSessionDurationsForCase("VA-R06", "openai_realtime"),
-    [120, 120],
+    [120, 120, 60, 60, 60],
+  );
+  // The conversation, five answers to transcribe, and a reconnect.
+  assert.deepEqual(
+    plannedProviderSessionDurationsForCase("VA-R05", "openai_realtime"),
+    [60, 60, 60, 60, 60, 60, 60],
   );
 
   const batch1 = reserveRunBudget({
@@ -92,13 +98,27 @@ test("live 8-case Gemini run exceeds 8-session cap due to confirmation-judgment 
     provider: "openai_realtime",
     includes_tts: true,
   });
-  assert.equal(allOpenai.ok, true);
-  assert.equal(allOpenai.planned_provider_sessions, 8);
-  // 2 x 120s VA-R06 conversation sessions add 2 extra 60s cost units (10 units total).
-  assert.equal(allOpenai.reserved_usd, 1.96865);
-  assert.ok(
-    allOpenai.reserved_usd > 0 &&
-      allOpenai.reserved_usd <= MAX_DISPATCH_BUDGET_USD,
+  assert.equal(allOpenai.ok, false);
+  assert.equal(allOpenai.reason, "budget_exhausted");
+  assert.equal(allOpenai.detail_code, "session_count_exceeds_envelope");
+  // 5 other live cases (VA-A01 shared) + VA-R05 (1+5+1) + VA-R06 (2+3) = 17.
+  assert.equal(allOpenai.planned_provider_sessions, 17);
+  assert.deepEqual(
+    OPENAI_REALTIME_BATCH_PLAN.map((cases) => {
+      const { ok, planned_provider_sessions, reserved_usd } = reserveRunBudget({
+        cases,
+        dry_run: false,
+        provider: "openai_realtime",
+        includes_tts: true,
+      });
+      return [ok, planned_provider_sessions, reserved_usd];
+    }),
+    // VA-R06's two 120s conversations count twice: 10 units of 60s.
+    [
+      [true, 7, 1.36025],
+      [true, 8, 1.94945],
+      [true, 2, 0.41665],
+    ],
   );
 });
 

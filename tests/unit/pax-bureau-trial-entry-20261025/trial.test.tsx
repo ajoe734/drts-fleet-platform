@@ -43,7 +43,21 @@ vi.mock(
   }),
 );
 vi.mock("../../../apps/passenger-app-web/lib/runtime-fetch", () => ({
-  passengerFetch: (...args: unknown[]) => state.fetch(...args),
+  passengerFetch: (url: string, init?: RequestInit) => {
+    if (url.endsWith("/me")) {
+      const phone = "+886" + state.login.mock.lastCall![0].target.slice(1);
+      return json({
+        data: {
+          account: {
+            verifiedPhone: phone,
+            contactPhone: phone,
+            contactPhoneVerified: true,
+          },
+        },
+      });
+    }
+    return state.fetch(url, init);
+  },
 }));
 vi.mock("../../../apps/passenger-app-web/lib/auth/client", () => ({
   createAuthClient: () => ({ login: state.login }),

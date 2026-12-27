@@ -178,6 +178,11 @@ export class ExternalMediaSocket {
         this.paused = false;
         this.flushQueue();
         return;
+      case "dtmf_end":
+        // A matching connection ID cannot substitute for this socket's own
+        // MEDIA_START. Only carrier ARI supplies input.
+        if (!this.ready) this.close();
+        return;
       case "media_buffering_completed":
         if (
           this.sessionId === result.sessionId &&

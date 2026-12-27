@@ -259,3 +259,183 @@ test.describe("fleet partner portal parity smoke", () => {
     await expect(page.locator("main")).not.toContainText(/Penalty \/ clawback/);
   });
 });
+
+// Writes real drafts and documents. Opt in only with a disposable local Fleet
+// session, an isolated API and a configured document scanner. For Next.js
+// loopback use http://localhost:<port> so the browser and BFF origins match.
+if (process.env.FLEET_SUPPLY_E2E_SESSION) test.use({ trace: "off" });
+
+test.describe("fleet supply entry", () => {
+  test.use({
+    hasTouch: true,
+    isMobile: true,
+    viewport: { width: 390, height: 844 },
+    locale: "en-US",
+  });
+
+  test.beforeEach(async ({ context }, testInfo) => {
+    test.skip(testInfo.project.name !== FLEET_PROJECT);
+    const url = getBaseUrl(testInfo);
+    const session = process.env.FLEET_SUPPLY_E2E_SESSION;
+    test.skip(
+      !session || !["127.0.0.1", "localhost"].includes(new URL(url).hostname),
+      "Requires a disposable loopback Fleet session",
+    );
+    await context.addCookies([
+      { url, name: "drts_session", value: session!, httpOnly: true },
+      { url, name: "drts_csrf", value: crypto.randomUUID() },
+    ]);
+  });
+
+  for (const kind of ["driver", "vehicle"] as const) {
+    const driver = kind === "driver";
+    const path = `/supply/${kind}s/new`;
+    const field = driver ? "name" : "plateNo";
+    const id = `form-new-${kind}-${field}`;
+
+    test(`${kind} draft survives navigation, saves and submits by touch`, async ({
+      page,
+    }) => {
+      const value = driver ? "Test Driver" : "TEST-501";
+      const input = page.locator(`#${id}`);
+      const label = page.locator(`label[for="${id}"]`);
+      const endpoint = "/control-plane-proxy/fleet-partner/supply-submissions";
+      let creates = 0;
+      page.on("request", (request) => {
+        if (
+          request.method() === "POST" &&
+          request.url().endsWith(`${endpoint}/${kind}s`)
+        )
+          creates++;
+      });
+
+      await page.goto("/supply");
+      await page.locator(`main a[href="${path}"]`).tap();
+      await expect(input).toBeEnabled();
+      await label.tap();
+      await expect(input).toBeFocused();
+      await page.keyboard.type(value);
+      await expect(input).toHaveValue(value);
+
+      const back = page.getByRole("button", {
+        name: /回供給總覽|Back to supply overview/i,
+      });
+      page.once("dialog", (dialog) => dialog.dismiss());
+      await back.tap();
+      await expect(input).toHaveValue(value);
+      page.once("dialog", (dialog) => dialog.accept());
+      await back.tap();
+      await expect(page).toHaveURL(/\/supply$/);
+      await page.goForward();
+      await expect(input).toHaveValue(value);
+
+      const menu = page.getByTestId("canvas-shell-nav-toggle");
+      await menu.tap();
+      await expect(menu).toHaveAttribute("aria-expanded", "true");
+      page.once("dialog", (dialog) => dialog.accept());
+      await page.locator('nav:visible a[href="/supply"]').tap();
+      await expect(page).toHaveURL(/\/supply$/);
+      await expect(menu).toHaveAttribute("aria-expanded", "false");
+      expect(creates).toBe(0);
+
+      // Load the deep link in a new document, with the original session draft.
+      await page.goto(path);
+      await expect(input).toHaveValue(value);
+      await input.tap();
+      await expect(input).toBeFocused();
+      await page.keyboard.press("End");
+      await page.keyboard.type("2");
+      const saved = value + "2";
+      await expect(input).toHaveValue(saved);
+
+      if (driver) {
+        for (const [key, text] of Object.entries({
+          mobile: "0900000000",
+          email: "f12@example.invalid",
+          licenseNo: "TEST-LICENSE",
+          registrationNo: "TEST-REG",
+          registrationArea: "TPE",
+        })) {
+          const control = page.locator(`#form-new-driver-${key}`);
+          await control.tap();
+          await page.keyboard.type(text);
+          await expect(control).toHaveValue(text);
+          if (key === "licenseNo" || key === "registrationArea") {
+            // Tab into the native en-US date segments and type MM/DD/YYYY.
+            await page.keyboard.press("Tab");
+            await page.keyboard.type("12312035");
+            await expect(page.locator('input[type="date"]:focus')).toHaveValue(
+              "2035-12-31",
+            );
+          }
+        }
+      } else {
+        await page.locator("#form-new-vehicle-color").tap();
+        await page.keyboard.type("white");
+      }
+
+      const [created] = await Promise.all([
+        page.waitForResponse(`${endpoint}/${kind}s`),
+        page.getByRole("button", { name: /建立草稿|Create draft/i }).tap(),
+      ]);
+      expect([200, 201]).toContain(created.status());
+      expect(created.request().postDataJSON()[field]).toBe(saved);
+      const submission = (await created.json()).data.submission;
+      expect(submission.status).toBe("draft");
+      const submissionId = submission.submission_id;
+      expect(submissionId).toBeTruthy();
+      const detailPath = `/supply/submissions/${submissionId}`;
+      await expect(page).toHaveURL(detailPath);
+      await page.reload();
+      await expect(page).toHaveURL(detailPath);
+      const detail = page.locator(`#form-detail-${field}`);
+      await expect(detail).toHaveValue(saved);
+      await detail.tap();
+      await expect(detail).toBeFocused();
+      expect(creates).toBe(1);
+
+      const types = driver
+        ? ["professional_driver_license", "taxi_driver_registration"]
+        : [
+            "vehicle_registration",
+            "insurance_policy",
+            "fleet_participation_contract",
+          ];
+      const docType = page.locator("#upload-doc-type");
+      for (const [index, type] of types.entries()) {
+        if (index > 0) await docType.press("ArrowDown");
+        await expect(docType).toHaveValue(type);
+        const [chooser] = await Promise.all([
+          page.waitForEvent("filechooser"),
+          page.locator("#upload-file").tap(),
+        ]);
+        const name = `${type}.pdf`;
+        await chooser.setFiles({
+          name,
+          mimeType: "application/pdf",
+          buffer: Buffer.from(`%PDF-1.4 synthetic ${type} %%EOF`),
+        });
+        await page.getByRole("button", { name: /upload intent/i }).tap();
+        await expect(page.getByRole("link", { name })).toBeVisible();
+      }
+
+      const [submitted] = await Promise.all([
+        page.waitForResponse(`${endpoint}/${submissionId}/submit`),
+        page.locator('[data-drt-operation="fleet-submit"]').tap(),
+      ]);
+      expect([200, 201]).toContain(submitted.status());
+      expect((await submitted.json()).data.submission).toMatchObject({
+        submission_id: submissionId,
+        status: "submitted",
+      });
+      await page.reload();
+      await expect(
+        page.locator('[data-drt-operation="fleet-withdraw"]'),
+      ).toBeEnabled();
+      await expect(detail).toHaveValue(saved);
+      await page.goto(path);
+      await expect(input).toBeEnabled();
+      await expect(input).toHaveValue("");
+    });
+  }
+});

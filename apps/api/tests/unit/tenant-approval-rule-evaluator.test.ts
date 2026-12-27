@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type {
   TenantApprovalEvaluationInputSnapshot,
+  TenantApprovalFallbackPolicy,
   TenantApprovalRuleRecord,
   TenantBookingQuotaImpactResult,
 } from "@drts/contracts";
@@ -101,6 +102,8 @@ function evaluate(params?: {
   rules?: TenantApprovalRuleRecord[];
   quotaImpacts?: TenantBookingQuotaImpactResult[];
   inputSnapshot?: TenantApprovalEvaluationInputSnapshot;
+  tenantDefaultTimeoutHours?: number;
+  tenantDefaultFallbackPolicy?: TenantApprovalFallbackPolicy;
 }) {
   return evaluateTenantApprovalRules({
     tenantId: TENANT_ID,
@@ -114,6 +117,8 @@ function evaluate(params?: {
     rules: params?.rules ?? [],
     quotaImpacts: params?.quotaImpacts ?? [],
     ruleVersionSnapshot: "3",
+    tenantDefaultTimeoutHours: params?.tenantDefaultTimeoutHours,
+    tenantDefaultFallbackPolicy: params?.tenantDefaultFallbackPolicy,
   });
 }
 
@@ -287,9 +292,106 @@ describe("evaluateTenantApprovalRules", () => {
     expect(result.outcome?.decision).toBe("require_approval");
     expect(result.approvalPlan).toMatchObject({
       approvalMode: "any_of",
+      approvers: [{ kind: "tenant_admin" }],
       timeoutHours: 24,
       fallbackPolicy: "escalate_to_tenant_admin",
+      escalationTarget: null,
     });
+  });
+
+  it("preserves custom tenant defaults while assigning tenant_admin for quota-only approval", () => {
+    const result = evaluate({
+      quotaImpacts: [createQuotaImpact({ triggered: "approval" })],
+      tenantDefaultTimeoutHours: 12,
+      tenantDefaultFallbackPolicy: "auto_reject",
+    });
+
+    expect(result.outcome?.decision).toBe("require_approval");
+    expect(result.approvalPlan).toMatchObject({
+      approvalMode: "any_of",
+      approvers: [{ kind: "tenant_admin" }],
+      timeoutHours: 12,
+      fallbackPolicy: "auto_reject",
+      escalationTarget: null,
+    });
+  });
+
+  it("assigns tenant_admin when quota requires approval and only a warn rule matches", () => {
+    const result = evaluate({
+      rules: [
+        createRule({
+          ruleId: "rule-warn-only",
+          action: "warn",
+          approvalMode: null,
+          approvers: [],
+        }),
+      ],
+      quotaImpacts: [createQuotaImpact({ triggered: "approval" })],
+    });
+
+    expect(result.outcome?.decision).toBe("require_approval");
+    expect(result.outcome?.warnings).toHaveLength(1);
+    expect(result.outcome?.warnings[0]).toMatchObject({
+      source: "rule",
+      ruleId: "rule-warn-only",
+      code: "approval_rule_warn",
+    });
+    expect(result.approvalPlan?.approvers).toEqual([{ kind: "tenant_admin" }]);
+  });
+
+  it("uses only explicit matched approval rule approvers when quota also triggers approval", () => {
+    const result = evaluate({
+      rules: [
+        createRule({
+          ruleId: "rule-finance",
+          action: "require_approval",
+          approvers: [{ kind: "tenant_finance_admin" }],
+        }),
+      ],
+      quotaImpacts: [createQuotaImpact({ triggered: "approval" })],
+    });
+
+    expect(result.outcome?.decision).toBe("require_approval");
+    expect(result.approvalPlan?.approvers).toEqual([
+      { kind: "tenant_finance_admin" },
+    ]);
+  });
+
+  it("keeps empty approvers when an explicit require_approval rule matches alongside quota approval", () => {
+    const result = evaluate({
+      rules: [
+        createRule({
+          ruleId: "rule-empty-approvers",
+          action: "require_approval",
+          approvers: [],
+        }),
+      ],
+      quotaImpacts: [createQuotaImpact({ triggered: "approval" })],
+    });
+
+    expect(result.outcome?.decision).toBe("require_approval");
+    expect(result.approvalPlan?.approvers).toEqual([]);
+  });
+
+  it("returns warn with null approvalPlan for warn_only quota impacts and no rules", () => {
+    const result = evaluate({
+      quotaImpacts: [
+        createQuotaImpact({
+          triggered: "warn",
+          enforcementMode: "warn_only",
+        }),
+      ],
+    });
+
+    expect(result.outcome?.decision).toBe("warn");
+    expect(result.approvalPlan).toBeNull();
+    expect(result.outcome?.warnings).toEqual([
+      expect.objectContaining({
+        source: "quota",
+        code: "quota_warn",
+        ruleId: null,
+      }),
+    ]);
   });
 
   it("blocks when quota impact triggers block", () => {
@@ -303,6 +405,7 @@ describe("evaluateTenantApprovalRules", () => {
     });
 
     expect(result.outcome?.decision).toBe("block");
+    expect(result.approvalPlan).toBeNull();
   });
 
   it("preserves cost_center_owner approver descriptors", () => {
