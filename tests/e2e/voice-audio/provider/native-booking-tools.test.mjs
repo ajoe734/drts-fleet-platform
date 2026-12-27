@@ -33,15 +33,21 @@ const proposalRef = "prop_unit", confirmation = "test-confirmation", source = "s
 
 async function fixture(decision = "confirm", relay = false, mainTools = false) {
   const events = [], sessions = [], sockets = [], map = new Map(), proposals = [];
-  let opening;
+  // The transport observer runs synchronously during open. Keep the socket
+  // identity on an object rather than aliasing `this` to a local variable.
+  const transport = { openingSocket: undefined };
   const unsubscribe = subscribeNativeProviderObservation((e) => {
     events.push({ ...e, at_ms: Date.now() });
-    if (e.event_type === "provider_connected") map.set(e.connection_sha256, opening);
+    if (e.event_type === "provider_connected") map.set(e.connection_sha256, transport.openingSocket);
   }, (s) => sessions.push({ ...s, at_ms: Date.now() }));
   class MemorySocket extends EventTarget {
     readyState = 0; bufferedAmount = 0; sent = []; received = [];
     constructor(url) { super(); this.url = url; sockets.push(this); }
-    open() { opening = this; this.readyState = 1; this.dispatchEvent(new Event("open")); opening = undefined; }
+    open() {
+      transport.openingSocket = this;
+      try { this.readyState = 1; this.dispatchEvent(new Event("open")); }
+      finally { transport.openingSocket = undefined; }
+    }
     send(data) { this.sent.push(JSON.parse(data)); }
     frame(value) { this.received.push(value); this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(value) })); }
     close() { if (this.readyState === 3) return; this.readyState = 3; this.dispatchEvent(new Event("close")); }
@@ -74,6 +80,9 @@ async function fixture(decision = "confirm", relay = false, mainTools = false) {
     call.requestConfirmationDecision({ requestId, audio: new Uint8Array(160).fill(255), instructions: judgePrompt },
       new AbortController().signal);
     const child = await handshake();
+    assert.equal(transport.openingSocket, undefined);
+    assert.equal(map.size, 2);
+    assert.deepEqual([...map.values()], [parent, child]);
     const wireId = "synthetic-wire-confirmation";
     child.frame({ toolCall: { functionCalls: [{ id: wireId, name: "respond_to_confirmation",
       args: { proposal_ref: proposalRef, decision } }] } });
