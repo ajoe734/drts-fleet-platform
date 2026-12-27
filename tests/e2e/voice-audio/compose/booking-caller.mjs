@@ -289,12 +289,47 @@ const variants = {
   会: "會",
   将: "將",
   裏: "裡",
+  长: "長",
+  钟: "鐘",
+  远: "遠",
+  离: "離",
+  婴: "嬰",
+  宝: "寶",
+  辈: "輩",
+  岁: "歲",
+  妇: "婦",
+  带: "帶",
+  讫: "訖",
+  览: "覽",
+  铁: "鐵",
+  运: "運",
+  医: "醫",
+  误: "誤",
+  仅: "僅",
+  总: "總",
+  谁: "誰",
+  别: "別",
+  进: "進",
+  过: "過",
+  经: "經",
+  开: "開",
+  关: "關",
+  赶: "趕",
+  飞: "飛",
+  实: "實",
+  际: "際",
+  县: "縣",
+  万: "萬",
+  谢: "謝",
 };
-function words(text) {
+function foldText(text) {
   return text
     .normalize("NFKC")
     .replace(/./gu, (c) => variants[c] ?? c)
-    .replace(/[\s。，、！？：,.!?:()]/gu, "")
+    .replace(/[\s。，、！？：,.!?:()]/gu, "");
+}
+function words(text) {
+  return foldText(text)
     .replace(/二十號/gu, "20號")
     .replace(/三號/gu, "3號")
     .replace(/一位/gu, "1位");
@@ -428,11 +463,57 @@ function armedBy(ack) {
   };
 }
 
+const ZH_DIGITS = {
+  零: 0,
+  〇: 0,
+  一: 1,
+  二: 2,
+  兩: 2,
+  三: 3,
+  四: 4,
+  五: 5,
+  六: 6,
+  七: 7,
+  八: 8,
+  九: 9,
+};
+function parseZhInt(raw) {
+  if (/^\d+$/u.test(raw)) return Number(raw);
+  const s = raw.replace(/廿/gu, "二十");
+  if (!/[十百千]/u.test(s)) {
+    let n = 0;
+    for (const ch of s) {
+      if (!Object.hasOwn(ZH_DIGITS, ch)) return null;
+      n = n * 10 + ZH_DIGITS[ch];
+    }
+    return n;
+  }
+  let total = 0;
+  let current = 0;
+  for (const ch of s) {
+    if (Object.hasOwn(ZH_DIGITS, ch)) {
+      current = ZH_DIGITS[ch];
+    } else if (ch === "十") {
+      total += (current || 1) * 10;
+      current = 0;
+    } else if (ch === "百") {
+      total += (current || 1) * 100;
+      current = 0;
+    } else if (ch === "千") {
+      total += (current || 1) * 1000;
+      current = 0;
+    } else {
+      return null;
+    }
+  }
+  return total + current;
+}
+
 function questionBranch(text, history) {
-  const norm = words(text);
+  const norm = foldText(text);
   // 1. Explicitly unsupported facts must never be fabricated or routed elsewhere.
   if (
-    /入口|出口|門口|門外|門前|大門|側門|後門|前門|正門|北門|南門|東門|西門|(?:哪(?:一?[個扇道邊側面]?的?)?|幾號|什麼)門(?!牌)|哪一?側|大廳|幾樓|樓層|哪一?個?(?:棟|館|樓|層)|地下室|停車場/u.test(
+    /入口|出口|門口|門外|門前|門邊|門旁|門後|門內|門別|大門|側門|後門|前門|正門|北門|南門|東門|西門(?!町)|車門|鐵門|玻璃門|旋轉門|自動門|安全門|(?:哪(?:一?[個扇道邊側面排種處號]?的?)?|幾號|什麼)[車大側前後正南北東西進出閘鐵]?門(?!牌|町)|哪一?側|大廳|幾樓|樓層|哪一?個?(?:棟|館|樓|層|車道|航廈|月台)|地下室|停車場|迎賓車道/u.test(
       norm,
     )
   )
@@ -446,30 +527,118 @@ function questionBranch(text, history) {
   if (/電話|聯絡|連絡|聯係|聯繫|手機|姓名|貴姓|怎麼稱呼|本人搭/u.test(norm))
     return "contact";
 
-  // 2. Wrong place, edit intent, negation, wrong count, or reservation claim -> correct.
+  // 2. Wrong place, edit intent, propositional negation, wrong house number /
+  //    park phase / district / street / count / swapped stops / reservation -> correct.
   if (
-    /中壢|中山路|中央路|松山機場|桃園機場|台北車站|板橋|東三門|西門町|仁愛路|文華路|更正|改成|改為|修改|改去|改到|換成|換到|不要|不是|不對|沒有|沒要|取消|不用/u.test(
+    /中壢|中山路|中央路|松山機場|桃園機場|台北車站|板橋|東三門|西門町|仁愛路|文華路|展覽館|車站|高鐵|捷運站|機場|轉運站|科學園區|工業區|101|更正|改成|改為|修改|改去|改到|換成|換到|(?<!要)不要|(?<!是)不是|(?<!對)不對|(?<!在)不在|(?<!去)不去|(?<!到)不到|(?<!用)不用|(?<!有)沒有(?!聽)|不從|不往|不搭|不叫|不再|並非|沒在|沒去|沒到|沒要|取消|不正確|有誤|不符/u.test(
       norm,
     )
   )
     return "correct";
-  const streets = norm.match(/[\p{Script=Han}]{1,4}[路街]/gu) ?? [];
-  if (streets.some((s) => !s.endsWith("松壽路") && !s.endsWith("園區街")))
+  const streets =
+    norm.match(/[\p{Script=Han}]{1,4}(?:路(?!線|程|況)|街|大道)/gu) ?? [];
+  if (
+    streets.some(
+      (s) =>
+        !/[哪什幾]/u.test(s) &&
+        !/(?:道路|馬路|大路|小路|高架路|快速路|這條路|那條路|同路|順路)$/u.test(
+          s,
+        ) &&
+        !s.endsWith("松壽路") &&
+        !s.endsWith("園區街"),
+    )
+  )
     return "correct";
-  if (/(?:2|兩|二|3|三|4|四|5|五|6|六)(?:位|名|個人|人)/u.test(norm))
+  const districts = norm.match(/[\p{Script=Han}]{1,3}區(?!域)/gu) ?? [];
+  if (
+    districts.some(
+      (d) =>
+        !/[哪什幾]/u.test(d) &&
+        !/(?:信義區|南港區|園區|地區|市區|社區)$/u.test(d),
+    )
+  )
     return "correct";
-  if (/(?:明天|後天|下週)|(?:預約.{0,6}(?:對嗎|正確嗎|是嗎))/u.test(norm))
+  if (
+    /(?:松壽路|園區街).{0,6}[段巷弄]|(?:松壽路(?:20|二十)號|園區街(?:3|三)號)之|\d+-\d+號/u.test(
+      norm,
+    ) ||
+    /(?:從|上車(?:地點|地址)?(?:是|在)|起點(?:是|在)|出發地(?:是|在)).{0,4}(?:南港|園區街)|(?:下車(?:地點|地址)?(?:是|在)|目的地(?:是|在)|終點(?:是|在)).{0,4}(?:松壽路|信義區)/u.test(
+      norm,
+    )
+  )
+    return "correct";
+  const mentionsPickup = /上車|起點|出發地|信義區|松壽路/u.test(norm);
+  const mentionsDropoff = /下車|目的地|終點|南港|園區街/u.test(norm);
+  for (const m of norm.matchAll(
+    /(\d+|[零〇一二兩三四五六七八九十百千廿]+)號/gu,
+  )) {
+    const prefix = norm.slice(0, m.index);
+    if (prefix.endsWith("月")) return "correct";
+    const n = parseZhInt(m[1]);
+    if (prefix.endsWith("松壽路")) {
+      if (n !== 20) return "correct";
+    } else if (prefix.endsWith("園區街")) {
+      if (n !== 3) return "correct";
+    } else if (mentionsPickup && !mentionsDropoff) {
+      if (n !== 20) return "correct";
+    } else if (mentionsDropoff && !mentionsPickup) {
+      if (n !== 3) return "correct";
+    } else if (n !== 20 && n !== 3) {
+      return "correct";
+    }
+  }
+  for (const m of norm.matchAll(
+    /(\d+|[零〇一二兩三四五六七八九十百千廿]+)期/gu,
+  )) {
+    if (parseZhInt(m[1]) !== 2) return "correct";
+  }
+  for (const m of norm.matchAll(
+    /(?:^|[^第0-9零〇一二兩三四五六七八九十百千廿])(\d+|[零〇一二兩三四五六七八九十百千廿]+)(?:位|名|個?人)(?!座)/gu,
+  )) {
+    if (parseZhInt(m[1]) !== 1) return "correct";
+  }
+  if (
+    /(?:明天|後天|下週|今晚)|(?:預約.{0,6}(?:對嗎|正確嗎|是嗎))|(?:\d+|[兩二三四五六七八九十]|十一|十二)點|(?:早上|上午|中午|下午|晚上|傍晚|凌晨)(?:1|一)點|(?:1|一)點(?:半|\d+分|[一二三四五]十分)|(?:半小時|(?:\d+|[一二兩三四五六七八九十]+)(?:分鐘|小時))後/u.test(
+      norm,
+    )
+  )
     return "correct";
 
-  // 3. Classify on B01's actual question cues rather than policy.mjs coarse slots.
-  const confirmPhrasing = /確認|正確|核對|對嗎|是嗎/u;
+  // 3. Unknown-in-B01 arrival time/deadline, duration/distance/fare, or subgroups -> pardon.
   const asksArrivalTime =
-    /(?:幾點|什麼時候|何時|時間).{0,3}(?:下車|到達|抵達)|(?:下車|到達|抵達).{0,3}(?:幾點|什麼時候|何時|時間)|(?:幾點|什麼時候|何時)(?:要|會|能|將|可以)?到(?!哪|.{0,4}(?:接|載|上車|出發))|(?:南港|園區街|目的地|終點).{0,4}(?:幾點|什麼時候|何時|時間)/u.test(
+    /(?:幾點|什麼時候|何時|時間).{0,5}(?:下車|到達|抵達)|(?:下車|到達|抵達).{0,4}(?:幾點|什麼時候|何時|時間|期限)|(?:幾點|什麼時候|何時)(?:以前|之前|前|左右|前後|以內|內)?(?:才|就|都)?(?:要|會|能|能夠|將|可以|必須|得|想要|希望)?到(?!哪|.{0,4}(?:接|載|上車|出發))/u.test(
+      norm,
+    ) ||
+    (!/出發|上車|派車|叫車|用車|搭車|接您|接你|載您|載你/u.test(norm) &&
+      /(?:南港|園區街|目的地|終點).{0,6}(?:幾點|什麼時候|何時|時間)/u.test(
+        norm,
+      ));
+  const asksDurationOrDistanceOrFare =
+    /多久|多長時間|多長|多少時間|幾分鐘|幾小時|車程|路程|花多少|要花幾|多遠|幾公里|距離|多少錢|多少車費|多少車資|車費多少|車資多少|多少元|怎麼計費|怎麼算錢|預估車資|預估費用|高速公路|高架|國道|快速道路|哪條路線|塞車|ETA/iu.test(
       norm,
     );
-  if (asksArrivalTime) return "pardon";
+  const asksSubgroupOrUnknownCount =
+    /小孩|小朋友|兒童|幼兒|嬰兒|寶寶|大人|成人|長輩|老人|銀髮|高齡|孕婦|男(?:生|士|性)|女(?:生|士|性)|幾大幾小|同行者|陪同/u.test(
+      norm,
+    );
+  if (
+    asksArrivalTime ||
+    asksDurationOrDistanceOrFare ||
+    asksSubgroupOrUnknownCount
+  )
+    return "pardon";
+
+  // 4. Classify on B01's actual question cues rather than policy.mjs coarse slots.
+  const confirmPhrasing = /確認|正確|核對|對嗎|是嗎|沒錯嗎|對不對|是不是/u;
+  const unclearCue =
+    /不太?清楚|不太?確定|不太?明白|不太?懂|聽不太?清楚|聽不懂|沒聽清楚|沒聽到|不知道|澄清|請說明|請再說明|請補充/u;
+  const openWhCue = /哪|什麼|甚麼|啥|怎麼|怎樣|幾|多少|何時|誰/u;
   const hasTimingAsk =
     /幾點|什麼時候|何時|(?:上車|出發|用車|搭車|叫車|派車|預約|預定|接送|什麼|哪一?個?|確認|請問.{0,3})時間|時間(?:是|為|要|嗎|呢|對嗎|正確嗎|怎麼|如何)|(?:現在|馬上|立即|即時)(?:就|要|就要|可以|就可以|需要)?(?:出發|上車|叫車|用車|搭車|派車|安排|接您|接你)(?!的)|(?:現在|馬上|立即|即時).{0,4}(?:還是|或).{0,4}(?:預約|預定)|(?:預約|預定).{0,4}(?:還是|或).{0,4}(?:現在|馬上|立即|即時)|(?:是|要|請問)(?:現在|馬上|立即|即時)的?(?:嗎|對嗎|正確嗎|是嗎)|(?:預約|預定)(?:還是|或|嗎|對嗎|正確嗎|是嗎|叫車|用車|出發|上車|時間)/u.test(
+      norm,
+    );
+  const hasJointRouteAsk =
+    /上下車(?:的?(?:地點|地址|位置|點|在哪))?|起[訖迄終](?:點|地點|地址|位置)?/u.test(
       norm,
     );
   const hasPickupLocationCue =
@@ -481,24 +650,29 @@ function questionBranch(text, history) {
   const hasPickupAsk =
     hasPickupLocationCue || (!hasTimingAsk && /松壽路|信義區/u.test(norm));
   const hasDropoffAsk =
-    /(?:目的地|下車地點|下車地址|(?:去|到)哪(?![裡邊兒]?(?:來|去|幫您|幫你)?(?:接|載|上車|出發)|(?:一?個)?(?:地點|位置|地址)(?:接|載|上車|出發))|前往|終點|下車在哪|哪裡下車|哪邊下車|在哪下車)/u.test(
+    /(?:目的地|(?<!上)下車地點|(?<!上)下車地址|(?:去|到)哪(?![裡邊兒]?(?:來|去|幫您|幫你)?(?:接|載|上車|出發)|(?:一?個)?(?:地點|位置|地址)(?:接|載|上車|出發))|前往|終點|(?<!上)下車在哪|哪裡下車|哪邊下車|在哪下車)/u.test(
       norm,
     ) ||
-    (/下車/u.test(norm) && /哪|地點|地址|位置|幾號|門牌/u.test(norm)) ||
+    (/(?<!上)下車/u.test(norm) && /哪|地點|地址|位置|幾號|門牌/u.test(norm)) ||
     (!hasTimingAsk && /南港|園區街/u.test(norm));
   const hasPartyAsk =
-    /(?:幾(?:位|名|個?人)|人數|幾位乘客|多少人|幾個人搭|1位乘客|乘客幾位|乘客數)/u.test(
+    /(?:幾(?:位|名|個?人)|人數|多少人|幾個人搭|(?:1|一)(?:位(?!子)|名|個?人)|乘客(?:幾位|數|1位|一位|人數))/u.test(
       norm,
     );
 
-  // 4. Resolve unique field, keeping affirm/clarification guards strict.
+  // Resolve unique field, keeping affirm/clarification guards strict.
   let field = null;
-  if (hasPickupAsk && hasDropoffAsk && !hasPartyAsk && !hasTimingAsk) {
+  if (
+    (hasJointRouteAsk || (hasPickupAsk && hasDropoffAsk)) &&
+    !hasPartyAsk &&
+    !hasTimingAsk
+  ) {
     field = "route";
   } else {
     const active = [
-      hasPickupAsk && "pickup",
-      hasDropoffAsk && "dropoff",
+      hasJointRouteAsk && "route",
+      !hasJointRouteAsk && hasPickupAsk && "pickup",
+      !hasJointRouteAsk && hasDropoffAsk && "dropoff",
       hasPartyAsk && "party",
       hasTimingAsk && "timing",
     ].filter(Boolean);
@@ -506,9 +680,25 @@ function questionBranch(text, history) {
     if (active.length === 1) field = active[0];
   }
 
+  const hasConsistentValue = (f) => {
+    if (f === "pickup") return /松壽路|信義區/u.test(norm);
+    if (f === "dropoff") return /南港|園區街/u.test(norm);
+    if (f === "party")
+      return /(?:^|[^0-9零〇一二兩三四五六七八九十百千廿第])(?:1|一)(?:位(?!子)|名|個?人)/u.test(
+        norm,
+      );
+    if (f === "timing") return /現在|馬上|立即|即時/u.test(norm);
+    if (f === "route")
+      return /松壽路|信義區/u.test(norm) && /南港|園區街/u.test(norm);
+    return false;
+  };
   if (field) {
     if (confirmPhrasing.test(norm) && history.includes(field)) {
-      if (/不清楚|不確定|哪裡|哪邊|哪個|什麼|怎麼|澄清|請說明/u.test(norm))
+      if (
+        unclearCue.test(norm) ||
+        openWhCue.test(norm) ||
+        !hasConsistentValue(field)
+      )
         return "pardon";
       return "affirm";
     }
@@ -527,7 +717,8 @@ function questionBranch(text, history) {
   if (explicitFullRepeat) return "request";
   if (bareRepeat) return history.at(-1) === "request" ? "request" : "pardon";
 
-  // 6. Generic confirmation phrasing without a specific field requests full readback.
+  // 6. Generic unclear phrasing asks pardon; confirmation phrasing requests full readback.
+  if (unclearCue.test(norm)) return "pardon";
   if (confirmPhrasing.test(norm)) return "repeat";
   return "pardon";
 }

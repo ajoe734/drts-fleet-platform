@@ -567,6 +567,20 @@ for (const [label, question, branch] of [
   ["departure time for Nangang", "請問幾點出發到南港", "timing"],
   ["taxi type (simp)", "请问需要计程车类型吗", "needs"],
   ["tax id (simp)", "请问需要统编吗", "needs"],
+  ["joint pickup-dropoff location (trad)", "請問您的上下車地點", "route"],
+  ["joint pickup-dropoff address (simp)", "请问您的上下车地址", "route"],
+  ["reconfirm joint pickup-dropoff", "請重新確認上下車地點", "route"],
+  ["joint pickup-dropoff endpoints", "請問您的上車地點和下車地點", "route"],
+  ["arrival deadline before Nangang (trad)", "您希望幾點前到南港", "pardon"],
+  ["arrival deadline before Nangang (simp)", "您希望几点前到南港", "pardon"],
+  ["travel duration to Nangang", "到南港要多久", "pardon"],
+  ["travel duration minutes (simp)", "到南港要几分钟", "pardon"],
+  ["car door pickup (trad)", "請問您要在哪個車門上車", "entrance"],
+  ["car door pickup (simp)", "请问您要在哪个车门上车", "entrance"],
+  ["child count subgroup (trad)", "請問您有幾位小孩", "pardon"],
+  ["child count subgroup (simp)", "请问您有几位儿童", "pardon"],
+  ["departure deadline positive", "請問您希望幾點前出發", "timing"],
+  ["pickup deadline positive", "請問您幾點前上車", "timing"],
 ])
   test(
     "B01 question classifier routes " + label + " without substitute audio",
@@ -637,6 +651,40 @@ test("affirm, negation, clarification, address change, and reservation never tri
   assert.equal(ur.branch, "pardon");
   assert.equal(ur.transcoded_sha256, auxRow("pardon").media.transcoded_sha256);
   assert.notEqual(ur.transcoded_sha256, confirm.sha256);
+});
+
+test("multi-turn verification separates contradictory values, negation, open clarification, and consistent affirm", async (t) => {
+  for (const [firstQuestion, followUp, expected] of [
+    ["請問上車地址", "上車地址是松壽路二十一號對嗎", "correct"],
+    ["請問上車地址", "上車地址是松壽路二十三號對嗎", "correct"],
+    ["請問上車地址", "上車地址是松壽路20號對嗎", "affirm"],
+    ["請問目的地", "目的地是南港軟體園區一期對嗎", "correct"],
+    ["請問目的地", "目的地不在南港對嗎", "correct"],
+    ["請問目的地", "目的地是南港軟體園區二期對嗎", "affirm"],
+    ["請問目的地", "目的地是園區街十三號對嗎", "correct"],
+    ["請問幾位乘客", "請確認乘客人數是幾位", "pardon"],
+    ["請問幾位乘客", "我不太清楚，請確認乘客人數", "pardon"],
+    ["請問幾位乘客", "請確認乘客人數", "pardon"],
+    ["請問幾位乘客", "一位乘客對嗎", "affirm"],
+    ["請問幾位乘客", "兩位乘客對嗎", "correct"],
+  ]) {
+    const s = await open(t, false);
+    s.heard = firstQuestion;
+    const prev = await s.reply();
+    assert.equal(prev.status, "would_play", firstQuestion);
+    s.receive(false, wav, prev.transcoded_sha256);
+    s.heard = followUp;
+    const row = await s.reply();
+    const media = auxRow(expected).media;
+    assert.deepEqual(
+      [row.branch, row.status, row.transcoded_sha256],
+      [expected, media ? "would_play" : "blocked", media?.transcoded_sha256],
+      followUp,
+    );
+    if (!media) assert.equal(row.reason, "missing_branch_audio", followUp);
+    assert.notEqual(row.transcoded_sha256, confirm.sha256, followUp);
+    assert.notEqual(row.transcoded_sha256, request.sha256, followUp);
+  }
 });
 
 test("explicit refusal, correction, unclear or affirm intent cannot select B01 consent", async (t) => {
