@@ -481,15 +481,26 @@ describe("SR-PLACARD-001: placard download lifecycle, self-healing, and authoriz
     const preferred = getPreferredLivePlacard(
       [retiredPublished, activePublished, activeDraft],
       publicInfoById,
+      "info-active",
     );
     expect(preferred?.placardVersionId).toBe("placard-active-published");
 
     expect(
-      getPreferredLivePlacard([retiredPublished, activeDraft], publicInfoById),
+      getPreferredLivePlacard(
+        [retiredPublished, activeDraft],
+        publicInfoById,
+        "info-active",
+      ),
     ).toBeNull();
     expect(
-      getPreferredLivePlacard([retiredPublished], publicInfoById),
+      getPreferredLivePlacard(
+        [retiredPublished],
+        publicInfoById,
+        "info-active",
+      ),
     ).toBeNull();
-    expect(getPreferredLivePlacard([activeDraft], publicInfoById)).toBeNull();
+    expect(
+      getPreferredLivePlacard([activeDraft], publicInfoById, "info-active"),
+    ).toBeNull();
   });
 });
