@@ -544,26 +544,30 @@ async function ordinaryHangup(run: VoiceAudioDatabaseRun, consent: boolean) {
     carrierLegId: legId,
     occurredAt: new Date().toISOString(),
   });
-  expect(end.sessionClosed).toBe(false);
+  // An ordinary hangup ends the carrier, the session and the CRM call together
+  // and adds no recording work of its own.
+  expect(end.sessionClosed).toBe(true);
   const after = await pinnedSnapshot();
   expect(after).toMatchObject({
     carrierEnded: true,
-    closed: false,
-    callEnds: 0,
+    closed: true,
+    callEnds: 1,
     recordingJobs: 1,
     recordingBound: true,
     finalizations: 1,
   });
   expect(Object.values(after.effects)).toEqual(Array(7).fill(Number(consent)));
+  // Reopen only the dialog: the media has ended, so the pair is half closed.
+  expect(current.dialogState).not.toBe("closed");
   await db.query(
-    "UPDATE voice.session SET dialog_state='closed' WHERE voice_session_id=$1",
-    [admission.sessionId],
+    "UPDATE voice.session SET dialog_state=$2 WHERE voice_session_id=$1",
+    [admission.sessionId, current.dialogState],
   );
   const partial = await pinnedSnapshot();
   expect(partial.closed).toBeNull();
   await db.query(
-    "UPDATE voice.session SET dialog_state=$2 WHERE voice_session_id=$1",
-    [admission.sessionId, current.dialogState],
+    "UPDATE voice.session SET dialog_state='closed' WHERE voice_session_id=$1",
+    [admission.sessionId],
   );
   expect(await pinnedSnapshot()).toEqual(after);
   expect(after.bookingDecision).toBe(consent ? "consent" : "refusal");
