@@ -104,6 +104,7 @@ function createOwnedMobilityService(
 async function createCancelablePartnerBooking(
   service: OwnedMobilityService,
   tenantPartnerService: TenantPartnerService,
+  pickupHours = 2,
 ) {
   const verification = await tenantPartnerService.verifyPartnerEligibility({
     entrySlug: "bank-demo-alpha-airport",
@@ -132,8 +133,8 @@ async function createCancelablePartnerBooking(
       direction: "pickup",
       pickup: { address: "桃園機場第二航廈" },
       dropoff: { address: "台北市信義區松高路11號" },
-      reservationWindowStart: defaultReservationWindowStart(),
-      reservationWindowEnd: defaultReservationWindowEnd(),
+      reservationWindowStart: defaultReservationWindowStart(pickupHours),
+      reservationWindowEnd: defaultReservationWindowEnd(pickupHours + 1),
       passenger: { name: "測試乘客", phone: "0911222333" },
       flightNo: "CI-001",
     },
@@ -144,6 +145,34 @@ async function createCancelablePartnerBooking(
 }
 
 describe("OwnedMobilityService.cancelPartnerBooking", () => {
+  it.each([
+    [2, 60],
+    [0.75, 2],
+  ])("reads the effective deadline for pickup in %s hours", async (hours, minutes) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const start = Date.parse("2026-12-27T11:00:00Z");
+      vi.setSystemTime(start);
+      const partner = new TenantPartnerService(new AuditNotificationService());
+      const service = createOwnedMobilityService(partner);
+      const { created, identity } = await createCancelablePartnerBooking(service, partner, hours);
+      const end = start + minutes * 60_000;
+      const read = () => service.resolvePartnerOrderView(created.orderId, identity);
+      vi.setSystemTime(end);
+      expect((await read()).cancellationWindow).toEqual({
+        canCancel: true,
+        cancelableUntil: new Date(end).toISOString(),
+        asOf: new Date(end).toISOString(),
+      });
+      vi.setSystemTime(end + 1);
+      expect((await read()).cancellationWindow?.canCancel).toBe(false);
+      await expect(service.cancelPartnerBooking("tenant-demo-001", created.bookingId, {}, identity))
+        .rejects.toMatchObject({ status: 409, code: "ORDER_NOT_CANCELABLE" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("cancels a partner-owned booking and then rejects a repeat cancel on the same order (reused state machine, no silent double-cancel)", async () => {
     const tenantPartnerService = new TenantPartnerService(
       new AuditNotificationService(),

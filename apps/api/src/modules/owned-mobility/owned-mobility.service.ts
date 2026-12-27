@@ -3291,8 +3291,17 @@ export class OwnedMobilityService
         accuracyM: null,
       },
     };
+    // Evaluate the same order that this branch returns, including a newer
+    // repository snapshot. The cancellation command remains the authority.
+    const view = (): PartnerOrderReadRecord => ({
+      ...order,
+      progress,
+      ...(order.businessDispatchSubtype === "credit_card_airport_transfer"
+        ? { cancellationWindow: this.referralCancellationWindow(order) }
+        : {}),
+    });
     const repository = this.ownedMobilityRepository;
-    if (!repository?.isEnabled()) return { ...order, progress };
+    if (!repository?.isEnabled()) return view();
     const context = await repository.loadOrderActionContext({ orderId });
     const snapshot = context?.orders.find((item) => item.orderId === orderId);
     if (!context || !snapshot)
@@ -3378,9 +3387,9 @@ export class OwnedMobilityService
       progress.availability = "unavailable";
       progress.reason = "inconsistent_context";
       progress.location.status = "unavailable";
-      return { ...order, progress };
+      return view();
     }
-    if (!task) return { ...order, progress };
+    if (!task) return view();
     progress.currentTask = {
       taskId: task.taskId,
       assignmentId: task.assignmentId,
@@ -3404,7 +3413,7 @@ export class OwnedMobilityService
     progress.vehicle = { vehicleId: task.vehicleId, plateNo: null };
     if (!registry?.isEnabled()) {
       progress.location.status = "unavailable";
-      return { ...order, progress };
+      return view();
     }
     const [driver, vehicle] = await Promise.all([
       registry.lockDriver(task.driverId),
@@ -3426,11 +3435,11 @@ export class OwnedMobilityService
       if (surname) Object.assign(progress.driver, surname);
     }
     if (task.status === "completed" || order.status === "cancelled")
-      return { ...order, progress };
+      return view();
     const location = await registry.findLatestDriverLocation(task.driverId);
     if (!location) {
       progress.location.status = "missing";
-      return { ...order, progress };
+      return view();
     }
     const event = await registry.findDriverHeartbeatEventByRecordedAt(
       task.driverId,
@@ -3458,7 +3467,7 @@ export class OwnedMobilityService
         (!Number.isFinite(location.accuracyM) || location.accuracyM < 0))
     ) {
       progress.location.status = "context_mismatch";
-      return { ...order, progress };
+      return view();
     }
     // Same freshness semantics as the existing registry tracking display.
     const status =
@@ -3475,7 +3484,7 @@ export class OwnedMobilityService
       updatedAt: location.updatedAt,
       accuracyM: location.accuracyM,
     };
-    return { ...order, progress };
+    return view();
   }
 
   /**

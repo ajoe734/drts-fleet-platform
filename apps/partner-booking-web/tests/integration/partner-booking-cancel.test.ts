@@ -75,6 +75,7 @@ function transport(
   };
   let status: "active" | "cancelled" = "active";
   let cancelFailureStatus: number | null = null;
+  let canCancel = true;
   const cancelRequests: {
     path: string;
     body: unknown;
@@ -224,11 +225,18 @@ function transport(
         status = "cancelled";
         return envelope(record());
       }
-      if (
-        url.pathname === "/api/partner/bookings/booking-SIM-cancel" ||
-        url.pathname === "/api/partner/orders/SIM-cancel-order"
-      )
+      if (url.pathname === "/api/partner/bookings/booking-SIM-cancel")
         return envelope(record());
+      if (url.pathname === "/api/partner/orders/SIM-cancel-order")
+        return envelope({
+          ...record(),
+          status: record().orderStatus,
+          cancellationWindow: {
+            canCancel: canCancel && status === "active",
+            cancelableUntil: "2099-01-01T09:00:00Z",
+            asOf: canCancel ? "2099-01-01T09:00:00Z" : "2099-01-01T09:00:00.001Z",
+          },
+        });
       if (url.pathname === "/api/partner/orders/SIM-cancel-order/receipt")
         return envelope({
           orderId: "SIM-cancel-order",
@@ -248,6 +256,7 @@ function transport(
     failNextCancel: (status = 409) => {
       cancelFailureStatus = status;
     },
+    closeWindow: () => { canCancel = false; },
     getStatus: () => status,
   };
 }
@@ -264,6 +273,39 @@ function args(query: Record<string, string> = {}) {
 }
 
 describe("partner booking confirmed/receipt cancel action", () => {
+  it.each([
+    ["confirmed", ConfirmedPage],
+    ["receipt", ReceiptPage],
+  ] as const)("uses the effective cancellation deadline on %s", async (_, Page) => {
+    const api = transport();
+    const initial: any = await Page(args());
+    const html = renderToStaticMarkup(initial);
+    expect(html).toContain("2099-01-01T09:00:00Z");
+    expect(html).toContain("partner-booking-cancel-form");
+    api.closeWindow();
+    const late = renderToStaticMarkup(await Page(args({ cancelError: "1" })));
+    expect(late).not.toContain("partner-booking-cancel-form");
+    expect(late).toContain("partner-booking-cancel-error");
+    expect(api.cancelRequests).toHaveLength(0);
+  });
+
+  it.each([
+    ["confirmed", ConfirmedPage],
+    ["receipt", ReceiptPage],
+  ] as const)("ignores a stale error on a cancelled %s read", async (_, Page) => {
+    const api = transport();
+    const page: any = await Page(args());
+    const row = page.props.cancelAction ? page : page.props.children[0];
+    const data = new FormData();
+    data.set("bookingId", "booking-SIM-cancel");
+    await expect(row.props.cancelAction(data)).rejects.toHaveProperty("digest");
+    const html = renderToStaticMarkup(await Page(args({ cancelError: "1" })));
+    expect(html).toContain("partner-booking-cancelled");
+    expect(html).not.toContain("partner-booking-cancel-error");
+    expect(html).not.toContain("partner-booking-cancel-form");
+    expect(api.cancelRequests).toHaveLength(1);
+  });
+
   it("renders a cancel control while active, posts the real cancel endpoint with the partner bearer, and redirects back to the same booking", async () => {
     const api = transport();
     const page: any = await ConfirmedPage(args());
