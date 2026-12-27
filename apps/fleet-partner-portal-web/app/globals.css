@@ -59,7 +59,7 @@ body {
 
 /* Canvas buttons set their own foreground. Use the action's theme colour
    so the partner's yellow primary buttons get dark text. */
-.fleet-supply-layout button {
+.fleet-supply-primary button {
   color: inherit !important;
 }
 

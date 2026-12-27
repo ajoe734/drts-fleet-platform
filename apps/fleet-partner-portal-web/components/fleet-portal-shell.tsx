@@ -1,6 +1,6 @@
 "use client";
 
-import { useSyncExternalStore, type ReactNode } from "react";
+import { useMemo, useSyncExternalStore, type ReactNode } from "react";
 import { usePathname } from "next/navigation";
 import { CanvasShell, type CanvasShellNavItem } from "@drts/ui-web";
 import { FleetPortalHealthFooter } from "@/components/fleet-portal-health-footer";
@@ -12,6 +12,12 @@ import { type Locale, t } from "@/lib/translations";
 // CanvasShell hides its entire sidebar at this breakpoint. Keep the language
 // switch and API status reachable below the page when navigation is a drawer.
 const drawerQuery = "(max-width: 480px)";
+function isDrawerMode() {
+  return (
+    typeof window !== "undefined" && !!window.matchMedia?.(drawerQuery).matches
+  );
+}
+
 function subscribeToDrawerMode(onChange: () => void) {
   const query = window.matchMedia?.(drawerQuery);
   query?.addEventListener("change", onChange);
@@ -73,8 +79,14 @@ export function FleetPortalShell({
   const isHost = hostOnly || isHostPortalPath(pathname);
   const drawerMode = useSyncExternalStore(
     subscribeToDrawerMode,
-    () => window.matchMedia?.(drawerQuery).matches ?? false,
+    isDrawerMode,
     () => false,
+  );
+  // CanvasShell owns the drawer state. Reset it on mobile route changes,
+  // keeping the mounted form intact when rotating or resizing the screen.
+  const shellKey = useMemo(
+    () => (!isHost && isDrawerMode() ? pathname : undefined),
+    [isHost, pathname],
   );
   const healthFooter = isHost ? undefined : <FleetPortalHealthFooter />;
 
@@ -86,6 +98,7 @@ export function FleetPortalShell({
       style={{ minHeight: "100dvh", height: "100dvh" }}
     >
       <CanvasShell
+        key={shellKey}
         theme={theme}
         responsiveHeader={!isHost}
         nav={isHost ? buildHostPortalNav(locale) : fleetNav}

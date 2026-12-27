@@ -12,6 +12,7 @@ import {
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import type {
+  ComponentProps,
   Dispatch,
   InputHTMLAttributes,
   ReactNode,
@@ -1769,6 +1770,17 @@ export function NewSupplyRenewalForm({
   );
 }
 
+function SupplyPrimaryAction(props: ComponentProps<typeof ActionButton>) {
+  return (
+    <div
+      className="fleet-supply-primary"
+      style={{ color: props.theme?.invert }}
+    >
+      <ActionButton {...props} variant="primary" />
+    </div>
+  );
+}
+
 function DraftFormFrame({
   title,
   error,
@@ -1819,12 +1831,10 @@ function DraftFormFrame({
               />
             </div>
           ) : null}
-          <ActionButton
+          <SupplyPrimaryAction
             theme={theme}
             label={saveLabel}
             helper={t("supply.draft.saveHelper")}
-            variant="primary"
-            style={{ color: theme.invert }}
             busy={saving}
             type="submit"
           />
@@ -2877,7 +2887,7 @@ export function SupplySubmissionDetailView({
               disabled={!editable || !hydrated}
               onClick={() => runAction("save", saveDraft)}
             />
-            <ActionButton
+            <SupplyPrimaryAction
               theme={theme}
               label={
                 detail.submission.status === "needs_revision" ||
@@ -2886,8 +2896,6 @@ export function SupplySubmissionDetailView({
                   : t("supply.action.submit")
               }
               helper={t("supply.detail.submitHelper")}
-              variant="primary"
-              style={{ color: theme.invert }}
               busy={busy === "submit"}
               disabled={!editable || !hydrated}
               onClick={() => runAction("submit", submitSubmission)}
@@ -3070,12 +3078,10 @@ export function SupplySubmissionDetailView({
                 onChange={(e) => setDocUntil(e.currentTarget.value)}
               />
             </FormField>
-            <ActionButton
+            <SupplyPrimaryAction
               theme={theme}
               label={t("supply.action.uploadConfirm")}
               helper={t("supply.detail.uploadHelper")}
-              variant="primary"
-              style={{ color: theme.invert }}
               busy={busy === "upload"}
               disabled={!editable}
               onClick={() => runAction("upload", uploadDocument)}
