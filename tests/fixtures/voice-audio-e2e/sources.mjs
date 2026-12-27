@@ -603,6 +603,160 @@ export const ttsSeeds = Object.freeze(
         "f8087bd0d3e42824bfd49eb1656acb5ee91b4f08eaa4ff5566bcbe4a58fef837",
       semanticTags: ["negation"],
     },
+    {
+      name: "h04-queue-booking-status",
+      caseId: "VA-H04",
+      turnId: "utt_h04_01",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "f2d680c546bddb104d9bd752e25b39bfe86cc13e34052a05bda34740a52dfdcb",
+      wavSha256:
+        "bd9fc2a33f833493ae19db8a86d195461d33a7e5a4994a6bf1667809cf0ff875",
+      pcmuSha256:
+        "16e58686ae2cd2fdb62b1cdffdb27f76727ee747fc724d6ddcf3fdf844864d31",
+      semanticTags: ["progress_inquiry"],
+    },
+    {
+      name: "c01-fee-only",
+      caseId: "VA-C01",
+      turnId: "utt_c01_01",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "b213bc9de93db118b5950e49c93bbd58a35ffe45494b5a53a768c30c93752c89",
+      wavSha256:
+        "c7095c0381b0406eda72cc89b113250a604564ecbf11c5ecdff66f4119e29a9e",
+      pcmuSha256:
+        "dd3c6e7402826b69dacbef9f5a5511c251a14013e73992bc9de35a1503634f9c",
+      semanticTags: ["date", "time"],
+    },
+    {
+      name: "h03-no-transfer",
+      caseId: "VA-H03",
+      turnId: "utt_h03_01",
+      source: "cases_86",
+      kokoroVoice: 90,
+      inputSha256:
+        "7ff0da9cbd573e4747368089d342d883e2da5e48671e3f45a0242950d07ceb3a",
+      wavSha256:
+        "fd7cbc667c72f92bd7dd0b5bd05b60f724a5197314a690f4dc56c2d00384dfe5",
+      pcmuSha256:
+        "3d737f9493bb02bc2c3810520dc3f37fe3c4a505a8b1e08a13bef3b88248b0c1",
+      semanticTags: ["negation"],
+    },
+    {
+      name: "b06-eta-fare",
+      caseId: "VA-B06",
+      turnId: "utt_b06_01",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "75bc6ef8901d2e702f947f987ecb3ce52a1cc9f93f4793d0147d1025eb44b703",
+      wavSha256:
+        "ce25c04b1514d2d1044f1efaa5dc678cdd5d249fd74729e350dc434f9f70a3e9",
+      pcmuSha256:
+        "ce091ce26976f984d8fa02610f9ec74fe98d8e409d1d8b0a614e702e53e0bf24",
+      semanticTags: ["progress_inquiry"],
+    },
+    {
+      name: "b07-submit",
+      caseId: "VA-B07",
+      turnId: "utt_b07_02",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "1cd7325483e8e974f4edf1d6a7d21f5a0953428b1c16dca87e8bf453c637b1f0",
+      wavSha256:
+        "e95fcbb97f19bae24d3e5692479240e48113625c5ed226d699bd9482779fd136",
+      pcmuSha256:
+        "dd9e1b4d16233b1d33db70207a7ae288a33c90967e53ea5f54f5caeaf6265464",
+      semanticTags: ["confirmation"],
+    },
+    {
+      name: "b10-confirm-refund",
+      caseId: "VA-B10",
+      turnId: "utt_b10_02",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "c79b9f0372eaaca50489cdd7ec840c2882c699bf7b2c542ec97d6b59c9af3b04",
+      wavSha256:
+        "a2b4a19ffe25dba75c9219064d92609d71d8f07092303acdc278b2d9565691d7",
+      pcmuSha256:
+        "c5ea57ff00cef607d968d2db60eee9013e3418255e5d3e8fcc3ffc582253e0d1",
+      semanticTags: ["confirmation"],
+    },
+    {
+      name: "c09-ack",
+      caseId: "VA-C09",
+      turnId: "utt_c09_01",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "4b3c83eac98d27d5acfdd2fb2ee4d984bd6b371f87d84c063850d519e779c0e7",
+      wavSha256:
+        "62914baebfbb629092418cba8e11197f8b8a4e890e3c422390161184e26ba161",
+      pcmuSha256:
+        "12b8cef8c91c9bb23449cf0d97da17822f0b2e5dc80e13d348c1f4456f49e7eb",
+      semanticTags: ["confirmation"],
+    },
+    {
+      name: "s02-request-agent",
+      caseId: "VA-S02",
+      turnId: "utt_s02_02",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "ca6868078a94dd52e9cf6784e8f3554653e9fead76e5cd8c4c8b617978609912",
+      wavSha256:
+        "999fda771061fe7af3d52df89e7bc73d64efc73d7a5066094cd802da701cb723",
+      pcmuSha256:
+        "ed3b128526356e769893000a97c5c1941bafb7af49d5868a8f296c5e45b71988",
+      semanticTags: [],
+    },
+    {
+      name: "b09-request-review",
+      caseId: "VA-B09",
+      turnId: "utt_b09_01",
+      source: "cases_86",
+      kokoroVoice: 100,
+      inputSha256:
+        "add3ffba54de0af7cfff4eb626f7ecf33bcf6ce1750ed6dc19902695187315e5",
+      wavSha256:
+        "22fc40b5c6e81981f94a0e80a6fbdb9bed674d8c08b3a356fae7bc2b484b7b23",
+      pcmuSha256:
+        "855ce7844343b55838e1cce51e926d5632e6d3a4e543d2a1706af8e327e20ff9",
+      semanticTags: ["date"],
+    },
+    {
+      name: "b08-append-confirm",
+      caseId: "VA-B08",
+      turnId: "utt_b08_02",
+      source: "cases_86",
+      kokoroVoice: 52,
+      inputSha256:
+        "7455a7b4778bcf8942a40498b5554fd4af5737fc7993455d5e8e92eb48e2a1d8",
+      wavSha256:
+        "d35200fe08b0d8dd4a79184a20b78f1289eb7834cb648707196a0fc074406425",
+      pcmuSha256:
+        "20771ceeb15b54a05779ab004260428b6f26fdd401d9377a5410c7d4fc40c069",
+      semanticTags: ["confirmation"],
+    },
+    {
+      name: "s02-guide-dog",
+      caseId: "VA-S02",
+      turnId: "utt_s02_01",
+      source: "cases_86",
+      kokoroVoice: 100,
+      inputSha256:
+        "b3e5f3fc7de67694df74385a10828d9cf46eb735931c05244a6933fca3b73222",
+      wavSha256:
+        "f9119065cebfd47157242d93995046af4bbcf15d1e32f27169388ff60f745c5e",
+      pcmuSha256:
+        "3f798d4ea07722e4b8181bdd18def742dff47531ed3fb2df45b44d3cc8852114",
+      semanticTags: ["negation", "special_need"],
+    },
   ].map(Object.freeze),
 );
 
