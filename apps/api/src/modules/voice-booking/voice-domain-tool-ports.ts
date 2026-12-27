@@ -270,6 +270,55 @@ function validSelection(
 
 type StopField = "pickup" | "dropoff";
 
+/** As loose as the negations in voice-location.service.ts. */
+const REJECTION = /[不別勿沒非錯]|無法|禁止|避[開免]|除了/u;
+/** 中山路, but not 路口, 對街, 旁邊的路口 or 十字路口: those are a road next to
+ * something else. */
+const NAMED_ROAD =
+  /[^\s、在到去停往從進走等靠的是要請把了條個段邊面方側旁口對壁前後同原哪那這大小公死岔叉字馬車網鐵道](?:路|街|大道)/u;
+const ROAD_ALONE = /^[^停等請在到是有]*(?:路|街|大道)(?:口|[那這][邊裡])?$/u;
+/** 那裡, 這邊 or 該處 for something said elsewhere. 中山路那邊 and 全家旁邊那條
+ * name it themselves. */
+const POINTS_AWAY =
+  /(?:^|[\s、在到去停往從進走等靠的是要請把了開讓別勿])(?:[那這該此其它他她]|同一|上述|前述)/u;
+
+/**
+ * Whether the required part of a note rejects a place without naming it:
+ * 「不要停在那裡」, 「人太多，不要停」. Only a named road counts. An entrance, a
+ * number or a side belongs to something said before, and next to the address it
+ * is heard as a part of that address.
+ */
+function rejectsUnnamedPlace({ text, must }: SpokenStop["notes"][number]) {
+  return must.split("，").some((clause, i, clauses) => {
+    if (!REJECTION.test(clause)) return false;
+    if (POINTS_AWAY.test(clause)) return true;
+    if (NAMED_ROAD.test(clause)) return false;
+    // 「中正路那邊，不要停」 is one statement with a pause in it.
+    const before = clauses[i - 1] ?? "";
+    return !(
+      ROAD_ALONE.test(before) &&
+      NAMED_ROAD.test(before) &&
+      text.includes(`${before}，${clause}`)
+    );
+  });
+}
+
+/**
+ * A shortened readback keeps the `must` of each note. A negation in there can
+ * refer to anything else the caller said about the stop, before or after it or
+ * in another clue. Without those words the caller would confirm that the driver
+ * avoids another place, often the chosen one. So nothing of that stop is left
+ * out, and a trip that does not fit then is refused as too long.
+ */
+function withRejectedPlace(stop: SpokenStop): SpokenStop {
+  return stop.notes.some(rejectsUnnamedPlace)
+    ? {
+        ...stop,
+        notes: stop.notes.map((note) => ({ ...note, must: note.text })),
+      }
+    : stop;
+}
+
 /** What the caller hears for a stop. A row without the spoken form falls back
  * to the address the driver receives. */
 function spokenStop(
@@ -280,7 +329,7 @@ function spokenStop(
     | { readback?: SpokenStop }
     | null
     | undefined;
-  if (plan?.readback) return plan.readback;
+  if (plan?.readback) return withRejectedPlace(plan.readback);
   const address = location?.address as
     | VoiceResolvedLocation["address"]
     | undefined;
@@ -657,19 +706,16 @@ class ConfirmedEffectRejectedError extends Error {
   readonly errorCode: VoiceToolErrorCode;
   readonly data?: Record<string, unknown>;
   readonly suggestedNextActions?: VoiceAgentToolCall["name"][];
-  readonly revalidate: boolean;
 
   constructor(input: {
     errorCode: VoiceToolErrorCode;
     message: string;
     data?: Record<string, unknown>;
     suggestedNextActions?: VoiceAgentToolCall["name"][];
-    revalidate?: true;
   }) {
     super(input.message);
     this.name = "ConfirmedEffectRejectedError";
     this.errorCode = input.errorCode;
-    this.revalidate = input.revalidate === true;
     if (input.data !== undefined) {
       this.data = input.data;
     }
@@ -6631,6 +6677,35 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
               onConfirmedResult = { ...effectOutcome, data };
               return onConfirmedResult;
             }
+            // The trip still stands, but its summary is no longer true. Nothing
+            // was written for the order, so commit instead of rolling back:
+            // together with the refusal, retire exactly this proposal and the
+            // answer it just consumed, which already left the active slot.
+            // The task stays open for a corrected summary in the same call.
+            if (effectOutcome.revalidate) {
+              await repo.updateProposalStatus(
+                proposal.proposalId,
+                "invalidated",
+                tx,
+              );
+              await tx.query(
+                "UPDATE voice.confirmation SET state = 'invalidated' WHERE confirmation_id = $1",
+                [confirmationId],
+              );
+              await tx.query(
+                `UPDATE voice.session SET confirmation_state = 'invalidated'
+                 WHERE voice_session_id = $1 AND active_confirmation_id IS NULL`,
+                [proposal.voiceSessionId],
+              );
+              onConfirmedResult = {
+                ...effectOutcome,
+                data: {
+                  revalidation_required: true,
+                  task_ref: proposal.taskRef,
+                },
+              };
+              return onConfirmedResult;
+            }
             if (!binding) throw new ConfirmedEffectRejectedError(effectOutcome);
             const refs = rebookRefs(binding.attemptRef);
             uncertainFailure = {
@@ -6703,17 +6778,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         const failedProposal = await repo
           .findProposalByRef?.(args.proposal_ref)
           .catch(() => null);
-        // Everything was rolled back and the trip itself still stands. Keep the
-        // task open, so this call can prepare and hear a corrected summary.
-        if (failedProposal && err.revalidate)
-          return this.rejected(
-            "respond_to_confirmation",
-            err.errorCode,
-            err.message,
-            corr,
-            { revalidation_required: true, task_ref: failedProposal.taskRef },
-            err.suggestedNextActions,
-          );
         if (failedProposal) {
           await repo
             .bindIntentResource({
@@ -6898,7 +6962,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         message: string;
         data?: Record<string, unknown>;
         qualificationRejected?: true;
-        /** Nothing failed: the same task needs a new summary. */
+        /** Nothing failed and nothing was written: the same task needs a new
+         * summary. */
         revalidate?: true;
         suggestedNextActions?: VoiceAgentToolCall["name"][];
       }
@@ -7028,7 +7093,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       const rebookCapacity = rebook
         ? await readCapacity(this.domain, tx)
         : null;
-      if (rebook && tx) await lockRebookProducts(tx);
+      const metered = payload.fareBasis === "meter";
+      // Another instance can change the price while this one confirms. A change
+      // that commits first is read below. A later one waits for this order.
+      if ((rebook || metered) && tx) await lockRebookProducts(tx);
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
       let requestedAtIso = nowIso;
@@ -7214,10 +7282,17 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         createdAt: nowIso,
         updatedAt: nowIso,
       };
-      // qualifyResolved has just refreshed the catalog. The caller agreed to
-      // the meter, so an order charged in any other way needs a new summary.
+      // The caller agreed to the meter, so an order charged in any other way
+      // needs a new summary. The locked catalog is read again and checked
+      // before anything else can run: the service keeps one copy for all calls,
+      // and a slower read that began before the lock can put an old record back.
+      if (metered)
+        await this.domain.products?.prepareRuntimeProfileServiceProduct(
+          qualification.runtimeProfileCode,
+          qualification.serviceProductCode,
+        );
       if (
-        payload.fareBasis === "meter" &&
+        metered &&
         !this.chargedByMeter(
           order,
           qualification.runtimeProfileCode,

@@ -98,6 +98,41 @@ describe("an immediate ordinary taxi", () => {
     expect(estimateReadbackMs(readback)).toBeLessThanOrEqual(MAX_READBACK_MS);
   });
 
+  // The fare takes 2.3 s. That may not come out of the words that say which
+  // place the caller rejects.
+  it("asks for a shorter description rather than move a negation", async () => {
+    const needs = { required_capabilities: ["wheelchair"] };
+    const words = "請停中山路口，旁邊的醫院急診入口是救護車專用";
+    const stops = trip({
+      entrance_description: `${words}並且經常有車進出，不要停在那裡`,
+    });
+    const without = await book(stops, needs, { products: null });
+    expect(without.readback).toContain(
+      `${words}並且經常有車進出，不要停在那裡`,
+    );
+
+    const { result, driver, proposals } = await book(stops, needs);
+    expect(result).toMatchObject({
+      outcome: "needs_input",
+      data: { reason: "readback_too_long" },
+      suggested_next_actions: ["resolve_location", "request_handoff"],
+    });
+    expect(proposals).toHaveLength(0);
+    expect(driver.pickup).toContain("急診入口");
+
+    const shorter = await book(
+      trip({ entrance_description: `${words}，不要停在那裡` }),
+      needs,
+    );
+    expect(shorter.result.outcome).toBe("ok");
+    expect(shorter.readback).toContain(`（乘客描述：${words}，不要停在那裡）`);
+    expect(shorter.readback).toContain(`${FARE}。`);
+    expect(estimateReadbackMs(shorter.readback)).toBeLessThanOrEqual(
+      MAX_READBACK_MS,
+    );
+    expect(shorter.proposals).toHaveLength(1);
+  });
+
   it("asks for a shorter description rather than leave the fare out", async () => {
     // A need is always read whole. Find one that only fits without the fare.
     const brief = (need: string, fare: string) =>

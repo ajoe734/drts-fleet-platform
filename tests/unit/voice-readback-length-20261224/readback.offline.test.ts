@@ -274,52 +274,114 @@ describe("a shortened note is never cut inside a clause", () => {
       },
     );
 
-    it.each<[string, VoiceLocationClues, string]>([
-      [
-        "in the clause before",
-        { entrance_description: `不要停那裡，${LONG.pickup}，中正路` },
-        "不要停那裡，中正路",
-      ],
-      [
-        "in the clause after",
-        { entrance_description: `${LONG.pickup}，中正路那邊，不要停` },
-        "中正路那邊，不要停",
-      ],
-      [
-        "in another clue",
-        {
-          entrance_description: `${LONG.pickup}，不要停在中正那邊`,
-          road_names: ["中正路"],
-        },
-        "不要停在中正那邊、道路：中正路",
-      ],
-      // The place below is the selected address, which was just read.
-      [
-        "in the clause after the address",
-        { entrance_description: `${LONG.pickup}，中山路，不要停` },
-        "不要停",
-      ],
-      [
-        "when the road clue is the address",
-        {
-          entrance_description: `${LONG.pickup}，不要停那裡`,
-          road_names: ["中山路"],
-        },
-        "不要停那裡",
-      ],
-      [
-        "when the landmark is the address",
-        {
-          entrance_description: `${LONG.pickup}，不要停那裡`,
-          landmark: "中山路100號",
-        },
-        "不要停那裡",
-      ],
-    ])("keeps the negation %s", async (_name, clues, said) => {
+    it("keeps a negation with the road in the clause before it", async () => {
+      const said = "中正路那邊，不要停";
+      const clues = { entrance_description: `${LONG.pickup}，${said}` };
       expect(await heardFor(trip(clues, { landmark: LONG.dropoff }))).toEqual([
         said,
       ]);
     });
+
+    // What is rejected is in the other words, or was the address itself. On
+    // its own, the negation would reject the place that was read before it.
+    it.each<[string, (other: string) => VoiceLocationClues, string]>([
+      [
+        "in the clause before",
+        (other) => ({
+          entrance_description: `請停中山路口，${other}，不要停在那裡`,
+        }),
+        "請停中山路口，@，不要停在那裡",
+      ],
+      [
+        "before the place to stop",
+        (other) => ({
+          entrance_description: `${other}，請停中山路口，不要停在那裡`,
+        }),
+        "@，請停中山路口，不要停在那裡",
+      ],
+      [
+        "before another road",
+        (other) => ({
+          entrance_description: `中正路，${other}，不要停`,
+        }),
+        "中正路，@，不要停",
+      ],
+      [
+        "in the clause after",
+        (other) => ({
+          entrance_description: `不要停那裡，${other}，中正路`,
+        }),
+        "不要停那裡，@，中正路",
+      ],
+      [
+        "next to a reason",
+        (other) => ({
+          entrance_description: `請停中山路口，${other}，人太多不要停`,
+        }),
+        "請停中山路口，@，人太多不要停",
+      ],
+      [
+        "at an unnamed crossing",
+        (other) => ({
+          entrance_description: `請停中山路口，${other}，不要停在旁邊的路口`,
+        }),
+        "請停中山路口，@，不要停在旁邊的路口",
+      ],
+      [
+        "in the landmark",
+        (landmark) => ({
+          entrance_description: "請停中山路口，不要停那裡",
+          landmark,
+        }),
+        "請停中山路口，不要停那裡、地標：@",
+      ],
+      [
+        "in the road clue",
+        (other) => ({
+          entrance_description: `${other}，不要停在中正那邊`,
+          road_names: ["中正路"],
+        }),
+        "@，不要停在中正那邊、道路：中正路",
+      ],
+      [
+        "in the address",
+        (other) => ({
+          entrance_description: `${other}，中山路，不要停`,
+        }),
+        "@，不要停",
+      ],
+      [
+        "in a road clue that is the address",
+        (other) => ({
+          entrance_description: `${other}，不要停那裡`,
+          road_names: ["中山路"],
+        }),
+        "@，不要停那裡",
+      ],
+      [
+        "in a landmark that is the address",
+        (other) => ({
+          entrance_description: `${other}，不要停那裡`,
+          landmark: "中山路100號",
+        }),
+        "@，不要停那裡",
+      ],
+    ])(
+      "never reads a negation without its place, %s",
+      async (_name, clues, said) => {
+        const heard = (other: string) =>
+          trip(clues(other), { landmark: LONG.dropoff });
+        const short = "旁邊是急診入口";
+        expect(await heardFor(heard(short))).toEqual([
+          said.replace("@", short),
+        ]);
+        expect(await prepare(heard(LONG.pickup))).toMatchObject({
+          outcome: "needs_input",
+          data: { reason: "readback_too_long" },
+          suggested_next_actions: ["resolve_location", "request_handoff"],
+        });
+      },
+    );
 
     it("leaves out a clause that cannot be read whole", async () => {
       expect(
