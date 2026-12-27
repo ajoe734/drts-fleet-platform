@@ -402,23 +402,23 @@ test("synthetic complete summary selects exactly one confirm and never sends", a
   t.diagnostic(JSON.stringify(s.evidence()));
 });
 
-for (const [question, branch] of [
-  ["請問幾位乘客", "party"],
-  ["要去哪裡", "dropoff"],
-  ["您要現在出發嗎", "timing"],
-  ["請問從哪上車", "pickup"],
-  ["從哪出發要去哪裡", "route"],
-  ["在哪個入口上車", "entrance"],
-  ["有特殊需求嗎", "needs"],
-  ["請問有行李嗎", "needs"],
-  ["您的聯絡電話", "contact"],
-  ["中山路上車對嗎", "correct"],
-  ["請確認", "repeat"],
-  ["請問天氣如何", "pardon"],
+for (const [label, question, branch] of [
+  ["party", "請問幾位乘客", "party"],
+  ["dropoff", "要去哪裡", "dropoff"],
+  ["timing", "您要現在出發嗎", "timing"],
+  ["pickup", "請問從哪上車", "pickup"],
+  ["route", "從哪出發要去哪裡", "route"],
+  ["entrance", "在哪個入口上車", "entrance"],
+  ["needs (special needs)", "有特殊需求嗎", "needs"],
+  ["needs (luggage)", "請問有行李嗎", "needs"],
+  ["contact", "您的聯絡電話", "contact"],
+  ["correct", "中山路上車對嗎", "correct"],
+  ["repeat", "請確認", "repeat"],
+  ["pardon", "請問天氣如何", "pardon"],
 ])
   test(
     "synthetic first follow-up routes to " +
-      branch +
+      label +
       " using only approved audio or missing_branch_audio",
     async (t) => {
       const s = await open(t, false);
