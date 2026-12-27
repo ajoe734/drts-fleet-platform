@@ -1,3 +1,4 @@
+import { createPublicKey, verify as verifySignature } from "node:crypto";
 import { constants } from "node:fs";
 import {
   lstat,
@@ -5,17 +6,69 @@ import {
   open,
   readdir,
   realpath,
+  rename,
   rm,
   writeFile,
 } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { verifyUploadSummary } from "../ci/upload-summary.mjs";
-import { digestBytes, LIVE, manifestSha256 } from "../evidence/format.mjs";
+import {
+  digestBytes,
+  LIVE,
+  manifestBytes,
+  manifestSha256,
+} from "../evidence/format.mjs";
 import { readBundle, verifyBundleArtifacts } from "../evidence/store.mjs";
 import { runReport } from "../../../unit/voice-audio-report/run-report.mjs";
 
+const PROOF_FIELDS = Object.freeze([
+  "pcap_sha256",
+  "ua_sha256",
+  "native_frames",
+  "worker_playout",
+  "api_observation",
+  "db_readback",
+  "dispatch_readback",
+]);
+
 function requireMatch(ok) {
   if (!ok) throw new Error("invalid_booking_archive");
+}
+
+// Keys are supplied by the trusted controller, NOT by the candidate, the
+// collector payload or the review receipt. Three different authorities must
+// attest to exactly the bytes being archived. An unsigned JSON boolean or a
+// caller-supplied callback cannot turn a missing observation into a pass.
+function authenticate(authorities, signatures, claims) {
+  requireMatch(
+    authorities &&
+      signatures &&
+      ["controller", "collector", "reviewer"].every(
+        (role) =>
+          typeof authorities[role] === "string" &&
+          typeof signatures[role] === "string" &&
+          /^[A-Za-z0-9+/]+={0,2}$/u.test(signatures[role]),
+      ),
+  );
+  const keys = ["controller", "collector", "reviewer"].map((role) => {
+    const key = createPublicKey(authorities[role]);
+    requireMatch(key.asymmetricKeyType === "ed25519");
+    return key.export({ type: "spki", format: "der" }).toString("hex");
+  });
+  requireMatch(new Set(keys).size === 3);
+  for (const role of ["controller", "collector", "reviewer"]) {
+    const signature = Buffer.from(signatures[role], "base64");
+    requireMatch(
+      signature.length === 64 &&
+        signature.toString("base64") === signatures[role] &&
+        verifySignature(
+          null,
+          manifestBytes(claims[role]),
+          authorities[role],
+          signature,
+        ),
+    );
+  }
 }
 
 async function privateDirectory(path) {
@@ -52,6 +105,10 @@ async function expectedFiles({
   binding,
   upload,
   artifacts,
+  proofBytes,
+  returnProof,
+  signatures,
+  authorities,
 }) {
   const { runSha256, pins, candidateSha } = control;
   requireMatch(
@@ -71,7 +128,13 @@ async function expectedFiles({
       cases[0].evidenceLabel === LIVE,
   );
   const { observed, correlation, endedAt } = cases[0].execution;
-  requireMatch(Date.parse(attemptedAt) >= Date.parse(endedAt));
+  requireMatch(
+    typeof attemptedAt === "string" &&
+      /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/u.test(attemptedAt) &&
+      Number.isFinite(Date.parse(attemptedAt)) &&
+      new Date(attemptedAt).toISOString() === attemptedAt &&
+      Date.parse(attemptedAt) >= Date.parse(endedAt),
+  );
   requireMatch(
     observed.db.receipts.length === 1 && observed.dispatch.length === 1,
   );
@@ -79,23 +142,150 @@ async function expectedFiles({
   const [dispatch] = observed.dispatch;
   requireMatch(
     receipt.receiptIdHash === dispatch.receiptIdHash &&
-      receipt.operationIdHash === dispatch.operationIdHash,
+      receipt.operationIdHash === dispatch.operationIdHash &&
+      receipt.entityIdHash === dispatch.orderIdHash &&
+      dispatch.source === "formal_dispatch" &&
+      observed.db.source === "formal_postgres_postgis" &&
+      observed.db.workerSessionIdHash === correlation.workerSessionIdHash &&
+      observed.sip.callIdHash === correlation.callIdHash &&
+      observed.ari.callIdHash === correlation.callIdHash &&
+      observed.worker.callIdHash === correlation.callIdHash &&
+      observed.worker.sessionIdHash === correlation.workerSessionIdHash &&
+      observed.media.callIdHash === correlation.callIdHash,
+  );
+  // DEV-35 only yields 'verified' after the native, PBX, UA, API and DB
+  // observations and independent recognition agree. Its diagnostic and
+  // simulation branches MUST NOT be promoted by the archive.
+  requireMatch(
+    returnProof?.status === "verified" &&
+      returnProof.statement === "order_created_dispatch_pending" &&
+      returnProof.caseResult === null &&
+      returnProof.livePasses === 0 &&
+      returnProof.evidence?.candidateSha === candidateSha &&
+      returnProof.evidence?.run_sha256 === binding.runIdSha256 &&
+      returnProof.evidence?.call_sha256 === binding.callSha256 &&
+      returnProof.evidence?.session_sha256 === binding.sessionSha256 &&
+      returnProof.evidence?.receipt_sha256 === binding.receiptIdSha256 &&
+      returnProof.evidence?.work_sha256 === binding.workSha256 &&
+      ["pending", "leased"].includes(
+        returnProof.evidence?.dispatch_at_speech,
+      ) &&
+      returnProof.evidence?.task_after_hangup === "pending_acceptance" &&
+      returnProof.evidence?.booking_status === "created" &&
+      [
+        "pcap_sha256",
+        "ua_sha256",
+        "caller_sha256",
+        "callee_sha256",
+        "connection_sha256",
+        "native_sha256",
+        "sent_sha256",
+        "result_sha256",
+        "receipt_event_sha256",
+        "dispatch_sha256",
+        "job_sha256",
+        "task_sha256",
+        "assignment_sha256",
+      ].every((field) => /^[a-f0-9]{64}$/u.test(returnProof.evidence[field])) &&
+      [
+        "api_ms",
+        "speech_start_ms",
+        "speech_end_ms",
+        "before_ms",
+        "after_ms",
+      ].every(
+        (field) =>
+          Number.isSafeInteger(returnProof.evidence[field]) &&
+          returnProof.evidence[field] >= 0,
+      ) &&
+      returnProof.evidence.speech_start_ms <
+        returnProof.evidence.speech_end_ms &&
+      returnProof.evidence.before_ms <= returnProof.evidence.after_ms,
   );
   requireMatch(
-    binding.callIdHash === correlation.callIdHash &&
-      binding.workerSessionIdHash === correlation.workerSessionIdHash,
+    binding.runIdHash === run.runIdHash &&
+      binding.callIdHash === correlation.callIdHash &&
+      binding.workerSessionIdHash === correlation.workerSessionIdHash &&
+      binding.receiptIdHash === receipt.receiptIdHash &&
+      binding.operationIdHash === receipt.operationIdHash &&
+      binding.orderIdHash === receipt.entityIdHash &&
+      binding.workIdHash === dispatch.outboxWorkIdHash &&
+      binding.runIdSha256 === digestBytes(Buffer.from(binding.runId)) &&
+      binding.callSha256 === digestBytes(Buffer.from(binding.callId)) &&
+      binding.sessionSha256 === digestBytes(Buffer.from(binding.sessionId)) &&
+      binding.receiptIdSha256 === digestBytes(Buffer.from(binding.receiptId)) &&
+      binding.workSha256 === digestBytes(Buffer.from(binding.workId)) &&
+      binding.runIdSha256 === returnProof.evidence.run_sha256 &&
+      binding.callSha256 === returnProof.evidence.call_sha256 &&
+      binding.sessionSha256 === returnProof.evidence.session_sha256,
   );
-  requireMatch(binding.reviewSha256 === manifestSha256(run.cases[0].review));
+  requireMatch(
+    run.cases[0].review?.verdict === "approved" &&
+      run.cases[0].review?.reviewedCaseSha256 === manifestSha256(cases[0]) &&
+      binding.reviewSha256 === manifestSha256(run.cases[0].review) &&
+      binding.semanticReviewsSha256 ===
+        manifestSha256(cases[0].semanticReviews) &&
+      binding.collectorIdHash === cases[0].execution.collectorIdHash,
+  );
   requireMatch(
     binding.receiptSha256 === manifestSha256(receipt) &&
       binding.dispatchSha256 === manifestSha256(dispatch),
   );
+  // Require a closed private set of the return-check inputs, not just the
+  // outcome it reports. The collector and reviewer both attest the exact
+  // original bytes. These files never enter the public upload or report map.
+  requireMatch(
+    proofBytes instanceof Map && proofBytes.size === PROOF_FIELDS.length,
+  );
+  const proofFiles = new Map();
+  const proofManifest = [];
+  for (const field of PROOF_FIELDS) {
+    const bytes = Map.prototype.get.call(proofBytes, field);
+    requireMatch(bytes instanceof Uint8Array && bytes.length > 0);
+    const sha256 = digestBytes(bytes);
+    if (field.endsWith("_sha256"))
+      requireMatch(sha256 === returnProof.evidence[field]);
+    const file = `${sha256}.proof`;
+    requireMatch(!proofFiles.has(file));
+    proofFiles.set(file, Buffer.from(bytes));
+    proofManifest.push({ field, sha256 });
+  }
+  const proofManifestSha256 = manifestSha256(proofManifest);
+  const claims = {
+    controller: {
+      control,
+      identity,
+      profile,
+      attemptedAt,
+      runSha256,
+      returnSha256: manifestSha256(returnProof),
+      proofManifestSha256,
+    },
+    collector: {
+      runSha256,
+      caseSha256: manifestSha256(cases[0]),
+      executionSha256: manifestSha256(cases[0].execution),
+      binding,
+      returnSha256: manifestSha256(returnProof),
+      proofManifestSha256,
+    },
+    reviewer: {
+      runSha256,
+      caseSha256: manifestSha256(cases[0]),
+      reviewSha256: binding.reviewSha256,
+      semanticReviewsSha256: binding.semanticReviewsSha256,
+      proofManifestSha256,
+    },
+  };
+  authenticate(authorities, signatures, claims);
   const verified = await verifyBundleArtifacts(bundle, pins, (uri) =>
-    artifacts.get(uri),
+    Map.prototype.get.call(artifacts, uri),
   );
   requireMatch(
     verified.runSha256 === runSha256 &&
-      verified.verifiedArtifactCount === artifacts.size,
+      verified.verifiedArtifactCount === artifacts.size &&
+      verified.scopeSha256 === pins.scopeSha256 &&
+      verified.planSha256 === pins.planSha256,
   );
   const summary = await verifyUploadSummary(
     control,
@@ -104,6 +294,7 @@ async function expectedFiles({
     upload,
   );
   requireMatch(summary.summaryVerified === true && summary.livePasses === 0);
+  requireMatch(proofFiles.size === PROOF_FIELDS.length);
   const index = {
     version: 1,
     audioAttempts: [
@@ -120,6 +311,10 @@ async function expectedFiles({
     index.artifacts.push({ immutable_ref, sha256, file });
   }
   index.artifacts.sort((a, b) => (a.sha256 < b.sha256 ? -1 : 1));
+  for (const [name, bytes] of proofFiles) {
+    requireMatch(!files.has(name));
+    files.set(name, bytes);
+  }
   files.set("index.json", Buffer.from(JSON.stringify(index)));
   return files;
 }
@@ -166,14 +361,13 @@ async function inspect(directory, files) {
   );
   requireMatch(
     scopes.length === 1 &&
-      scopes[0].fullyAccepted === false &&
       scopes[0].attempts.length === 1 &&
       scopes[0].attempts[0].artifactsVerified === true,
   );
   await compare(directory, files);
   return Object.freeze({
     archiveVerified: true,
-    artifactCount: files.size - 1,
+    artifactCount: files.size - 1 - PROOF_FIELDS.length,
     indexSha256: digestBytes(files.get("index.json")),
     liveAuthorized: false,
     livePasses: 0,
@@ -181,30 +375,59 @@ async function inspect(directory, files) {
 }
 
 // Only a private transport check. DEV-35 and release authorization remain separate.
-export async function verifyBookingArchive(directory, source) {
+export async function verifyBookingArchive(directory, source, trustedKeys) {
   try {
-    return await inspect(directory, await expectedFiles(privateSource(source)));
+    return await inspect(
+      directory,
+      await expectedFiles({
+        ...privateSource(source),
+        authorities: structuredClone(trustedKeys),
+      }),
+    );
   } catch {
     throw new Error("invalid_booking_archive");
   }
 }
 
-export async function stageBookingArchive(parent, source) {
+export async function stageBookingArchive(parent, source, trustedKeys) {
   let directory;
+  let published;
   try {
-    const files = await expectedFiles(privateSource(source));
+    const files = await expectedFiles({
+      ...privateSource(source),
+      authorities: structuredClone(trustedKeys),
+    });
     await privateDirectory(parent);
-    directory = await mkdtemp(join(parent, "booking-"));
+    // One private published result per run. Retrying an identical submission
+    // rechecks the bytes and the formal report; a different attempt cannot
+    // overwrite or count the same run a second time.
+    const destination = join(parent, `booking-${source.control.runSha256}`);
+    try {
+      await lstat(destination);
+      return Object.freeze({
+        directory: destination,
+        ...(await inspect(destination, files)),
+      });
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+    directory = await mkdtemp(join(parent, ".booking-staging-"));
     for (const [name, bytes] of files)
       await writeFile(join(directory, name), bytes, {
         flag: "wx",
         mode: 0o600,
       });
-    return Object.freeze({ directory, ...(await inspect(directory, files)) });
+    await inspect(directory, files);
+    await rename(directory, destination);
+    directory = undefined;
+    published = destination;
+    const result = await inspect(destination, files);
+    published = undefined;
+    return Object.freeze({ directory: destination, ...result });
   } catch {
-    if (directory) {
+    if (directory || published) {
       try {
-        await rm(directory, { recursive: true, force: true });
+        await rm(directory ?? published, { recursive: true, force: true });
       } catch {
         throw new Error("booking_archive_cleanup_failed");
       }
