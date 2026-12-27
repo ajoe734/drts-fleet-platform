@@ -11,6 +11,7 @@ import type {
   DispatchTraceLogRecord,
   DriverRatingSummary,
   DriverTaskRecord,
+  IdempotencyExecutionResult,
   ConsumerNotificationOutboxRecord,
   OwnedOrderRecord,
   ReferralPassengerFareQuoteRecord,
@@ -24,6 +25,12 @@ import type {
 
 import { ApiRequestError } from "../../common/api-envelope";
 import { DatabaseService } from "../../common/db";
+import {
+  executeWithIdempotency,
+  type ExecuteIdempotentOptions,
+  IdempotencyRepository,
+} from "../../common/idempotency";
+import { IDEMPOTENCY_IN_PROGRESS } from "@drts/contracts";
 import { MultiTaxiRepository } from "../multi-taxi/multi-taxi.repository";
 
 /** Internal list owner, derived from the same verified identity as single GET. */
@@ -334,6 +341,57 @@ export class OwnedMobilityRepository {
 
   findBookedPassengerQuote(order: OwnedOrderRecord) {
     return this.multiTaxiRepository.findBookedPassengerQuote(order);
+  }
+
+  /** The receipt and order must share this DatabaseService's transaction.
+   * A nested order workflow then uses a savepoint on the same connection. */
+  async createPassengerOrderWithReceipt(
+    request: ExecuteIdempotentOptions<OwnedOrderRecord>,
+  ) {
+    const db = this.databaseService!;
+    const receipts = new IdempotencyRepository(db);
+    const key = request.idempotencyKey?.trim();
+    let prepared: IdempotencyExecutionResult<OwnedOrderRecord> | undefined;
+    try {
+      return await db.withTransaction(async (tx) => {
+        if (key) {
+          // A processing row is not visible until commit. Preserve the immediate
+          // in-progress response while still letting completed replays through.
+          const { rows } = await tx.query<{ acquired: boolean }>(
+            "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0)) AS acquired",
+            [`${request.scope}:${key}`],
+          );
+          if (
+            !rows[0]?.acquired &&
+            !(await receipts.findByKey(request.scope, key))
+          ) {
+            throw new ApiRequestError(
+              409,
+              IDEMPOTENCY_IN_PROGRESS,
+              "A concurrent request with the same Idempotency-Key is currently being processed.",
+              { scope: request.scope, idempotencyKey: key },
+              true,
+            );
+          }
+        }
+        prepared = await executeWithIdempotency(receipts, request);
+        return prepared;
+      });
+    } catch (error) {
+      // If COMMIT succeeded but its acknowledgement was lost, only flush
+      // effects for this transaction's exact order, never a different writer.
+      if (key && prepared && !prepared.isReplay) {
+        const stored = await receipts.findByKey(request.scope, key);
+        if (
+          stored?.status === "completed" &&
+          (stored.responseBody as OwnedOrderRecord | null)?.orderId ===
+            prepared.data.orderId
+        ) {
+          return prepared;
+        }
+      }
+      throw error;
+    }
   }
 
   async findOrderById(orderId: string): Promise<OwnedOrderRecord | null> {
@@ -1111,7 +1169,9 @@ export class OwnedMobilityRepository {
     const resourceScopeId = params.resourceScopeId?.trim() || null;
     const createdSince =
       params.createdSince ??
-      new Date(Date.now() - DEFAULT_HISTORICAL_ORDER_LOOKBACK_DAYS * 86_400_000);
+      new Date(
+        Date.now() - DEFAULT_HISTORICAL_ORDER_LOOKBACK_DAYS * 86_400_000,
+      );
     const limit = Math.max(
       1,
       Math.min(

@@ -188,14 +188,16 @@ describe("POST /api/orders on independent PostgreSQL pools", () => {
     let dropped = false;
     a.pool.once("acquire", (client) => {
       const send = client.query.bind(client);
-      client.query = ((sql: string, args?: unknown[]) => {
-        const result = send(sql, args);
-        if (sql !== "COMMIT" || dropped) return result;
-        return result.then(() => {
-          dropped = true;
-          throw new Error("Simulated lost COMMIT acknowledgement");
-        });
-      }) as typeof client.query;
+      client.query = new Proxy(send, {
+        apply(target, self, args) {
+          const result = Reflect.apply(target, self, args);
+          if (args[0] !== "COMMIT" || dropped) return result;
+          return result.then(() => {
+            dropped = true;
+            throw new Error("Simulated lost COMMIT acknowledgement");
+          });
+        },
+      });
     });
     const first = await create(a);
     expect(dropped).toBe(true);

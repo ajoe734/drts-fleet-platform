@@ -191,6 +191,7 @@ import { GeoService } from "../geo/geo.service";
 import { ApiRequestError } from "../../common/api-envelope";
 import type { BootstrapRequestIdentity } from "../../common/auth";
 import {
+  type ExecuteIdempotentOptions,
   IdempotencyRepository,
   IdempotencyService,
 } from "../../common/idempotency";
@@ -1063,9 +1064,10 @@ export class OwnedMobilityService
     options?: { required?: boolean },
   ): Promise<OwnedOrderRecord> {
     const scope = "orders:passenger_create";
-    const idempotencyService = this.getIdempotencyService();
-
-    const result = await idempotencyService.execute<OwnedOrderRecord>({
+    const repository = this.ownedMobilityRepository;
+    const afterCommit: Array<() => void> | undefined =
+      resolvedKey && repository?.isEnabled() ? [] : undefined;
+    const request: ExecuteIdempotentOptions<OwnedOrderRecord> = {
       scope,
       idempotencyKey: resolvedKey,
       tenantId: null,
@@ -1082,14 +1084,20 @@ export class OwnedMobilityService
           identity,
           requestId,
           runtimeProfileCodeHeader,
+          afterCommit,
         );
         return {
           data: order,
           statusCode: 201,
         };
       },
-    });
+    };
 
+    const result =
+      afterCommit && repository
+        ? await repository.createPassengerOrderWithReceipt(request)
+        : await this.getIdempotencyService().execute(request);
+    for (const effect of afterCommit ?? []) effect();
     return result.data;
   }
 
@@ -1098,6 +1106,7 @@ export class OwnedMobilityService
     identity?: BootstrapRequestIdentity | null,
     requestId?: string,
     runtimeProfileCodeHeader?: string,
+    afterCommit?: Array<() => void>,
   ): MaybePromise<OwnedOrderRecord> {
     this.assertRuntimeProfileAllowances(command, runtimeProfileCodeHeader);
     this.assertAddress(command.pickup?.address, "pickup.address");
@@ -1194,6 +1203,7 @@ export class OwnedMobilityService
         surface: "passenger_entry",
       },
       requestId,
+      afterCommit ? { reason: "booking_creation", afterCommit } : undefined,
     );
     const traceLog = this.buildTraceLog(
       order.orderId,
@@ -1236,7 +1246,11 @@ export class OwnedMobilityService
         },
         "create_passenger_order",
         { atomic: true },
-      ).then(completeCreation);
+      ).then(() => {
+        if (!afterCommit) return completeCreation();
+        afterCommit.push(completeCreation);
+        return this.cloneOrder(order);
+      });
     }
     return completeCreation();
   }
@@ -18549,6 +18563,7 @@ export class OwnedMobilityService
       reason: OwnedOrderSpatialAuditReason;
       previousSnapshot?: OwnedOrderSpatialAuditSnapshot | null;
       deferAudit?: boolean;
+      afterCommit?: Array<() => void>;
     },
   ): void {
     const evaluationAt =
@@ -18568,8 +18583,18 @@ export class OwnedMobilityService
       options?.previousSnapshot,
       evaluationAt,
     );
-    if (!options?.deferAudit)
-      this.recordSpatialAuditSnapshot(order, context, requestId);
+    if (!options?.deferAudit) {
+      const audit = () =>
+        this.recordSpatialAuditSnapshot(order, context, requestId);
+      if (
+        options?.afterCommit &&
+        resolution.evaluation?.decision !== "not_serviceable"
+      ) {
+        options.afterCommit.push(audit);
+      } else {
+        audit();
+      }
+    }
 
     const { evaluation, missingItems } = resolution;
     if (missingItems.length > 0) {
