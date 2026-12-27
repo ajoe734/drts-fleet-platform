@@ -5,7 +5,7 @@
  * Calls are created by the formal PBX admission and ended by the formal
  * hangup services. The operator's view is read through `CallcenterService`,
  * as the callcenter page does. The PBX, the recorder and its object storage
- * are simulated. Nothing here changes a call's status by SQL. Two cases of the
+ * are simulated. Nothing here changes a call's status by SQL. Some cases of the
  * recovery delete queued work or reset `recording_state`, as old data has it.
  *
  * Needs `UV_BOOKING_TEST_DATABASE_URL`; a skipped run is not evidence.
@@ -260,7 +260,8 @@ describe.skipIf(!connectionString)(
              (SELECT count(*)::int FROM voice.handoff h
                 WHERE h.voice_session_id = s.voice_session_id) AS handoffs,
              (SELECT array_agg(w.work_type ORDER BY w.work_type) FROM voice.work_item w
-                WHERE w.voice_session_id = s.voice_session_id) AS work
+                WHERE w.voice_session_id = s.voice_session_id
+                   OR w.dedupe_key = 'finalize_recording:call:' || s.call_id) AS work
            FROM voice.session s JOIN crm.phase1_call_sessions c ON c.call_id = s.call_id
            WHERE s.voice_session_id = $1`,
           [call.voiceSessionId],
@@ -374,15 +375,18 @@ describe.skipIf(!connectionString)(
         },
       );
 
-    /** The status of each `finalize_recording` work of this call. */
-    const finalizers = async (call: Call) =>
+    /** The status of each `finalize_recording` work of this call, under the
+     * key of its voice session (`ai`) or of its callcenter record (`call`). */
+    const finalizers = async (call: Pick<Call, "callId">) =>
       (
-        await pg.pool.query<{ status: string }>(
-          `SELECT status FROM voice.work_item
-           WHERE voice_session_id = $1 AND work_type = 'finalize_recording'`,
-          [call.voiceSessionId],
+        await pg.pool.query<{ work: string }>(
+          `SELECT split_part(dedupe_key, ':', 2) || ' ' || status AS work
+           FROM voice.work_item
+           WHERE work_type = 'finalize_recording' AND payload_ref::jsonb->>'callId' = $1
+           ORDER BY dedupe_key`,
+          [call.callId],
         )
-      ).rows.map(({ status }) => status);
+      ).rows.map(({ work }) => work);
 
     it("closes a call that ended without a handoff, and leaves the recording to the recorder", async () => {
       const call = await admit();
@@ -737,14 +741,22 @@ describe.skipIf(!connectionString)(
 
     describe("the recovery of recordings that were never queued", () => {
       const recover = () => pg.sessionService.recoverPendingRecordingSessions();
+      const recoverCalls = async () =>
+        (await callcenter.recoverPendingRecordingCalls()).enqueued;
       /** As an older deployment left it: closed, and nothing queued. */
-      const loseWork = (call: Call) =>
+      const loseWork = (call: Pick<Call, "callId">) =>
         pg.pool.query(
-          "DELETE FROM voice.work_item WHERE voice_session_id = $1 AND work_type = 'finalize_recording'",
-          [call.voiceSessionId],
+          `DELETE FROM voice.work_item
+           WHERE work_type = 'finalize_recording' AND payload_ref::jsonb->>'callId' = $1`,
+          [call.callId],
         );
       // Other cases leave calls behind. Queue what is theirs first.
-      beforeEach(async () => void (await recover()));
+      beforeEach(async () => {
+        await recover();
+        await recoverCalls();
+      });
+      // The callcenter leaves every recording of a voice session alone.
+      afterEach(async () => expect(await recoverCalls()).toBe(0));
 
       it("queues nothing for an ordinary hangup of a call without a recording", async () => {
         const call = await admit();
@@ -769,29 +781,81 @@ describe.skipIf(!connectionString)(
         while (await run()); // What earlier cases left.
 
         await expect(recover()).resolves.toMatchObject({ enqueued: 0 });
+        expect(await recoverCalls()).toBe(0);
         expect(await run()).toBeNull();
         expect(await finalizers(call)).toEqual([]);
 
         const { recordingId } = await closeRecording(call);
-        expect(await finalizers(call)).toEqual(["pending"]);
+        expect(await finalizers(call)).toEqual(["ai pending"]);
         await expect(recover()).resolves.toMatchObject({ enqueued: 0 });
+        expect(await recoverCalls()).toBe(0);
         expect(await run()).toMatchObject({
           success: true,
           result: { callId: call.callId },
         });
-        expect(await finalizers(call)).toEqual(["completed"]);
+        expect(await finalizers(call)).toEqual(["ai completed"]);
+        // A callback saves the call again, without the mark that the runner
+        // left on its recording.
+        const { callbackTaskId } = await callcenter.createCallbackTaskForWrite(
+          call.callId,
+          { dueAt: call.at(600_000), note: "synthetic" },
+        );
+        expect((await stored(call)).crm.record).toMatchObject({
+          recordingId,
+          recordingState: "ready",
+        });
         await expect(recover()).resolves.toMatchObject({ enqueued: 0 });
+        expect(await recoverCalls()).toBe(0);
         expect(await run()).toBeNull();
+        expect(await finalizers(call)).toEqual(["ai completed"]);
 
         const { view, row } = await expectEnded(call, call.hangup.occurredAt);
         expect(view).toMatchObject({
           linkedOrderId: orderId,
           recordingId,
           recordingState: "ready",
+          callbackTask: { callbackTaskId, status: "pending" },
         });
         expect(
           row.work?.filter((type) => type === "request_dispatch"),
         ).toHaveLength(1);
+      });
+
+      it("queues nothing for a recording that was attached before the hangup", async () => {
+        const call = await admit();
+        expect(await recoverCalls()).toBe(0);
+        const recordingId = `attached-${call.callId}`;
+        await callcenter.attachRecordingCallbackForWrite(call.callId, {
+          recordingId,
+        });
+        await pg.handoffService.closePbxHandoffCarrier(call.hangup);
+        await expect(recover()).resolves.toMatchObject({ enqueued: 0 });
+        expect(await recoverCalls()).toBe(0);
+        expect(await finalizers(call)).toEqual([]);
+        const { view } = await expectEnded(call, call.hangup.occurredAt);
+        expect(view).toMatchObject({ recordingId, recordingState: "ready" });
+      });
+
+      it("still queues, once, what only the callcenter waits for", async () => {
+        const human = await callcenter.openCallSessionForWrite({
+          callType: "booking",
+          callerPhone,
+          agentId,
+        });
+        await callcenter.closeCallSessionForWrite(human.callId);
+        // An agent of an AI call asks for a recording that no recorder of the
+        // voice session will report.
+        const taken = await admit();
+        await pg.handoffService.closePbxHandoffCarrier(taken.hangup);
+        await callcenter.markRecordingPendingForWrite(taken.callId);
+        for (const call of [human, taken]) {
+          expect(await finalizers(call)).toEqual(["call pending"]);
+          await loseWork(call);
+        }
+        await expect(recover()).resolves.toMatchObject({ enqueued: 0 });
+        expect(await recoverCalls()).toBe(2);
+        for (const call of [human, taken])
+          expect(await finalizers(call)).toEqual(["call pending"]);
       });
 
       it("queues a recording that has ended but whose work is missing", async () => {
@@ -799,8 +863,9 @@ describe.skipIf(!connectionString)(
         await pg.handoffService.closePbxHandoffCarrier(call.hangup);
         await closeRecording(call);
         await loseWork(call);
+        expect(await recoverCalls()).toBe(0);
         await expect(recover()).resolves.toEqual({ scanned: 1, enqueued: 1 });
-        expect(await finalizers(call)).toEqual(["pending"]);
+        expect(await finalizers(call)).toEqual(["ai pending"]);
       });
 
       it.each([
@@ -847,10 +912,11 @@ describe.skipIf(!connectionString)(
       ] as const)("still queues the lost work of %s, once", async (_, end) => {
         const call = await admit();
         await end(call);
-        expect(await finalizers(call)).toEqual(["pending"]);
+        expect(await finalizers(call)).toEqual(["ai pending"]);
         await loseWork(call);
+        expect(await recoverCalls()).toBe(0);
         await expect(recover()).resolves.toEqual({ scanned: 1, enqueued: 1 });
-        expect(await finalizers(call)).toEqual(["pending"]);
+        expect(await finalizers(call)).toEqual(["ai pending"]);
         await expect(recover()).resolves.toEqual({ scanned: 0, enqueued: 0 });
       });
     });
