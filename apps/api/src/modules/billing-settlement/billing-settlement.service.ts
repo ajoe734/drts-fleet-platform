@@ -155,6 +155,36 @@ type ReimbursementBatchCommandContext = {
   ) => Promise<RemittanceProofPaymentReceipt>;
 };
 
+// Date.parse accepts non-ISO text and normalizes dates such as February 30.
+function isCompletionTime(value: string) {
+  if (
+    typeof value !== "string" ||
+    value.startsWith("0000-") ||
+    !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:[.]\d+)?(?:Z|[+-](?:0\d|1[0-5]):?[0-5]\d)$/.test(
+      value,
+    ) ||
+    !Number.isFinite(Date.parse(value))
+  )
+    return false;
+  const day = value.slice(0, 10);
+  return new Date(day).toISOString().slice(0, 10) === day;
+}
+
+function completionMonth(at: string) {
+  return new Date(at).toISOString().slice(0, 7);
+}
+
+function compareCompletedTrips(
+  left: BillingSettlementTripRecord,
+  right: BillingSettlementTripRecord,
+) {
+  return (
+    Date.parse(right.completedAt) - Date.parse(left.completedAt) ||
+    left.orderId.localeCompare(right.orderId) ||
+    left.settlementId.localeCompare(right.settlementId)
+  );
+}
+
 const DEMO_TENANT_ID = "tenant-demo-001";
 const DEFAULT_CURRENCY = PLATFORM_CURRENCY;
 const LIVE_SETTLEMENT_PRICING_VERSION = "tenant-pricing-live";
@@ -199,6 +229,7 @@ export type MultiTaxiPaymentExceptionView = {
 };
 
 export type BillingSettlementTripRecord = {
+  referralAttributed?: boolean;
   settlementId: string;
   tenantId: string;
   driverId: string;
@@ -1321,13 +1352,22 @@ export class BillingSettlementService implements OnModuleInit {
       !event.orderId ||
       event.serviceBucket !== "business_dispatch" ||
       !event.businessDispatchSubtype ||
-      Number.isNaN(new Date(event.completedAt).getTime())
+      !isCompletionTime(event.completedAt)
     ) {
       return;
     }
 
+    const referralAttributed = Boolean(
+      event.businessDispatchSubtype === "enterprise_dispatch" &&
+      (event.orderSource === "portal" || event.orderSource === "api") &&
+      event.partnerId &&
+      event.partnerEntrySlug &&
+      this.billingSettlementRepository?.isEnabled() &&
+      (await this.billingSettlementRepository.hasReferralBooking(event)),
+    );
     this.liveSettlementTrips.set(event.orderId, {
       ...event,
+      referralAttributed,
       grossEarning: { ...event.grossEarning },
     });
     if (event.sandboxFulfillmentSegments?.length) {
@@ -4418,7 +4458,7 @@ export class BillingSettlementService implements OnModuleInit {
         trip.tenantId === tenantId &&
         this.isCardBenefitSettlementTrip(trip)
       ) {
-        months.add(this.toPeriodMonth(trip.completedAt));
+        months.add(completionMonth(trip.completedAt));
       }
     }
     for (const trip of this.liveSettlementTrips.values()) {
@@ -4426,7 +4466,7 @@ export class BillingSettlementService implements OnModuleInit {
         trip.tenantId === tenantId &&
         this.isCardBenefitSettlementTrip(trip)
       ) {
-        months.add(this.toPeriodMonth(trip.completedAt));
+        months.add(completionMonth(trip.completedAt));
       }
     }
     // Live repository periods can exist without any matching seed trip; union
@@ -5010,12 +5050,7 @@ export class BillingSettlementService implements OnModuleInit {
       )
     )
       .filter((trip) => this.isCardBenefitSettlementTrip(trip))
-      .sort(
-        (left, right) =>
-          right.completedAt.localeCompare(left.completedAt) ||
-          left.orderId.localeCompare(right.orderId) ||
-          left.settlementId.localeCompare(right.settlementId),
-      );
+      .sort(compareCompletedTrips);
     const disputesByOrderId = await this.listTenantSettlementDisputesByOrderId(
       tenantId,
       { requireAuthoritativeRead: true },
@@ -5246,7 +5281,7 @@ export class BillingSettlementService implements OnModuleInit {
     const context = await this.loadReferralRateContext(partnerEntrySlug);
     const months = new Set(
       (await this.listReferralTrips(partnerEntrySlug, context)).map((trip) =>
-        this.toPeriodMonth(trip.completedAt),
+        completionMonth(trip.completedAt),
       ),
     );
     if (context.entry && this.billingSettlementRepository?.isEnabled()) {
@@ -5323,6 +5358,7 @@ export class BillingSettlementService implements OnModuleInit {
       );
     });
 
+    trips.sort(compareCompletedTrips);
     const lines = trips.map((trip) =>
       this.createReferralStatementLine(trip, rules),
     );
@@ -5478,12 +5514,7 @@ export class BillingSettlementService implements OnModuleInit {
       tripMap.set(trip.orderId, trip);
     }
 
-    return [...tripMap.values()].sort(
-      (left, right) =>
-        right.completedAt.localeCompare(left.completedAt) ||
-        left.orderId.localeCompare(right.orderId) ||
-        left.settlementId.localeCompare(right.settlementId),
-    );
+    return [...tripMap.values()].sort(compareCompletedTrips);
   }
 
   private async listDriverStatementTripsInPeriod(
@@ -5493,7 +5524,7 @@ export class BillingSettlementService implements OnModuleInit {
     const { periodStart, periodEnd } = this.getPeriodMonthRange(periodMonth);
     const seededTrips = this.settlementTrips.filter(
       (trip) =>
-        this.toPeriodMonth(trip.completedAt) === periodMonth &&
+        completionMonth(trip.completedAt) === periodMonth &&
         (!driverId || trip.driverId === driverId),
     );
     const liveTrips = await this.listLiveDriverStatementTripsInPeriod(
@@ -5510,8 +5541,10 @@ export class BillingSettlementService implements OnModuleInit {
       tripMap.set(trip.orderId, trip);
     }
 
-    return [...tripMap.values()].sort((left, right) =>
-      right.completedAt.localeCompare(left.completedAt),
+    // Equal instants keep the existing order of the driver's reimbursement lines.
+    return [...tripMap.values()].sort(
+      (left, right) =>
+        Date.parse(right.completedAt) - Date.parse(left.completedAt),
     );
   }
 
@@ -5662,13 +5695,13 @@ export class BillingSettlementService implements OnModuleInit {
 
     const seededMonths = this.settlementTrips
       .filter((trip) => trip.tenantId === tenantId)
-      .map((trip) => this.toPeriodMonth(trip.completedAt));
+      .map((trip) => completionMonth(trip.completedAt));
     const invoiceMonths = this.tenantInvoices
       .filter((invoice) => invoice.tenantId === tenantId)
       .map((invoice) => this.toPeriodMonth(invoice.periodStart));
     const liveMonths = [...this.liveSettlementTrips.values()]
       .filter((trip) => trip.tenantId === tenantId)
-      .map((trip) => this.toPeriodMonth(trip.completedAt));
+      .map((trip) => completionMonth(trip.completedAt));
 
     const latestPeriodMonth = [...seededMonths, ...invoiceMonths, ...liveMonths]
       .sort()
@@ -5771,6 +5804,7 @@ export class BillingSettlementService implements OnModuleInit {
 
     return {
       settlementId: `settlement-live-${trip.orderId}`,
+      referralAttributed: trip.referralAttributed === true,
       tenantId: trip.tenantId,
       driverId: trip.driverId,
       orderId: trip.orderId,
@@ -6201,7 +6235,10 @@ export class BillingSettlementService implements OnModuleInit {
   private getSettlementChannelKey(
     trip: Pick<
       BillingSettlementTripRecord,
-      "businessDispatchSubtype" | "orderSource" | "partnerId"
+      | "businessDispatchSubtype"
+      | "orderSource"
+      | "partnerId"
+      | "referralAttributed"
     >,
   ) {
     return settlementChannelKeyForTrip(trip);

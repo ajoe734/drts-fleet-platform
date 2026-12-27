@@ -567,12 +567,13 @@ function mapAuditEntity(record: AuditLogRecord) {
   };
 }
 
-// The scoped contract endpoint uses snake_case JSON (including nested records).
-// Normalize keys only at this read boundary; keep values such as SLA metric
-// enums, nulls and zero measurements intact and accept existing camelCase data.
-function normalizeContractKeys(value: unknown): unknown {
+// The scoped contract and order endpoints use snake_case JSON (including nested
+// records). Normalize keys only at this read boundary; keep values such as SLA
+// metric enums, nulls and zero measurements intact and accept existing
+// camelCase data.
+function normalizeWireKeys(value: unknown): unknown {
   if (Array.isArray(value)) {
-    return value.map(normalizeContractKeys);
+    return value.map(normalizeWireKeys);
   }
   if (value !== null && typeof value === "object") {
     return Object.fromEntries(
@@ -580,7 +581,7 @@ function normalizeContractKeys(value: unknown): unknown {
         key.replace(/_([a-z])/g, (_match, letter: string) =>
           letter.toUpperCase(),
         ),
-        normalizeContractKeys(nested),
+        normalizeWireKeys(nested),
       ]),
     );
   }
@@ -618,7 +619,7 @@ async function loadCoreBankData(
       actorId,
       role,
     ),
-    bankApiGetList<OwnedOrderRecord>(
+    bankApiGetList<unknown>(
       "api/tenant/orders?serviceProduct=credit_card_airport_transfer",
       tenantId,
       actorId,
@@ -653,12 +654,17 @@ async function loadCoreBankData(
   const programs =
     programsResult.status === "fulfilled" ? programsResult.value : [];
   const usage = usageResult.status === "fulfilled" ? usageResult.value : [];
-  const orders = ordersResult.status === "fulfilled" ? ordersResult.value : [];
+  const orders =
+    ordersResult.status === "fulfilled"
+      ? ordersResult.value.map(
+          (record) => normalizeWireKeys(record) as OwnedOrderRecord,
+        )
+      : [];
   const contracts =
     contractsResult.status === "fulfilled"
       ? contractsResult.value.map(
           (record) =>
-            normalizeContractKeys(record) as IssuerContractStatusRecord,
+            normalizeWireKeys(record) as IssuerContractStatusRecord,
         )
       : [];
   const statements =
@@ -678,6 +684,10 @@ async function loadCoreBankData(
     statements,
     audit,
     degradedMessage,
+    usageAvailable: usageResult.status === "fulfilled",
+    ordersAvailable: ordersResult.status === "fulfilled",
+    contractsAvailable: contractsResult.status === "fulfilled",
+    statementsAvailable: statementsResult.status === "fulfilled",
   };
 }
 
@@ -1093,6 +1103,9 @@ export async function loadBankAuditData(
   }
 }
 
+// A failed source leaves its list empty, exactly like a successful empty
+// answer. The *Available flags tell the two apart, so the home page never has
+// to present an unknown figure as a measured zero.
 export async function loadBankHomeSnapshot(
   tenantId: string,
   role: BankConsoleRole,
@@ -1101,10 +1114,14 @@ export async function loadBankHomeSnapshot(
     period: string;
     todayLabel: string;
     orders: BookingListItem[];
+    ordersAvailable: boolean;
     tallies: BankHomeOrderTallies;
     usage: TenantProgramUsageRecord[];
+    usageAvailable: boolean;
     contracts: IssuerContractStatusRecord[];
+    contractsAvailable: boolean;
     statements: BankStatement[];
+    statementsAvailable: boolean;
   }>
 > {
   const todayLabel = getTaipeiDateString();
@@ -1159,10 +1176,14 @@ export async function loadBankHomeSnapshot(
         period,
         todayLabel,
         orders: effectiveOrders,
+        ordersAvailable: core.ordersAvailable,
         tallies,
         usage: effectiveUsage,
+        usageAvailable: core.usageAvailable,
         contracts: effectiveContracts,
+        contractsAvailable: core.contractsAvailable,
         statements: effectiveStatements,
+        statementsAvailable: core.statementsAvailable,
       },
       degradedMessage: core.degradedMessage,
     };
@@ -1172,10 +1193,14 @@ export async function loadBankHomeSnapshot(
         period: currentPeriod,
         todayLabel,
         orders: [],
+        ordersAvailable: false,
         tallies: { total: 0, reserved: 0, live: 0, completed: 0, cancelled: 0 },
         usage: [],
+        usageAvailable: false,
         contracts: [],
+        contractsAvailable: false,
         statements: [],
+        statementsAvailable: false,
       },
       degradedMessage:
         error instanceof Error ? error.message : "Failed to load home data.",

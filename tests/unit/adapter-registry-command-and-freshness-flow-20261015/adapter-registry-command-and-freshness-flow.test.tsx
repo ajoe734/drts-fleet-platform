@@ -1344,4 +1344,379 @@ describe(
       noDbService.getPlatformAdapter("nodb-demo-adapter")?.config.isEnabled,
     ).toBe(false);
   });
+
+  it("C105-ADAPTER-EXPIRY-READBACK-20261227: aligns banner and card credential expiry readback across ok -> warning -> expired and 503 recovery while preserving independent healthStatus", async () => {
+    vi.useFakeTimers();
+    const t0 = "2026-09-02T00:00:00.000Z";
+    vi.setSystemTime(Date.parse(t0));
+
+    const harness = createAdapterRegistryWireHarness();
+    await harness.platformAdminService.onModuleInit();
+    vi.stubGlobal("fetch", harness.fetchImpl);
+    activeClient = new ApiClient({ baseUrl: "http://localhost" });
+
+    const Page = loadAdapterRegistryPage();
+    const settle = async () => {
+      await act(async () => {
+        for (let i = 0; i < 12; i += 1) {
+          await Promise.resolve();
+        }
+      });
+    };
+    const tickTo = async (iso: string) => {
+      const listGetsBefore = harness.requests.filter(
+        (req) =>
+          req.method === "GET" && req.path === "/api/platform-admin/adapters",
+      ).length;
+      vi.setSystemTime(Date.parse(iso) - 30_000);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      await settle();
+      expect(
+        harness.requests.filter(
+          (req) =>
+            req.method === "GET" && req.path === "/api/platform-admin/adapters",
+        ).length,
+      ).toBe(listGetsBefore + 1);
+    };
+
+    // 1. Initial load 503 failure shows unavailable without fixed fallback copy
+    harness.failNextList({
+      status: 503,
+      code: "ADAPTER_REGISTRY_UNAVAILABLE",
+      message: "Temporary registry outage",
+    });
+    let view = render(<Page />);
+    await settle();
+    expect(screen.getByText(tt("adapterRegistry.unavailable"))).toBeTruthy();
+    expect(screen.queryAllByTestId("adapter-expiry-state")).toHaveLength(0);
+    expect(document.body.textContent).not.toMatch(/6 天後到期|2026-05-31/);
+    view.unmount();
+
+    // 2. Remount at 2026-09-02T00:00:00Z (cityride-forwarder is ok, owned-dispatch is unknown, grab_taiwan is NOT_CONFIGURED/DEGRADED)
+    view = render(<Page />);
+    await settle();
+
+    const cityCard = () => screen.getByTestId("adapter-card-cityride-forwarder");
+    const ownedCard = () => screen.getByTestId("adapter-card-owned-dispatch");
+    const grabCard = () => screen.getByTestId("adapter-card-grab_taiwan");
+    const attentionBanner = () =>
+      screen.getByTestId("adapter-attention-banner");
+
+    expect(
+      within(cityCard()).getByTestId("adapter-expiry-state").textContent,
+    ).toBe("Ok");
+    expect(
+      within(cityCard()).getByTestId("adapter-credential-expiry-pill")
+        .textContent,
+    ).toBe("Ok");
+    expect(
+      within(cityCard()).getByTestId("adapter-expiry-evaluated-at").textContent,
+    ).toContain("2026-09-02T00:00:00.000Z");
+    expect(cityCard().textContent).toContain("2026-09-17T00:00:00.000Z");
+    expect(cityCard().textContent).toContain("健康");
+    expect(cityCard().textContent).toContain("2026-09-10T08:00:00.000Z");
+    expect(cityCard().textContent).not.toMatch(/\bVALID\b/i);
+
+    expect(
+      within(ownedCard()).getByTestId("adapter-expiry-state").textContent,
+    ).toBe("未知");
+    expect(
+      within(ownedCard()).getByTestId("adapter-credential-expiry-pill")
+        .textContent,
+    ).toBe("未知");
+    expect(ownedCard().textContent).toContain("健康");
+    expect(ownedCard().textContent).toContain("2026-09-10T08:00:00.000Z");
+    expect(ownedCard().textContent).not.toMatch(/\bVALID\b/i);
+
+    expect(
+      within(grabCard()).getByTestId("adapter-expiry-state").textContent,
+    ).toBe("未知");
+    expect(
+      within(grabCard()).getByTestId("adapter-credential-expiry-pill")
+        .textContent,
+    ).toBe("未知");
+    expect(
+      within(grabCard()).getByTestId("adapter-registry-credential-status-pill")
+        .textContent,
+    ).toBe("平台轉接器登錄 (紀錄) · 憑證狀態: NOT CONFIGURED");
+    expect(grabCard().textContent).toContain("降級");
+
+    expect(attentionBanner().textContent).toContain(
+      "Grab Taiwan (Stub) 目前憑證狀態為 未知，健康狀態為 降級。",
+    );
+    expect(attentionBanner().textContent).toContain(
+      "評估時間: 2026-09-02T00:00:00.000Z",
+    );
+    expect(attentionBanner().textContent).toContain(
+      "| 平台轉接器登錄 (紀錄) · 憑證狀態: NOT CONFIGURED",
+    );
+    expect(attentionBanner().textContent).not.toContain(
+      "未知 (not configured)",
+    );
+    expect(attentionBanner().textContent).not.toMatch(/\bvalid\b/i);
+
+    // 3. Warning window: 2026-09-03, 2026-09-16 00:00, 2026-09-16 23:59 UTC
+    for (const warningIso of [
+      "2026-09-03T00:00:00.000Z",
+      "2026-09-16T00:00:00.000Z",
+      "2026-09-16T23:59:00.000Z",
+    ]) {
+      await tickTo(warningIso);
+      expect(
+        within(cityCard()).getByTestId("adapter-expiry-state").textContent,
+      ).toBe("警示");
+      expect(
+        within(cityCard()).getByTestId("adapter-credential-expiry-pill")
+          .textContent,
+      ).toBe("警示");
+      expect(
+        within(cityCard()).getByTestId("adapter-expiry-evaluated-at")
+          .textContent,
+      ).toContain(warningIso);
+      expect(cityCard().textContent).not.toMatch(/\bVALID\b/i);
+      expect(cityCard().textContent).toContain("健康");
+      expect(cityCard().textContent).toContain("2026-09-10T08:00:00.000Z");
+
+      expect(attentionBanner().textContent).toContain(
+        "CityRide Forwarded Orders 目前憑證狀態為 警示，健康狀態為 健康。",
+      );
+      expect(attentionBanner().textContent).toContain(warningIso);
+      expect(attentionBanner().textContent).not.toMatch(/\bvalid\b/i);
+    }
+
+    // 4. Refresh 503 failure at 2026-09-16T23:59:30Z preserves previous warning, evaluatedAt, and summary
+    harness.failNextList({
+      status: 503,
+      code: "ADAPTER_REGISTRY_UNAVAILABLE",
+      message: "Temporary registry outage",
+    });
+    await tickTo("2026-09-16T23:59:30.000Z");
+    expect(screen.getByTestId("adapter-refresh-error-banner")).toBeTruthy();
+    expect(
+      within(cityCard()).getByTestId("adapter-expiry-state").textContent,
+    ).toBe("警示");
+    expect(
+      within(cityCard()).getByTestId("adapter-credential-expiry-pill")
+        .textContent,
+    ).toBe("警示");
+    expect(
+      within(cityCard()).getByTestId("adapter-expiry-evaluated-at").textContent,
+    ).toContain("2026-09-16T23:59:00.000Z");
+    expect(attentionBanner().textContent).toContain(
+      "CityRide Forwarded Orders 目前憑證狀態為 警示，健康狀態為 健康。",
+    );
+    expect(attentionBanner().textContent).toContain("2026-09-16T23:59:00.000Z");
+
+    // 5. Recovery at expiry instant (2026-09-17T00:00:00Z) and next day (2026-09-18T00:00:00Z): expired everywhere, HEALTHY preserved
+    for (const expiredIso of [
+      "2026-09-17T00:00:00.000Z",
+      "2026-09-18T00:00:00.000Z",
+    ]) {
+      await tickTo(expiredIso);
+      expect(screen.queryByTestId("adapter-refresh-error-banner")).toBeNull();
+      expect(
+        within(cityCard()).getByTestId("adapter-expiry-state").textContent,
+      ).toBe("Expired");
+      expect(
+        within(cityCard()).getByTestId("adapter-credential-expiry-pill")
+          .textContent,
+      ).toBe("Expired");
+      expect(
+        within(cityCard()).getByTestId("adapter-expiry-evaluated-at")
+          .textContent,
+      ).toContain(expiredIso);
+      expect(cityCard().textContent).not.toMatch(/\bVALID\b/i);
+      expect(cityCard().textContent).toContain("健康");
+      expect(cityCard().textContent).toContain("2026-09-10T08:00:00.000Z");
+      expect(cityCard().textContent).not.toContain("異常");
+      expect(cityCard().textContent).not.toContain("降級");
+      expect(
+        harness.platformAdminService.getPlatformAdapter("cityride-forwarder")
+          ?.healthStatus,
+      ).toEqual({
+        status: "HEALTHY",
+        lastCheckTimestamp: "2026-09-10T08:00:00.000Z",
+        message: null,
+      });
+
+      expect(attentionBanner().textContent).toContain(
+        "CityRide Forwarded Orders 目前憑證狀態為 expired，健康狀態為 健康。",
+      );
+      expect(attentionBanner().textContent).toContain(expiredIso);
+      expect(attentionBanner().textContent).not.toMatch(/\bvalid\b/i);
+
+      expect(
+        within(ownedCard()).getByTestId("adapter-expiry-state").textContent,
+      ).toBe("未知");
+      expect(
+        within(ownedCard()).getByTestId("adapter-credential-expiry-pill")
+          .textContent,
+      ).toBe("未知");
+      expect(ownedCard().textContent).not.toMatch(/\bVALID\b/i);
+      expect(ownedCard().textContent).toContain("健康");
+    }
+
+    view.unmount();
+
+    // 6. English locale spot check at expiry instant
+    locale = "en";
+    vi.setSystemTime(Date.parse("2026-09-17T00:00:00.000Z"));
+    view = render(<Page />);
+    await settle();
+    expect(attentionBanner().textContent).toContain(
+      "CityRide Forwarded Orders is expired with healthy health.",
+    );
+    expect(attentionBanner().textContent).toContain(
+      "Evaluated: 2026-09-17T00:00:00.000Z",
+    );
+    expect(attentionBanner().textContent).not.toMatch(/\bvalid\b/i);
+    expect(
+      within(cityCard()).getByTestId("adapter-expiry-state").textContent,
+    ).toBe("Expired");
+    expect(
+      within(cityCard()).getByTestId("adapter-credential-expiry-pill")
+        .textContent,
+    ).toBe("Expired");
+    expect(cityCard().textContent).toContain("healthy");
+    expect(cityCard().textContent).not.toMatch(/\bVALID\b/i);
+    expect(
+      within(ownedCard()).getByTestId("adapter-expiry-state").textContent,
+    ).toBe("Unknown");
+    expect(ownedCard().textContent).not.toMatch(/\bVALID\b/i);
+    view.unmount();
+    locale = "zh";
+  });
+
+  it("C105-ADAPTER-EXPIRY-READBACK-20261227: separates live ok expiry from static registry NOT_CONFIGURED in banner and card across zh and en after editing grab_taiwan credentials", async () => {
+    vi.useFakeTimers();
+    const t0 = "2026-09-02T00:00:00.000Z";
+    vi.setSystemTime(Date.parse(t0));
+
+    const harness = createAdapterRegistryWireHarness();
+    await harness.platformAdminService.onModuleInit();
+    vi.stubGlobal("fetch", harness.fetchImpl);
+    activeClient = new ApiClient({ baseUrl: "http://localhost" });
+
+    const Page = loadAdapterRegistryPage();
+    const settle = async () => {
+      await act(async () => {
+        for (let i = 0; i < 12; i += 1) {
+          await Promise.resolve();
+        }
+      });
+    };
+
+    const grabCard = () => screen.getByTestId("adapter-card-grab_taiwan");
+    const attentionBanner = () =>
+      screen.getByTestId("adapter-attention-banner");
+
+    let view: ReturnType<typeof render> | null = null;
+    try {
+      view = render(<Page />);
+      await settle();
+
+      fireEvent.click(
+        within(grabCard()).getByRole("button", {
+          name: tt("adapterRegistry.editCredential"),
+        }),
+      );
+      const modal = screen.getByTestId("adapter-credential-modal");
+      fireEvent.change(within(modal).getByTestId("credential-reference"), {
+        target: { value: "synthetic-grab-ref" },
+      });
+      fireEvent.change(within(modal).getByTestId("credential-expires-at"), {
+        target: { value: "2026-09-17T00:00:00.000Z" },
+      });
+      fireEvent.change(within(modal).getByTestId("credential-reason"), {
+        target: { value: "Synthetic credential reference and expiry update" },
+      });
+      fireEvent.click(within(modal).getByTestId("credential-submit"));
+      await settle();
+
+      expect(grabCard().textContent).toContain("synthetic-grab-ref");
+      expect(grabCard().textContent).toContain("1 -> 2");
+      expect(
+        harness.platformAdminService.getPlatformAdapter("grab_taiwan"),
+      ).toMatchObject({
+        revision: 2,
+        credentialStatus: "NOT_CONFIGURED",
+        credentialExpiryWarning: { state: "ok" },
+        healthStatus: { status: "DEGRADED" },
+      });
+
+      expect(attentionBanner().textContent).toContain(
+        "Grab Taiwan (Stub) 目前憑證狀態為 ok，健康狀態為 降級。",
+      );
+      expect(attentionBanner().textContent).toContain(
+        "評估時間: 2026-09-02T00:00:00.000Z",
+      );
+      expect(attentionBanner().textContent).toContain(
+        "| 平台轉接器登錄 (紀錄) · 憑證狀態: NOT CONFIGURED",
+      );
+      expect(attentionBanner().textContent).not.toContain(
+        "ok (not configured)",
+      );
+      expect(attentionBanner().textContent).not.toMatch(/\bvalid\b/i);
+
+      expect(
+        within(grabCard()).getByTestId("adapter-expiry-state").textContent,
+      ).toBe("Ok");
+      expect(
+        within(grabCard()).getByTestId("adapter-credential-expiry-pill")
+          .textContent,
+      ).toBe("Ok");
+      expect(
+        within(grabCard()).getByTestId("adapter-expiry-evaluated-at")
+          .textContent,
+      ).toContain("2026-09-02T00:00:00.000Z");
+      expect(
+        within(grabCard()).getByTestId("adapter-registry-credential-status-pill")
+          .textContent,
+      ).toBe("平台轉接器登錄 (紀錄) · 憑證狀態: NOT CONFIGURED");
+      expect(grabCard().textContent).toContain("降級");
+      expect(grabCard().textContent).not.toMatch(/\bVALID\b/i);
+
+      view.unmount();
+      view = null;
+
+      locale = "en";
+      view = render(<Page />);
+      await settle();
+
+      expect(attentionBanner().textContent).toContain(
+        "Grab Taiwan (Stub) is ok with degraded health.",
+      );
+      expect(attentionBanner().textContent).toContain(
+        "Evaluated: 2026-09-02T00:00:00.000Z",
+      );
+      expect(attentionBanner().textContent).toContain(
+        "| Platform Adapter Registry (Record) · Credential status: NOT CONFIGURED",
+      );
+      expect(attentionBanner().textContent).not.toContain(
+        "is ok (not configured)",
+      );
+      expect(attentionBanner().textContent).not.toMatch(/\bvalid\b/i);
+
+      expect(
+        within(grabCard()).getByTestId("adapter-expiry-state").textContent,
+      ).toBe("Ok");
+      expect(
+        within(grabCard()).getByTestId("adapter-credential-expiry-pill")
+          .textContent,
+      ).toBe("Ok");
+      expect(
+        within(grabCard()).getByTestId("adapter-registry-credential-status-pill")
+          .textContent,
+      ).toBe(
+        "Platform Adapter Registry (Record) · Credential status: NOT CONFIGURED",
+      );
+      expect(grabCard().textContent).toContain("degraded");
+      expect(grabCard().textContent).not.toMatch(/\bVALID\b/i);
+    } finally {
+      view?.unmount();
+      locale = "zh";
+    }
+  });
 });
