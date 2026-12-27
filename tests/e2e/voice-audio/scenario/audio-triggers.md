@@ -64,6 +64,7 @@ const audit = await auditOutcome({ result, hashId, clock, timeoutMs, readers });
 - **計畫有缺件就不撥號**。`result.reason` 為 `missing_material` 或 `missing_observation`，`gaps` 列出案號、角色與原因。
 - **播放數以 UA 回報為準**。`countPlays` 對照 UA 的 `played` 紀錄，指令已送出但沒播完不算。
 - **`transportOnly: true` 只給隔離測試**。它放行辨識器聽不懂的錄音，計畫與結果會保留 `transport_only: true`。正式 provider 不得使用。
+- **C07、G08、G11 的錄音在載入時登記**。核准檔須在 `loadTriggers` 之前備妥，一併傳入 `grantCases`（核准的完整案號清單）與 `grantedClips`。只有核准仍有效、文字與檔案都相符的錄音會進入 `playbackAssets`，每次讀取這份清單都重新查核。同一句給兩份錄音，或沿用素材庫與其他角色的錄音，`loadTriggers` 直接丟出 `trigger_manifest_invalid`。UA 建立後不會再查核，因此應在撥號前才讀取 `playbackAssets`。
 - **R09 的 `selectTurn` 不必處理確認句**。確認句由 `proposal_presented` 與回讀播完決定，與提案雜湊綁定。
 
 ### 何時播放下一句
@@ -75,7 +76,7 @@ const audit = await auditOutcome({ result, hashId, clock, timeoutMs, readers });
 | 確認句         | assistant 把**這一筆**提案唸完、提案仍開放、未到期、是最新版本與播放代次，而且沒有回答過。一筆提案只回答一次                     |
 | 停止並列出原因 | 聽到意料外的回讀或問句、提案過期、代次不符、同一地點再問第二次、通話中斷、來源錯誤、逾時、取消。過期的觀測、別通電話的觀測不推進 |
 
-`timeline.mjs` 看不到的六種狀況由執行環境提供，不從語音內容推測：`proposal_expiry_staged`、`provider_disconnected`、`session_reconnected`、`snapshot_loaded`、`grant_expired`、`geo_candidates_expired`。介面為 `{ provides, subscribe({ event, error }) }`。每筆須帶同通的 `callIdHash` 與 `atMs`，到期須指明提案，重連與快照的 `generation` 須是斷線那代加一。案例需要卻沒有宣告提供時，不撥號。
+`timeline.mjs` 看不到的六種狀況由執行環境提供，不從語音內容推測：`proposal_expiry_staged`、`provider_disconnected`、`session_reconnected`、`snapshot_loaded`、`grant_expired`、`geo_candidates_expired`。介面為 `{ provides, subscribe({ event, error }) }`。每筆須帶同通的 `callIdHash` 與 `atMs`，到期須指明提案，重連與快照的 `generation` 須是斷線那代加一，還沒斷線就收到的一律拒收。每次新的斷線都從頭要求重連與快照，重播的舊斷線不算。案例需要卻沒有宣告提供時，不撥號。
 
 ## 逐案來源
 
@@ -163,7 +164,7 @@ B01 第 1 句由素材庫維護，卡在「示例」與「市立」同音，下�
 | 檢查                   | 讀回                                                                                               |
 | ---------------------- | -------------------------------------------------------------------------------------------------- |
 | `bye`、`not_announced` | 同通 BYE 及時間。從確認到 BYE 之間 assistant 沒有開口                                              |
-| `operation_settled`    | 同一提案與操作的收據成功且有訂單                                                                   |
+| `operation_settled`    | 同一提案與操作的收據成功且有訂單。讀回缺少提案或操作編號時記為 `violated`                          |
 | `call_ended`           | `voice.call_leg` 中這位來電者的線路已結束。產品對一般掛斷會保留 `voice.session`，session 狀態另記  |
 | `same_order_on_replay` | 重送同一確認，回到同一張訂單                                                                       |
 | `one_effect`           | 訂單、收據、確認、派遣各只多一筆                                                                   |
@@ -186,7 +187,7 @@ B01 第 1 句由素材庫維護，卡在「示例」與「市立」同音，下�
 
 真 PJSUA2、固定版 Asterisk 22.12.0、編譯後的 Worker 與 API、PostgreSQL 都在只有 loopback 的容器內。provider 是 `faults/isolated` 的替身，以音訊位元組認出 B01 的兩句，**不證明任何模型聽得懂**。通話、故障、帳本與判定全部沿用 `faults/isolated/run.mjs`，只把播放與掛斷改由本模組決定。
 
-最後一輪的程式為 `fc78f58fd5d5d8fa65e3b788132427199e9b4bac`，PBX 封裝 SHA-256 `a3795d4d…`，Node.js 22.23.2，2026-12-27 在開發 VM。之後只改本檔與測試。
+最後一輪的程式為 `fc78f58fd5d5d8fa65e3b788132427199e9b4bac`，PBX 封裝 SHA-256 `a3795d4d…`，Node.js 22.23.2，2026-12-27 在開發 VM。退修後沒有重撥：改動只涉及授權錄音的登記、斷線代次與缺編號的讀回，下列 8 通都沒有用到。17 列在沒有核准檔時的計畫與播放清單，修正前後逐位元組相同。
 
 | 通話                    | 要求／實際播放 | 結果                                                                                                                                                                        |
 | ----------------------- | :------------: | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -216,7 +217,7 @@ B01 第 1 句由素材庫維護，卡在「示例」與「市立」同音，下�
 2. `selectTurn` 對本模組的案例回 `案號/角色`。每案可用的值為 `TRIGGER_ROWS[案號].roles[].key`。
 3. 提供六種外部觀測中各案需要的項目，缺少時該案保持未執行。
 4. R09 至少執行 `committed_unannounced`，並補上錄音封存的讀回。`accepted_pending` 列為未通過，附上本文件的原因。
-5. C07、G08、G11 取得準備器核准後，用 `grantedClips` 交入核准語句的錄音。本模組自行呼叫 `readPreparedGrant` 查核，不接受呼叫端宣稱已核准。
+5. C07、G08、G11 取得準備器核准後，在 `loadTriggers` 時用 `grantedClips` 交入核准語句的錄音，再從 `playbackAssets` 建立 UA。本模組自行呼叫 `readPreparedGrant` 查核，不接受呼叫端宣稱已核准。
 
 ## 驗收對照
 
@@ -234,6 +235,19 @@ B01 第 1 句由素材庫維護，卡在「示例」與「市立」同音，下�
 | ④ 反例             | 三個模組                                                    | 缺權、錯案、別通、過期、亂序、重播、取消、錯內容、錯雜湊、截斷、以錯誤代替語音、漏查結果都有測試 → 完整 scenario 回歸 538／538。刻意改壞 29 處，測試抓到 28 處，剩 1 處是重複防線 | `regression-scenario.log`、`mutants/`       |
 
 證據目錄為主工作區的 `.local/voice-e2e-86-run-001-dev-7/20261227/`，`SHA256SUMS` 記錄雜湊。
+
+### 退修項目
+
+審查對象為 `a931447a9b0b`。修正由 Supervisor 準備的 `trigger-return.patch`（SHA-256 `0329bd6c…`）為底，另補相鄰情境。證據在同層的 `20261227-return-1/`。
+
+| 項目                    | 修改位置                                                | `a931447a9b0b` 重現 → 修正後                                                                                                                                                                                                                                        | 證據                              |
+| ----------------------- | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------- |
+| F1 授權錄音播不出來     | `audio-triggers.mjs` 的 `loadTriggers`、`grantedClip`   | 三案都是 `missing: []`，但真正的 `createUaCaller` 在 `play()` 丟出 `The clip is not in the validated corpus`；缺 `clips` 陣列時丟出 `TypeError`；兩個角色共用一份錄音未被發現 → 6 句都送出相符的檔案；回報 `clip_missing`；拒絕載入。未核准或檔案不符的錄音不在清單 | `probe/before.json`、`after.json` |
+| F2 審計中斷             | `trigger-execution.mjs` 的 `auditOutcome`               | 以正式 `createCorrelationHasher` 讀到空的操作或提案編號時丟出 `invalid_opaque_id` → `operation_settled` 記為 `violated`，其餘讀回照常執行                                                                                                                           | 同上                              |
+| F3 斷線前的重連         | `trigger-execution.mjs` 的 `external`                   | 尚未斷線就收到第 1 代的重連與快照，沒有拒收 → 兩筆都是 `stale_generation`                                                                                                                                                                                           | 同上                              |
+| F3 相鄰情境（自行查出） | 同上，`CONNECTION`                                      | 第二次斷線後重播舊斷線與舊快照、只有快照沒有重連、重連後又斷線，三種都仍播出 `resumeAfterReconnect` → 都不播。真正完成第二次重連時照常播放                                                                                                                          | 同上                              |
+| 新測試確實會失敗        | `audio-triggers.test.mjs`、`trigger-execution.test.mjs` | 在舊模組上，相關測試 8 項失敗 → 全過。逐一拿掉 14 處修正，13 處有測試失敗，剩 1 處是重複防線                                                                                                                                                                        | `mutants/`                        |
+| 完整 scenario 回歸      | `tests/e2e/voice-audio/scenario/*.test.mjs`             | 538／538 → 546／546，無略過。分三組同時執行，在 `efc809a582` 上，之後只改本檔                                                                                                                                                                                       | `regression/`                     |
 
 ### 限制
 
