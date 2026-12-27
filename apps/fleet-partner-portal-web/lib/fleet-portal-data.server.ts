@@ -67,8 +67,8 @@ export type FleetDriver = {
   license: "valid" | "expires_30d";
   docs: "complete" | "missing_1" | "missing_2" | "unavailable";
   training: "complete" | "pending" | "unavailable";
-  trips30: number;
-  rating: number;
+  trips30: number | null;
+  rating: number | null;
   svc: ServiceKey[];
   dispatchEligible?: boolean;
   docsAvailable?: boolean;
@@ -82,7 +82,7 @@ export type FleetVehicle = {
   driver: string;
   svc: ServiceKey[];
   insurance: string;
-  inspection: "ok" | "due_30d";
+  inspection: "ok" | "due_30d" | null;
   status: "active" | "maintenance";
 };
 
@@ -327,8 +327,9 @@ function mapDriver(
     // Not surfaced by /api/fleet-partner/drivers — mark unavailable explicitly.
     docs: "unavailable",
     training,
-    trips30: 0,
-    rating: 0,
+    // The roster has neither a rolling 30-day count nor a driver rating.
+    trips30: null,
+    rating: null,
     svc: mapServiceBuckets(record.supportedServiceBuckets),
     dispatchEligible: Boolean(record.dispatchEligible),
     docsAvailable: false,
@@ -410,6 +411,10 @@ export function scopeDriverRows(
   );
 }
 
+function canAcceptDispatch(driver: FleetDriver): boolean {
+  return driver.dispatchEligible ?? driver.status === "available";
+}
+
 export function computeDriverTabCounts(
   scopedRows: FleetDriver[],
   flags?: {
@@ -422,9 +427,7 @@ export function computeDriverTabCounts(
 
   return {
     all: scopedRows.length,
-    available: scopedRows.filter(
-      (r) => r.dispatchEligible ?? r.status === "available",
-    ).length,
+    available: scopedRows.filter(canAcceptDispatch).length,
     missingDocs: docsAvailable
       ? scopedRows.filter(
           (r) =>
@@ -452,10 +455,7 @@ export function filterDriversForTab(
   const trainingAvailable = flags?.trainingAvailable ?? false;
 
   return scopedRows.filter((r) => {
-    if (
-      activeTabKey === "available" &&
-      !(r.dispatchEligible ?? r.status === "available")
-    ) {
+    if (activeTabKey === "available" && !canAcceptDispatch(r)) {
       return false;
     }
     if (activeTabKey === "missingDocs") {
@@ -510,7 +510,7 @@ function mapVehicle(record: FleetPartnerPortalVehicleRecord): FleetVehicle {
     driver: record.activeDriverNames[0] ?? "—",
     svc: mapServiceBuckets(record.supportedServiceBuckets),
     insurance: record.insuranceStatus === "valid" ? "valid" : "expired",
-    inspection: "ok",
+    inspection: null,
     status: record.dispatchableFlag ? "active" : "maintenance",
   };
 }
@@ -988,6 +988,7 @@ export async function loadRevenue(periodMonth?: string): Promise<RevenueView> {
 // --- dashboard --------------------------------------------------------------
 
 export interface DashboardView {
+  fleetPartnerId: string | null;
   driverCount: string;
   driverStatusSummary: {
     online: string;
@@ -1046,9 +1047,7 @@ export async function loadDashboard(
   const offlineDriverCount = driversView.rows.filter(
     (d) => d.status === "offline",
   ).length;
-  const dispatchableDriverCount = driversView.rows.filter(
-    (d) => d.dispatchEligible ?? d.status === "available",
-  ).length;
+  const dispatchableDrivers = driversView.rows.filter(canAcceptDispatch);
   const completedTripsCount = tripsView.rows.filter(
     (t) => t.status === "completed",
   ).length;
@@ -1102,7 +1101,7 @@ export async function loadDashboard(
   const supply =
     driversError === null
       ? services.map((svc) => {
-          const count = driversView.rows.filter((d) =>
+          const count = dispatchableDrivers.filter((d) =>
             d.svc.includes(svc),
           ).length;
           const pct =
@@ -1204,11 +1203,7 @@ export async function loadDashboard(
       offline: offlineDriverCount.toLocaleString("en-US"),
     };
 
-    dispatchable = (
-      dashboardRecord
-        ? dashboardRecord.dispatchEligibleDriverCount
-        : dispatchableDriverCount
-    ).toLocaleString("en-US");
+    dispatchable = dispatchableDrivers.length.toLocaleString("en-US");
   } else if (dashboardRecord) {
     driverCount = dashboardRecord.activeDriverCount.toLocaleString("en-US");
     driverStatusSummary = {
@@ -1239,6 +1234,7 @@ export async function loadDashboard(
   }
 
   return {
+    fleetPartnerId: portal?.fleetPartnerId ?? null,
     driverCount,
     driverStatusSummary,
     dispatchable,
