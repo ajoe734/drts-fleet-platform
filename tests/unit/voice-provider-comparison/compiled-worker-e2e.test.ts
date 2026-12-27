@@ -19,6 +19,7 @@ import {
 import {
   createPersistentLedgerHandle,
   initLedgerFile,
+  loadLedgerFile,
   recordOpenAiTrialVerification,
   // @ts-expect-error -- untyped harness module
 } from "../../../tools/voice-provider-comparison/ledger-store.mjs";
@@ -41,6 +42,10 @@ import {
   CostMeter,
   // @ts-expect-error -- untyped harness module
 } from "../../../tools/voice-provider-comparison/pricing-and-budget.mjs";
+import {
+  assertSafeComparisonReport,
+  // @ts-expect-error -- untyped harness module
+} from "../../../tools/voice-provider-comparison/privacy-sanitizer.mjs";
 import {
   installUsageObserverOnTransportFactory,
   // @ts-expect-error -- untyped harness module
@@ -1674,4 +1679,579 @@ FakeSocket.instances = [];
       false,
     );
   }, 60_000);
+
+  it("R7-1: hard-stops and rejects trial verification via real child-process IPC when OpenAI response.done fails with credit_balance_exhausted alongside usage (0/0/0 or 5/0/5), while preserving cancelled/completed flows", async () => {
+    const workerEntry = path.join(
+      REPO_ROOT,
+      "apps/voice-media-worker/dist/server.js",
+    );
+    const preloadPath = path.join(
+      REPO_ROOT,
+      "tools/voice-provider-comparison/provider-usage-preload.mjs",
+    );
+    const preloadHref = pathToFileURL(preloadPath).href;
+    const VALID_SHA = "f4a3ba7fe9b911c47856e3eb9785654929089121";
+    const VALID_AUDIO_SHA = "a".repeat(64);
+    const VALID_DB_SHA = "b".repeat(64);
+
+    const childCode = `
+const path = require("node:path");
+const workerEntry = process.argv[1];
+const workerDist = path.dirname(workerEntry);
+const variant = process.env.R7_VARIANT;
+const checkBlock = process.env.R7_CHECK_BLOCK === "1";
+
+const hostedWs = require(path.join(workerDist, "providers/native-voice/hosted-native-websocket.js"));
+
+class FakeSocket extends EventTarget {
+  static CONNECTING = 0;
+  static OPEN = 1;
+  static CLOSING = 2;
+  static CLOSED = 3;
+  constructor(url, options) {
+    super();
+    this.url = url;
+    this.options = options;
+    this.readyState = FakeSocket.CONNECTING;
+    this.bufferedAmount = 0;
+    this.binaryType = "arraybuffer";
+    this.sent = [];
+    this.closed = false;
+    FakeSocket.instances.push(this);
+    setTimeout(() => {
+      if (this.closed) return;
+      this.readyState = FakeSocket.OPEN;
+      this.dispatchEvent(new Event("open"));
+    }, 10);
+  }
+  send(data) {
+    if (this.readyState !== FakeSocket.OPEN) {
+      throw new Error("socket not open");
+    }
+    this.sent.push(data);
+  }
+  close(code = 1000, reason = "") {
+    if (this.closed) return;
+    this.closed = true;
+    this.readyState = FakeSocket.CLOSED;
+    this.dispatchEvent(new CloseEvent("close", { code, reason }));
+  }
+}
+FakeSocket.instances = [];
+
+function emit(sock, payload) {
+  sock.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(payload) }));
+}
+
+(async () => {
+  const ac = new AbortController();
+  const factory = hostedWs.createHostedNativeVoiceTransportFactory(
+    { provider: "openai", modelId: "gpt-realtime-2.1" },
+    { expiresAt: Date.now() + 60000, signal: ac.signal, allowsTarget: () => true },
+    FakeSocket,
+  );
+  const ws = factory(
+    "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1",
+    { Authorization: "Bearer local-fake-token" },
+  );
+  await new Promise((resolve) => ws.addEventListener("open", resolve, { once: true }));
+  const sock = FakeSocket.instances[0];
+
+  emit(sock, { type: "response.created", event_id: "e0", response: { id: "r1" } });
+  emit(sock, {
+    type: "response.done",
+    event_id: "e1",
+    response: {
+      id: "r1",
+      status: "completed",
+      output: [],
+      usage: { input_tokens: 90, output_tokens: 10, total_tokens: 100 },
+    },
+  });
+
+  emit(sock, { type: "response.created", event_id: "e1b", response: { id: "r2" } });
+  if (variant === "failed_usage_0" || variant === "failed_usage_5" || variant === "failed_missing_usage") {
+    const usage =
+      variant === "failed_usage_0"
+        ? { input_tokens: 0, output_tokens: 0, total_tokens: 0 }
+        : variant === "failed_usage_5"
+          ? { input_tokens: 5, output_tokens: 0, total_tokens: 5 }
+          : null;
+    emit(sock, {
+      type: "response.done",
+      event_id: "e2",
+      response: {
+        id: "r2",
+        status: "failed",
+        status_details: {
+          type: "failed",
+          error: {
+            type: "insufficient_quota",
+            code: "credit_balance_exhausted",
+            message: "synthetic sk-1234567890abcdef123456 0912345678",
+          },
+        },
+        output: [],
+        usage,
+      },
+    });
+  } else if (variant === "top_level_error") {
+    emit(sock, {
+      type: "error",
+      event_id: "e2",
+      error: {
+        type: "insufficient_quota",
+        code: "credit_balance_exhausted",
+        message: "synthetic sk-1234567890abcdef123456 0912345678",
+      },
+    });
+  } else if (variant === "completed_normal") {
+    emit(sock, {
+      type: "response.done",
+      event_id: "e2",
+      response: {
+        id: "r2",
+        status: "completed",
+        output: [],
+        usage: { input_tokens: 5, output_tokens: 0, total_tokens: 5 },
+      },
+    });
+  } else if (variant === "cancelled_normal") {
+    emit(sock, {
+      type: "response.done",
+      event_id: "e2",
+      response: {
+        id: "r2",
+        status: "cancelled",
+        status_details: { type: "cancelled", reason: "turn_detected" },
+        output: [],
+        usage: { input_tokens: 5, output_tokens: 0, total_tokens: 5 },
+      },
+    });
+  }
+
+  let sendBlockedError = null;
+  let reconnectBlockedError = null;
+  if (checkBlock) {
+    try {
+      ws.send(JSON.stringify({ type: "response.create" }));
+    } catch (err) {
+      sendBlockedError = err && err.message ? err.message : String(err);
+    }
+    try {
+      factory(
+        "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1",
+        { Authorization: "Bearer local-fake-token" },
+      );
+    } catch (err) {
+      reconnectBlockedError = err && err.message ? err.message : String(err);
+    }
+  }
+
+  await new Promise((r) => setTimeout(r, 40));
+  ws.close(1000, "done");
+  await new Promise((r) => setTimeout(r, 30));
+  process.stdout.write(JSON.stringify({ sendBlockedError, reconnectBlockedError, sentCount: sock.sent.length }) + "\\n");
+  ac.abort();
+  process.exit(0);
+})();
+`;
+
+    type Variant =
+      | "failed_usage_0"
+      | "failed_usage_5"
+      | "failed_missing_usage"
+      | "top_level_error"
+      | "completed_normal"
+      | "cancelled_normal";
+
+    const runChild = async ({
+      variant,
+      callId,
+      recordObservation,
+      recordUsage,
+      onChildRef,
+      checkBlock = false,
+    }: {
+      variant: Variant;
+      callId: string;
+      recordObservation: (o: Record<string, unknown>) => unknown;
+      recordUsage: (u: Record<string, unknown>) => unknown;
+      onChildRef?: (c: ChildProcess) => void;
+      checkBlock?: boolean;
+    }) => {
+      const child = spawn(
+        process.execPath,
+        [
+          `--import=${preloadHref}`,
+          "--input-type=commonjs",
+          "-e",
+          childCode,
+          workerEntry,
+        ],
+        {
+          env: {
+            PATH: process.env.PATH,
+            VOICE_COMPARE_USAGE_OBSERVE: "1",
+            VOICE_COMPARE_LOCAL_FAKE_MODE: "1",
+            VOICE_COMPARE_LOCAL_PROVIDER_WS_URL: "ws://127.0.0.1:1",
+            R7_VARIANT: variant,
+            R7_CHECK_BLOCK: checkBlock ? "1" : "0",
+          },
+          stdio: ["ignore", "pipe", "pipe", "ipc"],
+        },
+      );
+      onChildRef?.(child);
+      let stdout = "";
+      child.stdout?.on("data", (d) => {
+        stdout += String(d);
+      });
+      child.on("message", (msg: unknown) => {
+        if (!msg || typeof msg !== "object") return;
+        const rec = msg as Record<string, unknown>;
+        if (
+          rec.kind === "worker_runtime_identity" ||
+          rec.kind === "provider_egress_block_ack" ||
+          rec.kind === "provider_connections_force_closed"
+        ) {
+          return;
+        }
+        handleWorkerUsageIpcMessage(child, rec, {
+          activeCallId: callId,
+          recordObservation,
+          recordUsage,
+        });
+      });
+      const exitCode = await new Promise<number | null>((resolve) =>
+        child.once("exit", resolve),
+      );
+      const parsed = JSON.parse(stdout.trim().split("\n").pop() || "{}") as {
+        sendBlockedError: string | null;
+        reconnectBlockedError: string | null;
+        sentCount: number;
+      };
+      return { exitCode, ...parsed };
+    };
+
+    const runScenario = async (
+      stage: "openai-trial" | "full",
+      variant: Variant,
+    ) => {
+      const dir = makeTempDir(`drts-vpc-r7-${stage}-${variant}-`);
+      const ledgerPath = path.join(dir, "ledger.json");
+      initLedgerFile(ledgerPath, { openaiCapUsd: 5, googleCapUsd: 2 });
+      const handle = createPersistentLedgerHandle(ledgerPath);
+      const googleLedger = handle.createGoogleSharedLedger();
+
+      if (stage === "full") {
+        const trialMeter = handle.createProviderCostMeter({
+          provider: "openai_realtime",
+          modelId: "gpt-realtime-2.1",
+          capUsd: 5,
+          maxCalls: 1,
+          openaiSecretVersion: "2",
+          googleLedger,
+        });
+        expect(trialMeter.beginCall("TRIAL_CALL").ok).toBe(true);
+        trialMeter.recordUsageEvent("TRIAL_CALL", {
+          input_tokens: 90,
+          output_tokens: 10,
+          total_tokens: 100,
+        });
+        expect(
+          trialMeter.endCall("TRIAL_CALL", { connectedToProvider: true }).ok,
+        ).toBe(true);
+        recordOpenAiTrialVerification(ledgerPath, {
+          verifiedBy: "r7-e2e",
+          note: "seed",
+        });
+      }
+
+      let openaiCalls = 0;
+      let geminiCalls = 0;
+      let forceHangupCount = 0;
+      let activeChild: ChildProcess | null = null;
+      const providers =
+        stage === "openai-trial"
+          ? [{ provider: "openai_realtime", modelId: "gpt-realtime-2.1" }]
+          : [
+              { provider: "openai_realtime", modelId: "gpt-realtime-2.1" },
+              {
+                provider: "gemini_live",
+                modelId: "gemini-live-2.5-flash-native-audio",
+              },
+            ];
+      const maxCalls = stage === "openai-trial" ? 1 : 3;
+      const report = await runSameConditionComparison({
+        condition: buildSameConditionDescriptor({
+          candidateSha: VALID_SHA,
+          audioPackSha256: VALID_AUDIO_SHA,
+          initialDbStateSha256: VALID_DB_SHA,
+          maxResponsesPerCall: 5,
+          mapsDestinationsEnabled: false,
+        }),
+        providers,
+        authorization: {
+          mode: "live",
+          executePaid: true,
+          userConsentRecorded: true,
+          openaiKeyVerifiedFree: true,
+          openaiSecretVersion: "2",
+          approvedMaxCallsPerProvider: maxCalls,
+          approvedCapsUsd: { openai_realtime: 5, gemini_live: 2 },
+          providers: providers.map((p) => p.provider),
+          executionStage: stage,
+          ledgerLoaded: true,
+          openaiTrialVerified: stage === "full",
+          persistentLedgerPath: ledgerPath,
+        },
+        createCostMeter: ({
+          provider,
+          modelId,
+        }: {
+          provider: string;
+          modelId: string;
+        }) =>
+          handle.createProviderCostMeter({
+            provider,
+            modelId,
+            capUsd: provider === "openai_realtime" ? 5 : 2,
+            maxCalls,
+            maxCallDurationMs: 30_000,
+            maxResponsesPerCall: 5,
+            openaiSecretVersion: provider === "openai_realtime" ? "2" : null,
+            googleLedger,
+          }),
+        resetDbState: async () => ({ initialDbStateSha256: VALID_DB_SHA }),
+        callDriver: {
+          forceHangup: async (_callId: string, reason: string) => {
+            forceHangupCount += 1;
+            if (activeChild?.connected) {
+              try {
+                activeChild.send({
+                  kind: "force_close_provider_connections",
+                  reason,
+                });
+              } catch {
+                // ignore
+              }
+            }
+          },
+          runCallGroup: async ({
+            provider,
+            callGroup,
+            recordProviderObservation,
+            recordUsage,
+          }: {
+            provider: string;
+            callGroup: { call_id: string };
+            recordProviderObservation: (o: Record<string, unknown>) => unknown;
+            recordUsage: (u: Record<string, unknown>) => unknown;
+          }) => {
+            if (provider === "openai_realtime") {
+              openaiCalls += 1;
+              if (openaiCalls === 1) {
+                const res = await runChild({
+                  variant,
+                  callId: callGroup.call_id,
+                  recordObservation: recordProviderObservation,
+                  recordUsage,
+                  onChildRef: (c) => {
+                    activeChild = c;
+                  },
+                });
+                expect(res.exitCode).toBe(0);
+                activeChild = null;
+                return {
+                  connectedToProvider: true,
+                  observationsByScenario: {},
+                };
+              }
+              recordUsage({
+                input_tokens: 90,
+                output_tokens: 10,
+                total_tokens: 100,
+              });
+              return { connectedToProvider: true, observationsByScenario: {} };
+            }
+            geminiCalls += 1;
+            recordProviderObservation({
+              kind: "provider_usage",
+              provider: "gemini_live",
+              usage: {
+                promptTokenCount: 261,
+                responseTokenCount: 40,
+                totalTokenCount: 413,
+              },
+            });
+            return { connectedToProvider: true, observationsByScenario: {} };
+          },
+        },
+      });
+
+      assertSafeComparisonReport(report);
+      let verifyError: string | null = null;
+      if (stage === "openai-trial") {
+        try {
+          recordOpenAiTrialVerification(ledgerPath, {
+            verifiedBy: "r7-e2e",
+            note: "post-trial",
+          });
+        } catch (err) {
+          verifyError = err instanceof Error ? err.message : String(err);
+        }
+      }
+
+      const ledgerState = loadLedgerFile(ledgerPath);
+      const leakedText = JSON.stringify(ledgerState) + JSON.stringify(report);
+      expect(leakedText).not.toContain("synthetic");
+      expect(leakedText).not.toContain("sk-123456");
+      expect(leakedText).not.toContain("0912345678");
+      return {
+        report,
+        ledgerState,
+        openaiCalls,
+        geminiCalls,
+        forceHangupCount,
+        verifyError,
+      };
+    };
+
+    // openai-trial matrix
+    const trialFail0 = await runScenario("openai-trial", "failed_usage_0");
+    expect(trialFail0.forceHangupCount).toBe(1);
+    expect(
+      trialFail0.report.providers.openai_realtime.cost_ledger.calls[0]
+        .usage_status,
+    ).toBe("reported");
+    expect(trialFail0.ledgerState.openai_realtime.spent_usd).toBe(0.00352);
+    expect(trialFail0.ledgerState.openai_realtime.unsettled_reserved_usd).toBe(
+      0,
+    );
+    expect(trialFail0.ledgerState.openai_realtime.trial_call.completed).toBe(
+      false,
+    );
+    expect(trialFail0.ledgerState.global_hard_stop.stopped).toBe(true);
+    expect(trialFail0.ledgerState.global_hard_stop.reason).toBe(
+      "provider_error:credit_balance_exhausted",
+    );
+    expect(trialFail0.verifyError).toBe(
+      "ledger_globally_hard_stopped:provider_error:credit_balance_exhausted",
+    );
+
+    const trialFail5 = await runScenario("openai-trial", "failed_usage_5");
+    expect(trialFail5.forceHangupCount).toBe(1);
+    expect(
+      trialFail5.report.providers.openai_realtime.cost_ledger.calls[0]
+        .usage_status,
+    ).toBe("reported");
+    expect(trialFail5.ledgerState.openai_realtime.spent_usd).toBe(0.00368);
+    expect(trialFail5.ledgerState.openai_realtime.unsettled_reserved_usd).toBe(
+      0,
+    );
+    expect(trialFail5.ledgerState.openai_realtime.trial_call.completed).toBe(
+      false,
+    );
+    expect(trialFail5.ledgerState.global_hard_stop.reason).toBe(
+      "provider_error:credit_balance_exhausted",
+    );
+    expect(trialFail5.verifyError).toBe(
+      "ledger_globally_hard_stopped:provider_error:credit_balance_exhausted",
+    );
+
+    const trialMissing = await runScenario(
+      "openai-trial",
+      "failed_missing_usage",
+    );
+    expect(trialMissing.forceHangupCount).toBe(1);
+    expect(
+      trialMissing.report.providers.openai_realtime.cost_ledger.calls[0]
+        .usage_status,
+    ).toBe("partial_missing");
+    expect(trialMissing.ledgerState.openai_realtime.spent_usd).toBe(0.18352);
+    expect(trialMissing.ledgerState.global_hard_stop.reason).toBe(
+      "provider_error:credit_balance_exhausted",
+    );
+    expect(trialMissing.verifyError).toBe(
+      "ledger_globally_hard_stopped:provider_error:credit_balance_exhausted",
+    );
+
+    const trialTopErr = await runScenario("openai-trial", "top_level_error");
+    expect(trialTopErr.forceHangupCount).toBe(1);
+    expect(trialTopErr.ledgerState.global_hard_stop.reason).toBe(
+      "provider_error:credit_balance_exhausted",
+    );
+    expect(trialTopErr.verifyError).toBe(
+      "ledger_globally_hard_stopped:provider_error:credit_balance_exhausted",
+    );
+
+    for (const okVariant of ["completed_normal", "cancelled_normal"] as const) {
+      const trialOk = await runScenario("openai-trial", okVariant);
+      expect(trialOk.forceHangupCount).toBe(0);
+      expect(trialOk.ledgerState.openai_realtime.trial_call.completed).toBe(
+        true,
+      );
+      expect(trialOk.ledgerState.global_hard_stop.stopped).toBe(false);
+      expect(trialOk.verifyError).toBeNull();
+    }
+
+    // full matrix (prior verified trial, max 3 calls/provider, OpenAI + Gemini)
+    for (const [variant, expectedSpent] of [
+      ["failed_usage_0", 0.00704],
+      ["failed_usage_5", 0.0072],
+      ["failed_missing_usage", 0.18704],
+      ["top_level_error", 0.18704],
+    ] as const) {
+      const fullFail = await runScenario("full", variant);
+      expect(fullFail.openaiCalls).toBe(1);
+      expect(fullFail.geminiCalls).toBe(0);
+      expect(fullFail.forceHangupCount).toBe(1);
+      expect(fullFail.ledgerState.openai_realtime.spent_usd).toBe(
+        expectedSpent,
+      );
+      expect(fullFail.ledgerState.openai_realtime.unsettled_reserved_usd).toBe(
+        0,
+      );
+      expect(fullFail.ledgerState.google_shared.vertex_spent_usd).toBe(0);
+      expect(fullFail.ledgerState.global_hard_stop.stopped).toBe(true);
+      expect(fullFail.ledgerState.global_hard_stop.reason).toBe(
+        "provider_error:credit_balance_exhausted",
+      );
+      expect(
+        fullFail.report.providers.openai_realtime.status_counts.not_run,
+      ).toBe(5);
+      expect(fullFail.report.providers.gemini_live.status_counts.not_run).toBe(
+        7,
+      );
+    }
+
+    for (const okVariant of ["completed_normal", "cancelled_normal"] as const) {
+      const fullOk = await runScenario("full", okVariant);
+      expect(fullOk.openaiCalls).toBe(2);
+      expect(fullOk.geminiCalls).toBe(3);
+      expect(fullOk.forceHangupCount).toBe(0);
+      expect(fullOk.ledgerState.openai_realtime.spent_usd).toBe(0.01072);
+      expect(fullOk.ledgerState.google_shared.vertex_spent_usd).toBe(0.007821);
+      expect(fullOk.ledgerState.global_hard_stop.stopped).toBe(false);
+    }
+
+    // Verify child-side outgoing send and reconnect are immediately blocked after failed response.done.
+    for (const variant of ["failed_usage_0", "failed_usage_5"] as const) {
+      const blockCheck = await runChild({
+        variant,
+        callId: "CALL_BLOCK_CHECK",
+        checkBlock: true,
+        recordObservation: () => ({}),
+        recordUsage: () => ({}),
+      });
+      expect(blockCheck.exitCode).toBe(0);
+      expect(blockCheck.sentCount).toBe(0);
+      expect(blockCheck.sendBlockedError).toBe(
+        "provider_error:credit_balance_exhausted",
+      );
+      expect(blockCheck.reconnectBlockedError).toBe(
+        "provider_egress_blocked:provider_error:credit_balance_exhausted",
+      );
+    }
+  }, 90_000);
 });

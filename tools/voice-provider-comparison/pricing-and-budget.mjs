@@ -2490,6 +2490,23 @@ function addTokenTotals(target, delta) {
   }
 }
 
+function isFailedResponseObservation(obs) {
+  if (!obs || typeof obs !== "object") return false;
+  if (obs.response_failed === true) return true;
+  if (obs.response_status === "failed") return true;
+  if (typeof obs.error_code === "string" && obs.error_code.trim()) return true;
+  if (typeof obs.error_type === "string" && obs.error_type.trim()) return true;
+  return false;
+}
+
+function resolveProviderErrorReason(obs, fallbackCode = "unknown") {
+  const code =
+    (typeof obs?.error_code === "string" && obs.error_code.trim()) ||
+    (typeof obs?.error_type === "string" && obs.error_type.trim()) ||
+    fallbackCode;
+  return `provider_error:${code}`;
+}
+
 export class CostMeter {
   constructor({
     provider,
@@ -3869,15 +3886,19 @@ export class CostMeter {
           itemId: obs.item_id_sha256 ?? null,
           reason: "partial_missing_transcription_usage",
         });
-      case "provider_transcription_failed":
+      case "provider_transcription_failed": {
+        const txCode =
+          (typeof obs.error_code === "string" && obs.error_code.trim()) ||
+          (typeof obs.error_type === "string" && obs.error_type.trim()) ||
+          null;
         return this.recordTranscriptionMissingUsage(callId, {
           connectionId: connId,
           itemId: obs.item_id_sha256 ?? null,
-          reason:
-            typeof obs.error_code === "string" && obs.error_code.trim()
-              ? `provider_transcription_failed:${obs.error_code.trim()}`
-              : "provider_transcription_failed",
+          reason: txCode
+            ? `provider_transcription_failed:${txCode}`
+            : "provider_transcription_failed",
         });
+      }
       case "provider_transcription_blocked":
         return this.recordTranscriptionBlocked(callId, {
           connectionId: connId,
@@ -3888,17 +3909,52 @@ export class CostMeter {
         });
       case "provider_turn_activity":
         return this.recordTurnActivity(callId, connId);
-      case "provider_usage":
-        return this.recordUsageEvent(callId, obs.usage, {
+      case "provider_usage": {
+        const failureReason = isFailedResponseObservation(obs)
+          ? resolveProviderErrorReason(obs, "response_failed")
+          : null;
+        const usageRes = this.recordUsageEvent(callId, obs.usage, {
           connectionId: connId,
           responseId: obs.response_id_sha256 ?? null,
+          failureReason,
         });
-      case "provider_usage_missing":
-        return this.recordResponseMissingUsage(callId, {
+        if (failureReason && !this.stopped) {
+          this.stopped = true;
+          this.stopReason = this.stopReason ?? failureReason;
+          this.#persistStopIfNeeded(this.stopReason);
+          this.#triggerHangup(this.stopReason);
+          return {
+            ...usageRes,
+            ok: false,
+            hangup: true,
+            reason: this.stopReason,
+          };
+        }
+        return usageRes;
+      }
+      case "provider_usage_missing": {
+        const failureReason = isFailedResponseObservation(obs)
+          ? resolveProviderErrorReason(obs, "response_failed")
+          : null;
+        const missingRes = this.recordResponseMissingUsage(callId, {
           connectionId: connId,
           responseId: obs.response_id_sha256 ?? null,
-          reason: "partial_missing_usage_report",
+          reason: failureReason ?? "partial_missing_usage_report",
         });
+        if (failureReason && !this.stopped) {
+          this.stopped = true;
+          this.stopReason = this.stopReason ?? failureReason;
+          this.#persistStopIfNeeded(this.stopReason);
+          this.#triggerHangup(this.stopReason);
+          return {
+            ...missingRes,
+            ok: false,
+            hangup: true,
+            reason: this.stopReason,
+          };
+        }
+        return missingRes;
+      }
       case "provider_turn_complete": {
         const active = this.activeCall;
         if (!active || active.callId !== callId) {
@@ -3928,11 +3984,7 @@ export class CostMeter {
         return { ok: false, hangup: true, reason: this.stopReason };
       }
       case "provider_error": {
-        const code =
-          (typeof obs.error_code === "string" && obs.error_code.trim()) ||
-          (typeof obs.error_type === "string" && obs.error_type.trim()) ||
-          "unknown";
-        const reason = `provider_error:${code}`;
+        const reason = resolveProviderErrorReason(obs, "unknown");
         this.stopped = true;
         this.stopReason = this.stopReason ?? reason;
         this.#persistStopIfNeeded(this.stopReason);
@@ -3947,7 +3999,7 @@ export class CostMeter {
   recordUsageEvent(
     callId,
     rawUsage,
-    { connectionId = "default", responseId = null } = {},
+    { connectionId = "default", responseId = null, failureReason = null } = {},
   ) {
     const active = this.activeCall;
     if (!active || active.callId !== callId) {
@@ -3963,6 +4015,22 @@ export class CostMeter {
       responseDedupeKey &&
       active.recordedResponseIds.has(responseDedupeKey)
     ) {
+      if (failureReason) {
+        this.stopped = true;
+        this.stopReason = this.stopReason ?? failureReason;
+        this.#persistStopIfNeeded(this.stopReason);
+        this.#triggerHangup(this.stopReason);
+        return {
+          ok: false,
+          duplicate: true,
+          hangup: true,
+          reason: this.stopReason,
+          event_cost_usd: 0,
+          call_cost_usd: active.callCostUsd,
+          spent_usd: this.spentUsd,
+          cap_usd: this.capUsd,
+        };
+      }
       return {
         ok: true,
         duplicate: true,
@@ -4029,6 +4097,7 @@ export class CostMeter {
           )
         : this.perResponseReserveUsd;
     const isFinalMainResponse =
+      Boolean(failureReason) ||
       active.usageEventCount >= this.maxResponsesPerCall;
     const prevReservedUsd = this.persistentAdapter
       ? active.diskReservedRemainingUsd
@@ -4201,6 +4270,22 @@ export class CostMeter {
         call_cost_usd: active.callCostUsd,
         spent_usd: this.spentUsd,
         headroom_usd: effectiveHeadroom,
+        cap_usd: this.capUsd,
+      };
+    }
+
+    if (failureReason) {
+      this.stopped = true;
+      this.stopReason = this.stopReason ?? failureReason;
+      this.#persistStopIfNeeded(this.stopReason);
+      this.#triggerHangup(this.stopReason);
+      return {
+        ok: false,
+        hangup: true,
+        reason: this.stopReason,
+        event_cost_usd: eventCostUsd,
+        call_cost_usd: active.callCostUsd,
+        spent_usd: this.spentUsd,
         cap_usd: this.capUsd,
       };
     }

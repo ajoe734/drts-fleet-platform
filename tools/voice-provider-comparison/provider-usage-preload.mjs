@@ -6,7 +6,7 @@ import {
   estimateOpenAiTranscriptionReservationUsd,
   isSupportedOpenAiTranscriptionModel,
 } from "./pricing-and-budget.mjs";
-import { hashOpaqueValue } from "./privacy-sanitizer.mjs";
+import { hashOpaqueValue, scanTextForLeaks } from "./privacy-sanitizer.mjs";
 
 const BUILD_PROVENANCE_FILENAME = ".voice-compare-build-provenance.json";
 const TRACKED_DIST_MODULES = [
@@ -75,6 +75,16 @@ function computeDistIdentityFromDisk(workerDist) {
 
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+const SAFE_ERROR_IDENTIFIER_RE = /^[A-Za-z0-9._:-]{1,96}$/;
+
+function sanitizeErrorIdentifier(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || !SAFE_ERROR_IDENTIFIER_RE.test(trimmed)) return null;
+  if (!scanTextForLeaks(trimmed).ok) return null;
+  return trimmed;
 }
 
 /**
@@ -256,9 +266,13 @@ export function extractOpenAiUsageObservation(
       content_index: contentIndex,
       transcription_model: transcriptionModel,
       error_code:
-        errObj && typeof errObj.code === "string" ? errObj.code : null,
+        errObj && typeof errObj.code === "string"
+          ? sanitizeErrorIdentifier(errObj.code)
+          : null,
       error_type:
-        errObj && typeof errObj.type === "string" ? errObj.type : null,
+        errObj && typeof errObj.type === "string"
+          ? sanitizeErrorIdentifier(errObj.type)
+          : null,
     };
   }
   if (frame.type === "response.created" && isPlainObject(frame.response)) {
@@ -286,32 +300,62 @@ export function extractOpenAiUsageObservation(
     };
   }
   if (frame.type === "response.done") {
+    const responseObj = isPlainObject(frame.response) ? frame.response : null;
     const responseId =
-      isPlainObject(frame.response) &&
-      typeof frame.response.id === "string" &&
-      frame.response.id.length > 0
-        ? frame.response.id
+      responseObj &&
+      typeof responseObj.id === "string" &&
+      responseObj.id.length > 0
+        ? responseObj.id
         : null;
     const responseStatus =
-      isPlainObject(frame.response) && typeof frame.response.status === "string"
-        ? frame.response.status
+      responseObj && typeof responseObj.status === "string"
+        ? sanitizeErrorIdentifier(responseObj.status)
         : null;
-    if (
-      !isPlainObject(frame.response) ||
-      !isPlainObject(frame.response.usage)
-    ) {
+    const statusDetails =
+      responseObj && isPlainObject(responseObj.status_details)
+        ? responseObj.status_details
+        : null;
+    const statusDetailsType =
+      statusDetails && typeof statusDetails.type === "string"
+        ? sanitizeErrorIdentifier(statusDetails.type)
+        : null;
+    const statusError =
+      statusDetails && isPlainObject(statusDetails.error)
+        ? statusDetails.error
+        : null;
+    const errorCode = statusError
+      ? sanitizeErrorIdentifier(statusError.code)
+      : null;
+    const errorType = statusError
+      ? sanitizeErrorIdentifier(statusError.type)
+      : null;
+    const responseFailed =
+      responseStatus === "failed" ||
+      statusDetailsType === "failed" ||
+      statusError !== null;
+    const failureFields = responseFailed
+      ? {
+          response_failed: true,
+          error_code: errorCode,
+          error_type: errorType,
+        }
+      : {};
+    if (!responseObj || !isPlainObject(responseObj.usage)) {
       return {
         kind: "provider_usage_missing",
         provider: "openai_realtime",
         response_id_sha256: responseId ? hashOpaqueValue(responseId) : null,
         response_status: responseStatus,
+        ...failureFields,
       };
     }
-    const sanitizedUsage = sanitizeOpenAiUsageObject(frame.response.usage);
+    const sanitizedUsage = sanitizeOpenAiUsageObject(responseObj.usage);
     return {
       kind: "provider_usage",
       provider: "openai_realtime",
       response_id_sha256: responseId ? hashOpaqueValue(responseId) : null,
+      ...(responseStatus ? { response_status: responseStatus } : {}),
+      ...failureFields,
       usage: sanitizedUsage,
     };
   }
@@ -320,9 +364,13 @@ export function extractOpenAiUsageObservation(
       kind: "provider_error",
       provider: "openai_realtime",
       error_code:
-        typeof frame.error.code === "string" ? frame.error.code : null,
+        typeof frame.error.code === "string"
+          ? sanitizeErrorIdentifier(frame.error.code)
+          : null,
       error_type:
-        typeof frame.error.type === "string" ? frame.error.type : null,
+        typeof frame.error.type === "string"
+          ? sanitizeErrorIdentifier(frame.error.type)
+          : null,
     };
   }
   return null;
@@ -743,6 +791,7 @@ export function installUsageObserverOnTransportFactory({
   getProviderBudgetState = () => null,
   requestTranscriptionReservation = null,
   transcriptionReserveTimeoutMs = DEFAULT_TRANSCRIPTION_RESERVE_TIMEOUT_MS,
+  onProviderFailure = null,
 }) {
   const original =
     hostedWebsocketModule.createHostedNativeVoiceTransportFactory;
@@ -812,6 +861,7 @@ export function installUsageObserverOnTransportFactory({
       let bufferedAudioBytes = 0;
       let connectionClosed = false;
       let connectionBlocked = false;
+      let connectionBlockedReason = null;
       let reserveInFlight = false;
       let activeReserveCancel = null;
       let authorizedCallId = null;
@@ -873,7 +923,10 @@ export function installUsageObserverOnTransportFactory({
         const processSend = (payload, { fromQueue = false } = {}) => {
           if (connectionClosed || connectionBlocked) {
             if (fromQueue) return undefined;
-            throw new Error("transcription_connection_blocked_or_closed");
+            throw new Error(
+              connectionBlockedReason ||
+                "transcription_connection_blocked_or_closed",
+            );
           }
           if (!fromQueue && (reserveInFlight || pendingSendQueue.length > 0)) {
             pendingSendQueue.push(payload);
@@ -1253,7 +1306,7 @@ export function installUsageObserverOnTransportFactory({
                   obs.kind === "provider_usage" &&
                   seenOpenAiDoneResponseIds.has(rid)
                 ) {
-                  return;
+                  if (!obs.response_failed) return;
                 }
                 seenOpenAiResponseIds.delete(rid);
                 if (obs.kind === "provider_usage") {
@@ -1269,6 +1322,17 @@ export function installUsageObserverOnTransportFactory({
               }
             }
             safeReport(obs);
+            if (obs.kind === "provider_error" || obs.response_failed === true) {
+              const failCode =
+                obs.error_code ??
+                obs.error_type ??
+                (obs.kind === "provider_error" ? "unknown" : "response_failed");
+              const failReason = `provider_error:${failCode}`;
+              connectionBlocked = true;
+              connectionBlockedReason = failReason;
+              pendingSendQueue.length = 0;
+              onProviderFailure?.(failReason);
+            }
           } else {
             const observations = extractGeminiFrameObservations(frame);
             for (const obs of observations) {
@@ -1622,6 +1686,11 @@ if (
       isEgressBlocked: () => providerEgressBlockedReason,
       getProviderBudgetState: () => providerBudgetState,
       requestTranscriptionReservation,
+      onProviderFailure: (reason) => {
+        if (!providerEgressBlockedReason) {
+          providerEgressBlockedReason = reason;
+        }
+      },
     });
     if (process.connected) {
       const identity = computeDistIdentityFromDisk(workerDist);

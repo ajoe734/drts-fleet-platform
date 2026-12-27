@@ -32,8 +32,13 @@ import {
   normalizeProviderUsage,
   parseOpenAiTranscriptionUsagePayload,
   resolveOpenAiTranscriptionPricing,
+  UNMETERED_RESPONSE_UPPER_BOUND_USD,
   // @ts-expect-error -- untyped harness module
 } from "../../../tools/voice-provider-comparison/pricing-and-budget.mjs";
+import {
+  assertSafeComparisonReport,
+  // @ts-expect-error -- untyped harness module
+} from "../../../tools/voice-provider-comparison/privacy-sanitizer.mjs";
 import {
   createSessionTokenLimitState,
   enforceOutgoingFrameTokenLimits,
@@ -2753,6 +2758,489 @@ process.stdout.write(JSON.stringify({ dialed, stopped: report.providers.openai_r
           note: testCase.label,
         }),
       ).toThrow(/ledger_globally_hard_stopped/);
+    }
+  });
+
+  it("R7-1: extracts failed OpenAI response.done status_details.error safely, dedupes usage, and preserves cancelled/completed flows", async () => {
+    // 1. Extraction + privacy sanitization for failed response.done variants.
+    const rawMessage = "synthetic sk-1234567890abcdef123456 0912345678";
+    for (const usage of [
+      { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
+      { input_tokens: 5, output_tokens: 0, total_tokens: 5 },
+      null,
+    ]) {
+      const obs = extractOpenAiUsageObservation({
+        type: "response.done",
+        event_id: "e2",
+        response: {
+          id: "r2",
+          status: "failed",
+          status_details: {
+            type: "failed",
+            error: {
+              type: "insufficient_quota",
+              code: "credit_balance_exhausted",
+              message: rawMessage,
+            },
+          },
+          output: [{ type: "message", text: "PRIVATE_OUTPUT" }],
+          usage,
+        },
+      });
+      expect(obs.kind).toBe(
+        usage ? "provider_usage" : "provider_usage_missing",
+      );
+      expect(obs.response_status).toBe("failed");
+      expect(obs.response_failed).toBe(true);
+      expect(obs.error_code).toBe("credit_balance_exhausted");
+      expect(obs.error_type).toBe("insufficient_quota");
+      const serialized = JSON.stringify(obs);
+      expect(serialized).not.toContain("synthetic");
+      expect(serialized).not.toContain("sk-123456");
+      expect(serialized).not.toContain("0912345678");
+      expect(serialized).not.toContain("PRIVATE_OUTPUT");
+      expect(assertSafeComparisonReport(obs)).toEqual(obs);
+    }
+
+    // Unsafe error identifiers (e.g. secrets/phones/free-text) are stripped.
+    const unsafeErrObs = extractOpenAiUsageObservation({
+      type: "response.done",
+      response: {
+        id: "r_unsafe",
+        status: "failed",
+        status_details: {
+          type: "failed",
+          error: {
+            type: "bad type with spaces",
+            code: "sk-1234567890abcdef123456",
+            message: rawMessage,
+          },
+        },
+        usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
+      },
+    });
+    expect(unsafeErrObs.error_code).toBeNull();
+    expect(unsafeErrObs.error_type).toBeNull();
+    expect(unsafeErrObs.response_failed).toBe(true);
+
+    // Fallback codes: only error.type (no code), and failed with no status_details.error.
+    const typeOnlyObs = extractOpenAiUsageObservation({
+      type: "response.done",
+      response: {
+        id: "r_type_only",
+        status: "failed",
+        status_details: {
+          type: "failed",
+          error: { type: "insufficient_quota" },
+        },
+        usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
+      },
+    });
+    const noErrObs = extractOpenAiUsageObservation({
+      type: "response.done",
+      response: {
+        id: "r_no_err",
+        status: "failed",
+        usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
+      },
+    });
+    for (const [label, obs, expected] of [
+      ["type_only", typeOnlyObs, "provider_error:insufficient_quota"],
+      ["no_err", noErrObs, "provider_error:response_failed"],
+    ] as const) {
+      const d = makeTempDir(`drts-vpc-r7-fb-${label}-`);
+      const lp = path.join(d, "ledger.json");
+      initLedgerFile(lp, { openaiCapUsd: 5, googleCapUsd: 2 });
+      const h = createPersistentLedgerHandle(lp);
+      const m = h.createProviderCostMeter({
+        provider: "openai_realtime",
+        modelId: "gpt-realtime-2.1",
+        capUsd: 5,
+        maxCalls: 1,
+        maxResponsesPerCall: 2,
+        openaiSecretVersion: "2",
+      });
+      expect(m.beginCall("c_fb").ok).toBe(true);
+      const res = m.recordProviderObservation("c_fb", obs);
+      expect(res.ok).toBe(false);
+      expect(res.hangup).toBe(true);
+      expect(res.reason).toBe(expected);
+      expect(m.endCall("c_fb", { connectedToProvider: true }).ok).toBe(false);
+      expect(loadLedgerFile(lp).global_hard_stop.reason).toBe(expected);
+    }
+
+    // Completed and cancelled (without status_details.error) do NOT set failure flags.
+    for (const [status, statusDetails] of [
+      ["completed", undefined],
+      ["cancelled", { type: "cancelled", reason: "turn_detected" }],
+    ] as const) {
+      const obs = extractOpenAiUsageObservation({
+        type: "response.done",
+        response: {
+          id: `r_${status}`,
+          status,
+          ...(statusDetails ? { status_details: statusDetails } : {}),
+          usage: { input_tokens: 5, output_tokens: 0, total_tokens: 5 },
+        },
+      });
+      expect(obs.kind).toBe("provider_usage");
+      expect(obs.response_status).toBe(status);
+      expect(obs.response_failed).toBeUndefined();
+      expect(obs.error_code).toBeUndefined();
+      expect(obs.error_type).toBeUndefined();
+    }
+
+    // 2. Deduplication: duplicate failed response.done settles $0.00016 strictly ONCE and still hard stops.
+    {
+      const d = makeTempDir("drts-vpc-r7-dedupe-");
+      const lp = path.join(d, "ledger.json");
+      initLedgerFile(lp, { openaiCapUsd: 5, googleCapUsd: 2 });
+      const h = createPersistentLedgerHandle(lp);
+      const hangups: string[] = [];
+      const m = h.createProviderCostMeter({
+        provider: "openai_realtime",
+        modelId: "gpt-realtime-2.1",
+        capUsd: 5,
+        maxCalls: 1,
+        maxResponsesPerCall: 5,
+        openaiSecretVersion: "2",
+      });
+      expect(
+        m.beginCall("c_dedupe", {
+          onForceHangup: (r: string) => hangups.push(r),
+        }).ok,
+      ).toBe(true);
+      const failedObs = extractOpenAiUsageObservation({
+        type: "response.done",
+        response: {
+          id: "r_dup",
+          status: "failed",
+          status_details: {
+            type: "failed",
+            error: {
+              type: "insufficient_quota",
+              code: "credit_balance_exhausted",
+              message: rawMessage,
+            },
+          },
+          usage: { input_tokens: 5, output_tokens: 0, total_tokens: 5 },
+        },
+      });
+      const first = m.recordProviderObservation("c_dedupe", failedObs);
+      const second = m.recordProviderObservation("c_dedupe", failedObs);
+      expect(first.ok).toBe(false);
+      expect(first.hangup).toBe(true);
+      expect(first.reason).toBe("provider_error:credit_balance_exhausted");
+      expect(first.event_cost_usd).toBe(0.00016);
+      expect(second.ok).toBe(false);
+      expect(second.duplicate).toBe(true);
+      expect(second.hangup).toBe(true);
+      expect(second.event_cost_usd).toBe(0);
+      expect(hangups).toContain("provider_error:credit_balance_exhausted");
+      const end = m.endCall("c_dedupe", { connectedToProvider: true });
+      expect(end.ok).toBe(false);
+      expect(m.spentUsd).toBe(0.00016);
+      expect(loadLedgerFile(lp).global_hard_stop.reason).toBe(
+        "provider_error:credit_balance_exhausted",
+      );
+      expect(() =>
+        recordOpenAiTrialVerification(lp, { verifiedBy: "r7-unit" }),
+      ).toThrow(
+        /ledger_globally_hard_stopped:provider_error:credit_balance_exhausted/,
+      );
+    }
+
+    // 3. Malformed usage on failed response.done charges conservative upper bound strictly ONCE and hard stops.
+    {
+      const d = makeTempDir("drts-vpc-r7-malformed-");
+      const lp = path.join(d, "ledger.json");
+      initLedgerFile(lp, { openaiCapUsd: 5, googleCapUsd: 2 });
+      const h = createPersistentLedgerHandle(lp);
+      const m = h.createProviderCostMeter({
+        provider: "openai_realtime",
+        modelId: "gpt-realtime-2.1",
+        capUsd: 5,
+        maxCalls: 1,
+        maxResponsesPerCall: 5,
+        openaiSecretVersion: "2",
+      });
+      expect(m.beginCall("c_bad").ok).toBe(true);
+      m.recordUsageEvent(
+        "c_bad",
+        { input_tokens: 90, output_tokens: 10, total_tokens: 100 },
+        { responseId: "r1_hash" },
+      );
+      const badObs = extractOpenAiUsageObservation({
+        type: "response.done",
+        response: {
+          id: "r2_bad",
+          status: "failed",
+          status_details: {
+            type: "failed",
+            error: {
+              type: "insufficient_quota",
+              code: "credit_balance_exhausted",
+              message: rawMessage,
+            },
+          },
+          usage: { input_tokens: 5, output_tokens: 5, total_tokens: 3 },
+        },
+      });
+      const res = m.recordProviderObservation("c_bad", badObs);
+      expect(res.ok).toBe(false);
+      expect(res.hangup).toBe(true);
+      expect(res.charged_upper_bound_usd).toBe(
+        UNMETERED_RESPONSE_UPPER_BOUND_USD.openai_realtime,
+      );
+      const end = m.endCall("c_bad", { connectedToProvider: true });
+      expect(end.ok).toBe(false);
+      expect(end.callSummary.usage_status).toBe("partial_missing");
+      expect(end.callSummary.upper_bound_charged_usd).toBe(
+        UNMETERED_RESPONSE_UPPER_BOUND_USD.openai_realtime,
+      );
+      expect(end.callSummary.unmetered_connections).toBe(0);
+      expect(m.spentUsd).toBe(
+        0.00352 + UNMETERED_RESPONSE_UPPER_BOUND_USD.openai_realtime,
+      );
+      expect(loadLedgerFile(lp).global_hard_stop.stopped).toBe(true);
+      expect(loadLedgerFile(lp).openai_realtime.trial_call.completed).toBe(
+        false,
+      );
+    }
+
+    // 4. At maxResponsesPerCall=2, a failed 2nd response (0/0/0 or 5/0/5) hard-stops (NOT soft max_responses_per_call_reached).
+    for (const [label, usage2, expectedSpent] of [
+      ["u0", { input_tokens: 0, output_tokens: 0, total_tokens: 0 }, 0.00352],
+      ["u5", { input_tokens: 5, output_tokens: 0, total_tokens: 5 }, 0.00368],
+    ] as const) {
+      const d = makeTempDir(`drts-vpc-r7-maxr-${label}-`);
+      const lp = path.join(d, "ledger.json");
+      initLedgerFile(lp, { openaiCapUsd: 5, googleCapUsd: 2 });
+      const h = createPersistentLedgerHandle(lp);
+      const m = h.createProviderCostMeter({
+        provider: "openai_realtime",
+        modelId: "gpt-realtime-2.1",
+        capUsd: 5,
+        maxCalls: 1,
+        maxResponsesPerCall: 2,
+        openaiSecretVersion: "2",
+      });
+      expect(m.beginCall("c_maxr").ok).toBe(true);
+      m.recordProviderObservation(
+        "c_maxr",
+        extractOpenAiUsageObservation({
+          type: "response.done",
+          response: {
+            id: "r1",
+            status: "completed",
+            usage: { input_tokens: 90, output_tokens: 10, total_tokens: 100 },
+          },
+        }),
+      );
+      const r2Res = m.recordProviderObservation(
+        "c_maxr",
+        extractOpenAiUsageObservation({
+          type: "response.done",
+          response: {
+            id: "r2",
+            status: "failed",
+            status_details: {
+              type: "failed",
+              error: {
+                type: "insufficient_quota",
+                code: "credit_balance_exhausted",
+                message: rawMessage,
+              },
+            },
+            usage: usage2,
+          },
+        }),
+      );
+      expect(r2Res.ok).toBe(false);
+      expect(r2Res.hangup).toBe(true);
+      expect(r2Res.reason).toBe("provider_error:credit_balance_exhausted");
+      const end = m.endCall("c_maxr", { connectedToProvider: true });
+      expect(end.ok).toBe(false);
+      expect(m.spentUsd).toBe(expectedSpent);
+      expect(m.stopReason).toBe("provider_error:credit_balance_exhausted");
+      expect(loadLedgerFile(lp).global_hard_stop.reason).toBe(
+        "provider_error:credit_balance_exhausted",
+      );
+      expect(loadLedgerFile(lp).openai_realtime.trial_call.completed).toBe(
+        false,
+      );
+      expect(() =>
+        recordOpenAiTrialVerification(lp, { verifiedBy: "r7-unit" }),
+      ).toThrow(
+        /ledger_globally_hard_stopped:provider_error:credit_balance_exhausted/,
+      );
+    }
+
+    // 5. Normal cancelled response (turn_detected) remains verifiable in openai-trial and completes full.
+    {
+      const d = makeTempDir("drts-vpc-r7-cancel-");
+      const lp = path.join(d, "ledger.json");
+      initLedgerFile(lp, { openaiCapUsd: 5, googleCapUsd: 2 });
+      const h = createPersistentLedgerHandle(lp);
+      const googleLedger = h.createGoogleSharedLedger();
+      await runSameConditionComparison({
+        condition: makeCondition({ maxResponsesPerCall: 5 }),
+        providers: [
+          { provider: "openai_realtime", modelId: "gpt-realtime-2.1" },
+        ],
+        authorization: makeValidAuth({
+          executionStage: "openai-trial",
+          providers: ["openai_realtime"],
+          approvedMaxCallsPerProvider: 1,
+          openaiTrialVerified: false,
+        }),
+        createCostMeter: ({
+          provider,
+          modelId,
+        }: {
+          provider: string;
+          modelId: string;
+        }) =>
+          h.createProviderCostMeter({
+            provider,
+            modelId,
+            capUsd: 5,
+            maxCalls: 1,
+            maxResponsesPerCall: 5,
+            openaiSecretVersion: "2",
+            googleLedger,
+          }),
+        resetDbState: async () => ({ initialDbStateSha256: VALID_DB_SHA }),
+        callDriver: {
+          runCallGroup: async ({
+            recordProviderObservation,
+          }: {
+            recordProviderObservation: (o: Record<string, unknown>) => unknown;
+          }) => {
+            recordProviderObservation(
+              extractOpenAiUsageObservation({
+                type: "response.done",
+                response: {
+                  id: "r1",
+                  status: "completed",
+                  usage: {
+                    input_tokens: 90,
+                    output_tokens: 10,
+                    total_tokens: 100,
+                  },
+                },
+              }),
+            );
+            recordProviderObservation(
+              extractOpenAiUsageObservation({
+                type: "response.done",
+                response: {
+                  id: "r2",
+                  status: "cancelled",
+                  status_details: {
+                    type: "cancelled",
+                    reason: "turn_detected",
+                  },
+                  usage: {
+                    input_tokens: 5,
+                    output_tokens: 0,
+                    total_tokens: 5,
+                  },
+                },
+              }),
+            );
+            return { connectedToProvider: true, observationsByScenario: {} };
+          },
+        },
+      });
+      expect(loadLedgerFile(lp).global_hard_stop.stopped).toBe(false);
+      expect(loadLedgerFile(lp).openai_realtime.trial_call.completed).toBe(
+        true,
+      );
+      recordOpenAiTrialVerification(lp, {
+        verifiedBy: "r7-unit",
+        note: "cancelled-ok",
+      });
+      let openaiCalls = 0;
+      let geminiCalls = 0;
+      await runSameConditionComparison({
+        condition: makeCondition({ maxResponsesPerCall: 5 }),
+        providers: [
+          { provider: "openai_realtime", modelId: "gpt-realtime-2.1" },
+          {
+            provider: "gemini_live",
+            modelId: "gemini-live-2.5-flash-native-audio",
+          },
+        ],
+        authorization: makeValidAuth({
+          executionStage: "full",
+          approvedMaxCallsPerProvider: 3,
+          openaiTrialVerified: true,
+        }),
+        createCostMeter: ({
+          provider,
+          modelId,
+        }: {
+          provider: string;
+          modelId: string;
+        }) =>
+          h.createProviderCostMeter({
+            provider,
+            modelId,
+            capUsd: provider === "openai_realtime" ? 5 : 2,
+            maxCalls: 3,
+            maxResponsesPerCall: 5,
+            openaiSecretVersion: provider === "openai_realtime" ? "2" : null,
+            googleLedger,
+          }),
+        resetDbState: async () => ({ initialDbStateSha256: VALID_DB_SHA }),
+        callDriver: {
+          runCallGroup: async ({
+            provider,
+            recordProviderObservation,
+          }: {
+            provider: string;
+            recordProviderObservation: (o: Record<string, unknown>) => unknown;
+          }) => {
+            if (provider === "openai_realtime") {
+              openaiCalls += 1;
+              recordProviderObservation(
+                extractOpenAiUsageObservation({
+                  type: "response.done",
+                  response: {
+                    id: `r_${openaiCalls}`,
+                    status: "cancelled",
+                    status_details: {
+                      type: "cancelled",
+                      reason: "turn_detected",
+                    },
+                    usage: {
+                      input_tokens: 90,
+                      output_tokens: 10,
+                      total_tokens: 100,
+                    },
+                  },
+                }),
+              );
+            } else {
+              geminiCalls += 1;
+              recordProviderObservation({
+                kind: "provider_usage",
+                provider: "gemini_live",
+                usage: {
+                  promptTokenCount: 261,
+                  responseTokenCount: 40,
+                  totalTokenCount: 413,
+                },
+              });
+            }
+            return { connectedToProvider: true, observationsByScenario: {} };
+          },
+        },
+      });
+      expect(openaiCalls).toBe(2);
+      expect(geminiCalls).toBe(3);
+      expect(loadLedgerFile(lp).global_hard_stop.stopped).toBe(false);
     }
   });
 });
