@@ -903,7 +903,11 @@ export class NativeVoiceCallRoute {
   // settles instead of short-circuiting against a soon-to-be-invalidated ref.
   private pendingConfirmationChanges = new Map<
     string,
-    | { readonly kind: "invalidate"; readonly proposalRef: string }
+    | {
+        readonly kind: "invalidate";
+        readonly proposalRef: string;
+        readonly hadActiveConfirmation: boolean;
+      }
     | { readonly kind: "prepare"; readonly taskRef: string | undefined }
     | { readonly kind: "handoff" }
   >();
@@ -2838,7 +2842,8 @@ export class NativeVoiceCallRoute {
       if (
         this.pendingConfirmation !== undefined ||
         this.armedConfirmationProposalRef !== undefined ||
-        this.readbackRetry !== undefined
+        this.readbackRetry !== undefined ||
+        this.hasPendingActiveInvalidate(proposalRef)
       )
         return CONFIRMATION_READBACK_BUSY_INSTRUCTION;
       if (
@@ -2889,15 +2894,42 @@ export class NativeVoiceCallRoute {
     );
   }
 
+  private hasPendingActiveInvalidate(proposalRef: string): boolean {
+    for (const change of this.pendingConfirmationChanges.values()) {
+      if (
+        change.kind === "invalidate" &&
+        change.hadActiveConfirmation &&
+        change.proposalRef === proposalRef
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private hasPendingConfirmationChange(
     proposalRef: string | undefined,
+    incomingProposal?: NativeVoiceToolProposalEvent["proposal"],
   ): boolean {
     if (!proposalRef || this.pendingConfirmationChanges.size === 0)
       return false;
+    const presentingSameProposal =
+      incomingProposal?.name === "present_confirmation" &&
+      incomingProposal.args.proposal_ref === proposalRef;
+    if (
+      presentingSameProposal &&
+      this.hasPendingActiveInvalidate(proposalRef)
+    ) {
+      return false;
+    }
     const rec = this.preparedProposals.get(proposalRef);
     for (const change of this.pendingConfirmationChanges.values()) {
       if (change.kind === "handoff") return true;
-      if (change.kind === "invalidate" && change.proposalRef === proposalRef)
+      if (
+        change.kind === "invalidate" &&
+        change.proposalRef === proposalRef &&
+        !presentingSameProposal
+      )
         return true;
       if (
         change.kind === "prepare" &&
@@ -3195,6 +3227,7 @@ export class NativeVoiceCallRoute {
     const activeProposalRefAtEnqueue = this.activeConfirmationProposalRef();
     const hasPendingChange = this.hasPendingConfirmationChange(
       activeProposalRefAtEnqueue,
+      event.proposal,
     );
     const checksPresentGate =
       !preemptsIsolatedConfirmation &&
@@ -3267,9 +3300,17 @@ export class NativeVoiceCallRoute {
         (event.proposal.args.decision === "correct" ||
           event.proposal.args.decision === "reject")
       ) {
+        const targetRef = event.proposal.args.proposal_ref;
+        const hadActiveConfirmation =
+          this.pendingConfirmation?.proposalRef === targetRef ||
+          this.armedConfirmationProposalRef === targetRef ||
+          this.readbackRetry?.proposalRef === targetRef ||
+          (this.completedReadback?.proposalRef === targetRef &&
+            !this.isReadbackExpired(this.completedReadback));
         this.pendingConfirmationChanges.set(callId, {
           kind: "invalidate",
-          proposalRef: event.proposal.args.proposal_ref,
+          proposalRef: targetRef,
+          hadActiveConfirmation,
         });
       } else if (event.proposal.name.startsWith("prepare_")) {
         const rawTaskRef = (event.proposal.args as Record<string, unknown>)
