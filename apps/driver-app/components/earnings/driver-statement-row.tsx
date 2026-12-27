@@ -10,8 +10,13 @@ import {
 import { Ionicons } from "@expo/vector-icons";
 import type { DriverStatementRecord } from "@drts/contracts";
 import { Banner, Btn, Pill, driverCanvasTheme } from "../canvas-primitives";
-import { formatDriverError, getDriverClient } from "../../lib/api-client";
 import {
+  formatDriverError,
+  getDriverClient,
+  resolveDriverApiBaseUrl,
+} from "../../lib/api-client";
+import {
+  driverStatementDownloadUrl,
   getDriverEarningsStatement,
   resolveDriverStatementDownload,
 } from "../../lib/driver-statement-actions";
@@ -102,7 +107,9 @@ export function DriverStatementRow({
           return;
         }
         try {
-          await Linking.openURL(target.url);
+          await Linking.openURL(
+            driverStatementDownloadUrl(target.url, resolveDriverApiBaseUrl()),
+          );
         } catch (openError) {
           if (generation.current === requestGeneration) {
             setError(() => () =>

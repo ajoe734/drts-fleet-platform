@@ -379,7 +379,7 @@ export class DriverLeaveRepository {
       }
       const startMs = new Date(leave.startTime).getTime();
       const endMs = new Date(leave.endTime).getTime();
-      if (nowMs >= startMs && nowMs <= endMs) {
+      if (nowMs >= startMs && nowMs < endMs) {
         return true;
       }
     }

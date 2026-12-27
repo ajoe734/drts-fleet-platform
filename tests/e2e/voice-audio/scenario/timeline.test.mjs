@@ -121,15 +121,19 @@ for (const [caseId, ...turns] of [
   ["VA-L06", "utt_l06_01", "utt_l06_02"],
   ["VA-L07", "utt_l07_01"],
   ["VA-L08", "utt_l08_01", "utt_l08_02"],
+  ["VA-C01", "utt_c01_01"],
   ["VA-C02", "utt_c02_01", "utt_c02_02"],
   ["VA-C03", "utt_c03_01", "utt_c03_02"],
   ["VA-C04", "utt_c04_01"],
   ["VA-C05", "utt_c05_01"],
+  ["VA-C09", "utt_c09_01"],
+  ["VA-H03", "utt_h03_01"],
   ["VA-H05", "utt_h05_01"],
   ["VA-H08", "utt_h08_01"],
   ["VA-G01", "utt_g01_01", "utt_g01_02"],
   ["VA-G04", "utt_g04_01"],
   ["VA-G05", "utt_g05_01", "utt_g05_02"],
+  ["VA-S02", "utt_s02_01", "utt_s02_02"],
 ]) {
   test(`${caseId} is ready with every caller turn bound to its manifest audio`, () => {
     const plan = compileCase(caseId, realPlaybackIndex);
@@ -166,6 +170,32 @@ for (const [caseId, gaps, ...turns] of [
   ["VA-L09", { utt_l09_01: 1, utt_l09_02: 2 }, "utt_l09_03"],
 ]) {
   test(`${caseId} stays blocked on the turns that were not heard correctly`, () => {
+    const plan = compileCase(caseId, realPlaybackIndex);
+    assert.equal(plan.readiness, "blocked");
+    assert.deepEqual(
+      plan.gaps,
+      Object.entries(gaps).map(([turn_id, step]) => ({
+        step,
+        turn_id,
+        reason: "no_playback_asset_for_case_turn",
+      })),
+    );
+    assert.deepEqual(
+      plannedAudio(plan),
+      turns.map((turnId) => manifestAudio(caseId, turnId)),
+    );
+  });
+}
+
+for (const [caseId, gaps, ...turns] of [
+  ["VA-B06", { utt_b06_02: 2 }, "utt_b06_01"],
+  ["VA-B07", { utt_b07_01: 1 }, "utt_b07_02"],
+  ["VA-B08", { utt_b08_01: 1 }, "utt_b08_02"],
+  ["VA-B09", { utt_b09_02: 3 }, "utt_b09_01"],
+  ["VA-B10", { utt_b10_01: 1 }, "utt_b10_02"],
+  ["VA-H04", { utt_h04_02: 2 }, "utt_h04_01"],
+]) {
+  test(`${caseId} binds its verified DEV-3 turn and stays blocked on remaining missing turns`, () => {
     const plan = compileCase(caseId, realPlaybackIndex);
     assert.equal(plan.readiness, "blocked");
     assert.deepEqual(

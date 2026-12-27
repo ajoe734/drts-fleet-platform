@@ -104,6 +104,7 @@ function createOwnedMobilityService(
 async function createCancelablePartnerBooking(
   service: OwnedMobilityService,
   tenantPartnerService: TenantPartnerService,
+  pickupHours = 2,
 ) {
   const verification = await tenantPartnerService.verifyPartnerEligibility({
     entrySlug: "bank-demo-alpha-airport",
@@ -132,8 +133,8 @@ async function createCancelablePartnerBooking(
       direction: "pickup",
       pickup: { address: "桃園機場第二航廈" },
       dropoff: { address: "台北市信義區松高路11號" },
-      reservationWindowStart: defaultReservationWindowStart(),
-      reservationWindowEnd: defaultReservationWindowEnd(),
+      reservationWindowStart: defaultReservationWindowStart(pickupHours),
+      reservationWindowEnd: defaultReservationWindowEnd(pickupHours + 1),
       passenger: { name: "測試乘客", phone: "0911222333" },
       flightNo: "CI-001",
     },
@@ -144,6 +145,125 @@ async function createCancelablePartnerBooking(
 }
 
 describe("OwnedMobilityService.cancelPartnerBooking", () => {
+  it.each([
+    [2, 60],
+    [0.75, 2],
+  ])(
+    "reads the effective deadline for pickup in %s hours",
+    async (hours, minutes) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        const start = Date.parse("2026-12-27T11:00:00Z");
+        vi.setSystemTime(start);
+        const partner = new TenantPartnerService(
+          new AuditNotificationService(),
+        );
+        const service = createOwnedMobilityService(partner);
+        const { created, identity } = await createCancelablePartnerBooking(
+          service,
+          partner,
+          hours,
+        );
+        const end = start + minutes * 60_000;
+        const read = () =>
+          service.resolvePartnerOrderView(created.orderId, identity);
+        vi.setSystemTime(end);
+        expect((await read()).cancellationWindow).toEqual({
+          canCancel: true,
+          cancelableUntil: new Date(end).toISOString(),
+          asOf: new Date(end).toISOString(),
+        });
+        vi.setSystemTime(end + 1);
+        expect((await read()).cancellationWindow?.canCancel).toBe(false);
+        await expect(
+          service.cancelPartnerBooking(
+            "tenant-demo-001",
+            created.bookingId,
+            {},
+            identity,
+          ),
+        ).rejects.toMatchObject({ status: 409, code: "ORDER_NOT_CANCELABLE" });
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each([0, 1])(
+    "honours the rescheduled cutoff plus %i ms on the same order",
+    async (delay) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        vi.setSystemTime(new Date("2026-12-27T11:00:00Z"));
+        const partner = new TenantPartnerService(
+          new AuditNotificationService(),
+        );
+        const service = createOwnedMobilityService(partner);
+        const { created, identity } = await createCancelablePartnerBooking(
+          service,
+          partner,
+        );
+        const tenant = "tenant-demo-001";
+        const read = () =>
+          service.resolvePartnerOrderView(created.orderId, identity);
+        const original = await read();
+        expect(original.cancellationWindow?.cancelableUntil).toBe(
+          "2026-12-27T12:00:00.000Z",
+        );
+
+        vi.setSystemTime(new Date("2026-12-27T12:00:00Z"));
+        await service.updateTenantBooking(
+          tenant,
+          created.bookingId,
+          {
+            reservationWindowStart: "2026-12-27T14:30:00.000Z",
+            reservationWindowEnd: "2026-12-27T15:30:00.000Z",
+            flightNo: "SIM002",
+            terminal: "T1",
+          },
+          {
+            actorType: "tenant_admin",
+            actorId: "sim-admin",
+            tenantId: tenant,
+          } as BootstrapRequestIdentity,
+        );
+        const cutoff = "2026-12-27T13:30:00.000Z";
+        vi.setSystemTime(Date.parse(cutoff) + delay);
+        expect(await read()).toMatchObject({
+          bookingId: created.bookingId,
+          orderId: created.orderId,
+          flightNo: "SIM002",
+          terminal: "T1",
+          modifiableUntil: cutoff,
+          cancellationWindow: {
+            canCancel: delay === 0,
+            cancelableUntil: cutoff,
+          },
+        });
+        const cancel = service.cancelPartnerBooking(
+          tenant,
+          created.bookingId,
+          {},
+          identity,
+        );
+        if (delay === 0) {
+          await expect(cancel).resolves.toMatchObject({ status: "cancelled" });
+        } else {
+          await expect(cancel).rejects.toMatchObject({
+            status: 409,
+            code: "ORDER_NOT_CANCELABLE",
+          });
+        }
+        expect(await read()).toMatchObject({
+          status: delay === 0 ? "cancelled" : original.status,
+          cancellationWindow: { canCancel: false },
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it("cancels a partner-owned booking and then rejects a repeat cancel on the same order (reused state machine, no silent double-cancel)", async () => {
     const tenantPartnerService = new TenantPartnerService(
       new AuditNotificationService(),
@@ -509,6 +629,12 @@ describe("OwnedMobilityService.cancelPartnerBooking via a bank-issuer-signed emb
       { allowInternalBootstrap: true },
     );
 
+    expect(
+      await service.resolvePartnerOrderView(
+        created.orderId,
+        resolution.identity as BootstrapRequestIdentity,
+      ),
+    ).toMatchObject({ cancellationWindow: { canCancel: true } });
     const cancelled = await service.cancelPartnerBooking(
       "tenant-demo-001",
       created.bookingId,
@@ -604,6 +730,12 @@ describe("OwnedMobilityService.cancelPartnerBooking via a bank-issuer-signed emb
       { allowInternalBootstrap: true },
     );
 
+    expect(
+      await service.resolvePartnerOrderView(
+        created.orderId,
+        resolution.identity as BootstrapRequestIdentity,
+      ),
+    ).toMatchObject({ cancellationWindow: { canCancel: false } });
     const attempt = service.cancelPartnerBooking(
       "tenant-demo-001",
       created.bookingId,

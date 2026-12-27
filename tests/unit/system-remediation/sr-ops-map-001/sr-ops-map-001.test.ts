@@ -15,8 +15,11 @@ import {
   buildOpsMapBoardModel,
   buildOpsMapTileViewport,
   getDefaultOpsMapZoom,
+  getOpsMapOrderFocusView,
   normalizeOpsMapBounds,
   projectOpsMapPointToViewport,
+  resolveOpsMapBasemapStatus,
+  resolveOpsMapOrderPlacement,
   resolveOpsMapTileUrlTemplate,
   shiftOpsMapCenter,
 } from "../../../../apps/ops-console-web/app/dispatch/ops-map-board";
@@ -522,6 +525,88 @@ describe("SR-OPS-MAP-001: Location Freshness, Timeout & Degraded State", () => {
 
   it("returns null bounds when points array is empty", () => {
     expect(normalizeOpsMapBounds([])).toBeNull();
+  });
+});
+
+describe("SR-OPS-MAP-001: Basemap Load State & Order Focus", () => {
+  it.each([
+    // external layer, tiles, loaded, failed, expected
+    ["ready", 9, 0, 9, "ready"],
+    ["loading", 9, 9, 0, "ready"],
+    ["loading", 9, 0, 9, "loading"],
+    ["fallback", 9, 8, 0, "loading"],
+    ["fallback", 9, 9, 0, "ready"],
+    ["fallback", 9, 8, 1, "partial"],
+    ["fallback", 9, 0, 9, "failed"],
+    ["error", 9, 9, 0, "ready"],
+    ["error", 9, 0, 9, "failed"],
+    ["loading", 0, 0, 0, "loading"],
+    ["error", 0, 0, 0, "failed"],
+    ["fallback", 0, 0, 0, "unconfigured"],
+  ] as const)(
+    "external layer %s with %i tiles, %i loaded and %i failed is %s",
+    (externalLayer, tileCount, loadedTileCount, failedTileCount, expected) => {
+      expect(
+        resolveOpsMapBasemapStatus({
+          externalLayer,
+          tileCount,
+          loadedTileCount,
+          failedTileCount,
+        }),
+      ).toBe(expected);
+    },
+  );
+
+  it.each([
+    ["short trip", 25.033879, 121.568743],
+    ["cross-island trip", 22.6273, 120.3014],
+    ["same point", 25.037519, 121.56368],
+  ])("fits pickup and dropoff of a %s in the located view", (_, lat, lng) => {
+    const order = makeOrder({ dropoff: { address: "終點", lat, lng } });
+    const model = buildOpsMapBoardModel({
+      orders: [order],
+      orderJobMap: {},
+      candidatesByJobId: {},
+    });
+    const view = getOpsMapOrderFocusView(order)!;
+    const viewport = buildOpsMapTileViewport({
+      bounds: normalizeOpsMapBounds(model.points)!,
+      centerLat: view.lat,
+      centerLng: view.lng,
+      zoom: view.zoom,
+    });
+    expect(viewport.zoom).toBe(view.zoom);
+    for (const point of model.points) {
+      const { leftPct, topPct } = projectOpsMapPointToViewport(point, viewport);
+      expect(Math.abs(leftPct - 50)).toBeLessThan(50);
+      expect(Math.abs(topPct - 50)).toBeLessThan(50);
+    }
+    expect(
+      resolveOpsMapOrderPlacement({
+        order,
+        matchesMapFilters: true,
+        model,
+        viewport,
+      }),
+    ).toBe("on_map");
+  });
+
+  it("draws the focused order in addition to the first orders of a long queue", () => {
+    const orders = Array.from({ length: 12 }, (_, index) =>
+      makeOrder({ orderId: `order-${index + 1}` }),
+    );
+    const drawn = (focusOrderId: string | null) =>
+      buildOpsMapBoardModel({
+        orders,
+        orderJobMap: {},
+        candidatesByJobId: {},
+        focusOrderId,
+      }).routeSegments.map((route) => route.orderId);
+    const firstTen = orders.slice(0, 10).map((order) => order.orderId);
+    expect(drawn(null)).toEqual(firstTen);
+    expect(drawn("order-3")).toEqual(firstTen);
+    expect(drawn("order-12")).toEqual([...firstTen, "order-12"]);
+    expect(drawn("order-gone")).toEqual(firstTen);
   });
 });
 

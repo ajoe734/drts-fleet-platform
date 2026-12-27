@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   FleetSupplyRenewalTargetsResponse,
   SupplyDocumentRecord,
+  SupplyRenewalSubmissionType,
   SupplySubmissionRecord,
 } from "@drts/contracts";
 import {
@@ -616,7 +617,7 @@ describe("BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025: Fleet & Platform Ren
     );
   });
 
-  it("saves renewal draft via /renewal endpoint, uploads proof via C125, and submits from SupplySubmissionDetailView", async () => {
+  function contractFixture() {
     const initialDetail: SupplySubmissionDetail = {
       submission: {
         submissionId: "sub-veh-ren-002",
@@ -681,6 +682,310 @@ describe("BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025: Fleet & Platform Ren
       uploadedAt: "2026-10-25T10:05:00.000Z",
     };
 
+    return { initialDetail, uploadedDoc };
+  }
+
+  function pendingDetail() {
+    let resolve!: (response: Response) => void;
+    const response = new Promise<Response>((done) => {
+      resolve = done;
+    });
+    return { response, resolve };
+  }
+
+  function uploadFixture(
+    type: SupplyRenewalSubmissionType = "contract_update",
+  ) {
+    const { initialDetail, uploadedDoc } = contractFixture();
+    const { submission } = initialDetail;
+    submission.submissionType = type;
+    if (type === "profile_correction") {
+      const driver = sampleTargets.drivers[0]!;
+      submission.canonicalVehicleId = null;
+      submission.canonicalDriverId = driver.driverId;
+      submission.subjectDriverId = driver.driverId;
+      submission.subjectVehicleId = null;
+      initialDetail.driverDraft = {
+        ...driver,
+        submissionId: submission.submissionId,
+        preferredVehicleSubmissionId: null,
+      };
+      initialDetail.vehicleDraft = null;
+    }
+    const request = vi.fn();
+    vi.stubGlobal("fetch", request);
+    const view = (detail: SupplySubmissionDetail) => (
+      <FleetLanguageProvider defaultLocale="zh">
+        <SupplySubmissionDetailView initialDetail={detail} source="live" />
+      </FleetLanguageProvider>
+    );
+    const page = render(view(initialDetail));
+    const field = (id: string) =>
+      page.container.querySelector<HTMLInputElement | HTMLSelectElement>(
+        "#upload-" + id,
+      )!;
+    const upload = screen.getByRole<HTMLButtonElement>("button", {
+      name: /建立 upload intent 並確認/,
+    });
+    const submit = screen.getByRole<HTMLButtonElement>("button", {
+      name: /^送審/,
+    });
+    const documents: SupplyDocumentRecord[] = [];
+    const detail = () => ({
+      ...initialDetail,
+      submission: { ...submission, revisionNo: documents.length + 1 },
+      documents: [...documents],
+    });
+    const select = (documentType: SupplyDocumentRecord["documentType"]) => {
+      const name = documentType + ".pdf";
+      fireEvent.change(field("doc-type"), { target: { value: documentType } });
+      fireEvent.change(field("file"), {
+        target: {
+          files: [
+            new File(["contract-pdf"], name, { type: "application/pdf" }),
+          ],
+        },
+      });
+      fireEvent.change(field("effective-from"), {
+        target: { value: uploadedDoc.effectiveFrom },
+      });
+      fireEvent.change(field("effective-until"), {
+        target: { value: uploadedDoc.effectiveUntil },
+      });
+      return {
+        ...uploadedDoc,
+        documentType,
+        documentId: documentType,
+        fileObjectKey: "proof/" + name,
+        originalFileName: name,
+      };
+    };
+    const start = async (
+      doc: SupplyDocumentRecord,
+      reply?: Promise<Response>,
+    ) => {
+      documents.push(doc);
+      request
+        .mockResolvedValueOnce(
+          Response.json({
+            data: {
+              submissionId: submission.submissionId,
+              objectKey: doc.fileObjectKey,
+              uploadUrl:
+                "/api/fleet-partner/supply-submissions/" +
+                submission.submissionId +
+                "/documents/content",
+              method: "PUT",
+              headers: {},
+            },
+          }),
+        )
+        .mockResolvedValueOnce(Response.json({ data: { scan_state: "clean" } }))
+        .mockResolvedValueOnce(Response.json({ data: doc }))
+        .mockReturnValueOnce(
+          reply ?? Promise.resolve(Response.json({ data: detail() })),
+        );
+      fireEvent.click(upload);
+      await waitFor(() =>
+        expect(request).toHaveBeenCalledTimes(4 * documents.length),
+      );
+    };
+    return {
+      select,
+      start,
+      view,
+      page,
+      field,
+      request,
+      upload,
+      submit,
+      detail,
+    };
+  }
+
+  describe.each(["normal", "delayed"])("%s detail response", (timing) => {
+    it.each([
+      [
+        "profile_correction",
+        "professional_driver_license",
+        "taxi_driver_registration",
+      ],
+      [
+        "contract_update",
+        "fleet_participation_contract",
+        "vehicle_registration",
+      ],
+      ["insurance_update", "insurance_policy", null],
+    ] as const)(
+      "keeps the confirmed %s revision until the next file and submit",
+      async (type, first, second) => {
+        const {
+          select,
+          start,
+          field,
+          request,
+          upload,
+          submit,
+          detail,
+          page,
+          view,
+        } = uploadFixture(type);
+        const save = screen.getByRole<HTMLButtonElement>("button", {
+          name: /儲存草稿/,
+        });
+        const revision = () =>
+          screen.getByText("版本").nextElementSibling?.textContent;
+        const types = second ? [first, second] : [first];
+        for (const documentType of types) {
+          const previous = detail();
+          const doc = select(documentType);
+          const held = timing === "delayed" ? pendingDetail() : null;
+          await start(doc, held?.response);
+          if (held) {
+            for (const id of [
+              "doc-type",
+              "file",
+              "effective-from",
+              "effective-until",
+            ]) {
+              expect(field(id).disabled).toBe(true);
+            }
+            expect(upload.disabled).toBe(true);
+            expect(submit.disabled).toBe(true);
+            expect(save.disabled).toBe(true);
+            if (previous.documents.length) {
+              expect(
+                screen.getByRole<HTMLButtonElement>("button", { name: "刪除" })
+                  .disabled,
+              ).toBe(true);
+            }
+            await act(async () =>
+              held.resolve(Response.json({ data: detail() })),
+            );
+          }
+          await waitFor(() => expect(field("doc-type").disabled).toBe(false));
+          expect(field("file").disabled).toBe(false);
+          expect(revision()).toBe(String(previous.submission.revisionNo + 1));
+          if (previous.documents.length) {
+            // The router refresh triggered by the first file can arrive after the second GET.
+            page.rerender(view(previous));
+            expect(revision()).toBe("3");
+          }
+          for (const row of detail().documents) {
+            expect(
+              screen
+                .getByRole("link", { name: row.originalFileName })
+                .getAttribute("href"),
+            ).toContain(`/documents/${row.documentId}/download`);
+          }
+        }
+        const next = detail();
+        next.submission.status = "submitted";
+        next.submission.revisionNo++;
+        request
+          .mockResolvedValueOnce(Response.json({ data: next }))
+          .mockResolvedValueOnce(Response.json({ data: next }));
+        await act(async () => {
+          fireEvent.click(submit);
+        });
+        const writes = request.mock.calls
+          .filter(([, init]) => init.method === "POST")
+          .map(([url, init]) => {
+            const body = JSON.parse(init.body);
+            return [
+              url.split("/").pop(),
+              body.expectedRevisionNo,
+              body.documentType,
+            ];
+          });
+        expect(writes).toEqual([
+          ["upload-url", 1, first],
+          ["confirm", 1, first],
+          ...(second
+            ? [
+                ["upload-url", 2, second],
+                ["confirm", 2, second],
+              ]
+            : []),
+          ["submit", second ? 3 : 2, undefined],
+        ]);
+        expect(
+          request.mock.calls.filter(([, init]) => init.method === "PUT"),
+        ).toHaveLength(types.length);
+      },
+    );
+  });
+
+  it("retries only the failed detail read and surfaces a later writer's real revision conflict", async () => {
+    const { select, start, request, upload, detail, field } = uploadFixture();
+    const doc = select("fleet_participation_contract");
+    await start(
+      doc,
+      Promise.resolve(
+        Response.json(
+          { error: { message: "initial read failed" } },
+          { status: 503 },
+        ),
+      ),
+    );
+    expect(await screen.findByText("initial read failed")).toBeDefined();
+    expect(field("doc-type").disabled).toBe(true);
+    expect(field("file").disabled).toBe(true);
+    expect(upload.disabled).toBe(false);
+    request.mockResolvedValueOnce(Response.json({ data: detail() }));
+    fireEvent.click(upload);
+    expect(await screen.findByText(doc.originalFileName)).toBeDefined();
+    expect(request).toHaveBeenCalledTimes(5);
+    expect(request.mock.calls[4]![1].method ?? "GET").toBe("GET");
+    expect(field("file").disabled).toBe(false);
+    select("vehicle_registration");
+    request.mockResolvedValueOnce(
+      Response.json(
+        {
+          error: {
+            code: "SUBMISSION_REVISION_CONFLICT",
+            message: "changed by another editor",
+          },
+        },
+        { status: 409 },
+      ),
+    );
+    fireEvent.click(upload);
+    expect(await screen.findByText("changed by another editor")).toBeDefined();
+    expect(request).toHaveBeenCalledTimes(6);
+    expect(JSON.parse(request.mock.calls[5]![1].body).expectedRevisionNo).toBe(
+      2,
+    );
+    expect(field("file").disabled).toBe(false);
+    expect(screen.getByText(doc.originalFileName)).toBeDefined();
+  });
+
+  it.each(["switch", "unmount"])(
+    "ignores a late document read after %s",
+    async (action) => {
+      const { view, page, select, start, field, detail } = uploadFixture();
+      const held = pendingDetail();
+      const doc = select("fleet_participation_contract");
+      await start(doc, held.response);
+      if (action === "switch") {
+        const { initialDetail: other } = contractFixture();
+        other.submission.submissionId = "second-request";
+        page.rerender(view(other));
+        expect(field("doc-type").disabled).toBe(false);
+        select("vehicle_registration");
+      } else page.unmount();
+      await act(async () => {
+        held.resolve(Response.json({ data: detail() }));
+      });
+      expect(screen.queryByText(doc.originalFileName)).toBeNull();
+      expect(navMocks.refresh).not.toHaveBeenCalled();
+      if (action === "switch")
+        expect(field("doc-type").value).toBe("vehicle_registration");
+    },
+  );
+
+  it("saves renewal draft via /renewal endpoint, uploads proof via C125, and submits from SupplySubmissionDetailView", async () => {
+    const { initialDetail, uploadedDoc } = contractFixture();
     const fetcher = vi
       .fn()
       // 1. Save renewal draft PUT .../renewal

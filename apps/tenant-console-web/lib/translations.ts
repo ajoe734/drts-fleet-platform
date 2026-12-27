@@ -2499,6 +2499,7 @@ const en = {
   "reports.param.period": "Period {value}",
   "reports.param.costCenter": "Cost center {value}",
   "reports.param.passenger": "Passenger {value}",
+  "reports.param.passengerId": "Passenger ID {value}",
   "reports.param.tenant": "Tenant {value}",
   "reports.param.defaultScope": "Default tenant scope",
   "reports.empty.not_provisioned.title":
@@ -2598,6 +2599,11 @@ const en = {
   "reports.create.costCenter": "Cost center",
   "reports.create.costCenterHint":
     "Optional scope refinement, e.g. CC-FIN-001.",
+  "reports.create.tripMonthHint":
+    "Use YYYY-MM in Taipei time. Trips without a reservation use the order creation date.",
+  "reports.create.passengerId": "Passenger ID",
+  "reports.create.passengerIdHint":
+    "Optional. Enter the ID from this tenant’s passenger directory.",
   "reports.create.passenger": "Passenger",
   "reports.create.passengerHint":
     "Optional passenger drill-down for scoped export.",
@@ -6743,6 +6749,7 @@ const zh: Record<keyof typeof en, string> = {
   "reports.param.period": "期別 {value}",
   "reports.param.costCenter": "成本中心 {value}",
   "reports.param.passenger": "乘客 {value}",
+  "reports.param.passengerId": "乘客主檔 ID {value}",
   "reports.param.tenant": "租戶 {value}",
   "reports.param.defaultScope": "預設租戶範圍",
   "reports.empty.not_provisioned.title": "此租戶尚未開通報表能力",
@@ -6832,6 +6839,10 @@ const zh: Record<keyof typeof en, string> = {
   "reports.create.periodHint": "月報通常使用 YYYY-MM。",
   "reports.create.costCenter": "成本中心",
   "reports.create.costCenterHint": "選填的範圍細化，例如 CC-FIN-001。",
+  "reports.create.tripMonthHint":
+    "請填 YYYY-MM，以台北時間的預約月份為準。無預約時間時採訂單建立月份。",
+  "reports.create.passengerId": "乘客主檔 ID",
+  "reports.create.passengerIdHint": "選填，請輸入本企業乘客主檔中的 ID。",
   "reports.create.passenger": "乘客",
   "reports.create.passengerHint": "選填的乘客下鑽，用於範圍匯出。",
   "reports.create.submit": "排入報表佇列",

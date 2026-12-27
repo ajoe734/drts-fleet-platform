@@ -3272,6 +3272,34 @@ export class OwnedMobilityService
     orderId: string,
     identity?: BootstrapRequestIdentity | null,
   ): Promise<PartnerOrderReadRecord> {
+    // Evaluate the final, ownership-checked snapshot, including any newer
+    // repository state found while loading progress.
+    const view = await this.resolvePartnerOrderWithProgress(orderId, identity);
+    if (view.businessDispatchSubtype !== "credit_card_airport_transfer") {
+      return view;
+    }
+
+    const cancellationWindow = this.referralCancellationWindow(view);
+    // A legacy order can be readable without a passenger owner. The cancel
+    // command requires a recorded owner for an individual passenger.
+    try {
+      this.assertPartnerCancelOwnership(identity, view);
+    } catch (error) {
+      if (
+        !(error instanceof ApiRequestError) ||
+        error.code !== "PARTNER_SCOPE_MISMATCH"
+      ) {
+        throw error;
+      }
+      cancellationWindow.canCancel = false;
+    }
+    return { ...view, cancellationWindow };
+  }
+
+  private async resolvePartnerOrderWithProgress(
+    orderId: string,
+    identity?: BootstrapRequestIdentity | null,
+  ): Promise<PartnerOrderReadRecord> {
     // Original ownership is checked before aggregate, identity or telemetry reads.
     let order = await this.resolvePersistedOrder(orderId, identity);
     const progress: PartnerOrderProgressRecord = {
