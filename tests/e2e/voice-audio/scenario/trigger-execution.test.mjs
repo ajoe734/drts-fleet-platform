@@ -99,6 +99,7 @@ async function harness(t, id, options = {}) {
     ...options.source,
   });
   let harnessSees;
+  let feed;
   const observations = {
     provides: options.provides ?? [...EXTERNAL_OBSERVATIONS],
     subscribe(callbacks) {
@@ -109,7 +110,13 @@ async function harness(t, id, options = {}) {
   const run = createTriggerRun({
     plan,
     callIdHash: line.callIdHash,
-    source: line.source,
+    source: {
+      ...line.source,
+      subscribe(callbacks) {
+        feed = callbacks;
+        return line.source.subscribe(callbacks);
+      },
+    },
     send: line.send,
     clock,
     timeoutMs: 10_000,
@@ -150,6 +157,8 @@ async function harness(t, id, options = {}) {
         ...fields,
       }),
     broken: () => harnessSees?.error(),
+    /** An event as the source would pass it on, whatever call it is of. */
+    passes: (event) => feed.event({ atMs: clock.now(), ...event }),
     async api(path, body, data, status = 201) {
       reply = data instanceof Error ? data : formalReply(data, status);
       await voiceApi(`${API}/${path}`, {
@@ -193,7 +202,8 @@ async function harness(t, id, options = {}) {
       h.uaFrame("speech_ended", { id, audio: { sha256: `heard-${id}`, asks } });
       await settle();
     },
-    async session() {
+    /** `greeting` runs just before the session is ready. */
+    async session(greeting) {
       h.uaFrame("calling", { callId: CALL });
       const channel = { id: CARRIER, name: "PJSIP/trunk-1" };
       h.ari("StasisStart", { channel: { ...channel, protocol_id: CALL } });
@@ -208,6 +218,7 @@ async function harness(t, id, options = {}) {
         { sessionId: SESSION },
       );
       assert.deepEqual(ua.played, [], "nothing is said before session_ready");
+      await greeting?.();
       line.observeProvider({
         event_type: "provider_connected",
         provider: "openai",
@@ -516,6 +527,8 @@ test("the variant fails on a reply that came, a second attempt and a wrong recei
     ["second_effect_attempted", (h) => h.prepared("p2")],
     ["second_effect_attempted", (h) => h.confirms("p2")],
     ["receipt_of_another_operation", (h) => h.asksWhatBecame("p2")],
+    // A booking that only now went through was not the lost one.
+    ["receipt_without_query", (h) => h.confirms("p1")],
     ["event_timeout", (h) => h.asksWhatBecame("p1", "pending"), 10_000],
     ["event_timeout", () => {}, 10_000],
     ["call_ended", (h) => h.uaFrame("ended", { status: 200 })],
@@ -604,7 +617,11 @@ test("a prompt that is not the one the case waits for says nothing", async (t) =
     {},
     { armed: true, playbackGeneration: 1 },
   );
-  assert.equal((await foreign.ends()).reason, "event_timeout");
+  // Nor does its hangup end this one.
+  const bye = { type: "sip_bye", callIdHash: "call#other", status: 200 };
+  assert.equal(foreign.passes(bye), undefined);
+  const { reason, rejections } = await foreign.ends();
+  assert.deepEqual([reason, rejections], ["event_timeout", []]);
   assert.equal(foreign.ua.played.length, 1);
 });
 
@@ -710,6 +727,24 @@ test("R06 answers one location question per request, and skips a request it does
   assert.equal(twice.ua.played.length, 2);
 });
 
+test("a proposal that ran out while its answer waited is not answered", async (t) => {
+  // Open for 5 s, of which the readback takes 3.
+  for (const [wait, reason] of [
+    [1000, undefined],
+    [3000, "expired_proposal"],
+  ]) {
+    const h = await r06(t, ["first"]);
+    await h.readback("p2", { ttlMs: 5000 });
+    h.step(wait);
+    steps.expires(h);
+    assert.equal(
+      h.roles().at(-1),
+      reason ? "requestSecond" : "confirmSecondExpired",
+    );
+    if (reason) assert.equal((await h.ends(0)).reason, reason);
+  }
+});
+
 test("R06 stays silent when its events are missing, foreign, stale or in another order", async (t) => {
   const before = ["first", "second", "expires"];
   const said = ["requestFirst", "confirmFirst", "requestSecond"];
@@ -771,6 +806,17 @@ test("R06 stays silent when its events are missing, foreign, stale or in another
       (h) => {
         steps.drops(h);
         steps.returns(h, 1);
+        return ask(h);
+      },
+      late,
+    ],
+    [
+      "a connection that is not the next one",
+      before,
+      (h) => {
+        steps.drops(h);
+        h.sees("session_reconnected", { generation: 3 });
+        h.sees("snapshot_loaded", { generation: 2 });
         return ask(h);
       },
       late,
@@ -859,6 +905,29 @@ async function walk(h) {
     assert.equal(h.ua.played.length, before + 1, turn.key);
   }
 }
+
+test("a greeting that began before the caller spoke is no reply", async (t) => {
+  for (const [greets, played] of [
+    [true, 1],
+    [false, 2],
+  ]) {
+    const h = await harness(t, "VA-C07");
+    const starts = () => {
+      h.uaFrame("speech_started", { id: 70 });
+      h.step();
+    };
+    await h.session(greets ? starts : undefined);
+    h.step();
+    if (!greets) starts();
+    h.step(500);
+    h.uaFrame("speech_ended", {
+      id: 70,
+      audio: { sha256: "greeting", asks: "VA-C07/followUp" },
+    });
+    await settle();
+    assert.equal(h.ua.played.length, played);
+  }
+});
 
 test("every row speaks its own clips in its own order", async (t) => {
   const plays = {};
