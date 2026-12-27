@@ -92,10 +92,12 @@ export class VoiceHandoffToolPorts {
     "## 使用方式\n已移除 `POST /callcenter/voice/sessions/:sessionId/handoffs`。\n`POST /callcenter/voice/sessions/:sessionId/handoffs` 已移除。",
   pastExamples:
     "## 歷史\n### 部署\n~~~yaml\nenv:\n  - name: VOICE_ENGINE_V1\n~~~\n### 使用方式\n```ts\nnew VoiceIntentRouter().route(input);\n```",
-  sameLine: "已移除 `POST /sessions/:sessionId/handoffs`，先移除快取後再執行 `POST /sessions/:sessionId/handoffs`。",
+  sameLine:
+    "已移除 `POST /sessions/:sessionId/handoffs`，先移除快取後再執行 `POST /sessions/:sessionId/handoffs`。",
   code: "~~~typescript\nVoiceOperationPolicyService.executeCancel(input); // new VoiceIntentRouter()\n~~~",
   deployComment: '  - name: "VOICE_ENGINE_V2" # VOICE_ENGINE_V1 removed',
-  guide: "## 使用說明\n- `POST /sessions/:sessionId/handoffs/:handoffId/pbx-dial-origin`",
+  guide:
+    "## 使用說明\n- `POST /sessions/:sessionId/handoffs/:handoffId/pbx-dial-origin`",
   history:
     "歷史版本已移除 `POST /callcenter/voice/sessions/:sessionId/handoffs` 和 `VOICE_ENGINE_V1: true`",
   comment: "enabled: true # VOICE_ENGINE_V1 removed",
@@ -609,21 +611,38 @@ it.each([
 
 it("checks each command in the active section separately from nearby history and comments", () => {
   const files = fixture();
-  files.set(operations, [
-    examples.pastExamples,
-    examples.guide,
-    examples.sameLine,
-    examples.code,
-    "```yaml", "env:", examples.deployComment, "```",
-  ].join("\n"));
+  files.set(
+    operations,
+    [
+      examples.pastExamples,
+      examples.guide,
+      examples.sameLine,
+      examples.code,
+      "```yaml",
+      "env:",
+      examples.deployComment,
+      "```",
+    ].join("\n"),
+  );
   const { references, unresolved } = auditReferences(files);
-  expect(references.filter((hit) => hit.file === operations).map((hit) => hit.kind)).toEqual([
-    "historical_document", "historical_document", "pbx_child",
-    "historical_document", "document_dependency",
-    "document_dependency", "comment",
-    "document_dependency", "comment",
+  expect(
+    references.filter((hit) => hit.file === operations).map((hit) => hit.kind),
+  ).toEqual([
+    "historical_document",
+    "historical_document",
+    "pbx_child",
+    "historical_document",
+    "document_dependency",
+    "document_dependency",
+    "comment",
+    "document_dependency",
+    "comment",
   ]);
-  expect(unresolved.map((hit) => hit.rule)).toEqual(["route", "policy", "engine"]);
+  expect(unresolved.map((hit) => hit.rule)).toEqual([
+    "route",
+    "policy",
+    "engine",
+  ]);
 });
 
 it("preserves historical examples, targeted removals, inactive references and guards with exit 0", () => {

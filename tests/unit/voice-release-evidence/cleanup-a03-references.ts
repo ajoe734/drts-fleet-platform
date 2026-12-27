@@ -329,46 +329,80 @@ function routeKind(file: string, node: ts.Node | undefined, after: string) {
 
 // Inspect only the prefix of this occurrence. A key and a comment can both
 // match on one line. A quoted hash is part of the value.
-function inHashComment(before: string) {
+function inLineComment(before: string, javascript = false) {
   let quote = "";
   for (let i = 0; i < before.length; i++) {
     const char = before[i]!;
     if (quote) {
       if (quote === '"' && char === "\\") i++;
       else if (char === quote) quote = "";
-    } else if (char === "#" && (!i || /\s/.test(before[i - 1]!))) {
+    } else if (
+      javascript
+        ? before.startsWith("//", i)
+        : char === "#" && (!i || /\s/.test(before[i - 1]!))
+    ) {
       return true;
-    } else if (char === '"' || char === "'") {
+    } else if (char === '"' || char === "'" || (javascript && char === "`")) {
       quote = char;
     }
   }
   return false;
 }
 
-type Markdown = { heading: string; fence: string };
+type Markdown = { headings: string[]; fence: string; language: string };
 
 function advanceMarkdown(section: Markdown, line: string) {
-  const fence = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+  const [, fence, language] = /^ {0,3}(`{3,}|~{3,})\s*(\w*)/.exec(line) ?? [];
   if (section.fence) {
-    if (fence?.startsWith(section.fence) && line.trim() === fence)
+    if (fence?.startsWith(section.fence) && line.trim() === fence) {
       section.fence = "";
-  } else if (fence) section.fence = fence;
-  else if (/^ {0,3}#{1,6}\s/.test(line)) section.heading = line;
+      section.language = "";
+    }
+  } else if (fence) {
+    section.fence = fence;
+    section.language = language?.toLowerCase() ?? "";
+  } else {
+    const level = /^ {0,3}(#{1,6})\s/.exec(line)?.[1]?.length;
+    if (level) {
+      section.headings.length = level - 1;
+      section.headings.push(line);
+    }
+  }
+}
+
+// Bind retirement to this instruction. Removing a cache (or another
+// endpoint) earlier in the sentence does not retire the following POST.
+function retiredInstruction(before: string, after: string) {
+  const clause = before.split(/[，。；,;|！？]/).at(-1)!;
+  return (
+    /歷史版本|\bhistorical\b|\bgrep\b/i.test(clause) ||
+    /(?:移除|刪除|停用|禁止|不再|removed?|retired?)\s*(?:使用|呼叫|執行|設定|的)?\s*(?:舊)?(?:入口|路由|指令|設定)?[：:\s*`"']*(?:(?:POST|PUT|PATCH|GET|DELETE|new|export)\s+)?[\w/:.{}$-]*$/i.test(
+      clause,
+    ) ||
+    /^[\w.-]*[`*"'\s]*(?:已(?:移除|刪除|停用|廢止)|(?:was |is )?(?:removed|retired)\b)/i.test(
+      after,
+    )
+  );
 }
 
 function documentKind(
   file: string,
   rule: string,
-  line: string,
   before: string,
   after: string,
   section: Markdown,
 ) {
-  if (section.fence && inHashComment(before)) return "comment";
+  const javascript = /^(?:[jt]sx?|javascript|typescript)$/.test(
+    section.language,
+  );
+  if (section.fence && inLineComment(before, javascript)) return "comment";
   const dated = /-20\d{6}(?:-r\d+)?\.md$/i.test(file);
-  const history =
-    /歷史|移除|已刪除|retired|removed|histor(?:y|ical)|grep|禁止/i;
-  if (history.test(line) || history.test(section.heading))
+  const headings = section.headings.join(" ");
+  const operating = /使用方式|使用說明|操作|部署|usage|deploy/i.test(headings);
+  if (
+    /歷史|已退役|已移除的?入口|retired|histor(?:y|ical)/i.test(headings) ||
+    retiredInstruction(before, after)
+  )
     return "historical_document";
   if (rule === "route") {
     const retained = routeKind(file, undefined, after);
@@ -378,20 +412,27 @@ function documentKind(
   }
   // Dated audit and design snapshots also list the former HTTP contract.
   // Keep the distinction between a record and current usage instructions.
-  const snapshot =
+  if (
     dated &&
-    /\/(?:audit-|[^/]+-sd-)/i.test(file) &&
-    !/使用方式|操作|部署|usage|deploy/i.test(section.heading);
+    !operating &&
+    !section.fence &&
+    /\/(?:audit-|[^/]+-sd-|[^/]+-verification-response-)/i.test(file)
+  )
+    return "historical_document";
   if (
     (rule === "route" &&
-      !snapshot &&
       /\b(?:POST|PUT|PATCH|GET|DELETE)\s+[^\s`]*$/i.test(before)) ||
-    (rule === "engine" && /^[\w.-]*["'`]*[ \t]*[:=]/.test(after)) ||
-    (rule === "compat" && /^[ \t]*\(/.test(after)) ||
-    /export\s+|curl\b|fetch\(|require\(|\bimport\s*[\w{*'"]|@Post\(/i.test(line)
+    (rule === "engine" &&
+      (/^[\w.-]*["'`]*[ \t]*[:=]/.test(after) ||
+        /\bname["']?\s*:\s*["']?$/i.test(before))) ||
+    /^[\w$]*(?:\s*\??\.\s*[\w$]+)*\s*\(/.test(after) ||
+    /\b(?:export|import|curl)\b[^;`]*$|\b(?:fetch|require|import)\s*\(\s*["'`][^"'`]*$/i.test(
+      before,
+    ) ||
+    ((operating || javascript) && /@Post\(\s*["'`][^"'`]*$/i.test(before))
   )
     return "document_dependency";
-  return dated || /舊/.test(line)
+  return dated || /舊|移除|已刪除|禁止/.test(before + after)
     ? "historical_document"
     : "document_reference";
 }
@@ -471,10 +512,17 @@ function classify(
       !/sessions|\/handoffs/.test(before)
     )
       return "task_metadata";
-    if (section) return documentKind(file, rule, line, before, after, section);
+    if (section)
+      return documentKind(
+        file,
+        rule,
+        before,
+        after.split("\n", 1)[0]!,
+        section,
+      );
     if (
       /(?:\.ya?ml|\.sh|\.py|\.toml|\.env[^/]*)$/i.test(file) &&
-      inHashComment(before)
+      inLineComment(before)
     )
       return "comment";
     if (
@@ -677,8 +725,8 @@ export function auditReferences(
   }
   for (const [file, text] of files) {
     let source: ts.SourceFile | undefined;
-    const section = /\.mdx?$/i.test(file)
-      ? { heading: "", fence: "" }
+    const section: Markdown | undefined = /\.mdx?$/i.test(file)
+      ? { headings: [], fence: "", language: "" }
       : undefined;
     let line = 1;
     let start = 0;
