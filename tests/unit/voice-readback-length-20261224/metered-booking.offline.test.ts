@@ -9,10 +9,12 @@ import {
   estimateReadbackMs,
   MAX_READBACK_MS,
 } from "../../../apps/api/src/modules/voice-booking/voice-confirmation.service";
+import type { UpdateServiceProductCommand } from "../../../apps/api/src/modules/service-product/service-product.types";
 import { DROPOFF, PICKUP, place, trip } from "./fixture";
 import {
   book,
   LOOKS,
+  METER,
   ORDER_ID,
   startCall,
   taxiCatalog,
@@ -73,7 +75,7 @@ describe("an immediate ordinary taxi", () => {
     );
     expect(estimateReadbackMs(readback)).toBeLessThanOrEqual(MAX_READBACK_MS);
     expect(proposals).toMatchObject([
-      { authoritativeReadback: readback, payload: { fareBasis: "meter" } },
+      { authoritativeReadback: readback, payload: { fareBasis: METER } },
     ]);
   });
 
@@ -256,28 +258,37 @@ unreadable.prepareRuntimeProfileServiceProduct = () =>
   Promise.reject(new Error("database unavailable")) as never;
 
 describe("a fare that is not certain is not stated", () => {
+  const unsaid = summary({ pickup: PICKUP, dropoff: DROPOFF }, { fare: "" });
+  // The words are left out. What the ride is offered on is kept, so that a
+  // later change can be found.
+  it.each<[string, UpdateServiceProductCommand]>([
+    ["a fixed fare", { defaultBillingMode: "fixed_fare" }],
+    ["a tenant invoice", { defaultBillingMode: "tenant_invoice" }],
+    ["a partner settlement", { defaultBillingMode: "partner_settlement" }],
+    [
+      "an external platform",
+      { defaultBillingMode: "external_platform_settlement" },
+    ],
+    ["a meter with a fixed fare allowed", { fixedFareAllowed: true }],
+    ["no meter required", { meterRequired: false }],
+  ])("%s", async (_, over) => {
+    const { readback, proposals } = await book(
+      trip(),
+      {},
+      { products: taxiCatalog(over) },
+    );
+    expect(readback).toBe(unsaid);
+    expect(readback).not.toMatch(PRICE);
+    expect(proposals).toHaveLength(1);
+    expect(proposals[0]!.payload).toMatchObject({
+      fareBasis: { ...METER, ...over },
+    });
+  });
+
   const only = (products: NonNullable<CallOptions["products"]> | null) => ({
     products,
   });
   it.each<[string, CallOptions, Record<string, unknown>?]>([
-    ["a fixed fare", only(taxiCatalog({ defaultBillingMode: "fixed_fare" }))],
-    [
-      "a tenant invoice",
-      only(taxiCatalog({ defaultBillingMode: "tenant_invoice" })),
-    ],
-    [
-      "a partner settlement",
-      only(taxiCatalog({ defaultBillingMode: "partner_settlement" })),
-    ],
-    [
-      "an external platform",
-      only(taxiCatalog({ defaultBillingMode: "external_platform_settlement" })),
-    ],
-    [
-      "a meter with a fixed fare allowed",
-      only(taxiCatalog({ fixedFareAllowed: true })),
-    ],
-    ["no meter required", only(taxiCatalog({ meterRequired: false }))],
     ["a product that is switched off", only(taxiCatalog({ active: false }))],
     ["other timing", only(taxiCatalog({ timing: "external_defined" }))],
     ["a profile without the product", only(taxiCatalog({}, { active: false }))],
@@ -308,9 +319,7 @@ describe("a fare that is not certain is not stated", () => {
   ])("%s", async (_, options, over = {}) => {
     const { result, readback, proposals } = await book(trip(), over, options);
     expect(result.outcome, JSON.stringify(result)).toBe("ok");
-    expect(readback).toBe(
-      summary({ pickup: PICKUP, dropoff: DROPOFF }, { fare: "" }),
-    );
+    expect(readback).toBe(unsaid);
     expect(readback).not.toMatch(PRICE);
     expect(proposals).toHaveLength(1);
     expect(proposals[0]!.payload).not.toHaveProperty("fareBasis");
@@ -324,7 +333,9 @@ describe("a fare that is not certain is not stated", () => {
     const { readback, proposals } = await book(trip());
     expect(readback).toContain("即時叫車");
     expect(readback).not.toMatch(PRICE);
-    expect(proposals[0]!.payload).not.toHaveProperty("fareBasis");
+    expect(proposals[0]!.payload).toMatchObject({
+      fareBasis: { ...METER, priced: true },
+    });
   });
 
   it("a reservation", async () => {

@@ -19,6 +19,7 @@ import type { VoiceLocationClues } from "@drts/contracts";
 import type { DatabaseService } from "../../../apps/api/src/common/db";
 import { ServiceProductRepository } from "../../../apps/api/src/modules/service-product/service-product.repository";
 import { ServiceProductService } from "../../../apps/api/src/modules/service-product/service-product.service";
+import type { UpdateServiceProductCommand } from "../../../apps/api/src/modules/service-product/service-product.types";
 import { VoiceBookingDraftService } from "../../../apps/api/src/modules/voice-booking/voice-booking-draft.service";
 import {
   estimateReadbackMs,
@@ -83,20 +84,38 @@ describe.skipIf(!connectionString)(
       service: ServiceProductService;
     };
     let realtimeId = "";
-    const sellTaxisBy = async (
-      mode: "meter" | "fixed_fare",
+    const offerTaxis = async (
+      change: UpdateServiceProductCommand,
       beforeCommit?: Promise<void>,
     ) => {
-      await admin(beforeCommit).updateServiceProduct(realtimeId, {
-        defaultBillingMode: mode,
-        meterRequired: mode === "meter",
-        fixedFareAllowed: mode !== "meter",
-      });
+      await admin(beforeCommit).updateServiceProduct(realtimeId, change);
     };
+    const offer = (
+      defaultBillingMode: "meter" | "fixed_fare" | "tenant_invoice",
+      meterRequired: boolean,
+      fixedFareAllowed: boolean,
+    ) => ({ defaultBillingMode, meterRequired, fixedFareAllowed });
+    /** Ways to offer an immediate taxi. Only `meter` can be put into words. */
+    const OFFER = {
+      meter: offer("meter", true, false),
+      fixed_fare: offer("fixed_fare", false, true),
+      "meter or fixed": offer("meter", true, true),
+      invoice: offer("tenant_invoice", false, true),
+      "optional meter": offer("meter", false, false),
+      "optional meter or fixed": offer("meter", false, true),
+      "fixed, one licence": {
+        ...offer("fixed_fare", false, true),
+        allowedLicenseTypes: ["multi_purpose_taxi"],
+      },
+    } satisfies Record<string, UpdateServiceProductCommand>;
+    type Offer = keyof typeof OFFER;
+    const sellTaxisBy = (mode: Offer, beforeCommit?: Promise<void>) =>
+      offerTaxis(
+        { allowedLicenseTypes: ["taxi", "multi_purpose_taxi"], ...OFFER[mode] },
+        beforeCommit,
+      );
 
-    const sellTaxis = async (active: boolean) => {
-      await admin().updateServiceProduct(realtimeId, { active });
-    };
+    const sellTaxis = (active: boolean) => offerTaxis({ active });
     const allowTaxis = async (active: boolean, effectiveUntil?: string) => {
       await admin().upsertRuntimeProfilePolicy({
         runtimeProfileCode: "ordinary_taxi",
@@ -476,6 +495,8 @@ describe.skipIf(!connectionString)(
     describe.each([
       ["meter", "fixed_fare"],
       ["fixed_fare", "meter"],
+      ["fixed_fare", "meter or fixed"],
+      ["meter or fixed", "fixed_fare"],
     ] as const)("a summary for %s, then %s", (heardMode, nextMode) => {
       async function hear() {
         await sellTaxisBy(heardMode);
@@ -505,7 +526,7 @@ describe.skipIf(!connectionString)(
           "ordinary_taxi",
           "taxi_realtime",
         );
-        expect(now.record?.defaultBillingMode).toBe(nextMode);
+        expect(now.record).toMatchObject(OFFER[nextMode]);
       });
 
       it("waits for a price change that began first, then refuses", async () => {
@@ -544,9 +565,8 @@ describe.skipIf(!connectionString)(
             "taxi_realtime",
           );
           expect(
-            live.service.getRuntimeServiceProductByType("taxi_realtime")
-              ?.defaultBillingMode,
-          ).toBe(heardMode);
+            live.service.getRuntimeServiceProductByType("taxi_realtime"),
+          ).toMatchObject(OFFER[heardMode]);
         });
         await expectRefused(
           ride,
@@ -732,12 +752,15 @@ describe.skipIf(!connectionString)(
     };
     /** An immediate ride whose summary cannot say how it is charged: another
      * price applied, or the price could not be read. */
-    async function prepareSilent(why: "another price" | "unreadable") {
+    async function prepareSilent(
+      why: "another price" | "unreadable",
+      mode: Offer = "fixed_fare",
+    ) {
       const c = await h.startCall();
       const pickup = await stop(c, "pickup", undefined, B01.pickup);
       const dropoff = await stop(c, "dropoff", undefined, B01.dropoff);
       if (why === "unreadable") unreadable();
-      else await sellTaxisBy("fixed_fare");
+      else await sellTaxisBy(mode);
       const prepared = await c.book(pickup.ref, dropoff.ref);
       expect(prepared.outcome, JSON.stringify(prepared)).toBe("ok");
       expect(prepared.data.authoritative_readback).toBe(
@@ -752,21 +775,24 @@ describe.skipIf(!connectionString)(
         proposalRef: String(prepared.data.proposal_ref),
       };
     }
-    /** The same request hears the fare, and only that answer books the ride. */
-    async function expectBookedByMeter({
-      c,
-      pickup,
-      dropoff,
-      task,
-      proposalRef,
-    }: Awaited<ReturnType<typeof prepareSilent>>) {
+    /** The same request hears a new summary, and only that answer books. */
+    async function expectBookedAgain(
+      {
+        c,
+        pickup,
+        dropoff,
+        task,
+        proposalRef,
+      }: Awaited<ReturnType<typeof prepareSilent>>,
+      fare = FARE,
+    ) {
       await expectUnusable(c, proposalRef);
       const again = await c.book(pickup.ref, dropoff.ref, { task_ref: task });
       expect(again.data.task_ref).toBe(task);
       const heard = await present(c, again);
       expect(heard.proposalRef).not.toBe(proposalRef);
       expect(heard.heard).toBe(
-        `請確認本次即時叫車：上車地點 ${B01.pickup}，下車地點 ${B01.dropoff}，乘客 1 位${FARE}如果資料正確請告訴我確認。`,
+        `請確認本次即時叫車：上車地點 ${B01.pickup}，下車地點 ${B01.dropoff}，乘客 1 位${fare}如果資料正確請告訴我確認。`,
       );
       expect((await c.counts()).orders).toBe(0);
       const made = await c.answer(heard.proposalRef, heard.id, "confirm");
@@ -794,14 +820,13 @@ describe.skipIf(!connectionString)(
         });
         expect(await confirmations(ride.c)).toBe(0);
         expect(await proposalStatus(ride.proposalRef)).toBe("invalidated");
-        await expectBookedByMeter(ride);
+        await expectBookedAgain(ride);
       },
     );
 
-    it("refuses the answer when the meter applies after the readback", async () => {
-      const ride = await prepareSilent("another price");
-      const { id } = await present(ride.c, ride.prepared);
-      // The readback is over and stored as such. The caller has not answered.
+    /** Runs `change` when the readback is over and stored as such. The caller
+     * has not answered yet. */
+    function onceHeard(c: Call, id: string, change: () => Promise<void>) {
       const complete =
         VoiceConfirmationService.prototype.markProposalReadbackCompleted;
       const spy = vi
@@ -815,18 +840,24 @@ describe.skipIf(!connectionString)(
         ) {
           spy.mockRestore();
           const done = await complete.apply(this, args);
-          expect(await stateOf(ride.c, id)).toMatchObject({
+          expect(await stateOf(c, id)).toMatchObject({
             confirmation: "awaiting_answer",
             slot: id,
           });
-          await sellTaxisBy("meter");
+          await change();
           return done;
         });
+    }
+
+    it("refuses the answer when the meter applies after the readback", async () => {
+      const ride = await prepareSilent("another price");
+      const { id } = await present(ride.c, ride.prepared);
+      onceHeard(ride.c, id, () => sellTaxisBy("meter"));
       await expectRefused(
         { ...ride, id, heard: "" },
         await ride.c.answer(ride.proposalRef, id, "confirm"),
       );
-      await expectBookedByMeter(ride);
+      await expectBookedAgain(ride);
     });
 
     it("does not repeat a summary without the fare once the meter applies", async () => {
@@ -838,7 +869,7 @@ describe.skipIf(!connectionString)(
         ...NEW_PRICE,
       });
       expect(await stateOf(ride.c, id)).toEqual(RETIRED);
-      await expectBookedByMeter(ride);
+      await expectBookedAgain(ride);
     });
 
     it("does not take an unknown fare for the meter", async () => {
@@ -851,13 +882,127 @@ describe.skipIf(!connectionString)(
       expect(await confirmations(ride.c)).toBe(0);
       expect(await proposalStatus(ride.proposalRef)).toBe("prepared");
 
-      // The catalog is back with another price, so the summary was right.
+      // The catalog is back with another price. Nothing shows what the summary
+      // was prepared on, so a later change could not be found: prepare it again.
       await sellTaxisBy("fixed_fare");
-      const { id } = await present(ride.c, ride.prepared);
-      const made = await ride.c.answer(ride.proposalRef, id, "confirm");
-      expect(made.outcome, JSON.stringify(made)).toBe("ok");
-      expect((await ride.c.counts()).orders).toBe(1);
+      expect(await ride.c.direct(presentCall(ride.proposalRef))).toMatchObject({
+        outcome: "rejected",
+        ...NEW_PRICE,
+        data: { revalidation_required: true, task_ref: ride.task },
+      });
+      expect(await confirmations(ride.c)).toBe(0);
+      expect(await proposalStatus(ride.proposalRef)).toBe("invalidated");
+      await expectBookedAgain(ride, "。");
     });
+
+    /** Both offers are sold and neither can be put into words, so the caller
+     * hears the same sentence. The agreement is still not the same: another way
+     * to charge, or other cars. The last five change a single field. */
+    describe.each([
+      ["fixed_fare", "meter or fixed"],
+      ["meter or fixed", "fixed_fare"],
+      ["fixed_fare", "invoice"],
+      ["optional meter", "optional meter or fixed"],
+      ["optional meter or fixed", "optional meter"],
+      ["meter or fixed", "optional meter or fixed"],
+      ["fixed_fare", "fixed, one licence"],
+    ] as const)("%s becomes %s, both without words", (before, after) => {
+      const change = async () => {
+        await sellTaxisBy(after);
+        const { record } = await live.repository.findRuntimeContext(
+          "ordinary_taxi",
+          "taxi_realtime",
+        );
+        expect(record).toMatchObject({ active: true, ...OFFER[after] });
+      };
+
+      it("before the summary is played", async () => {
+        const ride = await prepareSilent("another price", before);
+        await change();
+        expect(
+          await ride.c.direct(presentCall(ride.proposalRef)),
+        ).toMatchObject({
+          outcome: "rejected",
+          ...NEW_PRICE,
+          data: { revalidation_required: true, task_ref: ride.task },
+        });
+        expect(await confirmations(ride.c)).toBe(0);
+        expect(await proposalStatus(ride.proposalRef)).toBe("invalidated");
+        await expectBookedAgain(ride, "。");
+      });
+
+      it("between the readback and the answer", async () => {
+        const ride = await prepareSilent("another price", before);
+        const { id } = await present(ride.c, ride.prepared);
+        onceHeard(ride.c, id, change);
+        await expectRefused(
+          { ...ride, id, heard: "" },
+          await ride.c.answer(ride.proposalRef, id, "confirm"),
+        );
+        await expectBookedAgain(ride, "。");
+      });
+
+      it("before the summary is repeated", async () => {
+        const ride = await prepareSilent("another price", before);
+        const { id } = await present(ride.c, ride.prepared);
+        await change();
+        expect(
+          await ride.c.direct(presentCall(ride.proposalRef)),
+        ).toMatchObject({ outcome: "rejected", ...NEW_PRICE });
+        expect(await stateOf(ride.c, id)).toEqual(RETIRED);
+        await expectBookedAgain(ride, "。");
+      });
+
+      it("and the service ends as well", async () => {
+        const ride = await prepareSilent("another price", before);
+        const heard = { ...ride, ...(await present(ride.c, ride.prepared)) };
+        onceHeard(ride.c, heard.id, async () => {
+          await change();
+          await allowTaxis(false);
+        });
+        await expectNotSold(
+          heard,
+          await ride.c.answer(ride.proposalRef, heard.id, "confirm"),
+        );
+      });
+    });
+
+    it.each(Object.keys(OFFER) as Offer[])(
+      "books an unchanged offer once: %s",
+      async (mode) => {
+        await sellTaxisBy(mode);
+        const c = await h.startCall();
+        const pickup = await stop(c, "pickup", undefined, B01.pickup);
+        const dropoff = await stop(c, "dropoff", undefined, B01.dropoff);
+        const prepared = await c.book(pickup.ref, dropoff.ref);
+        const first = await present(c, prepared);
+        expect(first.heard.includes(FARE)).toBe(mode === "meter");
+        expect(first.heard).not.toMatch(/固定|月結|報價/u);
+        // Other fields decide neither the fare nor the cars, and the licences
+        // are kept in the order they were typed.
+        const { record } = await live.repository.findRuntimeContext(
+          "ordinary_taxi",
+          "taxi_realtime",
+        );
+        await offerTaxis({
+          displayName: "一般計程車",
+          description: "改名",
+          defaultProofRequirements: ["photo"],
+          allowedLicenseTypes: [...record!.allowedLicenseTypes].reverse(),
+        });
+        const again = await present(c, prepared);
+        expect(again.heard).toBe(first.heard);
+        const made = await c.answer(again.proposalRef, again.id, "confirm");
+        expect(made.outcome, JSON.stringify(made)).toBe("ok");
+        expect((await c.counts()).orders).toBe(1);
+        expect(await order(c)).toMatchObject({
+          serviceProductCode: "taxi_realtime",
+          timingMode: "on_demand",
+          fixedPrice: false,
+          quotedFare: null,
+        });
+      },
+    );
 
     /** The policy is valid when the confirmation first checks it, and has ended
      * at the last check before the order. Only the clock moves in between. */

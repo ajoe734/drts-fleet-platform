@@ -38,6 +38,15 @@ type Row = Record<string, unknown> & {
   resolvedLocation: { address: Record<string, unknown> } | null;
 };
 
+/** What the proposal keeps when an immediate taxi is sold by the meter alone. */
+export const METER = {
+  defaultBillingMode: "meter",
+  meterRequired: true,
+  fixedFareAllowed: false,
+  allowedLicenseTypes: ["multi_purpose_taxi", "taxi"],
+  priced: false,
+};
+
 /** The production service catalog, in memory. By default an immediate taxi is
  * sold by the meter, as in a deployment that takes voice bookings. */
 export function taxiCatalog(

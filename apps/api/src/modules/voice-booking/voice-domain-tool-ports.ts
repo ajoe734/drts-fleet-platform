@@ -158,6 +158,7 @@ import { VoiceSessionRepository } from "./voice-session.repository";
 import { VoiceSessionService } from "./voice-session.service";
 import type { VoiceToolDomainPorts } from "./voice-tool-gateway.service";
 import type { MaskedCallPort } from "../multi-taxi/masked-call.port";
+import type { ServiceProductRecord } from "../service-product/service-product.types";
 
 const prepareTaskKinds = {
   prepare_booking: "booking",
@@ -758,13 +759,14 @@ function parseSealedEventPayload(raw: unknown): SealedEventPayload | null {
   };
 }
 
-/** Why the summary of an immediate ride can no longer be used. A summary that
- * does not say how the ride is charged now needs to be replaced. A service that
- * is no longer sold needs a person. */
+/** Why the summary of an immediate ride can no longer be used. A ride that is now
+ * offered on another basis needs a new summary. A service that is no longer sold
+ * needs a person. */
 const FARE_REFUSAL = {
   outdated: {
     errorCode: "PROPOSAL_EXPIRED",
-    message: "摘要與目前的計費方式不符，未建立訂單。請重新準備並確認。",
+    message:
+      "摘要不是依目前的計費與派車條件準備，未建立訂單。請重新準備，並告知來電者需依最新條件再確認一次。",
     suggestedNextActions: ["prepare_booking"],
     revalidate: true,
   },
@@ -785,19 +787,40 @@ const FARE_REFUSAL = {
   }
 >;
 
-type FareBasis = "meter" | "other" | "withdrawn";
+/** On what basis an immediate ride is offered: every field of the product that
+ * decides how the ride is charged or which cars may take it, and whether the
+ * order itself carries a price. */
+type KnownFareBasis = Pick<
+  ServiceProductRecord,
+  | "defaultBillingMode"
+  | "meterRequired"
+  | "fixedFareAllowed"
+  | "allowedLicenseTypes"
+> & { priced: boolean };
+
+/** `undecided`: not an immediate ordinary taxi, so the qualification decides.
+ * `withdrawn`: the service is not sold at all. */
+type FareBasis = KnownFareBasis | "undecided" | "withdrawn";
+
+/** Whether a summary may say that the meter applies. This is only about the
+ * words. Whether an agreement still holds is decided by fareRefusal. */
+const isMeterOnly = (basis: KnownFareBasis) =>
+  basis.defaultBillingMode === "meter" &&
+  basis.meterRequired &&
+  !basis.fixedFareAllowed &&
+  !basis.priced;
 
 /** Whether the summary of an immediate ride still holds. A ride that is no longer
- * sold comes first, whatever the summary says about the fare. After that, what it
- * says is compared with how the ride is charged now, in both directions. A
- * summary that says nothing was right for another price, or was prepared while
- * the price could not be read, so only the meter makes it outdated. */
+ * sold comes first. After that the basis must be the one the summary was prepared
+ * on, also when neither can be put into words. A summary that was prepared while
+ * the basis could not be read agrees with nothing, so it is prepared again. */
 function fareRefusal(
   payload: VoiceProposalRecord["payload"],
   basis: FareBasis,
 ) {
+  if (basis === "undecided") return;
   if (basis === "withdrawn") return FARE_REFUSAL.withdrawn;
-  if ((payload.fareBasis === "meter") !== (basis === "meter"))
+  if (!isDeepStrictEqual(payload.fareBasis, basis))
     return FARE_REFUSAL.outdated;
 }
 
@@ -4740,17 +4763,20 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         .filter(Boolean)
         .join("");
     // A replacement has its own two summaries, and its original order may have
-    // been charged differently. Only a new booking states its fare here. An
-    // unknown fare is left out rather than promised, and checked again before
-    // the summary is played and before the order.
-    const metered =
-      !request &&
-      (await this.currentFareBasis(
-        args.timing.mode,
-        args.product_preference,
-        scope,
-      ).catch(() => "unknown")) === "meter";
-    const fare = metered ? "，預估費率依跳表計費" : "";
+    // been charged differently. Only a new booking states its fare here. Any
+    // other fare, or an unknown one, is left out rather than promised. The basis
+    // itself is kept when it is known, and checked again before the summary is
+    // played and before the order.
+    const basis = request
+      ? "undecided"
+      : await this.currentFareBasis(
+          args.timing.mode,
+          args.product_preference,
+          scope,
+        ).catch(() => "unknown" as const);
+    const fareBasis = typeof basis === "object" ? basis : undefined;
+    const fare =
+      fareBasis && isMeterOnly(fareBasis) ? "，預估費率依跳表計費" : "";
     const authoritativeReadback = fitReadback(
       (say, brief) =>
         brief
@@ -4775,8 +4801,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       requiredCapabilities: args.required_capabilities ?? [],
       productPreference: args.product_preference ?? "ordinary_taxi",
       passengerInstructions: args.passenger_instructions ?? null,
-      // What the caller agrees to pay by. Checked again before the order.
-      ...(metered ? { fareBasis: "meter" } : {}),
+      // What the caller agrees to, said or not. Checked again before the order.
+      ...(fareBasis ? { fareBasis } : {}),
     };
     if (request) {
       return this.prepareReplacement(
@@ -4848,10 +4874,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
   }
 
   /**
-   * How an order of this product is charged, from what
+   * On what basis an order of this product is offered, from what
    * prepareRuntimeProfileServiceProduct loaded last. No fixed price on the
-   * order only shows that no amount was agreed. The catalog must also sell the
-   * product by the meter alone. `withdrawn`: the product is not sold at all.
+   * order only shows that no amount was agreed, so the catalog's own fields are
+   * kept with it.
    */
   private fareBasisOf(
     order: Pick<OwnedOrderRecord, "fixedPrice" | "quotedFare">,
@@ -4870,19 +4896,20 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       if (error instanceof ApiRequestError) return "withdrawn";
       throw error;
     }
-    return product.defaultBillingMode === "meter" &&
-      product.meterRequired &&
-      !product.fixedFareAllowed &&
-      !order.fixedPrice &&
-      !order.quotedFare
-      ? "meter"
-      : "other";
+    return {
+      defaultBillingMode: product.defaultBillingMode,
+      meterRequired: product.meterRequired,
+      fixedFareAllowed: product.fixedFareAllowed,
+      // The catalog keeps these in the order they were typed.
+      allowedLicenseTypes: [...product.allowedLicenseTypes].sort(),
+      priced: !!order.fixedPrice || !!order.quotedFare,
+    };
   }
 
   /**
-   * How a new booking would be charged now. Only an immediate ordinary taxi is
-   * decided here. Throws when the catalog cannot be read: that says nothing
-   * about the fare.
+   * On what basis a new booking would be offered now. Only an immediate ordinary
+   * taxi is decided here. Throws when the catalog cannot be read: that says
+   * nothing about the fare.
    */
   private async currentFareBasis(
     timingMode: unknown,
@@ -4893,12 +4920,12 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       scope?.runtimeMapping,
     );
     if (scope?.status !== "active" || !mapping.success) return "withdrawn";
-    if (timingMode !== "on_demand") return "other";
+    if (timingMode !== "on_demand") return "undecided";
     const profile = mapping.data.runtimeProfileCode;
     const product = "taxi_realtime";
     // Same rule as qualifyResolved, which refuses any other preference.
     const preference = productPreference?.trim() || profile;
-    if (preference !== profile && preference !== product) return "other";
+    if (preference !== profile && preference !== product) return "undecided";
     const products = this.domain?.products;
     if (!products) throw new Error("Service product catalog unavailable.");
     await products.prepareRuntimeProfileServiceProduct(profile, product);
@@ -6699,8 +6726,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
   }
 
   /**
-   * The summary of an immediate ride is only played while it agrees with the
-   * catalog about the meter, see fareRefusal. Otherwise the proposal and its
+   * The summary of an immediate ride is only played while the ride is offered on
+   * the basis it was prepared on, see fareRefusal. Otherwise the proposal and its
    * open confirmation are retired together. A catalog that cannot be read
    * changes nothing: the summary is neither played nor retired. A change after
    * this check is found when the caller answers.
@@ -6717,7 +6744,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       productPreference?: string;
     };
     if (timing?.mode !== "on_demand") return;
-    // Without a catalog no summary states a fare, and no order can be priced.
+    // Without a catalog no summary has a basis, and no order can be priced.
     if (!this.domain?.products && !proposal.payload.fareBasis) return;
     let basis: FareBasis;
     try {
@@ -7301,10 +7328,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       const rebookCapacity = rebook
         ? await readCapacity(this.domain, tx)
         : null;
-      const metered = payload.fareBasis === "meter";
-      // Only a new immediate ride has a summary that can state the meter.
+      // Only a new immediate ride is prepared on a basis that is checked here.
       const checksFare =
-        metered || (!rebook && !isScheduled && !!this.domain.products);
+        !!payload.fareBasis ||
+        (!rebook && !isScheduled && !!this.domain.products);
       // Another instance can change the price while this one confirms. A change
       // that commits first is read below. A later one waits for this order.
       if ((rebook || checksFare) && tx) await lockRebookProducts(tx);
@@ -7503,11 +7530,11 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         createdAt: nowIso,
         updatedAt: nowIso,
       };
-      // The caller agreed to what the summary says about the fare, so an order
-      // charged in another way needs a new summary. The locked catalog is read
-      // again and checked before anything else can run: the service keeps one
-      // copy for all calls, and a slower read that began before the lock can put
-      // an old record back.
+      // The caller agreed to the ride as it was offered then, so an order on
+      // another basis needs a new summary, also when neither is by the meter.
+      // The locked catalog is read again and checked before anything else can
+      // run: the service keeps one copy for all calls, and a slower read that
+      // began before the lock can put an old record back.
       if (checksFare) {
         await this.domain.products?.prepareRuntimeProfileServiceProduct(
           qualification.runtimeProfileCode,

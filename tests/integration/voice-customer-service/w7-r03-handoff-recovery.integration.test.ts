@@ -2070,7 +2070,13 @@ describe.skipIf(!connectionString)(
           productPreference: q.runtimeProfileCode,
           passengerInstructions: null,
           // As prepare_booking stores it for an immediate ride by the meter.
-          fareBasis: "meter",
+          fareBasis: {
+            defaultBillingMode: "meter",
+            meterRequired: true,
+            fixedFareAllowed: false,
+            allowedLicenseTypes: ["multi_purpose_taxi", "taxi"],
+            priced: false,
+          },
         };
         return h.bookingRepo.createProposal({
           proposalRef: `prop_r06_v${proposalVersion}_${randomUUID()}`,
