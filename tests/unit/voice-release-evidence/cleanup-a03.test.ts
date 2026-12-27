@@ -66,15 +66,20 @@ export class VoiceHandoffToolPorts {
   managementAssertion:
     'expect(management).toContainEqual(expect.objectContaining({name:"returnHandoffToAi",method:"POST",path:"sessions/:sessionId/handoffs/:handoffId/return-to-ai",}),);',
   returnRoute:
-    '@Post("sessions/:sessionId/handoffs/:handoffId/return-to-ai") resume(){}',
+    '@Post("sessions/:sessionId/handoffs/:handoffId/return-to-ai") returnHandoffToAi(){}',
   returnPolicy:
     'const map = {"POST sessions/:sessionId/handoffs/:handoffId/return-to-ai":"management"};',
   returnTest:
-    "const requestUrl = `/sessions/${s}/handoffs/${encodeURIComponent(targetHandoffId)}/return-to-ai`;",
+    "const requestUrl = `/api/callcenter/voice/sessions/${encodeURIComponent(targetSessionId)}/handoffs/${encodeURIComponent(targetHandoffId)}/return-to-ai`;",
   returnRegex:
     "/^\\/callcenter\\/voice\\/sessions\\/([^/]+)\\/handoffs\\/([^/]+)\\/return-to-ai$/.exec(pathname);",
   negative:
     'const other = { kind: "other", session_id: null }; for (const invalid of [`${session}/handoffs`, `${session}/handoffs/h/pbx-unknown`]) { assert.deepEqual(classifyVoiceApiEndpoint("POST", invalid), other, invalid); }',
+  nestedCall: "${fetch('/handoffs')}",
+  observerRoute:
+    '["POST", `${session}/handoffs/h/pbx-dial-origin`, "handoff"];',
+  faultRoute:
+    "const replies = {[`${session}/handoffs/h/pbx-media-ack`]: {status: 204}};",
   env: "LeGaCy_VoiCe_MODE=private-marker",
   flag: 'const cfg = process.env["Voice_Engine_V2"]',
   yaml: "env: {INTENT_ROUTING_ENABLED: true}",
@@ -500,6 +505,15 @@ it("distinguishes the POST return action from PBX and from lookalikes", () => {
   expect(
     clean.references.filter((r) => r.kind === "return_to_ai"),
   ).toHaveLength(4);
+  for (const wrong of [
+    examples.returnTest.replace("callcenter/voice", "other"),
+    examples.returnTest.replace("${encodeURIComponent(targetSessionId)}", ""),
+    examples.returnTest.replace("return-to-ai`", "return-to-ai` + '/extra'"),
+    examples.returnTest + examples.template,
+  ]) {
+    files.set(hosted, wrong + ";" + examples.returnRegex);
+    expect(auditReferences(files).unresolved).toMatchObject([{ file: hosted }]);
+  }
   add(examples.returnRoute.replace("Post", "Get"));
   files.set(policy, examples.returnPolicy.replace("management", "other"));
   files.set(
@@ -531,6 +545,41 @@ it("recognizes only the observer's negative assertion and still reports adjacent
   expect(
     check(examples.negative.replace("invalid);", "invalid); fetch(invalid);")),
   ).toHaveLength(2);
+  // A call inside an interpolation is executed before the assertion.
+  expect(
+    check(examples.negative.replace("${session}", examples.nestedCall)),
+  ).toHaveLength(2);
+});
+
+it("reports a single changed positive endpoint alongside the rejection table", () => {
+  const files = fixture();
+  const observer =
+    "tests/d2/voice-customer-service/loopback-and-scenarios.test.mjs";
+  const fault = "tests/e2e/voice-audio/faults/fault-api-controls.test.mjs";
+  files.set(
+    observer,
+    "function check(){" + examples.negative + "}\n" + examples.observerRoute,
+  );
+  files.set(fault, examples.faultRoute);
+  expect(auditReferences(files).unresolved).toEqual([]);
+  for (const file of [observer, fault]) {
+    const original = files.get(file)!;
+    for (const suffix of ["", "/h/pbx-unknown", "/h/pbx-drop/extra"]) {
+      files.set(
+        file,
+        original.replace(/\/h\/pbx-(?:dial-origin|media-ack)/, suffix),
+      );
+      expect(auditReferences(files).unresolved).toMatchObject([
+        {
+          file,
+          line: file === observer ? 2 : 1,
+          rule: "route",
+          kind: "test_dependency",
+        },
+      ]);
+    }
+    files.set(file, original);
+  }
 });
 
 function repository() {
@@ -814,6 +863,7 @@ it("binds the return management test to its exact method and assertion", () => {
   const auth = "apps/api/tests/unit/voice-worker-route-auth.test.ts";
   for (const invalid of [
     examples.managementAssertion.replace("POST", "GET"),
+    examples.managementAssertion.replace("POST", "P OST"),
     examples.managementAssertion.replace(
       "toContainEqual",
       "not.toContainEqual",

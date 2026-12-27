@@ -34,6 +34,7 @@ const prefix = "sessions/:sessionId/handoffs/:handoffId/";
 const returnRoute = prefix + "return-to-ai";
 const observerTest =
   "tests/d2/voice-customer-service/loopback-and-scenarios.test.mjs";
+const faultTest = "tests/e2e/voice-audio/faults/fault-api-controls.test.mjs";
 
 // Superset of compose.test.ts, VOICE-LLM-09 and the §3 flag search.
 // Include relative/barrel imports and symbols even without a class declaration.
@@ -265,7 +266,7 @@ function testResource(file: string, node: ts.Node) {
     );
   }
   if (
-    file !== "tests/e2e/voice-audio/faults/fault-api-controls.test.mjs" ||
+    file !== faultTest ||
     !ts.isPropertyAssignment(parent) ||
     parent.initializer !== node ||
     parent.name.getText() !== "endpoint"
@@ -300,8 +301,16 @@ function fileRouteKind(file: string) {
 // Only the template values in the rejection table are negative controls.
 // Report a changed expectation or any additional use of the loop variable.
 function rejectedByObserver(node: ts.Node) {
-  const literal = ts.findAncestor(node, ts.isTemplateExpression);
-  if (!literal || !ts.isArrayLiteralExpression(literal.parent)) return false;
+  if (!ts.isTemplateTail(node) || !ts.isTemplateSpan(node.parent)) return false;
+  const literal = node.parent.parent;
+  if (
+    !ts.isTemplateExpression(literal) ||
+    literal.head.text !== "" ||
+    literal.templateSpans.length !== 1 ||
+    node.parent.expression.getText() !== "session" ||
+    !ts.isArrayLiteralExpression(literal.parent)
+  )
+    return false;
   const loop = literal.parent.parent;
   if (
     !ts.isForOfStatement(loop) ||
@@ -325,7 +334,7 @@ function rejectedByObserver(node: ts.Node) {
   );
 }
 
-function isReturnRoute(file: string, node: ts.Node, after: string) {
+function isReturnRoute(file: string, node: ts.Node) {
   if (
     file === controller &&
     ts.isStringLiteralLike(node) &&
@@ -335,6 +344,8 @@ function isReturnRoute(file: string, node: ts.Node, after: string) {
     return (
       ts.isCallExpression(call) &&
       ts.isDecorator(call.parent) &&
+      ts.isMethodDeclaration(call.parent.parent) &&
+      call.parent.parent.name.getText() === "returnHandoffToAi" &&
       call.expression.getText() === "Post" &&
       call.arguments.length === 1
     );
@@ -355,11 +366,8 @@ function isReturnRoute(file: string, node: ts.Node, after: string) {
     node.text === returnRoute
   ) {
     const statement = ts.findAncestor(node, ts.isExpressionStatement);
-    return (
-      statement?.getText().replace(/\s/g, "") ===
-      'expect(management).toContainEqual(expect.objectContaining({name:"returnHandoffToAi",method:"POST",path:"' +
-        returnRoute +
-        '",}),);'
+    return /^expect\(management\)\.toContainEqual\(\s*expect\.objectContaining\(\{\s*name:\s*"returnHandoffToAi",\s*method:\s*"POST",\s*path:\s*"[^"]+",?\s*\}\),?\s*\);$/.test(
+      statement?.getText() ?? "",
     );
   }
   if (!file.startsWith("tests/e2e/voice-audio/full-scenarios/")) return false;
@@ -368,18 +376,48 @@ function isReturnRoute(file: string, node: ts.Node, after: string) {
       node.getText() ===
         String.raw`/^\/callcenter\/voice\/sessions\/([^/]+)\/handoffs\/([^/]+)\/return-to-ai$/` &&
       ts.isPropertyAccessExpression(node.parent) &&
-      node.parent.name.text === "exec"
+      node.parent.name.text === "exec" &&
+      ts.isCallExpression(node.parent.parent) &&
+      node.parent.parent.arguments.length === 1 &&
+      node.parent.parent.arguments[0]?.getText() === "pathname"
     );
+  // The controller harness uses /api and the HTTP harnesses use baseUrl.
+  // Match the entire initializer, including both IDs, never just the suffix.
+  if (
+    !ts.isTemplateMiddle(node) ||
+    node.text !== "/handoffs/" ||
+    !ts.isTemplateSpan(node.parent)
+  )
+    return false;
+  const url = node.parent.parent;
+  if (!ts.isTemplateExpression(url) || !ts.isVariableDeclaration(url.parent))
+    return false;
+  const session = url.templateSpans.at(-2);
+  const handoff = url.templateSpans.at(-1);
+  if (session !== node.parent || handoff?.literal.text !== "/return-to-ai")
+    return false;
+  const sessionId = session.expression.getText();
+  const handoffId = handoff.expression.getText();
+  if (url.templateSpans.length === 2)
+    return (
+      url.head.text === "/api/callcenter/voice/sessions/" &&
+      (sessionId === "encodeURIComponent(targetSessionId)" ||
+        sessionId === "encodeURIComponent(session.voiceSessionId)") &&
+      handoffId === "encodeURIComponent(targetHandoffId)"
+    );
+  const base = url.templateSpans[0];
   return (
-    ts.isTemplateMiddle(node) &&
-    /^\/\$\{encodeURIComponent\((?:targetHandoffId|handoffRef)\)\}\/return-to-ai`/.test(
-      after,
-    )
+    url.templateSpans.length === 3 &&
+    url.head.text === "" &&
+    base?.expression.getText() === "baseUrl" &&
+    base.literal.text === "/callcenter/voice/sessions/" &&
+    sessionId === "encodeURIComponent(session.voiceSessionId)" &&
+    handoffId === "encodeURIComponent(handoffRef)"
   );
 }
 
 function routeKind(file: string, node: ts.Node | undefined, after: string) {
-  if (node && isReturnRoute(file, node, after)) return "return_to_ai";
+  if (node && isReturnRoute(file, node)) return "return_to_ai";
   if (file === observerTest && node && rejectedByObserver(node))
     return "regression_guard";
   const action = pbx.exec(after)?.[1];
@@ -394,7 +432,8 @@ function routeKind(file: string, node: ts.Node | undefined, after: string) {
   )
     return "id_normalization";
   if (node && isTestPath(file)) {
-    if (file === observerTest) {
+    if (testResource(file, node)) return "test_resource";
+    if (file === observerTest || file === faultTest) {
       const observed = /^\/h\/pbx-([\w-]+(?:\/verify)?)(?=["'`])/.exec(
         after,
       )?.[1];
@@ -407,7 +446,6 @@ function routeKind(file: string, node: ts.Node | undefined, after: string) {
       )
     )
       return "pbx_test";
-    if (testResource(file, node)) return "test_resource";
     if (
       file ===
         "tests/e2e/voice-audio/sip-to-llm-sim/voice-api-sim-gateway.mjs" &&
