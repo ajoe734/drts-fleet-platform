@@ -65,6 +65,7 @@ import {
 } from "../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import { PREPARED_CASE_IDS } from "../../../../tools/voice-d2-live-provider/prepared-case-requirements.mjs";
 
+const CONFIRMATION_INPUT_MAX_SECONDS = 8; // native-voice-route.ts:262
 const SIP_BUDGET_TASK_ID = "VOICE-E2E-LIVE-PROVIDER-001-DEV-7";
 const TOTAL_CAP_USD_MICROS = 20_000_000;
 const PER_RUN_CAP_USD_MICROS = Math.round(MAX_DISPATCH_BUDGET_USD * 1_000_000);
@@ -1041,6 +1042,48 @@ const bookingReceiptReuseShape = shape({
   step3AdditionalUsdMicros: nat,
 });
 
+const workerEnvRecord = (value, path) => {
+  check(
+    value !== null && typeof value === "object" && !Array.isArray(value),
+    path,
+    "invalid_worker_env",
+  );
+  const keys = Object.keys(value);
+  check(keys.length <= 32, path, "invalid_worker_env");
+  for (const key of keys) {
+    check(/^[A-Z][A-Z0-9_]{0,63}$/u.test(key), path, "invalid_worker_env");
+    check(
+      typeof value[key] === "string" && value[key].length <= 500,
+      path,
+      "invalid_worker_env",
+    );
+  }
+};
+
+// Worker policy derived only from the controller-bound worker env, which must
+// hash to the run's scope.configSha256. Mirrors r05ReservationGap
+// (tools/voice-d2-live-provider/job-runner.mjs) and
+// apps/voice-media-worker/src/server.ts:221-238,382-460.
+function workerConfigPolicy(env) {
+  const mode = env.VOICE_CONFIRMATION_READBACK_MODE?.trim().toLowerCase();
+  const url = URL.parse(env.VOICE_CONFIRMATION_TTS_URL?.trim() ?? "");
+  return {
+    // Only a job-local tts_only readback is priced (TTS chars); native_duplex,
+    // auto, disabled or unset open (or may open) an unpriced extra provider
+    // connection per readback.
+    readbackTtsOnlyBound:
+      mode === "tts_only" &&
+      url?.hostname === "127.0.0.1" &&
+      (url.protocol === "http:" || url.protocol === "https:"),
+    // attachPbxRecordingConsent only runs when the notice dir is set. Once
+    // attached, an ulaw notice that wins the race against a DTMF key opens a
+    // speech consent listener that a later key can only close.
+    recordingConsentAttached: Boolean(
+      env.VOICE_PBX_RECORDING_NOTICE_DIR?.trim(),
+    ),
+  };
+}
+
 const sessionAudioClipShape = shape({
   turnId: nonEmptyString,
   sha256: hash,
@@ -1104,6 +1147,7 @@ const sipExecutionPlanShape = shape({
     jobVcpu: integer(1, 16),
     jobMemoryGib: integer(1, 64),
   }),
+  workerConfig: shape({ env: workerEnvRecord }),
   readonlyProbe: shape({
     mode: oneOf("none", "separate_probe"),
     sessions: integer(0, 1),
@@ -1698,6 +1742,11 @@ function evaluateIndependentSipPlan(request, governance, binding) {
     });
   }
 
+  if (manifestSha256(executionPlan.workerConfig.env) !== scope.configSha256) {
+    return refuse("sip_worker_config_digest_mismatch", { runSha256 });
+  }
+  const workerPolicy = workerConfigPolicy(executionPlan.workerConfig.env);
+
   const baseAudioIn = EXECUTION_ENVELOPE.perCaseSyntheticCallerAudioMaxSeconds;
   const baseAudioOut = EXECUTION_ENVELOPE.perCaseProviderOutputAudioMaxSeconds;
   const baseTextTokens =
@@ -1748,6 +1797,18 @@ function evaluateIndependentSipPlan(request, governance, binding) {
       [...requiredRefs].every((ref) => suppliedRefs.has(ref));
     if (!validEvidenceRefs) {
       return refuse("unverified_case_evidence_refs", { runSha256, caseId });
+    }
+
+    // Confirmation readback must be the priced job-local tts_only path; any
+    // other mode adds an unreserved provider connection per readback.
+    if (
+      contract.roles.confirmation_or_transcription.min > 0 &&
+      !workerPolicy.readbackTtsOnlyBound
+    ) {
+      return refuse("confirmation_readback_not_reserved", {
+        runSha256,
+        caseId,
+      });
     }
 
     // Prepared and Geo quotas.
@@ -1913,6 +1974,7 @@ function evaluateIndependentSipPlan(request, governance, binding) {
 
     const manifestClipsForCase = audioClipsByCase.get(caseId);
     const seenRequiredClipKeys = new Set();
+    const clipTurnCounts = new Map();
     for (let i = 0; i < componentSessions; i++) {
       const sp = entry.sessionPlans[i];
       if (entry.sessionDurationsSeconds[i] !== sp.durationSeconds) {
@@ -1940,8 +2002,34 @@ function evaluateIndependentSipPlan(request, governance, binding) {
             turnId: clip.turnId,
           });
         }
+        const roleAllowed = contract.requiredAudioClips.some(
+          (required) =>
+            required.role === sp.role && required.turnId === clip.turnId,
+        );
+        const occurrences = (clipTurnCounts.get(clip.turnId) ?? 0) + 1;
+        clipTurnCounts.set(clip.turnId, occurrences);
+        if (!roleAllowed || occurrences > 1) {
+          return refuse("case_audio_clip_mismatch", {
+            runSha256,
+            caseId,
+            sessionIndex: i,
+            turnId: clip.turnId,
+            role: sp.role,
+          });
+        }
         sessionClipMs += clip.durationMs;
         seenRequiredClipKeys.add(`${sp.role}:${clip.turnId}:${clip.sha256}`);
+      }
+      if (
+        sp.role === "confirmation_or_transcription" &&
+        sessionClipMs > CONFIRMATION_INPUT_MAX_SECONDS * 1000
+      ) {
+        return refuse("case_audio_input_exceeds_executable_bound", {
+          runSha256,
+          caseId,
+          sessionIndex: i,
+          sessionClipMs,
+        });
       }
       const roleFloorSeconds = contract.roles[sp.role].minDurationSeconds;
       const requiredMinDurationSeconds = Math.max(
@@ -1975,6 +2063,16 @@ function evaluateIndependentSipPlan(request, governance, binding) {
       }
     }
 
+    if (
+      provider === "openai_realtime" &&
+      entry.maxContextTextTokensPerSession > baseTextTokens
+    ) {
+      return refuse("budget_unverified", {
+        runSha256,
+        caseId,
+        detail: "openai_text_tokens_exceed_fixed_overhead_range",
+      });
+    }
     if (
       entry.audioInputMaxSecondsPerUnit < baseAudioIn ||
       entry.audioOutputMaxSecondsPerUnit < baseAudioOut ||
@@ -2039,6 +2137,9 @@ function evaluateIndependentSipPlan(request, governance, binding) {
 
   if (hasSpokenConsent) {
     return refuse("unbounded_spoken_recording_consent", { runSha256 });
+  }
+  if (workerPolicy.recordingConsentAttached) {
+    return refuse("unbounded_dtmf_recording_consent", { runSha256 });
   }
 
   const probe = executionPlan.readonlyProbe;

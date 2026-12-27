@@ -64,6 +64,11 @@ const BASE_TEXT_TOKENS =
 const BASE_TTS_CHARS =
   CONSERVATIVE_PRICING_SCHEDULE.cloud_tts_max_chars_per_case;
 
+const WORKER_ENV = {
+  VOICE_CONFIRMATION_READBACK_MODE: "tts_only",
+  VOICE_CONFIRMATION_TTS_URL: "http://127.0.0.1:8081/speech",
+};
+
 function proposal(costCeilingUsdMicros = 5 * USD) {
   return {
     cases: ["VA-R03"],
@@ -84,7 +89,7 @@ function proposal(costCeilingUsdMicros = 5 * USD) {
       migrationSha256: id("migration"),
       fixtureSha256,
       dataSha256: id("data"),
-      configSha256: id("config"),
+      configSha256: manifestSha256(WORKER_ENV),
       corpusSha256: id("corpus"),
       promptSha256: id("prompt"),
       toolSchemaSha256: id("tools"),
@@ -399,6 +404,7 @@ function sipControlFixture(
     caseOverrides = {},
     planChanges = {},
     receiptChanges = {},
+    workerEnv = WORKER_ENV,
   } = {},
 ) {
   const run = pair.request.provider.run;
@@ -421,6 +427,7 @@ function sipControlFixture(
     model: scope.model,
     protocol: scope.protocol,
     region: scope.region,
+    workerConfig: { env: workerEnv },
     compute: {
       jobMaxSeconds: EXECUTION_ENVELOPE.taskTimeoutSeconds,
       jobVcpu: 1,
@@ -1946,4 +1953,128 @@ test("preflightSipBudget enforces independent SIP controller binding and rejects
       `mismatched ${field}`,
     );
   }
+});
+
+// ---- Codex2 退修 #4877 (be5eb7c086): readback / DTMF / B01 WAV / OpenAI text ----
+
+function checkSipPlan(profile, cases, env = WORKER_ENV, changes = {}) {
+  const run = proposal();
+  run.cases = cases;
+  Object.assign(run.scope, profile, { configSha256: manifestSha256(env) });
+  const pair = fixture({ run });
+  const control = sipControlFixture(pair, {
+    readonlyProbe: "none",
+    caseOverrides: changes,
+    workerEnv: env,
+  });
+  return preflightSipBudget(pair.request, pair.control, control);
+}
+
+test("readback mode must be the bound job-local tts_only path (B01/R06/R05)", () => {
+  for (const profile of PINNED_PRICED_PROFILES) {
+    for (const cases of [
+      ["VA-B01"],
+      ["VA-R06"],
+      ["VA-B01", "VA-R06", "VA-R03"],
+    ]) {
+      assert.equal(checkSipPlan(profile, cases).ok, true, cases.join());
+      for (const env of [
+        {},
+        {
+          VOICE_CONFIRMATION_READBACK_MODE: "native_duplex",
+          VOICE_CONFIRMATION_TTS_URL: "http://127.0.0.1:8081/speech",
+        },
+        { VOICE_CONFIRMATION_READBACK_MODE: "tts_only" },
+        {
+          VOICE_CONFIRMATION_READBACK_MODE: "tts_only",
+          VOICE_CONFIRMATION_TTS_URL: "http://example.com/speech",
+        },
+      ]) {
+        const result = checkSipPlan(profile, cases, env);
+        assertRefusedNeverAuthorized(
+          result,
+          "confirmation_readback_not_reserved",
+          cases.join(),
+        );
+      }
+    }
+  }
+  const openai = PINNED_PRICED_PROFILES.find(
+    (p) => p.provider === "openai_realtime",
+  );
+  assert.equal(checkSipPlan(openai, ["VA-R05", "VA-R03"]).ok, true);
+  assertRefusedNeverAuthorized(
+    checkSipPlan(openai, ["VA-R05", "VA-R03"], {
+      VOICE_CONFIRMATION_READBACK_MODE: "native_duplex",
+      VOICE_CONFIRMATION_TTS_URL: "http://127.0.0.1:8081/speech",
+    }),
+    "confirmation_readback_not_reserved",
+  );
+  // Worker config must hash to scope.configSha256.
+  const run = proposal();
+  run.cases = ["VA-R03"];
+  const pair = fixture({ run });
+  const control = sipControlFixture(pair, {
+    readonlyProbe: "none",
+    workerEnv: { ...WORKER_ENV, EXTRA: "1" },
+  });
+  assertRefusedNeverAuthorized(
+    preflightSipBudget(pair.request, pair.control, control),
+    "sip_worker_config_digest_mismatch",
+  );
+});
+
+test("an attached recording consent listener (DTMF race) is never counted as zero", () => {
+  for (const profile of PINNED_PRICED_PROFILES) {
+    assert.equal(
+      checkSipPlan(profile, ["VA-B01", "VA-R06", "VA-R03"]).ok,
+      true,
+    );
+    const result = checkSipPlan(profile, ["VA-R03"], {
+      ...WORKER_ENV,
+      VOICE_PBX_RECORDING_NOTICE_DIR: "/virtual",
+    });
+    assertRefusedNeverAuthorized(result, "unbounded_dtmf_recording_consent");
+  }
+});
+
+test("B01 clips: exact role, once, within the 8s executable bound", () => {
+  for (const profile of PINNED_PRICED_PROFILES) {
+    const plans = defaultCasePlan("VA-B01", profile.provider).sessionPlans;
+    const answer = plans[1].audioClips[0];
+    for (const clips of [
+      plans.flatMap((x) => x.audioClips),
+      Array(5).fill(answer),
+      [],
+    ]) {
+      const result = checkSipPlan(profile, ["VA-B01"], WORKER_ENV, {
+        "VA-B01": {
+          sessionPlans: [plans[0], { ...plans[1], audioClips: clips }],
+        },
+      });
+      assert.equal(result.ok, false);
+      assert.match(
+        result.reason,
+        /case_audio_clip_mismatch|case_audio_input_exceeds_executable_bound/u,
+      );
+    }
+  }
+});
+
+test("OpenAI text tokens beyond the fixed-overhead range are refused", () => {
+  const openai = PINNED_PRICED_PROFILES.find(
+    (p) => p.provider === "openai_realtime",
+  );
+  assert.equal(
+    checkSipPlan(openai, ["VA-R03"], WORKER_ENV, {
+      "VA-R03": { maxContextTextTokensPerSession: 12000 },
+    }).ok,
+    true,
+  );
+  assertRefusedNeverAuthorized(
+    checkSipPlan(openai, ["VA-R03"], WORKER_ENV, {
+      "VA-R03": { maxContextTextTokensPerSession: 1200000 },
+    }),
+    "budget_unverified",
+  );
 });
