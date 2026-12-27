@@ -3272,6 +3272,34 @@ export class OwnedMobilityService
     orderId: string,
     identity?: BootstrapRequestIdentity | null,
   ): Promise<PartnerOrderReadRecord> {
+    // Evaluate the final, ownership-checked snapshot, including any newer
+    // repository state found while loading progress.
+    const view = await this.resolvePartnerOrderWithProgress(orderId, identity);
+    if (view.businessDispatchSubtype !== "credit_card_airport_transfer") {
+      return view;
+    }
+
+    const cancellationWindow = this.referralCancellationWindow(view);
+    // A legacy order can be readable without a passenger owner. The cancel
+    // command requires a recorded owner for an individual passenger.
+    try {
+      this.assertPartnerCancelOwnership(identity, view);
+    } catch (error) {
+      if (
+        !(error instanceof ApiRequestError) ||
+        error.code !== "PARTNER_SCOPE_MISMATCH"
+      ) {
+        throw error;
+      }
+      cancellationWindow.canCancel = false;
+    }
+    return { ...view, cancellationWindow };
+  }
+
+  private async resolvePartnerOrderWithProgress(
+    orderId: string,
+    identity?: BootstrapRequestIdentity | null,
+  ): Promise<PartnerOrderReadRecord> {
     // Original ownership is checked before aggregate, identity or telemetry reads.
     let order = await this.resolvePersistedOrder(orderId, identity);
     const progress: PartnerOrderProgressRecord = {
@@ -3291,17 +3319,8 @@ export class OwnedMobilityService
         accuracyM: null,
       },
     };
-    // Evaluate the same order that this branch returns, including a newer
-    // repository snapshot. The cancellation command remains the authority.
-    const view = (): PartnerOrderReadRecord => ({
-      ...order,
-      progress,
-      ...(order.businessDispatchSubtype === "credit_card_airport_transfer"
-        ? { cancellationWindow: this.referralCancellationWindow(order) }
-        : {}),
-    });
     const repository = this.ownedMobilityRepository;
-    if (!repository?.isEnabled()) return view();
+    if (!repository?.isEnabled()) return { ...order, progress };
     const context = await repository.loadOrderActionContext({ orderId });
     const snapshot = context?.orders.find((item) => item.orderId === orderId);
     if (!context || !snapshot)
@@ -3387,9 +3406,9 @@ export class OwnedMobilityService
       progress.availability = "unavailable";
       progress.reason = "inconsistent_context";
       progress.location.status = "unavailable";
-      return view();
+      return { ...order, progress };
     }
-    if (!task) return view();
+    if (!task) return { ...order, progress };
     progress.currentTask = {
       taskId: task.taskId,
       assignmentId: task.assignmentId,
@@ -3413,7 +3432,7 @@ export class OwnedMobilityService
     progress.vehicle = { vehicleId: task.vehicleId, plateNo: null };
     if (!registry?.isEnabled()) {
       progress.location.status = "unavailable";
-      return view();
+      return { ...order, progress };
     }
     const [driver, vehicle] = await Promise.all([
       registry.lockDriver(task.driverId),
@@ -3435,11 +3454,11 @@ export class OwnedMobilityService
       if (surname) Object.assign(progress.driver, surname);
     }
     if (task.status === "completed" || order.status === "cancelled")
-      return view();
+      return { ...order, progress };
     const location = await registry.findLatestDriverLocation(task.driverId);
     if (!location) {
       progress.location.status = "missing";
-      return view();
+      return { ...order, progress };
     }
     const event = await registry.findDriverHeartbeatEventByRecordedAt(
       task.driverId,
@@ -3467,7 +3486,7 @@ export class OwnedMobilityService
         (!Number.isFinite(location.accuracyM) || location.accuracyM < 0))
     ) {
       progress.location.status = "context_mismatch";
-      return view();
+      return { ...order, progress };
     }
     // Same freshness semantics as the existing registry tracking display.
     const status =
@@ -3484,7 +3503,7 @@ export class OwnedMobilityService
       updatedAt: location.updatedAt,
       accuracyM: location.accuracyM,
     };
-    return view();
+    return { ...order, progress };
   }
 
   /**
