@@ -51,6 +51,15 @@ import {
   validateMediaStartAgainstCarrierContract,
 } from "./external-media-protocol";
 
+export type AriChannelDestroyedEnvelope = AriChannelDestroyedEvent & {
+  asterisk_id?: string;
+  timestamp?: string;
+};
+
+export type ControllerAriEvent =
+  | Exclude<AriEvent, AriChannelDestroyedEvent>
+  | AriChannelDestroyedEnvelope;
+
 /** The trusted admission facts this controller derives from Asterisk's own
  * verified channel identity (the matched PJSIP endpoint and the Stasis
  * `EXTEN` dialplan argument). Only those facts determine line scope. */
@@ -592,7 +601,7 @@ export class StasisCallController extends EventEmitter {
   cancelHumanHandoffs(): void {
     this.agentLegs.cancelAll();
   }
-  async handleEvent(event: AriEvent): Promise<void> {
+  async handleEvent(event: ControllerAriEvent): Promise<void> {
     if (this.agentLegs.observe(event)) return;
     switch (event.type) {
       case "StasisStart":
@@ -847,6 +856,10 @@ export class StasisCallController extends EventEmitter {
       // `StasisStart` -- one that arrives while the create call below is
       // still in flight -- already has a live pairing target the instant
       // it is dispatched, instead of racing this controller's own await.
+      const previousChannelId = this.sessionIdToCall.get(admission.sessionId);
+      if (previousChannelId && previousChannelId !== channelId) {
+        this.calls.get(previousChannelId)?.cancelPairedMediaStart?.();
+      }
       this.sessionIdToCall.set(admission.sessionId, channelId);
 
       if (call.pairedRecordingBridge) {
@@ -1632,12 +1645,7 @@ export class StasisCallController extends EventEmitter {
 
   // A ChannelDestroyed may precede StasisEnd. Mark only the exact call so
   // the later carrier StasisEnd still owns the recording cutoff.
-  private noteDestroyedBridgeLeg(
-    event: AriChannelDestroyedEvent & {
-      asterisk_id?: string;
-      timestamp?: string;
-    },
-  ): void {
+  private noteDestroyedBridgeLeg(event: AriChannelDestroyedEnvelope): void {
     if (event.application !== this.options.stasisAppName) return;
     const { channel, timestamp, asterisk_id: node } = event;
     const owner = this.externalMediaChannelToCall.get(channel.id);

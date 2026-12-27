@@ -4749,10 +4749,12 @@ describe("paired carrier media start phase", () => {
       second.channel.creationtime = "2026-12-27T00:00:01.005Z";
       await controller.handleEvent(second);
       expect(created()).toEqual(["createExternalMedia:session-1:ulaw"]);
+      expect(vi.getTimerCount()).toBe(0);
 
       await vi.advanceTimersByTimeAsync(25);
       await pending;
       expect(created()).toEqual(["createExternalMedia:session-1:ulaw"]);
+      expect(vi.getTimerCount()).toBe(0);
 
       await controller.handleEvent({
         type: "StasisEnd",
