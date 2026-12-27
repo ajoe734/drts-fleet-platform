@@ -17,6 +17,7 @@ import {
   openFaultStore,
 } from "../fault-postgres-store.mjs";
 import { runCall } from "./call.mjs";
+import { REFUSED_AFTER_END } from "../fault-policy.mjs";
 import { createCases } from "./cases.mjs";
 import { createRecogniser, echoOf, voice } from "./provider-peer.mjs";
 import {
@@ -275,7 +276,7 @@ try {
             resend:
               !resent ||
               result.resent ===
-                (name === "hangup" ? "refused" : "idempotent_replay"),
+                (name === "hangup" ? REFUSED_AFTER_END : "idempotent_replay"),
             recovery: !attempt || result.assessment.ok,
             once: !attempt || result.injectedAgain === 0,
             receipt: !attempt || result.afterReceipt?.status === "succeeded",
@@ -307,16 +308,18 @@ try {
           // cannot tell, and the next one does not either.
           if (!hangupReported && call.name !== "worker_restart")
             failures.push(`${call.name}: hangup not reported`);
-          const expected = hangupReported ? "refused" : "idempotent_replay";
+          const expected = hangupReported
+            ? REFUSED_AFTER_END
+            : "idempotent_replay";
           if (outcome !== expected || !sameReceipt || wrote.length)
             failures.push(`${call.name}: expired resend`);
         }
         await scenarios[call.name].after?.(call);
         if (call.late) {
           result.late = call.late;
-          const { statusCode, wrote, orderId } = call.late;
-          if (statusCode < 300 && call.late.outcome === "ok")
-            failures.push(`${call.name}: the late answer was accepted`);
+          const { outcome, wrote, orderId } = call.late;
+          if (outcome !== REFUSED_AFTER_END)
+            failures.push(`${call.name}: the late answer was not refused`);
           if (wrote.length || orderId)
             failures.push(`${call.name}: the late answer booked`);
         }

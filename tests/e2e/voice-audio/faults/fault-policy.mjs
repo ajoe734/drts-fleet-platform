@@ -67,6 +67,14 @@ const rules = {
 
 export const FAULT_KINDS = Object.freeze(Object.keys(rules));
 
+/** The outcome of a request that the API refused because its call had ended. */
+export const REFUSED_AFTER_END = "voice_session_not_owner";
+/** Only the API's own word for it. Any other error says nothing of the call. */
+export const isRefusedAfterEnd = ({ statusCode, errorCode, reply }) =>
+  statusCode === 409 &&
+  errorCode === "VOICE_SESSION_NOT_OWNER" &&
+  reply === undefined;
+
 const id = (value) => typeof value === "string" && value.trim().length > 0;
 const nat = (value) => Number.isSafeInteger(value) && value >= 0;
 const positive = (value) => nat(value) && value > 0;
@@ -415,7 +423,7 @@ function verifiedReplay(trigger, observed, readback) {
     replay.atMs < closed.atMs ||
     replay.atMs > recovery.atMs ||
     replay.operationRef !== trigger.operationRef ||
-    replay.outcome !== "voice_session_not_owner" ||
+    replay.outcome !== REFUSED_AFTER_END ||
     !hasClosure(closed.booking) ||
     !hasClosure(recovery.booking) ||
     typeof readback?.assertHangupReplay !== "function"
@@ -451,7 +459,7 @@ function refusedReplay(trigger, { fault, carrierEnded, replay, recovery }) {
     replay.atMs >= carrierEnded.atMs &&
     replay.atMs <= recovery.atMs &&
     replay.operationRef === trigger.operationRef &&
-    replay.outcome === "refused" &&
+    replay.outcome === REFUSED_AFTER_END &&
     replay.orderId === undefined &&
     callState === "closed" &&
     positive(hangup?.sessionVersion) &&

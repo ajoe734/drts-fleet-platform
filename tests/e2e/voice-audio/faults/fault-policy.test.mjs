@@ -14,6 +14,7 @@ import {
   executeFault,
 } from "./fault-execution.mjs";
 import { createOfflineFaultStore } from "./fault-reconciliation.mjs";
+import { createCases } from "./isolated/cases.mjs";
 
 // Load the real synchronous replay assertion, including its recording rules.
 // Same contracts source alias as vitest.config.ts. No DB client or run fixture.
@@ -292,7 +293,7 @@ function closedByCaller() {
     ...data,
     closed: undefined,
     carrierEnded: { ...scope, atMs: 23, sessionClosed: true },
-    replay: { ...data.replay, outcome: "refused" },
+    replay: { ...data.replay, outcome: "voice_session_not_owner" },
     recovery: {
       ...data.recovery,
       booking: {
@@ -339,6 +340,7 @@ for (const [what, change] of [
   ["a replay after the recovery", ({ replay }) => (replay.atMs = 70)],
   ["a replay of another turn", ({ replay }) => (replay.turnId = "utt_r09_01")],
   ["a second booking", ({ replay }) => (replay.outcome = "ok")],
+  ["an unknown answer", ({ replay }) => (replay.outcome = "unrecognised")],
   [
     "a request that the closed call still answers",
     ({ replay }) =>
@@ -372,6 +374,104 @@ for (const [what, change] of [
       [ok, firstFailedStage, reason],
       [false, "receipt", "replay_mismatch"],
     );
+  });
+
+/** resendExpired of the isolated run, answered by `reply`. No network. */
+async function resentAfterEnd(t, [status, body]) {
+  const toolCall = {
+    name: "respond_to_confirmation",
+    args: { decision: "confirm", proposal_ref: "proposal" },
+  };
+  const raw = (pathname) => ({
+    pathname,
+    raw: { method: "POST", url: pathname, headers: {}, body: "{}" },
+  });
+  t.mock.method(globalThis, "fetch", async ({ pathname }) =>
+    pathname === "/voice/capabilities"
+      ? Response.json({ data: { token: "fixture" } }, { status: 201 })
+      : Response.json(body, { status }),
+  );
+  const receipt = {
+    callId: "call",
+    commandId: "receipt",
+    action: "create_owned_order",
+    orderId: "order",
+  };
+  return createCases({
+    clock: { now: () => 25 },
+    db: { countEffects: async () => ({ orders: 1, receipts: 1 }) },
+    queryReceipt: async () => receipt,
+  }).resendExpired({
+    presentation: { proposal: { operationRef: "operation" }, expiresMs: 19 },
+    row: { sessionId: "session", orderId: "order", callId: "call" },
+    effectsBefore: { orders: 0, receipts: 0 },
+    peer: [{ type: "called", call: { ...toolCall, done: { call_id: "yes" } } }],
+    api: [
+      {
+        ...raw("/voice/tool-executions"),
+        kind: "tool_execution",
+        request: { toolCall, trustedContext: { providerCallId: "yes" } },
+      },
+      { ...raw("/voice/capabilities"), statusCode: 201 },
+      { pathname: "/pbx-handoff-carrier-close", reply: { data: {} } },
+    ],
+  });
+}
+const refusal = (code) => ({ error: { code } });
+
+for (const [what, answer, outcome] of [
+  [
+    "the refusal of the ended call",
+    [409, refusal("VOICE_SESSION_NOT_OWNER")],
+    "voice_session_not_owner",
+  ],
+  ["an empty success", [200, {}], "unrecognised"],
+  ["a server fault", [500, refusal("INTERNAL_SERVER_ERROR")], "unrecognised"],
+  ["an API that is down", [503, refusal("UNAVAILABLE")], "unrecognised"],
+  [
+    "the code of the refusal on a server fault",
+    [500, refusal("VOICE_SESSION_NOT_OWNER")],
+    "unrecognised",
+  ],
+  ["another conflict", [409, refusal("VOICE_DRAFT_STALE")], "unrecognised"],
+  ["a conflict without a code", [409, {}], "unrecognised"],
+  [
+    "a refusal that also carries a result",
+    [409, { ...refusal("VOICE_SESSION_NOT_OWNER"), data: { outcome: "ok" } }],
+    "ok",
+  ],
+  [
+    "a rejection by the tool",
+    [201, { data: { outcome: "rejected" } }],
+    "rejected",
+  ],
+  [
+    "the receipt again",
+    [
+      201,
+      {
+        data: {
+          outcome: "ok",
+          data: {
+            idempotent_replay: true,
+            operation_ref: "operation",
+            booking_ref: "order",
+          },
+        },
+      },
+    ],
+    "idempotent_replay",
+  ],
+])
+  test(`a request resent after the call: ${what} is ${outcome}`, async (t) => {
+    const resent = await resentAfterEnd(t, answer);
+    assert.deepEqual(
+      [resent.outcome, resent.statusCode, resent.hangupReported],
+      [outcome, answer[0], true],
+    );
+    const data = closedByCaller();
+    data.replay.outcome = resent.outcome;
+    assert.equal(hangup(data).ok, outcome === "voice_session_not_owner");
   });
 
 test("seed fixes media positions and same-time priority across all nine faults", () => {

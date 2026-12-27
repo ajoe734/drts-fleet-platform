@@ -5,7 +5,8 @@
  * Calls are created by the formal PBX admission and ended by the formal
  * hangup services. The operator's view is read through `CallcenterService`,
  * as the callcenter page does. The PBX, the recorder and its object storage
- * are simulated. Nothing here changes a call's status by SQL.
+ * are simulated. Nothing here changes a call's status by SQL. Two cases of the
+ * recovery delete queued work or reset `recording_state`, as old data has it.
  *
  * Needs `UV_BOOKING_TEST_DATABASE_URL`; a skipped run is not evidence.
  */
@@ -14,6 +15,7 @@ import {
   afterAll,
   afterEach,
   beforeAll,
+  beforeEach,
   describe,
   expect,
   it,
@@ -21,12 +23,16 @@ import {
   vi,
 } from "vitest";
 
+import { ApiRequestError } from "../../../apps/api/src/common/api-envelope";
 import { CallcenterRepository } from "../../../apps/api/src/modules/callcenter/callcenter.repository";
 import { CallcenterService } from "../../../apps/api/src/modules/callcenter/callcenter.service";
+import { VoiceBookingController } from "../../../apps/api/src/modules/voice-booking/voice-booking.controller";
 import { VoiceCommandRunnerService } from "../../../apps/api/src/modules/voice-booking/voice-command-runner.service";
 import { VoiceLineScopeService } from "../../../apps/api/src/modules/voice-booking/voice-line-scope.service";
 import { VoicePbxAdmissionService } from "../../../apps/api/src/modules/voice-booking/voice-pbx-admission.service";
 import { VoicePolicyService } from "../../../apps/api/src/modules/voice-booking/voice-policy.service";
+import { VoiceUsageService } from "../../../apps/api/src/modules/voice-booking/voice-usage.service";
+import { VoiceBookingMetricsService } from "../../../apps/api/src/observability/voice-booking-metrics.service";
 import {
   createW7PgHarness,
   WORKLOAD_IDENTITY,
@@ -312,6 +318,72 @@ describe.skipIf(!connectionString)(
       return row;
     }
 
+    /** The recorder reports the end of its recording. */
+    async function closeRecording(call: Call) {
+      const scope = {
+        brandId,
+        callId: call.callId,
+        recordingId: `recording-${call.voiceSessionId}`,
+        legId: call.carrierLegId,
+      };
+      await pg.bookingRepo.appendRecordingContinuation(call.voiceSessionId, {
+        kind: "closure",
+        eventKey: "closure",
+        scope,
+        payload: {
+          closedEventId: "recorder-closed",
+          endedAt: call.hangup.occurredAt,
+          endMs: 1000,
+          checkpointRefs: [],
+        },
+      });
+      return scope;
+    }
+
+    /** The formal runner. Only the recorder's storage is simulated. */
+    const recorderFor = (
+      call: Call,
+      commands: ConstructorParameters<typeof VoiceCommandRunnerService>[0],
+    ) =>
+      new VoiceCommandRunnerService(
+        commands,
+        pg.ordersRepo,
+        pg.dispatchExecutor,
+        undefined,
+        undefined,
+        {
+          finalizeRecording: async ({ scope }) => ({
+            recordingId: scope.recordingId,
+            scope: { ...scope, legId: scope.legId! },
+            manifestRef: {
+              objectKey: `simulated/${scope.recordingId}`,
+              objectVersion: "1",
+              checksum: "a".repeat(64),
+              byteLength: 128,
+              durableAt: call.at(3000),
+            },
+            coverage: {
+              startMs: 0,
+              endMs: 1000,
+              channels: ["inbound", "outbound"],
+              closedEventId: "recorder-closed",
+              endedAt: call.hangup.occurredAt,
+            },
+            verifiedAt: call.at(4000),
+          }),
+        },
+      );
+
+    /** The status of each `finalize_recording` work of this call. */
+    const finalizers = async (call: Call) =>
+      (
+        await pg.pool.query<{ status: string }>(
+          `SELECT status FROM voice.work_item
+           WHERE voice_session_id = $1 AND work_type = 'finalize_recording'`,
+          [call.voiceSessionId],
+        )
+      ).rows.map(({ status }) => status);
+
     it("closes a call that ended without a handoff, and leaves the recording to the recorder", async () => {
       const call = await admit();
       const other = await admit();
@@ -385,6 +457,55 @@ describe.skipIf(!connectionString)(
       });
       expect(await stored(call)).toEqual(closed);
       expect(closed).toMatchObject({ receipts: 0, work: null });
+    });
+
+    it("tells a tool call that arrives after the hangup why it is refused", async () => {
+      const call = await admit();
+      const controller = new VoiceBookingController(
+        new VoiceBookingMetricsService(),
+        new VoiceUsageService(pg.bookingRepo),
+        undefined,
+        pg.capabilityService,
+        pg.capabilityGuard,
+        pg.sessionService,
+        pg.bookingRepo,
+        pg.authorizationService,
+        pg.handoffService,
+      );
+      const { token } = pg.capabilityService.issue(WORKLOAD_IDENTITY, {
+        voiceSessionId: call.voiceSessionId,
+        resourceScopeId: call.scopeId,
+        routeProfileVersion: call.hangup.routeProfileVersion,
+        leaseEpoch: call.hangup.leaseEpoch,
+        scopes: ["session_execute", "order_read_bound"],
+        ttlSeconds: 300,
+      });
+      const listBookings = () =>
+        controller.executeToolCall(
+          call.voiceSessionId,
+          { authorization: `Bearer ${token}` },
+          {
+            toolCall: { name: "list_bookings", args: {} },
+            trustedContext: pg.makeTrustedContext(call),
+          },
+        );
+      expect((await listBookings()).data.outcome).toBe("needs_identity");
+
+      await pg.handoffService.closePbxHandoffCarrier(call.hangup);
+      const closed = await stored(call);
+      const refused = await listBookings().catch((error: unknown) => error);
+      expect(refused).toBeInstanceOf(ApiRequestError);
+      expect(refused).toMatchObject({
+        status: 409,
+        code: "VOICE_SESSION_NOT_OWNER",
+      });
+      expect(await stored(call)).toEqual(closed);
+
+      // Any other fault is still one, also when the call has ended.
+      vi.spyOn(pg.bookingRepo, "findSessionById").mockRejectedValueOnce(
+        new Error("synthetic storage fault"),
+      );
+      await expect(listBookings()).rejects.toThrow("synthetic storage fault");
     });
 
     it.each(["hangup", "booking"] as const)(
@@ -573,52 +694,9 @@ describe.skipIf(!connectionString)(
 
         const { orderId } = await booking.runner.execute(booking.commandId);
         expect(orderId).toBeTruthy();
-        const recording = {
-          brandId,
-          callId: call.callId,
-          recordingId: `recording-${call.voiceSessionId}`,
-          legId: call.carrierLegId,
-        };
         const endedAt = call.hangup.occurredAt;
-        await pg.bookingRepo.appendRecordingContinuation(call.voiceSessionId, {
-          kind: "closure",
-          eventKey: "closure",
-          scope: recording,
-          payload: {
-            closedEventId: "recorder-closed",
-            endedAt,
-            endMs: 1000,
-            checkpointRefs: [],
-          },
-        });
-        const recorder = new VoiceCommandRunnerService(
-          booking.commands,
-          pg.ordersRepo,
-          pg.dispatchExecutor,
-          undefined,
-          undefined,
-          {
-            finalizeRecording: async ({ scope }) => ({
-              recordingId: scope.recordingId,
-              scope: { ...scope, legId: scope.legId! },
-              manifestRef: {
-                objectKey: `simulated/${scope.recordingId}`,
-                objectVersion: "1",
-                checksum: "a".repeat(64),
-                byteLength: 128,
-                durableAt: call.at(3000),
-              },
-              coverage: {
-                startMs: 0,
-                endMs: 1000,
-                channels: ["inbound", "outbound"],
-                closedEventId: "recorder-closed",
-                endedAt,
-              },
-              verifiedAt: call.at(4000),
-            }),
-          },
-        );
+        const recording = await closeRecording(call);
+        const recorder = recorderFor(call, booking.commands);
         // Earlier cases left work without a recording. It fails and waits.
         const finished: unknown[] = [];
         for (;;) {
@@ -656,6 +734,126 @@ describe.skipIf(!connectionString)(
         ]);
       },
     );
+
+    describe("the recovery of recordings that were never queued", () => {
+      const recover = () => pg.sessionService.recoverPendingRecordingSessions();
+      /** As an older deployment left it: closed, and nothing queued. */
+      const loseWork = (call: Call) =>
+        pg.pool.query(
+          "DELETE FROM voice.work_item WHERE voice_session_id = $1 AND work_type = 'finalize_recording'",
+          [call.voiceSessionId],
+        );
+      // Other cases leave calls behind. Queue what is theirs first.
+      beforeEach(async () => void (await recover()));
+
+      it("queues nothing for an ordinary hangup of a call without a recording", async () => {
+        const call = await admit();
+        await pg.handoffService.closePbxHandoffCarrier(call.hangup);
+        const closed = await expectSessionClosed(
+          call,
+          call.hangup.occurredAt,
+          0,
+        );
+        await expect(recover()).resolves.toMatchObject({ enqueued: 0 });
+        expect(await stored(call)).toEqual(closed);
+      });
+
+      it("leaves a recording that is still to end to its recorder, which then completes it once", async () => {
+        const call = await admit();
+        const booking = await acceptBooking(call);
+        await pg.handoffService.closePbxHandoffCarrier(call.hangup);
+        const { orderId } = await booking.runner.execute(booking.commandId);
+        const recorder = recorderFor(call, booking.commands);
+        const run = () =>
+          recorder.runOnce({ supportedTypes: ["finalize_recording"] });
+        while (await run()); // What earlier cases left.
+
+        await expect(recover()).resolves.toMatchObject({ enqueued: 0 });
+        expect(await run()).toBeNull();
+        expect(await finalizers(call)).toEqual([]);
+
+        const { recordingId } = await closeRecording(call);
+        expect(await finalizers(call)).toEqual(["pending"]);
+        await expect(recover()).resolves.toMatchObject({ enqueued: 0 });
+        expect(await run()).toMatchObject({
+          success: true,
+          result: { callId: call.callId },
+        });
+        expect(await finalizers(call)).toEqual(["completed"]);
+        await expect(recover()).resolves.toMatchObject({ enqueued: 0 });
+        expect(await run()).toBeNull();
+
+        const { view, row } = await expectEnded(call, call.hangup.occurredAt);
+        expect(view).toMatchObject({
+          linkedOrderId: orderId,
+          recordingId,
+          recordingState: "ready",
+        });
+        expect(
+          row.work?.filter((type) => type === "request_dispatch"),
+        ).toHaveLength(1);
+      });
+
+      it("queues a recording that has ended but whose work is missing", async () => {
+        const call = await admit();
+        await pg.handoffService.closePbxHandoffCarrier(call.hangup);
+        await closeRecording(call);
+        await loseWork(call);
+        await expect(recover()).resolves.toEqual({ scanned: 1, enqueued: 1 });
+        expect(await finalizers(call)).toEqual(["pending"]);
+      });
+
+      it.each([
+        [
+          "a hangup while waiting for a human",
+          async (call: Call) => {
+            await requestHuman(call);
+            await pg.handoffService.closePbxHandoffCarrier(call.hangup);
+          },
+        ],
+        [
+          "a caller who leaves the agent",
+          async (call: Call) =>
+            void (await (
+              await connectHuman(call)
+            )("caller")),
+        ],
+        [
+          "a close that names its version only",
+          async ({ voiceSessionId }: Call) => {
+            const { sessionVersion } =
+              await pg.sessionService.getSession(voiceSessionId);
+            await pg.sessionService.closeSession(
+              voiceSessionId,
+              sessionVersion,
+            );
+          },
+        ],
+        [
+          "a close from before the recording state was kept",
+          async ({ voiceSessionId }: Call) => {
+            const { sessionVersion } =
+              await pg.sessionService.getSession(voiceSessionId);
+            await pg.sessionService.closeSession(
+              voiceSessionId,
+              sessionVersion,
+            );
+            await pg.pool.query(
+              "UPDATE voice.session SET recording_state = 'starting' WHERE voice_session_id = $1",
+              [voiceSessionId],
+            );
+          },
+        ],
+      ] as const)("still queues the lost work of %s, once", async (_, end) => {
+        const call = await admit();
+        await end(call);
+        expect(await finalizers(call)).toEqual(["pending"]);
+        await loseWork(call);
+        await expect(recover()).resolves.toEqual({ scanned: 1, enqueued: 1 });
+        expect(await finalizers(call)).toEqual(["pending"]);
+        await expect(recover()).resolves.toEqual({ scanned: 0, enqueued: 0 });
+      });
+    });
 
     it("refuses another leg, channel, lease, scope or version without ending either call", async () => {
       const call = await admit();

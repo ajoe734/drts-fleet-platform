@@ -964,8 +964,8 @@ describe.skipIf(!connectionString)(
       ]);
     });
 
-    it("carries the same formal speech grant through API callback, scoped attachment and call close", async () => {
-      const call = await admit();
+    /** The caller agrees by voice and the recorder attaches to the call. */
+    async function attachBySpeech(call: Call) {
       const { notice } = await playNotice(call);
       const verified = new PbxCallAuthorityVerifier(
         async (token, operation) => {
@@ -1047,6 +1047,12 @@ describe.skipIf(!connectionString)(
         { kind: "admission", scope },
         { kind: "attachment", scope },
       ]);
+      return { scope, evidenceRef };
+    }
+
+    it("carries the same formal speech grant through API callback, scoped attachment and call close", async () => {
+      const call = await admit();
+      const { scope, evidenceRef } = await attachBySpeech(call);
       const before = await pg.sessionService.getSession(call.sessionId);
       const closed = await pg.sessionService.closeSessionWithFinalizeRecording({
         voiceSessionId: call.sessionId,
@@ -1088,6 +1094,52 @@ describe.skipIf(!connectionString)(
           mediaEpoch: 0,
         } as Command),
       ).toBeUndefined();
+    });
+
+    it("leaves an attached recording to its recorder when the caller hangs up, also if the recovery runs first", async () => {
+      const call = await admit();
+      const { scope } = await attachBySpeech(call);
+      const recover = () => pg.sessionService.recoverPendingRecordingSessions();
+      const work = async () =>
+        (
+          await pg.pool.query<{ status: string; payload_ref: string }>(
+            "SELECT status, payload_ref FROM voice.work_item WHERE voice_session_id = $1",
+            [call.sessionId],
+          )
+        ).rows;
+      await recover(); // Queues what earlier cases left.
+      const session = await pg.sessionService.getSession(call.sessionId);
+      await expect(
+        pg.handoffService.closePbxHandoffCarrier({
+          voiceSessionId: call.sessionId,
+          resourceScopeId: session.resourceScopeId,
+          routeProfileVersion: session.routeProfileVersion,
+          leaseEpoch: session.leaseEpoch,
+          carrierChannelId: call.providerCallId,
+          carrierLegId: call.carrierLegId,
+          occurredAt: call.at(2000),
+        }),
+      ).resolves.toEqual({ sessionClosed: true });
+      await expectClosedCall(call, call.at(2000));
+      await expect(recover()).resolves.toMatchObject({ enqueued: 0 });
+      expect(await work()).toEqual([]);
+
+      await pg.bookingRepo.appendRecordingContinuation(call.sessionId, {
+        kind: "closure",
+        eventKey: "closure",
+        scope,
+        payload: {
+          closedEventId: "recorder-closed",
+          endedAt: call.at(2000),
+          endMs: 1000,
+          checkpointRefs: [],
+        },
+      });
+      const queued = await work();
+      expect(queued).toMatchObject([{ status: "pending" }]);
+      expect(JSON.parse(queued[0]!.payload_ref)).toMatchObject(scope);
+      await expect(recover()).resolves.toMatchObject({ enqueued: 0 });
+      expect(await work()).toEqual(queued);
     });
 
     it("does not let a second speech_llm or DTMF answer override a speech_llm refusal on the same notice", async () => {

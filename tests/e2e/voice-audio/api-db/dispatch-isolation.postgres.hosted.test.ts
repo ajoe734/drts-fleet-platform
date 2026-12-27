@@ -539,7 +539,7 @@ describe.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
               carrierLegId: legId,
               occurredAt: new Date().toISOString(),
             });
-            expect(end.sessionClosed).toBe(false);
+            expect(end.sessionClosed).toBe(true);
             const post = await read();
             expect(post.passed).toBe(true);
             expect(post.callEnded).toBe(true);

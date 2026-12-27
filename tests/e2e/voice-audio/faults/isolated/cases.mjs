@@ -11,7 +11,12 @@ import {
   executeFault,
 } from "../fault-execution.mjs";
 import { createFaultBoundaries } from "../fault-boundaries.mjs";
-import { FAULT_KINDS, scheduleFaults } from "../fault-policy.mjs";
+import {
+  FAULT_KINDS,
+  REFUSED_AFTER_END,
+  isRefusedAfterEnd,
+  scheduleFaults,
+} from "../fault-policy.mjs";
 import { createRtpFaultControls } from "../fault-rtp-controls.mjs";
 import { scenarioFaultEvents } from "../fault-scenario-source.mjs";
 import { createWorkerFaultControls } from "../fault-worker-controls.mjs";
@@ -493,26 +498,34 @@ export function createCases(run) {
       headers: sent,
       body,
     });
-    const { data } = await response.json();
-    return { atMs: clock.now(), statusCode: response.status, reply: data };
+    const { data, error } = await response.json();
+    return {
+      atMs: clock.now(),
+      statusCode: response.status,
+      reply: data,
+      errorCode: error?.code,
+    };
   }
 
   /** The confirming request once more. It may lead to nothing but its receipt. */
   async function resend(call, authorization) {
-    const { atMs, statusCode, reply } = await send(
-      confirmingExchange(call).raw,
-      authorization,
-    );
-    const { outcome, data } = reply ?? {};
+    const answer = await send(confirmingExchange(call).raw, authorization);
+    const { atMs, statusCode, errorCode } = answer;
+    const { outcome, data } = answer.reply ?? {};
     const same =
       outcome === "ok" &&
-      data.idempotent_replay === true &&
+      data?.idempotent_replay === true &&
       data.operation_ref === call.presentation.proposal.operationRef &&
       data.booking_ref === call.row.orderId;
     return {
       atMs,
       statusCode,
-      outcome: same ? "idempotent_replay" : (outcome ?? "refused"),
+      errorCode,
+      outcome: same
+        ? "idempotent_replay"
+        : isRefusedAfterEnd(answer)
+          ? REFUSED_AFTER_END
+          : (outcome ?? "unrecognised"),
       operationRef: data?.operation_ref,
       orderId: data?.booking_ref,
     };
@@ -578,11 +591,15 @@ export function createCases(run) {
   const resendExpired = (call) =>
     afterExpiry(call, async (authorization) => {
       const before = await readCommands(call, authorization);
-      const { atMs, statusCode, outcome } = await resend(call, authorization);
+      const { atMs, statusCode, errorCode, outcome } = await resend(
+        call,
+        authorization,
+      );
       const after = await readCommands(call, authorization);
       return {
         atMs,
         statusCode,
+        errorCode,
         outcome,
         hangupReported: Boolean(carrierClose(call)),
         sameReceipt: isDeepStrictEqual(after.commands, before.commands),
@@ -993,8 +1010,12 @@ export function createCases(run) {
         const late = await afterExpiry(call, async (authorization) => {
           const sent = await send(call.late.raw, authorization);
           const { reply, ...rest } = sent;
-          const { outcome, error } = reply ?? {};
-          return { ...rest, outcome, errorCode: error?.code };
+          return {
+            ...rest,
+            outcome: isRefusedAfterEnd(sent)
+              ? REFUSED_AFTER_END
+              : (reply?.outcome ?? "unrecognised"),
+          };
         });
         const { orderId, confirmationState } = await readCall(call);
         call.late = { ...call.operation, ...late, orderId, confirmationState };

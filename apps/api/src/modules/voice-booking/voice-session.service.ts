@@ -1520,6 +1520,11 @@ export class VoiceSessionService {
    * Consensus-packet.md §B6:
    * Historical recording-pending recovery scan.
    * Discovers and enqueues historical AI sessions with pending recordings without requiring a new close event.
+   *
+   * A PBX hangup that left `recording_state` alone (`recordingEndsWithRecorder`)
+   * missed nothing: the call has no recording, or its recorder is still to
+   * report the end. Work queued before that report fails for good and then
+   * holds the session's only work key, so it is left out until the report.
    */
   async recoverPendingRecordingSessions(): Promise<{
     scanned: number;
@@ -1548,7 +1553,14 @@ export class VoiceSessionService {
         JOIN voice.resource_scope scope ON scope.scope_id = s.resource_scope_id
         LEFT JOIN voice.intent i ON i.voice_session_id = s.voice_session_id
           AND i.action = 'create_owned_order'
-        WHERE (s.dialog_state = 'closed' OR s.recording_state = 'finalizing')
+        WHERE (s.recording_state = 'finalizing' OR (s.dialog_state = 'closed' AND (
+            NOT EXISTS (SELECT 1 FROM voice.session_event e
+              WHERE e.voice_session_id = s.voice_session_id
+                AND e.event_type = 'call.ended' AND e.source = 'pbx_handoff')
+            OR EXISTS (SELECT 1 FROM voice.recording_continuation_event r
+              WHERE r.voice_session_id = s.voice_session_id
+                AND r.event_kind = 'closure')
+          )))
           AND (w.work_id IS NULL OR w.status IN ('failed', 'dead_letter'))
         ORDER BY s.created_at ASC
         LIMIT 100`,
