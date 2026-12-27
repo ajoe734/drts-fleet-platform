@@ -177,6 +177,255 @@ function extractStepRunScript(
   return script;
 }
 
+interface ParsedWorkflowStep {
+  name?: string;
+  id?: string;
+  uses?: string;
+  if?: string;
+  with?: Record<string, string | number | boolean>;
+  env?: Record<string, string>;
+  run?: string;
+}
+
+interface ParsedWorkflowJob {
+  name?: string;
+  environment?: string | { name?: string };
+  needs?: string | string[];
+  if?: string;
+  outputs?: Record<string, string>;
+  steps?: ParsedWorkflowStep[];
+}
+
+interface ParsedWorkflow {
+  jobs: Record<string, ParsedWorkflowJob>;
+}
+
+const LEGACY_3EABE0FA_RESOLVER_FIXTURE = `#!/usr/bin/env bash
+set -euo pipefail
+
+# Resolves optional Secret Manager mounts for drts-dev-voice-media-worker.
+# Uses metadata-only checks (\`gcloud secrets describe\`) and never reads or
+# prints secret values. Fails closed on non-NOT_FOUND GCP errors.
+
+if [[ $# -lt 2 ]]; then
+  echo "Usage: $0 <secret_prefix> <project_id>" >&2
+  exit 1
+fi
+
+SECRET_PREFIX="$1"
+PROJECT_ID="$2"
+
+internal_key_secret="\${SECRET_PREFIX}-voice-media-internal-key"
+openai_key_secret="\${SECRET_PREFIX}-voice-openai-api-key"
+gemini_key_secret="\${SECRET_PREFIX}-voice-gemini-api-key"
+
+describe_optional_secret() {
+  local secret="$1"
+  set +e
+  local err_out
+  err_out=$(gcloud secrets describe "$secret" --project "$PROJECT_ID" 2>&1 >/dev/null)
+  local exit_code=$?
+  set -e
+  if [[ $exit_code -eq 0 ]]; then
+    return 0
+  elif echo "$err_out" | grep -q "NOT_FOUND"; then
+    return 1
+  else
+    echo "::error::Failed to describe secret \${secret}. Reason: \${err_out}" >&2
+    exit 1
+  fi
+}
+
+mounts=()
+native_route_enabled="false"
+
+if describe_optional_secret "$internal_key_secret"; then
+  mounts+=("VOICE_MEDIA_INTERNAL_KEY=\${internal_key_secret}:latest")
+else
+  echo "::notice::Optional secret \${internal_key_secret} is absent; internal worker endpoints remain locked until configured." >&2
+fi
+
+if describe_optional_secret "$openai_key_secret"; then
+  mounts+=("OPENAI_API_KEY=\${openai_key_secret}:latest")
+  mounts+=("VOICE_NATIVE_REALTIME_API_KEY=\${openai_key_secret}:latest")
+  native_route_enabled="true"
+else
+  echo "::notice::Optional secret \${openai_key_secret} is absent; native OpenAI Realtime voice route stays disabled until populated in GCP Secret Manager." >&2
+fi
+
+if describe_optional_secret "$gemini_key_secret"; then
+  mounts+=("GEMINI_API_KEY=\${gemini_key_secret}:latest")
+else
+  echo "::notice::Optional secret \${gemini_key_secret} is absent; create \${gemini_key_secret} in GCP Secret Manager to supply GEMINI_API_KEY." >&2
+fi
+
+secret_mounts=""
+if [[ \${#mounts[@]} -gt 0 ]]; then
+  secret_mounts="$(IFS=,; echo "\${mounts[*]}")"
+fi
+
+echo "secret_mounts=\${secret_mounts}"
+echo "native_route_enabled=\${native_route_enabled}"
+`;
+
+const parsedWorkflowCache = new Map<string, ParsedWorkflow>();
+
+function parseWorkflowYaml(filePath: string): ParsedWorkflow {
+  const cached = parsedWorkflowCache.get(filePath);
+  if (cached) return cached;
+  const result = spawnSync(
+    "python3",
+    [
+      "-c",
+      "import json, sys, yaml; print(json.dumps(yaml.safe_load(open(sys.argv[1], encoding='utf-8'))))",
+      filePath,
+    ],
+    { cwd: repoRoot, encoding: "utf8", timeout: 15_000 },
+  );
+  expect(result.status, result.stderr).toBe(0);
+  const parsed = JSON.parse(result.stdout) as ParsedWorkflow;
+  parsedWorkflowCache.set(filePath, parsed);
+  return parsed;
+}
+
+function loadLegacy3eabe0faResolver(): string {
+  const gitRes = spawnSync(
+    "git",
+    [
+      "show",
+      "3eabe0fa74784848a0f612a056d323b8adaafe42:operations/deployment/resolve-voice-media-worker-secret-mounts.sh",
+    ],
+    { cwd: repoRoot, encoding: "utf8", timeout: 15_000 },
+  );
+  if (gitRes.status === 0 && gitRes.stdout.trim()) {
+    return gitRes.stdout;
+  }
+  return LEGACY_3EABE0FA_RESOLVER_FIXTURE;
+}
+
+function normalizeNeeds(needs: string | string[] | undefined): string[] {
+  if (!needs) return [];
+  return Array.isArray(needs) ? needs : [needs];
+}
+
+function evaluateJobIfExpression(
+  ifExpr: string | undefined,
+  needsResults: Record<string, string>,
+  inputs: Record<string, string>,
+): boolean {
+  const allNeedsSucceeded = Object.values(needsResults).every(
+    (result) => result === "success",
+  );
+  if (!ifExpr) {
+    return allNeedsSucceeded;
+  }
+  const inner = ifExpr
+    .trim()
+    .replace(/^\$\{\{\s*/, "")
+    .replace(/\s*\}\}$/, "");
+  const hasStatusFn = /\b(?:always|success|failure|cancelled)\s*\(\s*\)/.test(
+    inner,
+  );
+  if (!hasStatusFn && !allNeedsSucceeded) {
+    return false;
+  }
+
+  const tokens =
+    inner.match(/&&|\|\||==|!=|\(|\)|'[^']*'|[A-Za-z_][\w.-]*(?:\(\))?/g) ?? [];
+  let pos = 0;
+
+  const peek = () => tokens[pos];
+  const consume = () => tokens[pos++];
+
+  function resolveValue(token: string): string | boolean {
+    if (token.startsWith("'") && token.endsWith("'")) {
+      return token.slice(1, -1);
+    }
+    if (token === "always()") return true;
+    if (token === "success()") return allNeedsSucceeded;
+    if (token === "true") return true;
+    if (token === "false") return false;
+    const needsMatch = token.match(/^needs\.([A-Za-z0-9_-]+)\.result$/);
+    if (needsMatch) {
+      return needsResults[needsMatch[1]!] ?? "";
+    }
+    const inputMatch = token.match(/^inputs\.([A-Za-z0-9_-]+)$/);
+    if (inputMatch) {
+      return inputs[inputMatch[1]!] ?? "";
+    }
+    throw new Error(`Unsupported token in workflow if expression: ${token}`);
+  }
+
+  function parsePrimary(): boolean {
+    const tok = peek();
+    if (!tok) {
+      throw new Error(`Unexpected end of workflow if expression: ${inner}`);
+    }
+    if (tok === "(") {
+      consume();
+      const val = parseOr();
+      if (consume() !== ")") {
+        throw new Error(`Missing closing parenthesis in expression: ${inner}`);
+      }
+      return val;
+    }
+    const left = resolveValue(consume()!);
+    const op = peek();
+    if (op === "==" || op === "!=") {
+      consume();
+      const right = resolveValue(consume()!);
+      return op === "==" ? left === right : left !== right;
+    }
+    return Boolean(left);
+  }
+
+  function parseAnd(): boolean {
+    let val = parsePrimary();
+    while (peek() === "&&") {
+      consume();
+      const right = parsePrimary();
+      val = val && right;
+    }
+    return val;
+  }
+
+  function parseOr(): boolean {
+    let val = parseAnd();
+    while (peek() === "||") {
+      consume();
+      const right = parseAnd();
+      val = val || right;
+    }
+    return val;
+  }
+
+  const result = parseOr();
+  if (pos !== tokens.length) {
+    throw new Error(`Unexpected trailing tokens in expression: ${inner}`);
+  }
+  return result;
+}
+
+function stageWorkflowHarnessResolver(
+  dir: string,
+  contentOrSourcePath: { sourcePath: string } | { content: string },
+  relativeDir = "_workflow_harness/operations/deployment",
+) {
+  const stagedDir = path.join(dir, relativeDir);
+  mkdirSync(stagedDir, { recursive: true });
+  const stagedPath = path.join(
+    stagedDir,
+    "resolve-voice-media-worker-secret-mounts.sh",
+  );
+  if ("sourcePath" in contentOrSourcePath) {
+    copyFileSync(contentOrSourcePath.sourcePath, stagedPath);
+  } else {
+    writeFileSync(stagedPath, contentOrSourcePath.content);
+  }
+  chmodSync(stagedPath, 0o755);
+  return stagedPath;
+}
+
 function parseKeyValueFile(filePath: string): Record<string, string> {
   const out: Record<string, string> = {};
   for (const line of readFileSync(filePath, "utf8").split(/\r?\n/)) {
@@ -582,24 +831,100 @@ describe("VOICE-OPENAI-KEY-SWITCH-20261226: selectable OpenAI secret version", (
     });
     expect(helperSyntax.status, helperSyntax.stderr).toBe(0);
 
-    const deployWorkflow = readFileSync(deployWorkflowPath, "utf8");
-    const deployStep = extractStepBlock(
-      deployWorkflow,
-      "Resolve voice-media-worker secret mounts",
+    const parsedDeploy = parseWorkflowYaml(deployWorkflowPath);
+    const prepareJob = parsedDeploy.jobs.prepare!;
+    const deployJob = parsedDeploy.jobs.deploy!;
+    const prepareSteps = prepareJob.steps ?? [];
+    const deploySteps = deployJob.steps ?? [];
+
+    expect(prepareJob.environment).toBe("dev");
+
+    const checkoutIdx = prepareSteps.findIndex(
+      (s) => s.name === "Checkout workflow resolver ref",
     );
-    expect(deployStep).toContain(
-      "DEV_VOICE_OPENAI_KEY_VERSION: ${{ vars.DEV_VOICE_OPENAI_KEY_VERSION }}",
+    const verifyIdx = prepareSteps.findIndex(
+      (s) => s.name === "Verify workflow resolver checkout SHA",
     );
-    expect(deployStep).toContain('"${DEV_VOICE_OPENAI_KEY_VERSION:-}"');
-    const deployScript = extractStepRunScript(deployStep, {
-      "needs.prepare.outputs.secret_prefix": "drts-dev",
-      "needs.prepare.outputs.project_id": "drts-dev-devcc-20260825",
-    });
-    const deploySyntax = spawnSync("bash", ["-n", "-c", deployScript], {
+    const authIdx = prepareSteps.findIndex(
+      (s) => s.name === "Authenticate to GCP",
+    );
+    const gcloudIdx = prepareSteps.findIndex(
+      (s) => s.name === "Set up Cloud SDK",
+    );
+    const resolveIdx = prepareSteps.findIndex(
+      (s) => s.name === "Resolve voice-media-worker secret mounts",
+    );
+    expect(checkoutIdx).toBeGreaterThanOrEqual(0);
+    expect(verifyIdx).toBeGreaterThan(checkoutIdx);
+    expect(authIdx).toBeGreaterThan(verifyIdx);
+    expect(gcloudIdx).toBeGreaterThan(authIdx);
+    expect(resolveIdx).toBeGreaterThan(gcloudIdx);
+
+    const checkoutStep = prepareSteps[checkoutIdx]!;
+    expect(checkoutStep.uses).toBe("actions/checkout@v4");
+    expect(checkoutStep.with?.ref).toBe("${{ github.sha }}");
+    expect(checkoutStep.with?.path).toBe("_workflow_harness");
+
+    const verifyStep = prepareSteps[verifyIdx]!;
+    expect(verifyStep.env?.WORKFLOW_SHA).toBe("${{ github.sha }}");
+    const verifySyntax = spawnSync("bash", ["-n", "-c", verifyStep.run ?? ""], {
       cwd: repoRoot,
       encoding: "utf8",
     });
-    expect(deploySyntax.status, deploySyntax.stderr).toBe(0);
+    expect(verifySyntax.status, verifySyntax.stderr).toBe(0);
+
+    const resolveStep = prepareSteps[resolveIdx]!;
+    expect(resolveStep.id).toBe("voice_media_worker_secrets");
+    expect(resolveStep.env?.DEV_VOICE_OPENAI_KEY_VERSION).toBe(
+      "${{ vars.DEV_VOICE_OPENAI_KEY_VERSION }}",
+    );
+    expect(resolveStep.env?.SECRET_PREFIX).toBe(
+      "${{ steps.resolve.outputs.secret_prefix }}",
+    );
+    expect(resolveStep.env?.PROJECT_ID).toBe(
+      "${{ steps.resolve.outputs.project_id }}",
+    );
+    expect(resolveStep.run).toContain(
+      "_workflow_harness/operations/deployment/resolve-voice-media-worker-secret-mounts.sh",
+    );
+    expect(resolveStep.run).not.toContain(
+      "./operations/deployment/resolve-voice-media-worker-secret-mounts.sh",
+    );
+    expect(resolveStep.run).toContain('"${DEV_VOICE_OPENAI_KEY_VERSION:-}"');
+    const deployResolveSyntax = spawnSync(
+      "bash",
+      ["-n", "-c", resolveStep.run ?? ""],
+      {
+        cwd: repoRoot,
+        encoding: "utf8",
+      },
+    );
+    expect(deployResolveSyntax.status, deployResolveSyntax.stderr).toBe(0);
+
+    expect(prepareJob.outputs?.voice_media_worker_secret_mounts).toBe(
+      "${{ steps.voice_media_worker_secrets.outputs.secret_mounts }}",
+    );
+    expect(prepareJob.outputs?.voice_media_worker_native_route_enabled).toBe(
+      "${{ steps.voice_media_worker_secrets.outputs.native_route_enabled }}",
+    );
+
+    expect(
+      deploySteps.some(
+        (s) => s.name === "Resolve voice-media-worker secret mounts",
+      ),
+    ).toBe(false);
+    const deployWorkerStep = deploySteps.find(
+      (s) => s.name === "Deploy — voice-media-worker",
+    );
+    expect(deployWorkerStep?.run).toContain(
+      "${{ needs.prepare.outputs.voice_media_worker_secret_mounts }}",
+    );
+    expect(deployWorkerStep?.run).toContain(
+      "${{ needs.prepare.outputs.voice_media_worker_native_route_enabled }}",
+    );
+    expect(deployWorkerStep?.run).not.toContain(
+      "steps.voice_media_worker_secrets.outputs.",
+    );
 
     const probeWorkflow = readFileSync(probeWorkflowPath, "utf8");
     const probeStep = extractStepBlock(
@@ -613,7 +938,9 @@ describe("VOICE-OPENAI-KEY-SWITCH-20261226: selectable OpenAI secret version", (
       "_harness/operations/deployment/resolve-voice-media-worker-secret-mounts.sh",
     );
     expect(probeStep).toContain('"${DEV_VOICE_OPENAI_KEY_VERSION:-}"');
-    expect(probeStep).not.toContain("resolve-voice-media-worker-secret-mounts.sh \"${{ steps.target.outputs.secret_prefix }}\" \"$project_id\" || true");
+    expect(probeStep).not.toContain(
+      'resolve-voice-media-worker-secret-mounts.sh "${{ steps.target.outputs.secret_prefix }}" "$project_id" || true',
+    );
     const probeScript = extractStepRunScript(probeStep, {
       "steps.target.outputs.project_id": "drts-dev-devcc-20260825",
       "steps.target.outputs.region": "us-central1",
@@ -626,31 +953,30 @@ describe("VOICE-OPENAI-KEY-SWITCH-20261226: selectable OpenAI secret version", (
       encoding: "utf8",
     });
     expect(probeSyntax.status, probeSyntax.stderr).toBe(0);
-  });
+  }, 20_000);
 
   it("executes the extracted deploy-dev.yml step and fails closed on disabled versions", () => {
-    const deployWorkflow = readFileSync(deployWorkflowPath, "utf8");
-    const deployStep = extractStepBlock(
-      deployWorkflow,
-      "Resolve voice-media-worker secret mounts",
-    );
-    const deployScript = extractStepRunScript(deployStep, {
-      "needs.prepare.outputs.secret_prefix": "drts-dev",
-      "needs.prepare.outputs.project_id": "drts-dev-devcc-20260825",
-    });
+    const parsedDeploy = parseWorkflowYaml(deployWorkflowPath);
+    const resolveStep = parsedDeploy.jobs.prepare!.steps!.find(
+      (s) => s.name === "Resolve voice-media-worker secret mounts",
+    )!;
+    const deployScript = resolveStep.run!;
 
     const okCtx = createMockGcloudEnv({
       presentSecrets: ["drts-dev-voice-openai-api-key"],
       secretVersionStates: bothVersionsEnabled,
     });
+    stageWorkflowHarnessResolver(okCtx.dir, { sourcePath: helperPath });
     const okOutPath = path.join(okCtx.dir, "github-output.txt");
     writeFileSync(okOutPath, "");
     const okRun = spawnSync("bash", ["-c", deployScript], {
-      cwd: repoRoot,
+      cwd: okCtx.dir,
       encoding: "utf8",
       env: {
         ...okCtx.env,
         GITHUB_OUTPUT: okOutPath,
+        SECRET_PREFIX: "drts-dev",
+        PROJECT_ID: "drts-dev-devcc-20260825",
         DEV_VOICE_OPENAI_KEY_VERSION: "2",
       },
       timeout: 15_000,
@@ -670,14 +996,17 @@ describe("VOICE-OPENAI-KEY-SWITCH-20261226: selectable OpenAI secret version", (
         "drts-dev-voice-openai-api-key:2": "ENABLED",
       },
     });
+    stageWorkflowHarnessResolver(failCtx.dir, { sourcePath: helperPath });
     const failOutPath = path.join(failCtx.dir, "github-output.txt");
     writeFileSync(failOutPath, "");
     const failRun = spawnSync("bash", ["-c", deployScript], {
-      cwd: repoRoot,
+      cwd: failCtx.dir,
       encoding: "utf8",
       env: {
         ...failCtx.env,
         GITHUB_OUTPUT: failOutPath,
+        SECRET_PREFIX: "drts-dev",
+        PROJECT_ID: "drts-dev-devcc-20260825",
         DEV_VOICE_OPENAI_KEY_VERSION: "1",
       },
       timeout: 15_000,
@@ -686,6 +1015,471 @@ describe("VOICE-OPENAI-KEY-SWITCH-20261226: selectable OpenAI secret version", (
     expect(readFileSync(failOutPath, "utf8")).toBe("");
     expect(failRun.stderr).toContain("state=DISABLED");
   });
+
+  it("binds deploy-dev.yml version resolution to _workflow_harness (github.sha) and never silently falls back to a legacy source_ref resolver", () => {
+    const parsedDeploy = parseWorkflowYaml(deployWorkflowPath);
+    const prepareSteps = parsedDeploy.jobs.prepare!.steps!;
+    const resolveStep = prepareSteps.find(
+      (s) => s.name === "Resolve voice-media-worker secret mounts",
+    )!;
+    const verifyStep = prepareSteps.find(
+      (s) => s.name === "Verify workflow resolver checkout SHA",
+    )!;
+    const legacyResolverContent = loadLegacy3eabe0faResolver();
+    const versionStates = {
+      "drts-dev-voice-openai-api-key:1": "ENABLED",
+      "drts-dev-voice-openai-api-key:2": "ENABLED",
+      "drts-dev-voice-openai-api-key:3": "DISABLED",
+      "drts-dev-voice-openai-api-key:latest": "ENABLED",
+    };
+
+    function runInDualCheckout(
+      versionEnv: string,
+      includeWorkflowHarness: boolean,
+    ) {
+      const ctx = createMockGcloudEnv({
+        presentSecrets: ["drts-dev-voice-openai-api-key"],
+        secretVersionStates: versionStates,
+      });
+      const legacyPath = stageWorkflowHarnessResolver(
+        ctx.dir,
+        { content: legacyResolverContent },
+        "operations/deployment",
+      );
+      if (includeWorkflowHarness) {
+        stageWorkflowHarnessResolver(ctx.dir, { sourcePath: helperPath });
+      }
+      const outPath = path.join(ctx.dir, "github-output.txt");
+      writeFileSync(outPath, "");
+      const res = spawnSync("bash", ["-c", resolveStep.run!], {
+        cwd: ctx.dir,
+        encoding: "utf8",
+        env: {
+          ...ctx.env,
+          GITHUB_OUTPUT: outPath,
+          SECRET_PREFIX: "drts-dev",
+          PROJECT_ID: "drts-dev-devcc-20260825",
+          DEV_VOICE_OPENAI_KEY_VERSION: versionEnv,
+        },
+        timeout: 15_000,
+      });
+      return {
+        ...res,
+        legacyPath,
+        outputs: parseKeyValueFile(outPath),
+        rawOutput: readFileSync(outPath, "utf8"),
+        gcloudCalls: ctx.readCalls(),
+      };
+    }
+
+    // Reproduce the pre-fix Finding 1 defect using the legacy 3eabe0fa74 script directly:
+    // it ignores the 3rd arg and returns :latest with exit 0 for every input.
+    for (const versionEnv of ["1", "3", "99", "invalid"]) {
+      const legacyCtx = createMockGcloudEnv({
+        presentSecrets: ["drts-dev-voice-openai-api-key"],
+        secretVersionStates: versionStates,
+      });
+      const legacyPath = stageWorkflowHarnessResolver(
+        legacyCtx.dir,
+        { content: legacyResolverContent },
+        "operations/deployment",
+      );
+      const legacyRun = spawnSync(
+        "bash",
+        [legacyPath, "drts-dev", "drts-dev-devcc-20260825", versionEnv],
+        {
+          cwd: legacyCtx.dir,
+          encoding: "utf8",
+          env: legacyCtx.env,
+          timeout: 15_000,
+        },
+      );
+      expect(legacyRun.status, `legacy input=${versionEnv}`).toBe(0);
+      expect(legacyRun.stdout).toContain(
+        "OPENAI_API_KEY=drts-dev-voice-openai-api-key:latest,VOICE_NATIVE_REALTIME_API_KEY=drts-dev-voice-openai-api-key:latest",
+      );
+    }
+
+    // With the workflow step bound to _workflow_harness, valid versions mount
+    // the exact requested version (never :latest) even when legacy source_ref sits in cwd.
+    for (const versionEnv of ["1", "2"]) {
+      const okRun = runInDualCheckout(versionEnv, true);
+      expect(okRun.status, okRun.stderr).toBe(0);
+      expect(okRun.outputs).toEqual({
+        secret_mounts: `OPENAI_API_KEY=drts-dev-voice-openai-api-key:${versionEnv},VOICE_NATIVE_REALTIME_API_KEY=drts-dev-voice-openai-api-key:${versionEnv}`,
+        native_route_enabled: "true",
+      });
+      assertReadOnlyMetadataCalls(okRun.gcloudCalls);
+    }
+
+    // Disabled, missing, and invalid inputs fail closed with empty outputs.
+    const disabledRun = runInDualCheckout("3", true);
+    expect(disabledRun.status).toBe(1);
+    expect(disabledRun.rawOutput).toBe("");
+    expect(disabledRun.stderr).toContain("state=DISABLED");
+    assertReadOnlyMetadataCalls(disabledRun.gcloudCalls);
+
+    const missingRun = runInDualCheckout("99", true);
+    expect(missingRun.status).toBe(1);
+    expect(missingRun.rawOutput).toBe("");
+    expect(missingRun.stderr).toContain("version 99 was not found");
+    assertReadOnlyMetadataCalls(missingRun.gcloudCalls);
+
+    const invalidRun = runInDualCheckout("invalid", true);
+    expect(invalidRun.status).toBe(1);
+    expect(invalidRun.rawOutput).toBe("");
+    expect(invalidRun.gcloudCalls).toEqual([]);
+    expect(invalidRun.stderr).toContain("Invalid DEV_VOICE_OPENAI_KEY_VERSION");
+
+    // Missing _workflow_harness resolver fails closed rather than falling back to legacy cwd script.
+    const absentHarnessRun = runInDualCheckout("1", false);
+    expect(absentHarnessRun.status).toBe(1);
+    expect(absentHarnessRun.rawOutput).toBe("");
+    expect(absentHarnessRun.gcloudCalls).toEqual([]);
+    expect(absentHarnessRun.stderr).toContain(
+      "Missing executable _workflow_harness/operations/deployment/resolve-voice-media-worker-secret-mounts.sh",
+    );
+
+    // Exercise the extracted SHA verification step against a real temporary git repo.
+    const gitDir = mkdtempSync(path.join(tmpdir(), "vmw-harness-sha-"));
+    temporaryDirectories.push(gitDir);
+    const harnessDir = path.join(gitDir, "_workflow_harness");
+    mkdirSync(harnessDir, { recursive: true });
+    expect(
+      spawnSync("git", ["init", "-q"], { cwd: harnessDir, encoding: "utf8" })
+        .status,
+    ).toBe(0);
+    expect(
+      spawnSync("git", ["config", "user.email", "test@example.invalid"], {
+        cwd: harnessDir,
+        encoding: "utf8",
+      }).status,
+    ).toBe(0);
+    expect(
+      spawnSync("git", ["config", "user.name", "Test"], {
+        cwd: harnessDir,
+        encoding: "utf8",
+      }).status,
+    ).toBe(0);
+    writeFileSync(path.join(harnessDir, "marker.txt"), "ok\n");
+    expect(
+      spawnSync("git", ["add", "marker.txt"], {
+        cwd: harnessDir,
+        encoding: "utf8",
+      }).status,
+    ).toBe(0);
+    expect(
+      spawnSync("git", ["commit", "-q", "-m", "fixture"], {
+        cwd: harnessDir,
+        encoding: "utf8",
+      }).status,
+    ).toBe(0);
+    const headSha = spawnSync("git", ["rev-parse", "HEAD"], {
+      cwd: harnessDir,
+      encoding: "utf8",
+    }).stdout.trim();
+
+    const shaOk = spawnSync("bash", ["-c", verifyStep.run!], {
+      cwd: gitDir,
+      encoding: "utf8",
+      env: { ...process.env, WORKFLOW_SHA: headSha },
+      timeout: 15_000,
+    });
+    expect(shaOk.status, shaOk.stderr).toBe(0);
+
+    const shaMismatch = spawnSync("bash", ["-c", verifyStep.run!], {
+      cwd: gitDir,
+      encoding: "utf8",
+      env: { ...process.env, WORKFLOW_SHA: "0".repeat(40) },
+      timeout: 15_000,
+    });
+    expect(shaMismatch.status).toBe(1);
+    expect(shaMismatch.stderr).toContain("SHA mismatch");
+  }, 20_000);
+
+  it("preflights OpenAI secret version in prepare before build-push, migrate, and all 13 deploys (including skip_migration and always()) and reuses outputs in Deploy — voice-media-worker", () => {
+    const parsedDeploy = parseWorkflowYaml(deployWorkflowPath);
+    const prepareJob = parsedDeploy.jobs.prepare!;
+    const buildPushJob = parsedDeploy.jobs["build-push"]!;
+    const migrateJob = parsedDeploy.jobs.migrate!;
+    const deployJob = parsedDeploy.jobs.deploy!;
+    const healthCheckJob = parsedDeploy.jobs["health-check"]!;
+
+    // prepare performs no mutations/deploys.
+    const prepareRunBlob = (prepareJob.steps ?? [])
+      .map((s) => s.run ?? "")
+      .join("\n");
+    expect(prepareRunBlob).not.toContain("gcloud run deploy");
+    expect(prepareRunBlob).not.toContain("deploy-cloud-run-service.sh");
+    expect(prepareRunBlob).not.toContain("gcloud run jobs execute");
+
+    // Job graph ordering and explicit prepare success guard on deploy's always().
+    expect(normalizeNeeds(buildPushJob.needs)).toEqual(["prepare"]);
+    expect(normalizeNeeds(migrateJob.needs)).toEqual(["prepare", "build-push"]);
+    expect(normalizeNeeds(deployJob.needs)).toEqual([
+      "prepare",
+      "build-push",
+      "migrate",
+    ]);
+    expect(deployJob.if).toContain("needs.prepare.result == 'success'");
+
+    // Confirm all 13 Deploy — * steps live inside deploy.
+    const deployServiceSteps = (deployJob.steps ?? [])
+      .map((s) => s.name ?? "")
+      .filter((name) => name.startsWith("Deploy — "));
+    expect(deployServiceSteps).toEqual([
+      "Deploy — api",
+      "Deploy — platform-admin-web",
+      "Deploy — ops-console-web",
+      "Deploy — fleet-partner-portal-web",
+      "Deploy — tenant-console-web",
+      "Deploy — bank-console-web",
+      "Deploy — referral-embed-web",
+      "Deploy — enterprise-dispatch-web",
+      "Deploy — channel-partner-portal-web",
+      "Deploy — passenger-app-web",
+      "Deploy — agency-portal-web",
+      "Deploy — partner-booking-web",
+      "Deploy — voice-media-worker",
+    ]);
+
+    const resolveStep = prepareJob.steps!.find(
+      (s) => s.name === "Resolve voice-media-worker secret mounts",
+    )!;
+    const versionStates = {
+      "drts-dev-voice-openai-api-key:1": "ENABLED",
+      "drts-dev-voice-openai-api-key:2": "ENABLED",
+      "drts-dev-voice-openai-api-key:3": "DISABLED",
+    };
+
+    function simulateWorkflow(
+      prepareResult: "success" | "failure",
+      skipMigration: "true" | "false",
+    ) {
+      const inputs = { skip_migration: skipMigration };
+      const results: Record<string, string> = { prepare: prepareResult };
+      const buildShouldRun = evaluateJobIfExpression(
+        buildPushJob.if,
+        { prepare: results.prepare! },
+        inputs,
+      );
+      results["build-push"] = buildShouldRun ? "success" : "skipped";
+
+      const migrateShouldRun = evaluateJobIfExpression(
+        migrateJob.if,
+        {
+          prepare: results.prepare!,
+          "build-push": results["build-push"]!,
+        },
+        inputs,
+      );
+      results.migrate = migrateShouldRun ? "success" : "skipped";
+
+      const deployShouldRun = evaluateJobIfExpression(
+        deployJob.if,
+        {
+          prepare: results.prepare!,
+          "build-push": results["build-push"]!,
+          migrate: results.migrate!,
+        },
+        inputs,
+      );
+      results.deploy = deployShouldRun ? "success" : "skipped";
+
+      const healthShouldRun = evaluateJobIfExpression(
+        healthCheckJob.if,
+        {
+          prepare: results.prepare!,
+          deploy: results.deploy!,
+        },
+        inputs,
+      );
+      results["health-check"] = healthShouldRun ? "success" : "skipped";
+      return {
+        results,
+        deployedServices: deployShouldRun ? deployServiceSteps : [],
+      };
+    }
+
+    // Drive prepareResult from actual execution of the extracted resolver step.
+    for (const badVersion of ["3", "99", "invalid"]) {
+      const ctx = createMockGcloudEnv({
+        presentSecrets: ["drts-dev-voice-openai-api-key"],
+        secretVersionStates: versionStates,
+      });
+      stageWorkflowHarnessResolver(ctx.dir, { sourcePath: helperPath });
+      const outPath = path.join(ctx.dir, "github-output.txt");
+      writeFileSync(outPath, "");
+      const res = spawnSync("bash", ["-c", resolveStep.run!], {
+        cwd: ctx.dir,
+        encoding: "utf8",
+        env: {
+          ...ctx.env,
+          GITHUB_OUTPUT: outPath,
+          SECRET_PREFIX: "drts-dev",
+          PROJECT_ID: "drts-dev-devcc-20260825",
+          DEV_VOICE_OPENAI_KEY_VERSION: badVersion,
+        },
+        timeout: 15_000,
+      });
+      expect(res.status, `version=${badVersion}`).toBe(1);
+      expect(readFileSync(outPath, "utf8")).toBe("");
+      const prepareResult = res.status === 0 ? "success" : "failure";
+
+      for (const skipMigration of ["false", "true"] as const) {
+        const sim = simulateWorkflow(prepareResult, skipMigration);
+        expect(sim.results["build-push"]).toBe("skipped");
+        expect(sim.results.migrate).toBe("skipped");
+        expect(sim.results.deploy).toBe("skipped");
+        expect(sim.results["health-check"]).toBe("skipped");
+        expect(sim.deployedServices).toEqual([]);
+      }
+    }
+
+    // Even if build-push were hypothetically success and migrate skipped/success,
+    // deploy's always() condition itself must still reject prepare=failure.
+    expect(
+      evaluateJobIfExpression(
+        deployJob.if,
+        {
+          prepare: "failure",
+          "build-push": "success",
+          migrate: "skipped",
+        },
+        { skip_migration: "true" },
+      ),
+    ).toBe(false);
+    expect(
+      evaluateJobIfExpression(
+        deployJob.if,
+        {
+          prepare: "failure",
+          "build-push": "success",
+          migrate: "success",
+        },
+        { skip_migration: "false" },
+      ),
+    ).toBe(false);
+
+    // Valid prepare execution allows both normal and skip_migration paths.
+    const okCtx = createMockGcloudEnv({
+      presentSecrets: ["drts-dev-voice-openai-api-key"],
+      secretVersionStates: versionStates,
+    });
+    stageWorkflowHarnessResolver(okCtx.dir, { sourcePath: helperPath });
+    const okOutPath = path.join(okCtx.dir, "github-output.txt");
+    writeFileSync(okOutPath, "");
+    const okRes = spawnSync("bash", ["-c", resolveStep.run!], {
+      cwd: okCtx.dir,
+      encoding: "utf8",
+      env: {
+        ...okCtx.env,
+        GITHUB_OUTPUT: okOutPath,
+        SECRET_PREFIX: "drts-dev",
+        PROJECT_ID: "drts-dev-devcc-20260825",
+        DEV_VOICE_OPENAI_KEY_VERSION: "1",
+      },
+      timeout: 15_000,
+    });
+    expect(okRes.status, okRes.stderr).toBe(0);
+    const prepareOutputs = parseKeyValueFile(okOutPath);
+    expect(prepareOutputs).toEqual({
+      secret_mounts:
+        "OPENAI_API_KEY=drts-dev-voice-openai-api-key:1,VOICE_NATIVE_REALTIME_API_KEY=drts-dev-voice-openai-api-key:1",
+      native_route_enabled: "true",
+    });
+
+    const normalSim = simulateWorkflow("success", "false");
+    expect(normalSim.results.migrate).toBe("success");
+    expect(normalSim.results.deploy).toBe("success");
+    expect(normalSim.deployedServices).toHaveLength(13);
+
+    const skipSim = simulateWorkflow("success", "true");
+    expect(skipSim.results.migrate).toBe("skipped");
+    expect(skipSim.results.deploy).toBe("success");
+    expect(skipSim.deployedServices).toHaveLength(13);
+
+    // Verify Deploy — voice-media-worker reuses pre-validated prepare outputs
+    // and never calls resolve-voice-media-worker-secret-mounts.sh.
+    const deployWorkerStep = extractStepBlock(
+      readFileSync(deployWorkflowPath, "utf8"),
+      "Deploy — voice-media-worker",
+    );
+    const runDeployWorker = (
+      secretMountsOut: string,
+      nativeRouteEnabledOut: string,
+    ) => {
+      const ctx = createMockGcloudEnv({
+        presentSecrets: ["drts-dev-voice-openai-api-key"],
+        secretVersionStates: versionStates,
+      });
+      const deployCallLog = path.join(ctx.dir, "deploy-calls.log");
+      writeFileSync(deployCallLog, "");
+      const opsDir = path.join(ctx.dir, "operations/deployment");
+      mkdirSync(opsDir, { recursive: true });
+      const mockDeployScript = path.join(opsDir, "deploy-cloud-run-service.sh");
+      writeFileSync(
+        mockDeployScript,
+        `#!/usr/bin/env bash\nset -euo pipefail\nprintf '%s\\n' "$*" >> "$DEPLOY_CALL_LOG"\n`,
+      );
+      chmodSync(mockDeployScript, 0o755);
+      const spyResolver = path.join(
+        opsDir,
+        "resolve-voice-media-worker-secret-mounts.sh",
+      );
+      writeFileSync(
+        spyResolver,
+        `#!/usr/bin/env bash\necho "FORBIDDEN: resolver must not run in deploy" >&2\nexit 97\n`,
+      );
+      chmodSync(spyResolver, 0o755);
+
+      const script = extractStepRunScript(deployWorkerStep, {
+        "needs.prepare.outputs.registry": "us-central1-docker.pkg.dev/proj/drts",
+        "needs.build-push.outputs.image_tag": "abcdef123456",
+        "needs.prepare.outputs.voice_media_worker_secret_mounts":
+          secretMountsOut,
+        "needs.prepare.outputs.voice_media_worker_native_route_enabled":
+          nativeRouteEnabledOut,
+        "needs.prepare.outputs.project_id": "drts-dev-devcc-20260825",
+        "needs.prepare.outputs.region": "us-central1",
+        "needs.prepare.outputs.voice_media_worker_service":
+          "drts-dev-voice-media-worker",
+        "needs.prepare.outputs.runtime_service_account":
+          "runtime@drts-dev-devcc-20260825.iam.gserviceaccount.com",
+        "needs.build-push.outputs.candidate_sha": "a".repeat(40),
+        "steps.api_url.outputs.url": "https://drts-dev-api.example.invalid",
+      });
+      const res = spawnSync("bash", ["-c", script], {
+        cwd: ctx.dir,
+        encoding: "utf8",
+        env: { ...ctx.env, DEPLOY_CALL_LOG: deployCallLog },
+        timeout: 15_000,
+      });
+      return {
+        ...res,
+        deployCalls: readFileSync(deployCallLog, "utf8")
+          .split(/\r?\n/)
+          .filter(Boolean),
+      };
+    };
+
+    const workerOk = runDeployWorker(
+      prepareOutputs.secret_mounts!,
+      prepareOutputs.native_route_enabled!,
+    );
+    expect(workerOk.status, workerOk.stderr).toBe(0);
+    expect(workerOk.deployCalls).toHaveLength(1);
+    expect(workerOk.deployCalls[0]).toContain(
+      "--set-secrets OPENAI_API_KEY=drts-dev-voice-openai-api-key:1,VOICE_NATIVE_REALTIME_API_KEY=drts-dev-voice-openai-api-key:1",
+    );
+
+    const workerMissingOutput = runDeployWorker("", "");
+    expect(workerMissingOutput.status).toBe(1);
+    expect(workerMissingOutput.deployCalls).toEqual([]);
+    expect(workerMissingOutput.stderr).toContain(
+      "Missing pre-validated voice-media-worker secret resolution outputs from prepare",
+    );
+  }, 20_000);
 
   it("executes the extracted voice-d2-live-provider-probe.yml iam_check step and fails closed on disabled or invalid versions", () => {
     const probeWorkflow = readFileSync(probeWorkflowPath, "utf8");
