@@ -7,6 +7,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { resolve } from "node:path";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -194,23 +195,33 @@ async function mount(options: MountOptions = {}) {
 }
 
 function queryButtonsByLabel(matcher: string | RegExp): HTMLButtonElement[] {
-  return Array.from(
-    document.querySelectorAll<HTMLButtonElement>("button"),
-  ).filter((button) => {
-    if (button.closest("[hidden], [aria-hidden='true']")) {
-      return false;
-    }
-    const label = (
-      button.getAttribute("aria-label") ??
-      button.textContent ??
-      ""
+  // Full-page role lookups re-compute accessible names for unrelated controls
+  // on every poll. Skip plain-text buttons whose names cannot match. Let
+  // Testing Library decide visibility, roles and names in each remaining group.
+  const groups = new Set<HTMLElement>();
+  for (const button of document.querySelectorAll<HTMLButtonElement>(
+    'button, [role~="button"]',
+  )) {
+    const text = (button.textContent ?? "").replace(/\s+/g, " ").trim();
+    if (
+      button.childElementCount === 0 &&
+      !button.matches("[aria-label], [aria-labelledby], [title], [id]") &&
+      !button.closest("label") &&
+      !(typeof matcher === "string" ? text === matcher : matcher.test(text))
     )
-      .replace(/\s+/g, " ")
-      .trim();
-    return typeof matcher === "string"
-      ? label === matcher
-      : matcher.test(label);
-  });
+      continue;
+    if (button.parentElement) groups.add(button.parentElement);
+  }
+  const matches = new Set<HTMLButtonElement>();
+  for (const group of groups) {
+    for (const button of within(group).queryAllByRole<HTMLButtonElement>(
+      "button",
+      { name: matcher },
+    )) {
+      matches.add(button);
+    }
+  }
+  return Array.from(matches);
 }
 
 function getButtonByLabel(matcher: string | RegExp): HTMLButtonElement {
@@ -241,7 +252,15 @@ const refreshButton = () => getButtonByLabel(copy("callcenter.refreshNow"));
 
 const queryIntakeSubmitButton = (
   pattern = new RegExp(copy("callcenter.form.openSession")),
-) => queryButtonsByLabel(pattern)[0] ?? null;
+) => {
+  const matches = queryButtonsByLabel(pattern);
+  if (matches.length > 1) {
+    throw new Error(
+      `Expected at most one intake submit button, found ${matches.length}`,
+    );
+  }
+  return matches[0] ?? null;
+};
 
 // The status card can show the empty title while the initial read is pending.
 // Only call this for an expected successful empty list. Pending and denied
