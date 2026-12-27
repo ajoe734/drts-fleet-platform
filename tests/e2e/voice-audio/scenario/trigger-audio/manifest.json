@@ -1,0 +1,329 @@
+{
+  "schema_version": 1,
+  "catalog_version": "2026-12-27.triggers.v1",
+  "source_version": "2026-12-12.synthetic.v1",
+  "clips": [
+    {
+      "case_id": "VA-A01",
+      "turn": "main",
+      "licence": "internal_repo_synthetic_test_only_no_pii",
+      "transcode_profile": "voice-audio-box-pcmu-v1",
+      "text_sha256": "5031eefcb101a5336eefda0361136bcccba9ea7652f5918c1c1408853425aabb",
+      "synthesis": {
+        "engine": "sherpa-onnx 2.0.4 with kokoro-multi-lang-v1_1",
+        "voice": 3,
+        "script": "simplified",
+        "input_sha256": "2f3faebd414d4e5e2c41f90fb595490aff1071f2c7c50ab25b01c4887faaabc2"
+      },
+      "wav": {
+        "location": "a01.wav",
+        "sha256": "82b917753c0e78a311d0d4ce1d79e64ac299b654648e0138ceca9aa07701eb06"
+      },
+      "pcmu": {
+        "location": "a01.ulaw",
+        "sha256": "7da69ff38def99fa7887a6321f2ac5d3075fe9fe65eaf8843639020f8a1dabb2",
+        "packets": 171
+      },
+      "listening": {
+        "paddings": 11,
+        "paraformer": 11,
+        "sense_voice": 11
+      }
+    },
+    {
+      "case_id": "VA-A02",
+      "turn": "main",
+      "licence": "internal_repo_synthetic_test_only_no_pii",
+      "transcode_profile": "voice-audio-box-pcmu-v1",
+      "text_sha256": "47fff82d66d5d5fb888e6b4e374d388bbfd68b0aa576c199e7c17556a0808e36",
+      "synthesis": {
+        "engine": "sherpa-onnx 2.0.4 with kokoro-multi-lang-v1_1",
+        "voice": 68,
+        "script": "as_written",
+        "input_sha256": "47fff82d66d5d5fb888e6b4e374d388bbfd68b0aa576c199e7c17556a0808e36"
+      },
+      "wav": {
+        "location": "a02.wav",
+        "sha256": "602ade95b8b0a34707a18863defa895406650020fc8286210858d13287e14ae6"
+      },
+      "pcmu": {
+        "location": "a02.ulaw",
+        "sha256": "28959cd20dda3c0b5868d55afb3a00f4986c9ddfae3caa4e145c9ea33ed88971",
+        "packets": 243
+      },
+      "listening": {
+        "paddings": 11,
+        "paraformer": 11,
+        "sense_voice": 11
+      }
+    },
+    {
+      "case_id": "VA-A04",
+      "turn": "main",
+      "licence": "internal_repo_synthetic_test_only_no_pii",
+      "transcode_profile": "voice-audio-box-pcmu-v1",
+      "text_sha256": "1de1b0eed25d0908787b2c200a0525fe44aaae7e994b121d2200d1dcbdf50ea6",
+      "synthesis": {
+        "engine": "sherpa-onnx 2.0.4 with kokoro-multi-lang-v1_1",
+        "voice": 3,
+        "script": "simplified",
+        "input_sha256": "e9e4b69f5b896ac8a5739c85ab8c4c9f14e21f11a9740828c304ad5d9b69be6f"
+      },
+      "wav": {
+        "location": "a04.wav",
+        "sha256": "1378182d06cc06852ffcccb452f8ff16232bd07bc78a05384cd6b56b6576988b"
+      },
+      "pcmu": {
+        "location": "a04.ulaw",
+        "sha256": "fa4a9b627b5b87a108e028b71b4af01279f217363f1598990de93e5f5db09883",
+        "packets": 286
+      },
+      "listening": {
+        "paddings": 11,
+        "paraformer": 11,
+        "sense_voice": 11
+      }
+    },
+    {
+      "case_id": "VA-A05",
+      "turn": "main",
+      "licence": "internal_repo_synthetic_test_only_no_pii",
+      "transcode_profile": "voice-audio-box-pcmu-v1",
+      "text_sha256": "3a2a167c4c348017a4e632af5dbf15ddd7e340491b220f48dcc18db2c1d38ced",
+      "synthesis": {
+        "engine": "sherpa-onnx 2.0.4 with kokoro-multi-lang-v1_1",
+        "voice": 3,
+        "script": "simplified_with_pause",
+        "input_sha256": "c68b663a2f1ed430302d24074254575d9214d9ed713ed1751a3a6d8ae80cdc8f"
+      },
+      "wav": {
+        "location": "a05.wav",
+        "sha256": "fd1151ecdda239744ec2f0934bf45a53ffcb95eab6f1b609cd4b1533bb2a27cb"
+      },
+      "pcmu": {
+        "location": "a05.ulaw",
+        "sha256": "504266152a83e78ecfd1bb27df5485ebddae936ff53926bff1156e8913e92c6a",
+        "packets": 266
+      },
+      "listening": {
+        "paddings": 11,
+        "paraformer": 11,
+        "sense_voice": 11
+      }
+    },
+    {
+      "case_id": "VA-R06",
+      "turn": "clarifyLocation",
+      "licence": "internal_repo_synthetic_test_only_no_pii",
+      "transcode_profile": "voice-audio-box-pcmu-v1",
+      "text_sha256": "4feb661397b97a57d3f11d573dda8b3b218ba58d880d7dca7617e405bb32fd28",
+      "synthesis": {
+        "engine": "sherpa-onnx 2.0.4 with kokoro-multi-lang-v1_1",
+        "voice": 68,
+        "script": "as_written",
+        "input_sha256": "4feb661397b97a57d3f11d573dda8b3b218ba58d880d7dca7617e405bb32fd28"
+      },
+      "wav": {
+        "location": "r06-clarify-location.wav",
+        "sha256": "ea78fee74947304e4110ab22978531898cbcc8ca148005100f5322042b7e7f44"
+      },
+      "pcmu": {
+        "location": "r06-clarify-location.ulaw",
+        "sha256": "53335514a1d6728200361f4b379b486e069d12a5c2d08d125ac8327c4fa1c0e4",
+        "packets": 65
+      },
+      "listening": {
+        "paddings": 11,
+        "paraformer": 11,
+        "sense_voice": 11
+      }
+    },
+    {
+      "case_id": "VA-R06",
+      "turn": "confirmFirst",
+      "licence": "internal_repo_synthetic_test_only_no_pii",
+      "transcode_profile": "voice-audio-box-pcmu-v1",
+      "text_sha256": "4e3554476c88faeab3265b669ba7a125808c0c0ac169046887a13e3bed273d68",
+      "synthesis": {
+        "engine": "sherpa-onnx 2.0.4 with kokoro-multi-lang-v1_1",
+        "voice": 68,
+        "script": "as_written",
+        "input_sha256": "4e3554476c88faeab3265b669ba7a125808c0c0ac169046887a13e3bed273d68"
+      },
+      "wav": {
+        "location": "r06-confirm-first.wav",
+        "sha256": "99907f2c49dd6a67f1cb4aed3b54bc51b61101bea4b791a3205f9cf97cbee465"
+      },
+      "pcmu": {
+        "location": "r06-confirm-first.ulaw",
+        "sha256": "1d99479e832d9479f361ca2fc2dde06703e907d887cd8c3e2f244ef00b8a134b",
+        "packets": 53
+      },
+      "listening": {
+        "paddings": 11,
+        "paraformer": 11,
+        "sense_voice": 11
+      }
+    },
+    {
+      "case_id": "VA-R06",
+      "turn": "confirmSecondExpired",
+      "licence": "internal_repo_synthetic_test_only_no_pii",
+      "transcode_profile": "voice-audio-box-pcmu-v1",
+      "text_sha256": "4e3554476c88faeab3265b669ba7a125808c0c0ac169046887a13e3bed273d68",
+      "synthesis": {
+        "engine": "sherpa-onnx 2.0.4 with kokoro-multi-lang-v1_1",
+        "voice": 68,
+        "script": "as_written",
+        "input_sha256": "4e3554476c88faeab3265b669ba7a125808c0c0ac169046887a13e3bed273d68"
+      },
+      "wav": {
+        "location": "r06-confirm-second-expired.wav",
+        "sha256": "da8cfd823a4f6be79a91120cacb1b69535523447fe2189b9050efa0449377882"
+      },
+      "pcmu": {
+        "location": "r06-confirm-second-expired.ulaw",
+        "sha256": "b22bfdc132e6a1eb0072ac087e60f03033056703ae3c1f4df971e2545b470250",
+        "packets": 52
+      },
+      "listening": {
+        "paddings": 11,
+        "paraformer": 11,
+        "sense_voice": 11
+      }
+    },
+    {
+      "case_id": "VA-R06",
+      "turn": "confirmSecondRevalidated",
+      "licence": "internal_repo_synthetic_test_only_no_pii",
+      "transcode_profile": "voice-audio-box-pcmu-v1",
+      "text_sha256": "516018b07bd07e93367f6249e62080435234a087ab8079b706d91ff66decffc3",
+      "synthesis": {
+        "engine": "sherpa-onnx 2.0.4 with kokoro-multi-lang-v1_1",
+        "voice": 68,
+        "script": "as_written",
+        "input_sha256": "516018b07bd07e93367f6249e62080435234a087ab8079b706d91ff66decffc3"
+      },
+      "wav": {
+        "location": "r06-confirm-second-revalidated.wav",
+        "sha256": "cf6623187ed3cc0beb3d6e30bcedae4db8172e13ac34e39922e8fb757e95b071"
+      },
+      "pcmu": {
+        "location": "r06-confirm-second-revalidated.ulaw",
+        "sha256": "8a9a669946d38db1ff1ab569ac9ef40795822c23470f2e1cb0bb53adb1c1a545",
+        "packets": 66
+      },
+      "listening": {
+        "paddings": 11,
+        "paraformer": 11,
+        "sense_voice": 11
+      }
+    },
+    {
+      "case_id": "VA-R06",
+      "turn": "resumeAfterReconnect",
+      "licence": "internal_repo_synthetic_test_only_no_pii",
+      "transcode_profile": "voice-audio-box-pcmu-v1",
+      "text_sha256": "0310cd3a25794fa1847e3eb4afc79a9554059cf9f5ef582968926e51de0a0c38",
+      "synthesis": {
+        "engine": "sherpa-onnx 2.0.4 with kokoro-multi-lang-v1_1",
+        "voice": 68,
+        "script": "as_written",
+        "input_sha256": "0310cd3a25794fa1847e3eb4afc79a9554059cf9f5ef582968926e51de0a0c38"
+      },
+      "wav": {
+        "location": "r06-resume-after-reconnect.wav",
+        "sha256": "a57baa085579444af4ca8d3fa2fda80e55041f1c79a104e63814c3a58fbd696d"
+      },
+      "pcmu": {
+        "location": "r06-resume-after-reconnect.ulaw",
+        "sha256": "4211e27fd62bdfe57554bc73de4cffa5087ea0745b77bf24de84438aba78f4e2",
+        "packets": 82
+      },
+      "listening": {
+        "paddings": 11,
+        "paraformer": 11,
+        "sense_voice": 11
+      }
+    }
+  ],
+  "corpus_listening": {
+    "10128cfc32a6154babe3086f057487d1fd1d640aaee098f8cf9cf4cdd7a99f03": {
+      "case_id": "VA-B01",
+      "turn": "utt_b01_01",
+      "paddings": 11,
+      "paraformer": 0,
+      "sense_voice": 0
+    },
+    "d7a7f3d2dca5a7123b71730e2363894b921445941f94835112aa70cfc335489f": {
+      "case_id": "VA-B01",
+      "turn": "utt_b01_02",
+      "paddings": 11,
+      "paraformer": 0,
+      "sense_voice": 0
+    },
+    "5e40134d649bdbd2259ebb6d64b1d7dcb3dc539074cdb092e53b2e4e89f8b06d": {
+      "case_id": "VA-B04",
+      "turn": "utt_b04_01",
+      "paddings": 11,
+      "paraformer": 0,
+      "sense_voice": 0
+    },
+    "d8780f74d5050f6e5bf4996c5c118b60d06b2ff6f4b1125389e72965d2188634": {
+      "case_id": "VA-C05",
+      "turn": "utt_c05_01",
+      "paddings": 11,
+      "paraformer": 0,
+      "sense_voice": 0
+    },
+    "100ff8afb4a296e7244da3d36364c504edfe6dba969f230acad9567fe9122257": {
+      "case_id": "VA-H05",
+      "turn": "utt_h05_01",
+      "paddings": 11,
+      "paraformer": 0,
+      "sense_voice": 0
+    },
+    "a5e2920ab7d2ea4bdfda7bccba5d2d0c4d06703ff4f91accd70033b020ffff5a": {
+      "case_id": "VA-H08",
+      "turn": "utt_h08_01",
+      "paddings": 11,
+      "paraformer": 0,
+      "sense_voice": 0
+    },
+    "d4bae49fcfbea48f0f497dfd8473c5fd1dc36a85ed9a715cb88a8cac3e57a451": {
+      "case_id": "VA-B01",
+      "turn": "utt_b01_02",
+      "paddings": 11,
+      "paraformer": 11,
+      "sense_voice": 11
+    },
+    "980f3941840cb3b93ff033797f2dc08d09bc53c6a629c097f0660974de5140ec": {
+      "case_id": "VA-B04",
+      "turn": "utt_b04_01",
+      "paddings": 11,
+      "paraformer": 11,
+      "sense_voice": 11
+    },
+    "d1ced630bc1d7e3c2e539a850e59a7c4e784c0bed8e6b552e5825149690d0c9c": {
+      "case_id": "VA-C05",
+      "turn": "utt_c05_01",
+      "paddings": 11,
+      "paraformer": 11,
+      "sense_voice": 11
+    },
+    "eaaf61d077f3421cdb32f722d5c4adced30190827f615b446237ea1cf354eb85": {
+      "case_id": "VA-H05",
+      "turn": "utt_h05_01",
+      "paddings": 11,
+      "paraformer": 11,
+      "sense_voice": 11
+    },
+    "30f823c4f7d1a746b280a8d37af7c6c90c1c22f1a9f88616a881f01a546b9907": {
+      "case_id": "VA-H08",
+      "turn": "utt_h08_01",
+      "paddings": 11,
+      "paraformer": 10,
+      "sense_voice": 11
+    }
+  }
+}

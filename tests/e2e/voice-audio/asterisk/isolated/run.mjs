@@ -25,6 +25,13 @@ import { createAsteriskDriver } from "../asterisk-driver.mjs";
 import { runAsteriskLifecycle } from "../lifecycle.mjs";
 import { PINS } from "../readiness.mjs";
 import { startRuntime } from "../runtime.mjs";
+import {
+  checkSignals,
+  createSeatProbe,
+  seatCases,
+  stageSeat,
+  startAckGate,
+} from "./api-seat.mjs";
 import { startAriRelay } from "./ari-relay.mjs";
 import { readCapture } from "./capture.mjs";
 import { startIdentityServer } from "./google-identity.mjs";
@@ -55,13 +62,18 @@ const PORTS = {
   relay: 18089,
   identity: 18090,
   worker: 18091,
+  gate: 18092,
 };
 const EMAIL = "voice-media-worker@isolated.invalid";
 const api = `http://127.0.0.1:${PORTS.api}`;
 const CALLER = "+886900000123"; // Synthetic.
 const CALLER_TONE_FRAMES = 6;
 // Return frames the UA must hear before the call ends. A reply has 100.
-const REPLY_FRAMES = { completed: 80, interrupted: 20 };
+const REPLY_FRAMES = {
+  completed: 80,
+  interrupted: 20,
+  ...Object.fromEntries(seatCases.map((name) => [name, 80])),
+};
 const NO_RETURN_WAIT_MS = 5000;
 
 const secrets = [];
@@ -298,7 +310,7 @@ async function identityControl() {
   }
 }
 
-function startWorker(directory, password, identityOrigin, reply) {
+function startWorker(directory, password, identityOrigin, reply, apiPort) {
   const output = log(`${directory}/worker.log`);
   return spawn(
     process.execPath,
@@ -313,7 +325,7 @@ function startWorker(directory, password, identityOrigin, reply) {
         VOICE_MEDIA_PORT: String(PORTS.worker),
         VOICE_MEDIA_INTERNAL_KEY: secret(),
         // The API serves its routes under /api, and the Worker does not add it.
-        VOICE_API_BASE_URL: `${api}/api`,
+        VOICE_API_BASE_URL: `http://127.0.0.1:${apiPort}/api`,
         VOICE_API_WORKLOAD_AUDIENCE: api,
         VOICE_NATIVE_ROUTE_ENABLED: "true",
         VOICE_NATIVE_PROVIDER: "openai_realtime",
@@ -332,10 +344,10 @@ function startWorker(directory, password, identityOrigin, reply) {
   );
 }
 
-/** One call. `mode` is completed, interrupted or no-return. */
+/** One fresh PBX and Worker per call, including the optional software seat. */
 async function runCall(
   mode,
-  { database, fixture, readback, identityOrigin, runKey },
+  { database, fixture, readback, identityOrigin, runKey, priorSeats },
 ) {
   const directory = `${evidence}/${mode}`;
   mkdirSync(directory, { mode: 0o700 });
@@ -345,6 +357,10 @@ async function runCall(
   const startedAt = new Date().toISOString();
   const startedAtMs = Date.parse(startedAt);
   const { stage, password } = await stagePbx(mode, { dnis: fixture.dnis });
+  const withSeat = seatCases.includes(mode);
+  if (withSeat) stageSeat(stage, fixture.agentEndpoint);
+  let gate;
+  let probe;
   const pbx = pbxDriver(stage, `${directory}/pbx-console.log`);
   const store = (bytes) => {
     const digest = digestBytes(bytes);
@@ -402,6 +418,7 @@ async function runCall(
     if (children.ua.exitCode !== 0) {
       throw new Error("The UA failed. See ua.log");
     }
+    if (probe) await probe.inspect();
     await delay(300); // tcpdump reads the last packets before it is stopped.
     await stop(children.capture);
     const captured = readCapture(readFileSync(`${directory}/sip-rtp.pcap`));
@@ -480,7 +497,7 @@ async function runCall(
       "the handoff receipt",
       async () => {
         const { rows } = await database.query(
-          `SELECT s.voice_session_id AS "sessionId", s.lease_epoch AS lease,
+          `SELECT s.voice_session_id AS "sessionId", s.lease_epoch AS lease, s.call_id AS "apiCallId",
                   h.handoff_id AS "handoffId", c.record->>'callerPhone' AS caller
              FROM voice.session s JOIN voice.handoff h USING (voice_session_id)
              JOIN crm.phase1_call_sessions c ON c.call_id = s.call_id
@@ -502,6 +519,14 @@ async function runCall(
       lease: row.lease,
     });
     ua.handoffId = row.handoffId;
+    if (withSeat)
+      ua.bound = {
+        session: row.sessionId,
+        carrier: channelId,
+        handoff: row.handoffId,
+        call: row.apiCallId,
+        initialLease: row.lease,
+      };
     facts.callerNumber = {
       sentToWorker: started.args[1] === CALLER,
       storedByApi: row.caller === CALLER,
@@ -544,7 +569,10 @@ async function runCall(
           );
           const sockets = await text("ss", [
             "-Hnua",
-            "sport = :15061 or sport = :16000 or sport = :16001",
+            "sport = :15061 or sport = :16000 or sport = :16001" +
+              (withSeat
+                ? " or sport = :15071 or sport = :16004 or sport = :16005"
+                : ""),
           ]);
           return running.length + sockets.split("\n").filter(Boolean).length;
         },
@@ -609,11 +637,15 @@ async function runCall(
           if (!facts.sipSocket.includes(`pid=${pbx.process.pid},`)) {
             throw new Error("Another process holds the SIP port");
           }
+          if (withSeat) {
+            gate = await startAckGate({ port: PORTS.gate, target: PORTS.api });
+          }
           children.worker = startWorker(
             directory,
             password,
             identityOrigin,
             mode !== "no-return",
+            gate?.port ?? PORTS.api,
           );
           let subscribed = false;
           void relay.connected.then(() => (subscribed = true));
@@ -643,6 +675,26 @@ async function runCall(
             await ari({ method: "GET", path: "/asterisk/info" })
           ).status;
 
+          if (withSeat) {
+            probe = createSeatProbe({
+              api,
+              ari,
+              priorSeats,
+              mode,
+              fixture,
+              readback,
+              gate,
+              directory,
+              database,
+              events,
+              ua,
+              children,
+              hashId,
+              until,
+            });
+            facts.seat = probe.progress;
+            await probe.ready();
+          }
           const captureLog = `${directory}/capture.log`;
           const captureOutput = log(captureLog);
           children.capture = spawn(
@@ -650,7 +702,10 @@ async function runCall(
             [
               ..."-n -U --immediate-mode -B 32768 -s 0 -i lo -w".split(" "),
               `${directory}/sip-rtp.pcap`,
-              "ip and src host 127.0.0.1 and dst host 127.0.0.1 and udp and (port 15060 or port 15061 or portrange 16000-16019)",
+              // Keep the single-dialog decoder scoped to the caller. The seat has its own recording.
+              withSeat
+                ? "ip and src host 127.0.0.1 and dst host 127.0.0.1 and udp and (port 15061 or port 16000)"
+                : "ip and src host 127.0.0.1 and dst host 127.0.0.1 and udp and (port 15060 or port 15061 or portrange 16000-16019)",
             ],
             { stdio: ["ignore", captureOutput, captureOutput] },
           );
@@ -708,6 +763,7 @@ async function runCall(
           10_000,
           5,
         );
+        if (probe) await probe.connect();
         if (mode === "interrupted") {
           abort.abort(new Error("synthetic interruption"));
         }
@@ -725,22 +781,28 @@ async function runCall(
         [ua.handoffId, startedAtMs],
       );
       facts.receipt.afterHangup = rows[0];
+      if (probe && result.ok) await probe.observeEnd();
     }
     return { result, facts };
   } finally {
-    for (const child of Object.values(children)) await stop(child);
-    await relay.close();
-    save(`${directory}/cli-output.json`, pbx.transcripts());
-    save(`${directory}/facts.json`, {
-      candidateSha,
-      mode,
-      startedAt,
-      uaVersion: ua.version,
-      uaReturnFrames: ua.frames,
-      eventTypes: events.map(({ type }) => type),
-      eventGaps: gaps,
-      ...facts,
-    });
+    try {
+      await probe?.cleanup();
+    } finally {
+      for (const child of Object.values(children)) await stop(child);
+      await relay.close();
+      await gate?.close();
+      save(`${directory}/cli-output.json`, pbx.transcripts());
+      save(`${directory}/facts.json`, {
+        candidateSha,
+        mode,
+        startedAt,
+        uaVersion: ua.version,
+        uaReturnFrames: ua.frames,
+        eventTypes: events.map(({ type }) => type),
+        eventGaps: gaps,
+        ...facts,
+      });
+    }
   }
 }
 
@@ -836,6 +898,22 @@ function judgeCall(mode, { result, facts }) {
     callerNumber?.storedByApi === true,
     "nothing shows that the API stored the caller's number",
   );
+  if (seatCases.includes(mode)) {
+    check(
+      facts.seat?.steps.at(-1) === "verified",
+      "missing seat or terminal evidence",
+    );
+    // The first of the two seat calls has no other call to be mixed up with.
+    const seats = selected.filter((name) => seatCases.includes(name));
+    try {
+      checkSignals(mode, facts.seat?.signals, seats.indexOf(mode) > 0);
+    } catch (error) {
+      check(
+        false,
+        `no proof that the API refuses wrong ACKs: ${error.message}`,
+      );
+    }
+  }
   const { state, dialogState, mediaState } = receipt?.afterHangup ?? {};
   check(
     !["queued", "claimed", "active"].includes(state) &&
@@ -859,7 +937,8 @@ function judgeCall(mode, { result, facts }) {
     return;
   }
   check(
-    result.ok && result.callOutcome === mode,
+    result.ok &&
+      result.callOutcome === (seatCases.includes(mode) ? "completed" : mode),
     `lifecycle ${result.status}: ${result.reason}`,
   );
   check(
@@ -868,8 +947,12 @@ function judgeCall(mode, { result, facts }) {
   );
 }
 
-if (!selected.every((name) => ALL.includes(name))) {
-  throw new Error(`Expected any of: ${ALL.join(" ")}`);
+const allowed = [...ALL, ...seatCases];
+if (
+  new Set(selected).size !== selected.length ||
+  !selected.every((name) => allowed.includes(name))
+) {
+  throw new Error(`Expected any of: ${allowed.join(" ")}`);
 }
 await attestPackage();
 const before = new Set(await inventory());
@@ -880,7 +963,9 @@ const identity = await startIdentityServer({
 const summary = {
   candidateSha,
   selected,
-  complete: selected.length === ALL.length,
+  complete: ALL.every((name) => selected.includes(name)),
+  // Only both seat calls in one run can show that their ACKs stay apart.
+  seatComplete: seatCases.every((name) => selected.includes(name)),
   node: process.version,
   calls: {},
 };
@@ -933,6 +1018,7 @@ try {
         readback: bindVoiceAudioReadback(databaseRun, fixture),
         identityOrigin: identity.origin,
         runKey: randomBytes(32),
+        priorSeats: [],
       };
       for (const mode of modes) {
         await attempt(mode, async () => {
@@ -952,6 +1038,7 @@ try {
             capture: facts.capture,
             provider: facts.provider,
             receipt: facts.receipt,
+            ...(facts.seat && { seat: facts.seat }),
           };
           judgeCall(mode, call);
         });
