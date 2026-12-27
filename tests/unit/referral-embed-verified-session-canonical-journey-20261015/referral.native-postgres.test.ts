@@ -1,5 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { PASSENGER_FEE_DISCLOSURE_VERSION, type IdentityContext } from "@drts/contracts";
+import {
+  PASSENGER_FEE_DISCLOSURE_VERSION,
+  type IdentityContext,
+} from "@drts/contracts";
 import {
   afterAll,
   afterEach,
@@ -14,7 +17,10 @@ import {
   PaymentPostgresHarness,
   hostedPaymentEnabled,
 } from "../pax-qa-20261009/payment-postgres-harness";
-import { IdempotencyRepository, IdempotencyService } from "../../../apps/api/src/common/idempotency";
+import {
+  IdempotencyRepository,
+  IdempotencyService,
+} from "../../../apps/api/src/common/idempotency";
 import { BillingSettlementRepository } from "../../../apps/api/src/modules/billing-settlement/billing-settlement.repository";
 import { BillingSettlementService } from "../../../apps/api/src/modules/billing-settlement/billing-settlement.service";
 import { OwnedMobilityController } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.controller";
@@ -73,10 +79,16 @@ describe.skipIf(!hostedPaymentEnabled)(
       const { service, entry } = f;
       const slug = entry.entrySlug;
       const writer = new TenantPartnerRepository(h.database);
-      const prior = { ...entry, programId: "previous-program", entryPath: "/embed/previous" };
+      const prior = {
+        ...entry,
+        programId: "previous-program",
+        entryPath: "/embed/previous",
+      };
       await writer.persistChanges({ partnerEntries: [prior] });
       Reflect.set(f.partner, "tenantPartnerRepository", writer);
-      const idempotency = new IdempotencyService(new IdempotencyRepository(f.database));
+      const idempotency = new IdempotencyService(
+        new IdempotencyRepository(f.database),
+      );
       Reflect.set(service, "idempotencyService", idempotency);
       const mobility = new OwnedMobilityController(service, idempotency);
 
@@ -85,11 +97,26 @@ describe.skipIf(!hostedPaymentEnabled)(
       const peers = [f.partner];
       function peer(db = h.peerDatabase()) {
         const partner = new TenantPartnerService(
-          f.audit, new TenantPartnerRepository(db), undefined, undefined, undefined, f.links, f.handoffs,
+          f.audit,
+          new TenantPartnerRepository(db),
+          undefined,
+          undefined,
+          undefined,
+          f.links,
+          f.handoffs,
         );
         peers.push(partner);
-        const billing = new BillingSettlementService(f.audit, new BillingSettlementRepository(db));
-        const portal = new TenantPartnerController(partner, billing, service, undefined!, idempotency);
+        const billing = new BillingSettlementService(
+          f.audit,
+          new BillingSettlementRepository(db),
+        );
+        const portal = new TenantPartnerController(
+          partner,
+          billing,
+          service,
+          undefined!,
+          idempotency,
+        );
         return { partner, billing, portal };
       }
       const passenger = peer(f.database);
@@ -97,10 +124,14 @@ describe.skipIf(!hostedPaymentEnabled)(
       const reader = peer();
       const exporter = peer();
       const start = Date.now();
-      const at = (seconds: number) => new Date(start + seconds * 1000).toISOString();
+      const at = (seconds: number) =>
+        new Date(start + seconds * 1000).toISOString();
       const publishRate = (value: number, seconds: number) =>
         f.partner.upsertReferralRevenueShareRule({
-          partnerEntrySlug: slug, rateType: "percent", value, effectiveFrom: at(seconds),
+          partnerEntrySlug: slug,
+          rateType: "percent",
+          value,
+          effectiveFrom: at(seconds),
         });
 
       vi.useFakeTimers({ toFake: ["Date"] });
@@ -109,33 +140,65 @@ describe.skipIf(!hostedPaymentEnabled)(
         await publishRate(15, -86400);
         for (const instance of peers) {
           await instance.onModuleInit();
-          expect(instance.getPartnerEntry(slug).programId).toBe(prior.programId);
+          expect(instance.getPartnerEntry(slug).programId).toBe(
+            prior.programId,
+          );
         }
-        expect((await reader.billing.resolveReferralRevenueShareRule(slug, at(0)))?.value).toBe(15);
+        expect(
+          (await reader.billing.resolveReferralRevenueShareRule(slug, at(0)))
+            ?.value,
+        ).toBe(15);
         await f.partner.updatePlatformPartnerEntry(slug, {
-          programId: entry.programId, entryPath: "/embed/current",
+          programId: entry.programId,
+          entryPath: "/embed/current",
         });
         await publishRate(20, 0);
         const who = await f.identity();
         const quote = await service.quoteReferralPassengerFare(f.route, who);
-        expect(await f.repo.findReferralFareQuoteSnapshotById(quote.quoteId)).toMatchObject({
-          entrySlug: slug, partnerProgramId: entry.programId,
+        expect(
+          await f.repo.findReferralFareQuoteSnapshotById(quote.quoteId),
+        ).toMatchObject({
+          entrySlug: slug,
+          partnerProgramId: entry.programId,
         });
-        await service.acknowledgeReferralFees({
-          disclosureVersion: PASSENGER_FEE_DISCLOSURE_VERSION, acknowledged: true,
-        }, who);
-        const { orderId } = await service.createReferralPassengerBooking({
-          ...f.route, quoteId: quote.quoteId, feeDisclosureVersion: PASSENGER_FEE_DISCLOSURE_VERSION,
-          feeConfirmed: true, passengerName: "Unit passenger", passengerPhone: "0912345678",
-          idempotencyKey: randomUUID(),
-        }, who);
+        await service.acknowledgeReferralFees(
+          {
+            disclosureVersion: PASSENGER_FEE_DISCLOSURE_VERSION,
+            acknowledged: true,
+          },
+          who,
+        );
+        const { orderId } = await service.createReferralPassengerBooking(
+          {
+            ...f.route,
+            quoteId: quote.quoteId,
+            feeDisclosureVersion: PASSENGER_FEE_DISCLOSURE_VERSION,
+            feeConfirmed: true,
+            passengerName: "Unit passenger",
+            passengerPhone: "0912345678",
+            idempotencyKey: randomUUID(),
+          },
+          who,
+        );
 
         vi.setSystemTime(at(122));
-        const job = await mobility.dispatchOrder(orderId, { mode: "auto" }, undefined, randomUUID());
-        const { data: { taskId } } = await mobility.assignDispatch({
-          dispatchJobId: job.data.dispatchJobId,
-          vehicleId: "vehicle-referral-001", driverId: "driver-referral-001",
-        }, undefined, randomUUID());
+        const job = await mobility.dispatchOrder(
+          orderId,
+          { mode: "auto" },
+          undefined,
+          randomUUID(),
+        );
+        const {
+          data: { taskId },
+        } = await mobility.assignDispatch(
+          {
+            dispatchJobId: job.data.dispatchJobId,
+            vehicleId: "vehicle-referral-001",
+            driverId: "driver-referral-001",
+          },
+          undefined,
+          randomUUID(),
+        );
         await service.acceptDriverTask(taskId, { acceptedAt: at(123) });
         await service.departDriverTask(taskId, { departedAt: at(124) });
         await service.arrivedPickup(taskId, { arrivedAt: at(304) });
@@ -143,41 +206,73 @@ describe.skipIf(!hostedPaymentEnabled)(
         const completedAt = at(1224);
         vi.setSystemTime(completedAt);
         await service.completeDriverTask(taskId, {
-          completedAt, actualDistanceKm: 8.4, actualDurationSec: 900,
+          completedAt,
+          actualDistanceKm: 8.4,
+          actualDurationSec: 900,
           fare: { currency: "NTD", amountMinor: 28000 },
-          actualFareBreakdown: { startMinor: 8500, distanceMinor: 18000, delayMinor: 1500, nightMinor: 0 },
+          actualFareBreakdown: {
+            startMinor: 8500,
+            distanceMinor: 18000,
+            delayMinor: 1500,
+            nightMinor: 0,
+          },
           proof: { photos: ["cmVmZXJyYWwtcHJvb2Y="] },
         });
         const order = await f.repo.findOrderById(orderId);
-        expect(order).toMatchObject({ status: "completed", partnerProgramId: entry.programId,
-          referralPassengerLifecycle: { quote: { quoteId: quote.quoteId } } });
+        expect(order).toMatchObject({
+          status: "completed",
+          partnerProgramId: entry.programId,
+          referralPassengerLifecycle: { quote: { quoteId: quote.quoteId } },
+        });
 
         const identity: IdentityContext = {
-          actorType: "partner_api_key", actorId: entry.partnerId, realm: "partner",
-          authMode: "partner_api_key", roleFamilies: ["partner"], roles: ["partner"],
-          scopes: ["billing:read"], tenantId: entry.tenantId, partnerId: entry.partnerId,
-          partnerProgramId: entry.programId, partnerEntrySlug: slug,
+          actorType: "partner_api_key",
+          actorId: entry.partnerId,
+          realm: "partner",
+          authMode: "partner_api_key",
+          roleFamilies: ["partner"],
+          roles: ["partner"],
+          scopes: ["billing:read"],
+          tenantId: entry.tenantId,
+          partnerId: entry.partnerId,
+          partnerProgramId: entry.programId,
+          partnerEntrySlug: slug,
           supportedExecutionModes: ["discussion_planning"],
         };
         const period = completedAt.slice(0, 7);
-        const statement = async () => (await reader.portal.getPartnerReferralStatement(identity, period)).data;
+        const statement = async () =>
+          (await reader.portal.getPartnerReferralStatement(identity, period))
+            .data;
         const download = async () => {
-          const file = await exporter.portal.getPartnerReferralStatementArtifact(identity, period);
+          const file =
+            await exporter.portal.getPartnerReferralStatementArtifact(
+              identity,
+              period,
+            );
           const chunks: Buffer[] = [];
-          for await (const chunk of file.getStream()) chunks.push(Buffer.from(chunk));
+          for await (const chunk of file.getStream())
+            chunks.push(Buffer.from(chunk));
           return Buffer.concat(chunks);
         };
         const detail = await statement();
-        expect(detail.lines).toMatchObject([{
-          tripId: orderId, rateValue: 20, fare: { amountMinor: 28000 }, shareAmount: { amountMinor: 5600 },
-        }]);
+        expect(detail.lines).toMatchObject([
+          {
+            tripId: orderId,
+            rateValue: 20,
+            fare: { amountMinor: 28000 },
+            shareAmount: { amountMinor: 5600 },
+          },
+        ]);
         const csv = await download();
         expect(csv.toString()).toContain(orderId);
         expect(csv.toString()).toContain(detail.artifactRef.manifestHash);
         expect(csv.toString()).toContain('"percent","20"');
 
         await publishRate(25, 1225);
-        expect((await reader.billing.resolveReferralRevenueShareRule(slug, at(1225)))?.value).toBe(25);
+        expect(
+          (await reader.billing.resolveReferralRevenueShareRule(slug, at(1225)))
+            ?.value,
+        ).toBe(25);
         expect((await statement()).lines).toEqual(detail.lines);
         expect(await download()).toEqual(csv);
         expect(await f.repo.findOrderById(orderId)).toEqual(order);
