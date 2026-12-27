@@ -469,12 +469,15 @@ describe.skipIf(!connectionString)(
       ports: VoiceDomainToolPorts,
       session: Session,
       proposalRef: string,
+      /** Runs once the summary is on its way to the caller. */
+      whilePlaying = () => {},
     ) {
       const presented = await ports.executeToolCall(
         { name: "present_confirmation", args: { proposal_ref: proposalRef } },
         await ctxFor(session.voiceSessionId, `present_${randomUUID()}`),
       );
       expect(presented.outcome).toBe("ok");
+      whilePlaying();
       const confirmationId = String(presented.data.confirmation_id);
       let completions = 0;
       const answer = await captureR03CallerEvidence(
@@ -677,8 +680,9 @@ describe.skipIf(!connectionString)(
         const ref = await prepare(ports, session);
         const product =
           products.getRuntimeServiceProductByType("taxi_realtime")!;
-        products.updateServiceProduct(product.serviceProductId, patch);
-        const result = await confirm(ports, session, ref);
+        const result = await confirm(ports, session, ref, () => {
+          products.updateServiceProduct(product.serviceProductId, patch);
+        });
         await expectProductHandoff(session, ref, result);
         expect(await counts(session)).toMatchObject({ orders: 0, receipts: 0 });
       },
@@ -687,16 +691,16 @@ describe.skipIf(!connectionString)(
       const session = await normalSession();
       const { ports, products } = makePorts();
       const ref = await prepare(ports, session);
-      products.upsertRuntimeProfilePolicy({
-        runtimeProfileCode: "ordinary_taxi",
-        serviceProductCode: "taxi_realtime",
-        active: true,
-        effectiveFrom: "2026-01-01T00:00:00.000Z",
-        effectiveUntil: new Date(Date.now() - 1000).toISOString(),
+      const result = await confirm(ports, session, ref, () => {
+        products.upsertRuntimeProfilePolicy({
+          runtimeProfileCode: "ordinary_taxi",
+          serviceProductCode: "taxi_realtime",
+          active: true,
+          effectiveFrom: "2026-01-01T00:00:00.000Z",
+          effectiveUntil: new Date(Date.now() - 1000).toISOString(),
+        });
       });
-      await expect(confirm(ports, session, ref)).rejects.toMatchObject({
-        code: "MULTI_TAXI_SERVICE_PRODUCT_NOT_ALLOWED",
-      });
+      await expectProductHandoff(session, ref, result);
       expect(await counts(session)).toMatchObject({ orders: 0, receipts: 0 });
     });
     it("rejects location evidence that expires after prepare", async () => {
