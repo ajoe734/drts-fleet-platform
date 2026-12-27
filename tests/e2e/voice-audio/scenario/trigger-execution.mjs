@@ -21,6 +21,12 @@ export const EXTERNAL_OBSERVATIONS = Object.freeze([
   "geo_candidates_expired",
 ]);
 
+const CONNECTION = [
+  "provider_disconnected",
+  "session_reconnected",
+  "snapshot_loaded",
+];
+
 export const HANGUP_BASES = Object.freeze({
   // The API answered "pending" and a separate read found the open command.
   PENDING: "accepted_pending",
@@ -64,7 +70,7 @@ export function createTriggerRun({
   const { turns, detour } = plan;
   const commands = [];
   const rejections = [];
-  const log = []; // Accepted observations, with the turns played before them.
+  let log = []; // Accepted observations, with the turns played before them.
   const answered = new Set(); // Proposals that got an answer. Never two.
   const effects = new Map(); // What each prepared proposal would do.
   const retired = new Set(); // Assistant playbacks that released something.
@@ -74,7 +80,7 @@ export function createTriggerRun({
   let detoured = false;
   let heard = null;
   let lastProposal = null;
-  let generation = null;
+  let generation = null; // Of the connection that was lost last.
   let ending = null;
   let result = null;
   let disarm;
@@ -335,12 +341,17 @@ export function createTriggerRun({
     if (type === "provider_disconnected") {
       if (!generationAt(event.generation))
         return refused(REJECTIONS.MISSING_CORRELATION);
+      // An old loss, seen again, would let its old snapshot count once more.
+      if (generation !== null && event.generation <= generation)
+        return refused(REJECTIONS.STALE_GENERATION);
       generation = event.generation;
+      // Neither does what an earlier connection reached count for the next one.
+      log = log.filter((entry) => !CONNECTION.includes(entry.type));
     }
     // The new connection follows the lost one, and its snapshot is its own.
     if (
-      (type === "session_reconnected" && event.generation !== generation + 1) ||
-      (type === "snapshot_loaded" && event.generation !== generation + 1)
+      (type === "session_reconnected" || type === "snapshot_loaded") &&
+      (generation === null || event.generation !== generation + 1)
     )
       return refused(REJECTIONS.STALE_GENERATION);
     note(
@@ -665,6 +676,8 @@ export async function auditOutcome({
     record(
       "operation_settled",
       settled() &&
+        present(row.operationRef) &&
+        present(row.proposalRef) &&
         hashId("operation", row.operationRef) === ending.operationIdHash &&
         hashId("proposal", row.proposalRef) === ending.proposalIdHash,
       { receiptStatus: row.receiptStatus ?? null },

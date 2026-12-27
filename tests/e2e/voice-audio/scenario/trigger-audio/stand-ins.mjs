@@ -132,6 +132,8 @@ export function standInGrant(t, caseId, overrides = {}) {
     ...overrides,
   };
   const words = preparedUtterance(caseId, receipt);
+  // Every case has its own tones, so one receipt can cover several of them.
+  const pitch = 40 + 2 * Object.keys(TRIGGER_ROWS).indexOf(caseId);
   return {
     candidateSha,
     env: {
@@ -146,7 +148,7 @@ export function standInGrant(t, caseId, overrides = {}) {
     grantedClips: {
       root: pathToFileURL(`${directory}/`),
       clips: ["text", "follow_up"].map((turn, number) =>
-        tone(directory, caseId, turn, words[turn], 40 + number),
+        tone(directory, caseId, turn, words[turn], pitch + number),
       ),
     },
   };

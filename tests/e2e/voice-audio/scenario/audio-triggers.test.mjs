@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {
+  copyFileSync,
   readFileSync,
   renameSync,
   symlinkSync,
@@ -9,6 +10,7 @@ import {
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { createUaCaller } from "./ua-caller.mjs";
 import { loadCaseMap } from "../case-map/case-map.mjs";
 import {
   LISTENING_RULE,
@@ -404,4 +406,180 @@ test("a plan cannot be edited or made by hand", async () => {
   assert.equal(isTriggerPlan(structuredClone(plan)), false);
   assert.equal(isTriggerPlan({ ...plan }), false);
   assert.ok(fileURLToPath(library.playbackAssets[0].transcoded.location));
+});
+
+test("prepared playback reaches the UA lookup for each authorized role", async (t) => {
+  for (const id of ["VA-C07", "VA-G08", "VA-G11"]) {
+    const grant = standInGrant(t, id);
+    const { root, clips } = grant.grantedClips;
+    const loaded = await loadTriggers(grant);
+    const plan = await loaded.prepare(id, { transportOnly: true });
+    assert.deepEqual(plan.missing, []);
+    const directory = fileURLToPath(root);
+    const python = join(directory, "observe");
+    // Observe the UA's actual commands without loading SIP or dialing a number.
+    writeFileSync(
+      python,
+      `#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    command = json.loads(line)
+    if command["type"] == "hangup":
+        break
+    print(json.dumps({**command, "at_us": 0}), flush=True)
+`,
+      { mode: 0o700 },
+    );
+    const seen = [];
+    const ua = createUaCaller({
+      directory,
+      playbackAssets: loaded.playbackAssets,
+      assetRoot: root,
+      python,
+      clock: { fromMonotonicUs: () => 0 },
+      onFrame: (frame) => {
+        if (frame.type === "play") seen.push([frame.path, frame.sha256]);
+      },
+    });
+    ua.dial("local-observation");
+    try {
+      for (const { media } of plan.turns) ua.play(media);
+    } finally {
+      ua.hangup();
+      assert.equal((await ua.exited).code, 0);
+    }
+    assert.deepEqual(
+      seen,
+      clips.map(({ pcmu }) => [
+        fileURLToPath(new URL(pcmu.location, root)),
+        pcmu.sha256,
+      ]),
+    );
+    assert.deepEqual(await loaded.prepare(id, { transportOnly: true }), plan);
+    assert.ok(Object.isFrozen(loaded.playbackAssets));
+    grant.env.D2_PREPARED_GRANT_BASE64 = "";
+    assert.deepEqual(reasonsOf(await loaded.prepare(id)), {
+      first: "authorization_required",
+      followUp: "authorization_required",
+    });
+    assert.deepEqual(loaded.playbackAssets, library.playbackAssets);
+  }
+});
+
+test("one receipt for all three cases lists the recordings of each", async (t) => {
+  const cases = ["VA-C07", "VA-G08", "VA-G11"];
+  const grants = cases.map((id) => standInGrant(t, id, { cases }));
+  const { root } = grants[0].grantedClips;
+  const clips = grants.flatMap(({ grantedClips }) => {
+    for (const { wav, pcmu } of root === grantedClips.root
+      ? []
+      : grantedClips.clips)
+      for (const { location } of [wav, pcmu])
+        copyFileSync(
+          new URL(location, grantedClips.root),
+          new URL(location, root),
+        );
+    return grantedClips.clips;
+  });
+  const loaded = await loadTriggers({
+    ...grants[0],
+    grantCases: cases,
+    grantedClips: { root, clips },
+  });
+  const plans = await Promise.all(
+    cases.map((id) => loaded.prepare(id, { transportOnly: true })),
+  );
+  assert.deepEqual(
+    plans.flatMap(({ missing }) => missing),
+    [],
+  );
+  assert.deepEqual(
+    loaded.playbackAssets
+      .slice(library.playbackAssets.length)
+      .map(({ transcoded }) => transcoded.sha256),
+    plans.flatMap(({ turns }) => turns.map(({ pcmu_sha256 }) => pcmu_sha256)),
+  );
+});
+
+test("prepared playback excludes malformed, unauthorized and unverified clips", async (t) => {
+  const grant = standInGrant(t, "VA-C07");
+  const { root, clips } = grant.grantedClips;
+  for (const value of [undefined, null, {}, [null]]) {
+    const loaded = await loadTriggers({
+      ...grant,
+      grantedClips: { root, clips: value },
+    });
+    assert.deepEqual(reasonsOf(await loaded.prepare("VA-C07")), {
+      first: "clip_missing",
+      followUp: "clip_missing",
+    });
+    assert.deepEqual(loaded.playbackAssets, library.playbackAssets);
+  }
+  for (const changes of [
+    { env: {} },
+    { candidateSha: "a".repeat(40) },
+    {
+      grantedClips: {
+        root,
+        clips: clips.map((clip) => ({ ...clip, text_sha256: "f".repeat(64) })),
+      },
+    },
+  ]) {
+    const loaded = await loadTriggers({ ...grant, ...changes });
+    assert.deepEqual(loaded.playbackAssets, library.playbackAssets);
+  }
+});
+
+test("prepared playback stops when the receipt approves other words after loading", async (t) => {
+  const grant = standInGrant(t, "VA-G08");
+  const loaded = await loadTriggers(grant);
+  assert.deepEqual(
+    reasonsOf(await loaded.prepare("VA-G08", { transportOnly: true })),
+    {},
+  );
+  const { env } = standInGrant(t, "VA-G08", {
+    geo_sandbox_search_description: "另一個測試地點",
+  });
+  Object.assign(grant.env, env);
+  const reasons = reasonsOf(
+    await loaded.prepare("VA-G08", { transportOnly: true }),
+  );
+  assert.equal(reasons.first, "clip_text_mismatch");
+  assert.ok(
+    loaded.playbackAssets.every(({ turn_id }) => turn_id !== "VA-G08/text"),
+  );
+});
+
+test("prepared playback rejects ambiguous turns and PCMU reused for another role", async (t) => {
+  const grant = standInGrant(t, "VA-C07");
+  const { root, clips } = grant.grantedClips;
+  const [first, second] = clips;
+  const ofCorpus = library.playbackAssets[0].transcoded.sha256;
+  for (const items of [
+    [first, first, second],
+    [first, { ...second, turn: first.turn }],
+    [first, { ...second, wav: first.wav, pcmu: first.pcmu }],
+    // Bytes that the corpus already keeps for a caller turn of its own.
+    [{ ...first, pcmu: { ...first.pcmu, sha256: ofCorpus } }],
+  ]) {
+    await assert.rejects(
+      loadTriggers({ ...grant, grantedClips: { root, clips: items } }),
+      /trigger_manifest_invalid/u,
+    );
+  }
+  const audioRoot = standInAudio(t);
+  const {
+    clips: [other],
+  } = JSON.parse(readFileSync(new URL("manifest.json", audioRoot)));
+  await assert.rejects(
+    loadTriggers({
+      ...grant,
+      audioRoot,
+      grantedClips: {
+        root: audioRoot,
+        clips: [{ ...first, wav: other.wav, pcmu: other.pcmu }],
+      },
+    }),
+    /trigger_manifest_invalid/u,
+  );
 });

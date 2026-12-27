@@ -399,7 +399,7 @@ export async function loadTriggers({
       const text = texts.get(key);
       if (!text || recorded.has(key) || used.has(clip.pcmu?.sha256))
         throw new Error("trigger_manifest_invalid");
-      used.add(clip.pcmu.sha256);
+      if (clip.pcmu?.sha256) used.add(clip.pcmu.sha256);
       recorded.set(
         key,
         await checkClip(root, clip, text).catch(({ message }) => ({
@@ -443,29 +443,52 @@ export async function loadTriggers({
     };
   }
 
-  // Asks the preparer's own check, for the approved cases. Without its receipt
-  // there are no approved words, so there is nothing to look for either.
-  async function grantedClip(caseId, { turn }) {
+  // Index only the approved turns, before the UA snapshots the playback table.
+  // Loading a recording never substitutes for the preparer's live grant check.
+  function approvedWords(caseId) {
     const approved = grantCases ?? [caseId];
-    let words;
     try {
-      words =
-        approved.includes(caseId) &&
-        preparedUtterance(
+      if (approved.includes(caseId))
+        return preparedUtterance(
           caseId,
           readPreparedGrant(candidateSha, approved, env),
-        )?.[turn];
+        );
     } catch {
-      return { reason: "authorization_required" };
+      return undefined;
     }
-    if (!words) return { reason: "authorization_required" };
-    const clip = grantedClips?.clips.find(
-      (item) => item.case_id === caseId && item.turn === turn,
+  }
+
+  const controlled = new Map();
+  if (Array.isArray(grantedClips?.clips)) {
+    for (const { transcoded } of playbackAssets) used.add(transcoded.sha256);
+    const texts = new Map();
+    for (const [id, row] of Object.entries(TRIGGER_ROWS)) {
+      for (const { source } of row.roles) {
+        if (source.kind !== "granted") continue;
+        const key = `${id}/${source.turn}`;
+        const text = approvedWords(id)?.[source.turn];
+        if (!text) continue;
+        texts.set(key, text);
+        controlled.set(key, { id, turn: source.turn });
+      }
+    }
+    await register(
+      grantedClips.root,
+      grantedClips.clips.filter((clip) =>
+        texts.has(`${clip?.case_id}/${clip?.turn}`),
+      ),
+      texts,
     );
+  }
+
+  function grantedClip(caseId, { turn }) {
+    const words = approvedWords(caseId)?.[turn];
+    if (!words) return { reason: "authorization_required" };
+    const clip = recorded.get(`${caseId}/${turn}`);
     if (!clip) return { reason: "clip_missing" };
-    return checkClip(grantedClips.root, clip, words).catch(({ message }) => ({
-      reason: message.startsWith("clip_") ? message : "clip_invalid",
-    }));
+    if (!clip.reason && clip.text_sha256 !== sha256(words))
+      return { reason: "clip_text_mismatch" };
+    return clip;
   }
 
   const clipOf = async (caseId, source) =>
@@ -542,25 +565,34 @@ export async function loadTriggers({
     return plan;
   }
 
+  const assets = freeze([
+    ...playbackAssets.map((asset) => ({
+      ...asset,
+      transcoded: {
+        ...asset.transcoded,
+        location: new URL(asset.transcoded.location, corpusRoot).href,
+      },
+    })),
+    ...[...recorded.entries()]
+      .filter(([, { reason }]) => !reason)
+      .map(([key, { pcmu_sha256, location }]) => ({
+        case_id: key.split("/")[0],
+        turn_id: key,
+        transcoded: { sha256: pcmu_sha256, location },
+      })),
+  ]);
   return Object.freeze({
     rows,
     prepare,
-    /** For createUaCaller. Locations are absolute, so any assetRoot will do. */
-    playbackAssets: freeze([
-      ...playbackAssets.map((asset) => ({
-        ...asset,
-        transcoded: {
-          ...asset.transcoded,
-          location: new URL(asset.transcoded.location, corpusRoot).href,
-        },
-      })),
-      ...[...recorded.entries()]
-        .filter(([, { reason }]) => !reason)
-        .map(([key, { pcmu_sha256, location }]) => ({
-          case_id: key.split("/")[0],
-          turn_id: key,
-          transcoded: { sha256: pcmu_sha256, location },
-        })),
-    ]),
+    /** A grant can expire between loading the library and creating the UA. */
+    get playbackAssets() {
+      if (!controlled.size) return assets;
+      return Object.freeze(
+        assets.filter(({ turn_id }) => {
+          const role = controlled.get(turn_id);
+          return !role || !grantedClip(role.id, role).reason;
+        }),
+      );
+    },
   });
 }

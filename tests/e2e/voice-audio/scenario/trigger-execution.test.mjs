@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
+import { createCorrelationHasher } from "../evidence/validate.mjs";
 import {
   TIMEOUT_VARIANT,
   TRIGGER_ROWS,
@@ -844,6 +845,42 @@ test("R06 stays silent when its events are missing, foreign, stale or in another
       late,
     ],
     [
+      "an old loss seen again, with its old snapshot",
+      before,
+      (h) => {
+        steps.drops(h);
+        h.sees("session_reconnected", { generation: 2 });
+        steps.drops(h, 2);
+        steps.drops(h);
+        h.sees("snapshot_loaded", { generation: 2 });
+        return ask(h);
+      },
+      late,
+    ],
+    [
+      "a second loss with a snapshot but no reconnect",
+      before,
+      (h) => {
+        steps.drops(h);
+        h.sees("session_reconnected", { generation: 2 });
+        steps.drops(h, 2);
+        h.sees("snapshot_loaded", { generation: 3 });
+        return ask(h);
+      },
+      late,
+    ],
+    [
+      "lost again after the snapshot",
+      before,
+      (h) => {
+        steps.drops(h);
+        steps.returns(h);
+        steps.drops(h, 2);
+        return ask(h);
+      },
+      late,
+    ],
+    [
       "asked before the disconnect",
       before,
       async (h) => {
@@ -1295,4 +1332,72 @@ test("the audit of the lost reply compares the receipt with the committed one", 
     auditOutcome({ result: { reason: "event_timeout", ending: null } }),
     /no ending to audit/u,
   );
+});
+
+test("R06 rejects generation one reconnect and snapshot before a disconnect", async (t) => {
+  const h = await r06(t, ["first", "second", "expires"]);
+  steps.returns(h, 1);
+  const { rejections } = await h.ends();
+  assert.deepEqual(
+    rejections.map(({ event, code }) => [event.type, code]),
+    [
+      ["session_reconnected", "stale_generation"],
+      ["snapshot_loaded", "stale_generation"],
+    ],
+  );
+});
+
+test("R06 goes on after a second loss once its own reconnect and snapshot are seen", async (t) => {
+  const h = await r06(t, ["first", "second", "expires"]);
+  steps.drops(h);
+  h.sees("session_reconnected", { generation: 2 });
+  steps.drops(h, 2);
+  steps.drops(h, 2); // The same loss, reported twice.
+  steps.returns(h, 3);
+  await h.heard("VA-R06/resumeAfterReconnect");
+  assert.equal(h.roles().at(-1), "resumeAfterReconnect");
+  const { rejections } = await h.ends();
+  assert.deepEqual(
+    rejections.map(({ event, code }) => [event.type, code]),
+    [["provider_disconnected", "stale_generation"]],
+  );
+});
+
+test("audit records null call references as violations with the production hasher", async (t) => {
+  const hash = createCorrelationHasher(Buffer.alloc(32, 7));
+  const h = await saidYes(t);
+  await h.confirms("p1");
+  h.uaFrame("ended", { status: 200 });
+  const original = await h.done;
+  const ending = {
+    ...original.ending,
+    operationIdHash: hash("operation", "op-p1"),
+    proposalIdHash: hash("proposal", "p1"),
+  };
+  for (const changes of [
+    {},
+    { operationRef: null },
+    { proposalRef: null },
+    { operationRef: null, proposalRef: null },
+  ]) {
+    const audit = await auditOutcome({
+      result: { ...original, ending },
+      hashId: hash,
+      clock: h.clock,
+      timeoutMs: 0,
+      readers: readersOf({
+        readCall: async () => rowOf("p1", changes),
+        readFollowUp: async () => ({
+          saved: true,
+          operationIdHash: ending.operationIdHash,
+        }),
+      }),
+    });
+    assert.deepEqual(
+      audit.violated,
+      Object.keys(changes).length ? ["operation_settled"] : [],
+    );
+    assert.deepEqual(audit.missing, []);
+    assert.equal(audit.formal_status, "not_run");
+  }
 });
