@@ -251,7 +251,11 @@ function mergeBoardSnapshot(
   const isQueuedIssue = (issue: ForwarderReconciliationIssue) => {
     const order = mergedOrdersById.get(issue.mirrorOrderId);
     if (!order) return true;
-    return order.reconciliationJob?.status === "queued";
+    return (
+      order.reconciliationJob?.status === "queued" &&
+      order.reconciliationJob.reconciliationJobId ===
+        issue.reconciliationJob.reconciliationJobId
+    );
   };
 
   const mergedIssuesById = new Map<string, ForwarderReconciliationIssue>();
@@ -1057,14 +1061,19 @@ export function ForwardedOrderBoard({
     }
 
     if (mode === "fallback") {
+      const hasActiveFallback = selectedOrder.manualFallback.required;
       setManualFallbackDraft({
-        reason:
-          selectedOrder.manualFallback.reason ??
-          selectedOrder.lastSyncError?.message ??
-          "",
-        requestedBy:
-          selectedOrder.manualFallback.requestedBy?.trim() || "ops-console",
-        notes: selectedOrder.manualFallback.notes ?? "",
+        reason: hasActiveFallback
+          ? (selectedOrder.manualFallback.reason ??
+            selectedOrder.lastSyncError?.message ??
+            "")
+          : (selectedOrder.lastSyncError?.message ?? ""),
+        requestedBy: hasActiveFallback
+          ? selectedOrder.manualFallback.requestedBy?.trim() || "ops-console"
+          : "ops-console",
+        notes: hasActiveFallback
+          ? (selectedOrder.manualFallback.notes ?? "")
+          : "",
       });
       return;
     }
@@ -1075,20 +1084,28 @@ export function ForwardedOrderBoard({
         errorMessage: selectedOrder.lastSyncError?.message ?? "",
         retryable: selectedOrder.lastSyncError?.retryable ?? true,
         nativeStatus: selectedOrder.lastSyncError?.nativeStatus ?? "",
-        manualFallbackReason: selectedOrder.manualFallback.reason ?? "",
+        manualFallbackReason: selectedOrder.manualFallback.required
+          ? (selectedOrder.manualFallback.reason ?? "")
+          : "",
       });
       return;
     }
 
+    const hasQueuedReconciliation =
+      selectedOrder.reconciliationJob?.status === "queued";
     setReconciliationDraft({
       nativeStatus: selectedOrder.lastNativeStatus ?? "",
       mismatchCount: String(
-        selectedOrder.reconciliationJob?.mismatchCount ?? 0,
+        hasQueuedReconciliation
+          ? (selectedOrder.reconciliationJob?.mismatchCount ?? 0)
+          : 0,
       ),
-      notes:
-        selectedOrder.reconciliationJob?.notes ??
-        selectedOrder.manualFallback.notes ??
-        "",
+      notes: hasQueuedReconciliation
+        ? (selectedOrder.reconciliationJob?.notes ??
+          (selectedOrder.manualFallback.required
+            ? (selectedOrder.manualFallback.notes ?? "")
+            : ""))
+        : "",
       payloadJson: "",
     });
   }

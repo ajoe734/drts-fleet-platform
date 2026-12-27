@@ -815,4 +815,137 @@ describe("forwarded order outcomes and operator draft ownership", () => {
       screen.getByText("Mirror status").nextElementSibling?.textContent,
     ).toBe("Awaiting platform confirmation");
   });
+
+  it("does not prefill prior-round manual fallback notes/reason and surfaces queued reconciliation after enabling fallback (Codex2 Round 5 #4)", async () => {
+    const staleRound2: ForwardedOrderRecord = {
+      ...row("r2", "accept_pending"),
+      offerEpoch: 2,
+      updatedAt: "2026-05-19T05:10:00Z",
+      manualFallback: {
+        required: false,
+        reason: "SIM-old-reason",
+        requestedAt: "2026-05-19T05:01:00Z",
+        requestedBy: "old-ops",
+        notes: "SIM-round-1",
+      },
+      reconciliationJob: {
+        reconciliationJobId: "SIM-job-r1",
+        mirrorOrderId: "r2",
+        externalOrderId: "EXT-r2",
+        platformCode,
+        reason: "sync_failed",
+        status: "completed",
+        mismatchCount: 1,
+        notes: "SIM-round-1",
+        createdAt: "2026-05-19T05:01:00Z",
+        completedAt: "2026-05-19T05:02:00Z",
+      },
+    };
+    const r2Queued: ForwardedOrderRecord = {
+      ...staleRound2,
+      updatedAt: "2026-05-19T05:11:00Z",
+      manualFallback: {
+        required: true,
+        reason: "SIM-round2",
+        requestedAt: "2026-05-19T05:11:00Z",
+        requestedBy: "ops-console",
+        notes: null,
+      },
+      reconciliationJob: {
+        reconciliationJobId: "SIM-job-r2",
+        mirrorOrderId: "r2",
+        externalOrderId: "EXT-r2",
+        platformCode,
+        reason: "manual_fallback",
+        status: "queued",
+        mismatchCount: 0,
+        notes: "SIM-round2",
+        createdAt: "2026-05-19T05:11:00Z",
+        completedAt: null,
+      },
+    };
+    const api = mount("r2", [staleRound2]);
+    api.post.mockResolvedValueOnce({ data: r2Queued });
+    api.listForwarderOrders.mockResolvedValueOnce([r2Queued]);
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Engage manual fallback" }),
+    );
+    const reasonInput = screen.getByLabelText(
+      "Fallback reason",
+    ) as HTMLInputElement;
+    const notesInput = screen.getByLabelText("Notes") as HTMLTextAreaElement;
+    expect(reasonInput.value).toBe("");
+    expect(notesInput.value).toBe("");
+
+    fireEvent.change(reasonInput, { target: { value: "SIM-round2" } });
+    fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+
+    await waitFor(() => {
+      expect(api.post).toHaveBeenCalledWith(
+        "/api/forwarder/orders/r2/manual-fallback",
+        {
+          body: {
+            reason: "SIM-round2",
+            expectedOfferEpoch: 2,
+            expectedUpdatedAt: "2026-05-19T05:10:00Z",
+            requestedBy: "ops-console",
+            notes: null,
+          },
+        },
+      );
+    });
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: "Complete reconciliation" }),
+      ).toBeTruthy();
+    });
+  });
+
+  it("keeps the sync form open and retries with the same expectedUpdatedAt after a 500 error (Codex2 Round 5 #2)", async () => {
+    const recv: ForwardedOrderRecord = {
+      ...row("sc017", "received"),
+      offerEpoch: 0,
+      updatedAt: "2026-05-19T05:00:00Z",
+    };
+    const api = mount("sc017", [recv]);
+    api.post
+      .mockRejectedValueOnce(new Error("close failed once"))
+      .mockResolvedValueOnce({
+        data: { status: "cancelled_by_platform" },
+      });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Force sync native status" }),
+    );
+    fireEvent.change(screen.getByLabelText("Native status"), {
+      target: { value: "cancelled_by_platform" },
+    });
+    fireEvent.change(screen.getByLabelText("Snapshot payload JSON"), {
+      target: {
+        value: JSON.stringify({
+          providerSequence: 3,
+          providerEventRef: "sc017-c3",
+        }),
+      },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+    await waitFor(() => {
+      expect(screen.getByText("close failed once")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+    await waitFor(() => {
+      expect(api.post).toHaveBeenCalledTimes(2);
+    });
+    expect(api.post.mock.calls[0]).toEqual(api.post.mock.calls[1]);
+    expect(api.post.mock.calls[0]?.[1]).toEqual({
+      body: {
+        nativeStatus: "cancelled_by_platform",
+        expectedOfferEpoch: 0,
+        expectedUpdatedAt: "2026-05-19T05:00:00Z",
+        payload: { providerSequence: 3, providerEventRef: "sc017-c3" },
+      },
+    });
+  });
 });
