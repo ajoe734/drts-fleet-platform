@@ -11,7 +11,7 @@ const zh = {
   AUTH_SESSION_EXCHANGE_DENIED:
     "請選擇已綁定車行的 Google 帳號。若是第一次登入，請先開啟邀請信中的連結，接受車行邀請。",
   INVITATION_LOGIN_RETRY:
-    "請重新選擇收到邀請信的 Google 帳號。若已接受過邀請，請改用一般登入。",
+    "請選擇收到邀請信的 Google 帳號。若已選對仍無法登入，請聯絡車行管理者。也可從原邀請信設定車行密碼，但設定後就無法再用這份邀請綁定 Google。",
   INVITATION_RESTART_REQUIRED: "這次邀請登入已逾時，請重新開啟邀請信中的連結。",
   INVITATION_INVALID:
     "無法接受此邀請，邀請可能已使用、已過期或已撤回。請聯絡邀請您的管理者重新寄送。",
@@ -32,7 +32,7 @@ const en: Record<LoginErrorCode, string> = {
   AUTH_SESSION_EXCHANGE_DENIED:
     "Choose the Google account linked to your fleet. If this is your first sign-in, open the link in your invitation email to accept it first.",
   INVITATION_LOGIN_RETRY:
-    "Choose the Google account that received the invitation. If you already accepted it, use regular sign-in.",
+    "Choose the Google account that received the invitation. If that account still fails, contact your fleet administrator. You can also set a fleet password from the original email. This uses the invitation, so you cannot use it again to link Google.",
   INVITATION_RESTART_REQUIRED:
     "This sign-in attempt has expired. Reopen the link in your invitation email.",
   INVITATION_INVALID:

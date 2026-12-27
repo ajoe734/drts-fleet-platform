@@ -646,6 +646,11 @@ describe("Fleet /login explains a failed Google login (codes from fleet-partner-
     for (const locale of ["zh", "en"] as const) {
       const { markup, alert } = await render(locale, "INVITATION_LOGIN_RETRY");
       expect(alert).toContain("Google");
+      expect(alert).toContain(
+        locale === "zh"
+          ? "無法再用這份邀請綁定 Google"
+          : "cannot use it again to link Google",
+      );
       expect(markup).toContain('name="retry_invitation" value="1"');
       expect(markup).toContain('href="/login"');
       expect(markup).not.toContain('name="token"');
