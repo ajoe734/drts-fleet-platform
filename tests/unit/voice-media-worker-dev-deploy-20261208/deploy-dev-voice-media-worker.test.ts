@@ -465,7 +465,7 @@ function runSecretMountHelper(options: {
     env,
     timeout: 15_000,
   });
-  return { ...result, gcloudCalls: readCalls() };
+  return { ...result, args, gcloudCalls: readCalls() };
 }
 
 describe("VOICE-LLM-REDESIGN-20261207: deploy-dev voice-media-worker D2 wiring", () => {
@@ -656,18 +656,49 @@ describe("VOICE-OPENAI-KEY-SWITCH-20261226: selectable OpenAI secret version", (
   }
 
   it("mounts version latest by default when DEV_VOICE_OPENAI_KEY_VERSION is unset or explicitly latest", () => {
-    for (const arg of [undefined, "", "latest"]) {
+    const defaultVersionCases: readonly {
+      label: string;
+      versionOptions: Pick<
+        Parameters<typeof runSecretMountHelper>[0],
+        "openaiKeyVersionArg"
+      >;
+      expectedArgs: readonly string[];
+    }[] = [
+      {
+        label: "omitted",
+        versionOptions: {},
+        expectedArgs: [helperPath, "drts-dev", "drts-dev-devcc-20260825"],
+      },
+      {
+        label: "empty string",
+        versionOptions: { openaiKeyVersionArg: "" },
+        expectedArgs: [helperPath, "drts-dev", "drts-dev-devcc-20260825", ""],
+      },
+      {
+        label: "explicit latest",
+        versionOptions: { openaiKeyVersionArg: "latest" },
+        expectedArgs: [
+          helperPath,
+          "drts-dev",
+          "drts-dev-devcc-20260825",
+          "latest",
+        ],
+      },
+    ];
+
+    for (const { label, versionOptions, expectedArgs } of defaultVersionCases) {
       const result = runSecretMountHelper({
         presentSecrets: ["drts-dev-voice-openai-api-key"],
         secretVersionStates: bothVersionsEnabled,
-        openaiKeyVersionArg: arg,
+        ...versionOptions,
       });
-      expect(result.status, result.stderr).toBe(0);
-      expect(result.stdout.trim().split("\n")).toEqual([
+      expect(result.args, label).toEqual(expectedArgs);
+      expect(result.status, `${label}: ${result.stderr}`).toBe(0);
+      expect(result.stdout.trim().split("\n"), label).toEqual([
         "secret_mounts=OPENAI_API_KEY=drts-dev-voice-openai-api-key:latest,VOICE_NATIVE_REALTIME_API_KEY=drts-dev-voice-openai-api-key:latest",
         "native_route_enabled=true",
       ]);
-      expect(result.stderr).toContain("version=latest.");
+      expect(result.stderr, label).toContain("version=latest.");
       assertReadOnlyMetadataCalls(result.gcloudCalls);
     }
   });
@@ -1434,7 +1465,8 @@ describe("VOICE-OPENAI-KEY-SWITCH-20261226: selectable OpenAI secret version", (
       chmodSync(spyResolver, 0o755);
 
       const script = extractStepRunScript(deployWorkerStep, {
-        "needs.prepare.outputs.registry": "us-central1-docker.pkg.dev/proj/drts",
+        "needs.prepare.outputs.registry":
+          "us-central1-docker.pkg.dev/proj/drts",
         "needs.build-push.outputs.image_tag": "abcdef123456",
         "needs.prepare.outputs.voice_media_worker_secret_mounts":
           secretMountsOut,
