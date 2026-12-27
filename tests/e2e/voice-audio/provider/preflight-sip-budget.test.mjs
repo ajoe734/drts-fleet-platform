@@ -178,7 +178,10 @@ function envFor(provider, overrides = {}) {
 const WORKER_ENV = envFor("gemini_live");
 const OTHER_STAGES = {
   api_db: { POSTGRES_DB: "synthetic" },
-  asterisk: { ASTERISK_ROLE: "synthetic" },
+  asterisk: {
+    "etc/ari.conf": "[media-spike]\ntype=user\npassword = <secret>\n",
+    "etc/pjsip.conf": "[spike-endpoint]\nallow=ulaw\n",
+  },
 };
 // scope.configSha256 as compose/resource-readback.mjs builds it: a digest of
 // every process stage's settings, not of the Worker alone.
@@ -501,7 +504,10 @@ function estimateForPlan(executionPlan) {
     for (const durationSeconds of entry.sessionDurationsSeconds) {
       sessions.push({
         durationSeconds,
-        audioInputMaxSecondsPerUnit: entry.audioInputMaxSecondsPerUnit,
+        audioInputMaxSecondsPerUnit: Math.max(
+          entry.audioInputMaxSecondsPerUnit,
+          EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
+        ),
         audioOutputMaxSecondsPerUnit: entry.audioOutputMaxSecondsPerUnit,
         maxContextTextTokensPerSession: entry.maxContextTextTokensPerSession,
       });
@@ -510,12 +516,17 @@ function estimateForPlan(executionPlan) {
     extraQuotaUsdMicros += entry.geoQuotaUsdMicros;
   }
   if (executionPlan.readonlyProbe.mode === "separate_probe") {
-    sessions.push({
-      durationSeconds: executionPlan.readonlyProbe.durationSeconds,
-      audioInputMaxSecondsPerUnit: BASE_AUDIO_IN,
-      audioOutputMaxSecondsPerUnit: BASE_AUDIO_OUT,
-      maxContextTextTokensPerSession: BASE_TEXT_TOKENS,
-    });
+    for (let i = 0; i < executionPlan.readonlyProbe.sessions; i += 1) {
+      sessions.push({
+        durationSeconds: executionPlan.readonlyProbe.durationSeconds,
+        audioInputMaxSecondsPerUnit: Math.max(
+          BASE_AUDIO_IN,
+          EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
+        ),
+        audioOutputMaxSecondsPerUnit: BASE_AUDIO_OUT,
+        maxContextTextTokensPerSession: BASE_TEXT_TOKENS,
+      });
+    }
     ttsCharsTotal += executionPlan.readonlyProbe.ttsChars;
   }
   const est = estimateBoundedWorkloadBudget({
@@ -552,7 +563,7 @@ function sipControlFixture(
   const scope = run.scope;
   workerEnv ??= envFor(scope.provider);
   const resolvedProbeSessions =
-    probeSessions ?? (readonlyProbe === "separate_probe" ? 1 : 0);
+    probeSessions ?? (readonlyProbe === "separate_probe" ? 3 : 0);
   const cases =
     casePlans ??
     run.cases.map((caseId) =>
@@ -683,7 +694,7 @@ function assertOfflineEstimateOnly(result, label) {
 for (const profile of PINNED_PRICED_PROFILES) {
   const { provider } = profile;
   const isGemini = provider === "gemini_live";
-  const unitMicros = isGemini ? 43_440 : 190_000;
+  const unitMicros = isGemini ? 47_280 : 230_000;
 
   test(
     provider +
@@ -714,16 +725,17 @@ for (const profile of PINNED_PRICED_PROFILES) {
       };
 
       // The legacy entry prices R03 as 2 connections; the SIP plan prices R03
-      // as 3 (conversation + 2 reconnects) plus the probe.
+      // as 3 (conversation + 2 reconnects) plus the probe's connection and its
+      // two possible reconnects, each with a full minute of caller frames.
       const legacyPrice = isGemini ? 123_530 : 416_650;
-      const price = isGemini ? 210_410 : 796_651;
+      const price = isGemini ? 320_330 : 1_416_650;
       const base = checkBoth(
         prepareFor(profile, ["VA-R03"]),
         "readonly_probe_not_covered",
         "baseline two connections",
       );
-      assert.equal(base.bound.projectedSessions, 4);
-      assert.equal(base.bound.additionalSessionsRequired, 1);
+      assert.equal(base.bound.projectedSessions, 6);
+      assert.equal(base.bound.additionalSessionsRequired, 3);
       assert.equal(base.legacy.projectedSessions, 2);
       assert.equal(base.legacy.projectedUsdMicros, legacyPrice);
       assert.equal(base.bound.projectedUsdMicros, price);
@@ -908,8 +920,8 @@ for (const profile of PINNED_PRICED_PROFILES) {
       // Conversation + two proven reconnects + one confirmation connection.
       const b01Price = 23_850 + 4 * unitMicros + 6_400 + 50_000;
       const b01WithProbePrice = isGemini
-        ? 23_850 + 5 * unitMicros + 2 * 6_400 + 50_000
-        : 1_036_651;
+        ? 23_850 + 7 * unitMicros + 2 * 6_400 + 50_000
+        : 1_696_650;
       const b01Pair = prepareFor(profile, ["VA-B01"]);
 
       // Legacy entrypoints remain refused (budget_unverified).
@@ -980,7 +992,7 @@ for (const profile of PINNED_PRICED_PROFILES) {
         ),
         `${provider} B01 + covered separate L02 probe`,
       );
-      assert.equal(b01ProbeOk.projectedSessions, 5);
+      assert.equal(b01ProbeOk.projectedSessions, 7);
       assert.equal(b01ProbeOk.projectedUsdMicros, b01WithProbePrice);
 
       assertRefusedNeverAuthorized(
@@ -1120,10 +1132,12 @@ for (const profile of PINNED_PRICED_PROFILES) {
     () => {
       const r03Pair = prepareFor(profile, ["VA-R03"]);
       // Conversation + two proven reconnects (+ one probe connection).
-      const r03Price = isGemini ? 23_850 + 3 * unitMicros + 6_400 : 600_251;
+      // 172_091: the shared calculator's float rounding is 1 micro above the
+      // exact sum 23_850 + 3 * 47_280 + 6_400.
+      const r03Price = isGemini ? 172_091 : 720_250;
       const r03ProbePrice = isGemini
-        ? 23_850 + 4 * unitMicros + 2 * 6_400
-        : 796_651;
+        ? 23_850 + 6 * unitMicros + 2 * 6_400
+        : 1_416_650;
 
       // Valid standalone dual-tool VA-R03 synthetic estimate.
       const r03Ok = assertOfflineEstimateOnly(
@@ -1149,7 +1163,7 @@ for (const profile of PINNED_PRICED_PROFILES) {
         ),
         `${provider} R03 + covered separate L02 probe`,
       );
-      assert.equal(r03ProbeOk.projectedSessions, 4);
+      assert.equal(r03ProbeOk.projectedSessions, 6);
       assert.equal(r03ProbeOk.projectedUsdMicros, r03ProbePrice);
 
       // L02 single-tool probe cannot substitute for R03 dual tools.
@@ -1382,7 +1396,7 @@ for (const profile of PINNED_PRICED_PROFILES) {
     provider +
       " rejects under-reported duration, compute envelope, WAV clips, and role mismatches (Codex2 #4877 Finding 1)",
     () => {
-      const b01Cap = isGemini ? 254_009 : 840_249;
+      const b01Cap = isGemini ? 269_369 : 1_000_249;
       const b01ShortPair = prepareFor(profile, ["VA-B01"], b01Cap);
 
       // Original [60,60,60,60] refuses 1 micro-USD short.
@@ -1474,7 +1488,7 @@ for (const profile of PINNED_PRICED_PROFILES) {
       );
 
       // VA-R06 positive, 1 micro-USD short, [120,120,1,1,1], and swapped role [60,120,120,60,60].
-      const r06Price = isGemini ? 421_210 : 1_740_250;
+      const r06Price = isGemini ? 455_770 : 2_100_250;
       const r06Pair = prepareFor(profile, ["VA-R06"]);
       const r06Ok = assertOfflineEstimateOnly(
         preflightSipBudget(
@@ -1841,7 +1855,7 @@ for (const profile of PINNED_PRICED_PROFILES) {
 test("VA-R05 contract allows bounded OpenAI 7-session plan with WAV clip and refuses undercount or Gemini", () => {
   const [gemini, openai] = PINNED_PRICED_PROFILES;
   const oR05 = prepareFor(openai, ["VA-R05"]);
-  const r05Price = 1_550_250;
+  const r05Price = 1_870_250;
   const oR05Ok = assertOfflineEstimateOnly(
     preflightSipBudget(
       oR05.request,
@@ -1913,7 +1927,7 @@ test("protocol limits distinguish Gemini VA-R01 and VA-R05 from OpenAI inside pr
     ),
     "OpenAI VA-R01 synthetic estimate allowed",
   );
-  assert.equal(oR01Res.projectedUsdMicros, 600_251);
+  assert.equal(oR01Res.projectedUsdMicros, 720_250);
 
   const gR05 = prepareFor(gemini, ["VA-R05"]);
   assertRefusedNeverAuthorized(
@@ -1970,7 +1984,7 @@ test("preflightSipBudget enforces independent SIP controller binding and rejects
   assert.equal(noneResult.probeSessions, 0);
   assert.equal(noneResult.caseSessions, 3);
   assert.equal(noneResult.projectedSessions, 3);
-  assert.equal(noneResult.projectedUsdMicros, 160_570);
+  assert.equal(noneResult.projectedUsdMicros, 172_091);
   assert.equal(noneResult.sipSpecSha256, sipBudgetSpecSha256);
 
   // Missing sipControl.
@@ -2395,7 +2409,10 @@ test("scope.configSha256 is the three-stage readback digest and scope.corpusSha2
         readonlyProbe: "none",
         otherStages: {
           ...OTHER_STAGES,
-          asterisk: { ASTERISK_ROLE: "drifted" },
+          asterisk: {
+            ...OTHER_STAGES.asterisk,
+            "etc/pjsip.conf": "[spike-endpoint]\nallow=alaw\n",
+          },
         },
       }),
     ),
@@ -2484,6 +2501,249 @@ test("reconnects are priced at the Worker's proven bound of two, never 0 or 1", 
     const bounded = checkSipPlan(profile, ["VA-B01", "VA-R03"]);
     assert.equal(bounded.ok, true);
     assert.equal(bounded.projectedSessions, 7);
+  }
+});
+
+// The three process stages exactly as the formal readback reads them
+// (compose/isolated-wiring.mjs readSettings): the Worker's and API's
+// environments, and the PBX's files keyed `etc/<name>`.
+const RAW_STAGES = (workerEnv) => ({
+  api_db: {
+    POSTGRES_DB: "voice_audio",
+    DATABASE_URL: "postgresql://drts:pw@127.0.0.1:5432/voice_audio",
+    HOME: "/root",
+    PATH: "/usr/bin",
+  },
+  asterisk: {
+    "etc/ari.conf": "[media-spike]\ntype=user\npassword = hunter2\n",
+    "etc/pjsip.conf": "[spike-endpoint]\nallow=ulaw\n",
+  },
+  worker: { ...workerEnv, HOSTNAME: "worker-1", PATH: "/usr/bin" },
+});
+const RUN_UUID = "1a2b3c4d-1111-4222-8333-444455556666";
+async function formalDigest(raw) {
+  const resources = new Map([
+    ["api_db", { dbRunId: RUN_UUID }],
+    ["asterisk", {}],
+    ["worker", { pid: 1 }],
+  ]);
+  const observed = await createResourceReadback({
+    readSettings: async (_resource, { stage }) => raw[stage],
+  }).worker(resources.get("worker"), { resources });
+  return observed.configSha256;
+}
+// The de-identified form that digest is taken over.
+const DEIDENTIFIED_STAGES = (workerEnv) => ({
+  api_db: {
+    POSTGRES_DB: "voice_audio",
+    DATABASE_URL: "postgresql://<secret>@127.0.0.1:5432/voice_audio",
+  },
+  asterisk: {
+    "etc/ari.conf": "[media-spike]\ntype=user\npassword = <secret>\n",
+    "etc/pjsip.conf": "[spike-endpoint]\nallow=ulaw\n",
+  },
+  worker: { ...workerEnv },
+});
+
+async function checkFormalStages(
+  profile,
+  { stages, workerOverrides = {}, cases = ["VA-B01"] },
+) {
+  const env = envFor(profile.provider, workerOverrides);
+  const run = proposal();
+  run.cases = cases;
+  Object.assign(run.scope, profile, {
+    configSha256: await formalDigest(RAW_STAGES(env)),
+  });
+  const pair = fixture({ run });
+  const deidentified = stages ?? DEIDENTIFIED_STAGES(env);
+  return preflightSipBudget(
+    pair.request,
+    pair.control,
+    sipControlFixture(pair, {
+      readonlyProbe: "none",
+      workerEnv: deidentified.worker ?? env,
+      otherStages: {
+        api_db: deidentified.api_db,
+        asterisk: deidentified.asterisk,
+      },
+    }),
+  );
+}
+
+test("the three-stage settings are the formal readback's shape: etc/<file> keys, masks, no host names", async () => {
+  for (const profile of PINNED_PRICED_PROFILES) {
+    const ok = await checkFormalStages(profile, {});
+    assert.equal(ok.ok, true, `${profile.provider} ${ok.reason}`);
+    assert.equal(ok.liveAuthorized, false);
+
+    const env = envFor(profile.provider);
+    const refuse = async (label, change) => {
+      const stages = DEIDENTIFIED_STAGES(env);
+      change(stages);
+      const result = await checkFormalStages(profile, { stages });
+      assert.equal(result.ok, false, `${profile.provider} ${label}`);
+      assert.equal(result.liveAuthorized, false);
+      return result.reason;
+    };
+    // A drifted PBX file changes the digest the readback would take.
+    assert.equal(
+      await refuse("asterisk drift", (x) => {
+        x.asterisk["etc/pjsip.conf"] = "[spike-endpoint]\nallow=alaw\n";
+      }),
+      "sip_worker_config_digest_mismatch",
+    );
+    // An empty stage cannot be read back, and a self-filled one is not it.
+    for (const stage of ["api_db", "asterisk"]) {
+      assert.equal(
+        await refuse(`empty ${stage}`, (x) => {
+          x[stage] = {};
+        }),
+        "invalid_sip_controller_binding",
+      );
+    }
+    // Host names are dropped by the readback; a plan that keeps them is not
+    // in its form. Unmasked secrets and URL logins likewise.
+    assert.equal(
+      await refuse("host name kept", (x) => {
+        x.api_db.HOME = "/root";
+      }),
+      "invalid_sip_controller_binding",
+    );
+    assert.equal(
+      await refuse("raw secret line", (x) => {
+        x.asterisk["etc/ari.conf"] = "[m]\npassword = hunter2\n";
+      }),
+      "invalid_sip_controller_binding",
+    );
+    assert.equal(
+      await refuse("raw URL login", (x) => {
+        x.api_db.DATABASE_URL = "postgresql://drts:pw@127.0.0.1:5432/v";
+      }),
+      "invalid_sip_controller_binding",
+    );
+    // Env-style names are not the PBX's keys.
+    assert.equal(
+      await refuse("asterisk env-style key", (x) => {
+        x.asterisk = { ASTERISK_ROLE: "synthetic" };
+      }),
+      "invalid_sip_controller_binding",
+    );
+  }
+});
+
+test("a worker setting that redirects the provider is refused as the worker stage does", async () => {
+  for (const profile of PINNED_PRICED_PROFILES) {
+    for (const redirect of [
+      { VOICE_NATIVE_REALTIME_URL: "ws://127.0.0.1:18094" },
+      { VOICE_ISOLATED_SOMETHING: "1" },
+      { NODE_OPTIONS: "--require x" },
+      { VOICE_NATIVE_OBSERVER_PORT: "1" },
+    ]) {
+      const env = envFor(profile.provider, redirect);
+      const run = proposal();
+      run.cases = ["VA-B01"];
+      const raw = RAW_STAGES(env);
+      Object.assign(run.scope, profile, {
+        configSha256: await formalDigest(raw),
+      });
+      const pair = fixture({ run });
+      const deidentified = DEIDENTIFIED_STAGES(env);
+      const result = preflightSipBudget(
+        pair.request,
+        pair.control,
+        sipControlFixture(pair, {
+          readonlyProbe: "none",
+          workerEnv: env,
+          otherStages: {
+            api_db: deidentified.api_db,
+            asterisk: deidentified.asterisk,
+          },
+        }),
+      );
+      assert.equal(result.ok, false, JSON.stringify(redirect));
+      assert.equal(result.reason, "sip_worker_redirected");
+      assert.equal(result.liveAuthorized, false);
+    }
+  }
+});
+
+test("the L02 probe is priced for every connection it may open and a full minute of caller frames", () => {
+  for (const profile of PINNED_PRICED_PROFILES) {
+    const priced = (cases, probe) => {
+      const run = proposal();
+      run.cases = cases;
+      const env = envFor(profile.provider);
+      Object.assign(run.scope, profile, { configSha256: configDigest(env) });
+      const pair = fixture({ run });
+      return preflightSipBudget(
+        pair.request,
+        pair.control,
+        sipControlFixture(pair, {
+          readonlyProbe: probe ? "separate_probe" : "none",
+          coveredByControllerApproval: true,
+          workerEnv: env,
+        }),
+      );
+    };
+    // B01 (4) + one probe connection and its two reconnects = 7.
+    const withProbe = priced(["VA-B01"], true);
+    assert.equal(withProbe.ok, true, withProbe.reason);
+    assert.equal(withProbe.probeSessions, 3);
+    assert.equal(withProbe.projectedSessions, 7);
+    // B01 + R03 (7) + three probe connections = 10 > 8: the unbounded probe
+    // is refused instead of being priced as one connection.
+    const tooMany = priced(["VA-B01", "VA-R03"], true);
+    assert.equal(tooMany.ok, false);
+    assert.equal(tooMany.reason, "session_count_exceeds_envelope");
+    assert.equal(tooMany.projectedSessions, 10);
+    assert.equal(priced(["VA-B01", "VA-R03"], false).ok, true);
+
+    // A probe declared as one connection no longer matches the controller
+    // binding (the Worker may reconnect twice).
+    const run = proposal();
+    run.cases = ["VA-B01"];
+    const env = envFor(profile.provider);
+    Object.assign(run.scope, profile, { configSha256: configDigest(env) });
+    const pair = fixture({ run });
+    const base = sipControlFixture(pair, {
+      readonlyProbe: "separate_probe",
+      coveredByControllerApproval: true,
+      workerEnv: env,
+    });
+    const oneConnection = sipControlFixture(pair, {
+      readonlyProbe: "separate_probe",
+      coveredByControllerApproval: true,
+      workerEnv: env,
+      probeSessions: 1,
+    });
+    assert.notDeepEqual(base, oneConnection);
+    const refused = preflightSipBudget(
+      pair.request,
+      pair.control,
+      oneConnection,
+    );
+    assert.equal(refused.ok, false);
+    assert.equal(refused.liveAuthorized, false);
+
+    // Silence: every session carries up to 60 s of frames per 60 s unit
+    // (continuous SIP frames), not only the declared clips.
+    const r03 = priced(["VA-R03"], false);
+    const sessions = (inputSeconds) =>
+      Array.from({ length: 3 }, () => ({
+        durationSeconds: 60,
+        audioInputMaxSecondsPerUnit: inputSeconds,
+        audioOutputMaxSecondsPerUnit: BASE_AUDIO_OUT,
+        maxContextTextTokensPerSession: BASE_TEXT_TOKENS,
+      }));
+    const estimate = (inputSeconds) =>
+      estimateBoundedWorkloadBudget({
+        provider: profile.provider,
+        sessions: sessions(inputSeconds),
+        ttsCharsTotal: BASE_TTS_CHARS,
+      }).estimatedUsdMicros;
+    assert.equal(r03.projectedUsdMicros, estimate(60));
+    assert.ok(r03.projectedUsdMicros > estimate(20));
   }
 });
 

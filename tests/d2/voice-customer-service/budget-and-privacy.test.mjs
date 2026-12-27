@@ -545,3 +545,71 @@ test("estimateBoundedWorkloadBudget refuses OpenAI text tokens beyond the fixed-
     true,
   );
 });
+
+test("estimateBoundedWorkloadBudget prices only the locked conservative schedule (Codex2 #4877)", () => {
+  const session = (maxContextTextTokensPerSession) => ({
+    durationSeconds: 60,
+    audioInputMaxSecondsPerUnit: 20,
+    audioOutputMaxSecondsPerUnit: 30,
+    maxContextTextTokensPerSession,
+  });
+  const base =
+    CONSERVATIVE_PRICING_SCHEDULE.gemini_live_max_context_text_tokens_per_session;
+  const run = (provider, pricing, tokens = base) =>
+    estimateBoundedWorkloadBudget({
+      provider,
+      sessions: [session(tokens)],
+      ttsCharsTotal: 400,
+      ...(pricing ? { pricing } : {}),
+    });
+  for (const provider of ["gemini_live", "openai_realtime"]) {
+    assert.equal(run(provider).ok, true, provider);
+    assert.equal(run(provider, CONSERVATIVE_PRICING_SCHEDULE).ok, true);
+    // An identical copy is the same schedule.
+    assert.equal(run(provider, { ...CONSERVATIVE_PRICING_SCHEDULE }).ok, true);
+  }
+  // A raised text-token ceiling or a zeroed overhead moves the bound it checks.
+  for (const [provider, pricing, tokens] of [
+    [
+      "openai_realtime",
+      {
+        ...CONSERVATIVE_PRICING_SCHEDULE,
+        gemini_live_max_context_text_tokens_per_session: 1_200_000,
+      },
+      1_200_000,
+    ],
+    [
+      "openai_realtime",
+      {
+        ...CONSERVATIVE_PRICING_SCHEDULE,
+        openai_realtime_text_overhead_usd_per_session: 0,
+      },
+      base,
+    ],
+    [
+      "gemini_live",
+      {
+        ...CONSERVATIVE_PRICING_SCHEDULE,
+        gemini_live_audio_input_usd_per_million_tokens: 0.01,
+      },
+      base,
+    ],
+    ["gemini_live", { ...CONSERVATIVE_PRICING_SCHEDULE, extra: 1 }, base],
+  ]) {
+    const result = run(provider, pricing, tokens);
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, "budget_unverified");
+    assert.equal(result.detail_code, "pricing_schedule_not_locked");
+    assert.equal(result.liveAuthorized, false);
+  }
+  // The default stays the audited schedule, and the legacy path is unchanged.
+  assert.equal(run("openai_realtime", undefined, 1_200_000).ok, false);
+  assert.equal(
+    reserveRunBudget({
+      cases: ["VA-A01"],
+      provider: "gemini_live",
+      dry_run: true,
+    }).pricing_version,
+    CONSERVATIVE_PRICING_SCHEDULE.pricing_version,
+  );
+});

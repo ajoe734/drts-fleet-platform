@@ -306,6 +306,18 @@ function computeTtsUsd({ ttsCharsTotal, pricing }) {
   };
 }
 
+function pricingMatchesLockedSchedule(pricing) {
+  if (pricing === CONSERVATIVE_PRICING_SCHEDULE) return true;
+  if (!pricing || typeof pricing !== "object" || Array.isArray(pricing)) {
+    return false;
+  }
+  const keys = Object.keys(CONSERVATIVE_PRICING_SCHEDULE);
+  return (
+    Object.keys(pricing).length === keys.length &&
+    keys.every((key) => pricing[key] === CONSERVATIVE_PRICING_SCHEDULE[key])
+  );
+}
+
 /**
  * Pure offline workload cost estimator reusing the exact conservative pricing
  * formula without depending on the legacy 8-case list or reserveRunBudget's
@@ -341,6 +353,11 @@ export function estimateBoundedWorkloadBudget({
   }
   if (provider !== "gemini_live" && provider !== "openai_realtime") {
     return deny("budget_unverified", "unknown_provider_pricing");
+  }
+  // The bounded calculator prices only the audited conservative schedule. A
+  // caller-supplied rate or text-token ceiling would move the bound it checks.
+  if (!pricingMatchesLockedSchedule(pricing)) {
+    return deny("budget_unverified", "pricing_schedule_not_locked");
   }
   if (!Array.isArray(sessions) || sessions.length === 0) {
     return deny("budget_unverified", "invalid_session_list");

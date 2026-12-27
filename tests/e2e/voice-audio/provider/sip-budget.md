@@ -13,7 +13,7 @@
 | `pricingVersion`                  | `2026-12-12.conservative-upper-bound.v1`                                                                                                                 |
 | `pricingSha256`                   | `57ba28ce3b64635e391a806e048fee68faca402ee55ff41c73290da031a2817b`                                                                                       |
 | `sipBudgetSpecVersion` / `specId` | `3` / `voice-sip-budget-v3`                                                                                                                              |
-| `sipBudgetSpecSha256`             | `bdd67c2d27ceff5dcd50fe4a3ee313b74788624776b8de9225dd344d55af54c6`                                                                                       |
+| `sipBudgetSpecSha256`             | `3b4509bf328e334eae1aee9ef77f9fb66f89da46c730fe581237ca6530e3950f`                                                                                       |
 | `audioManifestSha256`             | `dfd34e4b01f642d9441a0149d9f45a5f3796662b36845c521100a8c69c9f8bff`                                                                                       |
 | `fixtureSha256`（凍結 86 案）     | `2001833b94e5261a6da3b3fdd8682c2d21356dee948f71dc9ebbb940d2664ec5`                                                                                       |
 | `PRICED_JOB_REGION`               | `us-central1`                                                                                                                                            |
@@ -258,3 +258,25 @@ timeout 60s node node_modules/prettier/bin/prettier.cjs --check tools/voice-d2-l
 4. **OpenAI 文字邊界**。`estimateBoundedWorkloadBudget` 直接收到 `provider="openai_realtime"` 時，`maxContextTextTokensPerSession` 超過 12000（或非正有限數）→ `budget_unverified`／`openai_text_tokens_exceed_fixed_overhead_range`；12000 以內仍以固定 US$0.05 計。未改 `reserveRunBudget`。
 
 新估價（雙模型，`readonlyProbe: none`，μUSD）：B01 254,010 / 840,250；R03 160,570 / 600,251；R06 421,210 / 1,740,250；OpenAI R05 1,550,250；B01＋R03 390,730 / 1,416,650。`liveAuthorized=false`、`livePasses=0`、`reservable=false`、每次 US$5、累計 US$20、8 條上限均不變。
+
+## Codex2 獨審退修（#4877，`265004b0d1`）五項修正
+
+> 本節取代前文中與下列五項衝突的數字與規則（含 L02 探測固定 1 條、輸入固定 20s、三階段設定僅限大寫環境變數）。
+
+1. **三階段設定採正式讀回形狀**。`workerConfig.otherStages.api_db` 與 `asterisk`、`workerConfig.env` 須為 `compose/resource-readback.mjs` 的去識別形式：非空；不含 `HOME`／`HOSTNAME`／`PATH`／`PWD`／`SHLVL`／`_`；名稱含 KEY／SECRET／PASSWORD／TOKEN／CREDENTIAL（`_USE_METADATA_TOKEN` 除外）者值只能是空字串或 `<secret>`；`password = x` 這類行與 URL 登入段已遮罩（再遮罩一次不得改變值）。`asterisk` 的鍵為 `etc/<檔名>`（`compose/isolated-wiring.mjs` `readSettings`），`api_db`／`worker` 的鍵為環境變數名。不合形狀 → `invalid_sip_controller_binding`；形狀合但漂移 → `sip_worker_config_digest_mismatch`。`VOICE_NATIVE_REALTIME_URL`、`VOICE_ISOLATED_*`、`VOICE_FAULT_*`、`NODE_OPTIONS` 等 `native-readonly.mjs` `redirectsIn` 所列轉向設定，以及觀察者 `VOICE_NATIVE_OBSERVER_KEY`／`_PORT`，與 `native-worker-stage.mjs` 一致 → `sip_worker_redirected`。
+2. **L02 探測計入重連**。探測（`VA-L02`，`search_service_knowledge`）沒有事前截斷，Worker 最多重連 2 次（`native-provider-recovery.ts`），故 `separate_probe` 以 3 條連線計價（`probe.sessions = probeSessions = 3`，各 60s），`readonlyProbePolicy.probeSessions = 3`、`composeReadonlyCanary.maxReconnects = 2`。宣告 1 條 → `invalid_sip_controller_binding`；B01＋R03＋探測 = 10 條 → `session_count_exceeds_envelope`（以前誤算 8 條通過）；B01＋探測 = 7 條仍可估；無探測的 B01＋R03（7 條）維持可估。
+3. **SIP 靜音計入輸入**。UA 在整通電話中持續送框（`scenario/ua_caller.py`、`sip-ua-spike/caller.py`），Worker 轉給 provider，所以每個 60 秒單位的輸入以 60s 計（`max(宣告, 60)`），不再只計 WAV 的 20s；探測同。套用所有案例，不另設未證明上界的路徑。
+4. **新計算器鎖定費率**。`estimateBoundedWorkloadBudget` 只接受與 `CONSERVATIVE_PRICING_SCHEDULE` 逐欄相同的 `pricing`；任何自訂費率、提高的 `gemini_live_max_context_text_tokens_per_session` 或歸零的 OpenAI 文字固定費 → `budget_unverified`／`pricing_schedule_not_locked`。`reserveRunBudget` 未改。
+5. **同 SHA 證據重產**：`sipBudgetSpecSha256 = 3b4509bf…950f`，`classification-86.json`、`verification-summary.json`、`checksums.sha256` 依此 SHA 重產。
+
+新估價（雙模型，μUSD；括號為連線數）：
+
+| 案例               |                       Gemini 無探測 |                           Gemini＋L02 探測 |  OpenAI 無探測 | OpenAI＋L02 探測 |
+| ------------------ | ----------------------------------: | -----------------------------------------: | -------------: | ---------------: |
+| `VA-B01`           |                        269,370（4） |                               417,610（7） | 1,000,250（4） |   1,696,650（7） |
+| `VA-R03`           |                        172,091（3） |                               320,330（6） |   720,250（3） |   1,416,650（6） |
+| `VA-R06`           |                        455,770（6） | 拒絕 `session_count_exceeds_envelope`（9） | 2,100,250（6） |        拒絕（9） |
+| OpenAI `VA-R05`    | 拒絕 `provider_responses_not_named` |                                       拒絕 | 1,870,250（8） |       拒絕（11） |
+| `VA-B01`＋`VA-R03` |                        417,610（7） |                                 拒絕（10） | 1,696,650（7） |       拒絕（10） |
+
+`liveAuthorized=false`、`livePasses=0`、`reservable=false`、每次 US$5、累計 US$20、8 條上限不變。

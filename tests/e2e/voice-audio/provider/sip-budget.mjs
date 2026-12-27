@@ -36,6 +36,7 @@ import {
 } from "../evidence/format.mjs";
 import { verifyArtifactBytes } from "../evidence/store.mjs";
 import { loadCaseMap } from "../case-map/case-map.mjs";
+import { OBSERVER_ENV, redirectsIn } from "../compose/native-readonly.mjs";
 import { buildSmokePlan } from "../compose/smoke-plan.mjs";
 import {
   PINNED_PRICED_PROFILES,
@@ -66,6 +67,8 @@ import {
 import { PREPARED_CASE_IDS } from "../../../../tools/voice-d2-live-provider/prepared-case-requirements.mjs";
 
 const CONFIRMATION_INPUT_MAX_SECONDS = 8; // native-voice-route.ts:262
+// One connection and the Worker's two reconnects (maxReconnectsPerCall).
+const SIP_PROBE_PRICED_SESSIONS = 3;
 const SIP_BUDGET_TASK_ID = "VOICE-E2E-LIVE-PROVIDER-001-DEV-7";
 const TOTAL_CAP_USD_MICROS = 20_000_000;
 const PER_RUN_CAP_USD_MICROS = Math.round(MAX_DISPATCH_BUDGET_USD * 1_000_000);
@@ -496,7 +499,10 @@ export const SIP_BUDGET_SPEC = deepFreeze({
     sourceTaskId: "VOICE-E2E-COMPOSE-001-DEV-33",
     countsAsCatalogueCase: false,
     reusesCaseConnection: false,
-    probeSessions: 1,
+    // One connection plus the Worker's two reconnects (native-provider-recovery
+    // maxReconnectsPerCall): the probe has no pre-call truncation, so every
+    // connection it may open is priced at the full session length.
+    probeSessions: 3,
     probeSessionMaxSeconds: EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
     probeTtsAllowanceCases: 1,
     pricesComputeTwice: false,
@@ -544,7 +550,8 @@ export const SIP_BUDGET_SPEC = deepFreeze({
       canaryTurnId: "utt_l02_02",
       expectedTool: "search_service_knowledge",
       sessions: 1,
-      maxReconnects: 0,
+      maxReconnects: 2,
+      pricedProbeSessions: 3,
       satisfiesVaL02: false,
       satisfiesVaR03: false,
       bookAndDispatchBlocked: true,
@@ -1042,35 +1049,69 @@ const bookingReceiptReuseShape = shape({
   step3AdditionalUsdMicros: nat,
 });
 
-// Same de-identified form as compose/resource-readback.mjs `stableSettings`:
-// a secret-named setting is only ever `<secret>` (or empty), never a value.
+// Same de-identified form as compose/resource-readback.mjs `stableSettings`
+// (resource-readback.mjs:50-55,106-128,244-257): the stage's settings as the
+// readback reads them, non-empty, without the host's own names, a secret-named
+// value only `<secret>` (or empty), secret lines and URL logins masked. A
+// value the readback would still change is not the digested form.
 const SECRET_SETTING_NAME = /KEY|SECRET|PASSWORD|TOKEN|CREDENTIAL/iu;
-const settingsRecord = (maxKeys) => (value, path) => {
-  check(
-    value !== null && typeof value === "object" && !Array.isArray(value),
-    path,
-    "invalid_worker_env",
-  );
-  const keys = Object.keys(value);
-  check(keys.length <= maxKeys, path, "invalid_worker_env");
-  for (const key of keys) {
-    check(/^[A-Z][A-Z0-9_]{0,63}$/u.test(key), path, "invalid_worker_env");
+const SECRET_SETTING_LINE =
+  /^([ \t]*\w*(?:key|secret|password|token|credential)\w*[ \t]*=>?[ \t]*)\S.*$/gimu;
+const URL_LOGIN_SETTING = /(:\/\/)[^/@\s"]+@/gu;
+const HOST_SETTING_NAMES = new Set([
+  "HOME",
+  "HOSTNAME",
+  "PATH",
+  "PWD",
+  "SHLVL",
+  "_",
+]);
+const settingsRecord =
+  (maxKeys, keyPattern, maxValueLength) => (value, path) => {
     check(
-      typeof value[key] === "string" && value[key].length <= 500,
+      value !== null && typeof value === "object" && !Array.isArray(value),
       path,
       "invalid_worker_env",
     );
-    if (SECRET_SETTING_NAME.test(key) && !key.endsWith("_USE_METADATA_TOKEN")) {
+    const keys = Object.keys(value);
+    check(
+      keys.length >= 1 && keys.length <= maxKeys,
+      path,
+      "invalid_worker_env",
+    );
+    for (const key of keys) {
       check(
-        value[key] === "" || value[key] === "<secret>",
+        keyPattern.test(key) && !HOST_SETTING_NAMES.has(key),
+        path,
+        "invalid_worker_env",
+      );
+      const text = value[key];
+      check(
+        typeof text === "string" && text.length <= maxValueLength,
+        path,
+        "invalid_worker_env",
+      );
+      if (
+        SECRET_SETTING_NAME.test(key) &&
+        !key.endsWith("_USE_METADATA_TOKEN")
+      ) {
+        check(text === "" || text === "<secret>", path, "invalid_worker_env");
+      }
+      check(
+        text
+          .replace(SECRET_SETTING_LINE, "$1<secret>")
+          .replace(URL_LOGIN_SETTING, "$1<secret>@") === text,
         path,
         "invalid_worker_env",
       );
     }
-  }
-};
-const workerEnvRecord = settingsRecord(32);
-const otherStageSettingsRecord = settingsRecord(256);
+  };
+const ENV_SETTING_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/u;
+// compose/isolated-wiring.mjs readSettings keys the PBX's files `etc/<name>`.
+const PBX_SETTING_NAME = /^etc\/[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
+const workerEnvRecord = settingsRecord(256, ENV_SETTING_NAME, 4000);
+const apiDbSettingsRecord = settingsRecord(256, ENV_SETTING_NAME, 4000);
+const asteriskSettingsRecord = settingsRecord(64, PBX_SETTING_NAME, 100_000);
 
 // Digest of the whole corpus as compose/resource-readback.mjs `corpusSha256`
 // computes it: the manifest, with every recording's digest taken from the
@@ -1149,6 +1190,14 @@ const KNOWN_AFTER_CONNECTING = Object.freeze({
   gemini_live: "protocol",
 });
 function workerRuntimeProblem(workerResolvers, scope, env) {
+  // Settings that put a double, a proxy or other code between main() and the
+  // provider (native-worker-stage.mjs checkSettings): the stage refuses them.
+  if (
+    redirectsIn(env).length > 0 ||
+    Object.values(OBSERVER_ENV).some((name) => Object.hasOwn(env, name))
+  ) {
+    return "sip_worker_redirected";
+  }
   if (!workerResolvers) return "sip_worker_resolver_unavailable";
   let result;
   try {
@@ -1293,13 +1342,13 @@ const sipExecutionPlanShape = shape({
   workerConfig: shape({
     env: workerEnvRecord,
     otherStages: shape({
-      api_db: otherStageSettingsRecord,
-      asterisk: otherStageSettingsRecord,
+      api_db: apiDbSettingsRecord,
+      asterisk: asteriskSettingsRecord,
     }),
   }),
   readonlyProbe: shape({
     mode: oneOf("none", "separate_probe"),
-    sessions: integer(0, 1),
+    sessions: integer(0, SIP_PROBE_PRICED_SESSIONS),
     durationSeconds: integer(
       0,
       EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
@@ -1331,7 +1380,7 @@ const sipBindingReceiptShape = shape({
   protocol: nonEmptyString,
   region: nonEmptyString,
   readonlyProbe: oneOf("none", "separate_probe"),
-  probeSessions: integer(0, 1),
+  probeSessions: integer(0, SIP_PROBE_PRICED_SESSIONS),
   declaredCaseSessions: integer(1, 16),
   declaredTotalSessions: integer(1, 16),
   declaredEstimatedUsdMicros: positive,
@@ -1811,9 +1860,9 @@ function verifySipControlBinding(request, control, sipControl) {
     probe.expectedTool === null;
   const validSeparate =
     readonlyProbe === "separate_probe" &&
-    probeSessions === 1 &&
+    probeSessions === SIP_PROBE_PRICED_SESSIONS &&
     probe.mode === "separate_probe" &&
-    probe.sessions === 1 &&
+    probe.sessions === SIP_PROBE_PRICED_SESSIONS &&
     probe.durationSeconds ===
       EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds &&
     probe.ttsChars ===
@@ -2266,7 +2315,13 @@ function evaluateIndependentSipPlan(request, governance, binding, deps) {
     for (const durationSeconds of entry.sessionDurationsSeconds) {
       caseSessionsList.push({
         durationSeconds,
-        audioInputMaxSecondsPerUnit: entry.audioInputMaxSecondsPerUnit,
+        // Continuous SIP frames (silence included) reach the provider for the
+        // whole session, so each 60 s unit carries up to 60 s of input, not
+        // only the declared clips.
+        audioInputMaxSecondsPerUnit: Math.max(
+          entry.audioInputMaxSecondsPerUnit,
+          EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
+        ),
         audioOutputMaxSecondsPerUnit: entry.audioOutputMaxSecondsPerUnit,
         maxContextTextTokensPerSession: entry.maxContextTextTokensPerSession,
       });
@@ -2328,12 +2383,17 @@ function evaluateIndependentSipPlan(request, governance, binding, deps) {
     readonlyProbe === "separate_probe"
       ? [
           ...caseSessionsList,
-          {
+          ...Array.from({ length: probe.sessions }, () => ({
             durationSeconds: probe.durationSeconds,
-            audioInputMaxSecondsPerUnit: baseAudioIn,
+            // The SIP caller keeps sending frames (silence included) for the
+            // whole call, and the Worker forwards them.
+            audioInputMaxSecondsPerUnit: Math.max(
+              baseAudioIn,
+              EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
+            ),
             audioOutputMaxSecondsPerUnit: baseAudioOut,
             maxContextTextTokensPerSession: baseTextTokens,
-          },
+          })),
         ]
       : caseSessionsList;
 
@@ -2414,9 +2474,9 @@ function evaluateIndependentSipPlan(request, governance, binding, deps) {
       sipBindingSha256: binding.sipBindingSha256,
       readonlyProbe,
       caseSessions: actualCaseSessions,
-      probeSessions: 1,
+      probeSessions,
       projectedSessions: actualTotalSessions,
-      additionalSessionsRequired: 1,
+      additionalSessionsRequired: probeSessions,
       caseOnlyUsdMicros,
       projectedUsdMicros,
       shortfallUsdMicros: 0,
