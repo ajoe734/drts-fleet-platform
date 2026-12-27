@@ -1,26 +1,26 @@
 # SIP/WAV 逐案連線、費用估算與獨立控制端綁定（DEV-7）
 
-- Task ID：`VOICE-E2E-LIVE-PROVIDER-001-DEV-7`（隸屬 `VOICE-E2E-LIVE-PROVIDER-001`，PR #4877）
-- 前版候選 SHA：`caa6c01274941693dd3dffc56febc2c5b64b19b1`（前一輪 `67c5e6facb23b57fc1af7c18f98a4042d0bb187e`；原 base `f2f0aba19d0e6f01e0cee2dd779f784b05de7087`，含 DEV-8 #4784 `1b686dfa95` 與 DEV-33 #4810 `f2f0aba19d`）
-- 本輪同步 `origin/dev` SHA：`e34c5dea8b14ea51a75e11589f961c999126e9e4`（一般 merge，未 rebase/force push）
+- Task ID：`VOICE-E2E-LIVE-PROVIDER-001-DEV-7`（隸屬 `VOICE-E2E-LIVE-PROVIDER-001`，PR #4896；歷史 PR #4877）
+- 前版候選 SHA：`7c704332f16533a2f4024aac81d9992e481a01ba`（歷史候選鏈：`022baef191` → `caa6c01274` → `67c5e6facb`；原 base `f2f0aba19d0e6f01e0cee2dd779f784b05de7087`，含 DEV-8 #4784 `1b686dfa95` 與 DEV-33 #4810 `f2f0aba19d`）
+- 實際 merge base：`3aaaba02886fb83bc7feb0f2e30154ec029ee3f6`；審查／本輪觀測 `origin/dev` SHA：`15a2f4e13d84276e4d57f4c9fd4dd2e6df740e80`（`fecec26010` 非本候選祖先，不再列為 base）
 - 歷史基準重現：`1d64278b5fc468c780f3dc73cfb4b2d80472cbc7`（原 `preflightProvider` 雙模型各 77 案 D2 僅 7 案可估價、smoke 15 案僅 `VA-R06`）
 - 執行環境：開發 VM，離線 Node，合成控制端 fixture。**無真 provider、無付費、無預留、無部署、無外撥、無真人或正式資料；所有結果皆為 `liveAuthorized: false`、`livePasses: 0`、`reservable: false`，不得報為 D2 live 或 D3。**
 
 ## 鎖定版本與不可變邊界
 
-| 項目                              | 鎖定值                                                                                                                                                                             |
-| --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `pricingVersion`                  | `2026-12-12.conservative-upper-bound.v1`                                                                                                                                           |
-| `pricingSha256`                   | `57ba28ce3b64635e391a806e048fee68faca402ee55ff41c73290da031a2817b`                                                                                                                 |
-| `sipBudgetSpecVersion` / `specId` | `4` / `voice-sip-budget-v4`                                                                                                                                                        |
-| `sipBudgetSpecSha256`             | `bf768e0c6ac8d30ea58a05453b69c50c6ff2a683e764e80783ffdefd75a797f2`                                                                                                                 |
-| `audioManifestSha256`             | `dfd34e4b01f642d9441a0149d9f45a5f3796662b36845c521100a8c69c9f8bff`                                                                                                                 |
-| `fixtureSha256`（凍結 86 案）     | `2001833b94e5261a6da3b3fdd8682c2d21356dee948f71dc9ebbb940d2664ec5`                                                                                                                 |
-| `PRICED_JOB_REGION`               | `us-central1`                                                                                                                                                                      |
-| 鎖定 profile                      | `gemini_live` / `gemini-live-2.5-flash-native-audio` / `v1beta1` / `us-central1`；`openai_realtime` / `gpt-realtime` / `ga` / `us-central1`                                        |
-| 單次上限 / 累計上限 / 連線上限    | US$5（`5,000,000 μUSD`） / US$20（`20,000,000 μUSD`） / 8 條（`maxTotalProviderSessions = 8`）                                                                                     |
-| 運算與語音包絡                    | Cloud Run Job 900s × 1 vCPU × 1 GiB（`23,850 μUSD`）；單一單位輸入 20s / SIP 輸出 60s（整段連線，不採 30s）；TTS 400 字元/案（`6,400 μUSD`）；標準連線 60s；`VA-R06` 兩段對話 120s |
-| 舊計算器 2,040 筆雜湊             | `2040 20f4a3e8a7a2849797b902531c77e5209f84ef415e4af83c955e4b19237bab2e`（重構後完全一致）                                                                                          |
+| 項目                              | 鎖定值                                                                                                                                                                                                                            |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pricingVersion`                  | `2026-12-12.conservative-upper-bound.v1`                                                                                                                                                                                          |
+| `pricingSha256`                   | `57ba28ce3b64635e391a806e048fee68faca402ee55ff41c73290da031a2817b`                                                                                                                                                                |
+| `sipBudgetSpecVersion` / `specId` | `4` / `voice-sip-budget-v4`                                                                                                                                                                                                       |
+| `sipBudgetSpecSha256`             | `bf768e0c6ac8d30ea58a05453b69c50c6ff2a683e764e80783ffdefd75a797f2`                                                                                                                                                                |
+| `audioManifestSha256`             | `dfd34e4b01f642d9441a0149d9f45a5f3796662b36845c521100a8c69c9f8bff`                                                                                                                                                                |
+| `fixtureSha256`（凍結 86 案）     | `2001833b94e5261a6da3b3fdd8682c2d21356dee948f71dc9ebbb940d2664ec5`                                                                                                                                                                |
+| `PRICED_JOB_REGION`               | `us-central1`                                                                                                                                                                                                                     |
+| 鎖定 profile                      | `gemini_live` / `gemini-live-2.5-flash-native-audio` / `v1beta1` / `us-central1`；`openai_realtime` / `gpt-realtime` / `ga` / `us-central1`                                                                                       |
+| 單次上限 / 累計上限 / 連線上限    | US$5（`5,000,000 μUSD`） / US$20（`20,000,000 μUSD`） / 8 條（`maxTotalProviderSessions = 8`）                                                                                                                                    |
+| 運算與語音包絡                    | Cloud Run Job 900s × 1 vCPU × 1 GiB（`23,850 μUSD`）；SIP 單一單位輸入 60s / 輸出 60s（整段連線地板，不採舊 20s 輸入／30s 輸出；舊參考計算維持原 20s/30s）；TTS 400 字元/案（`6,400 μUSD`）；標準連線 60s；`VA-R06` 兩段對話 120s |
+| 舊計算器 2,040 筆雜湊             | `2040 20f4a3e8a7a2849797b902531c77e5209f84ef415e4af83c955e4b19237bab2e`（重構後完全一致）                                                                                                                                         |
 
 - 不修改 `cases-86.json`、#3885/#4072 分母、#3752 run 輸入與原八案授權範圍、或 `preflightProvider` / `preflightApprovedD2` / `inspectSipWithReadonlyProbe` 既有放行與拒絕行為（對 `VA-A01`、`VA-B06`、`VA-B01`、`VA-C07`、`VA-G08`、`VA-G11` 等維持拒絕）。
 - `tools/voice-d2-live-provider/budget-and-privacy.mjs` 抽取共用純函式 `computeJobComputeUsd`、`computeProviderUnitUsd`、`computeTtsUsd` 並新增 `estimateBoundedWorkloadBudget`（共用 `roundUsd = Math.ceil(amount * 1e6) / 1e6`，不改 `reserveRunBudget` 行為）。
@@ -269,6 +269,8 @@ timeout 60s node node_modules/prettier/bin/prettier.cjs --check tools/voice-d2-l
 4. **新計算器鎖定費率**。`estimateBoundedWorkloadBudget` 只接受與 `CONSERVATIVE_PRICING_SCHEDULE` 逐欄相同的 `pricing`；任何自訂費率、提高的 `gemini_live_max_context_text_tokens_per_session` 或歸零的 OpenAI 文字固定費 → `budget_unverified`／`pricing_schedule_not_locked`。`reserveRunBudget` 未改。
 5. **同 SHA 證據重產**：`sipBudgetSpecSha256 = e9371736…cb0a`，`classification-86.json`、`verification-summary.json`、`checksums.sha256` 依此 SHA 重產。
 
+> **歷史參考（已由後續輪次取代）**：下表為 Round 6（`265004b0d1`）依當時 30s 輸出計算的歷史數字，僅供溯源對照；自 Round 7 實施 60s 輸出地板後不再有效。現行 `voice-sip-budget-v4` 有效金額請見文末「Round 12」。
+
 新估價（雙模型，μUSD；括號為連線數）：
 
 | 案例               |                       Gemini 無探測 |                           Gemini＋L02 探測 |  OpenAI 無探測 | OpenAI＋L02 探測 |
@@ -310,3 +312,43 @@ Owner reassigned from `Gemini2` to `Gemini`; branch `gemini/voice-e2e-live-provi
 - 新 `sipBudgetSpecSha256 = bf768e0c6ac8d30ea58a05453b69c50c6ff2a683e764e80783ffdefd75a797f2`（`version: 4`, `specId: "voice-sip-budget-v4"`）。
 - `referenceBreakdown.sipOutputBound` 更新為 `requires_plan_bound_output_proof`；舊參考輸出秒數維持原 `30s`。
 - `liveAuthorized=false`、`livePasses=0`、`reservable=false`、每次 US$5、累計 US$20、8 連線上限及舊 `preflightProvider` / `reserveRunBudget`（2,040 筆雜湊）不變。
+
+## Round 12（Codex2 獨審 #4896，7c704332f1 → 本輪）
+
+本輪僅修正同版離線估價證據、文件與 base／PR 資訊，不修改任何程式碼、Worker、舊預檢、60s 輸入／輸出地板或授權狀態。
+
+| Finding／驗收項                                        | 原始碼依據與修改位置                                                                                                                                                                                             | 舊版重現（`7c704332f1`） → 修正版結果                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | 證據與限制                                                                                                                                                                                                                                                                                                                                                  |
+| ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| F1（前輪 Round 11）：OpenAI 格式與轉錄角色             | `sip-budget.mjs`（spec v4）、`preflight-sip-budget.test.mjs`（未修改）                                                                                                                                           | Codex2 於 `7c704332f1` 複驗通過：OpenAI `audio/pcmu` 160 B/pkt 6 條 `2,136,650 μUSD`；3000×960 B（2160s）申報 60s 拒 `budget_unverified`，申報 360s 拒 `readonly_probe_over_ceiling`（`9,336,650 μUSD`）；轉錄角色及 Gemini PCM 通過                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | 本輪未改動任何 JS/TS 程式與測試，保留 `liveAuthorized=false`、`reservable=false`                                                                                                                                                                                                                                                                            |
+| F2：同版估價證據與 base／PR 資訊不一致（驗收 1、2、4） | `sip-budget.mjs:2232–2240,2615–2642,2702–2738`、`preflight-sip-budget.test.mjs`、`sip-budget.md`、`.local/voice-e2e-live-provider-001-dev-7/{verification-summary.json,classification-86.json,checksums.sha256}` | 原 `verification-summary.json`（SHA-256 `0714b67c20948f65c5a7c0db2c59bbada1e23d417ee5b52d6c8e2f92aedac315`）:43–44,49 仍留存 Round 6 的 30s 輸出舊值：將摘要金額設為上限後，Gemini 無探測 `172,091` → 實需 `206,650`（差 `34,559`，拒 `budget_exhausted`）、Gemini+L02 `320,330` → 實需 `389,450`（差 `69,120`，拒 `readonly_probe_over_ceiling`）、OpenAI 無探測 `720,250` → 實需 `1,080,250`（差 `360,000`，拒 `budget_exhausted`）、OpenAI+L02 `2,136,650` 正常 → 修正版直接由 `preflightSipBudget` 真實結果產生 `verification-summary.json` 全部合成估價，四組 R03 與全部可估合成案例在摘要金額通過、少 `1 μUSD` 被拒；區分 `mergeBaseSha`（`3aaaba02886fb83bc7feb0f2e30154ec029ee3f6`）與 `observedOriginDevSha`（`15a2f4e13d84276e4d57f4c9fd4dd2e6df740e80`），移除非祖先 `fecec26010`，PR 更新為 `#4896`（保留歷史 `#4877`） | `.local/voice-e2e-live-provider-001-dev-7/pre-fix-probe-7c704332f1.txt`（完整檔案 SHA-256 `1ab334ad0bf8ddc26ac8fc93cd8356efd0fb70e6d79e2666895f3a59ac02bc90`；前 4 行非 TAP SHA-256 `bc793a4c1e1c3b88efb2aefd372c0ded0e8ac7bbbfd5538347aa862ea62aac31`）、`post-fix-probe-round12.txt`、`round12-note.txt`；無真 provider、無付費、無部署、非 D2 live 或 D3 |
+
+### v4 有效合成估算表（`voice-sip-budget-v4`，60s 輸入／60s 輸出地板，由 `preflightSipBudget` 實算）
+
+| 案例                                     |                                   Gemini 無探測 |                           Gemini＋核准 L02 探測 |           OpenAI 無探測 |                       OpenAI＋核准 L02 探測 |
+| ---------------------------------------- | ----------------------------------------------: | ----------------------------------------------: | ----------------------: | ------------------------------------------: |
+| `VA-B01`                                 |                                    315,450（4） |                                    498,250（7） |          1,480,250（4） |                              2,536,650（7） |
+| `VA-R03`                                 |                                    206,650（3） |                                    389,450（6） |          1,080,250（3） |                              2,136,650（6） |
+| `VA-R06`                                 |                           559,450（6，9 units） |      拒絕 `session_count_exceeds_envelope`（9） | 3,180,250（6，9 units） |  拒絕 `session_count_exceeds_envelope`（9） |
+| `VA-R05`                                 |             拒絕 `provider_responses_not_named` |             拒絕 `provider_responses_not_named` |          2,830,251（8） | 拒絕 `session_count_exceeds_envelope`（11） |
+| `VA-R01`                                 | 拒絕 `provider_protocol_has_no_arguments_delta` | 拒絕 `provider_protocol_has_no_arguments_delta` |          1,080,250（3） |                              2,136,650（6） |
+| `VA-A02` / `VA-A04` / `VA-A05`（各單案） |                                    206,650（3） |                                    389,450（6） |          1,080,250（3） |                              2,136,650（6） |
+| `VA-B01`＋`VA-R03`                       |                                    498,250（7） |     拒絕 `session_count_exceeds_envelope`（10） |          2,536,650（7） | 拒絕 `session_count_exceeds_envelope`（10） |
+
+- 另記 OpenAI `VA-R03`＋核准 `VA-L02` 探測（3000×960 B `audio/pcmu` = 360s/條，總計 2160s）：申報 60s 拒 `budget_unverified`；申報 360s 拒 `readonly_probe_over_ceiling`（實算 `9,336,650 μUSD`，shortfall `4,336,650 μUSD`）。
+- 上表每一可估項在精確上限（`cap = uUsd`）皆回 `ok: true`、`reason: null`、`formalUpperBoundVerified: false`、`liveAuthorized: false`、`reservable: false`；在 `cap - 1 μUSD` 皆拒（無探測回 `budget_exhausted`，含核准 L02 探測回 `readonly_probe_over_ceiling`，`shortfallUsdMicros: 1`）。
+
+### 鎖定 v4 版本與未變動檔案檢核雜湊
+
+- `specVersion`: `4` / `specId`: `voice-sip-budget-v4` / `sipBudgetSpecSha256`: `bf768e0c6ac8d30ea58a05453b69c50c6ff2a683e764e80783ffdefd75a797f2`
+- `pricingVersion`: `2026-12-12.conservative-upper-bound.v1` / `pricingSha256`: `57ba28ce3b64635e391a806e048fee68faca402ee55ff41c73290da031a2817b`
+- `audioManifestSha256`: `dfd34e4b01f642d9441a0149d9f45a5f3796662b36845c521100a8c69c9f8bff`
+- `fixtureSha256`: `2001833b94e5261a6da3b3fdd8682c2d21356dee948f71dc9ebbb940d2664ec5`
+- 舊計算器 2,040 筆雜湊：`2040 20f4a3e8a7a2849797b902531c77e5209f84ef415e4af83c955e4b19237bab2e`
+- 未修改之 6 個程式／測試檔 SHA-256（與 `verification-summary.json.files` 一致）：
+  - `tools/voice-d2-live-provider/budget-and-privacy.mjs`: `8946e2c9085037a16a28780dfd2a5f1351fa6de19f22473d6eaa922a2a8447e4`
+  - `tests/d2/voice-customer-service/budget-and-privacy.test.mjs`: `57e8ffe4e3499a6e7e658d37a1a8b81fd247f4dde7a467309cb3e6fb0c781e04`
+  - `tests/e2e/voice-audio/provider/preflight.mjs`: `1b845500e3000146c055386dbbd86f20d10e9984ff1d849d3352438386509c89`
+  - `tests/e2e/voice-audio/provider/sip-budget.mjs`: `75c7c4d70f8601460c6d20af723bedfac2f19b947ce6f28d7b9dcd4ae4f8c859`
+  - `tests/e2e/voice-audio/provider/sip-budget.test.mjs`: `6c229a44ac2b2ea39252bcdcf7e9e56ef7372caf5b423f34190b8514f593f38b`
+  - `tests/e2e/voice-audio/provider/preflight-sip-budget.test.mjs`: `112be8902ce2bb8682bada23f8012a45a7c0e6b084adb79f64d2b496ed44eda5`
+- 最終提交 SHA、`sip-budget.md` 及全部 `.local/voice-e2e-live-provider-001-dev-7/` 產物 SHA-256 於 commit 後寫入 `.local/voice-e2e-live-provider-001-dev-7/verification-summary.json` 與 `checksums.sha256`（避免循環自雜湊）。
