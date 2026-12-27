@@ -9,6 +9,7 @@
 // through the shared estimateBoundedWorkloadBudget formula.
 //
 // Nothing here issues an approval, a hold, or live credit.
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { preflightApprovedD2 } from "../ci/d2-approval.mjs";
 import {
@@ -1209,29 +1210,79 @@ const KNOWN_AFTER_CONNECTING = Object.freeze({
   openai_realtime: "region",
   gemini_live: "protocol",
 });
-// A hard per-session output ceiling the Worker itself enforces. There is no
-// such cap in the Worker today, so the default resolver proves nothing; a
-// resolver (code, injected through deps) must read the cap back from the
-// stage settings. Request data can never supply it.
-function outputBoundFrom(deps, scope, env) {
-  const resolve = deps?.outputBoundResolver;
-  if (typeof resolve !== "function") return null;
-  let bound;
-  try {
-    bound = resolve(scope.provider, scope, { ...env });
-  } catch {
+// Provider output is not truncated by the Worker, so the only provable bound
+// is the controller-bound synthetic output plan: one entry per priced
+// connection, naming the model's output format, chunk size, chunk count, fill
+// byte and the SHA-256 of the stream. The verifier regenerates each stream,
+// recounts bytes and digest, and derives seconds from the model's own format.
+// A callback, a constant or request data can never supply a bound.
+const PROVIDER_OUTPUT_FORMATS = Object.freeze({
+  openai_realtime: Object.freeze({
+    id: "openai_pcm16_24000",
+    bytesPerSecond: 48000,
+  }),
+  gemini_live: Object.freeze({
+    id: "gemini_pcm16_24000",
+    bytesPerSecond: 48000,
+  }),
+});
+const PROVIDER_OUTPUT_MAX_SECONDS = 600;
+const PROBE_OUTPUT_CASE_ID = "VA-L02";
+function synthesizeOutputConnection(conn, provider) {
+  const format = PROVIDER_OUTPUT_FORMATS[provider];
+  if (!format || conn.format !== format.id) return null;
+  if (conn.chunkBytes % 2 !== 0) return null;
+  const totalBytes = conn.chunkBytes * conn.chunkCount;
+  if (totalBytes > PROVIDER_OUTPUT_MAX_SECONDS * format.bytesPerSecond) {
     return null;
   }
-  const sec = bound?.maxOutputSecondsPerSession;
+  const chunk = Buffer.alloc(conn.chunkBytes, conn.fillByte);
+  const hash = createHash("sha256");
+  let bytes = 0;
+  let chunks = 0;
+  for (let i = 0; i < conn.chunkCount; i += 1) {
+    hash.update(chunk);
+    bytes += chunk.length;
+    chunks += 1;
+  }
   if (
-    bound?.verified !== true ||
-    !Number.isInteger(sec) ||
-    sec < 1 ||
-    sec > 3600
+    chunks !== conn.chunkCount ||
+    bytes !== totalBytes ||
+    hash.digest("hex") !== conn.sha256
   ) {
     return null;
   }
-  return { maxOutputSecondsPerSession: sec };
+  const seconds = Math.ceil(bytes / format.bytesPerSecond);
+  return seconds >= 1 ? seconds : null;
+}
+// Returns { sessions: Map<caseId, number[]>, probe: number[] } of verified
+// output seconds per connection, or null when any connection lacks proof, the
+// list does not match the priced connections one to one, or a stream is bad.
+function verifiedOutputBounds(executionPlan, provider, expected) {
+  const conns = executionPlan.providerOutput?.connections;
+  if (!Array.isArray(conns)) return null;
+  const sessions = new Map();
+  const probe = [];
+  const seen = new Set();
+  for (const conn of conns) {
+    const key = `${conn.kind}:${conn.caseId}:${conn.sessionIndex}`;
+    if (seen.has(key)) return null;
+    seen.add(key);
+    const want = expected.get(`${conn.kind}:${conn.caseId}`);
+    if (want === undefined || conn.sessionIndex >= want) return null;
+    const seconds = synthesizeOutputConnection(conn, provider);
+    if (seconds === null) return null;
+    if (conn.kind === "probe") probe[conn.sessionIndex] = seconds;
+    else {
+      const list = sessions.get(conn.caseId) ?? [];
+      list[conn.sessionIndex] = seconds;
+      sessions.set(conn.caseId, list);
+    }
+  }
+  let needed = 0;
+  for (const n of expected.values()) needed += n;
+  if (seen.size !== needed) return null;
+  return { sessions, probe };
 }
 function workerRuntimeProblem(workerResolvers, scope, env) {
   // Settings that put a double, a proxy or other code between main() and the
@@ -1369,6 +1420,17 @@ const sipCasePlanShape = shape(
   },
 );
 
+const sipOutputConnectionShape = shape({
+  kind: oneOf("session", "probe"),
+  caseId: caseIdValidator,
+  sessionIndex: integer(0, 15),
+  format: oneOf("openai_pcm16_24000", "gemini_pcm16_24000"),
+  chunkBytes: integer(2, 65536),
+  chunkCount: integer(1, 1_000_000),
+  fillByte: integer(0, 255),
+  sha256: hash,
+});
+
 const sipExecutionPlanShape = shape({
   version: oneOf(1),
   taskId: oneOf(SIP_BUDGET_TASK_ID),
@@ -1404,6 +1466,10 @@ const sipExecutionPlanShape = shape({
     expectedTool: oneOf(null, "search_service_knowledge"),
     satisfiesCatalogueCases: oneOf(false),
     coveredByControllerApproval: bool,
+  }),
+  providerOutput: shape({
+    version: oneOf(1),
+    connections: list(sipOutputConnectionShape, 0, 64),
   }),
   cases: list(
     sipCasePlanShape,
@@ -2019,25 +2085,39 @@ function evaluateIndependentSipPlan(request, governance, binding, deps) {
 
   const baseAudioIn = EXECUTION_ENVELOPE.perCaseSyntheticCallerAudioMaxSeconds;
   // Nothing on the SIP path truncates provider output: the Worker forwards the
-  // whole stream, and a provider may deliver faster than real time, so neither
-  // wall clock nor reconnect count bounds it (measured 183 s over 180 s). Only
-  // a Worker-enforced output cap, verified by code (never request data), is a
-  // hard ceiling; without one every case is refused.
-  const outputBound = outputBoundFrom(
-    deps,
-    scope,
-    executionPlan.workerConfig.env,
+  // whole stream, and a provider may deliver faster than real time (measured
+  // 183 s over 180 s). Only the controller-bound synthetic output plan,
+  // regenerated and recounted here, gives a bound; without it every case is
+  // refused.
+  const expectedConnections = new Map();
+  for (const entry of executionPlan.cases) {
+    expectedConnections.set(
+      `session:${entry.caseId}`,
+      entry.sessionDurationsSeconds.length,
+    );
+  }
+  if (readonlyProbe === "separate_probe") {
+    expectedConnections.set(
+      `probe:${PROBE_OUTPUT_CASE_ID}`,
+      executionPlan.readonlyProbe.sessions,
+    );
+  }
+  const outputBounds = verifiedOutputBounds(
+    executionPlan,
+    provider,
+    expectedConnections,
   );
-  if (!outputBound) {
+  if (!outputBounds) {
     return refuse("sip_provider_output_unbounded", { runSha256 });
   }
-  // The bound spec pins a per-unit output floor; a lower verified cap never
+  // The bound spec pins a per-unit output floor; a lower verified output never
   // lowers the price below it.
-  const baseAudioOut = Math.max(
-    SIP_BUDGET_SPEC.perCasePlanMinimumFloors.audioOutputMaxSecondsPerUnit,
-    EXECUTION_ENVELOPE.perCaseProviderOutputAudioMaxSeconds,
-    outputBound.maxOutputSecondsPerSession,
-  );
+  const outputSecondsFor = (seconds) =>
+    Math.max(
+      SIP_BUDGET_SPEC.perCasePlanMinimumFloors.audioOutputMaxSecondsPerUnit,
+      EXECUTION_ENVELOPE.perCaseProviderOutputAudioMaxSeconds,
+      seconds,
+    );
   const baseTextTokens =
     CONSERVATIVE_PRICING_SCHEDULE.gemini_live_max_context_text_tokens_per_session;
   const baseTtsChars =
@@ -2373,14 +2453,18 @@ function evaluateIndependentSipPlan(request, governance, binding, deps) {
     }
     if (
       entry.audioInputMaxSecondsPerUnit < baseAudioIn ||
-      entry.audioOutputMaxSecondsPerUnit < baseAudioOut ||
+      entry.audioOutputMaxSecondsPerUnit <
+        Math.max(...outputBounds.sessions.get(caseId).map(outputSecondsFor)) ||
       entry.maxContextTextTokensPerSession < baseTextTokens ||
       entry.ttsChars < baseTtsChars
     ) {
       return refuse("budget_unverified", { runSha256, caseId });
     }
 
-    for (const durationSeconds of entry.sessionDurationsSeconds) {
+    for (const [
+      sessionIndex,
+      durationSeconds,
+    ] of entry.sessionDurationsSeconds.entries()) {
       caseSessionsList.push({
         durationSeconds,
         // Continuous SIP frames (silence included) reach the provider for the
@@ -2390,7 +2474,9 @@ function evaluateIndependentSipPlan(request, governance, binding, deps) {
           entry.audioInputMaxSecondsPerUnit,
           EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
         ),
-        audioOutputMaxSecondsPerUnit: baseAudioOut,
+        audioOutputMaxSecondsPerUnit: outputSecondsFor(
+          outputBounds.sessions.get(caseId)[sessionIndex],
+        ),
         maxContextTextTokensPerSession: entry.maxContextTextTokensPerSession,
       });
     }
@@ -2451,7 +2537,7 @@ function evaluateIndependentSipPlan(request, governance, binding, deps) {
     readonlyProbe === "separate_probe"
       ? [
           ...caseSessionsList,
-          ...Array.from({ length: probe.sessions }, () => ({
+          ...Array.from({ length: probe.sessions }, (_, probeIndex) => ({
             durationSeconds: probe.durationSeconds,
             // The SIP caller keeps sending frames (silence included) for the
             // whole call, and the Worker forwards them.
@@ -2459,7 +2545,9 @@ function evaluateIndependentSipPlan(request, governance, binding, deps) {
               baseAudioIn,
               EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
             ),
-            audioOutputMaxSecondsPerUnit: baseAudioOut,
+            audioOutputMaxSecondsPerUnit: outputSecondsFor(
+              outputBounds.probe[probeIndex],
+            ),
             maxContextTextTokensPerSession: baseTextTokens,
           })),
         ]

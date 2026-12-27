@@ -1,6 +1,7 @@
 // Offline controller-bound SIP preflight verification for VOICE-E2E-LIVE-PROVIDER-001-DEV-7.
 // Uses synthetic controller fixtures only. Never imported by any hosted entrypoint.
 // All results remain liveAuthorized: false, livePasses: 0, reservable: false.
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -106,10 +107,6 @@ const STAND_IN_RESOLVERS = {
 const preflightSipBudget = (request, control, sipControl) =>
   preflightSipBudgetWith(request, control, sipControl, {
     ...(REAL_RESOLVERS ? {} : { workerResolvers: STAND_IN_RESOLVERS }),
-    outputBoundResolver: () => ({
-      verified: true,
-      maxOutputSecondsPerSession: 60,
-    }),
   });
 
 const offline = () => assert.fail("unexpected network activity");
@@ -548,6 +545,46 @@ function estimateForPlan(executionPlan) {
   };
 }
 
+function outputConnection(provider, kind, caseId, sessionIndex, sec) {
+  const format =
+    provider === "gemini_live" ? "gemini_pcm16_24000" : "openai_pcm16_24000";
+  const chunkBytes = 960;
+  const chunkCount = Math.round((sec * 48000) / chunkBytes);
+  const hash = createHash("sha256");
+  const chunk = Buffer.alloc(chunkBytes, 1);
+  for (let i = 0; i < chunkCount; i += 1) hash.update(chunk);
+  return {
+    kind,
+    caseId,
+    sessionIndex,
+    format,
+    chunkBytes,
+    chunkCount,
+    fillByte: 1,
+    sha256: hash.digest("hex"),
+  };
+}
+function defaultOutputConnections(provider, cases, probeN, mode, sec) {
+  const at = (kind, caseId, i) =>
+    outputConnection(
+      provider,
+      kind,
+      caseId,
+      i,
+      typeof sec === "function" ? sec(kind, caseId, i) : sec,
+    );
+  const out = [];
+  for (const c of cases) {
+    c.sessionDurationsSeconds.forEach((_, i) =>
+      out.push(at("session", c.caseId, i)),
+    );
+  }
+  if (mode === "separate_probe") {
+    for (let i = 0; i < probeN; i += 1) out.push(at("probe", "VA-L02", i));
+  }
+  return out;
+}
+
 function sipControlFixture(
   pair,
   {
@@ -561,6 +598,8 @@ function sipControlFixture(
     receiptChanges = {},
     workerEnv,
     otherStages = OTHER_STAGES,
+    outputSeconds = 60,
+    outputConnections,
   } = {},
 ) {
   const run = pair.request.provider.run;
@@ -613,6 +652,18 @@ function sipControlFixture(
             satisfiesCatalogueCases: false,
             coveredByControllerApproval: false,
           },
+    providerOutput: {
+      version: 1,
+      connections:
+        outputConnections ??
+        defaultOutputConnections(
+          scope.provider,
+          cases,
+          resolvedProbeSessions,
+          readonlyProbe,
+          outputSeconds,
+        ),
+    },
     cases,
     ...planChanges,
   };
@@ -2861,69 +2912,114 @@ test("provider output is priced at the whole session: a 30 s per-unit claim is r
   }
 });
 
-test("SIP output without a verified Worker output cap is refused", () => {
+const outDeps = () =>
+  REAL_RESOLVERS ? {} : { workerResolvers: STAND_IN_RESOLVERS };
+
+test("SIP output without a plan-bound, regenerated output proof is refused", () => {
   const p = PINNED_PRICED_PROFILES[0];
   const f = prepareFor(p, ["VA-R03"], 5 * USD);
-  const s = sipControlFixture(f, { readonlyProbe: "none" });
-  const deps = REAL_RESOLVERS ? {} : { workerResolvers: STAND_IN_RESOLVERS };
-  const none = preflightSipBudgetWith(f.request, f.control, s, deps);
-  assert.equal(none.ok, false);
-  assert.equal(none.reason, "sip_provider_output_unbounded");
-  assert.equal(none.liveAuthorized, false);
-  for (const bad of [
-    { verified: false, maxOutputSecondsPerSession: 60 },
-    { verified: true },
-    { verified: true, maxOutputSecondsPerSession: 0 },
-    { verified: true, maxOutputSecondsPerSession: 1.5 },
-  ]) {
-    const r = preflightSipBudgetWith(f.request, f.control, s, {
-      ...deps,
-      outputBoundResolver: () => bad,
+  const good = sipControlFixture(f, { readonlyProbe: "none" }).executionPlan
+    .providerOutput.connections;
+  assert.ok(good.length >= 1);
+  const run = (conns, extra = {}) => {
+    const s = sipControlFixture(f, {
+      readonlyProbe: "none",
+      outputConnections: conns,
+      ...extra,
     });
+    return preflightSipBudgetWith(f.request, f.control, s, outDeps());
+  };
+  assert.equal(run(good).ok, true);
+  const refused = (conns) => {
+    const r = run(conns);
+    assert.equal(r.ok, false);
     assert.equal(r.reason, "sip_provider_output_unbounded");
-  }
-  // request data cannot carry the bound
-  const forged = JSON.parse(JSON.stringify(s));
-  forged.outputBound = { verified: true, maxOutputSecondsPerSession: 60 };
+    assert.equal(r.liveAuthorized, false);
+  };
+  refused([]); // no proof
+  refused([...good, ...good]); // duplicate connection
+  refused([...good, { ...good[0], sessionIndex: 15 }]); // connection not priced
+  refused([{ ...good[0], caseId: "VA-R04" }, ...good.slice(1)]); // wrong case
+  refused([{ ...good[0], sha256: "0".repeat(64) }, ...good.slice(1)]); // digest mismatch
+  refused([
+    { ...good[0], chunkCount: good[0].chunkCount + 1 },
+    ...good.slice(1),
+  ]); // bytes mismatch
+  refused([{ ...good[0], fillByte: 2 }, ...good.slice(1)]); // content mismatch
+  refused([
+    {
+      ...good[0],
+      format:
+        p.provider === "gemini_live"
+          ? "openai_pcm16_24000"
+          : "gemini_pcm16_24000",
+    },
+    ...good.slice(1),
+  ]); // other model format
+  // a stream beyond the bounded range is refused even with a matching digest
+  refused([
+    outputConnection(p.provider, "session", "VA-R03", 0, 601),
+    ...good.slice(1),
+  ]);
+  // a constant callback no longer supplies a bound
+  const s = sipControlFixture(f, {
+    readonlyProbe: "none",
+    outputConnections: [],
+  });
   assert.equal(
-    preflightSipBudgetWith(f.request, f.control, forged, deps).ok,
-    false,
+    preflightSipBudgetWith(f.request, f.control, s, {
+      ...outDeps(),
+      outputBoundResolver: () => ({
+        verified: true,
+        maxOutputSecondsPerSession: 60,
+      }),
+    }).reason,
+    "sip_provider_output_unbounded",
   );
 });
 
-test("a verified output cap above the declared or priced output is refused", () => {
+test("each connection is priced from its own verified output", () => {
   const p = PINNED_PRICED_PROFILES[0];
   const f = prepareFor(p, ["VA-R03"], 5 * USD);
-  const s = sipControlFixture(f, { readonlyProbe: "none" });
-  const deps = REAL_RESOLVERS ? {} : { workerResolvers: STAND_IN_RESOLVERS };
-  const at = (sec) =>
-    preflightSipBudgetWith(f.request, f.control, s, {
-      ...deps,
-      outputBoundResolver: () => ({
-        verified: true,
-        maxOutputSecondsPerSession: sec,
+  const at = (sec, ctl = f) =>
+    preflightSipBudgetWith(
+      ctl.request,
+      ctl.control,
+      sipControlFixture(ctl, {
+        readonlyProbe: "none",
+        outputSeconds: sec,
+        caseOverrides: { "VA-R03": { audioOutputMaxSecondsPerUnit: 60 } },
       }),
-    });
+      outDeps(),
+    );
   assert.equal(at(60).ok, true);
-  // 61 s per session exceeds the declared 60 s unit: refused, never clamped.
+  // 61 s on a connection exceeds the declared 60 s unit: refused, not clamped.
   const over = at(61);
   assert.equal(over.ok, false);
   assert.equal(over.reason, "budget_unverified");
-  // a lower cap never lowers the price below the bound spec's output floor
+  // shorter output never lowers the price below the bound spec floor
   const low = at(30);
   assert.equal(low.ok, true);
   assert.equal(low.projectedUsdMicros, at(60).projectedUsdMicros);
-  // one micro-USD under the floor price is refused for both caps
   const tight = prepareFor(p, ["VA-R03"], at(60).projectedUsdMicros - 1);
-  const ts = sipControlFixture(tight, { readonlyProbe: "none" });
-  for (const sec of [30, 60]) {
-    const r = preflightSipBudgetWith(tight.request, tight.control, ts, {
-      ...deps,
-      outputBoundResolver: () => ({
-        verified: true,
-        maxOutputSecondsPerSession: sec,
+  assert.equal(at(60, tight).ok, false);
+  assert.equal(at(30, tight).ok, false);
+  // declared 61 with a verified 61 s connection is priced at 61, not at 60
+  const wide = (ctl) =>
+    preflightSipBudgetWith(
+      ctl.request,
+      ctl.control,
+      sipControlFixture(ctl, {
+        readonlyProbe: "none",
+        outputSeconds: 61,
+        caseOverrides: { "VA-R03": { audioOutputMaxSecondsPerUnit: 61 } },
       }),
-    });
-    assert.equal(r.ok, false);
+      outDeps(),
+    );
+  const w = wide(f);
+  if (w.ok) {
+    assert.ok(w.projectedUsdMicros > at(60).projectedUsdMicros);
+    const tightW = prepareFor(p, ["VA-R03"], w.projectedUsdMicros - 1);
+    assert.equal(wide(tightW).ok, false);
   }
 });
