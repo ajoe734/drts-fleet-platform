@@ -1,8 +1,12 @@
-const AUTH_RETURN_PATHS = {
-  account: "/account",
-} as const;
-
-export type AuthReturnTarget = keyof typeof AUTH_RETURN_PATHS;
+// Return targets are identifiers, never caller-provided URLs. Match the same
+// order UUID shape as PassengerBookingService.assertRideOwner.
+const RIDE_TARGET =
+  /^(ride|receipt):[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+export type AuthReturnTarget =
+  | "account"
+  | "rides"
+  | `ride:${string}`
+  | `receipt:${string}`;
 export const DEFAULT_AUTH_RETURN_PATH = "/";
 export const AUTH_RETURN_PARAM = "returnTo";
 const AUTH_RETURN_STORAGE_KEY = "pax.auth.return_to";
@@ -14,10 +18,8 @@ type SearchParamReader = {
 export function parseAuthReturnTarget(
   value: string | null | undefined,
 ): AuthReturnTarget | null {
-  if (
-    typeof value === "string" &&
-    Object.prototype.hasOwnProperty.call(AUTH_RETURN_PATHS, value)
-  ) {
+  if (value === "account" || value === "rides") return value;
+  if (typeof value === "string" && RIDE_TARGET.test(value)) {
     return value as AuthReturnTarget;
   }
   return null;
@@ -27,12 +29,17 @@ export function resolveAuthReturnPath(
   target: string | null | undefined,
 ): string {
   const parsed = parseAuthReturnTarget(target);
-  return parsed ? AUTH_RETURN_PATHS[parsed] : DEFAULT_AUTH_RETURN_PATH;
+  if (!parsed) return DEFAULT_AUTH_RETURN_PATH;
+  if (parsed === "account" || parsed === "rides") return `/${parsed}`;
+  const [kind, id] = parsed.split(":");
+  return `/rides/${id}${kind === "receipt" ? "/receipt" : ""}`;
 }
 
 export function loginPath(target?: AuthReturnTarget): string {
   const parsed = parseAuthReturnTarget(target);
-  return parsed ? `/login?${AUTH_RETURN_PARAM}=${parsed}` : "/login";
+  return parsed
+    ? `/login?${AUTH_RETURN_PARAM}=${encodeURIComponent(parsed)}`
+    : "/login";
 }
 
 export function readAuthReturnTarget(

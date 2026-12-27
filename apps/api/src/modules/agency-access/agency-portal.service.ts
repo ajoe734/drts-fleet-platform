@@ -1,4 +1,5 @@
 import { HttpStatus, Injectable } from "@nestjs/common";
+import type { PoolClient } from "pg";
 
 import type {
   AgencyAccessLogAction,
@@ -60,19 +61,25 @@ import {
 
 type AuditFilter = Record<string, string | number | boolean | null>;
 
+interface AgencySuccess {
+  rowCount: number;
+  totalCount?: number | null;
+  resourceId?: string | null;
+  exportManifestHash?: string | null;
+}
+
 interface AgencyOperation<T> {
   action: AgencyAccessLogAction;
   resourceType: AgencyAccessLogResourceType;
   routeKey: string;
   resourceId?: string | null;
   filter: AuditFilter;
-  execute: () => Promise<{
-    result: T;
-    rowCount: number;
-    totalCount?: number | null;
-    resourceId?: string | null;
-    exportManifestHash?: string | null;
-  }>;
+  execute: (
+    recordSuccess: (
+      outcome: AgencySuccess,
+      client?: PoolClient,
+    ) => Promise<void>,
+  ) => Promise<AgencySuccess & { result: T }>;
 }
 
 const MONTH_PATTERN = /^\d{4}-(0[1-9]|1[0-2])$/;
@@ -348,7 +355,7 @@ export class AgencyPortalService {
       resourceType: "trip_record_export",
       routeKey: "agency:trip-records:export:create",
       filter: this.tripFilter(scopeInput),
-      execute: async () => {
+      execute: async (recordSuccess) => {
         const scope = this.toExportScope(scopeInput);
         const rows = filterAgencyExportRows(
           (await this.multiTaxiService.exportTripOperationalRecords(scope))
@@ -365,6 +372,8 @@ export class AgencyPortalService {
             rows,
             this.evidenceIdentity(identity!),
             meta.requestId ?? undefined,
+            (resourceId, totalCount, client) =>
+              recordSuccess({ resourceId, rowCount: 0, totalCount }, client),
           );
         return {
           result: accepted,
@@ -785,10 +794,43 @@ export class AgencyPortalService {
       );
     }
 
+    // Export creation records success inside the enqueue transaction. Read-only
+    // operations record their projected result immediately before responding.
+    let recorded = false;
+    const recordSuccess = async (
+      outcome: AgencySuccess,
+      client?: PoolClient,
+    ) => {
+      await this.accessAudit.recordOrDeny(
+        subject,
+        meta,
+        {
+          action: operation.action,
+          resourceType: operation.resourceType,
+          routeKey: operation.routeKey,
+          resourceId: outcome.resourceId ?? operation.resourceId ?? null,
+          filter: operation.filter,
+          rowCount: outcome.rowCount,
+          totalCount: outcome.totalCount ?? null,
+          outcome: "success",
+          exportManifestHash: outcome.exportManifestHash ?? null,
+        },
+        client,
+      );
+      recorded = true;
+    };
+
     let outcome: Awaited<ReturnType<AgencyOperation<T>["execute"]>>;
     try {
-      outcome = await operation.execute();
+      outcome = await operation.execute(recordSuccess);
     } catch (error) {
+      // A failed access write already fails closed. Do not attempt a second write.
+      if (
+        error instanceof ApiRequestError &&
+        error.code === "AGENCY_ACCESS_AUDIT_UNAVAILABLE"
+      ) {
+        throw error;
+      }
       const code =
         error instanceof ApiRequestError ? error.code : "AGENCY_ACCESS_ERROR";
       const denied =
@@ -807,19 +849,7 @@ export class AgencyPortalService {
       throw error;
     }
 
-    // Recorded after projection and before the response; a failed write
-    // throws 503 and the projected data is discarded.
-    await this.accessAudit.recordOrDeny(subject, meta, {
-      action: operation.action,
-      resourceType: operation.resourceType,
-      routeKey: operation.routeKey,
-      resourceId: outcome.resourceId ?? operation.resourceId ?? null,
-      filter: operation.filter,
-      rowCount: outcome.rowCount,
-      totalCount: outcome.totalCount ?? null,
-      outcome: "success",
-      exportManifestHash: outcome.exportManifestHash ?? null,
-    });
+    if (!recorded) await recordSuccess(outcome);
     return outcome.result;
   }
 

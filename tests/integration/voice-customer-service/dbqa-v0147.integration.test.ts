@@ -47,6 +47,8 @@ import type { VoiceHandoffService } from "../../../apps/api/src/modules/voice-bo
 import { VoiceRetentionService } from "../../../apps/api/src/modules/voice-booking/voice-retention.service";
 import { VoiceSessionRepository } from "../../../apps/api/src/modules/voice-booking/voice-session.repository";
 import { VoiceSessionService } from "../../../apps/api/src/modules/voice-booking/voice-session.service";
+import { replayR02 } from "./dbqa-r02-replay";
+import { digest } from "./dbqa-r02-readback";
 import { voiceCommandFixture } from "../../support/voice-booking-command-fixture";
 
 const require = createRequire(
@@ -204,7 +206,11 @@ describe.skipIf(!connectionString)(
       targetPool: InstanceType<typeof Pool>,
       targetRepo: VoiceBookingRepository,
       targetOrders: OwnedMobilityRepository,
-      options?: { taskRef?: string; operationRef?: string; includeDraftZero?: boolean },
+      options?: {
+        taskRef?: string;
+        operationRef?: string;
+        includeDraftZero?: boolean;
+      },
     ) {
       fault = undefined;
       await targetPool.query(
@@ -394,7 +400,8 @@ describe.skipIf(!connectionString)(
 
         const a06Database = {
           isEnabled: () => true,
-          query: (sql: string, values?: unknown[]) => a06Pool!.query(sql, values),
+          query: (sql: string, values?: unknown[]) =>
+            a06Pool!.query(sql, values),
           connect: () => a06Pool!.connect(),
         } as unknown as DatabaseService;
         const a06Repo = new VoiceBookingRepository(a06Database);
@@ -509,9 +516,9 @@ describe.skipIf(!connectionString)(
           legacySession.request.voiceSessionId,
           "order",
         );
-        expect(backfilledLinks.some((l) => l.resourceRef === executed.orderId)).toBe(
-          true,
-        );
+        expect(
+          backfilledLinks.some((l) => l.resourceRef === executed.orderId),
+        ).toBe(true);
 
         const postIndexes = await a06Pool.query<{ indexname: string }>(
           `SELECT indexname FROM pg_indexes
@@ -629,20 +636,31 @@ describe.skipIf(!connectionString)(
       const replayAfterReconnect = await f.accept();
       expect(replayAfterReconnect.commandId).toBe(firstAccept.commandId);
       expect(replayAfterReconnect.orderId).toBe(firstRun.orderId);
+      expect(replayAfterReconnect.status).toBe("succeeded");
+      for (const changed of [
+        { confirmationId: randomUUID() },
+        { snapshotHash: voiceSnapshotHash({ changed: true }) },
+      ]) {
+        await expect(
+          f.commands.accept("test-cred", { ...f.request, ...changed }),
+        ).rejects.toMatchObject({ code: "VOICE_ACTION_PAYLOAD_CONFLICT" });
+      }
+      expect(await f.accept()).toEqual(replayAfterReconnect);
       expect(await counts(f.request.intentId)).toEqual({
         orders: 1,
         receipts: 1,
         audits: 1,
       });
 
-      // Exercise V0147 multi-action persistence port dedup across 5 action categories
+      // Keep the state port regression, including change_booking outside VA-R02.
       const statePort = createVoiceStatePersistencePort(repository);
       const categories = [
-        { kind: "booking" as const, effect: "create_booking", resourceKind: "order" as const },
-        { kind: "booking_change" as const, effect: "change_booking", resourceKind: "order" as const },
-        { kind: "booking_cancel" as const, effect: "cancel_booking", resourceKind: "order" as const },
-        { kind: "customer_case" as const, effect: "create_customer_case", resourceKind: "customer_case" as const },
-        { kind: "refund" as const, effect: "execute_policy_refund", resourceKind: "refund" as const },
+        { kind: "booking", effect: "create_booking" },
+        { kind: "booking_change", effect: "change_booking" },
+        { kind: "booking_cancel", effect: "cancel_booking" },
+        { kind: "customer_case", effect: "create_customer_case" },
+        { kind: "refund", effect: "execute_policy_refund" },
+        { kind: "callback", effect: "schedule_callback" },
       ] as const;
 
       for (const item of categories) {
@@ -665,8 +683,13 @@ describe.skipIf(!connectionString)(
         expect(retryTask.created).toBe(false);
         expect(retryTask.taskRef).toBe(firstTask.taskRef);
 
-        const payloadJson = JSON.stringify({ effect: item.effect, step: "dedup" });
-        const payloadHash = createHash("sha256").update(payloadJson).digest("hex");
+        const payloadJson = JSON.stringify({
+          effect: item.effect,
+          step: "dedup",
+        });
+        const payloadHash = createHash("sha256")
+          .update(payloadJson)
+          .digest("hex");
         const proposalInput = {
           proposalRef,
           taskRef: firstTask.taskRef,
@@ -682,7 +705,7 @@ describe.skipIf(!connectionString)(
           readbackVersion: "v1",
           confirmationPurpose: item.effect,
           expiresAt: new Date(Date.now() + 180_000).toISOString(),
-        } as unknown as Parameters<typeof statePort.recordProposal>[0]["proposal"];
+        } satisfies Parameters<typeof statePort.recordProposal>[0]["proposal"];
 
         const saved1 = await statePort.recordProposal({
           voiceSessionId: f.request.voiceSessionId,
@@ -697,12 +720,14 @@ describe.skipIf(!connectionString)(
         expect(saved2.proposalRef).toBe(saved1.proposalRef);
       }
 
-      const intentCountRes = await pool.query<{ cnt: number }>(
-        `SELECT count(*)::int AS cnt FROM voice.intent
-         WHERE voice_session_id = $1 AND effect IN ('create_booking','change_booking','cancel_booking','create_customer_case','execute_policy_refund')`,
+      const intents = await pool.query<{ effect: string }>(
+        `SELECT effect FROM voice.intent
+         WHERE voice_session_id = $1 AND effect IS NOT NULL ORDER BY effect`,
         [f.request.voiceSessionId],
       );
-      expect(intentCountRes.rows[0]?.cnt).toBe(5);
+      expect(intents.rows.map((row) => row.effect)).toEqual(
+        categories.map((item) => item.effect).sort(),
+      );
 
       // Direct duplicate INSERT into voice.intent(voice_session_id, operation_ref) is blocked by PG unique index
       const dupOpRef = `dup_op_${randomUUID().slice(0, 8)}`;
@@ -717,18 +742,37 @@ describe.skipIf(!connectionString)(
            VALUES ($1,$2,1,'cancel_booking','task_dup',$3,'cancel_booking')`,
           [randomUUID(), f.request.voiceSessionId, dupOpRef],
         ),
-      ).rejects.toMatchObject({ code: "23505" });
+      ).rejects.toMatchObject({
+        code: "23505",
+        constraint: "uq_voice_intent_session_operation_ref",
+      });
 
+      const transactions = await replayR02(admin, connectionString!);
       evidenceRecords.push({
         caseId: "VA-R02",
         status: "passed",
         details: {
-          bookingCommandId: firstAccept.commandId,
-          orderId: firstRun.orderId,
-          actionCategoriesDeduped: categories.length,
+          candidate_version: process.env.GITHUB_SHA ?? "local",
+          hosted:
+            process.env.GITHUB_ACTIONS === "true"
+              ? {
+                  run: process.env.GITHUB_RUN_ID,
+                  attempt: process.env.GITHUB_RUN_ATTEMPT,
+                  job: process.env.GITHUB_JOB,
+                  artifact: `voice-customer-service-dbqa-${process.env.GITHUB_SHA}`,
+                }
+              : null,
+          schemaSha256: digest(
+            migration("V0147__voice_continuous_llm_multi_task.sql"),
+          ),
+          bookingCommandId: digest(firstAccept.commandId),
+          orderId: digest(firstRun.orderId!),
+          statePortEffects: categories.map((item) => item.effect),
+          actionCategoriesDeduped: transactions.actions.length,
+          ...transactions,
         },
       });
-    });
+    }, 200_000);
 
     it("VA-R04: post-commit timeout is reconciled via get_operation_status without issuing a duplicate key", async () => {
       const taskRef = `task_r04_${randomUUID().slice(0, 8)}`;
@@ -961,7 +1005,9 @@ describe.skipIf(!connectionString)(
       // Barrier 2: crash after durable accept commit, BEFORE ops.phase1_owned_orders insert -> recovery converges to 1 order
       const f2 = await seedConfirmedBookingFixture(pool, repository, orders);
       const acc2 = await f2.accept();
-      fault = { matches: (sql) => sql.includes("INSERT INTO ops.phase1_owned_orders") };
+      fault = {
+        matches: (sql) => sql.includes("INSERT INTO ops.phase1_owned_orders"),
+      };
       await expect(f2.runner.execute(acc2.commandId)).rejects.toThrow(
         "injected connection loss before write",
       );
@@ -1122,10 +1168,9 @@ describe.skipIf(!connectionString)(
       const currentSession = await sessionRepository.findSessionById(
         f.request.voiceSessionId,
       );
-      const latestSnapshot =
-        await sessionRepository.findLatestDialogueSnapshot(
-          f.request.voiceSessionId,
-        );
+      const latestSnapshot = await sessionRepository.findLatestDialogueSnapshot(
+        f.request.voiceSessionId,
+      );
       const preservedReceipt = await repository.findReceiptByActionKey(
         f.authority.brandId,
         f.callId,

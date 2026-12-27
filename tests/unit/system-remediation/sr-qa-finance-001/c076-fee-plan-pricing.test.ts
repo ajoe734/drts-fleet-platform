@@ -116,7 +116,12 @@ describe("SR-QA-FINANCE-001 - C076: 費率草稿、比較、發布與不可變�
       });
 
       // Query past statements: historical statement still has v1 snapshot
+      const replay = await service.generateDriverStatements({
+        periodMonth: "2026-03",
+      });
+      expect(replay).toEqual(marchStatements);
       const pastStatements = await service.listDriverStatements();
+      expect(pastStatements).toHaveLength(marchStatements.items.length);
       const pastMarchStatement = pastStatements.find(
         (stmt) => stmt.periodMonth === "2026-03",
       );
@@ -126,6 +131,11 @@ describe("SR-QA-FINANCE-001 - C076: 費率草稿、比較、發布與不可變�
       // Verify active fee plan is now v2
       const allPlans = service.listDriverFeePlans();
       expect(allPlans[0]!.version).toBe("2026-04");
+      const next = await service.generateDriverStatements({
+        periodMonth: "2026-06",
+        driverId: "drv-demo-002",
+      });
+      expect(next.items).toMatchObject([{ feePlanVersion: "2026-04" }]);
     });
   });
 });

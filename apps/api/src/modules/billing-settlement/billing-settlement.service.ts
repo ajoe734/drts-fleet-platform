@@ -79,6 +79,8 @@ import { AuditNotificationService } from "../audit-notification/audit-notificati
 import {
   BANK_SETTLEMENT_STATEMENT_DISPUTE_ORIGIN,
   BillingSettlementRepository,
+  driverStatementHistoryConflict,
+  driverStatementTargetKey,
   isBankSettlementStatementDispute,
   type LiveSettlementTripRecord,
   type MultiTaxiPaymentAuditRecord,
@@ -2475,11 +2477,7 @@ export class BillingSettlementService implements OnModuleInit {
         driverId: targetDriverId,
         feePlanVersion: activeFeePlan.version,
       };
-      const key = JSON.stringify([
-        identity.periodMonth,
-        identity.driverId,
-        identity.feePlanVersion,
-      ]);
+      const key = driverStatementTargetKey(identity);
       const prior = this.driverTargetCommands.get(key) ?? Promise.resolve();
       const run = prior
         .catch(() => undefined)
@@ -2504,8 +2502,7 @@ export class BillingSettlementService implements OnModuleInit {
                 .filter(
                   (statement) =>
                     statement.periodMonth === identity.periodMonth &&
-                    statement.driverId === identity.driverId &&
-                    statement.feePlanVersion === identity.feePlanVersion,
+                    statement.driverId === identity.driverId,
                 )
                 .map((statement) => this.cloneStatement(statement)),
               reimbursements: this.reimbursementBatches
@@ -2654,8 +2651,7 @@ export class BillingSettlementService implements OnModuleInit {
           (statement) =>
             !(
               statement.periodMonth === identity.periodMonth &&
-              statement.driverId === identity.driverId &&
-              statement.feePlanVersion === identity.feePlanVersion
+              statement.driverId === identity.driverId
             ),
         ),
       ];
@@ -2672,10 +2668,45 @@ export class BillingSettlementService implements OnModuleInit {
         ),
       ];
     };
+    // A partial commit can leave either financial row missing. It cannot
+    // legitimately give a second statement or batch ownership of this target.
+    const checkHistory = (
+      state: DriverStatementTargetState,
+      proposal?: DriverStatementTargetProposal,
+    ) => {
+      const [statement] = state.statements;
+      const [batch] = state.reimbursements;
+      const reserved = proposal?.statement;
+      const reimbursement = proposal?.reimbursement;
+      const statementId =
+        statement?.statementId ?? reserved?.statementId ?? batch?.statementId;
+      if (
+        state.statements.length > 1 ||
+        state.reimbursements.length > 1 ||
+        [statement, batch, reserved, reimbursement].some(
+          (row) =>
+            row &&
+            (row.driverId !== identity.driverId ||
+              row.periodMonth !== identity.periodMonth ||
+              row.statementId !== statementId),
+        ) ||
+        (statement &&
+          reserved &&
+          statement.feePlanVersion !== reserved.feePlanVersion) ||
+        (batch && reimbursement && batch.batchId !== reimbursement.batchId)
+      ) {
+        throw driverStatementHistoryConflict(identity);
+      }
+    };
     try {
       const canonical = await target.load();
+      checkHistory(canonical);
       const proposal = await target.reserve(() => {
         const existing = canonical.statements[0];
+        // A committed batch without a statement needs its original proposal.
+        // Never manufacture a new statement ID for an orphaned payable.
+        if (!existing && canonical.reimbursements.length)
+          throw driverStatementHistoryConflict(identity);
         const now = new Date().toISOString();
         const lines =
           existing?.lines ??
@@ -2701,21 +2732,35 @@ export class BillingSettlementService implements OnModuleInit {
               createdAt: now,
               updatedAt: now,
             };
-        const oldBatch = canonical.reimbursements.find(
-          (batch) => batch.statementId === statement.statementId,
-        );
+        const [oldBatch] = canonical.reimbursements;
         // A legacy independently committed statement owns its original lines.
         // Repair only its missing relation, never include newly arrived orders.
-        const orderIds = new Set(statement.lines.map((line) => line.orderId));
+        const orderIds = new Set(
+          statement.lines
+            .filter((line) => line.reimbursementRequired)
+            .map((line) => line.orderId),
+        );
         const source = trips.filter((trip) => orderIds.has(trip.orderId));
+        let mode = feePlan.reimbursementMode;
+        if (existing && !oldBatch && orderIds.size) {
+          // Legacy statements contain only the version, not the plan name.
+          // Never guess a missing reimbursement policy from today's plan.
+          const modes = new Set(
+            this.driverFeePlans
+              .filter((plan) => plan.version === existing.feePlanVersion)
+              .map((plan) => plan.reimbursementMode),
+          );
+          if (modes.size !== 1) throw driverStatementHistoryConflict(identity);
+          mode = [...modes][0]!;
+          if (mode === "platform_funded" && existing.payoutStatus === "paid")
+            throw driverStatementHistoryConflict(identity);
+        }
         if (
           existing &&
           !oldBatch &&
-          feePlan.reimbursementMode === "platform_funded" &&
-          statement.lines.some(
-            (line) =>
-              line.reimbursementRequired &&
-              !source.some((trip) => trip.orderId === line.orderId),
+          mode === "platform_funded" &&
+          [...orderIds].some(
+            (id) => !source.some((trip) => trip.orderId === id),
           )
         ) {
           throw new ApiRequestError(
@@ -2726,10 +2771,9 @@ export class BillingSettlementService implements OnModuleInit {
             true,
           );
         }
-        const reimbursementItems = this.createReimbursementItems(
-          source,
-          feePlan.reimbursementMode,
-        );
+        const reimbursementItems = oldBatch
+          ? []
+          : this.createReimbursementItems(source, mode);
         const reimbursement: ReimbursementBatchRecord | null = oldBatch
           ? this.cloneReimbursementBatch(oldBatch)
           : reimbursementItems.length
@@ -2766,21 +2810,24 @@ export class BillingSettlementService implements OnModuleInit {
           reimbursementAlreadyExisted: Boolean(oldBatch),
         };
       });
+      checkHistory(canonical, proposal);
       const statement =
-        canonical.statements.find(
-          (row) => row.statementId === proposal.statement.statementId,
-        ) ?? this.cloneStatement(proposal.statement);
-      const existingBatch = canonical.reimbursements.find(
-        (batch) => batch.statementId === statement.statementId,
-      );
+        canonical.statements[0] ?? this.cloneStatement(proposal.statement);
+      const [existingBatch] = canonical.reimbursements;
       const reimbursement =
         existingBatch ??
         (proposal.reimbursement
           ? this.cloneReimbursementBatch(proposal.reimbursement)
           : null);
-      const statementMissing = !canonical.statements.some(
-        (row) => row.statementId === statement.statementId,
-      );
+      const statementMissing = !canonical.statements.length;
+      // A paid row with a missing counterpart is not a normal interrupted
+      // generation. Never reintroduce the pending status from a reservation.
+      if (
+        (statementMissing && existingBatch?.status === "paid") ||
+        (!existingBatch && reimbursement && statement.payoutStatus === "paid")
+      ) {
+        throw driverStatementHistoryConflict(identity);
+      }
       if (statementMissing && !statement.artifactDownloadMetadata) {
         const bytes = await renderBillingDocumentPdf(
           buildDriverStatementPdfRows(statement),
@@ -2838,6 +2885,7 @@ export class BillingSettlementService implements OnModuleInit {
               ...(!existingBatch && reimbursement ? [reimbursement] : []),
             ],
           };
+      checkHistory(finalState, proposal);
       const committedStatement = finalState.statements.find(
         (row) => row.statementId === statement.statementId,
       );

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { PLATFORM_CURRENCY } from "@drts/contracts";
 
-import { Injectable, Logger, Optional } from "@nestjs/common";
+import { HttpStatus, Injectable, Logger, Optional } from "@nestjs/common";
 
 import type {
   ActionReceipt,
@@ -24,6 +24,7 @@ import type {
   TenantInvoiceRecord,
 } from "@drts/contracts";
 
+import { ApiRequestError } from "../../common/api-envelope";
 import { DatabaseService } from "../../common/db";
 import type { ControlledDownloadMetadata } from "../reporting-filing/download-signing.util";
 import type { PaymentRecoveryAction } from "./payment-recovery.port";
@@ -267,6 +268,23 @@ export type PersistBillingSettlementChanges = {
   sandboxBillingTreatments?: readonly SandboxBillingTreatmentRecord[];
 };
 
+// The rate is a property of the snapshot. A later publication must not open
+// another command queue, session lock or reservation for the same driver/month.
+type DriverStatementTarget = { periodMonth: string; driverId: string };
+
+export function driverStatementTargetKey(target: DriverStatementTarget) {
+  return JSON.stringify([target.periodMonth, target.driverId]);
+}
+
+export function driverStatementHistoryConflict(target: DriverStatementTarget) {
+  return new ApiRequestError(
+    HttpStatus.CONFLICT,
+    "BILLING_STATEMENT_HISTORY_CONFLICT",
+    "Driver statement history is ambiguous. Review the existing records before retrying.",
+    { periodMonth: target.periodMonth, driverId: target.driverId },
+  );
+}
+
 export type DriverStatementTargetProposal = {
   statement: DriverStatementRecord;
   reimbursement: ReimbursementBatchRecord | null;
@@ -363,18 +381,12 @@ export class BillingSettlementRepository {
    * rails, so retries/restarts never invent new financial IDs or PDF issue time.
    */
   async withDriverStatementTarget<T>(
-    identity: { periodMonth: string; driverId: string; feePlanVersion: string },
+    identity: DriverStatementTarget,
     execute: (target: DriverStatementTargetPersistence) => Promise<T>,
   ): Promise<T> {
     const client = await this.databaseService!.connect();
     const key = createHash("sha256")
-      .update(
-        JSON.stringify([
-          identity.periodMonth,
-          identity.driverId,
-          identity.feePlanVersion,
-        ]),
-      )
+      .update(driverStatementTargetKey(identity))
       .digest("hex");
     const scope = "billing:driver-statement:target-proposal";
     const hash = createHash("sha256").update(key).digest("hex");
@@ -384,22 +396,38 @@ export class BillingSettlementRepository {
         `${scope}:${key}`,
       ]);
       locked = true;
+      let fanoutKey = key;
       const readProposal = async () => {
+        // Older reservations hashed the fee version too. Find them even when
+        // neither financial write reached PostgreSQL. Keep their original
+        // success receipt key so a completed target cannot notify twice.
         const result = await client.query<{
+          idempotency_key: string;
           response_body: DriverStatementTargetProposal;
         }>(
-          "SELECT response_body FROM ops.idempotency_records WHERE scope = $1 AND idempotency_key = $2",
-          [scope, key],
+          `SELECT idempotency_key, response_body FROM ops.idempotency_records
+           WHERE scope = $1 AND (idempotency_key = $2 OR
+             (response_body->'statement'->>'periodMonth' = $3 AND
+              response_body->'statement'->>'driverId' = $4))
+           LIMIT 2`,
+          [scope, key, identity.periodMonth, identity.driverId],
         );
-        return result.rows[0]?.response_body;
+        if (result.rows.length > 1)
+          throw driverStatementHistoryConflict(identity);
+        const row = result.rows[0];
+        if (!row) return undefined;
+        if (!row.response_body?.statement)
+          throw driverStatementHistoryConflict(identity);
+        fanoutKey = row.idempotency_key;
+        return row.response_body;
       };
       return await execute({
         load: async () => {
           const statements = await client.query<JsonRecordRow>(
             `SELECT record FROM billing.phase1_driver_statements
-             WHERE period_month = $1 AND driver_id = $2 AND record->>'feePlanVersion' = $3
+             WHERE period_month = $1 AND driver_id = $2
              ORDER BY created_at`,
-            [identity.periodMonth, identity.driverId, identity.feePlanVersion],
+            [identity.periodMonth, identity.driverId],
           );
           const reimbursements = await client.query<JsonRecordRow>(
             `SELECT record FROM billing.phase1_reimbursement_batches
@@ -456,7 +484,7 @@ export class BillingSettlementRepository {
                 (scope, idempotency_key, payload_hash, status, status_code, response_body, created_at, updated_at)
                VALUES ($1, $2, $3, 'completed', 200, '{"claimed":true}'::jsonb, now(), now())
                ON CONFLICT (scope, idempotency_key) DO NOTHING RETURNING record_id`,
-              [fanoutScope, key, attempt],
+              [fanoutScope, fanoutKey, attempt],
             );
             return result.rows.length === 1;
           } catch (error) {
@@ -464,7 +492,7 @@ export class BillingSettlementRepository {
             // readback lets this still-running attempt publish the fanout.
             const readback = await client.query<{ payload_hash: string }>(
               "SELECT payload_hash FROM ops.idempotency_records WHERE scope = $1 AND idempotency_key = $2",
-              [fanoutScope, key],
+              [fanoutScope, fanoutKey],
             );
             if (readback.rows[0]?.payload_hash === attempt) return true;
             throw error;

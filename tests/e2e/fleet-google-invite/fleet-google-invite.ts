@@ -145,6 +145,7 @@ export interface SecurityEventItem {
   eventType: string;
   eventFamily: string | null;
   outcome: string;
+  reasonCode: string | null;
   actorId: string | null;
   actorType: string | null;
   subjectIdHash: string | null;
@@ -197,6 +198,28 @@ export interface SendReceipt extends BaseReceipt {
   expiresAt: string | null;
 }
 
+type PriorLogin = "yes" | "no" | "unknown";
+type LoginRoute = "invitation" | "ordinary";
+
+interface DenialReadback {
+  status: "ok" | "partial" | "unavailable";
+  events: {
+    occurredAt: string;
+    eventType: string;
+    reasonCode: string;
+    login: LoginRoute;
+    account: string;
+    priorLogin?: { tenant: PriorLogin; agency: PriorLogin };
+  }[];
+  requests: {
+    timestamp: string;
+    method: string;
+    pathname: string;
+    status: number;
+    login?: LoginRoute;
+  }[];
+}
+
 export interface ReadbackReceipt extends BaseReceipt {
   action: "readback";
   outcome: "established" | "not_established";
@@ -204,6 +227,7 @@ export interface ReadbackReceipt extends BaseReceipt {
   unmetReasons: string[];
   windowStart: string | null;
   readbackStartedAt: string;
+  denialReadback: DenialReadback | null;
   invitation: {
     invitationId: string;
     membershipId: string;
@@ -218,17 +242,13 @@ export interface ReadbackReceipt extends BaseReceipt {
   invitationAccept: {
     eventId: string;
     occurredAt: string;
-    subjectIdHash: string;
     issuedEventId: string | null;
     issuedAt: string | null;
-    issuedTokenIdHash: string | null;
     sessionId: string | null;
   } | null;
   ordinaryGoogleLogin: {
     eventId: string;
     occurredAt: string;
-    subjectIdHash: string;
-    tokenIdHash: string;
     mfaVerified: boolean;
     mfaPolicy: string;
     sessionId: string | null;
@@ -656,7 +676,7 @@ export function buildCloudRunLogFilter(query: CloudRunLogQuery): string {
       'httpRequest.requestMethod="GET" AND httpRequest.requestUrl=~"^https://[^/]+(/|/api/auth/(login|callback|session))([?].*)?$"';
   } else if (query.serviceName === API_SERVICE_NAME) {
     requestClause =
-      '(httpRequest.requestMethod="GET" OR httpRequest.requestMethod="POST") AND httpRequest.requestUrl=~"^https://[^/]+/api/auth/(partner/login|partner/callback-session|session)([?].*)?$"';
+      '(httpRequest.requestMethod="GET" OR httpRequest.requestMethod="POST") AND httpRequest.requestUrl=~"^https://[^/]+/api/auth/(partner/login|partner/invitation-login|partner/callback-session|session)([?].*)?$"';
   } else {
     throw new FleetGoogleInviteError(
       "cloud_run_logs_invalid_service",
@@ -910,6 +930,7 @@ function parseSecurityEvent(raw: unknown): SecurityEventItem | null {
     eventType,
     eventFamily: asNonEmptyString(row.eventFamily),
     outcome,
+    reasonCode: asNonEmptyString(row.reasonCode),
     actorId: asNonEmptyString(row.actorId),
     actorType: asNonEmptyString(row.actorType),
     subjectIdHash: asNonEmptyString(row.subjectIdHash),
@@ -999,14 +1020,18 @@ async function listPrincipalSessions(
     .filter((item): item is SessionSummaryItem => item !== null);
 }
 
-async function listPartnerSecurityEvents(
+// Keep unreadable rows distinguishable from an empty result. In particular,
+// dropping them could turn an inconclusive login history into a false "no".
+type SecurityEventPage = (SecurityEventItem | null)[] | null;
+
+async function listSecurityEvents(
   api: LiveApi,
   expectedSha: string,
-  principalId: string,
-): Promise<SecurityEventItem[]> {
+  filters: Record<string, string>,
+): Promise<SecurityEventPage> {
   const res = await api.send({
     method: "GET",
-    path: `/api/security-events?partnerId=${ALLOWED_FLEET_ENTRY_SLUG}&actorId=${encodeURIComponent(principalId)}&limit=200`,
+    path: `/api/security-events?${new URLSearchParams(filters)}`,
     headers: {},
     body: undefined,
   });
@@ -1018,10 +1043,7 @@ async function listPartnerSecurityEvents(
     );
   }
   const data = asRecord(asRecord(normalizeApiResponse(res.body))?.data);
-  const items = Array.isArray(data?.items) ? data.items : [];
-  return items
-    .map(parseSecurityEvent)
-    .filter((item): item is SecurityEventItem => item !== null);
+  return Array.isArray(data?.items) ? data.items.map(parseSecurityEvent) : null;
 }
 
 function makeBaseReceipt<A extends FleetGoogleInviteAction | "preflight">(
@@ -1430,6 +1452,174 @@ export async function runSendAction(options: {
 // Action 2: readback
 // ---------------------------------------------------------------------------
 
+// SecurityEventsRepository.findMany caps each query at 500 newest rows.
+const EVENT_LIMIT = 500;
+const SUBJECT_HASH = /^sha256:[a-f0-9]{64}$/;
+const DENIAL_REASONS = new Set([
+  "EMAIL_NOT_VERIFIED",
+  "PARTNER_ENTRY_NOT_FOUND",
+  "PARTNER_ENTRY_MISMATCH",
+  "IAM_MEMBERSHIP_NOT_ACTIVE",
+  "IAM_MFA_REQUIRED",
+  "OIDC_CLAIMS_MISSING",
+  "FLEET_STAFF_INVITATION_INVALID",
+]);
+
+function subjectHash(event: SecurityEventItem): string | null {
+  const hash = event.subjectIdHash;
+  return hash && SUBJECT_HASH.test(hash) ? hash : null;
+}
+
+// A prior issuance is evidence of a login, not proof of the cause of a refusal.
+// Look back before the invitation as well, but never count a later login.
+function priorLogin(
+  page: SecurityEventPage,
+  realm: "tenant" | "agency",
+  hash: string | null,
+  deniedAt: number,
+): PriorLogin {
+  // "no" means no prior match in a readable, non-truncated event history.
+  // An empty feed provides no evidence that this realm's history is visible.
+  if (!page?.length || !hash) return "unknown";
+  let complete = page.length < EVENT_LIMIT;
+  for (const event of page) {
+    if (
+      !event ||
+      event.realm !== realm ||
+      event.eventFamily !== "auth" ||
+      event.eventType !== `${realm}_oidc_session.issued` ||
+      event.outcome !== "success" ||
+      !subjectHash(event) ||
+      !ISO_UTC_RE.test(event.occurredAt) ||
+      !Number.isFinite(Date.parse(event.occurredAt))
+    ) {
+      complete = false;
+      continue;
+    }
+    if (event.subjectIdHash === hash && Date.parse(event.occurredAt) < deniedAt) {
+      return "yes";
+    }
+  }
+  return complete ? "no" : "unknown";
+}
+
+// Cloud Run has no shared subject key with the audit events. Show the two
+// timelines separately so concurrent attempts cannot be joined by guesswork.
+function loginRequests(
+  before: RuntimeSnapshot,
+  fleetLogs: SanitizedRequestLog[],
+  apiLogs: SanitizedRequestLog[],
+  inWindow: (iso: string) => boolean,
+): DenialReadback["requests"] {
+  const requests: DenialReadback["requests"] = [];
+  for (const log of [...fleetLogs, ...apiLogs]) {
+    const { method, pathname, status } = log;
+    if (
+      !ISO_UTC_RE.test(log.timestamp) ||
+      !inWindow(log.timestamp) ||
+      !Number.isInteger(status) ||
+      status < 100 ||
+      status > 599
+    ) continue;
+    let login: LoginRoute | undefined;
+    if (log.service === FLEET_SERVICE_NAME && log.revision === before.fleet.revision) {
+      if (method !== "GET") continue;
+      if (pathname === "/api/auth/login") {
+        login = log.hasTokenQuery ? "invitation" : "ordinary";
+      } else if (pathname !== "/api/auth/callback") continue;
+    } else if (log.service === API_SERVICE_NAME && log.revision === before.api.revision) {
+      if (method === "GET" && pathname === "/api/auth/partner/login") {
+        login = "ordinary";
+      } else if (method === "POST" && pathname === "/api/auth/partner/invitation-login") {
+        login = "invitation";
+      } else if (method !== "POST" || pathname !== "/api/auth/partner/callback-session") continue;
+    } else continue;
+    requests.push({
+      timestamp: new Date(log.timestamp).toISOString(),
+      method,
+      pathname,
+      status,
+      ...(login ? { login } : {}),
+    });
+  }
+  return requests.sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
+}
+
+async function readDenials(
+  api: LiveApi,
+  expectedSha: string,
+  inWindow: (iso: string) => boolean,
+  requests: DenialReadback["requests"],
+): Promise<DenialReadback> {
+  // Denials are recorded before an actor is resolved. Do not constrain these
+  // by principal or attribute every Fleet attempt to the configured invitee.
+  const page = await listSecurityEvents(api, expectedSha, {
+    partnerId: ALLOWED_FLEET_ENTRY_SLUG,
+    eventFamily: "auth",
+    outcome: "denied",
+    limit: String(EVENT_LIMIT),
+  }).catch(() => null);
+  if (!page) return { status: "unavailable", events: [], requests };
+
+  const denials = page
+    .filter((event): event is SecurityEventItem =>
+      event !== null &&
+      event.realm === "partner" &&
+      event.partnerId === ALLOWED_FLEET_ENTRY_SLUG &&
+      event.eventFamily === "auth" &&
+      event.outcome === "denied" &&
+      (event.eventType === "fleet_staff_invitation.denied" ||
+        event.eventType === "partner_oidc_session.denied") &&
+      ISO_UTC_RE.test(event.occurredAt) &&
+      inWindow(event.occurredAt),
+    )
+    .sort((a, b) => Date.parse(a.occurredAt) - Date.parse(b.occurredAt));
+
+  const invalidInvitation = (event: SecurityEventItem) =>
+    event.eventType === "fleet_staff_invitation.denied" &&
+    event.reasonCode === "FLEET_STAFF_INVITATION_INVALID";
+  const needsHistory = denials.some(
+    (event) => invalidInvitation(event) && subjectHash(event),
+  );
+  const history = (realm: "tenant" | "agency") =>
+    listSecurityEvents(api, expectedSha, {
+      eventType: `${realm}_oidc_session.issued`,
+      outcome: "success",
+      limit: String(EVENT_LIMIT),
+    }).catch(() => null);
+  const [tenant, agency] = needsHistory
+    ? await Promise.all([history("tenant"), history("agency")])
+    : [null, null];
+
+  // The hash is local to this comparison. Only a run-local ordinal may leave it.
+  const accounts = new Map<string, string>();
+  const events = denials.map((event): DenialReadback["events"][number] => {
+    const hash = subjectHash(event);
+    if (hash && !accounts.has(hash)) {
+      const index = accounts.size;
+      accounts.set(hash, index < 26 ? String.fromCharCode(65 + index) : `A${index + 1}`);
+    }
+    const at = Date.parse(event.occurredAt);
+    return {
+      occurredAt: new Date(at).toISOString(),
+      eventType: event.eventType,
+      reasonCode: event.reasonCode && DENIAL_REASONS.has(event.reasonCode) ? event.reasonCode : "unknown",
+      login: event.eventType === "fleet_staff_invitation.denied" ? "invitation" : "ordinary",
+      account: hash ? accounts.get(hash)! : "unknown",
+      ...(invalidInvitation(event)
+        ? { priorLogin: {
+            tenant: priorLogin(tenant, "tenant", hash, at),
+            agency: priorLogin(agency, "agency", hash, at),
+          } }
+        : {}),
+    };
+  });
+  const partial = page.length >= EVENT_LIMIT || page.some(
+    (event) => !event || !ISO_UTC_RE.test(event.occurredAt) || !Number.isFinite(Date.parse(event.occurredAt)),
+  );
+  return { status: partial ? "partial" : "ok", events, requests };
+}
+
 function isOrdinaryLoginIssuedEvent(event: SecurityEventItem): boolean {
   return (
     event.eventType === "partner_oidc_session.issued" &&
@@ -1536,6 +1726,7 @@ export async function runReadbackAction(options: {
     unmetReasons: [],
     windowStart: target.since,
     readbackStartedAt,
+    denialReadback: null,
     invitation: null,
     invitationAccept: null,
     ordinaryGoogleLogin: null,
@@ -1582,14 +1773,15 @@ export async function runReadbackAction(options: {
   if (!targetInvitation.acceptedAt) {
     receipt.unmetReasons.push("invitation_not_accepted");
   }
-  if (!member) {
-    receipt.unmetReasons.push("member_not_found");
-    return { exitCode: 1, receipt };
-  }
-
   const [events, sessions, fleetLogs, apiLogs] = await Promise.all([
-    listPartnerSecurityEvents(api, target.expectedSha, member.principalId),
-    listPrincipalSessions(api, target.expectedSha, member.principalId),
+    member
+      ? listSecurityEvents(api, target.expectedSha, {
+          partnerId: ALLOWED_FLEET_ENTRY_SLUG,
+          actorId: member.principalId,
+          limit: "200",
+        })
+      : null,
+    member ? listPrincipalSessions(api, target.expectedSha, member.principalId) : [],
     readCloudRunLogs({
       serviceName: FLEET_SERVICE_NAME,
       revision: before.fleet.revision,
@@ -1618,11 +1810,12 @@ export async function runReadbackAction(options: {
     return Number.isFinite(ms) && ms >= windowStartMs && ms <= readbackStartedMs;
   };
 
-  const partnerEvents = events.filter(
-    (ev) =>
+  const partnerEvents = (events ?? []).filter(
+    (ev): ev is SecurityEventItem =>
+      ev !== null &&
       ev.realm === "partner" &&
       ev.partnerId === ALLOWED_FLEET_ENTRY_SLUG &&
-      ev.actorId === member.principalId &&
+      ev.actorId === member?.principalId &&
       ev.actorType === "partner_user" &&
       ev.outcome === "success" &&
       inWindow(ev.occurredAt),
@@ -1638,6 +1831,18 @@ export async function runReadbackAction(options: {
       .sort((a, b) => Date.parse(b.occurredAt) - Date.parse(a.occurredAt))[0] ??
     null;
 
+  if (!targetInvitation.acceptedAt || !acceptEvent) {
+    receipt.denialReadback = await readDenials(
+      api,
+      target.expectedSha,
+      inWindow,
+      loginRequests(before, fleetLogs, apiLogs, inWindow),
+    );
+  }
+  if (!member) {
+    receipt.unmetReasons.push("member_not_found");
+    return { exitCode: 1, receipt };
+  }
   if (!acceptEvent || !acceptEvent.subjectIdHash) {
     receipt.unmetReasons.push("invitation_accept_event_not_observed");
     return { exitCode: 1, receipt };
@@ -1671,10 +1876,8 @@ export async function runReadbackAction(options: {
   receipt.invitationAccept = {
     eventId: acceptEvent.eventId,
     occurredAt: acceptEvent.occurredAt,
-    subjectIdHash: acceptEvent.subjectIdHash,
     issuedEventId: inviteIssuedEvent?.eventId ?? null,
     issuedAt: inviteIssuedEvent?.occurredAt ?? null,
-    issuedTokenIdHash: inviteIssuedEvent?.tokenIdHash ?? null,
     sessionId: inviteAcceptSession?.sessionId ?? null,
   };
 
@@ -1888,8 +2091,6 @@ export async function runReadbackAction(options: {
   receipt.ordinaryGoogleLogin = {
     eventId: chosen.event.eventId,
     occurredAt: chosen.event.occurredAt,
-    subjectIdHash: chosen.event.subjectIdHash!,
-    tokenIdHash: chosen.event.tokenIdHash!,
     mfaVerified: Boolean(chosen.event.afterSummary!.mfaVerified),
     mfaPolicy: String(chosen.event.afterSummary!.mfaPolicy),
     sessionId: chosen.session?.sessionId ?? null,

@@ -105,7 +105,7 @@ describe("VCS-GEMINI-001: Gemini Live reuses the single VCS-CONTRACT-001 tool re
         parametersJsonSchema: unknown;
       }>;
       const catalog = buildProviderToolCatalog();
-      expect(catalog).toHaveLength(19);
+      expect(catalog).toHaveLength(20);
       expect(declared).toHaveLength(catalog.length);
       expect(declared.map((entry) => entry.name)).toEqual(
         catalog.map((entry) => entry.name),
