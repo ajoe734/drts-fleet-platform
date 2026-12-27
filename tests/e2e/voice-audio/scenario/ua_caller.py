@@ -68,12 +68,26 @@ def now_us():
     return time.monotonic_ns() // 1000
 
 
+# Build the two byte lookup tables from the canonical G.711 decoder.
+# A Python loop over the whole clip can hold up PJSUA2's 20 ms callbacks
+# even on the separate command thread.
+_PCM = ulaw_to_pcm(bytes(range(256)))
+_LOW, _HIGH = _PCM[::2], _PCM[1::2]
+
+
+def decode_ulaw(data):
+    pcm = bytearray(2 * len(data))
+    pcm[::2] = data.translate(_LOW)
+    pcm[1::2] = data.translate(_HIGH)
+    return bytes(pcm)
+
+
 def load_clip(item):
     data = Path(item["path"]).read_bytes()
     if sha256(data) != item["sha256"]:
         raise ValueError("clip does not match its SHA-256")
     data += ULAW_SILENCE * (-len(data) % SAMPLES)
-    return ulaw_to_pcm(data)
+    return decode_ulaw(data)
 
 
 def mix(speech, overlays):
@@ -176,7 +190,7 @@ class CallerPort(pj.AudioMediaPort):
         self.detector.frame(bytes(pcm), now_us())
 
 
-def run(directory, call_id, output, snapshots):
+def run(directory, call_id, output, snapshots, paired_clock=False):
     reports = queue.SimpleQueue()
     commands = queue.SimpleQueue()
 
@@ -197,7 +211,29 @@ def run(directory, call_id, output, snapshots):
                 }
             print(json.dumps(item), file=output, flush=True)
 
-    endpoint = pj.Endpoint()
+    class PairedEndpoint(pj.Endpoint):
+        def libInit(self, cfg):
+            # Hold five actual packets before playout so the adaptive
+            # buffer does not discard parts of an already approved notice.
+            # Verification still requires all active frames of the notice.
+            cfg.medConfig.jbMinPre = 100
+            cfg.medConfig.jbInit = 100
+            cfg.medConfig.jbMaxPre = 100
+            cfg.medConfig.jbMax = 240
+            cfg.medConfig.jbDiscardAlgo = pj.PJMEDIA_JB_DISCARD_NONE
+            return super().libInit(cfg)
+
+        def libStart(self):
+            result = super().libStart()
+            # configure() starts a continuous 20 ms null audio clock immediately
+            # after libStart. Start early within the PBX UTC mixing interval.
+            # There are no calls or media yet. Never delay an audio callback.
+            period_ns = 20_000_000
+            wait_ns = (period_ns // 4 - time.time_ns()) % period_ns
+            time.sleep(wait_ns / 1e9)
+            return result
+
+    endpoint = PairedEndpoint() if paired_clock else pj.Endpoint()
     account = call = port = media = None
 
     def read_commands():
@@ -320,7 +356,10 @@ if __name__ == "__main__":
     observations = os.fdopen(os.dup(1), "w")
     os.dup2(2, 1)
     try:
-        run(Path(sys.argv[1]), sys.argv[2], observations, "--snapshots" in sys.argv[3:])
+        run(
+            Path(sys.argv[1]), sys.argv[2], observations, "--snapshots" in sys.argv[3:],
+            "--paired-clock" in sys.argv[3:],
+        )
     except ValueError as error:
         sys.exit(str(error))
     except pj.Error:
