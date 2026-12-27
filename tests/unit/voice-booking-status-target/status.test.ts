@@ -719,6 +719,34 @@ describe("VCS-INTEGRATION-001-DEV-9: bind booking status authority to requested 
         },
       ],
       [
+        "assigned status even with stale accepted task/assignment fields",
+        {
+          booking_ref: "target",
+          status: "assigned",
+          driver_task_status: "accepted",
+          assignment_status: "accepted",
+          dispatch_announcement: "司機已接單",
+        },
+      ],
+      [
+        "driver_accepted status with pending_acceptance task",
+        {
+          booking_ref: "target",
+          status: "driver_accepted",
+          driver_task_status: "pending_acceptance",
+          dispatch_announcement: "司機已接單",
+        },
+      ],
+      [
+        "driver_accepted status with assigned assignment",
+        {
+          booking_ref: "target",
+          status: "driver_accepted",
+          assignment_status: "assigned",
+          dispatch_announcement: "司機已接單",
+        },
+      ],
+      [
         "cancelled order claiming driver accepted",
         {
           booking_ref: "target",
@@ -797,6 +825,8 @@ describe("VCS-INTEGRATION-001-DEV-9: bind booking status authority to requested 
       statusToolPaths.flatMap(([toolName, args]) =>
         (
           [
+            ["assigned vs accepted ETA 7", "assigned", "司機已接單，預計 7 分鐘到達"],
+            ["assigned vs accepted", "assigned", "司機已接單"],
             ["dispatch_timeout vs accepted ETA 7", "dispatch_timeout", "司機已接單，預計 7 分鐘到達"],
             ["dispatch_timeout vs accepted", "dispatch_timeout", "司機已接單"],
             ["dispatch_failed vs accepted ETA 7", "dispatch_failed", "司機已接單，預計 7 分鐘到達"],
@@ -1516,6 +1546,10 @@ describe("VCS-INTEGRATION-001-DEV-9: bind booking status authority to requested 
         acceptedAt: "2026-12-26T22:45:00.000Z",
       },
     };
+    const acceptedNoEtaSnapshot: SnapshotBundle = {
+      ...acceptedSnapshot,
+      job: { status: "assigned", latestEtaMinutes: null },
+    };
     const offeredSnapshot: SnapshotBundle = {
       order: { orderId: "target", status: "assigned", aggregateVersion: 2 },
       job: { status: "matching" },
@@ -1538,6 +1572,20 @@ describe("VCS-INTEGRATION-001-DEV-9: bind booking status authority to requested 
 
     it.each(
       dualPipelinePaths.flatMap(([toolName, args]) => [
+        [
+          toolName,
+          args,
+          "status=assigned (v4 new offer) with stale accepted ETA 7 projection (v3)",
+          { ...offeredSnapshot.order, aggregateVersion: 4 },
+          acceptedSnapshot,
+        ] as const,
+        [
+          toolName,
+          args,
+          "status=assigned (v4 new offer) with stale accepted no-ETA projection (v3)",
+          { ...offeredSnapshot.order, aggregateVersion: 4 },
+          acceptedNoEtaSnapshot,
+        ] as const,
         [
           toolName,
           args,
@@ -1600,6 +1648,14 @@ describe("VCS-INTEGRATION-001-DEV-9: bind booking status authority to requested 
           acceptedSnapshot.order,
           acceptedSnapshot,
           "司機已接單，預計 7 分鐘到達",
+        ] as const,
+        [
+          toolName,
+          args,
+          "normal accepted without ETA",
+          acceptedNoEtaSnapshot.order,
+          acceptedNoEtaSnapshot,
+          "司機已接單",
         ] as const,
       ]),
     )(

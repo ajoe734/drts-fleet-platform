@@ -122,7 +122,7 @@ const ACTIVE_OR_COMPLETED_ASSIGNMENT_STATUSES = new Set([
 ]);
 const ACCEPTED_ANNOUNCEMENT_RULE: DispatchAnnouncementRule = {
   projection: "accepted",
-  allowedStatuses: new Set(["assigned", "driver_accepted", "enroute_pickup", "active"]),
+  allowedStatuses: new Set(["driver_accepted", "enroute_pickup", "active"]),
   allowedDriverTaskStatuses: new Set(["accepted"]),
   allowedAssignmentStatuses: new Set(["accepted"]),
 };
