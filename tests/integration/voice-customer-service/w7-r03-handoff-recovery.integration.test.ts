@@ -2069,6 +2069,8 @@ describe.skipIf(!connectionString)(
           requiredCapabilities: r.requiredCapabilities,
           productPreference: q.runtimeProfileCode,
           passengerInstructions: null,
+          // As prepare_booking stores it for an immediate ride by the meter.
+          fareBasis: "meter",
         };
         return h.bookingRepo.createProposal({
           proposalRef: `prop_r06_v${proposalVersion}_${randomUUID()}`,
@@ -2084,7 +2086,7 @@ describe.skipIf(!connectionString)(
           resourceVersions: {},
           policyVersion: `scope-v${q.scopeVersion}`,
           locationEvidenceRefs,
-          authoritativeReadback: `請確認第二筆叫車：${q.pickup.address.address}至${q.dropoff.address.address}。`,
+          authoritativeReadback: `請確認第二筆叫車：${q.pickup.address.address}至${q.dropoff.address.address}，預估費率依跳表計費。`,
           readbackVersion: `v${proposalVersion}`,
           confirmationPurpose: "create_booking",
           expiresAt: new Date(Date.now() + 180_000).toISOString(),
