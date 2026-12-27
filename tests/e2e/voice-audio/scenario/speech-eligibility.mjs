@@ -151,6 +151,11 @@ export function judgeText(criteria, turn, text) {
 
   return {
     ok: missing.length === 0 && !reasons.has("negation_added"),
+    // The rule as first agreed. It ignores what else was heard, so this only
+    // shows which recordings the refusals added here turned down.
+    okByTermsAlone: terms
+      ? terms.every((term) => heard.includes(term))
+      : heard === script,
     exact: heard === script,
     reasons: [...reasons],
     // For reading only. 二十號 for 20號 never adds to `ok`.
@@ -318,6 +323,9 @@ export function judgeRecord(criteria, record) {
       measured: runs.length,
       passed: results.filter(({ ok }) => ok).length,
       exact: results.filter(({ exact }) => exact).length,
+      passed_by_terms_alone: results.filter(
+        ({ okByTermsAlone }) => okByTermsAlone,
+      ).length,
       passed_if_numerals_were_equal: results.filter(
         ({ okIfNumeralsWereEqual }) => okIfNumeralsWereEqual,
       ).length,
@@ -430,6 +438,15 @@ export function buildReport({ criteria, records, utterances, readAudio }) {
         ...(current ? { engines: current.engines } : {}),
       },
       adoptable,
+      refused_only_by_stricter_checks: attempts
+        .filter(
+          (attempt) =>
+            attempt.complete &&
+            !attempt.eligible &&
+            lowest(attempt, "passed_by_terms_alone") >=
+              criteria.rules.minimum_positions,
+        )
+        .map(({ attempt_id }) => attempt_id),
       attempts: attempts.length,
       complete_attempts: attempts.filter(({ complete }) => complete).length,
       positions,

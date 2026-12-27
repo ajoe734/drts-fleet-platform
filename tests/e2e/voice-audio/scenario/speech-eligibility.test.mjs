@@ -283,6 +283,14 @@ test("a lost or added negation is refused", () => {
     scriptOf("utt_b01_01").replace("我現在要叫車", "我現在不要叫車"),
   );
   assert.deepEqual([added.ok, added.reasons], [false, ["negation_added"]]);
+  // The first rule would have let it through, so the report says so.
+  assert.equal(added.okByTermsAlone, true);
+  const question = attempt("utt_g01_01", `${scriptOf("utt_g01_01")}不`);
+  const row = rowOf(report([question]), "utt_g01_01");
+  assert.equal(row.status, "gap");
+  assert.deepEqual(row.refused_only_by_stricter_checks, [
+    question.record.attempt_id,
+  ]);
 });
 
 test("a required phrase inside a longer number or time is refused", () => {
