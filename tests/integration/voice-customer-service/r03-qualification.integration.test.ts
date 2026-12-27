@@ -469,12 +469,15 @@ describe.skipIf(!connectionString)(
       ports: VoiceDomainToolPorts,
       session: Session,
       proposalRef: string,
+      /** Runs once the summary is on its way to the caller. */
+      whilePlaying: () => unknown = () => {},
     ) {
       const presented = await ports.executeToolCall(
         { name: "present_confirmation", args: { proposal_ref: proposalRef } },
         await ctxFor(session.voiceSessionId, `present_${randomUUID()}`),
       );
       expect(presented.outcome).toBe("ok");
+      await whilePlaying();
       const confirmationId = String(presented.data.confirmation_id);
       let completions = 0;
       const answer = await captureR03CallerEvidence(
@@ -610,19 +613,41 @@ describe.skipIf(!connectionString)(
       );
       expect(handoffs.rowCount).toBe(0);
     }
-    it("multi-fleet authorization rejects at confirmation with no order or receipt", async () => {
-      const session = await normalSession();
-      await pool.query(
+    const authorizeMultiFleet = (session: Session) =>
+      pool.query(
         "UPDATE voice.resource_scope SET runtime_mapping = runtime_mapping || $2::jsonb WHERE scope_id=$1",
         [
           session.scopeId,
           JSON.stringify({ operatingAuthorizationId: "multi-fleet-test" }),
         ],
       );
+    it("multi-fleet authorization rejects at confirmation with no order or receipt", async () => {
+      const session = await normalSession();
       const { ports } = makePorts();
       const ref = await prepare(ports, session);
-      const result = await confirm(ports, session, ref);
+      const result = await confirm(ports, session, ref, () =>
+        authorizeMultiFleet(session),
+      );
       await expectProductHandoff(session, ref, result);
+      expect(await counts(session)).toMatchObject({ orders: 0, receipts: 0 });
+    });
+    it("does not play a summary of a service that multi-fleet authorization already excludes", async () => {
+      const session = await normalSession();
+      await authorizeMultiFleet(session);
+      const { ports } = makePorts();
+      const ref = await prepare(ports, session);
+      const presented = await ports.executeToolCall(
+        { name: "present_confirmation", args: { proposal_ref: ref } },
+        await ctxFor(session.voiceSessionId, `present_${randomUUID()}`),
+      );
+      expect(presented).toMatchObject({
+        outcome: "rejected",
+        error_code: "CAPABILITY_UNAVAILABLE",
+        suggested_next_actions: ["request_handoff"],
+      });
+      expect((await repository.findProposalByRef(ref))?.status).toBe(
+        "invalidated",
+      );
       expect(await counts(session)).toMatchObject({ orders: 0, receipts: 0 });
     });
     it("scope version changed between prepare and confirm rejects stale qualification", async () => {
@@ -677,8 +702,9 @@ describe.skipIf(!connectionString)(
         const ref = await prepare(ports, session);
         const product =
           products.getRuntimeServiceProductByType("taxi_realtime")!;
-        products.updateServiceProduct(product.serviceProductId, patch);
-        const result = await confirm(ports, session, ref);
+        const result = await confirm(ports, session, ref, () => {
+          products.updateServiceProduct(product.serviceProductId, patch);
+        });
         await expectProductHandoff(session, ref, result);
         expect(await counts(session)).toMatchObject({ orders: 0, receipts: 0 });
       },
@@ -687,16 +713,80 @@ describe.skipIf(!connectionString)(
       const session = await normalSession();
       const { ports, products } = makePorts();
       const ref = await prepare(ports, session);
-      products.upsertRuntimeProfilePolicy({
-        runtimeProfileCode: "ordinary_taxi",
-        serviceProductCode: "taxi_realtime",
-        active: true,
-        effectiveFrom: "2026-01-01T00:00:00.000Z",
-        effectiveUntil: new Date(Date.now() - 1000).toISOString(),
+      const result = await confirm(ports, session, ref, () => {
+        products.upsertRuntimeProfilePolicy({
+          runtimeProfileCode: "ordinary_taxi",
+          serviceProductCode: "taxi_realtime",
+          active: true,
+          effectiveFrom: "2026-01-01T00:00:00.000Z",
+          effectiveUntil: new Date(Date.now() - 1000).toISOString(),
+        });
       });
-      await expect(confirm(ports, session, ref)).rejects.toMatchObject({
-        code: "MULTI_TAXI_SERVICE_PRODUCT_NOT_ALLOWED",
-      });
+      await expectProductHandoff(session, ref, result);
+      expect(await counts(session)).toMatchObject({ orders: 0, receipts: 0 });
+    });
+    // The same three changes, made before the summary plays. The caller must
+    // not hear a fare for a service that has already ended.
+    it.each<[string, (products: ServiceProductService) => unknown]>([
+      [
+        "the product is switched off",
+        (products) =>
+          products.updateServiceProduct(
+            products.getRuntimeServiceProductByType("taxi_realtime")!
+              .serviceProductId,
+            { active: false },
+          ),
+      ],
+      [
+        "the product takes reservations only",
+        (products) =>
+          products.updateServiceProduct(
+            products.getRuntimeServiceProductByType("taxi_realtime")!
+              .serviceProductId,
+            { timing: "reservation" },
+          ),
+      ],
+      [
+        "the runtime policy has expired",
+        (products) =>
+          products.upsertRuntimeProfilePolicy({
+            runtimeProfileCode: "ordinary_taxi",
+            serviceProductCode: "taxi_realtime",
+            active: true,
+            effectiveFrom: "2026-01-01T00:00:00.000Z",
+            effectiveUntil: new Date(Date.now() - 1000).toISOString(),
+          }),
+      ],
+    ])("does not play the summary once %s", async (_, end) => {
+      const session = await normalSession();
+      const { ports, products } = makePorts();
+      const ref = await prepare(ports, session);
+      expect(
+        (await repository.findProposalByRef(ref))?.authoritativeReadback,
+      ).toContain("預估費率依跳表計費");
+      end(products);
+      // The second try finds the proposal retired, not only the service gone.
+      for (const refusal of [
+        {
+          error_code: "CAPABILITY_UNAVAILABLE",
+          suggested_next_actions: ["request_handoff"],
+        },
+        { error_code: "PROPOSAL_EXPIRED" },
+      ]) {
+        const presented = await ports.executeToolCall(
+          { name: "present_confirmation", args: { proposal_ref: ref } },
+          await ctxFor(session.voiceSessionId, `present_${randomUUID()}`),
+        );
+        expect(presented).toMatchObject({ outcome: "rejected", ...refusal });
+      }
+      expect((await repository.findProposalByRef(ref))?.status).toBe(
+        "invalidated",
+      );
+      const confirmations = await pool.query(
+        "SELECT 1 FROM voice.confirmation WHERE voice_session_id=$1",
+        [session.voiceSessionId],
+      );
+      expect(confirmations.rowCount).toBe(0);
       expect(await counts(session)).toMatchObject({ orders: 0, receipts: 0 });
     });
     it("rejects location evidence that expires after prepare", async () => {
@@ -997,34 +1087,56 @@ describe.skipIf(!connectionString)(
         );
       }
       const pickupAt = new Date(Date.now() + 3_600_000).toISOString();
-      // Pair each legal input from #4244 with its persisted order projection.
+      // Pair each legal input from #4244 with its persisted order projection and
+      // with what the caller hears before agreeing to it.
       const examples = {
         pickup_location_ref: [
           session.pickupRef,
           { pickup: { addressId: stop } },
+          /：上車地點改為 [^。]+。/u,
         ],
-        pickup_point_ref: [point, { pickup: { addressId: point } }],
+        pickup_point_ref: [
+          point,
+          { pickup: { addressId: point } },
+          /：上車地點改為 [^。]+。/u,
+        ],
         dropoff_location_ref: [
           session.dropoffRef,
           { dropoff: { addressId: stop } },
+          /：下車地點改為 [^。]+。/u,
         ],
         timing: [
           { mode: "scheduled", pickup_at: pickupAt, time_zone: "Asia/Taipei" },
           { reservationWindowStart: pickupAt },
+          /：乘車時間改為 \d+月\d+日[^。]+。/u,
         ],
-        passenger_count: [3, { bookingRequirements: { passengerCount: 3 } }],
-        luggage_count: [2, { bookingRequirements: { luggageCount: 2 } }],
+        passenger_count: [
+          3,
+          { bookingRequirements: { passengerCount: 3 } },
+          /：乘客人數改為 3 位。/u,
+        ],
+        luggage_count: [
+          2,
+          { bookingRequirements: { luggageCount: 2 } },
+          /：行李數改為 2 件。/u,
+        ],
         luggage_size: [
           "standard",
           { bookingRequirements: { luggageSize: "standard" } },
+          /：行李尺寸改為 標準。/u,
         ],
         required_capabilities: [
           [],
           { bookingRequirements: { requiredCapabilities: [] } },
+          /：特殊需求改為 無。/u,
         ],
-        passenger_instructions: ["請在北門等候", { notes: "請在北門等候" }],
-      } satisfies { [K in keyof Changes]-?: [Changes[K], object] };
-      const [value, expectedOrder] = examples[field];
+        passenger_instructions: [
+          "請在北門等候",
+          { notes: "請在北門等候" },
+          /：接送指示改為 請在北門等候。/u,
+        ],
+      } satisfies { [K in keyof Changes]-?: [Changes[K], object, RegExp] };
+      const [value, expectedOrder, heard] = examples[field];
       const changes = changesSchema.parse({ [field]: value });
       const ref = await prepareChange(ports, session, id, changes);
       const proposal = await repository.findProposalByRef(ref);
@@ -1038,6 +1150,7 @@ describe.skipIf(!connectionString)(
         },
       });
       expect(proposal?.payload.changes).toStrictEqual(changes);
+      expect(proposal?.authoritativeReadback).toMatch(heard);
       expect(await readChangeOrder(session, id)).toStrictEqual(original);
 
       // Creation writes a command receipt. An ordinary change instead exposes

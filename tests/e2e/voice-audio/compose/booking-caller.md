@@ -115,8 +115,11 @@ const row = await caller.reply();
 對應示例市南港區園區街3號。DEV-4 中壢的兩個地址均不相符。
 
 原案 evt_b01_rb 要求預估費率。[handlePrepareBooking](../../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts)
-的即時叫車覆誦目前沒有此欄，即使辨識完全吻合也會擋下確認並回報
-`missing_rate`。合成正例用跳表費率作為完整條件範例。比對只接受本案
+在即時一般計程車的覆誦說「預估費率依跳表計費」（VCS-JOURNEYQA-001-DEV-10）。
+[離線提案](../../../unit/voice-readback-length-20261224/offline-call.ts)接正式產品目錄，正例直接使用
+API 回傳的整句，測試不補字。目錄不是只按表計費、預約或其他產品時，覆誦不提費率，
+確認會被 `missing_rate` 或 `wrong_booking` 擋下。
+提案另有接送指示或行李時，API 會在費率之前唸出，本案沒有要求這些條件，所以同樣擋下。漏費率負例由測試從正式覆誦刪去該句。比對只接受本案
 即時、一位、一般計程車、無額外行李或需求及已知地點與計費用語。
 依 [VoiceLocationService](../../../../apps/api/src/modules/geo/voice-location.service.ts)
 分別核對 placeId、normalizedAddress、司機地址和 pickupPlan 的乘客描述與覆誦附註。
@@ -139,7 +142,7 @@ full-booking 隔離映像內執行同一測試檔，核對輸出包含 `rendered
 | 觸發情境                                 | 基準與修正檢核                                                                                                                                                | 邊界                                                                    |
 | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
 | 有道路或地標時 wrong_booking             | 正式 [book](../../../unit/voice-readback-length-20261224/offline-call.ts) 產生無線索、道路、地標、兩者皆有四種提案。matchesRequest 接受相符附註，拒絕矛盾道路 | Geo 後端與儲存層用記憶體資料                                            |
-| 括號及地標標籤阻擋作答                   | words 與 checkSummary 核對完整句子。四種提案可選 reject，缺費率禁止確認，測試補費率後選 utt_b01_02                                                            | 模擬辨識只驗選檔                                                        |
+| 括號及地標標籤阻擋作答                   | words 與 checkSummary 核對完整句子。四種正式覆誦可選 reject，也可原樣選 utt_b01_02。刪去費率後禁止確認                                                        | 模擬辨識只驗選檔                                                        |
 | 逐字 ASR 擋下正確覆誦                    | heardReadback 核對真合成聲音與 UA 偵測結果。帶費率正例送出確認，截斷、錯地、替換播放均擋下                                                                    | 離線 espeak-ng、正式 Worker 編碼、合成 RTP 及通話事件、UA play 用記錄器 |
 | 固定兩段無法回答追問                     | 基準 compileCase 只有兩段，nextTurn 可回 party 或 pickup。檢查原檔及轉碼雜湊、不同首問、重述後再追問與缺件原因                                                | 不補錄、不代答                                                          |
 | 短缺、錯地、截斷或過期仍可能送確認       | 舊 runBooking 看封包比例與 ACK。新測試核對整句、地址與條件、同輪提案、播放完成、競態與單次發送                                                                | 合成正反事件                                                            |
