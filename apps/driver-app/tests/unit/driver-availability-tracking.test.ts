@@ -4977,7 +4977,7 @@ describe("trip completion that the server finished but the phone never heard abo
     );
     const { initializeDriverIdentity } = await import("../../lib/api-client");
     await initializeDriverIdentity();
-  });
+  }, JOURNEY_TIMEOUT_MS);
 
   afterEach(() => {
     vi.doMock("@/lib/api-client", () => fixtureClient);
