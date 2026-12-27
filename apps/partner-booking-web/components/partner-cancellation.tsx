@@ -4,13 +4,46 @@ import { useEffect, useState, type ReactNode } from "react";
 import type { PartnerOrderReadRecord } from "@drts/contracts";
 import { type Locale, t } from "@/lib/translations";
 
+function Deadline({
+  value,
+  locale,
+  label,
+}: {
+  value: string | null | undefined;
+  locale: Locale;
+  label: string;
+}) {
+  const end = typeof value === "string" ? Date.parse(value) : NaN;
+  if (!value || !Number.isFinite(end)) return null;
+  return (
+    <p>
+      {label}{" "}
+      <time dateTime={value}>
+        {new Intl.DateTimeFormat(locale === "zh" ? "zh-TW" : "en-GB", {
+          timeZone: "Asia/Taipei",
+          year: "numeric",
+          month: "short",
+          day: "numeric",
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+          ...(end % 1000 ? { fractionalSecondDigits: 3 } : {}),
+          hourCycle: "h23",
+        }).format(end)}
+      </time>
+    </p>
+  );
+}
+
 /** Mounted with a new key for each server snapshot. The command checks again on submit. */
 export function PartnerCancellation({
   snapshot,
+  modifiableUntil,
   locale,
   children,
 }: {
   snapshot: PartnerOrderReadRecord["cancellationWindow"];
+  modifiableUntil: PartnerOrderReadRecord["modifiableUntil"];
   locale: Locale;
   children: ReactNode;
 }) {
@@ -52,32 +85,29 @@ export function PartnerCancellation({
     };
   }, [allowed, asOf, end]);
 
-  if (!known) return <p>{t("read.cancelUnknown", undefined, locale)}</p>;
+  const label = (key: string) => t(key, undefined, locale);
   return (
     <>
-      {end !== null && until ? (
-        <p>
-          {t("read.cancelUntil", undefined, locale)}{" "}
-          <time dateTime={until}>
-            {new Intl.DateTimeFormat(locale === "zh" ? "zh-TW" : "en-GB", {
-              timeZone: "Asia/Taipei",
-              year: "numeric",
-              month: "short",
-              day: "numeric",
-              hour: "2-digit",
-              minute: "2-digit",
-              second: "2-digit",
-              ...(end % 1000 ? { fractionalSecondDigits: 3 } : {}),
-              hourCycle: "h23",
-            }).format(end)}
-          </time>
-        </p>
-      ) : null}
-      {allowed && !expired ? (
+      {known && (
+        <Deadline
+          value={until}
+          locale={locale}
+          label={label("read.cancelUntil")}
+        />
+      )}
+      {!known ? (
+        <p>{label("read.cancelUnknown")}</p>
+      ) : allowed && !expired ? (
         children
       ) : (
-        <p role="status">{t("read.cancelClosed", undefined, locale)}</p>
+        <p role="status">{label("read.cancelClosed")}</p>
       )}
+      <Deadline
+        value={modifiableUntil}
+        locale={locale}
+        label={label("read.modifyUntil")}
+      />
+      <p>{label("read.flightChanges")}</p>
     </>
   );
 }

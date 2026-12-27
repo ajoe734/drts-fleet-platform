@@ -247,6 +247,7 @@ function transport(
         return envelope({
           ...record(),
           status: options.completed ? "completed" : record().orderStatus,
+          modifiableUntil: "2099-01-01T08:00:00Z",
           cancellationWindow: options.missingWindow
             ? undefined
             : {
@@ -531,6 +532,10 @@ describe.each([
       "2099-01-01T09:00:00Z",
     );
     expect(container.querySelector("time")?.textContent).toContain("17:00:00");
+    expect(container.querySelectorAll("time")[1]?.dateTime).toBe(
+      "2099-01-01T08:00:00Z",
+    );
+    expect(container.textContent).toContain("Report flight changes to support");
     const button = { name: "Cancel this booking" };
     expect(getByRole("button", button)).toBeTruthy();
     act(() => {

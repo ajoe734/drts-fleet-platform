@@ -62,8 +62,7 @@ export const AIRPORT_BANKS: Record<AirportBankId, AirportBank> = {
     tierEn: "ELITE DEMO PRIVILEGE",
     quota: { used: 3, total: 12 },
     hero: "世界卡禮賓，從家門到登機門。",
-    heroSub:
-      "Elite Demo 卡友機場接送服務。航班異動請主動聯絡客服。",
+    heroSub: "Elite Demo 卡友機場接送服務。航班異動請主動聯絡客服。",
     support: "0800-000-101",
     holder: { name: "陳〇明", last4: "8842", nameEn: "CHEN, M." },
     airports: ["桃園 TPE", "松山 TSA"],
@@ -75,7 +74,7 @@ export const AIRPORT_BANKS: Record<AirportBankId, AirportBank> = {
     ],
     perks: [
       "示意方案每年 12 趟接送",
-      "商務車型免費升等 2 趟",
+      "示意方案可升等商務車 2 趟",
       "航班異動可洽客服",
     ],
   },
@@ -99,7 +98,7 @@ export const AIRPORT_BANKS: Record<AirportBankId, AirportBank> = {
     quota: { used: 2, total: 8 },
     hero: "樹我視界，接送每一段安心旅程。",
     heroSub:
-      "Prism 世界卡專屬接送禮遇，從你出發那一刻就開始照顧。準時、安全、全程可追蹤。",
+      "Prism 世界卡專屬接送禮遇，從你出發那一刻就開始照顧。可在行程頁查看接送進度。",
     support: "0800-000-102",
     holder: { name: "林〇芸", last4: "6071", nameEn: "LIN, Y." },
     airports: ["桃園 TPE", "松山 TSA"],
@@ -140,7 +139,11 @@ export const AIRPORT_BANKS: Record<AirportBankId, AirportBank> = {
       "台中 · 彰化",
       "台南 · 高雄",
     ],
-    perks: ["示意方案每年 6 趟接送", "商務車型免費升等 1 趟", "24 小時尊榮客服"],
+    perks: [
+      "示意方案每年 6 趟接送",
+      "示意方案可升等商務車 1 趟",
+      "24 小時尊榮客服",
+    ],
   },
   northwind: {
     id: "northwind",
@@ -172,7 +175,11 @@ export const AIRPORT_BANKS: Record<AirportBankId, AirportBank> = {
       "台中 · 彰化",
       "台南 · 高雄",
     ],
-    perks: ["示意方案每年 10 趟接送", "商務車型免費升等 3 趟", "專屬禮賓秘書"],
+    perks: [
+      "示意方案每年 10 趟接送",
+      "示意方案可升等商務車 3 趟",
+      "專屬禮賓秘書",
+    ],
   },
 };
 
@@ -252,8 +259,8 @@ export const AIRPORT_FEATURES: AirportFeature[] = [
     p: "M3 7h18v10H3zM3 11h18",
   },
   {
-    t: "即時行程追蹤",
-    d: "出發當日查看司機位置與預計抵達時間。",
+    t: "查看行程進度",
+    d: "更新行程即可查看最新派車狀態與可用的司機位置。",
     p: "M12 21s7-5.4 7-11a7 7 0 10-14 0c0 5.6 7 11 7 11zM12 12a2 2 0 100-4 2 2 0 000 4z",
   },
   {
@@ -273,7 +280,7 @@ export const AIRPORT_STEPS: AirportStep[] = [
   {
     n: "01",
     t: "驗證卡別資格",
-    d: "以網銀身分或卡號末四碼確認您的接送權益與剩餘趟次。",
+    d: "請向發卡機構確認接送權益與實際剩餘趟次。",
   },
   {
     n: "02",
@@ -288,9 +295,13 @@ export const AIRPORT_STEPS: AirportStep[] = [
   {
     n: "04",
     t: "完成預約 · 派車",
-    d: "即時為您配對專業司機，以簡訊與推播通知。",
+    d: "請保留預約編號，到確認頁查看派車狀態與取消期限。",
   },
-  { n: "05", t: "行程追蹤", d: "出發當日即時查看司機位置與預計抵達時間。" },
+  {
+    n: "05",
+    t: "查看行程",
+    d: "航班異動請主動回報客服，確認改期後再更新行程。",
+  },
 ];
 
 export interface AirportFaq {
@@ -305,7 +316,7 @@ export const AIRPORT_FAQ: AirportFaq[] = [
   },
   {
     q: "需要提前多久預約？",
-    a: "建議於用車時間前 24 小時完成預約，以確保派車。離峰時段最快可於 3 小時前預約；尖峰或連假期間建議提早安排。",
+    a: "可預約時段請依方案及實際預約結果確認，尖峰或連假期間建議提早安排。",
   },
   {
     q: "航班延誤或提早，司機會等候嗎？",
@@ -321,7 +332,7 @@ export const AIRPORT_FAQ: AirportFaq[] = [
   },
   {
     q: "如何取消或改期？",
-    a: "請在預約確認頁或收據頁查看該筆期限，期限內可按「取消此預約」。改期請聯絡客服，經確認後更新行程查看新時間。費用與權益依適用方案確認。",
+    a: "請在預約確認頁或收據頁查看該筆期限，可取消時請按「取消此預約」。改期另有期限，請儘早聯絡客服，經確認後更新行程查看新時間。費用與權益依適用方案確認。",
   },
 ];
 

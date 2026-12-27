@@ -263,6 +263,7 @@ export function PartnerBookingRecord({
         <PartnerCancellation
           key={order.orderId + ":" + order.cancellationWindow?.asOf}
           snapshot={order.cancellationWindow}
+          modifiableUntil={order.modifiableUntil}
           locale={locale}
         >
           {cancelForm}

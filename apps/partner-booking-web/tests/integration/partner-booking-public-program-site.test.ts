@@ -1,6 +1,7 @@
 /** @vitest-environment jsdom */
 import type { BusinessDispatchSubtype } from "@drts/contracts";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { createElement } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import Selector from "@/app/[tenantSlug]/program/page";
 import Embed from "@/app/[tenantSlug]/program/embed/page";
@@ -8,6 +9,13 @@ import ProgramSite from "@/app/[tenantSlug]/program/site/page";
 import SiteScreen from "@/app/[tenantSlug]/program/site/[screen]/page";
 import { clearPartnerEntryAuthorityCacheForTests } from "@/lib/api-client";
 import { PARTNER_LOCALE_COOKIE } from "@/lib/locale-config";
+import { LanguageProvider } from "@/lib/i18n";
+import { AIRPORT_BANK_ORDER } from "@/lib/airport-site-data";
+
+vi.mock("next/navigation", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("next/navigation")>()),
+  useRouter: () => ({ refresh: vi.fn() }),
+}));
 
 let locale: "en" | undefined;
 vi.mock("next/headers", () => ({
@@ -59,6 +67,55 @@ function mockActiveEntry(tenantSlug: string, subtype: BusinessDispatchSubtype) {
   vi.stubGlobal("fetch", fetch);
   return fetch;
 }
+
+it.each(["zh", "en"] as const)(
+  "shows manual flight changes, per-booking deadlines and illustrative fees in %s",
+  async (language) => {
+    const en = language === "en";
+    locale = en ? "en" : undefined;
+    for (const tenantSlug of AIRPORT_BANK_ORDER) {
+      const fetch = mockActiveEntry(tenantSlug, "credit_card_airport_transfer");
+      const form = await Embed({
+        params: Promise.resolve({ tenantSlug }),
+        searchParams: Promise.resolve({ partnerUserRef: "SIM-preview" }),
+      });
+      const { container, unmount } = render(
+        createElement(LanguageProvider, {
+          defaultLocale: language,
+          children: form,
+        }),
+      );
+      expect(container.textContent).toContain(
+        en ? "cancellation and change deadlines" : "取消與改期期限",
+      );
+      expect(container.textContent).toContain(
+        en ? "Report flight changes to support" : "航班異動請聯絡客服",
+      );
+      expect(container.textContent).toContain(en ? "waiting fees" : "等候費用");
+      expect(container.textContent).not.toMatch(
+        /自動追蹤|自動同步航班|延誤自動順延|免費等候|3 小時內取消|live flight tracking|auto-rescheduled/i,
+      );
+      fireEvent.click(
+        screen.getByRole("button", { name: en ? "Start booking" : "開始預約" }),
+      );
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: en ? "Continue to review" : "前往確認",
+        }),
+      );
+      expect(container.textContent).toContain(
+        en ? "The figures above are examples" : "以上金額為模擬示意",
+      );
+      expect(container.textContent).toContain(
+        en ? "Subject to issuer confirmation" : "待發卡機構確認",
+      );
+      expect(fetch.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([
+        "/api/partner/entries/" + tenantSlug,
+      ]);
+      unmount();
+    }
+  },
+);
 
 it.each([
   ["acme", "credit_card_airport_transfer"],
