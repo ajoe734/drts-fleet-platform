@@ -46,6 +46,7 @@ type BasemapContextValue = {
   status: OpsMapBasemapStatus;
   tiles: OpsMapTile[];
   failedTileCount: number;
+  outcomes: Record<string, TileOutcome>;
   attempts: Record<string, number>;
   externalLayerAttempt: number;
   retrying: boolean;
@@ -90,11 +91,13 @@ export function DispatchBasemapProvider({
 
   const reportTile = useCallback((id: string, outcome: TileOutcome | null) => {
     setOutcomes((current) => {
+      const next = { ...current };
       if (outcome) {
-        return { ...current, [id]: outcome };
+        next[id] = outcome;
+      } else {
+        delete next[id];
       }
-      const { [id]: _removed, ...rest } = current;
-      return rest;
+      return next;
     });
   }, []);
 
@@ -172,6 +175,7 @@ export function DispatchBasemapProvider({
         status,
         tiles,
         failedTileCount,
+        outcomes,
         attempts,
         externalLayerAttempt,
         retrying,
@@ -239,6 +243,7 @@ export function DispatchTileLayer({
     attempts,
     externalLayerAttempt,
     failedTileCount,
+    outcomes,
     reportExternalLayer,
     status,
     tiles,
@@ -293,6 +298,9 @@ export function DispatchTileLayer({
               objectFit: "cover",
               left: `${(tile.leftPx / viewport.width) * 100}%`,
               top: `${(tile.topPx / viewport.height) * 100}%`,
+              // Hides the browser's broken-image box behind the pins.
+              visibility:
+                outcomes[id]?.result === "failed" ? "hidden" : "visible",
             }}
           />
         );

@@ -1860,7 +1860,7 @@ function renderDispatchSpatialBoard({
   selectedServiceArea,
   selectedPolicyCode,
   buildMapHref,
-  resetMapViewHref,
+  buildMapFilterHref,
   focus,
   missingFocusOrderId,
 }: {
@@ -1873,15 +1873,11 @@ function renderDispatchSpatialBoard({
   selectedServiceArea: string;
   selectedPolicyCode: string;
   buildMapHref: (
-    overrides: Partial<{
-      mapZoom: number;
-      mapLat: number;
-      mapLng: number;
-      mapServiceArea: string;
-      mapPolicyCode: string;
-    }>,
+    overrides: Partial<{ mapZoom: number; mapLat: number; mapLng: number }>,
   ) => string;
-  resetMapViewHref: string;
+  buildMapFilterHref: (
+    overrides: Partial<{ mapServiceArea: string; mapPolicyCode: string }>,
+  ) => string;
   focus: OrderMapPosition | null;
   missingFocusOrderId: string | null;
 }) {
@@ -1921,7 +1917,8 @@ function renderDispatchSpatialBoard({
     <section
       className="spatial-board"
       id="dispatch-map"
-      style={spatialBoardStyle}
+      // Keeps the board clear of the sticky page header after "Locate on map".
+      style={{ ...spatialBoardStyle, scrollMarginTop: 80 }}
       data-ops-map-fallback-reason={model.fallbackReason}
       data-ops-map-policy-codes={model.overlays.policyCodes.join("|")}
       data-ops-map-provider-status={model.providerStatus}
@@ -2008,7 +2005,7 @@ function renderDispatchSpatialBoard({
         {["all", ...serviceAreaOptions].map((serviceArea) => (
           <Link
             key={`service-area:${serviceArea}`}
-            href={buildMapHref({ mapServiceArea: serviceArea })}
+            href={buildMapFilterHref({ mapServiceArea: serviceArea })}
             style={{ textDecoration: "none", color: "inherit" }}
           >
             <Pill
@@ -2025,7 +2022,7 @@ function renderDispatchSpatialBoard({
         {["all", ...policyCodeOptions].map((policyCode) => (
           <Link
             key={`policy:${policyCode}`}
-            href={buildMapHref({ mapPolicyCode: policyCode })}
+            href={buildMapFilterHref({ mapPolicyCode: policyCode })}
             style={{ textDecoration: "none", color: "inherit" }}
           >
             <Pill
@@ -2234,7 +2231,10 @@ function renderDispatchSpatialBoard({
                   {t("dispatch.workflow.map.zoomOut", locale)}
                 </Pill>
               </Link>
-              <Link href={resetMapViewHref} style={spatialMapControlStyle}>
+              <Link
+                href={buildMapFilterHref({})}
+                style={spatialMapControlStyle}
+              >
                 <Pill theme={theme} tone="neutral">
                   {t("dispatch.workflow.map.resetView", locale)}
                 </Pill>
@@ -3148,19 +3148,24 @@ export default async function DispatchPage({
       mapServiceArea: overrides.mapServiceArea ?? selectedMapServiceArea,
       mapPolicyCode: overrides.mapPolicyCode ?? selectedMapPolicyCode,
     });
-  const resetOpsMapViewHref = buildDispatchHref({
-    board,
-    product: selectedProduct,
-    timing: selectedTiming,
-    license: selectedLicense,
-    fleet: selectedFleet,
-    approval: selectedApproval,
-    eligibility: selectedEligibility,
-    facet: selectedFacet,
-    workItemId: focusWorkItemId,
-    mapServiceArea: selectedMapServiceArea,
-    mapPolicyCode: selectedMapPolicyCode,
-  });
+  // No position or zoom: the map then fits the orders that match the filter,
+  // instead of staying on an order that was located before.
+  const buildOpsMapFilterHref = (
+    overrides: Partial<{ mapServiceArea: string; mapPolicyCode: string }>,
+  ) =>
+    buildDispatchHref({
+      board,
+      product: selectedProduct,
+      timing: selectedTiming,
+      license: selectedLicense,
+      fleet: selectedFleet,
+      approval: selectedApproval,
+      eligibility: selectedEligibility,
+      facet: selectedFacet,
+      workItemId: focusWorkItemId,
+      mapServiceArea: overrides.mapServiceArea ?? selectedMapServiceArea,
+      mapPolicyCode: overrides.mapPolicyCode ?? selectedMapPolicyCode,
+    });
   const mapPositionByOrderId = new Map<string, OrderMapPosition>(
     opsMapBoard
       ? visibleOwnedByBoard.map((order) => {
@@ -4553,7 +4558,7 @@ export default async function DispatchPage({
                     selectedServiceArea: selectedMapServiceArea,
                     selectedPolicyCode: selectedMapPolicyCode,
                     buildMapHref: buildOpsMapHref,
-                    resetMapViewHref: resetOpsMapViewHref,
+                    buildMapFilterHref: buildOpsMapFilterHref,
                     focus: selectedOwnedOrder
                       ? (mapPositionByOrderId.get(selectedOwnedOrder.orderId) ??
                         null)
