@@ -196,18 +196,32 @@ async function mount(options: MountOptions = {}) {
 
 function queryButtonsByLabel(matcher: string | RegExp): HTMLButtonElement[] {
   // Full-page role lookups re-compute accessible names for unrelated controls
-  // on every poll. Skip plain-text buttons whose names cannot match. Let
-  // Testing Library decide visibility, roles and names in each remaining group.
+  // on every poll. Skip plain-text buttons (including simple span wrappers
+  // with no ARIA/alt/title/form/svg descendants) whose text cannot match.
+  // Let Testing Library decide visibility, roles and names in each remaining group.
+  const matchesText = (value: string) =>
+    typeof matcher === "string" ? value === matcher : matcher.test(value);
   const groups = new Set<HTMLElement>();
   for (const button of document.querySelectorAll<HTMLButtonElement>(
     'button, [role~="button"]',
   )) {
     const text = (button.textContent ?? "").replace(/\s+/g, " ").trim();
+    const spacedText =
+      button.childElementCount === 0
+        ? text
+        : Array.from(button.childNodes, (node) => node.textContent ?? "")
+            .join(" ")
+            .replace(/\s+/g, " ")
+            .trim();
     if (
-      button.childElementCount === 0 &&
       !button.matches("[aria-label], [aria-labelledby], [title], [id]") &&
       !button.closest("label") &&
-      !(typeof matcher === "string" ? text === matcher : matcher.test(text))
+      (button.childElementCount === 0 ||
+        !button.querySelector(
+          "[aria-label], [aria-labelledby], [title], [alt], [role], input, textarea, select, svg",
+        )) &&
+      !matchesText(text) &&
+      !matchesText(spacedText)
     )
       continue;
     if (button.parentElement) groups.add(button.parentElement);
