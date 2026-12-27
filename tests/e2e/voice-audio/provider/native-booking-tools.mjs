@@ -406,8 +406,15 @@ export function judgeNativeBooking({
           str(ctx.providerResponseId) &&
           ctx.providerCallId === judgment.providerCallId &&
           judgment.providerItemId === `1:${item.id}` &&
-          ctx.sourceUtteranceRefs?.length === 1 &&
-          ctx.sourceUtteranceRefs[0] === armed.sourceUtteranceRef &&
+          Array.isArray(ctx.sourceUtteranceRefs) &&
+          (judgment.decision === "confirm"
+            ? ctx.sourceUtteranceRefs.length === 1 &&
+              ctx.sourceUtteranceRefs[0] === armed.sourceUtteranceRef
+            : ctx.sourceUtteranceRefs.length >= 1 &&
+              ctx.sourceUtteranceRefs.length <= 8 &&
+              new Set(ctx.sourceUtteranceRefs).size ===
+                ctx.sourceUtteranceRefs.length &&
+              ctx.sourceUtteranceRefs.includes(armed.sourceUtteranceRef)) &&
           (judgment.decision === "confirm"
             ? ctx.providerResponseId === judgment.providerResponseId &&
               u?.providerResponseId === ctx.providerResponseId &&

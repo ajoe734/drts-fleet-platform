@@ -693,6 +693,17 @@ test("same actual session: refuse provenance, cross-line/turn, replay, cancellat
   }
   const reject = await fixture("reject");
   const rejectTool = reject.exchanges.find((e) => e.kind === "tool_execution");
+  rejectTool.context.sourceUtteranceRefs.unshift("synthetic-previous-turn");
+  assert.equal(judgeNativeBooking(reject).liveAuthorized, false);
+  const wrongSource = structuredClone({
+    ...reject,
+    buildInstructions: undefined,
+  });
+  wrongSource.buildInstructions = reject.buildInstructions;
+  wrongSource.exchanges.find(
+    (e) => e.kind === "tool_execution",
+  ).context.sourceUtteranceRefs = ["unrelated"];
+  rejected(wrongSource, "unbound_judgment_call");
   assert.equal(rejectTool.context.confirmationUtterance, undefined);
   assert.equal(
     rejectTool.context.providerResponseId,
