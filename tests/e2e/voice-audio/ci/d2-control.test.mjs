@@ -637,7 +637,7 @@ test("all and only the pinned artifacts are mandatory and opaque or sensitive tr
       });
     },
     (a) => (a.rows[2].reference.uri = "https://example.invalid"),
-    (a) => (a.rows[1].bytes = Buffer.alloc(48 * 1024 + 1)),
+    (a) => (a.rows[1].bytes = Buffer.alloc(materialLimit + 1)),
   ]) {
     const f = fixture();
     change(f.artifacts);
@@ -710,11 +710,173 @@ test("missing records, tampered receipt, partial pins or GitHub history cannot b
   }
 });
 
-test("size limit includes base64, the receipt and every previous run, with no silent truncation", async () => {
+const materialLimit = 96 * 1024;
+const receiptLimit = 16 * 1024;
+const wireLimit = 192 * 1024;
+
+// Retain the real module catalog and lock. Generate a larger, valid ELF
+// dependency list of exactly the requested canonical byte size.
+function sizedPbx(size) {
+  const f = fixture({
+    changePbx(manifest) {
+      const needed = manifest.elf[0].needed;
+      let left = size - manifestBytes(manifest).length;
+      while (left > 128) {
+        const name = ("libfixture" + needed.length).padEnd(95, "x") + ".so";
+        left -= name.length + (needed.length ? 3 : 2);
+        needed.push(name);
+      }
+      needed.push("lib".padEnd(left - 6, "x") + ".so");
+    },
+  });
+  assert.equal(f.artifacts.rows[1].bytes.length, size);
+  return f;
+}
+
+function materialBytes(f) {
+  return f.artifacts.rows.reduce((sum, row) => sum + row.bytes.length, 0);
+}
+function receiptBytes(f) {
+  return [...f.receipts.values()].reduce((sum, bytes) => sum + bytes.length, 0);
+}
+
+function stageFixture(f) {
+  const receipts = Array.from(f.receipts, ([uri, bytes]) => [
+    uri,
+    bytes.toString("base64"),
+  ]);
+  const runs = [
+    current,
+    ...f.pins.map(({ runId, attempt, recordSha256 }) => ({
+      runId,
+      attempt,
+      recordSha256,
+    })),
+  ];
+  return {
+    provider: f.plan.provider,
+    control: {
+      hosted: {
+        candidateSha,
+        pricing: f.rates.pricing,
+        provider: {
+          receipt: f.receipt,
+          executionAuthorization: f.grant.executionAuthorization,
+        },
+        artifacts: f.artifacts.rows.map(({ reference, bytes }) => [
+          reference.uri,
+          bytes.toString("base64"),
+        ]),
+      },
+      run: current,
+      approval: f.grant.approval,
+      capabilities: f.deployment.capabilities,
+      spend: { readAt: now, runs, records: f.records, receipts },
+    },
+  };
+}
+
+test("the pinned 57,222-byte PBX profile reaches both preflights intact in memory", async () => {
+  const f = sizedPbx(57222);
+  f.artifacts.rows.pop();
+  f.artifacts.totalCount--;
+  f.plan.provider.output = [];
+  const json = manifestBytes(stageFixture(f));
+  assert.equal(stageFixture(f).control.hosted.artifacts[1][1].length, 76296);
+  assert.equal(json.length, 85053);
+  assert.ok(json.length > 48 * 1024);
+  await accepted(f, 0);
+});
+
+test("the aggregate raw material limit is inclusive and rejects one excess byte before GitHub", async () => {
+  const base = fixture();
+  const metadata = materialBytes(base) - base.artifacts.rows[1].bytes.length;
+  for (const extra of [0, 1]) {
+    const f = sizedPbx(materialLimit - metadata + extra);
+    assert.equal(materialBytes(f), materialLimit + extra);
+    assert.ok(manifestBytes(stageFixture(f)).length < wireLimit);
+    if (!extra) await accepted(f, 0);
+    else {
+      await refused(f, "unverified_materials");
+      assert.equal(f.reads.length, 0);
+    }
+  }
+});
+
+// Vary only numeric values which are themselves pinned and settled.
+// This keeps every test receipt valid, without whitespace or extra keys.
+function historyAt(size) {
   const f = fixture();
-  for (let i = 1; i <= 40; i++) f.past(i, 1);
-  await refused(f, "unsafe_control");
-  assert.equal(f.reads.filter((path) => path.endsWith("/approvals")).length, 1);
+  let count = 0;
+  while (receiptBytes(f) < size) f.past(++count, 1);
+  const excess = receiptBytes(f) - size;
+  const last = [...f.receipts.values()].at(-1).length;
+  const g = fixture();
+  let additional = excess === 0 ? 0 : last - excess;
+  if (excess !== 0) count--;
+  for (let i = 1; i <= count; i++) {
+    const digits = Math.min(4, additional);
+    g.past(i, 10 ** digits);
+    additional -= digits;
+  }
+  assert.equal(receiptBytes(g), size);
+  return g;
+}
+
+test("all previous settlement receipts count towards the inclusive raw receipt limit", async () => {
+  const exact = historyAt(receiptLimit);
+  await accepted(
+    exact,
+    exact.records.reduce((s, r) => s + r.settledUsdMicros, 0),
+  );
+  const excess = historyAt(receiptLimit + 1);
+  assert.ok(manifestBytes(stageFixture(excess)).length < wireLimit);
+  await refused(excess, "ledger_unverified");
+  assert.equal(
+    excess.reads.filter((path) => path.endsWith("/approvals")).length,
+    0,
+  );
+});
+
+function wireAt(target) {
+  // Base64 increases in four-byte steps. Adjust the digits in one real
+  // settlement first, then size the PBX to land on the exact UTF-8 boundary.
+  for (const amount of [1, 10, 100, 1000]) {
+    const history = (size) => {
+      const f = sizedPbx(size);
+      for (let i = 1; i <= 82; i++) f.past(i, i === 1 ? amount : 1);
+      return f;
+    };
+    const delta = target - manifestBytes(stageFixture(history(57222))).length;
+    if (delta % 4) continue;
+    const f = history(57222 + (delta / 4) * 3);
+    assert.equal(manifestBytes(stageFixture(f)).length, target);
+    assert.ok(materialBytes(f) < materialLimit);
+    assert.ok(receiptBytes(f) < receiptLimit);
+    return f;
+  }
+  assert.fail("unreachable staged byte target");
+}
+
+test("UTF-8 limit includes every base64 pair and every previous run, without truncation", async () => {
+  const old = fixture();
+  for (let i = 1; i <= 40; i++) old.past(i, 1);
+  const size = manifestBytes(stageFixture(old)).length;
+  assert.ok(size > 48 * 1024 && size <= wireLimit);
+  await accepted(old, 40);
+  const exact = wireAt(wireLimit);
+  await accepted(
+    exact,
+    exact.records.reduce((s, r) => s + r.settledUsdMicros, 0),
+  );
+  const excess = wireAt(wireLimit + 1);
+  await refused(excess, "unsafe_control");
+  assert.equal(
+    excess.reads.filter((path) => path.endsWith("/approvals")).length,
+    1,
+  );
+  assert.equal(excess.records.length, 82);
+  assert.equal(excess.receipts.size, 82);
 });
 
 test("an unconfirmed settlement cannot smuggle bytes through the full-hold path", async () => {

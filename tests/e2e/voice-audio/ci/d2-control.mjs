@@ -32,7 +32,11 @@ import {
 } from "./d2-approval.mjs";
 import { preflightD2Ledger } from "./d2-ledger.mjs";
 
-const maxControlBytes = 48 * 1024;
+// The protected in-process dispatch consumes JSON directly. These are
+// aggregate byte budgets, not a new limit for transporting a single secret.
+const maxMaterialBytes = 96 * 1024;
+const maxReceiptBytes = 16 * 1024;
+const maxStagedBytes = 192 * 1024;
 const maxAge = MAX_READBACK_AGE_SECONDS * 1000;
 const need = (ok) => check(ok, "controller", "unverified");
 const supplied = (value) => need(value !== undefined);
@@ -149,14 +153,16 @@ async function checkedLedger(request, control, sources, observe, readAt) {
     },
     async readReceipt(uri) {
       const raw = await readReceipt(uri);
-      if (raw.bytes !== null) {
-        need(raw.bytes instanceof Uint8Array);
-        receiptBytes += raw.bytes.byteLength;
-        need(receiptBytes <= maxControlBytes);
-      }
-      const snapshot = observe(raw);
-      if (snapshot.bytes !== null) {
-        snapshot.bytes = Buffer.from(snapshot.bytes);
+      shape({ readAt: timestamp, bytes: supplied })(raw, "receipt");
+      const { readAt, bytes } = raw;
+      // Clone only the visible byte range. A tiny subarray can be backed
+      // by a much larger store buffer that structuredClone would copy.
+      const snapshot = observe({ readAt, bytes: null });
+      if (bytes !== null) {
+        need(bytes instanceof Uint8Array);
+        receiptBytes += bytes.byteLength;
+        need(receiptBytes <= maxReceiptBytes);
+        snapshot.bytes = Buffer.from(bytes);
         receipts.set(uri, snapshot.bytes);
       }
       return snapshot;
@@ -243,7 +249,7 @@ function materials(snapshot, plan, grant, deployment, pricing) {
   for (const { reference, bytes } of snapshot.rows) {
     need(bytes instanceof Uint8Array && bytes.byteLength > 0);
     total += bytes.byteLength;
-    need(total <= maxControlBytes && !artifacts.has(reference.uri));
+    need(total <= maxMaterialBytes && !artifacts.has(reference.uri));
     const copy = Buffer.from(bytes);
     verifyArtifactBytes(reference, copy);
     artifacts.set(reference.uri, copy);
@@ -272,25 +278,38 @@ function materials(snapshot, plan, grant, deployment, pricing) {
   };
 }
 
-function encode(map) {
-  return Array.from(map, ([uri, bytes]) => [
-    uri,
-    Buffer.from(bytes).toString("base64"),
-  ]);
-}
-
 function stage(provider, control) {
   const { hosted, spend } = control;
+  // Count the exact JSON envelope (including URI keys and empty string
+  // quotes) before allocating the base64 strings. Padding is per entry.
+  let encodedBytes = 0;
+  function slots(map) {
+    return Array.from(map, ([uri, bytes]) => {
+      encodedBytes += 4 * Math.ceil(bytes.length / 3);
+      return [uri, ""];
+    });
+  }
+  const artifacts = slots(hosted.artifacts);
+  const receipts = slots(spend.receipts);
   const payload = {
     provider,
     control: {
       ...control,
-      hosted: { ...hosted, artifacts: encode(hosted.artifacts) },
-      spend: { ...spend, receipts: encode(spend.receipts) },
+      hosted: { ...hosted, artifacts },
+      spend: { ...spend, receipts },
     },
   };
+  const size = manifestBytes(payload).length + encodedBytes;
+  need(size <= maxStagedBytes);
+  for (const [map, entries] of [
+    [hosted.artifacts, artifacts],
+    [spend.receipts, receipts],
+  ]) {
+    for (const entry of entries)
+      entry[1] = map.get(entry[0]).toString("base64");
+  }
   const json = manifestBytes(payload);
-  need(json.length <= maxControlBytes);
+  need(json.length === size);
   const text = json.toString("utf8");
   need(scanObjectForDeniedPatterns({ payload, text }).ok);
   return text;
@@ -414,7 +433,7 @@ export async function preflightD2Control(workflow, sources) {
     // Do not forward arbitrary bytes, even when the pin matches.
     for (const { settlementReceipt, ...record } of spend.records) {
       const bytes = spend.receipts.get(settlementReceipt?.uri);
-      if (bytes) need(Buffer.from(bytes).equals(manifestBytes(record)));
+      if (bytes) need(bytes.equals(manifestBytes(record)));
     }
 
     reason = "unsafe_control";

@@ -45,7 +45,10 @@ if (!result.ok) throw new Error(result.reason);
 1. 等候使用者本人核准時只保留獨立鎖定的版本與授權索引。受保護工作獲放行後，才重新讀取各來源、GitHub 全部歷史與每次 attempt、收據與費率。開始時間、每份讀回及可用的 HTTP Date 到最終檢查均不得超過五分鐘。過期或時鐘倒退即停止，必須重新取證，不能只刷新時間戳。
 2. DEV-27 只回傳判斷結果。控制端以私有快照留住那次驗過的紀錄、pins 和收據，從 pins 投影 `spend.runs`，加上當次執行。缺結算證據保留全額。單次上限 US$5，累計 US$20，當次以核准上限計。
 3. 依 [手動預檢](d2-approval.md#手動預檢) 在記憶體組裝 `{provider, control}`。兩個 Map 轉為標準 base64 配對清單，檢查解碼內容、欄位與序列化結果。直接呼叫正式 dispatch，讓它重新取得本人核准歷史、環境設定與時間，核對 policy 摘要、已花、當次上限和餘額。不得列印或保存原文、例外、GitHub 回應或傳入的憑證。
-4. **目前傳遞限制**。本版對齊單一環境 secret 的使用方式，採 48 KiB 的完整 UTF-8 JSON 上限，含 base64、所有紀錄與收據。超限整份拒絕。現行固定 PBX manifest 單檔 57,222 bytes，已超過此值。合成正例只驗證契約。正式接線須由原工作流程負責方解決容量和讀取時機，例如在受保護 job 核准後於程序內讀取原件並為該通道另核定容量。不可截短、重編原件、改寫授權摘要或在等候前放入會過期的快照。本卡未修改 workflow 或設定 secret。
+4. **傳輸與記憶體分開處理**。單一 GitHub 環境 secret 的上限仍為 48 KiB（49,152 bytes），現行固定 PBX 的 `drts-build.json` 原件 57,222 bytes，單獨的 base64 已有 76,296 bytes。即使沒有 trace 或歷史，測試的完整輸入也需 85,053 bytes。這份材料不能走單一 secret。應在核准後由受保護的讀取端在同一程序內組裝、呼叫並丟棄。這裡的 `D2_CONTROL` 是函式參數中的字串，不會寫入作業系統環境、檔案、工作輸出或 GitHub。既有 workflow 尚未採用這個讀取端。
+5. **離線預檢的總量限制**。原始材料合計 96 KiB（98,304 bytes），以固定 PBX 原件為基準，另留 41,082 bytes 給原始授權及去識別 trace。歷史收據合計 16 KiB（16,384 bytes），可容納測試中 82 筆短格式結算收據。兩者分帳，依 Uint8Array 可見範圍逐筆累加，複製該筆前檢查，含上限。儲存端也應限制讀取量，避免先下載大型內容。
+6. **完整 JSON 上限**。採 192 KiB（196,608 bytes），約 149 KiB 用於上述兩組原件的 base64，其餘留給索引、URI、授權、紀錄和編碼開銷。此值是獨立上限，兩組原件各自合格仍可能合計超限。先以空字串計量含換行的標準 UTF-8 JSON，再逐份加上 `4 × ceil(bytes / 3)`，確認未超限才建立 base64 字串，最後比對實際序列化長度。這些容量只限定程序內的預檢，不增加單一 secret 容量。超過任何一個上限都整份拒絕，不截短歷史，也不改寫或重新序列化原始證據。
+7. **下游再驗**。DEV-27 及正式 dispatch 仍會驗證所有紀錄和 pins、位元組雜湊、金額、授權與時效。`list` 預設最多 1,024 列，`spend.runs` 包含本次，最多保留 1,023 筆歷史，且仍須滿足所有容量限制。dispatch 解析同一 JSON，逐筆檢查 base64 標準編碼及重複 URI。離線反例分別驗證三種容量的臨界值與多 1 byte，另驗 40 筆歷史的實際大小超過 48 KiB 時仍可在記憶體逐筆核算。
 
 ## 可重跑的離線驗收
 
@@ -60,7 +63,7 @@ if (!result.ok) throw new Error(result.reason);
 
 ```sh
 d=tests/e2e/voice-audio/ci
-timeout 45s node --test "$d/d2-control.test.mjs"
+timeout 90s node --test --experimental-test-isolation=none "$d/d2-control.test.mjs"
 timeout 45s node_modules/.bin/eslint --max-warnings=0 "$d"/d2-control*.mjs
 timeout 40s node_modules/.bin/prettier --check "$d"/d2-control*
 ```
