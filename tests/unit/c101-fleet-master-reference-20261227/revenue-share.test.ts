@@ -150,6 +150,7 @@ it("uses the form's group rule only for matching affiliations on the same fleet"
   ] as const) {
     const rule = await createRevenueShareRule(client, fleetPartnerId, {
       ...form,
+      driverGroup: "vm-blue",
       ...scope,
     });
     expect(rule).toMatchObject(scope);

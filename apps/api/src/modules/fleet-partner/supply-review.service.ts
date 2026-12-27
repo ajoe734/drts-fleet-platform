@@ -500,7 +500,11 @@ export class SupplyReviewService implements OnModuleInit {
       return await this.fleetPartnerService?.getFleetPartner(fleetPartnerId);
     } catch (error) {
       // Historical submissions can outlive the master. Surface other read failures.
-      if (error instanceof ApiRequestError && error.code === "NOT_FOUND") {
+      if (
+        error instanceof ApiRequestError &&
+        error.getStatus() === HttpStatus.NOT_FOUND &&
+        error.code === "NOT_FOUND"
+      ) {
         return undefined;
       }
       throw error;

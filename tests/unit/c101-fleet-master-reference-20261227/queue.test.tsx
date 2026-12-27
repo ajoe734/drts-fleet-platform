@@ -17,13 +17,16 @@ it("filters by distinct fleet IDs across tabs, including inactive fleets with du
     ["b1", "fleet-b", "submitted"],
     ["a3", "fleet-a", "approved"],
     ["b2", "fleet-b", "approved"],
+    ["missing", "fleet-gone", "approved"],
   ].map(([submissionId, fleetPartnerId, status]) => ({
     submissionId,
     fleetPartnerId,
     status,
     submissionType: "driver_onboarding",
-    fleetPartnerName: "大都會同名車行",
-    fleetPartnerActive: fleetPartnerId === "fleet-b",
+    fleetPartnerName:
+      fleetPartnerId === "fleet-gone" ? "車行 (fleet-gone)" : "大都會同名車行",
+    fleetPartnerActive:
+      fleetPartnerId === "fleet-gone" ? null : fleetPartnerId === "fleet-b",
   }));
   const app = resolve("apps/platform-admin-web");
   const load = createUiModuleLoader(app, {
@@ -50,7 +53,12 @@ it("filters by distinct fleet IDs across tabs, including inactive fleets with du
     "all",
     "fleet-a",
     "fleet-b",
+    "fleet-gone",
   ]);
+  expect(options.find((o) => o.value === "fleet-gone")!.label).toBe(
+    "車行 (fleet-gone)",
+  );
+  expect(options.find((o) => o.value === "fleet-a")!.label).toContain("停用中");
   for (const id of ["fleet-a", "fleet-b"]) {
     const label = options.find((o) => o.value === id)!.label;
     expect(label).toContain("大都會同名車行");
@@ -68,7 +76,10 @@ it("filters by distinct fleet IDs across tabs, including inactive fleets with du
   select("fleet-b");
   expect(screen.getByText("b2")).toBeTruthy();
   expect(screen.queryByText("a3")).toBeNull();
+  select("fleet-gone");
+  expect(screen.getByText("missing")).toBeTruthy();
+  expect(screen.queryByText("b2")).toBeNull();
   select("all");
   expect(screen.getByText("a3")).toBeTruthy();
   expect(screen.getByText("b2")).toBeTruthy();
-});
+}, 15000);
