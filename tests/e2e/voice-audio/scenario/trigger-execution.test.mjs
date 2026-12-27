@@ -116,6 +116,10 @@ async function harness(t, id, options = {}) {
         feed = callbacks;
         return line.source.subscribe(callbacks);
       },
+      currentPlayback(id) {
+        const audio = line.source.currentPlayback(id);
+        return audio?.proposalIdHash ? { ...audio, ...options.alters } : audio;
+      },
     },
     send: line.send,
     clock,
@@ -592,6 +596,24 @@ test("yes waits for the whole readback of the one open proposal", async (t) => {
       assert.equal(rejections[0]?.code, "invalid_deadline");
     else assert.equal(stopped, reason);
     assert.equal(h.ua.played.length, 1);
+  }
+});
+
+test("a playback that is not the one the proposal was read out in is refused", async (t) => {
+  for (const [alters, reason] of [
+    [undefined, undefined],
+    [{ proposalVersion: 2 }, "stale_generation"],
+    [{ playbackIdHash: "playback#other" }, "stale_generation"],
+    [{ playbackGeneration: 2 }, "stale_generation"],
+    [{ proposalIdHash: "proposal#p2" }, "unknown_proposal"],
+    // It began before the caller's last clip, so it is no reply to that.
+    [{ startedAtMs: 0 }, "event_timeout"],
+  ]) {
+    const h = await harness(t, "VA-R09", { alters });
+    await h.session();
+    await h.readback("p1");
+    assert.equal(h.ua.played.length, reason ? 1 : 2);
+    if (reason) assert.equal((await h.ends()).reason, reason);
   }
 });
 
