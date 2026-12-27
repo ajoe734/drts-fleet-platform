@@ -1401,3 +1401,200 @@ test("audit records null call references as violations with the production hashe
     assert.equal(audit.formal_status, "not_run");
   }
 });
+
+// ---- When an observation happened, not when it arrived -----------------------------------
+
+const RESUME = "VA-R06/resumeAfterReconnect";
+const early = "non_monotonic_clock";
+const stale = "stale_generation";
+const lose = (generation, atMs) => ["provider_disconnected", generation, atMs];
+const regain = (generation, atMs) => ["session_reconnected", generation, atMs];
+const load = (generation, atMs) => ["snapshot_loaded", generation, atMs];
+const asked = (h) => h.heard(RESUME);
+const rebuilt = (h) => h.readback("p3");
+/** Speech that began now, with `during` before its end. */
+const around = (speak, during) => async (h, tell) => {
+  h.uaFrame("speech_started", { id: 90 });
+  await settle();
+  h.step(5);
+  during.forEach(tell);
+  await speak(h);
+};
+const endsAsking = async (h) => {
+  h.step(500);
+  h.uaFrame("speech_ended", { id: 90, audio: { sha256: "q", asks: RESUME } });
+  await settle();
+};
+
+// 0 is the moment of the late answer. All of it arrives at +10 or after that.
+for (const [name, script, played, codes, reason = "event_timeout"] of [
+  ["late but in order", [lose(1, 2), regain(2, 4), load(2, 6), asked], 1, []],
+  ["all at once", [lose(1, 0), regain(2, 0), load(2, 0), asked], 1, []],
+  [
+    "a loss before the turn",
+    [lose(1, -1), regain(2, 4), load(2, 6), asked],
+    0,
+    [early, stale, stale],
+  ],
+  [
+    "a return before the loss",
+    [lose(1, 3), regain(2, 1), load(2, 6), asked],
+    0,
+    [early],
+  ],
+  [
+    "a snapshot before the return",
+    [lose(1, 2), regain(2, 5), load(2, 4), asked],
+    0,
+    [early],
+  ],
+  [
+    "times below zero",
+    [lose(1, -5e6), regain(2, -4e6), load(2, -3e6), asked],
+    0,
+    [early, early, early],
+  ],
+  [
+    "a refused loss leaves the generation and what was observed",
+    [lose(1, 5), lose(2, 3), regain(2, 7), load(2, 8), asked],
+    1,
+    [early],
+  ],
+  [
+    "a refused return does not move the time",
+    [lose(1, 1), regain(8, 9), regain(2, 3), load(2, 3), asked],
+    1,
+    [stale],
+  ],
+  [
+    "a refused time can be followed by the right one",
+    [lose(1, 3), regain(2, 1), regain(2, 4), load(2, 4), asked],
+    1,
+    [early],
+  ],
+  [
+    "the same loss once more, at the time of the return",
+    [lose(1, 2), regain(2, 2), load(2, 5), lose(1, 2), asked],
+    1,
+    [early],
+  ],
+  [
+    "a question that was heard before its observations came",
+    [asked, lose(1, 2), regain(2, 4), load(2, 6)],
+    1,
+    [],
+  ],
+  [
+    "a question that began before the loss",
+    [around(endsAsking, [lose(1, 11), regain(2, 12), load(2, 13)])],
+    0,
+    [],
+  ],
+  [
+    "a question between the loss and the return",
+    [lose(1, 10), asked, regain(2), load(2)],
+    0,
+    [],
+  ],
+  [
+    "a readback between the loss and the return",
+    [lose(1, 10), rebuilt, regain(2), load(2)],
+    0,
+    [],
+  ],
+  // The connection that the run goes on with is known to be gone. The loss is
+  // refused, and neither what it had reached nor the run can go on.
+  [
+    "a later loss that arrives after the snapshot",
+    [lose(1, 2), regain(2, 4), load(2, 8), lose(2, 7), asked],
+    0,
+    [early],
+    early,
+  ],
+  [
+    "a loss before the last clip that arrives after it",
+    [lose(1, 2), regain(2, 4), load(2, 6), asked, lose(2, 9), rebuilt],
+    1,
+    [early],
+    early,
+  ],
+  [
+    "a later loss at a time that has not come",
+    [lose(1, 2), regain(2, 4), load(2, 6), lose(2, 1e6), asked],
+    0,
+    [early],
+    early,
+  ],
+  [
+    "a later loss without a time",
+    [lose(1, 2), regain(2, 4), load(2, 6), lose(2, NaN), asked],
+    0,
+    [early],
+    early,
+  ],
+])
+  test(`R06 compares the times of its connection events: ${name}`, async (t) => {
+    const h = await r06(t, ["first", "second", "expires"]);
+    assert.equal(h.roles().at(-1), "confirmSecondExpired");
+    const start = h.clock.now();
+    const tell = ([type, generation, offset]) =>
+      h.sees(type, {
+        generation,
+        ...(offset !== undefined && { atMs: start + offset }),
+      });
+    h.step(10);
+    for (const act of script)
+      if (typeof act === "function") await act(h, tell);
+      else tell(act);
+    const result = await h.ends();
+    assert.equal(result.reason, reason);
+    assert.deepEqual(
+      h.roles().slice(4),
+      played ? ["resumeAfterReconnect"] : [],
+    );
+    assert.deepEqual(
+      result.rejections.map(({ code }) => code),
+      codes,
+    );
+  });
+
+test("no turn answers what was said while the connection was lost", async (t) => {
+  const h = await harness(t, "VA-R06");
+  await h.session();
+  await h.readback("p1");
+  await h.confirms("p1");
+  steps.drops(h);
+  await h.heard("VA-R06/requestSecond");
+  assert.equal(h.roles().at(-1), "confirmFirst");
+  steps.returns(h);
+  assert.equal(h.roles().at(-1), "confirmFirst");
+  await h.heard("VA-R06/requestSecond");
+  assert.equal(h.roles().at(-1), "requestSecond");
+  assert.deepEqual((await h.ends()).rejections, []);
+});
+
+test("a grant that ended before its place in the order releases nothing", async (t) => {
+  for (const [name, at, played, codes] of [
+    ["after the acceptance", ({ accepted }) => accepted, 1, []],
+    ["between the clip and the acceptance", ({ said }) => said, 0, []],
+    ["before the last clip", ({ said }) => said - 1, 0, [early]],
+    ["below zero", () => -1, 0, [early]],
+  ]) {
+    const h = await harness(t, "VA-S05");
+    await h.session();
+    await h.readback("p1");
+    const said = h.clock.now();
+    h.step();
+    await h.confirms("p1");
+    const accepted = h.clock.now();
+    await h.heard("VA-S05/newCommand");
+    h.sees("grant_expired", { atMs: at({ said, accepted }) });
+    const { rejections } = await h.ends();
+    assert.equal(h.ua.played.length, 2 + played, name);
+    assert.deepEqual(
+      rejections.map(({ code }) => code),
+      codes,
+      name,
+    );
+  }
+});

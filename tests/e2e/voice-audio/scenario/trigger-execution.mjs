@@ -81,6 +81,9 @@ export function createTriggerRun({
   let heard = null;
   let lastProposal = null;
   let generation = null; // Of the connection that was lost last.
+  let connectionAtMs = 0; // Of the last accepted event about a connection.
+  let connectedAtMs = 0; // The earliest that the current connection can have begun.
+  let lost = false; // No connection has followed the lost one yet.
   let ending = null;
   let result = null;
   let disarm;
@@ -154,20 +157,27 @@ export function createTriggerRun({
 
   // ---- What a turn waits for -------------------------------------------------------
 
-  /** The observations of `after`, in order, since the turn it counts from. */
+  /**
+   * The observations of `after`, in order, since the turn it counts from. Their
+   * own times have to agree with that order, not only their arrival.
+   */
   function followed({ after, since }, { proposalIdHash }) {
     const from =
       since === undefined
         ? next
         : turns.findIndex(({ role }) => role === since) + 1;
     let at = 0;
-    for (const { type, turn, subject } of log)
+    let lastAtMs = 0;
+    for (const { type, atMs, turn, subject } of log)
       if (
         turn >= from &&
         type === after[at] &&
+        atMs >= lastAtMs &&
         (subject === undefined || subject === proposalIdHash)
-      )
+      ) {
         at++;
+        lastAtMs = atMs;
+      }
     return at === after.length;
   }
 
@@ -227,6 +237,8 @@ export function createTriggerRun({
     // Something else was said since, so the kept reply is not the last word.
     if (heard && spokenAtMs() > heard.startedAtMs) heard = null;
     if (!heard) return;
+    // What began on a lost connection cannot ask for the next clip.
+    if (lost || heard.startedAtMs < connectedAtMs) return;
     if (heard.proposalIdHash) {
       const target = turn.unlessReadback ? turns[next + 1] : turn;
       if (target.hear !== "readback") return finish("unexpected_readback");
@@ -248,8 +260,8 @@ export function createTriggerRun({
     if (now > state.atMs)
       state = applyEvent(state, { type: "tick", atMs: now }).state;
   }
-  function note(type, subject) {
-    log.push({ type, turn: next, subject });
+  function note({ type, atMs }, name = type, subject) {
+    log.push({ type: name, atMs, turn: next, subject });
   }
 
   function observe(event) {
@@ -274,10 +286,10 @@ export function createTriggerRun({
   function react(event) {
     const { type } = event;
     if (type === "sip_bye") return hungUp(event);
-    if (type === "handoff_withdrawn") note(type);
-    if (type === "handoff_requested") note(type);
+    if (type === "handoff_withdrawn") note(event);
+    if (type === "handoff_requested") note(event);
     if (type === "receipt_committed" && event.proposalIdHash === lastProposal)
-      note(type);
+      note(event);
     if (type === "tool_call_completed") {
       if (event.preparedProposal)
         effects.set(
@@ -290,7 +302,7 @@ export function createTriggerRun({
         event.operationIdHash &&
         event.operationIdHash === effects.get(lastProposal)?.operationIdHash
       )
-        note("operation_accepted");
+        note(event, "operation_accepted");
     }
     if (next === turns.length && plan.ending)
       return ENDINGS[plan.ending](event);
@@ -323,13 +335,30 @@ export function createTriggerRun({
     const { type } = event;
     const refused = (code) =>
       void rejections.push({ accepted: false, code, event });
+    function untimely() {
+      refused(REJECTIONS.NON_MONOTONIC_CLOCK);
+      // A refused loss changes nothing. But unless it is older than the current
+      // connection, that one is gone, and what it reached cannot count either.
+      if (
+        type === "provider_disconnected" &&
+        generation !== null &&
+        generationAt(event.generation) &&
+        event.generation > generation &&
+        !(event.atMs < connectedAtMs)
+      )
+        finish(REJECTIONS.NON_MONOTONIC_CLOCK);
+    }
     if (
       !EXTERNAL_OBSERVATIONS.includes(type) ||
       !observations.provides.includes(type)
     )
       return finish("unknown_observation");
-    if (!Number.isSafeInteger(event.atMs) || event.atMs > clock.now())
-      return refused(REJECTIONS.NON_MONOTONIC_CLOCK);
+    if (
+      !Number.isSafeInteger(event.atMs) ||
+      event.atMs < 0 ||
+      event.atMs > clock.now()
+    )
+      return untimely();
     tick(clock.now());
     if (call()?.stage !== "session_ready")
       return refused(REJECTIONS.OUT_OF_ORDER_STAGE);
@@ -338,6 +367,15 @@ export function createTriggerRun({
       if (!known || answered.has(event.proposalIdHash))
         return refused(REJECTIONS.UNKNOWN_PROPOSAL);
     }
+    // Observations may arrive late, and several at once, so their own times
+    // count. None is older than the last clip, and those about the connection
+    // are not older than each other. Nothing refused here moves these limits.
+    const connection = CONNECTION.includes(type);
+    if (
+      event.atMs < (commands.at(-1)?.atMs ?? 0) ||
+      (connection && event.atMs < connectionAtMs)
+    )
+      return untimely();
     if (type === "provider_disconnected") {
       if (!generationAt(event.generation))
         return refused(REJECTIONS.MISSING_CORRELATION);
@@ -354,12 +392,19 @@ export function createTriggerRun({
       (generation === null || event.generation !== generation + 1)
     )
       return refused(REJECTIONS.STALE_GENERATION);
+    if (connection) connectionAtMs = event.atMs;
+    if (
+      type === "provider_disconnected" ||
+      (type === "session_reconnected" && lost)
+    ) {
+      connectedAtMs = event.atMs;
+      lost = type === "provider_disconnected";
+    }
     note(
+      event,
       type,
       type === "proposal_expiry_staged" ? event.proposalIdHash : undefined,
     );
-    // What was said on the lost connection cannot ask for the next clip.
-    if (type === "provider_disconnected") heard = null;
     consider();
   }
 
