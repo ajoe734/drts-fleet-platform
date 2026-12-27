@@ -2,6 +2,7 @@
 
 import type { ApiClient } from "@drts/api-client";
 import type {
+  CreateFleetPartnerRevenueShareRuleCommand,
   FleetHumanRoleRecord,
   ManageFleetHumanRoleCommand,
   FleetStaffInvitationView,
@@ -283,7 +284,7 @@ export function normalizeRuleRecord(
     tenantServiceProgramId:
       asString(record.tenantServiceProgramId) || undefined,
     sourcePlatform: asString(record.sourcePlatform) || undefined,
-    driverGroup: asString(record.driverGroup) || undefined,
+    driverGroup: asString(record.driverGroupId) || undefined,
     formula:
       (firstString(record, "formula") as FleetRuleFormula) ||
       "percent_of_gross",
@@ -489,7 +490,7 @@ export async function createRevenueShareRule(
   fleetPartnerId: string,
   form: FleetRuleFormState,
 ) {
-  const body: Record<string, unknown> = {
+  const body: CreateFleetPartnerRevenueShareRuleCommand = {
     appliesTo: form.appliesTo,
     formula: form.formula,
     effectiveFrom: form.effectiveFrom,
@@ -504,8 +505,8 @@ export async function createRevenueShareRule(
   if (form.sourcePlatform) {
     body.sourcePlatform = form.sourcePlatform;
   }
-  if (form.driverGroup) {
-    body.driverGroup = form.driverGroup;
+  if (form.appliesTo === "driver_group" && form.driverGroup) {
+    body.driverGroupId = form.driverGroup;
   }
   if (form.rateBps) {
     body.rateBps = Number(form.rateBps);
