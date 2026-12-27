@@ -1,13 +1,24 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createBookingReturnCheck } from "./booking-return.mjs";
+import { observeBookingApi } from "./drive-call.mjs";
 import { observerSha256 } from "./native-readonly.mjs";
+import { projectToolExecutionObservation } from "../../../../tools/voice-d2-live-provider/api-observer-proxy.mjs";
 import { encodeRtpPacket } from "../sip-to-llm-sim/sip-rtp-ua.mjs";
 import {
+  computeUlawRms,
   encodeWavPcm16,
   ulawToPcm16Le,
   linear16SampleToUlaw,
@@ -22,12 +33,13 @@ const asset = (name) =>
       import.meta.url,
     ),
   );
-const consent = asset("b01-confirm");
+const consent = asset("b01-confirm-kokoro");
 // The waveform control is NOT a recording of the simulated transcript.
 // This tests the chain and its refusal to award real credit, not ASR.
 const take = (name) => asset(name).subarray(10 * 160, 60 * 160);
 const sound = take("l02-fee-question");
 const silence = Buffer.alloc(160, 255);
+const extraMs = (answer) => Math.max(0, answer.length / 8 - 1000);
 const callId = "private@compose",
   channel = "private-channel",
   media = "private-external",
@@ -70,7 +82,19 @@ function datagram(ms, from, to, data) {
   return Buffer.concat([header, data]);
 }
 
-function packets(answer, { lost, late, extra, foreign }) {
+function packets(
+  answer,
+  {
+    lost,
+    late,
+    extra,
+    foreign,
+    reorder,
+    earlier,
+    caller = consent,
+    origin = 0,
+  },
+) {
   const header = Buffer.alloc(24);
   header.writeUInt32LE(0xa1b2c3d4);
   header.writeUInt32LE(1, 20);
@@ -82,7 +106,7 @@ function packets(answer, { lost, late, extra, foreign }) {
     const line = reply ? "SIP/2.0 200 OK" : method + " sip:a SIP/2.0";
     pc.push(
       datagram(
-        ms,
+        ms + origin,
         reply ? 15060 : 15061,
         reply ? 15061 : 15060,
         Buffer.from(
@@ -102,8 +126,9 @@ function packets(answer, { lost, late, extra, foreign }) {
   sip(1000, "INVITE", 16000);
   sip(1010, "INVITE", 16010, true);
   sip(1020, "ACK");
-  for (let i = 0; i < 335; i++) {
-    const ms = 1100 + i * 20;
+  const extension = extraMs(answer);
+  for (let i = 0; i < 335 + extension / 20; i++) {
+    const ms = origin + 1100 + i * 20;
     const data = (clip, at) =>
       i >= at && i < at + clip.length / 160
         ? clip.subarray((i - at) * 160, (i - at + 1) * 160)
@@ -114,16 +139,20 @@ function packets(answer, { lost, late, extra, foreign }) {
         16000,
         16010,
         encodeRtpPacket({
-          sequenceNumber: i,
+          sequenceNumber: reorder && (i === 100 || i === 101) ? 201 - i : i,
           timestamp: 160 * i,
           ssrc: 11,
-          payload: data(consent, 15),
+          payload: data(caller, 15),
         }),
       ),
     );
     if (lost && i === 225) continue;
     const payload =
-      extra && i === 290 ? answer.subarray(0, 160) : data(answer, 205);
+      earlier && i >= 151 && i <= 157
+        ? answer.subarray(0, 160)
+        : extra && i === 290
+          ? answer.subarray(0, 160)
+          : data(answer, 205);
     pc.push(
       datagram(
         ms,
@@ -138,12 +167,12 @@ function packets(answer, { lost, late, extra, foreign }) {
       ),
     );
   }
-  sip(8000, "BYE");
-  sip(8010, "BYE", 0, true);
+  sip(8000 + extension, "BYE");
+  sip(8010 + extension, "BYE", 0, true);
   if (late)
     pc.push(
       datagram(
-        8030,
+        8030 + extension + origin,
         16010,
         16000,
         encodeRtpPacket({
@@ -160,9 +189,11 @@ function packets(answer, { lost, late, extra, foreign }) {
 function database() {
   const slot = {
     voice_session_id: session,
+    input_epoch: 5,
     call_id: "db",
     confirmation_id: confirmation,
     proposal_id: "proposal",
+    proposal_status: "consumed",
     proposal_ref: "ref",
     operation_ref: "op",
     intent_id: "intent",
@@ -183,6 +214,8 @@ function database() {
     work_status: "pending",
   };
   const booked = {
+    action: "create_owned_order",
+    hangup: null,
     orderId: slot.order_id,
     orderVersion: 1,
     orderStatus: "created",
@@ -203,8 +236,15 @@ function database() {
   };
   const offered = {
     ...booked,
+    hangup: {
+      recordingState: "finalized",
+      closureSha256: sha("closure"),
+      completion: { recordingSha256: sha("recording") },
+    },
+    orderRecordingSha256: sha("recording"),
     orderVersion: 3,
     orderStatus: "assigned",
+    dispatchCommandId: "dispatch-command",
     dispatchWorkStatus: "completed",
     dispatchJobs: [{ id: "job", status: "assigned" }],
     offers: [{ id: "offer", jobId: "job", taskId: "task", status: "assigned" }],
@@ -214,6 +254,9 @@ function database() {
   };
   const proof = {
     snapshot_sha256: digest(offered),
+    order: "assigned",
+    driver_sha256: sha("driver"),
+    vehicle_sha256: sha("vehicle"),
     work: "completed",
     assignment: "assigned",
     task: "pending_acceptance",
@@ -270,13 +313,18 @@ function native(answer) {
     ["provider_connected", 1100],
     ["arguments_complete", 4100, call],
     ["tool_result_sent", 4400, { ...call, output_sha256: digest(apiResult) }],
-    ["response_created", 4600, { provider_turn_sha256: turn }],
+    ["response_create", 4420, { tool_choice: "unset" }],
+    [
+      "response_created",
+      4600,
+      { provider_turn_sha256: turn, event_id_sha256: sha("start") },
+    ],
     [
       "response_done",
       5110,
       { provider_turn_sha256: turn, event_id_sha256: sha("e3") },
     ],
-    ["provider_disconnected", 8030, { termination: "close" }],
+    ["provider_disconnected", 8030 + extraMs(answer), { termination: "close" }],
   ].map(([event_type, at_ms, fields], i) => ({
     ...own,
     event_type,
@@ -286,6 +334,7 @@ function native(answer) {
   }));
   const approved = {
     provider: "openai_realtime",
+    workerImageDigest: "sha256:" + sha("image"),
     model: "gpt-realtime",
     region: "us-central1",
     protocol: "ga",
@@ -310,7 +359,12 @@ function native(answer) {
   };
   const workerBuild = {
     observerUrl: "file:///local",
-    program: { entrySha256: sha("entry"), programSha256: sha("program") },
+    program: {
+      candidateSha,
+      workerImageDigest: approved.workerImageDigest,
+      entrySha256: sha("entry"),
+      programSha256: sha("program"),
+    },
   };
   const worker = {
     exec_argv: ["--import", workerBuild.observerUrl],
@@ -351,7 +405,18 @@ function native(answer) {
       5110,
       {
         type: "response.done",
-        response: { id: "answer", status: "completed" },
+        response: {
+          id: "answer",
+          status: "completed",
+          output: [
+            {
+              id: "reply",
+              type: "message",
+              role: "assistant",
+              content: [{ type: "output_audio" }],
+            },
+          ],
+        },
       },
     ],
   ].map(([at_ms, frame], i) => ({
@@ -359,6 +424,15 @@ function native(answer) {
     at_ms,
     frame: { ...frame, event_id: "e" + i },
   }));
+  nativeFrames.splice(1, 0, {
+    ...scope,
+    at_ms: 4600,
+    frame: {
+      type: "response.created",
+      response: { id: "answer" },
+      event_id: "start",
+    },
+  });
   const playout = Array.from({ length: answer.length / 160 }, (_, i) => ({
     ...scope,
     callId,
@@ -366,7 +440,7 @@ function native(answer) {
     media,
     sessionId: session,
     generation: 3,
-    playbackId: "new",
+    playbackId: "answer",
     responseId: "answer",
     index: i,
     at_ms: 5000 + 20 * i,
@@ -375,6 +449,14 @@ function native(answer) {
   return {
     nativeFrames,
     playout,
+    timing: {
+      playbackId: "answer",
+      generation: 3,
+      outcome: "completed",
+      generatedAudioMs: answer.length / 8,
+      sentAudioMs: answer.length / 8,
+      queuedAudioMs: 0,
+    },
     approved,
     workerBuild,
     buildInstructions: () => "system",
@@ -389,6 +471,8 @@ function inputs(directory, answer, heard) {
     playbackId: "old",
     playbackGeneration: 2,
     playbackSequence: 7,
+    armedAtInputEpoch: 4,
+    principalId: "worker",
     sourceUtteranceRefs: ["source"],
     proposal: {
       voiceSessionId: session,
@@ -396,6 +480,7 @@ function inputs(directory, answer, heard) {
       taskRef: "prepare",
       intentId: "intent",
       proposalId: "proposal",
+      proposalVersion: 1,
       proposalRef: "ref",
     },
   };
@@ -420,18 +505,6 @@ function inputs(directory, answer, heard) {
         admitted_session_sha256: sha(session),
       },
     ],
-    executions: [
-      {
-        kind: "tool_execution",
-        status_code: 200,
-        tool_name: tool,
-        session_sha256: sha(session),
-        generation: 1,
-        provider_turn_sha256: sha("generate"),
-        call_id_sha256: sha("native"),
-        outcome: "ok",
-      },
-    ],
     exchanges: [
       {
         kind: "tool_execution",
@@ -442,12 +515,19 @@ function inputs(directory, answer, heard) {
         data: structuredClone(apiResult),
         context: {
           voiceSessionId: session,
+          resourceScopeId: "scope",
+          controlOwner: "ai",
+          inputEpoch: 5,
           providerConnectionGeneration: 1,
           providerCallId: "native",
           providerResponseId: "generate",
           executionRef: "exec_native",
           sourceUtteranceRefs: ["source"],
           confirmationUtterance: {
+            callerLegId: session,
+            echoFiltered: true,
+            requestId: "8b5635e7-781a-481d-9ace-fe974d94890e",
+            providerItemId: "function",
             confirmationId: confirmation,
             providerCallId: "native",
             providerResponseId: "generate",
@@ -459,24 +539,61 @@ function inputs(directory, answer, heard) {
       },
     ],
   };
+  const ex = api.exchanges.at(-1);
+  api.exchanges.unshift({
+    kind: "confirmation_readback",
+    statusCode: 200,
+    session_id: session,
+    confirmation_id: confirmation,
+    data: {
+      armed: true,
+      confirmation_id: confirmation,
+      playback_sequence: 7,
+      playback_generation: 2,
+    },
+  });
+  api.executions = [
+    {
+      ...projectToolExecutionObservation({
+        requestBodyText: JSON.stringify({
+          trustedContext: ex.context,
+          toolCall: {
+            name: tool,
+            args: { proposal_ref: "ref", decision: "confirm" },
+          },
+        }),
+        responseBodyText: JSON.stringify({ data: ex.data }),
+        sessionId: session,
+        statusCode: ex.statusCode,
+        elapsedMs: 10,
+      }),
+      atMs: 4200,
+    },
+  ];
   const path = join(directory, "heard-4.wav");
   const wav = encodeWavPcm16(ulawToPcm16Le(heard));
   writeFileSync(path, wav, { flag: "wx" });
   const frames = [
     { type: "calling", callId, atMs: 970 },
     { type: "answered", status: 200, atMs: 1040 },
-    { type: "played", sha256: sha(consent), atMs: 4010 },
+    { type: "played", sha256: sha(consent), startedAtMs: 1400, atMs: 3040 },
     { type: "speech_started", atMs: 5300, id: 4 },
     {
       type: "speech_ended",
-      atMs: 6990,
+      atMs: 6990 + extraMs(answer),
       id: 4,
       audio: { path, sha256: sha(wav), duration_ms: heard.length / 8 },
     },
   ];
-  const clock = [4300, 7100, 7250];
+  const clock = [
+    4300,
+    7100 + extraMs(answer),
+    7250 + extraMs(answer),
+    8150 + extraMs(answer),
+  ];
   const source = {
     ...nodes,
+    fixture: { scopeId: "scope", driverId: "driver", vehicleId: "vehicle" },
     candidateSha,
     runId,
     session,
@@ -495,6 +612,7 @@ function inputs(directory, answer, heard) {
     simulation: {
       now: () => clock.shift(),
       offset: 0,
+      timeOrigin: 0,
       recognize: async (bytes) => {
         assert.deepEqual(
           Buffer.from(bytes),
@@ -514,19 +632,24 @@ async function run(
   const directory = mkdtempSync(join(tmpdir(), "booking-return-"));
   try {
     const ctx = inputs(directory, answer, heard);
-    change(ctx);
+    await change(ctx);
     const { source, frames, offer } = ctx;
+    const answerFrames = frames.splice(3);
     const judge = createBookingReturnCheck(source);
     const a = await judge.beforePlayback();
     if (a.status === "blocked") return a;
+    frames.push(...answerFrames);
     const b = await judge.afterPlayback();
     if (b.status === "blocked") return b;
-    frames.push({ type: "ended", atMs: 8020 }, { type: "closed" });
+    frames.push(
+      { type: "ended", atMs: 8020 + extraMs(answer) },
+      { type: "closed" },
+    );
     const close = {
       voiceSessionId: session,
       pbxCarrierLegId: "leg",
-      endMs: 6900,
-      endedAt: new Date(8000).toISOString(),
+      endMs: 6900 + extraMs(answer),
+      endedAt: new Date(8000 + extraMs(answer)).toISOString(),
     };
     return await judge.finish({ pcap: packets(answer, options), close, offer });
   } finally {
@@ -541,6 +664,9 @@ test("a complete replay exercises the full join but cannot get a case or live pa
   assert.equal(result.caseResult, null);
   assert.equal(result.livePasses, 0);
   assert.equal(result.evidence.orderVersion, 1);
+  assert.equal(result.evidence.booking_status, "created");
+  assert.equal(result.evidence.dispatch_at_speech, "pending");
+  assert.equal(result.evidence.task_after_hangup, "pending_acceptance");
   assert.equal(result.evidence.order_sha256, sha("private-order"));
   assert.doesNotMatch(
     JSON.stringify(result),
@@ -558,6 +684,184 @@ const blocked = async (change, options, code) => {
 };
 for (const [description, change, code] of [
   [
+    "dispatch captured before BYE",
+    ({ clock }) => (clock[3] = 7500),
+    "speech_window",
+  ],
+  [
+    "readback acknowledgement after decision",
+    ({ api }) => api.exchanges.reverse(),
+    "api_readback",
+  ],
+  [
+    "different Worker revision",
+    ({ source }) => (source.workerBuild.program.candidateSha = "0".repeat(40)),
+    "worker_identity",
+  ],
+  [
+    "different Worker image",
+    ({ source }) =>
+      (source.workerBuild.program.workerImageDigest = "sha256:" + sha("other")),
+    "worker_identity",
+  ],
+  [
+    "worker connection is not a digest",
+    ({ source }) => {
+      for (const r of [
+        ...source.observation.sessions,
+        ...source.observation.events,
+      ])
+        r.connection_sha256 = "private";
+    },
+    "native_session",
+  ],
+  [
+    "post-BYE C04 missing the command",
+    ({ db }) => delete db.rows[2].dispatchCommandId,
+    "dispatch_offer",
+  ],
+  [
+    "upstream SHA changed during recognition",
+    ({ api, source }) => {
+      const hear = source.simulation.recognize;
+      source.simulation.recognize = async (...args) => {
+        api.sha.sha_mismatch_detected = true;
+        return hear(...args);
+      };
+    },
+    "api_admission",
+  ],
+  [
+    "unbound request proposal",
+    ({ api }) => (api.executions[0].proposal_ref_sha256 = sha("other")),
+  ],
+  [
+    "unbound response operation",
+    ({ api }) => (api.executions[0].operation_ref_sha256 = sha("other")),
+  ],
+  [
+    "API observed a rejected decision",
+    ({ api }) => (api.executions[0].confirmation_decision = "reject"),
+  ],
+  [
+    "wrong operation receipt alias",
+    ({ api }) => (api.executions[0].receipt_sha256 = sha("other")),
+  ],
+  ["API time after model answer", ({ api }) => (api.executions[0].atMs = 7700)],
+  ["missing response time", ({ api }) => delete api.executions[0].atMs],
+  [
+    "response time before native tool",
+    ({ api }) => (api.executions[0].atMs = 3700),
+  ],
+  [
+    "wrong caller leg",
+    ({ api }) =>
+      (api.exchanges.at(-1).context.confirmationUtterance.callerLegId =
+        "other"),
+  ],
+  [
+    "stale answer epoch",
+    ({ api }) => (api.exchanges.at(-1).context.inputEpoch = 2),
+  ],
+  [
+    "cross-scope confirmation",
+    ({ api }) => (api.exchanges.at(-1).context.resourceScopeId = "other"),
+  ],
+  [
+    "unfiltered caller audio",
+    ({ api }) =>
+      (api.exchanges.at(-1).context.confirmationUtterance.echoFiltered = false),
+  ],
+  [
+    "stale playback acknowledgement",
+    ({ api }) => api.exchanges[0].data.playback_generation++,
+  ],
+  [
+    "wrong proposal version",
+    ({ source }) => source.presentation.proposal.proposalVersion++,
+  ],
+  [
+    "missing confirmed sequence",
+    ({ db, source }) => {
+      db.slot.armed_after_playback_seq = null;
+      source.presentation.playbackSequence = 0;
+    },
+  ],
+  [
+    "all writes from a different playback",
+    ({ source }) => source.playout.forEach((r) => (r.playbackId = "tts")),
+  ],
+  [
+    "all writes from a different generation",
+    ({ source }) => source.playout.forEach((r) => r.generation++),
+  ],
+  ["unsettled send", ({ source }) => (source.timing.queuedAudioMs = 20)],
+  [
+    "worker only confirmed some bytes",
+    ({ source }) => (source.timing.sentAudioMs -= 20),
+  ],
+  [
+    "mismatched final output item",
+    ({ source }) =>
+      (source.nativeFrames.at(-1).frame.response.output[0].id = "other"),
+  ],
+  [
+    "late native completion",
+    ({ source }) => {
+      source.nativeFrames.at(-1).at_ms = 8010;
+      source.observation.events.at(-2).at_ms = 8010;
+    },
+  ],
+  [
+    "delta after the corresponding write",
+    ({ source }) => {
+      const first = source.nativeFrames[2],
+        bytes = Buffer.from(first.frame.delta, "base64");
+      first.frame.delta = bytes.subarray(0, 160).toString("base64");
+      source.nativeFrames.splice(3, 0, {
+        ...first,
+        at_ms: 5090,
+        frame: {
+          ...first.frame,
+          event_id: "later",
+          delta: bytes.subarray(160).toString("base64"),
+        },
+      });
+    },
+  ],
+  ["changed post-BYE dispatch label", ({ offer }) => (offer.task = "accepted")],
+  [
+    "changed post-BYE vehicle",
+    ({ offer }) => (offer.vehicle_sha256 = sha("other")),
+  ],
+  [
+    "claimed proof without a recording closure",
+    ({ db, offer }) => {
+      db.rows[2].hangup = null;
+      offer.snapshot_sha256 = db.proof.snapshot_sha256 = digest(db.rows[2]);
+    },
+  ],
+  [
+    "observation fails while recognizing",
+    ({ source }) => {
+      const listen = source.simulation.recognize;
+      source.simulation.recognize = async (...args) => {
+        source.observation.failures.push("worker_lost");
+        return listen(...args);
+      };
+    },
+  ],
+  [
+    "WAV changed while recognizing",
+    ({ source, frames }) => {
+      const listen = source.simulation.recognize;
+      source.simulation.recognize = async (...args) => {
+        writeFileSync(frames[4].audio.path, Buffer.alloc(0));
+        return listen(...args);
+      };
+    },
+  ],
+  [
     "foreign API revision",
     (s) => (s.api.sha.last_observed_api_sha = "b".repeat(40)),
     "api_admission",
@@ -571,6 +875,24 @@ for (const [description, change, code] of [
     "other bridge",
     (s) => (s.source.ari[1].bridge.id = "other"),
     "return_evidence",
+  ],
+  [
+    "another caller joined the same bridge",
+    ({ source }) =>
+      source.ari.push({ ...source.ari[1], channel: { id: "other" } }),
+    "pbx_binding",
+  ],
+  [
+    "server marked tool output incomplete",
+    ({ source }) => (source.nativeFrames[0].frame.item.status = "incomplete"),
+    "unacknowledged_result",
+  ],
+  [
+    "completed response with an incomplete assistant message",
+    ({ source }) =>
+      (source.nativeFrames.at(-1).frame.response.output[0].status =
+        "incomplete"),
+    "incomplete_response",
   ],
   [
     "reused ACK",
@@ -596,7 +918,7 @@ for (const [description, change, code] of [
   [
     "tool result without a receipt",
     (s) => s.source.nativeFrames.shift(),
-    "native_frames",
+    "missing_observations",
   ],
   ["missing UA evidence", (s) => s.source.frames.splice(4), "ua_changed"],
   [
@@ -621,12 +943,12 @@ for (const [description, change, code] of [
   ],
   [
     "other answer turn",
-    (s) => (s.source.nativeFrames[1].frame.response_id = "other"),
+    (s) => (s.source.nativeFrames[2].frame.response_id = "other"),
     "native_audio",
   ],
   [
     "answer before tool",
-    (s) => (s.source.nativeFrames[1].at_ms = 4310),
+    (s) => (s.source.nativeFrames[2].at_ms = 4310),
     "incomplete_response",
   ],
   [
@@ -642,14 +964,15 @@ for (const [description, change, code] of [
   ],
   [
     "other API session",
-    (s) => (s.api.exchanges[0].session_id = "other"),
+    (s) => (s.api.exchanges.at(-1).session_id = "other"),
     "api_binding",
   ],
   [
     "old readback",
     (s) =>
-      (s.api.exchanges[0].context.confirmationUtterance.playbackGeneration = 1),
-    "api_binding",
+      (s.api.exchanges.at(-1).context.confirmationUtterance.playbackGeneration =
+        1),
+    "api_readback",
   ],
   [
     "wrong operation",
@@ -681,7 +1004,7 @@ for (const [description, change, code] of [
     (s) => (s.db.rows[2].driverTasks[0].status = "accepted"),
     "dispatch_offer",
   ],
-  ["other order version", (s) => s.db.rows[1].orderVersion++, "changed_order"],
+  ["other order version", (s) => s.db.rows[1].orderVersion++, "speech_state"],
   ["late read", (s) => (s.clock[2] = 8100), "speech_window"],
   ["old speech", (s) => (s.frames[3].atMs = 4200), "speech_window"],
   [
@@ -739,13 +1062,31 @@ for (const [description, change, code] of [
 
 for (const [description, options] of [
   ["foreign PCAP", { foreign: "wrong" }],
+  ["reordered caller packets", { reorder: true }],
+  ["speech between confirmation and tool return", { earlier: true }],
+  [
+    "refusal in every channel despite favorable simulated ASR",
+    { answer: take("c12-reject-booking") },
+  ],
+  [
+    "non-frame-periodic pure tone",
+    {
+      answer: Buffer.from(
+        Array.from({ length: 8000 }, (_, i) =>
+          linear16SampleToUlaw(
+            Math.round(Math.sin((i * 2 * Math.PI * 817) / 8000) * 8000),
+          ),
+        ),
+      ),
+    },
+  ],
   ["loss", { lost: true }],
   ["RTP after BYE", { late: true }],
   ["extra response sound", { extra: true }],
   ["tail missing", { heard: sound.subarray(0, -160) }],
   ["head missing", { heard: sound.subarray(160) }],
   ["C12 substituted at UA", { heard: take("c12-reject-booking") }],
-  ["echo", { answer: take("b01-confirm") }],
+  ["echo", { answer: take("b01-confirm-kokoro") }],
   [
     "tone",
     {
@@ -760,7 +1101,10 @@ for (const [description, options] of [
   test(description, () => blocked(undefined, options));
 
 for (const text of [
+  "預約已成立，正在安排司機",
+  "訂單已成立，正在等候司機確認",
   "訂單已成立",
+  "訂單成功，正在派車",
   "沒有成立，正在安排司機",
   "訂單已成立，司機已接單",
   "訂單已成立，正在派車，車號 ABC123",
@@ -781,18 +1125,85 @@ test("the current observer alone enumerates the unavailable physical observation
     delete source.playout;
   });
   assert.equal(result.status, "blocked");
-  assert.deepEqual(result.missing, [
-    "server_receipt_audio",
+  for (const code of [
+    "native_receipt",
+    "native_output",
+    "independent_recognition",
     "worker_writes",
     "booking_pcap_reader",
-  ]);
+  ])
+    assert.ok(result.missing.includes(code));
+});
+
+test("a native profile cannot promote standalone unit fixture arrays or a claimed success", async () => {
+  const r = await run(({ source }) => {
+    delete source.simulation;
+    source.passed = true;
+    source.transcript = "訂單已成立正在安排車輛";
+    source.native = {
+      runId,
+      candidateSha,
+      observation: source.observation,
+      authorizationProblem: () => null,
+    };
+    source.start = { events: 0, sessions: 0 };
+    source.profile = source.approved.profile = "D2_sip_audio_live_provider";
+  });
+  assert.equal(r.status, "blocked");
+  assert.equal(r.reason, "missing_observations");
+  for (const name of [
+    "native_receipt",
+    "native_output",
+    "worker_writes",
+    "playback_timing",
+  ])
+    assert.ok(r.missing.includes(name));
+  assert.ok(!r.evidence);
+});
+
+test("an overlapping or out-of-order read permanently closes the return check", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "booking-stage-"));
+  try {
+    const { source, frames } = inputs(directory, sound, sound);
+    frames.splice(3);
+    const check = createBookingReturnCheck(source);
+    const outcomes = await Promise.all([
+      check.beforePlayback(),
+      check.afterPlayback(),
+    ]);
+    outcomes.push(await check.finish());
+    assert.ok(
+      outcomes.every(
+        (r) =>
+          r.status === "blocked" && r.reason === "return_order" && !r.evidence,
+      ),
+    );
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 test("correctly transported refusal cannot become a booking announcement", async () => {
   await blocked(
     ({ source }) => (source.simulation.recognize = () => "不用了請取消"),
     { answer: take("c12-reject-booking") },
-    "unproven_statement",
+    "refusal_audio",
   );
+});
+
+test("real local recognizer hears the received clip or reports unavailability", async () => {
+  const r = await run(({ source }) => {
+    delete source.simulation.recognize;
+    source.transcript = "您的訂單已成立正在安排車輛";
+    source.passed = true;
+  });
+  assert.equal(r.status, "blocked");
+  assert.ok(
+    existsSync("/opt/asr/bin/python")
+      ? ["unproven_statement", "unclear_audio"].includes(r.reason)
+      : r.reason === "recognizer_unavailable",
+  );
+  assert.ok(r.missing.includes("independent_recognition"));
+  assert.equal(r.livePasses, 0);
 });
 
 async function inspect(change = () => {}, options = {}) {
@@ -814,7 +1225,7 @@ async function inspect(change = () => {}, options = {}) {
     delete source.observation;
     source.simulation.recognize = () =>
       assert.fail("no recognizer in transport diagnostics");
-    change(ctx);
+    await change(ctx);
     return await createBookingReturnCheck(source).inspectWindow(
       packets(sound, options),
     );
@@ -834,6 +1245,143 @@ test("the actual reader path reports a window only, even with no native source",
   assert.ok(r.missing.includes("native_receipt"));
   assert.doesNotMatch(JSON.stringify(r), /private|@compose|heard-4|订单/u);
 });
+
+test("driveCall API observer timestamps a B01 exchange after a different SIP admission", async () => {
+  const options = {};
+  let observer, readback;
+  const upstream = createServer((req, res) => {
+    const parts = [];
+    req.on("data", (chunk) => parts.push(chunk));
+    req.on("end", () => {
+      const { providerCallId } = JSON.parse(Buffer.concat(parts));
+      const data = req.url.endsWith("/pbx/admissions")
+        ? { session_id: providerCallId === channel ? session : "earlier" }
+        : req.url.endsWith("/readback-completed")
+          ? readback
+          : apiResult;
+      res.writeHead(200, {
+        "content-type": "application/json",
+        "x-drts-candidate-sha": candidateSha,
+      });
+      res.end(JSON.stringify({ data, meta: { request_id: "isolated" } }));
+    });
+  });
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  try {
+    observer = await observeBookingApi({
+      baseUrl: "http://127.0.0.1:" + upstream.address().port + "/api",
+      candidateSha,
+      port: 0,
+    });
+    async function post(path, data) {
+      const response = await fetch(
+        "http://127.0.0.1:" + observer.port + "/api/callcenter/voice/" + path,
+        {
+          method: "POST",
+          body: JSON.stringify(data),
+          signal: AbortSignal.timeout(10000),
+        },
+      );
+      assert.equal(response.status, 200);
+      await response.arrayBuffer();
+    }
+    const result = await inspect(async ({ source, api }) => {
+      const [ack, request] = api.exchanges;
+      readback = ack.data;
+      await post("pbx/admissions", { providerCallId: "other" });
+      await post("pbx/admissions", { providerCallId: channel });
+      await post(
+        "sessions/" +
+          session +
+          "/confirmations/" +
+          confirmation +
+          "/readback-completed",
+        {},
+      );
+      await post("sessions/" + session + "/tool-executions", {
+        trustedContext: request.context,
+        toolCall: {
+          name: tool,
+          args: { proposal_ref: "ref", decision: "confirm" },
+        },
+      });
+      source.readApi = () => observer.readonly();
+      // Place the artificial capture on the actual observer's clock.
+      const { executions } = await source.readApi();
+      options.origin =
+        Math.floor(performance.timeOrigin + executions[0].atMs) - 4200;
+      source.simulation.offset = options.origin;
+      source.simulation.timeOrigin = performance.timeOrigin;
+      delete source.presentation;
+    }, options);
+    assert.equal(result.reason, "transport_only");
+    assert.equal(result.transport.operation_sha256, sha("op"));
+    assert.equal(result.livePasses, 0);
+  } finally {
+    upstream.closeAllConnections();
+    upstream.close();
+    await observer?.close();
+  }
+});
+
+// In the existing full-booking image exercise the actual independent ear
+// on a complete synthetic announcement. No ASR prompt or expected transcript.
+if (existsSync("/opt/kokoro-multi-lang-v1_1/model.onnx")) {
+  test("local synthesis and unrestricted Vosk on the received WAV remain simulation only", async (t) => {
+    const { callerProcess } =
+      await import("../provider/full-booking/caller.mjs");
+    const voice = callerProcess();
+    try {
+      const bytes = Buffer.from(
+        await voice.ask({
+          text: "訂單已經成立，正在安排司機。",
+          speaker: 46,
+          speed: 1,
+          edges: false,
+        }),
+        "base64",
+      );
+      const padded = Buffer.concat([
+        bytes,
+        Buffer.alloc((160 - (bytes.length % 160)) % 160, 255),
+      ]);
+      let start,
+        end,
+        count = 0;
+      for (let i = 0; i < padded.length; i += 160) {
+        if (computeUlawRms(padded.subarray(i, i + 160)) >= 300 / 32768) {
+          if (++count === 3) start ??= i - 320;
+          end = i + 160;
+        } else count = 0;
+      }
+      assert.ok(start !== undefined && end > start);
+      const r = await run(
+        ({ source, frames }) => {
+          delete source.simulation.recognize;
+          // The UA detector timestamps the first *loud* frame, after
+          // whatever leading quiet the synthesizer produced.
+          frames[3].atMs += start / 8;
+          frames[4].atMs = frames[3].atMs + (end - start) / 8 + 680;
+        },
+        { answer: padded, heard: padded.subarray(start, end) },
+      );
+      assert.equal(r.reason, "simulation_only");
+      assert.equal(r.status, "blocked");
+      assert.equal(r.livePasses, 0);
+      assert.equal(r.caseResult, null);
+      t.diagnostic(
+        JSON.stringify({
+          ua_sha256: r.evidence.ua_sha256,
+          pcap_sha256: r.evidence.pcap_sha256,
+          reason: r.reason,
+        }),
+      );
+    } finally {
+      voice.stop();
+    }
+  });
+}
 for (const [name, mutation, options] of [
   [
     "prior speech",
@@ -907,7 +1455,7 @@ for (const [name, mutation, options] of [
   [
     "unconfirmed",
     ({ api }) => {
-      api.exchanges[0].decision = "reject";
+      api.exchanges.at(-1).decision = "reject";
     },
   ],
   [
