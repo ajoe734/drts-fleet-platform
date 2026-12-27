@@ -1055,12 +1055,11 @@ export class PlatformAdminService implements OnModuleInit {
       // Force re-render so PDF reflects the actual publishedAt timestamp.
       // (R10-G fix) `requireDurableBackup: true` -- this is the actual
       // destructive publish; see `preservePlacardPublicationBytes`.
-      await this.ensurePlacardArtifact(
-        wonClaim,
-        true,
-        baselineArtifact?.record.generation ?? null,
-        true,
-      );
+      await this.ensurePlacardArtifact(wonClaim, {
+        forceRerender: true,
+        fenceGeneration: baselineArtifact?.record.generation ?? null,
+        requireDurableBackup: true,
+      });
 
       // The claim above only fences the durable *record*; the fenced write
       // just above only fences against THIS call's own stale baseline. Both
@@ -1221,7 +1220,10 @@ export class PlatformAdminService implements OnModuleInit {
     // both the selected source and the version code against durable rows.
     const state = this.platformAdminRepository?.isEnabled?.()
       ? await this.platformAdminRepository.loadState("switchboard")
-      : this;
+      : {
+          publicInfoVersions: this.publicInfoVersions,
+          placardVersions: this.placardVersions,
+        };
     const publicInfoVersion = this.requirePublicInfoVersion(
       command.publicInfoVersionId,
       state.publicInfoVersions,
@@ -1281,13 +1283,7 @@ export class PlatformAdminService implements OnModuleInit {
     };
 
     // Materialise real PDF bytes and sign the URL
-    await this.ensurePlacardArtifact(
-      placard,
-      false,
-      undefined,
-      false,
-      publicInfoVersion,
-    );
+    await this.ensurePlacardArtifact(placard, { source: publicInfoVersion });
 
     this.placardVersions = [
       await this.clonePlacardVersion(placard),
@@ -3334,12 +3330,15 @@ export class PlatformAdminService implements OnModuleInit {
    */
   private async ensurePlacardArtifact(
     placard: PlacardVersionRecord,
-    forceRerender = false,
-    fenceGeneration?: string | null,
-    requireDurableBackup = false,
-    source?: PublicInfoVersionRecord,
+    options: {
+      forceRerender?: boolean;
+      fenceGeneration?: string | null;
+      requireDurableBackup?: boolean;
+      source?: PublicInfoVersionRecord;
+    } = {},
   ): Promise<PlacardVersionRecord> {
-    const materialised = !forceRerender && placard.artifactManifestHash != null;
+    const materialised =
+      !options.forceRerender && placard.artifactManifestHash != null;
     const expired = this.isPlacardArtifactExpired(
       placard.artifactDownloadUrl,
       placard.artifactExpiresAt,
@@ -3363,11 +3362,7 @@ export class PlatformAdminService implements OnModuleInit {
       return placard;
     }
 
-    const record = await this.renderPlacardArtifact(placard, {
-      fenceGeneration,
-      requireDurableBackup,
-      source,
-    });
+    const record = await this.renderPlacardArtifact(placard, options);
 
     const downloadMetadata = this.createPlacardDownloadMetadata(
       placard.placardVersionId,
@@ -3442,7 +3437,7 @@ export class PlatformAdminService implements OnModuleInit {
       recover?: boolean;
       fenceGeneration?: string | null | undefined;
       requireDurableBackup?: boolean;
-      source?: PublicInfoVersionRecord | undefined;
+      source?: PublicInfoVersionRecord;
     } = {},
   ): Promise<DocumentArtifactRecord> {
     const source =
@@ -4025,9 +4020,9 @@ export class PlatformAdminService implements OnModuleInit {
 
   /**
    * Fire-and-forget by default -- most callers persist in the background and
-   * do not await the returned promise. `generatePlacardVersion` is the one
-   * exception (R7-followthrough): it awaits this so a placard's draft
-   * creation is durably committed before its id is ever handed back to a
+   * do not await the returned promise. Bootstrap waits for its seed rows
+   * before serving database-backed lists. Generation waits so a placard's
+   * draft creation is durably committed before its id is handed back to a
    * caller, closing the window where that same write could otherwise land
    * late, after a competing publish claim/finalize for the same id.
    */
