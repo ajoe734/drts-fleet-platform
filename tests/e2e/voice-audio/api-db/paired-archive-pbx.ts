@@ -12,10 +12,10 @@ import {
 import type { ObjectStoreClient } from "../../../../apps/voice-media-worker/src/recording/object-store-client";
 // @ts-expect-error -- untyped harness module
 import { matchesHeardNoticeAudio } from "../scenario/ua-caller.mjs";
-// @ts-expect-error -- untyped harness module
 import {
   encodeWavPcm16,
   ulawToPcm16Le,
+  // @ts-expect-error -- untyped harness module
 } from "../sip-to-llm-sim/audio-synth.mjs";
 
 import type { VoiceRecordingFinalization } from "@drts/contracts";
