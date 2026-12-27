@@ -67,8 +67,8 @@ export type FleetDriver = {
   license: "valid" | "expires_30d";
   docs: "complete" | "missing_1" | "missing_2" | "unavailable";
   training: "complete" | "pending" | "unavailable";
-  trips30: number;
-  rating: number;
+  trips30: number | null;
+  rating: number | null;
   svc: ServiceKey[];
   dispatchEligible?: boolean;
   docsAvailable?: boolean;
@@ -82,7 +82,7 @@ export type FleetVehicle = {
   driver: string;
   svc: ServiceKey[];
   insurance: string;
-  inspection: "ok" | "due_30d";
+  inspection: "ok" | "due_30d" | null;
   status: "active" | "maintenance";
 };
 
@@ -327,8 +327,9 @@ function mapDriver(
     // Not surfaced by /api/fleet-partner/drivers — mark unavailable explicitly.
     docs: "unavailable",
     training,
-    trips30: 0,
-    rating: 0,
+    // The roster has neither a rolling 30-day count nor a driver rating.
+    trips30: null,
+    rating: null,
     svc: mapServiceBuckets(record.supportedServiceBuckets),
     dispatchEligible: Boolean(record.dispatchEligible),
     docsAvailable: false,
@@ -509,7 +510,7 @@ function mapVehicle(record: FleetPartnerPortalVehicleRecord): FleetVehicle {
     driver: record.activeDriverNames[0] ?? "—",
     svc: mapServiceBuckets(record.supportedServiceBuckets),
     insurance: record.insuranceStatus === "valid" ? "valid" : "expired",
-    inspection: "ok",
+    inspection: null,
     status: record.dispatchableFlag ? "active" : "maintenance",
   };
 }
@@ -987,6 +988,7 @@ export async function loadRevenue(periodMonth?: string): Promise<RevenueView> {
 // --- dashboard --------------------------------------------------------------
 
 export interface DashboardView {
+  fleetPartnerId: string | null;
   driverCount: string;
   driverStatusSummary: {
     online: string;
@@ -1232,6 +1234,7 @@ export async function loadDashboard(
   }
 
   return {
+    fleetPartnerId: portal?.fleetPartnerId ?? null,
     driverCount,
     driverStatusSummary,
     dispatchable,
