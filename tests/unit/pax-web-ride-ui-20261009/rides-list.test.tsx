@@ -52,6 +52,19 @@ describe("RidesListPage", () => {
     expect(screen.getByText("載入中...")).toBeTruthy();
   });
 
+  it("keeps retry available after a non-authentication failure", async () => {
+    vi.mocked(passengerClient.getActiveRides).mockResolvedValue({ rides: [] });
+    vi.mocked(passengerClient.getRides)
+      .mockRejectedValueOnce(new Error("Network error"))
+      .mockResolvedValueOnce({ rides: [completedRide("id", "ORDER-RETRY")] });
+    render(<RidesListPage />);
+    const retry = await screen.findByRole("button", { name: "重試" });
+    expect(screen.queryByText("前往登入")).toBeNull();
+    fireEvent.click(retry);
+    expect(await screen.findByText("ORDER-RETRY")).toBeTruthy();
+    expect(passengerClient.getRides).toHaveBeenCalledTimes(2);
+  });
+
   it("should render active and history rides", async () => {
     const activeRide = {
       order: {

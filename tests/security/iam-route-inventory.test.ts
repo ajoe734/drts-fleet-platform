@@ -424,6 +424,7 @@ const VOICE_ROUTES: Record<
   "POST work-items/:workId/repair": "management",
   "GET sessions/:sessionId/contacts": "management",
   "POST sessions/:sessionId/contacts": "management",
+  "POST sessions/:sessionId/handoffs/:handoffId/return-to-ai": "management",
 
   "POST capabilities": "workload",
   "POST pbx/admissions": "workload",

@@ -21,6 +21,15 @@ import { createFixture } from "../../pax-web-auth-ui-20261009/fixture";
 import { bookingFixture } from "../../pax-web-booking-ui-20261009/fixture";
 import { passengerClient } from "../../../../apps/passenger-app-web/lib/client";
 
+const requestHeaders = vi.hoisted(() => () => ({
+  cookies: async () =>
+    new Map([["pax_session", { value: "synthetic-passenger-session" }]]),
+}));
+vi.mock(
+  "../../../../apps/passenger-app-web/node_modules/next/headers",
+  requestHeaders,
+);
+vi.mock("next/headers", requestHeaders);
 vi.mock(
   "@drts/passenger-client",
   async () => import("../../../../packages/passenger-client/src/index"),
@@ -137,7 +146,7 @@ describe("passenger public and auth pages expose exactly one h1", () => {
         (url: string | URL | Request, init?: RequestInit) =>
           hold && String(url).endsWith("/me") ? never() : original(url, init),
       );
-      const view = render(<Home />);
+      const view = render(await Home());
       expectOnly("建立乘車需求");
       view.unmount();
       hold = false;
@@ -145,12 +154,12 @@ describe("passenger public and auth pages expose exactly one h1", () => {
         status: 503,
         code: "unavailable",
       });
-      const failed = render(<Home />);
+      const failed = render(await Home());
       await screen.findByText("叫車設定尚未就緒");
       expectOnly("建立乘車需求");
       failed.unmount();
       f.errors.clear();
-      render(<Home />);
+      render(await Home());
       await screen.findByLabelText("預約時間");
       expectOnly("建立乘車需求");
     });

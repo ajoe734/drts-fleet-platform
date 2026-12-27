@@ -43,6 +43,16 @@ import PaymentMethodsPage from "../../../apps/passenger-app-web/app/account/paym
 import { paymentMethodExpired } from "../../../packages/passenger-client/src/payment/state";
 import { bookingFixture } from "../pax-web-booking-ui-20261009/fixture";
 
+const requestHeaders = vi.hoisted(() => () => ({
+  cookies: async () =>
+    new Map([["pax_session", { value: "synthetic-passenger-session" }]]),
+}));
+vi.mock(
+  "../../../apps/passenger-app-web/node_modules/next/headers",
+  requestHeaders,
+);
+vi.mock("next/headers", requestHeaders);
+
 // Root declares no SDK dependency. Resolve its exact public source entry,
 // preserving every actual producer; production uses the app's declared package.
 vi.mock(
@@ -786,7 +796,7 @@ function rootFixture() {
 describe("actual root Book + opaque payment composition, not a placeholder", () => {
   it("real default and changed radio flow into exact existing Book create command", async () => {
     const f = rootFixture();
-    render(<Home />);
+    render(await Home());
     const dialog = await rootConfirmation();
     // 附錄 E-19b: the default card is the 支付方式 row; the list opens from it.
     const toggle = await within(dialog).findByRole("button", {
@@ -811,7 +821,7 @@ describe("actual root Book + opaque payment composition, not a placeholder", () 
   it("no owned method cannot create and guides actual add-card route", async () => {
     methods = [];
     const f = rootFixture();
-    render(<Home />);
+    render(await Home());
     const dialog = await rootConfirmation();
     await within(dialog).findByText("請先設定付款卡片才能預約叫車");
     fireEvent.click(screen.getByLabelText("我已確認費用與優惠說明"));
@@ -829,7 +839,7 @@ describe("actual root Book + opaque payment composition, not a placeholder", () 
       status: 409,
       code: "pending_payment_block",
     });
-    render(<Home />);
+    render(await Home());
     const dialog = await rootConfirmation();
     await within(dialog).findByRole("button", {
       name: "變更支付方式：測試卡 •••• 0001",
