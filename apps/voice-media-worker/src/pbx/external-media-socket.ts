@@ -179,8 +179,9 @@ export class ExternalMediaSocket {
         this.flushQueue();
         return;
       case "dtmf_end":
-        // Only ARI ChannelDtmfReceived on the admitted carrier can supply
-        // input. This copy leaves playback and flow control untouched.
+        // A matching connection ID cannot substitute for this socket's own
+        // MEDIA_START. Only carrier ARI supplies input.
+        if (!this.ready) this.close();
         return;
       case "media_buffering_completed":
         if (

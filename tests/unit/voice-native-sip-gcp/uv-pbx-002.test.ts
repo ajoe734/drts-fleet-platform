@@ -3874,6 +3874,18 @@ describe("UV-PBX-002: chan_websocket DTMF_END on the ExternalMedia leg", () => {
     return { controller, carrier: inbound.channel, attach, receive };
   }
 
+  function tone(channel: AriChannel): AriChannelDtmfReceivedEvent {
+    return {
+      type: "ChannelDtmfReceived",
+      application: CONTROLLER_OPTIONS.stasisAppName,
+      channel,
+      asterisk_id: "pbx-1",
+      timestamp: "2026-12-27T00:00:01.000Z",
+      duration_ms: 160,
+      digit: "1",
+    };
+  }
+
   it("keeps the socket and its pending playback marker intact and leaves consent evidence to carrier ARI", async () => {
     const { controller, carrier, attach } = await openCarrier();
     await attach();
@@ -3919,15 +3931,7 @@ describe("UV-PBX-002: chan_websocket DTMF_END on the ExternalMedia leg", () => {
       sessionId: "session-1",
       markerId: marker,
     });
-    await controller.handleEvent({
-      type: "ChannelDtmfReceived",
-      application: CONTROLLER_OPTIONS.stasisAppName,
-      channel: carrier,
-      asterisk_id: "pbx-1",
-      timestamp: "2026-12-27T00:00:01.000Z",
-      duration_ms: 160,
-      digit: "1",
-    });
+    await controller.handleEvent(tone(carrier));
     // The PBX can also deliver its media notification after carrier ARI.
     ws.fire("message", { data: notice });
     expect(ws.closed).toBe(false);
@@ -3942,6 +3946,49 @@ describe("UV-PBX-002: chan_websocket DTMF_END on the ExternalMedia leg", () => {
         sourceEventId: expect.stringMatching(/^asterisk-dtmf:[a-f0-9]{64}$/),
       }),
     );
+  });
+
+  it("keeps audio paused and records only the carrier key when ARI arrives first", async () => {
+    const { controller, carrier, attach } = await openCarrier();
+    await attach();
+    const evidence = vi.fn();
+    const dtmf = vi.fn();
+    controller.on("call.carrier_dtmf", evidence);
+    controller.on("call.dtmf", dtmf);
+    const ws = new FakePbxWebSocket();
+    const socket = new ExternalMediaSocket(connectionId, ws, controller);
+    ws.fire("message", { data: greeting });
+    ws.fire("message", { data: "MEDIA_XOFF" });
+    const audio = new Uint8Array(160);
+    expect(socket.sendAudio(audio)).toBe("queued");
+
+    await controller.handleEvent(tone(media));
+    expect(evidence).not.toHaveBeenCalled();
+    await controller.handleEvent(tone(carrier));
+    expect(evidence).toHaveBeenCalledOnce();
+    ws.fire("message", { data: notice });
+    expect(ws.closed).toBe(false);
+    expect(dtmf).toHaveBeenCalledOnce();
+    expect(evidence).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ carrierChannelId: carrier.id, digit: "1" }),
+    );
+    expect(ws.sent).toEqual([]);
+    ws.fire("message", { data: "MEDIA_XON" });
+    expect(ws.sent).toEqual([audio]);
+  });
+
+  it("rejects a second socket that has not received its own MEDIA_START", async () => {
+    const { controller, attach } = await openCarrier();
+    await attach();
+    const original = new FakePbxWebSocket();
+    new ExternalMediaSocket(connectionId, original, controller);
+    original.fire("message", { data: greeting });
+    const other = new FakePbxWebSocket();
+    new ExternalMediaSocket(connectionId, other, controller);
+    other.fire("message", { data: notice });
+    expect(other.closed).toBe(true);
+    original.fire("message", { data: notice });
+    expect(original.closed).toBe(false);
   });
 
   it.each(["greeting", "attachment"])(
@@ -3977,7 +4024,9 @@ describe("UV-PBX-002: chan_websocket DTMF_END on the ExternalMedia leg", () => {
       "DTMF_END digit:1",
       "DTMF_END digit: channel_id:em-1",
       "DTMF_END digit:11 channel_id:em-1",
+      "DTMF_END digit:E channel_id:em-1",
       "DTMF_END digit:X channel_id:em-1",
+      "DTMF_END  digit:1 channel_id:em-1",
       "DTMF_END channel_id:em-1 digit:1",
       "DTMF_BEGIN digit:1 channel_id:em-1",
       notice + " digit:1",
