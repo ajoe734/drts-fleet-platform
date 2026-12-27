@@ -256,6 +256,7 @@ export class OidcPkceService {
       tenantId?: string | null;
       partnerId?: string | null;
       invitationToken?: string;
+      invitationRetryState?: string;
       agencyId?: string | null;
     },
   ): OidcLoginUrlResult {
@@ -274,7 +275,40 @@ export class OidcPkceService {
     const codeChallenge = this.computeCodeChallenge(codeVerifier);
 
     const now = Date.now();
-    const expiresAt = now + DEFAULT_OIDC_STATE_TTL_MS;
+    // Recover just the invitation binding from a previous Fleet attempt.
+    // The callback always needs a new code, state, nonce and PKCE challenge.
+    const partnerId = options?.partnerId?.trim() || null;
+    let expiresAt = now + DEFAULT_OIDC_STATE_TTL_MS;
+    let invitationTokenHash: string | undefined;
+    if (options?.invitationRetryState !== undefined) {
+      const retry = this.verifyStateToken(options.invitationRetryState);
+      if (
+        realm !== "partner" ||
+        options.invitationToken !== undefined ||
+        retry?.realm !== "partner" ||
+        !retry.invitationTokenHash ||
+        !validatedRedirectUri ||
+        retry.redirectUri !== validatedRedirectUri ||
+        retry.partnerId !== partnerId ||
+        !Number.isFinite(retry.expiresAt) ||
+        retry.expiresAt <= now
+      ) {
+        throw new ApiRequestError(
+          400,
+          "INVITATION_RESTART_REQUIRED",
+          "Reopen the original invitation to continue.",
+        );
+      }
+      invitationTokenHash = retry.invitationTokenHash;
+      expiresAt = retry.expiresAt;
+    } else if (
+      (realm === "tenant" || realm === "agency" || realm === "partner") &&
+      options?.invitationToken
+    ) {
+      invitationTokenHash = createHash("sha256")
+        .update(options.invitationToken)
+        .digest("hex");
+    }
 
     const stateRecord: OidcStateRecord = {
       state,
@@ -285,15 +319,8 @@ export class OidcPkceService {
       realm,
       redirectUri: validatedRedirectUri,
       tenantId: options?.tenantId?.trim() || null,
-      partnerId: options?.partnerId?.trim() || null,
-      ...((realm === "tenant" || realm === "agency" || realm === "partner") &&
-      options?.invitationToken
-        ? {
-            invitationTokenHash: createHash("sha256")
-              .update(options.invitationToken)
-              .digest("hex"),
-          }
-        : {}),
+      partnerId,
+      ...(invitationTokenHash ? { invitationTokenHash } : {}),
       ...(realm === "agency"
         ? { agencyId: options?.agencyId?.trim() || null }
         : {}),
@@ -321,6 +348,9 @@ export class OidcPkceService {
     authUrl.searchParams.set("nonce", nonce);
     authUrl.searchParams.set("code_challenge", codeChallenge);
     authUrl.searchParams.set("code_challenge_method", "S256");
+    if (realm === "partner" && isGoogleOidcIssuer(issuerUrl)) {
+      authUrl.searchParams.set("prompt", "select_account");
+    }
     if (validatedRedirectUri) {
       authUrl.searchParams.set("redirect_uri", validatedRedirectUri);
     }
@@ -329,7 +359,7 @@ export class OidcPkceService {
       authorizationUrl: authUrl.toString(),
       state,
       stateToken,
-      expiresInSeconds: Math.floor(DEFAULT_OIDC_STATE_TTL_MS / 1000),
+      expiresInSeconds: Math.floor((expiresAt - now) / 1000),
     };
   }
 
@@ -1556,11 +1586,12 @@ export class OidcPkceService {
       );
     }
 
-    const accepted = await this.identityRepository.acceptFleetStaffOidcInvitation(
-      options.invitationTokenHash,
-      { issuer, subject, email, entrySlug: matchedEntry.entrySlug },
-      this.partnerUserIdentityLinkRepo,
-    );
+    const accepted =
+      await this.identityRepository.acceptFleetStaffOidcInvitation(
+        options.invitationTokenHash,
+        { issuer, subject, email, entrySlug: matchedEntry.entrySlug },
+        this.partnerUserIdentityLinkRepo,
+      );
     if (!accepted) {
       this.denyFleetStaffSession(
         "FLEET_STAFF_INVITATION_INVALID",

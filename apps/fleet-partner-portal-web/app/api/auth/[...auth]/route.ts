@@ -16,6 +16,12 @@ import type { LoginErrorCode } from "../../../../lib/login-error-messages";
 const SESSION_COOKIE_NAME = "drts_session";
 const CSRF_COOKIE_NAME = "drts_csrf";
 const CSRF_HEADER_NAME = "x-csrf-token";
+const INVITE_RETRY_COOKIE = "drts_fleet_invite_retry";
+const LOGIN_PATH = "/api/auth/login";
+
+function clearInvitationRetry(response: NextResponse) {
+  response.cookies.delete({ name: INVITE_RETRY_COOKIE, path: LOGIN_PATH });
+}
 
 function isSecureEnvironment(req: NextRequest): boolean {
   return (
@@ -168,23 +174,47 @@ export async function GET(
     // side channel), even though the identity-link check downstream would
     // ultimately still deny an unbound subject.
     const partnerId = process.env.DRTS_FLEET_PARTNER_ID?.trim() || "";
-    const returnUrl = request.nextUrl.searchParams.get("redirect_uri") || "/";
+    let returnUrl = request.nextUrl.searchParams.get("redirect_uri") || "/";
     const callbackUrl = `${browserOrigin(request)}/api/auth/callback`;
     // FLEET-ONB-008: a one-time Fleet staff invitation token (SA/SD §2/§9)
     // resolves its own fleet entry server-side from the invitation record,
     // so it never requires DRTS_FLEET_PARTNER_ID -- unlike the ordinary
     // login path above, which is scoped to exactly this deployment's fleet.
     const invitationToken = request.nextUrl.searchParams.get("token")?.trim();
+    const retry = request.nextUrl.searchParams.get("retry_invitation") === "1";
+    let retryState: string | undefined;
+    if (retry) {
+      try {
+        const saved = JSON.parse(
+          request.cookies.get(INVITE_RETRY_COOKIE)?.value ?? "",
+        );
+        if (
+          invitationToken ||
+          typeof saved?.stateToken !== "string" ||
+          !saved.stateToken.trim()
+        ) {
+          return failToLogin(request, "INVITATION_RESTART_REQUIRED");
+        }
+        retryState = saved.stateToken;
+        returnUrl = saved.returnUrl;
+      } catch {
+        return failToLogin(request, "INVITATION_RESTART_REQUIRED");
+      }
+    }
+    const isInvitation = Boolean(invitationToken || retryState);
 
-    if (!invitationToken && !partnerId) {
+    if (!isInvitation && !partnerId) {
       return failToLogin(request, "FLEET_SELECTOR_REQUIRED");
     }
 
     try {
-      const res = invitationToken
+      const res = isInvitation
         ? await apiFetch("/api/auth/partner/invitation-login", {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: {
+              "Content-Type": "application/json",
+              ...(retryState ? { "x-oidc-state-token": retryState } : {}),
+            },
             body: JSON.stringify({
               invitationToken,
               redirectUri: callbackUrl,
@@ -203,6 +233,7 @@ export async function GET(
         if (!isApiRefusal(res, data)) {
           return failToLogin(request, "AUTH_CALLBACK_UNAVAILABLE");
         }
+        if (retry) return failToLogin(request, "INVITATION_RESTART_REQUIRED");
         // AUTH_SESSION_EXCHANGE_DENIED here means the API does not allow this
         // site's callback address; a new invitation would not help.
         return failToLogin(
@@ -213,10 +244,11 @@ export async function GET(
         );
       }
 
-      const { authorization_url, state_token } = data.data;
+      const { authorization_url, state_token, state } = data.data;
       const cookiePayload = JSON.stringify({
         stateToken: state_token,
         returnUrl,
+        ...(isInvitation ? { invitationState: state } : {}),
       });
 
       const redirectRes = NextResponse.redirect(authorization_url);
@@ -227,6 +259,20 @@ export async function GET(
         maxAge: 600,
         path: "/",
       });
+      // The original encrypted envelope binds the invitation, entry, callback
+      // and deadline. Never put the email link token into the retry form or a
+      // cookie. Retrying starts a fresh Google exchange within that deadline.
+      if (invitationToken) {
+        redirectRes.cookies.set(INVITE_RETRY_COOKIE, cookiePayload, {
+          httpOnly: true,
+          secure: isSecureEnvironment(request),
+          sameSite: "strict",
+          maxAge: 600,
+          path: LOGIN_PATH,
+        });
+      } else if (!retry && request.cookies.has(INVITE_RETRY_COOKIE)) {
+        clearInvitationRetry(redirectRes);
+      }
       return redirectRes;
     } catch {
       return failToLogin(request, "AUTH_CALLBACK_UNAVAILABLE");
@@ -239,26 +285,29 @@ export async function GET(
     const providerError = request.nextUrl.searchParams.get("error");
     const stateCookie = request.cookies.get("drts_oidc_state")?.value || "";
 
-    if (providerError || !code) {
-      return failToLogin(
-        request,
-        providerError === "access_denied"
-          ? "AUTH_LOGIN_CANCELLED"
-          : "AUTH_LOGIN_FAILED",
-      );
-    }
-
     let stateToken = "";
     let pkceVerifier = "";
     let returnUrl = "/";
+    let invitation = false;
 
     try {
       const parsed = JSON.parse(stateCookie);
       stateToken = parsed.stateToken || "";
       pkceVerifier = parsed.codeVerifier || "";
       returnUrl = parsed.returnUrl || "/";
+      invitation = Boolean(state && state === parsed.invitationState);
     } catch {
       stateToken = stateCookie;
+    }
+
+    if (providerError || !code) {
+      if (invitation) return failToLogin(request, "INVITATION_LOGIN_RETRY");
+      return failToLogin(
+        request,
+        providerError === "access_denied"
+          ? "AUTH_LOGIN_CANCELLED"
+          : "AUTH_LOGIN_FAILED",
+      );
     }
 
     // Whether the state matches is for the API to decide; without both halves
@@ -287,6 +336,9 @@ export async function GET(
 
       const data = await exchangeRes.json();
       if (!exchangeRes.ok || !data?.data?.access_token) {
+        if (invitation && isApiRefusal(exchangeRes, data)) {
+          return failToLogin(request, "INVITATION_LOGIN_RETRY");
+        }
         return failToLogin(
           request,
           isApiRefusal(exchangeRes, data)
@@ -322,6 +374,7 @@ export async function GET(
       });
 
       response.cookies.delete("drts_oidc_state");
+      if (invitation) clearInvitationRetry(response);
       return response;
     } catch {
       return failToLogin(request, "AUTH_CALLBACK_UNAVAILABLE");
@@ -361,6 +414,7 @@ export async function POST(
 
   if (action === "logout") {
     const response = NextResponse.json({ loggedOut: true });
+    clearInvitationRetry(response);
     response.cookies.delete(SESSION_COOKIE_NAME);
     response.cookies.delete(CSRF_COOKIE_NAME);
     response.cookies.delete("drts_oidc_state");
@@ -389,6 +443,7 @@ export async function POST(
       }
     }
     const response = NextResponse.json({ loggedOutAll: true });
+    clearInvitationRetry(response);
     response.cookies.delete(SESSION_COOKIE_NAME);
     response.cookies.delete(CSRF_COOKIE_NAME);
     response.cookies.delete("drts_oidc_state");

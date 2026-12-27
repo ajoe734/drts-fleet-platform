@@ -46,6 +46,8 @@ const en: Dict = {
   "login.subtitle":
     "Use the Google account your fleet invited. Your drivers, vehicles, trips and statements appear after sign-in.",
   "login.google": "Sign in with Google",
+  "login.retryInvitation": "Choose a Google account again",
+  "login.regular": "Use regular sign-in",
   "login.error.title": "Sign-in did not complete.",
   "login.sessionExpired":
     "Your sign-in has expired or is no longer valid. Sign in again to continue.",
@@ -1065,6 +1067,8 @@ const zh: Dict = {
   "login.subtitle":
     "請使用車行邀請的 Google 帳號登入。登入後才會顯示司機、車輛、趟次與對帳單。",
   "login.google": "使用 Google 登入",
+  "login.retryInvitation": "重新選擇 Google 帳號",
+  "login.regular": "改用一般登入",
   "login.error.title": "登入沒有完成。",
   "login.sessionExpired": "登入已失效，請重新登入後繼續。",
   "login.securityNote":
