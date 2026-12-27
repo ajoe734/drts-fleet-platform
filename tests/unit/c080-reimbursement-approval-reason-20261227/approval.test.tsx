@@ -83,13 +83,13 @@ const reasonBox = () => screen.findByLabelText<HTMLTextAreaElement>("核准原�
 const approve = () =>
   screen.getByRole<HTMLButtonElement>("button", { name: "核准" });
 
-it.each(["lost response", "already approved"])(
+it.each(["lost response", "edited retry", "already approved"])(
   "retains the first reason across a remount after %s",
   async (mode) => {
     const { controller, service, batch, approvals } = await createBatch();
     const { batchId, statementId } = batch;
     route.batchId = batchId;
-    const draft = mode === "lost response" ? reason : "另一個頁面輸入的文字";
+    const draft = mode === "already approved" ? "另一個頁面輸入的文字" : reason;
     const posts: { body: unknown; key: string | null }[] = [];
     const wire = (reply: unknown) => Response.json(deepToSnakeCase(reply));
     vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
@@ -109,7 +109,7 @@ it.each(["lost response", "already approved"])(
         body,
         key ?? undefined,
       );
-      if (mode === "lost response" && posts.length === 1)
+      if (mode !== "already approved" && posts.length === 1)
         throw new Error("Simulated reply loss");
       return wire(reply);
     });
@@ -123,18 +123,29 @@ it.each(["lost response", "already approved"])(
         approvalReason: reason,
       });
     }
-    fireEvent.click(approve());
+    const button = approve();
+    fireEvent.click(button);
     await waitFor(() => expect(posts).toHaveLength(1));
     expect(posts[0]!.key).toBeTruthy();
     expect(posts[0]!.body).toEqual({ statementId, approvalReason: draft });
-    if (mode === "lost response") {
-      await waitFor(() => expect(approve().disabled).toBe(false));
+    if (mode !== "already approved") {
+      await waitFor(() => expect(button.disabled).toBe(false));
       expect(page.container.textContent).not.toContain("已記錄核准原因");
-      fireEvent.click(approve());
+      if (mode === "edited retry") {
+        fireEvent.change(box, { target: { value: "重送的新文字" } });
+      }
+      fireEvent.click(button);
     }
     await screen.findByText("已記錄核准原因：" + reason);
-    expect(posts).toHaveLength(mode === "lost response" ? 2 : 1);
+    expect(posts).toHaveLength(mode === "already approved" ? 1 : 2);
     if (mode === "lost response") expect(posts[1]).toEqual(posts[0]);
+    if (mode === "edited retry") {
+      expect(posts[1]!.key).not.toBe(posts[0]!.key);
+      expect(posts[1]!.body).toEqual({
+        statementId,
+        approvalReason: "重送的新文字",
+      });
+    }
     expect(box.value).toBe(reason);
     const saved = await service.getReimbursementBatchFresh(batchId);
     expect(saved).toMatchObject({
@@ -166,11 +177,10 @@ it.each(["lost response", "already approved"])(
 
 it("binds the retry key to the trimmed reason and preserves the original on a new key", async () => {
   const { controller, batch, approvals } = await createBatch();
-  const command = { statementId: batch.statementId, approvalReason: reason };
   const submit = (approvalReason: string, key = "first") =>
     controller.approveReimbursementBatch(
       batch.batchId,
-      { ...command, approvalReason },
+      { statementId: batch.statementId, approvalReason },
       key,
     );
   const first = await submit("  " + reason + "  ");
