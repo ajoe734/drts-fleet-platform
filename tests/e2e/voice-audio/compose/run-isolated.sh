@@ -76,7 +76,7 @@ clean_up() {
   status=$?
   trap - EXIT ERR
   set +e
-  for id in $(stage_containers); do docker rm --force "$id" >/dev/null; done
+  for id in $(stage_containers); do docker rm --force --volumes "$id" >/dev/null; done
   docker rm --force --volumes "$run" "$run-registry" >/dev/null 2>&1
   if (( ${#images[@]} )); then docker image rm --force "${images[@]}" >/dev/null 2>&1; fi
   remove_builder
@@ -126,11 +126,20 @@ if [[ -z $builder ]]; then
   docker buildx create --name "$builder" --driver docker-container --driver-opt network=host >/dev/null
 fi
 build_image() {
-  docker buildx build --builder "$builder" --provenance=false --sbom=false --progress plain \
-    --label "org.opencontainers.image.revision=$sha" --file "$build/apps/$1/Dockerfile" \
-    --tag "$registry/drts-$1:$sha" --push --metadata-file "$work/$1.json" "$build" \
+  # Preserve private evidence and checkout modes. A context copied from a
+  # 077 checkout leaves package.json root-only in pnpm deploy. Build just
+  # the committed inputs, with normal source modes inside the tar stream.
+  git -C "$build" -c tar.umask=0022 archive --format=tar "$sha" -- \
+    .dockerignore package.json pnpm-lock.yaml pnpm-workspace.yaml turbo.json \
+    tsconfig.base.json patches packages "apps/$1" |
+    docker buildx build --builder "$builder" --provenance=false --sbom=false --progress plain \
+    --label "org.opencontainers.image.revision=$sha" --file "apps/$1/Dockerfile" \
+    --tag "$registry/drts-$1:$sha" --push --metadata-file "$work/$1.json" - \
     >"$evidence/image-$1.log" 2>&1
 }
+# The Docker driver also creates tags while pushing. Track them before
+# the first build so an interrupted second build leaves neither tag.
+images=("$registry/drts-api:$sha" "$registry/drts-voice-media-worker:$sha")
 build_image voice-media-worker
 # One after the other, so that both caches are never on the disk together.
 if [[ -n $own_builder ]]; then
@@ -145,11 +154,22 @@ print(sys.argv[2] + "@" + json.load(open(sys.argv[1]))["containerimage.digest"])
 }
 api_image=$(reference api)
 worker_image=$(reference voice-media-worker)
-images=("$api_image" "$worker_image")
+images+=("$api_image" "$worker_image")
 remove_builder
-for image in "${images[@]}"; do docker pull --quiet "$image" >/dev/null; done
+for image in "$api_image" "$worker_image"; do
+  docker pull --quiet "$image" >/dev/null
+  # Fail before migrating if the runtime user cannot load workspace packages.
+  docker run --rm --network none --cap-drop ALL --read-only --user "$(id -u):$(id -g)" \
+    "$image" node -e 'require.resolve("@drts/contracts")'
+done
 
 # The same two images as asterisk/isolated/run-isolated.sh.
+if [[ -n ${VOICE_COMPOSE_RUNNER_ID:-} ]]; then
+  [[ "$VOICE_COMPOSE_RUNNER_ID" =~ ^sha256:[0-9a-f]{64}$ ]]
+  runner_image=$(docker image inspect --format '{{.Id}}' "$VOICE_COMPOSE_RUNNER_ID")
+  printf '%s\n' "$runner_image" >"$evidence/runner-image-id.txt"
+else
+  runner_image=drts-voice-asterisk:local
 docker build --quiet --tag drts-sip-ua-spike:local - \
   <"$here/../sip-ua-spike/Dockerfile.isolated-tools" >"$evidence/spike-image-id.txt"
 docker build --quiet --tag drts-voice-asterisk:local --build-arg "RUN_UID=$(id -u)" - \
@@ -160,10 +180,11 @@ ARG RUN_UID
 RUN getent passwd "$RUN_UID" || useradd --uid "$RUN_UID" runner
 DOCKERFILE
 
+fi
 mkdir -- "$work/pbx-work"
 socket=/var/run/docker.sock
 runner=$(docker run --detach --init --name "$run" --network none --read-only \
-  --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
+  --cap-drop ALL --cap-add NET_RAW --user "$(id -u):$(id -g)" \
   --group-add "$(stat -c %g "$socket")" --cpus 4 --memory 4g --pids-limit 1024 \
   --tmpfs "/pg:exec,mode=0700,uid=$(id -u),gid=$(id -g),size=2g" --tmpfs /tmp \
   --env HOME=/tmp --env NODE_NO_WARNINGS=1 \
@@ -171,7 +192,7 @@ runner=$(docker run --detach --init --name "$run" --network none --read-only \
   --volume "$(realpath -- "$(command -v node)"):/usr/local/bin/node:ro" \
   --volume "$(realpath -- "$(command -v docker)"):/usr/local/bin/docker:ro" \
   --volume "$socket:$socket" --volume "$work/pbx-work:/work" --volume "$evidence:/evidence" \
-  drts-voice-asterisk:local sleep infinity)
+  "$runner_image" sleep infinity)
 network=container:$runner
 
 # The time limit runs inside: once it ends, the clean-up above removes the rest.
@@ -180,9 +201,10 @@ docker exec \
   --env VOICE_ISOLATED_CANDIDATE_SHA="$sha" \
   --env VOICE_COMPOSE_API_IMAGE="$api_image" \
   --env VOICE_COMPOSE_WORKER_IMAGE="$worker_image" \
-  --env VOICE_COMPOSE_PBX_IMAGE=drts-voice-asterisk:local \
+  --env VOICE_COMPOSE_PBX_IMAGE="$runner_image" \
   --env VOICE_COMPOSE_PBX_PACKAGE=/drts-pbx.tar.gz \
   --env VOICE_COMPOSE_NETWORK="$network" \
+  --env VOICE_COMPOSE_SOURCE="$build/$voice" \
   --env VOICE_COMPOSE_WORK=/work \
   --env VOICE_COMPOSE_WORK_SOURCE="$work/pbx-work" \
   --env VOICE_COMPOSE_LOGS=/evidence/logs \

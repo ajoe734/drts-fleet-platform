@@ -757,6 +757,26 @@
           "required": ["contact_ref", "callback_window", "pending_goal"],
           "additionalProperties": false
         }
+      },
+      {
+        "type": "function",
+        "name": "contact_driver",
+        "description": "Initiate a privacy-masked voice contact session with the driver assigned to an authorized active booking. Never fabricates or discloses raw driver phone numbers. If no driver is assigned yet or masked calling is unavailable, reports the exact reason and suggests request_handoff.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "booking_ref": {
+              "type": "string",
+              "description": "1-160 UTF-16 units after trimming."
+            },
+            "reason": {
+              "type": "string",
+              "description": "1-200 UTF-16 units after trimming."
+            }
+          },
+          "required": ["booking_ref"],
+          "additionalProperties": false
+        }
       }
     ]
   },

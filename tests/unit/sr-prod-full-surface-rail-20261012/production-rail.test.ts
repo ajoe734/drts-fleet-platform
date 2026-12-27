@@ -6,6 +6,13 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { DriverActivationLinksController } from "../../../apps/api/src/modules/auth/driver-activation-links.controller";
+import {
+  DEFAULT_MITAKE_API_URL,
+  MitakeSmsAdapter,
+  TwilioSmsAdapter,
+  createSmsPortFromEnv,
+  mitakeSmsConfigFromEnv,
+} from "../../../apps/api/src/modules/passenger-app/otp/sms.port";
 
 const require = createRequire(import.meta.url);
 const {
@@ -32,7 +39,7 @@ const {
   verifyAgencyEntry,
   verify,
 } = require("../../../operations/verification/production-release-rail/run.cjs");
-const { fixture, SHA, TAG, DEPLOYER } = require("./fixture.cjs");
+const { fixture, SHA, TAG, DEPLOYER, STRONG } = require("./fixture.cjs");
 // Hosted CI uses shallow checkouts. Preserve the exact original git blobs,
 // including provenance and content hashes, rather than requiring old objects.
 const history = JSON.parse(
@@ -1800,5 +1807,284 @@ describe("Agency portal existing production release wiring", () => {
         JSON.stringify({ data: { active: false } }),
       ),
     ).toThrow("response contract");
+  });
+});
+
+function withProdTwilio(f: any) {
+  Object.assign(f.vars, {
+    PROD_TWILIO_ACCOUNT_SID_SECRET: "fixture-prod-twilio-account-sid",
+    PROD_TWILIO_API_KEY_SID_SECRET: "fixture-prod-twilio-api-key-sid",
+    PROD_TWILIO_API_KEY_SECRET_SECRET: "fixture-prod-twilio-api-key-secret",
+    PROD_TWILIO_FROM_NUMBER_SECRET: "fixture-prod-twilio-from-number",
+  });
+  Object.assign(f.values, {
+    "fixture-prod-twilio-account-sid": `AC${"a".repeat(32)}`,
+    "fixture-prod-twilio-api-key-sid": `SK${"b".repeat(32)}`,
+    "fixture-prod-twilio-api-key-secret": STRONG,
+    "fixture-prod-twilio-from-number": "+15005550006",
+  });
+  return f;
+}
+
+function mitakePhoneFixture() {
+  const f = fixture();
+  const config = JSON.parse(f.vars.PROD_PUBLIC_ENTRY_CONFIG_JSON);
+  config["passenger-app-web"].expectedProviders = ["phone"];
+  f.vars.PROD_PUBLIC_ENTRY_CONFIG_JSON = JSON.stringify(config);
+  Object.assign(f.vars, {
+    PROD_PASSENGER_OTP_PEPPER_SECRET: "fixture-prod-otp-pepper",
+    PROD_MITAKE_USERNAME_SECRET: "fixture-prod-mitake-username",
+    PROD_MITAKE_PASSWORD_SECRET: "fixture-prod-mitake-password",
+    PROD_MITAKE_API_URL_SECRET: "fixture-prod-mitake-api-url",
+    PROD_MITAKE_HTTP_TIMEOUT_MS: "8500",
+  });
+  Object.assign(f.values, {
+    "fixture-prod-otp-pepper": STRONG,
+    "fixture-prod-mitake-username": "offline-mitake-user",
+    "fixture-prod-mitake-password": "offline-mitake-password",
+    "fixture-prod-mitake-api-url": "https://sms.drts.invalid/api/mtk/SmSend",
+  });
+  return f;
+}
+
+function resolvedApiEnv(api: any, values: Record<string, string>) {
+  return {
+    ...api.env,
+    ...Object.fromEntries(
+      Object.entries(api.secrets).map(([key, ref]) => [
+        key,
+        values[String(ref).replace(/:7$/, "")],
+      ]),
+    ),
+  };
+}
+
+describe("Mitake SMS production release configuration", () => {
+  it("projects full Mitake secrets and timeout only to api, freezes versions, and validates deployArgs", () => {
+    const f = mitakePhoneFixture();
+    const built = buildPlan(f.vars, SHA, TAG, DEPLOYER);
+    const builtApi = built.services[0];
+    expect(builtApi.secrets).toMatchObject({
+      MITAKE_USERNAME: "fixture-prod-mitake-username",
+      MITAKE_PASSWORD: "fixture-prod-mitake-password",
+      MITAKE_API_URL: "fixture-prod-mitake-api-url",
+      PASSENGER_OTP_PEPPER: "fixture-prod-otp-pepper",
+    });
+    expect(builtApi.env.MITAKE_HTTP_TIMEOUT_MS).toBe("8500");
+    for (const svc of built.services.slice(1)) {
+      expect(
+        Object.keys({ ...svc.env, ...svc.secrets }).some((k) =>
+          k.startsWith("MITAKE_"),
+        ),
+      ).toBe(false);
+    }
+
+    const plan = preflight(f.vars, SHA, TAG, DEPLOYER, f.cloud);
+    const api = plan.services[0];
+    expect(api.secrets).toMatchObject({
+      MITAKE_USERNAME: "fixture-prod-mitake-username:7",
+      MITAKE_PASSWORD: "fixture-prod-mitake-password:7",
+      MITAKE_API_URL: "fixture-prod-mitake-api-url:7",
+      PASSENGER_OTP_PEPPER: "fixture-prod-otp-pepper:7",
+    });
+    const serialized = JSON.stringify(plan);
+    for (const key of [
+      "fixture-prod-otp-pepper",
+      "fixture-prod-mitake-username",
+      "fixture-prod-mitake-password",
+      "fixture-prod-mitake-api-url",
+    ]) {
+      expect(serialized).not.toContain(f.values[key]);
+    }
+
+    const env = resolvedApiEnv(api, f.values);
+    expect(mitakeSmsConfigFromEnv(env)).toMatchObject({
+      apiUrl: "https://sms.drts.invalid/api/mtk/SmSend",
+      timeoutMs: 8500,
+    });
+    const adapter = createSmsPortFromEnv(env);
+    expect(adapter).toBeInstanceOf(MitakeSmsAdapter);
+    expect(adapter.availability()).toBe("available");
+
+    const images = imagesFor(plan);
+    const args = deployArgs(plan, api, images.api);
+    const mounts = args[args.indexOf("--set-secrets") + 1];
+    const envArg = args[args.indexOf("--set-env-vars") + 1];
+    for (const [k, ref] of [
+      ["MITAKE_USERNAME", "fixture-prod-mitake-username:7"],
+      ["MITAKE_PASSWORD", "fixture-prod-mitake-password:7"],
+      ["MITAKE_API_URL", "fixture-prod-mitake-api-url:7"],
+      ["PASSENGER_OTP_PEPPER", "fixture-prod-otp-pepper:7"],
+    ]) {
+      expect(mounts).toContain(`${k}=${ref}`);
+    }
+    expect(mounts).not.toContain(":latest");
+    expect(envArg).toContain("MITAKE_HTTP_TIMEOUT_MS=8500");
+
+    for (const svc of plan.services.slice(1)) {
+      const otherArgs = deployArgs(plan, svc, images[svc.id]).join(" ");
+      expect(otherArgs).not.toContain("MITAKE_");
+    }
+
+    expect(() =>
+      deployArgs(
+        plan,
+        {
+          ...api,
+          secrets: {
+            ...api.secrets,
+            MITAKE_PASSWORD: "fixture-prod-mitake-password:latest",
+          },
+        },
+        images.api,
+      ),
+    ).toThrow("pinned secret MITAKE_PASSWORD");
+  });
+
+  it("uses adapter defaults when optional MITAKE_API_URL_SECRET and MITAKE_HTTP_TIMEOUT_MS are omitted", () => {
+    const f = mitakePhoneFixture();
+    delete f.vars.PROD_MITAKE_API_URL_SECRET;
+    delete f.vars.PROD_MITAKE_HTTP_TIMEOUT_MS;
+    const plan = preflight(f.vars, SHA, TAG, DEPLOYER, f.cloud);
+    const api = plan.services[0];
+    expect(api.secrets).not.toHaveProperty("MITAKE_API_URL");
+    expect(api.env).not.toHaveProperty("MITAKE_HTTP_TIMEOUT_MS");
+
+    const env = resolvedApiEnv(api, f.values);
+    expect(mitakeSmsConfigFromEnv(env)).toMatchObject({
+      apiUrl: DEFAULT_MITAKE_API_URL,
+      timeoutMs: 10_000,
+    });
+    const adapter = createSmsPortFromEnv(env);
+    expect(adapter).toBeInstanceOf(MitakeSmsAdapter);
+    expect(adapter.availability()).toBe("available");
+
+    const args = deployArgs(plan, api, imagesFor(plan).api).join(" ");
+    expect(args).not.toContain("MITAKE_API_URL=");
+    expect(args).not.toContain("MITAKE_HTTP_TIMEOUT_MS=");
+  });
+
+  it.each([
+    [
+      "missing password secret",
+      (f: any) => delete f.vars.PROD_MITAKE_PASSWORD_SECRET,
+    ],
+    [
+      "missing username secret",
+      (f: any) => delete f.vars.PROD_MITAKE_USERNAME_SECRET,
+    ],
+    [
+      "orphan api url secret",
+      (f: any) => {
+        delete f.vars.PROD_MITAKE_USERNAME_SECRET;
+        delete f.vars.PROD_MITAKE_PASSWORD_SECRET;
+        delete f.vars.PROD_MITAKE_HTTP_TIMEOUT_MS;
+      },
+    ],
+    [
+      "orphan http timeout env",
+      (f: any) => {
+        delete f.vars.PROD_MITAKE_USERNAME_SECRET;
+        delete f.vars.PROD_MITAKE_PASSWORD_SECRET;
+        delete f.vars.PROD_MITAKE_API_URL_SECRET;
+      },
+    ],
+  ])(
+    "rejects %s before cloud reads without falling back to Twilio",
+    (_label, mutate) => {
+      const f = withProdTwilio(mitakePhoneFixture());
+      mutate(f);
+      expect(() => preflight(f.vars, SHA, TAG, DEPLOYER, f.cloud)).toThrow(
+        "PROD_MITAKE_USERNAME_SECRET/PROD_MITAKE_PASSWORD_SECRET",
+      );
+      expect(f.calls).toEqual([]);
+    },
+  );
+
+  it.each([
+    [
+      "insecure MITAKE_API_URL",
+      (f: any) => {
+        f.values["fixture-prod-mitake-api-url"] =
+          "http://insecure.drts.invalid/SmSend";
+      },
+    ],
+    [
+      "out-of-range MITAKE_HTTP_TIMEOUT_MS",
+      (f: any) => {
+        f.vars.PROD_MITAKE_HTTP_TIMEOUT_MS = "100";
+      },
+    ],
+    [
+      "newline in MITAKE_PASSWORD",
+      (f: any) => {
+        f.values["fixture-prod-mitake-password"] = "offline-pass\nline";
+      },
+    ],
+  ])(
+    "fails closed on %s without falling back to valid Twilio",
+    (_label, mutate) => {
+      const f = withProdTwilio(mitakePhoneFixture());
+      mutate(f);
+      expect(() => preflight(f.vars, SHA, TAG, DEPLOYER, f.cloud)).toThrow(
+        "SMS_PORT adapter unavailable",
+      );
+    },
+  );
+
+  it("rejects invalid Mitake secret reference format and missing OTP pepper before cloud reads", () => {
+    const badRef = mitakePhoneFixture();
+    badRef.vars.PROD_MITAKE_USERNAME_SECRET =
+      "drts-prod-mitake-username:latest";
+    expect(() =>
+      preflight(badRef.vars, SHA, TAG, DEPLOYER, badRef.cloud),
+    ).toThrow("PROD_MITAKE_USERNAME_SECRET");
+    expect(badRef.calls).toEqual([]);
+
+    const noPepper = mitakePhoneFixture();
+    delete noPepper.vars.PROD_PASSENGER_OTP_PEPPER_SECRET;
+    expect(() =>
+      preflight(noPepper.vars, SHA, TAG, DEPLOYER, noPepper.cloud),
+    ).toThrow("PROD_PASSENGER_OTP_PEPPER_SECRET");
+    expect(noPepper.calls).toEqual([]);
+  });
+
+  it("preserves standalone Twilio and non-phone production compatibility", () => {
+    const twilio = withProdTwilio(fixture());
+    const config = JSON.parse(twilio.vars.PROD_PUBLIC_ENTRY_CONFIG_JSON);
+    config["passenger-app-web"].expectedProviders = ["phone"];
+    twilio.vars.PROD_PUBLIC_ENTRY_CONFIG_JSON = JSON.stringify(config);
+    twilio.vars.PROD_PASSENGER_OTP_PEPPER_SECRET = "fixture-prod-otp-pepper";
+    twilio.values["fixture-prod-otp-pepper"] = STRONG;
+    const twilioPlan = preflight(twilio.vars, SHA, TAG, DEPLOYER, twilio.cloud);
+    const twilioApi = twilioPlan.services[0];
+    const adapter = createSmsPortFromEnv(
+      resolvedApiEnv(twilioApi, twilio.values),
+    );
+    expect(adapter).toBeInstanceOf(TwilioSmsAdapter);
+    expect(adapter.availability()).toBe("available");
+    expect(
+      Object.keys({ ...twilioApi.env, ...twilioApi.secrets }).some((k) =>
+        k.startsWith("MITAKE_"),
+      ),
+    ).toBe(false);
+    expect(
+      deployArgs(twilioPlan, twilioApi, imagesFor(twilioPlan).api).join(" "),
+    ).not.toContain("MITAKE_");
+
+    const base = fixture();
+    const basePlan = preflight(base.vars, SHA, TAG, DEPLOYER, base.cloud);
+    const baseApi = basePlan.services[0];
+    expect(
+      Object.keys({ ...baseApi.env, ...baseApi.secrets }).some((k) =>
+        k.startsWith("MITAKE_"),
+      ),
+    ).toBe(false);
+    expect(
+      base.calls
+        .filter((call: string[]) => call[0] === "read")
+        .flat()
+        .join(" "),
+    ).not.toMatch(/mitake/i);
   });
 });

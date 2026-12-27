@@ -57,6 +57,7 @@ E2E_CONSUMED_PREFIXES = (
     "tests/e2e/system-remediation/sr-driver-web-001/",
     "tests/e2e/system-remediation/sr-partner-notify-qa-20260917/",
     "tests/e2e/system-remediation/sr-qa-tenant-001/",
+    "tests/integration/voice-customer-service/w7-local-postgres.ts",
     "tests/unit/agency-portal-business/",
     "tests/unit/enterprise-booking-quote-from-pricing-20261209/",
     "tests/unit/fleet-portal-verified-principal-canonical-caller-flow-20261015/",

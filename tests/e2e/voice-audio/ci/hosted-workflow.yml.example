@@ -1,5 +1,6 @@
 # Proposal only. Keep outside .github/workflows. COMPOSE owns activation.
-# The offline list and manual D2 preflight are in the real workflow.
+# The real workflow runs the offline list and run.mjs --d2-preflight.
+# A preflight receipt cannot authorize a call or retire the COMPOSE marker.
 # Only the outstanding PostGIS and media adapters are shown here.
 name: Voice audio verification proposal
 

@@ -9,6 +9,7 @@ import {
   OnModuleDestroy,
   Optional,
 } from "@nestjs/common";
+import type { PoolClient } from "pg";
 
 import type {
   AuditLogRecord,
@@ -238,6 +239,7 @@ export class ReportingFilingService
   private reportWorkerWake: NodeJS.Immediate | null = null;
   private reportRecoveryTimer: NodeJS.Timeout | null = null;
   private reportEnqueues = new Set<Promise<unknown>>();
+  private inMemoryExportTail = Promise.resolve();
 
   private readonly scheduledFilingPackageIds = new Set<string>();
 
@@ -672,6 +674,20 @@ export class ReportingFilingService
       rows,
       identity,
     );
+    return this.commitInMemoryTripExport(
+      job,
+      idempotentReplay,
+      identity,
+      requestId,
+    );
+  }
+
+  private commitInMemoryTripExport(
+    job: StoredReportJob,
+    idempotentReplay: boolean,
+    identity: EvidenceAccessIdentity | null,
+    requestId?: string,
+  ) {
     if (!idempotentReplay) {
       this.publishCommittedReport(job);
       this.persistChanges(
@@ -693,15 +709,46 @@ export class ReportingFilingService
     rows: readonly MultiTaxiTripOperationalExportRow[],
     identity: EvidenceAccessIdentity | null,
     requestId?: string,
+    beforeCommit?: (
+      jobId: string,
+      recordCount: number,
+      client?: PoolClient,
+    ) => Promise<void>,
   ): Promise<MultiTaxiTripOperationalExportJobAccepted> {
     if (this.reportWorkerStopping) throw new Error("Report worker is stopping");
     if (!this.hasDurableReports()) {
-      return this.createMultiTaxiTripExportJob(
-        command,
-        rows,
-        identity,
-        requestId,
+      if (!beforeCommit) {
+        return this.createMultiTaxiTripExportJob(
+          command,
+          rows,
+          identity,
+          requestId,
+        );
+      }
+      // Awaiting the audit opens a race between lookup and publication. Keep
+      // concurrent retries serialized in the absence of the PG advisory lock.
+      const enqueue = this.inMemoryExportTail.then(async () => {
+        const { job, idempotentReplay } = this.prepareMultiTaxiTripExportJob(
+          command,
+          rows,
+          identity,
+        );
+        await beforeCommit(
+          job.jobId,
+          this.requireMultiTaxiTripExportMetadata(job).recordCount,
+        );
+        return this.commitInMemoryTripExport(
+          job,
+          idempotentReplay,
+          identity,
+          requestId,
+        );
+      });
+      this.inMemoryExportTail = enqueue.then(
+        () => undefined,
+        () => undefined,
       );
+      return enqueue;
     }
     // Validate the original actor/purpose/scope contract before any write. The
     // repository resolves actor-key replay from committed storage under a lock,
@@ -716,6 +763,22 @@ export class ReportingFilingService
     const enqueue =
       this.reportingFilingRepository!.enqueueMultiTaxiTripExportJob(
         this.cloneStoredReportJob(proposed),
+        beforeCommit &&
+          (async (existing, client) => {
+            if (existing) {
+              this.prepareMultiTaxiTripExportJob(command, rows, identity, {
+                ...existing,
+                partnerRevenueRows: existing.partnerRevenueRows ?? [],
+                settlementMatrix: existing.settlementMatrix ?? [],
+              });
+            }
+            const job = existing ?? proposed;
+            await beforeCommit(
+              job.jobId,
+              this.requireMultiTaxiTripExportMetadata(job).recordCount,
+              client,
+            );
+          }),
       );
     this.reportEnqueues.add(enqueue);
     let committed: Awaited<typeof enqueue>;
@@ -729,7 +792,7 @@ export class ReportingFilingService
       partnerRevenueRows: committed.job.partnerRevenueRows ?? [],
       settlementMatrix: committed.job.settlementMatrix ?? [],
     });
-    if (committed.idempotentReplay) {
+    if (committed.idempotentReplay && !beforeCommit) {
       // Keep the original conflict rule and canonical rows/metadata on replay.
       this.prepareMultiTaxiTripExportJob(command, rows, identity, job);
     }
@@ -3253,7 +3316,9 @@ export class ReportingFilingService
     return job;
   }
 
-  private requireMultiTaxiTripExportMetadata(job: StoredReportJob) {
+  private requireMultiTaxiTripExportMetadata(
+    job: Pick<StoredReportJob, "jobId" | "multiTaxiTripExport">,
+  ) {
     if (!job.multiTaxiTripExport) {
       throw new Error(
         `Report job ${job.jobId} is missing multi-taxi export metadata.`,

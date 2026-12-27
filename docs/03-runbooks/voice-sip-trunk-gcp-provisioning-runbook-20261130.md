@@ -84,6 +84,31 @@ PJSIP endpoint/transport 要依 handoff spec 設定 external signalling/media ad
 
 SIP dialplan、PJSIP endpoint、SDP、codec、SRTP profile 不可直接使用未經 Carrier 驗證的範例設定。
 
+### 節點名稱與非預設 Asterisk 設定目錄（部署授權後）
+
+1. 用已驗證的 `renderVoicePbxPilot(config)` 輸出，將 `asterisk-node-options.conf` 安裝到
+   由 PBX 管理者控制的**絕對路徑**（例：`/etc/drts-voice-pbx/asterisk-node-options.conf`），
+   擁有者與讀取權限限 Asterisk 服務身分；不要把 secrets/私鑰或原文放入驗收紀錄。
+   先確認渲染成功且 `systemname = drts-pbx-<10 位十六進位>` 非空；名稱的 hash 輸入為
+   GCE project ID、zone、instance name，不能手填共用名稱。
+2. 確認服務**真正使用的** `asterisk.conf` 路徑與 `-C`/systemd 參數。於該主檔現有的
+   `[options]` 區段內、下一個 category 之前放入一行
+   `#include /etc/drts-voice-pbx/asterisk-node-options.conf`（按實際受控絕對路徑替換）。
+   渲染檔的 `[options](+)` 會延伸原 options；不要把 include 加在未生效的檔案、
+   只在最後另一個 section 下，或改成相對 `#include asterisk-node-options.conf`。
+   Asterisk 22.12.0 即使使用 `-C /非預設/asterisk.conf`，相對 include 也可能回退到
+   預設設定目錄，導致主檔讀取失敗、ASTdb 無法初始化。
+3. 啟動**之前**先確認主檔與 include 檔皆存在且可由服務身分讀取、include 指向該
+   絕對檔案、`systemname` 為預期的非空名稱，主檔有該節點**唯一且非空**的
+   `entityid`。缺任一條件或讀檔失敗即停止啟動／切流，不可忽略 include、靠
+   預設路徑成功、填空值或挪用另一節點的 Entity ID。
+4. 啟動後僅從**本節點私人 ARI** 讀取 `/ari/asterisk/info`，核對 HTTP 200、
+   `config.name` 等於渲染名稱、`system.entity_id` 等於預先核對的 Entity ID，
+   並用 CLI 檢查 trunk、dialplan、TLS/SDES/DTMF 與所選 register/IP-auth 模式；
+   任一不符即停止切流。重啟與通話回收仍依既有 Entity ID、名稱與啟動時間規則。
+   [隔離本機雙模式回歸](../../../tests/e2e/voice-audio/asterisk/isolated/pilot-node-README.md)
+   只驗證合成值，並非 hosted 或 Carrier 驗收。
+
 ## 5. GCP 建置順序（須另有授權）
 
 1. 確認 project、region、billing、VPC/subnet、organization policy。

@@ -87,7 +87,7 @@ GitHub 環境 `voice-audio-d2` 已建立，唯一必要審核者為 `ajoe734`（
 `workflow_dispatch` 只收 `candidate_sha` 和 `profile`。選擇 `D2_sip_audio_live_provider` 時，`d2` 工作使用環境與併發群組 `voice-audio-d2`，不取消進行中的工作。PR 和 push 的取消規則只作用於 `offline`。
 
 1. 只接受受保護的 `refs/heads/main`、首次執行和完整非零的 40 位小寫十六進位 SHA。控制程式固定為該次 main 的 `github.sha`，候選另行 checkout。兩邊都核對 HEAD 和乾淨工作樹，含未追蹤檔、忽略檔和 Git 索引旗標。只執行控制程式。
-2. `d2` 只有 `contents: read`、`actions: read`。由 [d2-approval.mjs](d2-approval.mjs) 讀回這一次的核准歷史和環境保護，交給 `preflightApprovedD2` 核對獨立鎖定的候選、收據、範圍、費率、單次 US$5 與累計 US$20 上限。缺件或檢查失敗即退出，不上傳。
+2. `d2` 只有 `contents: read`、`actions: read`。由 [run.mjs](../run.mjs) 的 `--d2-preflight` 呼叫 [d2-approval.mjs](d2-approval.mjs) 讀回這一次的核准歷史和環境保護，交給 `preflightApprovedD2` 核對獨立鎖定的候選、收據、範圍、費率、單次 US$5 與累計 US$20 上限。缺件或檢查失敗即退出，不上傳。
 3. 預檢成功只上傳白名單投影並掃描過的 `d2-preflight.json`，依 SHA、run 和 attempt 分隔，保留 7 天。沒有啟動資源、預留款項或呼叫 provider。真正執行的清理與 [bundle 摘要](upload-summary.md) 仍歸 COMPOSE 原卡。
 
 ### 離線函式
