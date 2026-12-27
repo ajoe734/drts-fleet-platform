@@ -236,6 +236,21 @@ it.each(["create", "publish", "delete"] as const)(
   },
 );
 
+async function refresh() {
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  });
+  await waitFor(() =>
+    expect(screen.queryByText("Loading switchboard...")).toBeNull(),
+  );
+}
+
+function assertEmpty() {
+  expect(screen.queryByText(/Current placard ·/)).toBeNull();
+  expect(screen.queryByRole("link", { name: "Download PDF" })).toBeNull();
+  expect(screen.getByText(/No published placard matches/)).toBeTruthy();
+}
+
 it("refreshes the original switchboard across releases without mislabelling mixed reads or losing history", async () => {
   const { controller, repository, replay } = await mount();
   const publisher = new PlatformAdminService(
@@ -261,19 +276,6 @@ it("refreshes the original switchboard across releases without mislabelling mixe
       })
     ).data;
   }
-  const refresh = async () => {
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
-    });
-    await waitFor(() =>
-      expect(screen.queryByText("Loading switchboard...")).toBeNull(),
-    );
-  };
-  const assertEmpty = () => {
-    expect(screen.queryByText(/Current placard ·/)).toBeNull();
-    expect(screen.queryByRole("link", { name: "Download PDF" })).toBeNull();
-    expect(screen.getByText(/No published placard matches/)).toBeTruthy();
-  };
   assertEmpty();
   const first = await publish(1);
   await refresh();
@@ -312,4 +314,80 @@ it("refreshes the original switchboard across releases without mislabelling mixe
     (screen.getByLabelText("Source public info version") as HTMLSelectElement)
       .value,
   ).toBe(second.publicInfoVersionId);
+});
+
+it("checks the publication across identical placard lists and keeps the correct download on refresh", async () => {
+  const { replay } = await mount();
+  // Capture both sides of a real cutover without changing a single placard.
+  const service = new PlatformAdminService(new AuditNotificationService());
+  await service.onModuleInit();
+  const writer = new PlatformAdminController(service);
+  const initial = (await writer.listPlacardVersions()).data.items[0]!;
+  async function issueFromDraft(n: number) {
+    const source = (
+      await writer.createPublicInfoVersion({
+        title: `Draft ${n}`,
+        callPhone: `0000-000-00${n}`,
+        fareText: `Fare ${n}00`,
+      })
+    ).data;
+    const draft = (
+      await writer.generatePlacardVersion({
+        publicInfoVersionId: source.versionId,
+        versionCode: `paper-${n}`,
+        templateName: "seatback",
+      })
+    ).data;
+    return (
+      await writer.publishPlacardVersion(draft.placardVersionId, {}, identity)
+    ).data;
+  }
+  function download() {
+    return screen
+      .getByRole("link", { name: "Download PDF" })
+      .getAttribute("href");
+  }
+  const other = await issueFromDraft(3);
+  replay.placards = await writer.listPlacardVersions();
+  replay.info = await writer.listPublicInfoVersions();
+  await refresh();
+  expect(download()).toBe(initial.artifactDownloadUrl);
+  await writer.deleteDraftPublicInfoVersion(
+    other.publicInfoVersionId,
+    identity,
+  );
+  replay.info = await writer.listPublicInfoVersions();
+  replay.placards = await writer.listPlacardVersions();
+  await refresh();
+  expect(download()).toBe(initial.artifactDownloadUrl);
+
+  const next = await issueFromDraft(4);
+  const reissue = (
+    await writer.generatePlacardVersion({
+      publicInfoVersionId: initial.publicInfoVersionId,
+      versionCode: "paper-2b",
+      templateName: "seatback",
+    })
+  ).data;
+  const before = await writer.listPlacardVersions();
+  replay.info = await writer.listPublicInfoVersions();
+  replay.placards = before;
+  await refresh();
+  expect(download()).toBe(reissue.artifactDownloadUrl);
+  await writer.publishPublicInfoVersion(next.publicInfoVersionId, {}, identity);
+  const after = await writer.listPlacardVersions();
+  expect(after.data.items).toEqual(before.data.items);
+  replay.placards = after;
+  await refresh();
+  assertEmpty();
+  replay.info = await writer.listPublicInfoVersions();
+  replay.placards = before;
+  await refresh();
+  assertEmpty();
+  replay.placards = after;
+  await refresh();
+  expect(screen.getByText(/Current placard · paper-4/)).toBeTruthy();
+  expect(screen.getByText(/0000-000-004 ·/)).toBeTruthy();
+  expect(screen.getAllByText("Fare 400")).toHaveLength(2);
+  expect(download()).toBe(next.artifactDownloadUrl);
 });

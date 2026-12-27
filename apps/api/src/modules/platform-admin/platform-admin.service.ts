@@ -546,7 +546,7 @@ export class PlatformAdminService implements OnModuleInit {
     );
     // Materialising real PDF bytes requires awaiting `documentArtifactStore`,
     // which a constructor cannot do; seed placards start as plain clones here
-    // and are actually rendered (via `clonePlacardVersion`) in `onModuleInit`,
+    // and are actually rendered in `onModuleInit`,
     // which already runs -- and is already awaited -- before the app accepts
     // any request.
     this.placardVersions = PLACARD_SEED.map((placard) => ({ ...placard }));

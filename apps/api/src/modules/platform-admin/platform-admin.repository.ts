@@ -110,6 +110,9 @@ export class PlatformAdminRepository {
   // One statement gives the list and the publication the same PG snapshot.
   // A source may go live without any change to its previously issued placards.
   async readPlacardSnapshot() {
+    if (!this.isEnabled()) {
+      return { items: [], publishedPublicInfoVersionId: null };
+    }
     const { rows } = await this.databaseService!.query<
       JsonRecordRow & { published_version_id: string | null }
     >(
