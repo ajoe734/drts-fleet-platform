@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { TenantApprovalRuleCondition } from "@drts/contracts";
 import { OwnedMobilityController } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.controller";
 import {
   admin,
@@ -7,6 +8,11 @@ import {
 } from "../system-remediation/sr-accept-001/partner-fare-invoice-fixture";
 
 const opens = Date.parse("2026-12-26T23:50:00+08:00");
+const pickupStart = "2026-12-26T16:20:00.000Z";
+const laterWindow = {
+  reservationWindowStart: "2026-12-26T17:20:00.000Z",
+  reservationWindowEnd: "2026-12-26T17:50:00.000Z",
+};
 const finance = "tenant-user-demo-003";
 const outside = { queueFamily: null, queueEntryReason: null };
 const inside = {
@@ -22,16 +28,24 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-async function setup() {
+async function setup(
+  condition: TenantApprovalRuleCondition | null = {
+    field: "booking.amount_minor",
+    op: "gte",
+    value: 1,
+  },
+) {
   const { mobility } = harness();
-  await mobility["tenantPartnerService"]!.upsertApprovalRule(TENANT, {
-    ruleName: "Finance approval",
-    priority: 10,
-    conditions: [{ field: "booking.amount_minor", op: "gte", value: 1 }],
-    action: "require_approval",
-    approvalMode: "any_of",
-    approvers: [{ kind: "tenant_finance_admin" }],
-  });
+  if (condition) {
+    await mobility["tenantPartnerService"]!.upsertApprovalRule(TENANT, {
+      ruleName: "Finance approval",
+      priority: 10,
+      conditions: [condition],
+      action: "require_approval",
+      approvalMode: "any_of",
+      approvers: [{ kind: "tenant_finance_admin" }],
+    });
+  }
   const api = new OwnedMobilityController(
     mobility,
     mobility.getIdempotencyService(),
@@ -42,14 +56,16 @@ async function setup() {
       pickup: { address: "Synthetic pickup" },
       dropoff: { address: "Synthetic dropoff" },
       passenger: { name: "Synthetic rider", phone: "0912345678" },
-      reservationWindowStart: "2026-12-26T16:20:00.000Z",
+      reservationWindowStart: pickupStart,
       reservationWindowEnd: "2026-12-26T16:50:00.000Z",
     },
     TENANT,
     admin,
   );
   const { orderId, bookingId } = booking;
-  expect(mobility.getOrder(orderId).approvalState).toBe("pending");
+  expect(mobility.getOrder(orderId).approvalState).toBe(
+    condition ? "pending" : "not_required",
+  );
 
   async function approve() {
     const [request] = mobility.getOrder(orderId).approvalRequestIds;
@@ -95,6 +111,57 @@ it.each(["before", "during"])(
       reservationHoldStatus: "requested",
       ...inside,
     });
+  },
+);
+
+it.each([
+  ["without an approval rule", false],
+  ["after rescheduling an approved booking", true],
+] as const)(
+  "queues a reservation exempt from approval %s",
+  async (_, reschedule) => {
+    const { api, mobility, orderId, bookingId, approve, read } = await setup(
+      reschedule
+        ? {
+            field: "booking.reservation_window_start",
+            op: "eq",
+            value: pickupStart,
+          }
+        : null,
+    );
+    if (reschedule) {
+      await approve();
+      expect(await read()).toMatchObject({ approvalState: "approved" });
+      await mobility.updateTenantBooking(TENANT, bookingId, laterWindow, admin);
+      vi.setSystemTime(opens);
+      expect(await read()).toMatchObject({
+        ...outside,
+        ...laterWindow,
+        approvalState: "not_required",
+      });
+    }
+    const windowOpens = reschedule ? opens + 3_600_000 : opens;
+    vi.setSystemTime(windowOpens - 1);
+    expect(await read()).toMatchObject({
+      ...outside,
+      approvalState: "not_required",
+    });
+    vi.setSystemTime(windowOpens);
+    expect(await read()).toMatchObject({
+      ...inside,
+      approvalState: "not_required",
+      status: "created",
+      reservationHoldStatus: "requested",
+    });
+    expect(mobility.listDispatchJobs()).toHaveLength(0);
+    const { data: job } = await api.dispatchOrder(
+      orderId,
+      { mode: "auto" },
+      undefined,
+      "open",
+    );
+    expect(job.status).toBe("reserved");
+    expect(await read()).toMatchObject({ ...outside, status: "preassigned" });
   },
 );
 
@@ -167,15 +234,7 @@ it.each(["reject", "cancel"])(
 it("uses the rescheduled pickup and the new approval across midnight", async () => {
   const { mobility, bookingId, approve, read } = await setup();
   await approve();
-  await mobility.updateTenantBooking(
-    TENANT,
-    bookingId,
-    {
-      reservationWindowStart: "2026-12-26T17:20:00.000Z",
-      reservationWindowEnd: "2026-12-26T17:50:00.000Z",
-    },
-    admin,
-  );
+  await mobility.updateTenantBooking(TENANT, bookingId, laterWindow, admin);
   expect(await read()).toMatchObject({ approvalState: "pending" });
   await approve();
   vi.setSystemTime(opens);
