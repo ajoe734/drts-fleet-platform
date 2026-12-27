@@ -496,16 +496,22 @@ export async function loadTriggers({
       const reason =
         clip.reason ?? (transportOnly ? null : unheard(clip.listening));
       if (reason) missing.push({ case_id: id, role, reason });
-      const { location, ...facts } = clip.reason ? {} : clip;
+      const { text_sha256, wav_sha256, pcmu_sha256, packets, listening } = clip;
       resolved.set(role, {
         role,
         key,
         source,
-        ...facts,
-        recognisable: clip.reason ? null : unheard(clip.listening) === null,
+        ...(!clip.reason && {
+          text_sha256,
+          wav_sha256,
+          pcmu_sha256,
+          packets,
+          listening,
+          recognisable: unheard(listening) === null,
+        }),
         // The media format of the case plans, which the UA already takes.
         ...(!reason && {
-          media: { transcoded_sha256: facts.pcmu_sha256, overlays: [] },
+          media: { transcoded_sha256: pcmu_sha256, overlays: [] },
         }),
       });
     }
@@ -520,10 +526,7 @@ export async function loadTriggers({
       reference_evidence_levels: [...levels],
       catalog_version: TRIGGER_CATALOG_VERSION,
       transport_only: transportOnly,
-      turns: turns.map(({ source: _, ...turn }) => ({
-        ...turn,
-        ...resolved.get(turn.role),
-      })),
+      turns: turns.map((turn) => ({ ...turn, ...resolved.get(turn.role) })),
       detour: detour && resolved.get(detour.role),
       ending,
       // What the case itself asks for, and this module does not prove.
