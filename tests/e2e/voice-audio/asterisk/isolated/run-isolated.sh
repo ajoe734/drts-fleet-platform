@@ -8,7 +8,7 @@ export LC_ALL=C
 umask 077
 
 if (( $# < 3 )); then
-  echo "Usage: $0 NEW_PRIVATE_EVIDENCE_DIRECTORY PBX_PACKAGE BUILD_DIRECTORY [refusal|completed|interrupted|no-return ...]" >&2
+  echo "Usage: $0 NEW_PRIVATE_EVIDENCE_DIRECTORY PBX_PACKAGE BUILD_DIRECTORY [refusal|completed|interrupted|no-return|caller-first|seat-first ...]" >&2
   exit 2
 fi
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)

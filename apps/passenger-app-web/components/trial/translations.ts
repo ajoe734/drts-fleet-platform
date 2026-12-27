@@ -14,6 +14,9 @@ export const trialT = {
   ],
   start: "開始試用",
   starting: "正在建立測試帳號…",
+  verifying:
+    "正在驗證測試聯絡手機。兩次模擬簡訊需間隔 60 秒，請留在此頁，系統會自動完成驗證，不必輸入驗證碼。",
+  verificationFailed: "測試聯絡手機驗證失敗，請稍後重試。",
   binding: "正在綁定測試付款卡…",
   failed: "無法開始試用，請稍後再試。",
   retry: "重試",
@@ -51,6 +54,10 @@ export const enUS: LocalizedResource<typeof trialT> = {
   ],
   start: "Start trial",
   starting: "Creating your test account…",
+  verifying:
+    "Verifying your test phone. Simulated texts must be 60 seconds apart. Stay on this page and we’ll verify it automatically. No code entry is needed.",
+  verificationFailed:
+    "We couldn’t verify your test phone. Please try again shortly.",
   binding: "Linking a test payment card…",
   failed: "Unable to start the trial. Please try again later.",
   retry: "Try again",

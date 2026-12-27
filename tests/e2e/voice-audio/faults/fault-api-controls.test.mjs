@@ -690,7 +690,11 @@ test("every other exchange has the bytes of the plain observer proxy", async (t)
       headers: { ...json, "x-request-id": "r-1", "cache-control": "no-store" },
       body: '{"error":{"code":"VOICE_DENIED"}}',
     },
-    [`${session}/handoffs`]: { status: 204, headers: {}, body: undefined },
+    [`${session}/handoffs/h/pbx-media-ack`]: {
+      status: 204,
+      headers: {},
+      body: undefined,
+    },
     "/binary": {
       status: 200,
       headers: { "content-type": "application/octet-stream" },
@@ -747,6 +751,17 @@ test("every other exchange has the bytes of the plain observer proxy", async (t)
     assert.match(expected, /^HTTP\/1\.1 \d{3} /u);
     assert.equal(await exchange(run.port, method, path, body), expected, path);
   }
+  const handoffs = run.core
+    .getObservations()
+    .filter(({ kind }) => kind === "handoff");
+  assert.equal(handoffs.length, 1);
+  const { elapsed_ms, ...handoff } = handoffs[0];
+  assert.equal(typeof elapsed_ms, "number");
+  assert.deepEqual(handoff, {
+    kind: "handoff",
+    session_sha256: hashOpaqueId(SESSION),
+    status_code: 204,
+  });
   assert.deepEqual(run.decided, []);
   assert.equal(record.status, "pending");
 
