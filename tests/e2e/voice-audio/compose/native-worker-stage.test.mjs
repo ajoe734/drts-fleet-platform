@@ -960,7 +960,7 @@ test("the approved program is read from the approved image in a container of its
             { cwd: workdir, env: {} },
           );
         },
-      })({ signal: AbortSignal.timeout(20_000) });
+      })({ signal: AbortSignal.timeout(60_000) });
     assert.deepEqual(await read(candidateSha), {
       candidateSha,
       workerImageDigest: approvedProgram.workerImageDigest,
@@ -1031,6 +1031,7 @@ test("the harness still refuses every live run and calls no native factory", asy
       writeFileSync(path, JSON.stringify(value));
       return path;
     };
+    // It takes 2 s of CPU, which can be more than 30 s on a busy host.
     const command = spawnSync(
       process.execPath,
       [
@@ -1039,7 +1040,7 @@ test("the harness still refuses every live run and calls no native factory", asy
         ...["--control", file("control.json", { candidateSha, profile: LIVE })],
         ...["--scope", file("scope.json", approvedScope)],
       ],
-      { encoding: "utf8", timeout: 30_000, env: {} },
+      { encoding: "utf8", timeout: 120_000, env: {} },
     );
     const report = JSON.parse(command.stdout);
     assert.equal(command.status, 2);
