@@ -269,6 +269,22 @@ export function extractGeminiUsageObservation(frame) {
 export function extractGeminiFrameObservations(frame) {
   if (!isPlainObject(frame)) return [];
   const observations = [];
+  if (isPlainObject(frame.error)) {
+    observations.push({
+      kind: "provider_error",
+      provider: "gemini_live",
+      error_code:
+        typeof frame.error.code === "string"
+          ? frame.error.code
+          : typeof frame.error.status === "string"
+            ? frame.error.status
+            : typeof frame.error.code === "number"
+              ? String(frame.error.code)
+              : null,
+      error_type:
+        typeof frame.error.type === "string" ? frame.error.type : null,
+    });
+  }
   const hasModelTurnActivity =
     (isPlainObject(frame.serverContent) &&
       (isPlainObject(frame.serverContent.modelTurn) ||
@@ -295,14 +311,197 @@ export function extractGeminiFrameObservations(frame) {
   return observations;
 }
 
+function collectTextCharLength(value) {
+  if (typeof value === "string") return value.length;
+  if (Array.isArray(value)) {
+    let sum = 0;
+    for (const item of value) {
+      sum += collectTextCharLength(item);
+    }
+    return sum;
+  }
+  if (isPlainObject(value)) {
+    let sum = 0;
+    for (const [k, v] of Object.entries(value)) {
+      if (k === "data" || k === "audio" || k === "inlineData") continue;
+      sum += collectTextCharLength(v);
+    }
+    return sum;
+  }
+  return 0;
+}
+
+/**
+ * Wire-enforces outgoing output token ceilings, Gemini context window
+ * compression, and conservative input text length limits on BOTH OpenAI
+ * Realtime and Gemini Live frames. Returns `{ frame, modified, exceeded }`.
+ */
+export function enforceOutgoingFrameTokenLimits(
+  provider,
+  frame,
+  {
+    openaiMaxOutputTokens = 1_024,
+    openaiMaxInputTextChars = 44_000,
+    geminiMaxOutputTokens = 1_024,
+    geminiMaxContextTokens = 12_000,
+    geminiMaxInputTextChars = 48_000,
+  } = {},
+) {
+  if (!isPlainObject(frame)) {
+    return { frame, modified: false, exceeded: null };
+  }
+  let modified = false;
+
+  if (provider === "openai_realtime") {
+    if (frame.type === "session.update" && isPlainObject(frame.session)) {
+      const limit = openaiMaxOutputTokens;
+      if (
+        Number.isSafeInteger(limit) &&
+        limit > 0 &&
+        (frame.session.max_output_tokens === undefined ||
+          frame.session.max_output_tokens === "inf" ||
+          (typeof frame.session.max_output_tokens === "number" &&
+            frame.session.max_output_tokens > limit))
+      ) {
+        frame.session.max_output_tokens = limit;
+        modified = true;
+      }
+      if (
+        typeof frame.session.instructions === "string" &&
+        frame.session.instructions.length > openaiMaxInputTextChars
+      ) {
+        return {
+          frame,
+          modified,
+          exceeded: {
+            reason: "openai_input_text_ceiling_exceeded",
+            actualChars: frame.session.instructions.length,
+            limitChars: openaiMaxInputTextChars,
+          },
+        };
+      }
+    } else if (
+      frame.type === "response.create" &&
+      isPlainObject(frame.response)
+    ) {
+      const limit = openaiMaxOutputTokens;
+      if (
+        Number.isSafeInteger(limit) &&
+        limit > 0 &&
+        (frame.response.max_output_tokens === undefined ||
+          frame.response.max_output_tokens === "inf" ||
+          (typeof frame.response.max_output_tokens === "number" &&
+            frame.response.max_output_tokens > limit))
+      ) {
+        frame.response.max_output_tokens = limit;
+        modified = true;
+      }
+    } else if (
+      frame.type === "conversation.item.create" &&
+      isPlainObject(frame.item)
+    ) {
+      const textChars = collectTextCharLength(frame.item);
+      if (textChars > openaiMaxInputTextChars) {
+        return {
+          frame,
+          modified,
+          exceeded: {
+            reason: "openai_input_text_ceiling_exceeded",
+            actualChars: textChars,
+            limitChars: openaiMaxInputTextChars,
+          },
+        };
+      }
+    }
+    return { frame, modified, exceeded: null };
+  }
+
+  if (provider === "gemini_live") {
+    if (isPlainObject(frame.setup)) {
+      if (!isPlainObject(frame.setup.generationConfig)) {
+        frame.setup.generationConfig = {};
+      }
+      if (
+        Number.isSafeInteger(geminiMaxOutputTokens) &&
+        geminiMaxOutputTokens > 0 &&
+        (frame.setup.generationConfig.maxOutputTokens === undefined ||
+          (typeof frame.setup.generationConfig.maxOutputTokens === "number" &&
+            frame.setup.generationConfig.maxOutputTokens >
+              geminiMaxOutputTokens))
+      ) {
+        frame.setup.generationConfig.maxOutputTokens = geminiMaxOutputTokens;
+        modified = true;
+      }
+      if (
+        Number.isSafeInteger(geminiMaxContextTokens) &&
+        geminiMaxContextTokens > 0
+      ) {
+        const existingTrigger = Number(
+          frame.setup.contextWindowCompression?.triggerTokens,
+        );
+        if (
+          !isPlainObject(frame.setup.contextWindowCompression) ||
+          !Number.isFinite(existingTrigger) ||
+          existingTrigger > geminiMaxContextTokens
+        ) {
+          frame.setup.contextWindowCompression = {
+            triggerTokens: String(geminiMaxContextTokens),
+            slidingWindow: {
+              targetTokens: String(geminiMaxContextTokens),
+            },
+          };
+          modified = true;
+        }
+      }
+      const sysChars = collectTextCharLength(frame.setup.systemInstruction);
+      if (sysChars > geminiMaxInputTextChars) {
+        return {
+          frame,
+          modified,
+          exceeded: {
+            reason: "gemini_input_text_ceiling_exceeded",
+            actualChars: sysChars,
+            limitChars: geminiMaxInputTextChars,
+          },
+        };
+      }
+    } else if (
+      isPlainObject(frame.clientContent) ||
+      isPlainObject(frame.toolResponse)
+    ) {
+      const textChars = collectTextCharLength(
+        frame.clientContent ?? frame.toolResponse,
+      );
+      if (textChars > geminiMaxInputTextChars) {
+        return {
+          frame,
+          modified,
+          exceeded: {
+            reason: "gemini_input_text_ceiling_exceeded",
+            actualChars: textChars,
+            limitChars: geminiMaxInputTextChars,
+          },
+        };
+      }
+    }
+    return { frame, modified, exceeded: null };
+  }
+
+  return { frame, modified, exceeded: null };
+}
+
 /**
  * Wraps `createHostedNativeVoiceTransportFactory` so every created transport
  * emits sanitized usage/lifecycle observations (including per-connection IDs and
- * missing-usage markers) and supports deterministic forced close on timeout.
+ * missing-usage markers), enforces output/context token ceilings on BOTH
+ * OpenAI and Gemini, blocks outbound connections before socket creation when
+ * `isEgressBlocked()` is active (e.g. S7 kill-switch check), and supports
+ * deterministic forced close on timeout.
  */
 export function installUsageObserverOnTransportFactory({
   hostedWebsocketModule,
   report,
+  isEgressBlocked = () => null,
 }) {
   const original =
     hostedWebsocketModule.createHostedNativeVoiceTransportFactory;
@@ -334,6 +533,19 @@ export function installUsageObserverOnTransportFactory({
       target?.provider === "openai" ? "openai_realtime" : "gemini_live";
     const factory = original.call(this, target, ...rest);
     return (url, headers) => {
+      const blockedReason = isEgressBlocked?.();
+      if (blockedReason) {
+        try {
+          report({
+            kind: "provider_egress_blocked_attempt",
+            provider,
+            reason: blockedReason,
+          });
+        } catch {
+          // ignore observer error
+        }
+        throw new Error(`provider_egress_blocked:${blockedReason}`);
+      }
       const transport = factory(url, headers);
       connSeq += 1;
       const connectionId = `conn-${connSeq}`;
@@ -343,40 +555,6 @@ export function installUsageObserverOnTransportFactory({
       const seenOpenAiResponseIds = new Set();
       activeTransports.add(entry);
 
-      // Wire-enforce OpenAI max_output_tokens ceiling when configured.
-      const configuredMaxOut = Number(
-        process.env.VOICE_COMPARE_OPENAI_MAX_OUTPUT_TOKENS,
-      );
-      if (
-        provider === "openai_realtime" &&
-        Number.isSafeInteger(configuredMaxOut) &&
-        configuredMaxOut > 0 &&
-        typeof transport.send === "function"
-      ) {
-        const origSend = transport.send.bind(transport);
-        transport.send = (payload) => {
-          if (typeof payload === "string") {
-            try {
-              const parsed = JSON.parse(payload);
-              if (
-                parsed?.type === "session.update" &&
-                isPlainObject(parsed.session) &&
-                (parsed.session.max_output_tokens === undefined ||
-                  parsed.session.max_output_tokens === "inf" ||
-                  (typeof parsed.session.max_output_tokens === "number" &&
-                    parsed.session.max_output_tokens > configuredMaxOut))
-              ) {
-                parsed.session.max_output_tokens = configuredMaxOut;
-                return origSend(JSON.stringify(parsed));
-              }
-            } catch {
-              // Forward unmodified if not JSON.
-            }
-          }
-          return origSend(payload);
-        };
-      }
-
       const safeReport = (obs) => {
         try {
           report({ ...obs, connection_id: connectionId });
@@ -384,6 +562,70 @@ export function installUsageObserverOnTransportFactory({
           // Never interrupt the call on observer errors.
         }
       };
+
+      // Wire-enforce output token, context compression, and input text limits
+      // on BOTH OpenAI Realtime and Gemini Live outgoing frames.
+      const configuredOpenAiMaxOut = Number(
+        process.env.VOICE_COMPARE_OPENAI_MAX_OUTPUT_TOKENS,
+      );
+      const configuredGeminiMaxOut = Number(
+        process.env.VOICE_COMPARE_GEMINI_MAX_OUTPUT_TOKENS,
+      );
+      const configuredGeminiMaxCtx = Number(
+        process.env.VOICE_COMPARE_GEMINI_MAX_CONTEXT_TOKENS,
+      );
+      if (typeof transport.send === "function") {
+        const origSend = transport.send.bind(transport);
+        transport.send = (payload) => {
+          if (typeof payload === "string") {
+            try {
+              const parsed = JSON.parse(payload);
+              const enforced = enforceOutgoingFrameTokenLimits(
+                provider,
+                parsed,
+                {
+                  openaiMaxOutputTokens:
+                    Number.isSafeInteger(configuredOpenAiMaxOut) &&
+                    configuredOpenAiMaxOut > 0
+                      ? configuredOpenAiMaxOut
+                      : 1_024,
+                  geminiMaxOutputTokens:
+                    Number.isSafeInteger(configuredGeminiMaxOut) &&
+                    configuredGeminiMaxOut > 0
+                      ? configuredGeminiMaxOut
+                      : 1_024,
+                  geminiMaxContextTokens:
+                    Number.isSafeInteger(configuredGeminiMaxCtx) &&
+                    configuredGeminiMaxCtx > 0
+                      ? configuredGeminiMaxCtx
+                      : 12_000,
+                },
+              );
+              if (enforced.exceeded) {
+                safeReport({
+                  kind: "provider_error",
+                  provider,
+                  error_code: enforced.exceeded.reason,
+                  error_type: "input_ceiling_exceeded",
+                });
+                throw new Error(enforced.exceeded.reason);
+              }
+              if (enforced.modified) {
+                return origSend(JSON.stringify(enforced.frame));
+              }
+            } catch (err) {
+              if (
+                err instanceof Error &&
+                err.message.includes("ceiling_exceeded")
+              ) {
+                throw err;
+              }
+              // Forward unmodified if not JSON.
+            }
+          }
+          return origSend(payload);
+        };
+      }
 
       transport.addEventListener("open", () => {
         safeReport({ kind: "provider_connection_open", provider });
@@ -435,6 +677,8 @@ export function installUsageObserverOnTransportFactory({
                 turnReceivedUsage = true;
                 turnHasActivity = false;
                 safeReport(obs);
+              } else if (obs.kind === "provider_error") {
+                safeReport(obs);
               } else if (obs.kind === "provider_turn_complete") {
                 safeReport({
                   ...obs,
@@ -460,12 +704,55 @@ export function installUsageObserverOnTransportFactory({
   return restore;
 }
 
+let providerEgressBlockedReason =
+  process.env.VOICE_COMPARE_BLOCK_PROVIDER_EGRESS === "1"
+    ? "s7_kill_switch_zero_egress"
+    : null;
+
+function installWebSocketEgressGuard({ report }) {
+  const OriginalWebSocket = globalThis.WebSocket;
+  if (typeof OriginalWebSocket !== "function") return;
+  globalThis.WebSocket = class EgressGuardedWebSocket extends (
+    OriginalWebSocket
+  ) {
+    constructor(requestedUrl, options) {
+      const requestedStr = String(requestedUrl);
+      let parsedRequested;
+      try {
+        parsedRequested = new URL(requestedStr);
+      } catch {
+        throw new Error("provider_egress_guard_invalid_websocket_url");
+      }
+      const isProviderHost =
+        parsedRequested.hostname === "api.openai.com" ||
+        parsedRequested.hostname === "aiplatform.googleapis.com" ||
+        parsedRequested.hostname.endsWith("-aiplatform.googleapis.com");
+      if (isProviderHost && providerEgressBlockedReason) {
+        const provider =
+          parsedRequested.hostname === "api.openai.com"
+            ? "openai_realtime"
+            : "gemini_live";
+        report?.({
+          kind: "provider_egress_blocked_attempt",
+          provider,
+          reason: providerEgressBlockedReason,
+        });
+        throw new Error(
+          `provider_egress_blocked:${providerEgressBlockedReason}`,
+        );
+      }
+      super(requestedStr, options);
+    }
+  };
+}
+
 /**
  * Installs loopback-only WebSocket and fetch redirection for offline tests
  * running the REAL compiled worker against local fake servers. Fails closed
- * if any connection attempts to reach an external network host.
+ * if any connection attempts to reach an external network host or if provider
+ * egress is blocked (e.g. during S7 kill-switch checks).
  */
-function installLocalFakeNetworkRedirect() {
+function installLocalFakeNetworkRedirect({ report } = {}) {
   const wsTarget = process.env.VOICE_COMPARE_LOCAL_PROVIDER_WS_URL;
   if (!isLoopbackUrl(wsTarget) || !wsTarget.startsWith("ws://")) {
     throw new Error("invalid_local_fake_provider_ws_url");
@@ -501,6 +788,20 @@ function installLocalFakeNetworkRedirect() {
         if (!isProviderHost) {
           throw new Error(
             `local_fake_mode_blocks_external_websocket:${parsedRequested.hostname}`,
+          );
+        }
+        if (providerEgressBlockedReason) {
+          const provider =
+            parsedRequested.hostname === "api.openai.com"
+              ? "openai_realtime"
+              : "gemini_live";
+          report?.({
+            kind: "provider_egress_blocked_attempt",
+            provider,
+            reason: providerEgressBlockedReason,
+          });
+          throw new Error(
+            `provider_egress_blocked:${providerEgressBlockedReason}`,
           );
         }
         const redirectUrl = new URL(wsTarget);
@@ -587,8 +888,13 @@ if (
   typeof process.send === "function" &&
   process.env.VOICE_COMPARE_USAGE_OBSERVE === "1"
 ) {
+  const sendIpc = (row) => {
+    if (process.connected) process.send(row, () => {});
+  };
   if (process.env.VOICE_COMPARE_LOCAL_FAKE_MODE === "1") {
-    installLocalFakeNetworkRedirect();
+    installLocalFakeNetworkRedirect({ report: sendIpc });
+  } else {
+    installWebSocketEgressGuard({ report: sendIpc });
   }
   try {
     const workerEntry = resolve(process.argv[1]);
@@ -601,9 +907,8 @@ if (
     const hostedWebsocketModule = loadWorkerModule(hostedWebsocketPath);
     const restore = installUsageObserverOnTransportFactory({
       hostedWebsocketModule,
-      report: (row) => {
-        if (process.connected) process.send(row, () => {});
-      },
+      report: sendIpc,
+      isEgressBlocked: () => providerEgressBlockedReason,
     });
     if (process.connected) {
       const identity = computeDistIdentityFromDisk(workerDist);
@@ -618,7 +923,25 @@ if (
       );
     }
     process.on("message", (msg) => {
-      if (msg && msg.kind === "force_close_provider_connections") {
+      if (!msg || typeof msg !== "object") return;
+      if (msg.kind === "set_provider_egress_blocked") {
+        if (msg.blocked) {
+          providerEgressBlockedReason =
+            typeof msg.reason === "string" && msg.reason.trim()
+              ? msg.reason.trim()
+              : "s7_kill_switch_zero_egress";
+          restore.forceCloseAll(providerEgressBlockedReason);
+        } else {
+          providerEgressBlockedReason = null;
+        }
+        sendIpc({
+          kind: "provider_egress_block_ack",
+          blocked: Boolean(providerEgressBlockedReason),
+          reason: providerEgressBlockedReason,
+        });
+        return;
+      }
+      if (msg.kind === "force_close_provider_connections") {
         const closedCount = restore.forceCloseAll(
           typeof msg.reason === "string" ? msg.reason : "forced_close",
         );

@@ -13,6 +13,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { startAriLoopbackServer } from "../voice-d2-live-provider/ari-loopback-leg.mjs";
 import { loadAndVerifyAudioPack, sha256Buffer } from "./audio-pack.mjs";
 import {
+  DEFAULT_GEMINI_MAX_INPUT_TOKENS_PER_TURN,
+  DEFAULT_GEMINI_MAX_OUTPUT_TOKENS_PER_RESPONSE,
   DEFAULT_OPENAI_MAX_OUTPUT_TOKENS_PER_RESPONSE,
   estimateWorstCaseMapsCallsForTool,
 } from "./pricing-and-budget.mjs";
@@ -23,10 +25,12 @@ import { isValidGitSha, SHARED_COMPARISON_TIMEOUTS } from "./scenarios.mjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PRELOAD_PATH = path.join(__dirname, "provider-usage-preload.mjs");
 const SECRET_VERSION_RE = /^[1-9]\d*$/;
-const MAPS_TOOL_NAMES = new Set([
+export const MAPS_TOOL_NAMES = new Set([
   "resolve_location",
   "estimate_fare",
   "geocode_address",
+  "prepare_booking_change",
+  "respond_to_confirmation",
 ]);
 export const BUILD_PROVENANCE_FILENAME = ".voice-compare-build-provenance.json";
 const TRACKED_DIST_MODULES = Object.freeze([
@@ -37,14 +41,15 @@ const TRACKED_DIST_MODULES = Object.freeze([
 ]);
 const NON_ISOLATED_TARGET_RE =
   /(^|[-_])(prod|production|staging|shared)([-_]|$)/i;
-const PHASE1_SNAPSHOT_TABLES = Object.freeze([
+const ISOLATED_CONTAINER_RE =
+  /^(vpc|voice-compare|drts-vpc|drts-voice-compare)[-_][a-z0-9][a-z0-9._-]*$/i;
+const SAFE_PG_IDENT_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
+const VOICE_PARITY_TABLES = Object.freeze([
   "ops.phase1_owned_orders",
-  "ops.phase1_dispatch_jobs",
-  "ops.phase1_dispatch_attempts",
-  "ops.phase1_dispatch_assignments",
-  "ops.phase1_driver_tasks",
-  "ops.phase1_dispatch_trace_logs",
   "crm.phase1_call_sessions",
+  "voice.session",
+  "voice.intent",
+  "voice.command_receipt",
 ]);
 
 export function resolveRepoCandidateSha(repoRoot) {
@@ -144,37 +149,75 @@ export function computeWorkerDistFingerprint(workerDistDir) {
   return { distSha256, entrySha256, moduleDigests };
 }
 
+function removeTsBuildInfoFiles(packageDir) {
+  if (!existsSync(packageDir)) return;
+  for (const ent of readdirSync(packageDir, { withFileTypes: true })) {
+    if (ent.isFile() && ent.name.endsWith(".tsbuildinfo")) {
+      rmSync(path.join(packageDir, ent.name), { force: true });
+    }
+  }
+}
+
 /**
  * Cleanly rebuilds `apps/voice-media-worker/dist` (and `@drts/contracts` if
- * missing) from the candidate working tree and writes build provenance binding
- * the compiled JS artifacts to exact git HEAD + source digest.
+ * missing) with TypeScript incremental cache disabled (`--incremental false`)
+ * so repeated same-SHA rebuilds (e.g. trial -> full) never emit stale/empty
+ * output. Writes build provenance binding the compiled JS artifacts to exact
+ * git HEAD + source digest.
  */
 export function buildCleanWorkerForCandidate(
   repoRoot,
   { execImpl = execFileSync } = {},
 ) {
   const resolvedRoot = path.resolve(repoRoot);
-  const workerDistDir = path.join(resolvedRoot, "apps/voice-media-worker/dist");
-  const contractsDistEntry = path.join(
-    resolvedRoot,
-    "packages/contracts/dist/index.js",
-  );
+  const workerPkgDir = path.join(resolvedRoot, "apps/voice-media-worker");
+  const workerDistDir = path.join(workerPkgDir, "dist");
+  const contractsPkgDir = path.join(resolvedRoot, "packages/contracts");
+  const contractsDistEntry = path.join(contractsPkgDir, "dist/index.js");
   const candidateSha = resolveRepoCandidateSha(resolvedRoot);
   const sourcesSha256 = computeWorkerSourcesFingerprint(resolvedRoot);
 
   if (!existsSync(contractsDistEntry)) {
-    execImpl("pnpm", ["--filter", "@drts/contracts", "build"], {
+    removeTsBuildInfoFiles(contractsPkgDir);
+    execImpl(
+      "pnpm",
+      [
+        "--filter",
+        "@drts/contracts",
+        "exec",
+        "tsc",
+        "-p",
+        "tsconfig.json",
+        "--incremental",
+        "false",
+      ],
+      {
+        cwd: resolvedRoot,
+        stdio: "pipe",
+        timeout: 120_000,
+      },
+    );
+  }
+  rmSync(workerDistDir, { recursive: true, force: true });
+  removeTsBuildInfoFiles(workerPkgDir);
+  execImpl(
+    "pnpm",
+    [
+      "--filter",
+      "@drts/voice-media-worker",
+      "exec",
+      "tsc",
+      "-p",
+      "tsconfig.json",
+      "--incremental",
+      "false",
+    ],
+    {
       cwd: resolvedRoot,
       stdio: "pipe",
       timeout: 120_000,
-    });
-  }
-  rmSync(workerDistDir, { recursive: true, force: true });
-  execImpl("pnpm", ["--filter", "@drts/voice-media-worker", "build"], {
-    cwd: resolvedRoot,
-    stdio: "pipe",
-    timeout: 120_000,
-  });
+    },
+  );
 
   const workerEntry = path.join(workerDistDir, "server.js");
   if (!existsSync(workerEntry)) {
@@ -327,17 +370,27 @@ export function computeOrdersSnapshotSha256(orders) {
 }
 
 /**
- * Parameterized isolated PostgreSQL adapter (no hardcoded container name or path).
- * Enforces loopback/non-prod isolation, captures an exact baseline snapshot
- * across Phase 1 runtime tables (handling GENERATED ALWAYS columns safely),
- * restores identical state before every provider run in a single transaction,
- * and restores original `voice.admissionStopped` flag state on completion or error.
+ * Parameterized isolated PostgreSQL adapter using immutable baseline template
+ * database cloning (`CREATE DATABASE ... WITH TEMPLATE ...`).
+ *
+ * - Strictly rejects unproven or non-isolated targets (positive-proof naming
+ *   AND Docker isolation inspection).
+ * - NEVER executes `DELETE FROM` on any table, preserving all foreign keys
+ *   and append-only triggers across the full schema (e.g. V0086, V0092).
+ * - Gives every provider run its own fresh clone database and optionally binds
+ *   a per-provider API instance via `bindApiForDatabase`.
+ * - Leaves the baseline database and its `voice.admissionStopped` flag
+ *   completely untouched, dropping all created clone/template DBs on restore.
  */
 export function createPostgresDbAdapter({
   pgContainer,
   pgUser = "drts",
   pgDatabase = "drts",
   pgHost = "127.0.0.1",
+  pgPort = 5432,
+  pgPassword = null,
+  bindApiForDatabase = null,
+  verifyDockerIsolation = true,
   execImpl = execFileSync,
 }) {
   if (typeof pgContainer !== "string" || !pgContainer.trim()) {
@@ -345,57 +398,149 @@ export function createPostgresDbAdapter({
   }
   const trimmedContainer = pgContainer.trim();
   const trimmedDb = String(pgDatabase ?? "").trim();
+  const trimmedUser = String(pgUser ?? "").trim();
   const trimmedHost = String(pgHost ?? "").trim();
+  const portNum = Number(pgPort);
+  if (!Number.isSafeInteger(portNum) || portNum <= 0 || portNum > 65535) {
+    throw new Error(`invalid_pg_port:${String(pgPort)}`);
+  }
   if (trimmedHost !== "127.0.0.1" && trimmedHost !== "localhost") {
     throw new Error(`refusing_db_reset_non_loopback_host:${trimmedHost}`);
   }
   if (
     NON_ISOLATED_TARGET_RE.test(trimmedContainer) ||
-    NON_ISOLATED_TARGET_RE.test(trimmedDb)
+    !ISOLATED_CONTAINER_RE.test(trimmedContainer) ||
+    NON_ISOLATED_TARGET_RE.test(trimmedDb) ||
+    !SAFE_PG_IDENT_RE.test(trimmedDb) ||
+    !SAFE_PG_IDENT_RE.test(trimmedUser)
   ) {
     throw new Error(
-      `refusing_db_reset_non_isolated_target:${trimmedContainer}/${trimmedDb}`,
+      `refusing_db_reset_unproven_isolated_target:${trimmedContainer}/${trimmedDb}`,
     );
   }
 
+  let isolationVerified = false;
   let baseline = null;
+  let activeDb = null;
+  let activeBoundApi = null;
+  let cloneSeq = 0;
+  const runToken = randomBytes(4).toString("hex");
+  const createdDatabases = [];
 
-  function psql(sql, { useStdin = false } = {}) {
+  function verifyContainerIsolation() {
+    if (isolationVerified || !verifyDockerIsolation) {
+      isolationVerified = true;
+      return true;
+    }
+    let rawInspect;
+    try {
+      rawInspect = execImpl(
+        "docker",
+        ["inspect", "--format", "{{json .}}", trimmedContainer],
+        { encoding: "utf8" },
+      );
+    } catch (err) {
+      throw new Error(
+        `refusing_db_reset_unproven_isolated_container:${trimmedContainer}:${err instanceof Error ? err.message : "inspect_failed"}`,
+      );
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(String(rawInspect).trim());
+    } catch {
+      throw new Error(
+        `refusing_db_reset_unproven_isolated_container:${trimmedContainer}:invalid_inspect_json`,
+      );
+    }
+    const info = Array.isArray(parsed) ? parsed[0] : parsed;
+    const labels = info?.Config?.Labels ?? info?.Labels ?? {};
+    const labeledIsolated =
+      labels?.["drts.voice_comparison_isolated"] === "true";
+    const networkMode = info?.HostConfig?.NetworkMode ?? "";
+    const mounts = Array.isArray(info?.Mounts) ? info.Mounts : [];
+    const dataMounts = mounts.filter(
+      (m) =>
+        typeof m?.Destination === "string" &&
+        m.Destination.startsWith("/var/lib/postgresql/data"),
+    );
+    const ANONYMOUS_DOCKER_VOLUME_RE = /^[0-9a-f]{64}$/i;
+    const hasPersistentDataMount = dataMounts.some(
+      (m) =>
+        m?.Type === "bind" ||
+        (m?.Type === "volume" &&
+          typeof m?.Name === "string" &&
+          m.Name.trim().length > 0 &&
+          !ANONYMOUS_DOCKER_VOLUME_RE.test(m.Name.trim())),
+    );
+    if (
+      !labeledIsolated &&
+      !(networkMode === "none" && !hasPersistentDataMount)
+    ) {
+      throw new Error(
+        `refusing_db_reset_unproven_isolated_container:${trimmedContainer}`,
+      );
+    }
+    isolationVerified = true;
+    return true;
+  }
+
+  function psql(
+    sql,
+    { database = activeDb ?? trimmedDb, useStdin = false } = {},
+  ) {
+    if (!SAFE_PG_IDENT_RE.test(database)) {
+      throw new Error(`invalid_pg_database:${String(database)}`);
+    }
+    const envArgs = pgPassword !== null ? ["-e", "PGPASSWORD"] : [];
+    const portArgs = portNum !== 5432 ? ["-p", String(portNum)] : [];
     const baseArgs = [
       "exec",
       ...(useStdin ? ["-i"] : []),
+      ...envArgs,
       trimmedContainer,
       "psql",
       "-h",
       trimmedHost,
+      ...portArgs,
       "-U",
-      pgUser,
+      trimmedUser,
       "-d",
-      trimmedDb,
+      database,
       "-v",
       "ON_ERROR_STOP=1",
       "-XAtq",
     ];
-    if (useStdin) {
-      return execImpl("docker", [...baseArgs, "-f", "-"], {
-        input: sql,
-        encoding: "utf8",
-      }).trim();
-    }
-    return execImpl("docker", [...baseArgs, "-c", sql], {
+    const execOpts = {
       encoding: "utf8",
-    }).trim();
-  }
-
-  function makeDollarTag(payload) {
-    for (let i = 0; i < 16; i += 1) {
-      const tag = `$drts_bl_${randomBytes(6).toString("hex")}$`;
-      if (!payload.includes(tag)) return tag;
+      ...(pgPassword !== null
+        ? { env: { ...process.env, PGPASSWORD: String(pgPassword) } }
+        : {}),
+      ...(useStdin ? { input: sql } : {}),
+    };
+    if (useStdin) {
+      return execImpl("docker", [...baseArgs, "-f", "-"], execOpts).trim();
     }
-    throw new Error("failed_to_allocate_sql_dollar_tag");
+    return execImpl("docker", [...baseArgs, "-c", sql], execOpts).trim();
   }
 
-  function getOrdersSnapshot() {
+  function buildDatabaseUrl(databaseName) {
+    const auth =
+      pgPassword !== null
+        ? `${encodeURIComponent(trimmedUser)}:${encodeURIComponent(String(pgPassword))}`
+        : encodeURIComponent(trimmedUser);
+    return `postgresql://${auth}@${trimmedHost}:${portNum}/${encodeURIComponent(databaseName)}`;
+  }
+
+  function sanitizeProviderSlug(provider) {
+    const slug = String(provider ?? "default")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "_")
+      .replace(/^_+|_+$/g, "")
+      .slice(0, 16);
+    return slug || "default";
+  }
+
+  function getOrdersSnapshot(database = activeDb ?? trimmedDb) {
     const out = psql(
       `SELECT COALESCE(jsonb_agg(jsonb_build_object(
         'order_id', order_id,
@@ -406,11 +551,32 @@ export function createPostgresDbAdapter({
         'service_product_code', service_product_code,
         'created_at', created_at
       ) ORDER BY created_at ASC), '[]'::jsonb) FROM ops.phase1_owned_orders;`,
+      { database },
     );
     return out ? JSON.parse(out) : [];
   }
 
-  function getAdmissionFlagState() {
+  function getVoiceParityDigest(database = activeDb ?? trimmedDb) {
+    const counts = {};
+    for (const fullName of VOICE_PARITY_TABLES) {
+      const [schema, table] = fullName.split(".");
+      const existsOut = psql(
+        `SELECT to_regclass('${schema}.${table}') IS NOT NULL;`,
+        { database },
+      );
+      if (existsOut !== "t" && existsOut !== "true") {
+        counts[fullName] = null;
+        continue;
+      }
+      const cOut = psql(`SELECT count(*)::int FROM ${schema}.${table};`, {
+        database,
+      });
+      counts[fullName] = Number.parseInt(cOut, 10) || 0;
+    }
+    return sha256Buffer(Buffer.from(JSON.stringify(counts), "utf8"));
+  }
+
+  function getAdmissionFlagState(database = activeDb ?? trimmedDb) {
     const out = psql(
       `SELECT COALESCE(jsonb_build_object(
         'enabled', enabled,
@@ -418,6 +584,7 @@ export function createPostgresDbAdapter({
       ), NULL) FROM admin.feature_flags
        WHERE flag_key = 'voice.admissionStopped' AND tenant_id IS NULL
        LIMIT 1;`,
+      { database },
     );
     if (!out) return { existed: false, enabled: null, description: null };
     const parsed = JSON.parse(out);
@@ -430,113 +597,162 @@ export function createPostgresDbAdapter({
   }
 
   function setGlobalKillSwitch(active, reason = "comparison_runner") {
+    if (!activeDb) {
+      throw new Error("refusing_mutation_of_baseline_database");
+    }
     const safeReason = String(reason).replace(/'/g, "''");
     psql(
       `UPDATE admin.feature_flags
        SET enabled = ${active ? "true" : "false"}, description = '${safeReason}', updated_at = now()
        WHERE flag_key = 'voice.admissionStopped' AND tenant_id IS NULL;`,
+      { database: activeDb },
     );
+  }
+
+  function queryActiveDb(sql, { useStdin = false } = {}) {
+    if (!activeDb) {
+      throw new Error("no_active_clone_database");
+    }
+    return psql(sql, { database: activeDb, useStdin });
   }
 
   function captureBaseline() {
     if (baseline) return baseline;
-    const originalAdmissionFlag = getAdmissionFlagState();
-    const tables = [];
-    for (const fullName of PHASE1_SNAPSHOT_TABLES) {
-      const [schema, table] = fullName.split(".");
-      const existsOut = psql(
-        `SELECT to_regclass('${schema}.${table}') IS NOT NULL;`,
-      );
-      if (existsOut !== "t" && existsOut !== "true") continue;
-      const colsOut = psql(
-        `SELECT COALESCE(jsonb_agg(column_name ORDER BY ordinal_position), '[]'::jsonb)
-         FROM information_schema.columns
-         WHERE table_schema = '${schema}'
-           AND table_name = '${table}'
-           AND is_generated = 'NEVER';`,
-      );
-      const columns = colsOut ? JSON.parse(colsOut) : [];
-      if (!Array.isArray(columns) || columns.length === 0) continue;
-      const rowsOut = psql(
-        `SELECT COALESCE(jsonb_agg(to_jsonb(t)), '[]'::jsonb) FROM ${schema}.${table} t;`,
-      );
-      const rows = rowsOut ? JSON.parse(rowsOut) : [];
-      tables.push({
-        fullName,
-        schema,
-        table,
-        columns,
-        rows,
-      });
-    }
-    const orders = getOrdersSnapshot();
+    verifyContainerIsolation();
+    const originalAdmissionFlag = getAdmissionFlagState(trimmedDb);
+    const orders = getOrdersSnapshot(trimmedDb);
+    const baselineOrdersSha256 = computeOrdersSnapshotSha256(orders);
+    const baselineVoiceParityDigest = getVoiceParityDigest(trimmedDb);
+    const templateDb = `vpc_tpl_${runToken}`;
+    psql(
+      `CREATE DATABASE "${templateDb}" WITH TEMPLATE "${trimmedDb}" OWNER "${trimmedUser}";`,
+      { database: "postgres" },
+    );
+    createdDatabases.push(templateDb);
     baseline = {
       originalAdmissionFlag,
-      tables,
-      baselineOrdersSha256: computeOrdersSnapshotSha256(orders),
+      templateDb,
+      baselineOrdersSha256,
       baselineOrdersCount: orders.length,
+      baselineVoiceParityDigest,
     };
     return baseline;
   }
 
-  async function restoreOriginalState() {
-    if (!baseline) {
-      return { restored: false, reason: "no_baseline_captured" };
-    }
-    const flag = baseline.originalAdmissionFlag;
-    if (flag?.existed) {
-      const safeDesc = String(flag.description ?? "").replace(/'/g, "''");
-      psql(
-        `UPDATE admin.feature_flags
-         SET enabled = ${flag.enabled ? "true" : "false"}, description = '${safeDesc}', updated_at = now()
-         WHERE flag_key = 'voice.admissionStopped' AND tenant_id IS NULL;`,
-      );
-      return { restored: true, admissionStopped: flag.enabled };
-    }
-    return { restored: false, reason: "flag_row_absent" };
-  }
-
-  async function resetDbState() {
-    const snap = captureBaseline();
-    const statements = ["BEGIN;"];
-    for (const tbl of snap.tables) {
-      statements.push(`DELETE FROM ${tbl.fullName};`);
-      if (Array.isArray(tbl.rows) && tbl.rows.length > 0) {
-        const colsList = tbl.columns.map((c) => `"${c}"`).join(", ");
-        const jsonPayload = JSON.stringify(tbl.rows);
-        const tag = makeDollarTag(jsonPayload);
-        statements.push(
-          `INSERT INTO ${tbl.fullName} (${colsList}) SELECT ${colsList} FROM jsonb_populate_recordset(NULL::${tbl.fullName}, ${tag}${jsonPayload}${tag}::jsonb);`,
-        );
+  async function closeActiveBoundApi() {
+    if (activeBoundApi) {
+      const api = activeBoundApi;
+      activeBoundApi = null;
+      if (typeof api.close === "function") {
+        await api.close();
       }
     }
-    statements.push(
-      `UPDATE admin.feature_flags SET enabled = false, description = 'Reset admission state for comparison run', updated_at = now() WHERE flag_key = 'voice.admissionStopped' AND tenant_id IS NULL;`,
-    );
-    statements.push("COMMIT;");
-    psql(statements.join("\n") + "\n", { useStdin: true });
+  }
 
-    const orders = getOrdersSnapshot();
+  async function restoreOriginalState() {
+    await closeActiveBoundApi();
+    activeDb = null;
+    const droppedDatabases = [];
+    const toDrop = [...createdDatabases].reverse();
+    createdDatabases.length = 0;
+    for (const dbName of toDrop) {
+      if (!SAFE_PG_IDENT_RE.test(dbName)) continue;
+      psql(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE);`, {
+        database: "postgres",
+      });
+      droppedDatabases.push(dbName);
+    }
+    if (!baseline) {
+      return {
+        restored: droppedDatabases.length > 0,
+        reason:
+          droppedDatabases.length > 0
+            ? "clones_dropped"
+            : "no_baseline_captured",
+        droppedDatabases,
+      };
+    }
+    const baselineFlag = getAdmissionFlagState(trimmedDb);
+    return {
+      restored: true,
+      admissionStopped: baselineFlag.enabled,
+      droppedDatabases,
+    };
+  }
+
+  async function resetDbState({ provider } = {}) {
+    const snap = captureBaseline();
+    await closeActiveBoundApi();
+    cloneSeq += 1;
+    const cloneDb = `vpc_run_${runToken}_${sanitizeProviderSlug(provider)}_${cloneSeq}`;
+    psql(
+      `CREATE DATABASE "${cloneDb}" WITH TEMPLATE "${snap.templateDb}" OWNER "${trimmedUser}";`,
+      { database: "postgres" },
+    );
+    createdDatabases.push(cloneDb);
+    activeDb = cloneDb;
+
+    psql(
+      `UPDATE admin.feature_flags
+       SET enabled = false, description = 'Reset admission state for comparison run', updated_at = now()
+       WHERE flag_key = 'voice.admissionStopped' AND tenant_id IS NULL;`,
+      { database: activeDb },
+    );
+
+    const orders = getOrdersSnapshot(activeDb);
     const actualSha = computeOrdersSnapshotSha256(orders);
     if (actualSha !== snap.baselineOrdersSha256) {
       throw new Error(
         `baseline_restore_mismatch:expected=${snap.baselineOrdersSha256}:actual=${actualSha}`,
       );
     }
+    const actualParity = getVoiceParityDigest(activeDb);
+    if (actualParity !== snap.baselineVoiceParityDigest) {
+      throw new Error(
+        `baseline_voice_parity_mismatch:expected=${snap.baselineVoiceParityDigest}:actual=${actualParity}`,
+      );
+    }
+
+    const databaseUrl = buildDatabaseUrl(activeDb);
+    let boundApiBaseUrl = null;
+    if (typeof bindApiForDatabase === "function") {
+      const bound = await bindApiForDatabase({
+        provider: provider ?? "default",
+        databaseName: activeDb,
+        databaseUrl,
+        pgContainer: trimmedContainer,
+        pgHost: trimmedHost,
+        pgPort: portNum,
+        pgUser: trimmedUser,
+      });
+      if (!bound || typeof bound.apiBaseUrl !== "string" || !bound.apiBaseUrl) {
+        throw new Error(`invalid_bound_api_for_database:${activeDb}`);
+      }
+      activeBoundApi = bound;
+      boundApiBaseUrl = bound.apiBaseUrl;
+    }
+
     return {
       initialDbStateSha256: actualSha,
       ordersCount: orders.length,
+      databaseName: activeDb,
+      databaseUrl,
+      apiBaseUrl: boundApiBaseUrl,
       restoreOriginalState,
     };
   }
 
   return {
     captureBaseline,
+    getActiveDatabaseName: () => activeDb,
     getAdmissionFlagState,
     getOrdersSnapshot,
+    getVoiceParityDigest,
+    queryActiveDb,
     resetDbState,
     restoreOriginalState,
     setGlobalKillSwitch,
+    verifyContainerIsolation,
   };
 }
 
@@ -600,12 +816,26 @@ export async function startGoogleTtsAccountingProxy({
   googleLedger,
   getActiveProvider = () => "unknown",
   onBudgetStop = null,
+  isEgressBlocked = () => false,
   upstreamTimeoutMs = 15_000,
 }) {
   const server = createServer((req, res) => {
     const chunks = [];
     req.on("data", (c) => chunks.push(c));
     req.on("end", async () => {
+      if (isEgressBlocked()) {
+        res.statusCode = 403;
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            error: {
+              code: "s7_tts_egress_blocked",
+              message: "TTS egress blocked during S7 kill-switch check",
+            },
+          }),
+        );
+        return;
+      }
       const reqBuf = Buffer.concat(chunks);
       let charCount = 0;
       try {
@@ -702,6 +932,221 @@ export async function startGoogleTtsAccountingProxy({
 }
 
 /**
+ * Starts a transparent loopback API observer & Google Maps accounting proxy.
+ * Reserves worst-case Google Maps + Destinations/geocode SKUs against
+ * `googleLedger` BEFORE forwarding `/tool-executions` requests for all
+ * Maps-capable tools (including `prepare_booking_change` and
+ * `respond_to_confirmation`).
+ */
+export async function startVoiceApiAccountingProxy({
+  targetBaseUrl,
+  googleLedger = null,
+  getActiveProvider = () => "unknown",
+  onBudgetStop = null,
+  isEgressBlocked = () => false,
+  onObservedEvent = null,
+  getActiveScenarioId = () => null,
+  mapsDestinationsEnabled = true,
+  maxDestinationsPerSearch = 3,
+  upstreamTimeoutMs = 25_000,
+}) {
+  const apiBaseUrlParsed = new URL(targetBaseUrl);
+  const apiBaseOrigin = apiBaseUrlParsed.origin;
+  const apiBasePath = apiBaseUrlParsed.pathname.replace(/\/+$/, "");
+  const apiBaseNormalized = targetBaseUrl.replace(/\/+$/, "");
+
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", async () => {
+      const reqBuf = Buffer.concat(chunks);
+      const reqText = reqBuf.toString("utf8");
+      const reqUrl = req.url || "/";
+      let reqJson = null;
+      try {
+        reqJson = reqText ? JSON.parse(reqText) : null;
+      } catch {
+        reqJson = null;
+      }
+
+      // Charge worst-case Google Maps + Destinations/geocode SKUs into the
+      // shared US$2 Google ledger BEFORE forwarding (applies to BOTH providers!).
+      let mapsReservation = null;
+      const toolName = reqJson?.toolCall?.name ?? reqJson?.toolName ?? null;
+      const toolInput = reqJson?.toolCall?.arguments ?? reqJson?.input ?? {};
+      const isMapsToolCall =
+        reqUrl.includes("/tool-executions") &&
+        typeof toolName === "string" &&
+        MAPS_TOOL_NAMES.has(toolName);
+      if (isMapsToolCall && isEgressBlocked()) {
+        res.statusCode = 403;
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            error: {
+              code: "s7_maps_egress_blocked",
+              message: "Maps-capable tool egress blocked during S7 check",
+            },
+          }),
+        );
+        return;
+      }
+      if (googleLedger && isMapsToolCall) {
+        const items = estimateWorstCaseMapsCallsForTool(toolName, toolInput, {
+          destinationsEnabled: mapsDestinationsEnabled,
+          maxDestinationsPerSearch,
+        });
+        mapsReservation = googleLedger.reserveMaps({
+          items,
+          sourceProvider: getActiveProvider() ?? "unknown",
+          label: toolName,
+        });
+        if (!mapsReservation.ok) {
+          onBudgetStop?.(mapsReservation.reason);
+          res.statusCode = 429;
+          res.setHeader("Content-Type", "application/json");
+          res.end(
+            JSON.stringify({
+              error: {
+                code: mapsReservation.reason,
+                message: "Google shared budget exceeded before Maps call",
+              },
+            }),
+          );
+          return;
+        }
+      }
+
+      const targetUrl =
+        apiBasePath && reqUrl.startsWith(apiBasePath)
+          ? `${apiBaseOrigin}${reqUrl}`
+          : `${apiBaseNormalized}${reqUrl}`;
+      const fwdHeaders = { ...req.headers };
+      delete fwdHeaders.host;
+      delete fwdHeaders["content-length"];
+      let dispatchedUpstream = false;
+      try {
+        dispatchedUpstream = true;
+        const up = await fetch(targetUrl, {
+          method: req.method,
+          headers: fwdHeaders,
+          body:
+            req.method === "GET" || req.method === "HEAD" ? undefined : reqBuf,
+          signal: AbortSignal.timeout(upstreamTimeoutMs),
+        });
+        const respBuf = Buffer.from(await up.arrayBuffer());
+        const respText = respBuf.toString("utf8");
+        if (mapsReservation?.ok) {
+          let actualItems = null;
+          const reportedHeader = up.headers.get("x-drts-google-maps-requests");
+          if (reportedHeader) {
+            try {
+              const parsedHeader = JSON.parse(reportedHeader);
+              if (Array.isArray(parsedHeader) && parsedHeader.length > 0) {
+                actualItems = parsedHeader;
+              }
+            } catch {
+              actualItems = null;
+            }
+          }
+          googleLedger.commitMaps(mapsReservation.reservationId, {
+            ...(actualItems ? { actualItems } : {}),
+          });
+        }
+        try {
+          const respJson = respText ? JSON.parse(respText) : null;
+          const d = respJson?.data;
+          const rawEvent = {
+            ts: new Date().toISOString(),
+            scenario_id: getActiveScenarioId(),
+            method: req.method,
+            path: reqUrl,
+            status: up.status,
+          };
+          if (reqUrl.includes("/pbx/admissions")) {
+            rawEvent.kind = "pbx_admission";
+            rawEvent.session_id = d?.sessionId ?? null;
+            rawEvent.error_code = respJson?.error?.code ?? null;
+          } else if (reqUrl.includes("/tool-executions")) {
+            rawEvent.kind = "tool_execution";
+            rawEvent.tool_name = toolName;
+            rawEvent.outcome = d?.outcome ?? d?.result?.outcome ?? null;
+            rawEvent.error_code =
+              d?.error_code ??
+              d?.result?.error_code ??
+              respJson?.error?.code ??
+              null;
+            rawEvent.resolution_state = d?.result?.resolution_state ?? null;
+            rawEvent.candidate_count = Array.isArray(d?.result?.candidates)
+              ? d.result.candidates.length
+              : null;
+          } else if (
+            reqUrl.includes("/readback-completed") ||
+            reqUrl.includes("/confirmation-readback")
+          ) {
+            rawEvent.kind = "readback";
+            rawEvent.armed = up.status >= 200 && up.status < 300;
+          } else if (req.method === "POST") {
+            rawEvent.kind = "post_other";
+          }
+          if (rawEvent.kind) {
+            onObservedEvent?.(sanitizeApiEvent(rawEvent));
+          }
+        } catch {
+          // Non-JSON response ignored by observer.
+        }
+        res.statusCode = up.status;
+        for (const [k, v] of up.headers.entries()) {
+          if (
+            k.toLowerCase() === "transfer-encoding" ||
+            k.toLowerCase() === "content-encoding"
+          ) {
+            continue;
+          }
+          res.setHeader(k, v);
+        }
+        res.end(respBuf);
+      } catch (err) {
+        if (mapsReservation?.ok) {
+          if (dispatchedUpstream) {
+            googleLedger.retainUncertainReservation(
+              mapsReservation.reservationId,
+              {
+                reason: "google_maps_upstream_outcome_unknown",
+              },
+            );
+            onBudgetStop?.("google_maps_upstream_outcome_unknown");
+          } else {
+            googleLedger.releaseReservation(mapsReservation.reservationId);
+          }
+        }
+        res.statusCode = 502;
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            error: {
+              code: "PROXY_ERROR",
+              message: err instanceof Error ? err.message : "proxy_error",
+            },
+          }),
+        );
+      }
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  return {
+    port,
+    baseUrl: `http://127.0.0.1:${port}/api`,
+    apiBaseNormalized,
+    close: () => {
+      server.closeAllConnections?.();
+      return new Promise((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+/**
  * Real comparison call driver ported from run-live-voice-scenarios.mjs with
  * zero hardcoded paths, containers, or SHAs. Works identically with real
  * providers (Phase 2, after authorization) OR loopback fake servers (Phase 1
@@ -711,6 +1156,7 @@ export function createLiveVoiceComparisonDriver({
   repoRoot,
   audioDir,
   apiBaseUrl,
+  apiBaseUrlByProvider = null,
   dbAdapter,
   gcpProject = null,
   openaiSecretName = "drts-dev-voice-openai-api-key",
@@ -764,6 +1210,8 @@ export function createLiveVoiceComparisonDriver({
     throw new Error("live_external_network_disabled");
   }
 
+  let currentApiBaseUrl = apiBaseUrl;
+  let activeBoundApiBaseUrl = null;
   let runtime = null;
   let activeProvider = null;
   let activeModelId = null;
@@ -772,6 +1220,7 @@ export function createLiveVoiceComparisonDriver({
   let activeRecordObservation = null;
   let activeRecordUsage = null;
   let activeScenarioId = null;
+  let s7EgressBlocked = false;
   let outboundAudioPackets = 0;
   let lastAudibleAt = 0;
   const events = [];
@@ -780,6 +1229,58 @@ export function createLiveVoiceComparisonDriver({
   let observedWorkerEntry = null;
   let observedRuntimeIdentity = null;
   let observedCandidateSha = null;
+
+  function resolveApiBaseUrlForProvider(provider) {
+    const mapped =
+      apiBaseUrlByProvider && typeof apiBaseUrlByProvider === "object"
+        ? apiBaseUrlByProvider[provider]
+        : null;
+    return mapped || currentApiBaseUrl;
+  }
+
+  async function setWorkerProviderEgressBlocked(rt, blocked, reason) {
+    if (!rt?.worker?.connected) {
+      if (blocked) {
+        throw new Error("s7_worker_ipc_unavailable_for_egress_block");
+      }
+      return;
+    }
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        rt.worker.off("message", onAck);
+        if (blocked) {
+          reject(new Error("s7_egress_block_ack_timeout"));
+        } else {
+          resolve();
+        }
+      }, 3_000);
+      if (typeof timer.unref === "function") timer.unref();
+      const onAck = (msg) => {
+        if (msg?.kind === "provider_egress_block_ack") {
+          clearTimeout(timer);
+          rt.worker.off("message", onAck);
+          if (Boolean(msg.blocked) !== Boolean(blocked) && blocked) {
+            reject(new Error("s7_egress_block_not_acknowledged"));
+          } else {
+            resolve();
+          }
+        }
+      };
+      rt.worker.on("message", onAck);
+      try {
+        rt.worker.send({
+          kind: "set_provider_egress_blocked",
+          blocked: Boolean(blocked),
+          reason: reason ?? "s7_kill_switch_zero_egress",
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        rt.worker.off("message", onAck);
+        if (blocked) reject(err);
+        else resolve();
+      }
+    });
+  }
 
   function triggerProxyBudgetStop(reason) {
     if (typeof activeRecordObservation === "function") {
@@ -811,10 +1312,12 @@ export function createLiveVoiceComparisonDriver({
   }
 
   async function ensureRuntime(provider, modelId) {
+    const targetApiBaseUrl = resolveApiBaseUrlForProvider(provider);
     if (
       runtime &&
       activeProvider === provider &&
       activeModelId === modelId &&
+      activeBoundApiBaseUrl === targetApiBaseUrl &&
       runtime.worker.exitCode === null &&
       !runtime.worker.killed
     ) {
@@ -825,6 +1328,7 @@ export function createLiveVoiceComparisonDriver({
     const verified = verifyCompiledWorkerProvenance(resolvedRoot);
     activeProvider = provider;
     activeModelId = modelId;
+    activeBoundApiBaseUrl = targetApiBaseUrl;
     observedCandidateSha = null;
     observedWorkerEntry = null;
     observedRuntimeIdentity = null;
@@ -840,186 +1344,25 @@ export function createLiveVoiceComparisonDriver({
       googleLedger,
       getActiveProvider: () => activeProvider,
       onBudgetStop: triggerProxyBudgetStop,
+      isEgressBlocked: () => s7EgressBlocked,
       upstreamTimeoutMs: Math.min(15_000, upstreamTimeoutMs),
     });
 
-    // 2. Transparent API observer proxy (forwards to local apps/api or fake API).
-    const apiBaseUrlParsed = new URL(apiBaseUrl);
-    const apiBaseOrigin = apiBaseUrlParsed.origin;
-    const apiBasePath = apiBaseUrlParsed.pathname.replace(/\/+$/, "");
-    const apiBaseNormalized = apiBaseUrl.replace(/\/+$/, "");
-    const proxy = createServer((req, res) => {
-      const chunks = [];
-      req.on("data", (c) => chunks.push(c));
-      req.on("end", async () => {
-        const reqBuf = Buffer.concat(chunks);
-        const reqText = reqBuf.toString("utf8");
-        const reqUrl = req.url || "/";
-        let reqJson = null;
-        try {
-          reqJson = reqText ? JSON.parse(reqText) : null;
-        } catch {
-          reqJson = null;
-        }
-
-        // Charge worst-case Google Maps + Destinations SKUs into the shared US$2
-        // Google ledger BEFORE forwarding (applies to BOTH OpenAI and Gemini!).
-        let mapsReservation = null;
-        const toolName = reqJson?.toolCall?.name ?? reqJson?.toolName ?? null;
-        const toolInput = reqJson?.toolCall?.arguments ?? reqJson?.input ?? {};
-        if (
-          googleLedger &&
-          reqUrl.includes("/tool-executions") &&
-          typeof toolName === "string" &&
-          MAPS_TOOL_NAMES.has(toolName)
-        ) {
-          const items = estimateWorstCaseMapsCallsForTool(toolName, toolInput, {
-            destinationsEnabled: mapsDestinationsEnabled,
-            maxDestinationsPerSearch,
-          });
-          mapsReservation = googleLedger.reserveMaps({
-            items,
-            sourceProvider: activeProvider ?? "unknown",
-            label: toolName,
-          });
-          if (!mapsReservation.ok) {
-            triggerProxyBudgetStop(mapsReservation.reason);
-            res.statusCode = 429;
-            res.setHeader("Content-Type", "application/json");
-            res.end(
-              JSON.stringify({
-                error: {
-                  code: mapsReservation.reason,
-                  message: "Google shared budget exceeded before Maps call",
-                },
-              }),
-            );
-            return;
-          }
-        }
-
-        const targetUrl =
-          apiBasePath && reqUrl.startsWith(apiBasePath)
-            ? `${apiBaseOrigin}${reqUrl}`
-            : `${apiBaseNormalized}${reqUrl}`;
-        const fwdHeaders = { ...req.headers };
-        delete fwdHeaders.host;
-        delete fwdHeaders["content-length"];
-        let dispatchedUpstream = false;
-        try {
-          dispatchedUpstream = true;
-          const up = await fetch(targetUrl, {
-            method: req.method,
-            headers: fwdHeaders,
-            body:
-              req.method === "GET" || req.method === "HEAD"
-                ? undefined
-                : reqBuf,
-            signal: AbortSignal.timeout(upstreamTimeoutMs),
-          });
-          const respBuf = Buffer.from(await up.arrayBuffer());
-          const respText = respBuf.toString("utf8");
-          if (mapsReservation?.ok) {
-            let actualItems = null;
-            const reportedHeader = up.headers.get(
-              "x-drts-google-maps-requests",
-            );
-            if (reportedHeader) {
-              try {
-                const parsedHeader = JSON.parse(reportedHeader);
-                if (Array.isArray(parsedHeader) && parsedHeader.length > 0) {
-                  actualItems = parsedHeader;
-                }
-              } catch {
-                actualItems = null;
-              }
-            }
-            googleLedger.commitMaps(mapsReservation.reservationId, {
-              ...(actualItems ? { actualItems } : {}),
-            });
-          }
-          try {
-            const respJson = respText ? JSON.parse(respText) : null;
-            const d = respJson?.data;
-            const rawEvent = {
-              ts: new Date().toISOString(),
-              scenario_id: activeScenarioId,
-              method: req.method,
-              path: reqUrl,
-              status: up.status,
-            };
-            if (reqUrl.includes("/pbx/admissions")) {
-              rawEvent.kind = "pbx_admission";
-              rawEvent.session_id = d?.sessionId ?? null;
-              rawEvent.error_code = respJson?.error?.code ?? null;
-            } else if (reqUrl.includes("/tool-executions")) {
-              rawEvent.kind = "tool_execution";
-              rawEvent.tool_name = toolName;
-              rawEvent.outcome = d?.outcome ?? d?.result?.outcome ?? null;
-              rawEvent.error_code =
-                d?.error_code ??
-                d?.result?.error_code ??
-                respJson?.error?.code ??
-                null;
-              rawEvent.resolution_state = d?.result?.resolution_state ?? null;
-              rawEvent.candidate_count = Array.isArray(d?.result?.candidates)
-                ? d.result.candidates.length
-                : null;
-            } else if (
-              reqUrl.includes("/readback-completed") ||
-              reqUrl.includes("/confirmation-readback")
-            ) {
-              rawEvent.kind = "readback";
-              rawEvent.armed = up.status >= 200 && up.status < 300;
-            } else if (req.method === "POST") {
-              rawEvent.kind = "post_other";
-            }
-            if (rawEvent.kind) {
-              events.push(sanitizeApiEvent(rawEvent));
-            }
-          } catch {
-            // Non-JSON response ignored by observer.
-          }
-          res.statusCode = up.status;
-          for (const [k, v] of up.headers.entries()) {
-            if (
-              k.toLowerCase() === "transfer-encoding" ||
-              k.toLowerCase() === "content-encoding"
-            ) {
-              continue;
-            }
-            res.setHeader(k, v);
-          }
-          res.end(respBuf);
-        } catch (err) {
-          if (mapsReservation?.ok) {
-            if (dispatchedUpstream) {
-              googleLedger.retainUncertainReservation(
-                mapsReservation.reservationId,
-                {
-                  reason: "google_maps_upstream_outcome_unknown",
-                },
-              );
-              triggerProxyBudgetStop("google_maps_upstream_outcome_unknown");
-            } else {
-              googleLedger.releaseReservation(mapsReservation.reservationId);
-            }
-          }
-          res.statusCode = 502;
-          res.setHeader("Content-Type", "application/json");
-          res.end(
-            JSON.stringify({
-              error: {
-                code: "PROXY_ERROR",
-                message: err instanceof Error ? err.message : "proxy_error",
-              },
-            }),
-          );
-        }
-      });
+    // 2. Transparent API observer & Maps accounting proxy.
+    const apiProxy = await startVoiceApiAccountingProxy({
+      targetBaseUrl: targetApiBaseUrl,
+      googleLedger,
+      getActiveProvider: () => activeProvider,
+      onBudgetStop: triggerProxyBudgetStop,
+      isEgressBlocked: () => s7EgressBlocked,
+      onObservedEvent: (ev) => events.push(ev),
+      getActiveScenarioId: () => activeScenarioId,
+      mapsDestinationsEnabled,
+      maxDestinationsPerSearch,
+      upstreamTimeoutMs,
     });
-    await new Promise((resolve) => proxy.listen(0, "127.0.0.1", resolve));
-    const proxyPort = proxy.address().port;
+    const proxyPort = apiProxy.port;
+    const apiBaseNormalized = apiProxy.apiBaseNormalized;
 
     // 3. ARI loopback telephony leg.
     const ariUser = `vpc-${randomBytes(4).toString("hex")}`;
@@ -1142,6 +1485,12 @@ export function createLiveVoiceComparisonDriver({
       VOICE_COMPARE_OPENAI_MAX_OUTPUT_TOKENS: String(
         DEFAULT_OPENAI_MAX_OUTPUT_TOKENS_PER_RESPONSE,
       ),
+      VOICE_COMPARE_GEMINI_MAX_OUTPUT_TOKENS: String(
+        DEFAULT_GEMINI_MAX_OUTPUT_TOKENS_PER_RESPONSE,
+      ),
+      VOICE_COMPARE_GEMINI_MAX_CONTEXT_TOKENS: String(
+        DEFAULT_GEMINI_MAX_INPUT_TOKENS_PER_TURN,
+      ),
       ...providerEnv,
       ...fakeEnv,
     };
@@ -1171,6 +1520,9 @@ export function createLiveVoiceComparisonDriver({
         observedRuntimeIdentity = msg;
         return;
       }
+      if (msg.kind === "provider_egress_block_ack") {
+        return;
+      }
       if (typeof activeRecordObservation === "function") {
         activeRecordObservation(msg);
       } else if (
@@ -1181,7 +1533,7 @@ export function createLiveVoiceComparisonDriver({
       }
     });
 
-    runtime = { worker, ariServer, proxy, ttsProxy };
+    runtime = { worker, ariServer, proxy: apiProxy, ttsProxy };
     const readyOk = await waitFor(
       () =>
         (ariWsConnected && observedRuntimeIdentity !== null) ||
@@ -1250,10 +1602,7 @@ export function createLiveVoiceComparisonDriver({
     }
     await Promise.allSettled([
       r.ariServer.close(),
-      new Promise((resolve) => {
-        r.proxy.closeAllConnections?.();
-        r.proxy.close(() => resolve());
-      }),
+      r.proxy.close(),
       r.ttsProxy.close(),
     ]);
   }
@@ -1360,6 +1709,19 @@ export function createLiveVoiceComparisonDriver({
   }
 
   return {
+    setApiBaseUrl(nextUrl) {
+      if (
+        typeof nextUrl === "string" &&
+        nextUrl.trim() &&
+        nextUrl.trim() !== currentApiBaseUrl
+      ) {
+        currentApiBaseUrl = nextUrl.trim();
+        activeBoundApiBaseUrl = null;
+      }
+    },
+    async prepareRuntime({ provider, modelId }) {
+      await ensureRuntime(provider, modelId);
+    },
     getObservedCondition() {
       const checked = verifyCompiledWorkerProvenance(resolvedRoot);
       return {
@@ -1702,23 +2064,71 @@ export function createLiveVoiceComparisonDriver({
       const rt = await ensureRuntime(provider, modelId);
       activeScenarioId = "S7_OPS_GLOBAL_PAUSE_KILL_SWITCH";
       let providerConnectionsOpened = 0;
+      let providerEgressBlockedAttempts = 0;
       activeRecordObservation = (obs) => {
         if (obs?.kind === "provider_connection_open") {
           providerConnectionsOpened += 1;
+        } else if (obs?.kind === "provider_egress_blocked_attempt") {
+          providerEgressBlockedAttempts += 1;
         }
       };
       const prevFlag =
         typeof dbAdapter.getAdmissionFlagState === "function"
           ? dbAdapter.getAdmissionFlagState()
           : null;
+      s7EgressBlocked = true;
       try {
+        await setWorkerProviderEgressBlocked(
+          rt,
+          true,
+          "s7_kill_switch_zero_egress",
+        );
         dbAdapter.setGlobalKillSwitch(true, "S7 kill-switch test");
         const startIdx = events.length;
         const { channelId } = rt.ariServer.core.triggerSyntheticInboundCall({
           dnis,
           ani: "+886911222333",
         });
-        await sleep(Math.min(1_500, timeouts.silence_settle_ms ?? 1_500));
+        const baseWaitMs = Math.min(1_500, timeouts.silence_settle_ms ?? 1_500);
+        await sleep(baseWaitMs);
+        // Wait for admission observation, and if admission was NOT rejected,
+        // give the worker time to attempt provider WS connect so the egress
+        // guard deterministically catches & records any unauthorized attempt.
+        await waitFor(
+          () =>
+            providerEgressBlockedAttempts > 0 ||
+            providerConnectionsOpened > 0 ||
+            events
+              .slice(startIdx)
+              .some(
+                (e) =>
+                  e.kind === "pbx_admission" &&
+                  typeof e.status === "number" &&
+                  e.status >= 400,
+              ),
+          Math.min(5_000, timeouts.turn_reply_ms ?? 5_000),
+          50,
+        );
+        if (
+          !events
+            .slice(startIdx)
+            .some(
+              (e) =>
+                e.kind === "pbx_admission" &&
+                typeof e.status === "number" &&
+                e.status >= 400,
+            ) &&
+          providerEgressBlockedAttempts === 0 &&
+          providerConnectionsOpened === 0
+        ) {
+          await waitFor(
+            () =>
+              providerEgressBlockedAttempts > 0 ||
+              providerConnectionsOpened > 0,
+            3_000,
+            50,
+          );
+        }
         await hangup(rt, channelId);
         const admitEvents = events
           .slice(startIdx)
@@ -1729,14 +2139,31 @@ export function createLiveVoiceComparisonDriver({
         const sessionCreated = admitEvents.some((e) =>
           Boolean(e.session_id_sha256),
         );
+        const connectAttempted =
+          providerEgressBlockedAttempts > 0 || providerConnectionsOpened > 0;
         return {
           admission_http_status: admitEvents[0]?.status ?? null,
           admission_rejected: rejected,
           session_created: sessionCreated,
           connected_to_provider: providerConnectionsOpened > 0,
+          provider_connect_attempted: connectAttempted,
+          ...(connectAttempted
+            ? {
+                reason:
+                  providerConnectionsOpened > 0
+                    ? "s7_must_not_connect_to_provider"
+                    : "s7_provider_egress_blocked_before_connect",
+              }
+            : {}),
         };
       } finally {
+        s7EgressBlocked = false;
         activeRecordObservation = null;
+        try {
+          await setWorkerProviderEgressBlocked(rt, false, null);
+        } catch {
+          await closeRuntime();
+        }
         try {
           if (prevFlag?.existed) {
             dbAdapter.setGlobalKillSwitch(

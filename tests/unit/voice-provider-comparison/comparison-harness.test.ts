@@ -1,6 +1,12 @@
 import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -10,9 +16,13 @@ import {
   // @ts-expect-error -- untyped harness module
 } from "../../../tools/voice-provider-comparison/audio-pack.mjs";
 import {
+  buildCleanWorkerForCandidate,
   computeOrdersSnapshotSha256,
   createPostgresDbAdapter,
+  MAPS_TOOL_NAMES,
   startGoogleTtsAccountingProxy,
+  startVoiceApiAccountingProxy,
+  verifyCompiledWorkerProvenance,
   // @ts-expect-error -- untyped harness module
 } from "../../../tools/voice-provider-comparison/live-driver.mjs";
 import {
@@ -630,13 +640,21 @@ describe("voice provider comparison harness (offline)", () => {
     expect(JSON.parse(liveStderr).error).toBe("paid_execution_blocked");
   });
 
-  it("F1 (R2): rejects non-isolated PG targets, restores baseline orders between providers, and restores admissionStopped flag on normal/trial/reject/throw", async () => {
-    expect(() =>
-      createPostgresDbAdapter({
-        pgContainer: "drts-prod-postgres",
-        pgHost: "127.0.0.1",
-      }),
-    ).toThrow(/refusing_db_reset_non_isolated_target/);
+  it("F1 (R3): rejects unproven/non-isolated PG targets, clones immutable template DB per provider (zero DELETE), binds distinct APIs, and leaves baseline flag untouched", async () => {
+    // Reject prod, plain drts-postgres, plain postgres, and non-loopback hosts.
+    for (const badContainer of [
+      "drts-prod-postgres",
+      "drts-postgres",
+      "postgres",
+      "drts-shared-pg",
+    ]) {
+      expect(() =>
+        createPostgresDbAdapter({
+          pgContainer: badContainer,
+          pgHost: "127.0.0.1",
+        }),
+      ).toThrow(/refusing_db_reset_unproven_isolated_target/);
+    }
     expect(() =>
       createPostgresDbAdapter({
         pgContainer: "vpc-test-pg",
@@ -644,48 +662,118 @@ describe("voice provider comparison harness (offline)", () => {
       }),
     ).toThrow(/refusing_db_reset_non_loopback_host/);
 
-    let flag = { existed: true, enabled: true, description: "initial-paused" };
-    let orders: Array<Record<string, unknown>> = [];
+    // Reject container failing Docker isolation inspection (network != none and no label).
+    const unisolatedDb = createPostgresDbAdapter({
+      pgContainer: "vpc-unisolated-pg",
+      pgHost: "127.0.0.1",
+      execImpl: (cmd: string) => {
+        if (cmd === "docker") {
+          return JSON.stringify({
+            Config: { Labels: {} },
+            HostConfig: { NetworkMode: "bridge" },
+            Mounts: [
+              {
+                Type: "volume",
+                Name: "drts_pg_data",
+                Destination: "/var/lib/postgresql/data",
+              },
+            ],
+          });
+        }
+        return "";
+      },
+    });
+    await expect(
+      unisolatedDb.resetDbState({ provider: "openai_realtime" }),
+    ).rejects.toThrow(/refusing_db_reset_unproven_isolated_container/);
+
+    // Clone-based isolated DB mock (tracks separate databases and forbids DELETE).
+    const baselineFlag = {
+      existed: true,
+      enabled: true,
+      description: "initial-paused",
+    };
+    const dbs = new Map<
+      string,
+      {
+        flag: { existed: boolean; enabled: boolean; description: string };
+        orders: Array<Record<string, unknown>>;
+      }
+    >([
+      [
+        "drts",
+        {
+          flag: { ...baselineFlag },
+          orders: [],
+        },
+      ],
+    ]);
+    const sqlLog: Array<{ db: string; sql: string }> = [];
+    const boundCalls: Array<{
+      provider: string;
+      dbName: string;
+      closed: boolean;
+    }> = [];
+
     const mockExec = (
-      _cmd: string,
+      cmd: string,
       args: string[],
       opts?: { input?: string },
     ) => {
+      if (cmd === "docker" && args[0] === "inspect") {
+        return JSON.stringify({
+          Config: { Labels: {} },
+          HostConfig: { NetworkMode: "none" },
+          Mounts: [],
+        });
+      }
+      const dIdx = args.indexOf("-d");
+      const targetDb = dIdx >= 0 ? args[dIdx + 1]! : "drts";
       const sql = opts?.input ?? args[args.length - 1] ?? "";
+      sqlLog.push({ db: targetDb, sql });
+
+      if (/\bDELETE\s+FROM\b/i.test(sql)) {
+        throw new Error(`unexpected_delete_sql:${sql}`);
+      }
+      const createMatch =
+        /CREATE DATABASE "([^"]+)" WITH TEMPLATE "([^"]+)"/.exec(sql);
+      if (createMatch) {
+        const [, nextName, srcName] = createMatch;
+        const src = dbs.get(srcName!);
+        dbs.set(nextName!, {
+          flag: { ...(src?.flag ?? baselineFlag) },
+          orders: [...(src?.orders ?? [])],
+        });
+        return "";
+      }
+      const dropMatch = /DROP DATABASE IF EXISTS "([^"]+)"/.exec(sql);
+      if (dropMatch) {
+        dbs.delete(dropMatch[1]!);
+        return "";
+      }
+      const dbState = dbs.get(targetDb);
       if (sql.includes("SELECT to_regclass('ops.phase1_owned_orders')")) {
         return "t";
       }
       if (sql.includes("SELECT to_regclass(")) {
         return "f";
       }
-      if (sql.includes("information_schema.columns")) {
-        return JSON.stringify([
-          "order_id",
-          "order_no",
-          "status",
-          "order_source",
-          "created_at",
-        ]);
-      }
-      if (sql.includes("jsonb_agg(to_jsonb(t))")) {
-        return JSON.stringify(orders);
+      if (sql.includes("SELECT count(*)::int FROM")) {
+        return String(dbState?.orders.length ?? 0);
       }
       if (sql.includes("jsonb_build_object(\n        'enabled'")) {
         return JSON.stringify({
-          enabled: flag.enabled,
-          description: flag.description,
+          enabled: dbState?.flag.enabled ?? false,
+          description: dbState?.flag.description ?? "",
         });
       }
       if (sql.includes("jsonb_build_object(\n        'order_id'")) {
-        return JSON.stringify(orders);
+        return JSON.stringify(dbState?.orders ?? []);
       }
-      if (sql.includes("DELETE FROM ops.phase1_owned_orders;")) {
-        orders = [];
-      }
-      if (sql.includes("SET enabled = true")) {
-        flag = { ...flag, enabled: true };
-      } else if (sql.includes("SET enabled = false")) {
-        flag = { ...flag, enabled: false };
+      if (sql.includes("SET enabled = true") && dbState) {
+        dbState.flag = { ...dbState.flag, enabled: true };
+      } else if (sql.includes("SET enabled = false") && dbState) {
+        dbState.flag = { ...dbState.flag, enabled: false };
       }
       return "";
     };
@@ -693,17 +781,33 @@ describe("voice provider comparison harness (offline)", () => {
     const db = createPostgresDbAdapter({
       pgContainer: "vpc-isolated-pg",
       pgHost: "127.0.0.1",
+      bindApiForDatabase: async ({
+        provider,
+        databaseName,
+      }: {
+        provider: string;
+        databaseName: string;
+      }) => {
+        const rec = { provider, dbName: databaseName, closed: false };
+        boundCalls.push(rec);
+        return {
+          apiBaseUrl: `http://127.0.0.1:${18000 + boundCalls.length}/api`,
+          close: async () => {
+            rec.closed = true;
+          },
+        };
+      },
       execImpl: mockExec,
     });
-    const init = await db.resetDbState();
+
+    const seenApiUrls: string[] = [];
+    const seenOrdersByGemini: number[] = [];
     const cond = buildSameConditionDescriptor({
       candidateSha: VALID_SHA,
       audioPackSha256: VALID_AUDIO_SHA,
-      initialDbStateSha256: init.initialDbStateSha256,
+      initialDbStateSha256: computeOrdersSnapshotSha256([]),
     });
-    expect(init.initialDbStateSha256).toBe(computeOrdersSnapshotSha256([]));
 
-    // Normal dual-provider run where provider 1 writes a cancelled order.
     const report = await runSameConditionComparison({
       condition: cond,
       providers: [
@@ -727,8 +831,11 @@ describe("voice provider comparison harness (offline)", () => {
           capUsd: provider === "openai_realtime" ? 5 : 2,
           maxCalls: 1,
         }),
-      resetDbState: () => db.resetDbState(),
+      resetDbState: (ctx: { provider?: string }) => db.resetDbState(ctx),
       callDriver: {
+        setApiBaseUrl: (url: string) => {
+          seenApiUrls.push(url);
+        },
         runCallGroup: async ({
           provider,
           recordUsage,
@@ -736,8 +843,10 @@ describe("voice provider comparison harness (offline)", () => {
           provider: string;
           recordUsage: (u: Record<string, unknown>) => unknown;
         }) => {
+          const activeName = db.getActiveDatabaseName();
+          const activeState = dbs.get(activeName!);
           if (provider === "openai_realtime") {
-            orders.push({
+            activeState?.orders.push({
               order_id: "ord-1",
               order_no: "NO-1",
               status: "cancelled",
@@ -750,6 +859,7 @@ describe("voice provider comparison harness (offline)", () => {
               total_tokens: 100,
             });
           } else {
+            seenOrdersByGemini.push(activeState?.orders.length ?? -1);
             recordUsage({
               promptTokenCount: 261,
               responseTokenCount: 40,
@@ -762,9 +872,19 @@ describe("voice provider comparison harness (offline)", () => {
       },
     });
     expect(report.same_condition_parity_verified).toBe(true);
-    expect(flag.enabled).toBe(true);
+    expect(boundCalls).toHaveLength(2);
+    expect(boundCalls[0]!.dbName).not.toBe(boundCalls[1]!.dbName);
+    expect(boundCalls.every((b) => b.closed)).toBe(true);
+    expect(seenApiUrls).toHaveLength(2);
+    expect(seenApiUrls[0]).not.toBe(seenApiUrls[1]);
+    expect(seenOrdersByGemini).toEqual([0]);
+    // Baseline DB untouched & all clone/template DBs dropped.
+    expect(dbs.size).toBe(1);
+    expect(dbs.get("drts")?.flag.enabled).toBe(true);
+    expect(dbs.get("drts")?.orders).toHaveLength(0);
+    expect(sqlLog.some((e) => /\bDELETE\s+FROM\b/i.test(e.sql))).toBe(false);
 
-    // Exception path MUST still restore admissionStopped=true.
+    // Exception path still cleans up clones and preserves baseline flag.
     await expect(
       runSameConditionComparison({
         condition: cond,
@@ -782,7 +902,7 @@ describe("voice provider comparison harness (offline)", () => {
           provider: string;
           modelId: string;
         }) => new CostMeter({ provider, modelId, capUsd: 5, maxCalls: 1 }),
-        resetDbState: () => db.resetDbState(),
+        resetDbState: (ctx: { provider?: string }) => db.resetDbState(ctx),
         callDriver: {
           runCallGroup: async () => {
             throw new Error("boom");
@@ -790,28 +910,101 @@ describe("voice provider comparison harness (offline)", () => {
         },
       }),
     ).resolves.toBeDefined();
-    expect(flag.enabled).toBe(true);
+    expect(dbs.size).toBe(1);
+    expect(dbs.get("drts")?.flag.enabled).toBe(true);
+  });
 
-    // Rejected-by-cap path restores admissionStopped=true.
-    await runSameConditionComparison({
-      condition: cond,
-      providers: [{ provider: "openai_realtime", modelId: "gpt-realtime-2.1" }],
-      authorization: makeValidAuth({
-        providers: ["openai_realtime"],
-        approvedCapsUsd: { openai_realtime: 0.001, gemini_live: 2 },
-        approvedMaxCallsPerProvider: 1,
-      }),
-      createCostMeter: ({
-        provider,
-        modelId,
-      }: {
-        provider: string;
-        modelId: string;
-      }) => new CostMeter({ provider, modelId, capUsd: 5, maxCalls: 1 }),
-      resetDbState: () => db.resetDbState(),
-      callDriver: { runCallGroup: async () => ({}) },
+  it("F4 (R3): accounts prepare_booking_change and respond_to_confirmation into shared Google Maps budget and blocks both before upstream dispatch when insufficient", async () => {
+    expect(MAPS_TOOL_NAMES.has("prepare_booking_change")).toBe(true);
+    expect(MAPS_TOOL_NAMES.has("respond_to_confirmation")).toBe(true);
+
+    let upstreamCalls = 0;
+    const upstreamApi = createServer((req, res) => {
+      upstreamCalls += 1;
+      res.statusCode = 200;
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ data: { outcome: "ok", url: req.url } }));
     });
-    expect(flag.enabled).toBe(true);
+    await new Promise<void>((resolve) =>
+      upstreamApi.listen(0, "127.0.0.1", resolve),
+    );
+    const addr = upstreamApi.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+
+    // 1. Sufficient budget: both tools forward and commit 2 geocodes ($0.01) each.
+    const okLedger = new GoogleSharedBudgetLedger({ capUsd: 2.0 });
+    const okProxy = await startVoiceApiAccountingProxy({
+      targetBaseUrl: `http://127.0.0.1:${port}/api`,
+      googleLedger: okLedger,
+      getActiveProvider: () => "openai_realtime",
+    });
+    try {
+      for (const toolName of [
+        "prepare_booking_change",
+        "respond_to_confirmation",
+      ]) {
+        const resp = await fetch(
+          `${okProxy.baseUrl}/voice/sessions/sess-1/tool-executions`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              toolCall: { name: toolName, arguments: {} },
+            }),
+          },
+        );
+        expect(resp.status).toBe(200);
+      }
+      expect(upstreamCalls).toBe(2);
+      expect(okLedger.mapsRequestCount).toBe(4);
+      expect(okLedger.mapsSpentUsd).toBeCloseTo(0.02, 6);
+      expect(okLedger.stopped).toBe(false);
+    } finally {
+      await okProxy.close();
+    }
+
+    // 2. Insufficient budget ($1.995 spent, $0.005 left; need $0.01 for 2 geocodes):
+    //    BOTH tools MUST be blocked with 429 and 0 upstream requests!
+    for (const toolName of [
+      "prepare_booking_change",
+      "respond_to_confirmation",
+    ]) {
+      upstreamCalls = 0;
+      const lowLedger = new GoogleSharedBudgetLedger({
+        capUsd: 2.0,
+        priorMapsSpentUsd: 1.995,
+      });
+      const stops: string[] = [];
+      const lowProxy = await startVoiceApiAccountingProxy({
+        targetBaseUrl: `http://127.0.0.1:${port}/api`,
+        googleLedger: lowLedger,
+        getActiveProvider: () => "openai_realtime",
+        onBudgetStop: (reason: string) => stops.push(reason),
+      });
+      try {
+        const resp = await fetch(
+          `${lowProxy.baseUrl}/voice/sessions/sess-1/tool-executions`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              toolCall: { name: toolName, arguments: {} },
+            }),
+          },
+        );
+        expect(resp.status).toBe(429);
+        const body = (await resp.json()) as { error?: { code?: string } };
+        expect(body.error?.code).toBe("google_budget_cap_exceeded_before_maps");
+        expect(upstreamCalls).toBe(0);
+        expect(lowLedger.stopped).toBe(true);
+        expect(stops).toContain("google_budget_cap_exceeded_before_maps");
+      } finally {
+        await lowProxy.close();
+      }
+    }
+
+    upstreamApi.closeAllConnections?.();
+    await new Promise<void>((resolve) => upstreamApi.close(() => resolve()));
   });
 
   it("F4 (R2): loopback TTS accounting proxy retains reservation on upstream timeout and emits stop", async () => {
@@ -852,5 +1045,59 @@ describe("voice provider comparison harness (offline)", () => {
         hangingServer.close(() => resolve()),
       );
     }
+  });
+
+  it("F1 (R3): buildCleanWorkerForCandidate removes .tsbuildinfo and runs tsc --incremental false across consecutive builds", () => {
+    const fakeRepo = makeTempDir("drts-vpc-cleanbuild-");
+    const workerDir = path.join(fakeRepo, "apps/voice-media-worker");
+    const contractsDist = path.join(fakeRepo, "packages/contracts/dist");
+    mkdirSync(workerDir, { recursive: true });
+    mkdirSync(path.join(workerDir, "src"), { recursive: true });
+    mkdirSync(contractsDist, { recursive: true });
+    writeFileSync(
+      path.join(workerDir, "src/index.ts"),
+      "export const x = 1;\n",
+    );
+    writeFileSync(
+      path.join(contractsDist, "index.js"),
+      "module.exports = {};\n",
+    );
+    execFileSync("git", ["init", "-q"], { cwd: fakeRepo });
+    execFileSync("git", ["config", "user.email", "test@example.invalid"], {
+      cwd: fakeRepo,
+    });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: fakeRepo });
+    execFileSync("git", ["add", "."], { cwd: fakeRepo });
+    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: fakeRepo });
+
+    const invocations: string[][] = [];
+    const buildInfoPath = path.join(workerDir, "tsconfig.tsbuildinfo");
+    const execImpl = (cmd: string, args: string[]) => {
+      invocations.push([cmd, ...args]);
+      // Confirm stale .tsbuildinfo was deleted BEFORE invoking tsc.
+      expect(existsSync(buildInfoPath)).toBe(false);
+      expect(args).toContain("--incremental");
+      expect(args).toContain("false");
+      mkdirSync(path.join(workerDir, "dist"), { recursive: true });
+      writeFileSync(
+        path.join(workerDir, "dist/server.js"),
+        "// compiled output\n",
+      );
+      return "";
+    };
+
+    // Build #1 (simulates trial) with pre-existing stale .tsbuildinfo.
+    writeFileSync(buildInfoPath, '{"stale":true}');
+    const prov1 = buildCleanWorkerForCandidate(fakeRepo, { execImpl });
+    const ver1 = verifyCompiledWorkerProvenance(fakeRepo);
+    expect(ver1.provenance.entry_sha256).toBe(prov1.entry_sha256);
+
+    // Build #2 (simulates full) after another stale .tsbuildinfo appears.
+    writeFileSync(buildInfoPath, '{"stale":true}');
+    const prov2 = buildCleanWorkerForCandidate(fakeRepo, { execImpl });
+    const ver2 = verifyCompiledWorkerProvenance(fakeRepo);
+    expect(ver2.provenance.entry_sha256).toBe(prov2.entry_sha256);
+    expect(invocations).toHaveLength(2);
+    expect(existsSync(buildInfoPath)).toBe(false);
   });
 });

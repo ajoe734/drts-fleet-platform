@@ -25,6 +25,7 @@ import {
   // @ts-expect-error -- untyped harness module
 } from "../../../tools/voice-provider-comparison/pricing-and-budget.mjs";
 import {
+  enforceOutgoingFrameTokenLimits,
   extractGeminiUsageObservation,
   extractOpenAiUsageObservation,
   installUsageObserverOnTransportFactory,
@@ -733,6 +734,7 @@ describe("voice provider comparison CostMeter and paid execution gate", () => {
           provider,
           modelId,
           maxCalls: 1,
+          maxResponsesPerCall: 1,
           openaiSecretVersion: "1",
         }),
       resetDbState: async () => ({ initialDbStateSha256: VALID_DB_SHA }),
@@ -1503,6 +1505,514 @@ process.stdout.write(JSON.stringify({ ok: begin.ok, reason: begin.reason ?? null
     expect(r2.ok).toBe(false);
     expect(r2.reason).toBe("max_responses_per_call_exceeded");
     expect(overflow.stopped).toBe(true);
+  });
+
+  // --- Round 3 Codex Regression Suite (F7, F5, F2/F6) ---
+  it("F7 (R3): blocks Codex 4.66 counterexample pre-send, blocks 2-process 3.78 race under lock, counts other reservations mid-call, and enforces wire limits on both providers", async () => {
+    // Counterexample 1: OpenAI cap=5, priorSpent=4.66, 30s, 1 response.
+    // Worst-case fallback 11000/100 ($0.3584) exceeds remaining $0.34.
+    const ce1 = new CostMeter({
+      provider: "openai_realtime",
+      modelId: "gpt-realtime-2.1",
+      capUsd: 5,
+      priorSpentUsd: 4.66,
+      maxCallDurationMs: 30_000,
+      maxResponsesPerCall: 1,
+    });
+    expect(ce1.nextCallUpperBoundUsd).toBeGreaterThanOrEqual(0.3584);
+    expect(ce1.canStartNextCall("CE1").allowed).toBe(false);
+    expect(ce1.beginCall("CE1").ok).toBe(false);
+    expect(ce1.spentUsd).toBe(4.66);
+
+    // Counterexample 2: Persistent ledger verified at $3.78 / 1 call;
+    // two OS subprocesses race runSameConditionComparison (60s, 4 responses).
+    const dir = makeTempDir("drts-vpc-f7-r3-");
+    const lp = path.join(dir, "ce2.json");
+    initLedgerFile(lp, { openaiCapUsd: 5, googleCapUsd: 2 });
+    const hInit = createPersistentLedgerHandle(lp);
+    const mInit = hInit.createProviderCostMeter({
+      provider: "openai_realtime",
+      modelId: "gpt-realtime-2.1",
+      maxCalls: 1,
+      maxCallDurationMs: 30_000,
+      maxResponsesPerCall: 1,
+      openaiSecretVersion: "2",
+    });
+    expect(mInit.beginCall("TRIAL").ok).toBe(true);
+    // Exact $3.78 spend: 118125 audio input tokens * $32 / 1M = $3.78
+    mInit.recordUsageEvent("TRIAL", {
+      input_tokens: 118_125,
+      output_tokens: 0,
+      total_tokens: 118_125,
+    });
+    expect(mInit.endCall("TRIAL").ok).toBe(true);
+    recordOpenAiTrialVerification(lp, {
+      verifiedBy: "operator",
+      note: "verified trial at 3.78",
+    });
+
+    const raceScript = path.join(dir, "ce2-worker.mjs");
+    const ledgerStoreHref = path.resolve(
+      __dirname,
+      "../../../tools/voice-provider-comparison/ledger-store.mjs",
+    );
+    const runnerHref = path.resolve(
+      __dirname,
+      "../../../tools/voice-provider-comparison/runner.mjs",
+    );
+    const scenariosHref = path.resolve(
+      __dirname,
+      "../../../tools/voice-provider-comparison/scenarios.mjs",
+    );
+    writeFileSync(
+      raceScript,
+      `import { pathToFileURL } from "node:url";
+const { createPersistentLedgerHandle } = await import(pathToFileURL(${JSON.stringify(ledgerStoreHref)}).href);
+const { runSameConditionComparison } = await import(pathToFileURL(${JSON.stringify(runnerHref)}).href);
+const { buildSameConditionDescriptor } = await import(pathToFileURL(${JSON.stringify(scenariosHref)}).href);
+const [ledgerPath] = process.argv.slice(2);
+const handle = createPersistentLedgerHandle(ledgerPath);
+let dialed = 0;
+const report = await runSameConditionComparison({
+  condition: buildSameConditionDescriptor({
+    candidateSha: ${JSON.stringify(VALID_SHA)},
+    audioPackSha256: ${JSON.stringify(VALID_AUDIO_SHA)},
+    initialDbStateSha256: ${JSON.stringify(VALID_DB_SHA)},
+  }),
+  providers: [{ provider: "openai_realtime", modelId: "gpt-realtime-2.1" }],
+  authorization: {
+    mode: "live",
+    executePaid: true,
+    userConsentRecorded: true,
+    openaiKeyVerifiedFree: true,
+    approvedCapsUsd: { openai_realtime: 5, gemini_live: 2 },
+    approvedMaxCallsPerProvider: 3,
+    providers: ["openai_realtime"],
+    openaiModelId: "gpt-realtime-2.1",
+    openaiSecretVersion: "2",
+    ledgerLoaded: true,
+    executionStage: "full",
+    openaiTrialVerified: true,
+  },
+  createCostMeter: ({ provider, modelId }) =>
+    handle.createProviderCostMeter({
+      provider,
+      modelId,
+      maxCallDurationMs: 60_000,
+      maxResponsesPerCall: 4,
+      maxCalls: 3,
+      openaiSecretVersion: "2",
+    }),
+  resetDbState: async () => ({ initialDbStateSha256: ${JSON.stringify(VALID_DB_SHA)} }),
+  callDriver: {
+    runCallGroup: async ({ recordUsage }) => {
+      dialed += 1;
+      for (let i = 0; i < 4; i += 1) {
+        recordUsage({
+          input_tokens: 16_000,
+          output_tokens: 4_096,
+          total_tokens: 20_096,
+          input_token_details: { audio_tokens: 0, text_tokens: 16_000 },
+          output_token_details: { audio_tokens: 0, text_tokens: 4_096 },
+        });
+      }
+      return { connectedToProvider: true, observationsByScenario: {} };
+    },
+  },
+});
+process.stdout.write(JSON.stringify({ dialed, stopped: report.providers.openai_realtime.cost_ledger.stopped }) + "\\n");
+`,
+      "utf8",
+    );
+    const runSub = (lpArg: string) =>
+      new Promise<{ dialed: number; stopped: boolean }>((resolve, reject) => {
+        const child = spawn(process.execPath, [raceScript, lpArg], {
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let out = "";
+        let err = "";
+        child.stdout.on("data", (d) => (out += String(d)));
+        child.stderr.on("data", (d) => (err += String(d)));
+        child.on("close", (code) => {
+          if (code !== 0) reject(new Error(`ce2_proc_${code}:${err}`));
+          else resolve(JSON.parse(out.trim()));
+        });
+      });
+    const [sub1, sub2] = await Promise.all([runSub(lp), runSub(lp)]);
+    expect(sub1.dialed + sub2.dialed).toBe(0);
+    const savedCe2 = loadLedgerFile(lp);
+    expect(savedCe2.openai_realtime.spent_usd).toBeCloseTo(3.78, 6);
+    expect(savedCe2.openai_realtime.spent_usd).toBeLessThanOrEqual(5.0);
+    expect(savedCe2.openai_realtime.stopped).toBe(true);
+    expect(savedCe2.global_hard_stop.stopped).toBe(true);
+
+    // Mid-call lock accounting: two active concurrent calls count each other's reservation.
+    const lpMid = path.join(dir, "mid-lock.json");
+    initLedgerFile(lpMid, { openaiCapUsd: 5, googleCapUsd: 2 });
+    const hA = createPersistentLedgerHandle(lpMid);
+    const hB = createPersistentLedgerHandle(lpMid);
+    const mA = hA.createProviderCostMeter({
+      provider: "openai_realtime",
+      modelId: "gpt-realtime-2.1",
+      maxCalls: 2,
+      maxCallDurationMs: 60_000,
+      maxResponsesPerCall: 4,
+      openaiSecretVersion: "2",
+    });
+    const mB = hB.createProviderCostMeter({
+      provider: "openai_realtime",
+      modelId: "gpt-realtime-2.1",
+      maxCalls: 2,
+      maxCallDurationMs: 60_000,
+      maxResponsesPerCall: 4,
+      openaiSecretVersion: "2",
+    });
+    expect(mA.beginCall("A").ok).toBe(true);
+    expect(mB.beginCall("B").ok).toBe(true);
+    // Each reserved $1.746944; total reserved = $3.493888 <= $5.00.
+    // A suddenly reports $3.50 spend -> 3.50 + B's 1.746944 = 5.246944 >= 5.00 -> MUST stop!
+    const midRes = mA.recordUsageEvent("A", {
+      input_tokens: 109_375,
+      output_tokens: 0,
+      total_tokens: 109_375,
+    });
+    expect(midRes.ok).toBe(false);
+    expect(midRes.hangup).toBe(true);
+    expect(midRes.other_reserved_usd).toBeGreaterThan(1.7);
+    expect(mA.stopped).toBe(true);
+    expect(loadLedgerFile(lpMid).global_hard_stop.stopped).toBe(true);
+    mA.endCall("A");
+    mB.endCall("B");
+
+    // Positive funded case: both calls complete cleanly within $5.00.
+    const lpOk = path.join(dir, "funded.json");
+    initLedgerFile(lpOk, { openaiCapUsd: 5, googleCapUsd: 2 });
+    const hOk = createPersistentLedgerHandle(lpOk);
+    const mOk = hOk.createProviderCostMeter({
+      provider: "openai_realtime",
+      modelId: "gpt-realtime-2.1",
+      maxCalls: 2,
+      maxCallDurationMs: 30_000,
+      maxResponsesPerCall: 1,
+      openaiSecretVersion: "2",
+    });
+    expect(mOk.beginCall("OK1").ok).toBe(true);
+    const okEv = mOk.recordUsageEvent("OK1", {
+      input_tokens: 5_000,
+      output_tokens: 200,
+      total_tokens: 5_200,
+      input_token_details: { text_tokens: 4_800, audio_tokens: 200 },
+      output_token_details: { audio_tokens: 200 },
+    });
+    expect(okEv.ok).toBe(true);
+    expect(mOk.endCall("OK1").ok).toBe(true);
+    expect(mOk.stopped).toBe(false);
+
+    // Wire-enforced token ceilings for BOTH OpenAI and Gemini.
+    const oaiSession = enforceOutgoingFrameTokenLimits("openai_realtime", {
+      type: "session.update",
+      session: { max_output_tokens: "inf", instructions: "ok" },
+    });
+    expect(oaiSession.modified).toBe(true);
+    expect(oaiSession.frame.session.max_output_tokens).toBe(1024);
+
+    const oaiResp = enforceOutgoingFrameTokenLimits("openai_realtime", {
+      type: "response.create",
+      response: { max_output_tokens: 4096 },
+    });
+    expect(oaiResp.modified).toBe(true);
+    expect(oaiResp.frame.response.max_output_tokens).toBe(1024);
+
+    const oaiHugeInput = enforceOutgoingFrameTokenLimits("openai_realtime", {
+      type: "conversation.item.create",
+      item: { content: [{ type: "input_text", text: "x".repeat(50_000) }] },
+    });
+    expect(oaiHugeInput.exceeded?.reason).toBe(
+      "openai_input_text_ceiling_exceeded",
+    );
+
+    const gemSetup = enforceOutgoingFrameTokenLimits("gemini_live", {
+      setup: {
+        model: "gemini-live-2.5-flash-native-audio",
+        generationConfig: {},
+      },
+    });
+    expect(gemSetup.modified).toBe(true);
+    expect(gemSetup.frame.setup.generationConfig.maxOutputTokens).toBe(1024);
+    expect(gemSetup.frame.setup.contextWindowCompression.triggerTokens).toBe(
+      "12000",
+    );
+
+    const gemHugeInput = enforceOutgoingFrameTokenLimits("gemini_live", {
+      clientContent: { turns: [{ parts: [{ text: "y".repeat(50_000) }] }] },
+    });
+    expect(gemHugeInput.exceeded?.reason).toBe(
+      "gemini_input_text_ceiling_exceeded",
+    );
+  });
+
+  it("F5 (R3): enforces universal hangup grace deadline even on maxResponsesPerCall=1 (stuck vs clean boundaries)", async () => {
+    // Boundary 1: recordUsage(90/10/100) hits maxResponsesPerCall=1 and driver NEVER resolves.
+    // MUST force-terminate within graceMs, settle ledger, stop, and mark remaining not_run.
+    const stuckMeter = new CostMeter({
+      provider: "openai_realtime",
+      modelId: "gpt-realtime-2.1",
+      capUsd: 5,
+      maxCallDurationMs: 100,
+      maxResponsesPerCall: 1,
+    });
+    let terminateCalls = 0;
+    const t0 = Date.now();
+    const stuckReport = await runComparisonForProvider({
+      provider: "openai_realtime",
+      modelId: "gpt-realtime-2.1",
+      condition: makeCondition(),
+      costMeter: stuckMeter,
+      authorization: makeValidAuth({ providers: ["openai_realtime"] }),
+      forceHangupGraceMs: 50,
+      resetDbState: async () => ({ initialDbStateSha256: VALID_DB_SHA }),
+      callDriver: {
+        forceTerminate: () => {
+          terminateCalls += 1;
+        },
+        runCallGroup: async ({
+          recordUsage,
+        }: {
+          recordUsage: (u: Record<string, unknown>) => unknown;
+        }) => {
+          recordUsage({
+            input_tokens: 90,
+            output_tokens: 10,
+            total_tokens: 100,
+          });
+          await new Promise(() => {});
+        },
+      },
+    });
+    expect(Date.now() - t0).toBeLessThan(600);
+    expect(terminateCalls).toBe(1);
+    expect(stuckMeter.activeCall).toBeNull();
+    expect(stuckReport.cost_ledger.call_count).toBe(1);
+    expect(stuckReport.cost_ledger.stopped).toBe(true);
+    expect(stuckReport.cost_ledger.stop_reason).toBe(
+      "hangup_grace_exceeded:max_responses_per_call_reached",
+    );
+    expect(
+      stuckReport.scenarios.filter(
+        (s: { status: string }) => s.status === "not_run",
+      ).length,
+    ).toBe(5);
+
+    // Boundary 2: driver cooperates and resolves cleanly when hangupSignal fires.
+    const cleanMeter = new CostMeter({
+      provider: "openai_realtime",
+      modelId: "gpt-realtime-2.1",
+      capUsd: 5,
+      maxCallDurationMs: 200,
+      maxResponsesPerCall: 1,
+    });
+    let cleanTerminateCalls = 0;
+    let cleanDialed = 0;
+    const cleanReport = await runComparisonForProvider({
+      provider: "openai_realtime",
+      modelId: "gpt-realtime-2.1",
+      condition: makeCondition(),
+      costMeter: cleanMeter,
+      authorization: makeValidAuth({
+        providers: ["openai_realtime"],
+        approvedMaxCallsPerProvider: 2,
+      }),
+      forceHangupGraceMs: 120,
+      resetDbState: async () => ({ initialDbStateSha256: VALID_DB_SHA }),
+      callDriver: {
+        forceTerminate: () => {
+          cleanTerminateCalls += 1;
+        },
+        runCallGroup: async ({
+          recordUsage,
+          hangupSignal,
+        }: {
+          recordUsage: (u: Record<string, unknown>) => unknown;
+          hangupSignal: AbortSignal;
+        }) => {
+          cleanDialed += 1;
+          recordUsage({
+            input_tokens: 90,
+            output_tokens: 10,
+            total_tokens: 100,
+          });
+          expect(hangupSignal.aborted).toBe(true);
+          return { connectedToProvider: true, observationsByScenario: {} };
+        },
+      },
+    });
+    expect(cleanTerminateCalls).toBe(0);
+    expect(cleanDialed).toBe(2);
+    expect(cleanReport.cost_ledger.call_count).toBe(2);
+    expect(cleanReport.hard_stopped).toBe(false);
+    expect(cleanReport.cost_ledger.stopped).toBe(false);
+    expect(
+      cleanReport.scenarios
+        .filter(
+          (s: { scenario_id: string; status: string }) =>
+            s.status === "not_run" &&
+            s.scenario_id !== "S7_OPS_GLOBAL_PAUSE_KILL_SWITCH",
+        )
+        .every((s: { reason: string }) =>
+          s.reason.includes("approved_max_calls_2"),
+        ),
+    ).toBe(true);
+    expect(
+      cleanReport.scenarios.find(
+        (s: { scenario_id: string }) =>
+          s.scenario_id === "S7_OPS_GLOBAL_PAUSE_KILL_SWITCH",
+      )?.status,
+    ).toBe("not_run");
+  });
+
+  it("F2/F6 (R3): persists global hard stop across reloads (blocking Gemini-only full run after OpenAI missing usage) and stops on credit_balance_exhausted", async () => {
+    const dir = makeTempDir("drts-vpc-f2f6-r3-");
+
+    // Case 1: OpenAI call 1 verified -> call 2 missing usage -> reload ->
+    // full Gemini-only runSameConditionComparison MUST dial 0 calls!
+    const lp1 = path.join(dir, "global-stop.json");
+    initLedgerFile(lp1);
+    const h1 = createPersistentLedgerHandle(lp1);
+    const m1 = h1.createProviderCostMeter({
+      provider: "openai_realtime",
+      modelId: "gpt-realtime-2.1",
+      maxCalls: 2,
+      maxCallDurationMs: 30_000,
+      maxResponsesPerCall: 1,
+      openaiSecretVersion: "2",
+    });
+    expect(m1.beginCall("O1").ok).toBe(true);
+    m1.recordUsageEvent("O1", {
+      input_tokens: 90,
+      output_tokens: 10,
+      total_tokens: 100,
+    });
+    expect(m1.endCall("O1").ok).toBe(true);
+    recordOpenAiTrialVerification(lp1, {
+      verifiedBy: "operator",
+      note: "verified O1",
+    });
+
+    const m2 = h1.createProviderCostMeter({
+      provider: "openai_realtime",
+      modelId: "gpt-realtime-2.1",
+      maxCalls: 2,
+      maxCallDurationMs: 30_000,
+      maxResponsesPerCall: 1,
+      openaiSecretVersion: "2",
+    });
+    expect(m2.beginCall("O2").ok).toBe(true);
+    expect(m2.endCall("O2").ok).toBe(false);
+
+    const hReload = createPersistentLedgerHandle(lp1);
+    expect(hReload.getGlobalHardStop().stopped).toBe(true);
+    expect(hReload.isOpenAiTrialVerified()).toBe(false);
+    let geminiDialed = 0;
+    const gemReport = await runSameConditionComparison({
+      condition: makeCondition(),
+      providers: [
+        {
+          provider: "gemini_live",
+          modelId: "gemini-live-2.5-flash-native-audio",
+        },
+      ],
+      authorization: makeValidAuth({
+        providers: ["gemini_live"],
+        executionStage: "full",
+        openaiTrialVerified: true,
+        approvedMaxCallsPerProvider: 1,
+      }),
+      googleLedger: hReload.createGoogleSharedLedger(),
+      createCostMeter: ({
+        provider,
+        modelId,
+      }: {
+        provider: string;
+        modelId: string;
+      }) => hReload.createProviderCostMeter({ provider, modelId, maxCalls: 1 }),
+      resetDbState: async () => ({ initialDbStateSha256: VALID_DB_SHA }),
+      callDriver: {
+        runCallGroup: async () => {
+          geminiDialed += 1;
+          return { connectedToProvider: true, observationsByScenario: {} };
+        },
+      },
+    });
+    expect(geminiDialed).toBe(0);
+    expect(gemReport.providers.gemini_live.status_counts.not_run).toBe(7);
+
+    // Case 2: OpenAI error.code=credit_balance_exhausted after normal usage stops immediately.
+    const lp2 = path.join(dir, "credit-exhausted.json");
+    initLedgerFile(lp2);
+    const h2 = createPersistentLedgerHandle(lp2);
+    let callsDialed = 0;
+    const errReport = await runSameConditionComparison({
+      condition: makeCondition(),
+      providers: [{ provider: "openai_realtime", modelId: "gpt-realtime-2.1" }],
+      authorization: makeValidAuth({
+        providers: ["openai_realtime"],
+        approvedMaxCallsPerProvider: 2,
+      }),
+      createCostMeter: ({
+        provider,
+        modelId,
+      }: {
+        provider: string;
+        modelId: string;
+      }) =>
+        h2.createProviderCostMeter({
+          provider,
+          modelId,
+          maxCalls: 2,
+          maxCallDurationMs: 30_000,
+          maxResponsesPerCall: 2,
+          openaiSecretVersion: "2",
+        }),
+      resetDbState: async () => ({ initialDbStateSha256: VALID_DB_SHA }),
+      callDriver: {
+        runCallGroup: async ({
+          recordUsage,
+          recordProviderObservation,
+        }: {
+          recordUsage: (u: Record<string, unknown>) => unknown;
+          recordProviderObservation: (o: Record<string, unknown>) => unknown;
+        }) => {
+          callsDialed += 1;
+          recordUsage({
+            input_tokens: 90,
+            output_tokens: 10,
+            total_tokens: 100,
+          });
+          const errObs = extractOpenAiUsageObservation({
+            type: "error",
+            error: {
+              type: "insufficient_quota",
+              code: "credit_balance_exhausted",
+            },
+          });
+          recordProviderObservation(errObs);
+          recordProviderObservation({ kind: "provider_connection_close" });
+          return { connectedToProvider: true, observationsByScenario: {} };
+        },
+      },
+    });
+    expect(callsDialed).toBe(1);
+    expect(errReport.providers.openai_realtime.cost_ledger.stopped).toBe(true);
+    expect(errReport.providers.openai_realtime.cost_ledger.stop_reason).toBe(
+      "provider_error:credit_balance_exhausted",
+    );
+    expect(
+      errReport.providers.openai_realtime.status_counts.not_run,
+    ).toBeGreaterThanOrEqual(5);
+    expect(loadLedgerFile(lp2).global_hard_stop.stopped).toBe(true);
+    expect(loadLedgerFile(lp2).global_hard_stop.reason).toBe(
+      "provider_error:credit_balance_exhausted",
+    );
   });
 
   it("fails closed in validatePaidExecutionAuthorization when any Phase 2 prerequisite is missing", () => {

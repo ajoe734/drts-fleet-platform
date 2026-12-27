@@ -9,17 +9,26 @@ export const DEFAULT_PROVIDER_BUDGET_CAPS_USD = Object.freeze({
 export const DEFAULT_MAX_CALL_DURATION_MS = 180_000;
 export const MAX_ALLOWED_CALL_DURATION_MS = 3_600_000;
 export const DEFAULT_MAX_RESPONSES_PER_CALL = 30;
+export const DEFAULT_MAX_RESPONSES_PER_CALL_BY_PROVIDER = Object.freeze({
+  openai_realtime: 10,
+  gemini_live: 30,
+});
 export const MAX_ALLOWED_RESPONSES_PER_CALL = 500;
 export const MAX_RETRIES = 0;
 
 /**
  * Explicit enforceable worst-case per-turn token ceilings (used instead of
  * unenforceable average ratios or 55% duration heuristics).
+ * Both OpenAI (`max_output_tokens`, prompt text guard) and Gemini
+ * (`generationConfig.maxOutputTokens`, `contextWindowCompression` sliding
+ * window, prompt text guard) are enforced on outgoing wire frames in
+ * `provider-usage-preload.mjs`.
  */
-export const DEFAULT_OPENAI_MAX_PROMPT_TEXT_TOKENS_PER_TURN = 16_000;
-export const DEFAULT_OPENAI_MAX_OUTPUT_TOKENS_PER_RESPONSE = 4_096;
+export const DEFAULT_OPENAI_MAX_PROMPT_TEXT_TOKENS_PER_TURN = 11_000;
+export const DEFAULT_OPENAI_MAX_OUTPUT_TOKENS_PER_RESPONSE = 1_024;
 export const DEFAULT_GEMINI_MAX_PROMPT_TOKENS_PER_TURN = 2_000;
-export const DEFAULT_GEMINI_MAX_OUTPUT_TOKENS_PER_RESPONSE = 4_096;
+export const DEFAULT_GEMINI_MAX_INPUT_TOKENS_PER_TURN = 12_000;
+export const DEFAULT_GEMINI_MAX_OUTPUT_TOKENS_PER_RESPONSE = 1_024;
 
 export const SUPPORTED_OPENAI_MODELS = Object.freeze([
   "gpt-realtime",
@@ -74,6 +83,7 @@ export const PROVIDER_UNIT_PRICING = Object.freeze({
     audio_input_tokens_per_second: 32,
     audio_output_tokens_per_second: 32,
     max_prompt_tokens_per_turn: DEFAULT_GEMINI_MAX_PROMPT_TOKENS_PER_TURN,
+    max_input_tokens_per_turn: DEFAULT_GEMINI_MAX_INPUT_TOKENS_PER_TURN,
     context_tokens_per_second: 75,
     output_overhead_tokens_per_turn: 120,
     max_output_tokens_per_response:
@@ -257,6 +267,15 @@ export function estimateWorstCaseMapsCallsForTool(
       { sku: "default", requestCount: 1 },
       { sku: "geocode", requestCount: 2 },
     ];
+  }
+  // Changing timing (or confirming a change) when committed pickup/dropoff
+  // snapshots have expired re-geocodes both stops inside
+  // `voice-booking-draft.service.ts:273-283` -> `revalidateCommitted`.
+  if (
+    toolName === "prepare_booking_change" ||
+    toolName === "respond_to_confirmation"
+  ) {
+    return [{ sku: "geocode", requestCount: 2 }];
   }
   return [{ sku: "default", requestCount: 1 }];
 }
@@ -609,14 +628,16 @@ export function computeUsageCostUsd(
 
 /**
  * Enforceable worst-case USD cost of ONE single response at full call duration
- * and configured/default output token ceiling, with zero caching and zero
- * average-ratio heuristics.
+ * and configured/default input/output token ceilings, priced at worst-case
+ * modality rates (handles missing modality breakdown fallback with zero
+ * caching and zero average-ratio heuristics).
  */
 export function estimateMaxSingleResponseCostUsd({
   provider,
   modelId,
   maxCallDurationMs = DEFAULT_MAX_CALL_DURATION_MS,
   maxPromptTextTokensPerTurn,
+  maxInputTokensPerTurn,
   maxOutputTokensPerResponse,
   pricingSchedule = PROVIDER_UNIT_PRICING,
 }) {
@@ -634,23 +655,41 @@ export function estimateMaxSingleResponseCostUsd({
     throw new Error(`pricing_unavailable_for_provider:${String(provider)}`);
   }
   const maxSeconds = maxCallDurationMs / 1000;
+  const maxInputRate = Math.max(
+    rates.audio_input_usd_per_million,
+    rates.text_input_usd_per_million,
+  );
+  const maxOutputRate = Math.max(
+    rates.audio_output_usd_per_million,
+    rates.text_output_usd_per_million,
+  );
   if (provider === "gemini_live") {
     const promptBase =
       maxPromptTextTokensPerTurn ??
       rates.max_prompt_tokens_per_turn ??
       DEFAULT_GEMINI_MAX_PROMPT_TOKENS_PER_TURN;
+    const maxInputCap =
+      maxInputTokensPerTurn ??
+      rates.max_input_tokens_per_turn ??
+      DEFAULT_GEMINI_MAX_INPUT_TOKENS_PER_TURN;
     const maxOutputTokens =
       maxOutputTokensPerResponse ??
       rates.max_output_tokens_per_response ??
       DEFAULT_GEMINI_MAX_OUTPUT_TOKENS_PER_RESPONSE;
-    if (!isPositiveInt(promptBase) || !isPositiveInt(maxOutputTokens)) {
+    if (
+      !isPositiveInt(promptBase) ||
+      !isPositiveInt(maxInputCap) ||
+      !isPositiveInt(maxOutputTokens)
+    ) {
       throw new Error("unbounded_call_usage_envelope:token_ceiling");
     }
-    const maxInputTokens =
-      promptBase + maxSeconds * (rates.context_tokens_per_second ?? 75);
+    const maxInputTokens = Math.min(
+      maxInputCap,
+      promptBase + maxSeconds * (rates.context_tokens_per_second ?? 75),
+    );
     const computed =
-      (maxInputTokens / 1_000_000) * rates.audio_input_usd_per_million +
-      (maxOutputTokens / 1_000_000) * rates.audio_output_usd_per_million;
+      (maxInputTokens / 1_000_000) * maxInputRate +
+      (maxOutputTokens / 1_000_000) * maxOutputRate;
     return Math.max(
       UNMETERED_RESPONSE_UPPER_BOUND_USD.gemini_live,
       ceilUsdMicros(computed),
@@ -661,18 +700,18 @@ export function estimateMaxSingleResponseCostUsd({
       maxPromptTextTokensPerTurn ??
       rates.max_prompt_text_tokens_per_turn ??
       DEFAULT_OPENAI_MAX_PROMPT_TEXT_TOKENS_PER_TURN;
-    const maxAudioOut =
+    const maxOutputTokens =
       maxOutputTokensPerResponse ??
       rates.max_output_tokens_per_response ??
       DEFAULT_OPENAI_MAX_OUTPUT_TOKENS_PER_RESPONSE;
-    if (!isPositiveInt(promptText) || !isPositiveInt(maxAudioOut)) {
+    if (!isPositiveInt(promptText) || !isPositiveInt(maxOutputTokens)) {
       throw new Error("unbounded_call_usage_envelope:token_ceiling");
     }
-    const maxAudioIn = maxSeconds * rates.audio_input_tokens_per_second;
+    const maxInputTokens =
+      promptText + maxSeconds * rates.audio_input_tokens_per_second;
     const computed =
-      (promptText / 1_000_000) * rates.text_input_usd_per_million +
-      (maxAudioIn / 1_000_000) * rates.audio_input_usd_per_million +
-      (maxAudioOut / 1_000_000) * rates.audio_output_usd_per_million;
+      (maxInputTokens / 1_000_000) * maxInputRate +
+      (maxOutputTokens / 1_000_000) * maxOutputRate;
     return Math.max(
       UNMETERED_RESPONSE_UPPER_BOUND_USD.openai_realtime,
       ceilUsdMicros(computed),
@@ -682,17 +721,18 @@ export function estimateMaxSingleResponseCostUsd({
 }
 
 /**
- * Enforceable worst-case single-call USD upper bound. Removes unenforceable
- * average-proportion heuristics (no 0.55 duration ratio, no (turns+1)/2
- * triangular average, no 1,200-token prompt assumption). Every turn is bounded
- * at full context ceiling with zero caching. Throws if the envelope is unbounded.
+ * Enforceable worst-case single-call USD upper bound. Every single turn up to
+ * `maxResponsesPerCall` is bounded at full input & output ceiling and worst-case
+ * modality rate (zero caching, zero average-proportion heuristics, zero
+ * missing-breakdown shortfall). Throws if the envelope is unbounded.
  */
 export function estimateConservativeCallUpperBoundUsd({
   provider,
   modelId,
   maxCallDurationMs = DEFAULT_MAX_CALL_DURATION_MS,
-  maxResponsesPerCall = DEFAULT_MAX_RESPONSES_PER_CALL,
+  maxResponsesPerCall,
   maxPromptTextTokensPerTurn,
+  maxInputTokensPerTurn,
   maxOutputTokensPerResponse,
   pricingSchedule = PROVIDER_UNIT_PRICING,
 }) {
@@ -702,9 +742,14 @@ export function estimateConservativeCallUpperBoundUsd({
   ) {
     throw new Error("unbounded_call_usage_envelope:max_call_duration_ms");
   }
+  const effectiveMaxResponses =
+    maxResponsesPerCall !== undefined
+      ? maxResponsesPerCall
+      : (DEFAULT_MAX_RESPONSES_PER_CALL_BY_PROVIDER[provider] ??
+        DEFAULT_MAX_RESPONSES_PER_CALL);
   if (
-    !isPositiveInt(maxResponsesPerCall) ||
-    maxResponsesPerCall > MAX_ALLOWED_RESPONSES_PER_CALL
+    !isPositiveInt(effectiveMaxResponses) ||
+    effectiveMaxResponses > MAX_ALLOWED_RESPONSES_PER_CALL
   ) {
     throw new Error("unbounded_call_usage_envelope:max_responses_per_call");
   }
@@ -716,43 +761,55 @@ export function estimateConservativeCallUpperBoundUsd({
     throw new Error(`pricing_unavailable_for_provider:${String(provider)}`);
   }
 
+  const maxSeconds = maxCallDurationMs / 1000;
+  const turns = effectiveMaxResponses;
+  const maxInputRate = Math.max(
+    rates.audio_input_usd_per_million,
+    rates.text_input_usd_per_million,
+  );
+  const maxOutputRate = Math.max(
+    rates.audio_output_usd_per_million,
+    rates.text_output_usd_per_million,
+  );
+
   const singleTurnWorstCase = estimateMaxSingleResponseCostUsd({
     provider,
     modelId,
     maxCallDurationMs,
     maxPromptTextTokensPerTurn,
+    maxInputTokensPerTurn,
     maxOutputTokensPerResponse,
     pricingSchedule,
   });
-
-  const maxSeconds = maxCallDurationMs / 1000;
-  const turns = maxResponsesPerCall;
 
   if (provider === "gemini_live") {
     const promptBase =
       maxPromptTextTokensPerTurn ??
       rates.max_prompt_tokens_per_turn ??
       DEFAULT_GEMINI_MAX_PROMPT_TOKENS_PER_TURN;
+    const maxInputCap =
+      maxInputTokensPerTurn ??
+      rates.max_input_tokens_per_turn ??
+      DEFAULT_GEMINI_MAX_INPUT_TOKENS_PER_TURN;
     const maxOutPerResp =
       maxOutputTokensPerResponse ??
       rates.max_output_tokens_per_response ??
       DEFAULT_GEMINI_MAX_OUTPUT_TOKENS_PER_RESPONSE;
     const contextPerSec = rates.context_tokens_per_second ?? 75;
-    const totalInputTokens = turns * (promptBase + maxSeconds * contextPerSec);
-    const totalOutputTokens =
-      Math.max(
-        maxOutPerResp,
-        maxSeconds * rates.audio_output_tokens_per_second,
-      ) +
-      turns * (rates.output_overhead_tokens_per_turn ?? 120);
+    const inputPerTurn = Math.min(
+      maxInputCap,
+      promptBase + maxSeconds * contextPerSec,
+    );
+    const rawTurnUsd =
+      (inputPerTurn / 1_000_000) * maxInputRate +
+      (maxOutPerResp / 1_000_000) * maxOutputRate;
     const childConnections = rates.max_confirmation_child_connections ?? 3;
     const childConnectionsUsd =
       childConnections * UNMETERED_CONNECTION_UPPER_BOUND_USD.gemini_live;
-    const cost =
-      (totalInputTokens / 1_000_000) * rates.audio_input_usd_per_million +
-      (totalOutputTokens / 1_000_000) * rates.audio_output_usd_per_million +
-      childConnectionsUsd;
-    return Math.max(singleTurnWorstCase, ceilUsdMicros(cost));
+    return Math.max(
+      singleTurnWorstCase,
+      ceilUsdMicros(turns * rawTurnUsd + childConnectionsUsd),
+    );
   }
 
   if (provider === "openai_realtime") {
@@ -764,20 +821,12 @@ export function estimateConservativeCallUpperBoundUsd({
       maxOutputTokensPerResponse ??
       rates.max_output_tokens_per_response ??
       DEFAULT_OPENAI_MAX_OUTPUT_TOKENS_PER_RESPONSE;
-    const totalAudioIn =
-      turns * maxSeconds * rates.audio_input_tokens_per_second;
-    const totalTextIn = turns * promptText;
-    const totalAudioOut = Math.max(
-      maxOutPerResp,
-      maxSeconds * rates.audio_output_tokens_per_second,
-    );
-    const totalTextOut = turns * (rates.text_output_tokens_per_turn ?? 100);
-    const cost =
-      (totalAudioIn / 1_000_000) * rates.audio_input_usd_per_million +
-      (totalTextIn / 1_000_000) * rates.text_input_usd_per_million +
-      (totalAudioOut / 1_000_000) * rates.audio_output_usd_per_million +
-      (totalTextOut / 1_000_000) * rates.text_output_usd_per_million;
-    return Math.max(singleTurnWorstCase, ceilUsdMicros(cost));
+    const inputPerTurn =
+      promptText + maxSeconds * rates.audio_input_tokens_per_second;
+    const rawTurnUsd =
+      (inputPerTurn / 1_000_000) * maxInputRate +
+      (maxOutPerResp / 1_000_000) * maxOutputRate;
+    return Math.max(singleTurnWorstCase, ceilUsdMicros(turns * rawTurnUsd));
   }
 
   throw new Error(`pricing_unavailable_for_provider:${String(provider)}`);
@@ -1789,8 +1838,9 @@ export class CostMeter {
     capUsd,
     perCallCapUsd = null,
     maxCallDurationMs = DEFAULT_MAX_CALL_DURATION_MS,
-    maxResponsesPerCall = DEFAULT_MAX_RESPONSES_PER_CALL,
+    maxResponsesPerCall,
     maxPromptTextTokensPerTurn,
+    maxInputTokensPerTurn,
     maxOutputTokensPerResponse,
     nextCallUpperBoundUsd,
     midCallHeadroomUsd,
@@ -1806,6 +1856,11 @@ export class CostMeter {
     pricingSchedule = PROVIDER_UNIT_PRICING,
     now = () => Date.now(),
   }) {
+    const effectiveMaxResponsesPerCall =
+      maxResponsesPerCall !== undefined
+        ? maxResponsesPerCall
+        : (DEFAULT_MAX_RESPONSES_PER_CALL_BY_PROVIDER[provider] ??
+          DEFAULT_MAX_RESPONSES_PER_CALL);
     if (!PROVIDER_UNIT_PRICING[provider]) {
       throw new Error(`unsupported_provider:${String(provider)}`);
     }
@@ -1833,8 +1888,8 @@ export class CostMeter {
       throw new Error("invalid_max_call_duration_ms");
     }
     if (
-      !isPositiveInt(maxResponsesPerCall) ||
-      maxResponsesPerCall > MAX_ALLOWED_RESPONSES_PER_CALL
+      !isPositiveInt(effectiveMaxResponsesPerCall) ||
+      effectiveMaxResponsesPerCall > MAX_ALLOWED_RESPONSES_PER_CALL
     ) {
       throw new Error("invalid_max_responses_per_call");
     }
@@ -1858,8 +1913,9 @@ export class CostMeter {
         provider,
         modelId: trimmedModelId,
         maxCallDurationMs,
-        maxResponsesPerCall,
+        maxResponsesPerCall: effectiveMaxResponsesPerCall,
         maxPromptTextTokensPerTurn,
+        maxInputTokensPerTurn,
         maxOutputTokensPerResponse,
         pricingSchedule,
       });
@@ -1873,6 +1929,7 @@ export class CostMeter {
       modelId: trimmedModelId,
       maxCallDurationMs,
       maxPromptTextTokensPerTurn,
+      maxInputTokensPerTurn,
       maxOutputTokensPerResponse,
       pricingSchedule,
     });
@@ -1887,7 +1944,7 @@ export class CostMeter {
     this.capUsd = capUsd;
     this.perCallCapUsd = perCallCapUsd;
     this.maxCallDurationMs = maxCallDurationMs;
-    this.maxResponsesPerCall = maxResponsesPerCall;
+    this.maxResponsesPerCall = effectiveMaxResponsesPerCall;
     this.nextCallUpperBoundUsd = upperBound;
     this.midCallHeadroomUsd = headroom;
     this.priorSpentUsd = ceilUsdMicros(priorSpentUsd);
@@ -1950,6 +2007,11 @@ export class CostMeter {
     if (!this.persistentAdapter?.syncState) return;
     const fresh = this.persistentAdapter.syncState();
     if (!fresh) return;
+    if (fresh.global_hard_stop?.stopped) {
+      this.stopped = true;
+      this.stopReason =
+        this.stopReason ?? fresh.global_hard_stop.reason ?? "global_hard_stop";
+    }
     if (fresh.google_shared?.stopped) {
       this.stopped = true;
       this.stopReason =
@@ -2172,9 +2234,26 @@ export class CostMeter {
 
   #triggerHangup(reason) {
     const active = this.activeCall;
-    if (!active || active.hungUpReason) return;
+    if (!active) return;
+    if (active.hungUpReason) {
+      // Allow escalating from the soft max-responses hangup to a hard stop reason.
+      if (
+        active.hungUpReason === "max_responses_per_call_reached" &&
+        reason &&
+        reason !== "max_responses_per_call_reached"
+      ) {
+        active.hungUpReason = reason;
+        try {
+          active.onForceHangup?.(reason);
+        } catch {
+          // Never let a hangup callback error mask the cost/timeout stop.
+        }
+      }
+      return;
+    }
     active.hungUpReason = reason;
-    if (active.timer) {
+    // Keep the call-duration watchdog alive on soft max-responses hangup until endCall().
+    if (active.timer && reason !== "max_responses_per_call_reached") {
       clearTimeout(active.timer);
       active.timer = null;
     }
@@ -2197,7 +2276,24 @@ export class CostMeter {
       0,
       ceilUsdMicros(active.reservedUsd - active.callCostUsd),
     );
-    if (this.provider === "gemini_live") {
+    if (this.persistentAdapter?.recordIncrementalSpend) {
+      const releaseUsd = Math.min(active.diskReservedRemainingUsd, charged);
+      active.diskReservedRemainingUsd = Math.max(
+        0,
+        ceilUsdMicros(active.diskReservedRemainingUsd - releaseUsd),
+      );
+      this.persistentAdapter.recordIncrementalSpend({
+        provider: this.provider,
+        callId: active.callId,
+        deltaUsd: charged,
+        reservationReleaseUsd: releaseUsd,
+        remainingReservedAfterUsd: active.diskReservedRemainingUsd,
+        effectiveCapUsd: this.capUsd,
+        nextTurnHeadroomUsd: 0,
+        isFinalResponse: true,
+      });
+      this.#syncFromDisk();
+    } else if (this.provider === "gemini_live") {
       if (this.persistentAdapter?.recordVertexIncrementalSpend) {
         const releaseUsd = Math.min(active.diskReservedRemainingUsd, charged);
         active.diskReservedRemainingUsd = Math.max(
@@ -2537,6 +2633,18 @@ export class CostMeter {
         this.#triggerHangup(this.stopReason);
         return { ok: false, hangup: true, reason: this.stopReason };
       }
+      case "provider_error": {
+        const code =
+          (typeof obs.error_code === "string" && obs.error_code.trim()) ||
+          (typeof obs.error_type === "string" && obs.error_type.trim()) ||
+          "unknown";
+        const reason = `provider_error:${code}`;
+        this.stopped = true;
+        this.stopReason = this.stopReason ?? reason;
+        this.#persistStopIfNeeded(this.stopReason);
+        this.#triggerHangup(this.stopReason);
+        return { ok: false, hangup: true, reason: this.stopReason };
+      }
       default:
         return { ok: true, ignored: true };
     }
@@ -2601,7 +2709,37 @@ export class CostMeter {
       0,
       ceilUsdMicros(active.reservedUsd - active.callCostUsd),
     );
-    if (this.provider === "gemini_live") {
+    const effectiveHeadroomForTurn =
+      active.usageEventCount >= 2
+        ? Math.max(
+            this.midCallHeadroomUsd,
+            ceilUsdMicros(active.maxObservedEventCostUsd * 1.25),
+          )
+        : this.midCallHeadroomUsd;
+    const isFinalResponse = active.usageEventCount === this.maxResponsesPerCall;
+
+    let lockedIncRes = null;
+    if (this.persistentAdapter?.recordIncrementalSpend) {
+      const releaseUsd = Math.min(
+        active.diskReservedRemainingUsd,
+        eventCostUsd,
+      );
+      active.diskReservedRemainingUsd = Math.max(
+        0,
+        ceilUsdMicros(active.diskReservedRemainingUsd - releaseUsd),
+      );
+      lockedIncRes = this.persistentAdapter.recordIncrementalSpend({
+        provider: this.provider,
+        callId,
+        deltaUsd: eventCostUsd,
+        reservationReleaseUsd: releaseUsd,
+        remainingReservedAfterUsd: active.diskReservedRemainingUsd,
+        effectiveCapUsd: this.capUsd,
+        nextTurnHeadroomUsd: effectiveHeadroomForTurn,
+        isFinalResponse,
+      });
+      this.#syncFromDisk();
+    } else if (this.provider === "gemini_live") {
       if (this.persistentAdapter?.recordVertexIncrementalSpend) {
         const releaseUsd = Math.min(
           active.diskReservedRemainingUsd,
@@ -2620,6 +2758,29 @@ export class CostMeter {
       } else if (this.googleLedger) {
         this.googleLedger.recordVertexIncrementalSpend(callId, eventCostUsd);
       }
+    }
+
+    if (lockedIncRes?.stopped) {
+      const reason =
+        lockedIncRes.stopReason ??
+        this.stopReason ??
+        "budget_cap_exceeded_mid_call";
+      this.stopped = true;
+      this.stopReason = reason;
+      this.#persistStopIfNeeded(reason);
+      this.#triggerHangup(reason);
+      return {
+        ok: false,
+        hangup: true,
+        reason,
+        event_cost_usd: eventCostUsd,
+        call_cost_usd: active.callCostUsd,
+        spent_usd: this.spentUsd,
+        committed_with_others_usd: lockedIncRes.effectiveCommittedWithOthers,
+        other_reserved_usd: lockedIncRes.otherReservedUsd,
+        headroom_usd: effectiveHeadroomForTurn,
+        cap_usd: this.capUsd,
+      };
     }
 
     // Check shared Google ledger stop for BOTH providers!
@@ -2661,17 +2822,22 @@ export class CostMeter {
       };
     }
 
-    const effectiveSpent =
-      this.provider === "gemini_live" && this.googleLedger
+    const otherReservedUsd = lockedIncRes
+      ? lockedIncRes.otherReservedUsd
+      : Math.max(
+          0,
+          this.persistentAdapter
+            ? ceilUsdMicros(
+                this.unsettledReservedUsd - active.diskReservedRemainingUsd,
+              )
+            : this.unsettledReservedUsd,
+        );
+    const effectiveSpent = ceilUsdMicros(
+      (this.provider === "gemini_live" && this.googleLedger
         ? Math.max(this.spentUsd, this.googleLedger.spentUsd)
-        : this.spentUsd;
-    const effectiveHeadroom =
-      active.usageEventCount >= 2
-        ? Math.max(
-            this.midCallHeadroomUsd,
-            ceilUsdMicros(active.maxObservedEventCostUsd * 1.25),
-          )
-        : this.midCallHeadroomUsd;
+        : this.spentUsd) + otherReservedUsd,
+    );
+    const effectiveHeadroom = effectiveHeadroomForTurn;
 
     const exceededTotal = effectiveSpent >= this.capUsd;
     const exceededPerCall =

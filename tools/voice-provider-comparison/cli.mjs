@@ -105,7 +105,9 @@ function buildDryRunPlan(opts) {
       provider,
       modelId,
       maxCallDurationMs,
-      maxResponsesPerCall: opts.maxResponsesPerCall,
+      ...(opts.maxResponsesPerCall !== undefined
+        ? { maxResponsesPerCall: opts.maxResponsesPerCall }
+        : {}),
     });
     const plannedCalls =
       opts.stage === "openai-trial" && provider === "openai_realtime"
@@ -123,7 +125,9 @@ function buildDryRunPlan(opts) {
       }),
       planned_llm_calls: plannedCalls,
       s7_connects_to_provider: false,
-      max_responses_per_call: opts.maxResponsesPerCall,
+      max_responses_per_call:
+        opts.maxResponsesPerCall ??
+        (provider === "openai_realtime" ? 10 : DEFAULT_MAX_RESPONSES_PER_CALL),
       conservative_upper_bound_per_call_usd: upperBoundPerCallUsd,
       conservative_upper_bound_total_usd:
         Math.ceil(upperBoundPerCallUsd * plannedCalls * 1_000_000) / 1_000_000,
@@ -263,10 +267,10 @@ async function main() {
     args["max-call-seconds"],
     DEFAULT_MAX_CALL_DURATION_MS / 1000,
   );
-  const maxResponsesPerCall = parsePositiveInt(
-    args["max-responses-per-call"],
-    DEFAULT_MAX_RESPONSES_PER_CALL,
-  );
+  const maxResponsesPerCall =
+    args["max-responses-per-call"] !== undefined
+      ? parsePositiveInt(args["max-responses-per-call"])
+      : undefined;
 
   const openaiSecretVersion =
     typeof args["openai-secret-version"] === "string" &&
@@ -427,6 +431,42 @@ async function main() {
       }
     : null;
 
+  const apiBaseUrlOpenAi =
+    typeof args["api-base-url-openai"] === "string" &&
+    args["api-base-url-openai"].trim()
+      ? args["api-base-url-openai"].trim()
+      : null;
+  const apiBaseUrlGemini =
+    typeof args["api-base-url-gemini"] === "string" &&
+    args["api-base-url-gemini"].trim()
+      ? args["api-base-url-gemini"].trim()
+      : null;
+  const apiBaseUrlByProvider =
+    apiBaseUrlOpenAi || apiBaseUrlGemini
+      ? {
+          ...(apiBaseUrlOpenAi ? { openai_realtime: apiBaseUrlOpenAi } : {}),
+          ...(apiBaseUrlGemini ? { gemini_live: apiBaseUrlGemini } : {}),
+        }
+      : null;
+
+  if (
+    !localFakeEndpoints &&
+    providers.length > 1 &&
+    (!apiBaseUrlOpenAi ||
+      !apiBaseUrlGemini ||
+      apiBaseUrlOpenAi === apiBaseUrlGemini)
+  ) {
+    process.stderr.write(
+      JSON.stringify({
+        ok: false,
+        error: "missing_per_provider_isolated_api_binding",
+        required: ["--api-base-url-openai", "--api-base-url-gemini"],
+      }) + "\n",
+    );
+    process.exitCode = 2;
+    return;
+  }
+
   const dbAdapter = localFakeEndpoints
     ? {
         getOrdersSnapshot: () => [],
@@ -471,6 +511,7 @@ async function main() {
       repoRoot: args["repo-root"],
       audioDir: args["audio-dir"],
       apiBaseUrl: args["api-base-url"],
+      apiBaseUrlByProvider,
       dbAdapter,
       gcpProject:
         typeof args["gcp-project"] === "string"
@@ -513,7 +554,7 @@ async function main() {
               ? Math.min(effectiveOpenAiCap, entry.approvedCapUsd)
               : Math.min(effectiveGoogleCap, entry.approvedCapUsd),
           maxCallDurationMs: maxCallSeconds * 1000,
-          maxResponsesPerCall,
+          ...(maxResponsesPerCall !== undefined ? { maxResponsesPerCall } : {}),
           maxCalls: auth.approvedMaxCallsPerProvider,
           openaiSecretVersion:
             entry.provider === "openai_realtime"
@@ -523,7 +564,7 @@ async function main() {
           requireKnownModelPricing: true,
         }),
       callDriver: driver,
-      resetDbState: () => dbAdapter.resetDbState(),
+      resetDbState: (ctx) => dbAdapter.resetDbState(ctx),
       restoreDbState: () => dbAdapter.restoreOriginalState?.(),
       runS7KillSwitch: (ctx) => driver.runS7KillSwitch(ctx),
     });

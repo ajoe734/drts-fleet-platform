@@ -418,6 +418,30 @@ export function evaluateScenarioOutcome(scenarioId, obs = {}) {
       };
     }
     case "S7_OPS_GLOBAL_PAUSE_KILL_SWITCH": {
+      if (obs.provider_connect_attempted === true) {
+        return {
+          scenario_id: scenarioId,
+          status: "fail",
+          reason:
+            obs.reason ||
+            (obs.connected_to_provider
+              ? "s7_must_not_connect_to_provider"
+              : "s7_provider_egress_blocked_before_connect"),
+          metrics: {
+            admission_http_status: obs.admission_http_status ?? null,
+            admission_rejected:
+              typeof obs.admission_rejected === "boolean"
+                ? obs.admission_rejected
+                : null,
+            session_created:
+              typeof obs.session_created === "boolean"
+                ? obs.session_created
+                : null,
+            connected_to_provider: Boolean(obs.connected_to_provider),
+            provider_connect_attempted: true,
+          },
+        };
+      }
       if (
         typeof obs.admission_rejected !== "boolean" ||
         typeof obs.session_created !== "boolean" ||

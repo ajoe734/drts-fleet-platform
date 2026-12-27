@@ -120,6 +120,68 @@ export function withLedgerLock(
   }
 }
 
+export function isHardStopReason(reason) {
+  if (!reason || typeof reason !== "string") return false;
+  return (
+    reason !== "approved_call_limit_reached" &&
+    reason !== "max_responses_per_call_reached"
+  );
+}
+
+export function resolveGlobalHardStop(state) {
+  if (!state || typeof state !== "object") {
+    return { stopped: false, reason: null, source_provider: null };
+  }
+  if (state.global_hard_stop?.stopped === true) {
+    return {
+      stopped: true,
+      reason: state.global_hard_stop.reason ?? "global_hard_stop",
+      source_provider: state.global_hard_stop.source_provider ?? null,
+    };
+  }
+  if (
+    state.openai_realtime?.stopped === true &&
+    isHardStopReason(state.openai_realtime.stop_reason)
+  ) {
+    return {
+      stopped: true,
+      reason: state.openai_realtime.stop_reason,
+      source_provider: "openai_realtime",
+    };
+  }
+  if (
+    state.google_shared?.stopped === true &&
+    isHardStopReason(state.google_shared.stop_reason)
+  ) {
+    return {
+      stopped: true,
+      reason: state.google_shared.stop_reason,
+      source_provider: "gemini_live",
+    };
+  }
+  return { stopped: false, reason: null, source_provider: null };
+}
+
+function markGlobalHardStop(state, provider, reason) {
+  if (!isHardStopReason(reason)) return;
+  if (!state.global_hard_stop || typeof state.global_hard_stop !== "object") {
+    state.global_hard_stop = {
+      stopped: false,
+      reason: null,
+      source_provider: null,
+      stopped_at: null,
+    };
+  }
+  if (!state.global_hard_stop.stopped) {
+    state.global_hard_stop = {
+      stopped: true,
+      reason,
+      source_provider: provider ?? null,
+      stopped_at: new Date().toISOString(),
+    };
+  }
+}
+
 export function createEmptyLedgerState({
   openaiCapUsd = DEFAULT_PROVIDER_BUDGET_CAPS_USD.openai_realtime,
   googleCapUsd = DEFAULT_PROVIDER_BUDGET_CAPS_USD.gemini_live,
@@ -140,6 +202,12 @@ export function createEmptyLedgerState({
     schema_version: LEDGER_SCHEMA_VERSION,
     created_at: new Date().toISOString(),
     updated_at: new Date().toISOString(),
+    global_hard_stop: {
+      stopped: false,
+      reason: null,
+      source_provider: null,
+      stopped_at: null,
+    },
     openai_realtime: {
       cap_usd: openaiCapUsd,
       spent_usd: 0,
@@ -293,6 +361,10 @@ export function recordOpenAiTrialVerification(
   }
   return withLedgerLock(ledgerPath, (resolved) => {
     const state = loadLedgerFile(resolved);
+    const globalStop = resolveGlobalHardStop(state);
+    if (globalStop.stopped) {
+      throw new Error(`ledger_globally_hard_stopped:${globalStop.reason}`);
+    }
     if (!state.openai_realtime.trial_call?.completed) {
       throw new Error("openai_trial_call_not_completed");
     }
@@ -324,12 +396,28 @@ export function createPersistentLedgerHandle(ledgerPath) {
 
   const googlePersistentAdapter = {
     readGoogleState() {
-      return loadLedgerFile(resolved).google_shared;
+      const fresh = loadLedgerFile(resolved);
+      const globalStop = resolveGlobalHardStop(fresh);
+      if (globalStop.stopped && !fresh.google_shared.stopped) {
+        return {
+          ...fresh.google_shared,
+          stopped: true,
+          stop_reason: globalStop.reason,
+        };
+      }
+      return fresh.google_shared;
     },
     mutateGoogleState(mutatorFn) {
       return withLedgerLock(resolved, () => {
         const fresh = loadLedgerFile(resolved);
         const result = mutatorFn(fresh.google_shared, fresh);
+        if (fresh.google_shared.stopped) {
+          markGlobalHardStop(
+            fresh,
+            "gemini_live",
+            fresh.google_shared.stop_reason ?? "google_ledger_stopped",
+          );
+        }
         saveLedgerFile(resolved, fresh);
         return { result, googleState: fresh.google_shared };
       });
@@ -340,6 +428,7 @@ export function createPersistentLedgerHandle(ledgerPath) {
     syncState() {
       const fresh = loadLedgerFile(resolved);
       return {
+        global_hard_stop: resolveGlobalHardStop(fresh),
         openai_realtime: fresh.openai_realtime,
         google_shared: fresh.google_shared,
       };
@@ -354,8 +443,22 @@ export function createPersistentLedgerHandle(ledgerPath) {
     }) {
       return withLedgerLock(resolved, () => {
         const fresh = loadLedgerFile(resolved);
+        const globalStop = resolveGlobalHardStop(fresh);
+        if (globalStop.stopped) {
+          return {
+            ok: false,
+            reason: globalStop.reason,
+            state: fresh,
+          };
+        }
         const g = fresh.google_shared;
         if (g.stopped) {
+          markGlobalHardStop(
+            fresh,
+            "gemini_live",
+            g.stop_reason ?? "google_ledger_previously_stopped",
+          );
+          saveLedgerFile(resolved, fresh);
           return {
             ok: false,
             reason: g.stop_reason ?? "google_ledger_previously_stopped",
@@ -367,6 +470,12 @@ export function createPersistentLedgerHandle(ledgerPath) {
           const oai = fresh.openai_realtime;
           const cap = Math.min(effectiveCapUsd, oai.cap_usd);
           if (oai.stopped) {
+            markGlobalHardStop(
+              fresh,
+              "openai_realtime",
+              oai.stop_reason ?? "openai_ledger_previously_stopped",
+            );
+            saveLedgerFile(resolved, fresh);
             return {
               ok: false,
               reason: oai.stop_reason ?? "openai_ledger_previously_stopped",
@@ -396,6 +505,7 @@ export function createPersistentLedgerHandle(ledgerPath) {
               oai.stopped = true;
               oai.stop_reason =
                 oai.stop_reason ?? "budget_exhausted_before_call";
+              markGlobalHardStop(fresh, "openai_realtime", oai.stop_reason);
               fresh.entries.push({
                 ts: new Date().toISOString(),
                 event: "openai:budget_stop",
@@ -456,6 +566,7 @@ export function createPersistentLedgerHandle(ledgerPath) {
             ) {
               g.stopped = true;
               g.stop_reason = g.stop_reason ?? "budget_exhausted_before_call";
+              markGlobalHardStop(fresh, "gemini_live", g.stop_reason);
               fresh.entries.push({
                 ts: new Date().toISOString(),
                 event: "gemini:budget_stop",
@@ -487,6 +598,132 @@ export function createPersistentLedgerHandle(ledgerPath) {
         throw new Error(`unsupported_provider:${String(provider)}`);
       });
     },
+    recordIncrementalSpend({
+      provider,
+      deltaUsd = 0,
+      reservationReleaseUsd = 0,
+      remainingReservedAfterUsd = 0,
+      effectiveCapUsd = null,
+      nextTurnHeadroomUsd = 0,
+      isFinalResponse = false,
+    }) {
+      return withLedgerLock(resolved, () => {
+        const fresh = loadLedgerFile(resolved);
+        let stopped = false;
+        let stopReason = null;
+        let effectiveCommittedWithOthers = 0;
+        let otherReservedUsd = 0;
+
+        if (provider === "openai_realtime") {
+          const oai = fresh.openai_realtime;
+          const effCap = isPositiveFinite(effectiveCapUsd)
+            ? Math.min(oai.cap_usd, effectiveCapUsd)
+            : oai.cap_usd;
+          if (isPositiveFinite(deltaUsd)) {
+            oai.spent_usd = ceilUsdMicros(oai.spent_usd + deltaUsd);
+          }
+          if (isPositiveFinite(reservationReleaseUsd)) {
+            oai.unsettled_reserved_usd = Math.max(
+              0,
+              ceilUsdMicros(oai.unsettled_reserved_usd - reservationReleaseUsd),
+            );
+          }
+          otherReservedUsd = Math.max(
+            0,
+            ceilUsdMicros(
+              oai.unsettled_reserved_usd - remainingReservedAfterUsd,
+            ),
+          );
+          effectiveCommittedWithOthers = ceilUsdMicros(
+            oai.spent_usd + otherReservedUsd,
+          );
+          if (effectiveCommittedWithOthers >= effCap) {
+            stopped = true;
+            stopReason = "budget_cap_exceeded_mid_call";
+          } else if (
+            !isFinalResponse &&
+            isPositiveFinite(nextTurnHeadroomUsd) &&
+            ceilUsdMicros(effectiveCommittedWithOthers + nextTurnHeadroomUsd) >
+              effCap
+          ) {
+            stopped = true;
+            stopReason = "budget_headroom_exhausted_mid_call";
+          }
+          if (stopped) {
+            oai.stopped = true;
+            oai.stop_reason = oai.stop_reason ?? stopReason;
+            markGlobalHardStop(fresh, "openai_realtime", oai.stop_reason);
+          } else if (oai.stopped) {
+            stopped = true;
+            stopReason = oai.stop_reason;
+          }
+          saveLedgerFile(resolved, fresh);
+          return {
+            state: fresh,
+            stopped,
+            stopReason,
+            effectiveCommittedWithOthers,
+            otherReservedUsd,
+          };
+        }
+
+        if (provider === "gemini_live") {
+          const g = fresh.google_shared;
+          const effCap = isPositiveFinite(effectiveCapUsd)
+            ? Math.min(g.cap_usd, effectiveCapUsd)
+            : g.cap_usd;
+          if (isPositiveFinite(deltaUsd)) {
+            g.vertex_spent_usd = ceilUsdMicros(g.vertex_spent_usd + deltaUsd);
+          }
+          if (isPositiveFinite(reservationReleaseUsd)) {
+            g.unsettled_reserved_usd = Math.max(
+              0,
+              ceilUsdMicros(g.unsettled_reserved_usd - reservationReleaseUsd),
+            );
+          }
+          const totalSpent = ceilUsdMicros(
+            g.vertex_spent_usd + g.tts_spent_usd + g.maps_spent_usd,
+          );
+          otherReservedUsd = Math.max(
+            0,
+            ceilUsdMicros(g.unsettled_reserved_usd - remainingReservedAfterUsd),
+          );
+          effectiveCommittedWithOthers = ceilUsdMicros(
+            totalSpent + otherReservedUsd,
+          );
+          if (effectiveCommittedWithOthers >= effCap) {
+            stopped = true;
+            stopReason = "budget_cap_exceeded_mid_call";
+          } else if (
+            !isFinalResponse &&
+            isPositiveFinite(nextTurnHeadroomUsd) &&
+            ceilUsdMicros(effectiveCommittedWithOthers + nextTurnHeadroomUsd) >
+              effCap
+          ) {
+            stopped = true;
+            stopReason = "budget_headroom_exhausted_mid_call";
+          }
+          if (stopped) {
+            g.stopped = true;
+            g.stop_reason = g.stop_reason ?? stopReason;
+            markGlobalHardStop(fresh, "gemini_live", g.stop_reason);
+          } else if (g.stopped) {
+            stopped = true;
+            stopReason = g.stop_reason;
+          }
+          saveLedgerFile(resolved, fresh);
+          return {
+            state: fresh,
+            stopped,
+            stopReason,
+            effectiveCommittedWithOthers,
+            otherReservedUsd,
+          };
+        }
+
+        throw new Error(`unsupported_provider:${String(provider)}`);
+      });
+    },
     recordVertexIncrementalSpend({ deltaUsd, reservationReleaseUsd = 0 }) {
       return withLedgerLock(resolved, () => {
         const fresh = loadLedgerFile(resolved);
@@ -506,6 +743,7 @@ export function createPersistentLedgerHandle(ledgerPath) {
         if (totalSpent >= g.cap_usd && !g.stopped) {
           g.stopped = true;
           g.stop_reason = "budget_cap_exceeded_mid_call";
+          markGlobalHardStop(fresh, "gemini_live", g.stop_reason);
         }
         saveLedgerFile(resolved, fresh);
         return fresh;
@@ -518,10 +756,22 @@ export function createPersistentLedgerHandle(ledgerPath) {
           fresh.openai_realtime.stopped = true;
           fresh.openai_realtime.stop_reason =
             fresh.openai_realtime.stop_reason ?? reason;
+          markGlobalHardStop(
+            fresh,
+            "openai_realtime",
+            fresh.openai_realtime.stop_reason,
+          );
         } else if (provider === "gemini_live") {
           fresh.google_shared.stopped = true;
           fresh.google_shared.stop_reason =
             fresh.google_shared.stop_reason ?? reason;
+          markGlobalHardStop(
+            fresh,
+            "gemini_live",
+            fresh.google_shared.stop_reason,
+          );
+        } else {
+          markGlobalHardStop(fresh, provider, reason);
         }
         saveLedgerFile(resolved, fresh);
         return fresh;
@@ -545,17 +795,23 @@ export function createPersistentLedgerHandle(ledgerPath) {
           const oai = fresh.openai_realtime;
           oai.unsettled_reserved_usd = Math.max(
             0,
-            ceilUsdMicros(oai.unsettled_reserved_usd - reservedUsd),
+            ceilUsdMicros(oai.unsettled_reserved_usd - remainingReservedOnDisk),
           );
-          oai.spent_usd = ceilUsdMicros(oai.spent_usd + chargedUsd);
+          if (isPositiveFinite(deltaSpendNotYetPersisted)) {
+            oai.spent_usd = ceilUsdMicros(
+              oai.spent_usd + deltaSpendNotYetPersisted,
+            );
+          }
           if (stopped) {
             oai.stopped = true;
             oai.stop_reason = oai.stop_reason ?? stopReason;
+            markGlobalHardStop(fresh, "openai_realtime", oai.stop_reason);
           }
           if (
             !oai.trial_call.completed &&
             oai.calls_dialed === 1 &&
-            usageStatus === "reported"
+            usageStatus === "reported" &&
+            !resolveGlobalHardStop(fresh).stopped
           ) {
             oai.trial_call = {
               ...oai.trial_call,
@@ -602,6 +858,7 @@ export function createPersistentLedgerHandle(ledgerPath) {
           if (stopped || g.stopped) {
             g.stopped = true;
             g.stop_reason = g.stop_reason ?? stopReason;
+            markGlobalHardStop(fresh, "gemini_live", g.stop_reason);
           }
           fresh.entries.push({
             ts: new Date().toISOString(),
@@ -627,8 +884,12 @@ export function createPersistentLedgerHandle(ledgerPath) {
     getState() {
       return loadLedgerFile(resolved);
     },
+    getGlobalHardStop() {
+      return resolveGlobalHardStop(loadLedgerFile(resolved));
+    },
     isOpenAiTrialVerified() {
       const fresh = loadLedgerFile(resolved);
+      if (resolveGlobalHardStop(fresh).stopped) return false;
       return Boolean(
         fresh.openai_realtime.trial_call?.completed &&
         fresh.openai_realtime.trial_call?.verified,
@@ -636,6 +897,7 @@ export function createPersistentLedgerHandle(ledgerPath) {
     },
     createGoogleSharedLedger({ capUsd = null } = {}) {
       const fresh = loadLedgerFile(resolved);
+      const globalStop = resolveGlobalHardStop(fresh);
       const g = fresh.google_shared;
       if (
         capUsd !== null &&
@@ -657,7 +919,10 @@ export function createPersistentLedgerHandle(ledgerPath) {
         priorMapsRequestCount: g.maps_request_count,
         persistentAdapter: googlePersistentAdapter,
       });
-      if (g.stopped) {
+      if (globalStop.stopped) {
+        ledger.stopped = true;
+        ledger.stopReason = globalStop.reason;
+      } else if (g.stopped) {
         ledger.stopped = true;
         ledger.stopReason = g.stop_reason ?? "google_ledger_previously_stopped";
       }
@@ -688,6 +953,7 @@ export function createPersistentLedgerHandle(ledgerPath) {
       }
 
       const fresh = loadLedgerFile(resolved);
+      const globalStop = resolveGlobalHardStop(fresh);
       const secretVersion =
         provider === "openai_realtime" &&
         openaiSecretVersion !== null &&
@@ -740,7 +1006,10 @@ export function createPersistentLedgerHandle(ledgerPath) {
         secretVersion,
         persistentAdapter: meterPersistentAdapter,
       });
-      if (section.stopped) {
+      if (globalStop.stopped) {
+        meter.stopped = true;
+        meter.stopReason = globalStop.reason;
+      } else if (section.stopped) {
         meter.stopped = true;
         meter.stopReason =
           section.stop_reason ??

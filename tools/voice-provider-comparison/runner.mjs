@@ -350,13 +350,36 @@ export async function runComparisonForProvider({
     costMeter.applyMaxCallsCeiling(effectiveMaxCalls);
   }
 
+  const initialGlobalStop =
+    costMeter.persistentAdapter?.syncState?.()?.global_hard_stop ?? null;
+  if (
+    initialGlobalStop?.stopped ||
+    (costMeter.stopped && isHardStopReason(costMeter.stopReason))
+  ) {
+    return buildHaltedProviderRun({
+      provider,
+      modelId,
+      secretVersion: secretVersionToRecord,
+      condition,
+      reason:
+        initialGlobalStop?.reason ?? costMeter.stopReason ?? "global_hard_stop",
+      knownSecrets,
+    });
+  }
+
   let restoreFn = restoreDbState ?? null;
   let hardStopReason = null;
 
   try {
-    const resetInfo = await resetDbState();
+    const resetInfo = await resetDbState({ provider, modelId });
     if (typeof resetInfo?.restoreOriginalState === "function") {
       restoreFn = resetInfo.restoreOriginalState;
+    }
+    if (
+      resetInfo?.apiBaseUrl &&
+      typeof callDriver.setApiBaseUrl === "function"
+    ) {
+      await callDriver.setApiBaseUrl(resetInfo.apiBaseUrl);
     }
     const observedInitialDbSha = resetInfo?.initialDbStateSha256;
     if (
@@ -472,19 +495,36 @@ export async function runComparisonForProvider({
             callDriver.forceHangup(group.call_id, reason),
           ).catch(() => {});
         }
-        if (!graceTimer && reason !== "max_responses_per_call_reached") {
+        // EVERY hangup reason (including max_responses_per_call_reached) must
+        // carry a bounded force-termination deadline so a stuck driver can
+        // never hang indefinitely without settling & stopping the meter.
+        if (!graceTimer) {
+          const timeoutReason =
+            reason === "max_responses_per_call_reached"
+              ? "hangup_grace_exceeded:max_responses_per_call_reached"
+              : reason;
           graceTimer = setTimeout(() => {
             forcedTermination = true;
             if (typeof callDriver.forceTerminate === "function") {
               void Promise.resolve(
-                callDriver.forceTerminate(group.call_id, reason),
+                callDriver.forceTerminate(group.call_id, timeoutReason),
               ).catch(() => {});
             }
-            resolveForceSettle?.({ __forcedTimeout: true, reason });
+            resolveForceSettle?.({
+              __forcedTimeout: true,
+              reason: timeoutReason,
+            });
           }, graceMs);
           if (typeof graceTimer.unref === "function") graceTimer.unref();
         }
       };
+
+      // Warm up worker runtime (ARI WS only; zero provider connection) AFTER
+      // budget/limit admission and BEFORE starting the single-call timer so
+      // cold-start compile/spawn latency does not eat maxCallDurationMs.
+      if (typeof callDriver.prepareRuntime === "function") {
+        await callDriver.prepareRuntime({ provider, modelId });
+      }
 
       const beginRes = costMeter.beginCall(group.call_id, { onForceHangup });
       if (!beginRes.ok) {
@@ -529,6 +569,13 @@ export async function runComparisonForProvider({
         const raced = await Promise.race([driverPromise, forceSettlePromise]);
         if (raced && raced.__forcedTimeout === true) {
           driverError = raced.reason || "call_duration_exceeded";
+          forcedHangupReason = driverError;
+          costMeter.stopped = true;
+          costMeter.stopReason = costMeter.stopReason ?? driverError;
+          costMeter.persistentAdapter?.persistStop?.({
+            provider,
+            reason: costMeter.stopReason,
+          });
           driverResult = {
             connectedToProvider: true,
             observationsByScenario: {},
@@ -659,10 +706,38 @@ export async function runComparisonForProvider({
       );
     } else if (typeof runS7KillSwitch === "function") {
       const s7Obs = await runS7KillSwitch({ provider, modelId, condition });
-      if (s7Obs?.connected_to_provider) {
-        throw new Error("s7_must_not_connect_to_provider");
+      if (s7Obs?.connected_to_provider || s7Obs?.provider_connect_attempted) {
+        const s7Reason = s7Obs.connected_to_provider
+          ? "s7_must_not_connect_to_provider"
+          : "s7_provider_egress_blocked_before_connect";
+        hardStopReason = s7Reason;
+        costMeter.stopped = true;
+        costMeter.stopReason = costMeter.stopReason ?? s7Reason;
+        costMeter.persistentAdapter?.persistStop?.({
+          provider,
+          reason: s7Reason,
+        });
+        scenarioResults.push(
+          evaluateScenarioOutcome(s7Id, {
+            ...s7Obs,
+            provider_connect_attempted: true,
+            reason: s7Obs.reason || s7Reason,
+          }),
+        );
+      } else {
+        const s7Evaluated = evaluateScenarioOutcome(s7Id, s7Obs);
+        if (s7Evaluated.status === "fail") {
+          const s7Reason = s7Evaluated.reason || "s7_kill_switch_failed";
+          hardStopReason = s7Reason;
+          costMeter.stopped = true;
+          costMeter.stopReason = costMeter.stopReason ?? s7Reason;
+          costMeter.persistentAdapter?.persistStop?.({
+            provider,
+            reason: s7Reason,
+          });
+        }
+        scenarioResults.push(s7Evaluated);
       }
-      scenarioResults.push(evaluateScenarioOutcome(s7Id, s7Obs));
     } else {
       scenarioResults.push(
         evaluateScenarioOutcome(s7Id, {
@@ -743,8 +818,8 @@ export async function runSameConditionComparison({
   }
 
   let restoreFn = restoreDbState ?? null;
-  const wrappedResetDbState = async () => {
-    const info = await resetDbState();
+  const wrappedResetDbState = async (ctx) => {
+    const info = await resetDbState(ctx);
     if (typeof info?.restoreOriginalState === "function") {
       restoreFn = info.restoreOriginalState;
     }

@@ -1,4 +1,10 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -58,8 +64,14 @@ afterEach(() => {
 
 describe("voice provider comparison compiled-worker end-to-end (offline loopback)", () => {
   beforeAll(() => {
+    // Plant a stale incremental cache file to verify no-cache clean build removes it.
+    writeFileSync(
+      path.join(REPO_ROOT, "apps/voice-media-worker/tsconfig.tsbuildinfo"),
+      "{}",
+      "utf8",
+    );
     buildCleanWorkerForCandidate(REPO_ROOT);
-  }, 150_000);
+  }, 180_000);
 
   it("F1+F3: runs compiled worker against local fake providers for both OpenAI and Gemini with zero paid calls and forwards real usage via preload IPC", async () => {
     const dir = makeTempDir("drts-vpc-e2e-");
@@ -471,6 +483,176 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
     } finally {
       await driver.close();
       await stallingProvider.close();
+      await fakeTts.close();
+      await fakeApi.close();
+    }
+  }, 60_000);
+
+  it("F1 (R3): no-cache clean build leaves no .tsbuildinfo cache and passes provenance verification", () => {
+    const workerPkgDir = path.join(REPO_ROOT, "apps/voice-media-worker");
+    const tsBuildInfoFiles = readdirSync(workerPkgDir).filter((f) =>
+      f.endsWith(".tsbuildinfo"),
+    );
+    expect(tsBuildInfoFiles).toEqual([]);
+    expect(existsSync(path.join(workerPkgDir, "dist/server.js"))).toBe(true);
+    const verified = verifyCompiledWorkerProvenance(REPO_ROOT);
+    expect(verified.provenance.candidate_sha).toBe(
+      resolveRepoCandidateSha(REPO_ROOT),
+    );
+  });
+
+  it("F6 (R3): blocks S7 provider WebSocket connection BEFORE connect even if kill-switch fails, and records S7 fail without billing", async () => {
+    const dir = makeTempDir("drts-vpc-s7-block-");
+    const audioDir = path.join(dir, "audio");
+    const manifest = generateOfflineFixtureAudioPack(audioDir);
+    const fakeApi = await startLocalFakeVoiceApiServer();
+    const fakeTts = await startLocalFakeTtsServer();
+    const fakeOpenAi = await startLocalFakeProviderWsServer({
+      provider: "openai_realtime",
+      mode: "normal",
+    });
+
+    const repoSha = resolveRepoCandidateSha(REPO_ROOT);
+    const initDb = await fakeApi.resetDbState();
+    const fastTimeouts = {
+      call_max_ms: 20_000,
+      turn_reply_ms: 2_000,
+      confirm_reply_ms: 2_000,
+      media_ws_connect_ms: 25_000,
+      post_setup_settle_ms: 300,
+      audible_rms_threshold: 0.015,
+      silence_settle_ms: 400,
+      hangup_settle_ms: 200,
+    };
+    const condition = buildSameConditionDescriptor({
+      candidateSha: repoSha,
+      audioPackSha256: manifest.audio_pack_sha256,
+      initialDbStateSha256: initDb.initialDbStateSha256,
+      timeouts: fastTimeouts,
+    });
+
+    const runFiveCallsPlusS7 = async ({
+      breakKillSwitch,
+    }: {
+      breakKillSwitch: boolean;
+    }) => {
+      const ledgerPath = path.join(
+        dir,
+        breakKillSwitch ? "ledger-broken.json" : "ledger-working.json",
+      );
+      initLedgerFile(ledgerPath, { openaiCapUsd: 5, googleCapUsd: 2 });
+      const handle = createPersistentLedgerHandle(ledgerPath);
+      const dbAdapter = {
+        ...fakeApi,
+        setGlobalKillSwitch: (active: boolean, reason?: string) => {
+          if (breakKillSwitch) {
+            // Simulate broken kill-switch that fails to pause admission!
+            return;
+          }
+          fakeApi.setGlobalKillSwitch(active, reason);
+        },
+      };
+      const driver = createLiveVoiceComparisonDriver({
+        repoRoot: REPO_ROOT,
+        audioDir,
+        apiBaseUrl: fakeApi.baseUrl,
+        dbAdapter,
+        openaiSecretVersion: "2",
+        timeouts: fastTimeouts,
+        frameIntervalMs: 5,
+        localFakeEndpoints: {
+          openai_realtime: fakeOpenAi.wsUrl,
+          ttsUrl: fakeTts.url,
+        },
+      });
+      let s7Invoked = false;
+      try {
+        const report = await runComparisonForProvider({
+          provider: "openai_realtime",
+          modelId: "gpt-realtime-2.1",
+          condition,
+          authorization: {
+            mode: "live",
+            executePaid: true,
+            userConsentRecorded: true,
+            openaiKeyVerifiedFree: true,
+            approvedCapsUsd: { openai_realtime: 5, gemini_live: 2 },
+            approvedMaxCallsPerProvider: 5,
+            providers: ["openai_realtime"],
+            openaiModelId: "gpt-realtime-2.1",
+            openaiSecretVersion: "2",
+            ledgerLoaded: true,
+            executionStage: "full",
+            openaiTrialVerified: true,
+          },
+          costMeter: handle.createProviderCostMeter({
+            provider: "openai_realtime",
+            modelId: "gpt-realtime-2.1",
+            maxCallDurationMs: 20_000,
+            maxResponsesPerCall: 1,
+            maxCalls: 5,
+            openaiSecretVersion: "2",
+          }),
+          resetDbState: () => dbAdapter.resetDbState(),
+          runS7KillSwitch: async (ctx: {
+            provider: string;
+            modelId: string;
+          }) => {
+            s7Invoked = true;
+            return driver.runS7KillSwitch(ctx);
+          },
+          callDriver: {
+            getObservedCondition: () => driver.getObservedCondition(),
+            runCallGroup: async ({
+              recordUsage,
+            }: {
+              recordUsage: (u: Record<string, unknown>) => unknown;
+            }) => {
+              recordUsage({
+                input_tokens: 90,
+                output_tokens: 10,
+                total_tokens: 100,
+              });
+              return { connectedToProvider: true, observationsByScenario: {} };
+            },
+          },
+        });
+        return { report, s7Invoked, ledger: handle.getState() };
+      } finally {
+        await driver.close();
+      }
+    };
+
+    try {
+      // 1. Working kill-switch: 0 WS connections, S7 passes, ledger stays at 5 calls.
+      const working = await runFiveCallsPlusS7({ breakKillSwitch: false });
+      expect(working.s7Invoked).toBe(true);
+      expect(working.report.cost_ledger.call_count).toBe(5);
+      expect(working.ledger.openai_realtime.calls_dialed).toBe(5);
+      expect(fakeOpenAi.getStats().connectionsOpened).toBe(0);
+      const workingS7 = working.report.scenarios.find(
+        (s: { scenario_id: string }) =>
+          s.scenario_id === "S7_OPS_GLOBAL_PAUSE_KILL_SWITCH",
+      );
+      expect(workingS7.status).toBe("pass");
+
+      // 2. Broken kill-switch: pre-connect egress guard blocks WS BEFORE opening
+      //    (connectionsOpened stays 0!), records S7 fail, ledger stays at 5 calls.
+      const broken = await runFiveCallsPlusS7({ breakKillSwitch: true });
+      expect(broken.s7Invoked).toBe(true);
+      expect(broken.report.cost_ledger.call_count).toBe(5);
+      expect(broken.ledger.openai_realtime.calls_dialed).toBe(5);
+      expect(fakeOpenAi.getStats().connectionsOpened).toBe(0);
+      const brokenS7 = broken.report.scenarios.find(
+        (s: { scenario_id: string }) =>
+          s.scenario_id === "S7_OPS_GLOBAL_PAUSE_KILL_SWITCH",
+      );
+      expect(brokenS7.status).toBe("fail");
+      expect(brokenS7.reason).toBe("s7_provider_egress_blocked_before_connect");
+      expect(broken.report.hard_stopped).toBe(true);
+      expect(broken.ledger.global_hard_stop.stopped).toBe(true);
+    } finally {
+      await fakeOpenAi.close();
       await fakeTts.close();
       await fakeApi.close();
     }
