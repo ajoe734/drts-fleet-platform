@@ -69,8 +69,16 @@ function mount(page: ReactElement) {
     </AppRouterContext.Provider>,
   );
 }
-const click = (name: string) =>
-  fireEvent.click(screen.getByRole("button", { name }));
+async function click(name: string) {
+  const button = await waitFor(() => {
+    const target = screen.getByRole("button", { name });
+    expect(target).toHaveProperty("disabled", false);
+    return target;
+  });
+  await act(async () => {
+    fireEvent.click(button);
+  });
+}
 
 beforeEach(() => {
   localStorage.clear();
@@ -104,23 +112,22 @@ describe("explicit demo journey through actual page clients and browser transpor
     expect(isDemoMode()).toBe(false);
     let page = mount(<DemoPage />);
     expect(screen.getByText(/使用虛構帳號、示範地點與示意卡/)).toBeTruthy();
-    click("開始／繼續示範");
+    await click("開始／繼續示範");
     expect(isDemoMode()).toBe(true);
     expect(push).toHaveBeenLastCalledWith("/login");
 
     page.unmount();
     page = mount(<LoginPage />);
-    await screen.findByRole("button", { name: "手機號碼登入" });
-    click("手機號碼登入");
+    await click("手機號碼登入");
     fireEvent.change(screen.getByLabelText("請輸入您的手機號碼"), {
       target: { value: "0900000000" },
     });
-    click("取得驗證碼");
+    await click("取得驗證碼");
     await screen.findByRole("group", { name: "6 位數驗證碼" });
     fireEvent.change(screen.getByRole("textbox", { name: "6 位數驗證碼 1" }), {
       target: { value: "123456" },
     });
-    click("驗證");
+    await click("驗證");
     await screen.findByText("歡迎加入，請同意服務條款");
     expect(screen.getByText(/這是示範同意步驟/)).toBeTruthy();
     expect(
@@ -129,13 +136,13 @@ describe("explicit demo journey through actual page clients and browser transpor
     expect(
       screen.getByRole("link", { name: "隱私權政策" }).getAttribute("href"),
     ).toBe("/demo/privacy");
-    await waitFor(() =>
-      expect((screen.getByRole("checkbox") as HTMLInputElement).disabled).toBe(
-        false,
-      ),
-    );
-    fireEvent.click(screen.getByRole("checkbox"));
-    click("繼續");
+    const consent = await waitFor(() => {
+      const input = screen.getByRole("checkbox");
+      expect(input).toHaveProperty("disabled", false);
+      return input;
+    });
+    fireEvent.click(consent);
+    await click("繼續");
     await waitFor(() => expect(push).toHaveBeenLastCalledWith("/"));
     expect(getDemoState()).toMatchObject({
       loggedIn: true,
@@ -149,23 +156,8 @@ describe("explicit demo journey through actual page clients and browser transpor
 
     page.unmount();
     page = mount(<PaymentMethodsPage />);
-    await waitFor(() =>
-      expect(
-        (
-          screen.getByRole("button", {
-            name: "新增信用卡",
-          }) as HTMLButtonElement
-        ).disabled,
-      ).toBe(false),
-    );
-    click("新增信用卡");
-    await waitFor(() =>
-      expect(
-        (screen.getByRole("button", { name: "綁定卡片" }) as HTMLButtonElement)
-          .disabled,
-      ).toBe(false),
-    );
-    click("綁定卡片");
+    await click("新增信用卡");
+    await click("綁定卡片");
     await waitFor(() => expect(getDemoState()?.paymentMethods).toHaveLength(1));
     const method = getDemoState()!.paymentMethods[0]!;
     const cardLabel = `${method.cardType} •••• ${method.last4}`;
@@ -178,10 +170,11 @@ describe("explicit demo journey through actual page clients and browser transpor
 
     page.unmount();
     page = mount(await Home());
-    await screen.findByRole("button", { name: "我已閱讀並同意" });
-    click("我已閱讀並同意");
-    await screen.findByRole("combobox", { name: "示範上車地點" });
-    fireEvent.change(screen.getByRole("combobox", { name: "示範上車地點" }), {
+    await click("我已閱讀並同意");
+    const pickup = await screen.findByRole("combobox", {
+      name: "示範上車地點",
+    });
+    fireEvent.change(pickup, {
       target: { value: "demo-central" },
     });
     fireEvent.change(screen.getByRole("combobox", { name: "示範下車地點" }), {
@@ -190,18 +183,12 @@ describe("explicit demo journey through actual page clients and browser transpor
     fireEvent.change(screen.getByLabelText("預約時間"), {
       target: { value: "2099-10-13T12:00" },
     });
-    click("試算車資");
+    await click("試算車資");
     await screen.findByRole("dialog", { name: "確認叫車" });
     expect(screen.getByText("示意起點：台北中央廣場")).toBeTruthy();
     expect(screen.getByText("示意目的地：信義展示中心")).toBeTruthy();
     fireEvent.click(screen.getByLabelText("我已確認費用與優惠說明"));
-    await waitFor(() =>
-      expect(
-        (screen.getByRole("button", { name: "確認叫車" }) as HTMLButtonElement)
-          .disabled,
-      ).toBe(false),
-    );
-    click("確認叫車");
+    await click("確認叫車");
     await waitFor(() => expect(getDemoState()?.rides).toHaveLength(1));
     const ride = getDemoState()!.rides[0]!;
     await waitFor(() =>
