@@ -87,6 +87,11 @@ def run(directory, caller):
                 reported = port.heard
                 report(event="return", frames=reported)
             order = command() or ("abort" if time.monotonic() > deadline else None)
+            if order == "say-after-ack":
+                # The initial 450 Hz clip ends while AI still owns the call.
+                # This 700 Hz marker is only released after the committed transfer.
+                port.first.extend([tone(700)] * 75)
+                order = None
         hang_up(endpoint, call)
         wait(endpoint, lambda: call.ended, "disconnect", 5)
         write_wav(directory / "ua-return.wav", b"".join(port.received))
