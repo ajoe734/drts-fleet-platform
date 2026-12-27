@@ -586,9 +586,7 @@ export default async function HomePage({
                             </td>
                             <td className="mono-cell">
                               {order.scheduledAt
-                                ? order.scheduledAt
-                                    .slice(5, 16)
-                                    .replace("T", " ")
+                                ? formatDateTime(order.scheduledAt).slice(5)
                                 : "—"}
                             </td>
                             <td className="mono-cell muted">

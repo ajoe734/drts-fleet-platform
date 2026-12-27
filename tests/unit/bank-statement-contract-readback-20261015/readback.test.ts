@@ -790,7 +790,7 @@ describe("R16 bank home: unknown sources, complete counts and SLA wording", () =
     expect(outage.text).toContain("could not be loaded");
   });
 
-  it("shows the order number and flight of a snake_case order, and counts every upcoming order", async () => {
+  it("shows the order number, flight and Taipei pickup time of a snake_case order, and counts every upcoming order", async () => {
     const home = await readHome({
       orders: Array.from({ length: 8 }, (_, index) => homeOrder(index)),
     });
@@ -800,7 +800,7 @@ describe("R16 bank home: unknown sources, complete counts and SLA wording", () =
       "BK-0",
       "Outbound",
       "BR198 · T2",
-      "10-20 03:00",
+      "10/20 11:00",
     ]);
   });
 
