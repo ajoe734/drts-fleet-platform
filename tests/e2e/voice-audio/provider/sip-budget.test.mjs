@@ -392,8 +392,72 @@ test("OpenAI R05 plus R03 plus independent readonly probe requires 9 sessions an
 });
 
 test("SIP_BUDGET_SPEC pins limits, runtime bounds, protocol limits, and marks ARI loopback and DEV-5 non-transferable", () => {
-  assert.equal(SIP_BUDGET_SPEC.version, 3);
-  assert.equal(SIP_BUDGET_SPEC.specId, "voice-sip-budget-v3");
+  assert.equal(SIP_BUDGET_SPEC.version, 4);
+  assert.equal(SIP_BUDGET_SPEC.specId, "voice-sip-budget-v4");
+  assert.equal(
+    SIP_BUDGET_SPEC.providerOutputPolicy.workerTruncatesProviderOutput,
+    false,
+  );
+  assert.equal(
+    SIP_BUDGET_SPEC.providerOutputPolicy.callbackBoundAllowed,
+    false,
+  );
+  assert.equal(
+    SIP_BUDGET_SPEC.providerOutputPolicy.requirePerConnectionPlanProof,
+    true,
+  );
+  assert.equal(
+    SIP_BUDGET_SPEC.providerOutputPolicy.maxVerifiedSecondsPerConnection,
+    600,
+  );
+  assert.equal(
+    SIP_BUDGET_SPEC.providerOutputPolicy.specFloorOutputSecondsPerUnit,
+    60,
+  );
+  const formats = SIP_BUDGET_SPEC.providerOutputPolicy.formatsByProviderAndRole;
+  for (const role of [
+    "conversation",
+    "reconnect",
+    "confirmation_or_transcription",
+    "recording_consent",
+    "probe",
+  ]) {
+    assert.equal(formats.gemini_live[role].formatId, "gemini_pcm16_24000");
+    assert.equal(
+      formats.gemini_live[role].wireMimeType,
+      "audio/pcm;rate=24000",
+    );
+    assert.equal(formats.gemini_live[role].bytesPerSecond, 48000);
+    assert.equal(formats.gemini_live[role].bytesPerSample, 2);
+    assert.equal(formats.gemini_live[role].producesAudioOutput, true);
+  }
+  for (const role of [
+    "conversation",
+    "reconnect",
+    "recording_consent",
+    "probe",
+  ]) {
+    assert.equal(
+      formats.openai_realtime[role].formatId,
+      "openai_g711_ulaw_8000",
+    );
+    assert.equal(formats.openai_realtime[role].wireMimeType, "audio/pcmu");
+    assert.equal(formats.openai_realtime[role].bytesPerSecond, 8000);
+    assert.equal(formats.openai_realtime[role].bytesPerSample, 1);
+    assert.equal(formats.openai_realtime[role].producesAudioOutput, true);
+  }
+  assert.equal(
+    formats.openai_realtime.confirmation_or_transcription.formatId,
+    "openai_transcription_only",
+  );
+  assert.equal(
+    formats.openai_realtime.confirmation_or_transcription.bytesPerSecond,
+    0,
+  );
+  assert.equal(
+    formats.openai_realtime.confirmation_or_transcription.producesAudioOutput,
+    false,
+  );
   assert.match(SIP_BUDGET_SPEC.audioManifestSha256, /^[a-f0-9]{64}$/u);
   assert.deepEqual(SIP_BUDGET_SPEC.computeEnvelopeFloors, {
     jobMaxSeconds: 900,

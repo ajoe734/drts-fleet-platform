@@ -31,6 +31,7 @@ import {
   pricingSha256,
 } from "./preflight.mjs";
 import {
+  SIP_BUDGET_SPEC,
   inspectSipCase,
   inspectSipWithReadonlyProbe,
   preflightSipBudget as preflightSipBudgetWith,
@@ -498,33 +499,75 @@ function defaultCasePlan(caseId, provider, overrides = {}) {
 }
 
 function estimateForPlan(executionPlan) {
+  const formatTable =
+    SIP_BUDGET_SPEC.providerOutputPolicy.formatsByProviderAndRole[
+      executionPlan.provider
+    ] ?? {};
+  const connByKey = new Map();
+  for (const conn of executionPlan.providerOutput?.connections ?? []) {
+    connByKey.set(`${conn.kind}:${conn.caseId}:${conn.sessionIndex}`, conn);
+  }
+  const outputPerUnitFromConn = (
+    kind,
+    caseId,
+    i,
+    role,
+    durationSeconds,
+    fallback,
+  ) => {
+    const conn = connByKey.get(`${kind}:${caseId}:${i}`);
+    const spec = formatTable[role];
+    if (!conn || !spec || conn.format !== spec.formatId) return fallback;
+    if (!spec.producesAudioOutput) return Math.max(BASE_AUDIO_OUT, 60);
+    const bytes = conn.chunkBytes * conn.chunkCount;
+    const verifiedSec = Math.ceil(bytes / spec.bytesPerSecond);
+    const units =
+      durationSeconds / EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds;
+    return Math.max(BASE_AUDIO_OUT, 60, Math.ceil(verifiedSec / units));
+  };
   const sessions = [];
   let ttsCharsTotal = 0;
   let extraQuotaUsdMicros = 0;
   for (const entry of executionPlan.cases) {
-    for (const durationSeconds of entry.sessionDurationsSeconds) {
+    entry.sessionDurationsSeconds.forEach((durationSeconds, i) => {
+      const role = entry.sessionPlans?.[i]?.role ?? "conversation";
       sessions.push({
         durationSeconds,
         audioInputMaxSecondsPerUnit: Math.max(
           entry.audioInputMaxSecondsPerUnit,
           EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
         ),
-        audioOutputMaxSecondsPerUnit: entry.audioOutputMaxSecondsPerUnit,
+        audioOutputMaxSecondsPerUnit: outputPerUnitFromConn(
+          "session",
+          entry.caseId,
+          i,
+          role,
+          durationSeconds,
+          entry.audioOutputMaxSecondsPerUnit,
+        ),
         maxContextTextTokensPerSession: entry.maxContextTextTokensPerSession,
       });
-    }
+    });
     ttsCharsTotal += entry.ttsChars;
     extraQuotaUsdMicros += entry.geoQuotaUsdMicros;
   }
   if (executionPlan.readonlyProbe.mode === "separate_probe") {
     for (let i = 0; i < executionPlan.readonlyProbe.sessions; i += 1) {
+      const dur = executionPlan.readonlyProbe.durationSeconds;
       sessions.push({
-        durationSeconds: executionPlan.readonlyProbe.durationSeconds,
+        durationSeconds: dur,
         audioInputMaxSecondsPerUnit: Math.max(
           BASE_AUDIO_IN,
           EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
         ),
-        audioOutputMaxSecondsPerUnit: BASE_AUDIO_OUT,
+        audioOutputMaxSecondsPerUnit: outputPerUnitFromConn(
+          "probe",
+          "VA-L02",
+          i,
+          "probe",
+          dur,
+          BASE_AUDIO_OUT,
+        ),
         maxContextTextTokensPerSession: BASE_TEXT_TOKENS,
       });
     }
@@ -545,11 +588,30 @@ function estimateForPlan(executionPlan) {
   };
 }
 
-function outputConnection(provider, kind, caseId, sessionIndex, sec) {
-  const format =
-    provider === "gemini_live" ? "gemini_pcm16_24000" : "openai_pcm16_24000";
-  const chunkBytes = 960;
-  const chunkCount = Math.round((sec * 48000) / chunkBytes);
+const EMPTY_SHA256 = createHash("sha256").digest("hex");
+
+function outputConnection(provider, kind, caseId, sessionIndex, role, sec) {
+  if (
+    provider === "openai_realtime" &&
+    role === "confirmation_or_transcription"
+  ) {
+    return {
+      kind,
+      caseId,
+      sessionIndex,
+      role,
+      format: "openai_transcription_only",
+      chunkBytes: 0,
+      chunkCount: 0,
+      fillByte: 0,
+      sha256: EMPTY_SHA256,
+    };
+  }
+  const isOpenAi = provider === "openai_realtime";
+  const format = isOpenAi ? "openai_g711_ulaw_8000" : "gemini_pcm16_24000";
+  const chunkBytes = isOpenAi ? 160 : 960;
+  const bytesPerSecond = isOpenAi ? 8000 : 48000;
+  const chunkCount = Math.round((sec * bytesPerSecond) / chunkBytes);
   const hash = createHash("sha256");
   const chunk = Buffer.alloc(chunkBytes, 1);
   for (let i = 0; i < chunkCount; i += 1) hash.update(chunk);
@@ -557,6 +619,7 @@ function outputConnection(provider, kind, caseId, sessionIndex, sec) {
     kind,
     caseId,
     sessionIndex,
+    role,
     format,
     chunkBytes,
     chunkCount,
@@ -565,22 +628,28 @@ function outputConnection(provider, kind, caseId, sessionIndex, sec) {
   };
 }
 function defaultOutputConnections(provider, cases, probeN, mode, sec) {
-  const at = (kind, caseId, i) =>
+  const at = (kind, caseId, i, role, defaultSec) =>
     outputConnection(
       provider,
       kind,
       caseId,
       i,
-      typeof sec === "function" ? sec(kind, caseId, i) : sec,
+      role,
+      typeof sec === "function"
+        ? sec(kind, caseId, i, role, defaultSec)
+        : (sec ?? defaultSec),
     );
   const out = [];
   for (const c of cases) {
-    c.sessionDurationsSeconds.forEach((_, i) =>
-      out.push(at("session", c.caseId, i)),
-    );
+    c.sessionDurationsSeconds.forEach((dur, i) => {
+      const role = c.sessionPlans?.[i]?.role ?? "conversation";
+      out.push(at("session", c.caseId, i, role, dur));
+    });
   }
   if (mode === "separate_probe") {
-    for (let i = 0; i < probeN; i += 1) out.push(at("probe", "VA-L02", i));
+    for (let i = 0; i < probeN; i += 1) {
+      out.push(at("probe", "VA-L02", i, "probe", 60));
+    }
   }
   return out;
 }
@@ -598,7 +667,7 @@ function sipControlFixture(
     receiptChanges = {},
     workerEnv,
     otherStages = OTHER_STAGES,
-    outputSeconds = 60,
+    outputSeconds,
     outputConnections,
   } = {},
 ) {
@@ -2915,111 +2984,653 @@ test("provider output is priced at the whole session: a 30 s per-unit claim is r
 const outDeps = () =>
   REAL_RESOLVERS ? {} : { workerResolvers: STAND_IN_RESOLVERS };
 
-test("SIP output without a plan-bound, regenerated output proof is refused", () => {
-  const p = PINNED_PRICED_PROFILES[0];
-  const f = prepareFor(p, ["VA-R03"], 5 * USD);
-  const good = sipControlFixture(f, { readonlyProbe: "none" }).executionPlan
-    .providerOutput.connections;
-  assert.ok(good.length >= 1);
-  const run = (conns, extra = {}) => {
+test("SIP output without a plan-bound, role- and format-matched regenerated output proof is refused", () => {
+  for (const p of PINNED_PRICED_PROFILES) {
+    const f = prepareFor(p, ["VA-R03"], 5 * USD);
+    const good = sipControlFixture(f, { readonlyProbe: "none" }).executionPlan
+      .providerOutput.connections;
+    assert.ok(good.length >= 1);
+    const run = (conns, extra = {}) => {
+      const s = sipControlFixture(f, {
+        readonlyProbe: "none",
+        outputConnections: conns,
+        ...extra,
+      });
+      return preflightSipBudgetWith(f.request, f.control, s, outDeps());
+    };
+    assert.equal(run(good).ok, true, p.provider);
+    const refused = (conns, label) => {
+      const r = run(conns);
+      assert.equal(r.ok, false, `${p.provider} ${label}`);
+      assert.equal(
+        r.reason,
+        "sip_provider_output_unbounded",
+        `${p.provider} ${label}`,
+      );
+      assert.equal(r.liveAuthorized, false, `${p.provider} ${label}`);
+    };
+    refused([], "no proof");
+    refused([...good, ...good], "duplicate connection");
+    refused([...good, { ...good[0], sessionIndex: 15 }], "unpriced index");
+    refused([{ ...good[0], caseId: "VA-R04" }, ...good.slice(1)], "wrong case");
+    refused(
+      [{ ...good[0], role: "reconnect" }, ...good.slice(1)],
+      "wrong role",
+    );
+    refused(
+      [{ ...good[0], sha256: "0".repeat(64) }, ...good.slice(1)],
+      "digest mismatch",
+    );
+    refused(
+      [{ ...good[0], chunkCount: good[0].chunkCount + 1 }, ...good.slice(1)],
+      "bytes mismatch",
+    );
+    refused(
+      [{ ...good[0], fillByte: 2 }, ...good.slice(1)],
+      "content mismatch",
+    );
+    refused(
+      [{ ...good[0], format: "openai_pcm16_24000" }, ...good.slice(1)],
+      "obsolete openai_pcm16_24000 format",
+    );
+    refused(
+      [
+        {
+          ...good[0],
+          format:
+            p.provider === "gemini_live"
+              ? "openai_g711_ulaw_8000"
+              : "gemini_pcm16_24000",
+        },
+        ...good.slice(1),
+      ],
+      "other model format",
+    );
+    // a stream beyond the bounded range is refused even with a matching digest
+    refused(
+      [
+        outputConnection(p.provider, "session", "VA-R03", 0, good[0].role, 601),
+        ...good.slice(1),
+      ],
+      "oversize 601s",
+    );
+    // a constant callback no longer supplies a bound
     const s = sipControlFixture(f, {
       readonlyProbe: "none",
-      outputConnections: conns,
-      ...extra,
+      outputConnections: [],
     });
-    return preflightSipBudgetWith(f.request, f.control, s, outDeps());
-  };
-  assert.equal(run(good).ok, true);
-  const refused = (conns) => {
-    const r = run(conns);
-    assert.equal(r.ok, false);
-    assert.equal(r.reason, "sip_provider_output_unbounded");
-    assert.equal(r.liveAuthorized, false);
-  };
-  refused([]); // no proof
-  refused([...good, ...good]); // duplicate connection
-  refused([...good, { ...good[0], sessionIndex: 15 }]); // connection not priced
-  refused([{ ...good[0], caseId: "VA-R04" }, ...good.slice(1)]); // wrong case
-  refused([{ ...good[0], sha256: "0".repeat(64) }, ...good.slice(1)]); // digest mismatch
-  refused([
-    { ...good[0], chunkCount: good[0].chunkCount + 1 },
-    ...good.slice(1),
-  ]); // bytes mismatch
-  refused([{ ...good[0], fillByte: 2 }, ...good.slice(1)]); // content mismatch
-  refused([
+    assert.equal(
+      preflightSipBudgetWith(f.request, f.control, s, {
+        ...outDeps(),
+        outputBoundResolver: () => ({
+          verified: true,
+          maxOutputSecondsPerSession: 60,
+        }),
+      }).reason,
+      "sip_provider_output_unbounded",
+      `${p.provider} constant callback ignored`,
+    );
+  }
+});
+
+test("OpenAI confirmation transcription role is separated from audio output connections", () => {
+  const openai = PINNED_PRICED_PROFILES.find(
+    (x) => x.provider === "openai_realtime",
+  );
+  const gemini = PINNED_PRICED_PROFILES.find(
+    (x) => x.provider === "gemini_live",
+  );
+  for (const caseId of ["VA-B01", "VA-R06", "VA-R05"]) {
+    const f = prepareFor(openai, [caseId], 5 * USD);
+    const good = sipControlFixture(f, { readonlyProbe: "none" }).executionPlan
+      .providerOutput.connections;
+    const txIdx = good.findIndex(
+      (c) => c.role === "confirmation_or_transcription",
+    );
+    assert.ok(txIdx >= 0, `${caseId} has transcription connection`);
+    assert.equal(good[txIdx].format, "openai_transcription_only");
+    assert.equal(good[txIdx].chunkBytes, 0);
+    assert.equal(good[txIdx].chunkCount, 0);
+    assert.equal(good[txIdx].sha256, EMPTY_SHA256);
+
+    const runOpenAi = (conns) =>
+      preflightSipBudgetWith(
+        f.request,
+        f.control,
+        sipControlFixture(f, {
+          readonlyProbe: "none",
+          outputConnections: conns,
+        }),
+        outDeps(),
+      );
+    const ok = runOpenAi(good);
+    assert.equal(ok.ok, true, `${caseId} valid transcription-only`);
+    assert.equal(ok.liveAuthorized, false);
+
+    const replaceTx = (patch) => [
+      ...good.slice(0, txIdx),
+      { ...good[txIdx], ...patch },
+      ...good.slice(txIdx + 1),
+    ];
+    for (const bad of [
+      { format: "openai_g711_ulaw_8000" },
+      { format: "openai_pcm16_24000" },
+      { format: "gemini_pcm16_24000" },
+      { chunkBytes: 160, chunkCount: 1 },
+      { chunkCount: 1 },
+      { fillByte: 1 },
+      { sha256: "0".repeat(64) },
+    ]) {
+      const r = runOpenAi(replaceTx(bad));
+      assert.equal(r.ok, false, `${caseId} bad tx ${JSON.stringify(bad)}`);
+      assert.equal(r.reason, "sip_provider_output_unbounded");
+      assert.equal(r.liveAuthorized, false);
+    }
+
+    // openai_transcription_only on a conversation connection is refused.
+    const convIdx = good.findIndex((c) => c.role === "conversation");
+    const badConv = [
+      ...good.slice(0, convIdx),
+      {
+        ...good[convIdx],
+        format: "openai_transcription_only",
+        chunkBytes: 0,
+        chunkCount: 0,
+        fillByte: 0,
+        sha256: EMPTY_SHA256,
+      },
+      ...good.slice(convIdx + 1),
+    ];
+    assert.equal(runOpenAi(badConv).reason, "sip_provider_output_unbounded");
+  }
+
+  // Gemini confirmation_or_transcription must still use gemini_pcm16_24000.
+  const gf = prepareFor(gemini, ["VA-B01"], 5 * USD);
+  const gGood = sipControlFixture(gf, { readonlyProbe: "none" }).executionPlan
+    .providerOutput.connections;
+  const gTxIdx = gGood.findIndex(
+    (c) => c.role === "confirmation_or_transcription",
+  );
+  assert.ok(gTxIdx >= 0);
+  assert.equal(gGood[gTxIdx].format, "gemini_pcm16_24000");
+  const gBad = [
+    ...gGood.slice(0, gTxIdx),
     {
-      ...good[0],
-      format:
-        p.provider === "gemini_live"
-          ? "openai_pcm16_24000"
-          : "gemini_pcm16_24000",
+      ...gGood[gTxIdx],
+      format: "openai_transcription_only",
+      chunkBytes: 0,
+      chunkCount: 0,
+      fillByte: 0,
+      sha256: EMPTY_SHA256,
     },
-    ...good.slice(1),
-  ]); // other model format
-  // a stream beyond the bounded range is refused even with a matching digest
-  refused([
-    outputConnection(p.provider, "session", "VA-R03", 0, 601),
-    ...good.slice(1),
-  ]);
-  // a constant callback no longer supplies a bound
-  const s = sipControlFixture(f, {
-    readonlyProbe: "none",
-    outputConnections: [],
-  });
+    ...gGood.slice(gTxIdx + 1),
+  ];
   assert.equal(
-    preflightSipBudgetWith(f.request, f.control, s, {
-      ...outDeps(),
-      outputBoundResolver: () => ({
-        verified: true,
-        maxOutputSecondsPerSession: 60,
+    preflightSipBudgetWith(
+      gf.request,
+      gf.control,
+      sipControlFixture(gf, {
+        readonlyProbe: "none",
+        outputConnections: gBad,
       }),
-    }).reason,
+      outDeps(),
+    ).reason,
     "sip_provider_output_unbounded",
   );
 });
 
-test("each connection is priced from its own verified output", () => {
-  const p = PINNED_PRICED_PROFILES[0];
-  const f = prepareFor(p, ["VA-R03"], 5 * USD);
-  const at = (sec, ctl = f) =>
-    preflightSipBudgetWith(
-      ctl.request,
-      ctl.control,
-      sipControlFixture(ctl, {
-        readonlyProbe: "none",
-        outputSeconds: sec,
-        caseOverrides: { "VA-R03": { audioOutputMaxSecondsPerUnit: 60 } },
-      }),
-      outDeps(),
-    );
-  assert.equal(at(60).ok, true);
-  // 61 s on a connection exceeds the declared 60 s unit: refused, not clamped.
-  const over = at(61);
-  assert.equal(over.ok, false);
-  assert.equal(over.reason, "budget_unverified");
-  // shorter output never lowers the price below the bound spec floor
-  const low = at(30);
-  assert.equal(low.ok, true);
-  assert.equal(low.projectedUsdMicros, at(60).projectedUsdMicros);
-  const tight = prepareFor(p, ["VA-R03"], at(60).projectedUsdMicros - 1);
-  assert.equal(at(60, tight).ok, false);
-  assert.equal(at(30, tight).ok, false);
-  // declared 61 with a verified 61 s connection is priced at 61, not at 60
-  const wide = (ctl) =>
-    preflightSipBudgetWith(
-      ctl.request,
-      ctl.control,
-      sipControlFixture(ctl, {
-        readonlyProbe: "none",
-        outputSeconds: 61,
-        caseOverrides: { "VA-R03": { audioOutputMaxSecondsPerUnit: 61 } },
-      }),
-      outDeps(),
-    );
-  const w = wide(f);
-  if (w.ok) {
-    assert.ok(w.projectedUsdMicros > at(60).projectedUsdMicros);
+test("OpenAI 8000 B/s G.711 u-law catches 3000x960 byte stream over the US$5 ceiling", () => {
+  const openai = PINNED_PRICED_PROFILES.find(
+    (x) => x.provider === "openai_realtime",
+  );
+  const makeBigConns = (base) => {
+    const chunk = Buffer.alloc(960, 1);
+    const h = createHash("sha256");
+    for (let i = 0; i < 3000; i += 1) h.update(chunk);
+    const digest = h.digest("hex");
+    return base.map((c) => ({
+      ...c,
+      format: "openai_g711_ulaw_8000",
+      chunkBytes: 960,
+      chunkCount: 3000,
+      fillByte: 1,
+      sha256: digest,
+    }));
+  };
+  const f = prepareFor(openai, ["VA-R03"], 5 * USD);
+  const basePlan = sipControlFixture(f, {
+    coveredByControllerApproval: true,
+  });
+  const ok = preflightSipBudgetWith(f.request, f.control, basePlan, outDeps());
+  assert.equal(ok.ok, true);
+  assert.equal(ok.projectedSessions, 6);
+  assert.equal(ok.projectedUsdMicros, 2_136_650);
+  assert.equal(ok.liveAuthorized, false);
+
+  const tight = prepareFor(openai, ["VA-R03"], 2_136_649);
+  const tightRes = preflightSipBudgetWith(
+    tight.request,
+    tight.control,
+    sipControlFixture(tight, { coveredByControllerApproval: true }),
+    outDeps(),
+  );
+  assert.equal(tightRes.ok, false);
+  assert.equal(tightRes.reason, "readonly_probe_over_ceiling");
+  assert.equal(tightRes.liveAuthorized, false);
+
+  // 3000 x 960 bytes under audio/pcmu (8000 B/s) is 360 s/conn (2160 s total).
+  const bigConns = makeBigConns(
+    basePlan.executionPlan.providerOutput.connections,
+  );
+  const underDeclared = preflightSipBudgetWith(
+    f.request,
+    f.control,
+    sipControlFixture(f, {
+      coveredByControllerApproval: true,
+      outputConnections: bigConns,
+      caseOverrides: { "VA-R03": { audioOutputMaxSecondsPerUnit: 60 } },
+    }),
+    outDeps(),
+  );
+  assert.equal(underDeclared.ok, false);
+  assert.equal(underDeclared.reason, "budget_unverified");
+  assert.equal(underDeclared.liveAuthorized, false);
+
+  const overBudget = preflightSipBudgetWith(
+    f.request,
+    f.control,
+    sipControlFixture(f, {
+      coveredByControllerApproval: true,
+      outputConnections: bigConns,
+      caseOverrides: { "VA-R03": { audioOutputMaxSecondsPerUnit: 360 } },
+    }),
+    outDeps(),
+  );
+  assert.equal(overBudget.ok, false);
+  assert.equal(overBudget.reason, "readonly_probe_over_ceiling");
+  assert.equal(overBudget.projectedUsdMicros, 9_336_650);
+  assert.equal(overBudget.shortfallUsdMicros, 4_336_650);
+  assert.equal(overBudget.liveAuthorized, false);
+});
+
+test("each connection is priced from its own verified output for both models (reconnect, L02, B01, R06)", () => {
+  for (const p of PINNED_PRICED_PROFILES) {
+    const isGemini = p.provider === "gemini_live";
+    const f = prepareFor(p, ["VA-R03"], 5 * USD);
+    const at = (sec, ctl = f, probeMode = "none", declaredOut = 60) =>
+      preflightSipBudgetWith(
+        ctl.request,
+        ctl.control,
+        sipControlFixture(ctl, {
+          readonlyProbe: probeMode,
+          coveredByControllerApproval: probeMode === "separate_probe",
+          outputSeconds: sec,
+          caseOverrides: {
+            "VA-R03": { audioOutputMaxSecondsPerUnit: declaredOut },
+          },
+        }),
+        outDeps(),
+      );
+    const base60 = at(60);
+    assert.equal(base60.ok, true, p.provider);
+    assert.equal(base60.projectedSessions, 3);
+    // 61 s on a connection exceeds the declared 60 s unit: refused, not clamped.
+    const over = at(61);
+    assert.equal(over.ok, false, p.provider);
+    assert.equal(over.reason, "budget_unverified", p.provider);
+    // shorter output never lowers the price below the bound spec floor
+    const low = at(30);
+    assert.equal(low.ok, true, p.provider);
+    assert.equal(low.projectedUsdMicros, base60.projectedUsdMicros, p.provider);
+    const tight = prepareFor(p, ["VA-R03"], base60.projectedUsdMicros - 1);
+    assert.equal(at(60, tight).ok, false, p.provider);
+    assert.equal(at(30, tight).ok, false, p.provider);
+    // declared 61 with a verified 61 s connection is priced at 61, not at 60
+    const w = at(61, f, "none", 61);
+    assert.equal(w.ok, true, p.provider);
+    assert.ok(w.projectedUsdMicros > base60.projectedUsdMicros, p.provider);
     const tightW = prepareFor(p, ["VA-R03"], w.projectedUsdMicros - 1);
-    assert.equal(wide(tightW).ok, false);
+    assert.equal(at(61, tightW, "none", 61).ok, false, p.provider);
+
+    // Reconnect-only 61 s bump on VA-R03 sessionIndex=1.
+    const r03Reconnect61 = (ctl, declaredOut) =>
+      preflightSipBudgetWith(
+        ctl.request,
+        ctl.control,
+        sipControlFixture(ctl, {
+          readonlyProbe: "none",
+          outputSeconds: (_kind, _caseId, i) => (i === 1 ? 61 : 60),
+          caseOverrides: {
+            "VA-R03": { audioOutputMaxSecondsPerUnit: declaredOut },
+          },
+        }),
+        outDeps(),
+      );
+    assert.equal(r03Reconnect61(f, 60).reason, "budget_unverified");
+    const recOk = r03Reconnect61(f, 61);
+    assert.equal(recOk.ok, true, `${p.provider} reconnect 61s`);
+    assert.ok(recOk.projectedUsdMicros > base60.projectedUsdMicros);
+    const recTight = prepareFor(p, ["VA-R03"], recOk.projectedUsdMicros - 1);
+    assert.equal(r03Reconnect61(recTight, 61).ok, false);
+
+    // L02 probe-only 61 s bump on VA-R03 + approved VA-L02 (6 connections).
+    const probe60 = at(60, f, "separate_probe", 60);
+    assert.equal(probe60.ok, true, `${p.provider} probe 60s`);
+    assert.equal(probe60.projectedSessions, 6);
+    const probe60Tight = prepareFor(
+      p,
+      ["VA-R03"],
+      probe60.projectedUsdMicros - 1,
+    );
+    assert.equal(at(60, probe60Tight, "separate_probe", 60).ok, false);
+    const probe61 = (ctl) =>
+      preflightSipBudgetWith(
+        ctl.request,
+        ctl.control,
+        sipControlFixture(ctl, {
+          readonlyProbe: "separate_probe",
+          coveredByControllerApproval: true,
+          outputSeconds: (kind, _caseId, i) =>
+            kind === "probe" && i === 2 ? 61 : 60,
+        }),
+        outDeps(),
+      );
+    const p61 = probe61(f);
+    assert.equal(p61.ok, true, `${p.provider} probe 61s`);
+    assert.ok(p61.projectedUsdMicros > probe60.projectedUsdMicros);
+    const p61Tight = prepareFor(p, ["VA-R03"], p61.projectedUsdMicros - 1);
+    assert.equal(probe61(p61Tight).ok, false);
+
+    // VA-B01 single booking receipt with role-matched outputs and 1 micro-USD short.
+    const b01Price = isGemini ? 315_450 : 1_480_250;
+    const b01 = prepareFor(p, ["VA-B01"], b01Price);
+    const b01Ok = preflightSipBudgetWith(
+      b01.request,
+      b01.control,
+      sipControlFixture(b01, { readonlyProbe: "none" }),
+      outDeps(),
+    );
+    assert.equal(b01Ok.ok, true, `${p.provider} B01`);
+    assert.equal(b01Ok.singleBookingReceiptDeduped, true);
+    assert.equal(b01Ok.projectedUsdMicros, b01Price);
+    const b01Short = prepareFor(p, ["VA-B01"], b01Price - 1);
+    assert.equal(
+      preflightSipBudgetWith(
+        b01Short.request,
+        b01Short.control,
+        sipControlFixture(b01Short, { readonlyProbe: "none" }),
+        outDeps(),
+      ).reason,
+      "budget_exhausted",
+    );
+
+    // VA-R06 long sessions [120, 120, 120, 60, 60, 60] (6 conns / 9 units).
+    const r06Price = isGemini ? 559_450 : 3_180_250;
+    const r06 = prepareFor(p, ["VA-R06"], r06Price);
+    const r06Ok = preflightSipBudgetWith(
+      r06.request,
+      r06.control,
+      sipControlFixture(r06, { readonlyProbe: "none" }),
+      outDeps(),
+    );
+    assert.equal(r06Ok.ok, true, `${p.provider} R06 120s`);
+    assert.equal(r06Ok.projectedSessions, 6);
+    assert.equal(r06Ok.projectedUsdMicros, r06Price);
+    const r06Short = prepareFor(p, ["VA-R06"], r06Price - 1);
+    assert.equal(
+      preflightSipBudgetWith(
+        r06Short.request,
+        r06Short.control,
+        sipControlFixture(r06Short, { readonlyProbe: "none" }),
+        outDeps(),
+      ).reason,
+      "budget_exhausted",
+    );
+    // 121 s on a 120 s VA-R06 reconnect needs 61 s/unit (2 units = 122 s >= 121 s).
+    const r06Wide = (ctl, declaredOut) =>
+      preflightSipBudgetWith(
+        ctl.request,
+        ctl.control,
+        sipControlFixture(ctl, {
+          readonlyProbe: "none",
+          outputSeconds: (_kind, _caseId, i, _role, defaultSec) =>
+            i === 1 ? 121 : defaultSec,
+          caseOverrides: {
+            "VA-R06": { audioOutputMaxSecondsPerUnit: declaredOut },
+          },
+        }),
+        outDeps(),
+      );
+    const r06Full = prepareFor(p, ["VA-R06"], 5 * USD);
+    assert.equal(r06Wide(r06Full, 60).reason, "budget_unverified");
+    const r06W = r06Wide(r06Full, 61);
+    assert.equal(r06W.ok, true, `${p.provider} R06 121s reconnect`);
+    assert.ok(r06W.projectedUsdMicros > r06Price);
+    const r06WTight = prepareFor(p, ["VA-R06"], r06W.projectedUsdMicros - 1);
+    assert.equal(r06Wide(r06WTight, 61).ok, false);
   }
 });
+
+if (REAL_RESOLVERS) {
+  test("real Worker duplex factories match plan wire formats and byte counts (offline in-memory transport)", async () => {
+    const { composeNativeVoiceDuplexSessionFactory } =
+      await import("../../../../apps/voice-media-worker/src/dialogue/dialogue-provider-composition.ts");
+    const { NativeVoiceCallRoute } =
+      await import("../../../../apps/voice-media-worker/src/server/native-voice-route.ts");
+    const openai = PINNED_PRICED_PROFILES.find(
+      (x) => x.provider === "openai_realtime",
+    );
+    const gemini = PINNED_PRICED_PROFILES.find(
+      (x) => x.provider === "gemini_live",
+    );
+
+    // 1. OpenAI VA-R03 + approved VA-L02 default connections (6 x 3000 x 160 = 2,880,000 B = 360 s).
+    const of = prepareFor(openai, ["VA-R03"], 5 * USD);
+    const os = sipControlFixture(of, { coveredByControllerApproval: true });
+    const oRes = preflightSipBudgetWith(of.request, of.control, os);
+    assert.equal(oRes.ok, true);
+    assert.equal(oRes.projectedUsdMicros, 2_136_650);
+    const oConns = os.executionPlan.providerOutput.connections;
+    let oBytes = 0;
+    let oWireFmt;
+    for (const kind of ["session", "probe"]) {
+      let d;
+      let w;
+      const make = composeNativeVoiceDuplexSessionFactory({
+        env: os.executionPlan.workerConfig.env,
+        transportFactory: () =>
+          (w = Object.assign(new EventTarget(), {
+            send(x) {
+              oWireFmt =
+                JSON.parse(x).session?.audio?.output?.format?.type ?? oWireFmt;
+            },
+            close() {},
+          })),
+      });
+      const route = new NativeVoiceCallRoute({
+        sessionId: kind,
+        scopeId: "x",
+        principalId: "ai",
+        outputSampleRateHz: 8000,
+        createDuplexSession: (fence) => (d = make(kind, fence)),
+        pbx: {
+          flush() {},
+          sendAudio(_, b, ack) {
+            oBytes += b.length;
+            ack();
+            return "sent";
+          },
+        },
+      });
+      const send = (x) =>
+        w.dispatchEvent(
+          new MessageEvent("message", { data: JSON.stringify(x) }),
+        );
+      try {
+        for (const c of oConns.filter((x) => x.kind === kind)) {
+          const attempt = c.sessionIndex ? d.reconnect() : d.connect();
+          const id = kind + c.sessionIndex;
+          await new Promise(setImmediate);
+          w.dispatchEvent(new Event("open"));
+          send({
+            type: "session.created",
+            event_id: "s" + id,
+            session: { id },
+          });
+          send({
+            type: "response.created",
+            event_id: "c" + id,
+            response: { id },
+          });
+          await attempt;
+          const delta = Buffer.alloc(c.chunkBytes, c.fillByte).toString(
+            "base64",
+          );
+          for (let i = 0; i < c.chunkCount; i += 1) {
+            send({
+              type: "response.output_audio.delta",
+              event_id: `${id}-${i}`,
+              response_id: id,
+              item_id: id,
+              output_index: 0,
+              content_index: 0,
+              delta,
+            });
+          }
+        }
+      } finally {
+        route.close();
+      }
+      assert.equal(oWireFmt, "audio/pcmu");
+      assert.equal(d.profile.outputAudioFormat, "g711_ulaw");
+      assert.equal(d.profile.sampleRateHz, 8000);
+    }
+    assert.equal(oBytes, 2_880_000);
+    assert.equal(oBytes / 8000, 360);
+
+    // 2. OpenAI requestConfirmationDecision opens a separate transcription-only connection.
+    const txSent = [];
+    const wires = [];
+    const origMake = composeNativeVoiceDuplexSessionFactory({
+      env: os.executionPlan.workerConfig.env,
+      transportFactory: () => {
+        const w = Object.assign(new EventTarget(), {
+          send(raw) {
+            if (w !== wires[0]) txSent.push(JSON.parse(raw));
+          },
+          close() {},
+        });
+        wires.push(w);
+        return w;
+      },
+    });
+    const d2 = origMake("tx2", {
+      onOutputCleared() {},
+      assertSequence() {
+        return true;
+      },
+    });
+    const ac = new AbortController();
+    const conn = d2.connect();
+    await new Promise(setImmediate);
+    wires[0].dispatchEvent(new Event("open"));
+    wires[0].dispatchEvent(
+      new MessageEvent("message", {
+        data: JSON.stringify({
+          type: "session.created",
+          event_id: "s0",
+          session: { id: "s0" },
+        }),
+      }),
+    );
+    await conn;
+    d2.requestConfirmationDecision(
+      {
+        requestId: "req1",
+        instructions: "judge",
+        audio: Buffer.alloc(160, 0xff),
+      },
+      ac.signal,
+    );
+    assert.equal(wires.length, 2);
+    wires[1].dispatchEvent(new Event("open"));
+    ac.abort();
+    d2.terminate();
+    assert.equal(txSent[0].type, "session.update");
+    assert.equal(txSent[0].session.audio.input.format.type, "audio/pcmu");
+    assert.equal(txSent[0].session.audio.input.turn_detection, null);
+    assert.equal(txSent[1].type, "input_audio_buffer.append");
+    assert.equal(txSent[2].type, "input_audio_buffer.commit");
+    assert.equal(
+      txSent.some((ev) => ev.type === "response.create"),
+      false,
+    );
+
+    // 3. Gemini VA-R03 + approved VA-L02 default connections (6 x 3000 x 960 PCM24k -> 2,880,000 u-law B = 360 s).
+    const gf = prepareFor(gemini, ["VA-R03"], 5 * USD);
+    const gs = sipControlFixture(gf, { coveredByControllerApproval: true });
+    const gRes = preflightSipBudgetWith(gf.request, gf.control, gs);
+    assert.equal(gRes.ok, true);
+    const gConns = gs.executionPlan.providerOutput.connections;
+    let gBytes = 0;
+    for (const kind of ["session", "probe"]) {
+      let d;
+      let w;
+      const make = composeNativeVoiceDuplexSessionFactory({
+        env: gs.executionPlan.workerConfig.env,
+        vertexTokenSource: { getAccessToken: async () => "test" },
+        transportFactory: () =>
+          (w = Object.assign(new EventTarget(), {
+            send() {},
+            close() {},
+          })),
+      });
+      const route = new NativeVoiceCallRoute({
+        sessionId: kind,
+        scopeId: "x",
+        principalId: "ai",
+        outputSampleRateHz: 8000,
+        createDuplexSession: (fence) => (d = make(kind, fence)),
+        pbx: {
+          flush() {},
+          sendAudio(_, b, ack) {
+            gBytes += b.length;
+            ack();
+            return "sent";
+          },
+        },
+      });
+      const send = (x) =>
+        w.dispatchEvent(
+          new MessageEvent("message", { data: JSON.stringify(x) }),
+        );
+      try {
+        for (const c of gConns.filter((x) => x.kind === kind)) {
+          const attempt = c.sessionIndex ? d.reconnect() : d.connect();
+          await new Promise(setImmediate);
+          w.dispatchEvent(new Event("open"));
+          send({ setupComplete: {} });
+          await attempt;
+          const data = Buffer.alloc(c.chunkBytes, c.fillByte).toString(
+            "base64",
+          );
+          for (let i = 0; i < c.chunkCount; i += 1) {
+            send({
+              serverContent: {
+                modelTurn: {
+                  parts: [
+                    { inlineData: { mimeType: "audio/pcm;rate=24000", data } },
+                  ],
+                },
+              },
+            });
+          }
+        }
+      } finally {
+        route.close();
+      }
+    }
+    assert.equal(gBytes, 2_880_000);
+    assert.equal(gBytes / 8000, 360);
+  });
+}

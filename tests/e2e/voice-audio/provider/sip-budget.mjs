@@ -455,8 +455,8 @@ export function workerMinimumFloorForCase(caseId, provider) {
 }
 
 export const SIP_BUDGET_SPEC = deepFreeze({
-  version: 3,
-  specId: "voice-sip-budget-v3",
+  version: 4,
+  specId: "voice-sip-budget-v4",
   taskId: SIP_BUDGET_TASK_ID,
   pricingVersion: CONSERVATIVE_PRICING_SCHEDULE.pricing_version,
   pricingSha256,
@@ -468,6 +468,115 @@ export const SIP_BUDGET_SPEC = deepFreeze({
   maxTotalProviderSessions: EXECUTION_ENVELOPE.maxTotalProviderSessions,
   taskTimeoutSeconds: EXECUTION_ENVELOPE.taskTimeoutSeconds,
   jobVcpu: 1,
+  providerOutputPolicy: {
+    workerTruncatesProviderOutput: false,
+    callbackBoundAllowed: false,
+    requirePerConnectionPlanProof: true,
+    maxVerifiedSecondsPerConnection: 600,
+    specFloorOutputSecondsPerUnit: Math.max(
+      EXECUTION_ENVELOPE.perCaseProviderOutputAudioMaxSeconds,
+      EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
+    ),
+    formatsByProviderAndRole: {
+      gemini_live: {
+        conversation: {
+          formatId: "gemini_pcm16_24000",
+          wireMimeType: "audio/pcm;rate=24000",
+          bytesPerSecond: 48000,
+          bytesPerSample: 2,
+          producesAudioOutput: true,
+          source:
+            "apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session.ts:26,605,709-710",
+        },
+        reconnect: {
+          formatId: "gemini_pcm16_24000",
+          wireMimeType: "audio/pcm;rate=24000",
+          bytesPerSecond: 48000,
+          bytesPerSample: 2,
+          producesAudioOutput: true,
+          source:
+            "apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session.ts:26,605,709-710",
+        },
+        confirmation_or_transcription: {
+          formatId: "gemini_pcm16_24000",
+          wireMimeType: "audio/pcm;rate=24000",
+          bytesPerSecond: 48000,
+          bytesPerSample: 2,
+          producesAudioOutput: true,
+          source:
+            "apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session.ts:26,367-373,605,709-710",
+        },
+        recording_consent: {
+          formatId: "gemini_pcm16_24000",
+          wireMimeType: "audio/pcm;rate=24000",
+          bytesPerSecond: 48000,
+          bytesPerSample: 2,
+          producesAudioOutput: true,
+          source:
+            "apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session.ts:26,605,709-710",
+        },
+        probe: {
+          formatId: "gemini_pcm16_24000",
+          wireMimeType: "audio/pcm;rate=24000",
+          bytesPerSecond: 48000,
+          bytesPerSample: 2,
+          producesAudioOutput: true,
+          source:
+            "apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session.ts:26,605,709-710",
+        },
+      },
+      openai_realtime: {
+        conversation: {
+          formatId: "openai_g711_ulaw_8000",
+          wireMimeType: "audio/pcmu",
+          bytesPerSecond: 8000,
+          bytesPerSample: 1,
+          producesAudioOutput: true,
+          source:
+            "apps/voice-media-worker/src/dialogue/dialogue-provider-composition.ts:65,361;apps/voice-media-worker/src/providers/native-voice/openai-realtime-duplex-session.ts:126-134,338,1233-1243;apps/voice-media-worker/src/providers/native-voice/types.ts:370",
+        },
+        reconnect: {
+          formatId: "openai_g711_ulaw_8000",
+          wireMimeType: "audio/pcmu",
+          bytesPerSecond: 8000,
+          bytesPerSample: 1,
+          producesAudioOutput: true,
+          source:
+            "apps/voice-media-worker/src/dialogue/dialogue-provider-composition.ts:65,361;apps/voice-media-worker/src/providers/native-voice/openai-realtime-duplex-session.ts:126-134,338,1233-1243;apps/voice-media-worker/src/providers/native-voice/types.ts:370",
+        },
+        confirmation_or_transcription: {
+          formatId: "openai_transcription_only",
+          wireMimeType: "none",
+          inputWireMimeType: "audio/pcmu",
+          bytesPerSecond: 0,
+          bytesPerSample: 0,
+          producesAudioOutput: false,
+          maxTranscriptChars: 500,
+          transcriptTimeoutMs: 6000,
+          source:
+            "apps/voice-media-worker/src/providers/native-voice/openai-realtime-duplex-session.ts:794-807,831;apps/voice-media-worker/src/providers/native-voice/openai-answer-transcript.ts:8-9,16,81-98",
+        },
+        recording_consent: {
+          formatId: "openai_g711_ulaw_8000",
+          wireMimeType: "audio/pcmu",
+          bytesPerSecond: 8000,
+          bytesPerSample: 1,
+          producesAudioOutput: true,
+          source:
+            "apps/voice-media-worker/src/dialogue/dialogue-provider-composition.ts:65,361;apps/voice-media-worker/src/providers/native-voice/openai-realtime-duplex-session.ts:126-134,338,1233-1243;apps/voice-media-worker/src/providers/native-voice/types.ts:370",
+        },
+        probe: {
+          formatId: "openai_g711_ulaw_8000",
+          wireMimeType: "audio/pcmu",
+          bytesPerSecond: 8000,
+          bytesPerSample: 1,
+          producesAudioOutput: true,
+          source:
+            "apps/voice-media-worker/src/dialogue/dialogue-provider-composition.ts:65,361;apps/voice-media-worker/src/providers/native-voice/openai-realtime-duplex-session.ts:126-134,338,1233-1243;apps/voice-media-worker/src/providers/native-voice/types.ts:370",
+        },
+      },
+    },
+  },
   jobMemoryGib: 1,
   computeEnvelopeFloors: {
     jobMaxSeconds: EXECUTION_ENVELOPE.taskTimeoutSeconds,
@@ -1212,28 +1321,48 @@ const KNOWN_AFTER_CONNECTING = Object.freeze({
 });
 // Provider output is not truncated by the Worker, so the only provable bound
 // is the controller-bound synthetic output plan: one entry per priced
-// connection, naming the model's output format, chunk size, chunk count, fill
-// byte and the SHA-256 of the stream. The verifier regenerates each stream,
-// recounts bytes and digest, and derives seconds from the model's own format.
-// A callback, a constant or request data can never supply a bound.
-const PROVIDER_OUTPUT_FORMATS = Object.freeze({
-  openai_realtime: Object.freeze({
-    id: "openai_pcm16_24000",
-    bytesPerSecond: 48000,
-  }),
-  gemini_live: Object.freeze({
-    id: "gemini_pcm16_24000",
-    bytesPerSecond: 48000,
-  }),
-});
-const PROVIDER_OUTPUT_MAX_SECONDS = 600;
+// connection, naming the connection's role, the model's wire output format from
+// SIP_BUDGET_SPEC.providerOutputPolicy.formatsByProviderAndRole, chunk size,
+// chunk count, fill byte and the SHA-256 of the stream. The verifier
+// regenerates each stream, recounts bytes and digest, and derives seconds from
+// the role-matched format (Gemini PCM16 24kHz = 48000 B/s; OpenAI G.711 u-law
+// 8kHz = 8000 B/s; OpenAI confirmation transcription connection = no audio
+// output, 0 B/s). A callback, a constant or request data can never supply a
+// bound.
+const EMPTY_STREAM_SHA256 = createHash("sha256").digest("hex");
 const PROBE_OUTPUT_CASE_ID = "VA-L02";
-function synthesizeOutputConnection(conn, provider) {
-  const format = PROVIDER_OUTPUT_FORMATS[provider];
-  if (!format || conn.format !== format.id) return null;
-  if (conn.chunkBytes % 2 !== 0) return null;
+function synthesizeOutputConnection(conn, provider, expectedRole) {
+  if (conn.role !== expectedRole) return null;
+  const spec =
+    SIP_BUDGET_SPEC.providerOutputPolicy.formatsByProviderAndRole[provider]?.[
+      expectedRole
+    ];
+  if (!spec || conn.format !== spec.formatId) return null;
+  if (!spec.producesAudioOutput) {
+    if (
+      conn.chunkBytes !== 0 ||
+      conn.chunkCount !== 0 ||
+      conn.fillByte !== 0 ||
+      conn.sha256 !== EMPTY_STREAM_SHA256
+    ) {
+      return null;
+    }
+    return 0;
+  }
+  if (
+    conn.chunkBytes < spec.bytesPerSample ||
+    conn.chunkBytes % spec.bytesPerSample !== 0 ||
+    conn.chunkCount < 1
+  ) {
+    return null;
+  }
   const totalBytes = conn.chunkBytes * conn.chunkCount;
-  if (totalBytes > PROVIDER_OUTPUT_MAX_SECONDS * format.bytesPerSecond) {
+  if (
+    totalBytes <= 0 ||
+    totalBytes >
+      SIP_BUDGET_SPEC.providerOutputPolicy.maxVerifiedSecondsPerConnection *
+        spec.bytesPerSecond
+  ) {
     return null;
   }
   const chunk = Buffer.alloc(conn.chunkBytes, conn.fillByte);
@@ -1252,13 +1381,14 @@ function synthesizeOutputConnection(conn, provider) {
   ) {
     return null;
   }
-  const seconds = Math.ceil(bytes / format.bytesPerSecond);
+  const seconds = Math.ceil(bytes / spec.bytesPerSecond);
   return seconds >= 1 ? seconds : null;
 }
 // Returns { sessions: Map<caseId, number[]>, probe: number[] } of verified
 // output seconds per connection, or null when any connection lacks proof, the
-// list does not match the priced connections one to one, or a stream is bad.
-function verifiedOutputBounds(executionPlan, provider, expected) {
+// list does not match the priced connections and roles one to one, or a stream
+// is bad.
+function verifiedOutputBounds(executionPlan, provider, expectedRoles) {
   const conns = executionPlan.providerOutput?.connections;
   if (!Array.isArray(conns)) return null;
   const sessions = new Map();
@@ -1268,9 +1398,13 @@ function verifiedOutputBounds(executionPlan, provider, expected) {
     const key = `${conn.kind}:${conn.caseId}:${conn.sessionIndex}`;
     if (seen.has(key)) return null;
     seen.add(key);
-    const want = expected.get(`${conn.kind}:${conn.caseId}`);
-    if (want === undefined || conn.sessionIndex >= want) return null;
-    const seconds = synthesizeOutputConnection(conn, provider);
+    const roles = expectedRoles.get(`${conn.kind}:${conn.caseId}`);
+    if (!roles || conn.sessionIndex >= roles.length) return null;
+    const seconds = synthesizeOutputConnection(
+      conn,
+      provider,
+      roles[conn.sessionIndex],
+    );
     if (seconds === null) return null;
     if (conn.kind === "probe") probe[conn.sessionIndex] = seconds;
     else {
@@ -1280,7 +1414,7 @@ function verifiedOutputBounds(executionPlan, provider, expected) {
     }
   }
   let needed = 0;
-  for (const n of expected.values()) needed += n;
+  for (const roles of expectedRoles.values()) needed += roles.length;
   if (seen.size !== needed) return null;
   return { sessions, probe };
 }
@@ -1424,9 +1558,16 @@ const sipOutputConnectionShape = shape({
   kind: oneOf("session", "probe"),
   caseId: caseIdValidator,
   sessionIndex: integer(0, 15),
-  format: oneOf("openai_pcm16_24000", "gemini_pcm16_24000"),
-  chunkBytes: integer(2, 65536),
-  chunkCount: integer(1, 1_000_000),
+  role: oneOf(
+    "conversation",
+    "reconnect",
+    "confirmation_or_transcription",
+    "recording_consent",
+    "probe",
+  ),
+  format: nonEmptyString,
+  chunkBytes: integer(0, 65536),
+  chunkCount: integer(0, 1_000_000),
   fillByte: integer(0, 255),
   sha256: hash,
 });
@@ -1685,7 +1826,7 @@ function buildReferenceBreakdown(caseId, provider, durations) {
     // output ceiling is separate and only exists with a verified bound.
     audioOutputMaxSecondsPerUnit:
       EXECUTION_ENVELOPE.perCaseProviderOutputAudioMaxSeconds,
-    sipOutputBound: "requires_verified_worker_output_cap",
+    sipOutputBound: "requires_plan_bound_output_proof",
     ttsMaxChars: CONSERVATIVE_PRICING_SCHEDULE.cloud_tts_max_chars_per_case,
     jobComputeSeconds: EXECUTION_ENVELOPE.taskTimeoutSeconds,
     jobVcpu: 1,
@@ -2084,40 +2225,20 @@ function evaluateIndependentSipPlan(request, governance, binding, deps) {
   const workerPolicy = workerConfigPolicy(executionPlan.workerConfig.env);
 
   const baseAudioIn = EXECUTION_ENVELOPE.perCaseSyntheticCallerAudioMaxSeconds;
-  // Nothing on the SIP path truncates provider output: the Worker forwards the
-  // whole stream, and a provider may deliver faster than real time (measured
-  // 183 s over 180 s). Only the controller-bound synthetic output plan,
-  // regenerated and recounted here, gives a bound; without it every case is
-  // refused.
-  const expectedConnections = new Map();
-  for (const entry of executionPlan.cases) {
-    expectedConnections.set(
-      `session:${entry.caseId}`,
-      entry.sessionDurationsSeconds.length,
-    );
-  }
-  if (readonlyProbe === "separate_probe") {
-    expectedConnections.set(
-      `probe:${PROBE_OUTPUT_CASE_ID}`,
-      executionPlan.readonlyProbe.sessions,
-    );
-  }
-  const outputBounds = verifiedOutputBounds(
-    executionPlan,
-    provider,
-    expectedConnections,
-  );
-  if (!outputBounds) {
-    return refuse("sip_provider_output_unbounded", { runSha256 });
-  }
   // The bound spec pins a per-unit output floor; a lower verified output never
-  // lowers the price below it.
-  const outputSecondsFor = (seconds) =>
-    Math.max(
+  // lowers the price below it. Longer sessions (e.g. VA-R06 120s = 2 units)
+  // divide verified seconds across their units with Math.ceil so priced output
+  // is always >= verifiedSeconds while 120s stays at the 60s/unit baseline.
+  const outputPerUnitFor = (verifiedSeconds, durationSeconds) => {
+    const units =
+      durationSeconds / EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds;
+    const verifiedPerUnit = Math.ceil(verifiedSeconds / units);
+    return Math.max(
       SIP_BUDGET_SPEC.perCasePlanMinimumFloors.audioOutputMaxSecondsPerUnit,
       EXECUTION_ENVELOPE.perCaseProviderOutputAudioMaxSeconds,
-      seconds,
+      verifiedPerUnit,
     );
+  };
   const baseTextTokens =
     CONSERVATIVE_PRICING_SCHEDULE.gemini_live_max_context_text_tokens_per_session;
   const baseTtsChars =
@@ -2125,12 +2246,16 @@ function evaluateIndependentSipPlan(request, governance, binding, deps) {
 
   const caseSessionsList = [];
   const perCaseBreakdown = [];
+  const expectedRoles = new Map();
   let totalCaseTtsChars = 0;
   let totalGeoQuotaUsdMicros = 0;
   let actualCaseSessions = 0;
   let hasSpokenConsent = false;
   let effectiveCeilingUsdMicros = governance.holdUsdMicros;
 
+  // Pass 1: validate per-case contracts, quotas, tool/receipt invariants, roles,
+  // durations, WAV clips, and OpenAI text bounds while collecting verified roles
+  // for per-connection output format verification.
   for (const caseId of cases) {
     const entry = planById.get(caseId);
     const row = byId.get(caseId);
@@ -2451,10 +2576,49 @@ function evaluateIndependentSipPlan(request, governance, binding, deps) {
         detail: "openai_text_tokens_exceed_fixed_overhead_range",
       });
     }
+    expectedRoles.set(
+      `session:${caseId}`,
+      entry.sessionPlans.map((sp) => sp.role),
+    );
+  }
+
+  if (readonlyProbe === "separate_probe") {
+    expectedRoles.set(
+      `probe:${PROBE_OUTPUT_CASE_ID}`,
+      Array(executionPlan.readonlyProbe.sessions).fill("probe"),
+    );
+  }
+  // Nothing on the SIP path truncates provider output: the Worker forwards the
+  // whole stream, and a provider may deliver faster than real time (measured
+  // 183 s over 180 s). Only the controller-bound synthetic output plan,
+  // matched to each connection's verified role and wire format, regenerated and
+  // recounted here, gives a bound; without it every case is refused.
+  const outputBounds = verifiedOutputBounds(
+    executionPlan,
+    provider,
+    expectedRoles,
+  );
+  if (!outputBounds) {
+    return refuse("sip_provider_output_unbounded", { runSha256 });
+  }
+
+  // Pass 2: verify declared per-unit bounds against role-verified output bounds
+  // and build priced session list and breakdown.
+  for (const caseId of cases) {
+    const entry = planById.get(caseId);
+    const componentSessions =
+      entry.conversationSessions +
+      entry.reconnectSessions +
+      entry.confirmationOrTranscriptionSessions +
+      entry.recordingConsentSessions;
+    const caseVerifiedSeconds = outputBounds.sessions.get(caseId);
+    const pricedOutPerUnit = entry.sessionDurationsSeconds.map(
+      (durationSeconds, sessionIndex) =>
+        outputPerUnitFor(caseVerifiedSeconds[sessionIndex], durationSeconds),
+    );
     if (
       entry.audioInputMaxSecondsPerUnit < baseAudioIn ||
-      entry.audioOutputMaxSecondsPerUnit <
-        Math.max(...outputBounds.sessions.get(caseId).map(outputSecondsFor)) ||
+      entry.audioOutputMaxSecondsPerUnit < Math.max(...pricedOutPerUnit) ||
       entry.maxContextTextTokensPerSession < baseTextTokens ||
       entry.ttsChars < baseTtsChars
     ) {
@@ -2474,9 +2638,7 @@ function evaluateIndependentSipPlan(request, governance, binding, deps) {
           entry.audioInputMaxSecondsPerUnit,
           EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
         ),
-        audioOutputMaxSecondsPerUnit: outputSecondsFor(
-          outputBounds.sessions.get(caseId)[sessionIndex],
-        ),
+        audioOutputMaxSecondsPerUnit: pricedOutPerUnit[sessionIndex],
         maxContextTextTokensPerSession: entry.maxContextTextTokensPerSession,
       });
     }
@@ -2545,8 +2707,9 @@ function evaluateIndependentSipPlan(request, governance, binding, deps) {
               baseAudioIn,
               EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
             ),
-            audioOutputMaxSecondsPerUnit: outputSecondsFor(
+            audioOutputMaxSecondsPerUnit: outputPerUnitFor(
               outputBounds.probe[probeIndex],
+              probe.durationSeconds,
             ),
             maxContextTextTokensPerSession: baseTextTokens,
           })),
