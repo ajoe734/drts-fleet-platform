@@ -4753,6 +4753,7 @@ export class NativeVoiceCallRoute {
       this.readbackFailures = undefined;
       const modelIgnoredPrompt =
         this.silentPrompts > 0 &&
+        heardAt <= this.promptedAt &&
         askedAt >= this.promptedAt + MODEL_REPLY_WAIT_MS;
       const modelSilent =
         this.silentPrompts >= MAX_SILENT_PROMPTS ||
