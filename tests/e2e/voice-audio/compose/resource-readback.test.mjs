@@ -10,6 +10,7 @@ import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
 import { Socket } from "node:net";
 import { after, describe, it, mock, test } from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { inspect } from "node:util";
 import {
   artifactRef,
@@ -20,7 +21,12 @@ import {
 } from "../evidence/format.mjs";
 import { createApiDbStageFactory } from "./api-db-stage.mjs";
 import { createAsteriskStageFactory } from "./asterisk-stage.mjs";
-import { createManualScheduler, runLifecycle } from "./lifecycle.mjs";
+import {
+  createLifecycleCancellation,
+  createManualScheduler,
+  runLifecycle,
+} from "./lifecycle.mjs";
+import { createProviderStageFactory } from "./provider-stage.mjs";
 import {
   compareResourcePins,
   createPinnedResourceStage,
@@ -1183,118 +1189,199 @@ test("an empty PBX password cannot mask the next line or a metadata auth switch"
   assert.notEqual(original, await config("ulaw", "false"));
 });
 
-// Hold all independent reads until the next turn. No timing threshold or
-// simulated clock can make a serial read pass this test.
-function gatedProvider(world, fail) {
-  const readers = readersOf(world);
-  const started = [],
-    finished = [],
-    unblock = [];
-  let reachedDatabase = false,
-    released = false;
-  const resources = resourcesOf(world);
-  const prior = resources.get("api_db").database.query;
-  resources.get("api_db").database.query = async (...args) => {
-    reachedDatabase = true;
-    return prior(...args);
-  };
-  for (const method of ["inspectContainer", "readPbxPackage", "readSettings"]) {
-    const read = readers[method];
-    readers[method] = async (resource, info) => {
-      const name = method + "/" + info.stage;
-      started.push(name);
-      if (name === fail) throw new Error("untrusted input");
-      if (!released) await new Promise((resolve) => unblock.push(resolve));
-      finished.push(name);
-      return read(resource, info);
-    };
-  }
-  const result = createResourceReadback(readers).provider(
-    resources.get("provider"),
-    { resources },
-  );
-  return {
-    started,
-    finished,
-    result,
-    query: () => reachedDatabase,
-    release() {
-      released = true;
-      for (const resolve of unblock.reverse()) resolve();
-    },
-  };
-}
-const allReads = [
-  "inspectContainer/api_db",
-  "inspectContainer/asterisk",
-  "inspectContainer/worker",
-  "readPbxPackage/asterisk",
-  "readSettings/api_db",
-  "readSettings/asterisk",
-  "readSettings/worker",
-];
-test("the provider overlaps the seven container and PBX reads, once each, and retains all pins", async () => {
-  const world = makeWorld();
-  const expected = await observe(world);
-  const g = gatedProvider(world);
-  await new Promise((resolve) => setImmediate(resolve));
-  g.release();
-  assert.deepEqual(g.started.toSorted(), allReads.toSorted());
-  assert.equal(g.query(), false);
-  const result = await g.result;
-  assert.equal(g.query(), true);
-  assert.deepEqual(g.finished, g.started.toReversed());
-  assert.deepEqual(result, expected);
-  assert.equal(Object.keys(result).length, 19);
-});
-for (const failed of [
-  "readSettings/api_db",
-  "readSettings/asterisk",
-  "readSettings/worker",
-  "readPbxPackage/asterisk",
-  "inspectContainer/worker",
+// The only pins lost when one of the seven independent reads fails.
+const PROVIDER_READS = {
+  "inspectContainer/api_db": [
+    "runNamespaceHash",
+    "candidateSha",
+    "apiImageDigest",
+  ],
+  "inspectContainer/asterisk": ["runNamespaceHash"],
+  "inspectContainer/worker": [
+    "runNamespaceHash",
+    "candidateSha",
+    "workerImageDigest",
+  ],
+  "readPbxPackage/asterisk": ["pbxPackageDigest", "pbxModuleManifest"],
+  "readSettings/api_db": ["configSha256"],
+  "readSettings/asterisk": ["configSha256"],
+  "readSettings/worker": ["configSha256"],
+};
+
+for (const [failed, missing] of [
+  [null, []],
+  ...Object.entries(PROVIDER_READS),
 ]) {
   test(
-    "the provider waits for every read, including after failure of " + failed,
+    failed
+      ? `provider waits for every read after ${failed} fails and rejects only its pins`
+      : "provider overlaps seven independent reads once and validates all pins after reverse completion",
     async () => {
       const world = makeWorld();
-      const expected = await observe(world);
-      const g = gatedProvider(world, failed);
-      let settled = false;
-      const read = g.result.then((v) => {
-        settled = true;
-        return v;
-      });
-      await new Promise((resolve) => setImmediate(resolve));
-      g.release();
-      assert.equal(settled, false);
-      assert.equal(g.query(), false);
-      assert.deepEqual(g.started.toSorted(), allReads.toSorted());
-      const result = await read;
-      assert.equal(g.finished.length, 6);
-      assert.equal(g.started.length, 7);
-      assert.equal(JSON.stringify(result).includes("untrusted input"), false);
-      const missing = failed.startsWith("readSettings")
-        ? ["configSha256"]
-        : failed.startsWith("inspect")
-          ? ["runNamespaceHash", "candidateSha", "workerImageDigest"]
-          : ["pbxModuleManifest", "pbxPackageDigest"];
-      const retained = Object.fromEntries(
-        Object.entries(expected).filter(([k]) => !missing.includes(k)),
+      const resources = resourcesOf(world);
+      const readers = readersOf(world);
+      const started = [];
+      const finished = [];
+      const gates = new Map(
+        Object.keys(PROVIDER_READS).map((name) => [
+          name,
+          Promise.withResolvers(),
+        ]),
       );
-      assert.deepEqual(result, retained);
-      assert.deepEqual(await observe(world), expected);
+      for (const method of [
+        "inspectContainer",
+        "readPbxPackage",
+        "readSettings",
+      ]) {
+        const read = readers[method];
+        readers[method] = async (resource, info) => {
+          const name = `${method}/${info.stage}`;
+          started.push(name);
+          if (name === failed) boom();
+          await gates.get(name).promise;
+          const value = await read(resource, info);
+          finished.push(name);
+          return value;
+        };
+      }
+      const database = resources.get("api_db").database;
+      const query = database.query;
+      database.query = async (...args) => {
+        finished.push("schema");
+        return query(...args);
+      };
+      const readData = readers.readData;
+      readers.readData = (...args) => {
+        finished.push("data");
+        return readData(...args);
+      };
+
+      const read = createResourceReadback(readers).provider;
+      const pending = read(resources.get("provider"), { resources });
+      await nextTurn();
+      const overlapping = started.slice();
+      // On failure, hold a settings read past every container inspection.
+      // Even a setting no longer needed for a digest must finish before SQL.
+      const order = failed
+        ? Object.keys(PROVIDER_READS).filter((name) => name !== failed)
+        : overlapping.toReversed();
+      for (const name of order.slice(0, -1)) gates.get(name).resolve();
+      await nextTurn();
+      const beforeLast = finished.slice();
+      for (const gate of gates.values()) gate.resolve();
+      const observed = await pending;
+      assert.deepEqual(overlapping.sort(), Object.keys(PROVIDER_READS).sort());
+      assert.deepEqual(beforeLast, order.slice(0, -1));
+      assert.deepEqual(finished, [...order, "schema", "data"]);
+      assert.equal(started.length, 7);
+      assertNoSecrets(observed);
+      const verdict = compareResourcePins(makeScope(), observed);
+      assert.equal(verdict.consistent, !failed);
+      assert.deepEqual(
+        Object.keys(observed).sort(),
+        PINNED_FIELDS.filter((name) => !missing.includes(name)).sort(),
+      );
+      for (const name of PINNED_FIELDS) {
+        assert.equal(
+          verdict.fields[name].status,
+          missing.includes(name) ? "missing" : "match",
+          name,
+        );
+      }
+      if (failed) {
+        const error = await assertRefused(
+          runPinned(world, { readers }),
+          verdict.reason,
+        );
+        assertNoSecrets(error);
+      }
     },
   );
 }
-test("provider observations never share a cached settings read", async () => {
+
+test("provider reads settings again after both a rejected and a successful read", async () => {
   const world = makeWorld();
   const readers = readersOf(world);
   const resources = resourcesOf(world);
+  const settings = readers.readSettings;
+  let fail = true;
+  readers.readSettings = (resource, info) => {
+    if (fail && info.stage === "worker") boom();
+    return settings(resource, info);
+  };
   const read = createResourceReadback(readers).provider;
-  const before = await read(resources.get("provider"), { resources });
+  const observeProvider = () => read(resources.get("provider"), { resources });
+  const missing = await observeProvider();
+  assert.equal(Object.hasOwn(missing, "configSha256"), false);
+  fail = false;
+  const before = await observeProvider();
+  assert.equal(compareResourcePins(makeScope(), before).consistent, true);
   world.settings.worker.VOICE_NEW_FLAG = "true";
-  const after = await read(resources.get("provider"), { resources });
-  assert.notEqual(before.configSha256, after.configSha256);
+  const after = await observeProvider();
+  assert.equal(
+    compareResourcePins(makeScope(), after).reason,
+    "configSha256_mismatch",
+  );
   assert.deepEqual({ ...before, configSha256: after.configSha256 }, after);
 });
+
+for (const stop of ["timed_out", "cancelled"]) {
+  test(`a ${stop} provider closes once after the last read settles`, async () => {
+    const world = makeWorld();
+    const resources = resourcesOf(world);
+    resources.delete("provider");
+    const readers = readersOf(world);
+    const scheduler = createManualScheduler();
+    const cancellation = createLifecycleCancellation();
+    const events = [];
+    const pending = Promise.withResolvers();
+    readers.readPbxPackage = async () => {
+      events.push("reading");
+      await pending.promise;
+      events.push("read");
+      return world.pbx;
+    };
+    const approvedScope = makeScope();
+    const factory = createProviderStageFactory({
+      open: () => ({ close: () => void events.push("closed") }),
+      observeResources: createResourceReadback(readers).provider,
+    });
+    const stage = createPinnedResourceStage({
+      id: "provider",
+      approvedScope,
+      ...factory({ approvedScope }),
+    });
+    const run = runLifecycle({
+      runId: "pending-readback",
+      stages: [
+        { ...stage, acquire: (ctx) => stage.acquire({ ...ctx, resources }) },
+      ],
+      scheduler,
+      cancellation,
+      overallTimeoutMs: 20_000,
+      onStageSettled: ({ status }) => events.push(status),
+    });
+    await nextTurn();
+    if (stop === "cancelled") cancellation.cancel("operator_stop");
+    else {
+      scheduler.advance(14_999);
+      await nextTurn();
+      assert.deepEqual(events, ["reading"]);
+      scheduler.advance(1);
+    }
+    await nextTurn();
+    assert.deepEqual(events, ["reading", stop]);
+    pending.resolve();
+    const result = await run;
+    assert.equal(
+      result.firstFailure.reason,
+      stop === "cancelled" ? "operator_stop" : "stage_deadline_elapsed",
+    );
+    assert.deepEqual(events, ["reading", stop, "read", "closed"]);
+    assert.deepEqual(
+      result.lateArrivals.map(({ status }) => status),
+      ["late_released"],
+    );
+    assertNoSecrets(result);
+  });
+}
