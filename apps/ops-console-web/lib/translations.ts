@@ -1988,11 +1988,11 @@ const en = {
   "dispatch.workflow.map.status.no_spatial_data":
     "No governed spatial data is available yet.",
   "dispatch.workflow.map.basemap.loading":
-    "Loading basemap: visible jobs and loaded supply have governed coordinates.",
+    "Loading basemap: the map background is not complete yet.",
   "dispatch.workflow.map.basemap.partial":
-    "Basemap incomplete: some map images failed to load. Coordinates are complete.",
+    "Basemap incomplete: some map images failed to load.",
   "dispatch.workflow.map.basemap.failed":
-    "Basemap unavailable: map images failed to load. Coordinates are complete.",
+    "Basemap unavailable: the map background failed to load.",
   "dispatch.workflow.map.basemap.unconfigured":
     "No basemap configured: only governed coordinates are shown.",
   "dispatch.workflow.map.basemapNotice.partial":
@@ -2001,9 +2001,11 @@ const en = {
   "dispatch.workflow.map.basemapNotice.tiles":
     "{failed} of {total} map images could not be loaded, so the background is incomplete.",
   "dispatch.workflow.map.basemapNotice.provider":
-    "The map service did not respond, so the background is blank.",
+    "The map service is unavailable, so the background is blank.",
+  "dispatch.workflow.map.basemapNotice.providerWaiting":
+    "The map service has not responded yet, so the background is blank. This updates by itself once it responds.",
   "dispatch.workflow.map.basemapNotice.stillUsable":
-    "Orders, routes and vehicle positions are still drawn from their coordinates, and dispatch actions still work.",
+    "Orders, routes and vehicles already on the map are unaffected, and dispatch actions still work.",
   "dispatch.workflow.map.basemapNotice.retry": "Reload basemap",
   "dispatch.workflow.map.basemapNotice.retrying": "Reloading…",
   "dispatch.workflow.map.placement.column": "Map position",
@@ -6727,12 +6729,9 @@ const zh: Record<keyof typeof en, string> = {
   "dispatch.workflow.map.status.degraded_projection":
     "退化投影：部分任務或供給缺少治理座標。",
   "dispatch.workflow.map.status.no_spatial_data": "目前尚無可治理的空間資料。",
-  "dispatch.workflow.map.basemap.loading":
-    "底圖載入中：可見任務與已載入供給都有治理座標。",
-  "dispatch.workflow.map.basemap.partial":
-    "底圖不完整：部分圖磚載入失敗，座標資料完整。",
-  "dispatch.workflow.map.basemap.failed":
-    "底圖無法顯示：底圖載入失敗，座標資料完整。",
+  "dispatch.workflow.map.basemap.loading": "底圖載入中：地圖背景尚未完整。",
+  "dispatch.workflow.map.basemap.partial": "底圖不完整：部分圖磚載入失敗。",
+  "dispatch.workflow.map.basemap.failed": "底圖無法顯示：底圖載入失敗。",
   "dispatch.workflow.map.basemap.unconfigured":
     "未設定底圖：目前只依治理座標顯示點位。",
   "dispatch.workflow.map.basemapNotice.partial": "部分底圖載入失敗",
@@ -6740,9 +6739,11 @@ const zh: Record<keyof typeof en, string> = {
   "dispatch.workflow.map.basemapNotice.tiles":
     "{total} 張底圖圖磚有 {failed} 張無法載入，地圖背景不完整。",
   "dispatch.workflow.map.basemapNotice.provider":
-    "地圖服務沒有回應，地圖背景是空白的。",
+    "地圖服務無法使用，地圖背景是空白的。",
+  "dispatch.workflow.map.basemapNotice.providerWaiting":
+    "地圖服務尚未回應，地圖背景是空白的；收到回應後會自動更新。",
   "dispatch.workflow.map.basemapNotice.stillUsable":
-    "訂單、路線與車輛位置仍依座標標示，派車操作不受影響。",
+    "圖上已標示的訂單、路線與車輛位置不受影響，仍可派車。",
   "dispatch.workflow.map.basemapNotice.retry": "重新載入底圖",
   "dispatch.workflow.map.basemapNotice.retrying": "重新載入中…",
   "dispatch.workflow.map.placement.column": "地圖位置",

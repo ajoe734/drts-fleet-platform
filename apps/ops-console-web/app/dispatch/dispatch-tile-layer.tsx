@@ -49,6 +49,7 @@ type BasemapContextValue = {
   outcomes: Record<string, TileOutcome>;
   attempts: Record<string, number>;
   externalLayerAttempt: number;
+  canRetry: boolean;
   retrying: boolean;
   retry: () => void;
   reportTile: (id: string, outcome: TileOutcome | null) => void;
@@ -116,6 +117,9 @@ export function DispatchBasemapProvider({
     ).length,
     failedTileCount,
   });
+  // A base layer that timed out is still waiting for its first answer. Mounting
+  // it again would share that pending request, so there is nothing to retry.
+  const canRetry = failedTileCount > 0 || externalLayer === "error";
   const retrying = failedIds.some(
     (id) => (attempts[id] ?? 0) > (outcomes[id]?.attempt ?? 0),
   );
@@ -178,6 +182,7 @@ export function DispatchBasemapProvider({
         outcomes,
         attempts,
         externalLayerAttempt,
+        canRetry,
         retrying,
         retry,
         reportTile,
@@ -350,7 +355,11 @@ function statusTone(
   return { color: theme.warn, background: theme.warnBg };
 }
 
-/** "Map ready" needs governed coordinates and a basemap that really loaded. */
+/**
+ * "Map ready" needs governed coordinates and a basemap that really loaded. The
+ * basemap texts describe the background only: they are also shown while orders
+ * or supply have no coordinates.
+ */
 export function DispatchMapStatus({
   coordinateStatus,
   locale,
@@ -383,7 +392,8 @@ export function DispatchMapStatus({
 
 /** Visible warning while basemap images are missing; clears once they load. */
 export function DispatchBasemapNotice({ locale }: { locale: Locale }) {
-  const { failedTileCount, retry, retrying, status, tiles } = useBasemap();
+  const { canRetry, failedTileCount, retry, retrying, status, tiles } =
+    useBasemap();
   if (status !== "partial" && status !== "failed") {
     return null;
   }
@@ -416,21 +426,28 @@ export function DispatchBasemapNotice({ locale }: { locale: Locale }) {
                 failed: failedTileCount,
                 total: tiles.length,
               })
-            : t("dispatch.workflow.map.basemapNotice.provider", locale)}{" "}
+            : t(
+                canRetry
+                  ? "dispatch.workflow.map.basemapNotice.provider"
+                  : "dispatch.workflow.map.basemapNotice.providerWaiting",
+                locale,
+              )}{" "}
           {t("dispatch.workflow.map.basemapNotice.stillUsable", locale)}
         </span>
       </div>
-      <Btn
-        theme={theme}
-        size="sm"
-        variant="secondary"
-        disabled={retrying}
-        onClick={retry}
-      >
-        {retrying
-          ? t("dispatch.workflow.map.basemapNotice.retrying", locale)
-          : t("dispatch.workflow.map.basemapNotice.retry", locale)}
-      </Btn>
+      {canRetry ? (
+        <Btn
+          theme={theme}
+          size="sm"
+          variant="secondary"
+          disabled={retrying}
+          onClick={retry}
+        >
+          {retrying
+            ? t("dispatch.workflow.map.basemapNotice.retrying", locale)
+            : t("dispatch.workflow.map.basemapNotice.retry", locale)}
+        </Btn>
+      ) : null}
     </div>
   );
 }

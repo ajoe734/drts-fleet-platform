@@ -35,6 +35,9 @@ let locale: Locale;
 let api: Map<string, unknown>;
 let google: "fallback" | "ready" | "loading" | "error";
 let mapsCreated: number;
+/** Holds or replaces the console's own map configuration answer. */
+let configReply: Promise<Response> | null;
+let configRequests: number;
 let view: RenderResult | null;
 let currentParams: Params;
 
@@ -195,6 +198,15 @@ const text = (key: string, params?: Record<string, string | number>) =>
 const pill = () => document.querySelector(".spatial-map-status")!.textContent;
 const alertText = () =>
   document.querySelector('[role="alert"]')?.textContent ?? null;
+/** Text in the middle of the frame, shown when there is no image to draw. */
+const centerText = () =>
+  document.querySelector(
+    "[data-ops-map-basemap-status] > div:not([data-google-map-base-layer])",
+  )?.textContent ?? null;
+const reloadButton = () =>
+  document.querySelector<HTMLButtonElement>(
+    "[data-ops-map-basemap-notice] button",
+  );
 const tiles = () => all("[data-ops-map-zoom] img") as HTMLImageElement[];
 const linkNamed = (label: string, within: ParentNode = document) =>
   [...within.querySelectorAll("a")].find((link) => link.textContent === label);
@@ -213,6 +225,26 @@ const highlighted = () => [
 const focusLine = () =>
   document.querySelector<HTMLElement>("[data-dispatch-map-focus]")!;
 
+/** The setup without any tile source: only Google can draw the background. */
+function useGoogleOnly() {
+  vi.stubEnv("MAP_PROVIDER_MODE", "external");
+  vi.stubEnv("NODE_ENV", "production");
+}
+
+function holdMapConfig() {
+  let answer!: (response: Response) => void;
+  configReply = new Promise((resolveReply) => {
+    answer = resolveReply;
+  });
+  return async (response: Response) => {
+    configReply = null;
+    await act(async () => answer(response));
+  };
+}
+
+const googleConfig = () =>
+  Response.json({ enabled: true, provider: "google", browserKey: "test-key" });
+
 function settle(images: HTMLImageElement[], result: "load" | "error") {
   act(() => images.forEach((image) => fireEvent[result](image)));
 }
@@ -221,6 +253,8 @@ beforeEach(() => {
   locale = "zh";
   google = "fallback";
   mapsCreated = 0;
+  configReply = null;
+  configRequests = 0;
   view = null;
   api = new Map();
   api.set("/api/auth/session", { active: false });
@@ -228,19 +262,22 @@ beforeEach(() => {
   useCandidate("order-1", "FRESH", 1);
   useCandidate("order-2", "STALE", 15);
   vi.stubEnv("MAP_PROVIDER_MODE", "mock");
-  vi.stubGlobal("fetch", async (url: unknown) =>
-    String(url).endsWith("/api/map-provider-config")
-      ? Response.json(
-          google === "fallback"
-            ? {
-                enabled: false,
-                provider: "fallback",
-                reasonCode: "provider_not_external",
-              }
-            : { enabled: true, provider: "google", browserKey: "test-key" },
-        )
-      : Response.json({ status: "healthy" }),
-  );
+  vi.stubGlobal("fetch", async (url: unknown) => {
+    if (!String(url).endsWith("/api/map-provider-config")) {
+      return Response.json({ status: "healthy" });
+    }
+    configRequests += 1;
+    if (configReply) {
+      return configReply;
+    }
+    return google === "fallback"
+      ? Response.json({
+          enabled: false,
+          provider: "fallback",
+          reasonCode: "provider_not_external",
+        })
+      : googleConfig();
+  });
   resetGoogle();
 });
 
@@ -408,11 +445,66 @@ describe("dispatch map status follows the basemap images", () => {
 
     await act(() => vi.advanceTimersByTimeAsync(10_000));
     expect(alertText()).toContain(text("basemapNotice.failed"));
+
+    // Google still has not answered, but the images can be requested again.
+    const failed = tiles();
+    fireEvent.click(reloadButton()!);
+    expect(tiles()[0]).not.toBe(failed[0]);
+    settle(tiles(), "load");
+    expect(alertText()).toBeNull();
+    expect(pill()).toBe(text("status.ready"));
+  });
+
+  it.each(["zh", "en"] as const)(
+    "offers no reload while the first map request is unanswered (%s)",
+    async (language) => {
+      locale = language;
+      vi.useFakeTimers();
+      useGoogleOnly();
+      const answer = holdMapConfig();
+      await show();
+      expect(alertText()).toBeNull();
+
+      await act(() => vi.advanceTimersByTimeAsync(10_000));
+      expect(pill()).toBe(text("basemap.failed"));
+      expect(alertText()).toContain(text("basemapNotice.providerWaiting"));
+      expect(reloadButton()).toBeNull();
+      expect(configRequests).toBe(1);
+
+      // The late answer is an error: now a reload sends a new request.
+      await answer(new Response(null, { status: 503 }));
+      expect(alertText()).toContain(text("basemapNotice.provider"));
+      google = "ready";
+      await act(async () => {
+        fireEvent.click(reloadButton()!);
+      });
+      expect(configRequests).toBe(2);
+      expect(mapsCreated).toBe(1);
+      expect(alertText()).toBeNull();
+      expect(centerText()).toBeNull();
+      expect(pill()).toBe(text("status.ready"));
+    },
+  );
+
+  it("clears the time-out warning by itself when Google answers late", async () => {
+    vi.useFakeTimers();
+    useGoogleOnly();
+    google = "ready";
+    const answer = holdMapConfig();
+    await show();
+    await act(() => vi.advanceTimersByTimeAsync(10_000));
+    expect(alertText()).toContain(text("basemapNotice.providerWaiting"));
+
+    await answer(googleConfig());
+    expect(configRequests).toBe(1);
+    expect(mapsCreated).toBe(1);
+    expect(alertText()).toBeNull();
+    expect(centerText()).toBeNull();
+    expect(pill()).toBe(text("status.ready"));
   });
 
   it("warns when Google fails and no fallback tiles exist, then recovers on retry", async () => {
-    vi.stubEnv("MAP_PROVIDER_MODE", "external");
-    vi.stubEnv("NODE_ENV", "production");
+    useGoogleOnly();
     google = "error";
     await show();
     expect(tiles()).toHaveLength(0);
@@ -428,13 +520,68 @@ describe("dispatch map status follows the basemap images", () => {
   });
 
   it("says so when neither Google nor tiles are configured", async () => {
-    vi.stubEnv("MAP_PROVIDER_MODE", "external");
-    vi.stubEnv("NODE_ENV", "production");
+    useGoogleOnly();
     await show();
     expect(pill()).toBe(text("basemap.unconfigured"));
     expect(document.body.textContent).toContain(text("tileFallback"));
     expect(alertText()).toBeNull();
   });
+
+  describe.each(["zh", "en"] as const)(
+    "without any image, texts do not vouch for the coordinates (%s)",
+    (language) => {
+      it.each([
+        {
+          gap: "a vehicle without a position",
+          prepare: () => useCandidate("order-1", "NONE", null),
+          pins: 5,
+          placements: ["on_map", "on_map"],
+        },
+        {
+          gap: "an order without coordinates",
+          prepare: () =>
+            useOrders([
+              order(1),
+              order(2, { pickup: NO_COORDS, dropoff: NO_COORDS }),
+            ]),
+          pins: 4,
+          placements: ["on_map", "missing_coordinates"],
+        },
+      ])("$gap", async ({ prepare, pins, placements }) => {
+        locale = language;
+        useGoogleOnly();
+        prepare();
+        const answer = holdMapConfig();
+        await show();
+        const expectMap = (center: string | null) => {
+          expect(tiles()).toHaveLength(0);
+          expect(centerText()).toBe(center);
+          expect(`${centerText()} ${alertText()}`).not.toMatch(
+            /座標|coordinate/i,
+          );
+          // The gap stays visible and nothing on the map is lost.
+          expect(pill()).toBe(text("status.degraded_projection"));
+          expect(document.body.textContent).not.toContain(text("status.ready"));
+          expect(all("[data-ops-map-point-kind]")).toHaveLength(pins);
+          expect([placement(1), placement(2)]).toEqual(placements);
+        };
+        expectMap(text("basemap.loading"));
+        expect(alertText()).toBeNull();
+
+        await answer(new Response(null, { status: 503 }));
+        expectMap(text("basemap.failed"));
+        expect(alertText()).toContain(text("basemapNotice.provider"));
+
+        google = "ready";
+        await act(async () => {
+          fireEvent.click(reloadButton()!);
+        });
+        expect(mapsCreated).toBe(1);
+        expectMap(null);
+        expect(alertText()).toBeNull();
+      });
+    },
+  );
 
   it("keeps the coordinate states separate from the basemap state", async () => {
     useCandidate("order-1", "NONE", null);
