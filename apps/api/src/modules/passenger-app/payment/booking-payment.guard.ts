@@ -25,6 +25,7 @@ export async function assertPassengerCanBook(
   client: Pick<PoolClient, "query">,
   passengerId: string,
   paymentMethodId: string,
+  activeProvider?: string | null,
 ): Promise<void> {
   const id = bookingPaymentMethodId(paymentMethodId);
   const account = await client.query(
@@ -38,5 +39,12 @@ export async function assertPassengerCanBook(
       "An active passenger account is required.",
     );
   await assertNoUnpaidPassengerRides(client, passengerId, "booking");
-  await requireActivePaymentMethod(client, passengerId, id, false, true);
+  await requireActivePaymentMethod(
+    client,
+    passengerId,
+    id,
+    false,
+    true,
+    activeProvider,
+  );
 }

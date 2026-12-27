@@ -50,6 +50,9 @@ describe("minimal case-equivalent UUID probe on the selected production service"
     );
     const upper = "ABCDEFAB-ABCD-4ABC-8DEF-ABCDEFABCDEF";
     await service.remove("synthetic_owner", upper);
-    expect(remove).toHaveBeenCalledWith("synthetic_owner", upper.toLowerCase());
+    expect(remove.mock.calls[0]?.slice(0, 2)).toEqual([
+      "synthetic_owner",
+      upper.toLowerCase(),
+    ]);
   });
 });
