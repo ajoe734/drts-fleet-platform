@@ -181,6 +181,8 @@ interface ForwardedNativeEventOrderState {
   seenSyncRequestKeys?: string[];
   preBroadcastEvent?: ForwardedPreBroadcastEventDescriptor | null;
   latestCommittedEvent?: ForwardedCommittedEventDescriptor | null;
+  confirmationDecision?: "local" | "non_local" | null;
+  confirmedLocalDriverId?: string | null;
 }
 
 type ForwardedOrderRecordWithNativeOrder = ForwardedOrderRecord & {
@@ -1183,16 +1185,25 @@ export class ForwarderService implements OnModuleInit {
                 effectiveEpoch,
               )
           : order.candidateDriverIds.includes(driverId);
-      case "sync_failed":
-        return (
-          order.acceptedDriverId === driverId ||
-          (order.acceptedDriverId === null &&
-            this.hasDispatchedAcceptRelayClaimForEpoch(
-              order,
-              driverId,
-              effectiveEpoch,
-            ))
+      case "sync_failed": {
+        if (order.acceptedDriverId === driverId) {
+          return true;
+        }
+        if (order.acceptedDriverId !== null) {
+          return false;
+        }
+        if (
+          this.resolveRoundConfirmationState(order, effectiveEpoch).state ===
+          "confirmed_non_local"
+        ) {
+          return false;
+        }
+        return this.hasDispatchedAcceptRelayClaimForEpoch(
+          order,
+          driverId,
+          effectiveEpoch,
         );
+      }
       case "accept_pending":
       case "confirmed_by_platform":
       case "completed_synced":
@@ -2981,6 +2992,59 @@ export class ForwarderService implements OnModuleInit {
     return retained;
   }
 
+  private readPayloadDriverId(
+    payload: Record<string, unknown> | undefined,
+  ): string | null {
+    if (!payload) {
+      return null;
+    }
+    if (
+      typeof payload.acceptedDriverId === "string" &&
+      payload.acceptedDriverId.trim().length > 0
+    ) {
+      return payload.acceptedDriverId.trim();
+    }
+    if (
+      typeof payload.driverId === "string" &&
+      payload.driverId.trim().length > 0
+    ) {
+      return payload.driverId.trim();
+    }
+    return null;
+  }
+
+  private resolveRoundConfirmationState(
+    canonical: ForwardedOrderRecord,
+    offerEpoch: number,
+  ):
+    | { state: "undecided"; driverId: null }
+    | { state: "confirmed_local"; driverId: string }
+    | { state: "confirmed_non_local"; driverId: null } {
+    const committed = this.readCommittedNativeEventOrderState(canonical);
+    if (committed && committed.offerEpoch === offerEpoch) {
+      if (committed.confirmationDecision === "local") {
+        const localDriverId =
+          committed.confirmedLocalDriverId ?? canonical.acceptedDriverId;
+        return localDriverId
+          ? { state: "confirmed_local", driverId: localDriverId }
+          : { state: "confirmed_non_local", driverId: null };
+      }
+      if (committed.confirmationDecision === "non_local") {
+        return { state: "confirmed_non_local", driverId: null };
+      }
+    }
+    const committedOutcome = this.recordedPlatformOutcome(canonical);
+    if (
+      committedOutcome === "confirmed_by_platform" ||
+      committedOutcome === "completed_synced"
+    ) {
+      return canonical.acceptedDriverId !== null
+        ? { state: "confirmed_local", driverId: canonical.acceptedDriverId }
+        : { state: "confirmed_non_local", driverId: null };
+    }
+    return { state: "undecided", driverId: null };
+  }
+
   private resolveConfirmationAttribution(
     canonical: ForwardedOrderRecord,
     offerEpoch: number,
@@ -2993,15 +3057,7 @@ export class ForwarderService implements OnModuleInit {
       canonical,
       offerEpoch,
     );
-    const payloadDriverId =
-      typeof payload?.acceptedDriverId === "string"
-        ? payload.acceptedDriverId.trim()
-        : typeof payload?.driverId === "string"
-          ? payload.driverId.trim()
-          : "";
-    const alreadyPlatformConfirmed =
-      canonical.status === "confirmed_by_platform" ||
-      canonical.status === "completed_synced";
+    const payloadDriverId = this.readPayloadDriverId(payload) ?? "";
 
     if (payloadDriverId) {
       const matched =
@@ -3027,9 +3083,19 @@ export class ForwarderService implements OnModuleInit {
       };
     }
 
-    if (alreadyPlatformConfirmed && canonical.acceptedDriverId !== null) {
+    const roundConfirmation = this.resolveRoundConfirmationState(
+      canonical,
+      offerEpoch,
+    );
+    if (roundConfirmation.state === "confirmed_local") {
       return {
-        acceptedDriverId: canonical.acceptedDriverId,
+        acceptedDriverId: roundConfirmation.driverId,
+        attributedClaim: null,
+      };
+    }
+    if (roundConfirmation.state === "confirmed_non_local") {
+      return {
+        acceptedDriverId: null,
         attributedClaim: null,
       };
     }
@@ -5117,13 +5183,28 @@ export class ForwarderService implements OnModuleInit {
   private recordedPlatformOutcome(
     order: ForwardedOrderRecord | undefined,
   ): ForwardedOrderStatus | null {
-    const outcome =
-      order?.status === "sync_failed"
-        ? order.lastSyncError?.payload?.recordedPlatformOutcome
-        : order?.status;
-    return PLATFORM_OUTCOMES.has(outcome)
-      ? (outcome as ForwardedOrderStatus)
-      : null;
+    if (!order) {
+      return null;
+    }
+    if (order.status !== "sync_failed") {
+      return PLATFORM_OUTCOMES.has(order.status)
+        ? (order.status as ForwardedOrderStatus)
+        : null;
+    }
+    const errorOutcome = order.lastSyncError?.payload?.recordedPlatformOutcome;
+    if (PLATFORM_OUTCOMES.has(errorOutcome)) {
+      return errorOutcome as ForwardedOrderStatus;
+    }
+    const stored = (order as ForwardedOrderRecordWithNativeOrder)
+      .nativeEventOrderState;
+    if (
+      stored &&
+      stored.offerEpoch === this.resolveRestoredOfferEpoch(order) &&
+      PLATFORM_OUTCOMES.has(stored.outcome)
+    ) {
+      return stored.outcome;
+    }
+    return null;
   }
 
   /**
@@ -5158,11 +5239,23 @@ export class ForwarderService implements OnModuleInit {
         this.resolveRestoredOfferEpoch(previous),
       ).map((claim) => claim.driverId),
     );
-    if (outcome && accepted) {
+    if (outcome === "confirmed_by_platform" || outcome === "completed_synced") {
       // The platform awarded the trip: only the winner still has it to lose,
-      // and a lost race concerns only the others.
-      if (nextStatus === "cancelled_by_platform") return [accepted];
-      drivers.delete(accepted);
+      // and a lost race concerns only the others. When no local driver was
+      // attributed, suppress cancel push only if the platform explicitly named
+      // a non-local winner; if confirmation had no known winner, notify all
+      // accepting local drivers.
+      if (nextStatus === "cancelled_by_platform") {
+        if (accepted) {
+          return [accepted];
+        }
+        return this.readPayloadDriverId(previous.authoritativeSnapshot)
+          ? []
+          : [...drivers];
+      }
+      if (accepted) {
+        drivers.delete(accepted);
+      }
     } else if (accepted) {
       drivers.add(accepted);
     }
@@ -5772,6 +5865,8 @@ export class ForwarderService implements OnModuleInit {
     if (!prior) return null;
     const snapshot = order.authoritativeSnapshot;
     const latestEventRef = parseNativeEventRef(snapshot.providerEventRef);
+    const isConfirmation =
+      prior === "confirmed_by_platform" || prior === "completed_synced";
     return {
       offerEpoch: currentEpoch,
       outcome: prior,
@@ -5779,6 +5874,13 @@ export class ForwarderService implements OnModuleInit {
       maxOccurredAtKey: parseNativeTimeKey(snapshot.providerOccurredAt),
       latestEventRef,
       seenEventRefs: latestEventRef ? [latestEventRef] : [],
+      ...(isConfirmation
+        ? {
+            confirmationDecision:
+              order.acceptedDriverId !== null ? "local" : "non_local",
+            confirmedLocalDriverId: order.acceptedDriverId,
+          }
+        : {}),
     };
   }
 
@@ -5799,6 +5901,7 @@ export class ForwarderService implements OnModuleInit {
       acceptedReconciliationJobIds?: string[] | undefined;
       mismatchCount?: number | null | undefined;
       notes?: string | null | undefined;
+      resolvedAcceptedDriverId?: string | null | undefined;
     },
   ): ForwardedNativeEventOrderState {
     const prev = this.readCommittedNativeEventOrderState(canonical);
@@ -5874,6 +5977,17 @@ export class ForwarderService implements OnModuleInit {
             : {}),
         }
       : null;
+    const isConfirmation =
+      nextStatus === "confirmed_by_platform" ||
+      nextStatus === "completed_synced";
+    const confirmationDecision: "local" | "non_local" | null = isConfirmation
+      ? (meta?.resolvedAcceptedDriverId ?? null) !== null
+        ? "local"
+        : "non_local"
+      : (sameEpochPrev?.confirmationDecision ?? null);
+    const confirmedLocalDriverId: string | null = isConfirmation
+      ? (meta?.resolvedAcceptedDriverId ?? null)
+      : (sameEpochPrev?.confirmedLocalDriverId ?? null);
     return {
       offerEpoch,
       outcome: nextStatus,
@@ -5885,6 +5999,8 @@ export class ForwarderService implements OnModuleInit {
       seenSyncRequestKeys,
       preBroadcastEvent: preBroadcastEvent ? { ...preBroadcastEvent } : null,
       latestCommittedEvent,
+      confirmationDecision,
+      confirmedLocalDriverId,
     };
   }
 
@@ -6102,6 +6218,7 @@ export class ForwarderService implements OnModuleInit {
     order: ForwardedOrderRecord,
     command?: SyncForwardedOrderStatusCommand,
     committedOutcome?: ForwardedOrderStatus | null,
+    nextAcceptedDriverId?: string | null,
   ) {
     const snapshot = { ...order.authoritativeSnapshot };
     // Keep routing updates, but never attribute an older result's evidence or
@@ -6116,13 +6233,40 @@ export class ForwarderService implements OnModuleInit {
     const snapshotMatchesCommitted =
       order.status !== "sync_failed" ||
       (snapshotStatus !== null && snapshotStatus === effectiveCommittedOutcome);
+    const prevSnapshotDriverId = this.readPayloadDriverId(snapshot);
+    const prevConfirmedWinner =
+      prevSnapshotDriverId ??
+      (effectiveCommittedOutcome === "confirmed_by_platform" ||
+      effectiveCommittedOutcome === "completed_synced"
+        ? order.acceptedDriverId
+        : null);
+    const incomingDriverId = this.readPayloadDriverId(command?.payload);
+    const nextWinner =
+      incomingDriverId ??
+      (nextAcceptedDriverId !== undefined &&
+      nextAcceptedDriverId !== order.acceptedDriverId
+        ? nextAcceptedDriverId
+        : (nextAcceptedDriverId ?? prevConfirmedWinner));
+    const winnerChanged =
+      Boolean(command) &&
+      ((prevConfirmedWinner !== null &&
+        nextWinner !== null &&
+        prevConfirmedWinner !== nextWinner) ||
+        ((effectiveCommittedOutcome === "confirmed_by_platform" ||
+          effectiveCommittedOutcome === "completed_synced") &&
+          prevConfirmedWinner !== nextWinner));
     const changed =
       !command ||
       !snapshotMatchesCommitted ||
-      snapshot.nativeStatus !== command.nativeStatus;
+      snapshot.nativeStatus !== command.nativeStatus ||
+      winnerChanged;
     delete snapshot.providerSequence;
     delete snapshot.providerOccurredAt;
     delete snapshot.providerEventRef;
+    if (!command || winnerChanged || incomingDriverId !== null) {
+      delete snapshot.acceptedDriverId;
+      delete snapshot.driverId;
+    }
     if (changed) {
       if (
         snapshot.result === snapshot.nativeStatus ||
@@ -6359,12 +6503,14 @@ export class ForwarderService implements OnModuleInit {
               previousUpdatedAt: canonical.updatedAt,
               acceptedPreviousUpdatedAts,
               committedUpdatedAt: updatedAt,
+              resolvedAcceptedDriverId: draft.acceptedDriverId,
             },
           );
         draft.authoritativeSnapshot = this.nativeSnapshot(
           canonical,
           command,
           this.recordedPlatformOutcome(canonical),
+          draft.acceptedDriverId,
         );
         draft.updatedAt = updatedAt;
         if (draft.reconciliationJob?.status === "queued") {
@@ -7059,6 +7205,7 @@ export class ForwarderService implements OnModuleInit {
               acceptedReconciliationJobIds,
               mismatchCount: command.mismatchCount,
               notes: normalizedNotes,
+              resolvedAcceptedDriverId: draft.acceptedDriverId,
             },
           );
         if (normalizedRequestId) {
@@ -7090,6 +7237,7 @@ export class ForwarderService implements OnModuleInit {
           canonical,
           command,
           this.recordedPlatformOutcome(canonical),
+          draft.acceptedDriverId,
         );
         draft.lastSyncError = null;
         draft.manualFallback = {

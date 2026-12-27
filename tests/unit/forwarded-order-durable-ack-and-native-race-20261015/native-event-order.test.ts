@@ -5146,4 +5146,547 @@ describe("C034 ordered platform outcomes in a forwarded offer", () => {
       );
     }
   });
+
+  it("unifies round confirmation attribution across sync, reconciliation, sync_failed masking, and snapshot winner/round isolation (Codex2 Round 8 #1/#2)", async () => {
+    const db = createTransactionalSqlDouble();
+    const a = await db.newInstance();
+    const b = await db.newInstance();
+    const c = await db.newInstance();
+    const driver2 = "drv-demo-004";
+    const ds = [driverId, driver2];
+    const pickup = f.inboundOrder.payload.pickup;
+    const dropoff = f.inboundOrder.payload.dropoff;
+    let reqSeq = 0;
+    const nextReq = (tag: string) => `r9-${tag}-${++reqSeq}`;
+
+    const attachPushSpy = (inst: typeof c) => {
+      const dispatchTerminalStatus = vi.fn();
+      (
+        inst.service as unknown as {
+          urgentPushDispatcher: {
+            dispatchTerminalStatus: typeof dispatchTerminalStatus;
+          };
+        }
+      ).urgentPushDispatcher = { dispatchTerminalStatus };
+      return dispatchTerminalStatus;
+    };
+    const pushC = attachPushSpy(c);
+
+    const makeOrder = async (tag: string) => {
+      const id = (
+        await a.ctrl.ingestInboundOrder(
+          {
+            ...f.inboundOrder,
+            externalOrderId: `F09-r9-${tag}-${++reqSeq}`,
+            payload: {
+              ...f.inboundOrder.payload,
+              serviceBucket: "business_dispatch",
+            },
+          },
+          nextReq("ingest"),
+        )
+      ).data.mirrorOrderId;
+      await a.ctrl.broadcastOrder(
+        id,
+        { candidateDriverIds: ds },
+        nextReq("bc"),
+      );
+      return id;
+    };
+
+    const dualAccept = async (id: string) => {
+      let release!: () => void;
+      let count = 0;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      await Promise.all(
+        [a, b].map(async (inst, idx) => {
+          const adapter = (
+            inst.service as unknown as {
+              findAdapter: (code: string) => {
+                accept: (q: unknown) => Promise<unknown>;
+              };
+            }
+          ).findAdapter(f.inboundOrder.platformCode);
+          const orig = adapter.accept.bind(adapter);
+          adapter.accept = async (q: unknown) => {
+            if (++count === 2) {
+              release();
+            }
+            await gate;
+            return orig(q);
+          };
+          try {
+            await inst.service.relayDriverAccept(
+              id,
+              { driverId: ds[idx]! },
+              nextReq(`take-${idx}`),
+            );
+          } finally {
+            adapter.accept = orig;
+          }
+        }),
+      );
+    };
+
+    const readTask = async (inst: typeof c, driver: string, id: string) =>
+      (
+        await inst.ctrl.listDriverTaskViews(
+          driverIdent(driver),
+          undefined,
+          nextReq("task"),
+        )
+      ).data.items.find((item) => item.taskId === id) ?? null;
+
+    // 1. foreign: only 001 accepted, #1 confirmed 004 (no local basis) -> #2 omitted driver stays null
+    {
+      const id = await makeOrder("foreign-sync");
+      await a.service.relayDriverAccept(id, { driverId }, nextReq("f-take"));
+      await c.ctrl.syncNativeStatus(
+        id,
+        {
+          nativeStatus: "confirmed_by_platform",
+          payload: { providerSequence: 1, acceptedDriverId: driver2 },
+        },
+        nextReq("f-c1"),
+      );
+      expect(db.readDurable(id)?.acceptedDriverId).toBeNull();
+      expect(await readTask(c, driverId, id)).toBeNull();
+      expect(await readTask(c, driver2, id)).toBeNull();
+
+      await c.ctrl.syncNativeStatus(
+        id,
+        {
+          nativeStatus: "completed",
+          payload: { providerSequence: 2, settlementReference: "SIM-only-004" },
+        },
+        nextReq("f-c2"),
+      );
+      const dur = db.readDurable(id)!;
+      const fresh = await db.newInstance();
+      const got = (await fresh.ctrl.listForwardedOrders()).data.items.find(
+        (item) => item.mirrorOrderId === id,
+      )!;
+      expect(dur.acceptedDriverId).toBeNull();
+      expect(got.acceptedDriverId).toBeNull();
+      expect(dur.authoritativeSnapshot.acceptedDriverId).toBe(driver2);
+      expect(dur.authoritativeSnapshot.settlementReference).toBe(
+        "SIM-only-004",
+      );
+      expect(await readTask(fresh, driverId, id)).toBeNull();
+      expect(await readTask(fresh, driver2, id)).toBeNull();
+
+      // Explicit #3 naming 004 (still no local basis) must NOT grant task to 004
+      await c.ctrl.syncNativeStatus(
+        id,
+        {
+          nativeStatus: "completed",
+          payload: { providerSequence: 3, acceptedDriverId: driver2 },
+        },
+        nextReq("f-c3-foreign"),
+      );
+      expect(db.readDurable(id)?.acceptedDriverId).toBeNull();
+      expect(await readTask(c, driver2, id)).toBeNull();
+
+      // Legal explicit correction #4 naming 001 (who DID accept) grants 001 and clears 004 settlement
+      await c.ctrl.syncNativeStatus(
+        id,
+        {
+          nativeStatus: "completed",
+          payload: { providerSequence: 4, acceptedDriverId: driverId },
+        },
+        nextReq("f-c4-local"),
+      );
+      const corrected = db.readDurable(id)!;
+      expect(corrected.acceptedDriverId).toBe(driverId);
+      expect(corrected.authoritativeSnapshot.acceptedDriverId).toBe(driverId);
+      expect(
+        corrected.authoritativeSnapshot.settlementReference,
+      ).toBeUndefined();
+      expect((await readTask(c, driverId, id))?.driverActionState).toBe(
+        "completed",
+      );
+    }
+
+    // 1b. foreign masked by sync_failed (direct sync AND reconciliation cross-check + 0 cancel pushes to 001)
+    for (const mode of ["sync", "recon"] as const) {
+      const id = await makeOrder(`foreign-masked-${mode}`);
+      await a.service.relayDriverAccept(id, { driverId }, nextReq("fm-take"));
+      await c.ctrl.syncNativeStatus(
+        id,
+        {
+          nativeStatus: "confirmed_by_platform",
+          payload: { providerSequence: 1, acceptedDriverId: driver2 },
+        },
+        nextReq("fm-c1"),
+      );
+      await a.ctrl.reportSyncFailure(
+        id,
+        { errorCode: "SIM", errorMessage: "SIM", retryable: true },
+        nextReq("fm-err"),
+      );
+      // During sync_failed, neither 001 nor 004 may see the task
+      expect(await readTask(c, driverId, id)).toBeNull();
+      expect(await readTask(c, driver2, id)).toBeNull();
+
+      const payload = {
+        providerSequence: 2,
+        settlementReference: "SIM-only-004",
+      };
+      if (mode === "recon") {
+        await b.ctrl.completeReconciliation(
+          id,
+          { nativeStatus: "completed", mismatchCount: 0, payload },
+          nextReq("fm-rec"),
+        );
+      } else {
+        await c.ctrl.syncNativeStatus(
+          id,
+          { nativeStatus: "completed", payload },
+          nextReq("fm-sync"),
+        );
+      }
+      const dur = db.readDurable(id)!;
+      expect(dur.acceptedDriverId).toBeNull();
+      expect(dur.reconciliationJob?.status).toBe("completed");
+      expect(dur.authoritativeSnapshot.acceptedDriverId).toBe(driver2);
+      expect(dur.authoritativeSnapshot.settlementReference).toBe(
+        "SIM-only-004",
+      );
+      expect(await readTask(c, driverId, id)).toBeNull();
+      expect(await readTask(c, driver2, id)).toBeNull();
+
+      pushC.mockClear();
+      await c.ctrl.syncNativeStatus(
+        id,
+        {
+          nativeStatus: "cancelled_by_platform",
+          payload: { providerSequence: 3 },
+        },
+        nextReq("fm-cancel"),
+      );
+      expect(pushC).toHaveBeenCalledTimes(1);
+      expect(pushC.mock.calls[0]![0].driverIds).toEqual([]);
+    }
+
+    // 2. masked & 3. recon: both accepted, #1 confirmed 004, reportSyncFailure -> omitted #2 restores 004
+    for (const mode of ["masked", "recon"] as const) {
+      const id = await makeOrder(mode);
+      await dualAccept(id);
+      await c.ctrl.syncNativeStatus(
+        id,
+        {
+          nativeStatus: "confirmed_by_platform",
+          payload: { providerSequence: 1, acceptedDriverId: driver2 },
+        },
+        nextReq("mr-c1"),
+      );
+      await a.ctrl.reportSyncFailure(
+        id,
+        { errorCode: "SIM", errorMessage: "SIM", retryable: true },
+        nextReq("mr-err"),
+      );
+      expect((await readTask(c, driver2, id))?.driverActionState).toBe(
+        "blocked",
+      );
+      expect(await readTask(c, driverId, id)).toBeNull();
+
+      const payload = {
+        providerSequence: 2,
+        settlementReference: "SIM-only-004",
+      };
+      if (mode === "recon") {
+        await b.ctrl.completeReconciliation(
+          id,
+          { nativeStatus: "completed", mismatchCount: 0, payload },
+          nextReq("mr-rec"),
+        );
+      } else {
+        await c.ctrl.syncNativeStatus(
+          id,
+          { nativeStatus: "completed", payload },
+          nextReq("mr-sync"),
+        );
+      }
+      const dur = db.readDurable(id)!;
+      const fresh = await db.newInstance();
+      const got = (await fresh.ctrl.listForwardedOrders()).data.items.find(
+        (item) => item.mirrorOrderId === id,
+      )!;
+      expect(dur.status).toBe("completed_synced");
+      expect(dur.acceptedDriverId).toBe(driver2);
+      expect(got.acceptedDriverId).toBe(driver2);
+      expect(dur.reconciliationJob?.status).toBe("completed");
+      expect(dur.authoritativeSnapshot.settlementReference).toBe(
+        "SIM-only-004",
+      );
+      expect((await readTask(fresh, driver2, id))?.driverActionState).toBe(
+        "completed",
+      );
+      expect(await readTask(fresh, driverId, id)).toBeNull();
+    }
+
+    // 2b. masked cancellation push count: only winner 004 receives 1 push
+    {
+      const id = await makeOrder("masked-cancel-push");
+      await dualAccept(id);
+      await c.ctrl.syncNativeStatus(
+        id,
+        {
+          nativeStatus: "confirmed_by_platform",
+          payload: { providerSequence: 1, acceptedDriverId: driver2 },
+        },
+        nextReq("mcp-c1"),
+      );
+      await a.ctrl.reportSyncFailure(
+        id,
+        { errorCode: "SIM", errorMessage: "SIM", retryable: true },
+        nextReq("mcp-err"),
+      );
+      pushC.mockClear();
+      await c.ctrl.syncNativeStatus(
+        id,
+        {
+          nativeStatus: "cancelled_by_platform",
+          payload: { providerSequence: 2 },
+        },
+        nextReq("mcp-cancel"),
+      );
+      expect(pushC).toHaveBeenCalledTimes(1);
+      expect(pushC.mock.calls[0]![0].driverIds).toEqual([driver2]);
+    }
+
+    // 4. change (direct sync, reconciliation, driverId alias, explicit new settlement)
+    for (const variant of ["sync", "recon", "alias", "new-settle"] as const) {
+      const id = await makeOrder(`change-${variant}`);
+      await dualAccept(id);
+      await c.ctrl.syncNativeStatus(
+        id,
+        {
+          nativeStatus: "confirmed_by_platform",
+          payload: { providerSequence: 1, acceptedDriverId: driver2 },
+        },
+        nextReq("ch-c1"),
+      );
+      await c.ctrl.syncNativeStatus(
+        id,
+        {
+          nativeStatus: "completed",
+          payload: {
+            providerSequence: 2,
+            settlementReference: "SIM-only-004",
+            completedAt: "2026-12-27T12:00:00Z",
+          },
+        },
+        nextReq("ch-c2"),
+      );
+      const payload: Record<string, unknown> =
+        variant === "alias"
+          ? { providerSequence: 3, driverId }
+          : variant === "new-settle"
+            ? {
+                providerSequence: 3,
+                acceptedDriverId: driverId,
+                settlementReference: "SIM-only-001",
+              }
+            : { providerSequence: 3, acceptedDriverId: driverId };
+      if (variant === "recon") {
+        await a.ctrl.reportSyncFailure(
+          id,
+          { errorCode: "SIM", errorMessage: "SIM", retryable: true },
+          nextReq("ch-err"),
+        );
+        await b.ctrl.completeReconciliation(
+          id,
+          { nativeStatus: "completed", mismatchCount: 0, payload },
+          nextReq("ch-rec"),
+        );
+      } else {
+        await c.ctrl.syncNativeStatus(
+          id,
+          { nativeStatus: "completed", payload },
+          nextReq("ch-c3"),
+        );
+      }
+      const dur = db.readDurable(id)!;
+      expect(dur.acceptedDriverId).toBe(driverId);
+      if (variant === "alias") {
+        expect(dur.authoritativeSnapshot.acceptedDriverId).toBeUndefined();
+        expect(dur.authoritativeSnapshot.driverId).toBe(driverId);
+      } else {
+        expect(dur.authoritativeSnapshot.acceptedDriverId).toBe(driverId);
+      }
+      expect(dur.authoritativeSnapshot.settlementReference).toBe(
+        variant === "new-settle" ? "SIM-only-001" : undefined,
+      );
+      expect(dur.authoritativeSnapshot.completedAt).toBeUndefined();
+      expect(dur.authoritativeSnapshot.pickup).toEqual(pickup);
+      expect(dur.authoritativeSnapshot.dropoff).toEqual(dropoff);
+      expect((await readTask(c, driverId, id))?.driverActionState).toBe(
+        "completed",
+      );
+      expect(await readTask(c, driver2, id)).toBeNull();
+    }
+
+    // 5. same: same winner supplementary update keeps settlementReference, completedAt, routing
+    for (const variant of ["omit", "repeat-driver", "recon"] as const) {
+      const id = await makeOrder(`same-${variant}`);
+      await dualAccept(id);
+      await c.ctrl.syncNativeStatus(
+        id,
+        {
+          nativeStatus: "confirmed_by_platform",
+          payload: { providerSequence: 1, acceptedDriverId: driver2 },
+        },
+        nextReq("sa-c1"),
+      );
+      await c.ctrl.syncNativeStatus(
+        id,
+        {
+          nativeStatus: "completed",
+          payload: {
+            providerSequence: 2,
+            settlementReference: "SIM-only-004",
+            completedAt: "2026-12-27T12:00:00Z",
+          },
+        },
+        nextReq("sa-c2"),
+      );
+      const payload: Record<string, unknown> =
+        variant === "repeat-driver"
+          ? {
+              providerSequence: 3,
+              acceptedDriverId: driver2,
+              notes: "verified",
+            }
+          : { providerSequence: 3, notes: "verified" };
+      if (variant === "recon") {
+        await a.ctrl.reportSyncFailure(
+          id,
+          { errorCode: "SIM", errorMessage: "SIM", retryable: true },
+          nextReq("sa-err"),
+        );
+        await b.ctrl.completeReconciliation(
+          id,
+          { nativeStatus: "completed", mismatchCount: 0, payload },
+          nextReq("sa-rec"),
+        );
+      } else {
+        await c.ctrl.syncNativeStatus(
+          id,
+          { nativeStatus: "completed", payload },
+          nextReq("sa-c3"),
+        );
+      }
+      const dur = db.readDurable(id)!;
+      expect(dur.acceptedDriverId).toBe(driver2);
+      expect(dur.authoritativeSnapshot.settlementReference).toBe(
+        "SIM-only-004",
+      );
+      expect(dur.authoritativeSnapshot.completedAt).toBe(
+        "2026-12-27T12:00:00Z",
+      );
+      expect(dur.authoritativeSnapshot.notes).toBe("verified");
+      expect(dur.authoritativeSnapshot.pickup).toEqual(pickup);
+      expect(dur.authoritativeSnapshot.dropoff).toEqual(dropoff);
+    }
+
+    // 6. round: cross-round clears prior acceptedDriverId AND driverId alias + settlement/completedAt
+    for (const driverKey of ["acceptedDriverId", "driverId"] as const) {
+      for (const mode of ["sync", "recon"] as const) {
+        const id = await makeOrder(`round-${driverKey}-${mode}`);
+        await a.service.relayDriverAccept(id, { driverId }, nextReq("rd-t1"));
+        await c.ctrl.syncNativeStatus(
+          id,
+          {
+            nativeStatus: "cancelled_by_platform",
+            payload: {
+              providerSequence: 1,
+              [driverKey]: driverId,
+              settlementReference: "SIM-r1",
+              completedAt: "2026-12-27T10:00:00Z",
+            },
+          },
+          nextReq("rd-c1"),
+        );
+        await a.ctrl.broadcastOrder(
+          id,
+          { candidateDriverIds: [driver2] },
+          nextReq("rd-bc2"),
+        );
+        const afterBc = db.readDurable(id)!;
+        expect(afterBc.offerEpoch).toBe(2);
+        expect(afterBc.authoritativeSnapshot.acceptedDriverId).toBeUndefined();
+        expect(afterBc.authoritativeSnapshot.driverId).toBeUndefined();
+        expect(
+          afterBc.authoritativeSnapshot.settlementReference,
+        ).toBeUndefined();
+        expect(afterBc.authoritativeSnapshot.completedAt).toBeUndefined();
+        expect(afterBc.authoritativeSnapshot.pickup).toEqual(pickup);
+        expect(afterBc.authoritativeSnapshot.dropoff).toEqual(dropoff);
+
+        await a.service.relayDriverAccept(
+          id,
+          { driverId: driver2 },
+          nextReq("rd-t2"),
+        );
+        if (mode === "recon") {
+          await a.ctrl.reportSyncFailure(
+            id,
+            { errorCode: "SIM", errorMessage: "SIM", retryable: true },
+            nextReq("rd-err"),
+          );
+          await b.ctrl.completeReconciliation(
+            id,
+            { nativeStatus: "completed", mismatchCount: 0, payload: {} },
+            nextReq("rd-rec"),
+          );
+        } else {
+          await c.ctrl.syncNativeStatus(
+            id,
+            { nativeStatus: "completed", payload: {} },
+            nextReq("rd-done"),
+          );
+        }
+        const done = db.readDurable(id)!;
+        expect(done.acceptedDriverId).toBe(driver2);
+        expect(done.authoritativeSnapshot.acceptedDriverId).toBeUndefined();
+        expect(done.authoritativeSnapshot.driverId).toBeUndefined();
+        expect(done.authoritativeSnapshot.settlementReference).toBeUndefined();
+        expect((await readTask(c, driver2, id))?.driverActionState).toBe(
+          "completed",
+        );
+        expect(await readTask(c, driverId, id)).toBeNull();
+      }
+    }
+
+    // 7. undecided controls: single acceptor -> attributes 001; dual acceptors -> null
+    {
+      const idSingle = await makeOrder("undecided-single");
+      await a.service.relayDriverAccept(
+        idSingle,
+        { driverId },
+        nextReq("us-take"),
+      );
+      await c.ctrl.syncNativeStatus(
+        idSingle,
+        { nativeStatus: "completed", payload: { providerSequence: 1 } },
+        nextReq("us-done"),
+      );
+      expect(db.readDurable(idSingle)?.acceptedDriverId).toBe(driverId);
+
+      const idDual = await makeOrder("undecided-dual");
+      await dualAccept(idDual);
+      await c.ctrl.syncNativeStatus(
+        idDual,
+        {
+          nativeStatus: "confirmed_by_platform",
+          payload: { providerSequence: 1 },
+        },
+        nextReq("ud-conf"),
+      );
+      expect(db.readDurable(idDual)?.acceptedDriverId).toBeNull();
+    }
+  });
 });
