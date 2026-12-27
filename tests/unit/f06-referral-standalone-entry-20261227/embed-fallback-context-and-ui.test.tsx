@@ -101,7 +101,7 @@ function makeSession(entryHost: string) {
     entryHost,
     drtsPassengerId: "passenger-001",
     identityActive: true,
-    navigationContext: undefined,
+    recoveryScope: "unit-scope",
     consent: { requiredScopes: [], bundleVersion: null, grantedAt: null },
     identity: {
       actorType: "referral_passenger",

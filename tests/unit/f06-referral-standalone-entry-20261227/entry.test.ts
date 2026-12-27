@@ -36,14 +36,19 @@ function verifyEntry(value: string, origin: string, referring: string) {
 }
 
 function extractDevScript(exposure: string) {
-  const begin = wf.indexOf('referral_passenger_origin=""');
-  const end = wf.indexOf('auth_allowed_origins=""', begin);
-  expect(begin).toBeGreaterThan(
-    wf.indexOf('passenger_app_cloud_run_origin="$(gcloud'),
+  const stepStart = wf.indexOf(
+    "- name: Resolve Referral standalone passenger entry",
   );
-  expect(end).toBeGreaterThan(begin);
-  return wf
-    .slice(begin, end)
+  const stepEnd = wf.indexOf("- name: Deploy — referral-embed-web", stepStart);
+  expect(stepStart).toBeGreaterThan(-1);
+  expect(stepEnd).toBeGreaterThan(stepStart);
+  const step = wf.slice(stepStart, stepEnd);
+  const begin = step.indexOf('referral_passenger_origin=""');
+  expect(begin).toBeGreaterThan(
+    step.indexOf('passenger_app_cloud_run_origin="$(gcloud'),
+  );
+  return step
+    .slice(begin)
     .replace(
       "${{ needs.prepare.outputs.passenger_app_exposure_flag }}",
       exposure,
@@ -124,8 +129,8 @@ describe("F06 referral to a passenger login in the same environment", () => {
           DEV_PAX_BUREAU_ENTRY_HOST: front,
         },
       }).trim();
-      const suffix = output.replace(/^referral_standalone_env=/, "");
-      const marker = "${{ steps.api_env.outputs.referral_standalone_env }}";
+      const suffix = output.replace(/^env=/, "");
+      const marker = "${{ steps.referral_standalone.outputs.env }}";
       const step = wf
         .split("- name: Deploy — referral-embed-web")[1]!
         .split("- name:")[0]!;
