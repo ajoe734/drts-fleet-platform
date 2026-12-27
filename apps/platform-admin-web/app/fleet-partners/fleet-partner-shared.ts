@@ -270,6 +270,14 @@ export function normalizeAffiliationRecord(
   };
 }
 
+function ruleFormulaInputs(formula: FleetRuleFormula) {
+  return {
+    // The tiered bonus uses rateBps as its trip count threshold.
+    usesRateBps: formula === "percent_of_gross" || formula === "tiered_bonus",
+    usesFixedAmount: formula !== "percent_of_gross",
+  };
+}
+
 export function normalizeRuleRecord(
   input: unknown,
 ): FleetPartnerRevenueShareRuleRecord {
@@ -279,6 +287,9 @@ export function normalizeRuleRecord(
     (firstString(record, "appliesTo") as FleetRuleAppliesTo) || "all_trips";
   const scopeValue = (scope: FleetRuleAppliesTo, value: unknown) =>
     appliesTo === scope ? asString(value) || undefined : undefined;
+  const formula =
+    (firstString(record, "formula") as FleetRuleFormula) || "percent_of_gross";
+  const { usesRateBps, usesFixedAmount } = ruleFormulaInputs(formula);
 
   return {
     ruleId: firstString(record, "ruleId", "id"),
@@ -291,11 +302,11 @@ export function normalizeRuleRecord(
     ),
     sourcePlatform: scopeValue("platform_source", record.sourcePlatform),
     driverGroup: scopeValue("driver_group", record.driverGroupId),
-    formula:
-      (firstString(record, "formula") as FleetRuleFormula) ||
-      "percent_of_gross",
-    rateBps: firstNumber(record, "rateBps"),
-    fixedAmountMinor: firstNumber(record, "fixedAmountMinor"),
+    formula,
+    rateBps: usesRateBps ? firstNumber(record, "rateBps") : undefined,
+    fixedAmountMinor: usesFixedAmount
+      ? firstNumber(record, "fixedAmountMinor")
+      : undefined,
     effectiveFrom: firstString(record, "effectiveFrom"),
     effectiveUntil: asString(record.effectiveUntil) || undefined,
     active:
@@ -520,10 +531,11 @@ export async function createRevenueShareRule(
   if (form.appliesTo === "driver_group" && form.driverGroup) {
     body.driverGroupId = form.driverGroup;
   }
-  if (form.rateBps) {
+  const { usesRateBps, usesFixedAmount } = ruleFormulaInputs(form.formula);
+  if (usesRateBps && form.rateBps) {
     body.rateBps = Number(form.rateBps);
   }
-  if (form.fixedAmountMinor) {
+  if (usesFixedAmount && form.fixedAmountMinor) {
     body.fixedAmountMinor = Number(form.fixedAmountMinor);
   }
   if (form.effectiveUntil) {
