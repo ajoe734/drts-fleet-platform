@@ -145,18 +145,54 @@ function roundUsd(amount) {
  * Reserves the conservative worst-case USD upper bound BEFORE any paid action
  * or Cloud Run Job compute starts. Never treats a timeout alone as a dollar cap.
  */
-export function reserveRunBudget({
-  cases,
-  dry_run = true,
-  provider = "gemini_live",
-  includes_tts = false,
-  job_vcpu = 1,
-  job_memory_gib = 1,
-  job_max_seconds = EXECUTION_ENVELOPE.taskTimeoutSeconds,
-  pricing = CONSERVATIVE_PRICING_SCHEDULE,
-  prepared_budget,
-  max_budget_usd = MAX_DISPATCH_BUDGET_USD,
-}) {
+export function reserveRunBudget(options) {
+  return calculateRunBudget(options, false);
+}
+
+// A planning comparison only. One separately initiated, non-case read-only
+// probe, using one standard duration and one TTS allowance. Do not add a
+// fictitious catalogue case, share the boot trace or price compute twice.
+export function previewBudgetWithReadonlyProbe(cases, provider) {
+  const deny = (reason) => ({ liveAuthorized: false, reason });
+  if (
+    !Array.isArray(cases) ||
+    !cases.length ||
+    !["gemini_live", "openai_realtime"].includes(provider) ||
+    new Set(cases).size !== cases.length
+  )
+    return deny("budget_unverified");
+  for (const id of cases) {
+    if (!LIVE_SESSION_CASE_IDS.has(id) || PREPARED_CASE_IDS.includes(id))
+      return deny("budget_unverified");
+  }
+  const result = calculateRunBudget(
+    { cases, provider, dry_run: false, includes_tts: true },
+    true,
+  );
+  if (!result.ok) return deny(result.detail_code ?? result.reason);
+  return {
+    liveAuthorized: false,
+    reason: null,
+    sessions: result.planned_provider_sessions,
+    usdMicros: Math.round(result.reserved_usd * 1_000_000),
+  };
+}
+
+function calculateRunBudget(
+  {
+    cases,
+    dry_run = true,
+    provider = "gemini_live",
+    includes_tts = false,
+    job_vcpu = 1,
+    job_memory_gib = 1,
+    job_max_seconds = EXECUTION_ENVELOPE.taskTimeoutSeconds,
+    pricing = CONSERVATIVE_PRICING_SCHEDULE,
+    prepared_budget,
+    max_budget_usd = MAX_DISPATCH_BUDGET_USD,
+  },
+  withReadonlyProbe,
+) {
   if (!Array.isArray(cases) || cases.length === 0) {
     return {
       ok: false,
@@ -255,9 +291,14 @@ export function reserveRunBudget({
       EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
     );
   }
+  if (withReadonlyProbe)
+    plannedSessionDurations.push(
+      EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
+    );
   const plannedSessions = plannedSessionDurations.length;
   const plannedSessionCostUnits = plannedSessionDurations.reduce(
-    (sum, sec) => sum + sec / EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
+    (sum, sec) =>
+      sum + sec / EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
     0,
   );
 
@@ -361,7 +402,9 @@ export function reserveRunBudget({
         max_budget_usd,
       };
     }
-    const ttsCases = cases.filter((id) => LIVE_SESSION_CASE_IDS.has(id)).length;
+    const ttsCases =
+      cases.filter((id) => LIVE_SESSION_CASE_IDS.has(id)).length +
+      (withReadonlyProbe ? 1 : 0);
     ttsUsd =
       ((ttsCases * pricing.cloud_tts_max_chars_per_case) / 1_000_000) *
       pricing.cloud_tts_usd_per_million_chars;

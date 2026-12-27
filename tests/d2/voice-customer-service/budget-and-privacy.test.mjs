@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import {
   CONSERVATIVE_PRICING_SCHEDULE,
@@ -8,6 +9,8 @@ import {
   formatSafeStructuredLog,
   hashOpaqueId,
   plannedProviderSessionDurationsForCase,
+  plannedProviderSessionsForCase,
+  previewBudgetWithReadonlyProbe,
   reserveRunBudget,
   scanObjectForDeniedPatterns,
   scanTextForDeniedPatterns,
@@ -204,4 +207,103 @@ test("deny-pattern scanner blocks tokens, emails, Taiwan phones, stack traces, a
 
   const digest = hashOpaqueId("opaque-session-id");
   assert.match(digest, /^[a-f0-9]{64}$/);
+});
+
+test("previewBudgetWithReadonlyProbe prices one extra call and TTS while computing job once and preserving all 2040 legacy results", () => {
+  const expectedLegacyDigest =
+    "20f4a3e8a7a2849797b902531c77e5209f84ef415e4af83c955e4b19237bab2e";
+  const hash = createHash("sha256");
+  let count = 0;
+  for (const provider of ["gemini_live", "openai_realtime"]) {
+    for (let mask = 1; mask < 1 << D2_CASE_IDS.length; mask++) {
+      for (const dry_run of [true, false]) {
+        for (const includes_tts of [true, false]) {
+          const request = {
+            cases: D2_CASE_IDS.filter((_, i) => (mask >> i) & 1),
+            provider,
+            dry_run,
+            includes_tts,
+          };
+          hash.update(
+            JSON.stringify([request, reserveRunBudget(request)]) + "\n",
+          );
+          count++;
+        }
+      }
+    }
+  }
+  assert.equal(count, 2040);
+  assert.equal(hash.digest("hex"), expectedLegacyDigest);
+
+  for (const provider of ["gemini_live", "openai_realtime"]) {
+    const gemini = provider === "gemini_live";
+    const unitMicros = gemini ? 43440 : 190000;
+    const r03 = previewBudgetWithReadonlyProbe(["VA-R03"], provider);
+    assert.deepEqual(r03, {
+      liveAuthorized: false,
+      reason: null,
+      sessions: 2,
+      usdMicros: 23850 + 2 * (unitMicros + 6400),
+    });
+    for (const id of ["VA-R05", "VA-R06"]) {
+      const baseSessions = plannedProviderSessionsForCase(id, provider);
+      const units = baseSessions + 1 + (id === "VA-R06" ? 2 : 0);
+      assert.deepEqual(previewBudgetWithReadonlyProbe([id], provider), {
+        liveAuthorized: false,
+        reason: null,
+        sessions: baseSessions + 1,
+        usdMicros: 23850 + units * unitMicros + 2 * 6400,
+      });
+    }
+    const base = reserveRunBudget({
+      cases: ["VA-R03"],
+      provider,
+      dry_run: false,
+      includes_tts: true,
+    });
+    assert.deepEqual(
+      reserveRunBudget({
+        cases: ["VA-R03"],
+        provider,
+        dry_run: false,
+        includes_tts: true,
+        withReadonlyProbe: true,
+      }),
+      base,
+    );
+  }
+
+  // OpenAI R05 (7) + R03 (1) + independent readonly probe (1) = 9 > 8.
+  assert.deepEqual(
+    previewBudgetWithReadonlyProbe(["VA-R05", "VA-R03"], "openai_realtime"),
+    {
+      liveAuthorized: false,
+      reason: "session_count_exceeds_envelope",
+    },
+  );
+  // Gemini R06 (5) + R03 (1) + R01 (1) + A02 (1) + probe (1) = 9 > 8.
+  assert.deepEqual(
+    previewBudgetWithReadonlyProbe(
+      ["VA-R06", "VA-R03", "VA-R01", "VA-A02"],
+      "gemini_live",
+    ),
+    {
+      liveAuthorized: false,
+      reason: "session_count_exceeds_envelope",
+    },
+  );
+
+  for (const [cases, provider] of [
+    [[], "gemini_live"],
+    [["VA-R03", "VA-R03"], "gemini_live"],
+    [["VA-R03", "VA-B06"], "gemini_live"],
+    [["VA-R03", "VA-A01"], "gemini_live"],
+    [["VA-R03", "VA-G08"], "openai_realtime"],
+    [["VA-R03"], "unsupported"],
+  ]) {
+    assert.deepEqual(previewBudgetWithReadonlyProbe(cases, provider), {
+      liveAuthorized: false,
+      reason: "budget_unverified",
+    });
+  }
 });
