@@ -7,6 +7,7 @@ import {
   previewBudgetWithReadonlyProbe as preview,
   reserveRunBudget,
 } from "../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
+import { evaluateAllCases } from "../../../../tools/voice-d2-live-provider/scenario-evaluator.mjs";
 import {
   TASK_MAX_BUDGET_USD as FULL_BOOKING_TASK_MAX_BUDGET_USD,
   cases as FULL_BOOKING_CASES,
@@ -20,8 +21,10 @@ import {
   classifySipCatalog,
   inspectSipCase,
   inspectSipCaseDetail,
+  providerProtocolLimitForCase,
   sipBudgetSpecSha256,
   summarizeSipSmoke,
+  workerMinimumFloorForCase,
 } from "./sip-budget.mjs";
 
 const offline = () => assert.fail("unexpected network activity");
@@ -131,8 +134,9 @@ for (const provider of providers) {
   );
   test(
     provider +
-      " classifies all 86 cases, 77 D2 obligations and exact refusal reasons",
+      " classifies all 86 cases, 77 D2 obligations, protocol limits, and exact refusal reasons",
     () => {
+      const isGemini = provider === "gemini_live";
       const report = classifySipCatalog(provider);
       assert.equal(report.ok, true);
       assert.equal(report.liveAuthorized, false);
@@ -143,25 +147,36 @@ for (const provider of providers) {
       assert.equal(report.counts.d2Cases, 77);
       assert.equal(report.counts.nonD2Cases, 9);
       assert.equal(report.counts.referencePricedCases, 7);
+      assert.equal(report.counts.protocolUnsupportedCases, isGemini ? 2 : 0);
+      assert.equal(report.counts.formalEstimableCases, 0);
       assert.equal(report.counts.reservableCases, 0);
       assert.equal(report.counts.smokeSteps, 10);
       assert.equal(report.counts.distinctSmokeD2Cases, 15);
       assert.equal(report.counts.smokeReferencePricedCases, 1);
+
+      const expectedD2ByReason = isGemini
+        ? {
+            sip_limits_unverified: 5,
+            provider_protocol_has_no_arguments_delta: 1,
+            provider_responses_not_named: 1,
+            missing_prepared_quota: 3,
+            no_independent_boot_budget: 1,
+            missing_sip_booking_bounds: 1,
+            missing_session_plan: 65,
+          }
+        : {
+            sip_limits_unverified: 7,
+            missing_prepared_quota: 3,
+            no_independent_boot_budget: 1,
+            missing_sip_booking_bounds: 1,
+            missing_session_plan: 65,
+          };
+      assert.deepEqual(report.counts.d2ByReason, expectedD2ByReason);
       assert.deepEqual(report.counts.byReason, {
         outside_d2: 9,
-        sip_limits_unverified: 7,
-        missing_prepared_quota: 3,
-        no_independent_boot_budget: 1,
-        missing_sip_booking_bounds: 1,
-        missing_session_plan: 65,
+        ...expectedD2ByReason,
       });
-      assert.deepEqual(report.counts.d2ByReason, {
-        sip_limits_unverified: 7,
-        missing_prepared_quota: 3,
-        no_independent_boot_budget: 1,
-        missing_sip_booking_bounds: 1,
-        missing_session_plan: 65,
-      });
+
       for (const entry of report.cases) {
         assert.equal(entry.liveAuthorized, false);
         assert.equal(entry.livePasses, 0);
@@ -172,8 +187,53 @@ for (const provider of providers) {
           entry.caseId,
         );
       }
+
+      // Codex Finding 2: Gemini VA-R01 must explicitly report
+      // provider_protocol_has_no_arguments_delta matching scenario-evaluator.mjs,
+      // distinct from OpenAI VA-R01 which still lacks SIP evidence.
+      const r01 = inspectSipCaseDetail("VA-R01", provider);
+      const r01Eval = evaluateAllCases({
+        selectedCases: ["VA-R01"],
+        provider,
+        dryRun: false,
+      })["VA-R01"];
+      if (isGemini) {
+        assert.equal(
+          providerProtocolLimitForCase("VA-R01", provider),
+          "provider_protocol_has_no_arguments_delta",
+        );
+        assert.equal(
+          r01.classification.reason,
+          "provider_protocol_has_no_arguments_delta",
+        );
+        assert.equal(r01.classification.reason, r01Eval.reason);
+        assert.equal(r01.protocolUnsupported, true);
+        assert.ok(
+          r01.missingConditions.includes(
+            "provider_protocol_has_no_arguments_delta",
+          ),
+        );
+        assert.equal(r01.referenceBreakdown.standaloneUsdMicros, 73_690);
+      } else {
+        assert.equal(providerProtocolLimitForCase("VA-R01", provider), null);
+        assert.equal(r01.classification.reason, "sip_limits_unverified");
+        assert.equal(r01.protocolUnsupported, false);
+        assert.equal(
+          r01.missingConditions.includes(
+            "provider_protocol_has_no_arguments_delta",
+          ),
+          false,
+        );
+        assert.equal(r01.referenceBreakdown.standaloneUsdMicros, 220_250);
+      }
+
       const r05 = inspectSipCaseDetail("VA-R05", provider);
-      if (provider === "gemini_live") {
+      if (isGemini) {
+        assert.equal(r05.classification.reason, "provider_responses_not_named");
+        assert.equal(r05.protocolUnsupported, true);
+        assert.ok(
+          r05.missingConditions.includes("provider_responses_not_named"),
+        );
         assert.ok(
           r05.missingConditions.includes("r05_gemini_readiness_blocked"),
         );
@@ -185,6 +245,12 @@ for (const provider of providers) {
           1,
         );
       } else {
+        assert.equal(r05.classification.reason, "sip_limits_unverified");
+        assert.equal(r05.protocolUnsupported, false);
+        assert.equal(
+          r05.missingConditions.includes("provider_responses_not_named"),
+          false,
+        );
         assert.equal(
           r05.missingConditions.includes("r05_gemini_readiness_blocked"),
           false,
@@ -197,6 +263,45 @@ for (const provider of providers) {
           5,
         );
       }
+
+      const r03 = inspectSipCaseDetail("VA-R03", provider);
+      assert.equal(r03.classification.reason, "sip_limits_unverified");
+      assert.ok(
+        r03.missingConditions.includes("sip_dual_readonly_tool_runner"),
+      );
+      assert.ok(
+        r03.missingConditions.includes("l02_probe_is_not_r03_dual_tool"),
+      );
+      assert.equal(r03.workerMinimumFloor.requiresDualReadonlyTools, true);
+      assert.deepEqual(r03.workerMinimumFloor.expectedDualReadonlyTools, [
+        "get_booking",
+        "search_service_knowledge",
+      ]);
+
+      const b01 = inspectSipCaseDetail("VA-B01", provider);
+      assert.equal(b01.classification.reason, "missing_sip_booking_bounds");
+      assert.ok(
+        b01.missingConditions.includes("sip_live_booking_runner_missing"),
+      );
+      assert.ok(b01.missingConditions.includes("sip_booking_geo_quota_usd"));
+      assert.ok(
+        b01.missingConditions.includes("sip_booking_recording_consent_bound"),
+      );
+      assert.equal(b01.workerMinimumFloor.minConversationSessions, 1);
+      assert.equal(
+        b01.workerMinimumFloor.minConfirmationOrTranscriptionSessions,
+        1,
+      );
+      assert.equal(b01.workerMinimumFloor.requiresGeoQuota, true);
+      assert.deepEqual(
+        b01.workerMinimumFloor.singleBookingReceiptSteps,
+        [2, 3],
+      );
+
+      // VA-A02 is schema parity only; must not require confirmation sessions.
+      const a02Floor = workerMinimumFloorForCase("VA-A02", provider);
+      assert.equal(a02Floor.minConfirmationOrTranscriptionSessions, 0);
+
       const r06 = inspectSipCaseDetail("VA-R06", provider);
       assert.deepEqual(
         r06.referenceBreakdown.sessionDurationsSeconds,
@@ -226,6 +331,8 @@ for (const provider of providers) {
       assert.equal(smoke.distinctD2CaseIds.length, 15);
       assert.equal(smoke.singleBookingReceiptCase, "VA-B01");
       assert.deepEqual(smoke.singleBookingReceiptSteps, [2, 3]);
+      assert.equal(smoke.step3AdditionalSessions, 0);
+      assert.equal(smoke.step3AdditionalUsdMicros, 0);
       assert.deepEqual(smoke.d1SupportCaseIds, ["VA-R04"]);
       assert.deepEqual(smoke.d2VariantIds, ["d2_api_timeout_fault_variant"]);
       assert.deepEqual(smoke.referencePricedSmokeCaseIds, ["VA-R06"]);
@@ -241,6 +348,8 @@ for (const provider of providers) {
       assert.equal(smoke.steps[2].reusesBookingReceiptFromStep, 2);
       assert.deepEqual(smoke.steps[2].d2CaseIds, ["VA-B01"]);
       assert.deepEqual(smoke.steps[2].additionalD2CaseIds, []);
+      assert.equal(smoke.steps[2].step3AdditionalSessions, 0);
+      assert.equal(smoke.steps[2].step3AdditionalUsdMicros, 0);
       assert.deepEqual(smoke.steps[8].d1SupportCaseIds, ["VA-R04"]);
       assert.deepEqual(smoke.steps[8].d2VariantIds, [
         "d2_api_timeout_fault_variant",
@@ -279,7 +388,7 @@ test("OpenAI R05 plus R03 plus independent readonly probe requires 9 sessions an
   });
 });
 
-test("SIP_BUDGET_SPEC pins limits and marks ARI loopback and DEV-5 non-transferable", () => {
+test("SIP_BUDGET_SPEC pins limits, runtime bounds, protocol limits, and marks ARI loopback and DEV-5 non-transferable", () => {
   assert.match(sipBudgetSpecSha256, /^[a-f0-9]{64}$/u);
   assert.equal(SIP_BUDGET_SPEC.perRunCapUsdMicros, 5_000_000);
   assert.equal(SIP_BUDGET_SPEC.totalCapUsdMicros, 20_000_000);
@@ -290,6 +399,42 @@ test("SIP_BUDGET_SPEC pins limits and marks ARI loopback and DEV-5 non-transfera
   );
   assert.equal(SIP_BUDGET_SPEC.readonlyProbePolicy.reusesCaseConnection, false);
   assert.equal(SIP_BUDGET_SPEC.readonlyProbePolicy.pricesComputeTwice, false);
+  assert.equal(
+    SIP_BUDGET_SPEC.workerRuntimeBounds.recovery.maxReconnectsPerCall,
+    2,
+  );
+  assert.deepEqual(
+    SIP_BUDGET_SPEC.workerRuntimeBounds.recovery.backoffMs,
+    [250, 500],
+  );
+  assert.equal(
+    SIP_BUDGET_SPEC.workerRuntimeBounds.confirmationDecision
+      .maxConfirmationFailuresPerProposal,
+    3,
+  );
+  assert.equal(
+    SIP_BUDGET_SPEC.workerRuntimeBounds.recordingConsent
+      .spokenAttemptCountBoundedInWorker,
+    false,
+  );
+  assert.equal(
+    SIP_BUDGET_SPEC.workerRuntimeBounds.composeReadonlyCanary.satisfiesVaR03,
+    false,
+  );
+  assert.equal(
+    SIP_BUDGET_SPEC.workerRuntimeBounds.composeBookingDriver
+      .liveProviderBookingWired,
+    false,
+  );
+  assert.equal(
+    SIP_BUDGET_SPEC.providerProtocolLimits.gemini_live["VA-R01"].reason,
+    "provider_protocol_has_no_arguments_delta",
+  );
+  assert.equal(
+    SIP_BUDGET_SPEC.providerProtocolLimits.gemini_live["VA-R05"].reason,
+    "provider_responses_not_named",
+  );
+  assert.deepEqual(SIP_BUDGET_SPEC.providerProtocolLimits.openai_realtime, {});
   const loopback = SIP_BUDGET_SPEC.nonTransferablePolicies.ariLoopbackBooking;
   assert.equal(loopback.mediaPath, FULL_BOOKING_PROFILE.media_path);
   assert.equal(loopback.mediaPath, "ari_loopback");

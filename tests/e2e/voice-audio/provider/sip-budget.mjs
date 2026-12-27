@@ -1,20 +1,38 @@
-// Offline comparison and controller-bound SIP preflight for VOICE-E2E-LIVE-PROVIDER-001-DEV-7.
-// Covers a SIP run optionally preceded by COMPOSE DEV-33's independent native
-// read-only call. The probe neither executes a catalogue case nor reuses one of
-// its connections. Nothing here issues an approval, a hold, or live credit.
+// Offline comparison, catalog classification, and independent controller-bound
+// SIP preflight for VOICE-E2E-LIVE-PROVIDER-001-DEV-7.
+//
+// Keeps the legacy D2 authorization preflight (preflightProvider /
+// preflightApprovedD2 / inspectSipWithReadonlyProbe) completely unchanged.
+// preflightSipBudget performs its own full D2 governance check WITHOUT
+// invoking legacy reserveRunBudget or the 7-case #3752 whitelist, then
+// validates an independent controller-bound SIP execution plan and prices it
+// through the shared estimateBoundedWorkloadBudget formula.
+//
+// Nothing here issues an approval, a hold, or live credit.
+import { readFileSync } from "node:fs";
 import { preflightApprovedD2 } from "../ci/d2-approval.mjs";
 import {
+  EvidenceError,
   LIVE,
+  bool,
+  caseId as caseIdValidator,
   check,
+  commitSha,
   controlledArtifact,
   digestBytes,
   fixtureSha256,
   hash,
   integer,
+  list,
   manifestBytes,
   manifestSha256,
+  nat,
   oneOf,
+  positive,
+  scopeShape,
   shape,
+  slug,
+  timestamp,
 } from "../evidence/format.mjs";
 import { verifyArtifactBytes } from "../evidence/store.mjs";
 import { loadCaseMap } from "../case-map/case-map.mjs";
@@ -39,28 +57,54 @@ import {
   CONSERVATIVE_PRICING_SCHEDULE,
   EXECUTION_ENVELOPE,
   MAX_DISPATCH_BUDGET_USD,
+  estimateBoundedWorkloadBudget,
   plannedProviderSessionDurationsForCase,
   previewBudgetWithReadonlyProbe,
   reserveRunBudget,
+  scanObjectForDeniedPatterns,
 } from "../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import { PREPARED_CASE_IDS } from "../../../../tools/voice-d2-live-provider/prepared-case-requirements.mjs";
 
 const SIP_BUDGET_TASK_ID = "VOICE-E2E-LIVE-PROVIDER-001-DEV-7";
 const TOTAL_CAP_USD_MICROS = 20_000_000;
 const PER_RUN_CAP_USD_MICROS = Math.round(MAX_DISPATCH_BUDGET_USD * 1_000_000);
+const MAX_READBACK_AGE_SECONDS = 300;
 const RECEIPT_REUSE_PATTERN = /^same_booking_receipt_as_step_([1-9]\d*)$/u;
+const REFUSED = "refused";
+const demand = (condition, reason) => check(condition, REFUSED, reason);
+
+const approved = JSON.parse(
+  readFileSync(new URL("../ci/d2-approval.json", import.meta.url), "utf8"),
+);
+const cases86 = JSON.parse(
+  readFileSync(
+    new URL(
+      "../../../fixtures/voice-customer-service/cases-86.json",
+      import.meta.url,
+    ),
+    "utf8",
+  ),
+);
+const rawSpecById = new Map(cases86.cases.map((row) => [row.case_id, row]));
 
 const caseMap = loadCaseMap();
 const catalogue = caseMap.cases;
 const smokePlan = buildSmokePlan(caseMap);
 const byId = new Map(catalogue.map((row) => [row.case_id, row]));
+const d2CasesSet = new Set(
+  catalogue
+    .filter((row) => row.prerequisites.d2?.profile === LIVE)
+    .map((row) => row.case_id),
+);
 const providers = new Set(["gemini_live", "openai_realtime"]);
 
-const refuse = (reason) => ({
+const refuse = (reason, extra = {}) => ({
+  ok: false,
   liveAuthorized: false,
   livePasses: 0,
   reservable: false,
   reason,
+  ...extra,
 });
 
 function deepFreeze(value) {
@@ -74,9 +118,74 @@ function deepFreeze(value) {
 const fullBookingPerCallConnections =
   FULL_BOOKING_MAX_CONNECTIONS + FULL_BOOKING_MAX_CONSENT_CONNECTIONS;
 
+export function providerProtocolLimitForCase(caseId, provider) {
+  if (caseId === "VA-R01" && provider === "gemini_live") {
+    return "provider_protocol_has_no_arguments_delta";
+  }
+  if (caseId === "VA-R05" && provider === "gemini_live") {
+    return "provider_responses_not_named";
+  }
+  return null;
+}
+
+function caseRequiresConfirmation(caseId) {
+  if (caseId === "VA-R06") return true;
+  // VA-A02 lists all 19 tools purely for tool-registry schema parity checks.
+  if (caseId === "VA-A02") return false;
+  const spec = rawSpecById.get(caseId);
+  return Boolean(
+    spec?.reproducible_inputs?.expected_tools?.includes(
+      "respond_to_confirmation",
+    ),
+  );
+}
+
+export function workerMinimumFloorForCase(caseId, provider) {
+  const row = byId.get(caseId);
+  const spec = rawSpecById.get(caseId);
+  if (!providers.has(provider) || !row) return null;
+  const requiresConfirmation = caseRequiresConfirmation(caseId);
+  let minConversationSessions = row.prerequisites.d2?.profile === LIVE ? 1 : 0;
+  let minReconnectSessions = 0;
+  let minConfirmationOrTranscriptionSessions = requiresConfirmation ? 1 : 0;
+  let minConversationDurationSeconds =
+    EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds;
+
+  if (caseId === "VA-R06") {
+    minConversationSessions = 1;
+    minReconnectSessions = 1;
+    minConfirmationOrTranscriptionSessions = 3;
+    minConversationDurationSeconds =
+      EXECUTION_ENVELOPE.vaR06ConversationSessionMaxSeconds;
+  } else if (caseId === "VA-R05" && provider === "openai_realtime") {
+    minConversationSessions = 1;
+    minReconnectSessions = 1;
+    minConfirmationOrTranscriptionSessions = 5;
+  }
+
+  const requiresDualReadonlyTools = caseId === "VA-R03";
+  return {
+    minConversationSessions,
+    minReconnectSessions,
+    maxWorkerReconnects: 2,
+    minConfirmationOrTranscriptionSessions,
+    minConversationDurationSeconds,
+    dtmfOrDisabledConsentSessions: 0,
+    minSpokenConsentSessions: 2,
+    requiresGeoQuota: Boolean(row.prerequisites.geo),
+    requiresPreparedQuota: PREPARED_CASE_IDS.includes(caseId),
+    requiresDualReadonlyTools,
+    expectedDualReadonlyTools: requiresDualReadonlyTools
+      ? [...(spec?.reproducible_inputs?.expected_tools ?? [])]
+      : null,
+    separateFromL02Probe: requiresDualReadonlyTools,
+    singleBookingReceiptSteps: caseId === "VA-B01" ? [2, 3] : null,
+  };
+}
+
 export const SIP_BUDGET_SPEC = deepFreeze({
-  version: 1,
-  specId: "voice-sip-budget-v1",
+  version: 2,
+  specId: "voice-sip-budget-v2",
   taskId: SIP_BUDGET_TASK_ID,
   pricingVersion: CONSERVATIVE_PRICING_SCHEDULE.pricing_version,
   pricingSha256,
@@ -106,6 +215,100 @@ export const SIP_BUDGET_SPEC = deepFreeze({
     probeSessionMaxSeconds: EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
     probeTtsAllowanceCases: 1,
     pricesComputeTwice: false,
+  },
+  workerRuntimeBounds: {
+    recovery: {
+      source: "apps/voice-media-worker/src/server/native-provider-recovery.ts",
+      lines: [57, 1436, 1770],
+      backoffMs: [250, 500],
+      maxReconnectsPerCall: 2,
+      attemptTimeoutMs: 15_000,
+    },
+    confirmationDecision: {
+      sources: [
+        "apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session.ts:351-456",
+        "apps/voice-media-worker/src/providers/native-voice/openai-realtime-duplex-session.ts:770-838",
+        "apps/voice-media-worker/src/providers/native-voice/openai-answer-transcript.ts:8,20-117",
+        "apps/voice-media-worker/src/server/native-voice-route.ts:262,460,2309-2314",
+      ],
+      extraConnectionPerAttemptBothProviders: 1,
+      maxConfirmationFailuresPerProposal: 3,
+      maxConfirmationInputSeconds: 8,
+      geminiDecisionTimeoutMs: 10_000,
+      openaiTranscriptTimeoutMs: 6_000,
+    },
+    recordingConsent: {
+      sources: [
+        "apps/voice-media-worker/src/server.ts:221-242",
+        "apps/voice-media-worker/src/server/pbx-recording-consent.ts:25-27,360-400",
+        "apps/voice-media-worker/src/server/native-voice-route.ts:4276-4660",
+      ],
+      noticeTimeoutMs: 20_000,
+      answerTimeoutMs: 12_000,
+      decisionTimeoutMs: 10_000,
+      minSpokenConsentSessions: 2,
+      dtmfOrDisabledSessions: 0,
+      spokenAttemptCountBoundedInWorker: false,
+    },
+    composeReadonlyCanary: {
+      sources: [
+        "tests/e2e/voice-audio/compose/native-worker-stage.mjs:73,345",
+        "tests/e2e/voice-audio/compose/native-readonly.mjs:397-399,649,770-771",
+      ],
+      canaryCaseId: "VA-L02",
+      canaryTurnId: "utt_l02_02",
+      expectedTool: "search_service_knowledge",
+      sessions: 1,
+      maxReconnects: 0,
+      satisfiesVaL02: false,
+      satisfiesVaR03: false,
+      bookAndDispatchBlocked: true,
+    },
+    composeBookingDriver: {
+      sources: ["tests/e2e/voice-audio/compose/drive-call.mjs:448,862,1158"],
+      peerModeOnly: true,
+      liveProviderBookingWired: false,
+      step2CaseId: "VA-B01",
+      step3ReusesStep2Receipt: true,
+      step3AdditionalSessions: 0,
+    },
+  },
+  providerProtocolLimits: {
+    gemini_live: {
+      "VA-R01": {
+        reason: "provider_protocol_has_no_arguments_delta",
+        sources: [
+          "tests/e2e/voice-audio/case-map/case-map.mjs:455-458",
+          "tools/voice-d2-live-provider/job-runner.mjs:1829",
+          "tools/voice-d2-live-provider/scenario-evaluator.mjs:2015-2026",
+        ],
+      },
+      "VA-R05": {
+        reason: "provider_responses_not_named",
+        sources: ["tools/voice-d2-live-provider/r05-pending-fixture.mjs:473"],
+      },
+    },
+    openai_realtime: {},
+  },
+  perCasePlanMinimumFloors: {
+    maxWorkerReconnects: 2,
+    audioInputMaxSecondsPerUnit:
+      EXECUTION_ENVELOPE.perCaseSyntheticCallerAudioMaxSeconds,
+    audioOutputMaxSecondsPerUnit:
+      EXECUTION_ENVELOPE.perCaseProviderOutputAudioMaxSeconds,
+    maxContextTextTokensPerSession:
+      CONSERVATIVE_PRICING_SCHEDULE.gemini_live_max_context_text_tokens_per_session,
+    ttsCharsPerCase: CONSERVATIVE_PRICING_SCHEDULE.cloud_tts_max_chars_per_case,
+    dtmfOrDisabledConsentSessions: 0,
+    minSpokenConsentSessions: 2,
+    vaR06ConversationDurationSeconds:
+      EXECUTION_ENVELOPE.vaR06ConversationSessionMaxSeconds,
+    vaR06ConfirmationSessions: 3,
+    vaR06ReconnectSessions: 1,
+    vaR05OpenAiTranscriptionSessions: 5,
+    vaR05OpenAiReconnectSessions: 1,
+    vaB01SingleBookingReceiptSteps: [2, 3],
+    vaR03DualReadonlyTools: ["get_booking", "search_service_knowledge"],
   },
   nonTransferablePolicies: {
     ariLoopbackBooking: {
@@ -146,17 +349,493 @@ export const sipBudgetSpecSha256 = digestBytes(sipBudgetSpecBytes);
 
 const byteBuffer = (value, path) =>
   check(value instanceof Uint8Array, path, "expected_bytes");
+const nonEmptyString = (value, path) =>
+  check(
+    typeof value === "string" && value.trim().length > 0 && value.length <= 200,
+    path,
+    "invalid_string",
+  );
+const supplied = (value, path) =>
+  check(value !== undefined, path, "missing_input");
+const isApprover = (user) =>
+  user?.login === approved.approver.login && user.id === approved.approver.id;
+const runKey = ({ runId, attempt }) => `${runId}/${attempt}`;
+
+// Shapes matching preflight.mjs / hosted-plan.mjs / d2-approval.mjs verbatim so
+// independent SIP preflight preserves every governance & authorization gate
+// without calling legacy reserveRunBudget or the 7-case #3752 whitelist.
+const runShape = shape({
+  scope: scopeShape,
+  cases: list(caseIdValidator, 1, EXECUTION_ENVELOPE.maxTotalProviderSessions),
+  projectIdHash: hash,
+  runnerIdHash: hash,
+  runtimePrincipalHash: hash,
+  dataScope: oneOf("isolated_synthetic"),
+  validFrom: timestamp,
+  validUntil: timestamp,
+});
+const providerRequestShape = shape({
+  run: runShape,
+  output: list(
+    shape(
+      { caseId: caseIdValidator, trace: controlledArtifact },
+      { callIdHash: hash, providerSessionIdHash: hash },
+    ),
+  ),
+});
+const providerControllerShape = shape({
+  now: timestamp,
+  executionAuthorization: controlledArtifact,
+  receipt: shape({
+    version: oneOf(1),
+    taskId: oneOf("VOICE-E2E-LIVE-PROVIDER-001"),
+    decision: oneOf("approved"),
+    approverIdHash: hash,
+    run: runShape,
+  }),
+});
+const hostedRequestShape = shape({
+  candidateSha: commitSha,
+  profile: oneOf(
+    "D1_contract_unit",
+    "D1_real_db",
+    "media_only_deterministic",
+    LIVE,
+  ),
+  provider: supplied,
+});
+const hostedControlShape = shape(
+  {
+    event: oneOf("pull_request", "workflow_dispatch"),
+    candidateSha: commitSha,
+    checkoutSha: commitSha,
+  },
+  {
+    provider: supplied,
+    pricing: supplied,
+    artifacts: supplied,
+  },
+);
+const pricingWindowShape = shape({
+  sha256: hash,
+  validFrom: timestamp,
+  validUntil: timestamp,
+});
+const d2ControlShape = shape({
+  hosted: supplied,
+  run: shape({ runId: positive, attempt: positive }),
+  approval: supplied,
+  environment: supplied,
+  capabilities: supplied,
+  spend: supplied,
+});
+const approvalShape = shape({
+  taskId: oneOf(approved.taskId),
+  approverIdHash: hash,
+  authorizationSha256: hash,
+  history: list(supplied),
+});
+const environmentShape = shape({ readAt: timestamp, settings: supplied });
+const capabilitiesShape = shape(
+  Object.fromEntries(approved.excluded.map((name) => [name, oneOf(false)])),
+);
+const spendShape = shape({
+  readAt: timestamp,
+  runs: list(
+    shape({ runId: positive, attempt: positive }, { recordSha256: hash }),
+    1,
+  ),
+  records: list(
+    shape(
+      {
+        version: oneOf(1),
+        taskId: slug,
+        runId: positive,
+        attempt: positive,
+        candidateSha: commitSha,
+        reservedUsdMicros: integer(1, approved.perRunUsdMicros),
+      },
+      { settledUsdMicros: nat, settlementReceipt: controlledArtifact },
+    ),
+  ),
+  receipts: (value, path) =>
+    check(value instanceof Map, path, "expected_receipt_map"),
+});
+
+function checkFresh(readAt, now, reason) {
+  const age = Date.parse(now) - Date.parse(readAt);
+  demand(age >= 0 && age <= MAX_READBACK_AGE_SECONDS * 1000, reason);
+}
+
+function checkApprovalHistory(history) {
+  list(supplied)(history, "history");
+  const reviews = history.filter((review) =>
+    review.environments.some(({ name }) => name === approved.environment),
+  );
+  demand(reviews.length > 0, "approval_missing");
+  demand(
+    reviews.every(({ user }) => isApprover(user)),
+    "approver_mismatch",
+  );
+  demand(
+    reviews.every(({ state }) => state === "approved"),
+    "approval_missing",
+  );
+}
+
+function checkEnvironment(environment, now) {
+  environmentShape(environment, "environment");
+  const { readAt, settings } = environment;
+  checkFresh(readAt, now, "environment_stale");
+  demand(settings?.name !== undefined, "environment_missing");
+  demand(settings.name === approved.environment, "environment_mismatch");
+  bool(settings.can_admins_bypass, "environment.can_admins_bypass");
+  list(supplied)(settings.protection_rules, "environment.protection_rules");
+  const rules = settings.protection_rules.filter(
+    ({ type }) => type === "required_reviewers",
+  );
+  const reviewers = rules.flatMap((rule) => {
+    bool(rule.prevent_self_review, "environment.prevent_self_review");
+    list(supplied)(rule.reviewers, "environment.reviewers");
+    return rule.reviewers;
+  });
+  demand(reviewers.length > 0, "reviewer_missing");
+  demand(
+    reviewers.every(
+      ({ type, reviewer }) => type === "User" && isApprover(reviewer),
+    ),
+    "approver_mismatch",
+  );
+  const limits = [];
+  if (settings.can_admins_bypass) limits.push("admins_can_bypass");
+  if (!rules.every((rule) => rule.prevent_self_review))
+    limits.push("self_review_allowed");
+  if (!settings.deployment_branch_policy) limits.push("any_branch_allowed");
+  return limits;
+}
+
+function recordCost(record, receipts) {
+  const { settlementReceipt: receipt, ...settlement } = record;
+  const { reservedUsdMicros, settledUsdMicros } = settlement;
+  demand(!(settledUsdMicros > reservedUsdMicros), "ledger_overrun");
+  const bytes = receipt && receipts.get(receipt.uri);
+  if (settledUsdMicros === undefined || bytes === undefined)
+    return reservedUsdMicros;
+  demand(receipt.sha256 === manifestSha256(settlement), "ledger_altered");
+  try {
+    verifyArtifactBytes(receipt, bytes);
+  } catch {
+    demand(false, "ledger_altered");
+  }
+  return settledUsdMicros;
+}
+
+function priorSpend(spend, current, now) {
+  spendShape(spend, "spend");
+  checkFresh(spend.readAt, now, "ledger_stale");
+  const { runs, records, receipts } = spend;
+  const listed = new Map(runs.map((run) => [runKey(run), run]));
+  demand(listed.size === runs.length, "ledger_duplicate");
+  for (const { runId, attempt } of runs) {
+    demand(
+      attempt === 1 || listed.has(runKey({ runId, attempt: attempt - 1 })),
+      "ledger_missing",
+    );
+  }
+  const currentKey = runKey(current);
+  demand(listed.has(currentKey), "ledger_missing");
+
+  const recorded = new Map(records.map((record) => [runKey(record), record]));
+  demand(
+    recorded.size === records.length &&
+      !recorded.has(currentKey) &&
+      listed.get(currentKey).recordSha256 === undefined,
+    "ledger_duplicate",
+  );
+  for (const [key, record] of recorded) {
+    demand(record.taskId === approved.taskId, "ledger_foreign");
+    demand(listed.has(key), "ledger_unknown");
+  }
+  const referenced = new Set(records.map((row) => row.settlementReceipt?.uri));
+  for (const uri of receipts.keys())
+    demand(referenced.has(uri), "ledger_unknown");
+
+  let spent = 0;
+  for (const [key, { recordSha256 }] of listed) {
+    if (key === currentKey) continue;
+    const record = recorded.get(key);
+    demand(record && recordSha256, "ledger_missing");
+    demand(recordSha256 === manifestSha256(record), "ledger_altered");
+    spent += recordCost(record, receipts);
+  }
+  return spent;
+}
+
+function verifyHostedArtifacts({ run, output }, { provider, artifacts }) {
+  const references = [
+    provider.executionAuthorization,
+    run.scope.pbxModuleManifest,
+    ...output.map((row) => row.trace),
+  ];
+  if (!(artifacts instanceof Map)) return false;
+  const expected = new Set(references.map((ref) => ref.uri));
+  if (expected.size !== artifacts.size) return false;
+  for (const ref of references) {
+    verifyArtifactBytes(ref, artifacts.get(ref.uri));
+  }
+  return true;
+}
+
+// Independent governance validator for preflightSipBudget: reproduces every
+// authorization, candidate, window, artifact, environment, approver, and
+// US$5 / US$20 ledger check without calling legacy reserveRunBudget or the
+// 7-case #3752 whitelist.
+function verifyD2GovernanceForSip(request, control) {
+  let reason = "invalid_request";
+  try {
+    if (request?.profile !== LIVE) {
+      return refuse("not_live_profile");
+    }
+    hostedRequestShape(request, "request");
+    hostedControlShape(control?.hosted, "control.hosted");
+    const hosted = control.hosted;
+    const { candidateSha } = request;
+    if (
+      candidateSha === "0".repeat(40) ||
+      candidateSha !== hosted.candidateSha ||
+      candidateSha !== hosted.checkoutSha
+    ) {
+      return refuse("candidate_mismatch");
+    }
+    if (hosted.event === "pull_request") {
+      return refuse("invalid_trigger");
+    }
+
+    // Provider request + output + authorization checks (without reserveRunBudget).
+    if (!scanObjectForDeniedPatterns(request.provider?.output).ok) {
+      return refuse("unsafe_output");
+    }
+    try {
+      providerRequestShape(request.provider, "request.provider");
+    } catch (error) {
+      if (
+        error instanceof EvidenceError &&
+        error.path.startsWith("request.provider.output")
+      ) {
+        return refuse("unsafe_output");
+      }
+      return refuse("invalid_request");
+    }
+    const { run, output } = request.provider;
+    const { scope, cases, validFrom, validUntil } = run;
+    if (
+      scope.evidenceClass !== LIVE ||
+      scope.executionAuthorization ||
+      scope.budgetReservation ||
+      new Set(cases).size !== cases.length
+    ) {
+      return refuse("invalid_request");
+    }
+    if (output.some((record) => !cases.includes(record.caseId))) {
+      return refuse("unsafe_output");
+    }
+
+    reason = "invalid_authorization";
+    providerControllerShape(hosted.provider, "control.hosted.provider");
+    const { now, receipt, executionAuthorization } = hosted.provider;
+    if (manifestSha256(receipt) !== executionAuthorization.sha256) {
+      return refuse("authorization_digest_mismatch");
+    }
+    if (manifestSha256(run) !== manifestSha256(receipt.run)) {
+      return refuse("authorization_scope_mismatch");
+    }
+    if (now < validFrom || now >= validUntil) {
+      return refuse("outside_authorization_window");
+    }
+
+    // Cost ceiling and rate card pin checks.
+    const cap = scope.costCeilingUsdMicros;
+    if (cap <= 0 || cap > PER_RUN_CAP_USD_MICROS) {
+      return refuse("invalid_cost_ceiling");
+    }
+    if (scope.pricingSha256 !== pricingSha256 || !isPricedProfile(scope)) {
+      return refuse("budget_unverified");
+    }
+
+    // Hosted plan candidate/profile/d2 membership checks.
+    if (scope.candidateSha !== candidateSha) {
+      return refuse("candidate_mismatch");
+    }
+    if (scope.profile !== LIVE || !cases.every((id) => d2CasesSet.has(id))) {
+      return refuse("invalid_profile");
+    }
+
+    // Pricing freshness window check.
+    reason = "pricing_unverified";
+    pricingWindowShape(hosted.pricing, "control.hosted.pricing");
+    if (
+      hosted.pricing.sha256 !== scope.pricingSha256 ||
+      now < hosted.pricing.validFrom ||
+      now >= hosted.pricing.validUntil
+    ) {
+      return refuse("pricing_unverified");
+    }
+    const end = Date.parse(now) + EXECUTION_ENVELOPE.taskTimeoutSeconds * 1000;
+    if (
+      end > Date.parse(validUntil) ||
+      end > Date.parse(hosted.pricing.validUntil)
+    ) {
+      return refuse("insufficient_window");
+    }
+
+    // Staged artifacts verification.
+    reason = "artifact_unverified";
+    if (!verifyHostedArtifacts(request.provider, hosted)) {
+      return refuse("artifact_unverified");
+    }
+
+    // D2 approval & US$5 / US$20 ledger verification.
+    reason = "invalid_control";
+    demand(request.profile === approved.profile, "invalid_profile");
+    d2ControlShape(control, "control");
+    const { run: runRef, approval, environment, capabilities, spend } = control;
+    demand(runRef.attempt === 1, "rerun_not_allowed");
+
+    reason = "excluded_scope";
+    capabilitiesShape(capabilities, "capabilities");
+    reason = "environment_unverified";
+    const knownLimits = checkEnvironment(environment, now);
+    reason = "approval_unverified";
+    approvalShape(approval, "approval");
+    demand(
+      approval.authorizationSha256 === executionAuthorization.sha256 &&
+        approval.approverIdHash === receipt.approverIdHash,
+      "approval_unverified",
+    );
+    checkApprovalHistory(approval.history);
+
+    const holdUsdMicros = scope.costCeilingUsdMicros;
+    demand(
+      holdUsdMicros <= approved.perRunUsdMicros,
+      "per_run_budget_exceeded",
+    );
+    reason = "ledger_invalid";
+    const spentUsdMicros = priorSpend(spend, runRef, now);
+    const remainingUsdMicros =
+      approved.totalUsdMicros - spentUsdMicros - holdUsdMicros;
+    demand(remainingUsdMicros >= 0, "total_budget_exhausted");
+
+    return {
+      ok: true,
+      runSha256: manifestSha256(run),
+      holdUsdMicros,
+      spentUsdMicros,
+      remainingUsdMicros,
+      knownLimits,
+      approvalSha256: manifestSha256(approved),
+    };
+  } catch (error) {
+    return refuse(
+      error instanceof EvidenceError && error.path === REFUSED
+        ? error.code
+        : reason,
+    );
+  }
+}
+
+const readonlyToolPlanShape = shape({
+  mode: oneOf("dual_readonly_tools", "l02_single_tool_probe"),
+  separateFromL02Probe: bool,
+  tools: list(nonEmptyString, 1, 8),
+});
+
+const bookingReceiptReuseShape = shape({
+  createdAtStep: positive,
+  reusedAtSteps: list(positive, 0, 8),
+  chargedCount: nat,
+  step3AdditionalSessions: nat,
+  step3AdditionalUsdMicros: nat,
+});
+
+const sipCasePlanShape = shape(
+  {
+    caseId: caseIdValidator,
+    mediaPath: oneOf("sip_pbx", "ari_loopback"),
+    hardBoundStatus: oneOf("verified_hard_bound", "unverified"),
+    conversationSessions: nat,
+    reconnectSessions: nat,
+    confirmationOrTranscriptionSessions: nat,
+    recordingConsentMode: oneOf("disabled_or_dtmf_only", "spoken_bounded"),
+    recordingConsentSessions: nat,
+    sessionDurationsSeconds: list(integer(1, 180), 0, 16),
+    audioInputMaxSecondsPerUnit: positive,
+    audioOutputMaxSecondsPerUnit: positive,
+    maxContextTextTokensPerSession: positive,
+    ttsChars: nat,
+    geoQuotaUsdMicros: nat,
+    preparedQuotaUsdMicros: nat,
+    evidenceRefs: list(nonEmptyString, 1, 16),
+  },
+  {
+    readonlyToolPlan: readonlyToolPlanShape,
+    bookingReceiptReuse: bookingReceiptReuseShape,
+  },
+);
+
+const sipExecutionPlanShape = shape({
+  version: oneOf(1),
+  taskId: oneOf(SIP_BUDGET_TASK_ID),
+  specSha256: hash,
+  boundSource: oneOf("synthetic_controller_fixture", "repo_verified"),
+  pricingVersion: oneOf(CONSERVATIVE_PRICING_SCHEDULE.pricing_version),
+  pricingSha256: hash,
+  provider: oneOf("gemini_live", "openai_realtime"),
+  model: nonEmptyString,
+  protocol: nonEmptyString,
+  region: nonEmptyString,
+  compute: shape({
+    jobMaxSeconds: integer(1, EXECUTION_ENVELOPE.taskTimeoutSeconds),
+    jobVcpu: integer(1, 16),
+    jobMemoryGib: integer(1, 64),
+  }),
+  readonlyProbe: shape({
+    mode: oneOf("none", "separate_probe"),
+    sessions: integer(0, 1),
+    durationSeconds: integer(
+      0,
+      EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
+    ),
+    ttsChars: integer(0, 4000),
+    canaryCaseId: oneOf(null, "VA-L02"),
+    expectedTool: oneOf(null, "search_service_knowledge"),
+    satisfiesCatalogueCases: oneOf(false),
+    coveredByControllerApproval: bool,
+  }),
+  cases: list(
+    sipCasePlanShape,
+    1,
+    EXECUTION_ENVELOPE.maxTotalProviderSessions * 2,
+  ),
+});
 
 const sipBindingReceiptShape = shape({
   version: oneOf(1),
   taskId: oneOf(SIP_BUDGET_TASK_ID),
   specSha256: hash,
+  planSha256: hash,
   runSha256: hash,
   authorizationSha256: hash,
   approverIdHash: hash,
   pricingSha256: hash,
+  provider: oneOf("gemini_live", "openai_realtime"),
+  model: nonEmptyString,
+  protocol: nonEmptyString,
+  region: nonEmptyString,
   readonlyProbe: oneOf("none", "separate_probe"),
   probeSessions: integer(0, 1),
+  declaredCaseSessions: integer(1, 16),
+  declaredTotalSessions: integer(1, 16),
+  declaredEstimatedUsdMicros: positive,
   singleBookingReceiptDeduped: oneOf(true),
   perRunCapUsdMicros: oneOf(PER_RUN_CAP_USD_MICROS),
   totalCapUsdMicros: oneOf(TOTAL_CAP_USD_MICROS),
@@ -166,6 +845,9 @@ const sipBindingReceiptShape = shape({
 const sipControlShape = shape({
   specArtifact: controlledArtifact,
   stagedSpecBytes: byteBuffer,
+  executionPlan: sipExecutionPlanShape,
+  planArtifact: controlledArtifact,
+  stagedPlanBytes: byteBuffer,
   bindingReceipt: sipBindingReceiptShape,
   bindingArtifact: controlledArtifact,
   stagedBindingBytes: byteBuffer,
@@ -174,18 +856,49 @@ const sipControlShape = shape({
 // Keep adapter limits separate from what the SIP runner can enforce. In
 // particular a priced #3752 session is not a bound on all SIP traffic.
 export function inspectSipCase(caseId, provider) {
-  if (!providers.has(provider) || !byId.has(caseId))
+  if (!providers.has(provider) || !byId.has(caseId)) {
     return refuse("unknown_case_or_provider");
+  }
   const row = byId.get(caseId);
-  if (row.prerequisites.d2?.profile !== LIVE) return refuse("outside_d2");
-  if (PREPARED_CASE_IDS.includes(caseId))
-    return refuse("missing_prepared_quota");
-  if (caseId === "VA-A01") return refuse("no_independent_boot_budget");
-  if (caseId === "VA-B01") return refuse("missing_sip_booking_bounds");
+  if (row.prerequisites.d2?.profile !== LIVE) {
+    return { ...refuse("outside_d2"), protocolUnsupported: false };
+  }
+  const protocolLimit = providerProtocolLimitForCase(caseId, provider);
+  if (protocolLimit) {
+    return {
+      ...refuse(protocolLimit),
+      protocolUnsupported: true,
+      referenceSeconds: plannedProviderSessionDurationsForCase(
+        caseId,
+        provider,
+      ),
+    };
+  }
+  if (PREPARED_CASE_IDS.includes(caseId)) {
+    return {
+      ...refuse("missing_prepared_quota"),
+      protocolUnsupported: false,
+    };
+  }
+  if (caseId === "VA-A01") {
+    return {
+      ...refuse("no_independent_boot_budget"),
+      protocolUnsupported: false,
+    };
+  }
+  if (caseId === "VA-B01") {
+    return {
+      ...refuse("missing_sip_booking_bounds"),
+      protocolUnsupported: false,
+    };
+  }
   const seconds = plannedProviderSessionDurationsForCase(caseId, provider);
-  if (!seconds.length) return refuse("missing_session_plan");
+  if (!seconds.length) {
+    return { ...refuse("missing_session_plan"), protocolUnsupported: false };
+  }
   return {
     ...refuse("sip_limits_unverified"),
+    protocolUnsupported: false,
     referenceSeconds: seconds,
   };
 }
@@ -196,9 +909,24 @@ function uniqueStrings(items) {
 
 function missingConditionsForCase(row, provider, reason) {
   const d2Approvals = row.unverified_approvals?.d2 ?? [];
+  const needsTrigger = Boolean(
+    row.prerequisites.d2?.audio_input?.needs_scenario_audio_trigger,
+  );
   switch (reason) {
     case "outside_d2":
       return ["not_d2_live_obligation"];
+    case "provider_protocol_has_no_arguments_delta":
+      return uniqueStrings([
+        "provider_protocol_has_no_arguments_delta",
+        "arguments_delta_provider_profile",
+        ...d2Approvals,
+      ]);
+    case "provider_responses_not_named":
+      return uniqueStrings([
+        "provider_responses_not_named",
+        "r05_gemini_readiness_blocked",
+        ...d2Approvals,
+      ]);
     case "missing_prepared_quota":
       return uniqueStrings([
         "prepared_case_max_budget_usd",
@@ -214,11 +942,14 @@ function missingConditionsForCase(row, provider, reason) {
       ]);
     case "missing_sip_booking_bounds":
       return uniqueStrings([
+        "sip_live_booking_runner_missing",
         "sip_booking_duration_bound",
         "sip_booking_connection_bound",
         "sip_booking_reconnect_bound",
         "sip_booking_confirmation_transcription_bound",
+        "sip_booking_recording_consent_bound",
         "sip_booking_audio_text_tts_compute_bound",
+        "sip_booking_geo_quota_usd",
         "ari_loopback_not_transferable",
         "single_booking_receipt_steps_2_3",
         ...d2Approvals,
@@ -227,15 +958,17 @@ function missingConditionsForCase(row, provider, reason) {
       return uniqueStrings([
         "per_case_provider_session_plan",
         "sip_entrypoint_hard_bounds",
+        ...(row.prerequisites.geo ? ["sip_geo_quota_usd"] : []),
         ...d2Approvals,
       ]);
     case "sip_limits_unverified":
       return uniqueStrings([
+        ...(row.case_id === "VA-R03"
+          ? ["sip_dual_readonly_tool_runner", "l02_probe_is_not_r03_dual_tool"]
+          : []),
         "sip_entrypoint_hard_bounds",
         "separate_readonly_probe_approval",
-        ...(row.case_id === "VA-R05" && provider === "gemini_live"
-          ? ["r05_gemini_readiness_blocked"]
-          : []),
+        ...(needsTrigger ? ["scenario_audio_trigger_missing"] : []),
         ...d2Approvals,
       ]);
     default:
@@ -307,6 +1040,8 @@ export function inspectSipCaseDetail(caseId, provider) {
       ...refuse("unknown_case_or_provider"),
       caseId,
       provider,
+      protocolUnsupported: false,
+      workerMinimumFloor: null,
       missingConditions: ["unknown_case_or_provider"],
       referenceBreakdown: null,
     };
@@ -330,7 +1065,9 @@ export function inspectSipCaseDetail(caseId, provider) {
     group: row.group,
     fullAcceptanceOwner: row.full_acceptance_owner,
     d2: row.prerequisites.d2?.profile === LIVE,
+    protocolUnsupported: Boolean(classification.protocolUnsupported),
     smokeOrders: [...row.smoke_orders],
+    workerMinimumFloor: workerMinimumFloorForCase(caseId, provider),
     classification,
     missingConditions,
     referenceBreakdown,
@@ -348,7 +1085,7 @@ function countByReason(items) {
 
 export function summarizeSipSmoke(provider) {
   if (!providers.has(provider)) {
-    return { ok: false, ...refuse("unknown_case_or_provider") };
+    return { ...refuse("unknown_case_or_provider") };
   }
   const seenBookingReceiptCases = new Set();
   const distinctSet = new Set();
@@ -388,6 +1125,10 @@ export function summarizeSipSmoke(provider) {
       d2CaseIds,
       additionalD2CaseIds,
       reusesBookingReceiptFromStep,
+      step3AdditionalSessions:
+        step.order === 3 && reusesBookingReceiptFromStep === 2 ? 0 : undefined,
+      step3AdditionalUsdMicros:
+        step.order === 3 && reusesBookingReceiptFromStep === 2 ? 0 : undefined,
       d1SupportCaseIds,
       d2VariantIds,
       caseClassifications: Object.fromEntries(
@@ -418,6 +1159,8 @@ export function summarizeSipSmoke(provider) {
     distinctD2CaseIds,
     singleBookingReceiptCase: "VA-B01",
     singleBookingReceiptSteps: [2, 3],
+    step3AdditionalSessions: 0,
+    step3AdditionalUsdMicros: 0,
     d1SupportCaseIds: [...d1SupportSet],
     d2VariantIds: [...d2VariantSet],
     referencePricedSmokeCaseIds,
@@ -430,7 +1173,7 @@ export function summarizeSipSmoke(provider) {
 
 export function classifySipCatalog(provider) {
   if (!providers.has(provider)) {
-    return { ok: false, ...refuse("unknown_case_or_provider") };
+    return { ...refuse("unknown_case_or_provider") };
   }
   const cases = catalogue.map((row) =>
     inspectSipCaseDetail(row.case_id, provider),
@@ -453,6 +1196,10 @@ export function classifySipCatalog(provider) {
       referencePricedCases: d2Cases.filter(
         (entry) => entry.classification.referenceSeconds,
       ).length,
+      protocolUnsupportedCases: d2Cases.filter(
+        (entry) => entry.protocolUnsupported,
+      ).length,
+      formalEstimableCases: 0,
       reservableCases: 0,
       smokeSteps: smoke.stepCount,
       distinctSmokeD2Cases: smoke.distinctD2CaseIds.length,
@@ -470,6 +1217,9 @@ function verifySipControlBinding(request, control, sipControl) {
   if (sipControl === undefined || sipControl === null) {
     return { ok: false, reason: "missing_sip_controller_binding" };
   }
+  if (!scanObjectForDeniedPatterns(sipControl).ok) {
+    return { ok: false, reason: "unsafe_output" };
+  }
   try {
     sipControlShape(sipControl, "sipControl");
   } catch {
@@ -481,6 +1231,9 @@ function verifySipControlBinding(request, control, sipControl) {
   const {
     specArtifact,
     stagedSpecBytes,
+    executionPlan,
+    planArtifact,
+    stagedPlanBytes,
     bindingReceipt,
     bindingArtifact,
     stagedBindingBytes,
@@ -488,7 +1241,8 @@ function verifySipControlBinding(request, control, sipControl) {
 
   if (
     specArtifact.sha256 !== sipBudgetSpecSha256 ||
-    bindingReceipt.specSha256 !== sipBudgetSpecSha256
+    bindingReceipt.specSha256 !== sipBudgetSpecSha256 ||
+    executionPlan.specSha256 !== sipBudgetSpecSha256
   ) {
     return { ok: false, reason: "sip_spec_digest_mismatch" };
   }
@@ -496,6 +1250,19 @@ function verifySipControlBinding(request, control, sipControl) {
     verifyArtifactBytes(specArtifact, stagedSpecBytes);
   } catch {
     return { ok: false, reason: "sip_spec_digest_mismatch" };
+  }
+
+  const computedPlanSha = manifestSha256(executionPlan);
+  if (
+    planArtifact.sha256 !== computedPlanSha ||
+    bindingReceipt.planSha256 !== computedPlanSha
+  ) {
+    return { ok: false, reason: "sip_plan_digest_mismatch" };
+  }
+  try {
+    verifyArtifactBytes(planArtifact, stagedPlanBytes);
+  } catch {
+    return { ok: false, reason: "sip_plan_digest_mismatch" };
   }
 
   if (bindingArtifact.sha256 !== manifestSha256(bindingReceipt)) {
@@ -509,6 +1276,7 @@ function verifySipControlBinding(request, control, sipControl) {
 
   const run = request.provider.run;
   const runSha256 = manifestSha256(run);
+  const scope = run.scope;
   if (
     bindingReceipt.runSha256 !== runSha256 ||
     bindingReceipt.authorizationSha256 !==
@@ -517,23 +1285,44 @@ function verifySipControlBinding(request, control, sipControl) {
       control.hosted.provider.executionAuthorization.sha256 ||
     bindingReceipt.approverIdHash !== control.approval.approverIdHash ||
     bindingReceipt.pricingSha256 !== pricingSha256 ||
-    bindingReceipt.pricingSha256 !== run.scope.pricingSha256
+    bindingReceipt.pricingSha256 !== scope.pricingSha256 ||
+    executionPlan.pricingSha256 !== pricingSha256 ||
+    bindingReceipt.provider !== scope.provider ||
+    bindingReceipt.model !== scope.model ||
+    bindingReceipt.protocol !== scope.protocol ||
+    bindingReceipt.region !== scope.region ||
+    executionPlan.provider !== scope.provider ||
+    executionPlan.model !== scope.model ||
+    executionPlan.protocol !== scope.protocol ||
+    executionPlan.region !== scope.region
   ) {
     return { ok: false, reason: "sip_binding_scope_mismatch" };
   }
 
   const { readonlyProbe, probeSessions } = bindingReceipt;
-  if (
-    !(
-      (readonlyProbe === "none" && probeSessions === 0) ||
-      (readonlyProbe === "separate_probe" && probeSessions === 1)
-    )
-  ) {
+  const probe = executionPlan.readonlyProbe;
+  const validNone =
+    readonlyProbe === "none" &&
+    probeSessions === 0 &&
+    probe.mode === "none" &&
+    probe.sessions === 0 &&
+    probe.durationSeconds === 0 &&
+    probe.ttsChars === 0 &&
+    probe.canaryCaseId === null &&
+    probe.expectedTool === null;
+  const validSeparate =
+    readonlyProbe === "separate_probe" &&
+    probeSessions === 1 &&
+    probe.mode === "separate_probe" &&
+    probe.sessions === 1 &&
+    probe.durationSeconds ===
+      EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds &&
+    probe.ttsChars ===
+      CONSERVATIVE_PRICING_SCHEDULE.cloud_tts_max_chars_per_case &&
+    probe.canaryCaseId === "VA-L02" &&
+    probe.expectedTool === "search_service_knowledge";
+  if (!validNone && !validSeparate) {
     return { ok: false, reason: "invalid_sip_controller_binding" };
-  }
-
-  if (!isPricedProfile(run.scope)) {
-    return { ok: false, reason: "budget_unverified" };
   }
 
   return {
@@ -541,31 +1330,391 @@ function verifySipControlBinding(request, control, sipControl) {
     runSha256,
     readonlyProbe,
     probeSessions,
+    sipPlanSha256: computedPlanSha,
     sipBindingSha256: bindingArtifact.sha256,
+    executionPlan,
+    bindingReceipt,
   };
 }
 
-function projectSipRun(checked, request, readonlyProbe) {
+function evaluateIndependentSipPlan(request, governance, binding) {
+  const {
+    executionPlan,
+    bindingReceipt,
+    runSha256,
+    readonlyProbe,
+    probeSessions,
+  } = binding;
+  const { cases, scope } = request.provider.run;
+  const provider = scope.provider;
+
+  // Reject duplicate entries in executionPlan.cases before matching run.cases.
+  const planById = new Map();
+  for (const entry of executionPlan.cases) {
+    if (planById.has(entry.caseId)) {
+      return refuse(
+        entry.caseId === "VA-B01"
+          ? "duplicate_booking_receipt_charge"
+          : "invalid_sip_controller_binding",
+        { runSha256 },
+      );
+    }
+    planById.set(entry.caseId, entry);
+  }
+
+  // Exact 1-to-1 coverage between run.cases and executionPlan.cases.
+  for (const id of cases) {
+    if (!planById.has(id)) {
+      return refuse("unpriced_case_in_run", { runSha256, missingCaseId: id });
+    }
+  }
+  for (const id of planById.keys()) {
+    if (!cases.includes(id)) {
+      return refuse("sip_plan_case_mismatch", { runSha256, extraCaseId: id });
+    }
+  }
+
+  // No case currently has repository-verified live SIP hard bounds; prevent
+  // synthetic fixtures from claiming formal repo_verified status.
+  if (executionPlan.boundSource === "repo_verified") {
+    return refuse("unverified_formal_upper_bound", { runSha256 });
+  }
+
+  const baseAudioIn = EXECUTION_ENVELOPE.perCaseSyntheticCallerAudioMaxSeconds;
+  const baseAudioOut = EXECUTION_ENVELOPE.perCaseProviderOutputAudioMaxSeconds;
+  const baseTextTokens =
+    CONSERVATIVE_PRICING_SCHEDULE.gemini_live_max_context_text_tokens_per_session;
+  const baseTtsChars =
+    CONSERVATIVE_PRICING_SCHEDULE.cloud_tts_max_chars_per_case;
+
+  const caseSessionsList = [];
+  const perCaseBreakdown = [];
+  let totalCaseTtsChars = 0;
+  let totalGeoQuotaUsdMicros = 0;
+  let actualCaseSessions = 0;
+  let effectiveCeilingUsdMicros = governance.holdUsdMicros;
+
+  for (const caseId of cases) {
+    const entry = planById.get(caseId);
+    const row = byId.get(caseId);
+
+    const protocolLimit = providerProtocolLimitForCase(caseId, provider);
+    if (protocolLimit) {
+      return refuse(protocolLimit, { runSha256, caseId });
+    }
+    if (entry.mediaPath === "ari_loopback") {
+      return refuse("ari_loopback_not_transferable", { runSha256, caseId });
+    }
+    if (entry.hardBoundStatus !== "verified_hard_bound") {
+      const fallback = inspectSipCase(caseId, provider);
+      return refuse(fallback.reason, { runSha256, caseId });
+    }
+
+    // Prepared and Geo quotas.
+    const isPrepared = PREPARED_CASE_IDS.includes(caseId);
+    const requiresGeo = Boolean(row.prerequisites.geo);
+    if (isPrepared) {
+      if (
+        entry.preparedQuotaUsdMicros <= 0 ||
+        entry.preparedQuotaUsdMicros > PER_RUN_CAP_USD_MICROS ||
+        (requiresGeo &&
+          (entry.geoQuotaUsdMicros <= 0 ||
+            entry.geoQuotaUsdMicros >= entry.preparedQuotaUsdMicros))
+      ) {
+        return refuse("missing_prepared_quota", { runSha256, caseId });
+      }
+      effectiveCeilingUsdMicros = Math.min(
+        effectiveCeilingUsdMicros,
+        entry.preparedQuotaUsdMicros,
+      );
+    } else if (requiresGeo && entry.geoQuotaUsdMicros <= 0) {
+      return refuse("missing_geo_quota", { runSha256, caseId });
+    }
+
+    // VA-R03 dual-tool check separate from L02 single-tool probe.
+    if (caseId === "VA-R03") {
+      const toolPlan = entry.readonlyToolPlan;
+      if (
+        !toolPlan ||
+        toolPlan.mode !== "dual_readonly_tools" ||
+        toolPlan.separateFromL02Probe !== true ||
+        !toolPlan.tools.includes("get_booking") ||
+        !toolPlan.tools.includes("search_service_knowledge")
+      ) {
+        return refuse("l02_probe_cannot_satisfy_r03", { runSha256, caseId });
+      }
+    }
+
+    // VA-B01 single booking receipt across smoke steps 2 and 3.
+    if (caseId === "VA-B01") {
+      const reuse = entry.bookingReceiptReuse;
+      const validReuse =
+        reuse &&
+        reuse.createdAtStep === 2 &&
+        reuse.reusedAtSteps.length === 1 &&
+        reuse.reusedAtSteps[0] === 3 &&
+        reuse.chargedCount === 1 &&
+        reuse.step3AdditionalSessions === 0 &&
+        reuse.step3AdditionalUsdMicros === 0;
+      if (!validReuse) {
+        return refuse("duplicate_booking_receipt_charge", {
+          runSha256,
+          caseId,
+        });
+      }
+    }
+
+    // Recording consent consistency.
+    if (
+      entry.recordingConsentMode === "disabled_or_dtmf_only" &&
+      entry.recordingConsentSessions !== 0
+    ) {
+      return refuse("invalid_sip_controller_binding", { runSha256, caseId });
+    }
+
+    // Worker minimum floors (recovery, confirmation/transcription, consent, duration).
+    const floor = workerMinimumFloorForCase(caseId, provider);
+    if (
+      entry.conversationSessions < floor.minConversationSessions ||
+      entry.reconnectSessions < floor.minReconnectSessions ||
+      entry.reconnectSessions > floor.maxWorkerReconnects ||
+      entry.confirmationOrTranscriptionSessions <
+        floor.minConfirmationOrTranscriptionSessions ||
+      (entry.recordingConsentMode === "spoken_bounded" &&
+        entry.recordingConsentSessions < floor.minSpokenConsentSessions)
+    ) {
+      return refuse("case_session_plan_undercount", { runSha256, caseId });
+    }
+
+    const componentSessions =
+      entry.conversationSessions +
+      entry.reconnectSessions +
+      entry.confirmationOrTranscriptionSessions +
+      entry.recordingConsentSessions;
+    if (entry.sessionDurationsSeconds.length !== componentSessions) {
+      return refuse("case_session_mismatch", {
+        runSha256,
+        caseId,
+        componentSessions,
+        durationEntries: entry.sessionDurationsSeconds.length,
+      });
+    }
+
+    if (caseId === "VA-R06") {
+      const longConvCount = entry.sessionDurationsSeconds.filter(
+        (sec) => sec >= EXECUTION_ENVELOPE.vaR06ConversationSessionMaxSeconds,
+      ).length;
+      if (longConvCount < 2) {
+        return refuse("case_duration_bound_undercount", { runSha256, caseId });
+      }
+    }
+
+    if (
+      entry.audioInputMaxSecondsPerUnit < baseAudioIn ||
+      entry.audioOutputMaxSecondsPerUnit < baseAudioOut ||
+      entry.maxContextTextTokensPerSession < baseTextTokens ||
+      entry.ttsChars < baseTtsChars
+    ) {
+      return refuse("budget_unverified", { runSha256, caseId });
+    }
+
+    for (const durationSeconds of entry.sessionDurationsSeconds) {
+      caseSessionsList.push({
+        durationSeconds,
+        audioInputMaxSecondsPerUnit: entry.audioInputMaxSecondsPerUnit,
+        audioOutputMaxSecondsPerUnit: entry.audioOutputMaxSecondsPerUnit,
+        maxContextTextTokensPerSession: entry.maxContextTextTokensPerSession,
+      });
+    }
+    actualCaseSessions += componentSessions;
+    totalCaseTtsChars += entry.ttsChars;
+    totalGeoQuotaUsdMicros += entry.geoQuotaUsdMicros;
+    perCaseBreakdown.push({
+      caseId,
+      sessions: componentSessions,
+      conversationSessions: entry.conversationSessions,
+      reconnectSessions: entry.reconnectSessions,
+      confirmationOrTranscriptionSessions:
+        entry.confirmationOrTranscriptionSessions,
+      recordingConsentMode: entry.recordingConsentMode,
+      recordingConsentSessions: entry.recordingConsentSessions,
+      sessionDurationsSeconds: [...entry.sessionDurationsSeconds],
+      ttsChars: entry.ttsChars,
+      geoQuotaUsdMicros: entry.geoQuotaUsdMicros,
+      preparedQuotaUsdMicros: entry.preparedQuotaUsdMicros,
+    });
+  }
+
+  // Anti-self-comparison: check actual plan sum against binding receipt declarations.
+  const actualTotalSessions = actualCaseSessions + probeSessions;
+  if (
+    actualCaseSessions !== bindingReceipt.declaredCaseSessions ||
+    actualTotalSessions !== bindingReceipt.declaredTotalSessions
+  ) {
+    return refuse("case_session_mismatch", {
+      runSha256,
+      actualCaseSessions,
+      declaredCaseSessions: bindingReceipt.declaredCaseSessions,
+      actualTotalSessions,
+      declaredTotalSessions: bindingReceipt.declaredTotalSessions,
+      sessionDelta: actualTotalSessions - bindingReceipt.declaredTotalSessions,
+    });
+  }
+
+  if (actualTotalSessions > EXECUTION_ENVELOPE.maxTotalProviderSessions) {
+    return refuse("session_count_exceeds_envelope", {
+      runSha256,
+      caseSessions: actualCaseSessions,
+      probeSessions,
+      projectedSessions: actualTotalSessions,
+      maxTotalProviderSessions: EXECUTION_ENVELOPE.maxTotalProviderSessions,
+    });
+  }
+
+  const probe = executionPlan.readonlyProbe;
+  const totalSessionsList =
+    readonlyProbe === "separate_probe"
+      ? [
+          ...caseSessionsList,
+          {
+            durationSeconds: probe.durationSeconds,
+            audioInputMaxSecondsPerUnit: baseAudioIn,
+            audioOutputMaxSecondsPerUnit: baseAudioOut,
+            maxContextTextTokensPerSession: baseTextTokens,
+          },
+        ]
+      : caseSessionsList;
+
+  const caseOnlyEstimate = estimateBoundedWorkloadBudget({
+    provider,
+    sessions: caseSessionsList,
+    ttsCharsTotal: totalCaseTtsChars,
+    extraQuotaUsdMicros: totalGeoQuotaUsdMicros,
+    jobVcpu: executionPlan.compute.jobVcpu,
+    jobMemoryGib: executionPlan.compute.jobMemoryGib,
+    jobMaxSeconds: executionPlan.compute.jobMaxSeconds,
+    maxBudgetUsdMicros: PER_RUN_CAP_USD_MICROS,
+  });
+  const totalEstimate = estimateBoundedWorkloadBudget({
+    provider,
+    sessions: totalSessionsList,
+    ttsCharsTotal: totalCaseTtsChars + probe.ttsChars,
+    extraQuotaUsdMicros: totalGeoQuotaUsdMicros,
+    jobVcpu: executionPlan.compute.jobVcpu,
+    jobMemoryGib: executionPlan.compute.jobMemoryGib,
+    jobMaxSeconds: executionPlan.compute.jobMaxSeconds,
+    maxBudgetUsdMicros: PER_RUN_CAP_USD_MICROS,
+  });
+
+  if (!caseOnlyEstimate.ok && caseOnlyEstimate.reason !== "budget_exhausted") {
+    return refuse(caseOnlyEstimate.reason, { runSha256 });
+  }
+  if (!totalEstimate.ok && totalEstimate.reason !== "budget_exhausted") {
+    return refuse(totalEstimate.reason, { runSha256 });
+  }
+  if (totalEstimate.estimatedUsdMicros === undefined) {
+    return refuse(totalEstimate.reason, { runSha256 });
+  }
+
+  const projectedUsdMicros = totalEstimate.estimatedUsdMicros;
+  const caseOnlyUsdMicros = caseOnlyEstimate.estimatedUsdMicros;
+  if (projectedUsdMicros > effectiveCeilingUsdMicros) {
+    const reason =
+      readonlyProbe === "separate_probe" &&
+      caseOnlyUsdMicros <= effectiveCeilingUsdMicros
+        ? "readonly_probe_over_ceiling"
+        : "budget_exhausted";
+    return refuse(reason, {
+      runSha256,
+      sipSpecSha256: sipBudgetSpecSha256,
+      sipPlanSha256: binding.sipPlanSha256,
+      sipBindingSha256: binding.sipBindingSha256,
+      readonlyProbe,
+      caseSessions: actualCaseSessions,
+      probeSessions,
+      projectedSessions: actualTotalSessions,
+      caseOnlyUsdMicros,
+      projectedUsdMicros,
+      shortfallUsdMicros: projectedUsdMicros - effectiveCeilingUsdMicros,
+      remainingAfterHoldUsdMicros: governance.remainingUsdMicros,
+      breakdownUsdMicros: totalEstimate.breakdownUsdMicros,
+    });
+  }
+
+  if (bindingReceipt.declaredEstimatedUsdMicros !== projectedUsdMicros) {
+    return refuse("sip_estimate_mismatch", {
+      runSha256,
+      declaredEstimatedUsdMicros: bindingReceipt.declaredEstimatedUsdMicros,
+      projectedUsdMicros,
+      estimateDeltaUsdMicros:
+        projectedUsdMicros - bindingReceipt.declaredEstimatedUsdMicros,
+    });
+  }
+
+  if (
+    readonlyProbe === "separate_probe" &&
+    !probe.coveredByControllerApproval
+  ) {
+    return refuse("readonly_probe_not_covered", {
+      runSha256,
+      sipSpecSha256: sipBudgetSpecSha256,
+      sipPlanSha256: binding.sipPlanSha256,
+      sipBindingSha256: binding.sipBindingSha256,
+      readonlyProbe,
+      caseSessions: actualCaseSessions,
+      probeSessions: 1,
+      projectedSessions: actualTotalSessions,
+      additionalSessionsRequired: 1,
+      caseOnlyUsdMicros,
+      projectedUsdMicros,
+      shortfallUsdMicros: 0,
+      remainingAfterHoldUsdMicros: governance.remainingUsdMicros,
+      breakdownUsdMicros: totalEstimate.breakdownUsdMicros,
+      perCaseBreakdown,
+    });
+  }
+
+  return {
+    ok: true,
+    estimable: true,
+    formalUpperBoundVerified: false,
+    boundSource: executionPlan.boundSource,
+    liveAuthorized: false,
+    livePasses: 0,
+    reservable: false,
+    reason: null,
+    runSha256,
+    sipSpecSha256: sipBudgetSpecSha256,
+    sipPlanSha256: binding.sipPlanSha256,
+    sipBindingSha256: binding.sipBindingSha256,
+    readonlyProbe,
+    caseSessions: actualCaseSessions,
+    probeSessions,
+    projectedSessions: actualTotalSessions,
+    costUnits: totalEstimate.costUnits,
+    caseOnlyUsdMicros,
+    projectedUsdMicros,
+    shortfallUsdMicros: 0,
+    remainingAfterHoldUsdMicros: governance.remainingUsdMicros,
+    singleBookingReceiptDeduped: true,
+    breakdownUsdMicros: totalEstimate.breakdownUsdMicros,
+    perCaseBreakdown,
+  };
+}
+
+// Legacy comparison path preserved verbatim for the 7 legacy #3752 cases.
+// request/control are the unchanged D2 CI objects. An approved amount is not
+// permission for one more call.
+export function inspectSipWithReadonlyProbe(request, control) {
+  const checked = preflightApprovedD2(request, control);
+  if (!checked.ok) return refuse(checked.reason);
+  if (checked.profile !== LIVE) return refuse("not_live_profile");
   const { cases, scope } = request.provider.run;
   const lines = cases.map((id) => inspectSipCase(id, scope.provider));
   const unavailable = lines.find((line) => !line.referenceSeconds);
   if (unavailable) return refuse(unavailable.reason);
   const count = lines.reduce((n, row) => n + row.referenceSeconds.length, 0);
   if (count !== checked.sessions) return refuse("case_session_mismatch");
-
-  if (readonlyProbe === "none") {
-    return {
-      ...refuse("sip_limits_unverified"),
-      runSha256: manifestSha256(request.provider.run),
-      caseSessions: count,
-      probeSessions: 0,
-      projectedSessions: count,
-      projectedUsdMicros: checked.reservedUsdMicros,
-      shortfallUsdMicros: 0,
-      additionalSessionsRequired: 0,
-      boundStatus: "sip_limits_unverified",
-    };
-  }
 
   const projection = previewBudgetWithReadonlyProbe(cases, scope.provider);
   if (projection.reason) return refuse(projection.reason);
@@ -575,8 +1724,9 @@ function projectSipRun(checked, request, readonlyProbe) {
     sessions > EXECUTION_ENVELOPE.maxTotalProviderSessions ||
     !Number.isSafeInteger(usdMicros) ||
     usdMicros <= checked.reservedUsdMicros
-  )
+  ) {
     return refuse("projection_unverified");
+  }
   const shortfall = Math.max(0, usdMicros - checked.holdUsdMicros);
   return {
     ...refuse(
@@ -593,35 +1743,17 @@ function projectSipRun(checked, request, readonlyProbe) {
   };
 }
 
-// request/control are the unchanged D2 CI objects, not caller-provided counts,
-// prior spend, prices or provider overrides. The old controller remains the
-// sole validator. An approved amount is not permission for one more call.
-export function inspectSipWithReadonlyProbe(request, control) {
-  const checked = preflightApprovedD2(request, control);
-  if (!checked.ok) return refuse(checked.reason);
-  if (checked.profile !== LIVE) return refuse("not_live_profile");
-  return projectSipRun(checked, request, "separate_probe");
-}
-
-// Independent controller-bound SIP preflight. Requires both the unchanged D2
-// CI control tuple and an independent sipControl artifact pinned to
-// SIP_BUDGET_SPEC, the exact run, approval digest, approver, and rate card.
+// Independent controller-bound SIP offline estimator. Decoupled from legacy
+// preflightProvider / reserveRunBudget so cases like VA-B01 can be validated
+// and priced against an independent controller-bound SIP execution plan while
+// preserving every D2 governance, ledger, cap, and authorization rule.
 // Always returns liveAuthorized: false, livePasses: 0, reservable: false.
 export function preflightSipBudget(request, control, sipControl) {
-  const checked = preflightApprovedD2(request, control);
-  if (!checked.ok) return refuse(checked.reason);
-  if (checked.profile !== LIVE) return refuse("not_live_profile");
+  const governance = verifyD2GovernanceForSip(request, control);
+  if (!governance.ok) return governance;
 
   const binding = verifySipControlBinding(request, control, sipControl);
   if (!binding.ok) return refuse(binding.reason);
 
-  const projected = projectSipRun(checked, request, binding.readonlyProbe);
-  if (!projected.runSha256) return projected;
-  return {
-    ...projected,
-    sipSpecSha256: sipBudgetSpecSha256,
-    sipBindingSha256: binding.sipBindingSha256,
-    readonlyProbe: binding.readonlyProbe,
-    remainingAfterHoldUsdMicros: checked.remainingUsdMicros,
-  };
+  return evaluateIndependentSipPlan(request, governance, binding);
 }

@@ -6,6 +6,7 @@ import {
   EXECUTION_ENVELOPE,
   MAX_DISPATCH_BUDGET_USD,
   OPENAI_REALTIME_BATCH_PLAN,
+  estimateBoundedWorkloadBudget,
   formatSafeStructuredLog,
   hashOpaqueId,
   plannedProviderSessionDurationsForCase,
@@ -306,4 +307,176 @@ test("previewBudgetWithReadonlyProbe prices one extra call and TTS while computi
       reason: "budget_unverified",
     });
   }
+});
+
+test("estimateBoundedWorkloadBudget reuses shared pricing formula and enforces bounds without touching legacy calculations", () => {
+  const sessionSpec = (durationSeconds) => ({
+    durationSeconds,
+    audioInputMaxSecondsPerUnit:
+      EXECUTION_ENVELOPE.perCaseSyntheticCallerAudioMaxSeconds,
+    audioOutputMaxSecondsPerUnit:
+      EXECUTION_ENVELOPE.perCaseProviderOutputAudioMaxSeconds,
+    maxContextTextTokensPerSession:
+      CONSERVATIVE_PRICING_SCHEDULE.gemini_live_max_context_text_tokens_per_session,
+  });
+
+  for (const provider of ["gemini_live", "openai_realtime"]) {
+    const unitMicros = provider === "gemini_live" ? 43_440 : 190_000;
+    const r03Legacy = reserveRunBudget({
+      cases: ["VA-R03"],
+      provider,
+      dry_run: false,
+      includes_tts: true,
+    });
+    const r03Bounded = estimateBoundedWorkloadBudget({
+      provider,
+      sessions: [sessionSpec(60)],
+      ttsCharsTotal: 400,
+    });
+    assert.equal(r03Bounded.ok, true);
+    assert.equal(r03Bounded.liveAuthorized, false);
+    assert.equal(r03Bounded.livePasses, 0);
+    assert.equal(r03Bounded.reservable, false);
+    assert.equal(
+      r03Bounded.estimatedUsdMicros,
+      Math.round(r03Legacy.reserved_usd * 1_000_000),
+    );
+    assert.equal(r03Bounded.estimatedUsdMicros, 23_850 + unitMicros + 6_400);
+
+    const r06Legacy = reserveRunBudget({
+      cases: ["VA-R06"],
+      provider,
+      dry_run: false,
+      includes_tts: true,
+    });
+    const r06Bounded = estimateBoundedWorkloadBudget({
+      provider,
+      sessions: [120, 120, 60, 60, 60].map(sessionSpec),
+      ttsCharsTotal: 400,
+    });
+    assert.equal(r06Bounded.ok, true);
+    assert.equal(r06Bounded.sessions, 5);
+    assert.equal(r06Bounded.costUnits, 7);
+    assert.equal(
+      r06Bounded.estimatedUsdMicros,
+      Math.round(r06Legacy.reserved_usd * 1_000_000),
+    );
+
+    const r03ProbeLegacy = previewBudgetWithReadonlyProbe(["VA-R03"], provider);
+    const r03ProbeBounded = estimateBoundedWorkloadBudget({
+      provider,
+      sessions: [sessionSpec(60), sessionSpec(60)],
+      ttsCharsTotal: 800,
+    });
+    assert.equal(r03ProbeBounded.ok, true);
+    assert.equal(r03ProbeBounded.sessions, r03ProbeLegacy.sessions);
+    assert.equal(r03ProbeBounded.estimatedUsdMicros, r03ProbeLegacy.usdMicros);
+
+    // B01 synthetic bounded workload: 2 x 60s + 400 TTS + 50,000 Geo quota.
+    const b01Expected = 23_850 + 2 * unitMicros + 6_400 + 50_000;
+    const b01Bounded = estimateBoundedWorkloadBudget({
+      provider,
+      sessions: [sessionSpec(60), sessionSpec(60)],
+      ttsCharsTotal: 400,
+      extraQuotaUsdMicros: 50_000,
+    });
+    assert.equal(b01Bounded.ok, true);
+    assert.equal(b01Bounded.estimatedUsdMicros, b01Expected);
+    assert.deepEqual(b01Bounded.breakdownUsdMicros, {
+      cloudRunJobComputeUsdMicros: 23_850,
+      providerSessionsUsdMicros: 2 * unitMicros,
+      ttsSynthesisUsdMicros: 6_400,
+      extraQuotaUsdMicros: 50_000,
+    });
+
+    // 1 micro-USD short must fail closed with exact shortfall.
+    const oneShort = estimateBoundedWorkloadBudget({
+      provider,
+      sessions: [sessionSpec(60), sessionSpec(60)],
+      ttsCharsTotal: 400,
+      extraQuotaUsdMicros: 50_000,
+      maxBudgetUsdMicros: b01Expected - 1,
+    });
+    assert.equal(oneShort.ok, false);
+    assert.equal(oneShort.reason, "budget_exhausted");
+    assert.equal(oneShort.shortfallUsdMicros, 1);
+    assert.equal(oneShort.liveAuthorized, false);
+    assert.equal(oneShort.reservable, false);
+  }
+
+  // Over US$5 ceiling.
+  assert.equal(
+    estimateBoundedWorkloadBudget({
+      provider: "gemini_live",
+      sessions: [sessionSpec(60)],
+      maxBudgetUsdMicros: 5_000_001,
+    }).reason,
+    "invalid_cost_ceiling",
+  );
+
+  // 9 sessions exceeds envelope cap of 8.
+  assert.equal(
+    estimateBoundedWorkloadBudget({
+      provider: "gemini_live",
+      sessions: Array.from({ length: 9 }, () => sessionSpec(60)),
+    }).detail_code,
+    "session_count_exceeds_envelope",
+  );
+
+  // Under-baseline audio or text bounds must fail closed.
+  assert.equal(
+    estimateBoundedWorkloadBudget({
+      provider: "gemini_live",
+      sessions: [{ ...sessionSpec(60), audioInputMaxSecondsPerUnit: 19 }],
+    }).reason,
+    "budget_unverified",
+  );
+  assert.equal(
+    estimateBoundedWorkloadBudget({
+      provider: "gemini_live",
+      sessions: [{ ...sessionSpec(60), audioOutputMaxSecondsPerUnit: 29 }],
+    }).reason,
+    "budget_unverified",
+  );
+  assert.equal(
+    estimateBoundedWorkloadBudget({
+      provider: "gemini_live",
+      sessions: [
+        { ...sessionSpec(60), maxContextTextTokensPerSession: 11_999 },
+      ],
+    }).reason,
+    "budget_unverified",
+  );
+
+  // Missing pricing fields fail closed.
+  assert.equal(
+    estimateBoundedWorkloadBudget({
+      provider: "gemini_live",
+      sessions: [sessionSpec(60)],
+      pricing: {
+        ...CONSERVATIVE_PRICING_SCHEDULE,
+        gemini_live_audio_output_usd_per_million_tokens: undefined,
+      },
+    }).reason,
+    "budget_unverified",
+  );
+  assert.equal(
+    estimateBoundedWorkloadBudget({
+      provider: "openai_realtime",
+      sessions: [sessionSpec(60)],
+      ttsCharsTotal: 400,
+      pricing: {
+        ...CONSERVATIVE_PRICING_SCHEDULE,
+        cloud_tts_usd_per_million_chars: null,
+      },
+    }).reason,
+    "budget_unverified",
+  );
+  assert.equal(
+    estimateBoundedWorkloadBudget({
+      provider: "unsupported",
+      sessions: [sessionSpec(60)],
+    }).reason,
+    "budget_unverified",
+  );
 });
