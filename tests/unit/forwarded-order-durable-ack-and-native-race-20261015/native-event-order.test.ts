@@ -436,4 +436,331 @@ describe("C034 ordered platform outcomes in a forwarded offer", () => {
       driverActionState: "completed",
     });
   });
+
+  it("rejects stale completed #2 after cancelled #3 and ACK_UNCERTAIN completed #4 across service reload, while allowing #4 retry", async () => {
+    const { s: seedService, id } = await setup();
+    await seedService.syncNativeStatus(id, confirm);
+    await seedService.syncNativeStatus(id, cancel);
+    const store = new Map<string, ForwardedOrderRecord>([
+      [id, seedService.getOrder(id)],
+    ]);
+    let failNextCompletedWrite = true;
+    const repo = {
+      isEnabled: () => true,
+      reportPersistenceFailure: vi.fn(),
+      loadState: async () => ({
+        forwardedOrders: [...store.values()].map((o) => structuredClone(o)),
+        adapterHealth: [],
+      }),
+      findOrderByMirrorId: async (mirrorId: string) => {
+        const row = store.get(mirrorId);
+        return row ? structuredClone(row) : null;
+      },
+      withTransaction: async (
+        fn: (client: { query: () => Promise<unknown> }) => Promise<unknown>,
+      ) => ({
+        executed: true,
+        value: await fn({ query: async () => ({ rows: [] }) }),
+      }),
+      persistChanges: async (changes: {
+        forwardedOrders?: ForwardedOrderRecord[];
+      }) => {
+        const order = changes.forwardedOrders?.[0];
+        if (failNextCompletedWrite && order?.status === "completed_synced") {
+          failNextCompletedWrite = false;
+          throw new Error("simulated transient completed write failure");
+        }
+        for (const row of changes.forwardedOrders ?? []) {
+          store.set(row.mirrorOrderId, structuredClone(row));
+        }
+      },
+    };
+    const writer = create(repo);
+    await writer.onModuleInit();
+
+    const ok4 = {
+      ...f.completedSync,
+      payload: {
+        ...f.completedSync.payload,
+        providerSequence: 4,
+        providerEventRef: "ok-4",
+        settlementReference: "SIM-4",
+      },
+    };
+    const stale2 = {
+      ...f.completedSync,
+      payload: {
+        ...f.completedSync.payload,
+        providerSequence: 2,
+        providerEventRef: "stale-2",
+        settlementReference: "SIM-2",
+      },
+    };
+
+    await expect(writer.syncNativeStatus(id, ok4)).rejects.toMatchObject({
+      code: "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
+    });
+    expect(store.get(id)).toMatchObject({
+      status: "sync_failed",
+      reconciliationJob: { status: "queued" },
+      lastSyncError: {
+        code: "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
+        payload: { recordedPlatformOutcome: "cancelled_by_platform" },
+      },
+    });
+
+    const reloaded = create(repo);
+    await reloaded.onModuleInit();
+
+    await expect(reloaded.syncNativeStatus(id, stale2)).rejects.toMatchObject(
+      conflict,
+    );
+    expect(store.get(id)).toMatchObject({
+      status: "sync_failed",
+      reconciliationJob: { status: "queued" },
+    });
+    expect(store.get(id)?.authoritativeSnapshot.settlementReference).not.toBe(
+      "SIM-2",
+    );
+    expect(reloaded.getDriverTaskView(driverId, id)).toMatchObject({
+      localStatus: "sync_failed",
+    });
+
+    await expect(
+      reloaded.completeReconciliation(id, {
+        ...f.reconciliationComplete,
+        payload: stale2.payload,
+      }),
+    ).rejects.toMatchObject(conflict);
+    expect(store.get(id)).toMatchObject({
+      status: "sync_failed",
+      reconciliationJob: { status: "queued" },
+    });
+
+    const retried = await reloaded.syncNativeStatus(id, ok4);
+    expect(retried.status).toBe("completed_synced");
+    expect(store.get(id)).toMatchObject({
+      status: "completed_synced",
+      reconciliationJob: { status: "completed" },
+      authoritativeSnapshot: { settlementReference: "SIM-4" },
+    });
+    expect(reloaded.getDriverTaskView(driverId, id)).toMatchObject({
+      localStatus: "completed_synced",
+      driverActionState: "completed",
+    });
+  });
+
+  it("rejects stale completed #2 after completed #3 and ACK_UNCERTAIN completed #4 across reload, while allowing #4 retry", async () => {
+    const { s: seedService, id } = await setup();
+    await seedService.syncNativeStatus(id, confirm);
+    const settlement = (seq: number) => ({
+      ...f.completedSync,
+      payload: {
+        ...f.completedSync.payload,
+        providerSequence: seq,
+        providerEventRef: "event-" + seq,
+        settlementReference: "SIM-SETTLE-" + seq,
+      },
+    });
+    await seedService.syncNativeStatus(id, settlement(3), "w05-seq-3");
+    const store = new Map<string, ForwardedOrderRecord>([
+      [id, seedService.getOrder(id)],
+    ]);
+    let failNextCompletedWrite = true;
+    const repo = {
+      isEnabled: () => true,
+      reportPersistenceFailure: vi.fn(),
+      loadState: async () => ({
+        forwardedOrders: [...store.values()].map((o) => structuredClone(o)),
+        adapterHealth: [],
+      }),
+      findOrderByMirrorId: async (mirrorId: string) => {
+        const row = store.get(mirrorId);
+        return row ? structuredClone(row) : null;
+      },
+      withTransaction: async (
+        fn: (client: { query: () => Promise<unknown> }) => Promise<unknown>,
+      ) => ({
+        executed: true,
+        value: await fn({ query: async () => ({ rows: [] }) }),
+      }),
+      persistChanges: async (changes: {
+        forwardedOrders?: ForwardedOrderRecord[];
+      }) => {
+        const order = changes.forwardedOrders?.[0];
+        if (failNextCompletedWrite && order?.status === "completed_synced") {
+          failNextCompletedWrite = false;
+          throw new Error("simulated transient completed write failure");
+        }
+        for (const row of changes.forwardedOrders ?? []) {
+          store.set(row.mirrorOrderId, structuredClone(row));
+        }
+      },
+    };
+    const writer = create(repo);
+    await writer.onModuleInit();
+
+    await expect(
+      writer.syncNativeStatus(id, settlement(4), "w05-seq-4"),
+    ).rejects.toMatchObject({
+      code: "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
+    });
+
+    const reloaded = create(repo);
+    await reloaded.onModuleInit();
+
+    await expect(
+      reloaded.syncNativeStatus(id, settlement(2), "w05-seq-2"),
+    ).rejects.toMatchObject(conflict);
+    expect(store.get(id)).toMatchObject({
+      status: "sync_failed",
+      reconciliationJob: { status: "queued" },
+    });
+    expect(store.get(id)?.authoritativeSnapshot.settlementReference).not.toBe(
+      "SIM-SETTLE-2",
+    );
+
+    const retried = await reloaded.syncNativeStatus(
+      id,
+      settlement(4),
+      "w05-seq-4",
+    );
+    expect(retried.status).toBe("completed_synced");
+    expect(store.get(id)).toMatchObject({
+      status: "completed_synced",
+      authoritativeSnapshot: { settlementReference: "SIM-SETTLE-4" },
+    });
+  });
+
+  it("retains mixed sequence and timestamp watermarks without copying historical fields onto later payloads", async () => {
+    const { s, id } = await setup();
+    await s.syncNativeStatus(id, {
+      nativeStatus: "completed",
+      payload: {
+        providerSequence: 5,
+        providerOccurredAt: "2026-05-19T05:05:00Z",
+        settlementReference: "SIM-5",
+      },
+    });
+    await s.syncNativeStatus(id, {
+      nativeStatus: "completed",
+      payload: {
+        providerSequence: 6,
+        settlementReference: "SIM-6",
+      },
+    });
+    expect(s.getOrder(id).authoritativeSnapshot).toMatchObject({
+      providerSequence: 6,
+      settlementReference: "SIM-6",
+    });
+    expect(s.getOrder(id).authoritativeSnapshot).not.toHaveProperty(
+      "providerOccurredAt",
+    );
+
+    await expect(
+      s.syncNativeStatus(id, {
+        nativeStatus: "completed",
+        payload: {
+          providerOccurredAt: "2026-05-19T05:04:00Z",
+          settlementReference: "SIM-4",
+        },
+      }),
+    ).rejects.toMatchObject(conflict);
+    expect(s.getOrder(id).authoritativeSnapshot.settlementReference).toBe(
+      "SIM-6",
+    );
+  });
+
+  it("tracks seen providerEventRefs per round, rejects superseded ref A after B, keeps B idempotent, and resets on new broadcast", async () => {
+    const { s, id } = await setup();
+    const refA = {
+      nativeStatus: "completed",
+      payload: { providerEventRef: "A", settlementReference: "SIM-A" },
+    };
+    const refB = {
+      nativeStatus: "completed",
+      payload: { providerEventRef: "B", settlementReference: "SIM-B" },
+    };
+    await s.syncNativeStatus(id, refA);
+    await s.syncNativeStatus(id, refB);
+    const afterB = s.getOrder(id);
+
+    await expect(s.syncNativeStatus(id, refA)).rejects.toMatchObject(conflict);
+    expect(s.getOrder(id).authoritativeSnapshot.settlementReference).toBe(
+      "SIM-B",
+    );
+
+    await s.syncNativeStatus(id, refB);
+    expect(s.getOrder(id)).toEqual(afterB);
+
+    await s.broadcastOrder(id, { candidateDriverIds: [driverId] });
+    await s.relayDriverAccept(id, { driverId });
+    await s.syncNativeStatus(id, {
+      nativeStatus: "completed",
+      payload: {
+        providerEventRef: "A",
+        settlementReference: "SIM-ROUND-2-A",
+      },
+    });
+    expect(s.getOrder(id)).toMatchObject({
+      offerEpoch: 2,
+      status: "completed_synced",
+      authoritativeSnapshot: { settlementReference: "SIM-ROUND-2-A" },
+    });
+  });
+
+  it("accepts sequence-only completion #4 after timestamp-only cancel update while rejecting sequence #2", async () => {
+    const { s, id } = await setup();
+    await s.syncNativeStatus(id, {
+      nativeStatus: "cancelled_by_platform",
+      payload: {
+        providerSequence: 3,
+        providerOccurredAt: "2026-05-19T05:05:00Z",
+        reason: "r1",
+      },
+    });
+    await s.syncNativeStatus(id, {
+      nativeStatus: "cancelled_by_platform",
+      payload: {
+        providerOccurredAt: "2026-05-19T05:06:00Z",
+        reason: "r2",
+      },
+    });
+    expect(s.getOrder(id).authoritativeSnapshot).toMatchObject({
+      providerOccurredAt: "2026-05-19T05:06:00Z",
+      reason: "r2",
+    });
+    expect(s.getOrder(id).authoritativeSnapshot).not.toHaveProperty(
+      "providerSequence",
+    );
+
+    await expect(
+      s.syncNativeStatus(id, {
+        nativeStatus: "completed",
+        payload: {
+          providerSequence: 2,
+          settlementReference: "SIM-2",
+        },
+      }),
+    ).rejects.toMatchObject(conflict);
+
+    await s.syncNativeStatus(id, {
+      nativeStatus: "completed",
+      payload: {
+        providerSequence: 4,
+        settlementReference: "SIM-4",
+      },
+    });
+    expect(s.getOrder(id)).toMatchObject({
+      status: "completed_synced",
+      authoritativeSnapshot: {
+        providerSequence: 4,
+        settlementReference: "SIM-4",
+      },
+    });
+    expect(s.getOrder(id).authoritativeSnapshot).not.toHaveProperty("reason");
+    expect(s.getOrder(id).authoritativeSnapshot).not.toHaveProperty(
+      "providerOccurredAt",
+    );
+  });
 });

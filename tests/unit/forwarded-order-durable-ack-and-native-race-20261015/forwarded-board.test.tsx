@@ -89,11 +89,11 @@ function deferred<T>() {
   return { promise, resolve: resolveFn, reject: rejectFn };
 }
 
-function mount(focusOrderId = "one") {
+function mount(focusOrderId = "one", initialOrders = records) {
   const api = {
     post: vi.fn(),
     get: async () => ({ items: [] }),
-    listForwarderOrders: vi.fn(async () => records),
+    listForwarderOrders: vi.fn(async () => initialOrders),
     listForwarderReconciliationIssues: async () => issues,
   };
   const load = createUiModuleLoader(root, {
@@ -111,15 +111,31 @@ function mount(focusOrderId = "one") {
       focusOrderId: string;
     }>;
   }>(resolve(root, "app/dispatch/forwarded-order-board"));
-  render(
+  const rendered = render(
     <ForwardedOrderBoard
-      initialOrders={records}
+      initialOrders={initialOrders}
       initialAdapterHealth={[]}
       initialReconciliationIssues={issues}
       focusOrderId={focusOrderId}
     />,
   );
-  return api;
+  const rerenderOrders = (
+    nextOrders: ForwardedOrderRecord[],
+    nextFocusOrderId = focusOrderId,
+    nextIssues: ForwarderReconciliationIssue[] = issues,
+  ) =>
+    rendered.rerender(
+      <ForwardedOrderBoard
+        initialOrders={nextOrders}
+        initialAdapterHealth={[]}
+        initialReconciliationIssues={nextIssues}
+        focusOrderId={nextFocusOrderId}
+      />,
+    );
+  return Object.assign(api, {
+    rerenderOrders,
+    Board: ForwardedOrderBoard,
+  });
 }
 
 function press(name: string | RegExp) {
@@ -368,5 +384,282 @@ describe("forwarded order outcomes and operator draft ownership", () => {
     );
     expect(screen.queryByRole("button", { name: "Submit" })).toBeNull();
     expect(screen.getByText("EXT-two ·", { exact: false })).toBeDefined();
+  });
+
+  it("adopts newer refreshed props and invalidates a Round 1 draft across lost_race and Round 2 re-broadcast", () => {
+    const round1: ForwardedOrderRecord = {
+      ...pending,
+      offerEpoch: 1,
+      updatedAt: "2026-05-19T05:00:00Z",
+    };
+    const api = mount("two", [done, round1, queued]);
+
+    press(action);
+    fireEvent.change(screen.getByRole("combobox"), {
+      target: { value: "completed" },
+    });
+    fireEvent.change(document.querySelector("form textarea")!, {
+      target: {
+        value: '{"providerSequence":2,"settlementReference":"SIM-round-1"}',
+      },
+    });
+
+    const lostRace: ForwardedOrderRecord = {
+      ...round1,
+      status: "lost_race",
+      lastNativeStatus: "lost_race",
+      updatedAt: "2026-05-19T05:01:00Z",
+    };
+    api.rerenderOrders([done, lostRace, queued]);
+
+    expect(
+      screen.getByText("Mirror status").nextElementSibling?.textContent,
+    ).toBe("Lost race");
+    expect(screen.queryByRole("button", { name: "Submit" })).toBeNull();
+
+    const round2: ForwardedOrderRecord = {
+      ...round1,
+      offerEpoch: 2,
+      status: "accept_pending",
+      lastNativeStatus: null,
+      updatedAt: "2026-05-19T05:02:00Z",
+    };
+    api.rerenderOrders([done, round2, queued]);
+
+    expect(screen.queryByRole("button", { name: "Submit" })).toBeNull();
+    expect(api.post).not.toHaveBeenCalled();
+
+    press(action);
+    expect(document.querySelector("form textarea")!.value).toBe("");
+  });
+
+  it("preserves an open draft when the selected order revision is unchanged and ignores stale prop rollbacks", async () => {
+    const api = mount("two", [done, pending, queued]);
+
+    press(action);
+    fireEvent.change(screen.getByRole("combobox"), {
+      target: { value: "confirmed_by_platform" },
+    });
+    fireEvent.change(document.querySelector("form textarea")!, {
+      target: { value: '{"providerSequence":1}' },
+    });
+
+    api.rerenderOrders([
+      { ...done, updatedAt: "2026-05-19T05:01:00Z" },
+      { ...pending },
+      queued,
+    ]);
+
+    expect(screen.getByRole("button", { name: "Submit" })).toBeDefined();
+    expect((screen.getByRole("combobox") as HTMLInputElement).value).toBe(
+      "confirmed_by_platform",
+    );
+    expect(document.querySelector("form textarea")!.value).toBe(
+      '{"providerSequence":1}',
+    );
+
+    const updatedTwo: ForwardedOrderRecord = {
+      ...pending,
+      status: "completed_synced",
+      lastNativeStatus: "completed",
+      updatedAt: "2026-05-19T05:03:00Z",
+    };
+    api.post.mockResolvedValueOnce({});
+    api.listForwarderOrders.mockResolvedValueOnce([done, updatedTwo, queued]);
+    press("Submit");
+    await waitFor(() => expect(screen.getByText(syncSuccessMsg)).toBeDefined());
+
+    // Simulate a stale server prop snapshot arriving after the local refresh
+    api.rerenderOrders([done, pending, queued]);
+    expect(
+      screen.getByText("Mirror status").nextElementSibling?.textContent,
+    ).toBe("Completion Synced");
+  });
+
+  it("keeps per-order submit protection active when switching orders and submitting another order across forms", async () => {
+    const api = mount("one");
+    const postOne = deferred<Record<string, unknown>>();
+    const postThree = deferred<Record<string, unknown>>();
+    api.post
+      .mockReturnValueOnce(postOne.promise)
+      .mockResolvedValueOnce({})
+      .mockReturnValueOnce(postThree.promise)
+      .mockResolvedValueOnce({});
+
+    // Start sync submit on order one (held in-flight)
+    press(action);
+    fireEvent.change(screen.getByRole("combobox"), {
+      target: { value: "completed" },
+    });
+    fireEvent.change(document.querySelector("form textarea")!, {
+      target: { value: '{"settlementReference":"SIM-A1"}' },
+    });
+    press("Submit");
+
+    // Switch to order two and submit a valid update to completion
+    fireEvent.click(screen.getByRole("cell", { name: "EXT-two" }));
+    expect(
+      screen.getByRole("button", { name: action }).hasAttribute("disabled"),
+    ).toBe(false);
+    press(action);
+    fireEvent.change(screen.getByRole("combobox"), {
+      target: { value: "confirmed_by_platform" },
+    });
+    press("Submit");
+    await waitFor(() => expect(api.post).toHaveBeenCalledTimes(2));
+
+    // Switch back to order one while its first POST is still in-flight
+    fireEvent.click(screen.getByRole("cell", { name: "EXT-one" }));
+    for (const label of [
+      action,
+      "Engage manual fallback",
+      "Mark sync failed",
+    ]) {
+      expect(
+        screen.getByRole("button", { name: label }).hasAttribute("disabled"),
+      ).toBe(true);
+    }
+    fireEvent.click(screen.getByRole("button", { name: action }));
+    expect(screen.queryByRole("button", { name: "Submit" })).toBeNull();
+    expect(api.post).toHaveBeenCalledTimes(2);
+
+    postOne.resolve({});
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: action }).hasAttribute("disabled"),
+      ).toBe(false),
+    );
+    expect(api.post).toHaveBeenCalledTimes(2);
+
+    // Also verify Complete reconciliation on order three stays locked while order two completes
+    fireEvent.click(screen.getByRole("cell", { name: "EXT-three" }));
+    press("Complete reconciliation");
+    fireEvent.change(screen.getByRole("combobox"), {
+      target: { value: "completed" },
+    });
+    press("Submit");
+
+    fireEvent.click(screen.getByRole("cell", { name: "EXT-two" }));
+    press(action);
+    fireEvent.change(screen.getByRole("combobox"), {
+      target: { value: "confirmed_by_platform" },
+    });
+    press("Submit");
+    await waitFor(() => expect(api.post).toHaveBeenCalledTimes(4));
+
+    fireEvent.click(screen.getByRole("cell", { name: "EXT-three" }));
+    for (const label of [
+      action,
+      "Engage manual fallback",
+      "Mark sync failed",
+      "Complete reconciliation",
+    ]) {
+      expect(
+        screen.getByRole("button", { name: label }).hasAttribute("disabled"),
+      ).toBe(true);
+    }
+
+    postThree.resolve({});
+    await waitFor(() =>
+      expect(
+        screen
+          .getByRole("button", { name: "Complete reconciliation" })
+          .hasAttribute("disabled"),
+      ).toBe(false),
+    );
+  });
+
+  it("clears foreground refreshing state when a background refresh overtakes an in-flight manual refresh", async () => {
+    const api = mount("one");
+    const postOne = deferred<Record<string, unknown>>();
+    const manualOrders = deferred<ForwardedOrderRecord[]>();
+    const updatedOne: ForwardedOrderRecord = {
+      ...done,
+      updatedAt: "2026-05-19T05:02:00Z",
+    };
+
+    api.post.mockReturnValueOnce(postOne.promise);
+    api.listForwarderOrders
+      .mockReturnValueOnce(manualOrders.promise)
+      .mockResolvedValueOnce([updatedOne, pending, queued]);
+
+    // Hold POST on order one
+    press(action);
+    fireEvent.change(screen.getByRole("combobox"), {
+      target: { value: "completed" },
+    });
+    press("Submit");
+
+    // Switch to order two and start a manual refresh (held GET)
+    fireEvent.click(screen.getByRole("cell", { name: "EXT-two" }));
+    press("Refresh board");
+    expect(
+      screen
+        .getByRole("button", { name: "Refreshing..." })
+        .hasAttribute("disabled"),
+    ).toBe(true);
+    expect(
+      screen.getByRole("button", { name: action }).hasAttribute("disabled"),
+    ).toBe(true);
+
+    // Release order one POST -> triggers background refresh that finishes first
+    postOne.resolve({});
+    await waitFor(() =>
+      expect(api.listForwarderOrders).toHaveBeenCalledTimes(2),
+    );
+    // Give background refresh promise a turn to settle before manual GET returns
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Release stale manual GET response
+    manualOrders.resolve(records);
+
+    await waitFor(() =>
+      expect(
+        screen
+          .getByRole("button", { name: "Refresh board" })
+          .hasAttribute("disabled"),
+      ).toBe(false),
+    );
+
+    for (const label of [
+      action,
+      "Engage manual fallback",
+      "Mark sync failed",
+    ]) {
+      expect(
+        screen.getByRole("button", { name: label }).hasAttribute("disabled"),
+      ).toBe(false);
+    }
+
+    // Confirm order two can still submit normally after overlap
+    api.post.mockResolvedValueOnce({});
+    api.listForwarderOrders.mockResolvedValueOnce([
+      updatedOne,
+      pending,
+      queued,
+    ]);
+    press(action);
+    fireEvent.change(screen.getByRole("combobox"), {
+      target: { value: "confirmed_by_platform" },
+    });
+    press("Submit");
+    await waitFor(() => expect(api.post).toHaveBeenCalledTimes(2));
+    expect(api.post).toHaveBeenLastCalledWith(
+      "/api/forwarder/orders/two/sync-status",
+      { body: { nativeStatus: "confirmed_by_platform" } },
+    );
+
+    fireEvent.click(screen.getByRole("cell", { name: "EXT-three" }));
+    for (const label of [
+      action,
+      "Engage manual fallback",
+      "Mark sync failed",
+      "Complete reconciliation",
+    ]) {
+      expect(
+        screen.getByRole("button", { name: label }).hasAttribute("disabled"),
+      ).toBe(false);
+    }
   });
 });

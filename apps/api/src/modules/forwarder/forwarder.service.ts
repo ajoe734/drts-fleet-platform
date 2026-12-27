@@ -93,6 +93,45 @@ const PLATFORM_OUTCOMES: ReadonlySet<unknown> = new Set(
   Object.values(FORWARDER_SYNC_STATUS_MAP),
 );
 
+interface ForwardedNativeEventOrderState {
+  offerEpoch: number;
+  outcome: ForwardedOrderStatus;
+  maxSequence: number | null;
+  maxOccurredAtKey: string | null;
+  latestEventRef: string | null;
+  seenEventRefs: string[];
+}
+
+type ForwardedOrderRecordWithNativeOrder = ForwardedOrderRecord & {
+  nativeEventOrderState?: ForwardedNativeEventOrderState | null;
+};
+
+function parseNativeSequence(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+    ? value
+    : null;
+}
+
+function parseNativeTimeKey(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const match = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z$/.exec(
+    value,
+  );
+  if (!match) return null;
+  const seconds = Date.parse(match[1] + "Z");
+  if (
+    !Number.isFinite(seconds) ||
+    new Date(seconds).toISOString().slice(0, 19) !== match[1]
+  ) {
+    return null;
+  }
+  return match[1] + "." + (match[2] ?? "").padEnd(9, "0");
+}
+
+function parseNativeEventRef(value: unknown): string | null {
+  return typeof value === "string" && value.trim() !== "" ? value : null;
+}
+
 const DEFAULT_FORWARDED_ORDER_FINANCE_CONTEXT: ForwardedOrderFinanceContext = {
   fareAuthority: "external_platform",
   settlementAuthority: "external_platform",
@@ -1941,6 +1980,8 @@ export class ForwarderService implements OnModuleInit {
         draft.acceptRelayClaim = null;
         draft.acceptRelayClaims = null;
         draft.lastNativeStatus = null;
+        (draft as ForwardedOrderRecordWithNativeOrder).nativeEventOrderState =
+          null;
         draft.authoritativeSnapshot = this.nativeSnapshot(draft);
         draft.candidateDriverIds = [...drivers];
         if (baseOrder.status === "sync_failed") {
@@ -4687,6 +4728,74 @@ export class ForwarderService implements OnModuleInit {
     };
   }
 
+  private cloneNativeEventOrderState(
+    state: ForwardedNativeEventOrderState | null | undefined,
+  ): ForwardedNativeEventOrderState | null {
+    return state ? { ...state, seenEventRefs: [...state.seenEventRefs] } : null;
+  }
+
+  private readCommittedNativeEventOrderState(
+    order: ForwardedOrderRecord | undefined,
+  ): ForwardedNativeEventOrderState | null {
+    if (!order) return null;
+    const currentEpoch = this.resolveRestoredOfferEpoch(order);
+    const stored = (order as ForwardedOrderRecordWithNativeOrder)
+      .nativeEventOrderState;
+    if (stored) {
+      return stored.offerEpoch === currentEpoch
+        ? this.cloneNativeEventOrderState(stored)
+        : null;
+    }
+    const prior = this.recordedPlatformOutcome(order);
+    if (!prior) return null;
+    const snapshot = order.authoritativeSnapshot;
+    const latestEventRef = parseNativeEventRef(snapshot.providerEventRef);
+    return {
+      offerEpoch: currentEpoch,
+      outcome: prior,
+      maxSequence: parseNativeSequence(snapshot.providerSequence),
+      maxOccurredAtKey: parseNativeTimeKey(snapshot.providerOccurredAt),
+      latestEventRef,
+      seenEventRefs: latestEventRef ? [latestEventRef] : [],
+    };
+  }
+
+  private advanceNativeEventOrderState(
+    canonical: ForwardedOrderRecord,
+    nextStatus: ForwardedOrderStatus,
+    command: SyncForwardedOrderStatusCommand,
+    offerEpoch: number,
+  ): ForwardedNativeEventOrderState {
+    const prev = this.readCommittedNativeEventOrderState(canonical);
+    const sameEpochPrev = prev && prev.offerEpoch === offerEpoch ? prev : null;
+    const incoming = command.payload ?? {};
+    const incomingSeq = parseNativeSequence(incoming.providerSequence);
+    const incomingTimeKey = parseNativeTimeKey(incoming.providerOccurredAt);
+    const incomingRef = parseNativeEventRef(incoming.providerEventRef);
+    const maxSequence =
+      incomingSeq !== null && sameEpochPrev?.maxSequence != null
+        ? Math.max(sameEpochPrev.maxSequence, incomingSeq)
+        : (incomingSeq ?? sameEpochPrev?.maxSequence ?? null);
+    const maxOccurredAtKey =
+      incomingTimeKey !== null && sameEpochPrev?.maxOccurredAtKey != null
+        ? incomingTimeKey > sameEpochPrev.maxOccurredAtKey
+          ? incomingTimeKey
+          : sameEpochPrev.maxOccurredAtKey
+        : (incomingTimeKey ?? sameEpochPrev?.maxOccurredAtKey ?? null);
+    const seenEventRefs = [...(sameEpochPrev?.seenEventRefs ?? [])];
+    if (incomingRef !== null && !seenEventRefs.includes(incomingRef)) {
+      seenEventRefs.push(incomingRef);
+    }
+    return {
+      offerEpoch,
+      outcome: nextStatus,
+      maxSequence,
+      maxOccurredAtKey,
+      latestEventRef: incomingRef,
+      seenEventRefs,
+    };
+  }
+
   // Compare only the same platform mirror's current offer. Receipt order can
   // be supplied as an integer sequence or a UTC timestamp (up to 9 digits).
   private isRepeatedNativeEvent(
@@ -4695,40 +4804,15 @@ export class ForwarderService implements OnModuleInit {
     command: SyncForwardedOrderStatusCommand,
     reconciliation = false,
   ): boolean {
-    const prior = this.recordedPlatformOutcome(order);
+    const committed = this.readCommittedNativeEventOrderState(order);
+    const prior = committed?.outcome ?? this.recordedPlatformOutcome(order);
     if (!prior) return false;
-    // A failed persistence attempt may have left an uncommitted event in
-    // the fallback snapshot. Allow delivery of that same status to retry.
-    if (
-      order.status === "sync_failed" &&
-      order.lastSyncError?.code === "FORWARDER_PERSISTENCE_ACK_UNCERTAIN" &&
-      order.lastNativeStatus === command.nativeStatus
-    )
-      return false;
-    const before = order.authoritativeSnapshot;
     const incoming = command.payload ?? {};
-    const sequence = (value: unknown) =>
-      typeof value === "number" && Number.isSafeInteger(value) && value >= 0
-        ? value
-        : null;
-    const timeKey = (value: unknown) => {
-      if (typeof value !== "string") return null;
-      const match = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z$/.exec(
-        value,
-      );
-      if (!match) return null;
-      const seconds = Date.parse(match[1] + "Z");
-      if (
-        !Number.isFinite(seconds) ||
-        new Date(seconds).toISOString().slice(0, 19) !== match[1]
-      )
-        return null;
-      return match[1] + "." + (match[2] ?? "").padEnd(9, "0");
-    };
-    const oldSeq = sequence(before.providerSequence);
-    const newSeq = sequence(incoming.providerSequence);
-    const oldTime = timeKey(before.providerOccurredAt);
-    const newTime = timeKey(incoming.providerOccurredAt);
+    const oldSeq = committed?.maxSequence ?? null;
+    const newSeq = parseNativeSequence(incoming.providerSequence);
+    const oldTime = committed?.maxOccurredAtKey ?? null;
+    const newTime = parseNativeTimeKey(incoming.providerOccurredAt);
+    const incomingRef = parseNativeEventRef(incoming.providerEventRef);
     const seq =
       oldSeq !== null && newSeq !== null ? Math.sign(newSeq - oldSeq) : null;
     const time =
@@ -4739,23 +4823,29 @@ export class ForwarderService implements OnModuleInit {
             ? 1
             : 0
         : null;
-    const sameEvent =
-      typeof incoming.providerEventRef === "string" &&
-      incoming.providerEventRef.trim() !== "" &&
-      incoming.providerEventRef === before.providerEventRef;
+    const seenEvent =
+      incomingRef !== null &&
+      (committed?.seenEventRefs.includes(incomingRef) ?? false);
+    const sameLatestEvent =
+      seenEvent && incomingRef === committed?.latestEventRef;
+    const supersededEvent = seenEvent && !sameLatestEvent;
     // A valid sequence can advance twice within a coarse timestamp.
-    const repeat = sameEvent || seq === 0 || (seq === null && time === 0);
+    const repeat = sameLatestEvent || seq === 0 || (seq === null && time === 0);
     const reopensClosedOffer =
       ((prior === "cancelled_by_platform" || prior === "lost_race") &&
         (next === "confirmed_by_platform" || next === "completed_synced")) ||
       (prior === "completed_synced" && next === "confirmed_by_platform");
+    const maskedOrQueued =
+      order.status !== next || order.reconciliationJob?.status === "queued";
     // Manual reconciliation can resolve an unsequenced correction. A regular
     // late callback must not revive the driver's cancelled or lost offer, or
     // roll back a completed trip to confirmed.
     if (
       seq === -1 ||
       time === -1 ||
+      supersededEvent ||
       (repeat && prior !== next) ||
+      (repeat && !reconciliation && maskedOrQueued) ||
       (reopensClosedOffer && !reconciliation && seq !== 1 && time !== 1)
     ) {
       throw new ApiRequestError(
@@ -4765,11 +4855,7 @@ export class ForwarderService implements OnModuleInit {
         { orderId: order.mirrorOrderId, status: prior },
       );
     }
-    return (
-      repeat &&
-      order.status === next &&
-      order.reconciliationJob?.status !== "queued"
-    );
+    return repeat && !maskedOrQueued;
   }
 
   private nativeSnapshot(
@@ -4778,17 +4864,10 @@ export class ForwarderService implements OnModuleInit {
   ) {
     const snapshot = { ...order.authoritativeSnapshot };
     // Keep routing updates, but never attribute an older result's evidence or
-    // sequence to a new offer or to a correction with different metadata.
+    // ordering metadata to a new offer or a later payload.
     const changed = !command || snapshot.nativeStatus !== command.nativeStatus;
-    const data = command?.payload;
-    if (
-      changed ||
-      data?.providerSequence != null ||
-      data?.providerOccurredAt != null
-    ) {
-      delete snapshot.providerSequence;
-      delete snapshot.providerOccurredAt;
-    }
+    delete snapshot.providerSequence;
+    delete snapshot.providerOccurredAt;
     delete snapshot.providerEventRef;
     if (changed) {
       if (snapshot.result === snapshot.nativeStatus) delete snapshot.result;
@@ -4889,6 +4968,13 @@ export class ForwarderService implements OnModuleInit {
             restoredEpoch,
           );
         draft.lastNativeStatus = command.nativeStatus;
+        (draft as ForwardedOrderRecordWithNativeOrder).nativeEventOrderState =
+          this.advanceNativeEventOrderState(
+            canonical,
+            nextStatus,
+            command,
+            restoredEpoch,
+          );
         draft.authoritativeSnapshot = this.nativeSnapshot(draft, command);
         draft.updatedAt = this.nextMonotonicUpdatedAt(canonical);
         if (draft.reconciliationJob?.status === "queued") {
@@ -5000,6 +5086,7 @@ export class ForwarderService implements OnModuleInit {
 
         if (typeof this.forwarderRepository?.withTransaction === "function") {
           let txDraft: ForwardedOrderRecord | null = null;
+          let txBaseline: ForwardedOrderRecord = canonical;
           let txPersistAttempted = false;
           try {
             const txOutcome = await this.forwarderRepository.withTransaction(
@@ -5008,6 +5095,7 @@ export class ForwarderService implements OnModuleInit {
                   canonical,
                   executor,
                 );
+                txBaseline = current;
                 const built = buildSyncDraft(current);
                 if (!built) return { replayed: current };
                 this.clearStaleMirrorWriteAckUncertainty(built.draft);
@@ -5077,6 +5165,11 @@ export class ForwarderService implements OnModuleInit {
                     "Local mirror write was not durably confirmed; verify canonical state via readback/reconciliation before retrying.",
                 },
                 requestId,
+                undefined,
+                undefined,
+                false,
+                undefined,
+                txBaseline,
               );
               throw new ApiRequestError(
                 HttpStatus.BAD_GATEWAY,
@@ -5108,6 +5201,7 @@ export class ForwarderService implements OnModuleInit {
             undefined,
             undefined,
             attempt < 3 ? canonical : undefined,
+            canonical,
           );
         } catch (error) {
           if (
@@ -5135,6 +5229,10 @@ export class ForwarderService implements OnModuleInit {
         { adapterHealth: [{ ...finalBuilt.adapterHealth }] },
         "sync_forwarded_order_status",
         requestId,
+        undefined,
+        undefined,
+        undefined,
+        fallbackCanonical,
       );
       return finalizeCommittedSync(
         finalCommitted,
@@ -5223,6 +5321,13 @@ export class ForwarderService implements OnModuleInit {
             restoredEpoch,
           );
         draft.lastNativeStatus = command.nativeStatus;
+        (draft as ForwardedOrderRecordWithNativeOrder).nativeEventOrderState =
+          this.advanceNativeEventOrderState(
+            canonical,
+            nextStatus,
+            command,
+            restoredEpoch,
+          );
         draft.authoritativeSnapshot = this.nativeSnapshot(draft, command);
         draft.lastSyncError = null;
         draft.manualFallback = {
@@ -5331,6 +5436,7 @@ export class ForwarderService implements OnModuleInit {
 
         if (typeof this.forwarderRepository?.withTransaction === "function") {
           let txDraft: ForwardedOrderRecord | null = null;
+          let txBaseline: ForwardedOrderRecord = canonical;
           let txPersistAttempted = false;
           try {
             const txOutcome = await this.forwarderRepository.withTransaction(
@@ -5339,6 +5445,7 @@ export class ForwarderService implements OnModuleInit {
                   canonical,
                   executor,
                 );
+                txBaseline = current;
                 const built = buildReconciliationDraft(current);
                 this.clearStaleMirrorWriteAckUncertainty(built.draft);
                 txDraft = built.draft;
@@ -5401,6 +5508,11 @@ export class ForwarderService implements OnModuleInit {
                     "Local mirror write was not durably confirmed; verify canonical state via readback/reconciliation before retrying.",
                 },
                 requestId,
+                undefined,
+                undefined,
+                false,
+                undefined,
+                txBaseline,
               );
               throw new ApiRequestError(
                 HttpStatus.BAD_GATEWAY,
@@ -5431,6 +5543,7 @@ export class ForwarderService implements OnModuleInit {
             undefined,
             undefined,
             attempt < 3 ? canonical : undefined,
+            canonical,
           );
         } catch (error) {
           if (
@@ -5701,14 +5814,18 @@ export class ForwarderService implements OnModuleInit {
     offerEpoch?: number,
     preserveManualFallbackQueuedJob = false,
     conflictBaseline?: ForwardedOrderRecord,
+    committedBaseline?: ForwardedOrderRecord,
   ): Promise<{ order: ForwardedOrderRecord; persisted: boolean }> {
     const failedAt = this.nextMonotonicUpdatedAt(draft);
-    // The live entry, unlike `draft`, holds the last acknowledged status.
-    const recordedPlatformOutcome = this.recordedPlatformOutcome(
+    // The baseline/live entry, unlike `draft`, holds the last acknowledged status.
+    const baseline =
+      committedBaseline ??
       this.forwardedOrders.find(
         (order) => order.mirrorOrderId === draft.mirrorOrderId,
-      ),
-    );
+      );
+    const recordedPlatformOutcome = this.recordedPlatformOutcome(baseline);
+    (draft as ForwardedOrderRecordWithNativeOrder).nativeEventOrderState =
+      this.readCommittedNativeEventOrderState(baseline);
     const payload = { ...(command.payload ?? {}) };
     delete payload.recordedPlatformOutcome;
     let lastSyncError: ForwarderSyncErrorRecord = {
@@ -6406,6 +6523,15 @@ export class ForwarderService implements OnModuleInit {
             })),
           }
         : {}),
+      ...((normalized as ForwardedOrderRecordWithNativeOrder)
+        .nativeEventOrderState !== undefined
+        ? {
+            nativeEventOrderState: this.cloneNativeEventOrderState(
+              (normalized as ForwardedOrderRecordWithNativeOrder)
+                .nativeEventOrderState,
+            ),
+          }
+        : {}),
     };
   }
 
@@ -6439,6 +6565,15 @@ export class ForwarderService implements OnModuleInit {
             driverActionAudits: order.driverActionAudits.map((entry) => ({
               ...entry,
             })),
+          }
+        : {}),
+      ...((order as ForwardedOrderRecordWithNativeOrder)
+        .nativeEventOrderState !== undefined
+        ? {
+            nativeEventOrderState: this.cloneNativeEventOrderState(
+              (order as ForwardedOrderRecordWithNativeOrder)
+                .nativeEventOrderState,
+            ),
           }
         : {}),
     };
@@ -7064,6 +7199,7 @@ export class ForwarderService implements OnModuleInit {
     acceptedDriverId?: string,
     offerEpoch?: number,
     conflictBaseline?: ForwardedOrderRecord,
+    committedBaseline?: ForwardedOrderRecord,
   ): Promise<ForwardedOrderRecord> {
     this.clearStaleMirrorWriteAckUncertainty(draft);
     const changes: PersistForwarderChanges = {
@@ -7098,6 +7234,9 @@ export class ForwarderService implements OnModuleInit {
         requestId,
         acceptedDriverId,
         offerEpoch,
+        false,
+        undefined,
+        committedBaseline,
       );
       throw new ApiRequestError(
         HttpStatus.BAD_GATEWAY,

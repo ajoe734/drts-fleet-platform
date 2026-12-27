@@ -2,7 +2,6 @@
 
 import Link from "next/link";
 import {
-  startTransition,
   useDeferredValue,
   useEffect,
   useMemo,
@@ -32,6 +31,7 @@ type ForwardedFilter =
   | "sync_failed"
   | "terminal";
 type ActionMode = "sync" | "fallback" | "error" | "reconcile";
+type SubmittingAction = { mode: ActionMode; requestSeq: number };
 type BadgeVariant = "green" | "red" | "yellow" | "blue" | "gray" | "orange";
 
 type ForwardedOrderBoardProps = {
@@ -120,6 +120,146 @@ function sortReconciliationIssues(issues: ForwarderReconciliationIssue[]) {
       left.reconciliationJob.createdAt,
     ),
   );
+}
+
+function orderRevisionKey(order: ForwardedOrderRecord): string {
+  return JSON.stringify([
+    order.mirrorOrderId,
+    order.offerEpoch ?? 0,
+    order.updatedAt,
+    order.status,
+    order.lastNativeStatus ?? null,
+    order.acceptedDriverId ?? null,
+    order.manualFallback.required,
+    order.reconciliationJob?.reconciliationJobId ?? null,
+    order.reconciliationJob?.status ?? null,
+    order.lastSyncError?.failedAt ?? null,
+  ]);
+}
+
+function compareOrderRevision(
+  left: ForwardedOrderRecord,
+  right: ForwardedOrderRecord,
+): number {
+  const epochDiff = (left.offerEpoch ?? 0) - (right.offerEpoch ?? 0);
+  if (epochDiff !== 0) {
+    return epochDiff;
+  }
+  return left.updatedAt.localeCompare(right.updatedAt);
+}
+
+type BoardSnapshot = {
+  orders: ForwardedOrderRecord[];
+  adapterHealth: AdapterHealthRecord[];
+  reconciliationIssues: ForwarderReconciliationIssue[];
+};
+
+function mergeBoardSnapshot(
+  current: BoardSnapshot,
+  incoming: BoardSnapshot,
+): BoardSnapshot {
+  const currentOrdersById = new Map(
+    current.orders.map((order) => [order.mirrorOrderId, order]),
+  );
+  const incomingOrderIds = new Set<string>();
+  const mergedOrders: ForwardedOrderRecord[] = [];
+  let hasOlderOrder = false;
+  let incomingMaxUpdatedAt = "";
+
+  for (const inc of incoming.orders) {
+    incomingOrderIds.add(inc.mirrorOrderId);
+    if (inc.updatedAt > incomingMaxUpdatedAt) {
+      incomingMaxUpdatedAt = inc.updatedAt;
+    }
+    const cur = currentOrdersById.get(inc.mirrorOrderId);
+    if (cur) {
+      const cmp = compareOrderRevision(inc, cur);
+      if (cmp < 0) {
+        mergedOrders.push(cur);
+        hasOlderOrder = true;
+        continue;
+      }
+      if (cmp === 0 && orderRevisionKey(inc) === orderRevisionKey(cur)) {
+        mergedOrders.push(cur);
+        continue;
+      }
+    }
+    mergedOrders.push(inc);
+  }
+
+  for (const cur of current.orders) {
+    if (
+      !incomingOrderIds.has(cur.mirrorOrderId) &&
+      (hasOlderOrder ||
+        (incoming.orders.length > 0 && cur.updatedAt > incomingMaxUpdatedAt))
+    ) {
+      mergedOrders.push(cur);
+    }
+  }
+
+  const sortedOrders = sortOrders(mergedOrders);
+  const mergedOrdersById = new Map(
+    sortedOrders.map((order) => [order.mirrorOrderId, order]),
+  );
+
+  const currentHealthByPlatform = new Map(
+    current.adapterHealth.map((item) => [item.platformCode, item]),
+  );
+  const mergedHealth: AdapterHealthRecord[] = [];
+  const incomingPlatforms = new Set<string>();
+  for (const inc of incoming.adapterHealth) {
+    incomingPlatforms.add(inc.platformCode);
+    const cur = currentHealthByPlatform.get(inc.platformCode);
+    if (
+      cur?.lastCheckedAt &&
+      inc.lastCheckedAt &&
+      inc.lastCheckedAt < cur.lastCheckedAt
+    ) {
+      mergedHealth.push(cur);
+    } else {
+      mergedHealth.push(inc);
+    }
+  }
+  for (const cur of current.adapterHealth) {
+    if (!incomingPlatforms.has(cur.platformCode) && hasOlderOrder) {
+      mergedHealth.push(cur);
+    }
+  }
+
+  const isQueuedIssue = (issue: ForwarderReconciliationIssue) => {
+    const order = mergedOrdersById.get(issue.mirrorOrderId);
+    if (!order) return true;
+    return order.reconciliationJob?.status === "queued";
+  };
+
+  const mergedIssuesById = new Map<string, ForwarderReconciliationIssue>();
+  const primaryIssues = hasOlderOrder
+    ? current.reconciliationIssues
+    : incoming.reconciliationIssues;
+  const secondaryIssues = hasOlderOrder
+    ? incoming.reconciliationIssues
+    : current.reconciliationIssues;
+
+  for (const issue of primaryIssues) {
+    if (isQueuedIssue(issue)) {
+      mergedIssuesById.set(issue.mirrorOrderId, issue);
+    }
+  }
+  for (const issue of secondaryIssues) {
+    if (!mergedIssuesById.has(issue.mirrorOrderId) && isQueuedIssue(issue)) {
+      if (hasOlderOrder || mergedOrdersById.has(issue.mirrorOrderId)) {
+        mergedIssuesById.set(issue.mirrorOrderId, issue);
+      }
+    }
+  }
+
+  return {
+    orders: sortedOrders,
+    adapterHealth: sortAdapterHealth(mergedHealth),
+    reconciliationIssues: sortReconciliationIssues([
+      ...mergedIssuesById.values(),
+    ]),
+  };
 }
 
 function isTerminalStatus(status: ForwardedOrderStatus) {
@@ -517,18 +657,24 @@ export function ForwardedOrderBoard({
   const [draftTarget, setDraftTarget] = useState<{
     mode: ActionMode;
     mirrorOrderId: string;
-    updatedAt: string;
+    revisionKey: string;
   } | null>(null);
-  const [submittingAction, setSubmittingAction] = useState<{
-    mode: ActionMode;
-    mirrorOrderId: string;
-    requestSeq: number;
-  } | null>(null);
+  const [submittingByOrderId, setSubmittingByOrderId] = useState<
+    Record<string, SubmittingAction>
+  >({});
   const [refreshing, setRefreshing] = useState(false);
+  const ordersRef = useRef<ForwardedOrderRecord[]>(orders);
+  const adapterHealthRef = useRef<AdapterHealthRecord[]>(adapterHealth);
+  const reconciliationIssuesRef =
+    useRef<ForwarderReconciliationIssue[]>(reconciliationIssues);
+  const didSyncInitialPropsRef = useRef(false);
+  const prevFocusOrderIdRef = useRef<string | undefined>(focusOrderId);
   const selectedOrderIdRef = useRef<string | null>(selectedOrderId);
   const selectionVersionRef = useRef(0);
   const refreshSeqRef = useRef(0);
+  const foregroundRefreshCountRef = useRef(0);
   const submitSeqRef = useRef(0);
+  const submittingByOrderIdRef = useRef<Record<string, SubmittingAction>>({});
   const [syncDraft, setSyncDraft] = useState<SyncDraft>(EMPTY_SYNC_DRAFT);
   const [manualFallbackDraft, setManualFallbackDraft] =
     useState<ManualFallbackDraft>(EMPTY_MANUAL_FALLBACK_DRAFT);
@@ -537,6 +683,38 @@ export function ForwardedOrderBoard({
   );
   const [reconciliationDraft, setReconciliationDraft] =
     useState<ReconciliationDraft>(EMPTY_RECONCILIATION_DRAFT);
+
+  function beginOrderSubmit(mirrorOrderId: string, mode: ActionMode): number {
+    const requestSeq = ++submitSeqRef.current;
+    const nextEntry: SubmittingAction = { mode, requestSeq };
+    submittingByOrderIdRef.current = {
+      ...submittingByOrderIdRef.current,
+      [mirrorOrderId]: nextEntry,
+    };
+    setSubmittingByOrderId((current) => ({
+      ...current,
+      [mirrorOrderId]: nextEntry,
+    }));
+    return requestSeq;
+  }
+
+  function endOrderSubmit(mirrorOrderId: string, requestSeq: number) {
+    if (
+      submittingByOrderIdRef.current[mirrorOrderId]?.requestSeq === requestSeq
+    ) {
+      const next = { ...submittingByOrderIdRef.current };
+      delete next[mirrorOrderId];
+      submittingByOrderIdRef.current = next;
+    }
+    setSubmittingByOrderId((current) => {
+      if (current[mirrorOrderId]?.requestSeq !== requestSeq) {
+        return current;
+      }
+      const next = { ...current };
+      delete next[mirrorOrderId];
+      return next;
+    });
+  }
 
   function resetDrafts() {
     setSyncDraft(EMPTY_SYNC_DRAFT);
@@ -626,13 +804,14 @@ export function ForwardedOrderBoard({
   const actionMode =
     draftTarget &&
     selectedOrder?.mirrorOrderId === draftTarget.mirrorOrderId &&
-    selectedOrder.updatedAt === draftTarget.updatedAt
+    orderRevisionKey(selectedOrder) === draftTarget.revisionKey
       ? draftTarget.mode
       : null;
 
-  const isSelectedOrderSubmitting =
-    Boolean(selectedOrder) &&
-    submittingAction?.mirrorOrderId === selectedOrder?.mirrorOrderId;
+  const selectedOrderSubmitting = selectedOrder
+    ? (submittingByOrderId[selectedOrder.mirrorOrderId] ?? null)
+    : null;
+  const isSelectedOrderSubmitting = Boolean(selectedOrderSubmitting);
   const actionsDisabled = refreshing || isSelectedOrderSubmitting;
 
   const statusLabel = (status: ForwardedOrderStatus) =>
@@ -645,11 +824,61 @@ export function ForwardedOrderBoard({
   }, [selectedOrderId]);
 
   useEffect(() => {
+    if (!didSyncInitialPropsRef.current) {
+      didSyncInitialPropsRef.current = true;
+      return;
+    }
+    const merged = mergeBoardSnapshot(
+      {
+        orders: ordersRef.current,
+        adapterHealth: adapterHealthRef.current,
+        reconciliationIssues: reconciliationIssuesRef.current,
+      },
+      {
+        orders: initialOrders,
+        adapterHealth: initialAdapterHealth,
+        reconciliationIssues: initialReconciliationIssues,
+      },
+    );
+    ordersRef.current = merged.orders;
+    adapterHealthRef.current = merged.adapterHealth;
+    reconciliationIssuesRef.current = merged.reconciliationIssues;
+    setOrders(merged.orders);
+    setAdapterHealth(merged.adapterHealth);
+    setReconciliationIssues(merged.reconciliationIssues);
+
+    if (focusOrderId !== prevFocusOrderIdRef.current) {
+      prevFocusOrderIdRef.current = focusOrderId;
+      if (
+        focusOrderId &&
+        focusOrderId !== selectedOrderIdRef.current &&
+        merged.orders.some((order) => order.mirrorOrderId === focusOrderId)
+      ) {
+        selectionVersionRef.current += 1;
+        selectedOrderIdRef.current = focusOrderId;
+        setSelectedOrderId(focusOrderId);
+        setDraftTarget(null);
+        setSyncDraft(EMPTY_SYNC_DRAFT);
+        setManualFallbackDraft(EMPTY_MANUAL_FALLBACK_DRAFT);
+        setSyncErrorDraft(EMPTY_SYNC_ERROR_DRAFT);
+        setReconciliationDraft(EMPTY_RECONCILIATION_DRAFT);
+        setError(null);
+        setNotice(null);
+      }
+    }
+  }, [
+    focusOrderId,
+    initialAdapterHealth,
+    initialOrders,
+    initialReconciliationIssues,
+  ]);
+
+  useEffect(() => {
     if (
       draftTarget &&
       (!selectedOrder ||
         selectedOrder.mirrorOrderId !== draftTarget.mirrorOrderId ||
-        selectedOrder.updatedAt !== draftTarget.updatedAt)
+        orderRevisionKey(selectedOrder) !== draftTarget.revisionKey)
     ) {
       setDraftTarget(null);
       resetDrafts();
@@ -687,6 +916,7 @@ export function ForwardedOrderBoard({
     const refreshSeq = ++refreshSeqRef.current;
     const refreshSelectionVersion = selectionVersionRef.current;
     if (!background) {
+      foregroundRefreshCountRef.current += 1;
       setRefreshing(true);
       setError(null);
     }
@@ -703,33 +933,41 @@ export function ForwardedOrderBoard({
         return;
       }
 
-      const sortedOrders = sortOrders(nextOrders);
-      const sortedAdapterHealth = sortAdapterHealth(nextAdapterHealth);
-      const sortedReconciliation = sortReconciliationIssues(
-        nextReconciliationIssues,
+      const merged = mergeBoardSnapshot(
+        {
+          orders: ordersRef.current,
+          adapterHealth: adapterHealthRef.current,
+          reconciliationIssues: reconciliationIssuesRef.current,
+        },
+        {
+          orders: nextOrders,
+          adapterHealth: nextAdapterHealth,
+          reconciliationIssues: nextReconciliationIssues,
+        },
       );
+      ordersRef.current = merged.orders;
+      adapterHealthRef.current = merged.adapterHealth;
+      reconciliationIssuesRef.current = merged.reconciliationIssues;
       const currentOrderId = selectedOrderIdRef.current;
       const nextOrderId = pickInitialOrderId(
-        sortedOrders,
+        merged.orders,
         currentOrderId ?? undefined,
       );
 
-      startTransition(() => {
-        setOrders(sortedOrders);
-        setAdapterHealth(sortedAdapterHealth);
-        setReconciliationIssues(sortedReconciliation);
-        if (nextOrderId !== currentOrderId) {
-          selectionVersionRef.current += 1;
-          selectedOrderIdRef.current = nextOrderId;
-          setSelectedOrderId(nextOrderId);
-          setDraftTarget(null);
-          resetDrafts();
-          if (!background) {
-            setError(null);
-            setNotice(null);
-          }
+      setOrders(merged.orders);
+      setAdapterHealth(merged.adapterHealth);
+      setReconciliationIssues(merged.reconciliationIssues);
+      if (nextOrderId !== currentOrderId) {
+        selectionVersionRef.current += 1;
+        selectedOrderIdRef.current = nextOrderId;
+        setSelectedOrderId(nextOrderId);
+        setDraftTarget(null);
+        resetDrafts();
+        if (!background) {
+          setError(null);
+          setNotice(null);
         }
-      });
+      }
     } catch (refreshError) {
       if (
         !background &&
@@ -743,8 +981,14 @@ export function ForwardedOrderBoard({
         );
       }
     } finally {
-      if (!background && refreshSeq === refreshSeqRef.current) {
-        setRefreshing(false);
+      if (!background) {
+        foregroundRefreshCountRef.current = Math.max(
+          0,
+          foregroundRefreshCountRef.current - 1,
+        );
+        if (foregroundRefreshCountRef.current === 0) {
+          setRefreshing(false);
+        }
       }
     }
   }
@@ -755,8 +999,9 @@ export function ForwardedOrderBoard({
       !draftTarget ||
       draftTarget.mode !== expectedMode ||
       draftTarget.mirrorOrderId !== selectedOrder.mirrorOrderId ||
-      draftTarget.updatedAt !== selectedOrder.updatedAt ||
-      submittingAction?.mirrorOrderId === selectedOrder.mirrorOrderId
+      draftTarget.revisionKey !== orderRevisionKey(selectedOrder) ||
+      Boolean(submittingByOrderId[selectedOrder.mirrorOrderId]) ||
+      Boolean(submittingByOrderIdRef.current[selectedOrder.mirrorOrderId])
     ) {
       return null;
     }
@@ -764,7 +1009,11 @@ export function ForwardedOrderBoard({
   }
 
   function openAction(mode: ActionMode) {
-    if (!selectedOrder || actionsDisabled) {
+    if (
+      !selectedOrder ||
+      actionsDisabled ||
+      Boolean(submittingByOrderIdRef.current[selectedOrder.mirrorOrderId])
+    ) {
       return;
     }
 
@@ -774,7 +1023,7 @@ export function ForwardedOrderBoard({
     setDraftTarget({
       mode,
       mirrorOrderId: selectedOrder.mirrorOrderId,
-      updatedAt: selectedOrder.updatedAt,
+      revisionKey: orderRevisionKey(selectedOrder),
     });
 
     if (mode === "sync") {
@@ -843,12 +1092,7 @@ export function ForwardedOrderBoard({
 
     const targetOrderId = targetOrder.mirrorOrderId;
     const submitSelectionVersion = selectionVersionRef.current;
-    const requestSeq = ++submitSeqRef.current;
-    setSubmittingAction({
-      mode: "sync",
-      mirrorOrderId: targetOrderId,
-      requestSeq,
-    });
+    const requestSeq = beginOrderSubmit(targetOrderId, "sync");
     setError(null);
     setNotice(null);
 
@@ -884,9 +1128,7 @@ export function ForwardedOrderBoard({
         );
       }
     } finally {
-      setSubmittingAction((current) =>
-        current?.requestSeq === requestSeq ? null : current,
-      );
+      endOrderSubmit(targetOrderId, requestSeq);
     }
   }
 
@@ -905,12 +1147,7 @@ export function ForwardedOrderBoard({
 
     const targetOrderId = targetOrder.mirrorOrderId;
     const submitSelectionVersion = selectionVersionRef.current;
-    const requestSeq = ++submitSeqRef.current;
-    setSubmittingAction({
-      mode: "fallback",
-      mirrorOrderId: targetOrderId,
-      requestSeq,
-    });
+    const requestSeq = beginOrderSubmit(targetOrderId, "fallback");
     setError(null);
     setNotice(null);
 
@@ -947,9 +1184,7 @@ export function ForwardedOrderBoard({
         );
       }
     } finally {
-      setSubmittingAction((current) =>
-        current?.requestSeq === requestSeq ? null : current,
-      );
+      endOrderSubmit(targetOrderId, requestSeq);
     }
   }
 
@@ -969,12 +1204,7 @@ export function ForwardedOrderBoard({
 
     const targetOrderId = targetOrder.mirrorOrderId;
     const submitSelectionVersion = selectionVersionRef.current;
-    const requestSeq = ++submitSeqRef.current;
-    setSubmittingAction({
-      mode: "error",
-      mirrorOrderId: targetOrderId,
-      requestSeq,
-    });
+    const requestSeq = beginOrderSubmit(targetOrderId, "error");
     setError(null);
     setNotice(null);
 
@@ -1014,9 +1244,7 @@ export function ForwardedOrderBoard({
         );
       }
     } finally {
-      setSubmittingAction((current) =>
-        current?.requestSeq === requestSeq ? null : current,
-      );
+      endOrderSubmit(targetOrderId, requestSeq);
     }
   }
 
@@ -1046,12 +1274,7 @@ export function ForwardedOrderBoard({
 
     const targetOrderId = targetOrder.mirrorOrderId;
     const submitSelectionVersion = selectionVersionRef.current;
-    const requestSeq = ++submitSeqRef.current;
-    setSubmittingAction({
-      mode: "reconcile",
-      mirrorOrderId: targetOrderId,
-      requestSeq,
-    });
+    const requestSeq = beginOrderSubmit(targetOrderId, "reconcile");
     setError(null);
     setNotice(null);
 
@@ -1089,9 +1312,7 @@ export function ForwardedOrderBoard({
         );
       }
     } finally {
-      setSubmittingAction((current) =>
-        current?.requestSeq === requestSeq ? null : current,
-      );
+      endOrderSubmit(targetOrderId, requestSeq);
     }
   }
 
@@ -1715,11 +1936,7 @@ export function ForwardedOrderBoard({
                       />
                     </PanelField>
                     <FormButtons
-                      busy={
-                        submittingAction?.mode === "sync" &&
-                        submittingAction.mirrorOrderId ===
-                          selectedOrder.mirrorOrderId
-                      }
+                      busy={selectedOrderSubmitting?.mode === "sync"}
                       busyLabel={t("dispatch.forwarded.action.submitting")}
                       submitLabel={t("dispatch.forwarded.form.submit")}
                       cancelLabel={t("dispatch.forwarded.form.cancel")}
@@ -1779,11 +1996,7 @@ export function ForwardedOrderBoard({
                       />
                     </PanelField>
                     <FormButtons
-                      busy={
-                        submittingAction?.mode === "fallback" &&
-                        submittingAction.mirrorOrderId ===
-                          selectedOrder.mirrorOrderId
-                      }
+                      busy={selectedOrderSubmitting?.mode === "fallback"}
                       busyLabel={t("dispatch.forwarded.action.submitting")}
                       submitLabel={t("dispatch.forwarded.form.submit")}
                       cancelLabel={t("dispatch.forwarded.form.cancel")}
@@ -1881,11 +2094,7 @@ export function ForwardedOrderBoard({
                       {t("dispatch.forwarded.form.retryable")}
                     </label>
                     <FormButtons
-                      busy={
-                        submittingAction?.mode === "error" &&
-                        submittingAction.mirrorOrderId ===
-                          selectedOrder.mirrorOrderId
-                      }
+                      busy={selectedOrderSubmitting?.mode === "error"}
                       busyLabel={t("dispatch.forwarded.action.submitting")}
                       submitLabel={t("dispatch.forwarded.form.submit")}
                       cancelLabel={t("dispatch.forwarded.form.cancel")}
@@ -1970,11 +2179,7 @@ export function ForwardedOrderBoard({
                       />
                     </PanelField>
                     <FormButtons
-                      busy={
-                        submittingAction?.mode === "reconcile" &&
-                        submittingAction.mirrorOrderId ===
-                          selectedOrder.mirrorOrderId
-                      }
+                      busy={selectedOrderSubmitting?.mode === "reconcile"}
                       busyLabel={t("dispatch.forwarded.action.submitting")}
                       submitLabel={t("dispatch.forwarded.form.submit")}
                       cancelLabel={t("dispatch.forwarded.form.cancel")}
