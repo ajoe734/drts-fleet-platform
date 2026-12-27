@@ -345,6 +345,18 @@ export async function readConcurrentCall(tx, readEffects, pinned) {
    pc.armed_after_playback_seq::text AS pinned_sequence,
    p.proposal_ref AS pinned_proposal_ref, p.operation_ref AS pinned_operation_ref,
    p.effect AS pinned_effect, p.status AS pinned_proposal_status,
+   p.task_ref AS proposal_task_ref, p.payload_hash AS proposal_payload_hash,
+   i.task_ref AS intent_task_ref, i.operation_ref AS intent_operation_ref,
+   i.action AS intent_action, i.effect AS intent_effect, i.status AS intent_status,
+   i.target_resource_type AS intent_resource_type, i.target_resource_ref AS intent_resource_ref,
+   pc.snapshot_hash AS confirmation_snapshot_hash,
+   pc.confirmed_at IS NOT NULL AS confirmation_confirmed, pc.consumed_command_id::text AS consumed_command_id,
+   cr.command_id::text, cr.brand_id AS receipt_brand_id, cr.action AS receipt_action,
+   cr.payload_hash AS receipt_payload_hash, cr.status AS receipt_status,
+   cr.order_id AS receipt_order_id,
+   wr.voice_session_id::text AS dispatch_session_id, wr.dedupe_key AS dispatch_dedupe_key,
+   wr.payload_ref AS dispatch_payload_ref, wr.status AS dispatch_status,
+   rs.brand_id AS scope_brand_id, o.record->>'brandId' AS order_brand_id,
    p.intent_id::text AS proposal_intent_id,
    p.voice_session_id::text AS proposal_session_id, p.confirmation_purpose AS proposal_purpose,
    (SELECT count(*)=1 AND count(*) FILTER (
@@ -367,6 +379,8 @@ export async function readConcurrentCall(tx, readEffects, pinned) {
       AND w.dedupe_key='finalize_recording:ai:'||s.voice_session_id::text) AS finalized,
    (SELECT count(*)::int FROM voice.work_item w WHERE w.work_type='finalize_recording') AS recording_jobs,
    (SELECT count(*)::int FROM voice.call_resource_link WHERE resource_type='order') AS links,
+   (SELECT count(*)::int FROM voice.command_receipt receipt WHERE receipt.intent_id=i.intent_id) AS intent_receipts,
+   (SELECT count(*)::int FROM voice.work_item work WHERE work.command_id=cr.command_id AND work.work_type='request_dispatch') AS dispatch_works,
    o.order_id,j.dispatch_job_id, o.customer_confirmation_id::text AS order_confirmation_id,
    cf.confirmation_id IS NOT NULL AND cf.decision='confirm'
      AND cf.action='create_booking' AND cf.confirmation_purpose='create_booking'
@@ -381,16 +395,16 @@ export async function readConcurrentCall(tx, readEffects, pinned) {
       WHERE d.voice_session_id=s.voice_session_id AND d.confirmation_purpose='create_booking'
         AND d.confirmation_method='speech_llm' AND d.state='invalidated' AND d.decision='confirm') AS contrary_refusals
    FROM voice.session s
+   JOIN voice.resource_scope rs ON rs.scope_id=s.resource_scope_id
    JOIN crm.phase1_call_sessions c ON c.voice_session_id=s.voice_session_id AND c.call_id=s.call_id
    LEFT JOIN voice.call_resource_link l ON l.voice_session_id=s.voice_session_id AND l.call_id=s.call_id AND l.resource_type='order'
    LEFT JOIN voice.intent i ON i.intent_id=l.intent_id AND i.voice_session_id=s.voice_session_id AND i.bound_order_id=l.resource_ref
-   LEFT JOIN voice.confirmation cf ON cf.intent_id=i.intent_id AND cf.voice_session_id=s.voice_session_id AND cf.state='consumed'
    LEFT JOIN voice.confirmation pc ON pc.voice_session_id=s.voice_session_id AND pc.confirmation_id=$1::uuid
+   LEFT JOIN voice.confirmation cf ON cf.confirmation_id=pc.confirmation_id AND cf.intent_id=i.intent_id
+     AND cf.voice_session_id=s.voice_session_id AND cf.state='consumed'
    LEFT JOIN voice.proposal p ON p.proposal_id=pc.proposal_id AND p.voice_session_id=s.voice_session_id AND p.intent_id=pc.intent_id
-   LEFT JOIN voice.command_receipt cr ON cr.intent_id=i.intent_id AND cr.call_id=s.call_id AND cr.order_id=i.bound_order_id
-     AND cr.status='succeeded' AND cr.action='create_owned_order'
-   LEFT JOIN voice.work_item wr ON wr.voice_session_id=s.voice_session_id AND wr.command_id=cr.command_id
-     AND wr.status='completed' AND wr.work_type='request_dispatch'
+   LEFT JOIN voice.command_receipt cr ON cr.intent_id=i.intent_id
+   LEFT JOIN voice.work_item wr ON wr.command_id=cr.command_id AND wr.work_type='request_dispatch'
    LEFT JOIN ops.phase1_owned_orders o ON o.call_id=s.call_id AND o.order_id=l.resource_ref
      AND o.voice_intent_id=l.intent_id AND o.customer_confirmation_id=cf.confirmation_id
      AND wr.command_id IS NOT NULL AND o.record->>'recordingId'=c.record->>'recordingId'
@@ -446,6 +460,44 @@ export async function readConcurrentCall(tx, readEffects, pinned) {
     r.pinned_method === "speech_llm" &&
     r.no_active_confirmation === true &&
     r.pending_answers === 0;
+  // Bind the order to the exact confirmed intent, snapshot, command receipt
+  // and dispatch work. Effect counters do not carry any of these fields.
+  const commandPayload =
+    r.pinned_proposal_ref && r.pinned_operation_ref && r.proposal_intent_id
+      ? digest(
+          JSON.stringify({
+            proposalRef: r.pinned_proposal_ref,
+            operationRef: r.pinned_operation_ref,
+            intentId: r.proposal_intent_id,
+          }),
+        )
+      : null;
+  const boundCommand =
+    r.pinned_intent_id === pinned?.intentId &&
+    r.intent_task_ref === r.proposal_task_ref &&
+    r.intent_operation_ref === r.pinned_operation_ref &&
+    r.intent_action === "create_owned_order" &&
+    r.intent_effect === "create_booking" &&
+    r.intent_status === "committed" &&
+    r.intent_resource_type === "order" &&
+    r.intent_resource_ref === r.order_id &&
+    r.confirmation_snapshot_hash === r.proposal_payload_hash &&
+    r.confirmation_confirmed === true &&
+    r.intent_receipts === 1 &&
+    r.command_id != null &&
+    (r.consumed_command_id === null ||
+      r.consumed_command_id === r.command_id) &&
+    r.receipt_brand_id === r.scope_brand_id &&
+    r.receipt_brand_id === r.order_brand_id &&
+    r.receipt_action === r.intent_action &&
+    r.receipt_payload_hash === commandPayload &&
+    r.receipt_status === "succeeded" &&
+    r.receipt_order_id === r.order_id &&
+    r.dispatch_works === 1 &&
+    r.dispatch_session_id === r.voice_session_id &&
+    r.dispatch_dedupe_key === `${r.command_id}:request_dispatch` &&
+    r.dispatch_payload_ref === r.command_id &&
+    r.dispatch_status === "completed";
   const pinnedHash = (key) => (r[key] == null ? null : digest(r[key]));
   return {
     confirmationIdSha256: pinnedHash("pinned_confirmation_id"),
@@ -474,6 +526,7 @@ export async function readConcurrentCall(tx, readEffects, pinned) {
       r.pinned_proposal_status === "consumed" &&
       r.confirmation_state === "consumed" &&
       r.linked_confirm === true &&
+      boundCommand &&
       r.order_confirmation_id === r.pinned_confirmation_id &&
       r.consumed_decisions === 1
         ? "consent"

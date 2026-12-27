@@ -594,6 +594,83 @@ it.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
         const base = reconcilePair(yes.after, no.after, [yes.pin, no.pin]);
         expect(base.livePasses).toBe(0);
         expect(Object.values(base.totals)).toEqual(Array(7).fill(1));
+        // F5: real migrated rows, unchanged independent plan/answer and seven
+        // counters. Every single-field corruption must fail in the same snapshot;
+        // restore it before the next probe and require the original positive.
+        for (const [table, field, key, bad] of [
+          ["voice.intent", "target_resource_ref", "intent_id", "other-order"],
+          ["voice.intent", "operation_ref", "intent_id", no.pin.operationRef],
+          ["voice.intent", "action", "intent_id", "cancel_booking"],
+          ["voice.intent", "effect", "intent_id", "cancel_booking"],
+          ["voice.intent", "status", "intent_id", "collecting"],
+          [
+            "voice.confirmation",
+            "snapshot_hash",
+            "confirmation_id",
+            hash("other-snapshot"),
+          ],
+          ["voice.confirmation", "confirmed_at", "confirmation_id", null],
+          [
+            "voice.confirmation",
+            "consumed_command_id",
+            "confirmation_id",
+            no.pin.confirmationId,
+          ],
+          [
+            "voice.command_receipt",
+            "payload_hash",
+            "intent_id",
+            hash("other-receipt"),
+          ],
+          ["voice.command_receipt", "brand_id", "intent_id", "other-brand"],
+          [
+            "voice.work_item",
+            "payload_ref",
+            "voice_session_id",
+            "other-command",
+          ],
+          [
+            "voice.work_item",
+            "dedupe_key",
+            "voice_session_id",
+            "other-command:request_dispatch",
+          ],
+        ] as const) {
+          const where =
+            table === "voice.work_item"
+              ? "voice_session_id=$1 AND work_type='request_dispatch'"
+              : `${key}=$1`;
+          const id =
+            table === "voice.confirmation"
+              ? yes.pin.confirmationId
+              : table === "voice.work_item"
+                ? yes.sessionId
+                : yes.pin.intentId;
+          const original = await yes.db.query<Record<string, unknown>>(
+            `SELECT ${field} FROM ${table} WHERE ${where}`,
+            [id],
+          );
+          expect(original.rows).toHaveLength(1);
+          const changed = await yes.db.query(
+            `UPDATE ${table} SET ${field}=$1 WHERE ${where.replace("$1", "$2")}`,
+            [bad, id],
+          );
+          expect(changed.rowCount).toBe(1);
+          try {
+            const reread = await yes.snapshot();
+            expect(reread.effects).toEqual(yes.after.effects);
+            expect(reread.bookingDecision).toBeNull();
+            expect(() =>
+              reconcilePair(reread, no.after, [yes.pin, no.pin]),
+            ).toThrow("database_decision_mismatch");
+          } finally {
+            await yes.db.query(
+              `UPDATE ${table} SET ${field}=$1 WHERE ${where.replace("$1", "$2")}`,
+              [original.rows[0]![field], id],
+            );
+          }
+          expect(await yes.snapshot()).toEqual(yes.after);
+        }
         // Modify only persisted decisions; reload the complete read-only snapshot
         // each time. Neither frozen plan nor independent observations change.
         for (const [which, decision] of [
@@ -790,6 +867,120 @@ it.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
           livePasses: 0,
         });
         expect(Object.values(report.totals)).toEqual(Array(7).fill(1));
+        // Cross-call references from a second, independently committed consent
+        // (rather than arbitrary strings). Both calls must return their own
+        // immutable snapshot after every single-column substitution.
+        await withVoiceAudioDatabase(process.env, async (runOther) => {
+          const other = await ordinaryHangup(runOther, true);
+          const { rows: otherOrders } = await other.db.query<{
+            order_id: string;
+          }>("SELECT order_id FROM ops.phase1_owned_orders");
+          const { rows: otherCommands } = await other.db.query<{
+            command_id: string;
+            payload_hash: string;
+            brand_id: string;
+          }>(
+            "SELECT command_id,payload_hash,brand_id FROM voice.command_receipt",
+          );
+          expect(otherOrders).toHaveLength(1);
+          expect(otherCommands).toHaveLength(1);
+          const wrongOrder = otherOrders[0]!.order_id;
+          const wrongCommand = otherCommands[0]!.command_id;
+          const substitutions = [
+            [
+              "voice.intent",
+              "intent_id",
+              yes.pin.intentId,
+              "target_resource_ref",
+              wrongOrder,
+            ],
+            [
+              "voice.intent",
+              "intent_id",
+              yes.pin.intentId,
+              "operation_ref",
+              other.pin.operationRef,
+            ],
+            [
+              "voice.confirmation",
+              "confirmation_id",
+              yes.pin.confirmationId,
+              "snapshot_hash",
+              (
+                await other.db.query<{ snapshot_hash: string }>(
+                  "SELECT snapshot_hash FROM voice.confirmation WHERE confirmation_id=$1",
+                  [other.pin.confirmationId],
+                )
+              ).rows[0]!.snapshot_hash,
+            ],
+            [
+              "voice.command_receipt",
+              "intent_id",
+              yes.pin.intentId,
+              "payload_hash",
+              otherCommands[0]!.payload_hash,
+            ],
+            [
+              "voice.command_receipt",
+              "intent_id",
+              yes.pin.intentId,
+              "brand_id",
+              otherCommands[0]!.brand_id,
+            ],
+            [
+              "voice.work_item",
+              "command_id",
+              (
+                await yes.db.query<{ command_id: string }>(
+                  "SELECT command_id FROM voice.command_receipt",
+                )
+              ).rows[0]!.command_id,
+              "payload_ref",
+              wrongCommand,
+            ],
+            [
+              "voice.work_item",
+              "command_id",
+              (
+                await yes.db.query<{ command_id: string }>(
+                  "SELECT command_id FROM voice.command_receipt",
+                )
+              ).rows[0]!.command_id,
+              "dedupe_key",
+              `${wrongCommand}:request_dispatch`,
+            ],
+          ] as const;
+          for (const [table, key, id, column, wrong] of substitutions) {
+            const selector =
+              table === "voice.work_item"
+                ? ` AND work_type='request_dispatch'`
+                : "";
+            const original = await yes.db.query<Record<string, unknown>>(
+              `SELECT ${column} FROM ${table} WHERE ${key}=$1${selector}`,
+              [id],
+            );
+            expect(original.rows).toHaveLength(1);
+            await yes.db.query(
+              `UPDATE ${table} SET ${column}=$1 WHERE ${key}=$2${selector}`,
+              [wrong, id],
+            );
+            try {
+              const reread = await yes.snapshot();
+              expect(reread.bookingDecision).toBeNull();
+              expect(reread.effects).toEqual(yes.after.effects);
+              expect(await other.snapshot()).toEqual(other.after);
+              expect(() =>
+                reconcilePair(reread, no.after, [yes.pin, no.pin]),
+              ).toThrow("database_decision_mismatch");
+            } finally {
+              await yes.db.query(
+                `UPDATE ${table} SET ${column}=$1 WHERE ${key}=$2${selector}`,
+                [original.rows[0]![column], id],
+              );
+            }
+            expect(await yes.snapshot()).toEqual(yes.after);
+          }
+        });
         expect(() =>
           reconcilePair(yes.before, no.after, [yes.pin, no.pin]),
         ).toThrow("inbound_carrier_not_ended");
