@@ -49,6 +49,7 @@ import {
 } from "../../../tools/voice-provider-comparison/local-fake-servers.mjs";
 import {
   CostMeter,
+  UNMETERED_RESPONSE_UPPER_BOUND_USD,
   // @ts-expect-error -- untyped harness module
 } from "../../../tools/voice-provider-comparison/pricing-and-budget.mjs";
 import {
@@ -3041,5 +3042,449 @@ function emit(sock, payload) {
     const finalState = handle.getState();
     expect(finalState.global_hard_stop.stopped).toBe(false);
     expect(finalState.global_hard_stop.reason).toBeNull();
+  }, 60_000);
+
+  it("handles OpenAI top-level response_cancel_not_active race non-fatally across real child-process IPC while keeping failed same-code and unsettled missing-usage hard-stopped", async () => {
+    const workerEntry = path.join(
+      REPO_ROOT,
+      "apps/voice-media-worker/dist/server.js",
+    );
+    const preloadPath = path.join(
+      REPO_ROOT,
+      "tools/voice-provider-comparison/provider-usage-preload.mjs",
+    );
+    const preloadHref = pathToFileURL(preloadPath).href;
+    const VALID_SHA = "f4a3ba7fe9b911c47856e3eb9785654929089121";
+    const VALID_AUDIO_SHA = "a".repeat(64);
+    const VALID_DB_SHA = "b".repeat(64);
+
+    const childCode = `
+const path = require("node:path");
+const workerEntry = process.argv[1];
+const workerDist = path.dirname(workerEntry);
+const variant = process.env.CANCEL_RACE_VARIANT;
+
+const hostedWs = require(path.join(workerDist, "providers/native-voice/hosted-native-websocket.js"));
+
+class FakeSocket extends EventTarget {
+  static CONNECTING = 0;
+  static OPEN = 1;
+  static CLOSING = 2;
+  static CLOSED = 3;
+  constructor(url, options) {
+    super();
+    this.url = url;
+    this.options = options;
+    this.readyState = FakeSocket.CONNECTING;
+    this.bufferedAmount = 0;
+    this.binaryType = "arraybuffer";
+    this.sent = [];
+    this.closed = false;
+    FakeSocket.instances.push(this);
+    setTimeout(() => {
+      if (this.closed) return;
+      this.readyState = FakeSocket.OPEN;
+      this.dispatchEvent(new Event("open"));
+    }, 10);
+  }
+  send(data) {
+    if (this.readyState !== FakeSocket.OPEN) {
+      throw new Error("socket not open");
+    }
+    this.sent.push(data);
+  }
+  close(code = 1000, reason = "") {
+    if (this.closed) return;
+    this.closed = true;
+    this.readyState = FakeSocket.CLOSED;
+    this.dispatchEvent(new CloseEvent("close", { code, reason }));
+  }
+}
+FakeSocket.instances = [];
+
+function emit(sock, payload) {
+  sock.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(payload) }));
+}
+
+(async () => {
+  const ac = new AbortController();
+  const factory = hostedWs.createHostedNativeVoiceTransportFactory(
+    { provider: "openai", modelId: "gpt-realtime-2.1" },
+    { expiresAt: Date.now() + 60000, signal: ac.signal, allowsTarget: () => true },
+    FakeSocket,
+  );
+  const ws = factory(
+    "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1",
+    { Authorization: "Bearer local-fake-token" },
+  );
+  await new Promise((resolve) => ws.addEventListener("open", resolve, { once: true }));
+  const sock = FakeSocket.instances[0];
+
+  emit(sock, { type: "response.created", event_id: "e0", response: { id: "r1" } });
+  emit(sock, {
+    type: "response.done",
+    event_id: "e1",
+    response: {
+      id: "r1",
+      status: "completed",
+      output: [],
+      usage: { input_tokens: 90, output_tokens: 10, total_tokens: 100 },
+    },
+  });
+
+  let sendAfterError = null;
+  let reconnectAfterError = null;
+
+  if (variant === "cancel_race_continues") {
+    emit(sock, { type: "response.created", event_id: "e2", response: { id: "r2" } });
+    ws.send(JSON.stringify({ type: "response.cancel", response_id: "r2" }));
+    emit(sock, {
+      type: "response.done",
+      event_id: "e3",
+      response: {
+        id: "r2",
+        status: "completed",
+        output: [],
+        usage: { input_tokens: 90, output_tokens: 10, total_tokens: 100 },
+      },
+    });
+    emit(sock, {
+      type: "error",
+      event_id: "e4",
+      error: {
+        type: "invalid_request_error",
+        code: "response_cancel_not_active",
+        message: "synthetic sk-1234567890abcdef123456 0912345678",
+      },
+    });
+    try {
+      ws.send(JSON.stringify({ type: "response.create" }));
+    } catch (err) {
+      sendAfterError = err.message;
+    }
+    emit(sock, { type: "response.created", event_id: "e5", response: { id: "r3" } });
+    emit(sock, {
+      type: "response.done",
+      event_id: "e6",
+      response: {
+        id: "r3",
+        status: "completed",
+        output: [],
+        usage: { input_tokens: 90, output_tokens: 10, total_tokens: 100 },
+      },
+    });
+    emit(sock, { type: "response.created", event_id: "e7", response: { id: "r4" } });
+    emit(sock, {
+      type: "response.done",
+      event_id: "e8",
+      response: {
+        id: "r4",
+        status: "cancelled",
+        status_details: { type: "cancelled", reason: "turn_detected" },
+        output: [],
+        usage: { input_tokens: 5, output_tokens: 0, total_tokens: 5 },
+      },
+    });
+    ws.close(1000, "done");
+  } else if (variant === "response_done_failed_same_code") {
+    emit(sock, { type: "response.created", event_id: "e2", response: { id: "r2" } });
+    emit(sock, {
+      type: "response.done",
+      event_id: "e3",
+      response: {
+        id: "r2",
+        status: "failed",
+        status_details: {
+          type: "failed",
+          error: {
+            type: "invalid_request_error",
+            code: "response_cancel_not_active",
+            message: "synthetic sk-1234567890abcdef123456 0912345678",
+          },
+        },
+        output: [],
+        usage: { input_tokens: 5, output_tokens: 0, total_tokens: 5 },
+      },
+    });
+    try {
+      ws.send(JSON.stringify({ type: "response.create" }));
+    } catch (err) {
+      sendAfterError = err.message;
+    }
+    try {
+      factory(
+        "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1",
+        { Authorization: "Bearer local-fake-token" },
+      );
+    } catch (err) {
+      reconnectAfterError = err.message;
+    }
+  } else if (variant === "cancel_race_unsettled_missing_usage") {
+    emit(sock, { type: "response.created", event_id: "e2", response: { id: "r2" } });
+    ws.send(JSON.stringify({ type: "response.cancel", response_id: "r2" }));
+    emit(sock, {
+      type: "error",
+      event_id: "e3",
+      error: {
+        type: "invalid_request_error",
+        code: "response_cancel_not_active",
+        message: "synthetic sk-1234567890abcdef123456 0912345678",
+      },
+    });
+    ws.close(1000, "closed_without_r2_done");
+  }
+
+  console.log(JSON.stringify({
+    sentCount: sock.sent.length,
+    sendAfterError,
+    reconnectAfterError,
+  }));
+  process.exit(0);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`;
+
+    const runChild = async ({
+      variant,
+      callId,
+      recordObservation,
+      recordUsage,
+    }: {
+      variant: string;
+      callId: string;
+      recordObservation: (obs: Record<string, unknown>) => unknown;
+      recordUsage: (usage: Record<string, unknown>) => unknown;
+    }) => {
+      const child = spawn(
+        process.execPath,
+        ["--import", preloadHref, "-e", childCode, workerEntry],
+        {
+          env: {
+            ...process.env,
+            VOICE_COMPARE_USAGE_OBSERVE: "1",
+            CANCEL_RACE_VARIANT: variant,
+          },
+          stdio: ["ignore", "pipe", "pipe", "ipc"],
+        },
+      );
+      let stdout = "";
+      let stderr = "";
+      child.stdout?.on("data", (d) => {
+        stdout += String(d);
+      });
+      child.stderr?.on("data", (d) => {
+        stderr += String(d);
+      });
+      child.on("message", (msg: Record<string, unknown>) => {
+        if (
+          msg.kind === "worker_runtime_identity" ||
+          msg.kind === "provider_egress_block_ack"
+        ) {
+          return;
+        }
+        handleWorkerUsageIpcMessage(child, msg, {
+          activeCallId: callId,
+          recordObservation,
+          recordUsage,
+        });
+      });
+      const exitCode = await new Promise<number | null>((resolve) =>
+        child.once("exit", resolve),
+      );
+      const line = stdout.trim().split("\n").at(-1) ?? "{}";
+      return {
+        exitCode,
+        stderr,
+        ...JSON.parse(line),
+      } as {
+        exitCode: number | null;
+        stderr: string;
+        sentCount: number;
+        sendAfterError: string | null;
+        reconnectAfterError: string | null;
+      };
+    };
+
+    const runTrial = async (variant: string) => {
+      const d = makeTempDir(`drts-vpc-e2e-cancel-${variant}-`);
+      const ledgerPath = path.join(d, "ledger.json");
+      initLedgerFile(ledgerPath, { openaiCapUsd: 5, googleCapUsd: 2 });
+      const handle = createPersistentLedgerHandle(ledgerPath);
+      const googleLedger = handle.createGoogleSharedLedger();
+      let forceHangupCount = 0;
+      const captured: {
+        childRes: Awaited<ReturnType<typeof runChild>> | null;
+      } = { childRes: null };
+      const report = await runSameConditionComparison({
+        condition: buildSameConditionDescriptor({
+          candidateSha: VALID_SHA,
+          audioPackSha256: VALID_AUDIO_SHA,
+          initialDbStateSha256: VALID_DB_SHA,
+          maxCallSeconds: 180,
+          maxResponsesPerCall: 10,
+          mapsDestinationsEnabled: false,
+        }),
+        providers: [
+          { provider: "openai_realtime", modelId: "gpt-realtime-2.1" },
+        ],
+        authorization: {
+          mode: "live",
+          executePaid: true,
+          userConsentRecorded: true,
+          openaiKeyVerifiedFree: true,
+          approvedCapsUsd: { openai_realtime: 5, gemini_live: 2 },
+          approvedMaxCallsPerProvider: 1,
+          providers: ["openai_realtime"],
+          openaiModelId: "gpt-realtime-2.1",
+          openaiSecretVersion: "2",
+          ledgerLoaded: true,
+          executionStage: "openai-trial",
+          openaiTrialVerified: false,
+        },
+        createCostMeter: ({
+          provider,
+          modelId,
+        }: {
+          provider: string;
+          modelId: string;
+        }) =>
+          handle.createProviderCostMeter({
+            provider,
+            modelId,
+            capUsd: 5,
+            maxCalls: 1,
+            maxResponsesPerCall: 10,
+            googleLedger,
+            openaiSecretVersion: "2",
+          }),
+        callDriver: {
+          forceHangup: () => {
+            forceHangupCount += 1;
+          },
+          runCallGroup: async ({
+            callGroup,
+            recordProviderObservation,
+            recordUsage,
+          }: {
+            callGroup: { call_id: string; scenario_ids: string[] };
+            recordProviderObservation: (
+              obs: Record<string, unknown>,
+            ) => unknown;
+            recordUsage: (usage: Record<string, unknown>) => unknown;
+          }) => {
+            captured.childRes = await runChild({
+              variant,
+              callId: callGroup.call_id,
+              recordObservation: recordProviderObservation,
+              recordUsage,
+            });
+            const observationsByScenario: Record<
+              string,
+              Record<string, unknown>
+            > = {};
+            for (const sid of callGroup.scenario_ids) {
+              observationsByScenario[sid] = {
+                orders_created_count: 1,
+                has_s1_order: true,
+                target_order_status_after: "cancelled",
+                outbound_audio_packets: 10,
+              };
+            }
+            return { connectedToProvider: true, observationsByScenario };
+          },
+        },
+        resetDbState: async () => ({ initialDbStateSha256: VALID_DB_SHA }),
+        runS7KillSwitch: async () => ({
+          admission_rejected: true,
+          session_created: false,
+          connected_to_provider: false,
+          admission_http_status: 503,
+        }),
+      });
+      let verifyError: string | null = null;
+      try {
+        recordOpenAiTrialVerification(ledgerPath, {
+          verifiedBy: "cancel-race-e2e",
+          note: variant,
+        });
+      } catch (err) {
+        verifyError = err instanceof Error ? err.message : String(err);
+      }
+      const ledgerState = loadLedgerFile(ledgerPath);
+      const serialized = JSON.stringify(ledgerState) + JSON.stringify(report);
+      expect(serialized).not.toContain("synthetic");
+      expect(serialized).not.toContain("sk-123456");
+      expect(serialized).not.toContain("0912345678");
+      return {
+        report,
+        ledgerState,
+        forceHangupCount,
+        childRes: captured.childRes,
+        verifyError,
+      };
+    };
+
+    // 1. Benign cancel race continues through r3 completed + r4 cancelled and verifies trial
+    const okRun = await runTrial("cancel_race_continues");
+    expect(okRun.childRes?.exitCode).toBe(0);
+    expect(okRun.childRes?.sendAfterError).toBeNull();
+    expect(okRun.childRes?.sentCount).toBe(2);
+    expect(okRun.forceHangupCount).toBe(0);
+    const okCall = okRun.report.providers.openai_realtime.cost_ledger.calls[0];
+    expect(okCall.usage_status).toBe("reported");
+    expect(okCall.nonfatal_diagnostic_count).toBe(1);
+    expect(okCall.nonfatal_diagnostics[0].error_code).toBe(
+      "response_cancel_not_active",
+    );
+    expect(okRun.ledgerState.openai_realtime.spent_usd).toBe(0.01072);
+    expect(okRun.ledgerState.global_hard_stop.stopped).toBe(false);
+    expect(okRun.ledgerState.openai_realtime.trial_call.completed).toBe(true);
+    expect(okRun.verifyError).toBeNull();
+
+    // 2. response.done(status=failed, status_details.error.code=response_cancel_not_active) stays blocked & hard-stopped
+    const failRun = await runTrial("response_done_failed_same_code");
+    expect(failRun.childRes?.exitCode).toBe(0);
+    expect(failRun.childRes?.sentCount).toBe(0);
+    expect(failRun.childRes?.sendAfterError).toBe(
+      "provider_error:response_cancel_not_active",
+    );
+    expect(failRun.childRes?.reconnectAfterError).toBe(
+      "provider_egress_blocked:provider_error:response_cancel_not_active",
+    );
+    expect(failRun.forceHangupCount).toBe(1);
+    expect(failRun.ledgerState.global_hard_stop.stopped).toBe(true);
+    expect(failRun.ledgerState.global_hard_stop.reason).toBe(
+      "provider_error:response_cancel_not_active",
+    );
+    expect(failRun.ledgerState.openai_realtime.trial_call.completed).toBe(
+      false,
+    );
+    expect(failRun.verifyError).toBe(
+      "ledger_globally_hard_stopped:provider_error:response_cancel_not_active",
+    );
+
+    // 3. Unsettled response before cancel race stays unreconciled and charges upper bound
+    const unsettledRun = await runTrial("cancel_race_unsettled_missing_usage");
+    expect(unsettledRun.childRes?.exitCode).toBe(0);
+    expect(unsettledRun.forceHangupCount).toBe(1);
+    const unsettledCall =
+      unsettledRun.report.providers.openai_realtime.cost_ledger.calls[0];
+    expect(unsettledCall.usage_status).toBe("partial_missing");
+    expect(unsettledCall.nonfatal_diagnostic_count).toBe(1);
+    expect(unsettledCall.upper_bound_charged_usd).toBe(
+      UNMETERED_RESPONSE_UPPER_BOUND_USD.openai_realtime,
+    );
+    expect(unsettledRun.ledgerState.global_hard_stop.stopped).toBe(true);
+    expect(unsettledRun.ledgerState.global_hard_stop.reason).toBe(
+      "unreconciled_in_flight_response",
+    );
+    expect(unsettledRun.ledgerState.openai_realtime.trial_call.completed).toBe(
+      false,
+    );
+    expect(unsettledRun.verifyError).toBe(
+      "ledger_globally_hard_stopped:unreconciled_in_flight_response",
+    );
   }, 60_000);
 });

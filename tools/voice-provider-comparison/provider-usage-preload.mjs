@@ -4,7 +4,9 @@ import { createRequire } from "node:module";
 import { dirname, join, relative, resolve } from "node:path";
 import {
   estimateOpenAiTranscriptionReservationUsd,
+  isNonFatalOpenAiCancelRaceObservation,
   isSupportedOpenAiTranscriptionModel,
+  OPENAI_NONFATAL_CANCEL_RACE_ERROR_CODE,
 } from "./pricing-and-budget.mjs";
 import { hashOpaqueValue, scanTextForLeaks } from "./privacy-sanitizer.mjs";
 
@@ -360,17 +362,42 @@ export function extractOpenAiUsageObservation(
     };
   }
   if (frame.type === "error" && isPlainObject(frame.error)) {
+    const errorCode =
+      typeof frame.error.code === "string"
+        ? sanitizeErrorIdentifier(frame.error.code)
+        : null;
+    const errorType =
+      typeof frame.error.type === "string"
+        ? sanitizeErrorIdentifier(frame.error.type)
+        : null;
+    const hasAttachedUsage =
+      frame.usage !== undefined ||
+      frame.error.usage !== undefined ||
+      (isPlainObject(frame.response) && frame.response.usage !== undefined);
+    const hasFailureState =
+      frame.response_failed === true ||
+      frame.status === "failed" ||
+      frame.response_status === "failed" ||
+      frame.error.status === "failed" ||
+      (isPlainObject(frame.response) &&
+        (frame.response.status === "failed" ||
+          (isPlainObject(frame.response.status_details) &&
+            (frame.response.status_details.type === "failed" ||
+              isPlainObject(frame.response.status_details.error)))));
+    const isNonFatalCancelRace =
+      frame.error.code === OPENAI_NONFATAL_CANCEL_RACE_ERROR_CODE &&
+      errorCode === OPENAI_NONFATAL_CANCEL_RACE_ERROR_CODE &&
+      !hasAttachedUsage &&
+      !hasFailureState;
     return {
       kind: "provider_error",
       provider: "openai_realtime",
-      error_code:
-        typeof frame.error.code === "string"
-          ? sanitizeErrorIdentifier(frame.error.code)
-          : null,
-      error_type:
-        typeof frame.error.type === "string"
-          ? sanitizeErrorIdentifier(frame.error.type)
-          : null,
+      error_source: "top_level_error",
+      error_code: errorCode,
+      error_type: errorType,
+      ...(isNonFatalCancelRace ? { nonfatal_cancel_race: true } : {}),
+      ...(hasAttachedUsage ? { has_attached_usage: true } : {}),
+      ...(hasFailureState ? { has_failure_state: true } : {}),
     };
   }
   return null;
@@ -1348,7 +1375,12 @@ export function installUsageObserverOnTransportFactory({
               }
             }
             safeReport(obs);
-            if (obs.kind === "provider_error" || obs.response_failed === true) {
+            const isNonFatalCancelRace =
+              isNonFatalOpenAiCancelRaceObservation(obs);
+            if (
+              (obs.kind === "provider_error" && !isNonFatalCancelRace) ||
+              obs.response_failed === true
+            ) {
               const failCode =
                 obs.error_code ??
                 obs.error_type ??
