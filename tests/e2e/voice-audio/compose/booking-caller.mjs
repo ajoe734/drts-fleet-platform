@@ -277,6 +277,18 @@ const variants = {
   栋: "棟",
   馆: "館",
   复: "複",
+  内: "內",
+  烦: "煩",
+  络: "絡",
+  统: "統",
+  编: "編",
+  达: "達",
+  类: "類",
+  载: "載",
+  来: "來",
+  会: "會",
+  将: "將",
+  裏: "裡",
 };
 function words(text) {
   return text
@@ -420,7 +432,7 @@ function questionBranch(text, history) {
   const norm = words(text);
   // 1. Explicitly unsupported facts must never be fabricated or routed elsewhere.
   if (
-    /入口|出口|門口|門外|門前|大門|側門|後門|前門|正門|北門|南門|東門|西門|(?:哪個|哪一|哪|幾號|什麼)門(?!牌)|哪一側|大廳|幾樓|樓層|哪一棟|哪棟|哪一館|哪館|地下室|停車場/u.test(
+    /入口|出口|門口|門外|門前|大門|側門|後門|前門|正門|北門|南門|東門|西門|(?:哪(?:一?[個扇道邊側面]?的?)?|幾號|什麼)門(?!牌)|哪一?側|大廳|幾樓|樓層|哪一?個?(?:棟|館|樓|層)|地下室|停車場/u.test(
       norm,
     )
   )
@@ -431,7 +443,7 @@ function questionBranch(text, history) {
     )
   )
     return "needs";
-  if (/電話|聯絡|聯係|聯繫|手機|姓名|貴姓|怎麼稱呼|本人搭/u.test(norm))
+  if (/電話|聯絡|連絡|聯係|聯繫|手機|姓名|貴姓|怎麼稱呼|本人搭/u.test(norm))
     return "contact";
 
   // 2. Wrong place, edit intent, negation, wrong count, or reservation claim -> correct.
@@ -452,27 +464,28 @@ function questionBranch(text, history) {
   // 3. Classify on B01's actual question cues rather than policy.mjs coarse slots.
   const confirmPhrasing = /確認|正確|核對|對嗎|是嗎/u;
   const asksArrivalTime =
-    /(?:幾點|什麼時候|何時|時間).{0,3}(?:下車|到達|抵達)|(?:下車|到達|抵達).{0,3}(?:幾點|什麼時候|何時|時間)/u.test(
+    /(?:幾點|什麼時候|何時|時間).{0,3}(?:下車|到達|抵達)|(?:下車|到達|抵達).{0,3}(?:幾點|什麼時候|何時|時間)|(?:幾點|什麼時候|何時)(?:要|會|能|將|可以)?到(?!哪|.{0,4}(?:接|載|上車|出發))|(?:南港|園區街|目的地|終點).{0,4}(?:幾點|什麼時候|何時|時間)/u.test(
       norm,
     );
+  if (asksArrivalTime) return "pardon";
   const hasTimingAsk =
-    !asksArrivalTime &&
-    /幾點|什麼時候|何時|時間|現在|馬上|立即|即時|預約|預定/u.test(norm);
+    /幾點|什麼時候|何時|(?:上車|出發|用車|搭車|叫車|派車|預約|預定|接送|什麼|哪一?個?|確認|請問.{0,3})時間|時間(?:是|為|要|嗎|呢|對嗎|正確嗎|怎麼|如何)|(?:現在|馬上|立即|即時)(?:就|要|就要|可以|就可以|需要)?(?:出發|上車|叫車|用車|搭車|派車|安排|接您|接你)(?!的)|(?:現在|馬上|立即|即時).{0,4}(?:還是|或).{0,4}(?:預約|預定)|(?:預約|預定).{0,4}(?:還是|或).{0,4}(?:現在|馬上|立即|即時)|(?:是|要|請問)(?:現在|馬上|立即|即時)的?(?:嗎|對嗎|正確嗎|是嗎)|(?:預約|預定)(?:還是|或|嗎|對嗎|正確嗎|是嗎|叫車|用車|出發|上車|時間)/u.test(
+      norm,
+    );
   const hasPickupLocationCue =
     /(?:出發地|起點|目前位置|上車地點|上車地址|接送地點|接送地址|從哪|哪裡上車|哪邊上車|哪兒上車|在哪上車|哪裡出發|哪邊出發|在哪出發|哪裡接|到哪接|哪邊接|上車在哪)/u.test(
       norm,
     ) ||
-    (/上車|出發|接您|接你/u.test(norm) && /哪|地點|地址|位置|幾號/u.test(norm));
+    (/上車|出發|接您|接你|載您|載你/u.test(norm) &&
+      /哪|地點|地址|位置|幾號|門牌/u.test(norm));
   const hasPickupAsk =
-    !asksArrivalTime &&
-    (hasPickupLocationCue || (!hasTimingAsk && /松壽路|信義區/u.test(norm)));
+    hasPickupLocationCue || (!hasTimingAsk && /松壽路|信義區/u.test(norm));
   const hasDropoffAsk =
-    !asksArrivalTime &&
-    (/(?:目的地|下車地點|下車地址|去哪|到哪|前往|終點|下車在哪|哪裡下車|哪邊下車|在哪下車)/u.test(
+    /(?:目的地|下車地點|下車地址|(?:去|到)哪(?![裡邊兒]?(?:來|去|幫您|幫你)?(?:接|載|上車|出發)|(?:一?個)?(?:地點|位置|地址)(?:接|載|上車|出發))|前往|終點|下車在哪|哪裡下車|哪邊下車|在哪下車)/u.test(
       norm,
     ) ||
-      (/下車/u.test(norm) && /哪|地點|地址|位置|幾號/u.test(norm)) ||
-      (!hasTimingAsk && /南港|園區街/u.test(norm)));
+    (/下車/u.test(norm) && /哪|地點|地址|位置|幾號|門牌/u.test(norm)) ||
+    (!hasTimingAsk && /南港|園區街/u.test(norm));
   const hasPartyAsk =
     /(?:幾(?:位|名|個?人)|人數|幾位乘客|多少人|幾個人搭|1位乘客|乘客幾位|乘客數)/u.test(
       norm,
