@@ -203,9 +203,9 @@ export function reconcileLocalBatch(plan, observations) {
         "precall_changed",
       );
     }
+    unique("databaseOidSha256", pre.databaseOidSha256);
     check(
       want.databaseOidSha256 === pre.databaseOidSha256 &&
-        hash(pre.databaseOidSha256) &&
         post.databaseOidSha256 === pre.databaseOidSha256,
       "wrong_database",
     );
@@ -245,6 +245,7 @@ export function reconcileLocalBatch(plan, observations) {
         observed.decision === want.outcome,
       "wrong_observation",
     );
+    check(db.bookingDecision === want.outcome, "database_decision_mismatch");
     for (const k of [...identities, ...booked]) {
       if (!n && booked.includes(k)) check(post[k] === null, "unexpected_order");
       else unique(k, post[k]);
@@ -328,7 +329,19 @@ export async function readConcurrentCall(tx, readEffects) {
       AND w.dedupe_key='finalize_recording:ai:'||s.voice_session_id::text) AS finalized,
    (SELECT count(*)::int FROM voice.work_item w WHERE w.work_type='finalize_recording') AS recording_jobs,
    (SELECT count(*)::int FROM voice.call_resource_link WHERE resource_type='order') AS links,
-   o.order_id,j.dispatch_job_id
+   o.order_id,j.dispatch_job_id,
+   cf.confirmation_id IS NOT NULL AND cf.decision='confirm'
+     AND cf.action='create_booking' AND cf.confirmation_purpose='create_booking'
+     AND cf.confirmation_method='speech_llm' AS linked_confirm,
+   (SELECT count(*)::int FROM voice.confirmation d
+      WHERE d.voice_session_id=s.voice_session_id AND d.confirmation_purpose='create_booking'
+        AND d.confirmation_method='speech_llm' AND d.state='consumed') AS consumed_decisions,
+   (SELECT count(*)::int FROM voice.confirmation d
+      WHERE d.voice_session_id=s.voice_session_id AND d.confirmation_purpose='create_booking'
+        AND d.confirmation_method='speech_llm' AND d.state='invalidated' AND d.decision='reject') AS rejected_decisions,
+   (SELECT count(*)::int FROM voice.confirmation d
+      WHERE d.voice_session_id=s.voice_session_id AND d.confirmation_purpose='create_booking'
+        AND d.confirmation_method='speech_llm' AND d.state='invalidated' AND d.decision='confirm') AS contrary_refusals
    FROM voice.session s
    JOIN crm.phase1_call_sessions c ON c.voice_session_id=s.voice_session_id AND c.call_id=s.call_id
    LEFT JOIN voice.call_resource_link l ON l.voice_session_id=s.voice_session_id AND l.call_id=s.call_id AND l.resource_type='order'
@@ -341,6 +354,8 @@ export async function readConcurrentCall(tx, readEffects) {
    LEFT JOIN ops.phase1_owned_orders o ON o.call_id=s.call_id AND o.order_id=l.resource_ref
      AND o.voice_intent_id=l.intent_id AND o.customer_confirmation_id=cf.confirmation_id
      AND wr.command_id IS NOT NULL AND o.record->>'recordingId'=c.record->>'recordingId'
+     AND NULLIF(c.record->>'recordingEvidenceRef','') IS NOT NULL
+     AND o.record->>'recordingEvidenceRef'=c.record->>'recordingEvidenceRef'
    LEFT JOIN ops.phase1_dispatch_jobs j ON j.order_id=o.order_id
    WHERE (c.linked_order_id IS NULL OR c.linked_order_id=o.order_id)
      AND (c.record->>'linkedOrderId' IS NULL OR c.record->>'linkedOrderId'=o.order_id)`);
@@ -375,6 +390,15 @@ export async function readConcurrentCall(tx, readEffects) {
     providerCallIdSha256: digest(r.provider_call_id),
     recordingIdSha256: digest(r.recording_id),
     carrierEnded: r.carrier_ended === true,
+    // A linked consumed/confirm belongs to this order. Refusal has no order,
+    // and must be backed by this session's invalidated/reject (not a receipt).
+    bookingDecision:
+      counts.orders === 1 && r.linked_confirm === true && r.consumed_decisions === 1
+        ? "consent"
+        : counts.orders === 0 && r.consumed_decisions === 0 &&
+            r.rejected_decisions === 1 && r.contrary_refusals === 0
+          ? "refusal"
+          : null,
     closed: r.closed,
     recordingBound: r.bound,
     finalizations: r.finalized,

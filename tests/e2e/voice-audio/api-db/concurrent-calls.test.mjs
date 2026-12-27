@@ -128,6 +128,7 @@ function example(size = 3) {
       db: {
         ...ids,
         recordingIdSha256,
+        bookingDecision: outcome,
         databaseNameSha256: binding.databaseNameSha256,
         databaseOidSha256: binding.databaseOidSha256,
         closed: true,
@@ -159,6 +160,32 @@ function example(size = 3) {
     observations,
   ];
 }
+for (const size of [2, 3])
+  test("rejects a replayed database OID in " + size + " calls", () => {
+    const [plan, calls] = example(size);
+    const oid = calls[0].pre.databaseOidSha256;
+    plan.calls[1].databaseOidSha256 = oid;
+    calls[1].pre.databaseOidSha256 = oid;
+    calls[1].post.databaseOidSha256 = oid;
+    calls[1].db.databaseOidSha256 = oid;
+    assert.throws(() => reconcileLocalBatch(plan, calls), {
+      message: "missing_or_reused_databaseOidSha256",
+    });
+  });
+for (const [name, decision] of [
+  ["contrary consent", "refusal"],
+  ["missing refusal", null],
+  ["contrary refusal", "consent"],
+  ["absent consent", undefined],
+])
+  test("rejects " + name + " in database decision", () => {
+    const [plan, calls] = example(2);
+    const index = name.includes("consent") ? 0 : 1;
+    calls[index].db.bookingDecision = decision;
+    assert.throws(() => reconcileLocalBatch(plan, calls), {
+      message: "database_decision_mismatch",
+    });
+  });
 for (const size of [2, 3])
   test(
     "exact simultaneous " + size + " and mixed results, unordered receipts",

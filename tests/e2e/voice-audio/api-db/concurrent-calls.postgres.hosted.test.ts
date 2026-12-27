@@ -202,6 +202,7 @@ type Observation = {
   orderIdSha256: string | null;
   dispatchJobIdSha256: string | null;
   recordingIdSha256: string;
+  bookingDecision: "consent" | "refusal" | null;
 };
 
 function reconcilePair(consent: Observation, refusal: Observation) {
@@ -499,38 +500,88 @@ async function ordinaryHangup(run: VoiceAudioDatabaseRun, consent: boolean) {
   );
   const partial = await snapshot();
   expect(partial.closed).toBeNull();
-  return { before, after, partial };
+  await db.query(
+    "UPDATE voice.session SET dialog_state=$2 WHERE voice_session_id=$1",
+    [admission.sessionId, current.dialogState],
+  );
+  expect(await snapshot()).toEqual(after);
+  expect(after.bookingDecision).toBe(consent ? "consent" : "refusal");
+  return { before, after, partial, db, snapshot, sessionId: admission.sessionId };
 }
 
 it.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
   "reconciles actual single-recording consent and refusal snapshots after ordinary carrier end",
   async () => {
-    const yes = await withVoiceAudioDatabase(process.env, (run) =>
-      ordinaryHangup(run, true),
-    );
-    const no = await withVoiceAudioDatabase(process.env, (run) =>
-      ordinaryHangup(run, false),
-    );
-    const report = reconcilePair(yes.after, no.after);
-    expect(report).toMatchObject({
-      consent: 1,
-      refusal: 1,
-      target: 2,
-      livePasses: 0,
+    await withVoiceAudioDatabase(process.env, async (runYes) => {
+      const yes = await ordinaryHangup(runYes, true);
+      await withVoiceAudioDatabase(process.env, async (runNo) => {
+        const no = await ordinaryHangup(runNo, false);
+        const rejection = await no.db.query<{ ref: string }>(
+          "SELECT record->>'recordingEvidenceRef' AS ref FROM crm.phase1_call_sessions WHERE voice_session_id=$1",
+          [no.sessionId],
+        );
+        expect(rejection.rows[0]?.ref).toBeTruthy();
+        const consentRow = await yes.db.query<{ order_id: string }>(
+          "SELECT order_id FROM ops.phase1_owned_orders",
+        );
+        const orderId = consentRow.rows[0]?.order_id;
+        expect(orderId).toBeTruthy();
+        const base = reconcilePair(yes.after, no.after);
+        expect(base.livePasses).toBe(0);
+        expect(Object.values(base.totals)).toEqual(Array(7).fill(1));
+        // Modify only persisted decisions; reload the complete read-only snapshot
+        // each time. Neither frozen plan nor independent observations change.
+        for (const [which, decision] of [
+          [yes, "reject"],
+          [no, null],
+          [no, "confirm"],
+        ] as const) {
+          const state = which === yes ? "consumed" : "invalidated";
+          const previous = which === yes ? "confirm" : "reject";
+          const update = `UPDATE voice.confirmation SET decision=$1 WHERE voice_session_id=$2 AND state=$3 AND confirmation_purpose='create_booking'`;
+          const changed = await which.db.query(update, [decision, which.sessionId, state]);
+          expect(changed.rowCount).toBe(1);
+          try {
+            const reread = await which.snapshot();
+            expect(reread.bookingDecision).toBeNull();
+            expect(Object.values(reread.effects)).toEqual(Array(7).fill(Number(which === yes)));
+            expect(() => reconcilePair(which === yes ? reread : yes.after, which === no ? reread : no.after)).toThrow("database_decision_mismatch");
+          } finally {
+            await which.db.query(update, [previous, which.sessionId, state]);
+          }
+          expect(await which.snapshot()).toEqual(which.after);
+        }
+        // An unrelated call's evidence reference (or no reference) cannot
+        // bind this order, even with its correct recordingId and seven effects.
+        for (const ref of [rejection.rows[0]!.ref, null]) {
+          const changed = await yes.db.query(
+            `UPDATE ops.phase1_owned_orders SET record=CASE WHEN $1::text IS NULL
+               THEN record-'recordingEvidenceRef'
+               ELSE jsonb_set(record,'{recordingEvidenceRef}',to_jsonb($1::text)) END WHERE order_id=$2`,
+            [ref, orderId],
+          );
+          expect(changed.rowCount).toBe(1);
+          try {
+            expect(await effects(runYes)).toEqual(yes.after.effects);
+            await expect(yes.snapshot()).rejects.toThrow("unlinked_dispatch");
+          } finally {
+            await yes.db.query(
+              `UPDATE ops.phase1_owned_orders o SET record=jsonb_set(record,'{recordingEvidenceRef}',to_jsonb(c.record->>'recordingEvidenceRef'))
+               FROM crm.phase1_call_sessions c WHERE o.order_id=$1 AND c.voice_session_id=$2`,
+              [orderId, yes.sessionId],
+            );
+          }
+          expect(await yes.snapshot()).toEqual(yes.after);
+        }
+        const report = reconcilePair(yes.after, no.after);
+        expect(report).toMatchObject({ consent: 1, refusal: 1, target: 2, livePasses: 0 });
+        expect(Object.values(report.totals)).toEqual(Array(7).fill(1));
+        expect(() => reconcilePair(yes.before, no.after)).toThrow("inbound_carrier_not_ended");
+        expect(() => reconcilePair(yes.after, no.before)).toThrow("inbound_carrier_not_ended");
+        expect(() => reconcilePair(yes.partial, no.after)).toThrow("recording_mismatch");
+        expect(() => reconcilePair(yes.after, no.partial)).toThrow("recording_mismatch");
+      });
     });
-    expect(Object.values(report.totals)).toEqual(Array(7).fill(1));
-    expect(() => reconcilePair(yes.before, no.after)).toThrow(
-      "inbound_carrier_not_ended",
-    );
-    expect(() => reconcilePair(yes.after, no.before)).toThrow(
-      "inbound_carrier_not_ended",
-    );
-    expect(() => reconcilePair(yes.partial, no.after)).toThrow(
-      "recording_mismatch",
-    );
-    expect(() => reconcilePair(yes.after, no.partial)).toThrow(
-      "recording_mismatch",
-    );
   },
   480000,
 );
