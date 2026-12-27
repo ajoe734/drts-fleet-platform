@@ -30,7 +30,7 @@
     },
     {
       "expected": "叫车",
-      "heard": ["轿车"]
+      "heard": ["轿车", "轎车"]
     }
   ],
   "recipes": {
