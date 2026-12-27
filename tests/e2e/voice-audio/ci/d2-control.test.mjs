@@ -149,10 +149,16 @@ function manual(id) {
 
 // All pre-existing authority, independent storage and GitHub HTTP responses
 // are synthetic. No test fixture is imported by controller code.
-function fixture({ changePbx, changeRun, changeReceipt, traceBytes } = {}) {
+function fixture({
+  changePbx,
+  changeRun,
+  changeReceipt,
+  traceBytes,
+  encodePbx = manifestBytes,
+} = {}) {
   const manifest = pbxManifest();
   changePbx?.(manifest);
-  const modules = manifestBytes(manifest);
+  const modules = encodePbx(manifest);
   const run = proposal(artifactRef(digestBytes(modules)));
   changeRun?.(run);
   const { scope } = run;
@@ -409,10 +415,20 @@ async function accepted(input, spent) {
   );
 }
 
-test("dispatch alone cannot detect independent image drift, controlled preparation stops before GitHub", async () => {
-  const f = fixture();
-  f.deployment.resources.apiImageDigest = "sha256:" + id("other");
-  const staged = {
+function stageFixture(f) {
+  const receipts = Array.from(f.receipts, ([uri, bytes]) => [
+    uri,
+    bytes.toString("base64"),
+  ]);
+  const runs = [
+    current,
+    ...f.pins.map(({ runId, attempt, recordSha256 }) => ({
+      runId,
+      attempt,
+      recordSha256,
+    })),
+  ];
+  return {
     provider: f.plan.provider,
     control: {
       hosted: {
@@ -430,9 +446,15 @@ test("dispatch alone cannot detect independent image drift, controlled preparati
       run: current,
       approval: f.grant.approval,
       capabilities: f.deployment.capabilities,
-      spend: { readAt: now, runs: [current], records: [], receipts: [] },
+      spend: { readAt: now, runs, records: f.records, receipts },
     },
   };
+}
+
+test("dispatch alone cannot detect independent image drift, controlled preparation stops before GitHub", async () => {
+  const f = fixture();
+  f.deployment.resources.apiImageDigest = "sha256:" + id("other");
+  const staged = stageFixture(f);
   const bare = await preflightD2Dispatch(
     { ...f.env, D2_CONTROL: JSON.stringify(staged) },
     f.sources.get,
@@ -714,23 +736,46 @@ const materialLimit = 96 * 1024;
 const receiptLimit = 16 * 1024;
 const wireLimit = 192 * 1024;
 
-// Retain the real module catalog and lock. Generate a larger, valid ELF
-// dependency list of exactly the requested canonical byte size.
+// Match the pinned build's pretty JSON, 69 ELF entries (20 external),
+// 104 dependencies and 395 version requirements. Use synthetic libraries
+// and size their version labels before the fixture computes any digests.
 function sizedPbx(size) {
-  const f = fixture({
-    changePbx(manifest) {
-      const needed = manifest.elf[0].needed;
-      let left = size - manifestBytes(manifest).length;
-      while (left > 128) {
-        const name = ("libfixture" + needed.length).padEnd(95, "x") + ".so";
-        left -= name.length + (needed.length ? 3 : 2);
-        needed.push(name);
+  return fixture({
+    encodePbx(manifest) {
+      const { elf } = manifest;
+      while (elf.length < 69) {
+        const soname = `lib${elf.length}.so`;
+        const file = "lib/" + soname;
+        elf.push({
+          file,
+          bytes: 1000,
+          external: elf.length >= 49,
+          sha256: id(file),
+          soname,
+          needed: [],
+          versionNeeds: [],
+        });
       }
-      needed.push("lib".padEnd(left - 6, "x") + ".so");
+      for (let i = 0; i < 104; i++)
+        elf[i % 49].needed.push(elf[49 + (i % 20)].soname);
+      for (let i = 0; i < 395; i++) {
+        const entry = elf[i % 49];
+        entry.versionNeeds.push([entry.needed[0], `V_${i}`]);
+      }
+      const encode = () =>
+        Buffer.from(JSON.stringify(manifest, null, 2) + "\n");
+      const versions = elf.flatMap((entry) => entry.versionNeeds);
+      let remaining = size - encode().length;
+      for (const [i, version] of versions.entries()) {
+        const extra = Math.ceil(remaining / (versions.length - i));
+        version[1] += "x".repeat(extra);
+        remaining -= extra;
+      }
+      const bytes = encode();
+      assert.equal(bytes.length, size);
+      return bytes;
     },
   });
-  assert.equal(f.artifacts.rows[1].bytes.length, size);
-  return f;
 }
 
 function materialBytes(f) {
@@ -740,49 +785,14 @@ function receiptBytes(f) {
   return [...f.receipts.values()].reduce((sum, bytes) => sum + bytes.length, 0);
 }
 
-function stageFixture(f) {
-  const receipts = Array.from(f.receipts, ([uri, bytes]) => [
-    uri,
-    bytes.toString("base64"),
-  ]);
-  const runs = [
-    current,
-    ...f.pins.map(({ runId, attempt, recordSha256 }) => ({
-      runId,
-      attempt,
-      recordSha256,
-    })),
-  ];
-  return {
-    provider: f.plan.provider,
-    control: {
-      hosted: {
-        candidateSha,
-        pricing: f.rates.pricing,
-        provider: {
-          receipt: f.receipt,
-          executionAuthorization: f.grant.executionAuthorization,
-        },
-        artifacts: f.artifacts.rows.map(({ reference, bytes }) => [
-          reference.uri,
-          bytes.toString("base64"),
-        ]),
-      },
-      run: current,
-      approval: f.grant.approval,
-      capabilities: f.deployment.capabilities,
-      spend: { readAt: now, runs, records: f.records, receipts },
-    },
-  };
-}
-
 test("the pinned 57,222-byte PBX profile reaches both preflights intact in memory", async () => {
   const f = sizedPbx(57222);
   f.artifacts.rows.pop();
   f.artifacts.totalCount--;
   f.plan.provider.output = [];
-  const json = manifestBytes(stageFixture(f));
-  assert.equal(stageFixture(f).control.hosted.artifacts[1][1].length, 76296);
+  const staged = stageFixture(f);
+  const json = manifestBytes(staged);
+  assert.equal(staged.control.hosted.artifacts[1][1].length, 76296);
   assert.equal(json.length, 85053);
   assert.ok(json.length > 48 * 1024);
   await accepted(f, 0);
@@ -803,24 +813,13 @@ test("the aggregate raw material limit is inclusive and rejects one excess byte 
   }
 });
 
-// Vary only numeric values which are themselves pinned and settled.
-// This keeps every test receipt valid, without whitespace or extra keys.
 function historyAt(size) {
+  // 95 one-digit settlements take 16,331 bytes. Each extra digit costs
+  // exactly one byte in the corresponding settlement receipt.
   const f = fixture();
-  let count = 0;
-  while (receiptBytes(f) < size) f.past(++count, 1);
-  const excess = receiptBytes(f) - size;
-  const last = [...f.receipts.values()].at(-1).length;
-  const g = fixture();
-  let additional = excess === 0 ? 0 : last - excess;
-  if (excess !== 0) count--;
-  for (let i = 1; i <= count; i++) {
-    const digits = Math.min(4, additional);
-    g.past(i, 10 ** digits);
-    additional -= digits;
-  }
-  assert.equal(receiptBytes(g), size);
-  return g;
+  for (let i = 1; i <= 95; i++) f.past(i, i <= size - 16331 ? 10 : 1);
+  assert.equal(receiptBytes(f), size);
+  return f;
 }
 
 test("all previous settlement receipts count towards the inclusive raw receipt limit", async () => {
@@ -839,44 +838,47 @@ test("all previous settlement receipts count towards the inclusive raw receipt l
 });
 
 function wireAt(target) {
-  // Base64 increases in four-byte steps. Adjust the digits in one real
-  // settlement first, then size the PBX to land on the exact UTF-8 boundary.
-  for (const amount of [1, 10, 100, 1000]) {
-    const history = (size) => {
-      const f = sizedPbx(size);
-      for (let i = 1; i <= 82; i++) f.past(i, i === 1 ? amount : 1);
-      return f;
-    };
-    const delta = target - manifestBytes(stageFixture(history(57222))).length;
-    if (delta % 4) continue;
-    const f = history(57222 + (delta / 4) * 3);
-    assert.equal(manifestBytes(stageFixture(f)).length, target);
-    assert.ok(materialBytes(f) < materialLimit);
-    assert.ok(receiptBytes(f) < receiptLimit);
-    return f;
+  // Keep the PBX, 40 runs and trace count fixed. Changing one settlement
+  // from 10 to 100 adds one JSON byte without changing its base64 length.
+  const f = sizedPbx(79557);
+  f.past(1, target === wireLimit ? 10 : 100);
+  for (let i = 2; i <= 40; i++) f.past(i, 1);
+  // Add redacted trace pairs to reach the JSON limit while both raw
+  // byte counts still have room.
+  for (let i = 0; i < 90; i++) {
+    const summary = { caseId: "VA-R03", callIdHash: id("trace" + i) };
+    const bytes = manifestBytes(summary);
+    const trace = artifactRef(digestBytes(bytes));
+    f.plan.provider.output.push({ ...summary, trace });
+    f.artifacts.rows.push({ reference: trace, bytes });
+    f.artifacts.totalCount++;
   }
-  assert.fail("unreachable staged byte target");
+  assert.equal(manifestBytes(stageFixture(f)).length, target);
+  assert.ok(materialBytes(f) < materialLimit);
+  assert.ok(receiptBytes(f) < receiptLimit);
+  return f;
 }
 
 test("UTF-8 limit includes every base64 pair and every previous run, without truncation", async () => {
   const old = fixture();
   for (let i = 1; i <= 40; i++) old.past(i, 1);
   const size = manifestBytes(stageFixture(old)).length;
+  assert.equal(size, 65041);
   assert.ok(size > 48 * 1024 && size <= wireLimit);
   await accepted(old, 40);
-  const exact = wireAt(wireLimit);
-  await accepted(
-    exact,
-    exact.records.reduce((s, r) => s + r.settledUsdMicros, 0),
-  );
+  await accepted(wireAt(wireLimit), 49);
   const excess = wireAt(wireLimit + 1);
   await refused(excess, "unsafe_control");
   assert.equal(
     excess.reads.filter((path) => path.endsWith("/approvals")).length,
     1,
   );
-  assert.equal(excess.records.length, 82);
-  assert.equal(excess.receipts.size, 82);
+  assert.equal(excess.records.length, 40);
+  assert.equal(excess.receipts.size, 40);
+  assert.equal(
+    excess.reads.filter((path) => path.includes("/jobs?")).length,
+    41,
+  );
 });
 
 test("an unconfirmed settlement cannot smuggle bytes through the full-hold path", async () => {

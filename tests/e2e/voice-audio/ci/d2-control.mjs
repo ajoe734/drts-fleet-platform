@@ -32,8 +32,8 @@ import {
 } from "./d2-approval.mjs";
 import { preflightD2Ledger } from "./d2-ledger.mjs";
 
-// The protected in-process dispatch consumes JSON directly. These are
-// aggregate byte budgets, not a new limit for transporting a single secret.
+// The protected in-process dispatch consumes JSON directly. Each budget
+// covers a whole snapshot. The workflow's secret limit applies separately.
 const maxMaterialBytes = 96 * 1024;
 const maxReceiptBytes = 16 * 1024;
 const maxStagedBytes = 192 * 1024;
@@ -130,14 +130,25 @@ function checkBindings(plan, grant, deployment, rates) {
   need(rates.pricing.sha256 === scope.pricingSha256);
 }
 
+// Charge the visible range before copying. structuredClone on a subarray
+// would also copy the rest of the store's backing buffer.
+function boundedCopy(remaining) {
+  return (bytes) => {
+    need(bytes instanceof Uint8Array && bytes.byteLength <= remaining);
+    remaining -= bytes.byteLength;
+    return Buffer.from(bytes);
+  };
+}
+
 // DEV-27 deliberately returns only a verdict. Retain the very snapshots it
 // verifies, never re-query storage or accept a caller's reconstruction of spend.
-async function checkedLedger(request, control, sources, observe, readAt) {
+async function checkedLedger(request, control, sources, reads) {
+  const { observe, started } = reads;
   const { readRecords, readPins, readReceipt, get, clock } = sources;
   need(readRecords !== readPins && typeof readReceipt === "function");
   let records, pins;
   const receipts = new Map();
-  let receiptBytes = 0;
+  const copyReceipt = boundedCopy(maxReceiptBytes);
   const result = await preflightD2Ledger(request, control, {
     get,
     clock,
@@ -155,17 +166,11 @@ async function checkedLedger(request, control, sources, observe, readAt) {
       const raw = await readReceipt(uri);
       shape({ readAt: timestamp, bytes: supplied })(raw, "receipt");
       const { readAt, bytes } = raw;
-      // Clone only the visible byte range. A tiny subarray can be backed
-      // by a much larger store buffer that structuredClone would copy.
-      const snapshot = observe({ readAt, bytes: null });
-      if (bytes !== null) {
-        need(bytes instanceof Uint8Array);
-        receiptBytes += bytes.byteLength;
-        need(receiptBytes <= maxReceiptBytes);
-        snapshot.bytes = Buffer.from(bytes);
-        receipts.set(uri, snapshot.bytes);
-      }
-      return snapshot;
+      reads.record(readAt);
+      if (bytes === null) return { readAt, bytes: null };
+      const copy = copyReceipt(bytes);
+      receipts.set(uri, copy);
+      return { readAt, bytes: copy };
     },
   });
   if (!result.ok) return { result };
@@ -177,7 +182,7 @@ async function checkedLedger(request, control, sources, observe, readAt) {
       recordSha256,
     })),
   ];
-  return { result, spend: { readAt, runs, records, receipts } };
+  return { result, spend: { readAt: started, runs, records, receipts } };
 }
 
 const catalog = { ASTERISK_REQUIRED_MODULES, ASTERISK_PILOT_CUSTOM_MODULES };
@@ -245,12 +250,10 @@ function materials(snapshot, plan, grant, deployment, pricing) {
   })(snapshot, "materials");
   need(snapshot.totalCount === snapshot.rows.length);
   const artifacts = new Map();
-  let total = 0;
+  const copyMaterial = boundedCopy(maxMaterialBytes);
   for (const { reference, bytes } of snapshot.rows) {
-    need(bytes instanceof Uint8Array && bytes.byteLength > 0);
-    total += bytes.byteLength;
-    need(total <= maxMaterialBytes && !artifacts.has(reference.uri));
-    const copy = Buffer.from(bytes);
+    need(!artifacts.has(reference.uri) && bytes.byteLength > 0);
+    const copy = copyMaterial(bytes);
     verifyArtifactBytes(reference, copy);
     artifacts.set(reference.uri, copy);
   }
@@ -388,7 +391,7 @@ export async function preflightD2Control(workflow, sources) {
       sources;
     need(typeof transport === "function");
     const reads = readbacks(time);
-    const { started, observe, fresh, clock } = reads;
+    const { observe, fresh, clock } = reads;
     const plan = observe(await sources.readPlan());
     planShape(plan, "plan");
     checkWorkflow(env, plan);
@@ -425,8 +428,7 @@ export async function preflightD2Control(workflow, sources) {
         },
       },
       { ...sources, get, clock },
-      observe,
-      started,
+      reads,
     );
     if (!result.ok) return result;
     // A receipt without a settlement is ignored for accounting by DEV-27.
