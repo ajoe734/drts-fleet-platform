@@ -3844,7 +3844,11 @@ describe("UV-PBX-002: AriEventStreamClient (the real ARI event WebSocket entry p
 describe("UV-PBX-002: chan_websocket DTMF_END on the ExternalMedia leg", () => {
   const connectionId = "conn-em-1";
   const notice = "DTMF_END digit:1 channel_id:em-1";
-  const media = { id: "em-1", name: "WebSocket/conn-em-1/1" };
+  const media = {
+    id: "em-1",
+    name: "WebSocket/conn-em-1/1",
+    creationtime: "2026-12-27T00:00:00.100Z",
+  };
   const greeting = buildMediaStartText({
     connectionId,
     channel: media.name,
@@ -3854,14 +3858,28 @@ describe("UV-PBX-002: chan_websocket DTMF_END on the ExternalMedia leg", () => {
   }).replace("channel_id:1798052089.1", "channel_id:em-1");
 
   async function openCarrier() {
+    const ari = new FakeAriClient();
+    ari.onBeforeExternalMediaResponds = (channel) => {
+      channel.creationtime = media.creationtime;
+    };
+    let admissions = 0;
     const controller = new StasisCallController(
-      new FakeAriClient(),
-      fakeAdmissionPort(() => ({
-        sessionId: "session-1",
-        carrierLegId: "leg-1",
-        callAuthorityToken: "token-1",
-        lineCapability: FIXTURE_LINE_CAPABILITY,
-      })),
+      ari,
+      fakeAdmissionPort(() => {
+        const n = ++admissions;
+        return {
+          sessionId: `session-${n}`,
+          carrierLegId: `leg-${n}`,
+          callAuthorityToken: `token-${n}`,
+          lineCapability: {
+            ...FIXTURE_LINE_CAPABILITY,
+            claims: {
+              ...FIXTURE_LINE_CAPABILITY.claims,
+              voiceSessionId: `session-${n}`,
+            },
+          },
+        };
+      }),
       CONTROLLER_OPTIONS,
     );
     const inbound = inboundStasisStart("chan-1", LINE_BINDING.dnis, "");
@@ -3871,7 +3889,7 @@ describe("UV-PBX-002: chan_websocket DTMF_END on the ExternalMedia leg", () => {
       controller.handleEvent(externalMediaStasisStart(media, "session-1"));
     const receive = (data: string) =>
       controller.handleExternalMediaTextFrame(connectionId, data);
-    return { controller, carrier: inbound.channel, attach, receive };
+    return { ari, controller, carrier: inbound.channel, attach, receive };
   }
 
   function tone(channel: AriChannel): AriChannelDtmfReceivedEvent {
@@ -4010,6 +4028,167 @@ describe("UV-PBX-002: chan_websocket DTMF_END on the ExternalMedia leg", () => {
       expect(receive(notice).kind).toBe("rejected");
     },
   );
+
+  function destroyed(channel: AriChannel) {
+    return {
+      type: "ChannelDestroyed" as const,
+      application: CONTROLLER_OPTIONS.stasisAppName,
+      channel,
+      timestamp: "2026-12-27T00:00:02.000Z",
+      cause: 16,
+    };
+  }
+
+  it.each([
+    { leg: "carrier", hangup: false },
+    { leg: "media", hangup: false },
+    { leg: "media", hangup: true },
+  ])(
+    "rejects late DTMF_END between $leg destruction and StasisEnd (hangup request $hangup)",
+    async ({ leg, hangup }) => {
+      const { controller, carrier, attach, receive } = await openCarrier();
+      await attach();
+      const ws = new FakePbxWebSocket();
+      new ExternalMediaSocket(connectionId, ws, controller);
+      const input = vi.fn();
+      const ended = vi.fn();
+      controller.on("call.dtmf", input);
+      controller.on("call.carrier_dtmf", input);
+      controller.on("call.ended", ended);
+      controller.on("call.recording_call_ended", ended);
+      ws.fire("message", { data: greeting });
+      ws.fire("message", { data: notice });
+      expect(ws.closed).toBe(false);
+
+      const channel = leg === "carrier" ? carrier : media;
+      if (hangup) {
+        await controller.handleEvent({
+          type: "ChannelHangupRequest",
+          application: CONTROLLER_OPTIONS.stasisAppName,
+          channel,
+          cause: 16,
+        });
+      }
+      await controller.handleEvent(destroyed(channel));
+      expect(ended).not.toHaveBeenCalled();
+      expect(ws.closed).toBe(false);
+      expect(receive(notice).kind).toBe("rejected");
+      ws.fire("message", { data: notice });
+      expect(ws.closed).toBe(true);
+      expect(input).not.toHaveBeenCalled();
+      expect(ended).not.toHaveBeenCalled();
+
+      await controller.handleEvent({
+        type: "StasisEnd",
+        application: CONTROLLER_OPTIONS.stasisAppName,
+        channel: carrier,
+        timestamp: "2026-12-27T00:00:03.000Z",
+      });
+      expect(ended).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ sessionId: "session-1" }),
+      );
+      expect(receive(notice).kind).toBe("rejected");
+    },
+  );
+
+  it.each(["carrier", "media"])(
+    "rejects late carrier ARI input after the %s leg is destroyed",
+    async (leg) => {
+      const { controller, carrier, attach, receive } = await openCarrier();
+      await attach();
+      expect(receive(greeting).kind).toBe("media_start");
+      const dtmf = vi.fn();
+      const evidence = vi.fn();
+      controller.on("call.dtmf", dtmf);
+      controller.on("call.carrier_dtmf", evidence);
+      await controller.handleEvent(tone(carrier));
+      expect(dtmf).toHaveBeenCalledOnce();
+      expect(evidence).toHaveBeenCalledOnce();
+      await controller.handleEvent(
+        destroyed(leg === "carrier" ? carrier : media),
+      );
+      await controller.handleEvent({
+        ...tone(carrier),
+        digit: "2",
+        timestamp: "2026-12-27T00:00:02.500Z",
+      });
+      expect([dtmf.mock.calls.length, evidence.mock.calls.length]).toEqual([
+        1, 1,
+      ]);
+    },
+  );
+
+  it.each(["carrier", "media"])(
+    "isolates the destroyed %s leg from another call on the same controller",
+    async (leg) => {
+      const { controller, carrier, attach, receive } = await openCarrier();
+      await attach();
+      expect(receive(greeting).kind).toBe("media_start");
+      const second = inboundStasisStart("chan-2", LINE_BINDING.dnis, "");
+      second.channel.creationtime = "2026-12-27T00:00:00.000Z";
+      await controller.handleEvent(second);
+      const other = { ...media, id: "em-2", name: "WebSocket/conn-em-2/1" };
+      await controller.handleEvent(
+        externalMediaStasisStart(other, "session-2"),
+      );
+      const receiveOther = (data: string) =>
+        controller.handleExternalMediaTextFrame("conn-em-2", data);
+      const otherNotice = notice.replace("em-1", "em-2");
+      expect(receiveOther(greeting.replaceAll("em-1", "em-2")).kind).toBe(
+        "media_start",
+      );
+      expect(receiveOther(notice).kind).toBe("rejected");
+      expect(receive(otherNotice).kind).toBe("rejected");
+      expect(receiveOther(otherNotice).kind).toBe("dtmf_end");
+      const target = leg === "carrier" ? carrier : media;
+      const foreign = leg === "carrier" ? second.channel : other;
+      await controller.handleEvent(
+        destroyed({ ...target, name: foreign.name }),
+      );
+      expect(receive(notice).kind).toBe("dtmf_end");
+      await controller.handleEvent(destroyed(target));
+      expect(receiveOther(otherNotice).kind).toBe("dtmf_end");
+      expect(receive(notice).kind).toBe("rejected");
+    },
+  );
+
+  it("ignores old destruction events after both channel IDs and names have been reused", async () => {
+    const { ari, controller, carrier, attach, receive } = await openCarrier();
+    await attach();
+    expect(receive(greeting).kind).toBe("media_start");
+    await controller.handleEvent({
+      type: "StasisEnd",
+      application: CONTROLLER_OPTIONS.stasisAppName,
+      channel: carrier,
+      timestamp: "2026-12-27T00:00:01.000Z",
+    });
+
+    const next = inboundStasisStart(carrier.id, LINE_BINDING.dnis, "");
+    next.channel.creationtime = "2026-12-27T00:00:01.100Z";
+    const nextMedia = { ...media, creationtime: "2026-12-27T00:00:01.200Z" };
+    // Keep the new ARI connection ID while recycling the channel identity.
+    ari.onBeforeExternalMediaResponds = (channel) => {
+      Object.assign(channel, nextMedia);
+    };
+    await controller.handleEvent(next);
+    await controller.handleEvent(
+      externalMediaStasisStart(nextMedia, "session-2"),
+    );
+    const rx = (data: string) =>
+      controller.handleExternalMediaTextFrame("conn-em-2", data);
+    const renewed = greeting.replace(
+      "connection_id:conn-em-1",
+      "connection_id:conn-em-2",
+    );
+    expect(rx(renewed).kind).toBe("media_start");
+    expect(receive(notice).kind).toBe("rejected");
+    for (const prior of [carrier, media]) {
+      await controller.handleEvent(destroyed(prior));
+      expect(rx(notice).kind).toBe("dtmf_end");
+    }
+    await controller.handleEvent(destroyed(nextMedia));
+    expect(rx(notice).kind).toBe("rejected");
+  });
 
   it("rejects an unknown connection, carrier ID, foreign media ID and malformed control frames", async () => {
     const { controller, attach, receive } = await openCarrier();
