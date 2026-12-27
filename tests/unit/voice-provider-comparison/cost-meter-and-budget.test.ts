@@ -3243,4 +3243,157 @@ process.stdout.write(JSON.stringify({ dialed, stopped: report.providers.openai_r
       expect(loadLedgerFile(lp).global_hard_stop.stopped).toBe(false);
     }
   });
+
+  it("R8-1: response.create overrides session instructions/tools without stacking or mutating session state and preserves ceiling on oversized or null overrides", () => {
+    const state = createSessionTokenLimitState();
+    const baseInstructions = "中".repeat(1_279); // 2,558 conservative tokens
+    const baseTools = [
+      {
+        type: "function",
+        name: "resolve_location",
+        description: "a".repeat(10_662), // 3,554 conservative tokens
+      },
+    ];
+    expect(estimateConservativeTextTokens(baseInstructions)).toBe(2_558);
+    expect(estimateConservativeTextTokens(baseTools)).toBeGreaterThanOrEqual(
+      3_554,
+    );
+
+    const sessionRes = enforceOutgoingFrameTokenLimits(
+      "openai_realtime",
+      {
+        type: "session.update",
+        session: {
+          instructions: baseInstructions,
+          tools: baseTools,
+        },
+      },
+      {},
+      state,
+    );
+    expect(sessionRes.exceeded).toBeNull();
+    const savedInstrTokens = state.openaiInstructionsTokens;
+    const savedToolsTokens = state.openaiToolsTokens;
+
+    // Adding a 3,000-token tool output item puts cumulative total ~9,112 <= 11,000.
+    // Under the old stacking bug, repeating baseInstructions in response.create
+    // would push projected over 11,670 and trigger openai_input_text_ceiling_exceeded.
+    const toolItemRes = enforceOutgoingFrameTokenLimits(
+      "openai_realtime",
+      {
+        type: "conversation.item.create",
+        item: {
+          id: "tool_1",
+          type: "function_call_output",
+          output: "地".repeat(1_500),
+        },
+      },
+      {},
+      state,
+    );
+    expect(toolItemRes.exceeded).toBeNull();
+
+    const repeatResp = enforceOutgoingFrameTokenLimits(
+      "openai_realtime",
+      {
+        type: "response.create",
+        response: {
+          instructions: baseInstructions,
+          tools: baseTools,
+        },
+      },
+      {},
+      state,
+    );
+    expect(repeatResp.exceeded).toBeNull();
+    expect(state.openaiInstructionsTokens).toBe(savedInstrTokens);
+    expect(state.openaiToolsTokens).toBe(savedToolsTokens);
+
+    // Oversized response.create.instructions is still blocked, and does NOT mutate session state.
+    const hugeInstrResp = enforceOutgoingFrameTokenLimits(
+      "openai_realtime",
+      {
+        type: "response.create",
+        response: {
+          instructions: "中".repeat(6_000),
+        },
+      },
+      {},
+      state,
+    );
+    expect(hugeInstrResp.exceeded?.reason).toBe(
+      "openai_input_text_ceiling_exceeded",
+    );
+    expect(state.openaiInstructionsTokens).toBe(savedInstrTokens);
+    expect(state.openaiToolsTokens).toBe(savedToolsTokens);
+
+    // Subsequent response.create without overrides still passes.
+    const afterHugeInstr = enforceOutgoingFrameTokenLimits(
+      "openai_realtime",
+      {
+        type: "response.create",
+        response: { output_modalities: ["audio"] },
+      },
+      {},
+      state,
+    );
+    expect(afterHugeInstr.exceeded).toBeNull();
+
+    // Oversized response.create.tools is still blocked, and does NOT mutate session state.
+    const hugeToolsResp = enforceOutgoingFrameTokenLimits(
+      "openai_realtime",
+      {
+        type: "response.create",
+        response: {
+          tools: [{ name: "huge", description: "中".repeat(6_000) }],
+        },
+      },
+      {},
+      state,
+    );
+    expect(hugeToolsResp.exceeded?.reason).toBe(
+      "openai_input_text_ceiling_exceeded",
+    );
+    expect(state.openaiInstructionsTokens).toBe(savedInstrTokens);
+    expect(state.openaiToolsTokens).toBe(savedToolsTokens);
+
+    const afterHugeTools = enforceOutgoingFrameTokenLimits(
+      "openai_realtime",
+      {
+        type: "response.create",
+        response: { output_modalities: ["audio"] },
+      },
+      {},
+      state,
+    );
+    expect(afterHugeTools.exceeded).toBeNull();
+
+    // null overrides conservatively retain session-level token counts so callers
+    // cannot bypass the 11,000 ceiling by passing instructions: null / tools: null
+    // alongside large inline response.input.
+    const nullOverrideBypass = enforceOutgoingFrameTokenLimits(
+      "openai_realtime",
+      {
+        type: "response.create",
+        response: {
+          instructions: null,
+          tools: null,
+          input: [
+            {
+              type: "message",
+              role: "user",
+              content: [{ type: "input_text", text: "字".repeat(1_000) }],
+            },
+          ],
+        },
+      },
+      {},
+      state,
+    );
+    expect(nullOverrideBypass.exceeded?.reason).toBe(
+      "openai_input_text_ceiling_exceeded",
+    );
+    expect(state.openaiInstructionsTokens).toBe(savedInstrTokens);
+    expect(state.openaiToolsTokens).toBe(savedToolsTokens);
+  });
 });

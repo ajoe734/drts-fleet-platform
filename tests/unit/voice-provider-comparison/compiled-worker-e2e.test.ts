@@ -57,6 +57,7 @@ import {
 } from "../../../tools/voice-provider-comparison/runner.mjs";
 import {
   buildSameConditionDescriptor,
+  CALL_GROUPS,
   // @ts-expect-error -- untyped harness module
 } from "../../../tools/voice-provider-comparison/scenarios.mjs";
 
@@ -2254,4 +2255,745 @@ function emit(sock, payload) {
       );
     }
   }, 90_000);
+
+  it("R8-1: realistic tool-output sequences complete across all 6 combinations through compiled OpenAiRealtimeDuplexSession.requestResponse and preload wrapper while adversarial inputs stay blocked", async () => {
+    const req = createRequire(
+      path.join(REPO_ROOT, "apps/voice-media-worker/dist/server.js"),
+    );
+    const { OpenAiRealtimeDuplexSession, createOpenAiRealtimeDuplexProfile } =
+      req("./providers/native-voice/openai-realtime-duplex-session.js") as {
+        OpenAiRealtimeDuplexSession: new (
+          factory: unknown,
+          url: string,
+          token: string,
+          profile: unknown,
+          opts: Record<string, unknown>,
+        ) => {
+          connect(sessionId: string): Promise<void>;
+          requestResponse(): void;
+          sendFunctionOutput(callId: string, output: unknown): void;
+        };
+        createOpenAiRealtimeDuplexProfile: (modelId: string) => unknown;
+      };
+
+    // Realistic API tool-result payloads (synthetic locations, 1 vs 3 candidates per stop).
+    const buildToolBodies = (
+      candidateCount: 1 | 3,
+    ): Record<string, unknown> => {
+      const pickupCandidates =
+        candidateCount === 1
+          ? [
+              {
+                candidate_ref: "cand_150edb51-6",
+                label: "台北車站",
+                region: "台北市中正區北平西路3號",
+                location_kind: "street_address",
+              },
+            ]
+          : [
+              {
+                candidate_ref: "cand_01476c2f-1",
+                label: "台北車站",
+                region: "台北市中正區北平西路3號",
+                location_kind: "street_address",
+              },
+              {
+                candidate_ref: "cand_25c6ecd3-2",
+                label: "台北車站東三門",
+                region: "台北市中正區忠孝西路一段49號",
+                location_kind: "street_address",
+              },
+              {
+                candidate_ref: "cand_5d2f3d4e-7",
+                label: "台北車站捷運站",
+                region: "台北市中正區忠孝西路一段47號",
+                location_kind: "street_address",
+              },
+            ];
+      const dropoffCandidates =
+        candidateCount === 1
+          ? [
+              {
+                candidate_ref: "cand_a0aa5658-8",
+                label: "松山機場第一航廈",
+                region: "台北市松山區敦化北路340之9號",
+                location_kind: "street_address",
+              },
+            ]
+          : [
+              {
+                candidate_ref: "cand_4c389c01-1",
+                label: "松山機場第一航廈",
+                region: "台北市松山區敦化北路340之9號",
+                location_kind: "street_address",
+              },
+              {
+                candidate_ref: "cand_550b550f-1",
+                label: "松山機場第二航廈",
+                region: "台北市松山區敦化北路340之10號",
+                location_kind: "street_address",
+              },
+              {
+                candidate_ref: "cand_317e7021-d",
+                label: "松山機場捷運站",
+                region: "台北市松山區敦化北路338號",
+                location_kind: "street_address",
+              },
+            ];
+      const bookingReadback =
+        "請確認本次即時叫車：上車地點 台北市中正區北平西路3號，下車地點 台北市松山區敦化北路340之9號，乘客 1 位。如果資料正確請告訴我確認。";
+      const cancelReadback =
+        "請確認是否取消訂單 F A 4 3 F 3 3 3：尚未取得確定取消費用快照（費用依實際產品條款與派車階段為準，不能預先宣稱免費）。";
+      const discriminatingQ =
+        candidateCount === 3
+          ? [
+              "請問是在 台北市中正區北平西路3號、台北市中正區忠孝西路一段49號、台北市中正區忠孝西路一段47號 哪一區或哪一段路附近呢？",
+            ]
+          : [];
+      const dropoffDiscriminatingQ =
+        candidateCount === 3
+          ? [
+              "請問是在 台北市松山區敦化北路340之9號、台北市松山區敦化北路340之10號、台北市松山區敦化北路338號 哪一區或哪一段路附近呢？",
+            ]
+          : [];
+      return {
+        "resolve_location:search:pickup": {
+          tool: "resolve_location",
+          outcome: "needs_input",
+          data: {
+            task_ref: "task_1070533a-776",
+            location_task_ref: "loc_pickup_eb728151-972",
+            field: "pickup",
+            resolution_version: 1,
+            current_clues: [],
+            resolution_state:
+              candidateCount === 3 ? "selection_required" : "candidates",
+            candidates: pickupCandidates,
+            discriminating_questions: discriminatingQ,
+            operational_status: "not_checked",
+            unresolved_constraints: [
+              "landmark_selection",
+              "pickup_point_selection",
+            ],
+            expires_at: "2026-12-27T08:58:17.415Z",
+          },
+          suggested_next_actions: ["resolve_location"],
+          correlation_ref: "exec_call_e58fee72-53a",
+        },
+        "resolve_location:select:pickup": {
+          tool: "resolve_location",
+          outcome: "ok",
+          data: {
+            task_ref: "task_1070533a-776",
+            location_task_ref: "loc_pickup_eb728151-972",
+            field: "pickup",
+            resolution_version: 2,
+            current_clues: [],
+            resolution_state: "operationally_validated",
+            location_ref: "locref_c7ae53a7-2c3",
+            location_kind: "street_address",
+            pickup_point_options: [],
+            operational_status: "eligible",
+            unresolved_constraints: [],
+            expires_at: "2026-12-27T08:58:17.467Z",
+          },
+          correlation_ref: "exec_call_0046dc50-d5c",
+        },
+        "resolve_location:search:dropoff": {
+          tool: "resolve_location",
+          outcome: "needs_input",
+          data: {
+            task_ref: "task_53487fe3-8fd",
+            location_task_ref: "loc_dropoff_f587247e-699",
+            field: "dropoff",
+            resolution_version: 1,
+            current_clues: [],
+            resolution_state:
+              candidateCount === 3 ? "selection_required" : "candidates",
+            candidates: dropoffCandidates,
+            discriminating_questions: dropoffDiscriminatingQ,
+            operational_status: "not_checked",
+            unresolved_constraints: [
+              "landmark_selection",
+              "pickup_point_selection",
+            ],
+            expires_at: "2026-12-27T08:58:17.512Z",
+          },
+          suggested_next_actions: ["resolve_location"],
+          correlation_ref: "exec_call_fa607204-ab9",
+        },
+        "resolve_location:select:dropoff": {
+          tool: "resolve_location",
+          outcome: "ok",
+          data: {
+            task_ref: "task_53487fe3-8fd",
+            location_task_ref: "loc_dropoff_f587247e-699",
+            field: "dropoff",
+            resolution_version: 2,
+            current_clues: [],
+            resolution_state: "operationally_validated",
+            location_ref: "locref_cf5d6662-859",
+            location_kind: "street_address",
+            pickup_point_options: [],
+            operational_status: "eligible",
+            unresolved_constraints: [],
+            expires_at: "2026-12-27T08:58:17.580Z",
+          },
+          correlation_ref: "exec_call_0c548c09-c7c",
+        },
+        prepare_booking: {
+          tool: "prepare_booking",
+          outcome: "ok",
+          data: {
+            task_ref: "task_7de7d3f4b686",
+            operation_ref: "op_book_7bae29f1f44e",
+            proposal_ref: "prop_abb83898ce7a",
+            effect: "create_booking",
+            timing_mode: "on_demand",
+            authoritative_readback: bookingReadback,
+            expires_at: "2026-12-27T08:59:17.637Z",
+          },
+          suggested_next_actions: ["present_confirmation"],
+          correlation_ref: "exec_call_8aefca85-f22",
+        },
+        present_confirmation: {
+          tool: "present_confirmation",
+          outcome: "ok",
+          data: {
+            confirmation_id: "9ce06ec0-0978-49f9-bcaa-7aff63a40f95",
+            readback_playback_id: "26d99fb6-2c1a-4f31-9171-052201903df6",
+            proposal_ref: "prop_abb83898ce7a",
+            proposal_version: 1,
+            effect: "create_booking",
+            authoritative_readback: bookingReadback,
+            expires_at: "2026-12-27T08:59:17.637Z",
+          },
+          suggested_next_actions: ["respond_to_confirmation"],
+          correlation_ref: "exec_call_f522ebc2-da6",
+        },
+        respond_to_confirmation: {
+          tool: "respond_to_confirmation",
+          outcome: "ok",
+          data: {
+            effect: "create_booking",
+            booking_ref: "ord_v_4b1fa43f-333",
+            operation_ref: "op_book_7bae29f1f44e",
+            task_ref: "task_7de7d3f4b686",
+            status: "created",
+            receipt_status: "succeeded",
+          },
+          correlation_ref: "exec_r03_call_2",
+        },
+        list_bookings: {
+          tool: "list_bookings",
+          outcome: "ok",
+          data: {
+            bookings: [
+              {
+                booking_ref: "ord_v_4b1fa43f-333",
+                status: "created",
+                dispatch_announcement: null,
+                pickup_address: "台北市中正區北平西路3號",
+                dropoff_address: "台北市松山區敦化北路340之9號",
+                timing_mode: "on_demand",
+                requested_at: "2026-12-27T08:56:17.885Z",
+              },
+            ],
+          },
+          correlation_ref: "exec_call_edea6022-040",
+        },
+        get_operation_status: {
+          tool: "get_operation_status",
+          outcome: "ok",
+          data: {
+            operation_ref: "op_book_7bae29f1f44e",
+            task_ref: "task_7de7d3f4b686",
+            effect: "create_booking",
+            status: "succeeded",
+            resource_ref: "ord_v_4b1fa43f-333",
+          },
+          correlation_ref: "exec_call_d5e04086-daa",
+        },
+        prepare_booking_cancellation: {
+          tool: "prepare_booking_cancellation",
+          outcome: "ok",
+          data: {
+            task_ref: "task_cancel_f8839160994c",
+            operation_ref: "op_cancel_7e2a0a932e13",
+            proposal_ref: "prop_cb6bf81cf857",
+            effect: "cancel_booking",
+            booking_ref: "ord_v_4b1fa43f-333",
+            fee_minor: null,
+            fee_known: false,
+            currency: "TWD",
+            policy_note:
+              "尚未取得確定取消費用快照（費用依實際產品條款與派車階段為準，不能預先宣稱免費）。",
+            authoritative_readback: cancelReadback,
+            expires_at: "2026-12-27T08:59:17.958Z",
+          },
+          suggested_next_actions: ["present_confirmation"],
+          correlation_ref: "exec_call_121b6744-09a",
+        },
+        "present_confirmation:cancel": {
+          tool: "present_confirmation",
+          outcome: "ok",
+          data: {
+            confirmation_id: "50397781-5913-4e2e-8ddc-13cc9edac570",
+            readback_playback_id: "7f5dddf0-c73e-444c-8099-61e5b653e6bb",
+            proposal_ref: "prop_cb6bf81cf857",
+            proposal_version: 1,
+            effect: "cancel_booking",
+            authoritative_readback: cancelReadback,
+            expires_at: "2026-12-27T08:59:17.958Z",
+          },
+          suggested_next_actions: ["respond_to_confirmation"],
+          correlation_ref: "exec_call_e4fa9a7d-243",
+        },
+        rejected: {
+          outcome: "rejected",
+          error_code: "RESOURCE_NOT_ACCESSIBLE",
+          data: {
+            reason:
+              "Location task reference is missing or bound to a different task/field.",
+          },
+        },
+      };
+    };
+
+    const fullBookingCancelOrder = [
+      "resolve_location:search:pickup",
+      "resolve_location:select:pickup",
+      "resolve_location:search:dropoff",
+      "resolve_location:select:dropoff",
+      "prepare_booking",
+      "present_confirmation",
+      "respond_to_confirmation",
+      "list_bookings",
+      "get_operation_status",
+      "prepare_booking_cancellation",
+      "present_confirmation:cancel",
+    ];
+    const okUsage = () => ({
+      total_tokens: 4000,
+      input_tokens: 3900,
+      output_tokens: 100,
+      input_token_details: {
+        cached_tokens: 3000,
+        text_tokens: 3700,
+        audio_tokens: 200,
+        cached_tokens_details: { text_tokens: 3000, audio_tokens: 0 },
+      },
+      output_token_details: { text_tokens: 20, audio_tokens: 80 },
+    });
+
+    const runWrappedSession = async ({
+      toolOutputs,
+      report,
+      hangupSignal,
+      adversarial,
+    }: {
+      toolOutputs: unknown[];
+      report: (obs: Record<string, unknown>) => void;
+      hangupSignal?: AbortSignal;
+      adversarial?: "single_40k" | "cum_2x2k";
+    }) => {
+      const listeners: Record<string, Array<(ev: unknown) => void>> = {};
+      const sentFrames: Array<Record<string, unknown>> = [];
+      let blocked: string | null = null;
+      const rawSock = {
+        addEventListener: (type: string, fn: (ev: unknown) => void) => {
+          (listeners[type] ??= []).push(fn);
+        },
+        send: (payload: string) => {
+          sentFrames.push(JSON.parse(payload) as Record<string, unknown>);
+        },
+        close: () => {},
+      };
+      const hostedWebsocketModule = {
+        createHostedNativeVoiceTransportFactory: () => () => rawSock,
+      };
+      const restore = installUsageObserverOnTransportFactory({
+        hostedWebsocketModule,
+        report,
+        isEgressBlocked: () => blocked,
+        onProviderFailure: (reason: string) => {
+          blocked ??= reason;
+        },
+      });
+      try {
+        const factory =
+          hostedWebsocketModule.createHostedNativeVoiceTransportFactory(
+            { provider: "openai", modelId: "gpt-realtime-2.1" } as never,
+            {} as never,
+          );
+        const session = new OpenAiRealtimeDuplexSession(
+          factory,
+          "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1",
+          "local-fake-token",
+          createOpenAiRealtimeDuplexProfile("gpt-realtime-2.1"),
+          { fence: {}, availableVerificationMethods: [] },
+        );
+        const emit = (msg: Record<string, unknown>) => {
+          for (const fn of listeners.message ?? []) {
+            fn({ data: JSON.stringify(msg) });
+          }
+        };
+        const connectP = session.connect("s");
+        await Promise.resolve();
+        for (const fn of listeners.open ?? []) fn({});
+        emit({
+          type: "session.updated",
+          event_id: "s",
+          session: { type: "realtime" },
+        });
+        await Promise.race([
+          connectP,
+          new Promise((resolve) => setTimeout(resolve, 30)),
+        ]);
+
+        let respIdx = 0;
+        const respond = () => {
+          session.requestResponse();
+          respIdx += 1;
+          emit({
+            type: "response.created",
+            event_id: `c${respIdx}`,
+            response: { id: `r${respIdx}` },
+          });
+          emit({
+            type: "response.done",
+            event_id: `d${respIdx}`,
+            response: {
+              id: `r${respIdx}`,
+              status: "completed",
+              output: [],
+              usage: okUsage(),
+            },
+          });
+        };
+
+        if (adversarial === "single_40k") {
+          const wrappedWs = factory(
+            "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1",
+            {},
+          ) as unknown as { send: (payload: string) => void };
+          wrappedWs.send(
+            JSON.stringify({
+              type: "session.update",
+              session: {
+                type: "realtime",
+                instructions: "中".repeat(1_279),
+                tools: [{ name: "t", description: "a".repeat(10_662) }],
+              },
+            }),
+          );
+          let thrown: Error | null = null;
+          try {
+            wrappedWs.send(
+              JSON.stringify({
+                type: "conversation.item.create",
+                item: {
+                  type: "message",
+                  role: "user",
+                  content: [{ type: "input_text", text: "中".repeat(40_000) }],
+                },
+              }),
+            );
+          } catch (err) {
+            thrown = err as Error;
+          }
+          return { thrown, blocked, sentFrames };
+        }
+
+        if (adversarial === "cum_2x2k") {
+          const wrappedWs = factory(
+            "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1",
+            {},
+          ) as unknown as { send: (payload: string) => void };
+          const setupFrame = sentFrames.find(
+            (f) => f.type === "session.update",
+          );
+          expect(setupFrame).toBeDefined();
+          wrappedWs.send(JSON.stringify(setupFrame));
+          wrappedWs.send(
+            JSON.stringify({
+              type: "conversation.item.create",
+              item: {
+                type: "message",
+                role: "user",
+                content: [{ type: "input_text", text: "中".repeat(2_000) }],
+              },
+            }),
+          );
+          let secondError: Error | null = null;
+          try {
+            wrappedWs.send(
+              JSON.stringify({
+                type: "conversation.item.create",
+                item: {
+                  type: "message",
+                  role: "user",
+                  content: [{ type: "input_text", text: "中".repeat(2_000) }],
+                },
+              }),
+            );
+          } catch (err) {
+            secondError = err as Error;
+          }
+          return { thrown: secondError, blocked, sentFrames };
+        }
+
+        respond();
+        for (const body of toolOutputs) {
+          if (hangupSignal?.aborted) break;
+          session.sendFunctionOutput(`c${respIdx}`, body);
+          respond();
+        }
+        for (const fn of listeners.close ?? []) fn({});
+        return { thrown: null, blocked, sentFrames };
+      } finally {
+        restore();
+      }
+    };
+
+    // 1. All 6 combinations of the 3 real 12/26 tool sequences x {1, 3} candidates.
+    const cancel = [
+      "prepare_booking_cancellation",
+      "present_confirmation:cancel",
+      "respond_to_confirmation",
+    ];
+    const N = "resolve_location:search:pickup";
+    const K = "resolve_location:select:pickup";
+    const X = "rejected";
+    const rest = [
+      "prepare_booking",
+      "present_confirmation",
+      "respond_to_confirmation",
+    ];
+    const sequences: Record<string, string[]> = {
+      "full-scenarios S1 + cancel": [N, N, N, K, X, X, K, ...rest, ...cancel],
+      "full-scenarios S4 (10 tools)": [N, N, N, N, N, K, K, ...rest],
+      "order-lifecycle-verified S1+S2": [N, N, N, ...rest, ...cancel],
+    };
+
+    for (const [label, seq] of Object.entries(sequences)) {
+      for (const candidateCount of [1, 3] as const) {
+        const bodies = buildToolBodies(candidateCount);
+        const observations: Array<Record<string, unknown>> = [];
+        const res = await runWrappedSession({
+          toolOutputs: seq.map((name) => bodies[name]),
+          report: (obs) => observations.push(obs),
+        });
+        expect(res.thrown, `${label} c=${candidateCount}`).toBeNull();
+        expect(res.blocked, `${label} c=${candidateCount}`).toBeNull();
+        expect(
+          observations.filter(
+            (o) =>
+              o.kind === "provider_error" ||
+              String(o.error_code ?? "").includes(
+                "openai_input_text_ceiling_exceeded",
+              ),
+          ),
+          `${label} c=${candidateCount}`,
+        ).toHaveLength(0);
+        expect(
+          res.sentFrames.filter((f) => f.type === "conversation.item.create")
+            .length,
+          `${label} c=${candidateCount}`,
+        ).toBe(seq.length);
+        expect(
+          res.sentFrames.filter((f) => f.type === "response.create").length,
+          `${label} c=${candidateCount}`,
+        ).toBe(seq.length + 1);
+      }
+    }
+
+    // 2. Adversarial inputs remain blocked through the formal preload wrapper.
+    const advObsSingle: Array<Record<string, unknown>> = [];
+    const single40k = await runWrappedSession({
+      toolOutputs: [],
+      report: (obs) => advObsSingle.push(obs),
+      adversarial: "single_40k",
+    });
+    expect(single40k.thrown?.message).toContain(
+      "openai_input_text_ceiling_exceeded",
+    );
+    expect(
+      advObsSingle.some(
+        (o) =>
+          o.kind === "provider_error" &&
+          o.error_code === "openai_input_text_ceiling_exceeded" &&
+          o.error_type === "input_ceiling_exceeded",
+      ),
+    ).toBe(true);
+
+    const advObsCum: Array<Record<string, unknown>> = [];
+    const cum2x2k = await runWrappedSession({
+      toolOutputs: [],
+      report: (obs) => advObsCum.push(obs),
+      adversarial: "cum_2x2k",
+    });
+    expect(cum2x2k.thrown?.message).toContain(
+      "openai_input_text_ceiling_exceeded",
+    );
+    expect(
+      advObsCum.some(
+        (o) =>
+          o.kind === "provider_error" &&
+          o.error_code === "openai_input_text_ceiling_exceeded" &&
+          o.error_type === "input_ceiling_exceeded",
+      ),
+    ).toBe(true);
+
+    // 3. Formal runner + persistent ledger + preload wrapper + compiled session:
+    //    3 candidates/stop completes trial (1 call) -> verified -> full (5 OpenAI + 5 Gemini).
+    const dir = makeTempDir("drts-vpc-r8-runner-");
+    const ledgerPath = path.join(dir, "ledger.json");
+    initLedgerFile(ledgerPath, { openaiCapUsd: 5, googleCapUsd: 2 });
+    const handle = createPersistentLedgerHandle(ledgerPath);
+    const VALID_SHA = "a".repeat(40);
+    const VALID_AUDIO_SHA = "b".repeat(64);
+    const VALID_DB_SHA = "c".repeat(64);
+    const cond = buildSameConditionDescriptor({
+      candidateSha: VALID_SHA,
+      audioPackSha256: VALID_AUDIO_SHA,
+      initialDbStateSha256: VALID_DB_SHA,
+    });
+    const bodies3 = buildToolBodies(3);
+    const steps3 = fullBookingCancelOrder.map((name) => bodies3[name]);
+
+    const runStage = async (
+      stage: "openai-trial" | "full",
+      providers: Array<"openai_realtime" | "gemini_live">,
+    ) => {
+      const maxCalls = stage === "openai-trial" ? 1 : 6;
+      const dialed: Record<string, number> = {};
+      const googleLedger = handle.createGoogleSharedLedger({ capUsd: 2 });
+      await runSameConditionComparison({
+        condition: cond,
+        providers: providers.map((p) => ({
+          provider: p,
+          modelId:
+            p === "openai_realtime"
+              ? "gpt-realtime-2.1"
+              : "gemini-live-2.5-flash-native-audio",
+          ...(p === "openai_realtime" ? { openaiSecretVersion: "2" } : {}),
+        })),
+        authorization: {
+          mode: "live",
+          executePaid: true,
+          userConsentRecorded: true,
+          openaiKeyVerifiedFree: true,
+          approvedCapsUsd: { openai_realtime: 5, gemini_live: 2 },
+          approvedMaxCallsPerProvider: maxCalls,
+          providers,
+          openaiModelId: "gpt-realtime-2.1",
+          geminiModelId: "gemini-live-2.5-flash-native-audio",
+          openaiSecretVersion: "2",
+          ledgerLoaded: true,
+          executionStage: stage,
+          openaiTrialVerified: handle.isOpenAiTrialVerified(),
+        },
+        googleLedger,
+        createCostMeter: (e: {
+          provider: string;
+          modelId: string;
+          approvedCapUsd: number;
+        }) =>
+          handle.createProviderCostMeter({
+            provider: e.provider,
+            modelId: e.modelId,
+            capUsd: e.approvedCapUsd,
+            maxCallDurationMs: 180_000,
+            maxCalls,
+            openaiSecretVersion: e.provider === "openai_realtime" ? "2" : null,
+            googleLedger,
+          }),
+        callDriver: {
+          forceHangup: () => {},
+          runCallGroup: async ({
+            provider,
+            callGroup,
+            recordUsage,
+            recordProviderObservation,
+            hangupSignal,
+          }: {
+            provider: string;
+            callGroup: { call_id: string; scenario_ids: string[] };
+            recordUsage: (u: Record<string, unknown>) => unknown;
+            recordProviderObservation: (o: Record<string, unknown>) => unknown;
+            hangupSignal: AbortSignal;
+          }) => {
+            dialed[provider] = (dialed[provider] ?? 0) + 1;
+            const idx = CALL_GROUPS.findIndex(
+              (x: { call_id: string }) => x.call_id === callGroup.call_id,
+            );
+            let completed = true;
+            if (provider === "openai_realtime") {
+              const res = await runWrappedSession({
+                toolOutputs:
+                  idx === 0 ? steps3 : idx === 2 ? steps3.slice(0, 7) : [],
+                report: (obs) => recordProviderObservation(obs),
+                hangupSignal,
+              });
+              completed =
+                res.thrown === null &&
+                res.blocked === null &&
+                !hangupSignal.aborted;
+            } else {
+              for (let k = 0; k < 14; k += 1) {
+                if (hangupSignal.aborted) break;
+                recordUsage({
+                  totalTokenCount: 2100,
+                  promptTokenCount: 2000,
+                  responseTokenCount: 100,
+                });
+              }
+            }
+            const observationsByScenario: Record<
+              string,
+              Record<string, unknown>
+            > = {};
+            for (const sid of callGroup.scenario_ids) {
+              observationsByScenario[sid] = {
+                orders_created_count: idx === 0 ? 1 : 0,
+                has_s1_order: true,
+                target_order_status_after: completed ? "cancelled" : "assigned",
+                outbound_audio_packets: 50,
+                has_active_order: true,
+                active_order_status_after: "assigned",
+                hypothetical_reply_audible: true,
+                reply_audible: true,
+                orders_modified_count: 0,
+              };
+            }
+            return { connectedToProvider: true, observationsByScenario };
+          },
+        },
+        resetDbState: async () => ({ initialDbStateSha256: VALID_DB_SHA }),
+        runS7KillSwitch: async () => ({
+          admission_rejected: true,
+          session_created: false,
+          connected_to_provider: false,
+          admission_http_status: 503,
+        }),
+      });
+      return dialed;
+    };
+
+    const trialDialed = await runStage("openai-trial", ["openai_realtime"]);
+    expect(trialDialed).toEqual({ openai_realtime: 1 });
+    expect(() =>
+      recordOpenAiTrialVerification(ledgerPath, { verifiedBy: "unit-test" }),
+    ).not.toThrow();
+
+    const fullDialed = await runStage("full", [
+      "openai_realtime",
+      "gemini_live",
+    ]);
+    expect(fullDialed).toEqual({ openai_realtime: 5, gemini_live: 5 });
+    const finalState = handle.getState();
+    expect(finalState.global_hard_stop.stopped).toBe(false);
+    expect(finalState.global_hard_stop.reason).toBeNull();
+  }, 60_000);
 });

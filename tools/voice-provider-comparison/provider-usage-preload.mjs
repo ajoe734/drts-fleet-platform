@@ -628,10 +628,32 @@ export function enforceOutgoingFrameTokenLimits(
         frame.response.max_output_tokens = limit;
         modified = true;
       }
-      const inlineTokens =
-        estimateConservativeTextTokens(frame.response.instructions) +
-        estimateConservativeTextTokens(frame.response.input);
-      const projected = totalOpenAiCumulativeTokens(state) + inlineTokens;
+      // Per OpenAI Realtime API, response.create.instructions and
+      // response.create.tools override session-level values for this single
+      // response rather than stacking on top of session.update values.
+      // Do NOT mutate state.openaiInstructionsTokens / state.openaiToolsTokens
+      // because the override applies only to this response.
+      const hasOverrideInstructions =
+        frame.response.instructions !== undefined &&
+        frame.response.instructions !== null;
+      const hasOverrideTools =
+        frame.response.tools !== undefined && frame.response.tools !== null;
+      const responseInstrTokens = hasOverrideInstructions
+        ? estimateConservativeTextTokens(frame.response.instructions)
+        : state.openaiInstructionsTokens;
+      const responseToolsTokens = hasOverrideTools
+        ? estimateConservativeTextTokens(frame.response.tools)
+        : state.openaiToolsTokens;
+      const inlineInputTokens = estimateConservativeTextTokens(
+        frame.response.input,
+      );
+      const projected =
+        totalOpenAiCumulativeTokens(state) -
+        state.openaiInstructionsTokens -
+        state.openaiToolsTokens +
+        responseInstrTokens +
+        responseToolsTokens +
+        inlineInputTokens;
       if (projected > openaiMaxInputTokens) {
         return {
           frame,
@@ -639,7 +661,10 @@ export function enforceOutgoingFrameTokenLimits(
           exceeded: {
             reason: "openai_input_text_ceiling_exceeded",
             actualTokens: projected,
-            inlineTokens,
+            inlineTokens:
+              (hasOverrideInstructions ? responseInstrTokens : 0) +
+              (hasOverrideTools ? responseToolsTokens : 0) +
+              inlineInputTokens,
             limitTokens: openaiMaxInputTokens,
           },
         };
@@ -1292,7 +1317,8 @@ export function installUsageObserverOnTransportFactory({
               const rid = obs.response_id_sha256;
               if (rid && seenOpenAiResponseIds.has(rid)) return;
               if (rid) seenOpenAiResponseIds.add(rid);
-              const { from_delta: _fd, ...cleanObs } = obs;
+              const cleanObs = { ...obs };
+              delete cleanObs.from_delta;
               safeReport(cleanObs);
               return;
             }
