@@ -3244,12 +3244,16 @@ export class NativeVoiceCallRoute {
         this.completedReadback?.discardNotice?.phase === "limit") &&
       event.proposal.name === "present_confirmation";
     const deferPresentGate = checksPresentGate && hasPendingChange;
+    const presentProposalRef =
+      event.proposal.name === "present_confirmation"
+        ? event.proposal.args.proposal_ref
+        : undefined;
     const queuedDuplicatePresent =
       checksPresentGate &&
-      event.proposal.name === "present_confirmation" &&
+      presentProposalRef !== undefined &&
       [...this.queuedPresentRefs.values()].some(
         (q) =>
-          q.proposalRef === event.proposal.args.proposal_ref &&
+          q.proposalRef === presentProposalRef &&
           q.bargeInSeq === this.bargeInSeq,
       );
     const duplicatePresentInstruction = queuedDuplicatePresent

@@ -10,6 +10,7 @@ import {
   useCallClock,
   type Call,
 } from "../voice-silent-call-guard-20261224/harness";
+import type { PersistDialogueSnapshotResult } from "../../../apps/voice-media-worker/src/server/voice-api-client";
 import { readFileSync } from "node:fs";
 import {
   muLawToPcm16,
@@ -4885,7 +4886,11 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R1 counterexample re
         retentionExpiresAt: new Date(Date.now() + 3_600_000).toISOString(),
         content: input.content,
       };
-      return { snapshot: latestSnapshot, deduped: false };
+      return {
+        snapshot:
+          latestSnapshot as unknown as PersistDialogueSnapshotResult["snapshot"],
+        deduped: false,
+      };
     };
     const origExecute = backend.api.executeToolCall;
     backend.api.executeToolCall = async (sid, token, request) => {
@@ -5293,7 +5298,11 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex R2 counterexample reg
         retentionExpiresAt: new Date(Date.now() + 3_600_000).toISOString(),
         content: input.content,
       };
-      return { snapshot: latestSnapshot, deduped: false };
+      return {
+        snapshot:
+          latestSnapshot as unknown as PersistDialogueSnapshotResult["snapshot"],
+        deduped: false,
+      };
     };
     const origExecute = backend.api.executeToolCall;
     backend.api.executeToolCall = async (sid, token, request) => {
@@ -5764,7 +5773,11 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R3 counterexample re
         retentionExpiresAt: new Date(Date.now() + 3_600_000).toISOString(),
         content: input.content,
       };
-      return { snapshot: latestSnapshot, deduped: false };
+      return {
+        snapshot:
+          latestSnapshot as unknown as PersistDialogueSnapshotResult["snapshot"],
+        deduped: false,
+      };
     };
     const origExecute = backend.api.executeToolCall;
     backend.api.executeToolCall = async (sid, token, request) => {
@@ -6437,7 +6450,11 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R4 counterexample re
         retentionExpiresAt: new Date(Date.now() + 3_600_000).toISOString(),
         content: input.content,
       };
-      return { snapshot: latestSnapshot, deduped: false };
+      return {
+        snapshot:
+          latestSnapshot as unknown as PersistDialogueSnapshotResult["snapshot"],
+        deduped: false,
+      };
     };
     const origExecute = backend.api.executeToolCall;
     backend.api.executeToolCall = async (sid, token, request) => {
@@ -6538,9 +6555,11 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R4 counterexample re
     },
   ) => {
     const backend = makeR4BookingApi({
-      presentTtlMs: opts?.presentTtlMs,
-      onQuery: opts?.onQuery,
-      onHandoff: opts?.onHandoff,
+      ...(opts?.presentTtlMs !== undefined
+        ? { presentTtlMs: opts.presentTtlMs }
+        : {}),
+      ...(opts?.onQuery !== undefined ? { onQuery: opts.onQuery } : {}),
+      ...(opts?.onHandoff !== undefined ? { onHandoff: opts.onHandoff } : {}),
     });
     call = await startCall(backend.api, {
       recovery,
@@ -7203,7 +7222,11 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R5 counterexample re
         retentionExpiresAt: new Date(Date.now() + 3_600_000).toISOString(),
         content: input.content,
       };
-      return { snapshot: latestSnapshot, deduped: false };
+      return {
+        snapshot:
+          latestSnapshot as unknown as PersistDialogueSnapshotResult["snapshot"],
+        deduped: false,
+      };
     };
     const origExecute = backend.api.executeToolCall;
     backend.api.executeToolCall = async (sid, token, request, signal) => {
@@ -7294,8 +7317,10 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R5 counterexample re
     },
   ) => {
     const backend = makeR5BookingApi({
-      presentTtlMs: opts?.presentTtlMs,
-      onPresent: opts?.onPresent,
+      ...(opts?.presentTtlMs !== undefined
+        ? { presentTtlMs: opts.presentTtlMs }
+        : {}),
+      ...(opts?.onPresent !== undefined ? { onPresent: opts.onPresent } : {}),
     });
     call = await startCall(backend.api, {
       recovery,
@@ -8383,7 +8408,9 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R6 counterexample re
         signal: AbortSignal | undefined,
       ) => Promise<void> | void;
     }) => {
-      const backend = makeRebookApi({ onPresent: opts?.onPresent });
+      const backend = makeRebookApi(
+        opts?.onPresent !== undefined ? { onPresent: opts.onPresent } : {},
+      );
       call = await startCall(backend.api, {
         recovery: false,
         proposalRef: CANCEL_REF,
@@ -8404,7 +8431,7 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R6 counterexample re
         await activeCall.caller(400);
       };
       const judgeRef = (
-        w: Wire,
+        w: Pick<NonNullable<Awaited<ReturnType<Call["answer"]>>>, "message">,
         decision: "confirm" | "reject" | "correct" | "unclear",
         proposalRef: string,
         text: string,
@@ -8730,7 +8757,11 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R7 counterexample re
         retentionExpiresAt: new Date(Date.now() + 3_600_000).toISOString(),
         content: input.content,
       };
-      return { snapshot: latestSnapshot, deduped: false };
+      return {
+        snapshot:
+          latestSnapshot as unknown as PersistDialogueSnapshotResult["snapshot"],
+        deduped: false,
+      };
     };
     const origExecute = backend.api.executeToolCall;
     backend.api.executeToolCall = async (sid, token, request, signal) => {
@@ -8839,9 +8870,11 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R7 counterexample re
     let synthCount = 0;
     const synthTexts: string[] = [];
     const backend = makeR7BookingApi({
-      presentTtlMs: opts?.presentTtlMs,
-      onPresent: opts?.onPresent,
-      onRespond: opts?.onRespond,
+      ...(opts?.presentTtlMs !== undefined
+        ? { presentTtlMs: opts.presentTtlMs }
+        : {}),
+      ...(opts?.onPresent !== undefined ? { onPresent: opts.onPresent } : {}),
+      ...(opts?.onRespond !== undefined ? { onRespond: opts.onRespond } : {}),
     });
     call = await startCall(backend.api, {
       recovery,
