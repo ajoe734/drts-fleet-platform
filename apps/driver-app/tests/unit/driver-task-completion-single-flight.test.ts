@@ -278,6 +278,34 @@ describe("a stored completion is settled by what the server reports", () => {
     expect(await getPendingDriverTaskCompletion()).toEqual(pending);
   });
 
+  it("settles one saved by an older app version only for the driver signed in now", async () => {
+    const { driverId: _driverId, ...pending } =
+      await storeCompletionWithLostReply();
+    mockStore.set("drts.driver.pendingTaskCompletion", JSON.stringify(pending));
+    const readback = {
+      pending,
+      tasks: [unifiedView()],
+      refresh: liveRefresh,
+    };
+
+    // The list was read before driver-001 signed in on this phone.
+    expect(
+      await settlePendingDriverTaskCompletion({
+        ...readback,
+        driverId: "driver-002",
+      }),
+    ).toEqual(pending);
+    expect(await getPendingDriverTaskCompletion()).toEqual(pending);
+
+    expect(
+      await settlePendingDriverTaskCompletion({
+        ...readback,
+        driverId: "driver-001",
+      }),
+    ).toBeNull();
+    expect(await getPendingDriverTaskCompletion()).toBeNull();
+  });
+
   it.each(["task-001", "task-002"])(
     "keeps a completion of %s stored after the task read started",
     async (newerTaskId) => {
