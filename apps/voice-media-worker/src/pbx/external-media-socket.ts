@@ -283,18 +283,62 @@ export class ExternalMediaSocket {
     };
     this.queue.push(entry);
     this.flushQueue();
-    while (this.queue.length > MAX_QUEUED_AUDIO_FRAMES) {
+    while (this.queuedAudioFrames() > MAX_QUEUED_AUDIO_FRAMES) {
       this.invalidatePlaybackBoundary();
       if (this.ready && !this.paused) {
         // Only the readback limit held this audio. Giving up the readback
         // proof lifts the limit, so nothing is dropped here because of it.
         this.flushQueue();
       } else {
-        const evicted = this.queue.shift();
-        if (evicted) settle(evicted, false);
+        this.evictOldestQueuedAudio();
       }
     }
     if (!entry.sent) return "queued";
+  }
+
+  private queuedAudioFrames(): number {
+    let count = 0;
+    for (const entry of this.queue) {
+      if (!entry.segmentEnd) count++;
+    }
+    return count;
+  }
+
+  private evictOldestQueuedAudio(): void {
+    const size = this.optimalFrameSize;
+    const reframing = Boolean(size && this.playout && !this.playbackCapture);
+    let evictedBytes = this.frameCarry.byteLength;
+    // Any carry is strictly older than queue[0]; discard it first so an older
+    // tail can never outlive an evicted younger entry or leak past a boundary.
+    if (evictedBytes) this.discardCarry();
+    // Dropping a leading boundary resets alignment for the following segment.
+    while (this.queue[0]?.segmentEnd) {
+      this.queue.shift();
+      evictedBytes = 0;
+    }
+    const evicted = this.queue.shift();
+    if (!evicted) return;
+    evictedBytes += evicted.chunk.byteLength;
+    settle(evicted, false);
+    // On a reframing leg, if eviction removed part of a split frame, drop the
+    // remainder of that same partial frame (without crossing a segment boundary
+    // or evicting the newest entry) so surviving entries stay frame-aligned.
+    if (reframing && size && evictedBytes % size !== 0) {
+      while (this.queue.length > 1) {
+        const next = this.queue[0];
+        if (!next || next.segmentEnd) break;
+        const remainder = size - (evictedBytes % size);
+        if (next.chunk.byteLength > remainder) break;
+        this.queue.shift();
+        evictedBytes += next.chunk.byteLength;
+        settle(next, false);
+        if (evictedBytes % size === 0) break;
+      }
+    }
+    // Never leave a leading segmentEnd marker with no carry ahead of it.
+    while (this.queue[0]?.segmentEnd) {
+      this.queue.shift();
+    }
   }
 
   /**
@@ -317,10 +361,10 @@ export class ExternalMediaSocket {
       !this.queue.length && !this.pendingBoundary && !this.playbackCapture?.sentAudio;
     this.invalidatePlaybackBoundary();
     const discarded = this.queue.splice(0, this.queue.length);
-    for (const entry of discarded) settle(entry, false);
     // The old tail must never reach the next response, even when the wire
     // command below fails, so it goes before anything can throw.
     this.discardCarry();
+    for (const entry of discarded) settle(entry, false);
     if (this.closed) {
       throw new Error(
         "pbx_media_flush_failed: ExternalMediaSocket is already closed.",
@@ -378,22 +422,69 @@ export class ExternalMediaSocket {
     this.startPairedPlayout(saved.format, saved.current);
   }
 
+  /** Returns the active carrier frame size and the number of speech bytes
+   * currently pending in the active segment's partial frame when this leg
+   * re-frames outbound speech into fixed carrier frames. Returns undefined
+   * when this leg forwards chunks as-is. */
+  getReframingState(): { frameSize: number; pendingTailBytes: number } | undefined {
+    const size = this.optimalFrameSize;
+    if (this.closed || !size || !this.playout || this.playbackCapture) {
+      return undefined;
+    }
+    let lastComplete = -1;
+    for (let i = this.queue.length - 1; i >= 0; i--) {
+      if (this.queue[i]?.segmentEnd === "complete") {
+        lastComplete = i;
+        break;
+      }
+    }
+    let pending = lastComplete === -1 ? this.frameCarry.byteLength : 0;
+    for (let i = lastComplete + 1; i < this.queue.length; i++) {
+      const entry = this.queue[i];
+      if (entry) pending += entry.chunk.byteLength;
+    }
+    return { frameSize: size, pendingTailBytes: pending % size };
+  }
+
   /** Marks the end of one response's audio. `complete` finishes a trailing
    * partial frame with idle samples so the heard speech is on the wire and
    * settles as sent; `discard` (cancelled response) drops the tail and
    * reports it as never sent, so it cannot join the next response. */
   endAudioSegment(mode: "complete" | "discard"): void {
-    if (this.closed || (this.playbackCapture && !this.frameCarry.length)) return;
-    // Audio still queued (XOFF, before MEDIA_START) belongs to the segment
-    // too, so the end waits behind it in order.
-    if (
-      this.queue.length ||
-      (mode === "complete" && (this.paused || !this.ready))
-    ) {
-      this.queue.push({ chunk: new Uint8Array(0), sent: false, segmentEnd: mode });
+    if (this.closed) return;
+    if (this.playbackCapture) {
+      this.discardCarry();
       return;
     }
-    this.endAudioSegmentNow(mode);
+    if (mode === "discard") {
+      let lastComplete = -1;
+      for (let i = this.queue.length - 1; i >= 0; i--) {
+        if (this.queue[i]?.segmentEnd === "complete") {
+          lastComplete = i;
+          break;
+        }
+      }
+      if (lastComplete === -1) {
+        this.discardCarry();
+        const discarded = this.queue.splice(0, this.queue.length);
+        for (const entry of discarded) settle(entry, false);
+      } else {
+        const discarded = this.queue.splice(lastComplete + 1);
+        for (const entry of discarded) settle(entry, false);
+      }
+      return;
+    }
+    if (this.queue.length || this.paused || !this.ready) {
+      if (!this.queue.length && !this.frameCarry.length) return;
+      if (this.queue[this.queue.length - 1]?.segmentEnd === "complete") return;
+      this.queue.push({
+        chunk: new Uint8Array(0),
+        sent: false,
+        segmentEnd: "complete",
+      });
+      return;
+    }
+    this.endAudioSegmentNow("complete");
   }
 
   private endAudioSegmentNow(mode: "complete" | "discard"): void {
@@ -424,6 +515,7 @@ export class ExternalMediaSocket {
     if (!this.playout) return;
     clearInterval(this.playout.timer);
     delete this.playout;
+    this.discardCarry();
   }
 
   private refillPairedPlayout(): void {

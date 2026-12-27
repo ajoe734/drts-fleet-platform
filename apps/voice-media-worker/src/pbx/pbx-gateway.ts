@@ -614,7 +614,16 @@ export class PbxGateway extends EventEmitter {
    * (`discard`), so a partial trailing frame cannot join the next one. */
   endAudioSegment(sessionId: string, mode: "complete" | "discard"): void {
     const connectionId = this.sessionToConnection.get(sessionId);
-    this.mediaSockets.get(connectionId ?? "")?.endAudioSegment(mode);
+    if (!connectionId || this.carrierHandoff.has(connectionId)) return;
+    this.mediaSockets.get(connectionId)?.endAudioSegment(mode);
+  }
+
+  getOutboundFrameLayout(
+    sessionId: string,
+  ): { frameSize: number; pendingTailBytes: number } | undefined {
+    const connectionId = this.sessionToConnection.get(sessionId);
+    if (!connectionId || this.carrierHandoff.has(connectionId)) return undefined;
+    return this.mediaSockets.get(connectionId)?.getReframingState();
   }
 
   private hasLocalHandoffRelay(connectionId: string): boolean {
