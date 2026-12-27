@@ -1,4 +1,7 @@
-import type { PublicInfoVersionRecord } from "@drts/contracts";
+import type {
+  PlacardVersionRecord,
+  PublicInfoVersionRecord,
+} from "@drts/contracts";
 import type { BootstrapRequestIdentity } from "../../../apps/api/src/common/auth";
 import type { DatabaseService } from "../../../apps/api/src/common/db";
 import { AuditNotificationService } from "../../../apps/api/src/modules/audit-notification/audit-notification.service";
@@ -34,6 +37,7 @@ export const fields = {
 // Each connection owns a staged map; readers outside it see committed rows.
 export class PublicInfoSqlWire {
   readonly records = new Map<string, PublicInfoVersionRecord>();
+  readonly placards = new Map<string, PlacardVersionRecord>();
   readonly statements: string[] = [];
   writes = 0;
   failWrite = 0;
@@ -130,11 +134,22 @@ export class PublicInfoSqlWire {
         : [...rows.values()];
       return { rows: selected.map((row) => ({ record: clone(row) })) };
     }
+    if (text.startsWith("SELECT record FROM admin.phase1_placard_versions")) {
+      const selected = [...this.placards.values()].filter(
+        (row) => !values.length || row.placardVersionId === values[0],
+      );
+      return {
+        rows: selected.reverse().map((record) => ({ record: { ...record } })),
+      };
+    }
+    if (text.startsWith("INSERT INTO admin.phase1_placard_versions")) {
+      const record = JSON.parse(String(values[5])) as PlacardVersionRecord;
+      this.placards.set(record.placardVersionId, record);
+      return { rows: [], rowCount: 1 };
+    }
     if (/^(SET LOCAL|LOCK TABLE)/.test(text)) return { rows: [] };
-    // Existing module hydration also reads/seeds unrelated adapters/placards.
-    if (
-      /phase1_(platform_tenants|placard_versions|platform_adapters)/.test(text)
-    )
+    // Existing module hydration also reads/seeds unrelated adapters.
+    if (/phase1_(platform_tenants|platform_adapters)/.test(text))
       return { rows: [] };
     throw new Error(`Unsupported controlled SQL: ${text}`);
   }
