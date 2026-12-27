@@ -631,12 +631,35 @@ describe.skipIf(!connectionString)(
       async (_, end, offer) => {
         const { c, id, proposalRef, task } = await hearMeter();
         await end();
+        const failed = offer === NOT_SOLD;
+        const failure = {
+          effect: "create_booking",
+          error_code: "CAPABILITY_UNAVAILABLE",
+          receipt_status: "failed",
+        };
         expect(await c.answer(proposalRef, id, "confirm")).toMatchObject({
           outcome: "rejected",
           ...offer,
-          data: { revalidation_required: true, task_ref: task },
+          data: failed
+            ? failure
+            : { revalidation_required: true, task_ref: task },
         });
         expect(await stateOf(c, id)).toEqual(RETIRED);
+        // The request itself has failed only when the taxi is no longer sold.
+        const { rows } = await h.read().query(
+          `SELECT i.status, (SELECT jsonb_agg(e.public_projection)
+              FROM voice.application_event e
+             WHERE e.voice_session_id = i.voice_session_id
+               AND e.operation_ref = i.operation_ref) AS events
+             FROM voice.intent i JOIN voice.proposal p USING (intent_id)
+            WHERE p.proposal_ref = $1`,
+          [proposalRef],
+        );
+        expect(rows).toMatchObject([
+          failed
+            ? { status: "failed", events: [failure] }
+            : { status: expect.not.stringMatching("failed"), events: null },
+        ]);
         await expectUnusable(c, proposalRef);
       },
     );

@@ -733,26 +733,31 @@ function parseSealedEventPayload(raw: unknown): SealedEventPayload | null {
   };
 }
 
-/** Why a summary that promised the meter can no longer be used. */
-const FARE_REFUSAL: Record<
-  "other" | "withdrawn",
-  {
-    errorCode: VoiceToolErrorCode;
-    message: string;
-    suggestedNextActions: VoiceAgentToolCall["name"][];
-  }
-> = {
+/** Why a summary that promised the meter can no longer be used. A new price
+ * needs a new summary. A service that is no longer sold needs a person. */
+const FARE_REFUSAL = {
   other: {
     errorCode: "PROPOSAL_EXPIRED",
     message: "計費方式已變動，未建立訂單。請重新準備並確認。",
     suggestedNextActions: ["prepare_booking"],
+    revalidate: true,
   },
   withdrawn: {
     errorCode: "CAPABILITY_UNAVAILABLE",
     message: "這項叫車服務已停止提供，未建立訂單。請轉人工協助。",
     suggestedNextActions: ["request_handoff"],
+    qualificationRejected: true,
   },
-};
+} satisfies Record<
+  string,
+  {
+    errorCode: VoiceToolErrorCode;
+    message: string;
+    suggestedNextActions: VoiceAgentToolCall["name"][];
+    revalidate?: true;
+    qualificationRejected?: true;
+  }
+>;
 
 class ConfirmedEffectRejectedError extends Error {
   readonly errorCode: VoiceToolErrorCode;
@@ -6769,67 +6774,65 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             tx,
           );
           if (!effectOutcome.ok) {
-            // Qualification failed before any mutation. Keep the consumed
-            // answer and record the failure in the same transaction. A thrown
-            // persistence error still rolls back the entire confirmation.
+            // Nothing was written for the order in either case below, so commit
+            // instead of rolling back. A thrown persistence error still rolls
+            // back the entire confirmation.
             if (
-              proposal.effect === "change_booking" &&
-              effectOutcome.qualificationRejected
+              effectOutcome.qualificationRejected ||
+              effectOutcome.revalidate
             ) {
-              await repo.bindIntentResource(
-                { intentId: proposal.intentId, status: "failed" },
-                tx,
-              );
-              const data = {
-                effect: proposal.effect,
-                operation_ref: proposal.operationRef,
-                error_code: effectOutcome.errorCode,
-                receipt_status: "failed",
+              let data: Record<string, unknown> = {
+                revalidation_required: true,
+                task_ref: proposal.taskRef,
               };
-              await repo.appendApplicationEvent(
-                {
-                  eventRef: `evt_${randomUUID().slice(0, 12)}`,
-                  voiceSessionId: proposal.voiceSessionId,
-                  taskRef: proposal.taskRef,
-                  operationRef: proposal.operationRef,
-                  resourceVersion: "1",
-                  causationRef: corr,
-                  eventType: "change_booking_failed",
-                  publicProjection: data,
-                  occurredAt: new Date().toISOString(),
-                },
-                tx,
-              );
+              if (effectOutcome.qualificationRejected) {
+                // Record the failure together with the consumed answer.
+                await repo.bindIntentResource(
+                  { intentId: proposal.intentId, status: "failed" },
+                  tx,
+                );
+                data = {
+                  effect: proposal.effect,
+                  operation_ref: proposal.operationRef,
+                  error_code: effectOutcome.errorCode,
+                  receipt_status: "failed",
+                };
+                await repo.appendApplicationEvent(
+                  {
+                    eventRef: `evt_${randomUUID().slice(0, 12)}`,
+                    voiceSessionId: proposal.voiceSessionId,
+                    taskRef: proposal.taskRef,
+                    operationRef: proposal.operationRef,
+                    resourceVersion: "1",
+                    causationRef: corr,
+                    eventType: `${proposal.effect}_failed`,
+                    publicProjection: data,
+                    occurredAt: new Date().toISOString(),
+                  },
+                  tx,
+                );
+              }
+              // The summary of a new booking is no longer true. Retire exactly
+              // this proposal and the answer it just consumed, which already
+              // left the active slot. Only `revalidate` keeps the task open for
+              // a corrected summary in the same call.
+              if (proposal.effect === "create_booking") {
+                await repo.updateProposalStatus(
+                  proposal.proposalId,
+                  "invalidated",
+                  tx,
+                );
+                await tx.query(
+                  "UPDATE voice.confirmation SET state = 'invalidated' WHERE confirmation_id = $1",
+                  [confirmationId],
+                );
+                await tx.query(
+                  `UPDATE voice.session SET confirmation_state = 'invalidated'
+                   WHERE voice_session_id = $1 AND active_confirmation_id IS NULL`,
+                  [proposal.voiceSessionId],
+                );
+              }
               onConfirmedResult = { ...effectOutcome, data };
-              return onConfirmedResult;
-            }
-            // The trip still stands, but its summary is no longer true. Nothing
-            // was written for the order, so commit instead of rolling back:
-            // together with the refusal, retire exactly this proposal and the
-            // answer it just consumed, which already left the active slot.
-            // The task stays open for a corrected summary in the same call.
-            if (effectOutcome.revalidate) {
-              await repo.updateProposalStatus(
-                proposal.proposalId,
-                "invalidated",
-                tx,
-              );
-              await tx.query(
-                "UPDATE voice.confirmation SET state = 'invalidated' WHERE confirmation_id = $1",
-                [confirmationId],
-              );
-              await tx.query(
-                `UPDATE voice.session SET confirmation_state = 'invalidated'
-                 WHERE voice_session_id = $1 AND active_confirmation_id IS NULL`,
-                [proposal.voiceSessionId],
-              );
-              onConfirmedResult = {
-                ...effectOutcome,
-                data: {
-                  revalidation_required: true,
-                  task_ref: proposal.taskRef,
-                },
-              };
               return onConfirmedResult;
             }
             if (!binding) throw new ConfirmedEffectRejectedError(effectOutcome);
@@ -7276,7 +7279,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           (err.code === "VOICE_PRODUCT_HANDOFF_REQUIRED" ||
             err.code === "MULTI_TAXI_SERVICE_PRODUCT_NOT_ALLOWED")
         )
-          return { ok: false, ...FARE_REFUSAL.withdrawn, revalidate: true };
+          return { ok: false, ...FARE_REFUSAL.withdrawn };
         const mapped = this.mapQualificationError(err);
         if (mapped) return mapped;
         throw err;
@@ -7434,7 +7437,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           qualification.serviceProductCode,
         );
       if (basis && basis !== "meter")
-        return { ok: false, ...FARE_REFUSAL[basis], revalidate: true };
+        return { ok: false, ...FARE_REFUSAL[basis] };
       if (
         rebook &&
         (!this.stillQualified(qualifyResult) ||
