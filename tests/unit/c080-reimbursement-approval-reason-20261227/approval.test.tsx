@@ -7,8 +7,8 @@ import {
   cleanup,
   fireEvent,
   render,
-  screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import * as sdk from "@drts/api-client";
@@ -79,9 +79,13 @@ async function createBatch() {
 }
 
 const reason = "原始補貼與訂單已核對";
-const reasonBox = () => screen.findByLabelText<HTMLTextAreaElement>("核准原因");
-const approve = () =>
-  screen.getByRole<HTMLButtonElement>("button", { name: "核准" });
+async function openBatch() {
+  const page = render(<Detail />);
+  const view = within(page.container);
+  const box = await view.findByLabelText<HTMLTextAreaElement>("核准原因");
+  const button = view.getByRole<HTMLButtonElement>("button", { name: "核准" });
+  return { page, view, box, button };
+}
 
 it.each(["lost response", "edited retry", "already approved"])(
   "retains the first reason across a remount after %s",
@@ -114,8 +118,7 @@ it.each(["lost response", "edited retry", "already approved"])(
       return wire(reply);
     });
 
-    const page = render(<Detail />);
-    const box = await reasonBox();
+    const { page, view, box, button } = await openBatch();
     fireEvent.change(box, { target: { value: "  " + draft + "  " } });
     if (mode === "already approved") {
       await service.approveReimbursementBatch(batchId, {
@@ -123,7 +126,6 @@ it.each(["lost response", "edited retry", "already approved"])(
         approvalReason: reason,
       });
     }
-    const button = approve();
     fireEvent.click(button);
     await waitFor(() => expect(posts).toHaveLength(1));
     expect(posts[0]!.key).toBeTruthy();
@@ -136,7 +138,7 @@ it.each(["lost response", "edited retry", "already approved"])(
       }
       fireEvent.click(button);
     }
-    await screen.findByText("已記錄核准原因：" + reason);
+    await view.findByText("已記錄核准原因：" + reason);
     expect(posts).toHaveLength(mode === "already approved" ? 1 : 2);
     if (mode === "lost response") expect(posts[1]).toEqual(posts[0]);
     if (mode === "edited retry") {
@@ -167,12 +169,13 @@ it.each(["lost response", "edited retry", "already approved"])(
       approvedAt: saved.approvedAt,
     });
     page.unmount();
-    render(<Detail />);
-    const stored = await reasonBox();
-    expect(stored.readOnly).toBe(true);
-    expect(stored.value).toBe(reason);
-    expect(approve().disabled).toBe(true);
+    const reopened = await openBatch();
+    expect(reopened.box.readOnly).toBe(true);
+    expect(reopened.box.value).toBe(reason);
+    expect(reopened.button.disabled).toBe(true);
   },
+  // Includes the real statement PDF renderer and two full detail page mounts.
+  20_000,
 );
 
 it("binds the retry key to the trimmed reason and preserves the original on a new key", async () => {
