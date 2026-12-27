@@ -7104,3 +7104,736 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R4 counterexample re
     });
   });
 });
+
+describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R5 counterexample regressions", () => {
+  let call: Call | undefined;
+  beforeEach(() => {
+    call = undefined;
+    useCallClock();
+  });
+  afterEach(() => {
+    call?.close();
+    call = undefined;
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  const makeR5BookingApi = (opts?: {
+    presentTtlMs?: number;
+    onPresent?: (
+      count: number,
+      signal: AbortSignal | undefined,
+    ) => Promise<void> | void;
+  }) => {
+    const backend = fakeApi();
+    let prepSeq = 0;
+    let presentSeq = 0;
+    let snapSeq = 0;
+    let activeProposalRef: string | undefined;
+    const proposalExpiryMs = new Map<string, number>();
+    const retiredProposals = new Set<string>();
+    let latestSnapshot: Record<string, unknown> | undefined;
+    const origGetRestoration = backend.api.getDialogueSnapshotRestoration;
+    backend.api.getDialogueSnapshotRestoration = async (...args) => {
+      const res = await origGetRestoration(...args);
+      if (!latestSnapshot && res.snapshot) {
+        latestSnapshot = res.snapshot as unknown as Record<string, unknown>;
+      }
+      return {
+        session: res.session,
+        snapshot: (latestSnapshot ?? res.snapshot) as typeof res.snapshot,
+      };
+    };
+    backend.api.persistDialogueSnapshot = async (_sid, _token, input) => {
+      latestSnapshot = {
+        voiceSessionId: "silent-session",
+        snapshotId: `snap_${++snapSeq}`,
+        sessionVersion: input.expectedSessionVersion,
+        inputEpoch: input.inputEpoch,
+        mediaEpoch: input.mediaEpoch,
+        turnId: input.turnId,
+        createdAt: new Date().toISOString(),
+        retentionExpiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+        content: input.content,
+      };
+      return { snapshot: latestSnapshot, deduped: false };
+    };
+    const origExecute = backend.api.executeToolCall;
+    backend.api.executeToolCall = async (sid, token, request, signal) => {
+      const { toolCall, trustedContext } = request;
+      if (toolCall.name === "prepare_booking") {
+        const count = ++prepSeq;
+        if (activeProposalRef) retiredProposals.add(activeProposalRef);
+        activeProposalRef = `prop_prep_${count}`;
+        backend.calls.push({
+          at: Date.now(),
+          toolCall,
+          context: trustedContext,
+        });
+        return {
+          tool: "prepare_booking",
+          outcome: "ok",
+          correlation_ref: trustedContext.executionRef,
+          data: {
+            task_ref: "task_1",
+            operation_ref: "op_book_1",
+            proposal_ref: activeProposalRef,
+            effect: "create_booking",
+          },
+        };
+      }
+      if (toolCall.name === "present_confirmation") {
+        await opts?.onPresent?.(++presentSeq, signal);
+        signal?.throwIfAborted();
+      }
+      const expiresAt =
+        "proposal_ref" in toolCall.args
+          ? proposalExpiryMs.get(toolCall.args.proposal_ref)
+          : undefined;
+      const isExpired = expiresAt !== undefined && Date.now() >= expiresAt;
+      if (
+        (toolCall.name === "present_confirmation" ||
+          toolCall.name === "respond_to_confirmation") &&
+        (retiredProposals.has(toolCall.args.proposal_ref) || isExpired)
+      ) {
+        backend.calls.push({
+          at: Date.now(),
+          toolCall,
+          context: trustedContext,
+        });
+        return {
+          tool: toolCall.name,
+          outcome: "rejected",
+          error_code: "PROPOSAL_EXPIRED",
+          error_message:
+            "Proposal expired or was superseded; re-prepare before confirming.",
+          data: {
+            proposal_ref: toolCall.args.proposal_ref,
+            revalidation_required: true,
+          },
+          correlation_ref: trustedContext.executionRef,
+        };
+      }
+      const res = await origExecute(sid, token, request, signal);
+      if (
+        toolCall.name === "present_confirmation" &&
+        res.outcome === "ok" &&
+        opts?.presentTtlMs !== undefined
+      ) {
+        const exp = Date.now() + opts.presentTtlMs;
+        proposalExpiryMs.set(toolCall.args.proposal_ref, exp);
+        return {
+          ...res,
+          data: {
+            ...res.data,
+            expires_at: new Date(exp).toISOString(),
+          },
+        };
+      }
+      return res;
+    };
+    return backend;
+  };
+
+  const startR5Call = async (
+    recovery: boolean,
+    opts?: {
+      presentTtlMs?: number;
+      onPresent?: (
+        count: number,
+        signal: AbortSignal | undefined,
+      ) => Promise<void> | void;
+      synthesize?: (text: string, count: number) => Promise<Uint8Array>;
+    },
+  ) => {
+    const backend = makeR5BookingApi({
+      presentTtlMs: opts?.presentTtlMs,
+      onPresent: opts?.onPresent,
+    });
+    call = await startCall(backend.api, {
+      recovery,
+      proposalRef: "prop_prep_1",
+      synthesize: opts?.synthesize ?? (async () => speechWav(2_000)),
+    });
+    call.model = "mute";
+    const activeCall = call;
+    const prepare = async (passengerCount: number) => {
+      activeCall.tool("prepare_booking", {
+        task_ref: "task_1",
+        pickup_location_ref: "loc-1",
+        dropoff_location_ref: "loc-2",
+        timing: { mode: "on_demand" },
+        passenger_count: passengerCount,
+      });
+      await activeCall.caller(200);
+    };
+    const speakTurn = async () => {
+      await activeCall.caller(300, 2_000);
+      await activeCall.caller(400);
+    };
+    const presents = () =>
+      backend.calls
+        .filter((c) => c.toolCall.name === "present_confirmation")
+        .map(
+          (c) =>
+            c.toolCall.name === "present_confirmation" &&
+            c.toolCall.args.proposal_ref,
+        );
+    const confirmWith = async (proposalRef: string) => {
+      const w = (await activeCall.answer())!;
+      expect(w).toBeDefined();
+      w.message(judged("confirm", proposalRef));
+      w.message(heard("我確認送出。", true));
+      w.message(turnComplete);
+      await activeCall.caller(1_000);
+      return w;
+    };
+    return {
+      backend,
+      activeCall,
+      prepare,
+      speakTurn,
+      presents,
+      confirmWith,
+      startedAt: Date.now() - activeCall.now,
+    };
+  };
+
+  describe("1. quoted and interrupted consent phrases must be unclear with zero effects after retry", () => {
+    it.each([
+      "我確認——",
+      "我確認送出——",
+      "「我確認送出」",
+      "“我確認送出”",
+      '"我確認送出"',
+      "（我確認送出）",
+      "我確認送出。。。",
+      "我不確定",
+      "我確認送出嗎？",
+    ])("lowers %s to unclear with zero effects after retry", async (transcript) => {
+      const backend = fakeApi();
+      let summaryCount = 0;
+      call = await startCall(backend.api, {
+        synthesize: async (text) => {
+          if (text === "系統摘要" && ++summaryCount === 1) {
+            throw new Error("tts failed");
+          }
+          return speechWav(2_000);
+        },
+      });
+      call.model = "mute";
+      call.present();
+      await call.caller(2_600);
+      const w = (await call.answer())!;
+      expect(w).toBeDefined();
+      call.present();
+      call.tool("respond_to_confirmation", {
+        proposal_ref: GUARD_PROPOSAL,
+        decision: "confirm",
+      });
+      await call.caller(100);
+      call.judge(w, "confirm", transcript);
+      await call.caller(1_000);
+
+      expect(backend.state.effects).toBe(0);
+      const responses = backend.calls.filter(
+        (c) => c.toolCall.name === "respond_to_confirmation",
+      );
+      expect(responses.length).toBeGreaterThanOrEqual(1);
+      expect(
+        responses.every(
+          (c) =>
+            c.toolCall.name === "respond_to_confirmation" &&
+            c.toolCall.args.decision === "unclear",
+        ),
+      ).toBe(true);
+    });
+
+    it("commits normal period explicit consent once using conf_2 evidence", async () => {
+      const backend = fakeApi();
+      let summaryCount = 0;
+      call = await startCall(backend.api, {
+        synthesize: async (text) => {
+          if (text === "系統摘要" && ++summaryCount === 1) {
+            throw new Error("tts failed");
+          }
+          return speechWav(2_000);
+        },
+      });
+      call.model = "mute";
+      call.present();
+      await call.caller(2_600);
+      const w = (await call.answer())!;
+      expect(w).toBeDefined();
+      call.present();
+      call.tool("respond_to_confirmation", {
+        proposal_ref: GUARD_PROPOSAL,
+        decision: "confirm",
+      });
+      await call.caller(100);
+      call.judge(w, "confirm", "我確認送出。");
+      await call.caller(1_000);
+
+      expect(backend.state.effects).toBe(1);
+      const confirms = backend.calls.filter(
+        (c) =>
+          c.toolCall.name === "respond_to_confirmation" &&
+          c.toolCall.args.decision === "confirm",
+      );
+      expect(confirms).toHaveLength(1);
+      expect(confirms[0]?.context.confirmationUtterance?.confirmationId).toBe(
+        "conf_2",
+      );
+    });
+  });
+
+  describe("2. re-presenting same proposal after normal reject keeps pending, dedup, and barge-in cancellation", () => {
+    it.each([false, true])(
+      "plays at most once for same-batch dual present(A) after isolated reject (recovery=%s)",
+      async (recovery) => {
+        const { backend, activeCall, prepare, speakTurn, presents, confirmWith } =
+          await startR5Call(recovery);
+        await prepare(1);
+        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        await activeCall.caller(2_500);
+        const w = (await activeCall.answer())!;
+        expect(w).toBeDefined();
+        activeCall.judge(w, "reject", "不要");
+        await activeCall.caller(500);
+        await speakTurn();
+
+        activeCall.main.message({
+          toolCall: {
+            functionCalls: [
+              {
+                id: "rej_dup_1",
+                name: "present_confirmation",
+                args: { proposal_ref: "prop_prep_1" },
+              },
+              {
+                id: "rej_dup_2",
+                name: "present_confirmation",
+                args: { proposal_ref: "prop_prep_1" },
+              },
+            ],
+          },
+        });
+        activeCall.main.message(turnComplete);
+        await activeCall.caller(5_000);
+
+        expect(presents()).toEqual(["prop_prep_1", "prop_prep_1"]);
+        expect(
+          activeCall.readbacks().filter((r) => r === "completed"),
+        ).toHaveLength(2);
+        await confirmWith("prop_prep_1");
+        expect(backend.state.effects).toBe(1);
+        const confirms = backend.calls.filter(
+          (c) =>
+            c.toolCall.name === "respond_to_confirmation" &&
+            c.toolCall.args.decision === "confirm",
+        );
+        expect(confirms).toHaveLength(1);
+        expect(confirms[0]?.context.confirmationUtterance?.confirmationId).toBe(
+          "conf_2",
+        );
+      },
+    );
+
+    it.each([false, true])(
+      "dedups second present(A) while delayed re-present is in flight after main reject (recovery=%s)",
+      async (recovery) => {
+        const { backend, activeCall, prepare, speakTurn, presents } =
+          await startR5Call(recovery, {
+            onPresent: async (count) => {
+              if (count === 2) {
+                await new Promise((resolve) => setTimeout(resolve, 1_000));
+              }
+            },
+          });
+        await prepare(1);
+        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        await activeCall.caller(2_500);
+        await speakTurn();
+        activeCall.tool("respond_to_confirmation", {
+          proposal_ref: "prop_prep_1",
+          decision: "reject",
+        });
+        await activeCall.caller(500);
+        await speakTurn();
+
+        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        await activeCall.caller(800);
+        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        await activeCall.caller(5_400);
+
+        expect(presents()).toEqual(["prop_prep_1", "prop_prep_1"]);
+        expect(
+          activeCall.readbacks().filter((r) => r === "completed"),
+        ).toHaveLength(2);
+        expect(backend.state.confirmations.has("conf_3")).toBe(false);
+        expect(backend.state.confirmations.get("conf_2")).toBe(
+          "awaiting_answer",
+        );
+      },
+    );
+
+    it.each([false, true])(
+      "cancels delayed re-present on barge-in after isolated reject and does not arm conf_2 (recovery=%s)",
+      async (recovery) => {
+        const { backend, activeCall, prepare, speakTurn } = await startR5Call(
+          recovery,
+          {
+            onPresent: async (count) => {
+              if (count === 2) {
+                await new Promise((resolve) => setTimeout(resolve, 1_000));
+              }
+            },
+          },
+        );
+        await prepare(1);
+        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        await activeCall.caller(2_500);
+        const w = (await activeCall.answer())!;
+        expect(w).toBeDefined();
+        activeCall.judge(w, "reject", "不要");
+        await activeCall.caller(500);
+        await speakTurn();
+
+        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        await activeCall.caller(100);
+        await speakTurn();
+        await activeCall.caller(3_000);
+
+        expect(
+          activeCall.readbacks().filter((r) => r === "completed"),
+        ).toHaveLength(1);
+        expect(activeCall.readbacks().at(-1)).toBe("interrupted");
+        expect(await activeCall.answer()).toBeUndefined();
+        expect(backend.state.effects).toBe(0);
+      },
+    );
+
+    it.each([false, true])(
+      "control: same-batch dual present(A) without prior reject plays once (recovery=%s)",
+      async (recovery) => {
+        const { activeCall, prepare, presents } = await startR5Call(recovery);
+        await prepare(1);
+        activeCall.main.message({
+          toolCall: {
+            functionCalls: [
+              {
+                id: "ctl_dup_1",
+                name: "present_confirmation",
+                args: { proposal_ref: "prop_prep_1" },
+              },
+              {
+                id: "ctl_dup_2",
+                name: "present_confirmation",
+                args: { proposal_ref: "prop_prep_1" },
+              },
+            ],
+          },
+        });
+        activeCall.main.message(turnComplete);
+        await activeCall.caller(5_000);
+
+        expect(presents()).toEqual(["prop_prep_1"]);
+        expect(
+          activeCall.readbacks().filter((r) => r === "completed"),
+        ).toHaveLength(1);
+      },
+    );
+  });
+
+  describe("3. expired proposal A mismatched answer must not clear valid proposal B", () => {
+    it.each([false, true])(
+      "keeps valid B and re-asks when isolated confirm wrongly references expired A (recovery=%s)",
+      async (recovery) => {
+        const { backend, activeCall, prepare, speakTurn, confirmWith } =
+          await startR5Call(recovery, { presentTtlMs: 6_200 });
+        await prepare(1);
+        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        await activeCall.caller(2_500);
+        await speakTurn();
+        await prepare(2);
+        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_2" });
+        await activeCall.caller(2_500);
+        const w = (await activeCall.answer())!;
+        expect(w).toBeDefined();
+
+        w.message(judged("confirm", "prop_prep_1"));
+        w.message(heard("我確認送出。", true));
+        w.message(turnComplete);
+        await activeCall.caller(500);
+
+        expect(backend.state.effects).toBe(0);
+        expect(activeCall.spoken()).toContain("CONFIRMATION_ANSWER_DISCARDED");
+
+        activeCall.speak(1_000);
+        await activeCall.caller(1_200);
+        await confirmWith("prop_prep_2");
+        expect(backend.state.effects).toBe(1);
+        const confirms = backend.calls.filter(
+          (c) =>
+            c.toolCall.name === "respond_to_confirmation" &&
+            c.toolCall.args.decision === "confirm",
+        );
+        expect(confirms).toHaveLength(1);
+        expect(confirms[0]?.context.confirmationUtterance?.confirmationId).toBe(
+          "conf_2",
+        );
+      },
+    );
+
+    it.each([false, true])(
+      "control: mismatched isolated confirm for unknown prop_other keeps valid B (recovery=%s)",
+      async (recovery) => {
+        const { backend, activeCall, prepare, speakTurn, confirmWith } =
+          await startR5Call(recovery, { presentTtlMs: 6_200 });
+        await prepare(1);
+        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        await activeCall.caller(2_500);
+        await speakTurn();
+        await prepare(2);
+        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_2" });
+        await activeCall.caller(2_500);
+        const w = (await activeCall.answer())!;
+        expect(w).toBeDefined();
+
+        w.message(judged("confirm", "prop_other"));
+        w.message(heard("我確認送出。", true));
+        w.message(turnComplete);
+        await activeCall.caller(500);
+
+        expect(backend.state.effects).toBe(0);
+        expect(activeCall.spoken()).toContain("CONFIRMATION_ANSWER_DISCARDED");
+
+        activeCall.speak(1_000);
+        await activeCall.caller(1_200);
+        await confirmWith("prop_prep_2");
+        expect(backend.state.effects).toBe(1);
+      },
+    );
+
+    it.each([false, true])(
+      "keeps valid B on mismatched isolated reject(expired A) and main reject(expired A) (recovery=%s)",
+      async (recovery) => {
+        const { backend, activeCall, prepare, speakTurn, confirmWith } =
+          await startR5Call(recovery, { presentTtlMs: 6_200 });
+        await prepare(1);
+        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        await activeCall.caller(2_500);
+        await speakTurn();
+        await prepare(2);
+        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_2" });
+        await activeCall.caller(2_500);
+        const w = (await activeCall.answer())!;
+        expect(w).toBeDefined();
+
+        w.message(judged("reject", "prop_prep_1"));
+        w.message(heard("不要", true));
+        w.message(turnComplete);
+        await activeCall.caller(500);
+
+        expect(backend.state.effects).toBe(0);
+        expect(activeCall.spoken()).toContain("CONFIRMATION_ANSWER_DISCARDED");
+
+        activeCall.tool("respond_to_confirmation", {
+          proposal_ref: "prop_prep_1",
+          decision: "reject",
+        });
+        await activeCall.caller(300);
+        expect(backend.state.effects).toBe(0);
+
+        activeCall.speak(1_000);
+        await activeCall.caller(1_200);
+        await confirmWith("prop_prep_2");
+        expect(backend.state.effects).toBe(1);
+      },
+    );
+
+    it.each([
+      { order: "A-then-B" as const, recovery: false },
+      { order: "A-then-B" as const, recovery: true },
+      { order: "B-then-A" as const, recovery: false },
+      { order: "B-then-A" as const, recovery: true },
+    ])(
+      "handles interleaved batch [$order] after content change without clearing valid B (recovery=$recovery)",
+      async ({ order, recovery }) => {
+        const { backend, activeCall, prepare, speakTurn, presents, confirmWith } =
+          await startR5Call(recovery, { presentTtlMs: 6_200 });
+        await prepare(1);
+        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        await activeCall.caller(2_500);
+        await speakTurn();
+        await prepare(2);
+
+        const calls =
+          order === "A-then-B"
+            ? [
+                {
+                  id: "intl_1",
+                  name: "present_confirmation",
+                  args: { proposal_ref: "prop_prep_1" },
+                },
+                {
+                  id: "intl_2",
+                  name: "present_confirmation",
+                  args: { proposal_ref: "prop_prep_2" },
+                },
+              ]
+            : [
+                {
+                  id: "intl_1",
+                  name: "present_confirmation",
+                  args: { proposal_ref: "prop_prep_2" },
+                },
+                {
+                  id: "intl_2",
+                  name: "present_confirmation",
+                  args: { proposal_ref: "prop_prep_1" },
+                },
+              ];
+        activeCall.main.message({ toolCall: { functionCalls: calls } });
+        activeCall.main.message(turnComplete);
+        await activeCall.caller(2_500);
+
+        expect(presents()).toContain("prop_prep_2");
+        expect(
+          activeCall.readbacks().filter((r) => r === "completed"),
+        ).toHaveLength(2);
+        await confirmWith("prop_prep_2");
+        expect(backend.state.effects).toBe(1);
+      },
+    );
+  });
+
+  describe("4. unified silence budget reserves headroom for normal worker retry", () => {
+    const startR5RetryCall = async (opts: {
+      presentDelayMs: number;
+      secondSynthDelayMs: number;
+      hangSecond?: boolean;
+    }) => {
+      const backend = fakeApi();
+      const origExec = backend.api.executeToolCall;
+      backend.api.executeToolCall = async (sid, token, request, signal) => {
+        if (
+          request.toolCall.name === "present_confirmation" &&
+          opts.presentDelayMs > 0
+        ) {
+          await new Promise((resolve) =>
+            setTimeout(resolve, opts.presentDelayMs),
+          );
+          signal?.throwIfAborted();
+        }
+        return origExec(sid, token, request, signal);
+      };
+      let summaryAttempts = 0;
+      call = await startCall(backend.api, {
+        synthesize: async (text) => {
+          if (text !== "系統摘要") return speechWav(1_500);
+          if (++summaryAttempts === 1 || opts.hangSecond) {
+            return new Promise<never>(() => undefined);
+          }
+          if (opts.secondSynthDelayMs > 0) {
+            await new Promise((resolve) =>
+              setTimeout(resolve, opts.secondSynthDelayMs),
+            );
+          }
+          return speechWav(2_000);
+        },
+      });
+      call.model = "mute";
+      return { backend, activeCall: call, startedAt: Date.now() - call.now };
+    };
+
+    it.each([
+      // R5 counterexamples (positive remaining budget too small for retry)
+      { pre: 12_000, d: 700, s: 0 },
+      { pre: 12_500, d: 400, s: 0 },
+      { pre: 12_000, d: 300, s: 700 },
+      { pre: 12_000, d: 0, s: 1_500 },
+      // Controls
+      { pre: 12_000, d: 1_000, s: 0 },
+      { pre: 12_000, d: 1_000, s: 700 },
+      { pre: 12_000, d: 300, s: 0 },
+      { pre: 9_000, d: 300, s: 700 },
+    ])(
+      "completes retry without handoff within 23500ms first voice (pre=$pre, d=$d, s=$s)",
+      async ({ pre, d, s }) => {
+        const { backend, activeCall, startedAt } = await startR5RetryCall({
+          presentDelayMs: d,
+          secondSynthDelayMs: s,
+        });
+        await activeCall.caller(pre);
+        activeCall.present();
+        await activeCall.caller(13_500);
+
+        expect(activeCall.readbacks()).toEqual(["completed"]);
+        expect(
+          backend.calls.some((c) => c.toolCall.name === "request_handoff"),
+        ).toBe(false);
+        expect(activeCall.asterisk.voice.length).toBeGreaterThan(0);
+        const firstVoicedAt = activeCall.asterisk.voice[0]![0] - startedAt;
+        expect(firstVoicedAt).toBeLessThanOrEqual(23_500);
+        expect(activeCall.silences(0, firstVoicedAt)[0] ?? 0).toBeLessThanOrEqual(
+          23_500,
+        );
+
+        const w = (await activeCall.answer())!;
+        expect(w).toBeDefined();
+        activeCall.judge(w, "confirm", "我確認送出。");
+        await activeCall.caller(1_000);
+        expect(backend.state.effects).toBe(1);
+        const confirms = backend.calls.filter(
+          (c) =>
+            c.toolCall.name === "respond_to_confirmation" &&
+            c.toolCall.args.decision === "confirm",
+        );
+        expect(confirms).toHaveLength(1);
+        expect(confirms[0]?.context.confirmationUtterance?.confirmationId).toBe(
+          "conf_2",
+        );
+      },
+    );
+
+    it("hands over within 23500ms when second summary attempt genuinely hangs", async () => {
+      const { backend, activeCall, startedAt } = await startR5RetryCall({
+        presentDelayMs: 700,
+        secondSynthDelayMs: 0,
+        hangSecond: true,
+      });
+      await activeCall.caller(12_000);
+      activeCall.present();
+      await activeCall.caller(21_000);
+
+      expect(activeCall.readbacks()).toEqual([]);
+      expect(backend.state.mode).toBe("handoff_wait");
+      expect(
+        backend.calls.some((c) => c.toolCall.name === "request_handoff"),
+      ).toBe(true);
+      expect(activeCall.asterisk.voice.length).toBeGreaterThan(0);
+      const firstVoicedAt = activeCall.asterisk.voice[0]![0] - startedAt;
+      expect(firstVoicedAt).toBeLessThanOrEqual(23_500);
+      expect(activeCall.silences(0, firstVoicedAt)[0] ?? 0).toBeLessThanOrEqual(
+        23_500,
+      );
+    });
+
+    it("preserves normal 10s readback without handoff", async () => {
+      const backend = fakeApi();
+      call = await startCall(backend.api, {
+        synthesize: async () => speechWav(10_000),
+      });
+      call.model = "mute";
+      await call.caller(12_000);
+      call.present();
+      await call.caller(15_000);
+
+      expect(call.readbacks()).toEqual(["completed"]);
+      expect(
+        backend.calls.some((c) => c.toolCall.name === "request_handoff"),
+      ).toBe(false);
+    });
+  });
+});
