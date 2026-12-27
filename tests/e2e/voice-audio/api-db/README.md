@@ -70,6 +70,8 @@ Always pass the expected nonempty recorder ID in `close.recordingId`. The first 
 
 For a PBX drop, supply the observed carrier leg and exact `call.ended` event, including its timestamp, sequence and `session-close:<voiceSessionId>` source ID. After the bridge ACK the session service uses source `media_worker` with a null payload. During bridging, `closePbxHandoffCarrier` uses `pbx_handoff` with the session's carrier channel and leg. A null `recordingId` in the work payload is accepted only for these event shapes and only when the journal independently matches the expected session, brand, call, leg and recording. A missing field or an explicit conflicting ID fails. The verifier hashes the original payload, so silently filling in the null on replay also fails.
 
+An ordinary caller hangup without a handoff also closes the session, with one `pbx_handoff` event of the same shape, but queues no recording work. Pass `recorderClose` when a recorder ran: the recorder's own closure and its completed job are then required. Pass `unrecordedClose` when none ran: a finalization job or a recording closure fails.
+
 The verifier reads the full session journal through `VoiceBookingRepository.readRecordingContinuation`. Once observed, a closure must stay identical. A conflicting scope, duplicate closure, mixed payload or change of producer fails. Keep payloads, manifest references and raw identifiers out of logs.
 
 ### Recording completion during replay

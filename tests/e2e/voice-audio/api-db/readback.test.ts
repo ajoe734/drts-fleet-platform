@@ -184,7 +184,7 @@ describe("hangup readback (offline PG row boundary)", () => {
       call = bound,
       closed = { close } as Pick<
         Parameters<typeof readHangup>[3],
-        "close" | "recorderClose"
+        "close" | "recorderClose" | "unrecordedClose"
       >,
     } = {},
   ) {
@@ -201,7 +201,15 @@ describe("hangup readback (offline PG row boundary)", () => {
     const query = vi
       .fn()
       .mockResolvedValueOnce({ rows: events })
-      .mockResolvedValueOnce({ rows: items })
+      // Work of the callcenter names no session. Only its key finds it.
+      .mockImplementationOnce(async (sql: string, params: unknown[]) => ({
+        rows: items.filter(
+          (item) =>
+            (item as { voice_session_id?: null }).voice_session_id !== null ||
+            (sql.includes("'finalize_recording:call:' || $2") &&
+              params[1] === session.callId),
+        ),
+      }))
       .mockResolvedValueOnce({ rows: [link] })
       .mockResolvedValueOnce({ rows: [link] })
       .mockResolvedValueOnce({ rows: journal.map((payload) => ({ payload })) })
@@ -273,6 +281,19 @@ describe("hangup readback (offline PG row boundary)", () => {
       ],
     },
     {
+      fault: "a second one from the callcenter",
+      rows: [
+        setup,
+        work,
+        {
+          ...work,
+          work_id: "work-2",
+          voice_session_id: null,
+          dedupe_key: "finalize_recording:call:call",
+        },
+      ],
+    },
+    {
       fault: "other key",
       rows: [setup, { ...work, dedupe_key: "another-key" }],
     },
@@ -329,11 +350,35 @@ describe("hangup readback (offline PG row boundary)", () => {
     },
   );
   describe("ordinary caller hangup", () => {
-    const observed = {
+    const open = {
       ...session,
       dialogState: "awaiting_dispatch",
       mediaState: "active",
     };
+    // The one event that the API writes for a hangup without a handoff.
+    const ended = {
+      ...event,
+      source: "pbx_handoff",
+      source_event_id: "session-close:session",
+      payload: {
+        carrierChannelId: session.providerCallId,
+        carrierLegId: "leg",
+      },
+    };
+    const wrongEvents: [string, unknown[]][] = [
+      ["no close event", []],
+      ["two close events", [ended, { ...ended, event_id: "close-2" }]],
+      ["another producer", [{ ...ended, source: "media_worker" }]],
+      ["another source ID", [{ ...ended, source_event_id: "source-1" }]],
+      ["another kind of event", [{ ...ended, event_type: "session.closed" }]],
+      ["another ended leg", [{ ...ended, leg_id: "other" }]],
+      ["another account", [{ ...ended, provider_account_id: "other" }]],
+      [
+        "another channel",
+        [{ ...ended, payload: { ...ended.payload, carrierChannelId: "x" } }],
+      ],
+      ["an empty payload", [{ ...ended, payload: null }]],
+    ];
     const recorderClose: {
       voiceSessionId: string;
       pbxCarrierLegId: string;
@@ -351,20 +396,20 @@ describe("hangup readback (offline PG row boundary)", () => {
     const after = (
       change: Partial<typeof recorderClose> = {},
       {
-        events = [] as unknown[],
+        events = [ended] as unknown[],
         items = [setup, finished] as unknown[],
         journal = [closure] as unknown[],
-        state = observed,
+        state = session,
       } = {},
     ) =>
       read(events, items, journal, {
         observed: state,
         closed: { recorderClose: { ...recorderClose, ...change } },
       });
-    it("accepts the recorder's own completed closure of an open session", async () => {
+    it("accepts a closed session whose recording only the recorder finished", async () => {
       await expect(after()).resolves.toMatchObject({
-        eventId: null,
-        sourceEventId: null,
+        eventId: "close-1",
+        sourceEventId: "session-close:session",
         workId: finished.work_id,
         closureSha256: computePayloadHash(closure),
         completion: { attemptId: "audit" },
@@ -377,9 +422,12 @@ describe("hangup readback (offline PG row boundary)", () => {
       ["another leg", { pbxCarrierLegId: "other" }],
       ["another session", { voiceSessionId: "other" }],
     ])("rejects %s than the source captured", async (_, change) => {
-      await expect(after(change)).rejects.toThrow(/closure/);
+      await expect(after(change)).rejects.toThrow(/closure|close event/);
     });
-    it("rejects a missing or unfinished recording, a duplicate and a closed session", async () => {
+    it.each(wrongEvents)("rejects %s", async (_, events) => {
+      await expect(after({}, { events })).rejects.toThrow("close event");
+    });
+    it("rejects a missing or unfinished recording, a duplicate and an open session", async () => {
       for (const change of [
         { journal: [] },
         { items: [setup] },
@@ -387,15 +435,89 @@ describe("hangup readback (offline PG row boundary)", () => {
         { items: [setup, { ...finished, status: "failed" }] },
         { items: [setup, finished, { ...finished, work_id: "work-2" }] },
         { items: [setup, { ...finished, payload_ref: work.payload_ref }] },
-        { events: [event] },
-        { state: session },
+        { state: open },
+        { state: { ...session, mediaState: "active" } },
+        { state: open, events: [] },
       ])
         await expect(after({}, change)).rejects.toThrow();
     });
+
+    const unrecordedClose: {
+      voiceSessionId: string;
+      pbxCarrierLegId: string;
+    } = {
+      voiceSessionId: session.voiceSessionId,
+      pbxCarrierLegId: close.pbxCarrierLegId,
+    };
+    const unrecorded = (
+      change: Partial<typeof unrecordedClose> = {},
+      {
+        events = [ended] as unknown[],
+        items = [setup] as unknown[],
+        journal = [] as unknown[],
+        state = session,
+      } = {},
+    ) => {
+      const query = vi
+        .fn()
+        .mockResolvedValueOnce({ rows: events })
+        .mockResolvedValueOnce({ rows: items })
+        .mockResolvedValueOnce({
+          rows: journal.map((entry) => ({ payload: entry })),
+        });
+      return readHangup(
+        { query },
+        state,
+        "brand",
+        {
+          intentId: "intent",
+          orderId: "order",
+          recordingWorkId: "setup",
+          unrecordedClose: { ...unrecordedClose, ...change },
+        },
+        new VoiceBookingRepository(
+          new DatabaseService({ query } as unknown as Pool),
+        ),
+      );
+    };
+    it("accepts the same hangup without a recorder, and finalizes nothing", async () => {
+      await expect(unrecorded()).resolves.toEqual({
+        sessionVersion: 8,
+        recordingState: "finalized",
+        completion: null,
+        eventId: "close-1",
+        sourceEventId: "session-close:session",
+        workId: null,
+        dedupeKey: null,
+        workPayloadSha256: null,
+        closureSha256: null,
+      });
+    });
+    it.each(wrongEvents)("rejects %s without a recorder", async (_, events) => {
+      await expect(unrecorded({}, { events })).rejects.toThrow("close event");
+    });
+    it("rejects an open session, another call and any recording without a recorder", async () => {
+      for (const [change, stored] of [
+        [{ pbxCarrierLegId: "other" }, {}],
+        [{ voiceSessionId: "other" }, {}],
+        [{}, { state: open }],
+        [{}, { items: [setup, work] }],
+        [{}, { items: [setup, finished] }],
+        [{}, { journal: [closure] }],
+      ] as const)
+        await expect(
+          unrecorded(change, stored as Parameters<typeof unrecorded>[1]),
+        ).rejects.toThrow();
+    });
     it("does not accept two kinds of closure at once", async () => {
-      await expect(
-        read([event], [setup, work], [], { closed: { close, recorderClose } }),
-      ).rejects.toThrow("one kind of closure");
+      for (const closed of [
+        { close, recorderClose },
+        { close, unrecordedClose },
+        { recorderClose, unrecordedClose },
+      ])
+        await expect(
+          read([event], [setup, work], [], { closed }),
+        ).rejects.toThrow("one kind of closure");
     });
   });
   it("requires durable closure for the recorder payload", async () => {

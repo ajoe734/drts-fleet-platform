@@ -239,6 +239,13 @@ export class CallcenterRepository {
     return { enqueued, deduped: !enqueued };
   }
 
+  /**
+   * Queues recordings whose `finalize_recording` was never queued. The
+   * recording of a voice session is queued, and recovered, under the key of
+   * that session. This scan cannot see that key and would queue the same
+   * recording again, so it takes such a call only while the callcenter itself
+   * waits for a recording (`markRecordingPending`).
+   */
   async recoverPendingRecordingCalls(): Promise<{
     scanned: number;
     enqueued: number;
@@ -264,6 +271,12 @@ export class CallcenterRepository {
         (c.record->>'recordingState') IS NULL
         OR (c.record->>'recordingState') != 'bound'
         OR NOT ((c.record->'flags')::jsonb ? 'recording_bound')
+      )
+      AND (
+        (c.record->'flags')::jsonb ? 'recording_pending_callback'
+        OR NOT EXISTS (
+          SELECT 1 FROM voice.session s WHERE s.call_id = c.call_id
+        )
       )
       AND (w.work_id IS NULL OR w.status IN ('failed', 'dead_letter'))
       ORDER BY c.started_at ASC
