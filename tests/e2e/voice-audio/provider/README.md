@@ -46,7 +46,7 @@ if (!result.ok) throw new Error(result.reason);
 `preflightProvider` 在 `reserveRunBudget` 通過後，重用 [budget-and-privacy.mjs](../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs) 的 `plannedProviderSessionsForCase`，逐案要求每個案例至少對應 1 個獨立計價的 session，再核對加總等於 `reserveRunBudget` 的 `planned_provider_sessions` 且不超過 `EXECUTION_ENVELOPE.maxTotalProviderSessions`（8）：
 
 - `gemini_live`：`VA-R05` 為 2（1 對話 + 1 確認判斷）、`VA-R06` 為 5（2 × 120s 對話 + 3 × 60s 確認判斷）；其餘可獨立計價案例（`VA-R01`、`VA-R03`、`VA-A02`、`VA-A04`、`VA-A05`）各為 1。
-- `openai_realtime`：`VA-R06` 為 2（2 × 120s 對話）；其餘可獨立計價案例各為 1。
+- `openai_realtime`：每次確認回答另開 1 條轉錄連線。`VA-R05` 為 7（1 對話 + 5 轉錄 + 1 重連）、`VA-R06` 為 5（2 × 120s 對話 + 3 轉錄）；其餘可獨立計價案例各為 1。
 
 因先逐案核對獨立計價覆蓋，再核對總 session 與上限，`VA-R05`/`VA-R06` 的額外判斷或重連連線不會抵銷未計價或共用啟動案例（如 `VA-B06`、`VA-A01`）；預備案例（`VA-C07`、`VA-G08`、`VA-G11`）在無獨立配額時仍會由 `reserveRunBudget` 以 `budget_unverified` 拒絕。所有正式上限（US$5、8 條連線、費率表）維持不變。原卡的唯讀工具情境可先比對 VA-R03 的 `get_booking` 和 `search_service_knowledge` 需求，工具仍由模型自行選擇。
 

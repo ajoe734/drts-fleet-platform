@@ -68,8 +68,8 @@ async function exited(child) {
   return child.exitCode;
 }
 
-const [first, interrupt] = ["c02-confirm", "c04-correction"].map((name) =>
-  ulawToPcm16Le(corpusInput(name).ulaw),
+const [first, interrupt] = ["c02-confirm-kokoro", "c04-correction-kokoro"].map(
+  (name) => ulawToPcm16Le(corpusInput(name).ulaw),
 );
 // A quarter of the corpus noise: audible, and under the worker's voice gate.
 // PCMU has no code for most of these samples, so encode them once here.

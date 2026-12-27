@@ -14,7 +14,7 @@ import type { VoiceMediaOutputFence } from "../../media/output-fence";
 import type { VoiceConfirmationController } from "../../dialogue/confirmation/confirmation-controller";
 
 /**
- * Single authoritative 19-tool realtime catalog projected from `@drts/contracts`
+ * Single authoritative 20-tool realtime catalog projected from `@drts/contracts`
  * (`VOICE_AGENT_TOOL_REGISTRY`). Replaces the legacy 5-tool `DRTS_REALTIME_TOOLS`.
  * `options.availableVerificationMethods`, when supplied, narrows
  * `begin_identity_verification`'s advertised `method` enum (or removes the
@@ -57,7 +57,7 @@ export function parseRealtimeFunctionCall(
 
   if (!parsed.success) {
     throw new Error(
-      `Realtime function call violates 19-tool schema: ${parsed.error.message}`,
+      `Realtime function call violates 20-tool schema: ${parsed.error.message}`,
     );
   }
 
