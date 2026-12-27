@@ -25,7 +25,13 @@ import { createAsteriskDriver } from "../asterisk-driver.mjs";
 import { runAsteriskLifecycle } from "../lifecycle.mjs";
 import { PINS } from "../readiness.mjs";
 import { startRuntime } from "../runtime.mjs";
-import { seatCases, createSeatProbe, stageSeat } from "./api-seat.mjs";
+import {
+  checkSignals,
+  createSeatProbe,
+  seatCases,
+  stageSeat,
+  startAckGate,
+} from "./api-seat.mjs";
 import { startAriRelay } from "./ari-relay.mjs";
 import { readCapture } from "./capture.mjs";
 import { startIdentityServer } from "./google-identity.mjs";
@@ -56,6 +62,7 @@ const PORTS = {
   relay: 18089,
   identity: 18090,
   worker: 18091,
+  gate: 18092,
 };
 const EMAIL = "voice-media-worker@isolated.invalid";
 const api = `http://127.0.0.1:${PORTS.api}`;
@@ -303,7 +310,7 @@ async function identityControl() {
   }
 }
 
-function startWorker(directory, password, identityOrigin, reply) {
+function startWorker(directory, password, identityOrigin, reply, apiPort) {
   const output = log(`${directory}/worker.log`);
   return spawn(
     process.execPath,
@@ -318,7 +325,7 @@ function startWorker(directory, password, identityOrigin, reply) {
         VOICE_MEDIA_PORT: String(PORTS.worker),
         VOICE_MEDIA_INTERNAL_KEY: secret(),
         // The API serves its routes under /api, and the Worker does not add it.
-        VOICE_API_BASE_URL: `${api}/api`,
+        VOICE_API_BASE_URL: `http://127.0.0.1:${apiPort}/api`,
         VOICE_API_WORKLOAD_AUDIENCE: api,
         VOICE_NATIVE_ROUTE_ENABLED: "true",
         VOICE_NATIVE_PROVIDER: "openai_realtime",
@@ -352,6 +359,7 @@ async function runCall(
   const { stage, password } = await stagePbx(mode, { dnis: fixture.dnis });
   const withSeat = seatCases.includes(mode);
   if (withSeat) stageSeat(stage, fixture.agentEndpoint);
+  let gate;
   let probe;
   const pbx = pbxDriver(stage, `${directory}/pbx-console.log`);
   const store = (bytes) => {
@@ -629,11 +637,15 @@ async function runCall(
           if (!facts.sipSocket.includes(`pid=${pbx.process.pid},`)) {
             throw new Error("Another process holds the SIP port");
           }
+          if (withSeat) {
+            gate = await startAckGate({ port: PORTS.gate, target: PORTS.api });
+          }
           children.worker = startWorker(
             directory,
             password,
             identityOrigin,
             mode !== "no-return",
+            gate?.port ?? PORTS.api,
           );
           let subscribed = false;
           void relay.connected.then(() => (subscribed = true));
@@ -671,6 +683,7 @@ async function runCall(
               mode,
               fixture,
               readback,
+              gate,
               directory,
               database,
               events,
@@ -777,6 +790,7 @@ async function runCall(
     } finally {
       for (const child of Object.values(children)) await stop(child);
       await relay.close();
+      await gate?.close();
       save(`${directory}/cli-output.json`, pbx.transcripts());
       save(`${directory}/facts.json`, {
         candidateSha,
@@ -889,6 +903,16 @@ function judgeCall(mode, { result, facts }) {
       facts.seat?.steps.at(-1) === "verified",
       "missing seat or terminal evidence",
     );
+    // The first of the two seat calls has no other call to be mixed up with.
+    const seats = selected.filter((name) => seatCases.includes(name));
+    try {
+      checkSignals(mode, facts.seat?.signals, seats.indexOf(mode) > 0);
+    } catch (error) {
+      check(
+        false,
+        `no proof that the API refuses wrong ACKs: ${error.message}`,
+      );
+    }
   }
   const { state, dialogState, mediaState } = receipt?.afterHangup ?? {};
   check(
@@ -940,6 +964,8 @@ const summary = {
   candidateSha,
   selected,
   complete: ALL.every((name) => selected.includes(name)),
+  // Only both seat calls in one run can show that their ACKs stay apart.
+  seatComplete: seatCases.every((name) => selected.includes(name)),
   node: process.version,
   calls: {},
 };
