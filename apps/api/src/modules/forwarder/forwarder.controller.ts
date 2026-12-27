@@ -57,6 +57,8 @@ import { ForwarderService } from "./forwarder.service";
 
 type ForwarderDispatchCommandWithOfferEpoch<T> = T & {
   expectedOfferEpoch?: number;
+  expectedUpdatedAt?: string;
+  expectedReconciliationJobId?: string;
 };
 
 @Controller()
@@ -540,6 +542,40 @@ export class ForwarderController {
         "INVALID_OFFER_EPOCH",
         "expectedOfferEpoch must be a non-negative safe integer.",
         { expectedOfferEpoch: value },
+      );
+    }
+    return value;
+  }
+
+  private parseClientOptionalExpectedUpdatedAt(
+    value: unknown,
+  ): string | undefined {
+    if (value === undefined || value === null) {
+      return undefined;
+    }
+    if (typeof value !== "string" || value.trim().length === 0) {
+      throw new ApiRequestError(
+        HttpStatus.BAD_REQUEST,
+        "INVALID_EXPECTED_UPDATED_AT",
+        "expectedUpdatedAt must be a non-empty string.",
+        { expectedUpdatedAt: value },
+      );
+    }
+    return value;
+  }
+
+  private parseClientOptionalExpectedReconciliationJobId(
+    value: unknown,
+  ): string | undefined {
+    if (value === undefined || value === null) {
+      return undefined;
+    }
+    if (typeof value !== "string" || value.trim().length === 0) {
+      throw new ApiRequestError(
+        HttpStatus.BAD_REQUEST,
+        "INVALID_RECONCILIATION_JOB_ID",
+        "expectedReconciliationJobId must be a non-empty string.",
+        { expectedReconciliationJobId: value },
       );
     }
     return value;
@@ -1181,6 +1217,7 @@ export class ForwarderController {
     @Headers("x-request-id") requestId?: string,
   ) {
     this.parseClientOptionalOfferEpoch(command?.expectedOfferEpoch);
+    this.parseClientOptionalExpectedUpdatedAt(command?.expectedUpdatedAt);
     return toApiSuccessEnvelope(
       await this.forwarderService.reportSyncFailure(
         orderId,
@@ -1199,6 +1236,7 @@ export class ForwarderController {
     @Headers("x-request-id") requestId?: string,
   ) {
     this.parseClientOptionalOfferEpoch(command?.expectedOfferEpoch);
+    this.parseClientOptionalExpectedUpdatedAt(command?.expectedUpdatedAt);
     return toApiSuccessEnvelope(
       await this.forwarderService.engageManualFallback(
         orderId,
@@ -1217,6 +1255,10 @@ export class ForwarderController {
     @Headers("x-request-id") requestId?: string,
   ) {
     this.parseClientOptionalOfferEpoch(command?.expectedOfferEpoch);
+    this.parseClientOptionalExpectedUpdatedAt(command?.expectedUpdatedAt);
+    this.parseClientOptionalExpectedReconciliationJobId(
+      command?.expectedReconciliationJobId,
+    );
     return toApiSuccessEnvelope(
       await this.forwarderService.completeReconciliation(
         orderId,
@@ -1235,6 +1277,7 @@ export class ForwarderController {
     @Headers("x-request-id") requestId?: string,
   ) {
     this.parseClientOptionalOfferEpoch(command?.expectedOfferEpoch);
+    this.parseClientOptionalExpectedUpdatedAt(command?.expectedUpdatedAt);
     return toApiSuccessEnvelope(
       await this.forwarderService.syncNativeStatus(orderId, command, requestId),
       requestId,

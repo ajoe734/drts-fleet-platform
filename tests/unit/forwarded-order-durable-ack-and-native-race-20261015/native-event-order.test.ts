@@ -1612,4 +1612,977 @@ describe("C034 ordered platform outcomes in a forwarded offer", () => {
     expect(close).toHaveBeenCalledTimes(2);
     expect(db2.stats().writes).toBe(writesAfterCommit);
   });
+
+  function createTransactionalSqlDouble() {
+    const table = new Map<string, ForwardedOrderRecord>();
+    let rejectPersistRemaining = 0;
+    let loseCommitAckRemaining = 0;
+    let findIdentityHook:
+      | ((
+          platformCode: string,
+          externalOrderId: string,
+          defaultRead: () => Promise<{ rows: unknown[]; rowCount: number }>,
+        ) => Promise<{ rows: unknown[]; rowCount: number }>)
+      | null = null;
+    let txChain = Promise.resolve();
+
+    const makeQuery = (
+      txStore: Map<string, ForwardedOrderRecord> | null,
+      inTx: boolean,
+    ) => {
+      const active = txStore ?? table;
+      return async (
+        text: string,
+        values?: readonly unknown[],
+      ): Promise<{ rows: unknown[]; rowCount: number }> => {
+        if (!text.includes("ops.phase1_forwarded_orders")) {
+          return { rows: [], rowCount: 0 };
+        }
+        if (text.includes("INSERT")) {
+          if (rejectPersistRemaining > 0) {
+            rejectPersistRemaining -= 1;
+            throw new Error("order write not acknowledged");
+          }
+          const [mirrorOrderId, , , , , , recordJson] = values as unknown[];
+          active.set(
+            mirrorOrderId as string,
+            JSON.parse(recordJson as string) as ForwardedOrderRecord,
+          );
+          return { rows: [], rowCount: 1 };
+        }
+        const resolveEpoch = (record: Record<string, unknown>): number => {
+          const persisted =
+            typeof record.offerEpoch === "number" &&
+            Number.isFinite(record.offerEpoch) &&
+            record.offerEpoch > 0
+              ? record.offerEpoch
+              : 0;
+          const audits = Array.isArray(record.driverActionAudits)
+            ? (record.driverActionAudits as Array<{ offerEpoch?: unknown }>)
+            : [];
+          const maxAudit = audits.reduce(
+            (max, entry) =>
+              typeof entry?.offerEpoch === "number" && entry.offerEpoch > max
+                ? entry.offerEpoch
+                : max,
+            0,
+          );
+          return Math.max(
+            persisted,
+            maxAudit,
+            record.status !== "received" ? 1 : 0,
+          );
+        };
+        if (text.includes("UPDATE") && text.includes("'state', 'dispatched'")) {
+          const [
+            mirrorOrderId,
+            instanceId,
+            offerEpoch,
+            driverIdVal,
+            claimId,
+            dispatchedAt,
+          ] = values as [string, string, number, string, string, string];
+          const existing = active.get(String(mirrorOrderId));
+          if (
+            existing &&
+            existing.status === "broadcasted" &&
+            resolveEpoch(existing as unknown as Record<string, unknown>) ===
+              Number(offerEpoch) &&
+            existing.candidateDriverIds.includes(String(driverIdVal))
+          ) {
+            const existingClaim = existing.acceptRelayClaims?.[driverIdVal];
+            if (
+              existingClaim &&
+              existingClaim.instanceId === instanceId &&
+              Number(existingClaim.offerEpoch) === Number(offerEpoch) &&
+              existingClaim.driverId === driverIdVal &&
+              existingClaim.claimId === claimId &&
+              (existingClaim.state ?? "claimed") !== "dispatched"
+            ) {
+              const updated = structuredClone(existing);
+              updated.acceptRelayClaims = {
+                ...(updated.acceptRelayClaims ?? {}),
+                [driverIdVal]: {
+                  ...existingClaim,
+                  state: "dispatched",
+                  dispatchedAt,
+                },
+              };
+              active.set(String(mirrorOrderId), updated);
+              return {
+                rows: [{ record: structuredClone(updated) }],
+                rowCount: 1,
+              };
+            }
+          }
+          return { rows: [], rowCount: 0 };
+        }
+        if (
+          text.includes("UPDATE") &&
+          text.includes("#- ARRAY['acceptRelayClaims'")
+        ) {
+          const [mirrorOrderId, instanceId, offerEpoch, driverIdVal, claimId] =
+            values as [string, string, number, string, string];
+          const existing = active.get(String(mirrorOrderId));
+          const existingClaim = existing?.acceptRelayClaims?.[driverIdVal];
+          if (
+            existing &&
+            existingClaim &&
+            existingClaim.instanceId === instanceId &&
+            Number(existingClaim.offerEpoch) === Number(offerEpoch) &&
+            existingClaim.driverId === driverIdVal &&
+            existingClaim.claimId === claimId &&
+            (existingClaim.state ?? "claimed") !== "dispatched"
+          ) {
+            const updated = structuredClone(existing);
+            const nextClaims = { ...(updated.acceptRelayClaims ?? {}) };
+            delete nextClaims[driverIdVal];
+            updated.acceptRelayClaims = nextClaims;
+            if (updated.acceptRelayClaim?.claimId === claimId) {
+              updated.acceptRelayClaim = null;
+            }
+            active.set(String(mirrorOrderId), updated);
+            return { rows: [], rowCount: 1 };
+          }
+          return { rows: [], rowCount: 0 };
+        }
+        if (text.includes("UPDATE") && text.includes("acceptRelayClaims")) {
+          const [mirrorOrderId, claimJson, offerEpoch, driverIdVal] =
+            values as [string, string, number, string, string];
+          const claim = JSON.parse(String(claimJson)) as NonNullable<
+            ForwardedOrderRecord["acceptRelayClaim"]
+          >;
+          const existing = active.get(String(mirrorOrderId));
+          if (
+            existing &&
+            existing.status === "broadcasted" &&
+            resolveEpoch(existing as unknown as Record<string, unknown>) ===
+              Number(offerEpoch) &&
+            existing.candidateDriverIds.includes(String(driverIdVal))
+          ) {
+            const updated = structuredClone(existing);
+            updated.acceptRelayClaims = {
+              ...(updated.acceptRelayClaims ?? {}),
+              [driverIdVal]: claim,
+            };
+            active.set(String(mirrorOrderId), updated);
+            return { rows: [], rowCount: 1 };
+          }
+          return { rows: [], rowCount: 0 };
+        }
+        if (text.includes("SELECT") && text.includes("WHERE mirror_order_id")) {
+          const found = active.get(String(values?.[0]));
+          return found
+            ? { rows: [{ record: structuredClone(found) }], rowCount: 1 }
+            : { rows: [], rowCount: 0 };
+        }
+        if (text.includes("SELECT") && text.includes("WHERE platform_code")) {
+          const [platformCode, externalOrderId] = values as [string, string];
+          const defaultRead = async () => {
+            for (const record of active.values()) {
+              if (
+                record.platformCode === platformCode &&
+                record.externalOrderId === externalOrderId
+              ) {
+                return {
+                  rows: [{ record: structuredClone(record) }],
+                  rowCount: 1,
+                };
+              }
+            }
+            return { rows: [], rowCount: 0 };
+          };
+          if (!inTx && findIdentityHook) {
+            return findIdentityHook(platformCode, externalOrderId, defaultRead);
+          }
+          return defaultRead();
+        }
+        if (text.includes("SELECT")) {
+          const rows = [...active.values()].map((record) => ({
+            record: structuredClone(record),
+          }));
+          return { rows, rowCount: rows.length };
+        }
+        return { rows: [], rowCount: 0 };
+      };
+    };
+
+    const databaseService = {
+      isEnabled: () => true,
+      query: makeQuery(null, false),
+      withTransaction: async <T>(
+        fn: (client: {
+          query: (
+            text: string,
+            values?: readonly unknown[],
+          ) => Promise<{ rows: unknown[]; rowCount: number }>;
+        }) => Promise<T>,
+      ): Promise<T> => {
+        const previous = txChain;
+        let release!: () => void;
+        txChain = new Promise<void>((res) => {
+          release = res;
+        });
+        await previous;
+        const txStore = new Map<string, ForwardedOrderRecord>();
+        for (const [k, v] of table.entries()) {
+          txStore.set(k, structuredClone(v));
+        }
+        try {
+          const result = await fn({ query: makeQuery(txStore, true) });
+          table.clear();
+          for (const [k, v] of txStore.entries()) {
+            table.set(k, v);
+          }
+          if (loseCommitAckRemaining > 0) {
+            loseCommitAckRemaining -= 1;
+            throw new Error("simulated lost COMMIT response");
+          }
+          return result;
+        } finally {
+          release();
+        }
+      },
+    } as unknown as DatabaseService;
+
+    const newInstance = async (owned?: unknown) => {
+      const audit = new AuditNotificationService();
+      const registry = new RegulatoryRegistryService(
+        new OpsDispatchEventsService(new EventEmitter() as never),
+        audit,
+        new DriverProfileService(audit),
+      );
+      const repository = new ForwarderRepository(databaseService);
+      const service = new ForwarderService(
+        registry,
+        audit,
+        [new SandboxAdapter()],
+        repository,
+        owned as never,
+      );
+      const ctrl = new ForwarderController(service, audit, registry);
+      await service.onModuleInit();
+      return { service, ctrl, repository };
+    };
+
+    return {
+      newInstance,
+      readDurable: (id: string) =>
+        table.has(id) ? structuredClone(table.get(id)!) : undefined,
+      rejectNextPersist: (count: number) => {
+        rejectPersistRemaining = count;
+      },
+      loseNextCommitAck: (count: number) => {
+        loseCommitAckRemaining = count;
+      },
+      setFindIdentityHook: (hook: typeof findIdentityHook) => {
+        findIdentityHook = hook;
+      },
+    };
+  }
+
+  it("enforces same-round expectedUpdatedAt and expectedReconciliationJobId without blocking unsequenced provider updates (Codex2 Round 4 #1)", async () => {
+    const db = createTransactionalSqlDouble();
+    const inst = await db.newInstance();
+    const fromId = (
+      await inst.ctrl.ingestInboundOrder(
+        { ...f.inboundOrder, externalOrderId: "F09-r4-rev-from" },
+        "r4-1a-1",
+      )
+    ).data.mirrorOrderId;
+    await inst.ctrl.broadcastOrder(
+      fromId,
+      { candidateDriverIds: [driverId] },
+      "r4-1a-2",
+    );
+    await inst.ctrl.acceptForwardedOrder(
+      fromId,
+      driverIdent(driverId),
+      {},
+      "r4-1a-3",
+    );
+    const staleFrom = inst.service.getOrder(fromId);
+
+    // API commits newer #5 completed with SIM-new
+    await inst.ctrl.syncNativeStatus(
+      fromId,
+      {
+        nativeStatus: "completed",
+        payload: {
+          providerSequence: 5,
+          providerEventRef: "done-5",
+          settlementReference: "SIM-new",
+          completedAt: "2026-05-19T05:05:00Z",
+        },
+      },
+      "r4-1a-new",
+    );
+
+    // Stale board POST with old expectedUpdatedAt is rejected with 409
+    await expect(
+      inst.ctrl.syncNativeStatus(
+        fromId,
+        {
+          nativeStatus: "completed",
+          expectedOfferEpoch: staleFrom.offerEpoch ?? 1,
+          expectedUpdatedAt: staleFrom.updatedAt,
+          payload: { settlementReference: "SIM-before" },
+        } as never,
+        "r4-1a-stale",
+      ),
+    ).rejects.toMatchObject({
+      status: 409,
+      response: { error: { code: "FORWARDED_ORDER_REVISION_CONFLICT" } },
+    });
+    expect(db.readDurable(fromId)?.authoritativeSnapshot).toMatchObject({
+      providerSequence: 5,
+      providerEventRef: "done-5",
+      settlementReference: "SIM-new",
+      completedAt: "2026-05-19T05:05:00Z",
+    });
+
+    // Invalid expectedUpdatedAt / expectedReconciliationJobId -> 400
+    await expect(
+      inst.ctrl.syncNativeStatus(
+        fromId,
+        { nativeStatus: "completed", expectedUpdatedAt: "   " } as never,
+        "r4-1a-bad",
+      ),
+    ).rejects.toMatchObject({
+      status: 400,
+      response: { error: { code: "INVALID_EXPECTED_UPDATED_AT" } },
+    });
+    await expect(
+      inst.ctrl.completeReconciliation(
+        fromId,
+        {
+          nativeStatus: "completed",
+          mismatchCount: 0,
+          expectedReconciliationJobId: "",
+        } as never,
+        "r4-1b-bad",
+      ),
+    ).rejects.toMatchObject({
+      status: 400,
+      response: { error: { code: "INVALID_RECONCILIATION_JOB_ID" } },
+    });
+
+    // 1b: reconciliation bound to old job J1 must not close newly opened job J2
+    const adjId = (
+      await inst.ctrl.ingestInboundOrder(
+        { ...f.inboundOrder, externalOrderId: "F09-r4-rev-adj" },
+        "r4-1b-1",
+      )
+    ).data.mirrorOrderId;
+    await inst.ctrl.broadcastOrder(
+      adjId,
+      { candidateDriverIds: [driverId] },
+      "r4-1b-2",
+    );
+    await inst.ctrl.acceptForwardedOrder(
+      adjId,
+      driverIdent(driverId),
+      {},
+      "r4-1b-3",
+    );
+    await inst.ctrl.reportSyncFailure(
+      adjId,
+      { errorCode: "SIM", errorMessage: "first job", retryable: true },
+      "r4-1b-4",
+    );
+    const firstSnap = inst.service.getOrder(adjId);
+    const firstJobId = firstSnap.reconciliationJob!.reconciliationJobId;
+
+    await inst.ctrl.syncNativeStatus(
+      adjId,
+      {
+        nativeStatus: "cancelled_by_platform",
+        payload: { providerSequence: 3, providerEventRef: "cancel-3" },
+      },
+      "r4-1b-5",
+    );
+    await inst.ctrl.reportSyncFailure(
+      adjId,
+      { errorCode: "SIM", errorMessage: "second job", retryable: true },
+      "r4-1b-6",
+    );
+    const secondJobId =
+      inst.service.getOrder(adjId).reconciliationJob!.reconciliationJobId;
+    expect(secondJobId).not.toBe(firstJobId);
+
+    await expect(
+      inst.ctrl.completeReconciliation(
+        adjId,
+        {
+          nativeStatus: "completed",
+          mismatchCount: 0,
+          expectedOfferEpoch: firstSnap.offerEpoch ?? 1,
+          expectedUpdatedAt: firstSnap.updatedAt,
+          expectedReconciliationJobId: firstJobId,
+          payload: { settlementReference: "SIM-first-job" },
+        } as never,
+        "r4-1b-stale",
+      ),
+    ).rejects.toMatchObject({
+      status: 409,
+      response: { error: { code: "FORWARDED_ORDER_REVISION_CONFLICT" } },
+    });
+    const durableAdj = db.readDurable(adjId)!;
+    expect(durableAdj.status).toBe("sync_failed");
+    expect(durableAdj.reconciliationJob).toMatchObject({
+      reconciliationJobId: secondJobId,
+      status: "queued",
+    });
+    expect(
+      durableAdj.authoritativeSnapshot.settlementReference,
+    ).toBeUndefined();
+
+    // Positive control: fresh unsequenced correction on J2 with matching revision succeeds
+    await inst.ctrl.completeReconciliation(
+      adjId,
+      {
+        nativeStatus: "completed",
+        mismatchCount: 0,
+        expectedOfferEpoch: durableAdj.offerEpoch ?? 1,
+        expectedUpdatedAt: durableAdj.updatedAt,
+        expectedReconciliationJobId: secondJobId,
+        payload: { settlementReference: "SIM-second-job" },
+      } as never,
+      "r4-1b-fresh",
+    );
+    expect(db.readDurable(adjId)).toMatchObject({
+      status: "completed_synced",
+      reconciliationJob: {
+        reconciliationJobId: secondJobId,
+        status: "completed",
+      },
+      authoritativeSnapshot: { settlementReference: "SIM-second-job" },
+    });
+
+    // Also unsequenced provider callback (no expectedUpdatedAt) still works
+    await inst.ctrl.syncNativeStatus(
+      fromId,
+      {
+        nativeStatus: "completed",
+        payload: { settlementReference: "SIM-provider-update" },
+      },
+      "r4-1a-provider",
+    );
+    expect(
+      db.readDurable(fromId)?.authoritativeSnapshot.settlementReference,
+    ).toBe("SIM-provider-update");
+  });
+
+  it("isolates already-processed sequenced and unsequenced reconciliations from newly opened queued jobs (Codex2 Round 4 #2)", async () => {
+    const db = createTransactionalSqlDouble();
+    const writer = await db.newInstance();
+    const id = (
+      await writer.ctrl.ingestInboundOrder(
+        { ...f.inboundOrder, externalOrderId: "F09-r4-rec-iso" },
+        "r4-2-1",
+      )
+    ).data.mirrorOrderId;
+    await writer.ctrl.broadcastOrder(
+      id,
+      { candidateDriverIds: [driverId] },
+      "r4-2-2",
+    );
+    await writer.ctrl.acceptForwardedOrder(
+      id,
+      driverIdent(driverId),
+      {},
+      "r4-2-3",
+    );
+    await writer.ctrl.reportSyncFailure(
+      id,
+      { errorCode: "SIM", errorMessage: "j1", retryable: true },
+      "r4-2-4",
+    );
+    await writer.ctrl.completeReconciliation(
+      id,
+      {
+        nativeStatus: "completed",
+        mismatchCount: 1,
+        notes: "first",
+        payload: { providerSequence: 5, settlementReference: "SIM-5" },
+      },
+      "rec-req-1",
+    );
+    await writer.ctrl.syncNativeStatus(
+      id,
+      {
+        nativeStatus: "completed",
+        payload: {
+          providerEventRef: "later",
+          settlementReference: "SIM-later",
+        },
+      },
+      "sync-later",
+    );
+    await writer.ctrl.reportSyncFailure(
+      id,
+      { errorCode: "SIM", errorMessage: "j2", retryable: true },
+      "r4-2-5",
+    );
+    const j2Id = db.readDurable(id)!.reconciliationJob!.reconciliationJobId;
+
+    const reloaded = await db.newInstance();
+    await expect(
+      reloaded.ctrl.completeReconciliation(
+        id,
+        {
+          nativeStatus: "completed",
+          mismatchCount: 1,
+          notes: "first",
+          payload: { providerSequence: 5, settlementReference: "SIM-5" },
+        },
+        "rec-req-1",
+      ),
+    ).rejects.toMatchObject(conflict);
+    // Even a new requestId carrying the old sequence 5 must not close J2
+    await expect(
+      reloaded.ctrl.completeReconciliation(
+        id,
+        {
+          nativeStatus: "completed",
+          mismatchCount: 1,
+          notes: "stale-seq",
+          payload: { providerSequence: 5, settlementReference: "SIM-5" },
+        },
+        "rec-req-1-newid",
+      ),
+    ).rejects.toMatchObject(conflict);
+    expect(db.readDurable(id)).toMatchObject({
+      status: "sync_failed",
+      reconciliationJob: { reconciliationJobId: j2Id, status: "queued" },
+      authoritativeSnapshot: {
+        settlementReference: "SIM-later",
+        providerEventRef: "later",
+      },
+    });
+
+    // Unsequenced completed reconciliation replay after cancel #3 and new queued job
+    const id2 = (
+      await writer.ctrl.ingestInboundOrder(
+        { ...f.inboundOrder, externalOrderId: "F09-r4-rec-unseq-iso" },
+        "r4-2b-1",
+      )
+    ).data.mirrorOrderId;
+    await writer.ctrl.reportSyncFailure(
+      id2,
+      { errorCode: "SIM", errorMessage: "j1", retryable: true },
+      "r4-2b-2",
+    );
+    await writer.ctrl.completeReconciliation(
+      id2,
+      {
+        nativeStatus: "completed",
+        mismatchCount: 0,
+        notes: "first-unseq",
+        payload: { settlementReference: "SIM-first-unseq" },
+      },
+      "rec-req-unseq-1",
+    );
+    await writer.ctrl.syncNativeStatus(
+      id2,
+      {
+        nativeStatus: "cancelled_by_platform",
+        payload: { providerSequence: 3, providerEventRef: "cancel-3" },
+      },
+      "r4-2b-3",
+    );
+    await writer.ctrl.reportSyncFailure(
+      id2,
+      { errorCode: "SIM", errorMessage: "j2", retryable: true },
+      "r4-2b-4",
+    );
+    const j2bId = db.readDurable(id2)!.reconciliationJob!.reconciliationJobId;
+    await expect(
+      reloaded.ctrl.completeReconciliation(
+        id2,
+        {
+          nativeStatus: "completed",
+          mismatchCount: 0,
+          notes: "first-unseq",
+          payload: { settlementReference: "SIM-first-unseq" },
+        },
+        "rec-req-unseq-1",
+      ),
+    ).rejects.toMatchObject(conflict);
+    expect(db.readDurable(id2)).toMatchObject({
+      status: "sync_failed",
+      reconciliationJob: { reconciliationJobId: j2bId, status: "queued" },
+    });
+
+    // Positive control: genuinely new manual reconciliation on J2 succeeds
+    await reloaded.ctrl.completeReconciliation(
+      id2,
+      {
+        nativeStatus: "completed",
+        mismatchCount: 0,
+        notes: "operator-override",
+        payload: { settlementReference: "SIM-manual-override" },
+      },
+      "rec-req-new-manual",
+    );
+    expect(db.readDurable(id2)).toMatchObject({
+      status: "completed_synced",
+      reconciliationJob: { reconciliationJobId: j2bId, status: "completed" },
+      authoritativeSnapshot: { settlementReference: "SIM-manual-override" },
+    });
+  });
+
+  it("preserves committed cancel #3 under stale reportSyncFailure read and lost COMMIT ACK, without adopting rolled-back drafts (Codex2 Round 4 #3)", async () => {
+    const db = createTransactionalSqlDouble();
+    const instA = await db.newInstance();
+    const instB = await db.newInstance();
+
+    const id = (
+      await instA.ctrl.ingestInboundOrder(
+        { ...f.inboundOrder, externalOrderId: "F09-r4-race-syncfail" },
+        "r4-3-1",
+      )
+    ).data.mirrorOrderId;
+    await instA.ctrl.broadcastOrder(
+      id,
+      { candidateDriverIds: [driverId] },
+      "r4-3-2",
+    );
+    await instA.ctrl.acceptForwardedOrder(
+      id,
+      driverIdent(driverId),
+      {},
+      "r4-3-3",
+    );
+    await instA.ctrl.syncNativeStatus(
+      id,
+      {
+        nativeStatus: "confirmed_by_platform",
+        payload: { providerSequence: 1, providerEventRef: "conf-1" },
+      },
+      "r4-3-4",
+    );
+    // Warm B with #1
+    await instB.ctrl.listForwardedOrders();
+
+    // Delay B.reportSyncFailure's non-tx findOrderByIdentity until after A commits cancel #3
+    let hookFired = false;
+    db.setFindIdentityHook(async (_p, extId, defaultRead) => {
+      if (!hookFired && extId === "F09-r4-race-syncfail") {
+        hookFired = true;
+        const staleRow = await defaultRead();
+        await instA.ctrl.syncNativeStatus(
+          id,
+          {
+            nativeStatus: "cancelled_by_platform",
+            payload: { providerSequence: 3, providerEventRef: "cancel-3" },
+          },
+          "r4-3-cancel-a",
+        );
+        return staleRow;
+      }
+      return defaultRead();
+    });
+    await instB.ctrl.reportSyncFailure(
+      id,
+      { errorCode: "SIM_B", errorMessage: "stale B", retryable: true },
+      "r4-3-b-fail",
+    );
+    db.setFindIdentityHook(null);
+    expect(hookFired).toBe(true);
+    expect(db.readDurable(id)?.lastSyncError?.payload).toMatchObject({
+      recordedPlatformOutcome: "cancelled_by_platform",
+    });
+
+    const instC = await db.newInstance();
+    await expect(
+      instC.ctrl.syncNativeStatus(
+        id,
+        {
+          nativeStatus: "completed",
+          payload: { providerSequence: 2, settlementReference: "SIM-2" },
+        },
+        "r4-3-c-stale-2",
+      ),
+    ).rejects.toMatchObject(conflict);
+    await instC.ctrl.syncNativeStatus(
+      id,
+      {
+        nativeStatus: "completed",
+        payload: { providerSequence: 4, settlementReference: "SIM-4" },
+      },
+      "r4-3-c-ok-4",
+    );
+    expect(db.readDurable(id)?.status).toBe("completed_synced");
+
+    // Lost COMMIT ACK on syncNativeStatus & completeReconciliation preserves committed #3
+    const idLost = (
+      await instA.ctrl.ingestInboundOrder(
+        { ...f.inboundOrder, externalOrderId: "F09-r4-lost-commit" },
+        "r4-3b-1",
+      )
+    ).data.mirrorOrderId;
+    await instA.ctrl.broadcastOrder(
+      idLost,
+      { candidateDriverIds: [driverId] },
+      "r4-3b-2",
+    );
+    await instA.ctrl.acceptForwardedOrder(
+      idLost,
+      driverIdent(driverId),
+      {},
+      "r4-3b-3",
+    );
+    await instA.ctrl.syncNativeStatus(
+      idLost,
+      {
+        nativeStatus: "confirmed_by_platform",
+        payload: { providerSequence: 1, providerEventRef: "conf-1" },
+      },
+      "r4-3b-4",
+    );
+    db.loseNextCommitAck(1);
+    await expect(
+      instB.ctrl.syncNativeStatus(
+        idLost,
+        {
+          nativeStatus: "cancelled_by_platform",
+          payload: { providerSequence: 3, providerEventRef: "cancel-3" },
+        },
+        "r4-3b-lost-3",
+      ),
+    ).rejects.toMatchObject({
+      response: { error: { code: "FORWARDER_PERSISTENCE_ACK_UNCERTAIN" } },
+    });
+    expect(db.readDurable(idLost)?.lastSyncError?.payload).toMatchObject({
+      recordedPlatformOutcome: "cancelled_by_platform",
+    });
+    await expect(
+      instC.ctrl.syncNativeStatus(
+        idLost,
+        {
+          nativeStatus: "completed",
+          payload: { providerSequence: 2, settlementReference: "SIM-2" },
+        },
+        "r4-3b-reject-2",
+      ),
+    ).rejects.toMatchObject(conflict);
+
+    // Lost COMMIT ACK on completeReconciliation also preserves committed #5
+    db.loseNextCommitAck(1);
+    await expect(
+      instB.ctrl.completeReconciliation(
+        idLost,
+        {
+          nativeStatus: "completed",
+          mismatchCount: 0,
+          payload: {
+            providerSequence: 5,
+            providerEventRef: "done-5",
+            settlementReference: "SIM-5",
+          },
+        },
+        "r4-3b-rec-lost-5",
+      ),
+    ).rejects.toMatchObject({
+      response: { error: { code: "FORWARDER_PERSISTENCE_ACK_UNCERTAIN" } },
+    });
+    expect(db.readDurable(idLost)?.lastSyncError?.payload).toMatchObject({
+      recordedPlatformOutcome: "completed_synced",
+    });
+    await expect(
+      instC.ctrl.syncNativeStatus(
+        idLost,
+        {
+          nativeStatus: "completed",
+          payload: { providerSequence: 4, settlementReference: "SIM-4" },
+        },
+        "r4-3b-reject-4",
+      ),
+    ).rejects.toMatchObject(conflict);
+  });
+
+  it("lets B adopt newer committed cancel #3 after double write failure ACK_UNCERTAIN (Codex2 Round 4 #4)", async () => {
+    const db = createTransactionalSqlDouble();
+    const instA = await db.newInstance();
+    const instB = await db.newInstance();
+    const id = (
+      await instA.ctrl.ingestInboundOrder(
+        { ...f.inboundOrder, externalOrderId: "F09-r4-uncertain-adopt" },
+        "r4-4-1",
+      )
+    ).data.mirrorOrderId;
+    await instA.ctrl.broadcastOrder(
+      id,
+      { candidateDriverIds: [driverId] },
+      "r4-4-2",
+    );
+    await instA.ctrl.acceptForwardedOrder(
+      id,
+      driverIdent(driverId),
+      {},
+      "r4-4-3",
+    );
+    await instA.ctrl.syncNativeStatus(
+      id,
+      {
+        nativeStatus: "confirmed_by_platform",
+        payload: { providerSequence: 1, providerEventRef: "conf-1" },
+      },
+      "r4-4-4",
+    );
+    await instB.ctrl.listForwardedOrders();
+
+    // Fail both the primary write and markSyncFailed fallback write on B
+    db.rejectNextPersist(2);
+    await expect(
+      instB.ctrl.syncNativeStatus(
+        id,
+        {
+          nativeStatus: "completed",
+          payload: {
+            providerSequence: 4,
+            providerEventRef: "done-4",
+            settlementReference: "SIM-4",
+          },
+        },
+        "r4-4-b-fail",
+      ),
+    ).rejects.toMatchObject({
+      response: { error: { code: "FORWARDER_PERSISTENCE_ACK_UNCERTAIN" } },
+    });
+
+    // A cancels #3 durably
+    await instA.ctrl.syncNativeStatus(
+      id,
+      {
+        nativeStatus: "cancelled_by_platform",
+        payload: { providerSequence: 3, providerEventRef: "cancel-3" },
+      },
+      "r4-4-a-cancel",
+    );
+
+    // B's GET and write check must adopt A's newer committed #3
+    const bRow = (await instB.ctrl.listForwardedOrders()).data.items.find(
+      (r) => r.mirrorOrderId === id,
+    )!;
+    expect(bRow.status).toBe("cancelled_by_platform");
+    expect(bRow.authoritativeSnapshot.providerSequence).toBe(3);
+
+    await expect(
+      instB.ctrl.syncNativeStatus(
+        id,
+        {
+          nativeStatus: "completed",
+          payload: { providerSequence: 2, settlementReference: "SIM-2" },
+        },
+        "r4-4-b-stale-2",
+      ),
+    ).rejects.toMatchObject(conflict);
+    expect(db.readDurable(id)?.status).toBe("cancelled_by_platform");
+
+    // Genuine #4 retry succeeds
+    await instB.ctrl.syncNativeStatus(
+      id,
+      {
+        nativeStatus: "completed",
+        payload: {
+          providerSequence: 4,
+          providerEventRef: "done-4",
+          settlementReference: "SIM-4",
+        },
+      },
+      "r4-4-b-retry-4",
+    );
+    expect(db.readDurable(id)).toMatchObject({
+      status: "completed_synced",
+      authoritativeSnapshot: { settlementReference: "SIM-4" },
+    });
+  });
+
+  it("allows SC-017 pre-broadcast cancel retry with expectedOfferEpoch: 0 across replay, closure retry, and fallback retry while rejecting after broadcast (Codex2 Round 4 #5)", async () => {
+    // 5a & 5b: replay + cancelForwarderTasks retry with expectedOfferEpoch: 0
+    const close = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("close failed once"))
+      .mockResolvedValue(undefined);
+    const db = createTransactionalSqlDouble();
+    const inst = await db.newInstance({
+      registerForwarderSource: vi.fn(),
+      cancelForwarderTasks: close,
+    });
+    const id = (
+      await inst.ctrl.ingestInboundOrder(
+        { ...f.inboundOrder, externalOrderId: "F09-r4-sc017-0" },
+        "r4-5-1",
+      )
+    ).data.mirrorOrderId;
+    const cancelCmd = {
+      nativeStatus: "cancelled_by_platform",
+      expectedOfferEpoch: 0,
+      payload: { providerSequence: 3, providerEventRef: "cancel-3" },
+    };
+    await expect(
+      inst.ctrl.syncNativeStatus(id, cancelCmd as never, "r4-5-req"),
+    ).rejects.toThrow("close failed once");
+    expect(close).toHaveBeenCalledTimes(1);
+
+    // Original body + requestId retries task closure cleanly
+    const retried = await inst.ctrl.syncNativeStatus(
+      id,
+      cancelCmd as never,
+      "r4-5-req",
+    );
+    expect(retried.data.status).toBe("cancelled_by_platform");
+    expect(close).toHaveBeenCalledTimes(2);
+
+    // Post-commit idempotent replay also succeeds
+    const replayed = await inst.ctrl.syncNativeStatus(
+      id,
+      cancelCmd as never,
+      "r4-5-req",
+    );
+    expect(replayed.data.status).toBe("cancelled_by_platform");
+
+    // 5c: first order write fails, fallback succeeds -> retry with expectedOfferEpoch: 0 succeeds
+    const id2 = (
+      await inst.ctrl.ingestInboundOrder(
+        { ...f.inboundOrder, externalOrderId: "F09-r4-sc017-fb" },
+        "r4-5c-1",
+      )
+    ).data.mirrorOrderId;
+    db.rejectNextPersist(1);
+    await expect(
+      inst.ctrl.syncNativeStatus(id2, cancelCmd as never, "r4-5c-req"),
+    ).rejects.toMatchObject({
+      response: { error: { code: "FORWARDER_PERSISTENCE_ACK_UNCERTAIN" } },
+    });
+    expect(db.readDurable(id2)?.status).toBe("sync_failed");
+    const recovered = await inst.ctrl.syncNativeStatus(
+      id2,
+      cancelCmd as never,
+      "r4-5c-req",
+    );
+    expect(recovered.data.status).toBe("cancelled_by_platform");
+    expect(db.readDurable(id2)?.reconciliationJob?.status).toBe("completed");
+
+    // 5d: negative control — after broadcastOrder, expectedOfferEpoch: 0 is rejected as superseded
+    const id3 = (
+      await inst.ctrl.ingestInboundOrder(
+        { ...f.inboundOrder, externalOrderId: "F09-r4-sc017-bcast" },
+        "r4-5d-1",
+      )
+    ).data.mirrorOrderId;
+    await inst.ctrl.broadcastOrder(
+      id3,
+      { candidateDriverIds: [driverId] },
+      "r4-5d-2",
+    );
+    await expect(
+      inst.ctrl.syncNativeStatus(id3, cancelCmd as never, "r4-5d-req"),
+    ).rejects.toMatchObject({
+      status: 409,
+      response: { error: { code: "FORWARDED_OFFER_SUPERSEDED" } },
+    });
+  });
 });

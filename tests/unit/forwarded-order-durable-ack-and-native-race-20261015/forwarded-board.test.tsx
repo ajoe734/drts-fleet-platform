@@ -299,6 +299,7 @@ describe("forwarded order outcomes and operator draft ownership", () => {
         body: {
           nativeStatus: "completed",
           expectedOfferEpoch: 1,
+          expectedUpdatedAt: when,
           payload: { settlementReference: "SIM-only-for-from" },
         },
       },
@@ -320,6 +321,7 @@ describe("forwarded order outcomes and operator draft ownership", () => {
         body: {
           nativeStatus: "confirmed_by_platform",
           expectedOfferEpoch: 1,
+          expectedUpdatedAt: when,
         },
       },
     );
@@ -381,6 +383,7 @@ describe("forwarded order outcomes and operator draft ownership", () => {
         body: {
           nativeStatus: "confirmed_by_platform",
           expectedOfferEpoch: 1,
+          expectedUpdatedAt: when,
           payload: { providerSequence: 1 },
         },
       },
@@ -654,6 +657,7 @@ describe("forwarded order outcomes and operator draft ownership", () => {
         body: {
           nativeStatus: "confirmed_by_platform",
           expectedOfferEpoch: 1,
+          expectedUpdatedAt: when,
         },
       },
     );
@@ -695,7 +699,13 @@ describe("forwarded order outcomes and operator draft ownership", () => {
     await waitFor(() => expect(api.post).toHaveBeenCalledTimes(1));
     expect(api.post).toHaveBeenLastCalledWith(
       "/api/forwarder/orders/two/sync-status",
-      { body: { nativeStatus: "completed", expectedOfferEpoch: 1 } },
+      {
+        body: {
+          nativeStatus: "completed",
+          expectedOfferEpoch: 1,
+          expectedUpdatedAt: "2026-05-19T05:00:00Z",
+        },
+      },
     );
 
     // Manual fallback on received (epoch 0)
@@ -712,6 +722,7 @@ describe("forwarded order outcomes and operator draft ownership", () => {
         body: expect.objectContaining({
           reason: "check provider",
           expectedOfferEpoch: 0,
+          expectedUpdatedAt: when,
         }),
       },
     );
@@ -733,6 +744,7 @@ describe("forwarded order outcomes and operator draft ownership", () => {
           errorCode: "SIM_ERR",
           errorMessage: "SIM failure",
           expectedOfferEpoch: 0,
+          expectedUpdatedAt: when,
         }),
       },
     );
@@ -751,6 +763,8 @@ describe("forwarded order outcomes and operator draft ownership", () => {
         body: expect.objectContaining({
           nativeStatus: "completed",
           expectedOfferEpoch: 1,
+          expectedUpdatedAt: when,
+          expectedReconciliationJobId: "SIM-job",
         }),
       },
     );
@@ -776,6 +790,7 @@ describe("forwarded order outcomes and operator draft ownership", () => {
         body: {
           nativeStatus: "completed",
           expectedOfferEpoch: 1,
+          expectedUpdatedAt: "2026-05-19T05:00:00Z",
           payload: {
             providerSequence: 2,
             settlementReference: "SIM-only-round-1",
