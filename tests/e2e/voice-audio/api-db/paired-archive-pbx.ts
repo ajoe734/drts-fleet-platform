@@ -13,7 +13,10 @@ import type { ObjectStoreClient } from "../../../../apps/voice-media-worker/src/
 // @ts-expect-error -- untyped harness module
 import { matchesHeardNoticeAudio } from "../scenario/ua-caller.mjs";
 // @ts-expect-error -- untyped harness module
-import { encodeWavPcm16 } from "../sip-to-llm-sim/audio-synth.mjs";
+import {
+  encodeWavPcm16,
+  ulawToPcm16Le,
+} from "../sip-to-llm-sim/audio-synth.mjs";
 
 import type { VoiceRecordingFinalization } from "@drts/contracts";
 import type { PbxPairedCapture } from "../../../../apps/voice-media-worker/src/recording/pbx-paired-pcm";
@@ -227,6 +230,8 @@ export function verifyPairedDirections(
       )
     );
   };
+  const foreign = (audio: Uint8Array, other: Clip) =>
+    strongestForeignCorrelation(audio, other.ulaw);
   assert(match(pcm.inbound, caller), "missing caller in inbound recording");
   assert(
     match(pcm.outbound, disclosure),
@@ -236,6 +241,53 @@ export function verifyPairedDirections(
     !match(pcm.inbound, disclosure) && !match(pcm.outbound, caller),
     "crossed or mixed tracks",
   );
+  // Whole-track scan: the other participant's clip must not appear at ANY
+  // offset (late appends or mixes included), not only near the start.
+  assert(
+    foreign(pcm.inbound, disclosure) < FOREIGN_CORRELATION_LIMIT,
+    "disclosure audio present in inbound recording",
+  );
+  assert(
+    foreign(pcm.outbound, caller) < FOREIGN_CORRELATION_LIMIT,
+    "caller audio present in outbound recording",
+  );
+}
+
+/** Above this normalized correlation a clip counts as present, even when
+ * mixed with other legitimate sound. Unrelated audio stays far below. */
+const FOREIGN_CORRELATION_LIMIT = 0.3;
+
+/** Highest normalized correlation of the full clip against every 1-sample
+ * offset of the track (8 kHz PCM16 LE). */
+function strongestForeignCorrelation(
+  track: Uint8Array,
+  clipUlaw: Uint8Array,
+): number {
+  const toSamples = (b: Uint8Array) => {
+    const buf = Buffer.from(b.buffer, b.byteOffset, b.byteLength);
+    const out = new Float64Array(buf.byteLength >> 1);
+    for (let i = 0; i < out.length; i++) out[i] = buf.readInt16LE(i * 2);
+    return out;
+  };
+  const x = toSamples(track);
+  const c = toSamples(ulawToPcm16Le(clipUlaw));
+  const n = c.length;
+  if (n === 0 || x.length < n) return 0;
+  let clipEnergy = 0;
+  for (let i = 0; i < n; i++) clipEnergy += c[i]! * c[i]!;
+  if (clipEnergy === 0) return 0;
+  const energy = new Float64Array(x.length + 1);
+  for (let i = 0; i < x.length; i++) energy[i + 1] = energy[i]! + x[i]! * x[i]!;
+  let best = 0;
+  for (let off = 0; off + n <= x.length; off++) {
+    const window = energy[off + n]! - energy[off]!;
+    if (window < clipEnergy * 0.01) continue;
+    let dot = 0;
+    for (let i = 0; i < n; i++) dot += x[off + i]! * c[i]!;
+    const score = dot / Math.sqrt(window * clipEnergy);
+    if (score > best) best = score;
+  }
+  return best;
 }
 
 /** While dispatch is still on hold, exercise the *real* immutable manifest

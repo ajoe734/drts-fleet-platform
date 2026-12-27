@@ -1336,7 +1336,16 @@ function createSpikeRecorder(
   let sessionId: string;
   let scope: RecordingScope;
   let sealed: PbxPairedCapture | undefined;
+  let finalizeEntered = 0;
+  let finalizeRejected = 0;
   return {
+    async finalizedCount(id: string, s: RecordingScope) {
+      return (await journal.read(id, s)).filter((e) => e.kind === "finalized")
+        .length;
+    },
+    finalizeStats() {
+      return { entered: finalizeEntered, rejected: finalizeRejected };
+    },
     async attach(
       id: string,
       legId: string,
@@ -1494,8 +1503,16 @@ function createSpikeRecorder(
         epoch: attached.epoch,
       });
       verified = undefined;
-      await prefix?.checkPrefix();
-      const final = await continuation.finalize(sessionId, scope, attached);
+      // The first outage must surface inside the Worker's own finalize
+      // verification, so no helper pre-reads the checkpoint here.
+      finalizeEntered += 1;
+      let final: Awaited<ReturnType<RecordingContinuation["finalize"]>>;
+      try {
+        final = await continuation.finalize(sessionId, scope, attached);
+      } catch (error) {
+        finalizeRejected += 1;
+        throw error;
+      }
       expect(final.coverage).toMatchObject({
         endMs: sealed.endMs,
         endedAt: sealed.utcEnd,
@@ -3421,6 +3438,16 @@ async function verifyRealPbxSameCallDispatch(params: {
       .runOnce({ supportedTypes: ["finalize_recording"] })
       .finally(() => outage.mockRestore());
     expect(failures).toBeGreaterThan(0);
+    // The Worker's formal finalize was entered once and itself refused the
+    // unreadable checkpoint: no finalized journal event, no CRM binding.
+    expect(recorder.finalizeStats()).toEqual({ entered: 1, rejected: 1 });
+    expect(await recorder.finalizedCount(sessionId, expectedScope)).toBe(0);
+    const unbound = await database.query(
+      `SELECT 1 FROM crm.phase1_call_sessions WHERE call_id=$1 AND voice_session_id=$2
+         AND (record->>'recordingState') IS DISTINCT FROM 'bound' AND (record->>'recordingEvidenceRef') IS NULL`,
+      [apiCallId, sessionId],
+    );
+    expect(unbound.rows).toHaveLength(1);
     expect(firstAttempt).toMatchObject({
       workType: "finalize_recording",
       success: false,
