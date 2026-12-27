@@ -8464,6 +8464,15 @@ export class OwnedMobilityService
             requestId,
           );
           await this.recheckOfferRadius(bundle, tx);
+          if (bundle.assignment.assignmentVersion) {
+            // Autonomous offer rounds start at 1. The job history already
+            // includes candidate selection and may include prior timeouts.
+            bundle.dispatchAttempt.sequence =
+              await this.ownedMobilityRepository!.nextLockedDispatchAttemptSequence(
+                tx,
+                dispatchJob.dispatchJobId,
+              );
+          }
           // SD §7.6: the new assignment row must exist before it can be
           // referenced by `dispatch_resource_reservations.assignment_id`,
           // which is an immediate (non-deferrable) FK against
@@ -13548,6 +13557,36 @@ export class OwnedMobilityService
     this.dispatchSchedulerSweepTimer.unref?.();
   }
 
+  private async expireScheduledAssignment(
+    assignment: DispatchAssignmentRecord,
+  ) {
+    const { orderId, assignmentId, assignmentVersion } = assignment;
+    // The autonomous executor needs the order, prior offers and supply
+    // before it can retry. These may all be new to this instance.
+    if (assignmentVersion && assignmentVersion > 0) {
+      await this.prepareOrderAction({ orderId });
+      if (this.isAutomaticOwnedOffer(assignment)) {
+        const result =
+          await this.getAutonomousDispatchExecutor().handleOfferTimeout({
+            orderId,
+            targetJobId: assignment.dispatchJobId,
+            targetAssignmentId: assignmentId,
+            round: assignmentVersion,
+            assignmentVersion,
+            acceptanceDeadline: assignment.acceptanceDeadline!,
+          });
+        return result.outcome === "timed_out_and_retried";
+      }
+    }
+    const result = await this.handleDispatchTimeout(
+      orderId,
+      "acceptance_timeout",
+      undefined,
+      { targetAssignmentId: assignmentId },
+    );
+    return result.escalationAction !== "superseded";
+  }
+
   private reportDispatchSchedulerSweepFailure(
     error: unknown,
     phase:
@@ -13644,6 +13683,13 @@ export class OwnedMobilityService
             summary.matchingTimeouts += 1;
           }
         } catch (error) {
+          // The locked read detected a different job or assignment while
+          // acquiring locks. The selected timer has been superseded.
+          if (
+            error instanceof OwnedOrderVersionConflictError &&
+            error.orderId === job.orderId
+          )
+            continue;
           summary.failures += 1;
           this.reportDispatchSchedulerSweepFailure(
             error,
@@ -13661,35 +13707,15 @@ export class OwnedMobilityService
       );
       for (const assignment of overdueAssignments) {
         try {
-          // The autonomous executor reads the order, assignment history and
-          // supply before retrying. They may all be new to this instance.
-          if ((assignment.assignmentVersion ?? 0) > 0) {
-            await this.prepareOrderAction({ orderId: assignment.orderId });
-          }
-          if (this.isAutomaticOwnedOffer(assignment)) {
-            const result =
-              await this.getAutonomousDispatchExecutor().handleOfferTimeout({
-                orderId: assignment.orderId,
-                targetJobId: assignment.dispatchJobId,
-                targetAssignmentId: assignment.assignmentId,
-                round: assignment.assignmentVersion!,
-                assignmentVersion: assignment.assignmentVersion!,
-                acceptanceDeadline: assignment.acceptanceDeadline!,
-              });
-            if (result.outcome === "timed_out_and_retried")
-              summary.acceptanceTimeouts += 1;
-            continue;
-          }
-          const result = await this.handleDispatchTimeout(
-            assignment.orderId,
-            "acceptance_timeout",
-            undefined,
-            { targetAssignmentId: assignment.assignmentId },
-          );
-          if (result.escalationAction !== "superseded") {
+          if (await this.expireScheduledAssignment(assignment)) {
             summary.acceptanceTimeouts += 1;
           }
         } catch (error) {
+          if (
+            error instanceof OwnedOrderVersionConflictError &&
+            error.orderId === assignment.orderId
+          )
+            continue;
           summary.failures += 1;
           this.reportDispatchSchedulerSweepFailure(
             error,

@@ -56,6 +56,7 @@ describe("PostgreSQL dispatch scheduler continuity", () => {
   const tick = (elapsed: number) => vi.setSystemTime(base + elapsed);
   beforeEach(() => {
     vi.stubEnv("DISPATCH_MATCHING_TIMEOUT_MS", undefined);
+    vi.stubEnv("DISPATCH_ACCEPTANCE_TIMEOUT_MS", undefined);
     base = Date.now();
     vi.useFakeTimers({ toFake: ["Date"] });
     tick(0);
@@ -373,6 +374,31 @@ describe("PostgreSQL dispatch scheduler continuity", () => {
     20_000,
   );
 
+  it("does not report a failed timeout when an assignment commits during job lock acquisition", async () => {
+    const a = await start();
+    const job = await match(a);
+    const b = await start();
+    tick(90_001);
+    // A holds the job row, but its assignment is still invisible when B
+    // checks active assignments and starts waiting for that same row.
+    const release = await lock(
+      "LOCK TABLE ops.phase1_dispatch_trace_logs IN SHARE MODE",
+    );
+    const assigning = assign(a, job);
+    let sweep;
+    try {
+      await waitForLocks("INSERT INTO ops.phase1_dispatch_trace_logs");
+      sweep = b.service.runDispatchSchedulerSweep();
+      await waitForLocks("FROM ops.phase1_dispatch_jobs");
+    } finally {
+      await release();
+    }
+    const offer = await assigning;
+    expect(await sweep).toEqual(summary());
+    expect((await history(job.orderId)).timeouts).toEqual([]);
+    await verifyOffer(await start(), job.orderId, offer, "assigned");
+  }, 20_000);
+
   it("resumes an autonomous offer through its original executor", async () => {
     const b = await start();
     const a = await start();
@@ -396,9 +422,17 @@ describe("PostgreSQL dispatch scheduler continuity", () => {
       await reader.repository.findDispatchAssignmentForRead(
         first.assignmentId!,
       ),
-    ).toMatchObject({ status: "cancelled" });
-    expect((await history(orderId)).timeouts).toMatchObject([
-      { job: first.dispatchJobId },
+    ).toMatchObject({ status: "cancelled", assignmentVersion: 1 });
+    const state = await history(orderId);
+    // The only eligible driver has already had the first offer.
+    expect(state.jobs).toMatchObject([{ status: "no_supply" }]);
+    expect(state.timeouts).toMatchObject([{ job: first.dispatchJobId }]);
+    expect(
+      state.attempts.map(({ sequence, outcome }) => [sequence, outcome]),
+    ).toEqual([
+      [1, "candidate_found"],
+      [2, "assigned"],
+      [3, "timed_out"],
     ]);
   }, 20_000);
 });

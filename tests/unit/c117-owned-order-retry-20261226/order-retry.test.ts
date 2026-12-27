@@ -192,7 +192,7 @@ describe("POST /api/orders on independent PostgreSQL pools", () => {
         apply(target, self, args) {
           const result = Reflect.apply(target, self, args);
           if (args[0] !== "COMMIT" || dropped) return result;
-          return result.then(() => {
+          return Promise.resolve(result).then(() => {
             dropped = true;
             throw new Error("Simulated lost COMMIT acknowledgement");
           });
