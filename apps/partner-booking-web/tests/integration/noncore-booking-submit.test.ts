@@ -15,6 +15,7 @@ import ProgramSite from "@/app/[tenantSlug]/program/site/page";
 import { PartnerBookingForm } from "@/components/partner-booking-form";
 import {
   createDefaultPartnerBookingDraft,
+  getPartnerMapSubmitGate,
   type PartnerBookingDraftValues,
   type PartnerBookingSubmission,
 } from "@/lib/partner-booking-form";
@@ -699,6 +700,95 @@ describe("actual PartnerBookingForm", () => {
       providerAvailable: false,
     });
   }, 15000);
+
+  it("F08 preserves outside_service_area and empty-text blocking during map outage while blocking stale edits when healthy", () => {
+    const pickupPin = {
+      address: "Taipei 101",
+      coordinateSource: "provider_candidate" as const,
+      lat: 25.033,
+      lng: 121.5654,
+    };
+    const dropoffPin = {
+      address: "Taipei Main Station",
+      coordinateSource: "provider_candidate" as const,
+      lat: 25.047762,
+      lng: 121.517017,
+    };
+    const providerDown = {
+      available: false,
+      degraded: true,
+      reasonCode: "provider_unhealthy" as const,
+    };
+    const providerUp = {
+      available: true,
+      degraded: false,
+      reasonCode: "available" as const,
+    };
+    const notServiceable = {
+      decision: "not_serviceable" as const,
+      serviceProductType: "credit_card_airport_transfer" as const,
+      evaluatedAt: "2026-12-27T00:00:00.000Z",
+      stops: [],
+      serviceAreaCodes: [],
+      geometryVersionRefs: [],
+      reasonCodes: ["out_of_area"],
+      reasonMessages: [],
+    };
+    const serviceable = {
+      ...notServiceable,
+      decision: "serviceable" as const,
+      serviceAreaCodes: ["TPE"],
+      reasonCodes: ["ok"],
+    };
+
+    expect(
+      getPartnerMapSubmitGate({
+        draft: {
+          pickupAddress: "Taipei 101",
+          dropoffAddress: "Taoyuan Airport T1",
+        },
+        pickup: pickupPin,
+        dropoff: dropoffPin,
+        serviceability: notServiceable,
+        providerState: providerDown,
+      }),
+    ).toEqual({
+      blocking: true,
+      code: "outside_service_area",
+    });
+
+    expect(
+      getPartnerMapSubmitGate({
+        draft: {
+          pickupAddress: "",
+          dropoffAddress: "Taoyuan Airport T1",
+        },
+        pickup: pickupPin,
+        dropoff: dropoffPin,
+        serviceability: serviceable,
+        providerState: providerDown,
+      }),
+    ).toEqual({
+      blocking: true,
+      code: "coordinates_required",
+    });
+
+    expect(
+      getPartnerMapSubmitGate({
+        draft: {
+          pickupAddress: "Taipei 101",
+          dropoffAddress: "Edited Dropoff Address",
+        },
+        pickup: pickupPin,
+        dropoff: dropoffPin,
+        serviceability: serviceable,
+        providerState: providerUp,
+      }),
+    ).toEqual({
+      blocking: true,
+      code: "coordinates_required",
+    });
+  });
 
   it.each(["single", "tour"] as const)(
     "F08 waits for a new map selection after a %s transfer address edit",

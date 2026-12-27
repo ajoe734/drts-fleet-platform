@@ -915,14 +915,13 @@ export function getPartnerMapSubmitGate(params: {
   ) {
     return { blocking: true, code: "coordinates_required" };
   }
-  const pickup = matchingPartnerMapAddress(
-    params.pickup,
-    params.draft.pickupAddress,
-  );
-  const dropoff = matchingPartnerMapAddress(
-    params.dropoff,
-    params.draft.dropoffAddress,
-  );
+  const providerUnavailable = params.providerState?.available === false;
+  const pickup = providerUnavailable
+    ? params.pickup
+    : matchingPartnerMapAddress(params.pickup, params.draft.pickupAddress);
+  const dropoff = providerUnavailable
+    ? params.dropoff
+    : matchingPartnerMapAddress(params.dropoff, params.draft.dropoffAddress);
   const baseGate = evaluateAddressSubmitGate({
     pickup,
     dropoff,
@@ -934,13 +933,23 @@ export function getPartnerMapSubmitGate(params: {
 
   if (
     baseGate.code === "coordinates_required" &&
-    params.providerState &&
-    !params.providerState.available &&
+    providerUnavailable &&
     hasTextAddressFallback(params.draft)
   ) {
     return {
       blocking: false,
       code: "dispatch_manual_review_required",
+    };
+  }
+
+  if (
+    !baseGate.blocking &&
+    providerUnavailable &&
+    !hasTextAddressFallback(params.draft)
+  ) {
+    return {
+      blocking: true,
+      code: "coordinates_required",
     };
   }
 
