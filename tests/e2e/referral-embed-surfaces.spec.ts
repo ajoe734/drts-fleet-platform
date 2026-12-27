@@ -483,6 +483,7 @@ test.describe("referral embed surfaces", () => {
     const iframeUrl = new URL(startPath, baseURL).toString();
     const blockedFailures: string[] = [];
     const docResponses: Array<{
+      resourceType: string;
       url: string;
       status: number;
       decision: string | undefined;
@@ -503,8 +504,10 @@ test.describe("referral embed surfaces", () => {
       request(): { resourceType(): string };
       headers(): Record<string, string>;
     }) => {
-      if (response.request().resourceType() === "document") {
+      const resourceType = response.request().resourceType();
+      if (resourceType === "document" || resourceType === "fetch") {
         docResponses.push({
+          resourceType,
           url: response.url(),
           status: response.status(),
           decision: response.headers()["x-drts-embed-decision"],
@@ -552,15 +555,15 @@ test.describe("referral embed surfaces", () => {
       await expect(frame.getByText("可改用網站")).toBeVisible();
       await expect(frame.getByText(/重新驗證身分後叫車/)).toBeVisible();
 
-      const fallbackDoc = docResponses.find((r) => {
+      const fallbackResp = docResponses.find((r) => {
         const u = new URL(r.url);
         return (
           u.pathname === `/embed/${unknownHostEntrySlug!}` &&
           u.searchParams.get("state") === "fallback"
         );
       });
-      expect(fallbackDoc?.status).toBe(200);
-      expect(fallbackDoc?.decision).toBe("allowed");
+      expect(fallbackResp?.status).toBe(200);
+      expect(fallbackResp?.decision).toBe("allowed");
 
       const standaloneLink = frame.getByRole("link", {
         name: "前往獨立叫車網站",
@@ -597,7 +600,8 @@ test.describe("referral embed surfaces", () => {
 
       expect(blockedFailures).toEqual([]);
       const loginDoc = docResponses.find(
-        (r) => new URL(r.url).pathname === "/login",
+        (r) =>
+          r.resourceType === "document" && new URL(r.url).pathname === "/login",
       );
       expect(loginDoc?.status).toBe(200);
       expect(loginDoc?.xFrameOptions?.toUpperCase()).toBe("DENY");
@@ -623,6 +627,7 @@ test.describe("referral embed surfaces", () => {
     const embedOrigin = new URL(baseURL!).origin;
     const blockedFailures: string[] = [];
     const docResponses: Array<{
+      resourceType: string;
       url: string;
       status: number;
       decision: string | undefined;
@@ -643,8 +648,10 @@ test.describe("referral embed surfaces", () => {
       request(): { resourceType(): string };
       headers(): Record<string, string>;
     }) => {
-      if (response.request().resourceType() === "document") {
+      const resourceType = response.request().resourceType();
+      if (resourceType === "document" || resourceType === "fetch") {
         docResponses.push({
+          resourceType,
           url: response.url(),
           status: response.status(),
           decision: response.headers()["x-drts-embed-decision"],
@@ -677,6 +684,16 @@ test.describe("referral embed surfaces", () => {
       );
       await expect(page.getByText("可改用網站")).toBeVisible();
       await expect(page.getByText(/重新驗證身分後叫車/)).toBeVisible();
+
+      const fallbackResp = docResponses.find((r) => {
+        const u = new URL(r.url);
+        return (
+          u.pathname === `/embed/${unknownHostEntrySlug!}` &&
+          u.searchParams.get("state") === "fallback"
+        );
+      });
+      expect(fallbackResp?.status).toBe(200);
+      expect(fallbackResp?.decision).toBe("allowed");
 
       const standaloneLink = page.getByRole("link", {
         name: "前往獨立叫車網站",
@@ -713,7 +730,8 @@ test.describe("referral embed surfaces", () => {
 
       expect(blockedFailures).toEqual([]);
       const loginDoc = docResponses.find(
-        (r) => new URL(r.url).pathname === "/login",
+        (r) =>
+          r.resourceType === "document" && new URL(r.url).pathname === "/login",
       );
       expect(loginDoc?.status).toBe(200);
       expect(loginDoc?.xFrameOptions?.toUpperCase()).toBe("DENY");
