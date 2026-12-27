@@ -1919,6 +1919,7 @@ export class OwnedMobilityRepository {
   async loadOrderCancellationForUpdate(
     executor: OwnedMobilityQueryExecutor,
     orderId: string,
+    options?: { includeAttemptSequences: boolean },
   ) {
     const assignments = await executor.query<JsonRecordRow>(
       `SELECT record FROM ops.phase1_dispatch_assignments
@@ -1975,16 +1976,17 @@ export class OwnedMobilityRepository {
         current.aggregateVersion,
       );
     }
-    // Read the history in the recheck, after acquiring the job and order
-    // locks. A writer we waited for may have just appended an attempt.
+    // Only a timeout or autonomous offer needs the last sequence. Read it
+    // in the recheck, after any writer we waited for has committed.
+    const historyColumn = options?.includeAttemptSequences
+      ? `, (SELECT MAX(a.sequence) FROM ops.phase1_dispatch_attempts a
+             WHERE a.dispatch_job_id = phase1_dispatch_jobs.dispatch_job_id) AS last_sequence`
+      : "";
     const latestJobs = await executor.query<{
       dispatch_job_id: string;
-      last_sequence: number | null;
+      last_sequence?: number | null;
     }>(
-      `SELECT dispatch_job_id,
-              (SELECT MAX(a.sequence) FROM ops.phase1_dispatch_attempts a
-               WHERE a.dispatch_job_id = j.dispatch_job_id) AS last_sequence
-       FROM ops.phase1_dispatch_jobs j
+      `SELECT dispatch_job_id${historyColumn} FROM ops.phase1_dispatch_jobs
        WHERE order_id = $1 AND status <> 'closed' ORDER BY dispatch_job_id`,
       [orderId],
     );
@@ -2035,7 +2037,7 @@ export class OwnedMobilityRepository {
         referralRoute?.rows[0]?.passenger_subject_ref ?? null,
       assignment,
       task,
-      ...(latestJobs.rows.length > 0 && {
+      ...(options?.includeAttemptSequences && {
         lastAttemptSequences: new Map(
           latestJobs.rows.map((row) => [
             row.dispatch_job_id,

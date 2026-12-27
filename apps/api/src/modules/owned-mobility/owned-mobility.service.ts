@@ -8335,10 +8335,11 @@ export class OwnedMobilityService
     requestId?: string,
     options?: CreateDispatchAssignmentOptions,
   ): MaybePromise<DispatchAssignmentResult> {
-    const guard =
-      options?.dispatchAttemptSequence && !options.previousAssignmentId
-        ? this.dispatchGuard(order, dispatchJob)
-        : undefined;
+    const autonomousOffer =
+      !!options?.dispatchAttemptSequence && !options.previousAssignmentId;
+    const guard = autonomousOffer
+      ? this.dispatchGuard(order, dispatchJob)
+      : undefined;
     guard?.();
     if (this.ownedMobilityRepository?.isEnabled()) {
       // Legacy creation/matching entry points return before their writes finish.
@@ -8351,6 +8352,7 @@ export class OwnedMobilityService
             await this.ownedMobilityRepository!.loadOrderCancellationForUpdate(
               tx,
               order.orderId,
+              { includeAttemptSequences: autonomousOffer },
             );
           guard?.(current);
           if (
@@ -15122,6 +15124,7 @@ export class OwnedMobilityService
       ? await this.ownedMobilityRepository!.loadOrderCancellationForUpdate(
           tx,
           orderId,
+          { includeAttemptSequences: true },
         )
       : null;
     const order = current?.order ?? this.requireOrder(orderId);
