@@ -1567,7 +1567,11 @@ export class VoiceHandoffService {
           !session ||
           item.voiceSessionId !== command.voiceSessionId ||
           session.leaseEpoch !== command.expectedLeaseEpoch ||
-          session.controlOwner !== "human"
+          session.controlOwner !== "human" ||
+          // The caller's hangup keeps the owner and the lease. An ACK that comes
+          // late must not open the call again.
+          session.dialogState === "closed" ||
+          session.mediaState === "ended"
         ) {
           throw new ApiRequestError(
             409,
