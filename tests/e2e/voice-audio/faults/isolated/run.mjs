@@ -17,6 +17,7 @@ import {
   openFaultStore,
 } from "../fault-postgres-store.mjs";
 import { runCall } from "./call.mjs";
+import { REFUSED_AFTER_END } from "../fault-policy.mjs";
 import { createCases } from "./cases.mjs";
 import { createRecogniser, echoOf, voice } from "./provider-peer.mjs";
 import {
@@ -271,7 +272,11 @@ try {
           const { attempt, resent } = call;
           const required = {
             lifecycle: result.lifecycle === "pass",
-            resend: !resent || result.resent === "idempotent_replay",
+            // Only the caller who hung up is not there to be answered again.
+            resend:
+              !resent ||
+              result.resent ===
+                (name === "hangup" ? REFUSED_AFTER_END : "idempotent_replay"),
             recovery: !attempt || result.assessment.ok,
             once: !attempt || result.injectedAgain === 0,
             receipt: !attempt || result.afterReceipt?.status === "succeeded",
@@ -296,16 +301,25 @@ try {
         const result = summary.calls[call.name];
         if (call.resent) {
           result.expired = await cases.resendExpired(call);
-          const { outcome, sameReceipt, wrote } = result.expired;
-          if (outcome !== "idempotent_replay" || !sameReceipt || wrote.length)
+          const { hangupReported, outcome, sameReceipt, wrote } =
+            result.expired;
+          // By now the caller has hung up, which closes the call as soon as the
+          // API hears of it. Only a Worker that was stopped during its call
+          // cannot tell, and the next one does not either.
+          if (!hangupReported && call.name !== "worker_restart")
+            failures.push(`${call.name}: hangup not reported`);
+          const expected = hangupReported
+            ? REFUSED_AFTER_END
+            : "idempotent_replay";
+          if (outcome !== expected || !sameReceipt || wrote.length)
             failures.push(`${call.name}: expired resend`);
         }
         await scenarios[call.name].after?.(call);
         if (call.late) {
           result.late = call.late;
-          const { statusCode, wrote, orderId } = call.late;
-          if (statusCode < 300 && call.late.outcome === "ok")
-            failures.push(`${call.name}: the late answer was accepted`);
+          const { outcome, wrote, orderId } = call.late;
+          if (outcome !== REFUSED_AFTER_END)
+            failures.push(`${call.name}: the late answer was not refused`);
           if (wrote.length || orderId)
             failures.push(`${call.name}: the late answer booked`);
         }

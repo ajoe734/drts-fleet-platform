@@ -22,6 +22,8 @@ import {
   vi,
 } from "vitest";
 
+import { CallcenterRepository } from "../../../apps/api/src/modules/callcenter/callcenter.repository";
+import { CallcenterService } from "../../../apps/api/src/modules/callcenter/callcenter.service";
 import { VoiceBookingController } from "../../../apps/api/src/modules/voice-booking/voice-booking.controller";
 import {
   PBX_RECORDING_CONSENT,
@@ -747,6 +749,161 @@ describe.skipIf(!connectionString)(
       ).toBeUndefined();
     });
 
+    function callcenterForRead() {
+      return new CallcenterService(
+        pg.auditService,
+        new CallcenterRepository(pg.database),
+        pg.bookingRepo,
+        undefined,
+        pg.handoffQueueService,
+      );
+    }
+
+    async function expectClosedCall(call: Call, endedAt: string) {
+      const read = callcenterForRead();
+      const expected = {
+        callId: call.callId,
+        voiceSessionId: call.sessionId,
+        status: "closed",
+        endedAt,
+        conversationMode: "closed",
+      };
+      const detail = await read.getCallSessionForRead(call.callId);
+      const list = await read.listCallSessionsForRead();
+      expect(detail).toMatchObject(expected);
+      expect(list.filter((row) => row.callId === call.callId)).toEqual([
+        expect.objectContaining(expected),
+      ]);
+      expect(detail.flags.filter((flag) => flag === "closed")).toEqual([
+        "closed",
+      ]);
+      const { rows } = await pg.pool.query(
+        `SELECT c.status, c.record->>'status' AS json_status, c.record->>'endedAt' AS ended_at,
+          s.dialog_state, s.media_state, s.conversation_mode
+          FROM crm.phase1_call_sessions c JOIN voice.session s
+            ON s.call_id=c.call_id AND s.voice_session_id=c.voice_session_id
+          WHERE s.voice_session_id=$1`,
+        [call.sessionId],
+      );
+      expect(rows).toEqual([
+        {
+          status: "closed",
+          json_status: "closed",
+          ended_at: endedAt,
+          dialog_state: "closed",
+          media_state: "ended",
+          conversation_mode: "closed",
+        },
+      ]);
+    }
+
+    it("closes only the matching PBX call in the callcenter, with the same rollback and replay boundary", async () => {
+      const call = await admit();
+      const other = await admit();
+      const before = await pg.sessionService.getSession(call.sessionId);
+      const endedAt = call.at(2000);
+      const command = {
+        voiceSessionId: call.sessionId,
+        expectedSessionVersion: before.sessionVersion,
+        expectedLeaseEpoch: before.leaseEpoch,
+        pbxCarrierLegId: call.carrierLegId,
+        closeEvent: {
+          eventType: "call.ended",
+          source: "media_worker",
+          occurredAt: endedAt,
+          payload: { reason: "caller_sip_bye" },
+        },
+      };
+      const close = () =>
+        pg.sessionService.closeSessionWithFinalizeRecording(command);
+      const read = callcenterForRead();
+      const active = {
+        status: "active",
+        endedAt: null,
+        conversationMode: "active",
+      };
+      expect(await read.getCallSessionForRead(call.callId)).toMatchObject(
+        active,
+      );
+      await expect(
+        pg.sessionService.closeSessionWithFinalizeRecording({
+          ...command,
+          pbxCarrierLegId: other.carrierLegId,
+        }),
+      ).rejects.toMatchObject({ code: "VOICE_SESSION_NOT_OWNER" });
+      await expect(
+        pg.sessionService.closeSessionWithFinalizeRecording({
+          ...command,
+          expectedSessionVersion: before.sessionVersion + 1,
+        }),
+      ).rejects.toThrow();
+      const reports: Array<() => void> = [];
+      await expect(
+        pg.sessionRepo.withTransaction(async (executor) => {
+          await pg.sessionService.closeSessionWithFinalizeRecording(command, {
+            executor,
+            afterCommit(callback) {
+              reports.push(callback);
+            },
+          });
+          throw new Error("synthetic rollback");
+        }),
+      ).rejects.toThrow("synthetic rollback");
+      expect(reports).toHaveLength(1);
+      expect(await read.getCallSessionForRead(call.callId)).toMatchObject(
+        active,
+      );
+      expect(
+        (
+          await pg.pool.query(
+            "SELECT 1 FROM voice.work_item WHERE voice_session_id=$1 AND work_type='finalize_recording'",
+            [call.sessionId],
+          )
+        ).rows,
+      ).toHaveLength(0);
+      expect(await close()).toMatchObject({
+        deduped: false,
+        workItemEnqueued: true,
+      });
+      expect(await close()).toMatchObject({
+        deduped: true,
+        workItemEnqueued: false,
+      });
+      expect(
+        (
+          await pg.pool.query(
+            "SELECT 1 FROM voice.work_item WHERE voice_session_id=$1 AND work_type='finalize_recording'",
+            [call.sessionId],
+          )
+        ).rows,
+      ).toHaveLength(1);
+      expect(await read.getCallSessionForRead(other.callId)).toMatchObject(
+        active,
+      );
+      await expectClosedCall(call, endedAt);
+    });
+
+    it("preserves an earlier operator close when the carrier hangup arrives", async () => {
+      const call = await admit();
+      const read = callcenterForRead();
+      await read.closeCallSessionForWrite(call.callId, {
+        endedAt: call.at(1100),
+      });
+      const before = await pg.sessionService.getSession(call.sessionId);
+      await pg.sessionService.closeSessionWithFinalizeRecording({
+        voiceSessionId: call.sessionId,
+        expectedSessionVersion: before.sessionVersion,
+        expectedLeaseEpoch: before.leaseEpoch,
+        pbxCarrierLegId: call.carrierLegId,
+        closeEvent: {
+          eventType: "call.ended",
+          source: "media_worker",
+          occurredAt: call.at(1800),
+        },
+      });
+      await expectClosedCall(call, call.at(1100));
+    });
+
     it("keeps a silent notice and subsequent hangup unrecorded in formal session state", async () => {
       const call = await admit();
       const { notice, answer } = await playNotice(call);
@@ -775,6 +932,7 @@ describe.skipIf(!connectionString)(
         mediaState: "ended",
       });
       expect(closed.workItemEnqueued).toBe(true);
+      await expectClosedCall(call, call.at(2000));
       const unrecorded = await pg.pool.query<{ payload_ref: string }>(
         "SELECT payload_ref FROM voice.work_item WHERE dedupe_key = $1",
         [`finalize_recording:ai:${call.sessionId}`],
@@ -806,8 +964,8 @@ describe.skipIf(!connectionString)(
       ]);
     });
 
-    it("carries the same formal speech grant through API callback, scoped attachment and call close", async () => {
-      const call = await admit();
+    /** The caller agrees by voice and the recorder attaches to the call. */
+    async function attachBySpeech(call: Call) {
       const { notice } = await playNotice(call);
       const verified = new PbxCallAuthorityVerifier(
         async (token, operation) => {
@@ -889,6 +1047,12 @@ describe.skipIf(!connectionString)(
         { kind: "admission", scope },
         { kind: "attachment", scope },
       ]);
+      return { scope, evidenceRef };
+    }
+
+    it("carries the same formal speech grant through API callback, scoped attachment and call close", async () => {
+      const call = await admit();
+      const { scope, evidenceRef } = await attachBySpeech(call);
       const before = await pg.sessionService.getSession(call.sessionId);
       const closed = await pg.sessionService.closeSessionWithFinalizeRecording({
         voiceSessionId: call.sessionId,
@@ -911,6 +1075,7 @@ describe.skipIf(!connectionString)(
           recordingState: "finalizing",
         },
       });
+      await expectClosedCall(call, call.at(2000));
       const work = await pg.pool.query<{ payload_ref: string }>(
         "SELECT payload_ref FROM voice.work_item WHERE dedupe_key = $1",
         [`finalize_recording:ai:${call.sessionId}`],
@@ -929,6 +1094,52 @@ describe.skipIf(!connectionString)(
           mediaEpoch: 0,
         } as Command),
       ).toBeUndefined();
+    });
+
+    it("leaves an attached recording to its recorder when the caller hangs up, also if the recovery runs first", async () => {
+      const call = await admit();
+      const { scope } = await attachBySpeech(call);
+      const recover = () => pg.sessionService.recoverPendingRecordingSessions();
+      const work = async () =>
+        (
+          await pg.pool.query<{ status: string; payload_ref: string }>(
+            "SELECT status, payload_ref FROM voice.work_item WHERE voice_session_id = $1",
+            [call.sessionId],
+          )
+        ).rows;
+      await recover(); // Queues what earlier cases left.
+      const session = await pg.sessionService.getSession(call.sessionId);
+      await expect(
+        pg.handoffService.closePbxHandoffCarrier({
+          voiceSessionId: call.sessionId,
+          resourceScopeId: session.resourceScopeId,
+          routeProfileVersion: session.routeProfileVersion,
+          leaseEpoch: session.leaseEpoch,
+          carrierChannelId: call.providerCallId,
+          carrierLegId: call.carrierLegId,
+          occurredAt: call.at(2000),
+        }),
+      ).resolves.toEqual({ sessionClosed: true });
+      await expectClosedCall(call, call.at(2000));
+      await expect(recover()).resolves.toMatchObject({ enqueued: 0 });
+      expect(await work()).toEqual([]);
+
+      await pg.bookingRepo.appendRecordingContinuation(call.sessionId, {
+        kind: "closure",
+        eventKey: "closure",
+        scope,
+        payload: {
+          closedEventId: "recorder-closed",
+          endedAt: call.at(2000),
+          endMs: 1000,
+          checkpointRefs: [],
+        },
+      });
+      const queued = await work();
+      expect(queued).toMatchObject([{ status: "pending" }]);
+      expect(JSON.parse(queued[0]!.payload_ref)).toMatchObject(scope);
+      await expect(recover()).resolves.toMatchObject({ enqueued: 0 });
+      expect(await work()).toEqual(queued);
     });
 
     it("does not let a second speech_llm or DTMF answer override a speech_llm refusal on the same notice", async () => {

@@ -102,7 +102,7 @@ function buildP5_10Fixture(
 }
 
 function pdfResponse(
-  bytes: Uint8Array = PDF_BYTES,
+  bytes: Uint8Array<ArrayBuffer> = PDF_BYTES,
   init: { status?: number; contentType?: string; fileName?: string } = {},
 ) {
   const {
@@ -239,13 +239,11 @@ describe("receipt web file sharing (real Actions component, fetch/browser bounda
     const file = payload.files[0]!;
     expect(file.type).toBe("application/pdf");
     expect(file.name).toBe("MTX-SHARE.pdf");
+    // Settle the share result before yielding to the independent file read.
+    expect(await screen.findByText(t.ShareFinished)).toBeTruthy();
     const fileBytes = await file.arrayBuffer();
     expect(sha256(fileBytes)).toBe(sha256(PDF_BYTES));
     expect(JSON.stringify(payload)).not.toMatch(/token|bearer|\/api\//i);
-
-    await waitFor(() => {
-      expect(screen.getByText(t.ShareFinished)).toBeTruthy();
-    });
   });
 
   it("reports cancellation honestly without claiming success", async () => {

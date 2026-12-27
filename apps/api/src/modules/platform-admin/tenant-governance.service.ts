@@ -28,8 +28,13 @@ export class PlatformTenantGovernanceService {
     private readonly tenantPartnerService: TenantPartnerService,
   ) {}
 
+  readTenants() {
+    return this.tenantsService.listForRead();
+  }
+
   listSummary(
     query: PlatformTenantGovernanceSummaryQuery = {},
+    tenants = this.tenantsService.list(),
   ): PlatformTenantGovernanceSummaryResponse {
     const page = this.normalizePositiveInt(query.page, DEFAULT_PAGE);
     const pageSize = this.normalizePositiveInt(
@@ -39,8 +44,7 @@ export class PlatformTenantGovernanceService {
     );
 
     const nowMs = Date.now();
-    const rows = this.tenantsService
-      .list()
+    const rows = tenants
       .map((tenant) => this.buildSummaryRow(tenant, nowMs))
       .sort((left, right) => {
         if (right.alertFlags.length !== left.alertFlags.length) {

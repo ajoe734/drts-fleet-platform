@@ -101,13 +101,15 @@ export function confirmedMediaPatch(
     : {};
 }
 
+type CarrierCall = Pick<
+  VoiceSessionRecord,
+  "voiceSessionId" | "callId" | "providerAccountId" | "providerCallId"
+>;
+
 /** Marks the exact live inbound PBX leg ended. The caller holds the session
  * row lock and has matched the leg to it. */
-export async function endInboundCarrierLeg(
-  session: Pick<
-    VoiceSessionRecord,
-    "voiceSessionId" | "providerAccountId" | "providerCallId"
-  >,
+async function endInboundCarrierLeg(
+  session: CarrierCall,
   carrierLegId: string,
   occurredAt: string,
   executor: VoiceQueryExecutor,
@@ -133,6 +135,42 @@ export async function endInboundCarrierLeg(
       "The exact inbound PBX carrier leg could not be closed.",
     );
   }
+}
+
+/**
+ * The callcenter lists a call by its CRM record. Closes the record of the AI
+ * call whose inbound leg has ended, at the time saved on that leg. An earlier
+ * close, another session's record and a call without this leg are left alone.
+ * Lock order: the caller already holds the session row.
+ */
+async function closeCrmCallOfEndedCarrier(
+  session: CarrierCall,
+  carrierLegId: string,
+  executor: VoiceQueryExecutor,
+): Promise<void> {
+  await executor.query(
+    `UPDATE crm.phase1_call_sessions c
+       SET status = 'closed', updated_at = now(),
+           record = c.record || jsonb_build_object(
+             'status', 'closed',
+             'endedAt', COALESCE(
+               NULLIF(c.record->>'endedAt', ''),
+               to_char(leg.ended_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+             ),
+             'flags', CASE
+               WHEN c.record->'flags' @> '["closed"]'::jsonb THEN c.record->'flags'
+               WHEN jsonb_typeof(c.record->'flags') = 'array'
+                 THEN (c.record->'flags') || '["closed"]'::jsonb
+               ELSE '["closed"]'::jsonb
+             END
+           )
+      FROM voice.call_leg leg
+     WHERE c.call_id = $1 AND c.voice_session_id = $2
+       AND c.source_channel = 'voice_agent' AND c.status = 'active'
+       AND leg.leg_id = $3 AND leg.voice_session_id = c.voice_session_id
+       AND leg.leg_role = 'inbound_carrier' AND leg.ended_at IS NOT NULL`,
+    [session.callId, session.voiceSessionId, carrierLegId],
+  );
 }
 
 export type ControlCutoff = {
@@ -289,6 +327,10 @@ export interface CloseSessionWithFinalizeRecordingCommand {
   pbxCarrierLegId?: string | undefined;
   /** The hangup was handled first and already ended `pbxCarrierLegId`. */
   pbxCarrierLegAlreadyEnded?: true | undefined;
+  /** The recorder reports the end of its own recording, and that starts
+   * `finalize_recording`. The close then leaves the recording alone: it
+   * may still be in progress, or the call may have none. */
+  recordingEndsWithRecorder?: true | undefined;
   closeEvent?:
     | {
         source?: string | undefined;
@@ -1173,8 +1215,8 @@ export class VoiceSessionService {
   }
 
   /**
-   * SD §5.1/§7.3: ending media only stops new passenger commands. This only
-   * ever touches `dialog_state`/`media_state` -- it deliberately leaves
+   * SD §5.1/§7.3: ending media only stops new passenger commands. This
+   * ends the dialogue, conversation and media state -- it deliberately leaves
    * `commit_status`, `voice.command_receipt` and `voice.confirmation`
    * untouched, so an already durably-accepted command keeps reconciling
    * after the call ends. Idempotent: closing an already-closed session is a
@@ -1272,16 +1314,18 @@ export class VoiceSessionService {
         leaseEpoch: command.expectedLeaseEpoch,
       });
 
-      const recordingContext = tx
-        ? await readVoiceRecordingContext(tx, session.voiceSessionId)
-        : null;
-      if (tx && !recordingContext)
+      const startsFinalization = !command.recordingEndsWithRecorder;
+      const recordingContext =
+        tx && startsFinalization
+          ? await readVoiceRecordingContext(tx, session.voiceSessionId)
+          : null;
+      if (tx && startsFinalization && !recordingContext)
         throw new Error("Voice recording context unavailable");
 
       const closeEvent = command.closeEvent;
       const eventType = closeEvent?.eventType ?? "call.ended";
-      const sequence =
-        closeEvent?.sequence ?? session.lastAppliedControlSequence + 1;
+      const nextSequence = session.lastAppliedControlSequence + 1;
+      let sequence = closeEvent?.sequence ?? nextSequence;
       const mediaEpoch =
         closeEvent?.mediaEpoch ??
         (typeof this.repository.findAppliedMediaEpoch === "function"
@@ -1313,14 +1357,22 @@ export class VoiceSessionService {
           );
       }
 
-      // 1. Insert session event
+      // 1. Insert session event. An event that was stored but never applied
+      // can hold the next sequence. The close then goes after every stored
+      // event, or the end of the call could never be saved.
       if (tx?.query) {
-        await tx.query(
+        const inserted = await tx.query<{ sequence: string }>(
           `INSERT INTO voice.session_event (
           voice_session_id, leg_id, source, provider_account_id,
           source_event_id, occurred_at, sequence, media_epoch, input_epoch,
           lease_epoch, event_type, payload, payload_ref
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+        ) VALUES ($1, $2, $3, $4, $5, $6, COALESCE(
+          (SELECT max(sequence) + 1 FROM voice.session_event
+            WHERE voice_session_id = $1 AND $14::boolean
+            HAVING bool_or(sequence = $7::bigint)),
+          $7::bigint
+        ), $8, $9, $10, $11, $12, $13)
+        RETURNING sequence`,
           [
             session.voiceSessionId,
             command.pbxCarrierLegId ?? null,
@@ -1335,8 +1387,10 @@ export class VoiceSessionService {
             eventType,
             payload,
             payloadRef,
+            closeEvent?.sequence === undefined,
           ],
         );
+        sequence = Number(inserted.rows[0]?.sequence ?? sequence);
       }
 
       // 2. CAS update session control
@@ -1346,9 +1400,19 @@ export class VoiceSessionService {
         {
           dialogState: "closed",
           mediaState: "ended",
-          recordingState:
-            session.recordingState === "finalized" ? "finalized" : "finalizing",
-          lastAppliedControlSequence: sequence,
+          conversationMode: "closed",
+          ...(startsFinalization
+            ? {
+                recordingState:
+                  session.recordingState === "finalized"
+                    ? "finalized"
+                    : "finalizing",
+              }
+            : {}),
+          // Never pass over a stored event that was not applied.
+          ...(closeEvent?.sequence !== undefined || sequence === nextSequence
+            ? { lastAppliedControlSequence: sequence }
+            : {}),
         },
         tx,
       );
@@ -1359,6 +1423,10 @@ export class VoiceSessionService {
           "Session revision changed while closing; retry.",
         );
       }
+      if (tx && command.pbxCarrierLegId)
+        await closeCrmCallOfEndedCarrier(session, command.pbxCarrierLegId, tx);
+      if (!startsFinalization)
+        return { session: updated, workItemEnqueued: false, deduped: false };
 
       // 3. Enqueue finalize_recording into voice.work_item
       const dedupeKey = `finalize_recording:ai:${session.voiceSessionId}`;
@@ -1429,8 +1497,8 @@ export class VoiceSessionService {
   }
 
   /**
-   * SD §5.1/§7.3: ending media only stops new passenger commands. This only
-   * ever touches `dialog_state`/`media_state` -- it deliberately leaves
+   * SD §5.1/§7.3: ending media only stops new passenger commands. This
+   * ends the dialogue, conversation and media state -- it deliberately leaves
    * `commit_status`, `voice.command_receipt` and `voice.confirmation`
    * untouched, so an already durably-accepted command keeps reconciling
    * after the call ends. Idempotent: closing an already-closed session is a
@@ -1452,6 +1520,11 @@ export class VoiceSessionService {
    * Consensus-packet.md §B6:
    * Historical recording-pending recovery scan.
    * Discovers and enqueues historical AI sessions with pending recordings without requiring a new close event.
+   *
+   * A PBX hangup that left `recording_state` alone (`recordingEndsWithRecorder`)
+   * missed nothing: the call has no recording, or its recorder is still to
+   * report the end. Work queued before that report fails for good and then
+   * holds the session's only work key, so it is left out until the report.
    */
   async recoverPendingRecordingSessions(): Promise<{
     scanned: number;
@@ -1480,7 +1553,14 @@ export class VoiceSessionService {
         JOIN voice.resource_scope scope ON scope.scope_id = s.resource_scope_id
         LEFT JOIN voice.intent i ON i.voice_session_id = s.voice_session_id
           AND i.action = 'create_owned_order'
-        WHERE (s.dialog_state = 'closed' OR s.recording_state = 'finalizing')
+        WHERE (s.recording_state = 'finalizing' OR (s.dialog_state = 'closed' AND (
+            NOT EXISTS (SELECT 1 FROM voice.session_event e
+              WHERE e.voice_session_id = s.voice_session_id
+                AND e.event_type = 'call.ended' AND e.source = 'pbx_handoff')
+            OR EXISTS (SELECT 1 FROM voice.recording_continuation_event r
+              WHERE r.voice_session_id = s.voice_session_id
+                AND r.event_kind = 'closure')
+          )))
           AND (w.work_id IS NULL OR w.status IN ('failed', 'dead_letter'))
         ORDER BY s.created_at ASC
         LIMIT 100`,

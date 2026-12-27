@@ -61,6 +61,7 @@ type PassengerReceiptSource = Parameters<typeof mapPassengerCertificate>[0];
 type PassengerFixtureSnapshot = {
   fixture: PassengerRideFixture;
   render: PassengerFixtureRenderer;
+  authorityOrderId: string | null;
 };
 
 const ConnectionContext = React.createContext<{
@@ -3542,11 +3543,13 @@ export function PassengerRidePage({
   authMode = "id",
   token,
   kind,
+  reviewControls,
 }: {
   token: string;
   authMode?: "id" | "token" | undefined;
   searchParams?: Record<string, string | string[] | undefined>;
   kind: "ride" | "fares" | "receipt";
+  reviewControls?: ReactNode;
 }) {
   const { locale } = usePassengerLocale();
   const { ride: t, auth } = usePassengerMessages();
@@ -3569,6 +3572,7 @@ export function PassengerRidePage({
       active: false,
       fixture: null as PassengerRideFixture | null,
       render: null as PassengerFixtureRenderer | null,
+      authorityOrderId: null as string | null,
       refreshSequence: 0,
       sseRevision: 0,
       streamEpoch: 0,
@@ -3594,7 +3598,11 @@ export function PassengerRidePage({
       if (!isCurrentOwner()) return;
       owner.fixture = next;
       owner.render = render;
-      const snapshot = { fixture: next, render };
+      const snapshot = {
+        fixture: next,
+        render,
+        authorityOrderId: owner.authorityOrderId,
+      };
       const recordedAt = getPassengerLocationRecordedAt(next);
       const timestamp = recordedAt ? new Date(recordedAt).getTime() : 0;
       startTransition(() => {
@@ -3643,6 +3651,7 @@ export function PassengerRidePage({
           if (!current()) return;
           // Fence an overlapping GET before React commits the new fixture.
           ++owner.sseRevision;
+          owner.authorityOrderId = nextView.data.order.orderId;
           applyFixture(
             mapPassengerRideAuthorityToFixture(nextView.data, token, kind),
             (nextLocale) =>
@@ -3712,6 +3721,7 @@ export function PassengerRidePage({
       if (!current()) return;
       const fixture = owner.fixture;
       if (!fixture) return;
+      owner.authorityOrderId = view.order.orderId;
       const isTerminal =
         view.order.status === "completed" || view.order.status === "cancelled";
       const hasValidQuote = Boolean(
@@ -3785,6 +3795,7 @@ export function PassengerRidePage({
       isCurrentOwner() && owner.refreshSequence === sequence;
     owner.fixture = null;
     owner.render = null;
+    owner.authorityOrderId = null;
     owner.sseRevision = 0;
     stopSubscription();
     setLiveSnapshot(null);
@@ -3794,6 +3805,7 @@ export function PassengerRidePage({
     void fetchPassengerRideAuthority(token, authMode === "token")
       .then((view) => {
         if (!current()) return;
+        owner.authorityOrderId = view.order.orderId;
         applyFixture(
           mapPassengerRideAuthorityToFixture(view, token, kind),
           (nextLocale) =>
@@ -3907,7 +3919,7 @@ export function PassengerRidePage({
     }
   };
 
-  return (
+  const screen = (
     <Shell>
       <PassengerConnectionProvider
         connectionState={connectionState}
@@ -3925,6 +3937,19 @@ export function PassengerRidePage({
         />
       </PassengerConnectionProvider>
     </Shell>
+  );
+
+  // A quote error can produce a fixture from the URL alone. Only mount the
+  // record reader and payment controls for a confirmed, same-order detail.
+  const confirmedRide =
+    authMode === "id" &&
+    kind === "ride" &&
+    liveSnapshot?.authorityOrderId === token;
+  return (
+    <>
+      {confirmedRide ? reviewControls : null}
+      {screen}
+    </>
   );
 }
 

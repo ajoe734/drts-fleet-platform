@@ -18,9 +18,12 @@ import type {
   NativeAudioDuplexSession,
   NativeVoiceTransportFactory,
 } from "../providers/native-voice/duplex-transport";
-import type {
-  NativeVoiceProfile,
-  NativeVoiceTurnDetection,
+import {
+  isSupportedOpenAiRealtimeGaModelId,
+  OPENAI_REALTIME_GA_MODEL_ID,
+  type NativeVoiceProfile,
+  type NativeVoiceTurnDetection,
+  type OpenAiRealtimeGaModelId,
 } from "../providers/native-voice/types";
 import type { VoiceMediaOutputFence } from "../media/output-fence";
 import type { VoiceVerificationMethod } from "@drts/contracts";
@@ -67,21 +70,55 @@ const NATIVE_VOICE_DUPLEX_PROFILE: NativeVoiceProfile = {
   turnDetection: NATIVE_VOICE_TURN_DETECTION,
 };
 
-const NATIVE_VOICE_REALTIME_URL = `wss://api.openai.com/v1/realtime?model=${DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE.modelId}`;
 const DEFAULT_HOSTED_NATIVE_ACCESS_TTL_MS = 3_600_000;
+
+export const DEFAULT_OPENAI_REALTIME_MODEL_ID = OPENAI_REALTIME_GA_MODEL_ID;
 
 export const DEFAULT_GEMINI_LIVE_VERTEX_MODEL_ID =
   "gemini-live-2.5-flash-native-audio";
 
 export type NativeVoiceProviderKind = "openai_realtime" | "gemini_live";
 
+export interface OpenAiRealtimeConfig {
+  readonly modelId: OpenAiRealtimeGaModelId | undefined;
+  readonly apiKeyConfigured: boolean;
+  readonly customUrl: string | undefined;
+  readonly inputTranscriptionModel: string | undefined;
+}
+
+export function resolveOpenAiRealtimeModelId(
+  env: NodeJS.ProcessEnv = process.env,
+): OpenAiRealtimeGaModelId | undefined {
+  const raw = env.VOICE_NATIVE_OPENAI_MODEL_ID?.trim();
+  if (!raw) return DEFAULT_OPENAI_REALTIME_MODEL_ID;
+  return isSupportedOpenAiRealtimeGaModelId(raw) ? raw : undefined;
+}
+
+export function resolveOpenAiRealtimeConfig(
+  env: NodeJS.ProcessEnv = process.env,
+): OpenAiRealtimeConfig {
+  const modelId = resolveOpenAiRealtimeModelId(env);
+  const apiKeyConfigured = Boolean(
+    env.VOICE_NATIVE_REALTIME_API_KEY?.trim() || env.OPENAI_API_KEY?.trim(),
+  );
+  const customUrl = env.VOICE_NATIVE_REALTIME_URL?.trim() || undefined;
+  const inputTranscriptionModel =
+    env.VOICE_NATIVE_INPUT_TRANSCRIPTION_MODEL?.trim() || undefined;
+  return {
+    modelId,
+    apiKeyConfigured,
+    customUrl,
+    inputTranscriptionModel,
+  };
+}
+
 export function resolveConfiguredNativeVoiceProvider(
   env: NodeJS.ProcessEnv = process.env,
 ): NativeVoiceProviderKind | undefined {
   const mode = env.VOICE_NATIVE_PROVIDER?.trim().toLowerCase();
-  const hasOpenAiKey = Boolean(
-    env.VOICE_NATIVE_REALTIME_API_KEY?.trim() || env.OPENAI_API_KEY?.trim(),
-  );
+  const openAiCfg = resolveOpenAiRealtimeConfig(env);
+  const hasOpenAiKey =
+    openAiCfg.apiKeyConfigured && openAiCfg.modelId !== undefined;
   const geminiCfg = resolveGeminiLiveVertexConfig(env);
   const hasGeminiVertex = Boolean(
     geminiCfg.project && (geminiCfg.staticToken || geminiCfg.useMetadataToken),
@@ -170,8 +207,10 @@ export function createRuntimeHostedNativeVoiceAccess(
   const allowOpenAiMode = mode !== "gemini_live";
   const allowGeminiMode = mode !== "openai_realtime";
 
+  const openAiModelId = resolveOpenAiRealtimeModelId(env);
   const openAiConfigured =
     allowOpenAiMode &&
+    Boolean(openAiModelId) &&
     Boolean(
       env.VOICE_NATIVE_REALTIME_API_KEY?.trim() || env.OPENAI_API_KEY?.trim(),
     );
@@ -194,10 +233,7 @@ export function createRuntimeHostedNativeVoiceAccess(
     signal,
     allowsTarget: (target: HostedNativeVoiceTarget) => {
       if (target.provider === "openai") {
-        return (
-          openAiConfigured &&
-          target.modelId === DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE.modelId
-        );
+        return openAiConfigured && target.modelId === openAiModelId;
       }
       return (
         geminiConfigured &&
@@ -252,6 +288,8 @@ export interface NativeVoiceDuplexSessionFactoryConfig {
   vertexTokenSource?: VertexAiAccessTokenSource;
   /** Read only while a session observer is subscribed. */
   platformRegion?: WorkerPlatformRegion;
+  /** Optional explicit OpenAI Realtime GA model selection override. */
+  openAiModelId?: OpenAiRealtimeGaModelId;
 }
 
 /**
@@ -334,9 +372,16 @@ export function composeNativeVoiceDuplexSessionFactoryForProvider(
   const token =
     env.VOICE_NATIVE_REALTIME_API_KEY?.trim() || env.OPENAI_API_KEY?.trim();
   if (!token) return undefined;
+  const modelId =
+    config.openAiModelId !== undefined
+      ? isSupportedOpenAiRealtimeGaModelId(config.openAiModelId)
+        ? config.openAiModelId
+        : undefined
+      : resolveOpenAiRealtimeModelId(env);
+  if (!modelId) return undefined;
   const target: HostedNativeVoiceTarget = {
     provider: "openai",
-    modelId: DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE.modelId,
+    modelId,
   };
   const transportFactory =
     config.transportFactory ??
@@ -350,9 +395,13 @@ export function composeNativeVoiceDuplexSessionFactoryForProvider(
       : undefined);
   if (!transportFactory) return undefined;
   const url =
-    env.VOICE_NATIVE_REALTIME_URL?.trim() || NATIVE_VOICE_REALTIME_URL;
+    env.VOICE_NATIVE_REALTIME_URL?.trim() || hostedNativeVoiceEndpoint(target);
   const inputTranscriptionModel =
     env.VOICE_NATIVE_INPUT_TRANSCRIPTION_MODEL?.trim();
+  const profile: NativeVoiceProfile = {
+    ...NATIVE_VOICE_DUPLEX_PROFILE,
+    modelId,
+  };
   return (
     _sessionId: string,
     fence: VoiceMediaOutputFence,
@@ -362,7 +411,7 @@ export function composeNativeVoiceDuplexSessionFactoryForProvider(
       transportFactory,
       url,
       token,
-      NATIVE_VOICE_DUPLEX_PROFILE,
+      profile,
       {
         fence,
         availableVerificationMethods: availableVerificationMethods ?? [],

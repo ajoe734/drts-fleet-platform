@@ -60,9 +60,12 @@ Working tree is **not** a staging area for design intent. Stash is **not** an al
    git push -u origin <lane>/<task-id-kebab>
    ```
 
-   **Rework after a reviewer reopen is different: push once per round.** The PR is already ready for review, so every push starts the full CI. Read all the findings first, keep this round's anchors as local commits, and push after every finding is fixed and the related local tests pass. Push earlier only when:
+   **Rework after a reviewer reopen is different: push once per round.** When a reviewer reopens a task (or a new commit is pushed after approval), the GitHub bus converts the PR back to draft (`gh pr ready <num> --undo`) so only fast checks run until fresh same-SHA approval. Still read all the findings first, keep this round's anchors as local commits, and push after every finding is fixed and the related local tests pass. Push earlier only when:
    - you are about to yield or end the session, so the work is not left on this machine only; or
    - what remains can only be checked in hosted CI (for example PostgreSQL or browser tests) and everything that can be checked locally is done.
+   For high-risk changes that need full CI before review, trigger it manually on the `dev` candidate branch with the exact `CANDIDATE_SHA`:
+   `gh workflow run ci.yml --ref <branch> -f base_ref=dev -f expected_sha=<CANDIDATE_SHA>` and `gh workflow run ci-integ.yml --ref <branch> -f ref=<CANDIDATE_SHA>`.
+   This validates against `origin/dev` and runs the applicable full suite (including isolated PostGIS `voice-audio-d1` when present) without relaxing commit trailers or substituting for post-approval `pull_request` required checks.
 
 7. Continue the task. Subsequent anchors on the same branch are allowed and encouraged. When the implementation is ready, apply [AI Collaboration Guide §0.7](../../../AI_COLLABORATION_GUIDE.md#07-交付品質與退修規範), run the required checks, push the final SHA, then hand off that exact SHA with its verification evidence as the candidate.
 

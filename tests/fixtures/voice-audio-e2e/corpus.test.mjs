@@ -12,6 +12,7 @@ import { join } from "node:path";
 import test from "node:test";
 import {
   calibrationSeeds,
+  callerLines,
   synthesisInput,
   synthesisRecipe,
 } from "./sources.mjs";
@@ -38,6 +39,17 @@ const espeakTurns = [
   "utt_c02_01",
   "utt_c03_01",
   "utt_c03_02",
+];
+// Spoken line only, cut out of a script with a stage cue by `callerLines`.
+const lineTurns = [
+  "utt_h01_01",
+  "utt_h04_02",
+  "utt_m02_03",
+  "utt_b05_03",
+  "utt_c06_02",
+  "utt_c11_01",
+  "utt_c11_02",
+  "utt_c10_03",
 ];
 // Kokoro recordings that both offline recognisers heard at most silence offsets,
 // except utt_c12_01: they write its 訂 as 定, so it proves no understanding.
@@ -69,6 +81,18 @@ const kokoroTurns = [
   "utt_l08_02",
   "utt_l09_03",
   "utt_c12_01",
+  "utt_h04_01",
+  "utt_c01_01",
+  "utt_h03_01",
+  "utt_b06_01",
+  "utt_b07_02",
+  "utt_b10_02",
+  "utt_c09_01",
+  "utt_s02_02",
+  "utt_b09_01",
+  "utt_b08_02",
+  "utt_s02_01",
+  ...lineTurns,
 ];
 const ttsCount = espeakTurns.length + kokoroTurns.length;
 const sourceTypes = [...Array(ttsCount).fill("synthetic_tts"), "noise_overlay"];
@@ -166,6 +190,26 @@ function controlledFixture({ isConsentCurrent = () => true } = {}) {
   }
   return { entry, controlledStore, reads, objects };
 }
+
+test("README speech counts match registered turns by generator", () => {
+  const notes = readFileSync(new URL("README.md", here), "utf8");
+  const speech = checkedIn().utterances.filter(
+    (entry) => entry.source_type === "synthetic_tts",
+  );
+  const espeak = speech.filter((entry) =>
+    entry.synthesis.version.startsWith("espeak-ng "),
+  ).length;
+  const kokoro = speech.filter((entry) =>
+    entry.synthesis.version.includes("kokoro"),
+  ).length;
+  assert.equal(espeak + kokoro, speech.length);
+  assert.ok(
+    notes.includes(
+      `目前 seed 涵蓋 ${speech.length} 個音訊輪次，其中 ${espeak} 段由 eSpeak 合成，${kokoro} 段由 Kokoro 合成。`,
+    ),
+    "update README counts from the current synthetic speech manifest",
+  );
+});
 
 test("checked-in speech and noise validate and release only playback fields", async () => {
   const { playbackAssets, humanHoldout } = await validateCorpus(checkedIn());
@@ -376,6 +420,51 @@ test("still rejects invalid audio when the manifest hash matches the bytes", asy
   );
 });
 
+for (const [tag, offset, error] of [
+  ["RIFF", 0, /invalid_riff_wave/],
+  ["WAVE", 8, /invalid_riff_wave/],
+  ["fmt ", 12, /unsupported_wav_format/],
+  ["data", 36, /empty_wav_audio/],
+]) {
+  test(`requires literal ${tag.trim()} bytes in the WAV source`, () => {
+    for (let i = 0; i < 4; i += 1) {
+      const bytes = wavFor((n) => n);
+      bytes[offset + i] |= 0x80;
+      assert.throws(() => transcodeWavToPcmu(bytes), error);
+    }
+  });
+}
+
+for (const [tag, offset, error] of [
+  ["fmt ", 12, /duplicate_wav_format/],
+  ["data", 36, /duplicate_wav_data/],
+]) {
+  test(`distinguishes unknown chunks from a second ${tag.trim()} chunk`, () => {
+    const wav = wavFor((n) => n);
+    const expected = transcodeWavToPcmu(wav);
+    const chunk = Buffer.alloc(12);
+    chunk.writeUInt32LE(3, 4);
+    chunk.set([0x80, 0xff, 0x01], 8);
+    for (const at of [offset, wav.length]) {
+      const withChunk = () => {
+        const bytes = Buffer.concat([
+          wav.subarray(0, at),
+          chunk,
+          wav.subarray(at),
+        ]);
+        bytes.writeUInt32LE(bytes.length - 8, 4);
+        return bytes;
+      };
+      chunk.write("JUNK");
+      assert.deepEqual(transcodeWavToPcmu(withChunk()), expected);
+      chunk.write(tag);
+      assert.throws(() => transcodeWavToPcmu(withChunk()), error);
+      chunk[0] |= 0x80;
+      assert.deepEqual(transcodeWavToPcmu(withChunk()), expected);
+    }
+  });
+}
+
 test("converts 16k stereo to 8k mono and pads only the last packet", () => {
   const source = wavFor((i) => (i < 320 ? 1000 : -1000), {
     frames: 482,
@@ -414,7 +503,7 @@ for (const [label, index, sourceType] of [
   });
 }
 
-test("every registered TTS script is synthesized verbatim from its own audio turn", async () => {
+test("every registered TTS script is its own audio turn verbatim or that turn's reviewed line", async () => {
   const cases = JSON.parse(
     readFileSync(
       new URL("../voice-customer-service/cases-86.json", here),
@@ -460,11 +549,19 @@ test("every registered TTS script is synthesized verbatim from its own audio tur
       .reproducible_inputs.turns_or_steps.find(
         ({ source_utterance_ref }) => source_utterance_ref === turn_id,
       );
-    assert.equal(
-      synthesis.input_sha256,
-      sha256(turn.content_or_event),
-      turn_id,
-    );
+    const row = callerLines.find(({ turnId }) => turnId === turn_id);
+    assert.equal(row !== undefined, lineTurns.includes(turn_id), turn_id);
+    if (row) {
+      // The script keeps its cue, and only the reviewed line was spoken.
+      assert.equal(row.scriptSha256, sha256(turn.content_or_event), turn_id);
+      assert.equal(synthesis.input_sha256, row.spokenSha256, turn_id);
+      assert.notEqual(row.spokenSha256, row.scriptSha256, turn_id);
+    } else
+      assert.equal(
+        synthesis.input_sha256,
+        sha256(turn.content_or_event),
+        turn_id,
+      );
   }
 });
 

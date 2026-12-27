@@ -1,7 +1,10 @@
 import { Controller, Get, Headers, Query } from "@nestjs/common";
 import { Throttle } from "@nestjs/throttler";
 
-import type { PlatformTenantGovernanceSummaryQuery } from "@drts/contracts";
+import type {
+  PlatformAdminTenantRecord,
+  PlatformTenantGovernanceSummaryQuery,
+} from "@drts/contracts";
 
 import { toApiSuccessEnvelope } from "../../common/api-envelope";
 import { RequireRealms, RequireScopes } from "../../common/auth";
@@ -20,10 +23,27 @@ export class PlatformTenantGovernanceController {
   @Get("tenant-governance/summary")
   @RequireRealms("system", "platform")
   @RequireScopes("tenant:sla:read")
-  listSummary(
+  async readSummary(
     @Query("page") page?: string,
     @Query("pageSize") pageSize?: string,
     @Headers("x-request-id") requestId?: string,
+  ) {
+    return this.listSummary(
+      page,
+      pageSize,
+      requestId,
+      await this.tenantGovernanceService.readTenants(),
+    );
+  }
+
+  // Keep the synchronous entry point's guard metadata for existing callers.
+  @RequireRealms("system", "platform")
+  @RequireScopes("tenant:sla:read")
+  listSummary(
+    page?: string,
+    pageSize?: string,
+    requestId?: string,
+    tenants?: PlatformAdminTenantRecord[],
   ) {
     const query: PlatformTenantGovernanceSummaryQuery = {};
     const parsedPage = this.parsePositiveInt(page);
@@ -37,7 +57,7 @@ export class PlatformTenantGovernanceController {
     }
 
     return toApiSuccessEnvelope(
-      this.tenantGovernanceService.listSummary(query),
+      this.tenantGovernanceService.listSummary(query, tenants),
       requestId,
     );
   }
