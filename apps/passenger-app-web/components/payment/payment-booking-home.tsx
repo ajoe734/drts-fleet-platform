@@ -1,7 +1,9 @@
 "use client";
 import { usePassengerLocale, usePassengerMessages } from "../../lib/i18n";
 import { passengerFetch } from "../../lib/runtime-fetch";
-import { useEffect, useRef, useState } from "react";
+import { isDemoMode, subscribeDemo } from "../../lib/demo/store";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useRouter } from "next/navigation";
 import type { PassengerPaymentMethod } from "@drts/contracts";
 import {
   PaymentAwareBookingClient,
@@ -12,12 +14,34 @@ import {
   BookingScreen,
   type BookingPaymentSelection,
 } from "../booking/booking-screen";
-import { AuthAlert, P5Btn } from "../auth/ui";
+import { AuthAlert, AuthScreen, P5Btn } from "../auth/ui";
+import { P5Title } from "../p5-ui";
 import {
   PaymentMethodChoice,
   UnpaidPaymentNotice,
   passengerCardLabel,
 } from "./payment-summary";
+
+export function SignedOutBookingEntry() {
+  const router = useRouter();
+  const { auth } = usePassengerMessages();
+  // The server cannot see the offline demo. Wait for browser storage before
+  // redirecting, and unmount booking if the demo ends in another tab.
+  const localDemo = useSyncExternalStore<boolean | undefined>(
+    subscribeDemo,
+    isDemoMode,
+    () => undefined,
+  );
+  useEffect(() => {
+    if (localDemo === false) router.replace("/login");
+  }, [localDemo, router]);
+  if (localDemo) return <PaymentBookingHome />;
+  return (
+    <AuthScreen title={<P5Title>{auth.login}</P5Title>} entry>
+      <div role="status">{auth.load}</div>
+    </AuthScreen>
+  );
+}
 
 export function PaymentBookingHome() {
   const { payment: T } = usePassengerMessages();

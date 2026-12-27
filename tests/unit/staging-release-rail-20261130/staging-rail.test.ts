@@ -4,6 +4,13 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import {
+  DEFAULT_MITAKE_API_URL,
+  MitakeSmsAdapter,
+  TwilioSmsAdapter,
+  createSmsPortFromEnv,
+  mitakeSmsConfigFromEnv,
+} from "../../../apps/api/src/modules/passenger-app/otp/sms.port";
 
 // STAGING-RELEASE-RAIL-20261130: staging rehearses production on the same
 // release rail. Only the phase-1 front door differs; production must not move.
@@ -1351,5 +1358,280 @@ ${script}`,
       "drts-staging-password-pepper",
     );
     expect(api.env.PASSWORD_LOGIN_ENABLED).toBe("true");
+  });
+});
+
+function withStagingTwilio(f: any) {
+  Object.assign(f.vars, {
+    STAGING_TWILIO_ACCOUNT_SID_SECRET: "fixture-staging-twilio-account-sid",
+    STAGING_TWILIO_API_KEY_SID_SECRET: "fixture-staging-twilio-api-key-sid",
+    STAGING_TWILIO_API_KEY_SECRET_SECRET:
+      "fixture-staging-twilio-api-key-secret",
+    STAGING_TWILIO_FROM_NUMBER_SECRET: "fixture-staging-twilio-from-number",
+  });
+  Object.assign(f.values, {
+    "fixture-staging-twilio-account-sid": `AC${"a".repeat(32)}`,
+    "fixture-staging-twilio-api-key-sid": `SK${"b".repeat(32)}`,
+    "fixture-staging-twilio-api-key-secret": prod.STRONG,
+    "fixture-staging-twilio-from-number": "+15005550006",
+  });
+  return f;
+}
+
+function stagingMitakePhoneFixture() {
+  const f = fixture();
+  const config = JSON.parse(f.vars.STAGING_PUBLIC_ENTRY_CONFIG_JSON);
+  config["passenger-app-web"].expectedProviders = ["phone"];
+  f.vars.STAGING_PUBLIC_ENTRY_CONFIG_JSON = JSON.stringify(config);
+  Object.assign(f.vars, {
+    STAGING_PASSENGER_OTP_PEPPER_SECRET: "fixture-staging-otp-pepper",
+    STAGING_MITAKE_USERNAME_SECRET: "fixture-staging-mitake-username",
+    STAGING_MITAKE_PASSWORD_SECRET: "fixture-staging-mitake-password",
+    STAGING_MITAKE_API_URL_SECRET: "fixture-staging-mitake-api-url",
+    STAGING_MITAKE_HTTP_TIMEOUT_MS: "7500",
+  });
+  Object.assign(f.values, {
+    "fixture-staging-otp-pepper": prod.STRONG,
+    "fixture-staging-mitake-username": "offline-staging-mitake-user",
+    "fixture-staging-mitake-password": "offline-staging-mitake-password",
+    "fixture-staging-mitake-api-url":
+      "https://sms.staging.drts.invalid/api/mtk/SmSend",
+  });
+  return f;
+}
+
+function resolvedStagingApiEnv(api: any, values: Record<string, string>) {
+  return {
+    ...api.env,
+    ...Object.fromEntries(
+      Object.entries(api.secrets).map(([key, ref]) => [
+        key,
+        values[String(ref).replace(/:7$/, "")],
+      ]),
+    ),
+  };
+}
+
+describe("staging Mitake SMS release configuration", () => {
+  it("projects full Mitake secrets and timeout only to staging api, freezes versions, validates deployArgs, and isolates PROD_ vars", () => {
+    const f = stagingMitakePhoneFixture();
+    f.vars.PROD_MITAKE_USERNAME_SECRET = "ignored-prod-mitake-username";
+    f.vars.PROD_MITAKE_HTTP_TIMEOUT_MS = "1999";
+
+    const built = buildPlan(f.vars, SHA, TAG, DEPLOYER, "staging");
+    const builtApi = built.services[0];
+    expect(builtApi.secrets).toMatchObject({
+      MITAKE_USERNAME: "fixture-staging-mitake-username",
+      MITAKE_PASSWORD: "fixture-staging-mitake-password",
+      MITAKE_API_URL: "fixture-staging-mitake-api-url",
+      PASSENGER_OTP_PEPPER: "fixture-staging-otp-pepper",
+    });
+    expect(builtApi.env.MITAKE_HTTP_TIMEOUT_MS).toBe("7500");
+    for (const svc of built.services.slice(1)) {
+      expect(
+        Object.keys({ ...svc.env, ...svc.secrets }).some((k) =>
+          k.startsWith("MITAKE_"),
+        ),
+      ).toBe(false);
+    }
+
+    const plan = preflight(f.vars, SHA, TAG, DEPLOYER, f.cloud, "staging");
+    const api = plan.services[0];
+    expect(api.secrets).toMatchObject({
+      MITAKE_USERNAME: "fixture-staging-mitake-username:7",
+      MITAKE_PASSWORD: "fixture-staging-mitake-password:7",
+      MITAKE_API_URL: "fixture-staging-mitake-api-url:7",
+      PASSENGER_OTP_PEPPER: "fixture-staging-otp-pepper:7",
+    });
+    const serialized = JSON.stringify(plan);
+    for (const key of [
+      "fixture-staging-otp-pepper",
+      "fixture-staging-mitake-username",
+      "fixture-staging-mitake-password",
+      "fixture-staging-mitake-api-url",
+    ]) {
+      expect(serialized).not.toContain(f.values[key]);
+    }
+    expect(serialized).not.toContain("ignored-prod-mitake-username");
+
+    const env = resolvedStagingApiEnv(api, f.values);
+    expect(mitakeSmsConfigFromEnv(env)).toMatchObject({
+      apiUrl: "https://sms.staging.drts.invalid/api/mtk/SmSend",
+      timeoutMs: 7500,
+    });
+    const adapter = createSmsPortFromEnv(env);
+    expect(adapter).toBeInstanceOf(MitakeSmsAdapter);
+    expect(adapter.availability()).toBe("available");
+
+    const images = imagesFor(plan);
+    const args = deployArgs(plan, api, images.api);
+    const mounts = argValue(args, "--set-secrets")!;
+    const envVars = envOf(args);
+    for (const [k, ref] of [
+      ["MITAKE_USERNAME", "fixture-staging-mitake-username:7"],
+      ["MITAKE_PASSWORD", "fixture-staging-mitake-password:7"],
+      ["MITAKE_API_URL", "fixture-staging-mitake-api-url:7"],
+      ["PASSENGER_OTP_PEPPER", "fixture-staging-otp-pepper:7"],
+    ]) {
+      expect(mounts).toContain(`${k}=${ref}`);
+    }
+    expect(mounts).not.toContain(":latest");
+    expect(envVars.MITAKE_HTTP_TIMEOUT_MS).toBe("7500");
+
+    for (const svc of plan.services.slice(1)) {
+      expect(deployArgs(plan, svc, images[svc.id]).join(" ")).not.toContain(
+        "MITAKE_",
+      );
+    }
+  });
+
+  it("uses adapter defaults when optional STAGING_MITAKE_API_URL_SECRET and STAGING_MITAKE_HTTP_TIMEOUT_MS are omitted", () => {
+    const f = stagingMitakePhoneFixture();
+    delete f.vars.STAGING_MITAKE_API_URL_SECRET;
+    delete f.vars.STAGING_MITAKE_HTTP_TIMEOUT_MS;
+    const plan = preflight(f.vars, SHA, TAG, DEPLOYER, f.cloud, "staging");
+    const api = plan.services[0];
+    expect(api.secrets).not.toHaveProperty("MITAKE_API_URL");
+    expect(api.env).not.toHaveProperty("MITAKE_HTTP_TIMEOUT_MS");
+
+    const env = resolvedStagingApiEnv(api, f.values);
+    expect(mitakeSmsConfigFromEnv(env)).toMatchObject({
+      apiUrl: DEFAULT_MITAKE_API_URL,
+      timeoutMs: 10_000,
+    });
+    const adapter = createSmsPortFromEnv(env);
+    expect(adapter).toBeInstanceOf(MitakeSmsAdapter);
+    expect(adapter.availability()).toBe("available");
+
+    const args = deployArgs(plan, api, imagesFor(plan).api).join(" ");
+    expect(args).not.toContain("MITAKE_API_URL=");
+    expect(args).not.toContain("MITAKE_HTTP_TIMEOUT_MS=");
+  });
+
+  it.each([
+    [
+      "missing password secret",
+      (f: any) => delete f.vars.STAGING_MITAKE_PASSWORD_SECRET,
+    ],
+    [
+      "missing username secret",
+      (f: any) => delete f.vars.STAGING_MITAKE_USERNAME_SECRET,
+    ],
+    [
+      "orphan api url secret",
+      (f: any) => {
+        delete f.vars.STAGING_MITAKE_USERNAME_SECRET;
+        delete f.vars.STAGING_MITAKE_PASSWORD_SECRET;
+        delete f.vars.STAGING_MITAKE_HTTP_TIMEOUT_MS;
+      },
+    ],
+    [
+      "orphan http timeout env",
+      (f: any) => {
+        delete f.vars.STAGING_MITAKE_USERNAME_SECRET;
+        delete f.vars.STAGING_MITAKE_PASSWORD_SECRET;
+        delete f.vars.STAGING_MITAKE_API_URL_SECRET;
+      },
+    ],
+  ])(
+    "rejects %s in staging before cloud reads without falling back to Twilio",
+    (_label, mutate) => {
+      const f = withStagingTwilio(stagingMitakePhoneFixture());
+      mutate(f);
+      expect(() =>
+        preflight(f.vars, SHA, TAG, DEPLOYER, f.cloud, "staging"),
+      ).toThrow(
+        "STAGING_MITAKE_USERNAME_SECRET/STAGING_MITAKE_PASSWORD_SECRET",
+      );
+      expect(f.calls).toEqual([]);
+    },
+  );
+
+  it.each([
+    [
+      "insecure STAGING MITAKE_API_URL",
+      (f: any) => {
+        f.values["fixture-staging-mitake-api-url"] =
+          "http://insecure.staging.drts.invalid/SmSend";
+      },
+    ],
+    [
+      "out-of-range STAGING_MITAKE_HTTP_TIMEOUT_MS",
+      (f: any) => {
+        f.vars.STAGING_MITAKE_HTTP_TIMEOUT_MS = "100";
+      },
+    ],
+  ])(
+    "fails closed on %s in staging without falling back to valid Twilio",
+    (_label, mutate) => {
+      const f = withStagingTwilio(stagingMitakePhoneFixture());
+      mutate(f);
+      expect(() =>
+        preflight(f.vars, SHA, TAG, DEPLOYER, f.cloud, "staging"),
+      ).toThrow("SMS_PORT adapter unavailable");
+    },
+  );
+
+  it("requires STAGING_PASSENGER_OTP_PEPPER_SECRET when phone provider is enabled", () => {
+    const f = stagingMitakePhoneFixture();
+    delete f.vars.STAGING_PASSENGER_OTP_PEPPER_SECRET;
+    expect(() =>
+      preflight(f.vars, SHA, TAG, DEPLOYER, f.cloud, "staging"),
+    ).toThrow("STAGING_PASSENGER_OTP_PEPPER_SECRET");
+    expect(f.calls).toEqual([]);
+  });
+
+  it("preserves standalone Twilio and default non-phone staging compatibility", () => {
+    const twilio = withStagingTwilio(fixture());
+    const config = JSON.parse(twilio.vars.STAGING_PUBLIC_ENTRY_CONFIG_JSON);
+    config["passenger-app-web"].expectedProviders = ["phone"];
+    twilio.vars.STAGING_PUBLIC_ENTRY_CONFIG_JSON = JSON.stringify(config);
+    twilio.vars.STAGING_PASSENGER_OTP_PEPPER_SECRET =
+      "fixture-staging-otp-pepper";
+    twilio.values["fixture-staging-otp-pepper"] = prod.STRONG;
+    const twilioPlan = preflight(
+      twilio.vars,
+      SHA,
+      TAG,
+      DEPLOYER,
+      twilio.cloud,
+      "staging",
+    );
+    const twilioApi = twilioPlan.services[0];
+    const adapter = createSmsPortFromEnv(
+      resolvedStagingApiEnv(twilioApi, twilio.values),
+    );
+    expect(adapter).toBeInstanceOf(TwilioSmsAdapter);
+    expect(adapter.availability()).toBe("available");
+    expect(
+      Object.keys({ ...twilioApi.env, ...twilioApi.secrets }).some((k) =>
+        k.startsWith("MITAKE_"),
+      ),
+    ).toBe(false);
+    expect(
+      deployArgs(twilioPlan, twilioApi, imagesFor(twilioPlan).api).join(" "),
+    ).not.toContain("MITAKE_");
+
+    const base = fixture();
+    const basePlan = preflight(
+      base.vars,
+      SHA,
+      TAG,
+      DEPLOYER,
+      base.cloud,
+      "staging",
+    );
+    const baseApi = basePlan.services[0];
+    expect(
+      Object.keys({ ...baseApi.env, ...baseApi.secrets }).some((k) =>
+        k.startsWith("MITAKE_"),
+      ),
+    ).toBe(false);
+    expect(
+      base.calls
+        .filter((call: string[]) => call[0] === "read")
+        .flat()
+        .join(" "),
+    ).not.toMatch(/mitake/i);
   });
 });

@@ -80,6 +80,7 @@ export function scopeForVoiceTool(
     case "request_handoff":
     case "get_handoff_status":
     case "cancel_handoff":
+    case "contact_driver":
       return "handoff_request";
     default:
       return "session_execute";

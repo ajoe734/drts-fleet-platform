@@ -15,6 +15,7 @@ import type { ReactNode } from "react";
 import ts from "typescript";
 import type { Page } from "@playwright/test";
 import Home from "../../../apps/passenger-app-web/app/page";
+import { PassengerLocaleProvider } from "../../../apps/passenger-app-web/lib/i18n";
 import { ReviewDemoProvider } from "../../../apps/passenger-app-web/components/review-demo/review-context";
 import { ReviewRideControls } from "../../../apps/passenger-app-web/components/review-demo/ride-controls";
 import { bookingFixture } from "../pax-web-booking-ui-20261009/fixture";
@@ -22,6 +23,15 @@ import { apiWireResponse } from "../pax-web-shell-20261009/api-wire-fixtures";
 import { bookingResponseDiagnostic } from "../../e2e/pax-review-shared-order/booking-diagnostic";
 
 const navigation = vi.hoisted(() => ({ push: vi.fn() }));
+const requestHeaders = vi.hoisted(() => () => ({
+  cookies: async () =>
+    new Map([["pax_session", { value: "synthetic-passenger-session" }]]),
+}));
+vi.mock(
+  "../../../apps/passenger-app-web/node_modules/next/headers",
+  requestHeaders,
+);
+vi.mock("next/headers", requestHeaders);
 vi.mock("next/link", () => ({ default: "a" }));
 const appRequire = createRequire(
   resolve("apps/passenger-app-web/package.json"),
@@ -58,6 +68,33 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
   navigation.push.mockReset();
+});
+
+it("wraps the four English rehearsal links as separate focus targets", async () => {
+  vi.stubGlobal("fetch", async () => apiWireResponse({ enabled: true }));
+  render(
+    <PassengerLocaleProvider initialLocale="en-US">
+      <PageContext>{null}</PageContext>
+    </PassengerLocaleProvider>,
+  );
+  const nav = await screen.findByRole("navigation");
+  const links = [...nav.querySelectorAll("a")];
+  expect(links.map((link) => link.getAttribute("href"))).toEqual([
+    "/review",
+    "/",
+    "/rides",
+    "/account/payment-methods",
+  ]);
+  // Inline text can split one anchor across rows, leaving its center outside
+  // either fragment. The public browser probe hit-tests each focused center.
+  expect(getComputedStyle(nav).display).toBe("flex");
+  expect(getComputedStyle(nav).flexWrap).toBe("wrap");
+  const payment = screen.getByRole("link", {
+    name: "Rehearsal payment methods",
+  });
+  expect(payment.parentElement).toBe(nav);
+  payment.focus();
+  expect(document.activeElement).toBe(payment);
 });
 
 /** Socket-free DOM driver for the actual hosted book() caller. Only the browser
@@ -255,11 +292,7 @@ it.each([
     });
     const page = {
       goto: async () => {
-        render(
-          <PageContext>
-            <Home />
-          </PageContext>,
-        );
+        render(<PageContext>{await Home()}</PageContext>);
       },
       getByRole: (
         role: Parameters<typeof screen.queryByRole>[0],
