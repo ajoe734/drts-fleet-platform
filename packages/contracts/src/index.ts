@@ -4277,6 +4277,8 @@ export interface PartnerOrderProgressRecord {
 /** Additive normal GET response; general order records and writers stay unchanged. */
 export interface PartnerOrderReadRecord extends OwnedOrderRecord {
   progress: PartnerOrderProgressRecord;
+  /** Effective airport cancellation window, including the creation grace period. */
+  cancellationWindow?: import("./referral-channel").ReferralPassengerCancellationWindow;
 }
 
 /**
