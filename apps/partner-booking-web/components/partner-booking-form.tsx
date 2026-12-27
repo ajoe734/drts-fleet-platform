@@ -39,6 +39,7 @@ import {
   partnerBookingReadHref,
   getPartnerBookingFieldErrors,
   getPartnerMapSubmitGate,
+  matchingPartnerMapAddress,
   getPartnerProgramCoverage,
   getPartnerProgramGate,
   getPartnerProgramLabel,
@@ -238,6 +239,7 @@ export function PartnerBookingForm({
     },
     bothDispatchReady: false,
   });
+  const mapSelectionRef = useRef(mapSelection);
   const [routeStops, setRouteStops] = useState<
     Array<{ id: number; address: AddressPayload | null }>
   >([]);
@@ -310,16 +312,32 @@ export function PartnerBookingForm({
     mapSelection.bothDispatchReady &&
     mapSelection.providerState.available &&
     !mapSelection.serviceability;
-  const pickupTextFallbackHint =
+  const matchedPickup = matchingPartnerMapAddress(
+    mapSelection.pickup,
+    draft.pickupAddress,
+  );
+  const matchedDropoff = matchingPartnerMapAddress(
+    mapSelection.dropoff,
+    draft.dropoffAddress,
+  );
+  const pickupAddressHint =
     !mapSelection.providerState.available &&
     mapGate.code === "dispatch_manual_review_required"
       ? t("book.map.textFallbackHint")
-      : null;
-  const dropoffTextFallbackHint =
+      : mapSelection.providerState.available &&
+          draft.pickupAddress.trim() &&
+          !matchedPickup
+        ? t("book.map.coordinatesRequired")
+        : null;
+  const dropoffAddressHint =
     !mapSelection.providerState.available &&
     mapGate.code === "dispatch_manual_review_required"
       ? t("book.map.outageFallback")
-      : null;
+      : mapSelection.providerState.available &&
+          draft.dropoffAddress.trim() &&
+          !matchedDropoff
+        ? t("book.map.coordinatesRequired")
+        : null;
 
   function updateField(name: string, value: string) {
     setBookingResult(null);
@@ -362,13 +380,15 @@ export function PartnerBookingForm({
     setDraft(selectedDraft);
     setRouteStops([]);
     setTravelPlanRevision((current) => current + 1);
-    setMapSelection((current) => ({
-      ...current,
+    const resetSelection: AddressMapPairChange = {
+      ...mapSelectionRef.current,
       pickup: null,
       dropoff: null,
       serviceability: null,
       bothDispatchReady: false,
-    }));
+    };
+    mapSelectionRef.current = resetSelection;
+    setMapSelection(resetSelection);
   }
 
   function renderField(params: {
@@ -482,8 +502,8 @@ export function PartnerBookingForm({
             }
           : {}),
       },
-      pickup: mapSelection.pickup,
-      dropoff: mapSelection.dropoff,
+      pickup: matchedPickup,
+      dropoff: matchedDropoff,
       ...(entry.businessDispatchSubtype === "travel_agency_transfer"
         ? { routeStops: routeStops.map((stop) => stop.address) }
         : {}),
@@ -872,12 +892,22 @@ export function PartnerBookingForm({
               }}
               dropoffTitle={t("field.dropoffAddress")}
               onChange={(change) => {
+                const previous = mapSelectionRef.current;
+                mapSelectionRef.current = change;
                 setBookingResult(null);
                 setMapSelection(change);
                 setDraft((current) => ({
                   ...current,
-                  pickupAddress: change.pickup?.address ?? "",
-                  dropoffAddress: change.dropoff?.address ?? "",
+                  // A preview or a new point on one side must not discard
+                  // an outstanding text correction on the other side.
+                  pickupAddress:
+                    change.pickup === previous.pickup
+                      ? current.pickupAddress
+                      : (change.pickup?.address ?? ""),
+                  dropoffAddress:
+                    change.dropoff === previous.dropoff
+                      ? current.dropoffAddress
+                      : (change.dropoff?.address ?? ""),
                 }));
               }}
               pickupTitle={t("field.pickupAddress")}
@@ -909,15 +939,13 @@ export function PartnerBookingForm({
             name: "pickupAddress",
             label: t("field.pickupAddress"),
             fullSpan: true,
-            ...(pickupTextFallbackHint ? { hint: pickupTextFallbackHint } : {}),
+            ...(pickupAddressHint ? { hint: pickupAddressHint } : {}),
           })}
           {renderField({
             name: "dropoffAddress",
             label: t("field.dropoffAddress"),
             fullSpan: true,
-            ...(dropoffTextFallbackHint
-              ? { hint: dropoffTextFallbackHint }
-              : {}),
+            ...(dropoffAddressHint ? { hint: dropoffAddressHint } : {}),
           })}
           {renderField({
             name: "reservationWindowStart",

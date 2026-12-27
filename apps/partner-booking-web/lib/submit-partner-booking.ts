@@ -22,6 +22,7 @@ import {
   buildPartnerTravelBookingDetails,
   getPartnerBookingFieldErrors,
   getPartnerMapSubmitGate,
+  matchingPartnerMapAddress,
   type PartnerAirportMapRequest,
   type PartnerAirportMapResult,
   type PartnerBookingActionResult,
@@ -266,11 +267,17 @@ export async function submitPartnerProgramBooking(
       partnerEntrySlug: entry.entrySlug,
       ...(eligibilityVerificationId ? { eligibilityVerificationId } : {}),
       idempotencyKey: input.submission.idempotencyKey,
-      pickup: input.submission.pickup ?? {
+      pickup: matchingPartnerMapAddress(
+        input.submission.pickup,
+        draft.pickupAddress,
+      ) ?? {
         address: draft.pickupAddress.trim(),
         surface: "partner_booking",
       },
-      dropoff: input.submission.dropoff ?? {
+      dropoff: matchingPartnerMapAddress(
+        input.submission.dropoff,
+        draft.dropoffAddress,
+      ) ?? {
         address: draft.dropoffAddress.trim(),
         surface: "partner_booking",
       },
