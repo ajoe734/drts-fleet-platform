@@ -571,7 +571,7 @@ export function formatMoneyMinor(
   return new Intl.NumberFormat(locale === "en" ? "en-US" : "zh-TW", {
     style: "currency",
     currency,
-    minimumFractionDigits: 0,
-    maximumFractionDigits: 0,
+    minimumFractionDigits: amountMinor % 100 === 0 ? 0 : 2,
+    maximumFractionDigits: 2,
   }).format(amountMinor / 100);
 }
