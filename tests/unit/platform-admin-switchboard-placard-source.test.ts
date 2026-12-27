@@ -5,6 +5,7 @@ import type { PublicInfoVersionRecord } from "@drts/contracts";
 import {
   formatPlacardSourceOptionLabel,
   getPreferredPlacardSourceVersion,
+  getPreferredLivePlacard,
   getPlacardRetiredSourceAuditNote,
   getPlacardSourceSelectionHint,
   isPlacardSourceSelectionBlocked,
@@ -131,5 +132,55 @@ describe("platform admin switchboard placard source rules", () => {
         }),
       ]),
     ).toMatchObject({ versionId: "published-001" });
+  });
+});
+
+describe("current placard requires a matching publication", () => {
+  const old = {
+    publicInfoVersionId: "first",
+    publishedAt: "2026-12-25T01:00:00Z",
+  };
+  const current = {
+    publicInfoVersionId: "second",
+    publishedAt: "2026-12-26T01:00:00Z",
+  };
+  const earlier = {
+    first: makeVersion({
+      versionId: "first",
+      status: "published",
+      fareText: "100 元",
+    }),
+  };
+  const latest = {
+    first: { ...earlier.first, status: "retired" as const },
+    second: makeVersion({
+      versionId: "second",
+      status: "published",
+      fareText: "200 元",
+    }),
+  };
+
+  it("does not label the old fare current in either order of a split read", () => {
+    expect(getPreferredLivePlacard([old], latest)).toBeNull();
+    expect(getPreferredLivePlacard([current, old], earlier)).toBeNull();
+    expect(getPreferredLivePlacard([old, current], latest)).toBe(current);
+  });
+
+  it("keeps missing, retired, unpublished and draft-only records out of the preview", () => {
+    expect(getPreferredLivePlacard([], latest)).toBeNull();
+    expect(getPreferredLivePlacard([current], {})).toBeNull();
+    expect(getPreferredLivePlacard([old], { first: latest.first })).toBeNull();
+    expect(
+      getPreferredLivePlacard([current], { second: { status: "draft" } }),
+    ).toBeNull();
+    expect(
+      getPreferredLivePlacard([{ ...current, publishedAt: null }, old], latest),
+    ).toBeNull();
+    expect(
+      getPreferredLivePlacard(
+        [{ ...current, publishedAt: null }, current],
+        latest,
+      ),
+    ).toBe(current);
   });
 });

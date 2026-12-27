@@ -86,19 +86,19 @@ export function getPreferredLivePlacard<
   T extends { publishedAt: string | null; publicInfoVersionId: string },
 >(
   placards: readonly T[],
-  publicInfoById: Record<string, Pick<PublicInfoVersionRecord, "status"> | undefined>,
+  publicInfoById: Record<
+    string,
+    Pick<PublicInfoVersionRecord, "status"> | undefined
+  >,
 ): T | null {
-  // Prefer published placard whose public info source is active (not retired)
-  const activePublished = placards.find((placard) => {
-    if (placard.publishedAt == null) return false;
+  // The API returns the most recently updated placards first. A published
+  // placard with an unknown source may belong to a newer disclosure than
+  // this response knows about. Do not fall through to an older fare.
+  for (const placard of placards) {
+    if (!placard.publishedAt) continue;
     const source = publicInfoById[placard.publicInfoVersionId];
-    return source ? source.status !== "retired" : true;
-  });
-
-  return (
-    activePublished ??
-    placards.find((placard) => placard.publishedAt != null) ??
-    placards[0] ??
-    null
-  );
+    if (source?.status === "retired") continue;
+    return source?.status === "published" ? placard : null;
+  }
+  return null;
 }
