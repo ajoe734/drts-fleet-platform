@@ -138,17 +138,19 @@ function table(file: string, text: string, issues: string[]) {
       continue;
     }
     const uiRow = original && id.startsWith("U");
-    // Check the label a reviewer sees, without counting markup or link URLs
-    // as disposition evidence.
+    // §2 uses both labels. Neither the label, Markdown decoration nor a
+    // link destination counts towards the evidence or hides a pending value.
     const description = (cells[uiRow ? 2 : 3] ?? "")
+      .replace(/<!--.*?-->/g, "")
       .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
       .replace(/[*_`~]/g, "")
+      .replace(/^\s*(?:(?:直接確認|核對結果)\s*[:：]\s*)+/, "")
       .trim();
     const valid =
       cells.length === (original && !uiRow ? 5 : 4) &&
       cells.every(Boolean) &&
       description.length >= 8 &&
-      !/^(?:TODO|TBD|pending|unknown|未解|待確認|待處置|未處置|尚未)/i.test(
+      !/^(?:TODO|TBD|pending|unknown|unresolved|未解|[待未](?:確認|處置|處理|完成|核對)|尚[未待])/i.test(
         description,
       ) &&
       (original ||
