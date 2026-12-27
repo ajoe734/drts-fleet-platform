@@ -271,6 +271,12 @@ import type { CertificateE04Snapshot } from "../certificate-support/certificate-
 import type { MessageEvent } from "@nestjs/common";
 import { EMPTY, type Observable } from "rxjs";
 
+type DispatchTimeoutOptions = {
+  targetAssignmentId?: string;
+  retryOffer?: AutonomousDispatchTimeoutCommand;
+  matchingTimer?: { jobId: string; cutoffMs: number };
+};
+
 type DispatchOrderOptions = {
   required?: boolean;
   /** Only the server-side executor starts an offer round with the job. */
@@ -13488,6 +13494,33 @@ export class OwnedMobilityService
     ].join("-");
   }
 
+  private async listDispatchSweepCandidates() {
+    // Discover committed work from every instance without replacing a
+    // projection that may have other local writes in flight.
+    if (this.ownedMobilityRepository?.isEnabled()) {
+      const pending =
+        await this.ownedMobilityRepository.listDispatchSweepCandidates();
+      // Keep local reservation wake-ups as hints. The escalation transaction
+      // rechecks the current hold, including concurrent cancellations.
+      const holds = new Map<string, OwnedOrderRecord>();
+      for (const order of this.orders) {
+        if (
+          order.dispatchSemantics === "reservation" &&
+          order.status === "redispatch_required"
+        ) {
+          holds.set(order.orderId, order);
+        }
+      }
+      for (const order of pending.orders) holds.set(order.orderId, order);
+      return { ...pending, orders: [...holds.values()] };
+    }
+    return {
+      dispatchJobs: this.dispatchJobs,
+      dispatchAssignments: this.dispatchAssignments,
+      orders: this.orders,
+    };
+  }
+
   private getDispatchMatchingTimeoutMs(): number {
     const envVal = process.env.DISPATCH_MATCHING_TIMEOUT_MS;
     if (envVal !== undefined && envVal !== "") {
@@ -13585,7 +13618,8 @@ export class OwnedMobilityService
       const nowMs = now.getTime();
       const matchingTimeoutMs = this.getDispatchMatchingTimeoutMs();
 
-      const overdueMatchingJobs = this.dispatchJobs.filter(
+      const pending = await this.listDispatchSweepCandidates();
+      const overdueMatchingJobs = pending.dispatchJobs.filter(
         (job) =>
           job.status === "matching" &&
           nowMs - Date.parse(job.createdAt) > matchingTimeoutMs,
@@ -13595,6 +13629,13 @@ export class OwnedMobilityService
           const result = await this.handleDispatchTimeout(
             job.orderId,
             "matching_timeout",
+            undefined,
+            {
+              matchingTimer: {
+                jobId: job.dispatchJobId,
+                cutoffMs: nowMs - matchingTimeoutMs,
+              },
+            },
           );
           // "superseded" means something else (an accept, a fresh dispatch,
           // another sweep tick) already resolved this before this call ran --
@@ -13612,7 +13653,7 @@ export class OwnedMobilityService
         }
       }
 
-      const overdueAssignments = this.dispatchAssignments.filter(
+      const overdueAssignments = pending.dispatchAssignments.filter(
         (assignment) =>
           assignment.status === "assigned" &&
           !!assignment.acceptanceDeadline &&
@@ -13620,6 +13661,11 @@ export class OwnedMobilityService
       );
       for (const assignment of overdueAssignments) {
         try {
+          // The autonomous executor reads the order, assignment history and
+          // supply before retrying. They may all be new to this instance.
+          if ((assignment.assignmentVersion ?? 0) > 0) {
+            await this.prepareOrderAction({ orderId: assignment.orderId });
+          }
           if (this.isAutomaticOwnedOffer(assignment)) {
             const result =
               await this.getAutonomousDispatchExecutor().handleOfferTimeout({
@@ -13654,7 +13700,7 @@ export class OwnedMobilityService
       }
 
       const nowIso = now.toISOString();
-      const staleReservationHolds = this.orders.filter(
+      const staleReservationHolds = pending.orders.filter(
         (order) =>
           order.dispatchSemantics === "reservation" &&
           order.status === "redispatch_required" &&
@@ -15008,10 +15054,7 @@ export class OwnedMobilityService
     orderId: string,
     timeoutReasonCode: "acceptance_timeout" | "matching_timeout",
     requestId?: string,
-    options?: {
-      targetAssignmentId?: string;
-      retryOffer?: AutonomousDispatchTimeoutCommand;
-    },
+    options?: DispatchTimeoutOptions,
   ) {
     if (this.ownedMobilityRepository?.isEnabled()) {
       await Promise.all([...this.pendingWorkflowWrites]);
@@ -15043,12 +15086,7 @@ export class OwnedMobilityService
     orderId: string,
     timeoutReasonCode: "acceptance_timeout" | "matching_timeout",
     requestId: string | undefined,
-    options:
-      | {
-          targetAssignmentId?: string;
-          retryOffer?: AutonomousDispatchTimeoutCommand;
-        }
-      | undefined,
+    options: DispatchTimeoutOptions | undefined,
     afterCommit: (() => void)[],
     tx?: OwnedMobilityQueryExecutor,
   ) {
@@ -15078,6 +15116,23 @@ export class OwnedMobilityService
               ["assigned", "accepted"].includes(assignment.status),
           )
         : null;
+
+    // A new dispatch may have replaced the job after the sweep read it.
+    // Compare the original job and cutoff against the locked current row.
+    const timer = options?.matchingTimer;
+    if (
+      timer &&
+      (activeJob?.dispatchJobId !== timer.jobId ||
+        activeJob.status !== "matching" ||
+        !(Date.parse(activeJob.createdAt) < timer.cutoffMs))
+    ) {
+      return {
+        orderId,
+        status: order.status,
+        timeoutReasonCode,
+        escalationAction: "superseded" as const,
+      };
+    }
 
     // SD §7.6: an acceptance timeout is armed for one specific offer and
     // must be able to name it -- without a target, there is nothing to fence
@@ -15290,7 +15345,13 @@ export class OwnedMobilityService
       attemptId: randomUUID(),
       dispatchJobId: activeJob?.dispatchJobId ?? "",
       orderId,
-      sequence: this.nextAttemptSequence(activeJob?.dispatchJobId ?? ""),
+      sequence:
+        tx && activeJob
+          ? await this.ownedMobilityRepository!.nextLockedDispatchAttemptSequence(
+              tx,
+              activeJob.dispatchJobId,
+            )
+          : this.nextAttemptSequence(activeJob?.dispatchJobId ?? ""),
       outcome: "timed_out",
       reasonCode: timeoutReasonCode,
       createdAt: now,

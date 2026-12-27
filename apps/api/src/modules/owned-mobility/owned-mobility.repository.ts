@@ -779,6 +779,67 @@ export class OwnedMobilityRepository {
       : null;
   }
 
+  /** Pending dispatch work as of one database snapshot. Another instance
+   * may have created the job or the offer since this service started. */
+  async listDispatchSweepCandidates() {
+    const dispatchJobs: DispatchJobRecord[] = [];
+    const dispatchAssignments: DispatchAssignmentRecord[] = [];
+    const orders: OwnedOrderRecord[] = [];
+    if (this.isEnabled()) {
+      const { rows } = await this.databaseService!.query<
+        JsonRecordRow & { kind: "job" | "assignment" | "hold" }
+      >(
+        `SELECT 'job' AS kind, record FROM ops.phase1_dispatch_jobs
+           WHERE status = 'matching'
+         UNION ALL
+         SELECT 'assignment', record FROM ops.phase1_dispatch_assignments
+           WHERE status = 'assigned'
+         UNION ALL
+         SELECT 'hold', record FROM ops.phase1_owned_orders
+           WHERE status = 'redispatch_required'
+             AND record->>'dispatchSemantics' = 'reservation'`,
+      );
+      for (const { kind, record } of rows) {
+        if (kind === "job") {
+          dispatchJobs.push(
+            this.parseRecord<DispatchJobRecord>(
+              record,
+              "ops.phase1_dispatch_jobs",
+            ),
+          );
+        } else if (kind === "assignment") {
+          dispatchAssignments.push(
+            this.parseRecord<DispatchAssignmentRecord>(
+              record,
+              "ops.phase1_dispatch_assignments",
+            ),
+          );
+        } else {
+          orders.push(
+            this.parseRecord<OwnedOrderRecord>(
+              record,
+              "ops.phase1_owned_orders",
+            ),
+          );
+        }
+      }
+    }
+    return { dispatchJobs, dispatchAssignments, orders };
+  }
+
+  /** The caller already holds the job and order locks. */
+  async nextLockedDispatchAttemptSequence(
+    tx: OwnedMobilityQueryExecutor,
+    dispatchJobId: string,
+  ): Promise<number> {
+    const result = await tx.query<{ next_sequence: number }>(
+      `SELECT COALESCE(MAX(sequence), 0) + 1 AS next_sequence
+       FROM ops.phase1_dispatch_attempts WHERE dispatch_job_id = $1`,
+      [dispatchJobId],
+    );
+    return Number(result.rows[0]!.next_sequence);
+  }
+
   async listDispatchJobsForRead(
     window?: OpenOrRecentWindow,
     orderId?: string,
