@@ -2031,7 +2031,10 @@ function evaluateIndependentSipPlan(request, governance, binding, deps) {
   if (!outputBound) {
     return refuse("sip_provider_output_unbounded", { runSha256 });
   }
+  // The bound spec pins a per-unit output floor; a lower verified cap never
+  // lowers the price below it.
   const baseAudioOut = Math.max(
+    SIP_BUDGET_SPEC.perCasePlanMinimumFloors.audioOutputMaxSecondsPerUnit,
     EXECUTION_ENVELOPE.perCaseProviderOutputAudioMaxSeconds,
     outputBound.maxOutputSecondsPerSession,
   );

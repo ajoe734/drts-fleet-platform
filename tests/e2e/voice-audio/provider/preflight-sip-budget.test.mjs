@@ -2909,6 +2909,21 @@ test("a verified output cap above the declared or priced output is refused", () 
   const over = at(61);
   assert.equal(over.ok, false);
   assert.equal(over.reason, "budget_unverified");
-  // a lower cap changes the priced total, so the control's estimate no longer binds
-  assert.equal(at(30).reason, "sip_estimate_mismatch");
+  // a lower cap never lowers the price below the bound spec's output floor
+  const low = at(30);
+  assert.equal(low.ok, true);
+  assert.equal(low.projectedUsdMicros, at(60).projectedUsdMicros);
+  // one micro-USD under the floor price is refused for both caps
+  const tight = prepareFor(p, ["VA-R03"], at(60).projectedUsdMicros - 1);
+  const ts = sipControlFixture(tight, { readonlyProbe: "none" });
+  for (const sec of [30, 60]) {
+    const r = preflightSipBudgetWith(tight.request, tight.control, ts, {
+      ...deps,
+      outputBoundResolver: () => ({
+        verified: true,
+        maxOutputSecondsPerSession: sec,
+      }),
+    });
+    assert.equal(r.ok, false);
+  }
 });
