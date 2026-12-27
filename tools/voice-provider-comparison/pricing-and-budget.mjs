@@ -2983,6 +2983,7 @@ export class CostMeter {
         error: false,
         usageCount: 0,
         missingUsageCount: 0,
+        invalidUsageCount: 0,
         inFlightTurn: false,
         turnHasUsage: false,
         chargedUnmetered: false,
@@ -3058,6 +3059,7 @@ export class CostMeter {
       openTranscriptions: new Set(),
       recordedResponseIds: new Set(),
       recordedTranscriptionIds: new Set(),
+      reconciledInvalidTranscriptionIds: new Set(),
       missingUsageResponses: 0,
       unmeteredConnections: 0,
       invalidUsageCount: 0,
@@ -3194,6 +3196,7 @@ export class CostMeter {
       conn.opened &&
       conn.usageCount === 0 &&
       conn.missingUsageCount === 0 &&
+      conn.invalidUsageCount === 0 &&
       !conn.chargedUnmetered &&
       !conn.blockedBeforeSend
     ) {
@@ -3282,10 +3285,22 @@ export class CostMeter {
         ok: false,
         blocked: true,
         hangup: false,
+        call_id: active?.callId ?? null,
+        connection_id: connectionId,
         reason: "no_matching_active_call",
       };
     }
     const conn = this.#getOrCreateConnection(active, connectionId);
+    if (conn.closed) {
+      return {
+        ok: false,
+        blocked: true,
+        hangup: false,
+        call_id: active.callId,
+        connection_id: conn.id,
+        reason: "connection_already_closed",
+      };
+    }
     let computedReserveUsd;
     try {
       computedReserveUsd = estimateOpenAiTranscriptionReservationUsd({
@@ -3308,6 +3323,8 @@ export class CostMeter {
         ok: false,
         blocked: true,
         hangup: true,
+        call_id: active.callId,
+        connection_id: conn.id,
         reason: this.stopReason,
       };
     }
@@ -3327,7 +3344,14 @@ export class CostMeter {
       this.stopped = true;
       this.stopReason = reason;
       this.#triggerHangup(reason);
-      return { ok: false, blocked: true, hangup: true, reason };
+      return {
+        ok: false,
+        blocked: true,
+        hangup: true,
+        call_id: active.callId,
+        connection_id: conn.id,
+        reason,
+      };
     }
     if (this.persistentAdapter?.reserveAdditionalCallBudget) {
       const res = this.persistentAdapter.reserveAdditionalCallBudget({
@@ -3350,6 +3374,8 @@ export class CostMeter {
           ok: false,
           blocked: true,
           hangup: true,
+          call_id: active.callId,
+          connection_id: conn.id,
           reason: this.stopReason,
         };
       }
@@ -3375,6 +3401,8 @@ export class CostMeter {
           ok: false,
           blocked: true,
           hangup: true,
+          call_id: active.callId,
+          connection_id: conn.id,
           reason: this.stopReason,
         };
       }
@@ -3394,7 +3422,12 @@ export class CostMeter {
     );
     conn.transcriptionReservationQueue.push(reserveUsd);
     conn.pendingTranscriptionCommits += 1;
-    return { ok: true, reserved_usd: reserveUsd };
+    return {
+      ok: true,
+      call_id: active.callId,
+      connection_id: conn.id,
+      reserved_usd: reserveUsd,
+    };
   }
 
   recordTranscriptionStart(
@@ -3404,6 +3437,13 @@ export class CostMeter {
     const active = this.activeCall;
     if (!active || active.callId !== callId) return { ok: false };
     const conn = this.#getOrCreateConnection(active, connectionId);
+    if (conn.blockedBeforeSend) {
+      conn.blockedBeforeSend = false;
+      this.stopped = true;
+      this.stopReason = this.stopReason ?? "transcription_sent_after_block";
+      this.#persistStopIfNeeded(this.stopReason);
+      this.#triggerHangup(this.stopReason);
+    }
     if (conn.pendingTranscriptionCommits > 0) {
       conn.pendingTranscriptionCommits -= 1;
     }
@@ -3523,6 +3563,15 @@ export class CostMeter {
         cap_usd: this.capUsd,
       };
     }
+    if (dedupeKey && active.reconciledInvalidTranscriptionIds.has(dedupeKey)) {
+      return {
+        ok: false,
+        duplicate: true,
+        hangup: true,
+        reason: this.stopReason ?? "invalid_usage_report",
+        charged_upper_bound_usd: 0,
+      };
+    }
     if (itemId && conn.startedTranscriptions.has(itemId)) {
       conn.startedTranscriptions.delete(itemId);
       active.openTranscriptions.delete(`${conn.id}:${itemId}`);
@@ -3551,6 +3600,10 @@ export class CostMeter {
         err instanceof Error && err.message
           ? err.message
           : "invalid_usage_report";
+      if (dedupeKey) {
+        active.reconciledInvalidTranscriptionIds.add(dedupeKey);
+      }
+      conn.invalidUsageCount += 1;
       active.invalidUsageCount += 1;
       const charged = this.#chargeAdjustment(
         active,
@@ -3927,6 +3980,9 @@ export class CostMeter {
     }
     const normalized = normalizeProviderUsage(this.provider, rawUsage);
     if (!normalized) {
+      conn.invalidUsageCount += 1;
+      conn.inFlightTurn = false;
+      conn.turnHasUsage = false;
       active.invalidUsageCount += 1;
       const charged = this.#chargeAdjustment(
         active,
@@ -4413,6 +4469,7 @@ export class CostMeter {
         conn.opened &&
         conn.usageCount === 0 &&
         conn.missingUsageCount === 0 &&
+        conn.invalidUsageCount === 0 &&
         !conn.chargedUnmetered &&
         !conn.blockedBeforeSend
       ) {

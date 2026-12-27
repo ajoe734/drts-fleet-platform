@@ -1,3 +1,4 @@
+import { spawn, type ChildProcess } from "node:child_process";
 import {
   existsSync,
   mkdtempSync,
@@ -9,6 +10,7 @@ import {
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   generateOfflineFixtureAudioPack,
@@ -24,6 +26,7 @@ import {
   BUILD_PROVENANCE_FILENAME,
   buildCleanWorkerForCandidate,
   createLiveVoiceComparisonDriver,
+  handleWorkerUsageIpcMessage,
   resolveRepoCandidateSha,
   verifyCompiledWorkerProvenance,
   // @ts-expect-error -- untyped harness module
@@ -1141,6 +1144,533 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
       lowBudget.report.providers.openai_realtime.cost_ledger.spent_usd,
     ).toBeLessThanOrEqual(5.0);
     expect(lowBudget.ledgerState.openai_realtime.trial_call.completed).toBe(
+      false,
+    );
+  }, 60_000);
+
+  it("R6-1 + R6-2: gates OpenAI transcription commits via real child-process IPC reservation and charges unpriceable transcription usage strictly once across close/endCall", async () => {
+    const workerEntry = path.join(
+      REPO_ROOT,
+      "apps/voice-media-worker/dist/server.js",
+    );
+    const preloadPath = path.join(
+      REPO_ROOT,
+      "tools/voice-provider-comparison/provider-usage-preload.mjs",
+    );
+    const preloadHref = pathToFileURL(preloadPath).href;
+
+    const childCode = `
+const path = require("node:path");
+const workerEntry = process.argv[1];
+const workerDist = path.dirname(workerEntry);
+const mode = process.env.R6_CASE;
+const order = process.env.R6_ORDER || "transcription_first";
+
+const hostedWs = require(path.join(workerDist, "providers/native-voice/hosted-native-websocket.js"));
+const txMod = require(path.join(workerDist, "providers/native-voice/openai-answer-transcript.js"));
+
+class FakeSocket extends EventTarget {
+  static CONNECTING = 0;
+  static OPEN = 1;
+  static CLOSING = 2;
+  static CLOSED = 3;
+  constructor(url, options) {
+    super();
+    this.url = url;
+    this.options = options;
+    this.readyState = FakeSocket.CONNECTING;
+    this.bufferedAmount = 0;
+    this.binaryType = "arraybuffer";
+    this.sent = [];
+    this.closed = false;
+    this.commitCount = 0;
+    FakeSocket.instances.push(this);
+    setTimeout(() => {
+      if (this.closed) return;
+      this.readyState = FakeSocket.OPEN;
+      this.dispatchEvent(new Event("open"));
+    }, 10);
+  }
+  send(data) {
+    if (this.readyState !== FakeSocket.OPEN) {
+      throw new Error("socket not open");
+    }
+    const parsed = typeof data === "string" ? JSON.parse(data) : null;
+    if (!parsed) return;
+    this.sent.push(parsed);
+    if (parsed.type !== "input_audio_buffer.commit") return;
+    this.commitCount += 1;
+    setImmediate(() => {
+      if (this.closed) return;
+      if (
+        mode === "low_budget" ||
+        mode === "ipc_disconnect" ||
+        mode === "ipc_timeout" ||
+        mode === "bad_conn_reply" ||
+        mode === "missing_call_id_reply"
+      ) {
+        return;
+      }
+      this.dispatchEvent(
+        new MessageEvent("message", {
+          data: JSON.stringify({ type: "input_audio_buffer.committed", item_id: "i" }),
+        }),
+      );
+      setImmediate(() => {
+        if (this.closed) return;
+        const completed = {
+          type: "conversation.item.input_audio_transcription.completed",
+          item_id: "i",
+          content_index: 0,
+          transcript: "好",
+        };
+        if (mode === "malformed_usage") {
+          completed.usage = {
+            type: "tokens",
+            input_tokens: 12,
+            output_tokens: 3,
+            total_tokens: 10,
+            input_token_details: { audio_tokens: 12, text_tokens: 0 },
+          };
+        } else if (mode === "unknown_model") {
+          completed.model = "unknown";
+          completed.usage = {
+            type: "tokens",
+            input_tokens: 12,
+            output_tokens: 3,
+            total_tokens: 15,
+            input_token_details: { audio_tokens: 12, text_tokens: 0 },
+          };
+        } else if (mode === "valid_usage") {
+          completed.usage = {
+            type: "tokens",
+            input_tokens: 12,
+            output_tokens: 3,
+            total_tokens: 15,
+            input_token_details: { audio_tokens: 12, text_tokens: 0 },
+          };
+        }
+        this.dispatchEvent(
+          new MessageEvent("message", { data: JSON.stringify(completed) }),
+        );
+      });
+    });
+  }
+  close(code = 1000, reason = "") {
+    if (this.closed) return;
+    this.closed = true;
+    this.readyState = FakeSocket.CLOSED;
+    this.dispatchEvent(new CloseEvent("close", { code, reason }));
+  }
+}
+FakeSocket.instances = [];
+
+(async () => {
+  const ac = new AbortController();
+  const factory = hostedWs.createHostedNativeVoiceTransportFactory(
+    { provider: "openai", modelId: "gpt-realtime-2.1" },
+    { expiresAt: Date.now() + 60000, signal: ac.signal, allowsTarget: () => true },
+    FakeSocket,
+  );
+  if (order === "judgment_first") {
+    const mainWs = factory(
+      "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1",
+      { Authorization: "Bearer local-fake-token" },
+    );
+    await new Promise((resolve) => mainWs.addEventListener("open", resolve, { once: true }));
+    FakeSocket.instances[0].dispatchEvent(
+      new MessageEvent("message", {
+        data: JSON.stringify({
+          type: "response.done",
+          response: {
+            id: "resp_j1",
+            usage: { input_tokens: 90, output_tokens: 10, total_tokens: 100 },
+          },
+        }),
+      }),
+    );
+    mainWs.close(1000, "done");
+  }
+  const txAc = new AbortController();
+  const transcript = await txMod.transcribeAnswer(
+    () =>
+      factory(
+        "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1",
+        { Authorization: "Bearer local-fake-token" },
+      ),
+    new Uint8Array(320).fill(0x7f),
+    { model: "gpt-transcribe", languages: ["zh"] },
+    txAc.signal,
+  );
+  await new Promise((r) => setTimeout(r, 80));
+  const sock = FakeSocket.instances.at(-1);
+  process.stdout.write(
+    JSON.stringify({
+      transcript: transcript ?? null,
+      commitCount: sock ? sock.commitCount : 0,
+    }) + "\\n",
+  );
+  ac.abort();
+  process.exit(0);
+})();
+`;
+
+    type IpcBehavior =
+      | "normal"
+      | "disconnect_on_reserve"
+      | "drop_reserve"
+      | "bad_conn_reply"
+      | "missing_call_id_reply";
+
+    const runIpcCase = async ({
+      mode,
+      order = "transcription_first" as "judgment_first" | "transcription_first",
+      priorSpentUsd = 0,
+      ipcBehavior = "normal" as IpcBehavior,
+      reserveTimeoutMs = null as number | null,
+      emitMainUsageFromParent = true,
+    }) => {
+      const dir = makeTempDir("drts-vpc-r6-ipc-");
+      const ledgerPath = path.join(dir, "ledger.json");
+      let child: ChildProcess | null = null;
+      try {
+        initLedgerFile(ledgerPath, { openaiCapUsd: 5, googleCapUsd: 2 });
+        if (priorSpentUsd > 0) {
+          const st = JSON.parse(readFileSync(ledgerPath, "utf8")) as {
+            openai_realtime: { spent_usd: number };
+          };
+          st.openai_realtime.spent_usd = priorSpentUsd;
+          writeFileSync(ledgerPath, JSON.stringify(st, null, 2) + "\n");
+        }
+        const handle = createPersistentLedgerHandle(ledgerPath);
+        const googleLedger = handle.createGoogleSharedLedger();
+        const meter = handle.createProviderCostMeter({
+          provider: "openai_realtime",
+          modelId: "gpt-realtime-2.1",
+          capUsd: 5,
+          maxCalls: 1,
+          openaiSecretVersion: "2",
+          googleLedger,
+        });
+        const callId = "CALL_R6_1";
+        const beginRes = meter.beginCall(callId, {
+          onForceHangup: (reason: string) => {
+            if (child?.connected) {
+              try {
+                child.send({
+                  kind: "force_close_provider_connections",
+                  reason,
+                });
+              } catch {
+                // ignore
+              }
+            }
+          },
+        });
+        expect(beginRes.ok).toBe(true);
+        if (emitMainUsageFromParent) {
+          meter.recordUsageEvent(callId, {
+            input_tokens: 90,
+            output_tokens: 10,
+            total_tokens: 100,
+          });
+        }
+
+        const ipcMessages: Array<Record<string, unknown>> = [];
+        const env: NodeJS.ProcessEnv = {
+          PATH: process.env.PATH,
+          VOICE_COMPARE_USAGE_OBSERVE: "1",
+          VOICE_COMPARE_LOCAL_FAKE_MODE: "1",
+          VOICE_COMPARE_LOCAL_PROVIDER_WS_URL: "ws://127.0.0.1:1",
+          R6_CASE: mode,
+          R6_ORDER: order,
+          ...(reserveTimeoutMs
+            ? {
+                VOICE_COMPARE_TRANSCRIPTION_RESERVE_TIMEOUT_MS:
+                  String(reserveTimeoutMs),
+              }
+            : {}),
+        };
+
+        child = spawn(
+          process.execPath,
+          [
+            `--import=${preloadHref}`,
+            "--input-type=commonjs",
+            "-e",
+            childCode,
+            workerEntry,
+          ],
+          { env, stdio: ["ignore", "pipe", "pipe", "ipc"] },
+        );
+
+        let stdout = "";
+        child.stdout?.on("data", (d) => {
+          stdout += String(d);
+        });
+        child.on("message", (msg: unknown) => {
+          if (!msg || typeof msg !== "object") return;
+          const rec = msg as Record<string, unknown>;
+          if (
+            rec.kind === "worker_runtime_identity" ||
+            rec.kind === "provider_egress_block_ack"
+          ) {
+            return;
+          }
+          ipcMessages.push(rec);
+          if (
+            ipcBehavior === "disconnect_on_reserve" &&
+            rec.kind === "provider_transcription_reserve"
+          ) {
+            try {
+              child?.disconnect();
+            } catch {
+              // ignore
+            }
+            return;
+          }
+          if (
+            ipcBehavior === "drop_reserve" &&
+            rec.kind === "provider_transcription_reserve"
+          ) {
+            return;
+          }
+          if (
+            ipcBehavior === "bad_conn_reply" &&
+            rec.kind === "provider_transcription_reserve"
+          ) {
+            if (child?.connected) {
+              child.send({
+                kind: "provider_transcription_reserve_decision",
+                request_id: rec.request_id,
+                connection_id: "conn-mismatch",
+                call_id: callId,
+                ok: true,
+                reason: null,
+              });
+            }
+            return;
+          }
+          if (
+            ipcBehavior === "missing_call_id_reply" &&
+            rec.kind === "provider_transcription_reserve"
+          ) {
+            if (child?.connected) {
+              child.send({
+                kind: "provider_transcription_reserve_decision",
+                request_id: rec.request_id,
+                connection_id: rec.connection_id,
+                call_id: null,
+                ok: true,
+                reason: null,
+              });
+            }
+            return;
+          }
+          handleWorkerUsageIpcMessage(child, rec, {
+            activeCallId: callId,
+            recordObservation: (obs: Record<string, unknown>) =>
+              meter.recordProviderObservation(callId, obs),
+          });
+        });
+
+        const exitCode = await new Promise<number | null>((resolve) => {
+          child?.once("exit", (code) => resolve(code));
+        });
+        expect(exitCode).toBe(0);
+
+        const endRes = meter.endCall(callId, { connectedToProvider: true });
+        const ledgerState = handle.getState();
+        let verifyError: string | null = null;
+        try {
+          recordOpenAiTrialVerification(ledgerPath, {
+            verifiedBy: "r6-e2e",
+            note: mode,
+          });
+        } catch (err) {
+          verifyError = err instanceof Error ? err.message : String(err);
+        }
+        const childOut = JSON.parse(stdout.trim().split("\n").at(-1)!) as {
+          transcript: string | null;
+          commitCount: number;
+        };
+        const persistedSerialized =
+          JSON.stringify(endRes.callSummary) +
+          JSON.stringify(ledgerState) +
+          JSON.stringify(ipcMessages);
+        return {
+          childOut,
+          endRes,
+          summary: endRes.callSummary,
+          spentUsd: meter.spentUsd,
+          stopped: meter.stopped,
+          stopReason: meter.stopReason,
+          ledgerState,
+          verifyError,
+          ipcMessages,
+          hasTranscriptLeak:
+            persistedSerialized.includes('"transcript"') ||
+            persistedSerialized.includes("好"),
+        };
+      } finally {
+        if (child && child.exitCode === null) {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+      }
+    };
+
+    // 1. Sufficient budget in BOTH orders (transcription_first & judgment_first).
+    const okTxFirst = await runIpcCase({
+      mode: "valid_usage",
+      order: "transcription_first",
+    });
+    expect(okTxFirst.childOut.commitCount).toBe(1);
+    expect(okTxFirst.childOut.transcript).toBe("好");
+    expect(okTxFirst.summary.usage_status).toBe("reported");
+    expect(okTxFirst.summary.transcription_usage_count).toBe(1);
+    expect(okTxFirst.summary.unmetered_connections).toBe(0);
+    expect(okTxFirst.spentUsd).toBe(0.003622);
+    expect(okTxFirst.ledgerState.openai_realtime.unsettled_reserved_usd).toBe(
+      0,
+    );
+    expect(okTxFirst.ledgerState.openai_realtime.trial_call.completed).toBe(
+      true,
+    );
+    expect(okTxFirst.verifyError).toBeNull();
+    expect(okTxFirst.hasTranscriptLeak).toBe(false);
+
+    const okJudgmentFirst = await runIpcCase({
+      mode: "valid_usage",
+      order: "judgment_first",
+      emitMainUsageFromParent: false,
+    });
+    expect(okJudgmentFirst.childOut.commitCount).toBe(1);
+    expect(okJudgmentFirst.childOut.transcript).toBe("好");
+    expect(okJudgmentFirst.summary.usage_status).toBe("reported");
+    expect(okJudgmentFirst.summary.transcription_usage_count).toBe(1);
+    expect(okJudgmentFirst.summary.unmetered_connections).toBe(0);
+    expect(okJudgmentFirst.spentUsd).toBe(0.003622);
+    expect(okJudgmentFirst.verifyError).toBeNull();
+    expect(okJudgmentFirst.hasTranscriptLeak).toBe(false);
+
+    // 2. Insufficient budget (Codex2 minimal repro): ZERO commit frames sent!
+    const lowBudget = await runIpcCase({
+      mode: "low_budget",
+      priorSpentUsd: 4.52,
+    });
+    expect(lowBudget.childOut.commitCount).toBe(0);
+    expect(lowBudget.childOut.transcript).toBeNull();
+    expect(lowBudget.summary.usage_status).toBe("reported");
+    expect(lowBudget.summary.transcription_usage_count).toBe(0);
+    expect(lowBudget.summary.unmetered_connections).toBe(0);
+    expect(lowBudget.spentUsd).toBe(4.52352);
+    expect(lowBudget.stopped).toBe(true);
+    expect(lowBudget.stopReason).toBe("budget_exhausted_before_transcription");
+    expect(lowBudget.ledgerState.global_hard_stop.stopped).toBe(true);
+    expect(lowBudget.ledgerState.openai_realtime.trial_call.completed).toBe(
+      false,
+    );
+    expect(lowBudget.verifyError).toMatch(
+      /budget_exhausted_before_transcription/,
+    );
+
+    // 3. IPC disconnect before reply: ZERO commits, fail-closed stop, no retry.
+    const ipcDisc = await runIpcCase({
+      mode: "ipc_disconnect",
+      ipcBehavior: "disconnect_on_reserve",
+    });
+    expect(ipcDisc.childOut.commitCount).toBe(0);
+    expect(ipcDisc.stopped).toBe(true);
+    expect(ipcDisc.ledgerState.openai_realtime.trial_call.completed).toBe(
+      false,
+    );
+
+    // 4. IPC timeout: ZERO commits, blocks with transcription_reservation_timeout.
+    const ipcTimeout = await runIpcCase({
+      mode: "ipc_timeout",
+      ipcBehavior: "drop_reserve",
+      reserveTimeoutMs: 200,
+    });
+    expect(ipcTimeout.childOut.commitCount).toBe(0);
+    expect(ipcTimeout.stopped).toBe(true);
+    expect(ipcTimeout.stopReason).toBe("transcription_reservation_timeout");
+    expect(
+      ipcTimeout.ipcMessages.some(
+        (m) =>
+          m.kind === "provider_transcription_blocked" &&
+          m.reason === "transcription_reservation_timeout",
+      ),
+    ).toBe(true);
+    expect(ipcTimeout.ledgerState.openai_realtime.trial_call.completed).toBe(
+      false,
+    );
+
+    // 5. Mismatched connection_id and missing call_id replies: ZERO commits.
+    const badConn = await runIpcCase({
+      mode: "bad_conn_reply",
+      ipcBehavior: "bad_conn_reply",
+      reserveTimeoutMs: 200,
+    });
+    expect(badConn.childOut.commitCount).toBe(0);
+    expect(badConn.stopped).toBe(true);
+
+    const missingCallId = await runIpcCase({
+      mode: "missing_call_id_reply",
+      ipcBehavior: "missing_call_id_reply",
+      reserveTimeoutMs: 200,
+    });
+    expect(missingCallId.childOut.commitCount).toBe(0);
+    expect(missingCallId.stopped).toBe(true);
+
+    // 6. Malformed usage (12/3/10) across close + endCall: charged $0.05 ONCE!
+    const malformed = await runIpcCase({ mode: "malformed_usage" });
+    expect(malformed.childOut.commitCount).toBe(1);
+    expect(malformed.summary.usage_status).toBe("partial_missing");
+    expect(malformed.summary.upper_bound_charged_usd).toBe(0.05);
+    expect(malformed.summary.unmetered_connections).toBe(0);
+    expect(malformed.spentUsd).toBe(0.05352);
+    expect(malformed.stopped).toBe(true);
+    expect(malformed.stopReason).toBe("invalid_usage_report");
+    expect(malformed.ledgerState.global_hard_stop.stopped).toBe(true);
+    expect(malformed.ledgerState.openai_realtime.trial_call.completed).toBe(
+      false,
+    );
+    expect(malformed.verifyError).toMatch(/invalid_usage_report/);
+    expect(malformed.hasTranscriptLeak).toBe(false);
+
+    // 7. Unknown completed.model (12/3/15) across close + endCall: charged $0.05 ONCE!
+    const unknownModel = await runIpcCase({ mode: "unknown_model" });
+    expect(unknownModel.childOut.commitCount).toBe(1);
+    expect(unknownModel.summary.usage_status).toBe("partial_missing");
+    expect(unknownModel.summary.upper_bound_charged_usd).toBe(0.05);
+    expect(unknownModel.summary.unmetered_connections).toBe(0);
+    expect(unknownModel.spentUsd).toBe(0.05352);
+    expect(unknownModel.stopped).toBe(true);
+    expect(unknownModel.stopReason).toBe(
+      "pricing_unavailable_for_transcription_model:unknown",
+    );
+    expect(unknownModel.ledgerState.global_hard_stop.stopped).toBe(true);
+    expect(unknownModel.ledgerState.openai_realtime.trial_call.completed).toBe(
+      false,
+    );
+    expect(unknownModel.verifyError).toMatch(
+      /pricing_unavailable_for_transcription_model:unknown/,
+    );
+    expect(unknownModel.hasTranscriptLeak).toBe(false);
+
+    // 8. Control: omitted usage charges $0.05 once, partial_missing, unmetered_connections 0.
+    const omitted = await runIpcCase({ mode: "omitted_usage" });
+    expect(omitted.childOut.commitCount).toBe(1);
+    expect(omitted.summary.usage_status).toBe("partial_missing");
+    expect(omitted.summary.upper_bound_charged_usd).toBe(0.05);
+    expect(omitted.summary.unmetered_connections).toBe(0);
+    expect(omitted.spentUsd).toBe(0.05352);
+    expect(omitted.stopped).toBe(true);
+    expect(omitted.ledgerState.openai_realtime.trial_call.completed).toBe(
       false,
     );
   }, 60_000);

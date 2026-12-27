@@ -2586,4 +2586,173 @@ process.stdout.write(JSON.stringify({ dialed, stopped: report.providers.openai_r
     expect(m2.beginCall("c_v2").ok).toBe(false);
     expect(h2.getState().openai_realtime.secret_versions_used).toEqual(["1"]);
   });
+
+  it("R6-1 + R6-2: fails closed on unapproved sync transcription reserve and charges malformed/unknown transcription usage strictly once across close/endCall", () => {
+    // 1. Synchronous preload path MUST fail closed when report returns undefined.
+    const origSend = vi.fn();
+    const mod: {
+      createHostedNativeVoiceTransportFactory: (
+        target: unknown,
+        access: unknown,
+      ) => (
+        url: string,
+        headers: Record<string, string>,
+      ) => {
+        send: (data: string) => void;
+        close: () => void;
+        addEventListener: (type: string, fn: (e: Event) => void) => void;
+      };
+    } = {
+      createHostedNativeVoiceTransportFactory: () => () => {
+        const et = new EventTarget();
+        return {
+          send: origSend,
+          close: () => {},
+          addEventListener: (type, fn) => et.addEventListener(type, fn),
+        };
+      },
+    };
+    const restore = installUsageObserverOnTransportFactory({
+      hostedWebsocketModule: mod,
+      report: () => undefined,
+    });
+    try {
+      const ws = mod.createHostedNativeVoiceTransportFactory(
+        { provider: "openai", modelId: "gpt-realtime-2.1" },
+        {},
+      )("wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1", {});
+      ws.send(
+        JSON.stringify({
+          type: "session.update",
+          session: {
+            audio: {
+              input: {
+                format: { type: "audio/pcmu" },
+                transcription: { model: "gpt-transcribe", languages: ["zh"] },
+              },
+            },
+          },
+        }),
+      );
+      ws.send(
+        JSON.stringify({
+          type: "input_audio_buffer.append",
+          audio: Buffer.alloc(320, 0x7f).toString("base64"),
+        }),
+      );
+      expect(() =>
+        ws.send(JSON.stringify({ type: "input_audio_buffer.commit" })),
+      ).toThrow(/transcription_reservation_not_approved/);
+      expect(
+        origSend.mock.calls.some((c) =>
+          String(c[0]).includes("input_audio_buffer.commit"),
+        ),
+      ).toBe(false);
+    } finally {
+      restore();
+    }
+
+    // 2. Malformed usage, duplicate invalid event, and unknown completed.model
+    // each charge the $0.05 transcription upper bound ONCE across close/endCall.
+    for (const testCase of [
+      {
+        label: "malformed_12_3_10",
+        transcriptionModel: "gpt-transcribe",
+        usage: {
+          type: "tokens",
+          input_tokens: 12,
+          output_tokens: 3,
+          total_tokens: 10,
+          input_token_details: { audio_tokens: 12, text_tokens: 0 },
+        },
+        expectedReason: /invalid_usage_report/,
+      },
+      {
+        label: "unknown_completed_model",
+        transcriptionModel: "unknown",
+        usage: {
+          type: "tokens",
+          input_tokens: 12,
+          output_tokens: 3,
+          total_tokens: 15,
+          input_token_details: { audio_tokens: 12, text_tokens: 0 },
+        },
+        expectedReason: /pricing_unavailable_for_transcription_model:unknown/,
+      },
+    ]) {
+      const dir = makeTempDir(`drts-vpc-r6-${testCase.label}-`);
+      const ledgerPath = path.join(dir, "ledger.json");
+      initLedgerFile(ledgerPath, { openaiCapUsd: 5, googleCapUsd: 2 });
+      const handle = createPersistentLedgerHandle(ledgerPath);
+      const googleLedger = handle.createGoogleSharedLedger();
+      const meter = handle.createProviderCostMeter({
+        provider: "openai_realtime",
+        modelId: "gpt-realtime-2.1",
+        capUsd: 5,
+        maxCalls: 1,
+        openaiSecretVersion: "2",
+        googleLedger,
+      });
+      expect(meter.beginCall("c_r6").ok).toBe(true);
+      meter.recordUsageEvent("c_r6", {
+        input_tokens: 90,
+        output_tokens: 10,
+        total_tokens: 100,
+      });
+      meter.recordConnectionOpen("c_r6", "conn-tx");
+      const resv = meter.reserveTranscription("c_r6", {
+        connectionId: "conn-tx",
+        transcriptionModel: "gpt-transcribe",
+        audioBytes: 320,
+        audioFormat: "audio/pcmu",
+      });
+      expect(resv.ok).toBe(true);
+      expect(resv.call_id).toBe("c_r6");
+      expect(resv.connection_id).toBe("conn-tx");
+      meter.recordTranscriptionStart("c_r6", {
+        connectionId: "conn-tx",
+        itemId: "item_hash_1",
+        transcriptionModel: "gpt-transcribe",
+      });
+      const bad1 = meter.recordTranscriptionUsageEvent("c_r6", testCase.usage, {
+        connectionId: "conn-tx",
+        itemId: "item_hash_1",
+        transcriptionId: "item_hash_1:0",
+        transcriptionModel: testCase.transcriptionModel,
+      });
+      expect(bad1.ok).toBe(false);
+      expect(bad1.charged_upper_bound_usd).toBe(0.05);
+      // Duplicate invalid transcription event must charge 0 additional USD.
+      const bad2 = meter.recordTranscriptionUsageEvent("c_r6", testCase.usage, {
+        connectionId: "conn-tx",
+        itemId: "item_hash_1",
+        transcriptionId: "item_hash_1:0",
+        transcriptionModel: testCase.transcriptionModel,
+      });
+      expect(bad2.ok).toBe(false);
+      expect(bad2.duplicate).toBe(true);
+      expect(bad2.charged_upper_bound_usd).toBe(0);
+      // Closing the child connection must NOT add a second $0.05 charge.
+      const closeRes = meter.recordConnectionClose("c_r6", "conn-tx");
+      expect(closeRes.ok).toBe(true);
+      const endRes = meter.endCall("c_r6", { connectedToProvider: true });
+      expect(endRes.ok).toBe(false);
+      expect(endRes.callSummary.usage_status).toBe("partial_missing");
+      expect(endRes.callSummary.upper_bound_charged_usd).toBe(0.05);
+      expect(endRes.callSummary.unmetered_connections).toBe(0);
+      expect(meter.spentUsd).toBe(0.05352);
+      expect(meter.stopped).toBe(true);
+      expect(meter.stopReason).toMatch(testCase.expectedReason);
+      expect(handle.getGlobalHardStop().stopped).toBe(true);
+      expect(handle.getState().openai_realtime.trial_call.completed).toBe(
+        false,
+      );
+      expect(() =>
+        recordOpenAiTrialVerification(ledgerPath, {
+          verifiedBy: "r6-unit",
+          note: testCase.label,
+        }),
+      ).toThrow(/ledger_globally_hard_stopped/);
+    }
+  });
 });

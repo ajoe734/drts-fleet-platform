@@ -1662,6 +1662,94 @@ export async function startVoiceApiAccountingProxy({
 }
 
 /**
+ * Routes sanitized usage/lifecycle IPC messages from a spawned worker child
+ * process to the parent call meter. For `provider_transcription_reserve`, sends
+ * an explicit `provider_transcription_reserve_decision` reply back to the child
+ * so commits remain fail-closed unless locked reservation succeeded for the
+ * matching call and connection.
+ */
+export function handleWorkerUsageIpcMessage(
+  worker,
+  msg,
+  { activeCallId = null, recordObservation = null, recordUsage = null } = {},
+) {
+  if (!msg || typeof msg !== "object") return false;
+  if (msg.kind === "provider_transcription_reserve") {
+    let decision = null;
+    if (typeof recordObservation === "function") {
+      try {
+        decision = recordObservation(msg);
+      } catch (err) {
+        decision = {
+          ok: false,
+          call_id: null,
+          connection_id: msg.connection_id ?? null,
+          reason:
+            err instanceof Error && err.message
+              ? err.message
+              : "transcription_reservation_error",
+        };
+      }
+    } else {
+      decision = {
+        ok: false,
+        call_id: null,
+        connection_id: msg.connection_id ?? null,
+        reason: "no_active_call_meter",
+      };
+    }
+    const rawDecisionCallId =
+      typeof decision?.call_id === "string" && decision.call_id.length > 0
+        ? decision.call_id
+        : null;
+    const decisionCallId =
+      rawDecisionCallId ??
+      (!decision || !Object.hasOwn(decision, "call_id")
+        ? typeof activeCallId === "string" && activeCallId.length > 0
+          ? activeCallId
+          : null
+        : null);
+    const approved =
+      Boolean(decision && decision.ok === true) &&
+      decisionCallId !== null &&
+      (activeCallId === null || decisionCallId === activeCallId) &&
+      (decision.connection_id === undefined ||
+        decision.connection_id === msg.connection_id);
+    if (worker?.connected && typeof worker.send === "function") {
+      try {
+        worker.send(
+          {
+            kind: "provider_transcription_reserve_decision",
+            request_id: msg.request_id ?? null,
+            connection_id: msg.connection_id ?? null,
+            call_id: decisionCallId,
+            ok: approved,
+            reason: approved
+              ? null
+              : typeof decision?.reason === "string" && decision.reason
+                ? decision.reason
+                : "budget_exhausted_before_transcription",
+          },
+          () => {},
+        );
+      } catch {
+        // Child disconnected; preload fails closed on disconnect/timeout.
+      }
+    }
+    return true;
+  }
+  if (typeof recordObservation === "function") {
+    recordObservation(msg);
+    return true;
+  }
+  if (msg.kind === "provider_usage" && typeof recordUsage === "function") {
+    recordUsage(msg.usage);
+    return true;
+  }
+  return false;
+}
+
+/**
  * Real comparison call driver ported from run-live-voice-scenarios.mjs with
  * zero hardcoded paths, containers, or SHAs. Works identically with real
  * providers (Phase 2, after authorization) OR loopback fake servers (Phase 1
@@ -2049,14 +2137,11 @@ export function createLiveVoiceComparisonDriver({
       if (msg.kind === "provider_egress_block_ack") {
         return;
       }
-      if (typeof activeRecordObservation === "function") {
-        activeRecordObservation(msg);
-      } else if (
-        msg.kind === "provider_usage" &&
-        typeof activeRecordUsage === "function"
-      ) {
-        activeRecordUsage(msg.usage);
-      }
+      handleWorkerUsageIpcMessage(worker, msg, {
+        activeCallId,
+        recordObservation: activeRecordObservation,
+        recordUsage: activeRecordUsage,
+      });
     });
 
     runtime = { worker, ariServer, proxy: apiProxy, ttsProxy };

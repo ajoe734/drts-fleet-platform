@@ -716,19 +716,33 @@ export function enforceOutgoingFrameTokenLimits(
   return { frame, modified, exceeded: null };
 }
 
+const DEFAULT_TRANSCRIPTION_RESERVE_TIMEOUT_MS = (() => {
+  const raw = Number(
+    process.env.VOICE_COMPARE_TRANSCRIPTION_RESERVE_TIMEOUT_MS,
+  );
+  if (Number.isSafeInteger(raw) && raw >= 50 && raw <= 30_000) {
+    return raw;
+  }
+  return 3_000;
+})();
+
 /**
  * Wraps `createHostedNativeVoiceTransportFactory` so every created transport
  * emits sanitized usage/lifecycle observations (including per-connection IDs and
  * missing-usage markers), enforces output/context token ceilings on BOTH
- * OpenAI and Gemini, blocks outbound connections before socket creation when
- * `isEgressBlocked()` is active (e.g. S7 kill-switch check), and supports
- * deterministic forced close on timeout.
+ * OpenAI and Gemini, gates OpenAI transcription commits behind an explicit
+ * reservation approval (fail-closed on denial, timeout, or IPC disconnect),
+ * blocks outbound connections before socket creation when `isEgressBlocked()`
+ * is active (e.g. S7 kill-switch check), and supports deterministic forced
+ * close on timeout.
  */
 export function installUsageObserverOnTransportFactory({
   hostedWebsocketModule,
   report,
   isEgressBlocked = () => null,
   getProviderBudgetState = () => null,
+  requestTranscriptionReservation = null,
+  transcriptionReserveTimeoutMs = DEFAULT_TRANSCRIPTION_RESERVE_TIMEOUT_MS,
 }) {
   const original =
     hostedWebsocketModule.createHostedNativeVoiceTransportFactory;
@@ -742,6 +756,11 @@ export function installUsageObserverOnTransportFactory({
     let closedCount = 0;
     for (const entry of [...activeTransports]) {
       activeTransports.delete(entry);
+      try {
+        entry.cancelPendingReserve?.(reason);
+      } catch {
+        // Best-effort cancellation of pending reservations.
+      }
       try {
         entry.transport.close(1000, reason);
         closedCount += 1;
@@ -776,7 +795,12 @@ export function installUsageObserverOnTransportFactory({
       const transport = factory(url, headers);
       connSeq += 1;
       const connectionId = `conn-${connSeq}`;
-      const entry = { transport, connectionId, provider };
+      const entry = {
+        transport,
+        connectionId,
+        provider,
+        cancelPendingReserve: null,
+      };
       let turnReceivedUsage = false;
       let turnHasActivity = false;
       const seenOpenAiResponseIds = new Set();
@@ -786,7 +810,28 @@ export function installUsageObserverOnTransportFactory({
       let configuredTranscriptionActive = false;
       let configuredInputAudioFormat = "audio/pcmu";
       let bufferedAudioBytes = 0;
+      let connectionClosed = false;
+      let connectionBlocked = false;
+      let reserveInFlight = false;
+      let activeReserveCancel = null;
+      let authorizedCallId = null;
+      const pendingSendQueue = [];
       const sessionTokenState = createSessionTokenLimitState();
+      const cancelConnectionReservation = (reason = "connection_closed") => {
+        connectionClosed = true;
+        pendingSendQueue.length = 0;
+        const cancel = activeReserveCancel;
+        activeReserveCancel = null;
+        reserveInFlight = false;
+        if (typeof cancel === "function") {
+          try {
+            cancel(reason);
+          } catch {
+            // ignore cancellation errors
+          }
+        }
+      };
+      entry.cancelPendingReserve = cancelConnectionReservation;
       activeTransports.add(entry);
 
       const safeReport = (obs) => {
@@ -814,7 +859,26 @@ export function installUsageObserverOnTransportFactory({
       );
       if (typeof transport.send === "function") {
         const origSend = transport.send.bind(transport);
-        transport.send = (payload) => {
+        const failAndCloseConnection = (reason) => {
+          connectionBlocked = true;
+          pendingSendQueue.length = 0;
+          if (!connectionClosed) {
+            try {
+              transport.close(1000, reason);
+            } catch {
+              // Best-effort close on blocked or failed connection.
+            }
+          }
+        };
+        const processSend = (payload, { fromQueue = false } = {}) => {
+          if (connectionClosed || connectionBlocked) {
+            if (fromQueue) return undefined;
+            throw new Error("transcription_connection_blocked_or_closed");
+          }
+          if (!fromQueue && (reserveInFlight || pendingSendQueue.length > 0)) {
+            pendingSendQueue.push(payload);
+            return undefined;
+          }
           if (typeof payload === "string") {
             let guardError = null;
             try {
@@ -885,6 +949,7 @@ export function installUsageObserverOnTransportFactory({
                           configuredTranscriptionModel,
                         )
                       ) {
+                        connectionBlocked = true;
                         const reason = `pricing_unavailable_for_transcription_model:${configuredTranscriptionModel || "missing"}`;
                         safeReport({
                           kind: "provider_transcription_blocked",
@@ -909,16 +974,15 @@ export function installUsageObserverOnTransportFactory({
                   bufferedAudioBytes = 0;
                 } else if (parsed.type === "input_audio_buffer.commit") {
                   if (configuredTranscriptionActive) {
-                    if (
-                      !isSupportedOpenAiTranscriptionModel(
-                        configuredTranscriptionModel,
-                      )
-                    ) {
-                      const reason = `pricing_unavailable_for_transcription_model:${configuredTranscriptionModel || "missing"}`;
+                    const modelForCommit = configuredTranscriptionModel;
+                    const audioBytesForCommit = bufferedAudioBytes;
+                    if (!isSupportedOpenAiTranscriptionModel(modelForCommit)) {
+                      connectionBlocked = true;
+                      const reason = `pricing_unavailable_for_transcription_model:${modelForCommit || "missing"}`;
                       safeReport({
                         kind: "provider_transcription_blocked",
                         provider,
-                        transcription_model: configuredTranscriptionModel,
+                        transcription_model: modelForCommit,
                         reason,
                       });
                       guardError = new Error(reason);
@@ -926,49 +990,185 @@ export function installUsageObserverOnTransportFactory({
                     }
                     const estimatedCostUsd =
                       estimateOpenAiTranscriptionReservationUsd({
-                        modelId: configuredTranscriptionModel,
-                        audioBytes: bufferedAudioBytes,
+                        modelId: modelForCommit,
+                        audioBytes: audioBytesForCommit,
                         audioFormat: configuredInputAudioFormat,
                       });
+                    const blockedBefore = isEgressBlocked?.();
+                    if (blockedBefore) {
+                      connectionBlocked = true;
+                      const reason = `provider_egress_blocked:${blockedBefore}`;
+                      safeReport({
+                        kind: "provider_transcription_blocked",
+                        provider,
+                        transcription_model: modelForCommit,
+                        reason,
+                      });
+                      guardError = new Error(reason);
+                      throw guardError;
+                    }
                     const budgetState = getProviderBudgetState?.();
                     if (
                       budgetState?.stopped ||
                       (typeof budgetState?.remaining_usd === "number" &&
                         estimatedCostUsd > budgetState.remaining_usd)
                     ) {
+                      connectionBlocked = true;
                       const reason =
                         budgetState?.stop_reason ||
                         "budget_exhausted_before_transcription";
                       safeReport({
                         kind: "provider_transcription_blocked",
                         provider,
-                        transcription_model: configuredTranscriptionModel,
+                        transcription_model: modelForCommit,
                         reason,
                       });
                       guardError = new Error(reason);
                       throw guardError;
                     }
+                    const wirePayload = enforced.modified
+                      ? JSON.stringify(enforced.frame)
+                      : payload;
+                    if (typeof requestTranscriptionReservation === "function") {
+                      reserveInFlight = true;
+                      let reqHandle = null;
+                      try {
+                        reqHandle = requestTranscriptionReservation(
+                          {
+                            kind: "provider_transcription_reserve",
+                            provider,
+                            connection_id: connectionId,
+                            transcription_model: modelForCommit,
+                            estimated_audio_bytes: audioBytesForCommit,
+                            audio_format: configuredInputAudioFormat,
+                            estimated_cost_usd: estimatedCostUsd,
+                          },
+                          { timeoutMs: transcriptionReserveTimeoutMs },
+                        );
+                      } catch {
+                        reserveInFlight = false;
+                        connectionBlocked = true;
+                        const reason =
+                          "transcription_reservation_request_failed";
+                        safeReport({
+                          kind: "provider_transcription_blocked",
+                          provider,
+                          transcription_model: modelForCommit,
+                          reason,
+                        });
+                        guardError = new Error(reason);
+                        throw guardError;
+                      }
+                      activeReserveCancel =
+                        typeof reqHandle?.cancel === "function"
+                          ? reqHandle.cancel
+                          : null;
+                      Promise.resolve(reqHandle?.promise).then(
+                        (decision) => {
+                          reserveInFlight = false;
+                          activeReserveCancel = null;
+                          const egressNow = isEgressBlocked?.();
+                          const approved =
+                            !connectionClosed &&
+                            !connectionBlocked &&
+                            !egressNow &&
+                            Boolean(decision && decision.ok === true) &&
+                            decision.connection_id === connectionId &&
+                            typeof decision.call_id === "string" &&
+                            decision.call_id.length > 0 &&
+                            (authorizedCallId === null ||
+                              authorizedCallId === decision.call_id);
+                          if (!approved) {
+                            const reason = egressNow
+                              ? `provider_egress_blocked:${egressNow}`
+                              : (decision &&
+                                  typeof decision.reason === "string" &&
+                                  decision.reason) ||
+                                "budget_exhausted_before_transcription";
+                            if (
+                              decision?.notifyParentBlocked === true ||
+                              (decision?.ok === true && Boolean(egressNow))
+                            ) {
+                              safeReport({
+                                kind: "provider_transcription_blocked",
+                                provider,
+                                transcription_model: modelForCommit,
+                                reason,
+                              });
+                            }
+                            failAndCloseConnection(reason);
+                            return;
+                          }
+                          authorizedCallId = decision.call_id;
+                          bufferedAudioBytes = Math.max(
+                            0,
+                            bufferedAudioBytes - audioBytesForCommit,
+                          );
+                          try {
+                            origSend(wirePayload);
+                          } catch {
+                            failAndCloseConnection(
+                              "transcription_commit_send_failed",
+                            );
+                            return;
+                          }
+                          while (
+                            !reserveInFlight &&
+                            !connectionClosed &&
+                            !connectionBlocked &&
+                            pendingSendQueue.length > 0
+                          ) {
+                            const nextPayload = pendingSendQueue.shift();
+                            try {
+                              processSend(nextPayload, { fromQueue: true });
+                            } catch {
+                              failAndCloseConnection(
+                                "queued_frame_send_failed",
+                              );
+                              return;
+                            }
+                          }
+                        },
+                        () => {
+                          reserveInFlight = false;
+                          activeReserveCancel = null;
+                          failAndCloseConnection(
+                            "transcription_reservation_failed",
+                          );
+                        },
+                      );
+                      return undefined;
+                    }
                     const decision = safeReport({
                       kind: "provider_transcription_reserve",
                       provider,
-                      transcription_model: configuredTranscriptionModel,
-                      estimated_audio_bytes: bufferedAudioBytes,
+                      transcription_model: modelForCommit,
+                      estimated_audio_bytes: audioBytesForCommit,
                       audio_format: configuredInputAudioFormat,
                       estimated_cost_usd: estimatedCostUsd,
                     });
-                    if (decision && decision.ok === false) {
-                      guardError = new Error(
-                        decision.reason ||
-                          "budget_exhausted_before_transcription",
-                      );
+                    if (
+                      !decision ||
+                      decision.ok !== true ||
+                      (decision.connection_id !== undefined &&
+                        decision.connection_id !== connectionId)
+                    ) {
+                      connectionBlocked = true;
+                      const reason =
+                        (decision &&
+                          typeof decision.reason === "string" &&
+                          decision.reason) ||
+                        "transcription_reservation_not_approved";
+                      guardError = new Error(reason);
                       throw guardError;
                     }
                     const blockedNow = isEgressBlocked?.();
                     if (blockedNow) {
+                      connectionBlocked = true;
                       safeReport({
                         kind: "provider_transcription_blocked",
                         provider,
-                        transcription_model: configuredTranscriptionModel,
+                        transcription_model: modelForCommit,
                         reason: `provider_egress_blocked:${blockedNow}`,
                       });
                       guardError = new Error(
@@ -977,6 +1177,7 @@ export function installUsageObserverOnTransportFactory({
                       throw guardError;
                     }
                     bufferedAudioBytes = 0;
+                    return origSend(wirePayload);
                   }
                 }
               }
@@ -992,6 +1193,7 @@ export function installUsageObserverOnTransportFactory({
           }
           return origSend(payload);
         };
+        transport.send = (payload) => processSend(payload);
       }
 
       transport.addEventListener("open", () => {
@@ -999,6 +1201,7 @@ export function installUsageObserverOnTransportFactory({
       });
       transport.addEventListener("error", () => {
         activeTransports.delete(entry);
+        cancelConnectionReservation("connection_error");
         safeReport({
           kind: "provider_connection_error",
           provider,
@@ -1007,6 +1210,7 @@ export function installUsageObserverOnTransportFactory({
       });
       transport.addEventListener("close", () => {
         activeTransports.delete(entry);
+        cancelConnectionReservation("connection_close");
         safeReport({ kind: "provider_connection_close", provider });
       });
       transport.addEventListener("message", (event) => {
@@ -1292,6 +1496,112 @@ if (
   const sendIpc = (row) => {
     if (process.connected) process.send(row, () => {});
   };
+  const pendingTranscriptionReservations = new Map();
+  let transcriptionReserveSeq = 0;
+  const rejectAllPendingTranscriptionReservations = (reason) => {
+    for (const [reqId, pending] of [...pendingTranscriptionReservations]) {
+      pendingTranscriptionReservations.delete(reqId);
+      pending.settle({
+        ok: false,
+        connection_id: pending.connectionId,
+        call_id: null,
+        reason,
+        notifyParentBlocked: false,
+      });
+    }
+  };
+  process.on("disconnect", () => {
+    rejectAllPendingTranscriptionReservations(
+      "transcription_reservation_ipc_disconnected",
+    );
+  });
+  const requestTranscriptionReservation = (
+    reservePayload,
+    { timeoutMs = DEFAULT_TRANSCRIPTION_RESERVE_TIMEOUT_MS } = {},
+  ) => {
+    const connectionId = reservePayload?.connection_id ?? null;
+    if (!process.connected || typeof process.send !== "function") {
+      return {
+        promise: Promise.resolve({
+          ok: false,
+          connection_id: connectionId,
+          call_id: null,
+          reason: "transcription_reservation_ipc_disconnected",
+          notifyParentBlocked: false,
+        }),
+        cancel: () => {},
+      };
+    }
+    const safeTimeoutMs =
+      Number.isSafeInteger(timeoutMs) && timeoutMs >= 50
+        ? timeoutMs
+        : DEFAULT_TRANSCRIPTION_RESERVE_TIMEOUT_MS;
+    const requestId = `tx-res-${process.pid}-${++transcriptionReserveSeq}`;
+    let settled = false;
+    let timer = null;
+    let resolvePromise;
+    const settle = (decision) => {
+      if (settled) return;
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      pendingTranscriptionReservations.delete(requestId);
+      resolvePromise(decision);
+    };
+    const promise = new Promise((resolve) => {
+      resolvePromise = resolve;
+    });
+    pendingTranscriptionReservations.set(requestId, {
+      connectionId,
+      settle,
+    });
+    // Intentionally ref'd (do NOT .unref()) while awaiting parent reservation
+    // decision so process.channel.unref() cannot let the child exit early.
+    timer = setTimeout(() => {
+      settle({
+        ok: false,
+        connection_id: connectionId,
+        call_id: null,
+        reason: "transcription_reservation_timeout",
+        notifyParentBlocked: true,
+      });
+    }, safeTimeoutMs);
+    try {
+      process.send({ ...reservePayload, request_id: requestId }, (err) => {
+        if (err) {
+          settle({
+            ok: false,
+            connection_id: connectionId,
+            call_id: null,
+            reason: "transcription_reservation_ipc_send_failed",
+            notifyParentBlocked: false,
+          });
+        }
+      });
+    } catch {
+      settle({
+        ok: false,
+        connection_id: connectionId,
+        call_id: null,
+        reason: "transcription_reservation_ipc_disconnected",
+        notifyParentBlocked: false,
+      });
+    }
+    return {
+      promise,
+      cancel: (reason = "transcription_reservation_cancelled") => {
+        settle({
+          ok: false,
+          connection_id: connectionId,
+          call_id: null,
+          reason,
+          notifyParentBlocked: false,
+        });
+      },
+    };
+  };
   if (process.env.VOICE_COMPARE_LOCAL_FAKE_MODE === "1") {
     installLocalFakeNetworkRedirect({ report: sendIpc });
   } else {
@@ -1311,6 +1621,7 @@ if (
       report: sendIpc,
       isEgressBlocked: () => providerEgressBlockedReason,
       getProviderBudgetState: () => providerBudgetState,
+      requestTranscriptionReservation,
     });
     if (process.connected) {
       const identity = computeDistIdentityFromDisk(workerDist);
@@ -1326,6 +1637,33 @@ if (
     }
     process.on("message", (msg) => {
       if (!msg || typeof msg !== "object") return;
+      if (msg.kind === "provider_transcription_reserve_decision") {
+        const reqId =
+          typeof msg.request_id === "string" ? msg.request_id : null;
+        if (!reqId) return;
+        const pending = pendingTranscriptionReservations.get(reqId);
+        if (!pending) return;
+        if (msg.connection_id !== pending.connectionId) return;
+        const approved =
+          msg.ok === true &&
+          typeof msg.call_id === "string" &&
+          msg.call_id.length > 0;
+        pending.settle({
+          ok: approved,
+          connection_id: msg.connection_id,
+          call_id:
+            typeof msg.call_id === "string" && msg.call_id.length > 0
+              ? msg.call_id
+              : null,
+          reason: approved
+            ? null
+            : typeof msg.reason === "string" && msg.reason
+              ? msg.reason
+              : "budget_exhausted_before_transcription",
+          notifyParentBlocked: false,
+        });
+        return;
+      }
       if (msg.kind === "update_provider_budget_state") {
         providerBudgetState = {
           remaining_usd:
