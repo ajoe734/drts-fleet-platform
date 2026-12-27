@@ -827,19 +827,6 @@ export class OwnedMobilityRepository {
     return { dispatchJobs, dispatchAssignments, orders };
   }
 
-  /** The caller already holds the job and order locks. */
-  async nextLockedDispatchAttemptSequence(
-    tx: OwnedMobilityQueryExecutor,
-    dispatchJobId: string,
-  ): Promise<number> {
-    const result = await tx.query<{ next_sequence: number }>(
-      `SELECT COALESCE(MAX(sequence), 0) + 1 AS next_sequence
-       FROM ops.phase1_dispatch_attempts WHERE dispatch_job_id = $1`,
-      [dispatchJobId],
-    );
-    return Number(result.rows[0]!.next_sequence);
-  }
-
   async listDispatchJobsForRead(
     window?: OpenOrRecentWindow,
     orderId?: string,
@@ -1988,8 +1975,16 @@ export class OwnedMobilityRepository {
         current.aggregateVersion,
       );
     }
-    const latestJobs = await executor.query<{ dispatch_job_id: string }>(
-      `SELECT dispatch_job_id FROM ops.phase1_dispatch_jobs
+    // Read the history in the recheck, after acquiring the job and order
+    // locks. A writer we waited for may have just appended an attempt.
+    const latestJobs = await executor.query<{
+      dispatch_job_id: string;
+      last_sequence: number | null;
+    }>(
+      `SELECT dispatch_job_id,
+              (SELECT MAX(a.sequence) FROM ops.phase1_dispatch_attempts a
+               WHERE a.dispatch_job_id = j.dispatch_job_id) AS last_sequence
+       FROM ops.phase1_dispatch_jobs j
        WHERE order_id = $1 AND status <> 'closed' ORDER BY dispatch_job_id`,
       [orderId],
     );
@@ -2040,6 +2035,14 @@ export class OwnedMobilityRepository {
         referralRoute?.rows[0]?.passenger_subject_ref ?? null,
       assignment,
       task,
+      ...(latestJobs.rows.length > 0 && {
+        lastAttemptSequences: new Map(
+          latestJobs.rows.map((row) => [
+            row.dispatch_job_id,
+            row.last_sequence,
+          ]),
+        ),
+      }),
       dispatchJobs: jobs.rows.map((row) =>
         this.parseRecord<DispatchJobRecord>(
           row.record,

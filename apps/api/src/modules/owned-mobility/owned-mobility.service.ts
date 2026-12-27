@@ -1071,8 +1071,10 @@ export class OwnedMobilityService
   ): Promise<OwnedOrderRecord> {
     const scope = "orders:passenger_create";
     const repository = this.ownedMobilityRepository;
+    // Only a database-backed repository can commit both records together.
+    // Other stores keep using the injected idempotency service.
     const afterCommit: Array<() => void> | undefined =
-      resolvedKey && repository?.isEnabled() ? [] : undefined;
+      resolvedKey && repository?.isDatabaseEnabled?.() ? [] : undefined;
     const request: ExecuteIdempotentOptions<OwnedOrderRecord> = {
       scope,
       idempotencyKey: resolvedKey,
@@ -8468,10 +8470,8 @@ export class OwnedMobilityService
             // Autonomous offer rounds start at 1. The job history already
             // includes candidate selection and may include prior timeouts.
             bundle.dispatchAttempt.sequence =
-              await this.ownedMobilityRepository!.nextLockedDispatchAttemptSequence(
-                tx,
-                dispatchJob.dispatchJobId,
-              );
+              (current.lastAttemptSequences?.get(dispatchJob.dispatchJobId) ??
+                0) + 1;
           }
           // SD §7.6: the new assignment row must exist before it can be
           // referenced by `dispatch_resource_reservations.assignment_id`,
@@ -15372,11 +15372,9 @@ export class OwnedMobilityService
       dispatchJobId: activeJob?.dispatchJobId ?? "",
       orderId,
       sequence:
-        tx && activeJob
-          ? await this.ownedMobilityRepository!.nextLockedDispatchAttemptSequence(
-              tx,
-              activeJob.dispatchJobId,
-            )
+        current && activeJob
+          ? (current.lastAttemptSequences?.get(activeJob.dispatchJobId) ?? 0) +
+            1
           : this.nextAttemptSequence(activeJob?.dispatchJobId ?? ""),
       outcome: "timed_out",
       reasonCode: timeoutReasonCode,
