@@ -1239,6 +1239,7 @@ if (process.env.VOICE_AUDIO_HOSTED_PG !== "1") {
           for (const [start, end] of [
             [0, 160],
             [3200, 3360],
+            [3240, 3280],
             [3200, 4800],
             [7840, 8000],
           ] as const) {
@@ -1590,6 +1591,14 @@ async function verifySpikeEndpointRecordingDispatch(
     scopes: ["voice:capability:issue"],
     requestId: null,
   };
+
+  await expect(
+    admission.admitCall(identity, {
+      providerAccountId: endpoint,
+      dnis: "caller",
+      providerCallId: randomUUID(),
+    }),
+  ).rejects.toMatchObject({ code: "VOICE_LINE_NOT_BOUND" });
 
   if (pbxConfig && noticeUlaw && pairedDisclosureUlaw) {
     return verifyRealPbxSameCallDispatch({
@@ -2441,6 +2450,13 @@ async function verifyRealPbxSameCallDispatch(params: {
   let orderId = "";
   let expectedScope!: RecordingScope;
   let boundCaptureId = "";
+  let beforeHangup!: {
+    workId: string;
+    orderId: string;
+    jobs: number;
+    offers: number;
+    tasks: number;
+  };
   let disclosureWindow: { startMs: number; endMs: number } | undefined;
   const recorder = createSpikeRecorder(voice, admission);
   const readback = bindVoiceAudioReadback(run, fixture);
@@ -2672,6 +2688,26 @@ async function verifyRealPbxSameCallDispatch(params: {
         expect(disclosureWindow.endMs - disclosureWindow.startMs).toBe(
           pairedDisclosureUlaw.byteLength / 8,
         );
+        // Change only the observed track. The approved asset and clocks
+        // stay unchanged for both the half-second cut and the replacement.
+        for (const replacement of [
+          Buffer.alloc(8000),
+          Buffer.from(ulawToPcm16Le(synthUlawTone(900, 500))),
+        ]) {
+          const outbound = Buffer.from(committed.outbound);
+          replacement.copy(
+            outbound,
+            disclosureWindow.endMs * 16 - replacement.length,
+          );
+          expect(
+            matchPbxRecordedAudio(
+              { ...committed, outbound },
+              pairedDisclosureUlaw,
+              disclosure.startedAt,
+              disclosure.completedAt,
+            ),
+          ).toBeUndefined();
+        }
         const wrong = Buffer.from(pairedDisclosureUlaw);
         wrong.fill(0xff, 3200, 4800);
         expect(
@@ -2706,6 +2742,54 @@ async function verifyRealPbxSameCallDispatch(params: {
             },
           ),
         ).toBe(true);
+        const current = await voice.findSessionById(sessionId);
+        if (
+          !current ||
+          current.providerCallId !== carrierChannelId ||
+          (await voice.resolvePbxRecordingLeg(
+            current,
+            admitted.lineCapability.claims.servicePrincipalId,
+            0,
+          )) !== legId
+        ) {
+          throw new Error("Disclosure does not belong to the attached carrier");
+        }
+        const recorded = await sessionService.recordPbxDisclosureEvent(
+          current.sessionVersion,
+          {
+            voiceSessionId: sessionId,
+            legId,
+            source: PBX_RECORDING_EVIDENCE_SOURCE,
+            providerAccountId: endpoint,
+            sourceEventId: `asterisk-recording-disclosure:${disclosure.marker}`,
+            occurredAt: disclosure.completedAt,
+            sequence: 3,
+            mediaEpoch: 0,
+            leaseEpoch: current.leaseEpoch,
+            eventType: "recording_disclosure_completed",
+            payload: {
+              captureId: boundCaptureId,
+              captureStartedAt: committed.utcStart,
+              audioSha256: disclosure.audioSha256,
+              disclosureTextVersion: syntheticRecording.disclosureTextVersion,
+              consentSourceEventId,
+              asteriskId,
+              playbackMarkerId: disclosure.marker,
+              completionSource: "provider_playback",
+              outcome: "completed",
+              recordingWindow: {
+                ...disclosureWindow,
+                timingSource: "provider",
+                timingPrecision: "exact",
+              },
+            },
+          },
+        );
+        expect(recorded).toMatchObject({
+          applied: true,
+          gap: false,
+          appliedThroughSequence: 3,
+        });
         const legEventRow = await database.query<{
           occurred_at: Date | string;
         }>(
@@ -3036,6 +3120,14 @@ async function verifyRealPbxSameCallDispatch(params: {
         expect(stillWaiting.dispatchJobs).toHaveLength(0);
         expect(stillWaiting.offers).toHaveLength(0);
         expect(stillWaiting.driverTasks).toHaveLength(0);
+        beforeHangup = {
+          workId: stillWaiting.dispatchWorkId,
+          orderId,
+          jobs: stillWaiting.dispatchJobs.length,
+          offers: stillWaiting.offers.length,
+          tasks: stillWaiting.driverTasks.length,
+        };
+        expect(beforeHangup.workId).toBe(dispatchWorkId);
       },
     });
 
@@ -3043,6 +3135,10 @@ async function verifyRealPbxSameCallDispatch(params: {
     expect(callSource.diagnostics().failure).toBeNull();
     // Finding 3: Real PBX same-call verification must succeed with zero reasons.
     expect(pbxRun.verification.ok).toBe(true);
+    expect(pbxRun.dnis).toBe(fixture.dnis);
+    expect(pbxRun.rtpDirections).toEqual(
+      expect.arrayContaining(["ua_to_pbx_rtp", "pbx_to_ua_rtp"]),
+    );
     expect(pbxRun.recordingId).toBe(expectedScope.recordingId);
     expect(pbxRun.captureId).toBe(boundCaptureId);
     expect(pbxRun.verification.summary).toMatchObject({
@@ -3256,6 +3352,17 @@ async function verifyRealPbxSameCallDispatch(params: {
 
     return {
       mode: "real_pbx_same_call" as const,
+      lineBindingId: admitted.lineBindingId,
+      dnisSha256: createHash("sha256").update(pbxRun.dnis).digest("hex"),
+      rtpDirections: pbxRun.rtpDirections,
+      beforeHangup,
+      disclosureWindow,
+      disclosureMarkerId: pbxRun.disclosure.marker,
+      closureEventId: ended.rows[0]!.event_id,
+      recordingEvents: (
+        await voice.readRecordingContinuation(sessionId, expectedScope)
+      ).map((e) => e.kind),
+      boundRecordingId: orderRow.rows[0]!.record.recordingId,
       asteriskEvidence: true,
       providerAccountId: endpoint,
       recordingEligible: true,

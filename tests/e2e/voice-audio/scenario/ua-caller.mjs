@@ -153,7 +153,7 @@ function fullNormalizedCorrelation(
 /**
  * Compares the WAV recorded by `ua_caller.py` against the approved u-law
  * opening notice clip before sending post-notice consent DTMF. Requires full
- * duration coverage plus matching head, tail, and full-clip correlation.
+ * duration coverage at one alignment, including every interior frame.
  */
 export function matchesHeardNoticeAudio(
   heardWavBytes,
@@ -316,6 +316,14 @@ export function matchesHeardNoticeAudio(
     const heardLoud =
       frameRms(heardActive, start + bestLag, end + bestLag) >= LOUD_RMS;
     if (loud !== heardLoud) continue;
+    // This isolated PCMU loop has no transcoder. Reject even a partial
+    // replacement that leaves a highly correlated tone in the same frame.
+    if (
+      !expectedActive
+        .subarray(start, end)
+        .every((sample, i) => sample === heardActive[start + bestLag + i])
+    )
+      continue;
     if (
       loud &&
       fullNormalizedCorrelation(
@@ -1651,7 +1659,12 @@ export async function drivePbxPairedConsentCall({
       `channels/${encodeURIComponent(carrierChannelId)}/variable`,
       { variable: "DRTS_RECORDING_CONSENT", value: captureId },
     );
-    await consentVarsetPromise;
+    if (
+      (await consentVarsetPromise).asterisk_id !== asteriskId ||
+      carrierEnded
+    ) {
+      throw new Error("paired_consent_carrier_changed");
+    }
     // Keep Asterisk's chan_websocket playback buffer continuously fed from
     // before arming through StasisEnd so softmix never sees an empty peer tick
     // during booking work or hangup teardown.
@@ -1682,7 +1695,8 @@ export async function drivePbxPairedConsentCall({
         break;
       }
     }
-    if (!resumed) throw new Error("paired_recording_rtp_not_ready");
+    if (!resumed || carrierEnded)
+      throw new Error("paired_recording_rtp_not_ready");
     await ari(
       "POST",
       `channels/${encodeURIComponent(carrierChannelId)}/variable`,
@@ -1774,7 +1788,9 @@ export async function drivePbxPairedConsentCall({
       coverageRatio: proof.match.coverageRatio,
       marker,
     };
+    if (carrierEnded) throw new Error("paired_disclosure_carrier_ended");
     await onCaptureArmed?.({ captureId, activeCursor, disclosure });
+    if (carrierEnded) throw new Error("paired_booking_carrier_ended");
     await onBeforeHangup?.({ captureId, activeCursor });
 
     ua.hangup();
@@ -1848,6 +1864,8 @@ export async function drivePbxPairedConsentCall({
 
     return {
       sipCallId: callId,
+      dnis,
+      rtpDirections: [...rtpDirections],
       carrierChannelId,
       carrierChannelName,
       carrierLegId,
@@ -1869,6 +1887,14 @@ export async function drivePbxPairedConsentCall({
     };
   } finally {
     stopSilencePump();
+    // An unadmitted call hasn't answered, so the UA cannot accept a
+    // hangup command yet. Release the actual carrier before waiting on it.
+    if (carrierChannelId && !carrierEnded) {
+      await ari(
+        "DELETE",
+        `channels/${encodeURIComponent(carrierChannelId)}`,
+      ).catch(() => {});
+    }
     for (const waiter of eventWaiters.splice(0)) waiter.resolve(undefined);
     for (const clearWaiter of [...speechWaiters.values()])
       clearWaiter(undefined);
