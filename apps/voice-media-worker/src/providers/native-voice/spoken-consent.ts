@@ -41,8 +41,9 @@ export function isExplicitConsent(transcript: string | undefined): boolean {
   const text = transcript
     .normalize("NFKC")
     .toLowerCase()
-    // A question or a trailing-off voice is no agreement.
-    .replace(/\?|\.{2,}/gu, "嗎")
+    // A question or a trailing-off voice (including consecutive or
+    // space-separated ASCII / ideographic full stops) is no agreement.
+    .replace(/\?|[.。](?:[\p{Z}\s]*[.。])+/gu, "嗎")
     .replace(/[\p{Z}\s]/gu, "")
     // A pause separates statements: 是，沒錯 agrees, 是沒錯 only concedes.
     .replace(/\p{P}+/gu, ",")

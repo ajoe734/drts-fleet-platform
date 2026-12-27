@@ -837,7 +837,7 @@ export class NativeVoiceCallRoute {
   // closes the race where back-to-back Gemini tool calls slip past the gate.
   // Keyed by call_id so an outer settle() cannot clobber a same-proposal retry.
   private pendingConfirmation:
-    | { callId: string; proposalRef: string }
+    | { callId: string; proposalRef: string; cancel: AbortController }
     | undefined;
   // Maps prepared `proposal_ref` -> canonical `prepare_*` signature so
   // duplicate `prepare_*` calls emitted by Gemini Live while that exact
@@ -1611,6 +1611,7 @@ export class NativeVoiceCallRoute {
     this.activeReadbackCancel?.abort(READBACK_CALLER_SPOKE);
     this.activeReadbackCancel = undefined;
     this.armedConfirmationProposalRef = undefined;
+    this.pendingConfirmation?.cancel.abort(READBACK_CALLER_SPOKE);
     this.pendingConfirmation = undefined;
     this.notice?.abort();
     // The caller took the turn. The model answers, as after an interruption.
@@ -2155,6 +2156,7 @@ export class NativeVoiceCallRoute {
   private retireConnection(flush = true): void {
     this.clearRecentOutput();
     this.toolConnection.abort();
+    this.pendingConfirmation?.cancel.abort();
     this.pendingConfirmation = undefined;
     this.preparedProposalSignatures.clear();
     this.activeToolExecutions = 0;
@@ -2627,6 +2629,8 @@ export class NativeVoiceCallRoute {
       event.proposal.name === "request_handoff" ||
       event.proposal.name === "present_confirmation"
     ) {
+      this.pendingConfirmation?.cancel.abort(READBACK_SUPERSEDED);
+      this.pendingConfirmation = undefined;
       this.clearConfirmationReadback(READBACK_SUPERSEDED);
     }
     if (event.proposal.name !== "respond_to_confirmation") return;
@@ -2888,6 +2892,10 @@ export class NativeVoiceCallRoute {
       event.proposal.name === "present_confirmation"
         ? event.proposal.args.proposal_ref
         : undefined;
+    const pendingConfirmationCancel =
+      admittedPresentProposalRef !== undefined
+        ? new AbortController()
+        : undefined;
     const preemptedReadback = this.completedReadback;
     const judgedReadback = this.confirmationDecision?.readback;
     const receiptLookup = !!workerCall && "otherwise" in workerCall;
@@ -2898,10 +2906,11 @@ export class NativeVoiceCallRoute {
       receiptLookup
         ? undefined
         : this.claimConfirmation(event);
-    if (admittedPresentProposalRef !== undefined) {
+    if (admittedPresentProposalRef !== undefined && pendingConfirmationCancel) {
       this.pendingConfirmation = {
         callId,
         proposalRef: admittedPresentProposalRef,
+        cancel: pendingConfirmationCancel,
       };
     }
     const confirming =
@@ -3006,6 +3015,34 @@ export class NativeVoiceCallRoute {
           this.duplexSession.submitToolResult?.(callId, result);
         } catch {
           // Session may have closed while this short-circuit result was pending.
+        }
+        return;
+      }
+      if (
+        pendingConfirmationCancel?.signal.aborted &&
+        pendingConfirmationCancel.signal.reason === READBACK_CALLER_SPOKE &&
+        admittedPresentProposalRef !== undefined
+      ) {
+        if (!workerCall) {
+          const result: VoiceToolExecutionResult = {
+            tool: "present_confirmation",
+            outcome: "ok",
+            data: {
+              proposal_ref: admittedPresentProposalRef,
+              readback_interrupted: true,
+              readback_instruction:
+                "來電者已插話或確認流程已變更，本次確認念回已取消，請依最新對話回應來電者。",
+            },
+            correlation_ref: callId,
+          };
+          try {
+            this.duplexSession.submitToolResult?.(callId, result);
+          } catch {
+            // Session may have closed while this short-circuit result was pending.
+          }
+        }
+        if (isConnectionCurrent()) {
+          this.reportReadback(false, admittedPresentProposalRef, null);
         }
         return;
       }
@@ -3323,6 +3360,10 @@ export class NativeVoiceCallRoute {
           if (this.pendingConfirmation?.callId === callId) {
             this.pendingConfirmation = undefined;
           }
+          if (pendingConfirmationCancel?.signal.aborted) {
+            this.reportReadback(false, admittedPresentProposalRef ?? null, null);
+            return;
+          }
           this.readbackNotPresented(event.proposal, result);
           return;
         }
@@ -3337,15 +3378,36 @@ export class NativeVoiceCallRoute {
         }
       if (!isConnectionCurrent()) return;
       if (
+        answered &&
+        result.outcome === "ok" &&
+        !unclear &&
+        (answered.args.decision === "correct" ||
+          answered.args.decision === "reject") &&
+        (result.data.decision_status === "corrected" ||
+          result.data.decision_status === "rejected")
+      ) {
+        this.preparedProposalSignatures.delete(answered.args.proposal_ref);
+        if (
+          this.completedReadback?.proposalRef === answered.args.proposal_ref
+        ) {
+          this.confirmationFailures = undefined;
+          this.clearConfirmationReadback();
+        }
+      } else if (
         receipt &&
         this.completedReadback?.proposalRef === answered?.args.proposal_ref
       ) {
         // Nothing is left to confirm. The next words belong to the dialogue.
+        if (answered)
+          this.preparedProposalSignatures.delete(answered.args.proposal_ref);
         this.clearConfirmationReadback();
       } else if (decision && decision === this.confirmationDecision) {
         this.retireConfirmationInput();
-        if (confirming && result.outcome === "ok" && !unclear)
+        if (confirming && result.outcome === "ok" && !unclear) {
+          if (answered)
+            this.preparedProposalSignatures.delete(answered.args.proposal_ref);
           this.clearConfirmationReadback();
+        }
       } else if (
         confirming &&
         result.outcome === "ok" &&
@@ -3353,6 +3415,8 @@ export class NativeVoiceCallRoute {
         decision &&
         decision.readback === this.completedReadback
       ) {
+        if (answered)
+          this.preparedProposalSignatures.delete(answered.args.proposal_ref);
         this.clearConfirmationReadback();
       }
       if (
@@ -3360,6 +3424,15 @@ export class NativeVoiceCallRoute {
         result.outcome === "ok" &&
         this.options.playConfirmationReadback
       ) {
+        if (pendingConfirmationCancel?.signal.aborted) {
+          this.unplayedProposalRef = event.proposal.args.proposal_ref;
+          this.reportReadback(
+            false,
+            result.data.proposal_ref ?? null,
+            result.data.confirmation_id ?? null,
+          );
+          return;
+        }
         this.suppressProviderAudioForReadback = true;
         this.fence.localClear();
         // R03 F02: this confirmation's readback is about to play -- any
@@ -3806,7 +3879,12 @@ export class NativeVoiceCallRoute {
       this.readbackFailures = { proposalRef, count: 0 };
     if (++this.readbackFailures!.count > 1) {
       this.readbackFailures = undefined;
-      this.handOver("readback");
+      const modelSilent =
+        this.silentPrompts >= MAX_SILENT_PROMPTS ||
+        (this.silentPrompts > 0 &&
+          Date.now() - this.lastHeardAt() >=
+            MAX_SILENCE_DEFERRAL_MS + MODEL_REPLY_WAIT_MS);
+      this.handOver(modelSilent ? "silence" : "readback");
       return;
     }
     const askedAt = Date.now();
@@ -4232,6 +4310,7 @@ export class NativeVoiceCallRoute {
   private shutDown(): void {
     if (this.closed) return;
     this.closed = true;
+    this.pendingConfirmation?.cancel.abort();
     this.pendingConfirmation = undefined;
     this.preparedProposalSignatures.clear();
     clearTimeout(this.silenceTimer);

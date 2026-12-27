@@ -1,4 +1,12 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  PROPOSAL as GUARD_PROPOSAL,
+  fakeApi,
+  speechWav,
+  startCall,
+  useCallClock,
+  type Call,
+} from "../voice-silent-call-guard-20261224/harness";
 import { readFileSync } from "node:fs";
 import {
   muLawToPcm16,
@@ -4809,5 +4817,411 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
         route.close();
       }
     }
+  });
+});
+
+describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R1 counterexample regressions", () => {
+  let call: Call | undefined;
+  beforeEach(() => {
+    call = undefined;
+    useCallClock();
+  });
+  afterEach(() => {
+    call?.close();
+    call = undefined;
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  const makeVersionedPrepareApi = () => {
+    const backend = fakeApi();
+    let prepSeq = 0;
+    let snapSeq = 0;
+    let latestSnapshot: Record<string, unknown> | undefined;
+    const origGetRestoration = backend.api.getDialogueSnapshotRestoration;
+    backend.api.getDialogueSnapshotRestoration = async (...args) => {
+      const res = await origGetRestoration(...args);
+      if (!latestSnapshot && res.snapshot) {
+        latestSnapshot = res.snapshot as unknown as Record<string, unknown>;
+      }
+      return {
+        session: res.session,
+        snapshot: (latestSnapshot ?? res.snapshot) as typeof res.snapshot,
+      };
+    };
+    backend.api.persistDialogueSnapshot = async (_sid, _token, input) => {
+      latestSnapshot = {
+        voiceSessionId: "silent-session",
+        snapshotId: `snap_${++snapSeq}`,
+        sessionVersion: input.expectedSessionVersion,
+        inputEpoch: input.inputEpoch,
+        mediaEpoch: input.mediaEpoch,
+        turnId: input.turnId,
+        createdAt: new Date().toISOString(),
+        retentionExpiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+        content: input.content,
+      };
+      return { snapshot: latestSnapshot, deduped: false };
+    };
+    const origExecute = backend.api.executeToolCall;
+    backend.api.executeToolCall = async (sid, token, request) => {
+      if (request.toolCall.name === "prepare_booking") {
+        backend.calls.push({
+          at: Date.now(),
+          toolCall: request.toolCall,
+          context: request.trustedContext,
+        });
+        const proposalRef = `prop_prep_${++prepSeq}`;
+        return {
+          tool: "prepare_booking",
+          outcome: "ok",
+          correlation_ref: request.trustedContext.executionRef,
+          data: {
+            task_ref: "task_1",
+            operation_ref: "op_book_1",
+            proposal_ref: proposalRef,
+            effect: "create_booking",
+          },
+        };
+      }
+      return origExecute(sid, token, request);
+    };
+    return backend;
+  };
+
+  describe("1. trailing full stops are not explicit consent", () => {
+    it.each([
+      "我確認。。。",
+      "我確認 . . .",
+      "我確認送出。。。",
+      "我確認送出 . . .",
+      "我不同意",
+      "我不確定",
+      "我確認嗎？",
+      "我確認…",
+    ])("lowers %s to unclear with zero effects", async (transcript) => {
+      const backend = fakeApi();
+      let summaryCount = 0;
+      call = await startCall(backend.api, {
+        synthesize: async (text) => {
+          if (text === "系統摘要" && ++summaryCount === 1) {
+            throw new Error("tts failed");
+          }
+          return speechWav(2_000);
+        },
+      });
+      call.model = "mute";
+      call.present();
+      await call.caller(2_600);
+      const w = (await call.answer())!;
+      expect(w).toBeDefined();
+      call.present();
+      call.tool("respond_to_confirmation", {
+        proposal_ref: GUARD_PROPOSAL,
+        decision: "confirm",
+      });
+      await call.caller(100);
+      call.judge(w, "confirm", transcript);
+      await call.caller(1_000);
+
+      expect(backend.state.effects).toBe(0);
+      const responses = backend.calls.filter(
+        (c) => c.toolCall.name === "respond_to_confirmation",
+      );
+      expect(responses.length).toBeGreaterThanOrEqual(1);
+      expect(
+        responses.every(
+          (c) =>
+            c.toolCall.name === "respond_to_confirmation" &&
+            c.toolCall.args.decision === "unclear",
+        ),
+      ).toBe(true);
+    });
+
+    it.each(["我確認送出。", "我確認。"])(
+      "commits %s once using conf_2 evidence",
+      async (transcript) => {
+        const backend = fakeApi();
+        let summaryCount = 0;
+        call = await startCall(backend.api, {
+          synthesize: async (text) => {
+            if (text === "系統摘要" && ++summaryCount === 1) {
+              throw new Error("tts failed");
+            }
+            return speechWav(2_000);
+          },
+        });
+        call.model = "mute";
+        call.present();
+        await call.caller(2_600);
+        const w = (await call.answer())!;
+        expect(w).toBeDefined();
+        call.present();
+        call.tool("respond_to_confirmation", {
+          proposal_ref: GUARD_PROPOSAL,
+          decision: "confirm",
+        });
+        await call.caller(100);
+        call.judge(w, "confirm", transcript);
+        await call.caller(1_000);
+
+        expect(backend.state.effects).toBe(1);
+        const confirms = backend.calls.filter(
+          (c) =>
+            c.toolCall.name === "respond_to_confirmation" &&
+            c.toolCall.args.decision === "confirm",
+        );
+        expect(confirms).toHaveLength(1);
+        expect(confirms[0]?.context.confirmationUtterance?.confirmationId).toBe(
+          "conf_2",
+        );
+      },
+    );
+  });
+
+  describe("2. delayed first present_confirmation + barge-in does not play twice", () => {
+    it("plays the same effective proposal only once when re-sent after barge-in during delayed present", async () => {
+      const backend = fakeApi(async (toolCall, count) => {
+        if (toolCall.name === "present_confirmation" && count === 1) {
+          await new Promise((r) => setTimeout(r, 1_000));
+        }
+        return undefined;
+      });
+      call = await startCall(backend.api, {
+        synthesize: async () => speechWav(2_000),
+      });
+      call.model = "mute";
+      await call.caller(200);
+      call.present();
+      await call.caller(100);
+      await call.caller(200, 2_000);
+      await call.caller(400);
+      call.present();
+      await call.caller(5_400);
+
+      expect(call.readbacks().filter((r) => r === "completed")).toHaveLength(1);
+      expect(call.readbacks()).toEqual(["interrupted", "completed"]);
+      expect(
+        call.syntheses.filter((s) => s.text === "系統摘要"),
+      ).toHaveLength(1);
+
+      const w = (await call.answer())!;
+      expect(w).toBeDefined();
+      call.judge(w, "confirm", "我確認送出。");
+      await call.caller(1_000);
+      expect(backend.state.effects).toBe(1);
+    });
+
+    it("cancels delayed prop_1 after barge-in when a new prop_2 is prepared and presented", async () => {
+      const backend = fakeApi(async (toolCall, count) => {
+        if (toolCall.name === "present_confirmation" && count === 1) {
+          await new Promise((r) => setTimeout(r, 1_000));
+        }
+        return undefined;
+      });
+      call = await startCall(backend.api, {
+        synthesize: async () => speechWav(2_000),
+      });
+      call.model = "mute";
+      await call.caller(200);
+      call.tool("present_confirmation", { proposal_ref: "prop_1" });
+      await call.caller(100);
+      await call.caller(200, 2_000);
+      await call.caller(400);
+      call.tool("present_confirmation", { proposal_ref: "prop_2" });
+      await call.caller(5_400);
+
+      expect(call.readbacks()).toEqual(["interrupted", "completed"]);
+      expect(
+        call.syntheses.filter((s) => s.text === "系統摘要"),
+      ).toHaveLength(1);
+      const presents = backend.calls.filter(
+        (c) => c.toolCall.name === "present_confirmation",
+      );
+      expect(
+        presents.map(
+          (c) =>
+            c.toolCall.name === "present_confirmation" &&
+            c.toolCall.args.proposal_ref,
+        ),
+      ).toEqual(["prop_1", "prop_2"]);
+    });
+  });
+
+  describe("3. main-session correct / reject invalidates dedupe gate", () => {
+    it.each([false, true])(
+      "re-prepares and plays A -> B -> A after main-session correct (recovery=%s)",
+      async (recovery) => {
+        const backend = makeVersionedPrepareApi();
+        call = await startCall(backend.api, {
+          recovery,
+          synthesize: async () => speechWav(2_000),
+        });
+        call.model = "mute";
+
+        call.tool("prepare_booking", {
+          task_ref: "task_1",
+          pickup_location_ref: "loc-1",
+          dropoff_location_ref: "loc-2",
+          timing: { mode: "on_demand" },
+          passenger_count: 1,
+        });
+        await call.caller(200);
+        call.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        await call.caller(2_500);
+        expect(call.readbacks()).toEqual(["completed"]);
+
+        await call.caller(300, 2_000);
+        await call.caller(400);
+        call.tool("respond_to_confirmation", {
+          proposal_ref: "prop_prep_1",
+          decision: "correct",
+        });
+        await call.caller(200);
+
+        call.tool("prepare_booking", {
+          task_ref: "task_1",
+          pickup_location_ref: "loc-1",
+          dropoff_location_ref: "loc-2",
+          timing: { mode: "on_demand" },
+          passenger_count: 2,
+        });
+        await call.caller(200);
+
+        call.tool("prepare_booking", {
+          task_ref: "task_1",
+          pickup_location_ref: "loc-1",
+          dropoff_location_ref: "loc-2",
+          timing: { mode: "on_demand" },
+          passenger_count: 1,
+        });
+        await call.caller(200);
+
+        const prepares = backend.calls.filter(
+          (c) => c.toolCall.name === "prepare_booking",
+        );
+        expect(prepares).toHaveLength(3);
+
+        call.tool("present_confirmation", { proposal_ref: "prop_prep_3" });
+        await call.caller(2_500);
+        const presents = backend.calls.filter(
+          (c) => c.toolCall.name === "present_confirmation",
+        );
+        expect(
+          presents.map(
+            (c) =>
+              c.toolCall.name === "present_confirmation" &&
+              c.toolCall.args.proposal_ref,
+          ),
+        ).toEqual(["prop_prep_1", "prop_prep_3"]);
+        expect(call.readbacks().filter((r) => r === "completed")).toHaveLength(
+          2,
+        );
+      },
+    );
+
+    it.each([false, true])(
+      "re-prepares and plays the same trip after main-session reject (recovery=%s)",
+      async (recovery) => {
+        const backend = makeVersionedPrepareApi();
+        call = await startCall(backend.api, {
+          recovery,
+          synthesize: async () => speechWav(2_000),
+        });
+        call.model = "mute";
+
+        call.tool("prepare_booking", {
+          task_ref: "task_1",
+          pickup_location_ref: "loc-1",
+          dropoff_location_ref: "loc-2",
+          timing: { mode: "on_demand" },
+          passenger_count: 1,
+        });
+        await call.caller(200);
+        call.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        await call.caller(2_500);
+        expect(call.readbacks()).toEqual(["completed"]);
+
+        await call.caller(300, 2_000);
+        await call.caller(400);
+        call.tool("respond_to_confirmation", {
+          proposal_ref: "prop_prep_1",
+          decision: "reject",
+        });
+        await call.caller(200);
+
+        call.tool("prepare_booking", {
+          task_ref: "task_1",
+          pickup_location_ref: "loc-1",
+          dropoff_location_ref: "loc-2",
+          timing: { mode: "on_demand" },
+          passenger_count: 1,
+        });
+        await call.caller(200);
+
+        const prepares = backend.calls.filter(
+          (c) => c.toolCall.name === "prepare_booking",
+        );
+        expect(prepares).toHaveLength(2);
+
+        call.tool("present_confirmation", { proposal_ref: "prop_prep_2" });
+        await call.caller(2_500);
+        const presents = backend.calls.filter(
+          (c) => c.toolCall.name === "present_confirmation",
+        );
+        expect(
+          presents.map(
+            (c) =>
+              c.toolCall.name === "present_confirmation" &&
+              c.toolCall.args.proposal_ref,
+          ),
+        ).toEqual(["prop_prep_1", "prop_prep_2"]);
+        expect(call.readbacks().filter((r) => r === "completed")).toHaveLength(
+          2,
+        );
+      },
+    );
+  });
+
+  describe("4. hanging summary synthesis respects 23500ms silence bound", () => {
+    it.each([7_900, 9_000, 12_000, 16_000])(
+      "announces handoff directly within 23500ms when summary hangs starting at %ims",
+      async (startMs) => {
+        const backend = fakeApi();
+        call = await startCall(backend.api, {
+          synthesize: async (text) =>
+            text === "系統摘要"
+              ? new Promise<never>(() => undefined)
+              : speechWav(1_500),
+        });
+        call.model = "mute";
+        const startedAt = Date.now() - call.now;
+        await call.caller(startMs);
+        call.present();
+        await call.caller(19_000);
+
+        expect(backend.state.mode).toBe("handoff_wait");
+        const notice = call.syntheses.find((s) =>
+          s.text.startsWith("已為您登記"),
+        );
+        expect(notice).toBeDefined();
+        expect(call.prompts.length).toBeLessThanOrEqual(2);
+        const until = notice!.at - startedAt;
+        expect(call.silences(0, until)[0] ?? 0).toBeLessThanOrEqual(23_500);
+      },
+    );
+
+    it("still completes a normal long readback after silence prompts", async () => {
+      const backend = fakeApi();
+      call = await startCall(backend.api, {
+        synthesize: async () => speechWav(10_000),
+      });
+      call.model = "mute";
+      await call.caller(12_000);
+      call.present();
+      await call.caller(15_000);
+
+      expect(call.readbacks()).toEqual(["completed"]);
+    });
   });
 });
