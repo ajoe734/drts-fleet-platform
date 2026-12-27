@@ -92,11 +92,18 @@ export class ExternalMediaSocket {
   private playbackCapture?: { fence: PbxPlaybackFence; sentAudio: boolean };
   private pendingBoundary?: {
     markerId: string;
+    noLaterAudio: boolean;
     finish: (error?: Error) => void;
   };
   /** Estimated time at which the PBX has played everything sent so far. */
   private playedUntil = 0;
   private readbackTimer?: ReturnType<typeof setTimeout>;
+  private playout?: {
+    frame: Uint8Array;
+    current: () => boolean;
+    timer: ReturnType<typeof setInterval>;
+    onlyClockFrames: boolean;
+  };
 
   constructor(
     private readonly connectionId: string,
@@ -130,6 +137,7 @@ export class ExternalMediaSocket {
    * second time.
    */
   private handleTransportDetach(reason: string): void {
+    this.stopPairedPlayout();
     this.closed = true;
     this.invalidatePlaybackBoundary();
     const discarded = this.queue.splice(0, this.queue.length);
@@ -169,6 +177,7 @@ export class ExternalMediaSocket {
         return;
       case "xoff":
         this.paused = true;
+        if (this.playout) this.playout.onlyClockFrames = false;
         // The PBX sends this before it starts ignoring audio, and on the same
         // connection as the playback marker. A readback confirmed without one
         // therefore lost nothing; one that saw it cannot be proven whole.
@@ -177,6 +186,7 @@ export class ExternalMediaSocket {
       case "xon":
         this.paused = false;
         this.flushQueue();
+        this.refillPairedPlayout();
         return;
       case "dtmf_end":
         // A matching connection ID cannot substitute for this socket's own
@@ -234,6 +244,10 @@ export class ExternalMediaSocket {
       onDiscarded?.();
       return "queued";
     }
+    // A write attempt, including queued or silent audio, invalidates
+    // the queue guarantee before any transport callbacks can run.
+    if (this.pendingBoundary) this.pendingBoundary.noLaterAudio = false;
+    if (this.playout) this.playout.onlyClockFrames = false;
     const entry: QueuedAudio = {
       chunk,
       sent: false,
@@ -270,6 +284,9 @@ export class ExternalMediaSocket {
    * flush from one it could not verify.
    */
   flush(): void {
+    const idle = this.playout;
+    const onlyIdle = idle?.onlyClockFrames && !this.paused &&
+      !this.queue.length && !this.pendingBoundary && !this.playbackCapture?.sentAudio;
     this.invalidatePlaybackBoundary();
     const discarded = this.queue.splice(0, this.queue.length);
     for (const entry of discarded) entry.onDiscarded?.();
@@ -278,9 +295,83 @@ export class ExternalMediaSocket {
         "pbx_media_flush_failed: ExternalMediaSocket is already closed.",
       );
     }
+    // Repeated interruptions must not empty the only remaining clock
+    // frames. Never infer this from elapsed time or from the payload.
+    // Even a silent application write requires another physical clear.
+    if (onlyIdle && this.playout === idle && idle.onlyClockFrames && idle.current()) {
+      this.refillPairedPlayout();
+      if (this.closed) throw new Error("pbx_media_flush_failed: paired playout closed");
+      return;
+    }
+    if (idle) idle.onlyClockFrames = false;
     this.socket.send(buildFlushMediaCommand());
+    if (idle) idle.onlyClockFrames = true;
     // The PBX drops its whole queue (chan_websocket.c L880-L888).
     this.playedUntil = 0;
+    // A cleared queue can miss the next 20 ms bridge tick before our timer
+    // runs, including when a caller barges in with no pending response.
+    this.refillPairedPlayout();
+    if (this.closed) throw new Error("pbx_media_flush_failed: paired playout closed");
+  }
+
+  /** Keep the authorized, two-party softmix peer clocked between prompts.
+   * Only the wire gets idle frames. They never mark a playback fence sent,
+   * settle queued speech, stand in for received audio or write a recording. */
+  startPairedPlayout(format: string, current: () => boolean): void {
+    const size = this.optimalFrameSize;
+    if (
+      this.playout ||
+      !this.ready ||
+      this.closed ||
+      !size ||
+      ![80, 160, 240].includes(size) ||
+      (format !== "ulaw" && format !== "alaw") ||
+      !current()
+    ) {
+      return;
+    }
+    const frame = new Uint8Array(size).fill(format === "ulaw" ? 0xff : 0xd5);
+    const timer = setInterval(() => this.refillPairedPlayout(), 40);
+    timer.unref();
+    this.playout = { frame, current, timer, onlyClockFrames: false };
+    this.refillPairedPlayout();
+  }
+
+  private stopPairedPlayout(): void {
+    if (!this.playout) return;
+    clearInterval(this.playout.timer);
+    delete this.playout;
+  }
+
+  private refillPairedPlayout(): void {
+    const idle = this.playout;
+    if (!idle) return;
+    if (this.closed || !idle.current()) {
+      this.stopPairedPlayout();
+      return;
+    }
+    // A renderer can reserve a fence well before it has any speech to
+    // send. A STOP marker already on the wire also separates queued idle
+    // frames from the preceding prompt.
+    if (
+      this.paused ||
+      this.queue.length ||
+      (this.playbackCapture?.sentAudio && !this.pendingBoundary)
+    ) {
+      return;
+    }
+    const now = performance.now();
+    const duration = idle.frame.byteLength / CARRIER_BYTES_PER_MS;
+    // Bound added latency. Never try to reconstruct a missed interval.
+    const target = now + 160;
+    try {
+      while (this.playedUntil < target) {
+        this.socket.send(idle.frame);
+        this.playedUntil = Math.max(now, this.playedUntil) + duration;
+      }
+    } catch {
+      this.close();
+    }
   }
 
   /** Capture before producing a controlled readback. Any audio loss or clear
@@ -320,10 +411,13 @@ export class ExternalMediaSocket {
     }
     if (signal.aborted) throw new Error("pbx_playback_boundary_aborted");
     const markerId = randomUUID();
+    const idle = this.playout;
+    let stopSent = false;
     return new Promise((resolve, reject) => {
       const abort = () => finish(new Error("pbx_playback_boundary_aborted"));
       const finish = (error?: Error) => {
         if (this.pendingBoundary?.markerId !== markerId) return;
+        const noLaterAudio = this.pendingBoundary.noLaterAudio;
         delete this.pendingBoundary;
         delete this.playbackCapture;
         signal.removeEventListener("abort", abort);
@@ -331,9 +425,21 @@ export class ExternalMediaSocket {
           reject(error);
           return;
         }
+        // In Asterisk 22.12.0, STOP puts its event behind earlier audio
+        // in this leg's FIFO. Only dequeue emits it (chan_websocket.c
+        // 500-555, 671-717, 834-848). This says nothing about receipt
+        // by the caller, or about application audio after the marker.
+        if (
+          idle && this.playout === idle && stopSent && noLaterAudio &&
+          !this.paused && !this.queue.length && !signal.aborted &&
+          this.sessionId === sessionId && this.isPlaybackFenceCurrent(fence) &&
+          idle.current()
+        ) {
+          idle.onlyClockFrames = true;
+        }
         resolve({ connectionId: this.connectionId, sessionId, markerId });
       };
-      this.pendingBoundary = { markerId, finish };
+      this.pendingBoundary = { markerId, finish, noLaterAudio: true };
       signal.addEventListener("abort", abort, { once: true });
       try {
         // 22.12.0 answers STOP with `ERROR` unless buffering is on, and refuses
@@ -341,6 +447,7 @@ export class ExternalMediaSocket {
         // pair, they leave buffering off for the next readback.
         this.socket.send(buildStartMediaBufferingCommand());
         this.socket.send(buildStopMediaBufferingCommand(markerId));
+        stopSent = true;
       } catch {
         finish(new Error("pbx_playback_boundary_send_failed"));
       }
@@ -383,6 +490,7 @@ export class ExternalMediaSocket {
   }
 
   private transmitAudio(chunk: Uint8Array): void {
+    if (this.playout) this.playout.onlyClockFrames = false;
     try {
       this.socket.send(chunk);
     } catch (error) {
@@ -421,6 +529,7 @@ export class ExternalMediaSocket {
 
   close(): void {
     if (this.closed) return;
+    this.stopPairedPlayout();
     this.closed = true;
     this.invalidatePlaybackBoundary();
     try {

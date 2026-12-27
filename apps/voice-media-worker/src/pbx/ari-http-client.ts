@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import type { AriChannel, AriLiveRecording } from "./ari-events";
 import {
@@ -34,6 +35,26 @@ export class AriHttpError extends Error {
 }
 
 const DEFAULT_ARI_REQUEST_TIMEOUT_MS = 8000;
+const INITIAL_CURSOR_WINDOW_MS = 400;
+const INITIAL_CURSOR_POLL_MS = 25;
+
+// The pinned Asterisk returns this exact envelope before its first 20 ms
+// slot is committed. It may also signal a permanent fault, so only a fresh
+// arm gets one short polling window. A later failure is never masked.
+class InitialCursorUnavailable extends AriHttpError {}
+
+interface OpeningCursor {
+  captureId: string;
+  state: "arming" | "ready" | "reading";
+}
+
+function isInitialCursorError(body: string): boolean {
+  try {
+    return isDeepStrictEqual(JSON.parse(body), { message: "Unable to read provided function" });
+  } catch {
+    return false;
+  }
+}
 const MAX_LIVE_PREFIX_SAMPLES = ASTERISK_WAV_SAMPLE_RATE * 60 * 15;
 const MAX_TERMINAL_CURSOR_BYTES = 2048;
 
@@ -68,6 +89,8 @@ export interface AriHttpClientConfig {
  * matches `[ari_username]` in `infra/gcp/voice-pbx/templates/ari.conf.template`.
  */
 export class AriHttpClient implements AriClient {
+  private readonly openingCursors = new Map<string, OpeningCursor>();
+
   constructor(private readonly config: AriHttpClientConfig) {}
 
   private authHeader(): string {
@@ -100,7 +123,10 @@ export class AriHttpClient implements AriClient {
     });
     if (!response.ok) {
       const body = await response.text().catch(() => "");
-      throw new AriHttpError(
+      const Failure = method === "GET" && query?.variable === "DRTS_PAIRED_RECORDING()" &&
+        response.status === 500 && isInitialCursorError(body)
+        ? InitialCursorUnavailable : AriHttpError;
+      throw new Failure(
         response.status,
         `ARI ${method} ${path} failed with HTTP ${response.status}${body ? `: ${body}` : ""}`,
       );
@@ -184,6 +210,7 @@ export class AriHttpClient implements AriClient {
   }
 
   async hangupChannel(channelId: string, reason?: string): Promise<void> {
+    this.openingCursors.delete(channelId);
     await this.call("DELETE", `/channels/${encodeURIComponent(channelId)}`, {
       reason,
     });
@@ -373,8 +400,55 @@ export class AriHttpClient implements AriClient {
     if (!isPbxPairedCaptureId(captureId)) throw new AriHttpError(400, "Invalid paired recording identity");
     // The controller calls this after verifying the capture's consent authority.
     // Bind the one-time provider marker to this exact capture and carrier.
-    await this.setChannelVariable(channelId, "DRTS_RECORDING_CONSENT", captureId, signal);
-    await this.setChannelVariable(channelId, "DRTS_PAIRED_RECORDING()", captureId, signal);
+    const arm: OpeningCursor = { captureId, state: "arming" };
+    this.openingCursors.set(channelId, arm);
+    const expire = () => {
+      if (this.openingCursors.get(channelId) === arm) this.openingCursors.delete(channelId);
+    };
+    try {
+      await this.setChannelVariable(channelId, "DRTS_RECORDING_CONSENT", captureId, signal);
+      await this.setChannelVariable(channelId, "DRTS_PAIRED_RECORDING()", captureId, signal);
+      signal.throwIfAborted();
+      arm.state = "ready";
+      // Release abandoned arms, including calls which never start a read.
+      setTimeout(expire, 1000).unref();
+    } catch (error) {
+      expire();
+      throw error;
+    }
+  }
+
+  private async readOpeningCursor<T>(
+    channelId: string,
+    captureId: string,
+    signal: AbortSignal,
+    observe: () => Promise<T>,
+  ): Promise<T> {
+    const arm = this.openingCursors.get(channelId);
+    if (!arm || arm.captureId !== captureId) return observe();
+    if (arm.state !== "ready") {
+      // An overlapping observation could already see a committed cursor.
+      this.openingCursors.delete(channelId);
+      return observe();
+    }
+    arm.state = "reading";
+    const deadline = performance.now() + INITIAL_CURSOR_WINDOW_MS;
+    const current = () => this.openingCursors.get(channelId) === arm && performance.now() < deadline;
+    try {
+      for (let elapsed = 0; ; elapsed += INITIAL_CURSOR_POLL_MS) {
+        try {
+          return await observe();
+        } catch (error) {
+          signal.throwIfAborted();
+          if (!(error instanceof InitialCursorUnavailable) || !current() ||
+            elapsed >= INITIAL_CURSOR_WINDOW_MS) throw error;
+          await delay(INITIAL_CURSOR_POLL_MS, undefined, { signal });
+          if (!current()) throw error;
+        }
+      }
+    } finally {
+      if (this.openingCursors.get(channelId) === arm) this.openingCursors.delete(channelId);
+    }
   }
 
   async readPairedRecording(
@@ -398,7 +472,7 @@ export class AriHttpClient implements AriClient {
     };
     // SetChannelVar only queues the callback. This observation must come
     // back from the installed provider recorder, with a committed cursor.
-    const before = await observe();
+    const before = await this.readOpeningCursor(channelId, captureId, signal, observe);
     const bytes = await this.readStoredPrefix(captureId, pairedCaptureBytes(before), signal);
     const capture = decodePbxPairedCapture(bytes, before);
     if (!capture) throw new AriHttpError(409, "Paired recording prefix integrity mismatch");
@@ -422,6 +496,9 @@ export class AriHttpClient implements AriClient {
       callerSignal,
       AbortSignal.timeout(this.config.requestTimeoutMs ?? DEFAULT_ARI_REQUEST_TIMEOUT_MS),
     ]);
+    if (this.openingCursors.get(channelId)?.captureId === captureId) {
+      this.openingCursors.delete(channelId);
+    }
     // The provider publishes this sidecar after closing the raw spool. Both
     // objects remain addressable even when the carrier channel has gone.
     const readCursor = async () => {
