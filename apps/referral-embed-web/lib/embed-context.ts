@@ -19,8 +19,8 @@ import {
   type EmbedTripFallbackScreen,
 } from "./embed-fixtures";
 import {
-  normalizeFallbackEntryHost,
   resolveStandaloneFallbackEntry,
+  resolveTransportEntryHost,
   type FallbackEntry,
 } from "./embed-fallback-entry";
 
@@ -197,10 +197,11 @@ export async function resolveEmbedContext(input: {
 
   const demoMode = process.env.REFERRAL_EMBED_DEMO === "true";
   const state = toEmbedState(input.state, decision, session, issues, demoMode);
-  const fallbackEntryHost =
-    normalizeFallbackEntryHost(rawDecision.requestedEntryHost) ??
-    normalizeFallbackEntryHost(session?.entryHost) ??
-    normalizeFallbackEntryHost(entry.entryHost);
+  const fallbackEntryHost = resolveTransportEntryHost({
+    requestedEntryHost: rawDecision.requestedEntryHost,
+    sessionEntryHost: session?.entryHost,
+    registeredEntryHost: entry.entryHost,
+  });
   const fallbackEntry = resolveStandaloneFallbackEntry({
     entrySlug: input.entrySlug,
     entryHost: fallbackEntryHost,

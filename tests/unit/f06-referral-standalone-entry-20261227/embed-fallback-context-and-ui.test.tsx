@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PartnerChannelEntryRecord } from "@drts/contracts";
 
@@ -320,5 +320,272 @@ describe("F06 FallbackScreen opens standalone entry outside iframe", () => {
 
     expect(screen.getByText("尚無替代入口")).toBeTruthy();
     expect(screen.queryByRole("link", { name: "前往獨立叫車網站" })).toBeNull();
+  });
+});
+
+describe("F06 separates transport entryHost from display placeholder across all embed navigation", () => {
+  function makeUnknownHostContext(
+    overrides: Partial<EmbedContext> = {},
+    registeredEntryHost: string | null = null,
+  ): EmbedContext {
+    return makeUiContext({
+      entry: makeEntry(registeredEntryHost),
+      session: null,
+      decision: {
+        allowedEntryHosts: ["localhost:37519"],
+        allowedPostMessageOrigins: ["http://localhost:37519"],
+        contentSecurityPolicy:
+          "base-uri 'self'; form-action 'self'; object-src 'none'; frame-ancestors http://localhost:37519",
+        requestedEntryHost: null,
+        sourceOrigin: "http://localhost:37519",
+        block: false,
+        blockReason: null,
+        xFrameOptions: null,
+      },
+      fallbackEntry: {
+        url: "https://ride.smarttransport.tw/login?ref_source=referral_embed_fallback&ref_entry_slug=yuhe-residence",
+        hostLabel: "ride.smarttransport.tw",
+      },
+      ...overrides,
+    });
+  }
+
+  it.each([null, "unknown-host"])(
+    "omits entryHost from UnsupportedScreen transition link when entry.entryHost is %s",
+    (registeredHost) => {
+      render(
+        <PassengerEmbed
+          context={makeUnknownHostContext(
+            { state: "unsupported" },
+            registeredHost,
+          )}
+        />,
+      );
+
+      const toFallbackLink = screen.getByRole("link", {
+        name: "前往獨立叫車網站",
+      });
+      expect(toFallbackLink.getAttribute("href")).toBe(
+        "/embed/yuhe-residence?state=fallback",
+      );
+      expect(toFallbackLink.getAttribute("target")).toBeNull();
+      // Display chrome still retains the placeholder label when unknown.
+      expect(screen.getByText("unknown-host")).toBeTruthy();
+    },
+  );
+
+  it("omits entryHost from ReauthScreen links when unknown and preserves precedence when known", () => {
+    const { rerender } = render(
+      <PassengerEmbed context={makeUnknownHostContext({ state: "reauth" })} />,
+    );
+
+    const returnLink = screen.getByRole("link", {
+      name: /回 法碧康物業 重新進入/,
+    });
+    const laterLink = screen.getByRole("link", { name: "稍後再試" });
+    expect(returnLink.getAttribute("href")).toBe(
+      "/embed/yuhe-residence?state=handoff",
+    );
+    expect(laterLink.getAttribute("href")).toBe(
+      "/embed/yuhe-residence?state=fallback",
+    );
+
+    rerender(
+      <PassengerEmbed
+        context={makeUnknownHostContext({
+          state: "reauth",
+          entry: makeEntry("registered.partner.example"),
+          session: makeSession("session.partner.example"),
+          decision: {
+            ...makeUnknownHostContext().decision,
+            requestedEntryHost: "Explicit.Partner.Example",
+          },
+        })}
+      />,
+    );
+    expect(
+      screen
+        .getByRole("link", { name: /回 法碧康物業 重新進入/ })
+        .getAttribute("href"),
+    ).toBe(
+      "/embed/yuhe-residence?entryHost=explicit.partner.example&state=handoff",
+    );
+    expect(
+      screen.getByRole("link", { name: "稍後再試" }).getAttribute("href"),
+    ).toBe(
+      "/embed/yuhe-residence?entryHost=explicit.partner.example&state=fallback",
+    );
+
+    rerender(
+      <PassengerEmbed
+        context={makeUnknownHostContext({
+          state: "reauth",
+          entry: makeEntry("registered.partner.example"),
+          session: makeSession("Session.Partner.Example"),
+        })}
+      />,
+    );
+    expect(
+      screen
+        .getByRole("link", { name: /回 法碧康物業 重新進入/ })
+        .getAttribute("href"),
+    ).toBe(
+      "/embed/yuhe-residence?entryHost=session.partner.example&state=handoff",
+    );
+
+    rerender(
+      <PassengerEmbed
+        context={makeUnknownHostContext({
+          state: "reauth",
+          entry: makeEntry("Registered.Partner.Example"),
+        })}
+      />,
+    );
+    expect(
+      screen
+        .getByRole("link", { name: /回 法碧康物業 重新進入/ })
+        .getAttribute("href"),
+    ).toBe(
+      "/embed/yuhe-residence?entryHost=registered.partner.example&state=handoff",
+    );
+  });
+
+  it("omits hidden entryHost input, returnTo entryHost, and fallback entryHost on ConsentScreen when unknown", () => {
+    const { container, rerender } = render(
+      <PassengerEmbed context={makeUnknownHostContext({ state: "consent" })} />,
+    );
+
+    expect(container.querySelector('input[name="entryHost"]')).toBeNull();
+    const returnToInput = container.querySelector(
+      'input[name="returnTo"]',
+    ) as HTMLInputElement;
+    expect(returnToInput).not.toBeNull();
+    expect(returnToInput.value).toBe(
+      "/embed/yuhe-residence?state=handoff&screen=book",
+    );
+    expect(
+      screen.getByRole("link", { name: "暫不使用" }).getAttribute("href"),
+    ).toBe("/embed/yuhe-residence?state=fallback");
+
+    rerender(
+      <PassengerEmbed
+        context={makeUnknownHostContext({
+          state: "consent",
+          entry: makeEntry("registered.partner.example"),
+          session: makeSession("Session.Partner.Example"),
+        })}
+      />,
+    );
+    const knownHostInput = container.querySelector(
+      'input[name="entryHost"]',
+    ) as HTMLInputElement;
+    expect(knownHostInput?.value).toBe("session.partner.example");
+    const knownReturnTo = container.querySelector(
+      'input[name="returnTo"]',
+    ) as HTMLInputElement;
+    expect(knownReturnTo.value).toBe(
+      "/embed/yuhe-residence?entryHost=session.partner.example&state=handoff&screen=book",
+    );
+    expect(
+      screen.getByRole("link", { name: "暫不使用" }).getAttribute("href"),
+    ).toBe(
+      "/embed/yuhe-residence?entryHost=session.partner.example&state=fallback",
+    );
+  });
+
+  it("omits entryHost from FallbackScreen return link and HandoffScreen start link when unknown", () => {
+    const { rerender } = render(
+      <PassengerEmbed
+        context={makeUnknownHostContext({ state: "fallback" })}
+      />,
+    );
+
+    const standaloneLink = screen.getByRole("link", {
+      name: "前往獨立叫車網站",
+    });
+    expect(standaloneLink.getAttribute("target")).toBe("_blank");
+    expect(standaloneLink.getAttribute("rel")).toBe("noopener noreferrer");
+    expect(
+      new URL(standaloneLink.getAttribute("href")!).searchParams.has(
+        "ref_entry_host",
+      ),
+    ).toBe(false);
+    expect(
+      screen.getByRole("link", { name: "回社區 App" }).getAttribute("href"),
+    ).toBe("/embed/yuhe-residence?state=handoff");
+
+    rerender(
+      <PassengerEmbed
+        context={makeUnknownHostContext({
+          state: "fallback",
+          entry: makeEntry("localhost:37519"),
+        })}
+      />,
+    );
+    expect(
+      screen.getByRole("link", { name: "回社區 App" }).getAttribute("href"),
+    ).toBe("/embed/yuhe-residence?entryHost=localhost%3A37519&state=handoff");
+
+    rerender(
+      <PassengerEmbed context={makeUnknownHostContext({ state: "handoff" })} />,
+    );
+    expect(
+      screen.getByRole("link", { name: "開始叫車" }).getAttribute("href"),
+    ).toBe("/embed/yuhe-residence?screen=book&state=handoff");
+  });
+
+  it("omits entryHost from demo-bootstrap payload when unknown and preserves valid registered entryHost", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: false,
+      json: async () => ({ ok: false }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <PassengerEmbed
+        context={makeUnknownHostContext({
+          state: "handoff",
+          screen: "book",
+          requestedScreen: "book",
+          session: null,
+        })}
+      />,
+    );
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    const unknownCallBody = JSON.parse(
+      String(fetchMock.mock.calls[0]?.[1]?.body ?? "{}"),
+    );
+    expect(unknownCallBody).toEqual({
+      action: "demo-bootstrap",
+      entrySlug: "yuhe-residence",
+    });
+    expect("entryHost" in unknownCallBody).toBe(false);
+
+    cleanup();
+    fetchMock.mockClear();
+    render(
+      <PassengerEmbed
+        context={makeUnknownHostContext(
+          {
+            state: "handoff",
+            screen: "book",
+            requestedScreen: "book",
+            session: null,
+          },
+          "Localhost:37519",
+        )}
+      />,
+    );
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    const knownCallBody = JSON.parse(
+      String(fetchMock.mock.calls[0]?.[1]?.body ?? "{}"),
+    );
+    expect(knownCallBody).toEqual({
+      action: "demo-bootstrap",
+      entrySlug: "yuhe-residence",
+      entryHost: "localhost:37519",
+    });
   });
 });

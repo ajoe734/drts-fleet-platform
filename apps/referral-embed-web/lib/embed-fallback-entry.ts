@@ -24,6 +24,18 @@ export function normalizeFallbackEntryHost(
   return normalized;
 }
 
+export function resolveTransportEntryHost(input: {
+  requestedEntryHost?: string | null | undefined;
+  sessionEntryHost?: string | null | undefined;
+  registeredEntryHost?: string | null | undefined;
+}): string | null {
+  return (
+    normalizeFallbackEntryHost(input.requestedEntryHost) ??
+    normalizeFallbackEntryHost(input.sessionEntryHost) ??
+    normalizeFallbackEntryHost(input.registeredEntryHost)
+  );
+}
+
 // The fallback screen only makes sense if it can actually leave this host — a
 // destination that resolves back to the current embed host would recreate the
 // same dead loop (fallback -> embed -> blocked -> fallback) it exists to fix.

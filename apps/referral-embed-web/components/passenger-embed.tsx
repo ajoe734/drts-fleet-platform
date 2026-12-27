@@ -59,6 +59,7 @@ import {
   embedVehicles,
   type EmbedTripFallbackScreen,
 } from "../lib/embed-fixtures";
+import { resolveTransportEntryHost } from "../lib/embed-fallback-entry";
 import { buildEmbedTheme, getEntryHost } from "../lib/embed-presentation";
 
 export type PassengerEmbedLiveData = {
@@ -355,19 +356,29 @@ function createIdempotencyKey(prefix: string) {
   );
 }
 
-function buildHref(context: EmbedContext, next: Record<string, string>) {
-  const params = new URLSearchParams({
-    entryHost:
-      context.decision.requestedEntryHost ||
-      context.session?.entryHost ||
-      getEntryHost(context.entry),
+function resolveContextEntryHost(context: EmbedContext): string | null {
+  return resolveTransportEntryHost({
+    requestedEntryHost: context.decision.requestedEntryHost,
+    sessionEntryHost: context.session?.entryHost,
+    registeredEntryHost: context.entry.entryHost,
   });
+}
+
+function buildHref(context: EmbedContext, next: Record<string, string>) {
+  const params = new URLSearchParams();
+  const entryHost = resolveContextEntryHost(context);
+  if (entryHost) {
+    params.set("entryHost", entryHost);
+  }
 
   for (const [key, value] of Object.entries(next)) {
     params.set(key, value);
   }
 
-  return `/embed/${context.entry.entrySlug}?${params.toString()}`;
+  const query = params.toString();
+  return query
+    ? `/embed/${context.entry.entrySlug}?${query}`
+    : `/embed/${context.entry.entrySlug}`;
 }
 
 function toPhoneHref(phone: string) {
@@ -1437,6 +1448,7 @@ function UnsupportedScreen({ context }: { context: EmbedContext }) {
 function ConsentScreen({ context }: { context: EmbedContext }) {
   const theme = buildEmbedTheme(context.accent);
   const { t } = useTranslation();
+  const transportEntryHost = resolveContextEntryHost(context);
   const scopes = [
     [
       t("embed.consent.scope.tripManage.title"),
@@ -1478,15 +1490,9 @@ function ConsentScreen({ context }: { context: EmbedContext }) {
             name="entrySlug"
             value={context.entry.entrySlug}
           />
-          <input
-            type="hidden"
-            name="entryHost"
-            value={
-              context.decision.requestedEntryHost ||
-              context.session?.entryHost ||
-              getEntryHost(context.entry)
-            }
-          />
+          {transportEntryHost ? (
+            <input type="hidden" name="entryHost" value={transportEntryHost} />
+          ) : null}
           <input
             type="hidden"
             name="returnTo"
@@ -1670,16 +1676,14 @@ function FallbackScreen({ context }: { context: EmbedContext }) {
 }
 
 async function bootstrapDemoSession(context: EmbedContext) {
+  const entryHost = resolveContextEntryHost(context);
   const response = await fetch("/api/referral/session", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       action: "demo-bootstrap",
       entrySlug: context.entry.entrySlug,
-      entryHost:
-        context.decision.requestedEntryHost ||
-        context.session?.entryHost ||
-        getEntryHost(context.entry),
+      ...(entryHost ? { entryHost } : {}),
     }),
   });
 

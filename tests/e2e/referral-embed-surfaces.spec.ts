@@ -24,6 +24,8 @@ const allowedEmbedOrigin = isLocalAllowedEmbedHost
 const standaloneFallbackConfigured = Boolean(
   process.env.REFERRAL_EMBED_STANDALONE_URL?.trim(),
 );
+const unknownHostEntrySlug =
+  process.env.DRTS_REFERRAL_EMBED_UNKNOWN_HOST_ENTRY_SLUG?.trim();
 
 function configuredEmbedPath(entrySlug: string) {
   return `/embed/${encodeURIComponent(entrySlug)}?entryHost=${encodeURIComponent(allowedEmbedHost)}`;
@@ -457,6 +459,264 @@ test.describe("referral embed surfaces", () => {
       expect(loginResponses.length).toBeGreaterThan(0);
       expect(loginResponses[0]?.status).toBe(200);
       expect(loginResponses[0]?.xFrameOptions?.toUpperCase()).toBe("DENY");
+      await standalonePage.close();
+    } finally {
+      context.off("requestfailed", onRequestFailed);
+      context.off("response", onResponse);
+    }
+  });
+
+  test("unknown-host unsupported iframe entry completes two-click fallback to top-level login without ref_entry_host", async ({
+    page,
+    context,
+    baseURL,
+  }) => {
+    test.skip(
+      !unknownHostEntrySlug ||
+        process.env.REFERRAL_EMBED_DEMO === "true" ||
+        !standaloneFallbackConfigured,
+      "Requires non-demo referral embed configured with REFERRAL_EMBED_STANDALONE_URL and DRTS_REFERRAL_EMBED_UNKNOWN_HOST_ENTRY_SLUG.",
+    );
+
+    const embedOrigin = new URL(baseURL!).origin;
+    const startPath = `/embed/${encodeURIComponent(unknownHostEntrySlug!)}?state=unsupported`;
+    const iframeUrl = new URL(startPath, baseURL).toString();
+    const blockedFailures: string[] = [];
+    const docResponses: Array<{
+      url: string;
+      status: number;
+      decision: string | undefined;
+      xFrameOptions: string | undefined;
+    }> = [];
+
+    const onRequestFailed = (request: {
+      url(): string;
+      failure(): { errorText: string } | null;
+    }) => {
+      if (request.failure()?.errorText === "net::ERR_BLOCKED_BY_RESPONSE") {
+        blockedFailures.push(request.url());
+      }
+    };
+    const onResponse = (response: {
+      url(): string;
+      status(): number;
+      request(): { resourceType(): string };
+      headers(): Record<string, string>;
+    }) => {
+      if (response.request().resourceType() === "document") {
+        docResponses.push({
+          url: response.url(),
+          status: response.status(),
+          decision: response.headers()["x-drts-embed-decision"],
+          xFrameOptions: response.headers()["x-frame-options"],
+        });
+      }
+    };
+
+    context.on("requestfailed", onRequestFailed);
+    context.on("response", onResponse);
+
+    try {
+      if (isLocalAllowedEmbedHost) {
+        await page.goto(
+          `${allowedEmbedOrigin}/embed-host?target=${encodeURIComponent(iframeUrl)}`,
+          { waitUntil: "domcontentloaded" },
+        );
+      } else {
+        const escapedIframeUrl = iframeUrl
+          .replaceAll("&", "&amp;")
+          .replaceAll('"', "&quot;")
+          .replaceAll("<", "&lt;")
+          .replaceAll(">", "&gt;");
+        await page.route(`${allowedEmbedOrigin}/mobile`, async (route) => {
+          await route.fulfill({
+            contentType: "text/html; charset=utf-8",
+            body: `<!doctype html><html><body><iframe title="Referral Embed" src="${escapedIframeUrl}"></iframe></body></html>`,
+          });
+        });
+        await page.goto(`${allowedEmbedOrigin}/mobile`, {
+          waitUntil: "domcontentloaded",
+        });
+      }
+
+      const frame = page.frameLocator('iframe[title="Referral Embed"]');
+      const firstLink = frame.getByRole("link", { name: "前往獨立叫車網站" });
+      await expect(firstLink).toBeVisible();
+      await expect(firstLink).toHaveAttribute(
+        "href",
+        `/embed/${unknownHostEntrySlug!}?state=fallback`,
+      );
+      expect(await firstLink.getAttribute("target")).toBeNull();
+
+      await firstLink.click();
+      await expect(frame.getByText("可改用網站")).toBeVisible();
+      await expect(frame.getByText(/重新驗證身分後叫車/)).toBeVisible();
+
+      const fallbackDoc = docResponses.find((r) => {
+        const u = new URL(r.url);
+        return (
+          u.pathname === `/embed/${unknownHostEntrySlug!}` &&
+          u.searchParams.get("state") === "fallback"
+        );
+      });
+      expect(fallbackDoc?.status).toBe(200);
+      expect(fallbackDoc?.decision).toBe("allowed");
+
+      const standaloneLink = frame.getByRole("link", {
+        name: "前往獨立叫車網站",
+      });
+      await expect(standaloneLink).toHaveAttribute("target", "_blank");
+      await expect(standaloneLink).toHaveAttribute(
+        "rel",
+        "noopener noreferrer",
+      );
+
+      const [standalonePage] = await Promise.all([
+        context.waitForEvent("page"),
+        standaloneLink.click(),
+      ]);
+      await standalonePage.waitForLoadState("domcontentloaded");
+
+      const landedUrl = new URL(standalonePage.url());
+      expect(landedUrl.origin).not.toBe(embedOrigin);
+      expect(landedUrl.pathname).toBe("/login");
+      expect(Object.fromEntries(landedUrl.searchParams)).toEqual({
+        ref_source: "referral_embed_fallback",
+        ref_entry_slug: unknownHostEntrySlug!,
+      });
+      expect(landedUrl.searchParams.has("ref_entry_host")).toBe(false);
+
+      await expect(
+        standalonePage.getByRole("button", { name: /手機|電話|Phone/ }).first(),
+      ).toBeVisible();
+      await expect(
+        standalonePage
+          .getByRole("button", { name: /信箱|Email|電子郵件|E-mail/i })
+          .first(),
+      ).toBeVisible();
+
+      expect(blockedFailures).toEqual([]);
+      const loginDoc = docResponses.find(
+        (r) => new URL(r.url).pathname === "/login",
+      );
+      expect(loginDoc?.status).toBe(200);
+      expect(loginDoc?.xFrameOptions?.toUpperCase()).toBe("DENY");
+      await standalonePage.close();
+    } finally {
+      context.off("requestfailed", onRequestFailed);
+      context.off("response", onResponse);
+    }
+  });
+
+  test("unknown-host unsupported direct page completes two-click fallback to top-level login without ref_entry_host", async ({
+    page,
+    context,
+    baseURL,
+  }) => {
+    test.skip(
+      !unknownHostEntrySlug ||
+        process.env.REFERRAL_EMBED_DEMO === "true" ||
+        !standaloneFallbackConfigured,
+      "Requires non-demo referral embed configured with REFERRAL_EMBED_STANDALONE_URL and DRTS_REFERRAL_EMBED_UNKNOWN_HOST_ENTRY_SLUG.",
+    );
+
+    const embedOrigin = new URL(baseURL!).origin;
+    const blockedFailures: string[] = [];
+    const docResponses: Array<{
+      url: string;
+      status: number;
+      decision: string | undefined;
+      xFrameOptions: string | undefined;
+    }> = [];
+
+    const onRequestFailed = (request: {
+      url(): string;
+      failure(): { errorText: string } | null;
+    }) => {
+      if (request.failure()?.errorText === "net::ERR_BLOCKED_BY_RESPONSE") {
+        blockedFailures.push(request.url());
+      }
+    };
+    const onResponse = (response: {
+      url(): string;
+      status(): number;
+      request(): { resourceType(): string };
+      headers(): Record<string, string>;
+    }) => {
+      if (response.request().resourceType() === "document") {
+        docResponses.push({
+          url: response.url(),
+          status: response.status(),
+          decision: response.headers()["x-drts-embed-decision"],
+          xFrameOptions: response.headers()["x-frame-options"],
+        });
+      }
+    };
+
+    context.on("requestfailed", onRequestFailed);
+    context.on("response", onResponse);
+
+    try {
+      const startResponse = await page.goto(
+        `/embed/${encodeURIComponent(unknownHostEntrySlug!)}?state=unsupported`,
+        { waitUntil: "domcontentloaded" },
+      );
+      expect(startResponse?.status()).toBe(200);
+
+      const firstLink = page.getByRole("link", { name: "前往獨立叫車網站" });
+      await expect(firstLink).toBeVisible();
+      await expect(firstLink).toHaveAttribute(
+        "href",
+        `/embed/${unknownHostEntrySlug!}?state=fallback`,
+      );
+      expect(await firstLink.getAttribute("target")).toBeNull();
+
+      await firstLink.click();
+      await expect(page).toHaveURL(
+        new RegExp(`/embed/${unknownHostEntrySlug!}\\?state=fallback$`),
+      );
+      await expect(page.getByText("可改用網站")).toBeVisible();
+      await expect(page.getByText(/重新驗證身分後叫車/)).toBeVisible();
+
+      const standaloneLink = page.getByRole("link", {
+        name: "前往獨立叫車網站",
+      });
+      await expect(standaloneLink).toHaveAttribute("target", "_blank");
+      await expect(standaloneLink).toHaveAttribute(
+        "rel",
+        "noopener noreferrer",
+      );
+
+      const [standalonePage] = await Promise.all([
+        context.waitForEvent("page"),
+        standaloneLink.click(),
+      ]);
+      await standalonePage.waitForLoadState("domcontentloaded");
+
+      const landedUrl = new URL(standalonePage.url());
+      expect(landedUrl.origin).not.toBe(embedOrigin);
+      expect(landedUrl.pathname).toBe("/login");
+      expect(Object.fromEntries(landedUrl.searchParams)).toEqual({
+        ref_source: "referral_embed_fallback",
+        ref_entry_slug: unknownHostEntrySlug!,
+      });
+      expect(landedUrl.searchParams.has("ref_entry_host")).toBe(false);
+
+      await expect(
+        standalonePage.getByRole("button", { name: /手機|電話|Phone/ }).first(),
+      ).toBeVisible();
+      await expect(
+        standalonePage
+          .getByRole("button", { name: /信箱|Email|電子郵件|E-mail/i })
+          .first(),
+      ).toBeVisible();
+
+      expect(blockedFailures).toEqual([]);
+      const loginDoc = docResponses.find(
+        (r) => new URL(r.url).pathname === "/login",
+      );
+      expect(loginDoc?.status).toBe(200);
+      expect(loginDoc?.xFrameOptions?.toUpperCase()).toBe("DENY");
       await standalonePage.close();
     } finally {
       context.off("requestfailed", onRequestFailed);
