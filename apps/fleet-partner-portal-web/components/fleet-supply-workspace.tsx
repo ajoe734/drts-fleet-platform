@@ -168,7 +168,7 @@ const REASON_LABEL_KEYS: Record<SupplyReadinessReasonCode, string> = {
 function sectionGrid() {
   return {
     display: "grid",
-    gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))",
+    gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 240px), 1fr))",
     gap: 16,
   } as const;
 }
@@ -595,7 +595,7 @@ export function SupplyDashboard({ data }: { data: SupplyDashboardView }) {
   ] as const;
 
   return (
-    <>
+    <div className="fleet-supply-page">
       <CanvasPageHeader
         theme={theme}
         title={t("supply.dashboard.title")}
@@ -741,7 +741,7 @@ export function SupplyDashboard({ data }: { data: SupplyDashboardView }) {
           })}
         </div>
       </div>
-    </>
+    </div>
   );
 }
 
@@ -1113,7 +1113,7 @@ export function NewDriverSubmissionForm({
   }
 
   return (
-    <>
+    <div className="fleet-supply-page">
       <CanvasPageHeader
         theme={theme}
         title={t("supply.driverNew.title")}
@@ -1156,7 +1156,7 @@ export function NewDriverSubmissionForm({
           />
         </DraftFormFrame>
       </div>
-    </>
+    </div>
   );
 }
 
@@ -1213,7 +1213,7 @@ export function NewVehicleSubmissionForm({
   }
 
   return (
-    <>
+    <div className="fleet-supply-page">
       <CanvasPageHeader
         theme={theme}
         title={t("supply.vehicleNew.title")}
@@ -1291,7 +1291,7 @@ export function NewVehicleSubmissionForm({
           />
         </DraftFormFrame>
       </div>
-    </>
+    </div>
   );
 }
 
@@ -1526,7 +1526,7 @@ export function NewSupplyRenewalForm({
   }
 
   return (
-    <>
+    <div className="fleet-supply-page">
       <CanvasPageHeader
         theme={theme}
         title={t("supply.renewalNew.title")}
@@ -1765,7 +1765,7 @@ export function NewSupplyRenewalForm({
           )}
         </DraftFormFrame>
       </div>
-    </>
+    </div>
   );
 }
 
@@ -1795,11 +1795,7 @@ function DraftFormFrame({
         if (!saving) onSave();
       }}
       aria-busy={saving}
-      style={{
-        display: "grid",
-        gridTemplateColumns: "minmax(0, 1.4fr) 320px",
-        gap: 16,
-      }}
+      className="fleet-supply-layout"
     >
       <fieldset disabled={!ready || saving} style={{ display: "contents" }}>
         <CanvasCard theme={theme} title={title}>
@@ -1828,6 +1824,7 @@ function DraftFormFrame({
             label={saveLabel}
             helper={t("supply.draft.saveHelper")}
             variant="primary"
+            style={{ color: theme.invert }}
             busy={saving}
             type="submit"
           />
@@ -2755,7 +2752,7 @@ export function SupplySubmissionDetailView({
   }
 
   return (
-    <>
+    <div className="fleet-supply-page">
       <CanvasPageHeader
         theme={theme}
         title={`${subject.title} · ${t("supply.detail.titleSuffix")}`}
@@ -2794,13 +2791,7 @@ export function SupplySubmissionDetailView({
         {error ? (
           <CanvasBanner theme={theme} tone="danger" icon="warn" body={error} />
         ) : null}
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: "minmax(0, 1.4fr) 340px",
-            gap: 16,
-          }}
-        >
+        <div className="fleet-supply-layout">
           <CanvasCard theme={theme} title={t("supply.detail.draftFields")}>
             {driverForm ? (
               <DriverDraftFields
@@ -2838,7 +2829,7 @@ export function SupplySubmissionDetailView({
               <dl
                 style={{
                   display: "grid",
-                  gridTemplateColumns: "120px 1fr",
+                  gridTemplateColumns: "min(120px, 46%) minmax(0, 1fr)",
                   rowGap: 8,
                   fontSize: 12.5,
                   margin: 0,
@@ -2896,6 +2887,7 @@ export function SupplySubmissionDetailView({
               }
               helper={t("supply.detail.submitHelper")}
               variant="primary"
+              style={{ color: theme.invert }}
               busy={busy === "submit"}
               disabled={!editable || !hydrated}
               onClick={() => runAction("submit", submitSubmission)}
@@ -2918,13 +2910,7 @@ export function SupplySubmissionDetailView({
             />
           </div>
         </div>
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: "minmax(0, 1.4fr) 340px",
-            gap: 16,
-          }}
-        >
+        <div className="fleet-supply-layout">
           <CanvasCard theme={theme} title={t("supply.detail.attachments")}>
             <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
               {detail.documents.map((document) => (
@@ -2941,6 +2927,7 @@ export function SupplySubmissionDetailView({
                     style={{
                       display: "flex",
                       justifyContent: "space-between",
+                      flexWrap: "wrap",
                       gap: 12,
                     }}
                   >
@@ -3088,6 +3075,7 @@ export function SupplySubmissionDetailView({
               label={t("supply.action.uploadConfirm")}
               helper={t("supply.detail.uploadHelper")}
               variant="primary"
+              style={{ color: theme.invert }}
               busy={busy === "upload"}
               disabled={!editable}
               onClick={() => runAction("upload", uploadDocument)}
@@ -3121,7 +3109,7 @@ export function SupplySubmissionDetailView({
           </div>
         </CanvasCard>
       </div>
-    </>
+    </div>
   );
 }
 
