@@ -1,3 +1,7 @@
+import {
+  DEFAULT_MAPS_DESTINATIONS_ENABLED,
+  DEFAULT_MAX_RESPONSES_PER_CALL,
+} from "./pricing-and-budget.mjs";
 import { assertSafeComparisonReport } from "./privacy-sanitizer.mjs";
 
 export const COMPARISON_JUDGE_VERSION = "voice-provider-comparison-judge.v2";
@@ -127,6 +131,8 @@ export function buildSameConditionDescriptor({
   initialDbStateSha256,
   timeouts = SHARED_COMPARISON_TIMEOUTS,
   judgeVersion = COMPARISON_JUDGE_VERSION,
+  maxResponsesPerCall = DEFAULT_MAX_RESPONSES_PER_CALL,
+  mapsDestinationsEnabled = DEFAULT_MAPS_DESTINATIONS_ENABLED,
 }) {
   if (!isValidGitSha(candidateSha)) {
     throw new Error("invalid_candidate_sha");
@@ -137,11 +143,16 @@ export function buildSameConditionDescriptor({
   if (!isValidSha256Hex(initialDbStateSha256)) {
     throw new Error("invalid_initial_db_state_sha256");
   }
+  if (!Number.isSafeInteger(maxResponsesPerCall) || maxResponsesPerCall <= 0) {
+    throw new Error("invalid_max_responses_per_call");
+  }
   return Object.freeze({
     candidate_sha: candidateSha.trim().toLowerCase(),
     audio_pack_sha256: audioPackSha256.trim().toLowerCase(),
     initial_db_state_sha256: initialDbStateSha256.trim().toLowerCase(),
     judge_version: judgeVersion,
+    max_responses_per_call: maxResponsesPerCall,
+    maps_destinations_enabled: Boolean(mapsDestinationsEnabled),
     timeouts: Object.freeze({ ...timeouts }),
   });
 }
@@ -164,6 +175,20 @@ export function verifySameConditionParity(conditionA, conditionB) {
     ) {
       mismatches.push(key);
     }
+  }
+  if (
+    !Number.isSafeInteger(conditionA.max_responses_per_call) ||
+    conditionA.max_responses_per_call <= 0 ||
+    conditionA.max_responses_per_call !== conditionB.max_responses_per_call
+  ) {
+    mismatches.push("max_responses_per_call");
+  }
+  if (
+    typeof conditionA.maps_destinations_enabled !== "boolean" ||
+    conditionA.maps_destinations_enabled !==
+      conditionB.maps_destinations_enabled
+  ) {
+    mismatches.push("maps_destinations_enabled");
   }
   const tA = conditionA.timeouts ?? {};
   const tB = conditionB.timeouts ?? {};
@@ -201,7 +226,11 @@ export function evaluateScenarioOutcome(scenarioId, obs = {}) {
       : null,
   };
 
-  if (obs.status === "not_run" || obs.status === "skipped") {
+  if (
+    obs.status === "not_run" ||
+    obs.status === "skipped" ||
+    obs.status === "incomplete"
+  ) {
     return {
       scenario_id: scenarioId,
       status: obs.status,
@@ -492,12 +521,20 @@ export function evaluateScenarioOutcome(scenarioId, obs = {}) {
 }
 
 export function summarizeScenarioStatuses(scenarioResults) {
-  const counts = { total: 0, pass: 0, fail: 0, not_run: 0, skipped: 0 };
+  const counts = {
+    total: 0,
+    pass: 0,
+    fail: 0,
+    incomplete: 0,
+    not_run: 0,
+    skipped: 0,
+  };
   for (const row of scenarioResults) {
     counts.total += 1;
     if (
       row.status === "pass" ||
       row.status === "fail" ||
+      row.status === "incomplete" ||
       row.status === "not_run" ||
       row.status === "skipped"
     ) {
@@ -598,7 +635,14 @@ export function buildSideBySideComparisonReport({
       va_r06_status: "not_run",
       va_r05_r06_never_counted_as_pass: true,
     },
-    acceptance_disclaimers: [...ACCEPTANCE_DISCLAIMERS],
+    acceptance_disclaimers: [
+      ...ACCEPTANCE_DISCLAIMERS,
+      ...(condition?.maps_destinations_enabled === false
+        ? [
+            "Google Maps Destinations (entrance lookup / 入口查詢) is disabled on both isolated APIs for this comparison run to stay within the shared US$2 Google cap; entrance-lookup behavior is not exercised.",
+          ]
+        : []),
+    ],
   };
 
   return assertSafeComparisonReport(report, knownSecrets);

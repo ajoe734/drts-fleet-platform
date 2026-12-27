@@ -8,13 +8,28 @@ export const DEFAULT_PROVIDER_BUDGET_CAPS_USD = Object.freeze({
 
 export const DEFAULT_MAX_CALL_DURATION_MS = 180_000;
 export const MAX_ALLOWED_CALL_DURATION_MS = 3_600_000;
-export const DEFAULT_MAX_RESPONSES_PER_CALL = 30;
+export const DEFAULT_MAX_RESPONSES_PER_CALL = 40;
 export const DEFAULT_MAX_RESPONSES_PER_CALL_BY_PROVIDER = Object.freeze({
-  openai_realtime: 10,
-  gemini_live: 30,
+  openai_realtime: DEFAULT_MAX_RESPONSES_PER_CALL,
+  gemini_live: DEFAULT_MAX_RESPONSES_PER_CALL,
 });
+export const DEFAULT_MAPS_DESTINATIONS_ENABLED = false;
 export const MAX_ALLOWED_RESPONSES_PER_CALL = 500;
 export const MAX_RETRIES = 0;
+
+export const DEFAULT_BOOKING_MAPS_TOOLS = Object.freeze([
+  Object.freeze(["resolve_location", Object.freeze({ mode: "search" })]),
+  Object.freeze(["resolve_location", Object.freeze({ mode: "search" })]),
+  Object.freeze(["estimate_fare", Object.freeze({})]),
+  Object.freeze(["respond_to_confirmation", Object.freeze({})]),
+]);
+export const DEFAULT_EMPIRICAL_GEMINI_CALL_COSTS_USD = Object.freeze([
+  0.14, 0.356, 0.119, 0.15, 0.098,
+]);
+export const DEFAULT_EMPIRICAL_OPENAI_TEXT_CALL_COSTS_USD = Object.freeze([
+  0.275, 0.54, 0.21, 0.272, 0.226,
+]);
+export const DEFAULT_TTS_COST_PER_BOOKING_CALL_USD = 0.003;
 
 /**
  * Explicit enforceable worst-case per-turn token ceilings (used instead of
@@ -278,6 +293,28 @@ export function estimateWorstCaseMapsCallsForTool(
     return [{ sku: "geocode", requestCount: 2 }];
   }
   return [{ sku: "default", requestCount: 1 }];
+}
+
+/**
+ * Computes the worst-case Google Maps USD charge for a single booking call
+ * using `DEFAULT_BOOKING_MAPS_TOOLS`.
+ */
+export function estimateMapsWorstCasePerBookingCallUsd({
+  destinationsEnabled = DEFAULT_MAPS_DESTINATIONS_ENABLED,
+  maxDestinationsPerSearch = 3,
+  pricing = GOOGLE_ANCILLARY_PRICING,
+} = {}) {
+  let total = 0;
+  for (const [toolName, toolInput] of DEFAULT_BOOKING_MAPS_TOOLS) {
+    const items = estimateWorstCaseMapsCallsForTool(toolName, toolInput, {
+      destinationsEnabled,
+      maxDestinationsPerSearch,
+    });
+    for (const item of items) {
+      total += computeGoogleMapsCostUsd(item.requestCount, item.sku, pricing);
+    }
+  }
+  return ceilUsdMicros(total);
 }
 
 /**
@@ -830,6 +867,238 @@ export function estimateConservativeCallUpperBoundUsd({
   }
 
   throw new Error(`pricing_unavailable_for_provider:${String(provider)}`);
+}
+
+/**
+ * Worst-case reservation held under the ledger lock for ONE response (plus
+ * Gemini confirmation child-connection upper bound). Replaces whole-call
+ * upfront reservation so normal multi-turn calls fit within US$5 / US$2 while
+ * still failing closed before any single response or child connection can
+ * breach the cap.
+ */
+export function estimatePerResponseReservationUsd({
+  provider,
+  modelId,
+  maxCallDurationMs = DEFAULT_MAX_CALL_DURATION_MS,
+  maxPromptTextTokensPerTurn,
+  maxInputTokensPerTurn,
+  maxOutputTokensPerResponse,
+  pricingSchedule = PROVIDER_UNIT_PRICING,
+}) {
+  const single = estimateMaxSingleResponseCostUsd({
+    provider,
+    modelId,
+    maxCallDurationMs,
+    maxPromptTextTokensPerTurn,
+    maxInputTokensPerTurn,
+    maxOutputTokensPerResponse,
+    pricingSchedule,
+  });
+  if (provider === "gemini_live") {
+    const rates =
+      modelId && pricingSchedule === PROVIDER_UNIT_PRICING
+        ? resolveModelPricing(provider, modelId)
+        : pricingSchedule?.[provider];
+    const childConnections = rates?.max_confirmation_child_connections ?? 3;
+    const childConnectionsUsd =
+      childConnections * UNMETERED_CONNECTION_UPPER_BOUND_USD.gemini_live;
+    return ceilUsdMicros(single + childConnectionsUsd);
+  }
+  return single;
+}
+
+/**
+ * Pre-run capacity & shortfall estimator for the planned comparison run
+ * (including trial + full when running `openai-trial`, so we refuse pre-run
+ * with 0 calls instead of spending trial money on a plan that cannot fit).
+ */
+export function assessComparisonBudgetCapacity({
+  stage = "full",
+  providers = ["openai_realtime", "gemini_live"],
+  approvedMaxCallsPerProvider = 5,
+  openaiCapUsd = DEFAULT_PROVIDER_BUDGET_CAPS_USD.openai_realtime,
+  googleCapUsd = DEFAULT_PROVIDER_BUDGET_CAPS_USD.gemini_live,
+  priorOpenAiSpentUsd = 0,
+  priorOpenAiReservedUsd = 0,
+  priorGoogleSpentUsd = 0,
+  priorGoogleReservedUsd = 0,
+  mapsDestinationsEnabled = DEFAULT_MAPS_DESTINATIONS_ENABLED,
+  maxDestinationsPerSearch = 3,
+  maxCallDurationMs = DEFAULT_MAX_CALL_DURATION_MS,
+  openaiModelId = "gpt-realtime-2.1",
+  geminiModelId = "gemini-live-2.5-flash-native-audio",
+  plannedCallGroupsCount = 5,
+  pricing = GOOGLE_ANCILLARY_PRICING,
+} = {}) {
+  const providerSet = new Set(providers);
+  const mapsPerBooking = estimateMapsWorstCasePerBookingCallUsd({
+    destinationsEnabled: mapsDestinationsEnabled,
+    maxDestinationsPerSearch,
+    pricing,
+  });
+  const priorOpenAiCommitted = ceilUsdMicros(
+    priorOpenAiSpentUsd + priorOpenAiReservedUsd,
+  );
+  const priorGoogleCommitted = ceilUsdMicros(
+    priorGoogleSpentUsd + priorGoogleReservedUsd,
+  );
+
+  const sumFirstN = (arr, count) => {
+    let sum = 0;
+    for (let i = 0; i < count; i += 1) {
+      sum += arr[Math.min(i, arr.length - 1)] ?? 0;
+    }
+    return ceilUsdMicros(sum);
+  };
+
+  const fullCallsPerProvider = Math.min(
+    plannedCallGroupsCount,
+    Math.max(1, approvedMaxCallsPerProvider),
+  );
+  const openaiPlannedCalls =
+    stage === "openai-trial"
+      ? 1
+      : providerSet.has("openai_realtime")
+        ? fullCallsPerProvider
+        : 0;
+  const geminiPlannedCalls =
+    stage === "openai-trial"
+      ? 0
+      : providerSet.has("gemini_live")
+        ? fullCallsPerProvider
+        : 0;
+
+  // When running openai-trial, evaluate the entire comparison plan
+  // (1 trial booking + full OpenAI + full Gemini) so we refuse 0 calls if the
+  // combined plan cannot fit under the shared US$2 Google cap.
+  const bookingCallsForGoogle =
+    stage === "openai-trial"
+      ? 1 + Math.min(3, plannedCallGroupsCount) * 2
+      : Math.min(3, openaiPlannedCalls) + Math.min(3, geminiPlannedCalls);
+  const geminiCallsForGoogle =
+    stage === "openai-trial" ? plannedCallGroupsCount : geminiPlannedCalls;
+
+  const projectedMapsUsd = ceilUsdMicros(
+    bookingCallsForGoogle * mapsPerBooking,
+  );
+  const projectedVertexUsd = sumFirstN(
+    DEFAULT_EMPIRICAL_GEMINI_CALL_COSTS_USD,
+    geminiCallsForGoogle,
+  );
+  const projectedTtsUsd = ceilUsdMicros(
+    bookingCallsForGoogle * DEFAULT_TTS_COST_PER_BOOKING_CALL_USD,
+  );
+  const geminiPerResponseReserve = estimatePerResponseReservationUsd({
+    provider: "gemini_live",
+    modelId: geminiModelId,
+    maxCallDurationMs,
+  });
+  const projectedGoogleTotalUsd = ceilUsdMicros(
+    priorGoogleCommitted +
+      projectedMapsUsd +
+      projectedVertexUsd +
+      projectedTtsUsd,
+  );
+  const googleMinRequiredUsd =
+    stage === "full" && providerSet.has("gemini_live")
+      ? Math.max(
+          projectedGoogleTotalUsd,
+          ceilUsdMicros(priorGoogleCommitted + geminiPerResponseReserve),
+        )
+      : projectedGoogleTotalUsd;
+  const googleShortfallUsd = Math.max(
+    0,
+    ceilUsdMicros(googleMinRequiredUsd - googleCapUsd),
+  );
+
+  const openaiPerResponseReserve = estimatePerResponseReservationUsd({
+    provider: "openai_realtime",
+    modelId: openaiModelId,
+    maxCallDurationMs,
+  });
+  const openaiCallsToCheck =
+    stage === "openai-trial" ? 1 + plannedCallGroupsCount : openaiPlannedCalls;
+  const projectedOpenAiCallsUsd =
+    stage === "openai-trial"
+      ? ceilUsdMicros(
+          DEFAULT_EMPIRICAL_OPENAI_TEXT_CALL_COSTS_USD[0] +
+            sumFirstN(
+              DEFAULT_EMPIRICAL_OPENAI_TEXT_CALL_COSTS_USD,
+              plannedCallGroupsCount,
+            ),
+        )
+      : sumFirstN(
+          DEFAULT_EMPIRICAL_OPENAI_TEXT_CALL_COSTS_USD,
+          openaiCallsToCheck,
+        );
+  const includesOpenAi =
+    stage === "openai-trial" || providerSet.has("openai_realtime");
+  const projectedOpenAiTotalUsd = includesOpenAi
+    ? ceilUsdMicros(priorOpenAiCommitted + projectedOpenAiCallsUsd)
+    : priorOpenAiCommitted;
+  const openaiMinRequiredUsd = includesOpenAi
+    ? Math.max(
+        projectedOpenAiTotalUsd,
+        ceilUsdMicros(priorOpenAiCommitted + openaiPerResponseReserve),
+      )
+    : priorOpenAiCommitted;
+  const openaiShortfallUsd = includesOpenAi
+    ? Math.max(0, ceilUsdMicros(openaiMinRequiredUsd - openaiCapUsd))
+    : 0;
+
+  const notes = [];
+  if (!mapsDestinationsEnabled) {
+    notes.push(
+      "Google Maps Destinations (entrance lookup / 入口查詢) is disabled on both isolated APIs by default to fit within the shared US$2 Google cap.",
+    );
+  } else if (googleShortfallUsd > 0) {
+    notes.push(
+      `Google Maps Destinations enabled requires ~$${projectedGoogleTotalUsd.toFixed(3)} (> $${googleCapUsd.toFixed(2)} cap, shortfall $${googleShortfallUsd.toFixed(3)}). Disable Destinations on both APIs or obtain user cap approval.`,
+    );
+  }
+  if (stage === "openai-trial") {
+    notes.push(
+      "Capacity check covers trial call #1 plus the subsequent full comparison (5 OpenAI + 5 Gemini calls, 7 booking calls total for Maps/TTS).",
+    );
+  }
+
+  return {
+    fits_within_cap: googleShortfallUsd === 0 && openaiShortfallUsd === 0,
+    stage,
+    maps_destinations_enabled: Boolean(mapsDestinationsEnabled),
+    maps_worst_case_per_booking_call_usd: mapsPerBooking,
+    booking_calls_counted_for_google: bookingCallsForGoogle,
+    google: {
+      cap_usd: googleCapUsd,
+      prior_committed_usd: priorGoogleCommitted,
+      per_response_reservation_usd: geminiPerResponseReserve,
+      projected_maps_usd: projectedMapsUsd,
+      projected_vertex_usd: projectedVertexUsd,
+      projected_tts_usd: projectedTtsUsd,
+      projected_total_usd: projectedGoogleTotalUsd,
+      remaining_after_plan_usd: Math.max(
+        0,
+        ceilUsdMicros(googleCapUsd - projectedGoogleTotalUsd),
+      ),
+      shortfall_usd: googleShortfallUsd,
+      fits_within_cap: googleShortfallUsd === 0,
+    },
+    openai: {
+      cap_usd: openaiCapUsd,
+      prior_committed_usd: priorOpenAiCommitted,
+      per_response_reservation_usd: openaiPerResponseReserve,
+      projected_calls_usd: includesOpenAi ? projectedOpenAiCallsUsd : 0,
+      projected_total_usd: projectedOpenAiTotalUsd,
+      remaining_after_plan_usd: Math.max(
+        0,
+        ceilUsdMicros(openaiCapUsd - projectedOpenAiTotalUsd),
+      ),
+      shortfall_usd: openaiShortfallUsd,
+      fits_within_cap: openaiShortfallUsd === 0,
+    },
+    shortfall_usd: ceilUsdMicros(googleShortfallUsd + openaiShortfallUsd),
+    notes,
+  };
 }
 
 /**
@@ -1727,6 +1996,77 @@ export class GoogleSharedBudgetLedger {
     }
   }
 
+  /**
+   * Atomically settles one response delta and replenishes the in-memory
+   * reservation for the next response. If the cap cannot fund the next
+   * response (taking other active reservations into account), releases this
+   * call's old reservation and stops the ledger immediately.
+   */
+  replenishVertexCall(
+    callId,
+    { deltaUsd = 0, nextReserveUsd = 0, isFinalResponse = false } = {},
+  ) {
+    const key = `vertex:${callId}`;
+    const res = this.activeReservations.get(key);
+    const prevReserved = res?.amountUsd ?? 0;
+    const wasStopped = this.stopped;
+    if (isPositiveFiniteNumber(deltaUsd)) {
+      this.vertexSpentUsd = ceilUsdMicros(this.vertexSpentUsd + deltaUsd);
+    }
+    const otherReservedUsd = Math.max(
+      0,
+      ceilUsdMicros(
+        this.unsettledReservedUsd + this.activeReservedUsd - prevReserved,
+      ),
+    );
+    const effectiveCommitted = ceilUsdMicros(this.spentUsd + otherReservedUsd);
+
+    let stopped = this.stopped;
+    let stopReason = this.stopReason;
+    let newReservedUsd = 0;
+
+    if (!stopped && effectiveCommitted >= this.capUsd) {
+      stopped = true;
+      stopReason = "budget_cap_exceeded_mid_call";
+    } else if (!stopped && isFinalResponse) {
+      newReservedUsd = 0;
+    } else if (
+      !stopped &&
+      isPositiveFiniteNumber(nextReserveUsd) &&
+      ceilUsdMicros(effectiveCommitted + nextReserveUsd) > this.capUsd
+    ) {
+      stopped = true;
+      stopReason = "budget_headroom_exhausted_mid_call";
+    } else if (!stopped) {
+      newReservedUsd = ceilUsdMicros(nextReserveUsd);
+    }
+
+    if (res) {
+      if (newReservedUsd > 0) {
+        res.amountUsd = newReservedUsd;
+        res.recordedSpendUsd = ceilUsdMicros(res.recordedSpendUsd + deltaUsd);
+      } else {
+        res.amountUsd = 0;
+      }
+    }
+
+    if (stopped) {
+      this.stopped = true;
+      this.stopReason = this.stopReason ?? stopReason;
+    }
+    if (!wasStopped && this.stopped) {
+      this.#emitStop(this.stopReason);
+    }
+    return {
+      ok: !stopped,
+      stopped,
+      stopReason: this.stopReason,
+      effectiveCommittedWithOthers: effectiveCommitted,
+      otherReservedUsd,
+      newReservedUsd,
+    };
+  }
+
   settleVertexCall(callId, { additionalChargedUsd = 0 } = {}) {
     const key = `vertex:${callId}`;
     const res = this.activeReservations.get(key);
@@ -1907,24 +2247,10 @@ export class CostMeter {
     }
 
     const trimmedModelId = modelId.trim();
-    const upperBound =
-      nextCallUpperBoundUsd ??
-      estimateConservativeCallUpperBoundUsd({
-        provider,
-        modelId: trimmedModelId,
-        maxCallDurationMs,
-        maxResponsesPerCall: effectiveMaxResponsesPerCall,
-        maxPromptTextTokensPerTurn,
-        maxInputTokensPerTurn,
-        maxOutputTokensPerResponse,
-        pricingSchedule,
-      });
-    if (!isPositiveFiniteNumber(upperBound)) {
-      throw new Error("invalid_next_call_upper_bound_usd");
-    }
-
-    // Never clamp worst-case single-response headroom below its enforceable ceiling.
-    const defaultHeadroom = estimateMaxSingleResponseCostUsd({
+    // Default dial reservation holds worst-case cost for ONE response (plus
+    // Gemini child-connection upper bound), replenished under lock after each
+    // response instead of reserving the entire call upfront.
+    const defaultPerResponseReserve = estimatePerResponseReservationUsd({
       provider,
       modelId: trimmedModelId,
       maxCallDurationMs,
@@ -1933,8 +2259,15 @@ export class CostMeter {
       maxOutputTokensPerResponse,
       pricingSchedule,
     });
+    const upperBound = nextCallUpperBoundUsd ?? defaultPerResponseReserve;
+    if (!isPositiveFiniteNumber(upperBound)) {
+      throw new Error("invalid_next_call_upper_bound_usd");
+    }
+
     const headroom =
-      midCallHeadroomUsd !== undefined ? midCallHeadroomUsd : defaultHeadroom;
+      midCallHeadroomUsd !== undefined
+        ? midCallHeadroomUsd
+        : defaultPerResponseReserve;
     if (!isNonNegativeFiniteNumber(headroom)) {
       throw new Error("invalid_mid_call_headroom_usd");
     }
@@ -1947,6 +2280,7 @@ export class CostMeter {
     this.maxResponsesPerCall = effectiveMaxResponsesPerCall;
     this.nextCallUpperBoundUsd = upperBound;
     this.midCallHeadroomUsd = headroom;
+    this.perResponseReserveUsd = headroom;
     this.priorSpentUsd = ceilUsdMicros(priorSpentUsd);
     this.unsettledReservedUsd = ceilUsdMicros(priorUnsettledReservedUsd);
     this.priorCallsDialed = priorCallsDialed;
@@ -2705,39 +3039,37 @@ export class CostMeter {
       eventCostUsd,
     );
     this.spentUsd = ceilUsdMicros(this.spentUsd + eventCostUsd);
-    active.remainingReservedUsd = Math.max(
-      0,
-      ceilUsdMicros(active.reservedUsd - active.callCostUsd),
-    );
     const effectiveHeadroomForTurn =
       active.usageEventCount >= 2
         ? Math.max(
-            this.midCallHeadroomUsd,
+            this.perResponseReserveUsd,
             ceilUsdMicros(active.maxObservedEventCostUsd * 1.25),
           )
-        : this.midCallHeadroomUsd;
-    const isFinalResponse = active.usageEventCount === this.maxResponsesPerCall;
+        : this.perResponseReserveUsd;
+    const isFinalResponse = active.usageEventCount >= this.maxResponsesPerCall;
+    const prevReservedUsd = this.persistentAdapter
+      ? active.diskReservedRemainingUsd
+      : active.remainingReservedUsd;
+    const nextReserveUsd = isFinalResponse ? 0 : effectiveHeadroomForTurn;
 
     let lockedIncRes = null;
     if (this.persistentAdapter?.recordIncrementalSpend) {
-      const releaseUsd = Math.min(
-        active.diskReservedRemainingUsd,
-        eventCostUsd,
-      );
-      active.diskReservedRemainingUsd = Math.max(
-        0,
-        ceilUsdMicros(active.diskReservedRemainingUsd - releaseUsd),
-      );
       lockedIncRes = this.persistentAdapter.recordIncrementalSpend({
         provider: this.provider,
         callId,
         deltaUsd: eventCostUsd,
-        reservationReleaseUsd: releaseUsd,
-        remainingReservedAfterUsd: active.diskReservedRemainingUsd,
+        previousReservedUsd: prevReservedUsd,
+        nextResponseReserveUsd: nextReserveUsd,
         effectiveCapUsd: this.capUsd,
         nextTurnHeadroomUsd: effectiveHeadroomForTurn,
         isFinalResponse,
       });
+      const updatedReserved =
+        typeof lockedIncRes.newReservedUsd === "number"
+          ? lockedIncRes.newReservedUsd
+          : 0;
+      active.diskReservedRemainingUsd = updatedReserved;
+      active.remainingReservedUsd = updatedReserved;
       this.#syncFromDisk();
     } else if (this.provider === "gemini_live") {
       if (this.persistentAdapter?.recordVertexIncrementalSpend) {
@@ -2749,6 +3081,7 @@ export class CostMeter {
           0,
           ceilUsdMicros(active.diskReservedRemainingUsd - releaseUsd),
         );
+        active.remainingReservedUsd = active.diskReservedRemainingUsd;
         this.persistentAdapter.recordVertexIncrementalSpend({
           callId,
           deltaUsd: eventCostUsd,
@@ -2756,7 +3089,26 @@ export class CostMeter {
         });
         this.googleLedger?.syncFromDisk?.();
       } else if (this.googleLedger) {
-        this.googleLedger.recordVertexIncrementalSpend(callId, eventCostUsd);
+        lockedIncRes = this.googleLedger.replenishVertexCall(callId, {
+          deltaUsd: eventCostUsd,
+          nextReserveUsd,
+          isFinalResponse,
+        });
+        active.remainingReservedUsd = lockedIncRes.newReservedUsd;
+      }
+    } else {
+      // In-memory OpenAI per-response reservation replenishment.
+      const projectedOpenAi = ceilUsdMicros(
+        this.spentUsd + this.unsettledReservedUsd + nextReserveUsd,
+      );
+      if (
+        ceilUsdMicros(this.spentUsd + this.unsettledReservedUsd) <
+          this.capUsd &&
+        (isFinalResponse || projectedOpenAi <= this.capUsd)
+      ) {
+        active.remainingReservedUsd = nextReserveUsd;
+      } else {
+        active.remainingReservedUsd = 0;
       }
     }
 
@@ -3263,6 +3615,8 @@ export class CostMeter {
       per_call_cap_usd: this.perCallCapUsd,
       max_call_duration_ms: this.maxCallDurationMs,
       max_responses_per_call: this.maxResponsesPerCall,
+      reservation_mode: "per_response_locked",
+      per_response_reserve_usd: this.perResponseReserveUsd,
       next_call_upper_bound_usd: this.nextCallUpperBoundUsd,
       mid_call_headroom_usd: this.midCallHeadroomUsd,
       max_retries: MAX_RETRIES,

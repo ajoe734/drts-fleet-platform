@@ -16,8 +16,18 @@ import {
   // @ts-expect-error -- untyped harness module
 } from "../../../tools/voice-provider-comparison/audio-pack.mjs";
 import {
+  buildDryRunPlan,
+  runCli,
+  // @ts-expect-error -- untyped harness module
+} from "../../../tools/voice-provider-comparison/cli.mjs";
+import {
+  initLedgerFile,
+  // @ts-expect-error -- untyped harness module
+} from "../../../tools/voice-provider-comparison/ledger-store.mjs";
+import {
   buildCleanWorkerForCandidate,
   computeOrdersSnapshotSha256,
+  createLiveVoiceComparisonDriver,
   createPostgresDbAdapter,
   MAPS_TOOL_NAMES,
   startGoogleTtsAccountingProxy,
@@ -392,6 +402,7 @@ describe("voice provider comparison harness (offline)", () => {
       total: 7,
       pass: 7,
       fail: 0,
+      incomplete: 0,
       not_run: 0,
       skipped: 0,
     });
@@ -399,6 +410,7 @@ describe("voice provider comparison harness (offline)", () => {
       total: 7,
       pass: 5,
       fail: 1,
+      incomplete: 0,
       not_run: 0,
       skipped: 1,
     });
@@ -603,9 +615,20 @@ describe("voice provider comparison harness (offline)", () => {
     expect(plan.providers.openai_realtime.model_id).toBe("gpt-realtime-2.1");
     expect(plan.providers.openai_realtime.secret_version).toBe("2");
     expect(plan.providers.gemini_live.cap_usd).toBe(2);
+    expect(plan.maps_destinations_enabled).toBe(false);
+    expect(plan.providers.openai_realtime.max_responses_per_call).toBe(
+      plan.providers.gemini_live.max_responses_per_call,
+    );
+    expect(plan.capacity_assessment.fits_within_cap).toBe(true);
     expect(
       plan.providers.gemini_live.conservative_upper_bound_per_call_usd,
     ).toBeGreaterThan(0.75);
+    expect(
+      plan.providers.openai_realtime.max_admissible_calls_under_cap,
+    ).toBeGreaterThanOrEqual(5);
+    expect(
+      plan.providers.gemini_live.max_admissible_calls_under_cap,
+    ).toBeGreaterThanOrEqual(5);
 
     let badShaExit = 0;
     try {
@@ -638,7 +661,7 @@ describe("voice provider comparison harness (offline)", () => {
     }
     expect(liveExitCode).toBe(2);
     expect(JSON.parse(liveStderr).error).toBe("paid_execution_blocked");
-  });
+  }, 30_000);
 
   it("F1 (R3): rejects unproven/non-isolated PG targets, clones immutable template DB per provider (zero DELETE), binds distinct APIs, and leaves baseline flag untouched", async () => {
     // Reject prod, plain drts-postgres, plain postgres, and non-loopback hosts.
@@ -1099,5 +1122,327 @@ describe("voice provider comparison harness (offline)", () => {
     expect(ver2.provenance.entry_sha256).toBe(prov2.entry_sha256);
     expect(invocations).toHaveLength(2);
     expect(existsSync(buildInfoPath)).toBe(false);
+  });
+
+  it("R4-1 + R4-2: verifies API DB binding nonce, rejects wrong DB or enabled Destinations pre-run (0 calls), and gives bound API URL precedence over --api-base-url-*", async () => {
+    const dir = makeTempDir("drts-vpc-r4-1-");
+    const dbState = new Map<string, { enabled: boolean; description: string }>([
+      ["drts", { enabled: true, description: "baseline" }],
+    ]);
+    const mockExec = (cmd: string, args: string[]) => {
+      if (cmd === "docker" && args[0] === "inspect") {
+        return JSON.stringify({
+          Config: { Labels: {} },
+          HostConfig: { NetworkMode: "none" },
+          Mounts: [],
+        });
+      }
+      const dIdx = args.indexOf("-d");
+      const targetDb = dIdx >= 0 ? args[dIdx + 1]! : "drts";
+      const sql = args[args.length - 1] ?? "";
+      const createMatch =
+        /CREATE DATABASE "([^"]+)" WITH TEMPLATE "([^"]+)"/.exec(sql);
+      if (createMatch) {
+        const [, nextName, srcName] = createMatch;
+        const src = dbState.get(srcName!);
+        dbState.set(nextName!, {
+          ...(src ?? { enabled: true, description: "" }),
+        });
+        return "";
+      }
+      if (/DROP DATABASE IF EXISTS/.test(sql)) return "";
+      if (sql.includes("SELECT to_regclass(")) return "f";
+      if (sql.includes("jsonb_build_object(\n        'order_id'")) return "[]";
+      if (sql.includes("jsonb_build_object(\n        'enabled'")) {
+        return JSON.stringify(
+          dbState.get(targetDb) ?? { enabled: false, description: "" },
+        );
+      }
+      const descMatch = /SET description = '([^']*)'/.exec(sql);
+      if (descMatch && dbState.has(targetDb)) {
+        const cur = dbState.get(targetDb)!;
+        cur.description = descMatch[1]!;
+      }
+      return "";
+    };
+
+    const db = createPostgresDbAdapter({
+      pgContainer: "vpc-r4-1-pg",
+      execImpl: mockExec,
+    });
+    const info = await db.resetDbState({ provider: "openai_realtime" });
+
+    // Correct API reads activeDb description + reports Destinations disabled.
+    const okServer = createServer((req, res) => {
+      res.setHeader("Content-Type", "application/json");
+      if (req.url?.endsWith("/kill-switches")) {
+        const cur = dbState.get(info.databaseName);
+        res.end(
+          JSON.stringify({
+            data: {
+              items: [
+                {
+                  flagKey: "voice.admissionStopped",
+                  description: cur?.description ?? "",
+                },
+              ],
+            },
+          }),
+        );
+        return;
+      }
+      res.end(
+        JSON.stringify({
+          status: "ok",
+          mapProvider: {
+            effectiveBackend: "google",
+            googleDestinationsEnabled: false,
+          },
+        }),
+      );
+    });
+    await new Promise<void>((r) => okServer.listen(0, "127.0.0.1", r));
+    const okPort = (okServer.address() as { port: number }).port;
+
+    // Wrong API reads baseline DB (no nonce).
+    const wrongServer = createServer((req, res) => {
+      res.setHeader("Content-Type", "application/json");
+      if (req.url?.endsWith("/kill-switches")) {
+        res.end(
+          JSON.stringify({
+            data: {
+              items: [
+                {
+                  flagKey: "voice.admissionStopped",
+                  description: dbState.get("drts")?.description ?? "",
+                },
+              ],
+            },
+          }),
+        );
+        return;
+      }
+      res.end(
+        JSON.stringify({
+          status: "ok",
+          mapProvider: {
+            effectiveBackend: "mock",
+            googleDestinationsEnabled: false,
+          },
+        }),
+      );
+    });
+    await new Promise<void>((r) => wrongServer.listen(0, "127.0.0.1", r));
+    const wrongPort = (wrongServer.address() as { port: number }).port;
+
+    // Destinations-enabled API (must fail verification when expected false).
+    const destOnServer = createServer((req, res) => {
+      res.setHeader("Content-Type", "application/json");
+      if (req.url?.endsWith("/kill-switches")) {
+        const cur = dbState.get(info.databaseName);
+        res.end(
+          JSON.stringify({
+            data: {
+              items: [
+                {
+                  flagKey: "voice.admissionStopped",
+                  description: cur?.description ?? "",
+                },
+              ],
+            },
+          }),
+        );
+        return;
+      }
+      res.end(
+        JSON.stringify({
+          status: "ok",
+          mapProvider: {
+            effectiveBackend: "google",
+            googleDestinationsEnabled: true,
+          },
+        }),
+      );
+    });
+    await new Promise<void>((r) => destOnServer.listen(0, "127.0.0.1", r));
+    const destOnPort = (destOnServer.address() as { port: number }).port;
+
+    try {
+      const okCheck = await db.verifyApiDatabaseBinding({
+        apiBaseUrl: `http://127.0.0.1:${okPort}/api`,
+        expectedMapsDestinationsEnabled: false,
+      });
+      expect(okCheck.ok).toBe(true);
+      expect(okCheck.nonceVerified).toBe(true);
+      expect(okCheck.destinationsProof).toBe("api_health_explicit_false");
+
+      await expect(
+        db.verifyApiDatabaseBinding({
+          apiBaseUrl: `http://127.0.0.1:${wrongPort}/api`,
+          expectedMapsDestinationsEnabled: false,
+        }),
+      ).rejects.toThrow(/api_db_binding_verification_failed/);
+
+      await expect(
+        db.verifyApiDatabaseBinding({
+          apiBaseUrl: `http://127.0.0.1:${destOnPort}/api`,
+          expectedMapsDestinationsEnabled: false,
+        }),
+      ).rejects.toThrow(/api_maps_destinations_not_disabled/);
+    } finally {
+      await new Promise<void>((r) => okServer.close(() => r()));
+      await new Promise<void>((r) => wrongServer.close(() => r()));
+      await new Promise<void>((r) => destOnServer.close(() => r()));
+      await db.restoreOriginalState();
+    }
+
+    // Verify dry-run plan reports equal response limit & shortfall with Destinations enabled.
+    const destPlan = buildDryRunPlan({
+      stage: "openai-trial",
+      providers: ["openai_realtime"],
+      openaiModel: "gpt-realtime-2.1",
+      geminiModel: "gemini-live-2.5-flash-native-audio",
+      openaiCapUsd: 5,
+      geminiCapUsd: 2,
+      maxCallSeconds: 180,
+      mapsDestinationsEnabled: true,
+      openaiSecretVersion: "2",
+      candidateSha: VALID_SHA,
+      audioPackSha256: VALID_AUDIO_SHA,
+    });
+    expect(destPlan.capacity_assessment.fits_within_cap).toBe(false);
+    expect(destPlan.capacity_assessment.shortfall_usd).toBeGreaterThan(0.6);
+
+    // Formal runCli pre-run refusal when --maps-destinations-enabled exceeds $2 cap (0 calls).
+    const audioDir = path.join(dir, "audio");
+    generateOfflineFixtureAudioPack(audioDir);
+    const ledgerPath = path.join(dir, "ledger.json");
+    initLedgerFile(ledgerPath, { openaiCapUsd: 5, googleCapUsd: 2 });
+    const consentPath = path.join(dir, "consent.json");
+    writeFileSync(
+      consentPath,
+      JSON.stringify({
+        user_consent_recorded: true,
+        openai_key_verified_free: true,
+        approved_caps_usd: { openai_realtime: 5, gemini_live: 2 },
+        approved_max_calls_per_provider: 1,
+        openai_secret_version: "2",
+      }),
+    );
+    const repoSha = execFileSync("git", ["rev-parse", "HEAD"], {
+      encoding: "utf8",
+    }).trim();
+    const prevExit = process.exitCode;
+    let driverCreated = false;
+    await runCli(
+      [
+        "--mode=live",
+        "--execute-paid",
+        "--stage=openai-trial",
+        "--providers=openai_realtime",
+        "--openai-model=gpt-realtime-2.1",
+        "--openai-secret-version=2",
+        "--maps-destinations-enabled",
+        `--repo-root=${path.resolve(__dirname, "../../..")}`,
+        `--audio-dir=${audioDir}`,
+        `--candidate-sha=${repoSha}`,
+        `--ledger-file=${ledgerPath}`,
+        `--consent-file=${consentPath}`,
+        "--api-base-url=http://127.0.0.1:19999/api",
+        "--no-clean-build",
+      ],
+      {
+        createDriverOverride: () => {
+          driverCreated = true;
+          throw new Error("should_not_be_called");
+        },
+      },
+    );
+    expect(driverCreated).toBe(false);
+    expect(process.exitCode).toBe(2);
+    process.exitCode = prevExit;
+
+    // Verify dynamic setApiBaseUrl takes precedence over --api-base-url-* and reverts cleanly.
+    // Use an isolated fake repoRoot with valid provenance so parallel rebuilds in
+    // compiled-worker-e2e.test.ts cannot race this unit test.
+    const fakeDriverRepo = path.join(dir, "driver-repo");
+    const fakeWorkerDir = path.join(fakeDriverRepo, "apps/voice-media-worker");
+    const fakeContractsDist = path.join(
+      fakeDriverRepo,
+      "packages/contracts/dist",
+    );
+    mkdirSync(path.join(fakeWorkerDir, "src"), { recursive: true });
+    mkdirSync(fakeContractsDist, { recursive: true });
+    writeFileSync(path.join(fakeWorkerDir, "src/server.ts"), "export {};\n");
+    writeFileSync(
+      path.join(fakeContractsDist, "index.js"),
+      "module.exports = {};\n",
+    );
+    execFileSync("git", ["init", "-q"], { cwd: fakeDriverRepo });
+    execFileSync("git", ["config", "user.email", "test@example.invalid"], {
+      cwd: fakeDriverRepo,
+    });
+    execFileSync("git", ["config", "user.name", "Test"], {
+      cwd: fakeDriverRepo,
+    });
+    execFileSync("git", ["add", "."], { cwd: fakeDriverRepo });
+    execFileSync("git", ["commit", "-q", "-m", "init"], {
+      cwd: fakeDriverRepo,
+    });
+    buildCleanWorkerForCandidate(fakeDriverRepo, {
+      execImpl: () => {
+        mkdirSync(path.join(fakeWorkerDir, "dist"), { recursive: true });
+        writeFileSync(
+          path.join(fakeWorkerDir, "dist/server.js"),
+          "// stub compiled worker\n",
+        );
+        return "";
+      },
+    });
+
+    const driver = createLiveVoiceComparisonDriver({
+      repoRoot: fakeDriverRepo,
+      audioDir,
+      apiBaseUrl: "http://127.0.0.1:19997/api",
+      apiBaseUrlByProvider: {
+        openai_realtime: "http://127.0.0.1:19999/api",
+        gemini_live: "http://127.0.0.1:19998/api",
+      },
+      dbAdapter: {
+        getOrdersSnapshot: () => [],
+        setGlobalKillSwitch: () => {},
+        resetDbState: async () => ({
+          initialDbStateSha256: VALID_DB_SHA,
+          ordersCount: 0,
+        }),
+      },
+      localFakeEndpoints: {
+        openai_realtime: "ws://127.0.0.1:19991/ws",
+        gemini_live: "ws://127.0.0.1:19992/ws",
+        ttsUrl: "http://127.0.0.1:19993/v1/text:synthesize",
+      },
+      cleanBuildWorker: false,
+    });
+    try {
+      expect(driver.getResolvedApiBaseUrl("openai_realtime")).toBe(
+        "http://127.0.0.1:19999/api",
+      );
+      expect(driver.getResolvedApiBaseUrl("gemini_live")).toBe(
+        "http://127.0.0.1:19998/api",
+      );
+      driver.setApiBaseUrl("http://127.0.0.1:18888/api", "openai_realtime");
+      expect(driver.getResolvedApiBaseUrl("openai_realtime")).toBe(
+        "http://127.0.0.1:18888/api",
+      );
+      expect(driver.getResolvedApiBaseUrl("gemini_live")).toBe(
+        "http://127.0.0.1:19998/api",
+      );
+      driver.setApiBaseUrl(null);
+      expect(driver.getResolvedApiBaseUrl("openai_realtime")).toBe(
+        "http://127.0.0.1:19999/api",
+      );
+    } finally {
+      await driver.close();
+    }
   });
 });

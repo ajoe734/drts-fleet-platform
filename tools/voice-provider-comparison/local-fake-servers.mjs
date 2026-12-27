@@ -46,9 +46,12 @@ function makeMinimalWavBase64(sampleRateHz = 8000, durationMs = 100) {
  * Local loopback fake Voice API server implementing only the endpoints called
  * by the compiled `apps/voice-media-worker/dist/server.js`.
  */
-export async function startLocalFakeVoiceApiServer() {
+export async function startLocalFakeVoiceApiServer({
+  googleDestinationsEnabled = false,
+} = {}) {
   let orders = [];
   let killSwitchEnabled = false;
+  let killSwitchDescription = "Reset admission state for local fake server";
   const sessions = new Map();
   let requestsReceived = 0;
 
@@ -66,6 +69,49 @@ export async function startLocalFakeVoiceApiServer() {
       }
       const urlPath = (req.url || "/").split("?")[0];
       res.setHeader("Content-Type", "application/json");
+
+      if (
+        req.method === "GET" &&
+        (urlPath === "/health" || urlPath.endsWith("/api/health"))
+      ) {
+        res.statusCode = 200;
+        res.end(
+          JSON.stringify({
+            service: "api",
+            status: "ok",
+            mapProvider: {
+              effectiveBackend: "mock",
+              googleDestinationsEnabled: Boolean(googleDestinationsEnabled),
+            },
+          }),
+        );
+        return;
+      }
+
+      if (
+        req.method === "GET" &&
+        urlPath.endsWith("/admin/voice/governance/kill-switches")
+      ) {
+        res.statusCode = 200;
+        res.end(
+          JSON.stringify({
+            data: {
+              items: [
+                {
+                  flagKey: "voice.admissionStopped",
+                  scope: "global",
+                  scopeId: "all",
+                  active: killSwitchEnabled,
+                  description: killSwitchDescription,
+                  runtimeEnforced: true,
+                },
+              ],
+              supportedScopes: ["global", "brand", "line"],
+            },
+          }),
+        );
+        return;
+      }
 
       if (req.method === "POST" && urlPath.endsWith("/pbx/admissions")) {
         if (killSwitchEnabled) {
@@ -281,12 +327,14 @@ export async function startLocalFakeVoiceApiServer() {
     baseUrl: `http://127.0.0.1:${port}/api`,
     getOrdersSnapshot: () => [...orders],
     getRequestsReceived: () => requestsReceived,
-    setGlobalKillSwitch: (active) => {
+    setGlobalKillSwitch: (active, description = "local_fake_kill_switch") => {
       killSwitchEnabled = Boolean(active);
+      killSwitchDescription = String(description);
     },
     resetDbState: async () => {
       orders = [];
       killSwitchEnabled = false;
+      killSwitchDescription = "Reset admission state for local fake server";
       return {
         initialDbStateSha256: computeOrdersSnapshotSha256(orders),
         ordersCount: 0,

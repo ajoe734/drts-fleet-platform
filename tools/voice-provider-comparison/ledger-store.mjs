@@ -601,18 +601,22 @@ export function createPersistentLedgerHandle(ledgerPath) {
     recordIncrementalSpend({
       provider,
       deltaUsd = 0,
+      previousReservedUsd = undefined,
       reservationReleaseUsd = 0,
       remainingReservedAfterUsd = 0,
-      effectiveCapUsd = null,
+      nextResponseReserveUsd = undefined,
       nextTurnHeadroomUsd = 0,
+      effectiveCapUsd = null,
       isFinalResponse = false,
     }) {
       return withLedgerLock(resolved, () => {
         const fresh = loadLedgerFile(resolved);
+        const globalStop = resolveGlobalHardStop(fresh);
         let stopped = false;
         let stopReason = null;
         let effectiveCommittedWithOthers = 0;
         let otherReservedUsd = 0;
+        let newReservedUsd = remainingReservedAfterUsd;
 
         if (provider === "openai_realtime") {
           const oai = fresh.openai_realtime;
@@ -622,32 +626,90 @@ export function createPersistentLedgerHandle(ledgerPath) {
           if (isPositiveFinite(deltaUsd)) {
             oai.spent_usd = ceilUsdMicros(oai.spent_usd + deltaUsd);
           }
-          if (isPositiveFinite(reservationReleaseUsd)) {
-            oai.unsettled_reserved_usd = Math.max(
+
+          if (previousReservedUsd !== undefined) {
+            otherReservedUsd = Math.max(
               0,
-              ceilUsdMicros(oai.unsettled_reserved_usd - reservationReleaseUsd),
+              ceilUsdMicros(oai.unsettled_reserved_usd - previousReservedUsd),
             );
-          }
-          otherReservedUsd = Math.max(
-            0,
-            ceilUsdMicros(
-              oai.unsettled_reserved_usd - remainingReservedAfterUsd,
-            ),
-          );
-          effectiveCommittedWithOthers = ceilUsdMicros(
-            oai.spent_usd + otherReservedUsd,
-          );
-          if (effectiveCommittedWithOthers >= effCap) {
-            stopped = true;
-            stopReason = "budget_cap_exceeded_mid_call";
-          } else if (
-            !isFinalResponse &&
-            isPositiveFinite(nextTurnHeadroomUsd) &&
-            ceilUsdMicros(effectiveCommittedWithOthers + nextTurnHeadroomUsd) >
-              effCap
-          ) {
-            stopped = true;
-            stopReason = "budget_headroom_exhausted_mid_call";
+            effectiveCommittedWithOthers = ceilUsdMicros(
+              oai.spent_usd + otherReservedUsd,
+            );
+            const requestedNextReserve =
+              nextResponseReserveUsd !== undefined
+                ? nextResponseReserveUsd
+                : nextTurnHeadroomUsd;
+            if (
+              globalStop.stopped ||
+              oai.stopped ||
+              fresh.google_shared.stopped
+            ) {
+              oai.unsettled_reserved_usd = otherReservedUsd;
+              newReservedUsd = 0;
+              stopped = true;
+              stopReason =
+                globalStop.reason ??
+                oai.stop_reason ??
+                fresh.google_shared.stop_reason ??
+                "global_hard_stop";
+            } else if (effectiveCommittedWithOthers >= effCap) {
+              oai.unsettled_reserved_usd = otherReservedUsd;
+              newReservedUsd = 0;
+              stopped = true;
+              stopReason = "budget_cap_exceeded_mid_call";
+            } else if (isFinalResponse) {
+              oai.unsettled_reserved_usd = otherReservedUsd;
+              newReservedUsd = 0;
+            } else if (
+              isPositiveFinite(requestedNextReserve) &&
+              ceilUsdMicros(
+                effectiveCommittedWithOthers + requestedNextReserve,
+              ) > effCap
+            ) {
+              oai.unsettled_reserved_usd = otherReservedUsd;
+              newReservedUsd = 0;
+              stopped = true;
+              stopReason = "budget_headroom_exhausted_mid_call";
+            } else {
+              const nextRes = isPositiveFinite(requestedNextReserve)
+                ? ceilUsdMicros(requestedNextReserve)
+                : 0;
+              oai.unsettled_reserved_usd = ceilUsdMicros(
+                otherReservedUsd + nextRes,
+              );
+              newReservedUsd = nextRes;
+            }
+          } else {
+            if (isPositiveFinite(reservationReleaseUsd)) {
+              oai.unsettled_reserved_usd = Math.max(
+                0,
+                ceilUsdMicros(
+                  oai.unsettled_reserved_usd - reservationReleaseUsd,
+                ),
+              );
+            }
+            otherReservedUsd = Math.max(
+              0,
+              ceilUsdMicros(
+                oai.unsettled_reserved_usd - remainingReservedAfterUsd,
+              ),
+            );
+            effectiveCommittedWithOthers = ceilUsdMicros(
+              oai.spent_usd + otherReservedUsd,
+            );
+            if (effectiveCommittedWithOthers >= effCap) {
+              stopped = true;
+              stopReason = "budget_cap_exceeded_mid_call";
+            } else if (
+              !isFinalResponse &&
+              isPositiveFinite(nextTurnHeadroomUsd) &&
+              ceilUsdMicros(
+                effectiveCommittedWithOthers + nextTurnHeadroomUsd,
+              ) > effCap
+            ) {
+              stopped = true;
+              stopReason = "budget_headroom_exhausted_mid_call";
+            }
           }
           if (stopped) {
             oai.stopped = true;
@@ -664,6 +726,7 @@ export function createPersistentLedgerHandle(ledgerPath) {
             stopReason,
             effectiveCommittedWithOthers,
             otherReservedUsd,
+            newReservedUsd,
           };
         }
 
@@ -675,33 +738,84 @@ export function createPersistentLedgerHandle(ledgerPath) {
           if (isPositiveFinite(deltaUsd)) {
             g.vertex_spent_usd = ceilUsdMicros(g.vertex_spent_usd + deltaUsd);
           }
-          if (isPositiveFinite(reservationReleaseUsd)) {
-            g.unsettled_reserved_usd = Math.max(
-              0,
-              ceilUsdMicros(g.unsettled_reserved_usd - reservationReleaseUsd),
-            );
-          }
           const totalSpent = ceilUsdMicros(
             g.vertex_spent_usd + g.tts_spent_usd + g.maps_spent_usd,
           );
-          otherReservedUsd = Math.max(
-            0,
-            ceilUsdMicros(g.unsettled_reserved_usd - remainingReservedAfterUsd),
-          );
-          effectiveCommittedWithOthers = ceilUsdMicros(
-            totalSpent + otherReservedUsd,
-          );
-          if (effectiveCommittedWithOthers >= effCap) {
-            stopped = true;
-            stopReason = "budget_cap_exceeded_mid_call";
-          } else if (
-            !isFinalResponse &&
-            isPositiveFinite(nextTurnHeadroomUsd) &&
-            ceilUsdMicros(effectiveCommittedWithOthers + nextTurnHeadroomUsd) >
-              effCap
-          ) {
-            stopped = true;
-            stopReason = "budget_headroom_exhausted_mid_call";
+
+          if (previousReservedUsd !== undefined) {
+            otherReservedUsd = Math.max(
+              0,
+              ceilUsdMicros(g.unsettled_reserved_usd - previousReservedUsd),
+            );
+            effectiveCommittedWithOthers = ceilUsdMicros(
+              totalSpent + otherReservedUsd,
+            );
+            const requestedNextReserve =
+              nextResponseReserveUsd !== undefined
+                ? nextResponseReserveUsd
+                : nextTurnHeadroomUsd;
+            if (globalStop.stopped || g.stopped) {
+              g.unsettled_reserved_usd = otherReservedUsd;
+              newReservedUsd = 0;
+              stopped = true;
+              stopReason =
+                globalStop.reason ?? g.stop_reason ?? "global_hard_stop";
+            } else if (effectiveCommittedWithOthers >= effCap) {
+              g.unsettled_reserved_usd = otherReservedUsd;
+              newReservedUsd = 0;
+              stopped = true;
+              stopReason = "budget_cap_exceeded_mid_call";
+            } else if (isFinalResponse) {
+              g.unsettled_reserved_usd = otherReservedUsd;
+              newReservedUsd = 0;
+            } else if (
+              isPositiveFinite(requestedNextReserve) &&
+              ceilUsdMicros(
+                effectiveCommittedWithOthers + requestedNextReserve,
+              ) > effCap
+            ) {
+              g.unsettled_reserved_usd = otherReservedUsd;
+              newReservedUsd = 0;
+              stopped = true;
+              stopReason = "budget_headroom_exhausted_mid_call";
+            } else {
+              const nextRes = isPositiveFinite(requestedNextReserve)
+                ? ceilUsdMicros(requestedNextReserve)
+                : 0;
+              g.unsettled_reserved_usd = ceilUsdMicros(
+                otherReservedUsd + nextRes,
+              );
+              newReservedUsd = nextRes;
+            }
+          } else {
+            if (isPositiveFinite(reservationReleaseUsd)) {
+              g.unsettled_reserved_usd = Math.max(
+                0,
+                ceilUsdMicros(g.unsettled_reserved_usd - reservationReleaseUsd),
+              );
+            }
+            otherReservedUsd = Math.max(
+              0,
+              ceilUsdMicros(
+                g.unsettled_reserved_usd - remainingReservedAfterUsd,
+              ),
+            );
+            effectiveCommittedWithOthers = ceilUsdMicros(
+              totalSpent + otherReservedUsd,
+            );
+            if (effectiveCommittedWithOthers >= effCap) {
+              stopped = true;
+              stopReason = "budget_cap_exceeded_mid_call";
+            } else if (
+              !isFinalResponse &&
+              isPositiveFinite(nextTurnHeadroomUsd) &&
+              ceilUsdMicros(
+                effectiveCommittedWithOthers + nextTurnHeadroomUsd,
+              ) > effCap
+            ) {
+              stopped = true;
+              stopReason = "budget_headroom_exhausted_mid_call";
+            }
           }
           if (stopped) {
             g.stopped = true;
@@ -718,6 +832,7 @@ export function createPersistentLedgerHandle(ledgerPath) {
             stopReason,
             effectiveCommittedWithOthers,
             otherReservedUsd,
+            newReservedUsd,
           };
         }
 

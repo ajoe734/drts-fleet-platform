@@ -529,6 +529,7 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
       audioPackSha256: manifest.audio_pack_sha256,
       initialDbStateSha256: initDb.initialDbStateSha256,
       timeouts: fastTimeouts,
+      maxResponsesPerCall: 1,
     });
 
     const runFiveCallsPlusS7 = async ({

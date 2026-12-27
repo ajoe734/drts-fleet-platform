@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { loadAndVerifyAudioPack } from "./audio-pack.mjs";
 import {
   createPersistentLedgerHandle,
@@ -8,15 +9,19 @@ import {
   recordOpenAiTrialVerification,
 } from "./ledger-store.mjs";
 import {
+  createCommandApiBinder,
   createLiveVoiceComparisonDriver,
   createPostgresDbAdapter,
   resolveRepoCandidateSha,
 } from "./live-driver.mjs";
 import {
+  assessComparisonBudgetCapacity,
+  DEFAULT_MAPS_DESTINATIONS_ENABLED,
   DEFAULT_MAX_CALL_DURATION_MS,
   DEFAULT_MAX_RESPONSES_PER_CALL,
   DEFAULT_PROVIDER_BUDGET_CAPS_USD,
   estimateConservativeCallUpperBoundUsd,
+  estimatePerResponseReservationUsd,
   GOOGLE_ANCILLARY_PRICING,
   isSupportedProviderModel,
   MAX_RETRIES,
@@ -93,8 +98,25 @@ function writeJsonOutput(outputPath, payload) {
   }
 }
 
-function buildDryRunPlan(opts) {
+export function buildDryRunPlan(opts) {
   const maxCallDurationMs = opts.maxCallSeconds * 1000;
+  const effectiveMaxResponses =
+    opts.maxResponsesPerCall ?? DEFAULT_MAX_RESPONSES_PER_CALL;
+  const mapsDestinationsEnabled = Boolean(
+    opts.mapsDestinationsEnabled ?? DEFAULT_MAPS_DESTINATIONS_ENABLED,
+  );
+  const capacity = assessComparisonBudgetCapacity({
+    stage: opts.stage,
+    providers: opts.providers,
+    approvedMaxCallsPerProvider: CALL_GROUPS.length,
+    openaiCapUsd: opts.openaiCapUsd,
+    googleCapUsd: opts.geminiCapUsd,
+    mapsDestinationsEnabled,
+    maxCallDurationMs,
+    openaiModelId: opts.openaiModel,
+    geminiModelId: opts.geminiModel,
+    plannedCallGroupsCount: CALL_GROUPS.length,
+  });
   const providerPlans = {};
   for (const provider of opts.providers) {
     const modelId =
@@ -105,15 +127,24 @@ function buildDryRunPlan(opts) {
       provider,
       modelId,
       maxCallDurationMs,
-      ...(opts.maxResponsesPerCall !== undefined
-        ? { maxResponsesPerCall: opts.maxResponsesPerCall }
-        : {}),
+      maxResponsesPerCall: effectiveMaxResponses,
+    });
+    const perResponseReservationUsd = estimatePerResponseReservationUsd({
+      provider,
+      modelId,
+      maxCallDurationMs,
     });
     const plannedCalls =
       opts.stage === "openai-trial" && provider === "openai_realtime"
         ? 1
         : CALL_GROUPS.length;
-    const maxAdmissibleCalls = Math.floor(capUsd / upperBoundPerCallUsd);
+    const providerFits =
+      provider === "openai_realtime"
+        ? capacity.openai.fits_within_cap
+        : capacity.google.fits_within_cap;
+    const maxAdmissibleCalls = providerFits
+      ? Math.max(plannedCalls, Math.floor(capUsd / perResponseReservationUsd))
+      : 0;
     providerPlans[provider] = {
       model_id: modelId,
       ...(provider === "openai_realtime" && opts.openaiSecretVersion
@@ -125,9 +156,9 @@ function buildDryRunPlan(opts) {
       }),
       planned_llm_calls: plannedCalls,
       s7_connects_to_provider: false,
-      max_responses_per_call:
-        opts.maxResponsesPerCall ??
-        (provider === "openai_realtime" ? 10 : DEFAULT_MAX_RESPONSES_PER_CALL),
+      max_responses_per_call: effectiveMaxResponses,
+      reservation_mode: "per_response_locked",
+      per_response_reservation_usd: perResponseReservationUsd,
       conservative_upper_bound_per_call_usd: upperBoundPerCallUsd,
       conservative_upper_bound_total_usd:
         Math.ceil(upperBoundPerCallUsd * plannedCalls * 1_000_000) / 1_000_000,
@@ -145,6 +176,10 @@ function buildDryRunPlan(opts) {
     judge_version: COMPARISON_JUDGE_VERSION,
     candidate_sha: opts.candidateSha ?? null,
     audio_pack_sha256: opts.audioPackSha256 ?? null,
+    max_responses_per_call: effectiveMaxResponses,
+    maps_destinations_enabled: mapsDestinationsEnabled,
+    reservation_mode: "per_response_locked",
+    capacity_assessment: capacity,
     google_ancillary_pricing: GOOGLE_ANCILLARY_PRICING,
     timeouts: {
       ...SHARED_COMPARISON_TIMEOUTS,
@@ -157,12 +192,22 @@ function buildDryRunPlan(opts) {
       va_r05_status: "not_run",
       va_r06_status: "not_run",
     },
-    acceptance_disclaimers: [...ACCEPTANCE_DISCLAIMERS],
+    acceptance_disclaimers: [
+      ...ACCEPTANCE_DISCLAIMERS,
+      ...(!mapsDestinationsEnabled
+        ? [
+            "Google Maps Destinations (entrance lookup / 入口查詢) is disabled on both isolated APIs by default to stay within the shared US$2 Google cap; entrance-lookup behavior is not exercised.",
+          ]
+        : []),
+    ],
   });
 }
 
-async function main() {
-  const args = parseArgs(process.argv.slice(2));
+export async function runCli(
+  argv = process.argv.slice(2),
+  { createDriverOverride = null, dbAdapterOverride = null } = {},
+) {
+  const args = parseArgs(argv);
 
   // Subcommand: initialize a persistent spend ledger once (zero network/paid calls).
   if (args["init-ledger"] === true) {
@@ -270,7 +315,10 @@ async function main() {
   const maxResponsesPerCall =
     args["max-responses-per-call"] !== undefined
       ? parsePositiveInt(args["max-responses-per-call"])
-      : undefined;
+      : DEFAULT_MAX_RESPONSES_PER_CALL;
+  const mapsDestinationsEnabled =
+    args["maps-destinations-enabled"] === true ||
+    args["maps-destinations-enabled"] === "true";
 
   const openaiSecretVersion =
     typeof args["openai-secret-version"] === "string" &&
@@ -302,6 +350,7 @@ async function main() {
       geminiCapUsd,
       maxCallSeconds,
       maxResponsesPerCall,
+      mapsDestinationsEnabled,
       openaiSecretVersion,
       candidateSha,
       audioPackSha256,
@@ -356,14 +405,21 @@ async function main() {
     return;
   }
 
-  // Require explicit repo-root, audio-dir, candidate-sha, and api-base-url.
+  const apiBindCmd =
+    typeof args["api-bind-cmd"] === "string" && args["api-bind-cmd"].trim()
+      ? args["api-bind-cmd"].trim()
+      : null;
+
+  // Require explicit repo-root, audio-dir, candidate-sha, and either
+  // --api-bind-cmd or --api-base-url.
   if (
     typeof args["repo-root"] !== "string" ||
     !args["repo-root"].trim() ||
     !audioPackSha256 ||
     !candidateSha ||
-    typeof args["api-base-url"] !== "string" ||
-    !args["api-base-url"].trim()
+    (!apiBindCmd &&
+      (typeof args["api-base-url"] !== "string" ||
+        !args["api-base-url"].trim()))
   ) {
     process.stderr.write(
       JSON.stringify({
@@ -373,7 +429,7 @@ async function main() {
           "--repo-root",
           "--audio-dir",
           "--candidate-sha",
-          "--api-base-url",
+          "--api-bind-cmd (or --api-base-url)",
           "--ledger-file",
         ],
       }) + "\n",
@@ -417,7 +473,9 @@ async function main() {
       (fakeOpenAiWs && !isLoopbackUrl(fakeOpenAiWs)) ||
       (fakeGeminiWs && !isLoopbackUrl(fakeGeminiWs)) ||
       (fakeTtsUrl && !isLoopbackUrl(fakeTtsUrl)) ||
-      !isLoopbackUrl(args["api-base-url"])
+      (typeof args["api-base-url"] === "string" &&
+        args["api-base-url"].trim() &&
+        !isLoopbackUrl(args["api-base-url"]))
     ) {
       throw new Error("local_fake_endpoints_must_be_loopback");
     }
@@ -450,6 +508,7 @@ async function main() {
       : null;
 
   if (
+    !apiBindCmd &&
     !localFakeEndpoints &&
     providers.length > 1 &&
     (!apiBaseUrlOpenAi ||
@@ -460,26 +519,14 @@ async function main() {
       JSON.stringify({
         ok: false,
         error: "missing_per_provider_isolated_api_binding",
-        required: ["--api-base-url-openai", "--api-base-url-gemini"],
+        required: [
+          "--api-bind-cmd OR (--api-base-url-openai and --api-base-url-gemini)",
+        ],
       }) + "\n",
     );
     process.exitCode = 2;
     return;
   }
-
-  const dbAdapter = localFakeEndpoints
-    ? {
-        getOrdersSnapshot: () => [],
-        setGlobalKillSwitch: () => {},
-        resetDbState: async () => ({
-          initialDbStateSha256:
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-          ordersCount: 0,
-        }),
-      }
-    : createPostgresDbAdapter({
-        pgContainer: args["pg-container"],
-      });
 
   const effectiveOpenAiCap = Math.min(
     openaiCapUsd,
@@ -490,9 +537,122 @@ async function main() {
     consent.approved_caps_usd.gemini_live,
   );
 
+  // Pre-run capacity & shortfall check BEFORE touching DB, API, or providers.
+  const ledgerState = ledgerHandle.getState();
+  const priorGoogleSpentUsd =
+    ledgerState.google_shared.vertex_spent_usd +
+    ledgerState.google_shared.tts_spent_usd +
+    ledgerState.google_shared.maps_spent_usd;
+  const capacity = assessComparisonBudgetCapacity({
+    stage,
+    providers,
+    approvedMaxCallsPerProvider: auth.approvedMaxCallsPerProvider,
+    openaiCapUsd: effectiveOpenAiCap,
+    googleCapUsd: effectiveGoogleCap,
+    priorOpenAiSpentUsd: ledgerState.openai_realtime.spent_usd,
+    priorOpenAiReservedUsd: ledgerState.openai_realtime.unsettled_reserved_usd,
+    priorGoogleSpentUsd,
+    priorGoogleReservedUsd: ledgerState.google_shared.unsettled_reserved_usd,
+    mapsDestinationsEnabled,
+    maxCallDurationMs: maxCallSeconds * 1000,
+    openaiModelId: openaiModel,
+    geminiModelId: geminiModel,
+    plannedCallGroupsCount: CALL_GROUPS.length,
+  });
+  if (!capacity.fits_within_cap) {
+    process.stderr.write(
+      JSON.stringify({
+        ok: false,
+        error: "insufficient_budget_for_planned_calls",
+        shortfall_usd: capacity.shortfall_usd,
+        calls_dialed: 0,
+        capacity,
+      }) + "\n",
+    );
+    process.exitCode = 2;
+    return;
+  }
+
+  const pgContainer =
+    typeof args["pg-container"] === "string" && args["pg-container"].trim()
+      ? args["pg-container"].trim()
+      : null;
+  const pgDbOpenAi =
+    typeof args["pg-db-openai"] === "string" && args["pg-db-openai"].trim()
+      ? args["pg-db-openai"].trim()
+      : null;
+  const pgDbGemini =
+    typeof args["pg-db-gemini"] === "string" && args["pg-db-gemini"].trim()
+      ? args["pg-db-gemini"].trim()
+      : null;
+  const pgDatabaseByProvider =
+    pgDbOpenAi || pgDbGemini
+      ? {
+          ...(pgDbOpenAi ? { openai_realtime: pgDbOpenAi } : {}),
+          ...(pgDbGemini ? { gemini_live: pgDbGemini } : {}),
+        }
+      : null;
+
+  const bindApiForDatabase = apiBindCmd
+    ? createCommandApiBinder({
+        command: apiBindCmd,
+        cwd: args["repo-root"],
+        mapsDestinationsEnabled,
+        requireLoopback: true,
+      })
+    : null;
+
+  const dbAdapter =
+    dbAdapterOverride ??
+    (pgContainer || !localFakeEndpoints
+      ? createPostgresDbAdapter({
+          pgContainer,
+          pgUser:
+            typeof args["pg-user"] === "string" && args["pg-user"].trim()
+              ? args["pg-user"].trim()
+              : "drts",
+          pgDatabase:
+            typeof args["pg-database"] === "string" &&
+            args["pg-database"].trim()
+              ? args["pg-database"].trim()
+              : "drts",
+          pgHost:
+            typeof args["pg-host"] === "string" && args["pg-host"].trim()
+              ? args["pg-host"].trim()
+              : "127.0.0.1",
+          pgPort:
+            args["pg-port"] !== undefined
+              ? parsePositiveInt(args["pg-port"])
+              : 5432,
+          pgPassword:
+            typeof args["pg-password"] === "string"
+              ? args["pg-password"]
+              : null,
+          pgDatabaseByProvider,
+          bindApiForDatabase,
+        })
+      : {
+          getOrdersSnapshot: () => [],
+          setGlobalKillSwitch: () => {},
+          resetDbState: async () => ({
+            initialDbStateSha256:
+              "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ordersCount: 0,
+          }),
+        });
+
+  const probeAuthHeaders =
+    typeof args["api-probe-auth-header"] === "string" &&
+    args["api-probe-auth-header"].trim()
+      ? { Authorization: args["api-probe-auth-header"].trim() }
+      : {};
+
   let driver = null;
   try {
-    const initialDb = await dbAdapter.resetDbState();
+    const initialDbSha =
+      typeof dbAdapter.captureBaseline === "function"
+        ? dbAdapter.captureBaseline().baselineOrdersSha256
+        : (await dbAdapter.resetDbState()).initialDbStateSha256;
     const timeouts = {
       ...SHARED_COMPARISON_TIMEOUTS,
       call_max_ms: maxCallSeconds * 1000,
@@ -500,17 +660,19 @@ async function main() {
     const condition = buildSameConditionDescriptor({
       candidateSha: actualRepoSha,
       audioPackSha256,
-      initialDbStateSha256: initialDb.initialDbStateSha256,
+      initialDbStateSha256: initialDbSha,
       timeouts,
+      maxResponsesPerCall,
+      mapsDestinationsEnabled,
     });
 
     const googleLedger = ledgerHandle.createGoogleSharedLedger({
       capUsd: effectiveGoogleCap,
     });
-    driver = createLiveVoiceComparisonDriver({
+    const driverOptions = {
       repoRoot: args["repo-root"],
       audioDir: args["audio-dir"],
-      apiBaseUrl: args["api-base-url"],
+      apiBaseUrl: args["api-base-url"] ?? null,
       apiBaseUrlByProvider,
       dbAdapter,
       gcpProject:
@@ -531,7 +693,26 @@ async function main() {
       googleLedger,
       allowRealExternalNetwork: !localFakeEndpoints,
       cleanBuildWorker: args["no-clean-build"] !== true,
-    });
+      mapsDestinationsEnabled,
+    };
+    driver = createDriverOverride
+      ? createDriverOverride(driverOptions)
+      : createLiveVoiceComparisonDriver(driverOptions);
+
+    const verifyApiBinding =
+      typeof dbAdapter.verifyApiDatabaseBinding === "function"
+        ? async ({ provider, resetInfo }) => {
+            const targetApiUrl =
+              resetInfo?.apiBaseUrl ||
+              apiBaseUrlByProvider?.[provider] ||
+              args["api-base-url"];
+            return dbAdapter.verifyApiDatabaseBinding({
+              apiBaseUrl: targetApiUrl,
+              expectedMapsDestinationsEnabled: mapsDestinationsEnabled,
+              authHeaders: probeAuthHeaders,
+            });
+          }
+        : null;
 
     const providerEntries = providers.map((provider) => ({
       provider,
@@ -554,7 +735,7 @@ async function main() {
               ? Math.min(effectiveOpenAiCap, entry.approvedCapUsd)
               : Math.min(effectiveGoogleCap, entry.approvedCapUsd),
           maxCallDurationMs: maxCallSeconds * 1000,
-          ...(maxResponsesPerCall !== undefined ? { maxResponsesPerCall } : {}),
+          maxResponsesPerCall,
           maxCalls: auth.approvedMaxCallsPerProvider,
           openaiSecretVersion:
             entry.provider === "openai_realtime"
@@ -566,21 +747,29 @@ async function main() {
       callDriver: driver,
       resetDbState: (ctx) => dbAdapter.resetDbState(ctx),
       restoreDbState: () => dbAdapter.restoreOriginalState?.(),
+      verifyApiBinding,
       runS7KillSwitch: (ctx) => driver.runS7KillSwitch(ctx),
     });
     writeJsonOutput(args.output, report);
+    return report;
   } finally {
-    await driver?.close();
+    await driver?.close?.();
     await dbAdapter.restoreOriginalState?.();
   }
 }
 
-main().catch((err) => {
-  process.stderr.write(
-    JSON.stringify({
-      ok: false,
-      error: err instanceof Error ? err.message : "cli_failed",
-    }) + "\n",
-  );
-  process.exitCode = 1;
-});
+const isMainModule =
+  typeof process.argv[1] === "string" &&
+  pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+
+if (isMainModule) {
+  runCli().catch((err) => {
+    process.stderr.write(
+      JSON.stringify({
+        ok: false,
+        error: err instanceof Error ? err.message : "cli_failed",
+      }) + "\n",
+    );
+    process.exitCode = 1;
+  });
+}

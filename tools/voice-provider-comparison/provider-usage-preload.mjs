@@ -311,29 +311,77 @@ export function extractGeminiFrameObservations(frame) {
   return observations;
 }
 
-function collectTextCharLength(value) {
-  if (typeof value === "string") return value.length;
-  if (Array.isArray(value)) {
-    let sum = 0;
-    for (const item of value) {
-      sum += collectTextCharLength(item);
+function collectTextCharStats(value) {
+  if (typeof value === "string") {
+    let ascii = 0;
+    let nonAscii = 0;
+    for (let i = 0; i < value.length; i += 1) {
+      if (value.charCodeAt(i) <= 0x7f) ascii += 1;
+      else nonAscii += 1;
     }
-    return sum;
+    return { ascii, nonAscii };
+  }
+  if (Array.isArray(value)) {
+    let ascii = 0;
+    let nonAscii = 0;
+    for (const item of value) {
+      const s = collectTextCharStats(item);
+      ascii += s.ascii;
+      nonAscii += s.nonAscii;
+    }
+    return { ascii, nonAscii };
   }
   if (isPlainObject(value)) {
-    let sum = 0;
+    let ascii = 0;
+    let nonAscii = 0;
     for (const [k, v] of Object.entries(value)) {
       if (k === "data" || k === "audio" || k === "inlineData") continue;
-      sum += collectTextCharLength(v);
+      const s = collectTextCharStats(v);
+      ascii += s.ascii;
+      nonAscii += s.nonAscii;
     }
-    return sum;
+    return { ascii, nonAscii };
   }
-  return 0;
+  return { ascii: 0, nonAscii: 0 };
+}
+
+/**
+ * Conservative upper-bound token estimator for outgoing text frames.
+ * Counts ASCII chars at ceil(ascii/3) tokens and non-ASCII (e.g. CJK) chars
+ * at 2 tokens/char so large Chinese prompts or tool results cannot bypass a
+ * character-length check.
+ */
+export function estimateConservativeTextTokens(value) {
+  const { ascii, nonAscii } = collectTextCharStats(value);
+  return Math.ceil(ascii / 3) + nonAscii * 2;
+}
+
+export function createSessionTokenLimitState() {
+  return {
+    openaiInstructionsTokens: 0,
+    openaiToolsTokens: 0,
+    openaiItemTokensById: new Map(),
+    openaiAnonItemTokens: 0,
+    geminiSystemTokens: 0,
+  };
+}
+
+function totalOpenAiCumulativeTokens(state) {
+  let itemSum = 0;
+  for (const t of state.openaiItemTokensById.values()) {
+    itemSum += t;
+  }
+  return (
+    state.openaiInstructionsTokens +
+    state.openaiToolsTokens +
+    state.openaiAnonItemTokens +
+    itemSum
+  );
 }
 
 /**
  * Wire-enforces outgoing output token ceilings, Gemini context window
- * compression, and conservative input text length limits on BOTH OpenAI
+ * compression, and conservative CUMULATIVE input token limits on BOTH OpenAI
  * Realtime and Gemini Live frames. Returns `{ frame, modified, exceeded }`.
  */
 export function enforceOutgoingFrameTokenLimits(
@@ -341,15 +389,17 @@ export function enforceOutgoingFrameTokenLimits(
   frame,
   {
     openaiMaxOutputTokens = 1_024,
-    openaiMaxInputTextChars = 44_000,
+    openaiMaxInputTokens = 11_000,
     geminiMaxOutputTokens = 1_024,
     geminiMaxContextTokens = 12_000,
-    geminiMaxInputTextChars = 48_000,
+    geminiMaxInputTokens = 12_000,
   } = {},
+  sessionState = null,
 ) {
   if (!isPlainObject(frame)) {
     return { frame, modified: false, exceeded: null };
   }
+  const state = sessionState ?? createSessionTokenLimitState();
   let modified = false;
 
   if (provider === "openai_realtime") {
@@ -366,20 +416,33 @@ export function enforceOutgoingFrameTokenLimits(
         frame.session.max_output_tokens = limit;
         modified = true;
       }
-      if (
-        typeof frame.session.instructions === "string" &&
-        frame.session.instructions.length > openaiMaxInputTextChars
-      ) {
+      const nextInstrTokens =
+        frame.session.instructions !== undefined
+          ? estimateConservativeTextTokens(frame.session.instructions)
+          : state.openaiInstructionsTokens;
+      const nextToolsTokens =
+        frame.session.tools !== undefined
+          ? estimateConservativeTextTokens(frame.session.tools)
+          : state.openaiToolsTokens;
+      const projected =
+        totalOpenAiCumulativeTokens(state) -
+        state.openaiInstructionsTokens -
+        state.openaiToolsTokens +
+        nextInstrTokens +
+        nextToolsTokens;
+      if (projected > openaiMaxInputTokens) {
         return {
           frame,
           modified,
           exceeded: {
             reason: "openai_input_text_ceiling_exceeded",
-            actualChars: frame.session.instructions.length,
-            limitChars: openaiMaxInputTextChars,
+            actualTokens: projected,
+            limitTokens: openaiMaxInputTokens,
           },
         };
       }
+      state.openaiInstructionsTokens = nextInstrTokens;
+      state.openaiToolsTokens = nextToolsTokens;
     } else if (
       frame.type === "response.create" &&
       isPlainObject(frame.response)
@@ -396,22 +459,59 @@ export function enforceOutgoingFrameTokenLimits(
         frame.response.max_output_tokens = limit;
         modified = true;
       }
-    } else if (
-      frame.type === "conversation.item.create" &&
-      isPlainObject(frame.item)
-    ) {
-      const textChars = collectTextCharLength(frame.item);
-      if (textChars > openaiMaxInputTextChars) {
+      const inlineTokens =
+        estimateConservativeTextTokens(frame.response.instructions) +
+        estimateConservativeTextTokens(frame.response.input);
+      const projected = totalOpenAiCumulativeTokens(state) + inlineTokens;
+      if (projected > openaiMaxInputTokens) {
         return {
           frame,
           modified,
           exceeded: {
             reason: "openai_input_text_ceiling_exceeded",
-            actualChars: textChars,
-            limitChars: openaiMaxInputTextChars,
+            actualTokens: projected,
+            inlineTokens,
+            limitTokens: openaiMaxInputTokens,
           },
         };
       }
+    } else if (
+      frame.type === "conversation.item.create" &&
+      isPlainObject(frame.item)
+    ) {
+      const itemTokens = estimateConservativeTextTokens(frame.item);
+      const itemId =
+        typeof frame.item.id === "string" && frame.item.id.length > 0
+          ? frame.item.id
+          : null;
+      const prevTokens =
+        itemId && state.openaiItemTokensById.has(itemId)
+          ? state.openaiItemTokensById.get(itemId)
+          : 0;
+      const projected =
+        totalOpenAiCumulativeTokens(state) - prevTokens + itemTokens;
+      if (projected > openaiMaxInputTokens) {
+        return {
+          frame,
+          modified,
+          exceeded: {
+            reason: "openai_input_text_ceiling_exceeded",
+            actualTokens: projected,
+            itemTokens,
+            limitTokens: openaiMaxInputTokens,
+          },
+        };
+      }
+      if (itemId) {
+        state.openaiItemTokensById.set(itemId, itemTokens);
+      } else {
+        state.openaiAnonItemTokens += itemTokens;
+      }
+    } else if (
+      frame.type === "conversation.item.delete" &&
+      typeof frame.item_id === "string"
+    ) {
+      state.openaiItemTokensById.delete(frame.item_id);
     }
     return { frame, modified, exceeded: null };
   }
@@ -453,33 +553,38 @@ export function enforceOutgoingFrameTokenLimits(
           modified = true;
         }
       }
-      const sysChars = collectTextCharLength(frame.setup.systemInstruction);
-      if (sysChars > geminiMaxInputTextChars) {
+      const sysTokens =
+        estimateConservativeTextTokens(frame.setup.systemInstruction) +
+        estimateConservativeTextTokens(frame.setup.tools);
+      if (sysTokens > geminiMaxInputTokens) {
         return {
           frame,
           modified,
           exceeded: {
             reason: "gemini_input_text_ceiling_exceeded",
-            actualChars: sysChars,
-            limitChars: geminiMaxInputTextChars,
+            actualTokens: sysTokens,
+            limitTokens: geminiMaxInputTokens,
           },
         };
       }
+      state.geminiSystemTokens = sysTokens;
     } else if (
       isPlainObject(frame.clientContent) ||
       isPlainObject(frame.toolResponse)
     ) {
-      const textChars = collectTextCharLength(
+      const frameTokens = estimateConservativeTextTokens(
         frame.clientContent ?? frame.toolResponse,
       );
-      if (textChars > geminiMaxInputTextChars) {
+      const projected = state.geminiSystemTokens + frameTokens;
+      if (projected > geminiMaxInputTokens) {
         return {
           frame,
           modified,
           exceeded: {
             reason: "gemini_input_text_ceiling_exceeded",
-            actualChars: textChars,
-            limitChars: geminiMaxInputTextChars,
+            actualTokens: projected,
+            frameTokens,
+            limitTokens: geminiMaxInputTokens,
           },
         };
       }
@@ -553,6 +658,7 @@ export function installUsageObserverOnTransportFactory({
       let turnReceivedUsage = false;
       let turnHasActivity = false;
       const seenOpenAiResponseIds = new Set();
+      const sessionTokenState = createSessionTokenLimitState();
       activeTransports.add(entry);
 
       const safeReport = (obs) => {
@@ -567,6 +673,9 @@ export function installUsageObserverOnTransportFactory({
       // on BOTH OpenAI Realtime and Gemini Live outgoing frames.
       const configuredOpenAiMaxOut = Number(
         process.env.VOICE_COMPARE_OPENAI_MAX_OUTPUT_TOKENS,
+      );
+      const configuredOpenAiMaxIn = Number(
+        process.env.VOICE_COMPARE_OPENAI_MAX_INPUT_TOKENS,
       );
       const configuredGeminiMaxOut = Number(
         process.env.VOICE_COMPARE_GEMINI_MAX_OUTPUT_TOKENS,
@@ -589,6 +698,11 @@ export function installUsageObserverOnTransportFactory({
                     configuredOpenAiMaxOut > 0
                       ? configuredOpenAiMaxOut
                       : 1_024,
+                  openaiMaxInputTokens:
+                    Number.isSafeInteger(configuredOpenAiMaxIn) &&
+                    configuredOpenAiMaxIn > 0
+                      ? configuredOpenAiMaxIn
+                      : 11_000,
                   geminiMaxOutputTokens:
                     Number.isSafeInteger(configuredGeminiMaxOut) &&
                     configuredGeminiMaxOut > 0
@@ -599,7 +713,13 @@ export function installUsageObserverOnTransportFactory({
                     configuredGeminiMaxCtx > 0
                       ? configuredGeminiMaxCtx
                       : 12_000,
+                  geminiMaxInputTokens:
+                    Number.isSafeInteger(configuredGeminiMaxCtx) &&
+                    configuredGeminiMaxCtx > 0
+                      ? configuredGeminiMaxCtx
+                      : 12_000,
                 },
+                sessionTokenState,
               );
               if (enforced.exceeded) {
                 safeReport({

@@ -272,6 +272,7 @@ export async function runComparisonForProvider({
   resetDbState,
   restoreDbState = null,
   skipFinalRestore = false,
+  verifyApiBinding = null,
   runS7KillSwitch,
   authorization,
   approvedMaxCallsPerProvider = null,
@@ -371,15 +372,34 @@ export async function runComparisonForProvider({
   let hardStopReason = null;
 
   try {
+    if (
+      condition?.max_responses_per_call !== undefined &&
+      costMeter.maxResponsesPerCall !== condition.max_responses_per_call
+    ) {
+      throw new Error(
+        `max_responses_per_call_mismatch:${provider}:expected=${condition.max_responses_per_call}:actual=${costMeter.maxResponsesPerCall}`,
+      );
+    }
+
     const resetInfo = await resetDbState({ provider, modelId });
     if (typeof resetInfo?.restoreOriginalState === "function") {
       restoreFn = resetInfo.restoreOriginalState;
     }
-    if (
-      resetInfo?.apiBaseUrl &&
-      typeof callDriver.setApiBaseUrl === "function"
-    ) {
-      await callDriver.setApiBaseUrl(resetInfo.apiBaseUrl);
+    if (typeof callDriver.setApiBaseUrl === "function") {
+      await callDriver.setApiBaseUrl(resetInfo?.apiBaseUrl ?? null, provider);
+    }
+    if (typeof verifyApiBinding === "function") {
+      const bindingCheck = await verifyApiBinding({
+        provider,
+        modelId,
+        resetInfo,
+        condition,
+      });
+      if (!bindingCheck || bindingCheck.ok !== true) {
+        throw new Error(
+          bindingCheck?.reason || `api_binding_verification_failed:${provider}`,
+        );
+      }
     }
     const observedInitialDbSha = resetInfo?.initialDbStateSha256;
     if (
@@ -632,9 +652,29 @@ export async function runComparisonForProvider({
       });
 
       const obsByScenario = driverResult?.observationsByScenario ?? {};
+      const rawHangupReason =
+        forcedHangupReason ?? endRes.callSummary?.hung_up_reason ?? null;
+      const isToolCutoff =
+        Boolean(forcedHangupReason) ||
+        (typeof rawHangupReason === "string" &&
+          /^(max_responses_per_call_|call_duration_exceeded|budget_|per_call_|hangup_grace_exceeded:|google_budget_)/.test(
+            rawHangupReason,
+          ));
       for (const scenarioId of group.scenario_ids) {
         const rawObs = obsByScenario[scenarioId] ?? {};
-        if (driverError && rawObs.status === undefined) {
+        if (
+          rawObs.status === undefined &&
+          isToolCutoff &&
+          rawObs.completed_before_hangup !== true
+        ) {
+          scenarioResults.push(
+            evaluateScenarioOutcome(scenarioId, {
+              ...rawObs,
+              status: "incomplete",
+              reason: `truncated_by_tool:${rawHangupReason}`,
+            }),
+          );
+        } else if (driverError && rawObs.status === undefined) {
           scenarioResults.push(
             evaluateScenarioOutcome(scenarioId, {
               ...rawObs,
@@ -753,6 +793,8 @@ export async function runComparisonForProvider({
       initialDbStateSha256: observedInitialDbSha,
       timeouts: condition.timeouts,
       judgeVersion: condition.judge_version,
+      maxResponsesPerCall: costMeter.maxResponsesPerCall,
+      mapsDestinationsEnabled: condition.maps_destinations_enabled,
     });
 
     const ordered = SCENARIO_DEFINITIONS.map(
@@ -802,6 +844,7 @@ export async function runSameConditionComparison({
   callDriver,
   resetDbState,
   restoreDbState = null,
+  verifyApiBinding = null,
   runS7KillSwitch,
   googleLedger = null,
   forceHangupGraceMs,
@@ -863,6 +906,7 @@ export async function runSameConditionComparison({
         callDriver,
         resetDbState: wrappedResetDbState,
         skipFinalRestore: true,
+        verifyApiBinding,
         runS7KillSwitch,
         authorization,
         approvedMaxCallsPerProvider: authorization.approvedMaxCallsPerProvider,
