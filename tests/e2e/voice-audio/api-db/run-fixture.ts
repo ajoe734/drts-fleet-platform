@@ -13,17 +13,59 @@ import type { VoiceRecordingEligibilityPolicy } from "../../../../apps/api/src/m
 import { VoicePolicyService } from "../../../../apps/api/src/modules/voice-booking/voice-policy.service";
 import type { VoiceAudioDatabaseRun } from "./postgres-run";
 
+export type VoiceAudioSyntheticRecording = Pick<
+  VoiceRecordingEligibilityPolicy,
+  | "consentEvidenceRef"
+  | "disclosureTextVersion"
+  | "noticeAudio"
+  | "pairedDisclosureAudio"
+> & {
+  /** Optional provider account override (for example, `"spike-endpoint"`). */
+  providerAccountId?: string;
+};
+
+export interface VoiceAudioSeedOptions {
+  /** Override the seeded line binding's provider account (for example, `"spike-endpoint"`). */
+  providerAccountId?: string;
+}
+
 /** Synthetic fixture inputs. API and worker processes own all lifecycle outputs. */
 export async function seedVoiceAudioRun(
   run: VoiceAudioDatabaseRun,
-  syntheticRecording?: Pick<
-    VoiceRecordingEligibilityPolicy,
-    | "consentEvidenceRef"
-    | "disclosureTextVersion"
-    | "noticeAudio"
-    | "pairedDisclosureAudio"
-  >,
+  syntheticRecording?: VoiceAudioSyntheticRecording,
+  options?: VoiceAudioSeedOptions,
 ) {
+  if (
+    syntheticRecording?.providerAccountId !== undefined &&
+    options?.providerAccountId !== undefined &&
+    syntheticRecording.providerAccountId !== options.providerAccountId
+  ) {
+    throw new Error(
+      "Conflicting providerAccountId in voice audio seed options",
+    );
+  }
+  const explicitProvider =
+    options?.providerAccountId ?? syntheticRecording?.providerAccountId;
+  if (
+    explicitProvider !== undefined &&
+    (typeof explicitProvider !== "string" ||
+      explicitProvider.length === 0 ||
+      explicitProvider.trim() !== explicitProvider ||
+      /\s/.test(explicitProvider))
+  ) {
+    throw new Error("Invalid providerAccountId for voice audio fixture");
+  }
+  if (syntheticRecording) {
+    if (
+      typeof syntheticRecording.consentEvidenceRef !== "string" ||
+      syntheticRecording.consentEvidenceRef.trim().length === 0 ||
+      typeof syntheticRecording.disclosureTextVersion !== "string" ||
+      syntheticRecording.disclosureTextVersion.trim().length === 0
+    ) {
+      throw new Error("Incomplete synthetic recording policy");
+    }
+  }
+
   const { database, runId } = run;
   const suffix = runId.replaceAll("-", "");
   const { rows } = await database.query<{ name: string }>(
@@ -43,7 +85,7 @@ export async function seedVoiceAudioRun(
     // The formal late-tool discard audit uses resourceScopeId as its tenant FK.
     scopeId: tenantId,
     brandId: `voice-audio-${suffix}`,
-    providerAccountId: `audio-pbx-${suffix}`,
+    providerAccountId: explicitProvider ?? `audio-pbx-${suffix}`,
     // A synthetic, per-run internal extension (never routed to a trunk).
     dnis: `700${BigInt(`0x${suffix}`).toString(10)}`,
     routeProfileId: randomUUID(),
@@ -135,7 +177,14 @@ export async function seedVoiceAudioRun(
       humanFallback: {},
       recordingPolicy: syntheticRecording
         ? {
-            ...syntheticRecording,
+            consentEvidenceRef: syntheticRecording.consentEvidenceRef,
+            disclosureTextVersion: syntheticRecording.disclosureTextVersion,
+            ...(syntheticRecording.noticeAudio !== undefined && {
+              noticeAudio: syntheticRecording.noticeAudio,
+            }),
+            ...(syntheticRecording.pairedDisclosureAudio !== undefined && {
+              pairedDisclosureAudio: syntheticRecording.pairedDisclosureAudio,
+            }),
             enabled: true,
             effectiveFrom: started,
             expiresAt: expires,
