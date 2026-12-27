@@ -122,6 +122,27 @@ describe("PostgreSQL dispatch scheduler continuity", () => {
     ]);
   }
 
+  async function verifyAttemptRecords(
+    reader: Instance,
+    orderId: string,
+    { attempts }: Awaited<ReturnType<typeof history>>,
+  ) {
+    // A restarted executor loads the JSON records, while the locked
+    // sequence check uses the indexed columns. Both must describe the
+    // same history for each job, including after a redispatch.
+    const context = await reader.repository.loadOrderActionContext({ orderId });
+    expect(context?.dispatchAttempts).toHaveLength(attempts.length);
+    for (const { dispatch_job_id, sequence, outcome } of attempts) {
+      expect(context?.dispatchAttempts).toContainEqual(
+        expect.objectContaining({
+          dispatchJobId: dispatch_job_id,
+          sequence,
+          outcome,
+        }),
+      );
+    }
+  }
+
   async function verifyTimeout(
     reader: Instance,
     { orderId, dispatchJobId }: Job,
@@ -138,6 +159,7 @@ describe("PostgreSQL dispatch scheduler continuity", () => {
     ).toMatchObject([{ dispatchJobId, status: "timed_out" }]);
     const state = await history(orderId);
     expect(state.timeouts).toMatchObject([{ job: dispatchJobId }]);
+    await verifyAttemptRecords(reader, orderId, state);
     expect(state.attempts).toEqual(
       ["candidate_found", ...(offer ? ["assigned"] : []), "timed_out"].map(
         (outcome, i) => ({
@@ -248,6 +270,7 @@ describe("PostgreSQL dispatch scheduler continuity", () => {
     expect(await b.service.runDispatchSchedulerSweep()).toEqual(summary(1));
     expect(await reader.service.runDispatchSchedulerSweep()).toEqual(summary());
     const after = await history(old.orderId);
+    await verifyAttemptRecords(reader, old.orderId, after);
     expect(after.timeouts).toMatchObject([
       ...before.timeouts,
       { job: replacement },
@@ -424,6 +447,7 @@ describe("PostgreSQL dispatch scheduler continuity", () => {
       ),
     ).toMatchObject({ status: "cancelled", assignmentVersion: 1 });
     const state = await history(orderId);
+    await verifyAttemptRecords(reader, orderId, state);
     // The only eligible driver has already had the first offer.
     expect(state.jobs).toMatchObject([{ status: "no_supply" }]);
     expect(state.timeouts).toMatchObject([{ job: first.dispatchJobId }]);
