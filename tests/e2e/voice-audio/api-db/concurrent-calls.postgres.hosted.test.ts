@@ -230,17 +230,14 @@ const pinHashes = (pin: Pin) => ({
   playbackSequence: pin.playbackSequence,
   playbackGeneration: pin.playbackGeneration,
 });
-function reconcilePair(
-  consent: Observation,
-  refusal: Observation,
-  pins: [Pin, Pin],
+function reconcileCalls(
+  calls: { db: Observation; pin: Pin; outcome: "consent" | "refusal" }[],
 ) {
   const candidateSha = "a".repeat(40),
     batchId = "local-postgres",
     clockId = "one-host";
-  const rows = [consent, refusal].map((db, i) => {
-    const n = Number(i === 0),
-      outcome = n ? "consent" : "refusal";
+  const rows = calls.map(({ db, pin, outcome }, i) => {
+    const n = Number(outcome === "consent");
     const h = (kind: string) => hash(kind + i);
     const callId = "pg-" + i;
     const binding = {
@@ -356,7 +353,7 @@ function reconcilePair(
           { type: "ended", status: 200, at_us: 150 + i * 10 },
         ],
         observed: {
-          ...pinHashes(pins[i]!),
+          ...pinHashes(pin),
           ...ids,
           callBindingSha256: binding.callBindingSha256,
           decision: outcome,
@@ -378,11 +375,21 @@ function reconcilePair(
       candidateSha,
       batchId,
       clockId,
-      multiplier: 1,
+      multiplier: calls.length === 3 ? 1.5 : 1,
       calls: rows.map((r) => r.plan),
     },
     rows.map((r) => r.input),
   );
+}
+function reconcilePair(
+  consent: Observation,
+  refusal: Observation,
+  pins: [Pin, Pin],
+) {
+  return reconcileCalls([
+    { db: consent, pin: pins[0], outcome: "consent" },
+    { db: refusal, pin: pins[1], outcome: "refusal" },
+  ]);
 }
 
 async function ordinaryHangup(run: VoiceAudioDatabaseRun, consent: boolean) {
@@ -910,6 +917,18 @@ it.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
           );
           expect(otherOrders).toHaveLength(1);
           expect(otherCommands).toHaveLength(1);
+          const triple = (first: Observation, third: Observation) =>
+            reconcileCalls([
+              { db: first, pin: yes.pin, outcome: "consent" },
+              { db: no.after, pin: no.pin, outcome: "refusal" },
+              { db: third, pin: other.pin, outcome: "consent" },
+            ]);
+          expect(triple(yes.after, other.after)).toMatchObject({
+            target: 3,
+            consent: 2,
+            refusal: 1,
+            livePasses: 0,
+          });
           const wrongOrder = otherOrders[0]!.order_id;
           const wrongCommand = otherCommands[0]!.command_id;
           const substitutions = [
@@ -998,6 +1017,9 @@ it.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
               expect(() =>
                 reconcilePair(reread, no.after, [yes.pin, no.pin]),
               ).toThrow("database_decision_mismatch");
+              expect(() => triple(reread, other.after)).toThrow(
+                "database_decision_mismatch",
+              );
             } finally {
               await yes.db.query(
                 `UPDATE ${table} SET ${column}=$1 WHERE ${key}=$2${selector}`,
@@ -1006,6 +1028,40 @@ it.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
             }
             expect(await yes.snapshot()).toEqual(yes.after);
           }
+          // The actual F5 swap: two independently committed consent intents
+          // point at each other's order, but their bound orders and counters
+          // stay unchanged. Swapping only DB readbacks must reject the triple.
+          await yes.db.query(
+            "UPDATE voice.intent SET target_resource_ref=$1 WHERE intent_id=$2",
+            [wrongOrder, yes.pin.intentId],
+          );
+          await other.db.query(
+            "UPDATE voice.intent SET target_resource_ref=$1 WHERE intent_id=$2",
+            [orderId, other.pin.intentId],
+          );
+          try {
+            const first = await yes.snapshot();
+            const third = await other.snapshot();
+            expect(first.bookingDecision).toBeNull();
+            expect(third.bookingDecision).toBeNull();
+            expect(first.effects).toEqual(yes.after.effects);
+            expect(third.effects).toEqual(other.after.effects);
+            expect(() => triple(first, third)).toThrow(
+              "database_decision_mismatch",
+            );
+          } finally {
+            await yes.db.query(
+              "UPDATE voice.intent SET target_resource_ref=$1 WHERE intent_id=$2",
+              [orderId, yes.pin.intentId],
+            );
+            await other.db.query(
+              "UPDATE voice.intent SET target_resource_ref=$1 WHERE intent_id=$2",
+              [wrongOrder, other.pin.intentId],
+            );
+          }
+          expect(await yes.snapshot()).toEqual(yes.after);
+          expect(await other.snapshot()).toEqual(other.after);
+          expect(triple(yes.after, other.after).livePasses).toBe(0);
         });
         expect(() =>
           reconcilePair(yes.before, no.after, [yes.pin, no.pin]),
