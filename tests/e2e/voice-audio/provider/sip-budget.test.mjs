@@ -5,6 +5,10 @@ import { after, mock, test } from "node:test";
 import { resolve } from "node:path";
 import { loadCaseMap } from "../case-map/case-map.mjs";
 import {
+  TRIGGER_CATALOG_VERSION,
+  loadTriggers,
+} from "../scenario/audio-triggers.mjs";
+import {
   plannedProviderSessionsForCase,
   previewBudgetWithReadonlyProbe as preview,
   reserveRunBudget,
@@ -24,6 +28,7 @@ import {
   inspectSipCase,
   inspectSipCaseDetail,
   providerProtocolLimitForCase,
+  scenarioAudioTriggerStatusForCase,
   sipBudgetSpecSha256,
   summarizeSipSmoke,
   syntheticSipBoundContractForCase,
@@ -663,4 +668,162 @@ test("a provider name outside the pinned profiles never selects the fallback tar
     classifySipCatalog("unsupported").reason,
     "unknown_case_or_provider",
   );
+});
+
+test("scenario audio trigger status distinguishes ready material, missing material, and unwired SIP execution", async () => {
+  const lib = await loadTriggers({ env: {} });
+  const assetShas = new Set(
+    lib.playbackAssets.map((asset) => asset.transcoded.sha256),
+  );
+  const readyIds = new Set([
+    "VA-A01",
+    "VA-A02",
+    "VA-A04",
+    "VA-A05",
+    "VA-R01",
+    "VA-H06",
+    "VA-H07",
+  ]);
+  const expectedMissingRoles = {
+    "VA-R03": [{ role: "main", reason: "clip_missing" }],
+    "VA-R06": [
+      { role: "requestFirst", reason: "clip_missing" },
+      { role: "requestSecond", reason: "clip_missing" },
+    ],
+    "VA-H11": [{ role: "requestCallback", reason: "clip_missing" }],
+    "VA-H09": [{ role: "request", reason: "clip_not_recognisable" }],
+    "VA-R09": [{ role: "request", reason: "clip_not_recognisable" }],
+    "VA-S05": [{ role: "request", reason: "clip_not_recognisable" }],
+    "VA-C07": [
+      { role: "first", reason: "authorization_required" },
+      { role: "followUp", reason: "authorization_required" },
+    ],
+    "VA-G08": [
+      { role: "first", reason: "authorization_required" },
+      { role: "followUp", reason: "authorization_required" },
+    ],
+    "VA-G11": [
+      { role: "first", reason: "authorization_required" },
+      { role: "followUp", reason: "authorization_required" },
+    ],
+  };
+
+  assert.equal(scenarioAudioTriggerStatusForCase("UNKNOWN"), null);
+
+  for (const provider of providers) {
+    assert.equal(
+      inspectSipCaseDetail("UNKNOWN", provider).scenarioAudioTrigger,
+      null,
+    );
+    const report = classifySipCatalog(provider);
+    assert.equal(report.triggerCatalogVersion, TRIGGER_CATALOG_VERSION);
+    assert.match(report.triggerManifestSha256, /^[a-f0-9]{64}$/u);
+    assert.equal(report.counts.scenarioAudioTriggerRequiredCases, 16);
+    assert.equal(report.counts.scenarioAudioTriggerMaterialReadyCases, 7);
+    assert.equal(report.counts.scenarioAudioTriggerMaterialMissingCases, 9);
+    assert.equal(report.counts.scenarioAudioTriggerWiredToSipCases, 0);
+    assert.equal(report.counts.formalEstimableCases, 0);
+    assert.equal(report.counts.reservableCases, 0);
+
+    for (const entry of report.cases) {
+      assert.equal(entry.liveAuthorized, false);
+      assert.equal(entry.livePasses, 0);
+      assert.equal(entry.reservable, false);
+      const status = entry.scenarioAudioTrigger;
+      assert.ok(status, `${provider} ${entry.caseId} missing trigger status`);
+
+      if (readyIds.has(entry.caseId)) {
+        assert.equal(status.required, true);
+        assert.equal(status.transportOnly, false);
+        assert.equal(status.materialReady, true);
+        assert.equal(status.wiredToSipExecution, false);
+        assert.deepEqual(status.missingRoles, []);
+        assert.equal(
+          entry.missingConditions.includes("scenario_audio_trigger_missing"),
+          false,
+          `${provider} ${entry.caseId} must not report missing trigger material`,
+        );
+        assert.equal(
+          entry.missingConditions.includes(
+            "scenario_audio_trigger_not_wired_to_sip",
+          ),
+          true,
+          `${provider} ${entry.caseId} must report unwired SIP execution`,
+        );
+      } else if (Object.hasOwn(expectedMissingRoles, entry.caseId)) {
+        assert.equal(status.required, true);
+        assert.equal(status.transportOnly, false);
+        assert.equal(status.materialReady, false);
+        assert.equal(status.wiredToSipExecution, false);
+        assert.deepEqual(
+          status.missingRoles,
+          expectedMissingRoles[entry.caseId],
+        );
+        assert.equal(
+          entry.missingConditions.includes("scenario_audio_trigger_missing"),
+          true,
+          `${provider} ${entry.caseId} must report missing trigger material`,
+        );
+        assert.equal(
+          entry.missingConditions.includes(
+            "scenario_audio_trigger_not_wired_to_sip",
+          ),
+          true,
+          `${provider} ${entry.caseId} must report unwired SIP execution`,
+        );
+      } else {
+        assert.equal(status.required, false);
+        assert.equal(
+          entry.missingConditions.includes("scenario_audio_trigger_missing"),
+          false,
+        );
+        assert.equal(
+          entry.missingConditions.includes(
+            "scenario_audio_trigger_not_wired_to_sip",
+          ),
+          false,
+        );
+      }
+
+      if (entry.missingConditions.includes("scenario_audio_trigger_missing")) {
+        const plan = await lib.prepare(entry.caseId);
+        const roleReady = (role) =>
+          Boolean(
+            role &&
+            role.recognisable &&
+            role.media?.transcoded_sha256 === role.pcmu_sha256 &&
+            assetShas.has(role.pcmu_sha256),
+          );
+        const allReady =
+          !plan.transport_only &&
+          plan.missing.length === 0 &&
+          plan.turns.every(roleReady) &&
+          (!plan.detour || roleReady(plan.detour));
+        assert.equal(
+          allReady,
+          false,
+          `${provider} ${entry.caseId} is reported missing despite ready trigger plan`,
+        );
+      }
+    }
+
+    // Preserved protocol/SIP-limit refusals on ready trigger cases.
+    const r01 = inspectSipCaseDetail("VA-R01", provider);
+    if (provider === "gemini_live") {
+      assert.equal(
+        r01.classification.reason,
+        "provider_protocol_has_no_arguments_delta",
+      );
+      assert.equal(r01.protocolUnsupported, true);
+    } else {
+      assert.equal(r01.classification.reason, "sip_limits_unverified");
+      assert.equal(r01.protocolUnsupported, false);
+    }
+    for (const id of ["VA-A02", "VA-A04", "VA-A05"]) {
+      const detail = inspectSipCaseDetail(id, provider);
+      assert.equal(detail.classification.reason, "sip_limits_unverified");
+      assert.equal(detail.liveAuthorized, false);
+      assert.equal(detail.reservable, false);
+    }
+  }
 });

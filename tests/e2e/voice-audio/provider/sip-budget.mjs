@@ -40,6 +40,11 @@ import { loadCaseMap } from "../case-map/case-map.mjs";
 import { OBSERVER_ENV, redirectsIn } from "../compose/native-readonly.mjs";
 import { buildSmokePlan } from "../compose/smoke-plan.mjs";
 import {
+  TRIGGER_CATALOG_VERSION,
+  loadTriggers,
+  triggerRows,
+} from "../scenario/audio-triggers.mjs";
+import {
   PINNED_PRICED_PROFILES,
   PRICED_JOB_REGION,
   isPricedProfile,
@@ -355,6 +360,93 @@ const d2CasesSet = new Set(
     .map((row) => row.case_id),
 );
 const providers = new Set(["gemini_live", "openai_realtime"]);
+
+// Load the official SCENARIO audio trigger plan once with an empty env so
+// ambient environment variables can never affect offline classification.
+const triggerManifestSha256 = digestBytes(
+  readFileSync(
+    new URL("../scenario/trigger-audio/manifest.json", import.meta.url),
+  ),
+);
+const triggerLibrary = await loadTriggers({ env: {} });
+const triggerPlaybackAssetShas = new Set(
+  triggerLibrary.playbackAssets.map((asset) => asset.transcoded.sha256),
+);
+const NO_SCENARIO_AUDIO_TRIGGER_STATUS = deepFreeze({
+  required: false,
+  catalogVersion: TRIGGER_CATALOG_VERSION,
+  transportOnly: null,
+  materialReady: null,
+  wiredToSipExecution: null,
+  turnsTotal: 0,
+  readyTurns: 0,
+  detourRequired: false,
+  detourReady: null,
+  missingRoles: [],
+});
+function isTriggerRoleReady(rolePlan) {
+  return Boolean(
+    rolePlan &&
+    rolePlan.recognisable === true &&
+    typeof rolePlan.pcmu_sha256 === "string" &&
+    rolePlan.media?.transcoded_sha256 === rolePlan.pcmu_sha256 &&
+    triggerPlaybackAssetShas.has(rolePlan.pcmu_sha256),
+  );
+}
+const scenarioAudioTriggerStatusByCase = new Map();
+for (const row of triggerRows(caseMap)) {
+  if (row.kind !== "case") continue;
+  const plan = await triggerLibrary.prepare(row.id, { transportOnly: false });
+  const turnsTotal = plan.turns.length;
+  const readyTurns = plan.turns.filter(isTriggerRoleReady).length;
+  const detourRequired = Boolean(plan.detour);
+  const detourReady = plan.detour ? isTriggerRoleReady(plan.detour) : null;
+  const missingRoles = plan.missing.map(({ role, reason }) => ({
+    role,
+    reason,
+  }));
+  const materialReady =
+    !plan.transport_only &&
+    missingRoles.length === 0 &&
+    readyTurns === turnsTotal &&
+    (!detourRequired || detourReady === true);
+  scenarioAudioTriggerStatusByCase.set(
+    row.id,
+    deepFreeze({
+      required: true,
+      catalogVersion: plan.catalog_version,
+      transportOnly: plan.transport_only,
+      materialReady,
+      wiredToSipExecution: false,
+      turnsTotal,
+      readyTurns,
+      detourRequired,
+      detourReady,
+      missingRoles,
+    }),
+  );
+}
+
+export function scenarioAudioTriggerStatusForCase(caseId) {
+  if (!byId.has(caseId)) return null;
+  const status =
+    scenarioAudioTriggerStatusByCase.get(caseId) ??
+    NO_SCENARIO_AUDIO_TRIGGER_STATUS;
+  return {
+    ...status,
+    missingRoles: status.missingRoles.map((entry) => ({ ...entry })),
+  };
+}
+
+function scenarioAudioTriggerConditions(triggerStatus) {
+  if (!triggerStatus?.required) return [];
+  return [
+    ...(!triggerStatus.materialReady ? ["scenario_audio_trigger_missing"] : []),
+    ...(!triggerStatus.wiredToSipExecution
+      ? ["scenario_audio_trigger_not_wired_to_sip"]
+      : []),
+  ];
+}
 
 const refuse = (reason, extra = {}) => ({
   ok: false,
@@ -1710,8 +1802,8 @@ function uniqueStrings(items) {
 
 function missingConditionsForCase(row, provider, reason) {
   const d2Approvals = row.unverified_approvals?.d2 ?? [];
-  const needsTrigger = Boolean(
-    row.prerequisites.d2?.audio_input?.needs_scenario_audio_trigger,
+  const triggerConditions = scenarioAudioTriggerConditions(
+    scenarioAudioTriggerStatusForCase(row.case_id),
   );
   switch (reason) {
     case "outside_d2":
@@ -1720,12 +1812,14 @@ function missingConditionsForCase(row, provider, reason) {
       return uniqueStrings([
         "provider_protocol_has_no_arguments_delta",
         "arguments_delta_provider_profile",
+        ...triggerConditions,
         ...d2Approvals,
       ]);
     case "provider_responses_not_named":
       return uniqueStrings([
         "provider_responses_not_named",
         "r05_gemini_readiness_blocked",
+        ...triggerConditions,
         ...d2Approvals,
       ]);
     case "missing_prepared_quota":
@@ -1733,12 +1827,14 @@ function missingConditionsForCase(row, provider, reason) {
         "prepared_case_max_budget_usd",
         ...(row.prerequisites.geo ? ["prepared_case_geo_quota_usd"] : []),
         "sip_entrypoint_hard_bounds",
+        ...triggerConditions,
         ...d2Approvals,
       ]);
     case "no_independent_boot_budget":
       return uniqueStrings([
         "independent_boot_session_budget",
         "sip_entrypoint_hard_bounds",
+        ...triggerConditions,
         ...d2Approvals,
       ]);
     case "missing_sip_booking_bounds":
@@ -1753,6 +1849,7 @@ function missingConditionsForCase(row, provider, reason) {
         "sip_booking_geo_quota_usd",
         "ari_loopback_not_transferable",
         "single_booking_receipt_steps_2_3",
+        ...triggerConditions,
         ...d2Approvals,
       ]);
     case "missing_session_plan":
@@ -1760,6 +1857,7 @@ function missingConditionsForCase(row, provider, reason) {
         "per_case_provider_session_plan",
         "sip_entrypoint_hard_bounds",
         ...(row.prerequisites.geo ? ["sip_geo_quota_usd"] : []),
+        ...triggerConditions,
         ...d2Approvals,
       ]);
     case "sip_limits_unverified":
@@ -1769,7 +1867,7 @@ function missingConditionsForCase(row, provider, reason) {
           : []),
         "sip_entrypoint_hard_bounds",
         "separate_readonly_probe_approval",
-        ...(needsTrigger ? ["scenario_audio_trigger_missing"] : []),
+        ...triggerConditions,
         ...d2Approvals,
       ]);
     default:
@@ -1846,12 +1944,14 @@ export function inspectSipCaseDetail(caseId, provider) {
       provider,
       protocolUnsupported: false,
       workerMinimumFloor: null,
+      scenarioAudioTrigger: null,
       missingConditions: ["unknown_case_or_provider"],
       referenceBreakdown: null,
     };
   }
   const row = byId.get(caseId);
   const classification = inspectSipCase(caseId, provider);
+  const scenarioAudioTrigger = scenarioAudioTriggerStatusForCase(caseId);
   const missingConditions = missingConditionsForCase(
     row,
     provider,
@@ -1872,6 +1972,7 @@ export function inspectSipCaseDetail(caseId, provider) {
     protocolUnsupported: Boolean(classification.protocolUnsupported),
     smokeOrders: [...row.smoke_orders],
     workerMinimumFloor: workerMinimumFloorForCase(caseId, provider),
+    scenarioAudioTrigger,
     classification,
     missingConditions,
     referenceBreakdown,
@@ -1983,6 +2084,9 @@ export function classifySipCatalog(provider) {
     inspectSipCaseDetail(row.case_id, provider),
   );
   const d2Cases = cases.filter((entry) => entry.d2);
+  const triggerRequiredCases = d2Cases.filter(
+    (entry) => entry.scenarioAudioTrigger?.required,
+  );
   const smoke = summarizeSipSmoke(provider);
   return {
     ok: true,
@@ -1993,6 +2097,8 @@ export function classifySipCatalog(provider) {
     specSha256: sipBudgetSpecSha256,
     pricingSha256,
     fixtureSha256,
+    triggerCatalogVersion: TRIGGER_CATALOG_VERSION,
+    triggerManifestSha256,
     counts: {
       totalCases: cases.length,
       d2Cases: d2Cases.length,
@@ -2002,6 +2108,16 @@ export function classifySipCatalog(provider) {
       ).length,
       protocolUnsupportedCases: d2Cases.filter(
         (entry) => entry.protocolUnsupported,
+      ).length,
+      scenarioAudioTriggerRequiredCases: triggerRequiredCases.length,
+      scenarioAudioTriggerMaterialReadyCases: triggerRequiredCases.filter(
+        (entry) => entry.scenarioAudioTrigger.materialReady,
+      ).length,
+      scenarioAudioTriggerMaterialMissingCases: triggerRequiredCases.filter(
+        (entry) => !entry.scenarioAudioTrigger.materialReady,
+      ).length,
+      scenarioAudioTriggerWiredToSipCases: triggerRequiredCases.filter(
+        (entry) => entry.scenarioAudioTrigger.wiredToSipExecution,
       ).length,
       formalEstimableCases: 0,
       reservableCases: 0,
