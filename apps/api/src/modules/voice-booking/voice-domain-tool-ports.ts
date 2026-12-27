@@ -169,7 +169,7 @@ const prepareTaskKinds = {
 } as const;
 
 const SHORTER_STOP = {
-  how: "改用較短的地點描述或說明",
+  how: "改用較短的地點描述或接送指示",
   next: "resolve_location",
 } as const;
 /** What the caller can shorten when a summary is too long to play. The other
@@ -384,6 +384,21 @@ const NEED_LABELS: Record<string, string> = {
   wheelchair: "輪椅",
   child_seat: "兒童座椅",
 };
+
+const LUGGAGE_SIZES: Record<string, string> = {
+  standard: "標準",
+  oversized: "超規",
+};
+
+/** What the caller asks of the driver, in the form of the notes of a stop, see
+ * newInformation in voice-location.service.ts. The order keeps the original. It
+ * is never shortened: nothing tells which part of it matters. */
+const sayInstructions = (text: string) =>
+  text
+    .split(/[，,。；;\n]+/u)
+    .map((clause) => clause.trim())
+    .filter(Boolean)
+    .join("，");
 
 /** Same code as in the booking SMS, read character by character. A full order
  * id alone can take more than half of the time. */
@@ -772,19 +787,18 @@ const FARE_REFUSAL = {
 
 type FareBasis = "meter" | "other" | "withdrawn";
 
-/** Compares what a summary says about the fare with how the ride is charged now,
- * in both directions. A summary that says nothing was right for another price,
- * or was prepared while the price could not be read. It promises nothing, so
- * only the meter makes it outdated. */
+/** Whether the summary of an immediate ride still holds. A ride that is no longer
+ * sold comes first, whatever the summary says about the fare. After that, what it
+ * says is compared with how the ride is charged now, in both directions. A
+ * summary that says nothing was right for another price, or was prepared while
+ * the price could not be read, so only the meter makes it outdated. */
 function fareRefusal(
   payload: VoiceProposalRecord["payload"],
   basis: FareBasis,
 ) {
-  const saysMeter = payload.fareBasis === "meter";
-  if (saysMeter === (basis === "meter")) return;
-  return FARE_REFUSAL[
-    saysMeter && basis === "withdrawn" ? "withdrawn" : "outdated"
-  ];
+  if (basis === "withdrawn") return FARE_REFUSAL.withdrawn;
+  if ((payload.fareBasis === "meter") !== (basis === "meter"))
+    return FARE_REFUSAL.outdated;
 }
 
 class ConfirmedEffectRejectedError extends Error {
@@ -3379,6 +3393,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       JSON.stringify([generation, trusted.executionRef]),
     );
     const shorten = READBACK_REMEDY[tool];
+    const { passengerInstructions, changes } = details.payload as {
+      passengerInstructions?: string | null;
+      changes?: { passenger_instructions?: string };
+    };
     // The caller would hear silence instead of this summary.
     if (estimateReadbackMs(details.authoritativeReadback) > MAX_READBACK_MS)
       return {
@@ -3391,6 +3409,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             : "請轉人工協助。"),
         data: { reason: "readback_too_long" },
         suggested_next_actions: [
+          // An instruction is shortened in the next call, without a new location.
+          ...((passengerInstructions ?? changes?.passenger_instructions)
+            ? [tool]
+            : []),
           ...(shorten ? [shorten.next] : []),
           "request_handoff",
         ],
@@ -4690,13 +4712,33 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         ? `預約${spokenTime(args.timing.pickup_at)}`
         : timingLabel;
     const needs: readonly string[] = args.required_capabilities ?? [];
-    // A need the caller also gave with a stop is read once, with the needs.
+    const instructions = sayInstructions(args.passenger_instructions ?? "");
+    const repeated = [pickup, dropoff].some(({ notes }) =>
+      notes.some((note) => note.text === instructions),
+    );
+    // A need the caller also gave with a stop is read once, with the needs. An
+    // instruction is read once with its stop, which then keeps all of it.
     const others = (stop: SpokenStop) => ({
       ...stop,
-      notes: stop.notes.filter((note) => !needs.includes(note.text)),
+      notes: stop.notes
+        .filter((note) => !needs.includes(note.text))
+        .map((note) =>
+          note.text === instructions ? { ...note, must: note.text } : note,
+        ),
     });
-    const spokenNeeds = (brief: boolean) =>
-      needs.length ? `，需求 ${sayNeeds(needs, brief)}` : "";
+    const luggageCount = args.luggage_count ?? 0;
+    const luggageSize = args.luggage_size ?? "standard";
+    // Everything below reaches the order, so the caller hears it. No luggage of
+    // the standard size is what an order has when nothing was said about it.
+    const conditions = (brief: boolean) =>
+      [
+        needs.length > 0 && `，需求 ${sayNeeds(needs, brief)}`,
+        (luggageCount > 0 || luggageSize !== "standard") &&
+          `，${LUGGAGE_SIZES[luggageSize]}尺寸行李 ${luggageCount} 件`,
+        instructions && !repeated && `，接送指示：${instructions}`,
+      ]
+        .filter(Boolean)
+        .join("");
     // A replacement has its own two summaries, and its original order may have
     // been charged differently. Only a new booking states its fare here. An
     // unknown fare is left out rather than promised, and checked again before
@@ -4712,8 +4754,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     const authoritativeReadback = fitReadback(
       (say, brief) =>
         brief
-          ? `${briefTiming}，上車 ${say(others(pickup))}，下車 ${say(others(dropoff))}，乘客 ${args.passenger_count} 位${spokenNeeds(brief)}${fare}。`
-          : `請確認本次${timingLabel}：上車地點 ${say(others(pickup))}，下車地點 ${say(others(dropoff))}，乘客 ${args.passenger_count} 位${spokenNeeds(brief)}${fare}。`,
+          ? `${briefTiming}，上車 ${say(others(pickup))}，下車 ${say(others(dropoff))}，乘客 ${args.passenger_count} 位${conditions(brief)}${fare}。`
+          : `請確認本次${timingLabel}：上車地點 ${say(others(pickup))}，下車地點 ${say(others(dropoff))}，乘客 ${args.passenger_count} 位${conditions(brief)}${fare}。`,
       { full: "如果資料正確請告訴我確認。", brief: "請問正確嗎？" },
     );
 
@@ -4728,8 +4770,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       dropoffLocation: dropoffLoc,
       timing: args.timing,
       passengerCount: args.passenger_count,
-      luggageCount: args.luggage_count ?? 0,
-      luggageSize: args.luggage_size ?? "standard",
+      luggageCount,
+      luggageSize,
       requiredCapabilities: args.required_capabilities ?? [],
       productPreference: args.product_preference ?? "ordinary_taxi",
       passengerInstructions: args.passenger_instructions ?? null,
@@ -5790,12 +5832,16 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     if (args.changes.dropoff_location_ref) {
       diffDescriptions.push("更新下車地點");
     }
+    if (args.changes.passenger_instructions !== undefined) {
+      diffDescriptions.push("更新接送指示");
+    }
     const {
       timing,
       passenger_count,
       luggage_count,
       luggage_size,
       required_capabilities,
+      passenger_instructions,
     } = args.changes;
     const pickup = updatedPickup && spokenStop(updatedPickup, "新的上車點");
     const dropoff = updatedDropoff && spokenStop(updatedDropoff, "新的下車點");
@@ -5813,7 +5859,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             `${label("乘客人數", "人數")}${passenger_count} 位`,
           luggage_count !== undefined &&
             `${label("行李數", "行李")}${luggage_count} 件`,
-          luggage_size && label("行李尺寸", "行李尺寸") + luggage_size,
+          luggage_size &&
+            label("行李尺寸", "行李尺寸") + LUGGAGE_SIZES[luggage_size],
           required_capabilities &&
             label("特殊需求", "需求") +
               (sayNeeds(required_capabilities, brief) || "無"),
@@ -5821,6 +5868,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             ? label("上車地點", "上車") + say(pickup)
             : args.changes.pickup_point_ref && "更新上車點",
           dropoff && label("下車地點", "下車") + say(dropoff),
+          passenger_instructions !== undefined &&
+            label("接送指示", "接送指示") +
+              (sayInstructions(passenger_instructions) || "無"),
         ];
         return `${brief ? "" : "請確認"}修改訂單 ${code}：${changes.filter(Boolean).join("、")}。`;
       },
@@ -7303,10 +7353,11 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             message: "原單已取消，新方案資格已變動，未建立新單。請協助追蹤。",
           };
         }
-        // The meter was promised for a product that is no longer sold. Only the
-        // catalog and the scope say so, never a failed read, which is thrown.
+        // The immediate ride is no longer sold, whatever its summary says about
+        // the fare. Only the catalog and the scope say so, never a failed read,
+        // which is thrown.
         if (
-          metered &&
+          checksFare &&
           err instanceof ApiRequestError &&
           (err.code === "VOICE_PRODUCT_HANDOFF_REQUIRED" ||
             err.code === "MULTI_TAXI_SERVICE_PRODUCT_NOT_ALLOWED")

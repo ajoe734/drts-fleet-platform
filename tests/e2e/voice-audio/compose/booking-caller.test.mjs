@@ -811,6 +811,45 @@ for (const [name, options, reason] of [
     assert.equal(pins, 0);
   });
 
+// The API reads these conditions, and the B01 caller asked for none of them.
+for (const [name, over, said] of [
+  [
+    "an instruction for the driver",
+    { passenger_instructions: "請只停在北門，南門施工禁止停車" },
+    "，接送指示：請只停在北門，南門施工禁止停車",
+  ],
+  [
+    "luggage",
+    { luggage_count: 2, luggage_size: "standard" },
+    "，標準尺寸行李 2 件",
+  ],
+])
+  test("formal proposal with " + name + " is never confirmed", async (t) => {
+    const { result, payload, readback } = await prepare(null, null, { over });
+    assert.equal(result.outcome, "ok");
+    assert.ok(readback.includes("乘客 1 位" + said + rate));
+    const wrong = await answerTo(t, { payload, readback });
+    assert.equal(wrong.row.reason, "wrong_booking");
+    assert.equal(wrong.pins, 0);
+
+    // The words alone are enough to stop the caller.
+    const plain = await prepare(null, null);
+    const heard = await answerTo(t, { payload: plain.payload, readback });
+    assert.equal(heard.row.reason, "readback_conditions");
+    assert.equal(heard.pins, 0);
+  });
+
+test("a B01 proposal that states no luggage is the usual one", async (t) => {
+  const { payload, readback } = await prepare(null, null, {
+    over: { luggage_count: 0, luggage_size: "standard" },
+  });
+  assert.equal(readback, (await prepare(null, null)).readback);
+  const { row, pins } = await answerTo(t, { payload, readback });
+  assert.equal(row.status, "would_play");
+  assert.equal(row.branch, "confirm");
+  assert.equal(pins, 1);
+});
+
 test("a trip that cannot be read in time gives the caller nothing to answer", async () => {
   const { LONG } = productSource(suite + "fixture.ts");
   const { result, payload, readback } = await prepare(null, null, {

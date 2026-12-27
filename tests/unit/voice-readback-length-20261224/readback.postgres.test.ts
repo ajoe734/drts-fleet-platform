@@ -97,12 +97,13 @@ describe.skipIf(!connectionString)(
     const sellTaxis = async (active: boolean) => {
       await admin().updateServiceProduct(realtimeId, { active });
     };
-    const allowTaxis = async (active: boolean) => {
+    const allowTaxis = async (active: boolean, effectiveUntil?: string) => {
       await admin().upsertRuntimeProfilePolicy({
         runtimeProfileCode: "ordinary_taxi",
         serviceProductCode: "taxi_realtime",
         active,
         effectiveFrom: "2026-01-01T00:00:00.000Z",
+        effectiveUntil: effectiveUntil ?? null,
       });
     };
 
@@ -615,6 +616,41 @@ describe.skipIf(!connectionString)(
       });
       expect((await c.counts()).orders).toBe(0);
     }
+    /** The request behind a summary, with the results stored for it. */
+    const requestOf = async (proposalRef: string) =>
+      (
+        await h.read().query(
+          `SELECT i.status, (SELECT jsonb_agg(e.public_projection)
+              FROM voice.application_event e
+             WHERE e.voice_session_id = i.voice_session_id
+               AND e.operation_ref = i.operation_ref) AS events
+             FROM voice.intent i JOIN voice.proposal p USING (intent_id)
+            WHERE p.proposal_ref = $1`,
+          [proposalRef],
+        )
+      ).rows;
+    /** The answer found that the ride is no longer sold: a person takes over,
+     * the failure is kept and the summary cannot be used again. */
+    async function expectNotSold(
+      { c, id, proposalRef }: { c: Call; id: string; proposalRef: string },
+      done: unknown,
+    ) {
+      const failure = {
+        effect: "create_booking",
+        error_code: "CAPABILITY_UNAVAILABLE",
+        receipt_status: "failed",
+      };
+      expect(done).toMatchObject({
+        outcome: "rejected",
+        ...NOT_SOLD,
+        data: failure,
+      });
+      expect(await stateOf(c, id)).toEqual(RETIRED);
+      expect(await requestOf(proposalRef)).toMatchObject([
+        { status: "failed", events: [failure] },
+      ]);
+      await expectUnusable(c, proposalRef);
+    }
     /** Without the media worker, which remembers what the API refused. */
     const presentCall = (proposal_ref: string) => ({
       name: "present_confirmation" as const,
@@ -652,36 +688,20 @@ describe.skipIf(!connectionString)(
     it.each(ENDS)(
       "retires a played promise at the answer after %s",
       async (_, end, offer) => {
-        const { c, id, proposalRef, task } = await hearMeter();
+        const ride = await hearMeter();
+        const { c, id, proposalRef, task } = ride;
         await end();
-        const failed = offer === NOT_SOLD;
-        const failure = {
-          effect: "create_booking",
-          error_code: "CAPABILITY_UNAVAILABLE",
-          receipt_status: "failed",
-        };
-        expect(await c.answer(proposalRef, id, "confirm")).toMatchObject({
+        const done = await c.answer(proposalRef, id, "confirm");
+        if (offer === NOT_SOLD) return expectNotSold(ride, done);
+        expect(done).toMatchObject({
           outcome: "rejected",
           ...offer,
-          data: failed
-            ? failure
-            : { revalidation_required: true, task_ref: task },
+          data: { revalidation_required: true, task_ref: task },
         });
         expect(await stateOf(c, id)).toEqual(RETIRED);
         // The request itself has failed only when the taxi is no longer sold.
-        const { rows } = await h.read().query(
-          `SELECT i.status, (SELECT jsonb_agg(e.public_projection)
-              FROM voice.application_event e
-             WHERE e.voice_session_id = i.voice_session_id
-               AND e.operation_ref = i.operation_ref) AS events
-             FROM voice.intent i JOIN voice.proposal p USING (intent_id)
-            WHERE p.proposal_ref = $1`,
-          [proposalRef],
-        );
-        expect(rows).toMatchObject([
-          failed
-            ? { status: "failed", events: [failure] }
-            : { status: expect.not.stringMatching("failed"), events: null },
+        expect(await requestOf(proposalRef)).toMatchObject([
+          { status: expect.not.stringMatching("failed"), events: null },
         ]);
         await expectUnusable(c, proposalRef);
       },
@@ -839,6 +859,138 @@ describe.skipIf(!connectionString)(
       expect((await ride.c.counts()).orders).toBe(1);
     });
 
+    /** The policy is valid when the confirmation first checks it, and has ended
+     * at the last check before the order. Only the clock moves in between. */
+    async function answerAsPolicyEnds(ride: {
+      c: Call;
+      id: string;
+      proposalRef: string;
+    }) {
+      await allowTaxis(true, new Date(Date.now() + 30_000).toISOString());
+      const checks = vi.spyOn(
+        live.service,
+        "assertRuntimeProfileServiceProductActive",
+      );
+      const now = Date.now.bind(Date);
+      let late = 0;
+      const clock = vi
+        .spyOn(Date, "now")
+        .mockImplementation(() => now() + late);
+      afterQualification(async () => {
+        late = 31_000;
+      });
+      try {
+        const done = await ride.c.answer(ride.proposalRef, ride.id, "confirm");
+        expect(checks.mock.results.map(({ type }) => type)).toEqual([
+          "return",
+          "throw",
+        ]);
+        return done;
+      } finally {
+        clock.mockRestore();
+        checks.mockRestore();
+      }
+    }
+
+    it("does not keep a promise whose policy ends during the answer", async () => {
+      const ride = await hearMeter();
+      await expectNotSold(ride, await answerAsPolicyEnds(ride));
+    });
+
+    /** The price that the summary was right for stays, or the meter replaces
+     * it. In both cases the ride is then no longer sold at all. */
+    describe.each([
+      ["stays", "fixed_fare"],
+      ["becomes the meter", "meter"],
+    ] as const)(
+      "a summary without the fare, and the price %s",
+      (_, nextMode) => {
+        const SWITCHED_OFF: [string, () => Promise<unknown>][] = [
+          ["policy", () => allowTaxis(false)],
+          ["product", () => sellTaxis(false)],
+        ];
+        async function hearSilent() {
+          const ride = await prepareSilent("another price");
+          return { ...ride, ...(await present(ride.c, ride.prepared)) };
+        }
+
+        it.each(SWITCHED_OFF)(
+          "is not played without a %s",
+          async (_what, end) => {
+            const { c, proposalRef, task } =
+              await prepareSilent("another price");
+            await sellTaxisBy(nextMode);
+            await end();
+            expect(await c.direct(presentCall(proposalRef))).toMatchObject({
+              outcome: "rejected",
+              ...NOT_SOLD,
+              data: { revalidation_required: true, task_ref: task },
+            });
+            expect(await confirmations(c)).toBe(0);
+            expect(await proposalStatus(proposalRef)).toBe("invalidated");
+            await expectUnusable(c, proposalRef);
+          },
+        );
+
+        it.each(SWITCHED_OFF)(
+          "is refused at the answer without a %s",
+          async (_what, end) => {
+            const ride = await hearSilent();
+            await sellTaxisBy(nextMode);
+            await end();
+            await expectNotSold(
+              ride,
+              await ride.c.answer(ride.proposalRef, ride.id, "confirm"),
+            );
+          },
+        );
+
+        it.each(SWITCHED_OFF)(
+          "is not repeated without a %s",
+          async (_what, end) => {
+            const { c, id, proposalRef } = await hearSilent();
+            await sellTaxisBy(nextMode);
+            await end();
+            expect(await c.direct(presentCall(proposalRef))).toMatchObject({
+              outcome: "rejected",
+              ...NOT_SOLD,
+            });
+            expect(await stateOf(c, id)).toEqual(RETIRED);
+            await expectUnusable(c, proposalRef);
+          },
+        );
+
+        it("is refused when the policy ends during the answer", async () => {
+          const ride = await hearSilent();
+          await sellTaxisBy(nextMode);
+          await expectNotSold(ride, await answerAsPolicyEnds(ride));
+        });
+      },
+    );
+
+    it("keeps the question open when the last check cannot be read", async () => {
+      const { c, prepared, proposalRef } = await prepareSilent("another price");
+      const { id } = await present(c, prepared);
+      afterQualification(async () => {
+        unreadable();
+      });
+      const done = await c
+        .answer(proposalRef, id, "confirm")
+        .catch((error: Error) => ({ outcome: error.message }));
+      expect(done.outcome).not.toBe("ok");
+      expect((await c.counts()).orders).toBe(0);
+      expect(await stateOf(c, id)).toEqual({
+        proposal: "awaiting_confirmation",
+        confirmation: "awaiting_answer",
+        session: "awaiting_answer",
+        slot: id,
+      });
+      const again = await present(c, prepared);
+      const made = await c.answer(proposalRef, again.id, "confirm");
+      expect(made.outcome, JSON.stringify(made)).toBe("ok");
+      expect((await c.counts()).orders).toBe(1);
+    });
+
     it("leaves the question that is open for another request", async () => {
       const c = await h.startCall();
       const other = await c.tool({
@@ -921,6 +1073,138 @@ describe.skipIf(!connectionString)(
       expect(made.outcome, JSON.stringify(made)).toBe("ok");
       expect((await c.counts()).orders).toBe(1);
     });
+
+    /** What the caller asks for next to the stops. It reaches the order and the
+     * driver, so the caller must hear it. */
+    const NORTH = "請只停在北門，南門施工禁止停車";
+    const BAGS = { luggage_count: 2, luggage_size: "standard" } as const;
+    const B01_STOPS = `上車地點 ${B01.pickup}，下車地點 ${B01.dropoff}`;
+    async function prepareB01(
+      over: Partial<Parameters<Call["book"]>[2]> = {},
+      clues?: VoiceLocationClues,
+    ) {
+      const c = await h.startCall();
+      const pickup = await stop(c, "pickup", clues, B01.pickup);
+      const dropoff = await stop(c, "dropoff", undefined, B01.dropoff);
+      return { c, prepared: await c.book(pickup.ref, dropoff.ref, over) };
+    }
+
+    it.each([
+      [
+        "an instruction",
+        { passenger_instructions: NORTH },
+        `，接送指示：${NORTH}`,
+        { notes: NORTH, luggageCount: 0 },
+      ],
+      [
+        "luggage",
+        BAGS,
+        "，標準尺寸行李 2 件",
+        { notes: null, luggageCount: 2 },
+      ],
+    ] as const)(
+      "books a ride with %s that the caller heard",
+      async (_, over, said, saved) => {
+        const refused = await prepareB01(over);
+        const first = await present(refused.c, refused.prepared);
+        expect(first.heard).toBe(
+          `請確認本次即時叫車：${B01_STOPS}，乘客 1 位${said}${FARE}如果資料正確請告訴我確認。`,
+        );
+        await refused.c.answer(first.proposalRef, first.id, "reject");
+        expect((await refused.c.counts()).orders).toBe(0);
+
+        const { c, prepared } = await prepareB01(over);
+        const { heard, proposalRef, id } = await present(c, prepared);
+        expect(heard).toBe(first.heard);
+        const made = await c.answer(proposalRef, id, "confirm");
+        expect(made.outcome, JSON.stringify(made)).toBe("ok");
+        expect(await order(c)).toMatchObject({
+          ...saved,
+          bookingRequirements: {
+            luggageCount: saved.luggageCount,
+            luggageSize: "standard",
+          },
+        });
+      },
+    );
+
+    it("reads an instruction that differs from what was said with the stop", async () => {
+      const { c, prepared } = await prepareB01(
+        { passenger_instructions: NORTH, ...BAGS },
+        { entrance_description: "請在南門等我" },
+      );
+      const { heard, proposalRef, id } = await present(c, prepared);
+      expect(heard).toBe(
+        `即時叫車，上車 ${B01.pickup}（乘客描述：請在南門等我），下車 ${B01.dropoff}，乘客 1 位，標準尺寸行李 2 件，接送指示：${NORTH}${FARE}請問正確嗎？`,
+      );
+      const made = await c.answer(proposalRef, id, "confirm");
+      expect(made.outcome, JSON.stringify(made)).toBe("ok");
+      const saved = await order(c);
+      expect(saved.pickup.address).toContain("請在南門等我");
+      expect(saved).toMatchObject({
+        notes: NORTH,
+        bookingRequirements: { luggageCount: 2, luggageSize: "standard" },
+      });
+    });
+
+    it("stores no order when the instruction does not fit as well", async () => {
+      const clues = {
+        entrance_description:
+          "我在醫院旁邊那家很大的便利商店等你，請到右邊的超商門口接我上車",
+      };
+      const { c, prepared } = await prepareB01(
+        { passenger_instructions: NORTH, ...BAGS },
+        clues,
+      );
+      expect(prepared).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "readback_too_long" },
+        suggested_next_actions: [
+          "prepare_booking",
+          "resolve_location",
+          "request_handoff",
+        ],
+      });
+      expect(await c.counts()).toEqual({ orders: 0, proposals: 0 });
+      expect(await confirmations(c)).toBe(0);
+
+      // Without them the same stop still fits, as it did before.
+      const plain = await prepareB01({}, clues);
+      const { heard } = await present(plain.c, plain.prepared);
+      expect(heard).toContain(clues.entrance_description);
+      expect(heard).not.toMatch(/接送指示|行李/u);
+    });
+
+    it.each(["confirm", "reject"] as const)(
+      "changes the instruction only as the caller heard it (%s)",
+      async (decision) => {
+        const { c, prepared } = await prepareB01();
+        const first = await present(c, prepared);
+        const made = await c.answer(first.proposalRef, first.id, "confirm");
+        expect(made.outcome, JSON.stringify(made)).toBe("ok");
+        const bookingRef = String(made.data.booking_ref);
+        const changed = await c.tool({
+          name: "prepare_booking_change",
+          args: {
+            booking_ref: bookingRef,
+            changes: { passenger_instructions: NORTH },
+          },
+        });
+        expect(changed.outcome, JSON.stringify(changed)).toBe("ok");
+        expect(changed.data.diff_summary).toBe("更新接送指示");
+        const { heard, proposalRef, id } = await present(c, changed);
+        const code = bookingRef.replace(/[^\da-z]/gi, "").slice(-8);
+        expect(heard).toBe(
+          `請確認修改訂單 ${code.toUpperCase().split("").join(" ")}：接送指示改為 ${NORTH}。確認後才會送出變更。`,
+        );
+        const done = await c.answer(proposalRef, id, decision);
+        if (decision === "confirm")
+          expect(done.outcome, JSON.stringify(done)).toBe("ok");
+        expect((await order(c)).notes).toBe(
+          decision === "confirm" ? NORTH : null,
+        );
+      },
+    );
 
     it("stores no order for a description that cannot be read whole", async () => {
       for (const said of [

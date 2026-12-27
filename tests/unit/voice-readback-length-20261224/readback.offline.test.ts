@@ -799,6 +799,191 @@ describe("changing a booking", () => {
   });
 });
 
+/** The order keeps these next to the stops, and the driver acts on them. */
+describe("what the caller asks for next to the stops is always read", () => {
+  const NORTH = "請只停在北門，南門施工禁止停車";
+  const said = (conditions: string) =>
+    PLAIN.replace(`1 位${FARE}`, `1 位${conditions}${FARE}`);
+
+  it.each<[string, Record<string, unknown>, string]>([
+    [
+      "an instruction",
+      { passenger_instructions: NORTH },
+      `，接送指示：${NORTH}`,
+    ],
+    [
+      "an instruction of two sentences",
+      { passenger_instructions: "請只停在北門。\n南門施工；禁止停車。" },
+      "，接送指示：請只停在北門，南門施工，禁止停車",
+    ],
+    ["a number of bags", { luggage_count: 2 }, "，標準尺寸行李 2 件"],
+    [
+      "bags of the standard size",
+      { luggage_count: 2, luggage_size: "standard" },
+      "，標準尺寸行李 2 件",
+    ],
+    [
+      "oversized bags",
+      { luggage_count: 1, luggage_size: "oversized" },
+      "，超規尺寸行李 1 件",
+    ],
+    [
+      // The order would say this too, so the caller can correct it.
+      "a size without a number",
+      { luggage_size: "oversized" },
+      "，超規尺寸行李 0 件",
+    ],
+    ["no bags", { luggage_count: 0, luggage_size: "standard" }, ""],
+    [
+      "all of them with a need",
+      {
+        required_capabilities: ["wheelchair"],
+        luggage_count: 2,
+        passenger_instructions: "請停北門",
+      },
+      "，需求 wheelchair，標準尺寸行李 2 件，接送指示：請停北門",
+    ],
+  ])("%s", async (_, over, conditions) => {
+    const { readback, proposals } = await book(trip(), over);
+    expect(readback).toBe(said(conditions));
+    expect(proposals).toHaveLength(1);
+    // The order gets the original words.
+    expect(proposals[0]!.payload).toMatchObject({
+      luggageCount: over.luggage_count ?? 0,
+      luggageSize: over.luggage_size ?? "standard",
+      passengerInstructions: over.passenger_instructions ?? null,
+    });
+  });
+
+  it("holds in every wording, or the trip is not offered", async () => {
+    const outcomes = { full: 0, brief: 0, refused: 0 };
+    const luggage = { luggage_count: 2, luggage_size: "oversized" };
+    for (const when of [{}, SCHEDULED])
+      for (const note of [
+        undefined,
+        "請在南門等我",
+        LOOKS,
+        "我在醫院旁邊那家很大的便利商店等你，請到右邊的超商門口接我上車",
+      ])
+        for (const bags of [{}, luggage])
+          for (const passenger_instructions of [
+            undefined,
+            NORTH,
+            `${NORTH}，請司機到了以後先打電話給我，再繞到後面的巷子裡接我`,
+          ]) {
+            const { result, readback, proposals } = await book(
+              trip(note ? { entrance_description: note } : undefined),
+              {
+                ...when,
+                ...bags,
+                ...(passenger_instructions ? { passenger_instructions } : {}),
+              },
+            );
+            const spoken = "timing" in when ? "" : FARE;
+            const conditions = `乘客 1 位${"luggage_count" in bags ? "，超規尺寸行李 2 件" : ""}${passenger_instructions ? `，接送指示：${passenger_instructions}` : ""}${spoken}。`;
+            const stop = `${PICKUP}${note && note !== LOOKS ? `（乘客描述：${note}）` : ""}`;
+            if (result.outcome === "ok") {
+              expect(estimateReadbackMs(readback)).toBeLessThanOrEqual(
+                MAX_READBACK_MS,
+              );
+              expect(readback).toContain(conditions);
+              expect(readback).toContain(stop);
+              outcomes[readback.startsWith("請確認") ? "full" : "brief"]++;
+              continue;
+            }
+            const brief = `${"timing" in when ? "預約12月25日上午9點30分" : "即時叫車"}，上車 ${stop}，下車 ${DROPOFF}，${conditions}${note === LOOKS ? "其他描述會交給司機。" : ""}請問正確嗎？`;
+            expect(estimateReadbackMs(brief)).toBeGreaterThan(MAX_READBACK_MS);
+            expect(result).toMatchObject({
+              outcome: "needs_input",
+              data: { reason: "readback_too_long" },
+            });
+            expect(proposals).toHaveLength(0);
+            outcomes.refused++;
+          }
+    // Every wording occurs, so none of the checks above is empty.
+    expect(Math.min(...Object.values(outcomes))).toBeGreaterThan(4);
+  });
+
+  it("asks for a shorter instruction, which needs no new location", async () => {
+    const over = { passenger_instructions: LONG.pickup };
+    const { result, proposals } = await book(trip(), over);
+    expect(voiceToolExecutionResultSchema.parse(result)).toMatchObject({
+      outcome: "needs_input",
+      data: { reason: "readback_too_long" },
+      suggested_next_actions: [
+        "prepare_booking",
+        "resolve_location",
+        "request_handoff",
+      ],
+    });
+    expect(result.error_message).toContain("較短的地點描述或接送指示");
+    expect(proposals).toHaveLength(0);
+  });
+
+  it("reads the same words once, and all of them", async () => {
+    // How the passenger looks may be left out of a stop, not of a request.
+    const looks = "乘客穿深紅色外套和黑色長褲，戴白色帽子";
+    const stops = trip(
+      { entrance_description: looks },
+      { entrance_description: LOOKS },
+    );
+    const without = await book(stops);
+    expect(without.readback).not.toContain(looks);
+    const { readback } = await book(stops, {
+      passenger_instructions: `${looks}。`,
+    });
+    expect(readback.split(looks)).toHaveLength(2);
+    expect(readback).toContain(`${PICKUP}（乘客描述：${looks}）`);
+    expect(readback).not.toContain("接送指示");
+
+    const other = await book(trip({ entrance_description: "請在南門等我" }), {
+      passenger_instructions: NORTH,
+    });
+    expect(other.readback).toContain(`${PICKUP}（乘客描述：請在南門等我）`);
+    expect(other.readback).toContain(`，接送指示：${NORTH}`);
+  });
+
+  const changeOnly = async (changes: Record<string, unknown>) => {
+    const { tool, proposals } = startCall(trip());
+    const result = await tool({
+      name: "prepare_booking_change",
+      args: { booking_ref: ORDER_ID, changes },
+    });
+    return { result, proposals };
+  };
+
+  it("names the new instruction of a changed booking", async () => {
+    const { result } = await changeOnly({ passenger_instructions: NORTH });
+    expect(result.data).toMatchObject({
+      authoritative_readback: `請確認修改訂單 8 F 7 A 1 2 3 4：接送指示改為 ${NORTH}。確認後才會送出變更。`,
+      diff_summary: "更新接送指示",
+    });
+
+    const long = await changeOnly({
+      passenger_instructions: LONG.pickup + LONG.dropoff,
+    });
+    expect(long.result).toMatchObject({
+      outcome: "needs_input",
+      data: { reason: "readback_too_long" },
+      suggested_next_actions: [
+        "prepare_booking_change",
+        "resolve_location",
+        "request_handoff",
+      ],
+    });
+    expect(long.proposals).toHaveLength(0);
+  });
+
+  it("names the new instruction together with a new stop", async () => {
+    const result = await change(trip({ entrance_description: LOOKS }), {
+      passenger_instructions: NORTH,
+    });
+    expect(result.data.authoritative_readback).toMatch(
+      new RegExp(`接送指示改為 ${NORTH}。`, "u"),
+    );
+  });
+});
+
 describe("the length estimate", () => {
   /** Recorded by the owner of the paid run with espeak-ng at 155: the same
    * trip with different notes. See the README for the source. */

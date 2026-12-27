@@ -118,7 +118,8 @@ const row = await caller.reply();
 在即時一般計程車的覆誦說「預估費率依跳表計費」（VCS-JOURNEYQA-001-DEV-10）。
 [離線提案](../../../unit/voice-readback-length-20261224/offline-call.ts)接正式產品目錄，正例直接使用
 API 回傳的整句，測試不補字。目錄不是只按表計費、預約或其他產品時，覆誦不提費率，
-確認會被 `missing_rate` 或 `wrong_booking` 擋下。漏費率負例由測試從正式覆誦刪去該句。比對只接受本案
+確認會被 `missing_rate` 或 `wrong_booking` 擋下。
+提案另有接送指示或行李時，API 會在費率之前唸出，本案沒有要求這些條件，所以同樣擋下。漏費率負例由測試從正式覆誦刪去該句。比對只接受本案
 即時、一位、一般計程車、無額外行李或需求及已知地點與計費用語。
 依 [VoiceLocationService](../../../../apps/api/src/modules/geo/voice-location.service.ts)
 分別核對 placeId、normalizedAddress、司機地址和 pickupPlan 的乘客描述與覆誦附註。
