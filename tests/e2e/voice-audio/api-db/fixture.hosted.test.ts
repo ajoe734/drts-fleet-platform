@@ -2280,13 +2280,17 @@ async function verifySpikeEndpointRecordingDispatch(
       inbound: Buffer.alloc(endMs * 16, 1),
       outbound: Buffer.alloc(endMs * 16, 2),
     });
-  } finally {
+  } catch (error) {
     recorder.close();
+    throw error;
   }
 
-  const finalized = await runner.runOnce({
-    supportedTypes: ["finalize_recording"],
-  });
+  // Keep the in-memory store until the Worker has read every version back.
+  const finalized = await runner
+    .runOnce({
+      supportedTypes: ["finalize_recording"],
+    })
+    .finally(() => recorder.close());
   expect(finalized).toMatchObject({
     workType: "finalize_recording",
     success: true,
