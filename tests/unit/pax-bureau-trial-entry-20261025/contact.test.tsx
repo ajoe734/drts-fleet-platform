@@ -50,13 +50,13 @@ function fixture() {
     termsVersion: "review-terms-v1",
     privacyVersion: "review-privacy-v1",
   };
-  const contact = vi.fn((_: unknown) =>
+  const contact = vi.fn<(command: unknown) => Response>(() =>
     Response.json(
       { data: { success: true, challenge: "contact", code: "456789" } },
       { status: 201 },
     ),
   );
-  const verify = vi.fn((_: unknown) => {
+  const verify = vi.fn<(command: unknown) => { result: string }>(() => {
     account.contactPhone = account.verifiedPhone;
     account.contactPhoneVerified = true;
     return { result: "verified_contact_phone" };
