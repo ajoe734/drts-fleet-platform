@@ -251,6 +251,10 @@ const en = {
   "tripRecords.filter.recordId": "Record ID (Exact)",
   "tripRecords.filter.legalHold": "Legal Hold",
   "tripRecords.exportCurrentScope": "Export Current Filter Scope CSV",
+  "tripRecords.exportLegalHoldUnsupported":
+    "Exports do not support the Legal Hold filter, so these results cannot be exported. Search all legal hold states first, check the results, then export.",
+  "tripRecords.showAllLegalHolds":
+    "Search all legal hold states (keep other filters)",
   "tripRecords.resultSummary": "Query results: {total} matching trip records",
   "tripRecords.col.orderTrip": "Order / Trip",
   "tripRecords.col.orderNo": "Order No.",
@@ -647,6 +651,9 @@ const zh: Record<TranslationKey, string> = {
   "tripRecords.filter.recordId": "紀錄 ID（精確）",
   "tripRecords.filter.legalHold": "法律保全",
   "tripRecords.exportCurrentScope": "匯出目前篩選範圍 CSV",
+  "tripRecords.exportLegalHoldUnsupported":
+    "匯出不支援「法律保全」條件，因此無法匯出目前的查詢結果。請先查詢全部保全狀態，核對結果後再匯出。",
+  "tripRecords.showAllLegalHolds": "查詢全部保全狀態（保留其他條件）",
   "tripRecords.resultSummary": "查詢結果：共 {total} 筆符合條件之行程紀錄",
   "tripRecords.col.orderTrip": "訂單／趟次",
   "tripRecords.col.orderNo": "訂單編號",
