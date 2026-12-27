@@ -396,7 +396,7 @@ describe("SR-QA-DRIVER-001 C055: completion proof (missing-photo gate, signoff)"
 
     const photos = [SAMPLE_PROOF_PHOTO, "cHJvb2YtcGhvdG8tMDAy"];
     const signatureId = "receipt-qa";
-    const complete = (photos: string[], signatureId?: string) =>
+    const complete = (photos: string[], signatureId: string | null = null) =>
       service.completeDriverTask(assignment.taskId, {
         completedAt: "2026-05-01T09:45:00.000Z",
         actualDistanceKm: 12.4,
