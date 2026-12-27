@@ -122,7 +122,12 @@ import { matchPbxRecordedAudio } from "../../../../apps/voice-media-worker/src/r
 import { attachAuthorizedPbxRecording } from "../../../../apps/voice-media-worker/src/server/pbx-recording-attachment";
 import { PbxCallAuthorityVerifier } from "../../../../apps/voice-media-worker/src/pbx/pbx-call-authority-verifier";
 import { ObjectStoreRecorderObjectStore } from "../../../../apps/voice-media-worker/src/recording/object-store-recorder";
-import type { ObjectStoreGetResult } from "../../../../apps/voice-media-worker/src/recording/object-store-client";
+import {
+  PbxFixtureStore,
+  checkpointLivePbx,
+  verifyCheckpointIsolation,
+  verifyPairedDirections,
+} from "./paired-archive-pbx";
 import { createPbxRecordingContinuationSource } from "../../../../apps/voice-media-worker/src/recording/pbx-recording-source";
 import type { RecordingScope } from "../../../../apps/voice-media-worker/src/recording/sealed-recorder";
 import {
@@ -1294,33 +1299,33 @@ function createSpikeRecorder(
   voice: VoiceBookingRepository,
   admission: VoicePbxAdmissionService,
 ) {
-  const objects = new Map<string, ObjectStoreGetResult>();
-  const store = new ObjectStoreRecorderObjectStore({
-    async putObjectVersion(key, bytes, metadata) {
-      if (objects.has(key)) throw new Error("Duplicate recording object");
-      const receipt = {
-        versionId: randomUUID(),
-        storedAt: new Date().toISOString(),
-      };
-      objects.set(key, {
-        ...receipt,
-        body: Uint8Array.from(bytes),
-        metadata: { ...metadata },
-      });
-      return receipt;
-    },
-    async getObjectVersion(key, versionId) {
-      const version = objects.get(key);
-      if (version?.versionId !== versionId)
-        throw new Error("Missing recording version");
-      return structuredClone(version);
-    },
-  });
+  const client = new PbxFixtureStore();
+  const store = new ObjectStoreRecorderObjectStore(client);
   const journal: RecordingContinuationJournal = {
     append: (id, event) => voice.appendRecordingContinuation(id, event),
     read: (id, scope) => voice.readRecordingContinuation(id, scope),
   };
-  const gateway = new EventEmitter();
+  let live: PbxPairedCapture | undefined;
+  let prefix: Awaited<ReturnType<typeof checkpointLivePbx>> | undefined;
+  let verified:
+    | {
+        receipt: Awaited<ReturnType<RecordingContinuation["finalize"]>>;
+        evidence: Awaited<ReturnType<NonNullable<typeof prefix>["verify"]>>;
+      }
+    | undefined;
+  const gateway = Object.assign(new EventEmitter(), {
+    async readActivePairedRecording(
+      id: string,
+      leg: string,
+      signal: AbortSignal,
+    ) {
+      signal.throwIfAborted();
+      if (!live || id !== sessionId || leg !== scope.legId || sealed)
+        throw new Error("Missing same-leg live recording");
+      return live;
+    },
+  });
+
   const source = createPbxRecordingContinuationSource(gateway, journal);
   const continuation = new RecordingContinuation(store, journal, source);
   const verifier = new PbxCallAuthorityVerifier(async (token, operation) => {
@@ -1366,6 +1371,33 @@ function createSpikeRecorder(
       });
       return scope;
     },
+    client,
+    async checkpoint(
+      capture: PbxPairedCapture,
+      captureId: string,
+      carrierChannelId: string,
+    ) {
+      if (!attachment || live || sealed || prefix)
+        throw new Error("Expected one active recording");
+      live = capture;
+      prefix = await checkpointLivePbx(
+        {
+          voiceSessionId: sessionId,
+          carrierChannelId,
+          captureId,
+          scope,
+          client,
+          journal,
+        },
+        source,
+        continuation,
+        capture,
+      );
+      return prefix.checkpoint;
+    },
+    verified() {
+      return verified;
+    },
     async publish(capture: PbxPairedCapture) {
       // StasisCallController.publishFinalPairedRecording publishes the verified
       // carrier cutoff (which can precede StasisEnd), then the two PCM tracks.
@@ -1397,23 +1429,43 @@ function createSpikeRecorder(
         timeout: 8000,
       });
       const events = await journal.read(sessionId, scope);
-      expect(events.map((event) => event.kind)).toEqual([
-        "admission",
-        "attachment",
-        "segment",
-        "segment",
-        "closure",
-      ]);
-      for (const channel of ["inbound", "outbound"] as const) {
-        expect(
-          events.find(
-            (e) => e.kind === "segment" && e.payload.channel === channel,
-          )?.payload,
-        ).toMatchObject({
-          startMs: 0,
-          endMs: capture.endMs,
-          checksum: createHash("sha256").update(capture[channel]).digest("hex"),
+      if (prefix && live) {
+        const parts = events.filter((e) => e.kind === "segment");
+        const tail = live.endMs < capture.endMs;
+        expect(parts).toHaveLength(tail ? 4 : 2);
+        expect(events.map((e) => e.kind)).toEqual([
+          "admission",
+          "attachment",
+          "segment",
+          "segment",
+          "checkpoint",
+          ...(tail ? ["segment", "segment"] : []),
+          "closure",
+        ]);
+        expect(events.at(-1)?.payload).toMatchObject({
+          checkpointRefs: [prefix.checkpoint],
         });
+      } else {
+        expect(events.map((event) => event.kind)).toEqual([
+          "admission",
+          "attachment",
+          "segment",
+          "segment",
+          "closure",
+        ]);
+        for (const channel of ["inbound", "outbound"] as const) {
+          expect(
+            events.find(
+              (e) => e.kind === "segment" && e.payload.channel === channel,
+            )?.payload,
+          ).toMatchObject({
+            startMs: 0,
+            endMs: capture.endMs,
+            checksum: createHash("sha256")
+              .update(capture[channel])
+              .digest("hex"),
+          });
+        }
       }
       expect(events.at(-1)?.payload).toMatchObject({
         endedAt: capture.utcEnd,
@@ -1441,6 +1493,8 @@ function createSpikeRecorder(
         principalId: attached.principalId,
         epoch: attached.epoch,
       });
+      verified = undefined;
+      await prefix?.checkPrefix();
       const final = await continuation.finalize(sessionId, scope, attached);
       expect(final.coverage).toMatchObject({
         endMs: sealed.endMs,
@@ -1451,10 +1505,18 @@ function createSpikeRecorder(
         authority: attached,
         payload: final,
       });
+      if (prefix) {
+        const evidence = await prefix.verify(sealed, final);
+        expect(
+          await continuation.readAttachedAdmission(sessionId, scope),
+        ).toStrictEqual(attached);
+        verified = { receipt: final, evidence };
+      }
       return final;
     },
     close() {
       attachment?.close();
+      client.clear();
     },
   };
 }
@@ -2482,6 +2544,8 @@ async function verifyRealPbxSameCallDispatch(params: {
   };
   let disclosureWindow: { startMs: number; endMs: number } | undefined;
   const recorder = createSpikeRecorder(voice, admission);
+  const store = recorder.client;
+  let checkpoint!: Awaited<ReturnType<typeof recorder.checkpoint>>;
   const readback = bindVoiceAudioReadback(run, fixture);
   const runner = new VoiceCommandRunnerService(
     commands,
@@ -3068,6 +3132,27 @@ async function verifyRealPbxSameCallDispatch(params: {
           },
         );
         if (!playback) throw new Error("Missing spike confirmation playback");
+        // Use a fresh active prefix on the approved leg before any booking.
+        const live = await ariClient.readPairedRecording(
+          carrierChannelId,
+          boundCaptureId,
+          AbortSignal.timeout(8000),
+        );
+        checkpoint = await recorder.checkpoint(
+          live,
+          boundCaptureId,
+          carrierChannelId,
+        );
+        const prefix = await database.query(
+          `SELECT count(*)::int AS checkpoints,
+        NOT EXISTS(SELECT 1 FROM voice.session_event WHERE event_type='call.ended') AS active,
+        NOT EXISTS(SELECT 1 FROM voice.command_receipt WHERE action='create_owned_order') AS before_order
+        FROM voice.recording_continuation_event WHERE voice_session_id=$1 AND event_kind='checkpoint'`,
+          [sessionId],
+        );
+        expect(prefix.rows).toEqual([
+          { checkpoints: 1, active: true, before_order: true },
+        ]);
         const booked = await callTool(
           {
             name: "respond_to_confirmation",
@@ -3136,6 +3221,9 @@ async function verifyRealPbxSameCallDispatch(params: {
             VOICE_DISPATCH_WAITING_FOR_RECORDING_ERROR_PREFIX,
           ),
         ).toBe(true);
+        expect(
+          await verifyCheckpointIsolation(store, expectedScope, checkpoint),
+        ).toBe(live.endMs);
         const stillWaiting = await readback.createdBooking({
           ...bookingInput,
           expectOffer: false,
@@ -3261,6 +3349,15 @@ async function verifyRealPbxSameCallDispatch(params: {
         pbxRun.disclosure.completedAt,
       ),
     ).toEqual(disclosureWindow);
+    verifyPairedDirections(
+      workerFinal,
+      {
+        ulaw: readFileSync(new URL(callerAsset.transcoded.location, assetRoot)),
+        sha256: callerClip.transcoded_sha256,
+      },
+      { ulaw: pairedDisclosureUlaw, sha256: pairedSha },
+    );
+
     const current = await sessionService.getSession(sessionId);
     const closeAtIso = pbxRun.stasisEnd.occurredAt;
     const close = {
@@ -3306,6 +3403,61 @@ async function verifyRealPbxSameCallDispatch(params: {
       code: "VOICE_PBX_RECORDING_ADMISSION_UNAVAILABLE",
     });
 
+    // Exercise the queue's normal retry path against this call's own
+    // immutable checkpoint. No test clock, direct status change, or reseed.
+    const ref = checkpoint;
+    const readVersion = store.getObjectVersion.bind(store);
+    let failures = 0;
+    const outage = vi
+      .spyOn(store, "getObjectVersion")
+      .mockImplementation(async (key, version) => {
+        if (key === ref.objectKey && version === ref.objectVersion) {
+          failures += 1;
+          throw new Error("Checkpoint version temporarily unavailable");
+        }
+        return readVersion(key, version);
+      });
+    const firstAttempt = await runner
+      .runOnce({ supportedTypes: ["finalize_recording"] })
+      .finally(() => outage.mockRestore());
+    expect(failures).toBeGreaterThan(0);
+    expect(firstAttempt).toMatchObject({
+      workType: "finalize_recording",
+      success: false,
+    });
+    expect(firstAttempt?.error).toContain("Recording manifest unreadable");
+    expect(recorder.verified()).toBeUndefined();
+    const held = await database.query<{
+      retry_ms: number;
+      waiting_error: string;
+    }>(
+      `SELECT GREATEST(0,CEIL(EXTRACT(EPOCH FROM (f.run_after - clock_timestamp()))*1000))::int AS retry_ms,
+       d.last_error AS waiting_error
+       FROM voice.work_item f
+       JOIN voice.work_item d ON f.voice_session_id=d.voice_session_id
+       JOIN crm.phase1_call_sessions c ON c.voice_session_id=f.voice_session_id
+       WHERE f.voice_session_id=$1 AND c.call_id=$2
+         AND f.work_id=$3 AND f.work_type='finalize_recording' AND f.status='pending' AND f.attempt=1
+         AND d.work_id=$4 AND d.work_type='request_dispatch' AND d.status='pending'
+         AND (c.record->>'recordingState') IS DISTINCT FROM 'bound'
+         AND (c.record->>'recordingEvidenceRef') IS NULL
+         AND EXISTS(SELECT 1 FROM ops.phase1_owned_orders WHERE order_id=$5)
+         AND NOT EXISTS(SELECT 1 FROM ops.phase1_dispatch_jobs WHERE order_id=$5)
+         AND NOT EXISTS(SELECT 1 FROM ops.phase1_dispatch_assignments WHERE order_id=$5)
+         AND NOT EXISTS(SELECT 1 FROM ops.phase1_driver_tasks WHERE order_id=$5)`,
+      [sessionId, apiCallId, firstAttempt!.workId, dispatchWorkId, orderId],
+    );
+    expect(held.rows).toHaveLength(1);
+    expect(
+      held.rows[0]!.waiting_error.startsWith(
+        VOICE_DISPATCH_WAITING_FOR_RECORDING_ERROR_PREFIX,
+      ),
+    ).toBe(true);
+    const retryMs = held.rows[0]!.retry_ms;
+    expect(
+      Number.isSafeInteger(retryMs) && retryMs >= 0 && retryMs <= 2000,
+    ).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, retryMs + 5));
     const finalized = await runner.runOnce({
       supportedTypes: ["finalize_recording"],
     });
@@ -3313,6 +3465,38 @@ async function verifyRealPbxSameCallDispatch(params: {
       workType: "finalize_recording",
       success: true,
     });
+    expect(finalized?.workId).toBe(firstAttempt!.workId);
+    const retried = await database.query(
+      "SELECT attempt, status FROM voice.work_item WHERE voice_session_id=$1 AND work_type='finalize_recording' AND work_id=$2",
+      [sessionId, firstAttempt!.workId],
+    );
+    expect(retried.rows).toEqual([{ attempt: 2, status: "completed" }]);
+    const verified = recorder.verified();
+    if (!verified) throw new Error("No verified paired archive");
+    const { receipt: again, evidence: firstEvidence } = verified;
+    const versions = store.size;
+    const replay = await recorder.finalizeRecording({
+      voiceSessionId: sessionId,
+      scope: expectedScope,
+    });
+    expect(replay).toStrictEqual(again);
+    expect(recorder.verified()).toStrictEqual(verified);
+    expect(store.size).toBe(versions);
+    expect(firstEvidence.terminalMs).toBe(workerFinal.endMs);
+    const binding = await database.query(
+      `SELECT (record->>'recordingEvidenceRef')=$2 AS manifest,
+      (record->>'recordingId')=$3 AS recording, (record->>'recordingState')='bound' AS bound
+      FROM crm.phase1_call_sessions WHERE call_id=$1 AND voice_session_id=$4`,
+      [
+        apiCallId,
+        again.manifestRef.objectKey,
+        expectedScope.recordingId,
+        sessionId,
+      ],
+    );
+    expect(binding.rows).toEqual([
+      { manifest: true, recording: true, bound: true },
+    ]);
     const wokenWorkRow = await database.query<{
       status: string;
       last_error: string | null;
@@ -3375,6 +3559,15 @@ async function verifyRealPbxSameCallDispatch(params: {
 
     return {
       mode: "real_pbx_same_call" as const,
+      archive: {
+        ...firstEvidence,
+        decisionSource: "synthetic_tool_input",
+        unavailableReads: failures,
+        retryAttempts: retried.rows[0]!.attempt,
+        heldForCheckpoint: true,
+        manifestChecksum: again.manifestRef.checksum,
+        checkpointChecksum: checkpoint.checksum,
+      },
       lineBindingId: admitted.lineBindingId,
       dnisSha256: createHash("sha256").update(pbxRun.dnis).digest("hex"),
       rtpDirections: pbxRun.rtpDirections,
