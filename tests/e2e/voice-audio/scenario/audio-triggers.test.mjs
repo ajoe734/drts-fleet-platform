@@ -190,13 +190,13 @@ test("what cannot be spoken is named by case and role", async () => {
       first: "authorization_required",
       followUp: "authorization_required",
     },
-    "VA-R01": { toolRequest: "clip_missing" },
+    "VA-R01": {},
     "VA-R03": { main: "clip_missing" },
     "VA-R06": { requestFirst: "clip_missing", requestSecond: "clip_missing" },
     "VA-A01": {},
     "VA-A02": {},
     "VA-A04": {},
-    "VA-A05": { main: "clip_missing" },
+    "VA-A05": {},
   };
   for (const [id, reasons] of Object.entries(expected)) {
     const plan = await library.prepare(id);

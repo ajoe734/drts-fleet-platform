@@ -589,7 +589,8 @@ const pause = (clock, ms) =>
  *   voice.call_leg,
  *   `readEffects()` what the run wrote since before the call,
  *   `replay()` the confirming request once more: `{ outcome, orderId }`,
- *   `readMediaStop()` `{ lastCallerMs, lastAssistantMs, byeMs }` of the capture,
+ *   `readMediaStop()` `{ lastCallerMs, lastAssistantMs, byeMs }` of the whole
+ *   capture: readCall() of rtp/pbx-capture.mjs drops what follows the BYE,
  *   `readRecording()` `{ callIdHash, archived }` and
  *   `readFollowUp()` `{ operationIdHash, saved }`.
  */

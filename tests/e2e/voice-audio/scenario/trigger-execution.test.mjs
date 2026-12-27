@@ -905,7 +905,7 @@ test("every row speaks its own clips in its own order", async (t) => {
 
 test("a run that lacks a clip or an observation does not even dial", async (t) => {
   const real = await loadTriggers({ env: {} });
-  for (const id of ["VA-R06", "VA-C07", "VA-A05", "VA-R09"]) {
+  for (const id of ["VA-R06", "VA-C07", "VA-R03", "VA-R09"]) {
     const plan = await real.prepare(id);
     const h = await harness(t, id, { plan });
     const { reason, gaps, commands } = await h.ends(0);
