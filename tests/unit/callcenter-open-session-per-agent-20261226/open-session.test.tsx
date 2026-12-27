@@ -9,7 +9,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { resolve } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { CallSessionRecord } from "@drts/contracts";
 import * as contracts from "../../../packages/contracts/src/index";
 import * as canvas from "../../../packages/ui-web/src/index";
@@ -72,6 +72,34 @@ const makeSession = (
   flags: ["recording_pending"],
   ...overrides,
 });
+
+let cachedCallcenterPage: React.ComponentType | null = null;
+
+function loadCallcenterPage(): React.ComponentType {
+  if (cachedCallcenterPage) {
+    return cachedCallcenterPage;
+  }
+  const modules: Record<string, unknown> = {
+    react: React,
+    "react/jsx-runtime": jsxRuntime,
+    "@drts/contracts": contracts,
+    "@drts/ui-web": canvas,
+    "@drts/ui-web/client": canvasClient,
+    "@drts/ui-tokens": tokens,
+    "next/navigation": {
+      useRouter: () => ({ push: () => {}, refresh: () => {} }),
+    },
+  };
+  const load = createUiModuleLoader(resolve("apps/ops-console-web"), modules);
+  modules["@drts/api-client"] = load(
+    resolve("packages/api-client/src/index.ts"),
+  );
+  const { default: Page } = load<{ default: React.ComponentType }>(
+    resolve("apps/ops-console-web/app/callcenter/page.tsx"),
+  );
+  cachedCallcenterPage = Page;
+  return Page;
+}
 
 async function mount(options: MountOptions = {}) {
   vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
@@ -146,24 +174,7 @@ async function mount(options: MountOptions = {}) {
   (window as RuntimeWindow).__DRTS_RUNTIME_CONFIG__ = {
     apiBaseUrl: "http://unit.invalid",
   };
-  const modules: Record<string, unknown> = {
-    react: React,
-    "react/jsx-runtime": jsxRuntime,
-    "@drts/contracts": contracts,
-    "@drts/ui-web": canvas,
-    "@drts/ui-web/client": canvasClient,
-    "@drts/ui-tokens": tokens,
-    "next/navigation": {
-      useRouter: () => ({ push: vi.fn(), refresh: vi.fn() }),
-    },
-  };
-  const load = createUiModuleLoader(resolve("apps/ops-console-web"), modules);
-  modules["@drts/api-client"] = load(
-    resolve("packages/api-client/src/index.ts"),
-  );
-  const { default: Page } = load<{ default: React.ComponentType }>(
-    resolve("apps/ops-console-web/app/callcenter/page.tsx"),
-  );
+  const Page = loadCallcenterPage();
   render(<Page />);
   if (
     options.waitForInitialLoad !== false &&
@@ -189,7 +200,25 @@ const openButtons = () =>
 
 const openButton = () => openButtons()[0]!;
 
+// The status card can show the empty title while the initial read is pending.
+// Only call this for an expected successful empty list. Pending and denied
+// states still assert both the disabled controls and the rejected mutation.
+async function waitForAvailableEmptyEntries() {
+  await waitFor(() => {
+    const buttons = openButtons();
+    expect(buttons).toHaveLength(2);
+    for (const button of buttons) {
+      expect(button).toHaveProperty("disabled", false);
+    }
+    expect(
+      screen.getAllByText(copy("callcenter.emptyState.noData.title")).length,
+    ).toBeGreaterThan(0);
+  });
+}
+
 async function openIntakeFrom(button: HTMLElement) {
+  expect(button).toBeTruthy();
+  expect(button).toHaveProperty("disabled", false);
   fireEvent.click(button);
   const submit = await screen.findByRole("button", {
     name: new RegExp(copy("callcenter.form.openSession")),
@@ -216,6 +245,10 @@ afterEach(() => {
 });
 
 describe("one active call work session per agent", () => {
+  beforeAll(() => {
+    loadCallcenterPage();
+  }, 60000);
+
   it.each([
     ["header entry", 0],
     ["empty-state entry", 1],
@@ -223,7 +256,7 @@ describe("one active call work session per agent", () => {
     "allows opening a session with no existing calls via %s",
     async (_label, entryIndex) => {
       const { opened, mutations } = await mount({ sessions: [] });
-      await screen.findByText(copy("callcenter.emptyState.noData.title"));
+      await waitForAvailableEmptyEntries();
       const buttons = openButtons();
       expect(buttons).toHaveLength(2);
       expect(buttons[0]).toHaveProperty("disabled", false);
@@ -679,7 +712,7 @@ describe("one active call work session per agent", () => {
     fireEvent.click(
       screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
     );
-    await screen.findAllByText(copy("callcenter.emptyState.noData.title"));
+    await waitForAvailableEmptyEntries();
     const enabledButtons = openButtons();
     expect(enabledButtons).toHaveLength(2);
     expect(enabledButtons[0]).toHaveProperty("disabled", false);
@@ -757,7 +790,7 @@ describe("one active call work session per agent", () => {
         screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
       );
       fireEvent.change(search, { target: { value: "" } });
-      await screen.findAllByText(copy("callcenter.emptyState.noData.title"));
+      await waitForAvailableEmptyEntries();
 
       const recoveredButtons = openButtons();
       expect(recoveredButtons).toHaveLength(2);
@@ -826,7 +859,7 @@ describe("one active call work session per agent", () => {
       screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
     );
     fireEvent.change(search, { target: { value: "" } });
-    await screen.findAllByText(copy("callcenter.emptyState.noData.title"));
+    await waitForAvailableEmptyEntries();
 
     const recoveredButtons = openButtons();
     expect(recoveredButtons).toHaveLength(2);
@@ -857,7 +890,7 @@ describe("one active call work session per agent", () => {
         });
       },
     });
-    await screen.findByText(copy("callcenter.emptyState.noData.title"));
+    await waitForAvailableEmptyEntries();
 
     const emptyEntry = openButtons()[1]!;
     const controls = await fillAgent(`  ${ME}  `, emptyEntry);
@@ -949,7 +982,7 @@ describe("one active call work session per agent", () => {
         });
       },
     });
-    await screen.findByText(copy("callcenter.emptyState.noData.title"));
+    await waitForAvailableEmptyEntries();
 
     const emptyEntry = openButtons()[1]!;
     await fillAgent(`  ${ME}  `, emptyEntry);
@@ -1039,12 +1072,16 @@ describe("one active call work session per agent", () => {
     ).toBeNull();
 
     const readsAfterInitial = getSessionReads();
-    await vi.advanceTimersByTimeAsync(5000);
+    await React.act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
     await waitFor(() =>
       expect(getSessionReads()).toBeGreaterThan(readsAfterInitial),
     );
     const readsAfterPoll1 = getSessionReads();
-    await vi.advanceTimersByTimeAsync(5000);
+    await React.act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
     await waitFor(() =>
       expect(getSessionReads()).toBeGreaterThan(readsAfterPoll1),
     );
@@ -1180,7 +1217,7 @@ describe("one active call work session per agent", () => {
         return Response.json({ data: created });
       },
     });
-    await screen.findByText(copy("callcenter.emptyState.noData.title"));
+    await waitForAvailableEmptyEntries();
 
     const controls = await fillAgent(ME, openButton());
     fireEvent.change(controls.form.querySelector("select")!, {
@@ -1242,7 +1279,7 @@ describe("one active call work session per agent", () => {
         return Response.json({ data: created });
       },
     });
-    await screen.findByText(copy("callcenter.emptyState.noData.title"));
+    await waitForAvailableEmptyEntries();
 
     const controls = await fillAgent(ME, openButton());
     const readsBefore = getSessionReads();
@@ -1316,7 +1353,7 @@ describe("one active call work session per agent", () => {
           return Response.json({ data: created });
         },
       });
-      await screen.findByText(copy("callcenter.emptyState.noData.title"));
+      await waitForAvailableEmptyEntries();
 
       const controls = await fillAgent(ME, openButton());
       const readsBefore = getSessionReads();
@@ -1389,7 +1426,7 @@ describe("one active call work session per agent", () => {
         return Response.json({ data: { items: currentSessions } });
       },
     });
-    await screen.findByText(copy("callcenter.emptyState.noData.title"));
+    await waitForAvailableEmptyEntries();
 
     const emptyEntry = openButtons()[1]!;
     const controls = await fillAgent(`  ${ME}  `, emptyEntry);
@@ -1433,7 +1470,9 @@ describe("one active call work session per agent", () => {
         { status: 503 },
       );
     const readsBeforeGet3 = getSessionReads();
-    await vi.advanceTimersByTimeAsync(5000);
+    await React.act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
     await waitFor(() =>
       expect(getSessionReads()).toBeGreaterThan(readsBeforeGet3),
     );
@@ -1497,7 +1536,7 @@ describe("one active call work session per agent", () => {
         return Response.json({ data: { items: currentSessions } });
       },
     });
-    await screen.findByText(copy("callcenter.emptyState.noData.title"));
+    await waitForAvailableEmptyEntries();
 
     await fillAgent(`  ${ME}  `, openButtons()[1]!);
 
@@ -1527,7 +1566,9 @@ describe("one active call work session per agent", () => {
         { status: 503 },
       );
     const readsBeforeGet3 = getSessionReads();
-    await vi.advanceTimersByTimeAsync(5000);
+    await React.act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
     await waitFor(() =>
       expect(getSessionReads()).toBeGreaterThan(readsBeforeGet3),
     );
@@ -1611,7 +1652,7 @@ describe("one active call work session per agent", () => {
         return Response.json({ data: created }, { status: 201 });
       },
     });
-    await screen.findByText(copy("callcenter.emptyState.noData.title"));
+    await waitForAvailableEmptyEntries();
 
     const first = await fillAgent(ME, openButtons()[1]!);
     fireEvent.submit(first.form);
@@ -1660,7 +1701,9 @@ describe("one active call work session per agent", () => {
       expect(getSessionReads()).toBeGreaterThan(readsBeforeGet3),
     );
     const readsBeforeGet4 = getSessionReads();
-    await vi.advanceTimersByTimeAsync(5000);
+    await React.act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
     await waitFor(() =>
       expect(getSessionReads()).toBeGreaterThan(readsBeforeGet4),
     );
@@ -1726,7 +1769,7 @@ describe("one active call work session per agent", () => {
         return Response.json({ data: created }, { status: 201 });
       },
     });
-    await screen.findByText(copy("callcenter.emptyState.noData.title"));
+    await waitForAvailableEmptyEntries();
 
     const controls = await fillAgent(ME, openButtons()[1]!);
     fireEvent.submit(controls.form);
@@ -1755,7 +1798,9 @@ describe("one active call work session per agent", () => {
       expect(getSessionReads()).toBeGreaterThan(readsBeforeGet3),
     );
     const readsBeforeGet4 = getSessionReads();
-    await vi.advanceTimersByTimeAsync(5000);
+    await React.act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
     await waitFor(() =>
       expect(getSessionReads()).toBeGreaterThan(readsBeforeGet4),
     );
@@ -1811,7 +1856,7 @@ describe("one active call work session per agent", () => {
         return Response.json({ data: created }, { status: 201 });
       },
     });
-    await screen.findByText(copy("callcenter.emptyState.noData.title"));
+    await waitForAvailableEmptyEntries();
 
     const controls = await fillAgent("constructor", openButton());
     expect(controls.submit).toHaveProperty("disabled", false);
@@ -1914,7 +1959,7 @@ describe("one active call work session per agent", () => {
         },
       });
 
-    await screen.findByText(copy("callcenter.emptyState.noData.title"));
+    await waitForAvailableEmptyEntries();
 
     // Start a held manual GET /api/callcenter/sessions 200 BEFORE the POST 403.
     let resolveLateGet!: (response: Response) => void;
@@ -1959,7 +2004,9 @@ describe("one active call work session per agent", () => {
 
     // Normal 5s poll with GET sessions 200 and read-only /api/auth/session must NOT re-enable.
     const authReadsBeforePoll = getAuthSessionReads();
-    await vi.advanceTimersByTimeAsync(5000);
+    await React.act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
     await waitFor(() =>
       expect(getAuthSessionReads()).toBeGreaterThan(authReadsBeforePoll),
     );
@@ -2108,7 +2155,7 @@ describe("one active call work session per agent", () => {
         return Response.json({ data: created }, { status: 201 });
       },
     });
-    await screen.findByText(copy("callcenter.emptyState.noData.title"));
+    await waitForAvailableEmptyEntries();
 
     const controls = await fillAgent("agent-other", openButtons()[1]!);
     fireEvent.change(controls.form.querySelector("select")!, {
@@ -2261,7 +2308,7 @@ describe("one active call work session per agent", () => {
         return Response.json({ data: created }, { status: 201 });
       },
     });
-    await screen.findByText(copy("callcenter.emptyState.noData.title"));
+    await waitForAvailableEmptyEntries();
 
     const controls = await fillAgent("agent-other", openButtons()[1]!);
 
@@ -2381,7 +2428,7 @@ describe("one active call work session per agent", () => {
         return Response.json({ data: created }, { status: 201 });
       },
     });
-    await screen.findByText(copy("callcenter.emptyState.noData.title"));
+    await waitForAvailableEmptyEntries();
 
     const controls = await fillAgent("agent-other", openButtons()[1]!);
 
@@ -2501,7 +2548,7 @@ describe("one active call work session per agent", () => {
         return Response.json({ data: created }, { status: 201 });
       },
     });
-    await screen.findByText(copy("callcenter.emptyState.noData.title"));
+    await waitForAvailableEmptyEntries();
 
     const controls = await fillAgent("agent-other", openButtons()[1]!);
 
@@ -2607,7 +2654,7 @@ describe("one active call work session per agent", () => {
         return Response.json({ data: created }, { status: 201 });
       },
     });
-    await screen.findByText(copy("callcenter.emptyState.noData.title"));
+    await waitForAvailableEmptyEntries();
 
     const controls = await fillAgent("agent-other", openButtons()[1]!);
 
