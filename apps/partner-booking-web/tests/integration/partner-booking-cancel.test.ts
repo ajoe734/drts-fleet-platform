@@ -60,6 +60,7 @@ function transport(
     loss?: "before" | "after";
     asOf?: string;
     missingWindow?: boolean;
+    denied?: boolean;
     completed?: boolean;
     subtype?: "travel_agency_transfer";
   } = {},
@@ -251,7 +252,7 @@ function transport(
           cancellationWindow: options.missingWindow
             ? undefined
             : {
-                canCancel: canCancel && status === "active",
+                canCancel: !options.denied && canCancel && status === "active",
                 cancelableUntil: "2099-01-01T09:00:00Z",
                 asOf: canCancel
                   ? (options.asOf ?? "2099-01-01T09:00:00Z")
@@ -581,6 +582,30 @@ describe.each([
       expect(api.cancelRequests).toHaveLength(1);
     },
   );
+
+  it("honours a server refusal even with time left", async () => {
+    transport({ denied: true, asOf: "2099-01-01T08:30:00Z" });
+    const html = renderToStaticMarkup(await Page(args()));
+    expect(html).toContain("can no longer be cancelled");
+    expect(html).not.toContain("partner-booking-cancel-form");
+  });
+
+  it("rechecks elapsed time when a suspended page resumes", async () => {
+    const api = transport({ asOf: "2099-01-01T08:59:00Z" });
+    const page = await Page(args());
+    vi.useFakeTimers({
+      toFake: ["Date", "performance", "setTimeout", "clearTimeout"],
+    });
+    const { queryByTestId } = render(page);
+    expect(queryByTestId("partner-booking-cancel-form")).toBeTruthy();
+    // No timers run while the tab is frozen.
+    vi.setSystemTime(Date.now() + 60_001);
+    act(() => {
+      window.dispatchEvent(new Event("pageshow"));
+    });
+    expect(queryByTestId("partner-booking-cancel-form")).toBeNull();
+    expect(api.cancelRequests).toHaveLength(0);
+  });
 
   it("respects a completed order even if its booking read was still active", async () => {
     transport({ completed: true });

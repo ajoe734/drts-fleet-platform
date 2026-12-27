@@ -68,52 +68,55 @@ function mockActiveEntry(tenantSlug: string, subtype: BusinessDispatchSubtype) {
   return fetch;
 }
 
-it.each(["zh", "en"] as const)(
-  "shows manual flight changes, per-booking deadlines and illustrative fees in %s",
-  async (language) => {
+it.each(
+  AIRPORT_BANK_ORDER.flatMap((tenantSlug) =>
+    (["zh", "en"] as const).map((language) => ({ tenantSlug, language })),
+  ),
+)(
+  "shows manual flight changes, booking deadlines and example fees for $tenantSlug in $language",
+  async ({ tenantSlug, language }) => {
     const en = language === "en";
     locale = en ? "en" : undefined;
-    for (const tenantSlug of AIRPORT_BANK_ORDER) {
-      const fetch = mockActiveEntry(tenantSlug, "credit_card_airport_transfer");
-      const form = await Embed({
-        params: Promise.resolve({ tenantSlug }),
-        searchParams: Promise.resolve({ partnerUserRef: "SIM-preview" }),
-      });
-      const { container, unmount } = render(
-        createElement(LanguageProvider, {
-          defaultLocale: language,
-          children: form,
-        }),
-      );
-      expect(container.textContent).toContain(
-        en ? "cancellation and change deadlines" : "取消與改期期限",
-      );
-      expect(container.textContent).toContain(
-        en ? "Report flight changes to support" : "航班異動請聯絡客服",
-      );
-      expect(container.textContent).toContain(en ? "waiting fees" : "等候費用");
-      expect(container.textContent).not.toMatch(
-        /自動追蹤|自動同步航班|延誤自動順延|免費等候|3 小時內取消|live flight tracking|auto-rescheduled/i,
-      );
-      fireEvent.click(
-        screen.getByRole("button", { name: en ? "Start booking" : "開始預約" }),
-      );
-      fireEvent.click(
-        screen.getByRole("button", {
-          name: en ? "Continue to review" : "前往確認",
-        }),
-      );
-      expect(container.textContent).toContain(
-        en ? "The figures above are examples" : "以上金額為模擬示意",
-      );
-      expect(container.textContent).toContain(
-        en ? "Subject to issuer confirmation" : "待發卡機構確認",
-      );
-      expect(fetch.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([
-        "/api/partner/entries/" + tenantSlug,
-      ]);
-      unmount();
-    }
+    const fetch = mockActiveEntry(tenantSlug, "credit_card_airport_transfer");
+    const form = await Embed({
+      params: Promise.resolve({ tenantSlug }),
+      searchParams: Promise.resolve({ partnerUserRef: "SIM-preview" }),
+    });
+    const { container } = render(
+      createElement(LanguageProvider, {
+        defaultLocale: language,
+        children: form,
+      }),
+    );
+    expect(container.textContent).toContain(
+      en ? "cancellation and change deadlines" : "取消與改期期限",
+    );
+    expect(container.textContent).toContain(
+      en ? "Report flight changes to support" : "航班異動請聯絡客服",
+    );
+    expect(container.textContent).toContain(en ? "waiting fees" : "等候費用");
+    expect(container.textContent).not.toMatch(
+      /自動追蹤|自動同步航班|延誤自動順延|免費等候|3 小時內取消|live flight tracking|auto-rescheduled/i,
+    );
+    fireEvent.click(
+      screen.getByText(en ? "Start booking" : "開始預約", {
+        selector: "button",
+      }),
+    );
+    fireEvent.click(
+      screen.getByText(en ? "Continue to review" : "前往確認", {
+        selector: "button",
+      }),
+    );
+    expect(container.textContent).toContain(
+      en ? "The figures above are examples" : "以上金額為模擬示意",
+    );
+    expect(container.textContent).toContain(
+      en ? "Subject to issuer confirmation" : "待發卡機構確認",
+    );
+    expect(fetch.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([
+      "/api/partner/entries/" + tenantSlug,
+    ]);
   },
 );
 
