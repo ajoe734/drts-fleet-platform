@@ -91,6 +91,10 @@ import { GeoService } from "../geo/geo.service";
 import { VoiceLocationService } from "../geo/voice-location.service";
 import { OwnedMobilityRepository } from "../owned-mobility/owned-mobility.repository";
 import { OwnedMobilityService } from "../owned-mobility/owned-mobility.service";
+import {
+  InjectMaskedCallPort,
+  type MaskedCallPort,
+} from "../multi-taxi/masked-call.port";
 import { ServiceProductService } from "../service-product/service-product.service";
 import { VehicleEligibilityRepository } from "../vehicle-eligibility/vehicle-eligibility.repository";
 import { VehicleEligibilityService } from "../vehicle-eligibility/vehicle-eligibility.service";
@@ -515,6 +519,9 @@ export class VoiceBookingController {
     @Optional()
     private readonly ownedMobilityRepository?: OwnedMobilityRepository,
     @Optional() private readonly serviceProducts?: ServiceProductService,
+    @Optional()
+    @InjectMaskedCallPort()
+    private readonly maskedCallPort?: MaskedCallPort,
   ) {}
 
   /**
@@ -874,6 +881,106 @@ export class VoiceBookingController {
       carrierChannelId: body.carrierChannelId,
       expectedBridgeAttempt: body.expectedBridgeAttempt,
       proof,
+    });
+    return toApiSuccessEnvelope(result, requestId);
+  }
+
+  /**
+   * Completes a human-controlled (or explicitly flagged simulated) handoff,
+   * records a durable `human_handoff_resolved` event, and atomically returns
+   * session control to AI at `leaseEpoch + 1`. Rejects PBX-bridged handoffs
+   * whose PBX human media teardown has not been confirmed, regardless of
+   * `body.simulated` (Doc 3 §8.2).
+   */
+  @Post("sessions/:sessionId/handoffs/:handoffId/return-to-ai")
+  @RequireRealms("ops", "platform")
+  async returnHandoffToAi(
+    @Param("sessionId") sessionId: string,
+    @Param("handoffId") handoffId: string,
+    @CurrentIdentity() identity: BootstrapRequestIdentity | null,
+    @Body()
+    body: {
+      agentId?: string;
+      expectedLeaseEpoch: number;
+      expectedSessionVersion: number;
+      resolutionSummary: string;
+      resolutionOutcome?: "resolved" | "followup_required";
+      handledActions?: string[];
+      simulated?: boolean;
+    },
+    @Headers("x-request-id") requestId?: string,
+  ) {
+    const operatorId = identity?.actorId?.trim() ?? "";
+    if (
+      !identity ||
+      !operatorId ||
+      identity.realm !== "ops" ||
+      identity.actorType !== "ops_user" ||
+      !Array.isArray(identity.scopes) ||
+      !identity.scopes.includes("callcenter:write")
+    ) {
+      throw new ApiRequestError(
+        403,
+        "VOICE_HANDOFF_OPERATOR_FORBIDDEN",
+        "Returning a handoff to AI requires an authenticated callcenter operator.",
+      );
+    }
+    if (
+      (body?.agentId !== undefined &&
+        (typeof body.agentId !== "string" || !body.agentId.trim())) ||
+      !Number.isSafeInteger(body?.expectedLeaseEpoch) ||
+      body.expectedLeaseEpoch < 1 ||
+      !Number.isSafeInteger(body?.expectedSessionVersion) ||
+      body.expectedSessionVersion < 1 ||
+      typeof body?.resolutionSummary !== "string" ||
+      !body.resolutionSummary.trim() ||
+      (body.resolutionOutcome !== undefined &&
+        body.resolutionOutcome !== "resolved" &&
+        body.resolutionOutcome !== "followup_required") ||
+      (body.handledActions !== undefined &&
+        (!Array.isArray(body.handledActions) ||
+          body.handledActions.some((entry) => typeof entry !== "string"))) ||
+      (body.simulated !== undefined && typeof body.simulated !== "boolean")
+    ) {
+      throw new ApiRequestError(
+        400,
+        "VOICE_HANDOFF_RESOLUTION_INVALID",
+        "Invalid handoff return-to-ai payload.",
+      );
+    }
+    if (body.agentId !== undefined && body.agentId.trim() !== operatorId) {
+      throw new ApiRequestError(
+        403,
+        "VOICE_HANDOFF_OPERATOR_FORBIDDEN",
+        "Body agentId must match the authenticated callcenter operator.",
+      );
+    }
+    const service = this.requireVoiceApplicationDependency(
+      this.voiceHandoffService,
+      "voiceHandoffService",
+    );
+    const result = await service.completeHumanResolutionAndReturnToAi({
+      voiceSessionId: sessionId,
+      handoffId,
+      operator: {
+        actorId: operatorId,
+        actorType: identity.actorType,
+        realm: identity.realm,
+        tenantId: identity.tenantId ?? null,
+        principalId: identity.principalId ?? null,
+        scopes: identity.scopes,
+      },
+      ...(body.agentId !== undefined ? { agentId: body.agentId } : {}),
+      expectedLeaseEpoch: body.expectedLeaseEpoch,
+      expectedSessionVersion: body.expectedSessionVersion,
+      resolutionSummary: body.resolutionSummary,
+      ...(body.resolutionOutcome !== undefined
+        ? { resolutionOutcome: body.resolutionOutcome }
+        : {}),
+      ...(body.handledActions !== undefined
+        ? { handledActions: body.handledActions }
+        : {}),
+      ...(body.simulated !== undefined ? { simulated: body.simulated } : {}),
     });
     return toApiSuccessEnvelope(result, requestId);
   }
@@ -2918,6 +3025,9 @@ export class VoiceBookingController {
               : {}),
             ...(this.vehicleMatrix
               ? { vehicleMatrix: this.vehicleMatrix }
+              : {}),
+            ...(this.maskedCallPort
+              ? { maskedCallPort: this.maskedCallPort }
               : {}),
             handoffService: voiceHandoffService,
           },

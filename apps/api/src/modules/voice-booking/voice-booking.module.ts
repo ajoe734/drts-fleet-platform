@@ -47,6 +47,10 @@ import {
 } from "./voice-booking-result-delivery";
 import { OwnedMobilityRepository } from "../owned-mobility/owned-mobility.repository";
 import { OwnedMobilityModule } from "../owned-mobility/owned-mobility.module";
+import {
+  MASKED_CALL_PORT,
+  UnavailableMaskedCallPort,
+} from "../multi-taxi/masked-call.port";
 import { AuditNotificationModule } from "../audit-notification/audit-notification.module";
 import { VoicePassengerKnowledgeModule } from "../voice-passenger-knowledge/voice-passenger-knowledge.module";
 import { VehicleEligibilityRepository } from "../vehicle-eligibility/vehicle-eligibility.repository";
@@ -268,6 +272,7 @@ import {
     VoiceRetentionService,
     VoiceUsageService,
     VoiceBookingMetricsService,
+    { provide: MASKED_CALL_PORT, useClass: UnavailableMaskedCallPort },
   ],
   exports: [
     VoiceBookingCommandService,
@@ -289,6 +294,7 @@ import {
     VoiceRetentionService,
     VoiceUsageService,
     VoiceBookingMetricsService,
+    { provide: MASKED_CALL_PORT, useClass: UnavailableMaskedCallPort },
   ],
 })
 export class VoiceBookingModule {}

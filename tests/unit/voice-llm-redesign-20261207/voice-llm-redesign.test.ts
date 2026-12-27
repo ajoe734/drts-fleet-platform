@@ -981,9 +981,9 @@ function createConversationalHarness() {
 }
 
 describe("VOICE-LLM-REDESIGN-20261207 D1 acceptance suite", () => {
-  it("VOICE-LLM-01: enforces the single 19-tool catalog and matches models-profiles.json byte-for-byte", () => {
-    expect(VOICE_AGENT_TOOL_NAMES).toHaveLength(19);
-    expect(Object.keys(VOICE_AGENT_TOOL_REGISTRY)).toHaveLength(19);
+  it("VOICE-LLM-01: enforces the single 20-tool catalog and matches models-profiles.json byte-for-byte", () => {
+    expect(VOICE_AGENT_TOOL_NAMES).toHaveLength(20);
+    expect(Object.keys(VOICE_AGENT_TOOL_REGISTRY)).toHaveLength(20);
 
     const fixturePath = path.join(
       WORKTREE_ROOT,
