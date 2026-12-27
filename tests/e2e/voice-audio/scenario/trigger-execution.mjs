@@ -446,8 +446,11 @@ export function createTriggerRun({
   /**
    * To be asked while the confirming reply is held, before it is dropped. `row`
    * is a separate database read of this call: readCall() of faults/isolated,
-   * with `transactions`, the xmin of the receipt, the order and the consumed
-   * confirmation.
+   * with `transaction`: the xmin of the `receipt`, of the consumed
+   * `confirmation` and of `audit`, the append-only row that names both the
+   * command and its order, `startedAtMs`, when that transaction began, and
+   * `orderCreatedAtMs`. The dispatch updates the order soon after the commit,
+   * so the xmin of the order itself says nothing.
    */
   const authorizeReplyLoss = guard((row) => {
     const no = (reason) => ({ ok: false, reason });
@@ -456,7 +459,8 @@ export function createTriggerRun({
     if (ending) return no("reply_already_decided");
     const same = (domain, raw, hash) =>
       present(raw) && hashId(domain, raw) === hash;
-    const { receipt, order, confirmation } = row?.transactions ?? {};
+    const { receipt, confirmation, audit, startedAtMs, orderCreatedAtMs } =
+      row?.transaction ?? {};
     if (
       !same("session", row?.sessionId, call()?.sessionIdHash) ||
       !same("proposal", row.proposalRef, lastProposal) ||
@@ -470,7 +474,13 @@ export function createTriggerRun({
       !present(row.receiptId)
     )
       return no("booking_not_committed");
-    if (!present(receipt) || receipt !== order || receipt !== confirmation)
+    if (
+      !present(receipt) ||
+      receipt !== confirmation ||
+      receipt !== audit ||
+      !Number.isFinite(startedAtMs) ||
+      !(orderCreatedAtMs >= startedAtMs)
+    )
       return no("not_one_transaction");
     ending = {
       type: "lost_reply",
@@ -575,6 +585,8 @@ const pause = (clock, ms) =>
  *
  * @param readers Separate reads of this call, each optional and bounded:
  *   `readCall()` the CallRow of faults/isolated/database.ts,
+ *   `readCarrier()` `{ legId, endedAtMs }` of the caller's row in
+ *   voice.call_leg,
  *   `readEffects()` what the run wrote since before the call,
  *   `replay()` the confirming request once more: `{ outcome, orderId }`,
  *   `readMediaStop()` `{ lastCallerMs, lastAssistantMs, byeMs }` of the capture,
@@ -628,34 +640,42 @@ export async function auditOutcome({
 
   // The operation and the call can settle after the BYE, but only so late.
   let row;
+  let carrier;
   const deadline = clock.now() + timeoutMs;
-  const closed = () =>
-    row?.dialogState === "closed" && row.mediaState === "ended";
   const settled = () =>
     row?.receiptStatus === "succeeded" && present(row.orderId);
-  if (readers.readCall) {
-    for (;;) {
-      row = await readers.readCall().catch(() => undefined);
-      if (settled() && (!hangup || closed())) break;
-      if (clock.now() >= deadline) break;
-      await pause(clock, pollMs);
-    }
+  // The leg of the caller, not voice.session: the product keeps the session of
+  // an ordinary hangup, see "掛斷重送" in faults/README.md.
+  const ended = () =>
+    present(carrier?.legId) &&
+    carrier.legId === row?.carrierLegId &&
+    Number.isFinite(carrier.endedAtMs);
+  const read = async (name) => readers[name]?.().catch(() => undefined);
+  for (;;) {
+    row = await read("readCall");
+    if (hangup) carrier = await read("readCarrier");
+    if (settled() && (!hangup || ended())) break;
+    // Waiting longer cannot help without the reader.
+    if (!readers.readCall || clock.now() >= deadline) break;
+    if (settled() && !readers.readCarrier) break;
+    await pause(clock, pollMs);
+  }
+  if (row)
     record(
       "operation_settled",
       settled() &&
         hashId("operation", row.operationRef) === ending.operationIdHash &&
         hashId("proposal", row.proposalRef) === ending.proposalIdHash,
-      { receiptStatus: row?.receiptStatus ?? null },
+      { receiptStatus: row.receiptStatus ?? null },
     );
-    if (hangup)
-      record("call_closed", closed(), {
-        dialogState: row?.dialogState ?? null,
-        mediaState: row?.mediaState ?? null,
-      });
-  } else {
-    checks.operation_settled = { status: "missing" };
-    if (hangup) checks.call_closed = { status: "missing" };
-  }
+  else checks.operation_settled = { status: "missing" };
+  if (row && carrier)
+    record("call_ended", ended(), {
+      // What is left of the session, for the review of the case.
+      dialogState: row.dialogState ?? null,
+      mediaState: row.mediaState ?? null,
+    });
+  else if (hangup) checks.call_ended = { status: "missing" };
   await check("same_order_on_replay", "replay", ({ outcome, orderId }) => [
     outcome === "idempotent_replay" &&
       present(orderId) &&

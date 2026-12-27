@@ -293,6 +293,13 @@ async function harness(t, id, options = {}) {
   return h;
 }
 
+const TRANSACTION = {
+  receipt: "901",
+  confirmation: "901",
+  audit: "901",
+  startedAtMs: 500,
+  orderCreatedAtMs: 502,
+};
 /** The pinned row of one booking, as faults/isolated/database.ts returns it. */
 const rowOf = (ref, changes) => ({
   sessionId: SESSION,
@@ -305,9 +312,11 @@ const rowOf = (ref, changes) => ({
   receiptId: `receipt-of-op-${ref}`,
   receiptStatus: "succeeded",
   orderId: `order-${ref}`,
-  dialogState: "closed",
-  mediaState: "ended",
-  transactions: { receipt: "901", order: "901", confirmation: "901" },
+  carrierLegId: "leg-1",
+  // An ordinary hangup keeps the session.
+  dialogState: "admitted",
+  mediaState: "connecting",
+  transaction: TRANSACTION,
   ...changes,
 });
 const spokenRoles = ({ commands }) =>
@@ -457,15 +466,20 @@ test("a reply may only be dropped once this very booking is committed", async (t
     ["booking_not_committed", { orderId: null }],
     ["booking_not_committed", { receiptId: null }],
     ["booking_not_committed", { confirmationState: "awaiting_answer" }],
-    ["not_one_transaction", { transactions: undefined }],
-    [
+    ["not_one_transaction", { transaction: undefined }],
+    ...[
+      { receipt: "902" },
+      { confirmation: "900" },
+      { audit: "902" },
+      { audit: undefined },
+      { startedAtMs: undefined },
+      { orderCreatedAtMs: undefined },
+      // The order was there before this transaction began.
+      { orderCreatedAtMs: 499 },
+    ].map((changes) => [
       "not_one_transaction",
-      { transactions: { receipt: "901", order: "902", confirmation: "901" } },
-    ],
-    [
-      "not_one_transaction",
-      { transactions: { receipt: "901", order: "901", confirmation: "900" } },
-    ],
+      { transaction: { ...TRANSACTION, ...changes } },
+    ]),
   ]) {
     const h = await saidYes(t, TIMEOUT_VARIANT);
     assert.deepEqual(h.authorizeReplyLoss(row && rowOf("p1", row)), {
@@ -1009,6 +1023,7 @@ test("only clips that the UA spoke to their end are counted", async (t) => {
 const EFFECTS = { orders: 1, receipts: 1, confirmations: 1, dispatches: 1 };
 const readersOf = (changes) => ({
   readCall: async () => rowOf("p1"),
+  readCarrier: async () => ({ legId: "leg-1", endedAtMs: 1020 }),
   readEffects: async () => EFFECTS,
   replay: async () => ({ outcome: "idempotent_replay", orderId: "order-p1" }),
   readMediaStop: async () => ({
@@ -1055,17 +1070,28 @@ test("the audit after the hangup reads everything back or says what it lacks", a
   const slow = await audited(
     t,
     readersOf({
-      readCall: async () =>
-        rowOf("p1", ++reads < 4 ? { dialogState: "active" } : {}),
+      readCarrier: async () => ({
+        legId: "leg-1",
+        endedAtMs: ++reads < 4 ? null : 1020,
+      }),
     }),
   );
   assert.deepEqual(slow.violated, []);
   assert.equal(reads, 4);
 
   for (const [name, changes] of [
+    // A closed session says nothing about a caller's leg that is still there.
     [
-      "call_closed",
-      { readCall: async () => rowOf("p1", { mediaState: "ai" }) },
+      "call_ended",
+      {
+        readCall: async () =>
+          rowOf("p1", { dialogState: "closed", mediaState: "ended" }),
+        readCarrier: async () => ({ legId: "leg-1", endedAtMs: null }),
+      },
+    ],
+    [
+      "call_ended",
+      { readCarrier: async () => ({ legId: "leg-2", endedAtMs: 1020 }) },
     ],
     [
       "operation_settled",
@@ -1130,13 +1156,16 @@ test("the audit after the hangup reads everything back or says what it lacks", a
 
   // Nothing that was not read counts as done.
   const { violated, missing } = await audited(t, {
+    readCall: async () => {
+      throw new Error("statement timeout");
+    },
     readEffects: async () => {
       throw new Error("statement timeout");
     },
   });
   assert.deepEqual(violated, []);
   assert.deepEqual(missing.sort(), [
-    "call_closed",
+    "call_ended",
     "follow_up_saved",
     "media_stopped",
     "one_effect",
