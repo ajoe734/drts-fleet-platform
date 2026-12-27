@@ -1,0 +1,223 @@
+{
+  "schema_version": "1.0.0",
+  "rules": {
+    "positions_ms": [0, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000],
+    "minimum_positions": 8,
+    "whole_sentence_max_characters": 8,
+    "traditional_to_simplified": "兩两區区問问單单園园場场壽寿媽妈對对島岛幫帮廈厦廣广從从愛爱數数時时機机沒没現现當当筆笔約约義义號号裡里訂订請请購购車车軟软輪轮辦办這这過过邊边醫医門门間间預预馬马體体點点"
+  },
+  "engines": {
+    "SenseVoice": {
+      "model_sha256": "c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51",
+      "tokens_sha256": "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc",
+      "options": "language=zh use_itn=false num_threads=1"
+    },
+    "Paraformer": {
+      "model_sha256": "3ef6c19369b912f7caf3cef8e545c5ccd1a33d9d7ec792a46668dc41c4b229ec",
+      "tokens_sha256": "4b2d964e18b9cf139b473003b6698fb2ed9a2a5ec55b93daa677b28f578897aa",
+      "options": "num_threads=1"
+    }
+  },
+  "recognizer_runtime": "sherpa-onnx 2.0.4 python wheel, sha256 7b36dccf08068325026bd5424213c531620a2439b0e3486d8846e21a024d7210",
+  "homophones": [
+    {
+      "expected": "示例",
+      "heard": [
+        "市立",
+        "事立",
+        "是历",
+        "是立",
+        "市利",
+        "士立",
+        "世立",
+        "市力",
+        "势立",
+        "势力",
+        "是利",
+        "事利",
+        "事力",
+        "世历",
+        "是力",
+        "示力",
+        "视力",
+        "市历",
+        "室立",
+        "事历",
+        "事例"
+      ]
+    },
+    {
+      "expected": "订",
+      "heard": ["定"]
+    },
+    {
+      "expected": "叫车",
+      "heard": ["轿车", "轎车"]
+    }
+  ],
+  "recipes": {
+    "registered": {
+      "extra_args": []
+    },
+    "rules": {
+      "extra_args": ["--tts-rule-fsts=phone-zh.fst,date-zh.fst,number-zh.fst"]
+    },
+    "slow-1.15": {
+      "extra_args": ["--kokoro-length-scale=1.15"]
+    },
+    "slow-1.3": {
+      "extra_args": ["--kokoro-length-scale=1.3"]
+    },
+    "slow-1.5": {
+      "extra_args": ["--kokoro-length-scale=1.5"]
+    },
+    "fast-0.9": {
+      "extra_args": ["--kokoro-length-scale=0.9"]
+    },
+    "fast-0.8": {
+      "extra_args": ["--kokoro-length-scale=0.8"]
+    },
+    "pause-1": {
+      "extra_args": ["--tts-silence-scale=1"]
+    },
+    "rules-slow-1.3": {
+      "extra_args": [
+        "--tts-rule-fsts=phone-zh.fst,date-zh.fst,number-zh.fst",
+        "--kokoro-length-scale=1.3"
+      ]
+    },
+    "rules-fast-0.85": {
+      "extra_args": [
+        "--tts-rule-fsts=phone-zh.fst,date-zh.fst,number-zh.fst",
+        "--kokoro-length-scale=0.85"
+      ]
+    },
+    "slow-1.05": {
+      "extra_args": ["--kokoro-length-scale=1.05"]
+    },
+    "slow-1.1": {
+      "extra_args": ["--kokoro-length-scale=1.1"]
+    },
+    "slow-1.2": {
+      "extra_args": ["--kokoro-length-scale=1.2"]
+    },
+    "slow-1.4": {
+      "extra_args": ["--kokoro-length-scale=1.4"]
+    },
+    "pause-2": {
+      "extra_args": ["--tts-silence-scale=2"]
+    }
+  },
+  "recipe_files": {
+    "date-zh.fst": "eb8aa079ae3cb81d8f4404992f39d61a0cb990947512b5b8d1e54d1f6980e718",
+    "number-zh.fst": "743f402181fcfebf76cc2f0546b71fa26476e626fbe4e460fb7b4c3a7a8bd5bd",
+    "phone-zh.fst": "1ac2b6fa56b1442320c4de7db08353bab8963a2b57f365eebcdd3a2d3562f8d7"
+  },
+  "turns": [
+    {
+      "turn_id": "utt_l01_01",
+      "case_id": "VA-L01",
+      "input_sha256": "312e253f60dea0cbf39faaf9129d0757973f2a9a5a20f6db0675d5c6f3a9f530",
+      "required_terms": ["明天八點", "示例市立醫院", "改九點", "媽媽坐輪椅"]
+    },
+    {
+      "turn_id": "utt_l01_02",
+      "case_id": "VA-L01",
+      "input_sha256": "d830f1fd46846b90060a5467e40c30b6e05be7425ed4713b96052c1e314cc779",
+      "required_terms": ["示例市仁愛路一段10號", "上車"],
+      "house_number": "10"
+    },
+    {
+      "turn_id": "utt_b01_01",
+      "case_id": "VA-B01",
+      "input_sha256": "db13475ec7628cddce449fff8d34b25231458aef138c7cfbcb2713d905b8dfc4",
+      "required_terms": [
+        "現在",
+        "叫車",
+        "示例信義區松壽路20號",
+        "示例南港軟體園區二期",
+        "一位乘客"
+      ],
+      "house_number": "20"
+    },
+    {
+      "turn_id": "utt_b02_01",
+      "case_id": "VA-B02",
+      "input_sha256": "b26257f5740b2ae4df1c96f68474ae5c42a6380f55c278509f4f214d2b3857ba",
+      "required_terms": [
+        "預約",
+        "明天早上六點半",
+        "示例信義區松壽路20號",
+        "示例機場第一航廈",
+        "兩件大行李"
+      ],
+      "house_number": "20"
+    },
+    {
+      "turn_id": "utt_b03_01",
+      "case_id": "VA-B03",
+      "input_sha256": "55a09f41f517cbb152f3e169b3f97e5bffed9ca9da00de0e1fbe6b60ecd8ee9b",
+      "required_terms": [
+        "明天",
+        "訂單改成早上十點",
+        "人數改三人",
+        "加輪椅",
+        "上車點改到示例站前廣場"
+      ]
+    },
+    {
+      "turn_id": "utt_g01_01",
+      "case_id": "VA-G01",
+      "input_sha256": "9ff4bd043998bfcfac71dd057ab87e302f2b8958e0d9dcf4a4c708595d64bd96",
+      "required_terms": ["中正路", "民生路交叉口", "便當店旁邊", "叫車"]
+    },
+    {
+      "turn_id": "utt_g01_02",
+      "case_id": "VA-G01",
+      "input_sha256": "3182bc5a192bdaee51343a4668d27c67b6da3fc75cb61eb2aa15028700b2f743",
+      "required_terms": ["示例市安南區", "這邊"]
+    },
+    {
+      "turn_id": "utt_g04_01",
+      "case_id": "VA-G04",
+      "input_sha256": "41e353d26d2ad121ed5fb1f344fd3e9e0a0a55677bce868ef1925ff412812808",
+      "required_terms": ["示例大型購物中心", "叫車"]
+    },
+    {
+      "turn_id": "utt_g05_01",
+      "case_id": "VA-G05",
+      "input_sha256": "eaed75a6242740c84c78111c635f7855cf5b4493ce38af099110284e4beae8f6",
+      "required_terms": [
+        "示例市立醫院外面",
+        "推輪椅",
+        "沒辦法過分隔島馬路",
+        "車可以停哪裡"
+      ]
+    },
+    {
+      "turn_id": "utt_c02_01",
+      "case_id": "VA-C02",
+      "input_sha256": "75ec7e0f8f15ae1ab28d6868cb458db3cc57c5477399b66619890ff7967fc8ce",
+      "required_terms": ["現在", "示例松壽路20號", "叫車", "示例南港軟體園區"],
+      "house_number": "20"
+    },
+    {
+      "turn_id": "utt_c03_01",
+      "case_id": "VA-C03",
+      "input_sha256": "eecd8112d82c9fc8a4291ef6ee57ac21f2c480eea6867b29426751eb7b9bea55",
+      "required_terms": ["目的地改去示例西門町", "時間改明天下午三點"]
+    },
+    {
+      "turn_id": "utt_c03_02",
+      "case_id": "VA-C03",
+      "input_sha256": "b3f3f70db71940ca676ea1ad5c9b2153bc0cc587a136774e0d9dc0ec7778df3f",
+      "required_terms": null
+    },
+    {
+      "turn_id": "utt_c12_01",
+      "case_id": "VA-C12",
+      "input_sha256": "4e7a3151faf722490f3135d920b834807ed1fd6d51ffaf05ec6fc34d020a7892",
+      "required_terms": ["等等", "不要訂了", "撤掉"]
+    }
+  ]
+}
