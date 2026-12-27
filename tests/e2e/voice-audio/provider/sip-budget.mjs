@@ -1209,6 +1209,30 @@ const KNOWN_AFTER_CONNECTING = Object.freeze({
   openai_realtime: "region",
   gemini_live: "protocol",
 });
+// A hard per-session output ceiling the Worker itself enforces. There is no
+// such cap in the Worker today, so the default resolver proves nothing; a
+// resolver (code, injected through deps) must read the cap back from the
+// stage settings. Request data can never supply it.
+function outputBoundFrom(deps, scope, env) {
+  const resolve = deps?.outputBoundResolver;
+  if (typeof resolve !== "function") return null;
+  let bound;
+  try {
+    bound = resolve(scope.provider, scope, { ...env });
+  } catch {
+    return null;
+  }
+  const sec = bound?.maxOutputSecondsPerSession;
+  if (
+    bound?.verified !== true ||
+    !Number.isInteger(sec) ||
+    sec < 1 ||
+    sec > 3600
+  ) {
+    return null;
+  }
+  return { maxOutputSecondsPerSession: sec };
+}
 function workerRuntimeProblem(workerResolvers, scope, env) {
   // Settings that put a double, a proxy or other code between main() and the
   // provider (native-worker-stage.mjs checkSettings): the stage refuses them.
@@ -1591,10 +1615,11 @@ function buildReferenceBreakdown(caseId, provider, durations) {
     ...sessionDecomposition(caseId, provider, durations),
     audioInputMaxSecondsPerUnit:
       EXECUTION_ENVELOPE.perCaseSyntheticCallerAudioMaxSeconds,
-    audioOutputMaxSecondsPerUnit: Math.max(
+    // Original (non-SIP) pricing, same as budget-and-privacy.mjs; the SIP
+    // output ceiling is separate and only exists with a verified bound.
+    audioOutputMaxSecondsPerUnit:
       EXECUTION_ENVELOPE.perCaseProviderOutputAudioMaxSeconds,
-      EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
-    ),
+    sipOutputBound: "requires_verified_worker_output_cap",
     ttsMaxChars: CONSERVATIVE_PRICING_SCHEDULE.cloud_tts_max_chars_per_case,
     jobComputeSeconds: EXECUTION_ENVELOPE.taskTimeoutSeconds,
     jobVcpu: 1,
@@ -1993,12 +2018,22 @@ function evaluateIndependentSipPlan(request, governance, binding, deps) {
   const workerPolicy = workerConfigPolicy(executionPlan.workerConfig.env);
 
   const baseAudioIn = EXECUTION_ENVELOPE.perCaseSyntheticCallerAudioMaxSeconds;
-  // Nothing on the SIP path truncates provider output (the Worker forwards the
-  // whole stream; measured 31 s per 60 s wire against a 30 s assumption), so the
-  // only enforceable ceiling is the session's wall clock: price the full unit.
+  // Nothing on the SIP path truncates provider output: the Worker forwards the
+  // whole stream, and a provider may deliver faster than real time, so neither
+  // wall clock nor reconnect count bounds it (measured 183 s over 180 s). Only
+  // a Worker-enforced output cap, verified by code (never request data), is a
+  // hard ceiling; without one every case is refused.
+  const outputBound = outputBoundFrom(
+    deps,
+    scope,
+    executionPlan.workerConfig.env,
+  );
+  if (!outputBound) {
+    return refuse("sip_provider_output_unbounded", { runSha256 });
+  }
   const baseAudioOut = Math.max(
     EXECUTION_ENVELOPE.perCaseProviderOutputAudioMaxSeconds,
-    EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
+    outputBound.maxOutputSecondsPerSession,
   );
   const baseTextTokens =
     CONSERVATIVE_PRICING_SCHEDULE.gemini_live_max_context_text_tokens_per_session;
@@ -2352,7 +2387,7 @@ function evaluateIndependentSipPlan(request, governance, binding, deps) {
           entry.audioInputMaxSecondsPerUnit,
           EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
         ),
-        audioOutputMaxSecondsPerUnit: entry.audioOutputMaxSecondsPerUnit,
+        audioOutputMaxSecondsPerUnit: baseAudioOut,
         maxContextTextTokensPerSession: entry.maxContextTextTokensPerSession,
       });
     }

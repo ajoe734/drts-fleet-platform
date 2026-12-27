@@ -104,12 +104,13 @@ const STAND_IN_RESOLVERS = {
   },
 };
 const preflightSipBudget = (request, control, sipControl) =>
-  preflightSipBudgetWith(
-    request,
-    control,
-    sipControl,
-    REAL_RESOLVERS ? undefined : { workerResolvers: STAND_IN_RESOLVERS },
-  );
+  preflightSipBudgetWith(request, control, sipControl, {
+    ...(REAL_RESOLVERS ? {} : { workerResolvers: STAND_IN_RESOLVERS }),
+    outputBoundResolver: () => ({
+      verified: true,
+      maxOutputSecondsPerSession: 60,
+    }),
+  });
 
 const offline = () => assert.fail("unexpected network activity");
 const fetchGuard = mock.method(globalThis, "fetch", offline);
@@ -2858,4 +2859,56 @@ test("provider output is priced at the whole session: a 30 s per-unit claim is r
     assert.equal(result.reason, "budget_unverified");
     assert.equal(result.liveAuthorized, false);
   }
+});
+
+test("SIP output without a verified Worker output cap is refused", () => {
+  const p = PINNED_PRICED_PROFILES[0];
+  const f = prepareFor(p, ["VA-R03"], 5 * USD);
+  const s = sipControlFixture(f, { readonlyProbe: "none" });
+  const deps = REAL_RESOLVERS ? {} : { workerResolvers: STAND_IN_RESOLVERS };
+  const none = preflightSipBudgetWith(f.request, f.control, s, deps);
+  assert.equal(none.ok, false);
+  assert.equal(none.reason, "sip_provider_output_unbounded");
+  assert.equal(none.liveAuthorized, false);
+  for (const bad of [
+    { verified: false, maxOutputSecondsPerSession: 60 },
+    { verified: true },
+    { verified: true, maxOutputSecondsPerSession: 0 },
+    { verified: true, maxOutputSecondsPerSession: 1.5 },
+  ]) {
+    const r = preflightSipBudgetWith(f.request, f.control, s, {
+      ...deps,
+      outputBoundResolver: () => bad,
+    });
+    assert.equal(r.reason, "sip_provider_output_unbounded");
+  }
+  // request data cannot carry the bound
+  const forged = JSON.parse(JSON.stringify(s));
+  forged.outputBound = { verified: true, maxOutputSecondsPerSession: 60 };
+  assert.equal(
+    preflightSipBudgetWith(f.request, f.control, forged, deps).ok,
+    false,
+  );
+});
+
+test("a verified output cap above the declared or priced output is refused", () => {
+  const p = PINNED_PRICED_PROFILES[0];
+  const f = prepareFor(p, ["VA-R03"], 5 * USD);
+  const s = sipControlFixture(f, { readonlyProbe: "none" });
+  const deps = REAL_RESOLVERS ? {} : { workerResolvers: STAND_IN_RESOLVERS };
+  const at = (sec) =>
+    preflightSipBudgetWith(f.request, f.control, s, {
+      ...deps,
+      outputBoundResolver: () => ({
+        verified: true,
+        maxOutputSecondsPerSession: sec,
+      }),
+    });
+  assert.equal(at(60).ok, true);
+  // 61 s per session exceeds the declared 60 s unit: refused, never clamped.
+  const over = at(61);
+  assert.equal(over.ok, false);
+  assert.equal(over.reason, "budget_unverified");
+  // a lower cap changes the priced total, so the control's estimate no longer binds
+  assert.equal(at(30).reason, "sip_estimate_mismatch");
 });

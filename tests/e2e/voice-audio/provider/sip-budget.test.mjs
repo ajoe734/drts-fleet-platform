@@ -313,7 +313,7 @@ for (const provider of providers) {
       assert.equal(r06.referenceBreakdown.sessions, 5);
       assert.equal(r06.referenceBreakdown.costUnits, 7);
       assert.equal(r06.referenceBreakdown.audioInputMaxSecondsPerUnit, 20);
-      assert.equal(r06.referenceBreakdown.audioOutputMaxSecondsPerUnit, 60);
+      assert.equal(r06.referenceBreakdown.audioOutputMaxSecondsPerUnit, 30);
       assert.equal(r06.referenceBreakdown.ttsMaxChars, 400);
       assert.equal(r06.referenceBreakdown.jobComputeSeconds, 900);
       assert.equal(r06.referenceBreakdown.jobVcpu, 1);
