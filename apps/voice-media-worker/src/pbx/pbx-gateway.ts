@@ -548,6 +548,18 @@ export class PbxGateway extends EventEmitter {
     return this.getPlaybackSocket(sessionId).capturePlaybackFence();
   }
 
+  releasePlaybackFence(sessionId: string, fence: PbxPlaybackFence): void {
+    const connectionId = this.sessionToConnection.get(sessionId);
+    if (
+      !connectionId ||
+      connectionId !== fence.connectionId ||
+      this.carrierHandoff.has(connectionId)
+    ) {
+      return;
+    }
+    this.mediaSockets.get(connectionId)?.releasePlaybackFence(fence);
+  }
+
   async awaitPlaybackBoundary(
     sessionId: string,
     fence: PbxPlaybackFence,

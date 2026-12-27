@@ -2481,3 +2481,183 @@ describe("DEV-41: leg invalidation, carrier-frame XOFF cap, and rejected generat
     expect(leaked).toEqual([]);
   });
 });
+
+describe("releasePlaybackFence revokes only abandoned playback reservations", () => {
+  it.each([false, true] as const)(
+    "restores reframing and paired idle clock on the same live leg (sentAudio=%s)",
+    async (withAudio) => {
+      const { gateway, media } = await pairedGateway();
+      await gateway.activateAuthorizedRecording(sessionId, "consented");
+      const captureId =
+        gateway.controller.bookingPlaybackContext(sessionId)?.captureId;
+      expect(captureId).toBeTruthy();
+
+      const fence = gateway.capturePlaybackFence(sessionId);
+      expect(gateway.getOutboundFrameLayout(sessionId)).toBeUndefined();
+      media.sent.length = 0;
+
+      if (withAudio) {
+        gateway.sendAudio(sessionId, new Uint8Array(160).fill(0x12));
+        vi.advanceTimersByTime(400);
+        // Controlled readback sent audio with no STOP marker yet: idle clock stays suppressed.
+        expect(
+          media.sent.filter(
+            (x): x is Uint8Array =>
+              typeof x !== "string" && x.length === 160 && x[0] === 0xff,
+          ),
+        ).toEqual([]);
+      }
+
+      const beforeRelease = media.sent.length;
+      gateway.releasePlaybackFence(sessionId, fence);
+
+      expect(gateway.isRecordingNoticeCurrent(sessionId, fence)).toBe(false);
+      await expect(
+        gateway.awaitPlaybackBoundary(
+          sessionId,
+          fence,
+          new AbortController().signal,
+        ),
+      ).rejects.toThrow("pbx_playback_fence_stale");
+      expect(gateway.getOutboundFrameLayout(sessionId)).toEqual({
+        frameSize: 160,
+        pendingTailBytes: 0,
+      });
+      const controlFrames = media.sent
+        .slice(beforeRelease)
+        .filter((x): x is string => typeof x === "string");
+      expect(controlFrames).toEqual([]);
+
+      const idleMark = media.sent.length;
+      vi.advanceTimersByTime(400);
+      expectIdle(media.sent.slice(idleMark));
+
+      const speech80Mark = media.sent.length;
+      for (let i = 0; i < 4; i++) {
+        gateway.sendAudio(sessionId, new Uint8Array(80).fill(0x23));
+      }
+      const speech80 = media.sent
+        .slice(speech80Mark)
+        .filter((x): x is Uint8Array => typeof x !== "string" && x[0] === 0x23);
+      expect(speech80.map((frame) => frame.length)).toEqual([160, 160]);
+      const post80IdleMark = media.sent.length;
+      vi.advanceTimersByTime(400);
+      expectIdle(media.sent.slice(post80IdleMark));
+
+      const speech160Mark = media.sent.length;
+      for (let i = 0; i < 2; i++) {
+        gateway.sendAudio(sessionId, new Uint8Array(160).fill(0x24));
+      }
+      const speech160 = media.sent
+        .slice(speech160Mark)
+        .filter((x): x is Uint8Array => typeof x !== "string" && x[0] === 0x24);
+      expect(speech160.map((frame) => frame.length)).toEqual([160, 160]);
+      const post160IdleMark = media.sent.length;
+      vi.advanceTimersByTime(400);
+      expectIdle(media.sent.slice(post160IdleMark));
+
+      expect(
+        gateway.controller.bookingPlaybackContext(sessionId)?.captureId,
+      ).toBe(captureId);
+      expect(
+        gateway.controller.isMediaConnectionCurrent(sessionId, "conn-1"),
+      ).toBe(true);
+    },
+  );
+
+  it("ignores late cleanup and forged fence copies without disturbing a newer readback", async () => {
+    const { gateway, media } = await pairedGateway();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+
+    const fence1 = gateway.capturePlaybackFence(sessionId);
+    const fence2 = gateway.capturePlaybackFence(sessionId);
+    expect(gateway.isRecordingNoticeCurrent(sessionId, fence1)).toBe(false);
+    expect(gateway.isRecordingNoticeCurrent(sessionId, fence2)).toBe(true);
+
+    // Late release of superseded fence1 and forged shallow copy of fence2 are no-ops.
+    gateway.releasePlaybackFence(sessionId, fence1);
+    gateway.releasePlaybackFence(sessionId, { ...fence2 });
+    expect(gateway.isRecordingNoticeCurrent(sessionId, fence2)).toBe(true);
+    expect(gateway.getOutboundFrameLayout(sessionId)).toBeUndefined();
+
+    media.sent.length = 0;
+    gateway.sendAudio(sessionId, noticeAudio);
+    const pending = gateway.awaitPlaybackBoundary(
+      sessionId,
+      fence2,
+      new AbortController().signal,
+    );
+    const markerId = String(media.sent.at(-1)).split(" ")[1];
+    media.receive(`MEDIA_BUFFERING_COMPLETED ${markerId}`);
+    await expect(pending).resolves.toMatchObject({
+      sessionId,
+      connectionId: "conn-1",
+      markerId,
+    });
+
+    // Late cleanup after completion must keep fence2 current and paired playout intact.
+    gateway.releasePlaybackFence(sessionId, fence2);
+    expect(gateway.isRecordingNoticeCurrent(sessionId, fence2)).toBe(true);
+    expect(gateway.getOutboundFrameLayout(sessionId)).toEqual({
+      frameSize: 160,
+      pendingTailBytes: 0,
+    });
+    const idleMark = media.sent.length;
+    vi.advanceTimersByTime(400);
+    expectIdle(media.sent.slice(idleMark));
+  });
+
+  it("is a safe no-op emitting no wire frames under XOFF, human handoff, close, and leg invalidation", async () => {
+    // Under MEDIA_XOFF
+    const xoff = await pairedGateway();
+    await xoff.gateway.activateAuthorizedRecording(sessionId, "consented");
+    const xoffFence = xoff.gateway.capturePlaybackFence(sessionId);
+    xoff.media.receive("MEDIA_XOFF");
+    xoff.media.sent.length = 0;
+    expect(() =>
+      xoff.gateway.releasePlaybackFence(sessionId, xoffFence),
+    ).not.toThrow();
+    vi.advanceTimersByTime(400);
+    expect(xoff.media.sent).toEqual([]);
+
+    // During human handoff fence
+    const handoff = await pairedGateway();
+    await handoff.gateway.activateAuthorizedRecording(sessionId, "consented");
+    const handoffFence = handoff.gateway.capturePlaybackFence(sessionId);
+    expect(handoff.gateway.fencePendingHumanHandoff(sessionId)).toBe(true);
+    handoff.media.sent.length = 0;
+    expect(() =>
+      handoff.gateway.releasePlaybackFence(sessionId, handoffFence),
+    ).not.toThrow();
+    vi.advanceTimersByTime(400);
+    expect(handoff.media.sent).toEqual([]);
+
+    // After socket close
+    const closed = await pairedGateway();
+    await closed.gateway.activateAuthorizedRecording(sessionId, "consented");
+    const closedFence = closed.gateway.capturePlaybackFence(sessionId);
+    closed.media.emit("close");
+    closed.media.sent.length = 0;
+    expect(() =>
+      closed.gateway.releasePlaybackFence(sessionId, closedFence),
+    ).not.toThrow();
+    expect(closed.media.sent).toEqual([]);
+
+    // After leg invalidation (ChannelDestroyed)
+    const destroyed = await pairedGateway();
+    await destroyed.gateway.activateAuthorizedRecording(sessionId, "consented");
+    const destroyedFence = destroyed.gateway.capturePlaybackFence(sessionId);
+    await destroyed.gateway.controller.handleEvent({
+      type: "ChannelDestroyed",
+      application: carrier.application,
+      channel: carrier.channel,
+      cause: 16,
+    });
+    destroyed.media.sent.length = 0;
+    expect(() =>
+      destroyed.gateway.releasePlaybackFence(sessionId, destroyedFence),
+    ).not.toThrow();
+    vi.advanceTimersByTime(400);
+    expect(destroyed.media.sent).toEqual([]);
+  });
+});

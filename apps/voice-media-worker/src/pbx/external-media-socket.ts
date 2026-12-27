@@ -663,6 +663,34 @@ export class ExternalMediaSocket {
     return fence;
   }
 
+  /** Revokes an uncompleted playback reservation for `fence` only.
+   * Late cleanup for an already-settled, invalidated, or superseded fence is
+   * a no-op so it can never disrupt a newer readback or the paired playout
+   * clock on this leg. */
+  releasePlaybackFence(fence: PbxPlaybackFence): void {
+    const capture = this.playbackCapture;
+    if (!capture || capture.fence !== fence) return;
+    if (!this.ensureConnectionCurrent()) return;
+    this.playbackGeneration++;
+    delete this.playbackCapture;
+    clearTimeout(this.readbackTimer);
+    delete this.readbackTimer;
+    this.pendingBoundary?.finish(
+      new Error("pbx_playback_boundary_invalidated"),
+    );
+    if (this.ready && !this.paused && this.ensureConnectionCurrent()) {
+      if (this.queue.length) {
+        try {
+          this.flushQueue();
+        } catch {
+          this.close();
+          return;
+        }
+      }
+      this.refillPairedPlayout();
+    }
+  }
+
   /** Call only after every readback frame has confirmed transmission. The
    * marker proves release by the PBX queue for this leg, not carrier receipt.
    */
