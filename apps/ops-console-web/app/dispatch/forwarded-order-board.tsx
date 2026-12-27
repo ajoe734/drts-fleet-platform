@@ -122,10 +122,31 @@ function sortReconciliationIssues(issues: ForwarderReconciliationIssue[]) {
   );
 }
 
+function resolveOrderOfferEpoch(order: ForwardedOrderRecord): number {
+  const persistedEpoch =
+    typeof order.offerEpoch === "number" &&
+    Number.isFinite(order.offerEpoch) &&
+    order.offerEpoch > 0
+      ? order.offerEpoch
+      : 0;
+  const maxAuditEpoch = (order.driverActionAudits ?? []).reduce(
+    (max, entry) =>
+      typeof entry.offerEpoch === "number" && entry.offerEpoch > max
+        ? entry.offerEpoch
+        : max,
+    0,
+  );
+  return Math.max(
+    persistedEpoch,
+    maxAuditEpoch,
+    order.status !== "received" ? 1 : 0,
+  );
+}
+
 function orderRevisionKey(order: ForwardedOrderRecord): string {
   return JSON.stringify([
     order.mirrorOrderId,
-    order.offerEpoch ?? 0,
+    resolveOrderOfferEpoch(order),
     order.updatedAt,
     order.status,
     order.lastNativeStatus ?? null,
@@ -141,7 +162,8 @@ function compareOrderRevision(
   left: ForwardedOrderRecord,
   right: ForwardedOrderRecord,
 ): number {
-  const epochDiff = (left.offerEpoch ?? 0) - (right.offerEpoch ?? 0);
+  const epochDiff =
+    resolveOrderOfferEpoch(left) - resolveOrderOfferEpoch(right);
   if (epochDiff !== 0) {
     return epochDiff;
   }
@@ -1091,6 +1113,7 @@ export function ForwardedOrderBoard({
     }
 
     const targetOrderId = targetOrder.mirrorOrderId;
+    const expectedOfferEpoch = resolveOrderOfferEpoch(targetOrder);
     const submitSelectionVersion = selectionVersionRef.current;
     const requestSeq = beginOrderSubmit(targetOrderId, "sync");
     setError(null);
@@ -1102,6 +1125,7 @@ export function ForwardedOrderBoard({
         {
           body: {
             nativeStatus,
+            expectedOfferEpoch,
             ...(payload.value ? { payload: payload.value } : {}),
           },
         },
@@ -1146,6 +1170,7 @@ export function ForwardedOrderBoard({
     }
 
     const targetOrderId = targetOrder.mirrorOrderId;
+    const expectedOfferEpoch = resolveOrderOfferEpoch(targetOrder);
     const submitSelectionVersion = selectionVersionRef.current;
     const requestSeq = beginOrderSubmit(targetOrderId, "fallback");
     setError(null);
@@ -1157,6 +1182,7 @@ export function ForwardedOrderBoard({
         {
           body: {
             reason,
+            expectedOfferEpoch,
             requestedBy: manualFallbackDraft.requestedBy.trim() || null,
             notes: manualFallbackDraft.notes.trim() || null,
           },
@@ -1203,6 +1229,7 @@ export function ForwardedOrderBoard({
     }
 
     const targetOrderId = targetOrder.mirrorOrderId;
+    const expectedOfferEpoch = resolveOrderOfferEpoch(targetOrder);
     const submitSelectionVersion = selectionVersionRef.current;
     const requestSeq = beginOrderSubmit(targetOrderId, "error");
     setError(null);
@@ -1215,6 +1242,7 @@ export function ForwardedOrderBoard({
           body: {
             errorCode,
             errorMessage,
+            expectedOfferEpoch,
             retryable: syncErrorDraft.retryable,
             nativeStatus: syncErrorDraft.nativeStatus.trim() || undefined,
             manualFallbackReason:
@@ -1273,6 +1301,7 @@ export function ForwardedOrderBoard({
     }
 
     const targetOrderId = targetOrder.mirrorOrderId;
+    const expectedOfferEpoch = resolveOrderOfferEpoch(targetOrder);
     const submitSelectionVersion = selectionVersionRef.current;
     const requestSeq = beginOrderSubmit(targetOrderId, "reconcile");
     setError(null);
@@ -1285,6 +1314,7 @@ export function ForwardedOrderBoard({
           body: {
             nativeStatus,
             mismatchCount,
+            expectedOfferEpoch,
             notes: reconciliationDraft.notes.trim() || undefined,
             ...(payload.value ? { payload: payload.value } : {}),
           },

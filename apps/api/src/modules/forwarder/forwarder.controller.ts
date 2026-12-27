@@ -55,6 +55,10 @@ import {
 import { RegulatoryRegistryService } from "../regulatory-registry/regulatory-registry.service";
 import { ForwarderService } from "./forwarder.service";
 
+type ForwarderDispatchCommandWithOfferEpoch<T> = T & {
+  expectedOfferEpoch?: number;
+};
+
 @Controller()
 export class ForwarderController {
   constructor(
@@ -522,6 +526,25 @@ export class ForwarderController {
     return value;
   }
 
+  private parseClientOptionalOfferEpoch(value: unknown): number | undefined {
+    if (value === undefined || value === null) {
+      return undefined;
+    }
+    if (
+      typeof value !== "number" ||
+      !Number.isSafeInteger(value) ||
+      value < 0
+    ) {
+      throw new ApiRequestError(
+        HttpStatus.BAD_REQUEST,
+        "INVALID_OFFER_EPOCH",
+        "expectedOfferEpoch must be a non-negative safe integer.",
+        { expectedOfferEpoch: value },
+      );
+    }
+    return value;
+  }
+
   private async assertDriverCanPerformForwardedAction(
     taskId: string,
     driverId: string,
@@ -782,10 +805,10 @@ export class ForwarderController {
   }
 
   @Get("forwarder/orders")
-  listForwardedOrders(@Headers("x-request-id") requestId?: string) {
+  async listForwardedOrders(@Headers("x-request-id") requestId?: string) {
     return toApiSuccessEnvelope(
       {
-        items: this.forwarderService.listOrders(),
+        items: await this.forwarderService.listOrdersForRead(),
       },
       requestId,
     );
@@ -1153,9 +1176,11 @@ export class ForwarderController {
   @Post("forwarder/orders/:orderId/sync-failed")
   async reportSyncFailure(
     @Param("orderId") orderId: string,
-    @Body() command: ReportForwarderSyncFailureCommand,
+    @Body()
+    command: ForwarderDispatchCommandWithOfferEpoch<ReportForwarderSyncFailureCommand>,
     @Headers("x-request-id") requestId?: string,
   ) {
+    this.parseClientOptionalOfferEpoch(command?.expectedOfferEpoch);
     return toApiSuccessEnvelope(
       await this.forwarderService.reportSyncFailure(
         orderId,
@@ -1169,9 +1194,11 @@ export class ForwarderController {
   @Post("forwarder/orders/:orderId/manual-fallback")
   async engageManualFallback(
     @Param("orderId") orderId: string,
-    @Body() command: EngageForwarderManualFallbackCommand,
+    @Body()
+    command: ForwarderDispatchCommandWithOfferEpoch<EngageForwarderManualFallbackCommand>,
     @Headers("x-request-id") requestId?: string,
   ) {
+    this.parseClientOptionalOfferEpoch(command?.expectedOfferEpoch);
     return toApiSuccessEnvelope(
       await this.forwarderService.engageManualFallback(
         orderId,
@@ -1185,9 +1212,11 @@ export class ForwarderController {
   @Post("forwarder/orders/:orderId/reconciliation/complete")
   async completeReconciliation(
     @Param("orderId") orderId: string,
-    @Body() command: CompleteForwarderReconciliationCommand,
+    @Body()
+    command: ForwarderDispatchCommandWithOfferEpoch<CompleteForwarderReconciliationCommand>,
     @Headers("x-request-id") requestId?: string,
   ) {
+    this.parseClientOptionalOfferEpoch(command?.expectedOfferEpoch);
     return toApiSuccessEnvelope(
       await this.forwarderService.completeReconciliation(
         orderId,
@@ -1201,9 +1230,11 @@ export class ForwarderController {
   @Post("forwarder/orders/:orderId/sync-status")
   async syncNativeStatus(
     @Param("orderId") orderId: string,
-    @Body() command: SyncForwardedOrderStatusCommand,
+    @Body()
+    command: ForwarderDispatchCommandWithOfferEpoch<SyncForwardedOrderStatusCommand>,
     @Headers("x-request-id") requestId?: string,
   ) {
+    this.parseClientOptionalOfferEpoch(command?.expectedOfferEpoch);
     return toApiSuccessEnvelope(
       await this.forwarderService.syncNativeStatus(orderId, command, requestId),
       requestId,
@@ -1221,30 +1252,30 @@ export class ForwarderController {
   }
 
   @Get("forwarder/orders/sync-errors")
-  listSyncErrors(@Headers("x-request-id") requestId?: string) {
+  async listSyncErrors(@Headers("x-request-id") requestId?: string) {
     return toApiSuccessEnvelope(
       {
-        items: this.forwarderService.listSyncErrors(),
+        items: await this.forwarderService.listSyncErrorsForRead(),
       },
       requestId,
     );
   }
 
   @Get("forwarder/reconciliation-jobs")
-  listReconciliationJobs(@Headers("x-request-id") requestId?: string) {
+  async listReconciliationJobs(@Headers("x-request-id") requestId?: string) {
     return toApiSuccessEnvelope(
       {
-        items: this.forwarderService.listReconciliationJobs(),
+        items: await this.forwarderService.listReconciliationJobsForRead(),
       },
       requestId,
     );
   }
 
   @Get("forwarder/reconciliation-issues")
-  listReconciliationIssues(@Headers("x-request-id") requestId?: string) {
+  async listReconciliationIssues(@Headers("x-request-id") requestId?: string) {
     return toApiSuccessEnvelope(
       {
-        items: this.forwarderService.listReconciliationIssues(),
+        items: await this.forwarderService.listReconciliationIssuesForRead(),
       },
       requestId,
     );

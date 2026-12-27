@@ -79,6 +79,10 @@ type ForwarderSyncStatus =
   | "lost_race"
   | "cancelled_by_platform";
 
+type ForwarderCommandWithOfferEpoch<T> = T & {
+  expectedOfferEpoch?: number;
+};
+
 const FORWARDER_SYNC_STATUS_MAP: Record<
   ForwarderSyncStatus,
   ForwardedOrderRecord["status"]
@@ -754,19 +758,32 @@ export class ForwarderService implements OnModuleInit {
     return this.buildDriverTaskViews(driverId, ownedTasks, ownedOrders);
   }
 
-  async listDriverTaskViewsForRead(driverId: string) {
-    this.assertNonBlank(driverId, "driverId");
-    const ownedTasks = (
-      (await this.ownedMobilityService?.listDriverTasksForRead()) ?? []
-    ).filter((task) => task.driverId === driverId);
-    const ownedOrders = new Map(
-      (
-        (await this.ownedMobilityService?.listOrdersForRead([
-          ...new Set(ownedTasks.map((task) => task.orderId)),
-        ])) ?? []
-      ).map((order) => [order.orderId, order]),
-    );
-    if (this.isRepositoryReadbackEnabled() && this.forwarderRepository) {
+  async listOrdersForRead() {
+    await this.refreshForwardedOrdersForRead();
+    return this.listOrders();
+  }
+
+  async listReconciliationIssuesForRead() {
+    await this.refreshForwardedOrdersForRead();
+    return this.listReconciliationIssues();
+  }
+
+  async listSyncErrorsForRead() {
+    await this.refreshForwardedOrdersForRead();
+    return this.listSyncErrors();
+  }
+
+  async listReconciliationJobsForRead() {
+    await this.refreshForwardedOrdersForRead();
+    return this.listReconciliationJobs();
+  }
+
+  private async refreshForwardedOrdersForRead() {
+    if (
+      this.isRepositoryReadbackEnabled() &&
+      this.forwarderRepository &&
+      typeof this.forwarderRepository.loadState === "function"
+    ) {
       // A single bulk `loadState()` read reconciles both gaps without one
       // query per order:
       // 1) A locally-known forwarded order -- in ANY status, not only ones
@@ -807,6 +824,21 @@ export class ForwarderService implements OnModuleInit {
         }
       }
     }
+  }
+
+  async listDriverTaskViewsForRead(driverId: string) {
+    this.assertNonBlank(driverId, "driverId");
+    const ownedTasks = (
+      (await this.ownedMobilityService?.listDriverTasksForRead()) ?? []
+    ).filter((task) => task.driverId === driverId);
+    const ownedOrders = new Map(
+      (
+        (await this.ownedMobilityService?.listOrdersForRead([
+          ...new Set(ownedTasks.map((task) => task.orderId)),
+        ])) ?? []
+      ).map((order) => [order.orderId, order]),
+    );
+    await this.refreshForwardedOrdersForRead();
     const presenceByPlatform = new Map<
       PlatformCode,
       PlatformPresenceRecord | null
@@ -2947,7 +2979,7 @@ export class ForwarderService implements OnModuleInit {
   }
 
   // Shared by `refreshOrderFromRepository` (one order, one query) and
-  // `listDriverTaskViewsForRead` (every known order, reconciled in-memory
+  // `refreshForwardedOrdersForRead` (every known order, reconciled in-memory
   // against a SINGLE bulk `loadState()` already fetched for that call) so
   // list reads can pick up another instance's status/round changes without
   // issuing one extra query per locally-known order.
@@ -2992,6 +3024,12 @@ export class ForwarderService implements OnModuleInit {
               (persisted.status !== local.status ||
                 persisted.acceptedDriverId !== local.acceptedDriverId ||
                 persisted.lastNativeStatus !== local.lastNativeStatus ||
+                persisted.reconciliationJob?.status !==
+                  local.reconciliationJob?.status ||
+                persisted.reconciliationJob?.reconciliationJobId !==
+                  local.reconciliationJob?.reconciliationJobId ||
+                persisted.manualFallback.required !==
+                  local.manualFallback.required ||
                 !this.areStringArraysEqual(
                   persisted.candidateDriverIds,
                   local.candidateDriverIds,
@@ -4447,23 +4485,26 @@ export class ForwarderService implements OnModuleInit {
 
   async reportSyncFailure(
     orderId: string,
-    command: ReportForwarderSyncFailureCommand,
+    command: ForwarderCommandWithOfferEpoch<ReportForwarderSyncFailureCommand>,
     requestId?: string,
   ) {
+    const expectedOfferEpoch = this.parseOptionalExpectedOfferEpoch(
+      command.expectedOfferEpoch,
+    );
     return this.withLock(orderId, async () => {
       for (let attempt = 0; attempt < 4; attempt += 1) {
         const canonical = this.isRepositoryReadbackEnabled()
           ? await this.refreshOrderFromRepository(orderId)
           : this.requireOrder(orderId);
+        this.assertExpectedOfferEpoch(canonical, expectedOfferEpoch);
         const draft = this.cloneOrder(canonical);
         const restoredEpoch = Math.max(
           draft.offerEpoch ?? 0,
           this.orderOfferEpochs.get(draft.mirrorOrderId) ?? 0,
           this.resolveRestoredOfferEpoch(canonical),
+          1,
         );
-        if (restoredEpoch > 0) {
-          draft.offerEpoch = restoredEpoch;
-        }
+        draft.offerEpoch = restoredEpoch;
         let outcome: { order: ForwardedOrderRecord; persisted: boolean };
         try {
           outcome = await this.markSyncFailed(
@@ -4518,13 +4559,17 @@ export class ForwarderService implements OnModuleInit {
 
   async engageManualFallback(
     orderId: string,
-    command: EngageForwarderManualFallbackCommand,
+    command: ForwarderCommandWithOfferEpoch<EngageForwarderManualFallbackCommand>,
     requestId?: string,
   ) {
+    const expectedOfferEpoch = this.parseOptionalExpectedOfferEpoch(
+      command.expectedOfferEpoch,
+    );
     return this.withLock(orderId, async () => {
       const canonical = this.isRepositoryReadbackEnabled()
         ? await this.refreshOrderFromRepository(orderId)
         : this.requireOrder(orderId);
+      this.assertExpectedOfferEpoch(canonical, expectedOfferEpoch);
       if (
         canonical.status === "confirmed_by_platform" ||
         canonical.status === "completed_synced" ||
@@ -4858,14 +4903,84 @@ export class ForwarderService implements OnModuleInit {
     return repeat && !maskedOrQueued;
   }
 
+  private parseOptionalExpectedOfferEpoch(value: unknown): number | undefined {
+    if (value === undefined || value === null) {
+      return undefined;
+    }
+    if (
+      typeof value !== "number" ||
+      !Number.isSafeInteger(value) ||
+      value < 0
+    ) {
+      throw new ApiRequestError(
+        HttpStatus.BAD_REQUEST,
+        "INVALID_OFFER_EPOCH",
+        "expectedOfferEpoch must be a non-negative safe integer.",
+        { expectedOfferEpoch: value },
+      );
+    }
+    return value;
+  }
+
+  private assertExpectedOfferEpoch(
+    order: ForwardedOrderRecord,
+    expectedOfferEpoch?: number,
+  ): void {
+    if (expectedOfferEpoch === undefined) {
+      return;
+    }
+    const currentOfferEpoch = Math.max(
+      order.offerEpoch ?? 0,
+      this.orderOfferEpochs.get(order.mirrorOrderId) ?? 0,
+      this.resolveRestoredOfferEpoch(order),
+    );
+    if (expectedOfferEpoch !== currentOfferEpoch) {
+      throw new ApiRequestError(
+        HttpStatus.CONFLICT,
+        "FORWARDED_OFFER_SUPERSEDED",
+        "Forwarded offer round changed before this dispatch action was applied. Re-read the order and try again.",
+        {
+          orderId: order.mirrorOrderId,
+          expectedOfferEpoch,
+          currentOfferEpoch,
+          status: order.status,
+        },
+      );
+    }
+  }
+
+  private resolveSnapshotOutcomeStatus(
+    snapshot: Record<string, unknown>,
+  ): ForwardedOrderStatus | null {
+    const raw = snapshot.nativeStatus;
+    if (typeof raw === "string" && raw in FORWARDER_SYNC_STATUS_MAP) {
+      return FORWARDER_SYNC_STATUS_MAP[raw as ForwarderSyncStatus];
+    }
+    return null;
+  }
+
   private nativeSnapshot(
     order: ForwardedOrderRecord,
     command?: SyncForwardedOrderStatusCommand,
+    committedOutcome?: ForwardedOrderStatus | null,
   ) {
     const snapshot = { ...order.authoritativeSnapshot };
     // Keep routing updates, but never attribute an older result's evidence or
-    // ordering metadata to a new offer or a later payload.
-    const changed = !command || snapshot.nativeStatus !== command.nativeStatus;
+    // ordering metadata to a new offer or a later payload. Also never inherit
+    // unconfirmed draft fields stored on a sync_failed mirror when its snapshot
+    // nativeStatus does not match the last acknowledged platform outcome.
+    const effectiveCommittedOutcome =
+      committedOutcome !== undefined
+        ? committedOutcome
+        : this.recordedPlatformOutcome(order);
+    const snapshotStatus = this.resolveSnapshotOutcomeStatus(snapshot);
+    const snapshotMatchesCommitted =
+      order.status !== "sync_failed" ||
+      (snapshotStatus !== null && snapshotStatus === effectiveCommittedOutcome);
+    const changed =
+      !command ||
+      !snapshotMatchesCommitted ||
+      snapshot.nativeStatus !== command.nativeStatus;
     delete snapshot.providerSequence;
     delete snapshot.providerOccurredAt;
     delete snapshot.providerEventRef;
@@ -4893,9 +5008,12 @@ export class ForwarderService implements OnModuleInit {
 
   async syncNativeStatus(
     orderId: string,
-    command: SyncForwardedOrderStatusCommand,
+    command: ForwarderCommandWithOfferEpoch<SyncForwardedOrderStatusCommand>,
     requestId?: string,
   ) {
+    const expectedOfferEpoch = this.parseOptionalExpectedOfferEpoch(
+      command.expectedOfferEpoch,
+    );
     return this.withLock(orderId, async () => {
       const nextStatus = this.resolveNextStatus(command.nativeStatus);
 
@@ -4909,6 +5027,7 @@ export class ForwarderService implements OnModuleInit {
         };
       };
       const buildSyncDraft = (canonical: ForwardedOrderRecord) => {
+        this.assertExpectedOfferEpoch(canonical, expectedOfferEpoch);
         if (this.isRepeatedNativeEvent(canonical, nextStatus, command))
           return null;
         const draft = this.cloneOrder(canonical);
@@ -4916,10 +5035,9 @@ export class ForwarderService implements OnModuleInit {
           draft.offerEpoch ?? 0,
           this.orderOfferEpochs.get(draft.mirrorOrderId) ?? 0,
           this.resolveRestoredOfferEpoch(canonical),
+          1,
         );
-        if (restoredEpoch > 0) {
-          draft.offerEpoch = restoredEpoch;
-        }
+        draft.offerEpoch = restoredEpoch;
         draft.status = nextStatus;
         let attributedClaim: ForwardedOrderAcceptRelayClaim | null = null;
         let attributedAcceptAuditId: string | null = null;
@@ -4975,7 +5093,11 @@ export class ForwarderService implements OnModuleInit {
             command,
             restoredEpoch,
           );
-        draft.authoritativeSnapshot = this.nativeSnapshot(draft, command);
+        draft.authoritativeSnapshot = this.nativeSnapshot(
+          canonical,
+          command,
+          this.recordedPlatformOutcome(canonical),
+        );
         draft.updatedAt = this.nextMonotonicUpdatedAt(canonical);
         if (draft.reconciliationJob?.status === "queued") {
           draft.reconciliationJob = {
@@ -5246,13 +5368,24 @@ export class ForwarderService implements OnModuleInit {
 
   async completeReconciliation(
     orderId: string,
-    command: CompleteForwarderReconciliationCommand,
+    command: ForwarderCommandWithOfferEpoch<CompleteForwarderReconciliationCommand>,
     requestId?: string,
   ) {
+    const expectedOfferEpoch = this.parseOptionalExpectedOfferEpoch(
+      command.expectedOfferEpoch,
+    );
     return this.withLock(orderId, async () => {
       const nextStatus = this.resolveNextStatus(command.nativeStatus);
 
+      const replayReconciliation = async (order: ForwardedOrderRecord) => {
+        // Preserve already-committed newer state while allowing an unfinished
+        // terminal task closure to retry idempotently.
+        await this.closeDriverTasksOnTerminalState(order, requestId);
+        return this.cloneOrder(order);
+      };
+
       const buildReconciliationDraft = (canonical: ForwardedOrderRecord) => {
+        this.assertExpectedOfferEpoch(canonical, expectedOfferEpoch);
         if (!canonical.reconciliationJob) {
           throw new ApiRequestError(
             HttpStatus.CONFLICT,
@@ -5264,17 +5397,39 @@ export class ForwarderService implements OnModuleInit {
           );
         }
 
-        this.isRepeatedNativeEvent(canonical, nextStatus, command, true);
+        const isOpenReconciliation =
+          canonical.reconciliationJob.status === "queued";
+        if (
+          this.isRepeatedNativeEvent(
+            canonical,
+            nextStatus,
+            command,
+            isOpenReconciliation,
+          )
+        ) {
+          return null;
+        }
+        const incoming = command.payload ?? {};
+        const hasEventOrderingSignal =
+          parseNativeSequence(incoming.providerSequence) !== null ||
+          parseNativeTimeKey(incoming.providerOccurredAt) !== null ||
+          parseNativeEventRef(incoming.providerEventRef) !== null;
+        if (
+          !isOpenReconciliation &&
+          canonical.status === nextStatus &&
+          !hasEventOrderingSignal
+        ) {
+          return null;
+        }
         const completedAt = this.nextMonotonicUpdatedAt(canonical);
         const draft = this.cloneOrder(canonical);
         const restoredEpoch = Math.max(
           draft.offerEpoch ?? 0,
           this.orderOfferEpochs.get(draft.mirrorOrderId) ?? 0,
           this.resolveRestoredOfferEpoch(canonical),
+          1,
         );
-        if (restoredEpoch > 0) {
-          draft.offerEpoch = restoredEpoch;
-        }
+        draft.offerEpoch = restoredEpoch;
         draft.status = nextStatus;
         let attributedClaim: ForwardedOrderAcceptRelayClaim | null = null;
         let attributedAcceptAuditId: string | null = null;
@@ -5328,7 +5483,11 @@ export class ForwarderService implements OnModuleInit {
             command,
             restoredEpoch,
           );
-        draft.authoritativeSnapshot = this.nativeSnapshot(draft, command);
+        draft.authoritativeSnapshot = this.nativeSnapshot(
+          canonical,
+          command,
+          this.recordedPlatformOutcome(canonical),
+        );
         draft.lastSyncError = null;
         draft.manualFallback = {
           ...draft.manualFallback,
@@ -5447,6 +5606,7 @@ export class ForwarderService implements OnModuleInit {
                 );
                 txBaseline = current;
                 const built = buildReconciliationDraft(current);
+                if (!built) return { replayed: current };
                 this.clearStaleMirrorWriteAckUncertainty(built.draft);
                 txDraft = built.draft;
                 txPersistAttempted = true;
@@ -5458,6 +5618,7 @@ export class ForwarderService implements OnModuleInit {
                   executor,
                 );
                 return {
+                  replayed: null,
                   ...built,
                   pushDriverIds: this.selectTerminalPushDrivers(
                     stored,
@@ -5467,6 +5628,11 @@ export class ForwarderService implements OnModuleInit {
               },
             );
             if (txOutcome.executed) {
+              if (txOutcome.value.replayed) {
+                this.commitOrder(txOutcome.value.replayed);
+                this.hydrateOrderAuditState(txOutcome.value.replayed);
+                return replayReconciliation(txOutcome.value.replayed);
+              }
               this.commitOrder(txOutcome.value.draft);
               this.hydrateOrderAuditState(txOutcome.value.draft);
               return finalizeCommittedReconciliation(
@@ -5531,6 +5697,7 @@ export class ForwarderService implements OnModuleInit {
         }
 
         const built = buildReconciliationDraft(canonical);
+        if (!built) return replayReconciliation(canonical);
         let committed: ForwardedOrderRecord;
         try {
           committed = await this.persistOrFail(
@@ -5565,11 +5732,16 @@ export class ForwarderService implements OnModuleInit {
 
       const fallbackCanonical = this.requireOrder(orderId);
       const finalBuilt = buildReconciliationDraft(fallbackCanonical);
+      if (!finalBuilt) return replayReconciliation(fallbackCanonical);
       const finalCommitted = await this.persistOrFail(
         finalBuilt.draft,
         { adapterHealth: [{ ...finalBuilt.adapterHealth }] },
         "complete_forwarder_reconciliation",
         requestId,
+        undefined,
+        undefined,
+        undefined,
+        fallbackCanonical,
       );
       return finalizeCommittedReconciliation(
         finalCommitted,
@@ -5826,6 +5998,11 @@ export class ForwarderService implements OnModuleInit {
     const recordedPlatformOutcome = this.recordedPlatformOutcome(baseline);
     (draft as ForwardedOrderRecordWithNativeOrder).nativeEventOrderState =
       this.readCommittedNativeEventOrderState(baseline);
+    if (committedBaseline) {
+      draft.authoritativeSnapshot = {
+        ...committedBaseline.authoritativeSnapshot,
+      };
+    }
     const payload = { ...(command.payload ?? {}) };
     delete payload.recordedPlatformOutcome;
     let lastSyncError: ForwarderSyncErrorRecord = {

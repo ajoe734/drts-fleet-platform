@@ -298,6 +298,7 @@ describe("forwarded order outcomes and operator draft ownership", () => {
       {
         body: {
           nativeStatus: "completed",
+          expectedOfferEpoch: 1,
           payload: { settlementReference: "SIM-only-for-from" },
         },
       },
@@ -318,6 +319,7 @@ describe("forwarded order outcomes and operator draft ownership", () => {
       {
         body: {
           nativeStatus: "confirmed_by_platform",
+          expectedOfferEpoch: 1,
         },
       },
     );
@@ -378,6 +380,7 @@ describe("forwarded order outcomes and operator draft ownership", () => {
       {
         body: {
           nativeStatus: "confirmed_by_platform",
+          expectedOfferEpoch: 1,
           payload: { providerSequence: 1 },
         },
       },
@@ -647,7 +650,12 @@ describe("forwarded order outcomes and operator draft ownership", () => {
     await waitFor(() => expect(api.post).toHaveBeenCalledTimes(2));
     expect(api.post).toHaveBeenLastCalledWith(
       "/api/forwarder/orders/two/sync-status",
-      { body: { nativeStatus: "confirmed_by_platform" } },
+      {
+        body: {
+          nativeStatus: "confirmed_by_platform",
+          expectedOfferEpoch: 1,
+        },
+      },
     );
 
     fireEvent.click(screen.getByRole("cell", { name: "EXT-three" }));
@@ -661,5 +669,135 @@ describe("forwarded order outcomes and operator draft ownership", () => {
         screen.getByRole("button", { name: label }).hasAttribute("disabled"),
       ).toBe(false);
     }
+  });
+
+  it("sends expectedOfferEpoch on all four dispatch forms and isolates a 409 superseded Round 1 submit", async () => {
+    const received = row("recv", "received");
+    const round1: ForwardedOrderRecord = {
+      ...pending,
+      offerEpoch: 1,
+      updatedAt: "2026-05-19T05:00:00Z",
+    };
+    const round2: ForwardedOrderRecord = {
+      ...pending,
+      offerEpoch: 2,
+      updatedAt: "2026-05-19T05:02:00Z",
+    };
+    const api = mount("two", [received, round1, queued]);
+    api.post.mockResolvedValue({});
+
+    // Sync on epoch 1
+    press(action);
+    fireEvent.change(screen.getByRole("combobox"), {
+      target: { value: "completed" },
+    });
+    press("Submit");
+    await waitFor(() => expect(api.post).toHaveBeenCalledTimes(1));
+    expect(api.post).toHaveBeenLastCalledWith(
+      "/api/forwarder/orders/two/sync-status",
+      { body: { nativeStatus: "completed", expectedOfferEpoch: 1 } },
+    );
+
+    // Manual fallback on received (epoch 0)
+    fireEvent.click(screen.getByRole("cell", { name: "EXT-recv" }));
+    press("Engage manual fallback");
+    fireEvent.change(document.querySelectorAll("form input")[0]!, {
+      target: { value: "check provider" },
+    });
+    press("Submit");
+    await waitFor(() => expect(api.post).toHaveBeenCalledTimes(2));
+    expect(api.post).toHaveBeenLastCalledWith(
+      "/api/forwarder/orders/recv/manual-fallback",
+      {
+        body: expect.objectContaining({
+          reason: "check provider",
+          expectedOfferEpoch: 0,
+        }),
+      },
+    );
+
+    // Sync failed on received (epoch 0)
+    press("Mark sync failed");
+    fireEvent.change(document.querySelectorAll("form input")[0]!, {
+      target: { value: "SIM_ERR" },
+    });
+    fireEvent.change(document.querySelector("form textarea")!, {
+      target: { value: "SIM failure" },
+    });
+    press("Submit");
+    await waitFor(() => expect(api.post).toHaveBeenCalledTimes(3));
+    expect(api.post).toHaveBeenLastCalledWith(
+      "/api/forwarder/orders/recv/sync-failed",
+      {
+        body: expect.objectContaining({
+          errorCode: "SIM_ERR",
+          errorMessage: "SIM failure",
+          expectedOfferEpoch: 0,
+        }),
+      },
+    );
+
+    // Reconciliation on queued (epoch 1)
+    press("three");
+    press("Complete reconciliation");
+    fireEvent.change(screen.getByRole("combobox"), {
+      target: { value: "completed" },
+    });
+    press("Submit");
+    await waitFor(() => expect(api.post).toHaveBeenCalledTimes(4));
+    expect(api.post).toHaveBeenLastCalledWith(
+      "/api/forwarder/orders/three/reconciliation/complete",
+      {
+        body: expect.objectContaining({
+          nativeStatus: "completed",
+          expectedOfferEpoch: 1,
+        }),
+      },
+    );
+
+    // Hold Round 1 submit, refresh to Round 2, reject with 409 FORWARDED_OFFER_SUPERSEDED
+    const heldRound1 = deferred<Record<string, unknown>>();
+    api.post.mockReturnValueOnce(heldRound1.promise);
+    fireEvent.click(screen.getByRole("cell", { name: "EXT-two" }));
+    press(action);
+    fireEvent.change(screen.getByRole("combobox"), {
+      target: { value: "completed" },
+    });
+    fireEvent.change(document.querySelector("form textarea")!, {
+      target: {
+        value:
+          '{"providerSequence":2,"settlementReference":"SIM-only-round-1"}',
+      },
+    });
+    press("Submit");
+    expect(api.post).toHaveBeenLastCalledWith(
+      "/api/forwarder/orders/two/sync-status",
+      {
+        body: {
+          nativeStatus: "completed",
+          expectedOfferEpoch: 1,
+          payload: {
+            providerSequence: 2,
+            settlementReference: "SIM-only-round-1",
+          },
+        },
+      },
+    );
+
+    // Switch to another order while Round 2 props arrive
+    fireEvent.click(screen.getByRole("cell", { name: "EXT-recv" }));
+    api.rerenderOrders([received, round2, queued]);
+
+    heldRound1.reject(new Error("FORWARDED_OFFER_SUPERSEDED"));
+    await waitFor(() => {
+      fireEvent.click(screen.getByRole("cell", { name: "EXT-two" }));
+      expect(
+        screen.getByRole("button", { name: action }).hasAttribute("disabled"),
+      ).toBe(false);
+    });
+    expect(screen.queryByText("FORWARDED_OFFER_SUPERSEDED")).toBeNull();
+    expect(
+      screen.getByText("Mirror status").nextElementSibling?.textContent,
+    ).toBe("Awaiting platform confirmation");
   });
 });
