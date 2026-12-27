@@ -6,8 +6,10 @@
  *
  * Skipped without UV_BOOKING_TEST_DATABASE_URL. A skip is not evidence.
  */
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { VoiceLocationClues } from "@drts/contracts";
+import { ServiceProductService } from "../../../apps/api/src/modules/service-product/service-product.service";
+import type { ServiceProductRecord } from "../../../apps/api/src/modules/service-product/service-product.types";
 import {
   estimateReadbackMs,
   MAX_READBACK_MS,
@@ -141,6 +143,7 @@ describe.skipIf(!connectionString)(
       expect(booked.outcome, JSON.stringify(booked)).toBe("ok");
       const { heard, proposalRef, id } = await present(c, booked);
       expect(heard).not.toContain("乘客描述");
+      expect(heard).not.toMatch(/費率|跳表|計費/u);
       const done = await c.answer(proposalRef, id, "confirm");
       expect(done.outcome, JSON.stringify(done)).toBe("ok");
 
@@ -162,6 +165,88 @@ describe.skipIf(!connectionString)(
       expect(heard).toMatch(heardTime(saved.reservationWindowStart));
     });
 
+    const FARE = "，預估費率依跳表計費。";
+
+    /** The catalog as another instance changes it, until `restore`. */
+    function sellTaxisBy(change: Partial<ServiceProductRecord>) {
+      const read =
+        ServiceProductService.prototype.getRuntimeServiceProductByType;
+      const spy = vi
+        .spyOn(
+          ServiceProductService.prototype,
+          "getRuntimeServiceProductByType",
+        )
+        .mockImplementation(function (this: ServiceProductService, type) {
+          const product = read.call(this, type);
+          return product && type === "taxi_realtime"
+            ? { ...product, ...change }
+            : product;
+        });
+      return () => spy.mockRestore();
+    }
+
+    it("books an immediate ride by the meter, as the caller was told", async () => {
+      const c = await h.startCall();
+      const { heard, proposalRef, id } = await present(
+        c,
+        await c.book(
+          (await stop(c, "pickup")).ref,
+          (await stop(c, "dropoff")).ref,
+        ),
+      );
+      expect(heard).toContain(`乘客 1 位${FARE}`);
+      const done = await c.answer(proposalRef, id, "confirm");
+      expect(done.outcome, JSON.stringify(done)).toBe("ok");
+      // An assignment is `metered` when the order has no fixed price.
+      expect(await order(c)).toMatchObject({
+        serviceProductCode: "taxi_realtime",
+        runtimeProfileCode: "ordinary_taxi",
+        timingMode: "on_demand",
+        fixedPrice: false,
+        quotedFare: null,
+        quotedFareSource: null,
+        manualFareOverride: null,
+      });
+    });
+
+    it("refuses that ride once it is no longer charged by the meter", async () => {
+      const c = await h.startCall();
+      const stops = {
+        pickup: await stop(c, "pickup"),
+        dropoff: await stop(c, "dropoff"),
+      };
+      const first = await present(
+        c,
+        await c.book(stops.pickup.ref, stops.dropoff.ref),
+      );
+      expect(first.heard).toContain(FARE);
+      const restore = sellTaxisBy({ defaultBillingMode: "fixed_fare" });
+      try {
+        const done = await c.answer(first.proposalRef, first.id, "confirm");
+        expect(done).toMatchObject({
+          outcome: "rejected",
+          error_code: "PROPOSAL_EXPIRED",
+          suggested_next_actions: ["prepare_booking"],
+        });
+        expect((await c.counts()).orders).toBe(0);
+
+        // A new call hears no promise about the fare, and can still book.
+        const later = await h.startCall();
+        const again = await present(
+          later,
+          await later.book(
+            (await stop(later, "pickup")).ref,
+            (await stop(later, "dropoff")).ref,
+          ),
+        );
+        expect(again.heard).not.toMatch(/費率|跳表|計費/u);
+        const made = await later.answer(again.proposalRef, again.id, "confirm");
+        expect(made.outcome, JSON.stringify(made)).toBe("ok");
+      } finally {
+        restore();
+      }
+    });
+
     it("reads a contradiction, and a refusal creates nothing", async () => {
       const c = await h.startCall();
       const pickup = await stop(c, "pickup", {
@@ -174,6 +259,7 @@ describe.skipIf(!connectionString)(
       );
       expect(heard).toContain(PICKUP);
       expect(heard).toContain("在中正路二百號");
+      expect(heard).toContain(FARE);
       await c.answer(proposalRef, id, "reject");
       expect((await c.counts()).orders).toBe(0);
     });
@@ -214,7 +300,11 @@ describe.skipIf(!connectionString)(
         next.dropoff,
         pickup.task,
       );
-      const pickupAt = new Date(Date.now() + 8 * 3_600_000).toISOString();
+      // Five past the hour. This summary is close to the limit, and a minute of
+      // two digits takes longer to say.
+      const later = new Date(Date.now() + 8 * 3_600_000);
+      later.setUTCMinutes(5, 0, 0);
+      const pickupAt = later.toISOString();
       const changed = await c.tool({
         name: "prepare_booking_change",
         args: {

@@ -20,6 +20,7 @@ import {
   voiceAbsoluteTimeSchema,
   verificationTargetSchema,
   voiceAgentToolCallSchema,
+  voiceOrdinaryRuntimeMappingSchema,
   voiceToolErrorCodeSchema,
 } from "@drts/contracts";
 import {
@@ -4562,11 +4563,15 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     });
     const spokenNeeds = (brief: boolean) =>
       needs.length ? `，需求 ${sayNeeds(needs, brief)}` : "";
+    // A replacement has its own two summaries, and its original order may have
+    // been charged differently. Only a new booking states its fare here.
+    const metered = !request && (await this.meteredBooking(args, scope));
+    const fare = metered ? "，預估費率依跳表計費" : "";
     const authoritativeReadback = fitReadback(
       (say, brief) =>
         brief
-          ? `${briefTiming}，上車 ${say(others(pickup))}，下車 ${say(others(dropoff))}，乘客 ${args.passenger_count} 位${spokenNeeds(brief)}。`
-          : `請確認本次${timingLabel}：上車地點 ${say(others(pickup))}，下車地點 ${say(others(dropoff))}，乘客 ${args.passenger_count} 位${spokenNeeds(brief)}。`,
+          ? `${briefTiming}，上車 ${say(others(pickup))}，下車 ${say(others(dropoff))}，乘客 ${args.passenger_count} 位${spokenNeeds(brief)}${fare}。`
+          : `請確認本次${timingLabel}：上車地點 ${say(others(pickup))}，下車地點 ${say(others(dropoff))}，乘客 ${args.passenger_count} 位${spokenNeeds(brief)}${fare}。`,
       { full: "如果資料正確請告訴我確認。", brief: "請問正確嗎？" },
     );
 
@@ -4586,6 +4591,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       requiredCapabilities: args.required_capabilities ?? [],
       productPreference: args.product_preference ?? "ordinary_taxi",
       passengerInstructions: args.passenger_instructions ?? null,
+      // What the caller agrees to pay by. Checked again before the order.
+      ...(metered ? { fareBasis: "meter" } : {}),
     };
     if (request) {
       return this.prepareReplacement(
@@ -4654,6 +4661,81 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       corr,
       ["present_confirmation"],
     );
+  }
+
+  /**
+   * Whether this order will be charged by the meter. No fixed price on the
+   * order only shows that no amount was agreed. The catalog must also sell the
+   * product by the meter alone. Reads what prepareRuntimeProfileServiceProduct
+   * loaded last.
+   */
+  private chargedByMeter(
+    order: Pick<OwnedOrderRecord, "fixedPrice" | "quotedFare">,
+    runtimeProfileCode: BookingQualification["runtimeProfileCode"],
+    serviceProductCode: BookingQualification["serviceProductCode"],
+  ) {
+    const products = this.domain?.products;
+    const product =
+      products?.getRuntimeServiceProductByType(serviceProductCode);
+    if (
+      !products ||
+      !product?.active ||
+      product.timing !== "realtime" ||
+      product.defaultBillingMode !== "meter" ||
+      !product.meterRequired ||
+      product.fixedFareAllowed ||
+      order.fixedPrice ||
+      order.quotedFare
+    )
+      return false;
+    try {
+      products.assertRuntimeProfileServiceProductActive(
+        runtimeProfileCode,
+        serviceProductCode,
+      );
+      return true;
+    } catch (error) {
+      if (error instanceof ApiRequestError) return false;
+      throw error;
+    }
+  }
+
+  /**
+   * Whether the summary of a new booking may say that the meter applies. Only
+   * an immediate ordinary taxi is decided here. For everything else, and when
+   * the catalog cannot be read, the fare is unknown and the summary leaves it
+   * out rather than promise one.
+   */
+  private async meteredBooking(
+    args: Pick<
+      Extract<VoiceAgentToolCall, { name: "prepare_booking" }>["args"],
+      "timing" | "product_preference"
+    >,
+    scope: VoiceResourceScopeRecord,
+  ) {
+    const mapping = voiceOrdinaryRuntimeMappingSchema.safeParse(
+      scope.runtimeMapping,
+    );
+    if (
+      args.timing.mode !== "on_demand" ||
+      scope.status !== "active" ||
+      !mapping.success
+    )
+      return false;
+    const profile = mapping.data.runtimeProfileCode;
+    const product = "taxi_realtime";
+    // Same rule as qualifyResolved, which refuses any other preference.
+    const preference = args.product_preference?.trim() || profile;
+    if (preference !== profile && preference !== product) return false;
+    try {
+      await this.domain?.products?.prepareRuntimeProfileServiceProduct(
+        profile,
+        product,
+      );
+    } catch {
+      return false;
+    }
+    return this.chargedByMeter(newVoiceOrderDefaults(), profile, product);
   }
 
   // The catalogs are locked and qualifyResolved has refreshed the same
@@ -7116,6 +7198,23 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         createdAt: nowIso,
         updatedAt: nowIso,
       };
+      // qualifyResolved has just refreshed the catalog. The caller agreed to
+      // the meter, so an order charged in any other way needs a new summary.
+      if (
+        payload.fareBasis === "meter" &&
+        !this.chargedByMeter(
+          order,
+          qualification.runtimeProfileCode,
+          qualification.serviceProductCode,
+        )
+      ) {
+        return {
+          ok: false,
+          errorCode: "PROPOSAL_EXPIRED",
+          message: "計費方式已變動，未建立訂單。請重新準備並確認。",
+          suggestedNextActions: ["prepare_booking"],
+        };
+      }
       if (
         rebook &&
         (!this.stillQualified(qualifyResult) ||

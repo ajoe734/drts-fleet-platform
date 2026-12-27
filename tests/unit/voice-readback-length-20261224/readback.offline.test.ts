@@ -17,7 +17,10 @@ import { encodeAsteriskWavFromPcm16 } from "../../../apps/voice-media-worker/src
 import { DROPOFF, LONG, PICKUP, place, trip, type Stops } from "./fixture";
 import { book, ORDER_ID, startCall } from "./offline-call";
 
-const PLAIN = `請確認本次即時叫車：上車地點 ${PICKUP}，下車地點 ${DROPOFF}，乘客 1 位。如果資料正確請告訴我確認。`;
+/** The paid run was recorded before the summary stated a fare. */
+const RECORDED = `請確認本次即時叫車：上車地點 ${PICKUP}，下車地點 ${DROPOFF}，乘客 1 位。如果資料正確請告訴我確認。`;
+const FARE = "，預估費率依跳表計費";
+const PLAIN = RECORDED.replace("1 位。", `1 位${FARE}。`);
 const SCHEDULED = {
   timing: {
     mode: "scheduled",
@@ -200,7 +203,7 @@ describe("what contradicts the address is always read", () => {
       trip({ landmark: "中山路200號" }, { landmark: "中山路100號" }, same),
     );
     expect(swapped.readback).toContain(
-      `上車地點 ${same.pickup}（乘客描述：地標：中山路200號），下車地點 ${same.dropoff}（乘客描述：地標：中山路100號），`,
+      `上車 ${same.pickup}（乘客描述：地標：中山路200號），下車 ${same.dropoff}（乘客描述：地標：中山路100號），`,
     );
   });
 });
@@ -382,11 +385,12 @@ describe("the readback fits, and never by leaving out a required detail", () => 
         ? "（乘客描述：在中正路二百號）"
         : "";
       const spoken = "timing" in when ? "12月25日上午9點30分" : "即時叫車";
+      const fare = "timing" in when ? "" : FARE;
       if (result.outcome !== "ok") {
         // Only when the required details alone are too long.
         expect(
           estimateReadbackMs(
-            `${"timing" in when ? "預約" : ""}${spoken}，上車 ${base.pickup.place.address}${detail}，下車 ${base.dropoff.place.address}，乘客 3 位${needs.length ? "，需求 輪椅、兒童座椅" : ""}。${note ? "其他描述會交給司機。" : ""}請問正確嗎？`,
+            `${"timing" in when ? "預約" : ""}${spoken}，上車 ${base.pickup.place.address}${detail}，下車 ${base.dropoff.place.address}，乘客 3 位${needs.length ? "，需求 輪椅、兒童座椅" : ""}${fare}。${note ? "其他描述會交給司機。" : ""}請問正確嗎？`,
           ),
         ).toBeGreaterThan(MAX_READBACK_MS);
         expect(result.data.reason).toBe("readback_too_long");
@@ -400,6 +404,7 @@ describe("the readback fits, and never by leaving out a required detail", () => 
         base.dropoff.place.address,
         "乘客 3 位",
         spoken,
+        `${fare}。`,
         ...(detail ? ["在中正路二百號"] : []),
       ])
         expect(readback).toContain(required);
@@ -408,9 +413,11 @@ describe("the readback fits, and never by leaving out a required detail", () => 
           /需求 (?:wheelchair、child_seat|輪椅、兒童座椅)/,
         );
     }
-    // Two addresses of more than 20 characters, a reservation and a
-    // contradicting road. The caller is asked for a shorter description.
+    // Two addresses of more than 20 characters and a contradicting road, with
+    // either a date or both needs and the fare. The caller is asked for a
+    // shorter description.
     expect(refused).toEqual([
+      "即時叫車（乘客描述：在中正路二百號）+needs",
       "12月25日上午9點30分（乘客描述：在中正路二百號）",
       "12月25日上午9點30分（乘客描述：在中正路二百號）+needs",
     ]);
@@ -564,11 +571,12 @@ describe("changing a booking", () => {
 describe("the length estimate", () => {
   /** Recorded by the owner of the paid run with espeak-ng at 155: the same
    * trip with different notes. See the README for the source. */
-  const pickupNote = (note: string) => PLAIN.replace("，下車", `${note}，下車`);
+  const pickupNote = (note: string) =>
+    RECORDED.replace("，下車", `${note}，下車`);
   const both = (a: string, b: string) =>
     pickupNote(a).replace("，乘客", `${b}，乘客`);
   it.each([
-    [24_387, PLAIN],
+    [24_387, RECORDED],
     [28_795, pickupNote("（乘客描述：道路：中山路）")],
     [33_164, both("（乘客描述：道路：中山路）", "（乘客描述：道路：中央路）")],
     [

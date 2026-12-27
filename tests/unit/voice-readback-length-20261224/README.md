@@ -62,6 +62,39 @@
 - **客服案件**：過長的說明在覆誦中截短，存下的內容完整。
 - **回撥**：縮短固定句。時段放得下時維持原格式，放不下才改口語時間。
 
+### 4. 即時一般計程車說明計費方式
+
+VCS-JOURNEYQA-001-DEV-10。VA-B01 要求覆誦「預估費率與條件」，舊版覆誦完全沒有，來電端因此
+一律以 `missing_rate` 擋下確認。完整與精簡措辭現在都在需求之後加上「，預估費率依跳表計費」，
+不唸金額。
+
+**判斷依據**（`voice-domain-tool-ports.ts` 的 `meteredBooking`、`chargedByMeter`）。訂單沒有固定價
+只代表沒有約定金額，不足以證明按表計費，所以下列條件要全部成立：
+
+| 條件                                                                                  | 來源                                                         |
+| ------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
+| 新的即時叫車，不是換車重訂                                                            | 工具參數與 `request`                                         |
+| 服務範圍有效，對應 `ordinary_taxi`；指定的產品也相符                                  | 與 `qualifyResolved` 相同的規則                              |
+| `taxi_realtime` 啟用、即時、`defaultBillingMode` 為 `meter`、需要跳表，且不允許固定價 | 服務產品目錄，準備時重新讀取。PAX 對照表寫明跳表規則依原產品 |
+| 該產品對 `ordinary_taxi` 的政策有效                                                   | 同上                                                         |
+| 將寫入的訂單沒有固定價也沒有報價                                                      | `newVoiceOrderDefaults`。指派依此標為 `metered`              |
+
+| 情況                                         | 覆誦                                          |
+| -------------------------------------------- | --------------------------------------------- |
+| 上述條件全部成立                             | 說明依跳表計費，提案另存 `fareBasis: "meter"` |
+| 固定價、報價、月結、合作方或外部平台結算     | 不提費率                                      |
+| 目錄沒有接上、讀取失敗、產品或政策停用、過期 | 視為費率不明，不提費率，也不使用舊快取        |
+| 預約                                         | 不提費率。VA-B02 只要求時間、行李與預約條件   |
+| 改單                                         | 只唸變更項目，不重述計費                      |
+| 換車重訂                                     | 維持原有兩段覆誦，不提費率                    |
+
+**確認後再查一次**。建立訂單前，若覆誦說過依跳表計費，會以剛更新的目錄和實際要寫入的訂單重查。
+已經不是按表計費就回 `PROPOSAL_EXPIRED`，不建單，要求重新準備（VA-C09 禁止價格條件改變後
+沿用舊確認）。部署前已存的提案沒有 `fareBasis`，行為不變。
+
+**代價**：即時叫車的覆誦多約 2.3 秒。24 種組合中多一種放不下（兩個超過 20 字的地址、矛盾道路
+與兩項需求），會請來電者縮短描述，不會省略費率。
+
 ## 26 秒怎麼來的
 
 沒有做付費量測，正式 Google 語音的實際語速**仍未量過**。
@@ -134,16 +167,16 @@
 
 ## 驗收對照
 
-| 驗收項                             | 修改位置                                              | 舊版 `6d8cacca4` → 本候選                         | 證據                                                         | 未驗項                     |
-| ---------------------------------- | ----------------------------------------------------- | ------------------------------------------------- | ------------------------------------------------------------ | -------------------------- |
-| (1) 不重複唸，司機內容完整         | `spokenNotes`、`sayStop`                              | 重複唸 → 只唸地址與新資訊                         | offline「does not repeat the address」；PG 第 1 項           | 無                         |
-| (1) 矛盾必須唸出                   | `SpokenNote.must`                                     | 未縮短時舊版也會唸；縮短時舊版無此行為 → 一律保留 | offline「what contradicts the address…」；PG 第 2 項         | 無法辨識的地標矛盾，見下節 |
-| (2) 上限與固定縮短                 | `estimateReadbackMs`、`fitReadback`                   | 無上限 → 24 種組合中 22 種放得下，2 種回報過長    | offline「holds for 24 combinations」                         | 正式語音實測               |
-| (2) 過長不建立確認                 | `savePreparedProposal`、`presentProposalConfirmation` | 照樣建立 → 不寫入                                 | offline「asks for a shorter…」；PG 第 5、6 項                | 跨產品換車，見下節         |
-| (3) 語速以文件與紀錄推估           | `SYLLABLE_MS`、`MAX_READBACK_MS`                      | 不適用                                            | 上一節                                                       | 正式語音實測（需付費）     |
-| 同路不同門牌、上下車同路、多項需求 | 同上                                                  | 同上                                              | offline `CONTRADICTIONS`、「one stop's address…」、24 種組合 | 無                         |
-| 改單與預約                         | `handlePrepareBookingChange`、`handlePrepareBooking`  | 改單不唸地址 → 唸新地址                           | offline「changing a booking」；PG 第 1、3 項                 | 無                         |
-| 覆誦、確認、訂單一致               | 以上全部                                              | PG 原 5 項全失敗 → 全過                           | `readback.postgres.test.ts`                                  | 無                         |
+| 驗收項                             | 修改位置                                              | 舊版 `6d8cacca4` → 本候選                                              | 證據                                                         | 未驗項                     |
+| ---------------------------------- | ----------------------------------------------------- | ---------------------------------------------------------------------- | ------------------------------------------------------------ | -------------------------- |
+| (1) 不重複唸，司機內容完整         | `spokenNotes`、`sayStop`                              | 重複唸 → 只唸地址與新資訊                                              | offline「does not repeat the address」；PG 第 1 項           | 無                         |
+| (1) 矛盾必須唸出                   | `SpokenNote.must`                                     | 未縮短時舊版也會唸；縮短時舊版無此行為 → 一律保留                      | offline「what contradicts the address…」；PG 第 2 項         | 無法辨識的地標矛盾，見下節 |
+| (2) 上限與固定縮短                 | `estimateReadbackMs`、`fitReadback`                   | 無上限 → 24 種組合中 22 種放得下，2 種回報過長（加入費率後為 21 與 3） | offline「holds for 24 combinations」                         | 正式語音實測               |
+| (2) 過長不建立確認                 | `savePreparedProposal`、`presentProposalConfirmation` | 照樣建立 → 不寫入                                                      | offline「asks for a shorter…」；PG 第 5、6 項                | 跨產品換車，見下節         |
+| (3) 語速以文件與紀錄推估           | `SYLLABLE_MS`、`MAX_READBACK_MS`                      | 不適用                                                                 | 上一節                                                       | 正式語音實測（需付費）     |
+| 同路不同門牌、上下車同路、多項需求 | 同上                                                  | 同上                                                                   | offline `CONTRADICTIONS`、「one stop's address…」、24 種組合 | 無                         |
+| 改單與預約                         | `handlePrepareBookingChange`、`handlePrepareBooking`  | 改單不唸地址 → 唸新地址                                                | offline「changing a booking」；PG 第 1、3 項                 | 無                         |
+| 覆誦、確認、訂單一致               | 以上全部                                              | PG 原 5 項全失敗 → 全過                                                | `readback.postgres.test.ts`                                  | 無                         |
 
 第一輪時，舊版執行當時的 52 項：39 失敗、13 通過。其中 9 項只因舊版沒有 `estimateReadbackMs`
 而失敗，**不算行為重現**；其餘 30 項是舊版行為不符。
@@ -183,7 +216,8 @@ PG 測試使用正式 migration、正式 repository 與工具流程，只替換�
 重跑方式：
 
 ```bash
-pnpm exec vitest run tests/unit/voice-readback-length-20261224/readback.offline.test.ts
+pnpm exec vitest run tests/unit/voice-readback-length-20261224/readback.offline.test.ts \
+  tests/unit/voice-readback-length-20261224/metered-booking.offline.test.ts
 UV_BOOKING_TEST_DATABASE_URL=postgresql://… \
   pnpm exec vitest run tests/unit/voice-readback-length-20261224/readback.postgres.test.ts
 ```
