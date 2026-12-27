@@ -7,6 +7,19 @@ import type {
   CertificateSupportView,
 } from "./certificate-support.types";
 
+const PDF_PAGE = { width: 595, height: 842, marginX: 44, marginY: 42 };
+const PDF_FONT_SIZE = 10;
+const PDF_LEADING = 15;
+/**
+ * MSung-Light is not embedded and its font dictionary declares no widths, so a
+ * PDF reader advances every character by the CIDFont default of one full em.
+ */
+const PDF_CHARS_PER_LINE = Math.floor(
+  (PDF_PAGE.width - 2 * PDF_PAGE.marginX) / PDF_FONT_SIZE,
+);
+const PDF_LINES_PER_PAGE =
+  Math.floor((PDF_PAGE.height - 2 * PDF_PAGE.marginY) / PDF_LEADING) + 1;
+
 export function renderCertificateArtifact(
   certificate: CertificateSupportView,
   format: "html" | "pdf",
@@ -65,15 +78,22 @@ function renderPdf(certificate: CertificateSupportView) {
       ([label, value]) => `${label}: ${value}`,
     ),
     "本文件由已保存的 canonical 電子乘車證明紀錄產生。",
-  ];
-  const content = [
-    "BT",
-    "/F1 10 Tf",
-    "44 800 Td",
-    "15 TL",
-    ...lines.flatMap((line) => [`<${utf16Hex(line)}> Tj`, "T*"]),
-    "ET",
-  ].join("\n");
+  ].flatMap(wrapPdfText);
+  const pages: string[] = [];
+  for (let start = 0; start < lines.length; start += PDF_LINES_PER_PAGE) {
+    pages.push(
+      [
+        "BT",
+        `/F1 ${PDF_FONT_SIZE} Tf`,
+        `${PDF_PAGE.marginX} ${PDF_PAGE.height - PDF_PAGE.marginY} Td`,
+        `${PDF_LEADING} TL`,
+        ...lines
+          .slice(start, start + PDF_LINES_PER_PAGE)
+          .flatMap((line) => [`<${utf16Hex(line)}> Tj`, "T*"]),
+        "ET",
+      ].join("\n"),
+    );
+  }
   const metadata = `<?xpacket begin="\uFEFF"?>
 <x:xmpmeta xmlns:x="adobe:ns:meta/">
   <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
@@ -85,14 +105,18 @@ function renderPdf(certificate: CertificateSupportView) {
   </rdf:RDF>
 </x:xmpmeta>
 <?xpacket end="w"?>`;
+  // Objects 1-5 are shared; each page then adds its page and content objects.
+  const pageObject = (index: number) => 6 + index * 2;
   const objects = [
-    "<< /Type /Catalog /Pages 2 0 R /Metadata 7 0 R >>",
-    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 6 0 R >>",
-    "<< /Type /Font /Subtype /Type0 /BaseFont /MSung-Light /Encoding /UniCNS-UTF16-H /DescendantFonts [5 0 R] >>",
+    "<< /Type /Catalog /Pages 2 0 R /Metadata 5 0 R >>",
+    `<< /Type /Pages /Kids [${pages.map((_, index) => `${pageObject(index)} 0 R`).join(" ")}] /Count ${pages.length} >>`,
+    "<< /Type /Font /Subtype /Type0 /BaseFont /MSung-Light /Encoding /UniCNS-UTF16-H /DescendantFonts [4 0 R] >>",
     "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /MSung-Light /CIDSystemInfo << /Registry (Adobe) /Ordering (CNS1) /Supplement 7 >> >>",
-    `<< /Length ${Buffer.byteLength(content, "utf8")} >>\nstream\n${content}\nendstream`,
     `<< /Type /Metadata /Subtype /XML /Length ${Buffer.byteLength(metadata, "utf8")} >>\nstream\n${metadata}\nendstream`,
+    ...pages.flatMap((content, index) => [
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${PDF_PAGE.width} ${PDF_PAGE.height}] /Resources << /Font << /F1 3 0 R >> >> /Contents ${pageObject(index) + 1} 0 R >>`,
+      `<< /Length ${Buffer.byteLength(content, "utf8")} >>\nstream\n${content}\nendstream`,
+    ]),
   ];
   const chunks: Buffer[] = [
     Buffer.from("%PDF-1.7\n%\xE2\xE3\xCF\xD3\n", "binary"),
@@ -215,13 +239,39 @@ function money(input: number | null, currency: string, exact = false) {
     : `${currency} ${(input / 100).toFixed(exact ? 2 : 0)}`;
 }
 
-function utf16Hex(value: string) {
-  const buffer = Buffer.alloc(2 + value.length * 2);
-  buffer.writeUInt16BE(0xfeff, 0);
-  for (let index = 0; index < value.length; index += 1) {
-    buffer.writeUInt16BE(value.charCodeAt(index), 2 + index * 2);
+/**
+ * Breaks after a space or next to a CJK character. Text without such a place,
+ * and too long for one line, is split between characters. A combining mark
+ * stays with its base character, and joining the lines gives the original text.
+ */
+function wrapPdfText(text: string) {
+  const lines: string[] = [];
+  let line = "";
+  let length = 0;
+  const words =
+    text.match(/(?:[!-~\u00A1-\u024F]\p{M}{0,4})+ *|.\p{M}{0,4} */gsu) ?? [];
+  for (const word of words) {
+    const parts =
+      Array.from(word).length > PDF_CHARS_PER_LINE
+        ? word.match(/.\p{M}{0,4}/gsu)!
+        : [word];
+    for (const part of parts) {
+      const partLength = Array.from(part).length;
+      if (length + partLength > PDF_CHARS_PER_LINE) {
+        lines.push(line);
+        line = "";
+        length = 0;
+      }
+      line += part;
+      length += partLength;
+    }
   }
-  return buffer.toString("hex").toUpperCase();
+  return [...lines, line];
+}
+
+/** Character codes for UniCNS-UTF16-H, which has no byte order mark. */
+function utf16Hex(value: string) {
+  return Buffer.from(value, "utf16le").swap16().toString("hex").toUpperCase();
 }
 
 function totalLength(buffers: Buffer[]) {
