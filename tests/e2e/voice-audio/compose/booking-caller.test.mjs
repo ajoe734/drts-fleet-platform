@@ -704,22 +704,36 @@ function productSource(path) {
   }
 }
 
-async function prepare(road, landmark) {
-  const base = "../../../unit/voice-readback-length-20261224/";
-  const { trip } = productSource(base + "fixture.ts");
-  const { book } = productSource(base + "offline-call.ts");
+const suite = "../../../unit/voice-readback-length-20261224/";
+async function prepare(road, landmark, { catalog, over, clues } = {}) {
+  const { trip } = productSource(suite + "fixture.ts");
+  const { book, taxiCatalog } = productSource(suite + "offline-call.ts");
   const stops = trip(
-    road ? { road_names: [road] } : undefined,
+    clues ?? (road ? { road_names: [road] } : undefined),
     landmark ? { landmark } : undefined,
     { pickup, dropoff },
   );
   stops.pickup.place.placeId = "audio-pickup";
   stops.dropoff.place.placeId = "audio-dropoff";
-  const { result, readback, proposals } = await book(stops);
-  assert.equal(result.outcome, "ok");
-  const rated = readback.replace("1 位。", "1 位，預估費率依跳表計費。");
-  assert.ok(rated !== readback);
-  return { payload: proposals[0].payload, readback, rated };
+  const { result, readback, proposals } = await book(stops, over, {
+    products: taxiCatalog(catalog),
+  });
+  return { result, payload: proposals[0]?.payload, readback };
+}
+
+const rate = "，預估費率依跳表計費";
+/** The caller hears this text and answers. The proposal is as given. */
+async function answerTo(t, { payload, readback, answer = "confirm" }) {
+  const s = fixture(t);
+  s.answer = answer;
+  s.proposal.payload = payload;
+  s.proposal.authoritativeReadback = readback;
+  s.heard = readback.replace(/[（）：，。？\s]/gu, "");
+  assert.equal((await s.reply()).branch, "request");
+  s.receive();
+  const row = await s.reply();
+  assert.deepEqual(s.plays, []);
+  return { row, pins: s.pins };
 }
 
 const road = "松壽路";
@@ -731,44 +745,126 @@ for (const [name, street, place] of [
   ["both", road, landmark],
 ]) {
   test("formal B01 proposal with " + name + " clues", async (t) => {
-    const { payload, readback, rated } = await prepare(street, place);
-    for (const [answer, text] of [
-      ["reject", readback],
-      ["confirm", readback],
-      ["confirm", rated],
-    ]) {
-      const s = fixture(t);
-      s.answer = answer;
-      s.proposal.payload = payload;
-      s.proposal.authoritativeReadback = text;
-      s.heard = text.replace(/[（）：，。？\s]/gu, "");
-      assert.equal((await s.reply()).branch, "request");
-      s.receive();
-      const row = await s.reply();
-      if (answer === "reject") {
-        assert.equal(row.branch, "reject");
-        assert.equal(row.source_turn_id, "utt_c12_01");
-        assert.equal(row.transcoded_sha256, rejection.transcoded.sha256);
-      } else if (text === readback) {
-        assert.equal(row.reason, "missing_rate");
-      } else {
-        assert.equal(row.status, "would_play");
-        assert.equal(row.transcoded_sha256, confirm.sha256);
-      }
-      assert.deepEqual(s.plays, []);
-    }
+    const { result, payload, readback } = await prepare(street, place);
+    assert.equal(result.outcome, "ok");
+    // Exactly what the API said, with nothing added for the caller.
+    assert.equal(readback.split(rate).length, 2);
+    const confirmed = await answerTo(t, { payload, readback });
+    assert.equal(confirmed.row.status, "would_play");
+    assert.equal(confirmed.row.branch, "confirm");
+    assert.equal(confirmed.row.transcoded_sha256, confirm.sha256);
+    assert.equal(confirmed.row.script_sha256, digestBytes(readback));
+    assert.equal(confirmed.pins, 1);
+
+    const refused = await answerTo(t, { payload, readback, answer: "reject" });
+    assert.equal(refused.row.branch, "reject");
+    assert.equal(refused.row.source_turn_id, "utt_c12_01");
+    assert.equal(refused.row.transcoded_sha256, rejection.transcoded.sha256);
+
+    // The same proposal with only its fare removed.
+    const silent = readback.replace(rate, "");
+    const missing = await answerTo(t, { payload, readback: silent });
+    assert.equal(missing.row.status, "blocked");
+    assert.equal(missing.row.reason, "missing_rate");
+    assert.equal(missing.row.transcoded_sha256, undefined);
+    assert.equal(missing.pins, 0);
   });
 }
 
+for (const [name, options, reason] of [
+  [
+    "a fixed fare",
+    { catalog: { defaultBillingMode: "fixed_fare" } },
+    "missing_rate",
+  ],
+  [
+    "a meter that may be replaced by a fixed fare",
+    { catalog: { fixedFareAllowed: true } },
+    "missing_rate",
+  ],
+  [
+    "another product",
+    { over: { product_preference: "credit_card_airport_transfer" } },
+    "wrong_booking",
+  ],
+  [
+    "a reservation",
+    {
+      over: {
+        timing: {
+          mode: "scheduled",
+          pickup_at: new Date(Date.now() + 86_400_000).toISOString(),
+          time_zone: "Asia/Taipei",
+        },
+      },
+    },
+    "wrong_booking",
+  ],
+])
+  test("formal proposal for " + name + " is never confirmed", async (t) => {
+    const { result, payload, readback } = await prepare(null, null, options);
+    assert.equal(result.outcome, "ok");
+    assert.doesNotMatch(readback, /費率|跳表|計費/u);
+    const { row, pins } = await answerTo(t, { payload, readback });
+    assert.equal(row.status, "blocked");
+    assert.equal(row.reason, reason);
+    assert.equal(pins, 0);
+  });
+
+// The API reads these conditions, and the B01 caller asked for none of them.
+for (const [name, over, said] of [
+  [
+    "an instruction for the driver",
+    { passenger_instructions: "請只停在北門，南門施工禁止停車" },
+    "，接送指示：請只停在北門，南門施工禁止停車",
+  ],
+  [
+    "luggage",
+    { luggage_count: 2, luggage_size: "standard" },
+    "，標準行李 2 件",
+  ],
+])
+  test("formal proposal with " + name + " is never confirmed", async (t) => {
+    const { result, payload, readback } = await prepare(null, null, { over });
+    assert.equal(result.outcome, "ok");
+    assert.ok(readback.includes("乘客 1 位" + said + rate));
+    const wrong = await answerTo(t, { payload, readback });
+    assert.equal(wrong.row.reason, "wrong_booking");
+    assert.equal(wrong.pins, 0);
+
+    // The words alone are enough to stop the caller.
+    const plain = await prepare(null, null);
+    const heard = await answerTo(t, { payload: plain.payload, readback });
+    assert.equal(heard.row.reason, "readback_conditions");
+    assert.equal(heard.pins, 0);
+  });
+
+test("a B01 proposal that states no luggage is the usual one", async (t) => {
+  const { payload, readback } = await prepare(null, null, {
+    over: { luggage_count: 0, luggage_size: "standard" },
+  });
+  assert.equal(readback, (await prepare(null, null)).readback);
+  const { row, pins } = await answerTo(t, { payload, readback });
+  assert.equal(row.status, "would_play");
+  assert.equal(row.branch, "confirm");
+  assert.equal(pins, 1);
+});
+
+test("a trip that cannot be read in time gives the caller nothing to answer", async () => {
+  const { LONG } = productSource(suite + "fixture.ts");
+  const { result, payload, readback } = await prepare(null, null, {
+    clues: { mobility_constraints: [LONG.pickup] },
+  });
+  assert.equal(result.outcome, "needs_input");
+  assert.equal(result.data.reason, "readback_too_long");
+  assert.equal(payload, undefined);
+  assert.equal(readback, "");
+});
+
 test("a contradictory road cannot be hidden by a normalized address", async (t) => {
-  const { payload, rated } = await prepare("中山路", landmark);
-  const s = fixture(t);
-  s.proposal.payload = payload;
-  s.heard = s.proposal.authoritativeReadback = rated;
-  await s.reply();
-  s.receive();
-  assert.equal((await s.reply()).reason, "wrong_booking");
-  assert.equal(s.pins, 0);
+  const { row, pins } = await answerTo(t, await prepare("中山路", landmark));
+  assert.equal(row.reason, "wrong_booking");
+  assert.equal(pins, 0);
 });
 
 // The isolated full-booking image includes espeak-ng, ffmpeg and Vosk.
@@ -825,10 +921,15 @@ if (existsSync("/usr/bin/espeak-ng") && existsSync("/usr/bin/ffmpeg")) {
     );
     const render = async (text) =>
       Buffer.concat(wavToMuLawCarrierFrames(await renderReadback(text)));
-    const { payload, rated } = await prepare(road, landmark);
+    const { payload, readback: rated } = await prepare(road, landmark);
+    assert.ok(rated.includes(rate));
     const wrong = rated.replace(pickup, "桃園市中壢區中山路100號");
     const full = await render(rated);
     const other = await render(wrong);
+    // 160 bytes are 20 ms. The media worker refuses more than 30 s.
+    const spokenMs = full.length / 8;
+    t.diagnostic(JSON.stringify({ spokenMs }));
+    assert.ok(spokenMs <= 30_000);
     for (const lead of [0, 40]) {
       for (const [text, rendered, received, reason, middleOnly = false] of [
         [rated, full, full, null],

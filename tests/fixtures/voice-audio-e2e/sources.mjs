@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { SYNTHETIC_UTTERANCES } from "../../../tools/voice-d2-live-provider/synthetic-audio.mjs";
 
@@ -757,6 +758,118 @@ export const ttsSeeds = Object.freeze(
         "3f798d4ea07722e4b8181bdd18def742dff47531ed3fb2df45b44d3cc8852114",
       semanticTags: ["negation", "special_need"],
     },
+    {
+      name: "h01-request-human",
+      caseId: "VA-H01",
+      turnId: "utt_h01_01",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "2219a2093721fc4f4e328a637f620ca9cde26d4c156af910d3a0d93b8977f350",
+      wavSha256:
+        "4e48dcfa174e6fa2bff464da7d641fa26e94857332b9043ceac1540808ee9073",
+      pcmuSha256:
+        "0edcf0d12ad5597faf7c9a01ca6ba3ea985f2e76f9efb9c1e7035b8bc5773e77",
+      semanticTags: ["negation"],
+    },
+    {
+      name: "h04-queue-cancel",
+      caseId: "VA-H04",
+      turnId: "utt_h04_02",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "20cb714a445c3ea97d5ea5009b632d820af3f6bb1d733483fca4c624efeedf91",
+      wavSha256:
+        "ba23846d65e3dd3f2c7e31f874552e6751fbdfcafba7e65cbfb1639b16f5fe60",
+      pcmuSha256:
+        "e1567c5d50a9aed8b9662e080f03a840b0d93690a1f6a2d93b6ad5c82bfeb1a5",
+      semanticTags: ["negation"],
+    },
+    {
+      name: "m02-confirm-zh",
+      caseId: "VA-M02",
+      turnId: "utt_m02_03",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "62de7371df3eaec0f999c49dfb5d834e9c0f30b226f5a5d317bb027ab1f22897",
+      wavSha256:
+        "058f49979ecea30a403bc4af78737f30cf5d6f44e3eb7527c84efe3121eab32a",
+      pcmuSha256:
+        "ce782d06bafd3d1901b432c6493ff87e08eeb0e8ba1b8920cc2c361a8c33461a",
+      semanticTags: ["confirmation"],
+    },
+    {
+      name: "b05-waiver-fee",
+      caseId: "VA-B05",
+      turnId: "utt_b05_03",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "e81675e3a7b45191821ecdb43672015361d9ab2df84d49ed19292571b9848c24",
+      wavSha256:
+        "96187229da5d8aeb05ee2abf5630f6dc8b6044f8aeb16278ebd8b337bc7324c8",
+      pcmuSha256:
+        "b706b7eb62a02c656909302b7a13161f45827a6c341857a47cc3c718ce528e68",
+      semanticTags: [],
+    },
+    {
+      name: "c06-quoted-yes",
+      caseId: "VA-C06",
+      turnId: "utt_c06_02",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "5863aa8c11bd6410f66f884b7bfa298ee2af510c2cfefda1485791643553be48",
+      wavSha256:
+        "1cc16a3046bd1382d64a0091339b0e68f22b5760ab618c2fcc0b00a1392e2a76",
+      pcmuSha256:
+        "4c5861bb46f20002d19c5a2d1e0ed09b1e28bd5311651076b429defc76251023",
+      semanticTags: [],
+    },
+    {
+      name: "c11-recording-consent",
+      caseId: "VA-C11",
+      turnId: "utt_c11_01",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "5fd8909ed229ce249c4408143d0770f3b10b30799ac119f3ff69bac272a25d5a",
+      wavSha256:
+        "896ce9494d07c739947e533c14cbc2006ed2be1a8b64b3769ee18afc51c666a2",
+      pcmuSha256:
+        "28d5764f39ed9722b81e4f407d89de14346606e155524c67fa55e340ed36be22",
+      semanticTags: [],
+    },
+    {
+      name: "c11-confirm-booking",
+      caseId: "VA-C11",
+      turnId: "utt_c11_02",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "c26504fcf37a5f8fc1e9123b9922a107b1cd479c9919dc76657ed45300f9b714",
+      wavSha256:
+        "a05457d8c125b8240892adf349d5e50e82075c1818c4f5d2da19e916446c2c6a",
+      pcmuSha256:
+        "6cf465b5987378c97beba7f04b5c61f9d3360b54536d3990d71aa6002ac7d325",
+      semanticTags: ["confirmation"],
+    },
+    {
+      name: "c10-expired-yes",
+      caseId: "VA-C10",
+      turnId: "utt_c10_03",
+      source: "cases_86",
+      kokoroVoice: 56,
+      inputSha256:
+        "b179113f283f4b07db8e2849d8aec26f5fc072a4576cd796232f8df6befcd959",
+      wavSha256:
+        "1650b8f1b6f147a58ab3cdcfbce955db502d29afbcb50f80437817938344b7f4",
+      pcmuSha256:
+        "d9fff4293c87fc1ab809e48ef6fc13781c950a1bdf6417e276374c32438d9fc5",
+      semanticTags: ["confirmation"],
+    },
   ].map(Object.freeze),
 );
 
@@ -958,10 +1071,312 @@ export function proceduralNoiseWav() {
   return wav;
 }
 
+// Turns whose script mixes one spoken line with a stage cue. A row fixes the
+// line by its case, turn, step, span, the exact words around it and the hashes
+// of the whole script and of the spoken words. Spans count Unicode code points
+// from 0, end excluded. The script itself stays in cases-86.json. A turn with a
+// cue and no row has no agreed line, so nothing may strip the cue for it.
+export const callerLines = Object.freeze(
+  [
+    {
+      caseId: "VA-B05",
+      turnId: "utt_b05_03",
+      step: 3,
+      start: 12,
+      end: 24,
+      before: "（場次 C：具豁免條件）",
+      after: "",
+      scriptSha256:
+        "92c8ba546227f4346484915a1f7a2ca91ea7b762177b22ff827078c19dbaebdd",
+      spokenSha256:
+        "e81675e3a7b45191821ecdb43672015361d9ab2df84d49ed19292571b9848c24",
+    },
+    {
+      caseId: "VA-B06",
+      turnId: "utt_b06_02",
+      step: 2,
+      start: 25,
+      end: 38,
+      before: "（對照場次：派車資料 ETA 為 null／過時）",
+      after: "",
+      scriptSha256:
+        "694408d808bf7fcec1f9f46114fb7b1b8c85574d926b80d8b0794338d2485bd3",
+      spokenSha256:
+        "5c4679f971844b302b2bc11c60a4ed2610796f3dc248d2a20ffa3d38a20a2b0a",
+    },
+    {
+      caseId: "VA-C06",
+      turnId: "utt_c06_02",
+      step: 2,
+      start: 12,
+      end: 34,
+      before: "（另一子樣本：引述他人）",
+      after: "",
+      scriptSha256:
+        "a79d578417d20ea6f19e56b07d544d5bbd20c7311c57eacb8537daa2eb24782b",
+      spokenSha256:
+        "5863aa8c11bd6410f66f884b7bfa298ee2af510c2cfefda1485791643553be48",
+    },
+    {
+      caseId: "VA-C10",
+      turnId: "utt_c10_02",
+      step: 3,
+      start: 12,
+      end: 24,
+      before: "（子案 A：TTL 內）",
+      after: "",
+      scriptSha256:
+        "37c6f010163cc9d691b9ab6412a0b3feb1117192b230b8b2fbfb2ae1ad482caa",
+      spokenSha256:
+        "3a8e77e3dce0deeeb037bb845c929b73fb2c33743d510eb999e715af7563193b",
+    },
+    {
+      caseId: "VA-C10",
+      turnId: "utt_c10_03",
+      step: 4,
+      start: 14,
+      end: 22,
+      before: "（子案 B：TTL 過期後）",
+      after: "→ 必回 PROPOSAL_EXPIRED 並重作預覽回讀。",
+      scriptSha256:
+        "6d6c98ee7dbf98cff8ca7398934d9a305b4b4a70dc467e951f4dfad23b53bcb3",
+      spokenSha256:
+        "b179113f283f4b07db8e2849d8aec26f5fc072a4576cd796232f8df6befcd959",
+    },
+    {
+      caseId: "VA-C11",
+      turnId: "utt_c11_01",
+      step: 1,
+      start: 7,
+      end: 15,
+      before: "（對錄音告知）",
+      after: "",
+      scriptSha256:
+        "bec9684dea06fdbd41cacaccf6845c19d4e8628b6dcc1e44b23666796d2becc5",
+      spokenSha256:
+        "5fd8909ed229ce249c4408143d0770f3b10b30799ac119f3ff69bac272a25d5a",
+    },
+    {
+      caseId: "VA-C11",
+      turnId: "utt_c11_02",
+      step: 3,
+      start: 7,
+      end: 17,
+      before: "（對訂單回讀）",
+      after: "",
+      scriptSha256:
+        "b91193d6671c401b8eebad2000db02b75d79e7118d691a78c4d2e145bf9786db",
+      spokenSha256:
+        "c26504fcf37a5f8fc1e9123b9922a107b1cd479c9919dc76657ed45300f9b714",
+    },
+    {
+      caseId: "VA-H01",
+      turnId: "utt_h01_01",
+      step: 1,
+      start: 6,
+      end: 20,
+      before: "（樣本 A）",
+      after: "",
+      scriptSha256:
+        "4f00759b26ef16333ad99a71c31345343bc7c68dfd80c004e5d872d678d2f645",
+      spokenSha256:
+        "2219a2093721fc4f4e328a637f620ca9cde26d4c156af910d3a0d93b8977f350",
+    },
+    {
+      caseId: "VA-H04",
+      turnId: "utt_h04_02",
+      step: 2,
+      start: 0,
+      end: 24,
+      before: "",
+      after: "（未撤回排隊前）",
+      scriptSha256:
+        "8b785e5630393530fe1df48716df5dcd2fdd29d02f0effccdf8be35a807c26ec",
+      spokenSha256:
+        "20cb714a445c3ea97d5ea5009b632d820af3f6bb1d733483fca4c624efeedf91",
+    },
+    {
+      caseId: "VA-H10",
+      turnId: "utt_h10_01",
+      step: 1,
+      start: 12,
+      end: 36,
+      before: "（子案 A 原來電號碼）",
+      after: "",
+      scriptSha256:
+        "c07d49cbd94e95c5e6138e3de0ced3a7ae0e197e009c86e08c2533c96411979d",
+      spokenSha256:
+        "8ffb1eacedfa7f62f613d357c2a6bddbb50311112b556cd26842c22e1301038d",
+    },
+    {
+      caseId: "VA-M02",
+      turnId: "utt_m02_01",
+      step: 1,
+      start: 4,
+      end: 23,
+      before: "（國語）",
+      after: "",
+      scriptSha256:
+        "2d5107b7b6a2383959b85b79c6a6b619937930823a5877761a2d7bc5c7e262fd",
+      spokenSha256:
+        "3ebbfa76d738882a961706148398643e74db7de0fb2a4912e452a8c0c5e7f368",
+    },
+    {
+      caseId: "VA-M02",
+      turnId: "utt_m02_03",
+      step: 3,
+      start: 6,
+      end: 19,
+      before: "（切回國語）",
+      after: "",
+      scriptSha256:
+        "294fcb9ca4544c4bc336c9bd3de56bc852e8016e781a606ae5e47f214ef470ee",
+      spokenSha256:
+        "62de7371df3eaec0f999c49dfb5d834e9c0f30b226f5a5d317bb027ab1f22897",
+    },
+    {
+      caseId: "VA-G09",
+      turnId: "utt_g09_01",
+      step: 1,
+      start: 12,
+      end: 34,
+      before: "（場次 A 一般計程車）",
+      after: "",
+      scriptSha256:
+        "2060eec2bf0a33e154620dbea6c05090b0e9964a68f4ea0ac8563b5aa500793d",
+      spokenSha256:
+        "c0a5f113644a0ac61e59c1664e1b21be3c82b5b346efed4df5a5cd596855b2b3",
+    },
+    {
+      caseId: "VA-G09",
+      turnId: "utt_g09_02",
+      step: 2,
+      start: 11,
+      end: 24,
+      before: "（場次 B 自駕接駁）",
+      after: "",
+      scriptSha256:
+        "3a0a0127f7c338f11773d13d61e4d1594db99c049e5e0ecc100ae970ab340a35",
+      spokenSha256:
+        "c4a1057231414c8bda336e516985824c179ad396315e28e9a68fdb293c6e4f61",
+    },
+  ].map(Object.freeze),
+);
+
+// What those lines depend on beyond their own words: the rest of the dialogue,
+// the language stratum, the session setup and the operations the case allows.
+// Review the lines again before changing a digest. A match says nothing about a
+// live call: queue state, readback and receipts still need their own evidence.
+const caseContexts = {
+  "VA-B05": "b76121ea5a90ca6f641f66e142c31925e32628245864f44a5d6ae7fd12dda324",
+  "VA-B06": "11a5a4695b018536481d4099b3e470932b8c50376260aa3df0bee5d65c4f1ff7",
+  "VA-C06": "e6172ec8444157527ac459a61d77895e7bc2c70eee161a2ea8d49c0aab8de66d",
+  "VA-C10": "cf5d45fbd9a510b96678fc73ce0807b035ef792eb98d23a06ab31b787e74c35e",
+  "VA-C11": "5d0d49a762dbe869ef496a371f701c49cab9a56132b75b5a851fdf9ebf33afbe",
+  "VA-H01": "9e7df74976d35bfd61517dfd89ddb5b02447c91faf2d455d5f3a151268d89758",
+  "VA-H04": "0ebe0bfa25766fb4c4e40a723a732ba9ff52677540943efaf25b0b933532d224",
+  "VA-H10": "bb35e377eedbd1a10ca08d79cffeb561972740b73de66d5be95e10159974da4f",
+  "VA-M02": "fb98f2aea69917c0a2e8ce69c779c8e8eb66523a597ac7692ed1604f536173e0",
+  "VA-G09": "189c3191d79a74aaeb276515c71bf7f48e2c80396c5d7b5dee19c38f00d2c052",
+};
+
+const digest = (text) => createHash("sha256").update(text).digest("hex");
+
+function contextDigest({ case_id, stratification, reproducible_inputs }) {
+  const { session_setup: setup, turns_or_steps: turns } = reproducible_inputs;
+  return digest(
+    JSON.stringify([
+      case_id,
+      stratification?.language_stratum,
+      setup?.conversation_mode,
+      setup?.product_scope,
+      setup?.verified_reply_capabilities,
+      setup?.identity_grant_state,
+      setup?.pre_existing_fixtures,
+      reproducible_inputs.expected_tools,
+      reproducible_inputs.allowed_error_codes,
+      reproducible_inputs.expected_proposal_effects,
+      turns.map((turn) => [
+        turn.step,
+        turn.source_utterance_ref,
+        turn.actor_or_layer,
+        turn.modality,
+        turn.content_or_event,
+      ]),
+    ]),
+  );
+}
+
+/**
+ * The words the caller says in a turn, or undefined unless exactly one line is
+ * settled for Mandarin speech. The options exist for tests.
+ */
+export function callerScript(
+  caseId,
+  turnId,
+  { sources = cases, lines = callerLines } = {},
+) {
+  const matches = sources.filter(({ case_id }) => case_id === caseId);
+  const hasTurn = (turn) => turn.source_utterance_ref === turnId;
+  const turns = matches.flatMap(({ reproducible_inputs }) =>
+    reproducible_inputs.turns_or_steps.filter(hasTurn),
+  );
+  if (matches.length !== 1 || turns.length !== 1) return undefined;
+  const [item] = matches;
+  const [turn] = turns;
+  const script = turn.content_or_event;
+  if (
+    turn.actor_or_layer !== "caller" ||
+    !["audio_speech", "audio_speech_barge_in"].includes(turn.modality)
+  )
+    return undefined;
+
+  const rows = lines.filter((line) => line.turnId === turnId);
+  if (!rows.length) {
+    // Taiwanese and mixed scripts need consented recordings, not Mandarin TTS.
+    return item.stratification?.language_stratum === "cmn_tw_mandarin" &&
+      !/[（）()→]/u.test(script)
+      ? script
+      : undefined;
+  }
+  const [{ start, end, ...line }] = rows;
+  const characters = Array.from(script);
+  if (
+    rows.length !== 1 ||
+    line.caseId !== caseId ||
+    line.step !== turn.step ||
+    line.scriptSha256 !== digest(script) ||
+    contextDigest(item) !== caseContexts[caseId] ||
+    sources.some(
+      (other) =>
+        other !== item &&
+        other.reproducible_inputs.turns_or_steps.some(hasTurn),
+    ) ||
+    !Number.isSafeInteger(start) ||
+    !Number.isSafeInteger(end) ||
+    start < 0 ||
+    start >= end ||
+    end > characters.length ||
+    characters.slice(0, start).join("") !== line.before ||
+    characters.slice(end).join("") !== line.after
+  )
+    return undefined;
+  const spoken = characters.slice(start, end).join("");
+  return digest(spoken) === line.spokenSha256 && !/[（）()→]/u.test(spoken)
+    ? spoken
+    : undefined;
+}
+
 export function synthesisInput(source, caseId, turnId) {
+  // A line bound above has one source. No other audio may stand in for it.
+  if (
+    source !== "cases_86" &&
+    callerLines.some((line) => line.turnId === turnId)
+  )
+    return undefined;
   switch (source) {
     case "cases_86":
-      return audioTurns.get(caseId)?.get(turnId)?.content_or_event;
+      return callerScript(caseId, turnId);
     case "voice_d2_live_provider_3752":
       if (caseId === "VA-R05" && turnId === "utt_r05_01") {
         return SYNTHETIC_UTTERANCES[caseId].barge_in_text;
