@@ -182,9 +182,15 @@ describe("completion is one UTC instant across statements", () => {
       ]);
       expect(trips.map((trip) => trip.orderId)).toEqual(["later", "earlier"]);
       expect(trips.every((trip) => trip.sponsorFunded)).toBe(true);
-      expect(await fleet.listFleetPartnerStatements(fleetId, excluded)).toEqual(
-        [],
-      );
+      // Read all rebuilt statements without asking the driver batch to open an empty month.
+      const rebuilt = await fleet.listFleetPartnerStatements(fleetId);
+      expect(rebuilt.map((row) => row.periodMonth)).toEqual([period]);
+      expect(
+        await billing.listSettlementTripsForPeriodMonth(
+          excluded,
+          "drv-demo-001",
+        ),
+      ).toEqual([]);
     },
   );
 });
