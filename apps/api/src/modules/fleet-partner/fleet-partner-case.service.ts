@@ -1484,6 +1484,9 @@ export class FleetPartnerCaseService {
       );
     }
 
+    // Fleet-only cases keep their local timeline ID. A committed CRM note
+    // must use the same ID on both timelines so readback merges it once.
+    let timelineEntryId = `tl-${replyId}`;
     if (this.complaintService) {
       const note = { note: notePayload };
       const commandIdentity = idempotencyKey
@@ -1541,6 +1544,7 @@ export class FleetPartnerCaseService {
           this.complaintService.awaitSettlementPersistence(caseItem.caseNo),
         ]);
         if (replay) return replay;
+        timelineEntryId = replyId;
       } catch (error) {
         // Only Fleet seed cases can have no corresponding CRM record.
         if (
@@ -1553,7 +1557,7 @@ export class FleetPartnerCaseService {
     }
 
     const timelineEntry: FleetCaseTimelineEvent = {
-      entryId: replyId,
+      entryId: timelineEntryId,
       caseId: caseItem.id,
       at: now,
       tone: "accent",
