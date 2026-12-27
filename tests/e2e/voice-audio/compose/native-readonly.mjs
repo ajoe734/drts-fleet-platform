@@ -347,6 +347,15 @@ const PROVIDERS = Object.freeze({
 export const isNativeProvider = (provider) =>
   Object.hasOwn(PROVIDERS, provider);
 
+// `LIVE` of ../evidence/format.mjs, which a Worker's image does not have.
+const NATIVE_PROFILE = "D2_sip_audio_live_provider";
+/**
+ * Whether a run asks for a call on a real provider and is approved for one. Any
+ * other profile is an offline one, for which nobody approves such a connection.
+ */
+export const isNativeProfile = ({ profile, approvedScope }) =>
+  profile === NATIVE_PROFILE && approvedScope.profile === NATIVE_PROFILE;
+
 // The sessions of both providers count their own connections from 1. A call that
 // is accepted here has only one.
 const FIRST_CONNECTION = 1;
@@ -355,12 +364,16 @@ const of = (events, type) =>
   events.filter(({ event_type }) => event_type === type);
 
 /**
- * How many provider connections the Worker has reported in all. One that is
+ * The provider connections that the Worker has reported in all. One that is
  * closed, or that failed before it was open, has been spent as well.
  */
-const connectionsSpent = ({ events, sessions }) =>
-  new Set([...events, ...sessions].map((record) => record.connection_sha256))
-    .size;
+function countConnections({ events, sessions }) {
+  const idsOf = (records) =>
+    new Set(records.map((record) => record.connection_sha256));
+  const all = idsOf([...events, ...sessions]);
+  const ended = idsOf(of(events, "provider_disconnected"));
+  return { spent: all.size, open: all.difference(ended).size };
+}
 
 /**
  * Whether a digest is that of the product's own instructions at some minute
@@ -640,6 +653,7 @@ export const CANARY_QUESTION = Object.freeze({
 });
 
 const ANSWER_SETTLE_MS = 2000;
+const CHECK_INTERVAL_MS = 25;
 
 async function waitFor(check, code, { signal, limitMs = 8000 } = {}) {
   const deadline = performance.now() + limitMs;
@@ -648,7 +662,7 @@ async function waitFor(check, code, { signal, limitMs = 8000 } = {}) {
     const value = await check();
     if (value) return value;
     need(performance.now() < deadline, code);
-    await delay(25, undefined, { signal });
+    await delay(CHECK_INTERVAL_MS, undefined, { signal });
   }
 }
 
@@ -741,7 +755,9 @@ export async function openNativeReadonlyCall({
   const { observation } = native;
   /**
    * The approval that the Worker was started with, in the window that was fixed
-   * then, and enough of its connections for `more` than have been spent.
+   * then, and enough of its connections for `more` than have been spent. The
+   * approval prices them one after the other (EXECUTION_ENVELOPE.concurrency),
+   * so no two may be open at once, whatever is left of the total.
    */
   function checkApproval({ more }) {
     const problem = native.authorizationProblem({
@@ -750,10 +766,9 @@ export async function openNativeReadonlyCall({
       approvedScope,
     });
     need(problem === null, problem ?? "worker_not_approved");
-    need(
-      connectionsSpent(observation) + more <= native.approvedSessions,
-      "no_approved_session",
-    );
+    const { spent, open } = countConnections(observation);
+    need(spent + more <= native.approvedSessions, "no_approved_session");
+    need(open + more <= 1, "overlapping_connection");
   }
   checkApproval({ more: 1 });
   const parts = { ...(await loadParts()), ...replacements };
@@ -781,8 +796,7 @@ export async function openNativeReadonlyCall({
   )?.transcoded.sha256;
   need(clip, "question_not_recorded");
 
-  // Records of an earlier call are not this call's. One that is still open
-  // would report under its own connection, which the judge refuses.
+  // Records of an earlier call are not this call's.
   const start = {
     events: observation.events.length,
     sessions: observation.sessions.length,
@@ -814,9 +828,14 @@ export async function openNativeReadonlyCall({
 
   let dialled = false;
   let ending;
+  let watch;
+  let failure;
+  const broken = Promise.withResolvers();
+  broken.promise.catch(() => {});
   const capture = startCapture(system, pcap);
   /** Hangs up, waits for the caller to leave and ends the capture. Once. */
   function endCall() {
+    clearInterval(watch);
     ending ??= (async () => {
       const problems = [];
       if (dialled) {
@@ -833,15 +852,37 @@ export async function openNativeReadonlyCall({
     })();
     return ending;
   }
+  /** Throws once the call cannot be accepted any more. The reason stays. */
   function check() {
-    need(!ctx.cancelled?.(), "cancelled");
-    need(!current.gap, "pbx_events_lost");
-    need(!capture.failed, "capture_failed");
-    need(observation.failures.length === 0, observation.failures[0]);
-    // Once the window has closed, only hanging up is left.
-    if (!ending) checkApproval({ more: 0 });
-    need(heard("malformed").length === 0, "caller_failed");
-    need(ending || heard("closed").length === 0, "call_dropped");
+    if (failure) throw failure;
+    try {
+      need(!ctx.cancelled?.(), "cancelled");
+      need(!current.gap, "pbx_events_lost");
+      need(!capture.failed, "capture_failed");
+      need(observation.failures.length === 0, observation.failures[0]);
+      // Once the window has closed, only hanging up is left.
+      if (!ending) checkApproval({ more: 0 });
+      need(heard("malformed").length === 0, "caller_failed");
+      need(ending || heard("closed").length === 0, "call_dropped");
+    } catch (error) {
+      failure = error;
+      throw error;
+    }
+  }
+  /**
+   * Checks from the dial to the hangup, whatever is awaited in between or if
+   * nobody drives the call. It hangs up itself, since every second costs money.
+   */
+  function startWatch() {
+    watch = setInterval(() => {
+      try {
+        check();
+      } catch (error) {
+        broken.reject(error);
+        endCall().catch(() => {}); // The release reports this again.
+      }
+    }, CHECK_INTERVAL_MS);
+    watch.unref();
   }
   const wait = (ready, code, options) =>
     waitFor(
@@ -860,6 +901,7 @@ export async function openNativeReadonlyCall({
     checkApproval({ more: 1 });
     dialled = true;
     ua.dial(callId);
+    startWatch();
     const { session, audio } = await wait(
       () => {
         const { sessions } = observed();
@@ -905,8 +947,13 @@ export async function openNativeReadonlyCall({
       dispatch: blocked,
 
       async diagnose(signal) {
-        signal.throwIfAborted();
-        need(!ending, "call_already_ended");
+        /** Right before a step of the call, with no await in between. */
+        const checkStep = () => {
+          signal.throwIfAborted();
+          check();
+          need(!ending, "call_already_ended");
+        };
+        checkStep();
         ua.play({ transcoded_sha256: clip, overlays: [] });
         await wait(
           () => heard("played").some(({ sha256 }) => sha256 === clip),
@@ -965,8 +1012,13 @@ export async function openNativeReadonlyCall({
           );
           return id;
         };
-        const voiceSessionId = await readSession();
+        const voiceSessionId = await Promise.race([
+          readSession(),
+          broken.promise,
+        ]);
 
+        // The window may close after this hangup, but not before it.
+        checkStep();
         await endCall();
         await wait(
           async () =>
@@ -982,7 +1034,12 @@ export async function openNativeReadonlyCall({
           { signal },
         );
         need((await readSession()) === voiceSessionId, "foreign_voice_session");
+        const effects = await readEffects();
 
+        // Nothing is awaited from here until the receipt is written. What has
+        // arrived by now is judged, and none of it can change or get lost.
+        signal.throwIfAborted();
+        check();
         const { events } = observed();
         need(
           events.at(-1).event_type === "provider_disconnected" &&
@@ -1008,8 +1065,7 @@ export async function openNativeReadonlyCall({
           answeredFromMs: turn.answeredFromMs,
           rms: parts.computeUlawRms,
         });
-        const effects = await readEffects();
-        const used = connectionsSpent(observation);
+        const { spent: used } = countConnections(observation);
         need(used <= native.approvedSessions, "no_approved_session");
 
         const hash = (value) => digest(`${runId}:${value}`);
@@ -1086,8 +1142,9 @@ export async function openNativeReadonlyCall({
  * createResourceReadback(). Building it starts nothing.
  */
 export function createNativeProviderStageFactory({ open, observeResources }) {
-  return ({ runId, candidateSha, approvedScope }) => {
+  return ({ runId, candidateSha, profile, approvedScope }) => {
     need(isNativeProvider(approvedScope.provider), "not_a_native_provider");
+    need(isNativeProfile({ profile, approvedScope }), "invalid_profile");
     return {
       timeoutMs: 30_000,
       async acquireResource(ctx) {

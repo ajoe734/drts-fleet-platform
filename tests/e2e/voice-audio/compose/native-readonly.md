@@ -64,20 +64,26 @@ provider: createNativeProviderStageFactory({
    [`README.md`](./README.md) 的 900 秒總上限。
 4. 通話名額。這通電話會用掉核准的一個供應商連線，但不算任何案例的結果。名額依這個 Worker
    回報過的所有連線計算，已關閉或沒接通的也算。一個 stage 只能啟動一個 Worker，所以計數不會歸零。
+   名額足夠時，也要等先前的連線都結束才會撥號，因為核准的同時連線數是 1。
    同一份核准若交給兩個 run，要由受控端的預算預留阻擋。
+5. profile。兩個 factory 收到的 `profile` 與 `approvedScope.profile` 都必須是
+   `D2_sip_audio_live_provider`。`runHarness` 會把 `request.profile` 原樣傳入，不要另外改名。
 
 ## 何時停止
 
-| 時點                              | 核對內容                                                                                                | 代碼                                                                                                                                                                                    |
-| --------------------------------- | ------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 建立 factory，任何 stage 都未啟動 | live scope 與真供應商、候選 SHA、執行授權、預算預留、核准摘要、費率、金額上限、有效時間                 | `not_a_native_scope`、`candidate_mismatch`、`missing_execution_authorization`、`missing_budget_reservation`、`authorization_*`、`budget_*`、`invalid_*`、`outside_authorization_window` |
-| 同上                              | 正式解析函式算出的供應商、模型、路由與 hosted transport 相符，且沒有把連線或程式導向替身的設定          | `provider_mismatch`、`model_mismatch`、`route_disabled`、`hosted_transport_not_configured`、`redirected_worker`                                                                         |
-| Worker 啟動前                     | PBX 是指定版本與識別碼的 Asterisk，平台是核准的 Cloud Run 區域，核准映像的摘要、候選 SHA 與程式雜湊可讀 | `unsupported_pbx`、`unsupported_platform`、`unverified_worker_program`                                                                                                                  |
-| 啟動 Worker 的同一刻              | 執行識別、完整 scope 與有效時間仍等於建立 factory 時固定的值，而且這個 stage 還沒啟動過 Worker          | `foreign_authorization`、`outside_authorization_window`、`worker_already_started`                                                                                                       |
-| 交出 Worker 前                    | Worker 回報的啟動參數只有一個 `--import`，入口與整個 `dist` 的雜湊等於核准映像，觀測檔相同              | `injected_worker_command`、`unknown_worker_entry`、`changed_worker_program`、`foreign_observer`、`redirected_worker`                                                                    |
-| `ua.dial` 的同一刻                | 再核對一次固定的識別、scope 與有效時間，而且這個 Worker 回報過的連線數還低於核准數                      | `foreign_authorization`、`outside_authorization_window`、`no_approved_session`                                                                                                          |
-| 通話中，直到掛斷                  | 同上。有效時間一到，或出現超過核准數的連線，就掛斷                                                      | 同上                                                                                                                                                                                    |
-| 接通後、播放問句前                | 供應商確認的主機、模型、協定、區域、prompt 與工具摘要都等於核准值                                       | `*_mismatch`、`changed_instructions`、`forced_tool_choice`、`session_not_acknowledged`                                                                                                  |
+| 時點                                | 核對內容                                                                                                             | 代碼                                                                                                                                                                                    |
+| ----------------------------------- | -------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 建立 factory，任何 stage 都未啟動   | live scope 與真供應商、候選 SHA、執行授權、預算預留、核准摘要、費率、金額上限、有效時間                              | `not_a_native_scope`、`candidate_mismatch`、`missing_execution_authorization`、`missing_budget_reservation`、`authorization_*`、`budget_*`、`invalid_*`、`outside_authorization_window` |
+| 同上                                | 正式解析函式算出的供應商、模型、路由與 hosted transport 相符，且沒有把連線或程式導向替身的設定                       | `provider_mismatch`、`model_mismatch`、`route_disabled`、`hosted_transport_not_configured`、`redirected_worker`                                                                         |
+| 建立 `worker` 或 `provider` factory | 要求的 `profile` 與核准的 `scope.profile` 都是 `D2_sip_audio_live_provider`。離線 profile 就算兩邊相同也不接受       | `invalid_profile`                                                                                                                                                                       |
+| Worker 啟動前                       | PBX 是指定版本與識別碼的 Asterisk，平台是核准的 Cloud Run 區域，核准映像的摘要、候選 SHA 與程式雜湊可讀              | `unsupported_pbx`、`unsupported_platform`、`unverified_worker_program`                                                                                                                  |
+| 啟動 Worker 的同一刻                | 執行識別、完整 scope 與有效時間仍等於建立 factory 時固定的值，而且這個 stage 還沒啟動過 Worker                       | `foreign_authorization`、`outside_authorization_window`、`worker_already_started`                                                                                                       |
+| 交出 Worker 前                      | Worker 回報的啟動參數只有一個 `--import`，入口與整個 `dist` 的雜湊等於核准映像，觀測檔相同                           | `injected_worker_command`、`unknown_worker_entry`、`changed_worker_program`、`foreign_observer`、`redirected_worker`                                                                    |
+| `ua.dial` 的同一刻                  | 再核對一次固定的識別、scope 與有效時間，這個 Worker 回報過的連線數還低於核准數，而且先前的連線都已結束               | `foreign_authorization`、`outside_authorization_window`、`no_approved_session`、`overlapping_connection`                                                                                |
+| 撥號後，直到掛斷                    | 每 25 毫秒核對一次有效時間、連線數、同時連線數與觀測是否中斷。讀資料庫或等待下一步時也照樣核對，不符就由通話自己掛斷 | 同上，另有 `worker_lost`、`pbx_events_lost`、`capture_failed`、`call_dropped`                                                                                                           |
+| 接通後、播放問句前                  | 供應商確認的主機、模型、協定、區域、prompt 與工具摘要都等於核准值                                                    | `*_mismatch`、`changed_instructions`、`forced_tool_choice`、`session_not_acknowledged`                                                                                                  |
+| `ua.play` 與主動掛斷的同一刻        | 再核對一次。已過期就不播放問句，也不會產生收據。掛斷之後才過期，不影響結果                                           | 同上，另有 `call_already_ended`                                                                                                                                                         |
+| 最後一次讀取之後，寫收據之前        | 再核對觀測、錄音與執行是否中斷，然後才判定。從這裡到寫出收據沒有任何等待，所以判定的就是寫入的內容                   | `worker_lost`、`pbx_events_lost`、`cancelled` 與「如何判定」的所有代碼                                                                                                                  |
 
 有效時間含 `validFrom`、不含 `validUntil`。建立 factory 後再修改 `request` 或收據，不會延長時間。
 
@@ -108,6 +114,7 @@ Worker 端以 GAP3 的 `subscribeNativeProviderObservation` 訂閱原生事件�
 | 雙向 RTP           | 封包檔中，工具呼叫前有至少 0.5 秒可聽見的來電語音，結果送回後有至少 0.5 秒可聽見的回答。無遺失、正常掛斷、掛斷後無 RTP                                                                                                      |
 | 零副作用           | 撥號前與掛斷後，訂單、派遣、指派、任務、派遣工作、收據與已用確認都是 0                                                                                                                                                      |
 | 沒有待確認         | 掛斷前後各讀一次 session：`confirmation_state` 是 `absent`、`active_confirmation_id` 是空值、沒有訂單或轉接，而且 `findActiveSessionConfirmation()` 找不到任何用途的未結確認。`readSlot()` 只連到新訂單的確認，不能單獨使用 |
+| 收據只寫最後狀態   | 副作用計數是最後一次讀取。讀完才一次判定全部紀錄，讀取期間多出的連線、事件或中斷都會讓判定失敗                                                                                                                              |
 | 單一連線與單一執行 | 只接受一條供應商連線且事件序號連續。另一個 Worker、錯誤金鑰、漏掉的紀錄或觀測中斷都會留下永久失敗                                                                                                                           |
 
 成功時寫出 `native-readonly.json`，只有雜湊與計數。`selection` 是 `model`，`caseResult` 是
@@ -132,6 +139,8 @@ Worker 端以 GAP3 的 `subscribeNativeProviderObservation` 訂閱原生事件�
 - `budgetReservation` 只核對存在與上限。預留是否真的成立，由受控端負責。
 - 程式雜湊只涵蓋 `dist`，不含 `node_modules`。套件由映像摘要固定，`worker` stage 讀回的
   `workerImageDigest` 會核對它。若接線把其他檔案掛到容器的 `node_modules`，本模組看不出來。
+- GAP3 只在 socket 開啟後回報 `provider_connected`，仍在連線中的 socket 看不到。這裡能確認的是所有
+  回報過的連線都已結束。一個 Worker 在這個 stage 中只接這一通電話，撥號前沒有其他來源會開新連線。
 - `readWorkerProgram` 與 PBX、平台共用 10 秒（`environmentTimeoutMs`）。開發 VM 高負載時讀一次映像約
   0.5 至 2.8 秒。
 - `VOICE_NATIVE_REALTIME_API_KEY` 等憑證由接線傳入，本模組不取得也不輸出。
@@ -139,7 +148,7 @@ Worker 端以 GAP3 的 `subscribeNativeProviderObservation` 訂閱原生事件�
 ## 驗收證據
 
 基底是 `origin/dev` 的 `3eabe0fa74784848a0f612a056d323b8adaafe42`。最終 SHA、完整命令輸出與
-SHA-256 記在開發機的 `.local/voice-e2e-compose-001-dev-33/`，本輪在其中的 `round2/`。環境是開發 VM、
+SHA-256 記在開發機的 `.local/voice-e2e-compose-001-dev-33/`，第二輪在 `round2/`，本輪在 `round3/`。環境是開發 VM、
 Node 22.23.2。測試中的外部替身有供應商 socket、業務 API、SIP 來電端、tcpdump、資料庫、平台區域與
 PBX 版本回應。判定、核准預檢、Worker 程式碼與確認紀錄的 repository 都沒有替身。設定核對另有一組
 測試使用正式的 `checkWorkerProfileConsistency`，啟動正式 `main()` 的測試則代入固定結果。
@@ -162,6 +171,17 @@ PBX 版本回應。判定、核准預檢、Worker 程式碼與確認紀錄的 re
 | 4. 工具與執行錯配 | `judgeTools`                                                                                                 | `tool` 或 `correlation_ref` 不符仍通過                              | `foreign_tool_result`、`foreign_execution`。正例的 API 替身依要求回覆                  |
 | 5. 連線用量       | `connectionsSpent`、`checkApproval`、收據的 `sessions.used`                                                  | 用掉 2 條仍通過，收據寫 1                                           | 撥號前以 `no_approved_session` 停止，收據記全部用量                                    |
 | 6. 待確認         | `readSession`                                                                                                | 非新訂單的確認未被發現                                              | 八種用途都拒絕。另以正式 migration 建立的 PostgreSQL、正式服務與查詢驗證               |
+
+審查 `155227790a34bbf62e434d9d3f62b5e0fb1a62f6` 時退回四項，上一輪的六項已通過回歸。本輪新增或擴充的
+23 項測試先在該版執行，22 項失敗，另 1 項是原本就會拒絕的對照。修正後全數通過。審查者的 P1 至 P4
+診斷也用原命令重跑。
+
+| 退回項                | 修改位置                                                                                                      | 舊版結果                                                         | 修正後                                                                                                   |
+| --------------------- | ------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| A. profile            | `isNativeProfile`，由 `native-worker-stage.mjs` 的 `checkApproval` 與 `createNativeProviderStageFactory` 使用 | 要求或核准是離線 profile，或兩邊都是，仍以 hosted transport 啟動 | 建立 factory 時以 `invalid_profile` 停止，沒有任何動作。兩邊都是 `D2_sip_audio_live_provider` 時照常啟動 |
+| B. 撥號後到期         | `openNativeReadonlyCall` 的 `check`、`startWatch`、`checkStep`                                                | 到期後仍播放問句。掛斷前讀資料庫時到期，仍通過並寫出收據         | 到期後不播放。讀取期間到期會立刻掛斷，讀取沒有回應也一樣，都沒有收據。掛斷後才到期仍通過                 |
+| C. 連線重疊           | `countConnections`、`checkApproval`                                                                           | 核准 2 條時，前一條未關閉仍撥號並通過                            | 撥號前以 `overlapping_connection` 停止，通話中出現第二條也立刻結束。已關閉的前一條照常通過，收據記 2 條  |
+| D. 最後讀取時失去觀測 | `diagnose` 的最後一段                                                                                         | 已記錄 `worker_lost` 仍寫出收據                                  | 先讀完副作用計數，再核對並一次判定。中斷、多出的連線或事件、取消都沒有收據。另以真的觀測 socket 驗證     |
 
 ```bash
 pnpm --filter '@drts/api^...' run build

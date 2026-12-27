@@ -80,7 +80,7 @@ const plannedScope = (overrides = {}) => ({
   model: "gpt-realtime",
   region: "us-central1",
   protocol: "ga",
-  profile: "native_readonly",
+  profile: LIVE,
   audioProfile: {
     codec: "PCMU",
     sampleRateHz: 8000,
@@ -199,7 +199,13 @@ const held = [];
 test.after(() => Promise.all(held.map((release) => release())));
 
 /** The stage of one run and what it did to the world outside. */
-function setUp({ run = approved(), worker, options = {}, ...world } = {}) {
+function setUp({
+  run = approved(),
+  profile = LIVE,
+  worker,
+  options = {},
+  ...world
+} = {}) {
   const log = [];
   const provider = run.approvedScope.provider;
   const factory = createNativeWorkerStageFactory({
@@ -238,7 +244,8 @@ function setUp({ run = approved(), worker, options = {}, ...world } = {}) {
     observeResources: async (resource) => ({ pid: resource.pid }),
     observerPort: 0,
     nowMs: () => NOW,
-    timeoutMs: 1000,
+    // A busy host can take more than a second to connect the double.
+    timeoutMs: 20_000,
     pollIntervalMs: 5,
     ...options,
   });
@@ -264,7 +271,7 @@ function setUp({ run = approved(), worker, options = {}, ...world } = {}) {
       const stage = factory({
         runId,
         candidateSha,
-        profile: "native_readonly",
+        profile,
         approvedScope: run.approvedScope,
       });
       return {
@@ -312,6 +319,7 @@ for (const [name, run] of [
     assert.equal(stage.log.at(-1), "start");
     const { request } = stage;
     assert.deepEqual(request.nodeArgs, ["--import", NATIVE_OBSERVER_URL]);
+    assert.equal(request.profile, LIVE);
     assert.match(
       request.entry,
       /\/apps\/voice-media-worker\/dist\/server\.js$/u,
@@ -438,6 +446,29 @@ for (const [name, [reason, run]] of Object.entries(refusedApprovals)) {
   });
 }
 
+for (const [name, profile, approvedProfile] of [
+  ["an offline profile", "media_only_deterministic", LIVE],
+  ["an approval of an offline profile", LIVE, "media_only_deterministic"],
+  [
+    "an approved offline profile",
+    "media_only_deterministic",
+    "media_only_deterministic",
+  ],
+  ["another profile", "native_readonly", "native_readonly"],
+  ["no profile", null, LIVE],
+]) {
+  test(`${name} starts no hosted transport`, () => {
+    // Every digest fits, as this is what the controller has approved.
+    const run = approved({ scope: { profile: approvedProfile } });
+    const stage = setUp({ run, profile });
+    assert.throws(stage.build, {
+      code: "native_worker_refused",
+      reason: "invalid_profile",
+    });
+    assert.deepEqual(stage.log, []);
+  });
+}
+
 const FROM = Date.parse("2026-01-01T11:00:00.000Z");
 const UNTIL = Date.parse("2026-01-01T13:00:00.000Z");
 const reason = "outside_authorization_window";
@@ -558,6 +589,7 @@ async function dialAt({ change, scope } = {}) {
     const input = {
       runId,
       candidateSha,
+      profile: LIVE,
       approvedScope: scope ?? run.approvedScope,
     };
     const none = Object.fromEntries(

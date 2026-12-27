@@ -15,6 +15,7 @@ import { PINS } from "../asterisk/readiness.mjs";
 import { hash, LIVE, manifestSha256 } from "../evidence/format.mjs";
 import { preflightProvider } from "../provider/preflight.mjs";
 import {
+  isNativeProfile,
   isNativeProvider,
   listenNativeWorker,
   NATIVE_OBSERVER_PORT,
@@ -61,6 +62,9 @@ function checkApproval(stageInput, approval, nowMs) {
     planned.evidenceClass === LIVE && isNativeProvider(planned.provider),
     "not_a_native_scope",
   );
+  // As ../ci/hosted-plan.mjs. That run.mjs asks for this profile is not enough:
+  // the approval below prices a scope without looking at its profile.
+  need(isNativeProfile(stageInput), "invalid_profile");
   need(planned.candidateSha === candidateSha, "candidate_mismatch");
   need(executionAuthorization, "missing_execution_authorization");
   need(budgetReservation, "missing_budget_reservation");

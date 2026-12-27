@@ -391,7 +391,7 @@ const approvedScope = (provider) => ({
   environment: "isolated_hosted",
   runNamespaceHash: id("namespace"),
   evidenceClass: LIVE,
-  profile: "native_readonly",
+  profile: LIVE,
   audioProfile,
   costCeilingUsdMicros: 1_000_000,
   pricingSha256,
@@ -1006,7 +1006,7 @@ async function mainStage({ start = spawnNativeWorker } = {}) {
   })({
     runId,
     candidateSha,
-    profile: "native_readonly",
+    profile: LIVE,
     approvedScope: {
       ...scope,
       executionAuthorization,
@@ -1374,6 +1374,7 @@ function callWorld(provider, change = {}) {
           assert.equal(channel, "channel");
           return { ...slot };
         },
+        ...change.modules?.({ log, effects, observation }),
       }),
     }),
     spawn(file, args) {
@@ -1485,6 +1486,8 @@ function callWorld(provider, change = {}) {
             query: async (sql, values) => {
               if (/FROM voice\.confirmation\b/u.test(sql)) {
                 assert.deepEqual(values, [VOICE_SESSION]);
+                if (!log.includes("hangup"))
+                  await change.reading?.({ approval, observation });
                 return { rows: confirmations };
               }
               assert.deepEqual(values, [
@@ -1525,6 +1528,8 @@ function callWorld(provider, change = {}) {
     log,
     ctx,
     scope,
+    approval,
+    observation,
     receipt: () => JSON.parse(readFileSync(receiptPath, "utf8")),
     stage: () =>
       createNativeProviderStageFactory({
@@ -1544,17 +1549,17 @@ function callWorld(provider, change = {}) {
           audioProfile: call.audioProfile(),
           ...call.profile(),
         }),
-      })({ runId, candidateSha, approvedScope: scope }),
+      })({ runId, candidateSha, profile: LIVE, approvedScope: scope }),
   };
 }
 const smokeStep = (index) => ({ id: SMOKE_STEP_IDS[index], order: index + 1 });
-const drive = (call, index = 0) =>
+const drive = (call, index = 0, { signal } = new AbortController()) =>
   driveCall({
     step: smokeStep(index),
     resources: new Map([["provider", call]]),
     runId,
     candidateSha,
-    signal: new AbortController().signal,
+    signal,
   });
 
 for (const provider of providers) {
@@ -1629,6 +1634,17 @@ test("a second connection within the call ends it at once if only one is approve
   assert.throws(world.receipt, { code: "ENOENT" });
 });
 
+test("two connections at once end the call even if two are approved", async () => {
+  const world = callWorld("openai_realtime", {
+    native: { approvedSessions: 2 },
+    answering: ({ observation }) => observation.events.push(closed("more")[0]),
+  });
+  const call = await world.stage().acquireResource(world.ctx);
+  await assert.rejects(drive(call), { code: "overlapping_connection" });
+  await call.close();
+  assert.throws(world.receipt, { code: "ENOENT" });
+});
+
 test("a connection that an earlier call has closed stays spent", async () => {
   const world = callWorld("openai_realtime", {
     native: { approvedSessions: 2 },
@@ -1661,6 +1677,29 @@ const refusedDials = {
     {
       capturing: ({ observation }) =>
         observation.events.push(...closed("late")),
+    },
+  ],
+  // The total alone would leave one for this call.
+  "a connection of an earlier call that is still open": [
+    "overlapping_connection",
+    {
+      native: { approvedSessions: 2 },
+      earlier: closed("earlier").slice(0, 1),
+    },
+  ],
+  "one closed and one open connection of earlier calls": [
+    "overlapping_connection",
+    {
+      native: { approvedSessions: 3 },
+      earlier: [...closed("first"), ...closed("second").slice(0, 1)],
+    },
+  ],
+  "a connection that opens while the capture starts": [
+    "overlapping_connection",
+    {
+      native: { approvedSessions: 2 },
+      capturing: ({ observation }) =>
+        observation.events.push(closed("late")[0]),
     },
   ],
   "an approval without a number of connections": [
@@ -1876,6 +1915,170 @@ for (const [name, [code, change, provider]] of Object.entries(failedCalls)) {
   });
 }
 
+const expire = ({ approval }) =>
+  (approval.problem = "outside_authorization_window");
+
+test("a window that closes after the setup plays no question", async () => {
+  const world = callWorld("openai_realtime");
+  const call = await world.stage().acquireResource(world.ctx);
+  expire(world);
+  await assert.rejects(drive(call), { code: "outside_authorization_window" });
+  await call.close();
+  assert.deepEqual(world.log, ["capture", "dial", "hangup", "capture stopped"]);
+  assert.throws(world.receipt, { code: "ENOENT" });
+});
+
+for (const [name, code, change] of [
+  ["window that closes", "outside_authorization_window", expire],
+  [
+    "Worker that is lost",
+    "worker_lost",
+    ({ observation }) => observation.failures.push("worker_lost"),
+  ],
+]) {
+  test(`a ${name} ends the call although nobody drives it`, async () => {
+    const world = callWorld("openai_realtime");
+    const call = await world.stage().acquireResource(world.ctx);
+    change(world);
+    for (let i = 0; i < 40 && !world.log.includes("hangup"); i += 1)
+      await settle();
+    assert.deepEqual(world.log.slice(0, 3), ["capture", "dial", "hangup"]);
+    await assert.rejects(drive(call), { code });
+    await call.close();
+    assert.equal(world.log.includes("play"), false);
+  });
+
+  // The read is the last one before the hangup.
+  test(`a ${name} during the last read before the hangup leaves no receipt`, async () => {
+    const world = callWorld("openai_realtime", { reading: change });
+    const call = await world.stage().acquireResource(world.ctx);
+    await assert.rejects(drive(call), { code });
+    await call.close();
+    assert.equal(world.log.filter((entry) => entry === "hangup").length, 1);
+    assert.throws(world.receipt, { code: "ENOENT" });
+  });
+
+  test(`a ${name} does not wait for a read that never ends`, async () => {
+    const world = callWorld("openai_realtime", {
+      reading(given) {
+        change(given);
+        return new Promise(() => {});
+      },
+    });
+    const call = await world.stage().acquireResource(world.ctx);
+    const late = new Promise((resolve) => setTimeout(resolve, 5000, "late"));
+    const outcome = await Promise.race([
+      drive(call).catch((e) => e.code),
+      late,
+    ]);
+    assert.equal(outcome, code);
+    // Before the harness releases anything.
+    assert.equal(world.log.includes("hangup"), true);
+    await call.close();
+    assert.throws(world.receipt, { code: "ENOENT" });
+  });
+}
+
+test("a call that is released during its last read is no success", async () => {
+  let call;
+  const world = callWorld("openai_realtime", { reading: () => call.close() });
+  call = await world.stage().acquireResource(world.ctx);
+  await assert.rejects(drive(call), { code: "call_already_ended" });
+  assert.throws(world.receipt, { code: "ENOENT" });
+});
+
+/** The counts are the last read. `lost` happens before they are answered. */
+const atLastRead = (lost) => ({
+  modules: ({ log, effects, observation }) => ({
+    effects: async () => {
+      if (log.includes("hangup")) await lost({ observation });
+      return { ...effects };
+    },
+  }),
+});
+for (const [name, code, lost] of [
+  [
+    "a Worker that is lost",
+    "worker_lost",
+    ({ observation }) => observation.failures.push("worker_lost"),
+  ],
+  [
+    "another connection of the Worker",
+    "second_native_connection",
+    ({ observation }) =>
+      observation.events.push(
+        ...closed("more").map((record) => ({ provider: "openai", ...record })),
+      ),
+  ],
+  [
+    "another event of the connection",
+    "native_connection_broken",
+    ({ observation: { events } }) =>
+      events.push({
+        ...events.at(-1),
+        sequence: events.at(-1).sequence + 1,
+        event_type: "response_created",
+      }),
+  ],
+]) {
+  test(`${name} during the last read leaves no receipt`, async () => {
+    const world = callWorld("openai_realtime", {
+      native: { approvedSessions: 2 },
+      ...atLastRead(lost),
+    });
+    const call = await world.stage().acquireResource(world.ctx);
+    await assert.rejects(drive(call), { code });
+    await call.close();
+    assert.throws(world.receipt, { code: "ENOENT" });
+  });
+}
+
+test("a real observer connection that ends during the last read leaves no receipt", async () => {
+  const listener = await listenNativeWorker({ key: "key", port: 0 });
+  const socket = await speak(listener.port, hello("key"));
+  try {
+    const { failures } = listener.observation;
+    const world = callWorld(
+      "openai_realtime",
+      atLastRead(async () => {
+        assert.deepEqual(failures, []);
+        socket.end();
+        for (let i = 0; i < 40 && failures.length === 0; i += 1) await settle();
+      }),
+    );
+    world.observation.failures = failures;
+    const call = await world.stage().acquireResource(world.ctx);
+    await assert.rejects(drive(call), { code: "worker_lost" });
+    await call.close();
+    assert.throws(world.receipt, { code: "ENOENT" });
+  } finally {
+    socket.destroy();
+    await listener.close();
+  }
+});
+
+test("a run that is stopped during the last read leaves no receipt", async () => {
+  for (const stop of ["signal", "context"]) {
+    const controller = new AbortController();
+    let cancelled = false;
+    const world = callWorld(
+      "openai_realtime",
+      atLastRead(() => {
+        if (stop === "signal") controller.abort();
+        else cancelled = true;
+      }),
+    );
+    world.ctx.cancelled = () => cancelled;
+    const call = await world.stage().acquireResource(world.ctx);
+    await assert.rejects(
+      drive(call, 0, controller),
+      stop === "signal" ? { name: "AbortError" } : { code: "cancelled" },
+    );
+    await call.close();
+    assert.throws(world.receipt, { code: "ENOENT" });
+  }
+});
+
 test("a window that closes once the caller has hung up does not undo the call", async () => {
   const world = callWorld("openai_realtime", {
     ended: ({ approval }) =>
@@ -1892,10 +2095,28 @@ test("the provider stage refuses a deterministic scope and an unchecked Worker",
       createNativeProviderStageFactory({})({
         runId,
         candidateSha,
+        profile: LIVE,
         approvedScope: { ...world.scope, provider: "deterministic" },
       }),
     { code: "not_a_native_provider" },
   );
+  const offline = "media_only_deterministic";
+  for (const [profile, approvedProfile] of [
+    [offline, LIVE],
+    [LIVE, offline],
+    [offline, offline],
+    [undefined, LIVE],
+  ])
+    assert.throws(
+      () =>
+        createNativeProviderStageFactory({})({
+          runId,
+          candidateSha,
+          profile,
+          approvedScope: { ...world.scope, profile: approvedProfile },
+        }),
+      { code: "invalid_profile" },
+    );
   const stage = world.stage();
   // The resource of worker-stage.mjs alone says nothing about an approval.
   world.ctx.resources.set("worker", { pid: 1 });
