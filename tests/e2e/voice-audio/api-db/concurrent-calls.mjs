@@ -479,7 +479,7 @@ export async function readConcurrentCall(tx, readEffects, pinned) {
     r.intent_action === "create_owned_order" &&
     r.intent_effect === "create_booking" &&
     r.intent_status === "committed" &&
-    r.intent_resource_type === "order" &&
+    (r.intent_resource_type === null || r.intent_resource_type === "order") &&
     r.intent_resource_ref === r.order_id &&
     r.confirmation_snapshot_hash === r.proposal_payload_hash &&
     r.confirmation_confirmed === true &&
