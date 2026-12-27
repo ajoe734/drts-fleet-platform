@@ -1941,11 +1941,7 @@ export class ForwarderService implements OnModuleInit {
         draft.acceptRelayClaim = null;
         draft.acceptRelayClaims = null;
         draft.lastNativeStatus = null;
-        if ("nativeStatus" in draft.authoritativeSnapshot) {
-          const cleanedSnapshot = { ...draft.authoritativeSnapshot };
-          delete cleanedSnapshot.nativeStatus;
-          draft.authoritativeSnapshot = cleanedSnapshot;
-        }
+        draft.authoritativeSnapshot = this.nativeSnapshot(draft);
         draft.candidateDriverIds = [...drivers];
         if (baseOrder.status === "sync_failed") {
           draft.lastSyncError = null;
@@ -4691,6 +4687,131 @@ export class ForwarderService implements OnModuleInit {
     };
   }
 
+  // Compare only the same platform mirror's current offer. Receipt order can
+  // be supplied as an integer sequence or a UTC timestamp (up to 9 digits).
+  private isRepeatedNativeEvent(
+    order: ForwardedOrderRecord,
+    next: ForwardedOrderStatus,
+    command: SyncForwardedOrderStatusCommand,
+    reconciliation = false,
+  ): boolean {
+    const prior = this.recordedPlatformOutcome(order);
+    if (!prior) return false;
+    // A failed persistence attempt may have left an uncommitted event in
+    // the fallback snapshot. Allow delivery of that same status to retry.
+    if (
+      order.status === "sync_failed" &&
+      order.lastSyncError?.code === "FORWARDER_PERSISTENCE_ACK_UNCERTAIN" &&
+      order.lastNativeStatus === command.nativeStatus
+    )
+      return false;
+    const before = order.authoritativeSnapshot;
+    const incoming = command.payload ?? {};
+    const sequence = (value: unknown) =>
+      typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+        ? value
+        : null;
+    const timeKey = (value: unknown) => {
+      if (typeof value !== "string") return null;
+      const match = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z$/.exec(
+        value,
+      );
+      if (!match) return null;
+      const seconds = Date.parse(match[1] + "Z");
+      if (
+        !Number.isFinite(seconds) ||
+        new Date(seconds).toISOString().slice(0, 19) !== match[1]
+      )
+        return null;
+      return match[1] + "." + (match[2] ?? "").padEnd(9, "0");
+    };
+    const oldSeq = sequence(before.providerSequence);
+    const newSeq = sequence(incoming.providerSequence);
+    const oldTime = timeKey(before.providerOccurredAt);
+    const newTime = timeKey(incoming.providerOccurredAt);
+    const seq =
+      oldSeq !== null && newSeq !== null ? Math.sign(newSeq - oldSeq) : null;
+    const time =
+      oldTime !== null && newTime !== null
+        ? newTime < oldTime
+          ? -1
+          : newTime > oldTime
+            ? 1
+            : 0
+        : null;
+    const sameEvent =
+      typeof incoming.providerEventRef === "string" &&
+      incoming.providerEventRef.trim() !== "" &&
+      incoming.providerEventRef === before.providerEventRef;
+    // A valid sequence can advance twice within a coarse timestamp.
+    const repeat = sameEvent || seq === 0 || (seq === null && time === 0);
+    const reopensClosedOffer =
+      ((prior === "cancelled_by_platform" || prior === "lost_race") &&
+        (next === "confirmed_by_platform" || next === "completed_synced")) ||
+      (prior === "completed_synced" && next === "confirmed_by_platform");
+    // Manual reconciliation can resolve an unsequenced correction. A regular
+    // late callback must not revive the driver's cancelled or lost offer, or
+    // roll back a completed trip to confirmed.
+    if (
+      seq === -1 ||
+      time === -1 ||
+      (repeat && prior !== next) ||
+      (reopensClosedOffer && !reconciliation && seq !== 1 && time !== 1)
+    ) {
+      throw new ApiRequestError(
+        HttpStatus.CONFLICT,
+        "FORWARDED_ORDER_ALREADY_RESOLVED",
+        "Native status does not advance this forwarded offer. Re-read the order before reconciling.",
+        { orderId: order.mirrorOrderId, status: prior },
+      );
+    }
+    return (
+      repeat &&
+      order.status === next &&
+      order.reconciliationJob?.status !== "queued"
+    );
+  }
+
+  private nativeSnapshot(
+    order: ForwardedOrderRecord,
+    command?: SyncForwardedOrderStatusCommand,
+  ) {
+    const snapshot = { ...order.authoritativeSnapshot };
+    // Keep routing updates, but never attribute an older result's evidence or
+    // sequence to a new offer or to a correction with different metadata.
+    const changed = !command || snapshot.nativeStatus !== command.nativeStatus;
+    const data = command?.payload;
+    if (
+      changed ||
+      data?.providerSequence != null ||
+      data?.providerOccurredAt != null
+    ) {
+      delete snapshot.providerSequence;
+      delete snapshot.providerOccurredAt;
+    }
+    delete snapshot.providerEventRef;
+    if (changed) {
+      if (snapshot.result === snapshot.nativeStatus) delete snapshot.result;
+      if (snapshot.nativeStatus === "confirmed_by_platform") {
+        if (snapshot.result === "confirmed") delete snapshot.result;
+        delete snapshot.driverEtaMinutes;
+      }
+      if (snapshot.nativeStatus === "lost_race") delete snapshot.externalWinner;
+      if (snapshot.nativeStatus === "cancelled_by_platform") {
+        delete snapshot.reason;
+        delete snapshot.cancelReason;
+      }
+      if (snapshot.nativeStatus === "completed") {
+        delete snapshot.settlementReference;
+        delete snapshot.completedAt;
+      }
+    }
+    delete snapshot.nativeStatus;
+    return command
+      ? { ...snapshot, ...command.payload, nativeStatus: command.nativeStatus }
+      : snapshot;
+  }
+
   async syncNativeStatus(
     orderId: string,
     command: SyncForwardedOrderStatusCommand,
@@ -4699,7 +4820,18 @@ export class ForwarderService implements OnModuleInit {
     return this.withLock(orderId, async () => {
       const nextStatus = this.resolveNextStatus(command.nativeStatus);
 
+      const replay = async (order: ForwardedOrderRecord) => {
+        // A previous delivery may have committed the mirror but failed while
+        // closing a linked task. Retry that idempotent step without re-push.
+        await this.closeDriverTasksOnTerminalState(order, requestId);
+        return {
+          status: order.status,
+          authoritativeSnapshot: { ...order.authoritativeSnapshot },
+        };
+      };
       const buildSyncDraft = (canonical: ForwardedOrderRecord) => {
+        if (this.isRepeatedNativeEvent(canonical, nextStatus, command))
+          return null;
         const draft = this.cloneOrder(canonical);
         const restoredEpoch = Math.max(
           draft.offerEpoch ?? 0,
@@ -4757,11 +4889,7 @@ export class ForwarderService implements OnModuleInit {
             restoredEpoch,
           );
         draft.lastNativeStatus = command.nativeStatus;
-        draft.authoritativeSnapshot = {
-          ...draft.authoritativeSnapshot,
-          nativeStatus: command.nativeStatus,
-          ...(command.payload ?? {}),
-        };
+        draft.authoritativeSnapshot = this.nativeSnapshot(draft, command);
         draft.updatedAt = this.nextMonotonicUpdatedAt(canonical);
         if (draft.reconciliationJob?.status === "queued") {
           draft.reconciliationJob = {
@@ -4881,6 +5009,7 @@ export class ForwarderService implements OnModuleInit {
                   executor,
                 );
                 const built = buildSyncDraft(current);
+                if (!built) return { replayed: current };
                 this.clearStaleMirrorWriteAckUncertainty(built.draft);
                 txDraft = built.draft;
                 txPersistAttempted = true;
@@ -4892,6 +5021,7 @@ export class ForwarderService implements OnModuleInit {
                   executor,
                 );
                 return {
+                  replayed: null,
                   ...built,
                   pushDriverIds: this.selectTerminalPushDrivers(
                     stored,
@@ -4901,6 +5031,11 @@ export class ForwarderService implements OnModuleInit {
               },
             );
             if (txOutcome.executed) {
+              if (txOutcome.value.replayed) {
+                this.commitOrder(txOutcome.value.replayed);
+                this.hydrateOrderAuditState(txOutcome.value.replayed);
+                return replay(txOutcome.value.replayed);
+              }
               this.commitOrder(txOutcome.value.draft);
               this.hydrateOrderAuditState(txOutcome.value.draft);
               return finalizeCommittedSync(
@@ -4960,6 +5095,7 @@ export class ForwarderService implements OnModuleInit {
         }
 
         const built = buildSyncDraft(canonical);
+        if (!built) return replay(canonical);
         let committed: ForwardedOrderRecord;
         try {
           committed = await this.persistOrFail(
@@ -4993,6 +5129,7 @@ export class ForwarderService implements OnModuleInit {
 
       const fallbackCanonical = this.requireOrder(orderId);
       const finalBuilt = buildSyncDraft(fallbackCanonical);
+      if (!finalBuilt) return replay(fallbackCanonical);
       const finalCommitted = await this.persistOrFail(
         finalBuilt.draft,
         { adapterHealth: [{ ...finalBuilt.adapterHealth }] },
@@ -5029,6 +5166,7 @@ export class ForwarderService implements OnModuleInit {
           );
         }
 
+        this.isRepeatedNativeEvent(canonical, nextStatus, command, true);
         const completedAt = this.nextMonotonicUpdatedAt(canonical);
         const draft = this.cloneOrder(canonical);
         const restoredEpoch = Math.max(
@@ -5085,11 +5223,7 @@ export class ForwarderService implements OnModuleInit {
             restoredEpoch,
           );
         draft.lastNativeStatus = command.nativeStatus;
-        draft.authoritativeSnapshot = {
-          ...draft.authoritativeSnapshot,
-          nativeStatus: command.nativeStatus,
-          ...(command.payload ?? {}),
-        };
+        draft.authoritativeSnapshot = this.nativeSnapshot(draft, command);
         draft.lastSyncError = null;
         draft.manualFallback = {
           ...draft.manualFallback,
