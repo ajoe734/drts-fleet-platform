@@ -166,6 +166,14 @@ describe("POST /api/orders on independent PostgreSQL pools", () => {
               ? "UPDATE ops.idempotency_records"
               : "INSERT INTO ops.phase1_owned_orders",
           );
+          if (stage === "receipt") {
+            expect(await snapshot()).toEqual({
+              orders: [],
+              traces: [],
+              receipts: [],
+            });
+            check([]);
+          }
           expect(await failed).toMatchObject({ code: "55P03" });
         } finally {
           await release();

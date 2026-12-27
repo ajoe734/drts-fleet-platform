@@ -24,13 +24,11 @@ import { RegulatoryRegistryService } from "../../../apps/api/src/modules/regulat
 import { ServiceAreaService } from "../../../apps/api/src/modules/service-area/service-area.service";
 import { TenantPartnerService } from "../../../apps/api/src/modules/tenant-partner/tenant-partner.service";
 
-type PgPool = NonNullable<ConstructorParameters<typeof DatabaseService>[0]>;
+type PgPool = import("pg").Pool;
 const api = createRequire(
   new URL("../../../apps/api/package.json", import.meta.url),
 );
-const { Pool } = api("pg") as {
-  Pool: new (options: { connectionString: string; max: number }) => PgPool;
-};
+const { Pool } = api("pg") as typeof import("pg");
 
 const policy = getIamActorPolicy("ops_user");
 export const operator: BootstrapRequestIdentity = {
@@ -98,8 +96,16 @@ export function isolatedPostgres() {
   let admin: PgPool;
   let observer: PgPool;
   let url: URL;
+  let createdTemplate = false;
+  let createdCase = false;
   const apps = new Set<Instance>();
-  const pool = () => new Pool({ connectionString: url.href, max: 4 });
+  const pool = () =>
+    new Pool({
+      connectionString: url.href,
+      max: 4,
+      connectionTimeoutMillis: 5000,
+      options: "-c lock_timeout=3s",
+    });
 
   beforeAll(async () => {
     const source =
@@ -117,9 +123,13 @@ export function isolatedPostgres() {
       throw new Error("C117 requires a local test server");
     admin = pool();
     await admin.query(`CREATE DATABASE ${template}`);
+    createdTemplate = true;
     url.pathname = "/" + template;
     const migrations = pool();
     try {
+      expect(
+        (await migrations.query("SELECT current_database() AS db")).rows[0].db,
+      ).toBe(template);
       const applied = new Set<string>();
       for (const file of (await readdir("infra/migrations")).sort()) {
         if (!/^V[0-9A-Z]+__.+\.sql$/.test(file)) continue;
@@ -135,6 +145,7 @@ export function isolatedPostgres() {
 
   beforeEach(async () => {
     await admin.query(`CREATE DATABASE ${name} TEMPLATE ${template}`);
+    createdCase = true;
     observer = pool();
     expect(
       (await observer.query("SELECT current_database() AS db")).rows[0].db,
@@ -159,14 +170,17 @@ export function isolatedPostgres() {
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
     await Promise.all([...apps].map(stop));
-    await observer?.end();
-    await admin.query(`DROP DATABASE IF EXISTS ${name}`);
+    if (createdCase) {
+      await observer?.end();
+      await admin.query(`DROP DATABASE ${name}`);
+      createdCase = false;
+    }
   }, 20_000);
 
   afterAll(async () => {
     if (!admin) return;
     try {
-      await admin.query(`DROP DATABASE IF EXISTS ${template}`);
+      if (createdTemplate) await admin.query(`DROP DATABASE ${template}`);
     } finally {
       await admin.end();
     }

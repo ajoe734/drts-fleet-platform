@@ -1219,7 +1219,7 @@ export class OwnedMobilityService
         dispatchSemantics: order.dispatchSemantics,
       },
     );
-    const completeCreation = () => {
+    const publishCreation = () => {
       this.orders = [this.stampServiceProductCode(order), ...this.orders];
       this.dispatchTraceLogs = [traceLog, ...this.dispatchTraceLogs];
       this.recordAudit(
@@ -1242,6 +1242,10 @@ export class OwnedMobilityService
         this.cloneOrder(order),
         requestId,
       );
+    };
+    const completeCreation = () => {
+      if (afterCommit) afterCommit.push(publishCreation);
+      else publishCreation();
       return this.cloneOrder(order);
     };
     if (this.ownedMobilityRepository) {
@@ -1252,11 +1256,7 @@ export class OwnedMobilityService
         },
         "create_passenger_order",
         { atomic: true },
-      ).then(() => {
-        if (!afterCommit) return completeCreation();
-        afterCommit.push(completeCreation);
-        return this.cloneOrder(order);
-      });
+      ).then(completeCreation);
     }
     return completeCreation();
   }
