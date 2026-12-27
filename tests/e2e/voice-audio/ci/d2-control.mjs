@@ -1,11 +1,12 @@
 import { scanObjectForDeniedPatterns } from "../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
-import { checkBuild } from "../asterisk/readiness.mjs";
+import { PINS, checkBuild } from "../asterisk/readiness.mjs";
 import {
   PINNED_FIELDS,
   compareResourcePins,
 } from "../compose/resource-pins.mjs";
 import {
   LIVE,
+  bool,
   check,
   commitSha,
   controlledArtifact,
@@ -154,4 +155,217 @@ async function checkedLedger(request, control, sources, observe, readAt) {
     })),
   ];
   return { result, spend: { readAt, runs, records, receipts } };
+}
+
+function checkPbx(bytes, build) {
+  // Raw drts-build.json, never a re-serialized subset of the package manifest.
+  const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  const manifest = JSON.parse(text);
+  need(scanObjectForDeniedPatterns({ text, manifest }).ok);
+  need(
+    text === JSON.stringify(manifest, null, 2) + "\n" ||
+      bytes.equals(manifestBytes(manifest)),
+  );
+  shape({
+    lock: supplied,
+    asteriskVersion: oneOf(build.asteriskVersion),
+    pjprojectVersion: oneOf(build.pjprojectVersion),
+    srtpVersion: oneOf(build.srtpVersion),
+    requiredTimingModule: oneOf(build.requiredTimingModule),
+    runtimeExecuted: oneOf(false),
+    catalog: supplied,
+    buildoptSum: supplied,
+    elf: list(
+      shape({
+        file: supplied,
+        external: bool,
+        sha256: hash,
+        bytes: positive,
+        soname: supplied,
+        needed: supplied,
+        versionNeeds: supplied,
+      }),
+      1,
+    ),
+  })(manifest, "manifest");
+  need(manifest.lock.sourceCommit === build.sourceCommit);
+  const files = new Map(manifest.elf.map((entry) => [entry.file, entry]));
+  need(files.size === manifest.elf.length);
+  for (const module of PINS.requiredModules.filter((name) =>
+    name.endsWith(".so"),
+  )) {
+    need(
+      files.get("opt/drts-pbx/lib/asterisk/modules/" + module)?.external ===
+        false,
+    );
+  }
+}
+
+function materials(snapshot, plan, grant, deployment) {
+  shape({
+    readAt: timestamp,
+    totalCount: nat,
+    rows: list(shape({ reference: controlledArtifact, bytes: supplied }), 2),
+  })(snapshot, "materials");
+  need(snapshot.totalCount === snapshot.rows.length);
+  const artifacts = new Map();
+  let total = 0;
+  for (const { reference, bytes } of snapshot.rows) {
+    need(bytes instanceof Uint8Array && bytes.byteLength > 0);
+    total += bytes.byteLength;
+    need(total <= maxControlBytes && !artifacts.has(reference.uri));
+    const copy = Buffer.from(bytes);
+    verifyArtifactBytes(reference, copy);
+    artifacts.set(reference.uri, copy);
+  }
+  const { executionAuthorization } = grant;
+  const raw = artifacts.get(executionAuthorization.uri);
+  const receipt = JSON.parse(raw.toString("utf8"));
+  need(
+    raw.equals(manifestBytes(receipt)) &&
+      scanObjectForDeniedPatterns(receipt).ok,
+  );
+  const { run, output } = plan.provider;
+  checkPbx(artifacts.get(run.scope.pbxModuleManifest.uri), deployment.build);
+  // Only an already redacted trace projection can be staged. Opaque binary,
+  // audio, free text and extra fields cannot hide behind a matching digest.
+  for (const { trace, ...summary } of output) {
+    need(artifacts.get(trace.uri).equals(manifestBytes(summary)));
+  }
+  need(artifacts.size === output.length + 2);
+  return {
+    candidateSha: plan.candidateSha,
+    provider: { executionAuthorization, receipt },
+    artifacts,
+  };
+}
+
+function encode(map) {
+  return Array.from(map, ([uri, bytes]) => [
+    uri,
+    Buffer.from(bytes).toString("base64"),
+  ]);
+}
+
+function stage(provider, control) {
+  const { hosted, spend } = control;
+  const payload = {
+    provider,
+    control: {
+      ...control,
+      hosted: { ...hosted, artifacts: encode(hosted.artifacts) },
+      spend: { ...spend, receipts: encode(spend.receipts) },
+    },
+  };
+  const json = manifestBytes(payload);
+  need(json.length <= maxControlBytes);
+  const text = json.toString("utf8");
+  need(scanObjectForDeniedPatterns({ payload, text }).ok);
+  return text;
+}
+
+function denied(reason) {
+  return { ok: false, reason, liveAuthorized: false, livePasses: 0 };
+}
+
+/** Protected controller only. No default transport, ambient env or staging sink. */
+export async function preflightD2Control(workflow, sources) {
+  let reason = "invalid_control";
+  try {
+    const env = structuredClone(workflow);
+    const { clock = () => new Date().toISOString() } = sources;
+    need(typeof sources.get === "function");
+    const started = clock();
+    timestamp(started, "started");
+    let oldest = Date.parse(started);
+    function observe(snapshot) {
+      timestamp(snapshot.readAt, "readAt");
+      const read = Date.parse(snapshot.readAt);
+      const now = clock();
+      timestamp(now, "now");
+      need(read <= Date.parse(now));
+      oldest = Math.min(oldest, read);
+      return structuredClone(snapshot);
+    }
+    function fresh() {
+      const now = clock();
+      timestamp(now, "now");
+      return (
+        Date.parse(now) >= Date.parse(started) &&
+        Date.parse(now) - oldest <= MAX_READBACK_AGE_SECONDS * 1000
+      );
+    }
+
+    const plan = observe(await sources.readPlan());
+    planShape(plan, "plan");
+    checkWorkflow(env, plan);
+    reason = "unverified_materials";
+    const grant = observe(await sources.readGrant());
+    grantShape(grant, "grant");
+    const deployment = observe(await sources.readDeployment());
+    deploymentShape(deployment, "deployment");
+    const rates = observe(await sources.readRates());
+    ratesShape(rates, "rates");
+    checkBindings(plan, grant, deployment, rates);
+    const hosted = materials(
+      observe(await sources.readArtifacts()),
+      plan,
+      grant,
+      deployment,
+    );
+    hosted.pricing = rates.pricing;
+    if (!fresh()) return denied("stale_control");
+
+    const { provider, run, candidateSha } = plan;
+    const control = {
+      hosted,
+      run,
+      approval: grant.approval,
+      capabilities: deployment.capabilities,
+    };
+    const { result, spend } = await checkedLedger(
+      { candidateSha, profile: LIVE, provider },
+      {
+        ...control,
+        hosted: {
+          ...hosted,
+          event: env.GITHUB_EVENT_NAME,
+          checkoutSha: env.CHECKOUT_SHA,
+        },
+      },
+      sources,
+      observe,
+      started,
+    );
+    if (!result.ok) return result;
+    // A receipt without a settlement is ignored for accounting by DEV-27.
+    // Do not forward arbitrary bytes, even when the pin matches.
+    for (const { settlementReceipt, ...record } of spend.records) {
+      const bytes = spend.receipts.get(settlementReceipt?.uri);
+      if (bytes) need(Buffer.from(bytes).equals(manifestBytes(record)));
+    }
+
+    reason = "unsafe_control";
+    const D2_CONTROL = stage(provider, { ...control, spend });
+    if (!fresh()) return denied("stale_control");
+    const dispatch = await preflightD2Dispatch(
+      { ...env, D2_CONTROL },
+      sources.get,
+      clock,
+    );
+    if (!dispatch.ok) return dispatch;
+    if (!fresh()) return denied("stale_control");
+    const summary = JSON.parse(dispatch.json);
+    for (const field of [
+      "spentUsdMicros",
+      "holdUsdMicros",
+      "remainingUsdMicros",
+      "approvalSha256",
+    ]) {
+      need(summary[field] === result[field]);
+    }
+    return dispatch;
+  } catch {
+    return denied(reason);
+  }
 }
