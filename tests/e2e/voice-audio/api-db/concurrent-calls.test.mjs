@@ -90,6 +90,11 @@ function example(size = 3) {
       dispatchJobIdSha256: n ? hash("job") : null,
     };
     const recordingIdSha256 = hash("rec");
+    const presentation = Object.fromEntries(
+      ["confirmationIdSha256", "proposalIdSha256", "intentIdSha256", "proposalRefSha256", "operationRefSha256", "playbackIdSha256"].map((k) => [k, hash(k)]),
+    );
+    presentation.playbackSequence = 10 + i;
+    presentation.playbackGeneration = 1;
     const pre = { ...binding, ...seed, phase: "precall", counts: counts(0, 0) };
     const post = {
       ...binding,
@@ -126,6 +131,7 @@ function example(size = 3) {
         { type: "ended", at_us: 150 + i * 10, status: 200 },
       ],
       db: {
+        ...presentation,
         ...ids,
         recordingIdSha256,
         bookingDecision: outcome,
@@ -140,6 +146,7 @@ function example(size = 3) {
         effects: { ...business(n), dispatch: n, receipts: n, consumed: n },
       },
       observed: {
+        ...presentation,
         ...ids,
         callBindingSha256: binding.callBindingSha256,
         decision: outcome,
@@ -267,6 +274,9 @@ const failures = {
   "partial controls": "peer_missing",
   "missing post receipt": "candidate_mismatch",
   "missing observed decision": "wrong_observation",
+  "missing pinned confirmation": "database_decision_mismatch",
+  "wrong pinned proposal": "database_decision_mismatch",
+  "wrong playback sequence": "database_decision_mismatch",
   "missing database readback": "wrong_observation",
   "missing effect": "wrong_effect_count",
   "recording replay": "missing_or_reused_recordingIdSha256",
@@ -359,6 +369,15 @@ for (const [reason, corrupt] of Object.entries({
   },
   "missing observed decision": (p) => {
     delete p[1].observed.decision;
+  },
+  "missing pinned confirmation": (p) => {
+    delete p[1].observed.confirmationIdSha256;
+  },
+  "wrong pinned proposal": (p) => {
+    p[0].db.proposalIdSha256 = p[1].db.proposalIdSha256;
+  },
+  "wrong playback sequence": (p) => {
+    p[1].db.playbackSequence++;
   },
   "missing database readback": (p) => {
     delete p[2].db;

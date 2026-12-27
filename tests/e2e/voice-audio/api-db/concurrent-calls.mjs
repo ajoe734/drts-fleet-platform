@@ -245,7 +245,19 @@ export function reconcileLocalBatch(plan, observations) {
         observed.decision === want.outcome,
       "wrong_observation",
     );
-    check(db.bookingDecision === want.outcome, "database_decision_mismatch");
+    // Pin identities independently before the caller answers, never derive
+    // them from the post-answer DB or a historical session decision.
+    for (const k of ["confirmationIdSha256", "proposalIdSha256", "intentIdSha256", "proposalRefSha256", "operationRefSha256", "playbackIdSha256"]) {
+      check(hash(observed[k]) && observed[k] === db[k], "database_decision_mismatch");
+    }
+    check(
+      Number.isSafeInteger(observed.playbackSequence) && observed.playbackSequence >= 0 &&
+      Number.isSafeInteger(observed.playbackGeneration) && observed.playbackGeneration >= 0 &&
+      db.playbackSequence === observed.playbackSequence &&
+      db.playbackGeneration === observed.playbackGeneration &&
+      db.bookingDecision === want.outcome,
+      "database_decision_mismatch",
+    );
     for (const k of [...identities, ...booked]) {
       if (!n && booked.includes(k)) check(post[k] === null, "unexpected_order");
       else unique(k, post[k]);
@@ -302,13 +314,25 @@ export function reconcileLocalBatch(plan, observations) {
 
 // Invoke in the same read-only database snapshot as the established seven effects() counters.
 // Only the aggregate and hashed identities leave the isolated transaction.
-export async function readConcurrentCall(tx, readEffects) {
+export async function readConcurrentCall(tx, readEffects, pinned) {
   const { rows } = await tx.query(`SELECT
    current_setting('transaction_read_only')='on' AND
       current_setting('transaction_isolation') IN ('repeatable read','serializable') AS snapshot,
    current_database() AS db_name,
    (SELECT oid::text FROM pg_database WHERE datname=current_database()) AS db_oid,
    s.voice_session_id::text, s.call_id, s.provider_call_id,
+   s.active_confirmation_id IS NULL AS no_active_confirmation, s.confirmation_state,
+   (SELECT count(*)::int FROM voice.confirmation pending WHERE pending.voice_session_id=s.voice_session_id
+     AND pending.state IN ('readback_playing','awaiting_answer')) AS pending_answers,
+   pc.confirmation_id::text AS pinned_confirmation_id, pc.state AS pinned_state,
+   pc.decision AS pinned_decision, pc.proposal_id::text AS pinned_proposal_id,
+   pc.intent_id::text AS pinned_intent_id, pc.action AS pinned_action,
+   pc.confirmation_purpose AS pinned_purpose, pc.confirmation_method AS pinned_method,
+   pc.readback_playback_id AS pinned_playback_id, pc.playback_generation AS pinned_generation,
+   pc.armed_after_playback_seq::text AS pinned_sequence,
+   p.proposal_ref AS pinned_proposal_ref, p.operation_ref AS pinned_operation_ref,
+   p.effect AS pinned_effect, p.intent_id::text AS proposal_intent_id,
+   p.voice_session_id::text AS proposal_session_id, p.confirmation_purpose AS proposal_purpose,
    (SELECT count(*)=1 AND count(*) FILTER (
        WHERE leg.voice_session_id=s.voice_session_id
        AND leg.provider_account_id=s.provider_account_id AND leg.provider_leg_id=s.provider_call_id
@@ -329,7 +353,7 @@ export async function readConcurrentCall(tx, readEffects) {
       AND w.dedupe_key='finalize_recording:ai:'||s.voice_session_id::text) AS finalized,
    (SELECT count(*)::int FROM voice.work_item w WHERE w.work_type='finalize_recording') AS recording_jobs,
    (SELECT count(*)::int FROM voice.call_resource_link WHERE resource_type='order') AS links,
-   o.order_id,j.dispatch_job_id,
+   o.order_id,j.dispatch_job_id, o.customer_confirmation_id::text AS order_confirmation_id,
    cf.confirmation_id IS NOT NULL AND cf.decision='confirm'
      AND cf.action='create_booking' AND cf.confirmation_purpose='create_booking'
      AND cf.confirmation_method='speech_llm' AS linked_confirm,
@@ -347,6 +371,8 @@ export async function readConcurrentCall(tx, readEffects) {
    LEFT JOIN voice.call_resource_link l ON l.voice_session_id=s.voice_session_id AND l.call_id=s.call_id AND l.resource_type='order'
    LEFT JOIN voice.intent i ON i.intent_id=l.intent_id AND i.voice_session_id=s.voice_session_id AND i.bound_order_id=l.resource_ref
    LEFT JOIN voice.confirmation cf ON cf.intent_id=i.intent_id AND cf.voice_session_id=s.voice_session_id AND cf.state='consumed'
+   LEFT JOIN voice.confirmation pc ON pc.voice_session_id=s.voice_session_id AND pc.confirmation_id=$1::uuid
+   LEFT JOIN voice.proposal p ON p.proposal_id=pc.proposal_id AND p.voice_session_id=s.voice_session_id AND p.intent_id=pc.intent_id
    LEFT JOIN voice.command_receipt cr ON cr.intent_id=i.intent_id AND cr.call_id=s.call_id AND cr.order_id=i.bound_order_id
      AND cr.status='succeeded' AND cr.action='create_owned_order'
    LEFT JOIN voice.work_item wr ON wr.voice_session_id=s.voice_session_id AND wr.command_id=cr.command_id
@@ -358,7 +384,8 @@ export async function readConcurrentCall(tx, readEffects) {
      AND o.record->>'recordingEvidenceRef'=c.record->>'recordingEvidenceRef'
    LEFT JOIN ops.phase1_dispatch_jobs j ON j.order_id=o.order_id
    WHERE (c.linked_order_id IS NULL OR c.linked_order_id=o.order_id)
-     AND (c.record->>'linkedOrderId' IS NULL OR c.record->>'linkedOrderId'=o.order_id)`);
+     AND (c.record->>'linkedOrderId' IS NULL OR c.record->>'linkedOrderId'=o.order_id)`,
+  [pinned?.confirmationId ?? null]);
   check(rows.length === 1, "not_single_linked_session");
   const r = rows[0];
   check(r.snapshot === true, "read_only_snapshot_required");
@@ -382,7 +409,33 @@ export async function readConcurrentCall(tx, readEffects) {
       ),
     "unlinked_dispatch",
   );
+  // A historical refusal is not the independently pinned answered confirmation.
+  const pinMatches = pinned &&
+    r.voice_session_id === pinned.sessionId &&
+    r.pinned_confirmation_id === pinned.confirmationId &&
+    r.pinned_proposal_id === pinned.proposalId &&
+    r.pinned_intent_id === pinned.intentId &&
+    r.pinned_proposal_ref === pinned.proposalRef &&
+    r.pinned_operation_ref === pinned.operationRef &&
+    r.pinned_playback_id === pinned.playbackId &&
+    r.pinned_sequence != null && Number(r.pinned_sequence) === pinned.playbackSequence &&
+    r.pinned_generation === pinned.playbackGeneration &&
+    r.proposal_intent_id === pinned.intentId &&
+    r.proposal_session_id === pinned.sessionId &&
+    r.pinned_effect === 'create_booking' && r.proposal_purpose === 'create_booking' &&
+    r.pinned_action === 'create_booking' && r.pinned_purpose === 'create_booking' &&
+    r.pinned_method === 'speech_llm' &&
+    r.no_active_confirmation === true && r.pending_answers === 0;
+  const pinnedHash = (key) => r[key] == null ? null : digest(r[key]);
   return {
+    confirmationIdSha256: pinnedHash('pinned_confirmation_id'),
+    proposalIdSha256: pinnedHash('pinned_proposal_id'),
+    intentIdSha256: pinnedHash('pinned_intent_id'),
+    proposalRefSha256: pinnedHash('pinned_proposal_ref'),
+    operationRefSha256: pinnedHash('pinned_operation_ref'),
+    playbackIdSha256: pinnedHash('pinned_playback_id'),
+    playbackSequence: r.pinned_sequence == null ? null : Number(r.pinned_sequence),
+    playbackGeneration: r.pinned_generation,
     databaseNameSha256: digest(r.db_name),
     databaseOidSha256: digest(r.db_oid),
     callIdSha256: digest(r.call_id),
@@ -394,10 +447,14 @@ export async function readConcurrentCall(tx, readEffects) {
     // and must be backed by this session's invalidated/reject (not a receipt).
     bookingDecision:
       counts.orders === 1 &&
-      r.linked_confirm === true &&
+      pinMatches && r.pinned_state === 'consumed' &&
+      r.pinned_decision === 'confirm' && r.confirmation_state === 'consumed' &&
+      r.linked_confirm === true && r.order_confirmation_id === r.pinned_confirmation_id &&
       r.consumed_decisions === 1
         ? "consent"
-        : counts.orders === 0 &&
+        : counts.orders === 0 && pinMatches &&
+            r.pinned_state === 'invalidated' && r.pinned_decision === 'reject' &&
+            r.confirmation_state === 'invalidated' &&
             r.consumed_decisions === 0 &&
             r.rejected_decisions === 1 &&
             r.contrary_refusals === 0

@@ -11,7 +11,7 @@ import { VoiceHandoffService } from "../../../../apps/api/src/modules/voice-book
 import { VoiceSessionRepository } from "../../../../apps/api/src/modules/voice-booking/voice-session.repository";
 import { VoiceSessionService } from "../../../../apps/api/src/modules/voice-booking/voice-session.service";
 import { VoiceToolGatewayService } from "../../../../apps/api/src/modules/voice-booking/voice-tool-gateway.service";
-import { effects, readSettlement } from "../provider/full-booking/database";
+import { effects, readSettlement, readSlot } from "../provider/full-booking/database";
 import { verifyBooking } from "./booking-probe";
 import {
   withVoiceAudioDatabase,
@@ -205,7 +205,22 @@ type Observation = {
   bookingDecision: "consent" | "refusal" | null;
 };
 
-function reconcilePair(consent: Observation, refusal: Observation) {
+type Pin = {
+  sessionId: string; confirmationId: string; proposalId: string; intentId: string;
+  proposalRef: string; operationRef: string; playbackId: string;
+  playbackSequence: number; playbackGeneration: number;
+};
+const pinHashes = (pin: Pin) => ({
+  confirmationIdSha256: hash(pin.confirmationId),
+  proposalIdSha256: hash(pin.proposalId),
+  intentIdSha256: hash(pin.intentId),
+  proposalRefSha256: hash(pin.proposalRef),
+  operationRefSha256: hash(pin.operationRef),
+  playbackIdSha256: hash(pin.playbackId),
+  playbackSequence: pin.playbackSequence,
+  playbackGeneration: pin.playbackGeneration,
+});
+function reconcilePair(consent: Observation, refusal: Observation, pins: [Pin, Pin]) {
   const candidateSha = "a".repeat(40),
     batchId = "local-postgres",
     clockId = "one-host";
@@ -327,6 +342,7 @@ function reconcilePair(consent: Observation, refusal: Observation) {
           { type: "ended", status: 200, at_us: 150 + i * 10 },
         ],
         observed: {
+          ...pinHashes(pins[i]!),
           ...ids,
           callBindingSha256: binding.callBindingSha256,
           decision: outcome,
@@ -356,7 +372,12 @@ function reconcilePair(consent: Observation, refusal: Observation) {
 }
 
 async function ordinaryHangup(run: VoiceAudioDatabaseRun, consent: boolean) {
-  const { db, fixture, admission, snapshot } = await admit(run);
+  const { db, fixture, admission, providerCallId } = await admit(run);
+  let pin: Pin | undefined;
+  const pinnedSnapshot = () => db.withTransaction(async (tx) => {
+    await tx.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
+    return readConcurrentCall(tx, effects, pin);
+  });
   const sessions = new VoiceSessionRepository(db);
   const service = new VoiceSessionService(sessions);
   const session = await service.getSession(admission.sessionId);
@@ -403,6 +424,18 @@ async function ordinaryHangup(run: VoiceAudioDatabaseRun, consent: boolean) {
           !input.trustedContext.confirmationUtterance
         )
           return execute.call(this, raw);
+        // Pin the presented slot before the passenger decision is committed.
+        const slot = await readSlot(run, fixture, providerCallId);
+        expect(slot?.state).toBe("awaiting_answer");
+        expect(slot?.active_confirmation_id).toBe(slot?.confirmation_id);
+        pin = {
+          sessionId: slot!.voice_session_id,
+          confirmationId: slot!.confirmation_id!, proposalId: slot!.proposal_id!,
+          intentId: slot!.intent_id!, proposalRef: slot!.proposal_ref!,
+          operationRef: slot!.operation_ref!, playbackId: slot!.readback_playback_id!,
+          playbackSequence: Number(slot!.armed_after_playback_seq),
+          playbackGeneration: slot!.playback_generation!,
+        };
         const reply = await execute.call(
           this,
           consent
@@ -459,7 +492,8 @@ async function ordinaryHangup(run: VoiceAudioDatabaseRun, consent: boolean) {
     expect(rejected.rows).toHaveLength(1);
   }
   const current = await service.getSession(admission.sessionId);
-  const before = await snapshot();
+  expect(pin).toBeDefined();
+  const before = await pinnedSnapshot();
   expect(before).toMatchObject({
     carrierEnded: false,
     closed: false,
@@ -484,7 +518,7 @@ async function ordinaryHangup(run: VoiceAudioDatabaseRun, consent: boolean) {
     occurredAt: new Date().toISOString(),
   });
   expect(end.sessionClosed).toBe(false);
-  const after = await snapshot();
+  const after = await pinnedSnapshot();
   expect(after).toMatchObject({
     carrierEnded: true,
     closed: false,
@@ -498,20 +532,21 @@ async function ordinaryHangup(run: VoiceAudioDatabaseRun, consent: boolean) {
     "UPDATE voice.session SET dialog_state='closed' WHERE voice_session_id=$1",
     [admission.sessionId],
   );
-  const partial = await snapshot();
+  const partial = await pinnedSnapshot();
   expect(partial.closed).toBeNull();
   await db.query(
     "UPDATE voice.session SET dialog_state=$2 WHERE voice_session_id=$1",
     [admission.sessionId, current.dialogState],
   );
-  expect(await snapshot()).toEqual(after);
+  expect(await pinnedSnapshot()).toEqual(after);
   expect(after.bookingDecision).toBe(consent ? "consent" : "refusal");
   return {
     before,
     after,
     partial,
     db,
-    snapshot,
+    snapshot: pinnedSnapshot,
+    pin: pin!,
     sessionId: admission.sessionId,
   };
 }
@@ -536,7 +571,7 @@ it.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
         );
         const orderId = consentRow.rows[0]?.order_id;
         expect(orderId).toBeTruthy();
-        const base = reconcilePair(yes.after, no.after);
+        const base = reconcilePair(yes.after, no.after, [yes.pin, no.pin]);
         expect(base.livePasses).toBe(0);
         expect(Object.values(base.totals)).toEqual(Array(7).fill(1));
         // Modify only persisted decisions; reload the complete read-only snapshot
@@ -565,6 +600,7 @@ it.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
               reconcilePair(
                 which === yes ? reread : yes.after,
                 which === no ? reread : no.after,
+                [yes.pin, no.pin],
               ),
             ).toThrow("database_decision_mismatch");
           } finally {
@@ -572,6 +608,67 @@ it.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
           }
           expect(await which.snapshot()).toEqual(which.after);
         }
+        // The seven effects remain identical when the presented confirmation
+        // loses its proposal, action, effect, playback or decision. Read back
+        // the formal tables after each one-row change and restore each value.
+        for (const which of [yes, no]) {
+          for (const [table, field, bad] of [
+            ["voice.confirmation", "proposal_id", null],
+            ["voice.confirmation", "action", "cancel_booking"],
+            ["voice.confirmation", "readback_playback_id", randomUUID()],
+            ["voice.proposal", "effect", "cancel_booking"],
+          ] as const) {
+            const idField = table === "voice.proposal" ? "proposal_id" : "confirmation_id";
+            const id = table === "voice.proposal" ? which.pin.proposalId : which.pin.confirmationId;
+            const original = await which.db.query<Record<string, unknown>>(
+              `SELECT ${field} FROM ${table} WHERE ${idField}=$1`, [id],
+            );
+            expect(original.rows).toHaveLength(1);
+            await which.db.query(`UPDATE ${table} SET ${field}=$1 WHERE ${idField}=$2`, [bad, id]);
+            try {
+              const reread = await which.snapshot();
+              expect(reread.bookingDecision).toBeNull();
+              expect(reread.effects).toEqual(which.after.effects);
+              expect(() => reconcilePair(
+                which === yes ? reread : yes.after,
+                which === no ? reread : no.after,
+                [yes.pin, no.pin],
+              )).toThrow("database_decision_mismatch");
+            } finally {
+              await which.db.query(`UPDATE ${table} SET ${field}=$1 WHERE ${idField}=$2`, [original.rows[0]![field], id]);
+            }
+            expect(await which.snapshot()).toEqual(which.after);
+          }
+        }
+        // An earlier, valid rejection must not replace this call's missing
+        // answer; the caller/Worker pin stays on the original confirmation.
+        const old = await no.db.query<{ confirmation_id: string }>(
+          `INSERT INTO voice.confirmation SELECT (jsonb_populate_record(NULL::voice.confirmation,
+           to_jsonb(c)||jsonb_build_object('confirmation_id',gen_random_uuid(),
+           'created_at',c.created_at-interval '1 minute',
+           'readback_playback_id',gen_random_uuid()))).* FROM voice.confirmation c
+           WHERE confirmation_id=$1 RETURNING confirmation_id`, [no.pin.confirmationId],
+        );
+        expect(old.rows).toHaveLength(1);
+        try {
+          await no.db.query("UPDATE voice.confirmation SET decision=NULL WHERE confirmation_id=$1", [no.pin.confirmationId]);
+          const reread = await no.snapshot();
+          expect(reread.bookingDecision).toBeNull();
+          expect(reread.effects).toEqual(no.after.effects);
+          expect(() => reconcilePair(yes.after, reread, [yes.pin, no.pin])).toThrow("database_decision_mismatch");
+        } finally {
+          await no.db.query("UPDATE voice.confirmation SET decision='reject' WHERE confirmation_id=$1", [no.pin.confirmationId]);
+          await no.db.query("DELETE FROM voice.confirmation WHERE confirmation_id=$1", [old.rows[0]!.confirmation_id]);
+        }
+        expect(await no.snapshot()).toEqual(no.after);
+        // Leaving a new answer pending cannot be mistaken for a complete refusal.
+        await no.db.query("UPDATE voice.session SET active_confirmation_id=$1, confirmation_state='awaiting_answer' WHERE voice_session_id=$2", [no.pin.confirmationId, no.sessionId]);
+        try {
+          expect((await no.snapshot()).bookingDecision).toBeNull();
+        } finally {
+          await no.db.query("UPDATE voice.session SET active_confirmation_id=NULL, confirmation_state='invalidated' WHERE voice_session_id=$1", [no.sessionId]);
+        }
+        expect(await no.snapshot()).toEqual(no.after);
         // An unrelated call's evidence reference (or no reference) cannot
         // bind this order, even with its correct recordingId and seven effects.
         for (const ref of [rejection.rows[0]!.ref, null]) {
@@ -597,7 +694,7 @@ it.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
           }
           expect(await yes.snapshot()).toEqual(yes.after);
         }
-        const report = reconcilePair(yes.after, no.after);
+        const report = reconcilePair(yes.after, no.after, [yes.pin, no.pin]);
         expect(report).toMatchObject({
           consent: 1,
           refusal: 1,
@@ -605,7 +702,7 @@ it.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
           livePasses: 0,
         });
         expect(Object.values(report.totals)).toEqual(Array(7).fill(1));
-        expect(() => reconcilePair(yes.before, no.after)).toThrow(
+        expect(() => reconcilePair(yes.before, no.after, [yes.pin, no.pin])).toThrow(
           "inbound_carrier_not_ended",
         );
         expect(() => reconcilePair(yes.after, no.before)).toThrow(
