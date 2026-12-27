@@ -579,9 +579,15 @@ export class PlatformAdminService implements OnModuleInit {
           persistedState.placardVersions.length > 0;
 
         if (!hasPersistedState) {
+          // The first publication and its source are persisted together below.
+          // Render from that source while the database is still empty.
           this.placardVersions = await Promise.all(
             this.placardVersions.map((placard) =>
-              this.resolvePlacardVersion(placard),
+              this.ensurePlacardArtifact(placard, {
+                source: this.requirePublicInfoVersion(
+                  placard.publicInfoVersionId,
+                ),
+              }),
             ),
           );
           await this.persistChanges(

@@ -38,9 +38,8 @@ async function checkDownload(
   const parts: Buffer[] = [];
   for await (const part of file.getStream()) parts.push(Buffer.from(part));
   const bytes = Buffer.concat(parts);
-  expect(createHash("sha256").update(bytes).digest("hex")).toBe(
-    placard.artifactManifestHash,
-  );
+  const hash = createHash("sha256").update(bytes).digest("hex");
+  expect(hash).toBe(placard.artifactManifestHash);
   const task = getDocument({
     data: new Uint8Array(bytes),
     useSystemFonts: false,
@@ -63,8 +62,11 @@ async function checkDownload(
       source.fareText,
       source.paymentMethodText,
     ]) {
-      expect(text).toContain(value!.replace(/\s/g, ""));
+      expect
+        .soft(text, placard.versionCode)
+        .toContain(value!.replace(/\s/g, ""));
     }
+    return hash;
   } finally {
     await task.destroy();
   }
@@ -72,12 +74,24 @@ async function checkDownload(
 
 async function read(controller: PlatformAdminController) {
   const info = (await controller.listPublicInfoVersions()).data.items;
-  const placards = (await controller.listPlacardVersions()).data.items;
+  const { items: placards, publishedPublicInfoVersionId } = (
+    await controller.listPlacardVersions()
+  ).data;
   return {
     info,
     placards,
+    publishedPublicInfoVersionId,
     byId: Object.fromEntries(info.map((row) => [row.versionId, row])),
   };
+}
+
+type Snapshot = Awaited<ReturnType<typeof read>>;
+function live(papers: Snapshot, sources = papers) {
+  return getPreferredLivePlacard(
+    papers.placards,
+    sources.byId,
+    papers.publishedPublicInfoVersionId,
+  );
 }
 
 // run-placard-postgres.sh supplies a private Unix socket and the full migration set.
@@ -118,8 +132,20 @@ it.runIf(process.env.C096_PG_SOCKET)(
       const writer = await start();
       const readers = [await start(), await start()];
       const { controller } = writer;
-      async function issue(n: number) {
-        const draft = (
+      const seed = await read(readers[0]!.controller);
+      const initial = seed.placards.find(
+        (row) => row.placardVersionId === "placard-demo-001",
+      )!;
+      expect(live(seed)).toEqual(initial);
+      const initialSource = seed.byId[initial.publicInfoVersionId]!;
+      const initialHash = await checkDownload(
+        downloads,
+        initial,
+        initialSource,
+      );
+
+      async function createDraft(n: number) {
+        return (
           await controller.createPublicInfoVersion({
             title: `合成公告 ${n}`,
             callPhone: `0000-000-00${n}`,
@@ -129,15 +155,20 @@ it.runIf(process.env.C096_PG_SOCKET)(
             paymentMethodText: `模擬支付 ${n}`,
           })
         ).data;
-        const generate = async () =>
-          (
-            await controller.generatePlacardVersion({
-              publicInfoVersionId: draft.versionId,
-              versionCode: `c096-${n}`,
-              templateName: "seatback-standard-tc",
-            })
-          ).data;
-        const pending = n === 1 ? await generate() : null;
+      }
+      async function generate(source: PublicInfoVersionRecord, code: string) {
+        return (
+          await controller.generatePlacardVersion({
+            publicInfoVersionId: source.versionId,
+            versionCode: code,
+            templateName: "seatback-standard-tc",
+          })
+        ).data;
+      }
+      async function issue(n: number) {
+        const draft = await createDraft(n);
+        const code = `c096-${n}`;
+        const pending = n === 1 ? await generate(draft, code) : null;
         const info = (
           await controller.publishPublicInfoVersion(
             draft.versionId,
@@ -153,7 +184,7 @@ it.runIf(process.env.C096_PG_SOCKET)(
                 identity,
               )
             ).data
-          : await generate();
+          : await generate(info, code);
         expect(placard.publishedAt).toBeTruthy();
         for (const reader of readers) {
           const snapshot = await read(reader.controller);
@@ -164,9 +195,7 @@ it.runIf(process.env.C096_PG_SOCKET)(
             .soft(snapshot.info.filter((row) => row.status === "published"))
             .toEqual([info]);
           expect.soft(snapshot.placards).toContainEqual(placard);
-          expect
-            .soft(getPreferredLivePlacard(snapshot.placards, snapshot.byId))
-            .toEqual(placard);
+          expect.soft(live(snapshot)).toEqual(placard);
         }
         return { info, placard, snapshot: await read(controller) };
       }
@@ -174,22 +203,14 @@ it.runIf(process.env.C096_PG_SOCKET)(
       await checkDownload(downloads, first.placard, first.info);
       const second = await issue(2);
       const reader = readers[0]!;
-      expect
-        .soft(
-          getPreferredLivePlacard(
-            first.snapshot.placards,
-            second.snapshot.byId,
-          ),
-        )
-        .toBeNull();
-      expect
-        .soft(
-          getPreferredLivePlacard(
-            second.snapshot.placards,
-            first.snapshot.byId,
-          ),
-        )
-        .toBeNull();
+      expect.soft(live(first.snapshot, second.snapshot)).toBeNull();
+      expect.soft(live(second.snapshot, first.snapshot)).toBeNull();
+      const historical = second.snapshot.placards.find(
+        (row) => row.placardVersionId === initial.placardVersionId,
+      )!;
+      expect(await checkDownload(downloads, historical, initialSource)).toBe(
+        initialHash,
+      );
       for (const peer of readers) {
         const snapshot = await read(peer.controller);
         expect(snapshot.byId[first.info.versionId]).toEqual({
@@ -236,12 +257,58 @@ it.runIf(process.env.C096_PG_SOCKET)(
         )
       ).data;
       expect(published.publishedAt).toBeTruthy();
-      expect((await read(controller)).placards).toContainEqual(published);
+      const withDraft = await read(controller);
+      expect(withDraft.placards[0]).toEqual(published);
+      expect(withDraft.byId[draft.versionId]?.status).toBe("draft");
+      expect
+        .soft(live(withDraft), "draft source ahead")
+        .toEqual(second.placard);
       await reader.controller.deleteDraftPublicInfoVersion(
         draft.versionId,
         identity,
       );
-      expect((await read(controller)).byId[draft.versionId]).toBeUndefined();
+      const afterDelete = await read(controller);
+      expect(afterDelete.byId[draft.versionId]).toBeUndefined();
+      expect(afterDelete.placards[0]).toEqual(published);
+      expect
+        .soft(live(afterDelete), "deleted source ahead")
+        .toEqual(second.placard);
+
+      // Issue the next placard before its source goes live, then issue another
+      // placard for the still-current fare. The list order survives the cutover.
+      const fourth = await createDraft(4);
+      const nextDraft = await generate(fourth, "c096-4");
+      const next = (
+        await controller.publishPlacardVersion(
+          nextDraft.placardVersionId,
+          {},
+          identity,
+        )
+      ).data;
+      const reissue = await generate(second.info, "c096-2b");
+      const before = await read(reader.controller);
+      expect(live(before)).toEqual(reissue);
+      const release = (
+        await controller.publishPublicInfoVersion(
+          fourth.versionId,
+          {},
+          identity,
+        )
+      ).data;
+      const after = await read(readers[1]!.controller);
+      expect(after.info.filter((row) => row.status === "published")).toEqual([
+        release,
+      ]);
+      expect(after.placards.slice(0, 2)).toEqual([reissue, next]);
+      expect(after.placards).toEqual(before.placards);
+      expect
+        .soft(live(after, before), "old info with 2b ahead of 4")
+        .toBeNull();
+      expect
+        .soft(live(before, after), "old placards with 4 already issued")
+        .toBeNull();
+      expect(live(after)).toEqual(next);
+      await checkDownload(downloads, next, release);
     } finally {
       await Promise.all(databases.map((db) => db.onModuleDestroy()));
     }
