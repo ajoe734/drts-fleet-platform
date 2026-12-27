@@ -157,20 +157,26 @@ export function evaluateTenantApprovalRules(
 
   let approvalPlan: TenantApprovalPlan | null = null;
   if (decision === "require_approval" || decision === "manual_review") {
+    const matchedApprovalRules = matchedRules.filter(
+      (rule) =>
+        rule.action === "require_approval" ||
+        rule.action === "flag_manual_review",
+    );
     const effectiveApprovers = dedupeApprovers(
-      matchedRules
-        .filter(
-          (rule) =>
-            rule.action === "require_approval" ||
-            rule.action === "flag_manual_review",
-        )
-        .flatMap((rule) => rule.approvers),
+      matchedApprovalRules.flatMap((rule) => rule.approvers),
     );
     const rule = findApprovalPlanRule(input.rules, matchedRules, decision);
+    const isQuotaOnlyApproval =
+      decision === "require_approval" &&
+      matchedApprovalRules.length === 0 &&
+      quotaImpacts.some((impact) => impact.triggered === "approval");
+    const approvers: TenantPrincipalRef[] = isQuotaOnlyApproval
+      ? [{ kind: "tenant_admin" }]
+      : effectiveApprovers;
 
     approvalPlan = {
       approvalMode: rule?.approvalMode ?? "any_of",
-      approvers: effectiveApprovers,
+      approvers,
       timeoutHours:
         rule?.timeoutHoursOverride ?? input.tenantDefaultTimeoutHours ?? 24,
       fallbackPolicy:
