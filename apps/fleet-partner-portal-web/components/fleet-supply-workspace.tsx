@@ -2325,6 +2325,9 @@ export function SupplySubmissionDetailView({
   const [detail, setDetail] = useState(initialDetail);
   const [hydrated, setHydrated] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
+  // A pending PUT can still be abandoned. Once confirmation can advance the
+  // revision, keep its selection until the canonical detail has been applied.
+  const [awaitingRevision, setAwaitingRevision] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [driverForm, setDriverForm] = useState<DriverDraftInput | null>(
     initialDetail.driverDraft
@@ -2350,8 +2353,10 @@ export function SupplySubmissionDetailView({
   const [docFrom, setDocFrom] = useState("");
   const [docUntil, setDocUntil] = useState("");
   const [docFile, setDocFile] = useState<File | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const editable = isEditableStatus(detail.submission.status);
+  const canChangeDraft = editable && hydrated && !busy && !awaitingRevision;
   const documentOptions = detail.driverDraft
     ? DRIVER_DOC_TYPES
     : VEHICLE_DOC_TYPES;
@@ -2369,11 +2374,9 @@ export function SupplySubmissionDetailView({
   const uploadEpochRef = useRef(0);
   const mountedRef = useRef(true);
   const activeSubmissionIdRef = useRef(detail.submission.submissionId);
-  const revisionNoRef = useRef(detail.submission.revisionNo);
   const editableRef = useRef(editable);
   if (prevDetailRef.current !== detail) {
     prevDetailRef.current = detail;
-    revisionNoRef.current = detail.submission.revisionNo;
     editableRef.current = editable;
   } else if (!editable) {
     editableRef.current = false;
@@ -2383,7 +2386,12 @@ export function SupplySubmissionDetailView({
   const docTypeRef = useRef<string>(docType);
   docTypeRef.current = docType;
 
-  if (prevInitialDetailRef.current !== initialDetail) {
+  // A router refresh for the previous attachment can trail a newer detail GET.
+  if (
+    prevInitialDetailRef.current !== initialDetail &&
+    (initialDetail.submission.submissionId !== detail.submission.submissionId ||
+      initialDetail.submission.revisionNo >= detail.submission.revisionNo)
+  ) {
     const prevDetail = prevInitialDetailRef.current;
     prevInitialDetailRef.current = initialDetail;
     prevDetailRef.current = initialDetail;
@@ -2393,7 +2401,6 @@ export function SupplySubmissionDetailView({
       activeSubmissionIdRef.current !== initialDetail.submission.submissionId;
     const nextEditable = isEditableStatus(initialDetail.submission.status);
     activeSubmissionIdRef.current = initialDetail.submission.submissionId;
-    revisionNoRef.current = initialDetail.submission.revisionNo;
     editableRef.current = nextEditable;
     setDetail(initialDetail);
     setDriverForm(
@@ -2414,6 +2421,7 @@ export function SupplySubmissionDetailView({
           }
         : null,
     );
+    if (switchedSubmission || !nextEditable) setAwaitingRevision(false);
     if (switchedSubmission) {
       const nextDocType = defaultDocumentTypeForSubmission(
         initialDetail.submission.submissionType,
@@ -2470,6 +2478,10 @@ export function SupplySubmissionDetailView({
     };
   }, []);
 
+  useEffect(() => {
+    if (!docFile && fileInputRef.current) fileInputRef.current.value = "";
+  }, [docFile]);
+
   const setDriverDraftSafe: Dispatch<SetStateAction<DriverDraftInput>> = (
     next,
   ) => {
@@ -2506,7 +2518,6 @@ export function SupplySubmissionDetailView({
     ) {
       return;
     }
-    revisionNoRef.current = next.submission.revisionNo;
     setDetail(next);
     setDriverForm(next.driverDraft ? { ...next.driverDraft } : null);
     setVehicleForm(next.vehicleDraft ? { ...next.vehicleDraft } : null);
@@ -2528,6 +2539,14 @@ export function SupplySubmissionDetailView({
         mountedRef.current &&
         (label !== "upload" || uploadEpochRef.current === startEpoch)
       ) {
+        // A successful confirmation survives a readback error. Retry that
+        // read on the existing session before accepting another document.
+        if (
+          label === "upload" &&
+          uploadSessionRef.current?.stage !== "confirm_completed"
+        ) {
+          setAwaitingRevision(false);
+        }
         setError(supplyRequestErrorMessage(err, t));
       }
     } finally {
@@ -2620,6 +2639,8 @@ export function SupplySubmissionDetailView({
       throw new Error(t("supply.error.selectFile"));
     }
     const targetSubmissionId = detail.submission.submissionId;
+    // Both writes use the revision shown when the user started this upload.
+    const expectedRevisionNo = detail.submission.revisionNo;
     const targetDocType = docType;
     const targetFrom = docFrom || null;
     const targetUntil = docUntil || null;
@@ -2657,7 +2678,7 @@ export function SupplySubmissionDetailView({
           {
             method: "POST",
             body: JSON.stringify({
-              expectedRevisionNo: revisionNoRef.current,
+              expectedRevisionNo,
               documentType: targetDocType,
               originalFileName: currentFile.name,
               contentType,
@@ -2666,13 +2687,13 @@ export function SupplySubmissionDetailView({
         ),
       putContent: (intent, file) => putFleetDocument(intent, file),
       readCanonical: async (intent) => {
+        setAwaitingRevision(true);
         const next = await apiRequest<SupplySubmissionDetail>(
           `fleet-partner/supply-submissions/${targetSubmissionId}`,
         );
         if (!isOperationActive()) {
           return null;
         }
-        revisionNoRef.current = next.submission.revisionNo;
         const matched = next.documents.find(
           (doc) => doc.fileObjectKey === intent.objectKey,
         );
@@ -2682,6 +2703,7 @@ export function SupplySubmissionDetailView({
         }
         if (!isEditableStatus(next.submission.status)) {
           editableRef.current = false;
+          setAwaitingRevision(false);
           uploadEpochRef.current += 1;
           uploadSessionRef.current = undefined;
           uploadInFlightRef.current = false;
@@ -2697,12 +2719,13 @@ export function SupplySubmissionDetailView({
         if (!isOperationActive()) {
           return {} as SupplyDocumentRecord;
         }
+        setAwaitingRevision(true);
         return apiRequest<SupplyDocumentRecord>(
           `fleet-partner/supply-submissions/${targetSubmissionId}/documents/confirm`,
           {
             method: "POST",
             body: JSON.stringify({
-              expectedRevisionNo: revisionNoRef.current,
+              expectedRevisionNo,
               documentType: targetDocType,
               objectKey: intent.objectKey,
               originalFileName: currentFile.name,
@@ -2732,10 +2755,11 @@ export function SupplySubmissionDetailView({
             "DOCUMENT_READBACK_UNVERIFIED",
           );
         }
-        revisionNoRef.current = next.submission.revisionNo;
         setDetail(next);
         setDriverForm(next.driverDraft ? { ...next.driverDraft } : null);
         setVehicleForm(next.vehicleDraft ? { ...next.vehicleDraft } : null);
+        setAwaitingRevision(false);
+        uploadSessionRef.current = undefined;
         setDocFile(null);
         docFileRef.current = null;
         setDocFrom("");
@@ -2884,7 +2908,7 @@ export function SupplySubmissionDetailView({
               helper={t("supply.detail.saveHelper")}
               variant="secondary"
               busy={busy === "save"}
-              disabled={!editable || !hydrated}
+              disabled={!canChangeDraft}
               onClick={() => runAction("save", saveDraft)}
             />
             <SupplyPrimaryAction
@@ -2897,7 +2921,7 @@ export function SupplySubmissionDetailView({
               }
               helper={t("supply.detail.submitHelper")}
               busy={busy === "submit"}
-              disabled={!editable || !hydrated}
+              disabled={!canChangeDraft}
               onClick={() => runAction("submit", submitSubmission)}
               data-drt-operation={
                 detail.submission.status === "needs_revision" ||
@@ -2976,6 +3000,7 @@ export function SupplySubmissionDetailView({
                     <div style={{ marginTop: 10 }}>
                       <button
                         type="button"
+                        disabled={!canChangeDraft}
                         onClick={() =>
                           runAction(`delete-${document.documentId}`, () =>
                             deleteDocument(document.documentId),
@@ -3013,8 +3038,10 @@ export function SupplySubmissionDetailView({
             >
               <FieldSelect
                 id="upload-doc-type"
+                disabled={awaitingRevision}
                 value={docType}
                 onChange={(e) => {
+                  if (awaitingRevision) return;
                   const nextType = e.currentTarget.value;
                   if (nextType !== docTypeRef.current) {
                     docTypeRef.current = nextType;
@@ -3040,8 +3067,11 @@ export function SupplySubmissionDetailView({
             >
               <input
                 id="upload-file"
+                ref={fileInputRef}
+                disabled={awaitingRevision}
                 type="file"
                 onChange={(e) => {
+                  if (awaitingRevision) return;
                   const nextFile = e.currentTarget.files?.[0] ?? null;
                   if (nextFile !== docFileRef.current || nextFile === null) {
                     docFileRef.current = nextFile;
@@ -3062,6 +3092,7 @@ export function SupplySubmissionDetailView({
             >
               <FieldInput
                 id="upload-effective-from"
+                disabled={awaitingRevision}
                 type="date"
                 value={docFrom}
                 onChange={(e) => setDocFrom(e.currentTarget.value)}
@@ -3073,6 +3104,7 @@ export function SupplySubmissionDetailView({
             >
               <FieldInput
                 id="upload-effective-until"
+                disabled={awaitingRevision}
                 type="date"
                 value={docUntil}
                 onChange={(e) => setDocUntil(e.currentTarget.value)}
@@ -3080,10 +3112,20 @@ export function SupplySubmissionDetailView({
             </FormField>
             <SupplyPrimaryAction
               theme={theme}
-              label={t("supply.action.uploadConfirm")}
-              helper={t("supply.detail.uploadHelper")}
+              label={
+                awaitingRevision && busy !== "upload"
+                  ? t("actions.retry")
+                  : t("supply.action.uploadConfirm")
+              }
+              helper={
+                busy === "upload"
+                  ? t("cases.reply.attachmentStateUploading")
+                  : awaitingRevision
+                    ? null
+                    : t("supply.detail.uploadHelper")
+              }
               busy={busy === "upload"}
-              disabled={!editable}
+              disabled={!editable || busy !== null}
               onClick={() => runAction("upload", uploadDocument)}
             />
           </CanvasCard>
