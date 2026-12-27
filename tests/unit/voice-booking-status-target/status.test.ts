@@ -1,5 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
+import { EventEmitter } from "node:events";
 import type { VoiceCapabilityGuard } from "../../../apps/api/src/common/auth/voice-capability.guard";
+import { OpsDispatchEventsService } from "../../../apps/api/src/common/ops-dispatch-events.service";
+import { AuditNotificationService } from "../../../apps/api/src/modules/audit-notification/audit-notification.service";
+import { CallcenterService } from "../../../apps/api/src/modules/callcenter/callcenter.service";
+import { OwnedMobilityTaskEventsService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility-task-events.service";
+import { OwnedMobilityService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
+import { ServiceProductService } from "../../../apps/api/src/modules/service-product/service-product.service";
 import { VoiceBookingAuthorizationService } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
 import { VoiceDispatchProjectionService } from "../../../apps/api/src/modules/voice-booking/voice-dispatch-projection.service";
 import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
@@ -849,6 +856,14 @@ describe("VCS-INTEGRATION-001-DEV-9: bind booking status authority to requested 
             ["dispatch_failed vs matching", "dispatch_failed", "已受理，正在找車"],
             ["driver_accepted vs matching", "driver_accepted", "已受理，正在找車"],
             ["no_supply vs matching", "no_supply", "已受理，正在找車"],
+            ["recording_pending vs matching", "recording_pending", "已受理，正在找車"],
+            ["recording_pending vs offered", "recording_pending", "正在等候司機確認"],
+            ["recording_pending vs accepted", "recording_pending", "司機已接單"],
+            ["recording_pending vs accepted ETA 7", "recording_pending", "司機已接單，預計 7 分鐘到達"],
+            ["recording_pending vs retrying", "recording_pending", "仍在找車或重新安排"],
+            ["recording_pending vs manual_intervention", "recording_pending", "正在轉由調度協助"],
+            ["recording_pending vs arrived", "recording_pending", "車輛已到指定上車點"],
+            ["recording_pending vs terminal stopped", "recording_pending", "已停止／本次無法供車"],
             ["ready_for_dispatch vs terminal stopped", "ready_for_dispatch", "已停止／本次無法供車"],
             ["driver_accepted vs terminal stopped", "driver_accepted", "已停止／本次無法供車"],
             ["delayed_queue vs terminal stopped", "delayed_queue", "已停止／本次無法供車"],
@@ -916,6 +931,40 @@ describe("VCS-INTEGRATION-001-DEV-9: bind booking status authority to requested 
           call.path.endsWith("/tool-executions"),
         );
         expect(toolCalls).toHaveLength(1);
+        expect(
+          harness.calls.some((call) => call.path.endsWith("/pbx-booking-receipt")),
+        ).toBe(false);
+      },
+    );
+
+    it.each(statusToolPaths)(
+      "rejects recording_pending paired with matching announcement when receipt is null via %s",
+      async (toolName, args) => {
+        const row = productionStatusPayload(
+          "target",
+          "recording_pending",
+          "已受理，正在找車",
+        );
+        const harness = buildApiHarness({
+          receipt: null,
+          onToolExecution: () => ({
+            tool: toolName,
+            outcome: "ok",
+            data: toolName === "get_booking" ? row : { bookings: [row] },
+            correlation_ref: "exec-recording-pending-null-receipt",
+          }),
+        });
+        const frames = await harness.authority(
+          {
+            sessionId: SESSION_ID,
+            responseId: "turn-1",
+            proposals: [makeProposal(toolName, args)] as never,
+            verifiedInput: baseVerifiedInput,
+          },
+          new AbortController().signal,
+        );
+        expect(frames).toBeUndefined();
+        expect(harness.renderWav).not.toHaveBeenCalled();
         expect(
           harness.calls.some((call) => call.path.endsWith("/pbx-booking-receipt")),
         ).toBe(false);
@@ -1858,14 +1907,22 @@ describe("VCS-INTEGRATION-001-DEV-9: bind booking status authority to requested 
      * the exact same in-memory OwnedMobilityService instance (no split-read stub).
      */
     function buildRealOwnedMobilityPipelineHarness(
-      service: ReturnType<typeof buildOwnedMobilityServiceForTest>["service"],
+      service: OwnedMobilityService,
       orderId: string,
+      options?: {
+        authMode?: "call_created" | "booking_access_grant";
+        receipt?: PbxBookingReceipt | null;
+      },
     ) {
+      const authMode = options?.authMode ?? "call_created";
       const repo = {
         isEnabled: () => false,
         findSessionById: vi.fn(async () => ({
           ...baseSession,
-          callId: "call-real-om-1",
+          callId:
+            authMode === "booking_access_grant"
+              ? "call-ai-followup-1"
+              : "call-real-om-1",
           lineBindingId: "line-real-om-1",
           conversationMode: "active",
         })),
@@ -1876,13 +1933,30 @@ describe("VCS-INTEGRATION-001-DEV-9: bind booking status authority to requested 
           runtimeMapping: {},
         })),
         listSessionIntents: vi.fn(async () => []),
-        listCallResourceLinks: vi.fn(async () => [
-          {
-            resourceRef: orderId,
-            ownershipSource: "call_created",
-          },
-        ]),
-        listActiveIdentityGrants: vi.fn(async () => []),
+        listCallResourceLinks: vi.fn(async () =>
+          authMode === "booking_access_grant"
+            ? []
+            : [
+                {
+                  resourceRef: orderId,
+                  ownershipSource: "call_created",
+                },
+              ],
+        ),
+        listActiveIdentityGrants: vi.fn(async () =>
+          authMode === "booking_access_grant"
+            ? [
+                {
+                  grantId: "grant-booking-access-1",
+                  voiceSessionId: SESSION_ID,
+                  purpose: "booking_access",
+                  allowedResourceRefs: [orderId],
+                  revokedAt: null,
+                  expiresAt: new Date(Date.now() + 600_000).toISOString(),
+                },
+              ]
+            : [],
+        ),
       };
       const authorization = new VoiceBookingAuthorizationService(repo as never);
       const projectionService = new VoiceDispatchProjectionService(service);
@@ -1916,6 +1990,7 @@ describe("VCS-INTEGRATION-001-DEV-9: bind booking status authority to requested 
         },
       );
       const toolResponses: unknown[] = [];
+      let receiptCalls = 0;
       const renderWav = vi.fn<NativeBookingWavRenderer>(async () => closedWav());
       const client = new VoiceApiClient(
         {
@@ -1936,13 +2011,22 @@ describe("VCS-INTEGRATION-001-DEV-9: bind booking status authority to requested 
               toolResponses.push(result);
               return Response.json({ data: result });
             }
+            if (request.method === "GET" && path === `${sessionPath}/pbx-booking-receipt`) {
+              receiptCalls += 1;
+              return Response.json({ data: { receipt: options?.receipt ?? null } });
+            }
             throw new Error(`Unexpected request: ${request.method} ${path}`);
           },
         },
         { getToken: async () => "workload-token" },
       );
       const authority = createNativeBookingStatusAuthority(client, renderWav);
-      return { authority, renderWav, toolResponses };
+      return {
+        authority,
+        renderWav,
+        toolResponses,
+        getReceiptCalls: () => receiptCalls,
+      };
     }
 
     const dualRealPaths = (orderId: string) =>
@@ -2118,6 +2202,234 @@ describe("VCS-INTEGRATION-001-DEV-9: bind booking status authority to requested 
         expect(frames).toHaveLength(1);
         expect(harness.renderWav).toHaveBeenCalledExactlyOnceWith(
           { sessionId: SESSION_ID, text: "仍在找車或重新安排" },
+          signal,
+        );
+      }
+    });
+
+    it("stops on recording_pending with residual matching job across real CallcenterService + OwnedMobilityService lifecycle (both paths)", async () => {
+      const auditService = new AuditNotificationService();
+      const callcenterService = new CallcenterService(auditService);
+      const regulatoryRegistryService = {
+        prepareMatchingSuppressions: () => undefined,
+        assertCurrentMatchingSuppressionClear: () => undefined,
+        getEligibleCandidates: vi.fn(() => [
+          {
+            driverId: "driver-1",
+            vehicleId: "vehicle-1",
+            etaMinutes: 5,
+            operatingArea: "taipei",
+            serviceBuckets: ["standard_taxi"],
+          },
+        ]),
+        getVehicleDispatchability: vi.fn(() => true),
+        getDriverAvailability: vi.fn(() => true),
+        getVehicleLicenseType: vi.fn(() => "taxi"),
+        getVehiclePassengerDisclosureProfile: vi.fn(() => null),
+        getDriverPublicRegistrationCredential: vi.fn(() => null),
+        listVehicles: vi.fn(() => []),
+        listDrivers: vi.fn(() => []),
+        listSupplyPairs: vi.fn(() => []),
+      };
+      const serviceProductService = new ServiceProductService(
+        auditService as never,
+        undefined,
+      );
+      const ownedMobilityService = new OwnedMobilityService(
+        regulatoryRegistryService as never,
+        auditService,
+        callcenterService,
+        new OwnedMobilityTaskEventsService(new EventEmitter() as never),
+        new OpsDispatchEventsService(new EventEmitter() as never),
+        undefined,
+        undefined,
+        undefined,
+        serviceProductService,
+      );
+      ownedMobilityService.registerCallRecordingListeners();
+
+      // Step A: initial phone order with recordingId -> ready_for_dispatch + matching job
+      const order = await ownedMobilityService.createCallCenterOrder({
+        callId: "CALL-R4-REC-001",
+        agentId: "AGENT-R4",
+        recordingId: "REC-R4-INIT",
+        pickup: { address: "Taipei Main Station" },
+        dropoff: { address: "Taipei 101" },
+        passenger: { name: "Rider", phone: "0912000000" },
+      });
+      await ownedMobilityService.dispatchOrder(order.orderId, { mode: "auto" });
+      expect(ownedMobilityService.requireOrder(order.orderId).status).toBe(
+        "ready_for_dispatch",
+      );
+      expect(
+        ownedMobilityService.getActiveDispatchJobForOrder(order.orderId)?.status,
+      ).toBe("matching");
+
+      for (const [toolName, args] of dualRealPaths(order.orderId)) {
+        const harness = buildRealOwnedMobilityPipelineHarness(
+          ownedMobilityService,
+          order.orderId,
+          { authMode: "booking_access_grant", receipt: null },
+        );
+        const signal = new AbortController().signal;
+        const frames = await harness.authority(
+          {
+            sessionId: SESSION_ID,
+            responseId: `turn-r4-init-null-${toolName}`,
+            proposals: [makeProposal(toolName, args, `turn-r4-init-null-${toolName}`)] as never,
+            verifiedInput: baseVerifiedInput,
+          },
+          signal,
+        );
+        expect(harness.toolResponses).toHaveLength(1);
+        expect(frames).toHaveLength(1);
+        expect(harness.getReceiptCalls()).toBe(1);
+        expect(harness.renderWav).toHaveBeenCalledExactlyOnceWith(
+          { sessionId: SESSION_ID, text: "正在找車" },
+          signal,
+        );
+      }
+
+      const sameOrderReceipt: PbxBookingReceipt = {
+        commandId: "cmd-r4-1",
+        status: "succeeded",
+        orderId: order.orderId,
+        resultVersion: 1,
+      };
+      for (const [toolName, args] of dualRealPaths(order.orderId)) {
+        const harness = buildRealOwnedMobilityPipelineHarness(
+          ownedMobilityService,
+          order.orderId,
+          { authMode: "booking_access_grant", receipt: sameOrderReceipt },
+        );
+        const signal = new AbortController().signal;
+        const frames = await harness.authority(
+          {
+            sessionId: SESSION_ID,
+            responseId: `turn-r4-init-receipt-${toolName}`,
+            proposals: [makeProposal(toolName, args, `turn-r4-init-receipt-${toolName}`)] as never,
+            verifiedInput: baseVerifiedInput,
+          },
+          signal,
+        );
+        expect(harness.toolResponses).toHaveLength(1);
+        expect(frames).toHaveLength(1);
+        expect(harness.getReceiptCalls()).toBe(1);
+        expect(harness.renderWav).toHaveBeenCalledExactlyOnceWith(
+          { sessionId: SESSION_ID, text: "已受理，正在找車" },
+          signal,
+        );
+      }
+
+      // Step B: markRecordingPending -> recording_pending + recording_gate_queue, residual job still matching
+      callcenterService.markRecordingPending("CALL-R4-REC-001");
+      expect(ownedMobilityService.requireOrder(order.orderId)).toMatchObject({
+        status: "recording_pending",
+        queueFamily: "recording_gate_queue",
+      });
+      expect(
+        ownedMobilityService.getActiveDispatchJobForOrder(order.orderId)?.status,
+      ).toBe("matching");
+      await expect(
+        Promise.resolve().then(() =>
+          ownedMobilityService.dispatchOrder(order.orderId, { mode: "auto" }),
+        ),
+      ).rejects.toMatchObject({ code: "ORDER_NOT_READY_FOR_DISPATCH" });
+
+      for (const [toolName, args] of dualRealPaths(order.orderId)) {
+        const harness = buildRealOwnedMobilityPipelineHarness(
+          ownedMobilityService,
+          order.orderId,
+          { authMode: "booking_access_grant", receipt: null },
+        );
+        const frames = await harness.authority(
+          {
+            sessionId: SESSION_ID,
+            responseId: `turn-r4-pending-${toolName}`,
+            proposals: [makeProposal(toolName, args, `turn-r4-pending-${toolName}`)] as never,
+            verifiedInput: baseVerifiedInput,
+          },
+          new AbortController().signal,
+        );
+        expect(harness.toolResponses).toHaveLength(1);
+        expect(harness.toolResponses[0]).toMatchObject({
+          tool: toolName,
+          outcome: "ok",
+        });
+        expect(frames).toBeUndefined();
+        expect(harness.getReceiptCalls()).toBe(0);
+        expect(harness.renderWav).not.toHaveBeenCalled();
+      }
+
+      // Step C: markRecordingFailed -> recording_pending + recording_gate_queue + recording_missing, residual job still matching
+      callcenterService.markRecordingFailed("CALL-R4-REC-001");
+      expect(ownedMobilityService.requireOrder(order.orderId)).toMatchObject({
+        status: "recording_pending",
+        queueFamily: "recording_gate_queue",
+        complianceFlags: expect.arrayContaining(["recording_missing"]),
+      });
+      expect(
+        ownedMobilityService.getActiveDispatchJobForOrder(order.orderId)?.status,
+      ).toBe("matching");
+
+      for (const [toolName, args] of dualRealPaths(order.orderId)) {
+        const harness = buildRealOwnedMobilityPipelineHarness(
+          ownedMobilityService,
+          order.orderId,
+          { authMode: "booking_access_grant", receipt: null },
+        );
+        const frames = await harness.authority(
+          {
+            sessionId: SESSION_ID,
+            responseId: `turn-r4-failed-${toolName}`,
+            proposals: [makeProposal(toolName, args, `turn-r4-failed-${toolName}`)] as never,
+            verifiedInput: baseVerifiedInput,
+          },
+          new AbortController().signal,
+        );
+        expect(harness.toolResponses).toHaveLength(1);
+        expect(harness.toolResponses[0]).toMatchObject({
+          tool: toolName,
+          outcome: "ok",
+        });
+        expect(frames).toBeUndefined();
+        expect(harness.getReceiptCalls()).toBe(0);
+        expect(harness.renderWav).not.toHaveBeenCalled();
+      }
+
+      // Step D: attachRecordingCallback -> ready_for_dispatch restored
+      callcenterService.attachRecordingCallback("CALL-R4-REC-001", {
+        recordingId: "REC-R4-REBOUND",
+        providerRecordingRef: "cti-r4-002",
+        recordingUrl: "https://recordings.example.invalid/REC-R4-REBOUND",
+        agentId: "AGENT-R4",
+      });
+      expect(ownedMobilityService.requireOrder(order.orderId)).toMatchObject({
+        status: "ready_for_dispatch",
+        recordingId: "REC-R4-REBOUND",
+      });
+
+      for (const [toolName, args] of dualRealPaths(order.orderId)) {
+        const harness = buildRealOwnedMobilityPipelineHarness(
+          ownedMobilityService,
+          order.orderId,
+          { authMode: "booking_access_grant", receipt: null },
+        );
+        const signal = new AbortController().signal;
+        const frames = await harness.authority(
+          {
+            sessionId: SESSION_ID,
+            responseId: `turn-r4-restored-${toolName}`,
+            proposals: [makeProposal(toolName, args, `turn-r4-restored-${toolName}`)] as never,
+            verifiedInput: baseVerifiedInput,
+          },
+          signal,
+        );
+        expect(harness.toolResponses).toHaveLength(1);
+        expect(frames).toHaveLength(1);
+        expect(harness.getReceiptCalls()).toBe(1);
+        expect(harness.renderWav).toHaveBeenCalledExactlyOnceWith(
+          { sessionId: SESSION_ID, text: "正在找車" },
           signal,
         );
       }

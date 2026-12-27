@@ -147,7 +147,6 @@ const DISPATCH_ANNOUNCEMENT_RULES = new Map<string, DispatchAnnouncementRule>([
       projection: "matching",
       allowedStatuses: new Set([
         "created",
-        "recording_pending",
         "ready_for_dispatch",
         "preassigned",
         "assigned",
