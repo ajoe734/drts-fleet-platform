@@ -703,6 +703,70 @@ describe.skipIf(!connectionString)(
       await expectProductHandoff(session, ref, result);
       expect(await counts(session)).toMatchObject({ orders: 0, receipts: 0 });
     });
+    // The same three changes, made before the summary plays. The caller must
+    // not hear a fare for a service that has already ended.
+    it.each<[string, (products: ServiceProductService) => unknown]>([
+      [
+        "the product is switched off",
+        (products) =>
+          products.updateServiceProduct(
+            products.getRuntimeServiceProductByType("taxi_realtime")!
+              .serviceProductId,
+            { active: false },
+          ),
+      ],
+      [
+        "the product takes reservations only",
+        (products) =>
+          products.updateServiceProduct(
+            products.getRuntimeServiceProductByType("taxi_realtime")!
+              .serviceProductId,
+            { timing: "reservation" },
+          ),
+      ],
+      [
+        "the runtime policy has expired",
+        (products) =>
+          products.upsertRuntimeProfilePolicy({
+            runtimeProfileCode: "ordinary_taxi",
+            serviceProductCode: "taxi_realtime",
+            active: true,
+            effectiveFrom: "2026-01-01T00:00:00.000Z",
+            effectiveUntil: new Date(Date.now() - 1000).toISOString(),
+          }),
+      ],
+    ])("does not play the summary once %s", async (_, end) => {
+      const session = await normalSession();
+      const { ports, products } = makePorts();
+      const ref = await prepare(ports, session);
+      expect(
+        (await repository.findProposalByRef(ref))?.authoritativeReadback,
+      ).toContain("預估費率依跳表計費");
+      end(products);
+      // The second try finds the proposal retired, not only the service gone.
+      for (const refusal of [
+        {
+          error_code: "CAPABILITY_UNAVAILABLE",
+          suggested_next_actions: ["request_handoff"],
+        },
+        { error_code: "PROPOSAL_EXPIRED" },
+      ]) {
+        const presented = await ports.executeToolCall(
+          { name: "present_confirmation", args: { proposal_ref: ref } },
+          await ctxFor(session.voiceSessionId, `present_${randomUUID()}`),
+        );
+        expect(presented).toMatchObject({ outcome: "rejected", ...refusal });
+      }
+      expect((await repository.findProposalByRef(ref))?.status).toBe(
+        "invalidated",
+      );
+      const confirmations = await pool.query(
+        "SELECT 1 FROM voice.confirmation WHERE voice_session_id=$1",
+        [session.voiceSessionId],
+      );
+      expect(confirmations.rowCount).toBe(0);
+      expect(await counts(session)).toMatchObject({ orders: 0, receipts: 0 });
+    });
     it("rejects location evidence that expires after prepare", async () => {
       const session = await normalSession();
       const { ports } = makePorts();
