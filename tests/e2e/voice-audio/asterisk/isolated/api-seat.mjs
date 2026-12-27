@@ -824,6 +824,19 @@ export function createSeatProbe({
         callerBridge: hashId("bridge", callerBridge),
       });
       mark("bridged");
+      const ack = readAck(held);
+      progress.ack = {
+        sent: { version: ack.version, lease: ack.capabilityLease },
+        http: ack.status,
+        receipt: {
+          version: ack.receipt?.handoff?.media_ack_version,
+          at: ack.receipt?.handoff?.media_ack_at,
+        },
+        stored: {
+          version: accepted.media_ack_version,
+          at: accepted.media_ack_at,
+        },
+      };
       const linked = checkBindings(accepted, {
         session,
         carrier,
@@ -833,7 +846,7 @@ export function createSeatProbe({
         agent,
         bridge,
         relay,
-        ack: readAck(held),
+        ack,
         scope: fixture.scopeId,
         operator: fixture.agentId,
         endpoint: fixture.agentEndpoint,
