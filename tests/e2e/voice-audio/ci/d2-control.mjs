@@ -133,6 +133,7 @@ async function checkedLedger(request, control, sources, observe, readAt) {
   need(readRecords !== readPins && typeof readReceipt === "function");
   let records, pins;
   const receipts = new Map();
+  let receiptBytes = 0;
   const result = await preflightD2Ledger(request, control, {
     get,
     clock,
@@ -147,8 +148,17 @@ async function checkedLedger(request, control, sources, observe, readAt) {
       return snapshot;
     },
     async readReceipt(uri) {
-      const snapshot = observe(await readReceipt(uri));
-      if (snapshot.bytes !== null) receipts.set(uri, snapshot.bytes);
+      const raw = await readReceipt(uri);
+      if (raw.bytes !== null) {
+        need(raw.bytes instanceof Uint8Array);
+        receiptBytes += raw.bytes.byteLength;
+        need(receiptBytes <= maxControlBytes);
+      }
+      const snapshot = observe(raw);
+      if (snapshot.bytes !== null) {
+        snapshot.bytes = Buffer.from(snapshot.bytes);
+        receipts.set(uri, snapshot.bytes);
+      }
       return snapshot;
     },
   });
@@ -210,6 +220,7 @@ function checkPbx(bytes, build) {
   })(manifest, "manifest");
   const files = new Map(manifest.elf.map((entry) => [entry.file, entry]));
   need(files.size === manifest.elf.length);
+  need(files.get("opt/drts-pbx/sbin/asterisk")?.external === false);
   for (const module of PINS.requiredModules.filter((name) =>
     name.endsWith(".so"),
   )) {
@@ -248,6 +259,7 @@ function materials(snapshot, plan, grant, deployment, pricing) {
   checkPbx(artifacts.get(run.scope.pbxModuleManifest.uri), deployment.build);
   // Only an already redacted trace projection can be staged. Opaque binary,
   // audio, free text and extra fields cannot hide behind a matching digest.
+  list(supplied)(output, "output");
   for (const { trace, ...summary } of output) {
     need(artifacts.get(trace.uri).equals(manifestBytes(summary)));
   }
@@ -320,7 +332,10 @@ function readbacks(time) {
 // to the measured controller, distinct from the candidate checkout.
 function githubReader(transport, plan, reads) {
   return async (url, options) => {
-    const response = await transport(url, options);
+    const response = await transport(url, {
+      ...options,
+      headers: { ...options.headers, "Cache-Control": "no-cache" },
+    });
     const { headers, status, redirected } = response;
     need(!redirected);
     const date = headers.get("date");
@@ -366,13 +381,10 @@ export async function preflightD2Control(workflow, sources) {
     const rates = observe(await sources.readRates());
     ratesShape(rates, "rates");
     checkBindings(plan, grant, deployment, rates);
-    const hosted = materials(
-      observe(await sources.readArtifacts()),
-      plan,
-      grant,
-      deployment,
-      rates.pricing,
-    );
+    // Check sizes before copying bytes out of the store.
+    const snapshot = await sources.readArtifacts();
+    const hosted = materials(snapshot, plan, grant, deployment, rates.pricing);
+    reads.record(snapshot.readAt);
     const get = githubReader(transport, plan, reads);
     if (!fresh()) return denied("stale_control");
 

@@ -73,17 +73,20 @@ function pbxManifest() {
     },
     buildoptSum: id("build").slice(0, 32),
     runtimeExecuted: false,
-    elf: PINS.requiredModules
-      .filter((name) => name.endsWith(".so"))
-      .map((name) => ({
-        file: "opt/drts-pbx/lib/asterisk/modules/" + name,
-        sha256: id(name),
-        bytes: 64,
-        external: false,
-        soname: null,
-        needed: [],
-        versionNeeds: [],
-      })),
+    elf: [
+      "opt/drts-pbx/sbin/asterisk",
+      ...PINS.requiredModules
+        .filter((name) => name.endsWith(".so"))
+        .map((name) => "opt/drts-pbx/lib/asterisk/modules/" + name),
+    ].map((file) => ({
+      file,
+      sha256: id(file),
+      bytes: 64,
+      external: false,
+      soname: null,
+      needed: [],
+      versionNeeds: [],
+    })),
   };
 }
 
@@ -588,6 +591,7 @@ test("matching bytes cannot hide a different PBX build, missing module, incomple
     (m) => (m.requiredTimingModule = "res_timing_pthread.so"),
     (m) => (m.lock.sourceCommit = controllerSha),
     (m) => m.elf.pop(),
+    (m) => m.elf.shift(),
     (m) => (m.elf[0].external = true),
     (m) => m.elf.push(m.elf[0]),
     (m) => (m.elf[0].soname = "private@example.invalid"),
@@ -711,6 +715,20 @@ test("size limit includes base64, the receipt and every previous run, with no si
   for (let i = 1; i <= 40; i++) f.past(i, 1);
   await refused(f, "unsafe_control");
   assert.equal(f.reads.filter((path) => path.endsWith("/approvals")).length, 1);
+});
+
+test("an unconfirmed settlement cannot smuggle bytes through the full-hold path", async () => {
+  const f = fixture();
+  f.past(1);
+  const bytes = manifestBytes({ transcript: "private@example.invalid" });
+  const ref = artifactRef(digestBytes(bytes));
+  f.records[0].settlementReceipt = ref;
+  f.pins[0].recordSha256 = manifestSha256(f.records[0]);
+  f.receipts.set(ref.uri, bytes);
+  await refused(f, "unverified_materials");
+  f.receipts.clear();
+  f.reads.length = 0;
+  await accepted(f, 5 * usd);
 });
 
 test("approval must still exist on the second read by preflightD2Dispatch", async () => {
