@@ -4421,3 +4421,449 @@ describe("UV-PBX-002: PbxGateway (admission, media correlation, audio relay and 
     expect(mediaSockets[0]!.closed).toBe(true);
   });
 });
+
+describe("paired carrier media start phase", () => {
+  function open(
+    paired = true,
+    eligible = true,
+    options?: {
+      carrierLegId?: string | undefined;
+      failPairedBridge?: boolean;
+      admitImpl?: (dnis: string) => PbxCallAdmission;
+    },
+  ) {
+    const baseAri = new FakeAriClient();
+    const ari = Object.assign(baseAri, {
+      verifyPairedRecordingBridge: async () => {},
+      armPairedRecording: async () => {},
+      readPairedRecording: async () => {
+        throw new Error("unexpected read");
+      },
+      readFinalPairedRecording: async () => {
+        throw new Error("unexpected final");
+      },
+    });
+    if (options?.failPairedBridge) {
+      const originalCreateBridge =
+        FakeAriClient.prototype.createBridge.bind(ari);
+      ari.createBridge = async (bridgeId: string, bridgeType?: string) => {
+        if (bridgeType === "drts_paired") {
+          ari.calls.push(`createBridge:${bridgeId}:drts_paired_failed`);
+          throw new Error("paired bridge unavailable");
+        }
+        return originalCreateBridge(bridgeId);
+      };
+    }
+    const carrierLegId =
+      options && "carrierLegId" in options
+        ? options.carrierLegId
+        : "carrier-leg";
+    const controller = new StasisCallController(
+      ari,
+      fakeAdmissionPort(
+        options?.admitImpl ??
+          (() => ({
+            sessionId: "session-1",
+            ...(carrierLegId !== undefined ? { carrierLegId } : {}),
+            recordingEligible: eligible,
+            callAuthorityToken: "token-1",
+            lineCapability: FIXTURE_LINE_CAPABILITY,
+          })),
+      ),
+      { ...CONTROLLER_OPTIONS, pairedRecording: paired },
+    );
+    const inbound = inboundStasisStart("chan-1", LINE_BINDING.dnis, "");
+    inbound.channel.creationtime = "2026-12-27T00:00:00.000Z";
+    const pending = controller.handleEvent(inbound);
+    const created = () =>
+      ari.calls.filter((c) => c.startsWith("createExternalMedia:"));
+    return { ari, controller, inbound, pending, created };
+  }
+
+  it.each([0, 4, 12, 19])(
+    "requests a paired leg early in the next period from offset %i",
+    async (offset) => {
+      vi.useFakeTimers({
+        now: Date.parse("2026-12-27T00:00:01.000Z") + offset,
+      });
+      try {
+        const { ari, pending, created } = open();
+        await vi.advanceTimersByTimeAsync(23 - offset);
+        expect(
+          ari.calls.some((c) =>
+            c.startsWith("addToBridge:bridge-session-1-paired-"),
+          ),
+        ).toBe(true);
+        expect(created()).toEqual([]);
+        await vi.advanceTimersByTimeAsync(1);
+        await pending;
+        expect(created()).toEqual(["createExternalMedia:session-1:ulaw"]);
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each(["StasisEnd", "ChannelHangupRequest", "ChannelDestroyed"] as const)(
+    "does not allocate media after %s during the paired wait",
+    async (type) => {
+      vi.useFakeTimers({ now: Date.parse("2026-12-27T00:00:01.000Z") });
+      try {
+        const { ari, inbound, controller, pending, created } = open();
+        const admitted = vi.fn();
+        controller.on("call.admitted", admitted);
+        await vi.advanceTimersByTimeAsync(3);
+        expect(ari.bridgeMembership.size).toBe(1);
+        expect(vi.getTimerCount()).toBe(1);
+        const event = {
+          application: inbound.application,
+          channel: inbound.channel,
+        };
+        if (type === "ChannelDestroyed") {
+          await controller.handleEvent({
+            ...event,
+            type,
+            cause: 16,
+            timestamp: "2026-12-27T00:00:01.003Z",
+          });
+        } else if (type === "StasisEnd") {
+          await controller.handleEvent({ ...event, type });
+        } else {
+          await controller.handleEvent({ ...event, type });
+        }
+        expect(vi.getTimerCount()).toBe(0);
+        await pending;
+        expect(created()).toEqual([]);
+        expect(admitted).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(25);
+        expect(created()).toEqual([]);
+        if (type === "ChannelDestroyed") {
+          await controller.handleEvent({ ...event, type: "StasisEnd" });
+        }
+        expect(ari.bridgeMembership.size).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each([
+    [true, false],
+    [false, true],
+  ])(
+    "keeps the ordinary bridge immediate (paired %s, eligible %s)",
+    async (paired, eligible) => {
+      vi.useFakeTimers();
+      try {
+        const { pending, created } = open(paired, eligible);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(created()).toEqual(["createExternalMedia:session-1:ulaw"]);
+        expect(vi.getTimerCount()).toBe(0);
+        await pending;
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("keeps fallback bridge immediate when paired bridge creation fails", async () => {
+    vi.useFakeTimers({ now: Date.parse("2026-12-27T00:00:01.000Z") });
+    try {
+      const { ari, pending, created } = open(true, true, {
+        failPairedBridge: true,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(
+        ari.calls.some((c) => c.startsWith("addToBridge:bridge-session-1:")),
+      ).toBe(true);
+      expect(created()).toEqual(["createExternalMedia:session-1:ulaw"]);
+      expect(vi.getTimerCount()).toBe(0);
+      await pending;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps ordinary bridge immediate when carrierLegId is missing", async () => {
+    vi.useFakeTimers({ now: Date.parse("2026-12-27T00:00:01.000Z") });
+    try {
+      const { pending, created } = open(true, true, {
+        carrierLegId: undefined,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(created()).toEqual(["createExternalMedia:session-1:ulaw"]);
+      expect(vi.getTimerCount()).toBe(0);
+      await pending;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("rejects a premature ExternalMedia StasisStart during paired wait without breaking the call", async () => {
+    vi.useFakeTimers({ now: Date.parse("2026-12-27T00:00:01.000Z") });
+    try {
+      const { ari, controller, pending, created } = open();
+      const rejected = vi.fn();
+      const attached = vi.fn();
+      controller.on("call.rejected", rejected);
+      controller.on("call.media_attached", attached);
+
+      await vi.advanceTimersByTimeAsync(3);
+      expect(created()).toEqual([]);
+      await controller.handleEvent(
+        externalMediaStasisStart(
+          { id: "em-premature", name: "WebSocket/premature/1" },
+          "session-1",
+        ),
+      );
+      expect(rejected).toHaveBeenCalledWith({
+        channelId: "em-premature",
+        reason: "stale_external_media_correlation",
+      });
+      expect(ari.hungUp).toContain("em-premature");
+
+      await vi.advanceTimersByTimeAsync(21);
+      await pending;
+      expect(created()).toEqual(["createExternalMedia:session-1:ulaw"]);
+
+      await controller.handleEvent(
+        externalMediaStasisStart(
+          { id: "em-1", name: "WebSocket/conn-em-1/1" },
+          "session-1",
+        ),
+      );
+      expect(attached).toHaveBeenCalledWith({
+        channelId: "chan-1",
+        sessionId: "session-1",
+        carrierLegId: "carrier-leg",
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("attaches a legitimate early ExternalMedia StasisStart arriving after paired wait", async () => {
+    vi.useFakeTimers({ now: Date.parse("2026-12-27T00:00:01.000Z") });
+    try {
+      const { ari, controller, pending } = open();
+      const attached = vi.fn();
+      controller.on("call.media_attached", attached);
+      let early: Promise<void> | undefined;
+      ari.onBeforeExternalMediaResponds = (channel) => {
+        early = controller.handleEvent(
+          externalMediaStasisStart(channel, "session-1"),
+        );
+      };
+
+      await vi.advanceTimersByTimeAsync(24);
+      await pending;
+      await early;
+      expect(
+        ari.calls.some(
+          (c) =>
+            c.startsWith("addToBridge:bridge-session-1-paired-") &&
+            c.endsWith(":em-1"),
+        ),
+      ).toBe(true);
+      expect(attached).toHaveBeenCalledWith({
+        channelId: "chan-1",
+        sessionId: "session-1",
+        carrierLegId: "carrier-leg",
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ignores duplicate inbound StasisStart replay during paired wait", async () => {
+    vi.useFakeTimers({ now: Date.parse("2026-12-27T00:00:01.000Z") });
+    try {
+      const { controller, inbound, pending, created } = open();
+      const replayed = vi.fn();
+      controller.on("call.replay_ignored", replayed);
+
+      await vi.advanceTimersByTimeAsync(3);
+      expect(vi.getTimerCount()).toBe(1);
+      await controller.handleEvent(inbound);
+      expect(replayed).toHaveBeenCalledWith({ channelId: "chan-1" });
+      expect(vi.getTimerCount()).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(21);
+      await pending;
+      expect(created()).toEqual(["createExternalMedia:session-1:ulaw"]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("handles hangup and immediate channelId/sessionId re-entry during paired wait", async () => {
+    vi.useFakeTimers({ now: Date.parse("2026-12-27T00:00:01.000Z") });
+    try {
+      const { controller, inbound, pending, created } = open();
+      await vi.advanceTimersByTimeAsync(3);
+      expect(vi.getTimerCount()).toBe(1);
+
+      await controller.handleEvent({
+        type: "StasisEnd",
+        application: inbound.application,
+        channel: inbound.channel,
+      });
+      expect(vi.getTimerCount()).toBe(0);
+
+      const second = inboundStasisStart("chan-1", LINE_BINDING.dnis, "");
+      second.channel.creationtime = "2026-12-27T00:00:01.003Z";
+      const secondPending = controller.handleEvent(second);
+      await pending;
+      expect(created()).toEqual([]);
+
+      await vi.advanceTimersByTimeAsync(20);
+      expect(created()).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      await secondPending;
+      expect(created()).toEqual(["createExternalMedia:session-1:ulaw"]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not let a superseded call allocate media or clear the newer session binding", async () => {
+    vi.useFakeTimers({ now: Date.parse("2026-12-27T00:00:01.000Z") });
+    try {
+      const { ari, controller, inbound, pending, created } = open(true, true, {
+        admitImpl: (dnis) => ({
+          sessionId: "session-1",
+          carrierLegId:
+            dnis === LINE_BINDING.dnis ? "carrier-leg-1" : "carrier-leg-2",
+          recordingEligible: dnis === LINE_BINDING.dnis,
+          callAuthorityToken: "token-1",
+          lineCapability: FIXTURE_LINE_CAPABILITY,
+        }),
+      });
+      await vi.advanceTimersByTimeAsync(5);
+      expect(created()).toEqual([]);
+
+      const second = inboundStasisStart("chan-2", "0288001001", "");
+      second.channel.creationtime = "2026-12-27T00:00:01.005Z";
+      await controller.handleEvent(second);
+      expect(created()).toEqual(["createExternalMedia:session-1:ulaw"]);
+
+      await vi.advanceTimersByTimeAsync(25);
+      await pending;
+      expect(created()).toEqual(["createExternalMedia:session-1:ulaw"]);
+
+      await controller.handleEvent({
+        type: "StasisEnd",
+        application: inbound.application,
+        channel: inbound.channel,
+      });
+      const attached = vi.fn();
+      controller.on("call.media_attached", attached);
+      await controller.handleEvent(
+        externalMediaStasisStart(
+          { id: "em-1", name: "WebSocket/conn-em-1/1" },
+          "session-1",
+        ),
+      );
+      expect(attached).toHaveBeenCalledWith({
+        channelId: "chan-2",
+        sessionId: "session-1",
+        carrierLegId: "carrier-leg-2",
+      });
+      expect(
+        ari.calls.some((c) => c === "addToBridge:bridge-session-1:em-1"),
+      ).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ignores spoofed or pre-creation ChannelDestroyed during paired wait", async () => {
+    vi.useFakeTimers({ now: Date.parse("2026-12-27T00:00:01.000Z") });
+    try {
+      const { controller, inbound, pending, created } = open();
+      await vi.advanceTimersByTimeAsync(3);
+      expect(vi.getTimerCount()).toBe(1);
+
+      await controller.handleEvent({
+        type: "ChannelDestroyed",
+        application: inbound.application,
+        channel: { ...inbound.channel, name: "PJSIP/carrier-trunk-other" },
+        cause: 16,
+        timestamp: "2026-12-27T00:00:01.003Z",
+      });
+      await controller.handleEvent({
+        type: "ChannelDestroyed",
+        application: inbound.application,
+        channel: inbound.channel,
+        cause: 16,
+        timestamp: "2026-12-26T23:59:59.000Z",
+      });
+      expect(vi.getTimerCount()).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(21);
+      await pending;
+      expect(created()).toEqual(["createExternalMedia:session-1:ulaw"]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("hangs up freshly created ExternalMedia when carrier ChannelDestroyed arrives in flight after paired wait", async () => {
+    vi.useFakeTimers({ now: Date.parse("2026-12-27T00:00:01.000Z") });
+    try {
+      const { ari, controller, inbound, pending, created } = open();
+      const gate = deferred<AriChannel>();
+      const ready = vi.fn();
+      const admitted = vi.fn();
+      controller.on("media.connection_ready", ready);
+      controller.on("call.admitted", admitted);
+      ari.createExternalMediaChannel = async (params) => {
+        ari.calls.push(`createExternalMedia:${params.data}:${params.format}`);
+        return gate.promise;
+      };
+
+      await vi.advanceTimersByTimeAsync(24);
+      expect(created()).toEqual(["createExternalMedia:session-1:ulaw"]);
+
+      const earlyCandidate = controller.handleEvent(
+        externalMediaStasisStart(
+          { id: "em-early", name: "WebSocket/early/1" },
+          "session-1",
+        ),
+      );
+      await controller.handleEvent({
+        type: "ChannelDestroyed",
+        application: inbound.application,
+        channel: inbound.channel,
+        cause: 16,
+        timestamp: "2026-12-27T00:00:01.025Z",
+      });
+      await earlyCandidate;
+
+      gate.resolve({
+        id: "em-1",
+        name: "WebSocket/conn-em-1/1",
+        channelvars: { [MEDIA_WEBSOCKET_CONNECTION_ID_VAR]: "conn-em-1" },
+      });
+      await pending;
+
+      expect(ari.hungUp).toContain("em-1");
+      expect(ari.hungUp).toContain("em-early");
+      expect(ready).not.toHaveBeenCalled();
+      expect(admitted).not.toHaveBeenCalled();
+
+      await controller.handleEvent({
+        type: "StasisEnd",
+        application: inbound.application,
+        channel: inbound.channel,
+      });
+      expect(ari.bridgeMembership.size).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

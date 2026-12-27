@@ -213,6 +213,8 @@ interface PendingRecordingEnd {
 const RECORDING_END_GRACE_MS = 30_000;
 const RECORDING_DRAIN_MS = 60_000;
 const MAX_PENDING_RECORDING_ENDS = 1_024;
+const PAIRED_MEDIA_START_PERIOD_MS = 20;
+const PAIRED_MEDIA_START_LEAD_MS = 4;
 const ARI_TIME =
   /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/;
 
@@ -259,6 +261,7 @@ interface CallState {
   externalMediaIdentity?: CarrierChannelIdentity;
   externalMediaConnectionId?: string;
   bridgeLegDestroyed?: true;
+  cancelPairedMediaStart?: () => void;
   mediaStartConsumed?: boolean;
   recordingAttachment?: PbxRecordingAttachment;
   pairedCaptureId?: string;
@@ -844,8 +847,27 @@ export class StasisCallController extends EventEmitter {
       // `StasisStart` -- one that arrives while the create call below is
       // still in flight -- already has a live pairing target the instant
       // it is dispatched, instead of racing this controller's own await.
-      call.phase = "awaiting_media";
       this.sessionIdToCall.set(admission.sessionId, channelId);
+
+      if (call.pairedRecordingBridge) {
+        // chan_websocket starts a relative timer at allocation. The paired
+        // mixer reads on UTC 20 ms boundaries. Start the request early in
+        // that period to leave room for the first frame to reach the mixer.
+        const ready = await this.waitForPairedMediaStartWindow(call);
+        if (
+          !ready ||
+          this.calls.get(channelId) !== call ||
+          call.phase !== "bridging" ||
+          call.sessionId !== admission.sessionId ||
+          this.sessionIdToCall.get(admission.sessionId) !== channelId ||
+          call.bridgeLegDestroyed ||
+          call.externalMediaChannelId !== undefined
+        ) {
+          return;
+        }
+      }
+
+      call.phase = "awaiting_media";
 
       const externalMediaChannel =
         await this.ariClient.createExternalMediaChannel({
@@ -857,12 +879,22 @@ export class StasisCallController extends EventEmitter {
           data: admission.sessionId,
         });
 
-      if (this.calls.get(channelId) !== call) {
+      if (
+        this.calls.get(channelId) !== call ||
+        this.sessionIdToCall.get(admission.sessionId) !== channelId ||
+        call.bridgeLegDestroyed
+      ) {
         // The call ended (or the early-arriving leg above already failed
         // and tore it down) while this create call was still in flight --
         // the channel ARI just created for us is now an orphan; hang it up
         // rather than registering bookkeeping nothing will ever consult.
+        const stalePendingChannelIds = call.pendingExternalMediaChannelIds;
+        call.pendingExternalMediaChannelIds = undefined;
         await this.safeHangup(externalMediaChannel.id);
+        for (const pendingChannelId of stalePendingChannelIds ?? []) {
+          if (pendingChannelId === externalMediaChannel.id) continue;
+          await this.safeHangup(pendingChannelId);
+        }
         return;
       }
 
@@ -926,7 +958,8 @@ export class StasisCallController extends EventEmitter {
             reason: "stale_external_media_correlation",
           });
           await this.safeHangup(pendingChannelId);
-          if (this.calls.get(channelId) !== call) return;
+          if (this.calls.get(channelId) !== call || call.bridgeLegDestroyed)
+            return;
         }
       }
       if (confirmedEarlyEvent) {
@@ -948,7 +981,7 @@ export class StasisCallController extends EventEmitter {
       return;
     }
 
-    if (this.calls.get(channelId) === call) {
+    if (this.calls.get(channelId) === call && !call.bridgeLegDestroyed) {
       this.emit("call.admitted", { channelId, sessionId: admission.sessionId });
     }
   }
@@ -1006,6 +1039,14 @@ export class StasisCallController extends EventEmitter {
     }
 
     if (!knownOwnerChannelId && !call.externalMediaChannelId) {
+      if (call.phase !== "awaiting_media" || call.bridgeLegDestroyed) {
+        this.emit("call.rejected", {
+          channelId: emChannelId,
+          reason: "stale_external_media_correlation",
+        });
+        await this.safeHangup(emChannelId);
+        return;
+      }
       // The authoritative channel id for this call is not known yet (its
       // `createExternalMediaChannel` response has not resolved) -- this
       // event's own channel id cannot be verified against anything real
@@ -1045,7 +1086,7 @@ export class StasisCallController extends EventEmitter {
       return;
     }
 
-    if (call.phase !== "awaiting_media") {
+    if (call.phase !== "awaiting_media" || call.bridgeLegDestroyed) {
       // The call exists but is no longer in the state that could ever
       // accept a media pairing (e.g. already ending/ended).
       this.emit("call.rejected", {
@@ -1085,7 +1126,8 @@ export class StasisCallController extends EventEmitter {
     const attached = await this.tryAddToBridge(call.bridgeId!, emChannelId);
     if (
       this.calls.get(inboundChannelId) !== call ||
-      this.externalMediaChannelToCall.get(emChannelId) !== inboundChannelId
+      this.externalMediaChannelToCall.get(emChannelId) !== inboundChannelId ||
+      call.bridgeLegDestroyed
     ) {
       return;
     }
@@ -1626,6 +1668,7 @@ export class StasisCallController extends EventEmitter {
     )
       return;
     call.bridgeLegDestroyed = true;
+    call.cancelPairedMediaStart?.();
   }
 
   private async handleStasisEnd(event: AriStasisEndEvent): Promise<void> {
@@ -1969,6 +2012,7 @@ export class StasisCallController extends EventEmitter {
   private async teardownCall(call: CallState): Promise<void> {
     if (this.calls.get(call.channelId) !== call) return;
     this.calls.delete(call.channelId);
+    call.cancelPairedMediaStart?.();
     const agentCleanup = call.sessionId ? this.agentLegs.cancelSession(call.sessionId) : undefined;
     call.pendingNoticeClock?.reject(new Error("pbx_notice_clock_call_ended"));
     const recordingAttachment = call.recordingAttachment;
@@ -1978,13 +2022,24 @@ export class StasisCallController extends EventEmitter {
       // the recording journal.
       setTimeout(() => recordingAttachment.close(), RECORDING_DRAIN_MS).unref();
     }
-    if (call.sessionId) {
+    if (
+      call.sessionId &&
+      this.sessionIdToCall.get(call.sessionId) === call.channelId
+    ) {
       this.sessionIdToCall.delete(call.sessionId);
     }
-    if (call.externalMediaChannelId) {
+    if (
+      call.externalMediaChannelId &&
+      this.externalMediaChannelToCall.get(call.externalMediaChannelId) ===
+        call.channelId
+    ) {
       this.externalMediaChannelToCall.delete(call.externalMediaChannelId);
     }
-    if (call.externalMediaConnectionId) {
+    if (
+      call.externalMediaConnectionId &&
+      this.connectionIdToCall.get(call.externalMediaConnectionId) ===
+        call.channelId
+    ) {
       this.connectionIdToCall.delete(call.externalMediaConnectionId);
     }
     // Stop each recording before hanging up its tap. Recording I/O
@@ -2021,6 +2076,31 @@ export class StasisCallController extends EventEmitter {
     }
     await this.safeHangup(call.channelId);
     await Promise.all([...recordingCleanup, agentCleanup]);
+  }
+
+  private waitForPairedMediaStartWindow(call: CallState): Promise<boolean> {
+    const offsetMs =
+      ((Date.now() % PAIRED_MEDIA_START_PERIOD_MS) +
+        PAIRED_MEDIA_START_PERIOD_MS) %
+      PAIRED_MEDIA_START_PERIOD_MS;
+    const waitMs =
+      PAIRED_MEDIA_START_PERIOD_MS - offsetMs + PAIRED_MEDIA_START_LEAD_MS;
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (ready: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (call.cancelPairedMediaStart === cancel) {
+          delete call.cancelPairedMediaStart;
+        }
+        resolve(ready);
+      };
+      const cancel = () => finish(false);
+      call.cancelPairedMediaStart = cancel;
+      const timer = setTimeout(() => finish(true), waitMs);
+      timer.unref?.();
+    });
   }
 
   private async safeHangup(channelId: string): Promise<void> {
