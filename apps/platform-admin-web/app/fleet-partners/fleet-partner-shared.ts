@@ -301,18 +301,24 @@ export function normalizeStatementRecord(
   input: unknown,
 ): FleetPartnerStatementRecord {
   const record = asObject(input);
+  const gross = asObject(record.grossEarningBasis);
+  const share = asObject(record.shareAmount);
 
   return {
     statementId: firstString(record, "statementId", "id"),
     fleetPartnerId: firstString(record, "fleetPartnerId"),
     periodMonth: firstString(record, "periodMonth", "period"),
-    currency: asString(record.currency) || undefined,
-    grossAmountMinor: firstNumber(record, "grossAmountMinor", "grossMinor"),
-    partnerShareMinor: firstNumber(
-      record,
-      "partnerShareMinor",
-      "shareAmountMinor",
-    ),
+    currency:
+      asString(share.currency) ||
+      asString(gross.currency) ||
+      asString(record.currency) ||
+      undefined,
+    grossAmountMinor:
+      firstNumber(gross, "amountMinor") ??
+      firstNumber(record, "grossAmountMinor", "grossMinor"),
+    partnerShareMinor:
+      firstNumber(share, "amountMinor") ??
+      firstNumber(record, "partnerShareMinor", "shareAmountMinor"),
     payoutStatus: firstString(record, "payoutStatus", "status") || undefined,
     generatedAt: asString(record.generatedAt) || undefined,
     paidAt: asString(record.paidAt) || undefined,

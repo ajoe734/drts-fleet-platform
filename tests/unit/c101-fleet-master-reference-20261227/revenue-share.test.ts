@@ -4,8 +4,10 @@ import { FleetPartnerService } from "../../../apps/api/src/modules/fleet-partner
 import {
   createRevenueShareRule,
   EMPTY_RULE_FORM,
+  listFleetStatements,
   listRevenueShareRules,
   normalizeRuleRecord,
+  normalizeStatementRecord,
 } from "../../../apps/platform-admin-web/app/fleet-partners/fleet-partner-shared";
 import { ApiClient } from "../../../packages/api-client/src";
 
@@ -26,6 +28,31 @@ it("reads the group's scope from the persisted rule contract", () => {
     ruleId: "blue",
     appliesTo: "driver_group",
     driverGroup: "vm-blue",
+  });
+});
+
+it("distinguishes zero statement amounts from missing values and accepts legacy totals", () => {
+  expect(
+    normalizeStatementRecord({
+      grossEarningBasis: { currency: "TWD", amountMinor: 0 },
+      shareAmount: { currency: "TWD", amountMinor: 0 },
+    }),
+  ).toMatchObject({
+    currency: "TWD",
+    grossAmountMinor: 0,
+    partnerShareMinor: 0,
+  });
+  expect(normalizeStatementRecord({}).partnerShareMinor).toBeUndefined();
+  expect(
+    normalizeStatementRecord({
+      currency: "TWD",
+      grossMinor: 100000,
+      shareAmountMinor: 5000,
+    }),
+  ).toMatchObject({
+    currency: "TWD",
+    grossAmountMinor: 100000,
+    partnerShareMinor: 5000,
   });
 });
 
@@ -88,9 +115,14 @@ it("uses the form's group rule only for matching affiliations on the same fleet"
   }) as unknown as Parameters<typeof createRevenueShareRule>[0];
   const commands: unknown[] = [];
   vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
-    expect(new URL(url).pathname).toBe(
-      `/api/admin/fleet-partners/${fleetPartnerId}/revenue-share-rules`,
-    );
+    const path = new URL(url).pathname;
+    const base = `/api/admin/fleet-partners/${fleetPartnerId}`;
+    if (path === `${base}/statements` && init.method === "GET") {
+      return Response.json(
+        await controller.listAdminFleetPartnerStatements(fleetPartnerId),
+      );
+    }
+    expect(path).toBe(`${base}/revenue-share-rules`);
     if (init.method === "POST") {
       const command = JSON.parse(String(init.body));
       commands.push(command);
@@ -140,6 +172,15 @@ it("uses the form's group rule only for matching affiliations on the same fleet"
       ...baseLine,
       orderId: "order-red",
       metadata: { appliesTo: "all_trips", driverGroupId: "vm-red" },
+    },
+  ]);
+  expect(await listFleetStatements(client, fleetPartnerId)).toMatchObject([
+    {
+      fleetPartnerId,
+      periodMonth: "2026-12",
+      currency: "TWD",
+      grossAmountMinor: 200000,
+      partnerShareMinor: 13500,
     },
   ]);
 
