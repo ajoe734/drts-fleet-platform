@@ -1,0 +1,154 @@
+# VA-B01 來電端與回放檢核
+
+VOICE-E2E-COMPOSE-001-DEV-34 處理即時叫車與防止誤建單。基準為
+`origin/dev` 的 `ace7a47fea8556ec3a9db353ecbf4fd2f9dff872`。
+依[執行計畫 A1](../../../../docs/03-runbooks/voice-e2e-audio-simulation-execution-plan-20261212.md)
+與[驗收 4.1](../../../../docs/04-uat/voice-e2e-audio-simulation-acceptance-20261212.md)，
+保留 #3885、#4072 的原案例、分母和單一入口。此模組只選擇來電音檔。
+`sent` 僅表示已交給 UA。仍須獨立核對實際送達、正式判斷、唯一收據、
+錄音、派遣和清場。這裡不產生業務通過紀錄。
+
+## 接到同一通 COMPOSE
+
+基準的 [runBooking](./drive-call.mjs) 直接播放兩段固定錄音。
+DEV-30/31 在共用入口負責同通告知、DTMF、橋接核對和收據流程。
+DEV-33 的唯讀通話不能當成建單或拒絕的 session。本卡提供可匯入的
+[bookingMaterials](./booking-caller.mjs)，未改上述入口或開啟原生連線。
+
+```js
+const material = await bookingMaterials(current.corpus.manifest);
+const frames = [];
+const ua = createUaCaller({
+  directory,
+  playbackAssets: material.playbackAssets,
+  assetRoot,
+  clock,
+  onFrame: (frame) => frames.push(frame),
+});
+// 在這個 UA 已接聽、完成告知同意與 checkBridge 後才綁定。
+const slot = await modules.readSlot(run, fixture, links.caller);
+const caller = material.bind({
+  ua,
+  frames,
+  directory,
+  callId,
+  channel: links.caller,
+  sessionId: slot.voice_session_id,
+  dbCallId: slot.call_id,
+  clock,
+  signal,
+  run,
+  fixture,
+  modules,
+  readback,
+  observer: current.observer,
+  currentPlayback,
+  intent,
+});
+const row = await caller.reply();
+```
+
+- 一通一個 UA、一個私有目錄和一條從 `calling` 起的即時 frame 陣列。SIP Call-ID、
+  PBX channel、DB call_id、voice_session_id 各有自己的來源。沿用
+  [ua-caller](../scenario/ua-caller.mjs) 的 `played`、`speech_started`、
+  `speech_ended`，以檔案路徑、SHA-256、8 kHz 單聲道及長度核對整段 WAV。
+  一般追問才用 [startListening](../provider/full-booking/caller.mjs) 的辨識結果選分支。
+  多段無法唯一配對或被插話就停止。私有目錄由原通話清場。
+- `currentPlayback()` 每次同步讀取本通最新觀測。提供 `callId`、`sessionId`、
+  `inputEpoch`、`ready`、`busy`、`drained`、`interrupted`。只有告知同意完成後
+  才能以 `phase: "admitted"` 呼叫第一次。之後每次在 Worker 回合完成、
+  UA 收完後呼叫一次，提供 `phase: "completed"`、UA 的 `speechId`、
+  `startedAtMs` 和 `audioSha256`、Worker 完成時間 `atMs` 和 `playbackGeneration`。
+  覆誦另需實際觀測到 present 和 ACK 的 `presentedAtMs`、`armedAtMs`。
+  所有時間都用同一單調毫秒鐘，只有正式到期時間用 UTC。
+  入口需保留有界等待與 AbortSignal，缺資料不能拿計時器或預期腳本補齊。
+- 正式作答時，`currentPlayback().readback` 必須在同一通、同一輪提供下列四欄。
+  在整輪重讀時保持相同，僅留在記憶體。兩路音訊須獨立取得。缺少參考音訊時，
+  辨識結果僅供診斷，即使全文吻合也不能作答。
+  - `playbackId` 取自 Worker 的 `playReadback` 計畫，須與 present 及 DB 的
+    `readback_playback_id` 相同。不可拿 provider response ID 代替。
+  - `scriptSha256` 是該次合成請求實際輸入文字的 UTF-8 SHA-256，
+    須與 API 及 DB 的權威覆誦逐字吻合。不能從預期腳本填入。
+  - `renderedPcmu` 是同次合成結果經 Worker
+    [wavToMuLawCarrierFrames](../../../../apps/voice-media-worker/src/server/native-booking-output.ts)
+    轉出的全部 20 ms 幀，依序串成 Uint8Array。參考
+    [full-booking](../provider/full-booking/runtime.mjs) 的 `live.readback`。
+  - `receivedPcmu` 是該次播放送到 UA 的完整 PCMU Uint8Array。
+    由本通封包擷取取出播放區間內連續、有序的入站 RTP payload，含頭尾靜音。
+    [playbacksOf／heardUpToNow](../faults/isolated/media.mjs) 可協助定位，
+    不能按內容挑出相似幀拼接、補包或只交封包比例。無法唯一對應時停止。
+    來電端只統一 μ-law 的兩種零值，逐位元組核對全段，再按
+    [SpeechDetector](../scenario/ua_caller.py) 的連續三幀起音及尾端靜音規則
+    核對 UA 實際寫出的 WAV。多段語音仍會停在 `incomplete_playback`。
+- `observer.exchanges` 沿用 `observeBookingApi` 的成功 HTTP 交換，核對同 session
+  唯一且有序的 present_confirmation 和 confirmation_readback。
+  `modules.readSlot`、`modules.capturePresentation` 沿用
+  [正式讀回](../provider/full-booking/database.ts)。確認前經 `bookingReadback.beforeAnswer`
+  和再次讀回，核對相同版本、epoch、提案、播放序號及到期時間。辨識或讀回期間
+  若有新語音、換提案、轉接或取消，停止發話。
+- `intent()` 回傳本次合成來電的意向。只有明確 `confirm` 才能選確認。
+  `reject` 用另一通的拒絕素材，`correct` 和其餘不明意向都不得轉同意。
+  此函式不代表 Worker 的回答判定。DEV-31 仍須驗證拒絕與七項零副作用。
+  `blocked` 後結束該輪，不重送。最後一段仍須核對 `played` 並等 `ua.spoken()`。
+- 只有合成測試可傳 `simulateRecognition`。傳入後整通都不呼叫 `ua.play`，
+  僅能得到 `would_play` 或 `blocked`。不可將替身文字當成語意證據。
+
+## 素材和實際缺口
+
+`material.rows` 由 [validateCorpus](../../../fixtures/voice-audio-e2e/validate.mjs)
+及 [compileCase](../scenario/timeline.mjs) 檢查核准的 dev_tuning synthetic_tts。
+`turn_id` 記錄原案關係，不代表可用同一音檔代答。
+
+| 觸發與分支                                                      | 原始關係                           | 基準結果                                               |
+| --------------------------------------------------------------- | ---------------------------------- | ------------------------------------------------------ |
+| request                                                         | utt_b01_01                         | 可用。僅明確要求重述整句時可再播，受 nextTurn 上限約束 |
+| pickup、dropoff、route、entrance、party、timing、contact、needs | utt_b01_01 的追問                  | 缺各別回答                                             |
+| affirm、repeat、pardon                                          | utt_b01_01 後的核對或澄清          | 缺獨立音檔                                             |
+| confirm                                                         | evt_b01_rb → utt_b01_02            | 音檔可用，須另通過完整覆誦檢核                         |
+| correct、unclear                                                | evt_b01_rb → utt_b01_02 的替代回答 | 缺獨立音檔                                             |
+| reject                                                          | 上述替代回答，來源限定 utt_c12_01  | 可用（#4792）。只作 DEV-31 技術反例，不改 VA-C12       |
+
+基準共 16 個分支，其中 13 個為 `missing_branch_audio`。
+[policy.nextTurn](../provider/full-booking/policy.mjs) 只判斷分支，不使用 DEV-4 的句子。
+兩個地圖都用 audio-pickup、audio-dropoff，故另核對
+[COMPOSE 合成地址](./isolated-wiring.mjs) 和提案完整條件。南港軟體園區二期在此地圖
+對應示例市南港區園區街3號。DEV-4 中壢的兩個地址均不相符。
+
+原案 evt_b01_rb 要求預估費率。[handlePrepareBooking](../../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts)
+的即時叫車覆誦目前沒有此欄，即使辨識完全吻合也會擋下確認並回報
+`missing_rate`。合成正例用跳表費率作為完整條件範例。比對只接受本案
+即時、一位、一般計程車、無額外行李或需求及已知地點與計費用語。
+依 [VoiceLocationService](../../../../apps/api/src/modules/geo/voice-location.service.ts)
+分別核對 placeId、normalizedAddress、司機地址和 pickupPlan 的乘客描述與覆誦附註。
+松壽路已在上車地址中，正式覆誦會省略重複的道路附註。下車若帶南港軟體園區二期，
+則依提案核對完整地標或入口文字，含實際的「地標」標籤。拒絕無須同意費率。
+
+## 驗證和證據
+
+```sh
+timeout 120 pnpm --filter @drts/control-plane-auth build
+timeout 120 pnpm --filter @drts/contracts build
+timeout 120 node --test tests/e2e/voice-audio/compose/booking-caller.test.mjs
+```
+
+主機執行正式提案回歸。另在已有 `/usr/bin/espeak-ng` 與 `/usr/bin/ffmpeg` 的
+full-booking 隔離映像內執行同一測試檔，核對輸出包含 `rendered B01 readback`。
+主機沒有這兩個工具時不登錄該案。映像需能唯讀存取同版程式、建置輸出及套件。
+以下三項為 Claude 對候選 `589b23eca67c6b9a740e183e707c6e6ae20e58a5` 的退修。
+
+| 觸發情境                                 | 基準與修正檢核                                                                                                                                                | 邊界                                                                    |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| 有道路或地標時 wrong_booking             | 正式 [book](../../../unit/voice-readback-length-20261224/offline-call.ts) 產生無線索、道路、地標、兩者皆有四種提案。matchesRequest 接受相符附註，拒絕矛盾道路 | Geo 後端與儲存層用記憶體資料                                            |
+| 括號及地標標籤阻擋作答                   | words 與 checkSummary 核對完整句子。四種提案可選 reject，缺費率禁止確認，測試補費率後選 utt_b01_02                                                            | 模擬辨識只驗選檔                                                        |
+| 逐字 ASR 擋下正確覆誦                    | heardReadback 核對真合成聲音與 UA 偵測結果。帶費率正例送出確認，截斷、錯地、替換播放均擋下                                                                    | 離線 espeak-ng、正式 Worker 編碼、合成 RTP 及通話事件、UA play 用記錄器 |
+| 固定兩段無法回答追問                     | 基準 compileCase 只有兩段，nextTurn 可回 party 或 pickup。檢查原檔及轉碼雜湊、不同首問、重述後再追問與缺件原因                                                | 不補錄、不代答                                                          |
+| 短缺、錯地、截斷或過期仍可能送確認       | 舊 runBooking 看封包比例與 ACK。新測試核對整句、地址與條件、同輪提案、播放完成、競態與單次發送                                                                | 合成正反事件                                                            |
+| 以替身判定語意                           | 既有 full-booking 映像內離線辨識實際 request 音檔回放，當作覆誦應拒絕。主機無辨識器時另驗 recognition_error                                                   | 不判定模型語意通過                                                      |
+| same_sha_independent_review_ci_dev_merge | 由原卡 handoff 鎖定 SHA，Claude 獨立審查及 GitHub bus 記錄完整 CI 和合併                                                                                      | 本機結果不涵蓋這些閘門                                                  |
+
+`caller.evidence()` 只輸出固定分支和原因、原案關係、模擬標記、狀態、時間、
+世代與序號，以及通話、channel、session、回程 WAV、PCMU、辨識、權威文字、
+提案、確認、播放與所選素材的 SHA-256。另記完整音訊的 `rendered_sha256`、
+`received_sha256`，與 UA 分段的 `pcmu_sha256` 分開。不得輸出原始 frame、辨識文字、路徑或交換內容。
+本機版本、命令、結束碼、通過／失敗／跳過數及最終 SHA 記於主工作區
+`.local/VOICE-E2E-COMPOSE-001-DEV-34/rework-589b23eca6/`。未執行真 provider、付費、部署、外撥、D2 live 或 D3。

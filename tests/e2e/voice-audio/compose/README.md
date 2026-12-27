@@ -515,6 +515,48 @@ can pass. Do not run the mock bridge as the PBX or issue booking commands from
 the diagnostic. The original `VOICE-E2E-COMPOSE-001` retains the live run and
 hosted receipts. The protected controller calls `run.mjs --d2-preflight` only.
 
+#### DEV-32 read-only evidence for step 1
+
+The DEV-29 diagnostic checked two socket events and the peer's `ok` count.
+The isolated peer actually asks for `request_handoff`. Only the deterministic
+adapter in [provider-stage.mjs](./provider-stage.mjs) converts that request
+to `search_service_knowledge`. The receipt records both names with
+`selection: "deterministic_peer_rewrite"` and `modelSelected: false`.
+This proves no model choice, answer quality, transfer or live smoke credit.
+
+After hanging up and before the separate VA-B01 call,
+[`openCall.diagnose`](./drive-call.mjs) requires all of the following.
+
+- The SIP Call-ID identifies the Stasis caller and bridge. C04's `readSlot`
+  binds that channel to one scoped voice session and CRM call before and
+  after BYE. The API observer's PBX admission must match this channel and
+  session. The inbound leg must end without a queued handoff, confirmation
+  or order. All seven database counters must be zero before releasing caller
+  input and after teardown.
+- [The read-only check](./readonly-observation.mjs) feeds the existing v2
+  collector from the same GAP3 projection that acknowledged the baseline
+  instructions and tool catalogue. Exactly one call and one result must
+  share that socket, call ID and response. The OpenAI projection hashes
+  the connection and response together. The API observer hashes the response
+  alone. The check recomputes each from the trusted response ID.
+- One request and one successful `tool_execution` from
+  [the API observer](../../../../tools/voice-d2-live-provider/api-observer-proxy.mjs)
+  must fall between those frames. The candidate SHA, URL session, trusted
+  context, query arguments, execution reference and actual result tool must
+  agree. The bytes in `function_call_output.output` must hash to the same
+  value as the Worker's JSON serialization of the complete API result.
+  Failed attempts, duplicates and unmatched results invalidate the diagnostic.
+
+In each private `media.json`, compare `events` with `observation`, its
+`admission` and `api` records, and compare `before` with `effects`. Only
+digests of identifiers and results leave the join. The original run-scoped
+SIP hashes remain unchanged. The truncated-return control needs the same
+tool evidence and still fails at `return_truncated`.
+[Offline tests](./readonly-observation.test.mjs) drive the local socket and
+use a loopback HTTP fixture. Run `run-isolated.sh` as above to exercise the
+actual Worker, API and migrated database. Steps 2–10 and the live requirements
+keep their own checks.
+
 #### DEV-29 integration and remaining observations
 
 The base was `6eae77dbf30dc80c0603e4749bed21f33a2cb91e`. A valid request
