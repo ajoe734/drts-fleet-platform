@@ -1,4 +1,11 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+  type MockInstance,
+} from "vitest";
 
 import {
   clearDriverProvisioning,
@@ -148,7 +155,7 @@ describe("a stored completion is settled by what the server reports", () => {
       ...fields,
     }) as unknown as Readback["tasks"][number];
 
-  let fetchSpy: ReturnType<typeof vi.spyOn<typeof globalThis, "fetch">>;
+  let fetchSpy: MockInstance<typeof fetch>;
 
   /** The server completes the trip, but its reply never reaches the phone. */
   async function storeCompletionWithLostReply(taskId = "task-001") {
@@ -279,8 +286,8 @@ describe("a stored completion is settled by what the server reports", () => {
   });
 
   it("settles one saved by an older app version only for the driver signed in now", async () => {
-    const { driverId: _driverId, ...pending } =
-      await storeCompletionWithLostReply();
+    const pending = await storeCompletionWithLostReply();
+    delete pending.driverId;
     mockStore.set("drts.driver.pendingTaskCompletion", JSON.stringify(pending));
     const readback = {
       pending,
