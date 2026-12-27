@@ -2651,8 +2651,10 @@ async function answerCall(channelId, dnis) {
         case "drops its output only when nothing but silence is left":
         case "drops only what it says after its output is over": {
           deaf = true;
-          // Never far ahead of what is played.
-          void say(20_000, 20, 20);
+          // Let one chunk span the caller's 100 ms of leading silence and
+          // first audible frame. Send at playout speed so playedAll() has
+          // only a short tail to drain before the deliberately late flush.
+          void say(20_000, 120, 120);
           await once(source, "flushed");
           const id = speaking;
           speaking = null;
