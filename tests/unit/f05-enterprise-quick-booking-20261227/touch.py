@@ -27,7 +27,7 @@ with tempfile.TemporaryDirectory(prefix='.touch-',dir=base) as d:
     extra=(base/'touch.inc.ts').read_bytes()
     (root/case).write_bytes(original+b'\n'+extra)
     env={k:os.environ[k] for k in ['PATH','HOME','LANG'] if k in os.environ}
-    env.update(CI='1',TMPDIR=d,TEST_ESBUILD=str(repo/'node_modules/.pnpm/esbuild@0.27.7/node_modules/esbuild'),TZ='UTC',NODE_ENV='test',RAYON_NUM_THREADS='1',GOMAXPROCS='1',NO_COLOR='1')
+    env.update(CI='1',TMPDIR=d,TEST_ESBUILD=os.environ['TEST_ESBUILD'],TZ='UTC',NODE_ENV='test',RAYON_NUM_THREADS='1',GOMAXPROCS='1',NO_COLOR='1')
     run=subprocess.run(['node',str(repo/'node_modules/vitest/vitest.mjs'),'run','--no-file-parallelism','--maxWorkers=1','--no-cache','--testTimeout=135000','--reporter=json','--outputFile=out.json',case],cwd=root,env=env,capture_output=True,text=True,timeout=190)
     if (root/'trace').is_file():print((root/'trace').read_text()[-2530:])
     if not (root/'out.json').exists():print((run.stderr+run.stdout)[:370]);sys.exit(2)

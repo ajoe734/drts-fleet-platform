@@ -1,10 +1,12 @@
+/* eslint-disable @typescript-eslint/no-require-imports */
+/* global document, window, location, innerHeight, innerWidth, getComputedStyle, requestAnimationFrame */
 const assert = require('node:assert/strict')
 const {writeFileSync,readFileSync,mkdirSync}=require('node:fs')
 const {resolve}=require('node:path')
 const {createHash}=require('node:crypto')
 const {chromium}=require('@playwright/test')
 const esbuild=require(process.env.TEST_ESBUILD)
-const web=resolve('apps/enterprise-dispatch-web')
+const web=resolve(process.env.F05_WEB_ROOT||'apps/enterprise-dispatch-web')
 const base='https://enterprise.r22.test'
 const digest=x=>createHash('sha256').update(x).digest('hex')
 const evidenceDir=resolve(process.env.F05_EVIDENCE_DIR||'.local/f05-enterprise-quick-booking')

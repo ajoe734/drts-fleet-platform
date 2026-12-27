@@ -1,0 +1,22 @@
+# F05 enterprise home booking entries — reproducible acceptance
+
+Finding: baseline `2dff6029656906f347b1b182418409f889e2d6b8` on the VM, with a synthetic upcoming booking: at 390×844 all three quick links had x=405–580 (0 visible pixels), even after vertical scrolling; Playwright auto-click misleadingly scrolled `body.scrollLeft=213`. All three navigated to `/bookings/new`, yielding `self` without flight. Baseline `browser.cjs` from `.local/release-continuation-20261226/ledger/mobile/` produced these observations (`browser.json`, `assigned.json`, `touch.json`); a fresh archived baseline run of the regression script below exits 1 at the old `/bookings/new` href. No protected/shared booking or live tenant was touched.
+
+| Finding / acceptance | Production path and change | Before → after, VM | Evidence / limitations |
+| --- | --- | --- | --- |
+| 390×844, booked-home inaccessible quick actions; empty home comparison; 768 and desktop | `app/page.tsx` `.ent-home-dashboard`; `app/globals.css` narrow single column with min-width:0 | baseline booked x405–580, 0 visible → booked/empty x35–355, 320 visible; 18 normal clicks and 18 on-screen hit tests across three widths and two states | `.local/f05-enterprise-quick-booking/browser-results.json`; `browser.cjs` uses original pages, layout, form, CSS, synthetic browser session and mocked directory/summary transport; no force-click or horizontal scrolling |
+| delegate/airport were self, no airport flight | quick links in `app/page.tsx` use `entry=self`, `delegate`, `airport`, parsed by existing `bookings/new/page.tsx` / `lib/enterprise-booking-draft.ts` | baseline all self/empty → 18 clicks check URL, checked passenger radio, terminal and flight values (self/false, other/false, other/true) | same browser result; simulated directory and seed preview, not an actual submitted booking |
+| general create, /trip, same booking detail/update/cancel | unchanged existing actions and controllers | initial create button and form review/submit-ready reachable at all widths; 390 touchscreen taps general create, /trip detail, home upcoming, history row, edit and cancel; same booking ID after PUT/reload/cancelled readback | `browser-results.json`, `touch.json` (`touch.py` + `touch.inc.ts`); real tenant and owned-mobility controllers and original SDK/components, isolated in-memory order, simulated price/geo/registry, **not** live API, PG, production identity, or shared dev |
+| `same_sha_independent_review_ci_dev_merge` | task branch candidate | local browser/typecheck/lint complete; hosted CI, independent review and merge **pending** | handoff candidate SHA / PR in status board, not inferred from draft checkpoint |
+
+Run on the VM with installed workspace dependencies and Chromium; check >=20 GiB free and >=3 GiB available RAM before the controller run. `TEST_ESBUILD` is the installed absolute esbuild module directory (from the root pnpm store). Use a committed SHA for the controller test. Run from repository root, with `timeout`:
+
+```sh
+export TEST_ESBUILD=$(realpath /home/lupin/workspace/drts-fleet-platform/node_modules/.pnpm/esbuild@0.27.7/node_modules/esbuild)
+timeout -k 5s 130s node tests/unit/f05-enterprise-quick-booking-20261227/browser.cjs
+timeout -k 35s 300s python3 -B tests/unit/f05-enterprise-quick-booking-20261227/touch.py "$(git rev-parse HEAD)"
+pnpm --filter @drts/enterprise-dispatch-web typecheck
+pnpm exec eslint apps/enterprise-dispatch-web/app/page.tsx tests/unit/f05-enterprise-quick-booking-20261227/browser.cjs --max-warnings=0
+```
+
+`browser.cjs` writes only to `.local/f05-enterprise-quick-booking/` by default (override `F05_EVIDENCE_DIR`); it does not post booking creation or cancellation. `touch.py` checks out only required committed source files into a temporary isolated tree, runs the real Vitest/controller test with Chromium, records anonymized hashes/statuses, and removes the tree. Both close their browsers. Baseline comparison without switching the active worktree: `git archive 2dff6029656906f347b1b182418409f889e2d6b8 apps/enterprise-dispatch-web | tar -xf - -C "$scratch"`, symlink the current app's node_modules into the archived app, then run `F05_WEB_ROOT="$scratch/apps/enterprise-dispatch-web" node tests/unit/f05-enterprise-quick-booking-20261227/browser.cjs` (expected nonzero); remove `$scratch` afterward. Archive only an isolated temporary tree, never reset the active branch.
