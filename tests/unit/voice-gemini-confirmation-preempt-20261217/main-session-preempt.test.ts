@@ -3047,8 +3047,13 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
         JSON.stringify(frame).includes("prepDupPlaying"),
       );
       expect(
-        (dupPlayingResp as { toolResponse?: { functionResponses?: Array<{ response?: { data?: unknown } }> } })
-          ?.toolResponse?.functionResponses?.[0]?.response?.data,
+        (
+          dupPlayingResp as {
+            toolResponse?: {
+              functionResponses?: Array<{ response?: { data?: unknown } }>;
+            };
+          }
+        )?.toolResponse?.functionResponses?.[0]?.response?.data,
       ).toEqual({
         proposal_ref: PROPOSAL_REF,
         readback_instruction:
@@ -3079,8 +3084,13 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
         JSON.stringify(frame).includes("prepDupArmed"),
       );
       expect(
-        (dupArmedResp as { toolResponse?: { functionResponses?: Array<{ response?: { data?: unknown } }> } })
-          ?.toolResponse?.functionResponses?.[0]?.response?.data,
+        (
+          dupArmedResp as {
+            toolResponse?: {
+              functionResponses?: Array<{ response?: { data?: unknown } }>;
+            };
+          }
+        )?.toolResponse?.functionResponses?.[0]?.response?.data,
       ).toEqual({
         proposal_ref: PROPOSAL_REF,
         readback_instruction:
@@ -3127,8 +3137,9 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
             tool: "prepare_booking",
             outcome: "ok",
             data: {
-              proposal_ref:
-                callId.endsWith("prep1") ? PROPOSAL_REF : "prop_second_trip",
+              proposal_ref: callId.endsWith("prep1")
+                ? PROPOSAL_REF
+                : "prop_second_trip",
             },
             correlation_ref: `corr_${callId}`,
           };
@@ -3788,7 +3799,9 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
         // Trigger 2 silent prompts (8s + 5s = 13s).
         await vi.advanceTimersByTimeAsync(8_000);
         await vi.advanceTimersByTimeAsync(5_000);
-        expect(normal.events.filter((e) => e === "call_silent")).toHaveLength(2);
+        expect(normal.events.filter((e) => e === "call_silent")).toHaveLength(
+          2,
+        );
         // Advance 3s into the 5s MODEL_REPLY_WAIT_MS window (2s left before deadline).
         await vi.advanceTimersByTimeAsync(3_000);
 
@@ -3833,7 +3846,9 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
         await vi.advanceTimersByTimeAsync(0);
         await vi.advanceTimersByTimeAsync(8_000);
         await vi.advanceTimersByTimeAsync(5_000);
-        expect(stalled.events.filter((e) => e === "call_silent")).toHaveLength(2);
+        expect(stalled.events.filter((e) => e === "call_silent")).toHaveLength(
+          2,
+        );
         await vi.advanceTimersByTimeAsync(3_000);
         const startedAt = Date.now();
 
@@ -5010,9 +5025,9 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R1 counterexample re
 
       expect(call.readbacks().filter((r) => r === "completed")).toHaveLength(1);
       expect(call.readbacks()).toEqual(["interrupted", "completed"]);
-      expect(
-        call.syntheses.filter((s) => s.text === "系統摘要"),
-      ).toHaveLength(1);
+      expect(call.syntheses.filter((s) => s.text === "系統摘要")).toHaveLength(
+        1,
+      );
 
       const w = (await call.answer())!;
       expect(w).toBeDefined();
@@ -5041,9 +5056,9 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R1 counterexample re
       await call.caller(5_400);
 
       expect(call.readbacks()).toEqual(["interrupted", "completed"]);
-      expect(
-        call.syntheses.filter((s) => s.text === "系統摘要"),
-      ).toHaveLength(1);
+      expect(call.syntheses.filter((s) => s.text === "系統摘要")).toHaveLength(
+        1,
+      );
       const presents = backend.calls.filter(
         (c) => c.toolCall.name === "present_confirmation",
       );
@@ -5633,9 +5648,9 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex R2 counterexample reg
       expect(activeCall.silences(0, until)[0] ?? 0).toBeLessThanOrEqual(23_500);
       expect(activeCall.asterisk.voice.length).toBeGreaterThan(0);
       const firstVoicedAt = activeCall.asterisk.voice[0]![0] - startedAt;
-      expect(
-        activeCall.silences(0, firstVoicedAt)[0] ?? 0,
-      ).toBeLessThanOrEqual(23_500);
+      expect(activeCall.silences(0, firstVoicedAt)[0] ?? 0).toBeLessThanOrEqual(
+        23_500,
+      );
     };
 
     it.each([
@@ -5717,10 +5732,7 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R3 counterexample re
 
   const makeR3BookingApi = (opts?: {
     onPrepare?: (count: number) => Promise<void> | void;
-    onPresent?: (
-      proposalRef: string,
-      count: number,
-    ) => Promise<void> | void;
+    onPresent?: (proposalRef: string, count: number) => Promise<void> | void;
   }) => {
     const backend = fakeApi();
     let prepSeq = 0;
@@ -5813,10 +5825,7 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R3 counterexample re
     recovery: boolean,
     opts?: {
       onPrepare?: (count: number) => Promise<void> | void;
-      onPresent?: (
-        proposalRef: string,
-        count: number,
-      ) => Promise<void> | void;
+      onPresent?: (proposalRef: string, count: number) => Promise<void> | void;
     },
   ) {
     const backend = makeR3BookingApi(opts);
@@ -6523,10 +6532,7 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R4 counterexample re
     recovery: boolean,
     opts?: {
       presentTtlMs?: number;
-      synthesize?: (
-        text: string,
-        count: number,
-      ) => Promise<Uint8Array>;
+      synthesize?: (text: string, count: number) => Promise<Uint8Array>;
       onQuery?: (count: number) => Promise<void> | void;
       onHandoff?: () => Promise<VoiceToolExecutionResult | undefined> | void;
     },
@@ -6618,14 +6624,18 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R4 counterexample re
           confirmWith,
         } = await startR4Call(recovery);
         await prepare(1);
-        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        activeCall.tool("present_confirmation", {
+          proposal_ref: "prop_prep_1",
+        });
         await activeCall.caller(2_500);
         expect(activeCall.readbacks()).toEqual(["completed"]);
 
         await activeCall.caller(8_000);
         expect(activeCall.spoken()).toEqual(["CONFIRMATION_ANSWER_DISCARDED"]);
 
-        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        activeCall.tool("present_confirmation", {
+          proposal_ref: "prop_prep_1",
+        });
         await activeCall.caller(2_500);
         expect(presents()).toEqual(["prop_prep_1"]);
         expect(activeCall.readbacks()).toEqual(["completed"]);
@@ -6656,7 +6666,9 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R4 counterexample re
           confirmWith,
         } = await startR4Call(recovery);
         await prepare(1);
-        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        activeCall.tool("present_confirmation", {
+          proposal_ref: "prop_prep_1",
+        });
         await activeCall.caller(2_500);
         await activeCall.caller(8_000);
         expect(activeCall.spoken()).toEqual(["CONFIRMATION_ANSWER_DISCARDED"]);
@@ -6681,10 +6693,18 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R4 counterexample re
     it.each([false, true])(
       "gates duplicate present(A) and P1 after non-limit unclear answer (recovery=%s)",
       async (recovery) => {
-        const { backend, activeCall, prepare, presents, prepares, confirmWith } =
-          await startR4Call(recovery);
+        const {
+          backend,
+          activeCall,
+          prepare,
+          presents,
+          prepares,
+          confirmWith,
+        } = await startR4Call(recovery);
         await prepare(1);
-        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        activeCall.tool("present_confirmation", {
+          proposal_ref: "prop_prep_1",
+        });
         await activeCall.caller(2_500);
         const w = (await activeCall.answer())!;
         expect(w).toBeDefined();
@@ -6694,7 +6714,9 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R4 counterexample re
         await activeCall.caller(500);
         expect(activeCall.spoken()).toEqual(["CONFIRMATION_ANSWER_DISCARDED"]);
 
-        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        activeCall.tool("present_confirmation", {
+          proposal_ref: "prop_prep_1",
+        });
         await activeCall.caller(2_500);
         await prepare(1);
 
@@ -6720,17 +6742,27 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R4 counterexample re
     it.each([false, true])(
       "preserves legitimate P2 order change after silence reask (recovery=%s)",
       async (recovery) => {
-        const { backend, activeCall, prepare, presents, prepares, confirmWith } =
-          await startR4Call(recovery);
+        const {
+          backend,
+          activeCall,
+          prepare,
+          presents,
+          prepares,
+          confirmWith,
+        } = await startR4Call(recovery);
         await prepare(1);
-        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        activeCall.tool("present_confirmation", {
+          proposal_ref: "prop_prep_1",
+        });
         await activeCall.caller(2_500);
         await activeCall.caller(8_000);
         expect(activeCall.spoken()).toEqual(["CONFIRMATION_ANSWER_DISCARDED"]);
 
         await prepare(2);
         expect(prepares()).toHaveLength(2);
-        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_2" });
+        activeCall.tool("present_confirmation", {
+          proposal_ref: "prop_prep_2",
+        });
         await activeCall.caller(2_500);
         expect(presents()).toEqual(["prop_prep_1", "prop_prep_2"]);
         expect(activeCall.readbacks()).toEqual(["completed", "completed"]);
@@ -6751,7 +6783,9 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R4 counterexample re
       async (recovery) => {
         const { activeCall, prepare, presents } = await startR4Call(recovery);
         await prepare(1);
-        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        activeCall.tool("present_confirmation", {
+          proposal_ref: "prop_prep_1",
+        });
         await activeCall.caller(2_500);
 
         // Model speaks each prompt (just like silence-guard.test.ts:227), so
@@ -6764,14 +6798,18 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R4 counterexample re
           "CONFIRMATION_ANSWER_RETRY_LIMIT",
         ]);
 
-        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        activeCall.tool("present_confirmation", {
+          proposal_ref: "prop_prep_1",
+        });
         await activeCall.caller(2_500);
         expect(presents()).toEqual(["prop_prep_1", "prop_prep_1"]);
         expect(activeCall.readbacks()).toEqual(["completed", "completed"]);
 
         // Once the summary is replayed after the invite, a bare repeat before any
         // new limit invite is gated again.
-        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        activeCall.tool("present_confirmation", {
+          proposal_ref: "prop_prep_1",
+        });
         await activeCall.caller(2_500);
         expect(presents()).toEqual(["prop_prep_1", "prop_prep_1"]);
         expect(activeCall.readbacks()).toEqual(["completed", "completed"]);
@@ -6793,7 +6831,9 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R4 counterexample re
           confirmWith,
         } = await startR4Call(recovery, { presentTtlMs: 6_000 });
         await prepare(1);
-        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        activeCall.tool("present_confirmation", {
+          proposal_ref: "prop_prep_1",
+        });
         await activeCall.caller(2_500);
         expect(activeCall.readbacks()).toEqual(["completed"]);
 
@@ -6813,7 +6853,9 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R4 counterexample re
           "確認摘要正在播放或已播放",
         );
 
-        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_2" });
+        activeCall.tool("present_confirmation", {
+          proposal_ref: "prop_prep_2",
+        });
         await activeCall.caller(2_500);
         expect(presents()).toEqual(["prop_prep_1", "prop_prep_2"]);
         expect(activeCall.readbacks()).toEqual(["completed", "completed"]);
@@ -6826,15 +6868,12 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R4 counterexample re
     it.each([false, true])(
       "allows re-preparing P1 after expiry even before watch fires and rejects stale A evidence (recovery=%s)",
       async (recovery) => {
-        const {
-          backend,
-          activeCall,
-          prepare,
-          prepares,
-          lastToolResponseText,
-        } = await startR4Call(recovery, { presentTtlMs: 6_000 });
+        const { backend, activeCall, prepare, prepares, lastToolResponseText } =
+          await startR4Call(recovery, { presentTtlMs: 6_000 });
         await prepare(1);
-        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        activeCall.tool("present_confirmation", {
+          proposal_ref: "prop_prep_1",
+        });
         await activeCall.caller(2_500);
         await activeCall.caller(4_000);
 
@@ -6912,15 +6951,23 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R4 counterexample re
     it.each([false, true])(
       "survives main unclear and duplicate P1/present(A) calls during retry (recovery=%s)",
       async (recovery) => {
-        const { backend, activeCall, prepare, presents, prepares, confirmWith } =
-          await startStalledFirstSummary(recovery);
+        const {
+          backend,
+          activeCall,
+          prepare,
+          presents,
+          prepares,
+          confirmWith,
+        } = await startStalledFirstSummary(recovery);
 
         activeCall.tool("respond_to_confirmation", {
           proposal_ref: "prop_prep_1",
           decision: "unclear",
         });
         await prepare(1);
-        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        activeCall.tool("present_confirmation", {
+          proposal_ref: "prop_prep_1",
+        });
         await activeCall.caller(8_000);
 
         expect(prepares()).toHaveLength(1);
@@ -7022,9 +7069,9 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R4 counterexample re
       expect(backend.state.mode).toBe("handoff_wait");
       expect(activeCall.asterisk.voice.length).toBeGreaterThan(0);
       const firstVoicedAt = activeCall.asterisk.voice[0]![0] - startedAt;
-      expect(
-        activeCall.silences(0, firstVoicedAt)[0] ?? 0,
-      ).toBeLessThanOrEqual(23_500);
+      expect(activeCall.silences(0, firstVoicedAt)[0] ?? 0).toBeLessThanOrEqual(
+        23_500,
+      );
       const handoffNotice = activeCall.syntheses.find((s) =>
         s.text.startsWith("已為您登記"),
       );
@@ -7310,44 +7357,47 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R5 counterexample re
       "我確認送出。。。",
       "我不確定",
       "我確認送出嗎？",
-    ])("lowers %s to unclear with zero effects after retry", async (transcript) => {
-      const backend = fakeApi();
-      let summaryCount = 0;
-      call = await startCall(backend.api, {
-        synthesize: async (text) => {
-          if (text === "系統摘要" && ++summaryCount === 1) {
-            throw new Error("tts failed");
-          }
-          return speechWav(2_000);
-        },
-      });
-      call.model = "mute";
-      call.present();
-      await call.caller(2_600);
-      const w = (await call.answer())!;
-      expect(w).toBeDefined();
-      call.present();
-      call.tool("respond_to_confirmation", {
-        proposal_ref: GUARD_PROPOSAL,
-        decision: "confirm",
-      });
-      await call.caller(100);
-      call.judge(w, "confirm", transcript);
-      await call.caller(1_000);
+    ])(
+      "lowers %s to unclear with zero effects after retry",
+      async (transcript) => {
+        const backend = fakeApi();
+        let summaryCount = 0;
+        call = await startCall(backend.api, {
+          synthesize: async (text) => {
+            if (text === "系統摘要" && ++summaryCount === 1) {
+              throw new Error("tts failed");
+            }
+            return speechWav(2_000);
+          },
+        });
+        call.model = "mute";
+        call.present();
+        await call.caller(2_600);
+        const w = (await call.answer())!;
+        expect(w).toBeDefined();
+        call.present();
+        call.tool("respond_to_confirmation", {
+          proposal_ref: GUARD_PROPOSAL,
+          decision: "confirm",
+        });
+        await call.caller(100);
+        call.judge(w, "confirm", transcript);
+        await call.caller(1_000);
 
-      expect(backend.state.effects).toBe(0);
-      const responses = backend.calls.filter(
-        (c) => c.toolCall.name === "respond_to_confirmation",
-      );
-      expect(responses.length).toBeGreaterThanOrEqual(1);
-      expect(
-        responses.every(
-          (c) =>
-            c.toolCall.name === "respond_to_confirmation" &&
-            c.toolCall.args.decision === "unclear",
-        ),
-      ).toBe(true);
-    });
+        expect(backend.state.effects).toBe(0);
+        const responses = backend.calls.filter(
+          (c) => c.toolCall.name === "respond_to_confirmation",
+        );
+        expect(responses.length).toBeGreaterThanOrEqual(1);
+        expect(
+          responses.every(
+            (c) =>
+              c.toolCall.name === "respond_to_confirmation" &&
+              c.toolCall.args.decision === "unclear",
+          ),
+        ).toBe(true);
+      },
+    );
 
     it("commits normal period explicit consent once using conf_2 evidence", async () => {
       const backend = fakeApi();
@@ -7391,10 +7441,18 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R5 counterexample re
     it.each([false, true])(
       "plays at most once for same-batch dual present(A) after isolated reject (recovery=%s)",
       async (recovery) => {
-        const { backend, activeCall, prepare, speakTurn, presents, confirmWith } =
-          await startR5Call(recovery);
+        const {
+          backend,
+          activeCall,
+          prepare,
+          speakTurn,
+          presents,
+          confirmWith,
+        } = await startR5Call(recovery);
         await prepare(1);
-        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        activeCall.tool("present_confirmation", {
+          proposal_ref: "prop_prep_1",
+        });
         await activeCall.caller(2_500);
         const w = (await activeCall.answer())!;
         expect(w).toBeDefined();
@@ -7451,7 +7509,9 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R5 counterexample re
             },
           });
         await prepare(1);
-        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        activeCall.tool("present_confirmation", {
+          proposal_ref: "prop_prep_1",
+        });
         await activeCall.caller(2_500);
         await speakTurn();
         activeCall.tool("respond_to_confirmation", {
@@ -7461,9 +7521,13 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R5 counterexample re
         await activeCall.caller(500);
         await speakTurn();
 
-        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        activeCall.tool("present_confirmation", {
+          proposal_ref: "prop_prep_1",
+        });
         await activeCall.caller(800);
-        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        activeCall.tool("present_confirmation", {
+          proposal_ref: "prop_prep_1",
+        });
         await activeCall.caller(5_400);
 
         expect(presents()).toEqual(["prop_prep_1", "prop_prep_1"]);
@@ -7491,7 +7555,9 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R5 counterexample re
           },
         );
         await prepare(1);
-        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        activeCall.tool("present_confirmation", {
+          proposal_ref: "prop_prep_1",
+        });
         await activeCall.caller(2_500);
         const w = (await activeCall.answer())!;
         expect(w).toBeDefined();
@@ -7499,7 +7565,9 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R5 counterexample re
         await activeCall.caller(500);
         await speakTurn();
 
-        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        activeCall.tool("present_confirmation", {
+          proposal_ref: "prop_prep_1",
+        });
         await activeCall.caller(100);
         await speakTurn();
         await activeCall.caller(3_000);
@@ -7552,11 +7620,15 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R5 counterexample re
         const { backend, activeCall, prepare, speakTurn, confirmWith } =
           await startR5Call(recovery, { presentTtlMs: 6_200 });
         await prepare(1);
-        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        activeCall.tool("present_confirmation", {
+          proposal_ref: "prop_prep_1",
+        });
         await activeCall.caller(2_500);
         await speakTurn();
         await prepare(2);
-        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_2" });
+        activeCall.tool("present_confirmation", {
+          proposal_ref: "prop_prep_2",
+        });
         await activeCall.caller(2_500);
         const w = (await activeCall.answer())!;
         expect(w).toBeDefined();
@@ -7591,11 +7663,15 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R5 counterexample re
         const { backend, activeCall, prepare, speakTurn, confirmWith } =
           await startR5Call(recovery, { presentTtlMs: 6_200 });
         await prepare(1);
-        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        activeCall.tool("present_confirmation", {
+          proposal_ref: "prop_prep_1",
+        });
         await activeCall.caller(2_500);
         await speakTurn();
         await prepare(2);
-        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_2" });
+        activeCall.tool("present_confirmation", {
+          proposal_ref: "prop_prep_2",
+        });
         await activeCall.caller(2_500);
         const w = (await activeCall.answer())!;
         expect(w).toBeDefined();
@@ -7621,11 +7697,15 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R5 counterexample re
         const { backend, activeCall, prepare, speakTurn, confirmWith } =
           await startR5Call(recovery, { presentTtlMs: 6_200 });
         await prepare(1);
-        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        activeCall.tool("present_confirmation", {
+          proposal_ref: "prop_prep_1",
+        });
         await activeCall.caller(2_500);
         await speakTurn();
         await prepare(2);
-        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_2" });
+        activeCall.tool("present_confirmation", {
+          proposal_ref: "prop_prep_2",
+        });
         await activeCall.caller(2_500);
         const w = (await activeCall.answer())!;
         expect(w).toBeDefined();
@@ -7660,10 +7740,18 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R5 counterexample re
     ])(
       "handles interleaved batch [$order] after content change without clearing valid B (recovery=$recovery)",
       async ({ order, recovery }) => {
-        const { backend, activeCall, prepare, speakTurn, presents, confirmWith } =
-          await startR5Call(recovery, { presentTtlMs: 6_200 });
+        const {
+          backend,
+          activeCall,
+          prepare,
+          speakTurn,
+          presents,
+          confirmWith,
+        } = await startR5Call(recovery, { presentTtlMs: 6_200 });
         await prepare(1);
-        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        activeCall.tool("present_confirmation", {
+          proposal_ref: "prop_prep_1",
+        });
         await activeCall.caller(2_500);
         await speakTurn();
         await prepare(2);
@@ -7776,9 +7864,9 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R5 counterexample re
         expect(activeCall.asterisk.voice.length).toBeGreaterThan(0);
         const firstVoicedAt = activeCall.asterisk.voice[0]![0] - startedAt;
         expect(firstVoicedAt).toBeLessThanOrEqual(23_500);
-        expect(activeCall.silences(0, firstVoicedAt)[0] ?? 0).toBeLessThanOrEqual(
-          23_500,
-        );
+        expect(
+          activeCall.silences(0, firstVoicedAt)[0] ?? 0,
+        ).toBeLessThanOrEqual(23_500);
 
         const w = (await activeCall.answer())!;
         expect(w).toBeDefined();
@@ -8000,9 +8088,9 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R6 counterexample re
         await activeCall.caller(500);
         await activeCall.caller(300, 2_000);
         await activeCall.caller(6_000);
-        expect(
-          activeCall.readbacks().every((r) => r === "interrupted"),
-        ).toBe(true);
+        expect(activeCall.readbacks().every((r) => r === "interrupted")).toBe(
+          true,
+        );
         expect(backend.state.effects).toBe(0);
         expect(backend.state.confirmations.has("conf_2")).toBe(false);
       });
@@ -8028,7 +8116,9 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R6 counterexample re
           await activeCall.caller(12_000);
           if (expectHold) {
             expect(
-              activeCall.syntheses.some((entry) => entry.text.includes("請稍候")),
+              activeCall.syntheses.some((entry) =>
+                entry.text.includes("請稍候"),
+              ),
             ).toBe(true);
           }
           await assertCommittedOnceWithConf2(backend, activeCall, startedAt);
@@ -8050,9 +8140,9 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R6 counterexample re
         await activeCall.caller(2_000);
         await activeCall.caller(300, 2_000);
         await activeCall.caller(10_000);
-        expect(
-          activeCall.readbacks().every((r) => r === "interrupted"),
-        ).toBe(true);
+        expect(activeCall.readbacks().every((r) => r === "interrupted")).toBe(
+          true,
+        );
         expect(backend.state.effects).toBe(0);
         expect(backend.state.confirmations.has("conf_2")).toBe(false);
       });
@@ -8261,7 +8351,9 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R6 counterexample re
                 data: {
                   decision_status: "rejected",
                   proposal_ref: NEW_REF,
-                  confirmation_id: [...backend.state.confirmations.keys()].at(-1),
+                  confirmation_id: [...backend.state.confirmations.keys()].at(
+                    -1,
+                  ),
                   operation_ref: "op_new",
                   cancellation_operation_ref: "op_cancel",
                   original_booking_ref: "original",
@@ -8391,9 +8483,9 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R6 counterexample re
           c.toolCall.name === "respond_to_confirmation" &&
           c.toolCall.args.decision === "confirm",
       );
-      expect(confirms.at(-1)?.context.confirmationUtterance?.confirmationId).toBe(
-        "conf_2",
-      );
+      expect(
+        confirms.at(-1)?.context.confirmationUtterance?.confirmationId,
+      ).toBe("conf_2");
     });
 
     it("2b: deduplicates staggered present(A) while first A reply is delayed 1000ms", async () => {
@@ -8425,9 +8517,9 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R6 counterexample re
           c.toolCall.name === "respond_to_confirmation" &&
           c.toolCall.args.decision === "confirm",
       );
-      expect(confirms.at(-1)?.context.confirmationUtterance?.confirmationId).toBe(
-        "conf_2",
-      );
+      expect(
+        confirms.at(-1)?.context.confirmationUtterance?.confirmationId,
+      ).toBe("conf_2");
     });
 
     it("2c: caller barge-in during delayed first present(A) cancels A readback cleanly", async () => {
@@ -8512,9 +8604,9 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R6 counterexample re
       judgeRef(wC, "confirm", OTHER_REF, "我確認送出。");
       await activeCall.caller(1_000);
 
-      expect(presents().filter((r) => r === NEW_REF).length).toBeLessThanOrEqual(
-        2,
-      );
+      expect(
+        presents().filter((r) => r === NEW_REF).length,
+      ).toBeLessThanOrEqual(2);
       expect(presents()).toContain(OTHER_REF);
       expect(backend.state.effects).toBe(2);
       const confirms = backend.calls.filter(
@@ -8522,9 +8614,9 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R6 counterexample re
           c.toolCall.name === "respond_to_confirmation" &&
           c.toolCall.args.decision === "confirm",
       );
-      expect(confirms.at(-1)?.context.confirmationUtterance?.confirmationId).toBe(
-        "conf_3",
-      );
+      expect(
+        confirms.at(-1)?.context.confirmationUtterance?.confirmationId,
+      ).toBe("conf_3");
     });
 
     it("2e: controls - single present(A) works and true superseding on same task_ref invalidates old A", async () => {
@@ -8574,9 +8666,9 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R6 counterexample re
           c.toolCall.name === "respond_to_confirmation" &&
           c.toolCall.args.decision === "confirm",
       );
-      expect(confirms.at(-1)?.context.confirmationUtterance?.confirmationId).toBe(
-        "conf_2",
-      );
+      expect(
+        confirms.at(-1)?.context.confirmationUtterance?.confirmationId,
+      ).toBe("conf_2");
     });
   });
 });
@@ -9115,14 +9207,20 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R7 counterexample re
       });
 
       it("2c-1 (control): allows re-presenting A after normal reject settles and caller speaks again", async () => {
-        const { backend, activeCall, prepare, speakTurn, presents, confirmWith } =
-          await startR7Call(recovery, {
-            onRespond: async (decision) => {
-              if (decision === "reject") {
-                await new Promise((resolve) => setTimeout(resolve, 1_000));
-              }
-            },
-          });
+        const {
+          backend,
+          activeCall,
+          prepare,
+          speakTurn,
+          presents,
+          confirmWith,
+        } = await startR7Call(recovery, {
+          onRespond: async (decision) => {
+            if (decision === "reject") {
+              await new Promise((resolve) => setTimeout(resolve, 1_000));
+            }
+          },
+        });
         await prepare(1);
         activeCall.present();
         await activeCall.caller(2_500);
@@ -9153,14 +9251,20 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R7 counterexample re
       });
 
       it("2c-2 (control): defers identical prepare_booking during in-flight reject(A) and creates prop_prep_2", async () => {
-        const { backend, activeCall, prepare, speakTurn, presents, confirmWith } =
-          await startR7Call(recovery, {
-            onRespond: async (decision) => {
-              if (decision === "reject") {
-                await new Promise((resolve) => setTimeout(resolve, 1_000));
-              }
-            },
-          });
+        const {
+          backend,
+          activeCall,
+          prepare,
+          speakTurn,
+          presents,
+          confirmWith,
+        } = await startR7Call(recovery, {
+          onRespond: async (decision) => {
+            if (decision === "reject") {
+              await new Promise((resolve) => setTimeout(resolve, 1_000));
+            }
+          },
+        });
         await prepare(1);
         activeCall.present();
         await activeCall.caller(2_500);
@@ -9205,13 +9309,17 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R7 counterexample re
         );
         await prepare(1, "task_1");
         await prepare(2, "task_2");
-        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        activeCall.tool("present_confirmation", {
+          proposal_ref: "prop_prep_1",
+        });
         await activeCall.caller(2_500);
         const w = (await activeCall.answer())!;
         expect(w).toBeDefined();
         activeCall.judge(w, "reject", "不要");
         await activeCall.caller(100);
-        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_2" });
+        activeCall.tool("present_confirmation", {
+          proposal_ref: "prop_prep_2",
+        });
         await activeCall.caller(4_000);
 
         expect(presents()).toEqual(["prop_prep_1", "prop_prep_2"]);
@@ -9274,6 +9382,44 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R7 counterexample re
         expect(confirms).toHaveLength(1);
         expect(confirms[0]?.context.confirmationUtterance?.confirmationId).toBe(
           "conf_1",
+        );
+      });
+
+      it("R8-1: a present(B) resent behind a queued reject(B) does not re-arm B", async () => {
+        const { backend, activeCall, prepare, presents } =
+          await startR7Call(recovery);
+        await prepare(1, "task_1");
+        activeCall.tool("prepare_booking", {
+          task_ref: "task_2",
+          pickup_location_ref: "loc-3",
+          dropoff_location_ref: "loc-4",
+          timing: { mode: "on_demand" },
+          passenger_count: 2,
+        });
+        await activeCall.caller(200);
+        activeCall.tool("present_confirmation", {
+          proposal_ref: "prop_prep_1",
+        });
+        await activeCall.caller(500);
+        activeCall.tool("respond_to_confirmation", {
+          proposal_ref: "prop_prep_1",
+          decision: "reject",
+        });
+        activeCall.tool("present_confirmation", {
+          proposal_ref: "prop_prep_2",
+        });
+        activeCall.tool("respond_to_confirmation", {
+          proposal_ref: "prop_prep_2",
+          decision: "reject",
+        });
+        activeCall.tool("present_confirmation", {
+          proposal_ref: "prop_prep_2",
+        });
+        await activeCall.caller(6_500);
+
+        expect(presents()).toEqual(["prop_prep_1", "prop_prep_2"]);
+        expect([...backend.state.confirmations.values()]).not.toContain(
+          "awaiting_answer",
         );
       });
 
