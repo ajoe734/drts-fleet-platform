@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
 import { Socket } from "node:net";
 import { after, mock, test } from "node:test";
+import { resolve } from "node:path";
 import { loadCaseMap } from "../case-map/case-map.mjs";
 import {
   plannedProviderSessionsForCase,
@@ -24,6 +26,7 @@ import {
   providerProtocolLimitForCase,
   sipBudgetSpecSha256,
   summarizeSipSmoke,
+  syntheticSipBoundContractForCase,
   workerMinimumFloorForCase,
 } from "./sip-budget.mjs";
 
@@ -389,6 +392,21 @@ test("OpenAI R05 plus R03 plus independent readonly probe requires 9 sessions an
 });
 
 test("SIP_BUDGET_SPEC pins limits, runtime bounds, protocol limits, and marks ARI loopback and DEV-5 non-transferable", () => {
+  assert.equal(SIP_BUDGET_SPEC.version, 3);
+  assert.equal(SIP_BUDGET_SPEC.specId, "voice-sip-budget-v3");
+  assert.match(SIP_BUDGET_SPEC.audioManifestSha256, /^[a-f0-9]{64}$/u);
+  assert.deepEqual(SIP_BUDGET_SPEC.computeEnvelopeFloors, {
+    jobMaxSeconds: 900,
+    jobVcpu: 1,
+    jobMemoryGib: 1,
+  });
+  assert.deepEqual(SIP_BUDGET_SPEC.sessionDurationFloors, {
+    standardSeconds: 60,
+    vaR06ConversationSeconds: 120,
+    vaR06ReconnectSeconds: 120,
+    confirmationOrTranscriptionSeconds: 60,
+    recordingConsentSeconds: 60,
+  });
   assert.match(sipBudgetSpecSha256, /^[a-f0-9]{64}$/u);
   assert.equal(SIP_BUDGET_SPEC.perRunCapUsdMicros, 5_000_000);
   assert.equal(SIP_BUDGET_SPEC.totalCapUsdMicros, 20_000_000);
@@ -456,6 +474,111 @@ test("SIP_BUDGET_SPEC pins limits, runtime bounds, protocol limits, and marks AR
       .transferableToSip,
     false,
   );
+});
+
+test("syntheticSipBoundContractForCase anchors repo files, manifest clips, and excludes unsupported cases", () => {
+  const repoRoot = resolve(import.meta.dirname, "../../../..");
+  const audioManifest = JSON.parse(
+    readFileSync(
+      resolve(repoRoot, "tests/fixtures/voice-audio-e2e/manifest.json"),
+      "utf8",
+    ),
+  );
+  const manifestClips = new Map();
+  for (const utt of audioManifest.utterances) {
+    manifestClips.set(`${utt.case_id}:${utt.turn_id}`, {
+      sha256: utt.transcoded.sha256,
+      durationMs: utt.transcoded.duration_ms,
+      location: utt.transcoded.location,
+    });
+  }
+
+  const { cases } = loadCaseMap();
+  const expectedSupported = {
+    gemini_live: new Set([
+      "VA-B01",
+      "VA-R03",
+      "VA-R06",
+      "VA-A02",
+      "VA-A04",
+      "VA-A05",
+    ]),
+    openai_realtime: new Set([
+      "VA-B01",
+      "VA-R03",
+      "VA-R06",
+      "VA-R05",
+      "VA-R01",
+      "VA-A02",
+      "VA-A04",
+      "VA-A05",
+    ]),
+  };
+
+  for (const provider of providers) {
+    let supportedCount = 0;
+    for (const row of cases) {
+      const contract = syntheticSipBoundContractForCase(row.case_id, provider);
+      if (expectedSupported[provider].has(row.case_id)) {
+        assert.ok(contract, `${provider} ${row.case_id} should have contract`);
+        assert.equal(Object.isFrozen(contract), true);
+        supportedCount++;
+        const floor = workerMinimumFloorForCase(row.case_id, provider);
+        assert.equal(floor.spokenConsentBoundedInWorker, false);
+        assert.equal(
+          floor.minReconnectDurationSeconds,
+          row.case_id === "VA-R06" ? 120 : 60,
+        );
+        assert.equal(floor.minConfirmationOrTranscriptionDurationSeconds, 60);
+        assert.equal(floor.minRecordingConsentDurationSeconds, 60);
+        for (const ref of contract.requiredEvidenceRefs) {
+          if (ref.startsWith("repo:")) {
+            const relPath = ref.slice("repo:".length).split("#")[0];
+            assert.equal(
+              existsSync(resolve(repoRoot, relPath)),
+              true,
+              `missing repo anchor: ${relPath}`,
+            );
+          }
+        }
+        for (const clip of contract.requiredAudioClips) {
+          const expected = manifestClips.get(`${row.case_id}:${clip.turnId}`);
+          assert.ok(expected, `missing manifest clip ${clip.turnId}`);
+          assert.equal(clip.sha256, expected.sha256);
+          assert.equal(clip.durationMs, expected.durationMs);
+          assert.equal(clip.location, expected.location);
+        }
+      } else {
+        assert.equal(
+          contract,
+          null,
+          `${provider} ${row.case_id} must NOT have synthetic bound contract`,
+        );
+      }
+    }
+    assert.equal(supportedCount, expectedSupported[provider].size);
+    for (const id of [
+      "VA-A01",
+      "VA-B06",
+      "VA-C07",
+      "VA-G08",
+      "VA-G11",
+      "VA-R04",
+    ]) {
+      assert.equal(syntheticSipBoundContractForCase(id, provider), null);
+    }
+  }
+
+  const b01Floor = workerMinimumFloorForCase("VA-B01", "gemini_live");
+  assert.deepEqual(
+    b01Floor.requiredAudioClips.map((c) => [c.turnId, c.durationMs]),
+    [
+      ["utt_b01_01", 12220],
+      ["utt_b01_02", 1660],
+    ],
+  );
+  assert.equal(syntheticSipBoundContractForCase("VA-R01", "gemini_live"), null);
+  assert.equal(syntheticSipBoundContractForCase("VA-R05", "gemini_live"), null);
 });
 
 test("a provider name outside the pinned profiles never selects the fallback tariff", () => {

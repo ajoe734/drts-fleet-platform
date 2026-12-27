@@ -87,6 +87,259 @@ const cases86 = JSON.parse(
 );
 const rawSpecById = new Map(cases86.cases.map((row) => [row.case_id, row]));
 
+const rawAudioManifestBytes = readFileSync(
+  new URL("../../../fixtures/voice-audio-e2e/manifest.json", import.meta.url),
+);
+const audioManifestSha256 = digestBytes(rawAudioManifestBytes);
+const audioManifest = JSON.parse(rawAudioManifestBytes.toString("utf8"));
+const audioClipsByCase = new Map();
+for (const utterance of audioManifest.utterances ?? []) {
+  const transcoded = utterance?.transcoded;
+  if (!utterance?.case_id || !utterance?.turn_id || !transcoded) continue;
+  let byTurn = audioClipsByCase.get(utterance.case_id);
+  if (!byTurn) {
+    byTurn = new Map();
+    audioClipsByCase.set(utterance.case_id, byTurn);
+  }
+  byTurn.set(utterance.turn_id, {
+    turnId: utterance.turn_id,
+    sha256: transcoded.sha256,
+    durationMs: transcoded.duration_ms,
+    location: transcoded.location,
+  });
+}
+
+function clipSpec(caseId, turnId) {
+  const clip = audioClipsByCase.get(caseId)?.get(turnId);
+  if (!clip) {
+    throw new Error(`missing_audio_manifest_clip:${caseId}:${turnId}`);
+  }
+  return { ...clip };
+}
+
+const STANDARD_ROLES_READONLY = (extra = {}) => ({
+  conversation: {
+    min: 1,
+    max: 1,
+    minDurationSeconds: EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
+  },
+  reconnect: {
+    min: 0,
+    max: 2,
+    minDurationSeconds: EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
+  },
+  confirmation_or_transcription: {
+    min: 0,
+    max: 0,
+    minDurationSeconds: EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
+  },
+  recording_consent: {
+    min: 0,
+    max: 0,
+    minDurationSeconds: EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
+    allowedModes: ["disabled_or_dtmf_only"],
+  },
+  ...extra,
+});
+
+const b01Clip1 = clipSpec("VA-B01", "utt_b01_01");
+const b01Clip2 = clipSpec("VA-B01", "utt_b01_02");
+const r05Clip1 = clipSpec("VA-R05", "utt_r05_01");
+
+// Authoritative per-case / per-provider synthetic bound contracts backed by
+// verified repository interfaces or pinned execution policies. Cases without
+// an entry here (including VA-A01, VA-B06, VA-C07/G08/G11, Gemini VA-R01/R05,
+// and all 65 missing_session_plan cases) can never obtain ok=true from
+// preflightSipBudget, even if a caller declares verified_hard_bound and
+// supplies a self-consistent bindingReceipt.
+const SIP_CASE_BOUND_CONTRACTS = deepFreeze({
+  "VA-B01": {
+    allowedProviders: ["gemini_live", "openai_realtime"],
+    interfaceAnchor: "tests/e2e/voice-audio/compose/drive-call.mjs#runBooking",
+    roles: {
+      conversation: {
+        min: 1,
+        max: 1,
+        minDurationSeconds: EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
+      },
+      reconnect: {
+        min: 0,
+        max: 2,
+        minDurationSeconds: EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
+      },
+      confirmation_or_transcription: {
+        min: 1,
+        max: 4,
+        minDurationSeconds: EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
+      },
+      recording_consent: {
+        min: 0,
+        max: 0,
+        minDurationSeconds: EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
+        allowedModes: ["disabled_or_dtmf_only"],
+      },
+    },
+    requiredAudioClips: [
+      { role: "conversation", ...b01Clip1 },
+      { role: "confirmation_or_transcription", ...b01Clip2 },
+    ],
+    requiresGeoQuota: true,
+    requiresSingleBookingReceipt: { createdAtStep: 2, reusedAtSteps: [3] },
+    requiredEvidenceRefs: [
+      "repo:tests/e2e/voice-audio/compose/drive-call.mjs#runBooking",
+      `audio:VA-B01:utt_b01_01:${b01Clip1.sha256}`,
+      `audio:VA-B01:utt_b01_02:${b01Clip2.sha256}`,
+      "repo:apps/voice-media-worker/src/server/native-provider-recovery.ts#BACKOFF_MS",
+      "repo:apps/voice-media-worker/src/server/native-voice-route.ts#MAX_CONFIRMATION_FAILURES",
+      "repo:apps/voice-media-worker/src/server/pbx-recording-consent.ts#disabled_or_dtmf_only",
+    ],
+  },
+  "VA-R03": {
+    allowedProviders: ["gemini_live", "openai_realtime"],
+    interfaceAnchor:
+      "tools/voice-d2-live-provider/same-turn-results.mjs#evaluateSameTurnResults",
+    roles: STANDARD_ROLES_READONLY(),
+    requiredAudioClips: [],
+    requiresGeoQuota: false,
+    exactReadonlyTools: ["get_booking", "search_service_knowledge"],
+    requiredEvidenceRefs: [
+      "repo:tools/voice-d2-live-provider/budget-and-privacy.mjs#plannedProviderSessionDurationsForCase:VA-R03",
+      "repo:tools/voice-d2-live-provider/same-turn-results.mjs#evaluateSameTurnResults",
+      `fixture:cases-86.json#VA-R03:${fixtureSha256}`,
+    ],
+  },
+  "VA-R06": {
+    allowedProviders: ["gemini_live", "openai_realtime"],
+    interfaceAnchor: "tools/voice-d2-live-provider/job-runner.mjs#VA-R06",
+    roles: {
+      conversation: {
+        min: 1,
+        max: 1,
+        minDurationSeconds:
+          EXECUTION_ENVELOPE.vaR06ConversationSessionMaxSeconds,
+      },
+      reconnect: {
+        min: 1,
+        max: 2,
+        minDurationSeconds:
+          EXECUTION_ENVELOPE.vaR06ConversationSessionMaxSeconds,
+      },
+      confirmation_or_transcription: {
+        min: 3,
+        max: 4,
+        minDurationSeconds: EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
+      },
+      recording_consent: {
+        min: 0,
+        max: 0,
+        minDurationSeconds: EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
+        allowedModes: ["disabled_or_dtmf_only"],
+      },
+    },
+    requiredAudioClips: [],
+    requiresGeoQuota: false,
+    requiredEvidenceRefs: [
+      "repo:tools/voice-d2-live-provider/budget-and-privacy.mjs#plannedProviderSessionDurationsForCase:VA-R06",
+      "repo:tools/voice-d2-live-provider/job-runner.mjs#VA-R06",
+      `fixture:cases-86.json#VA-R06:${fixtureSha256}`,
+    ],
+  },
+  "VA-R05": {
+    allowedProviders: ["openai_realtime"],
+    interfaceAnchor:
+      "tools/voice-d2-live-provider/r05-pending-fixture.mjs#checkR05Readiness",
+    roles: {
+      conversation: {
+        min: 1,
+        max: 1,
+        minDurationSeconds: EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
+      },
+      reconnect: {
+        min: 1,
+        max: 2,
+        minDurationSeconds: EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
+      },
+      confirmation_or_transcription: {
+        min: 5,
+        max: 5,
+        minDurationSeconds: EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
+      },
+      recording_consent: {
+        min: 0,
+        max: 0,
+        minDurationSeconds: EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
+        allowedModes: ["disabled_or_dtmf_only"],
+      },
+    },
+    requiredAudioClips: [{ role: "conversation", ...r05Clip1 }],
+    requiresGeoQuota: false,
+    requiredEvidenceRefs: [
+      "repo:tools/voice-d2-live-provider/budget-and-privacy.mjs#plannedProviderSessionDurationsForCase:VA-R05:openai_realtime",
+      "repo:tools/voice-d2-live-provider/r05-pending-fixture.mjs#checkR05Readiness",
+      `audio:VA-R05:utt_r05_01:${r05Clip1.sha256}`,
+    ],
+  },
+  "VA-R01": {
+    allowedProviders: ["openai_realtime"],
+    interfaceAnchor:
+      "tools/voice-d2-live-provider/scenario-evaluator.mjs#VA-R01",
+    roles: STANDARD_ROLES_READONLY(),
+    requiredAudioClips: [],
+    requiresGeoQuota: false,
+    requiredEvidenceRefs: [
+      "repo:tools/voice-d2-live-provider/budget-and-privacy.mjs#plannedProviderSessionDurationsForCase:VA-R01:openai_realtime",
+      "repo:tools/voice-d2-live-provider/scenario-evaluator.mjs#VA-R01",
+    ],
+  },
+  "VA-A02": {
+    allowedProviders: ["gemini_live", "openai_realtime"],
+    interfaceAnchor:
+      "tools/voice-d2-live-provider/scenario-evaluator.mjs#VA-A02",
+    roles: STANDARD_ROLES_READONLY(),
+    requiredAudioClips: [],
+    requiresGeoQuota: false,
+    requiredEvidenceRefs: [
+      "repo:tools/voice-d2-live-provider/budget-and-privacy.mjs#plannedProviderSessionDurationsForCase:VA-A02",
+      "repo:tools/voice-d2-live-provider/scenario-evaluator.mjs#VA-A02",
+    ],
+  },
+  "VA-A04": {
+    allowedProviders: ["gemini_live", "openai_realtime"],
+    interfaceAnchor:
+      "tools/voice-d2-live-provider/scenario-evaluator.mjs#VA-A04",
+    roles: STANDARD_ROLES_READONLY(),
+    requiredAudioClips: [],
+    requiresGeoQuota: false,
+    requiredEvidenceRefs: [
+      "repo:tools/voice-d2-live-provider/budget-and-privacy.mjs#plannedProviderSessionDurationsForCase:VA-A04",
+      "repo:tools/voice-d2-live-provider/scenario-evaluator.mjs#VA-A04",
+    ],
+  },
+  "VA-A05": {
+    allowedProviders: ["gemini_live", "openai_realtime"],
+    interfaceAnchor:
+      "tools/voice-d2-live-provider/scenario-evaluator.mjs#VA-A05",
+    roles: STANDARD_ROLES_READONLY(),
+    requiredAudioClips: [],
+    requiresGeoQuota: false,
+    requiredEvidenceRefs: [
+      "repo:tools/voice-d2-live-provider/budget-and-privacy.mjs#plannedProviderSessionDurationsForCase:VA-A05",
+      "repo:tools/voice-d2-live-provider/scenario-evaluator.mjs#VA-A05",
+    ],
+  },
+});
+
+export function syntheticSipBoundContractForCase(caseId, provider) {
+  if (
+    !providers.has(provider) ||
+    !Object.hasOwn(SIP_CASE_BOUND_CONTRACTS, caseId)
+  ) {
+    return null;
+  }
+  const contract = SIP_CASE_BOUND_CONTRACTS[caseId];
+  return contract.allowedProviders.includes(provider) ? contract : null;
+}
+
 const caseMap = loadCaseMap();
 const catalogue = caseMap.cases;
 const smokePlan = buildSmokePlan(caseMap);
@@ -164,14 +417,24 @@ export function workerMinimumFloorForCase(caseId, provider) {
   }
 
   const requiresDualReadonlyTools = caseId === "VA-R03";
+  const contract = syntheticSipBoundContractForCase(caseId, provider);
   return {
     minConversationSessions,
     minReconnectSessions,
     maxWorkerReconnects: 2,
     minConfirmationOrTranscriptionSessions,
     minConversationDurationSeconds,
+    minReconnectDurationSeconds:
+      caseId === "VA-R06"
+        ? EXECUTION_ENVELOPE.vaR06ConversationSessionMaxSeconds
+        : EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
+    minConfirmationOrTranscriptionDurationSeconds:
+      EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
+    minRecordingConsentDurationSeconds:
+      EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
     dtmfOrDisabledConsentSessions: 0,
     minSpokenConsentSessions: 2,
+    spokenConsentBoundedInWorker: false,
     requiresGeoQuota: Boolean(row.prerequisites.geo),
     requiresPreparedQuota: PREPARED_CASE_IDS.includes(caseId),
     requiresDualReadonlyTools,
@@ -180,15 +443,19 @@ export function workerMinimumFloorForCase(caseId, provider) {
       : null,
     separateFromL02Probe: requiresDualReadonlyTools,
     singleBookingReceiptSteps: caseId === "VA-B01" ? [2, 3] : null,
+    requiredAudioClips: contract
+      ? contract.requiredAudioClips.map((clip) => ({ ...clip }))
+      : [],
   };
 }
 
 export const SIP_BUDGET_SPEC = deepFreeze({
-  version: 2,
-  specId: "voice-sip-budget-v2",
+  version: 3,
+  specId: "voice-sip-budget-v3",
   taskId: SIP_BUDGET_TASK_ID,
   pricingVersion: CONSERVATIVE_PRICING_SCHEDULE.pricing_version,
   pricingSha256,
+  audioManifestSha256,
   pricedJobRegion: PRICED_JOB_REGION,
   pinnedProfiles: PINNED_PRICED_PROFILES.map((profile) => ({ ...profile })),
   perRunCapUsdMicros: PER_RUN_CAP_USD_MICROS,
@@ -197,6 +464,23 @@ export const SIP_BUDGET_SPEC = deepFreeze({
   taskTimeoutSeconds: EXECUTION_ENVELOPE.taskTimeoutSeconds,
   jobVcpu: 1,
   jobMemoryGib: 1,
+  computeEnvelopeFloors: {
+    jobMaxSeconds: EXECUTION_ENVELOPE.taskTimeoutSeconds,
+    jobVcpu: 1,
+    jobMemoryGib: 1,
+  },
+  sessionDurationFloors: {
+    standardSeconds: EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
+    vaR06ConversationSeconds:
+      EXECUTION_ENVELOPE.vaR06ConversationSessionMaxSeconds,
+    vaR06ReconnectSeconds:
+      EXECUTION_ENVELOPE.vaR06ConversationSessionMaxSeconds,
+    confirmationOrTranscriptionSeconds:
+      EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
+    recordingConsentSeconds:
+      EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
+  },
+  supportedSyntheticCaseContracts: SIP_CASE_BOUND_CONTRACTS,
   perCaseProviderSessionMaxSeconds:
     EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
   vaR06ConversationSessionMaxSeconds:
@@ -757,6 +1041,27 @@ const bookingReceiptReuseShape = shape({
   step3AdditionalUsdMicros: nat,
 });
 
+const sessionAudioClipShape = shape({
+  turnId: nonEmptyString,
+  sha256: hash,
+  durationMs: positive,
+});
+
+const sessionPlanEntryShape = shape(
+  {
+    role: oneOf(
+      "conversation",
+      "reconnect",
+      "confirmation_or_transcription",
+      "recording_consent",
+    ),
+    durationSeconds: integer(1, 180),
+  },
+  {
+    audioClips: list(sessionAudioClipShape, 0, 8),
+  },
+);
+
 const sipCasePlanShape = shape(
   {
     caseId: caseIdValidator,
@@ -768,6 +1073,7 @@ const sipCasePlanShape = shape(
     recordingConsentMode: oneOf("disabled_or_dtmf_only", "spoken_bounded"),
     recordingConsentSessions: nat,
     sessionDurationsSeconds: list(integer(1, 180), 0, 16),
+    sessionPlans: list(sessionPlanEntryShape, 0, 16),
     audioInputMaxSecondsPerUnit: positive,
     audioOutputMaxSecondsPerUnit: positive,
     maxContextTextTokensPerSession: positive,
@@ -1380,6 +1686,18 @@ function evaluateIndependentSipPlan(request, governance, binding) {
     return refuse("unverified_formal_upper_bound", { runSha256 });
   }
 
+  // Compute envelope floor: cannot shorten Cloud Run Job timeout without an
+  // enforceable runtime guarantee.
+  if (
+    executionPlan.compute.jobMaxSeconds < EXECUTION_ENVELOPE.taskTimeoutSeconds
+  ) {
+    return refuse("compute_envelope_undercount", {
+      runSha256,
+      jobMaxSeconds: executionPlan.compute.jobMaxSeconds,
+      requiredJobMaxSeconds: EXECUTION_ENVELOPE.taskTimeoutSeconds,
+    });
+  }
+
   const baseAudioIn = EXECUTION_ENVELOPE.perCaseSyntheticCallerAudioMaxSeconds;
   const baseAudioOut = EXECUTION_ENVELOPE.perCaseProviderOutputAudioMaxSeconds;
   const baseTextTokens =
@@ -1392,6 +1710,7 @@ function evaluateIndependentSipPlan(request, governance, binding) {
   let totalCaseTtsChars = 0;
   let totalGeoQuotaUsdMicros = 0;
   let actualCaseSessions = 0;
+  let hasSpokenConsent = false;
   let effectiveCeilingUsdMicros = governance.holdUsdMicros;
 
   for (const caseId of cases) {
@@ -1405,14 +1724,37 @@ function evaluateIndependentSipPlan(request, governance, binding) {
     if (entry.mediaPath === "ari_loopback") {
       return refuse("ari_loopback_not_transferable", { runSha256, caseId });
     }
+
+    // Authoritative contract check: reject every case/provider without a
+    // verified repository execution interface or pinned policy, even if the
+    // caller declares verified_hard_bound and supplies a matching receipt.
+    const contract = syntheticSipBoundContractForCase(caseId, provider);
+    if (!contract) {
+      const fallback = inspectSipCase(caseId, provider);
+      return refuse(fallback.reason, { runSha256, caseId });
+    }
     if (entry.hardBoundStatus !== "verified_hard_bound") {
       const fallback = inspectSipCase(caseId, provider);
       return refuse(fallback.reason, { runSha256, caseId });
     }
 
+    // Auditable evidenceRefs check: must match the contract's exact set with
+    // no duplicates and no freeform unverified strings (e.g. synthetic:<id>).
+    const requiredRefs = new Set(contract.requiredEvidenceRefs);
+    const suppliedRefs = new Set(entry.evidenceRefs);
+    const validEvidenceRefs =
+      entry.evidenceRefs.length === requiredRefs.size &&
+      suppliedRefs.size === requiredRefs.size &&
+      [...requiredRefs].every((ref) => suppliedRefs.has(ref));
+    if (!validEvidenceRefs) {
+      return refuse("unverified_case_evidence_refs", { runSha256, caseId });
+    }
+
     // Prepared and Geo quotas.
     const isPrepared = PREPARED_CASE_IDS.includes(caseId);
-    const requiresGeo = Boolean(row.prerequisites.geo);
+    const requiresGeo = Boolean(
+      contract.requiresGeoQuota || row.prerequisites.geo,
+    );
     if (isPrepared) {
       if (
         entry.preparedQuotaUsdMicros <= 0 ||
@@ -1431,28 +1773,42 @@ function evaluateIndependentSipPlan(request, governance, binding) {
       return refuse("missing_geo_quota", { runSha256, caseId });
     }
 
-    // VA-R03 dual-tool check separate from L02 single-tool probe.
-    if (caseId === "VA-R03") {
+    // VA-R03 exact dual-tool scope & order separate from L02 single-tool probe.
+    if (contract.exactReadonlyTools) {
       const toolPlan = entry.readonlyToolPlan;
       if (
         !toolPlan ||
         toolPlan.mode !== "dual_readonly_tools" ||
-        toolPlan.separateFromL02Probe !== true ||
-        !toolPlan.tools.includes("get_booking") ||
-        !toolPlan.tools.includes("search_service_knowledge")
+        toolPlan.separateFromL02Probe !== true
       ) {
         return refuse("l02_probe_cannot_satisfy_r03", { runSha256, caseId });
+      }
+      const expectedTools = contract.exactReadonlyTools;
+      const exactMatch =
+        toolPlan.tools.length === expectedTools.length &&
+        expectedTools.every((tool, idx) => toolPlan.tools[idx] === tool);
+      if (!exactMatch) {
+        return refuse("invalid_r03_readonly_tool_plan", {
+          runSha256,
+          caseId,
+          expectedTools: [...expectedTools],
+          actualTools: [...toolPlan.tools],
+        });
       }
     }
 
     // VA-B01 single booking receipt across smoke steps 2 and 3.
-    if (caseId === "VA-B01") {
+    if (contract.requiresSingleBookingReceipt) {
       const reuse = entry.bookingReceiptReuse;
       const validReuse =
         reuse &&
-        reuse.createdAtStep === 2 &&
-        reuse.reusedAtSteps.length === 1 &&
-        reuse.reusedAtSteps[0] === 3 &&
+        reuse.createdAtStep ===
+          contract.requiresSingleBookingReceipt.createdAtStep &&
+        reuse.reusedAtSteps.length ===
+          contract.requiresSingleBookingReceipt.reusedAtSteps.length &&
+        contract.requiresSingleBookingReceipt.reusedAtSteps.every(
+          (step, idx) => reuse.reusedAtSteps[idx] === step,
+        ) &&
         reuse.chargedCount === 1 &&
         reuse.step3AdditionalSessions === 0 &&
         reuse.step3AdditionalUsdMicros === 0;
@@ -1472,18 +1828,38 @@ function evaluateIndependentSipPlan(request, governance, binding) {
       return refuse("invalid_sip_controller_binding", { runSha256, caseId });
     }
 
-    // Worker minimum floors (recovery, confirmation/transcription, consent, duration).
+    // Worker minimum floors (recovery, confirmation/transcription, consent).
     const floor = workerMinimumFloorForCase(caseId, provider);
     if (
-      entry.conversationSessions < floor.minConversationSessions ||
-      entry.reconnectSessions < floor.minReconnectSessions ||
-      entry.reconnectSessions > floor.maxWorkerReconnects ||
+      entry.conversationSessions < contract.roles.conversation.min ||
+      entry.reconnectSessions < contract.roles.reconnect.min ||
       entry.confirmationOrTranscriptionSessions <
-        floor.minConfirmationOrTranscriptionSessions ||
+        contract.roles.confirmation_or_transcription.min ||
       (entry.recordingConsentMode === "spoken_bounded" &&
         entry.recordingConsentSessions < floor.minSpokenConsentSessions)
     ) {
       return refuse("case_session_plan_undercount", { runSha256, caseId });
+    }
+    if (caseId === "VA-R03" && entry.confirmationOrTranscriptionSessions > 0) {
+      return refuse("invalid_r03_readonly_tool_plan", {
+        runSha256,
+        caseId,
+        expectedTools: [...contract.exactReadonlyTools],
+        actualTools: [...entry.readonlyToolPlan.tools],
+        confirmationOrTranscriptionSessions:
+          entry.confirmationOrTranscriptionSessions,
+      });
+    }
+    if (
+      entry.conversationSessions > contract.roles.conversation.max ||
+      entry.reconnectSessions > contract.roles.reconnect.max ||
+      entry.confirmationOrTranscriptionSessions >
+        contract.roles.confirmation_or_transcription.max
+    ) {
+      return refuse("case_session_plan_exceeds_bound", { runSha256, caseId });
+    }
+    if (entry.recordingConsentMode === "spoken_bounded") {
+      hasSpokenConsent = true;
     }
 
     const componentSessions =
@@ -1491,21 +1867,111 @@ function evaluateIndependentSipPlan(request, governance, binding) {
       entry.reconnectSessions +
       entry.confirmationOrTranscriptionSessions +
       entry.recordingConsentSessions;
-    if (entry.sessionDurationsSeconds.length !== componentSessions) {
+    if (
+      entry.sessionDurationsSeconds.length !== componentSessions ||
+      entry.sessionPlans.length !== componentSessions
+    ) {
       return refuse("case_session_mismatch", {
         runSha256,
         caseId,
         componentSessions,
         durationEntries: entry.sessionDurationsSeconds.length,
+        sessionPlanEntries: entry.sessionPlans.length,
       });
     }
 
-    if (caseId === "VA-R06") {
-      const longConvCount = entry.sessionDurationsSeconds.filter(
-        (sec) => sec >= EXECUTION_ENVELOPE.vaR06ConversationSessionMaxSeconds,
-      ).length;
-      if (longConvCount < 2) {
-        return refuse("case_duration_bound_undercount", { runSha256, caseId });
+    // Per-session role counts, duration floors, and WAV clip verification.
+    const roleCounts = {
+      conversation: 0,
+      reconnect: 0,
+      confirmation_or_transcription: 0,
+      recording_consent: 0,
+    };
+    for (const sp of entry.sessionPlans) {
+      roleCounts[sp.role] += 1;
+    }
+    if (
+      roleCounts.conversation !== entry.conversationSessions ||
+      roleCounts.reconnect !== entry.reconnectSessions ||
+      roleCounts.confirmation_or_transcription !==
+        entry.confirmationOrTranscriptionSessions ||
+      roleCounts.recording_consent !== entry.recordingConsentSessions
+    ) {
+      return refuse("case_session_role_mismatch", {
+        runSha256,
+        caseId,
+        roleCounts,
+        declared: {
+          conversation: entry.conversationSessions,
+          reconnect: entry.reconnectSessions,
+          confirmation_or_transcription:
+            entry.confirmationOrTranscriptionSessions,
+          recording_consent: entry.recordingConsentSessions,
+        },
+      });
+    }
+
+    const manifestClipsForCase = audioClipsByCase.get(caseId);
+    const seenRequiredClipKeys = new Set();
+    for (let i = 0; i < componentSessions; i++) {
+      const sp = entry.sessionPlans[i];
+      if (entry.sessionDurationsSeconds[i] !== sp.durationSeconds) {
+        return refuse("case_session_duration_mismatch", {
+          runSha256,
+          caseId,
+          sessionIndex: i,
+          durationSeconds: entry.sessionDurationsSeconds[i],
+          sessionPlanDurationSeconds: sp.durationSeconds,
+        });
+      }
+      const clips = sp.audioClips ?? [];
+      let sessionClipMs = 0;
+      for (const clip of clips) {
+        const expectedClip = manifestClipsForCase?.get(clip.turnId);
+        if (
+          !expectedClip ||
+          expectedClip.sha256 !== clip.sha256 ||
+          expectedClip.durationMs !== clip.durationMs
+        ) {
+          return refuse("case_audio_clip_mismatch", {
+            runSha256,
+            caseId,
+            sessionIndex: i,
+            turnId: clip.turnId,
+          });
+        }
+        sessionClipMs += clip.durationMs;
+        seenRequiredClipKeys.add(`${sp.role}:${clip.turnId}:${clip.sha256}`);
+      }
+      const roleFloorSeconds = contract.roles[sp.role].minDurationSeconds;
+      const requiredMinDurationSeconds = Math.max(
+        EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
+        roleFloorSeconds,
+        Math.ceil(sessionClipMs / 1000),
+      );
+      if (sp.durationSeconds < requiredMinDurationSeconds) {
+        return refuse("case_duration_bound_undercount", {
+          runSha256,
+          caseId,
+          sessionIndex: i,
+          role: sp.role,
+          declaredDurationSeconds: sp.durationSeconds,
+          requiredMinDurationSeconds,
+        });
+      }
+      if (entry.audioInputMaxSecondsPerUnit * 1000 < sessionClipMs) {
+        return refuse("budget_unverified", { runSha256, caseId });
+      }
+    }
+    for (const requiredClip of contract.requiredAudioClips) {
+      const key = `${requiredClip.role}:${requiredClip.turnId}:${requiredClip.sha256}`;
+      if (!seenRequiredClipKeys.has(key)) {
+        return refuse("case_audio_clip_mismatch", {
+          runSha256,
+          caseId,
+          missingTurnId: requiredClip.turnId,
+          expectedRole: requiredClip.role,
+        });
       }
     }
 
@@ -1569,6 +2035,10 @@ function evaluateIndependentSipPlan(request, governance, binding) {
       projectedSessions: actualTotalSessions,
       maxTotalProviderSessions: EXECUTION_ENVELOPE.maxTotalProviderSessions,
     });
+  }
+
+  if (hasSpokenConsent) {
+    return refuse("unbounded_spoken_recording_consent", { runSha256 });
   }
 
   const probe = executionPlan.readonlyProbe;

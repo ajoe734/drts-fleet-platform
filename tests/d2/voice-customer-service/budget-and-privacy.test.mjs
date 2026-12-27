@@ -423,6 +423,30 @@ test("estimateBoundedWorkloadBudget reuses shared pricing formula and enforces b
     "session_count_exceeds_envelope",
   );
 
+  // Under-baseline duration or compute envelope must fail closed so fixed
+  // per-session overhead and 900s job compute are never discounted.
+  for (const provider of ["gemini_live", "openai_realtime"]) {
+    for (const durationSeconds of [1, 59]) {
+      const shortSession = estimateBoundedWorkloadBudget({
+        provider,
+        sessions: [sessionSpec(durationSeconds)],
+      });
+      assert.equal(shortSession.ok, false);
+      assert.equal(shortSession.reason, "budget_unverified");
+      assert.equal(shortSession.detail_code, "session_bounds_below_baseline");
+    }
+    for (const jobMaxSeconds of [60, 899]) {
+      const shortCompute = estimateBoundedWorkloadBudget({
+        provider,
+        sessions: [sessionSpec(60)],
+        jobMaxSeconds,
+      });
+      assert.equal(shortCompute.ok, false);
+      assert.equal(shortCompute.reason, "budget_unverified");
+      assert.equal(shortCompute.detail_code, "compute_envelope_below_baseline");
+    }
+  }
+
   // Under-baseline audio or text bounds must fail closed.
   assert.equal(
     estimateBoundedWorkloadBudget({

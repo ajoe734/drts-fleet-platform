@@ -31,6 +31,7 @@ import {
   preflightSipBudget,
   sipBudgetSpecBytes,
   sipBudgetSpecSha256,
+  syntheticSipBoundContractForCase,
 } from "./sip-budget.mjs";
 
 const offline = () => assert.fail("unexpected network activity");
@@ -224,11 +225,15 @@ function fixture({ entries = [], run = proposal() } = {}) {
 
 function defaultCasePlan(caseId, provider, overrides = {}) {
   const row = byId.get(caseId);
-  const requiresGeo = Boolean(row?.prerequisites?.geo);
+  const contract = syntheticSipBoundContractForCase(caseId, provider);
+  const requiresGeo = Boolean(
+    contract?.requiresGeoQuota || row?.prerequisites?.geo,
+  );
   let conversationSessions = 1;
   let reconnectSessions = 0;
   let confirmationOrTranscriptionSessions = 0;
-  let sessionDurationsSeconds = [60];
+  let recordingConsentMode = "disabled_or_dtmf_only";
+  let recordingConsentSessions = 0;
   let readonlyToolPlan;
   let bookingReceiptReuse;
 
@@ -236,7 +241,6 @@ function defaultCasePlan(caseId, provider, overrides = {}) {
     conversationSessions = 1;
     reconnectSessions = 0;
     confirmationOrTranscriptionSessions = 1;
-    sessionDurationsSeconds = [60, 60];
     bookingReceiptReuse = {
       createdAtStep: 2,
       reusedAtSteps: [3],
@@ -254,41 +258,93 @@ function defaultCasePlan(caseId, provider, overrides = {}) {
     conversationSessions = 1;
     reconnectSessions = 1;
     confirmationOrTranscriptionSessions = 3;
-    sessionDurationsSeconds = [120, 120, 60, 60, 60];
   } else if (caseId === "VA-R05") {
     if (provider === "gemini_live") {
       conversationSessions = 1;
       reconnectSessions = 0;
       confirmationOrTranscriptionSessions = 1;
-      sessionDurationsSeconds = [60, 60];
     } else {
       conversationSessions = 1;
       reconnectSessions = 1;
       confirmationOrTranscriptionSessions = 5;
-      sessionDurationsSeconds = [60, 60, 60, 60, 60, 60, 60];
     }
   }
+
+  const finalConv = overrides.conversationSessions ?? conversationSessions;
+  const finalReconnect = overrides.reconnectSessions ?? reconnectSessions;
+  const finalConf =
+    overrides.confirmationOrTranscriptionSessions ??
+    confirmationOrTranscriptionSessions;
+  const finalConsentMode =
+    overrides.recordingConsentMode ?? recordingConsentMode;
+  const finalConsent =
+    overrides.recordingConsentSessions ?? recordingConsentSessions;
+
+  const roleList = [
+    ...Array(finalConv).fill("conversation"),
+    ...Array(finalReconnect).fill("reconnect"),
+    ...Array(finalConf).fill("confirmation_or_transcription"),
+    ...Array(finalConsent).fill("recording_consent"),
+  ];
+  const defaultDurations = roleList.map((role) =>
+    contract ? contract.roles[role].minDurationSeconds : 60,
+  );
+  const sessionDurationsSeconds =
+    overrides.sessionDurationsSeconds ?? defaultDurations;
+
+  const attachedRoles = new Set();
+  const buildSessionPlans = () => {
+    const count = sessionDurationsSeconds.length;
+    const plans = [];
+    for (let i = 0; i < count; i++) {
+      const role = roleList[i] ?? "conversation";
+      const entry = {
+        role,
+        durationSeconds: sessionDurationsSeconds[i],
+      };
+      if (contract && !attachedRoles.has(role)) {
+        const clips = contract.requiredAudioClips
+          .filter((clip) => clip.role === role)
+          .map(({ turnId, sha256, durationMs }) => ({
+            turnId,
+            sha256,
+            durationMs,
+          }));
+        if (clips.length > 0) {
+          entry.audioClips = clips;
+        }
+        attachedRoles.add(role);
+      }
+      plans.push(entry);
+    }
+    return plans;
+  };
+  const sessionPlans = overrides.sessionPlans ?? buildSessionPlans();
 
   return {
     caseId,
     mediaPath: "sip_pbx",
     hardBoundStatus: "verified_hard_bound",
-    conversationSessions,
-    reconnectSessions,
-    confirmationOrTranscriptionSessions,
-    recordingConsentMode: "disabled_or_dtmf_only",
-    recordingConsentSessions: 0,
+    conversationSessions: finalConv,
+    reconnectSessions: finalReconnect,
+    confirmationOrTranscriptionSessions: finalConf,
+    recordingConsentMode: finalConsentMode,
+    recordingConsentSessions: finalConsent,
     sessionDurationsSeconds,
+    sessionPlans,
     audioInputMaxSecondsPerUnit: BASE_AUDIO_IN,
     audioOutputMaxSecondsPerUnit: BASE_AUDIO_OUT,
     maxContextTextTokensPerSession: BASE_TEXT_TOKENS,
     ttsChars: BASE_TTS_CHARS,
     geoQuotaUsdMicros: requiresGeo ? 50_000 : 0,
     preparedQuotaUsdMicros: 0,
-    evidenceRefs: [`synthetic:${caseId}`],
+    evidenceRefs: contract
+      ? [...contract.requiredEvidenceRefs]
+      : [`synthetic:${caseId}`],
     ...(readonlyToolPlan ? { readonlyToolPlan } : {}),
     ...(bookingReceiptReuse ? { bookingReceiptReuse } : {}),
     ...overrides,
+    ...(overrides.sessionPlans ? {} : { sessionPlans }),
   };
 }
 
@@ -949,7 +1005,7 @@ for (const profile of PINNED_PRICED_PROFILES) {
             readonlyProbe: "none",
             caseOverrides: {
               "VA-R03": {
-                confirmationOrTranscriptionSessions: 1,
+                reconnectSessions: 1,
                 sessionDurationsSeconds: [60, 60],
               },
             },
@@ -991,7 +1047,7 @@ for (const profile of PINNED_PRICED_PROFILES) {
             caseOverrides: {
               "VA-R03": {
                 conversationSessions: 1,
-                confirmationOrTranscriptionSessions: 1,
+                reconnectSessions: 1,
                 sessionDurationsSeconds: [60],
               },
             },
@@ -1149,7 +1205,517 @@ for (const profile of PINNED_PRICED_PROFILES) {
       );
     },
   );
+
+  test(
+    provider +
+      " rejects under-reported duration, compute envelope, WAV clips, and role mismatches (Codex2 #4877 Finding 1)",
+    () => {
+      const b01Cap = isGemini ? 167_129 : 460_249;
+      const b01ShortPair = prepareFor(profile, ["VA-B01"], b01Cap);
+
+      // Original [60,60] refuses 1 micro-USD short.
+      assertRefusedNeverAuthorized(
+        preflightSipBudget(
+          b01ShortPair.request,
+          b01ShortPair.control,
+          sipControlFixture(b01ShortPair, { readonlyProbe: "none" }),
+        ),
+        "budget_exhausted",
+        `${provider} B01 [60,60] 1 micro short`,
+      );
+      // [1,1] must NOT slip under the ceiling.
+      assertRefusedNeverAuthorized(
+        preflightSipBudget(
+          b01ShortPair.request,
+          b01ShortPair.control,
+          sipControlFixture(b01ShortPair, {
+            readonlyProbe: "none",
+            caseOverrides: { "VA-B01": { sessionDurationsSeconds: [1, 1] } },
+          }),
+        ),
+        "case_duration_bound_undercount",
+        `${provider} B01 [1,1] duration undercount`,
+      );
+      // Confirmation session under-reported [60,1].
+      assertRefusedNeverAuthorized(
+        preflightSipBudget(
+          b01ShortPair.request,
+          b01ShortPair.control,
+          sipControlFixture(b01ShortPair, {
+            readonlyProbe: "none",
+            caseOverrides: { "VA-B01": { sessionDurationsSeconds: [60, 1] } },
+          }),
+        ),
+        "case_duration_bound_undercount",
+        `${provider} B01 [60,1] confirmation undercount`,
+      );
+      // Reconnect session under-reported [60,1,60].
+      assertRefusedNeverAuthorized(
+        preflightSipBudget(
+          b01ShortPair.request,
+          b01ShortPair.control,
+          sipControlFixture(b01ShortPair, {
+            readonlyProbe: "none",
+            caseOverrides: {
+              "VA-B01": {
+                reconnectSessions: 1,
+                sessionDurationsSeconds: [60, 1, 60],
+              },
+            },
+          }),
+        ),
+        "case_duration_bound_undercount",
+        `${provider} B01 [60,1,60] reconnect undercount`,
+      );
+      // Shortening jobMaxSeconds from 900 to 60 must be refused.
+      assertRefusedNeverAuthorized(
+        preflightSipBudget(
+          b01ShortPair.request,
+          b01ShortPair.control,
+          sipControlFixture(b01ShortPair, {
+            readonlyProbe: "none",
+            planChanges: {
+              compute: { jobMaxSeconds: 60, jobVcpu: 1, jobMemoryGib: 1 },
+            },
+          }),
+        ),
+        "compute_envelope_undercount",
+        `${provider} B01 compute jobMaxSeconds=60 refused`,
+      );
+
+      // VA-R03 [1] must be refused.
+      const r03Pair = prepareFor(profile, ["VA-R03"]);
+      assertRefusedNeverAuthorized(
+        preflightSipBudget(
+          r03Pair.request,
+          r03Pair.control,
+          sipControlFixture(r03Pair, {
+            readonlyProbe: "none",
+            caseOverrides: { "VA-R03": { sessionDurationsSeconds: [1] } },
+          }),
+        ),
+        "case_duration_bound_undercount",
+        `${provider} R03 [1] duration undercount`,
+      );
+
+      // VA-R06 positive, 1 micro-USD short, [120,120,1,1,1], and swapped role [60,120,120,60,60].
+      const r06Price = isGemini ? 334_330 : 1_360_250;
+      const r06Pair = prepareFor(profile, ["VA-R06"]);
+      const r06Ok = assertOfflineEstimateOnly(
+        preflightSipBudget(
+          r06Pair.request,
+          r06Pair.control,
+          sipControlFixture(r06Pair, { readonlyProbe: "none" }),
+        ),
+        `${provider} R06 valid [120,120,60,60,60]`,
+      );
+      assert.equal(r06Ok.projectedSessions, 5);
+      assert.equal(r06Ok.projectedUsdMicros, r06Price);
+
+      const r06Short = prepareFor(profile, ["VA-R06"], r06Price - 1);
+      assertRefusedNeverAuthorized(
+        preflightSipBudget(
+          r06Short.request,
+          r06Short.control,
+          sipControlFixture(r06Short, { readonlyProbe: "none" }),
+        ),
+        "budget_exhausted",
+        `${provider} R06 1 micro short`,
+      );
+      for (const [label, durations] of [
+        ["R06 [120,120,1,1,1]", [120, 120, 1, 1, 1]],
+        ["R06 [120,60,60,60,60]", [120, 60, 60, 60, 60]],
+        ["R06 swapped role [60,120,120,60,60]", [60, 120, 120, 60, 60]],
+      ]) {
+        assertRefusedNeverAuthorized(
+          preflightSipBudget(
+            r06Pair.request,
+            r06Pair.control,
+            sipControlFixture(r06Pair, {
+              readonlyProbe: "none",
+              caseOverrides: {
+                "VA-R06": { sessionDurationsSeconds: durations },
+              },
+            }),
+          ),
+          "case_duration_bound_undercount",
+          `${provider} ${label}`,
+        );
+      }
+
+      // VA-B01 WAV clip omission, wrong sha256, and shrunk durationMs.
+      const b01Pair = prepareFor(profile, ["VA-B01"]);
+      const baseB01Plan = defaultCasePlan("VA-B01", provider);
+      const missingClipPlans = structuredClone(baseB01Plan.sessionPlans);
+      delete missingClipPlans[1].audioClips;
+      assertRefusedNeverAuthorized(
+        preflightSipBudget(
+          b01Pair.request,
+          b01Pair.control,
+          sipControlFixture(b01Pair, {
+            readonlyProbe: "none",
+            caseOverrides: { "VA-B01": { sessionPlans: missingClipPlans } },
+          }),
+        ),
+        "case_audio_clip_mismatch",
+        `${provider} B01 missing utt_b01_02 clip`,
+      );
+      const badShaPlans = structuredClone(baseB01Plan.sessionPlans);
+      badShaPlans[0].audioClips[0].sha256 = id("tampered-wav");
+      assertRefusedNeverAuthorized(
+        preflightSipBudget(
+          b01Pair.request,
+          b01Pair.control,
+          sipControlFixture(b01Pair, {
+            readonlyProbe: "none",
+            caseOverrides: { "VA-B01": { sessionPlans: badShaPlans } },
+          }),
+        ),
+        "case_audio_clip_mismatch",
+        `${provider} B01 tampered clip sha256`,
+      );
+      const shrunkClipPlans = structuredClone(baseB01Plan.sessionPlans);
+      shrunkClipPlans[0].audioClips[0].durationMs = 500;
+      assertRefusedNeverAuthorized(
+        preflightSipBudget(
+          b01Pair.request,
+          b01Pair.control,
+          sipControlFixture(b01Pair, {
+            readonlyProbe: "none",
+            caseOverrides: { "VA-B01": { sessionPlans: shrunkClipPlans } },
+          }),
+        ),
+        "case_audio_clip_mismatch",
+        `${provider} B01 shrunk clip durationMs`,
+      );
+
+      // Role count mismatch and sessionDurationsSeconds vs sessionPlans mismatch.
+      const badRolePlans = structuredClone(baseB01Plan.sessionPlans);
+      badRolePlans[1].role = "reconnect";
+      assertRefusedNeverAuthorized(
+        preflightSipBudget(
+          b01Pair.request,
+          b01Pair.control,
+          sipControlFixture(b01Pair, {
+            readonlyProbe: "none",
+            caseOverrides: { "VA-B01": { sessionPlans: badRolePlans } },
+          }),
+        ),
+        "case_session_role_mismatch",
+        `${provider} B01 role mismatch`,
+      );
+      const badDurPlans = structuredClone(baseB01Plan.sessionPlans);
+      badDurPlans[1].durationSeconds = 90;
+      assertRefusedNeverAuthorized(
+        preflightSipBudget(
+          b01Pair.request,
+          b01Pair.control,
+          sipControlFixture(b01Pair, {
+            readonlyProbe: "none",
+            caseOverrides: { "VA-B01": { sessionPlans: badDurPlans } },
+          }),
+        ),
+        "case_session_duration_mismatch",
+        `${provider} B01 sessionDurationsSeconds vs sessionPlans mismatch`,
+      );
+    },
+  );
+
+  test(
+    provider +
+      " rejects unpriced/unsupported cases even with verified_hard_bound and matching receipt (Codex2 #4877 Finding 2)",
+    () => {
+      // Standalone VA-A01.
+      const a01Pair = prepareFor(profile, ["VA-A01"]);
+      assertRefusedNeverAuthorized(
+        preflightSipBudget(
+          a01Pair.request,
+          a01Pair.control,
+          sipControlFixture(a01Pair, { readonlyProbe: "none" }),
+        ),
+        "no_independent_boot_budget",
+        `${provider} standalone VA-A01 refused`,
+      );
+
+      // Standalone VA-B06 and mixed VA-R03 + VA-B06 even with verified_hard_bound.
+      const b06Pair = prepareFor(profile, ["VA-B06"]);
+      assertRefusedNeverAuthorized(
+        preflightSipBudget(
+          b06Pair.request,
+          b06Pair.control,
+          sipControlFixture(b06Pair, { readonlyProbe: "none" }),
+        ),
+        "missing_session_plan",
+        `${provider} standalone VA-B06 refused`,
+      );
+      const mixedPair = prepareFor(profile, ["VA-R03", "VA-B06"]);
+      assertRefusedNeverAuthorized(
+        preflightSipBudget(
+          mixedPair.request,
+          mixedPair.control,
+          sipControlFixture(mixedPair, { readonlyProbe: "none" }),
+        ),
+        "missing_session_plan",
+        `${provider} mixed VA-R03+VA-B06 refused`,
+      );
+
+      // Prepared cases VA-C07 / VA-G08 / VA-G11 even with synthetic quotas.
+      for (const prepId of ["VA-C07", "VA-G08", "VA-G11"]) {
+        const prepPair = prepareFor(profile, [prepId]);
+        assertRefusedNeverAuthorized(
+          preflightSipBudget(
+            prepPair.request,
+            prepPair.control,
+            sipControlFixture(prepPair, {
+              readonlyProbe: "none",
+              caseOverrides: {
+                [prepId]: {
+                  preparedQuotaUsdMicros: 500_000,
+                  geoQuotaUsdMicros: byId.get(prepId)?.prerequisites?.geo
+                    ? 50_000
+                    : 0,
+                },
+              },
+            }),
+          ),
+          "missing_prepared_quota",
+          `${provider} prepared ${prepId} refused even with synthetic quota`,
+        );
+      }
+
+      // Exhaustive sweep over ALL 65 missing_session_plan cases: 0/65 leaks.
+      const missingPlanIds = catalogue
+        .map((row) => row.case_id)
+        .filter(
+          (caseId) =>
+            inspectSipCase(caseId, provider).reason === "missing_session_plan",
+        );
+      assert.equal(missingPlanIds.length, 65);
+      for (const caseId of missingPlanIds) {
+        const pair = prepareFor(profile, [caseId]);
+        assertRefusedNeverAuthorized(
+          preflightSipBudget(
+            pair.request,
+            pair.control,
+            sipControlFixture(pair, { readonlyProbe: "none" }),
+          ),
+          "missing_session_plan",
+          `${provider} ${caseId} must stay refused`,
+        );
+      }
+
+      // Forged/freeform or incomplete evidenceRefs on supported cases.
+      for (const caseId of ["VA-B01", "VA-R03"]) {
+        const pair = prepareFor(profile, [caseId]);
+        assertRefusedNeverAuthorized(
+          preflightSipBudget(
+            pair.request,
+            pair.control,
+            sipControlFixture(pair, {
+              readonlyProbe: "none",
+              caseOverrides: {
+                [caseId]: { evidenceRefs: [`synthetic:${caseId}`] },
+              },
+            }),
+          ),
+          "unverified_case_evidence_refs",
+          `${provider} ${caseId} forged synthetic evidenceRef refused`,
+        );
+        const fullRefs = defaultCasePlan(caseId, provider).evidenceRefs;
+        assertRefusedNeverAuthorized(
+          preflightSipBudget(
+            pair.request,
+            pair.control,
+            sipControlFixture(pair, {
+              readonlyProbe: "none",
+              caseOverrides: {
+                [caseId]: { evidenceRefs: fullRefs.slice(0, -1) },
+              },
+            }),
+          ),
+          "unverified_case_evidence_refs",
+          `${provider} ${caseId} missing required evidenceRef refused`,
+        );
+      }
+
+      // Spoken recording consent (2 sessions, total 4 <= 8) is unbounded in worker.
+      const b01Pair = prepareFor(profile, ["VA-B01"]);
+      assertRefusedNeverAuthorized(
+        preflightSipBudget(
+          b01Pair.request,
+          b01Pair.control,
+          sipControlFixture(b01Pair, {
+            readonlyProbe: "none",
+            caseOverrides: {
+              "VA-B01": {
+                recordingConsentMode: "spoken_bounded",
+                recordingConsentSessions: 2,
+                sessionDurationsSeconds: [60, 60, 60, 60],
+              },
+            },
+          }),
+        ),
+        "unbounded_spoken_recording_consent",
+        `${provider} B01 spoken consent <=8 sessions refused`,
+      );
+
+      // Exceeding worker reconnect (max 2) or confirmation retry (max 4) bounds.
+      assertRefusedNeverAuthorized(
+        preflightSipBudget(
+          b01Pair.request,
+          b01Pair.control,
+          sipControlFixture(b01Pair, {
+            readonlyProbe: "none",
+            caseOverrides: {
+              "VA-B01": {
+                reconnectSessions: 3,
+                sessionDurationsSeconds: [60, 60, 60, 60, 60],
+              },
+            },
+          }),
+        ),
+        "case_session_plan_exceeds_bound",
+        `${provider} B01 reconnectSessions=3 exceeds worker bound`,
+      );
+      assertRefusedNeverAuthorized(
+        preflightSipBudget(
+          b01Pair.request,
+          b01Pair.control,
+          sipControlFixture(b01Pair, {
+            readonlyProbe: "none",
+            caseOverrides: {
+              "VA-B01": {
+                confirmationOrTranscriptionSessions: 5,
+                sessionDurationsSeconds: [60, 60, 60, 60, 60, 60],
+              },
+            },
+          }),
+        ),
+        "case_session_plan_exceeds_bound",
+        `${provider} B01 confirmationOrTranscriptionSessions=5 exceeds worker bound`,
+      );
+    },
+  );
+
+  test(
+    provider +
+      " enforces exact VA-R03 dual-tool scope and order (Codex2 #4877 Finding 3)",
+    () => {
+      const r03Pair = prepareFor(profile, ["VA-R03"]);
+      for (const [label, tools] of [
+        [
+          "extra respond_to_confirmation",
+          [
+            "get_booking",
+            "search_service_knowledge",
+            "respond_to_confirmation",
+          ],
+        ],
+        ["duplicate get_booking", ["get_booking", "get_booking"]],
+        [
+          "duplicate after valid pair",
+          ["get_booking", "search_service_knowledge", "get_booking"],
+        ],
+        ["reversed order", ["search_service_knowledge", "get_booking"]],
+        ["single tool only", ["get_booking"]],
+      ]) {
+        assertRefusedNeverAuthorized(
+          preflightSipBudget(
+            r03Pair.request,
+            r03Pair.control,
+            sipControlFixture(r03Pair, {
+              readonlyProbe: "none",
+              caseOverrides: {
+                "VA-R03": {
+                  readonlyToolPlan: {
+                    mode: "dual_readonly_tools",
+                    separateFromL02Probe: true,
+                    tools,
+                  },
+                },
+              },
+            }),
+          ),
+          "invalid_r03_readonly_tool_plan",
+          `${provider} R03 ${label}`,
+        );
+      }
+
+      // Read-only R03 cannot carry a confirmation session.
+      assertRefusedNeverAuthorized(
+        preflightSipBudget(
+          r03Pair.request,
+          r03Pair.control,
+          sipControlFixture(r03Pair, {
+            readonlyProbe: "none",
+            caseOverrides: {
+              "VA-R03": {
+                confirmationOrTranscriptionSessions: 1,
+                sessionDurationsSeconds: [60, 60],
+              },
+            },
+          }),
+        ),
+        "invalid_r03_readonly_tool_plan",
+        `${provider} R03 confirmation session forbidden`,
+      );
+    },
+  );
 }
+
+test("VA-R05 contract allows bounded OpenAI 7-session plan with WAV clip and refuses undercount or Gemini", () => {
+  const [gemini, openai] = PINNED_PRICED_PROFILES;
+  const oR05 = prepareFor(openai, ["VA-R05"]);
+  const r05Price = 1_360_250;
+  const oR05Ok = assertOfflineEstimateOnly(
+    preflightSipBudget(
+      oR05.request,
+      oR05.control,
+      sipControlFixture(oR05, { readonlyProbe: "none" }),
+    ),
+    "OpenAI VA-R05 valid 7-session plan",
+  );
+  assert.equal(oR05Ok.projectedSessions, 7);
+  assert.equal(oR05Ok.projectedUsdMicros, r05Price);
+
+  const oR05Short = prepareFor(openai, ["VA-R05"], r05Price - 1);
+  assertRefusedNeverAuthorized(
+    preflightSipBudget(
+      oR05Short.request,
+      oR05Short.control,
+      sipControlFixture(oR05Short, { readonlyProbe: "none" }),
+    ),
+    "budget_exhausted",
+    "OpenAI VA-R05 1 micro short",
+  );
+  assertRefusedNeverAuthorized(
+    preflightSipBudget(
+      oR05.request,
+      oR05.control,
+      sipControlFixture(oR05, {
+        readonlyProbe: "none",
+        caseOverrides: {
+          "VA-R05": {
+            sessionDurationsSeconds: [60, 60, 60, 60, 60, 60, 1],
+          },
+        },
+      }),
+    ),
+    "case_duration_bound_undercount",
+    "OpenAI VA-R05 trailing 1s session refused",
+  );
+
+  const gR05 = prepareFor(gemini, ["VA-R05"]);
+  assertRefusedNeverAuthorized(
+    preflightSipBudget(
+      gR05.request,
+      gR05.control,
+      sipControlFixture(gR05, { readonlyProbe: "none" }),
+    ),
+    "provider_responses_not_named",
+    "Gemini VA-R05 stays protocol-refused",
+  );
+});
 
 test("protocol limits distinguish Gemini VA-R01 and VA-R05 from OpenAI inside preflightSipBudget", () => {
   const [gemini, openai] = PINNED_PRICED_PROFILES;

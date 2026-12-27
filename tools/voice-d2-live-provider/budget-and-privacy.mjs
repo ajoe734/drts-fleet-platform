@@ -241,17 +241,23 @@ function computeProviderUnitUsd({
       audioOutputMaxSecondsPerUnit *
       pricing.gemini_live_audio_output_tokens_per_second;
     const textTokens = maxContextTextTokensPerSession;
+    const audioInUsd =
+      (audioInTokens / 1_000_000) *
+      pricing.gemini_live_audio_input_usd_per_million_tokens;
+    const audioOutUsd =
+      (audioOutTokens / 1_000_000) *
+      pricing.gemini_live_audio_output_usd_per_million_tokens;
+    const textInUsd =
+      (textTokens / 1_000_000) *
+      pricing.gemini_live_text_input_usd_per_million_tokens;
+    const textOutUsd =
+      (textTokens / 1_000_000) *
+      pricing.gemini_live_text_output_usd_per_million_tokens;
     return {
       ok: true,
-      usd:
-        (audioInTokens / 1_000_000) *
-          pricing.gemini_live_audio_input_usd_per_million_tokens +
-        (audioOutTokens / 1_000_000) *
-          pricing.gemini_live_audio_output_usd_per_million_tokens +
-        (textTokens / 1_000_000) *
-          pricing.gemini_live_text_input_usd_per_million_tokens +
-        (textTokens / 1_000_000) *
-          pricing.gemini_live_text_output_usd_per_million_tokens,
+      audioUsd: audioInUsd + audioOutUsd,
+      fixedPerSessionUsd: textInUsd + textOutUsd,
+      usd: audioInUsd + audioOutUsd + textInUsd + textOutUsd,
     };
   }
   if (provider === "openai_realtime") {
@@ -270,12 +276,17 @@ function computeProviderUnitUsd({
     }
     const audioInMin = audioInputMaxSecondsPerUnit / 60;
     const audioOutMin = audioOutputMaxSecondsPerUnit / 60;
+    const audioInUsd =
+      audioInMin * pricing.openai_realtime_audio_input_usd_per_minute;
+    const audioOutUsd =
+      audioOutMin * pricing.openai_realtime_audio_output_usd_per_minute;
+    const fixedPerSessionUsd =
+      pricing.openai_realtime_text_overhead_usd_per_session;
     return {
       ok: true,
-      usd:
-        audioInMin * pricing.openai_realtime_audio_input_usd_per_minute +
-        audioOutMin * pricing.openai_realtime_audio_output_usd_per_minute +
-        pricing.openai_realtime_text_overhead_usd_per_session,
+      audioUsd: audioInUsd + audioOutUsd,
+      fixedPerSessionUsd,
+      usd: audioInUsd + audioOutUsd + fixedPerSessionUsd,
     };
   }
   return { ok: false, detail_code: "unknown_provider_pricing" };
@@ -355,6 +366,9 @@ export function estimateBoundedWorkloadBudget({
   ) {
     return deny("budget_unverified", "invalid_workload_bounds");
   }
+  if (jobMaxSeconds < EXECUTION_ENVELOPE.taskTimeoutSeconds) {
+    return deny("budget_unverified", "compute_envelope_below_baseline");
+  }
   const jobCompute = computeJobComputeUsd({
     jobVcpu,
     jobMemoryGib,
@@ -380,7 +394,7 @@ export function estimateBoundedWorkloadBudget({
     } = session;
     if (
       !Number.isSafeInteger(durationSeconds) ||
-      durationSeconds < 1 ||
+      durationSeconds < EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds ||
       durationSeconds > jobMaxSeconds ||
       !isPositiveFiniteNumber(audioInputMaxSecondsPerUnit) ||
       audioInputMaxSecondsPerUnit <
@@ -410,8 +424,12 @@ export function estimateBoundedWorkloadBudget({
     }
     const unit =
       durationSeconds / EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds;
+    const sessionUsd =
+      unit >= 1
+        ? unit * unitRate.usd
+        : unit * unitRate.audioUsd + unitRate.fixedPerSessionUsd;
     totalUnits += unit;
-    providerSessionsUsd += unit * unitRate.usd;
+    providerSessionsUsd += sessionUsd;
   }
   let ttsUsd = 0;
   if (ttsCharsTotal > 0) {
