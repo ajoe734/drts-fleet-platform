@@ -666,6 +666,14 @@ export class ForwarderService implements OnModuleInit {
       },
       "ingest_external_order",
       requestId,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      (locked) => !this.matchesForwardedOrderSnapshot(locked, forwardedOrder),
     );
     this.ownedMobilityService?.registerForwarderSource(
       committed.mirrorOrderId,
@@ -804,6 +812,10 @@ export class ForwarderService implements OnModuleInit {
         },
         "ingest_external_order_retry",
         requestId,
+        undefined,
+        undefined,
+        undefined,
+        canonical,
       );
       this.ownedMobilityService?.registerForwarderSource(
         committed.mirrorOrderId,
@@ -1524,58 +1536,58 @@ export class ForwarderService implements OnModuleInit {
         );
       };
 
+      const resolveProgressedRejectOrder = (
+        adopted: ForwardedOrderRecord,
+      ): ForwardedDriverActionResponse | null => {
+        if (expectedOfferEpoch !== undefined) {
+          this.assertOfferEpochMatchesOrThrow(
+            adopted,
+            driverId,
+            expectedOfferEpoch,
+          );
+        }
+        if (this.hasDispatchedAcceptRelayClaim(adopted, driverId)) {
+          throw new ApiRequestError(
+            HttpStatus.FORBIDDEN,
+            "ACTION_NOT_AUTHORIZED",
+            "Reject action is currently disabled for this order.",
+            {
+              driverId,
+              taskId,
+              action: "reject",
+              disabledReasonCode: "FORWARDED_ACCEPT_ALREADY_DISPATCHED",
+            },
+          );
+        }
+        if (adopted.status !== "broadcasted") {
+          return this.resolveNonBroadcastedRejectResponse(
+            adopted,
+            taskId,
+            driverId,
+          );
+        }
+        if (!adopted.candidateDriverIds.includes(driverId)) {
+          throw this.driverTaskViewNotFound(taskId);
+        }
+        return null;
+      };
+
       const handlePersistConflictOrFailure = async (
         draft: ForwardedOrderRecord,
         error: unknown,
         effectiveRequestId: string,
+        baseline: ForwardedOrderRecord,
       ): Promise<ForwardedDriverActionResponse> => {
-        if (this.isRepositoryReadbackEnabled() && this.forwarderRepository) {
-          const latest =
-            (await this.forwarderRepository.findOrderByMirrorId?.(taskId)) ??
-            (await this.refreshOrderFromRepository(taskId));
-          if (latest) {
-            const adopted = this.mergePersistedOrderState(
-              this.requireOrder(taskId),
-              latest,
-            );
-            if (expectedOfferEpoch !== undefined) {
-              this.assertOfferEpochMatchesOrThrow(
-                adopted,
-                driverId,
-                expectedOfferEpoch,
-              );
-            }
-            if (this.hasDispatchedAcceptRelayClaim(adopted, driverId)) {
-              throw new ApiRequestError(
-                HttpStatus.FORBIDDEN,
-                "ACTION_NOT_AUTHORIZED",
-                "Reject action is currently disabled for this order.",
-                {
-                  driverId,
-                  taskId,
-                  action: "reject",
-                  disabledReasonCode: "FORWARDED_ACCEPT_ALREADY_DISPATCHED",
-                },
-              );
-            }
-            if (adopted.status !== "broadcasted") {
-              return this.resolveNonBroadcastedRejectResponse(
-                adopted,
-                taskId,
-                driverId,
-              );
-            }
-            if (!adopted.candidateDriverIds.includes(driverId)) {
-              throw this.driverTaskViewNotFound(taskId);
-            }
-          }
-        }
         const detail = error instanceof Error ? error.message : String(error);
         this.forwarderRepository?.reportPersistenceFailure(
           error,
           "reject_forwarded_order",
         );
-        const { persisted } = await this.markSyncFailed(
+        const {
+          order: failedOrder,
+          persisted,
+          skipped,
+        } = await this.markSyncFailed(
           draft,
           {
             errorCode: "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
@@ -1585,7 +1597,22 @@ export class ForwarderService implements OnModuleInit {
               "Local mirror write was not durably confirmed; verify canonical state via readback/reconciliation before retrying.",
           },
           effectiveRequestId,
+          undefined,
+          undefined,
+          false,
+          undefined,
+          baseline,
+          undefined,
+          undefined,
+          undefined,
+          (locked) => this.hasDispatchedAcceptRelayClaim(locked, driverId),
         );
+        if (skipped) {
+          const progressed = resolveProgressedRejectOrder(failedOrder);
+          if (progressed) {
+            return progressed;
+          }
+        }
         throw new ApiRequestError(
           HttpStatus.BAD_GATEWAY,
           "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
@@ -1601,6 +1628,7 @@ export class ForwarderService implements OnModuleInit {
 
       if (typeof this.forwarderRepository?.withTransaction === "function") {
         let txDraft: ForwardedOrderRecord | null = null;
+        let txBaseline: ForwardedOrderRecord = canonical;
         let txPersistAttempted = false;
         let txRequestId = requestId?.trim() || randomUUID();
         let txOutcome:
@@ -1645,6 +1673,7 @@ export class ForwarderService implements OnModuleInit {
                 executor,
                 true,
               )) ?? canonical;
+            txBaseline = this.cloneOrder(txOrder);
             if (expectedOfferEpoch !== undefined) {
               this.assertOfferEpochMatchesOrThrow(
                 txOrder,
@@ -1684,7 +1713,12 @@ export class ForwarderService implements OnModuleInit {
           });
         } catch (error) {
           if (txPersistAttempted && txDraft) {
-            return handlePersistConflictOrFailure(txDraft, error, txRequestId);
+            return handlePersistConflictOrFailure(
+              txDraft,
+              error,
+              txRequestId,
+              txBaseline,
+            );
           }
           throw error;
         }
@@ -1877,6 +1911,7 @@ export class ForwarderService implements OnModuleInit {
             draft,
             error,
             effectiveRequestId,
+            canonical,
           );
         }
         this.commitOrder(draft);
@@ -2174,6 +2209,7 @@ export class ForwarderService implements OnModuleInit {
 
       if (typeof this.forwarderRepository?.withTransaction === "function") {
         let txDraft: ForwardedOrderRecord | null = null;
+        let txBaseline: ForwardedOrderRecord = canonical;
         let txPersistAttempted = false;
         try {
           txOutcome = await this.forwarderRepository.withTransaction<
@@ -2257,6 +2293,7 @@ export class ForwarderService implements OnModuleInit {
                 executor,
                 true,
               )) ?? canonical;
+            txBaseline = this.cloneOrder(txOrder);
             const postLockEligibleDrivers: string[] = [];
             for (const driverId of candidateDriverIds) {
               if (!txEligibleSet.has(driverId)) {
@@ -2358,6 +2395,11 @@ export class ForwarderService implements OnModuleInit {
                   "Local mirror write was not durably confirmed; verify canonical state via readback/reconciliation before retrying.",
               },
               requestId,
+              undefined,
+              undefined,
+              false,
+              undefined,
+              txBaseline,
             );
             throw new ApiRequestError(
               HttpStatus.BAD_GATEWAY,
@@ -2528,6 +2570,10 @@ export class ForwarderService implements OnModuleInit {
           },
           "broadcast_forwarded_order",
           requestId,
+          undefined,
+          undefined,
+          undefined,
+          canonical,
         );
       }
       this.orderOfferEpochs.set(committed.mirrorOrderId, nextOfferEpoch);
@@ -4315,6 +4361,20 @@ export class ForwarderService implements OnModuleInit {
         finalOrderState = memoryPreDispatch.order;
       }
 
+      const assertRelayOfferEpochLocked = (locked: ForwardedOrderRecord) => {
+        this.assertOfferEpochMatchesOrThrow(
+          locked,
+          command.driverId,
+          currentOfferEpoch,
+        );
+      };
+      const shouldSkipRelayFailureOnLockedRow = (
+        locked: ForwardedOrderRecord,
+      ) =>
+        locked.status !== "broadcasted" ||
+        locked.acceptedDriverId !== null ||
+        !locked.candidateDriverIds.includes(command.driverId);
+
       const adapter = this.findAdapter(finalOrderState.platformCode);
       if (!adapter) {
         return this.withLock(orderId, async () => {
@@ -4330,7 +4390,11 @@ export class ForwarderService implements OnModuleInit {
             return earlyReturn;
           }
           const draft = this.cloneOrder(fresh);
-          const { order: failedOrder, persisted } = await this.markSyncFailed(
+          const {
+            order: failedOrder,
+            persisted,
+            skipped,
+          } = await this.markSyncFailed(
             draft,
             {
               errorCode: "FORWARDER_ADAPTER_UNAVAILABLE",
@@ -4344,7 +4408,19 @@ export class ForwarderService implements OnModuleInit {
             command.driverId,
             currentOfferEpoch,
             true,
+            undefined,
+            undefined,
+            assertRelayOfferEpochLocked,
+            undefined,
+            undefined,
+            shouldSkipRelayFailureOnLockedRow,
           );
+          if (skipped) {
+            return {
+              status: failedOrder.status,
+              acceptedDriverId: failedOrder.acceptedDriverId,
+            };
+          }
           this.recordAcceptRequestId(
             orderId,
             currentOfferEpoch,
@@ -4413,7 +4489,11 @@ export class ForwarderService implements OnModuleInit {
               ? adapterError.message
               : String(adapterError);
           const draft = this.cloneOrder(fresh);
-          const { order: failedOrder, persisted } = await this.markSyncFailed(
+          const {
+            order: failedOrder,
+            persisted,
+            skipped,
+          } = await this.markSyncFailed(
             draft,
             {
               errorCode: "FORWARDER_ACCEPT_RELAY_FAILED",
@@ -4426,7 +4506,19 @@ export class ForwarderService implements OnModuleInit {
             command.driverId,
             currentOfferEpoch,
             true,
+            undefined,
+            undefined,
+            assertRelayOfferEpochLocked,
+            undefined,
+            undefined,
+            shouldSkipRelayFailureOnLockedRow,
           );
+          if (skipped) {
+            return {
+              status: failedOrder.status,
+              acceptedDriverId: failedOrder.acceptedDriverId,
+            };
+          }
           this.recordAcceptRequestId(
             orderId,
             currentOfferEpoch,
@@ -4554,6 +4646,7 @@ export class ForwarderService implements OnModuleInit {
               command.driverId,
               currentOfferEpoch,
               attempt < 3 ? current : undefined,
+              current,
             );
           } catch (error) {
             if (
@@ -6031,20 +6124,21 @@ export class ForwarderService implements OnModuleInit {
     delete snapshot.providerOccurredAt;
     delete snapshot.providerEventRef;
     if (changed) {
-      if (snapshot.result === snapshot.nativeStatus) delete snapshot.result;
-      if (snapshot.nativeStatus === "confirmed_by_platform") {
-        if (snapshot.result === "confirmed") delete snapshot.result;
-        delete snapshot.driverEtaMinutes;
+      if (
+        snapshot.result === snapshot.nativeStatus ||
+        snapshot.result === "confirmed" ||
+        (typeof snapshot.result === "string" &&
+          (snapshot.result in FORWARDER_SYNC_STATUS_MAP ||
+            PLATFORM_OUTCOMES.has(snapshot.result)))
+      ) {
+        delete snapshot.result;
       }
-      if (snapshot.nativeStatus === "lost_race") delete snapshot.externalWinner;
-      if (snapshot.nativeStatus === "cancelled_by_platform") {
-        delete snapshot.reason;
-        delete snapshot.cancelReason;
-      }
-      if (snapshot.nativeStatus === "completed") {
-        delete snapshot.settlementReference;
-        delete snapshot.completedAt;
-      }
+      delete snapshot.driverEtaMinutes;
+      delete snapshot.externalWinner;
+      delete snapshot.reason;
+      delete snapshot.cancelReason;
+      delete snapshot.settlementReference;
+      delete snapshot.completedAt;
     }
     delete snapshot.nativeStatus;
     return command
@@ -7616,26 +7710,10 @@ export class ForwarderService implements OnModuleInit {
    * `reportSyncFailure`) must check the returned `persisted` flag and must
    * not report success when it is false.
    */
-  private async markSyncFailed(
-    draft: ForwardedOrderRecord,
-    command: ReportForwarderSyncFailureCommand,
-    requestId?: string,
-    acceptedDriverId?: string,
-    offerEpoch?: number,
-    preserveManualFallbackQueuedJob = false,
-    conflictBaseline?: ForwardedOrderRecord,
-    committedBaseline?: ForwardedOrderRecord,
-    preconditionCheck?: (locked: ForwardedOrderRecord) => void,
-    preBroadcastRetryEvent?: ForwardedPreBroadcastEventDescriptor | null,
-    failedCommandAttempt?: FailedCommandAttemptMeta | null,
-  ): Promise<{ order: ForwardedOrderRecord; persisted: boolean }> {
-    const liveBaseline = this.forwardedOrders.find(
-      (order) => order.mirrorOrderId === draft.mirrorOrderId,
-    );
-    const fallbackBase = this.cloneOrder(
-      committedBaseline ?? liveBaseline ?? draft,
-    );
-    const effectiveAuditRequestId = requestId?.trim() || randomUUID();
+  private matchesForwardedOrderSnapshot(
+    candidate: ForwardedOrderRecord,
+    expected: ForwardedOrderRecord,
+  ): boolean {
     const matchesCommittedEvent = (
       left: ForwardedCommittedEventDescriptor | null | undefined,
       right: ForwardedCommittedEventDescriptor | null | undefined,
@@ -7665,14 +7743,22 @@ export class ForwarderService implements OnModuleInit {
         (left.notes ?? null) === (right.notes ?? null)
       );
     };
-    const matchesOrderSnapshot = (
-      candidate: ForwardedOrderRecord,
-      expected: ForwardedOrderRecord,
+    const sameStringList = (
+      left: readonly string[],
+      right: readonly string[],
     ): boolean =>
+      left.length === right.length &&
+      left.every((value, index) => value === right[index]);
+    return (
       this.resolveRestoredOfferEpoch(candidate) ===
         this.resolveRestoredOfferEpoch(expected) &&
       candidate.updatedAt === expected.updatedAt &&
       candidate.status === expected.status &&
+      candidate.acceptedDriverId === expected.acceptedDriverId &&
+      sameStringList(
+        candidate.candidateDriverIds,
+        expected.candidateDriverIds,
+      ) &&
       this.recordedPlatformOutcome(candidate) ===
         this.recordedPlatformOutcome(expected) &&
       (candidate.reconciliationJob?.reconciliationJobId ?? null) ===
@@ -7683,25 +7769,57 @@ export class ForwarderService implements OnModuleInit {
         this.readCommittedNativeEventOrderState(candidate)
           ?.latestCommittedEvent,
         this.readCommittedNativeEventOrderState(expected)?.latestCommittedEvent,
-      );
+      )
+    );
+  }
+
+  private async markSyncFailed(
+    draft: ForwardedOrderRecord,
+    command: ReportForwarderSyncFailureCommand,
+    requestId?: string,
+    acceptedDriverId?: string,
+    offerEpoch?: number,
+    preserveManualFallbackQueuedJob = false,
+    conflictBaseline?: ForwardedOrderRecord,
+    committedBaseline?: ForwardedOrderRecord,
+    preconditionCheck?: (locked: ForwardedOrderRecord) => void,
+    preBroadcastRetryEvent?: ForwardedPreBroadcastEventDescriptor | null,
+    failedCommandAttempt?: FailedCommandAttemptMeta | null,
+    shouldSkipLockedRow?: (locked: ForwardedOrderRecord) => boolean,
+  ): Promise<{
+    order: ForwardedOrderRecord;
+    persisted: boolean;
+    skipped?: boolean;
+  }> {
+    const liveBaseline = this.forwardedOrders.find(
+      (order) => order.mirrorOrderId === draft.mirrorOrderId,
+    );
+    const fallbackBase = this.cloneOrder(
+      committedBaseline ?? liveBaseline ?? draft,
+    );
+    const effectiveAuditRequestId = requestId?.trim() || randomUUID();
     const isOwnRollback = (candidate: ForwardedOrderRecord): boolean =>
       Boolean(
-        failedCommandAttempt &&
         committedBaseline &&
-        (matchesOrderSnapshot(candidate, committedBaseline) ||
-          (failedCommandAttempt.durableBaseline &&
-            matchesOrderSnapshot(
+        (this.matchesForwardedOrderSnapshot(candidate, committedBaseline) ||
+          (failedCommandAttempt?.durableBaseline &&
+            this.matchesForwardedOrderSnapshot(
               candidate,
               failedCommandAttempt.durableBaseline,
             ))),
       );
     const isOwnLostCommit = (candidate: ForwardedOrderRecord): boolean => {
-      if (!failedCommandAttempt || !committedBaseline) {
+      if (!committedBaseline) {
         return false;
       }
-      const draftLatest =
-        this.readCommittedNativeEventOrderState(draft)?.latestCommittedEvent;
-      return Boolean(draftLatest && matchesOrderSnapshot(candidate, draft));
+      if (failedCommandAttempt) {
+        const draftLatest =
+          this.readCommittedNativeEventOrderState(draft)?.latestCommittedEvent;
+        return Boolean(
+          draftLatest && this.matchesForwardedOrderSnapshot(candidate, draft),
+        );
+      }
+      return this.matchesForwardedOrderSnapshot(candidate, draft);
     };
 
     const buildSyncFailedDraft = (
@@ -7761,6 +7879,7 @@ export class ForwarderService implements OnModuleInit {
       }
       next.status = "sync_failed";
       if (
+        failedCommandAttempt &&
         committedBaseline &&
         draft.lastNativeStatus !== undefined &&
         base.updatedAt === committedBaseline.updatedAt
@@ -8042,7 +8161,8 @@ export class ForwarderService implements OnModuleInit {
 
     if (
       (preconditionCheck ||
-        Boolean(failedCommandAttempt && committedBaseline)) &&
+        shouldSkipLockedRow ||
+        Boolean(committedBaseline)) &&
       typeof this.forwarderRepository?.withTransaction === "function" &&
       this.isRepositoryPersistenceEnabled()
     ) {
@@ -8085,7 +8205,6 @@ export class ForwarderService implements OnModuleInit {
                 }
                 lastLockedRow = this.cloneOrder(row);
                 if (
-                  failedCommandAttempt &&
                   committedBaseline &&
                   !isOwnRollback(row) &&
                   !isOwnLostCommit(row)
@@ -8096,6 +8215,12 @@ export class ForwarderService implements OnModuleInit {
                   };
                 }
                 preconditionCheck?.(row);
+                if (shouldSkipLockedRow?.(row)) {
+                  return {
+                    skipped: true as const,
+                    adopted: this.cloneOrder(row),
+                  };
+                }
               }
               const effectiveBase = row
                 ? this.cloneOrder(row)
@@ -8121,6 +8246,7 @@ export class ForwarderService implements OnModuleInit {
               return {
                 order: this.cloneOrder(txOutcome.value.adopted),
                 persisted: false,
+                skipped: true,
               };
             }
             txExecuted = true;
@@ -8187,16 +8313,36 @@ export class ForwarderService implements OnModuleInit {
       }
       if (
         nonTxHasDurableRow &&
-        failedCommandAttempt &&
         committedBaseline &&
         !isOwnRollback(nonTxBase) &&
         !isOwnLostCommit(nonTxBase)
       ) {
         this.commitOrder(this.cloneOrder(nonTxBase));
         this.hydrateOrderAuditState(nonTxBase);
-        return { order: this.cloneOrder(nonTxBase), persisted: false };
+        return {
+          order: this.cloneOrder(nonTxBase),
+          persisted: false,
+          skipped: true,
+        };
       }
-      preconditionCheck?.(nonTxBase);
+      try {
+        preconditionCheck?.(nonTxBase);
+      } catch (error) {
+        if (error instanceof ApiRequestError && nonTxHasDurableRow) {
+          this.commitOrder(this.cloneOrder(nonTxBase));
+          this.hydrateOrderAuditState(nonTxBase);
+        }
+        throw error;
+      }
+      if (nonTxHasDurableRow && shouldSkipLockedRow?.(nonTxBase)) {
+        this.commitOrder(this.cloneOrder(nonTxBase));
+        this.hydrateOrderAuditState(nonTxBase);
+        return {
+          order: this.cloneOrder(nonTxBase),
+          persisted: false,
+          skipped: true,
+        };
+      }
       finalBuilt = buildSyncFailedDraft(nonTxBase, nonTxHasDurableRow);
       try {
         await this.persistChanges(
@@ -9510,6 +9656,7 @@ export class ForwarderService implements OnModuleInit {
     preBroadcastRetryEvent?: ForwardedPreBroadcastEventDescriptor | null,
     preconditionCheck?: (locked: ForwardedOrderRecord) => void,
     failedCommandAttempt?: FailedCommandAttemptMeta | null,
+    shouldSkipLockedRow?: (locked: ForwardedOrderRecord) => boolean,
   ): Promise<ForwardedOrderRecord> {
     this.clearStaleMirrorWriteAckUncertainty(draft);
     const changes: PersistForwarderChanges = {
@@ -9553,6 +9700,7 @@ export class ForwarderService implements OnModuleInit {
         preconditionCheck,
         preBroadcastRetryEvent,
         failedCommandAttempt,
+        shouldSkipLockedRow,
       );
       throw new ApiRequestError(
         HttpStatus.BAD_GATEWAY,

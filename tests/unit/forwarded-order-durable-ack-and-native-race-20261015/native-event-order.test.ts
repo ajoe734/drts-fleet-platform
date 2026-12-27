@@ -4420,4 +4420,730 @@ describe("C034 ordered platform outcomes in a forwarded offer", () => {
       instRec.ctrl.completeReconciliation(idNeg, recNegCmd, "r6-4d-req"),
     ).rejects.toMatchObject({ status: 409 });
   });
+
+  it("clears prior-round cancellation settlementReference across re-broadcast, sync, and reconciliation while preserving routing and same-round replay (Codex2 Round 7 #1)", async () => {
+    const db = createTransactionalSqlDouble();
+    const a = await db.newInstance();
+    const b = await db.newInstance();
+    const driver2 = "drv-demo-004";
+    const pickup = f.inboundOrder.payload.pickup;
+    const dropoff = f.inboundOrder.payload.dropoff;
+
+    // 1a: Round 1 cancelled_by_platform with settlementReference -> same-round replay keeps it ->
+    // Round 2 re-broadcast to drv-demo-004 strips it while keeping routing -> Round 2 accept_pending
+    // and empty-payload completed sync have no settlementReference.
+    const idSync = (
+      await a.ctrl.ingestInboundOrder(
+        {
+          ...f.inboundOrder,
+          externalOrderId: "F09-r8-clear-sync",
+          payload: {
+            ...f.inboundOrder.payload,
+            serviceBucket: "business_dispatch",
+          },
+        },
+        "r8-1a-1",
+      )
+    ).data.mirrorOrderId;
+    await a.ctrl.broadcastOrder(
+      idSync,
+      { candidateDriverIds: [driverId] },
+      "r8-1a-2",
+    );
+    await b.ctrl.acceptForwardedOrder(
+      idSync,
+      driverIdent(driverId),
+      {},
+      "r8-1a-3",
+    );
+    await a.ctrl.syncNativeStatus(
+      idSync,
+      {
+        nativeStatus: "cancelled_by_platform",
+        payload: {
+          providerSequence: 1,
+          settlementReference: "SIM-only-for-driver1",
+        },
+      },
+      "r8-1a-cancel",
+    );
+    // Same-round replay keeps SIM-only-for-driver1
+    const replay = await b.ctrl.syncNativeStatus(
+      idSync,
+      {
+        nativeStatus: "cancelled_by_platform",
+        payload: {
+          providerSequence: 1,
+          settlementReference: "SIM-only-for-driver1",
+        },
+      },
+      "r8-1a-cancel",
+    );
+    expect(replay.data.authoritativeSnapshot.settlementReference).toBe(
+      "SIM-only-for-driver1",
+    );
+
+    await a.ctrl.broadcastOrder(
+      idSync,
+      { candidateDriverIds: [driver2] },
+      "r8-1a-b2",
+    );
+    const afterBroadcast = db.readDurable(idSync)!;
+    expect(afterBroadcast.offerEpoch).toBe(2);
+    expect(afterBroadcast.status).toBe("broadcasted");
+    expect(
+      afterBroadcast.authoritativeSnapshot.settlementReference,
+    ).toBeUndefined();
+    expect(afterBroadcast.authoritativeSnapshot.pickup).toEqual(pickup);
+    expect(afterBroadcast.authoritativeSnapshot.dropoff).toEqual(dropoff);
+    expect(afterBroadcast.authoritativeSnapshot.serviceBucket).toBe(
+      "business_dispatch",
+    );
+
+    await b.ctrl.acceptForwardedOrder(
+      idSync,
+      driverIdent(driver2),
+      {},
+      "r8-1a-acc2",
+    );
+    expect(
+      db.readDurable(idSync)!.authoritativeSnapshot.settlementReference,
+    ).toBeUndefined();
+
+    await a.ctrl.syncNativeStatus(
+      idSync,
+      { nativeStatus: "completed" },
+      "r8-1a-done",
+    );
+    const doneRow = db.readDurable(idSync)!;
+    expect(doneRow.status).toBe("completed_synced");
+    expect(doneRow.acceptedDriverId).toBe(driver2);
+    expect(doneRow.authoritativeSnapshot.settlementReference).toBeUndefined();
+    expect(doneRow.authoritativeSnapshot.pickup).toEqual(pickup);
+    expect(doneRow.authoritativeSnapshot.dropoff).toEqual(dropoff);
+
+    // 1b: Round 2 reportSyncFailure + completeReconciliation with empty payload also clears settlementReference
+    const idRec = (
+      await a.ctrl.ingestInboundOrder(
+        {
+          ...f.inboundOrder,
+          externalOrderId: "F09-r8-clear-rec",
+          payload: {
+            ...f.inboundOrder.payload,
+            serviceBucket: "business_dispatch",
+          },
+        },
+        "r8-1b-1",
+      )
+    ).data.mirrorOrderId;
+    await a.ctrl.broadcastOrder(
+      idRec,
+      { candidateDriverIds: [driverId] },
+      "r8-1b-2",
+    );
+    await b.ctrl.acceptForwardedOrder(
+      idRec,
+      driverIdent(driverId),
+      {},
+      "r8-1b-3",
+    );
+    await a.ctrl.syncNativeStatus(
+      idRec,
+      {
+        nativeStatus: "cancelled_by_platform",
+        payload: {
+          providerSequence: 1,
+          settlementReference: "SIM-only-for-driver1-rec",
+        },
+      },
+      "r8-1b-cancel",
+    );
+    await a.ctrl.broadcastOrder(
+      idRec,
+      { candidateDriverIds: [driver2] },
+      "r8-1b-b2",
+    );
+    await b.ctrl.acceptForwardedOrder(
+      idRec,
+      driverIdent(driver2),
+      {},
+      "r8-1b-acc2",
+    );
+    await a.ctrl.reportSyncFailure(
+      idRec,
+      { errorCode: "SIM_ERR", errorMessage: "needs recon", retryable: true },
+      "r8-1b-fail",
+    );
+    await a.ctrl.completeReconciliation(
+      idRec,
+      { nativeStatus: "completed", mismatchCount: 0 },
+      "r8-1b-rec",
+    );
+    const recRow = db.readDurable(idRec)!;
+    expect(recRow.status).toBe("completed_synced");
+    expect(recRow.authoritativeSnapshot.settlementReference).toBeUndefined();
+
+    // Positive control: explicit settlementReference on Round 2 is kept
+    await a.ctrl.syncNativeStatus(
+      idRec,
+      {
+        nativeStatus: "completed",
+        payload: {
+          providerSequence: 2,
+          settlementReference: "SIM-round-2-new",
+        },
+      },
+      "r8-1b-new-stl",
+    );
+    expect(
+      db.readDurable(idRec)!.authoritativeSnapshot.settlementReference,
+    ).toBe("SIM-round-2-new");
+
+    // 1c: Same-round transition cancelled_by_platform (with settlementReference) -> newer completed (no settlementReference)
+    const idSame = (
+      await a.ctrl.ingestInboundOrder(
+        {
+          ...f.inboundOrder,
+          externalOrderId: "F09-r8-clear-same-round",
+          payload: {
+            ...f.inboundOrder.payload,
+            serviceBucket: "business_dispatch",
+          },
+        },
+        "r8-1c-1",
+      )
+    ).data.mirrorOrderId;
+    await a.ctrl.broadcastOrder(
+      idSame,
+      { candidateDriverIds: [driverId] },
+      "r8-1c-2",
+    );
+    await b.ctrl.acceptForwardedOrder(
+      idSame,
+      driverIdent(driverId),
+      {},
+      "r8-1c-3",
+    );
+    await a.ctrl.syncNativeStatus(
+      idSame,
+      {
+        nativeStatus: "cancelled_by_platform",
+        payload: {
+          providerSequence: 1,
+          settlementReference: "SIM-cancel-only",
+        },
+      },
+      "r8-1c-cancel",
+    );
+    await a.ctrl.syncNativeStatus(
+      idSame,
+      { nativeStatus: "completed", payload: { providerSequence: 2 } },
+      "r8-1c-done",
+    );
+    expect(
+      db.readDurable(idSame)!.authoritativeSnapshot.settlementReference,
+    ).toBeUndefined();
+  });
+
+  it("locks markSyncFailed fallback paths across accept/reject/broadcast and preserves concurrent cancel #3 or epoch 2 (Codex2 Round 7 #2)", async () => {
+    const db = createTransactionalSqlDouble();
+    const a = await db.newInstance();
+    const b = await db.newInstance();
+    const driver2 = "drv-demo-004";
+    const makeOrder = async (extId: string, d = driverId) => {
+      const id = (
+        await a.ctrl.ingestInboundOrder(
+          {
+            ...f.inboundOrder,
+            externalOrderId: extId,
+            payload: {
+              ...f.inboundOrder.payload,
+              serviceBucket: "business_dispatch",
+            },
+          },
+          `r8-mk-${extId}`,
+        )
+      ).data.mirrorOrderId;
+      await a.ctrl.broadcastOrder(
+        id,
+        { candidateDriverIds: [d] },
+        `r8-bc-${extId}`,
+      );
+      return id;
+    };
+
+    // 2a: relayDriverAccept (!adapterAcknowledged) raced with cancel #3
+    {
+      const id = await makeOrder("F09-r8-unack-cancel");
+      const ad = (
+        b.service as unknown as {
+          findAdapter: (p: string) => {
+            accept: (q: unknown) => Promise<{ acknowledged: boolean }>;
+          };
+        }
+      ).findAdapter(f.inboundOrder.platformCode);
+      const origAccept = ad.accept.bind(ad);
+      const origFind = b.repository.findOrderByMirrorId.bind(b.repository);
+      const origTx = b.repository.withTransaction.bind(b.repository);
+      let miss = false;
+      let injected = false;
+      let nonExecutorReadsAfterMiss = 0;
+      ad.accept = async (q: unknown) => {
+        const ack = await origAccept(q);
+        miss = true;
+        return { ...ack, acknowledged: false };
+      };
+      b.repository.findOrderByMirrorId = async (
+        mirrorId,
+        executor,
+        forUpdate,
+      ) => {
+        if (miss && !executor && mirrorId === id) {
+          nonExecutorReadsAfterMiss += 1;
+        }
+        return origFind(mirrorId, executor, forUpdate);
+      };
+      b.repository.withTransaction = async (fn) => {
+        if (miss && !injected) {
+          injected = true;
+          await a.ctrl.syncNativeStatus(
+            id,
+            {
+              nativeStatus: "cancelled_by_platform",
+              payload: { providerSequence: 3 },
+            },
+            "r8-2a-c3",
+          );
+        }
+        return origTx(fn);
+      };
+      await b.ctrl
+        .acceptForwardedOrder(id, driverIdent(driverId), {}, "r8-2a-acc")
+        .catch(() => undefined);
+      ad.accept = origAccept;
+      b.repository.findOrderByMirrorId = origFind;
+      b.repository.withTransaction = origTx;
+      expect(injected).toBe(true);
+      expect(nonExecutorReadsAfterMiss).toBe(0);
+      await expect(
+        a.ctrl.syncNativeStatus(
+          id,
+          {
+            nativeStatus: "completed",
+            payload: {
+              providerSequence: 2,
+              settlementReference: "SIM-late-2",
+            },
+          },
+          "r8-2a-late2",
+        ),
+      ).rejects.toMatchObject({ status: 409 });
+      expect(db.readDurable(id)?.status).toBe("cancelled_by_platform");
+      expect(
+        db.readDurable(id)?.authoritativeSnapshot.settlementReference,
+      ).toBeUndefined();
+      expect(db.readDurable(id)?.reconciliationJob).toBeNull();
+    }
+
+    // 2b: relayDriverAccept (!adapterAcknowledged) raced with re-broadcast to drv-demo-004 (epoch 2)
+    {
+      const id = await makeOrder("F09-r8-unack-rebroadcast");
+      const ad = (
+        b.service as unknown as {
+          findAdapter: (p: string) => {
+            accept: (q: unknown) => Promise<{ acknowledged: boolean }>;
+          };
+        }
+      ).findAdapter(f.inboundOrder.platformCode);
+      const origAccept = ad.accept.bind(ad);
+      const origTx = b.repository.withTransaction.bind(b.repository);
+      let miss = false;
+      let injected = false;
+      ad.accept = async (q: unknown) => {
+        const ack = await origAccept(q);
+        miss = true;
+        return { ...ack, acknowledged: false };
+      };
+      b.repository.withTransaction = async (fn) => {
+        if (miss && !injected) {
+          injected = true;
+          await a.ctrl.broadcastOrder(
+            id,
+            { candidateDriverIds: [driver2] },
+            "r8-2b-bc2",
+          );
+        }
+        return origTx(fn);
+      };
+      await expect(
+        b.ctrl.acceptForwardedOrder(id, driverIdent(driverId), {}, "r8-2b-acc"),
+      ).rejects.toMatchObject({ status: expect.any(Number) });
+      ad.accept = origAccept;
+      b.repository.withTransaction = origTx;
+      expect(injected).toBe(true);
+      const dur = db.readDurable(id)!;
+      expect(dur.offerEpoch).toBe(2);
+      expect(dur.status).toBe("broadcasted");
+      expect(dur.candidateDriverIds).toEqual([driver2]);
+      expect(dur.acceptedDriverId).toBeNull();
+      const drv2Accept = await a.ctrl.acceptForwardedOrder(
+        id,
+        driverIdent(driver2),
+        {},
+        "r8-2b-d2-acc",
+      );
+      expect(drv2Accept.data.outcome).toBe("accept_pending");
+    }
+
+    // 2c: relayDriverAccept (!adapter) raced with cancel #3 and re-broadcast to drv-demo-004
+    {
+      const idCancel = await makeOrder("F09-r8-noadapter-cancel");
+      const origFindAdapter = (
+        b.service as unknown as { findAdapter: (p: string) => unknown }
+      ).findAdapter.bind(b.service);
+      const origTx = b.repository.withTransaction.bind(b.repository);
+      const origMark = b.repository.markAcceptRelayDispatched.bind(
+        b.repository,
+      );
+      let hideAdapter = false;
+      let injectedCancel = false;
+      (
+        b.service as unknown as { findAdapter: (p: string) => unknown }
+      ).findAdapter = (p: string) => {
+        if (hideAdapter) {
+          return undefined;
+        }
+        return origFindAdapter(p);
+      };
+      b.repository.withTransaction = async (fn) => {
+        if (hideAdapter && !injectedCancel) {
+          injectedCancel = true;
+          await a.ctrl.syncNativeStatus(
+            idCancel,
+            {
+              nativeStatus: "cancelled_by_platform",
+              payload: { providerSequence: 3 },
+            },
+            "r8-2c-c3",
+          );
+        }
+        return origTx(fn);
+      };
+      // Trigger after pre-dispatch finds adapter once, then hide adapter for post-dispatch check
+      b.repository.markAcceptRelayDispatched = async (...args) => {
+        const res = await origMark(...args);
+        hideAdapter = true;
+        return res;
+      };
+      await b.ctrl
+        .acceptForwardedOrder(idCancel, driverIdent(driverId), {}, "r8-2c-acc")
+        .catch(() => undefined);
+      b.repository.markAcceptRelayDispatched = origMark;
+      (
+        b.service as unknown as { findAdapter: (p: string) => unknown }
+      ).findAdapter = origFindAdapter;
+      b.repository.withTransaction = origTx;
+      expect(injectedCancel).toBe(true);
+      expect(db.readDurable(idCancel)?.status).toBe("cancelled_by_platform");
+      await expect(
+        a.ctrl.syncNativeStatus(
+          idCancel,
+          { nativeStatus: "completed", payload: { providerSequence: 2 } },
+          "r8-2c-late2",
+        ),
+      ).rejects.toMatchObject({ status: 409 });
+
+      const idBc = await makeOrder("F09-r8-noadapter-bc");
+      let injectedBc = false;
+      hideAdapter = false;
+      (
+        b.service as unknown as { findAdapter: (p: string) => unknown }
+      ).findAdapter = (p: string) => {
+        if (hideAdapter) {
+          return undefined;
+        }
+        return origFindAdapter(p);
+      };
+      b.repository.withTransaction = async (fn) => {
+        if (hideAdapter && !injectedBc) {
+          injectedBc = true;
+          await a.ctrl.broadcastOrder(
+            idBc,
+            { candidateDriverIds: [driver2] },
+            "r8-2c-bc2",
+          );
+        }
+        return origTx(fn);
+      };
+      b.repository.markAcceptRelayDispatched = async (...args) => {
+        const res = await origMark(...args);
+        hideAdapter = true;
+        return res;
+      };
+      await expect(
+        b.ctrl.acceptForwardedOrder(
+          idBc,
+          driverIdent(driverId),
+          {},
+          "r8-2c-acc2",
+        ),
+      ).rejects.toMatchObject({ status: expect.any(Number) });
+      b.repository.markAcceptRelayDispatched = origMark;
+      (
+        b.service as unknown as { findAdapter: (p: string) => unknown }
+      ).findAdapter = origFindAdapter;
+      b.repository.withTransaction = origTx;
+      expect(injectedBc).toBe(true);
+      expect(db.readDurable(idBc)).toMatchObject({
+        offerEpoch: 2,
+        status: "broadcasted",
+        candidateDriverIds: [driver2],
+        acceptedDriverId: null,
+      });
+    }
+
+    // 2d: relayDriverAccept persistChanges failure + cancel #3 (and true rollback positive control)
+    {
+      const id = await makeOrder("F09-r8-accept-persist-cancel");
+      const origPersist = b.repository.persistChanges.bind(b.repository);
+      const origTx = b.repository.withTransaction.bind(b.repository);
+      let threw = false;
+      let injected = false;
+      b.repository.persistChanges = async (changes, executor) => {
+        if (
+          !threw &&
+          changes.forwardedOrders?.[0]?.status === "accept_pending"
+        ) {
+          threw = true;
+          throw new Error("sim accept persist fail");
+        }
+        return origPersist(changes, executor);
+      };
+      b.repository.withTransaction = async (fn) => {
+        if (threw && !injected) {
+          injected = true;
+          await a.ctrl.syncNativeStatus(
+            id,
+            {
+              nativeStatus: "cancelled_by_platform",
+              payload: { providerSequence: 3 },
+            },
+            "r8-2d-c3",
+          );
+        }
+        return origTx(fn);
+      };
+      await expect(
+        b.ctrl.acceptForwardedOrder(id, driverIdent(driverId), {}, "r8-2d-acc"),
+      ).rejects.toMatchObject({ status: 502 });
+      b.repository.persistChanges = origPersist;
+      b.repository.withTransaction = origTx;
+      expect(injected).toBe(true);
+      expect(db.readDurable(id)?.status).toBe("cancelled_by_platform");
+      await expect(
+        a.ctrl.syncNativeStatus(
+          id,
+          { nativeStatus: "completed", payload: { providerSequence: 2 } },
+          "r8-2d-late2",
+        ),
+      ).rejects.toMatchObject({ status: 409 });
+
+      const idRb = await makeOrder("F09-r8-accept-rollback-pos");
+      let threwRb = false;
+      b.repository.persistChanges = async (changes, executor) => {
+        if (
+          !threwRb &&
+          changes.forwardedOrders?.[0]?.status === "accept_pending"
+        ) {
+          threwRb = true;
+          throw new Error("sim accept true rollback");
+        }
+        return origPersist(changes, executor);
+      };
+      const rbRes = await b.ctrl.acceptForwardedOrder(
+        idRb,
+        driverIdent(driverId),
+        {},
+        "r8-2d-rb-acc",
+      );
+      expect(rbRes.data.outcome).toBe("sync_failed");
+      b.repository.persistChanges = origPersist;
+      expect(db.readDurable(idRb)?.status).toBe("sync_failed");
+      expect(db.readDurable(idRb)?.reconciliationJob?.status).toBe("queued");
+    }
+
+    // 2e: rejectForwardedOrder persistChanges failure + cancel #3 (and true rollback positive control)
+    {
+      const id = await makeOrder("F09-r8-reject-persist-cancel");
+      const origPersist = b.repository.persistChanges.bind(b.repository);
+      const origTx = b.repository.withTransaction.bind(b.repository);
+      let threw = false;
+      let injected = false;
+      b.repository.persistChanges = async (changes, executor) => {
+        if (!threw && changes.forwardedOrders?.[0]?.status === "broadcasted") {
+          threw = true;
+          throw new Error("sim reject persist fail");
+        }
+        return origPersist(changes, executor);
+      };
+      b.repository.withTransaction = async (fn) => {
+        if (threw && !injected) {
+          injected = true;
+          await a.ctrl.syncNativeStatus(
+            id,
+            {
+              nativeStatus: "cancelled_by_platform",
+              payload: { providerSequence: 3 },
+            },
+            "r8-2e-c3",
+          );
+        }
+        return origTx(fn);
+      };
+      await b.ctrl
+        .rejectForwardedOrder(
+          id,
+          driverIdent(driverId),
+          { reason: "busy" },
+          "r8-2e-rej",
+        )
+        .catch(() => undefined);
+      b.repository.persistChanges = origPersist;
+      b.repository.withTransaction = origTx;
+      expect(injected).toBe(true);
+      expect(db.readDurable(id)?.status).toBe("cancelled_by_platform");
+      await expect(
+        a.ctrl.syncNativeStatus(
+          id,
+          { nativeStatus: "completed", payload: { providerSequence: 2 } },
+          "r8-2e-late2",
+        ),
+      ).rejects.toMatchObject({ status: 409 });
+
+      const idRb = await makeOrder("F09-r8-reject-rollback-pos");
+      let threwRb = false;
+      b.repository.persistChanges = async (changes, executor) => {
+        if (
+          !threwRb &&
+          changes.forwardedOrders?.[0]?.status === "broadcasted"
+        ) {
+          threwRb = true;
+          throw new Error("sim reject true rollback");
+        }
+        return origPersist(changes, executor);
+      };
+      await expect(
+        b.ctrl.rejectForwardedOrder(
+          idRb,
+          driverIdent(driverId),
+          { reason: "busy" },
+          "r8-2e-rb-rej",
+        ),
+      ).rejects.toMatchObject({ status: 502 });
+      b.repository.persistChanges = origPersist;
+      expect(db.readDurable(idRb)?.status).toBe("sync_failed");
+      expect(db.readDurable(idRb)?.reconciliationJob?.status).toBe("queued");
+    }
+
+    // 2f: broadcastOrder persistChanges failure after confirmed #1 + cancel #3 (and true rollback preserves lastNativeStatus)
+    {
+      const id = await makeOrder("F09-r8-broadcast-persist-cancel");
+      await b.ctrl.acceptForwardedOrder(
+        id,
+        driverIdent(driverId),
+        {},
+        "r8-2f-acc",
+      );
+      await a.ctrl.syncNativeStatus(
+        id,
+        {
+          nativeStatus: "confirmed_by_platform",
+          payload: { providerSequence: 1 },
+        },
+        "r8-2f-conf",
+      );
+      const origPersist = b.repository.persistChanges.bind(b.repository);
+      const origTx = b.repository.withTransaction.bind(b.repository);
+      let threw = false;
+      let injected = false;
+      b.repository.persistChanges = async (changes, executor) => {
+        if (!threw && changes.forwardedOrders?.[0]?.offerEpoch === 2) {
+          threw = true;
+          throw new Error("sim broadcast persist fail");
+        }
+        return origPersist(changes, executor);
+      };
+      b.repository.withTransaction = async (fn) => {
+        if (threw && !injected) {
+          injected = true;
+          await a.ctrl.syncNativeStatus(
+            id,
+            {
+              nativeStatus: "cancelled_by_platform",
+              payload: { providerSequence: 3 },
+            },
+            "r8-2f-c3",
+          );
+        }
+        return origTx(fn);
+      };
+      await expect(
+        b.ctrl.broadcastOrder(
+          id,
+          { candidateDriverIds: [driver2] },
+          "r8-2f-bc2",
+        ),
+      ).rejects.toMatchObject({ status: 502 });
+      b.repository.persistChanges = origPersist;
+      b.repository.withTransaction = origTx;
+      expect(injected).toBe(true);
+      expect(db.readDurable(id)?.status).toBe("cancelled_by_platform");
+      await expect(
+        a.ctrl.syncNativeStatus(
+          id,
+          { nativeStatus: "completed", payload: { providerSequence: 2 } },
+          "r8-2f-late2",
+        ),
+      ).rejects.toMatchObject({ status: 409 });
+
+      const idRb = await makeOrder("F09-r8-broadcast-rollback-pos");
+      await b.ctrl.acceptForwardedOrder(
+        idRb,
+        driverIdent(driverId),
+        {},
+        "r8-2f-rb-acc",
+      );
+      await a.ctrl.syncNativeStatus(
+        idRb,
+        {
+          nativeStatus: "confirmed_by_platform",
+          payload: { providerSequence: 1 },
+        },
+        "r8-2f-rb-conf",
+      );
+      let threwRb = false;
+      b.repository.persistChanges = async (changes, executor) => {
+        if (!threwRb && changes.forwardedOrders?.[0]?.offerEpoch === 2) {
+          threwRb = true;
+          throw new Error("sim broadcast true rollback");
+        }
+        return origPersist(changes, executor);
+      };
+      await expect(
+        b.ctrl.broadcastOrder(
+          idRb,
+          { candidateDriverIds: [driver2] },
+          "r8-2f-rb-bc2",
+        ),
+      ).rejects.toMatchObject({ status: 502 });
+      b.repository.persistChanges = origPersist;
+      const durRb = db.readDurable(idRb)!;
+      expect(durRb.status).toBe("sync_failed");
+      expect(durRb.offerEpoch).toBe(1);
+      expect(durRb.lastNativeStatus).toBe("confirmed_by_platform");
+      expect(durRb.lastSyncError?.payload?.recordedPlatformOutcome).toBe(
+        "confirmed_by_platform",
+      );
+    }
+  });
 });
