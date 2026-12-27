@@ -594,6 +594,31 @@ it.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
         const base = reconcilePair(yes.after, no.after, [yes.pin, no.pin]);
         expect(base.livePasses).toBe(0);
         expect(Object.values(base.totals)).toEqual(Array(7).fill(1));
+        const consumedCommand = await yes.db.query<{
+          consumed_command_id: string | null;
+        }>(
+          "SELECT consumed_command_id::text FROM voice.confirmation WHERE confirmation_id=$1",
+          [yes.pin.confirmationId],
+        );
+        expect(consumedCommand.rows).toHaveLength(1);
+        if (consumedCommand.rows[0]!.consumed_command_id !== null) {
+          await yes.db.query(
+            "UPDATE voice.confirmation SET consumed_command_id=NULL WHERE confirmation_id=$1",
+            [yes.pin.confirmationId],
+          );
+          try {
+            expect(await yes.snapshot()).toEqual(yes.after);
+          } finally {
+            await yes.db.query(
+              "UPDATE voice.confirmation SET consumed_command_id=$1 WHERE confirmation_id=$2",
+              [
+                consumedCommand.rows[0]!.consumed_command_id,
+                yes.pin.confirmationId,
+              ],
+            );
+          }
+        }
+        expect((await yes.snapshot()).bookingDecision).toBe("consent");
         // F5: real migrated rows, unchanged independent plan/answer and seven
         // counters. Every single-field corruption must fail in the same snapshot;
         // restore it before the next probe and require the original positive.
@@ -623,6 +648,7 @@ it.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
             hash("other-receipt"),
           ],
           ["voice.command_receipt", "brand_id", "intent_id", "other-brand"],
+          ["voice.command_receipt", "call_id", "intent_id", "other-call"],
           [
             "voice.work_item",
             "payload_ref",

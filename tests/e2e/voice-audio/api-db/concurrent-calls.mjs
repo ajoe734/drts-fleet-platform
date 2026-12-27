@@ -351,7 +351,8 @@ export async function readConcurrentCall(tx, readEffects, pinned) {
    i.target_resource_type AS intent_resource_type, i.target_resource_ref AS intent_resource_ref,
    pc.snapshot_hash AS confirmation_snapshot_hash,
    pc.confirmed_at IS NOT NULL AS confirmation_confirmed, pc.consumed_command_id::text AS consumed_command_id,
-   cr.command_id::text, cr.brand_id AS receipt_brand_id, cr.action AS receipt_action,
+   cr.command_id::text, cr.brand_id AS receipt_brand_id, cr.call_id AS receipt_call_id,
+   cr.action AS receipt_action,
    cr.payload_hash AS receipt_payload_hash, cr.status AS receipt_status,
    cr.order_id AS receipt_order_id,
    wr.voice_session_id::text AS dispatch_session_id, wr.dedupe_key AS dispatch_dedupe_key,
@@ -489,6 +490,7 @@ export async function readConcurrentCall(tx, readEffects, pinned) {
       r.consumed_command_id === r.command_id) &&
     r.receipt_brand_id === r.scope_brand_id &&
     r.receipt_brand_id === r.order_brand_id &&
+    r.receipt_call_id === r.call_id &&
     r.receipt_action === r.intent_action &&
     r.receipt_payload_hash === commandPayload &&
     r.receipt_status === "succeeded" &&
