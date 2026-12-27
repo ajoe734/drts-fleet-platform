@@ -97,6 +97,10 @@ export class ExternalMediaSocket {
   };
   /** Estimated time at which the PBX has played everything sent so far. */
   private playedUntil = 0;
+  /** Sub-frame tail of the last speech chunk, kept in order for the next
+   * write. The PBX drops a tail shorter than its frame size, so it is never
+   * sent alone nor counted as playable time. */
+  private frameCarry: Uint8Array = new Uint8Array(0);
   private readbackTimer?: ReturnType<typeof setTimeout>;
   private playout?: {
     frame: Uint8Array;
@@ -138,6 +142,7 @@ export class ExternalMediaSocket {
    */
   private handleTransportDetach(reason: string): void {
     this.stopPairedPlayout();
+    this.frameCarry = new Uint8Array(0);
     this.closed = true;
     this.invalidatePlaybackBoundary();
     const discarded = this.queue.splice(0, this.queue.length);
@@ -308,6 +313,7 @@ export class ExternalMediaSocket {
     if (idle) idle.onlyClockFrames = true;
     // The PBX drops its whole queue (chan_websocket.c L880-L888).
     this.playedUntil = 0;
+    this.frameCarry = new Uint8Array(0);
     // A cleared queue can miss the next 20 ms bridge tick before our timer
     // runs, including when a caller barges in with no pending response.
     this.refillPairedPlayout();
@@ -489,26 +495,46 @@ export class ExternalMediaSocket {
     return true;
   }
 
-  private transmitAudio(chunk: Uint8Array): void {
+  private transmitAudio(input: Uint8Array): void {
     if (this.playout) this.playout.onlyClockFrames = false;
-    try {
-      this.socket.send(chunk);
-    } catch (error) {
-      this.invalidatePlaybackBoundary();
-      throw error;
+    const size = this.optimalFrameSize;
+    let chunk = input;
+    // Only an authorized, clocked leg re-frames; fenced readbacks keep their
+    // strict check below and every other leg sends chunks unchanged.
+    if (size && this.playout && !this.playbackCapture) {
+      if (this.frameCarry.length) {
+        const joined = new Uint8Array(this.frameCarry.length + input.byteLength);
+        joined.set(this.frameCarry, 0);
+        joined.set(input, this.frameCarry.length);
+        chunk = joined;
+      }
+      const whole = chunk.byteLength - (chunk.byteLength % size);
+      this.frameCarry = chunk.slice(whole);
+      chunk = chunk.subarray(0, whole);
     }
-    this.playedUntil =
-      Math.max(this.playedUntil, performance.now()) +
-      chunk.byteLength / CARRIER_BYTES_PER_MS;
+    if (chunk.byteLength !== 0) {
+      try {
+        this.socket.send(chunk);
+      } catch (error) {
+        this.frameCarry = new Uint8Array(0);
+        this.invalidatePlaybackBoundary();
+        throw error;
+      }
+      // Only whole frames the PBX will queue count as playable time.
+      this.playedUntil =
+        Math.max(this.playedUntil, performance.now()) +
+        chunk.byteLength / CARRIER_BYTES_PER_MS;
+    }
     const capture = this.playbackCapture;
     if (!capture) return;
     // Unless media buffering is active, Asterisk 22.12.0 drops a tail shorter
     // than its frame size and reports nothing (chan_websocket.c L1104-L1137),
     // so no later marker can reveal the loss.
     if (
-      !this.optimalFrameSize ||
-      chunk.byteLength === 0 ||
-      chunk.byteLength % this.optimalFrameSize !== 0
+      !size ||
+      input.byteLength === 0 ||
+      input.byteLength % size !== 0 ||
+      this.frameCarry.length !== 0
     ) {
       this.invalidatePlaybackBoundary();
       return;
@@ -530,6 +556,7 @@ export class ExternalMediaSocket {
   close(): void {
     if (this.closed) return;
     this.stopPairedPlayout();
+    this.frameCarry = new Uint8Array(0);
     this.closed = true;
     this.invalidatePlaybackBoundary();
     try {

@@ -952,6 +952,41 @@ describe("paired silence after a PBX flush", () => {
   });
 });
 
+describe("sub-frame speech chunks on an authorized leg", () => {
+  const speech = (n: number, v: number) => Buffer.alloc(n, v);
+  const bytes = (sent: Wire["sent"]) =>
+    sent.filter((x): x is Uint8Array => typeof x !== "string");
+  it("sends only whole frames in order and never counts a dropped tail as playable", async () => {
+    const { gateway, media } = await pairedGateway();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    gateway.flush(sessionId);
+    media.sent.length = 0;
+    const a = vi.fn();
+    const b = vi.fn();
+    gateway.sendAudio(sessionId, speech(80, 1), a);
+    expect(a).toHaveBeenCalledOnce();
+    expect(bytes(media.sent).filter((x) => x[0] === 1)).toHaveLength(0);
+    gateway.sendAudio(sessionId, speech(80, 2), b);
+    expect(b).toHaveBeenCalledOnce();
+    const speechFrames = bytes(media.sent).filter((x) => x[0] === 1 || x[79] === 2);
+    expect(speechFrames).toHaveLength(1);
+    expect(speechFrames[0]).toHaveLength(160);
+    expect([...speechFrames[0]!.subarray(0, 80)].every((x) => x === 1)).toBe(true);
+    expect([...speechFrames[0]!.subarray(80)].every((x) => x === 2)).toBe(true);
+  });
+  it("drops a pending tail on flush so it never leaks into the next speech", async () => {
+    const { gateway, media } = await pairedGateway();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    gateway.sendAudio(sessionId, speech(80, 1), vi.fn());
+    gateway.flush(sessionId);
+    media.sent.length = 0;
+    gateway.sendAudio(sessionId, speech(160, 3), vi.fn());
+    const out = bytes(media.sent).filter((x) => x.some((y) => y === 3 || y === 1));
+    expect(out).toHaveLength(1);
+    expect(out[0]!.every((x) => x === 3)).toBe(true);
+  });
+});
+
 describe("paired silence after a confirmed marker", () => {
   async function prompt(armed = true) {
     const { gateway, media } = await pairedGateway();
