@@ -22329,7 +22329,7 @@ export class OwnedMobilityService
 
     // Both approved and approval-exempt reservations stay in "created".
     // Opening the confirmation window changes only their queue projection.
-    const dispatchableEnterpriseBooking =
+    const eligibleEnterpriseBooking =
       order.status === "created" &&
       order.businessDispatchSubtype === "enterprise_dispatch" &&
       Boolean(order.bookingId) &&
@@ -22343,7 +22343,7 @@ export class OwnedMobilityService
       );
     if (
       order.dispatchSemantics === "reservation" &&
-      (order.status === "ready_for_dispatch" || dispatchableEnterpriseBooking) &&
+      (order.status === "ready_for_dispatch" || eligibleEnterpriseBooking) &&
       order.reservationHoldStatus === "requested" &&
       this.isWithinConfirmationWindow(order, now)
     ) {
