@@ -111,7 +111,7 @@ const row = await caller.reply();
 基準共 16 個分支，其中 13 個為 `missing_branch_audio`。
 `VOICE-E2E-86-RUN-001-DEV-6` 接回獨立的 [booking-responses.mjs](./booking-responses.mjs) 輔助目錄後，共 10 個分支可用（3 原案例 + 7 通過雙 ASR 2×11 ≥ 8/11 的輔助語音：`pickup`、`dropoff`、`party`、`timing`、`repeat`、`pardon`、`unclear`），6 個分支維持 `missing_branch_audio`（2 個未達雙 ASR 門檻：`route`、`correct`；4 個依 `VA-B01` 明確拒絕：`entrance`、`needs`、`contact`、`affirm`）。各分支起源以 `origin`（`original_case_turn` / `b01_auxiliary_response` / `unsupported_branch`）嚴格區分，並核對允許階段（`allowed_stages`）與次數上限。完整來源、雜湊與雙 ASR 結果見 [booking-responses.md](./booking-responses.md)。
 
-`questionBranch` 已加嚴阻擋無依據與誤同意路徑：入口/門側 → `entrance`、行李/輪椅/兒童座椅/寵物/特殊需求 → `needs`、電話/聯絡人 → `contact`、中壢/`VA-R06`/其他路街/錯人數/預約宣稱 → `correct`；僅明確要求重述整句（`請再說一次` / `請再說一次完整需求`）才可重播 `request`；`affirm` 遇到否定轉 `correct`、遇到不清楚或開放澄清轉 `pardon`，其本身維持無音檔拒絕並絕不得觸發確認。覆誦後 `intent` 為 `affirm`、`yes`、`unclear` 或未指定時一律選用 `unclear` 非確認語音，絕不選 `utt_b01_02`。
+`questionBranch` 已在 B01 端按實際問項與對話歷史判定，不再沿用 `full-booking/policy.mjs` 的粗分類：門/入口/大廳/樓層/棟館（如「請問要在哪個門上車」）→ `entrance`、車型/車種/幾人座/行李/輪椅/兒童座椅/寵物/特殊需求/付款（如「請問您要什麼車型」）→ `needs`、電話/聯絡人 → `contact`、中壢/`VA-R06`/其他路街/錯人數/預約宣稱 → `correct`、時間＋上車（如「請問要幾點上車」）→ `timing`、多欄位同時詢問或下車時間（如「請問幾點在哪裡上車」、「請問要幾點下車」）→ `pardon`。只有明確要求完整重述（如「請再說一次完整需求」）或緊接首輪 `request` 後的裸「請再說一次」才可重播 `utt_b01_01`（受次數上限約束）；追問回覆後的裸「請再說一次」一律轉 `pardon`，不得重播原訂單。`affirm` 遇到否定轉 `correct`、遇到不清楚或開放澄清轉 `pardon`，其本身維持無音檔拒絕並絕不得觸發確認。覆誦後 `intent` 為 `affirm`、`yes`、`unclear` 或未指定時一律選用 `unclear` 非確認語音，絕不選 `utt_b01_02`。
 [policy.nextTurn](../provider/full-booking/policy.mjs) 只判斷分支，不使用 DEV-4 的句子。
 兩個地圖都用 audio-pickup、audio-dropoff，故另核對
 [COMPOSE 合成地址](./isolated-wiring.mjs) 和提案完整條件。南港軟體園區二期在此地圖

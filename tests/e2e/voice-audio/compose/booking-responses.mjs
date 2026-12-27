@@ -17,6 +17,10 @@ export const BOOKING_RESPONSE_CASE_ID = "VA-B01";
 export const BOOKING_RESPONSE_PACKET_BYTES = 160;
 export const B01_CONTEXT_SHA256 =
   "83154deeb64f580f8d9b6375b2e51f1c70c5ccf76fe2df01cc3f955c18e05683";
+export const BOOKING_RESPONSE_CRITERIA_SHA256 =
+  "082c93922e202abf36896bb437610259939b58502330e5d66be3990e67f7c74d";
+export const BOOKING_RESPONSE_CRITERIA_V2_SHA256 =
+  "889ad4bf2df533966fb589d8cbb6da0db4fa7ce029bd0741b8e959185c7cf1e2";
 
 export const BOOKING_RESPONSE_LISTENING_RULE = Object.freeze({
   recognisers: Object.freeze(["paraformer", "sense_voice"]),
@@ -35,7 +39,6 @@ const DEFAULT_CASES_URL = new URL(
 );
 const WAV_LOCATION = /^booking-responses\/[a-z0-9][a-z0-9_-]{0,63}\.wav$/u;
 const PCMU_LOCATION = /^booking-responses\/[a-z0-9][a-z0-9_-]{0,63}\.ulaw$/u;
-const SHA256_HEX = /^[a-f0-9]{64}$/u;
 const UTTERANCE_ID = /^utt_[a-f0-9]{32}$/u;
 const COMPOSE_STOPS = Object.freeze({
   pickup: "示例市信義區松壽路20號",
@@ -110,6 +113,7 @@ export const BOOKING_RESPONSE_SPECS = freezeDeep({
       "df0c05d42bc6bd2e6e755c984af38427d308971c4eb8e05e1a0b70ed9a2fe16b",
     pcmuSha256:
       "9c4937ed52eb9584a052d18ed7660deeb34138b7311f811f81cda6e40e9eff5e",
+    criteriaSha256: BOOKING_RESPONSE_CRITERIA_SHA256,
     forbids_confirmation: true,
   },
   dropoff: {
@@ -138,6 +142,7 @@ export const BOOKING_RESPONSE_SPECS = freezeDeep({
       "32f72c27f9b58672abf723a558a9d27610b30016594629e8d8bc277dd2704b2b",
     pcmuSha256:
       "f15f60ea63809b22604a5761bcd269f26ef60fa35b07394bda930d51307a27ad",
+    criteriaSha256: BOOKING_RESPONSE_CRITERIA_SHA256,
     forbids_confirmation: true,
   },
   route: {
@@ -152,9 +157,19 @@ export const BOOKING_RESPONSE_SPECS = freezeDeep({
     provenance: "VA-B01 utt_b01_01 pickup + dropoff (both proven stops)",
     approved_text: "上車在信義區松壽路二十號。我要去南港軟體園區二期。",
     text_sha256:
-      "f3840a8a35867b3db945bd669963da215499a1e3ad07bd78c74a1c5fb9312b29",
+      "144a0ac0c0d77ec016c4556ff04cb544b1c8f55fdf3421eb21c90a13cb8afed1",
+    required_terms: [
+      "上車",
+      "信義區",
+      "松壽路二十號",
+      "要去",
+      "南港軟體園區二期",
+    ],
+    required_terms_sha256:
+      "6c10525c3ee885ca68d8c6ff6e80047f8a22ffa8011ad52a4df569fe4eb259f5",
+    short_sentence_exact: false,
     gap_detail:
-      "unachieved_dual_asr: v1 (50 simplified + 24 as_written voices) and v2 (13 bounded attempts) best Paraformer 11/11 (v100, v37) but SenseVoice 0/4 (南港->南崗)",
+      "unachieved_dual_asr: v1 (50 simplified + 26 as_written voices) and v2 (13 bounded attempts) best Paraformer 11/11 (v100, v37) but SenseVoice 0/4 (南港->南崗)",
     forbids_confirmation: true,
   },
   party: {
@@ -183,6 +198,7 @@ export const BOOKING_RESPONSE_SPECS = freezeDeep({
       "d8c07a7dea16aacce96784bd39dd6352b14c987d7677c4e1d777e3aabd09ce9c",
     pcmuSha256:
       "6003f03019c9ba1291f2e97efce711692264fb344198a87f36f4c84301ab1f7e",
+    criteriaSha256: BOOKING_RESPONSE_CRITERIA_SHA256,
     forbids_confirmation: true,
   },
   timing: {
@@ -211,6 +227,7 @@ export const BOOKING_RESPONSE_SPECS = freezeDeep({
       "dbd32e2944c17be451a666440bb9089d7b28bd209ef09ffa0c4925ffe191671b",
     pcmuSha256:
       "01189b2ee7b4f5d0a28391295063767b81815b6adecaba12a6c07f09456a149a",
+    criteriaSha256: BOOKING_RESPONSE_CRITERIA_SHA256,
     forbids_confirmation: true,
   },
   repeat: {
@@ -239,6 +256,7 @@ export const BOOKING_RESPONSE_SPECS = freezeDeep({
       "14f2bb20d9d7a74cb0446c8e9aadfcca75770b242e82d136af2eae5267b0d9f6",
     pcmuSha256:
       "ecd051a3a46a4f1234450bafe41999e12ea7143758754ef7ca3ecae159138783",
+    criteriaSha256: BOOKING_RESPONSE_CRITERIA_SHA256,
     forbids_confirmation: true,
   },
   pardon: {
@@ -267,6 +285,7 @@ export const BOOKING_RESPONSE_SPECS = freezeDeep({
       "2d453fdcc3b947e548d5c7ec1c5c542dfc2a021b909e62350ce13ebb2526dcb0",
     pcmuSha256:
       "7d65ec82db604fecbb67e1a06f0b0d71148ef89f69fe5c901fbcd0cddd741195",
+    criteriaSha256: BOOKING_RESPONSE_CRITERIA_SHA256,
     forbids_confirmation: true,
   },
   correct: {
@@ -283,9 +302,21 @@ export const BOOKING_RESPONSE_SPECS = freezeDeep({
     approved_text:
       "不是這樣，請更正。現在馬上出發。上車在信義區松壽路二十號。我要去南港軟體園區二期。只有一位乘客。",
     text_sha256:
-      "22c3080ff83b052dd17d6e60590df218bf1fc831234d55c06403e4b8cfbf32f6",
+      "396e0983b31f2ba083e6fb83a67a71e0c96196f8aabdb252c604b4b24670a1dd",
+    required_terms: [
+      "不是",
+      "更正",
+      "現在",
+      "信義區",
+      "松壽路二十號",
+      "南港軟體園區二期",
+      "一位乘客",
+    ],
+    required_terms_sha256:
+      "2c5de6007f9ac5ee88f57e484d1adef9d86e1539e7a3c177cac4b252f0141f78",
+    short_sentence_exact: false,
     gap_detail:
-      "unachieved_dual_asr: v1 (5 voices: 不對->部隊) and v2 (7 bounded attempts) best Paraformer 11/11 (v100) but SenseVoice 0/4 (南港->南崗)",
+      "unachieved_dual_asr: v1 (8 as_written voices: 不對->部隊) and v2 (7 bounded attempts) best Paraformer 11/11 (v100) but SenseVoice 0/4 (南港->南崗)",
     forbids_confirmation: true,
   },
   unclear: {
@@ -315,6 +346,7 @@ export const BOOKING_RESPONSE_SPECS = freezeDeep({
       "89c11a12f4c17dd498ef514e5e33885dee0e01392b624f2cb376c14c182e064f",
     pcmuSha256:
       "014888e432db8ae9c9601c6a0c826e50835492dc37e264170f1435d54df127a1",
+    criteriaSha256: BOOKING_RESPONSE_CRITERIA_SHA256,
     forbids_confirmation: true,
   },
   entrance: {
@@ -340,7 +372,7 @@ export const BOOKING_RESPONSE_SPECS = freezeDeep({
     allowed_stages: ["pre_readback"],
     category: "needs_unsupported",
     refusal_reason:
-      "VA-B01 does not specify luggage, wheelchair, child seat, pets, or special needs; fabrication prohibited",
+      "VA-B01 does not specify vehicle type, luggage, wheelchair, child seat, pets, or special needs; fabrication prohibited",
     forbids_confirmation: true,
   },
   contact: {
@@ -406,8 +438,6 @@ function checkListening(listening, spec) {
     listening.paddings !== paddings ||
     listening.required !== required ||
     listening.short_sentence_exact !== spec.short_sentence_exact ||
-    typeof listening.criteria_sha256 !== "string" ||
-    !SHA256_HEX.test(listening.criteria_sha256) ||
     !recognisers.every(
       (name) =>
         Number.isSafeInteger(listening[name]) &&
@@ -416,6 +446,9 @@ function checkListening(listening, spec) {
     )
   ) {
     throw new Error("clip_listening_unqualified");
+  }
+  if (listening.criteria_sha256 !== spec.criteriaSha256) {
+    throw new Error("criteria_sha256_mismatch");
   }
 }
 
@@ -473,9 +506,16 @@ export async function loadBookingResponses({
   if (rawManifest.b01_context_sha256 !== contextHash) {
     throw new Error("b01_context_mismatch");
   }
+  if (rawManifest.criteria_v2_sha256 !== BOOKING_RESPONSE_CRITERIA_V2_SHA256) {
+    throw new Error("criteria_sha256_mismatch");
+  }
 
   const corpusDigests = new Set();
+  const corpusUtteranceIds = new Set();
   for (const asset of corpusAssets) {
+    if (typeof asset?.utterance_id === "string") {
+      corpusUtteranceIds.add(asset.utterance_id);
+    }
     if (asset?.original?.sha256) corpusDigests.add(asset.original.sha256);
     if (asset?.transcoded?.sha256) corpusDigests.add(asset.transcoded.sha256);
   }
@@ -508,7 +548,8 @@ export async function loadBookingResponses({
     if (
       typeof clip.utterance_id !== "string" ||
       !UTTERANCE_ID.test(clip.utterance_id) ||
-      seenUtteranceIds.has(clip.utterance_id)
+      seenUtteranceIds.has(clip.utterance_id) ||
+      corpusUtteranceIds.has(clip.utterance_id)
     ) {
       throw new Error("duplicate_utterance_id");
     }
@@ -653,6 +694,8 @@ export async function loadBookingResponses({
     schema_version: BOOKING_RESPONSE_SCHEMA_VERSION,
     catalog_version: BOOKING_RESPONSE_CATALOG_VERSION,
     b01_context_sha256: contextHash,
+    criteria_sha256: BOOKING_RESPONSE_CRITERIA_SHA256,
+    criteria_v2_sha256: BOOKING_RESPONSE_CRITERIA_V2_SHA256,
     specs: BOOKING_RESPONSE_SPECS,
     byBranch,
     playbackAssets: Object.freeze(playbackAssets),

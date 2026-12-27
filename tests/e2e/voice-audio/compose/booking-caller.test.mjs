@@ -481,7 +481,96 @@ test("only a request to repeat the whole request reuses it, bounded by nextTurn"
     auxRow("pardon").media.transcoded_sha256,
   );
   assert.notEqual(pardonReply.transcoded_sha256, request.sha256);
+
+  // Explicit full-request repeat right after open replays up to the 2-replay limit.
+  const explicitOpen = await open(t, false);
+  explicitOpen.heard = "請再說一次完整需求";
+  for (let i = 0; i < 2; i++) {
+    const r = await explicitOpen.reply();
+    assert.equal(r.branch, "request");
+    assert.equal(r.origin, "original_case_turn");
+    assert.equal(r.transcoded_sha256, request.sha256);
+    explicitOpen.receive(false, wav, r.transcoded_sha256);
+  }
+  assert.equal((await explicitOpen.reply()).reason, "branch_limit");
+
+  // Bare repeat after a follow-up turn must NOT replay the full request.
+  for (const [label, q1] of [
+    ["party", "請問幾位乘客"],
+    ["dropoff", "要去哪裡"],
+  ]) {
+    const afterFollowup = await open(t, false);
+    afterFollowup.heard = q1;
+    const first = await afterFollowup.reply();
+    assert.equal(first.branch, label);
+    afterFollowup.receive(false, wav, first.transcoded_sha256);
+    afterFollowup.heard = "請再說一次";
+    const second = await afterFollowup.reply();
+    assert.equal(second.branch, "pardon", label);
+    assert.equal(second.status, "would_play", label);
+    assert.equal(
+      second.transcoded_sha256,
+      auxRow("pardon").media.transcoded_sha256,
+      label,
+    );
+    assert.notEqual(second.transcoded_sha256, request.sha256, label);
+  }
+
+  // Explicit full-request repeat after a follow-up replays request up to branch_limit.
+  const explicitAfterParty = await open(t, false);
+  explicitAfterParty.heard = "請問幾位乘客";
+  const partyReply = await explicitAfterParty.reply();
+  assert.equal(partyReply.branch, "party");
+  explicitAfterParty.receive(false, wav, partyReply.transcoded_sha256);
+  explicitAfterParty.heard = "請再說一次完整需求";
+  for (let i = 0; i < 2; i++) {
+    const r = await explicitAfterParty.reply();
+    assert.equal(r.branch, "request");
+    assert.equal(r.origin, "original_case_turn");
+    assert.equal(r.transcoded_sha256, request.sha256);
+    explicitAfterParty.receive(false, wav, r.transcoded_sha256);
+  }
+  assert.equal((await explicitAfterParty.reply()).reason, "branch_limit");
 });
+
+for (const [label, question, branch] of [
+  ["door pickup (trad)", "請問要在哪個門上車", "entrance"],
+  ["door pickup (simp)", "请问要在哪个门上车", "entrance"],
+  ["pickup time (trad)", "請問要幾點上車", "timing"],
+  ["pickup time (simp)", "请问要几点上车", "timing"],
+  ["vehicle type (trad)", "請問您要什麼車型", "needs"],
+  ["vehicle type (simp)", "请问您要什么车型", "needs"],
+  ["multi-slot time+pickup", "請問幾點在哪裡上車", "pardon"],
+  ["arrival dropoff time", "請問要幾點下車", "pardon"],
+  ["pickup location positive", "請問在哪裡上車", "pickup"],
+  ["pickup address positive", "請問上車地址", "pickup"],
+  ["dropoff destination positive", "請問目的地是哪裡", "dropoff"],
+  ["party count positive", "請問有幾個人", "party"],
+  ["timing departure positive", "請問幾點出發", "timing"],
+])
+  test(
+    "B01 question classifier routes " + label + " without substitute audio",
+    async (t) => {
+      const s = await open(t, false);
+      s.heard = question;
+      const row = await s.reply();
+      assert.equal(row.branch, branch, question);
+      if (approvedAux.includes(branch)) {
+        const expected = auxRow(branch);
+        assert.equal(row.status, "would_play", question);
+        assert.equal(row.origin, "b01_auxiliary_response", question);
+        assert.equal(
+          row.transcoded_sha256,
+          expected.media.transcoded_sha256,
+          question,
+        );
+      } else {
+        assert.equal(row.status, "blocked", question);
+        assert.equal(row.reason, "missing_branch_audio", question);
+        assert.equal(row.transcoded_sha256, undefined, question);
+      }
+    },
+  );
 
 test("affirm, negation, clarification, address change, and reservation never trigger confirmation", async (t) => {
   // Pre-readback bare affirm stays refused with missing_branch_audio.

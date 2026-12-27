@@ -16,9 +16,12 @@ import { pathToFileURL } from "node:url";
 import { scanObjectForDeniedPatterns } from "../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import { validateCorpus } from "../../../fixtures/voice-audio-e2e/validate.mjs";
 import { transcodeWavToPcmu } from "../../../fixtures/voice-audio-e2e/wav.mjs";
+import { bookingMaterials } from "./booking-caller.mjs";
 import {
   B01_CONTEXT_SHA256,
   BOOKING_RESPONSE_CATALOG_VERSION,
+  BOOKING_RESPONSE_CRITERIA_SHA256,
+  BOOKING_RESPONSE_CRITERIA_V2_SHA256,
   BOOKING_RESPONSE_SPECS,
   b01ContextDigest,
   loadBookingResponses,
@@ -61,6 +64,8 @@ test("loads checked-in B01 auxiliary response catalog with strict provenance and
   const loaded = await loadBookingResponses({ corpusAssets });
   assert.equal(loaded.catalog_version, BOOKING_RESPONSE_CATALOG_VERSION);
   assert.equal(loaded.b01_context_sha256, B01_CONTEXT_SHA256);
+  assert.equal(loaded.criteria_sha256, BOOKING_RESPONSE_CRITERIA_SHA256);
+  assert.equal(loaded.criteria_v2_sha256, BOOKING_RESPONSE_CRITERIA_V2_SHA256);
   assert.equal(b01ContextDigest(casesJson.cases), B01_CONTEXT_SHA256);
 
   assert.deepEqual([...loaded.approvedBranches].sort(), [
@@ -413,4 +418,108 @@ test("rejects unqualified dual-ASR scores, wrong version/recipe, and drifted VA-
     }),
     /b01_context_mismatch/,
   );
+});
+
+test("verifies approved text and required_terms SHA-256 across all approved and unachieved specs", () => {
+  const checked = [];
+  for (const [branch, spec] of Object.entries(BOOKING_RESPONSE_SPECS)) {
+    if (!Object.hasOwn(spec, "approved_text")) continue;
+    checked.push(branch);
+    assert.equal(
+      sha256(spec.approved_text),
+      spec.text_sha256,
+      `${branch} text_sha256`,
+    );
+    assert.equal(
+      sha256(JSON.stringify(spec.required_terms)),
+      spec.required_terms_sha256,
+      `${branch} required_terms_sha256`,
+    );
+    if (spec.authorization === "approved_auxiliary") {
+      assert.equal(
+        sha256(spec.synthesis_input),
+        spec.input_sha256,
+        `${branch} input_sha256`,
+      );
+      assert.equal(
+        spec.criteriaSha256,
+        BOOKING_RESPONSE_CRITERIA_SHA256,
+        `${branch} criteriaSha256`,
+      );
+    }
+  }
+  assert.deepEqual(checked.sort(), [
+    "correct",
+    "dropoff",
+    "pardon",
+    "party",
+    "pickup",
+    "repeat",
+    "route",
+    "timing",
+    "unclear",
+  ]);
+});
+
+test("rejects mismatched criteria hashes and cross-manifest utterance_id collisions in both loader and bookingMaterials", async () => {
+  const materials = await bookingMaterials(corpusManifest);
+  assert.equal(
+    materials.responses.criteria_sha256,
+    BOOKING_RESPONSE_CRITERIA_SHA256,
+  );
+  assert.equal(
+    materials.responses.criteria_v2_sha256,
+    BOOKING_RESPONSE_CRITERIA_V2_SHA256,
+  );
+  const mergedIds = materials.playbackAssets.map((a) => a.utterance_id);
+  assert.equal(new Set(mergedIds).size, mergedIds.length);
+
+  const badClipCriteria = structuredClone(responseManifest);
+  badClipCriteria.clips[0].listening.criteria_sha256 = "0".repeat(64);
+  await assert.rejects(
+    loadBookingResponses({ manifest: badClipCriteria, corpusAssets }),
+    /criteria_sha256_mismatch/,
+  );
+  await assert.rejects(
+    bookingMaterials(corpusManifest, { responseManifest: badClipCriteria }),
+    /criteria_sha256_mismatch/,
+  );
+
+  const badTopCriteria = structuredClone(responseManifest);
+  badTopCriteria.criteria_v2_sha256 = "0".repeat(64);
+  await assert.rejects(
+    loadBookingResponses({ manifest: badTopCriteria, corpusAssets }),
+    /criteria_sha256_mismatch/,
+  );
+  await assert.rejects(
+    bookingMaterials(corpusManifest, { responseManifest: badTopCriteria }),
+    /criteria_sha256_mismatch/,
+  );
+
+  const missingTopCriteria = structuredClone(responseManifest);
+  delete missingTopCriteria.criteria_v2_sha256;
+  await assert.rejects(
+    loadBookingResponses({ manifest: missingTopCriteria, corpusAssets }),
+    /criteria_sha256_mismatch/,
+  );
+  await assert.rejects(
+    bookingMaterials(corpusManifest, { responseManifest: missingTopCriteria }),
+    /criteria_sha256_mismatch/,
+  );
+
+  for (const existingId of [
+    corpusAssets[0].utterance_id,
+    materials.rows[0].media.utterance_id,
+  ]) {
+    const dupCrossManifest = structuredClone(responseManifest);
+    dupCrossManifest.clips[0].utterance_id = existingId;
+    await assert.rejects(
+      loadBookingResponses({ manifest: dupCrossManifest, corpusAssets }),
+      /duplicate_utterance_id/,
+    );
+    await assert.rejects(
+      bookingMaterials(corpusManifest, { responseManifest: dupCrossManifest }),
+      /duplicate_utterance_id/,
+    );
+  }
 });

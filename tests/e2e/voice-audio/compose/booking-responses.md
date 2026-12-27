@@ -40,7 +40,7 @@
 
 合成工具為 sherpa-onnx `2.0.4` 與 `kokoro-multi-lang-v1_1`（壓縮檔 SHA-256 `b78e1ac4…`，`model.onnx` `99db0bc8…`），以 [wav.mjs](../../../fixtures/voice-audio-e2e/wav.mjs) 轉為 `pcmu_8khz_mono_20ms`（160 bytes/packet），再對 `.ulaw` 兩端各加 0–1000 ms（每 100 ms 一格，共 11 格）靜音進行 Paraformer 與 SenseVoice 離線量測。
 
-- 預註冊判準：`criteria.json`（SHA-256 `082c93922e202abf36896bb437610259939b58502330e5d66be3990e67f7c74d`，保留原檔不動）與 `criteria-v2.json`（SHA-256 `889ad4bf2df533966fb589d8cbb6da0db4fa7ce029bd0741b8e959185c7cf1e2`，僅改寫 `route`、`correct` 措辭，門檻完全未放寬）。
+- 預註冊判準：`criteria.json`（SHA-256 `082c93922e202abf36896bb437610259939b58502330e5d66be3990e67f7c74d`，保留原檔不動）與 `criteria-v2.json`（SHA-256 `889ad4bf2df533966fb589d8cbb6da0db4fa7ce029bd0741b8e959185c7cf1e2`，僅改寫 `route`、`correct` 措辭，門檻完全未放寬）。`loadBookingResponses` 已釘選 `BOOKING_RESPONSE_CRITERIA_SHA256`（逐段核對 `listening.criteria_sha256`）與 `BOOKING_RESPONSE_CRITERIA_V2_SHA256`（核對清單最上層 `criteria_v2_sha256`），並拒絕與主語料 `playbackAssets` 重複的 `utterance_id`。
 - 8 字以內短句（`party`、`timing`）要求全文完全相同；較長句要求全部預定必要詞逐字相符，且不接受同音字或多出否定字（`不没别未无免`）。
 
 | 分支      | 核准繁體文字                               | 模式 / 人聲    | 長度 (ms) | WAV SHA-256 | PCMU SHA-256 | Paraformer | SenseVoice |
@@ -57,8 +57,8 @@
 
 ### 未達標維持缺口（未放寬門檻）
 
-- `route`：v1 原句（50 個 `simplified`、24 個 `as_written` 人聲）與 v2 改寫句（13 次有限掃描）最佳皆達 Paraformer 11/11（v100、v37），但 SenseVoice 為 0/4（將「南港」聽為同音「南崗」）。
-- `correct`：v1 原句（5 個人聲將「不對」聽為「部隊」且「二期一位」連讀誤聽）與 v2 改寫句（7 次有限掃描）最佳達 Paraformer 11/11（v100），但 SenseVoice 為 0/4（將「南港」聽為同音「南崗」）。
+- `route`：v1 原句（50 個 `simplified`、26 個 `as_written` 人聲）與 v2 改寫句（13 次有限掃描）最佳皆達 Paraformer 11/11（v100、v37），但 SenseVoice 為 0/4（將「南港」聽為同音「南崗」）。
+- `correct`：v1 原句（8 個 `as_written` 人聲將「不對」聽為「部隊」且「二期一位」連讀誤聽）與 v2 改寫句（7 次有限掃描）最佳達 Paraformer 11/11（v100），但 SenseVoice 為 0/4（將「南港」聽為同音「南崗」）。
 
 兩者皆不寫入 `booking-responses/manifest.json`，`bookingMaterials` 維持回傳 `missing_branch_audio` 與具體 `gap_detail`。
 

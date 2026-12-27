@@ -126,6 +126,8 @@ export async function bookingMaterials(manifest, options = {}) {
     responses: {
       catalog_version: responses.catalog_version,
       b01_context_sha256: responses.b01_context_sha256,
+      criteria_sha256: responses.criteria_sha256,
+      criteria_v2_sha256: responses.criteria_v2_sha256,
       approved_branches: responses.approvedBranches,
       unachieved_branches: responses.unachievedBranches,
       refused_branches: responses.refusedBranches,
@@ -257,6 +259,24 @@ const variants = {
   厅: "廳",
   楼: "樓",
   线: "線",
+  几: "幾",
+  发: "發",
+  从: "從",
+  帮: "幫",
+  务: "務",
+  终: "終",
+  数: "數",
+  种: "種",
+  间: "間",
+  现: "現",
+  马: "馬",
+  订: "訂",
+  单: "單",
+  层: "層",
+  码: "碼",
+  栋: "棟",
+  馆: "館",
+  复: "複",
 };
 function words(text) {
   return text
@@ -396,12 +416,20 @@ function armedBy(ack) {
   };
 }
 
-function questionBranch(text, next) {
+function questionBranch(text, history) {
   const norm = words(text);
   // 1. Explicitly unsupported facts must never be fabricated or routed elsewhere.
-  if (/入口|出口|大門|側門|北門|南門|東門|西門|門口|哪一側/u.test(norm))
+  if (
+    /入口|出口|門口|門外|門前|大門|側門|後門|前門|正門|北門|南門|東門|西門|(?:哪個|哪一|哪|幾號|什麼)門(?!牌)|哪一側|大廳|幾樓|樓層|哪一棟|哪棟|哪一館|哪館|地下室|停車場/u.test(
+      norm,
+    )
+  )
     return "entrance";
-  if (/輪椅|特殊需求|兒童座椅|安全座椅|行李|寵物|導盲犬|無障礙/u.test(norm))
+  if (
+    /輪椅|特殊需求|兒童座椅|安全座椅|行李|寵物|導盲犬|無障礙|車型|車種|車款|幾人座|哪種車|什麼車|休旅|七人座|九人座|多元計程車|計程車類型|付款|付現|刷卡|發票|統編/u.test(
+      norm,
+    )
+  )
     return "needs";
   if (/電話|聯絡|聯係|聯繫|手機|姓名|貴姓|怎麼稱呼|本人搭/u.test(norm))
     return "contact";
@@ -421,18 +449,74 @@ function questionBranch(text, next) {
   if (/(?:明天|後天|下週)|(?:預約.{0,6}(?:對嗎|正確嗎|是嗎))/u.test(norm))
     return "correct";
 
-  // 3. Only an explicit whole-request repeat may replay utt_b01_01.
-  if (next === "request" && !/^(?:請|麻煩)?再說一次(?:完整需求)?$/u.test(norm))
-    return "pardon";
+  // 3. Classify on B01's actual question cues rather than policy.mjs coarse slots.
+  const confirmPhrasing = /確認|正確|核對|對嗎|是嗎/u;
+  const asksArrivalTime =
+    /(?:幾點|什麼時候|何時|時間).{0,3}(?:下車|到達|抵達)|(?:下車|到達|抵達).{0,3}(?:幾點|什麼時候|何時|時間)/u.test(
+      norm,
+    );
+  const hasTimingAsk =
+    !asksArrivalTime &&
+    /幾點|什麼時候|何時|時間|現在|馬上|立即|即時|預約|預定/u.test(norm);
+  const hasPickupLocationCue =
+    /(?:出發地|起點|目前位置|上車地點|上車地址|接送地點|接送地址|從哪|哪裡上車|哪邊上車|哪兒上車|在哪上車|哪裡出發|哪邊出發|在哪出發|哪裡接|到哪接|哪邊接|上車在哪)/u.test(
+      norm,
+    ) ||
+    (/上車|出發|接您|接你/u.test(norm) && /哪|地點|地址|位置|幾號/u.test(norm));
+  const hasPickupAsk =
+    !asksArrivalTime &&
+    (hasPickupLocationCue || (!hasTimingAsk && /松壽路|信義區/u.test(norm)));
+  const hasDropoffAsk =
+    !asksArrivalTime &&
+    (/(?:目的地|下車地點|下車地址|去哪|到哪|前往|終點|下車在哪|哪裡下車|哪邊下車|在哪下車)/u.test(
+      norm,
+    ) ||
+      (/下車/u.test(norm) && /哪|地點|地址|位置|幾號/u.test(norm)) ||
+      (!hasTimingAsk && /南港|園區街/u.test(norm)));
+  const hasPartyAsk =
+    /(?:幾(?:位|名|個?人)|人數|幾位乘客|多少人|幾個人搭|1位乘客|乘客幾位|乘客數)/u.test(
+      norm,
+    );
 
-  // 4. Never treat negation, clarification, or unclear prompts as affirm.
-  if (next === "affirm") {
-    if (/不要|不是|不對|沒有|沒要|取消|不用/u.test(norm)) return "correct";
-    if (/不清楚|不確定|哪裡|哪邊|哪個|什麼|怎麼|澄清|請說明/u.test(norm))
-      return "pardon";
-    return "affirm";
+  // 4. Resolve unique field, keeping affirm/clarification guards strict.
+  let field = null;
+  if (hasPickupAsk && hasDropoffAsk && !hasPartyAsk && !hasTimingAsk) {
+    field = "route";
+  } else {
+    const active = [
+      hasPickupAsk && "pickup",
+      hasDropoffAsk && "dropoff",
+      hasPartyAsk && "party",
+      hasTimingAsk && "timing",
+    ].filter(Boolean);
+    if (active.length > 1) return "pardon";
+    if (active.length === 1) field = active[0];
   }
-  return next;
+
+  if (field) {
+    if (confirmPhrasing.test(norm) && history.includes(field)) {
+      if (/不清楚|不確定|哪裡|哪邊|哪個|什麼|怎麼|澄清|請說明/u.test(norm))
+        return "pardon";
+      return "affirm";
+    }
+    if (field === "route")
+      return history.includes("route") ? "repeat" : "route";
+    return field;
+  }
+
+  // 5. Only an explicit whole-request repeat (or bare repeat right after request)
+  //    may replay utt_b01_01; after any follow-up turn a bare repeat asks pardon.
+  const explicitFullRepeat =
+    /^(?:不好意思|抱歉)?(?:請|麻煩)?(?:再說一次(?:完整|全部|整段)(?:叫車)?(?:需求|訂單|內容)|(?:完整|全部|整段)(?:叫車)?(?:需求|訂單|內容)?再說一次)$/u.test(
+      norm,
+    );
+  const bareRepeat = /^(?:請|麻煩)?再說一次$/u.test(norm);
+  if (explicitFullRepeat) return "request";
+  if (bareRepeat) return history.at(-1) === "request" ? "request" : "pardon";
+
+  // 6. Generic confirmation phrasing without a specific field requests full readback.
+  if (confirmPhrasing.test(norm)) return "repeat";
+  return "pardon";
 }
 
 function heardAudio(directory, start, end) {
@@ -754,7 +838,7 @@ function bind(
       if (answer !== branch)
         branch = answer === "correct" ? "correct" : "unclear";
     } else if (!first) {
-      branch = questionBranch(question, branch);
+      branch = questionBranch(question, history);
       if (
         (branch === "pardon" &&
           history.filter((t) => t === "pardon").length >= 2) ||
