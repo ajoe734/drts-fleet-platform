@@ -194,6 +194,10 @@ const failures = {
   "equal totals but false dispatch": "wrong_effect_count",
   "unexpected refusal receipt": "wrong_effect_count",
   "partial controls": "peer_missing",
+  "missing post receipt": "candidate_mismatch",
+  "missing observed decision": "wrong_observation",
+  "missing database readback": "wrong_observation",
+  "missing effect": "wrong_effect_count",
   "recording replay": "missing_or_reused_recordingIdSha256",
   "too late": "unfinished_call",
   "closed but carrier still up": "inbound_carrier_not_ended",
@@ -278,6 +282,18 @@ for (const [reason, corrupt] of Object.entries({
   },
   "partial controls": (p) => {
     delete p[1].post.controls.swapScope;
+  },
+  "missing post receipt": (p) => {
+    delete p[0].post;
+  },
+  "missing observed decision": (p) => {
+    delete p[1].observed.decision;
+  },
+  "missing database readback": (p) => {
+    delete p[2].db;
+  },
+  "missing effect": (p) => {
+    delete p[0].db.effects.consumed;
   },
   "recording replay": (p) => {
     p[0].db.recordingIdSha256 = p[0].observed.recordingIdSha256 =
