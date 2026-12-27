@@ -68,6 +68,8 @@ type ComplaintActionOptions<Capture extends boolean> = {
    * server-side callers (the Fleet reply path) set it; it is stored on the
    * timeline entry itself, never decoded from the note text. */
   fleetReplyAttachments?: ComplaintTimelineEntry["fleetReplyAttachments"];
+  /** A Fleet receipt and its note share one server-allocated ID and time. */
+  fleetReply?: { replyId: string; repliedAt: string; actorId: string };
 };
 type ComplaintAuditContext = {
   originalRequestId?: string;
@@ -79,6 +81,7 @@ type AuditedLegacyComplaintPayload = ComplaintAuditContext & {
 };
 type IdentifiedComplaintPayload = ComplaintAuditContext & {
   complaintCommandIdentity: ComplaintCommandIdentity;
+  originalFleetActorId?: string;
   payload: unknown;
 };
 
@@ -1538,13 +1541,51 @@ export class ComplaintService implements OnModuleInit {
     );
   }
 
+  /** Match the original command, even when other notes have been appended.
+   * Its snapshot contains only this mutation's entries. A pending snapshot
+   * must still go through recoverPreparedCommand before acknowledgement. */
+  getFleetReplyForCommand(
+    caseNo: string,
+    command: AddComplaintCaseNoteCommand,
+    commandIdentity: ComplaintCommandIdentity,
+  ) {
+    const prepared = this.findComplaintCommand(
+      "add_complaint_case_note",
+      caseNo,
+      command,
+      { commandIdentity },
+    );
+    if (!prepared) return;
+    const entry = prepared.complaintTimelines[0];
+    if (
+      prepared.complaintTimelines.length !== 1 ||
+      entry?.caseNo !== caseNo ||
+      entry.action !== TIMELINE_ACTIONS.noteAdded ||
+      !entry.fleetReplyAttachments
+    ) {
+      throw new ApiRequestError(
+        409,
+        "IDEMPOTENCY_IN_PROGRESS",
+        "The original Fleet reply is unavailable.",
+      );
+    }
+    return {
+      entryId: entry.entryId,
+      createdAt: entry.createdAt,
+      attachments: entry.fleetReplyAttachments.map((item) => ({ ...item })),
+      actorId: this.identifiedPayload(prepared.matchCommand)
+        ?.originalFleetActorId,
+      confirmed: prepared.confirmed,
+    };
+  }
+
   /** The Fleet case contract permits replies until closed, including a
    * resolved settlement case. Such replies keep the resolution intact. */
   addFleetSettlementCaseNote(
     caseNo: string,
     command: AddComplaintCaseNoteCommand,
     requestId?: string,
-    options?: Pick<ComplaintActionOptions<false>, "fleetReplyAttachments">,
+    options?: ComplaintActionOptions<true>,
   ) {
     const complaintCase = this.requireComplaintCase(caseNo);
     if (complaintCase.category !== "settlement_dispute") {
@@ -1602,17 +1643,24 @@ export class ComplaintService implements OnModuleInit {
       caseNo,
       TIMELINE_ACTIONS.noteAdded,
       command.note.trim(),
-      undefined,
+      options?.fleetReply?.repliedAt,
       options?.fleetReplyAttachments,
     );
-    const isOrdinaryDbWrite = this.isOrdinaryDbWrite(complaintCase.category);
+    if (options?.fleetReply) timelineEntry.entryId = options.fleetReply.replyId;
+    // Only keyed Fleet replies opt settlement notes into the same durable
+    // reservation, rollback and commit-gated audit used by ordinary notes.
+    const prepareNote =
+      this.isOrdinaryDbWrite(complaintCase.category) ||
+      (allowResolvedSettlement &&
+        !!options?.commandIdentity &&
+        this.canonicalDbEnabled());
     const persistence = this.persistChanges(
       {
         complaintCases: [updated],
         complaintTimelines: [timelineEntry],
       },
       "add_complaint_case_note",
-      isOrdinaryDbWrite
+      prepareNote
         ? () =>
             this.revertComplaintCaseMutation(caseNo, complaintCase, [
               timelineEntry.entryId,
@@ -1625,7 +1673,7 @@ export class ComplaintService implements OnModuleInit {
     return this.finishOrdinaryComplaintAction(
       this.cloneComplaintCase(updated),
       persistence,
-      isOrdinaryDbWrite,
+      prepareNote,
       {
         actorId: updated.assigneeId,
         actorType: "ops_user",
@@ -2442,9 +2490,8 @@ export class ComplaintService implements OnModuleInit {
         const persistence = this.settlementPersistence.get(caseNo);
         return persistence ? [persistence] : [];
       });
-      // Only ordinary (rollback-bearing) writes get durable cross-replica
-      // identity protection; settlement-dispute writes keep their existing,
-      // unaffected transaction/wait/refresh machinery (see isOrdinaryDbWrite).
+      // Rollback-bearing writes include ordinary mutations and keyed Fleet
+      // replies to settlement disputes. Other settlements use the direct path.
       const durablePrepareTargets = rollback
         ? affectedCaseNos.flatMap((caseNo) => {
             const complaintCase = (changes.complaintCases ?? []).find(
@@ -2794,6 +2841,9 @@ export class ComplaintService implements OnModuleInit {
           ...options.commandIdentity,
           key: options.commandIdentity.key.trim(),
         },
+        ...(options.fleetReply
+          ? { originalFleetActorId: options.fleetReply.actorId }
+          : {}),
         payload: options.commandPayload ?? command ?? null,
         ...auditContext,
       };
