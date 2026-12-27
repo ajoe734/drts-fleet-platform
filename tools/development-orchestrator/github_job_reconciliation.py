@@ -66,7 +66,7 @@ DRAFT_CI_CHECK_NAMES = frozenset(
         DRAFT_CI_SMOKE_CHECK_NAME,
     }
 )
-ALL_DRAFT_CHECK_NAMES = frozenset({DRAFT_CHECKPOINT_CHECK_NAME, TRANSITION_BRIDGE_CHECK_NAME}) | DRAFT_CI_CHECK_NAMES
+ALL_DRAFT_CHECK_NAMES = frozenset({DRAFT_CHECKPOINT_CHECK_NAME}) | DRAFT_CI_CHECK_NAMES
 FULL_CI_CHECK_NAME = "ci-integ"
 FULL_CI_WORKFLOW_NAME = "CI (integration trunk)"
 FULL_CI_WORKFLOW_PATH = ".github/workflows/ci-integ.yml"
@@ -123,7 +123,7 @@ def _workflow_identity_conflicts(
         return True
     return False
 def _draft_check_expected_workflow(name: Any) -> tuple[str, str] | None:
-    if name in {DRAFT_CHECKPOINT_CHECK_NAME, TRANSITION_BRIDGE_CHECK_NAME}:
+    if name == DRAFT_CHECKPOINT_CHECK_NAME:
         return FULL_CI_WORKFLOW_NAME, FULL_CI_WORKFLOW_PATH
     if name in DRAFT_CI_CHECK_NAMES:
         return REQUIRED_CI_WORKFLOW_NAME, REQUIRED_CI_WORKFLOW_PATH
@@ -516,6 +516,73 @@ def _validate_run_timestamps(
             return None, None, None, "missing_or_invalid_run_timestamps"
 
     return created_at, started_at, updated_at, None
+
+
+INTEG_FULL_CI_INDICATOR_NAMES = frozenset(
+    {
+        FULL_CI_CHECK_NAME,
+        "lint",
+        "typecheck",
+        "Unit test API image",
+        "Unit tests (shard 1)",
+        "Unit tests (shard 2)",
+        "Unit tests (shard 3)",
+        "Unit tests (shard 4)",
+        "Unit tests (shard 1/4)",
+        "Unit tests (shard 2/4)",
+        "Unit tests (shard 3/4)",
+        "Unit tests (shard 4/4)",
+        "integration",
+        "iam-negative-matrix",
+        "build",
+        "i18n-guard",
+        "dependency-security",
+        "orchestrator-tests",
+        "cross-surface-e2e",
+        "ui-route-e2e",
+        "ui-shared-order-e2e",
+        "ui-bureau-acceptance-e2e",
+        "ui-airport-shared-order-e2e",
+    }
+)
+
+
+def _is_waiting_transition_bridge_check(check: Any) -> bool:
+    """Mirror github_bus._is_waiting_transition_bridge_check."""
+    return (
+        isinstance(check, dict)
+        and check.get("name") == TRANSITION_BRIDGE_CHECK_NAME
+        and _norm_upper(check.get("status")) in {"WAITING", "QUEUED", "PENDING", "REQUESTED"}
+    )
+
+
+def _waiting_transition_bridge_run_ids(checks: list[Any]) -> set[int]:
+    """Mirror github_bus._waiting_transition_bridge_run_ids."""
+    bridge_ids = {
+        run_id
+        for check in checks
+        if _is_waiting_transition_bridge_check(check)
+        and (run_id := _extract_run_id(check.get("detailsUrl"))) is not None
+    }
+    if not bridge_ids:
+        return set()
+    active_or_failed_ids = {
+        run_id
+        for check in checks
+        if isinstance(check, dict)
+        and (run_id := _extract_run_id(check.get("detailsUrl"))) is not None
+        and (
+            (
+                check.get("name") in INTEG_FULL_CI_INDICATOR_NAMES
+                and not (
+                    _norm_upper(check.get("status")) == "COMPLETED"
+                    and _norm_upper(check.get("conclusion")) == "SKIPPED"
+                )
+            )
+            or _norm_upper(check.get("conclusion")) in FAILED_WORKFLOW_CONCLUSIONS
+        )
+    }
+    return bridge_ids - active_or_failed_ids
 
 
 def _draft_checkpoint_run_ids(checks: list[Any]) -> set[int]:
@@ -3525,7 +3592,7 @@ def reconcile_contradictory_action_checks(
             head_sha=head_sha,
             head_branch=head_branch,
             pr_number=pr_number,
-            draft_run_ids=draft_run_ids,
+            draft_run_ids=draft_run_ids | _waiting_transition_bridge_run_ids(checks),
         )
 
     cache: dict[tuple[str, ...], tuple[Any, str | None]] = {}

@@ -11764,6 +11764,96 @@ class DraftCiFastCheckReconciliationTests(unittest.TestCase):
         self.assertEqual(surviving, {9001, 9002})
         self.assertEqual(superseded, set())
 
+    def test_same_run_transition_bridge_is_valid_full_ci_and_bridge_failure_is_not_masked(self) -> None:
+        self.assertNotIn(
+            reconciliation.TRANSITION_BRIDGE_CHECK_NAME,
+            reconciliation.ALL_DRAFT_CHECK_NAMES,
+        )
+        run_id = 52048777441
+        ok_checks = [
+            {
+                "__typename": "CheckRun",
+                "workflowName": INTEG_WORKFLOW_NAME,
+                "name": reconciliation.TRANSITION_BRIDGE_CHECK_NAME,
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "detailsUrl": _make_job_url(REPO, run_id, 1001),
+            },
+            {
+                "__typename": "CheckRun",
+                "workflowName": INTEG_WORKFLOW_NAME,
+                "name": "ci-integ",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "detailsUrl": _make_job_url(REPO, run_id, 1002),
+            },
+        ]
+        self.assertEqual(reconciliation._draft_checkpoint_run_ids(ok_checks), set())
+        for chk in ok_checks:
+            self.assertFalse(reconciliation._is_draft_checkpoint_check(chk))
+            self.assertFalse(reconciliation._is_contradictory_check(chk))
+
+        fail_bridge = {
+            "__typename": "CheckRun",
+            "workflowName": INTEG_WORKFLOW_NAME,
+            "name": reconciliation.TRANSITION_BRIDGE_CHECK_NAME,
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+            "detailsUrl": _make_job_url(REPO, run_id, 1003),
+        }
+        self.assertFalse(reconciliation._is_draft_checkpoint_check(fail_bridge))
+        self.assertEqual(reconciliation._draft_checkpoint_run_ids([fail_bridge]), set())
+
+    def test_waiting_transition_bridge_does_not_supersede_earlier_full_ci_failure(self) -> None:
+        base_integ = {
+            "event": "pull_request",
+            "head_sha": HEAD_SHA,
+            "head_branch": BRANCH,
+            "pull_requests": [{"number": PR_NUMBER}],
+            "name": INTEG_WORKFLOW_NAME,
+            "path": ".github/workflows/ci-integ.yml",
+            "workflow_id": INTEG_WORKFLOW_ID,
+            "run_attempt": 1,
+        }
+        runs = {
+            9001: {**base_integ, "id": 9001, "created_at": "2026-12-27T00:50:00Z", "status": "completed", "conclusion": "failure"},
+            9002: {**base_integ, "id": 9002, "created_at": "2026-12-27T00:51:00Z", "status": "waiting", "conclusion": None},
+        }
+        checks = [
+            {
+                "__typename": "CheckRun",
+                "workflowName": INTEG_WORKFLOW_NAME,
+                "name": "ci-integ",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "detailsUrl": _make_job_url(REPO, 9001, 101),
+            },
+            {
+                "__typename": "CheckRun",
+                "workflowName": INTEG_WORKFLOW_NAME,
+                "name": reconciliation.TRANSITION_BRIDGE_CHECK_NAME,
+                "status": "WAITING",
+                "conclusion": None,
+                "detailsUrl": _make_job_url(REPO, 9002, 201),
+            },
+        ]
+        bucket_ids = (
+            reconciliation._draft_checkpoint_run_ids(checks)
+            | reconciliation._waiting_transition_bridge_run_ids(checks)
+        )
+        self.assertEqual(bucket_ids, {9002})
+        surviving, superseded, incomplete = reconciliation._compute_surviving_run_ids(
+            runs,
+            checks,
+            head_sha=HEAD_SHA,
+            head_branch=BRANCH,
+            pr_number=PR_NUMBER,
+            draft_run_ids=bucket_ids,
+        )
+        self.assertFalse(incomplete)
+        self.assertEqual(surviving, {9001, 9002})
+        self.assertEqual(superseded, set())
+
 
 if __name__ == "__main__":
     unittest.main()

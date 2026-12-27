@@ -1864,7 +1864,7 @@ def _recover_partial_draft_only_runs(
         rid for rid in (excluded_run_ids or set())
         if isinstance(rid, int) and not isinstance(rid, bool)
     }
-    draft_run_ids = _draft_checkpoint_run_ids(checks)
+    draft_run_ids = _draft_checkpoint_run_ids(checks) | _waiting_transition_bridge_run_ids(checks)
     target_branch = str(observation.get("headRefName") or "")
     mandatory_specs = sorted(set(MANDATORY_DEV_CHECK_WORKFLOWS.values()))
     post_trigger_pr_runs = [
@@ -1890,10 +1890,6 @@ def _recover_partial_draft_only_runs(
         and trigger.get("head_sha") == head_sha
         and str(trigger.get("candidate_generation") or "") == generation
     )
-    has_non_draft_sibling = any(run["id"] not in draft_run_ids for run in post_trigger_pr_runs)
-    if not (trigger_matches or has_non_draft_sibling):
-        return False
-
     stored = entry.get("partial_draft_reruns")
     if (
         not isinstance(stored, dict)
@@ -1914,10 +1910,38 @@ def _recover_partial_draft_only_runs(
         rid for rid in stored["cancelled_run_ids"]
         if isinstance(rid, int) and not isinstance(rid, bool)
     ]
+    non_cancelled_failed = FAILED_WORKFLOW_CONCLUSIONS - {"CANCELLED"}
+    # A waiting transition-bridge run we cancelled in an earlier sync moves to
+    # COMPLETED/CANCELLED and leaves `_waiting_transition_bridge_run_ids`.
+    # Keep it recoverable only when it belongs to this trigger and shows no
+    # executed full-CI indicator or non-cancelled failure.
+    cancelled_bridge_ids = {
+        rid for rid in cancelled_run_ids
+        if not any(
+            isinstance(check, dict)
+            and action_run_id(check) == rid
+            and (
+                (
+                    check.get("name") in INTEG_FULL_CI_INDICATOR_NAMES
+                    and not (
+                        str(check.get("status") or "").upper() == "COMPLETED"
+                        and str(check.get("conclusion") or "").upper() == "SKIPPED"
+                    )
+                )
+                or str(check.get("conclusion") or "").upper() in non_cancelled_failed
+            )
+            for check in checks
+        )
+    }
+    recoverable_run_ids = draft_run_ids | cancelled_bridge_ids
+    has_non_draft_sibling = any(run["id"] not in recoverable_run_ids for run in post_trigger_pr_runs)
+    if not (trigger_matches or has_non_draft_sibling):
+        return False
+
     changed = False
     for wf_name, wf_path in mandatory_specs:
         wf_runs = [run for run in post_trigger_pr_runs if _matches_workflow_spec(run, wf_name, wf_path)]
-        if not wf_runs or any(run["id"] not in draft_run_ids for run in wf_runs):
+        if not wf_runs or any(run["id"] not in recoverable_run_ids for run in wf_runs):
             continue
         latest_run = max(wf_runs, key=lambda r: int(r["id"]))
         if latest_run.get("run_attempt") != 1:
@@ -2003,6 +2027,151 @@ def _recover_partial_draft_only_runs(
             )
             changed = True
     return changed
+
+
+def _recover_self_cancelled_bridge_runs(
+    config: dict[str, Any],
+    bus_state: dict[str, Any],
+    repo: str,
+    task: dict[str, Any],
+    number: int,
+    head_sha: str,
+    observation: dict[str, Any],
+    *,
+    excluded_run_ids: set[int] | None = None,
+) -> tuple[bool, bool]:
+    """Recover a waiting transition-bridge run cancelled by this bus on an earlier sync.
+
+    Returns ``(deferred_as_running, bus_state_changed)``. Never masks any
+    external cancellation, non-cancelled failure, or genuine sibling failure.
+    """
+    if (
+        not candidate_approved_for_full_ci(task)
+        or str(observation.get("state") or "").upper() != "OPEN"
+        or observation.get("isDraft") is not False
+        or not _requires_dev_mandatory_checks(config, observation)
+    ):
+        return False, False
+    entry = task_bus_entry(bus_state, str(task["id"]))
+    generation = str(task.get("candidate_generation") or "")
+    trigger_key = {"pr": number, "head_sha": head_sha, "candidate_generation": generation}
+    stored = entry.get("partial_draft_reruns")
+    if (
+        not isinstance(stored, dict)
+        or stored.get("key") != trigger_key
+        or not isinstance(stored.get("cancelled_run_ids"), list)
+        or not isinstance(stored.get("retried_run_ids"), list)
+    ):
+        return False, False
+    cancelled_run_ids = {
+        rid for rid in stored["cancelled_run_ids"]
+        if isinstance(rid, int) and not isinstance(rid, bool)
+    }
+    if not cancelled_run_ids:
+        return False, False
+    try:
+        checks, workflow_runs = latest_workflow_checks(observation)
+    except (ValueError, TypeError):
+        return False, False
+    excluded = {
+        rid for rid in (excluded_run_ids or set())
+        if isinstance(rid, int) and not isinstance(rid, bool)
+    }
+    target_branch = str(observation.get("headRefName") or "")
+    mandatory_specs = sorted(set(MANDATORY_DEV_CHECK_WORKFLOWS.values()))
+    non_cancelled_failed = FAILED_WORKFLOW_CONCLUSIONS - {"CANCELLED"}
+    self_cancelled_ids: set[int] = set()
+    for run in workflow_runs:
+        if (
+            not isinstance(run, dict)
+            or not isinstance(run.get("id"), int)
+            or isinstance(run.get("id"), bool)
+        ):
+            continue
+        rid = run["id"]
+        if (
+            rid not in cancelled_run_ids
+            or rid in excluded
+            or run.get("event") != "pull_request"
+            or run.get("head_sha") != head_sha
+            or (target_branch and run.get("head_branch") != target_branch)
+            or not isinstance(run.get("pull_requests"), list)
+            or not any(isinstance(p, dict) and p.get("number") == number for p in run["pull_requests"])
+            or not any(_matches_workflow_spec(run, wf_name, wf_path) for wf_name, wf_path in mandatory_specs)
+            or run.get("run_attempt") != 1
+            or str(run.get("status") or "").upper() != "COMPLETED"
+            or str(run.get("conclusion") or "").upper() != "CANCELLED"
+        ):
+            continue
+        has_disqualifying_check = any(
+            isinstance(check, dict)
+            and action_run_id(check) == rid
+            and (
+                (
+                    check.get("name") in INTEG_FULL_CI_INDICATOR_NAMES
+                    and not (
+                        str(check.get("status") or "").upper() == "COMPLETED"
+                        and str(check.get("conclusion") or "").upper() == "SKIPPED"
+                    )
+                )
+                or str(check.get("conclusion") or "").upper() in non_cancelled_failed
+            )
+            for check in checks
+        )
+        if not has_disqualifying_check:
+            self_cancelled_ids.add(rid)
+    if not self_cancelled_ids:
+        return False, False
+    # Never mask a genuine failure on another run.
+    other_status, _ = candidate_ci_status(
+        dict(observation),
+        require_dev_checks=True,
+        excluded_run_ids=excluded | self_cancelled_ids,
+    )
+    if other_status == "failure":
+        return False, False
+
+    retried_run_ids = {
+        rid for rid in stored["retried_run_ids"]
+        if isinstance(rid, int) and not isinstance(rid, bool)
+    }
+    raw_polls = stored.get("propagation_polls")
+    propagation_polls = (
+        {
+            str(k): int(v)
+            for k, v in raw_polls.items()
+            if isinstance(v, int) and not isinstance(v, bool)
+        }
+        if isinstance(raw_polls, dict)
+        else {}
+    )
+    if any(rid not in retried_run_ids for rid in self_cancelled_ids):
+        if not _recover_partial_draft_only_runs(
+            config, bus_state, repo, task, number, head_sha, observation,
+            excluded_run_ids=excluded_run_ids,
+        ):
+            return False, False
+        updated = entry.get("partial_draft_reruns")
+        if isinstance(updated, dict) and updated.get("key") == trigger_key:
+            updated_retried = {
+                rid for rid in (updated.get("retried_run_ids") or [])
+                if isinstance(rid, int) and not isinstance(rid, bool)
+            }
+            for rid in self_cancelled_ids & (updated_retried - retried_run_ids):
+                propagation_polls[str(rid)] = 0
+            updated["propagation_polls"] = propagation_polls
+        return True, True
+
+    for rid in sorted(self_cancelled_ids):
+        polls = propagation_polls.get(str(rid), 0) + 1
+        if polls > MAX_GATE_RERUN_PROPAGATION_POLLS:
+            return False, False
+        propagation_polls[str(rid)] = polls
+    stored["propagation_polls"] = propagation_polls
+    entry["partial_draft_reruns"] = stored
+    return True, False
+
+
 # Stall codes with this prefix belong to the merge gate, so reconciliation
 # leaves them alone while the candidate is still integrating.
 MERGE_STALL_CODE_PREFIX = "merge:"
@@ -2488,7 +2657,7 @@ def latest_workflow_checks(
     # the draft/genuine split downstream, after supersession already
     # discarded the evicted run's checks, was too late to recover them
     # (DEV-FIX-1992273A4B060926 F1a).
-    draft_run_ids = _draft_checkpoint_run_ids(checks)
+    draft_run_ids = _draft_checkpoint_run_ids(checks) | _waiting_transition_bridge_run_ids(checks)
     # A partial rollup may omit the original failure. Require its metadata
     # and apply the same head, branch and supersession rules as visible jobs.
     if required_run_id is not None:
@@ -2834,7 +3003,7 @@ DRAFT_CI_CHECK_NAMES = frozenset(
         DRAFT_CI_SMOKE_CHECK_NAME,
     }
 )
-ALL_DRAFT_CHECK_NAMES = frozenset({DRAFT_CHECKPOINT_CHECK_NAME, TRANSITION_BRIDGE_CHECK_NAME}) | DRAFT_CI_CHECK_NAMES
+ALL_DRAFT_CHECK_NAMES = frozenset({DRAFT_CHECKPOINT_CHECK_NAME}) | DRAFT_CI_CHECK_NAMES
 REQUIRED_CI_CHECK_NAMES = frozenset(
     {
         "Commit trailers",
@@ -2853,9 +3022,15 @@ INTEG_FULL_CI_INDICATOR_NAMES = frozenset(
         "Unit tests (shard 2)",
         "Unit tests (shard 3)",
         "Unit tests (shard 4)",
+        "Unit tests (shard 1/4)",
+        "Unit tests (shard 2/4)",
+        "Unit tests (shard 3/4)",
+        "Unit tests (shard 4/4)",
         "integration",
         "iam-negative-matrix",
         "build",
+        "i18n-guard",
+        "dependency-security",
         "orchestrator-tests",
         "cross-surface-e2e",
     }
@@ -2921,11 +3096,14 @@ def _observation_has_only_draft_checks(observation: dict[str, Any]) -> bool:
             check for check in resolved_checks
             if isinstance(check, dict) and action_run_id(check) in pr_run_ids
         ]
-        pr_draft_run_ids = _draft_checkpoint_run_ids(pr_checks)
+        pr_draft_run_ids = _draft_checkpoint_run_ids(pr_checks) | _waiting_transition_bridge_run_ids(pr_checks)
         non_draft_pr_runs = [run for run in pr_runs if run["id"] not in pr_draft_run_ids]
         return bool(pr_draft_run_ids) and not non_draft_pr_runs
     check_names = {check.get("name") for check in checks if isinstance(check, dict)}
-    return bool(check_names & ALL_DRAFT_CHECK_NAMES) and not bool(check_names & MANDATORY_SUCCESS_CHECK_NAMES)
+    has_waiting_bridge = any(_is_waiting_transition_bridge_check(check) for check in checks)
+    return (
+        bool(check_names & ALL_DRAFT_CHECK_NAMES) or has_waiting_bridge
+    ) and not bool(check_names & MANDATORY_SUCCESS_CHECK_NAMES)
 
 
 def _expected_base_branch(config: dict[str, Any] | None) -> str:
@@ -3020,6 +3198,41 @@ def _missing_mandatory_dev_checks(
 
 def _is_draft_checkpoint_check(check: Any) -> bool:
     return isinstance(check, dict) and check.get("name") in ALL_DRAFT_CHECK_NAMES
+
+
+def _is_waiting_transition_bridge_check(check: Any) -> bool:
+    return (
+        isinstance(check, dict)
+        and check.get("name") == TRANSITION_BRIDGE_CHECK_NAME
+        and str(check.get("status") or "").upper() in {"WAITING", "QUEUED", "PENDING", "REQUESTED"}
+    )
+
+
+def _waiting_transition_bridge_run_ids(checks: list[Any]) -> set[int]:
+    """Run ids holding a waiting transition bridge without full-CI or failure evidence."""
+    bridge_ids = {
+        action_run_id(check)
+        for check in checks
+        if _is_waiting_transition_bridge_check(check)
+    } - {None}
+    if not bridge_ids:
+        return set()
+    active_or_failed_ids = {
+        action_run_id(check)
+        for check in checks
+        if isinstance(check, dict)
+        and (
+            (
+                check.get("name") in INTEG_FULL_CI_INDICATOR_NAMES
+                and not (
+                    str(check.get("status") or "").upper() == "COMPLETED"
+                    and str(check.get("conclusion") or "").upper() == "SKIPPED"
+                )
+            )
+            or str(check.get("conclusion") or "").upper() in FAILED_WORKFLOW_CONCLUSIONS
+        )
+    } - {None}
+    return bridge_ids - active_or_failed_ids
 
 
 def _draft_checkpoint_run_ids(checks: list[Any]) -> set[int]:
@@ -3238,7 +3451,7 @@ def candidate_ci_status(
     draft_only = (
         observation.get("isDraft") is True
         or (DRAFT_CHECKPOINT_CHECK_NAME in check_names and FULL_CI_CHECK_NAME not in check_names)
-        or (TRANSITION_BRIDGE_CHECK_NAME in check_names and FULL_CI_CHECK_NAME not in check_names)
+        or (any(_is_waiting_transition_bridge_check(check) for check in checks) and FULL_CI_CHECK_NAME not in check_names)
         or (bool(check_names & DRAFT_CI_CHECK_NAMES) and FULL_SMOKE_CHECK_NAME not in check_names)
     )
     # A draft-checkpoint run's own check/run-level outcome is never
@@ -3676,7 +3889,7 @@ def release_ui_e2e(
         return False
     target_branch = task_branch or obs_branch
     checks = observation.get("statusCheckRollup") or []
-    draft_run_ids = _draft_checkpoint_run_ids(checks)
+    draft_run_ids = _draft_checkpoint_run_ids(checks) | _waiting_transition_bridge_run_ids(checks)
     for run in observation.get("workflowRuns") or []:
         if (
             run.get("head_sha") != task.get("candidate_sha")
@@ -3699,6 +3912,15 @@ def release_ui_e2e(
             and (
                 str(check.get("status") or "").upper() != "COMPLETED"
                 or str(check.get("conclusion") or "").upper() != "SUCCESS"
+            )
+            for check in run_checks
+        ):
+            continue
+        if any(
+            check.get("name") == TRANSITION_BRIDGE_CHECK_NAME
+            and not (
+                str(check.get("status") or "").upper() == "COMPLETED"
+                and str(check.get("conclusion") or "").upper() == "SKIPPED"
             )
             for check in run_checks
         ):
@@ -3751,7 +3973,11 @@ def release_ui_e2e(
                         and str(job.get("conclusion") or "").lower() == "skipped"
                     )
                 ]
-                if any(job.get("name") in ALL_DRAFT_CHECK_NAMES for job in non_skipped_jobs):
+                if any(
+                    job.get("name") in ALL_DRAFT_CHECK_NAMES
+                    or job.get("name") == TRANSITION_BRIDGE_CHECK_NAME
+                    for job in non_skipped_jobs
+                ):
                     continue
                 if not any(
                     job.get("name") in UI_E2E_JOB_NAMES
@@ -4249,6 +4475,18 @@ def reconcile_candidate_lifecycle(
                     unverified_candidates.add(str(task["id"]))
                 ci_status = "running"
                 ci_run_url = str(task.get("ci_run_url") or "")
+            else:
+                deferred_bridge_cancel, partial_changed = _recover_self_cancelled_bridge_runs(
+                    config, bus_state, repo, task, number, head_sha, observation,
+                    excluded_run_ids=excluded_run_ids,
+                )
+                if partial_changed:
+                    changed = True
+                if deferred_bridge_cancel:
+                    if unverified_candidates is not None:
+                        unverified_candidates.add(str(task["id"]))
+                    ci_status = "running"
+                    ci_run_url = str(task.get("ci_run_url") or "")
         elif ci_status == "success":
             trigger_key = {
                 "pr": number,
@@ -4276,6 +4514,20 @@ def reconcile_candidate_lifecycle(
                 for rid_str in list(stored_reruns["propagation_polls"]):
                     if rid_str in attempt2_ids:
                         stored_reruns["propagation_polls"].pop(rid_str, None)
+            stored_partial = entry.get("partial_draft_reruns")
+            if isinstance(stored_partial, dict) and isinstance(stored_partial.get("propagation_polls"), dict):
+                attempt2_ids = {
+                    str(run["id"])
+                    for run in (observation.get("workflowRuns") or [])
+                    if isinstance(run, dict)
+                    and isinstance(run.get("id"), int)
+                    and not isinstance(run.get("id"), bool)
+                    and isinstance(run.get("run_attempt"), int)
+                    and run["run_attempt"] >= 2
+                }
+                for rid_str in list(stored_partial["propagation_polls"]):
+                    if rid_str in attempt2_ids:
+                        stored_partial["propagation_polls"].pop(rid_str, None)
             if ci_status == "running":
                 if _recover_partial_draft_only_runs(
                     config, bus_state, repo, task, number, head_sha, observation,
