@@ -215,10 +215,9 @@ describe.skipIf(!connectionString)(
         pickup: await stop(c, "pickup"),
         dropoff: await stop(c, "dropoff"),
       };
-      const first = await present(
-        c,
-        await c.book(stops.pickup.ref, stops.dropoff.ref),
-      );
+      const prepared = await c.book(stops.pickup.ref, stops.dropoff.ref);
+      const task = String(prepared.data.task_ref);
+      const first = await present(c, prepared);
       expect(first.heard).toContain(FARE);
       const restore = sellTaxisBy({ defaultBillingMode: "fixed_fare" });
       try {
@@ -227,21 +226,33 @@ describe.skipIf(!connectionString)(
           outcome: "rejected",
           error_code: "PROPOSAL_EXPIRED",
           suggested_next_actions: ["prepare_booking"],
+          data: { revalidation_required: true, task_ref: task },
         });
         expect((await c.counts()).orders).toBe(0);
 
-        // A new call hears no promise about the fare, and can still book.
-        const later = await h.startCall();
+        // The same call hears a summary without that promise, and only an
+        // answer to the new summary books the ride.
         const again = await present(
-          later,
-          await later.book(
-            (await stop(later, "pickup")).ref,
-            (await stop(later, "dropoff")).ref,
-          ),
+          c,
+          await c.book(stops.pickup.ref, stops.dropoff.ref, {
+            task_ref: task,
+          }),
         );
+        expect(again.proposalRef).not.toBe(first.proposalRef);
+        expect(again.heard).toContain(PICKUP);
+        expect(again.heard).toContain(DROPOFF);
         expect(again.heard).not.toMatch(/費率|跳表|計費/u);
-        const made = await later.answer(again.proposalRef, again.id, "confirm");
+        const { rows } = await h.read().query(
+          `SELECT p.status, c.state
+             FROM voice.confirmation c JOIN voice.proposal p USING (proposal_id)
+            WHERE c.confirmation_id = $1`,
+          [first.id],
+        );
+        expect(rows).toEqual([{ status: "invalidated", state: "invalidated" }]);
+        expect((await c.counts()).orders).toBe(0);
+        const made = await c.answer(again.proposalRef, again.id, "confirm");
         expect(made.outcome, JSON.stringify(made)).toBe("ok");
+        expect((await c.counts()).orders).toBe(1);
       } finally {
         restore();
       }

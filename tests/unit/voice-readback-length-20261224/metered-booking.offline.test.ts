@@ -128,7 +128,9 @@ unreadable.prepareRuntimeProfileServiceProduct = () =>
   Promise.reject(new Error("database unavailable")) as never;
 
 describe("a fare that is not certain is not stated", () => {
-  const only = (products: CallOptions["products"]) => ({ products });
+  const only = (products: NonNullable<CallOptions["products"]> | null) => ({
+    products,
+  });
   it.each<[string, CallOptions, Record<string, unknown>?]>([
     ["a fixed fare", only(taxiCatalog({ defaultBillingMode: "fixed_fare" }))],
     [

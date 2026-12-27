@@ -657,16 +657,19 @@ class ConfirmedEffectRejectedError extends Error {
   readonly errorCode: VoiceToolErrorCode;
   readonly data?: Record<string, unknown>;
   readonly suggestedNextActions?: VoiceAgentToolCall["name"][];
+  readonly revalidate: boolean;
 
   constructor(input: {
     errorCode: VoiceToolErrorCode;
     message: string;
     data?: Record<string, unknown>;
     suggestedNextActions?: VoiceAgentToolCall["name"][];
+    revalidate?: true;
   }) {
     super(input.message);
     this.name = "ConfirmedEffectRejectedError";
     this.errorCode = input.errorCode;
+    this.revalidate = input.revalidate === true;
     if (input.data !== undefined) {
       this.data = input.data;
     }
@@ -6700,6 +6703,17 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         const failedProposal = await repo
           .findProposalByRef?.(args.proposal_ref)
           .catch(() => null);
+        // Everything was rolled back and the trip itself still stands. Keep the
+        // task open, so this call can prepare and hear a corrected summary.
+        if (failedProposal && err.revalidate)
+          return this.rejected(
+            "respond_to_confirmation",
+            err.errorCode,
+            err.message,
+            corr,
+            { revalidation_required: true, task_ref: failedProposal.taskRef },
+            err.suggestedNextActions,
+          );
         if (failedProposal) {
           await repo
             .bindIntentResource({
@@ -6884,6 +6898,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         message: string;
         data?: Record<string, unknown>;
         qualificationRejected?: true;
+        /** Nothing failed: the same task needs a new summary. */
+        revalidate?: true;
         suggestedNextActions?: VoiceAgentToolCall["name"][];
       }
   > {
@@ -7212,6 +7228,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           ok: false,
           errorCode: "PROPOSAL_EXPIRED",
           message: "計費方式已變動，未建立訂單。請重新準備並確認。",
+          revalidate: true,
           suggestedNextActions: ["prepare_booking"],
         };
       }
