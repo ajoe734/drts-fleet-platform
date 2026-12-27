@@ -18,8 +18,13 @@ import { MEDIA_WEBSOCKET_CONNECTION_ID_VAR } from "../../../apps/voice-media-wor
 import { ExternalMediaSocket } from "../../../apps/voice-media-worker/src/pbx/external-media-socket";
 import { PbxGateway } from "../../../apps/voice-media-worker/src/pbx/pbx-gateway";
 import type { PbxWebSocketEvent } from "../../../apps/voice-media-worker/src/pbx/pbx-websocket-transport";
+import type {
+  NativeAudioDuplexSession,
+  NativeVoiceDuplexEvent,
+} from "../../../apps/voice-media-worker/src/providers/native-voice/duplex-transport";
 import {
   createNativeConfirmationReadbackPlayer,
+  createNativeDuplexConfirmationReadbackAudioPlayer,
   createNativeToolCallExecutor,
   createPbxConfirmationReadbackAudioPlayer,
 } from "../../../apps/voice-media-worker/src/server/native-confirmation-wiring";
@@ -2659,5 +2664,480 @@ describe("releasePlaybackFence revokes only abandoned playback reservations", ()
     ).not.toThrow();
     vi.advanceTimersByTime(400);
     expect(destroyed.media.sent).toEqual([]);
+  });
+});
+
+function createFakeReadbackDuplexSession(options: {
+  onRequestResponse?: (emit: (event: NativeVoiceDuplexEvent) => void) => void;
+}) {
+  const listeners = new Set<(event: NativeVoiceDuplexEvent) => void>();
+  let connected = false;
+  let terminated = false;
+  const emit = (event: NativeVoiceDuplexEvent) => {
+    for (const listener of listeners) listener(event);
+  };
+  const session: NativeAudioDuplexSession = {
+    candidateId: "fake-readback",
+    supportsInputTranscript: false,
+    connect: async () => {
+      connected = true;
+      emit({ kind: "session_ready", sessionId: "isolated-rb" });
+    },
+    reconnect: async () => undefined,
+    sendAudioFrame: () => undefined,
+    commitInput: () => undefined,
+    clearInput: () => undefined,
+    requestResponse: () => {
+      options.onRequestResponse?.(emit);
+    },
+    appendApplicationEvent: () => undefined,
+    cancelResponse: () => undefined,
+    truncate: async (itemId, audioEndMs) => ({
+      itemId,
+      audioEndMs,
+      responseId: "resp-rb",
+    }),
+    terminate: () => {
+      terminated = true;
+      connected = false;
+    },
+    onEvent: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    isConnected: () => connected,
+    isTerminated: () => terminated,
+  };
+  return { session, emit };
+}
+
+function assertRecoveredReframingAndIdle(
+  gateway: PbxGateway,
+  media: Wire,
+  captureId: string | undefined,
+) {
+  expect(gateway.controller.bookingPlaybackContext(sessionId)?.captureId).toBe(
+    captureId,
+  );
+  expect(gateway.controller.isMediaConnectionCurrent(sessionId, "conn-1")).toBe(
+    true,
+  );
+  expect(gateway.getOutboundFrameLayout(sessionId)).toEqual({
+    frameSize: 160,
+    pendingTailBytes: 0,
+  });
+
+  const speech80Mark = media.sent.length;
+  for (let i = 0; i < 4; i++) {
+    gateway.sendAudio(sessionId, new Uint8Array(80).fill(0x23));
+  }
+  const speech80 = media.sent
+    .slice(speech80Mark)
+    .filter((x): x is Uint8Array => typeof x !== "string" && x[0] === 0x23);
+  expect(speech80.map((frame) => frame.length)).toEqual([160, 160]);
+  const post80IdleMark = media.sent.length;
+  vi.advanceTimersByTime(400);
+  expectIdle(media.sent.slice(post80IdleMark));
+
+  const speech160Mark = media.sent.length;
+  for (let i = 0; i < 2; i++) {
+    gateway.sendAudio(sessionId, new Uint8Array(160).fill(0x24));
+  }
+  const speech160 = media.sent
+    .slice(speech160Mark)
+    .filter((x): x is Uint8Array => typeof x !== "string" && x[0] === 0x24);
+  expect(speech160.map((frame) => frame.length)).toEqual([160, 160]);
+  const post160IdleMark = media.sent.length;
+  vi.advanceTimersByTime(400);
+  expectIdle(media.sent.slice(post160IdleMark));
+}
+
+describe("readback audio players release abandoned playback fences on failure or abort", () => {
+  it.each(["empty", "failed", "cancelled", "error", "aborted"] as const)(
+    "createNativeDuplexConfirmationReadbackAudioPlayer releases fence and recovers reframing/idle on %s",
+    async (mode) => {
+      const { gateway, media } = await pairedGateway();
+      await gateway.activateAuthorizedRecording(sessionId, "consented");
+      const captureId =
+        gateway.controller.bookingPlaybackContext(sessionId)?.captureId;
+      expect(captureId).toBeTruthy();
+
+      const abortController = new AbortController();
+      let emitRef: ((event: NativeVoiceDuplexEvent) => void) | undefined;
+      const player = createNativeDuplexConfirmationReadbackAudioPlayer(
+        gateway,
+        () => {
+          const fake = createFakeReadbackDuplexSession({
+            onRequestResponse: (emit) => {
+              emitRef = emit;
+              if (mode === "empty") {
+                emit({
+                  kind: "response_terminal",
+                  responseId: "resp-rb",
+                  status: "completed",
+                });
+              } else if (mode === "failed") {
+                emit({
+                  kind: "response_terminal",
+                  responseId: "resp-rb",
+                  status: "failed",
+                });
+              } else if (mode === "cancelled") {
+                emit({ kind: "cancelled", responseId: "resp-rb" });
+              } else if (mode === "error") {
+                emit({
+                  kind: "error",
+                  code: "provider_error",
+                  message: "synthetic failure",
+                });
+              }
+            },
+          });
+          return fake.session;
+        },
+      );
+
+      media.sent.length = 0;
+      const playPromise = player(
+        {
+          sessionId,
+          confirmationId: `conf-${mode}`,
+          text: "請確認行程摘要",
+          result: {
+            tool: "present_confirmation",
+            outcome: "ok",
+            data: {},
+            correlation_ref: "exec-1",
+          },
+        },
+        abortController.signal,
+      );
+      if (mode === "aborted") {
+        await vi.waitFor(() => expect(emitRef).toBeDefined());
+        abortController.abort();
+      }
+
+      await expect(playPromise).resolves.toBe(false);
+      expect(
+        media.sent.filter(
+          (x): x is string =>
+            typeof x === "string" &&
+            (x.startsWith("START_MEDIA_BUFFERING") ||
+              x.startsWith("STOP_MEDIA_BUFFERING")),
+        ),
+      ).toEqual([]);
+      assertRecoveredReframingAndIdle(gateway, media, captureId);
+    },
+  );
+
+  it("createNativeDuplexConfirmationReadbackAudioPlayer success control completes with matching STOP and recovers reframing/idle", async () => {
+    const { gateway, media } = await pairedGateway();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    const captureId =
+      gateway.controller.bookingPlaybackContext(sessionId)?.captureId;
+    expect(captureId).toBeTruthy();
+
+    const player = createNativeDuplexConfirmationReadbackAudioPlayer(
+      gateway,
+      () =>
+        createFakeReadbackDuplexSession({
+          onRequestResponse: (emit) => {
+            emit({
+              kind: "audio_output",
+              responseId: "resp-rb",
+              itemId: "item-rb",
+              outputIndex: 0,
+              contentIndex: 0,
+              sequence: 1,
+              audio: new Uint8Array(160).fill(0x12),
+            });
+            emit({
+              kind: "response_terminal",
+              responseId: "resp-rb",
+              status: "completed",
+            });
+          },
+        }).session,
+    );
+
+    media.sent.length = 0;
+    const playPromise = player(
+      {
+        sessionId,
+        confirmationId: "conf-ok",
+        text: "請確認行程摘要",
+        result: {
+          tool: "present_confirmation",
+          outcome: "ok",
+          data: {},
+          correlation_ref: "exec-ok",
+        },
+      },
+      new AbortController().signal,
+    );
+    let stop: string | undefined;
+    await vi.waitFor(() => {
+      stop = media.sent.find(
+        (x): x is string =>
+          typeof x === "string" && x.startsWith("STOP_MEDIA_BUFFERING "),
+      );
+      expect(stop).toBeDefined();
+    });
+    const markerId = stop!.split(" ")[1];
+    media.receive(`MEDIA_BUFFERING_COMPLETED ${markerId}`);
+
+    await expect(playPromise).resolves.toBe(true);
+    assertRecoveredReframingAndIdle(gateway, media, captureId);
+  });
+
+  it("createNativeDuplexConfirmationReadbackAudioPlayer late cleanup does not disrupt a newer readback fence", async () => {
+    const { gateway, media } = await pairedGateway();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    const captureId =
+      gateway.controller.bookingPlaybackContext(sessionId)?.captureId;
+    expect(captureId).toBeTruthy();
+
+    const emits: Array<(event: NativeVoiceDuplexEvent) => void> = [];
+    const player = createNativeDuplexConfirmationReadbackAudioPlayer(
+      gateway,
+      () =>
+        createFakeReadbackDuplexSession({
+          onRequestResponse: (emit) => {
+            emits.push(emit);
+          },
+        }).session,
+    );
+
+    media.sent.length = 0;
+    const rb1 = player(
+      {
+        sessionId,
+        confirmationId: "conf-1",
+        text: "第一段摘要",
+        result: {
+          tool: "present_confirmation",
+          outcome: "ok",
+          data: {},
+          correlation_ref: "exec-1",
+        },
+      },
+      new AbortController().signal,
+    );
+    await vi.waitFor(() => expect(emits.length).toBe(1));
+    expect(gateway.getOutboundFrameLayout(sessionId)).toBeUndefined();
+
+    // Second readback captures fence2, superseding fence1.
+    const rb2 = player(
+      {
+        sessionId,
+        confirmationId: "conf-2",
+        text: "第二段摘要",
+        result: {
+          tool: "present_confirmation",
+          outcome: "ok",
+          data: {},
+          correlation_ref: "exec-2",
+        },
+      },
+      new AbortController().signal,
+    );
+    await vi.waitFor(() => expect(emits.length).toBe(2));
+
+    // Late failure of readback 1 calls releasePlaybackFence(sessionId, fence1);
+    // fence2 must remain active and complete cleanly.
+    emits[0]!({
+      kind: "response_terminal",
+      responseId: "resp-1",
+      status: "failed",
+    });
+    await expect(rb1).resolves.toBe(false);
+    expect(gateway.getOutboundFrameLayout(sessionId)).toBeUndefined();
+
+    emits[1]!({
+      kind: "audio_output",
+      responseId: "resp-2",
+      itemId: "item-2",
+      outputIndex: 0,
+      contentIndex: 0,
+      sequence: 1,
+      audio: new Uint8Array(160).fill(0x13),
+    });
+    emits[1]!({
+      kind: "response_terminal",
+      responseId: "resp-2",
+      status: "completed",
+    });
+    let stop: string | undefined;
+    await vi.waitFor(() => {
+      stop = media.sent.find(
+        (x): x is string =>
+          typeof x === "string" && x.startsWith("STOP_MEDIA_BUFFERING "),
+      );
+      expect(stop).toBeDefined();
+    });
+    media.receive(`MEDIA_BUFFERING_COMPLETED ${stop!.split(" ")[1]}`);
+    await expect(rb2).resolves.toBe(true);
+    assertRecoveredReframingAndIdle(gateway, media, captureId);
+  });
+
+  it("createPbxConfirmationReadbackAudioPlayer releases fence on mid-send abort and boundary abort, and preserves a newer fence on late cleanup", async () => {
+    const wav = makeValidAsteriskWav(160);
+
+    // Mid-send abort (socket enters XOFF after frame 1, holding frame 2 queued).
+    {
+      const twoFrameWav = makeValidAsteriskWav(320);
+      const { gateway, media } = await pairedGateway();
+      await gateway.activateAuthorizedRecording(sessionId, "consented");
+      const captureId =
+        gateway.controller.bookingPlaybackContext(sessionId)?.captureId;
+      const player = createPbxConfirmationReadbackAudioPlayer(
+        gateway,
+        async () => twoFrameWav,
+      );
+      const abort = new AbortController();
+      media.sent.length = 0;
+
+      const playing = player(
+        {
+          sessionId,
+          confirmationId: "conf-wav-send-abort",
+          text: "請確認行程摘要",
+          result: {
+            tool: "present_confirmation",
+            outcome: "ok",
+            data: {},
+            correlation_ref: "exec-wav-1",
+          },
+        },
+        abort.signal,
+        () => {
+          // Pause the leg after frame 1 so frame 2 waits in the queue mid-send.
+          media.receive("MEDIA_XOFF");
+          queueMicrotask(() => abort.abort());
+        },
+      );
+      await expect(playing).resolves.toBe(false);
+      media.receive("MEDIA_XON");
+      expect(
+        media.sent.filter(
+          (x): x is string =>
+            typeof x === "string" && x.startsWith("STOP_MEDIA_BUFFERING"),
+        ),
+      ).toEqual([]);
+      assertRecoveredReframingAndIdle(gateway, media, captureId);
+    }
+
+    // Abort during awaitPlaybackBoundary.
+    {
+      const { gateway, media } = await pairedGateway();
+      await gateway.activateAuthorizedRecording(sessionId, "consented");
+      const captureId =
+        gateway.controller.bookingPlaybackContext(sessionId)?.captureId;
+      const player = createPbxConfirmationReadbackAudioPlayer(
+        gateway,
+        async () => wav,
+      );
+      const abort = new AbortController();
+      media.sent.length = 0;
+
+      const playing = player(
+        {
+          sessionId,
+          confirmationId: "conf-wav-boundary-abort",
+          text: "請確認行程摘要",
+          result: {
+            tool: "present_confirmation",
+            outcome: "ok",
+            data: {},
+            correlation_ref: "exec-wav-2",
+          },
+        },
+        abort.signal,
+      );
+      await vi.waitFor(() =>
+        expect(
+          media.sent.some(
+            (x): x is string =>
+              typeof x === "string" && x.startsWith("STOP_MEDIA_BUFFERING "),
+          ),
+        ).toBe(true),
+      );
+      abort.abort();
+      await expect(playing).resolves.toBe(false);
+      assertRecoveredReframingAndIdle(gateway, media, captureId);
+    }
+
+    // Newer fence survives late cleanup of superseded WAV readback.
+    {
+      const { gateway, media } = await pairedGateway();
+      await gateway.activateAuthorizedRecording(sessionId, "consented");
+      const captureId =
+        gateway.controller.bookingPlaybackContext(sessionId)?.captureId;
+      const heldPlayerGateway = {
+        sendAudio: () => "queued" as const,
+        capturePlaybackFence: (id: string) => gateway.capturePlaybackFence(id),
+        releasePlaybackFence: (
+          id: string,
+          fence: ReturnType<PbxGateway["capturePlaybackFence"]>,
+        ) => gateway.releasePlaybackFence(id, fence),
+        awaitPlaybackBoundary: (
+          id: string,
+          fence: ReturnType<PbxGateway["capturePlaybackFence"]>,
+          sig: AbortSignal,
+        ) => gateway.awaitPlaybackBoundary(id, fence, sig),
+        isRecordingNoticeCurrent: (
+          id: string,
+          fence: ReturnType<PbxGateway["capturePlaybackFence"]>,
+        ) => gateway.isRecordingNoticeCurrent(id, fence),
+      };
+      const player = createPbxConfirmationReadbackAudioPlayer(
+        heldPlayerGateway,
+        async () => wav,
+      );
+      const abort1 = new AbortController();
+      media.sent.length = 0;
+
+      const rb1 = player(
+        {
+          sessionId,
+          confirmationId: "conf-wav-old",
+          text: "舊摘要",
+          result: {
+            tool: "present_confirmation",
+            outcome: "ok",
+            data: {},
+            correlation_ref: "exec-wav-old",
+          },
+        },
+        abort1.signal,
+      );
+      await vi.waitFor(() =>
+        expect(gateway.getOutboundFrameLayout(sessionId)).toBeUndefined(),
+      );
+
+      const fence2 = gateway.capturePlaybackFence(sessionId);
+      abort1.abort();
+      await expect(rb1).resolves.toBe(false);
+      expect(gateway.isRecordingNoticeCurrent(sessionId, fence2)).toBe(true);
+      expect(gateway.getOutboundFrameLayout(sessionId)).toBeUndefined();
+
+      media.sent.length = 0;
+      gateway.sendAudio(sessionId, new Uint8Array(160).fill(0x16));
+      const boundary = gateway.awaitPlaybackBoundary(
+        sessionId,
+        fence2,
+        new AbortController().signal,
+      );
+      const markerId = String(media.sent.at(-1)).split(" ")[1];
+      media.receive(`MEDIA_BUFFERING_COMPLETED ${markerId}`);
+      await expect(boundary).resolves.toMatchObject({
+        sessionId,
+        connectionId: "conn-1",
+        markerId,
+      });
+      assertRecoveredReframingAndIdle(gateway, media, captureId);
+    }
   });
 });
