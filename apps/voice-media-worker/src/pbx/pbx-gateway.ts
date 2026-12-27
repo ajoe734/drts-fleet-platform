@@ -174,6 +174,7 @@ export class PbxGateway extends EventEmitter {
   /** The outcome of a dial whose channel has not gone yet, by session. */
   private readonly heldDials = new Map<string, ReservedHumanHandoffDial>();
   private readonly pendingCarrierClosures = new Set<string>();
+  private readonly activatingPairedRecordings = new Set<string>();
   private readonly carrierRecoveryTracked = new Set<string>();
   private carrierRecoveryRunning = false;
 
@@ -467,9 +468,42 @@ export class PbxGateway extends EventEmitter {
     const connectionId = this.sessionToConnection.get(sessionId);
     const socket = connectionId ? this.mediaSockets.get(connectionId) : undefined;
     if (!connectionId || !socket) return;
-    await this.controller.activateAuthorizedRecording(sessionId, token, () =>
-      !signal?.aborted && this.sessionToConnection.get(sessionId) === connectionId &&
-      this.mediaSockets.get(connectionId) === socket,
+    const current = () =>
+      this.sessionToConnection.get(sessionId) === connectionId &&
+      this.mediaSockets.get(connectionId) === socket &&
+      !this.carrierHandoff.has(connectionId);
+    const eligible = () => !signal?.aborted && current();
+    if (!this.config.pairedRecording) {
+      return this.controller.activateAuthorizedRecording(sessionId, token, eligible);
+    }
+    const media = this.startedCarrierMedia.get(connectionId);
+    if (!media || media.sessionId !== sessionId || !eligible()) return;
+    // A concurrent activation can return immediately while the first is
+    // still attaching. Only the owner of this arm may start idle media.
+    if (
+      this.activatingPairedRecordings.has(sessionId) ||
+      this.controller.bookingPlaybackContext(sessionId)
+    ) return;
+    let failed = false;
+    const failure = (event: { sessionId?: string }) => {
+      if (event.sessionId === sessionId) failed = true;
+    };
+    this.controller.on("call.recording_setup_failed", failure);
+    this.activatingPairedRecordings.add(sessionId);
+    try {
+      await this.controller.activateAuthorizedRecording(sessionId, token, eligible);
+    } finally {
+      this.activatingPairedRecordings.delete(sessionId);
+      this.controller.off("call.recording_setup_failed", failure);
+    }
+    const active = this.controller.bookingPlaybackContext(sessionId);
+    if (!active || failed || !eligible()) return;
+    socket.startPairedPlayout(
+      media.format,
+      () =>
+        current() &&
+        this.controller.isMediaConnectionCurrent(sessionId, connectionId) &&
+        this.controller.bookingPlaybackContext(sessionId)?.captureId === active.captureId,
     );
   }
 
@@ -524,7 +558,17 @@ export class PbxGateway extends EventEmitter {
     if (connectionId === undefined || !this.carrierHandoff.has(connectionId)) return true;
     if (this.carrierHandoff.get(connectionId) !== null || this.hasLocalHandoffRelay(connectionId)) return false;
     this.carrierHandoff.delete(connectionId);
+    // The fence stopped the idle clock. Resume it only for the same open leg
+    // whose recording authorisation still holds; nothing is re-armed here.
+    this.mediaSockets.get(connectionId)?.resumePairedPlayout();
     return true;
+  }
+
+  /** Called when one response's audio ends (`complete`) or is cancelled
+   * (`discard`), so a partial trailing frame cannot join the next one. */
+  endAudioSegment(sessionId: string, mode: "complete" | "discard"): void {
+    const connectionId = this.sessionToConnection.get(sessionId);
+    this.mediaSockets.get(connectionId ?? "")?.endAudioSegment(mode);
   }
 
   private hasLocalHandoffRelay(connectionId: string): boolean {
