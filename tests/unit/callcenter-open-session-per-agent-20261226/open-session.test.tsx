@@ -193,12 +193,55 @@ async function mount(options: MountOptions = {}) {
   };
 }
 
-const openButtons = () =>
-  screen.getAllByRole("button", {
-    name: copy("callcenter.action.openCallSession"),
+function queryButtonsByLabel(matcher: string | RegExp): HTMLButtonElement[] {
+  return Array.from(
+    document.querySelectorAll<HTMLButtonElement>("button"),
+  ).filter((button) => {
+    if (button.closest("[hidden], [aria-hidden='true']")) {
+      return false;
+    }
+    const label = (
+      button.getAttribute("aria-label") ??
+      button.textContent ??
+      ""
+    )
+      .replace(/\s+/g, " ")
+      .trim();
+    return typeof matcher === "string"
+      ? label === matcher
+      : matcher.test(label);
   });
+}
+
+function getButtonByLabel(matcher: string | RegExp): HTMLButtonElement {
+  const matches = queryButtonsByLabel(matcher);
+  if (matches.length !== 1) {
+    throw new Error(
+      `Expected exactly 1 button matching ${String(matcher)}, found ${matches.length}`,
+    );
+  }
+  return matches[0]!;
+}
+
+const openButtons = () => {
+  const buttons = queryButtonsByLabel(
+    copy("callcenter.action.openCallSession"),
+  );
+  if (buttons.length === 0) {
+    throw new Error(
+      `Unable to find button "${copy("callcenter.action.openCallSession")}"`,
+    );
+  }
+  return buttons;
+};
 
 const openButton = () => openButtons()[0]!;
+
+const refreshButton = () => getButtonByLabel(copy("callcenter.refreshNow"));
+
+const queryIntakeSubmitButton = (
+  pattern = new RegExp(copy("callcenter.form.openSession")),
+) => queryButtonsByLabel(pattern)[0] ?? null;
 
 // The status card can show the empty title while the initial read is pending.
 // Only call this for an expected successful empty list. Pending and denied
@@ -220,13 +263,15 @@ async function openIntakeFrom(button: HTMLElement) {
   expect(button).toBeTruthy();
   expect(button).toHaveProperty("disabled", false);
   fireEvent.click(button);
-  const submit = await screen.findByRole("button", {
-    name: new RegExp(copy("callcenter.form.openSession")),
+  let submit: HTMLButtonElement | null = null;
+  await waitFor(() => {
+    submit = queryIntakeSubmitButton();
+    expect(submit).not.toBeNull();
   });
-  const form = submit.closest("form")!;
+  const form = submit!.closest("form")!;
   const [phone, agent] =
     form.querySelectorAll<HTMLInputElement>('input[type="text"]');
-  return { submit, form, phone: phone!, agent: agent! };
+  return { submit: submit!, form, phone: phone!, agent: agent! };
 }
 
 async function fillAgent(agentId: string, entryButton = openButton()) {
@@ -450,11 +495,7 @@ describe("one active call work session per agent", () => {
 
       fireEvent.click(buttons[0]!);
       fireEvent.click(buttons[1]!);
-      expect(
-        screen.queryByRole("button", {
-          name: new RegExp(copy("callcenter.form.openSession")),
-        }),
-      ).toBeNull();
+      expect(queryIntakeSubmitButton()).toBeNull();
       expect(opened).toHaveLength(0);
       expect(mutations).toHaveLength(0);
     },
@@ -528,9 +569,7 @@ describe("one active call work session per agent", () => {
     createdForMe!.endedAt = new Date().toISOString();
     failSessionsRead = false;
 
-    fireEvent.click(
-      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
-    );
+    fireEvent.click(refreshButton());
     await waitFor(() =>
       expect(
         screen.queryByText("Sessions readback unavailable", { exact: false }),
@@ -603,9 +642,7 @@ describe("one active call work session per agent", () => {
     });
 
     failCallbacks = false;
-    fireEvent.click(
-      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
-    );
+    fireEvent.click(refreshButton());
     await waitFor(() =>
       expect(
         screen.queryByText("Callbacks temporarily unavailable", {
@@ -645,11 +682,7 @@ describe("one active call work session per agent", () => {
     await screen.findByText(copy("callcenter.loadingWorkspace.title"));
     expect(openButton()).toHaveProperty("disabled", true);
     fireEvent.click(openButton());
-    expect(
-      screen.queryByRole("button", {
-        name: new RegExp(copy("callcenter.form.openSession")),
-      }),
-    ).toBeNull();
+    expect(queryIntakeSubmitButton()).toBeNull();
     expect(opened).toHaveLength(0);
     expect(mutations).toHaveLength(0);
 
@@ -700,18 +733,12 @@ describe("one active call work session per agent", () => {
     expect(blockedButtons[1]).toHaveProperty("disabled", true);
     fireEvent.click(blockedButtons[0]!);
     fireEvent.click(blockedButtons[1]!);
-    expect(
-      screen.queryByRole("button", {
-        name: new RegExp(copy("callcenter.form.openSession")),
-      }),
-    ).toBeNull();
+    expect(queryIntakeSubmitButton()).toBeNull();
     expect(opened).toHaveLength(0);
     expect(mutations).toHaveLength(0);
 
     failSessions = false;
-    fireEvent.click(
-      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
-    );
+    fireEvent.click(refreshButton());
     await waitForAvailableEmptyEntries();
     const enabledButtons = openButtons();
     expect(enabledButtons).toHaveLength(2);
@@ -761,11 +788,7 @@ describe("one active call work session per agent", () => {
       expect(deniedButtons[1]).toHaveProperty("disabled", true);
       fireEvent.click(deniedButtons[0]!);
       fireEvent.click(deniedButtons[1]!);
-      expect(
-        screen.queryByRole("button", {
-          name: new RegExp(copy("callcenter.form.openSession")),
-        }),
-      ).toBeNull();
+      expect(queryIntakeSubmitButton()).toBeNull();
       expect(opened).toHaveLength(0);
       expect(mutations).toHaveLength(0);
 
@@ -777,18 +800,12 @@ describe("one active call work session per agent", () => {
       expect(buttonsDuringSearch[1]).toHaveProperty("disabled", true);
       fireEvent.click(buttonsDuringSearch[0]!);
       fireEvent.click(buttonsDuringSearch[1]!);
-      expect(
-        screen.queryByRole("button", {
-          name: new RegExp(copy("callcenter.form.openSession")),
-        }),
-      ).toBeNull();
+      expect(queryIntakeSubmitButton()).toBeNull();
       expect(opened).toHaveLength(0);
       expect(mutations).toHaveLength(0);
 
       denied = false;
-      fireEvent.click(
-        screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
-      );
+      fireEvent.click(refreshButton());
       fireEvent.change(search, { target: { value: "" } });
       await waitForAvailableEmptyEntries();
 
@@ -846,18 +863,12 @@ describe("one active call work session per agent", () => {
     expect(buttonsDuringSearch[1]).toHaveProperty("disabled", true);
     fireEvent.click(buttonsDuringSearch[0]!);
     fireEvent.click(buttonsDuringSearch[1]!);
-    expect(
-      screen.queryByRole("button", {
-        name: new RegExp(copy("callcenter.form.openSession")),
-      }),
-    ).toBeNull();
+    expect(queryIntakeSubmitButton()).toBeNull();
     expect(opened).toHaveLength(0);
     expect(mutations).toHaveLength(0);
 
     denied = false;
-    fireEvent.click(
-      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
-    );
+    fireEvent.click(refreshButton());
     fireEvent.change(search, { target: { value: "" } });
     await waitForAvailableEmptyEntries();
 
@@ -905,9 +916,7 @@ describe("one active call work session per agent", () => {
     deferCallbacks = true;
     const readsBefore = getSessionReads();
 
-    fireEvent.click(
-      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
-    );
+    fireEvent.click(refreshButton());
     await waitFor(() => expect(getSessionReads()).toBeGreaterThan(readsBefore));
     await waitFor(() =>
       expect(controls.submit).toHaveProperty("disabled", true),
@@ -990,19 +999,11 @@ describe("one active call work session per agent", () => {
     deferCallbacks = true;
     denySessions = true;
     const readsBeforeDeny = getSessionReads();
-    fireEvent.click(
-      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
-    );
+    fireEvent.click(refreshButton());
     await waitFor(() =>
       expect(getSessionReads()).toBeGreaterThan(readsBeforeDeny),
     );
-    await waitFor(() =>
-      expect(
-        screen.queryByRole("button", {
-          name: new RegExp(copy("callcenter.form.openSession")),
-        }),
-      ).toBeNull(),
-    );
+    await waitFor(() => expect(queryIntakeSubmitButton()).toBeNull());
 
     const deniedButtons = openButtons();
     expect(deniedButtons).toHaveLength(2);
@@ -1018,9 +1019,7 @@ describe("one active call work session per agent", () => {
 
     denySessions = false;
     const readsBeforeRecover = getSessionReads();
-    fireEvent.click(
-      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
-    );
+    fireEvent.click(refreshButton());
     await waitFor(() =>
       expect(getSessionReads()).toBeGreaterThan(readsBeforeRecover),
     );
@@ -1098,9 +1097,7 @@ describe("one active call work session per agent", () => {
         resolveStaleA = resolveResponse;
       });
     const readsBeforeStaleA = getSessionReads();
-    fireEvent.click(
-      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
-    );
+    fireEvent.click(refreshButton());
     await waitFor(() =>
       expect(getSessionReads()).toBeGreaterThan(readsBeforeStaleA),
     );
@@ -1113,9 +1110,7 @@ describe("one active call work session per agent", () => {
     nextSessionsOverride = () =>
       Response.json({ data: { items: [colleague, meActive] } });
     const readsBeforeNewerB = getSessionReads();
-    fireEvent.click(
-      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
-    );
+    fireEvent.click(refreshButton());
     await waitFor(() =>
       expect(getSessionReads()).toBeGreaterThan(readsBeforeNewerB),
     );
@@ -1143,9 +1138,7 @@ describe("one active call work session per agent", () => {
         resolveStaleC = resolveResponse;
       });
     const readsBeforeStaleC = getSessionReads();
-    fireEvent.click(
-      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
-    );
+    fireEvent.click(refreshButton());
     await waitFor(() =>
       expect(getSessionReads()).toBeGreaterThan(readsBeforeStaleC),
     );
@@ -1162,9 +1155,7 @@ describe("one active call work session per agent", () => {
         { status: 403 },
       );
     const readsBeforeDenyD = getSessionReads();
-    fireEvent.click(
-      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
-    );
+    fireEvent.click(refreshButton());
     await waitFor(() =>
       expect(getSessionReads()).toBeGreaterThan(readsBeforeDenyD),
     );
@@ -1382,9 +1373,7 @@ describe("one active call work session per agent", () => {
       // Recover verification readback.
       failSessionsRead = false;
       const readsBeforeRecover = getSessionReads();
-      fireEvent.click(
-        screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
-      );
+      fireEvent.click(refreshButton());
       await waitFor(() =>
         expect(getSessionReads()).toBeGreaterThan(readsBeforeRecover),
       );
@@ -1451,9 +1440,7 @@ describe("one active call work session per agent", () => {
         resolveGet2 = resolveResponse;
       });
     const readsBeforeGet2 = getSessionReads();
-    fireEvent.click(
-      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
-    );
+    fireEvent.click(refreshButton());
     await waitFor(() =>
       expect(getSessionReads()).toBeGreaterThan(readsBeforeGet2),
     );
@@ -1508,9 +1495,7 @@ describe("one active call work session per agent", () => {
     // Close ME's call and recover with GET #4 200 -> 503 error clears and ME can open again.
     existing.status = "closed";
     existing.endedAt = new Date().toISOString();
-    fireEvent.click(
-      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
-    );
+    fireEvent.click(refreshButton());
     await waitFor(() =>
       expect(
         screen.queryByText("Transient sessions 503", { exact: false }),
@@ -1547,9 +1532,7 @@ describe("one active call work session per agent", () => {
         resolveGet2 = resolveResponse;
       });
     const readsBeforeGet2 = getSessionReads();
-    fireEvent.click(
-      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
-    );
+    fireEvent.click(refreshButton());
     await waitFor(() =>
       expect(getSessionReads()).toBeGreaterThan(readsBeforeGet2),
     );
@@ -1587,13 +1570,7 @@ describe("one active call work session per agent", () => {
         { status: 403 },
       ),
     );
-    await waitFor(() =>
-      expect(
-        screen.queryByRole("button", {
-          name: new RegExp(copy("callcenter.form.openSession")),
-        }),
-      ).toBeNull(),
-    );
+    await waitFor(() => expect(queryIntakeSubmitButton()).toBeNull());
     const deniedButtons = openButtons();
     expect(deniedButtons).toHaveLength(2);
     expect(deniedButtons[0]).toHaveProperty("disabled", true);
@@ -1605,9 +1582,7 @@ describe("one active call work session per agent", () => {
 
     // Recovery GET #4 (200 []) re-enables both entries.
     const readsBeforeRecover = getSessionReads();
-    fireEvent.click(
-      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
-    );
+    fireEvent.click(refreshButton());
     await waitFor(() =>
       expect(getSessionReads()).toBeGreaterThan(readsBeforeRecover),
     );
@@ -1660,9 +1635,7 @@ describe("one active call work session per agent", () => {
     // While POST #1 is in flight, double submit must be blocked and button shows "Opening...".
     await waitFor(() =>
       expect(
-        screen.getByRole("button", {
-          name: new RegExp(copy("callcenter.form.opening")),
-        }),
+        getButtonByLabel(new RegExp(copy("callcenter.form.opening"))),
       ).toHaveProperty("disabled", true),
     );
     fireEvent.submit(first.form);
@@ -1694,9 +1667,7 @@ describe("one active call work session per agent", () => {
 
     // Newer manual refresh #3 and 5s poll #4 both return 200 [000001].
     const readsBeforeGet3 = getSessionReads();
-    fireEvent.click(
-      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
-    );
+    fireEvent.click(refreshButton());
     await waitFor(() =>
       expect(getSessionReads()).toBeGreaterThan(readsBeforeGet3),
     );
@@ -1791,9 +1762,7 @@ describe("one active call work session per agent", () => {
 
     // Refresh #3 and poll #4 return 200 [000001]; ME is now verified active.
     const readsBeforeGet3 = getSessionReads();
-    fireEvent.click(
-      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
-    );
+    fireEvent.click(refreshButton());
     await waitFor(() =>
       expect(getSessionReads()).toBeGreaterThan(readsBeforeGet3),
     );
@@ -1968,9 +1937,7 @@ describe("one active call work session per agent", () => {
         resolveLateGet = resolveResponse;
       });
     const readsBeforeLate = getSessionReads();
-    fireEvent.click(
-      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
-    );
+    fireEvent.click(refreshButton());
     await waitFor(() =>
       expect(getSessionReads()).toBeGreaterThan(readsBeforeLate),
     );
@@ -1981,11 +1948,11 @@ describe("one active call work session per agent", () => {
     await waitFor(() => expect(mutations).toHaveLength(1));
     await waitFor(() =>
       expect(
-        screen.queryByRole("button", {
-          name: new RegExp(
+        queryIntakeSubmitButton(
+          new RegExp(
             `${copy("callcenter.form.openSession")}|${copy("callcenter.form.opening")}`,
           ),
-        }),
+        ),
       ).toBeNull(),
     );
     await waitFor(() => expect(openButton()).toHaveProperty("disabled", true));
@@ -2017,9 +1984,7 @@ describe("one active call work session per agent", () => {
     authRealm = "platform";
     authScopes = ["callcenter:read", "callcenter:write"];
     const authReadsBeforeRealm = getAuthSessionReads();
-    fireEvent.click(
-      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
-    );
+    fireEvent.click(refreshButton());
     await waitFor(() =>
       expect(getAuthSessionReads()).toBeGreaterThan(authReadsBeforeRealm),
     );
@@ -2030,9 +1995,7 @@ describe("one active call work session per agent", () => {
     authRealm = "ops";
     authStatus = 503;
     const authReadsBefore503 = getAuthSessionReads();
-    fireEvent.click(
-      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
-    );
+    fireEvent.click(refreshButton());
     await waitFor(() =>
       expect(getAuthSessionReads()).toBeGreaterThan(authReadsBefore503),
     );
@@ -2044,9 +2007,7 @@ describe("one active call work session per agent", () => {
     authRealm = "ops";
     authScopes = ["callcenter:read", "callcenter:write"];
     const authReadsBeforeRestore = getAuthSessionReads();
-    fireEvent.click(
-      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
-    );
+    fireEvent.click(refreshButton());
     await waitFor(() =>
       expect(getAuthSessionReads()).toBeGreaterThan(authReadsBeforeRestore),
     );
@@ -2067,18 +2028,14 @@ describe("one active call work session per agent", () => {
         resolveStaleAuth = resolveResponse;
       });
     const authReadsBeforeStale = getAuthSessionReads();
-    fireEvent.click(
-      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
-    );
+    fireEvent.click(refreshButton());
     await waitFor(() =>
       expect(getAuthSessionReads()).toBeGreaterThan(authReadsBeforeStale),
     );
 
     // Newer auth check succeeds -> re-enable, then POST returns 403 again.
     const authReadsBeforeNewer = getAuthSessionReads();
-    fireEvent.click(
-      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
-    );
+    fireEvent.click(refreshButton());
     await waitFor(() =>
       expect(getAuthSessionReads()).toBeGreaterThan(authReadsBeforeNewer),
     );
@@ -2115,9 +2072,7 @@ describe("one active call work session per agent", () => {
     // Finally allow real write + refresh -> 1 session created.
     allowWrite = true;
     const authReadsBeforeFinal = getAuthSessionReads();
-    fireEvent.click(
-      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
-    );
+    fireEvent.click(refreshButton());
     await waitFor(() =>
       expect(getAuthSessionReads()).toBeGreaterThan(authReadsBeforeFinal),
     );
@@ -2185,9 +2140,7 @@ describe("one active call work session per agent", () => {
         }),
     );
     const readsBeforeGet2 = getSessionReads();
-    fireEvent.click(
-      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
-    );
+    fireEvent.click(refreshButton());
     await waitFor(() =>
       expect(getSessionReads()).toBeGreaterThan(readsBeforeGet2),
     );
@@ -2253,9 +2206,7 @@ describe("one active call work session per agent", () => {
 
     // Recovery GET clears 503 error and all 3 active sessions remain intact.
     const readsBeforeRecover = getSessionReads();
-    fireEvent.click(
-      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
-    );
+    fireEvent.click(refreshButton());
     await waitFor(() =>
       expect(getSessionReads()).toBeGreaterThan(readsBeforeRecover),
     );
@@ -2330,9 +2281,7 @@ describe("one active call work session per agent", () => {
         }),
     );
     const readsBeforeGet2 = getSessionReads();
-    fireEvent.click(
-      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
-    );
+    fireEvent.click(refreshButton());
     await waitFor(() =>
       expect(getSessionReads()).toBeGreaterThan(readsBeforeGet2),
     );
@@ -2389,9 +2338,7 @@ describe("one active call work session per agent", () => {
 
     // Recovery GET confirms agent-other was not created and clears unverified lock.
     const readsBeforeRecover = getSessionReads();
-    fireEvent.click(
-      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
-    );
+    fireEvent.click(refreshButton());
     await waitFor(() =>
       expect(getSessionReads()).toBeGreaterThan(readsBeforeRecover),
     );
@@ -2441,9 +2388,7 @@ describe("one active call work session per agent", () => {
         }),
     );
     const readsBeforeGet2 = getSessionReads();
-    fireEvent.click(
-      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
-    );
+    fireEvent.click(refreshButton());
     await waitFor(() =>
       expect(getSessionReads()).toBeGreaterThan(readsBeforeGet2),
     );
@@ -2483,13 +2428,7 @@ describe("one active call work session per agent", () => {
         { status: 403 },
       ),
     );
-    await waitFor(() =>
-      expect(
-        screen.queryByRole("button", {
-          name: new RegExp(copy("callcenter.form.openSession")),
-        }),
-      ).toBeNull(),
-    );
+    await waitFor(() => expect(queryIntakeSubmitButton()).toBeNull());
     expect(openButton()).toHaveProperty("disabled", true);
     fireEvent.click(openButton());
     expect(mutations).toHaveLength(1);
@@ -2497,9 +2436,7 @@ describe("one active call work session per agent", () => {
 
     // Recovery GET #4 (200 [000002]) re-enables entry, keeps agent-other blocked, allows ME.
     const readsBeforeRecover = getSessionReads();
-    fireEvent.click(
-      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
-    );
+    fireEvent.click(refreshButton());
     await waitFor(() =>
       expect(getSessionReads()).toBeGreaterThan(readsBeforeRecover),
     );
@@ -2561,9 +2498,7 @@ describe("one active call work session per agent", () => {
         }),
     );
     const readsBeforeGet2 = getSessionReads();
-    fireEvent.click(
-      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
-    );
+    fireEvent.click(refreshButton());
     await waitFor(() =>
       expect(getSessionReads()).toBeGreaterThan(readsBeforeGet2),
     );
@@ -2599,13 +2534,7 @@ describe("one active call work session per agent", () => {
         { status: 403 },
       ),
     );
-    await waitFor(() =>
-      expect(
-        screen.queryByRole("button", {
-          name: new RegExp(copy("callcenter.form.openSession")),
-        }),
-      ).toBeNull(),
-    );
+    await waitFor(() => expect(queryIntakeSubmitButton()).toBeNull());
     const deniedButtons = openButtons();
     expect(deniedButtons).toHaveLength(2);
     expect(deniedButtons[0]).toHaveProperty("disabled", true);
@@ -2617,9 +2546,7 @@ describe("one active call work session per agent", () => {
 
     // Recovery GET #4 (200 []) re-enables both entries and clears agent-other unverified lock.
     const readsBeforeRecover = getSessionReads();
-    fireEvent.click(
-      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
-    );
+    fireEvent.click(refreshButton());
     await waitFor(() =>
       expect(getSessionReads()).toBeGreaterThan(readsBeforeRecover),
     );
@@ -2667,9 +2594,7 @@ describe("one active call work session per agent", () => {
         }),
     );
     const readsBeforeGet2 = getSessionReads();
-    fireEvent.click(
-      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
-    );
+    fireEvent.click(refreshButton());
     await waitFor(() =>
       expect(getSessionReads()).toBeGreaterThan(readsBeforeGet2),
     );
