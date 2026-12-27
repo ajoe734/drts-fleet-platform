@@ -265,15 +265,27 @@ test.describe("referral embed surfaces", () => {
     context.on("response", onResponse);
 
     try {
-      await page.route(`${allowedEmbedOrigin}/mobile`, async (route) => {
-        await route.fulfill({
-          contentType: "text/html; charset=utf-8",
-          body: `<!doctype html><html><body><iframe title="Referral Embed" src="${iframeUrl}"></iframe></body></html>`,
+      if (isLocalAllowedEmbedHost) {
+        await page.goto(
+          `${allowedEmbedOrigin}/embed-host?target=${encodeURIComponent(iframeUrl)}`,
+          { waitUntil: "domcontentloaded" },
+        );
+      } else {
+        const escapedIframeUrl = iframeUrl
+          .replaceAll("&", "&amp;")
+          .replaceAll('"', "&quot;")
+          .replaceAll("<", "&lt;")
+          .replaceAll(">", "&gt;");
+        await page.route(`${allowedEmbedOrigin}/mobile`, async (route) => {
+          await route.fulfill({
+            contentType: "text/html; charset=utf-8",
+            body: `<!doctype html><html><body><iframe title="Referral Embed" src="${escapedIframeUrl}"></iframe></body></html>`,
+          });
         });
-      });
-      await page.goto(`${allowedEmbedOrigin}/mobile`, {
-        waitUntil: "domcontentloaded",
-      });
+        await page.goto(`${allowedEmbedOrigin}/mobile`, {
+          waitUntil: "domcontentloaded",
+        });
+      }
 
       const frame = page.frameLocator('iframe[title="Referral Embed"]');
       await frame.getByRole("link", { name: "前往獨立叫車網站" }).click();
@@ -379,15 +391,27 @@ test.describe("referral embed surfaces", () => {
     context.on("response", onResponse);
 
     try {
-      await page.route(`${allowedEmbedOrigin}/mobile`, async (route) => {
-        await route.fulfill({
-          contentType: "text/html; charset=utf-8",
-          body: `<!doctype html><html><body><iframe title="Referral Embed" src="${iframeUrl}"></iframe></body></html>`,
+      if (isLocalAllowedEmbedHost) {
+        await page.goto(
+          `${allowedEmbedOrigin}/embed-host?target=${encodeURIComponent(iframeUrl)}`,
+          { waitUntil: "domcontentloaded" },
+        );
+      } else {
+        const escapedIframeUrl = iframeUrl
+          .replaceAll("&", "&amp;")
+          .replaceAll('"', "&quot;")
+          .replaceAll("<", "&lt;")
+          .replaceAll(">", "&gt;");
+        await page.route(`${allowedEmbedOrigin}/mobile`, async (route) => {
+          await route.fulfill({
+            contentType: "text/html; charset=utf-8",
+            body: `<!doctype html><html><body><iframe title="Referral Embed" src="${escapedIframeUrl}"></iframe></body></html>`,
+          });
         });
-      });
-      await page.goto(`${allowedEmbedOrigin}/mobile`, {
-        waitUntil: "domcontentloaded",
-      });
+        await page.goto(`${allowedEmbedOrigin}/mobile`, {
+          waitUntil: "domcontentloaded",
+        });
+      }
 
       const frame = page.frameLocator('iframe[title="Referral Embed"]');
       await expect(frame.getByText("可改用網站")).toBeVisible();
