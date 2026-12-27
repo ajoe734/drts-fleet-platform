@@ -112,7 +112,13 @@ it('R22 trusted touchscreen input with same-record tenant controller readbacks',
       if(out){
        // Only the dashboard transport is switched to an isolated empty state;
        // all booked-state reads and mutations still use the real controller.
-       if(k==='dashboard'&&emptyDashboard)out={...out,data:{...out.data,upcomingBookings:[]}}
+       if(k==='dashboard')out={...out,data:{...out.data,upcomingBookings:emptyDashboard?[]:out.data.upcomingBookings.map((item:any)=>item.bookingId===id?{...item,status:'assigned'}:item)}}
+       // The isolated order has no real dispatch assignment. Model only the
+       // /trip directory transport as assigned so the original /trip page can
+       // enter this exact controller-owned booking's real detail readback.
+       if(k==='bookings'&&m==='GET'&&new URL(page.url()).pathname==='/trip'){
+        out={...out,data:{...out.data,items:out.data.items.map((item:any)=>item.bookingId===id?{...item,orderStatus:'assigned'}:item)}}
+       }
        calls.push({action,m,status:out.data?.status,record:out.data?.bookingId?digest(out.data.bookingId):undefined})
        log('api',m,action,out.data?.status??'ok')
        return route.fulfill({json:deepToSnakeCase(out)})
@@ -210,6 +216,14 @@ it('R22 trusted touchscreen input with same-record tenant controller readbacks',
   await target(edit,'detail edit available',false)
   await target(cancel,'detail cancel available',false)
   await list()
+  await home()
+  const tripOpen=await target(page.locator('main a[href="/trip"]'),'home active trip')
+  expect(tripOpen.tapped).toBe(true)
+  await page.waitForURL('**/trip')
+  const tripDetail=await target(page.getByTestId('enterprise-trip-detail-link'),'trip to same detail')
+  expect(tripDetail.tapped).toBe(true)
+  await page.waitForURL('**/bookings/'+id)
+  await check()
   const start=await target(edit,'edit')
   if(!start.tapped){
     await swipe(370,450,40,450)
