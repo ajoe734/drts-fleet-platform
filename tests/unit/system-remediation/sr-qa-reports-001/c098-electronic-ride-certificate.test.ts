@@ -1,5 +1,8 @@
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { getDocument, OPS } from "pdfjs-dist/legacy/build/pdf.mjs";
 import { describe, expect, it, vi } from "vitest";
@@ -259,7 +262,9 @@ async function readVisibleLines(pdf: Buffer) {
 }
 
 interface DrawnCharacter {
+  /** 一格印出的內容；重音字是主字加上它的組合符號。 */
   char: string;
+  page: number;
   line: number;
   /** 這個字所在格子裡，深色像素的相對位置；空字串表示紙上是空白。 */
   ink: string;
@@ -300,6 +305,12 @@ async function readDrawnCharacters(pdf: Buffer) {
         if (operator !== OPS.showText) return;
         for (const glyph of args[0]) {
           const width = (glyph.width * size) / 1000;
+          if (width === 0) {
+            // 零寬的組合符號已經和前一字印成同一個字形。
+            expect(glyph.unicode).toMatch(/^\p{M}+$/u);
+            drawn.at(-1)!.char += glyph.unicode;
+            continue;
+          }
           const ink: string[] = [];
           const top = Math.round((PAGE.height - y - 9.5) * SCALE);
           const left = Math.round(x * SCALE);
@@ -309,7 +320,12 @@ async function readDrawnCharacters(pdf: Buffer) {
               if (pixels[offset]! < 160) ink.push(`${row},${column}`);
             }
           }
-          drawn.push({ char: glyph.unicode, line, ink: ink.join(" ") });
+          drawn.push({
+            char: glyph.unicode,
+            page: number,
+            line,
+            ink: ink.join(" "),
+          });
           x += width;
         }
       });
@@ -373,7 +389,10 @@ async function expectFullyVisible(view: CertificateSupportView) {
   visible.lines.forEach((line, index) => {
     const position = `第 ${line.page} 頁 y=${line.y} ${line.text}`;
     expect(line.left, position).toBeGreaterThanOrEqual(PAGE.left);
-    expect(line.right, position).toBeLessThanOrEqual(PAGE.width - PAGE.left);
+    // 剛好填滿的一行，PDF.js 累加字寬會有極小的浮點誤差。
+    expect(line.right, position).toBeLessThanOrEqual(
+      PAGE.width - PAGE.left + 0.01,
+    );
     expect(line.y, position).toBeGreaterThanOrEqual(PAGE.bottom);
     const previous = visible.lines[index - 1];
     expect(line.y, position).toBe(
@@ -545,14 +564,154 @@ describe("C098: PDF 紙面上的完整內容", { timeout: 30_000 }, () => {
           char === "𠮷" && drawn[offset ? index + 1 : index - 1]!.line !== line,
       );
       expect(edges.length).toBeGreaterThan(0);
-      // 組合符號必須和它的主字在同一行。
-      const accents = drawn.flatMap(({ char, line }, index) =>
-        /\p{M}/u.test(char) ? [{ line, base: drawn[index - 1]!.line }] : [],
-      );
-      expect(accents).toHaveLength(90);
-      expect(accents.filter(({ line, base }) => line !== base)).toEqual([]);
+      // 組合符號和它的主字印在同一格。
+      expect(drawn.filter(({ char }) => char === "e\u0301")).toHaveLength(90);
     },
   );
+
+  it("沒有對應單一字元的「m̄」分兩格印，符號仍和主字在同一行", async () => {
+    // 第一行的行末放得下「m」，放不下它的符號。
+    const view = {
+      ...completeCertificateView,
+      routeSummary: "m\u0304".repeat(90),
+    };
+    await expectFullyVisible(view);
+    const drawn = await expectFullyDrawn(view);
+    const marks = drawn.flatMap(({ char, line }, index) =>
+      char === "\u0304" ? [{ line, base: drawn[index - 1]! }] : [],
+    );
+
+    expect(marks).toHaveLength(90);
+    expect(new Set(marks.map(({ line }) => line)).size).toBeGreaterThan(1);
+    expect(
+      marks.filter(({ line, base }) => base.char !== "m" || base.line !== line),
+    ).toEqual([]);
+  });
+
+  it("分解輸入的重音地名印得和一般輸入相同，不缺重音也不多出編號", async () => {
+    const [decomposed, composed, plain] = await Promise.all(
+      ["綠島 Lu\u0308dao 1號", "綠島 Lüdao 1號", "綠島 Ludao 1號"].map(
+        async (place) => {
+          const view = {
+            ...completeCertificateView,
+            routeSummary: `${place} → 站前2號`,
+          };
+          const { pdf } = await expectFullyVisible(view);
+          expect(pdf.toString("utf8")).toContain(
+            `drts:routeSummary="${view.routeSummary}"`,
+          );
+          const drawn = await expectFullyDrawn(view);
+          const start = drawn.findIndex(({ char }) => char === "綠");
+          return drawn.slice(start, start + "綠島Lüdao1號→站前2號".length);
+        },
+      ),
+    );
+
+    expect(decomposed!.map(({ char }) => char).join("")).toBe(
+      "綠島Lu\u0308dao1號→站前2號",
+    );
+    // 每一格的位置與筆畫都和「ü」是單一字元時相同，包括後面的字。
+    expect(decomposed!.map(({ ink }) => ink)).toEqual(
+      composed!.map(({ ink }) => ink),
+    );
+    expect(decomposed![3]!.char).toBe("u\u0308");
+    expect(decomposed![3]!.ink).not.toBe(plain![3]!.ink);
+  });
+
+  it("地名「番仔𧃽」與「𪹚龍路」在紙上印出原字，不是缺字方框或編號", async () => {
+    const read = async (routeSummary: string) => {
+      const drawn = await readDrawnCharacters(
+        renderCertificateArtifact(
+          { ...completeCertificateView, routeSummary },
+          "pdf",
+        ).buffer,
+      );
+      return drawn.slice(drawn.findIndex(({ char }) => char === "番"));
+    };
+    const view = {
+      ...completeCertificateView,
+      routeSummary: "番仔𧃽12號 → 𪹚龍路3號",
+    };
+    await expectFullyVisible(view);
+    await expectFullyDrawn(view);
+    const [route, swapped, firstBox, secondBox] = await Promise.all([
+      read(view.routeSummary),
+      read("番仔𪹚12號 → 𧃽龍路3號"),
+      read("番仔\uE12312號 → 𪹚龍路3號"),
+      read("番仔𧃽12號 → \uE123龍路3號"),
+    ]);
+
+    // 缺字方框和另一個罕用字都放在同一個位置比較。
+    for (const [index, char, box, next] of [
+      [2, "𧃽", firstBox, "1"],
+      [9, "𪹚", secondBox, "龍"],
+    ] as const) {
+      expect(route[index]!.char).toBe(char);
+      expect(route[index + 1]!.char).toBe(next);
+      expect(box[index]!.char).toBe("\uE123");
+      expect(box[index]!.ink).not.toBe("");
+      expect(route[index]!.ink).not.toBe(box[index]!.ink);
+      expect(route[index]!.ink).not.toBe(swapped[index]!.ink);
+    }
+  });
+
+  it.each([
+    ["罕用字", ["𧃽", "𪹚"], 1_100],
+    ["分解輸入的重音字", ["u\u0308", "o\u0304"], 1_900],
+  ])("整段%s換行並跨頁時，每個字都完整", async (_, letters, count) => {
+    const view = {
+      ...completeCertificateView,
+      routeSummary: letters.join("").repeat(count),
+    };
+    await expectFullyVisible(view);
+    const drawn = (await expectFullyDrawn(view)).filter(({ char }) =>
+      letters.includes(char),
+    );
+
+    expect(drawn).toHaveLength(2 * count);
+    expect(new Set(drawn.map(({ page }) => page)).size).toBeGreaterThan(1);
+    const [first, second] = letters.map(
+      (letter) =>
+        new Set(
+          drawn.filter(({ char }) => char === letter).map(({ ink }) => ink),
+        ),
+    );
+    expect([...first!].filter((ink) => second!.has(ink))).toEqual([]);
+  });
+
+  it("罕用字字型未經修改，且連同授權與來源紀錄放進 API 映像檔", () => {
+    const read = (file: string) =>
+      readFileSync(
+        fileURLToPath(new URL(`../../../../apps/api/${file}`, import.meta.url)),
+      );
+    const provenanceFile = "PlangothicP1-provenance.json";
+    const { files } = JSON.parse(
+      read(`assets/fonts/${provenanceFile}`).toString("utf8"),
+    ) as { files: Array<{ file: string; bytes: number; sha256: string }> };
+    const copied = read("Dockerfile")
+      .toString("utf8")
+      .split(" AS runtime\n")[1]!
+      .split("\n")
+      .filter((line) => /^COPY .* \/app\/assets\/fonts\/$/.test(line))
+      .flatMap((line) => line.split(" ").slice(1, -1));
+
+    expect(files.map(({ file }) => file)).toEqual([
+      "PlangothicP1-Regular.otf",
+      "PlangothicP1-OFL.txt",
+    ]);
+    for (const { file, bytes, sha256 } of files) {
+      const data = read(`assets/fonts/${file}`);
+      expect(data.length).toBe(bytes);
+      expect(createHash("sha256").update(data).digest("hex")).toBe(sha256);
+    }
+    expect(copied).toEqual(
+      expect.arrayContaining(
+        [...files.map(({ file }) => file), provenanceFile].map(
+          (file) => `apps/api/assets/fonts/${file}`,
+        ),
+      ),
+    );
+  });
 
   it("字型內共用字形的不同文字都各自印出", async () => {
     await expectFullyDrawn({
@@ -583,13 +742,14 @@ describe("C098: PDF 紙面上的完整內容", { timeout: 30_000 }, () => {
   it("封裝字型沒有的字在紙上附上 Unicode 編號，不會無聲消失", async () => {
     const view: CertificateSupportView = {
       ...completeCertificateView,
-      routeSummary: "番仔𧃽12號 → 𪹚龍路 造\uE123字 ≒3公里",
+      // 後兩個在罕用字字型裡有字形，但那是該字型自訂的意義，不能當成原字。
+      routeSummary: "造\uE123字 \uE001\uE002 ≒3公里",
     };
     const pdf = renderCertificateArtifact(view, "pdf").buffer;
     const drawn = await readDrawnCharacters(pdf);
 
     expect(drawn.map(({ char }) => char).join("")).toContain(
-      "番仔𧃽[U+270FD]12號 → 𪹚[U+2AE5A]龍路 造\uE123[U+E123]字 ≒[U+2252]3公里",
+      "造\uE123[U+E123]字 \uE001[U+E001]\uE002[U+E002] ≒[U+2252]3公里",
     );
     // 只有交給閱讀器自備字型的「≒」可能沒有墨點，它的編號仍印在紙上。
     expect(

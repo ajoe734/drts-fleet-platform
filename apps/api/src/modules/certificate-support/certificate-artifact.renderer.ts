@@ -20,12 +20,23 @@ const PDF_LINE_WIDTH =
   ((PDF_PAGE.width - 2 * PDF_PAGE.marginX) * 1000) / PDF_FONT_SIZE;
 const PDF_LINES_PER_PAGE =
   Math.floor((PDF_PAGE.height - 2 * PDF_PAGE.marginY) / PDF_LEADING) + 1;
-/** The font already packaged for the report and billing PDFs. */
-const PDF_FONT_PATH = path.resolve(
-  __dirname,
-  "../../../assets/fonts/NotoSansCJKtc-Regular.otf",
-);
-const PDF_FONT_NAME = "DRTSRC+NotoSansCJKtc-Regular";
+const PDF_FONT_DIRECTORY = path.resolve(__dirname, "../../../assets/fonts");
+/** The packaged fonts, in the order in which they are searched for a character. */
+const PDF_FONTS = {
+  /** Also used for the report and billing PDFs. */
+  F1: {
+    file: "NotoSansCJKtc-Regular.otf",
+    name: "DRTSRC+NotoSansCJKtc-Regular",
+    boundingBox: "-1002 -1048 2928 1808",
+  },
+  /** Rare Han characters such as "𧃽" that F1 does not have. */
+  F3: {
+    file: "PlangothicP1-Regular.otf",
+    name: "DRTSPL+PlangothicP1-Regular",
+    boundingBox: "-1371 -286 5239 1051",
+  },
+};
+type PackagedFontKey = keyof typeof PDF_FONTS;
 /** Characters that HTML shows as a blank or not at all; U+3000 keeps its width. */
 const PDF_BLANK =
   /(?!\u3000)[\p{Cc}\p{White_Space}\p{Default_Ignorable_Code_Point}]/u;
@@ -41,7 +52,18 @@ interface PackagedFont {
   /** Position in `glyphs` is the glyph number in the subset; 0 is preset. */
   createSubset(): { glyphs: number[]; encode(): Uint8Array };
 }
-let packagedFont: PackagedFont | undefined;
+const packagedFonts: Partial<Record<PackagedFontKey, PackagedFont>> = {};
+
+/** Reads a packaged font the first time it is needed. */
+function packagedFont(key: PackagedFontKey) {
+  return (packagedFonts[key] ??= (
+    createRequire(require.resolve("pdfkit"))("fontkit") as {
+      create(data: Buffer): PackagedFont;
+    }
+  ).create(
+    fs.readFileSync(path.join(PDF_FONT_DIRECTORY, PDF_FONTS[key].file)),
+  ));
+}
 
 export function renderCertificateArtifact(
   certificate: CertificateSupportView,
@@ -102,7 +124,7 @@ function renderPdf(certificate: CertificateSupportView) {
       ([label, value]) => `${label}: ${value}`,
     ),
     "本文件由已保存的 canonical 電子乘車證明紀錄產生。",
-  ].flatMap((text) => wrapPdfText(font.withCodes(text), font.widthOf));
+  ].flatMap((text) => wrapPdfGlyphs(font.glyphsOf(text)));
   const pages: string[] = [];
   for (let start = 0; start < lines.length; start += PDF_LINES_PER_PAGE) {
     pages.push(
@@ -112,7 +134,7 @@ function renderPdf(certificate: CertificateSupportView) {
         `${PDF_LEADING} TL`,
         ...lines
           .slice(start, start + PDF_LINES_PER_PAGE)
-          .flatMap((line) => [...font.show(line), "T*"]),
+          .flatMap((line) => [...showPdfGlyphs(line), "T*"]),
         "ET",
       ].join("\n"),
     );
@@ -128,29 +150,20 @@ function renderPdf(certificate: CertificateSupportView) {
   </rdf:RDF>
 </x:xmpmeta>
 <?xpacket end="w"?>`;
-  const embedded = font.embed();
-  // Objects 1-11 are shared; each page then adds its page and content objects.
-  const pageObject = (index: number) => 12 + index * 2;
+  // F3 is in the file only when a character needs it.
+  const extraFont = font.hasGlyphs("F3") ? font.embed("F3", 12) : [];
+  // Each page adds its page and content objects after the shared objects.
+  const pageObject = (index: number) => 12 + extraFont.length + index * 2;
   const objects = [
-    "<< /Type /Catalog /Pages 2 0 R /Metadata 5 0 R >>",
+    "<< /Type /Catalog /Pages 2 0 R /Metadata 3 0 R >>",
     `<< /Type /Pages /Kids [${pages.map((_, index) => `${pageObject(index)} 0 R`).join(" ")}] /Count ${pages.length} >>`,
-    `<< /Type /Font /Subtype /Type0 /BaseFont /${PDF_FONT_NAME} /Encoding 8 0 R /DescendantFonts [4 0 R] /ToUnicode 9 0 R >>`,
-    `<< /Type /Font /Subtype /CIDFontType0 /BaseFont /${PDF_FONT_NAME} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 6 0 R /DW 1000 /W [0 [${embedded.widths.join(" ")}]] >>`,
     pdfStream("/Type /Metadata /Subtype /XML", metadata),
-    `<< /Type /FontDescriptor /FontName /${PDF_FONT_NAME} /Flags 4 /FontBBox [-1002 -1048 2928 1808] /ItalicAngle 0 /Ascent 880 /Descent -120 /CapHeight 733 /StemV 80 /FontFile3 7 0 R >>`,
-    pdfStream(
-      "/Subtype /CIDFontType0C /Filter /FlateDecode",
-      deflateSync(embedded.program),
-    ),
-    pdfStream(
-      "/Type /CMap /CMapName /DRTS-H /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /WMode 0",
-      embedded.encoding,
-    ),
-    pdfStream("", embedded.toUnicode),
+    ...font.embed("F1", 4),
     "<< /Type /Font /Subtype /Type0 /BaseFont /MSung-Light /Encoding /UniCNS-UTF16-H /DescendantFonts [11 0 R] >>",
     "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /MSung-Light /CIDSystemInfo << /Registry (Adobe) /Ordering (CNS1) /Supplement 7 >> >>",
+    ...extraFont,
     ...pages.flatMap((content, index) => [
-      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${PDF_PAGE.width} ${PDF_PAGE.height}] /Resources << /Font << /F1 3 0 R /F2 10 0 R >> >> /Contents ${pageObject(index) + 1} 0 R >>`,
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${PDF_PAGE.width} ${PDF_PAGE.height}] /Resources << /Font << /F1 4 0 R /F2 10 0 R${extraFont.length ? " /F3 12 0 R" : ""} >> >> /Contents ${pageObject(index) + 1} 0 R >>`,
       pdfStream("", content),
     ]),
   ];
@@ -279,101 +292,197 @@ function money(input: number | null, currency: string, exact = false) {
     : `${currency} ${(input / 100).toFixed(exact ? 2 : 0)}`;
 }
 
+/** What is printed for one letter or character of the text. */
 interface PdfGlyph {
-  font: "F1" | "F2";
-  /** Two-byte character code in the page content. */
-  code: string;
-  /** Glyph number in the embedded font. */
-  cid: number;
+  /** The original characters, also when they are printed as one letter. */
+  text: string;
+  font: PackagedFontKey | "F2";
+  /** Character codes in the page content, two bytes each. */
+  codes: string;
   width: number;
-  inPackagedFont: boolean;
+  printable: boolean;
 }
 
 /**
- * F1 embeds the packaged font, so what is printed does not depend on the fonts
- * of the PDF reader. F2 is the reader's own font, for the few characters such as
- * "≒" that only it has.
+ * F1 and F3 embed the packaged fonts, so what is printed does not depend on the
+ * fonts of the PDF reader. F2 is the reader's own font, for the few characters
+ * such as "≒" that only it has.
  */
 function createPdfFont() {
-  const source = (packagedFont ??= (
-    createRequire(require.resolve("pdfkit"))("fontkit") as {
-      create(data: Buffer): PackagedFont;
-    }
-  ).create(fs.readFileSync(PDF_FONT_PATH)));
-  const subset = source.createSubset();
+  const subsets: Partial<
+    Record<PackagedFontKey, ReturnType<PackagedFont["createSubset"]>>
+  > = {};
+  /** What each code of a packaged font draws and stands for. */
+  const codes: Array<{
+    font: PackagedFontKey;
+    code: string;
+    /** Glyph number in the embedded font. */
+    cid: number;
+    width: number;
+    text: string;
+  }> = [];
   const glyphs = new Map<string, PdfGlyph>();
-  // PDF.js draws nothing for a four-byte code of an embedded font. A character
-  // outside the BMP therefore gets a free two-byte code from the private use
-  // area, and so does a private use character. ToUnicode gives back the original.
+
+  // PDF.js draws nothing for a four-byte code of an embedded font. Everything
+  // but a single character of the BMP therefore gets a free two-byte code from
+  // the private use area, and so does a private use character. ToUnicode gives
+  // back the original.
   let nextPrivateCode = 0xe000;
-  const glyphOf = (char: string) => {
-    let glyph = glyphs.get(char);
+  const addCode = (
+    font: PackagedFontKey,
+    glyphId: number,
+    width: number,
+    text: string,
+    needsFreeCode: boolean,
+  ) => {
+    const subset = (subsets[font] ??= packagedFont(font).createSubset());
+    const code = utf16Hex(
+      needsFreeCode ? String.fromCharCode(nextPrivateCode++) : text,
+    );
+    // One glyph per code: PDF.js draws a glyph for one code only, and the font
+    // shares glyphs, for example between U+9999 and U+2FB9.
+    const cid = subset.glyphs.push(glyphId) - 1;
+    codes.push({ font, code, cid, width, text });
+    return code;
+  };
+
+  /**
+   * The character to print for the text, and the packaged font that has it. For
+   * a letter written as several characters, such as "u" and U+0308, that is the
+   * equivalent single character "ü".
+   */
+  const findPrinted = (text: string) => {
+    for (const printed of new Set([text, text.normalize("NFC")])) {
+      if (Array.from(printed).length > 1) continue;
+      const codePoint = (PDF_BLANK.test(printed) ? " " : printed).codePointAt(
+        0,
+      )!;
+      // Private use characters mean something else in each font.
+      const font = /\p{Co}/u.test(printed)
+        ? undefined
+        : (Object.keys(PDF_FONTS) as PackagedFontKey[]).find((key) =>
+            packagedFont(key).hasGlyphForCodePoint(codePoint),
+          );
+      if (font) return { font, codePoint };
+    }
+    return undefined;
+  };
+
+  const glyphOf = (text: string) => {
+    let glyph = glyphs.get(text);
     if (!glyph) {
-      const codePoint = (PDF_BLANK.test(char) ? " " : char).codePointAt(0)!;
-      const inPackagedFont = source.hasGlyphForCodePoint(codePoint);
-      const needsFreeCode = /[\p{Co}\u{10000}-\u{10FFFF}]/u.test(char);
-      const embedded = inPackagedFont || needsFreeCode;
-      const { id, advanceWidth, bbox } = source.glyphForCodePoint(codePoint);
+      const printed = findPrinted(text);
+      const [first, ...marks] = Array.from(text) as [string, ...string[]];
+      const needsFreeCode =
+        marks.length > 0 || /[\p{Co}\u{10000}-\u{10FFFF}]/u.test(first);
+      const embedded = printed !== undefined || needsFreeCode;
+      const font = printed?.font ?? "F1";
+      const source = packagedFont(font);
+      // Without a glyph, this is the box that stands for a missing one.
+      const { id, advanceWidth, bbox } = source.glyphForCodePoint(
+        printed?.codePoint ?? first.codePointAt(0)!,
+      );
+      // A combining accent has no advance, but must not cover the next letter.
+      const width = advanceWidth || Math.max(0, Math.ceil(bbox.maxX));
+      let codes = embedded
+        ? addCode(font, id, width, first, needsFreeCode)
+        : utf16Hex(first);
+      if (marks.length > 0) {
+        // The text layer of PDF.js gives no width to a code that stands for a
+        // letter and its accent. The accent therefore has a blank of its own.
+        const blank = source.glyphForCodePoint(0x20).id;
+        codes += addCode(font, blank, 0, marks.join(""), true);
+      }
       glyph = {
-        font: embedded ? "F1" : "F2",
-        code: utf16Hex(
-          needsFreeCode ? String.fromCharCode(nextPrivateCode++) : char,
-        ),
-        // One glyph per character: PDF.js draws a glyph for one code only, and
-        // the font shares glyphs, for example between U+9999 and U+2FB9.
-        cid: embedded ? subset.glyphs.push(id) - 1 : 0,
-        // A combining accent has no advance, but must not cover the next letter.
-        width: advanceWidth || Math.max(0, Math.ceil(bbox.maxX)),
-        inPackagedFont,
+        text,
+        font: embedded ? font : "F2",
+        codes,
+        width,
+        printable: printed !== undefined,
       };
-      glyphs.set(char, glyph);
+      glyphs.set(text, glyph);
     }
     return glyph;
   };
+
   return {
-    widthOf: (text: string) =>
-      Array.from(text).reduce((sum, char) => sum + glyphOf(char).width, 0),
     /**
-     * A character missing from the packaged font may print as nothing or as a
-     * box, so its Unicode number follows it, for example [U+270FD].
+     * A character missing from the packaged fonts may print as nothing or as a
+     * box, so its Unicode number follows it, for example [U+E123].
      */
-    withCodes: (text: string) =>
-      Array.from(text, (char) =>
-        glyphOf(char).inPackagedFont
-          ? char
-          : `${char}[U+${char.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}]`,
-      ).join(""),
-    show(line: string) {
-      const runs: Array<Pick<PdfGlyph, "font" | "code">> = [];
-      for (const char of line) {
-        const { font, code } = glyphOf(char);
-        const run = runs.at(-1);
-        if (run?.font === font) run.code += code;
-        else runs.push({ font, code });
+    glyphsOf(text: string) {
+      const chars = Array.from(text);
+      const result: PdfGlyph[] = [];
+      for (let start = 0, end: number; start < chars.length; start = end) {
+        // The longest sequence that a packaged font has as one letter. Unicode
+        // has no letter that is written as more than four characters.
+        end = Math.min(start + 4, chars.length);
+        while (
+          end > start + 1 &&
+          !findPrinted(chars.slice(start, end).join(""))
+        ) {
+          end -= 1;
+        }
+        const glyph = glyphOf(chars.slice(start, end).join(""));
+        result.push(glyph);
+        if (!glyph.printable) {
+          const number = glyph.text.codePointAt(0)!.toString(16).toUpperCase();
+          result.push(...Array.from(`[U+${number.padStart(4, "0")}]`, glyphOf));
+        }
       }
-      return runs.map(
-        ({ font, code }) => `/${font} ${PDF_FONT_SIZE} Tf <${code}> Tj`,
-      );
+      return result;
     },
-    /** Call after all lines are drawn: only the glyphs used so far are included. */
-    embed() {
+    hasGlyphs: (font: PackagedFontKey) => subsets[font] !== undefined,
+    /**
+     * The six objects of a packaged font, numbered from `first`. Call after all
+     * lines are drawn: only the glyphs used so far are included.
+     */
+    embed(font: PackagedFontKey, first: number) {
+      const { name, boundingBox } = PDF_FONTS[font];
+      const used = codes.filter((entry) => entry.font === font);
       const widths = [1000];
-      const cids: string[] = [];
-      const characters: string[] = [];
-      for (const [char, { font, code, cid, width }] of glyphs) {
-        if (font !== "F1") continue;
-        widths[cid] = width;
-        cids.push(`<${code}> ${cid}`);
-        characters.push(`<${code}> <${utf16Hex(char)}>`);
-      }
-      return {
-        widths,
-        program: subset.encode(),
-        encoding: pdfCMap("DRTS-H", 1, "cidchar", cids),
-        toUnicode: pdfCMap("Adobe-Identity-UCS", 2, "bfchar", characters),
-      };
+      for (const { cid, width } of used) widths[cid] = width;
+      return [
+        `<< /Type /Font /Subtype /Type0 /BaseFont /${name} /Encoding ${first + 4} 0 R /DescendantFonts [${first + 1} 0 R] /ToUnicode ${first + 5} 0 R >>`,
+        `<< /Type /Font /Subtype /CIDFontType0 /BaseFont /${name} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor ${first + 2} 0 R /DW 1000 /W [0 [${widths.join(" ")}]] >>`,
+        `<< /Type /FontDescriptor /FontName /${name} /Flags 4 /FontBBox [${boundingBox}] /ItalicAngle 0 /Ascent 880 /Descent -120 /CapHeight 733 /StemV 80 /FontFile3 ${first + 3} 0 R >>`,
+        pdfStream(
+          "/Subtype /CIDFontType0C /Filter /FlateDecode",
+          deflateSync(subsets[font]!.encode()),
+        ),
+        pdfStream(
+          `/Type /CMap /CMapName /DRTS-${font}-H /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /WMode 0`,
+          pdfCMap(
+            `DRTS-${font}-H`,
+            1,
+            "cidchar",
+            used.map(({ code, cid }) => `<${code}> ${cid}`),
+          ),
+        ),
+        pdfStream(
+          "",
+          pdfCMap(
+            "Adobe-Identity-UCS",
+            2,
+            "bfchar",
+            used.map(({ code, text }) => `<${code}> <${utf16Hex(text)}>`),
+          ),
+        ),
+      ];
     },
   };
+}
+
+function showPdfGlyphs(line: PdfGlyph[]) {
+  const runs: Array<Pick<PdfGlyph, "font" | "codes">> = [];
+  for (const { font, codes } of line) {
+    const run = runs.at(-1);
+    if (run?.font === font) run.codes += codes;
+    else runs.push({ font, codes });
+  }
+  return runs.map(
+    ({ font, codes }) => `/${font} ${PDF_FONT_SIZE} Tf <${codes}> Tj`,
+  );
 }
 
 function pdfCMap(
@@ -415,26 +524,44 @@ function pdfStream(entries: string, data: string | Uint8Array) {
 
 /**
  * Breaks after a space or next to a CJK character. Text without such a place,
- * and too long for one line, is split between characters. A combining mark
- * stays with its base character, and joining the lines gives the original text.
+ * and too long for one line, is split between letters. A combining mark stays
+ * with its base letter, and joining the lines gives the original text.
  */
-function wrapPdfText(text: string, widthOf: (text: string) => number) {
-  const lines: string[] = [];
-  let line = "";
+function wrapPdfGlyphs(glyphs: PdfGlyph[]) {
+  const widthOf = (part: PdfGlyph[]) =>
+    part.reduce((sum, { width }) => sum + width, 0);
+  /** One letter per glyph: Latin, mark, space or other. */
+  const kindsOf = (part: PdfGlyph[]) =>
+    part
+      .map(({ text }) =>
+        /^[!-~\u00A1-\u024F\u1E00-\u1EFF]/u.test(text)
+          ? "L"
+          : /^\p{M}/u.test(text)
+            ? "M"
+            : text === " "
+              ? "S"
+              : "O",
+      )
+      .join("");
+  const split = (part: PdfGlyph[], pattern: RegExp) =>
+    [...kindsOf(part).matchAll(pattern)].map(({ index, 0: { length } }) =>
+      part.slice(index, index + length),
+    );
+
+  const lines: PdfGlyph[][] = [];
+  let line: PdfGlyph[] = [];
   let width = 0;
-  const words =
-    text.match(/(?:[!-~\u00A1-\u024F]\p{M}{0,4})+ *|.\p{M}{0,4} */gsu) ?? [];
-  for (const word of words) {
+  for (const word of split(glyphs, /(?:LM{0,4})+S*|.M{0,4}S*/g)) {
     const parts =
-      widthOf(word) > PDF_LINE_WIDTH ? word.match(/.\p{M}{0,4}/gsu)! : [word];
+      widthOf(word) > PDF_LINE_WIDTH ? split(word, /.M{0,4}/g) : [word];
     for (const part of parts) {
       const partWidth = widthOf(part);
       if (width + partWidth > PDF_LINE_WIDTH) {
         lines.push(line);
-        line = "";
+        line = [];
         width = 0;
       }
-      line += part;
+      line.push(...part);
       width += partWidth;
     }
   }
