@@ -46,11 +46,17 @@
 
 ## Asterisk 節點身分
 
-核准部署時，先確認各 PBX 的 Asterisk Entity ID 彼此獨立，再把渲染出的
-`asterisk-node-options.conf` 放在 `asterisk.conf` 的同一設定目錄，並在生效的
-`[options]` 區段之後加入 `#include asterisk-node-options.conf`。節點名稱由 GCE
-專案、zone 與 instance 名稱產生。部署驗收要用該節點的私人 ARI 確認
-`/asterisk/info` 回傳相同的 `config.name`。
+核准部署時，先確認各 PBX 的 Asterisk Entity ID 彼此獨立，依
+[runbook §4](../../../docs/03-runbooks/voice-sip-trunk-gcp-provisioning-runbook-20261130.md#4-asterisk-安裝與設定)
+把 `renderVoicePbxPilot` 產生的 `asterisk-node-options.conf` 安裝在受控的**絕對**目錄，
+於主設定 `asterisk.conf` 生效的 `[options]` 區段內（在下一個 category 之前）加入
+`#include /絕對/受控/目錄/asterisk-node-options.conf`。不可改用同目錄的相對路徑：
+即使用 `asterisk -C /非預設/目錄/asterisk.conf`，Asterisk 22.12.0 仍可能按預設設定
+目錄解析 include，使整個主設定載入失敗。include 檔含 `[options](+)`，把
+`systemname` 加入既有 options；不得去掉 include 或用空名稱繞過。節點名稱由 GCE
+專案、zone 與 instance 名稱產生。啟動前確認檔案及非空名稱、Entity ID，啟動後
+以該節點私人 ARI `/asterisk/info` 確認 `config.name` 與 `system.entity_id`；任何缺失
+都停止切流，不以預設目錄或其他 PBX 的回覆代替。
 
 Worker 要確認重啟前後的 Entity ID 與節點名稱相同、新啟動時間晚於原通道建立時間，
 還要從此次啟動的 ARI 確認原通道已消失，才會關閉原通話與派工。

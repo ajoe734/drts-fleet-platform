@@ -1,3 +1,8 @@
-; Include this file after the existing [options] category in asterisk.conf.
+; Install under a controlled absolute directory. In the active [options] section
+; of the master asterisk.conf, before the next category, add:
+; #include /absolute/controlled/path/asterisk-node-options.conf
+; A relative include can resolve against Asterisk's default config directory even
+; with -C /other/path/asterisk.conf, causing the master configuration to fail.
+; The (+) appends to the already existing [options] category; do not omit it.
 [options](+)
 systemname = {{PBX_SYSTEM_NAME}}
