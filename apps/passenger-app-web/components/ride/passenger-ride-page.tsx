@@ -53,6 +53,10 @@ import { RideLoginReturn } from "./ride-login-return";
 import { ReceiptShareActions } from "./receipt-share-actions";
 import { PassengerLanguageSwitch } from "../passenger-language-switch";
 import { P5Icon, P5Notice } from "../p5-ui";
+import {
+  ReviewRideSyncContext,
+  type ReviewRideSyncHandler,
+} from "../review-demo/ride-controls";
 
 type PassengerFixtureRenderer = (
   locale: PassengerLocale,
@@ -2014,16 +2018,31 @@ function ContactRequestSwitch({
   );
 }
 
+function fixtureRatingPhase(
+  fixture: PassengerRideFixture,
+): "unavailable" | "available" | "submitted" | null {
+  if (fixture.screenId === "P5-09") return "submitted";
+  if (fixture.screenId === "P5-08") {
+    if (fixture.canRate === true) return "available";
+    if (fixture.canRate === false) return "unavailable";
+  }
+  return null;
+}
+
 function RatingCard({
   fixture,
   token,
   authMode,
   onSubmit,
+  onBeforeConfirmRating,
+  onRatingConfirmed,
 }: {
   fixture: PassengerRideFixture;
   token: string;
   authMode?: "id" | "token" | undefined;
   onSubmit?: (score: number) => void;
+  onBeforeConfirmRating?: (() => Promise<void> | undefined) | undefined;
+  onRatingConfirmed?: (() => void) | undefined;
 }) {
   const { ride: t } = usePassengerMessages();
 
@@ -2034,6 +2053,13 @@ function RatingCard({
   const [comment, setComment] = useState("");
   const [contactRequested, setContactRequested] = useState(true);
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
+  const activeRef = useRef(true);
+  useEffect(() => {
+    activeRef.current = true;
+    return () => {
+      activeRef.current = false;
+    };
+  }, [token, authMode]);
   if (!fixture.ratingSummary) return null;
   if (submittedScore !== null) {
     return (
@@ -2102,11 +2128,23 @@ function RatingCard({
       authMode === "token",
     )
       .then((res) => {
+        if (!activeRef.current) return;
         const rating = (res as { score?: number }) || { score: selectedScore };
-        setSubmittedScore(rating.score || selectedScore);
-        setSubmitting(false);
+        const confirm = () => {
+          if (!activeRef.current) return;
+          setSubmittedScore(rating.score || selectedScore);
+          setSubmitting(false);
+          onRatingConfirmed?.();
+        };
+        const pendingSync = onBeforeConfirmRating?.();
+        if (pendingSync) {
+          void pendingSync.finally(confirm);
+        } else {
+          confirm();
+        }
       })
       .catch((error: unknown) => {
+        if (!activeRef.current) return;
         window.alert(
           error instanceof Error ? error.message : "PASSENGER_ACTION_FAILED",
         );
@@ -3094,6 +3132,8 @@ function RideContent({
   onFixtureUpdate,
   onAuthorityRefresh,
   onOpenComplaint,
+  onBeforeConfirmRating,
+  onRatingConfirmed,
 }: {
   fixture: PassengerRideFixture;
   certificateIdentity?: PassengerCertificatePresentation | undefined;
@@ -3113,6 +3153,8 @@ function RideContent({
     | undefined;
   onAuthorityRefresh?: (() => Promise<void>) | undefined;
   onOpenComplaint?: (() => void) | undefined;
+  onBeforeConfirmRating?: (() => Promise<void> | undefined) | undefined;
+  onRatingConfirmed?: (() => void) | undefined;
 }) {
   const { locale } = usePassengerLocale();
 
@@ -3186,7 +3228,13 @@ function RideContent({
         <TripSummaryCard fixture={fixture} />
         <PendingPaymentCard fixture={fixture} />
         {rated ? null : (
-          <RatingCard fixture={fixture} token={token} authMode={authMode} />
+          <RatingCard
+            fixture={fixture}
+            token={token}
+            authMode={authMode}
+            onBeforeConfirmRating={onBeforeConfirmRating}
+            onRatingConfirmed={onRatingConfirmed}
+          />
         )}
         <Actions
           fixture={fixture}
@@ -3439,6 +3487,8 @@ function PassengerScreen({
   certificateIdentity,
   onFixtureUpdate,
   onAuthorityRefresh,
+  onBeforeConfirmRating,
+  onRatingConfirmed,
 }: {
   fixture: PassengerRideFixture;
   certificateIdentity?: PassengerCertificatePresentation | undefined;
@@ -3457,6 +3507,8 @@ function PassengerScreen({
       ) => void)
     | undefined;
   onAuthorityRefresh?: (() => Promise<void>) | undefined;
+  onBeforeConfirmRating?: (() => Promise<void> | undefined) | undefined;
+  onRatingConfirmed?: (() => void) | undefined;
 }) {
   const { locale } = usePassengerLocale();
 
@@ -3532,6 +3584,8 @@ function PassengerScreen({
           onFixtureUpdate={onFixtureUpdate}
           onAuthorityRefresh={onAuthorityRefresh}
           onOpenComplaint={() => setComplaintOpen(true)}
+          onBeforeConfirmRating={onBeforeConfirmRating}
+          onRatingConfirmed={onRatingConfirmed}
         />
         <FooterNotice />
       </div>
@@ -3573,6 +3627,9 @@ export function PassengerRidePage({
       fixture: null as PassengerRideFixture | null,
       render: null as PassengerFixtureRenderer | null,
       authorityOrderId: null as string | null,
+      confirmedOnce: false,
+      ratingConfirmed: false,
+      ratingPhase: null as "unavailable" | "available" | "submitted" | null,
       refreshSequence: 0,
       sseRevision: 0,
       streamEpoch: 0,
@@ -3581,6 +3638,24 @@ export function PassengerRidePage({
   );
   const ownerRef = useRef(owner);
   ownerRef.current = owner;
+  const reviewSyncHandlerRef = useRef<{
+    orderId: string;
+    handler: ReviewRideSyncHandler;
+  } | null>(null);
+  const reviewSyncBridge = React.useMemo(
+    () => ({
+      register(orderId: string, handler: ReviewRideSyncHandler) {
+        const entry = { orderId, handler };
+        reviewSyncHandlerRef.current = entry;
+        return () => {
+          if (reviewSyncHandlerRef.current === entry) {
+            reviewSyncHandlerRef.current = null;
+          }
+        };
+      },
+    }),
+    [],
+  );
   const subscriptionRef = useRef<{
     owner: typeof owner;
     unsubscribe: () => void;
@@ -3588,6 +3663,22 @@ export function PassengerRidePage({
   const isCurrentOwner = useCallback(
     () => owner.active && ownerRef.current === owner,
     [owner],
+  );
+  const syncReviewPayment = useCallback(
+    (reason: "available" | "confirmation") => {
+      if (
+        !isCurrentOwner() ||
+        authMode !== "id" ||
+        kind !== "ride" ||
+        owner.authorityOrderId !== token
+      ) {
+        return undefined;
+      }
+      const entry = reviewSyncHandlerRef.current;
+      if (!entry || entry.orderId !== token) return undefined;
+      return entry.handler(reason);
+    },
+    [owner, isCurrentOwner, authMode, kind, token],
   );
 
   const applyFixture = useCallback(
@@ -3598,6 +3689,23 @@ export function PassengerRidePage({
       if (!isCurrentOwner()) return;
       owner.fixture = next;
       owner.render = render;
+      if (
+        authMode === "id" &&
+        kind === "ride" &&
+        owner.authorityOrderId === token
+      ) {
+        const nextPhase = fixtureRatingPhase(next);
+        if (!owner.confirmedOnce) {
+          owner.confirmedOnce = true;
+          owner.ratingPhase = nextPhase;
+        } else {
+          const prevPhase = owner.ratingPhase;
+          owner.ratingPhase = nextPhase;
+          if (nextPhase === "available" && prevPhase !== "available") {
+            void syncReviewPayment("available");
+          }
+        }
+      }
       const snapshot = {
         fixture: next,
         render,
@@ -3621,7 +3729,7 @@ export function PassengerRidePage({
         );
       });
     },
-    [owner, isCurrentOwner],
+    [owner, isCurrentOwner, authMode, kind, token, syncReviewPayment],
   );
 
   const stopSubscription = useCallback(() => {
@@ -3650,19 +3758,38 @@ export function PassengerRidePage({
         (nextView) => {
           if (!current()) return;
           // Fence an overlapping GET before React commits the new fixture.
-          ++owner.sseRevision;
+          const revision = ++owner.sseRevision;
           owner.authorityOrderId = nextView.data.order.orderId;
-          applyFixture(
-            mapPassengerRideAuthorityToFixture(nextView.data, token, kind),
-            (nextLocale) =>
-              mapPassengerRideAuthorityToFixture(
-                nextView.data,
-                token,
-                kind,
-                undefined,
-                nextLocale,
-              ),
+          const nextFixture = mapPassengerRideAuthorityToFixture(
+            nextView.data,
+            token,
+            kind,
           );
+          const renderNext: PassengerFixtureRenderer = (nextLocale) =>
+            mapPassengerRideAuthorityToFixture(
+              nextView.data,
+              token,
+              kind,
+              undefined,
+              nextLocale,
+            );
+          const needsRatingPaymentSync =
+            owner.confirmedOnce &&
+            nextFixture.screenId === "P5-09" &&
+            owner.fixture?.screenId !== "P5-09" &&
+            !owner.ratingConfirmed;
+          if (needsRatingPaymentSync) {
+            const pendingSync = syncReviewPayment("confirmation");
+            if (pendingSync) {
+              void pendingSync.finally(() => {
+                if (!current() || owner.sseRevision !== revision) return;
+                owner.ratingConfirmed = true;
+                applyFixture(nextFixture, renderNext);
+              });
+              return;
+            }
+          }
+          applyFixture(nextFixture, renderNext);
         },
         authMode === "token",
         (state) => {
@@ -3674,7 +3801,15 @@ export function PassengerRidePage({
       // A stream setup failure must not erase a successful authority read.
       if (current()) setConnectionState("disconnected");
     }
-  }, [owner, isCurrentOwner, token, authMode, kind, applyFixture]);
+  }, [
+    owner,
+    isCurrentOwner,
+    token,
+    authMode,
+    kind,
+    applyFixture,
+    syncReviewPayment,
+  ]);
 
   const handleFixtureUpdate = useCallback(
     (next: PassengerRideFixture, render?: PassengerFixtureRenderer) => {
@@ -3732,17 +3867,35 @@ export function PassengerRidePage({
         !isTerminal && !hasValidQuote && fixture.screenId === "A04"
           ? (fixture as any).quoteAnomalyCode || "P5_QUOTE_PROVIDER_UNAVAILABLE"
           : undefined;
-      handleFixtureUpdate(
-        mapPassengerRideAuthorityToFixture(view, token, kind, anomalyCode),
-        (nextLocale) =>
-          mapPassengerRideAuthorityToFixture(
-            view,
-            token,
-            kind,
-            anomalyCode,
-            nextLocale,
-          ),
+      const nextFixture = mapPassengerRideAuthorityToFixture(
+        view,
+        token,
+        kind,
+        anomalyCode,
       );
+      const renderNext: PassengerFixtureRenderer = (nextLocale) =>
+        mapPassengerRideAuthorityToFixture(
+          view,
+          token,
+          kind,
+          anomalyCode,
+          nextLocale,
+        );
+      const needsRatingPaymentSync =
+        owner.confirmedOnce &&
+        nextFixture.screenId === "P5-09" &&
+        owner.fixture?.screenId !== "P5-09" &&
+        !owner.ratingConfirmed;
+      if (needsRatingPaymentSync) {
+        const effectiveRevision = owner.sseRevision;
+        const pendingSync = syncReviewPayment("confirmation");
+        if (pendingSync) {
+          await pendingSync;
+          if (!current() || owner.sseRevision !== effectiveRevision) return;
+          owner.ratingConfirmed = true;
+        }
+      }
+      handleFixtureUpdate(nextFixture, renderNext);
     } catch (error: unknown) {
       if (!current()) return;
       console.error("Requote error", error);
@@ -3786,6 +3939,7 @@ export function PassengerRidePage({
     stopSubscription,
     handleFixtureUpdate,
     startSubscription,
+    syncReviewPayment,
   ]);
 
   useEffect(() => {
@@ -3796,6 +3950,9 @@ export function PassengerRidePage({
     owner.fixture = null;
     owner.render = null;
     owner.authorityOrderId = null;
+    owner.confirmedOnce = false;
+    owner.ratingConfirmed = false;
+    owner.ratingPhase = null;
     owner.sseRevision = 0;
     stopSubscription();
     setLiveSnapshot(null);
@@ -3934,6 +4091,13 @@ export function PassengerRidePage({
           certificateIdentity={liveSnapshot?.fixture.certificate}
           onFixtureUpdate={handleFixtureUpdate}
           onAuthorityRefresh={handleAuthorityRefresh}
+          onBeforeConfirmRating={() => syncReviewPayment("confirmation")}
+          onRatingConfirmed={() => {
+            if (isCurrentOwner()) {
+              owner.ratingConfirmed = true;
+              owner.ratingPhase = "submitted";
+            }
+          }}
         />
       </PassengerConnectionProvider>
     </Shell>
@@ -3946,10 +4110,10 @@ export function PassengerRidePage({
     kind === "ride" &&
     liveSnapshot?.authorityOrderId === token;
   return (
-    <>
+    <ReviewRideSyncContext.Provider value={reviewSyncBridge}>
       {confirmedRide ? reviewControls : null}
       {screen}
-    </>
+    </ReviewRideSyncContext.Provider>
   );
 }
 
