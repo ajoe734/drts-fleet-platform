@@ -62,6 +62,7 @@ import { READ_HEAVY_RATE_LIMIT } from "../../common/throttling/rate-limit.consta
 import { authorizeInvoiceTenant } from "./invoice-mail.service";
 import {
   BillingSettlementService,
+  normalizeReimbursementApprovalReason,
   normalizeReportSettlementStatementDisputeInput,
 } from "./billing-settlement.service";
 import type {
@@ -821,7 +822,13 @@ export class BillingSettlementController {
       scope,
       idempotencyKey,
       required: true,
-      payload: { batchId, statementId: command.statementId },
+      payload: {
+        batchId,
+        statementId: command.statementId,
+        approvalReason: normalizeReimbursementApprovalReason(
+          command.approvalReason,
+        ),
+      },
       execute: async () => {
         const data =
           await this.billingSettlementService.approveReimbursementBatch(

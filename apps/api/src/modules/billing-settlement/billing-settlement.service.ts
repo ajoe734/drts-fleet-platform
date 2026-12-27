@@ -767,6 +767,19 @@ function advanceReimbursementWorkflowState(
     : current;
 }
 
+export function normalizeReimbursementApprovalReason(value: unknown) {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || !value.trim()) {
+    throw new ApiRequestError(
+      HttpStatus.BAD_REQUEST,
+      "VALIDATION_ERROR",
+      "Approval reason must be a non-empty string when provided.",
+      { field: "approvalReason" },
+    );
+  }
+  return value.trim();
+}
+
 export function normalizeReportSettlementStatementDisputeInput(
   periodMonth: unknown,
   command: unknown,
@@ -3697,6 +3710,10 @@ export class BillingSettlementService implements OnModuleInit {
       return this.cloneReimbursementBatch(batch);
     }
 
+    const approvalReason = normalizeReimbursementApprovalReason(
+      command.approvalReason,
+    );
+    if (approvalReason) batch.approvalReason = approvalReason;
     batch.approvedAt = new Date().toISOString();
     batch.workflowState = advanceReimbursementWorkflowState(
       batch.workflowState,
@@ -3728,6 +3745,7 @@ export class BillingSettlementService implements OnModuleInit {
           driverId: batch.driverId,
           statementId: batch.statementId,
           approvedAt: batch.approvedAt,
+          ...(approvalReason ? { approvalReason } : {}),
         },
       },
       requestId,
