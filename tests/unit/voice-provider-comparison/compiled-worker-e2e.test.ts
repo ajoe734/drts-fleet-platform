@@ -12,6 +12,15 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import type {
+  NativeVoiceTransportEvent,
+  NativeVoiceTransportFactory,
+  NativeVoiceTransportLike,
+} from "../../../apps/voice-media-worker/src/providers/native-voice/duplex-transport";
+import type {
+  HostedNativeVoiceAccess,
+  HostedNativeVoiceTarget,
+} from "../../../apps/voice-media-worker/src/providers/native-voice/hosted-native-websocket";
 import {
   generateOfflineFixtureAudioPack,
   // @ts-expect-error -- untyped harness module
@@ -1321,6 +1330,19 @@ FakeSocket.instances = [];
 })();
 `;
 
+    type IpcCaseMode =
+      | "valid_usage"
+      | "low_budget"
+      | "ipc_disconnect"
+      | "ipc_timeout"
+      | "bad_conn_reply"
+      | "missing_call_id_reply"
+      | "malformed_usage"
+      | "unknown_model"
+      | "omitted_usage";
+
+    type IpcOrder = "judgment_first" | "transcription_first";
+
     type IpcBehavior =
       | "normal"
       | "disconnect_on_reserve"
@@ -1328,14 +1350,23 @@ FakeSocket.instances = [];
       | "bad_conn_reply"
       | "missing_call_id_reply";
 
+    interface IpcCaseOptions {
+      mode: IpcCaseMode;
+      order?: IpcOrder;
+      priorSpentUsd?: number;
+      ipcBehavior?: IpcBehavior;
+      reserveTimeoutMs?: number | null;
+      emitMainUsageFromParent?: boolean;
+    }
+
     const runIpcCase = async ({
       mode,
-      order = "transcription_first" as "judgment_first" | "transcription_first",
+      order = "transcription_first",
       priorSpentUsd = 0,
-      ipcBehavior = "normal" as IpcBehavior,
-      reserveTimeoutMs = null as number | null,
+      ipcBehavior = "normal",
+      reserveTimeoutMs = null,
       emitMainUsageFromParent = true,
-    }) => {
+    }: IpcCaseOptions) => {
       const dir = makeTempDir("drts-vpc-r6-ipc-");
       const ledgerPath = path.join(dir, "ledger.json");
       let child: ChildProcess | null = null;
@@ -2263,7 +2294,7 @@ function emit(sock, payload) {
     const { OpenAiRealtimeDuplexSession, createOpenAiRealtimeDuplexProfile } =
       req("./providers/native-voice/openai-realtime-duplex-session.js") as {
         OpenAiRealtimeDuplexSession: new (
-          factory: unknown,
+          factory: NativeVoiceTransportFactory,
           url: string,
           token: string,
           profile: unknown,
@@ -2597,19 +2628,29 @@ function emit(sock, payload) {
       hangupSignal?: AbortSignal;
       adversarial?: "single_40k" | "cum_2x2k";
     }) => {
-      const listeners: Record<string, Array<(ev: unknown) => void>> = {};
+      const listeners: Record<
+        string,
+        Array<(ev: NativeVoiceTransportEvent) => void>
+      > = {};
       const sentFrames: Array<Record<string, unknown>> = [];
       let blocked: string | null = null;
-      const rawSock = {
-        addEventListener: (type: string, fn: (ev: unknown) => void) => {
+      const rawSock: NativeVoiceTransportLike = {
+        addEventListener: (type, fn) => {
           (listeners[type] ??= []).push(fn);
         },
-        send: (payload: string) => {
-          sentFrames.push(JSON.parse(payload) as Record<string, unknown>);
+        send: (payload) => {
+          if (typeof payload === "string") {
+            sentFrames.push(JSON.parse(payload) as Record<string, unknown>);
+          }
         },
         close: () => {},
       };
-      const hostedWebsocketModule = {
+      const hostedWebsocketModule: {
+        createHostedNativeVoiceTransportFactory: (
+          target: HostedNativeVoiceTarget,
+          access: HostedNativeVoiceAccess,
+        ) => NativeVoiceTransportFactory;
+      } = {
         createHostedNativeVoiceTransportFactory: () => () => rawSock,
       };
       const restore = installUsageObserverOnTransportFactory({
@@ -2621,10 +2662,15 @@ function emit(sock, payload) {
         },
       });
       try {
+        const accessAc = new AbortController();
         const factory =
           hostedWebsocketModule.createHostedNativeVoiceTransportFactory(
-            { provider: "openai", modelId: "gpt-realtime-2.1" } as never,
-            {} as never,
+            { provider: "openai", modelId: "gpt-realtime-2.1" },
+            {
+              expiresAt: Date.now() + 60_000,
+              signal: accessAc.signal,
+              allowsTarget: () => true,
+            },
           );
         const session = new OpenAiRealtimeDuplexSession(
           factory,
@@ -2676,7 +2722,7 @@ function emit(sock, payload) {
           const wrappedWs = factory(
             "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1",
             {},
-          ) as unknown as { send: (payload: string) => void };
+          );
           wrappedWs.send(
             JSON.stringify({
               type: "session.update",
@@ -2709,7 +2755,7 @@ function emit(sock, payload) {
           const wrappedWs = factory(
             "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1",
             {},
-          ) as unknown as { send: (payload: string) => void };
+          );
           const setupFrame = sentFrames.find(
             (f) => f.type === "session.update",
           );

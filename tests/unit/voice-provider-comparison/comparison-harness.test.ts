@@ -1530,7 +1530,9 @@ describe("voice provider comparison harness (offline)", () => {
             phase?: string;
             callId?: string;
           }) => {
-            verifyPhases.push({ provider, phase });
+            verifyPhases.push(
+              phase === undefined ? { provider } : { provider, phase },
+            );
             if (
               provider === failOnProvider &&
               phase === failOnPhase &&
