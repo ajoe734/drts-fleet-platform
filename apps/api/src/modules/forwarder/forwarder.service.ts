@@ -9246,9 +9246,7 @@ export class ForwarderService implements OnModuleInit {
         nativeStatus:
           !linkedOrder || linkedOrder.status === "broadcasted"
             ? null
-            : linkedOrder.status === "sync_failed"
-              ? "sync_failed"
-              : this.resolveEffectiveLastNativeStatus(linkedOrder),
+            : this.resolveEffectiveLastNativeStatus(linkedOrder),
         localStatus: task.status,
         driverActionState: mirrorDriverActionState,
         allowedActions: [],
@@ -9407,9 +9405,7 @@ export class ForwarderService implements OnModuleInit {
       nativeStatus:
         order.status === "broadcasted"
           ? null
-          : order.status === "sync_failed"
-            ? "sync_failed"
-            : this.resolveEffectiveLastNativeStatus(order),
+          : this.resolveEffectiveLastNativeStatus(order),
       localStatus: order.status,
       driverActionState: acceptDispatched
         ? "awaiting_platform"

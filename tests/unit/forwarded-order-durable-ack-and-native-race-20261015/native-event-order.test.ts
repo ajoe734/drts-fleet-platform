@@ -5852,7 +5852,7 @@ describe("C034 ordered platform outcomes in a forwarded offer", () => {
           taskId: id,
           localStatus: "sync_failed",
           driverActionState: "blocked",
-          nativeStatus: "sync_failed",
+          nativeStatus: "lost_race",
           allowedActions: [],
         }),
       ]);
@@ -5987,12 +5987,12 @@ describe("C034 ordered platform outcomes in a forwarded offer", () => {
       expect(task).toMatchObject({
         localStatus: "sync_failed",
         driverActionState: "blocked",
-        nativeStatus: "sync_failed",
+        nativeStatus: "confirmed_by_platform",
       });
       db.table.delete(id);
     }
 
-    // 3. All 4 rollback baselines from Codex2 #2 keep effective lastNativeStatus and expose taskView.nativeStatus = "sync_failed"
+    // 3. All 4 rollback baselines from Codex2 #2 keep effective lastNativeStatus and match taskView.nativeStatus
     for (const scenario of [
       {
         tag: "cancel3-conf4",
@@ -6124,13 +6124,13 @@ describe("C034 ordered platform outcomes in a forwarded offer", () => {
         expect(taskView).toMatchObject({
           localStatus: "sync_failed",
           driverActionState: "blocked",
-          nativeStatus: "sync_failed",
+          nativeStatus: scenario.expectedLastNative,
         });
       } else if (taskView) {
         expect(taskView).toMatchObject({
           localStatus: "sync_failed",
           driverActionState: "blocked",
-          nativeStatus: "sync_failed",
+          nativeStatus: scenario.expectedLastNative,
         });
       }
       db.table.delete(id);
@@ -6253,7 +6253,7 @@ describe("C034 ordered platform outcomes in a forwarded offer", () => {
       expect(task).toMatchObject({
         localStatus: "sync_failed",
         driverActionState: "blocked",
-        nativeStatus: "sync_failed",
+        nativeStatus: "cancelled_by_platform",
       });
       // Legacy poisoned row with no recordedPlatformOutcome normalizes to null
       db.table.set(id, {
@@ -6280,7 +6280,7 @@ describe("C034 ordered platform outcomes in a forwarded offer", () => {
       expect(task2).toMatchObject({
         localStatus: "sync_failed",
         driverActionState: "blocked",
-        nativeStatus: "sync_failed",
+        nativeStatus: null,
       });
       db.table.delete(id);
     }
