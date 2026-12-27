@@ -6378,3 +6378,729 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R3 counterexample re
     });
   });
 });
+
+describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R4 counterexample regressions", () => {
+  let call: Call | undefined;
+  beforeEach(() => {
+    call = undefined;
+    useCallClock();
+  });
+  afterEach(() => {
+    call?.close();
+    call = undefined;
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  const makeR4BookingApi = (opts?: {
+    presentTtlMs?: number;
+    onQuery?: (count: number) => Promise<void> | void;
+    onHandoff?: () => Promise<VoiceToolExecutionResult | undefined> | void;
+  }) => {
+    const backend = fakeApi();
+    let prepSeq = 0;
+    let querySeq = 0;
+    let snapSeq = 0;
+    let activeProposalRef: string | undefined;
+    let activeExpiresAtMs: number | undefined;
+    const retiredProposals = new Set<string>();
+    let latestSnapshot: Record<string, unknown> | undefined;
+    const origGetRestoration = backend.api.getDialogueSnapshotRestoration;
+    backend.api.getDialogueSnapshotRestoration = async (...args) => {
+      const res = await origGetRestoration(...args);
+      if (!latestSnapshot && res.snapshot) {
+        latestSnapshot = res.snapshot as unknown as Record<string, unknown>;
+      }
+      return {
+        session: res.session,
+        snapshot: (latestSnapshot ?? res.snapshot) as typeof res.snapshot,
+      };
+    };
+    backend.api.persistDialogueSnapshot = async (_sid, _token, input) => {
+      latestSnapshot = {
+        voiceSessionId: "silent-session",
+        snapshotId: `snap_${++snapSeq}`,
+        sessionVersion: input.expectedSessionVersion,
+        inputEpoch: input.inputEpoch,
+        mediaEpoch: input.mediaEpoch,
+        turnId: input.turnId,
+        createdAt: new Date().toISOString(),
+        retentionExpiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+        content: input.content,
+      };
+      return { snapshot: latestSnapshot, deduped: false };
+    };
+    const origExecute = backend.api.executeToolCall;
+    backend.api.executeToolCall = async (sid, token, request) => {
+      const { toolCall, trustedContext } = request;
+      if (toolCall.name === "search_service_knowledge") {
+        await opts?.onQuery?.(++querySeq);
+      }
+      if (toolCall.name === "request_handoff" && opts?.onHandoff) {
+        const special = await opts.onHandoff();
+        if (special) {
+          backend.calls.push({
+            at: Date.now(),
+            toolCall,
+            context: trustedContext,
+          });
+          return special;
+        }
+      }
+      if (toolCall.name === "prepare_booking") {
+        const count = ++prepSeq;
+        if (activeProposalRef) retiredProposals.add(activeProposalRef);
+        activeProposalRef = `prop_prep_${count}`;
+        activeExpiresAtMs = undefined;
+        backend.calls.push({
+          at: Date.now(),
+          toolCall,
+          context: trustedContext,
+        });
+        return {
+          tool: "prepare_booking",
+          outcome: "ok",
+          correlation_ref: trustedContext.executionRef,
+          data: {
+            task_ref: "task_1",
+            operation_ref: "op_book_1",
+            proposal_ref: activeProposalRef,
+            effect: "create_booking",
+          },
+        };
+      }
+      const isExpiredActive =
+        activeProposalRef !== undefined &&
+        toolCall.name !== "request_handoff" &&
+        "proposal_ref" in toolCall.args &&
+        toolCall.args.proposal_ref === activeProposalRef &&
+        activeExpiresAtMs !== undefined &&
+        Date.now() >= activeExpiresAtMs;
+      if (
+        (toolCall.name === "present_confirmation" ||
+          toolCall.name === "respond_to_confirmation") &&
+        (retiredProposals.has(toolCall.args.proposal_ref) || isExpiredActive)
+      ) {
+        backend.calls.push({
+          at: Date.now(),
+          toolCall,
+          context: trustedContext,
+        });
+        return {
+          tool: toolCall.name,
+          outcome: "rejected",
+          error_code: "PROPOSAL_EXPIRED",
+          error_message:
+            "Proposal expired or was superseded; re-prepare before confirming.",
+          data: {
+            proposal_ref: toolCall.args.proposal_ref,
+            revalidation_required: true,
+          },
+          correlation_ref: trustedContext.executionRef,
+        };
+      }
+      const res = await origExecute(sid, token, request);
+      if (
+        toolCall.name === "present_confirmation" &&
+        res.outcome === "ok" &&
+        opts?.presentTtlMs !== undefined
+      ) {
+        activeExpiresAtMs = Date.now() + opts.presentTtlMs;
+        return {
+          ...res,
+          data: {
+            ...res.data,
+            expires_at: new Date(activeExpiresAtMs).toISOString(),
+          },
+        };
+      }
+      return res;
+    };
+    return backend;
+  };
+
+  const startR4Call = async (
+    recovery: boolean,
+    opts?: {
+      presentTtlMs?: number;
+      synthesize?: (
+        text: string,
+        count: number,
+      ) => Promise<Uint8Array>;
+      onQuery?: (count: number) => Promise<void> | void;
+      onHandoff?: () => Promise<VoiceToolExecutionResult | undefined> | void;
+    },
+  ) => {
+    const backend = makeR4BookingApi({
+      presentTtlMs: opts?.presentTtlMs,
+      onQuery: opts?.onQuery,
+      onHandoff: opts?.onHandoff,
+    });
+    call = await startCall(backend.api, {
+      recovery,
+      proposalRef: "prop_prep_1",
+      synthesize: opts?.synthesize ?? (async () => speechWav(2_000)),
+    });
+    call.model = "mute";
+    const activeCall = call;
+    const prepare = async (passengerCount: number) => {
+      activeCall.tool("prepare_booking", {
+        task_ref: "task_1",
+        pickup_location_ref: "loc-1",
+        dropoff_location_ref: "loc-2",
+        timing: { mode: "on_demand" },
+        passenger_count: passengerCount,
+      });
+      await activeCall.caller(200);
+    };
+    const presents = () =>
+      backend.calls
+        .filter((c) => c.toolCall.name === "present_confirmation")
+        .map(
+          (c) =>
+            c.toolCall.name === "present_confirmation" &&
+            c.toolCall.args.proposal_ref,
+        );
+    const prepares = () =>
+      backend.calls.filter((c) => c.toolCall.name === "prepare_booking");
+    const lastToolResponseText = (toolName?: string) => {
+      const matches: string[] = [];
+      for (const frame of activeCall.main.sent) {
+        const responses = (
+          frame as {
+            toolResponse?: {
+              functionResponses?: Array<{
+                name?: string;
+                response?: Record<string, unknown>;
+              }>;
+            };
+          }
+        ).toolResponse?.functionResponses;
+        for (const r of responses ?? []) {
+          if (!toolName || r.name === toolName) {
+            matches.push(JSON.stringify(r.response ?? {}));
+          }
+        }
+      }
+      return matches.at(-1) ?? "";
+    };
+    const confirmWith = async (proposalRef: string) => {
+      const w = (await activeCall.answer())!;
+      expect(w).toBeDefined();
+      w.message(judged("confirm", proposalRef));
+      w.message(heard("我確認送出。", true));
+      w.message(turnComplete);
+      await activeCall.caller(1_000);
+      return w;
+    };
+    return {
+      backend,
+      activeCall,
+      prepare,
+      presents,
+      prepares,
+      lastToolResponseText,
+      confirmWith,
+      startedAt: Date.now() - activeCall.now,
+    };
+  };
+
+  describe("1. silence reask and non-limit unclear must not bypass duplicate gates", () => {
+    it.each([false, true])(
+      "gates duplicate present(A) after silence reask and keeps conf_1 (recovery=%s)",
+      async (recovery) => {
+        const {
+          backend,
+          activeCall,
+          prepare,
+          presents,
+          lastToolResponseText,
+          confirmWith,
+        } = await startR4Call(recovery);
+        await prepare(1);
+        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        await activeCall.caller(2_500);
+        expect(activeCall.readbacks()).toEqual(["completed"]);
+
+        await activeCall.caller(8_000);
+        expect(activeCall.spoken()).toEqual(["CONFIRMATION_ANSWER_DISCARDED"]);
+
+        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        await activeCall.caller(2_500);
+        expect(presents()).toEqual(["prop_prep_1"]);
+        expect(activeCall.readbacks()).toEqual(["completed"]);
+        expect(lastToolResponseText("present_confirmation")).toContain(
+          "確認摘要正在播放或已播放",
+        );
+
+        await confirmWith("prop_prep_1");
+        expect(backend.state.effects).toBe(1);
+        const lastRespond = backend.calls
+          .filter((c) => c.toolCall.name === "respond_to_confirmation")
+          .at(-1)!;
+        expect(lastRespond.context.confirmationUtterance).toMatchObject({
+          confirmationId: "conf_1",
+        });
+      },
+    );
+
+    it.each([false, true])(
+      "gates duplicate prepare(P1) after silence reask and keeps conf_1 (recovery=%s)",
+      async (recovery) => {
+        const {
+          backend,
+          activeCall,
+          prepare,
+          prepares,
+          lastToolResponseText,
+          confirmWith,
+        } = await startR4Call(recovery);
+        await prepare(1);
+        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        await activeCall.caller(2_500);
+        await activeCall.caller(8_000);
+        expect(activeCall.spoken()).toEqual(["CONFIRMATION_ANSWER_DISCARDED"]);
+
+        await prepare(1);
+        expect(prepares()).toHaveLength(1);
+        expect(lastToolResponseText("prepare_booking")).toContain(
+          "確認摘要正在播放或已播放",
+        );
+
+        await confirmWith("prop_prep_1");
+        expect(backend.state.effects).toBe(1);
+        const lastRespond = backend.calls
+          .filter((c) => c.toolCall.name === "respond_to_confirmation")
+          .at(-1)!;
+        expect(lastRespond.context.confirmationUtterance).toMatchObject({
+          confirmationId: "conf_1",
+        });
+      },
+    );
+
+    it.each([false, true])(
+      "gates duplicate present(A) and P1 after non-limit unclear answer (recovery=%s)",
+      async (recovery) => {
+        const { backend, activeCall, prepare, presents, prepares, confirmWith } =
+          await startR4Call(recovery);
+        await prepare(1);
+        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        await activeCall.caller(2_500);
+        const w = (await activeCall.answer())!;
+        expect(w).toBeDefined();
+        w.message(judged("unclear", "prop_prep_1"));
+        w.message(heard("等一下", true));
+        w.message(turnComplete);
+        await activeCall.caller(500);
+        expect(activeCall.spoken()).toEqual(["CONFIRMATION_ANSWER_DISCARDED"]);
+
+        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        await activeCall.caller(2_500);
+        await prepare(1);
+
+        expect(presents()).toEqual(["prop_prep_1"]);
+        expect(prepares()).toHaveLength(1);
+        expect(activeCall.readbacks()).toEqual(["completed"]);
+
+        // Once the model actually speaks the reask prompt, a clear consent
+        // commits once against the original conf_1 (no replay needed).
+        activeCall.speak(1_000);
+        await activeCall.caller(1_200);
+        await confirmWith("prop_prep_1");
+        expect(backend.state.effects).toBe(1);
+        const lastRespond = backend.calls
+          .filter((c) => c.toolCall.name === "respond_to_confirmation")
+          .at(-1)!;
+        expect(lastRespond.context.confirmationUtterance).toMatchObject({
+          confirmationId: "conf_1",
+        });
+      },
+    );
+
+    it.each([false, true])(
+      "preserves legitimate P2 order change after silence reask (recovery=%s)",
+      async (recovery) => {
+        const { backend, activeCall, prepare, presents, prepares, confirmWith } =
+          await startR4Call(recovery);
+        await prepare(1);
+        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        await activeCall.caller(2_500);
+        await activeCall.caller(8_000);
+        expect(activeCall.spoken()).toEqual(["CONFIRMATION_ANSWER_DISCARDED"]);
+
+        await prepare(2);
+        expect(prepares()).toHaveLength(2);
+        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_2" });
+        await activeCall.caller(2_500);
+        expect(presents()).toEqual(["prop_prep_1", "prop_prep_2"]);
+        expect(activeCall.readbacks()).toEqual(["completed", "completed"]);
+
+        await confirmWith("prop_prep_2");
+        expect(backend.state.effects).toBe(1);
+        const lastRespond = backend.calls
+          .filter((c) => c.toolCall.name === "respond_to_confirmation")
+          .at(-1)!;
+        expect(lastRespond.context.confirmationUtterance).toMatchObject({
+          confirmationId: "conf_2",
+        });
+      },
+    );
+
+    it.each([false, true])(
+      "preserves replay invite after CONFIRMATION_ANSWER_RETRY_LIMIT (recovery=%s)",
+      async (recovery) => {
+        const { activeCall, prepare, presents } = await startR4Call(recovery);
+        await prepare(1);
+        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        await activeCall.caller(2_500);
+
+        // Model speaks each prompt (just like silence-guard.test.ts:227), so
+        // three unanswered intervals naturally emit the retry-limit invite.
+        activeCall.model = "speaks";
+        await activeCall.caller(35_000);
+        expect(activeCall.spoken()).toEqual([
+          "CONFIRMATION_ANSWER_DISCARDED",
+          "CONFIRMATION_ANSWER_DISCARDED",
+          "CONFIRMATION_ANSWER_RETRY_LIMIT",
+        ]);
+
+        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        await activeCall.caller(2_500);
+        expect(presents()).toEqual(["prop_prep_1", "prop_prep_1"]);
+        expect(activeCall.readbacks()).toEqual(["completed", "completed"]);
+
+        // Once the summary is replayed after the invite, a bare repeat before any
+        // new limit invite is gated again.
+        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        await activeCall.caller(2_500);
+        expect(presents()).toEqual(["prop_prep_1", "prop_prep_1"]);
+        expect(activeCall.readbacks()).toEqual(["completed", "completed"]);
+      },
+    );
+  });
+
+  describe("2. expired proposal exits dedup and allows fresh prepare and present", () => {
+    it.each([false, true])(
+      "allows re-preparing P1 and confirming B after natural expiry notice (recovery=%s)",
+      async (recovery) => {
+        const {
+          backend,
+          activeCall,
+          prepare,
+          presents,
+          prepares,
+          lastToolResponseText,
+          confirmWith,
+        } = await startR4Call(recovery, { presentTtlMs: 6_000 });
+        await prepare(1);
+        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        await activeCall.caller(2_500);
+        expect(activeCall.readbacks()).toEqual(["completed"]);
+
+        await activeCall.caller(8_000);
+        expect(
+          activeCall.main.sent.some((f) =>
+            JSON.stringify(f).includes("PROPOSAL_EXPIRED"),
+          ),
+        ).toBe(true);
+
+        await prepare(1);
+        expect(prepares()).toHaveLength(2);
+        expect(lastToolResponseText("prepare_booking")).toContain(
+          "prop_prep_2",
+        );
+        expect(lastToolResponseText("prepare_booking")).not.toContain(
+          "確認摘要正在播放或已播放",
+        );
+
+        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_2" });
+        await activeCall.caller(2_500);
+        expect(presents()).toEqual(["prop_prep_1", "prop_prep_2"]);
+        expect(activeCall.readbacks()).toEqual(["completed", "completed"]);
+
+        await confirmWith("prop_prep_2");
+        expect(backend.state.effects).toBe(1);
+      },
+    );
+
+    it.each([false, true])(
+      "allows re-preparing P1 after expiry even before watch fires and rejects stale A evidence (recovery=%s)",
+      async (recovery) => {
+        const {
+          backend,
+          activeCall,
+          prepare,
+          prepares,
+          lastToolResponseText,
+        } = await startR4Call(recovery, { presentTtlMs: 6_000 });
+        await prepare(1);
+        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        await activeCall.caller(2_500);
+        await activeCall.caller(4_000);
+
+        // Prepare directly past expiry (without any caller speech setting answerAttempted).
+        await prepare(1);
+        expect(prepares()).toHaveLength(2);
+        expect(lastToolResponseText("prepare_booking")).toContain(
+          "prop_prep_2",
+        );
+        expect(lastToolResponseText("prepare_booking")).not.toContain(
+          "確認摘要正在播放或已播放",
+        );
+
+        // Stale caller speech or respond_to_confirmation against expired A never commits.
+        expect(await activeCall.answer()).toBeUndefined();
+        activeCall.tool("respond_to_confirmation", {
+          proposal_ref: "prop_prep_1",
+          decision: "confirm",
+        });
+        await activeCall.caller(500);
+        expect(backend.state.effects).toBe(0);
+      },
+    );
+  });
+
+  describe("3. pending readbackRetry survives non-invalidating main calls", () => {
+    const startStalledFirstSummary = async (recovery: boolean) => {
+      let summaryCount = 0;
+      const ctx = await startR4Call(recovery, {
+        synthesize: async (text) => {
+          if (text === "系統摘要" && ++summaryCount === 1) {
+            return new Promise<never>(() => undefined);
+          }
+          return speechWav(2_000);
+        },
+      });
+      await ctx.prepare(1);
+      ctx.activeCall.tool("present_confirmation", {
+        proposal_ref: "prop_prep_1",
+      });
+      await ctx.activeCall.caller(8_300);
+      expect(ctx.activeCall.spoken()).toEqual([
+        "CONFIRMATION_READBACK_RETRYING",
+      ]);
+      return ctx;
+    };
+
+    it.each([false, true])(
+      "survives invalid main respond_to_confirmation(A, confirm) and commits once after retry (recovery=%s)",
+      async (recovery) => {
+        const {
+          backend,
+          activeCall,
+          presents,
+          lastToolResponseText,
+          confirmWith,
+        } = await startStalledFirstSummary(recovery);
+
+        activeCall.tool("respond_to_confirmation", {
+          proposal_ref: "prop_prep_1",
+          decision: "confirm",
+        });
+        await activeCall.caller(8_000);
+        expect(lastToolResponseText("respond_to_confirmation")).toContain(
+          "CONFIRMATION_NOT_ARMED",
+        );
+        expect(presents()).toEqual(["prop_prep_1", "prop_prep_1"]);
+        expect(activeCall.readbacks()).toEqual(["completed"]);
+
+        await confirmWith("prop_prep_1");
+        expect(backend.state.effects).toBe(1);
+      },
+    );
+
+    it.each([false, true])(
+      "survives main unclear and duplicate P1/present(A) calls during retry (recovery=%s)",
+      async (recovery) => {
+        const { backend, activeCall, prepare, presents, prepares, confirmWith } =
+          await startStalledFirstSummary(recovery);
+
+        activeCall.tool("respond_to_confirmation", {
+          proposal_ref: "prop_prep_1",
+          decision: "unclear",
+        });
+        await prepare(1);
+        activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_1" });
+        await activeCall.caller(8_000);
+
+        expect(prepares()).toHaveLength(1);
+        expect(presents()).toEqual(["prop_prep_1", "prop_prep_1"]);
+        expect(activeCall.readbacks()).toEqual(["completed"]);
+
+        await confirmWith("prop_prep_1");
+        expect(backend.state.effects).toBe(1);
+      },
+    );
+
+    it.each(["barge-in", "reject", "change"] as const)(
+      "still cancels pending retry on legitimate %s",
+      async (action) => {
+        const { backend, activeCall, prepare, presents, confirmWith } =
+          await startStalledFirstSummary(true);
+
+        if (action === "barge-in") {
+          expect(await activeCall.answer()).toBeUndefined();
+          await activeCall.caller(8_000);
+          expect(presents()).toEqual(["prop_prep_1"]);
+          expect(activeCall.readbacks()).toEqual(["interrupted"]);
+          expect(backend.state.effects).toBe(0);
+        } else if (action === "reject") {
+          activeCall.tool("respond_to_confirmation", {
+            proposal_ref: "prop_prep_1",
+            decision: "reject",
+          });
+          await activeCall.caller(8_000);
+          expect(presents()).toEqual(["prop_prep_1"]);
+          expect(backend.state.effects).toBe(0);
+        } else {
+          await prepare(2);
+          await activeCall.caller(8_000);
+          expect(presents()).toEqual(["prop_prep_1"]);
+          activeCall.tool("present_confirmation", {
+            proposal_ref: "prop_prep_2",
+          });
+          await activeCall.caller(2_500);
+          expect(presents()).toEqual(["prop_prep_1", "prop_prep_2"]);
+          await confirmWith("prop_prep_2");
+          expect(backend.state.effects).toBe(1);
+        }
+      },
+    );
+  });
+
+  describe("4. silence budget accounts for queued tools and NOTICE_START_MS=5000 synthesis", () => {
+    const startR4DelayedHandoffCall = async (opts: {
+      handoffDelayMs: number;
+      noticeSynthDelayMs: number;
+      secondQueryDelayMs?: number;
+    }) => {
+      let handoffSettledAt: number | undefined;
+      const backend = makeR4BookingApi({
+        onQuery: async (count) => {
+          if (count === 2 && opts.secondQueryDelayMs) {
+            await new Promise((resolve) =>
+              setTimeout(resolve, opts.secondQueryDelayMs),
+            );
+          }
+        },
+        onHandoff: async () => {
+          if (opts.handoffDelayMs > 0) {
+            await new Promise((resolve) =>
+              setTimeout(resolve, opts.handoffDelayMs),
+            );
+          }
+          handoffSettledAt = Date.now();
+          return undefined;
+        },
+      });
+      call = await startCall(backend.api, {
+        synthesize: async (text) => {
+          if (text === "系統摘要") return new Promise<never>(() => undefined);
+          if (opts.noticeSynthDelayMs > 0) {
+            await new Promise((resolve) =>
+              setTimeout(resolve, opts.noticeSynthDelayMs),
+            );
+          }
+          return speechWav(1_500);
+        },
+      });
+      call.model = "mute";
+      return {
+        backend,
+        activeCall: call,
+        startedAt: Date.now() - call.now,
+        getHandoffSettledAt: () => handoffSettledAt,
+      };
+    };
+
+    const assertR4Bounded = (
+      backend: ReturnType<typeof fakeApi>,
+      activeCall: Call,
+      startedAt: number,
+      settledAt: number | undefined,
+    ) => {
+      expect(backend.state.mode).toBe("handoff_wait");
+      expect(activeCall.asterisk.voice.length).toBeGreaterThan(0);
+      const firstVoicedAt = activeCall.asterisk.voice[0]![0] - startedAt;
+      expect(
+        activeCall.silences(0, firstVoicedAt)[0] ?? 0,
+      ).toBeLessThanOrEqual(23_500);
+      const handoffNotice = activeCall.syntheses.find((s) =>
+        s.text.startsWith("已為您登記"),
+      );
+      expect(handoffNotice).toBeDefined();
+      expect(handoffNotice!.at).toBeGreaterThanOrEqual(settledAt!);
+    };
+
+    it.each([3_000, 5_000])(
+      "bounds PBX first-voiced packet <= 23500ms when queued second query delays %i ms",
+      async (secondQueryDelayMs) => {
+        const { backend, activeCall, startedAt, getHandoffSettledAt } =
+          await startR4DelayedHandoffCall({
+            handoffDelayMs: 1_500,
+            noticeSynthDelayMs: 1_500,
+            secondQueryDelayMs,
+          });
+        await activeCall.caller(7_400);
+        activeCall.tool("search_service_knowledge", { query: "help" });
+        await activeCall.caller(8_600);
+        activeCall.present();
+        await activeCall.caller(1_000);
+        activeCall.tool("search_service_knowledge", { query: "help" });
+        await activeCall.caller(22_000);
+
+        assertR4Bounded(backend, activeCall, startedAt, getHandoffSettledAt());
+        const holdNotice = activeCall.syntheses.find((s) =>
+          s.text.includes("請稍候"),
+        );
+        expect(holdNotice).toBeDefined();
+        expect(holdNotice!.text).not.toContain("已為您登記");
+      },
+    );
+
+    it.each([
+      { handoffDelayMs: 2_500, noticeSynthDelayMs: 2_500 },
+      { handoffDelayMs: 1_500, noticeSynthDelayMs: 3_000 },
+      { handoffDelayMs: 0, noticeSynthDelayMs: 4_500 },
+      { handoffDelayMs: 5_000, noticeSynthDelayMs: 3_000 },
+      { handoffDelayMs: 1_500, noticeSynthDelayMs: 4_500 },
+    ])(
+      "bounds PBX first-voiced packet <= 23500ms (handoff=$handoffDelayMs ms, noticeSynth=$noticeSynthDelayMs ms)",
+      async ({ handoffDelayMs, noticeSynthDelayMs }) => {
+        const { backend, activeCall, startedAt, getHandoffSettledAt } =
+          await startR4DelayedHandoffCall({
+            handoffDelayMs,
+            noticeSynthDelayMs,
+          });
+        await activeCall.caller(7_400);
+        activeCall.tool("search_service_knowledge", { query: "help" });
+        await activeCall.caller(8_600);
+        activeCall.present();
+        await activeCall.caller(25_000);
+
+        assertR4Bounded(backend, activeCall, startedAt, getHandoffSettledAt());
+      },
+    );
+
+    it("preserves normal 10s readback and normal retry without handoff", async () => {
+      let attempt = 0;
+      const backend = fakeApi();
+      call = await startCall(backend.api, {
+        synthesize: async (text) => {
+          if (text === "系統摘要" && ++attempt === 1) {
+            return new Promise<never>(() => undefined);
+          }
+          return speechWav(10_000);
+        },
+      });
+      call.model = "mute";
+      await call.caller(12_000);
+      call.present();
+      await call.caller(25_000);
+      expect(call.readbacks()).toEqual(["completed"]);
+      expect(
+        backend.calls.some((c) => c.toolCall.name === "request_handoff"),
+      ).toBe(false);
+    });
+  });
+});
