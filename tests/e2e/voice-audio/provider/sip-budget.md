@@ -290,3 +290,10 @@ timeout 60s node node_modules/prettier/bin/prettier.cjs --check tools/voice-d2-l
 
 - 新 `sipBudgetSpecSha256 = e9371736e645a93ef0967f6414bb5407bf03a195b87c69d86f2d576c6cfdcb0a`；`preflight.mjs` 與舊流程未改。
 - 新增回歸：`preflight-sip-budget.test.mjs` 末兩案（stage 欄位可估／偽造拒絕／刪欄 digest 漂移；30s 宣稱被拒），價格期望依 60s 輸出更新。
+
+## Round 8 (review #4877, round 4): SIP output needs a verified Worker cap
+
+- Wall clock and reconnect count do not bound provider output: the Worker forwards the whole stream and a provider may deliver faster than real time (183 s of audio over 180 s of wall clock; 60 s priced vs 61 s delivered flipped a verdict). The Worker has no output cap setting, so no SIP case has a hard output bound today.
+- `preflightSipBudget` therefore refuses every case with `sip_provider_output_unbounded` unless `deps.outputBoundResolver` (code, never request data) returns `{ verified: true, maxOutputSecondsPerSession }` (integer 1–3600). Priced output per session is `max(30, cap)`; a declared per-unit output below it is refused `budget_unverified`.
+- Old reference fields (`referenceBreakdown.audioOutputMaxSecondsPerUnit`) are back at the original 30 s of `budget-and-privacy.mjs`; the SIP ceiling is separate (`sipOutputBound`).
+- Evidence under `.local/voice-e2e-live-provider-001-dev-7/` regenerated for the new candidate; positive B01/R03 estimates exist only in tests with an injected resolver.
