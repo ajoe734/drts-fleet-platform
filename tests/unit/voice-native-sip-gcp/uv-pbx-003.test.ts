@@ -3149,6 +3149,11 @@ describe("UV-PBX-003: durable confirmation uses one repository transaction", () 
             rows: pendingCarrierEndedAt ? [] : [{ leg_id: carrierLegId }],
           };
         }
+        if (text.startsWith("UPDATE crm.phase1_call_sessions c")) {
+          expect(values).toEqual(["call-1", "session-1", carrierLegId]);
+          expect(pendingCarrierEndedAt).toBeTruthy();
+          return { rows: [] };
+        }
         if (text.startsWith("UPDATE voice.call_leg")) {
           expect(text).toContain(
             "AND leg_role = 'inbound_carrier' AND ended_at IS NULL",

@@ -155,6 +155,11 @@ function database(overrides: Row = {}, hasCarrierLeg = true) {
       return hasCarrierLeg && state.legEndedAt
         ? [{ leg_id: LEG, ended_at: new Date(state.legEndedAt) }]
         : [];
+    if (text.startsWith("UPDATE crm.phase1_call_sessions c")) {
+      expect(values).toEqual(["call-1", SESSION, LEG]);
+      expect(state.legEndedAt).toBeTruthy();
+      return [];
+    }
     if (text.startsWith("UPDATE voice.call_leg")) {
       if (!hasCarrierLeg || values[0] !== LEG) return [];
       if (state.legEndedAt && text.includes("ended_at IS NULL")) return [];
@@ -608,6 +613,7 @@ const CLOSED = {
 };
 /** Everything a hangup writes. Orders, receipts and callbacks are not here. */
 const CLOSE_WRITES = [
+  "crm.phase1_call_sessions",
   "voice.call_leg",
   "voice.handoff",
   "voice.session",
@@ -691,7 +697,7 @@ describe("the hangup is handled before the request for a human commits", () => {
     expect(f.read()).toEqual(CLOSED);
   });
 
-  it("only marks the leg ended when nobody asked for a human", async () => {
+  it("only ends the leg and the call record when nobody asked for a human", async () => {
     const f = api();
     const call = await connect(f);
     const before = f.read();
@@ -699,7 +705,7 @@ describe("the hangup is handled before the request for a human commits", () => {
     const after = f.read();
     expect(after).toEqual({ ...before, legEnded: true });
     expect(f.legEndedAt()).toBe(HUNG_UP_AT);
-    expect(f.writes).toEqual(["voice.call_leg"]);
+    expect(f.writes).toEqual(["voice.call_leg", "crm.phase1_call_sessions"]);
 
     // Reported again, with a later time: the first time stands.
     await call.replayHangUp();

@@ -178,6 +178,11 @@ function database(overrides: Row = {}, accepted: Record<string, Row[]> = {}) {
       return state.legEndedAt
         ? [{ leg_id: LEG, ended_at: new Date(state.legEndedAt) }]
         : [];
+    if (text.startsWith("UPDATE crm.phase1_call_sessions c")) {
+      expect(values).toEqual(["call-1", SESSION, LEG]);
+      expect(state.legEndedAt).toBeTruthy();
+      return [];
+    }
     if (text.startsWith("UPDATE voice.call_leg")) {
       if (state.legEndedAt || values[0] !== LEG) return [];
       state.legEndedAt = String(values[4]);
