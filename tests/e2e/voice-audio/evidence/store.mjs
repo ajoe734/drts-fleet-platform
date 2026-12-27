@@ -3,6 +3,7 @@ import { constants } from "node:fs";
 import { link, lstat, mkdir, open, unlink } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { join } from "node:path";
+import { transcodeWavToPcmu } from "../../../fixtures/voice-audio-e2e/wav.mjs";
 import {
   check,
   caseShape,
@@ -247,6 +248,21 @@ function expectedUtteranceEvidence(item, readback) {
   });
 }
 
+function verifyInputWav(bytes, expectedPcmu) {
+  let pcmu;
+  try {
+    pcmu = transcodeWavToPcmu(bytes).bytes;
+  } catch {
+    check(false, "artifact", "invalid_input_wav");
+  }
+  // The same WAV must reproduce every declared PCMU, even across cases.
+  check(
+    expectedPcmu.size === 1 && expectedPcmu.has(digestBytes(pcmu)),
+    "artifact",
+    "input_transcode_mismatch",
+  );
+}
+
 function verifyTrackWav(bytes, claims) {
   const data = getAsteriskWavPcm(bytes, "closed");
   check(data, "artifact", `invalid_${claims[0].direction}_wav`);
@@ -308,13 +324,13 @@ export async function verifyBundleArtifacts(bundle, pins, resolveArtifact) {
   check(typeof resolveArtifact === "function", "artifact", "resolver_required");
   const references = new Map();
   const trackWavs = new Map();
+  const inputTranscodes = new Map();
   const confirmationChecks = [];
   // Snapshot the byte checks alongside the references before awaiting the resolver.
   for (const record of bundle.cases) {
     if (record.status !== "pass") continue;
     const { observed } = record.execution;
     const { media, confirmations, provider } = observed;
-    const live = record.evidenceLabel === LIVE;
     const output = media.assistantOutput;
     const segments = { caller: [], assistant: [] };
     for (const event of provider.events) {
@@ -333,7 +349,12 @@ export async function verifyBundleArtifacts(bundle, pins, resolveArtifact) {
         kind: "provider_input",
       });
     }
-    if (live) {
+    if (record.evidenceLabel === LIVE) {
+      for (const { wav, transcoded } of media.inputs) {
+        const expected = inputTranscodes.get(wav.sha256) ?? new Set();
+        expected.add(transcoded.sha256);
+        inputTranscodes.set(wav.sha256, expected);
+      }
       const readbacks = new Map(
         (media.confirmationReadbacks ?? []).map((item) => [
           item.playbackIdHash,
@@ -410,13 +431,18 @@ export async function verifyBundleArtifacts(bundle, pins, resolveArtifact) {
   }
   collect({ run: bundle.run, cases: bundle.cases });
   for (const reference of references.values()) {
+    const expectedPcmu = inputTranscodes.get(reference.sha256);
     let bytes;
     try {
       bytes = await resolveArtifact(reference.uri);
+      // Hash and transcode the same private copy of the resolver's byte view.
+      if (expectedPcmu && bytes instanceof Uint8Array)
+        bytes = Buffer.from(bytes);
     } catch {
       check(false, "artifact", "artifact_unavailable");
     }
     verifyArtifactBytes(reference, bytes);
+    if (expectedPcmu) verifyInputWav(bytes, expectedPcmu);
     const claims = trackWavs.get(reference.sha256);
     if (claims) verifyTrackWav(bytes, claims);
   }

@@ -22,7 +22,7 @@ import { bookingFixture } from "../pax-web-booking-ui-20261009/fixture";
 import { apiWireResponse } from "../pax-web-shell-20261009/api-wire-fixtures";
 import { bookingResponseDiagnostic } from "../../e2e/pax-review-shared-order/booking-diagnostic";
 
-const navigation = vi.hoisted(() => ({ push: vi.fn() }));
+const navigation = vi.hoisted(() => ({ push: vi.fn<(url: string) => void>() }));
 const requestHeaders = vi.hoisted(() => () => ({
   cookies: async () =>
     new Map([["pax_session", { value: "synthetic-passenger-session" }]]),
@@ -126,10 +126,21 @@ function hostedBook() {
       },
       toHaveURL: async (pattern: RegExp) => {
         await waitFor(() =>
-          expect(navigation.push).toHaveBeenCalledWith(
+          expect(navigation.push).toHaveBeenLastCalledWith(
             expect.stringMatching(pattern),
           ),
         );
+        // The router records the destination. Mount it after the booking
+        // event has settled so its async review configuration runs in act.
+        const [url] = navigation.push.mock.lastCall!;
+        await act(async () => {
+          cleanup();
+          render(
+            <PageContext>
+              <ReviewRideControls orderId={url.split("/").at(-1)!} />
+            </PageContext>,
+          );
+        });
       },
       toHaveText: async (text: string) => {
         await waitFor(() =>
@@ -317,14 +328,6 @@ it.each([
         return result;
       },
     } as unknown as Page;
-    navigation.push.mockImplementation((url: string) => {
-      cleanup();
-      render(
-        <PageContext>
-          <ReviewRideControls orderId={url.split("/").at(-1)!} />
-        </PageContext>,
-      );
-    });
     if (failure) {
       // Exercise the actual spec function through Home, SDK and BFF. A 409
       // must still fail, now with only its known public code in the assertion.

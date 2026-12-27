@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, vi } from "vitest";
 import {
   DRIVER_LEAVE_ERROR_CODES,
   MAX_PAST_APPLICATION_GRACE_MS,
@@ -12,6 +12,22 @@ import {
   IdempotencyService,
 } from "../../../../apps/api/src/common/idempotency";
 import type { PassthroughResponseLike } from "../../../../apps/api/src/common/idempotency-http";
+import { AuditNotificationService } from "../../../../apps/api/src/modules/audit-notification/audit-notification.service";
+import { isPersistedSuppressionActive } from "../../../../apps/api/src/modules/incident/driver-ops-instruction";
+import { PlatformPresenceRepository } from "../../../../apps/api/src/modules/platform-presence/platform-presence.repository";
+import { PlatformPresenceService } from "../../../../apps/api/src/modules/platform-presence/platform-presence.service";
+import { ShiftAttendanceController } from "../../../../apps/api/src/modules/shift-attendance/shift-attendance.controller";
+import { ShiftAttendanceRepository } from "../../../../apps/api/src/modules/shift-attendance/shift-attendance.repository";
+import { ShiftAttendanceService } from "../../../../apps/api/src/modules/shift-attendance/shift-attendance.service";
+import { EligibilityContextResolver } from "../../../../apps/api/src/modules/vehicle-eligibility/eligibility-context-resolver.service";
+import { RuntimeEligibilityEvaluator } from "../../../../apps/api/src/modules/vehicle-eligibility/runtime-eligibility-evaluator.service";
+import { VehicleEligibilityService } from "../../../../apps/api/src/modules/vehicle-eligibility/vehicle-eligibility.service";
+import { ApiRequestError } from "../../../../apps/api/src/common/api-envelope";
+import {
+  buildOwnedMobilityServiceForTest,
+  createTestPassengerOrder,
+} from "../sr-qa-dispatch-001/test-support";
+import { createResolvedContext } from "../sr-wire-001/runtime-context";
 
 describe("SR-QA-NEWFEATURES-001 / C052: 司機請假申請、審核與班表／可派狀態連動端到端驗收", () => {
   let repository: DriverLeaveRepository;
@@ -259,6 +275,471 @@ describe("SR-QA-NEWFEATURES-001 / C052: 司機請假申請、審核與班表／�
         "2026-10-03T12:00:00.000Z",
       );
       expect(onLeave).toBe(false);
+    });
+
+    const buildInMemoryDispatchHarness = (baseIso: string) => {
+      const vehicleId = "veh_c052_001";
+      const shiftController = new ShiftAttendanceController(
+        new ShiftAttendanceService(
+          new AuditNotificationService(),
+          new ShiftAttendanceRepository(),
+          undefined,
+          service,
+        ),
+      );
+      const presence = new PlatformPresenceService(
+        new PlatformPresenceRepository(),
+        undefined,
+        service,
+      );
+      const context = createResolvedContext({
+        driverId: DRIVER_A,
+        vehicleId,
+        evaluatedAt: baseIso,
+      });
+      context.driver.driverId = DRIVER_A;
+      context.vehicle.vehicleId = vehicleId;
+      context.currentLocation!.driverId = DRIVER_A;
+      context.vehicle.supportedServiceBuckets = ["standard_taxi"];
+      context.vehicle.operatingArea = "taipei";
+
+      const isMemorySuppressionActive = (driverId: string, atMs: number) => {
+        const suppressions = (
+          repository as unknown as {
+            suppressions: Map<
+              string,
+              {
+                driverId: string;
+                active: boolean;
+                liftedAt: string | null;
+                expiresAt: string;
+                record: Record<string, unknown>;
+              }
+            >;
+          }
+        ).suppressions;
+        for (const s of suppressions.values()) {
+          if (s.driverId !== driverId) continue;
+          if (
+            isPersistedSuppressionActive(
+              {
+                active: s.active,
+                liftedAt: s.liftedAt,
+                expiresAt: s.expiresAt,
+                effectiveStart: String(s.record.effectiveStart ?? ""),
+              },
+              atMs,
+            )
+          ) {
+            return true;
+          }
+        }
+        return false;
+      };
+
+      const { service: mobility, regulatoryRegistryService: synthetic } =
+        buildOwnedMobilityServiceForTest({
+          candidates: [
+            {
+              driverId: DRIVER_A,
+              vehicleId,
+              etaMinutes: 5,
+              operatingArea: "taipei",
+              serviceBuckets: ["standard_taxi"],
+            },
+          ],
+          platformPresenceService: presence,
+        });
+
+      Object.assign(synthetic, {
+        hasActiveMatchingSuppression: (driverId: string, at = Date.now()) =>
+          isMemorySuppressionActive(driverId, at),
+        assertCurrentMatchingSuppressionClear: (driverId: string) => {
+          if (isMemorySuppressionActive(driverId, Date.now())) {
+            throw new ApiRequestError(
+              409,
+              "ELIGIBILITY_CHANGED_BEFORE_ASSIGNMENT",
+              "Driver has an active incident matching suppression.",
+              { driverId, reasonCodes: ["INCIDENT_MATCHING_SUPPRESSION"] },
+            );
+          }
+        },
+        listDrivers: () => [context.driver],
+        listVehicles: () => [context.vehicle],
+        listLatestDriverLocations: () => [
+          {
+            ...context.currentLocation,
+            recordedAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          },
+        ],
+      });
+
+      const matrix = new VehicleEligibilityService(synthetic as never);
+      const resolver = new EligibilityContextResolver(
+        synthetic as never,
+        (
+          mobility as unknown as {
+            serviceProductService: ConstructorParameters<
+              typeof EligibilityContextResolver
+            >[1];
+          }
+        ).serviceProductService,
+        matrix,
+      );
+      const evaluator = new RuntimeEligibilityEvaluator(
+        resolver,
+        undefined,
+        undefined,
+        undefined,
+        service,
+      );
+      Object.assign(mobility, {
+        runtimeEligibilityEvaluator: evaluator,
+        vehicleEligibilityService: matrix,
+      });
+
+      return {
+        vehicleId,
+        shiftController,
+        presence,
+        mobility,
+        evaluator,
+        isMemorySuppressionActive,
+      };
+    };
+
+    it("1.7 假單 [start, end) 邊界與相鄰班次恢復出勤、上線與手動／自動派車候選", async () => {
+      const baseMs = Date.parse("2026-10-04T10:00:00.000Z");
+      const startMs = baseMs + 60_000;
+      const endMs = baseMs + 120_000;
+      const startIso = new Date(startMs).toISOString();
+      const endIso = new Date(endMs).toISOString();
+
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        vi.setSystemTime(new Date(baseMs));
+        const harness = buildInMemoryDispatchHarness(
+          new Date(baseMs).toISOString(),
+        );
+        const order = await createTestPassengerOrder(harness.mobility);
+        await harness.mobility.dispatchOrder(order.orderId, { mode: "auto" });
+        const job = harness.mobility
+          .listDispatchJobs()
+          .find((j) => j.orderId === order.orderId)!;
+
+        repository.seedShifts([
+          {
+            shiftId: "sh_c052_left",
+            driverId: DRIVER_A,
+            scheduledStart: new Date(startMs - 60 * 60_000).toISOString(),
+            scheduledEnd: startIso,
+            clockInAt: new Date(startMs - 60 * 60_000).toISOString(),
+            clockOutAt: null,
+            record: {},
+          },
+          {
+            shiftId: "sh_c052_inside",
+            driverId: DRIVER_A,
+            scheduledStart: new Date(startMs + 1).toISOString(),
+            scheduledEnd: new Date(endMs - 1).toISOString(),
+            clockInAt: new Date(startMs + 1).toISOString(),
+            clockOutAt: null,
+            record: {},
+          },
+          {
+            shiftId: "sh_c052_right",
+            driverId: DRIVER_A,
+            scheduledStart: endIso,
+            scheduledEnd: new Date(endMs + 60 * 60_000).toISOString(),
+            clockInAt: endIso,
+            clockOutAt: null,
+            record: {},
+          },
+        ]);
+
+        const leave = await service.createLeave(
+          DRIVER_A,
+          {
+            leaveType: "personal",
+            startTime: startIso,
+            endTime: endIso,
+            reason: "Boundary lifecycle check",
+          },
+          new Date(baseMs),
+        );
+        const approved = await service.reviewLeave(
+          leave.leaveId,
+          SUPERVISOR_1,
+          { decision: "approve" },
+          new Date(baseMs),
+        );
+        expect(approved.impactedShiftIds).toEqual(["sh_c052_inside"]);
+        expect(
+          repository.getMemoryShift("sh_c052_left")?.record.leaveReassigned,
+        ).toBeUndefined();
+        expect(
+          repository.getMemoryShift("sh_c052_right")?.record.leaveReassigned,
+        ).toBeUndefined();
+
+        await harness.presence.setOnline(DRIVER_A, "uber");
+
+        const pickCount = (
+          rows: Array<{ driverId: string; vehicleId: string }>,
+        ) =>
+          rows.filter(
+            (r) => r.driverId === DRIVER_A && r.vehicleId === harness.vehicleId,
+          ).length;
+
+        const checkInstant = async (
+          label: string,
+          atMs: number,
+          expectedOnLeave: boolean,
+        ) => {
+          vi.setSystemTime(new Date(atMs));
+          expect(
+            await service.isDriverOnLeave(DRIVER_A),
+            `${label}: isDriverOnLeave`,
+          ).toBe(expectedOnLeave);
+          expect(
+            repository.isDriverOnLeaveSync(DRIVER_A, atMs),
+            `${label}: isDriverOnLeaveSync`,
+          ).toBe(expectedOnLeave);
+          expect(
+            harness.isMemorySuppressionActive(DRIVER_A, atMs),
+            `${label}: suppression`,
+          ).toBe(expectedOnLeave);
+
+          const syncSnapshot =
+            harness.presence.getDriverPlatformPresenceSnapshotSync(
+              DRIVER_A,
+              "uber",
+            );
+          expect(syncSnapshot?.eligibility, `${label}: sync snapshot`).toBe(
+            expectedOnLeave ? "ineligible" : "eligible",
+          );
+
+          const manual = pickCount(
+            await harness.mobility.listDispatchCandidates(job.dispatchJobId),
+          );
+          const manualFull = pickCount(
+            await harness.mobility.listDispatchCandidates(
+              job.dispatchJobId,
+              true,
+            ),
+          );
+          const auto = pickCount(
+            await harness.mobility.listEligibleDispatchCandidatesForOrder(
+              order.orderId,
+            ),
+          );
+          const wanted = expectedOnLeave ? 0 : 1;
+          expect([manual, manualFull, auto], `${label}: candidates`).toEqual([
+            wanted,
+            wanted,
+            wanted,
+          ]);
+
+          const decision = await harness.evaluator.evaluate({
+            orderId: order.orderId,
+            dispatchJobId: job.dispatchJobId,
+            driverId: DRIVER_A,
+            vehicleId: harness.vehicleId,
+            serviceProductCode: "taxi_realtime",
+          });
+          expect(
+            decision.hardReasonCodes.includes("DRIVER_ON_LEAVE"),
+            `${label}: hardReasonCodes`,
+          ).toBe(expectedOnLeave);
+          if (!expectedOnLeave) {
+            expect(
+              decision.hardReasonCodes,
+              `${label}: hardReasonCodes`,
+            ).toEqual([]);
+          }
+
+          if (expectedOnLeave) {
+            await expect(
+              harness.presence.setOnline(DRIVER_A, "uber"),
+              `${label}: setOnline`,
+            ).rejects.toMatchObject({
+              code: DRIVER_LEAVE_ERROR_CODES.DRIVER_ON_LEAVE,
+            });
+            await expect(
+              harness.shiftController.clockIn(
+                { driverId: DRIVER_A },
+                mockDriverIdentity,
+              ),
+              `${label}: clockIn`,
+            ).rejects.toMatchObject({
+              code: DRIVER_LEAVE_ERROR_CODES.DRIVER_ON_LEAVE,
+            });
+          } else {
+            expect(
+              (await harness.presence.setOnline(DRIVER_A, "uber")).status,
+              `${label}: setOnline`,
+            ).toBe("online");
+          }
+        };
+
+        await checkInstant("start - 1ms", startMs - 1, false);
+        await checkInstant("exact start", startMs, true);
+        await checkInstant("end - 1ms", endMs - 1, true);
+        await checkInstant("exact end", endMs, false);
+
+        const clockedIn = (
+          await harness.shiftController.clockIn(
+            { driverId: DRIVER_A },
+            mockDriverIdentity,
+          )
+        ).data;
+        expect(clockedIn.status).toBe("active");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("1.8 連續已核准假單 [T1, T2) 接 [T2, T3)：交界點 T2 維持不可打卡與候選為 0，直到 T3 恢復", async () => {
+      const baseMs = Date.parse("2026-10-05T10:00:00.000Z");
+      const t1 = baseMs + 60_000;
+      const t2 = baseMs + 120_000;
+      const t3 = baseMs + 180_000;
+
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        vi.setSystemTime(new Date(baseMs));
+        const harness = buildInMemoryDispatchHarness(
+          new Date(baseMs).toISOString(),
+        );
+        const order = await createTestPassengerOrder(harness.mobility);
+        await harness.mobility.dispatchOrder(order.orderId, { mode: "auto" });
+        const job = harness.mobility
+          .listDispatchJobs()
+          .find((j) => j.orderId === order.orderId)!;
+
+        const leave1 = await service.createLeave(
+          DRIVER_A,
+          {
+            leaveType: "personal",
+            startTime: new Date(t1).toISOString(),
+            endTime: new Date(t2).toISOString(),
+            reason: "Consecutive leave 1",
+          },
+          new Date(baseMs),
+        );
+        const leave2 = await service.createLeave(
+          DRIVER_A,
+          {
+            leaveType: "sick",
+            startTime: new Date(t2).toISOString(),
+            endTime: new Date(t3).toISOString(),
+            reason: "Consecutive leave 2",
+          },
+          new Date(baseMs),
+        );
+        await service.reviewLeave(
+          leave1.leaveId,
+          SUPERVISOR_1,
+          { decision: "approve" },
+          new Date(baseMs),
+        );
+        await service.reviewLeave(
+          leave2.leaveId,
+          SUPERVISOR_1,
+          { decision: "approve" },
+          new Date(baseMs),
+        );
+
+        await harness.presence.setOnline(DRIVER_A, "uber");
+
+        const pickCount = (
+          rows: Array<{ driverId: string; vehicleId: string }>,
+        ) =>
+          rows.filter(
+            (r) => r.driverId === DRIVER_A && r.vehicleId === harness.vehicleId,
+          ).length;
+
+        // T2 - 1ms: blocked by leave1
+        vi.setSystemTime(new Date(t2 - 1));
+        expect((await service.getActiveLeaveForDriver(DRIVER_A))?.leaveId).toBe(
+          leave1.leaveId,
+        );
+        expect(repository.isDriverOnLeaveSync(DRIVER_A, t2 - 1)).toBe(true);
+        expect(
+          pickCount(
+            await harness.mobility.listDispatchCandidates(job.dispatchJobId),
+          ),
+        ).toBe(0);
+        expect(
+          pickCount(
+            await harness.mobility.listEligibleDispatchCandidatesForOrder(
+              order.orderId,
+            ),
+          ),
+        ).toBe(0);
+
+        // Exact T2: leave2 immediately takes over
+        vi.setSystemTime(new Date(t2));
+        expect((await service.getActiveLeaveForDriver(DRIVER_A))?.leaveId).toBe(
+          leave2.leaveId,
+        );
+        expect(repository.isDriverOnLeaveSync(DRIVER_A, t2)).toBe(true);
+        await expect(
+          harness.shiftController.clockIn(
+            { driverId: DRIVER_A },
+            mockDriverIdentity,
+          ),
+        ).rejects.toMatchObject({
+          code: DRIVER_LEAVE_ERROR_CODES.DRIVER_ON_LEAVE,
+        });
+        await expect(
+          harness.presence.setOnline(DRIVER_A, "uber"),
+        ).rejects.toMatchObject({
+          code: DRIVER_LEAVE_ERROR_CODES.DRIVER_ON_LEAVE,
+        });
+        expect(
+          pickCount(
+            await harness.mobility.listDispatchCandidates(job.dispatchJobId),
+          ),
+        ).toBe(0);
+        expect(
+          pickCount(
+            await harness.mobility.listEligibleDispatchCandidatesForOrder(
+              order.orderId,
+            ),
+          ),
+        ).toBe(0);
+
+        // Exact T3: both leaves ended, driver returns to service
+        vi.setSystemTime(new Date(t3));
+        expect(await service.getActiveLeaveForDriver(DRIVER_A)).toBeNull();
+        expect(repository.isDriverOnLeaveSync(DRIVER_A, t3)).toBe(false);
+        expect(
+          (await harness.presence.setOnline(DRIVER_A, "uber")).status,
+        ).toBe("online");
+        expect(
+          (
+            await harness.shiftController.clockIn(
+              { driverId: DRIVER_A },
+              mockDriverIdentity,
+            )
+          ).data.status,
+        ).toBe("active");
+        expect(
+          pickCount(
+            await harness.mobility.listDispatchCandidates(job.dispatchJobId),
+          ),
+        ).toBe(1);
+        expect(
+          pickCount(
+            await harness.mobility.listEligibleDispatchCandidatesForOrder(
+              order.orderId,
+            ),
+          ),
+        ).toBe(1);
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 

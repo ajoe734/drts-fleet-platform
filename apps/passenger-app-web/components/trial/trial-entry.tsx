@@ -1,7 +1,7 @@
 "use client";
 
 import { usePassengerMessages } from "../../lib/i18n";
-import { useCallback, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { PassengerPaymentClient } from "@drts/passenger-client";
@@ -12,6 +12,7 @@ import { passengerFetch } from "../../lib/runtime-fetch";
 import { setTrialMode } from "../../lib/trial/store";
 import { AuthAlert, AuthScreen, P5, P5Btn } from "../auth/ui";
 import { ConsentGate } from "../auth/consent-gate";
+import { verifyTrialContact } from "./verify-trial-contact";
 import { requestReviewLoginSms } from "../review-demo/login-sms";
 import {
   useReviewDemo,
@@ -53,7 +54,7 @@ async function trialAccountCanBook() {
 
 /**
  * Signs the visitor in with a synthetic phone through the normal OTP login,
- * shows the test terms, binds a test card when the account has none, and
+ * shows the test terms, verifies the contact phone, binds a test card when the account has none, and
  * opens booking. Every step uses the ordinary passenger APIs.
  */
 export function TrialEntry() {
@@ -66,11 +67,20 @@ export function TrialEntry() {
   const [paymentClient] = useState(
     () => new PassengerPaymentClient({ baseUrl: "", fetchFn: passengerFetch }),
   );
-  const [step, setStep] = useState<"intro" | "signing" | "consent" | "binding">(
-    "intro",
-  );
+  const [step, setStep] = useState<
+    "intro" | "signing" | "consent" | "verifying" | "retry" | "binding"
+  >("intro");
   const [error, setError] = useState("");
   const busy = useRef(false);
+
+  const phone = useRef("");
+  const active = useRef<AbortController | null>(null);
+  useEffect(() => {
+    return () => {
+      active.current?.abort();
+      active.current = null;
+    };
+  }, []);
 
   const start = async () => {
     if (busy.current) return;
@@ -96,7 +106,10 @@ export function TrialEntry() {
         });
         if (result.result !== "logged_in")
           throw new Error("trial_login_failed");
-        if (await trialAccountCanBook()) break;
+        if (await trialAccountCanBook()) {
+          phone.current = target;
+          break;
+        }
       }
       setTrialMode(true);
       setStep("consent");
@@ -108,13 +121,30 @@ export function TrialEntry() {
     }
   };
 
-  const bindTestCard = useCallback(async () => {
-    if (busy.current) return;
+  const finishTrial = async () => {
+    if (busy.current || !review || reviewPending) return;
     busy.current = true;
     setError("");
+    const controller = new AbortController();
+    active.current = controller;
+    const timeout = setTimeout(() => controller.abort(), 80_000);
+    setStep("verifying");
+    try {
+      await verifyTrialContact(phone.current, controller.signal);
+      controller.signal.throwIfAborted();
+    } catch {
+      if (active.current !== controller) return;
+      setStep("retry");
+      busy.current = false;
+      return;
+    } finally {
+      clearTimeout(timeout);
+    }
+
     setStep("binding");
     try {
       const { methods } = await paymentClient.getMethods();
+      controller.signal.throwIfAborted();
       if (methods.length === 0) {
         const fields = paymentFieldsForRuntime({
           reviewDemo: true,
@@ -124,6 +154,7 @@ export function TrialEntry() {
           throw new Error("trial_card_unavailable");
         try {
           const command = await fields.port.collectCredential();
+          controller.signal.throwIfAborted();
           const bound = await paymentClient.bindMethod(command);
           if (bound.status !== "completed")
             throw new Error("trial_card_not_bound");
@@ -131,20 +162,20 @@ export function TrialEntry() {
           fields.port.dispose();
         }
       }
-      router.push("/");
+      if (!controller.signal.aborted) router.push("/");
     } catch {
       setError(trialT.failed);
       setStep("intro");
     } finally {
       busy.current = false;
     }
-  }, [paymentClient, router]);
+  };
 
   if (step === "consent")
     return (
       <ConsentGate
         client={client}
-        onAccepted={() => void bindTestCard()}
+        onAccepted={() => void finishTrial()}
         onRefused={() => {
           setTrialMode(false);
           setStep("intro");
@@ -163,18 +194,23 @@ export function TrialEntry() {
         ))}
       </ol>
       {error && <AuthAlert>{error}</AuthAlert>}
+      {step === "retry" && <AuthAlert>{trialT.verificationFailed}</AuthAlert>}
       {unavailable && <AuthAlert kind="warn">{trialT.failed}</AuthAlert>}
-      {step === "signing" || step === "binding" ? (
+      {step === "signing" || step === "verifying" || step === "binding" ? (
         <div role="status" style={{ color: P5.mut, textAlign: "center" }}>
-          {step === "signing" ? trialT.starting : trialT.binding}
+          {step === "signing"
+            ? trialT.starting
+            : step === "verifying"
+              ? trialT.verifying
+              : trialT.binding}
         </div>
       ) : (
         <P5Btn
           kind="primary"
           disabled={reviewPending || unavailable}
-          onClick={() => void start()}
+          onClick={() => void (step === "retry" ? finishTrial() : start())}
         >
-          {trialT.start}
+          {step === "retry" ? trialT.retry : trialT.start}
         </P5Btn>
       )}
       <Link
