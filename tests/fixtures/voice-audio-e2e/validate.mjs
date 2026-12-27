@@ -5,6 +5,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { scanObjectForDeniedPatterns } from "../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import {
   audioTurns,
+  calibrationSeeds,
   proceduralNoiseWav,
   synthesisInput,
   synthesisRecipe,
@@ -29,7 +30,10 @@ export const sha256 = (bytes) =>
 // A human-only manifest can still contain a seed, even in a different WAV wrapper.
 const noiseWav = proceduralNoiseWav();
 const seedDigests = [
-  ...ttsSeeds.flatMap((seed) => [seed.wavSha256, seed.pcmuSha256]),
+  ...[...ttsSeeds, ...calibrationSeeds].flatMap((seed) => [
+    seed.wavSha256,
+    seed.pcmuSha256,
+  ]),
   sha256(noiseWav),
   sha256(transcodeWavToPcmu(noiseWav).bytes),
 ];

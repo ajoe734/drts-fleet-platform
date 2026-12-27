@@ -46,7 +46,10 @@ export function judgeCall(directory, scenario, runKey) {
         .filter((step) => step.wav)
         .map((step) => [step.label, read(step.wav)]),
     ),
-    inputs: [corpusInput("c02-confirm"), corpusInput("c04-correction")],
+    inputs: [
+      corpusInput("c02-confirm-kokoro"),
+      corpusInput("c04-correction-kokoro"),
+    ],
     evidence: scenario.evidence,
     runKey,
   });

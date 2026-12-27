@@ -22327,9 +22327,23 @@ export class OwnedMobilityService
       };
     }
 
+    // Both approved and approval-exempt reservations stay in "created".
+    // Opening the confirmation window changes only their queue projection.
+    const eligibleEnterpriseBooking =
+      order.status === "created" &&
+      order.businessDispatchSubtype === "enterprise_dispatch" &&
+      Boolean(order.bookingId) &&
+      (order.approvalState === "approved" ||
+        order.approvalState === "not_required") &&
+      !complianceGates.some((gate) =>
+        gate.impacts.some(
+          (impact) =>
+            impact.stage === "dispatch" && impact.effect === "blocked",
+        ),
+      );
     if (
       order.dispatchSemantics === "reservation" &&
-      order.status === "ready_for_dispatch" &&
+      (order.status === "ready_for_dispatch" || eligibleEnterpriseBooking) &&
       order.reservationHoldStatus === "requested" &&
       this.isWithinConfirmationWindow(order, now)
     ) {
