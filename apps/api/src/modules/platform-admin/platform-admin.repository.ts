@@ -177,6 +177,53 @@ export class PlatformAdminRepository {
     };
   }
 
+  async readPlatformTenants(tenantId?: string) {
+    const result = await this.databaseService!.query<JsonRecordRow>(
+      tenantId === undefined
+        ? "SELECT record FROM admin.phase1_platform_tenants ORDER BY updated_at DESC, created_at DESC"
+        : "SELECT record FROM admin.phase1_platform_tenants WHERE tenant_id = $1",
+      tenantId === undefined ? [] : [tenantId],
+    );
+    return result.rows.map((row) =>
+      this.parseRecord<PlatformAdminTenantRecord>(
+        row.record,
+        "admin.phase1_platform_tenants",
+      ),
+    );
+  }
+
+  // An unchanged timestamp can hide two edits in the same millisecond.
+  // Compare the actual JSONB read for this command in the update statement.
+  async writePlatformTenant(
+    tenant: PlatformAdminTenantRecord,
+    previous: PlatformAdminTenantRecord | null,
+  ): Promise<boolean> {
+    const values = [
+      tenant.id,
+      tenant.code,
+      tenant.status,
+      tenant.createdAt,
+      tenant.updatedAt,
+      JSON.stringify(tenant),
+    ];
+    const saved = previous
+      ? await this.databaseService!.query(
+          `UPDATE admin.phase1_platform_tenants
+              SET tenant_code = $2, tenant_status = $3, created_at = $4,
+                  updated_at = $5, record = $6::jsonb
+            WHERE tenant_id = $1 AND record = $7::jsonb`,
+          [...values, JSON.stringify(previous)],
+        )
+      : await this.databaseService!.query(
+          `INSERT INTO admin.phase1_platform_tenants
+             (tenant_id, tenant_code, tenant_status, created_at, updated_at, record)
+           VALUES ($1, $2, $3, $4, $5, $6::jsonb)
+           ON CONFLICT (tenant_id) DO NOTHING`,
+          values,
+        );
+    return saved.rowCount === 1;
+  }
+
   async persistChanges(changes: PersistPlatformAdminChanges) {
     if (!this.isEnabled()) {
       return;
