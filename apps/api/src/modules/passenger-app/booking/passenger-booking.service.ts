@@ -16,6 +16,11 @@ import { ComplaintService } from "../../complaint/complaint.service";
 import { PassengerPushDevicesService } from "../../passenger-push-devices/passenger-push-devices.service";
 import { bookingPaymentMethodId } from "../payment/booking-payment.guard";
 import {
+  activePaymentProviderName,
+  PAYMENT_RUNTIME,
+} from "../payment/payment-method.service";
+import type { PaymentRuntime } from "../payment/payment-runtime.config";
+import {
   CreatePassengerRideCommand,
   PassengerBookingSettingsResponse,
   PassengerRideListResponse,
@@ -33,6 +38,9 @@ export class PassengerBookingService {
     private readonly complaintService: ComplaintService | undefined,
     @Inject(PassengerPushDevicesService)
     private readonly pushDevices: PassengerPushDevicesService,
+    @Optional()
+    @Inject(PAYMENT_RUNTIME)
+    private readonly paymentRuntime?: PaymentRuntime,
   ) {}
 
   getBookingSettings(): PassengerBookingSettingsResponse {
@@ -205,6 +213,10 @@ export class PassengerBookingService {
           // no device means Web bookings skip the optional notification route.
           const [device] =
             await this.pushDevices.resolveActiveDevices(passengerId);
+          const activeProvider =
+            this.paymentRuntime !== undefined
+              ? activePaymentProviderName(this.paymentRuntime)
+              : undefined;
           await this.repository.commitBooking(
             passengerId,
             orderId,
@@ -238,6 +250,7 @@ export class PassengerBookingService {
                 );
             },
             receipt,
+            ...(activeProvider !== undefined ? [activeProvider] : []),
           );
         },
         snapshot.serviceSelection,

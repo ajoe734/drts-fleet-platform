@@ -25,3 +25,63 @@ body {
   color: #0f172a;
   min-height: 100dvh;
 }
+
+[data-portal-scope="fleet"] .canvas-shell__header {
+  min-width: 0;
+}
+
+.fleet-supply-page {
+  container-type: inline-size;
+  overflow-wrap: anywhere;
+}
+
+.fleet-supply-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+}
+
+/* Allow room for the page padding, field card, gap and action column. */
+@container (min-width: 720px) {
+  .fleet-supply-layout {
+    grid-template-columns: minmax(0, 1fr) 340px;
+  }
+
+  form.fleet-supply-layout {
+    grid-template-columns: minmax(0, 1fr) 320px;
+  }
+}
+
+.fleet-supply-layout :is(input, select) {
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* Canvas buttons set their own foreground. Use the action's theme colour
+   so the partner's yellow primary buttons get dark text. */
+.fleet-supply-primary button {
+  color: inherit !important;
+}
+
+@container (max-width: 560px) {
+  /* Let the page title and actions scroll away on short touch screens. */
+  .fleet-supply-page > :first-child {
+    position: static !important;
+  }
+
+  .fleet-supply-page > :first-child > div,
+  .fleet-supply-page > :first-child > div > div {
+    flex-wrap: wrap;
+    max-width: 100%;
+  }
+
+  .fleet-supply-page > :first-child :is(a, button) {
+    display: inline-flex;
+    align-items: center;
+    min-height: 36px;
+  }
+
+  .fleet-supply-layout :is(input:not([type="checkbox"]), select, button) {
+    min-height: 44px;
+  }
+}
