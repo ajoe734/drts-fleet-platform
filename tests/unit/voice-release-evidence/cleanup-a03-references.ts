@@ -406,6 +406,19 @@ function classify(
   after: string,
   section: Markdown | undefined,
 ) {
+  // TypeScript records active triple-slash directives as ranges inside
+  // leading trivia. A lookalike after a statement is just a comment.
+  if (
+    source &&
+    [
+      source.referencedFiles,
+      source.typeReferenceDirectives,
+      source.libReferenceDirectives,
+    ].some((ranges) =>
+      ranges.some(({ pos, end }) => pos <= offset && offset < end),
+    )
+  )
+    return isTestPath(file) ? "test_dependency" : "source_dependency";
   const node = source && tokenAt(source, offset);
   if (node) {
     // Trivia preceding a real token (including EOF), never // inside a URL.
@@ -450,11 +463,12 @@ function classify(
       }
     }
   } else {
+    const here = line.slice(before.length);
     if (
       rule === "route" &&
       file.startsWith("tools/development-orchestrator/") &&
-      /["']handoffs["']/.test(line) &&
-      !/sessions|\/handoffs/.test(line)
+      /^["']handoffs["']/.test(here) &&
+      !/sessions|\/handoffs/.test(before)
     )
       return "task_metadata";
     if (section) return documentKind(file, rule, line, before, after, section);
@@ -468,9 +482,9 @@ function classify(
         /^tools\/task-dispatch\/manifests\/(?:unattended-voice-booking-20260906|voice-native-sip-gcp-20261130)\.json$/.test(
           file,
         )) &&
-      /"apps\/|盤點|intent-routing\/reply-guard|voice-(?:refund|callback|booking)-/.test(
-        line,
-      )
+      ((/"apps\/(?:[\w.-]+\/)*$/.test(before) && /^[\w.-]+\/?"/.test(here)) ||
+        (/盤點\s+$/.test(before) && /^mockActiveOrders、/.test(here)) ||
+        /^intent-routing\/reply-guard\b/.test(here))
     )
       return "task_metadata";
     if (
@@ -493,7 +507,8 @@ function classify(
         "tests/integration/voice-customer-service/w7-journey-geo/case-index.json",
       ].includes(file) &&
       rule === "policy" &&
-      /不使用 mockActiveOrders|禁止以記憶體 mockActiveOrders/.test(line)
+      /(?:不使用|禁止以記憶體)\s+$/.test(before) &&
+      /^mockActiveOrders\b/.test(here)
     )
       return "regression_guard";
   }
