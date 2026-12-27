@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, onTestFinished } from "vitest";
 import { runCleanup } from "./cleanup-a03";
 import {
   auditInventory,
@@ -75,6 +75,23 @@ export class VoiceHandoffToolPorts {
   instructions:
     "## 使用方式\n- `POST /callcenter/voice/sessions/:sessionId/handoffs`",
   settings: "```yaml\nenv:\n  VOICE_ENGINE_V1: true\n```",
+  deploy:
+    '## 部署\n```yaml\nenv:\n  - name: VOICE_ENGINE_V1\n    value: "true"\n```',
+  afterCache:
+    "## 使用方式\n先移除快取，再執行 `POST /callcenter/voice/sessions/:sessionId/handoffs`。",
+  constructor:
+    "## 使用方式\n```ts\nconst result = new VoiceIntentRouter().route(input);\n```",
+  directive:
+    '/// <reference path="./intent-routing/intent-router.ts" />\nexport {};',
+  mixed:
+    '{"tool_and_session":"不使用 mockActiveOrders，請改呼叫 VoiceOperationPolicyService.executeCancel。"}',
+  repeated:
+    '{"tool_obligation":"使用 mockActiveOrders，禁止以記憶體 mockActiveOrders 標記成功。"}',
+  guardOnly: '{"tool_and_session":"不使用 mockActiveOrders。"}',
+  retired:
+    "## 使用方式\n已移除 `POST /callcenter/voice/sessions/:sessionId/handoffs`。\n`POST /callcenter/voice/sessions/:sessionId/handoffs` 已移除。",
+  pastExamples:
+    "## 歷史\n### 部署\n~~~yaml\nenv:\n  - name: VOICE_ENGINE_V1\n~~~\n### 使用方式\n```ts\nnew VoiceIntentRouter().route(input);\n```",
   history:
     "歷史版本已移除 `POST /callcenter/voice/sessions/:sessionId/handoffs` 和 `VOICE_ENGINE_V1: true`",
   comment: "enabled: true # VOICE_ENGINE_V1 removed",
@@ -443,8 +460,9 @@ it("checks the decorated methods independently from mentions of the PBX paths", 
   expect(unresolved).toMatchObject([{ rule: "route", file: controller }]);
 });
 
-it("reads the exact commit, refuses missing evidence and never substitutes HEAD, replacements, the index or local files", () => {
+function repository() {
   const cwd = mkdtempSync(join(tmpdir(), "a03-"));
+  onTestFinished(() => rmSync(cwd, { recursive: true, force: true }));
   function git(...args: string[]) {
     return execFileSync(
       "git",
@@ -485,61 +503,173 @@ it("reads the exact commit, refuses missing evidence and never substitutes HEAD,
     else expect(result.stderr).toBe("");
     return result.stdout;
   }
-  try {
-    git("init", "-q");
+  git("init", "-q");
+  return { git, write, commit, check, cwd };
+}
+
+const operations = "docs/operations.md";
+const compatFile = "apps/voice-media-worker/src/dialogue/compat.ts";
+const casesFile = "tests/fixtures/voice-customer-service/cases-86.json";
+const indexFile =
+  "tests/integration/voice-customer-service/w7-journey-geo/case-index.json";
+
+// Compare the in-memory classifiers with the complete report from a real,
+// isolated Git object. Each case must change the exit status on its own.
+function checkFixture(files: Map<string, string>, status: number) {
+  const { write, commit, cwd } = repository();
+  for (const [file, text] of files) write(file, text);
+  const sha = commit();
+  const result = runCleanup([sha, "--expect", sha], cwd);
+  const { rows, issues } = auditInventory(files);
+  const audit = auditReferences(files);
+  const report = JSON.parse(result.stdout);
+  expect(rows).toHaveLength(53);
+  expect(report.sha).toBe(sha);
+  expect(report.inventory).toEqual(rows);
+  expect(report.issues).toEqual(issues);
+  expect(report.unresolved).toEqual(audit.unresolved);
+  expect(report.pbxRegistrations).toHaveLength(11);
+  expect(result.stdout).not.toContain("private-marker");
+  expect(result.stderr).toBe("");
+  expect.soft(result.status).toBe(status);
+  return { rows, ...audit, inventoryIssues: issues };
+}
+
+it.each([
+  ["I03", "**直接確認**：尚未處置"],
+  ["I03", "**直接確認**：待確認"],
+  ["I04", "**直接確認**：`TODO` pending review"],
+  ["I14", "核對結果：**[待確認](https://example.invalid)**，需要核對"],
+  ["N05", "__直接確認__ : TBD before release"],
+  ["N18", "直接確認：尚未取得來源證據"],
+  ["D02", "**直接確認**：未處置，等待確認"],
+])("rejects labelled evidence %s %s with exit 1", (id, value) => {
+  const files = fixture();
+  files.set(
+    dispositionFile,
+    files
+      .get(dispositionFile)!
+      .replace(new RegExp("^\\| " + id + " .*?$", "m"), (row) =>
+        row
+          .replace("VCS-DEMO-001", "VCS-COMPOSE-001")
+          .replace("evidence private-marker", value),
+      ),
+  );
+  const { inventoryIssues, rows, unresolved } = checkFixture(files, 1);
+  expect(inventoryIssues).toEqual([id + ":disposition"]);
+  expect(
+    rows.filter((row) => row.disposition === null).map((row) => row.id),
+  ).toEqual([id]);
+  expect(unresolved).toEqual([]);
+});
+
+it.each([
+  [operations, examples.deploy, "engine", ["document_dependency"]],
+  [operations, examples.afterCache, "route", ["document_dependency"]],
+  [operations, examples.constructor, "classifier", ["document_dependency"]],
+  [
+    compatFile,
+    examples.directive,
+    "classifier",
+    ["source_dependency", "source_dependency"],
+  ],
+  [
+    casesFile,
+    examples.mixed,
+    "policy",
+    ["regression_guard", "test_dependency"],
+  ],
+  [
+    indexFile,
+    examples.repeated,
+    "policy",
+    ["test_dependency", "regression_guard"],
+  ],
+] as const)(
+  "reports each %s %s dependency with exit 1",
+  (file, content, rule, kinds) => {
     const files = fixture();
-    for (const [file, text] of files) write(file, text);
-    const clean = commit();
-    const report = JSON.parse(check([clean, "--expect", clean], 0));
-    expect(report).toMatchObject({
-      sha: clean,
-      independent_review_required: true,
-      full_acceptance_pass_credit: false,
-      issues: [],
-      unresolved: [],
-    });
-    expect(report.inventory).toHaveLength(53);
-    expect(report.pbxRegistrations).toHaveLength(11);
-    write(".gitattributes", "tests/*.mjs export-ignore\n");
-    write("tests/bad.mjs", examples.template);
-    write(".env.example", examples.env);
-    write(
-      dispositionFile,
-      files.get(dispositionFile)!.replace(/^.*I03.*$/m, ""),
+    files.set(file, content);
+    const { inventoryIssues, references, unresolved } = checkFixture(files, 1);
+    expect(inventoryIssues).toEqual([]);
+    const hits = references.filter((ref) => ref.file === file);
+    expect(hits.map((ref) => ref.kind)).toEqual(kinds);
+    expect(hits.every((ref) => ref.rule === rule)).toBe(true);
+    expect(unresolved).toEqual(
+      hits.filter((ref) => ref.kind.endsWith("_dependency")),
     );
-    const dirty = commit();
-    git("replace", clean, dirty);
-    write("tests/bad.mjs", "// clean");
-    git("add", "tests/bad.mjs");
-    write(".env.example", "");
-    write("untracked.ts", examples.import);
-    expect(JSON.parse(check([clean], 0))).toEqual(report);
-    const findings = JSON.parse(check([dirty], 1));
-    expect(findings.issues).toContain("I03:disposition");
-    expect(findings.unresolved.map((r: { file: string }) => r.file)).toEqual([
-      ".env.example",
-      "tests/bad.mjs",
-    ]);
-    for (const args of [
-      [],
-      ["HEAD"],
-      [clean.slice(0, 10)],
-      ["private-marker"],
-      ["0".repeat(40)],
-      [git("rev-parse", "HEAD^{tree}")],
-      [clean, "--expect", dirty],
-    ])
-      check(args, 2);
-    write("broken.ts", examples.damage);
-    check([commit()], 2);
-    write("broken.ts", Buffer.from([255]));
-    check([commit()], 2);
-    // Remove only a synthetic loose object. The clean commit and the
-    // working tree still exist, so any fallback would give a false result.
-    const blob = git("rev-parse", "HEAD:apps/core.ts");
-    rmSync(join(cwd, ".git", "objects", blob.slice(0, 2), blob.slice(2)));
-    check([clean], 2);
-  } finally {
-    rmSync(cwd, { recursive: true, force: true });
-  }
+    if (file === casesFile)
+      expect(hits.map((ref) => ref.column)).toEqual([26, 48]);
+  },
+);
+
+it("preserves historical examples, targeted removals, inactive references and guards with exit 0", () => {
+  const files = fixture();
+  files.set(operations, examples.pastExamples + "\n" + examples.retired);
+  files.set(compatFile, "// " + examples.directive + "\n" + examples.directive);
+  files.set(casesFile, examples.guardOnly);
+  const { inventoryIssues, references, unresolved } = checkFixture(files, 0);
+  expect(inventoryIssues).toEqual([]);
+  expect(unresolved).toEqual([]);
+  for (const [file, kind, count] of [
+    [operations, "historical_document", 4],
+    [compatFile, "comment", 4],
+    [casesFile, "regression_guard", 1],
+  ] as const)
+    expect(
+      references.filter((ref) => ref.file === file && ref.kind === kind),
+    ).toHaveLength(count);
+});
+
+it("reads the exact commit, refuses missing evidence and never substitutes HEAD, replacements, the index or local files", () => {
+  const { git, write, commit, check, cwd } = repository();
+  const files = fixture();
+  for (const [file, text] of files) write(file, text);
+  const clean = commit();
+  const report = JSON.parse(check([clean, "--expect", clean], 0));
+  expect(report).toMatchObject({
+    sha: clean,
+    independent_review_required: true,
+    full_acceptance_pass_credit: false,
+    issues: [],
+    unresolved: [],
+  });
+  expect(report.inventory).toHaveLength(53);
+  expect(report.pbxRegistrations).toHaveLength(11);
+  write(".gitattributes", "tests/*.mjs export-ignore\n");
+  write("tests/bad.mjs", examples.template);
+  write(".env.example", examples.env);
+  write(dispositionFile, files.get(dispositionFile)!.replace(/^.*I03.*$/m, ""));
+  const dirty = commit();
+  git("replace", clean, dirty);
+  write("tests/bad.mjs", "// clean");
+  git("add", "tests/bad.mjs");
+  write(".env.example", "");
+  write("untracked.ts", examples.import);
+  expect(JSON.parse(check([clean], 0))).toEqual(report);
+  const findings = JSON.parse(check([dirty], 1));
+  expect(findings.issues).toContain("I03:disposition");
+  expect(findings.unresolved.map((r: { file: string }) => r.file)).toEqual([
+    ".env.example",
+    "tests/bad.mjs",
+  ]);
+  for (const args of [
+    [],
+    ["HEAD"],
+    [clean.slice(0, 10)],
+    ["private-marker"],
+    ["0".repeat(40)],
+    [git("rev-parse", "HEAD^{tree}")],
+    [clean, "--expect", dirty],
+  ])
+    check(args, 2);
+  write("broken.ts", examples.damage);
+  check([commit()], 2);
+  write("broken.ts", Buffer.from([255]));
+  check([commit()], 2);
+  // Remove only a synthetic loose object. The clean commit and the
+  // working tree still exist, so any fallback would give a false result.
+  const blob = git("rev-parse", "HEAD:apps/core.ts");
+  rmSync(join(cwd, ".git", "objects", blob.slice(0, 2), blob.slice(2)));
+  check([clean], 2);
 }, 60_000);
