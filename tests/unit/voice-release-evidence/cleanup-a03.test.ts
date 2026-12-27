@@ -94,9 +94,11 @@ export class VoiceHandoffToolPorts {
     "## 歷史\n### 部署\n~~~yaml\nenv:\n  - name: VOICE_ENGINE_V1\n~~~\n### 使用方式\n```ts\nnew VoiceIntentRouter().route(input);\n```",
   sameLine:
     "已移除 `POST /sessions/:sessionId/handoffs`，先移除快取後再執行 `POST /sessions/:sessionId/handoffs`。",
-  adjacent: "先執行 `POST /sessions/:sessionId/handoffs`，`POST /sessions/:sessionId/handoffs` 入口已移除。",
+  adjacent:
+    "先執行 `POST /sessions/:sessionId/handoffs`，`POST /sessions/:sessionId/handoffs` 入口已移除。",
   decorator: '`@Post("sessions/:sessionId/handoffs")`',
-  manifestEntries: '["apps/voice-media-worker/src/dialogue/intent-routing/", "VOICE_ENGINE_V1=true"]',
+  manifestEntries:
+    '["apps/voice-media-worker/src/dialogue/intent-routing/", "VOICE_ENGINE_V1=true"]',
   code: "~~~typescript\nVoiceOperationPolicyService.executeCancel(input); // new VoiceIntentRouter()\n~~~",
   deployComment: '  - name: "VOICE_ENGINE_V2" # VOICE_ENGINE_V1 removed',
   guide:
@@ -615,12 +617,27 @@ it.each([
 it("keeps an adjacent command separate from a later removal and an inventory path", () => {
   const files = fixture();
   files.set(operations, examples.decorator + "\n" + examples.adjacent);
-  files.set(manifestFile, JSON.stringify({tasks: [], paths: JSON.parse(examples.manifestEntries)}));
+  files.set(
+    manifestFile,
+    JSON.stringify({ tasks: [], paths: JSON.parse(examples.manifestEntries) }),
+  );
   const { references, unresolved } = auditReferences(files);
-  expect(references.filter((ref) => ref.file === operations || ref.file === manifestFile).map((ref) => ref.kind)).toEqual([
-    "task_metadata", "config_or_script", "document_dependency", "document_dependency", "historical_document",
+  expect(
+    references
+      .filter((ref) => ref.file === operations || ref.file === manifestFile)
+      .map((ref) => ref.kind),
+  ).toEqual([
+    "task_metadata",
+    "config_or_script",
+    "document_dependency",
+    "document_dependency",
+    "historical_document",
   ]);
-  expect(unresolved.map((ref) => ref.rule)).toEqual(["engine", "route", "route"]);
+  expect(unresolved.map((ref) => ref.rule)).toEqual([
+    "engine",
+    "route",
+    "route",
+  ]);
 });
 
 it("checks each command in the active section separately from nearby history and comments", () => {

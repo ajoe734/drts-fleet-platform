@@ -3,7 +3,12 @@ import {
   analyzeFactoryCallers,
   isTestPath,
 } from "../voice-r03-tool-factory-cleanup-20261211/factory-callers";
-import { controller, manifestFile, parseSource } from "./cleanup-a03-inventory";
+import {
+  controller,
+  inventoryFile,
+  manifestFile,
+  parseSource,
+} from "./cleanup-a03-inventory";
 
 const compose = "tests/unit/voice-customer-service/compose.test.ts";
 const redesign =
@@ -374,12 +379,18 @@ function advanceMarkdown(section: Markdown, line: string) {
 // endpoint) earlier in the sentence does not retire the following POST.
 function retiredInstruction(before: string, after: string) {
   const clause = before.split(/[，。；,;|！？]/).at(-1)!;
+  const instruction = clause
+    .replace(
+      /(?:\b(?:POST|PUT|PATCH|GET|DELETE|new|export)\s+)?[\w/:.{}$-]+$/i,
+      "",
+    )
+    .replace(/[：:\s*`"']+$/, "");
   return (
     /歷史版本|\bhistorical\b|\bgrep\b/i.test(clause) ||
-    /(?:移除|刪除|停用|禁止|不再|removed?|retired?)\s*(?:使用|呼叫|執行|設定|的)?\s*(?:舊)?(?:入口|路由|指令|設定)?[：:\s*`"']*(?:(?:POST|PUT|PATCH|GET|DELETE|new|export)\s+)?[\w/:.{}$-]*$/i.test(
-      clause,
+    /(?:移除|刪除|停用|禁止|不再|\bremoved?|\bretired?)\s*(?:使用|呼叫|執行|設定|的)?\s*舊?(?:入口|路由|指令|設定)?$/i.test(
+      instruction,
     ) ||
-    /^[\w.-]*[`*"'\s]*(?:已(?:移除|刪除|停用|廢止)|(?:was |is )?(?:removed|retired)\b)/i.test(
+    /^[\w.-]*[`*"'\s]*(?:(?:入口|路由|指令|設定)?已(?:移除|刪除|停用|廢止)|(?:was |is )?(?:removed|retired)\b)/i.test(
       after,
     )
   );
@@ -400,7 +411,9 @@ function documentKind(
   const headings = section.headings.join(" ");
   const operating = /使用方式|使用說明|操作|部署|usage|deploy/i.test(headings);
   if (
-    /歷史|已退役|已移除的?入口|retired|histor(?:y|ical)/i.test(headings) ||
+    /歷史|已退役|已移除的?(?:入口|路由)|\b(?:retired|histor(?:y|ical))\b/i.test(
+      headings,
+    ) ||
     retiredInstruction(before, after)
   )
     return "historical_document";
@@ -409,6 +422,20 @@ function documentKind(
     if (retained) return retained;
     if (/(?:^|\s|`)(?:\/api)?\/callcenter$/.test(before))
       return "callcenter_queue";
+    if (/@Post\(\s*["'`][^"'`]*$/i.test(before)) {
+      // I11 records the former decorator beside its replacement. The
+      // cleanup table also quotes the PBX family with a literal wildcard.
+      if (
+        /^\/:handoffId\/pbx-\*/.test(after) ||
+        (file === inventoryFile &&
+          /^\|\s*I11 B\s*\|[^|]+\|\s*`@Post\("sessions\/:sessionId$/.test(
+            before,
+          ) &&
+          /^"\)`[^|]+\|[^|]*移除/.test(after))
+      )
+        return "historical_document";
+      return "document_dependency";
+    }
   }
   // Dated audit and design snapshots also list the former HTTP contract.
   // Keep the distinction between a record and current usage instructions.
@@ -416,7 +443,8 @@ function documentKind(
     dated &&
     !operating &&
     !section.fence &&
-    /\/(?:audit-|[^/]+-sd-|[^/]+-verification-response-)/i.test(file)
+    ((rule === "route" && /\/(?:audit-|[^/]+-sd-)/i.test(file)) ||
+      (rule === "factory" && after.startsWith("(...)")))
   )
     return "historical_document";
   if (
@@ -428,11 +456,10 @@ function documentKind(
     /^[\w$]*(?:\s*\??\.\s*[\w$]+)*\s*\(/.test(after) ||
     /\b(?:export|import|curl)\b[^;`]*$|\b(?:fetch|require|import)\s*\(\s*["'`][^"'`]*$/i.test(
       before,
-    ) ||
-    ((operating || javascript) && /@Post\(\s*["'`][^"'`]*$/i.test(before))
+    )
   )
     return "document_dependency";
-  return dated || /舊|移除|已刪除|禁止/.test(before + after)
+  return dated || /舊|移除|已刪除|禁止|歷史/.test(before + after)
     ? "historical_document"
     : "document_reference";
 }
