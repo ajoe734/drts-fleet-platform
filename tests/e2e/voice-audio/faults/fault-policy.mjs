@@ -69,11 +69,20 @@ export const FAULT_KINDS = Object.freeze(Object.keys(rules));
 
 /** The outcome of a request that the API refused because its call had ended. */
 export const REFUSED_AFTER_END = "voice_session_not_owner";
-/** Only the API's own word for it. Any other error says nothing of the call. */
-export const isRefusedAfterEnd = ({ statusCode, errorCode, reply }) =>
-  statusCode === 409 &&
-  errorCode === "VOICE_SESSION_NOT_OWNER" &&
-  reply === undefined;
+/**
+ * Names an answer that is not the receipt again. Only the API's own refusal
+ * counts as one: its status, its code and no result. Whatever else an answer
+ * calls itself is kept for the report, under a name that no check accepts.
+ */
+export const outcomeOf = ({ statusCode, errorCode, reply }) => {
+  if (
+    statusCode === 409 &&
+    errorCode === "VOICE_SESSION_NOT_OWNER" &&
+    reply === undefined
+  )
+    return REFUSED_AFTER_END;
+  return reply?.outcome ? `unrecognised: ${reply.outcome}` : "unrecognised";
+};
 
 const id = (value) => typeof value === "string" && value.trim().length > 0;
 const nat = (value) => Number.isSafeInteger(value) && value >= 0;

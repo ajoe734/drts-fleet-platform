@@ -201,7 +201,15 @@ describe("hangup readback (offline PG row boundary)", () => {
     const query = vi
       .fn()
       .mockResolvedValueOnce({ rows: events })
-      .mockResolvedValueOnce({ rows: items })
+      // Work of the callcenter names no session. Only its key finds it.
+      .mockImplementationOnce(async (sql: string, params: unknown[]) => ({
+        rows: items.filter(
+          (item) =>
+            (item as { voice_session_id?: null }).voice_session_id !== null ||
+            (sql.includes("'finalize_recording:call:' || $2") &&
+              params[1] === session.callId),
+        ),
+      }))
       .mockResolvedValueOnce({ rows: [link] })
       .mockResolvedValueOnce({ rows: [link] })
       .mockResolvedValueOnce({ rows: journal.map((payload) => ({ payload })) })
@@ -270,6 +278,19 @@ describe("hangup readback (offline PG row boundary)", () => {
         setup,
         work,
         { ...work, work_id: "work-2", dedupe_key: "another-key" },
+      ],
+    },
+    {
+      fault: "a second one from the callcenter",
+      rows: [
+        setup,
+        work,
+        {
+          ...work,
+          work_id: "work-2",
+          voice_session_id: null,
+          dedupe_key: "finalize_recording:call:call",
+        },
       ],
     },
     {

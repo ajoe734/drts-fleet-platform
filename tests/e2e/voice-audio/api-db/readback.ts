@@ -798,7 +798,8 @@ export async function readHangup(
 ) {
   const { voiceSessionId, callId } = session;
   // Fetch the entire session's closure set. Filtering to the expected event
-  // or dedupe key here would hide duplicates written under another key.
+  // or dedupe key here would hide duplicates written under another key. Work
+  // that the callcenter queues for this call names no session.
   const { rows: events } = await tx.query<{
     event_id: string;
     leg_id: string | null;
@@ -818,8 +819,9 @@ export async function readHangup(
   );
   const { rows: work } = await tx.query<FinalizationWork>(
     `SELECT work_id, dedupe_key, status, payload_ref, attempt, lease_epoch FROM voice.work_item
-      WHERE voice_session_id = $1 AND work_type = 'finalize_recording'`,
-    [voiceSessionId],
+      WHERE work_type = 'finalize_recording'
+        AND (voice_session_id = $1 OR dedupe_key = 'finalize_recording:call:' || $2)`,
+    [voiceSessionId, callId],
   );
   if (recordingWorkId) {
     const setup = work.find((row) => row.work_id === recordingWorkId);

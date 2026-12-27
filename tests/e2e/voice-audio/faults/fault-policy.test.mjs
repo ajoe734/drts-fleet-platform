@@ -376,8 +376,9 @@ for (const [what, change] of [
     );
   });
 
-/** resendExpired of the isolated run, answered by `reply`. No network. */
-async function resentAfterEnd(t, [status, body]) {
+/** The isolated run asks again after the call: the confirmed request, and a yes
+ * that the network had held back. Both get this answer. No network. */
+async function askedAfterEnd(t, [status, body]) {
   const toolCall = {
     name: "respond_to_confirmation",
     args: { decision: "confirm", proposal_ref: "proposal" },
@@ -397,11 +398,16 @@ async function resentAfterEnd(t, [status, body]) {
     action: "create_owned_order",
     orderId: "order",
   };
-  return createCases({
+  const { resendExpired, scenarios } = createCases({
     clock: { now: () => 25 },
-    db: { countEffects: async () => ({ orders: 1, receipts: 1 }) },
+    db: {
+      countEffects: async () => ({ orders: 1, receipts: 1 }),
+      readCall: async () => ({ orderId: null }),
+    },
     queryReceipt: async () => receipt,
-  }).resendExpired({
+  });
+  const call = {
+    channelId: () => "channel",
     presentation: { proposal: { operationRef: "operation" }, expiresMs: 19 },
     row: { sessionId: "session", orderId: "order", callId: "call" },
     effectsBefore: { orders: 0, receipts: 0 },
@@ -415,9 +421,22 @@ async function resentAfterEnd(t, [status, body]) {
       { ...raw("/voice/capabilities"), statusCode: 201 },
       { pathname: "/pbx-handoff-carrier-close", reply: { data: {} } },
     ],
-  });
+  };
+  const heldBack = { ...call, late: { raw: call.api[0].raw } };
+  await scenarios.late_confirmation.after(heldBack);
+  return { resent: await resendExpired(call), late: heldBack.late };
 }
 const refusal = (code) => ({ error: { code } });
+const receiptAgain = {
+  data: {
+    outcome: "ok",
+    data: {
+      idempotent_replay: true,
+      operation_ref: "operation",
+      booking_ref: "order",
+    },
+  },
+};
 
 for (const [what, answer, outcome] of [
   [
@@ -438,33 +457,34 @@ for (const [what, answer, outcome] of [
   [
     "a refusal that also carries a result",
     [409, { ...refusal("VOICE_SESSION_NOT_OWNER"), data: { outcome: "ok" } }],
-    "ok",
+    "unrecognised: ok",
   ],
   [
     "a rejection by the tool",
     [201, { data: { outcome: "rejected" } }],
-    "rejected",
+    "unrecognised: rejected",
   ],
+  // A result may call itself what the run calls a verified answer.
+  ...[
+    [200, {}],
+    [409, refusal("VOICE_SESSION_NOT_OWNER")],
+    [500, refusal("INTERNAL_SERVER_ERROR")],
+  ].flatMap(([status, body]) =>
+    ["voice_session_not_owner", "idempotent_replay"].map((outcome) => [
+      `a result named ${outcome} with ${status}`,
+      [status, { ...body, data: { outcome } }],
+      `unrecognised: ${outcome}`,
+    ]),
+  ),
   [
-    "the receipt again",
-    [
-      201,
-      {
-        data: {
-          outcome: "ok",
-          data: {
-            idempotent_replay: true,
-            operation_ref: "operation",
-            booking_ref: "order",
-          },
-        },
-      },
-    ],
-    "idempotent_replay",
+    "the receipt on a server fault",
+    [500, { ...refusal("INTERNAL_SERVER_ERROR"), ...receiptAgain }],
+    "unrecognised: ok",
   ],
+  ["the receipt again", [201, receiptAgain], "idempotent_replay"],
 ])
   test(`a request resent after the call: ${what} is ${outcome}`, async (t) => {
-    const resent = await resentAfterEnd(t, answer);
+    const { resent, late } = await askedAfterEnd(t, answer);
     assert.deepEqual(
       [resent.outcome, resent.statusCode, resent.hangupReported],
       [outcome, answer[0], true],
@@ -472,6 +492,11 @@ for (const [what, answer, outcome] of [
     const data = closedByCaller();
     data.replay.outcome = resent.outcome;
     assert.equal(hangup(data).ok, outcome === "voice_session_not_owner");
+    // A held-back yes has no receipt, so getting one is no refusal either.
+    assert.equal(
+      late.outcome,
+      outcome === "idempotent_replay" ? "unrecognised: ok" : outcome,
+    );
   });
 
 test("seed fixes media positions and same-time priority across all nine faults", () => {

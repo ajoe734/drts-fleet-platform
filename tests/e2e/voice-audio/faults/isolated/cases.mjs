@@ -11,12 +11,7 @@ import {
   executeFault,
 } from "../fault-execution.mjs";
 import { createFaultBoundaries } from "../fault-boundaries.mjs";
-import {
-  FAULT_KINDS,
-  REFUSED_AFTER_END,
-  isRefusedAfterEnd,
-  scheduleFaults,
-} from "../fault-policy.mjs";
+import { FAULT_KINDS, outcomeOf, scheduleFaults } from "../fault-policy.mjs";
 import { createRtpFaultControls } from "../fault-rtp-controls.mjs";
 import { scenarioFaultEvents } from "../fault-scenario-source.mjs";
 import { createWorkerFaultControls } from "../fault-worker-controls.mjs";
@@ -513,6 +508,8 @@ export function createCases(run) {
     const { atMs, statusCode, errorCode } = answer;
     const { outcome, data } = answer.reply ?? {};
     const same =
+      statusCode === 201 &&
+      errorCode === undefined &&
       outcome === "ok" &&
       data?.idempotent_replay === true &&
       data.operation_ref === call.presentation.proposal.operationRef &&
@@ -521,11 +518,7 @@ export function createCases(run) {
       atMs,
       statusCode,
       errorCode,
-      outcome: same
-        ? "idempotent_replay"
-        : isRefusedAfterEnd(answer)
-          ? REFUSED_AFTER_END
-          : (outcome ?? "unrecognised"),
+      outcome: same ? "idempotent_replay" : outcomeOf(answer),
       operationRef: data?.operation_ref,
       orderId: data?.booking_ref,
     };
@@ -1009,13 +1002,7 @@ export function createCases(run) {
       async after(call) {
         const late = await afterExpiry(call, async (authorization) => {
           const sent = await send(call.late.raw, authorization);
-          const { reply, ...rest } = sent;
-          return {
-            ...rest,
-            outcome: isRefusedAfterEnd(sent)
-              ? REFUSED_AFTER_END
-              : (reply?.outcome ?? "unrecognised"),
-          };
+          return { ...sent, reply: undefined, outcome: outcomeOf(sent) };
         });
         const { orderId, confirmationState } = await readCall(call);
         call.late = { ...call.operation, ...late, orderId, confirmationState };

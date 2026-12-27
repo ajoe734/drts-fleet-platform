@@ -71,7 +71,7 @@ tests/e2e/voice-audio/faults/isolated/run-isolated.sh "$EVIDENCE" "$PBX_PACKAGE"
 
 每案另外核對：
 
-- **不重複交易。** 訂單、收據、派遣、已用確認都只增加一筆，沒有派遣單，也沒有轉接。通話中把原請求重送一次，得到 `idempotent_replay`。來電者掛斷後通話已關閉，確認過期後再重送一次會被拒絕（`voice_session_not_owner`）。只有 API 回 HTTP 409 與 `VOICE_SESSION_NOT_OWNER` 才算這種拒絕。空白回覆、500、503 或其他代碼都記為 `unrecognised`，該案失敗。`worker_restart` 例外：通話中被停掉的 Worker 不會回報掛斷，接手的 Worker 也不會，通話仍開著，所以仍是 `idempotent_replay`。`hangup` 的第一次重送就在掛斷之後，結果相同。兩次之後收據都不變，第二次重送前後資料庫筆數相同。
+- **不重複交易。** 訂單、收據、派遣、已用確認都只增加一筆，沒有派遣單，也沒有轉接。通話中把原請求重送一次，得到 `idempotent_replay`。來電者掛斷後通話已關閉，確認過期後再重送一次會被拒絕（`voice_session_not_owner`）。只有 API 回 HTTP 409 與 `VOICE_SESSION_NOT_OWNER`，且沒有夾帶結果，才算這種拒絕。空白回覆、500、503、其他代碼，或結果自稱是拒絕或原收據，都記為 `unrecognised`，該案失敗。`worker_restart` 例外：通話中被停掉的 Worker 不會回報掛斷，接手的 Worker 也不會，通話仍開著，所以仍是 `idempotent_replay`。`hangup` 的第一次重送就在掛斷之後，結果相同。兩次之後收據都不變，第二次重送前後資料庫筆數相同。
 - **不重做注入。** 以同一資料庫重建帳本後再執行同一觸發，邊界不會被呼叫（`injectedAgain: 0`）。寫入收據前結果是 `unknown`，寫入後是 `succeeded`。別的認領寫入的收據不被接受。
 - **不跨通話拼接。** 每次把另一通電話的一項真實觀測換進來（確認、故障前讀回、故障、恢復、擷取檔、清場、訂單、命令），判定都必須失敗。`splices` 記錄拒絕原因。
 - **清場。** 正式生命週期報告的通道、橋接、外部媒體、provider 連線、轉接與錄音殘留都是 0。
