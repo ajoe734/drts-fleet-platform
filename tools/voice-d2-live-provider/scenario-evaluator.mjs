@@ -1753,8 +1753,18 @@ function mediaAttachSubchecks(attach) {
  * about. The ids link like to like -- session to session, media connection to
  * media connection, operation to operation -- and both API events have to be
  * answers the API observer really saw.
+ *
+ * API answers cannot show a result that was stored early and told late. With
+ * `requirePersistedOperation` the database has to agree: the operation is still
+ * open once the output is fenced, and after the receipt it holds exactly one
+ * successful result, stored by a later event than any there was before.
  */
-function evaluateLateTerminalReceipt(caseId, caseEvents, apiObservations) {
+function evaluateLateTerminalReceipt(
+  caseId,
+  caseEvents,
+  apiObservations,
+  requirePersistedOperation,
+) {
   const position = (event) => caseEvents.indexOf(event);
   const only = (rows) => (rows.length === 1 ? rows[0] : undefined);
   const theOnlyEvent = (type) =>
@@ -1808,7 +1818,8 @@ function evaluateLateTerminalReceipt(caseId, caseEvents, apiObservations) {
     interruptedOk &&
     follows(fenced, interrupted) &&
     sameDigest(fenced, interrupted, "session_sha256") &&
-    sameDigest(fenced, interrupted, "correlation_sha256");
+    sameDigest(fenced, interrupted, "correlation_sha256") &&
+    !caseEvents.some((event) => event.event_type === "output_not_fenced");
 
   // A result that any earlier answer already stated is not late, and reading
   // it again afterwards does not make it late.
@@ -1826,24 +1837,80 @@ function evaluateLateTerminalReceipt(caseId, caseEvents, apiObservations) {
     terminalAnswer === firstFinalAnswer &&
     answers.indexOf(terminalAnswer) > answers.indexOf(pendingAnswer);
 
+  const reads = caseEvents.filter(
+    (event) => event.event_type === "persisted_operation_read",
+  );
+  const [openRead, finalRead] = reads.length === 2 ? reads : [];
+  const ofThisOperation = (read) =>
+    sameDigest(read, accepted, "session_sha256") &&
+    sameDigest(read, accepted, "operation_ref_sha256");
+  const openOk =
+    fencedOk &&
+    follows(openRead, fenced) &&
+    follows(terminal, openRead) &&
+    ofThisOperation(openRead) &&
+    openRead.state === "open" &&
+    openRead.receipt_count === 0 &&
+    openRead.result_event_count === 0 &&
+    Number.isSafeInteger(openRead.last_event_sequence);
+  const persistedOk =
+    terminalOk &&
+    openOk &&
+    follows(finalRead, terminal) &&
+    ofThisOperation(finalRead) &&
+    finalRead.state === "succeeded" &&
+    finalRead.receipt_count === 1 &&
+    finalRead.result_event_count === 1 &&
+    finalRead.result_event_sequence > openRead.last_event_sequence &&
+    [terminalAnswer, ...(terminalAnswer.related_operations ?? [])].some(
+      (stated) =>
+        sameDigest(stated, accepted, "operation_ref_sha256") &&
+        stated.operation_status === "succeeded",
+    );
+  const passed = terminalOk && (!requirePersistedOperation || persistedOk);
+
   const missing = [
     "caller_interrupted",
     "output_fenced",
     "terminal_receipt_observed",
   ].some((type) => !caseEvents.some((event) => event.event_type === type));
   return {
-    status: terminalOk ? "pass" : "fail",
-    reason: terminalOk
+    status: passed ? "pass" : "fail",
+    reason: passed
       ? "verified_late_terminal_receipt_after_barge_in_with_output_fence"
       : missing
         ? "missing_barge_in_fence_or_terminal_receipt_convergence"
-        : "interruption_chain_out_of_order_or_not_bound",
+        : terminalOk
+          ? "persisted_operation_does_not_confirm_late_receipt"
+          : "interruption_chain_out_of_order_or_not_bound",
     // Each link needs the one before it, so the first false row is the break.
     subchecks: [
       { name: "operation_accepted", passed: acceptedOk },
       { name: "caller_interrupted", passed: interruptedOk },
       { name: "output_fenced", passed: fencedOk },
+      ...(requirePersistedOperation
+        ? [
+            {
+              name: "operation_open_after_fence",
+              passed: openOk,
+              ...(openRead && {
+                last_event_sequence: openRead.last_event_sequence,
+              }),
+            },
+          ]
+        : []),
       { name: "terminal_receipt_observed", passed: terminalOk },
+      ...(requirePersistedOperation
+        ? [
+            {
+              name: "terminal_receipt_persisted_once",
+              passed: persistedOk,
+              ...(finalRead?.result_event_sequence !== undefined && {
+                result_event_sequence: finalRead.result_event_sequence,
+              }),
+            },
+          ]
+        : []),
     ],
     evidence_refs: [`timeline.json#${caseId}`],
     observed_events_count: caseEvents.length,
@@ -1863,7 +1930,7 @@ function evaluateLateTerminalReceipt(caseId, caseEvents, apiObservations) {
  *   each sent once. Missing two same-turn calls -> not_run.
  * - VA-R05: Requires a genuine API pending operation, then caller barge-in, then
  *   output_fenced, then that operation's first final receipt, all bound to one
- *   session (evaluateLateTerminalReceipt).
+ *   session (evaluateLateTerminalReceipt), and the database agreeing with it.
  *   Missing pending fixture/readback -> not_run.
  * - VA-R06: Requires provider disconnect on isolated receipt+expired-proposal
  *   session and formal runtime self-recovery (generation+1, snapshot_loaded,
@@ -1888,6 +1955,9 @@ export function evaluateAllCases({
   negativeConfigCheck = null,
   fixtureStatus = {},
   mediaAttachStages = {},
+  // job-runner.mjs, the only caller that produces a report, always sets this.
+  // It is off for callers that have no database to read.
+  requirePersistedOperation = false,
 }) {
   const selectedSet = new Set(selectedCases);
   const results = {};
@@ -2019,6 +2089,7 @@ export function evaluateAllCases({
         caseId,
         caseEvents,
         apiObservations,
+        requirePersistedOperation,
       );
       continue;
     }

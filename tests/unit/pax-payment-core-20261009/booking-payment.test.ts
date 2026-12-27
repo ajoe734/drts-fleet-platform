@@ -103,6 +103,54 @@ describe("actual booking payment transaction boundary", () => {
     expect(f.published).toHaveLength(1);
   });
 
+  it("refuses provider-mismatched and unconfigured-provider bookings before writing or publishing", async () => {
+    const f = createProductionBookingFixture();
+    f.paymentPrerequisites.activeMethodRows = [];
+    vi.stubEnv("PSP_PROVIDER", "ecpay");
+    await expect(f.service.createRide(OWNER, f.command)).rejects.toMatchObject({
+      status: 404,
+      code: "not_found",
+    });
+    const lookup = f.calls.find((c) =>
+      c.sql.includes("FROM passenger.psp_tokens"),
+    );
+    expect(lookup?.sql).toContain("AND provider=$4");
+    expect(lookup?.values).toEqual([PAYMENT_METHOD_ID, OWNER, false, "ecpay"]);
+    expect(f.calls.some((c) => c.sql.startsWith("INSERT"))).toBe(false);
+    expect(f.published).toEqual([]);
+    expect(f.release).toEqual([true]);
+
+    const fDisabled = createProductionBookingFixture();
+    const disabledRepo = new PassengerBookingRepository(fDisabled.database, {
+      provider: {
+        name: "unconfigured",
+        available: false,
+        bind: vi.fn(),
+        capture: vi.fn(),
+        readCapture: vi.fn(),
+        refund: vi.fn(),
+        readRefund: vi.fn(),
+      },
+      cipher: null,
+    });
+    const persist = vi.fn(async () => {});
+    await expect(
+      disabledRepo.commitBooking(
+        OWNER,
+        "55555555-5555-4555-8555-555555555555",
+        "22222222-2222-4222-8222-222222222222",
+        new Date(NOW).toISOString(),
+        PAYMENT_METHOD_ID,
+        persist,
+      ),
+    ).rejects.toMatchObject({ status: 404, code: "not_found" });
+    expect(persist).not.toHaveBeenCalled();
+    expect(
+      fDisabled.calls.some((c) => c.sql.includes("FROM passenger.psp_tokens")),
+    ).toBe(false);
+    expect(fDisabled.release).toEqual([true]);
+  });
+
   it("minimal selected repository probe refuses debt before its real persist callback", async () => {
     const client = {
       query: vi.fn(async (sql: string) => ({
