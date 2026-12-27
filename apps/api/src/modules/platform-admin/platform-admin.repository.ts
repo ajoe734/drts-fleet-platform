@@ -107,6 +107,33 @@ export class PlatformAdminRepository {
     );
   }
 
+  // One statement gives the list and the publication the same PG snapshot.
+  // A source may go live without any change to its previously issued placards.
+  async readPlacardSnapshot() {
+    const { rows } = await this.databaseService!.query<
+      JsonRecordRow & { published_version_id: string | null }
+    >(
+      `SELECT p.record, live.published_version_id
+       FROM (
+         SELECT CASE WHEN count(*) = 1 THEN min(version_id) END AS published_version_id
+         FROM admin.phase1_public_info_versions WHERE status = 'published'
+       ) live
+       LEFT JOIN admin.phase1_placard_versions p ON true
+       ORDER BY p.updated_at DESC, p.created_at DESC, p.placard_version_id`,
+    );
+    return {
+      publishedPublicInfoVersionId: rows[0]?.published_version_id ?? null,
+      items: rows
+        .filter((row) => row.record !== null)
+        .map((row) =>
+          this.parseRecord<PlacardVersionRecord>(
+            row.record,
+            "admin.phase1_placard_versions",
+          ),
+        ),
+    };
+  }
+
   async loadState(
     scope: "all" | "switchboard" = "all",
   ): Promise<PlatformAdminState> {

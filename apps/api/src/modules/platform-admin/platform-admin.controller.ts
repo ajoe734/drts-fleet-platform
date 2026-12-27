@@ -115,9 +115,7 @@ export class PlatformAdminController {
   @Get("placards")
   async listPlacardVersions(@Headers("x-request-id") requestId?: string) {
     return toApiSuccessEnvelope(
-      {
-        items: await this.platformAdminService.listPlacardVersions(),
-      },
+      await this.platformAdminService.readPlacardSnapshot(),
       requestId,
     );
   }

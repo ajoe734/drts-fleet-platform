@@ -61,6 +61,14 @@ type ModalId = "create" | "publish" | "placard";
 
 type PublicInfoRow = PublicInfoVersionRecord & Record<string, unknown>;
 type PlacardRow = PlacardVersionRecord & Record<string, unknown>;
+type PlacardSnapshot = {
+  items: PlacardVersionRecord[];
+  publishedPublicInfoVersionId: string | null;
+};
+const EMPTY_PLACARD_SNAPSHOT: PlacardSnapshot = {
+  items: [],
+  publishedPublicInfoVersionId: null,
+};
 
 type PlacardFormState = {
   versionCode: string;
@@ -364,7 +372,10 @@ export default function SwitchboardPage() {
   const { locale, t } = useTranslation();
   const client = usePlatformAdminClient();
   const [publicInfo, setPublicInfo] = useState<PublicInfoVersionRecord[]>([]);
-  const [placards, setPlacards] = useState<PlacardVersionRecord[]>([]);
+  const [placardSnapshot, setPlacardSnapshot] = useState(
+    EMPTY_PLACARD_SNAPSHOT,
+  );
+  const { items: placards, publishedPublicInfoVersionId } = placardSnapshot;
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [receipt, setReceipt] = useState<string | null>(null);
@@ -591,17 +602,27 @@ export default function SwitchboardPage() {
     setLoading(true);
     setError(null);
     try {
-      // Verify the source *after* reading placards. A release between the
-      // two GETs can leave a missing match, but cannot revive a retired fare.
-      const placardVersions = await client.listPlacards();
+      // listPlacards() unwraps just the items. Keep the publication ID that
+      // was read with them so we can check it against the second GET.
+      const snapshot = await client.get<
+        PlacardSnapshot | PlacardVersionRecord[]
+      >("/api/platform-admin/placards");
       const publicInfoVersions = await client.listPublicInfo();
       if (sequence !== loadSequence.current) return;
       setPublicInfo(publicInfoVersions ?? []);
-      setPlacards(placardVersions ?? []);
+      setPlacardSnapshot(
+        Array.isArray(snapshot)
+          ? { items: snapshot, publishedPublicInfoVersionId: null }
+          : {
+              items: snapshot?.items ?? [],
+              publishedPublicInfoVersionId:
+                snapshot?.publishedPublicInfoVersionId ?? null,
+            },
+      );
     } catch (e: unknown) {
       if (sequence !== loadSequence.current) return;
       setPublicInfo([]);
-      setPlacards([]);
+      setPlacardSnapshot(EMPTY_PLACARD_SNAPSHOT);
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       if (sequence === loadSequence.current) setLoading(false);
@@ -634,8 +655,13 @@ export default function SwitchboardPage() {
   );
 
   const livePlacard = useMemo(
-    () => getPreferredLivePlacard(placards, publicInfoById),
-    [placards, publicInfoById],
+    () =>
+      getPreferredLivePlacard(
+        placards,
+        publicInfoById,
+        publishedPublicInfoVersionId,
+      ),
+    [placards, publicInfoById, publishedPublicInfoVersionId],
   );
 
   const livePlacardSource = livePlacard

@@ -867,12 +867,30 @@ export class PlatformAdminService implements OnModuleInit {
   }
 
   async listPlacardVersions() {
-    const versions = this.platformAdminRepository?.isEnabled?.()
-      ? await this.platformAdminRepository.listPlacardVersionRecords()
-      : this.placardVersions;
-    return Promise.all(
-      versions.map((placard) => this.clonePlacardVersion(placard)),
+    return (await this.readPlacardSnapshot()).items;
+  }
+
+  async readPlacardSnapshot() {
+    const snapshot = this.platformAdminRepository?.isEnabled?.()
+      ? await this.platformAdminRepository.readPlacardSnapshot()
+      : this.localPlacardSnapshot();
+    return {
+      publishedPublicInfoVersionId: snapshot.publishedPublicInfoVersionId,
+      items: await Promise.all(
+        snapshot.items.map((placard) => this.clonePlacardVersion(placard)),
+      ),
+    };
+  }
+
+  private localPlacardSnapshot() {
+    const published = this.publicInfoVersions.filter(
+      (version) => version.status === "published",
     );
+    return {
+      publishedPublicInfoVersionId:
+        published.length === 1 ? published[0]!.versionId : null,
+      items: this.placardVersions,
+    };
   }
 
   async getPlacardVersion(

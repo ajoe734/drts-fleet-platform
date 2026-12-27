@@ -134,6 +134,22 @@ export class PublicInfoSqlWire {
         : [...rows.values()];
       return { rows: selected.map((row) => ({ record: clone(row) })) };
     }
+    if (text.startsWith("SELECT p.record, live.published_version_id")) {
+      const published = [...rows.values()].filter(
+        (row) => row.status === "published",
+      );
+      const published_version_id =
+        published.length === 1 ? published[0]!.versionId : null;
+      const papers = [...this.placards.values()].reverse();
+      return {
+        rows: papers.length
+          ? papers.map((record) => ({
+              record: { ...record },
+              published_version_id,
+            }))
+          : [{ record: null, published_version_id }],
+      };
+    }
     if (text.startsWith("SELECT record FROM admin.phase1_placard_versions")) {
       const selected = [...this.placards.values()].filter(
         (row) => !values.length || row.placardVersionId === values[0],
