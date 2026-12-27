@@ -4,71 +4,90 @@ import { VoiceCapabilityService } from "../../../../apps/api/src/common/auth";
 import { VoiceBookingRepository } from "../../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import { VoiceLineScopeService } from "../../../../apps/api/src/modules/voice-booking/voice-line-scope.service";
 import { VoicePbxAdmissionService } from "../../../../apps/api/src/modules/voice-booking/voice-pbx-admission.service";
+import { VoiceHandoffQueueRepository } from "../../../../apps/api/src/modules/callcenter/voice-handoff-queue.repository";
+import { VoiceHandoffQueueService } from "../../../../apps/api/src/modules/callcenter/voice-handoff-queue.service";
+import { VoiceCommandRunnerService } from "../../../../apps/api/src/modules/voice-booking/voice-command-runner.service";
+import { VoiceHandoffService } from "../../../../apps/api/src/modules/voice-booking/voice-handoff.service";
+import { VoiceSessionRepository } from "../../../../apps/api/src/modules/voice-booking/voice-session.repository";
+import { VoiceSessionService } from "../../../../apps/api/src/modules/voice-booking/voice-session.service";
+import { VoiceToolGatewayService } from "../../../../apps/api/src/modules/voice-booking/voice-tool-gateway.service";
 import { effects } from "../provider/full-booking/database";
 import { verifyBooking } from "./booking-probe";
-import { withVoiceAudioDatabase } from "./postgres-run";
+import {
+  withVoiceAudioDatabase,
+  type VoiceAudioDatabaseRun,
+} from "./postgres-run";
 import { seedVoiceAudioRun } from "./run-fixture";
 // @ts-expect-error -- untyped ESM harness module
-import { readConcurrentCall } from "./concurrent-calls.mjs";
+import * as batchChecks from "./concurrent-calls.mjs";
+const { readConcurrentCall, reconcileLocalBatch } = batchChecks;
 const hash = (v: string) => createHash("sha256").update(v).digest("hex");
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
 });
+async function admit(run: VoiceAudioDatabaseRun) {
+  const db = run.database;
+  const fixture = await seedVoiceAudioRun(run);
+  const snapshot = () =>
+    db.withTransaction(async (tx) => {
+      await tx.query(
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+      );
+      return readConcurrentCall(tx, effects);
+    });
+  await expect(snapshot()).rejects.toThrow("not_single_linked_session");
+  vi.stubEnv("VOICE_PBX_ROUTE_PROFILE_ID", fixture.routeProfileId);
+  vi.stubEnv(
+    "VOICE_PBX_ROUTE_PROFILE_VERSION",
+    String(fixture.routeProfileVersion),
+  );
+  vi.stubEnv(
+    "JWT_KEY_RING_JSON",
+    JSON.stringify([
+      {
+        kid: "local-concurrency",
+        status: "active",
+        algorithm: "HS256",
+        privateKey: randomBytes(32).toString("hex"),
+      },
+    ]),
+  );
+  const voice = new VoiceBookingRepository(db);
+  const providerCallId = "concurrent-test-" + randomUUID();
+  const admission = await new VoicePbxAdmissionService(
+    new VoiceLineScopeService(voice),
+    voice,
+    new VoiceCapabilityService(),
+  ).admitCall(
+    {
+      authMode: "bootstrap_headers",
+      actorType: "system",
+      realm: "system",
+      actorId: fixture.providerAccountId,
+      principalId: fixture.providerAccountId,
+      tenantId: null,
+      roleFamilies: [],
+      roles: [],
+      scopes: ["voice:capability:issue"],
+      requestId: null,
+    },
+    {
+      providerAccountId: fixture.providerAccountId,
+      dnis: fixture.dnis,
+      providerCallId,
+    },
+  );
+
+  return { db, fixture, admission, snapshot, providerCallId };
+}
+
 it.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
   "joins a single committed booking in a read-only snapshot and rejects a cross-call recording even with the same totals",
   async () => {
     await withVoiceAudioDatabase(process.env, async (run) => {
-      const db = run.database;
-      const fixture = await seedVoiceAudioRun(run);
-      const snapshot = () =>
-        db.withTransaction(async (tx) => {
-          await tx.query(
-            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
-          );
-          return readConcurrentCall(tx, effects);
-        });
-      await expect(snapshot()).rejects.toThrow("not_single_linked_session");
-      vi.stubEnv("VOICE_PBX_ROUTE_PROFILE_ID", fixture.routeProfileId);
-      vi.stubEnv(
-        "VOICE_PBX_ROUTE_PROFILE_VERSION",
-        String(fixture.routeProfileVersion),
-      );
-      vi.stubEnv(
-        "JWT_KEY_RING_JSON",
-        JSON.stringify([
-          {
-            kid: "local-concurrency",
-            status: "active",
-            algorithm: "HS256",
-            privateKey: randomBytes(32).toString("hex"),
-          },
-        ]),
-      );
-      const voice = new VoiceBookingRepository(db);
-      const providerCallId = "concurrent-test-" + randomUUID();
-      const admission = await new VoicePbxAdmissionService(
-        new VoiceLineScopeService(voice),
-        voice,
-        new VoiceCapabilityService(),
-      ).admitCall(
-        {
-          authMode: "bootstrap_headers",
-          actorType: "system",
-          realm: "system",
-          actorId: fixture.providerAccountId,
-          principalId: fixture.providerAccountId,
-          tenantId: null,
-          roleFamilies: [],
-          roles: [],
-          scopes: ["voice:capability:issue"],
-          requestId: null,
-        },
-        {
-          providerAccountId: fixture.providerAccountId,
-          dnis: fixture.dnis,
-          providerCallId,
-        },
-      );
+      const { db, fixture, admission, snapshot, providerCallId } =
+        await admit(run);
       await verifyBooking(run, fixture, admission);
       const { rows } = await db.query<{
         call_id: string;
@@ -90,6 +109,7 @@ it.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
         orderIdSha256: hash(identity.order_id),
         dispatchJobIdSha256: hash(identity.dispatch_job_id),
         recordingIdSha256: hash("recording-" + identity.call_id),
+        closed: true,
         callEnds: 1,
         // verifyBooking uses a pre-booking recorder job AND a separate close job.
         // It cannot be used as a successful single-recorder SIP observation.
@@ -169,4 +189,348 @@ it.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
     });
   },
   240000,
+);
+
+// Only the non-database inputs are synthetic. These are not SIP observations,
+// signed receipts, a concurrency measurement or a hosted acceptance record.
+type Observation = {
+  databaseNameSha256: string;
+  databaseOidSha256: string;
+  callIdSha256: string;
+  voiceSessionIdSha256: string;
+  providerCallIdSha256: string;
+  orderIdSha256: string | null;
+  dispatchJobIdSha256: string | null;
+  recordingIdSha256: string;
+};
+
+function reconcilePair(consent: Observation, refusal: Observation) {
+  const candidateSha = "a".repeat(40),
+    batchId = "local-postgres",
+    clockId = "one-host";
+  const rows = [consent, refusal].map((db, i) => {
+    const n = Number(i === 0),
+      outcome = n ? "consent" : "refusal";
+    const h = (kind: string) => hash(kind + i);
+    const callId = "pg-" + i;
+    const binding = {
+      candidateSha,
+      schemaVersion: 1,
+      runIdSha256: h("run"),
+      databaseNameSha256: db.databaseNameSha256,
+      databaseOidSha256: db.databaseOidSha256,
+      callBindingSha256: hash(callId),
+      allowlistSha256: h("list"),
+      savedAtDbEpochUs: "123456789000",
+      anomalies: {
+        missingOrderScope: 0,
+        conflictingOrderFields: 0,
+        duplicateOrderIds: 0,
+        orphanJobs: 0,
+        conflictingJobFields: 0,
+        duplicateJobIds: 0,
+        orphanAssignments: 0,
+        missingAssignmentScope: 0,
+        missingAssignmentDriver: 0,
+        missingAssignmentVehicle: 0,
+        conflictingAssignmentFields: 0,
+        duplicateAssignmentIds: 0,
+        duplicateAssignmentTaskLinks: 0,
+        orphanTasks: 0,
+        missingTaskScope: 0,
+        missingTaskDriver: 0,
+        missingTaskVehicle: 0,
+        conflictingTaskFields: 0,
+        duplicateTaskIds: 0,
+        duplicateTaskAssignmentLinks: 0,
+        inactiveScopes: 0,
+        duplicateScopeIds: 0,
+        conflictingDriverRows: 0,
+        duplicateDriverIds: 0,
+        conflictingVehicleRows: 0,
+        duplicateVehicleIds: 0,
+        unlinkedOrderRows: 0,
+        unlinkedJobRows: 0,
+        unlinkedAssignmentRows: 0,
+        unlinkedTaskRows: 0,
+      },
+    };
+    const seed = {
+      scopeIdSha256: h("scope"),
+      driverIdSha256: h("driver"),
+      vehicleIdSha256: h("vehicle"),
+    };
+    const ids = {
+      callIdSha256: db.callIdSha256,
+      voiceSessionIdSha256: db.voiceSessionIdSha256,
+      providerCallIdSha256: db.providerCallIdSha256,
+      orderIdSha256: db.orderIdSha256,
+      dispatchJobIdSha256: db.dispatchJobIdSha256,
+    };
+    const control = (name: string, k: number) => {
+      const x: Record<string, number> = {
+        orders: k,
+        jobs: k,
+        assignments: k,
+        tasks: k,
+      };
+      for (const kind of ["Scope", "Driver", "Vehicle"]) {
+        const other = Number(name === "swap" + kind || name === "swapAll");
+        x["outside" + kind] = (kind === "Scope" ? 4 : 2) * other * k;
+        x["other" + kind + "s"] = other;
+      }
+      return x;
+    };
+    const counts = (sessions: number, k: number) => ({
+      ...control("own", k),
+      sessions,
+      crmCallSessions: sessions,
+      totalScopes: 1,
+      totalDrivers: 1,
+      totalVehicles: 1,
+    });
+
+    return {
+      plan: { ...seed, ...binding, outcome },
+      input: {
+        batchId,
+        clockId,
+        db,
+        pre: { ...binding, ...seed, phase: "precall", counts: counts(0, 0) },
+        post: {
+          ...binding,
+          ...ids,
+          phase: "postcall",
+          counts: counts(1, n),
+          passed: true,
+          sessionMatched: true,
+          callEnded: true,
+          controlsVerified: true,
+          reasons: [],
+          expectedOutcome: outcome,
+          dispatchAcceptanceEligible: Boolean(n),
+          verdict: n
+            ? "verified_dispatch_isolated"
+            : "verified_refusal_no_dispatch",
+          savedBeforeSession: true,
+          sessionCreatedAtEpochUs: "123456789001",
+          controls: Object.fromEntries(
+            ["own", "swapScope", "swapDriver", "swapVehicle", "swapAll"].map(
+              (key) => [key, control(key, n)],
+            ),
+          ),
+        },
+        caller: [
+          { type: "calling", at_us: 90 + i, call_id: callId },
+          { type: "answered", status: 200, at_us: 100 + i * 10 },
+          { type: "ended", status: 200, at_us: 150 + i * 10 },
+        ],
+        observed: {
+          ...ids,
+          callBindingSha256: binding.callBindingSha256,
+          decision: outcome,
+          recordingIdSha256: db.recordingIdSha256,
+          recordingVerified: true,
+        },
+        cleanup: {
+          channels: 0,
+          calls: 0,
+          bridges: 0,
+          listeners: 0,
+          testDatabases: 0,
+        },
+      },
+    };
+  });
+  return reconcileLocalBatch(
+    {
+      candidateSha,
+      batchId,
+      clockId,
+      multiplier: 1,
+      calls: rows.map((r) => r.plan),
+    },
+    rows.map((r) => r.input),
+  );
+}
+
+async function ordinaryHangup(run: VoiceAudioDatabaseRun, consent: boolean) {
+  const { db, fixture, admission, snapshot } = await admit(run);
+  const sessions = new VoiceSessionRepository(db);
+  const service = new VoiceSessionService(sessions);
+  const session = await service.getSession(admission.sessionId);
+  const legId = admission.carrierLegId;
+  if (!legId) throw new Error("Missing carrier");
+  const boundary = new Error("At decision boundary");
+  // The D1 probe normally enqueues a synthetic prerequisite under the call ID,
+  // then closes explicitly and creates a second recording job. Pass the one
+  // prerequisite through the real runner under the session's canonical key.
+  const enqueue = VoiceCommandRunnerService.prototype.enqueueWorkItem;
+  const execute = VoiceToolGatewayService.prototype.executeToolCall;
+  const prerequisites: VoiceCommandRunnerService[] = [];
+  try {
+    vi.spyOn(
+      VoiceCommandRunnerService.prototype,
+      "enqueueWorkItem",
+    ).mockImplementation(function (this: VoiceCommandRunnerService, tx, item) {
+      if (item.workType === "finalize_recording") {
+        expect(item.voiceSessionId).toBe(admission.sessionId);
+        expect(item.dedupeKey).toBe("finalize_recording:ai:" + session.callId);
+        prerequisites.push(this);
+        return enqueue.call(this, tx, {
+          ...item,
+          dedupeKey: "finalize_recording:ai:" + admission.sessionId,
+        });
+      }
+      return enqueue.call(this, tx, item);
+    });
+    {
+      // Stop at the committed decision before verifyBooking's readback checks
+      // its own call-ID key and runs the separate explicit session closure.
+      // Change only the caller's armed decision. All gateway checks, writes and
+      // readback run against the real database, including the unarmed response.
+      vi.spyOn(
+        VoiceToolGatewayService.prototype,
+        "executeToolCall",
+      ).mockImplementation(async function (this: VoiceToolGatewayService, raw) {
+        const input = raw as {
+          toolCall: { name: string; args: Record<string, unknown> };
+          trustedContext: { confirmationUtterance?: unknown };
+        };
+        if (
+          input.toolCall.name !== "respond_to_confirmation" ||
+          !input.trustedContext.confirmationUtterance
+        )
+          return execute.call(this, raw);
+        const reply = await execute.call(
+          this,
+          consent
+            ? raw
+            : {
+                ...input,
+                toolCall: {
+                  ...input.toolCall,
+                  args: { ...input.toolCall.args, decision: "reject" },
+                },
+              },
+        );
+        expect(reply).toMatchObject({
+          outcome: "ok",
+          data: consent
+            ? {
+                effect: "create_booking",
+                booking_ref: expect.any(String),
+                receipt_status: "succeeded",
+              }
+            : { decision_status: "rejected" },
+        });
+        throw boundary;
+      });
+    }
+    await verifyBooking(run, fixture, admission).then(
+      () => {
+        throw new Error("Missing armed decision");
+      },
+      (error) => {
+        if (error !== boundary) throw error;
+      },
+    );
+  } finally {
+    vi.restoreAllMocks();
+  }
+  expect(prerequisites).toHaveLength(1);
+  if (consent) {
+    const dispatch = await prerequisites[0]!.runOnce({
+      supportedTypes: ["request_dispatch"],
+    });
+    expect(dispatch).toMatchObject({
+      success: true,
+      result: {
+        status: "offered",
+        driverId: fixture.driverId,
+        vehicleId: fixture.vehicleId,
+      },
+    });
+  } else {
+    const rejected = await db.query(
+      "SELECT state,decision FROM voice.confirmation WHERE state='invalidated' AND decision='reject'",
+    );
+    expect(rejected.rows).toHaveLength(1);
+  }
+  const current = await service.getSession(admission.sessionId);
+  const before = await snapshot();
+  expect(before).toMatchObject({
+    carrierEnded: false,
+    closed: false,
+    callEnds: 0,
+    recordingJobs: 1,
+    recordingBound: true,
+    finalizations: 1,
+  });
+  const handoff = new VoiceHandoffService(
+    sessions,
+    service,
+    new VoiceBookingRepository(db),
+    new VoiceHandoffQueueService(new VoiceHandoffQueueRepository(db)),
+  );
+  const end = await handoff.closePbxHandoffCarrier({
+    voiceSessionId: admission.sessionId,
+    resourceScopeId: fixture.scopeId,
+    routeProfileVersion: fixture.routeProfileVersion,
+    leaseEpoch: current.leaseEpoch,
+    carrierChannelId: current.providerCallId,
+    carrierLegId: legId,
+    occurredAt: new Date().toISOString(),
+  });
+  expect(end.sessionClosed).toBe(false);
+  const after = await snapshot();
+  expect(after).toMatchObject({
+    carrierEnded: true,
+    closed: false,
+    callEnds: 0,
+    recordingJobs: 1,
+    recordingBound: true,
+    finalizations: 1,
+  });
+  expect(Object.values(after.effects)).toEqual(Array(7).fill(Number(consent)));
+  await db.query(
+    "UPDATE voice.session SET dialog_state='closed' WHERE voice_session_id=$1",
+    [admission.sessionId],
+  );
+  const partial = await snapshot();
+  expect(partial.closed).toBeNull();
+  return { before, after, partial };
+}
+
+it.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
+  "reconciles actual single-recording consent and refusal snapshots after ordinary carrier end",
+  async () => {
+    const yes = await withVoiceAudioDatabase(process.env, (run) =>
+      ordinaryHangup(run, true),
+    );
+    const no = await withVoiceAudioDatabase(process.env, (run) =>
+      ordinaryHangup(run, false),
+    );
+    const report = reconcilePair(yes.after, no.after);
+    expect(report).toMatchObject({
+      consent: 1,
+      refusal: 1,
+      target: 2,
+      livePasses: 0,
+    });
+    expect(Object.values(report.totals)).toEqual(Array(7).fill(1));
+    expect(() => reconcilePair(yes.before, no.after)).toThrow(
+      "inbound_carrier_not_ended",
+    );
+    expect(() => reconcilePair(yes.after, no.before)).toThrow(
+      "inbound_carrier_not_ended",
+    );
+    expect(() => reconcilePair(yes.partial, no.after)).toThrow(
+      "recording_mismatch",
+    );
+    expect(() => reconcilePair(yes.after, no.partial)).toThrow(
+      "recording_mismatch",
+    );
+  },
+  480000,
 );

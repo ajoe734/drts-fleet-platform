@@ -256,10 +256,10 @@ export function reconcileLocalBatch(plan, observations) {
     check(
       db.recordingIdSha256 === observed.recordingIdSha256 &&
         db.recordingBound === true &&
-        db.closed === true &&
+        typeof db.closed === "boolean" &&
         db.finalizations === 1 &&
         db.recordingJobs === 1 &&
-        db.callEnds === 1 &&
+        db.callEnds === (db.closed ? 1 : 0) &&
         observed.recordingVerified === true,
       "recording_mismatch",
     );
@@ -315,11 +315,14 @@ export async function readConcurrentCall(tx, readEffects) {
     )=1 FROM voice.call_leg leg WHERE leg.leg_role='inbound_carrier') AS carrier_ended,
    c.record->>'recordingId' AS recording_id,
    c.record->>'recordingState'='bound' AND s.recording_state='finalized'
-     AND NULLIF(c.record->>'recordingEvidenceRef','') IS NOT NULL AS bound,
-   s.dialog_state='closed' AND s.media_state='ended' AND s.conversation_mode='closed'
-     AND c.status='closed' AND c.record->>'status'='closed'
-     AND (c.record->>'voiceSessionId')=s.voice_session_id::text
-     AND c.record->>'endedAt' IS NOT NULL AS closed,
+     AND NULLIF(c.record->>'recordingEvidenceRef','') IS NOT NULL
+     AND c.status IN ('active','closed') AND c.record->>'status'=c.status
+     AND c.record->>'voiceSessionId'=s.voice_session_id::text AS bound,
+   -- Ordinary carrier hangup permits an open session for a racing handoff.
+   -- Inconsistent dialog and media states are neither open nor closed.
+   CASE WHEN s.dialog_state='closed' AND s.media_state='ended' THEN true
+        WHEN s.dialog_state<>'closed' AND s.media_state<>'ended' THEN false
+        ELSE NULL END AS closed,
    (SELECT count(*)::int FROM voice.session_event e WHERE e.voice_session_id=s.voice_session_id AND e.event_type='call.ended') AS ends,
    (SELECT count(*)::int FROM voice.work_item w WHERE w.voice_session_id=s.voice_session_id AND w.work_type='finalize_recording' AND w.status='completed'
       AND w.dedupe_key='finalize_recording:ai:'||s.voice_session_id::text) AS finalized,

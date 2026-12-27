@@ -173,6 +173,50 @@ for (const size of [2, 3])
       assert.equal(report.livePasses, 0);
     },
   );
+test("ordinary hangup accepts an open session with no call.ended and a complete bound recording", () => {
+  const [plan, calls] = example(2);
+  for (const entry of calls)
+    Object.assign(entry.db, { closed: false, callEnds: 0 });
+  const actual = reconcileLocalBatch(plan, calls);
+  assert.equal(actual.consent, 1);
+  assert.equal(actual.refusal, 1);
+  assert.equal(actual.livePasses, 0);
+});
+for (const [reason, invalid] of [
+  [
+    "open session but the carrier is still up",
+    { closed: false, callEnds: 0, carrierEnded: false },
+  ],
+  ["half-closed session", { closed: null, callEnds: 0 }],
+  ["closed session missing call.ended", { closed: true, callEnds: 0 }],
+  ["open session with call.ended", { closed: false, callEnds: 1 }],
+  ["duplicate call.ended", { closed: true, callEnds: 2 }],
+  [
+    "unbound recording on ordinary hangup",
+    { closed: false, callEnds: 0, recordingBound: false },
+  ],
+  [
+    "missing recording finalization",
+    { closed: false, callEnds: 0, finalizations: 0 },
+  ],
+  [
+    "extra recording job on ordinary hangup",
+    { closed: false, callEnds: 0, recordingJobs: 2 },
+  ],
+]) {
+  test("rejects " + reason, () => {
+    for (let index = 0; index < 2; index++) {
+      const [plan, calls] = example(2);
+      Object.assign(calls[index].db, invalid);
+      assert.throws(() => reconcileLocalBatch(plan, calls), {
+        message:
+          invalid.carrierEnded === false
+            ? "inbound_carrier_not_ended"
+            : "recording_mismatch",
+      });
+    }
+  });
+}
 const failures = {
   touching: "no_common_answer_window",
   sequential: "no_common_answer_window",
