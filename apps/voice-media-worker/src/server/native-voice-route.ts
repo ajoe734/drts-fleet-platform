@@ -333,11 +333,9 @@ function splitOutboundAudioForWireAccounting(
     pieces.push(chunk.subarray(0, toComplete));
     offset = toComplete;
   }
-  const remaining = chunk.byteLength - offset;
-  const whole = remaining - (remaining % frameSize);
-  if (whole > 0) {
-    pieces.push(chunk.subarray(offset, offset + whole));
-    offset += whole;
+  while (chunk.byteLength - offset >= frameSize) {
+    pieces.push(chunk.subarray(offset, offset + frameSize));
+    offset += frameSize;
   }
   if (offset < chunk.byteLength) {
     pieces.push(chunk.subarray(offset));
@@ -1018,12 +1016,18 @@ export class NativeVoiceCallRoute {
   // The readback players report their own transmissions. Ordinary responses
   // go through this sink, including queued frames drained after response.done.
   // Capture their identity on admission and audio only at wire settlement.
+  private discardRejectedWrite = false;
+
   private readonly writePbxAudio: VoiceMediaOutputSink["write"] = (
     chunk,
     access,
     onTransmitted,
     onDiscarded,
   ) => {
+    if (this.discardRejectedWrite) {
+      onDiscarded?.();
+      return "queued";
+    }
     const connection = this.toolConnection.signal;
     const readback = this.completedReadback;
     const responseId = this.activeResponseId;
@@ -2196,6 +2200,25 @@ export class NativeVoiceCallRoute {
             for (let j = i; j < pieces.length; j++) pieceReleases[j]?.();
             if (question?.responseId === event.responseId)
               this.repeatedQuestion = undefined;
+            let remainingBytes = 0;
+            for (let j = i + 1; j < pieces.length; j++) {
+              remainingBytes += pieces[j]!.length;
+            }
+            if (remainingBytes > 0) {
+              const remainingDurationMs =
+                (remainingBytes / this.options.outputSampleRateHz) * 1_000;
+              this.discardRejectedWrite = true;
+              try {
+                this.fence.writeEncoded(
+                  access,
+                  event.responseId,
+                  new Uint8Array(0),
+                  remainingDurationMs,
+                );
+              } finally {
+                this.discardRejectedWrite = false;
+              }
+            }
             break;
           }
         }

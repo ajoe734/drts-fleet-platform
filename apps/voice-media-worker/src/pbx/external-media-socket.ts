@@ -36,6 +36,11 @@ export interface ExternalMediaSocketCallbacks {
    * `onReady`. */
   onInboundAudio?: (sessionId: string, chunk: Uint8Array) => void;
   onClosed?: (reason: string) => void;
+  /** Optional authoritative binding check (e.g. `StasisCallController.isMediaConnectionCurrent`).
+   * When present and returning `false`, this socket is permanently invalidated for sending,
+   * draining, tail padding, playout, and playback-boundary completion without closing the
+   * transport or sending `HANGUP` (preserving `StasisEnd` archival). */
+  isConnectionCurrent?: () => boolean;
 }
 
 /** Bounded backpressure queue for outbound audio while Asterisk's own
@@ -98,6 +103,7 @@ export class ExternalMediaSocket {
    * chunk-identity bookkeeping of its own. */
   private readonly queue: QueuedAudio[] = [];
   private closed = false;
+  private invalidated = false;
   private detached = false;
   private optimalFrameSize: number | undefined;
   private playbackGeneration = 0;
@@ -172,6 +178,28 @@ export class ExternalMediaSocket {
     this.callbacks.onClosed?.(reason);
   }
 
+  ensureConnectionCurrent(): boolean {
+    if (this.closed || this.invalidated) return false;
+    if (
+      this.callbacks.isConnectionCurrent &&
+      !this.callbacks.isConnectionCurrent()
+    ) {
+      this.invalidateConnection();
+      return false;
+    }
+    return true;
+  }
+
+  private invalidateConnection(): void {
+    this.invalidated = true;
+    this.stopPairedPlayout();
+    delete this.resumablePlayout;
+    this.discardCarry();
+    this.invalidatePlaybackBoundary();
+    const discarded = this.queue.splice(0, this.queue.length);
+    for (const entry of discarded) settle(entry, false);
+  }
+
   private handleMessage(event: PbxWebSocketEvent): void {
     if (this.closed) return;
     const data = event.data;
@@ -180,10 +208,9 @@ export class ExternalMediaSocket {
       this.handleTextFrame(data);
       return;
     }
-    if (!this.ready || !this.sessionId) {
+    if (!this.ready || !this.sessionId || !this.ensureConnectionCurrent()) {
       // Binary audio arriving before this leg's own MEDIA_START is
-      // confirmed is never forwarded -- there is no verified session to
-      // attribute it to yet.
+      // confirmed (or after the bound leg ended) is never forwarded.
       return;
     }
     const chunk =
@@ -192,6 +219,7 @@ export class ExternalMediaSocket {
   }
 
   private handleTextFrame(text: string): void {
+    if (!this.ensureConnectionCurrent()) return;
     const result: ExternalMediaTextFrameResult =
       this.controller.handleExternalMediaTextFrame(this.connectionId, text);
     switch (result.kind) {
@@ -199,10 +227,13 @@ export class ExternalMediaSocket {
         this.ready = true;
         this.sessionId = result.sessionId;
         this.optimalFrameSize = result.optimalFrameSize;
+        if (!this.ensureConnectionCurrent()) return;
         this.callbacks.onReady?.(result.sessionId);
+        if (!this.ensureConnectionCurrent()) return;
         this.flushQueue();
         return;
       case "xoff":
+        if (!this.ensureConnectionCurrent()) return;
         this.paused = true;
         if (this.playout) this.playout.onlyClockFrames = false;
         // The PBX sends this before it starts ignoring audio, and on the same
@@ -211,6 +242,7 @@ export class ExternalMediaSocket {
         if (this.playbackCapture) this.invalidatePlaybackBoundary();
         return;
       case "xon":
+        if (!this.ensureConnectionCurrent()) return;
         this.paused = false;
         this.flushQueue();
         this.refillPairedPlayout();
@@ -221,6 +253,7 @@ export class ExternalMediaSocket {
         if (!this.ready) this.close();
         return;
       case "media_buffering_completed":
+        if (!this.ensureConnectionCurrent()) return;
         if (
           this.sessionId === result.sessionId &&
           this.pendingBoundary?.markerId === result.markerId
@@ -267,7 +300,7 @@ export class ExternalMediaSocket {
     onTransmitted?: () => void,
     onDiscarded?: () => void,
   ): void | "queued" {
-    if (this.closed) {
+    if (!this.ensureConnectionCurrent()) {
       onDiscarded?.();
       return "queued";
     }
@@ -283,20 +316,54 @@ export class ExternalMediaSocket {
     };
     this.queue.push(entry);
     this.flushQueue();
-    while (this.queuedAudioFrames() > MAX_QUEUED_AUDIO_FRAMES) {
+    while (this.exceedsQueueLimit()) {
       this.invalidatePlaybackBoundary();
       if (this.ready && !this.paused) {
         // Only the readback limit held this audio. Giving up the readback
         // proof lifts the limit, so nothing is dropped here because of it.
         this.flushQueue();
       } else {
+        if (!this.frameCarry.byteLength && !this.queue.length) break;
         this.evictOldestQueuedAudio();
       }
     }
     if (!entry.sent) return "queued";
   }
 
-  private queuedAudioFrames(): number {
+  private exceedsQueueLimit(): boolean {
+    const size = this.optimalFrameSize;
+    const reframing = Boolean(size && this.playout && !this.playbackCapture);
+    if (reframing && size) {
+      return this.queuedCarrierBytes(size) > MAX_QUEUED_AUDIO_FRAMES * size;
+    }
+    if (size && size > 0) {
+      return (
+        this.queuedAudioEntryCount() > MAX_QUEUED_AUDIO_FRAMES ||
+        this.queuedCarrierBytes(size) > MAX_QUEUED_AUDIO_FRAMES * size
+      );
+    }
+    return this.queuedAudioEntryCount() > MAX_QUEUED_AUDIO_FRAMES;
+  }
+
+  private queuedCarrierBytes(size: number): number {
+    const reframing = Boolean(this.playout && !this.playbackCapture);
+    let total = 0;
+    let segBytes = this.frameCarry.byteLength;
+    for (const entry of this.queue) {
+      if (entry.segmentEnd) {
+        if (segBytes > 0) {
+          total += reframing ? Math.ceil(segBytes / size) * size : segBytes;
+          segBytes = 0;
+        }
+        continue;
+      }
+      segBytes += entry.chunk.byteLength;
+    }
+    total += segBytes;
+    return total;
+  }
+
+  private queuedAudioEntryCount(): number {
     let count = 0;
     for (const entry of this.queue) {
       if (!entry.segmentEnd) count++;
@@ -307,24 +374,41 @@ export class ExternalMediaSocket {
   private evictOldestQueuedAudio(): void {
     const size = this.optimalFrameSize;
     const reframing = Boolean(size && this.playout && !this.playbackCapture);
-    let evictedBytes = this.frameCarry.byteLength;
-    // Any carry is strictly older than queue[0]; discard it first so an older
-    // tail can never outlive an evicted younger entry or leak past a boundary.
-    if (evictedBytes) this.discardCarry();
+    if (this.frameCarry.byteLength > 0) {
+      let evictedBytes = this.frameCarry.byteLength;
+      this.discardCarry();
+      if (this.queue[0]?.segmentEnd) {
+        while (this.queue[0]?.segmentEnd) this.queue.shift();
+        return;
+      }
+      if (reframing && size && evictedBytes % size !== 0) {
+        while (this.queue.length > 0) {
+          const next = this.queue[0];
+          if (!next || next.segmentEnd) break;
+          const remainder = size - (evictedBytes % size);
+          if (next.chunk.byteLength > remainder) break;
+          this.queue.shift();
+          evictedBytes += next.chunk.byteLength;
+          settle(next, false);
+          if (evictedBytes % size === 0) break;
+        }
+      }
+      while (this.queue[0]?.segmentEnd) this.queue.shift();
+      return;
+    }
     // Dropping a leading boundary resets alignment for the following segment.
     while (this.queue[0]?.segmentEnd) {
       this.queue.shift();
-      evictedBytes = 0;
     }
     const evicted = this.queue.shift();
     if (!evicted) return;
-    evictedBytes += evicted.chunk.byteLength;
+    let evictedBytes = evicted.chunk.byteLength;
     settle(evicted, false);
     // On a reframing leg, if eviction removed part of a split frame, drop the
-    // remainder of that same partial frame (without crossing a segment boundary
-    // or evicting the newest entry) so surviving entries stay frame-aligned.
+    // remainder of that same partial frame (without crossing a segment boundary)
+    // so surviving entries stay frame-aligned.
     if (reframing && size && evictedBytes % size !== 0) {
-      while (this.queue.length > 1) {
+      while (this.queue.length > 0) {
         const next = this.queue[0];
         if (!next || next.segmentEnd) break;
         const remainder = size - (evictedBytes % size);
@@ -356,6 +440,7 @@ export class ExternalMediaSocket {
    * flush from one it could not verify.
    */
   flush(): void {
+    const current = this.ensureConnectionCurrent();
     const idle = this.playout;
     const onlyIdle = idle?.onlyClockFrames && !this.paused &&
       !this.queue.length && !this.pendingBoundary && !this.playbackCapture?.sentAudio;
@@ -365,7 +450,7 @@ export class ExternalMediaSocket {
     // command below fails, so it goes before anything can throw.
     this.discardCarry();
     for (const entry of discarded) settle(entry, false);
-    if (this.closed) {
+    if (this.closed || !current) {
       throw new Error(
         "pbx_media_flush_failed: ExternalMediaSocket is already closed.",
       );
@@ -375,7 +460,7 @@ export class ExternalMediaSocket {
     // Even a silent application write requires another physical clear.
     if (onlyIdle && this.playout === idle && idle.onlyClockFrames && idle.current()) {
       this.refillPairedPlayout();
-      if (this.closed) throw new Error("pbx_media_flush_failed: paired playout closed");
+      if (this.closed || this.invalidated) throw new Error("pbx_media_flush_failed: paired playout closed");
       return;
     }
     if (idle) idle.onlyClockFrames = false;
@@ -386,13 +471,14 @@ export class ExternalMediaSocket {
     // A cleared queue can miss the next 20 ms bridge tick before our timer
     // runs, including when a caller barges in with no pending response.
     this.refillPairedPlayout();
-    if (this.closed) throw new Error("pbx_media_flush_failed: paired playout closed");
+    if (this.closed || this.invalidated) throw new Error("pbx_media_flush_failed: paired playout closed");
   }
 
   /** Keep the authorized, two-party softmix peer clocked between prompts.
    * Only the wire gets idle frames. They never mark a playback fence sent,
    * settle queued speech, stand in for received audio or write a recording. */
   startPairedPlayout(format: string, current: () => boolean): void {
+    if (!this.ensureConnectionCurrent()) return;
     this.resumablePlayout = { format, current };
     const size = this.optimalFrameSize;
     if (
@@ -418,7 +504,7 @@ export class ExternalMediaSocket {
    * still holds (`current()` is re-evaluated) on this same open leg. */
   resumePairedPlayout(): void {
     const saved = this.resumablePlayout;
-    if (!saved || this.playout || this.closed) return;
+    if (!saved || this.playout || !this.ensureConnectionCurrent()) return;
     this.startPairedPlayout(saved.format, saved.current);
   }
 
@@ -428,7 +514,7 @@ export class ExternalMediaSocket {
    * when this leg forwards chunks as-is. */
   getReframingState(): { frameSize: number; pendingTailBytes: number } | undefined {
     const size = this.optimalFrameSize;
-    if (this.closed || !size || !this.playout || this.playbackCapture) {
+    if (!this.ensureConnectionCurrent() || !size || !this.playout || this.playbackCapture) {
       return undefined;
     }
     let lastComplete = -1;
@@ -451,7 +537,7 @@ export class ExternalMediaSocket {
    * settles as sent; `discard` (cancelled response) drops the tail and
    * reports it as never sent, so it cannot join the next response. */
   endAudioSegment(mode: "complete" | "discard"): void {
-    if (this.closed) return;
+    if (!this.ensureConnectionCurrent()) return;
     if (this.playbackCapture) {
       this.discardCarry();
       return;
@@ -491,7 +577,14 @@ export class ExternalMediaSocket {
     if (!this.frameCarry.length) return;
     const size = this.optimalFrameSize;
     const idle = this.playout;
-    if (mode === "discard" || !size || !idle || this.playbackCapture) {
+    if (
+      mode === "discard" ||
+      !size ||
+      !idle ||
+      this.playbackCapture ||
+      !this.ensureConnectionCurrent() ||
+      !idle.current()
+    ) {
       this.discardCarry();
       return;
     }
@@ -521,7 +614,10 @@ export class ExternalMediaSocket {
   private refillPairedPlayout(): void {
     const idle = this.playout;
     if (!idle) return;
-    if (this.closed || !idle.current()) {
+    if (!this.ensureConnectionCurrent()) {
+      return;
+    }
+    if (!idle.current()) {
       this.stopPairedPlayout();
       return;
     }
@@ -554,7 +650,7 @@ export class ExternalMediaSocket {
    */
   capturePlaybackFence(): PbxPlaybackFence {
     if (
-      !this.ready || this.closed || this.paused ||
+      !this.ready || !this.ensureConnectionCurrent() || this.paused ||
       this.queue.length !== 0 || this.pendingBoundary
     ) {
       throw new Error("pbx_playback_boundary_unavailable");
@@ -574,6 +670,9 @@ export class ExternalMediaSocket {
     fence: PbxPlaybackFence,
     signal: AbortSignal,
   ): Promise<PbxPlaybackBoundary> {
+    if (!this.ensureConnectionCurrent()) {
+      throw new Error("pbx_playback_boundary_invalidated");
+    }
     if (this.playbackCapture?.fence !== fence) {
       throw new Error("pbx_playback_fence_stale");
     }
@@ -596,6 +695,9 @@ export class ExternalMediaSocket {
         delete this.pendingBoundary;
         delete this.playbackCapture;
         signal.removeEventListener("abort", abort);
+        if (!error && !this.ensureConnectionCurrent()) {
+          error = new Error("pbx_playback_boundary_invalidated");
+        }
         if (error) {
           reject(error);
           return;
@@ -630,7 +732,7 @@ export class ExternalMediaSocket {
   }
 
   isPlaybackFenceCurrent(fence: PbxPlaybackFence): boolean {
-    return this.ready && !this.closed && fence.connectionId === this.connectionId &&
+    return this.ready && this.ensureConnectionCurrent() && fence.connectionId === this.connectionId &&
       fence.generation === this.playbackGeneration;
   }
 
@@ -655,6 +757,7 @@ export class ExternalMediaSocket {
     if (excessMs < 0) return false;
     this.readbackTimer ??= setTimeout(() => {
       delete this.readbackTimer;
+      if (!this.ensureConnectionCurrent()) return;
       try {
         this.flushQueue();
       } catch {
@@ -743,6 +846,7 @@ export class ExternalMediaSocket {
 
   private flushQueue(): void {
     while (this.ready && !this.paused) {
+      if (!this.ensureConnectionCurrent()) return;
       const entry = this.queue[0];
       if (!entry || this.readbackMustWait()) return;
       this.queue.shift();

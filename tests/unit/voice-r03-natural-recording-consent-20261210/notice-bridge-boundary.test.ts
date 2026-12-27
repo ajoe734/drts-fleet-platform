@@ -18,7 +18,12 @@ import { MEDIA_WEBSOCKET_CONNECTION_ID_VAR } from "../../../apps/voice-media-wor
 import { ExternalMediaSocket } from "../../../apps/voice-media-worker/src/pbx/external-media-socket";
 import { PbxGateway } from "../../../apps/voice-media-worker/src/pbx/pbx-gateway";
 import type { PbxWebSocketEvent } from "../../../apps/voice-media-worker/src/pbx/pbx-websocket-transport";
-import { createNativeToolCallExecutor } from "../../../apps/voice-media-worker/src/server/native-confirmation-wiring";
+import {
+  createNativeConfirmationReadbackPlayer,
+  createNativeToolCallExecutor,
+  createPbxConfirmationReadbackAudioPlayer,
+} from "../../../apps/voice-media-worker/src/server/native-confirmation-wiring";
+import { makeValidAsteriskWav } from "../voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
 import {
   attachNativeVoiceCallBridge,
   composeNativeVoiceRoute,
@@ -1628,7 +1633,7 @@ describe("DEV-41: native-voice-route segment boundaries and XOFF/readback safety
         const newCount = frame.filter((b) => b === 0x55).length;
         expect(oldCount === 0 || newCount === 0).toBe(true);
       }
-      if (nextFrames <= 200) {
+      if (nextFrames < 200) {
         expect(r0Sent).toHaveBeenCalledOnce();
         expect(r0Drop).not.toHaveBeenCalled();
         expect(out[0]!.filter((b) => b === 0x15)).toHaveLength(80);
@@ -1994,5 +1999,485 @@ describe("DEV-41/DEV-42: stale media socket isolation and PbxGateway.stop() dele
     expect(stopSpy).toHaveBeenCalledOnce();
     delete stoppable.stop;
     expect(() => gateway.stop()).not.toThrow();
+  });
+});
+
+describe("DEV-41: leg invalidation, carrier-frame XOFF cap, and rejected generatedAudioMs", () => {
+  async function attachBoundRoute(options?: {
+    maxBufferedAudioMs?: number;
+    removeDelayMs?: number;
+  }) {
+    const media = new Wire();
+    const gateway: PbxGateway = new PbxGateway(
+      {
+        stasisAppName: carrier.application,
+        carrierEndpointName: "carrier-trunk",
+        negotiatedFormat: "ulaw",
+        pairedRecording: true,
+        ariHttpBaseUrl: "https://pbx.invalid",
+        ariWsBaseUrl: "wss://pbx.invalid",
+        ariUsername: "fixture",
+        ariPassword: "fixture",
+      },
+      {
+        verifyPairedRecordingBridge: async () => {},
+        armPairedRecording: async () => {},
+        readPairedRecording: async () => {
+          throw new Error("Unexpected active capture read");
+        },
+        readFinalPairedRecording: async () => {
+          throw new Error("Unexpected final capture read");
+        },
+        answerChannel: async () => {},
+        hangupChannel: async () => {},
+        createBridge: async (id) => ({ id }),
+        destroyBridge: async () => {},
+        addChannelToBridge: async () => {},
+        removeChannelFromBridge: async () => {
+          if (options?.removeDelayMs) {
+            await new Promise<void>((r) =>
+              setTimeout(r, options.removeDelayMs),
+            );
+          }
+        },
+        createExternalMediaChannel: async () => external,
+        setChannelVariable: async (id, variable, value) =>
+          gateway.controller.handleEvent({
+            ...carrier,
+            channel: { ...carrier.channel, id },
+            type: "ChannelVarset",
+            timestamp: at(1000),
+            variable,
+            value,
+          }),
+      },
+      {
+        admitCall: async () => ({
+          sessionId,
+          carrierLegId: "carrier-leg",
+          callAuthorityToken: "admission",
+          lineCapability: {
+            token: "line",
+            tokenType: "Bearer",
+            expiresIn: 120,
+            claims: {
+              ...scope,
+              iss: "fixture",
+              aud: "voice-tool-gateway",
+              iat: 1700000000,
+              exp: 2100000000,
+              servicePrincipalId: "worker",
+              scopes: ["session_execute"],
+            },
+          },
+          recordingEligible: true,
+          recordingNotice: {
+            audioSha256,
+            format: "ulaw",
+            expectedDigit: "1",
+            consentEvidenceRef: "r03",
+            disclosureTextVersion: "v1",
+          },
+        }),
+      },
+      () => media,
+      () => new Wire(),
+      (id, leg, token, current) =>
+        id === sessionId &&
+        leg === "carrier-leg" &&
+        token === "consented" &&
+        current()
+          ? Promise.resolve({ close: vi.fn() })
+          : Promise.resolve(undefined),
+    );
+    let emitEvent: ((event: unknown) => void) | undefined;
+    const bridge = attachNativeVoiceCallBridge(gateway, {
+      decision: { enabled: true, reason: "test" },
+      ...(options?.maxBufferedAudioMs !== undefined
+        ? { maxBufferedAudioMs: options.maxBufferedAudioMs }
+        : {}),
+      createDuplexSession: () => ({
+        supportsInputTranscript: false,
+        connect: async () => {
+          emitEvent?.({ kind: "session_ready" });
+        },
+        close: () => {},
+        terminate: () => {},
+        isConnected: () => true,
+        isTerminated: () => false,
+        onEvent: (listener: (event: unknown) => void) => {
+          emitEvent = listener;
+          return () => {
+            emitEvent = undefined;
+          };
+        },
+        sendAudioFrame: () => {},
+        commitInput: () => {},
+        requestResponse: () => {},
+        cancelResponse: () => {},
+        truncate: async () => {},
+        submitToolResult: () => {},
+      }),
+    } as never);
+    onTestFinished(() => {
+      bridge.close();
+      gateway.stop();
+    });
+    await gateway.controller.handleEvent({
+      ...carrier,
+      type: "StasisStart",
+      args: ["100", "200"],
+    });
+    await gateway.controller.handleEvent({
+      type: "StasisStart",
+      application: carrier.application,
+      args: [sessionId],
+      channel: external,
+    });
+    media.receive(
+      `MEDIA_START connection_id:conn-1 channel:${external.name} channel_id:${external.id} format:ulaw optimal_frame_size:160 ptime:20 passthrough:false unbuffered:false`,
+    );
+    await Promise.resolve();
+    await gateway.activateAuthorizedRecording(sessionId, "consented");
+    const route = bridge.get(sessionId)!;
+    return {
+      gateway,
+      media,
+      route,
+      emit: (event: unknown) => emitEvent?.(event),
+    };
+  }
+
+  const speechBytesOf = (
+    sent: Wire["sent"],
+    markerByte: number,
+  ): { wireSizes: number[]; speechBytes: number } => {
+    const written = sent.filter(
+      (x): x is Uint8Array => typeof x !== "string" && x.includes(markerByte),
+    );
+    return {
+      wireSizes: written.map((x) => x.length),
+      speechBytes: written.reduce(
+        (sum, x) => sum + x.filter((b) => b === markerByte).length,
+        0,
+      ),
+    };
+  };
+
+  it.each(
+    (["foreign", "carrier", "media", "end"] as const).flatMap((leg) =>
+      (["pad", "xon", "delayed"] as const).map((mode) => [leg, mode] as const),
+    ),
+  )(
+    "blocks stale speech and releases queued audio immediately after leg=%s mode=%s",
+    async (leg, mode) => {
+      const { gateway, media, route, emit } = await attachBoundRoute({
+        removeDelayMs: leg === "end" ? 70 : 0,
+      });
+      emit({ kind: "response_started", responseId: "response-1" });
+      if (mode !== "pad") media.receive("MEDIA_XOFF");
+      emit({
+        kind: "audio_output",
+        responseId: "response-1",
+        itemId: "item-1",
+        audio: new Uint8Array(mode === "pad" ? 80 : 240).fill(0x23),
+      });
+      expect(route.fence.getPlaybackTiming("response-1")?.sentAudioMs).toBe(0);
+      const boundary = media.sent.length;
+      const end =
+        leg === "end"
+          ? gateway.controller.handleEvent({
+              ...carrier,
+              type: "StasisEnd",
+              timestamp: at(2300),
+            })
+          : undefined;
+      if (!end) {
+        await gateway.controller.handleEvent({
+          type: "ChannelDestroyed",
+          application: carrier.application,
+          channel:
+            leg === "foreign"
+              ? { ...external, id: "foreign" }
+              : leg === "media"
+                ? external
+                : carrier.channel,
+          cause: 16,
+        });
+      }
+      if (mode === "delayed") {
+        await new Promise<void>((r) => setTimeout(r, 95));
+      }
+      const valid = gateway.controller.isMediaConnectionCurrent(
+        sessionId,
+        "conn-1",
+      );
+      expect(valid).toBe(leg === "foreign");
+      if (mode === "pad") {
+        emit({
+          kind: "response_terminal",
+          responseId: "response-1",
+          status: "completed",
+        });
+      } else {
+        media.receive("MEDIA_XON");
+      }
+      if (end) await end;
+      const written = speechBytesOf(media.sent.slice(boundary), 0x23);
+      const timing = route.fence.getPlaybackTiming("response-1");
+      if (valid) {
+        expect(written.speechBytes).toBe(mode === "pad" ? 80 : 160);
+      } else {
+        expect(written.speechBytes).toBe(0);
+        expect(timing).toMatchObject({
+          sentAudioMs: 0,
+          queuedAudioMs: 0,
+          confirmedAudioMs: null,
+        });
+      }
+    },
+  );
+
+  it.each(
+    (["foreign", "carrier", "media"] as const).flatMap((leg) =>
+      (["before", "after"] as const).map((stage) => [leg, stage] as const),
+    ),
+  )(
+    "rejects readback completion when bound leg=%s is destroyed stage=%s",
+    async (leg, stage) => {
+      const { gateway, media } = await attachBoundRoute();
+      const start = media.sent.length;
+      const acks: { valid: boolean }[] = [];
+      const player = createNativeConfirmationReadbackPlayer({
+        voiceApiClient: {
+          getSession: async () => ({ session: scope }),
+          issueCapability: async () => ({ token: "fixture" }),
+          markConfirmationReadbackCompleted: async (
+            _id,
+            _token,
+            confirmationId,
+            input,
+          ) => {
+            acks.push({
+              valid: gateway.controller.isMediaConnectionCurrent(
+                sessionId,
+                "conn-1",
+              ),
+            });
+            return { armed: true, confirmationId, ...input };
+          },
+        } as never,
+        playAudio: createPbxConfirmationReadbackAudioPlayer(
+          gateway,
+          async () => makeValidAsteriskWav(320),
+        ),
+      });
+      const destroy = async () =>
+        gateway.controller.handleEvent({
+          type: "ChannelDestroyed",
+          application: carrier.application,
+          channel:
+            leg === "foreign"
+              ? { ...external, id: "foreign" }
+              : leg === "media"
+                ? external
+                : carrier.channel,
+          cause: 16,
+        });
+      const begin = () =>
+        player(
+          sessionId,
+          {
+            tool: "present_confirmation",
+            outcome: "ok",
+            data: {
+              confirmation_id: "confirm-fixture",
+              authoritative_readback: "行程摘要",
+            },
+            correlation_ref: "probe",
+          },
+          AbortSignal.timeout(1000),
+        );
+      gateway.flush(sessionId);
+      if (stage === "before") await destroy();
+      const read = begin();
+      await new Promise<void>((r) => setTimeout(r, 15));
+      const markerFrame = media.sent
+        .slice(start)
+        .find(
+          (x): x is string =>
+            typeof x === "string" && x.startsWith("STOP_MEDIA_BUFFERING "),
+        );
+      if (stage === "after") await destroy();
+      await new Promise<void>((r) => setTimeout(r, 100));
+      if (markerFrame) {
+        media.receive(`MEDIA_BUFFERING_COMPLETED ${markerFrame.split(" ")[1]}`);
+      }
+      const played = await read;
+      if (leg === "foreign") {
+        expect(played).toBe(true);
+        expect(acks).toEqual([{ valid: true }]);
+      } else {
+        expect(played).toBe(false);
+        expect(acks).toEqual([]);
+      }
+    },
+  );
+
+  it.each([
+    [180, 160],
+    [180, 240],
+    [180, 320],
+    [180, 80],
+    [200, 160],
+    [200, 3200],
+    [300, 160],
+    [300, 240],
+    [300, 320],
+    [300, 480],
+    [300, 3200],
+    [300, 80],
+  ] as const)(
+    "retains newest 200 carrier frames under XOFF regardless of chunk size (frames=%i, bytesPerDelta=%i)",
+    async (count, bytes) => {
+      const { media, route, emit } = await attachBoundRoute();
+      const start = media.sent.length;
+      const sample = Buffer.from(
+        Array.from({ length: count * 160 }, (_, i) => 1 + (Math.floor(i / 160) % 124)),
+      );
+      emit({ kind: "response_started", responseId: "response-1" });
+      media.receive("MEDIA_XOFF");
+      for (let pos = 0; pos < sample.length; pos += bytes) {
+        emit({
+          kind: "audio_output",
+          responseId: "response-1",
+          itemId: "item-1",
+          audio: new Uint8Array(sample.subarray(pos, pos + bytes)),
+        });
+      }
+      expect(route.fence.getPlaybackTiming("response-1")?.sentAudioMs).toBe(0);
+      expect(media.sent.length).toBe(start);
+      media.receive("MEDIA_XON");
+      const speech = media.sent
+        .slice(start)
+        .filter((x): x is Uint8Array => typeof x !== "string" && x.some((c) => c !== 0xff));
+      const wire = Buffer.concat(speech);
+      const expected = sample.subarray(Math.max(0, sample.length - 200 * 160));
+      expect(wire.equals(expected)).toBe(true);
+      expect(route.fence.getPlaybackTiming("response-1")).toMatchObject({
+        sentAudioMs: (expected.length / 160) * 20,
+        queuedAudioMs: 0,
+        confirmedAudioMs: null,
+      });
+    },
+  );
+
+  it.each(
+    ([40, 10_000] as const).flatMap((budget) =>
+      ([[160, 80], [240], [3280], [3200, 80]] as const).map(
+        (tail) => [budget, tail] as const,
+      ),
+    ),
+  )(
+    "counts full provider delta in generatedAudioMs even after capacity rejection (budget=%i, tail=%j)",
+    async (budget, tail) => {
+      const { media, route, emit } = await attachBoundRoute({
+        maxBufferedAudioMs: budget,
+      });
+      const start = media.sent.length;
+      const initial = budget === 40 ? [160, 160] : new Array<number>(25).fill(3200);
+      const deltas = [...initial, ...tail];
+      const expectedGenerated = deltas.reduce((a, b) => a + b, 0) / 8;
+      emit({ kind: "response_started", responseId: "response-1" });
+      media.receive("MEDIA_XOFF");
+      for (const n of deltas) {
+        emit({
+          kind: "audio_output",
+          responseId: "response-1",
+          itemId: "item-1",
+          audio: new Uint8Array(n).fill(0x23),
+        });
+      }
+      const before = route.fence.getPlaybackTiming("response-1")!;
+      expect(before.generatedAudioMs).toBe(expectedGenerated);
+      expect(before.queuedAudioMs).toBeLessThanOrEqual(budget);
+      expect(before.sentAudioMs).toBe(0);
+      if (budget === 40) expect(before.queuedAudioMs).toBe(40);
+      media.receive("MEDIA_XON");
+      const after = route.fence.getPlaybackTiming("response-1")!;
+      const speechFrames = media.sent
+        .slice(start)
+        .filter((x): x is Uint8Array => typeof x !== "string" && x.includes(0x23));
+      const frames = speechFrames.reduce((a, b) => a + b.length, 0) / 160;
+      expect(after.generatedAudioMs).toBe(expectedGenerated);
+      // Under the 10s budget, the 200-frame XOFF queue cap evicts older frames
+      // and frees capacity, so the trailing 80B (10ms) half-frame is admitted
+      // and stays in frameCarry after XON.
+      expect(after.queuedAudioMs).toBe(budget === 40 ? 0 : 10);
+      expect(after.confirmedAudioMs).toBeNull();
+      expect(after.sentAudioMs).toBe(frames * 20);
+      if (budget === 40) expect(after.sentAudioMs).toBe(40);
+    },
+  );
+
+  it("never admits a trailing sub-frame piece after an earlier piece is rejected for partial remaining budget", async () => {
+    const { media, route, emit } = await attachBoundRoute({
+      maxBufferedAudioMs: 40,
+    });
+    const start = media.sent.length;
+    emit({ kind: "response_started", responseId: "response-1" });
+    media.receive("MEDIA_XOFF");
+    // 240B = 30ms admitted (160B + 80B); completing the segment resets carry
+    // alignment to 0 while leaving 30ms queued (10ms budget left).
+    emit({
+      kind: "audio_output",
+      responseId: "response-1",
+      itemId: "item-1",
+      audio: new Uint8Array(240).fill(0x21),
+    });
+    emit({
+      kind: "response_terminal",
+      responseId: "response-1",
+      status: "completed",
+    });
+    // Next response sends 240B, which splits into [160 (20ms), 80 (10ms)]:
+    // 160B exceeds remaining 10ms budget; the 80B tail MUST NOT slip into
+    // queued/sent, while generatedAudioMs includes all 30ms.
+    emit({ kind: "response_started", responseId: "response-2" });
+    emit({
+      kind: "audio_output",
+      responseId: "response-2",
+      itemId: "item-2",
+      audio: new Uint8Array(240).fill(0x22),
+    });
+    expect(route.fence.getPlaybackTiming("response-1")).toMatchObject({
+      generatedAudioMs: 30,
+      sentAudioMs: 0,
+      queuedAudioMs: 30,
+      confirmedAudioMs: null,
+    });
+    expect(route.fence.getPlaybackTiming("response-2")).toMatchObject({
+      generatedAudioMs: 30,
+      sentAudioMs: 0,
+      queuedAudioMs: 0,
+      confirmedAudioMs: null,
+    });
+    media.receive("MEDIA_XON");
+    expect(route.fence.getPlaybackTiming("response-1")).toMatchObject({
+      generatedAudioMs: 30,
+      sentAudioMs: 30,
+      queuedAudioMs: 0,
+      confirmedAudioMs: null,
+    });
+    expect(route.fence.getPlaybackTiming("response-2")).toMatchObject({
+      generatedAudioMs: 30,
+      sentAudioMs: 0,
+      queuedAudioMs: 0,
+      confirmedAudioMs: null,
+    });
+    const leaked = media.sent
+      .slice(start)
+      .filter((x): x is Uint8Array => typeof x !== "string" && x.includes(0x22));
+    expect(leaked).toEqual([]);
   });
 });

@@ -161,6 +161,7 @@ export class PbxGateway extends EventEmitter {
   private readonly eventStream: AriEventStreamClient;
   private readonly mediaSockets = new Map<string, ExternalMediaSocket>();
   private readonly sessionToConnection = new Map<string, string>();
+  private readonly boundCarrierConnections = new Set<string>();
   private readonly startedCarrierMedia = new Map<string, StartedCarrierMedia>();
   private readonly handoffMedia = new Map<string, HandoffRelay>();
   private readonly carrierHandoff = new Map<string, HandoffRelay | null>();
@@ -251,6 +252,13 @@ export class PbxGateway extends EventEmitter {
     this.controller.on(
       "call.media_attached",
       (payload: { channelId: string; sessionId?: string; carrierLegId?: string }) => {
+        if (payload.sessionId) {
+          const connectionId = this.sessionToConnection.get(payload.sessionId);
+          if (connectionId) {
+            this.boundCarrierConnections.add(connectionId);
+            this.mediaSockets.get(connectionId)?.ensureConnectionCurrent();
+          }
+        }
         this.emit("call.media_attached", payload);
       },
     );
@@ -281,6 +289,9 @@ export class PbxGateway extends EventEmitter {
       "call.recording_call_ended",
     ] as const) {
       this.controller.on(name, (payload: unknown) => {
+        if (name === "call.recording_call_ended") {
+          queueMicrotask(() => this.reconcileInvalidatedMediaSockets());
+        }
         this.emit(name, payload);
       });
     }
@@ -293,9 +304,19 @@ export class PbxGateway extends EventEmitter {
         appName: config.stasisAppName,
       },
       eventStreamSocketFactory,
-      (event) => this.controller.handleEvent(event),
+      (event) => {
+        const pending = this.controller.handleEvent(event);
+        this.reconcileInvalidatedMediaSockets();
+        return pending.finally(() => this.reconcileInvalidatedMediaSockets());
+      },
       (error) => this.emit("ari_stream.error", error),
     );
+  }
+
+  private reconcileInvalidatedMediaSockets(): void {
+    for (const socket of this.mediaSockets.values()) {
+      socket.ensureConnectionCurrent();
+    }
   }
 
   private openMediaSocket(sessionId: string, connectionId: string): void {
@@ -343,6 +364,7 @@ export class PbxGateway extends EventEmitter {
             this.closeHandoffMediaForCarrier(connectionId);
             this.carrierHandoff.delete(connectionId);
             this.startedCarrierMedia.delete(connectionId);
+            this.boundCarrierConnections.delete(connectionId);
             this.carrierRecoveryTracked.delete(connectionId);
             this.mediaSockets.delete(connectionId);
           }
@@ -352,6 +374,25 @@ export class PbxGateway extends EventEmitter {
             this.retiringAgentChannels.delete(sessionId);
             this.emit("media.closed", { sessionId, reason });
           }
+        },
+        isConnectionCurrent: () => {
+          if (
+            this.mediaSockets.get(connectionId) !== mediaSocket ||
+            this.sessionToConnection.get(sessionId) !== connectionId
+          ) {
+            return false;
+          }
+          if (!this.boundCarrierConnections.has(connectionId)) {
+            if (this.controller.isMediaConnectionCurrent(sessionId, connectionId)) {
+              this.boundCarrierConnections.add(connectionId);
+              return true;
+            }
+            return true;
+          }
+          if (!this.startedCarrierMedia.has(connectionId)) {
+            return true;
+          }
+          return this.controller.isMediaConnectionCurrent(sessionId, connectionId);
         },
       },
     );
@@ -366,6 +407,7 @@ export class PbxGateway extends EventEmitter {
         this.closeHandoffMediaForCarrier(previousConnectionId);
         this.carrierHandoff.delete(previousConnectionId);
         this.startedCarrierMedia.delete(previousConnectionId);
+        this.boundCarrierConnections.delete(previousConnectionId);
         this.carrierRecoveryTracked.delete(previousConnectionId);
         if (this.mediaSockets.get(previousConnectionId) === previousSocket) {
           this.mediaSockets.delete(previousConnectionId);
@@ -382,6 +424,7 @@ export class PbxGateway extends EventEmitter {
     this.closeHandoffMediaForCarrier(connectionId);
     this.carrierHandoff.delete(connectionId);
     this.startedCarrierMedia.delete(connectionId);
+    this.boundCarrierConnections.delete(connectionId);
     mediaSocket?.close();
     this.carrierRecoveryTracked.delete(connectionId);
     if (this.mediaSockets.get(connectionId) === mediaSocket) {
@@ -443,7 +486,11 @@ export class PbxGateway extends EventEmitter {
     const socket = connectionId
       ? this.mediaSockets.get(connectionId)
       : undefined;
-    if (!socket || (connectionId !== undefined && this.carrierHandoff.has(connectionId))) {
+    if (
+      !socket ||
+      !socket.ensureConnectionCurrent() ||
+      (connectionId !== undefined && this.carrierHandoff.has(connectionId))
+    ) {
       onDiscarded?.();
       return "queued";
     }
@@ -472,7 +519,11 @@ export class PbxGateway extends EventEmitter {
     const mediaSocket = connectionId
       ? this.mediaSockets.get(connectionId)
       : undefined;
-    if (!mediaSocket || (connectionId !== undefined && this.carrierHandoff.has(connectionId))) {
+    if (
+      !mediaSocket ||
+      !mediaSocket.ensureConnectionCurrent() ||
+      (connectionId !== undefined && this.carrierHandoff.has(connectionId))
+    ) {
       throw new Error(
         "pbx_media_flush_failed: no ready media socket for this session.",
       );
@@ -483,7 +534,11 @@ export class PbxGateway extends EventEmitter {
   private getPlaybackSocket(sessionId: string): ExternalMediaSocket {
     const connectionId = this.sessionToConnection.get(sessionId);
     const socket = connectionId ? this.mediaSockets.get(connectionId) : undefined;
-    if (!socket || (connectionId !== undefined && this.carrierHandoff.has(connectionId))) {
+    if (
+      !socket ||
+      !socket.ensureConnectionCurrent() ||
+      (connectionId !== undefined && this.carrierHandoff.has(connectionId))
+    ) {
       throw new Error("pbx_playback_boundary_unavailable");
     }
     return socket;
@@ -606,7 +661,10 @@ export class PbxGateway extends EventEmitter {
     this.carrierHandoff.delete(connectionId);
     // The fence stopped the idle clock. Resume it only for the same open leg
     // whose recording authorisation still holds; nothing is re-armed here.
-    this.mediaSockets.get(connectionId)?.resumePairedPlayout();
+    const socket = this.mediaSockets.get(connectionId);
+    if (socket?.ensureConnectionCurrent()) {
+      socket.resumePairedPlayout();
+    }
     return true;
   }
 
@@ -614,16 +672,30 @@ export class PbxGateway extends EventEmitter {
    * (`discard`), so a partial trailing frame cannot join the next one. */
   endAudioSegment(sessionId: string, mode: "complete" | "discard"): void {
     const connectionId = this.sessionToConnection.get(sessionId);
-    if (!connectionId || this.carrierHandoff.has(connectionId)) return;
-    this.mediaSockets.get(connectionId)?.endAudioSegment(mode);
+    const socket = connectionId ? this.mediaSockets.get(connectionId) : undefined;
+    if (
+      !connectionId ||
+      !socket ||
+      !socket.ensureConnectionCurrent() ||
+      this.carrierHandoff.has(connectionId)
+    )
+      return;
+    socket.endAudioSegment(mode);
   }
 
   getOutboundFrameLayout(
     sessionId: string,
   ): { frameSize: number; pendingTailBytes: number } | undefined {
     const connectionId = this.sessionToConnection.get(sessionId);
-    if (!connectionId || this.carrierHandoff.has(connectionId)) return undefined;
-    return this.mediaSockets.get(connectionId)?.getReframingState();
+    const socket = connectionId ? this.mediaSockets.get(connectionId) : undefined;
+    if (
+      !connectionId ||
+      !socket ||
+      !socket.ensureConnectionCurrent() ||
+      this.carrierHandoff.has(connectionId)
+    )
+      return undefined;
+    return socket.getReframingState();
   }
 
   private hasLocalHandoffRelay(connectionId: string): boolean {
