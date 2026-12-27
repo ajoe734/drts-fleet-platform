@@ -22327,13 +22327,14 @@ export class OwnedMobilityService
       };
     }
 
-    // Tenant approval leaves the original reservation in "created". Opening
-    // the confirmation window changes only its queue projection.
-    const approvedEnterpriseBooking =
+    // Both approved and approval-exempt reservations stay in "created".
+    // Opening the confirmation window changes only their queue projection.
+    const dispatchableEnterpriseBooking =
       order.status === "created" &&
       order.businessDispatchSubtype === "enterprise_dispatch" &&
       Boolean(order.bookingId) &&
-      order.approvalState === "approved" &&
+      (order.approvalState === "approved" ||
+        order.approvalState === "not_required") &&
       !complianceGates.some((gate) =>
         gate.impacts.some(
           (impact) =>
@@ -22342,7 +22343,7 @@ export class OwnedMobilityService
       );
     if (
       order.dispatchSemantics === "reservation" &&
-      (order.status === "ready_for_dispatch" || approvedEnterpriseBooking) &&
+      (order.status === "ready_for_dispatch" || dispatchableEnterpriseBooking) &&
       order.reservationHoldStatus === "requested" &&
       this.isWithinConfirmationWindow(order, now)
     ) {
