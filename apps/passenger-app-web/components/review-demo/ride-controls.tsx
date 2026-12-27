@@ -93,7 +93,10 @@ export function ReviewRideControls({ orderId }: { orderId: string }) {
   );
 
   const readAuthority = useCallback(
-    async (options?: { showChecking?: boolean }) => {
+    async (options?: {
+      showChecking?: boolean;
+      invalidateCapturedOnFailure?: boolean;
+    }) => {
       const forOrder = orderRef.current;
       const seq = ++requestSeq.current;
       if (options?.showChecking) {
@@ -121,6 +124,18 @@ export function ReviewRideControls({ orderId }: { orderId: string }) {
         // A failed background read keeps the last authoritative message.
       } finally {
         if (
+          !applied &&
+          options?.invalidateCapturedOnFailure &&
+          forOrder === orderRef.current &&
+          seq >= appliedSeq.current &&
+          paymentStatusRef.current === "captured"
+        ) {
+          appliedSeq.current = seq;
+          paymentStatusRef.current = undefined;
+          setPaymentStatus(undefined);
+          setMessage(passengerPaymentDisplay(undefined).label);
+        }
+        if (
           forOrder === orderRef.current &&
           (seq === checkingSeq.current ||
             (applied && seq >= checkingSeq.current))
@@ -143,7 +158,11 @@ export function ReviewRideControls({ orderId }: { orderId: string }) {
       ) {
         return undefined;
       }
-      if (currentStatus === "captured" && !checkingRef.current) {
+      if (
+        reason === "available" &&
+        currentStatus === "captured" &&
+        !checkingRef.current
+      ) {
         return undefined;
       }
       if (reason === "available") {
@@ -153,7 +172,10 @@ export function ReviewRideControls({ orderId }: { orderId: string }) {
       if (confirmationSyncRef.current?.orderId === forOrder) {
         return confirmationSyncRef.current.promise;
       }
-      const readPromise = readAuthority({ showChecking: true });
+      const readPromise = readAuthority({
+        showChecking: true,
+        invalidateCapturedOnFailure: true,
+      });
       let finished = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
       let resolveWait!: () => void;

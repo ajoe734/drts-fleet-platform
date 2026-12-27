@@ -421,7 +421,7 @@ describe("UC11 payment feedback before the first scheduled read", () => {
         submitted: "付款完成",
       });
       expect(streams).toEqual([`/api/passenger-app/rides/${orderId}/events`]);
-      const reads = mode === "immediate" ? 1 : 2;
+      const reads = mode === "immediate" ? 2 : 3;
       expect(record).toHaveBeenCalledTimes(reads);
       payment.status = "refunded";
       await advance(6999);
@@ -1004,4 +1004,218 @@ describe("UC11 payment feedback before the first scheduled read", () => {
       expect(record).toHaveBeenCalledTimes(1);
     },
   );
+
+  it.each(["initial-record", "immediate-retry"] as const)(
+    "re-reads same-order authority on confirmation when cached captured is refunded before POST 201 (%s)",
+    async (source) => {
+      const pendingRating = heldRecord();
+      const { payment, record, ratings } =
+        source === "initial-record"
+          ? await mountCompletedRide(false, pendingRating.pending, {
+              initialPaymentStatus: "captured",
+            })
+          : await mountCompletedRide(true, pendingRating.pending);
+      if (source === "immediate-retry") {
+        await advance(3000);
+      }
+      expect(retryMessageText()).toBe("付款完成");
+      expect(record).toHaveBeenCalledTimes(1);
+      const submitButton = screen.getByText("送出評分") as HTMLButtonElement;
+      const observer = observeRatingClick(submitButton, orderId);
+      fireEvent.click(screen.getByLabelText("1 星"));
+      await act(async () => {
+        fireEvent.click(submitButton);
+      });
+      expect(observer.atClick()).toEqual({ orderId, text: "付款完成" });
+      expect(ratings).toHaveLength(1);
+      expect(submitButton.disabled).toBe(true);
+      payment.status = "refunded";
+      fireEvent.click(submitButton);
+      expect(ratings).toHaveLength(1);
+      await act(async () => {
+        pendingRating.release(jsonResponse({ score: 1 }, true, 201));
+      });
+      expect(screen.getByText("評分已送出")).toBeTruthy();
+      expect(retryMessageText()).toBe("已退款");
+      expect(observer.firstConfirmation()).toEqual({
+        orderId,
+        text: "已退款",
+      });
+      expect(ratings).toHaveLength(1);
+      expect(record).toHaveBeenCalledTimes(2);
+      expect(() =>
+        verifyRatingEvidence(
+          orderId,
+          {
+            click: observer.atClick(),
+            confirmation: observer.firstConfirmation() ?? null,
+            post: uc11Post(ratings.length, 201),
+          },
+          uc11Payments,
+          uc11Frames,
+        ),
+      ).toThrow("UC11");
+      await advance(20000);
+      expect(record).toHaveBeenCalledTimes(2);
+      observer.dispose();
+    },
+  );
+
+  it("re-reads same-order authority before SSE P5-09 confirmation when cached captured is refunded", async () => {
+    const pendingRating = heldRecord();
+    const { payment, record, ratings, findPassengerRating } =
+      await mountCompletedRide(true, pendingRating.pending);
+    await advance(3000);
+    expect(retryMessageText()).toBe("付款完成");
+    expect(record).toHaveBeenCalledTimes(1);
+    const submitButton = screen.getByText("送出評分") as HTMLButtonElement;
+    const observer = observeRatingClick(submitButton, orderId);
+    fireEvent.click(screen.getByLabelText("1 星"));
+    await act(async () => {
+      fireEvent.click(submitButton);
+    });
+    expect(observer.atClick()).toEqual({ orderId, text: "付款完成" });
+    expect(ratings).toHaveLength(1);
+    expect(submitButton.disabled).toBe(true);
+    payment.status = "refunded";
+    const now = new Date().toISOString();
+    findPassengerRating.mockResolvedValue({
+      ratingId: "rating",
+      orderId,
+      tripId: "trip",
+      driverId: "ETA-DRIVER",
+      passengerSubjectRef: "passenger",
+      score: 1,
+      tags: [],
+      comment: null,
+      status: "active",
+      submittedAt: now,
+      updatedAt: now,
+    });
+    await advance(3000);
+    expect(screen.getByText("感謝您的評價")).toBeTruthy();
+    expect(retryMessageText()).toBe("已退款");
+    expect(observer.firstConfirmation()).toEqual({ orderId, text: "已退款" });
+    expect(ratings).toHaveLength(1);
+    expect(record).toHaveBeenCalledTimes(2);
+    expect(() =>
+      verifyRatingEvidence(
+        orderId,
+        {
+          click: observer.atClick(),
+          confirmation: observer.firstConfirmation() ?? null,
+          post: uc11Post(ratings.length, 201),
+        },
+        uc11Payments,
+        uc11Frames,
+      ),
+    ).toThrow("UC11");
+    await act(async () => {
+      pendingRating.release(jsonResponse({ score: 1 }, true, 201));
+    });
+    expect(ratings).toHaveLength(1);
+    expect(retryMessageText()).toBe("已退款");
+    expect(observer.firstConfirmation()).toEqual({ orderId, text: "已退款" });
+    observer.dispose();
+  });
+
+  it.each(["http500", "throw", "cross-order"] as const)(
+    "does not reuse cached captured when confirmation /record fails (%s)",
+    async (mode) => {
+      const other = "0b6f3c2e-6a51-4d0e-9b55-4a8f2f3c9d10";
+      const { record, ratings } = await mountCompletedRide(true);
+      await advance(3000);
+      expect(retryMessageText()).toBe("付款完成");
+      if (mode === "http500") {
+        record.mockResolvedValueOnce(jsonResponse(null, false, 500));
+      } else if (mode === "throw") {
+        record.mockRejectedValueOnce(new Error("network down"));
+      } else {
+        record.mockResolvedValueOnce(
+          jsonResponse({
+            ride: {
+              order: { orderId: other },
+              payment: { status: "captured" },
+            },
+          }),
+        );
+      }
+      const observer = observeRatingClick(
+        screen.getByText("送出評分"),
+        orderId,
+      );
+      expect(await submitOneStar()).toBe("目前無法確認付款狀態");
+      expect(observer.firstConfirmation()).toEqual({
+        orderId,
+        text: "目前無法確認付款狀態",
+      });
+      expect(ratings).toHaveLength(1);
+      expect(() =>
+        verifyRatingEvidence(
+          orderId,
+          {
+            click: observer.atClick(),
+            confirmation: observer.firstConfirmation() ?? null,
+            post: uc11Post(ratings.length, 201),
+          },
+          uc11Payments,
+          uc11Frames,
+        ),
+      ).toThrow("UC11");
+      observer.dispose();
+    },
+  );
+
+  it("does not reuse cached captured when confirmation /record times out and preserves one POST", async () => {
+    const { record, ratings } = await mountCompletedRide(true);
+    await advance(3000);
+    expect(retryMessageText()).toBe("付款完成");
+    const heldConfirm = heldRecord();
+    record.mockReturnValueOnce(heldConfirm.pending);
+    const submitButton = screen.getByText("送出評分") as HTMLButtonElement;
+    const observer = observeRatingClick(submitButton, orderId);
+    fireEvent.click(screen.getByLabelText("1 星"));
+    await act(async () => {
+      fireEvent.click(submitButton);
+    });
+    expect(submitButton.disabled).toBe(true);
+    expect(ratings).toHaveLength(1);
+    await advance(REVIEW_RATING_CONFIRM_SYNC_TIMEOUT_MS - 1);
+    expect(screen.queryByText("評分已送出")).toBeNull();
+    expect(retryMessageText()).toBe("正在確認付款狀態");
+    fireEvent.click(submitButton);
+    expect(ratings).toHaveLength(1);
+    await advance(1);
+    expect(screen.getByText("評分已送出")).toBeTruthy();
+    expect(retryMessageText()).toBe("正在確認付款狀態");
+    expect(observer.firstConfirmation()).toEqual({
+      orderId,
+      text: "正在確認付款狀態",
+    });
+    expect(() =>
+      verifyRatingEvidence(
+        orderId,
+        {
+          click: observer.atClick(),
+          confirmation: observer.firstConfirmation() ?? null,
+          post: uc11Post(ratings.length, 201),
+        },
+        uc11Payments,
+        uc11Frames,
+      ),
+    ).toThrow("UC11");
+    await act(async () => {
+      heldConfirm.release(
+        jsonResponse({
+          ride: { order: { orderId }, payment: { status: "refunded" } },
+        }),
+      );
+    });
+    expect(retryMessageText()).toBe("已退款");
+    expect(observer.firstConfirmation()).toEqual({
+      orderId,
+      text: "正在確認付款狀態",
+    });
+    observer.dispose();
+  });
 });
