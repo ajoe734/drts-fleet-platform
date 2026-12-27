@@ -19,6 +19,8 @@ import {
 import { ConfirmationEchoReference } from "../../../apps/voice-media-worker/src/media/confirmation-echo-reference";
 import { makeSpeechMuLawFrame } from "../voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
 import type {
+  NativeAudioDuplexSession,
+  NativeVoiceDuplexEvent,
   NativeVoiceTransportLike,
   NativeVoiceTransportEvent,
 } from "../../../apps/voice-media-worker/src/providers/native-voice/duplex-transport";
@@ -3061,7 +3063,7 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
           "確認摘要正在播放或已播放。請靜待來電者回答，不要再呼叫 present_confirmation。",
       });
 
-      // Finish playback -> confirmation is now armed; duplicate prepare_booking must still short-circuit.
+      // Finish playback -> confirmation is now armed; duplicate prepare_booking with matching task_ref must still short-circuit.
       releasePlayback();
       await tick();
       await tick();
@@ -3071,7 +3073,7 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
             {
               id: "prepDupArmed",
               name: "prepare_booking",
-              args: { ...sameArgs, task_ref: "task_beta" },
+              args: { ...sameArgs, task_ref: "task_alpha" },
             },
           ],
         },
@@ -3097,6 +3099,24 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
         readback_instruction:
           "確認摘要正在播放或已播放。請靜待來電者回答，不要再呼叫 present_confirmation。",
       });
+
+      // An explicit distinct task_ref with identical trip fields represents a separate booking task and must reach executeToolCall.
+      primary.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "prepDistinctTask",
+              name: "prepare_booking",
+              args: { ...sameArgs, task_ref: "task_beta" },
+            },
+          ],
+        },
+      });
+      await tick();
+      await tick();
+      expect(
+        executedTools.filter((t) => t.name === "prepare_booking"),
+      ).toHaveLength(2);
     } finally {
       releasePlayback();
       route.close();
@@ -9485,4 +9505,225 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R7 counterexample re
       });
     });
   });
+});
+
+describe("non-gemini_live providers preserve in-flight confirmation revocation on replay and unrelated confirm", () => {
+  function startOpenAiRevocationRoute() {
+    const listeners = new Set<(event: NativeVoiceDuplexEvent) => void>();
+    const results = new Map<string, VoiceToolExecutionResult>();
+    const requests: Array<{ requestId: string; signal: AbortSignal }> = [];
+    const emittedAppEvents: Array<{ event_type: string }> = [];
+    let presentCount = 0;
+    let deliveredConfirmCalls = 0;
+    let releaseConfirm: (() => void) | undefined;
+    let firstConfirmEntered: (() => void) | undefined;
+    const firstConfirmStarted = new Promise<void>((resolve) => {
+      firstConfirmEntered = resolve;
+    });
+    let firstConfirmSignal: AbortSignal | undefined;
+
+    const session: NativeAudioDuplexSession = {
+      candidateId: "openai_realtime",
+      supportsInputTranscript: false,
+      isConnected: () => true,
+      isTerminated: () => false,
+      connect: async () => {},
+      reconnect: async () => {},
+      sendAudioFrame: () => {},
+      commitInput: () => {},
+      clearInput: () => {},
+      truncate: async () => ({
+        itemId: "oai",
+        audioEndMs: 0,
+        truncatedAt: new Date().toISOString(),
+        reason: "caller_barge_in",
+      }),
+      cancelResponse: () => {},
+      requestResponse: () => {},
+      terminate: () => {},
+      requestConfirmationDecision(input, signal) {
+        requests.push({ requestId: input.requestId, signal });
+      },
+      confirmationTranscript: async () => "對",
+      submitToolResult: (id, result) => {
+        results.set(id, result);
+      },
+      appendApplicationEvent: (event) => {
+        emittedAppEvents.push(event);
+      },
+      onEvent(listener) {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+    };
+
+    const route = new NativeVoiceCallRoute({
+      sessionId: "openai-revoke-session",
+      scopeId: "openai-revoke-scope",
+      principalId: "native_voice_provider",
+      pbx: { sendAudio: () => undefined, flush: () => undefined },
+      outputSampleRateHz: 8_000,
+      createDuplexSession: () => session,
+      executeToolCall: async (proposal, callId, signal, meta) => {
+        if (proposal.name === "present_confirmation") {
+          presentCount += 1;
+          return {
+            tool: "present_confirmation",
+            outcome: "ok",
+            data: {
+              proposal_ref: proposal.args.proposal_ref,
+              confirmation_id: `conf_oai_${presentCount}`,
+              expires_at: EXPIRES_AT,
+              authoritative_readback: SUMMARY,
+            },
+            correlation_ref: callId,
+          };
+        }
+        if (proposal.name === "respond_to_confirmation") {
+          const confirmSignal = meta?.confirmationSignal
+            ? AbortSignal.any([signal, meta.confirmationSignal])
+            : signal;
+          firstConfirmSignal = confirmSignal;
+          firstConfirmEntered?.();
+          await new Promise<void>((resolve) => {
+            const finish = () => resolve();
+            releaseConfirm = finish;
+            if (confirmSignal.aborted) finish();
+            else confirmSignal.addEventListener("abort", finish, { once: true });
+          });
+          if (confirmSignal.aborted) {
+            throw confirmSignal.reason ?? new Error("aborted");
+          }
+          deliveredConfirmCalls += 1;
+          return {
+            tool: "respond_to_confirmation",
+            outcome: "ok",
+            data: { status: "accepted" },
+            correlation_ref: callId,
+          };
+        }
+        throw new Error(`Unexpected tool ${proposal.name}`);
+      },
+      playConfirmationReadback: async (_result, signal, meta) => {
+        if (signal.aborted) return false;
+        meta?.onReadbackFrameTransmitted?.(readbackToneFrame(0));
+        meta?.onReadbackFrameTransmitted?.(readbackToneFrame(160));
+        meta?.onArmed?.(1);
+        return true;
+      },
+    });
+
+    const emit = (event: NativeVoiceDuplexEvent) => {
+      for (const listener of listeners) listener(event);
+    };
+
+    const waitFor = async (predicate: () => boolean, label: string) => {
+      const deadline = Date.now() + 5_000;
+      while (!predicate()) {
+        if (Date.now() >= deadline) throw new Error(`Timed out: ${label}`);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+    };
+
+    const speakAfterReadback = () => {
+      route.handleInboundAudio(makeSpeechMuLawFrame(329));
+      for (let i = 0; i < 15; i += 1) {
+        route.handleInboundAudio(new Uint8Array(160).fill(0xff));
+      }
+    };
+
+    return {
+      route,
+      requests,
+      results,
+      emittedAppEvents,
+      emit,
+      waitFor,
+      speakAfterReadback,
+      firstConfirmStarted,
+      getPresentCount: () => presentCount,
+      getDeliveredConfirmCalls: () => deliveredConfirmCalls,
+      getFirstConfirmSignal: () => firstConfirmSignal,
+      releaseConfirm: () => releaseConfirm?.(),
+    };
+  }
+
+  it.each(["replay", "unrelated confirm"] as const)(
+    "aborts in-flight confirmation decision and HTTP signal on %s with zero effect mutations",
+    async (trigger) => {
+      const h = startOpenAiRevocationRoute();
+      try {
+        h.emit({
+          kind: "tool_proposal",
+          callId: "oai_present_1",
+          itemId: "oai_item_1",
+          responseId: "oai_resp_1",
+          proposal: {
+            name: "present_confirmation",
+            args: { proposal_ref: PROPOSAL_REF },
+          },
+        });
+        await h.waitFor(() => h.emittedAppEvents.length >= 1, "first readback");
+        h.speakAfterReadback();
+        await h.waitFor(() => h.requests.length === 1, "decision request");
+
+        h.emit({
+          kind: "tool_proposal",
+          callId: "oai_confirm_1",
+          itemId: "oai_item_2",
+          responseId: "oai_resp_2",
+          confirmationRequestId: h.requests[0]!.requestId,
+          proposal: {
+            name: "respond_to_confirmation",
+            args: { proposal_ref: PROPOSAL_REF, decision: "confirm" },
+          },
+        });
+        await h.firstConfirmStarted;
+
+        if (trigger === "replay") {
+          h.emit({
+            kind: "tool_proposal",
+            callId: "oai_replay_present",
+            itemId: "oai_item_3",
+            responseId: "oai_resp_3",
+            proposal: {
+              name: "present_confirmation",
+              args: { proposal_ref: PROPOSAL_REF },
+            },
+          });
+        } else {
+          h.emit({
+            kind: "tool_proposal",
+            callId: "oai_unrelated_confirm",
+            itemId: "oai_item_3",
+            responseId: "oai_resp_3",
+            proposal: {
+              name: "respond_to_confirmation",
+              args: { proposal_ref: "prop_unrelated", decision: "confirm" },
+            },
+          });
+        }
+
+        const decisionAborted = h.requests[0]!.signal.aborted;
+        const httpAborted = h.getFirstConfirmSignal()?.aborted ?? false;
+        h.releaseConfirm();
+        await h.waitFor(() => h.results.has("oai_confirm_1"), "confirm result");
+
+        expect(decisionAborted).toBe(true);
+        expect(httpAborted).toBe(true);
+        expect(h.getDeliveredConfirmCalls()).toBe(0);
+        if (trigger === "replay") {
+          await h.waitFor(
+            () => h.emittedAppEvents.length >= 2,
+            "replayed readback",
+          );
+          expect(h.getPresentCount()).toBe(2);
+        }
+      } finally {
+        h.route.close();
+      }
+    },
+  );
 });

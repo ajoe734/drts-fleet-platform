@@ -2758,9 +2758,11 @@ export class NativeVoiceCallRoute {
   private claimConfirmation(
     event: NativeVoiceToolProposalEvent,
   ): ConfirmationDecision | undefined {
+    const isGeminiLive = this.duplexSession.candidateId === "gemini_live";
     if (
-      event.proposal.name === "request_handoff" &&
-      !this.recovery?.tasks.rejection(event.proposal, "validity_check")
+      (event.proposal.name === "request_handoff" &&
+        !this.recovery?.tasks.rejection(event.proposal, "validity_check")) ||
+      (event.proposal.name === "present_confirmation" && !isGeminiLive)
     ) {
       this.pendingConfirmation?.cancel.abort(READBACK_SUPERSEDED);
       this.pendingConfirmation = undefined;
@@ -2787,21 +2789,24 @@ export class NativeVoiceCallRoute {
     const decision = this.confirmationDecision;
     if (!decision) {
       if (
-        !event.confirmationRequestId &&
-        this.completedReadback?.proposalRef === proposalRef &&
-        !locallyInvalid
+        !isGeminiLive ||
+        (!event.confirmationRequestId &&
+          this.completedReadback?.proposalRef === proposalRef &&
+          !locallyInvalid)
       ) {
         this.retireConfirmationInput();
       }
       return;
     }
     if (
+      isGeminiLive &&
       event.confirmationRequestId &&
       event.confirmationRequestId !== decision.requestId
     ) {
       return;
     }
     if (
+      isGeminiLive &&
       !event.confirmationRequestId &&
       proposalRef !== decision.readback.proposalRef
     ) {
@@ -3080,7 +3085,20 @@ export class NativeVoiceCallRoute {
       activeReadback?.proposalRef;
     if (!activeProposalRef) return undefined;
     const rec = this.preparedProposals.get(activeProposalRef);
-    return rec?.signature === signature ? activeProposalRef : undefined;
+    if (rec?.signature !== signature) return undefined;
+    const rawTaskRef = (proposal.args as Record<string, unknown>).task_ref;
+    const incomingTaskRef =
+      typeof rawTaskRef === "string" && rawTaskRef.length > 0
+        ? rawTaskRef
+        : undefined;
+    if (
+      incomingTaskRef !== undefined &&
+      rec.taskRef !== undefined &&
+      incomingTaskRef !== rec.taskRef
+    ) {
+      return undefined;
+    }
+    return activeProposalRef;
   }
 
   /**
@@ -3274,6 +3292,7 @@ export class NativeVoiceCallRoute {
       });
     }
     const checksPrepareGate =
+      this.duplexSession.candidateId === "gemini_live" &&
       !preemptsIsolatedConfirmation &&
       !workerCall &&
       !duplicatePresentInstruction &&
