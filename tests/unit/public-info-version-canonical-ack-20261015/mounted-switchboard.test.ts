@@ -42,7 +42,7 @@ async function mount() {
       if (parts[0] === "placards" && method === "GET")
         envelope = await h.controller.listPlacardVersions();
       else if (parts[0] === "public-info" && method === "GET")
-        envelope = h.controller.listPublicInfoVersions();
+        envelope = await h.controller.listPublicInfoVersions();
       else if (parts[0] === "public-info" && method === "DELETE")
         envelope = await h.controller.deleteDraftPublicInfoVersion(
           parts[1]!,

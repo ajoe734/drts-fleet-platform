@@ -584,7 +584,7 @@ export class PlatformAdminService implements OnModuleInit {
               this.resolvePlacardVersion(placard),
             ),
           );
-          this.persistChanges(
+          await this.persistChanges(
             {
               publicInfoVersions: this.publicInfoVersions.map((version) =>
                 this.clonePublicInfoVersion(version),
@@ -645,10 +645,19 @@ export class PlatformAdminService implements OnModuleInit {
     await this.bootstrapSeedPlatformAdminUsers();
   }
 
+  // Local snapshot for in-memory mode and post-commit cache inspection.
   listPublicInfoVersions() {
     return this.publicInfoVersions.map((version) =>
       this.clonePublicInfoVersion(version),
     );
+  }
+
+  // A sibling can publish, retire or delete a draft after this process boots.
+  // Keep GET results request-local so a slow read cannot replace a newer write.
+  async readPublicInfoVersions() {
+    return this.platformAdminRepository?.isEnabled()
+      ? this.platformAdminRepository.listPublicInfoVersionRecords()
+      : this.listPublicInfoVersions();
   }
 
   async createPublicInfoVersion(
@@ -852,17 +861,24 @@ export class PlatformAdminService implements OnModuleInit {
   }
 
   async listPlacardVersions() {
+    const versions = this.platformAdminRepository?.isEnabled?.()
+      ? await this.platformAdminRepository.listPlacardVersionRecords()
+      : this.placardVersions;
     return Promise.all(
-      this.placardVersions.map((placard) => this.clonePlacardVersion(placard)),
+      versions.map((placard) => this.clonePlacardVersion(placard)),
     );
   }
 
   async getPlacardVersion(
     placardVersionId: string,
   ): Promise<PlacardVersionRecord> {
-    const placard = this.placardVersions.find(
-      (candidate) => candidate.placardVersionId === placardVersionId,
-    );
+    const placard = this.platformAdminRepository?.isEnabled?.()
+      ? await this.platformAdminRepository.getPlacardVersionRecord(
+          placardVersionId,
+        )
+      : this.placardVersions.find(
+          (candidate) => candidate.placardVersionId === placardVersionId,
+        );
     if (!placard) {
       throw new ApiRequestError(
         HttpStatus.NOT_FOUND,
@@ -915,9 +931,13 @@ export class PlatformAdminService implements OnModuleInit {
     requestId?: string,
     publishActorId?: string | null,
   ) {
-    const placard = this.placardVersions.find(
-      (candidate) => candidate.placardVersionId === placardVersionId,
-    );
+    const placard =
+      this.placardVersions.find(
+        (candidate) => candidate.placardVersionId === placardVersionId,
+      ) ??
+      (await this.platformAdminRepository?.getPlacardVersionRecord(
+        placardVersionId,
+      ));
     if (!placard) {
       throw new ApiRequestError(
         HttpStatus.NOT_FOUND,
@@ -1197,8 +1217,14 @@ export class PlatformAdminService implements OnModuleInit {
     this.assertNonBlank(command.versionCode, "versionCode");
     this.assertNonBlank(command.publicInfoVersionId, "publicInfoVersionId");
     this.assertNonBlank(command.templateName, "templateName");
+    // A form can be loaded and submitted on different instances. Validate
+    // both the selected source and the version code against durable rows.
+    const state = this.platformAdminRepository?.isEnabled?.()
+      ? await this.platformAdminRepository.loadState("switchboard")
+      : this;
     const publicInfoVersion = this.requirePublicInfoVersion(
       command.publicInfoVersionId,
+      state.publicInfoVersions,
     );
     if (publicInfoVersion.status === "retired") {
       throw new ApiRequestError(
@@ -1212,7 +1238,7 @@ export class PlatformAdminService implements OnModuleInit {
       );
     }
     const normalizedVersionCode = command.versionCode.trim();
-    const duplicate = this.placardVersions.find(
+    const duplicate = state.placardVersions.find(
       (candidate) =>
         candidate.versionCode.toLowerCase() ===
         normalizedVersionCode.toLowerCase(),
@@ -1255,7 +1281,13 @@ export class PlatformAdminService implements OnModuleInit {
     };
 
     // Materialise real PDF bytes and sign the URL
-    await this.ensurePlacardArtifact(placard);
+    await this.ensurePlacardArtifact(
+      placard,
+      false,
+      undefined,
+      false,
+      publicInfoVersion,
+    );
 
     this.placardVersions = [
       await this.clonePlacardVersion(placard),
@@ -3305,6 +3337,7 @@ export class PlatformAdminService implements OnModuleInit {
     forceRerender = false,
     fenceGeneration?: string | null,
     requireDurableBackup = false,
+    source?: PublicInfoVersionRecord,
   ): Promise<PlacardVersionRecord> {
     const materialised = !forceRerender && placard.artifactManifestHash != null;
     const expired = this.isPlacardArtifactExpired(
@@ -3333,6 +3366,7 @@ export class PlatformAdminService implements OnModuleInit {
     const record = await this.renderPlacardArtifact(placard, {
       fenceGeneration,
       requireDurableBackup,
+      source,
     });
 
     const downloadMetadata = this.createPlacardDownloadMetadata(
@@ -3384,24 +3418,14 @@ export class PlatformAdminService implements OnModuleInit {
    * returning a record for bytes that were never actually stored.
    */
   /**
-   * The pure rendering step `renderPlacardArtifact` builds on: a placard's
-   * PDF bytes are solely a function of its own fields and the source
-   * `PublicInfoVersionRecord` currently held in memory -- no store access,
-   * no side effects.
-   *
-   * (R10-E, Codex REOPEN generation fdc2511b33d844c8b89d74ad71a982c9) A
-   * repair/restore no longer re-renders through this at all -- it copies
-   * `preservePlacardPublicationBytes`'s own durable, content-addressed copy
-   * of whatever a winner's render originally produced instead, which stays
-   * correct even after `this.publicInfoVersions` (or the durable source row
-   * itself) has legitimately moved on since. This stays the one rendering
-   * path `renderPlacardArtifact` uses for an actual new issuance.
+   * The caller supplies the source used to authorize generation. For an
+   * existing draft published on another instance, resolve its own version
+   * again before rendering. Already issued PDFs only renew the signed URL.
    */
-  private renderPlacardBytes(placard: PlacardVersionRecord): Buffer {
-    const publicInfoVersion =
-      this.publicInfoVersions.find(
-        (v) => v.versionId === placard.publicInfoVersionId,
-      ) ?? null;
+  private renderPlacardBytes(
+    placard: PlacardVersionRecord,
+    publicInfoVersion: PublicInfoVersionRecord | null,
+  ): Buffer {
     return publicInfoVersion
       ? buildMinimalPdf(buildPlacardPdfRows(placard, publicInfoVersion))
       : buildMinimalPdf([
@@ -3418,9 +3442,20 @@ export class PlatformAdminService implements OnModuleInit {
       recover?: boolean;
       fenceGeneration?: string | null | undefined;
       requireDurableBackup?: boolean;
+      source?: PublicInfoVersionRecord | undefined;
     } = {},
   ): Promise<DocumentArtifactRecord> {
-    const bytes = this.renderPlacardBytes(placard);
+    const source =
+      options.source ??
+      (this.platformAdminRepository?.isEnabled?.() &&
+      this.platformAdminRepository.getPublicInfoVersionRecord
+        ? await this.platformAdminRepository.getPublicInfoVersionRecord(
+            placard.publicInfoVersionId,
+          )
+        : (this.publicInfoVersions.find(
+            (v) => v.versionId === placard.publicInfoVersionId,
+          ) ?? null));
+    const bytes = this.renderPlacardBytes(placard, source);
     const mimeType = "application/pdf";
     // (R10-E/R10-F byte-ownership fix, Codex REOPEN generation
     // fdc2511b33d844c8b89d74ad71a982c9) Preserve this exact render BEFORE
@@ -3896,6 +3931,8 @@ export class PlatformAdminService implements OnModuleInit {
   ): Promise<PlacardVersionRecord> {
     const ensured = await this.resolvePlacardVersion(placard);
     const clean = stripClaimToken(ensured);
+    // A claim reserves publishedAt before the published PDF is committed.
+    if (hasPendingPublishClaim(ensured)) clean.publishedAt = null;
 
     return {
       ...clean,

@@ -77,46 +77,56 @@ export class PlatformAdminRepository {
     return this.databaseService?.isEnabled() ?? false;
   }
 
-  async loadState(): Promise<PlatformAdminState> {
-    if (!this.isEnabled()) {
-      return {
-        platformTenants: [],
-        publicInfoVersions: [],
-        placardVersions: [],
-        platformAdapters: [],
-      };
-    }
+  async listPublicInfoVersionRecords(
+    executor: PlatformAdminQueryExecutor = this.databaseService!,
+  ) {
+    if (!this.isEnabled()) return [];
+    const result = await executor.query<JsonRecordRow>(
+      `SELECT record FROM admin.phase1_public_info_versions
+       ORDER BY updated_at DESC, created_at DESC, version_id`,
+    );
+    return result.rows.map((row) =>
+      this.parseRecord<PublicInfoVersionRecord>(
+        row.record,
+        "admin.phase1_public_info_versions",
+      ),
+    );
+  }
 
-    const [tenantResult, publicInfoResult, placardResult, adapterResult] =
+  async listPlacardVersionRecords() {
+    if (!this.isEnabled()) return [];
+    const result = await this.databaseService!.query<JsonRecordRow>(
+      `SELECT record FROM admin.phase1_placard_versions
+       ORDER BY updated_at DESC, created_at DESC, placard_version_id`,
+    );
+    return result.rows.map((row) =>
+      this.parseRecord<PlacardVersionRecord>(
+        row.record,
+        "admin.phase1_placard_versions",
+      ),
+    );
+  }
+
+  async loadState(
+    scope: "all" | "switchboard" = "all",
+  ): Promise<PlatformAdminState> {
+    const includePlatform = scope === "all" && this.isEnabled();
+    const [tenantResult, publicInfoVersions, placardVersions, adapterResult] =
       await Promise.all([
-        this.databaseService!.query<JsonRecordRow>(
-          `
-          SELECT record
-          FROM admin.phase1_platform_tenants
-          ORDER BY updated_at DESC, created_at DESC
-        `,
-        ),
-        this.databaseService!.query<JsonRecordRow>(
-          `
-          SELECT record
-          FROM admin.phase1_public_info_versions
-          ORDER BY updated_at DESC, created_at DESC
-        `,
-        ),
-        this.databaseService!.query<JsonRecordRow>(
-          `
-          SELECT record
-          FROM admin.phase1_placard_versions
-          ORDER BY updated_at DESC, created_at DESC
-        `,
-        ),
-        this.databaseService!.query<JsonRecordRow>(
-          `
-          SELECT record
-          FROM admin.phase1_platform_adapters
-          ORDER BY updated_at DESC, created_at DESC
-        `,
-        ),
+        includePlatform
+          ? this.databaseService!.query<JsonRecordRow>(
+              `SELECT record FROM admin.phase1_platform_tenants
+           ORDER BY updated_at DESC, created_at DESC`,
+            )
+          : { rows: [] },
+        this.listPublicInfoVersionRecords(),
+        this.listPlacardVersionRecords(),
+        includePlatform
+          ? this.databaseService!.query<JsonRecordRow>(
+              `SELECT record FROM admin.phase1_platform_adapters
+           ORDER BY updated_at DESC, created_at DESC`,
+            )
+          : { rows: [] },
       ]);
 
     return {
@@ -126,18 +136,8 @@ export class PlatformAdminRepository {
           "admin.phase1_platform_tenants",
         ),
       ),
-      publicInfoVersions: publicInfoResult.rows.map((row) =>
-        this.parseRecord<PublicInfoVersionRecord>(
-          row.record,
-          "admin.phase1_public_info_versions",
-        ),
-      ),
-      placardVersions: placardResult.rows.map((row) =>
-        this.parseRecord<PlacardVersionRecord>(
-          row.record,
-          "admin.phase1_placard_versions",
-        ),
-      ),
+      publicInfoVersions,
+      placardVersions,
       platformAdapters: adapterResult.rows.map((row) =>
         this.parseRecord<PlatformAdapter>(
           row.record,
@@ -384,18 +384,7 @@ export class PlatformAdminRepository {
       await client.query(
         "LOCK TABLE admin.phase1_public_info_versions IN SHARE ROW EXCLUSIVE MODE",
       );
-      const readVersions = async () => {
-        const current = await client.query<JsonRecordRow>(
-          `SELECT record FROM admin.phase1_public_info_versions
-           ORDER BY updated_at DESC, created_at DESC`,
-        );
-        return current.rows.map((row) =>
-          this.parseRecord<PublicInfoVersionRecord>(
-            row.record,
-            "admin.phase1_public_info_versions",
-          ),
-        );
-      };
+      const readVersions = () => this.listPublicInfoVersionRecords(client);
       const mutation = stage((await readVersions()).map((row) => ({ ...row })));
       for (const version of mutation.upsertedVersions ?? []) {
         const saved = await client.query<JsonRecordRow>(
