@@ -946,3 +946,41 @@ timeout -k 20s 655s bash "$D/run.sh" d1
 告知使用合成音，乘客確認、位置和 manifest 儲存使用測試替身。真實部分涵蓋隔離 SIP、ARI 成對取樣、掛斷、正式資料表及服務派遣。未驗付費語音、電信外線、持久物件儲存、共享 dev 或 production。客服結案與跨派遣範圍核對分別沿用 VCS-TELEPHONY-001-DEV-11 及 DEV-38。
 
 `18ca09d47c43` 兩次含 PostGIS 的隔離通話在告知覆蓋不足時都拒絕送鍵。短通話未穩定重現截短，單憑接聽成功也無法證明 UA 已收發音訊。後續在 `drivePbxPairedConsentCall` 接聽後先以獨立的 25 個靜音幀建立媒體，核對 UA 已觀測雙向 RTP，再送出原核准告知和專屬播放標記。靜音不計入告知覆蓋，仍要求完整告知才送鍵。未通過時記錄實收長度、預期長度及覆蓋率。
+
+### #4796 第二輪退修，F20 電話叫車同意與派遣
+
+Codex 對 `76c7b1f622cd035f2372927415450972aec63904` 的退修（generation `1aec5c825ec6432ebc1399368adbe8fa`）延續對 `136678e767c6` 的 F1–F4。上節「錄音 ID 與 capture 不同須拒絕」是舊版錯誤判準。正式 API 授權的是 session 和 leg 的錄音，PBX 另外配置擷取 UUID。以下紀錄取代上節的重跑方法。開發 VM 的增量證據目錄為下方的 `M`，精確 SHA、版本、命令退出碼、失敗及清場見 `M/README.md`、`offline-results` 和各次的 `sources`。
+
+| 觸發條件                                   | 舊版重現及修正邊界                                                                                                                                                                                                                                                                                                        | 核對方式                                                                                                                                                                |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| F1 開場中間缺音仍送 1                      | 520 Hz 中間 200 ms 靜音，舊版相關 0.894427、覆蓋 1，實撥收到按鍵。`matchesHeardNoticeAudio` 以同一取樣偏移逐幀比對解碼後的核准 PCM，覆蓋降為 0.8，`sendNoticeConsent` 拒絕。核准音內原有停頓仍可通過。                                                                                                                    | `red-probe.log`、`red/traces.jsonl`、`probe.log`、媒體故障探針。首尾、內部替音、局部缺音及完整音都在離線檢查內。                                                        |
+| F2 回執與時序                              | 沿用原本的 UA 內部分流。缺通話 ID、先關閉、缺摘要或播放 ACK 仍拒絕。                                                                                                                                                                                                                                                      | 子程序探針及真通話的 UA、ARI、同腿資料庫同意事件各一次。                                                                                                                |
+| F4 未讀取實際 DNIS                         | 原撥號計畫的 `caller` 無法通過正式 `admitCall`。`prepareStaging` 和 `seedVoiceAudioRun` 共用一次性內線，`pairedCarrierDnis` 取實際 StasisStart 第一參數送入接納，另核對 SIP ID、spike-endpoint 和綁定。                                                                                                                   | 缺號、錯號、錯通話、未綁定、政策品牌或帳號或線路不符均拒絕。真實讀回含線路 ID 及號碼摘要。                                                                              |
+| F3/F4 擷取 UUID 當作授權錄音               | 舊驗證器誤收 UUID，拒絕分開的 ID。依 V0125，`createSpikeRecorder` 用正式 `attachAuthorizedPbxRecording` 寫 admission 和 attachment。接入 Worker 的 `createPbxRecordingContinuationSource` 與 `RecordingContinuation`，兩軌按實際截止封存後才產生 closure。`issueFinalizeAuthority` 和 token 驗證通過後執行正式 finalize。 | 未閉合、換腿、UUID 代替錄音 ID 都須被拒。核對 journal 含兩筆 segment 與 finalized，訂單綁定相同的授權 ID。同一訂單、同一派遣工作掛斷前 pending 及 0/0/0，結案後 1/1/1。 |
+| F3 第二段告知缺尾                          | 舊版兩通 740 Hz 各缺尾 500 ms 仍通過。新流程先讀 active 游標，使用 PBX 時間、MARK_MEDIA 和 UA WAV，`matchPbxRecordedAudio` 在當通外送軌驗證完整核准音，寫入 `recording_disclosure_completed`。掛斷後依同一時間窗重驗並核對活動前綴。                                                                                      | 同一份實錄改末半秒為靜音或錯音須拒絕。媒體探針直接改 WebSocket 音框，開場受損不送鍵，第二段受損不得進建單回呼。                                                         |
+| F3 隔離缺框                                | 舊版未注入故障的一通只寫 640 bytes 即消失。另見主工作區 `.local/voice-3502-continue-20261226/clock/README.md` 的混音器計數。兩側均有缺框案例。只在成對通話對齊 UA 與外部媒體啟動相位，固定 UA 播放緩衝，按鍵後等同通道雙向 RTP 再前進才啟錄。Python 用原解碼表轉碼，縮短占用回呼的時間。                                  | 保留 8 秒游標、12 秒終態期限和 gapFree，不補錄音。逐次核對素材、封存截止、清場，單通成功無法推估長期穩定率。                                                            |
+| `same_sha_independent_review_ci_dev_merge` | 本機測試以提交 SHA 分列。                                                                                                                                                                                                                                                                                                 | PR #4796 原卡交接後由獨審與 GitHub bus 核對完整 CI、合併。                                                                                                              |
+
+在乾淨候選工作樹執行。以既有映像和固定封裝取代重建，啟動前先檢查根磁碟至少 20 GiB 可用。媒體探針使用真 SIP 與合成的 API 回呼，舊版 `red` 中 `callerPlaceholder` 取自真事件，`acceptedBeforeExternalCheck` 表示外部核對前舊驗證器的結果。人工注入僅改變測試端輸入。資料庫驗收採獨立的 `pbx` 和 `d1` 執行紀錄。
+
+```sh
+M=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/.local/voice-3502-continue-20261226/gap1-owner-20261227
+timeout 30s node "$M/probe.mjs"
+timeout 90s node "$M/../gap-support/audio-check.mjs" "$(git rev-parse HEAD)"
+timeout -k 15s 450s bash "$M/media-launch.sh" "media-$(date -u +%H%M%S)" 1 2 3 4 5 6 7 8 9 10
+timeout -k 20s 655s bash "$M/run.sh" pbx
+timeout -k 20s 655s bash "$M/run.sh" d1
+# 對上兩次各自輸出的目錄執行 timeout 30s bash "$M/check.sh" "$out"
+```
+
+重建隔離容器時，沿用上節的映像、封裝及網路限制。在啟動 Asterisk **之前** 以以下步驟替換舊啟動腳本的 apply-config、建 spool 及手動修改 entityid。讓 Vitest 繼承同一個 `VOICE_AUDIO_PBX_DNIS`。不帶 PBX 的 D1 需一併移除此變數，收據限資料庫回歸。
+
+```sh
+export VOICE_AUDIO_PBX_DNIS=$(node --input-type=module -e 'import {randomUUID} from "node:crypto";console.log("700"+BigInt("0x"+randomUUID().replaceAll("-","")).toString(10))')
+node --input-type=module - "$stage" <<'STAGE'
+import {prepareStaging} from "./tests/e2e/voice-audio/asterisk/isolated/staging.mjs";
+prepareStaging(process.argv[2], {dnis: process.env.VOICE_AUDIO_PBX_DNIS});
+STAGE
+```
+
+驗證範圍為 VM 回送網路。告知使用合成音，建單確認與位置為測試輸入，Worker 事件經記憶體轉送，物件後端以記憶體保存版本。D1 的媒體與控制事件也是合成的。未驗外線、付費模型、雲端物件保存或共享環境部署。

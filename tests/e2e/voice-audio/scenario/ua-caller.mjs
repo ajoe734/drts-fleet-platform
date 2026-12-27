@@ -312,27 +312,12 @@ export function matchesHeardNoticeAudio(
   for (let start = 0; start < expectedActive.length; start += FRAME_SAMPLES) {
     const end = Math.min(start + FRAME_SAMPLES, expectedActive.length);
     if (start < overlapStart || end > overlapEnd) continue;
-    const loud = frameRms(expectedActive, start, end) >= LOUD_RMS;
-    const heardLoud =
-      frameRms(heardActive, start + bestLag, end + bestLag) >= LOUD_RMS;
-    if (loud !== heardLoud) continue;
     // This isolated PCMU loop has no transcoder. Reject even a partial
     // replacement that leaves a highly correlated tone in the same frame.
     if (
       !expectedActive
         .subarray(start, end)
         .every((sample, i) => sample === heardActive[start + bestLag + i])
-    )
-      continue;
-    if (
-      loud &&
-      fullNormalizedCorrelation(
-        expectedActive,
-        heardActive,
-        bestLag,
-        start,
-        end,
-      ) < minMatchRatio
     )
       continue;
     covered += end - start;
@@ -717,6 +702,47 @@ export function verifyNoticeDtmfAndPairedClosure(input) {
     const utcStartMs = Date.parse(finalCapture.utcStart);
     const utcEndMs = Date.parse(finalCapture.utcEnd);
     const stasisEndMs = Date.parse(stasisEndAt);
+    // Even when the caller uses a diagnostic callback without a Worker,
+    // never attest a terminal spool without the actual approved disclosure.
+    const { disclosure, pairedDisclosureUlaw } = input;
+    const startMs = parseIsoMs(disclosure?.startedAt) - utcStartMs;
+    const endMs = parseIsoMs(disclosure?.completedAt) - utcStartMs;
+    if (
+      disclosure?.captureId !== captureId ||
+      disclosure.carrierChannelId !== carrierChannelId ||
+      disclosure.carrierLegId !== carrierLegId ||
+      disclosure.callId !== callId ||
+      disclosure.asteriskId !== notice?.asteriskId ||
+      disclosure.coverageRatio !== 1 ||
+      !isSha256(disclosure.heardSha256) ||
+      !isNonEmptyString(disclosure.marker) ||
+      !(pairedDisclosureUlaw instanceof Uint8Array) ||
+      !pairedDisclosureUlaw.length ||
+      disclosure.audioSha256 !== sha256Hex(pairedDisclosureUlaw) ||
+      !(startMs >= 0 && endMs > startMs && endMs <= finalCapture.endMs)
+    ) {
+      reasons.push("paired_disclosure_invalid");
+    } else {
+      const bytesPerMs = SAMPLES_PER_MS * SAMPLE_BYTES;
+      const window = finalCapture.outbound.subarray(
+        startMs * bytesPerMs,
+        endMs * bytesPerMs,
+      );
+      const samples = decodeUlawSamples(pairedDisclosureUlaw);
+      const approved = Buffer.alloc(samples.length * SAMPLE_BYTES);
+      samples.forEach((sample, i) =>
+        approved.writeInt16LE(sample, i * SAMPLE_BYTES),
+      );
+      const offset = window.indexOf(approved);
+      if (
+        !samples.some(Boolean) ||
+        offset < 0 ||
+        offset % bytesPerMs !== 0 ||
+        window.indexOf(approved, offset + SAMPLE_BYTES) !== -1
+      ) {
+        reasons.push("paired_disclosure_audio_mismatch");
+      }
+    }
     if (!Number.isFinite(pbxDtmfMs) || utcStartMs < pbxDtmfMs) {
       reasons.push("paired_recording_precedes_consent");
     }
@@ -1839,6 +1865,8 @@ export async function drivePbxPairedConsentCall({
 
     const verification = verifyNoticeDtmfAndPairedClosure({
       binding: { ...binding, captureId, carrierChannelId },
+      disclosure,
+      pairedDisclosureUlaw,
       callId,
       carrierChannelId,
       carrierLegId,
