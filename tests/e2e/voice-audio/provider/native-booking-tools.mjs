@@ -27,7 +27,13 @@ const schemaHash = (list) => hash(`${canonical(list.map(({ name, description, pa
 export function judgeNativeBooking({ observation, approved, buildInstructions, judgePromptSha256,
   wire, exchanges, api, voiceSessionId, armed, slot, judgment }) {
   need(approved?.provider === "gemini_live", "openai_transcription_unproven");
-  need(str(judgePromptSha256) && typeof buildInstructions === "function", "missing_approval");
+  need(str(judgePromptSha256) && str(approved?.candidateSha) &&
+    typeof buildInstructions === "function", "missing_approval");
+  need(api?.sha?.sha_mismatch_detected === false &&
+    api.sha.last_observed_api_sha === approved.candidateSha &&
+    api.admissions?.length === 1 && api.admissions[0].kind === "pbx_admission" &&
+    success(api.admissions[0]) && api.admissions[0].admitted_session_sha256 === hash(voiceSessionId),
+    "unverified_api_origin");
   need(Array.isArray(observation?.events) && Array.isArray(observation?.sessions) &&
     !observation.failures?.length && Array.isArray(wire) && Array.isArray(exchanges), "incomplete_observation");
   const { events, sessions } = observation;
@@ -74,12 +80,19 @@ export function judgeNativeBooking({ observation, approved, buildInstructions, j
     armed.session === voiceSessionId && armed.callerLegId === voiceSessionId &&
     Number.isSafeInteger(armed.sequence) && armed.sequence >= 0 &&
     Number.isSafeInteger(armed.generation) && armed.generation > 0 &&
+    armed.ack?.kind === "confirmation_readback" &&
+    armed.ack.session_id === voiceSessionId &&
+    armed.ack.confirmation_id === armed.confirmation &&
+    armed.ack.data?.armed === true &&
+    (armed.ack.data.playback_sequence ?? armed.ack.data.playbackSequence) === armed.sequence &&
+    (armed.ack.data.playback_generation ?? armed.ack.data.playbackGeneration) === armed.generation &&
     slot?.voice_session_id === voiceSessionId && slot.confirmation_id === armed.confirmation &&
     slot.proposal_ref === armed.proposalRef && slot.playback_generation === armed.generation &&
     slot.armed_after_playback_seq === armed.sequence, "unbound_readback");
   need(["confirm", "reject"].includes(judgment?.decision) &&
     judgment?.requestId === armed.requestId && judgment.confirmationId === armed.confirmation &&
     judgment.sourceUtteranceRef === armed.sourceUtteranceRef &&
+    str(judgment.providerCallId) && str(judgment.providerItemId) && str(judgment.providerResponseId) &&
     judgment.echoFiltered === true && judgment.callerLegId === voiceSessionId &&
     judgment.playbackGeneration === armed.generation &&
     judgment.startedAfterPlaybackSeq === armed.sequence &&
@@ -92,6 +105,10 @@ export function judgeNativeBooking({ observation, approved, buildInstructions, j
   // another tool result. No tool name/order/connection index selects a result.
   const calls = byType(events, "arguments_complete");
   const results = byType(events, "tool_result_sent");
+  // A cancelled call is not resurrected by a later API result; the projection
+  // does not emit cancellation, so inspect the actual inbound wire as well.
+  need(grouped.every((g) => !g.frames.received.some((f) => f.toolCallCancellation?.ids?.length ||
+    f.serverContent?.interrupted === true || f.goAway)), "cancelled_native_call");
   need(calls.length > 0 && calls.length === results.length && calls.length === exchanges.length &&
     calls.length === api?.executions?.length && calls.length === api?.requests?.length &&
     grouped.reduce((n, g) => n + g.frames.received.flatMap((f) => f.toolCall?.functionCalls ?? []).length, 0) === calls.length &&
@@ -139,7 +156,10 @@ export function judgeNativeBooking({ observation, approved, buildInstructions, j
       const u = ctx.confirmationUtterance;
       need(item.name === "respond_to_confirmation" && ctx.providerCallId === `confirmation_${armed.requestId}` &&
         ctx.providerConnectionGeneration === main.own[0].sequence &&
-        ctx.providerResponseId === u?.providerResponseId &&
+        str(ctx.providerResponseId) && ctx.providerResponseId === u?.providerResponseId &&
+        ctx.providerResponseId === judgment.providerResponseId &&
+        ctx.providerItemId === judgment.providerItemId &&
+        ctx.providerCallId === judgment.providerCallId &&
         ctx.sourceUtteranceRefs?.length === 1 && ctx.sourceUtteranceRefs[0] === armed.sourceUtteranceRef &&
         u?.providerCallId === ctx.providerCallId && u.requestId === armed.requestId &&
         u.providerItemId === ctx.providerItemId && u.providerItemId === `1:${item.id}` &&
@@ -160,7 +180,7 @@ export function judgeNativeBooking({ observation, approved, buildInstructions, j
   });
   need(linked.filter((x) => x.role === "judge").length === 1 &&
     results.every((r) => calls.some((c) => c.connection_sha256 === r.connection_sha256 && c.call_id_sha256 === r.call_id_sha256)), "unmatched_wire_result");
-  return Object.freeze({ liveAuthorized: false, selection: "observed_not_scripted",
+  return Object.freeze({ liveAuthorized: false, selection: "native_frames_joined_not_model_proven",
     connections: grouped.map((g) => ({ role: g === judge ? "judge" : "main", sha256: g.id })),
     calls: linked });
 }
