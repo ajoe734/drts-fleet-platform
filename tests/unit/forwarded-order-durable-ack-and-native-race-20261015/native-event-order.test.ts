@@ -26,10 +26,61 @@ import { OwnedMobilityService } from "../../../apps/api/src/modules/owned-mobili
 import { PlatformPresenceService } from "../../../apps/api/src/modules/platform-presence/platform-presence.service";
 import { RegulatoryRegistryService } from "../../../apps/api/src/modules/regulatory-registry/regulatory-registry.service";
 import { ShiftAttendanceService } from "../../../apps/api/src/modules/shift-attendance/shift-attendance.service";
-import {
-  createEnterpriseFareRepositoryStub,
-  createEnterpriseGeoServiceStub,
-} from "../enterprise-booking-quote-from-pricing-20261209/fare-geo-fixture";
+
+function createInlineFareRepositoryStub() {
+  return {
+    publishedTariff: vi.fn(async () => ({
+      version: "enterprise-quote-unit-v1",
+      effectiveAt: "2020-01-01T00:00:00Z",
+      effectiveUntil: null,
+      baseFare: 100,
+      baseDistanceMeters: 1,
+      distanceRate: 20,
+      distanceIncrementMeters: 1000,
+      delayRate: 5,
+      delayIncrementSeconds: 60,
+      nightSurchargeAmount: 30,
+      nightSurchargeWindowStart: "22:00",
+      nightSurchargeWindowEnd: "06:00",
+      additionalFees: {},
+      distanceRounding: "ceil",
+      delayRounding: "ceil",
+      totalRounding: "ceil",
+      totalIncrement: 1,
+      nightApplication: "pickup",
+      sourceReference: "unit-enterprise-quote-tariff",
+    })),
+  };
+}
+
+function createInlineGeoServiceStub() {
+  return {
+    resolve: vi.fn(
+      async ({
+        addressText,
+        selectedByActorId,
+      }: {
+        addressText: string;
+        selectedByActorId?: string | null;
+      }) => ({
+        address: {
+          address: addressText,
+          lat: 25.03,
+          lng: 121.56,
+          coordinateSource: "google_geocoding",
+          selectedByActorId,
+          resolvedAt: new Date().toISOString(),
+        },
+      }),
+    ),
+    route: vi.fn(async () => ({
+      distanceMeters: 50_000,
+      durationSeconds: 3600,
+      provider: "unit-test-route-provider",
+      generatedAt: new Date().toISOString(),
+    })),
+  };
+}
 
 const driverId = "drv-demo-001";
 const confirm = {
@@ -5748,8 +5799,8 @@ describe("unified effective forwarded occupancy (Round 10)", () => {
       dispatchEvents,
     ];
     args[18] = presence;
-    args[24] = createEnterpriseGeoServiceStub();
-    args[25] = createEnterpriseFareRepositoryStub();
+    args[24] = createInlineGeoServiceStub() as never;
+    args[25] = createInlineFareRepositoryStub() as never;
     args[28] = settings;
     args[29] = shifts;
     args[30] = forwarder;
