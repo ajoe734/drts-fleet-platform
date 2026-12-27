@@ -663,13 +663,15 @@ jobs:
             --github-output "$GITHUB_OUTPUT"
 
   commit-trailers:
-    name: ${{ (github.event_name == 'pull_request' && (needs.scope.outputs.run_full_ci == 'false' || github.event.pull_request.draft == true || (github.base_ref == 'dev' && github.event.action != 'ready_for_review' && needs.scope.outputs.run_full_ci != 'true'))) && 'Commit trailers (draft fast check)' || 'Commit trailers' }}
+    name: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.draft == true || (github.base_ref == 'dev' && needs.scope.outputs.run_full_ci != 'true' && (github.event.action != 'ready_for_review' || (needs.scope.result == 'success' && needs.scope.outputs.run_full_ci == 'false'))))) && 'Commit trailers (draft fast check)' || 'Commit trailers' }}
     needs: scope
-    # Static pre-approval events (draft or dev non-ready_for_review) skip on
-    # `cancelled()` so a superseded run never burns a runner under a draft name.
-    # ready_for_review, main PR, push, and workflow_dispatch stay fail-closed
-    # on `cancelled()` because GitHub treats a skipped required check as passing.
-    if: ${{ !cancelled() || !(github.event_name == 'pull_request' && (github.event.pull_request.draft == true || (github.base_ref == 'dev' && github.event.action != 'ready_for_review' && needs.scope.outputs.run_full_ci != 'true'))) }}
+    # Pre-approval events (draft, dev non-ready_for_review, or ready_for_review
+    # where scope succeeded with run_full_ci='false') skip on `cancelled()` so a
+    # superseded run never burns a runner under a draft name. Scope failure or
+    # cancellation, full-CI runs, main PR, push, and workflow_dispatch stay
+    # fail-closed on `cancelled()` because GitHub treats a skipped required check
+    # as passing.
+    if: ${{ !cancelled() || !(github.event_name == 'pull_request' && (github.event.pull_request.draft == true || (github.base_ref == 'dev' && needs.scope.outputs.run_full_ci != 'true' && (github.event.action != 'ready_for_review' || (needs.scope.result == 'success' && needs.scope.outputs.run_full_ci == 'false'))))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -828,13 +830,15 @@ jobs:
         run: ./scripts/ci/check-no-real-institutions.sh
 
   runtime-mirror-guard:
-    name: ${{ (github.event_name == 'pull_request' && (needs.scope.outputs.run_full_ci == 'false' || github.event.pull_request.draft == true || (github.base_ref == 'dev' && github.event.action != 'ready_for_review' && needs.scope.outputs.run_full_ci != 'true'))) && 'Runtime mirror guard (draft fast check)' || 'Runtime mirror guard' }}
+    name: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.draft == true || (github.base_ref == 'dev' && needs.scope.outputs.run_full_ci != 'true' && (github.event.action != 'ready_for_review' || (needs.scope.result == 'success' && needs.scope.outputs.run_full_ci == 'false'))))) && 'Runtime mirror guard (draft fast check)' || 'Runtime mirror guard' }}
     needs: scope
-    # Static pre-approval events (draft or dev non-ready_for_review) skip on
-    # `cancelled()` so a superseded run never burns a runner under a draft name.
-    # ready_for_review, main PR, push, and workflow_dispatch stay fail-closed
-    # on `cancelled()` because GitHub treats a skipped required check as passing.
-    if: ${{ !cancelled() || !(github.event_name == 'pull_request' && (github.event.pull_request.draft == true || (github.base_ref == 'dev' && github.event.action != 'ready_for_review' && needs.scope.outputs.run_full_ci != 'true'))) }}
+    # Pre-approval events (draft, dev non-ready_for_review, or ready_for_review
+    # where scope succeeded with run_full_ci='false') skip on `cancelled()` so a
+    # superseded run never burns a runner under a draft name. Scope failure or
+    # cancellation, full-CI runs, main PR, push, and workflow_dispatch stay
+    # fail-closed on `cancelled()` because GitHub treats a skipped required check
+    # as passing.
+    if: ${{ !cancelled() || !(github.event_name == 'pull_request' && (github.event.pull_request.draft == true || (github.base_ref == 'dev' && needs.scope.outputs.run_full_ci != 'true' && (github.event.action != 'ready_for_review' || (needs.scope.result == 'success' && needs.scope.outputs.run_full_ci == 'false'))))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -1581,13 +1585,15 @@ jobs:
           retention-days: 7
 
   smoke-acceptance:
-    name: ${{ (github.event_name == 'pull_request' && (needs.scope.outputs.run_full_ci == 'false' || github.event.pull_request.draft == true || (github.base_ref == 'dev' && github.event.action != 'ready_for_review' && needs.scope.outputs.run_full_ci != 'true'))) && 'Smoke acceptance (draft fast check)' || 'Smoke acceptance' }}
+    name: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.draft == true || (github.base_ref == 'dev' && needs.scope.outputs.run_full_ci != 'true' && (github.event.action != 'ready_for_review' || (needs.scope.result == 'success' && needs.scope.outputs.run_full_ci == 'false'))))) && 'Smoke acceptance (draft fast check)' || 'Smoke acceptance' }}
     needs: [scope, product_smoke_acceptance, voice-audio-d1]
-    # Static pre-approval events (draft or dev non-ready_for_review) skip on
-    # `cancelled()` so a superseded run never burns a runner under a draft name.
-    # ready_for_review, main PR, push, and workflow_dispatch stay fail-closed
-    # on `cancelled()` because GitHub treats a skipped required check as passing.
-    if: ${{ !cancelled() || !(github.event_name == 'pull_request' && (github.event.pull_request.draft == true || (github.base_ref == 'dev' && github.event.action != 'ready_for_review' && needs.scope.outputs.run_full_ci != 'true'))) }}
+    # Pre-approval events (draft, dev non-ready_for_review, or ready_for_review
+    # where scope succeeded with run_full_ci='false') skip on `cancelled()` so a
+    # superseded run never burns a runner under a draft name. Scope failure or
+    # cancellation, full-CI runs, main PR, push, and workflow_dispatch stay
+    # fail-closed on `cancelled()` because GitHub treats a skipped required check
+    # as passing.
+    if: ${{ !cancelled() || !(github.event_name == 'pull_request' && (github.event.pull_request.draft == true || (github.base_ref == 'dev' && needs.scope.outputs.run_full_ci != 'true' && (github.event.action != 'ready_for_review' || (needs.scope.result == 'success' && needs.scope.outputs.run_full_ci == 'false'))))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -1725,6 +1731,17 @@ jobs:
           RETRY_DELAYS = parse_delays(os.environ.get("SIBLING_RECONCILE_RETRY_DELAYS"), (0.5, 1.5))
           POLL_ATTEMPTS = max(1, int(os.environ.get("SIBLING_RECONCILE_POLL_ATTEMPTS") or "12"))
           POLL_DELAY = max(0.0, float(os.environ.get("SIBLING_RECONCILE_POLL_DELAY") or "5.0"))
+          GATE_POLL_ATTEMPTS = max(
+              1,
+              int(
+                  os.environ.get("SIBLING_RECONCILE_GATE_POLL_ATTEMPTS")
+                  or os.environ.get("SIBLING_RECONCILE_POLL_ATTEMPTS")
+                  or "61"
+              ),
+          )
+          GATE_WAIT_SECONDS = max(0.0, float(os.environ.get("SIBLING_RECONCILE_GATE_WAIT_SECONDS") or "300.0"))
+          GATE_NOT_STARTED_STATUSES = {"queued", "waiting", "pending", "requested"}
+          NON_SUCCESS_CONCLUSIONS = {"failure", "timed_out", "startup_failure", "action_required", "cancelled"}
 
           repo = os.environ.get("REPO", "").strip()
           pr_number_raw = os.environ.get("PR_NUMBER", "").strip()
@@ -1755,6 +1772,15 @@ jobs:
                   and str(j.get("conclusion") or "").strip().lower() == "success"
                   for j in gate_jobs
               )
+
+          def is_gate_not_started(run_status, raw_jobs):
+              gate_jobs = [j for j in raw_jobs if isinstance(j, dict) and j.get("name") == sib_gate_name]
+              if gate_jobs:
+                  return all(
+                      str(j.get("status") or "").strip().lower() in GATE_NOT_STARTED_STATUSES
+                      for j in gate_jobs
+                  )
+              return run_status in GATE_NOT_STARTED_STATUSES
 
           def is_waiting_bridge_job(job):
               return (
@@ -1927,12 +1953,15 @@ jobs:
               sys.exit(0)
 
           latest_status = str(latest.get("status") or "").strip().lower()
-          has_full_job, has_active_bridge, has_draft_job = classify_run_jobs(all_jobs_by_id.get(sid, []))
-          if latest_status == "queued" and not has_draft_job and not has_full_job and not has_active_bridge:
-              print(f"Latest sibling run {sid} is still queued before gate decision; skipping so attempt 1 reads approval.")
+          latest_conclusion = str(latest.get("conclusion") or "").strip().lower()
+          latest_jobs = all_jobs_by_id.get(sid, [])
+          has_full_job, has_active_bridge, has_draft_job = classify_run_jobs(latest_jobs)
+          if not has_draft_job and not has_full_job and not has_active_bridge and is_gate_not_started(latest_status, latest_jobs):
+              print(f"Latest sibling run {sid} gate job '{sib_gate_name}' has not started yet; skipping so attempt 1 reads approval.")
               sys.exit(0)
-          if latest_status == "in_progress" and not has_draft_job and not has_full_job and not has_active_bridge:
-              for poll_idx in range(1, POLL_ATTEMPTS + 1):
+          if latest_status in {"in_progress", "waiting", "queued", "pending", "requested"} and not has_draft_job and not has_full_job and not has_active_bridge:
+              gate_deadline = time.monotonic() + GATE_WAIT_SECONDS
+              for poll_idx in range(1, GATE_POLL_ATTEMPTS + 1):
                   cur = fetch_run(sid)
                   cur_attempt = cur.get("run_attempt")
                   if isinstance(cur_attempt, int) and not isinstance(cur_attempt, bool) and cur_attempt >= 2:
@@ -1940,32 +1969,64 @@ jobs:
                       sys.exit(0)
                   latest = cur
                   latest_status = str(cur.get("status") or "").strip().lower()
+                  latest_conclusion = str(cur.get("conclusion") or "").strip().lower()
                   cur_jobs = [j for j in fetch_jobs(sid) if isinstance(j, dict)]
                   has_full_job, has_active_bridge, has_draft_job = classify_run_jobs(cur_jobs)
-                  if has_full_job or has_active_bridge or has_draft_job or latest_status == "completed":
+                  if has_full_job:
+                      print(f"Sibling workflow run {sid} started full CI after gate completed; skipping.")
+                      sys.exit(0)
+                  if has_active_bridge:
+                      print(f"Sibling workflow transition bridge became active/completed on run {sid}; skipping.")
+                      sys.exit(0)
+                  if has_draft_job:
                       break
-                  if poll_idx < POLL_ATTEMPTS and POLL_DELAY > 0:
-                      time.sleep(POLL_DELAY)
-              if has_full_job:
-                  print(f"Sibling workflow run {sid} started full CI after gate completed; skipping.")
-                  sys.exit(0)
-              if has_active_bridge:
-                  print(f"Sibling workflow transition bridge became active/completed on run {sid}; skipping.")
-                  sys.exit(0)
+                  if is_gate_not_started(latest_status, cur_jobs):
+                      print(f"Latest sibling run {sid} gate job '{sib_gate_name}' has not started yet; skipping so attempt 1 reads approval.")
+                      sys.exit(0)
+                  if latest_status == "completed":
+                      break
+                  remaining = gate_deadline - time.monotonic()
+                  if poll_idx < GATE_POLL_ATTEMPTS and POLL_DELAY > 0 and remaining > 0:
+                      time.sleep(min(POLL_DELAY, remaining))
+                  elif remaining <= 0 and POLL_DELAY > 0:
+                      break
 
-          if not has_draft_job or has_full_job or has_active_bridge:
-              print(
-                  f"Latest sibling run {sid} is not draft-only "
-                  f"(has_draft={has_draft_job}, has_full={has_full_job}, has_bridge={has_active_bridge}); skipping."
-              )
+          if has_full_job:
+              print(f"Sibling workflow run {sid} started full CI; skipping.")
               sys.exit(0)
+          if has_active_bridge:
+              print(f"Sibling workflow transition bridge is active/completed on run {sid}; skipping.")
+              sys.exit(0)
+          if not has_draft_job:
+              if latest_status != "completed":
+                  state, is_draft, head_oid = fetch_pr_state()
+                  if state != "OPEN" or is_draft is not False or head_oid != expected_head_sha:
+                      print(f"Skipping sibling wait timeout (state={state}, isDraft={str(is_draft).lower()}, headRefOid={head_oid}).")
+                      sys.exit(0)
+                  fail(
+                      f"Sibling run {sid} remained {latest_status} without draft/full/bridge conclusion "
+                      f"after waiting for gate '{sib_gate_name}' ({GATE_POLL_ATTEMPTS} polls / {GATE_WAIT_SECONDS:.0f}s budget)."
+                  )
+              if latest_conclusion in NON_SUCCESS_CONCLUSIONS:
+                  print(
+                      f"Latest sibling run {sid} completed with conclusion={latest_conclusion} and is not draft-only; skipping."
+                  )
+                  sys.exit(0)
+              state, is_draft, head_oid = fetch_pr_state()
+              if state != "OPEN" or is_draft is not False or head_oid != expected_head_sha:
+                  print(f"Skipping unclassified completed sibling run {sid} (state={state}, isDraft={str(is_draft).lower()}, headRefOid={head_oid}).")
+                  sys.exit(0)
+              fail(
+                  f"Latest sibling run {sid} completed with conclusion={latest_conclusion or 'unknown'} "
+                  f"without draft/full/bridge classification."
+              )
 
           state, is_draft, head_oid = fetch_pr_state()
           if state != "OPEN" or is_draft is not False or head_oid != expected_head_sha:
               print(f"Skipping sibling rerun (state={state}, isDraft={str(is_draft).lower()}, headRefOid={head_oid}).")
               sys.exit(0)
 
-          if latest_status in {"waiting", "in_progress", "queued"}:
+          if latest_status in {"waiting", "in_progress", "queued", "pending", "requested"}:
               cancel_err = ""
               cancel_ok = False
               for try_idx in range(1, MAX_ATTEMPTS + 1):
@@ -1980,6 +2041,10 @@ jobs:
                   snippet = detail[0][:160] if detail else f"exit {proc.returncode}"
                   cancel_err = f"cancel run {sid} failed (rc={proc.returncode}): {snippet}"
                   cur = fetch_run(sid)
+                  cur_attempt = cur.get("run_attempt")
+                  if isinstance(cur_attempt, int) and not isinstance(cur_attempt, bool) and cur_attempt >= 2:
+                      print(f"Sibling run {sid} already reached attempt {cur_attempt}; skipping.")
+                      sys.exit(0)
                   if str(cur.get("status") or "").strip().lower() == "completed":
                       cancel_ok = True
                       latest_status = "completed"
@@ -1993,6 +2058,10 @@ jobs:
                   completed = False
                   for poll_idx in range(1, POLL_ATTEMPTS + 1):
                       cur = fetch_run(sid)
+                      cur_attempt = cur.get("run_attempt")
+                      if isinstance(cur_attempt, int) and not isinstance(cur_attempt, bool) and cur_attempt >= 2:
+                          print(f"Sibling run {sid} already reached attempt {cur_attempt} during cancel wait; skipping.")
+                          sys.exit(0)
                       cur_status = str(cur.get("status") or "").strip().lower()
                       if cur_status == "completed":
                           completed = True

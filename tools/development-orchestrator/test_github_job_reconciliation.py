@@ -11803,6 +11803,33 @@ class DraftCiFastCheckReconciliationTests(unittest.TestCase):
         }
         self.assertFalse(reconciliation._is_draft_checkpoint_check(fail_bridge))
         self.assertEqual(reconciliation._draft_checkpoint_run_ids([fail_bridge]), set())
+        draft_chk_fail = {
+            "__typename": "CheckRun",
+            "workflowName": INTEG_WORKFLOW_NAME,
+            "name": reconciliation.DRAFT_CHECKPOINT_CHECK_NAME,
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+            "detailsUrl": _make_job_url(REPO, run_id, 1004),
+        }
+        self.assertEqual(reconciliation._draft_checkpoint_run_ids([fail_bridge, draft_chk_fail]), set())
+        cancelled_bridge = {
+            **fail_bridge,
+            "conclusion": "CANCELLED",
+        }
+        draft_chk_skip = {
+            **draft_chk_fail,
+            "conclusion": "SKIPPED",
+        }
+        self.assertEqual(reconciliation._draft_checkpoint_run_ids([cancelled_bridge, draft_chk_skip]), set())
+        skipped_bridge = {
+            **fail_bridge,
+            "conclusion": "SKIPPED",
+        }
+        draft_chk_ok = {
+            **draft_chk_fail,
+            "conclusion": "SUCCESS",
+        }
+        self.assertEqual(reconciliation._draft_checkpoint_run_ids([skipped_bridge, draft_chk_ok]), {run_id})
 
     def test_waiting_transition_bridge_does_not_supersede_earlier_full_ci_failure(self) -> None:
         base_integ = {

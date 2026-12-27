@@ -600,7 +600,18 @@ def _draft_checkpoint_run_ids(checks: list[Any]) -> set[int]:
         and check.get("name") in MANDATORY_SUCCESS_CHECK_NAMES
         and (run_id := _extract_run_id(check.get("detailsUrl"))) is not None
     }
-    return draft_ids - genuine_ids
+    bridge_non_skipped_ids = {
+        run_id
+        for check in checks
+        if isinstance(check, dict)
+        and check.get("name") == TRANSITION_BRIDGE_CHECK_NAME
+        and not (
+            _norm_upper(check.get("status")) == "COMPLETED"
+            and _norm_upper(check.get("conclusion")) == "SKIPPED"
+        )
+        and (run_id := _extract_run_id(check.get("detailsUrl"))) is not None
+    }
+    return draft_ids - genuine_ids - bridge_non_skipped_ids
 
 
 def _extract_pr_numbers(prs: Any) -> tuple[int, ...] | None:

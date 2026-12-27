@@ -413,6 +413,7 @@ class StaticCheckOwnershipTests(unittest.TestCase):
                     "github.event.action": "synchronize",
                     "github.base_ref": "dev",
                     "github.event.pull_request.draft": True,
+                    "needs.scope.result": "success",
                     "needs.scope.outputs.product": str(product).lower(),
                     "needs.scope.outputs.run_full_ci": "false",
                     "needs.scope.outputs.voice_audio_api_db": "true",
@@ -562,7 +563,9 @@ class StaticCheckOwnershipTests(unittest.TestCase):
                     "github.event.action": action,
                     "github.base_ref": base_ref,
                     "github.event.pull_request.draft": draft,
+                    "needs.scope.result": "success",
                     "needs.scope.outputs.run_full_ci": outputs.get("run_full_ci"),
+                    "needs.candidate.result": "success",
                     "needs.candidate.outputs.run_full_ci": outputs.get("run_full_ci"),
                     "needs.candidate.outputs.needs_approval_wait": outputs.get("needs_approval_wait", "false"),
                     "needs.approval-bridge.outputs.run_full_ci": "",
@@ -574,11 +577,7 @@ class StaticCheckOwnershipTests(unittest.TestCase):
                         self.assertEqual(expression(name_expr, ctx), expected_name, job)
                 else:
                     name_expr = scalar(job_block(INTEG, "ci-integ"), "name", 4)
-                    expected_name = (
-                        "ci-integ"
-                        if (expected_full == "true" or (action == "ready_for_review" and outputs.get("needs_approval_wait") == "true"))
-                        else "ci-integ (draft checkpoint)"
-                    )
+                    expected_name = "ci-integ" if expected_full == "true" else "ci-integ (draft checkpoint)"
                     self.assertEqual(expression(name_expr, ctx), expected_name)
 
     def test_ready_for_review_requires_same_sha_approval_or_trusted_attestation(self) -> None:
@@ -787,7 +786,9 @@ class StaticCheckOwnershipTests(unittest.TestCase):
             "github.event.action": "ready_for_review",
             "github.base_ref": "dev",
             "github.event.pull_request.draft": False,
+            "needs.scope.result": "failure",
             "needs.scope.outputs.run_full_ci": "",
+            "needs.candidate.result": "failure",
             "needs.candidate.outputs.run_full_ci": "",
             "needs.candidate.outputs.needs_approval_wait": "",
             "needs.approval-bridge.outputs.run_full_ci": "",
@@ -997,31 +998,43 @@ class StaticCheckOwnershipTests(unittest.TestCase):
 
     def _assert_required_job_if_matrix(self, blk: str, label: str) -> None:
         cases = (
-            # (event_name, action, base_ref, draft, cancelled, expected_enabled)
-            ("pull_request", "opened", "dev", True, False, True),
-            ("pull_request", "opened", "dev", True, True, False),
-            ("pull_request", "synchronize", "dev", True, True, False),
-            ("pull_request", "reopened", "dev", True, True, False),
-            ("pull_request", "opened", "dev", False, True, False),
-            ("pull_request", "synchronize", "dev", False, True, False),
-            ("pull_request", "reopened", "dev", False, True, False),
-            ("pull_request", "opened", "main", True, True, False),
-            ("pull_request", "ready_for_review", "dev", False, False, True),
-            ("pull_request", "ready_for_review", "dev", False, True, True),
-            ("pull_request", "synchronize", "main", False, True, True),
-            ("pull_request", "ready_for_review", "main", False, True, True),
-            ("push", "", "main", None, True, True),
-            ("workflow_dispatch", "", "dev", None, True, True),
+            # (event_name, action, base_ref, draft, gate_result, run_full_ci, bridge_full_ci, cancelled, expected_enabled)
+            ("pull_request", "opened", "dev", True, "success", "false", "", False, True),
+            ("pull_request", "opened", "dev", True, "success", "false", "", True, False),
+            ("pull_request", "synchronize", "dev", True, "success", "false", "", True, False),
+            ("pull_request", "reopened", "dev", True, "success", "false", "", True, False),
+            ("pull_request", "opened", "dev", False, "", "", "", True, False),
+            ("pull_request", "synchronize", "dev", False, "", "", "", True, False),
+            ("pull_request", "reopened", "dev", False, "", "", "", True, False),
+            ("pull_request", "opened", "main", True, "", "", "", True, False),
+            ("pull_request", "ready_for_review", "dev", False, "success", "false", "", False, True),
+            ("pull_request", "ready_for_review", "dev", False, "success", "false", "", True, False),
+            ("pull_request", "ready_for_review", "dev", False, "failure", "", "", True, True),
+            ("pull_request", "ready_for_review", "dev", False, "cancelled", "", "", True, True),
+            ("pull_request", "ready_for_review", "dev", False, "success", "", "", True, True),
+            ("pull_request", "ready_for_review", "dev", False, "success", "true", "", True, True),
+            ("pull_request", "ready_for_review", "dev", False, "success", "false", "true", True, True if label == "ci-integ" else False),
+            ("pull_request", "synchronize", "dev", False, "success", "false", "true", True, True if label == "ci-integ" else False),
+            ("pull_request", "synchronize", "main", False, "success", "false", "", True, True),
+            ("pull_request", "ready_for_review", "main", False, "success", "false", "", True, True),
+            ("push", "", "main", None, "success", "false", "", True, True),
+            ("workflow_dispatch", "", "dev", None, "success", "false", "", True, True),
         )
-        for ev_name, action, b_ref, draft, cancelled, expected in cases:
-            with self.subTest(job=label, event=ev_name, action=action, base=b_ref, draft=draft, cancelled=cancelled):
+        for ev_name, action, b_ref, draft, gate_res, run_full, bridge_full, cancelled, expected in cases:
+            with self.subTest(
+                job=label, event=ev_name, action=action, base=b_ref, draft=draft,
+                gate_res=gate_res, run_full=run_full, bridge_full=bridge_full, cancelled=cancelled,
+            ):
                 ctx = {
                     "github.event_name": ev_name,
                     "github.event.action": action,
                     "github.base_ref": b_ref,
                     "github.event.pull_request.draft": draft,
-                    "needs.scope.outputs.run_full_ci": "",
-                    "needs.approval-bridge.outputs.run_full_ci": "",
+                    "needs.scope.result": gate_res,
+                    "needs.scope.outputs.run_full_ci": run_full,
+                    "needs.candidate.result": gate_res,
+                    "needs.candidate.outputs.run_full_ci": run_full,
+                    "needs.approval-bridge.outputs.run_full_ci": bridge_full,
                     "cancelled()": cancelled,
                 }
                 self.assertEqual(enabled(blk, 4, ctx), expected)
@@ -1154,30 +1167,40 @@ class StaticCheckOwnershipTests(unittest.TestCase):
     def test_draft_checkpoint_never_reports_the_required_integration_name(self) -> None:
         # Draft and unapproved dev PR runs exit 0 without running the suite.
         name = scalar(job_block(INTEG, "ci-integ"), "name", 4)
-        for event, action, draft, run_full_ci, needs_wait, bridge_full, expected in (
-            ("pull_request", "opened", True, "false", "false", "", "ci-integ (draft checkpoint)"),
-            ("pull_request", "opened", False, "false", "false", "", "ci-integ (draft checkpoint)"),
-            ("pull_request", "synchronize", False, "false", "false", "", "ci-integ (draft checkpoint)"),
-            ("pull_request", "synchronize", False, "false", "true", "", "ci-integ (draft checkpoint)"),
-            ("pull_request", "synchronize", False, "false", "true", "true", "ci-integ"),
-            ("pull_request", "reopened", False, "false", "false", "", "ci-integ (draft checkpoint)"),
-            ("pull_request", "ready_for_review", False, "false", "false", "", "ci-integ (draft checkpoint)"),
-            ("pull_request", "ready_for_review", False, "false", "true", "", "ci-integ"),
-            ("pull_request", "ready_for_review", False, "false", "true", "true", "ci-integ"),
-            ("pull_request", "ready_for_review", False, "true", "false", "", "ci-integ"),
-            ("push", "", None, "true", "false", "", "ci-integ"),
-            ("workflow_dispatch", "", None, "true", "false", "", "ci-integ"),
+        for event, action, base_ref, draft, cand_res, run_full_ci, needs_wait, bridge_full, expected in (
+            ("pull_request", "opened", "dev", True, "success", "false", "false", "", "ci-integ (draft checkpoint)"),
+            ("pull_request", "opened", "dev", False, "success", "false", "false", "", "ci-integ (draft checkpoint)"),
+            ("pull_request", "synchronize", "dev", False, "success", "false", "false", "", "ci-integ (draft checkpoint)"),
+            ("pull_request", "synchronize", "dev", False, "success", "false", "true", "", "ci-integ (draft checkpoint)"),
+            ("pull_request", "synchronize", "dev", False, "success", "false", "true", "true", "ci-integ"),
+            ("pull_request", "reopened", "dev", False, "success", "false", "false", "", "ci-integ (draft checkpoint)"),
+            ("pull_request", "ready_for_review", "dev", False, "success", "false", "false", "", "ci-integ (draft checkpoint)"),
+            ("pull_request", "ready_for_review", "dev", False, "success", "false", "true", "", "ci-integ (draft checkpoint)"),
+            ("pull_request", "ready_for_review", "dev", False, "success", "false", "true", "true", "ci-integ"),
+            ("pull_request", "ready_for_review", "dev", False, "success", "true", "false", "", "ci-integ"),
+            ("pull_request", "ready_for_review", "dev", False, "failure", "false", "true", "", "ci-integ"),
+            ("pull_request", "ready_for_review", "dev", False, "cancelled", "false", "true", "", "ci-integ"),
+            ("pull_request", "synchronize", "main", False, "success", "false", "false", "", "ci-integ"),
+            ("pull_request", "ready_for_review", "main", False, "success", "false", "false", "", "ci-integ"),
+            ("push", "", "", None, "success", "false", "false", "", "ci-integ"),
+            ("push", "", "", None, "success", "true", "false", "", "ci-integ"),
+            ("workflow_dispatch", "", "", None, "success", "false", "false", "", "ci-integ"),
+            ("workflow_dispatch", "", "", None, "success", "true", "false", "", "ci-integ"),
         ):
             ctx = {
                 "github.event_name": event,
                 "github.event.action": action,
-                "github.base_ref": "dev" if event == "pull_request" else "",
+                "github.base_ref": base_ref,
                 "github.event.pull_request.draft": draft,
+                "needs.candidate.result": cand_res,
                 "needs.candidate.outputs.run_full_ci": run_full_ci,
                 "needs.candidate.outputs.needs_approval_wait": needs_wait,
                 "needs.approval-bridge.outputs.run_full_ci": bridge_full,
             }
-            with self.subTest(event=event, action=action, draft=draft, run_full_ci=run_full_ci, needs_wait=needs_wait, bridge_full=bridge_full):
+            with self.subTest(
+                event=event, action=action, base=base_ref, draft=draft,
+                cand_res=cand_res, run_full_ci=run_full_ci, needs_wait=needs_wait, bridge_full=bridge_full,
+            ):
                 self.assertEqual(expression(name, ctx), expected)
 
         # Even when the gate job is cancelled/empty (run_full_ci=""), static
@@ -1198,12 +1221,52 @@ class StaticCheckOwnershipTests(unittest.TestCase):
                 "github.event.action": action,
                 "github.base_ref": base_ref,
                 "github.event.pull_request.draft": draft,
+                "needs.candidate.result": "cancelled",
                 "needs.candidate.outputs.run_full_ci": "",
                 "needs.candidate.outputs.needs_approval_wait": "",
                 "needs.approval-bridge.outputs.run_full_ci": "",
             }
             with self.subTest(empty_gate=True, event=event, action=action, base=base_ref, draft=draft):
                 self.assertEqual(expression(name, ctx), expected)
+
+        # Non-cancelled bridge failure with candidate success & run_full_ci=false still
+        # executes Aggregate (`!cancelled()`) and exits 1 (required name 'ci-integ' absent).
+        integ_blk = job_block(INTEG, "ci-integ")
+        fail_ctx = {
+            "github.event_name": "pull_request",
+            "github.event.action": "ready_for_review",
+            "github.base_ref": "dev",
+            "github.event.pull_request.draft": False,
+            "needs.candidate.result": "success",
+            "needs.candidate.outputs.run_full_ci": "false",
+            "needs.candidate.outputs.needs_approval_wait": "true",
+            "needs.approval-bridge.outputs.run_full_ci": "",
+            "cancelled()": False,
+        }
+        self.assertTrue(enabled(integ_blk, 4, fail_ctx))
+        self.assertEqual(expression(name, fail_ctx), "ci-integ (draft checkpoint)")
+        agg_script = step_block(integ_blk, "Aggregate").split("        run: |\n", 1)[1]
+        vals = {key: "skipped" for key in re.findall(r"\$\{\{ ([\w.-]+) \}\}", agg_script)}
+        vals.update({
+            "needs.candidate.result": "success",
+            "needs.candidate.outputs.run_full_ci": "false",
+            "needs.candidate.outputs.needs_approval_wait": "true",
+            "needs.candidate.outputs.approval_verified": "false",
+            "needs.approval-bridge.result": "failure",
+            "needs.approval-bridge.outputs.run_full_ci": "",
+            "github.event_name": "pull_request",
+            "github.event.action": "ready_for_review",
+            "github.event.pull_request.draft": "false",
+        })
+        rendered = re.sub(r"\$\{\{ ([\w.-]+) \}\}", lambda m: vals[m.group(1)], agg_script)
+        res = subprocess.run(
+            ["bash", "-e", "-c", rendered], capture_output=True, text=True,
+            env={
+                **os.environ, "CANDIDATE_FULL_CI": "false", "NEEDS_APPROVAL_WAIT": "true",
+                "APPROVAL_VERIFIED": "false", "BRIDGE_RESULT": "failure", "BRIDGE_FULL_CI": "",
+            },
+        )
+        self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
 
     def test_ui_e2e_jobs_gate_on_post_approval_full_ci_without_double_wait(self) -> None:
         ui_jobs = re.findall(r"^  (ui-[\w-]+):$", INTEG, re.MULTILINE)
@@ -1221,28 +1284,34 @@ class StaticCheckOwnershipTests(unittest.TestCase):
     def test_required_names_and_environment_distinct_suites_remain(self) -> None:
         for job, (required_name, draft_name) in REQUIRED_CHECK_SPECS.items():
             expr = scalar(job_block(CI, job), "name", 4)
-            for event, action, base_ref, draft, run_full_ci, expected in (
-                ("pull_request", "opened", "dev", True, "false", draft_name),
-                ("pull_request", "opened", "dev", False, "false", draft_name),
-                ("pull_request", "synchronize", "dev", False, "false", draft_name),
-                ("pull_request", "reopened", "dev", False, "false", draft_name),
-                ("pull_request", "ready_for_review", "dev", False, "false", draft_name),
-                ("pull_request", "ready_for_review", "dev", False, "true", required_name),
-                ("pull_request", "opened", "main", False, "true", required_name),
-                ("pull_request", "reopened", "main", False, "true", required_name),
-                ("pull_request", "synchronize", "main", False, "true", required_name),
-                ("pull_request", "ready_for_review", "main", False, "true", required_name),
-                ("push", "", "main", None, "true", required_name),
-                ("workflow_dispatch", "", "dev", None, "true", required_name),
+            for event, action, base_ref, draft, scope_res, run_full_ci, expected in (
+                ("pull_request", "opened", "dev", True, "success", "false", draft_name),
+                ("pull_request", "opened", "dev", False, "success", "false", draft_name),
+                ("pull_request", "synchronize", "dev", False, "success", "false", draft_name),
+                ("pull_request", "reopened", "dev", False, "success", "false", draft_name),
+                ("pull_request", "ready_for_review", "dev", False, "success", "false", draft_name),
+                ("pull_request", "ready_for_review", "dev", False, "failure", "false", required_name),
+                ("pull_request", "ready_for_review", "dev", False, "cancelled", "false", required_name),
+                ("pull_request", "ready_for_review", "dev", False, "success", "true", required_name),
+                ("pull_request", "opened", "main", False, "success", "true", required_name),
+                ("pull_request", "opened", "main", False, "success", "false", required_name),
+                ("pull_request", "reopened", "main", False, "success", "true", required_name),
+                ("pull_request", "synchronize", "main", False, "success", "true", required_name),
+                ("pull_request", "ready_for_review", "main", False, "success", "true", required_name),
+                ("push", "", "main", None, "success", "false", required_name),
+                ("push", "", "main", None, "success", "true", required_name),
+                ("workflow_dispatch", "", "dev", None, "success", "false", required_name),
+                ("workflow_dispatch", "", "dev", None, "success", "true", required_name),
             ):
                 ctx = {
                     "github.event_name": event,
                     "github.event.action": action,
                     "github.base_ref": base_ref,
                     "github.event.pull_request.draft": draft,
+                    "needs.scope.result": scope_res,
                     "needs.scope.outputs.run_full_ci": run_full_ci,
                 }
-                with self.subTest(job=job, event=event, action=action, base=base_ref, draft=draft, run_full_ci=run_full_ci):
+                with self.subTest(job=job, event=event, action=action, base=base_ref, draft=draft, scope_res=scope_res, run_full_ci=run_full_ci):
                     self.assertEqual(expression(expr, ctx), expected)
             for event, action, base_ref, draft, expected in (
                 ("pull_request", "opened", "dev", True, draft_name),
@@ -1260,6 +1329,7 @@ class StaticCheckOwnershipTests(unittest.TestCase):
                     "github.event.action": action,
                     "github.base_ref": base_ref,
                     "github.event.pull_request.draft": draft,
+                    "needs.scope.result": "cancelled",
                     "needs.scope.outputs.run_full_ci": "",
                 }
                 with self.subTest(job=job, empty_gate=True, event=event, action=action, base=base_ref, draft=draft):
@@ -1629,6 +1699,11 @@ class StaticCheckOwnershipTests(unittest.TestCase):
         self.assertIsNotNone(ci_py)
         self.assertIsNotNone(integ_py)
         self.assertEqual(ci_py.group(1), integ_py.group(1), "sync-sibling-full-ci Python must match byte-for-byte")
+        self.assertIn('or "61"', ci_py.group(1))
+        self.assertIn('or "5.0"', ci_py.group(1))
+        self.assertIn('or "300.0"', ci_py.group(1))
+        self.assertIn("is_gate_not_started", ci_py.group(1))
+        self.assertIn("GATE_WAIT_SECONDS", ci_py.group(1))
 
         ci_cond = scalar(ci_sync, "if", 4)
         for event, action, draft, base, head_repo, run_full, exp in (
@@ -1682,10 +1757,12 @@ class StaticCheckOwnershipTests(unittest.TestCase):
             runs: list[dict[str, object]],
             jobs_by_id: dict[int, list[dict[str, object]]],
             *,
+            jobs_seq_by_id: dict[int, list[list[dict[str, object]]]] | None = None,
             view_seq: list[str] | None = None,
             run_seq: list[dict[str, object]] | None = None,
             cancel_rc: int = 0,
             rerun_rc: int = 0,
+            gate_poll_attempts: int = 3,
         ) -> tuple[subprocess.CompletedProcess[str], str]:
             with tempfile.TemporaryDirectory(prefix="sync-sib-") as tmp:
                 tp = Path(tmp)
@@ -1695,6 +1772,10 @@ class StaticCheckOwnershipTests(unittest.TestCase):
                 jdir.mkdir()
                 for rid, jobs in jobs_by_id.items():
                     (jdir / f"{rid}.json").write_text(json.dumps([{"jobs": jobs}]), encoding="utf-8")
+                for rid, jseq in (jobs_seq_by_id or {}).items():
+                    for idx, jobs in enumerate(jseq):
+                        (jdir / f"{rid}_s{idx}.json").write_text(json.dumps([{"jobs": jobs}]), encoding="utf-8")
+                    (jdir / f"{rid}.len").write_text(str(len(jseq)), encoding="utf-8")
                 vseq = view_seq or [f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}']
                 for i, v in enumerate(vseq):
                     (tp / f"v_{i}.json").write_text(v, encoding="utf-8")
@@ -1708,6 +1789,12 @@ class StaticCheckOwnershipTests(unittest.TestCase):
                     f"if [ \"$1\" = \"api\" ] && [[ \"$2\" == */actions/runs\\?* ]]; then cat {tp}/runs.json; exit 0; fi\n"
                     f"if [ \"$1\" = \"api\" ] && [[ \"$2\" == */jobs* ]]; then\n"
                     f"  rid=$(echo \"$2\" | sed -E 's#.*/actions/runs/([0-9]+)/jobs.*#\\1#')\n"
+                    f"  if [ -f {jdir}/$rid.len ]; then\n"
+                    f"    n=$(cat {jdir}/$rid.n 2>/dev/null || echo 0); echo $((n+1)) > {jdir}/$rid.n\n"
+                    f"    max=$(cat {jdir}/$rid.len)\n"
+                    f"    idx=$n; if [ \"$idx\" -ge \"$max\" ]; then idx=$((max-1)); fi\n"
+                    f"    cat {jdir}/${{rid}}_s${{idx}}.json; exit 0\n"
+                    f"  fi\n"
                     f"  if [ -f {jdir}/$rid.json ]; then cat {jdir}/$rid.json; else echo '[{{\"jobs\":[]}}]'; fi; exit 0\n"
                     f"fi\n"
                     f"if [ \"$1\" = \"api\" ] && [ \"$2\" = \"--method\" ] && [ \"$3\" = \"POST\" ] && [[ \"$4\" == */cancel ]]; then\n"
@@ -1738,6 +1825,7 @@ class StaticCheckOwnershipTests(unittest.TestCase):
                     "CURRENT_WORKFLOW_PATH": current_wf,
                     "SIBLING_RECONCILE_RETRY_DELAYS": "0",
                     "SIBLING_RECONCILE_POLL_ATTEMPTS": "3",
+                    "SIBLING_RECONCILE_GATE_POLL_ATTEMPTS": str(gate_poll_attempts),
                     "SIBLING_RECONCILE_POLL_DELAY": "0",
                 })
                 return proc, log_path.read_text(encoding="utf-8") if log_path.exists() else ""
@@ -1882,6 +1970,119 @@ class StaticCheckOwnershipTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertEqual(log.count("/cancel"), 0, log)
             self.assertEqual(log.count("/rerun"), 0, log)
+
+        # Gate queued vs slow in_progress matrix for BOTH directions (ci-integ->ci, ci->ci-integ).
+        for current_wf, sib_id, sib_name, sib_path, gate_name, other_job, draft_job, full_job in (
+            (
+                ".github/workflows/ci-integ.yml", 9101, "CI", ".github/workflows/ci.yml",
+                "Change scope", "Spec source archive", "Smoke acceptance (draft fast check)", "Smoke acceptance",
+            ),
+            (
+                ".github/workflows/ci.yml", 9102, "CI (integration trunk)", ".github/workflows/ci-integ.yml",
+                "candidate", "Repo classification", "ci-integ (draft checkpoint)", "ci-integ",
+            ),
+        ):
+            sib_inprog = {
+                "id": sib_id, "name": sib_name, "path": sib_path, "event": "pull_request",
+                "head_sha": head_sha, "pull_requests": [{"number": 4799}],
+                "status": "in_progress", "conclusion": None, "run_attempt": 1,
+            }
+            with self.subTest(case="in_progress_run_with_queued_gate_skips", current_wf=current_wf):
+                proc, log = exec_sync(
+                    current_wf, [sib_inprog],
+                    {sib_id: [
+                        {"name": gate_name, "status": "queued", "conclusion": None},
+                        {"name": other_job, "status": "completed", "conclusion": "success"},
+                    ]},
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("has not started yet", proc.stdout)
+                self.assertEqual(log.count("/cancel"), 0, log)
+                self.assertEqual(log.count("/rerun"), 0, log)
+
+            with self.subTest(case="slow_gate_turns_draft_cancels_and_reruns_once", current_wf=current_wf):
+                inprog_jobs = [
+                    {"name": gate_name, "status": "in_progress", "conclusion": None},
+                    {"name": other_job, "status": "completed", "conclusion": "success"},
+                ]
+                draft_jobs = [
+                    {"name": gate_name, "status": "completed", "conclusion": "success"},
+                    {"name": draft_job, "status": "queued", "conclusion": None},
+                ]
+                proc, log = exec_sync(
+                    current_wf, [sib_inprog], {},
+                    jobs_seq_by_id={sib_id: [inprog_jobs, inprog_jobs, inprog_jobs, draft_jobs]},
+                    run_seq=[
+                        {"id": sib_id, "status": "in_progress", "run_attempt": 1},
+                        {"id": sib_id, "status": "in_progress", "run_attempt": 1},
+                        {"id": sib_id, "status": "in_progress", "run_attempt": 1},
+                        {"id": sib_id, "status": "completed", "conclusion": "cancelled", "run_attempt": 1},
+                    ],
+                    gate_poll_attempts=5,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual(log.count(f"runs/{sib_id}/cancel"), 1, log)
+                self.assertEqual(log.count(f"runs/{sib_id}/rerun"), 1, log)
+
+            with self.subTest(case="slow_gate_turns_full_skips_without_rerun", current_wf=current_wf):
+                inprog_jobs = [
+                    {"name": gate_name, "status": "in_progress", "conclusion": None},
+                    {"name": other_job, "status": "completed", "conclusion": "success"},
+                ]
+                full_jobs = [
+                    {"name": gate_name, "status": "completed", "conclusion": "success"},
+                    {"name": full_job, "status": "queued", "conclusion": None},
+                ]
+                proc, log = exec_sync(
+                    current_wf, [sib_inprog], {},
+                    jobs_seq_by_id={sib_id: [inprog_jobs, inprog_jobs, full_jobs]},
+                    run_seq=[{"id": sib_id, "status": "in_progress", "run_attempt": 1}],
+                    gate_poll_attempts=5,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual(log.count("/cancel"), 0, log)
+                self.assertEqual(log.count("/rerun"), 0, log)
+
+            with self.subTest(case="slow_gate_reaches_attempt2_mid_wait_skips", current_wf=current_wf):
+                inprog_jobs = [{"name": gate_name, "status": "in_progress", "conclusion": None}]
+                proc, log = exec_sync(
+                    current_wf, [sib_inprog], {sib_id: inprog_jobs},
+                    run_seq=[
+                        {"id": sib_id, "status": "in_progress", "run_attempt": 1},
+                        {"id": sib_id, "status": "in_progress", "run_attempt": 2},
+                    ],
+                    gate_poll_attempts=5,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual(log.count("/cancel"), 0, log)
+                self.assertEqual(log.count("/rerun"), 0, log)
+
+            with self.subTest(case="slow_gate_exhausted_unclassified_fails_loud", current_wf=current_wf):
+                inprog_jobs = [
+                    {"name": gate_name, "status": "in_progress", "conclusion": None},
+                    {"name": other_job, "status": "completed", "conclusion": "success"},
+                ]
+                proc, log = exec_sync(
+                    current_wf, [sib_inprog], {sib_id: inprog_jobs},
+                    run_seq=[{"id": sib_id, "status": "in_progress", "run_attempt": 1}],
+                    gate_poll_attempts=4,
+                )
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn("::error::", proc.stderr)
+                self.assertEqual(log.count("/cancel"), 0, log)
+                self.assertEqual(log.count("/rerun"), 0, log)
+
+            with self.subTest(case="slow_gate_exhausted_head_moved_exits_0", current_wf=current_wf):
+                inprog_jobs = [{"name": gate_name, "status": "in_progress", "conclusion": None}]
+                proc, log = exec_sync(
+                    current_wf, [sib_inprog], {sib_id: inprog_jobs},
+                    run_seq=[{"id": sib_id, "status": "in_progress", "run_attempt": 1}],
+                    view_seq=[f'{{"state":"OPEN","isDraft":false,"headRefOid":"{moved_sha}"}}'],
+                    gate_poll_attempts=3,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual(log.count("/cancel"), 0, log)
+                self.assertEqual(log.count("/rerun"), 0, log)
 
 
 class ParallelImageBuildTests(unittest.TestCase):

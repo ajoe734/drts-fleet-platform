@@ -3261,7 +3261,16 @@ def _draft_checkpoint_run_ids(checks: list[Any]) -> set[int]:
         action_run_id(check) for check in checks
         if isinstance(check, dict) and check.get("name") in MANDATORY_SUCCESS_CHECK_NAMES
     } - {None}
-    return draft_ids - genuine_ids
+    bridge_non_skipped_ids = {
+        action_run_id(check) for check in checks
+        if isinstance(check, dict)
+        and check.get("name") == TRANSITION_BRIDGE_CHECK_NAME
+        and not (
+            str(check.get("status") or "").upper() == "COMPLETED"
+            and str(check.get("conclusion") or "").upper() == "SKIPPED"
+        )
+    } - {None}
+    return draft_ids - genuine_ids - bridge_non_skipped_ids
 
 
 def _ci_evidence_sort_key(check: dict[str, Any]) -> tuple[bool, str, int]:
