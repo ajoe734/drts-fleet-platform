@@ -1057,7 +1057,9 @@ export function createUaCaller({
       }
       const match = matchesHeardNoticeAudio(wavBytes, expectedNoticeUlaw);
       if (!match.matched) {
-        throw new Error(`notice_audio_mismatch:${match.reason}`);
+        throw new Error(
+          `notice_audio_mismatch:${match.reason} heardMs=${match.heardDurationMs} expectedMs=${match.expectedDurationMs} coverage=${match.coverageRatio}`,
+        );
       }
       sendDtmf(digit, { durationMs, afterSpeechId: noticeSpeechId });
       return {
@@ -1309,6 +1311,7 @@ export async function drivePbxPairedConsentCall({
     return markerId;
   }
 
+  const rtpDirections = new Set();
   ua = createUaCaller({
     directory,
     playbackAssets,
@@ -1317,6 +1320,7 @@ export async function drivePbxPairedConsentCall({
     python,
     onFrame(frame) {
       onUaFrame?.(frame);
+      if (frame.type === "rtp") rtpDirections.add(frame.direction);
       if (frame.type === "speech_ended") {
         speechWaiters.get(frame.id)?.(frame);
       }
@@ -1416,6 +1420,15 @@ export async function drivePbxPairedConsentCall({
       `channels/${encodeURIComponent(carrierChannelId)}/answer`,
     );
 
+    // An ARI answer can precede PJSUA2 attaching its audio port. Establish
+    // duplex RTP with silence first, outside the approved notice and its marker.
+    await sendBufferedUlaw(Buffer.alloc(25 * FRAME_SAMPLES, 0xff), "rtp");
+    if (
+      !rtpDirections.has("ua_to_pbx_rtp") ||
+      !rtpDirections.has("pbx_to_ua_rtp")
+    ) {
+      throw new Error("notice_rtp_not_ready");
+    }
     const noticeMarkerId = await sendBufferedUlaw(noticeUlaw, "notice");
     const noticeVarsetPromise = untilEvent(
       (event) =>
@@ -1440,12 +1453,6 @@ export async function drivePbxPairedConsentCall({
     const noticeSourceEventId = `asterisk-recording-notice:${noticeMarkerId}`;
 
     await noticeSpeechPromise;
-    const pbxDtmfPromise = untilEvent(
-      (event) =>
-        event.type === "ChannelDtmfReceived" &&
-        event.channel?.id === carrierChannelId,
-      "pbx_dtmf_received",
-    );
     const consentResult = ua.sendNoticeConsent({
       digit: expectedDigit,
       noticeSpeechId: 1,
@@ -1456,8 +1463,15 @@ export async function drivePbxPairedConsentCall({
       pbxPlaybackCompleted: true,
       callId,
     });
-    const dtmfSent = await ua.dtmfSent();
-    const dtmfEvent = await pbxDtmfPromise;
+    const [dtmfSent, dtmfEvent] = await Promise.all([
+      ua.dtmfSent(),
+      untilEvent(
+        (event) =>
+          event.type === "ChannelDtmfReceived" &&
+          event.channel?.id === carrierChannelId,
+        "pbx_dtmf_received",
+      ),
+    ]);
     if (
       receivedDtmfCount !== 1 ||
       dtmfEvent.asterisk_id !== asteriskId ||
