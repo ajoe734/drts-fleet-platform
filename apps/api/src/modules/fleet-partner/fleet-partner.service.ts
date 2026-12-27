@@ -1601,11 +1601,7 @@ export class FleetPartnerService implements OnModuleInit {
       shareAmountMinor: number;
     },
   ) {
-    const settlementChannelKey = settlementChannelKeyForTrip({
-      orderSource: trip.orderSource,
-      businessDispatchSubtype: trip.businessDispatchSubtype,
-      partnerId: trip.partnerId,
-    });
+    const settlementChannelKey = settlementChannelKeyForTrip(trip);
     const sponsorFunded =
       input.orderId !== null && settlementChannelKey === "partner_airport";
     const statement = this.ensureStatement(
@@ -2468,11 +2464,7 @@ export class FleetPartnerService implements OnModuleInit {
     vehicle: VehicleRegistryRecord | null,
     fleetShareAmountMinor: number | null,
   ): FleetPartnerPortalTripRecord {
-    const settlementChannelKey = settlementChannelKeyForTrip({
-      orderSource: trip.orderSource,
-      businessDispatchSubtype: trip.businessDispatchSubtype,
-      partnerId: trip.partnerId,
-    });
+    const settlementChannelKey = settlementChannelKeyForTrip(trip);
     const sponsorFunded = settlementChannelKey === "partner_airport";
     return {
       orderId: trip.orderId,
