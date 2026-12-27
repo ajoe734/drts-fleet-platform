@@ -21,8 +21,11 @@ import {
   IdempotencyRepository,
   IdempotencyService,
 } from "../../../apps/api/src/common/idempotency";
+import { EventEmitter2 } from "../../../apps/api/node_modules/eventemitter2";
 import { BillingSettlementRepository } from "../../../apps/api/src/modules/billing-settlement/billing-settlement.repository";
 import { BillingSettlementService } from "../../../apps/api/src/modules/billing-settlement/billing-settlement.service";
+import { OWNED_MOBILITY_TRIP_COMPLETED_EVENT } from "../../../apps/api/src/modules/owned-mobility/owned-mobility-events";
+import type { OwnedMobilityService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
 import { OwnedMobilityController } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.controller";
 import { TenantPartnerController } from "../../../apps/api/src/modules/tenant-partner/tenant-partner.controller";
 import { TenantPartnerService } from "../../../apps/api/src/modules/tenant-partner/tenant-partner.service";
@@ -54,6 +57,7 @@ describe.skipIf(!hostedPaymentEnabled)(
       );
       return { ...f, database, repo };
     }
+
     async function actor() {
       const f = await nativeFixture();
       // The route's real FK must reference the same entry used by the normal
@@ -63,6 +67,7 @@ describe.skipIf(!hostedPaymentEnabled)(
       });
       return { ...f, who: await f.identity() };
     }
+
     async function counts(quoteId: string) {
       return (
         await h.pool!.query(
@@ -74,6 +79,60 @@ describe.skipIf(!hostedPaymentEnabled)(
         )
       ).rows[0];
     }
+
+    async function completeRide(
+      service: OwnedMobilityService,
+      orderId: string,
+      at: (seconds: number) => string,
+    ) {
+      const mobility = new OwnedMobilityController(
+        service,
+        service.getIdempotencyService(),
+      );
+      const advanceTo = (seconds: number) => {
+        vi.setSystemTime(at(seconds));
+        return new Date().toISOString();
+      };
+      // Dispatch after the reservation lead time, then drive the 900 s route.
+      advanceTo(122);
+      const job = await mobility.dispatchOrder(
+        orderId,
+        { mode: "auto" },
+        undefined,
+        randomUUID(),
+      );
+      const {
+        data: { taskId },
+      } = await mobility.assignDispatch(
+        {
+          dispatchJobId: job.data.dispatchJobId,
+          vehicleId: "vehicle-referral-001",
+          driverId: "driver-referral-001",
+        },
+        undefined,
+        randomUUID(),
+      );
+      await service.acceptDriverTask(taskId, { acceptedAt: advanceTo(123) });
+      await service.departDriverTask(taskId, { departedAt: advanceTo(124) });
+      await service.arrivedPickup(taskId, { arrivedAt: advanceTo(304) });
+      await service.startDriverTask(taskId, { startedAt: advanceTo(324) });
+      const completedAt = advanceTo(1224);
+      await service.completeDriverTask(taskId, {
+        completedAt,
+        actualDistanceKm: 8.4,
+        actualDurationSec: 900,
+        fare: { currency: "NTD", amountMinor: 28000 },
+        actualFareBreakdown: {
+          startMinor: 8500,
+          distanceMinor: 18000,
+          delayMinor: 1500,
+          nightMinor: 0,
+        },
+        proof: { photos: ["cmVmZXJyYWwtcHJvb2Y="] },
+      });
+      return completedAt;
+    }
+
     it("uses the published program on the first quote, statement and CSV and retains the completed rate", async () => {
       const f = await nativeFixture();
       const { service, entry } = f;
@@ -90,10 +149,9 @@ describe.skipIf(!hostedPaymentEnabled)(
         new IdempotencyRepository(f.database),
       );
       Reflect.set(service, "idempotencyService", idempotency);
-      const mobility = new OwnedMobilityController(service, idempotency);
 
       // Each first request gets a separate pre-publication cache and PG pool.
-      // Only the fixture's synthetic identity links and consent are shared.
+      // Identity links and consent use the shared synthetic fixture.
       const peers = [f.partner];
       function peer(db = h.peerDatabase()) {
         const partner = new TenantPartnerService(
@@ -120,6 +178,11 @@ describe.skipIf(!hostedPaymentEnabled)(
         return { partner, billing, portal };
       }
       const passenger = peer(f.database);
+      const events = new EventEmitter2();
+      events.on(OWNED_MOBILITY_TRIP_COMPLETED_EVENT, (event) =>
+        passenger.billing.handleOwnedMobilityTripCompleted(event),
+      );
+      Reflect.set(service, "eventEmitter", events);
       Reflect.set(service, "tenantPartnerService", passenger.partner);
       const reader = peer();
       const exporter = peer();
@@ -181,43 +244,7 @@ describe.skipIf(!hostedPaymentEnabled)(
           who,
         );
 
-        vi.setSystemTime(at(122));
-        const job = await mobility.dispatchOrder(
-          orderId,
-          { mode: "auto" },
-          undefined,
-          randomUUID(),
-        );
-        const {
-          data: { taskId },
-        } = await mobility.assignDispatch(
-          {
-            dispatchJobId: job.data.dispatchJobId,
-            vehicleId: "vehicle-referral-001",
-            driverId: "driver-referral-001",
-          },
-          undefined,
-          randomUUID(),
-        );
-        await service.acceptDriverTask(taskId, { acceptedAt: at(123) });
-        await service.departDriverTask(taskId, { departedAt: at(124) });
-        await service.arrivedPickup(taskId, { arrivedAt: at(304) });
-        await service.startDriverTask(taskId, { startedAt: at(324) });
-        const completedAt = at(1224);
-        vi.setSystemTime(completedAt);
-        await service.completeDriverTask(taskId, {
-          completedAt,
-          actualDistanceKm: 8.4,
-          actualDurationSec: 900,
-          fare: { currency: "NTD", amountMinor: 28000 },
-          actualFareBreakdown: {
-            startMinor: 8500,
-            distanceMinor: 18000,
-            delayMinor: 1500,
-            nightMinor: 0,
-          },
-          proof: { photos: ["cmVmZXJyYWwtcHJvb2Y="] },
-        });
+        const completedAt = await completeRide(service, orderId, at);
         const order = await f.repo.findOrderById(orderId);
         expect(order).toMatchObject({
           status: "completed",
@@ -264,10 +291,26 @@ describe.skipIf(!hostedPaymentEnabled)(
           },
         ]);
         const csv = await download();
-        expect(csv.toString()).toContain(orderId);
-        expect(csv.toString()).toContain(detail.artifactRef.manifestHash);
-        expect(csv.toString()).toContain('"percent","20"');
+        const text = csv.toString("utf8");
+        expect(text).toContain(orderId);
+        expect(text).toContain(detail.artifactRef.manifestHash);
+        expect(text).toContain('"percent","20"');
+        expect(text).toContain("56.00");
 
+        const empty = await reader.portal.getPartnerReferralStatement(
+          identity,
+          "2021-02",
+        );
+        expect(empty.data).toMatchObject({
+          lines: [],
+          totals: {
+            tripCount: 0,
+            gmv: { amountMinor: 0 },
+            shareTotal: { amountMinor: 0 },
+          },
+        });
+
+        vi.setSystemTime(at(1225));
         await publishRate(25, 1225);
         expect(
           (await reader.billing.resolveReferralRevenueShareRule(slug, at(1225)))
@@ -278,6 +321,7 @@ describe.skipIf(!hostedPaymentEnabled)(
         expect(await f.repo.findOrderById(orderId)).toEqual(order);
       } finally {
         vi.useRealTimers();
+        await service.onModuleDestroy();
         for (const instance of peers) instance.onModuleDestroy();
       }
     });
