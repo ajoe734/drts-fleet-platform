@@ -156,7 +156,7 @@ function fullNormalizedCorrelation(
 export function matchesHeardNoticeAudio(
   heardWavBytes,
   expectedNoticeUlaw,
-  { minMatchRatio = 0.85, minDurationRatio = 0.95 } = {},
+  { minMatchRatio = 0.85, minDurationRatio = 1 } = {},
 ) {
   if (
     !Number.isFinite(minMatchRatio) ||
@@ -504,12 +504,10 @@ export function verifyNoticeDtmfAndPairedClosure(input) {
   }
   const noticePbxEndedMs = parseIsoMs(notice?.pbxEndedAt);
   const noticeDurationInvalid =
-    (notice?.expectedDurationMs !== undefined ||
-      notice?.heardDurationMs !== undefined) &&
-    (!Number.isFinite(notice?.expectedDurationMs) ||
-      notice.expectedDurationMs <= 0 ||
-      !Number.isFinite(notice?.heardDurationMs) ||
-      notice.heardDurationMs < notice.expectedDurationMs * 0.95);
+    !Number.isFinite(notice?.expectedDurationMs) ||
+    notice.expectedDurationMs <= 0 ||
+    !Number.isFinite(notice?.heardDurationMs) ||
+    notice.heardDurationMs < notice.expectedDurationMs;
   if (
     !Number.isSafeInteger(notice?.speechId) ||
     notice.speechId < 1 ||
@@ -566,8 +564,7 @@ export function verifyNoticeDtmfAndPairedClosure(input) {
   }
   if (
     !isNonEmptyString(pbxDtmf?.sourceEventId) ||
-    (pbxDtmf?.noticeSourceEventId !== undefined &&
-      pbxDtmf.noticeSourceEventId !== notice?.sourceEventId)
+    pbxDtmf?.noticeSourceEventId !== notice?.sourceEventId
   ) {
     reasons.push("pbx_dtmf_source_mismatch");
   }
@@ -598,17 +595,19 @@ export function verifyNoticeDtmfAndPairedClosure(input) {
   }
   if (!isNonEmptyString(pairedRecording?.recordingId)) {
     reasons.push("paired_recording_id_missing");
+  } else if (pairedRecording.recordingId !== pairedRecording.captureId) {
+    reasons.push("paired_recording_id_mismatch");
   }
 
   const captureId = pairedRecording?.captureId;
   const stasisEndAt = pairedRecording?.stasisEndAt;
   if (
-    stasisEnd !== undefined &&
-    (stasisEnd?.callId !== callId ||
-      stasisEnd?.channelId !== carrierChannelId ||
-      stasisEnd?.carrierLegId !== carrierLegId ||
-      stasisEnd?.asteriskId !== notice?.asteriskId ||
-      stasisEnd?.occurredAt !== stasisEndAt)
+    !stasisEnd ||
+    stasisEnd.callId !== callId ||
+    stasisEnd.channelId !== carrierChannelId ||
+    stasisEnd.carrierLegId !== carrierLegId ||
+    stasisEnd.asteriskId !== notice?.asteriskId ||
+    stasisEnd.occurredAt !== stasisEndAt
   ) {
     reasons.push("paired_recording_stasis_end_mismatch");
   }
@@ -784,7 +783,7 @@ export function createUaCaller({
   function handleDtmfSent(observed) {
     const durationMs = observed.duration_ms;
     const afterSpeechId = observed.after_speech_id;
-    const callId = observed.call_id ?? activeCallId;
+    const callId = observed.call_id;
     const startedAtMs =
       observed.started_us !== undefined
         ? clock.fromMonotonicUs(observed.started_us)
@@ -838,7 +837,7 @@ export function createUaCaller({
       heardSpeech.set(frame.id, {
         id: frame.id,
         callId: activeCallId,
-        startedAtMs: speechStartedAt.get(frame.id) ?? frame.atMs,
+        startedAtMs: speechStartedAt.get(frame.id),
         atMs: frame.atMs,
         audio: frame.audio,
       });
@@ -997,13 +996,11 @@ export function createUaCaller({
       pbxNoticeEndedAt,
       pbxPlaybackCompleted,
       callId,
-      minMatchRatio = 0.85,
-      minDurationRatio = 0.95,
     } = {}) {
       if (closed || !activeCallId || !child?.stdin?.writable) {
         throw new Error("ua_not_active");
       }
-      if (callId !== undefined && callId !== activeCallId) {
+      if (callId !== activeCallId) {
         throw new Error("notice_call_id_mismatch");
       }
       if (
@@ -1014,12 +1011,10 @@ export function createUaCaller({
       ) {
         throw new Error("notice_not_heard");
       }
-      if (pbxPlaybackCompleted === false) {
-        throw new Error("notice_playback_incomplete");
-      }
       if (
-        pbxNoticeEndedAt !== undefined &&
-        !Number.isFinite(parseIsoMs(pbxNoticeEndedAt))
+        pbxPlaybackCompleted !== true ||
+        !isCanonicalIso(pbxNoticeEndedAt) ||
+        parseIsoMs(pbxNoticeEndedAt) > Date.now()
       ) {
         throw new Error("notice_playback_incomplete");
       }
@@ -1031,13 +1026,19 @@ export function createUaCaller({
       }
       const expectedSha256 = sha256Hex(expectedNoticeUlaw);
       if (
-        expectedNoticeSha256 !== undefined &&
-        (!isSha256(expectedNoticeSha256) ||
-          expectedNoticeSha256 !== expectedSha256)
+        !isSha256(expectedNoticeSha256) ||
+        expectedNoticeSha256 !== expectedSha256
       ) {
         throw new Error("notice_audio_mismatch:expected_sha256_mismatch");
       }
       const heard = heardSpeech.get(noticeSpeechId);
+      if (
+        !Number.isFinite(heard.startedAtMs) ||
+        !Number.isFinite(heard.atMs) ||
+        heard.atMs <= heard.startedAtMs
+      ) {
+        throw new Error("notice_not_heard");
+      }
       if (!isNonEmptyString(heard.audio?.path)) {
         throw new Error("notice_audio_mismatch:missing_audio");
       }
@@ -1049,15 +1050,12 @@ export function createUaCaller({
       }
       const heardWavSha256 = sha256Hex(wavBytes);
       if (
-        heard.audio.sha256 !== undefined &&
-        (!isSha256(heard.audio.sha256) || heard.audio.sha256 !== heardWavSha256)
+        !isSha256(heard.audio.sha256) ||
+        heard.audio.sha256 !== heardWavSha256
       ) {
         throw new Error("notice_audio_mismatch:audio_digest_mismatch");
       }
-      const match = matchesHeardNoticeAudio(wavBytes, expectedNoticeUlaw, {
-        minMatchRatio,
-        minDurationRatio,
-      });
+      const match = matchesHeardNoticeAudio(wavBytes, expectedNoticeUlaw);
       if (!match.matched) {
         throw new Error(`notice_audio_mismatch:${match.reason}`);
       }
@@ -1198,6 +1196,8 @@ export async function drivePbxPairedConsentCall({
   );
   await opened(events);
 
+  let carrierChannelId;
+  let receivedDtmfCount = 0;
   const eventWaiters = [];
   events.addEventListener("message", ({ data }) => {
     if (typeof data !== "string") return;
@@ -1206,6 +1206,13 @@ export async function drivePbxPairedConsentCall({
       parsed = JSON.parse(data);
     } catch {
       return;
+    }
+    if (
+      carrierChannelId &&
+      parsed.type === "ChannelDtmfReceived" &&
+      parsed.channel?.id === carrierChannelId
+    ) {
+      receivedDtmfCount++;
     }
     for (const waiter of [...eventWaiters]) {
       if (waiter.matches(parsed)) {
@@ -1238,7 +1245,6 @@ export async function drivePbxPairedConsentCall({
   let media;
   let mediaChannelId;
   let bridgeId;
-  let carrierChannelId;
   let carrierChannelName;
   let asteriskId;
   let carrierLegId;
@@ -1344,6 +1350,12 @@ export async function drivePbxPairedConsentCall({
       asteriskId,
     });
     carrierLegId = admitted.carrierLegId;
+    if (
+      admitted.recordingNotice?.audioSha256 !== sha256Hex(noticeUlaw) ||
+      admitted.recordingNotice.expectedDigit !== expectedDigit
+    ) {
+      throw new Error("notice_policy_mismatch");
+    }
 
     bridgeId = `bridge-paired-${randomUUID()}`;
     mediaChannelId = `media-${randomUUID()}`;
@@ -1419,6 +1431,9 @@ export async function drivePbxPairedConsentCall({
       { variable: "DRTS_RECORDING_NOTICE_CLOCK", value: noticeMarkerId },
     );
     const noticeVarset = await noticeVarsetPromise;
+    if (noticeVarset.asterisk_id !== asteriskId) {
+      throw new Error("notice_asterisk_mismatch");
+    }
     const noticePbxEndedAt = new Date(
       Date.parse(noticeVarset.timestamp),
     ).toISOString();
@@ -1436,13 +1451,20 @@ export async function drivePbxPairedConsentCall({
       noticeSpeechId: 1,
       durationMs: DEFAULT_DTMF_DURATION_MS,
       expectedNoticeUlaw: noticeUlaw,
-      expectedNoticeSha256: sha256Hex(noticeUlaw),
+      expectedNoticeSha256: admitted.recordingNotice.audioSha256,
       pbxNoticeEndedAt: noticePbxEndedAt,
       pbxPlaybackCompleted: true,
       callId,
     });
     const dtmfSent = await ua.dtmfSent();
     const dtmfEvent = await pbxDtmfPromise;
+    if (
+      receivedDtmfCount !== 1 ||
+      dtmfEvent.asterisk_id !== asteriskId ||
+      dtmfEvent.digit !== dtmfSent.digit
+    ) {
+      throw new Error("pbx_consent_mismatch");
+    }
     const pbxDtmfOccurredAt = new Date(
       Date.parse(dtmfEvent.timestamp),
     ).toISOString();
@@ -1464,6 +1486,7 @@ export async function drivePbxPairedConsentCall({
       heardWavSha256: consentResult.heardWavSha256,
       expectedDurationMs: consentResult.match.expectedDurationMs,
       heardDurationMs: consentResult.match.heardDurationMs,
+      coverageRatio: consentResult.match.coverageRatio,
       correlation: consentResult.match.correlation,
       headCorrelation: consentResult.match.headCorrelation,
       tailCorrelation: consentResult.match.tailCorrelation,
@@ -1561,6 +1584,12 @@ export async function drivePbxPairedConsentCall({
     }
     const stasisEndEvent = await stasisEndPromise;
     stopSilencePump();
+    const sentDtmfCount = ua.dtmfReceipts().length;
+    if (sentDtmfCount !== 1 || receivedDtmfCount !== 1) {
+      throw new Error("dtmf_count_mismatch");
+    }
+    // A late duplicate or mismatched UA frame also invalidates the receipt.
+    await ua.dtmfSent();
     const stasisEndAt = new Date(
       Date.parse(stasisEndEvent.timestamp),
     ).toISOString();
@@ -1625,6 +1654,8 @@ export async function drivePbxPairedConsentCall({
       bridgeId,
       captureId,
       activeCursor,
+      sentDtmfCount,
+      receivedDtmfCount,
       notice,
       dtmfSent,
       pbxDtmf,

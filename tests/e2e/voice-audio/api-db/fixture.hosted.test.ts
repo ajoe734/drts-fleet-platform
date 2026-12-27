@@ -81,6 +81,7 @@ import { AriHttpClient } from "../../../../apps/voice-media-worker/src/pbx/ari-h
 import {
   cutPbxPairedCaptureAtStasisEnd,
   decodePbxPairedCapture,
+  pairedCaptureBytes,
   parsePbxPairedCaptureCursor,
 } from "../../../../apps/voice-media-worker/src/recording/pbx-paired-pcm";
 import { captureR03CallerEvidence } from "../../../unit/voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
@@ -134,8 +135,8 @@ const { EventEmitter2 } = createRequire(
   >[0];
 };
 
-// Opt in only on the approved hosted sidecar. Synthetic boundary events here
-// exercise the database lifecycle. They provide no SIP, live media or audio evidence.
+// D1 alone exercises the database lifecycle with synthetic boundary events.
+// Only the separate, opt-in real_pbx_same_call result can attest to SIP media.
 describe.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
   "voice audio hosted D1 prerequisites and handoff",
   () => {
@@ -2306,8 +2307,14 @@ async function verifyRealPbxSameCallDispatch(params: {
         sessionId = admitted.sessionId;
         legId = admitted.carrierLegId;
         const session = await sessionService.getSession(sessionId);
+        expect(session.providerCallId).toBe(carrierChannelId);
         apiCallId = session.callId;
-        return { sessionId, carrierLegId: legId, apiCallId };
+        return {
+          sessionId,
+          carrierLegId: legId,
+          apiCallId,
+          recordingNotice: admitted.recordingNotice,
+        };
       },
       async onNoticeAndConsent(ev: {
         notice: {
@@ -2756,6 +2763,28 @@ async function verifyRealPbxSameCallDispatch(params: {
     // Finding 3: Real PBX same-call verification must succeed with zero reasons.
     expect(pbxRun.verification.ok).toBe(true);
     expect(pbxRun.verification.reasons).toEqual([]);
+    expect(pbxRun.notice.coverageRatio).toBe(1);
+    expect(pbxRun.sentDtmfCount).toBe(1);
+    expect(pbxRun.receivedDtmfCount).toBe(1);
+    const consentEvents = await database.query<{
+      leg_id: string;
+      provider_account_id: string;
+      source_event_id: string;
+      occurred_at: Date;
+    }>(
+      `SELECT leg_id, provider_account_id, source_event_id, occurred_at
+         FROM voice.session_event
+        WHERE voice_session_id = $1 AND event_type = $2`,
+      [sessionId, PBX_RECORDING_CONSENT],
+    );
+    expect(consentEvents.rows).toEqual([
+      {
+        leg_id: legId,
+        provider_account_id: endpoint,
+        source_event_id: pbxRun.pbxDtmf.sourceEventId,
+        occurred_at: new Date(pbxRun.pbxDtmf.occurredAt),
+      },
+    ]);
 
     // Independently verify using the production Worker AriHttpClient + pbx-paired-pcm.ts.
     const workerFinal = await ariClient.readFinalPairedRecording(
@@ -2771,6 +2800,19 @@ async function verifyRealPbxSameCallDispatch(params: {
       "terminal",
     );
     expect(parsedCursor).not.toBeNull();
+    // The final spool must extend the exact prefix observed while this leg
+    // was still in the bridge, including the recording's sample-zero clock.
+    const active = pbxRun.activeCursor;
+    expect(parsedCursor!.sampleZeroUtc).toBe(active.sampleZeroUtc);
+    expect(
+      parsedCursor!.terminalCutoff!.carrierEndSample,
+    ).toBeGreaterThanOrEqual(active.committedSamples);
+    expect(
+      decodePbxPairedCapture(
+        pbxRun.rawPcmBytes.subarray(0, pairedCaptureBytes(active)),
+        active,
+      ),
+    ).not.toBeNull();
     const decoded = decodePbxPairedCapture(pbxRun.rawPcmBytes, parsedCursor!);
     expect(decoded).not.toBeNull();
     const cut = cutPbxPairedCaptureAtStasisEnd(
@@ -2935,6 +2977,10 @@ async function verifyRealPbxSameCallDispatch(params: {
       noticeTailCorrelation: pbxRun.notice.tailCorrelation,
       noticeExpectedMs: pbxRun.notice.expectedDurationMs,
       noticeHeardMs: pbxRun.notice.heardDurationMs,
+      noticeCoverageRatio: pbxRun.notice.coverageRatio,
+      dtmfSentCount: pbxRun.sentDtmfCount,
+      dtmfReceivedCount: pbxRun.receivedDtmfCount,
+      dtmfConsentEventCount: consentEvents.rows.length,
       dtmfDigit: pbxRun.pbxDtmf.digit,
       dtmfDurationMs: pbxRun.pbxDtmf.durationMs,
       dtmfAfterSpeechId: pbxRun.dtmfSent.afterSpeechId,
@@ -2943,6 +2989,8 @@ async function verifyRealPbxSameCallDispatch(params: {
         pbxRun.pbxDtmf.durationMs -
         Date.parse(pbxRun.notice.pbxEndedAt),
       pairedCaptureEndMs: workerFinal.endMs,
+      activeSamples: active.committedSamples,
+      activePrefixSha256: active.prefixSha256,
       pairedCaptureUtcStart: workerFinal.utcStart,
       pairedCaptureUtcEnd: workerFinal.utcEnd,
       stasisEndAt: workerFinal.stasisEndAt,
