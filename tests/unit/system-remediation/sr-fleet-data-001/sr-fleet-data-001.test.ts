@@ -96,7 +96,7 @@ describe("SR-FLEET-DATA-001: Fleet Data Source Unification and Error Handling", 
           currentVehiclePlateNo: "XYZ-9876",
           workState: "offline",
           licensesValid: true,
-          supportedServiceBuckets: ["standard_taxi"],
+          supportedServiceBuckets: ["standard_taxi", "business_dispatch"],
           dispatchEligible: false,
         },
       ]);
@@ -117,6 +117,16 @@ describe("SR-FLEET-DATA-001: Fleet Data Source Unification and Error Handling", 
       expect(dashboard.driverStatusSummary.online).not.toBe("96");
       expect(dashboard.driverStatusSummary.offline).toBe("1");
       expect(dashboard.dispatchable).toBe("1");
+      expect(dashboard.supply).toContainEqual({
+        svc: "realtime",
+        n: "1",
+        pct: 50,
+      });
+      expect(dashboard.supply).toContainEqual({
+        svc: "business",
+        n: "0",
+        pct: 0,
+      });
       expect(dashboard.periodMonth).toBe("2026-09");
       expect(dashboard.dataTimestamp).toBeDefined();
     });
