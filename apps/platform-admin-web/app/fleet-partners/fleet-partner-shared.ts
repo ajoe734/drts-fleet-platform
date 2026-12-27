@@ -275,16 +275,22 @@ export function normalizeRuleRecord(
 ): FleetPartnerRevenueShareRuleRecord {
   const record = asObject(input);
 
+  const appliesTo =
+    (firstString(record, "appliesTo") as FleetRuleAppliesTo) || "all_trips";
+  const scopeValue = (scope: FleetRuleAppliesTo, value: unknown) =>
+    appliesTo === scope ? asString(value) || undefined : undefined;
+
   return {
     ruleId: firstString(record, "ruleId", "id"),
     fleetPartnerId: firstString(record, "fleetPartnerId"),
-    appliesTo:
-      (firstString(record, "appliesTo") as FleetRuleAppliesTo) || "all_trips",
-    serviceProduct: asString(record.serviceProduct) || undefined,
-    tenantServiceProgramId:
-      asString(record.tenantServiceProgramId) || undefined,
-    sourcePlatform: asString(record.sourcePlatform) || undefined,
-    driverGroup: asString(record.driverGroupId) || undefined,
+    appliesTo,
+    serviceProduct: scopeValue("service_product", record.serviceProduct),
+    tenantServiceProgramId: scopeValue(
+      "tenant_program",
+      record.tenantServiceProgramId,
+    ),
+    sourcePlatform: scopeValue("platform_source", record.sourcePlatform),
+    driverGroup: scopeValue("driver_group", record.driverGroupId),
     formula:
       (firstString(record, "formula") as FleetRuleFormula) ||
       "percent_of_gross",
@@ -502,13 +508,13 @@ export async function createRevenueShareRule(
     effectiveFrom: form.effectiveFrom,
   };
 
-  if (form.serviceProduct) {
+  if (form.appliesTo === "service_product" && form.serviceProduct) {
     body.serviceProduct = form.serviceProduct;
   }
-  if (form.tenantServiceProgramId) {
+  if (form.appliesTo === "tenant_program" && form.tenantServiceProgramId) {
     body.tenantServiceProgramId = form.tenantServiceProgramId;
   }
-  if (form.sourcePlatform) {
+  if (form.appliesTo === "platform_source" && form.sourcePlatform) {
     body.sourcePlatform = form.sourcePlatform;
   }
   if (form.appliesTo === "driver_group" && form.driverGroup) {
