@@ -3841,6 +3841,152 @@ describe("UV-PBX-002: AriEventStreamClient (the real ARI event WebSocket entry p
   });
 });
 
+describe("UV-PBX-002: chan_websocket DTMF_END on the ExternalMedia leg", () => {
+  const connectionId = "conn-em-1";
+  const notice = "DTMF_END digit:1 channel_id:em-1";
+  const media = { id: "em-1", name: "WebSocket/conn-em-1/1" };
+  const greeting = buildMediaStartText({
+    connectionId,
+    channel: media.name,
+    format: "ulaw",
+    optimalFrameSize: 160,
+    ptimeMs: 20,
+  }).replace("channel_id:1798052089.1", "channel_id:em-1");
+
+  async function openCarrier() {
+    const controller = new StasisCallController(
+      new FakeAriClient(),
+      fakeAdmissionPort(() => ({
+        sessionId: "session-1",
+        carrierLegId: "leg-1",
+        callAuthorityToken: "token-1",
+        lineCapability: FIXTURE_LINE_CAPABILITY,
+      })),
+      CONTROLLER_OPTIONS,
+    );
+    const inbound = inboundStasisStart("chan-1", LINE_BINDING.dnis, "");
+    inbound.channel.creationtime = "2026-12-27T00:00:00.000Z";
+    await controller.handleEvent(inbound);
+    const attach = () =>
+      controller.handleEvent(externalMediaStasisStart(media, "session-1"));
+    const receive = (data: string) =>
+      controller.handleExternalMediaTextFrame(connectionId, data);
+    return { controller, carrier: inbound.channel, attach, receive };
+  }
+
+  it("keeps the socket and its pending playback marker intact and leaves consent evidence to carrier ARI", async () => {
+    const { controller, carrier, attach } = await openCarrier();
+    await attach();
+    const dtmf = vi.fn();
+    const evidence = vi.fn();
+    controller.on("call.dtmf", dtmf);
+    controller.on("call.carrier_dtmf", evidence);
+    const ws = new FakePbxWebSocket();
+    const onClosed = vi.fn();
+    const onInboundAudio = vi.fn();
+    const socket = new ExternalMediaSocket(connectionId, ws, controller, {
+      onClosed,
+      onInboundAudio,
+    });
+    ws.fire("message", { data: greeting });
+    const fence = socket.capturePlaybackFence();
+    socket.sendAudio(new Uint8Array(160));
+    const done = vi.fn();
+    const boundary = socket
+      .awaitPlaybackBoundary(fence, AbortSignal.timeout(2000))
+      .then(done, done);
+    const sent = [...ws.sent];
+    const marker = /^STOP_MEDIA_BUFFERING (\S+)$/.exec(
+      String(sent.at(-1)),
+    )?.[1];
+    expect(marker).toBeTruthy();
+
+    ws.fire("message", { data: notice });
+    await flushAsync();
+    expect(ws.closed).toBe(false);
+    expect(onClosed).not.toHaveBeenCalled();
+    expect(ws.sent).toEqual(sent);
+    expect(onInboundAudio).not.toHaveBeenCalled();
+    expect(done).not.toHaveBeenCalled();
+    expect(socket.isPlaybackFenceCurrent(fence)).toBe(true);
+    expect(dtmf).not.toHaveBeenCalled();
+    expect(evidence).not.toHaveBeenCalled();
+
+    ws.fire("message", { data: `MEDIA_BUFFERING_COMPLETED ${marker}` });
+    await boundary;
+    expect(done).toHaveBeenCalledExactlyOnceWith({
+      connectionId,
+      sessionId: "session-1",
+      markerId: marker,
+    });
+    await controller.handleEvent({
+      type: "ChannelDtmfReceived",
+      application: CONTROLLER_OPTIONS.stasisAppName,
+      channel: carrier,
+      asterisk_id: "pbx-1",
+      timestamp: "2026-12-27T00:00:01.000Z",
+      duration_ms: 160,
+      digit: "1",
+    });
+    // The PBX can also deliver its media notification after carrier ARI.
+    ws.fire("message", { data: notice });
+    expect(ws.closed).toBe(false);
+    expect(dtmf).toHaveBeenCalledOnce();
+    expect(evidence).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        sessionId: "session-1",
+        carrierChannelId: carrier.id,
+        carrierLegId: "leg-1",
+        digit: "1",
+        durationMs: 160,
+        sourceEventId: expect.stringMatching(/^asterisk-dtmf:[a-f0-9]{64}$/),
+      }),
+    );
+  });
+
+  it.each(["greeting", "attachment"])(
+    "requires both media gates when %s arrives first and rejects late frames after StasisEnd",
+    async (first) => {
+      const { controller, carrier, attach, receive } = await openCarrier();
+      const greet = () => expect(receive(greeting).kind).toBe("media_start");
+      if (first === "greeting") greet();
+      else await attach();
+      expect(receive(notice).kind).toBe("rejected");
+      if (first === "greeting") await attach();
+      else greet();
+      expect(receive(notice)).toEqual({ kind: "dtmf_end" });
+      await controller.handleEvent({
+        type: "StasisEnd",
+        application: CONTROLLER_OPTIONS.stasisAppName,
+        channel: carrier,
+      });
+      expect(receive(notice).kind).toBe("rejected");
+    },
+  );
+
+  it("rejects an unknown connection, carrier ID, foreign media ID and malformed control frames", async () => {
+    const { controller, attach, receive } = await openCarrier();
+    await attach();
+    expect(receive(greeting).kind).toBe("media_start");
+    expect(
+      controller.handleExternalMediaTextFrame("conn-other", notice).kind,
+    ).toBe("rejected");
+    for (const frame of [
+      "DTMF_END digit:1 channel_id:chan-1",
+      "DTMF_END digit:1 channel_id:em-2",
+      "DTMF_END digit:1",
+      "DTMF_END digit: channel_id:em-1",
+      "DTMF_END digit:11 channel_id:em-1",
+      "DTMF_END digit:X channel_id:em-1",
+      "DTMF_END channel_id:em-1 digit:1",
+      "DTMF_BEGIN digit:1 channel_id:em-1",
+      notice + " digit:1",
+      notice + "\n",
+    ])
+      expect(receive(frame).kind, frame).toBe("rejected");
+  });
+});
+
 describe("UV-PBX-002: ExternalMediaSocket (the real chan_websocket media transport entry point)", () => {
   async function admittedControllerAndConnection() {
     const ari = new FakeAriClient();
