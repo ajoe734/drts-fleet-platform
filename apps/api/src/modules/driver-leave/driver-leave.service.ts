@@ -183,7 +183,7 @@ export class DriverLeaveService {
       if (leave.status === "approved") {
         const startMs = new Date(leave.startTime).getTime();
         const endMs = new Date(leave.endTime).getTime();
-        if (targetMs >= startMs && targetMs <= endMs) {
+        if (targetMs >= startMs && targetMs < endMs) {
           return leave;
         }
       }

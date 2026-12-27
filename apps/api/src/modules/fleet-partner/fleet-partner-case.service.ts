@@ -321,9 +321,8 @@ export class FleetPartnerCaseService {
   private cases = new Map<string, FleetCaseItem>();
   private timelines = new Map<string, FleetCaseTimelineEvent[]>();
   private attachments = new Map<string, FleetCaseAttachmentRecord>();
-  private replies = new Map<string, FleetCaseReplyRecord>();
   private repliesByIdempotencyKey = new Map<string, FleetCaseReplyRecord>();
-  private pendingSettlementReplies = new Map<
+  private pendingComplaintReplies = new Map<
     string,
     Promise<FleetCaseReplyRecord>
   >();
@@ -1293,27 +1292,17 @@ export class FleetPartnerCaseService {
       );
     }
 
-    // Idempotency check: deduplicate if same idempotency-key resubmitted
     const idempotencyKey = command.idempotencyKey?.trim() || "";
-    if (idempotencyKey && caseItem.type !== "incident") {
-      const dedupKey = `${caseItem.id}:${idempotencyKey}`;
-      const existing = this.repliesByIdempotencyKey.get(dedupKey);
-      if (existing) {
-        // Return existing receipt without creating a new timeline entry
-        return {
-          ...existing,
-          deduplicated: true,
-        };
-      }
-    }
-
     const pendingKey =
-      caseItem.cat === "settlement_dispute" && idempotencyKey
-        ? `${caseItem.id}:${idempotencyKey}`
+      caseItem.type !== "incident" && idempotencyKey
+        ? JSON.stringify([fleetPartnerId, caseItem.id, idempotencyKey])
         : null;
     if (pendingKey) {
-      const pending = this.pendingSettlementReplies.get(pendingKey);
-      if (pending) return { ...(await pending), deduplicated: true };
+      const existing =
+        this.repliesByIdempotencyKey.get(pendingKey) ??
+        this.pendingComplaintReplies.get(pendingKey);
+      if (existing)
+        return this.replayReply(await existing, content, command.attachmentIds);
     }
     const reply = this.createReply(
       fleetPartnerId,
@@ -1325,14 +1314,37 @@ export class FleetPartnerCaseService {
       requestId,
     );
     if (!pendingKey) return reply;
-    this.pendingSettlementReplies.set(pendingKey, reply);
+    this.pendingComplaintReplies.set(pendingKey, reply);
     try {
-      return await reply;
+      const committed = await reply;
+      this.repliesByIdempotencyKey.set(pendingKey, committed);
+      return committed;
     } finally {
-      if (this.pendingSettlementReplies.get(pendingKey) === reply) {
-        this.pendingSettlementReplies.delete(pendingKey);
+      if (this.pendingComplaintReplies.get(pendingKey) === reply) {
+        this.pendingComplaintReplies.delete(pendingKey);
       }
     }
+  }
+
+  private replayReply(
+    original: FleetCaseReplyRecord,
+    content: string,
+    attachmentIds: readonly string[] = [],
+  ): FleetCaseReplyRecord {
+    if (
+      original.content !== content ||
+      original.attachments.length !== attachmentIds.length ||
+      original.attachments.some(
+        (file, index) => file.attachmentId !== attachmentIds[index],
+      )
+    ) {
+      throw new ApiRequestError(
+        HttpStatus.CONFLICT,
+        "IDEMPOTENCY_KEY_REUSED",
+        "This Fleet reply key was already used for a different payload.",
+      );
+    }
+    return { ...original, deduplicated: true };
   }
 
   private async createReply(
@@ -1463,84 +1475,89 @@ export class FleetPartnerCaseService {
       };
     }
 
-    let settlementTimelineEntryId: string | undefined;
-    let ordinaryReplyTimelineEntryId: string | undefined;
-    if (caseItem.cat === "settlement_dispute") {
-      if (!this.complaintService) {
-        throw new ApiRequestError(
-          HttpStatus.SERVICE_UNAVAILABLE,
-          "SETTLEMENT_REPLY_UNAVAILABLE",
-          "Settlement case replies require complaint persistence.",
-        );
-      }
-      this.complaintService.addFleetSettlementCaseNote(
-        caseItem.caseNo,
-        { note: notePayload },
-        requestId,
-        { fleetReplyAttachments },
+    const settlement = caseItem.cat === "settlement_dispute";
+    if (settlement && !this.complaintService) {
+      throw new ApiRequestError(
+        HttpStatus.SERVICE_UNAVAILABLE,
+        "SETTLEMENT_REPLY_UNAVAILABLE",
+        "Settlement case replies require complaint persistence.",
       );
-      settlementTimelineEntryId = this.complaintService
-        .getComplaintTimeline(caseItem.caseNo)
-        .at(-1)?.entryId;
-      await this.complaintService.awaitSettlementPersistence(caseItem.caseNo);
-    } else if (this.complaintService) {
-      // Synchronize to authoritative ComplaintService timeline before this
-      // reply is published: a failed canonical write must not leave a
-      // deduplicated-but-never-recorded receipt behind for an idempotency
-      // retry to find.
-      try {
-        await this.complaintService.addComplaintCaseNote(
-          caseItem.caseNo,
-          { note: notePayload },
-          requestId,
+    }
+
+    // Fleet-only cases keep their local timeline ID. A committed CRM note
+    // must use the same ID on both timelines so readback merges it once.
+    let timelineEntryId = `tl-${replyId}`;
+    if (this.complaintService) {
+      const note = { note: notePayload };
+      const commandIdentity = idempotencyKey
+        ? {
+            scope: `fleet:${fleetPartnerId}:complaint:${caseItem.caseNo}:reply`,
+            key: idempotencyKey,
+          }
+        : undefined;
+      const original = commandIdentity
+        ? this.complaintService.getFleetReplyForCommand?.(
+            caseItem.caseNo,
+            note,
+            commandIdentity,
+          )
+        : undefined;
+      // CRM compares the original note. Compare attachment IDs too: two
+      // different documents can have the same human-readable file name.
+      const replay =
+        original &&
+        this.replayReply(
           {
-            captureAudit: true,
-            fleetReplyAttachments,
-            ...(idempotencyKey
-              ? {
-                  commandIdentity: {
-                    scope: `fleet:${fleetPartnerId}:complaint:${caseItem.caseNo}:reply`,
-                    key: idempotencyKey,
-                  },
-                }
-              : {}),
+            ...replyRecord,
+            replyId: original.entryId,
+            repliedAt: original.createdAt,
+            actorId: original.actorId ?? actorId,
+            attachments: original.attachments,
           },
+          content,
+          command.attachmentIds,
         );
-        await this.complaintService.awaitSettlementPersistence(caseItem.caseNo);
-        // Keep the local timeline entry's id aligned with the canonical
-        // Complaint note's entryId so a later reload on this same instance
-        // (or a fresh read on another warm instance) recognizes it as the
-        // same event instead of duplicating it.
-        ordinaryReplyTimelineEntryId = this.complaintService
-          .getComplaintTimeline(caseItem.caseNo)
-          .at(-1)?.entryId;
+      if (original?.confirmed && replay) return replay;
+      const options = {
+        captureAudit: true as const,
+        fleetReply: { replyId, repliedAt: now, actorId },
+        fleetReplyAttachments,
+        ...(commandIdentity ? { commandIdentity } : {}),
+      };
+      try {
+        const write = settlement
+          ? this.complaintService.addFleetSettlementCaseNote(
+              caseItem.caseNo,
+              note,
+              requestId,
+              options,
+            )
+          : this.complaintService.addComplaintCaseNote(
+              caseItem.caseNo,
+              note,
+              requestId,
+              options,
+            );
+        // Capture this write's wait before another reply can replace it.
+        await Promise.all([
+          write,
+          this.complaintService.awaitSettlementPersistence(caseItem.caseNo),
+        ]);
+        if (replay) return replay;
+        timelineEntryId = replyId;
       } catch (error) {
-        if (error instanceof ApiRequestError && error.code === "NOT_FOUND") {
-          // ComplaintService has no record of this caseNo; the fleet-side
-          // timeline below already holds the authoritative record.
-        } else {
-          // A real canonical write failure must not be swallowed as success.
+        // Only Fleet seed cases can have no corresponding CRM record.
+        if (
+          settlement ||
+          !this.cases.has(caseItem.id) ||
+          !(error instanceof ApiRequestError && error.code === "NOT_FOUND")
+        )
           throw error;
-        }
       }
     }
 
-    // Publish a reply receipt only after its CRM note has committed (or is
-    // known absent from ComplaintService).
-    this.replies.set(replyId, replyRecord);
-    if (idempotencyKey) {
-      this.repliesByIdempotencyKey.set(
-        `${caseItem.id}:${idempotencyKey}`,
-        replyRecord,
-      );
-    }
-
-    // Append to timeline
     const timelineEntry: FleetCaseTimelineEvent = {
-      entryId:
-        settlementTimelineEntryId ??
-        ordinaryReplyTimelineEntryId ??
-        `tl-${replyId}`,
+      entryId: timelineEntryId,
       caseId: caseItem.id,
       at: now,
       tone: "accent",

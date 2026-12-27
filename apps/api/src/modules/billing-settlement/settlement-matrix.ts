@@ -124,6 +124,7 @@ export function settlementChannelKeyForTrip(input: {
   orderSource?: string | null;
   businessDispatchSubtype?: string | null;
   partnerId?: string | null;
+  referralAttributed?: boolean;
 }) {
   if (input.orderSource === "external_platform") {
     return "forwarded_shadow";
@@ -131,6 +132,17 @@ export function settlementChannelKeyForTrip(input: {
 
   if (input.orderSource === "phone") {
     return "phone_dispatch";
+  }
+
+  // A referral and a fleet entry can both have a partner and a slug.
+  // Only the verified booking attribution can override the legacy fallback.
+  if (
+    input.referralAttributed &&
+    input.partnerId &&
+    (input.orderSource === "portal" || input.orderSource === "api") &&
+    input.businessDispatchSubtype === "enterprise_dispatch"
+  ) {
+    return PARTNER_REFERRAL_CHANNEL_KEY;
   }
 
   if (
