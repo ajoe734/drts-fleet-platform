@@ -2,6 +2,7 @@ import { expect, it, vi } from "vitest";
 import {
   createRevenueShareRule,
   EMPTY_RULE_FORM,
+  formatMoneyMinor,
   listRevenueShareRules,
 } from "../../../apps/platform-admin-web/app/fleet-partners/fleet-partner-shared";
 
@@ -31,6 +32,17 @@ const cases = [
     expected: { rateBps: 3, fixedAmountMinor: 6500 },
   },
 ] as const;
+
+it.each(["zh", "en"])(
+  "keeps fractional rule and statement amounts in %s without rounding to whole dollars",
+  (locale) => {
+    expect(formatMoneyMinor(locale, 6550)).toMatch(/65\.50$/);
+    expect(formatMoneyMinor(locale, 4301)).toMatch(/43\.01$/);
+    expect(formatMoneyMinor(locale, 4300)).toMatch(/43$/);
+    expect(formatMoneyMinor(locale, 0)).toMatch(/\$0$/);
+    expect(formatMoneyMinor(locale, undefined)).toBe("—");
+  },
+);
 
 it.each(cases)(
   "submits only the values used by $formula after a formula switch",
