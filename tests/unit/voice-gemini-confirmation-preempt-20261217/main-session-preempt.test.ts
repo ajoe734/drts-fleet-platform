@@ -9505,6 +9505,180 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R7 counterexample re
       });
     });
   });
+
+  describe("recovery-rejected prepare_booking during worker readbackRetry", () => {
+    const mainToolResults = (activeCall: Call, name: string) =>
+      activeCall.main.sent.flatMap((frame) => {
+        const toolResponse = frame.toolResponse as
+          | {
+              functionResponses?: Array<{
+                name?: string;
+                response?: VoiceToolExecutionResult;
+              }>;
+            }
+          | undefined;
+        return (toolResponse?.functionResponses ?? []).flatMap((r) =>
+          r.name === name && r.response ? [r.response] : [],
+        );
+      });
+
+    const stallFirstSummary = () => {
+      let summaryAttempts = 0;
+      return (text: string): Promise<Uint8Array> => {
+        if (text === "系統摘要" && ++summaryAttempts === 1) {
+          return new Promise<Uint8Array>(() => undefined);
+        }
+        return Promise.resolve(speechWav(2_000));
+      };
+    };
+
+    it.each([7_950, 8_100, 8_300, 8_500, 9_200, 10_400, 10_700])(
+      "keeps worker retry alive when same-trip prepare_booking with distinct unbound task_ref is rejected (d=%i ms)",
+      async (d) => {
+        const { backend, activeCall, prepare, presents, confirmWith } =
+          await startR7Call(true, { synthesize: stallFirstSummary() });
+        await prepare(1);
+        activeCall.present();
+        await activeCall.caller(d);
+        expect(activeCall.spoken()).toContain("CONFIRMATION_READBACK_RETRYING");
+
+        await prepare(1, "task_2");
+        const prepareResults = mainToolResults(activeCall, "prepare_booking");
+        expect(prepareResults.at(-1)).toMatchObject({
+          outcome: "rejected",
+          error_code: "RESOURCE_NOT_ACCESSIBLE",
+        });
+
+        await activeCall.caller(15_800 - d);
+        expect(
+          backend.calls.filter((c) => c.toolCall.name === "prepare_booking"),
+        ).toHaveLength(1);
+        expect(presents()).toEqual(["prop_prep_1", "prop_prep_1"]);
+        expect(
+          activeCall.readbacks().filter((r) => r === "completed"),
+        ).toHaveLength(1);
+        expect(backend.state.confirmations.get("conf_1")).toBe("invalidated");
+        expect(backend.state.confirmations.get("conf_2")).toBe(
+          "awaiting_answer",
+        );
+        expect(activeCall.spoken()).not.toContain("CALL_SILENT");
+
+        await confirmWith("prop_prep_1");
+        expect(backend.state.effects).toBe(1);
+        const confirms = backend.calls.filter(
+          (c) =>
+            c.toolCall.name === "respond_to_confirmation" &&
+            c.toolCall.args.decision === "confirm",
+        );
+        expect(confirms).toHaveLength(1);
+        expect(confirms[0]?.context.confirmationUtterance?.confirmationId).toBe(
+          "conf_2",
+        );
+      },
+    );
+
+    it.each(["same", "omitted"] as const)(
+      "control: duplicate prepare_booking (%s task_ref) during readbackRetry keeps worker retry alive",
+      async (mode) => {
+        const { backend, activeCall, prepare, presents, confirmWith } =
+          await startR7Call(true, { synthesize: stallFirstSummary() });
+        await prepare(1);
+        activeCall.present();
+        await activeCall.caller(8_300);
+        expect(activeCall.spoken()).toContain("CONFIRMATION_READBACK_RETRYING");
+
+        activeCall.tool("prepare_booking", {
+          ...(mode === "same" ? { task_ref: "task_1" } : {}),
+          pickup_location_ref: "loc-1",
+          dropoff_location_ref: "loc-2",
+          timing: { mode: "on_demand" },
+          passenger_count: 1,
+        });
+        await activeCall.caller(200);
+        expect(mainToolResults(activeCall, "prepare_booking").at(-1)).toMatchObject({
+          outcome: "ok",
+          data: { proposal_ref: "prop_prep_1" },
+        });
+
+        await activeCall.caller(7_500);
+        expect(
+          backend.calls.filter((c) => c.toolCall.name === "prepare_booking"),
+        ).toHaveLength(1);
+        expect(presents()).toEqual(["prop_prep_1", "prop_prep_1"]);
+        expect(
+          activeCall.readbacks().filter((r) => r === "completed"),
+        ).toHaveLength(1);
+        expect(backend.state.confirmations.get("conf_1")).toBe("invalidated");
+        expect(backend.state.confirmations.get("conf_2")).toBe(
+          "awaiting_answer",
+        );
+
+        await confirmWith("prop_prep_1");
+        expect(backend.state.effects).toBe(1);
+        const confirms = backend.calls.filter(
+          (c) =>
+            c.toolCall.name === "respond_to_confirmation" &&
+            c.toolCall.args.decision === "confirm",
+        );
+        expect(confirms).toHaveLength(1);
+        expect(confirms[0]?.context.confirmationUtterance?.confirmationId).toBe(
+          "conf_2",
+        );
+      },
+    );
+
+    it("control: valid edit (same task_ref, changed passenger_count) cancels worker readbackRetry", async () => {
+      const { backend, activeCall, prepare, presents, confirmWith } =
+        await startR7Call(true, { synthesize: stallFirstSummary() });
+      await prepare(1, "task_1");
+      activeCall.present();
+      await activeCall.caller(8_300);
+      expect(activeCall.spoken()).toContain("CONFIRMATION_READBACK_RETRYING");
+
+      await prepare(2, "task_1");
+      await activeCall.caller(7_500);
+      expect(
+        backend.calls.filter((c) => c.toolCall.name === "prepare_booking"),
+      ).toHaveLength(2);
+      expect(presents()).toEqual(["prop_prep_1"]);
+
+      activeCall.tool("present_confirmation", { proposal_ref: "prop_prep_2" });
+      await activeCall.caller(2_500);
+      expect(presents()).toEqual(["prop_prep_1", "prop_prep_2"]);
+      await confirmWith("prop_prep_2");
+      expect(backend.state.effects).toBe(1);
+    });
+
+    it("control: valid distinct trip with distinct task_ref reaches API and cancels worker readbackRetry", async () => {
+      const { backend, activeCall, prepare, presents } = await startR7Call(
+        true,
+        { synthesize: stallFirstSummary() },
+      );
+      await prepare(1, "task_1");
+      activeCall.present();
+      await activeCall.caller(8_300);
+      expect(activeCall.spoken()).toContain("CONFIRMATION_READBACK_RETRYING");
+
+      activeCall.tool("prepare_booking", {
+        task_ref: "task_2",
+        pickup_location_ref: "loc-3",
+        dropoff_location_ref: "loc-4",
+        timing: { mode: "on_demand" },
+        passenger_count: 1,
+      });
+      await activeCall.caller(200);
+      expect(mainToolResults(activeCall, "prepare_booking").at(-1)).toMatchObject({
+        outcome: "ok",
+        data: { proposal_ref: "prop_prep_2" },
+      });
+
+      await activeCall.caller(7_500);
+      expect(
+        backend.calls.filter((c) => c.toolCall.name === "prepare_booking"),
+      ).toHaveLength(2);
+      expect(presents()).toEqual(["prop_prep_1"]);
+    });
+  });
 });
 
 describe("non-gemini_live providers preserve in-flight confirmation revocation on replay and unrelated confirm", () => {

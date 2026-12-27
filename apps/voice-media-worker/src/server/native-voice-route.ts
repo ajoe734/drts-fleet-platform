@@ -2967,12 +2967,12 @@ export class NativeVoiceCallRoute {
     proposal: NativeVoiceToolProposalEvent["proposal"],
   ): boolean {
     if (
-      proposal.name !== "present_confirmation" &&
-      proposal.name !== "respond_to_confirmation"
+      (proposal.name === "present_confirmation" ||
+        proposal.name === "respond_to_confirmation") &&
+      this.invalidatedProposals.has(proposal.args.proposal_ref)
     ) {
-      return false;
+      return true;
     }
-    if (this.invalidatedProposals.has(proposal.args.proposal_ref)) return true;
     return (
       this.recovery?.tasks.rejection(proposal, "validity_check") !== undefined
     );
@@ -3362,7 +3362,10 @@ export class NativeVoiceCallRoute {
           proposalRef: targetRef,
           hadActiveConfirmation,
         });
-      } else if (event.proposal.name.startsWith("prepare_")) {
+      } else if (
+        event.proposal.name.startsWith("prepare_") &&
+        !locallyInvalidAtEnqueue
+      ) {
         const rawTaskRef = (event.proposal.args as Record<string, unknown>)
           .task_ref;
         this.pendingConfirmationChanges.set(callId, {
@@ -3541,7 +3544,9 @@ export class NativeVoiceCallRoute {
             }
             return;
           }
-          this.cancelReadbackRetry();
+          if (!this.isLocallyInvalidProposal(event.proposal)) {
+            this.cancelReadbackRetry();
+          }
         }
         if (deferPresentGate && admittedPresentProposalRef !== undefined) {
           if (!this.isLocallyInvalidProposal(event.proposal)) {
@@ -3721,6 +3726,26 @@ export class NativeVoiceCallRoute {
             ? event.proposal
             : undefined;
         const refused = this.recovery?.tasks.rejection(event.proposal, callId);
+        if (
+          !refused &&
+          locallyInvalidAtEnqueue &&
+          event.proposal.name.startsWith("prepare_") &&
+          !workerCall &&
+          !preemptsIsolatedConfirmation &&
+          !duplicatePresentInstruction &&
+          !duplicatePrepareProposalRef &&
+          !deferPresentGate &&
+          !deferPrepareGate
+        ) {
+          this.cancelReadbackRetry();
+          if (
+            !requestedDecision &&
+            this.confirmationWatch &&
+            (this.confirmationWatch.relayed || !this.confirmationWatch.readback)
+          ) {
+            this.stopConfirmationWatch();
+          }
+        }
         const evidence =
           confirming &&
           !refused &&
