@@ -1017,3 +1017,41 @@ test("checks both manifest digests in either order without excluding unrelated c
   assert.equal(playbackAssets.length, 2);
   assert.equal(humanHoldout.human_samples, 1);
 });
+
+const auxiliaryClips = JSON.parse(
+  readFileSync(new URL("booking-responses/manifest.json", here), "utf8"),
+).clips;
+
+for (const clip of auxiliaryClips) {
+  for (const rewrap of [false, true]) {
+    const digest = rewrap ? "transcoded_sha256" : "original_sha256";
+    test(`rejects human claims matching auxiliary ${clip.branch} ${clip.original.location} ${digest}`, async () => {
+      const { entry, controlledStore } = controlledFixture();
+      let wav = readFileSync(new URL(clip.original.location, here));
+      if (rewrap) {
+        wav = Buffer.concat([wav, Buffer.from("JUNK"), Buffer.alloc(4)]);
+        wav.writeUInt32LE(wav.length - 8, 4);
+      }
+      const claimed = entry(
+        132,
+        { case_id: clip.case_id, turn_id: clip.turn_id },
+        wav,
+      );
+      assert.equal(claimed.original.sha256 === clip.original.sha256, !rewrap);
+      assert.equal(claimed.transcoded.sha256, clip.transcoded.sha256);
+      const conflict = new RegExp(`human_audio_matches_synthetic:${digest}`);
+      await assert.rejects(
+        validateCorpus(manifestFor(claimed), { controlledStore }),
+        conflict,
+      );
+      const base = holdoutAtMinima(entry).slice(1);
+      await assert.rejects(
+        validateCorpus(manifestFor(...base, claimed), {
+          controlledStore,
+          requireHumanHoldout: true,
+        }),
+        conflict,
+      );
+    });
+  }
+}

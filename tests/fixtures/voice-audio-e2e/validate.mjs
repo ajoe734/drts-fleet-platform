@@ -17,6 +17,7 @@ const here = new URL(".", import.meta.url);
 const readFixture = (name) =>
   JSON.parse(readFileSync(new URL(name, here), "utf8"));
 const schema = readFixture("manifest.schema.json");
+const bookingResponses = readFixture("booking-responses/manifest.json");
 const { mandatory_language_strata: strata } = readFixture(
   "../voice-customer-service/stratified-corpus-plan.json",
 );
@@ -27,12 +28,17 @@ const isolationKeys = [...identityKeys, "original_sha256", "transcoded_sha256"];
 export const sha256 = (bytes) =>
   createHash("sha256").update(bytes).digest("hex");
 
-// A human-only manifest can still contain a seed, even in a different WAV wrapper.
+// A human-only manifest can still contain a seed or auxiliary synthetic clip,
+// even in a different WAV wrapper.
 const noiseWav = proceduralNoiseWav();
 const seedDigests = [
   ...[...ttsSeeds, ...calibrationSeeds].flatMap((seed) => [
     seed.wavSha256,
     seed.pcmuSha256,
+  ]),
+  ...bookingResponses.clips.flatMap((clip) => [
+    clip.original.sha256,
+    clip.transcoded.sha256,
   ]),
   sha256(noiseWav),
   sha256(transcodeWavToPcmu(noiseWav).bytes),

@@ -11,6 +11,10 @@ import {
   computeUlawRms,
   pcm16LeToUlaw,
 } from "../sip-to-llm-sim/audio-synth.mjs";
+import {
+  BOOKING_RESPONSE_SPECS,
+  loadBookingResponses,
+} from "./booking-responses.mjs";
 import { compileCase, indexPlaybackAssets } from "../scenario/timeline.mjs";
 
 // The relation is to the original caller turn, not permission to replay it.
@@ -39,8 +43,17 @@ function relation(branch) {
 }
 
 /** Inspect exactly the same approved assets that the UA will play. */
-export async function bookingMaterials(manifest) {
-  const { playbackAssets } = await validateCorpus(manifest);
+export async function bookingMaterials(manifest, options = {}) {
+  const { playbackAssets } = await validateCorpus(
+    manifest,
+    options.assetRoot ? { assetRoot: options.assetRoot } : undefined,
+  );
+  const responses = await loadBookingResponses({
+    assetRoot: options.assetRoot,
+    manifest: options.responseManifest,
+    corpusAssets: playbackAssets,
+    cases: options.cases,
+  });
   const index = indexPlaybackAssets(
     playbackAssets.filter((a) => a.source_type === "synthetic_tts"),
   );
@@ -56,21 +69,68 @@ export async function bookingMaterials(manifest) {
   ];
   const rows = branches.map((branch) => {
     const link = relation(branch);
-    const plan = branch === "reject" ? refusal : booking;
-    const id = link.source_turn_id ?? link.turn_id;
-    const media = ["request", "confirm", "reject"].includes(branch)
-      ? plan.steps.find((s) => s.turn_id === id)?.media
-      : null;
-    if (!media) return { ...link, reason: "missing_branch_audio" };
-    const asset = playbackAssets.find(
-      (a) => a.utterance_id === media.utterance_id,
-    );
-    return { ...link, media, duration_ms: asset.transcoded.duration_ms };
+    if (["request", "confirm", "reject"].includes(branch)) {
+      const plan = branch === "reject" ? refusal : booking;
+      const id = link.source_turn_id ?? link.turn_id;
+      const media = plan.steps.find((s) => s.turn_id === id)?.media;
+      const allowed_stages =
+        branch === "request" ? ["first", "pre_readback"] : ["post_readback"];
+      if (!media) {
+        return {
+          ...link,
+          origin: "original_case_turn",
+          allowed_stages,
+          reason: "missing_branch_audio",
+        };
+      }
+      const asset = playbackAssets.find(
+        (a) => a.utterance_id === media.utterance_id,
+      );
+      return {
+        ...link,
+        origin: "original_case_turn",
+        allowed_stages,
+        media,
+        duration_ms: asset.transcoded.duration_ms,
+      };
+    }
+    const spec = BOOKING_RESPONSE_SPECS[branch];
+    const aux = responses.byBranch.get(branch);
+    if (aux) {
+      return {
+        ...link,
+        origin: aux.origin,
+        category: aux.category,
+        catalog_version: aux.catalog_version,
+        text_sha256: aux.text_sha256,
+        allowed_stages: [...aux.allowed_stages],
+        media: aux.media,
+        duration_ms: aux.duration_ms,
+      };
+    }
+    return {
+      ...link,
+      origin: spec.origin,
+      category: spec.category,
+      allowed_stages: [...spec.allowed_stages],
+      reason: "missing_branch_audio",
+      gap_detail:
+        spec.refusal_reason ??
+        spec.gap_detail ??
+        "auxiliary_audio_not_registered",
+    };
   });
   return {
-    playbackAssets,
+    playbackAssets: [...playbackAssets, ...responses.playbackAssets],
     rows: structuredClone(rows),
-    bind: (options) => bind(rows, options),
+    responses: {
+      catalog_version: responses.catalog_version,
+      b01_context_sha256: responses.b01_context_sha256,
+      approved_branches: responses.approvedBranches,
+      unachieved_branches: responses.unachievedBranches,
+      refused_branches: responses.refusedBranches,
+    },
+    bind: (opts) => bind(rows, opts),
   };
 }
 
@@ -150,6 +210,53 @@ const variants = {
   诉: "訴",
   问: "問",
   吗: "嗎",
+  两: "兩",
+  个: "個",
+  门: "門",
+  轮: "輪",
+  儿: "兒",
+  联: "聯",
+  系: "係",
+  电: "電",
+  话: "話",
+  网: "網",
+  约: "約",
+  换: "換",
+  对: "對",
+  错: "錯",
+  说: "說",
+  听: "聽",
+  没: "沒",
+  这: "這",
+  里: "裡",
+  边: "邊",
+  无: "無",
+  碍: "礙",
+  宠: "寵",
+  导: "導",
+  侧: "側",
+  称: "稱",
+  贵: "貴",
+  机: "機",
+  场: "場",
+  桥: "橋",
+  镇: "鎮",
+  华: "華",
+  爱: "愛",
+  坜: "壢",
+  为: "為",
+  东: "東",
+  后: "後",
+  周: "週",
+  钱: "錢",
+  怎: "怎",
+  么: "麼",
+  样: "樣",
+  还: "還",
+  给: "給",
+  厅: "廳",
+  楼: "樓",
+  线: "線",
 };
 function words(text) {
   return text
@@ -290,16 +397,41 @@ function armedBy(ack) {
 }
 
 function questionBranch(text, next) {
-  if (/中壢|中坜|中山路|中央路|更正|改成|改為|修改/u.test(text))
-    return "correct";
-  if (/入口|出口|大門|大门/u.test(text)) return "entrance";
-  if (/輪椅|轮椅|特殊需求|兒童座椅|儿童座椅/u.test(text)) return "needs";
-  // Only a whole-request repeat has approved audio. Do not agree with a proposed stop.
+  const norm = words(text);
+  // 1. Explicitly unsupported facts must never be fabricated or routed elsewhere.
+  if (/入口|出口|大門|側門|北門|南門|東門|西門|門口|哪一側/u.test(norm))
+    return "entrance";
+  if (/輪椅|特殊需求|兒童座椅|安全座椅|行李|寵物|導盲犬|無障礙/u.test(norm))
+    return "needs";
+  if (/電話|聯絡|聯係|聯繫|手機|姓名|貴姓|怎麼稱呼|本人搭/u.test(norm))
+    return "contact";
+
+  // 2. Wrong place, edit intent, negation, wrong count, or reservation claim -> correct.
   if (
-    next === "request" &&
-    !/^(請|请|麻煩|麻烦)?再[說说]一次(?:完整需求)?$/u.test(words(text))
+    /中壢|中山路|中央路|松山機場|桃園機場|台北車站|板橋|東三門|西門町|仁愛路|文華路|更正|改成|改為|修改|改去|改到|換成|換到|不要|不是|不對|沒有|沒要|取消|不用/u.test(
+      norm,
+    )
   )
+    return "correct";
+  const streets = norm.match(/[\p{Script=Han}]{1,4}[路街]/gu) ?? [];
+  if (streets.some((s) => !s.endsWith("松壽路") && !s.endsWith("園區街")))
+    return "correct";
+  if (/(?:2|兩|二|3|三|4|四|5|五|6|六)(?:位|名|個人|人)/u.test(norm))
+    return "correct";
+  if (/(?:明天|後天|下週)|(?:預約.{0,6}(?:對嗎|正確嗎|是嗎))/u.test(norm))
+    return "correct";
+
+  // 3. Only an explicit whole-request repeat may replay utt_b01_01.
+  if (next === "request" && !/^(?:請|麻煩)?再說一次(?:完整需求)?$/u.test(norm))
     return "pardon";
+
+  // 4. Never treat negation, clarification, or unclear prompts as affirm.
+  if (next === "affirm") {
+    if (/不要|不是|不對|沒有|沒要|取消|不用/u.test(norm)) return "correct";
+    if (/不清楚|不確定|哪裡|哪邊|哪個|什麼|怎麼|澄清|請說明/u.test(norm))
+      return "pardon";
+    return "affirm";
+  }
   return next;
 }
 
@@ -621,11 +753,32 @@ function bind(
       }
       if (answer !== branch)
         branch = answer === "correct" ? "correct" : "unclear";
-    } else if (!first) branch = questionBranch(question, branch);
+    } else if (!first) {
+      branch = questionBranch(question, branch);
+      if (
+        (branch === "pardon" &&
+          history.filter((t) => t === "pardon").length >= 2) ||
+        history.filter((t) => t === branch).length >= 3
+      )
+        return "branch_limit";
+    }
 
+    const stage = first ? "first" : summary ? "post_readback" : "pre_readback";
     const choice = rows.find((r) => r.branch === branch);
     if (!choice) return "no_branch";
-    Object.assign(row, relation(branch));
+    if (
+      Array.isArray(choice.allowed_stages) &&
+      !choice.allowed_stages.includes(stage)
+    )
+      return "wrong_stage";
+    Object.assign(row, relation(branch), {
+      origin: choice.origin,
+      ...(choice.category && { category: choice.category }),
+      ...(choice.catalog_version && {
+        catalog_version: choice.catalog_version,
+      }),
+      ...(choice.text_sha256 && { text_sha256: choice.text_sha256 }),
+    });
     if (!choice.media) return choice.reason;
     const expires = Date.parse(playback.present?.expires_at);
     const inTime = () => expires > Date.now() + choice.duration_ms;

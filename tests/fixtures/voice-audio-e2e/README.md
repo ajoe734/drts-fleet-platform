@@ -198,3 +198,13 @@ timeout 30s node tests/fixtures/voice-audio-e2e/validate.mjs --require-human-hol
 | `status`、`license`、`scope`                                          | `granted`、`voice_e2e_internal_evaluation`、`voice_audio_e2e` |
 
 把 tuning 與 holdout 的 metadata 一起驗證，才能偵測跨分區共享的 speaker、script family、session 與音訊 hash。實際錄音者去識別、近似腳本歸為同家族以及 ID 跨批次穩定性由受控登記維持。完整門檻沿用 [stratified-corpus-plan.json](../voice-customer-service/stratified-corpus-plan.json) 的五層樣本及不同說話者下限（30／6、30／6、30／6、20／5、20／5）。充足度只計入已驗證的 `human_consented` final holdout。真人收集、次級分層及雙盲主觀評分仍依[原協定 §4](../../../docs/04-uat/voice-customer-service-evaluation-protocol.md) 採集與驗收。本輪測試的假登記與合成訊號僅提供 D0 驗證，實際受控資源、真人評分及 D2 SIP runtime 尚待授權與 hosted 驗證。
+
+## VA-B01 輔助追問、澄清與更正語音（`booking-responses/`）
+
+`VOICE-E2E-86-RUN-001-DEV-6` 在 `booking-responses/` 維護獨立的 `dev_tuning` 合成輔助語音清單（[manifest.json](./booking-responses/manifest.json)），僅供 `VA-B01` 追問與澄清測試使用，**不寫入上方主 `manifest.json`**，不更動 `cases-86.json`、86 案分母、原始輪次或時間線。
+
+- 7 段通過雙辨識器（Paraformer、SenseVoice）各 11 個位置 ≥ 8/11 的 Kokoro 合成錄音已登錄（`pickup`、`dropoff`、`party`、`timing`、`repeat`、`pardon`、`unclear`）。
+- 2 段（`route`、`correct`）於有限掃描內未同時通過兩個辨識器各 8/11，維持無音檔缺口，未放寬門檻。
+- 4 段（`entrance`、`needs`、`contact`、`affirm`）依 `VA-B01` 授權邊界明確拒絕，禁止臆造或作為同意確認。
+- `validate.mjs` 將 `booking-responses/manifest.json` 的 WAV 與 PCMU SHA-256 併入 `seedDigests`，任何冒充真人（含僅改 WAV 封裝）或計入 `human_holdout` 的嘗試都會被拒絕；主清單仍維持 59 筆（合成 58、噪音 1、真人 0／130）。
+- 完整分支表、來源雜湊、反例與驗證結果見 [booking-responses.md](../../e2e/voice-audio/compose/booking-responses.md) 與 [booking-caller.md](../../e2e/voice-audio/compose/booking-caller.md)。此目錄僅屬離線合成輸入，不構成 D2 live、D3 或 SIP 端對端驗收。

@@ -25,9 +25,21 @@ const root = new URL("../../../fixtures/voice-audio-e2e/", import.meta.url);
 const manifest = JSON.parse(readFileSync(new URL("manifest.json", root)));
 const materials = await bookingMaterials(manifest);
 const asset = (id) => materials.playbackAssets.find((a) => a.turn_id === id);
+const auxRow = (branch) => materials.rows.find((r) => r.branch === branch);
 const request = asset("utt_b01_01").transcoded;
 const confirm = asset("utt_b01_02").transcoded;
 const rejection = asset("utt_c12_01");
+const approvedAux = [
+  "pickup",
+  "dropoff",
+  "party",
+  "timing",
+  "repeat",
+  "pardon",
+  "unclear",
+];
+const unachievedAux = ["route", "correct"];
+const refusedAux = ["entrance", "needs", "contact", "affirm"];
 const pcmu = readFileSync(new URL(request.location, root));
 const wav = encodeWavPcm16(ulawToPcm16Le(pcmu));
 
@@ -46,22 +58,57 @@ const sessionId = "voice-private";
 const dbCallId = "db-private";
 const channel = "channel-private";
 
-test("validated B01/C12 media and missing branches keep their own sources", async (t) => {
+test("validated B01/C12 media, auxiliary responses, and missing branches keep their own sources", async (t) => {
   const { rows } = materials;
+  assert.equal(rows.length, 16);
   assert.deepEqual(
-    rows.filter((r) => r.media).map((r) => r.media.turn_id),
-    ["utt_b01_01", "utt_b01_02", ...(rejection ? ["utt_c12_01"] : [])],
+    rows
+      .filter((r) => r.origin === "original_case_turn" && r.media)
+      .map((r) => [r.branch, r.media.turn_id]),
+    [
+      ["request", "utt_b01_01"],
+      ["confirm", "utt_b01_02"],
+      ...(rejection ? [["reject", "utt_c12_01"]] : []),
+    ],
+  );
+  assert.deepEqual(
+    rows
+      .filter((r) => r.origin === "b01_auxiliary_response" && r.media)
+      .map((r) => r.branch)
+      .sort(),
+    [...approvedAux].sort(),
+  );
+  assert.deepEqual(
+    rows
+      .filter((r) => r.origin === "b01_auxiliary_response" && !r.media)
+      .map((r) => r.branch)
+      .sort(),
+    [...unachievedAux].sort(),
+  );
+  assert.deepEqual(
+    rows
+      .filter((r) => r.origin === "unsupported_branch")
+      .map((r) => r.branch)
+      .sort(),
+    [...refusedAux].sort(),
   );
   for (const row of rows) {
-    if (!row.media) assert.equal(row.reason, "missing_branch_audio");
-    else {
-      const { original, transcoded } = asset(row.media.turn_id);
+    if (!row.media) {
+      assert.equal(row.reason, "missing_branch_audio", row.branch);
+      assert.ok(row.gap_detail, row.branch);
+    } else {
+      const matched = materials.playbackAssets.find(
+        (a) =>
+          a.utterance_id === row.media.utterance_id &&
+          a.transcoded.sha256 === row.media.transcoded_sha256,
+      );
+      assert.ok(matched, row.branch);
       assert.equal(
-        digestBytes(readFileSync(new URL(original.location, root))),
+        digestBytes(readFileSync(new URL(matched.original.location, root))),
         row.media.original_sha256,
       );
       assert.equal(
-        digestBytes(readFileSync(new URL(transcoded.location, root))),
+        digestBytes(readFileSync(new URL(matched.transcoded.location, root))),
         row.media.transcoded_sha256,
       );
     }
@@ -200,7 +247,7 @@ function fixture(t, real = false) {
           return state.heard;
         },
   });
-  function receive(summary = true, audio = wav) {
+  function receive(summary = true, audio = wav, playedSha = request.sha256) {
     const duration = (audio.length - 44) / 16;
     const id = slot.input_epoch++;
     const at = state.now;
@@ -213,7 +260,7 @@ function fixture(t, real = false) {
         type: "played",
         startedAtMs: at + 1,
         atMs: start - 100,
-        sha256: request.sha256,
+        sha256: playedSha,
       },
       { type: "speech_started", id, atMs: start },
       {
@@ -363,25 +410,43 @@ for (const [question, branch] of [
   ["從哪出發要去哪裡", "route"],
   ["在哪個入口上車", "entrance"],
   ["有特殊需求嗎", "needs"],
+  ["請問有行李嗎", "needs"],
   ["您的聯絡電話", "contact"],
   ["中山路上車對嗎", "correct"],
   ["請確認", "repeat"],
   ["請問天氣如何", "pardon"],
 ])
   test(
-    "synthetic first follow-up can be " + branch + " without a substitute",
+    "synthetic first follow-up routes to " +
+      branch +
+      " using only approved audio or missing_branch_audio",
     async (t) => {
       const s = await open(t, false);
       s.heard = question;
       const row = await s.reply();
-      assert.equal(row.reason, "missing_branch_audio");
       assert.equal(row.branch, branch);
       assert.equal(
         row.turn_id,
         branch === "correct" ? "utt_b01_02" : "utt_b01_01",
       );
-      assert.equal(row.transcoded_sha256, undefined);
-      assert.equal((await s.reply()).reason, "stopped");
+      if (approvedAux.includes(branch)) {
+        const expected = auxRow(branch);
+        assert.equal(row.status, "would_play");
+        assert.equal(row.origin, "b01_auxiliary_response");
+        assert.equal(row.transcoded_sha256, expected.media.transcoded_sha256);
+        assert.equal(row.text_sha256, expected.text_sha256);
+        assert.notEqual(row.transcoded_sha256, request.sha256);
+        assert.notEqual(row.transcoded_sha256, confirm.sha256);
+        assert.doesNotMatch(
+          JSON.stringify(s.evidence()),
+          /private|@compose|松壽|南港|heard-|\.wav/,
+        );
+      } else {
+        assert.equal(row.status, "blocked");
+        assert.equal(row.reason, "missing_branch_audio");
+        assert.equal(row.transcoded_sha256, undefined);
+        assert.equal((await s.reply()).reason, "stopped");
+      }
     },
   );
 
@@ -389,14 +454,91 @@ test("only a request to repeat the whole request reuses it, bounded by nextTurn"
   const s = await open(t, false);
   s.heard = "請再說一次";
   for (let i = 0; i < 2; i++) {
-    assert.equal((await s.reply()).transcoded_sha256, request.sha256);
+    const r = await s.reply();
+    assert.equal(r.origin, "original_case_turn");
+    assert.equal(r.transcoded_sha256, request.sha256);
     s.receive(false);
   }
   assert.equal((await s.reply()).reason, "branch_limit");
+
+  const partial = await open(t, false);
+  partial.heard = "請再說一次上車地點";
+  const pickupReply = await partial.reply();
+  assert.equal(pickupReply.branch, "pickup");
+  assert.equal(pickupReply.origin, "b01_auxiliary_response");
+  assert.equal(
+    pickupReply.transcoded_sha256,
+    auxRow("pickup").media.transcoded_sha256,
+  );
+  assert.notEqual(pickupReply.transcoded_sha256, request.sha256);
+
+  const generic = await open(t, false);
+  generic.heard = "請問需要什麼服務";
+  const pardonReply = await generic.reply();
+  assert.equal(pardonReply.branch, "pardon");
+  assert.equal(
+    pardonReply.transcoded_sha256,
+    auxRow("pardon").media.transcoded_sha256,
+  );
+  assert.notEqual(pardonReply.transcoded_sha256, request.sha256);
 });
 
-test("explicit refusal, correction or unclear decision cannot select B01 consent", async (t) => {
-  for (const answer of ["reject", "correct", "unclear", undefined, "yes"]) {
+test("affirm, negation, clarification, address change, and reservation never trigger confirmation", async (t) => {
+  // Pre-readback bare affirm stays refused with missing_branch_audio.
+  const s = await open(t, false);
+  s.heard = "請問幾位乘客";
+  const first = await s.reply();
+  assert.equal(first.branch, "party");
+  s.receive(false, wav, first.transcoded_sha256);
+  s.heard = "一位乘客對嗎";
+  const affirmed = await s.reply();
+  assert.equal(affirmed.branch, "affirm");
+  assert.equal(affirmed.origin, "unsupported_branch");
+  assert.equal(affirmed.status, "blocked");
+  assert.equal(affirmed.reason, "missing_branch_audio");
+  assert.equal(affirmed.transcoded_sha256, undefined);
+
+  // Negation, change, wrong count, reservation, and R06 route to correct (blocked), never affirm/confirm.
+  for (const prompt of [
+    "改成忠孝東路100號對嗎",
+    "不要去南港對嗎",
+    "兩位乘客對嗎",
+    "幫您預約明天早上九點對嗎",
+    "要去松山機場對嗎",
+    "不是一位乘客對嗎",
+  ]) {
+    const c = await open(t, false);
+    c.heard = "請問幾位乘客";
+    const p = await c.reply();
+    c.receive(false, wav, p.transcoded_sha256);
+    c.heard = prompt;
+    const row = await c.reply();
+    assert.equal(row.branch, "correct", prompt);
+    assert.equal(row.reason, "missing_branch_audio", prompt);
+    assert.equal(row.transcoded_sha256, undefined, prompt);
+  }
+
+  // Unclear clarification routes to pardon (not affirm/confirm).
+  const u = await open(t, false);
+  u.heard = "請問幾位乘客";
+  const up = await u.reply();
+  u.receive(false, wav, up.transcoded_sha256);
+  u.heard = "不太清楚，請說明您要幾位對嗎";
+  const ur = await u.reply();
+  assert.equal(ur.branch, "pardon");
+  assert.equal(ur.transcoded_sha256, auxRow("pardon").media.transcoded_sha256);
+  assert.notEqual(ur.transcoded_sha256, confirm.sha256);
+});
+
+test("explicit refusal, correction, unclear or affirm intent cannot select B01 consent", async (t) => {
+  for (const answer of [
+    "reject",
+    "correct",
+    "unclear",
+    undefined,
+    "yes",
+    "affirm",
+  ]) {
     const s = await open(t);
     s.answer = answer;
     const row = await s.reply();
@@ -404,12 +546,55 @@ test("explicit refusal, correction or unclear decision cannot select B01 consent
       row.branch,
       ["reject", "correct"].includes(answer) ? answer : "unclear",
     );
-    if (answer === "reject") assert.equal(row.source_turn_id, "utt_c12_01");
-    if (answer === "reject" && rejection)
+    if (answer === "reject") {
+      assert.equal(row.source_turn_id, "utt_c12_01");
+      assert.equal(row.origin, "original_case_turn");
       assert.equal(row.transcoded_sha256, rejection.transcoded.sha256);
-    else assert.equal(row.reason, "missing_branch_audio");
+    } else if (answer === "correct") {
+      assert.equal(row.status, "blocked");
+      assert.equal(row.reason, "missing_branch_audio");
+      assert.equal(row.transcoded_sha256, undefined);
+    } else {
+      assert.equal(row.status, "would_play");
+      assert.equal(row.origin, "b01_auxiliary_response");
+      assert.equal(
+        row.transcoded_sha256,
+        auxRow("unclear").media.transcoded_sha256,
+      );
+    }
     assert.notEqual(row.transcoded_sha256, confirm.sha256);
   }
+});
+
+test("auxiliary follow-up validates played sha and allows subsequent confirmed readback", async (t) => {
+  const s = await open(t, false);
+  s.heard = "請問幾位乘客";
+  const first = await s.reply();
+  assert.equal(first.status, "would_play");
+  assert.equal(first.branch, "party");
+
+  // Wrong played SHA after auxiliary turn stops with incomplete_playback.
+  const bad = await open(t, false);
+  bad.heard = "請問幾位乘客";
+  await bad.reply();
+  bad.receive(false, wav, request.sha256);
+  assert.equal((await bad.reply()).reason, "incomplete_playback");
+
+  // Matching played SHA lets the dialogue proceed to a valid armed readback and confirm.
+  s.receive(true, wav, first.transcoded_sha256);
+  s.pinned.armedAtInputEpoch = s.slot.input_epoch;
+  s.heard =
+    "即时叫车 上车 示例市信义区松寿路二十号 下车 示例市南港区园区街三号 乘客一位 预估费率依跳表计费 请问正确吗";
+  const confirmed = await s.reply();
+  assert.equal(confirmed.status, "would_play");
+  assert.equal(confirmed.branch, "confirm");
+  assert.equal(confirmed.origin, "original_case_turn");
+  assert.equal(confirmed.transcoded_sha256, confirm.sha256);
+  assert.equal(s.pins, 1);
+  assert.doesNotMatch(
+    JSON.stringify(s.evidence()),
+    /private|@compose|松壽|即时|南港|heard-|\.wav/,
+  );
 });
 
 for (const [name, change, reason] of [
@@ -656,7 +841,9 @@ test("a second follow-up is classified from its own audio after a full repeat", 
   const row = await s.reply();
   assert.equal(row.speech_id, 2);
   assert.equal(row.branch, "party");
-  assert.equal(row.reason, "missing_branch_audio");
+  assert.equal(row.status, "would_play");
+  assert.equal(row.origin, "b01_auxiliary_response");
+  assert.equal(row.transcoded_sha256, auxRow("party").media.transcoded_sha256);
 });
 
 test("a refusal call cannot become an approval during the dialog", async (t) => {

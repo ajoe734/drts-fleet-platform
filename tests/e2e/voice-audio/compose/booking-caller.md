@@ -109,6 +109,9 @@ const row = await caller.reply();
 | reject                                                          | 上述替代回答，來源限定 utt_c12_01  | 可用（#4792）。只作 DEV-31 技術反例，不改 VA-C12       |
 
 基準共 16 個分支，其中 13 個為 `missing_branch_audio`。
+`VOICE-E2E-86-RUN-001-DEV-6` 接回獨立的 [booking-responses.mjs](./booking-responses.mjs) 輔助目錄後，共 10 個分支可用（3 原案例 + 7 通過雙 ASR 2×11 ≥ 8/11 的輔助語音：`pickup`、`dropoff`、`party`、`timing`、`repeat`、`pardon`、`unclear`），6 個分支維持 `missing_branch_audio`（2 個未達雙 ASR 門檻：`route`、`correct`；4 個依 `VA-B01` 明確拒絕：`entrance`、`needs`、`contact`、`affirm`）。各分支起源以 `origin`（`original_case_turn` / `b01_auxiliary_response` / `unsupported_branch`）嚴格區分，並核對允許階段（`allowed_stages`）與次數上限。完整來源、雜湊與雙 ASR 結果見 [booking-responses.md](./booking-responses.md)。
+
+`questionBranch` 已加嚴阻擋無依據與誤同意路徑：入口/門側 → `entrance`、行李/輪椅/兒童座椅/寵物/特殊需求 → `needs`、電話/聯絡人 → `contact`、中壢/`VA-R06`/其他路街/錯人數/預約宣稱 → `correct`；僅明確要求重述整句（`請再說一次` / `請再說一次完整需求`）才可重播 `request`；`affirm` 遇到否定轉 `correct`、遇到不清楚或開放澄清轉 `pardon`，其本身維持無音檔拒絕並絕不得觸發確認。覆誦後 `intent` 為 `affirm`、`yes`、`unclear` 或未指定時一律選用 `unclear` 非確認語音，絕不選 `utt_b01_02`。
 [policy.nextTurn](../provider/full-booking/policy.mjs) 只判斷分支，不使用 DEV-4 的句子。
 兩個地圖都用 audio-pickup、audio-dropoff，故另核對
 [COMPOSE 合成地址](./isolated-wiring.mjs) 和提案完整條件。南港軟體園區二期在此地圖

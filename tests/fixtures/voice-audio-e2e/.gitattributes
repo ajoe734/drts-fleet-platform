@@ -1,2 +1,4 @@
 seeds/*.wav binary
 seeds/*.ulaw binary
+booking-responses/*.wav binary
+booking-responses/*.ulaw binary
