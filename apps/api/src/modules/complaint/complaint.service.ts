@@ -1585,7 +1585,13 @@ export class ComplaintService implements OnModuleInit {
     caseNo: string,
     command: AddComplaintCaseNoteCommand,
     requestId?: string,
-    options?: ComplaintActionOptions<true>,
+    options?: Pick<
+      ComplaintActionOptions<true>,
+      | "fleetReplyAttachments"
+      | "fleetReply"
+      | "commandIdentity"
+      | "captureAudit"
+    >,
   ) {
     const complaintCase = this.requireComplaintCase(caseNo);
     if (complaintCase.category !== "settlement_dispute") {
@@ -1645,14 +1651,15 @@ export class ComplaintService implements OnModuleInit {
       command.note.trim(),
       options?.fleetReply?.repliedAt,
       options?.fleetReplyAttachments,
+      options?.fleetReply?.replyId,
     );
-    if (options?.fleetReply) timelineEntry.entryId = options.fleetReply.replyId;
-    // Only keyed Fleet replies opt settlement notes into the same durable
-    // reservation, rollback and commit-gated audit used by ordinary notes.
+    // Only keyed Fleet replies on repositories that support reservations
+    // opt settlement notes into the ordinary prepare/confirm path.
     const prepareNote =
       this.isOrdinaryDbWrite(complaintCase.category) ||
       (allowResolvedSettlement &&
         !!options?.commandIdentity &&
+        typeof this.complaintRepository?.recordPendingCommit === "function" &&
         this.canonicalDbEnabled());
     const persistence = this.persistChanges(
       {
@@ -2383,9 +2390,16 @@ export class ComplaintService implements OnModuleInit {
     note: string,
     createdAt = new Date().toISOString(),
     fleetReplyAttachments?: ComplaintTimelineEntry["fleetReplyAttachments"],
+    entryId?: string,
   ) {
     const currentTimeline = this.complaintTimelines.get(caseNo) ?? [];
-    const entry = this.createTimelineEntry(caseNo, action, note, createdAt);
+    const entry = this.createTimelineEntry(
+      caseNo,
+      action,
+      note,
+      createdAt,
+      entryId,
+    );
     if (fleetReplyAttachments) {
       entry.fleetReplyAttachments = fleetReplyAttachments.map((item) => ({
         attachmentId: item.attachmentId,
@@ -2405,9 +2419,10 @@ export class ComplaintService implements OnModuleInit {
     action: ComplaintTimelineEntry["action"],
     note: string,
     createdAt = new Date().toISOString(),
+    entryId = `complaint-timeline-${randomUUID()}`,
   ): ComplaintTimelineEntry {
     return {
-      entryId: `complaint-timeline-${randomUUID()}`,
+      entryId,
       caseNo,
       action,
       note,
@@ -3068,9 +3083,8 @@ export class ComplaintService implements OnModuleInit {
       : false;
   }
 
-  /** Settlement-dispute writes keep their existing dedicated transaction and
-   * wait/refresh machinery untouched; only ordinary, DB-backed writes get
-   * the rollback-on-failure and commit-gated audit behavior below. */
+  /** Settlement mutations use the direct transaction and refresh path by
+   * default. Keyed Fleet notes opt into preparation in addComplaintCaseNoteInternal. */
   private isOrdinaryDbWrite(category: ComplaintCategory) {
     return category !== "settlement_dispute" && this.canonicalDbEnabled();
   }

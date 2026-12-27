@@ -242,6 +242,7 @@ it.each(["settlement", "complaint", "incident"])(
       const original = await timelines(reader);
       expect(original.ops).toHaveLength(1);
       expect(original.fleet).toHaveLength(1);
+      expect(original.ops[0]).not.toHaveProperty("fleetReplyAttachments");
       expect(original.fleet[0]).toMatchObject({
         entryId: original.ops[0]!.entryId,
         attachments: first.attachments,
@@ -249,6 +250,14 @@ it.each(["settlement", "complaint", "incident"])(
       });
       expect.soft(await submit(peer, command)).toEqual(expected);
       expect.soft(await timelines(reader)).toEqual(original);
+      expect(
+        peer.audit
+          .getAuditLogsSnapshot()
+          .filter((event) => event.actionName === "submit_fleet_case_reply"),
+      ).toHaveLength(0);
+      await expect(
+        peer.cases.submitReply("unrelated-fleet", caseId, actor, command),
+      ).rejects.toMatchObject({ code: "CASE_NOT_FLEET_SCOPED" });
 
       const later = await submit(writer, {
         content: "Second reply",
@@ -259,6 +268,12 @@ it.each(["settlement", "complaint", "incident"])(
       const beforeRestart = await timelines(reader);
       expect.soft(beforeRestart.ops).toHaveLength(2);
       expect.soft(beforeRestart.fleet).toHaveLength(2);
+      expect(beforeRestart.fleet.map((event) => event.presentation)).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ body: "First reply" }),
+          expect.objectContaining({ body: "Second reply" }),
+        ]),
+      );
       for (const db of [writer.db, peer.db]) {
         await db.onModuleDestroy();
         databases.delete(db);
@@ -276,6 +291,22 @@ it.each(["settlement", "complaint", "incident"])(
         file.attachmentId,
       );
       expect(download.fileContent).toEqual(bytes);
+      const link = await restarted.cases.getAttachmentReadUrl(
+        fleetId,
+        caseId,
+        file.attachmentId,
+      );
+      const params = new URL(link.downloadUrl, "https://test.invalid")
+        .searchParams;
+      const fleetDownload =
+        await restarted.cases.verifyAndGetAttachmentForDownload(
+          fleetId,
+          caseId,
+          file.attachmentId,
+          Number(params.get("expiresAt")),
+          params.get("sig")!,
+        );
+      expect(fleetDownload.fileContent).toEqual(bytes);
 
       const code =
         kind === "incident" ? "IDEMPOTENCY_CONFLICT" : "IDEMPOTENCY_KEY_REUSED";
@@ -283,9 +314,24 @@ it.each(["settlement", "complaint", "incident"])(
         submit(restarted, { ...command, content: "Changed reply" }),
       ).rejects.toMatchObject({ code });
       await expect(
+        submit(reader, { ...command, content: "Changed reply" }),
+      ).rejects.toMatchObject({ code });
+      await expect(
         submit(reader, { ...command, attachmentIds: [other.attachmentId] }),
       ).rejects.toMatchObject({ code });
       expect(await timelines(reader)).toEqual(beforeRestart);
+      if (kind !== "incident") {
+        const notes = (await reader.repo.getTimelineForOps(caseId)).filter(
+          (entry) => entry.action === "case_note_added",
+        );
+        expect(notes).toHaveLength(2);
+        expect(
+          notes.find((entry) => entry.entryId === original.ops[0]!.entryId),
+        ).toMatchObject({
+          createdAt: first.repliedAt,
+          fleetReplyAttachments: first.attachments,
+        });
+      }
       const another = await submit(restarted, {
         ...command,
         idempotencyKey: randomUUID(),
