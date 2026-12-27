@@ -6375,10 +6375,95 @@ export class ForwarderService implements OnModuleInit {
         };
       };
 
+      const isPureCommittedSyncReplay = (
+        canonical: ForwardedOrderRecord,
+      ): boolean => {
+        if (
+          canonical.status !== nextStatus ||
+          canonical.reconciliationJob?.status === "queued" ||
+          this.isMirrorWriteAckUncertain(canonical)
+        ) {
+          return false;
+        }
+        const retryCtx = this.readFailedCommandRetryContext(canonical);
+        if (
+          this.matchesFailedCommandRetryContext(canonical, retryCtx, {
+            context: "sync_forwarded_order_status",
+            command,
+            requestId,
+            expectedOfferEpoch,
+            expectedUpdatedAt,
+          })
+        ) {
+          return false;
+        }
+        const committedOrderState =
+          this.readCommittedNativeEventOrderState(canonical);
+        if (
+          this.matchesCommittedEventReplay(
+            canonical,
+            committedOrderState?.latestCommittedEvent,
+            {
+              source: "sync",
+              nextStatus,
+              command,
+              requestId,
+              expectedOfferEpoch,
+              expectedUpdatedAt,
+              allowPreBroadcastZeroEpoch: true,
+            },
+          )
+        ) {
+          return true;
+        }
+        const preBroadcastRetry =
+          expectedOfferEpoch === 0
+            ? this.classifyPreBroadcastSyncRetry(canonical, command, requestId)
+            : "none";
+        if (preBroadcastRetry === "committed_replay") {
+          return (
+            expectedUpdatedAt === undefined ||
+            expectedUpdatedAt === canonical.updatedAt
+          );
+        }
+        if (
+          expectedOfferEpoch !== undefined &&
+          expectedOfferEpoch !== this.resolveCurrentOfferEpoch(canonical)
+        ) {
+          return false;
+        }
+        if (
+          expectedUpdatedAt !== undefined &&
+          expectedUpdatedAt !== canonical.updatedAt
+        ) {
+          return false;
+        }
+        try {
+          return this.isRepeatedNativeEvent(
+            canonical,
+            nextStatus,
+            command,
+            false,
+            requestId,
+          );
+        } catch {
+          return false;
+        }
+      };
+
       for (let attempt = 0; attempt < 4; attempt += 1) {
         const canonical = this.isRepositoryReadbackEnabled()
           ? await this.refreshOrderFromRepository(orderId)
           : this.requireOrder(orderId);
+
+        if (
+          this.isRepositoryReadbackEnabled() &&
+          isPureCommittedSyncReplay(canonical)
+        ) {
+          this.commitOrder(canonical);
+          this.hydrateOrderAuditState(canonical);
+          return replay(canonical);
+        }
 
         if (typeof this.forwarderRepository?.withTransaction === "function") {
           let txDraft: ForwardedOrderRecord | null = null;
@@ -7012,10 +7097,115 @@ export class ForwarderService implements OnModuleInit {
         return this.cloneOrder(committed);
       };
 
+      const isPureCommittedReconciliationReplay = (
+        canonical: ForwardedOrderRecord,
+      ): boolean => {
+        if (
+          canonical.status !== nextStatus ||
+          canonical.reconciliationJob?.status !== "completed" ||
+          this.isMirrorWriteAckUncertain(canonical)
+        ) {
+          return false;
+        }
+        const retryCtx = this.readFailedCommandRetryContext(canonical);
+        if (
+          this.matchesFailedCommandRetryContext(canonical, retryCtx, {
+            context: "complete_forwarder_reconciliation",
+            command,
+            requestId,
+            expectedOfferEpoch,
+            expectedUpdatedAt,
+            expectedReconciliationJobId,
+            mismatchCount: command.mismatchCount,
+            notes: normalizedNotes,
+          })
+        ) {
+          return false;
+        }
+        const committedOrderState =
+          this.readCommittedNativeEventOrderState(canonical);
+        if (
+          this.matchesCommittedEventReplay(
+            canonical,
+            committedOrderState?.latestCommittedEvent,
+            {
+              source: "reconciliation",
+              nextStatus,
+              command,
+              requestId,
+              expectedOfferEpoch,
+              expectedUpdatedAt,
+              expectedReconciliationJobId,
+              allowPreBroadcastZeroEpoch: true,
+              mismatchCount: command.mismatchCount,
+              notes: normalizedNotes,
+            },
+          )
+        ) {
+          return true;
+        }
+        if (
+          (expectedOfferEpoch !== undefined &&
+            expectedOfferEpoch !== this.resolveCurrentOfferEpoch(canonical)) ||
+          (expectedReconciliationJobId !== undefined &&
+            expectedReconciliationJobId !==
+              canonical.reconciliationJob.reconciliationJobId) ||
+          (expectedUpdatedAt !== undefined &&
+            expectedUpdatedAt !== canonical.updatedAt)
+        ) {
+          return false;
+        }
+        const processedEntries =
+          (canonical as ForwardedOrderRecordWithNativeOrder)
+            .completedReconciliationRequests ?? [];
+        const matchingProcessed = normalizedRequestId
+          ? processedEntries.filter(
+              (entry) => entry.requestId === normalizedRequestId,
+            )
+          : [];
+        if (matchingProcessed.length > 0) {
+          return matchingProcessed.some(
+            (entry) =>
+              entry.reconciliationJobId ===
+              canonical.reconciliationJob!.reconciliationJobId,
+          );
+        }
+        try {
+          if (
+            this.isRepeatedNativeEvent(
+              canonical,
+              nextStatus,
+              command,
+              false,
+              requestId,
+            )
+          ) {
+            return true;
+          }
+        } catch {
+          return false;
+        }
+        const incoming = command.payload ?? {};
+        const hasEventOrderingSignal =
+          parseNativeSequence(incoming.providerSequence) !== null ||
+          parseNativeTimeKey(incoming.providerOccurredAt) !== null ||
+          parseNativeEventRef(incoming.providerEventRef) !== null;
+        return !hasEventOrderingSignal;
+      };
+
       for (let attempt = 0; attempt < 4; attempt += 1) {
         const canonical = this.isRepositoryReadbackEnabled()
           ? await this.refreshOrderFromRepository(orderId)
           : this.requireOrder(orderId);
+
+        if (
+          this.isRepositoryReadbackEnabled() &&
+          isPureCommittedReconciliationReplay(canonical)
+        ) {
+          this.commitOrder(canonical);
+          this.hydrateOrderAuditState(canonical);
+          return replayReconciliation(canonical);
+        }
 
         if (typeof this.forwarderRepository?.withTransaction === "function") {
           let txDraft: ForwardedOrderRecord | null = null;

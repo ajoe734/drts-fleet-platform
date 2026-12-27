@@ -344,11 +344,12 @@ describe("DRIVER-PUSH-NOTIFICATION-CODE-20261209-DEV-9 forwarded order push", ()
     replica: Replica,
     nativeStatus: string,
     payload?: Record<string, unknown>,
+    requestId = "req-sync",
   ) =>
     replica.forwarder.syncNativeStatus(
       ORDER_ID,
       { nativeStatus, ...(payload ? { payload } : {}) },
-      "req-sync",
+      requestId,
     );
 
   /** Lets every background send reach its end before a negative assertion. */
@@ -651,13 +652,15 @@ describe("DRIVER-PUSH-NOTIFICATION-CODE-20261209-DEV-9 forwarded order push", ()
       code: "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
     });
     await settle(replica);
-    expect(db().log).toEqual(["ROLLBACK"]);
+    expect(db().log).toEqual(["ROLLBACK", "COMMIT"]);
     expect(db().order.status).toBe("sync_failed");
     expect(replica.send).not.toHaveBeenCalled();
     expect(fetch).not.toHaveBeenCalled();
 
     await sync(replica, "cancelled_by_platform");
     await settle(replica);
+    expect(db().order.status).toBe("cancelled_by_platform");
+    expect(db().log).toEqual(["ROLLBACK", "COMMIT", "COMMIT", "FCM"]);
     expect(delivered()).toEqual([A]);
   });
 
@@ -783,22 +786,122 @@ describe("DRIVER-PUSH-NOTIFICATION-CODE-20261209-DEV-9 forwarded order push", ()
     );
   });
 
-  it("does not push again when a replay rolls back and is retried", async () => {
+  it("short-circuits a committed same-request replay without consuming a write fault, mutating settlement, or closing an independent job", async () => {
     const first = await boot(acceptPending());
-    await sync(first, "cancelled_by_platform");
+    await sync(
+      first,
+      "cancelled_by_platform",
+      { settlementReference: "SIM-keep" },
+      "req-sync-orig",
+    );
+    await settle(first);
+    const committedUpdatedAt = db().order.updatedAt;
+
+    const replica = await boot();
+    db().log = [];
+    db().failCommits = 1;
+    await expect(
+      sync(
+        replica,
+        "cancelled_by_platform",
+        { settlementReference: "SIM-keep" },
+        "req-sync-orig",
+      ),
+    ).resolves.toMatchObject({
+      status: "cancelled_by_platform",
+      authoritativeSnapshot: expect.objectContaining({
+        settlementReference: "SIM-keep",
+      }),
+    });
+    await settle(first, replica);
+    expect(db().failCommits).toBe(1);
+    expect(db().log).toEqual([]);
+    expect(db().order.updatedAt).toBe(committedUpdatedAt);
+    expect(db().order.authoritativeSnapshot).toMatchObject({
+      settlementReference: "SIM-keep",
+    });
+    expect(replica.send).not.toHaveBeenCalled();
+
+    db().failCommits = 0;
+    await replica.forwarder.reportSyncFailure(ORDER_ID, {
+      errorCode: "SIM_NEW",
+      errorMessage: "independent issue",
+      retryable: true,
+    });
+    const independentJobId = db().order.reconciliationJob!.reconciliationJobId;
+    expect(db().order.status).toBe("sync_failed");
+    expect(db().order.reconciliationJob?.status).toBe("queued");
+
+    db().failCommits = 1;
+    await expect(
+      sync(
+        replica,
+        "cancelled_by_platform",
+        { settlementReference: "SIM-keep" },
+        "req-sync-orig",
+      ),
+    ).rejects.toMatchObject({ code: "FORWARDED_ORDER_ALREADY_RESOLVED" });
+    await settle(first, replica);
+    expect(db().failCommits).toBe(1);
+    expect(db().order.status).toBe("sync_failed");
+    expect(db().order.reconciliationJob).toMatchObject({
+      reconciliationJobId: independentJobId,
+      status: "queued",
+    });
+    expect(db().order.authoritativeSnapshot).toMatchObject({
+      settlementReference: "SIM-keep",
+    });
+    expect(replica.send).not.toHaveBeenCalled();
+    expect(delivered()).toEqual([A]);
+  });
+
+  it("does not push again when a legitimate new event on an already-cancelled order rolls back and is retried", async () => {
+    const first = await boot(acceptPending());
+    await sync(
+      first,
+      "cancelled_by_platform",
+      { providerSequence: 1, cancelReason: "initial" },
+      "req-sync-1",
+    );
     await settle(first);
 
     const replica = await boot();
+    db().log = [];
     for (let round = 0; round < 2; round += 1) {
       db().failCommits = 1;
       await expect(
-        sync(replica, "cancelled_by_platform"),
+        sync(
+          replica,
+          "cancelled_by_platform",
+          { providerSequence: 2, cancelReason: "updated" },
+          "req-sync-2",
+        ),
       ).rejects.toMatchObject({ code: "FORWARDER_PERSISTENCE_ACK_UNCERTAIN" });
+      expect(db().failCommits).toBe(0);
       expect(db().order.status).toBe("sync_failed");
+      expect(replica.send).not.toHaveBeenCalled();
     }
-    await sync(replica, "cancelled_by_platform");
+    expect(db().log).toEqual(["ROLLBACK", "COMMIT", "ROLLBACK", "COMMIT"]);
+
+    await sync(
+      replica,
+      "cancelled_by_platform",
+      { providerSequence: 2, cancelReason: "updated" },
+      "req-sync-2",
+    );
     await settle(first, replica);
     expect(db().order.status).toBe("cancelled_by_platform");
+    expect(db().order.authoritativeSnapshot).toMatchObject({
+      providerSequence: 2,
+      cancelReason: "updated",
+    });
+    expect(db().log).toEqual([
+      "ROLLBACK",
+      "COMMIT",
+      "ROLLBACK",
+      "COMMIT",
+      "COMMIT",
+    ]);
     expect(replica.send).not.toHaveBeenCalled();
     expect(delivered()).toEqual([A]);
   });
@@ -1681,5 +1784,175 @@ describe.skipIf(!REAL_DATABASE_URL)(
         for (const item of databases.splice(0)) await item.onModuleDestroy();
       }
     });
+
+    it("keeps committed same-request replay read-only and retries a rolled-back newer event without re-pushing", async () => {
+      const mirrorOrderId = randomUUID();
+      const first = await replica();
+      const second = await replica();
+      const { repository, database } = first;
+      try {
+        await repository.persistChanges({
+          forwardedOrders: [
+            seedOrder({ mirrorOrderId, externalOrderId: mirrorOrderId }),
+          ],
+        });
+        await first.forwarder.onModuleInit();
+        await second.forwarder.onModuleInit();
+        await first.forwarder.relayDriverAccept(mirrorOrderId, { driverId: A });
+
+        await first.forwarder.syncNativeStatus(
+          mirrorOrderId,
+          {
+            nativeStatus: "cancelled_by_platform",
+            payload: {
+              providerSequence: 1,
+              settlementReference: "SIM-keep",
+            },
+          },
+          "pg-req-1",
+        );
+        await vi.waitFor(() => expect(pushes).toHaveLength(1));
+        const committedRow =
+          await second.repository.findOrderByMirrorId(mirrorOrderId);
+        expect(committedRow).toBeTruthy();
+        const committedUpdatedAt = committedRow!.updatedAt;
+
+        await expect(
+          second.forwarder.syncNativeStatus(
+            mirrorOrderId,
+            {
+              nativeStatus: "cancelled_by_platform",
+              payload: {
+                providerSequence: 1,
+                settlementReference: "SIM-keep",
+              },
+            },
+            "pg-req-1",
+          ),
+        ).resolves.toMatchObject({
+          status: "cancelled_by_platform",
+          authoritativeSnapshot: expect.objectContaining({
+            settlementReference: "SIM-keep",
+          }),
+        });
+        const afterReplay =
+          await second.repository.findOrderByMirrorId(mirrorOrderId);
+        expect(afterReplay!.updatedAt).toBe(committedUpdatedAt);
+        expect(afterReplay!.authoritativeSnapshot).toMatchObject({
+          settlementReference: "SIM-keep",
+        });
+        expect(pushes).toHaveLength(1);
+
+        await first.forwarder.reportSyncFailure(mirrorOrderId, {
+          errorCode: "SIM_NEW",
+          errorMessage: "independent issue",
+          retryable: true,
+        });
+        const afterFailure =
+          await second.repository.findOrderByMirrorId(mirrorOrderId);
+        const independentJobId =
+          afterFailure!.reconciliationJob!.reconciliationJobId;
+        expect(afterFailure!.status).toBe("sync_failed");
+        expect(afterFailure!.reconciliationJob?.status).toBe("queued");
+
+        await expect(
+          second.forwarder.syncNativeStatus(
+            mirrorOrderId,
+            {
+              nativeStatus: "cancelled_by_platform",
+              payload: {
+                providerSequence: 1,
+                settlementReference: "SIM-keep",
+              },
+            },
+            "pg-req-1",
+          ),
+        ).rejects.toMatchObject({ code: "FORWARDED_ORDER_ALREADY_RESOLVED" });
+        const afterReplayOverJob =
+          await second.repository.findOrderByMirrorId(mirrorOrderId);
+        expect(afterReplayOverJob!.status).toBe("sync_failed");
+        expect(afterReplayOverJob!.reconciliationJob).toMatchObject({
+          reconciliationJobId: independentJobId,
+          status: "queued",
+        });
+        expect(pushes).toHaveLength(1);
+
+        const origPersist = second.repository.persistChanges.bind(
+          second.repository,
+        );
+        let failedOnce = false;
+        const persistSpy = vi
+          .spyOn(second.repository, "persistChanges")
+          .mockImplementation(async (changes, executor) => {
+            if (
+              !failedOnce &&
+              changes.forwardedOrders?.some(
+                (order) => order.status === "cancelled_by_platform",
+              )
+            ) {
+              failedOnce = true;
+              throw new Error("simulated pg write failure");
+            }
+            return origPersist(changes, executor);
+          });
+        await expect(
+          second.forwarder.syncNativeStatus(
+            mirrorOrderId,
+            {
+              nativeStatus: "cancelled_by_platform",
+              payload: {
+                providerSequence: 2,
+                settlementReference: "SIM-v2",
+              },
+            },
+            "pg-req-2",
+          ),
+        ).rejects.toMatchObject({
+          code: "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
+        });
+        persistSpy.mockRestore();
+
+        const afterFault =
+          await second.repository.findOrderByMirrorId(mirrorOrderId);
+        expect(afterFault!.status).toBe("sync_failed");
+        expect(pushes).toHaveLength(1);
+
+        await expect(
+          second.forwarder.syncNativeStatus(
+            mirrorOrderId,
+            {
+              nativeStatus: "cancelled_by_platform",
+              payload: {
+                providerSequence: 2,
+                settlementReference: "SIM-v2",
+              },
+            },
+            "pg-req-2",
+          ),
+        ).resolves.toMatchObject({
+          status: "cancelled_by_platform",
+          authoritativeSnapshot: expect.objectContaining({
+            providerSequence: 2,
+            settlementReference: "SIM-v2",
+          }),
+        });
+        const afterRetry =
+          await second.repository.findOrderByMirrorId(mirrorOrderId);
+        expect(afterRetry!.status).toBe("cancelled_by_platform");
+        expect(afterRetry!.authoritativeSnapshot).toMatchObject({
+          providerSequence: 2,
+          settlementReference: "SIM-v2",
+        });
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect(pushes).toHaveLength(1);
+        expect(pushes[0]!.driverId).toBe(A);
+      } finally {
+        await database.query(
+          "DELETE FROM ops.phase1_forwarded_orders WHERE mirror_order_id = $1",
+          [mirrorOrderId],
+        );
+        for (const item of databases.splice(0)) await item.onModuleDestroy();
+      }
+    }, 20_000);
   },
 );
