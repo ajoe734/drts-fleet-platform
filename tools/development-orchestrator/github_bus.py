@@ -2378,6 +2378,78 @@ def _workflow_context(run: dict[str, Any]) -> tuple[Any, ...]:
             tuple(sorted(pr["number"] for pr in run["pull_requests"])))
 
 
+def _is_supersedable_cancelled_pr_run(run: dict[str, Any], checks: list[Any]) -> bool:
+    """True for a completed/cancelled pull_request run with no real full-CI failure.
+
+    Allows a newer same-context draft/bridge pull_request run to supersede an
+    earlier concurrency-cancelled run that either produced zero jobs or only
+    failed in required aggregate/gate-dependent jobs strictly because its own
+    gate job (`Change scope` or `candidate`) was cancelled.
+    """
+    if (
+        run.get("event") != "pull_request"
+        or str(run.get("status") or "").upper() != "COMPLETED"
+        or str(run.get("conclusion") or "").upper() != "CANCELLED"
+    ):
+        return False
+    run_id = run.get("id")
+    run_checks = [
+        check for check in checks
+        if isinstance(check, dict) and action_run_id(check) == run_id
+    ]
+    if not run_checks:
+        return True
+    non_cancelled_failed = FAILED_WORKFLOW_CONCLUSIONS - {"CANCELLED"}
+    failing_checks = [
+        check for check in run_checks
+        if str(check.get("conclusion") or "").upper() in non_cancelled_failed
+    ]
+    if not failing_checks:
+        return True
+    if any(str(check.get("conclusion") or "").upper() != "FAILURE" for check in failing_checks):
+        return False
+    run_path = str(run.get("path") or "").strip()
+    run_name = str(run.get("name") or "").strip()
+    no_wf_meta = not run_path and not run_name
+    if no_wf_meta or _matches_workflow_spec(run, "CI", ".github/workflows/ci.yml"):
+        scope_rows = [check for check in run_checks if check.get("name") == "Change scope"]
+        if (
+            scope_rows
+            and all(
+                str(check.get("status") or "").upper() == "COMPLETED"
+                and str(check.get("conclusion") or "").upper() == "CANCELLED"
+                for check in scope_rows
+            )
+            and all(check.get("name") in REQUIRED_CI_CHECK_NAMES for check in failing_checks)
+        ):
+            return True
+    if no_wf_meta or _matches_workflow_spec(run, "CI (integration trunk)", ".github/workflows/ci-integ.yml"):
+        cand_rows = [check for check in run_checks if check.get("name") == "candidate"]
+        if (
+            cand_rows
+            and all(
+                str(check.get("status") or "").upper() == "COMPLETED"
+                and str(check.get("conclusion") or "").upper() == "CANCELLED"
+                for check in cand_rows
+            )
+            and all(check.get("name") == FULL_CI_CHECK_NAME for check in failing_checks)
+        ):
+            return True
+    return False
+
+
+def _has_run_failure_evidence(run: dict[str, Any], checks: list[Any]) -> bool:
+    if str(run.get("conclusion") or "").upper() in FAILED_WORKFLOW_CONCLUSIONS:
+        return True
+    run_id = run.get("id")
+    return any(
+        isinstance(check, dict)
+        and action_run_id(check) == run_id
+        and str(check.get("conclusion") or "").upper() in FAILED_WORKFLOW_CONCLUSIONS
+        for check in checks
+    )
+
+
 def latest_workflow_checks(
     observation: dict[str, Any], *, required_run_id: int | None = None,
 ) -> tuple[list[Any], list[dict[str, Any]]]:
@@ -2430,6 +2502,7 @@ def latest_workflow_checks(
         by_id[row["id"]] = row
     contexts: dict[int, tuple[Any, ...]] = {}
     latest: dict[tuple[Any, ...], dict[str, Any]] = {}
+    non_draft_runs_by_base: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
     foreign_branch_run_ids: set[int] = set()
     for run_id in observed_ids:
         run = by_id.get(run_id)
@@ -2449,7 +2522,11 @@ def latest_workflow_checks(
             raise ValueError("Incomplete workflow context")
         if any(not isinstance(pr, dict) or not isinstance(pr.get("number"), int) for pr in prs):
             raise ValueError("Incomplete pull-request context")
-        context = _workflow_context(run) + (run_id in draft_run_ids,)
+        base_context = _workflow_context(run)
+        is_draft_run = run_id in draft_run_ids
+        if not is_draft_run:
+            non_draft_runs_by_base.setdefault(base_context, []).append(run)
+        context = base_context + (is_draft_run,)
         contexts[run_id] = context
         previous = latest.get(context)
         if previous is None or (created, run_id) > (_parse_iso(previous["created_at"]), previous["id"]):
@@ -2481,19 +2558,64 @@ def latest_workflow_checks(
             or any(not isinstance(pr, dict) or not isinstance(pr.get("number"), int) for pr in prs)
         ):
             raise ValueError("Incomplete newer workflow context")
-        context = _workflow_context(run) + (run_id in draft_run_ids,)
+        base_context = _workflow_context(run)
+        is_draft_run = run_id in draft_run_ids
+        if not is_draft_run:
+            non_draft_runs_by_base.setdefault(base_context, []).append(run)
+        context = base_context + (is_draft_run,)
         previous = latest.get(context)
         if previous is None and not is_pr_run:
             continue
         if previous is None or (created, run_id) > (_parse_iso(previous["created_at"]), previous["id"]):
             latest[context] = run
+    # A newer same-context draft/bridge pull_request run supersedes an earlier
+    # completed/cancelled run that has no genuine non-cancelled full-CI failure
+    # (for example, a 0-job cancelled run or a cancelled-scope cascade before a
+    # draft/bridge run existed), while never masking an earlier genuine failure.
+    for draft_key in list(latest):
+        if draft_key[-1] is not True:
+            continue
+        base_context = draft_key[:-1]
+        if base_context[1] != "pull_request":
+            continue
+        non_draft_key = base_context + (False,)
+        if non_draft_key not in latest:
+            continue
+        draft_run = latest[draft_key]
+        non_draft_run = latest[non_draft_key]
+        draft_order = (_parse_iso(draft_run["created_at"]), draft_run["id"])
+        non_draft_order = (_parse_iso(non_draft_run["created_at"]), non_draft_run["id"])
+        if draft_order <= non_draft_order:
+            continue
+        if not _is_supersedable_cancelled_pr_run(non_draft_run, checks):
+            continue
+        earlier_runs = sorted(
+            (
+                r for r in non_draft_runs_by_base.get(base_context, ())
+                if (_parse_iso(r["created_at"]), r["id"]) < draft_order
+            ),
+            key=lambda r: (_parse_iso(r["created_at"]), r["id"]),
+            reverse=True,
+        )
+        has_unmasked_prior_failure = False
+        for prev in earlier_runs:
+            if _is_supersedable_cancelled_pr_run(prev, checks):
+                continue
+            has_unmasked_prior_failure = _has_run_failure_evidence(prev, checks)
+            break
+        if not has_unmasked_prior_failure:
+            del latest[non_draft_key]
     if foreign_branch_run_ids and not latest:
         raise ValueError("Foreign-branch workflow run")
     retained = [
         check for check in checks
         if not isinstance(check, dict)
         or (run_id := action_run_id(check)) is None
-        or (run_id in contexts and latest[contexts[run_id]]["id"] == run_id)
+        or (
+            run_id in contexts
+            and (winner := latest.get(contexts[run_id])) is not None
+            and winner["id"] == run_id
+        )
     ]
     return retained, list(latest.values())
 

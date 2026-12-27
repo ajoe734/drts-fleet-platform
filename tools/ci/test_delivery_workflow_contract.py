@@ -44,12 +44,14 @@ def expression(text: str, context: dict[str, object]) -> object:
     text = re.sub(r"\b(?:github|needs|matrix|steps|inputs)\.[\w.-]+",
                   lambda match: repr(context[match.group()]), text)
     text = text.replace("&&", " and ").replace("||", " or ")
+    text = re.sub(r"\bcancelled\(\)", repr(bool(context.get("cancelled()", False))), text)
     text = re.sub(r"\balways\(\)", "True", text)
+    text = re.sub(r"!(?!=)", " not ", text).strip()
     text = re.sub(r"(?<!['\"])\btrue\b(?!['\"])", "True", text)
     text = re.sub(r"(?<!['\"])\bfalse\b(?!['\"])", "False", text)
     tree = ast.parse(text, mode="eval")
-    allowed = (ast.Expression, ast.BoolOp, ast.And, ast.Or, ast.Compare,
-               ast.Eq, ast.NotEq, ast.Constant)
+    allowed = (ast.Expression, ast.BoolOp, ast.And, ast.Or, ast.UnaryOp, ast.Not,
+               ast.Compare, ast.Eq, ast.NotEq, ast.Constant)
     for node in ast.walk(tree):
         if not isinstance(node, allowed):
             raise AssertionError(f"Unsupported expression: {text}")
@@ -369,11 +371,13 @@ class StaticCheckOwnershipTests(unittest.TestCase):
                 })
                 context = {
                     "github.event_name": "pull_request",
+                    "github.event.action": "synchronize",
                     "github.base_ref": "dev",
                     "github.event.pull_request.draft": True,
                     "needs.scope.outputs.product": str(product).lower(),
                     "needs.scope.outputs.run_full_ci": "false",
                     "needs.scope.outputs.voice_audio_api_db": "true",
+                    "cancelled()": False,
                 }
                 for heavy_job in ("product_fast_checks", "product_root_unit", "product_api_unit", "voice-audio-d1"):
                     self.assertFalse(enabled(job_block(CI, heavy_job), 4, context), heavy_job)
@@ -746,7 +750,7 @@ class StaticCheckOwnershipTests(unittest.TestCase):
 
         for req_job in ("commit-trailers", "runtime-mirror-guard"):
             blk = job_block(CI, req_job)
-            self.assertEqual(scalar(blk, "if", 4), "always()", req_job)
+            self._assert_required_job_if_matrix(blk, req_job)
             verify_step = step_block(blk, "Verify scope gate")
             self.assertEqual(scalar(verify_step, "if", 8), "always()", req_job)
             verify_script = verify_step.split("        run: |\n", 1)[1]
@@ -937,9 +941,38 @@ class StaticCheckOwnershipTests(unittest.TestCase):
                 self.assertIn(f"run: {command}", job_block(INTEG, job))
                 self.assertNotIn("continue-on-error", job_block(INTEG, job))
 
+    def _assert_required_job_if_matrix(self, blk: str, label: str) -> None:
+        cases = (
+            # (event_name, action, base_ref, draft, cancelled, expected_enabled)
+            ("pull_request", "opened", "dev", True, False, True),
+            ("pull_request", "opened", "dev", True, True, False),
+            ("pull_request", "synchronize", "dev", True, True, False),
+            ("pull_request", "reopened", "dev", True, True, False),
+            ("pull_request", "opened", "dev", False, True, False),
+            ("pull_request", "synchronize", "dev", False, True, False),
+            ("pull_request", "reopened", "dev", False, True, False),
+            ("pull_request", "opened", "main", True, True, False),
+            ("pull_request", "ready_for_review", "dev", False, False, True),
+            ("pull_request", "ready_for_review", "dev", False, True, True),
+            ("pull_request", "synchronize", "main", False, True, True),
+            ("pull_request", "ready_for_review", "main", False, True, True),
+            ("push", "", "main", None, True, True),
+            ("workflow_dispatch", "", "dev", None, True, True),
+        )
+        for ev_name, action, b_ref, draft, cancelled, expected in cases:
+            with self.subTest(job=label, event=ev_name, action=action, base=b_ref, draft=draft, cancelled=cancelled):
+                ctx = {
+                    "github.event_name": ev_name,
+                    "github.event.action": action,
+                    "github.base_ref": b_ref,
+                    "github.event.pull_request.draft": draft,
+                    "cancelled()": cancelled,
+                }
+                self.assertEqual(enabled(blk, 4, ctx), expected)
+
     def test_required_integration_aggregate_rejects_each_failed_static_check(self) -> None:
         block = job_block(INTEG, "ci-integ")
-        self.assertEqual(scalar(block, "if", 4), "always()")
+        self._assert_required_job_if_matrix(block, "ci-integ")
         script = step_block(block, "Aggregate").split("        run: |\n", 1)[1]
         # Exercise the actual aggregate shell, including its handling of a
         # failed static job, instead of merely checking that needs lists it.
@@ -964,7 +997,7 @@ class StaticCheckOwnershipTests(unittest.TestCase):
 
     def test_required_aggregates_fail_closed_when_full_ci_skipped_on_non_draft(self) -> None:
         integ_block = job_block(INTEG, "ci-integ")
-        self.assertEqual(scalar(integ_block, "if", 4), "always()")
+        self._assert_required_job_if_matrix(integ_block, "ci-integ")
         integ_script = step_block(integ_block, "Aggregate").split("        run: |\n", 1)[1]
         for event, action, draft, run_full_ci, approval_verified, should_pass in (
             ("pull_request", "opened", "true", "false", "false", True),
@@ -995,7 +1028,7 @@ class StaticCheckOwnershipTests(unittest.TestCase):
                 self.assertEqual(result.returncode == 0, should_pass, result.stdout + result.stderr)
 
         smoke_block = job_block(CI, "smoke-acceptance")
-        self.assertEqual(scalar(smoke_block, "if", 4), "always()")
+        self._assert_required_job_if_matrix(smoke_block, "smoke-acceptance")
         smoke_script = step_block(smoke_block, "Aggregate scoped smoke gate").split("        run: |\n", 1)[1]
         for event, action, base_ref, draft, run_full_ci, approval_verified, smoke_result, should_pass in (
             ("pull_request", "opened", "dev", "true", "false", "false", "skipped", True),
@@ -1048,10 +1081,34 @@ class StaticCheckOwnershipTests(unittest.TestCase):
             ctx = {
                 "github.event_name": event,
                 "github.event.action": action,
+                "github.base_ref": "dev" if event == "pull_request" else "",
                 "github.event.pull_request.draft": draft,
                 "needs.candidate.outputs.run_full_ci": run_full_ci,
             }
             with self.subTest(event=event, action=action, draft=draft, run_full_ci=run_full_ci):
+                self.assertEqual(expression(name, ctx), expected)
+
+        # Even when the gate job is cancelled/empty (run_full_ci=""), static
+        # pre-approval events still emit draft-only names while full-CI events
+        # keep the required check name.
+        for event, action, base_ref, draft, expected in (
+            ("pull_request", "opened", "dev", True, "ci-integ (draft checkpoint)"),
+            ("pull_request", "synchronize", "dev", True, "ci-integ (draft checkpoint)"),
+            ("pull_request", "synchronize", "dev", False, "ci-integ (draft checkpoint)"),
+            ("pull_request", "reopened", "dev", False, "ci-integ (draft checkpoint)"),
+            ("pull_request", "ready_for_review", "dev", False, "ci-integ"),
+            ("pull_request", "synchronize", "main", False, "ci-integ"),
+            ("push", "", "dev", None, "ci-integ"),
+            ("workflow_dispatch", "", "dev", None, "ci-integ"),
+        ):
+            ctx = {
+                "github.event_name": event,
+                "github.event.action": action,
+                "github.base_ref": base_ref,
+                "github.event.pull_request.draft": draft,
+                "needs.candidate.outputs.run_full_ci": "",
+            }
+            with self.subTest(empty_gate=True, event=event, action=action, base=base_ref, draft=draft):
                 self.assertEqual(expression(name, ctx), expected)
 
     def test_ui_e2e_jobs_gate_on_post_approval_full_ci_without_double_wait(self) -> None:
@@ -1091,6 +1148,26 @@ class StaticCheckOwnershipTests(unittest.TestCase):
                     "needs.scope.outputs.run_full_ci": run_full_ci,
                 }
                 with self.subTest(job=job, event=event, action=action, base=base_ref, draft=draft, run_full_ci=run_full_ci):
+                    self.assertEqual(expression(expr, ctx), expected)
+            for event, action, base_ref, draft, expected in (
+                ("pull_request", "opened", "dev", True, draft_name),
+                ("pull_request", "synchronize", "dev", True, draft_name),
+                ("pull_request", "synchronize", "dev", False, draft_name),
+                ("pull_request", "reopened", "dev", False, draft_name),
+                ("pull_request", "opened", "main", True, draft_name),
+                ("pull_request", "ready_for_review", "dev", False, required_name),
+                ("pull_request", "synchronize", "main", False, required_name),
+                ("push", "", "main", None, required_name),
+                ("workflow_dispatch", "", "dev", None, required_name),
+            ):
+                ctx = {
+                    "github.event_name": event,
+                    "github.event.action": action,
+                    "github.base_ref": base_ref,
+                    "github.event.pull_request.draft": draft,
+                    "needs.scope.outputs.run_full_ci": "",
+                }
+                with self.subTest(job=job, empty_gate=True, event=event, action=action, base=base_ref, draft=draft):
                     self.assertEqual(expression(expr, ctx), expected)
         for workflow, jobs in ((CI, ("product_root_unit", "product_api_unit", "product_smoke_acceptance")),
                                (INTEG, ("unit-image", "unit-shard", "unit", "integration", "iam-negative-matrix", "ci-integ"))):
@@ -1536,20 +1613,62 @@ class StaticCheckOwnershipTests(unittest.TestCase):
                 calls = log_path.read_text(encoding="utf-8") if log_path.exists() else ""
                 self.assertEqual(calls.count("convertPullRequestToDraft"), expect_gql_calls, calls)
 
-        # approval-bridge skips draft conversion when sibling ci.yml full-CI run is already active,
-        # while still converting when sibling ci.yml only has draft fast checks.
+        # approval-bridge skips draft conversion when sibling ci.yml full-CI run is already active
+        # with Change scope completed/success, while still converting when sibling ci.yml is
+        # draft-only or has a cancelled/failed/in_progress/missing Change scope gate.
         for label, sib_jobs, expect_mutation, expect_marker in (
             (
                 "bridge_skips_when_ci_full_active",
-                [{"name": "Product fast checks (lint/typecheck/native passenger)", "status": "in_progress", "conclusion": None}],
+                [
+                    {"name": "Change scope", "status": "completed", "conclusion": "success"},
+                    {"name": "Product fast checks (lint/typecheck/native passenger)", "status": "in_progress", "conclusion": None},
+                ],
                 False,
                 "bridge_state=sibling_full_ci_active",
             ),
             (
                 "bridge_converts_when_ci_draft_only",
                 [
+                    {"name": "Change scope", "status": "completed", "conclusion": "success"},
                     {"name": "Commit trailers (draft fast check)", "status": "completed", "conclusion": "success"},
                     {"name": "Product fast checks (lint/typecheck/native passenger)", "status": "completed", "conclusion": "skipped"},
+                ],
+                True,
+                "Converted ready dev PR #4799 back to draft",
+            ),
+            (
+                "bridge_converts_when_scope_cancelled_with_required_names",
+                [
+                    {"name": "Change scope", "status": "completed", "conclusion": "cancelled"},
+                    {"name": "Commit trailers", "status": "completed", "conclusion": "failure"},
+                    {"name": "Runtime mirror guard", "status": "completed", "conclusion": "failure"},
+                    {"name": "Smoke acceptance", "status": "completed", "conclusion": "failure"},
+                ],
+                True,
+                "Converted ready dev PR #4799 back to draft",
+            ),
+            (
+                "bridge_converts_when_scope_failed_with_required_names",
+                [
+                    {"name": "Change scope", "status": "completed", "conclusion": "failure"},
+                    {"name": "Commit trailers", "status": "in_progress", "conclusion": None},
+                ],
+                True,
+                "Converted ready dev PR #4799 back to draft",
+            ),
+            (
+                "bridge_converts_when_scope_in_progress",
+                [
+                    {"name": "Change scope", "status": "in_progress", "conclusion": None},
+                    {"name": "Commit trailers", "status": "in_progress", "conclusion": None},
+                ],
+                True,
+                "Converted ready dev PR #4799 back to draft",
+            ),
+            (
+                "bridge_converts_when_scope_missing",
+                [
+                    {"name": "Commit trailers", "status": "in_progress", "conclusion": None},
                 ],
                 True,
                 "Converted ready dev PR #4799 back to draft",
@@ -1638,10 +1757,16 @@ class StaticCheckOwnershipTests(unittest.TestCase):
                 run_created_at="2026-12-26T17:15:00Z", run_attempt=2, run_started_at="2026-12-26T17:16:00Z",
             )["run_full_ci"], "false")
 
-        # sibling_authorized: when sibling already runs full CI and review is approved now, authorize;
+        # sibling_authorized: when sibling gate is completed/success AND has non-skipped full-CI jobs
+        # and review is approved now, authorize; cancelled/failed/in_progress/missing gate,
         # skipped full-job names, unapproved, or CHANGES_REQUESTED stay false.
         sib_integ_run = {
             "id": 9402, "name": "CI (integration trunk)", "path": ".github/workflows/ci-integ.yml",
+            "event": "pull_request", "head_sha": sha1, "pull_requests": [{"number": 4799}],
+            "status": "in_progress", "conclusion": None,
+        }
+        sib_ci_run = {
+            "id": 9401, "name": "CI", "path": ".github/workflows/ci.yml",
             "event": "pull_request", "head_sha": sha1, "pull_requests": [{"number": 4799}],
             "status": "in_progress", "conclusion": None,
         }
@@ -1649,21 +1774,59 @@ class StaticCheckOwnershipTests(unittest.TestCase):
             "ci.yml", event_name="pull_request", event_action="ready_for_review", base_ref="dev",
             pr_draft=False, head_sha=sha1, reviews=late_review,
             workflow_runs=[sib_integ_run],
-            run_jobs={9402: [{"name": "lint", "status": "in_progress", "conclusion": None}]},
+            run_jobs={9402: [
+                {"name": "candidate", "status": "completed", "conclusion": "success"},
+                {"name": "lint", "status": "in_progress", "conclusion": None},
+            ]},
             run_id=9301, run_created_at="2026-12-26T17:15:00Z",
         )["run_full_ci"], "true")
+        self.assertEqual(run_workflow_gate(
+            "ci-integ.yml", event_name="pull_request", event_action="ready_for_review", base_ref="dev",
+            pr_draft=False, head_sha=sha1, reviews=late_review,
+            workflow_runs=[sib_ci_run],
+            run_jobs={9401: [
+                {"name": "Change scope", "status": "completed", "conclusion": "success"},
+                {"name": "Commit trailers", "status": "in_progress", "conclusion": None},
+            ]},
+            run_id=9302, run_created_at="2026-12-26T17:15:00Z",
+        )["run_full_ci"], "true")
+        for wf, sib_run, gate_name, full_job in (
+            ("ci.yml", sib_integ_run, "candidate", "lint"),
+            ("ci-integ.yml", sib_ci_run, "Change scope", "Commit trailers"),
+        ):
+            for bad_label, gate_jobs in (
+                ("cancelled", [{"name": gate_name, "status": "completed", "conclusion": "cancelled"}]),
+                ("failed", [{"name": gate_name, "status": "completed", "conclusion": "failure"}]),
+                ("in_progress", [{"name": gate_name, "status": "in_progress", "conclusion": None}]),
+                ("missing", []),
+            ):
+                with self.subTest(sibling_auth_bad_gate=f"{wf}:{bad_label}"):
+                    self.assertEqual(run_workflow_gate(
+                        wf, event_name="pull_request", event_action="ready_for_review", base_ref="dev",
+                        pr_draft=False, head_sha=sha1, reviews=late_review,
+                        workflow_runs=[sib_run],
+                        run_jobs={sib_run["id"]: gate_jobs + [{"name": full_job, "status": "in_progress", "conclusion": None}]},
+                        run_id=9301 if wf == "ci.yml" else 9302,
+                        run_created_at="2026-12-26T17:15:00Z",
+                    )["run_full_ci"], "false")
         self.assertEqual(run_workflow_gate(
             "ci.yml", event_name="pull_request", event_action="ready_for_review", base_ref="dev",
             pr_draft=False, head_sha=sha1, reviews=late_review,
             workflow_runs=[sib_integ_run],
-            run_jobs={9402: [{"name": "lint", "status": "completed", "conclusion": "skipped"}]},
+            run_jobs={9402: [
+                {"name": "candidate", "status": "completed", "conclusion": "success"},
+                {"name": "lint", "status": "completed", "conclusion": "skipped"},
+            ]},
             run_id=9301, run_created_at="2026-12-26T17:15:00Z",
         )["run_full_ci"], "false")
         self.assertEqual(run_workflow_gate(
             "ci.yml", event_name="pull_request", event_action="ready_for_review", base_ref="dev",
             pr_draft=False, head_sha=sha1, reviews=changes_req,
             workflow_runs=[sib_integ_run],
-            run_jobs={9402: [{"name": "lint", "status": "in_progress", "conclusion": None}]},
+            run_jobs={9402: [
+                {"name": "candidate", "status": "completed", "conclusion": "success"},
+                {"name": "lint", "status": "in_progress", "conclusion": None},
+            ]},
             run_id=9301, run_created_at="2026-12-26T17:15:00Z",
         )["run_full_ci"], "false")
 
@@ -1798,9 +1961,52 @@ class StaticCheckOwnershipTests(unittest.TestCase):
             self.assertEqual(log.count("/rerun"), 1, log)
 
         with self.subTest(case="already_full_sibling_noop"):
-            proc, log = exec_sync(".github/workflows/ci-integ.yml", [ci_draft_run], {9301: [{"name": "Smoke acceptance", "status": "completed", "conclusion": "success"}]})
+            proc, log = exec_sync(
+                ".github/workflows/ci-integ.yml",
+                [ci_draft_run],
+                {9301: [
+                    {"name": "Change scope", "status": "completed", "conclusion": "success"},
+                    {"name": "Smoke acceptance", "status": "completed", "conclusion": "success"},
+                ]},
+            )
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertEqual(log.count("/rerun"), 0, log)
+
+        with self.subTest(case="stale_in_progress_ci_cancelled_scope_does_not_skip_newer_draft"):
+            stale_ci = {**ci_draft_run, "id": 9201, "status": "in_progress", "conclusion": None}
+            proc, log = exec_sync(
+                ".github/workflows/ci-integ.yml",
+                [stale_ci, ci_draft_run],
+                {
+                    9201: [
+                        {"name": "Change scope", "status": "completed", "conclusion": "cancelled"},
+                        {"name": "Commit trailers", "status": "completed", "conclusion": "failure"},
+                        {"name": "Runtime mirror guard", "status": "completed", "conclusion": "failure"},
+                        {"name": "Smoke acceptance", "status": "completed", "conclusion": "failure"},
+                    ],
+                    9301: ci_draft_jobs[9301],
+                },
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(log.count("runs/9301/rerun"), 1, log)
+
+        with self.subTest(case="stale_in_progress_integ_failed_candidate_does_not_skip_newer_draft"):
+            stale_integ = {**integ_wait_run, "id": 9202, "status": "in_progress", "conclusion": None}
+            proc, log = exec_sync(
+                ".github/workflows/ci.yml",
+                [stale_integ, integ_wait_run],
+                {
+                    9202: [
+                        {"name": "candidate", "status": "completed", "conclusion": "failure"},
+                        {"name": "ci-integ", "status": "completed", "conclusion": "failure"},
+                    ],
+                    9302: integ_wait_jobs[9302],
+                },
+                run_seq=[{"id": 9302, "status": "completed", "run_attempt": 1}],
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(log.count("runs/9302/cancel"), 1, log)
+            self.assertEqual(log.count("runs/9302/rerun"), 1, log)
 
         with self.subTest(case="attempt2_noop"):
             proc, log = exec_sync(".github/workflows/ci-integ.yml", [{**ci_draft_run, "run_attempt": 2}], ci_draft_jobs)

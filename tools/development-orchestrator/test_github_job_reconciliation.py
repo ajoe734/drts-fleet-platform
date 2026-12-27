@@ -20,6 +20,7 @@ if str(TOOL_ROOT) not in sys.path:
     sys.path.insert(0, str(TOOL_ROOT))
 
 import github_bus  # noqa: E402
+import github_job_reconciliation as reconciliation  # noqa: E402
 from github_job_reconciliation import (  # noqa: E402
     MANDATORY_SUCCESS_CHECK_NAMES,
     reconcile_contradictory_action_checks,
@@ -11681,6 +11682,87 @@ class DraftCiFastCheckReconciliationTests(unittest.TestCase):
         diag = reconciled["jobReconciliation"][0]
         self.assertFalse(diag["verified"])
         self.assertEqual(diag["reason"], "draft_checkpoint_run")
+
+    def test_cancelled_pre_draft_pr_run_supersession_matches_github_bus(self) -> None:
+        base_integ = {
+            "event": "pull_request",
+            "head_sha": HEAD_SHA,
+            "head_branch": BRANCH,
+            "pull_requests": [{"number": PR_NUMBER}],
+            "name": INTEG_WORKFLOW_NAME,
+            "path": ".github/workflows/ci-integ.yml",
+            "workflow_id": INTEG_WORKFLOW_ID,
+            "run_attempt": 1,
+        }
+        base_ci = {
+            "event": "pull_request",
+            "head_sha": HEAD_SHA,
+            "head_branch": BRANCH,
+            "pull_requests": [{"number": PR_NUMBER}],
+            "name": CI_WORKFLOW_NAME,
+            "path": ".github/workflows/ci.yml",
+            "workflow_id": CI_WORKFLOW_ID,
+            "run_attempt": 1,
+        }
+
+        def chk(run_id: int, job_id: int, wf_name: str, name: str, status: str, conclusion: str | None) -> dict[str, Any]:
+            return {
+                "__typename": "CheckRun",
+                "workflowName": wf_name,
+                "name": name,
+                "status": status,
+                "conclusion": conclusion,
+                "detailsUrl": _make_job_url(REPO, run_id, job_id),
+            }
+
+        # 0-job cancelled run superseded by newer transition bridge run.
+        runs_bridge = {
+            52033899325: {**base_integ, "id": 52033899325, "created_at": "2026-12-27T00:50:00Z", "status": "completed", "conclusion": "cancelled"},
+            52034082593: {**base_integ, "id": 52034082593, "created_at": "2026-12-27T00:51:12Z", "status": "waiting", "conclusion": None},
+        }
+        checks_bridge = [chk(52034082593, 2001, INTEG_WORKFLOW_NAME, reconciliation.TRANSITION_BRIDGE_CHECK_NAME, "WAITING", None)]
+        draft_ids = reconciliation._draft_checkpoint_run_ids(checks_bridge)
+        surviving, superseded, incomplete = reconciliation._compute_surviving_run_ids(
+            runs_bridge, checks_bridge, head_sha=HEAD_SHA, head_branch=BRANCH, pr_number=PR_NUMBER, draft_run_ids=draft_ids,
+        )
+        self.assertFalse(incomplete)
+        self.assertEqual(surviving, {52034082593})
+        self.assertEqual(superseded, set())
+
+        # Cancelled-scope ci.yml run superseded by newer draft fast-check run.
+        runs_scope = {
+            52033899308: {**base_ci, "id": 52033899308, "created_at": "2026-12-27T00:50:00Z", "status": "completed", "conclusion": "cancelled"},
+            52034082510: {**base_ci, "id": 52034082510, "created_at": "2026-12-27T00:51:12Z", "status": "completed", "conclusion": "success"},
+        }
+        checks_scope = [
+            chk(52033899308, 1001, CI_WORKFLOW_NAME, "Change scope", "COMPLETED", "CANCELLED"),
+            chk(52033899308, 1002, CI_WORKFLOW_NAME, "Commit trailers", "COMPLETED", "FAILURE"),
+            chk(52034082510, 3001, CI_WORKFLOW_NAME, "Smoke acceptance (draft fast check)", "COMPLETED", "SUCCESS"),
+        ]
+        draft_ids = reconciliation._draft_checkpoint_run_ids(checks_scope)
+        surviving, superseded, incomplete = reconciliation._compute_surviving_run_ids(
+            runs_scope, checks_scope, head_sha=HEAD_SHA, head_branch=BRANCH, pr_number=PR_NUMBER, draft_run_ids=draft_ids,
+        )
+        self.assertFalse(incomplete)
+        self.assertEqual(surviving, {52034082510})
+        self.assertEqual(superseded, {52033899308})
+
+        # Real full-CI failure must survive beside a newer draft run.
+        runs_fail = {
+            9001: {**base_integ, "id": 9001, "created_at": "2026-12-27T00:50:00Z", "status": "completed", "conclusion": "failure"},
+            9002: {**base_integ, "id": 9002, "created_at": "2026-12-27T00:51:00Z", "status": "completed", "conclusion": "success"},
+        }
+        checks_fail = [
+            chk(9001, 101, INTEG_WORKFLOW_NAME, "ci-integ", "COMPLETED", "FAILURE"),
+            chk(9002, 201, INTEG_WORKFLOW_NAME, reconciliation.DRAFT_CHECKPOINT_CHECK_NAME, "COMPLETED", "SUCCESS"),
+        ]
+        draft_ids = reconciliation._draft_checkpoint_run_ids(checks_fail)
+        surviving, superseded, incomplete = reconciliation._compute_surviving_run_ids(
+            runs_fail, checks_fail, head_sha=HEAD_SHA, head_branch=BRANCH, pr_number=PR_NUMBER, draft_run_ids=draft_ids,
+        )
+        self.assertFalse(incomplete)
+        self.assertEqual(surviving, {9001, 9002})
+        self.assertEqual(superseded, set())
 
 
 if __name__ == "__main__":

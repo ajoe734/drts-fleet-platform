@@ -10950,7 +10950,9 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
         if ci_gh_fail:
             for req_job in ("commit-trailers", "runtime-mirror-guard"):
                 req_blk = contract.job_block(contract.CI, req_job)
-                self.assertEqual(contract.scalar(req_blk, "if", 4), "always()", req_job)
+                self.assertTrue(contract.enabled(req_blk, 4, {**ctx, "cancelled()": False}), req_job)
+                is_static_preapproval = is_draft is True or (base_ref == "dev" and event_action != "ready_for_review")
+                self.assertEqual(contract.enabled(req_blk, 4, {**ctx, "cancelled()": True}), not is_static_preapproval, req_job)
                 verify_step = contract.step_block(req_blk, "Verify scope gate")
                 self.assertEqual(contract.scalar(verify_step, "if", 8), "always()", req_job)
                 verify_script = verify_step.split("        run: |\n", 1)[1]
@@ -14125,7 +14127,10 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
                         tp = Path(tmp)
                         (tp / "approvals.json").write_text(json.dumps([bridge_approval]), encoding="utf-8")
                         (tp / "runs.json").write_text(json.dumps([{"workflow_runs": [ci_run]}]), encoding="utf-8")
-                        (tp / "jobs.json").write_text(json.dumps([{"jobs": [{"name": "Product fast checks (lint/typecheck/native passenger)", "status": "in_progress", "conclusion": None}]}]), encoding="utf-8")
+                        (tp / "jobs.json").write_text(json.dumps([{"jobs": [
+                            {"name": "Change scope", "status": "completed", "conclusion": "success"},
+                            {"name": "Product fast checks (lint/typecheck/native passenger)", "status": "in_progress", "conclusion": None},
+                        ]}]), encoding="utf-8")
                         gh_bin = tp / "gh"
                         gh_bin.write_text(
                             f"#!/usr/bin/env bash\n"
@@ -14380,3 +14385,212 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
                         h.config, {}, self.REPO, self._task(status="integrating", reviewed_sha=self.SHA1), obs,
                     ))
                 self.assertEqual(len(posted), 1)
+
+    def test_cancelled_pre_draft_pr_runs_superseded_by_newer_draft_or_bridge_without_masking_real_failures(self) -> None:
+        def make_run(
+            run_id: int,
+            *,
+            wf_name: str,
+            wf_path: str,
+            wf_id: int,
+            created_at: str,
+            status: str,
+            conclusion: str | None,
+            event: str = "pull_request",
+        ) -> dict[str, Any]:
+            return {
+                "id": run_id,
+                "name": wf_name,
+                "path": wf_path,
+                "workflow_id": wf_id,
+                "event": event,
+                "head_branch": self.BRANCH,
+                "head_sha": self.SHA1,
+                "pull_requests": [{"number": self.PR}],
+                "created_at": created_at,
+                "updated_at": created_at,
+                "status": status,
+                "conclusion": conclusion,
+                "run_attempt": 1,
+                "html_url": f"https://github.com/{self.REPO}/actions/runs/{run_id}",
+            }
+
+        def make_check(
+            run_id: int,
+            job_id: int,
+            wf_name: str,
+            name: str,
+            *,
+            status: str = "COMPLETED",
+            conclusion: str | None = "SUCCESS",
+        ) -> dict[str, Any]:
+            return {
+                "__typename": "CheckRun",
+                "workflowName": wf_name,
+                "name": name,
+                "status": status,
+                "conclusion": conclusion,
+                "startedAt": "2026-12-27T00:50:10Z",
+                "completedAt": None if status != "COMPLETED" else "2026-12-27T00:51:12Z",
+                "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/{run_id}/job/{job_id}",
+            }
+
+        def pr4799_obs(*, draft_done: bool) -> dict[str, Any]:
+            runs = [
+                make_run(52033899325, wf_name="CI (integration trunk)", wf_path=".github/workflows/ci-integ.yml", wf_id=278133575, created_at="2026-12-27T00:50:00Z", status="completed", conclusion="cancelled"),
+                make_run(52033899308, wf_name="CI", wf_path=".github/workflows/ci.yml", wf_id=259608992, created_at="2026-12-27T00:50:00Z", status="completed", conclusion="cancelled"),
+                make_run(52034082593, wf_name="CI (integration trunk)", wf_path=".github/workflows/ci-integ.yml", wf_id=278133575, created_at="2026-12-27T00:51:12Z", status="waiting", conclusion=None),
+                make_run(52034082510, wf_name="CI", wf_path=".github/workflows/ci.yml", wf_id=259608992, created_at="2026-12-27T00:51:12Z", status="completed" if draft_done else "queued", conclusion="success" if draft_done else None),
+            ]
+            checks = [
+                make_check(52033899308, 1001, "CI", "Change scope", conclusion="CANCELLED"),
+                make_check(52033899308, 1002, "CI", "Commit trailers", conclusion="FAILURE"),
+                make_check(52033899308, 1003, "CI", "Runtime mirror guard", conclusion="FAILURE"),
+                make_check(52033899308, 1004, "CI", "Smoke acceptance", conclusion="FAILURE"),
+                make_check(52034082593, 2001, "CI (integration trunk)", github_bus.TRANSITION_BRIDGE_CHECK_NAME, status="WAITING", conclusion=None),
+            ]
+            if draft_done:
+                for idx, cname in enumerate(("Change scope", "Commit trailers (draft fast check)", "Runtime mirror guard (draft fast check)", "Smoke acceptance (draft fast check)"), start=1):
+                    checks.append(make_check(52034082510, 3000 + idx, "CI", cname))
+            return {
+                "url": self.pr_url, "number": self.PR, "state": "OPEN", "isDraft": False,
+                "baseRefName": "dev", "headRefName": self.BRANCH, "headRefOid": self.SHA1,
+                "mergeStateStatus": "BLOCKED", "statusCheckRollup": checks, "workflowRuns": runs,
+            }
+
+        # 1. Exact PR #4799 snapshot: 0-job cancelled ci-integ + cancelled-scope ci.yml
+        #    are superseded by newer bridge/draft runs (both queued and completed).
+        for draft_done in (False, True):
+            with self.subTest(case="pr4799_snapshot", draft_done=draft_done):
+                obs = pr4799_obs(draft_done=draft_done)
+                retained_checks, latest_runs = github_bus.latest_workflow_checks(copy.deepcopy(obs))
+                self.assertEqual({r["id"] for r in latest_runs}, {52034082593, 52034082510})
+                self.assertEqual({github_bus.action_run_id(c) for c in retained_checks}, {52034082593, 52034082510} if draft_done else {52034082593})
+                self.assertEqual(github_bus.candidate_ci_status(copy.deepcopy(obs), require_dev_checks=True), ("running", ""))
+
+        # 2. Both review and integrating tasks stay in place (never reverted to in_progress).
+        for task_status in ("review", "integrating"):
+            with self.subTest(case="sync_keeps_status", task_status=task_status):
+                self._reset_harness()
+                h = self.harness
+                obs = pr4799_obs(draft_done=False)
+                runs = obs.pop("workflowRuns")
+                overrides: dict[str, Any] = {"status": task_status}
+                if task_status == "integrating":
+                    overrides.update(reviewed_sha=self.SHA1, review_status="approved")
+                h.write_tasks([self._task(**overrides)])
+                h.queue_view(self.PR, copy.deepcopy(obs), copy.deepcopy(obs), copy.deepcopy(obs))
+                h.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(runs)}] * 3))
+                h.sync()
+                card = h.read_task(self.TASK)
+                self.assertEqual(card["status"], task_status)
+                self.assertEqual(card.get("ci_status"), "running")
+
+        # 3. Cancelled candidate gate cascade on ci-integ.yml superseded by newer draft/bridge run.
+        with self.subTest(case="ci_integ_cancelled_candidate_cascade"):
+            obs = {
+                "url": self.pr_url, "number": self.PR, "state": "OPEN", "isDraft": False,
+                "baseRefName": "dev", "headRefName": self.BRANCH, "headRefOid": self.SHA1,
+                "mergeStateStatus": "BLOCKED",
+                "statusCheckRollup": [
+                    make_check(9001, 101, "CI (integration trunk)", "candidate", conclusion="CANCELLED"),
+                    make_check(9001, 102, "CI (integration trunk)", "ci-integ", conclusion="FAILURE"),
+                    make_check(9002, 201, "CI (integration trunk)", github_bus.DRAFT_CHECKPOINT_CHECK_NAME),
+                ],
+                "workflowRuns": [
+                    make_run(9001, wf_name="CI (integration trunk)", wf_path=".github/workflows/ci-integ.yml", wf_id=278133575, created_at="2026-12-27T00:50:00Z", status="completed", conclusion="cancelled"),
+                    make_run(9002, wf_name="CI (integration trunk)", wf_path=".github/workflows/ci-integ.yml", wf_id=278133575, created_at="2026-12-27T00:51:00Z", status="completed", conclusion="success"),
+                ],
+            }
+            _, latest_runs = github_bus.latest_workflow_checks(copy.deepcopy(obs))
+            self.assertEqual({r["id"] for r in latest_runs}, {9002})
+            self.assertEqual(github_bus.candidate_ci_status(obs, require_dev_checks=True), ("running", ""))
+
+        # 4. Negative controls: real failures must NEVER be superseded by a newer draft/bridge run.
+        negative_cases = (
+            (
+                "older_genuine_full_ci_failure",
+                [
+                    make_run(9001, wf_name="CI (integration trunk)", wf_path=".github/workflows/ci-integ.yml", wf_id=278133575, created_at="2026-12-27T00:50:00Z", status="completed", conclusion="failure"),
+                    make_run(9002, wf_name="CI (integration trunk)", wf_path=".github/workflows/ci-integ.yml", wf_id=278133575, created_at="2026-12-27T00:51:00Z", status="waiting", conclusion=None),
+                ],
+                [
+                    make_check(9001, 101, "CI (integration trunk)", "candidate"),
+                    make_check(9001, 102, "CI (integration trunk)", "ci-integ", conclusion="FAILURE"),
+                    make_check(9002, 201, "CI (integration trunk)", github_bus.TRANSITION_BRIDGE_CHECK_NAME, status="WAITING", conclusion=None),
+                ],
+            ),
+            (
+                "cancelled_run_with_scope_success_and_required_failure",
+                [
+                    make_run(9001, wf_name="CI", wf_path=".github/workflows/ci.yml", wf_id=259608992, created_at="2026-12-27T00:50:00Z", status="completed", conclusion="cancelled"),
+                    make_run(9002, wf_name="CI", wf_path=".github/workflows/ci.yml", wf_id=259608992, created_at="2026-12-27T00:51:00Z", status="completed", conclusion="success"),
+                ],
+                [
+                    make_check(9001, 101, "CI", "Change scope"),
+                    make_check(9001, 102, "CI", "Commit trailers", conclusion="FAILURE"),
+                    make_check(9002, 201, "CI", github_bus.DRAFT_CI_SMOKE_CHECK_NAME),
+                ],
+            ),
+            (
+                "cancelled_run_with_non_gate_failure_beside_cancelled_scope",
+                [
+                    make_run(9001, wf_name="CI", wf_path=".github/workflows/ci.yml", wf_id=259608992, created_at="2026-12-27T00:50:00Z", status="completed", conclusion="cancelled"),
+                    make_run(9002, wf_name="CI", wf_path=".github/workflows/ci.yml", wf_id=259608992, created_at="2026-12-27T00:51:00Z", status="completed", conclusion="success"),
+                ],
+                [
+                    make_check(9001, 101, "CI", "Change scope", conclusion="CANCELLED"),
+                    make_check(9001, 102, "CI", "Spec source archive", conclusion="FAILURE"),
+                    make_check(9002, 201, "CI", github_bus.DRAFT_CI_SMOKE_CHECK_NAME),
+                ],
+            ),
+            (
+                "cancelled_integ_with_candidate_success_and_lint_failure",
+                [
+                    make_run(9001, wf_name="CI (integration trunk)", wf_path=".github/workflows/ci-integ.yml", wf_id=278133575, created_at="2026-12-27T00:50:00Z", status="completed", conclusion="cancelled"),
+                    make_run(9002, wf_name="CI (integration trunk)", wf_path=".github/workflows/ci-integ.yml", wf_id=278133575, created_at="2026-12-27T00:51:00Z", status="completed", conclusion="success"),
+                ],
+                [
+                    make_check(9001, 101, "CI (integration trunk)", "candidate"),
+                    make_check(9001, 102, "CI (integration trunk)", "lint", conclusion="FAILURE"),
+                    make_check(9002, 201, "CI (integration trunk)", github_bus.DRAFT_CHECKPOINT_CHECK_NAME),
+                ],
+            ),
+            (
+                "real_failure_then_intermediate_0job_cancelled_then_draft",
+                [
+                    make_run(9000, wf_name="CI (integration trunk)", wf_path=".github/workflows/ci-integ.yml", wf_id=278133575, created_at="2026-12-27T00:49:00Z", status="completed", conclusion="failure"),
+                    make_run(9001, wf_name="CI (integration trunk)", wf_path=".github/workflows/ci-integ.yml", wf_id=278133575, created_at="2026-12-27T00:50:00Z", status="completed", conclusion="cancelled"),
+                    make_run(9002, wf_name="CI (integration trunk)", wf_path=".github/workflows/ci-integ.yml", wf_id=278133575, created_at="2026-12-27T00:51:00Z", status="waiting", conclusion=None),
+                ],
+                [
+                    make_check(9000, 100, "CI (integration trunk)", "ci-integ", conclusion="FAILURE"),
+                    make_check(9002, 201, "CI (integration trunk)", github_bus.TRANSITION_BRIDGE_CHECK_NAME, status="WAITING", conclusion=None),
+                ],
+            ),
+            (
+                "0job_cancelled_without_newer_run",
+                [
+                    make_run(9001, wf_name="CI (integration trunk)", wf_path=".github/workflows/ci-integ.yml", wf_id=278133575, created_at="2026-12-27T00:50:00Z", status="completed", conclusion="cancelled"),
+                ],
+                [],
+            ),
+            (
+                "0job_cancelled_newer_than_draft_run",
+                [
+                    make_run(9001, wf_name="CI (integration trunk)", wf_path=".github/workflows/ci-integ.yml", wf_id=278133575, created_at="2026-12-27T00:50:00Z", status="completed", conclusion="success"),
+                    make_run(9002, wf_name="CI (integration trunk)", wf_path=".github/workflows/ci-integ.yml", wf_id=278133575, created_at="2026-12-27T00:51:00Z", status="completed", conclusion="cancelled"),
+                ],
+                [
+                    make_check(9001, 101, "CI (integration trunk)", github_bus.DRAFT_CHECKPOINT_CHECK_NAME),
+                ],
+            ),
+        )
+        for label, runs, checks in negative_cases:
+            with self.subTest(case=label):
+                obs = {
+                    "url": self.pr_url, "number": self.PR, "state": "OPEN", "isDraft": False,
+                    "baseRefName": "dev", "headRefName": self.BRANCH, "headRefOid": self.SHA1,
+                    "mergeStateStatus": "BLOCKED", "statusCheckRollup": checks, "workflowRuns": runs,
+                }
+                self.assertEqual(github_bus.candidate_ci_status(obs, require_dev_checks=True)[0], "failure")

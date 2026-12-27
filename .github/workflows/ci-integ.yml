@@ -1523,11 +1523,11 @@ jobs:
                   }
                   current_wf = str(current_run.get("path") or os.environ.get("CURRENT_WORKFLOW_PATH") or "").strip()
                   if current_wf == ".github/workflows/ci.yml":
-                      sib_path, sib_name, sib_full_names = ".github/workflows/ci-integ.yml", "CI (integration trunk)", INTEG_FULL_JOB_NAMES
+                      sib_path, sib_name, sib_gate_name, sib_full_names = ".github/workflows/ci-integ.yml", "CI (integration trunk)", "candidate", INTEG_FULL_JOB_NAMES
                   elif current_wf == ".github/workflows/ci-integ.yml":
-                      sib_path, sib_name, sib_full_names = ".github/workflows/ci.yml", "CI", CI_FULL_JOB_NAMES
+                      sib_path, sib_name, sib_gate_name, sib_full_names = ".github/workflows/ci.yml", "CI", "Change scope", CI_FULL_JOB_NAMES
                   else:
-                      sib_path, sib_name, sib_full_names = "", "", set()
+                      sib_path, sib_name, sib_gate_name, sib_full_names = "", "", "", set()
                   if sib_path:
                       sib_runs = []
                       for r in get_pr_runs():
@@ -1556,6 +1556,16 @@ jobs:
                       sib_runs.sort(key=lambda r: int(r["id"]), reverse=True)
                       for r in sib_runs[:10]:
                           jobs = fetch_jobs(f"repos/{repo}/actions/runs/{r['id']}/jobs?per_page=100")
+                          gate_jobs = [j for j in jobs if isinstance(j, dict) and j.get("name") == sib_gate_name]
+                          if not (
+                              gate_jobs
+                              and all(
+                                  str(j.get("status") or "").strip().lower() == "completed"
+                                  and str(j.get("conclusion") or "").strip().lower() == "success"
+                                  for j in gate_jobs
+                              )
+                          ):
+                              continue
                           if any(
                               isinstance(j, dict)
                               and j.get("name") in sib_full_names
@@ -1932,6 +1942,16 @@ jobs:
                           jobs.extend(page)
                       else:
                           fail(f"sibling ci.yml run {rid} jobs query returned unexpected page shape.")
+                  gate_jobs = [j for j in jobs if isinstance(j, dict) and j.get("name") == "Change scope"]
+                  if not (
+                      gate_jobs
+                      and all(
+                          str(j.get("status") or "").strip().lower() == "completed"
+                          and str(j.get("conclusion") or "").strip().lower() == "success"
+                          for j in gate_jobs
+                      )
+                  ):
+                      continue
                   if any(
                       isinstance(j, dict)
                       and j.get("name") in CI_FULL_JOB_NAMES
@@ -3859,7 +3879,7 @@ jobs:
     # A draft run passes without running the suite, so it must not report under
     # the required name. When the PR is marked ready on the same commit, that
     # old pass would satisfy branch protection until the real run's job exists.
-    name: ${{ (github.event_name == 'pull_request' && needs.candidate.outputs.run_full_ci == 'false') && 'ci-integ (draft checkpoint)' || 'ci-integ' }}
+    name: ${{ (github.event_name == 'pull_request' && (needs.candidate.outputs.run_full_ci == 'false' || github.event.pull_request.draft == true || (github.base_ref == 'dev' && github.event.action != 'ready_for_review'))) && 'ci-integ (draft checkpoint)' || 'ci-integ' }}
     needs:
       [
         candidate,
@@ -3878,11 +3898,11 @@ jobs:
       ]
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # Stays `always()`. ci-integ is a required check on dev, and GitHub
-    # reports a skipped job as a passing check, so `!cancelled()` here would
-    # let a cancelled run satisfy the requirement without any test running.
-    # In a cancelled run this job fails, because `e2e` is not "success".
-    if: always()
+    # Static pre-approval events (draft or dev non-ready_for_review) skip on
+    # `cancelled()` so a superseded run never burns a runner under a draft name.
+    # ready_for_review, main PR, push, and workflow_dispatch stay fail-closed
+    # on `cancelled()` because GitHub treats a skipped required check as passing.
+    if: ${{ !cancelled() || !(github.event_name == 'pull_request' && (github.event.pull_request.draft == true || (github.base_ref == 'dev' && github.event.action != 'ready_for_review'))) }}
     steps:
       - name: Aggregate
         run: |
@@ -4020,11 +4040,19 @@ jobs:
 
           pr_number = int(pr_number_raw)
           if current_wf == ".github/workflows/ci.yml":
-              sib_path, sib_name = ".github/workflows/ci-integ.yml", "CI (integration trunk)"
+              sib_path, sib_name, sib_gate_name = ".github/workflows/ci-integ.yml", "CI (integration trunk)", "candidate"
               sib_full_names, sib_draft_names = INTEG_FULL_JOB_NAMES, INTEG_DRAFT_JOB_NAMES
           else:
-              sib_path, sib_name = ".github/workflows/ci.yml", "CI"
+              sib_path, sib_name, sib_gate_name = ".github/workflows/ci.yml", "CI", "Change scope"
               sib_full_names, sib_draft_names = CI_FULL_JOB_NAMES, CI_DRAFT_JOB_NAMES
+
+          def has_succeeded_gate(raw_jobs):
+              gate_jobs = [j for j in raw_jobs if isinstance(j, dict) and j.get("name") == sib_gate_name]
+              return bool(gate_jobs) and all(
+                  str(j.get("status") or "").strip().lower() == "completed"
+                  and str(j.get("conclusion") or "").strip().lower() == "success"
+                  for j in gate_jobs
+              )
 
           def fail(msg):
               print(f"::error::{msg}", file=sys.stderr)
@@ -4144,15 +4172,18 @@ jobs:
 
           sib_runs.sort(key=lambda r: int(r["id"]), reverse=True)
           jobs_by_id = {}
+          all_jobs_by_id = {}
           for r in sib_runs[:10]:
               rid = int(r["id"])
-              jobs = [j for j in fetch_jobs(rid) if is_non_skipped(j)]
+              raw_jobs = [j for j in fetch_jobs(rid) if isinstance(j, dict)]
+              all_jobs_by_id[rid] = raw_jobs
+              jobs = [j for j in raw_jobs if is_non_skipped(j)]
               jobs_by_id[rid] = jobs
               status = str(r.get("status") or "").strip().lower()
               conclusion = str(r.get("conclusion") or "").strip().lower()
               if status == "completed" and conclusion == "cancelled":
                   continue
-              if any(j.get("name") in sib_full_names for j in jobs):
+              if has_succeeded_gate(raw_jobs) and any(j.get("name") in sib_full_names for j in jobs):
                   print(f"Sibling workflow already has full-CI run {rid}; skipping.")
                   sys.exit(0)
 
@@ -4164,7 +4195,7 @@ jobs:
               sys.exit(0)
 
           latest_jobs = jobs_by_id.get(sid, [])
-          has_full_job = any(j.get("name") in sib_full_names for j in latest_jobs)
+          has_full_job = has_succeeded_gate(all_jobs_by_id.get(sid, [])) and any(j.get("name") in sib_full_names for j in latest_jobs)
           has_draft_job = any(j.get("name") in sib_draft_names for j in latest_jobs)
           if not has_draft_job or has_full_job:
               print(f"Latest sibling run {sid} is not draft-only (has_draft={has_draft_job}, has_full={has_full_job}); skipping.")

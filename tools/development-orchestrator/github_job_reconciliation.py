@@ -57,6 +57,7 @@ _NON_SUCCESS_PASSING_CONCLUSIONS = frozenset(
     SUCCESSFUL_WORKFLOW_CONCLUSIONS - {"SUCCESS"}
 )
 DRAFT_CHECKPOINT_CHECK_NAME = "ci-integ (draft checkpoint)"
+TRANSITION_BRIDGE_CHECK_NAME = "Await local approval (transition bridge)"
 DRAFT_CI_SMOKE_CHECK_NAME = "Smoke acceptance (draft fast check)"
 DRAFT_CI_CHECK_NAMES = frozenset(
     {
@@ -65,7 +66,7 @@ DRAFT_CI_CHECK_NAMES = frozenset(
         DRAFT_CI_SMOKE_CHECK_NAME,
     }
 )
-ALL_DRAFT_CHECK_NAMES = frozenset({DRAFT_CHECKPOINT_CHECK_NAME}) | DRAFT_CI_CHECK_NAMES
+ALL_DRAFT_CHECK_NAMES = frozenset({DRAFT_CHECKPOINT_CHECK_NAME, TRANSITION_BRIDGE_CHECK_NAME}) | DRAFT_CI_CHECK_NAMES
 FULL_CI_CHECK_NAME = "ci-integ"
 FULL_CI_WORKFLOW_NAME = "CI (integration trunk)"
 FULL_CI_WORKFLOW_PATH = ".github/workflows/ci-integ.yml"
@@ -122,7 +123,7 @@ def _workflow_identity_conflicts(
         return True
     return False
 def _draft_check_expected_workflow(name: Any) -> tuple[str, str] | None:
-    if name == DRAFT_CHECKPOINT_CHECK_NAME:
+    if name in {DRAFT_CHECKPOINT_CHECK_NAME, TRANSITION_BRIDGE_CHECK_NAME}:
         return FULL_CI_WORKFLOW_NAME, FULL_CI_WORKFLOW_PATH
     if name in DRAFT_CI_CHECK_NAMES:
         return REQUIRED_CI_WORKFLOW_NAME, REQUIRED_CI_WORKFLOW_PATH
@@ -632,6 +633,82 @@ def _index_workflow_runs(
     return by_id, None
 
 
+def _matches_workflow_spec(run: dict[str, Any], expected_wf_name: str, expected_wf_path: str) -> bool:
+    run_path = str(run.get("path") or "").strip()
+    run_name = str(run.get("name") or "").strip()
+    return (
+        (not run_path or run_path == expected_wf_path)
+        and (not run_name or run_name == expected_wf_name)
+        and (run_path == expected_wf_path or run_name == expected_wf_name)
+    )
+
+
+def _is_supersedable_cancelled_pr_run(run: dict[str, Any], checks: list[dict[str, Any]]) -> bool:
+    """Mirror github_bus._is_supersedable_cancelled_pr_run."""
+    if (
+        run.get("event") != "pull_request"
+        or _norm_upper(run.get("status")) != "COMPLETED"
+        or _norm_upper(run.get("conclusion")) != "CANCELLED"
+    ):
+        return False
+    run_id = run.get("id")
+    run_checks = [
+        check for check in checks
+        if isinstance(check, dict) and _extract_run_id(check.get("detailsUrl")) == run_id
+    ]
+    if not run_checks:
+        return True
+    non_cancelled_failed = FAILED_WORKFLOW_CONCLUSIONS - {"CANCELLED"}
+    failing_checks = [
+        check for check in run_checks
+        if _norm_upper(check.get("conclusion")) in non_cancelled_failed
+    ]
+    if not failing_checks:
+        return True
+    if any(_norm_upper(check.get("conclusion")) != "FAILURE" for check in failing_checks):
+        return False
+    run_path = str(run.get("path") or "").strip()
+    run_name = str(run.get("name") or "").strip()
+    no_wf_meta = not run_path and not run_name
+    if no_wf_meta or _matches_workflow_spec(run, REQUIRED_CI_WORKFLOW_NAME, REQUIRED_CI_WORKFLOW_PATH):
+        scope_rows = [check for check in run_checks if check.get("name") == "Change scope"]
+        if (
+            scope_rows
+            and all(
+                _norm_upper(check.get("status")) == "COMPLETED"
+                and _norm_upper(check.get("conclusion")) == "CANCELLED"
+                for check in scope_rows
+            )
+            and all(check.get("name") in REQUIRED_CI_CHECK_NAMES for check in failing_checks)
+        ):
+            return True
+    if no_wf_meta or _matches_workflow_spec(run, FULL_CI_WORKFLOW_NAME, FULL_CI_WORKFLOW_PATH):
+        cand_rows = [check for check in run_checks if check.get("name") == "candidate"]
+        if (
+            cand_rows
+            and all(
+                _norm_upper(check.get("status")) == "COMPLETED"
+                and _norm_upper(check.get("conclusion")) == "CANCELLED"
+                for check in cand_rows
+            )
+            and all(check.get("name") == FULL_CI_CHECK_NAME for check in failing_checks)
+        ):
+            return True
+    return False
+
+
+def _has_run_failure_evidence(run: dict[str, Any], checks: list[dict[str, Any]]) -> bool:
+    if _norm_upper(run.get("conclusion")) in FAILED_WORKFLOW_CONCLUSIONS:
+        return True
+    run_id = run.get("id")
+    return any(
+        isinstance(check, dict)
+        and _extract_run_id(check.get("detailsUrl")) == run_id
+        and _norm_upper(check.get("conclusion")) in FAILED_WORKFLOW_CONCLUSIONS
+        for check in checks
+    )
+
+
 def _compute_surviving_run_ids(
     by_id: dict[int, dict[str, Any]],
     checks: list[dict[str, Any]],
@@ -652,6 +729,7 @@ def _compute_surviving_run_ids(
     }
     contexts: dict[int, tuple[Any, ...]] = {}
     latest: dict[tuple[Any, ...], dict[str, Any]] = {}
+    non_draft_runs_by_base: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
     context_incomplete = False
 
     for run_id in observed_ids:
@@ -661,10 +739,13 @@ def _compute_surviving_run_ids(
         if run.get("head_sha") != head_sha or run.get("head_branch") != head_branch:
             continue
         created = _parse_iso_utc(run.get("created_at"))
-        context = _workflow_context(run, run_id in draft_run_ids)
+        is_draft_run = run_id in draft_run_ids
+        context = _workflow_context(run, is_draft_run)
         if not created or context is None:
             context_incomplete = True
             continue
+        if not is_draft_run:
+            non_draft_runs_by_base.setdefault(context[:-1], []).append(run)
         contexts[run_id] = context
         previous = latest.get(context)
         if previous is None or (created, run_id) > (
@@ -692,10 +773,13 @@ def _compute_surviving_run_ids(
         if not is_pr_run and run.get("workflow_id") not in observed_workflow_ids:
             continue
         created = _parse_iso_utc(run.get("created_at"))
-        context = _workflow_context(run, run_id in draft_run_ids)
+        is_draft_run = run_id in draft_run_ids
+        context = _workflow_context(run, is_draft_run)
         if not created or context is None:
             context_incomplete = True
             continue
+        if not is_draft_run:
+            non_draft_runs_by_base.setdefault(context[:-1], []).append(run)
         previous = latest.get(context)
         if previous is None and not is_pr_run:
             continue
@@ -705,11 +789,45 @@ def _compute_surviving_run_ids(
         ):
             latest[context] = run
 
+    for draft_key in list(latest):
+        if draft_key[-1] is not True:
+            continue
+        base_context = draft_key[:-1]
+        if base_context[1] != "pull_request":
+            continue
+        non_draft_key = base_context + (False,)
+        if non_draft_key not in latest:
+            continue
+        draft_run = latest[draft_key]
+        non_draft_run = latest[non_draft_key]
+        draft_order = (_parse_iso_utc(draft_run.get("created_at")), draft_run["id"])
+        non_draft_order = (_parse_iso_utc(non_draft_run.get("created_at")), non_draft_run["id"])
+        if draft_order <= non_draft_order:
+            continue
+        if not _is_supersedable_cancelled_pr_run(non_draft_run, checks):
+            continue
+        earlier_runs = sorted(
+            (
+                r for r in non_draft_runs_by_base.get(base_context, ())
+                if (_parse_iso_utc(r.get("created_at")), r["id"]) < draft_order
+            ),
+            key=lambda r: (_parse_iso_utc(r.get("created_at")), r["id"]),
+            reverse=True,
+        )
+        has_unmasked_prior_failure = False
+        for prev in earlier_runs:
+            if _is_supersedable_cancelled_pr_run(prev, checks):
+                continue
+            has_unmasked_prior_failure = _has_run_failure_evidence(prev, checks)
+            break
+        if not has_unmasked_prior_failure:
+            del latest[non_draft_key]
+
     surviving_ids = {run["id"] for run in latest.values()}
     superseded_ids = {
         run_id
         for run_id, context in contexts.items()
-        if latest[context]["id"] != run_id
+        if (winner := latest.get(context)) is None or winner["id"] != run_id
     }
     return surviving_ids, superseded_ids, context_incomplete
 
