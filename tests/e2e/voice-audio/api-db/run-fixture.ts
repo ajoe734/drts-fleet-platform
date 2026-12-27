@@ -25,6 +25,8 @@ export type VoiceAudioSyntheticRecording = Pick<
 };
 
 export interface VoiceAudioSeedOptions {
+  /** Internal, isolated test dialplan only. No public line or trunk. */
+  isolatedDnis?: string;
   /** Override the seeded line binding's provider account (for example, `"spike-endpoint"`). */
   providerAccountId?: string;
 }
@@ -54,6 +56,16 @@ export async function seedVoiceAudioRun(
       /\s/.test(explicitProvider))
   ) {
     throw new Error("Invalid providerAccountId for voice audio fixture");
+  }
+  const isolatedDnis = options?.isolatedDnis;
+  if (
+    isolatedDnis !== undefined &&
+    (explicitProvider !== "spike-endpoint" ||
+      !syntheticRecording ||
+      typeof isolatedDnis !== "string" ||
+      !/^700[1-9]\d{31,38}$/u.test(isolatedDnis))
+  ) {
+    throw new Error("Invalid isolated spike DNIS");
   }
   if (syntheticRecording) {
     if (
@@ -87,7 +99,7 @@ export async function seedVoiceAudioRun(
     brandId: `voice-audio-${suffix}`,
     providerAccountId: explicitProvider ?? `audio-pbx-${suffix}`,
     // A synthetic, per-run internal extension (never routed to a trunk).
-    dnis: `700${BigInt(`0x${suffix}`).toString(10)}`,
+    dnis: isolatedDnis ?? `700${BigInt(`0x${suffix}`).toString(10)}`,
     routeProfileId: randomUUID(),
     routeProfileVersion: 1,
     queueId: `queue-${suffix}`,

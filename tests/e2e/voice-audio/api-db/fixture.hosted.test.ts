@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -62,6 +63,7 @@ import { VoiceConfirmationService } from "../../../../apps/api/src/modules/voice
 import { VoiceContactService } from "../../../../apps/api/src/modules/voice-booking/voice-contact.service";
 import { VoiceDomainToolPorts } from "../../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
 import {
+  type FinalizeRecordingParams,
   PBX_RECORDING_CONSENT,
   PBX_RECORDING_EVIDENCE_SOURCE,
   PBX_RECORDING_NOTICE,
@@ -79,6 +81,7 @@ import { VoiceSessionService } from "../../../../apps/api/src/modules/voice-book
 import { VoiceToolGatewayService } from "../../../../apps/api/src/modules/voice-booking/voice-tool-gateway.service";
 import { AriHttpClient } from "../../../../apps/voice-media-worker/src/pbx/ari-http-client";
 import {
+  type PbxPairedCapture,
   cutPbxPairedCaptureAtStasisEnd,
   decodePbxPairedCapture,
   pairedCaptureBytes,
@@ -109,10 +112,23 @@ import { createCallSource, createRunClock } from "../scenario/call-source.mjs";
 import { indexPlaybackAssets } from "../scenario/timeline.mjs";
 import {
   drivePbxPairedConsentCall,
+  matchesHeardNoticeAudio,
+  pairedCarrierDnis,
   // @ts-expect-error -- untyped harness module
 } from "../scenario/ua-caller.mjs";
 // @ts-expect-error -- untyped harness module
-import { pcm16LeToUlaw } from "../sip-to-llm-sim/audio-synth.mjs";
+import * as synth from "../sip-to-llm-sim/audio-synth.mjs";
+import { matchPbxRecordedAudio } from "../../../../apps/voice-media-worker/src/recording/pbx-recorded-playback";
+import { attachAuthorizedPbxRecording } from "../../../../apps/voice-media-worker/src/server/pbx-recording-attachment";
+import { PbxCallAuthorityVerifier } from "../../../../apps/voice-media-worker/src/pbx/pbx-call-authority-verifier";
+import { ObjectStoreRecorderObjectStore } from "../../../../apps/voice-media-worker/src/recording/object-store-recorder";
+import type { ObjectStoreGetResult } from "../../../../apps/voice-media-worker/src/recording/object-store-client";
+import { createPbxRecordingContinuationSource } from "../../../../apps/voice-media-worker/src/recording/pbx-recording-source";
+import type { RecordingScope } from "../../../../apps/voice-media-worker/src/recording/sealed-recorder";
+import {
+  RecordingContinuation,
+  type RecordingContinuationJournal,
+} from "../../../../apps/voice-media-worker/src/recording/recording-continuation";
 import { verifyBooking } from "./booking-probe";
 import {
   withVoiceAudioDatabase,
@@ -124,6 +140,7 @@ import {
 } from "./readback";
 import { seedVoiceAudioRun, type VoiceAudioFixture } from "./run-fixture";
 
+const { pcm16LeToUlaw, encodeWavPcm16, ulawToPcm16Le } = synth;
 const { Pool } = createRequire(
   new URL("../../../../apps/api/package.json", import.meta.url),
 )("pg") as typeof import("pg");
@@ -1120,6 +1137,7 @@ async function verifyHandoff(
  * D1 database regression can never stand in for real PBX same-call evidence.
  */
 function readRealPbxConfig(env: NodeJS.ProcessEnv): {
+  isolatedDnis: string;
   ariBaseUrl: string;
   ariUsername: string;
   ariPassword: string;
@@ -1128,7 +1146,10 @@ function readRealPbxConfig(env: NodeJS.ProcessEnv): {
 } | null {
   const rawUrl = env.VOICE_AUDIO_PBX_ARI_URL?.trim() ?? "";
   const ariPassword = env.VOICE_AUDIO_PBX_ARI_PASSWORD ?? "";
-  if (!rawUrl && !ariPassword) return null;
+  const isolatedDnis = env.VOICE_AUDIO_PBX_DNIS;
+  if (!rawUrl && !ariPassword && isolatedDnis === undefined) return null;
+  if (!isolatedDnis || !/^700[1-9]\d{31,38}$/u.test(isolatedDnis))
+    throw new Error("Expected the per-run internal VOICE_AUDIO_PBX_DNIS");
   if (!rawUrl || !ariPassword) {
     throw new Error(
       "Both VOICE_AUDIO_PBX_ARI_URL and VOICE_AUDIO_PBX_ARI_PASSWORD must be set together",
@@ -1146,6 +1167,7 @@ function readRealPbxConfig(env: NodeJS.ProcessEnv): {
   }
   const app = env.VOICE_AUDIO_PBX_APP?.trim() || "media-spike";
   return {
+    isolatedDnis,
     ariBaseUrl: url.origin,
     ariUsername: env.VOICE_AUDIO_PBX_ARI_USERNAME?.trim() || app,
     ariPassword,
@@ -1164,6 +1186,251 @@ function synthUlawTone(hz: number, durationMs: number): Buffer {
     );
   }
   return Buffer.from(pcm16LeToUlaw(pcm));
+}
+
+// ci.yml checks for exactly one hosted assertion. Register media unit cases only offline.
+if (process.env.VOICE_AUDIO_HOSTED_PG !== "1") {
+  it("admits only the staged extension from the current incoming StasisStart", () => {
+    const line = "700" + "1".repeat(32);
+    const event = {
+      type: "StasisStart",
+      channel: {
+        id: "one",
+        protocol_id: "test@local",
+        name: "PJSIP/spike-endpoint-test",
+      },
+      args: [line, "caller"],
+    };
+    expect(pairedCarrierDnis(event, "test@local", line)).toBe(line);
+    for (const args of [
+      undefined,
+      [],
+      ["caller"],
+      [""],
+      [line + "1"],
+      [{}, line],
+    ]) {
+      expect(() =>
+        pairedCarrierDnis({ ...event, args }, "test@local", line),
+      ).toThrow("paired_carrier_line_mismatch");
+    }
+    expect(() => pairedCarrierDnis(event, "peer@local", line)).toThrow(
+      "paired_carrier_line_mismatch",
+    );
+  });
+
+  describe("GAP1 receipt for every 20 ms of both approved announcements", () => {
+    for (const hz of [520, 740]) {
+      it(
+        "accepts the complete clip and rejects an interior gap, substitution or missing endpoint at " +
+          hz +
+          " Hz",
+        () => {
+          const approved = synthUlawTone(hz, 1000);
+          const heard = (bytes: Buffer) =>
+            matchesHeardNoticeAudio(
+              encodeWavPcm16(ulawToPcm16Le(bytes)),
+              approved,
+            );
+          expect(heard(approved)).toMatchObject({
+            matched: true,
+            coverageRatio: 1,
+          });
+          for (const [start, end] of [
+            [0, 160],
+            [3200, 3360],
+            [3200, 4800],
+            [7840, 8000],
+          ] as const) {
+            const gap = Buffer.from(approved).fill(0xff, start, end);
+            expect(heard(gap).matched).toBe(false);
+            const other = Buffer.from(approved);
+            synthUlawTone(900, 1000).copy(other, start, start, end);
+            expect(heard(other).matched).toBe(false);
+          }
+          expect(heard(approved.subarray(0, -160)).matched).toBe(false);
+          const paused = Buffer.from(approved).fill(0xff, 3200, 4800);
+          expect(
+            matchesHeardNoticeAudio(
+              encodeWavPcm16(ulawToPcm16Le(paused)),
+              paused,
+            ).matched,
+          ).toBe(true);
+        },
+      );
+    }
+  });
+}
+
+// Only the object backend and event transport are in memory. The Worker owns
+// fork credentials, closure, both immutable tracks and final manifest readback.
+function createSpikeRecorder(
+  voice: VoiceBookingRepository,
+  admission: VoicePbxAdmissionService,
+) {
+  const objects = new Map<string, ObjectStoreGetResult>();
+  const store = new ObjectStoreRecorderObjectStore({
+    async putObjectVersion(key, bytes, metadata) {
+      if (objects.has(key)) throw new Error("Duplicate recording object");
+      const receipt = {
+        versionId: randomUUID(),
+        storedAt: new Date().toISOString(),
+      };
+      objects.set(key, {
+        ...receipt,
+        body: Uint8Array.from(bytes),
+        metadata: { ...metadata },
+      });
+      return receipt;
+    },
+    async getObjectVersion(key, versionId) {
+      const version = objects.get(key);
+      if (version?.versionId !== versionId)
+        throw new Error("Missing recording version");
+      return structuredClone(version);
+    },
+  });
+  const journal: RecordingContinuationJournal = {
+    append: (id, event) => voice.appendRecordingContinuation(id, event),
+    read: (id, scope) => voice.readRecordingContinuation(id, scope),
+  };
+  const gateway = new EventEmitter();
+  const source = createPbxRecordingContinuationSource(gateway, journal);
+  const continuation = new RecordingContinuation(store, journal, source);
+  const verifier = new PbxCallAuthorityVerifier(async (token, operation) => {
+    const claims = admission.verifyCallAuthorityToken(token, operation);
+    return { ...claims, scope: claims.scope };
+  });
+  let attachment: Awaited<ReturnType<typeof attachAuthorizedPbxRecording>>;
+  let sessionId: string;
+  let scope: RecordingScope;
+  let sealed: PbxPairedCapture | undefined;
+  return {
+    async attach(
+      id: string,
+      legId: string,
+      token: string | undefined,
+      isCurrent: () => boolean,
+    ) {
+      if (!token || attachment)
+        throw new Error("Missing or repeated recording grant");
+      sessionId = id;
+      attachment = await attachAuthorizedPbxRecording(
+        verifier,
+        continuation,
+        id,
+        legId,
+        token,
+        isCurrent,
+      );
+      if (!attachment?.scope?.legId)
+        throw new Error("No current recording attachment");
+      scope = Object.freeze({
+        ...attachment.scope,
+        legId: attachment.scope.legId,
+      });
+      expect(await journal.read(id)).toMatchObject([
+        { kind: "admission", scope },
+        { kind: "attachment", scope },
+      ]);
+      await expect(
+        admission.issueFinalizeAuthority(id, scope),
+      ).rejects.toMatchObject({
+        code: "VOICE_PBX_RECORDING_ADMISSION_UNAVAILABLE",
+      });
+      return scope;
+    },
+    async publish(capture: PbxPairedCapture) {
+      // StasisCallController.publishFinalPairedRecording publishes the verified
+      // carrier cutoff (which can precede StasisEnd), then the two PCM tracks.
+      if (!attachment || sealed || capture.captureId === scope.recordingId)
+        throw new Error("Unexpected recording capture");
+      gateway.emit("call.ended", {
+        sessionId,
+        channelId: capture.carrierChannelId,
+      });
+      gateway.emit("call.recording_call_ended", {
+        sessionId,
+        endedAt: capture.utcEnd,
+      });
+      for (const [channel, bytes] of [
+        ["in", capture.inbound],
+        ["out", capture.outbound],
+      ] as const) {
+        gateway.emit("call.recording_segment_ready", {
+          sessionId,
+          channel,
+          bytes,
+          durationMs: capture.endMs,
+          recordingStartedAt: capture.utcStart,
+          pairedCaptureId: capture.captureId,
+          name: capture.captureId,
+        });
+      }
+      await vi.waitFor(() => expect(source.hasPendingPersistence).toBe(false), {
+        timeout: 8000,
+      });
+      const events = await journal.read(sessionId, scope);
+      expect(events.map((event) => event.kind)).toEqual([
+        "admission",
+        "attachment",
+        "segment",
+        "segment",
+        "closure",
+      ]);
+      for (const channel of ["inbound", "outbound"] as const) {
+        expect(
+          events.find(
+            (e) => e.kind === "segment" && e.payload.channel === channel,
+          )?.payload,
+        ).toMatchObject({
+          startMs: 0,
+          endMs: capture.endMs,
+          checksum: createHash("sha256").update(capture[channel]).digest("hex"),
+        });
+      }
+      expect(events.at(-1)?.payload).toMatchObject({
+        endedAt: capture.utcEnd,
+        endMs: capture.endMs,
+      });
+      sealed = capture;
+    },
+    async finalizeRecording(request: FinalizeRecordingParams) {
+      if (!sealed || request.voiceSessionId !== sessionId)
+        throw new Error("Missing sealed recording for session");
+      expect(request.scope).toEqual(scope);
+      const grant = await admission.issueFinalizeAuthority(sessionId, scope);
+      const claims = await verifier.verifySessionAuthority(
+        grant.callAuthorityToken,
+        "finalize",
+      );
+      const attached = await continuation.readAttachedAdmission(
+        sessionId,
+        scope,
+      );
+      expect(grant.sessionId).toBe(sessionId);
+      expect(claims).toMatchObject({
+        sessionId,
+        scope,
+        principalId: attached.principalId,
+        epoch: attached.epoch,
+      });
+      const final = await continuation.finalize(sessionId, scope, attached);
+      expect(final.coverage).toMatchObject({
+        endMs: sealed.endMs,
+        endedAt: sealed.utcEnd,
+      });
+      expect((await journal.read(sessionId, scope)).at(-1)).toMatchObject({
+        kind: "finalized",
+        authority: attached,
+        payload: final,
+      });
+      return final;
+    },
+    close() {
+      attachment?.close();
+    },
+  };
 }
 
 function pcm16Rms(pcm: Uint8Array): number {
@@ -1220,7 +1487,14 @@ async function verifySpikeEndpointRecordingDispatch(
     ),
   ).rejects.toThrow("Conflicting providerAccountId");
 
+  await expect(
+    seedVoiceAudioRun(run, syntheticRecording, {
+      providerAccountId: endpoint,
+      isolatedDnis: "caller",
+    }),
+  ).rejects.toThrow("Invalid isolated spike DNIS");
   const fixture = await seedVoiceAudioRun(run, syntheticRecording, {
+    ...(pbxConfig && { isolatedDnis: pbxConfig.isolatedDnis }),
     providerAccountId: endpoint,
   });
   expect(fixture.providerAccountId).toBe(endpoint);
@@ -1425,8 +1699,19 @@ async function verifySpikeEndpointRecordingDispatch(
     0,
     consentSourceEventId,
   );
-  expect(typeof recordingAuthority).toBe("string");
-  expect(recordingAuthority!.length).toBeGreaterThan(0);
+  const recorder = createSpikeRecorder(voice, admission);
+  const expectedScope = await recorder.attach(
+    sessionId,
+    legId,
+    recordingAuthority,
+    () => true,
+  );
+  expect(expectedScope).toMatchObject({
+    brandId: fixture.brandId,
+    callId: session.callId,
+    legId,
+  });
+  const { recordingId } = expectedScope;
 
   expect(
     await admission.verifyPairedRecordingDisclosure(
@@ -1569,48 +1854,13 @@ async function verifySpikeEndpointRecordingDispatch(
       new VoiceCommandCheckpointAuthority(voice),
     ),
   );
-  const recordingId = `recording-${session.callId}`;
-  let closeAtIso = new Date(
-    Math.max(Date.now(), consentAtMs + 500),
-  ).toISOString();
-  const closedEventId = randomUUID();
-  const expectedScope = {
-    brandId: fixture.brandId,
-    callId: session.callId,
-    recordingId,
-    legId,
-  };
   const runner = new VoiceCommandRunnerService(
     commands,
     orders,
     dispatch,
     undefined,
     undefined,
-    {
-      async finalizeRecording({ scope }) {
-        expect(scope).toEqual(expectedScope);
-        const manifest = Buffer.from(JSON.stringify(scope));
-        return {
-          scope: expectedScope,
-          recordingId: scope.recordingId,
-          manifestRef: {
-            objectKey: `synthetic/${scope.recordingId}/manifest`,
-            objectVersion: "1",
-            checksum: createHash("sha256").update(manifest).digest("hex"),
-            byteLength: manifest.byteLength,
-            durableAt: closeAtIso,
-          },
-          coverage: {
-            startMs: 0,
-            endMs: 1000,
-            channels: ["inbound", "outbound"],
-            closedEventId,
-            endedAt: closeAtIso,
-          },
-          verifiedAt: closeAtIso,
-        };
-      },
-    },
+    recorder,
   );
 
   const assertedCallerPhone = "+12025550102";
@@ -1885,7 +2135,9 @@ async function verifySpikeEndpointRecordingDispatch(
   expect(stillWaiting.driverTasks).toHaveLength(0);
 
   const current = await sessionService.getSession(sessionId);
-  closeAtIso = new Date(Math.max(Date.now(), consentAtMs + 500)).toISOString();
+  const closeAtIso = new Date(
+    Math.max(Date.now(), consentAtMs + 500),
+  ).toISOString();
   const close = {
     voiceSessionId: sessionId,
     expectedSessionVersion: current.sessionVersion,
@@ -1904,17 +2156,22 @@ async function verifySpikeEndpointRecordingDispatch(
   expect(
     await sessionService.closeSessionWithFinalizeRecording(close),
   ).toMatchObject({ deduped: false, workItemEnqueued: true });
-  await voice.appendRecordingContinuation(sessionId, {
-    kind: "closure",
-    eventKey: "closure",
-    scope: expectedScope,
-    payload: {
-      closedEventId,
-      endedAt: closeAtIso,
-      endMs: 1000,
-      checkpointRefs: [],
-    },
-  });
+  // D1 only. Feed synthetic tracks through the same authorization and journal.
+  const endMs = Math.min(1000, Date.parse(closeAtIso) - consentAtMs);
+  try {
+    await recorder.publish({
+      captureId: randomUUID(),
+      carrierChannelId: session.providerCallId!,
+      startMs: 0,
+      endMs,
+      utcStart: new Date(Date.parse(closeAtIso) - endMs).toISOString(),
+      utcEnd: closeAtIso,
+      inbound: Buffer.alloc(endMs * 16, 1),
+      outbound: Buffer.alloc(endMs * 16, 2),
+    });
+  } finally {
+    recorder.close();
+  }
 
   const finalized = await runner.runOnce({
     supportedTypes: ["finalize_recording"],
@@ -1981,7 +2238,8 @@ async function verifySpikeEndpointRecordingDispatch(
     asteriskEvidence: false,
     providerAccountId: endpoint,
     recordingEligible: true,
-    pairedDisclosureVerified: true,
+    pairedDisclosureVerified: false,
+    disclosurePolicyVerified: true,
     blockedBeforeHangup: true,
     dispatchJobCount: completed.dispatchJobs.length,
     offerCount: completed.offers.length,
@@ -2181,82 +2439,18 @@ async function verifyRealPbxSameCallDispatch(params: {
   >;
   let dispatchWorkId = "";
   let orderId = "";
-  let expectedScope!: {
-    brandId: string;
-    callId: string;
-    recordingId: string;
-    legId: string;
-  };
-  let closeAtIso = "";
-  let closedEventId = randomUUID();
-  let realFinalCapture:
-    | {
-        captureId: string;
-        carrierChannelId: string;
-        startMs: 0;
-        endMs: number;
-        utcStart: string;
-        utcEnd: string;
-        stasisEndAt: string;
-        inbound: Buffer;
-        outbound: Buffer;
-        prefixSha256: string;
-      }
-    | undefined;
+  let expectedScope!: RecordingScope;
+  let boundCaptureId = "";
+  let disclosureWindow: { startMs: number; endMs: number } | undefined;
+  const recorder = createSpikeRecorder(voice, admission);
   const readback = bindVoiceAudioReadback(run, fixture);
-
   const runner = new VoiceCommandRunnerService(
     commands,
     orders,
     dispatch,
     undefined,
     undefined,
-    {
-      async finalizeRecording({ scope }) {
-        if (!realFinalCapture) {
-          throw new Error("Missing real PBX paired capture for finalization");
-        }
-        expect(scope).toEqual(expectedScope);
-        const manifest = Buffer.from(
-          JSON.stringify({
-            scope,
-            captureId: realFinalCapture.captureId,
-            carrierChannelId: realFinalCapture.carrierChannelId,
-            startMs: realFinalCapture.startMs,
-            endMs: realFinalCapture.endMs,
-            utcStart: realFinalCapture.utcStart,
-            utcEnd: realFinalCapture.utcEnd,
-            stasisEndAt: realFinalCapture.stasisEndAt,
-            prefixSha256: realFinalCapture.prefixSha256,
-            inboundPcmSha256: createHash("sha256")
-              .update(realFinalCapture.inbound)
-              .digest("hex"),
-            outboundPcmSha256: createHash("sha256")
-              .update(realFinalCapture.outbound)
-              .digest("hex"),
-          }),
-        );
-        return {
-          scope: expectedScope,
-          recordingId: scope.recordingId,
-          manifestRef: {
-            objectKey: `pbx-paired/${scope.recordingId}/manifest`,
-            objectVersion: "1",
-            checksum: createHash("sha256").update(manifest).digest("hex"),
-            byteLength: manifest.byteLength,
-            durableAt: realFinalCapture.utcEnd,
-          },
-          coverage: {
-            startMs: realFinalCapture.startMs,
-            endMs: realFinalCapture.endMs,
-            channels: ["inbound", "outbound"],
-            closedEventId,
-            endedAt: realFinalCapture.utcEnd,
-          },
-          verifiedAt: realFinalCapture.utcEnd,
-        };
-      },
-    },
+    recorder,
   );
 
   try {
@@ -2265,6 +2459,7 @@ async function verifyRealPbxSameCallDispatch(params: {
       ariUsername: pbxConfig.ariUsername,
       ariPassword: pbxConfig.ariPassword,
       app: pbxConfig.app,
+      expectedDnis: fixture.dnis,
       directory: uaDir,
       callId: sipCallId,
       noticeUlaw,
@@ -2277,6 +2472,7 @@ async function verifyRealPbxSameCallDispatch(params: {
       python: pbxConfig.python,
       onUaFrame: (frame: unknown) => callSource.observeUa(frame),
       async onStasisStart(start: {
+        dnis: string;
         sipCallId: string;
         carrierChannelId: string;
         carrierChannelName: string;
@@ -2286,9 +2482,11 @@ async function verifyRealPbxSameCallDispatch(params: {
         carrierChannelName = start.carrierChannelName;
         asteriskId = start.asteriskId;
         expect(carrierChannelName).toMatch(/^PJSIP\/spike-endpoint-/);
+        expect(start.sipCallId).toBe(sipCallId);
+        expect(start.dnis).toBe(fixture.dnis);
         admitted = await admission.admitCall(identity, {
           providerAccountId: endpoint,
-          dnis: fixture.dnis,
+          dnis: start.dnis,
           providerCallId: start.carrierChannelId,
         });
         expect(admitted.recordingEligible).toBe(true);
@@ -2317,6 +2515,7 @@ async function verifyRealPbxSameCallDispatch(params: {
         };
       },
       async onNoticeAndConsent(ev: {
+        isCurrent: () => boolean;
         notice: {
           sourceEventId: string;
           pbxEndedAt: string;
@@ -2401,13 +2600,98 @@ async function verifyRealPbxSameCallDispatch(params: {
           0,
           consentSourceEventId,
         );
-        expect(typeof recordingAuthority).toBe("string");
-        expect(recordingAuthority!.length).toBeGreaterThan(0);
+        expectedScope = await recorder.attach(
+          sessionId,
+          legId,
+          recordingAuthority,
+          ev.isCurrent,
+        );
+        expect(expectedScope).toEqual({
+          brandId: fixture.brandId,
+          callId: apiCallId,
+          legId,
+          recordingId: createHash("sha256")
+            .update(JSON.stringify([sessionId, legId]))
+            .digest("hex"),
+        });
+        return expectedScope;
       },
       async onCaptureArmed(armed: {
         captureId: string;
-        activeCursor: { sampleZeroUtc: string };
+        activeCursor: {
+          sampleZeroUtc: string;
+          committedSamples: number;
+          prefixSha256: string;
+        };
+        disclosure: {
+          captureId: string;
+          carrierChannelId: string;
+          carrierLegId: string;
+          asteriskId: string;
+          callId: string;
+          startedAt: string;
+          completedAt: string;
+          audioSha256: string;
+          heardSha256: string;
+          coverageRatio: number;
+          marker: string;
+        };
       }) {
+        expect(armed.captureId).not.toBe(expectedScope.recordingId);
+        boundCaptureId = armed.captureId;
+        const { disclosure } = armed;
+        expect(disclosure).toMatchObject({
+          captureId: armed.captureId,
+          carrierChannelId,
+          carrierLegId: legId,
+          asteriskId,
+          callId: sipCallId,
+          audioSha256: pairedSha,
+          coverageRatio: 1,
+        });
+        expect(disclosure.heardSha256).toMatch(/^[a-f0-9]{64}$/u);
+        const committed = await ariClient.readPairedRecording(
+          carrierChannelId,
+          armed.captureId,
+          AbortSignal.timeout(5000),
+        );
+        expect(committed.captureId).toBe(armed.captureId);
+        expect(committed.carrierChannelId).toBe(carrierChannelId);
+        expect(committed.utcStart).toBe(armed.activeCursor.sampleZeroUtc);
+        expect(committed.endMs * 8).toBeGreaterThanOrEqual(
+          armed.activeCursor.committedSamples,
+        );
+        disclosureWindow = matchPbxRecordedAudio(
+          committed,
+          pairedDisclosureUlaw,
+          disclosure.startedAt,
+          disclosure.completedAt,
+        );
+        if (!disclosureWindow)
+          throw new Error("Missing exact active PBX disclosure");
+        expect(disclosureWindow.endMs - disclosureWindow.startMs).toBe(
+          pairedDisclosureUlaw.byteLength / 8,
+        );
+        const wrong = Buffer.from(pairedDisclosureUlaw);
+        wrong.fill(0xff, 3200, 4800);
+        expect(
+          matchPbxRecordedAudio(
+            committed,
+            wrong,
+            disclosure.startedAt,
+            disclosure.completedAt,
+          ),
+        ).toBeUndefined();
+        expect(
+          matchPbxRecordedAudio(
+            committed,
+            pairedDisclosureUlaw,
+            disclosure.startedAt,
+            new Date(
+              Date.parse(committed.utcStart) + disclosureWindow.endMs - 20,
+            ).toISOString(),
+          ),
+        ).toBeUndefined();
         expect(
           await admission.verifyPairedRecordingDisclosure(
             admitted.lineCapability.claims,
@@ -2415,7 +2699,7 @@ async function verifyRealPbxSameCallDispatch(params: {
             {
               mediaEpoch: 0,
               consentSourceEventId,
-              audioSha256: pairedSha,
+              audioSha256: disclosure.audioSha256,
               disclosureTextVersion: syntheticRecording.disclosureTextVersion,
               captureStartedAt: armed.activeCursor.sampleZeroUtc,
               asteriskId,
@@ -2461,6 +2745,7 @@ async function verifyRealPbxSameCallDispatch(params: {
         ).toBe(false);
       },
       async onBeforeHangup(armed: { captureId: string }) {
+        expect(armed.captureId).toBe(boundCaptureId);
         const session = await sessionService.getSession(sessionId);
         const headers = {
           authorization: `Bearer ${admitted.lineCapability.token}`,
@@ -2691,12 +2976,8 @@ async function verifyRealPbxSameCallDispatch(params: {
           throw new Error("Spike confirmed booking failed");
         }
 
-        expectedScope = {
-          brandId: fixture.brandId,
-          callId: session.callId,
-          recordingId: armed.captureId,
-          legId,
-        };
+        expect(expectedScope.callId).toBe(session.callId);
+        expect(expectedScope.legId).toBe(legId);
         bookingInput = {
           sessionId,
           presentation: {
@@ -2762,6 +3043,16 @@ async function verifyRealPbxSameCallDispatch(params: {
     expect(callSource.diagnostics().failure).toBeNull();
     // Finding 3: Real PBX same-call verification must succeed with zero reasons.
     expect(pbxRun.verification.ok).toBe(true);
+    expect(pbxRun.recordingId).toBe(expectedScope.recordingId);
+    expect(pbxRun.captureId).toBe(boundCaptureId);
+    expect(pbxRun.verification.summary).toMatchObject({
+      captureId: boundCaptureId,
+      recordingId: expectedScope.recordingId,
+      callId: sipCallId,
+      carrierChannelId,
+      carrierLegId: legId,
+      asteriskId,
+    });
     expect(pbxRun.verification.reasons).toEqual([]);
     expect(pbxRun.notice.coverageRatio).toBe(1);
     expect(pbxRun.sentDtmfCount).toBe(1);
@@ -2842,28 +3133,23 @@ async function verifyRealPbxSameCallDispatch(params: {
     expect(inboundPcmSha256).not.toBe(outboundPcmSha256);
 
     expect(workerFinal.startMs).toBe(0);
-    realFinalCapture = {
-      captureId: workerFinal.captureId,
-      carrierChannelId: workerFinal.carrierChannelId,
-      startMs: 0,
-      endMs: workerFinal.endMs,
-      utcStart: workerFinal.utcStart,
-      utcEnd: workerFinal.utcEnd,
-      stasisEndAt: workerFinal.stasisEndAt,
-      inbound: Buffer.from(workerFinal.inbound),
-      outbound: Buffer.from(workerFinal.outbound),
-      prefixSha256: parsedCursor!.prefixSha256,
-    };
-
+    expect(disclosureWindow).toBeDefined();
+    expect(
+      matchPbxRecordedAudio(
+        workerFinal,
+        pairedDisclosureUlaw,
+        pbxRun.disclosure.startedAt,
+        pbxRun.disclosure.completedAt,
+      ),
+    ).toEqual(disclosureWindow);
     const current = await sessionService.getSession(sessionId);
-    closeAtIso = pbxRun.stasisEnd.occurredAt;
-    closedEventId = randomUUID();
+    const closeAtIso = pbxRun.stasisEnd.occurredAt;
     const close = {
       voiceSessionId: sessionId,
       expectedSessionVersion: current.sessionVersion,
       expectedLeaseEpoch: current.leaseEpoch,
       pbxCarrierLegId: legId,
-      recordingId: pbxRun.captureId,
+      recordingId: expectedScope.recordingId,
       closeEvent: {
         source: "media_worker",
         sourceEventId: randomUUID(),
@@ -2876,16 +3162,29 @@ async function verifyRealPbxSameCallDispatch(params: {
     expect(
       await sessionService.closeSessionWithFinalizeRecording(close),
     ).toMatchObject({ deduped: false, workItemEnqueued: true });
-    await voice.appendRecordingContinuation(sessionId, {
-      kind: "closure",
-      eventKey: "closure",
-      scope: expectedScope,
-      payload: {
-        closedEventId,
-        endedAt: workerFinal.utcEnd,
-        endMs: workerFinal.endMs,
-        checkpointRefs: [],
-      },
+    const ended = await database.query<{ event_id: string }>(
+      "SELECT event_id FROM voice.session_event WHERE voice_session_id=$1 AND event_type='call.ended' AND source_event_id=$2 AND occurred_at=$3",
+      [sessionId, close.closeEvent.sourceEventId, closeAtIso],
+    );
+    expect(ended.rows).toHaveLength(1);
+    expect(workerFinal.captureId).toBe(boundCaptureId);
+    await recorder.publish(workerFinal);
+
+    await expect(
+      admission.issueFinalizeAuthority(sessionId, {
+        ...expectedScope,
+        recordingId: pbxRun.captureId,
+      }),
+    ).rejects.toMatchObject({
+      code: "VOICE_PBX_RECORDING_ADMISSION_UNAVAILABLE",
+    });
+    await expect(
+      admission.issueFinalizeAuthority(sessionId, {
+        ...expectedScope,
+        legId: randomUUID(),
+      }),
+    ).rejects.toMatchObject({
+      code: "VOICE_PBX_RECORDING_ADMISSION_UNAVAILABLE",
     });
 
     const finalized = await runner.runOnce({
@@ -2945,7 +3244,9 @@ async function verifyRealPbxSameCallDispatch(params: {
     }>(`SELECT record FROM ops.phase1_owned_orders WHERE order_id = $1`, [
       orderId,
     ]);
-    expect(orderRow.rows[0]?.record.recordingId).toBe(pbxRun.captureId);
+    expect(orderRow.rows[0]?.record.recordingId).toBe(
+      expectedScope.recordingId,
+    );
     expect(orderRow.rows[0]?.record.complianceFlags).toContain(
       "recording_bound",
     );
@@ -2969,6 +3270,7 @@ async function verifyRealPbxSameCallDispatch(params: {
       carrierLegId: legId,
       asteriskId,
       captureId: pbxRun.captureId,
+      recordingId: expectedScope.recordingId,
       orderId,
       dispatchWorkId,
       dispatchJobId: offer.dispatchJobId,
@@ -2988,6 +3290,8 @@ async function verifyRealPbxSameCallDispatch(params: {
         Date.parse(pbxRun.pbxDtmf.occurredAt) -
         pbxRun.pbxDtmf.durationMs -
         Date.parse(pbxRun.notice.pbxEndedAt),
+      pairedDisclosureMs: disclosureWindow!.endMs - disclosureWindow!.startMs,
+      pairedHeardCoverage: pbxRun.disclosure.coverageRatio,
       pairedCaptureEndMs: workerFinal.endMs,
       activeSamples: active.committedSamples,
       activePrefixSha256: active.prefixSha256,
@@ -3002,6 +3306,7 @@ async function verifyRealPbxSameCallDispatch(params: {
       driverTaskCount: completed.driverTasks.length,
     };
   } finally {
+    recorder.close();
     rmSync(uaDir, { recursive: true, force: true });
   }
 }
