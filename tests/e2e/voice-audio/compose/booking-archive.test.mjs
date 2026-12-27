@@ -86,8 +86,10 @@ test("signed same-run snapshot rejects mixed evidence", async (t) => {
       fixture + "\nexport {example,artifactBytes};\n",
     ).toString("base64")}`
   );
-  const parent = await mkdtemp(join(tmpdir(), "archive-signed-"));
-  t.after(() => rm(parent, { recursive: true, force: true }));
+  const sandbox = await mkdtemp(join(tmpdir(), "archive-signed-"));
+  t.after(() => rm(sandbox, { recursive: true, force: true }));
+  const parent = join(sandbox, "parent");
+  await mkdir(parent, { mode: 0o700 });
   const publication = join(parent, "publication");
   await mkdir(publication, { mode: 0o700 });
   const { bundle, pins } = example();
@@ -280,6 +282,20 @@ test("signed same-run snapshot rejects mixed evidence", async (t) => {
       .indexSha256,
     snapshot.indexSha256,
   );
+  // Start validation with the signed run, then change the caller-owned object
+  // before the first await resumes. Both path escape and an alternate in-parent
+  // name must still deduplicate against the verified run's existing snapshot.
+  for (const changedRunSha of ["/../../escaped", "f".repeat(64)]) {
+    const mutable = { ...source, control: { ...control } };
+    const inFlight = stageBookingArchive(parent, mutable, trustedKeys);
+    mutable.control.runSha256 = changedRunSha;
+    assert.deepEqual(await inFlight, snapshot);
+    assert.deepEqual(await readdir(sandbox), ["parent"]);
+    assert.deepEqual(
+      (await readdir(parent)).sort(),
+      [`booking-${runSha256}`, "publication"].sort(),
+    );
+  }
   for (const [name, delta, keysForCase = trustedKeys] of [
     ["no trust", {}, null],
     ["cross-call", { binding: { ...binding, callIdHash: "0".repeat(64) } }],

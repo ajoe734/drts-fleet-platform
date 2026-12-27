@@ -393,15 +393,19 @@ export async function stageBookingArchive(parent, source, trustedKeys) {
   let directory;
   let published;
   try {
+    // Capture the control and evidence together before the first await. In
+    // particular, never read the caller's mutable runSha256 after validating
+    // its snapshot: it also determines the published path and dedup key.
+    const snapshot = privateSource(source);
     const files = await expectedFiles({
-      ...privateSource(source),
+      ...snapshot,
       authorities: structuredClone(trustedKeys),
     });
     await privateDirectory(parent);
-    // One private published result per run. Retrying an identical submission
-    // rechecks the bytes and the formal report; a different attempt cannot
-    // overwrite or count the same run a second time.
-    const destination = join(parent, `booking-${source.control.runSha256}`);
+    // readBundle validates the snapped runSha256 as a 64-hex manifest digest.
+    // Retrying this run rechecks the bytes and the formal report; a different
+    // attempt cannot overwrite or count the same run a second time.
+    const destination = join(parent, `booking-${snapshot.control.runSha256}`);
     try {
       await lstat(destination);
       return Object.freeze({
