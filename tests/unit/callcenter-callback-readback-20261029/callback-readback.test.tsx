@@ -53,7 +53,9 @@ beforeAll(() => {
     resolve("apps/ops-console-web/app/callcenter/page.tsx"),
   );
   Page = LoadedPage;
-});
+  // Match the setup budget in the open-session suite for the same real
+  // page and client. Individual test and assertion timeouts are unchanged.
+}, 60000);
 
 function mount() {
   // Hold the external background poll clock so a later read cannot hide the

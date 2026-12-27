@@ -1901,6 +1901,28 @@ describe("one active call work session per agent", () => {
   }, 15000);
 
   it("separates read vs write permission denial across late GET 200, polling, disallowed realm, 503, stale auth response, and recovery", async () => {
+    // Inspect both entry points in a single render. Re-query on each new
+    // state so an element replaced by the loading view cannot go stale.
+    function expectEntriesDisabled(disabled: boolean) {
+      const entries = openButtons();
+      expect(entries).toHaveLength(2);
+      for (const entry of entries) {
+        expect(entry).toHaveProperty("disabled", disabled);
+      }
+    }
+
+    async function refresh() {
+      await React.act(async () => {
+        fireEvent.click(refreshButton());
+      });
+    }
+
+    async function submit(form: HTMLFormElement) {
+      await React.act(async () => {
+        fireEvent.submit(form);
+      });
+    }
+
     let authStatus = 200;
     let authRealm = "ops";
     let authScopes: string[] = ["callcenter:read"];
@@ -1976,14 +1998,14 @@ describe("one active call work session per agent", () => {
         resolveLateGet = resolveResponse;
       });
     const readsBeforeLate = getSessionReads();
-    fireEvent.click(refreshButton());
+    await refresh();
     await waitFor(() =>
       expect(getSessionReads()).toBeGreaterThan(readsBeforeLate),
     );
 
     // Open intake and submit POST -> 403 AUTH_SCOPE_DENIED.
     const controls = await fillAgent(ME, openButton());
-    fireEvent.submit(controls.form);
+    await submit(controls.form);
     await waitFor(() => expect(mutations).toHaveLength(1));
     await waitFor(() =>
       expect(
@@ -1997,16 +2019,15 @@ describe("one active call work session per agent", () => {
     await waitFor(() => expect(openButton()).toHaveProperty("disabled", true));
 
     // Releasing the late GET sessions 200 clears loading but must NOT re-enable the open buttons.
-    resolveLateGet(Response.json({ data: { items: [] } }));
+    await React.act(async () => {
+      resolveLateGet(Response.json({ data: { items: [] } }));
+    });
     await waitFor(() =>
       expect(
         screen.queryByText(copy("callcenter.loadingWorkspace.title")),
       ).toBeNull(),
     );
-    await Promise.resolve();
-    expect(openButtons()).toHaveLength(2);
-    expect(openButtons()[0]).toHaveProperty("disabled", true);
-    expect(openButtons()[1]).toHaveProperty("disabled", true);
+    expectEntriesDisabled(true);
 
     // Normal 5s poll with GET sessions 200 and read-only /api/auth/session must NOT re-enable.
     const authReadsBeforePoll = getAuthSessionReads();
@@ -2016,47 +2037,43 @@ describe("one active call work session per agent", () => {
     await waitFor(() =>
       expect(getAuthSessionReads()).toBeGreaterThan(authReadsBeforePoll),
     );
-    expect(openButtons()[0]).toHaveProperty("disabled", true);
-    expect(openButtons()[1]).toHaveProperty("disabled", true);
+    expectEntriesDisabled(true);
 
     // Disallowed realm with write scope must keep buttons disabled.
     authRealm = "platform";
     authScopes = ["callcenter:read", "callcenter:write"];
     const authReadsBeforeRealm = getAuthSessionReads();
-    fireEvent.click(refreshButton());
+    await refresh();
     await waitFor(() =>
       expect(getAuthSessionReads()).toBeGreaterThan(authReadsBeforeRealm),
     );
-    expect(openButtons()[0]).toHaveProperty("disabled", true);
-    expect(openButtons()[1]).toHaveProperty("disabled", true);
+    expectEntriesDisabled(true);
 
     // Auth session 503 must keep buttons disabled.
     authRealm = "ops";
     authStatus = 503;
     const authReadsBefore503 = getAuthSessionReads();
-    fireEvent.click(refreshButton());
+    await refresh();
     await waitFor(() =>
       expect(getAuthSessionReads()).toBeGreaterThan(authReadsBefore503),
     );
-    expect(openButtons()[0]).toHaveProperty("disabled", true);
-    expect(openButtons()[1]).toHaveProperty("disabled", true);
+    expectEntriesDisabled(true);
 
     // Restore valid write permission on server and refresh -> buttons re-enable.
     authStatus = 200;
     authRealm = "ops";
     authScopes = ["callcenter:read", "callcenter:write"];
     const authReadsBeforeRestore = getAuthSessionReads();
-    fireEvent.click(refreshButton());
+    await refresh();
     await waitFor(() =>
       expect(getAuthSessionReads()).toBeGreaterThan(authReadsBeforeRestore),
     );
-    await waitFor(() => expect(openButton()).toHaveProperty("disabled", false));
-    expect(openButtons()[1]).toHaveProperty("disabled", false);
+    await waitFor(() => expectEntriesDisabled(false));
 
     // Also verify a stale held /api/auth/session (with write scope) started BEFORE
     // a new POST 403 cannot overturn the newer POST 403.
     const denyAgain = await fillAgent(ME, openButton());
-    fireEvent.submit(denyAgain.form);
+    await submit(denyAgain.form);
     await waitFor(() => expect(mutations).toHaveLength(2));
     await waitFor(() => expect(openButton()).toHaveProperty("disabled", true));
 
@@ -2067,57 +2084,55 @@ describe("one active call work session per agent", () => {
         resolveStaleAuth = resolveResponse;
       });
     const authReadsBeforeStale = getAuthSessionReads();
-    fireEvent.click(refreshButton());
+    await refresh();
     await waitFor(() =>
       expect(getAuthSessionReads()).toBeGreaterThan(authReadsBeforeStale),
     );
 
     // Newer auth check succeeds -> re-enable, then POST returns 403 again.
     const authReadsBeforeNewer = getAuthSessionReads();
-    fireEvent.click(refreshButton());
+    await refresh();
     await waitFor(() =>
       expect(getAuthSessionReads()).toBeGreaterThan(authReadsBeforeNewer),
     );
     await waitFor(() => expect(openButton()).toHaveProperty("disabled", false));
 
     const thirdAttempt = await fillAgent(ME, openButton());
-    fireEvent.submit(thirdAttempt.form);
+    await submit(thirdAttempt.form);
     await waitFor(() => expect(mutations).toHaveLength(3));
     await waitFor(() => expect(openButton()).toHaveProperty("disabled", true));
 
     // Release stale auth response claiming write access -> MUST NOT overturn the newer POST 403.
-    resolveStaleAuth(
-      Response.json({
-        data: {
-          active: true,
-          identity: {
-            realm: "ops",
-            scopes: ["callcenter:read", "callcenter:write"],
+    await React.act(async () => {
+      resolveStaleAuth(
+        Response.json({
+          data: {
+            active: true,
+            identity: {
+              realm: "ops",
+              scopes: ["callcenter:read", "callcenter:write"],
+            },
           },
-        },
-      }),
-    );
-    await Promise.resolve();
-    await Promise.resolve();
+        }),
+      );
+    });
     await waitFor(() =>
       expect(
         screen.queryByText(copy("callcenter.loadingWorkspace.title")),
       ).toBeNull(),
     );
-    expect(openButtons()).toHaveLength(2);
-    expect(openButtons()[0]).toHaveProperty("disabled", true);
-    expect(openButtons()[1]).toHaveProperty("disabled", true);
+    expectEntriesDisabled(true);
 
     // Finally allow real write + refresh -> 1 session created.
     allowWrite = true;
     const authReadsBeforeFinal = getAuthSessionReads();
-    fireEvent.click(refreshButton());
+    await refresh();
     await waitFor(() =>
       expect(getAuthSessionReads()).toBeGreaterThan(authReadsBeforeFinal),
     );
     await waitFor(() => expect(openButton()).toHaveProperty("disabled", false));
     const finalControls = await fillAgent(ME, openButton());
-    fireEvent.submit(finalControls.form);
+    await submit(finalControls.form);
     await waitFor(() => expect(opened).toHaveLength(1));
     expect(opened[0]).toMatchObject({ agentId: ME });
   }, 15000);
