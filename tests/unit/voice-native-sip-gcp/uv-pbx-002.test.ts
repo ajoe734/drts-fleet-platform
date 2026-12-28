@@ -20385,6 +20385,10 @@ describe("paired carrier media start phase", () => {
         }
         const requested = f.getCreateSeq();
         await reconnectAri(f);
+        // The first caller is still there when PBX is asked about it.
+        await flushAsync();
+        await flushAsync();
+        expect(f.gateway.controller.activeCarrierCalls).toBe(1);
 
         const second = nextCaller(f);
         pbx.held.set("chan-1", second.channel);
@@ -20611,12 +20615,17 @@ describe("paired carrier media start phase", () => {
     async ({ paired, stage, pbxHas }) => {
       const pbx = pbxHolds();
       const admit = deferredWithReject<void>();
+      let admissions = 0;
       const f = createReusedEmHttpFixture({
         paired,
         ...pbx.options,
-        beforeAdmit: () => (stage === "admitting" ? admit.promise : undefined),
+        beforeAdmit: () => {
+          admissions += 1;
+          return stage === "admitting" ? admit.promise : undefined;
+        },
       });
       try {
+        const older = nextCaller(f);
         const inbound = f.makeInbound("chan-1");
         if (stage === "attached") await openHeldCall1(f, pbx, inbound);
         else {
@@ -20659,8 +20668,53 @@ describe("paired carrier media start phase", () => {
           pbxHas === "next_caller" ? [next] : [],
         );
         expect(f.bridgeMembers.size).toBe(0);
+
+        // PBX destroyed that caller, so an event about one before it admits
+        // nobody. After a StasisEnd alone, nothing says it was destroyed.
+        if (!goesOn) {
+          await f.fireAri(older);
+          expect(admissions).toBe(1);
+        }
       } finally {
         admit.resolve();
+        f.cleanup();
+      }
+    },
+  );
+
+  it.each(["caller_end_arrives", "stopped"] as const)(
+    "does nothing more for a call that is over when PBX answers after the ARI socket was down (%s)",
+    async (meanwhile) => {
+      const pbx = pbxHolds();
+      const answer = deferredWithReject<void>();
+      let holdAnswer = false;
+      const f = createReusedEmHttpFixture({
+        paired: false,
+        ...pbx.options,
+        handleGetChannel: async (channelId) => {
+          const held = pbx.options.handleGetChannel(channelId);
+          if (holdAnswer && channelId === "chan-1") {
+            holdAnswer = false;
+            await answer.promise;
+          }
+          return held;
+        },
+      });
+      try {
+        const { inbound } = await openHeldCall1(f, pbx);
+        pbx.held.delete("chan-1");
+        holdAnswer = true;
+        await reconnectAri(f);
+        await f.waitForCondition(() => !holdAnswer);
+        if (meanwhile === "stopped") f.gateway.stop();
+        else await endLeg(f, inbound.channel);
+        const requests = f.requests.length;
+        answer.resolve();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(f.requests).toHaveLength(requests);
+        expect(f.endedEvents).toHaveLength(meanwhile === "stopped" ? 0 : 1);
+      } finally {
+        answer.resolve();
         f.cleanup();
       }
     },
