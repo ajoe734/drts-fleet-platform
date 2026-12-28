@@ -2449,6 +2449,15 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
     }
   });
 
+  async function waitForLocationBatch(
+    calls: ReadonlyArray<{ auth: string | null }>,
+    driver: "a" | "b",
+  ) {
+    await vi.waitFor(() => {
+      expect(calls.map((call) => call.auth)).toContain(`Bearer access-${driver}`);
+    });
+  }
+
   it("P1-1a (OS last-known cache fallback): falls through to getCurrentPositionAsync when last-known belongs to Driver A", async () => {
     const startTime = Date.parse("2026-12-28T01:44:21.255Z");
     vi.useFakeTimers({ now: startTime, toFake: ["Date"] });
@@ -2519,6 +2528,7 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
 
     try {
       await env.settleReal();
+      await waitForLocationBatch(batchCalls, "a");
       vi.setSystemTime(startTime + 1_000);
       await env.api.revokeDriverDeviceBinding();
 
@@ -2526,6 +2536,7 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
       vi.setSystemTime(startTime + 10_000);
       await env.api.activateDriverDevice("simulated");
       await env.settleReal();
+      await waitForLocationBatch(batchCalls, "b");
 
       const bItems = batchCalls
         .filter((c) => c.auth === "Bearer access-b")
@@ -3097,6 +3108,7 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
     try {
       const env1 = await mountRealSessionBootstrapApp(makeOptions("a"));
       await env1.settleReal();
+      await waitForLocationBatch(batchCalls, "a");
       const aItems = batchCalls
         .filter((c) => c.auth === "Bearer access-a")
         .flatMap((c) => c.items);
@@ -3137,6 +3149,9 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
         const outcome = await env2.api.activateDriverDevice("simulated");
         expect(outcome).toBe("activated");
         await env2.settleReal();
+        await vi.waitFor(() => {
+          expect(env2.heartbeat.getActiveDriverHeartbeatTaskId()).toBe("task-b");
+        });
 
         expect(env2.heartbeat.getLatestDriverLocationUpdate()).toBeNull();
         // A native callback can be sampled after restart but before sign-in.
@@ -3182,6 +3197,7 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
           data: { locations: [currentFix] },
         });
         await env2.settleReal();
+        await waitForLocationBatch(batchCalls, "b");
         const bItems = batchCalls
           .filter((c) => c.auth === "Bearer access-b")
           .flatMap((c) => c.items);
