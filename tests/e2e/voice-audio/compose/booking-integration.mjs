@@ -1,7 +1,36 @@
 // Local COMPOSE only. Observe the isolated socket without changing either
 // direction. The peer represents speech with markers, so even a byte-exact
 // match is transport evidence only. No transcript or live credit is inferred.
-import { readFileSync, writeFileSync, lstatSync, realpathSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import {
+  bookingInput,
+  bookingLine,
+  readIsolatedCall,
+} from "./dispatch-isolation.mjs";
+import { confirmedBooking } from "./booking-consent.mjs";
+import { effectNames } from "./rejection-call.mjs";
+import { REQUIRED_STAGE_IDS } from "./run-harness.mjs";
+import { SMOKE_STEP_IDS, loadSmokePlan } from "./smoke-plan.mjs";
+import {
+  createComposeDispatchIsolationHook,
+  assertDispatchIsolationAcceptance,
+  assertDispatchIsolationPassed,
+  expectedRunDatabaseName,
+  withReadOnlyTransaction,
+} from "../api-db/dispatch-isolation.mjs";
+import {
+  readConcurrentCall,
+  reconcileLocalBatch,
+  callerInterval,
+} from "../api-db/concurrent-calls.mjs";
+import {
+  mkdirSync,
+  rmSync,
+  readFileSync,
+  writeFileSync,
+  lstatSync,
+  realpathSync,
+} from "node:fs";
 import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -652,4 +681,628 @@ export async function archiveDiagnostic(parent, directory, scope, entry, pbx) {
     await rm(staging, { recursive: true, force: true });
     throw error;
   }
+}
+
+const key = (x) => typeof x === "string" && /^[0-9a-f]{64}$/u.test(x);
+const id = (x) =>
+  typeof x === "string" &&
+  /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(x);
+
+export function batchLine(candidateSha, slot) {
+  need(Number.isInteger(slot) && slot >= 0 && slot < 3, "wrong_line");
+  return String(BigInt(bookingLine(candidateSha)) + BigInt(slot));
+}
+
+// Keep each migrated database open until the entire batch has been read.
+// Only preparation is serial. No caller may dial before the last callback.
+export async function withBatchDatabases(create, environment, use, size) {
+  outcomesFor(size);
+  const open = (runs) =>
+    runs.length === size
+      ? use(...runs)
+      : create(environment, (run) => open([...runs, run]));
+  return open([]);
+}
+
+const readbackFields = [
+  "confirmationId",
+  "proposalId",
+  "intentId",
+  "proposalRef",
+  "operationRef",
+  "playbackId",
+];
+const playbackFields = ["playbackSequence", "playbackGeneration"];
+function readbackDigest(pin) {
+  need(
+    id(pin?.sessionId) &&
+      id(pin.confirmationId) &&
+      readbackFields.every(
+        (k) => typeof pin[k] === "string" && pin[k].trim().length > 0,
+      ) &&
+      playbackFields.every(
+        (k) => Number.isSafeInteger(pin[k]) && pin[k] >= 0,
+      ) &&
+      Object.keys(pin).length === 9,
+    "invalid_presentation",
+  );
+  return Object.freeze(
+    Object.fromEntries([
+      ...readbackFields.map((k) => [k + "Sha256", digestBytes(pin[k])]),
+      ...playbackFields.map((k) => [k, pin[k]]),
+    ]),
+  );
+}
+function pinFile(folder, slot) {
+  need(
+    Number.isInteger(slot) && slot >= 0 && slot < 3,
+    "wrong_presentation_slot",
+  );
+  return join(folder, "playback-" + slot + ".private.json");
+}
+export function saveBatchPresentation(
+  batch,
+  slot,
+  callId,
+  armed,
+  presentation,
+) {
+  const { batchId, namespace, clockId, folder } = batch;
+  const proposal = presentation?.proposal;
+  need(
+    batchClock() === clockId &&
+      key(namespace) &&
+      id(batchId) &&
+      batch.lines[slot]?.input?.callBinding === callId &&
+      typeof callId === "string" &&
+      id(armed?.session) &&
+      proposal?.voiceSessionId === armed.session &&
+      proposal.status === "awaiting_confirmation" &&
+      presentation.playbackSequence === armed.sequence &&
+      presentation.playbackGeneration === armed.generation,
+    "crossed_presentation",
+  );
+  const pin = Object.freeze({
+    sessionId: armed.session,
+    confirmationId: armed.confirmation,
+    proposalId: proposal.proposalId,
+    intentId: proposal.intentId,
+    proposalRef: proposal.proposalRef,
+    operationRef: proposal.operationRef,
+    playbackId: presentation.playbackId,
+    playbackSequence: armed.sequence,
+    playbackGeneration: armed.generation,
+  });
+  const proof = readbackDigest(pin);
+  writeFileSync(
+    pinFile(folder, slot),
+    JSON.stringify({
+      batchId,
+      namespace,
+      clockId,
+      slot,
+      binding: digestBytes(callId),
+      pin,
+    }),
+    { mode: 0o600, flag: "wx" },
+  );
+  return proof;
+}
+
+export function readBatchPresentation(
+  { batchId, namespace, clockId, folder },
+  slot,
+  callBinding,
+  booking,
+) {
+  const row = JSON.parse(readFileSync(pinFile(folder, slot), "utf8"));
+  need(
+    row.batchId === batchId &&
+      row.clockId === clockId &&
+      clockId === batchClock() &&
+      row.namespace === namespace &&
+      row.slot === slot &&
+      row.binding === digestBytes(callBinding) &&
+      row.binding === booking.call,
+    "crossed_presentation",
+  );
+  const pin = Object.freeze(row.pin);
+  const proof = readbackDigest(pin);
+  need(
+    booking.session === digestBytes(pin.sessionId) &&
+      booking.confirmation === proof.confirmationIdSha256 &&
+      booking.proposal === proof.proposalRefSha256 &&
+      isDeepStrictEqual(proof, booking.presentation),
+    "changed_presentation",
+  );
+  return { pin, proof };
+}
+
+// The ordinary diagnostic owns two independent calls. This opt-in diagnostic
+// additionally drives two and three concurrent callers on the same Worker.
+// It never uses a public telephone network or a live model.
+function outcomesFor(size) {
+  need(size === 2 || size === 3, "wrong_size");
+  return size === 2
+    ? ["consent", "refusal"]
+    : ["refusal", "consent", "consent"];
+}
+const batchClock = () =>
+  digestBytes(readFileSync("/proc/sys/kernel/random/boot_id"));
+const batchFolder = (environment, batchId) => {
+  need(id(batchId) && environment.VOICE_COMPOSE_WORK, "invalid_batch");
+  return join(environment.VOICE_COMPOSE_WORK, ".batch-" + batchId);
+};
+export function readBookingBatch(environment, namespace, revision) {
+  const text = environment.VOICE_COMPOSE_PRIVATE_BATCH;
+  if (!text) return;
+  need(
+    environment.VOICE_COMPOSE_LOCAL_CONCURRENT === "1" &&
+      environment.VOICE_AUDIO_HOSTED_PG === "1" &&
+      !environment.VOICE_COMPOSE_DISPATCH_PAIR &&
+      !environment.VOICE_COMPOSE_REJECTION_DIAGNOSTIC &&
+      !environment.VOICE_COMPOSE_FAULT &&
+      key(namespace) &&
+      typeof revision === "string" &&
+      /^[0-9a-f]{40}$/u.test(revision) &&
+      revision === environment.VOICE_ISOLATED_CANDIDATE_SHA,
+    "invalid_batch",
+  );
+  const { batchId, clockId, inputs } = JSON.parse(text);
+  need(
+    id(batchId) && batchClock() === clockId && Array.isArray(inputs),
+    "invalid_batch",
+  );
+  const sides = outcomesFor(inputs.length);
+  const lines = inputs.map((wire, slot) => {
+    need(typeof wire === "string", "bad_input");
+    const expectedOutcome = sides[slot];
+    const descriptor = JSON.parse(wire);
+    const { fixture, callBinding, identity } = descriptor;
+    need(
+      descriptor.candidateSha === revision &&
+        descriptor.namespace === namespace &&
+        descriptor.expectedOutcome === expectedOutcome &&
+        id(fixture?.runId) &&
+        id(fixture.scopeId) &&
+        fixture.scopeId === fixture.tenantId &&
+        id(fixture.lineBindingId) &&
+        fixture.providerAccountId === "spike-endpoint" &&
+        fixture.dnis === batchLine(revision, slot) &&
+        typeof callBinding === "string" &&
+        callBinding.endsWith("@compose") &&
+        id(callBinding.slice(0, -8)) &&
+        key(identity?.databaseOidSha256) &&
+        identity.databaseNameSha256 ===
+          digestBytes(expectedRunDatabaseName(fixture.runId)) &&
+        identity.callBindingSha256 === digestBytes(callBinding),
+      "bad_input",
+    );
+    const suffix = fixture.runId.replaceAll("-", "");
+    need(
+      fixture.brandId === "voice-audio-" + suffix &&
+        fixture.driverId === "audio-driver-" + suffix &&
+        fixture.vehicleId === "audio-vehicle-" + suffix,
+      "wrong_supply",
+    );
+    const input = Object.freeze({
+      fixture: Object.freeze(fixture),
+      callBinding,
+      identity: Object.freeze(identity),
+    });
+    return { input, slot, expectedOutcome };
+  });
+  for (const keyOf of [
+    (l) => l.input.callBinding,
+    (l) => l.input.fixture.runId,
+    (l) => l.input.fixture.scopeId,
+    (l) => l.input.fixture.lineBindingId,
+    (l) => l.input.identity.databaseOidSha256,
+  ]) {
+    need(
+      new Set(lines.map(keyOf)).size === lines.length,
+      "repeated_booking_input",
+    );
+  }
+  return {
+    lines,
+    folder: batchFolder(environment, batchId),
+    batchId,
+    clockId,
+    namespace,
+  };
+}
+
+// Only the short-lived private folder shared with the parent receives raw
+// SIP lifecycle identifiers. The diagnostic receipt contains digests.
+export function saveBatchEvents(batch, events, inventory) {
+  const { folder, batchId, clockId, namespace } = batch;
+  need(
+    clockId === batchClock() &&
+      events.length === batch.lines.length &&
+      events.every(
+        (frames, i) =>
+          callerInterval(frames).callBindingSha256 ===
+          digestBytes(batch.lines[i].input.callBinding),
+      ),
+    "ua_identity",
+  );
+  writeFileSync(
+    join(folder, "events.json"),
+    JSON.stringify({ batchId, clockId, namespace, events, inventory }),
+    { flag: "wx", mode: 0o600 },
+  );
+}
+
+const singleHashes = [
+  "runIdSha256",
+  "scopeIdSha256",
+  "driverIdSha256",
+  "vehicleIdSha256",
+  "databaseNameSha256",
+  "databaseOidSha256",
+  "callBindingSha256",
+  "allowlistSha256",
+];
+export function batchCleanup(before, after, pbx) {
+  need(
+    isDeepStrictEqual(before, after) &&
+      Array.isArray(before?.sockets) &&
+      Array.isArray(before.databases) &&
+      Array.isArray(before.work) &&
+      Array.isArray(before.containers) &&
+      Array.isArray(before.processes),
+    "cleanup_incomplete",
+  );
+  const cleanup = {
+    channels: pbx?.channels,
+    calls: pbx?.calls,
+    bridges: pbx?.bridges,
+    testDatabases: after.databases.filter((v) => !before.databases.includes(v))
+      .length,
+    listeners: after.sockets.filter((v) => !before.sockets.includes(v)).length,
+  };
+  need(
+    Object.values(cleanup).every((n) => n === 0),
+    "cleanup_incomplete",
+  );
+  return cleanup;
+}
+
+export function batchEntry(report, candidateSha) {
+  const steps = SMOKE_STEP_IDS;
+  const passes = steps.slice(0, 3);
+  need(
+    report?.status === "blocked" &&
+      report.exitCode === 2 &&
+      report.candidateSha === candidateSha &&
+      report.profile === "media_only_deterministic" &&
+      report.firstFailure === null &&
+      report.unsettledStepId === null &&
+      report.lateArrivals?.length === 0 &&
+      report.smokePlanSha256 === manifestSha256(loadSmokePlan()) &&
+      report.results?.failed?.length === 0 &&
+      report.results?.not_run?.length === 0 &&
+      report.livePasses === 0 &&
+      report.liveAuthorized === false &&
+      isDeepStrictEqual(
+        report.results?.passed?.map((s) => s.id),
+        passes,
+      ) &&
+      isDeepStrictEqual(
+        report.results?.blocked,
+        steps.slice(3).map((id) => ({ id, reason: "live_not_authorized" })),
+      ) &&
+      isDeepStrictEqual(
+        report.stages?.map((s) => s.id),
+        REQUIRED_STAGE_IDS,
+      ) &&
+      report.stages.every((s) => s.status === "acquired") &&
+      isDeepStrictEqual(
+        report.cleanup?.map((s) => s.id),
+        REQUIRED_STAGE_IDS.toReversed(),
+      ) &&
+      report.cleanup.every((s) => s.status === "released") &&
+      id(report.runId),
+    "incomplete_batch",
+  );
+}
+
+async function readBatchObservation(
+  side,
+  logs,
+  events,
+  effects,
+  privateBatch,
+  slot,
+  scope,
+  entry,
+) {
+  const { fixture, run, hook, callBinding, pre, expectedOutcome } = side;
+  const bytes = readFileSync(join(logs, "booking.json"));
+  const booking = JSON.parse(bytes);
+  const dispatch = JSON.parse(readFileSync(join(logs, "dispatch.json")));
+  need(dispatch.bookingSha256 === digestBytes(bytes), "changed_booking");
+  const consent = expectedOutcome === "consent";
+  if (consent) {
+    need(confirmedBooking(booking, dispatch), "missing_dispatch");
+    checkSameBooking(scope, entry, booking, dispatch);
+  } else {
+    checkRefusalRun(scope, entry, bytes, dispatch);
+    need(
+      booking.apiStatus >= 200 &&
+        booking.apiStatus < 300 &&
+        booking.decisionStatus === "rejected" &&
+        booking.answer === "utt_c12_01" &&
+        effectNames.every(
+          (k) =>
+            booking.before?.[k] === 0 &&
+            booking.afterAnswer?.[k] === 0 &&
+            booking.effects?.[k] === 0,
+        ),
+      "unverified_refusal",
+    );
+  }
+  const { pin, proof } = readBatchPresentation(
+    privateBatch,
+    slot,
+    callBinding,
+    booking,
+  );
+  need(
+    booking.position?.driverIdSha256 === pre.driverIdSha256 &&
+      booking.position.inRadius === true,
+    "wrong_driver",
+  );
+  // Check the real caller event, positive order owner and outbound offer
+  // before crediting even one concurrent call.
+  const { call, db } = await withReadOnlyTransaction(
+    run.database,
+    async (database) => {
+      const scoped = { ...run, database };
+      const call = await readIsolatedCall({
+        source: { fixture, run: scoped, callBinding },
+        expectedOutcome,
+        booking,
+        dispatch,
+      });
+      const db = await readConcurrentCall(database, effects, pin);
+      return { call, db };
+    },
+  );
+  const post = await hook.afterHangup({
+    call,
+    expectedOutcome,
+    throwOnFailure: true,
+  });
+  need(
+    post.counts.callLegs === 1 && db.closed === true && call.crmClosed === true,
+    "incomplete_call_close",
+  );
+  if (consent) assertDispatchIsolationAcceptance(post);
+  else assertDispatchIsolationPassed(post);
+  const observed = {
+    ...proof,
+    callBindingSha256: booking.call,
+    callIdSha256: booking.apiCall,
+    voiceSessionIdSha256: booking.session,
+    providerCallIdSha256: booking.channel,
+    recordingVerified:
+      isDeepStrictEqual(booking.paired, dispatch.paired) &&
+      booking.paired?.durationMs > 0 &&
+      [
+        "captureSha256",
+        "manifestSha256",
+        "versionSha256",
+        "inboundSha256",
+        "outboundSha256",
+      ].every((k) => key(booking.paired[k])),
+    recordingIdSha256: booking.recordingIdSha256,
+    assignmentIdSha256: dispatch.offer?.assignment_sha256 ?? null,
+    taskIdSha256: dispatch.offer?.task_sha256 ?? null,
+    manifestSha256: booking.paired?.manifestSha256,
+    orderIdSha256: booking.order ?? null,
+    dispatchJobIdSha256: dispatch.offer?.job_sha256 ?? null,
+    decision:
+      booking.decision === "confirm"
+        ? "consent"
+        : booking.decision === "reject"
+          ? "refusal"
+          : null,
+  };
+  need(
+    key(booking.recordingRefSha256) &&
+      booking.recordingRefSha256 === dispatch.recordingRefSha256 &&
+      key(booking.closure) &&
+      booking.closure === dispatch.closure,
+    "recording_mismatch",
+  );
+  return { pre, post, caller: events, observed, db };
+}
+
+export async function withBookingBatch(
+  { scope, product, environment, policy, inventory, size },
+  invoke,
+) {
+  const outcomes = outcomesFor(size);
+  const { candidateSha, runNamespaceHash: namespace } = scope;
+  need(
+    environment.VOICE_COMPOSE_LOCAL_CONCURRENT === "1" &&
+      environment.VOICE_AUDIO_HOSTED_PG === "1" &&
+      environment.VOICE_ISOLATED_CANDIDATE_SHA === candidateSha &&
+      scope.evidenceClass === DETERMINISTIC &&
+      scope.provider === "deterministic" &&
+      scope.costCeilingUsdMicros === 0 &&
+      key(namespace),
+    "invalid_batch",
+  );
+  const { withVoiceAudioDatabase, seedVoiceAudioRun } = product;
+  const { effects } = product.loadCallModules();
+  const batchId = randomUUID(),
+    clockId = batchClock();
+  const folder = batchFolder(environment, batchId);
+  const before = await inventory();
+  const { plan, observations, pbx, entry } = await withBatchDatabases(
+    withVoiceAudioDatabase,
+    environment,
+    async (...runs) => {
+      mkdirSync(folder, { mode: 0o700 });
+      try {
+        const lines = [];
+        for (const [slot, run] of runs.entries()) {
+          need(
+            key(scope.migrationSha256) &&
+              run.schema.migrationSha256 === scope.migrationSha256 &&
+              isDeepStrictEqual(run.schema, runs[0].schema),
+            "wrong_schema",
+          );
+          const fixture = Object.freeze(
+            await seedVoiceAudioRun(run, policy(), {
+              providerAccountId: "spike-endpoint",
+              isolatedDnis: batchLine(candidateSha, slot),
+            }),
+          );
+          lines.push({
+            run,
+            fixture,
+            callBinding: randomUUID() + "@compose",
+            expectedOutcome: outcomes[slot],
+          });
+        }
+        for (const [slot, side] of lines.entries()) {
+          const { run, fixture, callBinding } = side;
+          const count = await effects(run);
+          need(
+            effectNames.every((k) => count[k] === 0),
+            "precall_not_blank",
+          );
+          const hook = createComposeDispatchIsolationHook({
+            candidateSha,
+            run,
+            fixture,
+            otherFixture: lines[(slot + 1) % size].fixture,
+            allowlistPath: join(folder, "dispatch-" + slot + ".private.json"),
+          });
+          const pre = await hook.beforeCall({ callBinding });
+          const { databaseNameSha256, databaseOidSha256, callBindingSha256 } =
+            pre;
+          Object.assign(side, {
+            hook,
+            pre,
+            identity: {
+              databaseNameSha256,
+              databaseOidSha256,
+              callBindingSha256,
+            },
+          });
+        }
+        for (const k of singleHashes) {
+          need(
+            lines.every((l) => key(l.pre[k])) &&
+              new Set(lines.map((l) => l.pre[k])).size === size,
+            "reused_caller",
+          );
+        }
+        const calls = lines.map(({ pre, expectedOutcome }) =>
+          Object.freeze({ ...pre, outcome: expectedOutcome }),
+        );
+        const plan = Object.freeze({
+          batchId,
+          clockId,
+          candidateSha,
+          multiplier: size / 2,
+          calls: Object.freeze(calls),
+        });
+        const inputs = lines.map((source) =>
+          bookingInput({
+            source,
+            candidateSha,
+            namespace,
+            expectedOutcome: source.expectedOutcome,
+          }),
+        );
+        const wire = JSON.stringify({ batchId, clockId, inputs });
+        readBookingBatch(
+          { ...environment, VOICE_COMPOSE_PRIVATE_BATCH: wire },
+          namespace,
+          candidateSha,
+        );
+        const entry = await invoke(wire);
+        batchEntry(entry, candidateSha);
+        const readback = JSON.parse(readFileSync(join(folder, "events.json")));
+        need(
+          readback.clockId === clockId &&
+            readback.batchId === batchId &&
+            readback.namespace === namespace &&
+            readback.events?.length === size,
+          "wrong_batch",
+        );
+        const observe = async () => {
+          const observations = [];
+          for (const [slot, side] of lines.entries()) {
+            const logs = join(
+              environment.VOICE_COMPOSE_LOGS,
+              "call-" + entry.runId,
+              "line-" + slot,
+            );
+            const observed = await readBatchObservation(
+              side,
+              logs,
+              readback.events[slot],
+              effects,
+              { batchId, namespace, clockId, folder },
+              slot,
+              scope,
+              entry,
+            );
+            observations.push({ ...observed, batchId, clockId });
+          }
+          return observations;
+        };
+        const observations = await observe();
+        need(
+          isDeepStrictEqual(observations, await observe()),
+          "changed_before_cleanup",
+        );
+        return { plan, observations, entry, pbx: readback.inventory };
+      } finally {
+        rmSync(folder, { recursive: true, force: true });
+      }
+    },
+    size,
+  );
+  const cleanup = batchCleanup(before, await inventory(), pbx);
+  const verified = observations.map((o) => ({ ...o, cleanup }));
+  const totals = reconcileLocalBatch(plan, verified);
+  for (const field of [
+    "assignmentIdSha256",
+    "taskIdSha256",
+    "manifestSha256",
+    "confirmationIdSha256",
+    "intentIdSha256",
+    "proposalIdSha256",
+  ]) {
+    const values = verified
+      .map((o) => o.observed[field])
+      .filter((v) => v !== null);
+    need(
+      values.every(key) && new Set(values).size === values.length,
+      "reused_observation",
+    );
+  }
+  return {
+    entry,
+    totals,
+    namespace,
+    scopeSha256: manifestSha256(scope),
+    calls: verified.map(({ caller, ...call }) => ({
+      ...call,
+      window: callerInterval(caller),
+      lifecycle: caller.map(({ type, at_us, status }) => ({
+        type,
+        at_us,
+        status,
+      })),
+    })),
+  };
 }

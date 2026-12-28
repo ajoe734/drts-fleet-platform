@@ -1904,3 +1904,50 @@ export async function observeBookingApi({
     },
   };
 }
+
+// Notify every line before cleanup closes the peer. Otherwise a socket
+// error during shutdown can conceal the failure that stopped the call.
+export function bookingBarrier(signal, routes, guard) {
+  const abort = new AbortController(),
+    both = AbortSignal.any([signal, abort.signal]);
+  const gate = Promise.withResolvers();
+  const cancel = () => gate.reject(both.reason);
+  gate.promise.catch(() => {});
+  if (both.aborted) cancel();
+  else both.addEventListener("abort", cancel, { once: true });
+  const ready = new Set();
+  return {
+    signal: both,
+    stopBatch(error) {
+      abort.abort(error);
+    },
+    async dialTogether(leg, peer) {
+      try {
+        both.throwIfAborted();
+        requireCheck(
+          routes.slots[leg.slot] === leg && !ready.has(leg.slot),
+          "invalid_batch_participant",
+        );
+        routes.register(leg.slot, peer.port);
+        ready.add(leg.slot);
+        if (ready.size === routes.slots.length) {
+          both.removeEventListener("abort", cancel);
+          gate.resolve();
+        }
+        await gate.promise;
+        both.throwIfAborted();
+        guard();
+      } catch (error) {
+        abort.abort(error);
+        throw error;
+      }
+    },
+    async finishAll(work) {
+      const settled = await Promise.allSettled(work);
+      both.throwIfAborted();
+      const failed = settled.find((r) => r.status === "rejected");
+      if (failed) throw failed.reason;
+      return settled.map((r) => r.value);
+    },
+  };
+}
