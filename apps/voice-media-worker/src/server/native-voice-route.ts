@@ -5474,7 +5474,7 @@ interface NativeBridgeEvents {
   /** The controller verifies and consumes MEDIA_START once per leg, just
    * before ExternalMediaSocket reports ready. Its actual format can differ
    * from the requested codec. */
-  "media.started": { sessionId: string; format: string };
+  "media.started": { sessionId: string; format: string; connectionId?: string };
   /** ARI bridge membership can succeed before or after the media handshake. */
   "call.media_attached": { sessionId?: string };
   "audio.inbound": { sessionId: string; chunk: Uint8Array };
@@ -5497,6 +5497,12 @@ export interface NativeVoiceCallBridgeSource extends NativePbxAudioPort {
     getAvailableVerificationMethods?(
       sessionId: string,
     ): readonly VoiceVerificationMethod[] | undefined;
+    isMediaConnectionCurrent?(
+      sessionId: string,
+      connectionId: string,
+    ): boolean;
+    getActiveMediaConnectionId?(sessionId: string): string | undefined;
+    getActiveMediaLegKey?(sessionId: string): string | undefined;
   };
   on<K extends keyof NativeBridgeEvents>(
     event: K,
@@ -6061,6 +6067,8 @@ const NOOP_NATIVE_VOICE_CALL_BRIDGE: NativeVoiceCallBridge = {
 
 /** Per-leg state from the first signal through construction of the route. */
 interface PendingAttach {
+  legKey?: string;
+  connectionId?: string;
   mediaStarted?: boolean;
   mediaReady: boolean;
   bridgeAttached: boolean;
@@ -6113,6 +6121,38 @@ export function attachNativeVoiceCallBridge(
     );
   }
 
+  function activeLegKey(sessionId: string): string | undefined {
+    return source.controller?.getActiveMediaLegKey?.(sessionId);
+  }
+
+  function activeConnectionId(sessionId: string): string | undefined {
+    return source.controller?.getActiveMediaConnectionId?.(sessionId);
+  }
+
+  function mediaConnectionCurrent(
+    sessionId: string,
+    state?: PendingAttach,
+  ): boolean {
+    if (!source.controller) return true;
+    if (source.controller.getActiveMediaLegKey) {
+      const currentLegKey = activeLegKey(sessionId);
+      if (!currentLegKey) return false;
+      if (state?.legKey !== undefined && state.legKey !== currentLegKey) {
+        return false;
+      }
+    }
+    if (source.controller.isMediaConnectionCurrent) {
+      const currentConnId =
+        state?.connectionId ?? activeConnectionId(sessionId);
+      if (!currentConnId) return false;
+      return source.controller.isMediaConnectionCurrent(
+        sessionId,
+        currentConnId,
+      );
+    }
+    return true;
+  }
+
   function endSession({ sessionId }: { sessionId?: string }) {
     if (closed || typeof sessionId !== "string" || !sessionId.trim()) return;
     // Invalidate the gate and detach before close() can synchronously emit
@@ -6130,12 +6170,30 @@ export function attachNativeVoiceCallBridge(
     route?.close();
   }
 
-  function getPending(sessionId: string): PendingAttach {
+  function getPending(
+    sessionId: string,
+    legKey?: string,
+    connectionId?: string,
+  ): PendingAttach {
     let state = pending.get(sessionId);
+    if (
+      state &&
+      ((state.legKey !== undefined &&
+        legKey !== undefined &&
+        state.legKey !== legKey) ||
+        (state.connectionId !== undefined &&
+          connectionId !== undefined &&
+          state.connectionId !== connectionId))
+    ) {
+      discardPending(sessionId);
+      state = undefined;
+    }
     if (!state) {
       state = { mediaReady: false, bridgeAttached: false, bufferedAudio: [] };
       pending.set(sessionId, state);
     }
+    if (legKey !== undefined) state.legKey = legKey;
+    if (connectionId !== undefined) state.connectionId = connectionId;
     return state;
   }
 
@@ -6144,7 +6202,8 @@ export function attachNativeVoiceCallBridge(
   function tryCreateRoute(sessionId: string): void {
     const state = pending.get(sessionId);
     if (!state?.mediaReady || !state.bridgeAttached || state.attaching) return;
-    if (!carrierAttached(sessionId)) return discardPending(sessionId);
+    if (!carrierAttached(sessionId) || !mediaConnectionCurrent(sessionId, state))
+      return discardPending(sessionId);
     state.attaching = true;
     const openingTurn = options.beforeAttach?.(sessionId, (session) => {
       if (pending.get(sessionId) === state) state.binding = session;
@@ -6183,7 +6242,8 @@ export function attachNativeVoiceCallBridge(
     decision?: NativeAttachDecision,
   ): void {
     if (pending.get(sessionId) !== state) return;
-    if (!carrierAttached(sessionId)) return discardPending(sessionId);
+    if (!carrierAttached(sessionId) || !mediaConnectionCurrent(sessionId, state))
+      return discardPending(sessionId);
     if (
       decision ||
       (options.providerRecovery &&
@@ -6209,6 +6269,7 @@ export function attachNativeVoiceCallBridge(
               isPbxAttached: (): boolean =>
                 !closed &&
                 carrierAttached(sessionId) &&
+                mediaConnectionCurrent(sessionId, state) &&
                 routes.get(sessionId) === route,
             },
           }
@@ -6275,8 +6336,18 @@ export function attachNativeVoiceCallBridge(
     state.bufferedAudio.length = 0;
   }
 
-  listen("media.started", ({ sessionId, format }) => {
+  listen("media.started", ({ sessionId, format, connectionId }) => {
     if (closed || routes.has(sessionId) || blocked.has(sessionId)) return;
+    const currentLegKey = activeLegKey(sessionId);
+    const currentConnId = activeConnectionId(sessionId);
+    if (source.controller?.getActiveMediaConnectionId) {
+      if (
+        !currentConnId ||
+        (connectionId !== undefined && connectionId !== currentConnId)
+      ) {
+        return;
+      }
+    }
     if (format !== expectedCarrierFormat) {
       // Never attach a route that would decode this leg's real,
       // verified codec as the wrong one -- the existing ASR/TTS path
@@ -6286,7 +6357,8 @@ export function attachNativeVoiceCallBridge(
       discardPending(sessionId);
       return;
     }
-    getPending(sessionId).mediaStarted = true;
+    getPending(sessionId, currentLegKey, connectionId ?? currentConnId).mediaStarted =
+      true;
   });
 
   listen("media.ready", ({ sessionId }) => {
@@ -6296,9 +6368,26 @@ export function attachNativeVoiceCallBridge(
     // attachment" posture `MediaWorkerServer.admitSession` already
     // enforces for its own session map.
     if (closed || routes.has(sessionId) || blocked.has(sessionId)) return;
+    const currentLegKey = activeLegKey(sessionId);
+    const currentConnId = activeConnectionId(sessionId);
     // A replay of ready alone cannot recreate a consumed PBX handshake.
-    if (source.controller && !pending.get(sessionId)?.mediaStarted) return;
-    getPending(sessionId).mediaReady = true;
+    if (source.controller) {
+      if (source.controller.getActiveMediaLegKey && !currentLegKey) return;
+      const existing = pending.get(sessionId);
+      if (!existing?.mediaStarted) return;
+      if (
+        (currentLegKey !== undefined &&
+          existing.legKey !== undefined &&
+          existing.legKey !== currentLegKey) ||
+        (currentConnId !== undefined &&
+          existing.connectionId !== undefined &&
+          existing.connectionId !== currentConnId)
+      ) {
+        discardPending(sessionId);
+        return;
+      }
+    }
+    getPending(sessionId, currentLegKey, currentConnId).mediaReady = true;
     tryCreateRoute(sessionId);
   });
 
@@ -6306,7 +6395,10 @@ export function attachNativeVoiceCallBridge(
     if (closed || !sessionId || routes.has(sessionId) || blocked.has(sessionId))
       return;
     if (!carrierAttached(sessionId)) return;
-    getPending(sessionId).bridgeAttached = true;
+    const currentLegKey = activeLegKey(sessionId);
+    const currentConnId = activeConnectionId(sessionId);
+    if (source.controller?.getActiveMediaLegKey && !currentLegKey) return;
+    getPending(sessionId, currentLegKey, currentConnId).bridgeAttached = true;
     tryCreateRoute(sessionId);
   });
 
@@ -6322,6 +6414,16 @@ export function attachNativeVoiceCallBridge(
     // as if this bridge had never attached to it.
     const state = pending.get(sessionId);
     if (!state || state.attaching) return;
+    if (source.controller?.getActiveMediaLegKey) {
+      const currentLegKey = activeLegKey(sessionId);
+      if (
+        !currentLegKey ||
+        (state.legKey !== undefined && state.legKey !== currentLegKey)
+      ) {
+        discardPending(sessionId);
+        return;
+      }
+    }
     state.bufferedAudio.push(chunk);
     while (state.bufferedAudio.length > MAX_PENDING_ATTACH_AUDIO_FRAMES) {
       state.bufferedAudio.shift();

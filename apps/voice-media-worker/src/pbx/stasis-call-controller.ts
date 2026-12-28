@@ -467,6 +467,25 @@ export class StasisCallController extends EventEmitter {
     }
   }
 
+  get hasUnattachedSetupCalls(): boolean {
+    for (const call of this.calls.values()) {
+      if (call.phase !== "media_attached") return true;
+    }
+    return false;
+  }
+
+  abortUnattachedCallsForDrain(): Promise<void> {
+    const teardowns: Promise<void>[] = [];
+    for (const call of [...this.calls.values()]) {
+      if (call.phase === "media_attached") continue;
+      call.cancelPairedMediaStart?.();
+      call.pendingNoticeClock?.reject(new Error("pbx_notice_clock_stopped"));
+      call.pendingExternalMediaTerminals = undefined;
+      teardowns.push(this.trackDrainOperation(() => this.teardownCall(call)));
+    }
+    return Promise.all(teardowns).then(() => undefined);
+  }
+
   get hasPendingDrainWork(): boolean {
     if (this.calls.size > 0 || this.pendingDrainOperations > 0) return true;
     const now = Date.now();
@@ -1567,9 +1586,10 @@ export class StasisCallController extends EventEmitter {
     };
   }
 
-  /** The media socket can be alive after either bridge leg was destroyed.
-   * Reject further media while retaining the carrier for the final StasisEnd. */
-  isMediaConnectionCurrent(sessionId: string, connectionId: string): boolean {
+  /** Checks whether this session/connection pair still points to the live
+   * non-terminated call leg, even before `call.media_attached` / `MEDIA_START`
+   * have both completed. */
+  isMediaConnectionLive(sessionId: string, connectionId: string): boolean {
     const channelId = this.sessionIdToCall.get(sessionId);
     const call = channelId ? this.calls.get(channelId) : undefined;
     return (
@@ -1579,14 +1599,49 @@ export class StasisCallController extends EventEmitter {
       !call.sessionSuperseded &&
       !call.mediaSetupFailed &&
       call.sessionId === sessionId &&
-      call.phase === "media_attached" &&
-      !!call.mediaStartConsumed &&
       call.externalMediaConnectionId === connectionId &&
       this.connectionIdToCall.get(connectionId) === channelId &&
       !!call.externalMediaChannelId &&
       this.externalMediaChannelToCall.get(call.externalMediaChannelId) ===
         channelId
     );
+  }
+
+  /** The media socket can be alive after either bridge leg was destroyed.
+   * Reject further media while retaining the carrier for the final StasisEnd. */
+  isMediaConnectionCurrent(sessionId: string, connectionId: string): boolean {
+    const channelId = this.sessionIdToCall.get(sessionId);
+    const call = channelId ? this.calls.get(channelId) : undefined;
+    return (
+      !!call &&
+      call.phase === "media_attached" &&
+      !!call.mediaStartConsumed &&
+      this.isMediaConnectionLive(sessionId, connectionId)
+    );
+  }
+
+  getActiveMediaConnectionId(sessionId: string): string | undefined {
+    const channelId = this.sessionIdToCall.get(sessionId);
+    const call = channelId ? this.calls.get(channelId) : undefined;
+    if (
+      !call?.externalMediaConnectionId ||
+      !this.isMediaConnectionLive(sessionId, call.externalMediaConnectionId)
+    ) {
+      return undefined;
+    }
+    return call.externalMediaConnectionId;
+  }
+
+  getActiveMediaLegKey(sessionId: string): string | undefined {
+    const channelId = this.sessionIdToCall.get(sessionId);
+    const call = channelId ? this.calls.get(channelId) : undefined;
+    if (
+      !call?.externalMediaConnectionId ||
+      !this.isMediaConnectionLive(sessionId, call.externalMediaConnectionId)
+    ) {
+      return undefined;
+    }
+    return `${call.arrivalSeq}:${call.externalMediaConnectionId}`;
   }
 
   bookingPlaybackContext(sessionId: string) {
