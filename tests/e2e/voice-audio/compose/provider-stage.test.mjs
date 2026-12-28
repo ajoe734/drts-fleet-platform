@@ -129,7 +129,7 @@ test("an open deterministic socket and acknowledged GA session must agree with t
 
 // The peer, native projection and clock formatter are real. Only the
 // Worker's end of the local socket is driven by this test.
-async function withSession(kind, exercise) {
+async function withSession(kind, exercise, hasDisclosure = () => true) {
   const modules = isolatedSystem.loadProduct().loadCallModules();
   const formatTime = modules.formatTaipeiCurrentTimeContext;
   const instructions = (time) =>
@@ -163,6 +163,7 @@ async function withSession(kind, exercise) {
       ? await listenProvider({ ...settings, formatTime, tools: makeTools() })
       : await listenBooking({
           ...settings,
+          hasDisclosure,
           clips: [],
           script: {},
           now,
@@ -173,6 +174,7 @@ async function withSession(kind, exercise) {
           },
         });
   const sockets = [];
+  let exchange;
   async function connect() {
     const socket = createConnection({
       host: "127.0.0.1",
@@ -194,6 +196,10 @@ async function withSession(kind, exercise) {
     send({ key: settings.key, model: "gpt-realtime" });
     assert.equal(await read(), "open");
     assert.equal(JSON.parse(await read()).type, "session.created");
+    exchange = async (value) => {
+      send(value);
+      return read();
+    };
     return async (update) => {
       send({ type: "session.update", session: update });
       const ack = await read();
@@ -207,6 +213,13 @@ async function withSession(kind, exercise) {
       baseline,
       connect,
       update: await connect(),
+      exchange,
+      async closeFirst() {
+        sockets[0].end();
+        for (let i = 0; i < 200 && peer.open(); i++)
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        assert.equal(peer.open(), 0);
+      },
       checks: () => checks,
       nextTime: instructions("2026-12-31T16:00:00Z"),
     });
@@ -333,5 +346,92 @@ test("input-only answer transcription cannot replace the booking dialogue", asyn
       assert.equal(await second(session), undefined);
       assert.equal(peer.state.failed, true);
     },
+  );
+});
+
+test("disclosure isolates the consent dialogue and requires a fresh booking connection", async () => {
+  let confirmed = false;
+  await withSession(
+    "booking",
+    async ({ peer, session, connect, update, closeFirst }) => {
+      assert.equal(await update(session), "session.updated");
+      assert.equal(peer.state.ready, false);
+      assert.ok(!peer.state.opened);
+      await closeFirst();
+      assert.equal(peer.state.ready, false);
+      assert.deepEqual(peer.state.notes, []);
+      assert.deepEqual(peer.state.tools.events, []);
+      confirmed = true;
+      const later = await connect();
+      assert.equal(peer.state.ready, false);
+      assert.equal(await later(session), "session.updated");
+      assert.equal(peer.state.ready, true);
+      assert.ok(!peer.state.failed);
+    },
+    () => confirmed,
+  );
+});
+test("disclosure does not retroactively promote a socket opened before confirmation", async () => {
+  let confirmed = false;
+  await withSession(
+    "booking",
+    async ({ peer, session, connect, update }) => {
+      confirmed = true;
+      assert.equal(await update(session), "session.updated");
+      assert.equal(peer.state.ready, false);
+      const later = await connect();
+      assert.equal(await later(session), "session.updated");
+      assert.equal(peer.state.ready, true);
+    },
+    () => confirmed,
+  );
+});
+test("disclosure permits the first real dialogue after DTMF without a consent socket and clears readiness on close", async () => {
+  await withSession(
+    "booking",
+    async ({ peer, session, update, closeFirst }) => {
+      assert.equal(await update(session), "session.updated");
+      assert.equal(peer.state.ready, true);
+      await closeFirst();
+      assert.equal(peer.state.ready, false);
+    },
+    () => true,
+  );
+});
+test("disclosure keeps the booking peer closed to a non-boolean success receipt", async () => {
+  await withSession(
+    "booking",
+    async ({ peer, session, update }) => {
+      assert.equal(await update(session), "session.updated");
+      assert.equal(peer.state.ready, false);
+    },
+    () => ({ ok: true }),
+  );
+});
+test("disclosure rejects an early request for a business response", async () => {
+  await withSession(
+    "booking",
+    async ({ peer, session, update, exchange }) => {
+      assert.equal(await update(session), "session.updated");
+      const message = await exchange({ type: "response.create", response: {} });
+      assert.equal(message, undefined);
+      assert.equal(peer.state.failed, true);
+      assert.equal(peer.state.ready, false);
+    },
+    () => false,
+  );
+});
+test("disclosure cannot fall back to consent after opening the booking dialogue", async () => {
+  let confirmed = true;
+  await withSession(
+    "booking",
+    async ({ peer, session, update }) => {
+      assert.equal(await update(session), "session.updated");
+      confirmed = false;
+      assert.equal(await update(session), undefined);
+      assert.equal(peer.state.ready, false);
+      assert.equal(peer.state.failed, true);
+    },
+    () => confirmed,
   );
 });

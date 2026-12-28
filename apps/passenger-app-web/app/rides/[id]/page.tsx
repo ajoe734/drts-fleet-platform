@@ -22,7 +22,7 @@ export default async function RideDetailPage({
         searchParams={await searchParams}
         kind="ride"
         authMode="id"
-        reviewControls={<ReviewRideControls orderId={id} />}
+        reviewControls={<ReviewRideControls key={id} orderId={id} />}
       />
     </>
   );

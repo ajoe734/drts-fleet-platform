@@ -22,8 +22,8 @@ export class TenantsController {
   constructor(private readonly tenants: TenantsService) {}
 
   @Get("tenants")
-  list(@Headers("x-request-id") requestId?: string) {
-    const items: TenantSummary[] = this.tenants.list();
+  async list(@Headers("x-request-id") requestId?: string) {
+    const items: TenantSummary[] = await this.tenants.listForRead();
     return toApiSuccessEnvelope({ items }, requestId);
   }
 
@@ -51,11 +51,14 @@ export class TenantsController {
   }
 
   @Get("tenants/:tenantId")
-  getTenant(
+  async getTenant(
     @Param("tenantId") tenantId: string,
     @Headers("x-request-id") requestId?: string,
   ) {
-    return toApiSuccessEnvelope(this.tenants.get(tenantId), requestId);
+    return toApiSuccessEnvelope(
+      await this.tenants.getForRead(tenantId),
+      requestId,
+    );
   }
 
   @Post("tenants/:tenantId/onboarding")

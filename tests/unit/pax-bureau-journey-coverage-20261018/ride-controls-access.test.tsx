@@ -5,6 +5,7 @@ import {
   fireEvent,
   render,
   screen,
+  waitFor,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import RideDetailPage from "../../../apps/passenger-app-web/app/rides/[id]/page";
@@ -90,6 +91,54 @@ describe("ride detail rehearsal controls", () => {
     expect((await screen.findByTestId("review-order-id")).textContent).toBe(
       first,
     );
+    await waitFor(() =>
+      expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+        detail(first),
+        detail(first),
+        record(first),
+      ]),
+    );
+    await act(async () => {});
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+      detail(first),
+      detail(first),
+      record(first),
+    ]);
+  });
+
+  it("preserves the exact request sequence when quote recovery resolves asynchronously", async () => {
+    fetch
+      .mockImplementation(async (url) => {
+        if (url === detail(first)) {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          return ride(first);
+        }
+        return ride(first);
+      })
+      .mockResolvedValueOnce(
+        Response.json(
+          { error: { code: "P5_QUOTE_PROVIDER_UNAVAILABLE" } },
+          { status: 503 },
+        ),
+      );
+    render(await page(first));
+    await screen.findByText("目前無法取得正式報價");
+    expectHidden();
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([detail(first)]);
+    fireEvent.click(screen.getByText("重新取得報價"));
+    expect((await screen.findByTestId("review-order-id")).textContent).toBe(
+      first,
+    );
+    await waitFor(() =>
+      expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+        detail(first),
+        detail(first),
+        record(first),
+      ]),
+    );
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
     expect(fetch.mock.calls.map(([url]) => url)).toEqual([
       detail(first),
       detail(first),

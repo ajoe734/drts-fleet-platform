@@ -3,6 +3,7 @@
 // the HTTP answers and the PBX package are doubles, so nothing real is started.
 // The real run is isolated-check.mjs.
 import assert from "node:assert/strict";
+import { batchLine } from "./booking-integration.mjs";
 import { execFile } from "node:child_process";
 import { EventEmitter } from "node:events";
 import {
@@ -29,6 +30,7 @@ import {
   digestBytes,
   fixtureSha256,
 } from "../evidence/format.mjs";
+import { geocode } from "../faults/isolated/api-preload.mjs";
 import { generateConfig } from "../sip-ua-preflight/config.mjs";
 import {
   createIsolatedStageFactories,
@@ -124,6 +126,7 @@ function world(behaviour = {}, limits = {}) {
   writeFileSync(join(root, "pbx.tar.gz"), "archive bytes");
   const seen = {
     containers: new Map(),
+    openStores: 0,
     started: [],
     commands: [],
     queries: [],
@@ -265,7 +268,9 @@ function world(behaviour = {}, limits = {}) {
     withTransaction: (use) => use("transaction"),
   };
   const fixture = {
-    dnis: "886200000001",
+    dnis: behaviour.dnis ?? "700200000001",
+    lineBindingId: "booking-line",
+    providerAccountId: "spike-endpoint",
     tenantId: "tenant",
     scopeId: "scope",
     serviceAreaId: "area",
@@ -299,17 +304,47 @@ function world(behaviour = {}, limits = {}) {
         seen.events.push("database:dropped");
       }
     },
-    seedVoiceAudioRun: async () => fixture,
+    async seedVoiceAudioRun(run, recording, options) {
+      assert.equal(run.database, database);
+      seen.seed = { recording, options };
+      return behaviour.wrongLine
+        ? { ...fixture, providerAccountId: "different" }
+        : fixture;
+    },
     VoicePolicyService: class {
       async upsertLineBindingDurable(tx, binding) {
         assert.equal(tx, "transaction");
         assert.equal(binding.providerAccountId, "spike-endpoint");
-        return { lineBindingId: fixture.lineBindingId };
+        seen.bound = binding;
+        return {
+          lineBindingId: behaviour.repeatedLine
+            ? fixture.lineBindingId
+            : "basic-line",
+        };
       }
     },
   };
 
   const system = {
+    async startRecordingStore() {
+      if (behaviour.storeUnavailable) throw new Error("store unavailable");
+      seen.openStores++;
+      return {
+        environment: {
+          VOICE_RECORDING_OBJECT_STORE_PROVIDER: "s3-compatible",
+          VOICE_RECORDING_S3_ENDPOINT:
+            behaviour.storeEndpoint ?? "http://127.0.0.1:18096",
+          VOICE_RECORDING_S3_BUCKET: "voice-recording",
+          VOICE_RECORDING_S3_REGION: "us-central1",
+          VOICE_RECORDING_S3_FORCE_PATH_STYLE: "true",
+          VOICE_RECORDING_S3_ACCESS_KEY_ID: isolatedSystem.secret(),
+          VOICE_RECORDING_S3_SECRET_ACCESS_KEY: isolatedSystem.secret(),
+        },
+        async close() {
+          seen.openStores--;
+        },
+      };
+    },
     observeBookingApi: async () => ({ close: async () => {} }),
     startAriRelay: async () => ({ close: async () => {} }),
     limits: Object.freeze({
@@ -524,6 +559,7 @@ async function runStages(
 
 /** No container, database or staged PBX may be left, whatever happened. */
 function assertNothingLeft({ seen, work }) {
+  assert.equal(seen.openStores, 0);
   assert.deepEqual([...seen.containers.keys()], []);
   assert.deepEqual(readdirSync(work), []);
   const count = (event) => seen.events.filter((name) => name === event).length;
@@ -680,7 +716,7 @@ test("the three stages start, are read and are released once each", async () => 
   assertNothingLeft(outside);
 
   const { started } = outside.seen;
-  assert.deepEqual(outside.seen.ports, [18080, 18088, 18091]);
+  assert.deepEqual(outside.seen.ports, [18080, 18088, 18091, 18096]);
   assert.deepEqual(
     started.map(({ stage }) => stage),
     STAGES,
@@ -713,6 +749,332 @@ test("the three stages start, are read and are released once each", async () => 
   );
 });
 
+test("B01 geocoding requires the exact house number and park phase", async () => {
+  const outside = world();
+  const outcome = await runStages(outside);
+  assert.equal(outcome.status, "ready");
+  assertNothingLeft(outside);
+  const api = outside.seen.started.find(({ stage }) => stage === "api_db");
+  assert.ok(api.args.includes("VOICE_FAULT_PLACES"));
+  const places = JSON.parse(api.options.env.VOICE_FAULT_PLACES);
+  const ask = (params) => geocode(new URLSearchParams(params), places);
+  for (const address of [
+    "南港軟體園區",
+    "南港軟體園區一期",
+    "南港軟體園區十二期",
+    "南港軟體園區二期 南港軟體園區一期",
+    "信義區 南港軟體園區二期",
+    "松壽路20號之1",
+    "松壽路120號",
+    "南港區 松壽路20號",
+  ]) {
+    assert.deepEqual(
+      ask({ address }),
+      { status: "ZERO_RESULTS", results: [] },
+      address,
+    );
+  }
+  for (const [address, id] of [
+    ["示例信義區松壽路20號", "audio-pickup"],
+    ["信義區 松壽路 20號", "audio-pickup"],
+    ["示例南港軟體園區二期", "audio-dropoff"],
+    ["南港區 南港軟體園區二期 南港軟體園區二期", "audio-dropoff"],
+  ]) {
+    const match = ask({ address });
+    assert.equal(match.status, "OK", address);
+    assert.deepEqual(
+      match.results.map((r) => r.place_id),
+      [id],
+    );
+    assert.deepEqual(ask({ place_id: id }), match);
+  }
+  for (const params of [
+    { place_id: "audio-dropoff", address: "南港軟體園區一期" },
+    [
+      ["address", "南港軟體園區二期"],
+      ["address", "南港軟體園區一期"],
+    ],
+    [
+      ["place_id", "audio-dropoff"],
+      ["place_id", "audio-pickup"],
+    ],
+    { place_id: "unknown" },
+    {},
+  ]) {
+    assert.deepEqual(ask(params), { status: "ZERO_RESULTS", results: [] });
+  }
+});
+
+test("B01 background processing is enabled only on the API and notification is simulated", async () => {
+  const outside = world();
+  const outcome = await runStages(outside);
+  assert.equal(outcome.status, "ready");
+  assertNothingLeft(outside);
+  const [api, pbx, worker] = outside.seen.started;
+  for (const [name, expected] of Object.entries({
+    VOICE_BACKGROUND_RUNNER_ENABLED: "true",
+    VOICE_BOOKING_RESULT_DELIVERY: "simulation",
+  })) {
+    assert.equal(api.options.env[name], expected);
+    assert.ok(api.args.includes(name));
+    assert.ok(!pbx.args.includes(name) && !worker.args.includes(name));
+  }
+  assert.equal(
+    worker.options.env.VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED,
+    "false",
+  );
+});
+
+test("B01 recording finalization goes back to this run's worker on loopback", async () => {
+  const outside = world();
+  const outcome = await runStages(outside);
+  assert.equal(outcome.status, "ready");
+  assertNothingLeft(outside);
+  const [api, , worker] = outside.seen.started;
+  assert.equal(
+    api.options.env.VOICE_MEDIA_WORKER_BASE_URL,
+    "http://127.0.0.1:" + worker.options.env.VOICE_MEDIA_PORT,
+  );
+  assert.ok(api.args.includes("VOICE_MEDIA_WORKER_BASE_URL"));
+  assert.ok(!worker.args.includes("VOICE_MEDIA_WORKER_BASE_URL"));
+});
+
+test("B01 shares a fresh media key between the API and Worker within each run", async () => {
+  const keys = new Set();
+  for (let run = 0; run < 2; run++) {
+    const outside = world();
+    const outcome = await runStages(outside);
+    assert.equal(outcome.status, "ready");
+    assertNothingLeft(outside);
+    const [api, pbx, worker] = outside.seen.started;
+    const key = api.options.env.VOICE_MEDIA_INTERNAL_KEY;
+    assert.ok(typeof key === "string" && key.length >= 32);
+    assert.ok(!keys.has(key));
+    keys.add(key);
+    assert.ok(key === worker.options.env.VOICE_MEDIA_INTERNAL_KEY);
+    assert.ok(key !== worker.options.env.VOICE_PBX_ARI_PASSWORD);
+    assert.ok(api.args.includes("VOICE_MEDIA_INTERNAL_KEY"));
+    assert.ok(worker.args.includes("VOICE_MEDIA_INTERNAL_KEY"));
+    assert.ok(!pbx.args.includes("VOICE_MEDIA_INTERNAL_KEY"));
+    for (const process of outside.seen.started) {
+      assert.ok(!JSON.stringify(process.args).includes(key));
+    }
+  }
+});
+
+test("B01 store settings reach the Worker alone and cleanup closes the store", async () => {
+  const outside = world();
+  let open;
+  const { status, held, observed } = await runStages(outside, {
+    whileReady: () => {
+      open = outside.seen.openStores;
+    },
+  });
+  assert.equal(status, "ready");
+  assertNothingLeft(outside);
+  assert.equal(open, 1);
+  const { started, commands } = outside.seen;
+  const [api, pbx, worker] = started;
+  const settings = worker.options.env;
+  const exposed = JSON.stringify([
+    started.map((r) => r.args),
+    commands,
+    observed,
+    [...held.values()].map((r) => ({ ...r, database: null })),
+  ]);
+  for (const name of [
+    "VOICE_RECORDING_OBJECT_STORE_PROVIDER",
+    "VOICE_RECORDING_S3_ENDPOINT",
+    "VOICE_RECORDING_S3_REGION",
+    "VOICE_RECORDING_S3_BUCKET",
+    "VOICE_RECORDING_S3_FORCE_PATH_STYLE",
+    "VOICE_RECORDING_S3_ACCESS_KEY_ID",
+    "VOICE_RECORDING_S3_SECRET_ACCESS_KEY",
+  ]) {
+    assert.ok(worker.args.includes(name) && settings[name]);
+    assert.ok(!api.args.includes(name) && !pbx.args.includes(name));
+    if (name.includes("KEY")) assert.ok(!exposed.includes(settings[name]));
+  }
+  assert.equal(settings.VOICE_RECORDING_OBJECT_STORE_PROVIDER, "s3-compatible");
+  assert.equal(settings.VOICE_RECORDING_S3_ENDPOINT, "http://127.0.0.1:18096");
+});
+
+test("B01 store credentials rotate without changing the measured configuration", async () => {
+  const outside = world();
+  const { observed } = await runStages(outside);
+  const { dataSha256, corpusSha256, configSha256 } = observed.worker;
+  const { reached } = await runFormal(
+    outside,
+    makeScope({ dataSha256, corpusSha256, configSha256 }),
+  );
+  assertNothingLeft(outside);
+  assert.deepEqual(reached, ["provider"]);
+  const workers = outside.seen.started.filter((x) => x.stage === "worker");
+  assert.equal(workers.length, 2);
+  for (const key of [
+    "VOICE_RECORDING_S3_ACCESS_KEY_ID",
+    "VOICE_RECORDING_S3_SECRET_ACCESS_KEY",
+  ]) {
+    const values = workers.map((x) => x.options.env[key]);
+    assert.ok(values.every(Boolean) && new Set(values).size === 2);
+  }
+});
+
+test("B01 store endpoint drift fails the Worker pin before provider startup", async () => {
+  const options = {};
+  const outside = world(options);
+  const { observed } = await runStages(outside);
+  const { dataSha256, corpusSha256, configSha256 } = observed.worker;
+  options.storeEndpoint = "http://127.0.0.1:18097";
+  const { result, reached } = await runFormal(
+    outside,
+    makeScope({ dataSha256, corpusSha256, configSha256 }),
+  );
+  assertNothingLeft(outside);
+  assert.equal(result.firstFailure.stageId, "worker");
+  assert.equal(result.firstFailure.error.reason, "configSha256_mismatch");
+  assert.deepEqual(reached, []);
+});
+
+test("B01 store bind failure prevents Worker startup", async () => {
+  const outside = world({ storeUnavailable: true });
+  const result = await runStages(outside);
+  assertNothingLeft(outside);
+  assert.equal(result.status, "failed");
+  assert.equal(result.firstFailure.stageId, "worker");
+  assert.deepEqual(
+    outside.seen.started.map((x) => x.stage),
+    ["api_db", "asterisk"],
+  );
+});
+
+test("B01 store closes even when the Worker observer cannot start", async () => {
+  const outside = world();
+  let open;
+  outside.system.observeBookingApi = async () => {
+    open = outside.seen.openStores;
+    throw new Error("unavailable");
+  };
+  const result = await runStages(outside);
+  assertNothingLeft(outside);
+  assert.equal(result.status, "failed");
+  assert.equal(result.firstFailure.stageId, "worker");
+  assert.equal(open, 1);
+});
+test("B01 route binds the pair and the read-only check to distinct lines", async () => {
+  const outside = world();
+  let saved;
+  const result = await runStages(outside, {
+    whileReady: (held) => {
+      if (held.has("api_db")) saved = held.get("api_db").api;
+    },
+  });
+  assertNothingLeft(outside);
+  assert.equal(result.status, "ready");
+  assert.equal(saved.bookingFixture?.providerAccountId, "spike-endpoint");
+  assert.equal(saved.bookingFixture.lineBindingId, "booking-line");
+  assert.equal(saved.fixture.lineBindingId, "basic-line");
+  assert.equal(saved.fixture.dnis, "701200000001");
+  assert.equal(saved.bookingFixture.dnis, "700200000001");
+  assert.equal(outside.seen.bound.dnis, saved.fixture.dnis);
+  assert.equal(outside.seen.seed.options.providerAccountId, "spike-endpoint");
+  assert.equal(outside.seen.seed.recording.noticeAudio.expectedDigit, "1");
+});
+test("B01 route mounts distinct matching PCMU markers on the Worker only", async () => {
+  const outside = world();
+  let checks;
+  const result = await runStages(outside, {
+    whileReady: () => {
+      const directory = join(outside.work, "notice");
+      if (outside.seen.seed?.recording) {
+        const { noticeAudio, pairedDisclosureAudio } =
+          outside.seen.seed.recording;
+        checks = [
+          statSync(directory).mode & 0o777,
+          readdirSync(directory).length,
+        ];
+        for (const file of [noticeAudio, pairedDisclosureAudio]) {
+          const path = join(directory, file.sha256 + ".ulaw");
+          const bytes = readFileSync(path);
+          checks.push(
+            file.format,
+            statSync(path).mode & 0o777,
+            bytes.length,
+            digestBytes(bytes) === file.sha256,
+          );
+        }
+        checks.push(noticeAudio.sha256 !== pairedDisclosureAudio.sha256);
+      }
+    },
+  });
+  assertNothingLeft(outside);
+  assert.equal(result.status, "ready");
+  assert.deepEqual(checks, [
+    0o700,
+    2,
+    "ulaw",
+    0o600,
+    8000,
+    true,
+    "ulaw",
+    0o600,
+    8000,
+    true,
+    true,
+  ]);
+  const [api, pbx, worker] = outside.seen.started;
+  for (const k of [
+    "VOICE_PBX_PAIRED_RECORDING",
+    "VOICE_PBX_RECORDING_NOTICE_DIR",
+  ]) {
+    assert.ok(
+      !api.args.includes(k) && !pbx.args.includes(k) && worker.args.includes(k),
+    );
+  }
+  assert.equal(worker.options.env.VOICE_PBX_PAIRED_RECORDING, "true");
+  assert.equal(worker.options.env.VOICE_PBX_RECORDING_NOTICE_DIR, "/notice");
+  assert.ok(worker.args.includes("/on-the-host/work/notice:/notice:ro"));
+});
+test("B01 route keeps the original endpoint and separates the two synthetic caller identities", async () => {
+  const outside = world();
+  let config;
+  await runStages(outside, {
+    whileReady: () => {
+      config = readFileSync(
+        join(outside.work, "pbx/etc/extensions.conf"),
+        "utf8",
+      );
+    },
+  });
+  assertNothingLeft(outside);
+  assert.ok(
+    config.includes(
+      "exten => media-spike/+886900000123,1,Stasis(media-spike,701200000001,+886900000123)",
+    ),
+  );
+  assert.ok(
+    config.includes(
+      "exten => media-spike,1,Stasis(media-spike,700200000001,+886900000123)",
+    ),
+  );
+  assert.equal(config.match(/Stasis\(/gu).length, 2);
+});
+test("B01 route refuses a fixture that ignored the endpoint override", async () => {
+  const outside = world({ wrongLine: true });
+  const result = await runStages(outside);
+  assertNothingLeft(outside);
+  assert.equal(result.status, "failed");
+  assert.equal(result.firstFailure.stageId, "api_db");
+  assert.equal(outside.seen.started.length, 0);
+});
+test("B01 route refuses a reused binding ID", async () => {
+  const outside = world({ repeatedLine: true });
+  const result = await runStages(outside);
+  assertNothingLeft(outside);
+  assert.equal(result.status, "failed");
+  assert.equal(result.firstFailure.stageId, "api_db");
+  assert.equal(outside.seen.started.length, 0);
+});
 test("no command line, resource or observation holds a secret", async () => {
   const outside = world();
   const { held, observed } = await runStages(outside);
@@ -1198,4 +1560,55 @@ test("a different value stops the comparison at api_db", async () => {
   assert.equal(result.firstFailure.error.reason, "dataSha256_mismatch");
   assert.deepEqual(reached, []);
   assertNothingLeft(outside);
+});
+
+test("the measurement and both batches stage the same numbered local extensions", async () => {
+  const lines = [0, 1, 2].map((i) => batchLine(candidateSha, i));
+  const outside = world({ dnis: lines[0] });
+  Object.assign(outside.system.environment, {
+    VOICE_COMPOSE_LOCAL_CONCURRENT: "1",
+    VOICE_ISOLATED_CANDIDATE_SHA: candidateSha,
+  });
+  let config;
+  const result = await runStages(outside, {
+    whileReady: () => {
+      config = readFileSync(
+        join(outside.work, "pbx/etc/extensions.conf"),
+        "utf8",
+      );
+    },
+  });
+  assertNothingLeft(outside);
+  assert.equal(result.status, "ready");
+  for (const [slot, dnis] of lines.entries()) {
+    const extension = "media-spike" + (slot ? "-" + slot : "");
+    assert.equal(
+      config.split(
+        "exten => " +
+          extension +
+          ",1,Stasis(media-spike," +
+          dnis +
+          ",+886900000123)",
+      ).length,
+      2,
+    );
+  }
+  assert.ok(
+    config.includes(
+      "exten => media-spike/+886900000123,1,Stasis(media-spike,701" +
+        lines[0].slice(3),
+    ),
+  );
+});
+test("a malformed batch never falls back to a single booking", async () => {
+  const outside = world();
+  Object.assign(outside.system.environment, {
+    VOICE_COMPOSE_LOCAL_CONCURRENT: "1",
+    VOICE_ISOLATED_CANDIDATE_SHA: candidateSha,
+    VOICE_COMPOSE_PRIVATE_BATCH: JSON.stringify({ inputs: [] }),
+  });
+  const result = await runStages(outside);
+  assertNothingLeft(outside);
+  assert.equal(result.firstFailure.stageId, "api_db");
+  assert.equal(outside.seen.started.length, 0);
 });

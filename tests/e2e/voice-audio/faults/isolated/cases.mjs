@@ -11,7 +11,7 @@ import {
   executeFault,
 } from "../fault-execution.mjs";
 import { createFaultBoundaries } from "../fault-boundaries.mjs";
-import { FAULT_KINDS, scheduleFaults } from "../fault-policy.mjs";
+import { FAULT_KINDS, outcomeOf, scheduleFaults } from "../fault-policy.mjs";
 import { createRtpFaultControls } from "../fault-rtp-controls.mjs";
 import { scenarioFaultEvents } from "../fault-scenario-source.mjs";
 import { createWorkerFaultControls } from "../fault-worker-controls.mjs";
@@ -116,6 +116,13 @@ export function createCases(run) {
       confirmationId: trustedContext.confirmationUtterance.confirmationId,
       operationRef: presentation.proposal.operationRef,
       orderId: row.orderId,
+      // The leg that the Worker reported as ended. No call here is recorded.
+      ...(call.endedLeg && {
+        unrecordedClose: {
+          voiceSessionId: row.sessionId,
+          pbxCarrierLegId: call.endedLeg,
+        },
+      }),
       expectOffer: false,
       presentation: {
         ...presented,
@@ -486,26 +493,32 @@ export function createCases(run) {
       headers: sent,
       body,
     });
-    const { data } = await response.json();
-    return { atMs: clock.now(), statusCode: response.status, reply: data };
+    const { data, error } = await response.json();
+    return {
+      atMs: clock.now(),
+      statusCode: response.status,
+      reply: data,
+      errorCode: error?.code,
+    };
   }
 
   /** The confirming request once more. It may lead to nothing but its receipt. */
   async function resend(call, authorization) {
-    const { atMs, statusCode, reply } = await send(
-      confirmingExchange(call).raw,
-      authorization,
-    );
-    const { outcome, data } = reply ?? {};
+    const answer = await send(confirmingExchange(call).raw, authorization);
+    const { atMs, statusCode, errorCode } = answer;
+    const { outcome, data } = answer.reply ?? {};
     const same =
+      statusCode === 201 &&
+      errorCode === undefined &&
       outcome === "ok" &&
-      data.idempotent_replay === true &&
+      data?.idempotent_replay === true &&
       data.operation_ref === call.presentation.proposal.operationRef &&
       data.booking_ref === call.row.orderId;
     return {
       atMs,
       statusCode,
-      outcome: same ? "idempotent_replay" : (outcome ?? "refused"),
+      errorCode,
+      outcome: same ? "idempotent_replay" : outcomeOf(answer),
       operationRef: data?.operation_ref,
       orderId: data?.booking_ref,
     };
@@ -560,16 +573,28 @@ export function createCases(run) {
     };
   }
 
+  /** The API's answer to the Worker's report that the caller hung up. */
+  const carrierClose = (call) =>
+    call.api.find(
+      ({ pathname, reply }) =>
+        pathname.endsWith("/pbx-handoff-carrier-close") && reply,
+    );
+
   /** The confirming request again. The receipt has to stay what it was. */
   const resendExpired = (call) =>
     afterExpiry(call, async (authorization) => {
       const before = await readCommands(call, authorization);
-      const { atMs, statusCode, outcome } = await resend(call, authorization);
+      const { atMs, statusCode, errorCode, outcome } = await resend(
+        call,
+        authorization,
+      );
       const after = await readCommands(call, authorization);
       return {
         atMs,
         statusCode,
+        errorCode,
         outcome,
+        hangupReported: Boolean(carrierClose(call)),
         sameReceipt: isDeepStrictEqual(after.commands, before.commands),
       };
     });
@@ -977,9 +1002,7 @@ export function createCases(run) {
       async after(call) {
         const late = await afterExpiry(call, async (authorization) => {
           const sent = await send(call.late.raw, authorization);
-          const { reply, ...rest } = sent;
-          const { outcome, error } = reply ?? {};
-          return { ...rest, outcome, errorCode: error?.code };
+          return { ...sent, reply: undefined, outcome: outcomeOf(sent) };
         });
         const { orderId, confirmationState } = await readCall(call);
         call.late = { ...call.operation, ...late, orderId, confirmationState };
@@ -990,13 +1013,11 @@ export function createCases(run) {
       async active(call) {
         await broken(call, "hangup", "sip_bye");
         const closing = await call.until("the API knows of the hangup", () =>
-          call.api.find(
-            ({ pathname, reply }) =>
-              pathname.endsWith("/pbx-handoff-carrier-close") && reply,
-          ),
+          carrierClose(call),
         );
+        call.endedLeg = closing.request.carrierLegId;
         await reconcile(call, "receipt_reconciled");
-        const { atMs, outcome, operationRef, orderId } = call.resent;
+        const { atMs, statusCode, outcome, orderId } = call.resent;
         call.observed.carrierEnded = {
           ...call.authority,
           atMs: closing.atMs,
@@ -1005,9 +1026,11 @@ export function createCases(run) {
         call.observed.replay = {
           ...call.authority,
           atMs,
+          statusCode,
           outcome,
-          operationRef,
-          orderId,
+          // A refusal names no operation. This is the one that was asked for.
+          operationRef: call.presentation.proposal.operationRef,
+          ...(orderId && { orderId }),
         };
       },
     },

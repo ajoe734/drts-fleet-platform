@@ -561,8 +561,8 @@ test("all 86 genuine inputs retain material gaps and stop without observations",
       String(result.commands.length),
     ]);
   }
-  assert.equal(blocked, 38);
-  assert.equal(missing, 59);
+  assert.equal(blocked, 36);
+  assert.equal(missing, 51);
   // The published per-case table is the gap list the original card consumes.
   const [, section] = readFileSync(
     new URL("execution.md", import.meta.url),
@@ -593,7 +593,9 @@ for (const [id, ...turns] of [
   ["VA-C04", "utt_c04_01"],
   ["VA-C05", "utt_c05_01"],
   ["VA-C09", "utt_c09_01"],
+  ["VA-C11", "utt_c11_01", "utt_c11_02"],
   ["VA-H03", "utt_h03_01"],
+  ["VA-H04", "utt_h04_01", "utt_h04_02"],
   ["VA-H05", "utt_h05_01"],
   ["VA-H08", "utt_h08_01"],
   ["VA-S02", "utt_s02_01", "utt_s02_02"],
