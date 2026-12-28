@@ -407,6 +407,13 @@ const variants = {
   据: "據",
   携: "攜",
   辅: "輔",
+  风: "風",
+  亲: "親",
+  户: "戶",
+  节: "節",
+  俩: "倆",
+  团: "團",
+  属: "屬",
 };
 function normalizeChars(text) {
   return text.normalize("NFKC").replace(/./gu, (c) => variants[c] ?? c);
@@ -711,6 +718,10 @@ const DROPOFF_ROLE_NOUN =
   "(?:(?<!上)下車(?:的?" +
   STOP_NOUN_HEAD +
   ")|目的地(?:點|址)?|終點|(?:(?:要|想)?去|前往|抵達|到達)的(?:地點|地址|位置|地方|處))";
+const B01_PICKUP_VALUE =
+  "(?:示例市?)?(?:(?:信義區)?松壽路(?:(?:20|二十)號)?|信義區)";
+const B01_DROPOFF_VALUE =
+  "(?:示例市?)?(?:(?:南港區)?(?:(?:示例)?南港軟[體件]園區(?:(?:2|二)期)?|園區街(?:(?:3|三)號)?)|南港區|南港)";
 const AGENT_REMARK_TIME_LEAD =
   "(?:稍後|待會兒?|等一?下|等會兒?|等等|之後|晚點|馬上|立即|立刻|現在|這就)";
 const AGENT_REMARK_DRIVER_SUBJ = "(?:司機|師傅|駕駛|專車|計程車|車輛|車子)";
@@ -782,24 +793,188 @@ const ACK_LEAD_ONLY_RE =
   /^(?:好的|好|了解|明白|收到|謝謝|感謝|明白了|了解了|知道了|收到了)$/u;
 const AGENT_REMARK_CONFIRM_TAIL_RE =
   /(?:這樣|是|都)?(?:對嗎|正確嗎|沒錯嗎|沒錯吧|對不對|對吧|是嗎)$/u;
+const AGENT_REMARK_SAFE_TIME_LEAD =
+  "(?:稍後|待會兒?|等一?下|等會兒?|等等|馬上|立即|立刻|現在|這就)";
+const AGENT_REMARK_LEAD_OPT = "(?:好的|好|了解|明白|收到|那|那麼|所以)?";
+const AGENT_REMARK_SUBJ = "(?:我(?:們|這邊)?|(?<!您|你)這邊|客服|[系係]統)";
+const AGENT_REMARK_BEN = "(?:(?:幫|為|替)(?:您|你))";
+const AGENT_REMARK_CURRENT_TRIP_OBJ =
+  "(?:(?:這趟|這次|本次|現在|馬上|即時)?(?:叫車|派車|用車|訂車|接送|搭車|計程車|專車|車子?)|(?:這趟|這次|本次)(?:的)?(?:行程|訂單|叫車|派車|用車|接送|搭車|計程車|專車|車子?)?|一(?:台|輛|部)(?:計程車|專車|車))";
+const AGENT_REMARK_DRIVER_PICKUP_TAIL =
+  "(?:(?:在|於|到|去|去到|往)" +
+  B01_PICKUP_VALUE +
+  "(?:這邊|這裡)?(?:直接|先|再|馬上|立即|立刻|很快)?)?(?:過來|過去|前來|前往|來|去)?(?:接(?:您|你)(?:上車|搭車|乘車|坐車|搭乘)?|載(?:您|你)(?:(?:到|去|前往|往)" +
+  B01_DROPOFF_VALUE +
+  ")?|送(?:您|你)(?:到|去|前往|往)" +
+  B01_DROPOFF_VALUE +
+  "|來接|過來|前來)";
+const AGENT_REMARK_CONFIRM_TAIL_OPT =
+  "(?:(?:喔|哦|呢|吧|啊|呀)?(?:(?:這樣|這|是|都)?(?:對嗎|正確嗎|沒錯嗎|沒錯吧|對不對|對吧|是嗎|是不是|是否正確)|嗎|呢|吧))?";
+const COMPLETE_B01_AGENT_REMARK_CORE =
+  "(?:" +
+  "(?:" +
+  AGENT_REMARK_SAFE_TIME_LEAD +
+  ")?(?:" +
+  AGENT_REMARK_SUBJ +
+  AGENT_REMARK_MOD +
+  "(?:" +
+  AGENT_REMARK_BEN +
+  AGENT_REMARK_MOD +
+  ")?|" +
+  AGENT_REMARK_MOD +
+  AGENT_REMARK_BEN +
+  AGENT_REMARK_MOD +
+  ")(?:" +
+  "(?:安排|派(?:遣)?|叫|處理|服務|下單|訂車|建單|叫車|派車|接送)(?:" +
+  AGENT_REMARK_CURRENT_TRIP_OBJ +
+  ")?" +
+  "|(?:安排|派(?:遣)?|請|讓|叫|通知|找|聯絡|聯繫|連絡|配對|媒合)" +
+  AGENT_REMARK_DRIVER_SUBJ +
+  "(?:" +
+  AGENT_REMARK_MOD +
+  AGENT_REMARK_DRIVER_PICKUP_TAIL +
+  ")?" +
+  "|有" +
+  AGENT_REMARK_DRIVER_SUBJ +
+  AGENT_REMARK_MOD +
+  AGENT_REMARK_DRIVER_PICKUP_TAIL +
+  "|送(?:您|你)(?:到|去|前往|往)" +
+  B01_DROPOFF_VALUE +
+  ")" +
+  "|" +
+  "(?:" +
+  AGENT_REMARK_SAFE_TIME_LEAD +
+  ")?(?:這邊)?(?:就)?(?:將會|將|會)(?:" +
+  "有" +
+  AGENT_REMARK_DRIVER_SUBJ +
+  AGENT_REMARK_MOD +
+  AGENT_REMARK_DRIVER_PICKUP_TAIL +
+  "|" +
+  AGENT_REMARK_BEN +
+  AGENT_REMARK_MOD +
+  "(?:安排|派(?:遣)?|叫|處理|服務|下單|訂車|建單|叫車|派車|接送)(?:" +
+  AGENT_REMARK_CURRENT_TRIP_OBJ +
+  ")?" +
+  "|(?:安排|派(?:遣)?|請|叫|通知|找|聯絡|聯繫|連絡)" +
+  AGENT_REMARK_DRIVER_SUBJ +
+  "(?:" +
+  AGENT_REMARK_MOD +
+  AGENT_REMARK_DRIVER_PICKUP_TAIL +
+  ")?)" +
+  "|" +
+  "(?:" +
+  AGENT_REMARK_SAFE_TIME_LEAD +
+  ")?(?<![讓等候待請叫給派找便])" +
+  AGENT_REMARK_DRIVER_SUBJ +
+  "(?:這邊|這裡|也|都|就)*(?:將會|將|會|稍後|待會兒?|等一?下|等會兒?|等等|馬上|立即|立刻|現在|很快|這就)" +
+  AGENT_REMARK_MOD +
+  AGENT_REMARK_DRIVER_PICKUP_TAIL +
+  ")";
+const COMPLETE_B01_AGENT_REMARK_RE = new RegExp(
+  "^" +
+    AGENT_REMARK_LEAD_OPT +
+    COMPLETE_B01_AGENT_REMARK_CORE +
+    "(?:喔|哦|呢|吧|啊|呀)?$",
+  "u",
+);
+const COMPLETE_B01_AGENT_REMARK_CONFIRM_RE = new RegExp(
+  "^" +
+    AGENT_REMARK_LEAD_OPT +
+    COMPLETE_B01_AGENT_REMARK_CORE +
+    AGENT_REMARK_CONFIRM_TAIL_OPT +
+    "$",
+  "u",
+);
 function isAgentRemarkConfirmClause(clause) {
   return (
-    AGENT_REMARK_START_RE.test(clause) &&
+    COMPLETE_B01_AGENT_REMARK_CONFIRM_RE.test(clause) &&
     !QUESTION_OR_ASK_CLAUSE_RE.test(
       clause.replace(AGENT_REMARK_CONFIRM_TAIL_RE, ""),
     )
   );
 }
-const ACK_VERB_BEFORE_STOP_RE =
-  /(?:(?:我(?:們|這邊)?|這邊|系統|剛才|剛剛|都|也|幫(?:您|你)|替(?:您|你)|為(?:您|你))*(?:已(?:經)?(?:知道|了解|瞭解|明白|收到|記下(?:來)?|記好|記住|記到|記錄|紀錄|登記|填好|填上|建好|確認)|(?:知道|了解|瞭解|明白|收到|記下(?:來)?|記好|記住|記到|記錄(?:下來|好|完)?|紀錄(?:下來|好|完)?|登記(?:好|完)?|填好|填上|建好|確認(?:好|完|過)?|有))).{0,16}(?:上車|下車|出發|接客|載客|搭車|乘車|坐車|搭乘|起點|終點|目的地|出發地|接送|上下車|起[訖迄終])/u;
-const ACK_VERB_AFTER_STOP_RE = new RegExp(
+const ACK_CLAUSE_LEAD =
+  "(?:您好|你好|好的|好|了解|明白|收到|謝謝|感謝|那|那麼)*";
+const ACK_AGENT_ACTOR = "(?:我(?:們|這邊)?|這邊|[系係]統)?";
+const ACK_AGENT_MOD_NO_ALREADY =
+  "(?:這邊|剛才|剛剛|都|也|(?:幫|為|替)(?:您|你))*";
+const ACK_AGENT_MOD = "(?:這邊|剛才|剛剛|已經|已|都|也|(?:幫|為|替)(?:您|你))*";
+const ACK_SCOPE_PREFIX =
+  "(?:(?:您|你)(?:這邊|這趟|這次|本次)?(?:的)?|(?:這趟|這次|本次)(?:叫車|搭車|乘車|坐車|搭乘)?(?:的)?)?";
+const ACK_SINGLE_PICKUP =
   "(?:" +
-    PICKUP_ROLE_NOUN +
-    "|" +
-    DROPOFF_ROLE_NOUN +
-    "|" +
-    JOINT_ROUTE_RE.source +
-    ").{0,16}(?:(?:我(?:們|這邊)?|這邊|系統|都|也|已(?:經)?|剛才|剛剛|幫(?:您|你)|替(?:您|你)|為(?:您|你))*(?:知道了?|了解了?|瞭解了?|明白了?|收到了?|記下來了?|記下了?|記好了?|記住了?|記到了?|記錄(?:下來|好|完)?了|紀錄(?:下來|好|完)?了|登記(?:好|完)?了|填好了?|填上了?|建好了?|確認(?:好|完|過)?了|已(?:經)?(?:知道|了解|瞭解|明白|收到|記下(?:來)?|記好|記住|記到|記錄|紀錄|登記|填好|填上|建好|確認|好了?)|沒問題了?|OK了?|好了))$",
+  PICKUP_ROLE_NOUN +
+  "(?:(?:這邊|這裡)?(?:(?:是|在|為|於)?" +
+  B01_PICKUP_VALUE +
+  ")?)?)";
+const ACK_SINGLE_DROPOFF =
+  "(?:" +
+  DROPOFF_ROLE_NOUN +
+  "(?:(?:這邊|這裡)?(?:(?:是|在|為|於)?" +
+  B01_DROPOFF_VALUE +
+  ")?)?)";
+const ACK_CONJ = "(?:和|與|跟|及|以及)" + ACK_SCOPE_PREFIX;
+const ACK_STOP_PHRASE =
+  "(?:" +
+  JOINT_ROUTE_RE.source +
+  "|" +
+  ACK_SINGLE_PICKUP +
+  "(?:" +
+  ACK_CONJ +
+  ACK_SINGLE_DROPOFF +
+  ")?|" +
+  ACK_SINGLE_DROPOFF +
+  "(?:" +
+  ACK_CONJ +
+  ACK_SINGLE_PICKUP +
+  ")?)";
+const ACK_VERB_AFTER_CORE =
+  "(?:知道了?|了解了?|瞭解了?|明白了?|收到了?|記下來了?|記下了?|記好了?|記住了?|記到了?|記錄(?:下來|好|完)?了|紀錄(?:下來|好|完)?了|登記(?:好|完)?了|填好了?|填上了?|建好了?|確認(?:好|完|過)?了|已(?:經)?(?:知道|了解|瞭解|明白|收到|記下(?:來)?|記好|記住|記到|記錄|紀錄|登記|填好|填上|建好|確認|好了?)|沒問題了?|OK了?|好了)";
+const ACK_AFTER_STOP_RE = new RegExp(
+  "^" +
+    ACK_CLAUSE_LEAD +
+    ACK_SCOPE_PREFIX +
+    ACK_STOP_PHRASE +
+    "(?:這邊|這裡)?" +
+    ACK_AGENT_ACTOR +
+    ACK_AGENT_MOD +
+    ACK_VERB_AFTER_CORE +
+    "(?:喔|哦|呢|吧|啊|呀)?$",
+  "u",
+);
+const ACK_BEFORE_WITH_ALREADY_RE = new RegExp(
+  "^" +
+    ACK_CLAUSE_LEAD +
+    ACK_AGENT_ACTOR +
+    ACK_AGENT_MOD_NO_ALREADY +
+    "已(?:經)?" +
+    ACK_AGENT_MOD_NO_ALREADY +
+    "(?:知道|了解|瞭解|明白|收到|記下(?:來)?|記好|記住|記到|記錄(?:下來|好|完)?|紀錄(?:下來|好|完)?|登記(?:好|完)?|填好|填上|建好|確認(?:好|完|過)?)" +
+    ACK_SCOPE_PREFIX +
+    ACK_STOP_PHRASE +
+    "(?:了|完畢|完成|OK|沒問題)?(?:喔|哦|呢|吧|啊|呀)?$",
+  "u",
+);
+const ACK_BEFORE_NO_ALREADY_STRONG_RE = new RegExp(
+  "^" +
+    ACK_CLAUSE_LEAD +
+    ACK_AGENT_ACTOR +
+    ACK_AGENT_MOD_NO_ALREADY +
+    "(?:收到|記下(?:來)?|記好|記住|記到|填好|填上|建好|確認(?:好|完|過))" +
+    ACK_SCOPE_PREFIX +
+    ACK_STOP_PHRASE +
+    "(?:了|完畢|完成|OK|沒問題)?(?:喔|哦|呢|吧|啊|呀)?$",
+  "u",
+);
+const ACK_BEFORE_NO_ALREADY_PLAIN_RE = new RegExp(
+  "^" +
+    ACK_CLAUSE_LEAD +
+    ACK_AGENT_ACTOR +
+    ACK_AGENT_MOD_NO_ALREADY +
+    "(?:知道|了解|瞭解|明白|記錄(?:下來|好|完)?|紀錄(?:下來|好|完)?|登記(?:好|完)?|確認|有)" +
+    ACK_SCOPE_PREFIX +
+    ACK_STOP_PHRASE +
+    "(?:了|完畢|完成|OK|沒問題)(?:喔|哦|呢|吧|啊|呀)?$",
   "u",
 );
 function isAcknowledgedStopClause(clause) {
@@ -824,21 +999,12 @@ function isAcknowledgedStopClause(clause) {
     /[不沒未]|還沒|無法|缺少|漏掉|忘記/u.test(clause.replace(/沒問題/gu, ""))
   )
     return false;
-  const hasStopRole =
-    PICKUP_ROLE_NOUN_RE.test(clause) ||
-    DROPOFF_ROLE_NOUN_RE.test(clause) ||
-    JOINT_ROUTE_RE.test(clause);
-  if (!hasStopRole) return false;
-  if (ACK_VERB_AFTER_STOP_RE.test(clause)) return true;
-  if (
-    ACK_VERB_BEFORE_STOP_RE.test(clause) &&
-    (/(?:了|完畢|完成|OK|沒問題)$/u.test(clause) ||
-      /(?:已(?:經)?|收到|記下(?:來)?|記好|記住|記到|填好|填上|建好|確認(?:好|完|過))/u.test(
-        clause,
-      ))
-  )
-    return true;
-  return false;
+  return (
+    ACK_AFTER_STOP_RE.test(clause) ||
+    ACK_BEFORE_WITH_ALREADY_RE.test(clause) ||
+    ACK_BEFORE_NO_ALREADY_STRONG_RE.test(clause) ||
+    ACK_BEFORE_NO_ALREADY_PLAIN_RE.test(clause)
+  );
 }
 const WH_PLACE_EXPLICIT =
   "(?:哪(?:[裡邊兒]|(?:一?[個條段處]|一)?(?:地點|位置|地址|地方|處|門牌(?:號碼)?|路段|路(?!線|程|況|口)|街|大道|行政區|地區|區域|區(?!別|分|間|隔))|(?:一?[個處])?(?:" +
@@ -866,10 +1032,6 @@ const PLACE_TOKEN_RE = new RegExp(PLACE_TOKEN_CORE, "gu");
 const PLACE_TOKEN_ANCHORED_RE = new RegExp("^" + PLACE_TOKEN_CORE, "u");
 const PLACE_TOKEN_FIRST_RE = new RegExp(PLACE_TOKEN_CORE, "u");
 const DIRECTIONAL_PRE_RE = /(?:要去|去到|去|要到|到|往)$/u;
-const B01_PICKUP_VALUE =
-  "(?:示例市?)?(?:(?:信義區)?松壽路(?:(?:20|二十)號)?|信義區)";
-const B01_DROPOFF_VALUE =
-  "(?:示例市?)?(?:(?:南港區)?(?:(?:示例)?南港軟[體件]園區(?:(?:2|二)期)?|園區街(?:(?:3|三)號)?)|南港區|南港)";
 const WH_PLACE_FRAME_LEAD_RE =
   /^(?:您好|你好|好的|好|了解|明白|收到|謝謝|感謝|那|那麼|所以|另外|還有|請問|想請問|再請問|麻煩(?:您|你)?|請(?:您|你)?|幫我|跟您|跟你|向您|向你|我(?:們|這邊)?(?:不|還沒)?知道|我(?:們|這邊)?想(?:要)?(?:知道|了解|瞭解|確認|核對|問)|提供|告知|告訴我?|說明|確認|核對|再說(?:一次)?|重說(?:一次)?|再|再次|重新|先|一下)*/u;
 const WH_PASSENGER_SUBJ =
@@ -1391,7 +1553,7 @@ function scanWhPlaceAsks(clause) {
     if (isLast && afterFollow !== "") {
       const tailNonWh = afterFollow.replace(WH_NON_WH_BRIDGE_RE, "");
       const validTail =
-        AGENT_REMARK_START_RE.test(afterFollow) ||
+        COMPLETE_B01_AGENT_REMARK_RE.test(afterFollow) ||
         (resolvedRole === "pickup" &&
           ORIGIN_DEST_CONTINUATION_RE.test(afterFollow)) ||
         PICKUP_NON_WH_HEAD_RE.test(tailNonWh) ||
@@ -1838,8 +2000,7 @@ const POLAR_LEAD = new RegExp(
 const POLAR_TAIL =
   /(?:喔|哦|呢|吧|啊|呀)?(?:(?:這樣|這|是|都)?(?:對嗎|正確嗎|沒錯嗎|沒錯吧|對不對|對吧|是嗎|是不是|是否正確)|嗎|呢|吧|對|沒錯|正確)?$/u;
 const POLAR_AGENT_REMARK_TAIL_RE = new RegExp(
-  AGENT_REMARK_BOUNDARY_RE.source +
-    "(?:安排(?:接送|派車|叫車|司機|師傅|車輛|車子)?|派(?:車|遣|司機|師傅)|叫(?:車|司機|師傅)|處理|服務|下單|訂車|建單|接送|過來|過去|前來|前往|來接|去接|接您|接你|載您|載你)?(?:(?:喔|哦|呢|吧|啊|呀)?(?:(?:這樣|這|是|都)?(?:對嗎|正確嗎|沒錯嗎|沒錯吧|對不對|對吧|是嗎|是不是|是否正確)|嗎|呢|吧))?$",
+  COMPLETE_B01_AGENT_REMARK_CORE + AGENT_REMARK_CONFIRM_TAIL_OPT + "$",
   "u",
 );
 const POLAR_PASSENGER_SUBJ_MODAL =
@@ -2417,18 +2578,20 @@ function questionBranch(text, history) {
   )) {
     if (parseZhInt(m[1]) !== 1) return "correct";
   }
+  for (const m of norm.matchAll(
+    /(?:^|[^哪這那每任0-9零〇一二兩三四五六七八九十百千廿])(\d+|[零〇一二兩三四五六七八九十百千廿]+)[台輛部](?:計程車|專車|車)/gu,
+  )) {
+    if (parseZhInt(m[1]) !== 1) return "correct";
+  }
   const hasImmediateChoice =
     /(?:現在|馬上|立即|即時).{0,6}(?:還是|或).{0,6}(?:預約|預定)|(?:預約|預定).{0,6}(?:還是|或).{0,6}(?:現在|馬上|立即|即時)/u.test(
       norm,
     );
   if (
-    /(?:明天|後天|下週|今晚)|(?:(?:預約|預定).{0,6}(?:對嗎|正確嗎|是嗎|對不對|沒錯嗎))|(?:\d+|[兩二三四五六七八九十]|十一|十二)點|(?:早上|上午|中午|下午|晚上|傍晚|凌晨)(?:1|一)點|(?:1|一)點(?:半|\d+分|[一二三四五]十分)|(?:半小時|(?:\d+|[一二兩三四五六七八九十]+)(?:分鐘|小時))後/u.test(
+    /(?:明天|明日|明早|明晚|明午|後天|後日|大後天|隔天|次日|下週|下星期|下禮拜|下個月|今晚|今早|今午|今天(?:早上|上午|中午|下午|晚上|傍晚|凌晨))|(?:\d+|[兩二三四五六七八九十]|十一|十二)點|(?:早上|上午|中午|下午|晚上|傍晚|凌晨)(?:1|一)點|(?:1|一)點(?:半|\d+分|[一二三四五]十分)|(?:半小時|(?:\d+|[一二兩三四五六七八九十]+)(?:分鐘|小時))後/u.test(
       norm,
     ) ||
-    (!hasImmediateChoice &&
-      /(?:預約|預定)(?:.{0,4}(?:哪|幾|什麼|甚麼|何時)|的?(?:日期|時間|時段|天|上車|出發|用車|叫車))/u.test(
-        norm,
-      ))
+    (!hasImmediateChoice && /(?:預約|預定)/u.test(norm))
   )
     return "correct";
 
@@ -2549,6 +2712,14 @@ function questionBranch(text, history) {
     /誰|哪一?[位名](?!子)|(?:哪一?個|什麼|甚麼)(?:的)?(?:司機|師傅|駕駛|乘客|客人|旅客|先生|小姐|女士|人(?!數))|指定(?:司機|師傅|駕駛)/u.test(
       norm,
     );
+  const hasOutOfScopeTrip =
+    /回程|返程|來回|往返|雙程|去程|(?:上一?|下一?|前一?|另一?|另外一?|別|再一?)[趟程]|(?:上一?|下一?|前一?|另一|另外一)次|上次|下次|之前那[趟次]|昨天|昨晚|前天|第[2-9二三四五六七八九十\d]+[趟程單筆台輛部]|加叫|多叫|順便(?:叫|訂|安排)|再叫一[趟台輛部]|一起(?:叫|訂|安排)|(?:另|另外|多)一?[台輛部](?:計程車|專車|車)/u.test(
+      norm,
+    );
+  const hasOutOfScopePassenger =
+    /(?:另一(?:位|名|個)|另外一(?:位|名|個)|其他(?:乘客|客人|旅客|人)|別(?:的(?:乘客|客人|旅客|人)|人)|他人|朋友|同事|家人|親戚|親友|客戶|主管|老闆|太太|老公|丈夫|妻子|伴侶|同學)/u.test(
+      norm,
+    );
   const hasDateNoHouseCue = (clause) => {
     for (const m of clause.matchAll(/幾[號日]/gu)) {
       const left = clause.slice(0, m.index);
@@ -2582,6 +2753,8 @@ function questionBranch(text, history) {
     asksSubgroupOrUnknownCount ||
     hasUnverifiedLocationModifier ||
     asksPersonIdentity ||
+    hasOutOfScopeTrip ||
+    hasOutOfScopePassenger ||
     hasDateTimeslotWithoutDep
   )
     return "pardon";
@@ -2694,7 +2867,9 @@ function questionBranch(text, history) {
       const follow = sliceFollowSegment(c.clause, m.index + m[0].length);
       if (!SAFE_BARE_DIRECTION_FOLLOW_RE.test(follow)) return false;
       const afterFollow = c.clause.slice(m.index + m[0].length + follow.length);
-      return afterFollow === "" || AGENT_REMARK_START_RE.test(afterFollow);
+      return (
+        afterFollow === "" || COMPLETE_B01_AGENT_REMARK_RE.test(afterFollow)
+      );
     });
   };
   for (const c of clauseMeta) {

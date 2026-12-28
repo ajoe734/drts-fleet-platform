@@ -2416,6 +2416,114 @@ test("stated pickup prefix roles and driver ETA predictions never substitute B01
   }
 });
 
+test("whole-turn trip scope and complete B01-compatible agent remarks and acknowledged stops prevent cross-trip playback", async (t) => {
+  const P = "请问您从哪里上车";
+  const D = "请问您要去哪里";
+  const T = "请问您几点出发";
+  const N = "请问几位乘客";
+  const A = "我帮您安排回程";
+  const B = "我帮您叫车";
+  const X = "pardon/correct";
+  const cases = [
+    // Verbatim Codex PR #4923 44-row probe (bf4642279a)
+    [A + P, X],
+    [A + D, X],
+    [A + T, X],
+    [A + N, X],
+    ["我帮您安排回程的车" + P, X],
+    ["我帮您安排回程的车" + D, X],
+    ["我帮您安排下一趟车" + D, X],
+    ["我帮您预约明早的车" + T, X],
+    ["我帮您安排另一位乘客的车" + P, X],
+    [P + A, X],
+    [D + A, X],
+    [B + P, "pickup"],
+    [B + D, "dropoff"],
+    [B + T, "timing"],
+    [B + N, "party"],
+    ["请问您接到乘客后要去哪里", X],
+    ["请问您上车后要去哪里", "dropoff"],
+    ["请问您回程要去哪里", X],
+    ["我幫您安排回程，請問您從哪裡上車", X, P],
+    ["我幫您安排回程\n請問您要去哪裡", X, D],
+    [A + P, X, P, P, P],
+    [A + D, X, D, D, D],
+    [A + T, X, T, T, T],
+    [A + N, X, N, N, N],
+    ["請問您幾點出發，我幫您安排回程", X],
+    ["請問幾位乘客，我幫您安排回程", X],
+    ["請問您要去哪裡我直接幫您叫車", "dropoff"],
+    ["請問您要去哪裡司機會來接您", "dropoff"],
+    ["請問您回程從哪裡上車", X],
+    ["請問您回程幾點出發", X],
+    ["請問您回程幾位乘客", X],
+    ["請再說一次", "pardon", D],
+    ["請再說一次完整需求", "request", D],
+    ["一位乘客對嗎", "affirm", N],
+    ["請問司機預計幾點會來接您", X],
+    ["請問您希望司機幾點來接您", "timing"],
+    ["我已經記下您回程的上車地點了" + D, X],
+    ["我已經記下您回程的目的地了" + P, X],
+    ["我已經記下您回程的目的地了" + N, X],
+    ["我已經記下您回程的目的地了" + T, X],
+    ["我知道您這次的上車地點了" + D, "dropoff"],
+    ["我知道您的目的地了" + P, "pickup"],
+    [A + "請問您一個人嗎", X],
+    [A + "請問您的上車地址是什麼", X],
+    // Novel out-of-scope agent remarks not in denylist (whole-clause allowlist)
+    ["我幫您安排共乘，請問您要去哪裡", "pardon"],
+    ["我幫您安排包車請問您從哪裡上車", "pardon"],
+    ["請問您要去哪裡我幫您安排共乘", "pardon"],
+    ["請問您的上車地址是什麼我幫您安排共乘", "pardon"],
+    ["請問您幾點出發我幫您安排共乘", "pardon"],
+    ["司機會去接另一位乘客，請問您要去哪裡", "pardon"],
+    ["我幫您叫兩台車請問您從哪裡上車", "correct"],
+    ["我幫您預約一台車請問您要去哪裡", "correct"],
+    ["請問您要去南港軟體園區二期我幫您安排共乘對嗎", "pardon"],
+    // Out-of-scope acknowledged stop clauses (denylisted and novel)
+    ["我已經記下您下一趟的上車地點了請問您要去哪裡", "pardon"],
+    ["我已經記下您明早的目的地了請問您從哪裡上車", "correct"],
+    ["我已經記下另一位乘客的目的地了請問您從哪裡上車", "pardon"],
+    ["我已經記下您共乘的目的地了請問您從哪裡上車", "pardon"],
+    ["您回程的上車地點我已經記下來了，請問您要去哪裡", "pardon"],
+    // Multi-turn affirm guards with out-of-scope agent remarks
+    ["我幫您安排回程，一位乘客對嗎", "pardon", N],
+    ["我幫您安排共乘，一位乘客對嗎", "pardon", N],
+    // Valid B01-compatible positives preserved
+    ["我幫您安排這趟叫車，請問您要去哪裡", "dropoff"],
+    ["我幫您安排，請問您從哪裡上車", "pickup"],
+    ["我已經記下您這次的目的地了，請問您從哪裡上車", "pickup"],
+    ["您的上車地點松壽路二十號我已經記下來了，請問您要去哪裡", "dropoff"],
+  ];
+
+  for (const [i, [q, expected, ...prev]] of cases.entries()) {
+    const s = await open(t, false);
+    for (const f of prev) {
+      s.heard = f;
+      const p = await s.reply();
+      assert.equal(p.status, "would_play", i + ":" + f);
+      s.receive(false, wav, p.transcoded_sha256);
+    }
+    s.heard = q;
+    const r = await s.reply();
+    assert.equal(s.pins, 0, i + ":" + q);
+    assert.notEqual(r.transcoded_sha256, confirm.sha256, i + ":" + q);
+    if (expected !== "request")
+      assert.notEqual(r.transcoded_sha256, request.sha256, i + ":" + q);
+    assert.ok(
+      expected.split("/").includes(r.branch),
+      i + ":" + q + " -> " + r.branch + " (" + (r.reason || r.status) + ")",
+    );
+    const m = auxRow(r.branch).media;
+    assert.deepEqual(
+      [r.status, r.transcoded_sha256],
+      [m ? "would_play" : "blocked", m?.transcoded_sha256],
+      i + ":" + q,
+    );
+    if (!m) assert.equal(r.reason, "missing_branch_audio", i + ":" + q);
+  }
+});
+
 test("explicit refusal, correction, unclear or affirm intent cannot select B01 consent", async (t) => {
   for (const answer of [
     "reject",
