@@ -51,6 +51,7 @@ import {
 } from "../../../tools/voice-provider-comparison/local-fake-servers.mjs";
 import {
   CostMeter,
+  GoogleSharedBudgetLedger,
   UNMETERED_RESPONSE_UPPER_BOUND_USD,
   // @ts-expect-error -- untyped harness module
 } from "../../../tools/voice-provider-comparison/pricing-and-budget.mjs";
@@ -115,10 +116,12 @@ function interceptChildSends(
   };
   const originalSpawn = prototype.spawn;
   const children: ChildProcess[] = [];
+  const environments: string[][] = [];
   prototype.spawn = function (options) {
     const result = originalSpawn.call(this, options);
     if (typeof this.send === "function") {
       children.push(this);
+      environments.push((options as { envPairs?: string[] }).envPairs ?? []);
       const originalSend = this.send as unknown as IpcSend;
       const send: IpcSend = (msg, cb) =>
         intercept(this, msg, (err) => cb?.(err)) ??
@@ -129,6 +132,12 @@ function interceptChildSends(
   };
   return {
     children,
+    /** Environment value the newest child was started with. */
+    env: (name: string) =>
+      environments
+        .at(-1)
+        ?.find((pair) => pair.startsWith(`${name}=`))
+        ?.slice(name.length + 1) ?? "",
     restore: () => {
       prototype.spawn = originalSpawn;
     },
@@ -139,16 +148,37 @@ function ipcError(code: string): Error {
   return Object.assign(new Error("injected IPC boundary failure"), { code });
 }
 
+const RESERVE_REQUEST = {
+  kind: "provider_transcription_reserve",
+  request_id: "req-1",
+  connection_id: "conn-1",
+  transcription_model: "gpt-transcribe",
+  estimated_audio_bytes: 3200,
+};
+
 /** Real compiled worker driver with loopback fakes only. */
-async function startOfflineDriver(dbOverrides: Record<string, unknown> = {}) {
+async function startOfflineDriver({
+  db = {},
+  googleLedger = null,
+}: {
+  db?: Record<string, unknown>;
+  googleLedger?: unknown;
+} = {}) {
   const audioDir = path.join(makeTempDir("drts-vpc-ipc-fail-"), "audio");
-  generateOfflineFixtureAudioPack(audioDir);
+  const manifest = generateOfflineFixtureAudioPack(audioDir);
   const fakeApi = await startLocalFakeVoiceApiServer();
   const fakeTts = await startLocalFakeTtsServer();
   const fakeProvider = await startLocalFakeProviderWsServer({
     provider: "openai_realtime",
     mode: "normal",
   });
+  const timeouts = {
+    media_ws_connect_ms: 15_000,
+    post_setup_settle_ms: 250,
+    silence_settle_ms: 100,
+    turn_reply_ms: 550,
+    hangup_settle_ms: 200,
+  };
   const flags: boolean[] = [];
   const driver = createLiveVoiceComparisonDriver({
     repoRoot: REPO_ROOT,
@@ -161,24 +191,66 @@ async function startOfflineDriver(dbOverrides: Record<string, unknown> = {}) {
         flags.push(enabled);
         fakeApi.setGlobalKillSwitch(enabled);
       },
-      ...dbOverrides,
+      ...db,
     },
     openaiSecretVersion: "2",
-    timeouts: {
-      media_ws_connect_ms: 15_000,
-      silence_settle_ms: 100,
-      turn_reply_ms: 200,
-      hangup_settle_ms: 100,
-    },
+    timeouts,
+    frameIntervalMs: 4,
+    googleLedger,
     localFakeEndpoints: {
       openai_realtime: fakeProvider.wsUrl,
       ttsUrl: fakeTts.url,
     },
   });
+  const { initialDbStateSha256 } = await fakeApi.resetDbState();
   return {
     driver,
     flags,
+    providerStats: () => fakeProvider.getStats(),
     connectionsOpened: () => fakeProvider.getStats().connectionsOpened,
+    /** One driver call without a meter. */
+    runCall: (callId: string, extra: Record<string, unknown> = {}) =>
+      driver.runCallGroup({
+        ...OPENAI_ENTRY,
+        callGroup: CALL_GROUPS.find(
+          (group: { call_id: string }) => group.call_id === callId,
+        ),
+        hangupSignal: new AbortController().signal,
+        recordUsage: () => ({ ok: true }),
+        recordProviderObservation: () => ({
+          ok: true,
+          connection_id: undefined,
+        }),
+        ...extra,
+      }),
+    /** The production runner with a real meter. */
+    runMetered: (costMeter: unknown, maxCalls = 1) =>
+      runComparisonForProvider({
+        ...OPENAI_ENTRY,
+        condition: buildSameConditionDescriptor({
+          candidateSha: resolveRepoCandidateSha(REPO_ROOT),
+          audioPackSha256: manifest.audio_pack_sha256,
+          initialDbStateSha256,
+          timeouts,
+        }),
+        authorization: {
+          mode: "live",
+          executePaid: true,
+          userConsentRecorded: true,
+          openaiKeyVerifiedFree: true,
+          approvedCapsUsd: { openai_realtime: 5, gemini_live: 2 },
+          approvedMaxCallsPerProvider: maxCalls,
+          providers: ["openai_realtime"],
+          openaiModelId: OPENAI_ENTRY.modelId,
+          openaiSecretVersion: "2",
+          ledgerLoaded: true,
+          executionStage: maxCalls === 1 ? "openai-trial" : "full",
+          openaiTrialVerified: maxCalls > 1,
+        },
+        costMeter,
+        callDriver: driver,
+        resetDbState: () => fakeApi.resetDbState(),
+      }),
     closeFakes: async () => {
       await fakeProvider.close();
       await fakeTts.close();
@@ -568,32 +640,81 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
     }
   });
 
-  it("S7 restores the previous admission flag even if unblock and shutdown IPC both fail", async () => {
-    const hook = interceptChildSends((_child, msg, cb) => {
-      const isUnblock =
-        msg.kind === "set_provider_egress_blocked" && msg.blocked === false;
-      if (!isUnblock && msg.reason !== "runtime_shutdown") return undefined;
-      process.nextTick(cb, ipcError("EACCES"));
-      return false;
-    });
-    const offline = await startOfflineDriver();
-    try {
-      await offline.driver.prepareRuntime(OPENAI_ENTRY);
-      const error = await offline.driver
-        .runS7KillSwitch(OPENAI_ENTRY)
-        .catch((err: unknown) => err);
-      expect(error).toBeInstanceOf(AggregateError);
-      expect((error as AggregateError).errors.map(String)).toEqual([
-        "Error: s7_cleanup_failed",
-        "Error: injected IPC boundary failure",
-        "Error: injected IPC boundary failure",
-      ]);
-      expect(offline.flags).toEqual([true, false]);
-      expect(offline.connectionsOpened()).toBe(0);
-    } finally {
-      hook.restore();
-      await offline.driver.close();
-      await offline.closeFakes();
+  it("S7 fails, stops the worker and restores the admission flag when its egress guard cannot be trusted", async () => {
+    const cleanupFailed = "s7_cleanup_failed";
+    const injected = "injected IPC boundary failure";
+    for (const { mode, errors } of [
+      { mode: "send_fails", errors: [cleanupFailed, injected, injected] },
+      {
+        mode: "still_blocked",
+        errors: [cleanupFailed, "s7_egress_unblock_not_acknowledged"],
+      },
+      {
+        mode: "no_ack",
+        errors: [cleanupFailed, "s7_egress_unblock_ack_timeout"],
+      },
+      {
+        mode: "live_worker_disconnected",
+        errors: [cleanupFailed, "s7_worker_ipc_lost_before_egress_unblock"],
+      },
+      // The attempt counter of the guard is gone, so S7 proves nothing.
+      {
+        mode: "disconnected_during_check",
+        errors: ["comparison_worker_metering_lost"],
+      },
+    ]) {
+      const hook = interceptChildSends((child, msg, cb) => {
+        const egress = msg.kind === "set_provider_egress_blocked";
+        const unblock = egress && msg.blocked === false;
+        if (mode === "send_fails") {
+          if (!unblock && msg.reason !== "runtime_shutdown") return undefined;
+          process.nextTick(cb, ipcError("EACCES"));
+          return false;
+        }
+        if (mode === "disconnected_during_check") {
+          if (egress && !unblock) {
+            child.on("message", (ack: { kind?: string }) => {
+              if (ack.kind === "provider_egress_block_ack") child.disconnect();
+            });
+          }
+          return undefined;
+        }
+        if (!unblock) return undefined;
+        process.nextTick(() => {
+          cb(null);
+          if (mode === "still_blocked") {
+            child.emit("message", {
+              kind: "provider_egress_block_ack",
+              blocked: true,
+            });
+          }
+          if (mode === "live_worker_disconnected") child.disconnect();
+        });
+        return true;
+      });
+      const offline = await startOfflineDriver();
+      try {
+        await offline.driver.prepareRuntime(OPENAI_ENTRY);
+        const worker = hook.children.at(-1)!;
+        const exited = new Promise((resolve) => worker.once("exit", resolve));
+        const error = await offline.driver
+          .runS7KillSwitch(OPENAI_ENTRY)
+          .catch((err: unknown) => err);
+        expect(error, mode).toBeInstanceOf(Error);
+        expect(
+          ((error as AggregateError).errors ?? [error]).map(
+            (err: Error) => err.message,
+          ),
+          mode,
+        ).toEqual(errors);
+        await exited;
+        expect(offline.flags, mode).toEqual([true, false]);
+        expect(offline.connectionsOpened(), mode).toBe(0);
+      } finally {
+        hook.restore();
+        await offline.driver.close().catch(() => {});
+        await offline.closeFakes();
+      }
     }
   }, 60_000);
 
@@ -629,14 +750,6 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
   }, 60_000);
 
   it("driver keeps an unexpected reservation reply error visible behind a call error and dials nothing after it", async () => {
-    const reserve = {
-      kind: "provider_transcription_reserve",
-      request_id: "req-1",
-      connection_id: "conn-1",
-      provider: "openai_realtime",
-      model: "gpt-transcribe",
-      audio_bytes: 3200,
-    };
     let replies = 0;
     const hook = interceptChildSends((_child, msg, cb) => {
       if (msg.kind !== "provider_transcription_reserve_decision") {
@@ -647,20 +760,15 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
       return false;
     });
     const offline = await startOfflineDriver({
-      // First step of the call: the child asks for a reservation, then it fails.
-      getOrdersSnapshot: () => {
-        hook.children.at(-1)?.emit("message", reserve);
-        throw new Error("orders_snapshot_failed");
+      db: {
+        // First step of the call: the child asks for a reservation, then it fails.
+        getOrdersSnapshot: () => {
+          hook.children.at(-1)?.emit("message", RESERVE_REQUEST);
+          throw new Error("orders_snapshot_failed");
+        },
       },
     });
-    const runCall = () =>
-      offline.driver.runCallGroup({
-        ...OPENAI_ENTRY,
-        callGroup: CALL_GROUPS[0],
-        hangupSignal: new AbortController().signal,
-        recordUsage: () => ({ ok: true }),
-        recordProviderObservation: () => ({ ok: true }),
-      });
+    const runCall = () => offline.runCall("CALL_1_S1_S2");
     try {
       await offline.driver.prepareRuntime(OPENAI_ENTRY);
       const error = await runCall().catch((err: unknown) => err);
@@ -690,109 +798,393 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
     }
   }, 60_000);
 
-  it("reservation reply callback errors are reported without crashing or bypassing meter settlement", async () => {
-    const meter = new CostMeter({
-      provider: "openai_realtime",
-      modelId: "gpt-realtime-2.1",
-      capUsd: 5,
-      maxCallDurationMs: 30_000,
-      nextCallUpperBoundUsd: 0.2,
-    });
-    let deliveries: PromiseSettledResult<unknown>[] = [];
-    const pending: Promise<unknown>[] = [];
-    const callId = "CALL_1_S1_S2";
-    expect(meter.beginCall(callId).ok).toBe(true);
-    meter.recordUsageEvent(callId, {
-      input_tokens: 90,
-      output_tokens: 10,
-      total_tokens: 100,
-    });
-    const worker = {
-      connected: true,
-      exitCode: null,
-      signalCode: null,
-      send(_msg: unknown, cb: (err: Error) => void) {
-        process.nextTick(() =>
-          cb(
-            Object.assign(new Error("injected IPC boundary failure"), {
-              code: "EACCES",
-            }),
-          ),
-        );
-        return false;
-      },
-    };
-    try {
-      const recordObservation = (obs: Record<string, unknown>) =>
-        meter.recordProviderObservation(callId, obs);
-      handleWorkerUsageIpcMessage(
-        worker,
-        {
-          kind: "provider_connection_open",
-          connection_id: "conn-1",
-          provider: "openai_realtime",
-        },
-        { activeCallId: callId, recordObservation },
+  it("every reservation reply failure settles the call first and then fails the process", async () => {
+    const moduleHref = (name: string) =>
+      JSON.stringify(
+        pathToFileURL(
+          path.join(REPO_ROOT, "tools/voice-provider-comparison", name),
+        ).href,
       );
-      handleWorkerUsageIpcMessage(
-        worker,
-        {
-          kind: "provider_transcription_reserve",
-          request_id: "req-1",
-          connection_id: "conn-1",
-          provider: "openai_realtime",
-          model: "gpt-transcribe",
-          audio_bytes: 3200,
-        },
-        {
-          activeCallId: callId,
-          recordObservation,
-          onIpcSend: (p: Promise<unknown>) => pending.push(p),
-        },
-      );
-      deliveries = await Promise.allSettled(pending);
-    } finally {
-      meter.endCall(callId, { connectedToProvider: true });
-    }
-    expect(deliveries).toEqual([
-      {
-        status: "rejected",
-        reason: expect.objectContaining({ code: "EACCES" }),
-      },
-    ]);
-    expect(meter.activeCall).toBeNull();
-    expect(meter.spentUsd).toBeGreaterThan(0);
-  });
-
-  it("a reservation reply error without an owner ends the process visibly for approved and refused replies", async () => {
-    const driverHref = pathToFileURL(
-      path.join(REPO_ROOT, "tools/voice-provider-comparison/live-driver.mjs"),
-    ).href;
-    const run = (approved: boolean, code: string | null) => {
+    const run = ({
+      owner,
+      approved,
+      code,
+    }: {
+      owner: boolean;
+      approved: boolean;
+      code: string | null;
+    }) => {
       const script = `
-        const { handleWorkerUsageIpcMessage } = await import(${JSON.stringify(driverHref)});
+        const { handleWorkerUsageIpcMessage } = await import(${moduleHref("live-driver.mjs")});
+        const { CostMeter } = await import(${moduleHref("pricing-and-budget.mjs")});
+        const replies = [];
         const worker = { connected: true, exitCode: null, signalCode: null,
           send(msg, cb) {
-            console.log("reply ok=" + msg.ok);
+            replies.push(msg.ok);
             process.nextTick(cb, ${code ? `Object.assign(new Error("injected"), { code: "${code}" })` : "null"});
           } };
+        const meter = new CostMeter({ provider: "openai_realtime",
+          modelId: "gpt-realtime-2.1", capUsd: 5,
+          priorSpentUsd: ${approved ? 0 : 4.52}, nextCallUpperBoundUsd: 0.2 });
+        const callId = "CALL_1_S1_S2";
+        if (!meter.beginCall(callId).ok) throw new Error("begin_failed");
+        meter.recordUsageEvent(callId, { input_tokens: 90, output_tokens: 10, total_tokens: 100 });
+        const errors = [];
+        const options = { activeCallId: callId,
+          recordObservation: (obs) => meter.recordProviderObservation(callId, obs),
+          ${owner ? "onIpcSend: (delivery) => { delivery.catch((err) => errors.push(err)); }," : ""} };
         handleWorkerUsageIpcMessage(worker,
-          { kind: "provider_transcription_reserve", request_id: "r", connection_id: "c" },
-          { activeCallId: "CALL", recordObservation: () => ({ ok: ${approved}, reason: null }) });
+          { kind: "provider_connection_open", connection_id: "conn-1" }, options);
+        try {
+          handleWorkerUsageIpcMessage(worker, ${JSON.stringify(RESERVE_REQUEST)}, options);
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        } finally {
+          meter.endCall(callId, { connectedToProvider: true });
+          console.log(JSON.stringify({ replies, active: meter.activeCall,
+            stopped: meter.stopped, reason: meter.stopReason }));
+        }
+        if (errors.length > 0) throw errors[0];
       `;
-      return spawnSync(
+      const result = spawnSync(
         process.execPath,
         ["--input-type=module", "-e", script],
         { env: {}, encoding: "utf8", timeout: 20_000 },
       );
+      return {
+        status: result.status,
+        stderr: result.stderr,
+        settled: JSON.parse(result.stdout || "null"),
+      };
     };
-    for (const approved of [true, false]) {
-      const delivered = run(approved, null);
-      expect(delivered.status, delivered.stderr).toBe(0);
-      const failed = run(approved, "EACCES");
-      expect(failed.stdout).toContain(`reply ok=${approved}`);
-      expect(failed.status).toBe(1);
-      expect(failed.stderr).toContain("EACCES");
+    const inFlight = "unreconciled_in_flight_transcription";
+    for (const { reason, error, replies, ...input } of [
+      // Refused before anything is reserved or sent.
+      {
+        owner: false,
+        approved: true,
+        code: "EACCES",
+        replies: [],
+        reason: "unmetered_provider_connection",
+        error: "comparison_ipc_reserve_reply_owner_required",
+      },
+      {
+        owner: true,
+        approved: true,
+        code: "EACCES",
+        replies: [true],
+        reason: inFlight,
+        error: "EACCES",
+      },
+      {
+        owner: true,
+        approved: false,
+        code: "EACCES",
+        replies: [false],
+        reason: "budget_exhausted_before_transcription",
+        error: "EACCES",
+      },
+      {
+        owner: true,
+        approved: true,
+        code: null,
+        replies: [true],
+        reason: inFlight,
+        error: null,
+      },
+    ]) {
+      const { status, stderr, settled } = run(input);
+      expect({ input, settled }, stderr).toEqual({
+        input,
+        settled: { replies, active: null, stopped: true, reason },
+      });
+      expect(status, stderr).toBe(error ? 1 : 0);
+      if (error) expect(stderr).toContain(error);
+    }
+  }, 60_000);
+
+  it("a call that loses its usage channel is aborted, settled as interrupted and never followed by another call", async () => {
+    for (const { lose, maxCalls } of [
+      { lose: false, maxCalls: 1 },
+      { lose: true, maxCalls: 1 },
+      { lose: true, maxCalls: 2 },
+    ]) {
+      const label = `lose=${lose} maxCalls=${maxCalls}`;
+      const ledgerPath = path.join(
+        makeTempDir("drts-vpc-lost-"),
+        "ledger.json",
+      );
+      initLedgerFile(ledgerPath, { openaiCapUsd: 5, googleCapUsd: 2 });
+      const handle = createPersistentLedgerHandle(ledgerPath);
+      const hook = interceptChildSends(() => undefined);
+      const offline = await startOfflineDriver();
+      try {
+        await offline.driver.prepareRuntime(OPENAI_ENTRY);
+        const worker = hook.children.at(-1)!;
+        let responsesAtLoss = 0;
+        worker.on("message", (msg: { kind?: string }) => {
+          if (!lose || msg.kind !== "provider_usage" || !worker.connected) {
+            return;
+          }
+          // Only the channel closes. The worker process keeps running.
+          expect([worker.exitCode, worker.signalCode]).toEqual([null, null]);
+          responsesAtLoss = offline.providerStats().responsesSent;
+          worker.disconnect();
+        });
+        const report = await offline.runMetered(
+          handle.createProviderCostMeter({
+            ...OPENAI_ENTRY,
+            maxCallDurationMs: 15_000,
+            maxCalls,
+            openaiSecretVersion: "2",
+          }),
+          maxCalls,
+        );
+        const openai = handle.getState().openai_realtime;
+        const [call] = report.cost_ledger.calls;
+        const verify = () =>
+          recordOpenAiTrialVerification(ledgerPath, { verifiedBy: "offline" });
+        expect(openai.unsettled_reserved_usd, label).toBe(0);
+        if (!lose) {
+          expect(call.usage_status).toBe("reported");
+          expect(call.usage_event_count).toBeGreaterThan(1);
+          expect(openai.trial_call.completed).toBe(true);
+          expect(verify).not.toThrow();
+          await offline.driver.close();
+          continue;
+        }
+        expect(
+          {
+            workerSignal: worker.signalCode,
+            workers: hook.children.length,
+            callsDialed: openai.calls_dialed,
+            usageStatus: call.usage_status,
+            usageEvents: call.usage_event_count,
+            hungUpReason: call.hung_up_reason,
+            stopReason: report.hard_stop_reason,
+            globalStop: handle.getState().global_hard_stop.reason,
+            trialCompleted: openai.trial_call.completed,
+          },
+          label,
+        ).toEqual({
+          workerSignal: "SIGKILL",
+          workers: 1,
+          callsDialed: 1,
+          usageStatus: "interrupted_unreconciled",
+          usageEvents: 1,
+          hungUpReason: "comparison_worker_metering_lost",
+          stopReason: "unreconciled_interrupted_call",
+          globalStop: "unreconciled_interrupted_call",
+          trialCompleted: false,
+        });
+        // The unknown part of the call is charged at its upper bound.
+        expect(call.upper_bound_charged_usd).toBeGreaterThan(0);
+        expect(openai.spent_usd).toBe(call.cost_usd);
+        expect(verify).toThrow(/unreconciled_interrupted_call/);
+
+        const stats = offline.providerStats();
+        expect(stats.connectionsOpened, label).toBe(1);
+        expect(stats.responsesSent).toBeLessThanOrEqual(responsesAtLoss + 1);
+        await expect(
+          offline.driver.prepareRuntime(OPENAI_ENTRY),
+        ).rejects.toThrow("comparison_worker_metering_lost");
+        await expect(offline.driver.close()).rejects.toThrow(
+          "comparison_worker_metering_lost",
+        );
+        expect(hook.children).toHaveLength(1);
+      } finally {
+        hook.restore();
+        await offline.driver.close().catch(() => {});
+        await offline.closeFakes();
+      }
+    }
+  }, 60_000);
+
+  it("the usage channel counts as lost at any point of a call, but not between calls", async () => {
+    for (const mode of ["at_reservation", "at_call_end", "idle"] as const) {
+      let snapshots = 0;
+      const hook = interceptChildSends(() => undefined);
+      const offline = await startOfflineDriver({
+        db: {
+          getOrdersSnapshot: () => {
+            snapshots += 1;
+            const worker = hook.children.at(-1)!;
+            if (mode === "at_reservation" && snapshots === 1) {
+              worker.disconnect();
+              // Already received, but its reply can no longer be delivered.
+              worker.emit("message", RESERVE_REQUEST);
+            }
+            // Last step of the call, before the disconnect event is emitted.
+            if (mode === "at_call_end" && snapshots === 2) worker.disconnect();
+            return [];
+          },
+        },
+      });
+      try {
+        await offline.driver.prepareRuntime(OPENAI_ENTRY);
+        const [first] = hook.children;
+        if (mode === "idle") {
+          await offline.driver.prepareRuntime(OPENAI_ENTRY);
+          expect(hook.children).toHaveLength(1);
+          first!.disconnect();
+          await offline.runCall("CALL_4_S5");
+          expect(hook.children).toHaveLength(2);
+          expect(first!.exitCode ?? first!.signalCode).not.toBeNull();
+          await offline.driver.close();
+        } else {
+          await expect(offline.runCall("CALL_4_S5"), mode).rejects.toThrow(
+            /^comparison_worker_metering_lost$/,
+          );
+          expect(first!.signalCode, mode).toBe("SIGKILL");
+          expect(offline.connectionsOpened(), mode).toBe(
+            mode === "at_reservation" ? 0 : 1,
+          );
+          await expect(offline.runCall("CALL_4_S5"), mode).rejects.toThrow(
+            "comparison_worker_metering_lost",
+          );
+          expect(hook.children, mode).toHaveLength(1);
+        }
+      } finally {
+        hook.restore();
+        await offline.driver.close().catch(() => {});
+        await offline.closeFakes();
+      }
+    }
+  }, 60_000);
+
+  it("one Google budget stop closes the provider connections once, with or without a meter callback", async () => {
+    const stopReason = "google_budget_cap_exceeded_before_tts";
+    for (const mode of [
+      "delivered",
+      "send_fails",
+      "channel_lost",
+      "no_meter",
+    ] as const) {
+      const sent: unknown[] = [];
+      let receipts = 0;
+      let ttsStatus: Promise<number> | null = null;
+      const hook = interceptChildSends((child, msg, cb) => {
+        if (
+          msg.kind !== "force_close_provider_connections" ||
+          msg.reason === "runtime_shutdown"
+        ) {
+          return undefined;
+        }
+        sent.push(msg.reason);
+        if (mode === "channel_lost") process.nextTick(() => child.disconnect());
+        if (mode !== "send_fails") return undefined;
+        process.nextTick(cb, ipcError("EACCES"));
+        return false;
+      });
+      const googleLedger = new GoogleSharedBudgetLedger({
+        capUsd: 2,
+        priorTtsSpentUsd: 1.999999,
+      });
+      const offline = await startOfflineDriver({ googleLedger });
+      try {
+        await offline.driver.prepareRuntime(OPENAI_ENTRY);
+        const worker = hook.children.at(-1)!;
+        worker.on("message", (msg: { kind?: string }) => {
+          if (msg.kind === "provider_connections_force_closed") receipts += 1;
+          if (msg.kind !== "provider_usage") return;
+          ttsStatus ??= fetch(hook.env("VOICE_CONFIRMATION_TTS_URL"), {
+            method: "POST",
+            body: JSON.stringify({ input: { text: "x".repeat(40) } }),
+          }).then(
+            (res) => res.status,
+            () => 0,
+          );
+        });
+        if (mode === "no_meter") {
+          await offline.runCall("CALL_4_S5", {
+            recordProviderObservation: null,
+          });
+          expect(googleLedger.stopReason).toBe(stopReason);
+        } else {
+          const meter = new CostMeter({
+            ...OPENAI_ENTRY,
+            capUsd: 5,
+            maxCallDurationMs: 15_000,
+            nextCallUpperBoundUsd: 0.2,
+            googleLedger,
+          });
+          const outcome = await offline.runMetered(meter).then(
+            (report: { hard_stop_reason: string }) => report.hard_stop_reason,
+            (err: Error) => err.message,
+          );
+          expect(outcome, mode).toBe(
+            mode === "send_fails"
+              ? "injected IPC boundary failure"
+              : stopReason,
+          );
+          expect(meter.activeCall, mode).toBeNull();
+          // Losing the channel later must not replace the first stop reason.
+          expect(meter.stopReason, mode).toBe(stopReason);
+        }
+        if (mode !== "channel_lost") expect(await ttsStatus, mode).toBe(429);
+        // Runtime shutdown sends a separate message with its own receipt.
+        const receiptsBeforeClose = receipts;
+        const closed = await offline.driver.close().then(
+          () => null,
+          (err: Error) => err.message,
+        );
+        expect({ mode, sent, receiptsBeforeClose, closed }).toEqual({
+          mode,
+          sent: [stopReason],
+          receiptsBeforeClose:
+            mode === "delivered" || mode === "no_meter" ? 1 : 0,
+          closed: {
+            delivered: null,
+            no_meter: null,
+            send_fails: "injected IPC boundary failure",
+            channel_lost: "comparison_worker_metering_lost",
+          }[mode],
+        });
+        expect(offline.connectionsOpened(), mode).toBe(1);
+      } finally {
+        hook.restore();
+        await offline.driver.close().catch(() => {});
+        await offline.closeFakes();
+      }
+    }
+  }, 60_000);
+
+  it("a hard stop still follows a soft response limit, and each call can be stopped again", async () => {
+    const sent: unknown[] = [];
+    const hook = interceptChildSends((_child, msg) => {
+      if (msg.kind === "force_close_provider_connections") {
+        sent.push(msg.reason);
+      }
+      return undefined;
+    });
+    const soft = "max_responses_per_call_reached";
+    const offline = await startOfflineDriver({
+      db: {
+        getOrdersSnapshot: () => {
+          void offline.driver.forceHangup("CALL_4_S5", "third_stop");
+          return [];
+        },
+      },
+    });
+    try {
+      await offline.driver.prepareRuntime(OPENAI_ENTRY);
+      for (const reason of [soft, soft, "first_hard", "second_hard", soft]) {
+        await offline.driver.forceHangup("CALL_1_S1_S2", reason);
+      }
+      expect(sent).toEqual([soft, "first_hard"]);
+      await offline.runCall("CALL_4_S5");
+      expect(sent).toEqual([soft, "first_hard", "third_stop"]);
+      // A call that is stopped before it starts is never dialed.
+      const connections = offline.connectionsOpened();
+      await expect(
+        offline.runCall("CALL_4_S5", {
+          hangupSignal: AbortSignal.abort(new Error("stopped_before_dial")),
+        }),
+      ).rejects.toThrow("stopped_before_dial");
+      expect(offline.connectionsOpened()).toBe(connections);
+    } finally {
+      hook.restore();
+      await offline.driver.close();
+      await offline.closeFakes();
     }
   }, 60_000);
 
@@ -2227,11 +2619,12 @@ FakeSocket.instances = [];
         const exitCode = await new Promise<number | null>((resolve) => {
           child?.once("exit", (code) => resolve(code));
         });
-        expect(exitCode).toBe(0);
         await Promise.all(pendingSends);
+        // Settle before any check, so a failed reply cannot leave the call open.
+        const endRes = meter.endCall(callId, { connectedToProvider: true });
+        expect(exitCode).toBe(0);
         expect(sendErrors).toEqual([]);
 
-        const endRes = meter.endCall(callId, { connectedToProvider: true });
         const ledgerState = handle.getState();
         let verifyError: string | null = null;
         try {
