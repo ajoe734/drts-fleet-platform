@@ -11596,13 +11596,14 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
 
     def test_merged_pr_mixed_links_require_each_job_from_the_correct_attempt(self) -> None:
         prefix = f"repos/{self.REPO}/actions"
-        for linked in ((0,), (1,)):
+        for linked in ((0,), (1,), (0, 1)):
             with self.subTest(linked=linked, valid=True):
                 obs, runs, replies = self._approved_merged_inputs(linked=linked)
                 self._assert_merged_receipt(obs, runs, replies, accepted=True)
-        for problem in ("foreign repo", "shared job", "run only", "swapped jobs", "wrong attempt", "missing job"):
-            with self.subTest(problem=problem):
-                obs, runs, replies = self._approved_merged_inputs(linked=(0,))
+        problems = ("foreign repo", "shared job", "run only", "swapped jobs", "wrong attempt", "missing job")
+        for linked, problem in itertools.product(((0,), (0, 1)), problems):
+            with self.subTest(linked=linked, problem=problem):
+                obs, runs, replies = self._approved_merged_inputs(linked=linked)
                 trailers, mirror = obs["statusCheckRollup"][:2]
                 jobs = replies[f"{prefix}/runs/9201/attempts/1/jobs?per_page=100"][0]
                 if problem == "foreign repo":
@@ -11619,11 +11620,21 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
                     jobs["jobs"].pop(0)
                     jobs["total_count"] -= 1
                 self._assert_merged_receipt(obs, runs, replies, accepted=False)
+                message = self.harness.read_task(self.TASK)["next"]
+                self.assertIn("Commit trailers (.github/workflows/ci.yml)", message)
+                self.assertNotIn("Smoke acceptance", message)
+
+        # Even consistent URLs cannot bind one repository job ID to two runs.
+        obs, runs, replies = self._approved_merged_inputs(linked=(1,))
+        job = replies[f"{prefix}/runs/9202/attempts/1/jobs?per_page=100"][0]["jobs"][0]
+        job.update(id=2001, html_url=f"{runs[1]['html_url']}/job/2001")
+        obs["statusCheckRollup"][3]["detailsUrl"] = job["html_url"]
+        self._assert_merged_receipt(obs, runs, replies, accepted=False)
 
     def test_merged_pr_checks_run_job_and_rollup_times_before_merge(self) -> None:
         late = "2026-12-26T17:49:00Z"
         for problem in ("both late", "job late", "rollup late", "gate late", "reversed", "before attempt",
-                        "after run", "inconsistent", "late retry"):
+                        "after run", "inconsistent", "created after completion", "late retry"):
             with self.subTest(problem=problem):
                 retry = problem == "late retry"
                 obs, runs, replies = self._approved_merged_inputs(linked=(0,) if retry else (), ci_attempt=2 if retry else 1)
@@ -11643,6 +11654,8 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
                     job["completed_at"] = check["completedAt"] = "2026-12-26T17:41:00Z"
                 if problem == "inconsistent":
                     job["completed_at"] = "2026-12-26T17:38:00Z"
+                if problem == "created after completion":
+                    job["created_at"] = late
                 if retry:
                     runs[0].update(run_started_at="2026-12-26T17:47:00Z", updated_at=late)
                 self._assert_merged_receipt(obs, runs, replies, accepted=False)
@@ -11795,6 +11808,7 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
             ("PR_NUMBER: 7001", "PR_NUMBER: 7002"), ("head " + self.SHA1, "head " + self.SHA2),
             ("PR_HEAD_REF: " + self.BRANCH, "PR_HEAD_REF: dev"), ("PR_HEAD_REPO: example/repo", "PR_HEAD_REPO: fork/repo"),
             ("BASE_REF: dev", "BASE_REF: main"), ("RUN_ATTEMPT: 1", "RUN_ATTEMPT: 2"),
+            ("PR_UPDATED_AT:", "MISSING_UPDATED_AT:"), ("GITHUB_SHA:", "MISSING_SHA:"),
             ("RUN_ID: 9201", "RUN_ID: 9101"), ("PR_DRAFT: false", "PR_DRAFT: true"),
             ("ready_for_review", "synchronize"), ("ci.yml", "ci-integ.yml"),
             ("Same-SHA approval verified", "Unapproved"),
@@ -11822,6 +11836,8 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
             run["pull_requests"] = [link]
             self.harness.queue_api(*self.harness.attempt_jobs(obs, run))
         self.assertEqual(github_bus.candidate_ci_status(obs, merged_pr_repo=self.REPO)[0], "success")
+        # State normalization must agree with the reconciliation write path.
+        self.assertEqual(github_bus.candidate_ci_status({**obs, "state": "merged"})[0], "running")
         for side, field, value in (("head", "sha", self.SHA2), ("head", "ref", "other"), ("base", "ref", "main")):
             with self.subTest(side=side, field=field):
                 bad = copy.deepcopy(link)

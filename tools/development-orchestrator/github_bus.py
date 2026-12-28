@@ -12,7 +12,7 @@ import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from common import parse_iso_utc as _parse_iso
-from typing import Any
+from typing import Any, NamedTuple
 
 from common import (
     ROOT,
@@ -905,8 +905,8 @@ def _excluded_pre_trigger_run_ids(
     entry = (bus_state.get("tasks") or {}).get(str(task.get("id"))) or {}
     pr_number = observation.get("number")
     head_sha = str(observation.get("headRefOid") or "").strip()
-    excluded = set()
-    if observation.get("state") == "MERGED" and observation.get("baseRefName") == "dev":
+    excluded: set[int] = set()
+    if str(observation.get("state") or "").upper() == "MERGED" and observation.get("baseRefName") == "dev":
         excluded = _pre_approval_run_ids_for(entry, pr_number, head_sha)
     trigger = entry.get("full_ci_trigger")
     if (
@@ -3164,7 +3164,12 @@ def _requires_dev_mandatory_checks(config: dict[str, Any] | None, observation: d
     return isinstance(raw, str) and raw.strip() == "dev"
 
 
-def _verified_ready_event(log: str, expected: dict[str, str]) -> tuple[datetime, str] | None:
+class _ReadyEvent(NamedTuple):
+    updated_at: datetime
+    test_merge_sha: str
+
+
+def _verified_ready_event(log: str, expected: dict[str, str]) -> _ReadyEvent | None:
     """Read the ready event time and test merge SHA only from the verified first gate."""
     # Both dev workflows run their approval gate first. Never search later
     # output (which can include arbitrary text from the candidate's tests).
@@ -3200,13 +3205,13 @@ def _verified_ready_event(log: str, expected: dict[str, str]) -> tuple[datetime,
         f"Same-SHA approval verified for PR #{expected['PR_NUMBER']} head {expected['PR_HEAD_SHA']}: running full CI."
     ):
         return None
-    return ready_at, test_merge_sha
+    return _ReadyEvent(ready_at, test_merge_sha)
 
 
 def _merged_run_pr_checks(
     repo: str, observation: dict[str, Any], run: dict[str, Any], gate: str | None,
     checks: dict[str, dict[str, Any]],
-) -> tuple[dict[str, int], tuple[datetime, str] | None]:
+) -> tuple[dict[str, int], _ReadyEvent | None]:
     """Bind each rollup job to this attempt. A PR link alone does not identify its jobs."""
     rid, attempt = run["id"], run.get("run_attempt")
     created, started, finished, error = _validate_run_timestamps(run)
@@ -3228,17 +3233,25 @@ def _merged_run_pr_checks(
         _, jobs, error = _validate_attempt_jobs_payload(payload)
         if error or not jobs:
             return {}, None
-        verified = {}
+        seen: set[str] = set()
+        verified: dict[str, int] = {}
         for job in jobs:
             name = job.get("name")
-            if not isinstance(name, str) or name in verified or name in ALL_DRAFT_CHECK_NAMES:
+            if not isinstance(name, str) or name in seen or name in ALL_DRAFT_CHECK_NAMES:
                 return {}, None
             if name not in checks:
                 continue
+            seen.add(name)
             check = checks[name]
             url = f"{run_url}/job/{job['id']}"
             job_start = _parse_iso_utc(job.get("started_at"))
             job_end = _parse_iso_utc(job.get("completed_at"))
+            if not job_start or not job_end or not (started or created) <= job_start <= job_end <= finished:
+                continue
+            if job.get("created_at") is not None:
+                job_created = _parse_iso_utc(job["created_at"])
+                if not job_created or not created <= job_created <= job_start:
+                    continue
             if (
                 type(job.get("run_id")) is not int or job["run_id"] != rid
                 or type(job.get("run_attempt")) is not int or job["run_attempt"] != attempt
@@ -3247,11 +3260,10 @@ def _merged_run_pr_checks(
                 or check.get("__typename") != "CheckRun"
                 or job.get("html_url") != url or check.get("detailsUrl") != url
                 or job.get("status") != "completed" or job.get("conclusion") != "success"
-                or not job_start or not job_end or not (started or created) <= job_start <= job_end <= finished
                 or _parse_iso_utc(check.get("startedAt")) != job_start
                 or _parse_iso_utc(check.get("completedAt")) != job_end
             ):
-                return {}, None
+                continue
             verified[name] = job["id"]
         if not gate:
             return verified, None
@@ -3270,7 +3282,7 @@ def _merged_run_pr_checks(
         "REPO": repo, "RUN_ID": str(rid), "RUN_ATTEMPT": str(attempt), "CURRENT_WORKFLOW_PATH": run["path"],
     }
     event = _verified_ready_event(log.stdout, expected)
-    if event is None or event[0] > created:
+    if event is None or event.updated_at > created:
         return {}, None
     return verified, event
 
@@ -3305,7 +3317,7 @@ def _missing_mandatory_dev_checks(
     pr_number = observation.get("number")
     head_sha = observation.get("headRefOid")
     target_branch = observation.get("headRefName")
-    merged = observation.get("state") == "MERGED"
+    merged = str(observation.get("state") or "").upper() == "MERGED"
     if type(pr_number) is not int or pr_number < 1:
         return list(MANDATORY_DEV_CHECK_WORKFLOWS)
     if merged and (
@@ -3334,7 +3346,7 @@ def _missing_mandatory_dev_checks(
     if merged and len(selected) != len(DEV_CI_WORKFLOWS):
         return [name for name, (wf, _) in MANDATORY_DEV_CHECK_WORKFLOWS.items() if wf not in selected]
     recover_links = any(not run["pull_requests"] for run in selected.values())
-    ready_events: set[tuple[datetime, str]] = set()
+    ready_events: set[_ReadyEvent] = set()
     satisfied: set[str] = set()
     job_ids: set[int] = set()
     for wf, path, gate, required in DEV_CI_WORKFLOWS:
@@ -3365,7 +3377,9 @@ def _missing_mandatory_dev_checks(
     # A sibling retry keeps the original event but has its own run ID and attempt.
     if len(ready_events) > 1:
         if unverified_pr_runs is not None:
-            unverified_pr_runs.update({name: selected[wf]["id"] for name, (wf, _) in MANDATORY_DEV_CHECK_WORKFLOWS.items()})
+            unverified_pr_runs.update({
+                name: selected[wf]["id"] for name, (wf, _) in MANDATORY_DEV_CHECK_WORKFLOWS.items()
+            })
         return list(MANDATORY_DEV_CHECK_WORKFLOWS)
     return [name for name in MANDATORY_DEV_CHECK_WORKFLOWS if name not in satisfied]
 
@@ -4628,8 +4642,9 @@ def reconcile_candidate_lifecycle(
         excluded_run_ids = _excluded_pre_trigger_run_ids(bus_state, task, observation)
         waiting_on: list[dict[str, Any]] = []
         failed_attempts: set[str] = set()
+        is_merged = str(observation.get("state") or "").upper() == "MERGED"
         verify_merged_pr = (
-            observation.get("state") == "MERGED" and candidate_approved_for_full_ci(task)
+            is_merged and candidate_approved_for_full_ci(task)
             and task.get("pr_url") == observation.get("url") and task_branch == observation.get("headRefName")
         )
         ci_status, ci_run_url = candidate_ci_status(
@@ -4739,7 +4754,6 @@ def reconcile_candidate_lifecycle(
         # either straight through as `merge_sha` let `command_reconcile_candidate`
         # record the task `done` with a fabricated merge SHA before any real
         # merge happened (DEV-FIX-1992273A4B060926).
-        is_merged = str(observation.get("state") or "").upper() == "MERGED"
         merge_sha = merge_oid if is_merged and re.fullmatch(r"[0-9a-f]{40}", merge_oid) else ""
         if is_merged and not merge_sha:
             # `candidate_ci_status` maps any MERGED state straight to
