@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { digestBytes } from "../evidence/format.mjs";
+import { digestBytes, DETERMINISTIC } from "../evidence/format.mjs";
 import { voice } from "../faults/isolated/provider-peer.mjs";
 import {
+  checkSameBooking,
   contiguousPlayback,
   observeDuplexReadback,
   replyComplete,
@@ -139,3 +140,173 @@ test("a real silent packet on each side covers a nonzero UA sample phase", () =>
   ])
     assert.throws(() => contiguousPlayback(altered, expected));
 });
+
+function joined() {
+  const candidateSha = "a".repeat(40),
+    profile = "media_only_deterministic",
+    namespace = digestBytes("namespace");
+  const scope = {
+    candidateSha,
+    profile,
+    provider: "deterministic",
+    evidenceClass: DETERMINISTIC,
+    runNamespaceHash: namespace,
+  };
+  const entry = {
+    runId: "run",
+    candidateSha,
+    profile,
+    firstFailure: null,
+    status: "blocked",
+    liveAuthorized: false,
+    livePasses: 0,
+    lateArrivals: [],
+    cleanup: ["provider", "worker", "asterisk", "api_db"].map((id) => ({
+      id,
+      status: "released",
+    })),
+  };
+  const ids = { candidateSha, run: digestBytes(entry.runId), namespace };
+  const common = {
+    call_sha256: digestBytes("call"),
+    channel_sha256: digestBytes("channel"),
+    session_sha256: digestBytes("session"),
+    db_call_sha256: digestBytes("db"),
+    status: "sent",
+    simulation: false,
+  };
+  const clips = [digestBytes("first"), digestBytes("second")];
+  const transport = {
+    candidateSha,
+    run_sha256: ids.run,
+    call_sha256: common.call_sha256,
+    session_sha256: common.session_sha256,
+    confirmation_sha256: digestBytes("confirmation"),
+    proposal_sha256: digestBytes("proposal"),
+    order_sha256: digestBytes("order"),
+    caller_sha256: digestBytes("in"),
+    callee_sha256: digestBytes("out"),
+    pcap_sha256: digestBytes("pcap"),
+    ua_sha256: digestBytes("reply"),
+    api_ms: 12,
+    speech_start_ms: 15,
+    speech_end_ms: 20,
+    bye_us: 23000,
+  };
+  const booking = {
+    ...ids,
+    call: common.call_sha256,
+    channel: common.channel_sha256,
+    session: common.session_sha256,
+    apiCall: common.db_call_sha256,
+    confirmation: transport.confirmation_sha256,
+    order: transport.order_sha256,
+    proposal: transport.proposal_sha256,
+    pcap: transport.pcap_sha256,
+    uaToPbx: { sha256: transport.caller_sha256 },
+    pbxToUa: { sha256: transport.callee_sha256 },
+    reply: { sha256: transport.ua_sha256, id: 4 },
+    liveAuthorized: false,
+    livePasses: 0,
+    clips,
+    cleanup: Array(3).fill("fulfilled"),
+    playbackSource: "deterministic_peer_marker",
+    returnProof: {
+      status: "blocked",
+      caseResult: null,
+      livePasses: 0,
+      reason: "transport_only",
+      missing: ["independent_recognition"],
+      transport,
+    },
+    caller: [
+      { ...common, branch: "request", transcoded_sha256: clips[0], at_ms: 1 },
+      {
+        ...common,
+        branch: "confirm",
+        transcoded_sha256: clips[1],
+        played_sha256: clips[0],
+        confirmation_sha256: transport.confirmation_sha256,
+        proposal_sha256: transport.proposal_sha256,
+        rendered_sha256: digestBytes("marker"),
+        received_sha256: digestBytes("marker"),
+        speech_id: 3,
+        presented_ms: 2,
+        started_ms: 3,
+        completed_ms: 4,
+        armed_ms: 5,
+        ended_ms: 6,
+        at_ms: 7,
+      },
+    ],
+  };
+  const dispatch = { ...ids, offer: { proposal_sha256: booking.proposal } };
+  return {
+    scope,
+    entry,
+    booking,
+    dispatch,
+    transport,
+    answer: booking.caller[1],
+  };
+}
+
+for (const [name, change] of [
+  [
+    "entry failed release",
+    (s) => (s.entry.cleanup[1].status = "release_failed"),
+  ],
+  ["peer cleanup rejected", (s) => (s.booking.cleanup[2] = "rejected")],
+  ["authorization", (s) => (s.entry.liveAuthorized = true)],
+  ["another namespace", (s) => (s.dispatch.namespace = digestBytes("other"))],
+  ["prior dispatch", (s) => (s.dispatch.run = digestBytes("other"))],
+  ["another SHA", (s) => (s.transport.candidateSha = "b".repeat(40))],
+  ["another line", (s) => (s.answer.channel_sha256 = digestBytes("other"))],
+  ["another call", (s) => (s.transport.call_sha256 = digestBytes("other"))],
+  [
+    "another session",
+    (s) => (s.transport.session_sha256 = digestBytes("other")),
+  ],
+  ["another order", (s) => (s.transport.order_sha256 = digestBytes("other"))],
+  [
+    "another confirmation",
+    (s) => (s.answer.confirmation_sha256 = digestBytes("other")),
+  ],
+  [
+    "another proposal",
+    (s) => (s.dispatch.offer.proposal_sha256 = digestBytes("other")),
+  ],
+  ["earlier segment", (s) => (s.booking.reply.id = s.answer.speech_id)],
+  ["prior answer", (s) => (s.transport.speech_start_ms = s.transport.api_ms)],
+  ["unheard marker", (s) => (s.answer.received_sha256 = digestBytes("other"))],
+  [
+    "missing audio hashes",
+    (s) => {
+      delete s.answer.received_sha256;
+      delete s.answer.rendered_sha256;
+    },
+  ],
+  ["reply after BYE", (s) => (s.transport.bye_us = 20000)],
+  ["answer before completion", (s) => (s.answer.at_ms = 4)],
+  ["other capture", (s) => (s.transport.pcap_sha256 = digestBytes("other"))],
+  ["substituted caller", (s) => (s.answer.simulation = true)],
+  [
+    "claimed semantic success",
+    (s) => (s.booking.returnProof.status = "verified"),
+  ],
+  ["live credit", (s) => (s.booking.returnProof.livePasses = 1)],
+]) {
+  test("isolated report refuses " + name, () => {
+    const sample = joined();
+    const check = () =>
+      checkSameBooking(
+        sample.scope,
+        sample.entry,
+        sample.booking,
+        sample.dispatch,
+      );
+    check();
+    change(sample);
+    assert.throws(check);
+  });
+}

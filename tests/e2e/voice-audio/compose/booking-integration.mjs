@@ -280,6 +280,11 @@ export function checkSameBooking(scope, entry, booking, dispatch) {
       entry.liveAuthorized === false &&
       entry.livePasses === 0 &&
       entry.firstFailure === null &&
+      isDeepStrictEqual(booking.cleanup, [
+        "fulfilled",
+        "fulfilled",
+        "fulfilled",
+      ]) &&
       !entry.unsettledStepId &&
       entry.lateArrivals.length === 0 &&
       isDeepStrictEqual(
@@ -298,6 +303,7 @@ export function checkSameBooking(scope, entry, booking, dispatch) {
         x.namespace === scope.runNamespaceHash &&
         x.candidateSha === scope.candidateSha,
     ) &&
+      booking.playbackSource === "deterministic_peer_marker" &&
       booking.liveAuthorized === false &&
       booking.livePasses === 0 &&
       proof?.status === "blocked" &&
@@ -329,7 +335,7 @@ export function checkSameBooking(scope, entry, booking, dispatch) {
       booking.caller.every(
         (r, i) =>
           r.status === "sent" &&
-          !r.simulation &&
+          r.simulation === false &&
           r.call_sha256 === booking.call &&
           r.channel_sha256 === booking.channel &&
           r.session_sha256 === booking.session &&
@@ -339,12 +345,14 @@ export function checkSameBooking(scope, entry, booking, dispatch) {
       answer.played_sha256 === request.transcoded_sha256 &&
       answer.confirmation_sha256 === booking.confirmation &&
       answer.proposal_sha256 === booking.proposal &&
+      /^[a-f0-9]{64}$/u.test(answer.rendered_sha256) &&
       answer.received_sha256 === answer.rendered_sha256 &&
       request.at_ms <= answer.presented_ms &&
       answer.presented_ms <= answer.started_ms &&
       answer.started_ms < answer.completed_ms &&
       answer.completed_ms <= answer.armed_ms &&
       answer.armed_ms <= answer.at_ms &&
+      answer.ended_ms > answer.started_ms &&
       answer.ended_ms <= answer.at_ms &&
       answer.speech_id !== booking.reply.id,
     "cross_run_caller",
@@ -383,6 +391,7 @@ export async function archiveDiagnostic(parent, directory, scope, entry, pbx) {
   };
   const dispatchRef = load("dispatch.json");
   const dispatch = JSON.parse(files.get("dispatch.json"));
+  need(/^[a-f0-9]{64}$/u.test(dispatch.bookingSha256), "archive_digest");
   const bookingRef = load("booking.json", dispatch.bookingSha256);
   const booking = JSON.parse(files.get("booking.json"));
   need(confirmedBooking(booking, dispatch), "archive_booking");
