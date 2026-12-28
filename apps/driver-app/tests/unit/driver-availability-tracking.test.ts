@@ -5062,6 +5062,80 @@ describe("trip completion that the server finished but the phone never heard abo
     vi.unstubAllGlobals();
   });
 
+  it("ignores a tracking retry when refresh signs out the driver before the trip screen clears", async () => {
+    createDriverServer({ T1: "on_trip" });
+    const driver = await import("@/lib/api-client");
+    const heartbeat = await import("../../lib/driver-location-heartbeat");
+    getForegroundPermissionsAsync.mockResolvedValue({ granted: false });
+    requestForegroundPermissionsAsync.mockResolvedValue({ granted: false });
+    const trip = await open("trip", "T1");
+    const retry = findButtonByText(trip, "重試追蹤");
+    expect(retry).toBeDefined();
+    expect(retry!.props.disabled).toBeFalsy();
+
+    const refreshStarted = deferred<void>();
+    const rejectRefresh = deferred<void>();
+    const readingSos = deferred<void>();
+    const releaseSos = deferred<void>();
+    const unauthorized = (code: string) =>
+      new Response(JSON.stringify({ error: { code, message: code } }), {
+        status: 401,
+        headers: { "Content-Type": "application/json" },
+      });
+    const serve = fetch;
+    vi.stubGlobal("fetch", async (input: string, init: RequestInit) => {
+      const path = new URL(input).pathname;
+      if (path === "/api/driver/tasks") return unauthorized("JWT_INVALID");
+      if (path === "/api/auth/driver/device/refresh") {
+        refreshStarted.resolve();
+        await rejectRefresh.promise;
+        return unauthorized("DRIVER_DEVICE_REFRESH_INVALID");
+      }
+      return serve(input, init);
+    });
+    const read = driver.driverStorage.getItemAsync;
+    const storage = vi.spyOn(driver.driverStorage, "getItemAsync")
+      .mockImplementation(async (key) => {
+        if (key === "drts.driver.sos.activeCase") {
+          readingSos.resolve();
+          await releaseSos.promise;
+        }
+        return read(key);
+      });
+
+    const t = Date.now();
+    vi.setSystemTime(t + 1_000);
+    const tasks = expect(driver.getDriverClient().listDriverTasks()).rejects.toThrow();
+    await refreshStarted.promise;
+    expect(driver.isDriverIdentityProvisioned()).toBe(true);
+    getForegroundPermissionsAsync.mockResolvedValue({ granted: true });
+    try {
+      vi.setSystemTime(t + 1_010);
+      await act(async () => {
+        (retry!.props.onPress as () => void)();
+        rejectRefresh.resolve();
+        await readingSos.promise;
+        await flushQueue();
+      });
+      await advance(0);
+      expect(driver.isDriverIdentityProvisioned()).toBe(false);
+      expect.soft(heartbeat.getTrackedOrPendingDriverHeartbeatTaskId()).toBeNull();
+      expect.soft(nativeState.osUpdatesRunning).toBe(false);
+      expect.soft(watchPositionAsync).not.toHaveBeenCalled();
+      expect.soft(startLocationUpdatesAsync).not.toHaveBeenCalled();
+      expect.soft(getLastKnownPositionAsync).not.toHaveBeenCalled();
+    } finally {
+      vi.setSystemTime(t + 1_050);
+      await act(async () => {
+        releaseSos.resolve();
+        await tasks;
+      });
+      storage.mockRestore();
+    }
+    expect(nativeState.osUpdatesRunning).toBe(false);
+    close(trip);
+  });
+
   it.each([
     ["the request never left the phone", "offline", 3],
     ["the reply was lost and the page stays open", "reply-lost", 1],

@@ -1314,6 +1314,103 @@ describe("session switch and refresh isolation across drivers", () => {
     status: "on_trip",
   };
 
+  const tripA = { driverId: "drv-a", taskId: "task-a", status: "on_trip" };
+
+  it.each(["trip", "availability"] as const)(
+    "ignores a signed-out %s retry and late watch and background fixes",
+    async (target) => {
+      const ctrl = serveBothDrivers();
+      const { driver, heartbeat } = await setupMultiDriver();
+      const priorWatch = phone.onWatch!;
+      await driver.revokeDriverDeviceBinding();
+      expect(driver.isDriverIdentityProvisioned()).toBe(false);
+      expect(phone.onWatch).toBeUndefined();
+
+      const result = await (target === "trip"
+        ? heartbeat.syncDriverLocationHeartbeat(tripA)
+        : heartbeat.syncDriverOnlineAvailableHeartbeat());
+      expect.soft(result).toEqual({ status: "idle", message: null, latestUpdate: null });
+      expect.soft(heartbeat.getTrackedOrPendingDriverHeartbeatWorkState()).toBeNull();
+      expect.soft(phone.onWatch).toBeUndefined();
+      const watchFix = sampleAt(1, Date.now());
+      priorWatch(watchFix);
+      phone.onWatch?.(watchFix);
+      expect.soft(heartbeat.getLatestDriverLocationUpdate()).toBeNull();
+      await arriveAt(2);
+      expect(heartbeat.getLatestDriverLocationUpdate()).toBeNull();
+      expect(rowsOnPhone()).toEqual([]);
+      expect(ctrl.batchCalls).toEqual([]);
+    },
+  );
+
+  it.each(["same process", "after restart"] as const)(
+    "never turns a signed-out retry into a session for cached fixes (%s)",
+    async (mode) => {
+      const ctrl = serveBothDrivers();
+      const { driver, heartbeat, queue } = await setupMultiDriver();
+      await arriveAt(1);
+      const t = Date.now();
+      vi.setSystemTime(t + 1_000);
+      await driver.revokeDriverDeviceBinding();
+      const key = "drts.driver.locationSampleBoundary";
+      const signedOut = phone.secureStore.get(key);
+      expect(signedOut).toBeDefined();
+
+      // No position arrives during the retry. Stopping it must not give the
+      // driver ownership of any part of the gap before the next activation.
+      vi.setSystemTime(t + 1_010);
+      const retry = await heartbeat.syncDriverLocationHeartbeat(tripA);
+      vi.setSystemTime(t + 1_050);
+      await heartbeat.stopDriverLocationHeartbeat({
+        skipStateSnapshot: true,
+        clearLatestUpdate: true,
+      });
+      expect.soft(retry.status).toBe("idle");
+      expect.soft(phone.secureStore.get(key)).toBe(signedOut);
+      expect(rowsOnPhone()).toEqual([]);
+
+      ctrl.setNextRegisterSession(
+        makeDriverSession(
+          "drv-a",
+          "binding-a-2",
+          "access-a-relogin-1",
+          "refresh-a-relogin-1",
+        ),
+      );
+      vi.setSystemTime(t + 5_000);
+      expect(await driver.activateDriverDevice("activate-a")).toBe("activated");
+      const fresh = sampleAt(3, Date.now());
+      await settle();
+      if (mode === "after restart") {
+        await queue.__resetDriverLocationOfflineQueueForTests();
+        vi.resetModules();
+        vi.setSystemTime(t + 6_500);
+        await (await import("@/lib/api-client")).initializeDriverIdentity();
+      }
+      const tracking = await import("../../lib/driver-location-heartbeat");
+      phone.lastKnown = sampleAt(2, t + 3_000);
+      const started = await tracking.syncDriverLocationHeartbeat(tripA);
+      await settle();
+      expect(started.status).toBe("active");
+      expect.soft(started.latestUpdate).toBeNull();
+      expect.soft(ctrl.stored.map(({ item }) => placeOf(item))).toEqual(["place 1"]);
+      expect.soft(ctrl.batchCalls).toHaveLength(1);
+      expect(rowsOnPhone()).toEqual([]);
+
+      await phone.onLocations!({ data: { locations: [fresh] } });
+      await settle();
+      expect(ctrl.stored.at(-1)).toMatchObject({
+        owner: "drv-a",
+        item: {
+          taskId: tripA.taskId,
+          lng: fresh.coords.longitude,
+          recordedAt: new Date(fresh.timestamp).toISOString(),
+        },
+      });
+      expect(rowsOnPhone()).toEqual([]);
+    },
+  );
+
   it.each([
     ["signed out", "running"],
     ["B saved", "running"],
