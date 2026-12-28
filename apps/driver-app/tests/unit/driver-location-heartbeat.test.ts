@@ -1476,4 +1476,167 @@ describe("G1 concurrent applyHeartbeatTracking coalescing and safety boundaries"
     expect(stopLocationUpdatesAsync).toHaveBeenCalled();
     expect(osStarted).toBe(false);
   });
+
+  it("P1-1: clears latestUpdate on session change and ignores late watch, task, seed, and queued callbacks from prior driver", async () => {
+    vi.resetModules();
+    let provisioned = true;
+    let driverId = "drv-a";
+    let sessionEpoch = 1;
+    const epochListeners = new Set<() => void>();
+    const cacheClearHandlers = new Set<() => void | Promise<void>>();
+    vi.doMock("@/lib/api-client", () => ({
+      formatDriverError: (error: unknown, fallback: string) =>
+        error instanceof Error ? error.message : fallback,
+      sanitizeLogMessage: (value: string | undefined) => value ?? null,
+      isDriverIdentityProvisioned: () => provisioned,
+      getDriverId: () => driverId,
+      getDriverSessionEpoch: () => sessionEpoch,
+      subscribeDriverSessionEpoch: (listener: () => void) => {
+        epochListeners.add(listener);
+        return () => epochListeners.delete(listener);
+      },
+      registerProtectedCacheClearHandler: (
+        handler: () => void | Promise<void>,
+      ) => {
+        cacheClearHandlers.add(handler);
+        return () => cacheClearHandlers.delete(handler);
+      },
+    }));
+
+    try {
+      const heartbeat = await import("../../lib/driver-location-heartbeat");
+      const enqueueBlocker = deferred<void>();
+      enqueueDriverLocationEvent.mockImplementationOnce(
+        () => enqueueBlocker.promise,
+      );
+
+      getLastKnownPositionAsync.mockResolvedValueOnce(null);
+      getCurrentPositionAsync.mockResolvedValueOnce(
+        createLocation(1_000, 25.033, 121.56),
+      );
+      await heartbeat.syncDriverLocationHeartbeat({
+        taskId: "task-a",
+        driverId: "drv-a",
+        vehicleId: "VEH-a",
+        status: "on_trip",
+      });
+      const staleWatchCallback = watchCallback;
+      const staleTaskHandler = taskHandler;
+      expect(heartbeat.getLatestDriverLocationUpdate()).toMatchObject({
+        latitude: 25.033,
+        longitude: 121.56,
+      });
+
+      // Queue a second A fix behind the unresolved first enqueue.
+      staleWatchCallback?.(createLocation(16_000, 25.034, 121.561));
+      await flushHeartbeatQueue();
+      expect(enqueueDriverLocationEvent).toHaveBeenCalledTimes(1);
+
+      // Logout A -> fires session epoch listener.
+      provisioned = false;
+      sessionEpoch = 2;
+      for (const listener of [...epochListeners]) {
+        listener();
+      }
+      expect(heartbeat.getLatestDriverLocationUpdate()).toBeNull();
+
+      // Late watch & background task callbacks from A must be ignored.
+      staleWatchCallback?.(createLocation(32_000, 25.035, 121.562));
+      await staleTaskHandler?.({
+        data: { locations: [createLocation(33_000, 25.036, 121.563)] },
+      });
+      expect(heartbeat.getLatestDriverLocationUpdate()).toBeNull();
+
+      // Sign in B with no GPS fix -> latestUpdate stays null and B enqueues nothing.
+      provisioned = true;
+      driverId = "drv-b";
+      sessionEpoch = 3;
+      for (const listener of [...epochListeners]) {
+        listener();
+      }
+
+      const staleSeedGate = deferred<MockLocationObject | null>();
+      getLastKnownPositionAsync.mockResolvedValueOnce(null);
+      getCurrentPositionAsync.mockImplementationOnce(
+        () => staleSeedGate.promise,
+      );
+      const bSync = heartbeat.syncDriverLocationHeartbeat(
+        {
+          taskId: "task-b",
+          driverId: "drv-b",
+          vehicleId: "VEH-b",
+          status: "on_trip",
+        },
+        { requestPermissions: false },
+      );
+      await flushHeartbeatQueue();
+
+      // Unblock A's queued write -> the queued second A fix must not enqueue under B.
+      enqueueBlocker.resolve(undefined);
+      await flushHeartbeatQueue();
+      expect(enqueueDriverLocationEvent).toHaveBeenCalledTimes(1);
+
+      // Resolve B's seed with null -> still null, nothing enqueued for B.
+      staleSeedGate.resolve(null);
+      await bSync;
+      expect(heartbeat.getLatestDriverLocationUpdate()).toBeNull();
+      expect(enqueueDriverLocationEvent).toHaveBeenCalledTimes(1);
+
+      // A's delayed cache clear handler must not stop B's active tracking.
+      for (const handler of [...cacheClearHandlers]) {
+        await handler();
+      }
+      expect(heartbeat.getActiveDriverHeartbeatTaskId()).toBe("task-b");
+    } finally {
+      vi.doUnmock("@/lib/api-client");
+      vi.resetModules();
+    }
+  });
+
+  it("P1-3: passes mayShowUserSettingsDialog: false when requestPermissions is false and preserves true for explicit calls", async () => {
+    const heartbeat = await import("../../lib/driver-location-heartbeat");
+    const task = {
+      taskId: "task-settings-opt",
+      driverId: "driver-settings",
+      vehicleId: "veh-settings",
+      status: "on_trip",
+    };
+
+    await heartbeat.syncDriverLocationHeartbeat(task, {
+      requestPermissions: false,
+    });
+    expect(watchPositionAsync).toHaveBeenLastCalledWith(
+      expect.objectContaining({ mayShowUserSettingsDialog: false }),
+      expect.any(Function),
+    );
+    expect(getCurrentPositionAsync).toHaveBeenLastCalledWith(
+      expect.objectContaining({ mayShowUserSettingsDialog: false }),
+    );
+
+    watchPositionAsync.mockClear();
+    getCurrentPositionAsync.mockClear();
+
+    await heartbeat.syncDriverLocationHeartbeat(task, {
+      requestPermissions: true,
+    });
+    expect(watchPositionAsync).toHaveBeenLastCalledWith(
+      expect.objectContaining({ mayShowUserSettingsDialog: true }),
+      expect.any(Function),
+    );
+    expect(getCurrentPositionAsync).toHaveBeenLastCalledWith(
+      expect.objectContaining({ mayShowUserSettingsDialog: true }),
+    );
+
+    watchPositionAsync.mockClear();
+    getCurrentPositionAsync.mockClear();
+
+    await heartbeat.syncDriverLocationHeartbeat(task);
+    expect(watchPositionAsync).toHaveBeenLastCalledWith(
+      expect.objectContaining({ mayShowUserSettingsDialog: true }),
+      expect.any(Function),
+    );
+    expect(getCurrentPositionAsync).toHaveBeenLastCalledWith(
+      expect.objectContaining({ mayShowUserSettingsDialog: true }),
+    );
+  });
 });

@@ -116,8 +116,18 @@ function DriverHeartbeatBootstrap({ children }: { children: ReactNode }) {
     let pendingFollowUp: {
       trigger: DriverBootstrapTrigger;
       resetRetryBudget: boolean;
+      sessionEpoch: number | null;
+      driverId: string | null;
     } | null = null;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let retryTimerMeta: {
+      sessionEpoch: number | null;
+      driverId: string | null;
+    } | null = null;
+    let currentRunMeta: {
+      sessionEpoch: number | null;
+      driverId: string | null;
+    } | null = null;
     let retryAttempt = 0;
     let identityGeneration = 0;
     let hydratingInitialIdentity = false;
@@ -127,7 +137,17 @@ function DriverHeartbeatBootstrap({ children }: { children: ReactNode }) {
         clearTimeout(retryTimer);
         retryTimer = null;
       }
+      retryTimerMeta = null;
     };
+
+    const matchesSession = (
+      meta: { sessionEpoch: number | null; driverId: string | null } | null,
+      expectedEpoch: number | null,
+      expectedDriverId: string | null,
+    ) =>
+      meta !== null &&
+      meta.sessionEpoch === expectedEpoch &&
+      meta.driverId === expectedDriverId;
 
     const invalidateSessionWork = () => {
       identityGeneration += 1;
@@ -153,7 +173,31 @@ function DriverHeartbeatBootstrap({ children }: { children: ReactNode }) {
 
     const unregisterCacheClear = registerOptionalProtectedCacheClearHandler(
       () => {
-        invalidateSessionWork();
+        if (!isDriverIdentityProvisioned()) {
+          invalidateSessionWork();
+          return;
+        }
+        const currentEpoch = readDriverSessionEpoch();
+        const currentDriverId = readCurrentDriverId();
+        if (
+          retryTimer !== null &&
+          !matchesSession(retryTimerMeta, currentEpoch, currentDriverId)
+        ) {
+          clearRetryTimer();
+          retryAttempt = 0;
+        }
+        if (
+          pendingFollowUp &&
+          !matchesSession(pendingFollowUp, currentEpoch, currentDriverId)
+        ) {
+          pendingFollowUp = null;
+        }
+        if (
+          inFlightSync &&
+          !matchesSession(currentRunMeta, currentEpoch, currentDriverId)
+        ) {
+          identityGeneration += 1;
+        }
       },
     );
     const unsubscribeSessionEpoch = subscribeOptionalDriverSessionEpoch(() => {
@@ -181,8 +225,13 @@ function DriverHeartbeatBootstrap({ children }: { children: ReactNode }) {
       }
       const delayMs = DRIVER_BOOTSTRAP_RETRY_DELAYS_MS[retryAttempt]!;
       retryAttempt += 1;
+      retryTimerMeta = {
+        sessionEpoch: expectedSessionEpoch,
+        driverId: expectedDriverId,
+      };
       retryTimer = setTimeout(() => {
         retryTimer = null;
+        retryTimerMeta = null;
         if (
           cancelled ||
           inFlightSync ||
@@ -211,6 +260,9 @@ function DriverHeartbeatBootstrap({ children }: { children: ReactNode }) {
         ? readDriverSessionEpoch()
         : null;
       let runDriverId = wasProvisionedBeforeInit ? readCurrentDriverId() : null;
+      currentRunMeta = wasProvisionedBeforeInit
+        ? { sessionEpoch: runSessionEpoch, driverId: runDriverId }
+        : null;
 
       if (!wasProvisionedBeforeInit) {
         hydratingInitialIdentity = true;
@@ -245,6 +297,9 @@ function DriverHeartbeatBootstrap({ children }: { children: ReactNode }) {
                   : null;
                 runDriverId = isDriverIdentityProvisioned()
                   ? readCurrentDriverId()
+                  : null;
+                currentRunMeta = isDriverIdentityProvisioned()
+                  ? { sessionEpoch: runSessionEpoch, driverId: runDriverId }
                   : null;
               }
             }
@@ -286,6 +341,7 @@ function DriverHeartbeatBootstrap({ children }: { children: ReactNode }) {
       } finally {
         hydratingInitialIdentity = false;
         inFlightSync = false;
+        currentRunMeta = null;
         if (!cancelled && pendingFollowUp) {
           const next = pendingFollowUp;
           pendingFollowUp = null;
@@ -307,7 +363,12 @@ function DriverHeartbeatBootstrap({ children }: { children: ReactNode }) {
       if (!options?.isRetry) {
         clearRetryTimer();
         if (inFlightSync) {
-          pendingFollowUp = { trigger, resetRetryBudget: true };
+          pendingFollowUp = {
+            trigger,
+            resetRetryBudget: true,
+            sessionEpoch: readDriverSessionEpoch(),
+            driverId: readCurrentDriverId(),
+          };
           return;
         }
         retryAttempt = 0;

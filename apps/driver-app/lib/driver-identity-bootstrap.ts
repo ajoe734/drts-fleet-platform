@@ -10,6 +10,32 @@ type DriverHeartbeatAssignment = DriverTrackingTaskLike | null;
 
 export type DriverIdentityBootstrapResult = "synced" | "routed" | "retry";
 
+function isNonRetryableLocationSettingsError(error: unknown): boolean {
+  if (!error || typeof error !== "object") {
+    return false;
+  }
+  const code =
+    "code" in error && typeof (error as { code?: unknown }).code === "string"
+      ? (error as { code: string }).code
+      : "";
+  if (
+    code === "ERR_LOCATION_SETTINGS_UNSATISFIED" ||
+    code === "ERR_LOCATION_CANCELLED"
+  ) {
+    return true;
+  }
+  const message =
+    error instanceof Error
+      ? error.message
+      : "message" in error &&
+          typeof (error as { message?: unknown }).message === "string"
+        ? (error as { message: string }).message
+        : "";
+  return /unsatisfied device settings|location request has been cancelled|locationsettingsunsatisfied/i.test(
+    message,
+  );
+}
+
 type DriverIdentityBootstrapDeps = {
   /**
    * Which lifecycle trigger invoked this bootstrap check.
@@ -169,6 +195,9 @@ export async function syncDriverIdentityBootstrap(
     }
 
     deps.onWarning?.(error);
+    if (isNonRetryableLocationSettingsError(error)) {
+      return "synced";
+    }
     return deps.isDriverIdentityProvisioned() ? "retry" : "synced";
   }
 }

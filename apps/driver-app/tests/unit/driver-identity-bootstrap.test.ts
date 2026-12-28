@@ -943,4 +943,41 @@ describe("syncDriverIdentityBootstrap shift availability tracking", () => {
       [task, { requestPermissions: true }],
     ]);
   });
+
+  it("P1-3: returns synced (no retry) when location settings dialog is unsatisfied or cancelled", async () => {
+    const task = {
+      taskId: "task-settings-cancel",
+      driverId: "driver-1",
+      vehicleId: "veh-1",
+      status: "on_trip",
+    };
+    const onWarning = vi.fn();
+
+    for (const error of [
+      Object.assign(new Error("Location settings error"), {
+        code: "ERR_LOCATION_SETTINGS_UNSATISFIED",
+      }),
+      Object.assign(new Error("Cancelled"), {
+        code: "ERR_LOCATION_CANCELLED",
+      }),
+      new Error("Location request failed due to unsatisfied device settings"),
+      new Error("Location request has been cancelled"),
+    ]) {
+      const result = await syncDriverIdentityBootstrap({
+        trigger: "foreground",
+        getDriverIdentityIssue: () => null,
+        initializeDriverIdentity: async () => {},
+        isDriverIdentityProvisioned: () => true,
+        listDriverTasks: async () => [task],
+        onWarning,
+        resetDriverAppToOnboarding: vi.fn(),
+        router: createRouter(),
+        syncDriverLocationHeartbeat: async () => {
+          throw error;
+        },
+      });
+      expect(result).toBe("synced");
+    }
+    expect(onWarning).toHaveBeenCalledTimes(4);
+  });
 });

@@ -1,4 +1,4 @@
-import { registerProtectedCacheClearHandler } from "@/lib/api-client";
+import * as driverApiClient from "@/lib/api-client";
 import * as driverLocationHeartbeat from "@/lib/driver-location-heartbeat";
 import type {
   EnvelopeWorkState,
@@ -187,10 +187,32 @@ export function resetDriverTrackingDecisionState(): void {
   confirmedEndedTasks.clear();
 }
 
+let availabilityEpochSubscribed = false;
+
 function ensureAvailabilityCacheClearRegistration(): void {
   try {
-    if (typeof registerProtectedCacheClearHandler === "function") {
-      registerProtectedCacheClearHandler(() => {
+    if (
+      !availabilityEpochSubscribed &&
+      typeof driverApiClient.subscribeDriverSessionEpoch === "function"
+    ) {
+      driverApiClient.subscribeDriverSessionEpoch(() => {
+        resetDriverTrackingDecisionState();
+      });
+      availabilityEpochSubscribed = true;
+    }
+  } catch {
+    // Partial test mocks of @/lib/api-client may omit subscribeDriverSessionEpoch.
+  }
+  try {
+    if (typeof driverApiClient.registerProtectedCacheClearHandler === "function") {
+      driverApiClient.registerProtectedCacheClearHandler(() => {
+        if (
+          availabilityEpochSubscribed &&
+          typeof driverApiClient.isDriverIdentityProvisioned === "function" &&
+          driverApiClient.isDriverIdentityProvisioned()
+        ) {
+          return;
+        }
         resetDriverTrackingDecisionState();
       });
     }
