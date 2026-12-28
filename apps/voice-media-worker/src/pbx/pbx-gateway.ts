@@ -348,7 +348,16 @@ export class PbxGateway extends EventEmitter {
         ariPassword: config.ariPassword,
         appName: config.stasisAppName,
       },
-      eventStreamSocketFactory,
+      (url) => {
+        const socket = eventStreamSocketFactory(url);
+        socket.addEventListener("open", () => {
+          void this.controller
+            .endLostCalls()
+            .catch((error: unknown) => this.emit("ari_stream.error", error))
+            .finally(() => this.reconcileInvalidatedMediaSockets());
+        });
+        return socket;
+      },
       (event) => {
         const pending = this.controller.handleEvent(event);
         this.reconcileInvalidatedMediaSockets();

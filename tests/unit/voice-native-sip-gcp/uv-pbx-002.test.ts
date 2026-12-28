@@ -20600,6 +20600,74 @@ describe("paired carrier media start phase", () => {
 
   it.each(
     ([true, false] as const).flatMap((paired) =>
+      (["attached", "media_requested", "admitting"] as const).flatMap((stage) =>
+        (["nobody", "next_caller", "first_caller", "unreadable"] as const).map(
+          (pbxHas) => ({ paired, stage, pbxHas }),
+        ),
+      ),
+    ),
+  )(
+    "ends a call whose caller left while the ARI socket was down (paired=$paired, call $stage, PBX: $pbxHas)",
+    async ({ paired, stage, pbxHas }) => {
+      const pbx = pbxHolds();
+      const admit = deferredWithReject<void>();
+      const f = createReusedEmHttpFixture({
+        paired,
+        ...pbx.options,
+        beforeAdmit: () => (stage === "admitting" ? admit.promise : undefined),
+      });
+      try {
+        const inbound = f.makeInbound("chan-1");
+        if (stage === "attached") await openHeldCall1(f, pbx, inbound);
+        else {
+          pbx.held.set("chan-1", inbound.channel);
+          await f.fireAri(inbound);
+          if (stage === "media_requested") {
+            await f.waitForCreateCount(1);
+            pbx.held.set("em-1", emLeg(1, f.getCall1EmTime()));
+          }
+        }
+        // The next caller's StasisStart is lost as well.
+        const next = nextCaller(f).channel;
+        if (pbxHas === "nobody") pbx.held.delete("chan-1");
+        if (pbxHas === "next_caller") pbx.held.set("chan-1", next);
+        if (pbxHas === "unreadable") pbx.setReadable(false);
+        const goesOn = pbxHas === "first_caller" || pbxHas === "unreadable";
+        await reconnectAri(f);
+        await flushAsync();
+        await flushAsync();
+        if (goesOn) {
+          expect(f.gateway.controller.activeCarrierCalls).toBe(1);
+          expect(f.endedEvents).toEqual([]);
+          expect(deletesOf(f, "chan-1")).toBe(0);
+          if (stage === "attached") {
+            expect(secondFrameIsSent(f, "session-1")).toBe(true);
+          }
+          pbx.setReadable(true);
+          await endLeg(f, inbound.channel);
+        }
+        admit.resolve();
+        if (stage === "media_requested") {
+          respondEm(f, 1, "em-1", f.getCall1EmTime());
+        }
+        await settled(f);
+        expect(f.endedEvents).toHaveLength(1);
+        expect(f.mediaSockets.every((socket) => socket.closed)).toBe(true);
+        expect(deletesOf(f, "chan-1")).toBe(goesOn ? 1 : 0);
+        expect(deletesOf(f, "em-1")).toBe(stage === "admitting" ? 0 : 1);
+        expect([...pbx.held.values()]).toEqual(
+          pbxHas === "next_caller" ? [next] : [],
+        );
+        expect(f.bridgeMembers.size).toBe(0);
+      } finally {
+        admit.resolve();
+        f.cleanup();
+      }
+    },
+  );
+
+  it.each(
+    ([true, false] as const).flatMap((paired) =>
       (["answer", "bridge"] as const).map((before) => ({ paired, before })),
     ),
   )(

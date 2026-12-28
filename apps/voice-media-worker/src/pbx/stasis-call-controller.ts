@@ -4566,6 +4566,24 @@ export class StasisCallController extends EventEmitter {
     );
   }
 
+  /** The events of calls that ended while the ARI socket was down are lost. */
+  async endLostCalls(): Promise<void> {
+    if (!this.ariClient.getChannel) return;
+    await Promise.all(
+      [...this.calls.values()].map(async (call) => {
+        if (await this.isStillPresent(this.carrierRef(call))) return;
+        if (this.stopped || this.calls.get(call.channelId) !== call) return;
+        this.markCallerLost(call);
+        await this.beginEvictDestroyedCarrierCall(call);
+      }),
+    );
+  }
+
+  private markCallerLost(call: CallState): void {
+    call.bridgeLegDestroyed = true;
+    call.carrierDestroyed = true;
+  }
+
   /** This later caller has the id of a caller that never ended, as far as this
    * controller was told. */
   private canClaimIdOfLiveCaller(
@@ -4599,8 +4617,7 @@ export class StasisCallController extends EventEmitter {
       const isThere =
         (await isHeldBy(this.channelIdentity(event.channel))) && !later.ended;
       if (!this.stopped && this.calls.get(channelId) === holder) {
-        holder.bridgeLegDestroyed = true;
-        holder.carrierDestroyed = true;
+        this.markCallerLost(holder);
         if (!isThere) {
           await this.beginEvictDestroyedCarrierCall(holder);
           // It left Stasis, but PBX may still have it.
