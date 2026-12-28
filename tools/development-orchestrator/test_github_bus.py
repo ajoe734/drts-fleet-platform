@@ -11594,6 +11594,88 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
             }]
         return obs, runs, replies
 
+    def test_merged_pr_run_identity_must_agree_with_its_links_and_candidate(self) -> None:
+        api = f"https://api.github.com/repos/{self.REPO}"
+        conflicts = {
+            "head_commit": {"id": self.SHA2},
+            "head_repository": {"full_name": "other/repo"},
+            "url": f"{api}/actions/runs/9202",
+            "workflow_url": f"{api}/actions/workflows/102",
+            "jobs_url": f"{api}/actions/runs/9201/attempts/2/jobs",
+            "previous_attempt_url": f"{api}/actions/runs/9201/attempts/1",
+        }
+        for linked, field in itertools.product(((), (0,), (0, 1)), conflicts):
+            with self.subTest(linked=linked, run_field=field):
+                obs, runs, replies = self._approved_merged_inputs(linked=linked)
+                runs[0][field] = conflicts[field]
+                self._assert_merged_receipt(obs, runs, replies, accepted=False)
+
+        for linked in ((0,), (0, 1)):
+            for field, value in (
+                ("url", f"{api}/pulls/{self.PR + 1}"),
+                ("html_url", self.pr_url.replace(self.REPO, "other/repo")),
+                ("head", {"repo": {"url": "https://api.github.com/repos/other/repo"}}),
+                ("base", {"repo": {"id": 456}}),
+            ):
+                with self.subTest(linked=linked, pr_field=field):
+                    obs, runs, replies = self._approved_merged_inputs(linked=linked)
+                    runs[0]["repository"] = {"id": 123}
+                    runs[0]["pull_requests"][0][field] = value
+                    self._assert_merged_receipt(obs, runs, replies, accepted=False)
+
+    def test_merged_pr_run_identities_must_agree_across_workflows(self) -> None:
+        for field, left, right in (
+            ("workflow_id", 101, 101),
+            ("repository", {"id": 111}, {"id": 222}),
+            ("head_commit", {"tree_id": "a" * 40}, {"tree_id": "b" * 40}),
+            ("node_id", "same-run", "same-run"),
+            ("check_suite_id", 999, 999),
+            ("check_suite_node_id", "same-suite", "same-suite"),
+        ):
+            with self.subTest(run_field=field):
+                obs, runs, replies = self._approved_merged_inputs(linked=(0,))
+                runs[0][field], runs[1][field] = left, right
+                self._assert_merged_receipt(obs, runs, replies, accepted=False)
+
+        for field, left, right in (
+            ("id", 555, 556),
+            ("node_id", "pr-one", "pr-two"),
+            ("base", {"sha": "a" * 40}, {"sha": "b" * 40}),
+            ("head", {"repo": {"owner": {"id": 77}}}, {"repo": {"owner": {"id": 78}}}),
+        ):
+            with self.subTest(pr_field=field):
+                obs, runs, replies = self._approved_merged_inputs(linked=(0, 1))
+                for run, value in zip(runs, (left, right)):
+                    run["pull_requests"][0][field] = value
+                self._assert_merged_receipt(obs, runs, replies, accepted=False)
+
+    def test_merged_pr_run_identity_accepts_consistent_optional_fields_on_sibling_retry(self) -> None:
+        api = f"https://api.github.com/repos/{self.REPO}"
+        for linked in ((), (0,), (1,), (0, 1)):
+            with self.subTest(linked=linked):
+                obs, runs, replies = self._approved_merged_inputs(linked=linked, ci_attempt=2)
+                for run in runs:
+                    url = f"{api}/actions/runs/{run['id']}"
+                    run.update(
+                        url=url, jobs_url=f"{url}/attempts/{run['run_attempt']}/jobs",
+                        workflow_url=f"{api}/actions/workflows/{run['workflow_id']}",
+                        head_commit={"id": self.SHA1, "tree_id": "c" * 40}, repository={"id": 77},
+                    )
+                    for pr in run["pull_requests"]:
+                        pr.update(url=f"{api}/pulls/{self.PR}", html_url=self.pr_url, id=555)
+                        pr["head"]["repo"] = {"url": api, "id": 77}
+                runs[0]["previous_attempt_url"] = f"{api}/actions/runs/9201/attempts/1"
+                for path, response in replies.items():
+                    if "/runs/" not in path:
+                        continue
+                    for job in response[0]["jobs"]:
+                        job.update(
+                            url=f"{api}/actions/jobs/{job['id']}", node_id=f"job-{job['id']}",
+                            check_run_url=f"{api}/check-runs/{job['id']}",
+                            run_url=f"{api}/actions/runs/{job['run_id']}",
+                        )
+                self._assert_merged_receipt(obs, runs, replies, accepted=True)
+
     def test_merged_pr_mixed_links_require_each_job_from_the_correct_attempt(self) -> None:
         prefix = f"repos/{self.REPO}/actions"
         for linked in ((0,), (1,), (0, 1)):
