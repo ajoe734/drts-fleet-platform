@@ -1764,4 +1764,180 @@ describe("G1 concurrent applyHeartbeatTracking coalescing and safety boundaries"
       vi.resetModules();
     }
   });
+
+  it("P1-1a cross-process: persists driver switch boundary across resetModules for seed, watch, and task while allowing same-driver restarts", async () => {
+    vi.useFakeTimers();
+    const startTime = Date.parse("2026-12-28T01:44:21.255Z");
+    vi.setSystemTime(startTime);
+
+    const sharedStore = new Map<string, string>();
+    const driverStorage = {
+      getItemAsync: async (key: string) => sharedStore.get(key) ?? null,
+      setItemAsync: async (key: string, value: string) => {
+        sharedStore.set(key, value);
+      },
+      deleteItemAsync: async (key: string) => {
+        sharedStore.delete(key);
+      },
+    };
+
+    const loadProcess = async (initial: {
+      provisioned: boolean;
+      driverId: string;
+      sessionEpoch: number;
+    }) => {
+      vi.resetModules();
+      taskDefined = false;
+      taskHandler = null;
+      watchCallback = null;
+      let provisioned = initial.provisioned;
+      let driverId = initial.driverId;
+      let sessionEpoch = initial.sessionEpoch;
+      const epochListeners = new Set<() => void>();
+      const clearHandlers = new Set<() => Promise<void> | void>();
+
+      vi.doMock("@/lib/api-client", () => ({
+        driverStorage,
+        formatDriverError: (error: unknown, fallback: string) =>
+          error instanceof Error ? error.message : fallback,
+        sanitizeLogMessage: (value: string | undefined) => value ?? null,
+        isDriverIdentityProvisioned: () => provisioned,
+        getDriverId: () => driverId,
+        getDriverSessionEpoch: () => sessionEpoch,
+        subscribeDriverSessionEpoch: (listener: () => void) => {
+          epochListeners.add(listener);
+          return () => epochListeners.delete(listener);
+        },
+        registerProtectedCacheClearHandler: (
+          handler: () => Promise<void> | void,
+        ) => {
+          clearHandlers.add(handler);
+          return () => clearHandlers.delete(handler);
+        },
+      }));
+
+      const heartbeat = await import("@/lib/driver-location-heartbeat");
+      return {
+        heartbeat,
+        logout: async () => {
+          provisioned = false;
+          sessionEpoch += 1;
+          for (const listener of [...epochListeners]) listener();
+          for (const handler of [...clearHandlers]) await handler();
+        },
+        signIn: (nextDriverId: string) => {
+          provisioned = true;
+          driverId = nextDriverId;
+          sessionEpoch += 1;
+          for (const listener of [...epochListeners]) listener();
+        },
+      };
+    };
+
+    try {
+      // Process 1: Driver A records a fix at t, then logs out at t + 1s.
+      const proc1 = await loadProcess({
+        provisioned: true,
+        driverId: "drv-a",
+        sessionEpoch: 1,
+      });
+      getLastKnownPositionAsync.mockResolvedValueOnce(
+        createLocation(startTime, 25.033, 121.56),
+      );
+      await proc1.heartbeat.syncDriverLocationHeartbeat(
+        {
+          taskId: "task-a",
+          driverId: "drv-a",
+          vehicleId: "VEH-a",
+          status: "on_trip",
+        },
+        { requestPermissions: false },
+      );
+      await flushHeartbeatQueue();
+      expect(enqueueDriverLocationEvent).toHaveBeenCalledTimes(1);
+
+      vi.setSystemTime(startTime + 1_000);
+      await proc1.logout();
+      expect(sharedStore.has("drts.driver.locationSampleBoundary")).toBe(true);
+
+      // Process 2: same driver A signs back in after restart -> cached point still allowed.
+      vi.setSystemTime(startTime + 4_000);
+      const proc2 = await loadProcess({
+        provisioned: false,
+        driverId: "drv-a",
+        sessionEpoch: 2,
+      });
+      proc2.signIn("drv-a");
+      getLastKnownPositionAsync.mockResolvedValueOnce(
+        createLocation(startTime, 25.033, 121.56),
+      );
+      await proc2.heartbeat.syncDriverLocationHeartbeat(
+        {
+          taskId: "task-a",
+          driverId: "drv-a",
+          vehicleId: "VEH-a",
+          status: "on_trip",
+        },
+        { requestPermissions: false },
+      );
+      await flushHeartbeatQueue();
+      expect(proc2.heartbeat.getLatestDriverLocationUpdate()).toMatchObject({
+        longitude: 121.56,
+      });
+      expect(enqueueDriverLocationEvent).toHaveBeenCalledTimes(2);
+
+      // Logout A again, restart into Process 3, activate B -> seed, watch, and task all reject A's old fix.
+      vi.setSystemTime(startTime + 5_000);
+      await proc2.logout();
+
+      vi.setSystemTime(startTime + 10_000);
+      const proc3 = await loadProcess({
+        provisioned: false,
+        driverId: "drv-a",
+        sessionEpoch: 3,
+      });
+      proc3.signIn("drv-b");
+      getLastKnownPositionAsync.mockResolvedValueOnce(
+        createLocation(startTime, 25.033, 121.56),
+      );
+      getCurrentPositionAsync.mockResolvedValueOnce(null);
+      await proc3.heartbeat.syncDriverLocationHeartbeat(
+        {
+          taskId: "task-b",
+          driverId: "drv-b",
+          vehicleId: "VEH-b",
+          status: "on_trip",
+        },
+        { requestPermissions: false },
+      );
+      await flushHeartbeatQueue();
+      expect(proc3.heartbeat.getLatestDriverLocationUpdate()).toBeNull();
+      expect(enqueueDriverLocationEvent).toHaveBeenCalledTimes(2);
+
+      watchCallback?.(createLocation(startTime + 2_000, 25.033, 121.561));
+      await taskHandler?.({
+        data: {
+          locations: [createLocation(startTime + 3_000, 25.033, 121.562)],
+        },
+      });
+      await flushHeartbeatQueue();
+      expect(proc3.heartbeat.getLatestDriverLocationUpdate()).toBeNull();
+      expect(enqueueDriverLocationEvent).toHaveBeenCalledTimes(2);
+
+      await taskHandler?.({
+        data: {
+          locations: [createLocation(startTime + 10_000, 25.033, 121.563)],
+        },
+      });
+      await flushHeartbeatQueue();
+      expect(proc3.heartbeat.getLatestDriverLocationUpdate()).toMatchObject({
+        longitude: 121.563,
+      });
+      expect(enqueueDriverLocationEvent).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+      vi.doUnmock("@/lib/api-client");
+      vi.resetModules();
+    }
+  });
 });

@@ -19,6 +19,7 @@ import {
 } from "@/lib/driver-location-offline-queue";
 
 const DRIVER_LOCATION_TASK_NAME = "drts-driver-location-heartbeat";
+const LOCATION_SAMPLE_BOUNDARY_KEY = "drts.driver.locationSampleBoundary";
 const HEARTBEAT_INTERVAL_MS = 15_000;
 const TRACKED_TASK_STATUSES = new Set([
   "accepted",
@@ -129,6 +130,25 @@ let inFlightApply: InFlightApply | null = null;
 let lastSettledApply: SettledApply | null = null;
 let protectedCacheClearUnregister: (() => void) | null = null;
 let sessionEpochUnsubscribe: (() => void) | null = null;
+type PersistedLocationSampleBoundary = {
+  lastObservedDriverId: string | null;
+  lastObservedSampleTimestampMs: number | null;
+  priorDriverIdBeforeLogout: string | null;
+  priorDriverEndedAtMs: number | null;
+  priorDriverLastSampleTimestampMs: number | null;
+  driverSwitchMinSampleTimestampMs: number | null;
+  driverSwitchPriorSampleMaxTimestampMs: number | null;
+};
+
+type PreHydrationBoundaryEvent =
+  | { type: "transition"; driverId: string | null; atMs: number }
+  | { type: "sample"; driverId: string; recordedAtMs: number };
+
+type LocationSampleBoundaryStorage = {
+  getItemAsync(key: string): Promise<string | null>;
+  setItemAsync(key: string, value: string): Promise<void>;
+};
+
 let lastObservedDriverId: string | null = null;
 let lastObservedSampleTimestampMs: number | null = null;
 let priorDriverIdBeforeLogout: string | null = null;
@@ -136,36 +156,110 @@ let priorDriverEndedAtMs: number | null = null;
 let priorDriverLastSampleTimestampMs: number | null = null;
 let driverSwitchMinSampleTimestampMs: number | null = null;
 let driverSwitchPriorSampleMaxTimestampMs: number | null = null;
+let boundaryHydrated = false;
+let boundaryHydrationPromise: Promise<void> | null = null;
+let preHydrationBoundaryEvents: PreHydrationBoundaryEvent[] = [];
+let boundaryPersistPromise: Promise<void> | null = null;
+let boundaryPersistDirty = false;
+let lastPersistedBoundaryJson: string | null = null;
 
-function noteSessionDriverTransition(rawNextDriverId: string | null) {
+function resolveDriverStorage(): LocationSampleBoundaryStorage | null {
+  try {
+    const storage = driverApiClient.driverStorage;
+    if (
+      storage &&
+      typeof storage.getItemAsync === "function" &&
+      typeof storage.setItemAsync === "function"
+    ) {
+      return storage;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function parseBoundaryDriverId(value: unknown): string | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
+function parseBoundaryTimestamp(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? value
+    : null;
+}
+
+function snapshotLocationSampleBoundary(): PersistedLocationSampleBoundary {
+  return {
+    lastObservedDriverId,
+    lastObservedSampleTimestampMs,
+    priorDriverIdBeforeLogout,
+    priorDriverEndedAtMs,
+    priorDriverLastSampleTimestampMs,
+    driverSwitchMinSampleTimestampMs,
+    driverSwitchPriorSampleMaxTimestampMs,
+  };
+}
+
+function applyPersistedBoundaryState(
+  parsed: Partial<PersistedLocationSampleBoundary>,
+): void {
+  lastObservedDriverId = parseBoundaryDriverId(parsed.lastObservedDriverId);
+  lastObservedSampleTimestampMs = parseBoundaryTimestamp(
+    parsed.lastObservedSampleTimestampMs,
+  );
+  priorDriverIdBeforeLogout = parseBoundaryDriverId(
+    parsed.priorDriverIdBeforeLogout,
+  );
+  priorDriverEndedAtMs = parseBoundaryTimestamp(parsed.priorDriverEndedAtMs);
+  priorDriverLastSampleTimestampMs = parseBoundaryTimestamp(
+    parsed.priorDriverLastSampleTimestampMs,
+  );
+  driverSwitchMinSampleTimestampMs = parseBoundaryTimestamp(
+    parsed.driverSwitchMinSampleTimestampMs,
+  );
+  driverSwitchPriorSampleMaxTimestampMs = parseBoundaryTimestamp(
+    parsed.driverSwitchPriorSampleMaxTimestampMs,
+  );
+}
+
+function applySessionDriverTransitionInMemory(
+  rawNextDriverId: string | null,
+  atMs: number,
+): boolean {
   const nextDriverId = rawNextDriverId?.trim() || null;
   if (nextDriverId === null) {
     if (lastObservedDriverId !== null) {
       priorDriverIdBeforeLogout = lastObservedDriverId;
-      priorDriverEndedAtMs = Date.now();
+      priorDriverEndedAtMs = atMs;
       priorDriverLastSampleTimestampMs = lastObservedSampleTimestampMs;
       lastObservedDriverId = null;
       lastObservedSampleTimestampMs = null;
+      return true;
     }
-    return;
+    return false;
   }
 
   if (lastObservedDriverId !== null && lastObservedDriverId !== nextDriverId) {
-    driverSwitchMinSampleTimestampMs = Date.now();
+    driverSwitchMinSampleTimestampMs = atMs;
     driverSwitchPriorSampleMaxTimestampMs = lastObservedSampleTimestampMs;
     priorDriverIdBeforeLogout = null;
     priorDriverEndedAtMs = null;
     priorDriverLastSampleTimestampMs = null;
     lastObservedDriverId = nextDriverId;
     lastObservedSampleTimestampMs = null;
-    return;
+    return true;
   }
 
   if (lastObservedDriverId === null && priorDriverIdBeforeLogout !== null) {
     if (priorDriverIdBeforeLogout !== nextDriverId) {
       driverSwitchMinSampleTimestampMs = Math.max(
         priorDriverEndedAtMs ?? 0,
-        Date.now(),
+        atMs,
       );
       driverSwitchPriorSampleMaxTimestampMs = priorDriverLastSampleTimestampMs;
     }
@@ -174,11 +268,190 @@ function noteSessionDriverTransition(rawNextDriverId: string | null) {
     priorDriverLastSampleTimestampMs = null;
     lastObservedDriverId = nextDriverId;
     lastObservedSampleTimestampMs = null;
-    return;
+    return true;
   }
 
   if (lastObservedDriverId === null) {
     lastObservedDriverId = nextDriverId;
+    return true;
+  }
+
+  return false;
+}
+
+function applyObservedSampleInMemory(
+  ownerDriverId: string | null,
+  recordedAtMs: number,
+): boolean {
+  if (
+    ownerDriverId === null ||
+    ownerDriverId !== lastObservedDriverId ||
+    !Number.isFinite(recordedAtMs) ||
+    recordedAtMs <= 0
+  ) {
+    return false;
+  }
+  const nextTimestamp =
+    lastObservedSampleTimestampMs === null
+      ? recordedAtMs
+      : Math.max(lastObservedSampleTimestampMs, recordedAtMs);
+  if (nextTimestamp === lastObservedSampleTimestampMs) {
+    return false;
+  }
+  lastObservedSampleTimestampMs = nextTimestamp;
+  return true;
+}
+
+function persistLocationSampleBoundaryNow(): void {
+  if (!boundaryHydrated) {
+    return;
+  }
+  const storage = resolveDriverStorage();
+  if (!storage) {
+    return;
+  }
+  const initialPayload = JSON.stringify(snapshotLocationSampleBoundary());
+  if (initialPayload === lastPersistedBoundaryJson) {
+    return;
+  }
+  if (boundaryPersistPromise) {
+    boundaryPersistDirty = true;
+    return;
+  }
+  const runPersist = async () => {
+    try {
+      while (true) {
+        boundaryPersistDirty = false;
+        const payload = JSON.stringify(snapshotLocationSampleBoundary());
+        if (payload === lastPersistedBoundaryJson) {
+          break;
+        }
+        try {
+          await storage.setItemAsync(LOCATION_SAMPLE_BOUNDARY_KEY, payload);
+          lastPersistedBoundaryJson = payload;
+        } catch {
+          break;
+        }
+        if (!boundaryPersistDirty) {
+          break;
+        }
+      }
+    } finally {
+      boundaryPersistPromise = null;
+    }
+  };
+  boundaryPersistPromise = runPersist();
+}
+
+function ensureLocationSampleBoundaryLoaded(): Promise<void> {
+  if (boundaryHydrated) {
+    return Promise.resolve();
+  }
+  if (boundaryHydrationPromise) {
+    return boundaryHydrationPromise;
+  }
+  const storage = resolveDriverStorage();
+  if (!storage) {
+    boundaryHydrated = true;
+    preHydrationBoundaryEvents = [];
+    return Promise.resolve();
+  }
+  boundaryHydrationPromise = (async () => {
+    let loadedRaw: string | null = null;
+    try {
+      loadedRaw = await storage.getItemAsync(LOCATION_SAMPLE_BOUNDARY_KEY);
+    } catch {
+      loadedRaw = null;
+    }
+
+    let hydratedFromStorage = false;
+    if (loadedRaw) {
+      try {
+        const parsed = JSON.parse(
+          loadedRaw,
+        ) as Partial<PersistedLocationSampleBoundary> | null;
+        if (parsed && typeof parsed === "object") {
+          applyPersistedBoundaryState(parsed);
+          hydratedFromStorage = true;
+          lastPersistedBoundaryJson = JSON.stringify(
+            snapshotLocationSampleBoundary(),
+          );
+        }
+      } catch {
+        // Ignore malformed persisted boundary; replay buffered events safely.
+      }
+    }
+
+    const queuedEvents = preHydrationBoundaryEvents;
+    preHydrationBoundaryEvents = [];
+    let changedAfterLoad = !hydratedFromStorage && loadedRaw !== null;
+    for (const event of queuedEvents) {
+      if (event.type === "transition") {
+        if (applySessionDriverTransitionInMemory(event.driverId, event.atMs)) {
+          changedAfterLoad = true;
+        }
+      } else if (
+        applyObservedSampleInMemory(event.driverId, event.recordedAtMs)
+      ) {
+        changedAfterLoad = true;
+      }
+    }
+
+    boundaryHydrated = true;
+    if (changedAfterLoad) {
+      persistLocationSampleBoundaryNow();
+    }
+  })().finally(() => {
+    boundaryHydrationPromise = null;
+  });
+  return boundaryHydrationPromise;
+}
+
+async function flushLocationSampleBoundaryPersistence(): Promise<void> {
+  await ensureLocationSampleBoundaryLoaded();
+  while (boundaryPersistPromise) {
+    await boundaryPersistPromise;
+  }
+}
+
+function noteSessionDriverTransition(rawNextDriverId: string | null) {
+  const nextDriverId = rawNextDriverId?.trim() || null;
+  const atMs = Date.now();
+  const changed = applySessionDriverTransitionInMemory(nextDriverId, atMs);
+  if (!boundaryHydrated) {
+    preHydrationBoundaryEvents.push({
+      type: "transition",
+      driverId: nextDriverId,
+      atMs,
+    });
+    void ensureLocationSampleBoundaryLoaded();
+    return;
+  }
+  if (changed) {
+    persistLocationSampleBoundaryNow();
+  }
+}
+
+function noteObservedDriverSample(
+  ownerDriverId: string | null,
+  recordedAtMs: number,
+) {
+  const normalizedOwner = ownerDriverId?.trim() || null;
+  if (!normalizedOwner || !Number.isFinite(recordedAtMs) || recordedAtMs <= 0) {
+    return;
+  }
+  const changed = applyObservedSampleInMemory(normalizedOwner, recordedAtMs);
+  if (!boundaryHydrated) {
+    preHydrationBoundaryEvents.push({
+      type: "sample",
+      driverId: normalizedOwner,
+      recordedAtMs,
+    });
+    void ensureLocationSampleBoundaryLoaded();
+    return;
+  }
+  if (changed) {
+    persistLocationSampleBoundaryNow();
   }
 }
 
@@ -304,12 +577,11 @@ function resetLocationStateForSessionChange() {
 }
 
 function ensureProtectedCacheClearRegistration() {
-  if (lastObservedDriverId === null) {
-    const initialDriverId = safeGetDriverId();
-    if (initialDriverId) {
-      lastObservedDriverId = initialDriverId;
-    }
+  const initialDriverId = safeGetDriverId();
+  if (initialDriverId) {
+    noteSessionDriverTransition(initialDriverId);
   }
+  void ensureLocationSampleBoundaryLoaded();
   if (!sessionEpochUnsubscribe) {
     const subscribe = resolveSessionEpochSubscriber();
     if (subscribe) {
@@ -326,6 +598,7 @@ function ensureProtectedCacheClearRegistration() {
     return;
   }
   protectedCacheClearUnregister = registerHandler(async () => {
+    await flushLocationSampleBoundaryPersistence();
     if (
       sessionEpochUnsubscribe !== null &&
       safeIsDriverIdentityProvisioned() &&
@@ -530,13 +803,10 @@ function emitLocationUpdate(
 ) {
   latestUpdate = update;
   latestUpdateOwnerDriverId = ownerDriverId;
-  if (ownerDriverId !== null && ownerDriverId === lastObservedDriverId) {
+  if (ownerDriverId !== null) {
     const recordedAtMs = Date.parse(update.recordedAt);
     if (!Number.isNaN(recordedAtMs)) {
-      lastObservedSampleTimestampMs =
-        lastObservedSampleTimestampMs === null
-          ? recordedAtMs
-          : Math.max(lastObservedSampleTimestampMs, recordedAtMs);
+      noteObservedDriverSample(ownerDriverId, recordedAtMs);
     }
   }
 
@@ -732,6 +1002,10 @@ if (!TaskManager.isTaskDefined(DRIVER_LOCATION_TASK_NAME)) {
         return;
       }
 
+      if (!boundaryHydrated) {
+        await ensureLocationSampleBoundaryLoaded();
+      }
+
       if (
         transportMode !== "background" ||
         !activeTrackingSession ||
@@ -765,6 +1039,7 @@ if (!TaskManager.isTaskDefined(DRIVER_LOCATION_TASK_NAME)) {
 
 export function initializeDriverLocationHeartbeat() {
   ensureProtectedCacheClearRegistration();
+  void ensureLocationSampleBoundaryLoaded();
   void initializeDriverLocationOfflineQueue();
   installReviewLocationProducer();
   return DRIVER_LOCATION_TASK_NAME;
@@ -1002,7 +1277,7 @@ export async function stopDriverLocationHeartbeat(options?: {
   }
 
   // Until the last position is saved, not until it is sent.
-  await heartbeatQueue;
+  await Promise.all([heartbeatQueue, flushLocationSampleBoundaryPersistence()]);
 }
 
 function isSameTrackingTarget(a: TrackingTarget, b: TrackingTarget): boolean {
@@ -1110,6 +1385,9 @@ async function runApplyHeartbeatTracking(
     !isSameSessionIdentity(applySession, readCurrentSessionIdentity());
   try {
     await initializeDriverLocationOfflineQueue();
+    if (!boundaryHydrated) {
+      await ensureLocationSampleBoundaryLoaded();
+    }
     if (isStaleApply()) {
       return resolveSupersededApplyResult(target);
     }

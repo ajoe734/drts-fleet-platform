@@ -967,6 +967,8 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
     signedInAs?: "a" | "b";
     useRealSqlite?: boolean;
     captureTaskHandler?: boolean;
+    sharedStore?: Map<string, string>;
+    sharedSqliteDb?: import("node:sqlite").DatabaseSync;
     onSecureStoreGet?: (
       key: string,
       value: string | null,
@@ -1024,8 +1026,10 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
         headers: { "Content-Type": "application/json" },
       });
 
-    const store = new Map<string, string>();
-    store.set("drts.driver.deviceId", "device-shared");
+    const store = options.sharedStore ?? new Map<string, string>();
+    if (!store.has("drts.driver.deviceId")) {
+      store.set("drts.driver.deviceId", "device-shared");
+    }
     if (options.signedInAs) {
       store.set(
         "drts.driver.session",
@@ -1190,11 +1194,13 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
             withTransactionAsync: async (run: () => Promise<void>) => run(),
           };
         }
-        const database = new DatabaseSync(":memory:");
+        const database = options.sharedSqliteDb ?? new DatabaseSync(":memory:");
         sqliteDb = database;
         return {
           closeAsync: async () => {
-            database.close();
+            if (!options.sharedSqliteDb) {
+              database.close();
+            }
             if (sqliteDb === database) {
               sqliteDb = null;
             }
@@ -1361,7 +1367,7 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
         if (offlineQueue) {
           await offlineQueue.__resetDriverLocationOfflineQueueForTests();
         }
-        if (sqliteDb) {
+        if (sqliteDb && !options.sharedSqliteDb) {
           sqliteDb.close();
           sqliteDb = null;
         }
@@ -1405,25 +1411,32 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
       resolvePaused(false);
       await env.settleReal();
 
-      expect(
-        env.requests.filter(
-          (r) =>
-            r.method === "GET" &&
-            r.path === "/api/driver/tasks" &&
-            r.auth === "Bearer access-b",
-        ),
-      ).toHaveLength(1);
-      expect(
-        env.requests.filter(
-          (r) =>
-            r.method === "POST" &&
-            r.path === "/api/driver/profile/push-devices" &&
-            r.auth === "Bearer access-b",
-        ),
-      ).toHaveLength(1);
-      expect(env.heartbeat.getActiveDriverHeartbeatWorkState()).toBe("on_trip");
-      expect(env.heartbeat.getActiveDriverHeartbeatTaskId()).toBe(
-        "task-driver-b",
+      await vi.waitFor(
+        () => {
+          expect(
+            env.requests.filter(
+              (r) =>
+                r.method === "GET" &&
+                r.path === "/api/driver/tasks" &&
+                r.auth === "Bearer access-b",
+            ),
+          ).toHaveLength(1);
+          expect(
+            env.requests.filter(
+              (r) =>
+                r.method === "POST" &&
+                r.path === "/api/driver/profile/push-devices" &&
+                r.auth === "Bearer access-b",
+            ),
+          ).toHaveLength(1);
+          expect(env.heartbeat.getActiveDriverHeartbeatWorkState()).toBe(
+            "on_trip",
+          );
+          expect(env.heartbeat.getActiveDriverHeartbeatTaskId()).toBe(
+            "task-driver-b",
+          );
+        },
+        { timeout: 2_000 },
       );
       expect(env.router.replace).not.toHaveBeenCalled();
     } finally {
@@ -1485,25 +1498,32 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
       );
       await env.settleReal();
 
-      expect(
-        env.requests.filter(
-          (r) =>
-            r.method === "GET" &&
-            r.path === "/api/driver/tasks" &&
-            r.auth === "Bearer access-b",
-        ),
-      ).toHaveLength(1);
-      expect(
-        env.requests.filter(
-          (r) =>
-            r.method === "POST" &&
-            r.path === "/api/driver/profile/push-devices" &&
-            r.auth === "Bearer access-b",
-        ),
-      ).toHaveLength(1);
-      expect(env.heartbeat.getActiveDriverHeartbeatWorkState()).toBe("on_trip");
-      expect(env.heartbeat.getActiveDriverHeartbeatTaskId()).toBe(
-        "task-driver-b",
+      await vi.waitFor(
+        () => {
+          expect(
+            env.requests.filter(
+              (r) =>
+                r.method === "GET" &&
+                r.path === "/api/driver/tasks" &&
+                r.auth === "Bearer access-b",
+            ),
+          ).toHaveLength(1);
+          expect(
+            env.requests.filter(
+              (r) =>
+                r.method === "POST" &&
+                r.path === "/api/driver/profile/push-devices" &&
+                r.auth === "Bearer access-b",
+            ),
+          ).toHaveLength(1);
+          expect(env.heartbeat.getActiveDriverHeartbeatWorkState()).toBe(
+            "on_trip",
+          );
+          expect(env.heartbeat.getActiveDriverHeartbeatTaskId()).toBe(
+            "task-driver-b",
+          );
+        },
+        { timeout: 2_000 },
       );
     } finally {
       await env.cleanup();
@@ -2265,7 +2285,12 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
     try {
       const taskHandler = env.getTaskHandler();
       expect(taskHandler).not.toBeNull();
-      expect(env.heartbeat.getActiveDriverHeartbeatTaskId()).toBe("task-a");
+      await vi.waitFor(
+        () => {
+          expect(env.heartbeat.getActiveDriverHeartbeatTaskId()).toBe("task-a");
+        },
+        { timeout: 2_000 },
+      );
 
       const heldAEvent = {
         data: {
@@ -2695,7 +2720,12 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
     try {
       const taskHandler = env.getTaskHandler();
       expect(taskHandler).not.toBeNull();
-      expect(env.heartbeat.getActiveDriverHeartbeatTaskId()).toBe("task-a");
+      await vi.waitFor(
+        () => {
+          expect(env.heartbeat.getActiveDriverHeartbeatTaskId()).toBe("task-a");
+        },
+        { timeout: 2_000 },
+      );
 
       pauseNextDeviceId = true;
       await taskHandler!({
@@ -2873,7 +2903,12 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
     try {
       const taskHandler = env.getTaskHandler();
       expect(taskHandler).not.toBeNull();
-      expect(env.heartbeat.getActiveDriverHeartbeatTaskId()).toBe("task-a");
+      await vi.waitFor(
+        () => {
+          expect(env.heartbeat.getActiveDriverHeartbeatTaskId()).toBe("task-a");
+        },
+        { timeout: 2_000 },
+      );
 
       // Queue 55 offline rows for Driver A (exceeding FLUSH_BATCH_SIZE = 50).
       const aEventIds: string[] = [];
@@ -2954,6 +2989,499 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
       expect(env.getSqliteRows()).toHaveLength(0);
     } finally {
       await env.cleanup();
+    }
+  });
+
+  it("P1-1a cross-process (logout -> restart -> activate B): rejects Driver A's cached OS last-known position and falls back to fresh B fix", async () => {
+    const startTime = Date.parse("2026-12-28T01:44:21.255Z");
+    vi.useFakeTimers({ now: startTime, toFake: ["Date"] });
+    const { DatabaseSync } = await import("node:sqlite");
+    const sharedStore = new Map<string, string>();
+    const sharedDb = new DatabaseSync(":memory:");
+    const batchCalls: Array<{
+      auth: string | null;
+      items: Array<Record<string, unknown>>;
+    }> = [];
+    let currentFix: Record<string, unknown> | null = null;
+
+    const makeOptions = (signedInAs?: "a" | "b") => ({
+      signedInAs,
+      useRealSqlite: true,
+      captureTaskHandler: true,
+      sharedStore,
+      sharedSqliteDb: sharedDb,
+      getLastKnownPositionAsync: async () => ({
+        coords: { latitude: 25.033, longitude: 121.56, accuracy: 5 },
+        timestamp: startTime,
+      }),
+      getCurrentPositionAsync: async () => currentFix,
+      onTasks: (auth: string | null) =>
+        new Response(
+          JSON.stringify({
+            data: [
+              auth === "Bearer access-a"
+                ? {
+                    taskId: "task-a",
+                    driverId: "drv-a",
+                    vehicleId: "VEH-a",
+                    status: "on_trip",
+                  }
+                : {
+                    taskId: "task-b",
+                    driverId: "drv-b",
+                    vehicleId: "VEH-b",
+                    status: "on_trip",
+                  },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      onLocationBatch: (
+        auth: string | null,
+        body: { items?: Array<Record<string, unknown>> },
+      ) => {
+        const items = body.items ?? [];
+        batchCalls.push({ auth, items });
+        return new Response(
+          JSON.stringify({
+            data: {
+              items: items.map((item) => ({
+                eventId: String(item.eventId),
+                accepted: true,
+                duplicate: false,
+                currentLocationUpdated: true,
+                serverReceivedAt: new Date().toISOString(),
+              })),
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      },
+    });
+
+    try {
+      const env1 = await mountRealSessionBootstrapApp(makeOptions("a"));
+      await env1.settleReal();
+      const aItems = batchCalls
+        .filter((c) => c.auth === "Bearer access-a")
+        .flatMap((c) => c.items);
+      expect(aItems).toHaveLength(1);
+      expect(aItems[0]).toMatchObject({
+        driverId: "drv-a",
+        taskId: "task-a",
+        lng: 121.56,
+      });
+
+      vi.setSystemTime(startTime + 1_000);
+      await env1.api.revokeDriverDeviceBinding();
+      await env1.cleanup();
+      mounted.pop()?.unmount();
+
+      // Simulate cold restart (+6s) with shared SecureStore, SQLite, and OS cache.
+      vi.setSystemTime(startTime + 6_000);
+      const env2 = await mountRealSessionBootstrapApp(makeOptions());
+      try {
+        vi.setSystemTime(startTime + 10_000);
+        const outcome = await env2.api.activateDriverDevice("simulated");
+        expect(outcome).toBe("activated");
+        await env2.settleReal();
+
+        expect(env2.heartbeat.getLatestDriverLocationUpdate()).toBeNull();
+        expect(
+          batchCalls
+            .filter((c) => c.auth === "Bearer access-b")
+            .flatMap((c) => c.items),
+        ).toHaveLength(0);
+
+        // Fallback to getCurrentPositionAsync delivers B's fresh point.
+        currentFix = {
+          coords: { latitude: 25.033, longitude: 121.563, accuracy: 5 },
+          timestamp: startTime + 11_000,
+        };
+        vi.setSystemTime(startTime + 11_000);
+        await env2.heartbeat.syncDriverLocationHeartbeat(
+          {
+            taskId: "task-b",
+            driverId: "drv-b",
+            vehicleId: "VEH-b",
+            status: "on_trip",
+          },
+          { requestPermissions: false },
+        );
+        await env2.settleReal();
+        expect(env2.heartbeat.getLatestDriverLocationUpdate()).toMatchObject({
+          longitude: 121.563,
+          recordedAt: new Date(startTime + 11_000).toISOString(),
+        });
+        await env2.getTaskHandler()!({
+          data: { locations: [currentFix] },
+        });
+        await env2.settleReal();
+        const bItems = batchCalls
+          .filter((c) => c.auth === "Bearer access-b")
+          .flatMap((c) => c.items);
+        expect(bItems).toHaveLength(1);
+        expect(bItems[0]).toMatchObject({
+          driverId: "drv-b",
+          taskId: "task-b",
+          lng: 121.563,
+          recordedAt: new Date(startTime + 11_000).toISOString(),
+        });
+      } finally {
+        await env2.cleanup();
+      }
+    } finally {
+      sharedDb.close();
+    }
+  });
+
+  it("P1-1a cross-process (logout -> activate B -> restart): keeps rejecting A's cache while preserving B's own +4s sample", async () => {
+    const startTime = Date.parse("2026-12-28T01:44:21.255Z");
+    vi.useFakeTimers({ now: startTime, toFake: ["Date"] });
+    const { DatabaseSync } = await import("node:sqlite");
+    const sharedStore = new Map<string, string>();
+    const sharedDb = new DatabaseSync(":memory:");
+    const batchCalls: Array<{
+      auth: string | null;
+      items: Array<Record<string, unknown>>;
+    }> = [];
+    let cachedLastKnown: Record<string, unknown> | null = {
+      coords: { latitude: 25.033, longitude: 121.56, accuracy: 5 },
+      timestamp: startTime,
+    };
+
+    const makeOptions = (signedInAs?: "a" | "b") => ({
+      signedInAs,
+      useRealSqlite: true,
+      captureTaskHandler: true,
+      sharedStore,
+      sharedSqliteDb: sharedDb,
+      getLastKnownPositionAsync: async () => cachedLastKnown,
+      getCurrentPositionAsync: async () => null,
+      onTasks: (auth: string | null) =>
+        new Response(
+          JSON.stringify({
+            data: [
+              auth === "Bearer access-a"
+                ? {
+                    taskId: "task-a",
+                    driverId: "drv-a",
+                    vehicleId: "VEH-a",
+                    status: "on_trip",
+                  }
+                : {
+                    taskId: "task-b",
+                    driverId: "drv-b",
+                    vehicleId: "VEH-b",
+                    status: "on_trip",
+                  },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      onLocationBatch: (
+        auth: string | null,
+        body: { items?: Array<Record<string, unknown>> },
+      ) => {
+        const items = body.items ?? [];
+        batchCalls.push({ auth, items });
+        return new Response(
+          JSON.stringify({
+            data: {
+              items: items.map((item) => ({
+                eventId: String(item.eventId),
+                accepted: true,
+                duplicate: false,
+                currentLocationUpdated: true,
+                serverReceivedAt: new Date().toISOString(),
+              })),
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      },
+    });
+
+    try {
+      const env1 = await mountRealSessionBootstrapApp(makeOptions("a"));
+      await env1.settleReal();
+      vi.setSystemTime(startTime + 1_000);
+      await env1.api.revokeDriverDeviceBinding();
+      vi.setSystemTime(startTime + 3_000);
+      const outcome = await env1.api.activateDriverDevice("simulated");
+      expect(outcome).toBe("activated");
+      await env1.settleReal();
+      expect(env1.heartbeat.getLatestDriverLocationUpdate()).toBeNull();
+      await env1.cleanup();
+      mounted.pop()?.unmount();
+
+      // Restart at +6s: A's cached sample at t is still rejected.
+      vi.setSystemTime(startTime + 6_000);
+      const env2 = await mountRealSessionBootstrapApp(makeOptions());
+      try {
+        await env2.settleReal();
+        expect(env2.heartbeat.getLatestDriverLocationUpdate()).toBeNull();
+        expect(
+          batchCalls
+            .filter((c) => c.auth === "Bearer access-b")
+            .flatMap((c) => c.items),
+        ).toHaveLength(0);
+
+        // B's own sample at +4s (after +3s switch, before +6s restart) is NOT blocked by restart.
+        cachedLastKnown = {
+          coords: { latitude: 25.033, longitude: 121.563, accuracy: 5 },
+          timestamp: startTime + 4_000,
+        };
+        await env2.getTaskHandler()!({
+          data: { locations: [cachedLastKnown] },
+        });
+        await env2.settleReal();
+        const bItems = batchCalls
+          .filter((c) => c.auth === "Bearer access-b")
+          .flatMap((c) => c.items);
+        expect(bItems).toHaveLength(1);
+        expect(bItems[0]).toMatchObject({
+          driverId: "drv-b",
+          taskId: "task-b",
+          lng: 121.563,
+          recordedAt: new Date(startTime + 4_000).toISOString(),
+        });
+      } finally {
+        await env2.cleanup();
+      }
+    } finally {
+      sharedDb.close();
+    }
+  });
+
+  it("P1-1a cross-process (TaskManager): rejects delayed Driver A event delivered to new task handler after B activates", async () => {
+    const startTime = Date.parse("2026-12-28T01:44:21.255Z");
+    vi.useFakeTimers({ now: startTime, toFake: ["Date"] });
+    const { DatabaseSync } = await import("node:sqlite");
+    const sharedStore = new Map<string, string>();
+    const sharedDb = new DatabaseSync(":memory:");
+    const batchCalls: Array<{
+      auth: string | null;
+      items: Array<Record<string, unknown>>;
+    }> = [];
+
+    const makeOptions = (signedInAs?: "a" | "b") => ({
+      signedInAs,
+      useRealSqlite: true,
+      captureTaskHandler: true,
+      sharedStore,
+      sharedSqliteDb: sharedDb,
+      getLastKnownPositionAsync: async () => null,
+      getCurrentPositionAsync: async () => null,
+      onTasks: (auth: string | null) =>
+        new Response(
+          JSON.stringify({
+            data: [
+              auth === "Bearer access-a"
+                ? {
+                    taskId: "task-a",
+                    driverId: "drv-a",
+                    vehicleId: "VEH-a",
+                    status: "on_trip",
+                  }
+                : {
+                    taskId: "task-b",
+                    driverId: "drv-b",
+                    vehicleId: "VEH-b",
+                    status: "on_trip",
+                  },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      onLocationBatch: (
+        auth: string | null,
+        body: { items?: Array<Record<string, unknown>> },
+      ) => {
+        const items = body.items ?? [];
+        batchCalls.push({ auth, items });
+        return new Response(
+          JSON.stringify({
+            data: {
+              items: items.map((item) => ({
+                eventId: String(item.eventId),
+                accepted: true,
+                duplicate: false,
+                currentLocationUpdated: true,
+                serverReceivedAt: new Date().toISOString(),
+              })),
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      },
+    });
+
+    try {
+      const env1 = await mountRealSessionBootstrapApp(makeOptions("a"));
+      await env1.settleReal();
+      vi.setSystemTime(startTime + 1_000);
+      await env1.api.revokeDriverDeviceBinding();
+      await env1.cleanup();
+      mounted.pop()?.unmount();
+
+      vi.setSystemTime(startTime + 15_000);
+      const env2 = await mountRealSessionBootstrapApp(makeOptions());
+      try {
+        vi.setSystemTime(startTime + 30_000);
+        await env2.api.activateDriverDevice("simulated");
+        await env2.settleReal();
+
+        const taskHandler = env2.getTaskHandler();
+        expect(taskHandler).not.toBeNull();
+        await taskHandler!({
+          data: {
+            locations: [
+              {
+                coords: { latitude: 25.033, longitude: 121.56, accuracy: 5 },
+                timestamp: startTime,
+              },
+            ],
+          },
+        });
+        vi.setSystemTime(startTime + 31_000);
+        await taskHandler!({
+          data: {
+            locations: [
+              {
+                coords: { latitude: 25.033, longitude: 121.563, accuracy: 5 },
+                timestamp: startTime + 31_000,
+              },
+            ],
+          },
+        });
+        await env2.settleReal();
+
+        const bItems = batchCalls
+          .filter((c) => c.auth === "Bearer access-b")
+          .flatMap((c) => c.items);
+        expect(bItems.map((item) => item.lng)).toEqual([121.563]);
+        expect(bItems[0]).toMatchObject({
+          driverId: "drv-b",
+          taskId: "task-b",
+          recordedAt: new Date(startTime + 31_000).toISOString(),
+        });
+      } finally {
+        await env2.cleanup();
+      }
+    } finally {
+      sharedDb.close();
+    }
+  });
+
+  it("P1-1a cross-process control: preserves same-driver last-known fix, delayed task event, and offline replay across restart and re-login", async () => {
+    const startTime = Date.parse("2026-12-28T01:44:21.255Z");
+    vi.useFakeTimers({ now: startTime, toFake: ["Date"] });
+    const { DatabaseSync } = await import("node:sqlite");
+    const sharedStore = new Map<string, string>();
+    const sharedDb = new DatabaseSync(":memory:");
+    let offline = true;
+    const deliveredLngs: number[] = [];
+
+    const makeOptions = (signedInAs?: "a" | "b") => ({
+      signedInAs,
+      useRealSqlite: true,
+      captureTaskHandler: true,
+      sharedStore,
+      sharedSqliteDb: sharedDb,
+      onRegister: () => "a" as const,
+      getLastKnownPositionAsync: async () => ({
+        coords: { latitude: 25.033, longitude: 121.56, accuracy: 5 },
+        timestamp: startTime,
+      }),
+      getCurrentPositionAsync: async () => null,
+      onTasks: () =>
+        new Response(
+          JSON.stringify({
+            data: [
+              {
+                taskId: "task-a",
+                driverId: "drv-a",
+                vehicleId: "VEH-a",
+                status: "on_trip",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      onLocationBatch: (
+        _auth: string | null,
+        body: { items?: Array<Record<string, unknown>> },
+      ) => {
+        if (offline) {
+          return new Response(
+            JSON.stringify({ error: { message: "offline" } }),
+            { status: 503, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        const items = body.items ?? [];
+        for (const item of items) {
+          deliveredLngs.push(Number(item.lng));
+        }
+        return new Response(
+          JSON.stringify({
+            data: {
+              items: items.map((item) => ({
+                eventId: String(item.eventId),
+                accepted: true,
+                duplicate: false,
+                currentLocationUpdated: true,
+                serverReceivedAt: new Date().toISOString(),
+              })),
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      },
+    });
+
+    try {
+      // 1) Force-stop restart without logout preserves A's cached fix and queued offline row.
+      const env1 = await mountRealSessionBootstrapApp(makeOptions("a"));
+      await env1.settleReal();
+      expect(env1.getSqliteRows()).toHaveLength(1);
+      await env1.cleanup();
+      mounted.pop()?.unmount();
+
+      vi.setSystemTime(startTime + 6_000);
+      const env2 = await mountRealSessionBootstrapApp(makeOptions());
+      await env2.settleReal();
+      expect(env2.heartbeat.getLatestDriverLocationUpdate()).toMatchObject({
+        longitude: 121.56,
+        recordedAt: new Date(startTime).toISOString(),
+      });
+
+      // 2) Logout -> restart -> same driver A re-login keeps cached last-known, delayed fix, and replays offline queue.
+      vi.setSystemTime(startTime + 7_000);
+      await env2.api.revokeDriverDeviceBinding();
+      await env2.cleanup();
+      mounted.pop()?.unmount();
+
+      offline = false;
+      vi.setSystemTime(startTime + 12_000);
+      const env3 = await mountRealSessionBootstrapApp(makeOptions());
+      try {
+        vi.setSystemTime(startTime + 15_000);
+        await env3.api.registerDriverDevice("012345", "0912345678");
+        await env3.settleReal();
+        vi.setSystemTime(startTime + 30_000);
+        await env3.offlineQueue!.flushDriverLocationQueue();
+        expect(env3.heartbeat.getLatestDriverLocationUpdate()).toMatchObject({
+          longitude: 121.56,
+          recordedAt: new Date(startTime).toISOString(),
+        });
+        expect(env3.getSqliteRows()).toHaveLength(0);
+        expect(deliveredLngs).toContain(121.56);
+      } finally {
+        await env3.cleanup();
+      }
+    } finally {
+      sharedDb.close();
     }
   });
 });
