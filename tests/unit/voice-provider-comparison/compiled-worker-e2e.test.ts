@@ -120,12 +120,19 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
       child.on("error", (err: NodeJS.ErrnoException) => errors.push(err.code ?? String(err)));
       const closed = new Promise<number | null>(resolve => child.once("close", resolve));
       const pending: Promise<boolean>[] = [];
+      let forceCount = 0;
+      let sendCount = 0;
       let connectedAtSend = false;
       expect(meter.beginCall(callId, {
         onForceHangup: (reason: string) => {
+          forceCount += 1;
+          sendCount += 1;
           pending.push(sendComparisonWorkerIpc(child, {
             kind: "force_close_provider_connections", reason,
-          }, { teardown: true }));
+          }, { teardown: true }).catch((err: NodeJS.ErrnoException) => {
+            errors.push(err.code ?? String(err));
+            return false;
+          }));
         },
       }).ok).toBe(true);
       meter.recordUsageEvent(callId, { input_tokens: 90, output_tokens: 10, total_tokens: 100 });
@@ -150,11 +157,11 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
         await Promise.all(pending);
         const spentBeforeEnd = meter.spentUsd;
         const end = meter.endCall(callId, { connectedToProvider: true });
-        expect({ connectedAtSend, errors, stopped: meter.stopped,
+        expect({ connectedAtSend, errors, forceCount, sendCount, stopped: meter.stopped,
           reason: meter.stopReason, spentBeforeEnd, spentAfterEnd: meter.spentUsd,
           unmetered: end.callSummary.unmetered_connections,
-        }).toEqual({ connectedAtSend: true, errors: [], stopped: true,
-          reason: "unmetered_provider_connection", spentBeforeEnd: 0.05352,
+        }).toEqual({ connectedAtSend: true, errors: [], forceCount: 1, sendCount: 1,
+          stopped: true, reason: "unmetered_provider_connection", spentBeforeEnd: 0.05352,
           spentAfterEnd: 0.05352, unmetered: 1,
         });
       } finally {
@@ -1471,9 +1478,16 @@ FakeSocket.instances = [];
         });
         const callId = "CALL_R6_1";
         const pendingSends: Promise<boolean>[] = [];
+        const sendErrors: unknown[] = [];
+        const trackSend = (promise: Promise<boolean>) => {
+          pendingSends.push(promise.catch(err => {
+            sendErrors.push(err);
+            return false;
+          }));
+        };
         const beginRes = meter.beginCall(callId, {
           onForceHangup: (reason: string) => {
-            if (child) pendingSends.push(sendComparisonWorkerIpc(child, {
+            if (child) trackSend(sendComparisonWorkerIpc(child, {
               kind: "force_close_provider_connections", reason,
             }, { teardown: true }));
           },
@@ -1550,7 +1564,7 @@ FakeSocket.instances = [];
             ipcBehavior === "bad_conn_reply" &&
             rec.kind === "provider_transcription_reserve"
           ) {
-            if (child) pendingSends.push(sendComparisonWorkerIpc(child, {
+            if (child) trackSend(sendComparisonWorkerIpc(child, {
               kind: "provider_transcription_reserve_decision",
               request_id: rec.request_id,
               connection_id: "conn-mismatch",
@@ -1564,7 +1578,7 @@ FakeSocket.instances = [];
             ipcBehavior === "missing_call_id_reply" &&
             rec.kind === "provider_transcription_reserve"
           ) {
-            if (child) pendingSends.push(sendComparisonWorkerIpc(child, {
+            if (child) trackSend(sendComparisonWorkerIpc(child, {
               kind: "provider_transcription_reserve_decision",
               request_id: rec.request_id,
               connection_id: rec.connection_id,
@@ -1586,6 +1600,7 @@ FakeSocket.instances = [];
         });
         expect(exitCode).toBe(0);
         await Promise.all(pendingSends);
+        expect(sendErrors).toEqual([]);
 
         const endRes = meter.endCall(callId, { connectedToProvider: true });
         const ledgerState = handle.getState();

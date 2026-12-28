@@ -1883,38 +1883,38 @@ export function createLiveVoiceComparisonDriver({
       }
       return;
     }
-    await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        rt.worker.off("message", onAck);
-        if (blocked) {
-          reject(new Error("s7_egress_block_ack_timeout"));
+    let onAck;
+    let timer;
+    const ack = new Promise((resolve, reject) => {
+      timer = setTimeout(() => {
+        if (blocked) reject(new Error("s7_egress_block_ack_timeout"));
+        else resolve();
+      }, 3_000);
+      if (typeof timer.unref === "function") timer.unref();
+      onAck = (msg) => {
+        if (msg?.kind !== "provider_egress_block_ack") return;
+        if (Boolean(msg.blocked) !== Boolean(blocked) && blocked) {
+          reject(new Error("s7_egress_block_not_acknowledged"));
         } else {
           resolve();
         }
-      }, 3_000);
-      if (typeof timer.unref === "function") timer.unref();
-      const onAck = (msg) => {
-        if (msg?.kind === "provider_egress_block_ack") {
-          clearTimeout(timer);
-          rt.worker.off("message", onAck);
-          if (Boolean(msg.blocked) !== Boolean(blocked) && blocked) {
-            reject(new Error("s7_egress_block_not_acknowledged"));
-          } else {
-            resolve();
-          }
-        }
       };
       rt.worker.on("message", onAck);
-      void sendComparisonWorkerIpc(rt.worker, {
-        kind: "set_provider_egress_blocked",
-        blocked: Boolean(blocked),
-        reason: reason ?? "s7_kill_switch_zero_egress",
-      }, { teardown: !blocked }).catch((err) => {
-        clearTimeout(timer);
-        rt.worker.off("message", onAck);
-        reject(err);
-      });
     });
+    try {
+      const [delivered] = await Promise.all([
+        sendComparisonWorkerIpc(rt.worker, {
+          kind: "set_provider_egress_blocked",
+          blocked: Boolean(blocked),
+          reason: reason ?? "s7_kill_switch_zero_egress",
+        }, { teardown: !blocked }),
+        ack,
+      ]);
+      if (blocked && !delivered) throw new Error("s7_worker_ipc_unavailable_for_egress_block");
+    } finally {
+      clearTimeout(timer);
+      rt.worker.off("message", onAck);
+    }
   }
 
   function triggerProxyBudgetStop(reason) {
@@ -2199,10 +2199,15 @@ export function createLiveVoiceComparisonDriver({
     if (!runtime) return;
     const r = runtime;
     runtime = null;
-    await sendComparisonWorkerIpc(r.worker, {
-      kind: "force_close_provider_connections",
-      reason: "runtime_shutdown",
-    }, { teardown: true });
+    let ipcError = null;
+    try {
+      await sendComparisonWorkerIpc(r.worker, {
+        kind: "force_close_provider_connections",
+        reason: "runtime_shutdown",
+      }, { teardown: true });
+    } catch (err) {
+      ipcError = err;
+    }
     try {
       if (r.worker.exitCode === null && !r.worker.killed) {
         r.worker.kill("SIGTERM");
@@ -2230,6 +2235,7 @@ export function createLiveVoiceComparisonDriver({
       r.proxy.close(),
       r.ttsProxy.close(),
     ]);
+    if (ipcError) throw ipcError;
   }
 
   async function openCall(rt, scenarioId, ani, signal) {
