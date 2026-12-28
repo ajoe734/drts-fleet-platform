@@ -2596,7 +2596,66 @@ test("B01 known fields, polite passenger subjects, service scope and Vosk ambigu
     ["我帮您叫车请问您从哪里上车", "pickup"],
     ["我帮您叫车请问您要去哪里", "dropoff"],
   ];
+  await checkB01Questions(t, rows);
+});
 
+test("B01 never lends the booked ride to an additional vehicle, stop or passenger", async (t) => {
+  const pickupAsk = "请问您从哪里上车";
+  const dropoffAsk = "请问您要去哪里";
+  const timingAsk = "请问您几点出发";
+  const partyAsk = "请问几位乘客";
+  const extraCar = "我帮您再安排一辆车";
+  const secondStop = "请问您要先去哪里再去哪里";
+  const extraRiders = "一位乘客还有几位要上车";
+
+  for (const ask of [pickupAsk, dropoffAsk, timingAsk, partyAsk]) {
+    await checkB01Questions(t, [
+      [extraCar + ask, "pardon", ask, ask, ask],
+      ["我再帮您叫一辆车" + ask, "pardon"],
+      [ask + extraCar, "pardon"],
+    ]);
+  }
+  await checkB01Questions(t, [
+    ["我帮您再叫一辆车" + dropoffAsk, "pardon"],
+    ["我幫您再派一台車\n" + timingAsk, "pardon"],
+    ["我再替您安排一部計程車，" + partyAsk, "pardon"],
+    ["我帮您叫一辆车，我再帮您叫一辆车，" + dropoffAsk, "correct"],
+    ["我幫您叫一台車，我幫您派一輛車，" + pickupAsk, "correct"],
+    [secondStop, "pardon", dropoffAsk, dropoffAsk, dropoffAsk],
+    ["请问您先在哪里下车再在哪里下车", "pardon"],
+    ["请问您先从哪里上车再从哪里上车", "pardon"],
+    ["请问您先去哪里然后去哪里", "pardon"],
+    ["請問從哪裡到哪裡再到哪裡", "pardon"],
+    ["您要去南港軟體園區二期，再去哪裡", "pardon", dropoffAsk],
+    ["上車地點是松壽路二十號，還有哪裡要上車", "pardon", pickupAsk],
+    ["我知道您的目的地了，再去哪裡", "pardon"],
+    ["還有哪裡要上車", "pardon"],
+    [extraRiders, "pardon", partyAsk, partyAsk, partyAsk],
+    ["一位乘客还有一位乘客对吗", "correct"],
+    ["您一个人还有几位乘客", "pardon"],
+    ["还有几位乘客要上车", "pardon"],
+    ["另外还有几位乘客", "pardon"],
+    ["您一位，另外還有幾位乘客", "pardon", partyAsk],
+    ["除了您還有幾位乘客", "pardon"],
+    ["還有一位乘客，" + dropoffAsk, "pardon"],
+    ["一位乘客，還有一名乘客，" + pickupAsk, "correct"],
+    // A new question, one origin plus one destination, or a request to repeat.
+    ["我帮您叫车" + pickupAsk, "pickup"],
+    ["我帮您叫一辆车" + dropoffAsk, "dropoff"],
+    ["另外" + pickupAsk, "pickup"],
+    ["再請問您要去哪裡", "dropoff"],
+    ["另外" + partyAsk, "party"],
+    ["您一位，另外" + pickupAsk, "pickup"],
+    ["我再幫您確認一下，您現在出發對嗎", "affirm", timingAsk],
+    ["請問您從哪裡上車再到哪裡下車", "route"],
+    ["請問您要在哪裡上車，然後要去哪裡", "route"],
+    ["您上車後再去哪裡", "dropoff"],
+    ["請再說一次", "pardon"],
+    ["請再說一次完整需求", "request", dropoffAsk],
+  ]);
+});
+
+async function checkB01Questions(t, rows) {
   for (const [q, expected, ...prior] of rows) {
     const s = await open(t, false);
     for (const earlier of prior) {
@@ -2624,7 +2683,7 @@ test("B01 known fields, polite passenger subjects, service scope and Vosk ambigu
       q,
     );
   }
-});
+}
 
 test("unresolved Vosk vehicle wording exhausts only the clarification limit, never the requested fields", async (t) => {
   const s = await open(t, false);

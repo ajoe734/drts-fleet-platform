@@ -798,6 +798,20 @@ const AGENT_REMARK_SAFE_TIME_LEAD =
 const AGENT_REMARK_LEAD_OPT = "(?:好的|好|了解|明白|收到|那|那麼|所以)?";
 const AGENT_REMARK_SUBJ = "(?:我(?:們|這邊)?|(?<!您|你)這邊|客服|[系係]統)";
 const AGENT_REMARK_BEN = "(?:(?:幫|為|替)(?:您|你))";
+// 再 may qualify a question or confirmation. When it qualifies dispatch
+// (on either side of 幫您), the single B01 booking cannot supply the facts.
+const ADDITIONAL_DISPATCH_RE = new RegExp(
+  "(?:再|又|另外|另|多|加|額外|還有)(?:" +
+    AGENT_REMARK_SUBJ +
+    ")?" +
+    AGENT_REMARK_MOD +
+    "(?:" +
+    AGENT_REMARK_BEN +
+    AGENT_REMARK_MOD +
+    ")?" +
+    "(?:叫|派|安排|訂車|下單|建單|找司機|請司機|一[台臺輛部]車)",
+  "u",
+);
 const AGENT_REMARK_CURRENT_TRIP_OBJ =
   "(?:(?:這趟|這次|本次|現在|馬上|即時)?(?:叫車|派車|用車|訂車|接送|搭車|計程車|車子?)|(?:這趟|這次|本次)(?:的)?(?:行程|訂單|叫車|派車|用車|接送|搭車|計程車|車子?)?|一(?:台|輛|部)(?:計程車|車))";
 const AGENT_REMARK_DRIVER_PICKUP_TAIL =
@@ -1059,7 +1073,7 @@ const REPORT_REQUEST =
 const INFORMATION_LEAD =
   "(?:我(?:們|這邊)?(?:不|還沒)知道|我(?:們|這邊)?想(?:要)?(?:知道|了解|瞭解|確認|核對|問))";
 const WH_PLACE_FRAME_LEAD_RE = new RegExp(
-  "^(?:您好|你好|好的|好|了解|明白|收到|謝謝|感謝|那|那麼|所以|另外|還有|請問|想請問|再請問|" +
+  "^(?:您好|你好|好的|好|了解|明白|收到|謝謝|感謝|那|那麼|所以|另外|還有|然後|接著|請問|想請問|再請問|" +
     REPORT_REQUEST +
     "|" +
     INFORMATION_LEAD +
@@ -1268,6 +1282,16 @@ const ANCHORED_PASSENGER_DROPOFF_NON_WH_PREFIX_RE = new RegExp(
   "u",
 );
 const WH_BRIDGE_CONNECTOR_RE = /^(?:之?後)?(?:再|然後|接著|並|和|與|跟|以及)?/u;
+const NEXT_STOP_RE = new RegExp(
+  "(?:還有|再|(?:然後|接著)(?:請問)?)(?:您|你)?(?:要|想)?(?:從|由|在|去|到|往|前往)?(?:" +
+    WH_PLACE +
+    "|" +
+    PICKUP_ROLE_NOUN +
+    "|" +
+    DROPOFF_ROLE_NOUN +
+    ")",
+  "u",
+);
 const WH_NON_WH_BRIDGE_RE = new RegExp(
   "^(?:那|那麼|另外|還有|然後|接著|並|和|與|跟|以及)?" +
     "(?:(?:您|你)(?:這邊|這趟|這次|本次)?(?:的)?)?$",
@@ -1593,6 +1617,12 @@ function scanWhPlaceAsks(clause) {
         ambiguous = true;
         break;
       }
+    }
+    // One origin and one destination. Do not fold two stops of the
+    // same role into a single field when the ASR supplies no punctuation.
+    if (resolvedRole === "pickup" ? pickup : dropoff) {
+      ambiguous = true;
+      break;
     }
     if (resolvedRole === "pickup") pickup = true;
     if (resolvedRole === "dropoff") dropoff = true;
@@ -2301,6 +2331,10 @@ function stripOpenWhFrame(clause) {
     .replace(OPEN_WH_LEAD_RE, "")
     .replace(OPEN_WH_TAIL_RE, "");
 }
+// Test the unstripped turn. 還有幾位 asks for an additional group,
+// whereas 另外請問幾位 and 再請問幾位 still ask for the total.
+const ADDITIONAL_PASSENGER_RE =
+  /(?:還有|另外|另有|額外|再加|多加|多|再)(?:有|加上?|要|是)?(?:(?:幾|多少|1|一)(?:位|名|個?人)(?!座)|(?:乘客|搭車|乘車)?人數|乘客數)/u;
 const OPEN_PARTY_SCHEMAS = [
   /^(?:(?:您|你)們?(?:這邊|這趟|這次|本次)?(?:的)?|(?:這趟|這次|本次)(?:叫車|搭車|乘車|坐車|搭乘)?(?:的)?)?(?:乘客(?:這邊)?(?:總共|一共|共|大概|大約|預計|預估|會|要|想|想要|打算|準備|是|為|有)*|(?:總共|一共|共|大概|大約|預計|預估|會|要|想|想要|打算|準備|是|為|有)*)(?:幾(?:位|名|個?人)|多少(?:位|名|個?人))(?:乘客|客人|旅客)?(?:(?:要|想|想要|打算|準備|需要|會|來)?(?:搭車|乘車|坐車|搭乘|上車|出發|同行|搭|坐|乘))?$/u,
   /^(?:(?:您|你)們?(?:這邊|這趟|這次|本次)?(?:的)?|(?:這趟|這次|本次)(?:叫車|搭車|乘車|坐車|搭乘)?(?:的)?)?(?:要|想)?(?:的)?(?:(?:乘客|搭車|乘車|坐車|搭乘)?人數|乘客數)(?:這邊|這裡|的話)?(?:大概|大約|預計|預估|總共|一共|共|會|要|想|是|為|有)*(?:幾(?:位|名|個?人)?|多少(?:位|名|個?人)?)$/u,
@@ -2599,20 +2633,24 @@ function questionBranch(text, history) {
   )) {
     if (parseZhInt(m[1]) !== 2) return "correct";
   }
+  let hasPassenger = false;
   for (const m of norm.matchAll(
-    /(?:^|[^第哪這那每任0-9零〇一二兩三四五六七八九十百千廿])(\d+|[零〇一二兩三四五六七八九十百千廿]+)(?:位|名|個?人)(?!座)/gu,
+    /(?<![第哪這那每任0-9零〇一二兩三四五六七八九十百千廿])(\d+|[零〇一二兩三四五六七八九十百千廿]+)(?:位|名|個?人)(?!座)/gu,
   )) {
-    if (parseZhInt(m[1]) !== 1) return "correct";
+    if (hasPassenger || parseZhInt(m[1]) !== 1) return "correct";
+    hasPassenger = true;
   }
   for (const m of norm.matchAll(
     /第(\d+|[零〇一二兩三四五六七八九十百千廿]+)(?:位|名|個?人)(?!座)/gu,
   )) {
     if (parseZhInt(m[1]) !== 1) return "correct";
   }
+  let hasVehicle = false;
   for (const m of norm.matchAll(
-    /(?:^|[^哪這那每任0-9零〇一二兩三四五六七八九十百千廿])(\d+|[零〇一二兩三四五六七八九十百千廿]+)[台輛部](?:計程車|專車|車)/gu,
+    /(?<![哪這那每任0-9零〇一二兩三四五六七八九十百千廿])(\d+|[零〇一二兩三四五六七八九十百千廿]+)[台臺輛部](?:計程車|專車|車)/gu,
   )) {
-    if (parseZhInt(m[1]) !== 1) return "correct";
+    if (hasVehicle || parseZhInt(m[1]) !== 1) return "correct";
+    hasVehicle = true;
   }
   const hasImmediateChoice =
     /(?:現在|馬上|立即|即時).{0,6}(?:還是|或).{0,6}(?:預約|預定)|(?:預約|預定).{0,6}(?:還是|或).{0,6}(?:現在|馬上|立即|即時)/u.test(
@@ -2744,10 +2782,12 @@ function questionBranch(text, history) {
       norm,
     );
   const hasOutOfScopeTrip =
+    ADDITIONAL_DISPATCH_RE.test(norm) ||
     /回程|返程|來回|往返|雙程|去程|(?:上一?|下一?|前一?|另一?|另外一?|別|再一?)[趟程]|(?:上一?|下一?|前一?|另一|另外一)次|上次|下次|之前那[趟次]|昨天|昨晚|前天|第[2-9二三四五六七八九十\d]+[趟程單筆台輛部]|加叫|多叫|順便(?:叫|訂|安排)|再叫一[趟台輛部]|一起(?:叫|訂|安排)|(?:另|另外|多)一?[台輛部](?:計程車|專車|車)/u.test(
       norm,
     );
   const hasOutOfScopePassenger =
+    ADDITIONAL_PASSENGER_RE.test(norm) ||
     /(?:另一(?:位|名|個)|另外一(?:位|名|個)|其他(?:乘客|客人|旅客|人)|別(?:的(?:乘客|客人|旅客|人)|人)|他人|朋友|同事|家人|親戚|親友|客戶|主管|老闆|太太|老公|丈夫|妻子|伴侶|同學)/u.test(
       norm,
     );
@@ -2870,8 +2910,8 @@ function questionBranch(text, history) {
   // Repeating the last sound is ambiguous even immediately after request.
   // The whole turn must explicitly identify the full request.
   if (explicitFullRepeat) return "request";
-  let hasOpenPickupAsk = false;
-  let hasOpenDropoffAsk = false;
+  let pickupCount = 0;
+  let dropoffCount = 0;
   let hasUnresolvedOpenWh = false;
   const matchAnchoredNonWh = (c, re) => {
     return [...c.clause.matchAll(re)].filter((m) => {
@@ -2951,8 +2991,18 @@ function questionBranch(text, history) {
       c.polarDropoff ||
       c.polarParty ||
       c.polarTiming;
-    if (c.openPickup) hasOpenPickupAsk = true;
-    if (c.openDropoff) hasOpenDropoffAsk = true;
+    // Count statements as well as questions before narrowing to the
+    // requested field. A known destination followed by 再去哪裡 is a new stop.
+    const route = c.asksRoute || c.polarRoute;
+    if (route || c.openPickup || c.polarPickup) pickupCount++;
+    if (route || c.openDropoff || c.polarDropoff) dropoffCount++;
+    if (
+      pickupCount > 1 ||
+      dropoffCount > 1 ||
+      pickupNonWhMatches.length + Number(c.wh.pickup) > 1 ||
+      dropoffNonWhMatches.length + Number(c.wh.dropoff) > 1
+    )
+      return "pardon";
     if (
       openWhCue.test(c.clause) &&
       (WH_CONFLICT_POLAR_RE.test(c.clause) ||
@@ -2975,6 +3025,14 @@ function questionBranch(text, history) {
         break;
       }
     }
+  }
+  const hasOpenPickupAsk = nonAckClauses.some((c) => c.openPickup);
+  const hasOpenDropoffAsk = nonAckClauses.some((c) => c.openDropoff);
+  const nextStop = NEXT_STOP_RE.exec(norm);
+  if (nextStop && (hasOpenPickupAsk || hasOpenDropoffAsk)) {
+    const before = norm.slice(0, nextStop.index);
+    // 再 can link the single pickup to its destination (上車後再去哪裡).
+    if (!stopRoleFlags(before).pickup || !hasOpenDropoffAsk) return "pardon";
   }
   const hasAnyOpenAsk = nonAckClauses.some(
     (c) =>
@@ -3034,6 +3092,7 @@ function questionBranch(text, history) {
 
   const hasOpenRouteAsk = nonAckClauses.some((c) => c.asksRoute);
   const hasOpenPartyAsk = nonAckClauses.some((c) => c.openParty);
+  if (hasPassenger && hasOpenPartyAsk) return "pardon";
   const hasExplicitTimingAsk = nonAckClauses.some((c) => c.explicitTiming);
   const hasExplicitPolarRoute = nonAckClauses.some(
     (c) => c.isQuestion && c.hasPolarMarker && c.polarRoute,
