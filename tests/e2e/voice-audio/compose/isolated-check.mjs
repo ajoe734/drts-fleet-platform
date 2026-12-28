@@ -11,6 +11,7 @@ import {
   digestBytes,
   manifestSha256,
 } from "../evidence/format.mjs";
+import { archiveDiagnostic, checkRefusalRun } from "./booking-integration.mjs";
 import { confirmedBooking } from "./booking-consent.mjs";
 import { verifyRejection } from "./rejection-call.mjs";
 import { SMOKE_STEP_IDS } from "./smoke-plan.mjs";
@@ -377,6 +378,8 @@ const checks = {
   measuredAll: Object.keys(fields).length === 19 && !missing.length,
   cleanAfterMeasurement: isDeepStrictEqual(before, afterLifecycle),
 };
+let frozen;
+let refusalScope;
 let entryPoint = null;
 let negative = null;
 let rejection = null;
@@ -384,7 +387,7 @@ if (Object.values(checks).every(Boolean)) {
   const measured = Object.fromEntries(
     Object.entries(fields).map(([name, field]) => [name, field.value]),
   );
-  const frozen = {
+  frozen = {
     ...scope,
     ...measured,
     runNamespaceHash: randomBytes(32).toString("hex"),
@@ -411,10 +414,11 @@ if (Object.values(checks).every(Boolean)) {
       negative.cleanup.length === 4 &&
       negative.cleanup.every((s) => s.status === "released")
     ) {
-      rejection = await runEntryPoint(
-        { ...frozen, runNamespaceHash: randomBytes(32).toString("hex") },
-        "refusal",
-      );
+      refusalScope = {
+        ...frozen,
+        runNamespaceHash: randomBytes(32).toString("hex"),
+      };
+      rejection = await runEntryPoint(refusalScope, "refusal");
     }
   }
 }
@@ -475,6 +479,7 @@ try {
   const { utterances } = JSON.parse(
     read("tests/fixtures/voice-audio-e2e/manifest.json"),
   );
+  const refusedDispatch = bookingLog("dispatch", rejection);
   checks.rejection = verifyRejection({
     candidate: candidateSha,
     refusalSha256: utterances.find(
@@ -483,8 +488,15 @@ try {
     positive: { ...entryPoint, booking },
     control: negative,
     run: rejection,
-    booking: bookingLog("booking", rejection),
-    dispatch: bookingLog("dispatch", rejection),
+    booking:
+      rejection &&
+      checkRefusalRun(
+        refusalScope,
+        rejection,
+        read(`${env.VOICE_COMPOSE_LOGS}/call-${rejection.runId}/booking.json`),
+        refusedDispatch,
+      ),
+    dispatch: refusedDispatch,
   });
 } catch (error) {
   refusalFailure = error.code ?? "missing_refusal_evidence";
@@ -492,7 +504,37 @@ try {
 checks.nothingWrittenToStdout = stdoutWrites === 0;
 checks.nothingLeftAtTheEnd = isDeepStrictEqual(before, after);
 checks.noSecretInEvidence = filesWithSecrets(evidence).length === 0;
+let diagnosticArchive = null;
+let archiveFailure = null;
+if (Object.values(checks).every(Boolean)) {
+  try {
+    const { stdout: pbx } = await run(
+      "tar",
+      [
+        "-xzOf",
+        env.VOICE_COMPOSE_PBX_PACKAGE,
+        "opt/drts-pbx/share/drts-build.json",
+      ],
+      { encoding: "buffer", timeout: 10000 },
+    );
+    diagnosticArchive = await archiveDiagnostic(
+      evidence,
+      `${env.VOICE_COMPOSE_LOGS}/call-${entryPoint.runId}`,
+      frozen,
+      entryPoint,
+      pbx,
+    );
+  } catch (error) {
+    archiveFailure = /^[a-z_]+$/u.test(error?.code)
+      ? error.code
+      : "archive_failed";
+  }
+}
+checks.privateDiagnostic = Boolean(diagnosticArchive);
+checks.noSecretInEvidence &&= filesWithSecrets(evidence).length === 0;
 save("receipt.json", {
+  diagnosticArchive,
+  archiveFailure,
   startedAt,
   finishedAt: new Date().toISOString(),
   candidateSha,
@@ -511,6 +553,7 @@ console.log(
   JSON.stringify(
     {
       failed,
+      archiveFailure,
       missing,
       acquire: lifecycle.firstFailure,
       formal: entryPoint?.firstFailure,
