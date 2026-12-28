@@ -20220,8 +20220,14 @@ describe("paired carrier media start phase", () => {
         beforeAdmit: (id) => (id === "chan-1" ? admit.promise : undefined),
       });
       try {
-        await f.fireAri(f.makeInbound("chan-1"));
+        const inbound1 = f.makeInbound("chan-1");
+        pbx.held.set("chan-1", inbound1.channel);
+        await f.fireAri(inbound1);
         await reconnectAri(f);
+        // The check after the reconnect still finds this caller. It leaves
+        // later, and the event that says so is lost.
+        await flushAsync();
+        expect(f.gateway.controller.activeCarrierCalls).toBe(1);
         const inbound2 = f.makeInbound("chan-2");
         pbx.held.set("chan-2", inbound2.channel);
         await f.fireAri(inbound2);
