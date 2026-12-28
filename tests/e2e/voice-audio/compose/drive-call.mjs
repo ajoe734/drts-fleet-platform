@@ -1,5 +1,6 @@
 import {
   readBookingCapture,
+  readPairedRecording,
   bookingDisclosure,
   readRecordingEvidence,
   completeDtmf,
@@ -594,9 +595,12 @@ export function bookingReadback(run, fixture, store, tools) {
           return;
         if (
           !close ||
-          !evidenceRef ||
+          typeof evidenceRef !== "string" ||
+          !evidenceRef.trim() ||
           report.recording !== "completed" ||
-          !report.order_bound ||
+          report.recording_error != null ||
+          report.order_bound !== true ||
+          report.dispatch_error != null ||
           report.dispatch !== "completed" ||
           !s.job_id
         )
@@ -1344,18 +1348,58 @@ async function runBooking({
           : confirmation.status === "passed"),
       "booking_interrupted",
     );
+    const readPair = async (receipt) =>
+      readPairedRecording({
+        modules,
+        objects: current.recordingStore.objects,
+        journal: await new modules.VoiceBookingRepository(
+          run.database,
+        ).readRecordingContinuation(armed.session),
+        brandId: fixture.brandId,
+        disclosure: disclosed.disclosure,
+        audio: disclosure.audio,
+        recordingRefSha256: receipt.recordingRefSha256,
+        closureSha256: receipt.closure,
+      });
+    if (booked.status === "passed") {
+      const ends = current.events
+        .slice(offset)
+        .filter(
+          (e) => e.type === "StasisEnd" && e.channel?.id === links.caller,
+        );
+      trace.paired = await readPair(trace);
+      requireCheck(
+        ends.length === 1 &&
+          ends[0].asterisk_id === disclosed.consent.asteriskId &&
+          Date.parse(ends[0].timestamp) >=
+            Date.parse(disclosed.disclosure.captureStartedAt) +
+              trace.paired.durationMs,
+        "recording_stasis_end",
+      );
+    }
     trace.booking = booked.status;
     trace.effects = await modules.effects(run);
     return {
       booked,
       async verifyDispatch(dispatchSignal) {
-        const dispatchTrace = {};
+        const dispatchTrace = { call: trace.call, session: trace.session };
         try {
+          if (booked.status !== "passed") {
+            dispatchTrace.result = booked;
+            return booked;
+          }
           const result = await readback.dispatch(
             dispatchSignal,
             undefined,
             dispatchTrace,
           );
+          if (result.status === "passed") {
+            dispatchTrace.paired = await readPair(dispatchTrace);
+            requireCheck(
+              isDeepStrictEqual(dispatchTrace.paired, trace.paired),
+              "lost_recording",
+            );
+          }
           dispatchTrace.result = result;
           return result;
         } finally {

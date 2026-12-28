@@ -143,6 +143,7 @@ async function startRecordingStore() {
     throw error;
   }
   return {
+    objects: bucket.objects,
     environment: {
       ...bucket.environment,
       VOICE_RECORDING_S3_ENDPOINT: "http://" + at(PORTS.recording),
@@ -207,6 +208,18 @@ export const isolatedSystem = Object.freeze({
         ...load("../provider/native-tool-events.ts"),
         ...load("../provider/full-booking/database.ts"),
         ...load("../api-db/readback.ts"),
+        ...load(
+          "../../../../apps/voice-media-worker/src/recording/object-store-recorder.ts",
+        ),
+        ...load(
+          "../../../../apps/voice-media-worker/src/recording/immutable-manifest.ts",
+        ),
+        ...load(
+          "../../../../apps/voice-media-worker/src/recording/final-manifest.ts",
+        ),
+        ...load(
+          "../../../../apps/voice-media-worker/src/recording/pbx-recorded-playback.ts",
+        ),
         VoiceBookingRepository: load(
           "../../../../apps/api/src/modules/voice-booking/voice-booking.repository.ts",
         ).VoiceBookingRepository,

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { matchesHeardNoticeAudio } from "../scenario/ua-caller.mjs";
@@ -800,4 +801,202 @@ export function bookingDisclosure(exchange, expected, schema) {
     appliedThroughSequence: next,
     sessionVersion: session.session_version,
   };
+}
+
+// Inspect the versions actually written to this run's loopback S3 bucket.
+// Reuse the Worker's manifest, object metadata and PCM verifiers. Neither
+// the caller's WAV nor the packets on the bridge are recorder input.
+export async function readPairedRecording({
+  modules,
+  objects,
+  journal,
+  brandId,
+  disclosure,
+  audio,
+  recordingRefSha256,
+  closureSha256,
+}) {
+  const { voiceSessionId, carrierLegId, callId, startMs, endMs } = disclosure;
+  const scope = {
+    brandId,
+    callId,
+    legId: carrierLegId,
+    recordingId: sha(JSON.stringify([voiceSessionId, carrierLegId])),
+  };
+  function one(kind) {
+    const rows = journal.filter((row) => row.kind === kind);
+    checkConsent(
+      rows.length === 1 && rows[0].eventKey === kind,
+      "recording_journal",
+    );
+    return rows[0].payload;
+  }
+  const { endMs: duration, ...terminal } = one("closure");
+  const { manifestRef, coverage, ...final } = one("finalized");
+  const close = {
+    voiceSessionId,
+    pbxCarrierLegId: carrierLegId,
+    endedAt: terminal.endedAt,
+    endMs: duration,
+  };
+  const origin = Date.parse(disclosure.captureStartedAt);
+  checkConsent(
+    journal.every((row) => isDeepStrictEqual(row.scope, scope)) &&
+      isDeepStrictEqual(final.scope, scope) &&
+      final.recordingId === scope.recordingId &&
+      isDeepStrictEqual(coverage, {
+        startMs: 0,
+        endMs: duration,
+        channels: ["inbound", "outbound"],
+        closedEventId: terminal.closedEventId,
+        endedAt: terminal.endedAt,
+      }) &&
+      origin + duration === Date.parse(terminal.endedAt) &&
+      sha(JSON.stringify(close)) === closureSha256 &&
+      sha(manifestRef.objectKey) === recordingRefSha256 &&
+      sha(audio) === disclosure.audioSha256,
+    "recording_identity",
+  );
+
+  const version = (key, id) => {
+    const rows = objects.filter(
+      (obj) => obj.key === key && obj.versionId === id,
+    );
+    checkConsent(rows.length === 1, "recording_version");
+    return rows[0];
+  };
+  const store = new modules.ObjectStoreRecorderObjectStore({
+    async getObjectVersion(key, id) {
+      const { versionId, body, storedAt, metadata } = version(key, id);
+      return {
+        versionId,
+        body,
+        storedAt: new Date(Math.floor(storedAt / 1000) * 1000).toISOString(),
+        metadata: Object.fromEntries(
+          Object.entries(metadata).map(([name, value]) => [
+            name.replace(/^x-amz-meta-/u, ""),
+            value,
+          ]),
+        ),
+      };
+    },
+  });
+  const manifest = await new modules.FinalRecordingManifests(
+    new modules.ImmutableRecordingManifests(store),
+  ).read(scope, manifestRef);
+  const segments = journal
+    .filter((row) => row.kind === "segment")
+    .map((row) => row.payload);
+  checkConsent(
+    manifest.endMs === duration &&
+      isDeepStrictEqual(manifest.finalization, terminal) &&
+      isDeepStrictEqual(manifest.segments, segments) &&
+      segments.every(
+        (s) =>
+          s.endMs <= duration &&
+          s.byteLength === (s.endMs - s.startMs) * 16 &&
+          Date.parse(s.utcStart) === origin + s.startMs,
+      ),
+    "recording_timeline",
+  );
+  const track = (channel) =>
+    Buffer.concat(
+      segments
+        .filter((s) => s.channel === channel)
+        .sort((a, b) => a.startMs - b.startMs)
+        .map((s) => version(s.objectKey, s.objectVersion).body),
+    );
+  const inbound = track("inbound"),
+    outbound = track("outbound");
+  const match = modules.matchPbxRecordedAudio(
+    {
+      inbound,
+      outbound,
+      startMs: 0,
+      endMs: duration,
+      utcStart: disclosure.captureStartedAt,
+      utcEnd: terminal.endedAt,
+    },
+    audio,
+    new Date(origin + startMs).toISOString(),
+    new Date(origin + endMs).toISOString(),
+  );
+  checkConsent(
+    isDeepStrictEqual(match, { startMs, endMs }),
+    "recording_disclosure_audio",
+  );
+  return {
+    durationMs: duration,
+    captureSha256: sha(disclosure.captureId),
+    manifestSha256: manifestRef.checksum,
+    versionSha256: sha(manifestRef.objectVersion),
+    inboundSha256: sha(inbound),
+    outboundSha256: sha(outbound),
+  };
+}
+
+// run-isolated must reject a partial diagnostic even though run.mjs reports
+// all ten obligations, including those for which a live run is forbidden.
+export function confirmedBooking(booking, dispatch) {
+  const effects = {
+    orders: 1,
+    jobs: 1,
+    assignments: 1,
+    tasks: 1,
+    dispatch: 1,
+    receipts: 1,
+    consumed: 1,
+  };
+  const { paired, consent } = booking ?? {};
+  const offer = dispatch?.offer;
+  return Boolean(
+    booking?.booking === "passed" &&
+    dispatch?.result?.status === "passed" &&
+    booking.receivedFrames > 0 &&
+    booking.decision === "confirm" &&
+    booking.receipt === "succeeded" &&
+    booking.uaToPbx?.lostPackets === 0 &&
+    booking.pbxToUa?.lostPackets === 0 &&
+    consent?.digit === digit &&
+    consent.durationMs === durationMs &&
+    consent.pbxGapMs > 0 &&
+    hash(consent.noticeSha256) &&
+    hash(consent.disclosureSha256) &&
+    consent.noticeSha256 !== consent.disclosureSha256 &&
+    isDeepStrictEqual(consent.speechIds, [1, 2]) &&
+    paired?.durationMs > 0 &&
+    [
+      "captureSha256",
+      "manifestSha256",
+      "versionSha256",
+      "inboundSha256",
+      "outboundSha256",
+    ].every((k) => hash(paired[k])) &&
+    isDeepStrictEqual(paired, dispatch.paired) &&
+    ["call", "session", "closure", "recordingRefSha256"].every(
+      (k) => hash(booking[k]) && booking[k] === dispatch[k],
+    ) &&
+    [booking, dispatch].every(
+      ({ settlement }) =>
+        settlement?.recording === "completed" &&
+        settlement.recording_error === null &&
+        settlement.order_bound === true,
+    ) &&
+    dispatch.settlement.dispatch === "completed" &&
+    dispatch.settlement.dispatch_error === null &&
+    Object.keys(effects).every((key) => booking.before?.[key] === 0) &&
+    isDeepStrictEqual(dispatch.effects, effects) &&
+    offer?.work === "completed" &&
+    hash(booking.command) &&
+    offer.receipt_sha256 === booking.command &&
+    hash(booking.work) &&
+    offer.work_sha256 === booking.work &&
+    hash(booking.order) &&
+    offer.order_sha256 === booking.order &&
+    hash(booking.confirmation) &&
+    offer.confirmation_sha256 === booking.confirmation &&
+    hash(offer.job_sha256) &&
+    hash(offer.task_sha256) &&
+    hash(offer.assignment_sha256),
+  );
 }
