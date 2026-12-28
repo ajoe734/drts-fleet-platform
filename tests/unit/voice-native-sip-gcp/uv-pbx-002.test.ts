@@ -20480,6 +20480,9 @@ describe("paired carrier media start phase", () => {
         if (pbxSays === "unreadable") pbx.setReadable(false);
         if (nextLeaves) pbx.held.set("chan-1", claim.channel);
         holdAnswer = nextLeaves;
+        const readsBefore = f.requests.filter((r) =>
+          r.startsWith("GET "),
+        ).length;
         await f.fireAri(claim);
         if (nextLeaves) {
           if (pbxSays === "next_already_left") pbx.held.delete("chan-1");
@@ -20488,6 +20491,11 @@ describe("paired carrier media start phase", () => {
         }
         await f.waitForCondition(() => replayed.mock.calls.length === 1);
         expect(f.getCreateSeq()).toBe(1);
+        if (pbxSays === "older_start") {
+          expect(f.requests.filter((r) => r.startsWith("GET "))).toHaveLength(
+            readsBefore,
+          );
+        }
         if (call1 === "goes_on") {
           expect(deletesOf(f, "chan-1")).toBe(0);
           expect(f.gateway.controller.activeCarrierCalls).toBe(1);
@@ -20592,9 +20600,100 @@ describe("paired carrier media start phase", () => {
 
   it.each(
     ([true, false] as const).flatMap((paired) =>
-      (["next_caller", "nobody", "first_caller", "unreadable"] as const).map(
-        (pbxHas) => ({ paired, pbxHas }),
-      ),
+      (["answer", "bridge"] as const).map((before) => ({ paired, before })),
+    ),
+  )(
+    "does nothing more for a caller who leaves while PBX is asked about it (paired=$paired, before the $before)",
+    async ({ paired, before }) => {
+      const pbx = pbxHolds();
+      const asked: string[] = [];
+      let reads = 0;
+      const f = createReusedEmHttpFixture({
+        paired,
+        ...pbx.options,
+        handleGetChannel: async (channelId) => {
+          const held = pbx.options.handleGetChannel(channelId);
+          if (
+            channelId === "chan-1" &&
+            ++reads === (before === "answer" ? 1 : 2)
+          ) {
+            await endLeg(f, inbound.channel);
+          }
+          return held;
+        },
+        beforeAddChannel: (bridgeId, id) => asked.push(`${bridgeId} ${id}`),
+      });
+      const inbound = f.makeInbound("chan-1");
+      try {
+        pbx.held.set("chan-1", inbound.channel);
+        await f.fireAri(inbound);
+        await settled(f);
+        expect(
+          f.requests.filter((r) => r === "POST /ari/channels/chan-1/answer"),
+        ).toHaveLength(before === "answer" ? 0 : 1);
+        expect(asked).toEqual([]);
+        expect(f.getCreateSeq()).toBe(0);
+        expect(f.rejectedEvents).toEqual([]);
+        expect(deletesOf(f, "chan-1")).toBe(1);
+        expect(pbx.held.size).toBe(0);
+        expect(f.bridgeMembers.size).toBe(0);
+      } finally {
+        f.cleanup();
+      }
+    },
+  );
+
+  it("neither admits nor refuses the next caller once stopped while PBX is asked who has chan-1", async () => {
+    const pbx = pbxHolds();
+    const answer = deferredWithReject<void>();
+    let admissions = 0;
+    let holdAnswer = false;
+    const f = createReusedEmHttpFixture({
+      paired: false,
+      ...pbx.options,
+      beforeAdmit: () => {
+        admissions += 1;
+        return undefined;
+      },
+      handleGetChannel: async (channelId) => {
+        const held = pbx.options.handleGetChannel(channelId);
+        if (holdAnswer) await answer.promise;
+        return held;
+      },
+    });
+    try {
+      const first = f.makeInbound("chan-1");
+      pbx.held.set("chan-1", first.channel);
+      await f.fireAri(first);
+      await f.waitForCreateCount(1);
+      const second = nextCaller(f);
+      pbx.held.set("chan-1", second.channel);
+      holdAnswer = true;
+      await f.fireAri(second);
+      f.gateway.stop();
+      answer.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(admissions).toBe(1);
+      expect(f.rejectedEvents).toEqual([]);
+      expect(f.getCreateSeq()).toBe(1);
+      expect(pbx.held.get("chan-1")).toBe(second.channel);
+    } finally {
+      answer.resolve();
+      f.cleanup();
+    }
+  });
+
+  it.each(
+    ([true, false] as const).flatMap((paired) =>
+      (
+        [
+          "next_caller",
+          "nobody",
+          "first_caller",
+          "unreadable",
+          "first_caller_until_asked",
+        ] as const
+      ).map((pbxHas) => ({ paired, pbxHas })),
     ),
   )(
     "records and takes keys from Call 1's caller only, not from whoever has chan-1 now (paired=$paired, PBX: $pbxHas)",
@@ -20602,6 +20701,7 @@ describe("paired carrier media start phase", () => {
       const held = new Map<string, AriChannel>();
       const recorded: (string | undefined)[] = [];
       let readable = true;
+      let leaves = false;
       const record = async (channelId: string) => {
         recorded.push(held.get(channelId)?.name);
       };
@@ -20611,6 +20711,15 @@ describe("paired carrier media start phase", () => {
       const ari = Object.assign(new FakeAriClient(), {
         getChannel: async (channelId: string) => {
           if (!readable) throw new AriHttpError(503, "busy");
+          if (leaves) {
+            leaves = false;
+            held.delete("chan-1");
+            await controller.handleEvent({
+              type: "StasisEnd",
+              application: "drts-voice",
+              channel: first.channel,
+            });
+          }
           const channel = held.get(channelId);
           if (!channel) throw new AriHttpError(404, "Channel not found");
           return channel;
@@ -20657,6 +20766,7 @@ describe("paired carrier media start phase", () => {
             if (pbxHas === "next_caller") held.set("chan-1", second.channel);
             if (pbxHas === "nobody") held.delete("chan-1");
             if (pbxHas === "unreadable") readable = false;
+            leaves = pbxHas === "first_caller_until_asked";
             return { close: vi.fn() };
           },
         },
@@ -20697,7 +20807,10 @@ describe("paired carrier media start phase", () => {
       expect(recorded).toEqual(
         isFirst ? Array(times).fill(first.channel.name) : [],
       );
-      expect(setupFailed).toHaveBeenCalledTimes(isFirst ? 0 : times);
+      const hasEnded = pbxHas === "first_caller_until_asked";
+      expect(setupFailed).toHaveBeenCalledTimes(
+        isFirst || hasEnded ? 0 : times,
+      );
 
       for (const { channel } of [second, first]) {
         await controller.handleEvent({
@@ -20709,9 +20822,11 @@ describe("paired carrier media start phase", () => {
           timestamp: new Date(Date.now() + 500).toISOString(),
         });
       }
-      expect(keys.mock.calls).toEqual([
-        [{ channelId: "chan-1", sessionId: "session-1", digit: "1" }],
-      ]);
+      expect(keys.mock.calls).toEqual(
+        hasEnded
+          ? []
+          : [[{ channelId: "chan-1", sessionId: "session-1", digit: "1" }]],
+      );
       controller.stop();
     },
   );

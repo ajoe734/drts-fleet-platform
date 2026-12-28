@@ -4601,7 +4601,6 @@ export class StasisCallController extends EventEmitter {
       if (!this.stopped && this.calls.get(channelId) === holder) {
         holder.bridgeLegDestroyed = true;
         holder.carrierDestroyed = true;
-        holder.cancelPairedMediaStart?.();
         if (!isThere) {
           await this.beginEvictDestroyedCarrierCall(holder);
           // It left Stasis, but PBX may still have it.
