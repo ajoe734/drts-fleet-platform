@@ -321,6 +321,7 @@ export class PbxGateway extends EventEmitter {
       "call.recording_segment_ready",
       "call.recording_segment_failed",
       "call.recording_call_ended",
+      "call.external_media_cleanup_failed",
     ] as const) {
       this.controller.on(name, (payload: unknown) => {
         if (name === "call.recording_call_ended") {

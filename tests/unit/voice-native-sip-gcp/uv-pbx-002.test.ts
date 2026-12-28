@@ -5802,7 +5802,11 @@ describe("paired carrier media start phase", () => {
         ).toEqual([]);
         expect(attached).not.toHaveBeenCalled();
         expect(admitted).not.toHaveBeenCalled();
-        expect(ari.hungUp).toContain("em-1");
+        if (type === "ChannelDestroyed") {
+          expect(ari.hungUp).not.toContain("em-1");
+        } else {
+          expect(ari.hungUp).toContain("em-1");
+        }
 
         await fireAri({
           type: "StasisEnd",
@@ -6150,7 +6154,11 @@ describe("paired carrier media start phase", () => {
         expect(gateway.controller.activeCarrierCalls).toBe(0);
         expect(ari.bridgeMembership.size).toBe(0);
         expect(gateway.controller.hasPendingDrainWork).toBe(false);
-        expect(ari.hungUp).toContain("em-1");
+        if (type === "ChannelDestroyed") {
+          expect(ari.hungUp).not.toContain("em-1");
+        } else {
+          expect(ari.hungUp).toContain("em-1");
+        }
         expect(ari.hungUp).toContain("chan-1");
         gateway.stop();
       } finally {
@@ -6245,7 +6253,11 @@ describe("paired carrier media start phase", () => {
         expect(ari.bridgeMembership.size).toBe(0);
         expect(gateway.controller.hasPendingDrainWork).toBe(false);
         expect(mediaSockets[0]!.closed).toBe(true);
-        expect(ari.hungUp).toContain("em-1");
+        if (type === "ChannelDestroyed") {
+          expect(ari.hungUp).not.toContain("em-1");
+        } else {
+          expect(ari.hungUp).toContain("em-1");
+        }
         expect(ari.hungUp).toContain("chan-1");
         gateway.stop();
       } finally {
@@ -6381,7 +6393,11 @@ describe("paired carrier media start phase", () => {
         expect(ari.bridgeMembership.size).toBe(0);
         expect(gateway.controller.hasPendingDrainWork).toBe(false);
         expect(mediaSockets[0]!.closed).toBe(true);
-        expect(ari.hungUp).toContain("em-1");
+        if (type === "ChannelDestroyed") {
+          expect(ari.hungUp).not.toContain("em-1");
+        } else {
+          expect(ari.hungUp).toContain("em-1");
+        }
         expect(ari.hungUp).toContain("chan-1");
         gateway.stop();
       } finally {
@@ -10457,7 +10473,11 @@ describe("paired carrier media start phase", () => {
         expect(gateway.controller.activeCarrierCalls).toBe(0);
         expect(ari.bridgeMembership.size).toBe(0);
         expect(gateway.status.pendingCarrierWork).toBe(false);
-        expect(ari.hungUp).toContain("em-1");
+        if (termType === "ChannelDestroyed") {
+          expect(ari.hungUp).not.toContain("em-1");
+        } else {
+          expect(ari.hungUp).toContain("em-1");
+        }
         expect(ari.hungUp).toContain("chan-1");
 
         native.cleanup();
@@ -10635,7 +10655,11 @@ describe("paired carrier media start phase", () => {
       expect(fixture.bridgeMembers.size).toBe(0);
       expect(fixture.requests).toContain(`DELETE /ari/bridges/${bridgeId}`);
       expect(fixture.requests).toContain("DELETE /ari/channels/chan-1");
-      expect(fixture.requests).toContain("DELETE /ari/channels/em-1");
+      if (mode === "em_channel_destroyed") {
+        expect(fixture.requests).not.toContain("DELETE /ari/channels/em-1");
+      } else {
+        expect(fixture.requests).toContain("DELETE /ari/channels/em-1");
+      }
     },
   );
 
@@ -11462,7 +11486,11 @@ describe("paired carrier media start phase", () => {
       expect(fixture.bridgeMembers.size).toBe(0);
       expect(fixture.requests).toContain(`DELETE /ari/bridges/${bridgeId}`);
       expect(fixture.requests).toContain("DELETE /ari/channels/chan-1");
-      expect(fixture.requests).toContain("DELETE /ari/channels/em-1");
+      if (mode === "close_1006_then_em_channel_destroyed") {
+        expect(fixture.requests).not.toContain("DELETE /ari/channels/em-1");
+      } else {
+        expect(fixture.requests).toContain("DELETE /ari/channels/em-1");
+      }
     },
   );
 
@@ -14414,6 +14442,17 @@ describe("paired carrier media start phase", () => {
     }) => void;
     onDeleteEmHook?: (deleteCount: number) => void;
     beforeAddChannel?: (bridgeId: string, channelId: string) => void;
+    beforeRemoveChannel?: (
+      bridgeId: string,
+      channelId: string,
+    ) => Promise<void> | void;
+    handleGetChannel?: (
+      channelId: string,
+    ) => Response | Promise<Response> | undefined;
+    handleDeleteChannel?: (
+      channelId: string,
+      deleteEmCount: number,
+    ) => Response | Promise<Response> | undefined;
   }) {
     const requests: string[] = [];
     const bridgeMembers = new Map<string, Set<string>>();
@@ -14489,8 +14528,17 @@ describe("paired carrier media start phase", () => {
       ) {
         const bridgeId = decodeURIComponent(url.pathname.split("/")[3]!);
         const channelId = url.searchParams.get("channel") ?? "";
+        await options.beforeRemoveChannel?.(bridgeId, channelId);
         bridgeMembers.get(bridgeId)?.delete(channelId);
         return jsonResponse(204);
+      }
+      if (method === "GET" && /^\/ari\/channels\/[^/]+$/.test(url.pathname)) {
+        const channelId = decodeURIComponent(url.pathname.split("/")[3]!);
+        const handled = await options.handleGetChannel?.(channelId);
+        if (handled) return handled;
+        return jsonResponse(404, {
+          message: `channel not found: ${channelId}`,
+        });
       }
       if (method === "DELETE" && /^\/ari\/bridges\/[^/]+$/.test(url.pathname)) {
         const bridgeId = decodeURIComponent(url.pathname.split("/")[3]!);
@@ -14524,6 +14572,13 @@ describe("paired carrier media start phase", () => {
         if (channelId === "em-1") {
           deleteEmCount += 1;
           options.onDeleteEmHook?.(deleteEmCount);
+        }
+        const handled = await options.handleDeleteChannel?.(
+          channelId,
+          deleteEmCount,
+        );
+        if (handled) return handled;
+        if (channelId === "em-1") {
           if (call2PostSent && !call2DestroyedFired) {
             options.onDeleteEmAfterCall2Post?.({
               deleteCount: deleteEmCount,
@@ -14634,6 +14689,8 @@ describe("paired carrier media start phase", () => {
       reason: string;
     }> = [];
     const recordingEndedEvents: Array<Record<string, unknown>> = [];
+    const cleanupFailedEvents: Array<Record<string, unknown>> = [];
+    const gatewayCleanupFailedEvents: Array<Record<string, unknown>> = [];
     gateway.controller.on("call.media_attached", (payload) => {
       mediaAttachedEvents.push(payload);
     });
@@ -14646,6 +14703,18 @@ describe("paired carrier media start phase", () => {
     gateway.controller.on("call.recording_call_ended", (payload) => {
       recordingEndedEvents.push(payload);
     });
+    gateway.controller.on(
+      "call.external_media_cleanup_failed",
+      (payload: Record<string, unknown>) => {
+        cleanupFailedEvents.push(payload);
+      },
+    );
+    gateway.on(
+      "call.external_media_cleanup_failed",
+      (payload: Record<string, unknown>) => {
+        gatewayCleanupFailedEvents.push(payload);
+      },
+    );
     gateway.start();
     ariSockets[0]!.fire("open", {});
 
@@ -14720,6 +14789,7 @@ describe("paired carrier media start phase", () => {
     };
 
     return {
+      ari,
       gateway,
       native,
       requests,
@@ -14732,6 +14802,9 @@ describe("paired carrier media start phase", () => {
       rejectedEvents,
       endedEvents,
       recordingEndedEvents,
+      cleanupFailedEvents,
+      gatewayCleanupFailedEvents,
+      jsonResponse,
       nextIso,
       fireAri,
       waitForCreateCount,
@@ -15593,4 +15666,996 @@ describe("paired carrier media start phase", () => {
       }
     },
   );
+
+  // Codex2 reopen on 9ca135e977, Finding #1: post-cancel/post-reject unpaired EM Start cleanup idempotency
+  it.each(
+    ([true, false] as const).flatMap((paired) =>
+      (
+        [
+          "carrier_end_then_em_start_replay",
+          "carrier_end_then_em_start_late_http",
+          "carrier_end_then_em_start_with_em_end_destroyed_replay",
+          "carrier_end_then_em_start_with_em_end_destroyed_late_http",
+          "http_reject_then_em_start_replay",
+        ] as const
+      ).map((mode) => ({ paired, mode })),
+    ),
+  )(
+    "deduplicates post-cancel unpaired em-1 cleanup across replay and late HTTP (paired=$paired, mode=$mode)",
+    async ({ paired, mode }) => {
+      const f = createReusedEmHttpFixture({ paired });
+      try {
+        const inbound1 = f.makeInbound("chan-1");
+        await f.fireAri(inbound1);
+        await f.waitForCreateCount(1);
+        const call1EmTime = f.getCall1EmTime();
+        const call1EmStart = f.makeEmStart(
+          "em-1",
+          "conn-em-1",
+          "session-1",
+          call1EmTime,
+        );
+
+        if (mode === "http_reject_then_em_start_replay") {
+          f.createGates[0]!.reject(new Error("Call 1 HTTP rejected"));
+        } else {
+          await f.fireAri({
+            type: "StasisEnd",
+            application: inbound1.application,
+            channel: inbound1.channel,
+            asterisk_id: "node-1",
+            timestamp: f.nextIso(1),
+          });
+        }
+        await f.waitForCondition(
+          () =>
+            f.gateway.controller.activeCarrierCalls === 0 &&
+            f.callBridgeIds.get(1) !== undefined &&
+            !f.bridgeMembers.has(f.callBridgeIds.get(1)!),
+        );
+        expect(f.getDeleteEmCount()).toBe(0);
+
+        await f.fireAri(call1EmStart);
+        await f.waitForCondition(() => f.getDeleteEmCount() === 1);
+
+        if (
+          mode === "carrier_end_then_em_start_with_em_end_destroyed_replay" ||
+          mode === "carrier_end_then_em_start_with_em_end_destroyed_late_http"
+        ) {
+          await f.fireAri({
+            type: "StasisEnd",
+            application: inbound1.application,
+            channel: call1EmStart.channel,
+            asterisk_id: "node-1",
+            timestamp: f.nextIso(1),
+          });
+          await f.fireAri({
+            type: "ChannelDestroyed",
+            application: inbound1.application,
+            channel: call1EmStart.channel,
+            cause: 16,
+            asterisk_id: "node-1",
+            timestamp: f.nextIso(1),
+          });
+        }
+
+        const inbound2 = f.makeInbound("chan-2");
+        await f.fireAri(inbound2);
+        await f.waitForCreateCount(2);
+
+        if (
+          mode === "carrier_end_then_em_start_late_http" ||
+          mode === "carrier_end_then_em_start_with_em_end_destroyed_late_http"
+        ) {
+          f.createGates[0]!.resolve({
+            id: "em-1",
+            name: "WebSocket/conn-em-1/1",
+            creationtime: call1EmTime,
+            channelvars: {
+              [MEDIA_WEBSOCKET_CONNECTION_ID_VAR]: "conn-em-1",
+            },
+          });
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          await flushAsync();
+        } else {
+          await f.fireAri(call1EmStart);
+        }
+
+        expect(f.getDeleteEmCount()).toBe(1);
+
+        const call2EmTime = f.getCall2EmTime();
+        const call2EmStart = f.makeEmStart(
+          "em-1",
+          "conn-em-2",
+          "session-2",
+          call2EmTime,
+        );
+        await f.fireAri(call2EmStart);
+        f.createGates[1]!.resolve({
+          id: "em-1",
+          name: "WebSocket/conn-em-2/1",
+          creationtime: call2EmTime,
+          channelvars: {
+            [MEDIA_WEBSOCKET_CONNECTION_ID_VAR]: "conn-em-2",
+          },
+        });
+        await f.waitForMediaSocket(1);
+        f.sendMediaStart(0, "conn-em-2");
+        await f.waitForCondition(
+          () =>
+            f.mediaAttachedEvents.filter((e) => e.channelId === "chan-2")
+              .length === 1,
+        );
+        await flushAsync();
+
+        expect(f.getDeleteEmCount()).toBe(1);
+        const bridge2Id = f.callBridgeIds.get(2)!;
+        expect(bridge2Id).toBeDefined();
+        expect(f.addEmCounts.get(bridge2Id)).toBe(1);
+        expect(f.bridgeMembers.get(bridge2Id)).toEqual(
+          new Set(["chan-2", "em-1"]),
+        );
+        expect(
+          f.gateway.controller.isMediaConnectionCurrent(
+            "session-2",
+            "conn-em-2",
+          ),
+        ).toBe(true);
+        await f.waitForCondition(
+          () => f.native.bridge.get("session-2") !== undefined,
+        );
+        f.mediaSockets[0]!.fire("message", {
+          data: Buffer.from([0x55, 0x55, 0x55, 0x55]),
+        });
+        await flushAsync();
+        expect(f.native.transports.length).toBeGreaterThanOrEqual(1);
+
+        await f.fireAri({
+          type: "StasisEnd",
+          application: inbound2.application,
+          channel: inbound2.channel,
+          asterisk_id: "node-1",
+          timestamp: f.nextIso(1),
+        });
+        await f.waitForCondition(
+          () => f.gateway.controller.activeCarrierCalls === 0,
+        );
+        expect(f.bridgeMembers.size).toBe(0);
+      } finally {
+        f.cleanup();
+      }
+    },
+  );
+
+  it("still reclaims genuine orphan, rejects wrong session, rejects impersonation by different identity, and never attaches pre-HTTP Start (Finding #1 controls)", async () => {
+    const f = createReusedEmHttpFixture({ paired: true });
+    try {
+      const inbound1 = f.makeInbound("chan-1");
+      await f.fireAri(inbound1);
+      await f.waitForCreateCount(1);
+      const call1EmTime = f.getCall1EmTime();
+      await f.fireAri({
+        type: "StasisEnd",
+        application: inbound1.application,
+        channel: inbound1.channel,
+        asterisk_id: "node-1",
+        timestamp: f.nextIso(1),
+      });
+      await f.waitForCondition(
+        () => f.gateway.controller.activeCarrierCalls === 0,
+      );
+
+      // Genuine first-time orphan reclaimed once.
+      const firstOrphan = f.makeEmStart(
+        "em-1",
+        "conn-em-1",
+        "session-1",
+        call1EmTime,
+      );
+      await f.fireAri(firstOrphan);
+      await f.waitForCondition(() => f.getDeleteEmCount() === 1);
+      expect(f.rejectedEvents).toContainEqual({
+        channelId: "em-1",
+        reason: "unpaired_external_media",
+      });
+
+      // Different identity reusing id em-1 cannot impersonate the cleaned orphan.
+      const impersonator = f.makeEmStart(
+        "em-1",
+        "conn-impersonator",
+        "session-1",
+        f.nextIso(1),
+      );
+      await f.fireAri(impersonator);
+      await f.waitForCondition(() => f.getDeleteEmCount() === 2);
+
+      // Foreign channel id is rejected and hung up once.
+      await f.fireAri(
+        f.makeEmStart(
+          "em-foreign",
+          "conn-foreign",
+          "session-unknown",
+          f.nextIso(1),
+        ),
+      );
+      expect(f.requests).toContain("DELETE /ari/channels/em-foreign");
+
+      // Call 2: unconfirmed pre-HTTP Start never attaches; wrong session rejected.
+      const inbound2 = f.makeInbound("chan-2");
+      await f.fireAri(inbound2);
+      await f.waitForCreateCount(2);
+      const call2EmTime = f.getCall2EmTime();
+      await f.fireAri(
+        f.makeEmStart("em-2", "conn-em-2", "session-2", call2EmTime),
+      );
+      expect(f.mediaAttachedEvents).toHaveLength(0);
+      expect(f.addEmCounts.size).toBe(0);
+
+      f.createGates[1]!.resolve({
+        id: "em-2",
+        name: "WebSocket/conn-em-2/1",
+        creationtime: call2EmTime,
+        channelvars: { [MEDIA_WEBSOCKET_CONNECTION_ID_VAR]: "conn-em-2" },
+      });
+      await f.waitForMediaSocket(1);
+      await f.fireAri(
+        f.makeEmStart("em-2", "conn-em-2", "session-WRONG", call2EmTime),
+      );
+      expect(f.rejectedEvents).toContainEqual({
+        channelId: "em-2",
+        reason: "stale_external_media_correlation",
+      });
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  // Codex2 reopen on 9ca135e977, Finding #2: old EM confirmed ChannelDestroyed during removeChannel(chan-1) await or before carrier End
+  it.each(
+    ([true, false] as const).flatMap((paired) =>
+      (
+        ["A_established", "B_http_pending", "C_bridged_no_media_start"] as const
+      ).flatMap((stage) =>
+        (
+          [
+            "destroyed_during_remove_chan1",
+            "em_end_then_destroyed_during_remove_chan1",
+            "destroyed_before_carrier_end",
+          ] as const
+        ).map((order) => ({ paired, stage, order })),
+      ),
+    ),
+  )(
+    "does not DELETE Call 2 reused em-1 when old em-1 is confirmed ChannelDestroyed (paired=$paired, stage=$stage, order=$order)",
+    async ({ paired, stage, order }) => {
+      const removeEntered = deferredWithReject<void>();
+      const removeGate = deferredWithReject<void>();
+      let pausedOnce = false;
+      const f = createReusedEmHttpFixture({
+        paired,
+        beforeRemoveChannel: async (_bridgeId, channelId) => {
+          if (!pausedOnce && channelId === "chan-1") {
+            pausedOnce = true;
+            removeEntered.resolve();
+            await removeGate.promise;
+          }
+        },
+      });
+      try {
+        const inbound1 = f.makeInbound("chan-1");
+        await f.fireAri(inbound1);
+        await f.waitForCreateCount(1);
+        const call1EmTime = f.getCall1EmTime();
+        const call1EmStart = f.makeEmStart(
+          "em-1",
+          "conn-em-1",
+          "session-1",
+          call1EmTime,
+        );
+        await f.fireAri(call1EmStart);
+
+        if (stage === "A_established" || stage === "C_bridged_no_media_start") {
+          f.createGates[0]!.resolve({
+            id: "em-1",
+            name: "WebSocket/conn-em-1/1",
+            creationtime: call1EmTime,
+            channelvars: { [MEDIA_WEBSOCKET_CONNECTION_ID_VAR]: "conn-em-1" },
+          });
+          await f.waitForMediaSocket(1);
+          if (stage === "A_established") {
+            f.sendMediaStart(0, "conn-em-1");
+          }
+          await f.waitForCondition(
+            () =>
+              f.mediaAttachedEvents.filter((e) => e.channelId === "chan-1")
+                .length === 1,
+          );
+        }
+
+        const fireOldEmDestroyed = async (withEmEnd: boolean) => {
+          if (withEmEnd) {
+            await f.fireAri({
+              type: "StasisEnd",
+              application: inbound1.application,
+              channel: call1EmStart.channel,
+              asterisk_id: "node-1",
+              timestamp: f.nextIso(1),
+            });
+          }
+          await f.fireAri({
+            type: "ChannelDestroyed",
+            application: inbound1.application,
+            channel: call1EmStart.channel,
+            cause: 16,
+            asterisk_id: "node-1",
+            timestamp: f.nextIso(1),
+          });
+        };
+
+        if (order === "destroyed_before_carrier_end") {
+          await fireOldEmDestroyed(false);
+          await f.fireAri({
+            type: "StasisEnd",
+            application: inbound1.application,
+            channel: inbound1.channel,
+            asterisk_id: "node-1",
+            timestamp: f.nextIso(1),
+          });
+          await removeEntered.promise;
+        } else {
+          await f.fireAri({
+            type: "StasisEnd",
+            application: inbound1.application,
+            channel: inbound1.channel,
+            asterisk_id: "node-1",
+            timestamp: f.nextIso(1),
+          });
+          await removeEntered.promise;
+          await fireOldEmDestroyed(
+            order === "em_end_then_destroyed_during_remove_chan1",
+          );
+        }
+
+        const inbound2 = f.makeInbound("chan-2");
+        await f.fireAri(inbound2);
+        await f.waitForCreateCount(2);
+
+        removeGate.resolve();
+        if (stage === "B_http_pending") {
+          f.createGates[0]!.reject(new Error("Call 1 HTTP aborted"));
+        }
+        await f.waitForCondition(
+          () =>
+            f.callBridgeIds.get(1) !== undefined &&
+            !f.bridgeMembers.has(f.callBridgeIds.get(1)!),
+        );
+        await flushAsync();
+        expect(f.getDeleteEmCount()).toBe(0);
+
+        const call2EmTime = f.getCall2EmTime();
+        const call2EmStart = f.makeEmStart(
+          "em-1",
+          "conn-em-2",
+          "session-2",
+          call2EmTime,
+        );
+        await f.fireAri(call2EmStart);
+        f.createGates[1]!.resolve({
+          id: "em-1",
+          name: "WebSocket/conn-em-2/1",
+          creationtime: call2EmTime,
+          channelvars: { [MEDIA_WEBSOCKET_CONNECTION_ID_VAR]: "conn-em-2" },
+        });
+        const expectedSockets = stage === "B_http_pending" ? 1 : 2;
+        await f.waitForMediaSocket(expectedSockets);
+        f.sendMediaStart(expectedSockets - 1, "conn-em-2");
+        await f.waitForCondition(
+          () =>
+            f.mediaAttachedEvents.filter((e) => e.channelId === "chan-2")
+              .length === 1,
+        );
+        await flushAsync();
+
+        expect(f.getDeleteEmCount()).toBe(0);
+        const bridge2Id = f.callBridgeIds.get(2)!;
+        expect(bridge2Id).toBeDefined();
+        expect(f.addEmCounts.get(bridge2Id)).toBe(1);
+        expect(f.bridgeMembers.get(bridge2Id)).toEqual(
+          new Set(["chan-2", "em-1"]),
+        );
+        expect(
+          f.gateway.controller.isMediaConnectionCurrent(
+            "session-2",
+            "conn-em-2",
+          ),
+        ).toBe(true);
+        await f.waitForCondition(
+          () => f.native.bridge.get("session-2") !== undefined,
+        );
+        f.mediaSockets[expectedSockets - 1]!.fire("message", {
+          data: Buffer.from([0x55, 0x55, 0x55, 0x55]),
+        });
+        await flushAsync();
+        expect(f.native.transports.length).toBeGreaterThanOrEqual(1);
+
+        await f.fireAri({
+          type: "StasisEnd",
+          application: inbound2.application,
+          channel: inbound2.channel,
+          asterisk_id: "node-1",
+          timestamp: f.nextIso(1),
+        });
+        await f.waitForCondition(
+          () => f.gateway.controller.activeCarrierCalls === 0,
+        );
+        expect(f.bridgeMembers.size).toBe(0);
+      } finally {
+        removeGate.resolve();
+        f.cleanup();
+      }
+    },
+  );
+
+  it.each(["none", "wrong_name", "wrong_creationtime", "wrong_node"] as const)(
+    "still DELETEs uncleaned em-1 when no matching ChannelDestroyed arrives during removeChannel pause (%s, Finding #2 control)",
+    async (destroyVariant) => {
+      const removeEntered = deferredWithReject<void>();
+      const removeGate = deferredWithReject<void>();
+      let pausedOnce = false;
+      const f = createReusedEmHttpFixture({
+        paired: true,
+        beforeRemoveChannel: async (_bridgeId, channelId) => {
+          if (!pausedOnce && channelId === "chan-1") {
+            pausedOnce = true;
+            removeEntered.resolve();
+            await removeGate.promise;
+          }
+        },
+      });
+      try {
+        const inbound1 = f.makeInbound("chan-1");
+        await f.fireAri(inbound1);
+        await f.waitForCreateCount(1);
+        const call1EmTime = f.getCall1EmTime();
+        const call1EmStart = f.makeEmStart(
+          "em-1",
+          "conn-em-1",
+          "session-1",
+          call1EmTime,
+        );
+        await f.fireAri(call1EmStart);
+        f.createGates[0]!.resolve({
+          id: "em-1",
+          name: "WebSocket/conn-em-1/1",
+          creationtime: call1EmTime,
+          channelvars: { [MEDIA_WEBSOCKET_CONNECTION_ID_VAR]: "conn-em-1" },
+        });
+        await f.waitForMediaSocket(1);
+        f.sendMediaStart(0, "conn-em-1");
+        await f.waitForCondition(
+          () =>
+            f.mediaAttachedEvents.filter((e) => e.channelId === "chan-1")
+              .length === 1,
+        );
+
+        await f.fireAri({
+          type: "StasisEnd",
+          application: inbound1.application,
+          channel: inbound1.channel,
+          asterisk_id: "node-1",
+          timestamp: f.nextIso(1),
+        });
+        await removeEntered.promise;
+
+        if (destroyVariant !== "none") {
+          await f.fireAri({
+            type: "ChannelDestroyed",
+            application: inbound1.application,
+            channel: {
+              id: "em-1",
+              name:
+                destroyVariant === "wrong_name"
+                  ? "WebSocket/conn-SPOOF/1"
+                  : call1EmStart.channel.name,
+              creationtime:
+                destroyVariant === "wrong_creationtime"
+                  ? f.nextIso(1)
+                  : call1EmTime,
+            },
+            cause: 16,
+            asterisk_id:
+              destroyVariant === "wrong_node" ? "node-other" : "node-1",
+            timestamp: f.nextIso(1),
+          });
+        }
+
+        removeGate.resolve();
+        await f.waitForCondition(() => f.getDeleteEmCount() === 1);
+        expect(f.gateway.controller.activeCarrierCalls).toBe(0);
+        expect(f.bridgeMembers.size).toBe(0);
+      } finally {
+        removeGate.resolve();
+        f.cleanup();
+      }
+    },
+  );
+
+  it("preserves Call 1 paired recording cutoff and consent gating when old em-1 is destroyed during removeChannel pause (Finding #2 control)", async () => {
+    const removeEntered = deferredWithReject<void>();
+    const removeGate = deferredWithReject<void>();
+    let pausedOnce = false;
+    const f = createReusedEmHttpFixture({
+      paired: true,
+      recordingEligible: true,
+      withPairedRecordingMethods: true,
+      beforeRemoveChannel: async (_bridgeId, channelId) => {
+        if (!pausedOnce && channelId === "chan-1") {
+          pausedOnce = true;
+          removeEntered.resolve();
+          await removeGate.promise;
+        }
+      },
+    });
+    try {
+      const inbound1 = f.makeInbound("chan-1");
+      await f.fireAri(inbound1);
+      await f.waitForCreateCount(1);
+      const call1EmTime = f.getCall1EmTime();
+      const call1EmStart = f.makeEmStart(
+        "em-1",
+        "conn-em-1",
+        "session-1",
+        call1EmTime,
+      );
+      f.createGates[0]!.resolve({
+        id: "em-1",
+        name: "WebSocket/conn-em-1/1",
+        creationtime: call1EmTime,
+        channelvars: { [MEDIA_WEBSOCKET_CONNECTION_ID_VAR]: "conn-em-1" },
+      });
+      await f.waitForMediaSocket(1);
+      await f.fireAri(call1EmStart);
+      f.sendMediaStart(0, "conn-em-1");
+      await f.waitForCondition(
+        () =>
+          f.mediaAttachedEvents.filter((e) => e.channelId === "chan-1")
+            .length === 1,
+      );
+      await f.gateway.controller.activateAuthorizedRecording(
+        "session-1",
+        "token-1",
+        () =>
+          f.gateway.controller.isMediaConnectionCurrent(
+            "session-1",
+            "conn-em-1",
+          ),
+      );
+      expect(f.getArmedCaptureId()).toBeTruthy();
+
+      await f.fireAri({
+        type: "StasisEnd",
+        application: inbound1.application,
+        channel: inbound1.channel,
+        asterisk_id: "node-1",
+        timestamp: f.nextIso(1),
+      });
+      await removeEntered.promise;
+      await f.fireAri({
+        type: "ChannelDestroyed",
+        application: inbound1.application,
+        channel: call1EmStart.channel,
+        cause: 16,
+        asterisk_id: "node-1",
+        timestamp: f.nextIso(1),
+      });
+
+      const inbound2 = f.makeInbound("chan-2");
+      await f.fireAri(inbound2);
+      await f.waitForCreateCount(2);
+      removeGate.resolve();
+
+      await f.waitForCondition(
+        () =>
+          f.endedEvents.filter(
+            (e) => e.channelId === "chan-1" && e.sessionId === "session-1",
+          ).length === 1 && f.recordingEndedEvents.length === 1,
+      );
+      expect(f.recordingEndedEvents[0]).toMatchObject({
+        sessionId: "session-1",
+      });
+      expect(f.getDeleteEmCount()).toBe(0);
+
+      const call2EmTime = f.getCall2EmTime();
+      await f.fireAri(
+        f.makeEmStart("em-1", "conn-em-2", "session-2", call2EmTime),
+      );
+      f.createGates[1]!.resolve({
+        id: "em-1",
+        name: "WebSocket/conn-em-2/1",
+        creationtime: call2EmTime,
+        channelvars: { [MEDIA_WEBSOCKET_CONNECTION_ID_VAR]: "conn-em-2" },
+      });
+      await f.waitForMediaSocket(2);
+      f.sendMediaStart(1, "conn-em-2");
+      await f.waitForCondition(
+        () =>
+          f.mediaAttachedEvents.filter((e) => e.channelId === "chan-2")
+            .length === 1,
+      );
+      expect(
+        f.gateway.controller.isMediaConnectionCurrent("session-2", "conn-em-2"),
+      ).toBe(true);
+      expect(f.gateway.controller.recordingNoticeContext("session-2")).toBe(
+        undefined,
+      );
+    } finally {
+      removeGate.resolve();
+      f.cleanup();
+    }
+  });
+
+  // Codex2 reopen on 9ca135e977, Finding #3: DELETE failures must not permanently mark EM hungUp
+  it.each(
+    ([true, false] as const).flatMap((paired) =>
+      (["http_503", "network_throw"] as const).flatMap((failureKind) =>
+        (
+          [
+            "em_start_carrier_end_late_http_no_replay",
+            "em_start_carrier_end_late_http_with_replay",
+            "carrier_end_late_http_then_start",
+            "multi_failure_recovered_on_late_signal",
+          ] as const
+        ).map((seq) => ({ paired, failureKind, seq })),
+      ),
+    ),
+  )(
+    "remediates failed DELETE em-1 with identity check and visible error (paired=$paired, failureKind=$failureKind, seq=$seq)",
+    async ({ paired, failureKind, seq }) => {
+      const channels = new Map<string, AriChannel>();
+      const failFirst =
+        seq === "multi_failure_recovered_on_late_signal" ? 2 : 1;
+      const f = createReusedEmHttpFixture({
+        paired,
+        handleGetChannel: (channelId) => {
+          const ch = channels.get(channelId);
+          return ch
+            ? f.jsonResponse(200, ch)
+            : f.jsonResponse(404, { message: "not found" });
+        },
+        handleDeleteChannel: (channelId, deleteCount) => {
+          if (channelId !== "em-1") {
+            return f.jsonResponse(204);
+          }
+          if (deleteCount <= failFirst) {
+            if (failureKind === "http_503") {
+              return f.jsonResponse(503, { message: "service unavailable" });
+            }
+            throw new Error("ECONNRESET");
+          }
+          channels.delete("em-1");
+          return f.jsonResponse(204);
+        },
+      });
+      try {
+        const inbound1 = f.makeInbound("chan-1");
+        await f.fireAri(inbound1);
+        await f.waitForCreateCount(1);
+        const call1EmTime = f.getCall1EmTime();
+        const call1EmChannel: AriChannel = {
+          id: "em-1",
+          name: "WebSocket/conn-em-1/1",
+          creationtime: call1EmTime,
+          channelvars: { [MEDIA_WEBSOCKET_CONNECTION_ID_VAR]: "conn-em-1" },
+        };
+        channels.set("em-1", call1EmChannel);
+        const call1EmStart = f.makeEmStart(
+          "em-1",
+          "conn-em-1",
+          "session-1",
+          call1EmTime,
+        );
+
+        if (seq === "carrier_end_late_http_then_start") {
+          await f.fireAri({
+            type: "StasisEnd",
+            application: inbound1.application,
+            channel: inbound1.channel,
+            asterisk_id: "node-1",
+            timestamp: f.nextIso(1),
+          });
+          await f.waitForCondition(
+            () => f.gateway.controller.activeCarrierCalls === 0,
+          );
+          f.createGates[0]!.resolve(call1EmChannel);
+          await f.waitForCondition(() => f.getDeleteEmCount() >= 2);
+          await f.fireAri(call1EmStart);
+        } else {
+          await f.fireAri(call1EmStart);
+          await f.fireAri({
+            type: "StasisEnd",
+            application: inbound1.application,
+            channel: inbound1.channel,
+            asterisk_id: "node-1",
+            timestamp: f.nextIso(1),
+          });
+          await f.waitForCondition(
+            () =>
+              f.gateway.controller.activeCarrierCalls === 0 &&
+              f.cleanupFailedEvents.length === failFirst,
+          );
+          if (seq === "multi_failure_recovered_on_late_signal") {
+            expect(f.getDeleteEmCount()).toBe(2);
+            expect(f.cleanupFailedEvents).toHaveLength(2);
+            const stillPresent = await f.ari.getChannel(
+              "em-1",
+              new AbortController().signal,
+            );
+            expect(stillPresent.name).toBe("WebSocket/conn-em-1/1");
+            expect(stillPresent.creationtime).toBe(call1EmTime);
+          }
+          f.createGates[0]!.resolve(call1EmChannel);
+          if (seq === "em_start_carrier_end_late_http_with_replay") {
+            await f.fireAri(call1EmStart);
+          }
+        }
+
+        await f.waitForCondition(
+          () =>
+            !channels.has("em-1") && !f.gateway.controller.hasPendingDrainWork,
+        );
+        await expect(
+          f.ari.getChannel("em-1", new AbortController().signal),
+        ).rejects.toMatchObject({ status: 404 });
+        expect(f.cleanupFailedEvents.length).toBeGreaterThanOrEqual(failFirst);
+        expect(f.gatewayCleanupFailedEvents.length).toBe(
+          f.cleanupFailedEvents.length,
+        );
+        expect(f.getDeleteEmCount()).toBe(failFirst + 1);
+      } finally {
+        f.cleanup();
+      }
+    },
+  );
+
+  it("caps permanent 503 retries, aborts retry on reused ID, handles lost-response 404, and preserves 204/404 controls (Finding #3 controls)", async () => {
+    // 1. Permanent 503: bounded max 3 attempts, exhausted=true, hasPendingDrainWork=false
+    {
+      const channels = new Map<string, AriChannel>();
+      const f = createReusedEmHttpFixture({
+        paired: true,
+        handleGetChannel: (id) =>
+          channels.has(id)
+            ? f.jsonResponse(200, channels.get(id))
+            : f.jsonResponse(404, { message: "not found" }),
+        handleDeleteChannel: (id) =>
+          id === "em-1"
+            ? f.jsonResponse(503, { message: "always down" })
+            : f.jsonResponse(204),
+      });
+      try {
+        const inbound1 = f.makeInbound("chan-1");
+        await f.fireAri(inbound1);
+        await f.waitForCreateCount(1);
+        const t1 = f.getCall1EmTime();
+        const ch1: AriChannel = {
+          id: "em-1",
+          name: "WebSocket/conn-em-1/1",
+          creationtime: t1,
+          channelvars: { [MEDIA_WEBSOCKET_CONNECTION_ID_VAR]: "conn-em-1" },
+        };
+        channels.set("em-1", ch1);
+        const em1Start = f.makeEmStart("em-1", "conn-em-1", "session-1", t1);
+        await f.fireAri(em1Start);
+        await f.fireAri({
+          type: "StasisEnd",
+          application: inbound1.application,
+          channel: inbound1.channel,
+          asterisk_id: "node-1",
+          timestamp: f.nextIso(1),
+        });
+        await f.waitForCondition(
+          () =>
+            f.gateway.controller.activeCarrierCalls === 0 &&
+            f.getDeleteEmCount() === 2,
+        );
+        f.createGates[0]!.resolve(ch1);
+        await f.waitForCondition(
+          () =>
+            f.getDeleteEmCount() === 3 &&
+            !f.gateway.controller.hasPendingDrainWork,
+        );
+        await f.fireAri(em1Start);
+        await flushAsync();
+        expect(f.getDeleteEmCount()).toBe(3);
+        expect(f.gateway.controller.hasPendingDrainWork).toBe(false);
+        expect(f.cleanupFailedEvents.some((e) => e.exhausted === true)).toBe(
+          true,
+        );
+      } finally {
+        f.cleanup();
+      }
+    }
+
+    // 2. Reused ID protection: 1st DELETE fails 503 and ID is reused before retry GET -> abort without 2nd DELETE
+    {
+      const channels = new Map<string, AriChannel>();
+      const f = createReusedEmHttpFixture({
+        paired: true,
+        handleGetChannel: (id) =>
+          channels.has(id)
+            ? f.jsonResponse(200, channels.get(id))
+            : f.jsonResponse(404, { message: "not found" }),
+        handleDeleteChannel: (id, deleteCount) => {
+          if (id === "em-1" && deleteCount === 1) {
+            channels.set("em-1", {
+              id: "em-1",
+              name: "WebSocket/conn-em-2/1",
+              creationtime: f.nextIso(5),
+            });
+            return f.jsonResponse(503, { message: "transient" });
+          }
+          channels.delete(id);
+          return f.jsonResponse(204);
+        },
+      });
+      try {
+        const inbound1 = f.makeInbound("chan-1");
+        await f.fireAri(inbound1);
+        await f.waitForCreateCount(1);
+        const t1 = f.getCall1EmTime();
+        channels.set("em-1", {
+          id: "em-1",
+          name: "WebSocket/conn-em-1/1",
+          creationtime: t1,
+        });
+        await f.fireAri(f.makeEmStart("em-1", "conn-em-1", "session-1", t1));
+        await f.fireAri({
+          type: "StasisEnd",
+          application: inbound1.application,
+          channel: inbound1.channel,
+          asterisk_id: "node-1",
+          timestamp: f.nextIso(1),
+        });
+        f.createGates[0]!.reject(new Error("aborted"));
+        await f.waitForCondition(
+          () => !f.gateway.controller.hasPendingDrainWork,
+        );
+        expect(f.getDeleteEmCount()).toBe(1);
+        expect(channels.get("em-1")?.name).toBe("WebSocket/conn-em-2/1");
+      } finally {
+        f.cleanup();
+      }
+    }
+
+    // 3. Lost-response 404: 1st DELETE removed channel then threw -> retry GET returns 404 -> no 2nd DELETE
+    {
+      const channels = new Map<string, AriChannel>();
+      const f = createReusedEmHttpFixture({
+        paired: false,
+        handleGetChannel: (id) =>
+          channels.has(id)
+            ? f.jsonResponse(200, channels.get(id))
+            : f.jsonResponse(404, { message: "not found" }),
+        handleDeleteChannel: (id, deleteCount) => {
+          if (id === "em-1" && deleteCount === 1) {
+            channels.delete("em-1");
+            throw new Error("socket hang up after delete");
+          }
+          return f.jsonResponse(204);
+        },
+      });
+      try {
+        const inbound1 = f.makeInbound("chan-1");
+        await f.fireAri(inbound1);
+        await f.waitForCreateCount(1);
+        const t1 = f.getCall1EmTime();
+        channels.set("em-1", {
+          id: "em-1",
+          name: "WebSocket/conn-em-1/1",
+          creationtime: t1,
+        });
+        await f.fireAri(f.makeEmStart("em-1", "conn-em-1", "session-1", t1));
+        await f.fireAri({
+          type: "StasisEnd",
+          application: inbound1.application,
+          channel: inbound1.channel,
+          asterisk_id: "node-1",
+          timestamp: f.nextIso(1),
+        });
+        f.createGates[0]!.reject(new Error("aborted"));
+        await f.waitForCondition(
+          () => !f.gateway.controller.hasPendingDrainWork,
+        );
+        expect(f.getDeleteEmCount()).toBe(1);
+        expect(channels.has("em-1")).toBe(false);
+        expect(f.cleanupFailedEvents).toHaveLength(1);
+      } finally {
+        f.cleanup();
+      }
+    }
+
+    // 4. First-attempt 204 and 404 controls: single DELETE, GET 404, zero failure events
+    for (const status of [204, 404] as const) {
+      const channels = new Map<string, AriChannel>();
+      const f = createReusedEmHttpFixture({
+        paired: true,
+        handleGetChannel: (id) =>
+          channels.has(id)
+            ? f.jsonResponse(200, channels.get(id))
+            : f.jsonResponse(404, { message: "not found" }),
+        handleDeleteChannel: (id) => {
+          if (id === "em-1") {
+            channels.delete("em-1");
+            return status === 204
+              ? f.jsonResponse(204)
+              : f.jsonResponse(404, { message: "already gone" });
+          }
+          return f.jsonResponse(204);
+        },
+      });
+      try {
+        const inbound1 = f.makeInbound("chan-1");
+        await f.fireAri(inbound1);
+        await f.waitForCreateCount(1);
+        const t1 = f.getCall1EmTime();
+        channels.set("em-1", {
+          id: "em-1",
+          name: "WebSocket/conn-em-1/1",
+          creationtime: t1,
+        });
+        await f.fireAri(f.makeEmStart("em-1", "conn-em-1", "session-1", t1));
+        await f.fireAri({
+          type: "StasisEnd",
+          application: inbound1.application,
+          channel: inbound1.channel,
+          asterisk_id: "node-1",
+          timestamp: f.nextIso(1),
+        });
+        f.createGates[0]!.reject(new Error("aborted"));
+        await f.waitForCondition(
+          () => !f.gateway.controller.hasPendingDrainWork,
+        );
+        expect(f.getDeleteEmCount()).toBe(1);
+        expect(f.cleanupFailedEvents).toHaveLength(0);
+        await expect(
+          f.ari.getChannel("em-1", new AbortController().signal),
+        ).rejects.toMatchObject({ status: 404 });
+      } finally {
+        f.cleanup();
+      }
+    }
+
+    // 5. destroyedExternalMediaChannels cache bounded at 1024 without holding drain
+    {
+      const f = createReusedEmHttpFixture({ paired: false });
+      try {
+        const controller = f.gateway.controller as unknown as {
+          noteConfirmedDestroyedExternalMedia: (
+            channel: AriChannel,
+            timestamp: string | undefined,
+            node: unknown,
+          ) => void;
+          destroyedExternalMediaChannels: Map<string, unknown>;
+        };
+        const ts = new Date().toISOString();
+        for (let i = 0; i < 1_050; i += 1) {
+          controller.noteConfirmedDestroyedExternalMedia(
+            {
+              id: `em-${i}`,
+              name: `WebSocket/conn-${i}/1`,
+              creationtime: ts,
+            },
+            ts,
+            "node-1",
+          );
+        }
+        expect(
+          controller.destroyedExternalMediaChannels.size,
+        ).toBeLessThanOrEqual(1_024);
+        expect(f.gateway.controller.hasPendingDrainWork).toBe(false);
+      } finally {
+        f.cleanup();
+      }
+    }
+  });
 });
