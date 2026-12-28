@@ -17842,6 +17842,99 @@ describe("paired carrier media start phase", () => {
 
   it.each(
     ([true, false] as const).flatMap((paired) =>
+      (
+        [
+          "cleanup_waits",
+          "cleanup_waits_without_creation_time",
+          "cleanup_failed",
+        ] as const
+      ).flatMap((ended) =>
+        ([true, false] as const).map((withTime) => ({
+          paired,
+          ended,
+          withTime,
+        })),
+      ),
+    ),
+  )(
+    "does not bridge em-1 for Call 1 while the ended Call 2 still has a leg under that id (paired=$paired, $ended, Call 1 response with creation time: $withTime)",
+    async ({ paired, ended, withTime }) => {
+      const removal = deferredWithReject<void>();
+      const f = createReusedEmHttpFixture({
+        paired,
+        beforeRemoveChannel: (_bridgeId, channelId) =>
+          channelId === "chan-2" && ended !== "cleanup_failed"
+            ? removal.promise
+            : undefined,
+        handleDeleteChannel: (channelId) =>
+          channelId === "em-1" && ended === "cleanup_failed"
+            ? f.jsonResponse(503, { message: "busy" })
+            : undefined,
+      });
+      try {
+        await f.fireAri(f.makeInbound("chan-1"));
+        await f.waitForCreateCount(1);
+        const em1Time = f.getCall1EmTime();
+        await reconnectAri(f);
+
+        const inbound2 = f.makeInbound("chan-2");
+        await f.fireAri(inbound2);
+        await f.waitForCreateCount(2);
+        const em2Time = f.getCall2EmTime();
+        if (ended === "cleanup_waits_without_creation_time") {
+          f.pbxMedia.set("em-1", {
+            id: "em-1",
+            name: "WebSocket/conn-em-2/1",
+            creationtime: em2Time,
+          });
+          respondEm(f, 2, "em-1", undefined);
+          await f.waitForMediaSocket(1);
+        } else {
+          await f.fireAri(
+            f.makeEmStart("em-1", "conn-em-2", "session-2", em2Time),
+          );
+          respondEm(f, 2, "em-1", em2Time);
+          await f.waitForMediaSocket(1);
+          f.sendMediaStart(0, "conn-em-2");
+          await f.waitForCondition(() => f.mediaAttachedEvents.length === 1);
+        }
+        const bridged = new Map(f.addEmCounts);
+        await endLeg(f, inbound2.channel);
+        await f.waitForCondition(() =>
+          ended === "cleanup_failed"
+            ? f.cleanupFailedEvents.some((e) => e.exhausted === true)
+            : f.requests.some((r) =>
+                r.endsWith(`${f.callBridgeIds.get(2)}/removeChannel`),
+              ),
+        );
+        const deletes = deletesOf(f, "em-1");
+
+        respondEm(f, 1, "em-1", withTime ? em1Time : undefined);
+        await f.waitForCondition(() =>
+          f.rejectedEvents.some((e) => e.channelId === "chan-1"),
+        );
+        expect(f.addEmCounts).toEqual(bridged);
+        expect(f.mediaSockets).toHaveLength(1);
+        expect(deletesOf(f, "em-1")).toBe(deletes);
+
+        removal.resolve();
+        await settled(f);
+        if (ended === "cleanup_failed") {
+          expect(deletesOf(f, "em-1")).toBe(deletes);
+        } else {
+          expect(deletesOf(f, "em-1")).toBe(1);
+          expect(f.pbxMedia.size).toBe(0);
+          expect(f.cleanupFailedEvents).toHaveLength(0);
+        }
+        expect(f.bridgeMembers.size).toBe(0);
+      } finally {
+        f.cleanup();
+      }
+    },
+  );
+
+  it.each(
+    ([true, false] as const).flatMap((paired) =>
       (["other_session", "same_session"] as const).flatMap((session) =>
         (
           [

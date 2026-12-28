@@ -264,6 +264,8 @@ interface ExternalMediaRef {
  * the hangup. `gone`: PBX confirmed it no longer exists. `failed`: every
  * bounded attempt failed. */
 interface ExternalMediaRelease {
+  channelId: string;
+  channel?: CarrierChannelIdentity | undefined;
   state: "ended" | "releasing" | "gone" | "failed";
   asteriskId?: string;
   expiresAt: number;
@@ -3250,13 +3252,46 @@ export class StasisCallController extends EventEmitter {
     return held;
   }
 
-  /** A live call already saw a later channel under this id, so the channel a
-   * late response names is gone even if no event said so. */
+  /** Every channel known under this id outside `call`: those of live calls,
+   * and those of ended calls whose cleanup may still be waiting for PBX. */
+  private otherExternalMedia(
+    media: ExternalMediaRef,
+    call: CallState,
+  ): ExternalMediaRef[] {
+    const { channelId } = media;
+    const others: ExternalMediaRef[] = this.liveExternalMedia(channelId, call);
+    for (const ended of [...this.tearingDownByChannel.values()].flatMap(
+      (calls) => [...calls],
+    )) {
+      if (ended !== call && ended.externalMediaChannelId === channelId) {
+        others.push({
+          channelId,
+          channel: ended.externalMediaIdentity,
+          asteriskId: ended.asteriskId,
+        });
+      }
+    }
+    const now = Date.now();
+    for (const release of this.externalMediaReleases.values()) {
+      if (release.channelId === channelId && release.expiresAt > now) {
+        others.push(release);
+      }
+    }
+    return others.filter(
+      (other) =>
+        other.asteriskId === undefined ||
+        media.asteriskId === undefined ||
+        other.asteriskId === media.asteriskId,
+    );
+  }
+
+  /** PBX already gave this id to a later channel, so the channel a late
+   * response names is gone even if no event said so. */
   private isExternalMediaIdReused(
     media: ExternalMediaRef,
-    excludingCall: CallState,
+    call: CallState,
   ): boolean {
-    return this.liveExternalMedia(media.channelId, excludingCall).some(
+    return this.otherExternalMedia(media, call).some(
       (other) =>
         other.channel &&
         precedesCarrierCreation(other.channel, media.channel?.creationtime),
@@ -3302,7 +3337,7 @@ export class StasisCallController extends EventEmitter {
       this.isExternalMediaIdReused(media, call);
     if (isGone()) return false;
     const contested =
-      this.liveExternalMedia(media.channelId, call).length > 0 ||
+      this.otherExternalMedia(media, call).length > 0 ||
       [...this.openExternalMedia.values()].some(
         (open) =>
           open.expiresAt > Date.now() &&
@@ -3890,6 +3925,8 @@ export class StasisCallController extends EventEmitter {
     const asteriskId = media.asteriskId ?? previous?.asteriskId;
     this.externalMediaReleases.delete(key);
     this.externalMediaReleases.set(key, {
+      channelId: media.channelId,
+      channel: media.channel,
       state,
       ...(asteriskId !== undefined ? { asteriskId } : {}),
       expiresAt: now + ENDED_CARRIER_CHANNEL_TTL_MS,
