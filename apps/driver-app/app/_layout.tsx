@@ -160,7 +160,7 @@ function DriverHeartbeatBootstrap({ children }: { children: ReactNode }) {
       if (!hydratingInitialIdentity) {
         invalidateSessionWork();
         if (!cancelled && isDriverIdentityProvisioned()) {
-          driverPushOpen.identitySynced();
+          requestSync("startup");
         }
       }
     });

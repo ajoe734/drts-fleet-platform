@@ -646,7 +646,7 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
     expect(app.listDriverTasks).toHaveBeenCalledTimes(2);
   });
 
-  it("cancels stale retries and suppresses old-driver callbacks when identity switches", async () => {
+  it("cancels stale retries, suppresses old-driver callbacks, and runs an independent sync for the new driver when identity switches", async () => {
     vi.useFakeTimers();
     vi.spyOn(console, "warn").mockImplementation(() => {});
     vi.spyOn(console, "info").mockImplementation(() => {});
@@ -663,7 +663,20 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
             resolveFirst = resolve;
           });
         }
-        return Promise.reject(new Error("Network request failed"));
+        if (callCount === 2) {
+          return Promise.resolve([
+            {
+              taskId: "task-driver-b",
+              driverId: "driver-b",
+              vehicleId: "VEH-B",
+              status: "on_trip",
+            },
+          ]);
+        }
+        if (callCount === 3) {
+          return Promise.reject(new Error("Network request failed"));
+        }
+        return Promise.resolve([]);
       },
     });
 
@@ -681,12 +694,11 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
       await flushAsync();
     });
 
-    // Live sign-in confirms Driver B for push opens, while Driver A's late response stays suppressed.
-    expect(app.onPushIdentitySynced).toHaveBeenCalledTimes(1);
-    app.onPushSync.mockClear();
-    app.onPushIdentitySynced.mockClear();
+    // Driver A is still in flight, so Driver B waits for it to settle before syncing.
+    expect(app.onPushSync).not.toHaveBeenCalled();
+    expect(app.onPushIdentitySynced).not.toHaveBeenCalled();
 
-    // Driver A's late response resolves with an active task — it must be ignored.
+    // Driver A's late response resolves with an active task — A is ignored and B runs its own sync immediately.
     await act(async () => {
       resolveFirst([
         {
@@ -699,14 +711,15 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
       await flushAsync();
     });
 
-    expect(app.heartbeat.getActiveDriverHeartbeatTaskId()).toBeNull();
-    expect(app.heartbeat.getActiveDriverHeartbeatWorkState()).toBeNull();
-    expect(app.onPushSync).not.toHaveBeenCalled();
-    expect(app.onPushIdentitySynced).not.toHaveBeenCalled();
-
-    // Driver B's foreground sync fails, schedules a retry, then switches to Driver C before retry fires.
-    await app.emitForeground();
     expect(callCount).toBe(2);
+    expect(app.heartbeat.getActiveDriverHeartbeatTaskId()).toBe("task-driver-b");
+    expect(app.heartbeat.getActiveDriverHeartbeatWorkState()).toBe("on_trip");
+    expect(app.onPushSync).toHaveBeenCalledTimes(1);
+    expect(app.onPushIdentitySynced).toHaveBeenCalledTimes(1);
+
+    // Driver B's foreground sync fails and schedules a retry, then switches to Driver C before retry fires.
+    await app.emitForeground();
+    expect(callCount).toBe(3);
 
     await act(async () => {
       app.state.driverId = "driver-c";
@@ -717,8 +730,13 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
       await flushAsync();
     });
 
+    // Driver C performs one independent fresh sync; Driver B's retry does not leak over the next 120s.
+    expect(callCount).toBe(4);
+    expect(app.heartbeat.getActiveDriverHeartbeatTaskId()).toBeNull();
+    expect(app.heartbeat.getActiveDriverHeartbeatWorkState()).toBeNull();
+
     await advanceTimerMs(120_000);
-    expect(callCount).toBe(2);
+    expect(callCount).toBe(4);
   });
 
   it("cancels pending retries immediately on logout/cache clear and unmount", async () => {
@@ -787,5 +805,413 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
     expect(deniedApp.requestBackgroundPermissionsAsync).not.toHaveBeenCalled();
     await advanceTimerMs(120_000);
     expect(deniedApp.listDriverTasks).toHaveBeenCalledTimes(1);
+  });
+
+  async function mountRealSessionBootstrapApp(options: {
+    signedInAs?: "a" | "b";
+    hasStartedLocationUpdatesAsync?: () => Promise<boolean>;
+    onTasks: (auth: string | null) => Response | Promise<Response>;
+  }) {
+    const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+
+    vi.resetModules();
+    (globalThis as { __DEV__?: boolean }).__DEV__ = false;
+
+    const makeSession = (name: "a" | "b") => ({
+      accessToken: `access-${name}`,
+      refreshToken: `refresh-${name}`,
+      tokenType: "Bearer" as const,
+      expiresIn: "900",
+      refreshExpiresIn: "2592000",
+      driverId: `drv-${name}`,
+      deviceId: "device-shared",
+      bindingId: `binding-${name}`,
+      issuedAt: "2026-12-22T00:00:00.000Z",
+      identity: {
+        actorType: "driver_user" as const,
+        actorId: `drv-${name}`,
+        tenantId: null,
+        realm: "driver" as const,
+        authMode: "jwt_bearer" as const,
+        roleFamilies: ["driver"],
+        roles: ["driver"],
+        scopes: ["driver:read", "driver:write"],
+        supportedExecutionModes: ["supervisor_managed_execution"],
+      },
+    });
+
+    const jsonResponse = (status: number, body: unknown) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { "Content-Type": "application/json" },
+      });
+
+    const store = new Map<string, string>();
+    if (options.signedInAs) {
+      store.set(
+        "drts.driver.session",
+        JSON.stringify(makeSession(options.signedInAs)),
+      );
+    }
+
+    const dir = mkdtempSync(join(tmpdir(), "driver-f2-root-"));
+    const services = join(dir, "google-services.json");
+    writeFileSync(
+      services,
+      JSON.stringify({
+        project_info: { project_id: "synthetic", project_number: "1" },
+        client: [
+          {
+            client_info: {
+              mobilesdk_app_id: "synthetic",
+              android_client_info: {
+                package_name: "com.cctechsupport.drts.driver",
+              },
+            },
+            api_key: [{ current_key: "synthetic" }],
+          },
+        ],
+      }),
+    );
+
+    vi.stubEnv("DRIVER_GOOGLE_SERVICES_ANDROID_FILE", services);
+    vi.stubEnv("DRIVER_GOOGLE_SERVICES_IOS_FILE", "");
+    const { default: driverAppConfig } = await import("../../app.config");
+    const expoConfig = driverAppConfig();
+
+    const router = {
+      canDismiss: () => false,
+      dismissAll: vi.fn(),
+      replace: vi.fn(),
+      push: vi.fn(),
+      back: vi.fn(),
+    };
+
+    vi.doUnmock("@/lib/api-client");
+    vi.doUnmock("@/lib/driver-push-bootstrap");
+    vi.doUnmock("@/lib/driver-push-open");
+    vi.doUnmock("@/lib/driver-push-foreground");
+    vi.doUnmock("@/lib/driver-identity-bootstrap");
+    vi.doUnmock("@/lib/driver-location-heartbeat");
+    vi.doUnmock("@/lib/driver-availability-tracking");
+    vi.doUnmock("@/lib/driver-identity-routing");
+    vi.doUnmock("@/lib/driver-tracking-recovery");
+
+    vi.doMock("react-native", () => ({
+      ...Object.fromEntries(
+        [
+          "ActivityIndicator",
+          "Image",
+          "KeyboardAvoidingView",
+          "Modal",
+          "Pressable",
+          "SafeAreaView",
+          "ScrollView",
+          "Switch",
+          "Text",
+          "TextInput",
+          "TouchableOpacity",
+          "View",
+        ].map((name) => [name, name]),
+      ),
+      Alert: { alert: vi.fn() },
+      AppState: {
+        currentState: "active",
+        addEventListener: () => ({ remove: () => undefined }),
+      },
+      Linking: { canOpenURL: async () => true, openURL: vi.fn() },
+      NativeModules: {},
+      PanResponder: { create: () => ({ panHandlers: {} }) },
+      PermissionsAndroid: {
+        PERMISSIONS: { POST_NOTIFICATIONS: "POST_NOTIFICATIONS" },
+        RESULTS: { GRANTED: "granted", DENIED: "denied" },
+        check: async () => true,
+        request: async () => "granted",
+      },
+      Platform: {
+        OS: "android",
+        Version: 34,
+        select: (obj: Record<string, unknown>) => obj.android ?? obj.default,
+      },
+      StyleSheet: { create: <T,>(styles: T) => styles, absoluteFillObject: {} },
+      TurboModuleRegistry: { get: () => null },
+      UIManager: { hasViewManagerConfig: () => false },
+      Vibration: { vibrate: vi.fn() },
+    }));
+    vi.doMock("expo-constants", () => ({ default: { expoConfig } }));
+    vi.doMock("expo-secure-store", () => ({
+      getItemAsync: async (key: string) => store.get(key) ?? null,
+      setItemAsync: async (key: string, value: string) => {
+        store.set(key, value);
+      },
+      deleteItemAsync: async (key: string) => {
+        store.delete(key);
+      },
+    }));
+    vi.doMock("expo-image-picker", () => ({}));
+    vi.doMock("expo-linking", () => ({ openURL: vi.fn() }));
+    vi.doMock("expo-location", () => ({
+      Accuracy: { Balanced: 3, High: 4 },
+      ActivityType: { AutomotiveNavigation: "automotive-navigation" },
+      getForegroundPermissionsAsync: async () => ({ granted: true }),
+      requestForegroundPermissionsAsync: async () => ({ granted: true }),
+      getBackgroundPermissionsAsync: async () => ({ granted: true }),
+      requestBackgroundPermissionsAsync: async () => ({ granted: true }),
+      hasStartedLocationUpdatesAsync:
+        options.hasStartedLocationUpdatesAsync ?? (async () => false),
+      startLocationUpdatesAsync: vi.fn(async () => {}),
+      stopLocationUpdatesAsync: vi.fn(async () => {}),
+      getLastKnownPositionAsync: async () => null,
+      getCurrentPositionAsync: async () => null,
+      watchPositionAsync: vi.fn(async () => ({ remove: vi.fn() })),
+    }));
+    vi.doMock("expo-task-manager", () => ({
+      isTaskDefined: () => true,
+      defineTask: vi.fn(),
+    }));
+    vi.doMock("expo-sqlite", () => ({
+      openDatabaseAsync: async () => ({
+        execAsync: async () => undefined,
+        runAsync: async () => ({ changes: 0 }),
+        getAllAsync: async () => [],
+        getFirstAsync: async () => null,
+        withTransactionAsync: async (run: () => Promise<void>) => run(),
+      }),
+    }));
+    vi.doMock("react-native-maps", () => ({
+      default: "MapView",
+      Marker: "Marker",
+      PROVIDER_GOOGLE: "google",
+    }));
+    vi.doMock("react-native-reanimated", () => ({}));
+    vi.doMock("@expo/vector-icons", () => ({ Ionicons: "Ionicons" }));
+    vi.doMock("react-native-safe-area-context", async () => ({
+      SafeAreaInsetsContext: (await import("react")).createContext(null),
+      useSafeAreaInsets: () => ({ bottom: 0, top: 0, left: 0, right: 0 }),
+    }));
+    vi.doMock("expo-status-bar", () => ({ StatusBar: "StatusBar" }));
+    vi.doMock("@react-navigation/native", () => ({
+      ThemeProvider: (props: { children?: React.ReactNode }) => props.children,
+    }));
+    vi.doMock("expo-router", () => ({
+      Redirect: "Redirect",
+      Tabs: Object.assign(() => null, { Screen: "TabScreen" }),
+      useFocusEffect: () => undefined,
+      useLocalSearchParams: () => ({}),
+      useRouter: () => router,
+      useSegments: () => ["index"],
+    }));
+    vi.doMock("@react-native-firebase/messaging", () => ({
+      AuthorizationStatus: { NOT_DETERMINED: -1, DENIED: 0, AUTHORIZED: 1 },
+      getMessaging: () => ({}),
+      getToken: async () => "synthetic-push-token",
+      deleteToken: async () => undefined,
+      onTokenRefresh: () => () => undefined,
+      hasPermission: async () => 1,
+      requestPermission: async () => 1,
+      isDeviceRegisteredForRemoteMessages: () => true,
+      registerDeviceForRemoteMessages: async () => undefined,
+      getInitialNotification: async () => null,
+      onNotificationOpenedApp: () => () => undefined,
+      onMessage: () => () => undefined,
+    }));
+
+    const requests: Array<{
+      method: string;
+      path: string;
+      auth: string | null;
+    }> = [];
+    vi.stubGlobal("fetch", async (input: unknown, init?: RequestInit) => {
+      const { pathname } = new URL(String(input));
+      const headers = new Headers(init?.headers);
+      const auth = headers.get("authorization");
+      requests.push({ method: init?.method ?? "GET", path: pathname, auth });
+      if (pathname === "/api/auth/driver/device/register") {
+        return jsonResponse(201, { data: makeSession("b") });
+      }
+      if (pathname === "/api/driver/tasks") {
+        return options.onTasks(auth);
+      }
+      return jsonResponse(200, { data: [] });
+    });
+
+    for (const level of ["log", "info", "warn", "error"] as const) {
+      vi.spyOn(console, level).mockImplementation(() => undefined);
+    }
+
+    const ReactMod = await import("react");
+    const [layout, api, heartbeat] = await Promise.all([
+      import("../../app/_layout"),
+      import("../../lib/api-client"),
+      import("../../lib/driver-location-heartbeat"),
+    ]);
+
+    const settleReal = async () => {
+      await act(async () => {
+        for (let n = 0; n < 20; n += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        }
+      });
+    };
+
+    let renderer!: ReactTestRenderer;
+    act(() => {
+      renderer = create(ReactMod.createElement(layout.default));
+    });
+    mounted.push(renderer);
+    await settleReal();
+
+    return {
+      api,
+      heartbeat,
+      requests,
+      router,
+      settleReal,
+      cleanup: () => {
+        rmSync(dir, { recursive: true, force: true });
+        vi.unstubAllGlobals();
+        vi.unstubAllEnvs();
+      },
+    };
+  }
+
+  it("F2: syncs Driver B tasks, push device, and heartbeat when activation completes during unprovisioned startup stop", async () => {
+    let resolvePaused!: (value: boolean) => void;
+    const paused = new Promise<boolean>((resolve) => {
+      resolvePaused = resolve;
+    });
+    const env = await mountRealSessionBootstrapApp({
+      hasStartedLocationUpdatesAsync: () => paused,
+      onTasks: (auth) =>
+        new Response(
+          JSON.stringify({
+            data:
+              auth === "Bearer access-b"
+                ? [
+                    {
+                      taskId: "task-driver-b",
+                      driverId: "drv-b",
+                      vehicleId: "VEH-B",
+                      status: "on_trip",
+                    },
+                  ]
+                : [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+    });
+
+    try {
+      const outcome = await env.api.activateDriverDevice("simulated");
+      expect(outcome).toBe("activated");
+
+      resolvePaused(false);
+      await env.settleReal();
+
+      expect(
+        env.requests.filter(
+          (r) =>
+            r.method === "GET" &&
+            r.path === "/api/driver/tasks" &&
+            r.auth === "Bearer access-b",
+        ),
+      ).toHaveLength(1);
+      expect(
+        env.requests.filter(
+          (r) =>
+            r.method === "POST" &&
+            r.path === "/api/driver/profile/push-devices" &&
+            r.auth === "Bearer access-b",
+        ),
+      ).toHaveLength(1);
+      expect(env.heartbeat.getActiveDriverHeartbeatWorkState()).toBe("on_trip");
+      expect(env.heartbeat.getActiveDriverHeartbeatTaskId()).toBe(
+        "task-driver-b",
+      );
+      expect(env.router.replace).not.toHaveBeenCalled();
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("F2: syncs Driver B tasks, push device, and heartbeat when switching A -> B during A's initial task fetch", async () => {
+    let resolveFirstTasks!: (response: Response) => void;
+    const firstTasks = new Promise<Response>((resolve) => {
+      resolveFirstTasks = resolve;
+    });
+    let firstCall = true;
+    const env = await mountRealSessionBootstrapApp({
+      signedInAs: "a",
+      onTasks: (auth) => {
+        if (firstCall) {
+          firstCall = false;
+          return firstTasks;
+        }
+        return new Response(
+          JSON.stringify({
+            data:
+              auth === "Bearer access-b"
+                ? [
+                    {
+                      taskId: "task-driver-b",
+                      driverId: "drv-b",
+                      vehicleId: "VEH-B",
+                      status: "on_trip",
+                    },
+                  ]
+                : [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      },
+    });
+
+    try {
+      await env.api.clearDriverProvisioning();
+      await env.api.registerDriverDevice("012345", "0912345678");
+      await env.settleReal();
+
+      resolveFirstTasks(
+        new Response(
+          JSON.stringify({
+            data: [
+              {
+                taskId: "task-driver-a",
+                driverId: "drv-a",
+                vehicleId: "VEH-A",
+                status: "on_trip",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+      await env.settleReal();
+
+      expect(
+        env.requests.filter(
+          (r) =>
+            r.method === "GET" &&
+            r.path === "/api/driver/tasks" &&
+            r.auth === "Bearer access-b",
+        ),
+      ).toHaveLength(1);
+      expect(
+        env.requests.filter(
+          (r) =>
+            r.method === "POST" &&
+            r.path === "/api/driver/profile/push-devices" &&
+            r.auth === "Bearer access-b",
+        ),
+      ).toHaveLength(1);
+      expect(env.heartbeat.getActiveDriverHeartbeatWorkState()).toBe("on_trip");
+      expect(env.heartbeat.getActiveDriverHeartbeatTaskId()).toBe(
+        "task-driver-b",
+      );
+    } finally {
+      env.cleanup();
+    }
   });
 });

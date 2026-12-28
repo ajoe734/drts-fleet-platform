@@ -50,12 +50,18 @@ export async function syncDriverIdentityBootstrap(
   const handleUnprovisionedIdentity = async (): Promise<
     "continue" | "hold" | "routed"
   > => {
-    if (deps.cancelled?.() || deps.isDriverIdentityProvisioned()) {
+    if (deps.cancelled?.()) {
+      return "hold";
+    }
+    if (deps.isDriverIdentityProvisioned()) {
       return "continue";
     }
 
     await deps.syncDriverLocationHeartbeat(null);
 
+    if (deps.cancelled?.()) {
+      return "hold";
+    }
     // An activation link can finish signing in during the call above.
     if (deps.isDriverIdentityProvisioned()) {
       return "continue";

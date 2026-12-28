@@ -856,4 +856,32 @@ describe("syncDriverIdentityBootstrap shift availability tracking", () => {
     });
     expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith(t2);
   });
+
+  it("exits without routing or querying tasks when cancelled during unprovisioned heartbeat stop", async () => {
+    let cancelled = false;
+    let provisioned = false;
+    const resetDriverAppToOnboarding = vi.fn();
+    const listDriverTasks = vi.fn();
+    const syncDriverLocationHeartbeat = vi.fn(async () => {
+      provisioned = true;
+      cancelled = true;
+    });
+
+    const result = await syncDriverIdentityBootstrap({
+      allowUnprovisionedRoute: () => false,
+      cancelled: () => cancelled,
+      getDriverIdentityIssue: () => null,
+      initializeDriverIdentity: async () => {},
+      isDriverIdentityProvisioned: () => provisioned,
+      listDriverTasks,
+      resetDriverAppToOnboarding,
+      router: createRouter(),
+      syncDriverLocationHeartbeat,
+    });
+
+    expect(result).toBe("synced");
+    expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith(null);
+    expect(resetDriverAppToOnboarding).not.toHaveBeenCalled();
+    expect(listDriverTasks).not.toHaveBeenCalled();
+  });
 });
