@@ -1247,8 +1247,6 @@ export class StasisCallController extends EventEmitter {
       await this.requireCaller(call, hasEnded);
       if (hasEnded()) return;
       await this.ariClient.addChannelToBridge(bridgeId, channelId);
-      // PBX may have named a later caller while it was adding this one.
-      if (call.caller.claimed) await this.requireCaller(call, hasEnded);
 
       if (
         this.stopped ||
@@ -1320,7 +1318,7 @@ export class StasisCallController extends EventEmitter {
         const ready = await this.waitForPairedMediaStartWindow(call);
         if (!ready || !canAskForMedia()) return;
       }
-      // Or since then.
+      // PBX may have named a later caller since it was asked to add this one.
       if (call.caller.claimed) {
         await this.requireCaller(call, hasEnded);
         if (!canAskForMedia()) return;
