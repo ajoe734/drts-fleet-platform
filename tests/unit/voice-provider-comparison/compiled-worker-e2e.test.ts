@@ -999,8 +999,13 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
     }
   }, 60_000);
 
-  it("the usage channel counts as lost at any point of a call, but not between calls", async () => {
-    for (const mode of ["at_reservation", "at_call_end", "idle"] as const) {
+  it("the usage channel counts as lost at any point of a call, but not between calls or when the driver closes it", async () => {
+    for (const mode of [
+      "at_reservation",
+      "at_call_end",
+      "idle",
+      "closed_by_driver",
+    ] as const) {
       let snapshots = 0;
       const hook = interceptChildSends(() => undefined);
       const offline = await startOfflineDriver({
@@ -1028,6 +1033,15 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
           first!.disconnect();
           await offline.runCall("CALL_4_S5");
           expect(hook.children).toHaveLength(2);
+          expect(first!.exitCode ?? first!.signalCode).not.toBeNull();
+          await offline.driver.close();
+        } else if (mode === "closed_by_driver") {
+          first!.on("message", (msg: { kind?: string }) => {
+            if (msg.kind === "provider_usage") {
+              void offline.driver.forceTerminate();
+            }
+          });
+          await offline.runCall("CALL_4_S5");
           expect(first!.exitCode ?? first!.signalCode).not.toBeNull();
           await offline.driver.close();
         } else {
