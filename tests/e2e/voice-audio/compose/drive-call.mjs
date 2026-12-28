@@ -1,3 +1,4 @@
+import { positionBeforeCall } from "./dispatch-isolation.mjs";
 import { bookingMaterials } from "./booking-caller.mjs";
 import {
   completedPlayback,
@@ -820,10 +821,11 @@ export async function openCall({
       close,
       async book(signal) {
         requireCheck(!booking && closing, "unexpected_dialog");
+        if (current.bookingPair) await current.useBookingApi(signal);
         booking = await runBooking({
           runId,
           candidateSha,
-          run,
+          run: current.bookingPair?.run ?? run,
           fixture: api.bookingFixture,
           modules,
           current,
@@ -993,8 +995,8 @@ export async function driveCall({
   return { status: "blocked", reason: "live_not_authorized" };
 }
 
-// A new SIP dialog for B01, in the same staged PBX, Worker, fixture and
-// database as the read-only smoke. The sole input is the two validated clips.
+// A new SIP dialog on the same PBX and Worker. Paired diagnostics switch to
+// the pre-seeded database only after the read-only smoke has ended.
 async function runBooking({
   runId,
   candidateSha,
@@ -1050,7 +1052,8 @@ async function runBooking({
     now: monotonicMs,
     fromMonotonicUs: (us) => Math.floor(us / 1000),
   };
-  const callId = randomUUID() + "@compose";
+  const callId =
+    current.bookingPair?.input.callBinding ?? randomUUID() + "@compose";
   const offset = current.events.length;
   const frames = [];
   const pcap = directory + "/booking.pcap";
@@ -1142,6 +1145,14 @@ async function runBooking({
       state.failed = true;
     });
     await wait(() => listening, "capture_timeout", 2000);
+    if (current.bookingPair) {
+      trace.position = await positionBeforeCall({
+        run,
+        fixture,
+        store: modules,
+      });
+      signal.throwIfAborted();
+    }
     ua.dial(callId, { pairedClock: true });
     started = true;
     await wait(

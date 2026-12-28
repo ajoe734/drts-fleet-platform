@@ -7,6 +7,11 @@
 // The deadlines, the order and the verdicts stay with the three stage modules.
 // The settings, limits and sources are in README.md, "Isolated wiring".
 
+import {
+  bookingLine,
+  readBookingInput,
+  openBookingDatabase,
+} from "./dispatch-isolation.mjs";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { EventEmitter, once } from "node:events";
@@ -203,7 +208,21 @@ export const isolatedSystem = Object.freeze({
       requireTs(here(path), fileURLToPath(import.meta.url));
     return {
       ...requireTs(PRODUCT, fileURLToPath(import.meta.url)),
+      loadDispatchDatabase: () => ({
+        hostedControlUrl: load("../api-db/postgres-run.ts").hostedControlUrl,
+        DatabaseService: load("../../../../apps/api/src/common/db/index.ts")
+          .DatabaseService,
+        Pool: requireApi("pg").Pool,
+      }),
       loadCallModules: () => ({
+        stationaryDriver: (database) => ({
+          registry: new (load(
+            "../../../../apps/api/src/modules/regulatory-registry/regulatory-registry.repository.ts",
+          ).RegulatoryRegistryRepository)(database),
+          withinRadius: load(
+            "../../../../apps/api/src/modules/driver-settings/owned-dispatch-radius.ts",
+          ).withinOwnedDispatchRadius,
+        }),
         ...load("../provider/worker-profile.ts"),
         ...load("../provider/native-tool-events.ts"),
         ...load("../provider/full-booking/database.ts"),
@@ -521,9 +540,9 @@ const apiEnvironment = (system, connectionString, fixture) => ({
   ]),
 });
 
-async function apiAnswers(system) {
+async function apiAnswers(system, port = PORTS.api) {
   try {
-    const answer = await system.fetch(`http://${at(PORTS.api)}/api/health`, {
+    const answer = await system.fetch(`http://${at(port)}/api/health`, {
       signal: AbortSignal.timeout(system.limits.command),
     });
     await answer.arrayBuffer();
@@ -541,7 +560,7 @@ function basicNumber(dnis) {
   return "701" + dnis.slice(3);
 }
 
-function recordingPolicy(current) {
+export function recordingPolicy(current) {
   current.notices = new Map();
   const marker = (hz) => {
     const pcm = Buffer.alloc(16000);
@@ -574,6 +593,24 @@ function stageNotices(current) {
     });
   }
 }
+// A second instance of the same immutable API image owns the separate
+// booking database. The caller uses the same Asterisk, Worker and provider.
+const BOOKING_API_PORT = 18083;
+async function stopApis(system, current, failed = false) {
+  const all = ["booking_api", "api_db"]
+    .map((k) => current.containers.get(k))
+    .filter((c) => c && (!failed || (!c.ended && c.pid !== undefined)));
+  try {
+    const status = await Promise.allSettled(all.map((c) => stopApi(system, c)));
+    const bad = status.find((item) => item.status === "rejected");
+    if (bad) throw bad.reason;
+    if (!failed && all.length !== (current.bookingPair ? 2 : 1))
+      throw new Error("Missing API");
+  } finally {
+    await current.bookingPair?.run.database.onModuleDestroy();
+  }
+}
+
 /** Seeds the run's own database and starts the API on it. */
 async function startApi(
   system,
@@ -583,11 +620,26 @@ async function startApi(
   const deadline = system.now() + system.limits.apiStart;
   // An answer from another process could otherwise pass for this run's.
   for (const port of Object.values(PORTS)) await system.claimPort(port);
+  const input = readBookingInput(
+    system.environment,
+    current.runNamespaceHash,
+    current.candidateSha,
+  );
+  if (input) await system.claimPort(BOOKING_API_PORT);
   const { seedVoiceAudioRun, VoicePolicyService } = system.loadProduct();
   const fixture = await seedVoiceAudioRun(
     { runId: dbRunId, database },
     recordingPolicy(current),
-    { providerAccountId: ENDPOINT },
+    {
+      providerAccountId: ENDPOINT,
+      ...(system.environment.VOICE_ISOLATED_CANDIDATE_SHA
+        ? {
+            isolatedDnis: bookingLine(
+              system.environment.VOICE_ISOLATED_CANDIDATE_SHA,
+            ),
+          }
+        : {}),
+    },
   );
   if (fixture.providerAccountId !== ENDPOINT || !fixture.lineBindingId)
     throw new Error("Missing recording line");
@@ -606,49 +658,76 @@ async function startApi(
   // The API finalizes this run's recordings through the same Worker that
   // admitted them. The environment is passed by name, never on the CLI.
   current.mediaKey = system.secret();
-  const container = startContainer(system, current, {
-    name: current.nameOf("api_db"),
-    stage: "api_db",
-    image: current.settings.apiImage,
-    environment: {
-      ...apiEnvironment(system, connectionString, fixture),
-      VOICE_BACKGROUND_RUNNER_ENABLED: "true",
-      VOICE_BOOKING_RESULT_DELIVERY: "simulation",
-      VOICE_MEDIA_WORKER_BASE_URL: `http://${at(PORTS.worker)}`,
-      VOICE_MEDIA_INTERNAL_KEY: current.mediaKey,
-    },
-    options: [
-      "--volume",
-      `${current.settings.source}/asterisk/isolated/google-identity.mjs:/identity.mjs:ro`,
-      "--volume",
-      `${current.settings.source}/faults/isolated/api-preload.mjs:/geocode.mjs:ro`,
-    ],
-    command: [
-      "node",
-      "--import",
-      "/identity.mjs",
-      "--import",
-      "/geocode.mjs",
-      "dist/main.js",
-    ],
-  });
-  // A failed spawn has no process ID. It shows as no answer below.
-  container.on("error", () => {});
-  for (;;) {
-    const healthy = await apiAnswers(system);
-    const stopped = container.ended || container.pid === undefined;
-    if (healthy && !stopped && !ctx?.cancelled?.()) break;
-    if (stopped || ctx?.cancelled?.() || system.now() >= deadline) {
-      if (container.pid !== undefined && !container.ended) {
-        await stopApi(system, container);
+  const launch = async (stage, port, lineFixture, url) => {
+    const container = startContainer(system, current, {
+      name: current.nameOf(stage),
+      stage,
+      image: current.settings.apiImage,
+      environment: {
+        ...apiEnvironment(system, url, lineFixture),
+        API_PORT: String(port),
+        VOICE_BACKGROUND_RUNNER_ENABLED: "true",
+        VOICE_BOOKING_RESULT_DELIVERY: "simulation",
+        VOICE_MEDIA_WORKER_BASE_URL: `http://${at(PORTS.worker)}`,
+        VOICE_MEDIA_INTERNAL_KEY: current.mediaKey,
+      },
+      options: [
+        "--volume",
+        `${current.settings.source}/asterisk/isolated/google-identity.mjs:/identity.mjs:ro`,
+        "--volume",
+        `${current.settings.source}/faults/isolated/api-preload.mjs:/geocode.mjs:ro`,
+      ],
+      command: [
+        "node",
+        "--import",
+        "/identity.mjs",
+        "--import",
+        "/geocode.mjs",
+        "dist/main.js",
+      ],
+    });
+    // A failed spawn has no process ID. It shows as no answer below.
+    container.on("error", () => {});
+    for (;;) {
+      const healthy = await apiAnswers(system, port);
+      const stopped = container.ended || container.pid === undefined;
+      if (healthy && !stopped && !ctx?.cancelled?.()) break;
+      if (stopped || ctx?.cancelled?.() || system.now() >= deadline) {
+        throw new Error("The API did not start");
       }
-      throw new Error("The API did not start");
+      await system.sleep(system.limits.poll);
     }
-    await system.sleep(system.limits.poll);
+  };
+  try {
+    if (input) {
+      const run = await openBookingDatabase({
+        input,
+        environment: system.environment,
+        ...system.loadProduct().loadDispatchDatabase(),
+      });
+      current.bookingPair = { input, run };
+    }
+    const starts = [launch("api_db", PORTS.api, fixture, connectionString)];
+    if (input)
+      starts.push(
+        launch(
+          "booking_api",
+          BOOKING_API_PORT,
+          input.fixture,
+          current.bookingPair.run.connectionString,
+        ),
+      );
+    const failed = (await Promise.allSettled(starts)).find(
+      (s) => s.status === "rejected",
+    );
+    if (failed) throw failed.reason;
+  } catch (error) {
+    await stopApis(system, current, true);
+    throw error;
   }
   return Object.freeze({
     baseUrl: `http://${at(PORTS.api)}/api`,
-    bookingFixture: Object.freeze(fixture),
+    bookingFixture: input?.fixture ?? Object.freeze(fixture),
     fixture: Object.freeze({
       ...fixture,
       dnis: basicDnis,
@@ -866,6 +945,15 @@ function createReaders(system, current) {
       const inspect = async (kind, id) =>
         JSON.parse((await docker(system, [kind, "inspect", id])).stdout)[0];
       const container = await inspect("container", current.nameOf(stage));
+      if (stage === "api_db" && current.bookingPair) {
+        const other = await inspect("container", current.nameOf("booking_api"));
+        if (
+          !other.State.Running ||
+          other.Image !== container.Image ||
+          other.Config.Labels[RUN_NAMESPACE_LABEL] !== current.runNamespaceHash
+        )
+          throw new Error("Unbound booking API");
+      }
       const image = await inspect("image", container.Image);
       // The full entry quotes the environment. Pass on only what is read.
       return {
@@ -1076,7 +1164,7 @@ export function createIsolatedStageFactories({
         withDatabase: (env, use) =>
           system.loadProduct().withVoiceAudioDatabase(env, use),
         startApi: (request) => startApi(system, current, request),
-        stopApi: () => stopApi(system, current.containers.get("api_db")),
+        stopApi: () => stopApis(system, current),
         observeResources: current.readback.api_db,
         timeoutMs: system.limits.apiDbStage,
       }),
@@ -1158,6 +1246,26 @@ export function createIsolatedStageFactories({
             VOICE_PBX_RECORDING_NOTICE_DIR: "/notice",
             VOICE_API_BASE_URL: "http://" + at(proxy) + "/api",
           };
+          if (current.bookingPair) {
+            current.useBookingApi = async (signal) => {
+              if (!(await current.emptyPbx(signal)))
+                throw new Error("Media session still active");
+              const other = current.containers.get("booking_api");
+              if (
+                !other ||
+                other.ended ||
+                !(await apiAnswers(system, BOOKING_API_PORT))
+              )
+                throw new Error("Missing booking API");
+              await current.observer.close();
+              current.observer = undefined;
+              current.observer = await system.observeBookingApi({
+                baseUrl: `http://${at(BOOKING_API_PORT)}/api`,
+                candidateSha: current.candidateSha,
+                port: proxy,
+              });
+            };
+          }
           current.workerEnv = env;
           current.events = [];
           current.relay = await system.startAriRelay({
