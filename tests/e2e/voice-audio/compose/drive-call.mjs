@@ -1,6 +1,8 @@
 import {
   useRefusal,
   rejectionClip,
+  effectNames,
+  checkRefusalPlayback,
   checkSpokenRefusal,
   refusalSnapshot,
 } from "./rejection-call.mjs";
@@ -166,15 +168,6 @@ export async function carrierEnded(run, fixture, channel, session) {
   return (await inboundCarrier(run, fixture, channel, session))?.ended === true;
 }
 
-const effectNames = [
-  "orders",
-  "jobs",
-  "assignments",
-  "tasks",
-  "dispatch",
-  "receipts",
-  "consumed",
-];
 function checkEffects(counts, expected) {
   requireCheck(
     effectNames.every((name) => counts?.[name] === expected),
@@ -1050,6 +1043,7 @@ async function runBooking({
     clips: [clips[0], answerClip].map((c) => c.sha256),
     answer: answerClip.id,
     call: digestBytes(callId),
+    database: digestBytes(run.runId),
   };
   const ua = createUaCaller({
     directory,
@@ -1225,8 +1219,10 @@ async function runBooking({
         ),
       "unheard_request",
     );
-    const receivedFrames = heardUpToNow(pcap, playback).length;
+    const received = heardUpToNow(pcap, playback);
+    const receivedFrames = received.length;
     requireCheck(receivedFrames >= 0.8 * playback.frames, "unheard_readback");
+    if (rejecting) checkRefusalPlayback(received);
     trace.receivedFrames = receivedFrames;
     requireCheck(
       slot.voice_session_id === disclosed.notice.voiceSessionId &&
@@ -1234,6 +1230,7 @@ async function runBooking({
       "recording_session",
     );
     trace.session = digestBytes(slot.voice_session_id);
+    trace.apiCall = digestBytes(slot.call_id);
     const exchanges = current.observer.exchanges;
     const [ack, ...others] = exchanges.filter(
       (e) =>
@@ -1256,23 +1253,18 @@ async function runBooking({
       proof: disclosed,
     });
     trace.before = await modules.effects(run);
+    checkEffects(trace.before, 0);
     signal.throwIfAborted();
     const answerOffset = state.notes.length;
+    const responseForSession = (e) =>
+      e.name === "respond_to_confirmation" && e.session_id === armed.session;
     play(answerClip);
     const result = await wait(
       async () => {
-        const s = await read(armed.confirmation);
         // The database commit may become visible before the observer
         // receives the HTTP response. Keep the original deadline.
         if (
-          !exchanges.some(
-            (e) =>
-              e.name === "respond_to_confirmation" &&
-              e.session_id === armed.session,
-          )
-        )
-          return false;
-        if (
+          !exchanges.some(responseForSession) ||
           !state.notes
             .slice(answerOffset)
             .some(
@@ -1282,6 +1274,7 @@ async function runBooking({
             )
         )
           return false;
+        const s = await read(armed.confirmation);
         if (s?.state === "invalidated" && s.decision === "reject") return s;
         return s?.state === "consumed" && s.receipt_status === "succeeded" && s;
       },
@@ -1300,10 +1293,7 @@ async function runBooking({
         result.voice_session_id === armed.session,
       "unbound_answer",
     );
-    const [exchange, ...duplicates] = exchanges.filter(
-      (e) =>
-        e.name === "respond_to_confirmation" && e.session_id === armed.session,
-    );
+    const [exchange, ...duplicates] = exchanges.filter(responseForSession);
     const context = exchange?.context;
     const heardByWorker = context?.confirmationUtterance;
     const called = state.notes.find(
@@ -1318,26 +1308,28 @@ async function runBooking({
         called.call.args.proposal_ref === slot.proposal_ref &&
         called.call.done.call_id === context.providerCallId &&
         called.call.done.response_id === context.providerResponseId &&
-        ((rejecting && heardByWorker === undefined) ||
-          (heardByWorker?.providerCallId === context.providerCallId &&
+        (rejected
+          ? heardByWorker === undefined
+          : heardByWorker?.providerCallId === context.providerCallId &&
             heardByWorker?.providerResponseId === context.providerResponseId &&
             heardByWorker?.confirmationId === armed.confirmation &&
             heardByWorker.playbackGeneration === armed.generation &&
             heardByWorker.startedAfterPlaybackSeq === armed.sequence &&
             context.sourceUtteranceRefs?.length === 1 &&
             context.sourceUtteranceRefs[0] ===
-              heardByWorker.sourceUtteranceRef)),
+              heardByWorker.sourceUtteranceRef),
       "decision_drift",
     );
     if (!rejected) trace.order = digestBytes(result.order_id);
+    trace.providerCall = digestBytes(context.providerCallId);
+    trace.providerResponse = digestBytes(context.providerResponseId);
     trace.proposal = digestBytes(slot.proposal_ref);
     trace.confirmation = digestBytes(armed.confirmation);
     trace.receipt = result.receipt_status;
     trace.decision = result.decision;
     trace.effects = await modules.effects(run);
     if (rejected) {
-      checkEffects(trace.effects, 0);
-      trace.afterAnswer = { ...trace.effects };
+      trace.afterAnswer = trace.effects;
       refusalSnapshot(slot, result, trace.afterAnswer);
     } else
       await wait(() => heard().length >= 2, "booking_response_timeout", 7000);
@@ -1358,6 +1350,11 @@ async function runBooking({
     trace.armedEpoch = slot.input_epoch;
     trace.answerEpoch = result.input_epoch;
     const confirmation = await readback.booking(answer);
+    if (rejected) {
+      trace.apiStatus = exchange.statusCode;
+      trace.decisionStatus = exchange.data.data.decision_status;
+      trace.recognizedShare = decision.heard;
+    }
     ua.hangup();
     hangup = true;
     await wait(() => frames.some((f) => f.type === "closed"), "ua_not_closed");
@@ -1488,9 +1485,10 @@ async function runBooking({
   } catch (error) {
     // A line number in this pinned checkout locates failed invariants
     // without exporting a stack, a database value or a provider payload.
-    trace.failedAt = /\/(drive-call\.mjs|readback\.ts|database\.ts):(\d+):/u
-      .exec(error?.stack)
-      ?.slice(1);
+    trace.failedAt =
+      /\/(drive-call\.mjs|rejection-call\.mjs|readback\.ts|database\.ts):(\d+):/u
+        .exec(error?.stack)
+        ?.slice(1);
     throw error;
   } finally {
     if (peer) {

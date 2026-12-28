@@ -498,7 +498,8 @@ runner has `NET_RAW` for tcpdump inside the private network.
 3. The check requires zero live credit, a blocked CLI result (exit 2), the
    first three steps passed in order, seven `live_not_authorized` results,
    the same verified booking and dispatch receipt, a separate truncated-return
-   failure and an unchanged inventory. Its own exit 0 covers this diagnostic.
+   failure, an independent spoken refusal and an unchanged inventory.
+   Its own exit 0 covers this diagnostic.
    Missing proof, pending dispatch or a cleanup error fails the check.
 
 #### Boundary with C04 and hosted D2
@@ -509,6 +510,40 @@ with a read-only `search_service_knowledge` request. A separate invocation
 withholds only the peer's output audio. It must fail at `sip_basic` with
 `return_truncated` after observing provider bytes, zero reply markers and
 clean hangup. Each invocation has its own namespace.
+
+#### Spoken refusal control
+
+After the truncated-return check releases its resources, the isolated check
+invokes [run.mjs](../run.mjs) again with the same candidate and measured
+inputs, a fresh namespace and a new database. Only this child gets
+`VOICE_COMPOSE_REJECTION_DIAGNOSTIC=1`. The normal ten steps keep their
+order. Step 1 must pass. Steps 2 and 3 must block with `booking_rejected`
+and `missing_booking_receipt`. Steps 4–10 remain `live_not_authorized`.
+The refusal verifies only the refusal turn of VA-C12. It earns no case
+completion or live credit.
+
+The UA uses a new SIP Call-ID, consents to recording and plays VA-B01's
+request. Before playing VA-C12's synthetic `utt_c12_01`, the driver checks
+the complete ordered readback in the caller's RTP, the playback acknowledgment
+and the pending proposal. The [peer](../faults/isolated/provider-peer.mjs)
+can recognize both answers. Silence and unclear speech fail the control.
+The Worker supplies a confirmation utterance only for an affirmative answer.
+[The refusal check](./rejection-call.mjs) matches the recognized turn, tool
+call and result, API decision and persisted source references to the same
+session, proposal and invalidated confirmation.
+
+In the refusal run's private `logs/call-<runId>/`, check `booking.json`
+at `before`, `afterAnswer` and `effects` (after carrier closure), then
+`dispatch.json` at `rejected.effects`. Orders, dispatch jobs, assignments,
+driver tasks, dispatch requests, creation receipts and consumed confirmations
+must each be zero on every read. The check compares hashed call, session,
+provider, database, proposal, confirmation and capture identifiers against
+the positive run. A booking announcement, a reused receipt or an incomplete
+release fails the check. See `receipt.json` for `checks.rejection`, the
+CLI report under `rejection` and any `refusalFailure`. Keep the PCAP and
+WAV files private.
+
+#### Positive booking
 
 The VA-B01 call uses the staged Asterisk and the Worker image's `main()`.
 Only identity, the native provider socket, geocoding, object storage and
@@ -680,10 +715,8 @@ The API still verifies the Google identity and serves the actual tool results.
   Do not issue dispatch directly or substitute a recording from a different call.
   `apps/api/src/modules/voice-booking/voice-command-runner.service.ts` gates
   the offer on recording compliance.
-- The FAULT peer can identify only confirmation or an unclear answer. The
-  frozen corpus contains no VA-B01 refusal clip. A rejection test must
-  observe an actual refusal. The offline negative controls use boundary
-  rows and cannot prove a caller refused in a SIP conversation.
+- The [spoken refusal control](#spoken-refusal-control) uses a separate
+  SIP conversation. Offline boundary rows test the receipt checks alone.
 
 The isolated peer keeps the first acknowledged instructions and tool
 catalogue for both calls. Each dialogue update must match those values
@@ -740,12 +773,9 @@ recorder cannot certify a recording made by this Asterisk. The API reported
 `not_configured`. After hangup, `request_dispatch` was pending with zero jobs,
 assignments and tasks. A separate D1 dispatch cannot satisfy step 3.
 
-**GAP2 — `VOICE-COMPOSE-GAP2-REJECT-CORPUS-20261226`.** The VA-B01
-refusal control needs a licensed synthetic refusal turn with provenance and digest in
-`tests/fixtures/voice-audio-e2e/manifest.json` and the corresponding
-audio assets. Extend `faults/isolated/provider-peer.mjs` to recognize the
-verified refusal separately from unclear speech and check no order, work
-or offer was created. This is a negative control for step 2.
+**GAP2 — `VOICE-COMPOSE-GAP2-REJECT-CORPUS-20261226`.** The
+[spoken refusal control](#spoken-refusal-control) uses the synthetic
+VA-C12 turn and peer from #4792 without changing the case list.
 
 **GAP3 — `VOICE-COMPOSE-GAP3-WORKER-OBSERVATION-20261226`.** Live
 session pins across the plan require the following observations. DEV-29

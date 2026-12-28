@@ -1,7 +1,10 @@
 import { isDeepStrictEqual } from "node:util";
 import { digestBytes } from "../evidence/format.mjs";
+import { canonical, voice } from "../faults/isolated/provider-peer.mjs";
+import { REQUIRED_STAGE_IDS } from "./run-harness.mjs";
 import { SMOKE_STEP_IDS } from "./smoke-plan.mjs";
-const effects = [
+
+export const effectNames = Object.freeze([
   "orders",
   "jobs",
   "assignments",
@@ -9,17 +12,31 @@ const effects = [
   "dispatch",
   "receipts",
   "consumed",
-];
+]);
+const readback = canonical(voice("readback"));
 const sha = (x) => typeof x === "string" && /^[0-9a-f]{64}$/u.test(x);
+const recognized = (share) =>
+  Number.isFinite(share) && share >= 0.6 && share <= 1;
+const successful = (status) =>
+  Number.isInteger(status) && status >= 200 && status < 300;
+
 function need(ok, code) {
   if (!ok) throw Object.assign(new Error(code), { code });
 }
 function zero(counts) {
   need(
-    effects.every((k) => counts?.[k] === 0),
+    effectNames.every((k) => counts?.[k] === 0),
     "unexpected_booking",
   );
 }
+
+// Called before the UA is allowed to send the refusal. Counting matches alone
+// would accept a repeated packet in place of a missing part of the prompt.
+export function checkRefusalPlayback(packets) {
+  const received = Buffer.concat(packets.map((p) => canonical(p.payload)));
+  need(received.equals(readback), "unheard_readback");
+}
+
 export function useRefusal(env, candidate) {
   const selected = env?.VOICE_COMPOSE_REJECTION_DIAGNOSTIC;
   if (selected == null || selected === "") return false;
@@ -33,6 +50,7 @@ export function useRefusal(env, candidate) {
   );
   return true;
 }
+
 // The peer recognizes the caller audio. Giving it both possible answers
 // prevents an unexpected affirmation from being interpreted as a rejection.
 export function rejectionClip(playbackAssets, files, audioTurns) {
@@ -57,6 +75,7 @@ export function rejectionClip(playbackAssets, files, audioTurns) {
   );
   return { id, text, sha256: asset.transcoded.sha256, ulaw };
 }
+
 // Re-read the pinned proposal after the carrier leaves. No inference from
 // silence, a missing result, a disconnected phone or an empty order table.
 export function refusalSnapshot(presented, row, counts) {
@@ -79,6 +98,10 @@ export function refusalSnapshot(presented, row, counts) {
   }
   need(
     presented.state === "awaiting_answer" &&
+      Number.isSafeInteger(presented.playback_generation) &&
+      row.playback_generation === presented.playback_generation &&
+      presented.armed_after_playback_seq != null &&
+      row.armed_after_playback_seq === presented.armed_after_playback_seq &&
       row.state === "invalidated" &&
       row.decision === "reject" &&
       row.active_confirmation_id === null &&
@@ -94,6 +117,9 @@ export function refusalSnapshot(presented, row, counts) {
     call: digestBytes(row.call_id),
     confirmation: digestBytes(row.confirmation_id),
     proposal: digestBytes(row.proposal_ref),
+    playback: digestBytes(row.readback_playback_id),
+    generation: row.playback_generation,
+    sequence: row.armed_after_playback_seq,
     decision: row.decision,
     state: row.state,
     effects: { ...counts },
@@ -102,6 +128,7 @@ export function refusalSnapshot(presented, row, counts) {
 
 export function verifyRejection({
   candidate,
+  refusalSha256,
   positive,
   control,
   run,
@@ -112,7 +139,9 @@ export function verifyRejection({
     positive?.candidateSha === candidate &&
       control?.candidateSha === candidate &&
       positive.booking?.decision === "confirm" &&
+      positive.booking.answer === "utt_b01_02" &&
       run?.candidateSha === candidate &&
+      run.profile === "media_only_deterministic" &&
       run.exitCode === 2 &&
       run.status === "blocked" &&
       run.firstFailure === null &&
@@ -126,8 +155,17 @@ export function verifyRejection({
       run.runId !== control?.runId &&
       run.smokePlanSha256 === positive?.smokePlanSha256 &&
       sha(run.smokePlanSha256) &&
-      run.cleanup?.length === 4 &&
-      run.cleanup.every((s) => s.status === "released"),
+      isDeepStrictEqual(
+        run.stages,
+        REQUIRED_STAGE_IDS.map((id) => ({ id, status: "acquired" })),
+      ) &&
+      isDeepStrictEqual(
+        run.cleanup,
+        REQUIRED_STAGE_IDS.toReversed().map((id) => ({
+          id,
+          status: "released",
+        })),
+      ),
     "invalid_refusal_run",
   );
   need(
@@ -153,30 +191,64 @@ export function verifyRejection({
     witness?.state === "invalidated" &&
       witness.decision === "reject" &&
       booking.decision === "reject" &&
+      successful(booking.apiStatus) &&
+      booking.decisionStatus === "rejected" &&
+      recognized(booking.recognizedShare) &&
       booking.booking === "blocked" &&
+      dispatch?.call === booking.call &&
+      dispatch.session === booking.session &&
       dispatch?.result?.reason === "missing_booking_receipt" &&
       dispatch.result.status === "blocked" &&
-      !dispatch.offer &&
+      dispatch.offer === undefined &&
+      dispatch.effects === undefined &&
       booking.receipt === null &&
-      !booking.command &&
-      !booking.order &&
-      !booking.work &&
+      booking.command === undefined &&
+      booking.order === undefined &&
+      booking.work === undefined &&
       booking.answer === "utt_c12_01" &&
-      booking.receivedFrames > 0 &&
+      booking.receivedFrames === readback.length / 160 &&
       booking.uaToPbx?.lostPackets === 0 &&
       booking.pbxToUa?.lostPackets === 0 &&
       isDeepStrictEqual(witness, dispatch.rejected),
     "invalid_rejection",
   );
-  for (const k of ["proposal", "confirmation", "session", "call"])
+  // Check the final peer log as well, including events during hangup.
+  const notes = booking.notes.filter(
+    (n) =>
+      n.type === "judged" ||
+      n.prompt === "readback" ||
+      n.prompt === "booked" ||
+      n.tool === "respond_to_confirmation",
+  );
+  need(
+    isDeepStrictEqual(notes, [
+      { type: "spoke", prompt: "readback" },
+      { type: "judged", clip: booking.answer },
+      { type: "called", tool: "respond_to_confirmation" },
+      { type: "result", tool: "respond_to_confirmation", outcome: "ok" },
+    ]),
+    "wrong_refusal_turn",
+  );
+  for (const k of ["proposal", "confirmation", "session", "call", "playback"])
     need(sha(witness[k]), "missing_refusal_reference");
   need(
     witness.proposal === booking.proposal &&
+      witness.call === booking.apiCall &&
       witness.session === booking.session &&
       witness.confirmation === booking.confirmation,
     "cross_run",
   );
-  for (const k of ["call", "session", "confirmation", "proposal", "pcap"]) {
+  for (const k of [
+    "call",
+    "apiCall",
+    "providerCall",
+    "providerResponse",
+    "database",
+    "session",
+    "confirmation",
+    "proposal",
+    "pcap",
+  ]) {
     need(
       sha(booking[k]) &&
         sha(positive?.booking?.[k]) &&
@@ -187,6 +259,7 @@ export function verifyRejection({
   need(
     booking.clips?.length === 2 &&
       booking.clips.every(sha) &&
+      booking.clips[1] === refusalSha256 &&
       booking.clips[0] === positive.booking.clips?.[0] &&
       sha(positive.booking.clips?.[1]) &&
       booking.clips[1] !== positive.booking.clips[1] &&
@@ -214,10 +287,19 @@ export async function checkSpokenRefusal(run, slot, answer, armed) {
     (n) => n.type === "called" && n.call?.name === "respond_to_confirmation",
   );
   const decisions = events?.filter((n) => n.type === "judged");
+  const results = events?.filter(
+    (n) => n.type === "result" && n.call?.name === "respond_to_confirmation",
+  );
   const judged = decisions?.[0],
     called = response?.[0],
     call = called?.call;
   const refs = context?.sourceUtteranceRefs;
+  const rejected = (result) =>
+    result?.outcome === "ok" &&
+    result.data?.decision_status === "rejected" &&
+    result.data.proposal_ref === slot.proposal_ref &&
+    result.data.confirmation_id === answer.confirmation &&
+    result.data.booking_ref === undefined;
   need(
     answer.decision === "reject" &&
       answer.utterance === undefined &&
@@ -237,21 +319,22 @@ export async function checkSpokenRefusal(run, slot, answer, armed) {
     decisions?.length === 1 &&
       judged.decision === "reject" &&
       judged.clip === "utt_c12_01" &&
-      Number.isFinite(judged.heard) &&
-      judged.heard >= 0.6 &&
-      judged.heard <= 1 &&
+      recognized(judged.heard) &&
       response?.length === 1 &&
       events.indexOf(judged) < events.indexOf(called) &&
+      results?.length === 1 &&
+      events.indexOf(called) < events.indexOf(results[0]) &&
+      results[0].call === call &&
+      rejected(results[0].output) &&
       call.args?.decision === "reject" &&
       call.args.proposal_ref === slot.proposal_ref,
     "unheard_refusal",
   );
   need(
     exchange?.name === "respond_to_confirmation" &&
-      exchange.statusCode >= 200 &&
-      exchange.statusCode < 300 &&
+      successful(exchange.statusCode) &&
       exchange.decision === "reject" &&
-      exchange.data?.outcome === "ok" &&
+      rejected(exchange.data) &&
       exchange.session_id === answer.session &&
       context?.voiceSessionId === answer.session &&
       context.confirmationUtterance === undefined &&

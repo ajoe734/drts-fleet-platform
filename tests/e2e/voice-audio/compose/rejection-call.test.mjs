@@ -4,17 +4,35 @@ import { test } from "node:test";
 import { validateCorpus } from "../../../fixtures/voice-audio-e2e/validate.mjs";
 import { audioTurns } from "../../../fixtures/voice-audio-e2e/sources.mjs";
 import { digestBytes } from "../evidence/format.mjs";
-import { createRecogniser } from "../faults/isolated/provider-peer.mjs";
+import { createRecogniser, voice } from "../faults/isolated/provider-peer.mjs";
 import { SMOKE_STEP_IDS } from "./smoke-plan.mjs";
+import { REQUIRED_STAGE_IDS } from "./run-harness.mjs";
 import {
   useRefusal,
   rejectionClip,
   refusalSnapshot,
   verifyRejection,
   checkSpokenRefusal,
+  checkRefusalPlayback,
 } from "./rejection-call.mjs";
 
 const candidate = "a".repeat(40);
+
+test("the caller must receive the complete ordered readback before refusing", () => {
+  const audio = voice("readback");
+  const packets = Array.from({ length: audio.length / 160 }, (_, i) => ({
+    payload: audio.subarray(i * 160, (i + 1) * 160),
+  }));
+  checkRefusalPlayback(packets);
+  for (const bad of [
+    [],
+    packets.slice(0, -1),
+    packets.toReversed(),
+    packets.with(50, packets[49]),
+  ])
+    assert.throws(() => checkRefusalPlayback(bad), /unheard_readback/u);
+});
+
 const env = {
   VOICE_AUDIO_HOSTED_PG: "1",
   VOICE_ISOLATED_CANDIDATE_SHA: candidate,
@@ -82,6 +100,8 @@ const before = {
   intent_id: "i",
   operation_ref: "op",
   readback_playback_id: "play",
+  playback_generation: 1,
+  armed_after_playback_seq: "5",
   state: "awaiting_answer",
 };
 const row = {
@@ -125,6 +145,10 @@ function sample() {
   const plan = digestBytes("plan");
   const refs = {
     call: digestBytes("sip"),
+    apiCall: witness.call,
+    providerCall: digestBytes("provider-call"),
+    providerResponse: digestBytes("provider-response"),
+    database: digestBytes("database"),
     pcap: digestBytes("media"),
     proposal: witness.proposal,
     session: witness.session,
@@ -137,13 +161,18 @@ function sample() {
   const run = {
     candidateSha: candidate,
     runId: "no",
+    profile: "media_only_deterministic",
     exitCode: 2,
     status: "blocked",
     livePasses: 0,
     liveAuthorized: false,
     firstFailure: null,
     smokePlanSha256: plan,
-    cleanup: Array.from({ length: 4 }, () => ({ status: "released" })),
+    stages: REQUIRED_STAGE_IDS.map((id) => ({ id, status: "acquired" })),
+    cleanup: REQUIRED_STAGE_IDS.toReversed().map((id) => ({
+      id,
+      status: "released",
+    })),
     results: {
       passed: [{ id: "sip_basic" }],
       blocked: SMOKE_STEP_IDS.slice(1).map((id, i) => ({
@@ -161,8 +190,17 @@ function sample() {
     booking: "blocked",
     decision: "reject",
     answer: "utt_c12_01",
+    apiStatus: 201,
+    decisionStatus: "rejected",
+    recognizedShare: 0.85,
     receipt: null,
-    receivedFrames: 10,
+    receivedFrames: 100,
+    notes: [
+      { type: "spoke", prompt: "readback" },
+      { type: "judged", clip: "utt_c12_01" },
+      { type: "called", tool: "respond_to_confirmation" },
+      { type: "result", tool: "respond_to_confirmation", outcome: "ok" },
+    ],
     clips,
     rejected: witness,
     before: { ...none },
@@ -173,9 +211,12 @@ function sample() {
   };
   return {
     candidate,
+    refusalSha256: clips[1],
     run,
     booking,
     dispatch: {
+      call: refs.call,
+      session: refs.session,
       result: { status: "blocked", reason: "missing_booking_receipt" },
       rejected: structuredClone(witness),
     },
@@ -186,6 +227,7 @@ function sample() {
       booking: {
         ...other,
         decision: "confirm",
+        answer: "utt_b01_02",
         clips: [clips[0], digestBytes("yes")],
       },
     },
@@ -201,12 +243,27 @@ test("keep the ten-step plan, independent call and cleanup, and zero live credit
     (x) => (x.run.livePasses = 1),
     (x) => (x.run.liveAuthorized = true),
     (x) => x.run.cleanup.pop(),
+    (x) => x.run.cleanup.reverse(),
+    (x) => (x.run.stages[1].status = "failed"),
     (x) => x.run.results.blocked.pop(),
     (x) => x.run.results.failed.push({}),
     (x) => x.run.results.blocked.reverse(),
     (x) => (x.booking.decision = "unclear"),
+    (x) => (x.booking.apiStatus = 400),
+    (x) => (x.booking.decisionStatus = "unclear"),
+    (x) => (x.booking.recognizedShare = 0),
     (x) => (x.booking.answer = "utt_b01_02"),
     (x) => (x.booking.receivedFrames = 0),
+    (x) => (x.booking.receivedFrames = 99),
+    (x) => x.booking.notes.shift(),
+    (x) => x.booking.notes.push({ type: "spoke", prompt: "booked" }),
+    (x) => (x.booking.clips[1] = digestBytes("unrelated audio")),
+    (x) => (x.booking.command = digestBytes("command")),
+    (x) => (x.booking.work = digestBytes("work")),
+    (x) => (x.booking.order = digestBytes("order")),
+    (x) => (x.dispatch.call = x.positive.booking.call),
+    (x) => (x.dispatch.session = x.positive.booking.session),
+    (x) => (x.dispatch.effects = { ...none, jobs: 1 }),
     (x) => (x.booking.receipt = "succeeded"),
     (x) => (x.dispatch.offer = {}),
     (x) => (x.booking.pbxToUa.lostPackets = 1),
@@ -214,9 +271,17 @@ test("keep the ten-step plan, independent call and cleanup, and zero live credit
     (x) => (x.booking.rejected.state = "consumed"),
     (x) => (x.dispatch.rejected.proposal = digestBytes("wrong")),
     (x) => (x.booking.uaToPbx.lostPackets = 1),
-    ...["call", "confirmation", "session", "proposal", "pcap"].map(
-      (key) => (x) => (x.positive.booking[key] = x.booking[key]),
-    ),
+    ...[
+      "call",
+      "apiCall",
+      "providerCall",
+      "providerResponse",
+      "database",
+      "confirmation",
+      "session",
+      "proposal",
+      "pcap",
+    ].map((key) => (x) => (x.positive.booking[key] = x.booking[key])),
   ]) {
     const o = sample();
     mutate(o);
@@ -229,6 +294,8 @@ for (const k of Object.keys(none))
       const x = sample();
       const row = key === "late" ? x.dispatch.rejected.effects : x.booking[key];
       row[k] = 1;
+      assert.throws(() => verifyRejection(x));
+      delete row[k];
       assert.throws(() => verifyRejection(x));
     }
   });
@@ -268,7 +335,14 @@ function spoken() {
     session_id: "s",
     context,
     decision: "reject",
-    data: { outcome: "ok" },
+    data: {
+      outcome: "ok",
+      data: {
+        decision_status: "rejected",
+        proposal_ref: "p",
+        confirmation_id: "c",
+      },
+    },
   };
   const answer = {
     decision: "reject",
@@ -276,7 +350,14 @@ function spoken() {
     confirmation: "c",
     principalId: "worker",
     sourceUtteranceRefs: ["recent"],
-    refusal: { exchange, events: [judged, { type: "called", call }] },
+    refusal: {
+      exchange,
+      events: [
+        judged,
+        { type: "called", call },
+        { type: "result", call, output: structuredClone(exchange.data) },
+      ],
+    },
   };
   const rows = [{ refs: ["recent"] }];
   const run = {
@@ -312,6 +393,27 @@ for (const [name, mutate] of [
   ["consent", (f) => (f.answer.decision = "confirm")],
   ["early", (f) => f.answer.refusal.events.reverse()],
   ["ambiguous audio", (f) => (f.judged.heard = 0.59)],
+  ["no audio", (f) => (f.judged.clip = null)],
+  ["unclear answer", (f) => (f.judged.decision = "unclear")],
+  ["missing tool output", (f) => f.answer.refusal.events.pop()],
+  [
+    "different tool output",
+    (f) =>
+      (f.answer.refusal.events[2].output.data.decision_status = "accepted"),
+  ],
+  [
+    "different confirmation",
+    (f) => (f.exchange.data.data.confirmation_id = "previous"),
+  ],
+  [
+    "different returned proposal",
+    (f) => (f.exchange.data.data.proposal_ref = "previous"),
+  ],
+  [
+    "unclear response",
+    (f) => (f.exchange.data.data.decision_status = "unclear"),
+  ],
+  ["booking response", (f) => (f.exchange.data.data.booking_ref = "order")],
   ["other clip", (f) => (f.judged.clip = "utt_b01_02")],
   ["duplicate", (f) => f.answer.refusal.events.push(f.judged)],
   ["proposal", (f) => (f.call.args.proposal_ref = "old")],
