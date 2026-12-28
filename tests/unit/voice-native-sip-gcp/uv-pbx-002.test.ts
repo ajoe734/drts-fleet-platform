@@ -22090,4 +22090,94 @@ describe("paired carrier media start phase", () => {
       }
     },
   );
+
+  it.each([
+    "refuses_to_record",
+    "records_under_another_name",
+    "gives_the_tap_id_away_and_refuses",
+    "ends_the_caller_while_it_taps",
+    "ends_the_caller_while_recording_starts",
+  ] as const)(
+    "leaves no recording tap of its own behind, and no other channel touched, when PBX %s",
+    async (pbxDoes) => {
+      const pbx = pbxHolds();
+      const taps: string[] = [];
+      const other = {
+        id: "snoop-in-session-1",
+        name: "PJSIP/other-00000009",
+        creationtime: new Date(Date.now() + 5_000).toISOString(),
+      };
+      const f = createReusedEmHttpFixture({
+        paired: false,
+        recordingEligible: true,
+        ...pbx.options,
+        attachRecording: async () => ({ close: vi.fn() }),
+        handleRequest: (method, url): Promise<Response> | undefined => {
+          const [, , kind, id, action] = url.pathname.split("/");
+          if (kind === "recordings")
+            return Promise.resolve(new Response(null, { status: 204 }));
+          if (method !== "POST" || kind !== "channels") return undefined;
+          if (action === "snoop") {
+            return (async () => {
+              const tap = {
+                id: url.searchParams.get("snoopId")!,
+                name: `Snoop/chan-1-${taps.length}`,
+                creationtime: f.nextIso(1),
+              };
+              taps.push(tap.id);
+              pbx.held.set(tap.id, tap);
+              if (pbxDoes === "ends_the_caller_while_it_taps")
+                await endLeg(f, inbound.channel);
+              return Response.json(tap);
+            })();
+          }
+          if (action !== "record") return undefined;
+          return (async () => {
+            const name = url.searchParams.get("name")!;
+            if (pbxDoes === "ends_the_caller_while_recording_starts") {
+              await endLeg(f, inbound.channel);
+              return Response.json({ name });
+            }
+            if (pbxDoes === "records_under_another_name")
+              return Response.json({ name: `${name}-2` });
+            if (pbxDoes.startsWith("gives") && id === other.id)
+              pbx.held.set(id, other);
+            return Response.json({ message: "refused" }, { status: 409 });
+          })();
+        },
+      });
+      const inbound = f.makeInbound("chan-1");
+      const setupFailed = vi.fn();
+      f.gateway.controller.on("call.recording_setup_failed", setupFailed);
+      try {
+        await openHeldCall1(f, pbx, inbound);
+        await f.gateway.activateAuthorizedRecording(
+          "session-1",
+          "token-1",
+          new AbortController().signal,
+        );
+        const hasEnded = pbxDoes.startsWith("ends");
+        if (hasEnded) await settled(f);
+        expect(taps).toEqual(
+          hasEnded
+            ? ["snoop-in-session-1"]
+            : ["snoop-in-session-1", "snoop-out-session-1"],
+        );
+        expect(setupFailed).toHaveBeenCalledTimes(hasEnded ? 0 : 2);
+        const isReplaced = pbxDoes.startsWith("gives");
+        expect(taps.map((id) => deletesOf(f, id))).toEqual(
+          taps.map((id) => (isReplaced && id === other.id ? 0 : 1)),
+        );
+        if (!hasEnded) {
+          expect(secondFrameIsSent(f, "session-1")).toBe(true);
+          await endLeg(f, inbound.channel);
+          await f.waitForCondition(() => f.endedEvents.length === 1);
+        }
+        await settled(f);
+        expect([...pbx.held.values()]).toEqual(isReplaced ? [other] : []);
+      } finally {
+        f.cleanup();
+      }
+    },
+  );
 });
