@@ -9,6 +9,9 @@ import { bookingMaterials } from "./booking-caller.mjs";
 import {
   saveBatchPresentation,
   saveBatchEvents,
+  failedReadbackFrames,
+  readbackLimitMs,
+  requireBatchReadback,
   completedPlayback,
   checkTurns,
   saveRecording,
@@ -85,8 +88,10 @@ async function waitFor(check, code, signal, limit = 8000) {
 
 // PT 0 is the static PCMU/8000/1 binding. Verify that the SDP ports and
 // Call-ID match, then derive ptime from consecutive packets, not the config.
-export function packetProfile(datagrams, callId, callerSlot = 0) {
-  const { sip: sipPort, rtp } = loopbackCallerPorts(callerSlot);
+export function packetProfile(datagrams, callId, callerSlot) {
+  const { sip: sipPort, rtp } = loopbackCallerPorts(
+    callerSlot === undefined ? 0 : callerSlot,
+  );
   let ua, pbx;
   for (const { from, to, payload } of datagrams) {
     if (![15060, sipPort].includes(from)) continue;
@@ -105,7 +110,8 @@ export function packetProfile(datagrams, callId, callerSlot = 0) {
     if (offer) ua = port;
     else pbx = port;
   }
-  if (!ua || !pbx || ua === pbx || (callerSlot && ua !== rtp)) return;
+  if (!ua || !pbx || ua === pbx || (callerSlot !== undefined && ua !== rtp))
+    return;
   const frames = datagrams
     .filter((d) => d.from === ua && d.to === pbx)
     .map((d) => decodeRtpPacket(d.payload));
@@ -1427,13 +1433,17 @@ async function runBooking({
           if (ack) timing.ackMs ??= ack.completedMs - start;
           if (s?.state === "awaiting_answer")
             timing.awaitingMs ??= monotonicMs() - start;
-          if (!ack || !speech.length || monotonicMs() - start >= 17500)
+          if (
+            !ack ||
+            !speech.length ||
+            monotonicMs() - start >= readbackLimitMs
+          )
             return false;
         }
         return s?.state === "awaiting_answer" && s;
       },
       "readback_timeout",
-      17500,
+      readbackLimitMs,
     );
     requireCheck(
       state.notes.some((n) => n.type === "heard" && n.clip === script.request),
@@ -1451,6 +1461,7 @@ async function runBooking({
     const receivedFrames = received.length;
     if (rejecting) checkRefusalPlayback(received);
     trace.receivedFrames = receivedFrames;
+    if (leg) requireBatchReadback(trace);
     requireCheck(
       slot.voice_session_id === disclosed.notice.voiceSessionId &&
         slot.call_id === disclosed.notice.callId,
@@ -1880,6 +1891,8 @@ async function runBooking({
       })(),
     ]);
     if (leg) {
+      if (trace.readbackTiming && trace.receivedFrames === undefined)
+        trace.readbackTiming.prefixFrames = failedReadbackFrames(pcap, rtp);
       trace.lifecycle = leg.caller.map(({ at_us, type, status }) => ({
         at_us,
         type,

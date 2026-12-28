@@ -72,6 +72,24 @@ test("no packet pin from fewer than three frames, foreign dialog, clock, payload
   assert.equal(packetProfile(packets(), "another"), undefined);
 });
 
+test("each batch checks the fixed SIP and RTP pair, including the first caller", () => {
+  const expected = packetProfile(packets(), "dialog");
+  for (const [slot, rtp] of [16000, 16002, 16006].entries()) {
+    const leg = packets();
+    leg[0].from = leg[1].to = 15061 + slot;
+    const offer = leg[0].payload.toString();
+    const move = (port) => {
+      leg[0].payload = Buffer.from(offer.replace("16000", String(port)));
+      for (const packet of leg.slice(2)) packet.from = port;
+    };
+    move(rtp);
+    assert.deepEqual(packetProfile(leg, "dialog", slot), expected);
+    assert.equal(packetProfile(leg, "dialog", (slot + 1) % 3), undefined);
+    move(16004);
+    assert.equal(packetProfile(leg, "dialog", slot), undefined);
+  }
+});
+
 test("Stasis and both sides of a single ExternalMedia bridge must identify this SIP dialog", () => {
   const events = ["PJSIP/spike-endpoint-0001", "WebSocket/media"].flatMap(
     (name, i) => {

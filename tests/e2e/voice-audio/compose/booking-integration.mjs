@@ -42,7 +42,7 @@ import {
   manifestSha256,
   VERSION,
 } from "../evidence/format.mjs";
-import { canonical } from "../faults/isolated/provider-peer.mjs";
+import { canonical, voice } from "../faults/isolated/provider-peer.mjs";
 import { wholeRecords } from "../faults/isolated/media.mjs";
 import { readCall, readUdpDatagrams } from "../rtp/pbx-capture.mjs";
 import { decodeRtpPacket } from "../sip-to-llm-sim/sip-rtp-ua.mjs";
@@ -183,6 +183,65 @@ export function checkTurns(packets, request, readback, decision, reply) {
   return turns[3];
 }
 
+function incomingPlayback(pcap, rtp) {
+  const datagrams = readUdpDatagrams(wholeRecords(readFileSync(pcap)));
+  const port = datagrams.find((d) => d.from === rtp)?.to;
+  return datagrams
+    .filter((d) => d.to === rtp && d.from === port)
+    .map((d) => decodeRtpPacket(d.payload));
+}
+
+const marker = canonical(voice("readback"));
+export const readbackLimitMs = 17500;
+
+// A failed line may have only the start of the marker. Report that prefix
+// separately. Only completedPlayback can establish that the UA heard it.
+export function readbackPrefix(packets) {
+  const start = packets.findIndex(
+    (p) =>
+      p?.payloadType === 0 &&
+      canonical(p.payload).equals(marker.subarray(0, 160)),
+  );
+  if (start < 0) return 0;
+  const first = packets[start];
+  let count = 0;
+  while (count * 160 < marker.length) {
+    const packet = packets[start + count];
+    if (
+      packet?.payloadType !== 0 ||
+      packet.ssrc !== first.ssrc ||
+      ((packet.sequenceNumber - first.sequenceNumber) & 65535) !== count ||
+      (packet.timestamp - first.timestamp) >>> 0 !== count * 160 ||
+      !canonical(packet.payload).equals(
+        marker.subarray(count * 160, (count + 1) * 160),
+      )
+    )
+      break;
+    count++;
+  }
+  return count;
+}
+
+export function failedReadbackFrames(pcap, rtp) {
+  try {
+    return readbackPrefix(incomingPlayback(pcap, rtp));
+  } catch {
+    // Missing or incomplete capture. Preserve the original call failure.
+    return null;
+  }
+}
+
+export function requireBatchReadback({ readbackTiming, receivedFrames }) {
+  need(
+    receivedFrames === marker.length / 160 &&
+      ["speechEndedMs", "ackMs", "awaitingMs"].every((key) => {
+        const ms = readbackTiming?.[key];
+        return Number.isSafeInteger(ms) && ms >= 0 && ms < readbackLimitMs;
+      }),
+    "incomplete_readback",
+  );
+}
+
 export function completedPlayback({
   pcap,
   rtp = 16000,
@@ -214,11 +273,7 @@ export function completedPlayback({
     "unbound_readback",
   );
   const render = wire.rendered(slot.confirmation_id, notes);
-  const datagrams = readUdpDatagrams(wholeRecords(readFileSync(pcap)));
-  const port = datagrams.find((d) => d.from === rtp)?.to;
-  const incoming = datagrams
-    .filter((d) => d.to === rtp && d.from === port)
-    .map((d) => decodeRtpPacket(d.payload));
+  const incoming = incomingPlayback(pcap, rtp);
   const received = contiguousPlayback(incoming, render.renderedPcmu);
   // The marker is active right up to both edges. A UA frame straddling
   // either edge also records the PBX's idle samples. Require one whole
@@ -1025,6 +1080,7 @@ async function readBatchObservation(
   const booking = JSON.parse(bytes);
   const dispatch = JSON.parse(readFileSync(join(logs, "dispatch.json")));
   need(dispatch.bookingSha256 === digestBytes(bytes), "changed_booking");
+  requireBatchReadback(booking);
   const consent = expectedOutcome === "consent";
   if (consent) {
     need(confirmedBooking(booking, dispatch), "missing_dispatch");
@@ -1036,10 +1092,20 @@ async function readBatchObservation(
         booking.apiStatus < 300 &&
         booking.decisionStatus === "rejected" &&
         booking.answer === "utt_c12_01" &&
+        booking.booking === "blocked" &&
+        booking.rejected?.state === "invalidated" &&
+        booking.rejected.decision === "reject" &&
+        dispatch.call === booking.call &&
+        dispatch.session === booking.session &&
+        dispatch.result?.status === "blocked" &&
+        dispatch.result.reason === "missing_booking_receipt" &&
+        !dispatch.offer &&
+        isDeepStrictEqual(booking.rejected, dispatch.rejected) &&
         effectNames.every(
           (k) =>
             booking.before?.[k] === 0 &&
             booking.afterAnswer?.[k] === 0 &&
+            booking.rejected.effects?.[k] === 0 &&
             booking.effects?.[k] === 0,
         ),
       "unverified_refusal",

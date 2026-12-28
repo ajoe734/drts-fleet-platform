@@ -35,6 +35,8 @@ import {
   checkSameBooking,
   checkRefusalRun,
   checkTurns,
+  readbackPrefix,
+  requireBatchReadback,
   contiguousPlayback,
   observeDuplexReadback,
   replyComplete,
@@ -62,6 +64,38 @@ test("no summing matching packets around gaps or joining two readbacks", () => {
     packets.with(50, { ...packets[50], payloadType: 101 }),
   ])
     assert.throws(() => contiguousPlayback(edit, audio));
+});
+
+test("a partial line reports only the contiguous prefix and cannot authorize an answer", () => {
+  assert.equal(readbackPrefix([]), 0);
+  assert.equal(readbackPrefix(packets.slice(1)), 0);
+  assert.equal(readbackPrefix(packets.toSpliced(62, 1)), 62);
+  assert.equal(
+    readbackPrefix(packets.with(62, { ...packets[62], ssrc: 99 })),
+    62,
+  );
+  assert.equal(readbackPrefix([packets.at(-1), ...packets]), 100);
+  const readbackTiming = {
+    speechEndedMs: 17000,
+    ackMs: 16948,
+    awaitingMs: 17499,
+  };
+  requireBatchReadback({ readbackTiming, receivedFrames: 100 });
+  for (const receivedFrames of [0, 62, 99, 101, undefined])
+    assert.throws(
+      () => requireBatchReadback({ readbackTiming, receivedFrames }),
+      /incomplete_readback/u,
+    );
+  for (const key of Object.keys(readbackTiming))
+    for (const value of [17500, -1, undefined, null])
+      assert.throws(
+        () =>
+          requireBatchReadback({
+            readbackTiming: { ...readbackTiming, [key]: value },
+            receivedFrames: 100,
+          }),
+        /incomplete_readback/u,
+      );
 });
 
 test("the original PCMU turns must each occur once in wire order on the right leg", () => {

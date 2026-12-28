@@ -502,6 +502,32 @@ runner has `NET_RAW` for tcpdump inside the private network.
    Its own exit 0 covers this diagnostic.
    Missing proof, pending dispatch or a cleanup error fails the check.
 
+#### Concurrent local bookings (DEV-39)
+
+Set `VOICE_COMPOSE_LOCAL_CONCURRENT=1` on the same `run-isolated.sh` command
+to request two additional batches after the controls and private archive.
+The default is off. The Worker transport must identify each admitted session,
+and the caller and capture readers must support three loopback SIP/RTP pairs
+and raw caller lifecycle timestamps. A checkout missing the session transport
+stops before image builds. A missing caller event fails the batch.
+
+The controller freezes the same measured inputs for both runs, changing only
+the namespace. It prepares separate migrated databases and driver positions
+before releasing all callers together on one PBX and Worker per batch.
+The first batch requests one booking and one refusal. The second requests
+one refusal and two bookings. Both use the original `run.mjs` and ten smoke
+steps. Each line needs the full readback, UA speech end, server acknowledgement
+and database `awaiting_answer` within 17.5 seconds. A partial marker count in
+a failure log is diagnostic only.
+
+Read `receipt.json` and the private `batch-2` and `batch-3` JSON files together.
+The common interval runs from the latest SIP answer to the earliest hangup
+on the same monotonic clock. It must be positive. Every line needs its own
+recording and a matching database readback after hangup. Each confirmed
+line must dispatch once and each refusal must leave all seven counters at
+zero. A residual resource or a missing batch fails the check. N=2 is a local
+test value. Neither batch establishes production capacity or earns live credit.
+
 #### Boundary with C04 and hosted D2
 
 Step 1 uses the deterministic peer in

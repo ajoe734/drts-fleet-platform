@@ -27,6 +27,18 @@ if [[ -n $(git -C "$root" status --porcelain) ]]; then
   echo "Commit the candidate before running it." >&2
   exit 2
 fi
+# Check the same read-only transport module mounted in the Worker before
+# building images or provisioning databases. Never route by socket order.
+if [[ $concurrent == 1 ]]; then
+  node --input-type=module -e '
+    import { pathToFileURL } from "node:url";
+    const provider = await import(pathToFileURL(process.argv[1]));
+    if (typeof provider.isolatedSessionTransport !== "function") {
+      console.error("Concurrent calls require isolatedSessionTransport in provider-stage.mjs.");
+      process.exitCode = 2;
+    }
+  ' "$here/provider-stage.mjs"
+fi
 # 20 GiB must stay free on the development VM. The build needs up to 6 GiB for a while.
 if (( $(df -BM --output=avail / | tail -n 1 | tr -dc 0-9) < 26 * 1024 )); then
   echo "Less than 26 GiB is free on /." >&2
