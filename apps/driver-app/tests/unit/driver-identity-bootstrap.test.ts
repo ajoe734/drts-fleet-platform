@@ -193,12 +193,15 @@ describe("syncDriverIdentityBootstrap", () => {
 
     expect(result).toBe("synced");
     expect(listDriverTasks).toHaveBeenCalledTimes(1);
-    expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith({
-      taskId: "task-001",
-      driverId: "driver-001",
-      vehicleId: null,
-      status: "on_trip",
-    });
+    expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith(
+      {
+        taskId: "task-001",
+        driverId: "driver-001",
+        vehicleId: null,
+        status: "on_trip",
+      },
+      { requestPermissions: false },
+    );
     expect(resetDriverAppToOnboarding).not.toHaveBeenCalled();
   });
 
@@ -287,12 +290,15 @@ it("forwards the active task's actual vehicle instead of a queued task's vehicle
     syncDriverLocationHeartbeat,
   });
 
-  expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith({
-    taskId: "active-context-task",
-    driverId: "driver-context",
-    vehicleId: "active-context-vehicle",
-    status: "accepted",
-  });
+  expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith(
+    {
+      taskId: "active-context-task",
+      driverId: "driver-context",
+      vehicleId: "active-context-vehicle",
+      status: "accepted",
+    },
+    { requestPermissions: false },
+  );
 });
 
 it("restores the cold session before reading and forwarding the active vehicle", async () => {
@@ -328,12 +334,15 @@ it("restores the cold session before reading and forwarding the active vehicle",
   expect(result).toBe("synced");
   expect(order).toEqual(["identity", "tasks", "heartbeat"]);
   expect(resetDriverAppToOnboarding).not.toHaveBeenCalled();
-  expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith({
-    taskId: "restored-context-task",
-    driverId: "driver-context",
-    vehicleId: "restored-context-vehicle",
-    status: "on_trip",
-  });
+  expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith(
+    {
+      taskId: "restored-context-task",
+      driverId: "driver-context",
+      vehicleId: "restored-context-vehicle",
+      status: "on_trip",
+    },
+    { requestPermissions: false },
+  );
 });
 
 describe("syncDriverIdentityBootstrap shift availability tracking", () => {
@@ -421,11 +430,176 @@ describe("syncDriverIdentityBootstrap shift availability tracking", () => {
       syncDriverLocationHeartbeat,
     });
 
-    expect(result).toBe("synced");
+    expect(result).toBe("retry");
     expect(onWarning).toHaveBeenCalledWith(lookupError);
     expect(syncOnlineAvailableHeartbeat).not.toHaveBeenCalled();
     expect(stopHeartbeat).not.toHaveBeenCalled();
     expect(syncDriverLocationHeartbeat).not.toHaveBeenCalled();
+  });
+
+  it("returns retry and warns without stopping tracking when listDriverTasks fails while provisioned", async () => {
+    const lookupError = new Error("Network request failed");
+    const onWarning = vi.fn();
+    const stopHeartbeat = vi.fn();
+    const syncOnlineAvailableHeartbeat = vi.fn();
+    const syncDriverLocationHeartbeat = vi.fn();
+
+    const result = await syncDriverIdentityBootstrap({
+      getDriverIdentityIssue: () => null,
+      initializeDriverIdentity: async () => {},
+      isDriverIdentityProvisioned: () => true,
+      listDriverTasks: async () => {
+        throw lookupError;
+      },
+      listDriverShifts: async () => [{ status: "active" }],
+      availabilityTrackingDeps: {
+        syncOnlineAvailableHeartbeat,
+        stopHeartbeat,
+      },
+      onWarning,
+      resetDriverAppToOnboarding: vi.fn(),
+      router: createRouter(),
+      syncDriverLocationHeartbeat,
+    });
+
+    expect(result).toBe("retry");
+    expect(onWarning).toHaveBeenCalledWith(lookupError);
+    expect(stopHeartbeat).not.toHaveBeenCalled();
+    expect(syncOnlineAvailableHeartbeat).not.toHaveBeenCalled();
+    expect(syncDriverLocationHeartbeat).not.toHaveBeenCalled();
+  });
+
+  it("returns retry on transient initializeDriverIdentity or heartbeat throw while provisioned", async () => {
+    const initError = new Error("storage transient error");
+    const onWarning = vi.fn();
+
+    const initResult = await syncDriverIdentityBootstrap({
+      getDriverIdentityIssue: () => null,
+      initializeDriverIdentity: async () => {
+        throw initError;
+      },
+      isDriverIdentityProvisioned: () => true,
+      listDriverTasks: async () => [],
+      onWarning,
+      resetDriverAppToOnboarding: vi.fn(),
+      router: createRouter(),
+      syncDriverLocationHeartbeat: vi.fn(),
+    });
+
+    expect(initResult).toBe("retry");
+    expect(onWarning).toHaveBeenCalledWith(initError);
+
+    const heartbeatError = new Error("location service busy");
+    onWarning.mockClear();
+
+    const heartbeatResult = await syncDriverIdentityBootstrap({
+      getDriverIdentityIssue: () => null,
+      initializeDriverIdentity: async () => {},
+      isDriverIdentityProvisioned: () => true,
+      listDriverTasks: async () => [
+        { taskId: "task-1", driverId: "driver-1", status: "on_trip" },
+      ],
+      onWarning,
+      resetDriverAppToOnboarding: vi.fn(),
+      router: createRouter(),
+      syncDriverLocationHeartbeat: async () => {
+        throw heartbeatError;
+      },
+    });
+
+    expect(heartbeatResult).toBe("retry");
+    expect(onWarning).toHaveBeenCalledWith(heartbeatError);
+  });
+
+  it("returns synced without retry when cancelled before listDriverTasks failure settles", async () => {
+    let cancelled = false;
+    const onWarning = vi.fn();
+
+    const result = await syncDriverIdentityBootstrap({
+      cancelled: () => cancelled,
+      getDriverIdentityIssue: () => null,
+      initializeDriverIdentity: async () => {},
+      isDriverIdentityProvisioned: () => true,
+      listDriverTasks: async () => {
+        cancelled = true;
+        throw new Error("Network request failed");
+      },
+      onWarning,
+      resetDriverAppToOnboarding: vi.fn(),
+      router: createRouter(),
+      syncDriverLocationHeartbeat: vi.fn(),
+    });
+
+    expect(result).toBe("synced");
+    expect(onWarning).not.toHaveBeenCalled();
+  });
+
+  it("returns routed without retry when provisioning clears during listDriverTasks failure", async () => {
+    let provisioned = true;
+    const resetDriverAppToOnboarding = vi.fn();
+    const syncDriverLocationHeartbeat = vi.fn().mockResolvedValue(undefined);
+
+    const result = await syncDriverIdentityBootstrap({
+      getDriverIdentityIssue: () => "session revoked",
+      initializeDriverIdentity: async () => {},
+      isDriverIdentityProvisioned: () => provisioned,
+      listDriverTasks: async () => {
+        provisioned = false;
+        throw new Error("401 unauthorized");
+      },
+      resetDriverAppToOnboarding,
+      router: createRouter(),
+      syncDriverLocationHeartbeat,
+    });
+
+    expect(result).toBe("routed");
+    expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith(null);
+    expect(resetDriverAppToOnboarding).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns synced without retry when background permission is denied for online_available", async () => {
+    const result = await syncDriverIdentityBootstrap({
+      getDriverIdentityIssue: () => null,
+      initializeDriverIdentity: async () => {},
+      isDriverIdentityProvisioned: () => true,
+      listDriverTasks: async () => [],
+      listDriverShifts: async () => [{ status: "active" }],
+      availabilityTrackingDeps: {
+        syncOnlineAvailableHeartbeat: async () => ({
+          status: "permission_denied",
+          reason: "BACKGROUND_LOCATION_REQUIRED",
+          message: "permission required",
+          latestUpdate: null,
+        }),
+        stopHeartbeat: vi.fn(),
+      },
+      resetDriverAppToOnboarding: vi.fn(),
+      router: createRouter(),
+      syncDriverLocationHeartbeat: vi.fn(),
+    });
+
+    expect(result).toBe("synced");
+  });
+
+  it("returns synced without retry when off shift", async () => {
+    const stopHeartbeat = vi.fn().mockResolvedValue(undefined);
+    const result = await syncDriverIdentityBootstrap({
+      getDriverIdentityIssue: () => null,
+      initializeDriverIdentity: async () => {},
+      isDriverIdentityProvisioned: () => true,
+      listDriverTasks: async () => [],
+      listDriverShifts: async () => [],
+      availabilityTrackingDeps: {
+        syncOnlineAvailableHeartbeat: vi.fn(),
+        stopHeartbeat,
+      },
+      resetDriverAppToOnboarding: vi.fn(),
+      router: createRouter(),
+      syncDriverLocationHeartbeat: vi.fn(),
+    });
+
+    expect(result).toBe("synced");
+    expect(stopHeartbeat).toHaveBeenCalledTimes(1);
   });
 
   it("stops tracking and routes to onboarding if listDriverShifts fails and clears provisioning", async () => {
@@ -471,12 +645,15 @@ describe("syncDriverIdentityBootstrap shift availability tracking", () => {
 
     expect(result).toBe("synced");
     expect(listDriverShifts).not.toHaveBeenCalled();
-    expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith({
-      taskId: "task-99",
-      driverId: "driver-1",
-      vehicleId: null,
-      status: "on_trip",
-    });
+    expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith(
+      {
+        taskId: "task-99",
+        driverId: "driver-1",
+        vehicleId: null,
+        status: "on_trip",
+      },
+      { requestPermissions: false },
+    );
   });
 
   it("F2a: does not apply available tracking when a task starts while listDriverShifts is pending", async () => {
@@ -611,7 +788,9 @@ describe("syncDriverIdentityBootstrap shift availability tracking", () => {
       expect(evaluateTrackingRecovery).toHaveBeenCalledWith({
         activeAssignment: { taskId: "T1", driverId: "driver-1" },
       });
-      expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith(t1);
+      expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith(t1, {
+        requestPermissions: false,
+      });
     }
   });
 
@@ -651,7 +830,9 @@ describe("syncDriverIdentityBootstrap shift availability tracking", () => {
     expect(evaluateTrackingRecovery).toHaveBeenCalledWith({
       activeAssignment: { taskId: "T1", driverId: "driver-1" },
     });
-    expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith(t1);
+    expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith(t1, {
+      requestPermissions: false,
+    });
   });
 
   it("H1: falls back to first active task when previously tracked task is no longer active", async () => {
@@ -689,6 +870,114 @@ describe("syncDriverIdentityBootstrap shift availability tracking", () => {
     expect(evaluateTrackingRecovery).toHaveBeenCalledWith({
       activeAssignment: { taskId: "T2", driverId: "driver-1" },
     });
-    expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith(t2);
+    expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith(t2, {
+      requestPermissions: false,
+    });
+  });
+
+  it("exits without routing or querying tasks when cancelled during unprovisioned heartbeat stop", async () => {
+    let cancelled = false;
+    let provisioned = false;
+    const resetDriverAppToOnboarding = vi.fn();
+    const listDriverTasks = vi.fn();
+    const syncDriverLocationHeartbeat = vi.fn(async () => {
+      provisioned = true;
+      cancelled = true;
+    });
+
+    const result = await syncDriverIdentityBootstrap({
+      allowUnprovisionedRoute: () => false,
+      cancelled: () => cancelled,
+      getDriverIdentityIssue: () => null,
+      initializeDriverIdentity: async () => {},
+      isDriverIdentityProvisioned: () => provisioned,
+      listDriverTasks,
+      resetDriverAppToOnboarding,
+      router: createRouter(),
+      syncDriverLocationHeartbeat,
+    });
+
+    expect(result).toBe("synced");
+    expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith(null);
+    expect(resetDriverAppToOnboarding).not.toHaveBeenCalled();
+    expect(listDriverTasks).not.toHaveBeenCalled();
+  });
+
+  it("F3: propagates requestPermissions=false by default for startup/foreground/periodic and forwards explicit true", async () => {
+    const task = {
+      taskId: "task-f3-bootstrap",
+      driverId: "driver-1",
+      vehicleId: "veh-1",
+      status: "on_trip",
+    };
+    const syncDriverLocationHeartbeat = vi.fn().mockResolvedValue(undefined);
+
+    for (const trigger of ["startup", "foreground", "periodic"] as const) {
+      await syncDriverIdentityBootstrap({
+        trigger,
+        getDriverIdentityIssue: () => null,
+        initializeDriverIdentity: async () => {},
+        isDriverIdentityProvisioned: () => true,
+        listDriverTasks: async () => [task],
+        resetDriverAppToOnboarding: vi.fn(),
+        router: createRouter(),
+        syncDriverLocationHeartbeat,
+      });
+    }
+    await syncDriverIdentityBootstrap({
+      trigger: "startup",
+      requestPermissions: true,
+      getDriverIdentityIssue: () => null,
+      initializeDriverIdentity: async () => {},
+      isDriverIdentityProvisioned: () => true,
+      listDriverTasks: async () => [task],
+      resetDriverAppToOnboarding: vi.fn(),
+      router: createRouter(),
+      syncDriverLocationHeartbeat,
+    });
+
+    expect(syncDriverLocationHeartbeat.mock.calls).toEqual([
+      [task, { requestPermissions: false }],
+      [task, { requestPermissions: false }],
+      [task, { requestPermissions: false }],
+      [task, { requestPermissions: true }],
+    ]);
+  });
+
+  it("P1-3: returns synced (no retry) when location settings dialog is unsatisfied or cancelled", async () => {
+    const task = {
+      taskId: "task-settings-cancel",
+      driverId: "driver-1",
+      vehicleId: "veh-1",
+      status: "on_trip",
+    };
+    const onWarning = vi.fn();
+
+    for (const error of [
+      Object.assign(new Error("Location settings error"), {
+        code: "ERR_LOCATION_SETTINGS_UNSATISFIED",
+      }),
+      Object.assign(new Error("Cancelled"), {
+        code: "ERR_LOCATION_CANCELLED",
+      }),
+      new Error("Location request failed due to unsatisfied device settings"),
+      new Error("Location request has been cancelled"),
+    ]) {
+      const result = await syncDriverIdentityBootstrap({
+        trigger: "foreground",
+        getDriverIdentityIssue: () => null,
+        initializeDriverIdentity: async () => {},
+        isDriverIdentityProvisioned: () => true,
+        listDriverTasks: async () => [task],
+        onWarning,
+        resetDriverAppToOnboarding: vi.fn(),
+        router: createRouter(),
+        syncDriverLocationHeartbeat: async () => {
+          throw error;
+        },
+      });
+      expect(result).toBe("synced");
+    }
+    expect(onWarning).toHaveBeenCalledTimes(4);
   });
 });

@@ -1,4 +1,4 @@
-import { registerProtectedCacheClearHandler } from "@/lib/api-client";
+import * as driverApiClient from "@/lib/api-client";
 import * as driverLocationHeartbeat from "@/lib/driver-location-heartbeat";
 import type {
   EnvelopeWorkState,
@@ -64,6 +64,7 @@ export type DriverAvailabilityTrackingDeps = {
   }) => Promise<HeartbeatSyncResult>;
   syncTaskHeartbeat?: (
     assignment: DriverTrackingTaskLike | null,
+    options?: { requestPermissions?: boolean },
   ) => Promise<HeartbeatSyncResult | unknown>;
 };
 
@@ -92,11 +93,12 @@ export type ReconcileDriverTrackingOptions = {
    */
   allowTransitionFromTask?: boolean;
   /**
-   * Controls whether `online_available` startup may display an OS permission
-   * prompt. Defaults to `true` only for `"clock_in"` and `"shift_refresh"`;
-   * automatic checks (`"startup"`, `"foreground"`, `"periodic"`, `"trip_end"`)
-   * default to `false` (read-only). Pass `false` explicitly for background
-   * retries so Android's dialog pause/resume cannot loop.
+   * Controls whether `online_available` and active-task tracking startup may
+   * display an OS permission prompt. Defaults to `true` only for `"clock_in"`
+   * and `"shift_refresh"`; automatic checks (`"startup"`, `"foreground"`,
+   * `"periodic"`, `"trip_end"`, `"clock_out"`) default to `false` (read-only).
+   * Pass `false` explicitly for background retries so Android's dialog
+   * pause/resume cannot loop.
    */
   requestPermissions?: boolean;
   expectedMutationEpoch?: number | null;
@@ -154,6 +156,7 @@ type HeartbeatModuleLike = {
   }) => Promise<HeartbeatSyncResult>;
   syncDriverLocationHeartbeat?: (
     assignment: DriverTrackingTaskLike | null,
+    options?: { requestPermissions?: boolean },
   ) => Promise<HeartbeatSyncResult | unknown>;
 };
 
@@ -184,10 +187,32 @@ export function resetDriverTrackingDecisionState(): void {
   confirmedEndedTasks.clear();
 }
 
+let availabilityEpochSubscribed = false;
+
 function ensureAvailabilityCacheClearRegistration(): void {
   try {
-    if (typeof registerProtectedCacheClearHandler === "function") {
-      registerProtectedCacheClearHandler(() => {
+    if (
+      !availabilityEpochSubscribed &&
+      typeof driverApiClient.subscribeDriverSessionEpoch === "function"
+    ) {
+      driverApiClient.subscribeDriverSessionEpoch(() => {
+        resetDriverTrackingDecisionState();
+      });
+      availabilityEpochSubscribed = true;
+    }
+  } catch {
+    // Partial test mocks of @/lib/api-client may omit subscribeDriverSessionEpoch.
+  }
+  try {
+    if (typeof driverApiClient.registerProtectedCacheClearHandler === "function") {
+      driverApiClient.registerProtectedCacheClearHandler(() => {
+        if (
+          availabilityEpochSubscribed &&
+          typeof driverApiClient.isDriverIdentityProvisioned === "function" &&
+          driverApiClient.isDriverIdentityProvisioned()
+        ) {
+          return;
+        }
         resetDriverTrackingDecisionState();
       });
     }
@@ -860,12 +885,15 @@ export async function reconcileDriverTracking(
           resolvedDeps,
           "syncTaskHeartbeat",
           "syncDriverLocationHeartbeat",
-        )({
-          taskId: selectedTask.taskId,
-          driverId: selectedTask.driverId,
-          vehicleId: selectedTask.vehicleId ?? null,
-          status: selectedTask.status,
-        });
+        )(
+          {
+            taskId: selectedTask.taskId,
+            driverId: selectedTask.driverId,
+            vehicleId: selectedTask.vehicleId ?? null,
+            status: selectedTask.status,
+          },
+          { requestPermissions: mayRequestPermissions },
+        );
         return {
           outcome: "synced_task",
           targetWorkState: mapTaskStatusToWorkState(selectedTask.status),
