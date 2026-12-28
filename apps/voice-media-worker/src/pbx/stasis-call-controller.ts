@@ -298,6 +298,21 @@ function isSameCarrierChannel(
   );
 }
 
+/** ARI may leave out the creation time. The ExternalMedia channel name holds
+ * its own connection id, so it still tells two channels apart. */
+function isSameExternalMedia(
+  a: CarrierChannelIdentity | undefined,
+  b: CarrierChannelIdentity,
+): boolean {
+  return (
+    a !== undefined &&
+    a.name === b.name &&
+    (a.creationtime === undefined ||
+      b.creationtime === undefined ||
+      a.creationtime === b.creationtime)
+  );
+}
+
 function parseAriTime(timestamp: string | undefined): number {
   return typeof timestamp === "string" && ARI_TIME.test(timestamp)
     ? Date.parse(timestamp)
@@ -1205,7 +1220,9 @@ export class StasisCallController extends EventEmitter {
           call,
           externalMediaChannel.id,
           externalMediaIdentity,
-        ) || this.getExternalMediaRelease(createdMedia)?.state === "gone";
+        ) ||
+        this.getExternalMediaRelease(createdMedia)?.state === "gone" ||
+        this.isExternalMediaIdReused(createdMedia, call);
       call.pendingExternalMediaTerminals = undefined;
 
       if (
@@ -1514,7 +1531,7 @@ export class StasisCallController extends EventEmitter {
         reason: "unpaired_external_media",
       });
       await this.trackDrainOperation(() =>
-        this.discardExternalMedia(media, undefined, true),
+        this.discardExternalMedia(media),
       );
       return;
     }
@@ -2538,7 +2555,7 @@ export class StasisCallController extends EventEmitter {
         return;
       }
       if (emCall) {
-        this.unlinkExternalMedia(emCall, inboundChannelId, channelId, "gone");
+        this.unlinkExternalMedia(emCall, inboundChannelId, channelId, "ended");
         emCall.bridgeLegDestroyed = true;
         emCall.cancelPairedMediaStart?.();
       } else {
@@ -3073,52 +3090,77 @@ export class StasisCallController extends EventEmitter {
     return false;
   }
 
+  /** Every ExternalMedia channel a live call holds or parked under this id. */
+  private liveExternalMedia(
+    channelId: string,
+    excludingCall?: CallState,
+  ): (ExternalMediaRef & { parked: boolean })[] {
+    const held: (ExternalMediaRef & { parked: boolean })[] = [];
+    for (const call of this.calls.values()) {
+      if (call === excludingCall) continue;
+      if (call.externalMediaChannelId === channelId) {
+        held.push({
+          channelId,
+          channel: call.externalMediaIdentity,
+          asteriskId: call.asteriskId,
+          parked: false,
+        });
+      }
+      for (const entry of call.pendingExternalMediaStarts?.get(channelId) ??
+        []) {
+        held.push({
+          channelId,
+          channel: entry.channel,
+          asteriskId: entry.asteriskId ?? call.asteriskId,
+          parked: true,
+        });
+      }
+    }
+    return held;
+  }
+
+  /** A live call already saw a later channel under this id, so the channel a
+   * late response names is gone even if no event said so. */
+  private isExternalMediaIdReused(
+    media: ExternalMediaRef,
+    excludingCall: CallState,
+  ): boolean {
+    return this.liveExternalMedia(media.channelId, excludingCall).some(
+      (other) =>
+        other.channel &&
+        precedesCarrierCreation(other.channel, media.channel?.creationtime),
+    );
+  }
+
   /** A live call holds this id for a channel that is not older than `media`
-   * and still exists, so `media` itself no longer does. */
+   * and still exists, so `media` itself no longer does. A parked candidate
+   * that is `media` itself proves nothing: only its own call's response can
+   * confirm it, and a call that re-entered the same session also parks the
+   * channel an earlier call asked for. */
   private isExternalMediaOwnedByLiveCall(
     media: ExternalMediaRef,
     excludingCall?: CallState,
-    ignoreParked = false,
   ): boolean {
-    const { channelId } = media;
+    const carrier = this.calls.get(media.channelId);
+    if (carrier && carrier !== excludingCall) return true;
     const createdAt = media.channel?.creationtime;
-    for (const call of this.calls.values()) {
-      if (call === excludingCall) continue;
-      if (call.channelId === channelId) return true;
-      const held: { channel?: CarrierChannelIdentity; asteriskId?: string }[] =
-        [];
-      if (call.externalMediaChannelId === channelId) {
-        held.push(
-          call.externalMediaIdentity
-            ? { channel: call.externalMediaIdentity }
-            : {},
-        );
-      }
-      if (!ignoreParked) {
-        held.push(...(call.pendingExternalMediaStarts?.get(channelId) ?? []));
-      }
-      if (
-        held.some(
-          (other) =>
-            this.getExternalMediaRelease({
-              channelId,
-              channel: other.channel,
-              asteriskId: other.asteriskId ?? call.asteriskId,
-            })?.state !== "gone" &&
-            !(
-              createdAt !== undefined &&
-              other.channel &&
-              precedesCarrierCreation(
-                { name: "", creationtime: createdAt },
-                other.channel.creationtime,
-              )
-            ),
-        )
-      ) {
-        return true;
-      }
-    }
-    return false;
+    return this.liveExternalMedia(media.channelId, excludingCall).some(
+      (other) =>
+        !(
+          other.parked &&
+          other.channel &&
+          isSameExternalMedia(media.channel, other.channel)
+        ) &&
+        this.getExternalMediaRelease(other)?.state !== "gone" &&
+        !(
+          createdAt !== undefined &&
+          other.channel &&
+          precedesCarrierCreation(
+            { name: "", creationtime: createdAt },
+            other.channel.creationtime,
+          )
+        ),
+    );
   }
 
   private recordEarlyExternalMediaTerminal(
@@ -3318,9 +3360,9 @@ export class StasisCallController extends EventEmitter {
   }
 
   /** Takes every parked candidate off the call and claims its hangup, before
-   * the caller's first `await`. One id needs one hangup. */
-  private claimPendingExternalMedia(call: CallState): ExternalMediaRef[] {
-    const claimed: ExternalMediaRef[] = [];
+   * the caller's first `await`. Candidates with one id need one hangup. */
+  private claimPendingExternalMedia(call: CallState): ExternalMediaRef[][] {
+    const claimed: ExternalMediaRef[][] = [];
     for (const [channelId, entries] of call.pendingExternalMediaStarts ?? []) {
       const refs = entries
         .map((entry) => ({
@@ -3329,9 +3371,7 @@ export class StasisCallController extends EventEmitter {
           asteriskId: entry.asteriskId ?? call.asteriskId,
         }))
         .filter((ref) => this.claimExternalMediaRelease(ref));
-      const last = refs.pop();
-      for (const ref of refs) this.setExternalMediaRelease(ref, "gone");
-      if (last) claimed.push(last);
+      if (refs.length > 0) claimed.push(refs);
     }
     call.pendingExternalMediaStarts = undefined;
     return claimed;
@@ -3341,14 +3381,14 @@ export class StasisCallController extends EventEmitter {
     call: CallState,
     shouldEmitRejected?: () => boolean,
   ): Promise<void> {
-    for (const media of this.claimPendingExternalMedia(call)) {
+    for (const refs of this.claimPendingExternalMedia(call)) {
       if (shouldEmitRejected?.()) {
         this.emit("call.rejected", {
-          channelId: media.channelId,
+          channelId: refs[0]!.channelId,
           reason: "stale_external_media_correlation",
         });
       }
-      await this.releaseExternalMedia(media, call);
+      await this.releaseExternalMedia(refs, call);
     }
   }
 
@@ -3551,55 +3591,61 @@ export class StasisCallController extends EventEmitter {
   private async discardExternalMedia(
     media: ExternalMediaRef,
     excludingCall?: CallState,
-    ignoreParked = false,
   ): Promise<void> {
     if (!this.claimExternalMediaRelease(media)) return;
-    await this.releaseExternalMedia(media, excludingCall, ignoreParked);
+    await this.releaseExternalMedia([media], excludingCall);
   }
 
-  /** Hangs up a claimed channel. Ids can be reused, so every request is
-   * preceded by a check that this channel was not destroyed meanwhile, and a
-   * retry first reads the channel back. */
+  /** Hangs up a claimed channel. `refs` are the identities this call saw
+   * under one id. PBX may have given that id to a later channel, and the event
+   * that says so can be late or lost with the ARI socket, so every request is
+   * preceded by reading back which channel holds the id. */
   private async releaseExternalMedia(
-    media: ExternalMediaRef,
+    refs: ExternalMediaRef[],
     excludingCall?: CallState,
-    ignoreParked = false,
   ): Promise<void> {
-    const { channelId } = media;
+    const { channelId, channel } = refs.at(-1)!;
+    const settle = (state: "gone" | "failed") => {
+      for (const ref of refs) this.setExternalMediaRelease(ref, state);
+    };
     const isGone = () =>
-      this.getExternalMediaRelease(media)?.state === "gone" ||
-      this.isExternalMediaOwnedByLiveCall(media, excludingCall, ignoreParked);
+      refs.every(
+        (ref) =>
+          this.getExternalMediaRelease(ref)?.state === "gone" ||
+          this.isExternalMediaOwnedByLiveCall(ref, excludingCall),
+      );
+    const canVerify =
+      !!this.ariClient.getChannel && refs.every((ref) => ref.channel);
     for (let attempt = 1; ; attempt++) {
       let phase: "verify" | "hangup" = "verify";
       try {
         if (
           isGone() ||
-          (attempt > 1 && !(await this.isExternalMediaPresent(media))) ||
+          (canVerify && !(await this.isExternalMediaPresent(refs))) ||
           isGone()
         ) {
-          this.setExternalMediaRelease(media, "gone");
+          settle("gone");
           return;
         }
         phase = "hangup";
         await this.ariClient.hangupChannel(channelId);
-        this.setExternalMediaRelease(media, "gone");
+        settle("gone");
         return;
       } catch (err) {
         const status = err instanceof AriHttpError ? err.status : undefined;
         if (status === 404) {
-          this.setExternalMediaRelease(media, "gone");
+          settle("gone");
           return;
         }
         const exhausted =
           attempt >= MAX_EXTERNAL_MEDIA_HANGUP_ATTEMPTS ||
           this.stopped ||
-          media.channel?.creationtime === undefined ||
-          !this.ariClient.getChannel;
-        if (exhausted) this.setExternalMediaRelease(media, "failed");
+          !canVerify;
+        if (exhausted) settle("failed");
         this.emit("call.external_media_cleanup_failed", {
           channelId,
-          ...(media.channel?.creationtime !== undefined
-            ? { creationtime: media.channel.creationtime }
+          ...(channel?.creationtime !== undefined
+            ? { creationtime: channel.creationtime }
             : {}),
           phase,
           attempt,
@@ -3613,13 +3659,13 @@ export class StasisCallController extends EventEmitter {
   }
 
   private async isExternalMediaPresent(
-    media: ExternalMediaRef,
+    refs: ExternalMediaRef[],
   ): Promise<boolean> {
     const observed = await this.ariClient.getChannel!(
-      media.channelId,
+      refs[0]!.channelId,
       AbortSignal.timeout(EXTERNAL_MEDIA_VERIFY_TIMEOUT_MS),
     );
-    return !!media.channel && isSameCarrierChannel(media.channel, observed);
+    return refs.some((ref) => isSameExternalMedia(ref.channel, observed));
   }
 
   private isContradictoryToPendingExternalMediaStart(
@@ -3741,7 +3787,7 @@ export class StasisCallController extends EventEmitter {
           await this.safeDestroyBridge(call.bridgeId);
         }
       }
-      if (ownsMedia) await this.releaseExternalMedia(media, call);
+      if (ownsMedia) await this.releaseExternalMedia([media], call);
       for (const parked of parkedMedia) {
         await this.releaseExternalMedia(parked, call);
       }
