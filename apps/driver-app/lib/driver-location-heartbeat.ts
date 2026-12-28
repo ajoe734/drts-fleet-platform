@@ -620,6 +620,7 @@ function queueHeartbeat(
 
   const expectedSessionGeneration = sessionLocationGeneration;
   const expectedSession = readCurrentSessionIdentity();
+  const expectedDriverId = activeDriverId ?? expectedSession.driverId;
   lastHeartbeatQueuedAtMs = recordedAtMs;
   lastHeartbeatQueuedCoord = {
     latitude: update.latitude,
@@ -637,6 +638,7 @@ function queueHeartbeat(
         return;
       }
       await enqueueDriverLocationEvent({
+        ...(expectedDriverId ? { driverId: expectedDriverId } : {}),
         taskId,
         vehicleId,
         recordedAt: update.recordedAt,

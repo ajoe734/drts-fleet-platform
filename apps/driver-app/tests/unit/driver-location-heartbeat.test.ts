@@ -172,6 +172,7 @@ describe("driver location heartbeat transport", () => {
 
     expect(enqueueDriverLocationEvent).toHaveBeenCalledTimes(1);
     expect(enqueueDriverLocationEvent).toHaveBeenCalledWith({
+      driverId: "driver-001",
       taskId: "task-001",
       vehicleId: null,
       lat: 25.033,
@@ -231,6 +232,7 @@ describe("driver location heartbeat transport", () => {
     await flushHeartbeatQueue();
 
     expect(enqueueDriverLocationEvent).toHaveBeenCalledWith({
+      driverId: "driver-001",
       taskId: "task-001",
       vehicleId: null,
       lat: 25.033,
@@ -325,6 +327,7 @@ describe("driver location heartbeat transport", () => {
 
     expect(enqueueDriverLocationEvent).toHaveBeenCalledTimes(2);
     expect(enqueueDriverLocationEvent).toHaveBeenNthCalledWith(1, {
+      driverId: "driver-001",
       taskId: "task-001",
       vehicleId: null,
       lat: 25.033,
@@ -338,6 +341,7 @@ describe("driver location heartbeat transport", () => {
       preserveKeyEvent: false,
     });
     expect(enqueueDriverLocationEvent).toHaveBeenNthCalledWith(2, {
+      driverId: "driver-001",
       taskId: "task-001",
       vehicleId: null,
       lat: 25.033,
@@ -492,6 +496,7 @@ describe("driver heartbeat task and vehicle context", () => {
 
       expect(enqueueDriverLocationEvent).toHaveBeenCalledTimes(1);
       expect(enqueueDriverLocationEvent).toHaveBeenCalledWith({
+        driverId: "driver-context",
         taskId: "task-context-a",
         vehicleId: "vehicle-context-a",
         lat: 25.033,
