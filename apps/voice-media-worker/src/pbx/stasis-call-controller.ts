@@ -3336,8 +3336,13 @@ export class StasisCallController extends EventEmitter {
       this.getExternalMediaRelease(media)?.state === "gone" ||
       this.isExternalMediaIdReused(media, call);
     if (isGone()) return false;
+    // A channel created before this one no longer holds the id.
     const contested =
-      this.otherExternalMedia(media, call).length > 0 ||
+      this.otherExternalMedia(media, call).some(
+        (other) =>
+          !media.channel ||
+          !precedesCarrierCreation(media.channel, other.channel?.creationtime),
+      ) ||
       [...this.openExternalMedia.values()].some(
         (open) =>
           open.expiresAt > Date.now() &&
