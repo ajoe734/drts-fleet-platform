@@ -129,7 +129,7 @@ class BoundCandidatePRReadinessTests(unittest.TestCase):
     def view_argv(self):
         return [
             "pr", "view", str(self.number), "--repo", self.REPO, "--json",
-            "url,state,isDraft,baseRefName,headRefName,headRefOid,mergeStateStatus,mergeCommit,autoMergeRequest,statusCheckRollup",
+            "url,state,isDraft,baseRefName,headRefName,headRefOid,mergeStateStatus,mergeCommit,mergedAt,autoMergeRequest,statusCheckRollup",
         ]
 
     def ready_argv(self):
@@ -11518,7 +11518,8 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
                 self.assertEqual(h.read_task(self.TASK)["ci_status"], "success")
                 self.assertEqual(len(h.merge_calls), 1)
 
-                obs.update(state="MERGED", mergeCommit={"oid": self.SHA2}, mergeStateStatus="UNKNOWN")
+                obs.update(state="MERGED", mergeCommit={"oid": self.SHA2}, mergeStateStatus="UNKNOWN",
+                           mergedAt="2026-12-26T17:45:00Z")
                 for run in earlier:
                     run["pull_requests"] = []
                 replies = self._merged_gate_evidence(obs, full)
