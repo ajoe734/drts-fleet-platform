@@ -2544,6 +2544,14 @@ def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
                     and run["head_branch"] != target_branch
                 }
                 if foreign_run_ids and isinstance(data.get("statusCheckRollup"), list):
+                    if data.get("baseRefName") == "dev" and str(data.get("state")).upper() == "MERGED":
+                        # Foreign results cannot vote on this PR. Retain only
+                        # their job IDs to detect a second owner after filtering.
+                        data["foreignBranchJobIds"] = [
+                            job_id for check in checks
+                            if isinstance(check, dict) and action_run_id(check) in foreign_run_ids
+                            and (job_id := _merged_rollup_job_id(check)) is not None
+                        ]
                     data["statusCheckRollup"] = [
                         check for check in data["statusCheckRollup"]
                         if not isinstance(check, dict) or action_run_id(check) not in foreign_run_ids
@@ -3287,18 +3295,29 @@ def _merged_job_identity_matches(repo: str, run_id: int, job: dict[str, Any]) ->
     return job.get("node_id") is None or _non_empty_str(job["node_id"]) is not None
 
 
+def _merged_rollup_job_id(row: dict[str, Any]) -> int | None:
+    """Identify a claim on a job, even if the link cannot itself prove success."""
+    url = row.get("detailsUrl")
+    if not isinstance(url, str):
+        return None
+    url = url.strip()
+    api = _JOB_API_URL_RE.fullmatch(url) or _CHECK_RUN_API_URL_RE.fullmatch(url)
+    if api:
+        return _parse_positive_int_str(api["job_id"])
+    parsed = _parse_github_actions_check_url(url)
+    return parsed["job_id"] if parsed else None
+
+
 def _merged_job_snapshots(observation: dict[str, Any]) -> dict[int, list[dict[str, Any]]]:
-    """Index the rollup before name, draft and retry selection can hide a conflicting row."""
+    """Index the original rollup independently of name, draft and retry selection."""
     snapshots: dict[int, list[dict[str, Any]]] = {}
+    foreign_ids = set(observation.get("foreignBranchJobIds", ()))
     for row in observation.get("statusCheckRollup") or []:
-        url = row.get("detailsUrl")
-        if not isinstance(url, str):
-            continue
-        parsed = _parse_github_actions_check_url(url.strip())
-        if parsed and parsed["job_id"] is not None:
-            # Group by job ID alone. A different repo or run claiming the same
-            # ID must be checked against the attempt's canonical URL too.
-            snapshots.setdefault(parsed["job_id"], []).append(row)
+        job_id = _merged_rollup_job_id(row)
+        # A job claimed by a filtered branch has no unambiguous source.
+        # Group all other claims by ID regardless of their repo or run.
+        if job_id is not None and job_id not in foreign_ids:
+            snapshots.setdefault(job_id, []).append(row)
     return snapshots
 
 
