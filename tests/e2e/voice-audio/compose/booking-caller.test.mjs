@@ -841,6 +841,80 @@ test("stop-point roles, joint route clause pairing, general negation/edit contra
   }
 });
 
+test("unpunctuated confirmation tags, example-prefix stops, boarding verbs, and A-not-A stop roles never play opposite fields", async (t) => {
+  for (const [firstQuestion, followUp, expected] of [
+    // Exact 22-case Codex2 §0.7 probe on 966a8b39e4
+    ["", "您要在南港軟體園區二期上車是嗎", "correct"],
+    ["", "您要在松壽路二十號下車是嗎", "correct"],
+    ["", "您要在南港軟體園區二期上車是不是", "correct"],
+    ["", "您要在松壽路二十號下車是不是", "correct"],
+    ["", "您 要 在 南港 软件 园区 二 期 上车 是 吗", "correct"],
+    ["", "您 要 在 松 寿 路 二 十 号 下车 是 吗", "correct"],
+    ["", "請問您要去示例信義區松壽路20號嗎", "correct"],
+    ["", "請問您要在示例南港軟體園區二期搭車嗎", "correct"],
+    ["", "您要在南港軟體園區二期上車，是嗎", "correct"],
+    ["", "您要在松壽路二十號下車，是嗎", "correct"],
+    ["", "您要在南港軟體園區二期上車對嗎", "correct"],
+    ["", "您要在松壽路二十號下車對嗎", "correct"],
+    ["", "請問您要去信義區松壽路20號嗎", "correct"],
+    ["", "請問您要在示例南港軟體園區二期上車嗎", "correct"],
+    ["", "您要在松壽路二十號上車是嗎", "pickup"],
+    ["", "您要在南港軟體園區二期下車是嗎", "dropoff"],
+    ["", "上車地點是松壽路二十號下車地點是南港軟體園區二期是嗎", "route"],
+    ["", "上車松壽路20號下車園區街3號對嗎", "route"],
+    ["請問上車地址", "您要在松壽路二十號上車是嗎", "affirm"],
+    ["請問目的地", "您要在南港軟體園區二期下車是嗎", "affirm"],
+    ["請問上車地址", "您要在松壽路二十號下車是嗎", "correct"],
+    ["請問目的地", "您要在南港軟體園區二期上車是嗎", "correct"],
+    // A-not-A pre-role & inverted-equative swaps
+    ["", "上車是不是在南港軟體園區二期", "correct"],
+    ["", "下車是不是在松壽路二十號", "correct"],
+    ["", "目的地是不是松壽路二十號", "correct"],
+    ["", "南港軟體園區二期是不是您的上車點", "correct"],
+    ["", "松壽路二十號是不是您的下車點", "correct"],
+    ["", "您要在南港軟體園區二期上車是否正確", "correct"],
+    // Boarding verb swaps & positives
+    ["", "請問您要在示例南港軟體園區二期坐車嗎", "correct"],
+    ["", "請問您要在示例南港軟體園區二期乘車嗎", "correct"],
+    ["", "搭車在南港軟體園區二期對嗎", "correct"],
+    ["", "您要搭車在南港軟體園區二期下車對嗎", "dropoff"],
+    ["", "請問您要到哪裡搭車", "pickup"],
+    ["", "請問您要在哪裡搭車", "pickup"],
+    ["", "請問您要在示例信義區松壽路20號搭車是嗎", "pickup"],
+    // Unpunctuated 上車在...下車 and 上車在...下車在... positive & swapped pairs
+    ["", "在松壽路二十號上車在南港軟體園區二期下車是嗎", "route"],
+    ["", "上車在松壽路二十號下車在南港軟體園區二期是嗎", "route"],
+    ["", "在南港軟體園區二期上車在松壽路二十號下車是嗎", "correct"],
+    ["", "上車在南港軟體園區二期下車在松壽路二十號是嗎", "correct"],
+    // Example-prefix & A-not-A multi-turn affirm positives
+    ["請問上車地址", "您要在示例信義區松壽路20號上車是嗎", "affirm"],
+    ["請問上車地址", "您要在示例信義區松壽路20號搭車是嗎", "affirm"],
+    ["請問目的地", "您要在示例南港軟體園區二期下車是不是", "affirm"],
+    ["請問上車地址", "上車地點是不是在松壽路20號", "affirm"],
+    // Open next-field ask positive
+    ["", "上車松壽路20號下車地點是哪裡", "route"],
+  ]) {
+    const s = await open(t, false);
+    if (firstQuestion) {
+      s.heard = firstQuestion;
+      const prev = await s.reply();
+      assert.equal(prev.status, "would_play", firstQuestion);
+      s.receive(false, wav, prev.transcoded_sha256);
+    }
+    s.heard = followUp;
+    const row = await s.reply();
+    const media = auxRow(expected).media;
+    assert.deepEqual(
+      [row.branch, row.status, row.transcoded_sha256],
+      [expected, media ? "would_play" : "blocked", media?.transcoded_sha256],
+      firstQuestion + "|" + followUp,
+    );
+    if (!media) assert.equal(row.reason, "missing_branch_audio", followUp);
+    assert.notEqual(row.transcoded_sha256, confirm.sha256, followUp);
+    assert.notEqual(row.transcoded_sha256, request.sha256, followUp);
+  }
+});
+
 test("explicit refusal, correction, unclear or affirm intent cannot select B01 consent", async (t) => {
   for (const answer of [
     "reject",
