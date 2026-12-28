@@ -92,6 +92,10 @@ test("Stasis and both sides of a single ExternalMedia bridge must identify this 
     () => checkBridge([...events, events[0]], "dialog"),
     /unbound_stasis/u,
   );
+  assert.throws(
+    () => checkBridge([...events, events.at(-1)], "dialog"),
+    /unbound_bridge/u,
+  );
   events.at(-1).bridge.id = "foreign";
   assert.throws(() => checkBridge(events, "dialog"), /unbound_bridge/u);
 });
