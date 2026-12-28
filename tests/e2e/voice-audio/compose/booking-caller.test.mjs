@@ -1789,6 +1789,105 @@ test("district WH place asks, acknowledged-clause isolation, and unresolved open
   }
 });
 
+test("unresolved polar/directive follow-up questions never fall back to previously stated fields", async (t) => {
+  const P = "請問上車地址";
+  const D = "您要去哪裡";
+  const N = "請問幾位乘客";
+  const T = "您要現在出發嗎";
+  const A = "好的您是一位乘客";
+  const U = "請問您有其他需求嗎";
+  const cases = [
+    // Verbatim Codex PR #4923 27-case probe (81f97e04dd)
+    [U, "needs"],
+    [A + U, "needs", N],
+    ["好的您是一位乘客请问您有其他需求吗", "needs", N],
+    [A + "，請問您還有其他需求嗎", "needs", N],
+    [A + "請問您是否有其他需求", "needs", N],
+    [A + "請問您需要協助上車嗎", "needs", N],
+    [A + "請問是本人乘車嗎", "contact", N],
+    ["好的您要從松壽路上車" + U, "needs", P],
+    ["好的您要去南港" + U, "needs", D],
+    ["好的您要現在出發" + U, "needs", T],
+    [A + U, "needs", N, N, N],
+    [A + "請問您有特殊需求嗎", "needs", N],
+    [A + "請問您有行李嗎", "needs", N],
+    [A + "請問是本人搭車嗎", "contact", N],
+    [A + "請問您的聯絡電話", "contact", N],
+    [A + "請問您要在哪個入口上車", "entrance", N],
+    [A + "請問您從哪個城市出發", "pardon", N],
+    [A + "請問您從哪一區上車", "pickup", N],
+    [A + "請問您要去哪裡", "dropoff", N],
+    [A + "請問要現在出發嗎", "timing", N],
+    ["好的您要去南港請問幾位乘客", "party", D],
+    ["好的您要去南港請問現在出發嗎", "timing", D],
+    ["一位乘客對嗎", "affirm", N],
+    ["不是一位乘客對嗎", "correct", N],
+    ["請問您從哪一區上車要去哪裡", "route"],
+    ["請再說一次", "pardon", N],
+    ["請再說一次完整需求", "request", N],
+    // Novel/unlisted polar & directive questions with 請問 + 嗎 across all stated fields & after 3 prior turns
+    [A + "請問您是會員嗎", "pardon", N],
+    ["好的您要從松壽路上車請問您是會員嗎", "pardon", P],
+    ["好的您要去南港請問您是會員嗎", "pardon", D],
+    ["好的您要現在出發請問您是會員嗎", "pardon", T],
+    [A + "請問您是會員嗎", "pardon", N, N, N],
+    ["好的您要從松壽路上車請問您是會員嗎", "pardon", P, P, P],
+    ["好的您要去南港請問您是會員嗎", "pardon", D, D, D],
+    ["好的您要現在出發請問您是會員嗎", "pardon", T, T, T],
+    [A + "請問您有折價券嗎", "pardon", N],
+    [A + "請問您需要開冷氣嗎", "pardon", N],
+    // Without 請問 (comma, newline, unpunctuated)
+    [A + "，您是會員嗎", "pardon", N],
+    [A + "\n您是會員嗎", "pardon", N],
+    [A + "您是會員嗎", "pardon", N],
+    ["好的您要從松壽路上車您是會員嗎", "pardon", P],
+    ["好的您要去南港您是會員嗎", "pardon", D],
+    ["好的您要現在出發您是會員嗎", "pardon", T],
+    // Polar 是否 / 有沒有 / A不A / AB不AB / trailing 呢 / directive 麻煩提供
+    [A + "請問您是否趕時間", "pardon", N],
+    [A + "請問您有沒有備註", "pardon", N],
+    [A + "請問您介不介意拼車", "pardon", N],
+    [A + "請問您方便不方便等一下", "pardon", N],
+    [A + "，那備註呢", "pardon", N],
+    [A + "，麻煩提供一下會員編號", "pardon", N],
+    // Unsupported needs / contact variants & generic assistance pardon
+    ["請問需要協助下車嗎", "needs"],
+    ["請問需要上下車協助嗎", "needs"],
+    ["請問這趟是代叫車嗎", "contact"],
+    ["請問是幫朋友叫車嗎", "contact"],
+    [A + "，請問需要收據嗎", "needs", N],
+    ["請問有什麼我可以協助您的", "pardon"],
+    // Asked-clause polar confirmation wins over prior stated field; multi-turn mixed affirm rejected
+    [A + "，請問您要在松壽路二十號上車嗎", "pickup", N],
+    ["好的您要從松壽路上車，請問您要去南港軟體園區二期嗎", "dropoff", P],
+    ["好的您要去南港，請問您是一位乘客嗎", "party", D],
+    ["好的您要現在出發，請問您是一位乘客嗎", "party", T],
+    ["好的您要去南港，請問您現在要出發對嗎", "pardon", T],
+  ];
+
+  for (const [i, [q, expected, ...prev]] of cases.entries()) {
+    const s = await open(t, false);
+    for (const f of prev) {
+      s.heard = f;
+      const p = await s.reply();
+      assert.equal(p.status, "would_play", i + ":" + f);
+      s.receive(false, wav, p.transcoded_sha256);
+    }
+    s.heard = q;
+    const r = await s.reply();
+    assert.notEqual(r.transcoded_sha256, confirm.sha256, i + ":" + q);
+    if (expected !== "request")
+      assert.notEqual(r.transcoded_sha256, request.sha256, i + ":" + q);
+    const m = auxRow(expected).media;
+    assert.deepEqual(
+      [r.branch, r.status, r.transcoded_sha256],
+      [expected, m ? "would_play" : "blocked", m?.transcoded_sha256],
+      i + ":" + q,
+    );
+    if (!m) assert.equal(r.reason, "missing_branch_audio", i + ":" + q);
+  }
+});
+
 test("explicit refusal, correction, unclear or affirm intent cannot select B01 consent", async (t) => {
   for (const answer of [
     "reject",

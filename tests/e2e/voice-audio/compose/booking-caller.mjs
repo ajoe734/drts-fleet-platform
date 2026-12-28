@@ -401,6 +401,12 @@ const variants = {
   礼: "禮",
   毕: "畢",
   画: "畫",
+  协: "協",
+  额: "額",
+  项: "項",
+  据: "據",
+  携: "攜",
+  辅: "輔",
 };
 function normalizeChars(text) {
   return text.normalize("NFKC").replace(/./gu, (c) => variants[c] ?? c);
@@ -449,6 +455,34 @@ function splitAfterAckLe(part) {
   if (tail) out.push(tail);
   return out;
 }
+const STATED_FIELD_SPLITTERS = [
+  [
+    /^(?:好的|了解|明白|收到)?(?:您|你)?(?:這邊|這趟|這次|本次)?(?:是|為|有|總共|一共|共|只有|僅有)*(?:1|一)(?:位|名|個?人)(?:乘客)?/u,
+    /^(?:以上|以下|左右|(?:搭車|乘車|坐車|搭乘|出發|上車|下車)?(?:這樣|是|都)?(?:對嗎|正確嗎|沒錯嗎|沒錯吧|對不對|對吧|是嗎|是不是|是否正確|嗎|呢|吧|喔|哦)$|(?:在|從|由|到|去|要到|要去)(?:示例|信義|松壽|南港|園區))/u,
+  ],
+  [
+    /^(?:好的|了解|明白|收到)?(?:您|你)?(?:這邊|這趟|這次|本次)?(?:是)?(?:要|想|想要|打算|準備|需要)?(?:現在|馬上|立即|立刻|即時)(?:就|要|就要)?(?:出發|上車|叫車|用車|搭車|乘車|坐車|搭乘)/u,
+    /^(?:去|去到|到|往|前往|從|由|在|還是|或|(?:這樣|是|都)?(?:對嗎|正確嗎|沒錯嗎|沒錯吧|對不對|對吧|是嗎|是不是|是否正確|嗎|呢|吧|喔|哦)$)/u,
+  ],
+  [
+    /^(?:好的|了解|明白|收到)?(?:您|你)?(?:這邊|這趟|這次|本次)?(?:(?:的)?上車(?:地點|地址|位置|地方|點|處)(?:是|在|為|要在)?(?:示例市?)?(?:信義區)?(?:松壽路(?:(?:20|二十)號)?|信義區)|(?:是)?(?:要|想)?(?:從|由|在)(?:示例市?)?(?:信義區)?(?:松壽路(?:(?:20|二十)號)?|信義區)(?:上車|出發|搭車|乘車|坐車|搭乘))/u,
+    /^(?:(?:20|二十)號|之|段|巷|弄|的?(?:斜?對面|對街|旁邊|一旁|隔壁|附近|周邊|周圍|一帶|轉角|交叉口|路口|前|後|左|右|外|裡|內|口)|上車|出發|搭車|乘車|坐車|搭乘|下車|抵達|到達|要去|去到|去|要到|到|往|前往|在|南港|園區街|示例|還是|或|和|與|跟|以及|我(?:們|這邊)?|這邊|司機|師傅|(?:這樣|是|都)?(?:對嗎|正確嗎|沒錯嗎|沒錯吧|對不對|對吧|是嗎|是不是|是否正確|嗎|呢|吧|喔|哦)$)/u,
+  ],
+  [
+    /^(?:好的|了解|明白|收到)?(?:您|你)?(?:這邊|這趟|這次|本次)?(?:(?:的)?(?:目的地|下車(?:地點|地址|位置|地方|點|處))(?:是|在|為|要在)?(?:示例市?)?(?:南港區?)?(?:(?:示例)?南港軟[體件]園區(?:(?:2|二)期)?|園區街(?:(?:3|三)號)?|南港區|南港)|(?:是)?(?:要|想)?(?:去|去到|到|前往)(?:示例市?)?(?:南港區?)?(?:(?:示例)?南港軟[體件]園區(?:(?:2|二)期)?|園區街(?:(?:3|三)號)?|南港區|南港)(?:下車)?)/u,
+    /^(?:(?:2|二|1|一|3|三)期|(?:3|三)號|之|段|巷|弄|軟[體件]園區|園區|公園|車站|站|的?(?:斜?對面|對街|旁邊|一旁|隔壁|附近|周邊|周圍|一帶|轉角|交叉口|路口|前|後|左|右|外|裡|內|口)|下車|上車|出發|搭車|乘車|坐車|搭乘|抵達|到達|等|讓|松壽路|信義區|示例|還是|或|和|與|跟|以及|我(?:們|這邊)?|這邊|司機|師傅|大概|大約|預計|預估|會是|是幾|幾點|幾時|要多久|要幾|(?:這樣|是|都)?(?:對嗎|正確嗎|沒錯嗎|沒錯吧|對不對|對吧|是嗎|是不是|是否正確|嗎|呢|吧|喔|哦)$)/u,
+  ],
+];
+function splitAfterStatedField(part) {
+  if (/^(?:請問|想請問|再請問|麻煩)/u.test(part)) return [part];
+  for (const [prefixRe, excludeRestRe] of STATED_FIELD_SPLITTERS) {
+    const m = prefixRe.exec(part);
+    if (!m) continue;
+    const rest = part.slice(m[0].length);
+    if (rest && !excludeRestRe.test(rest)) return [m[0], rest];
+  }
+  return [part];
+}
 function splitClauses(text) {
   return normalizeChars(text)
     .split(/[。，、！？,.!?;；]+/u)
@@ -477,6 +511,7 @@ function splitClauses(text) {
     .flatMap((part) => part.split(/(?<=(?:嗎|對不對))/u))
     .flatMap((part) => splitAfterQuestionNe(part))
     .flatMap((part) => splitAfterAckLe(part))
+    .flatMap((part) => splitAfterStatedField(part))
     .flatMap((part) =>
       part.split(
         /(?<=.)(?=(?:(?:那|那麼|另外|還有)?(?:麻煩)?(?:想|再)?請問))(?<!(?:那|那麼|另外|還有|麻煩|想|再))/u,
@@ -736,6 +771,25 @@ const UNCLEAR_CUE_RE =
 const OPEN_WH_CUE_RE = /哪|什麼|甚麼|啥|怎麼|怎樣|幾|多少|何時|誰/u;
 const JOINT_ROUTE_RE =
   /上下車(?:的?(?:地點|地址|位置|地方|點|處|在哪))?|起[訖迄終](?:點|地點|地址|位置|地方|處)?/u;
+const BARE_CONFIRM_CLAUSE_RE =
+  /^(?:(?:好的|好|了解|明白|收到|那|那麼|所以|請問|麻煩|請|再|再次|先|這邊|我|跟您|跟你|向您|向你|幫您|幫你|替您|替你)*(?:確認|核對)(?:一下)?|(?:請問)?(?:這樣|這|是|都)?(?:對嗎|正確嗎|沒錯嗎|沒錯吧|對不對|對吧|是嗎|是不是|是否正確))$/u;
+const QUESTION_OR_ASK_CLAUSE_RE =
+  /(?:哪|什麼|甚麼|啥|怎麼|怎樣|幾|多少|何時|誰|嗎|對不對|是不是|是否|有沒有|可不可以|需不需要|願不願意|方不方便|打不打算|呢$|請問|想問|麻煩(?:您|你)?(?:再)?(?:提供|告知|告訴|說明|確認|核對|給|填|再說)|請(?:您|你)?(?:再)?(?:提供|告知|告訴|說明|確認|核對|再說))|(?:(?!不)([\p{Script=Han}])不\1)|(?:([\p{Script=Han}]{2})不\2)/u;
+const NEW_QUESTION_CLAUSE_START_RE =
+  /^(?:(?:那|那麼|另外|還有)?(?:麻煩)?(?:想|再)?請問|想問|另外|還有|麻煩(?:您|你)?(?:再)?(?:提供|告知|告訴|說明|確認|核對|給|填)|請(?:您|你)?(?:再)?(?:提供|告知|告訴|說明|確認|核對))/u;
+const ACK_LEAD_PREFIX_RE = /^(?:好的|了解|明白|收到)/u;
+const ACK_LEAD_ONLY_RE =
+  /^(?:好的|好|了解|明白|收到|謝謝|感謝|明白了|了解了|知道了|收到了)$/u;
+const AGENT_REMARK_CONFIRM_TAIL_RE =
+  /(?:這樣|是|都)?(?:對嗎|正確嗎|沒錯嗎|沒錯吧|對不對|對吧|是嗎)$/u;
+function isAgentRemarkConfirmClause(clause) {
+  return (
+    AGENT_REMARK_START_RE.test(clause) &&
+    !QUESTION_OR_ASK_CLAUSE_RE.test(
+      clause.replace(AGENT_REMARK_CONFIRM_TAIL_RE, ""),
+    )
+  );
+}
 const ACK_VERB_BEFORE_STOP_RE =
   /(?:(?:我(?:們|這邊)?|這邊|系統|剛才|剛剛|都|也|幫(?:您|你)|替(?:您|你)|為(?:您|你))*(?:已(?:經)?(?:知道|了解|瞭解|明白|收到|記下(?:來)?|記好|記住|記到|記錄|紀錄|登記|填好|填上|建好|確認)|(?:知道|了解|瞭解|明白|收到|記下(?:來)?|記好|記住|記到|記錄(?:下來|好|完)?|紀錄(?:下來|好|完)?|登記(?:好|完)?|填好|填上|建好|確認(?:好|完|過)?|有))).{0,16}(?:上車|下車|出發|接客|載客|搭車|乘車|坐車|搭乘|起點|終點|目的地|出發地|接送|上下車|起[訖迄終])/u;
 const ACK_VERB_AFTER_STOP_RE = new RegExp(
@@ -1410,12 +1464,16 @@ function questionBranch(text, history) {
   )
     return "entrance";
   if (
-    /輪椅|特殊需求|兒童座椅|安全座椅|行李|寵物|導盲犬|無障礙|車型|車種|車款|幾人座|(?:哪(?:一?[種款類台輛部])?|什麼|甚麼|啥)(?:類型|種類|款式)?(?:的)?(?:車(?:型|種|款|輛|子)?|計程車|專車|小黃|休旅車?|轎車|座車|車隊|品牌)|休旅|七人座|九人座|多元計程車|計程車類型|付款|付現|刷卡|發票|統編/u.test(
+    /輪椅|特殊需求|兒童座椅|安全座椅|行李|寵物|導盲犬|無障礙|車型|車種|車款|幾人座|(?:哪(?:一?[種款類台輛部])?|什麼|甚麼|啥)(?:類型|種類|款式)?(?:的)?(?:車(?:型|種|款|輛|子)?|計程車|專車|小黃|休旅車?|轎車|座車|車隊|品牌)|休旅|七人座|九人座|多元計程車|計程車類型|付款|付現|刷卡|發票|統編|(?:其他|額外|特別|特殊|任何)的?(?:需求|要求|需要|備[註注]|服務|事項)|(?:需要|要)?(?:司機|師傅)?協助(?:您|你|乘客)?(?:上下車|上車|下車|乘車|搭車|搬(?:運|行李|東西)?|扶|推|輪椅|輔具)|(?:上下車|上車|下車|乘車|搭車)協助|行動不便|輔具|拐杖|助行器|推車|嬰兒車|娃娃車|收據/u.test(
       norm,
     )
   )
     return "needs";
-  if (/電話|聯絡|連絡|聯係|聯繫|手機|姓名|貴姓|怎麼稱呼|本人搭/u.test(norm))
+  if (
+    /電話|聯絡|連絡|聯係|聯繫|手機|姓名|貴姓|怎麼稱呼|本人|代(?:叫|訂|約)車|幫(?:別人|他人|朋友|家人)(?:叫|訂|約)車/u.test(
+      norm,
+    )
+  )
     return "contact";
 
   // 2. Wrong place, edit/cancel intent, propositional negation, wrong house number /
@@ -1435,7 +1493,7 @@ function questionBranch(text, history) {
       /不好意思|不客氣|不麻煩|沒關係|沒問題|沒有?錯(?:嗎|吧)?|有沒有/gu,
       "",
     )
-    .replace(/([\p{Script=Han}])不\1/gu, "");
+    .replace(/([\p{Script=Han}]{1,2})不\1/gu, "");
   if (
     /[不沒]|並非|無[須需]|別(?=[去到在從上下出搭坐載接要])|超過|多於|大於|(?:1|一)(?:位|名|個?人)以上/u.test(
       strippedForNegation,
@@ -1480,6 +1538,7 @@ function questionBranch(text, history) {
     isAck: isAcknowledgedStopClause(clause),
     hasPickupPlace: /松壽路|信義區/u.test(clause),
     hasDropoffPlace: /南港|園區街/u.test(clause),
+    hasDateTimeslotWithDep: false,
   }));
   const hasJointRouteAsk = clauseMeta.some(
     (c) => !c.isAck && JOINT_ROUTE_RE.test(c.clause),
@@ -1696,15 +1755,14 @@ function questionBranch(text, history) {
     /(?:出發|上車|搭車|乘車|坐車|搭乘|用車|叫車|派車|接送|接您|接你|載您|載你)/u;
   const DATE_NOUN_ASK_RE =
     /(?:上車|出發|搭車|乘車|坐車|搭乘|用車|叫車|派車|接送|什麼|哪一?個?)的?(?:日期|時段)/u;
-  let hasDateTimeslotWithDep = false;
   let hasDateTimeslotWithoutDep = false;
-  for (const clause of clauses) {
+  for (const c of clauseMeta) {
     const hasDateCue =
-      DATE_TIMESLOT_TOKEN_RE.test(clause) ||
-      DATE_NOUN_ASK_RE.test(clause) ||
-      hasDateNoHouseCue(clause);
+      DATE_TIMESLOT_TOKEN_RE.test(c.clause) ||
+      DATE_NOUN_ASK_RE.test(c.clause) ||
+      hasDateNoHouseCue(c.clause);
     if (!hasDateCue) continue;
-    if (DEP_TIMING_VERB_RE.test(clause)) hasDateTimeslotWithDep = true;
+    if (DEP_TIMING_VERB_RE.test(c.clause)) c.hasDateTimeslotWithDep = true;
     else hasDateTimeslotWithoutDep = true;
   }
   if (
@@ -1802,6 +1860,23 @@ function questionBranch(text, history) {
       "|(?:什麼|甚麼|哪一?個?)的?(?:日期|時段)|幾[號日])",
     "gu",
   );
+  const openPartyAskRe =
+    /(?:幾(?:位|名|個?人)|人數|多少人|幾個人搭|乘客(?:幾位|數|人數))/u;
+  const partyMentionRe =
+    /(?:(?<![哪這那每任第])(?:1|一)(?:位(?!子)|名|個?人)|乘客(?<![哪這那每任第])(?:1|一)位)/u;
+  const partyQuestionRe =
+    /(?:(?:是不是|是否)(?:總共|一共|共|只有|僅有|就|是|為|有)?(?:(?<![哪這那每任第])(?:1|一)(?:位(?!子)|名|個?人)|乘客(?<![哪這那每任第])(?:1|一)位)|(?:(?<![哪這那每任第])(?:1|一)(?:位(?!子)|名|個?人)|乘客(?<![哪這那每任第])(?:1|一)位)(?:乘客)?(?:搭車|乘車|坐車|搭乘|出發|上車)?(?:這樣|是|都)?(?:對嗎|正確嗎|沒錯嗎|對不對|是嗎|嗎))/u;
+  const explicitTimingAskRe =
+    /幾點|幾時|什麼時候|何時|(?:上車|出發|用車|搭車|叫車|派車|預約|預定|接送|什麼|哪一?個?|確認|請問.{0,3})時間|時間(?:是|為|要|嗎|呢|對嗎|正確嗎|怎麼|如何)|(?:現在|馬上|立即|即時).{0,6}(?:還是|或).{0,6}(?:預約|預定)|(?:預約|預定).{0,6}(?:還是|或).{0,6}(?:現在|馬上|立即|即時)|(?:預約|預定)(?:還是|或|嗎|對嗎|正確嗎|是嗎|叫車|用車|出發|上車|時間)/u;
+  const immediateTimingCueRe =
+    /(?:現在|馬上|立即|即時)(?:馬上|立即|立刻|就|要|就要|可以|就可以|需要|想|打算|準備)*(?:出發|上車|叫車|用車|搭車|乘車|坐車|搭乘|派車|安排|接您|接你|載您|載你)(?!的|點|地點|地址|位置|處)|(?:是|要|請問)(?:現在|馬上|立即|即時)的?(?:嗎|對嗎|正確嗎|是嗎)/u;
+  const immediateTimingPolarClauseRe =
+    /(?:是不是|是否)(?:現在|馬上|立即|即時)(?:馬上|立即|立刻|就|要|就要|可以|就可以|需要|想|打算|準備)*(?:出發|上車|叫車|用車|搭車|乘車|坐車|搭乘|派車|安排|接您|接你|載您|載你)(?!的|點|地點|地址|位置|處)|(?:現在|馬上|立即|即時)(?:是不是|是否)(?:要|想|打算|準備)?(?:出發|上車|叫車|用車|搭車|乘車|坐車|搭乘|派車|安排|接您|接你|載您|載你)(?!的|點|地點|地址|位置|處)/u;
+  const explicitFullRepeat =
+    /^(?:不好意思|抱歉)?(?:請|麻煩)?(?:再說一次(?:完整|全部|整段)(?:叫車)?(?:需求|訂單|內容)|(?:完整|全部|整段)(?:叫車)?(?:需求|訂單|內容)?再說一次)$/u.test(
+      norm,
+    );
+  const bareRepeat = /^(?:請|麻煩)?再說一次$/u.test(norm);
   let hasOpenPickupAsk = false;
   let hasOpenDropoffAsk = false;
   let hasUnresolvedOpenWh = false;
@@ -1812,20 +1887,53 @@ function questionBranch(text, history) {
     const dropoffNonWhMatches = c.isAck
       ? []
       : [...c.clause.matchAll(dropoffNonWhPlaceCueRe)];
-    if (
+    c.asksRoute = !c.isAck && JOINT_ROUTE_RE.test(c.clause);
+    c.openPickup =
       !c.isAck &&
       (c.wh.pickup ||
         pickupNonWhMatches.length > 0 ||
-        (!c.hasPickupPlace && pickupBareNounRe.test(c.clause)))
-    )
-      hasOpenPickupAsk = true;
-    if (
+        (!c.hasPickupPlace && pickupBareNounRe.test(c.clause)));
+    c.openDropoff =
       !c.isAck &&
       (c.wh.dropoff ||
         dropoffNonWhMatches.length > 0 ||
-        (!c.hasDropoffPlace && DROPOFF_ROLE_NOUN_RE.test(c.clause)))
-    )
-      hasOpenDropoffAsk = true;
+        (!c.hasDropoffPlace && DROPOFF_ROLE_NOUN_RE.test(c.clause)));
+    c.openParty = openPartyAskRe.test(c.clause);
+    c.partyQuestion = partyQuestionRe.test(c.clause);
+    c.explicitTiming =
+      explicitTimingAskRe.test(c.clause) || c.hasDateTimeslotWithDep;
+    c.immediateTimingQuestion =
+      (!openWhCue.test(c.clause) &&
+        immediateTimingCueRe.test(c.clause) &&
+        /(?:嗎|對不對|是不是|是否)/u.test(c.clause)) ||
+      immediateTimingPolarClauseRe.test(c.clause);
+    c.statedParty = partyMentionRe.test(c.clause);
+    c.statedTiming =
+      !openWhCue.test(c.clause) &&
+      !AGENT_REMARK_START_RE.test(c.clause) &&
+      immediateTimingCueRe.test(c.clause);
+    c.statedPickup = !c.isAck && c.hasPickupPlace && c.roles.pickup;
+    c.statedDropoff = !c.isAck && c.hasDropoffPlace && c.roles.dropoff;
+    c.isBareConfirm = BARE_CONFIRM_CLAUSE_RE.test(c.clause);
+    c.isAgentRemarkConfirm = isAgentRemarkConfirmClause(c.clause);
+    c.isQuestion =
+      !c.isBareConfirm &&
+      !c.isAgentRemarkConfirm &&
+      QUESTION_OR_ASK_CLAUSE_RE.test(c.clause);
+    c.resolvesAnyB01 =
+      c.asksRoute ||
+      c.openPickup ||
+      c.openDropoff ||
+      c.openParty ||
+      c.partyQuestion ||
+      c.explicitTiming ||
+      c.immediateTimingQuestion ||
+      c.statedParty ||
+      c.statedTiming ||
+      c.statedPickup ||
+      c.statedDropoff;
+    if (c.openPickup) hasOpenPickupAsk = true;
+    if (c.openDropoff) hasOpenDropoffAsk = true;
     const resolvedSpans = [];
     if (!c.isAck) {
       resolvedSpans.push(...c.wh.resolvedSpans);
@@ -1854,65 +1962,69 @@ function questionBranch(text, history) {
     }
   }
   const nonAckClauses = clauseMeta.filter((c) => !c.isAck);
-  const nonAckMentionsPickup = nonAckClauses.some((c) => c.hasPickupPlace);
-  const nonAckMentionsDropoff = nonAckClauses.some((c) => c.hasDropoffPlace);
-  const nonAckRoles = {
-    pickup: nonAckClauses.some((c) => c.roles.pickup),
-    dropoff: nonAckClauses.some((c) => c.roles.dropoff),
-  };
-  const hasOpenPartyAsk =
-    /(?:幾(?:位|名|個?人)|人數|多少人|幾個人搭|乘客(?:幾位|數|人數))/u.test(
-      norm,
-    );
-  const partyMentionRe =
-    /(?:(?<![哪這那每任第])(?:1|一)(?:位(?!子)|名|個?人)|乘客(?<![哪這那每任第])(?:1|一)位)/u;
-  const partyQuestionRe =
-    /(?:(?:是不是|是否)(?:總共|一共|共|只有|僅有|就|是|為|有)?(?:(?<![哪這那每任第])(?:1|一)(?:位(?!子)|名|個?人)|乘客(?<![哪這那每任第])(?:1|一)位)|(?:(?<![哪這那每任第])(?:1|一)(?:位(?!子)|名|個?人)|乘客(?<![哪這那每任第])(?:1|一)位)(?:乘客)?(?:搭車|乘車|坐車|搭乘|出發|上車)?(?:這樣|是|都)?(?:對嗎|正確嗎|沒錯嗎|對不對|是嗎|嗎))/u;
-  const hasPartyQuestionClause = clauseMeta.some(({ clause }) =>
-    partyQuestionRe.test(clause),
-  );
-  const explicitTimingAskRe =
-    /幾點|幾時|什麼時候|何時|(?:上車|出發|用車|搭車|叫車|派車|預約|預定|接送|什麼|哪一?個?|確認|請問.{0,3})時間|時間(?:是|為|要|嗎|呢|對嗎|正確嗎|怎麼|如何)|(?:現在|馬上|立即|即時).{0,6}(?:還是|或).{0,6}(?:預約|預定)|(?:預約|預定).{0,6}(?:還是|或).{0,6}(?:現在|馬上|立即|即時)|(?:預約|預定)(?:還是|或|嗎|對嗎|正確嗎|是嗎|叫車|用車|出發|上車|時間)/u;
-  const immediateTimingCueRe =
-    /(?:現在|馬上|立即|即時)(?:馬上|立即|立刻|就|要|就要|可以|就可以|需要|想|打算|準備)*(?:出發|上車|叫車|用車|搭車|乘車|坐車|搭乘|派車|安排|接您|接你|載您|載你)(?!的|點|地點|地址|位置|處)|(?:是|要|請問)(?:現在|馬上|立即|即時)的?(?:嗎|對嗎|正確嗎|是嗎)/u;
-  const immediateTimingPolarClauseRe =
-    /(?:是不是|是否)(?:現在|馬上|立即|即時)(?:馬上|立即|立刻|就|要|就要|可以|就可以|需要|想|打算|準備)*(?:出發|上車|叫車|用車|搭車|乘車|坐車|搭乘|派車|安排|接您|接你|載您|載你)(?!的|點|地點|地址|位置|處)|(?:現在|馬上|立即|即時)(?:是不是|是否)(?:要|想|打算|準備)?(?:出發|上車|叫車|用車|搭車|乘車|坐車|搭乘|派車|安排|接您|接你|載您|載你)(?!的|點|地點|地址|位置|處)/u;
-  const hasExplicitTimingAsk =
-    explicitTimingAskRe.test(norm) || hasDateTimeslotWithDep;
-  const hasImmediateTimingClause = clauseMeta.some(
-    ({ clause }) =>
-      !openWhCue.test(clause) &&
-      !AGENT_REMARK_START_RE.test(clause) &&
-      immediateTimingCueRe.test(clause),
-  );
+  const isSingleRepeat =
+    clauses.length === 1 && (explicitFullRepeat || bareRepeat);
+  const hasUnresolvedQuestionClause =
+    !isSingleRepeat &&
+    clauseMeta.some((c) => c.isQuestion && !c.resolvesAnyB01);
+  if (hasUnresolvedOpenWh || hasUnresolvedQuestionClause) return "pardon";
+
+  const hasOpenPartyAsk = clauseMeta.some((c) => c.openParty);
+  const hasPartyQuestionClause = clauseMeta.some((c) => c.partyQuestion);
+  const hasExplicitTimingAsk = clauseMeta.some((c) => c.explicitTiming);
   const hasImmediateTimingQuestionClause = clauseMeta.some(
-    ({ clause }) =>
-      (!openWhCue.test(clause) &&
-        immediateTimingCueRe.test(clause) &&
-        /(?:嗎|對不對|是不是|是否)/u.test(clause)) ||
-      immediateTimingPolarClauseRe.test(clause),
+    (c) => c.immediateTimingQuestion,
   );
-  const hasOtherOpenAsk =
+  const hasExplicitOtherAsk =
     hasJointRouteAsk ||
     hasOpenPickupAsk ||
     hasOpenDropoffAsk ||
-    hasOpenPartyAsk;
+    hasOpenPartyAsk ||
+    hasPartyQuestionClause;
+
+  // When an utterance combines a prior declarative restatement (e.g. "好的您是一位乘客")
+  // with an explicit new question clause (e.g. "請問您要在松壽路二十號上車嗎"),
+  // evaluate stated-field confirmation only on the asked question clause(s).
+  // Keep coordinated two-stop confirmations like "在松壽路二十號上車，南港軟體園區二期下車對嗎" intact.
+  const questionClauses = clauseMeta.filter((c) => c.isQuestion);
+  const hasDeclarativeNonAck = clauseMeta.some(
+    (c) =>
+      !c.isAck && !c.isQuestion && !c.isBareConfirm && !c.isAgentRemarkConfirm,
+  );
+  const hasAckRestatement = clauseMeta.some(
+    (c, idx) =>
+      !c.isQuestion &&
+      !c.isBareConfirm &&
+      !c.isAgentRemarkConfirm &&
+      (ACK_LEAD_PREFIX_RE.test(c.clause) ||
+        (idx > 0 && ACK_LEAD_ONLY_RE.test(clauseMeta[idx - 1].clause))),
+  );
+  const hasExplicitNewQuestionClause = questionClauses.some((c) =>
+    NEW_QUESTION_CLAUSE_START_RE.test(c.clause),
+  );
+  const statedClauses =
+    questionClauses.length > 0 &&
+    hasDeclarativeNonAck &&
+    (hasExplicitNewQuestionClause || hasAckRestatement)
+      ? questionClauses
+      : nonAckClauses;
+
+  const hasImmediateTimingClause = statedClauses.some((c) => c.statedTiming);
   const hasTimingAsk =
     hasExplicitTimingAsk ||
     hasImmediateTimingQuestionClause ||
-    (!hasOtherOpenAsk && !hasUnresolvedOpenWh && hasImmediateTimingClause);
-  const hasAnyExplicitAsk = hasOtherOpenAsk || hasTimingAsk;
-  if (hasUnresolvedOpenWh) return "pardon";
+    (!hasExplicitOtherAsk && hasImmediateTimingClause);
+  const hasAnyExplicitAsk = hasExplicitOtherAsk || hasTimingAsk;
   const hasPartyAsk =
     hasOpenPartyAsk ||
     hasPartyQuestionClause ||
-    (!hasAnyExplicitAsk && partyMentionRe.test(norm));
+    (!hasAnyExplicitAsk && statedClauses.some((c) => c.statedParty));
   const hasPickupAsk =
     hasOpenPickupAsk ||
-    (!hasAnyExplicitAsk && nonAckMentionsPickup && nonAckRoles.pickup);
+    (!hasAnyExplicitAsk && statedClauses.some((c) => c.statedPickup));
   const hasDropoffAsk =
     hasOpenDropoffAsk ||
-    (!hasAnyExplicitAsk && nonAckMentionsDropoff && nonAckRoles.dropoff);
+    (!hasAnyExplicitAsk && statedClauses.some((c) => c.statedDropoff));
 
   // Resolve unique field, keeping affirm/clarification guards strict.
   let field = null;
@@ -1952,11 +2064,6 @@ function questionBranch(text, history) {
 
   // 5. Only an explicit whole-request repeat (or bare repeat right after request)
   //    may replay utt_b01_01; after any follow-up turn a bare repeat asks pardon.
-  const explicitFullRepeat =
-    /^(?:不好意思|抱歉)?(?:請|麻煩)?(?:再說一次(?:完整|全部|整段)(?:叫車)?(?:需求|訂單|內容)|(?:完整|全部|整段)(?:叫車)?(?:需求|訂單|內容)?再說一次)$/u.test(
-      norm,
-    );
-  const bareRepeat = /^(?:請|麻煩)?再說一次$/u.test(norm);
   if (explicitFullRepeat) return "request";
   if (bareRepeat) return history.at(-1) === "request" ? "request" : "pardon";
 
