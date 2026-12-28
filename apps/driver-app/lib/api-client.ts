@@ -122,6 +122,7 @@ let hydrated = false;
 let hydrationPromise: Promise<void> | null = null;
 let activeRefresh: ActiveRefreshEntry | null = null;
 let provisionedSession: DriverDeviceProvisioningSession | null = null;
+let rotationNeedsSave = false;
 let driverIdentityIssue: string | null = null;
 let driverSessionEpoch = 0;
 let activeSessionMutationId = 0;
@@ -310,6 +311,7 @@ function applySession(
     driverSessionEpoch += 1;
   }
   provisionedSession = session;
+  rotationNeedsSave = false;
   client = session
     ? createDriverBearerClient(
         API_URL,
@@ -994,54 +996,59 @@ async function clearPendingDriverTaskCompletion(
   });
 }
 
-async function persistSession(
+async function persistRegisteredSession(
   session: DriverDeviceProvisioningSession,
-  options?: { resetEpoch?: boolean; expectedScope?: DriverSessionScope },
 ): Promise<boolean> {
-  const expectedScope = options?.expectedScope;
-  if (expectedScope) {
-    if (
-      !matchesSessionScope(expectedScope) ||
-      (expectedScope.driverId !== null &&
-        session.driverId !== expectedScope.driverId)
-    ) {
-      return false;
-    }
-  }
-
   const serialized = JSON.stringify(session);
-  let myMutationId: number | null = null;
-  if (options?.resetEpoch) {
-    activeSessionMutationId += 1;
-    myMutationId = activeSessionMutationId;
-    pendingCommitSession = session;
-  }
-
+  const myMutationId = ++activeSessionMutationId;
+  pendingCommitSession = session;
   sessionStorageWritesInFlight += 1;
   try {
     await driverStorage.setItemAsync(DRIVER_SESSION_KEY, serialized);
-
-    if (expectedScope) {
-      if (!matchesSessionScope(expectedScope)) {
-        await reconcileStaleSessionStorage(serialized);
-        return false;
-      }
-      applySession(session, { resetEpoch: false });
-      return true;
-    }
-
-    if (myMutationId !== null && activeSessionMutationId !== myMutationId) {
+    if (activeSessionMutationId !== myMutationId) {
       await reconcileStaleSessionStorage(serialized);
       return false;
     }
-
-    applySession(session, { resetEpoch: options?.resetEpoch });
+    applySession(session, { resetEpoch: true });
     return true;
   } finally {
     sessionStorageWritesInFlight -= 1;
-    if (myMutationId !== null && pendingCommitSession === session) {
+    if (pendingCommitSession === session) {
       pendingCommitSession = null;
     }
+  }
+}
+
+function belongsToBinding(
+  session: DriverDeviceProvisioningSession,
+  scope: DriverSessionScope,
+): boolean {
+  return (
+    session?.driverId === scope.driverId &&
+    session.bindingId === scope.bindingId &&
+    session.deviceId === scope.deviceId
+  );
+}
+
+async function saveRotatedSession(
+  session: DriverDeviceProvisioningSession,
+  scope: DriverSessionScope,
+): Promise<void> {
+  const serialized = JSON.stringify(session);
+  sessionStorageWritesInFlight += 1;
+  try {
+    const saved = await driverStorage.setItemAsync(DRIVER_SESSION_KEY, serialized).then(
+      () => true,
+      () => false,
+    );
+    // A foreground retry can finish after another rotation of this binding.
+    if (!matchesSessionScope(scope) || provisionedSession !== session) {
+      await reconcileStaleSessionStorage(serialized);
+      return;
+    }
+    rotationNeedsSave = !saved;
+  } finally {
+    sessionStorageWritesInFlight -= 1;
   }
 }
 
@@ -1115,6 +1122,18 @@ export async function initializeDriverIdentity(): Promise<void> {
       return;
     }
 
+    // A locked device may still hold the consumed token. Retry only for this
+    // binding, leaving sign-out and replacement sessions authoritative.
+    const scope = captureSessionScope();
+    if (
+      rotationNeedsSave &&
+      startSession &&
+      belongsToBinding(storedSession, scope)
+    ) {
+      await saveRotatedSession(startSession, scope);
+      return;
+    }
+
     // Restore identity synchronously from stored session without requiring network round trip
     applySession(storedSession);
     setDriverIdentityIssue(null);
@@ -1163,20 +1182,18 @@ async function refreshDriverSessionForScope(
 
       if (
         !matchesSessionScope(expectedScope) ||
-        (expectedScope.driverId !== null &&
-          refreshedSession.driverId !== expectedScope.driverId)
+        !belongsToBinding(refreshedSession, expectedScope)
       ) {
         const staleError = createStaleSessionError();
         tagErrorWithSessionScope(staleError, expectedScope);
         throw staleError;
       }
 
-      // A rotated refresh token is persisted before any waiter resumes,
-      // so no waiter reuses a consumed token.
-      const persisted = await persistSession(refreshedSession, {
-        expectedScope,
-      });
-      if (!persisted || !matchesSessionScope(expectedScope)) {
+      // The server has consumed the old token. Keep its replacement even if
+      // SecureStore is locked, and await the write before releasing waiters.
+      applySession(refreshedSession);
+      await saveRotatedSession(refreshedSession, expectedScope);
+      if (!matchesSessionScope(expectedScope)) {
         const staleError = createStaleSessionError();
         tagErrorWithSessionScope(staleError, expectedScope);
         throw staleError;
@@ -1227,7 +1244,7 @@ async function registerDriverDeviceWithProof(
     deviceId,
     deviceLabel: deviceLabel?.trim() || null,
   });
-  const persisted = await persistSession(session, { resetEpoch: true });
+  const persisted = await persistRegisteredSession(session);
   if (persisted) {
     setDriverIdentityIssue(null);
     await discardSosCaseOfOtherDriver(session.driverId);
