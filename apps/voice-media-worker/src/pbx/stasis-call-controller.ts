@@ -244,6 +244,27 @@ interface EndedCarrierChannel {
   expiresAt: number;
 }
 
+interface DestroyedCarrierChannelRecord {
+  channelId: string;
+  carrierChannel: CarrierChannelIdentity;
+  asteriskId?: string;
+  carrierDestroyedAt?: number;
+  expiresAt: number;
+}
+
+interface EndedExternalMediaChannel {
+  channelId: string;
+  channel: CarrierChannelIdentity;
+  sessionId?: string;
+  asteriskId?: string;
+  expiresAt: number;
+}
+
+interface PendingCarrierRejection {
+  carrierChannel: CarrierChannelIdentity;
+  superseded: boolean;
+}
+
 const RECORDING_END_GRACE_MS = 30_000;
 const RECORDING_DRAIN_MS = 60_000;
 const ENDED_CARRIER_CHANNEL_TTL_MS = RECORDING_DRAIN_MS;
@@ -402,6 +423,18 @@ export class StasisCallController extends EventEmitter {
   private readonly endedCarrierChannels = new Map<
     string,
     EndedCarrierChannel
+  >();
+  private readonly destroyedCarrierChannels = new Map<
+    string,
+    DestroyedCarrierChannelRecord
+  >();
+  private readonly endedExternalMediaChannels = new Map<
+    string,
+    EndedExternalMediaChannel
+  >();
+  private readonly pendingCarrierRejections = new Map<
+    string,
+    Set<PendingCarrierRejection>
   >();
   private readonly externalMediaChannelToCall = new Map<string, string>();
   private readonly connectionIdToCall = new Map<string, string>();
@@ -791,34 +824,16 @@ export class StasisCallController extends EventEmitter {
       destroyedCarrierToEvict = existing;
     }
 
-    if (!destroyedCarrierToEvict && this.isEndedCarrierChannelReplay(event)) {
+    if (
+      !destroyedCarrierToEvict &&
+      (this.isEndedCarrierChannelReplay(event) ||
+        this.isUntrustedReentryAfterDestroyedCarrier(event) ||
+        this.isPendingCarrierRejectionReplay(channelId, event.channel))
+    ) {
       this.emit("call.replay_ignored", { channelId });
       return;
     }
 
-    if (this.draining) {
-      if (destroyedCarrierToEvict) {
-        await this.beginEvictDestroyedCarrierCall(destroyedCarrierToEvict);
-      }
-      this.emit("call.rejected", { channelId, reason: "worker_draining" });
-      await this.safeHangup(channelId);
-      return;
-    }
-
-    const dnis = event.args[0];
-    const ani = event.args[1];
-    if (!dnis) {
-      if (destroyedCarrierToEvict) {
-        await this.beginEvictDestroyedCarrierCall(destroyedCarrierToEvict);
-      }
-      this.emit("call.rejected", { channelId, reason: "missing_dnis" });
-      await this.safeHangup(channelId);
-      return;
-    }
-
-    // Reserved immediately, before admission resolves, so a racing
-    // duplicate StasisStart is caught by the replay check above instead of
-    // starting a second concurrent admission for the same channel.
     const pendingEnd = this.pendingRecordingEnds.get(channelId);
     if (
       pendingEnd &&
@@ -828,6 +843,34 @@ export class StasisCallController extends EventEmitter {
       this.emit("call.replay_ignored", { channelId });
       return;
     }
+
+    this.supersedePendingCarrierRejections(channelId);
+
+    if (this.draining) {
+      await this.rejectPreAdmissionCarrierStart(
+        channelId,
+        event,
+        "worker_draining",
+        destroyedCarrierToEvict,
+      );
+      return;
+    }
+
+    const dnis = event.args[0];
+    const ani = event.args[1];
+    if (!dnis) {
+      await this.rejectPreAdmissionCarrierStart(
+        channelId,
+        event,
+        "missing_dnis",
+        destroyedCarrierToEvict,
+      );
+      return;
+    }
+
+    // Reserved immediately, before admission resolves, so a racing
+    // duplicate StasisStart is caught by the replay check above instead of
+    // starting a second concurrent admission for the same channel.
     const priorDestroyedEnd = destroyedCarrierToEvict
       ? this.beginEvictDestroyedCarrierCall(destroyedCarrierToEvict)
       : undefined;
@@ -844,6 +887,7 @@ export class StasisCallController extends EventEmitter {
       dnis,
       phase: "admitting",
     };
+    this.destroyedCarrierChannels.delete(channelId);
     this.calls.set(channelId, call);
     for (const oldCall of this.tearingDownByChannel.get(channelId) ?? []) {
       oldCall.channelReused = true;
@@ -1164,6 +1208,12 @@ export class StasisCallController extends EventEmitter {
           this.stopped ||
           !this.isExternalMediaOwnedByLiveCall(externalMediaChannel.id)
         ) {
+          this.recordEndedExternalMediaChannel(
+            externalMediaChannel.id,
+            externalMediaIdentity,
+            admission.sessionId,
+            call.asteriskId,
+          );
           await this.safeHangup(externalMediaChannel.id);
         }
         await this.hangupPendingExternalMedia(call, externalMediaChannel.id);
@@ -1191,6 +1241,12 @@ export class StasisCallController extends EventEmitter {
         // must be hung up directly here before falling into the generic
         // rejection/teardown path.
         if (!this.isExternalMediaOwnedByLiveCall(externalMediaChannel.id)) {
+          this.recordEndedExternalMediaChannel(
+            externalMediaChannel.id,
+            externalMediaIdentity,
+            admission.sessionId,
+            call.asteriskId,
+          );
           await this.safeHangup(externalMediaChannel.id);
         }
         throw new Error(
@@ -1402,6 +1458,13 @@ export class StasisCallController extends EventEmitter {
       }
     }
 
+    if (
+      !knownOwnerChannelId &&
+      this.isEndedExternalMediaChannelReplay(emChannelId, sessionId, candidate)
+    ) {
+      return;
+    }
+
     // Primary correlation is the Stasis `data` correlator (this call's own
     // sessionId) -- registered the instant admission succeeds, with no
     // ordering dependency on `createExternalMediaChannel`'s own response
@@ -1423,6 +1486,15 @@ export class StasisCallController extends EventEmitter {
       call.sessionId !== sessionId ||
       this.sessionIdToCall.get(sessionId) !== inboundChannelId
     ) {
+      if (
+        !this.stopped &&
+        this.isContradictoryToPendingExternalMediaStart(
+          emChannelId,
+          candidate,
+        )
+      ) {
+        return;
+      }
       // Unpaired: an ExternalMedia leg's StasisStart whose `data`
       // correlator does not resolve to any call THIS controller actually
       // admitted under that exact sessionId, and whose channel id is not
@@ -1587,6 +1659,14 @@ export class StasisCallController extends EventEmitter {
                 liveCall.pendingExternalMediaStarts?.has(emChannelId)),
           )
         ) {
+          if (call.externalMediaIdentity) {
+            this.recordEndedExternalMediaChannel(
+              emChannelId,
+              call.externalMediaIdentity,
+              call.sessionId,
+              call.asteriskId,
+            );
+          }
           await this.safeHangup(emChannelId);
         }
       }
@@ -2254,6 +2334,14 @@ export class StasisCallController extends EventEmitter {
     inboundChannelId: string,
     emChannelId: string,
   ): boolean {
+    if (emCall.externalMediaIdentity) {
+      this.recordEndedExternalMediaChannel(
+        emChannelId,
+        emCall.externalMediaIdentity,
+        emCall.sessionId,
+        emCall.asteriskId,
+      );
+    }
     if (this.externalMediaChannelToCall.get(emChannelId) === inboundChannelId) {
       this.externalMediaChannelToCall.delete(emChannelId);
     }
@@ -2418,6 +2506,14 @@ export class StasisCallController extends EventEmitter {
         }
         return;
       }
+      if (emCall?.externalMediaIdentity) {
+        this.recordEndedExternalMediaChannel(
+          channelId,
+          emCall.externalMediaIdentity,
+          emCall.sessionId,
+          emCall.asteriskId,
+        );
+      }
       this.externalMediaChannelToCall.delete(channelId);
       if (
         emCall?.externalMediaConnectionId &&
@@ -2525,22 +2621,25 @@ export class StasisCallController extends EventEmitter {
     }
   }
 
-  private canReenterAfterCarrierDestroyed(
-    existing: CallState,
+  private isTrustedCarrierReentry(
+    previous: {
+      carrierChannel: CarrierChannelIdentity;
+      asteriskId?: string;
+      carrierDestroyedAt?: number;
+    },
     event: AriStasisStartEnvelope,
   ): boolean {
-    if (!existing.carrierDestroyed) return false;
     if (event.application !== this.options.stasisAppName) return false;
     const rawNode = (event as { asterisk_id?: unknown }).asterisk_id;
     if (rawNode !== undefined && typeof rawNode !== "string") return false;
     if (
-      existing.asteriskId !== undefined &&
+      previous.asteriskId !== undefined &&
       (typeof rawNode !== "string" ||
-        rawNode.toLowerCase() !== existing.asteriskId)
+        rawNode.toLowerCase() !== previous.asteriskId)
     ) {
       return false;
     }
-    if (isSameCarrierChannel(existing.carrierChannel, event.channel)) {
+    if (isSameCarrierChannel(previous.carrierChannel, event.channel)) {
       return false;
     }
     if (event.timestamp !== undefined) {
@@ -2552,13 +2651,13 @@ export class StasisCallController extends EventEmitter {
       }
     }
     const newCreatedAt = parseAriTime(event.channel.creationtime);
-    if (existing.carrierChannel.creationtime !== undefined) {
-      const oldCreatedAt = parseAriTime(existing.carrierChannel.creationtime);
+    if (previous.carrierChannel.creationtime !== undefined) {
+      const oldCreatedAt = parseAriTime(previous.carrierChannel.creationtime);
       if (!Number.isFinite(oldCreatedAt) || !Number.isFinite(newCreatedAt)) {
         return false;
       }
       if (
-        event.channel.name === existing.carrierChannel.name
+        event.channel.name === previous.carrierChannel.name
           ? newCreatedAt <= oldCreatedAt
           : newCreatedAt < oldCreatedAt
       ) {
@@ -2566,13 +2665,96 @@ export class StasisCallController extends EventEmitter {
       }
     }
     if (
-      existing.carrierDestroyedAt !== undefined &&
+      previous.carrierDestroyedAt !== undefined &&
       Number.isFinite(newCreatedAt) &&
-      newCreatedAt < existing.carrierDestroyedAt
+      newCreatedAt < previous.carrierDestroyedAt
     ) {
       return false;
     }
     return true;
+  }
+
+  private canReenterAfterCarrierDestroyed(
+    existing: CallState,
+    event: AriStasisStartEnvelope,
+  ): boolean {
+    if (!existing.carrierDestroyed) return false;
+    return this.isTrustedCarrierReentry(existing, event);
+  }
+
+  private addPendingCarrierRejection(
+    channelId: string,
+    guard: PendingCarrierRejection,
+  ): void {
+    let set = this.pendingCarrierRejections.get(channelId);
+    if (!set) {
+      set = new Set();
+      this.pendingCarrierRejections.set(channelId, set);
+    }
+    set.add(guard);
+  }
+
+  private removePendingCarrierRejection(
+    channelId: string,
+    guard: PendingCarrierRejection,
+  ): void {
+    const set = this.pendingCarrierRejections.get(channelId);
+    if (!set) return;
+    set.delete(guard);
+    if (set.size === 0) this.pendingCarrierRejections.delete(channelId);
+  }
+
+  private isPendingCarrierRejectionReplay(
+    channelId: string,
+    channel: AriChannel,
+  ): boolean {
+    const set = this.pendingCarrierRejections.get(channelId);
+    if (!set) return false;
+    for (const entry of set) {
+      if (isSameCarrierChannel(entry.carrierChannel, channel)) return true;
+    }
+    return false;
+  }
+
+  private supersedePendingCarrierRejections(channelId: string): void {
+    const set = this.pendingCarrierRejections.get(channelId);
+    if (!set) return;
+    for (const entry of set) {
+      entry.superseded = true;
+    }
+  }
+
+  private async rejectPreAdmissionCarrierStart(
+    channelId: string,
+    event: AriStasisStartEnvelope,
+    reason: "worker_draining" | "missing_dnis",
+    destroyedCarrierToEvict?: CallState,
+  ): Promise<void> {
+    if (!destroyedCarrierToEvict) {
+      this.emit("call.rejected", { channelId, reason });
+      await this.trackDrainOperation(() => this.safeHangup(channelId));
+      return;
+    }
+    const guard: PendingCarrierRejection = {
+      carrierChannel: {
+        name: event.channel.name,
+        ...(event.channel.creationtime !== undefined
+          ? { creationtime: event.channel.creationtime }
+          : {}),
+      },
+      superseded: false,
+    };
+    this.addPendingCarrierRejection(channelId, guard);
+    try {
+      await this.beginEvictDestroyedCarrierCall(destroyedCarrierToEvict);
+      if (this.stopped || guard.superseded || this.calls.has(channelId)) {
+        return;
+      }
+      this.emit("call.rejected", { channelId, reason });
+      await this.trackDrainOperation(() => this.safeHangup(channelId));
+    } finally {
+      this.removePendingCarrierRejection(channelId, guard);
+    }
   }
 
   private beginEvictDestroyedCarrierCall(existing: CallState): Promise<void> {
@@ -3187,6 +3369,145 @@ export class StasisCallController extends EventEmitter {
     return true;
   }
 
+  private recordDestroyedCarrierChannel(call: CallState): void {
+    if (!call.carrierDestroyed) return;
+    const now = Date.now();
+    for (const [key, entry] of this.destroyedCarrierChannels) {
+      if (entry.expiresAt <= now) {
+        this.destroyedCarrierChannels.delete(key);
+      } else {
+        break;
+      }
+    }
+    this.destroyedCarrierChannels.delete(call.channelId);
+    this.destroyedCarrierChannels.set(call.channelId, {
+      channelId: call.channelId,
+      carrierChannel: call.carrierChannel,
+      ...(call.asteriskId !== undefined ? { asteriskId: call.asteriskId } : {}),
+      ...(call.carrierDestroyedAt !== undefined
+        ? { carrierDestroyedAt: call.carrierDestroyedAt }
+        : {}),
+      expiresAt: now + ENDED_CARRIER_CHANNEL_TTL_MS,
+    });
+    while (this.destroyedCarrierChannels.size > MAX_ENDED_CARRIER_CHANNELS) {
+      const oldest = this.destroyedCarrierChannels.keys().next().value;
+      if (oldest === undefined) break;
+      this.destroyedCarrierChannels.delete(oldest);
+    }
+  }
+
+  private isUntrustedReentryAfterDestroyedCarrier(
+    event: AriStasisStartEnvelope,
+  ): boolean {
+    const destroyed = this.destroyedCarrierChannels.get(event.channel.id);
+    if (!destroyed) return false;
+    if (destroyed.expiresAt <= Date.now()) {
+      this.destroyedCarrierChannels.delete(event.channel.id);
+      return false;
+    }
+    return !this.isTrustedCarrierReentry(destroyed, event);
+  }
+
+  private recordEndedExternalMediaChannel(
+    channelId: string,
+    channel: CarrierChannelIdentity,
+    sessionId?: string,
+    asteriskId?: string,
+  ): void {
+    if (channel.creationtime === undefined) return;
+    const now = Date.now();
+    for (const [key, entry] of this.endedExternalMediaChannels) {
+      if (entry.expiresAt <= now) {
+        this.endedExternalMediaChannels.delete(key);
+      } else {
+        break;
+      }
+    }
+    const key = this.endedCarrierChannelKey(channelId, channel);
+    this.endedExternalMediaChannels.delete(key);
+    this.endedExternalMediaChannels.set(key, {
+      channelId,
+      channel,
+      ...(sessionId !== undefined ? { sessionId } : {}),
+      ...(asteriskId !== undefined ? { asteriskId } : {}),
+      expiresAt: now + ENDED_CARRIER_CHANNEL_TTL_MS,
+    });
+    while (this.endedExternalMediaChannels.size > MAX_ENDED_CARRIER_CHANNELS) {
+      const oldest = this.endedExternalMediaChannels.keys().next().value;
+      if (oldest === undefined) break;
+      this.endedExternalMediaChannels.delete(oldest);
+    }
+  }
+
+  private isEndedExternalMediaChannelReplay(
+    channelId: string,
+    sessionId: string | undefined,
+    candidate: {
+      channel: CarrierChannelIdentity;
+      asteriskId?: string;
+    },
+  ): boolean {
+    if (candidate.channel.creationtime === undefined) return false;
+    const key = this.endedCarrierChannelKey(channelId, candidate.channel);
+    const ended = this.endedExternalMediaChannels.get(key);
+    if (!ended) return false;
+    if (ended.expiresAt <= Date.now()) {
+      this.endedExternalMediaChannels.delete(key);
+      return false;
+    }
+    if (
+      ended.asteriskId !== undefined &&
+      candidate.asteriskId !== undefined &&
+      ended.asteriskId !== candidate.asteriskId
+    ) {
+      return false;
+    }
+    if (
+      ended.sessionId !== undefined &&
+      sessionId !== undefined &&
+      ended.sessionId !== sessionId
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  private isContradictoryToPendingExternalMediaStart(
+    emChannelId: string,
+    candidate: {
+      application?: string;
+      channel: CarrierChannelIdentity;
+      timestamp?: string;
+      asteriskId?: string;
+    },
+  ): boolean {
+    let hasLivePendingForId = false;
+    for (const liveCall of this.calls.values()) {
+      if (
+        liveCall.phase !== "awaiting_media" ||
+        liveCall.externalMediaChannelId ||
+        liveCall.sessionSuperseded ||
+        liveCall.bridgeLegDestroyed ||
+        liveCall.mediaSetupFailed ||
+        !liveCall.sessionId ||
+        this.sessionIdToCall.get(liveCall.sessionId) !== liveCall.channelId
+      ) {
+        continue;
+      }
+      const parked = liveCall.pendingExternalMediaStarts?.get(emChannelId);
+      if (!parked || parked.length === 0) continue;
+      hasLivePendingForId = true;
+      if (
+        parked.some((entry) =>
+          this.isVerifiedExternalMediaStart(liveCall, entry.channel, candidate),
+        )
+      ) {
+        return false;
+      }
+    }
+    return hasLivePendingForId;
+  }
+
   private async teardownCall(call: CallState): Promise<void> {
     if (this.calls.get(call.channelId) !== call) return;
     const ownsSession =
@@ -3195,6 +3516,15 @@ export class StasisCallController extends EventEmitter {
       !this.isSessionOwnedByAnotherCall(call.sessionId, call);
     this.calls.delete(call.channelId);
     this.recordEndedCarrierChannel(call);
+    this.recordDestroyedCarrierChannel(call);
+    if (call.externalMediaChannelId && call.externalMediaIdentity) {
+      this.recordEndedExternalMediaChannel(
+        call.externalMediaChannelId,
+        call.externalMediaIdentity,
+        call.sessionId,
+        call.asteriskId,
+      );
+    }
     call.cancelPairedMediaStart?.();
     call.pendingExternalMediaTerminals = undefined;
     this.addTearingDown(this.tearingDownByChannel, call.channelId, call);
