@@ -961,6 +961,18 @@ function classifyFollowAction(segment) {
   if (hasDropoff) return "dropoff";
   return "none";
 }
+const STRICT_WH_PICKUP_FOLLOW_RE =
+  /^(?:(?:司機|師傅|駕駛|車子?|計程車)?(?:會|可以|能夠|能|要|想|想要|打算|準備|需要|才|才能|比較|最|直接|先|再|來|去|過來|過去|這邊|這裡)*(?:(?:比較)?方便(?:您|你|乘客|司機|師傅)?|才能|可以|會|來|去|直接|先|再)*(?:讓|請|叫|給|派)?(?:您|你|乘客|司機|師傅)?(?:直接|先|再|來|去|過來|過去)*(?:接(?:客|人|載|您|你|乘客|各位|大家|上車|走|一下)|載(?:客|人|您|你|乘客)|等(?:候|待)?(?:您|你|乘客|司機|師傅|車子?|計程車|駕駛|客|車)(?:(?:來|去|過來|過去)?(?:接(?:您|你|乘客)|上車|搭車|乘車|坐車|搭乘))?|候車|上車|出發|搭車|乘車|坐車|搭乘)(?:上車|搭車|乘車|坐車|搭乘|出發)?)(?:這邊|這裡|的話)?(?:呢|啊|呀|喔|哦|吧|嗎)?$/u;
+const STRICT_WH_DROPOFF_FOLLOW_RE =
+  /^(?:(?:司機|師傅|駕駛|車子?|計程車)?(?:會|可以|能夠|能|要|想|想要|打算|準備|需要|才|才能|比較|最|直接|先|再|來|去|過來|過去|這邊|這裡)*(?:(?:比較)?方便(?:您|你|乘客|司機|師傅)?|才能|可以|會|來|去|直接|先|再)*(?:讓|請|叫|給|派|等(?:候|待)?)?(?:您|你|乘客)?(?:直接|先|再|來|去)*(?:(?<!上)下車|抵達|到達))(?:這邊|這裡|的話)?(?:呢|啊|呀|喔|哦|吧|嗎)?$/u;
+const ORIGIN_DEST_CONTINUATION_RE = new RegExp(
+  "^(?:再|然後|接著|並)?(?:前往|開往|開去|要去|去到|去|要到|到|往)(?:" +
+    WH_PLACE +
+    "|" +
+    PLACE_TOKEN_CORE +
+    "(?:(?:(?<!上)下車|抵達|到達)?(?:呢|啊|呀|喔|哦|吧)?$))",
+  "u",
+);
 function scanWhPlaceAsks(clause) {
   const matches = [...clause.matchAll(WH_PLACE_RE)];
   let pickup = false;
@@ -979,7 +991,11 @@ function scanWhPlaceAsks(clause) {
       continue;
     }
     if (PICKUP_ROLE_NOUN_RE.test(m[0])) {
-      if (followAction === "dropoff" || PRE_DROPOFF_WH_RE.test(left))
+      if (
+        PRE_DROPOFF_WH_RE.test(left) ||
+        (!SAFE_BARE_DIRECTION_FOLLOW_RE.test(follow) &&
+          !STRICT_WH_PICKUP_FOLLOW_RE.test(follow))
+      )
         ambiguous = true;
       else {
         pickup = true;
@@ -989,9 +1005,10 @@ function scanWhPlaceAsks(clause) {
     }
     if (DROPOFF_ROLE_NOUN_RE.test(m[0])) {
       if (
-        followAction === "pickup" ||
         ORIGIN_PRE_RE.test(left) ||
-        PRE_PICKUP_WH_RE.test(left)
+        PRE_PICKUP_WH_RE.test(left) ||
+        (!SAFE_BARE_DIRECTION_FOLLOW_RE.test(follow) &&
+          !STRICT_WH_DROPOFF_FOLLOW_RE.test(follow))
       )
         ambiguous = true;
       else {
@@ -1002,28 +1019,40 @@ function scanWhPlaceAsks(clause) {
       continue;
     }
     if (ORIGIN_PRE_RE.test(left)) {
-      if (followAction === "dropoff") ambiguous = true;
-      else {
+      if (STRICT_WH_PICKUP_FOLLOW_RE.test(follow)) {
         pickup = true;
         resolvedSpans.push([m.index, m.index + m[0].length]);
+      } else if (
+        follow === "" &&
+        ORIGIN_DEST_CONTINUATION_RE.test(clause.slice(m.index + m[0].length))
+      ) {
+        pickup = true;
+        resolvedSpans.push([m.index, m.index + m[0].length]);
+      } else {
+        ambiguous = true;
       }
       continue;
     }
     if (STRONG_DROPOFF_PRE_RE.test(left)) {
       if (
-        followAction === "pickup" ||
-        (followAction === "none" && !SAFE_BARE_DIRECTION_FOLLOW_RE.test(follow))
-      )
-        ambiguous = true;
-      else {
+        (followAction === "none" &&
+          SAFE_BARE_DIRECTION_FOLLOW_RE.test(follow)) ||
+        STRICT_WH_DROPOFF_FOLLOW_RE.test(follow)
+      ) {
         dropoff = true;
         resolvedSpans.push([m.index, m.index + m[0].length]);
         explicitDropoffDirection = true;
+      } else {
+        ambiguous = true;
       }
       continue;
     }
     if (followAction === "pickup") {
-      if (PRE_DROPOFF_WH_RE.test(left)) ambiguous = true;
+      if (
+        PRE_DROPOFF_WH_RE.test(left) ||
+        !STRICT_WH_PICKUP_FOLLOW_RE.test(follow)
+      )
+        ambiguous = true;
       else {
         pickup = true;
         resolvedSpans.push([m.index, m.index + m[0].length]);
@@ -1031,7 +1060,11 @@ function scanWhPlaceAsks(clause) {
       continue;
     }
     if (followAction === "dropoff") {
-      if (PRE_PICKUP_WH_RE.test(left)) ambiguous = true;
+      if (
+        PRE_PICKUP_WH_RE.test(left) ||
+        !STRICT_WH_DROPOFF_FOLLOW_RE.test(follow)
+      )
+        ambiguous = true;
       else {
         dropoff = true;
         resolvedSpans.push([m.index, m.index + m[0].length]);
@@ -1040,13 +1073,27 @@ function scanWhPlaceAsks(clause) {
       continue;
     }
     if (PRE_PICKUP_WH_RE.test(left)) {
-      pickup = true;
-      resolvedSpans.push([m.index, m.index + m[0].length]);
+      if (
+        SAFE_BARE_DIRECTION_FOLLOW_RE.test(follow) ||
+        STRICT_WH_PICKUP_FOLLOW_RE.test(follow)
+      ) {
+        pickup = true;
+        resolvedSpans.push([m.index, m.index + m[0].length]);
+      } else {
+        ambiguous = true;
+      }
       continue;
     }
     if (PRE_DROPOFF_WH_RE.test(left)) {
-      dropoff = true;
-      resolvedSpans.push([m.index, m.index + m[0].length]);
+      if (
+        SAFE_BARE_DIRECTION_FOLLOW_RE.test(follow) ||
+        STRICT_WH_DROPOFF_FOLLOW_RE.test(follow)
+      ) {
+        dropoff = true;
+        resolvedSpans.push([m.index, m.index + m[0].length]);
+      } else {
+        ambiguous = true;
+      }
       continue;
     }
     if (DIRECTIONAL_PRE_RE.test(left)) {
@@ -1633,17 +1680,102 @@ const BARE_PROMPT_LEAD =
 const BARE_PROMPT_TAIL =
   "(?:這邊|這裡|的話)?(?:(?:是|為|在)?(?:呢|喔|哦|吧|啊|呀))?$";
 const POLITE_OR_ACK_ONLY_RE =
-  /^(?:您好|你好|哈囉|喂|不好意思|抱歉|對不起|好的|好|了解|明白|收到|謝謝|感謝|明白了|了解了|知道了|收到了|請問|想請問|再請問|麻煩(?:您|你)?(?:一下)?|那|那麼|所以|另外|還有)+$/u;
+  /^(?:您好|你好|哈囉|喂|不好意思|抱歉|對不起|好的|好|了解|明白|收到|謝謝|感謝|明白了|了解了|知道了|收到了|我(?:們|這邊)?(?:已經?)?(?:知道了?|了解了?|瞭解了?|明白了?|收到了?|記下了?|記下來了?|記好了?|記住了?)|請問|想請問|再請問|麻煩(?:您|你)?(?:一下)?|那|那麼|所以|另外|還有)+$/u;
 const EXPLICIT_POLAR_MARKER_RE = /(?:嗎|對不對|對吧|沒錯吧|是不是|是否)/u;
 const WH_CONFLICT_POLAR_RE =
   /(?:嗎|對不對|有沒有|可不可以|需不需要|願不願意|方不方便|打不打算)/u;
+const OPEN_WH_LEAD_RE = new RegExp(BARE_PROMPT_LEAD, "u");
+const OPEN_WH_TAIL_RE = /(?:呢|喔|哦|吧|啊|呀)?$/u;
+function stripOpenWhFrame(clause) {
+  const withoutRemark = AGENT_REMARK_START_RE.test(clause)
+    ? clause
+    : clause.replace(POLAR_AGENT_REMARK_TAIL_RE, "");
+  return withoutRemark
+    .replace(OPEN_WH_LEAD_RE, "")
+    .replace(OPEN_WH_TAIL_RE, "");
+}
+const OPEN_PARTY_SCHEMAS = [
+  /^(?:(?:您|你)們?(?:這邊|這趟|這次|本次)?(?:的)?|(?:這趟|這次|本次)(?:叫車|搭車|乘車|坐車|搭乘)?(?:的)?)?(?:乘客(?:這邊)?(?:總共|一共|共|大概|大約|預計|預估|會|要|想|想要|打算|準備|是|為|有)*|(?:總共|一共|共|大概|大約|預計|預估|會|要|想|想要|打算|準備|是|為|有)*)(?:幾(?:位|名|個?人)|多少(?:位|名|個?人))(?:乘客|客人|旅客)?(?:(?:要|想|想要|打算|準備|需要|會|來)?(?:搭車|乘車|坐車|搭乘|上車|出發|同行|搭|坐|乘))?$/u,
+  /^(?:(?:您|你)們?(?:這邊|這趟|這次|本次)?(?:的)?|(?:這趟|這次|本次)(?:叫車|搭車|乘車|坐車|搭乘)?(?:的)?)?(?:(?:乘客|搭車|乘車|坐車|搭乘)?人數|乘客數)(?:這邊|這裡|的話)?(?:大概|大約|預計|預估|總共|一共|共|會|要|想|是|為|有)*(?:幾(?:位|名|個?人)?|多少(?:位|名|個?人)?)$/u,
+];
+function isOpenPartyClause(clause) {
+  if (AGENT_REMARK_START_RE.test(clause) || WH_CONFLICT_POLAR_RE.test(clause))
+    return false;
+  const core = stripOpenWhFrame(clause);
+  return OPEN_PARTY_SCHEMAS.some((re) => re.test(core));
+}
+const OPEN_TIMING_WH_CORE =
+  "(?:幾點(?:鐘|幾分|半)?|幾時|(?:什麼|甚麼)時候|何時|(?:什麼|甚麼|哪一?個?)的?(?:時間|時段|日期)|" +
+  DATE_TIMESLOT_TOKEN +
+  "|幾[號日])";
+const OPEN_TIMING_WH_NON_BARE_DAY =
+  "(?:幾點(?:鐘|幾分|半)?|幾時|(?:什麼|甚麼)時候|何時|(?:什麼|甚麼|哪一?個?)的?(?:時間|時段|日期)|" +
+  DATE_TIMESLOT_TOKEN +
+  ")";
+const OPEN_TIMING_DEP_VERB =
+  "(?:出發|上車|搭車|乘車|坐車|搭乘|用車|叫車|派車|接送|接客|載客|接您|接你|載您|載你)";
+const OPEN_TIMING_DEP_NOUN =
+  "(?:出發|上車|搭車|乘車|坐車|搭乘|用車|叫車|派車|接送)";
+const OPEN_TIMING_SUBJ_LEAD =
+  "(?:(?:您|你)(?:這邊|這趟|這次|本次)?(?:今天)?(?:的)?|(?:這趟|這次|本次)(?:叫車|搭車|乘車|坐車|搭乘)?(?:的)?|(?:今天)?)";
+const OPEN_TIMING_PRE_MOD =
+  "(?:大概|大約|預計|預估|最晚|最慢|希望|打算|準備|計劃|計畫|需要|想要|想|要|會|能|能夠|可以|是|在|於)*";
+const OPEN_TIMING_POST_MOD =
+  "(?:以前|之前|前|左右|前後|以內|內|大概|大約|預計|預估|最晚|最慢|會|要|想|想要|需要|打算|準備|計劃|計畫|希望|可以|能夠|能|必須|得|才|是|來|去|過來)*";
+const OPEN_TIMING_DEST_TAIL =
+  "(?:(?:要去|去到|去|要到|到|往|前往|到達|抵達)" + B01_DROPOFF_VALUE + ")?";
+const OPEN_TIMING_DEST_LEAD =
+  "(?:(?:要|想)?(?:搭車|乘車|坐車|搭乘|出發)?(?:要去|去到|去|要到|到|往|前往)" +
+  B01_DROPOFF_VALUE +
+  ")?";
+const OPEN_TIMING_SCHEMAS = [
+  new RegExp(
+    "^" +
+      OPEN_TIMING_SUBJ_LEAD +
+      OPEN_TIMING_DEST_LEAD +
+      "(?:(?:希望|要|想|需要)?(?:司機|師傅))?" +
+      OPEN_TIMING_PRE_MOD +
+      OPEN_TIMING_WH_CORE +
+      OPEN_TIMING_POST_MOD +
+      OPEN_TIMING_DEP_VERB +
+      OPEN_TIMING_DEST_TAIL +
+      "$",
+    "u",
+  ),
+  new RegExp(
+    "^" +
+      OPEN_TIMING_SUBJ_LEAD +
+      "(?:預計|預估|大概|大約|希望|打算|準備|計劃|計畫|要|想)?" +
+      OPEN_TIMING_DEP_NOUN +
+      "(?:的?(?:時間|日期|時段))(?:這邊|這裡|的話)?(?:大概|大約|預計|預估|最晚|最慢|會|要|是|為|在|於)*" +
+      OPEN_TIMING_WH_CORE +
+      "(?:以前|之前|前|左右|前後|以內|內)?$",
+    "u",
+  ),
+  new RegExp(
+    "^" +
+      OPEN_TIMING_SUBJ_LEAD +
+      "(?:預計|預估|大概|大約|希望|打算|準備|計劃|計畫|要|想)?" +
+      OPEN_TIMING_DEP_NOUN +
+      "(?:這邊|這裡|的話)?(?:大概|大約|預計|預估|最晚|最慢|會|要|是|為|在|於)*" +
+      OPEN_TIMING_WH_NON_BARE_DAY +
+      "(?:以前|之前|前|左右|前後|以內|內)?$",
+    "u",
+  ),
+];
+function isOpenTimingClause(clause) {
+  if (AGENT_REMARK_START_RE.test(clause) || WH_CONFLICT_POLAR_RE.test(clause))
+    return false;
+  const core = stripOpenWhFrame(clause);
+  return OPEN_TIMING_SCHEMAS.some((re) => re.test(core));
+}
 
 function questionBranch(text, history) {
   const norm = foldText(text);
   const unclearCue = UNCLEAR_CUE_RE;
   // 1. Explicitly unsupported facts must never be fabricated or routed elsewhere.
   if (
-    /入口|出口|門口|門外|門前|門邊|門旁|門後|門內|門別|大門|側門|後門|前門|正門|北門|南門|東門|西門(?!町)|車門|鐵門|玻璃門|旋轉門|自動門|安全門|(?:哪(?:一?[個扇道邊側面排種處號]?的?)?|幾號|什麼)[車大側前後正南北東西進出閘鐵]?門(?!牌|町)|哪一?側|大廳|幾樓|樓層|哪一?個?(?:棟|館|樓|層|車道|航廈|月台)|地下室|停車場|迎賓車道/u.test(
+    /入口|出口|門口|門外|門前|門邊|門旁|門後|門內|門別|大門|側門|後門|前門|正門|北門|南門|東門|西門(?!町)|車門(?!牌)|鐵門|玻璃門|旋轉門|自動門|安全門|(?:哪(?:一?[個扇道邊側面排種處號]?的?)?|幾號|什麼)[車大側前後正南北東西進出閘鐵]?門(?!牌|町)|哪一?側|大廳|幾樓|樓層|哪一?個?(?:棟|館|樓|層|車道|航廈|月台)|地下室|停車場|迎賓車道/u.test(
       norm,
     )
   )
@@ -1991,12 +2123,12 @@ function questionBranch(text, history) {
       SAFE_PICKUP_WHAT_FOLLOW +
       "|(?:上車|出發|搭車|乘車|坐車|搭乘|接客|載客|接您|接你|載您|載你)(?:(?:這邊|這裡)?(?:的話)?(?:要|想|打算|準備|希望|需要)?(?:是|在|是在|為|於)(?:什麼|甚麼)" +
       SAFE_WHAT_FOLLOW +
-      "|的?門牌(?:號碼|幾號)?)" +
+      "|的?門牌(?:號碼)?(?:(?:是不是|是否|是|為)?(?:幾號|多少號?|什麼|甚麼))?)" +
       "|" +
       PICKUP_ROLE_NOUN +
       "(?:這邊|這裡)?(?:的話)?(?:(?:是不是|是否|要|想|打算|準備|希望|需要)?(?:是|在|是在|為|於))?(?:(?:什麼|甚麼)" +
       SAFE_WHAT_FOLLOW +
-      "|門牌(?:號碼|幾號)?|(?<!月)幾號)" +
+      "|門牌(?:號碼)?(?:(?:是不是|是否|是|為)?(?:幾號|多少號?|什麼|甚麼))?|(?<!月)幾號)" +
       "|(?:松壽路|路|街|大道|門牌)幾號(?:上車|出發|搭車|乘車|坐車|搭乘)" +
       ")",
     "gu",
@@ -2015,12 +2147,12 @@ function questionBranch(text, history) {
       SAFE_DROPOFF_WHAT_FOLLOW +
       "|(?<!上)下車(?:(?:這邊|這裡)?(?:的話)?(?:要|想|打算|準備|希望|需要)?(?:是|在|是在|為|於)(?:什麼|甚麼)" +
       SAFE_WHAT_FOLLOW +
-      "|的?門牌(?:號碼|幾號)?)" +
+      "|的?門牌(?:號碼)?(?:(?:是不是|是否|是|為)?(?:幾號|多少號?|什麼|甚麼))?)" +
       "|" +
       DROPOFF_ROLE_NOUN +
       "(?:這邊|這裡)?(?:的話)?(?:(?:是不是|是否|要|想|打算|準備|希望|需要)?(?:是|在|是在|為|於))?(?:(?:什麼|甚麼)" +
       SAFE_WHAT_FOLLOW +
-      "|門牌(?:號碼|幾號)?|(?<!月)幾號)" +
+      "|門牌(?:號碼)?(?:(?:是不是|是否|是|為)?(?:幾號|多少號?|什麼|甚麼))?|(?<!月)幾號)" +
       "|(?:園區街|路|街|大道|門牌)幾號(?<!上)下車" +
       ")",
     "gu",
@@ -2034,16 +2166,6 @@ function questionBranch(text, history) {
       "|(?:什麼|甚麼)" +
       SAFE_WHAT_FOLLOW +
       ")?",
-    "gu",
-  );
-  const partyWhRe =
-    /(?:(?:乘客|搭車)?人數(?:(?:是不是|是否|要|想)?(?:是|為|有))?(?:幾(?:位|名|個?人)?|多少人?)|幾(?:位|名|個?人)|多少人|乘客幾位)/gu;
-  const explicitTimingWhRe =
-    /(?:幾點(?:鐘|幾分|半)?|幾時|(?:什麼|甚麼)時候|何時|(?:什麼|甚麼|哪一?個?)時間|時間(?:怎麼|怎樣))/gu;
-  const dateTimeslotWhRe = new RegExp(
-    "(?:" +
-      DATE_TIMESLOT_TOKEN +
-      "|(?:什麼|甚麼|哪一?個?)的?(?:日期|時段)|幾[號日])",
     "gu",
   );
   const barePickupPromptRe = new RegExp(
@@ -2091,9 +2213,6 @@ function questionBranch(text, history) {
       BARE_PROMPT_TAIL,
     "u",
   );
-  const openPartyAskRe = /(?:幾(?:位|名|個?人)|多少人|幾個人搭|乘客幾位)/u;
-  const explicitTimingAskRe =
-    /(?:幾點|幾時|什麼時候|何時|(?:什麼|哪一?個?)時間|時間(?:怎麼|怎樣|如何))/u;
   const immediateTimingPolarClauseRe =
     /(?:是不是|是否)(?:現在|馬上|立即|即時)(?:馬上|立即|立刻|就|要|就要|可以|就可以|需要|想|打算|準備)*(?:出發|上車|叫車|用車|搭車|乘車|坐車|搭乘|派車|安排|接您|接你|載您|載你)(?!的|點|地點|地址|位置|處)|(?:現在|馬上|立即|即時)(?:是不是|是否)(?:要|想|打算|準備)?(?:出發|上車|叫車|用車|搭車|乘車|坐車|搭乘|派車|安排|接您|接你|載您|載你)(?!的|點|地點|地址|位置|處)/u;
   const explicitFullRepeat =
@@ -2107,10 +2226,18 @@ function questionBranch(text, history) {
   for (const c of clauseMeta) {
     const pickupNonWhMatches = c.isAck
       ? []
-      : [...c.clause.matchAll(pickupNonWhPlaceCueRe)];
+      : [...c.clause.matchAll(pickupNonWhPlaceCueRe)].filter((m) =>
+          SAFE_BARE_DIRECTION_FOLLOW_RE.test(
+            sliceFollowSegment(c.clause, m.index + m[0].length),
+          ),
+        );
     const dropoffNonWhMatches = c.isAck
       ? []
-      : [...c.clause.matchAll(dropoffNonWhPlaceCueRe)];
+      : [...c.clause.matchAll(dropoffNonWhPlaceCueRe)].filter((m) =>
+          SAFE_BARE_DIRECTION_FOLLOW_RE.test(
+            sliceFollowSegment(c.clause, m.index + m[0].length),
+          ),
+        );
     c.asksRoute =
       !c.isAck &&
       (bareRoutePromptRe.test(c.clause) || jointRouteWhAskRe.test(c.clause));
@@ -2124,11 +2251,11 @@ function questionBranch(text, history) {
       (c.wh.dropoff ||
         dropoffNonWhMatches.length > 0 ||
         (!c.hasDropoffPlace && bareDropoffPromptRe.test(c.clause)));
-    c.openParty =
-      openPartyAskRe.test(c.clause) || barePartyPromptRe.test(c.clause);
+    c.isOpenPartyWh = isOpenPartyClause(c.clause);
+    c.openParty = c.isOpenPartyWh || barePartyPromptRe.test(c.clause);
+    c.isOpenTimingWh = isOpenTimingClause(c.clause);
     c.explicitTiming =
-      explicitTimingAskRe.test(c.clause) ||
-      c.hasDateTimeslotWithDep ||
+      c.isOpenTimingWh ||
       bareTimingPromptRe.test(c.clause) ||
       (!openWhCue.test(c.clause) &&
         IMMEDIATE_CHOICE_PROPOSITION_RE.test(stripPolarFrame(c.clause)));
@@ -2177,14 +2304,8 @@ function questionBranch(text, history) {
       for (const m of c.clause.matchAll(jointRouteWhRe))
         resolvedSpans.push([m.index, m.index + m[0].length]);
     }
-    for (const m of c.clause.matchAll(partyWhRe))
-      resolvedSpans.push([m.index, m.index + m[0].length]);
-    for (const m of c.clause.matchAll(explicitTimingWhRe))
-      resolvedSpans.push([m.index, m.index + m[0].length]);
-    if (DEP_TIMING_VERB_RE.test(c.clause)) {
-      for (const m of c.clause.matchAll(dateTimeslotWhRe))
-        resolvedSpans.push([m.index, m.index + m[0].length]);
-    }
+    if (c.isOpenPartyWh) resolvedSpans.push([0, c.clause.length]);
+    if (c.isOpenTimingWh) resolvedSpans.push([0, c.clause.length]);
     for (const m of c.clause.matchAll(OPEN_WH_TOKEN_RE)) {
       const start = m.index;
       const end = start + m[0].length;
@@ -2210,7 +2331,6 @@ function questionBranch(text, history) {
     clauseMeta.some((c) => c.isQuestion && !c.resolvesAnyB01);
   const hasUnresolvedSubstantiveClause =
     !isSingleRepeat &&
-    !hasAnyOpenAsk &&
     clauseMeta.some(
       (c) =>
         !c.isAck &&

@@ -1992,6 +1992,109 @@ test("whole-clause polar propositions and bare-field prompts never substitute st
   }
 });
 
+test("whole-clause open-WH verification and door-vs-house-number boundary stop unsupported asks without substituting B01 fields", async (t) => {
+  const N = "請問幾位乘客";
+  const T = "請問幾點出發";
+  const P = "請問從哪裡上車";
+  const E = "needs/pardon";
+  const C = "contact/pardon";
+  const H = "請問幾位乘客需要幫忙";
+  const cases = [
+    // Verbatim Codex PR #4923 35-case probe (96b866f571)
+    ["请问几位乘客", "party"],
+    ["请问有几位乘客需要帮忙", E],
+    ["请问有几位乘客需要协助", E],
+    ["请问几位乘客需要帮忙上车", E],
+    ["请问几位乘客需要协助上车", "needs"],
+    ["请问需要几位司机", E],
+    ["请问您希望几点出发", "timing"],
+    ["请问您几点方便回电", C],
+    ["请问您什么时候方便回电", C],
+    ["请问您什么时候需要帮忙", E],
+    ["请问您从哪里上车", "pickup"],
+    ["请问您从哪里打来的", C],
+    ["请问您是从哪里打来的", C],
+    ["请问您从哪里来电", C],
+    [H + "嗎", "pardon", N],
+    [H, E, N],
+    [H, E, N, N, N],
+    ["請問幾位乘客需要協助上車", "needs", N],
+    ["請問您希望司機幾點打給您", C, T],
+    ["請問您幾點方便回電", C, T, T, T],
+    ["請問您從哪裡打來的", C, P],
+    ["請問您從哪裡打來的", C, P, P, P],
+    ["請問您幾點上車", "timing"],
+    ["請問您幾點下車", "pardon"],
+    ["請問您從哪裡出發", "pickup"],
+    ["您要去哪裡", "dropoff"],
+    ["請問您從哪裡到哪裡", "route"],
+    ["一位乘客對嗎", "affirm", N],
+    ["請問上車門牌幾號", "pickup"],
+    ["請問上車的門牌幾號", "pickup"],
+    ["請問要在哪個車門上車", "entrance"],
+    ["請問乘客人數是多少", "party"],
+    ["請問乘客人數是多少人", "party"],
+    ["請再說一次", "pardon", N],
+    ["請再說一次完整需求", "request", N],
+    // Adjacent open-WH target/action/constraint regressions (without 嗎)
+    ["請問幾位乘客要坐前座", "pardon"],
+    ["請問需要幾位駕駛", "pardon"],
+    ["請問幾位乘客，需要幫忙", "pardon", N],
+    ["請問有幾位乘客需要幫忙，請問幾位乘客", "pardon", N],
+    ["請問乘客人數", "party"],
+    ["請問乘客人數有幾位", "party"],
+    ["請問搭車人數是多少", "party"],
+    ["請問總共幾位乘客", "party"],
+    ["請問您幾點方便聯絡", "contact"],
+    ["請問您幾點有空", "pardon"],
+    ["請問您幾點出發需要幫忙", "pardon", T],
+    ["請問您幾點出發，方便回電", "pardon", T],
+    ["請問您哪一天上車方便回電", "pardon", T],
+    ["請問您希望司機幾點通知您", "pardon", T],
+    ["請問您搭車到南港預計幾點出發需要幫忙", "pardon"],
+    ["請問您希望司機幾點來接您", "timing"],
+    ["請問上車時間是什麼時候", "timing"],
+    ["請問您從哪裡聽說我們的", "pardon", P],
+    ["請問您從哪裡撥打的", "pardon", P],
+    ["請問您從哪裡打來的要去哪裡", "pardon"],
+    ["請問您從哪裡上車需要幫忙", "pardon", P],
+    ["請問您在哪裡上車方便停車", "pardon", P],
+    ["請問您在哪裡上車需要幫忙", "pardon", P],
+    ["請問您要到哪裡下車方便停車", "pardon"],
+    ["請問您從哪裡去南港軟體園區二期需要幫忙", "pardon"],
+    ["請問上車門牌幾號方便停車", "pardon", P],
+    ["請問上車門牌是幾號", "pickup"],
+    ["請問下車門牌幾號", "dropoff"],
+    ["請問車門開哪邊", "entrance"],
+  ];
+
+  for (const [i, [q, expected, ...prev]] of cases.entries()) {
+    const s = await open(t, false);
+    for (const f of prev) {
+      s.heard = f;
+      const p = await s.reply();
+      assert.equal(p.status, "would_play", i + ":" + f);
+      s.receive(false, wav, p.transcoded_sha256);
+    }
+    s.heard = q;
+    const r = await s.reply();
+    assert.notEqual(r.transcoded_sha256, confirm.sha256, i + ":" + q);
+    if (expected !== "request")
+      assert.notEqual(r.transcoded_sha256, request.sha256, i + ":" + q);
+    assert.ok(
+      expected.split("/").includes(r.branch),
+      i + ":" + q + " -> " + r.branch + " (" + (r.reason || r.status) + ")",
+    );
+    const m = auxRow(r.branch).media;
+    assert.deepEqual(
+      [r.status, r.transcoded_sha256],
+      [m ? "would_play" : "blocked", m?.transcoded_sha256],
+      i + ":" + q,
+    );
+    if (!m) assert.equal(r.reason, "missing_branch_audio", i + ":" + q);
+  }
+});
+
 test("explicit refusal, correction, unclear or affirm intent cannot select B01 consent", async (t) => {
   for (const answer of [
     "reject",
