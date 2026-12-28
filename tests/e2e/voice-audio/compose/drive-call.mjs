@@ -1,3 +1,10 @@
+import { bookingMaterials } from "./booking-caller.mjs";
+import {
+  completedPlayback,
+  monotonicMs,
+  observeDuplexReadback,
+  replyComplete,
+} from "./booking-integration.mjs";
 import {
   useRefusal,
   rejectionClip,
@@ -130,6 +137,8 @@ export function checkBridge(events, callId) {
     .id;
   requireCheck(
     bridge &&
+      entries.length === 2 &&
+      caller.channel.id !== media.channel.id &&
       entries.some(
         (e) => e.channel.id === media.channel.id && e.bridge.id === bridge,
       ),
@@ -805,6 +814,7 @@ export async function openCall({
       async book(signal) {
         requireCheck(!booking && closing, "unexpected_dialog");
         booking = await runBooking({
+          runId,
           candidateSha,
           run,
           fixture: api.bookingFixture,
@@ -979,6 +989,7 @@ export async function driveCall({
 // A new SIP dialog for B01, in the same staged PBX, Worker, fixture and
 // database as the read-only smoke. The sole input is the two validated clips.
 async function runBooking({
+  runId,
   candidateSha,
   run,
   fixture,
@@ -990,20 +1001,17 @@ async function runBooking({
   baseline,
   signal,
 }) {
-  const { validateCorpus } =
-    await import("../../../fixtures/voice-audio-e2e/validate.mjs");
+  const { createBookingReturnCheck } = await import("./booking-return.mjs");
   const { audioTurns } =
     await import("../../../fixtures/voice-audio-e2e/sources.mjs");
   const { createUaCaller } = await import("../scenario/ua-caller.mjs");
-  const { playbacksOf, heardUpToNow } =
-    await import("../faults/isolated/media.mjs");
+
   const assetRoot = new URL(
     "../../../fixtures/voice-audio-e2e/",
     import.meta.url,
   );
-  const { playbackAssets } = await validateCorpus(current.corpus.manifest, {
-    assetRoot,
-  });
+  const material = await bookingMaterials(current.corpus.manifest);
+  const { playbackAssets } = material;
   const script = {
     request: "utt_b01_01",
     consent: "utt_b01_02",
@@ -1032,14 +1040,23 @@ async function runBooking({
   }
   const answerClip = rejecting ? clips[2] : clips[1];
   const clock = {
-    now: () => Math.floor(system.now()),
+    now: monotonicMs,
     fromMonotonicUs: (us) => Math.floor(us / 1000),
   };
   const callId = randomUUID() + "@compose";
   const offset = current.events.length;
   const frames = [];
   const pcap = directory + "/booking.pcap";
+  const wire = observeDuplexReadback();
   const trace = {
+    candidateSha,
+    run: digestBytes(runId),
+    uncovered: material.rows
+      .filter((row) => !row.media)
+      .map((row) => row.branch),
+    playbackSource: "deterministic_peer_marker",
+    liveAuthorized: false,
+    livePasses: 0,
     clips: [clips[0], answerClip].map((c) => c.sha256),
     answer: answerClip.id,
     call: digestBytes(callId),
@@ -1078,7 +1095,9 @@ async function runBooking({
       profile,
       now: clock.now,
       makeTools: () =>
-        modules.createNativeToolEvidenceConnection("openai", clock.now),
+        wire.attach(
+          modules.createNativeToolEvidenceConnection("openai", clock.now),
+        ),
       checkSession: (session) =>
         requireCheck(
           isDeepStrictEqual(
@@ -1129,8 +1148,7 @@ async function runBooking({
     trace.channel = digestBytes(links.caller);
     const read = (presented) =>
       modules.readSlot(run, fixture, links.caller, presented);
-    const play = (clip) =>
-      ua.play({ transcoded_sha256: clip.sha256, overlays: [] });
+
     const observe = () => readRecordingEvidence(run, fixture, links.caller);
     removeObserver = current.observer.onDisclosure(async (exchange) => {
       try {
@@ -1199,7 +1217,69 @@ async function runBooking({
       frames.filter(
         (f) => f.type === "speech_ended" && !consent.speechIds.includes(f.id),
       );
-    play(clips[0]);
+    const initial = await read();
+    requireCheck(
+      initial?.voice_session_id === disclosed.notice.voiceSessionId &&
+        initial.call_id === disclosed.notice.callId,
+      "recording_session",
+    );
+    let playback = { phase: "admitted" },
+      epoch = initial.input_epoch;
+    const caller = material.bind({
+      ua,
+      frames,
+      directory,
+      clock,
+      signal,
+      run,
+      fixture,
+      modules,
+      callId,
+      channel: links.caller,
+      sessionId: initial.voice_session_id,
+      dbCallId: initial.call_id,
+      observer: current.observer,
+      currentPlayback() {
+        const last = frames.findLast(
+          (f) => f.type === "speech_started" || f.type === "speech_ended",
+        );
+        const busy = last?.type !== "speech_ended";
+        return {
+          ...playback,
+          callId,
+          sessionId: initial.voice_session_id,
+          inputEpoch: epoch,
+          ready: state.ready,
+          busy,
+          drained:
+            !busy &&
+            (playback.phase === "admitted"
+              ? last.id === consent.speechIds.at(-1)
+              : last.id === playback.speechId),
+          interrupted: Boolean(state.failed || current.gap || disclosureFailed),
+        };
+      },
+      intent: () => (rejecting ? "reject" : "confirm"),
+      readback: {
+        async beforeAnswer(channel, armed) {
+          await readback.beforeAnswer(channel, armed, {
+            events: current.events.slice(offset),
+            proof: disclosed,
+          });
+          trace.before = await modules.effects(run);
+          checkEffects(trace.before, 0);
+        },
+      },
+    });
+    const send = async (clip) => {
+      const row = await caller.reply();
+      trace.caller = caller.evidence();
+      requireCheck(
+        row.status === "sent" && row.transcoded_sha256 === clip.sha256,
+        row.reason ?? "wrong_caller_clip",
+      );
+    };
+    await send(clips[0]);
     const slot = await wait(
       async () => {
         if (!heard().length) return false;
@@ -1209,19 +1289,19 @@ async function runBooking({
       "readback_timeout",
       17500,
     );
-    const playback = playbacksOf(state.notes, (_, id) => digestBytes(id)).find(
-      (p) => p.prompt === "readback",
-    );
     requireCheck(
-      playback &&
-        state.notes.some(
-          (n) => n.type === "heard" && n.clip === script.request,
-        ),
+      state.notes.some((n) => n.type === "heard" && n.clip === script.request),
       "unheard_request",
     );
-    const received = heardUpToNow(pcap, playback);
+    const { received, observation } = completedPlayback({
+      pcap,
+      wire,
+      notes: state.notes,
+      frames,
+      slot,
+      exchanges: current.observer.exchanges,
+    });
     const receivedFrames = received.length;
-    requireCheck(receivedFrames >= 0.8 * playback.frames, "unheard_readback");
     if (rejecting) checkRefusalPlayback(received);
     trace.receivedFrames = receivedFrames;
     requireCheck(
@@ -1248,17 +1328,13 @@ async function runBooking({
       sequence: ack.data.playback_sequence ?? ack.data.playbackSequence,
       generation: ack.data.playback_generation ?? ack.data.playbackGeneration,
     };
-    await readback.beforeAnswer(links.caller, armed, {
-      events: current.events.slice(offset),
-      proof: disclosed,
-    });
-    trace.before = await modules.effects(run);
-    checkEffects(trace.before, 0);
+    playback = observation;
+    epoch = slot.input_epoch;
     signal.throwIfAborted();
     const answerOffset = state.notes.length;
     const responseForSession = (e) =>
       e.name === "respond_to_confirmation" && e.session_id === armed.session;
-    play(answerClip);
+    await send(answerClip);
     const result = await wait(
       async () => {
         // The database commit may become visible before the observer
@@ -1331,8 +1407,23 @@ async function runBooking({
     if (rejected) {
       trace.afterAnswer = trace.effects;
       refusalSnapshot(slot, result, trace.afterAnswer);
-    } else
-      await wait(() => heard().length >= 2, "booking_response_timeout", 7000);
+    } else {
+      const reply = await wait(
+        () =>
+          replyComplete(frames, state.notes, answerOffset, answerClip.sha256),
+        "booking_response_timeout",
+        7000,
+      );
+      trace.reply = { id: reply.id, sha256: reply.audio.sha256 };
+    }
+    requireCheck(
+      frames.filter((f) => f.type === "played").length === 2 &&
+        frames.some(
+          (f) => f.type === "played" && f.sha256 === answerClip.sha256,
+        ),
+      "unplayed_answer",
+    );
+    await ua.spoken();
     const answer = {
       session: armed.session,
       confirmation: armed.confirmation,
@@ -1376,6 +1467,37 @@ async function runBooking({
       "booking_hangup",
     );
     trace.pcap = digestBytes(bytes);
+    if (!rejected) {
+      const checker = createBookingReturnCheck({
+        run,
+        fixture,
+        modules: { ...modules, readBookingCapture },
+        runId,
+        candidateSha,
+        signal,
+        callId,
+        channel: links.caller,
+        media: links.media,
+        bridge: links.bridge,
+        session: armed.session,
+        confirmation: armed.confirmation,
+        confirm: answerClip,
+        frames,
+        directory,
+        ari: current.events.slice(offset),
+        readApi: () => current.observer.readonly(),
+      });
+      trace.returnProof = await checker.inspectWindow(bytes);
+      requireCheck(
+        trace.returnProof.reason === "transport_only" &&
+          trace.returnProof.transport.ua_sha256 === trace.reply.sha256 &&
+          trace.returnProof.transport.order_sha256 === trace.order &&
+          trace.returnProof.transport.proposal_sha256 === trace.proposal &&
+          trace.returnProof.transport.operation_sha256 ===
+            digestBytes(slot.operation_ref),
+        "booking_return_" + trace.returnProof.reason,
+      );
+    }
     for (const name of ["uaToPbx", "pbxToUa"]) {
       const track = media[name];
       requireCheck(track.wav && !track.counters.lostPackets, "booking_media");
@@ -1550,6 +1672,7 @@ export async function observeBookingApi({ baseUrl, candidateSha, port }) {
       const body = Buffer.concat(chunks);
       const path = new URL(req.url, baseUrl).pathname;
       const endpoint = classifyVoiceApiEndpoint(req.method, path);
+      const requestedMs = monotonicMs();
       const reply = await core.handleRequest({
         method: req.method,
         url: req.url,
@@ -1565,6 +1688,8 @@ export async function observeBookingApi({ baseUrl, candidateSha, port }) {
         const { data, meta } = JSON.parse(reply.body);
         exchanges.push({
           ...endpoint,
+          requestedMs,
+          completedMs: monotonicMs(),
           statusCode: reply.statusCode,
           requestIdHash: meta?.request_id && digestBytes(meta.request_id),
           argumentsHash:
