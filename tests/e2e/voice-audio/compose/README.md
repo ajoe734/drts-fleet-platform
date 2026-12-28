@@ -525,8 +525,9 @@ steps. Each line needs the full readback, UA speech end, server acknowledgement
 and database `awaiting_answer` within 17.5 seconds. A partial marker count in
 a failure log is diagnostic only.
 
-If a single booking times out during readback, the same entry can reproduce
-that failure under load after the controls have released all stages. This
+If a control fails at business session startup, readback timeout or the
+confirmed reply's speech window, the same entry can reproduce the failure
+under load after the controls have released all stages. This
 requires matching resource pins, the expected truncated-return result,
 clean inventories and no live access. The control failure remains in the
 receipt, the concurrent check stays false and the script exits nonzero

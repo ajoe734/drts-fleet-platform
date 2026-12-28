@@ -1834,10 +1834,14 @@ async function runBooking({
   } catch (error) {
     // A line number in this pinned checkout locates failed invariants
     // without exporting a stack, a database value or a provider payload.
-    if (leg) {
-      leg.stopBatch(error);
-      if (/^[a-z_]{1,64}$/u.test(error?.code)) trace.failedGate = error.code;
-    }
+    if (leg) leg.stopBatch(error);
+    if (/^[a-z_]{1,64}$/u.test(error?.code)) trace.failedGate = error.code;
+    if (error?.code === "business_session")
+      trace.business = {
+        disclosed: Boolean(disclosed),
+        disclosureFailed,
+        ready: Boolean(peer?.state.ready),
+      };
     trace.failedAt =
       /\/(drive-call\.mjs|booking-integration\.mjs|rejection-call\.mjs|readback\.ts|database\.ts):(\d+):/u
         .exec(error?.stack)

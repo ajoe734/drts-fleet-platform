@@ -776,6 +776,24 @@ function mediaEvidence(source, pin, bytes, api, window, native) {
   const playedFrom = played.startedAtMs + window.offset;
   const asked = native?.turn.args.at_ms ?? api.lower;
   const answeredFrom = native?.turn.response.at_ms ?? api.cut;
+  // Retain only clock readings for a failed local diagnostic. Never infer
+  // an event or adjust the allowed interval to fit the capture.
+  if (!native)
+    window.boundaries = {
+      offsetMs: window.offset,
+      dialMs: utc(dial),
+      inviteUs: call.inviteUs,
+      answerUs: call.answeredUs,
+      answeredMs: utc(answered),
+      playedFromMs: playedFrom,
+      playedMs: utc(played),
+      apiMs: api.lower,
+      apiCutMs: api.cut,
+      startMs: utc(start),
+      endMs: utc(end),
+      byeUs: call.byeUs,
+      endedMs: utc(source.frames.at(-2)),
+    };
   need(
     ordered(
       utc(dial),
@@ -1155,10 +1173,13 @@ export function createBookingReturnCheck(source) {
       signal?.throwIfAborted();
       return { ...blocked("transport_only", missing), transport: receipt };
     } catch (e) {
-      return blocked(e instanceof Gap ? e.message : "window_unavailable", [
-        ...missing,
-        "transport",
-      ]);
+      const result = blocked(
+        e instanceof Gap ? e.message : "window_unavailable",
+        [...missing, "transport"],
+      );
+      if (result.reason === "speech_window" && !control && window.boundaries)
+        result.boundaries = window.boundaries;
+      return result;
     }
   }
   async function stage(step, fn) {

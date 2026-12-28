@@ -1049,9 +1049,9 @@ function releasedLocalRun(report, candidateSha) {
   );
 }
 
-// An isolated readback timeout can be reproduced under load only after
+// Reproduce observed booking failures in fresh local namespaces only after
 // both controls fully released their stages. It can never earn a pass.
-export function canReproduceTimeout(positive, refusal, candidateSha) {
+export function canReproduceBookingFailure(positive, refusal, candidateSha) {
   const controls = [positive, refusal];
   return (
     controls.every((r) => releasedLocalRun(r, candidateSha)) &&
@@ -1086,7 +1086,15 @@ export function canReproduceTimeout(positive, refusal, candidateSha) {
         r.firstFailure?.phase === "call" &&
         r.firstFailure.stepId === "booking_happy_path" &&
         r.firstFailure.reason === "call_rejected" &&
-        r.firstFailure.error?.code === "readback_timeout" &&
+        (r.firstFailure.error?.code === "readback_timeout" ||
+          r.firstFailure.error?.code === "business_session" ||
+          (r === positive &&
+            r.firstFailure.error?.code === "booking_return_speech_window")) &&
+        isDeepStrictEqual(r.results?.blocked, []) &&
+        isDeepStrictEqual(
+          r.results?.not_run,
+          SMOKE_STEP_IDS.slice(2).map((id) => ({ id, reason: null })),
+        ) &&
         isDeepStrictEqual(
           r.results?.passed?.map((s) => s.id),
           ["sip_basic"],

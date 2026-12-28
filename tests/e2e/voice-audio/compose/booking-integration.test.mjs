@@ -29,7 +29,7 @@ import {
   readBookingBatch,
   withBatchDatabases,
   batchEntry,
-  canReproduceTimeout,
+  canReproduceBookingFailure,
   batchCleanup,
   saveBatchPresentation,
   readBatchPresentation,
@@ -1141,7 +1141,7 @@ test("raw UA microseconds are private and must belong to that exact slot", (t) =
   assert.throws(() => saveBatchEvents(batch, events, pbx), /EEXIST/u);
 });
 
-test("a released readback timeout allows diagnosis but is never an accepted entry", () => {
+test("a released booking failure allows diagnosis but is never an accepted entry", () => {
   const good = localReport();
   const late = localReport();
   const { candidateSha } = good;
@@ -1160,15 +1160,31 @@ test("a released readback timeout allows diagnosis but is never an accepted entr
     reason: null,
   }));
   late.results.blocked = [];
-  assert.equal(canReproduceTimeout(good, late, candidateSha), true);
+  assert.equal(canReproduceBookingFailure(good, late, candidateSha), true);
   good.results.passed = good.results.passed.slice(0, 1);
   good.results.blocked.unshift(
     { id: "booking_happy_path", reason: "booking_rejected" },
     { id: "dispatch_readback", reason: "missing_booking_receipt" },
   );
-  assert.equal(canReproduceTimeout(late, good, candidateSha), true);
-  assert.throws(() => batchEntry(late, candidateSha), /incomplete_batch/);
+  assert.equal(canReproduceBookingFailure(late, good, candidateSha), true);
+  for (const code of [
+    "readback_timeout",
+    "business_session",
+    "booking_return_speech_window",
+  ]) {
+    late.firstFailure.error.code = code;
+    assert.equal(canReproduceBookingFailure(late, good, candidateSha), true);
+    assert.throws(() => batchEntry(late, candidateSha), /incomplete_batch/);
+    const confirmed = localReport();
+    assert.equal(
+      canReproduceBookingFailure(confirmed, late, candidateSha),
+      code !== "booking_return_speech_window",
+    );
+  }
+  late.firstFailure.error.code = "readback_timeout";
   for (const mutate of [
+    (r) => r.results.not_run.pop(),
+    (r) => r.results.blocked.push({}),
     (r) => (r.firstFailure.error.code = "different_failure"),
     (r) => (r.liveAuthorized = true),
     (r) => (r.livePasses = 1),
@@ -1182,7 +1198,7 @@ test("a released readback timeout allows diagnosis but is never an accepted entr
   ]) {
     const wrong = structuredClone(late);
     mutate(wrong);
-    assert.equal(canReproduceTimeout(wrong, good, candidateSha), false);
+    assert.equal(canReproduceBookingFailure(wrong, good, candidateSha), false);
   }
-  assert.equal(canReproduceTimeout(late, null, candidateSha), false);
+  assert.equal(canReproduceBookingFailure(late, null, candidateSha), false);
 });

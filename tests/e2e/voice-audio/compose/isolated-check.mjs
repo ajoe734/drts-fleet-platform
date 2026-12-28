@@ -14,7 +14,7 @@ import {
 import { withBookingPair } from "./dispatch-isolation.mjs";
 import {
   batchScopes,
-  canReproduceTimeout,
+  canReproduceBookingFailure,
   verifyBatchPair,
   withBookingBatch,
   archiveDiagnostic,
@@ -612,10 +612,13 @@ if (env.VOICE_COMPOSE_LOCAL_CONCURRENT === "1") {
       !checks.nothingWrittenToStdout ||
       !checks.noSecretInEvidence ||
       (!controlsPassed &&
-        !canReproduceTimeout(entryPoint, rejection, candidateSha))
+        !canReproduceBookingFailure(entryPoint, rejection, candidateSha))
     )
       throw new Error("missing_controls");
-    if (!controlsPassed) batchFailure = "control_readback_timeout";
+    if (!controlsPassed) {
+      const failure = entryPoint.firstFailure ?? rejection.firstFailure;
+      batchFailure = "control_" + failure.error.code;
+    }
     const scopes = batchScopes(frozen, [
       randomBytes(32).toString("hex"),
       randomBytes(32).toString("hex"),
