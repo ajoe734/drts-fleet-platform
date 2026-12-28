@@ -61,7 +61,7 @@ function LoginContent() {
         redirectUri: `${window.location.origin}/auth/callback/${provider}`,
         purpose: "login",
       });
-      saveAuthReturnTarget(readAuthReturnTarget(search));
+      saveAuthReturnTarget(readAuthReturnTarget(search), search);
       redirectToProvider(response.authUrl);
     } catch (err) {
       clearAuthReturnTarget();

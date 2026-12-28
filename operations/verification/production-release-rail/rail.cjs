@@ -828,6 +828,13 @@ function buildPlan(vars, sha, tag, deployer, tier = "production") {
   )
     reject(`${P}_AUTH_ALLOWED_ORIGINS (all active browser origins)`);
   apiEnv.AUTH_ALLOWED_ORIGINS = origins.join(",");
+  const passengerOrigin = services.find(
+    (service) => service.id === "passenger-app-web",
+  ).origin;
+  const referral = services.find(
+    (service) => service.id === "referral-embed-web",
+  );
+  referral.env.REFERRAL_EMBED_STANDALONE_URL = `${passengerOrigin}/login`;
   const tenantOrigin = services.find(
     (service) => service.id === "tenant-console-web",
   ).origin;
@@ -847,9 +854,6 @@ function buildPlan(vars, sha, tag, deployer, tier = "production") {
     apiEnv.PSP_PROVIDER?.trim() === "ecpay" &&
     apiEnv.PSP_SANDBOX?.trim() === "false"
   ) {
-    const passengerOrigin = services.find(
-      (service) => service.id === "passenger-app-web",
-    ).origin;
     if (!apiEnv.PSP_RETURN_URL?.trim())
       apiEnv.PSP_RETURN_URL = `${passengerOrigin}/api/passenger-app/payment-methods/ecpay/callback`;
     if (!apiEnv.PSP_ORDER_RESULT_URL?.trim())

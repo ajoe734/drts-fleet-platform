@@ -19422,7 +19422,7 @@ export class OwnedMobilityService
     }
 
     const missingItems: string[] = [];
-    if (minPhotoCount > 0 && !hasProof) {
+    if ((task?.proof?.photos?.length ?? 0) < minPhotoCount) {
       missingItems.push(`photos>=${minPhotoCount}`);
     }
     if (signoffRequired && !task?.proof?.signatureId) {
