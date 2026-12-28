@@ -896,24 +896,21 @@ def _pre_approval_run_ids_for(entry: dict[str, Any], pr_number: int, head_sha: s
 def _excluded_pre_trigger_run_ids(
     bus_state: dict[str, Any], task: dict[str, Any], observation: dict[str, Any],
 ) -> set[int]:
-    """Return run IDs observed before this approved generation triggered full CI."""
+    """Exclude known pre-approval evidence from the merged PR even if no ready transition was needed."""
     entry = (bus_state.get("tasks") or {}).get(str(task.get("id"))) or {}
-    trigger = entry.get("full_ci_trigger")
-    if not isinstance(trigger, dict):
-        return set()
     pr_number = observation.get("number")
     head_sha = str(observation.get("headRefOid") or "").strip()
-    generation = str(task.get("candidate_generation") or "")
+    excluded = set()
+    if observation.get("state") == "MERGED" and observation.get("baseRefName") == "dev":
+        excluded = _pre_approval_run_ids_for(entry, pr_number, head_sha)
+    trigger = entry.get("full_ci_trigger")
     if (
-        trigger.get("pr") != pr_number
-        or trigger.get("head_sha") != head_sha
-        or str(trigger.get("candidate_generation") or "") != generation
+        isinstance(trigger, dict) and trigger.get("pr") == pr_number and trigger.get("head_sha") == head_sha
+        and str(trigger.get("candidate_generation") or "") == str(task.get("candidate_generation") or "")
+        and isinstance(trigger.get("pre_existing_run_ids"), list)
     ):
-        return set()
-    raw = trigger.get("pre_existing_run_ids")
-    if not isinstance(raw, list):
-        return set()
-    return {rid for rid in raw if isinstance(rid, int) and not isinstance(rid, bool)}
+        excluded.update(rid for rid in trigger["pre_existing_run_ids"] if type(rid) is int)
+    return excluded
 
 
 def _post_full_ci_approval_attestation(
