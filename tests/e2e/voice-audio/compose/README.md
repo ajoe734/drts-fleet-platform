@@ -508,8 +508,13 @@ Set `VOICE_COMPOSE_LOCAL_CONCURRENT=1` on the same `run-isolated.sh` command
 to request two additional batches after the controls and private archive.
 The default is off. The Worker transport must identify each admitted session,
 and the caller and capture readers must support three loopback SIP/RTP pairs
-and raw caller lifecycle timestamps. A checkout missing the session transport
-stops before image builds. A missing caller event fails the batch.
+and raw caller lifecycle timestamps. Each extra extension uses its own SIP/RTP
+pair (15062/16002 and 15063/16006). Slot zero retains 15061/16000. Each
+capture must match its preassigned pair. The private switch routes both
+the main session and its readback child by the API admission. Missing
+events, unknown admissions and mixed captures fail the batch. The optional
+two additional CLI runs each add 600 seconds to the outer timeout for
+migration and execution. Individual stage and call limits stay the same.
 
 The controller freezes the same measured inputs for both runs, changing only
 the namespace. It prepares separate migrated databases and driver positions

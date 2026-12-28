@@ -7,6 +7,7 @@ import {
 } from "node:http";
 import { createServer as tcpServer, createConnection } from "node:net";
 
+import { loopbackCallerPorts } from "../rtp/pbx-capture.mjs";
 import { ENTITY_ID } from "../asterisk/isolated/staging.mjs";
 
 const host = "127.0.0.1";
@@ -51,14 +52,6 @@ export function numberedDialplan(text, lines) {
   return text.replace(pivot, lines.map((_, i) => route(i)).join(""));
 }
 
-// Fixed loopback assignments. 16004 belongs to the seat UA.
-export function loopbackCallerPorts(slot) {
-  requireBatch(
-    Number.isInteger(slot) && slot >= 0 && slot < 3,
-    "invalid_ua_slot",
-  );
-  return { sip: 15061 + slot, rtp: [16000, 16002, 16006][slot] };
-}
 export function callerFilter(slot) {
   const { sip, rtp } = loopbackCallerPorts(slot);
   return (

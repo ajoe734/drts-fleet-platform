@@ -752,7 +752,7 @@ function segment(frames, pin) {
 function mediaEvidence(source, pin, bytes, api, window, native) {
   const { callId, channel, media } = pin;
   need(Buffer.isBuffer(bytes) && bytes.length, "window_pcap");
-  const call = readCall(bytes);
+  const call = readCall(bytes, source.callerSlot);
   const events = source.ari;
   const links = checkBridge(events, callId);
   // The shared reader proves both legs joined. A third leg could supply
@@ -770,7 +770,7 @@ function mediaEvidence(source, pin, bytes, api, window, native) {
   );
   const reader = source.modules?.readBookingCapture;
   need(reader || source.simulation !== undefined || !native, "consent_reader");
-  const tracks = (reader ?? readCapture)(bytes);
+  const tracks = reader ? reader(bytes, source.callerSlot) : readCapture(bytes);
   const { dial, answered, played, start, end } = segment(source.frames, pin);
   const utc = (f) => f.atMs + window.offset;
   const playedFrom = played.startedAtMs + window.offset;

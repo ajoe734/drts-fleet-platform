@@ -13,7 +13,10 @@ if (( $# < 3 || $# > 4 )); then
 fi
 concurrent=${VOICE_COMPOSE_LOCAL_CONCURRENT:-0}
 case "$concurrent" in
-  0|1) ;;
+  0) total_limit=900s ;;
+  # Allow for two more CLI invocations, including five fresh migrations.
+  # No per-stage, speech or call deadline changes.
+  1) total_limit=2100s ;;
   *) echo "Invalid local concurrent diagnostic selection." >&2; exit 2 ;;
 esac
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -226,7 +229,7 @@ docker exec \
   --env VOICE_COMPOSE_WORK_SOURCE="$work/pbx-work" \
   --env VOICE_COMPOSE_LOCAL_CONCURRENT="$concurrent" \
   --env VOICE_COMPOSE_LOGS=/evidence/logs \
-  "$run" timeout -k 5s 900s bash -euo pipefail -c '
+  "$run" timeout -k 5s "$total_limit" bash -euo pipefail -c '
     if [[ $(ls /sys/class/net) != lo || -n $(ip route) ]]; then
       echo "Expected a namespace with only loopback and no route." >&2
       exit 1

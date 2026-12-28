@@ -2,7 +2,6 @@ import {
   identifyBridge,
   validateBatchLegs,
   callerFilter,
-  loopbackCallerPorts,
 } from "./concurrent-calls.mjs";
 import { positionBeforeCall } from "./dispatch-isolation.mjs";
 import { bookingMaterials } from "./booking-caller.mjs";
@@ -55,7 +54,11 @@ import {
   createReadonlyTools,
   readonlyReceipt,
 } from "./readonly-observation.mjs";
-import { readCall, readUdpDatagrams } from "../rtp/pbx-capture.mjs";
+import {
+  loopbackCallerPorts,
+  readCall,
+  readUdpDatagrams,
+} from "../rtp/pbx-capture.mjs";
 import {
   decodeRtpPacket,
   parseSipMessage,
@@ -1671,10 +1674,7 @@ async function runBooking({
       const checker = createBookingReturnCheck({
         run,
         fixture,
-        modules: {
-          ...modules,
-          readBookingCapture: (bytes) => readBookingCapture(bytes, leg?.slot),
-        },
+        modules: { ...modules, readBookingCapture },
         callerSlot: leg?.slot,
         runId,
         candidateSha,

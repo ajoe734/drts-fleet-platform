@@ -2,7 +2,13 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { createConnection, createServer } from "node:net";
+import net, { createConnection, createServer } from "node:net";
+import { syncBuiltinESMExports } from "node:module";
+import { PassThrough } from "node:stream";
+import {
+  isolatedSessionTransport,
+  isolatedTransport,
+} from "./provider-stage.mjs";
 import { createServer as httpServer } from "node:http";
 import {
   callerFilter,
@@ -1228,4 +1234,55 @@ test("a failed tool response cannot look like a successful observation", () => {
       () => r.observe(r.slots[0], path, status, {}),
       /api_response_failed/,
     );
+});
+
+test("Worker model hello binds only a main session or its fenced readback to the admission", (t) => {
+  const parent = randomUUID();
+  for (const unknown of [
+    null,
+    {},
+    "",
+    1,
+    parent + ":readback",
+    parent + ":readback:",
+    parent + ":wrong:" + randomUUID(),
+    parent + ":readback:" + randomUUID() + ":other",
+    "bad:readback:" + randomUUID(),
+  ]) {
+    assert.throws(
+      () => isolatedSessionTransport(unknown),
+      /invalid_voice_session/u,
+    );
+  }
+
+  const hellos = [];
+  const transport = t.mock.method(net, "createConnection", (target) => {
+    assert.deepEqual(target, { host, port: 18094 });
+    const socket = new PassThrough();
+    socket.on("data", (data) => hellos.push(JSON.parse(data.toString())));
+    return socket;
+  });
+  syncBuiltinESMExports();
+  try {
+    for (const start of [
+      isolatedTransport,
+      isolatedSessionTransport(parent),
+      isolatedSessionTransport(parent + ":readback:" + randomUUID()),
+    ]) {
+      const peer = start(
+        "wss://example.invalid/realtime?model=offline&unused=private",
+        { headers: { authorization: "ignored" } },
+      );
+      transport.mock.calls.at(-1).result.emit("connect");
+      peer.close();
+    }
+    const base = { model: "offline" };
+    if (process.env.VOICE_MEDIA_INTERNAL_KEY !== undefined)
+      base.key = process.env.VOICE_MEDIA_INTERNAL_KEY;
+    const bound = { ...base, sessionId: parent };
+    assert.deepEqual(hellos, [base, bound, bound]);
+  } finally {
+    transport.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
