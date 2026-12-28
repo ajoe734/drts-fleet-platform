@@ -554,6 +554,53 @@ recorder cannot supply the recording for this call. The original
 `VOICE-E2E-COMPOSE-001` retains the live run and hosted receipts. The
 protected controller calls `run.mjs --d2-preflight` only.
 
+#### DEV-37 same-call playback and private replay
+
+Use the existing `run-isolated.sh` command above with a new private evidence
+directory. The same `run.mjs` invocation drives VA-B01 steps 2 and 3. Step 1,
+the truncated return and the C12 refusal each have their own dialog. None
+can supply a missing part of the positive call.
+
+- [The caller](./booking-caller.md) checks the proposal, fare, session,
+  Worker request and API playback acknowledgement before playing the
+  approved answer. The isolated peer sends markers. Match the entire
+  readback on the negotiated RTP leg, including actual silence on both
+  sides for UA frames that span a packet boundary. Wait for the matching
+  UA speech end. A second, missing or interrupted playback stops the call.
+- [The return check](./booking-return.md) uses `inspectWindow` and DEV-33's
+  `judgeMedia` on that same capture. Require the actual caller clips,
+  ordered PCMU, one complete reply after the API response, the corresponding
+  UA WAV, no RTP after BYE, paired recording and one linked dispatch.
+  A matching marker proves transport only. The receipt keeps the missing
+  native observations and independent recognition under `returnProof`.
+- The approved inputs here are `utt_b01_01`, `utt_b01_02` and, on the
+  refusal call, `utt_c12_01`. Check `booking.json` for `uncovered`.
+  The original corpus lacks pickup, dropoff, route, entrance, party, timing,
+  contact, needs, affirm, repeat, pardon, correct and unclear responses.
+  An unsupported question must stop the call.
+
+After all controls and cleanup pass, `receipt.json` pins the private
+`diagnostic/` run and report. The directory contains the source WAV and
+PCMU, observed markers, capture, both reconstructed RTP tracks, both
+received WAVs, paired PCM tracks, PBX build manifest, VM execution record,
+booking and dispatch. Replay locally from the repository root. Keep the
+directory, raw logs and report on the development VM.
+
+```sh
+(cd "$evidence" && sha256sum --quiet -c SHA256SUMS && test ! -s left-behind.txt)
+set -o pipefail
+timeout 30s node tests/unit/voice-audio-report/run-report.mjs "$evidence/diagnostic" |
+  cmp - "$evidence/diagnostic/report.json"
+```
+
+The 86-case report must keep VA-B01 blocked at `DIALOGUE_SEMANTICS`,
+`liveAuthorized=false` and `livePasses=0`. The original COMPOSE delivery
+still needs hosted execution, an authorized native runtime and budget,
+independent recognition, the seven same-call originals and separate
+controller, collector and reviewer attestations for the
+[signed DEV-36 archive](./booking-archive.md). The local snapshot cannot
+authorize that publication, D2 or D3. Preflight still cannot dial.
+
 #### DEV-30 VA-B01 on the isolated stack
 
 The [caller](./drive-call.mjs) uses the original VA-B01 request and answer.
