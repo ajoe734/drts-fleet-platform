@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, ChildProcess } from "node:child_process";
 import {
   existsSync,
   mkdtempSync,
@@ -196,6 +196,131 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
     expect(Date.now() - started).toBeLessThan(1_000);
     expect(sends).toBe(1);
   });
+
+  it("SIGSTOP and IPC backpressure cannot hold forced shutdown forever", async () => {
+    if (process.platform === "win32") return;
+    const child = spawn(process.execPath, ["-e", "process.send('ready'); setInterval(() => {}, 1000)"],
+      { env: {}, stdio: ["ignore", "ignore", "ignore", "ipc"] });
+    try {
+      await new Promise<void>((resolve) => child.once("message", () => resolve()));
+      process.kill(child.pid!, "SIGSTOP");
+      let backpressured = false;
+      for (let n = 0; n < 64; n++) {
+        if (!child.send({ kind: "padding", data: "x".repeat(16 * 1024) }, () => {})) backpressured = true;
+      }
+      expect(backpressured).toBe(true);
+      const started = Date.now();
+      await expect(sendComparisonWorkerIpc(child,
+        { kind: "force_close_provider_connections", reason: "offline_stop" },
+        { teardown: true })).rejects.toThrow("comparison_worker_ipc_delivery_timeout");
+      child.kill("SIGTERM");
+      const closed = new Promise(resolve => child.once("close", resolve));
+      setTimeout(() => { if (child.exitCode === null) child.kill("SIGKILL"); }, 500).unref();
+      await closed;
+      expect(Date.now() - started).toBeLessThan(2_000);
+    } finally {
+      if (child.exitCode === null) child.kill("SIGKILL");
+    }
+  });
+
+  it("runner settles the meter before surfacing async forceHangup and forceTerminate errors", async () => {
+    for (const terminate of [false, true]) {
+      const meter = new CostMeter({ provider: "openai_realtime", modelId: "gpt-realtime-2.1",
+        capUsd: 5, maxCallDurationMs: 30_000 });
+      let forceCount = 0;
+      let runCount = 0;
+      const pending = runComparisonForProvider({
+        provider: "openai_realtime", modelId: "gpt-realtime-2.1",
+        condition: buildSameConditionDescriptor({ candidateSha: "a".repeat(40),
+          audioPackSha256: "b".repeat(64), initialDbStateSha256: "c".repeat(64) }),
+        authorization: { mode: "live", executePaid: true, userConsentRecorded: true,
+          openaiKeyVerifiedFree: true, approvedCapsUsd: { openai_realtime: 5, gemini_live: 2 },
+          approvedMaxCallsPerProvider: 1, providers: ["openai_realtime"],
+          openaiModelId: "gpt-realtime-2.1", openaiSecretVersion: "2", ledgerLoaded: true,
+          executionStage: "openai-trial", openaiTrialVerified: false },
+        costMeter: meter, forceHangupGraceMs: 20,
+        resetDbState: async () => ({ initialDbStateSha256: "c".repeat(64) }),
+        callDriver: {
+          forceHangup: async () => {
+            forceCount++;
+            if (!terminate) throw Object.assign(new Error("injected IPC write"), { code: "EACCES" });
+          },
+          forceTerminate: async () => {
+            throw Object.assign(new Error("injected IPC termination"), { code: "EACCES" });
+          },
+          runCallGroup: async ({ recordProviderObservation }: {
+            recordProviderObservation: (o: Record<string, unknown>) => unknown;
+          }) => {
+            runCount++;
+            recordProviderObservation({ kind: "provider_connection_open", connection_id: "c1" });
+            recordProviderObservation({ kind: "provider_connection_close", connection_id: "c1" });
+            if (terminate) await new Promise(resolve => setTimeout(resolve, 100));
+            return { connectedToProvider: true, observationsByScenario: {} };
+          },
+        },
+      });
+      await expect(pending).rejects.toThrow(terminate ? "injected IPC termination" : "injected IPC write");
+      expect(forceCount).toBe(1);
+      expect(runCount).toBe(1);
+      expect(meter.activeCall).toBeNull();
+      expect(meter.stopReason).toBe("unmetered_provider_connection");
+      expect(meter.spentUsd).toBeGreaterThan(0);
+    }
+  });
+
+  it("S7 restores the previous admission flag even if unblock and shutdown IPC both fail", async () => {
+    const dir = makeTempDir("drts-vpc-s7-ipc-fail-");
+    const audioDir = path.join(dir, "audio");
+    generateOfflineFixtureAudioPack(audioDir);
+    const fakeApi = await startLocalFakeVoiceApiServer();
+    const fakeTts = await startLocalFakeTtsServer();
+    const fakeProvider = await startLocalFakeProviderWsServer({
+      provider: "openai_realtime", mode: "normal",
+    });
+    const flags: boolean[] = [];
+    const driver = createLiveVoiceComparisonDriver({
+      repoRoot: REPO_ROOT, audioDir, apiBaseUrl: fakeApi.baseUrl,
+      dbAdapter: { ...fakeApi,
+        getAdmissionFlagState: () => ({ existed: true, enabled: false }),
+        setGlobalKillSwitch: (enabled: boolean) => {
+          flags.push(enabled);
+          fakeApi.setGlobalKillSwitch(enabled);
+        },
+      },
+      openaiSecretVersion: "2",
+      timeouts: { media_ws_connect_ms: 15_000, silence_settle_ms: 100,
+        turn_reply_ms: 200, hangup_settle_ms: 100 },
+      localFakeEndpoints: { openai_realtime: fakeProvider.wsUrl, ttsUrl: fakeTts.url },
+    });
+    const originalSpawn = ChildProcess.prototype.spawn;
+    ChildProcess.prototype.spawn = function (this: ChildProcess, ...args: Parameters<typeof originalSpawn>) {
+      const result = originalSpawn.apply(this, args);
+      const originalSend = this.send;
+      this.send = function (this: ChildProcess, msg: unknown, cb?: (err: Error) => void) {
+        const rec = msg as Record<string, unknown>;
+        if ((rec.kind === "set_provider_egress_blocked" && rec.blocked === false) ||
+            (rec.kind === "force_close_provider_connections" && rec.reason === "runtime_shutdown")) {
+          process.nextTick(() => cb?.(Object.assign(new Error("injected IPC write"), { code: "EACCES" })));
+          return false;
+        }
+        return originalSend.call(this, msg, cb);
+      } as typeof originalSend;
+      return result;
+    } as typeof originalSpawn;
+    try {
+      await driver.prepareRuntime({ provider: "openai_realtime", modelId: "gpt-realtime-2.1" });
+      await expect(driver.runS7KillSwitch({ provider: "openai_realtime", modelId: "gpt-realtime-2.1" }))
+        .rejects.toThrow("s7_cleanup_failed");
+      expect(flags).toEqual([true, false]);
+      expect(fakeProvider.getStats().connectionsOpened).toBe(0);
+    } finally {
+      ChildProcess.prototype.spawn = originalSpawn;
+      await driver.close();
+      await fakeProvider.close();
+      await fakeTts.close();
+      await fakeApi.close();
+    }
+  }, 60_000);
 
   it("reservation reply callback errors are reported without crashing or bypassing meter settlement", async () => {
     const meter = new CostMeter({
