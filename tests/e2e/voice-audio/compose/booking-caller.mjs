@@ -346,12 +346,43 @@ const variants = {
   择: "擇",
   湾: "灣",
   邻: "鄰",
+  转: "轉",
+  围: "圍",
+  变: "變",
+  调: "調",
+  删: "刪",
+  销: "銷",
+  废: "廢",
+  写: "寫",
+  记: "記",
+  独: "獨",
+  愿: "願",
+  准: "準",
+  备: "備",
+  须: "須",
+  于: "於",
+  够: "夠",
+  该: "該",
+  应: "應",
+  们: "們",
+  并: "並",
+  与: "與",
+  双: "雙",
+  设: "設",
+  录: "錄",
+  让: "讓",
 };
+function normalizeChars(text) {
+  return text.normalize("NFKC").replace(/./gu, (c) => variants[c] ?? c);
+}
 function foldText(text) {
-  return text
-    .normalize("NFKC")
-    .replace(/./gu, (c) => variants[c] ?? c)
-    .replace(/[\s。，、！？：,.!?:()]/gu, "");
+  return normalizeChars(text).replace(/[\s。，、！？：,.!?:()；;]/gu, "");
+}
+function splitClauses(text) {
+  return normalizeChars(text)
+    .split(/[。，、！？,.!?;；]+/u)
+    .map((part) => part.replace(/[\s：:()]/gu, ""))
+    .filter(Boolean);
 }
 function words(text) {
   return foldText(text)
@@ -534,8 +565,220 @@ function parseZhInt(raw) {
   return total + current;
 }
 
+const PICKUP_ROLE_NOUN =
+  "(?:(?:上車|出發|接客|載客|搭車|乘車)(?:的?(?:地點|地址|位置|點|處))|起點|出發地(?:點|址)?|目前位置|接送(?:地點|地址|點))";
+const DROPOFF_ROLE_NOUN =
+  "(?:(?<!上)下車(?:的?(?:地點|地址|位置|點|處))|目的地(?:點|址)?|終點)";
+const PLACE_TOKEN_RE =
+  /(?:示例市)?(?:(?:信義區)?松壽路(?:(?:\d+|[零〇一二兩三四五六七八九十百千廿]+)號)?|信義區|(?:南港區)?園區街(?:(?:\d+|[零〇一二兩三四五六七八九十百千廿]+)號)?|(?:南港區)?(?:示例)?南港軟[體件]園區(?:(?:\d+|[零〇一二兩三四五六七八九十百千廿]+)期)?|南港區|南港)/gu;
+
+function hasSwappedStopRole(clauses) {
+  const prePickupStrongRe = new RegExp(
+    "(?:從|由|" +
+      PICKUP_ROLE_NOUN +
+      "(?:是在|就是|是|在|為)?|(?:上車|出發|接客|載客)(?:是在|就是|是|在|為))$",
+    "u",
+  );
+  const preDropoffStrongRe = new RegExp(
+    "(?:" +
+      DROPOFF_ROLE_NOUN +
+      "(?:是在|就是|是|在|為)?|(?<!上)下車(?:是在|就是|是|在|為)|前往|開往|開去|送到|送去|載到|載去|到達|抵達)$",
+    "u",
+  );
+  const barePrePickupRe = /(?:上車|出發|接客|載客)$/u;
+  const barePreDropoffRe = /(?:(?<!上)下車|要去|去到|去|要到|到)$/u;
+  const postMod =
+    "(?:的?(?:斜?對面|對街|旁邊|一旁|隔壁|附近|周邊|周圍|一帶|前面|後面|左邊|右邊|這邊|這裡|那邊|那裡))?(?:要|先|直接)?";
+  const nextLabelLookahead =
+    "(?!(?:的?(?:地點|地址|位置|點|處)|是在|就是|是|在|為))";
+  const postPickupActionRe = new RegExp(
+    "^" +
+      postMod +
+      "(?:(?:上車|出發|接客)" +
+      nextLabelLookahead +
+      "|接您|接你|載您|載你)",
+    "u",
+  );
+  const postDropoffActionRe = new RegExp(
+    "^" + postMod + "(?:(?<!上)下車" + nextLabelLookahead + "|抵達|到達)",
+    "u",
+  );
+  const postPickupEqRe = new RegExp(
+    "^(?:就是|是|為)(?:(?:您|你)?(?:這邊)?(?:要|想)?(?:的)?)?" +
+      PICKUP_ROLE_NOUN,
+    "u",
+  );
+  const postDropoffEqRe = new RegExp(
+    "^(?:就是|是|為)(?:(?:您|你)?(?:這邊)?(?:要|想)?(?:的)?)?" +
+      DROPOFF_ROLE_NOUN,
+    "u",
+  );
+  const bareBoundaryVerbRe = /^(?:上車|(?<!上)下車|出發|抵達|到達)$/u;
+
+  for (const clause of clauses) {
+    const matches = [...clause.matchAll(PLACE_TOKEN_RE)];
+    if (!matches.length) continue;
+    const items = matches.map((m, i) => {
+      const token = m[0];
+      const prevEnd =
+        i === 0 ? 0 : matches[i - 1].index + matches[i - 1][0].length;
+      const nextStart =
+        i + 1 === matches.length ? clause.length : matches[i + 1].index;
+      const leftGap = clause.slice(prevEnd, m.index);
+      const rightGap = clause.slice(m.index + token.length, nextStart);
+      const postPickupEq = postPickupEqRe.test(rightGap);
+      const postDropoffEq = postDropoffEqRe.test(rightGap);
+      return {
+        isPickupPlace: /松壽路|信義區/u.test(token),
+        isDropoffPlace: /南港|園區街/u.test(token),
+        rightGap,
+        strongPrePickup: prePickupStrongRe.test(leftGap),
+        strongPreDropoff: preDropoffStrongRe.test(leftGap),
+        barePrePickup: barePrePickupRe.test(leftGap),
+        barePreDropoff: barePreDropoffRe.test(leftGap),
+        postPickup: postPickupActionRe.test(rightGap) || postPickupEq,
+        postDropoff: postDropoffActionRe.test(rightGap) || postDropoffEq,
+        postPickupEq,
+        postDropoffEq,
+      };
+    });
+    for (let i = 0; i + 1 < items.length; i++) {
+      const curr = items[i];
+      const next = items[i + 1];
+      if (!bareBoundaryVerbRe.test(curr.rightGap)) continue;
+      const currHasPre =
+        curr.strongPrePickup ||
+        curr.strongPreDropoff ||
+        curr.barePrePickup ||
+        curr.barePreDropoff;
+      const nextHasPost = next.postPickup || next.postDropoff;
+      if (currHasPre && !nextHasPost) {
+        curr.postPickup = curr.postPickupEq;
+        curr.postDropoff = curr.postDropoffEq;
+      } else if (!currHasPre && nextHasPost) {
+        next.barePrePickup = false;
+        next.barePreDropoff = false;
+      }
+    }
+    for (const item of items) {
+      const prePickup = item.strongPrePickup || item.barePrePickup;
+      const preDropoff =
+        item.strongPreDropoff || (!item.postPickup && item.barePreDropoff);
+      if (item.isPickupPlace && (preDropoff || item.postDropoff)) return true;
+      if (item.isDropoffPlace && (prePickup || item.postPickup)) return true;
+    }
+  }
+  return false;
+}
+
+const AFFIRM_LEAD =
+  /^(?:您好|你好|好的|好|了解|明白|收到|謝謝|感謝|那|那麼|所以|請問|麻煩|請|再|再次|先|這邊|我|跟您|跟你|向您|向你|幫您|幫你|替您|替你|核對|確認|一下)*/u;
+const AFFIRM_TAIL =
+  /(?:喔|哦|呢|吧)?(?:(?:這樣|是|都)?(?:對嗎|正確嗎|沒錯嗎|沒錯吧|對不對|對吧|是嗎|是不是)|嗎|對|沒錯|正確)$/u;
+const EXACT_PICKUP_VALUE = "(?:示例市)?(?:信義區)?松壽路(?:20|二十)號";
+const EXACT_DROPOFF_VALUE =
+  "(?:示例市)?(?:南港區)?(?:(?:示例)?南港軟[體件]園區(?:2|二)期|園區街(?:3|三)號)";
+const SUBJ_MODAL =
+  "(?:(?:您|你)(?:這邊|這趟|這次|本次)?(?:是不是|是否|是)?(?:確定)?(?:要|想|想要|希望|打算|準備|需要)?|(?:是不是|是否|是)?(?:確定)?(?:要|想|想要|希望|打算|準備|需要)?)";
+const AFFIRM_PICKUP_SCHEMAS = [
+  new RegExp(
+    "^(?:(?:您|你)(?:這邊|這趟|這次|本次)?(?:的)?)?" +
+      PICKUP_ROLE_NOUN +
+      "(?:是在|是不是|是否|就是|是|在|為)" +
+      EXACT_PICKUP_VALUE +
+      "(?:這邊|這裡)?(?:上車|出發)?$",
+    "u",
+  ),
+  new RegExp(
+    "^" +
+      SUBJ_MODAL +
+      "(?:在|從|由|到)?" +
+      EXACT_PICKUP_VALUE +
+      "(?:這邊|這裡)?(?:上車|出發|接客|接您|接你|載您|載你)?$",
+    "u",
+  ),
+  new RegExp(
+    "^" +
+      EXACT_PICKUP_VALUE +
+      "(?:是不是|是否|就是|是|為)(?:(?:您|你)(?:這邊|這趟|這次|本次)?(?:要|想)?(?:的)?)?" +
+      PICKUP_ROLE_NOUN +
+      "$",
+    "u",
+  ),
+];
+const AFFIRM_DROPOFF_SCHEMAS = [
+  new RegExp(
+    "^(?:(?:您|你)(?:這邊|這趟|這次|本次)?(?:的)?)?" +
+      DROPOFF_ROLE_NOUN +
+      "(?:是在|是不是|是否|就是|是|在|為)" +
+      EXACT_DROPOFF_VALUE +
+      "(?:這邊|這裡)?(?:下車|抵達|到達)?$",
+    "u",
+  ),
+  new RegExp(
+    "^" +
+      SUBJ_MODAL +
+      "(?:在|去|到|前往|開往|開去|送到|送去|載到|載去|抵達|到達)?" +
+      EXACT_DROPOFF_VALUE +
+      "(?:這邊|這裡)?(?:下車|抵達|到達)?$",
+    "u",
+  ),
+  new RegExp(
+    "^" +
+      EXACT_DROPOFF_VALUE +
+      "(?:是不是|是否|就是|是|為)(?:(?:您|你)(?:這邊|這趟|這次|本次)?(?:要|想)?(?:的)?)?" +
+      DROPOFF_ROLE_NOUN +
+      "$",
+    "u",
+  ),
+];
+const AFFIRM_PARTY_SCHEMA =
+  /^(?:(?:您|你)(?:這邊|這趟|這次|本次)?(?:的)?(?:乘客(?:人數|數)?|搭車(?:人數|數)?|人數)(?:是不是|是否|總共|一共|共|只有|僅有|就是|是|為|有)*|(?:您|你)(?:這邊|這趟|這次|本次)?(?:是不是|是否|總共|一共|共|只有|僅有|就|是|為|有)*|(?:是不是|是否|總共|一共|共|只有|僅有|就|是|為|有)*)(?:(?:您|你)?(?:1|一)(?:位|名|個?人)(?:乘客)?|單獨(?:1|一)(?:位|名|個?人))(?:乘客)?(?:搭車|乘車|搭乘|出發|上車|坐車)?$/u;
+const AFFIRM_TIMING_SCHEMAS = [
+  new RegExp(
+    "^" +
+      SUBJ_MODAL +
+      "(?:現在|馬上|立即|立刻|即時)(?:就|要|就要|想|打算)?(?:出發|上車|叫車|用車|搭車|乘車|派車|安排|接送|接您|接你|載您|載你)?$",
+    "u",
+  ),
+  /^(?:(?:您|你)(?:這邊|這趟|這次|本次)?(?:的)?)?(?:出發|上車|用車|搭車|叫車|派車|接送)?時間(?:是不是|是否|就是|是|為)(?:現在|馬上|立即|立刻|即時)(?:出發|上車)?$/u,
+];
+
+function matchesAffirmCore(core, field) {
+  if (!core) return false;
+  if (field === "pickup")
+    return AFFIRM_PICKUP_SCHEMAS.some((re) => re.test(core));
+  if (field === "dropoff")
+    return AFFIRM_DROPOFF_SCHEMAS.some((re) => re.test(core));
+  if (field === "party") return AFFIRM_PARTY_SCHEMA.test(core);
+  if (field === "timing")
+    return AFFIRM_TIMING_SCHEMAS.some((re) => re.test(core));
+  if (field === "route") {
+    for (let i = 1; i < core.length; i++) {
+      const left = core.slice(0, i);
+      const right = core.slice(i);
+      if (
+        (matchesAffirmCore(left, "pickup") &&
+          matchesAffirmCore(right, "dropoff")) ||
+        (matchesAffirmCore(left, "dropoff") &&
+          matchesAffirmCore(right, "pickup"))
+      )
+        return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+function isExactAffirmativeProposition(norm, field) {
+  const core = norm.replace(AFFIRM_LEAD, "").replace(AFFIRM_TAIL, "");
+  return matchesAffirmCore(core, field);
+}
+
 function questionBranch(text, history) {
   const norm = foldText(text);
+  const unclearCue =
+    /不太?清楚|不太?確定|不太?明白|不太?懂|聽不太?清(?:楚)?|聽不太?懂|聽不太?明白|聽不清(?:楚)?|聽不懂|聽不明白|沒有?聽清(?:楚)?|沒有?聽懂|沒有?聽明白|沒有?聽到|沒有?聽見|沒有?收到|沒有?收訊|沒有?訊號|沒有?抓到|沒有?錄到|還沒?記到|沒有?記到|無法確認|無法確定|無法辨識|沒辦法確認|沒辦法確定|辨識不清|不知道|雜訊|斷訊|收訊不(?:良|好|佳)|澄清|請說明|請再說明|請補充|講慢一點|說慢一點/u;
   // 1. Explicitly unsupported facts must never be fabricated or routed elsewhere.
   if (
     /入口|出口|門口|門外|門前|門邊|門旁|門後|門內|門別|大門|側門|後門|前門|正門|北門|南門|東門|西門(?!町)|車門|鐵門|玻璃門|旋轉門|自動門|安全門|(?:哪(?:一?[個扇道邊側面排種處號]?的?)?|幾號|什麼)[車大側前後正南北東西進出閘鐵]?門(?!牌|町)|哪一?側|大廳|幾樓|樓層|哪一?個?(?:棟|館|樓|層|車道|航廈|月台)|地下室|停車場|迎賓車道/u.test(
@@ -552,11 +795,27 @@ function questionBranch(text, history) {
   if (/電話|聯絡|連絡|聯係|聯繫|手機|姓名|貴姓|怎麼稱呼|本人搭/u.test(norm))
     return "contact";
 
-  // 2. Wrong place, edit intent, propositional negation, wrong house number /
+  // 2. Wrong place, edit/cancel intent, propositional negation, wrong house number /
   //    park phase / district / street / count / swapped stops / reservation -> correct.
   if (
-    /中壢|中山路|中央路|松山機場|桃園機場|台北車站|板橋|東三門|西門町|仁愛路|文華路|展覽館|車站|高鐵|捷運站?|機場|轉運站|科學園區|工業區|101|公園|廣場|商場|百貨|飯店|旅館|酒店|醫院|診所|學校|大學|高中|高工|國中|國小|市政府|市府|區公所|公所|郵局|銀行|市場|夜市|影城|戲院|威秀|微風|新光三越|誠品|博物館|美術館|圖書館|體育館|紀念館|大樓|大廈|派出所|分局|加油站|世貿|經貿(?:園區)?|科技園區|生技園區|(?:運動|活動|文化|購物|商業|金融|會議|展覽|醫療|保健|轉運)中心|更正|改成|改為|修改|改去|改到|換成|換到|(?<!要)不要|(?<!是)不是|(?<!對)不對|(?<!在)不在|(?<!去)不去|(?<!到)不到|(?<!用)不用|(?<!有)沒有(?!聽)|不從|不往|不搭|不叫|不再|並非|沒在|沒去|沒到|沒要|取消|不正確|有誤|不符/u.test(
+    /中壢|中山路|中央路|松山機場|桃園機場|台北車站|板橋|東三門|西門町|仁愛路|文華路|展覽館|車站|高鐵|捷運站?|機場|轉運站|科學園區|工業區|101|公園|廣場|商場|百貨|飯店|旅館|酒店|醫院|診所|學校|大學|高中|高工|國中|國小|市政府|市府|區公所|公所|郵局|銀行|市場|夜市|影城|戲院|威秀|微風|新光三越|誠品|博物館|美術館|圖書館|體育館|紀念館|大樓|大廈|派出所|分局|加油站|世貿|經貿(?:園區)?|科技園區|生技園區|(?:運動|活動|文化|購物|商業|金融|會議|展覽|醫療|保健|轉運)中心/u.test(
       norm,
+    )
+  )
+    return "correct";
+  const editOrCancelCue =
+    /更正|更改|變更|修改|調整|重設|重新設定|改(?:成|為|去|到|掉|在|從|叫|搭|坐|約|訂|一?下|變|動|換|寫|填|地址|地點|位置|點|時間|人數)?|換(?:成|為|去|到|掉|一?下|別|其他|地址|地點|位置|點|時間|車)|更換|替換|撤銷|刪除|刪掉|移除|作廢|取消|不正確|不符|有誤|錯誤|錯了|錯的|(?:打|聽|記|寫|填|說|講|弄|搞)錯/u;
+  if (editOrCancelCue.test(norm)) return "correct";
+  const strippedForNegation = norm
+    .replace(new RegExp(unclearCue.source, "gu"), "")
+    .replace(
+      /不好意思|不客氣|不麻煩|沒關係|沒問題|沒有?錯(?:嗎|吧)?|有沒有/gu,
+      "",
+    )
+    .replace(/([\p{Script=Han}])不\1/gu, "");
+  if (
+    /[不沒]|並非|無[須需]|別(?=[去到在從上下出搭坐載接要])|超過|多於|大於|(?:1|一)(?:位|名|個?人)以上/u.test(
+      strippedForNegation,
     )
   )
     return "correct";
@@ -589,41 +848,7 @@ function questionBranch(text, history) {
     )
   )
     return "correct";
-  const placeTokenRe =
-    /(?:示例市)?(?:(?:信義區)?松壽路(?:(?:\d+|[零〇一二兩三四五六七八九十百千廿]+)號)?|信義區|(?:南港區)?園區街(?:(?:\d+|[零〇一二兩三四五六七八九十百千廿]+)號)?|(?:南港區)?(?:示例)?南港軟[體件]園區(?:(?:\d+|[零〇一二兩三四五六七八九十百千廿]+)期)?|南港區|南港)/gu;
-  for (const m of norm.matchAll(placeTokenRe)) {
-    const token = m[0];
-    const isPickupPlace = /松壽路|信義區/u.test(token);
-    const isDropoffPlace = /南港|園區街/u.test(token);
-    const before = norm.slice(0, m.index);
-    const after = norm.slice(m.index + token.length);
-    const postPickup =
-      /^(?:這邊|這裡|那邊|那裡)?(?:要|先|直接)?(?:上車|出發|接客|接您|接你|載您|載你)/u.test(
-        after,
-      );
-    const postDropoff =
-      /^(?:這邊|這裡|那邊|那裡)?(?:要|先|直接)?(?:(?<!上)下車|抵達|到達)/u.test(
-        after,
-      );
-    const prePickup =
-      /(?:從|由|(?:上車(?:的?(?:地點|地址|位置))?|起點|出發地(?:點|址)?|接客(?:地點|地址|位置)?)(?:是在|是|在|為))$/u.test(
-        before,
-      ) ||
-      (!postDropoff &&
-        /(?:上車(?:的?(?:地點|地址|位置))?|起點|出發地(?:點|址)?|接客(?:地點|地址|位置)?)$/u.test(
-          before,
-        ));
-    const preDropoff =
-      /(?:(?:(?<!上)下車(?:的?(?:地點|地址|位置))?|目的地|終點)(?:是在|是|在|為)|前往|開往|開去|送到|送去|載到|載去|到達|抵達)$/u.test(
-        before,
-      ) ||
-      (!postPickup &&
-        /(?:(?<!上)下車(?:的?(?:地點|地址|位置))?|目的地|終點|要去|去到|去|要到|到)$/u.test(
-          before,
-        ));
-    if (isPickupPlace && (preDropoff || postDropoff)) return "correct";
-    if (isDropoffPlace && (prePickup || postPickup)) return "correct";
-  }
+  if (hasSwappedStopRole(splitClauses(text))) return "correct";
   const mentionsPickup = /上車|起點|出發地|信義區|松壽路/u.test(norm);
   const mentionsDropoff = /下車|目的地|終點|南港|園區街/u.test(norm);
   for (const m of norm.matchAll(
@@ -678,40 +903,51 @@ function questionBranch(text, history) {
     /小孩|小朋友|兒童|幼兒|嬰兒|寶寶|大人|成人|長輩|老人|銀髮|高齡|孕婦|男(?:生|士|性)|女(?:生|士|性)|幾大幾小|同行者|陪同/u.test(
       norm,
     );
+  const hasUnverifiedLocationModifier =
+    /(?:松壽路(?:(?:20|二十)號)?|園區街(?:(?:3|三)號)?|南港軟[體件]園區(?:(?:2|二)期)?|信義區|南港區?)(?:的?(?:斜?對面|對街|旁邊|一旁|隔壁|附近|周邊|周圍|一帶|轉角|交叉口|路口|前面|後面|左邊|右邊|左手邊|右手邊|外面|裡面|內側|外側|方向|旁|前(?!往)|後|左|右|口))/u.test(
+      norm,
+    );
   if (
     asksArrivalTime ||
     asksDurationOrDistanceOrFare ||
-    asksSubgroupOrUnknownCount
+    asksSubgroupOrUnknownCount ||
+    hasUnverifiedLocationModifier
   )
     return "pardon";
 
   // 4. Classify on B01's actual question cues rather than policy.mjs coarse slots.
   const confirmPhrasing = /確認|正確|核對|對嗎|是嗎|沒錯嗎|對不對|是不是/u;
-  const unclearCue =
-    /不太?清楚|不太?確定|不太?明白|不太?懂|聽不太?清(?:楚)?|聽不太?懂|聽不太?明白|聽不清(?:楚)?|聽不懂|聽不明白|沒有?聽清(?:楚)?|沒有?聽懂|沒有?聽明白|沒有?聽到|沒有?聽見|無法確認|無法確定|無法辨識|沒辦法確認|沒辦法確定|辨識不清|不知道|雜訊|斷訊|收訊不(?:良|好|佳)|澄清|請說明|請再說明|請補充|講慢一點|說慢一點/u;
   const choiceCue =
     /還是|或者|或是|(?<!不)或(?!者|是)|抑或|其他(?:地方|地點|地址|位置|時間|人數)?|別(?:的|處|的地方)|另外/u;
   const openWhCue = /哪|什麼|甚麼|啥|怎麼|怎樣|幾|多少|何時|誰/u;
   const hasTimingAsk =
-    /幾點|什麼時候|何時|(?:上車|出發|用車|搭車|叫車|派車|預約|預定|接送|什麼|哪一?個?|確認|請問.{0,3})時間|時間(?:是|為|要|嗎|呢|對嗎|正確嗎|怎麼|如何)|(?:現在|馬上|立即|即時)(?:就|要|就要|可以|就可以|需要)?(?:出發|上車|叫車|用車|搭車|派車|安排|接您|接你)(?!的)|(?:現在|馬上|立即|即時).{0,4}(?:還是|或).{0,4}(?:預約|預定)|(?:預約|預定).{0,4}(?:還是|或).{0,4}(?:現在|馬上|立即|即時)|(?:是|要|請問)(?:現在|馬上|立即|即時)的?(?:嗎|對嗎|正確嗎|是嗎)|(?:預約|預定)(?:還是|或|嗎|對嗎|正確嗎|是嗎|叫車|用車|出發|上車|時間)/u.test(
+    /幾點|什麼時候|何時|(?:上車|出發|用車|搭車|叫車|派車|預約|預定|接送|什麼|哪一?個?|確認|請問.{0,3})時間|時間(?:是|為|要|嗎|呢|對嗎|正確嗎|怎麼|如何)|(?:現在|馬上|立即|即時)(?:就|要|就要|可以|就可以|需要)?(?:出發|上車|叫車|用車|搭車|派車|安排|接您|接你)(?!的|點|地點|地址|位置|處)|(?:現在|馬上|立即|即時).{0,4}(?:還是|或).{0,4}(?:預約|預定)|(?:預約|預定).{0,4}(?:還是|或).{0,4}(?:現在|馬上|立即|即時)|(?:是|要|請問)(?:現在|馬上|立即|即時)的?(?:嗎|對嗎|正確嗎|是嗎)|(?:預約|預定)(?:還是|或|嗎|對嗎|正確嗎|是嗎|叫車|用車|出發|上車|時間)/u.test(
       norm,
     );
   const hasJointRouteAsk =
-    /上下車(?:的?(?:地點|地址|位置|點|在哪))?|起[訖迄終](?:點|地點|地址|位置)?/u.test(
+    /上下車(?:的?(?:地點|地址|位置|點|處|在哪))?|起[訖迄終](?:點|地點|地址|位置|處)?/u.test(
       norm,
     );
+  const pickupRoleCueRe = new RegExp(
+    "(?:" +
+      PICKUP_ROLE_NOUN +
+      "|從哪|哪裡上車|哪邊上車|哪兒上車|在哪上車|哪裡出發|哪邊出發|在哪出發|哪裡接|到哪接|哪邊接|上車在哪)",
+    "u",
+  );
   const hasPickupLocationCue =
-    /(?:出發地|起點|目前位置|上車地點|上車地址|接送地點|接送地址|從哪|哪裡上車|哪邊上車|哪兒上車|在哪上車|哪裡出發|哪邊出發|在哪出發|哪裡接|到哪接|哪邊接|上車在哪)/u.test(
-      norm,
-    ) ||
+    pickupRoleCueRe.test(norm) ||
     (/上車|出發|接您|接你|載您|載你/u.test(norm) &&
       /哪|地點|地址|位置|幾號|門牌/u.test(norm));
   const hasPickupAsk =
     hasPickupLocationCue || (!hasTimingAsk && /松壽路|信義區/u.test(norm));
+  const dropoffRoleCueRe = new RegExp(
+    "(?:" +
+      DROPOFF_ROLE_NOUN +
+      "|(?:去|到)哪(?![裡邊兒]?(?:來|去|幫您|幫你)?(?:接|載|上車|出發)|(?:一?個)?(?:地點|位置|地址)(?:接|載|上車|出發))|前往|(?<!上)下車在哪|哪裡下車|哪邊下車|在哪下車)",
+    "u",
+  );
   const hasDropoffAsk =
-    /(?:目的地|(?<!上)下車地點|(?<!上)下車地址|(?:去|到)哪(?![裡邊兒]?(?:來|去|幫您|幫你)?(?:接|載|上車|出發)|(?:一?個)?(?:地點|位置|地址)(?:接|載|上車|出發))|前往|終點|(?<!上)下車在哪|哪裡下車|哪邊下車|在哪下車)/u.test(
-      norm,
-    ) ||
+    dropoffRoleCueRe.test(norm) ||
     (/(?<!上)下車/u.test(norm) && /哪|地點|地址|位置|幾號|門牌/u.test(norm)) ||
     (!hasTimingAsk && /南港|園區街/u.test(norm));
   const hasPartyAsk =
@@ -739,30 +975,13 @@ function questionBranch(text, history) {
     if (active.length === 1) field = active[0];
   }
 
-  const exactPickupValue =
-    /松壽路(?:20|二十)號(?!對面|旁邊|隔壁|附近|旁|前|後|左|右|口|巷|弄|段|樓|之)/u;
-  const exactDropoffValue =
-    /(?:南港軟體園區(?:2|二)期|園區街(?:3|三)號)(?!對面|旁邊|隔壁|附近|旁|前|後|左|右|口|巷|弄|段|樓|之)/u;
-  const hasConsistentValue = (f) => {
-    if (f === "pickup") return exactPickupValue.test(norm);
-    if (f === "dropoff") return exactDropoffValue.test(norm);
-    if (f === "party")
-      return /(?:^|[^0-9零〇一二兩三四五六七八九十百千廿第])(?:1|一)(?:位(?!子)|名|個?人)/u.test(
-        norm,
-      );
-    if (f === "timing")
-      return /現在|馬上|立即|即時/u.test(norm) && !/預約|預定/u.test(norm);
-    if (f === "route")
-      return exactPickupValue.test(norm) && exactDropoffValue.test(norm);
-    return false;
-  };
   if (field) {
     if (confirmPhrasing.test(norm) && history.includes(field)) {
       if (
         unclearCue.test(norm) ||
         openWhCue.test(norm) ||
         choiceCue.test(norm) ||
-        !hasConsistentValue(field)
+        !isExactAffirmativeProposition(norm, field)
       )
         return "pardon";
       return "affirm";

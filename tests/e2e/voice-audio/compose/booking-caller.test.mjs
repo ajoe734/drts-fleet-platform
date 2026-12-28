@@ -747,6 +747,100 @@ test("place-action swapped stops, wrong landmarks, choice prompts, and unclear c
   }
 });
 
+test("stop-point roles, joint route clause pairing, general negation/edit contradictions, and whole-sentence affirm guards", async (t) => {
+  for (const [firstQuestion, followUp, expected] of [
+    // Exact 38-case Codex2 §0.7 probe on 7330670932
+    ["", "上車點是南港軟體園區二期對嗎", "correct"],
+    ["", "下車點是松壽路二十號對嗎", "correct"],
+    ["請問目的地", "上車點是南港軟體園區二期對嗎", "correct"],
+    ["請問上車地址", "下車點是松壽路二十號對嗎", "correct"],
+    ["", "請問您的上車點", "pickup"],
+    ["", "請問您的下車點", "dropoff"],
+    ["", "上車地點是松壽路二十號，下車地點是南港軟體園區二期，對嗎", "route"],
+    ["", "上車松壽路20號，下車園區街3號，對嗎", "route"],
+    [
+      "",
+      "上車示例市信義區松壽路20號，下車示例市南港區園區街3號，對嗎",
+      "route",
+    ],
+    ["", "下車地點是南港軟體園區二期，上車地點是松壽路二十號，對嗎", "route"],
+    ["請問幾位乘客", "請確認乘客不只一位，對嗎", "correct"],
+    ["請問幾點出發", "您不想現在出發，對嗎", "correct"],
+    ["請問目的地", "您不想去南港軟體園區二期，對嗎", "correct"],
+    ["請問上車地址", "您不想在松壽路二十號上車，對嗎", "correct"],
+    ["請問上車地址", "您要在松壽路二十號的對面上車，對嗎", "pardon"],
+    ["請問目的地", "您要在南港軟體園區二期的對面下車，對嗎", "pardon"],
+    ["請問上車地址", "請確認，松壽路二十號是您要改掉的上車地址嗎", "correct"],
+    ["", "請確認乘客不只一位，對嗎", "correct"],
+    ["", "您不想現在出發，對嗎", "correct"],
+    ["", "您不想去南港軟體園區二期，對嗎", "correct"],
+    ["", "您不想在松壽路二十號上車，對嗎", "correct"],
+    ["", "上車點是松壽路二十號對嗎", "pickup"],
+    ["", "下車點是南港軟體園區二期對嗎", "dropoff"],
+    ["", "請問您的上下車點", "route"],
+    ["", "上車地點是南港軟體園區二期對嗎", "correct"],
+    ["", "下車地點是松壽路二十號對嗎", "correct"],
+    ["", "上車地點是南港軟體園區二期，下車地點是松壽路二十號，對嗎", "correct"],
+    ["", "在松壽路二十號上車，南港軟體園區二期下車對嗎", "route"],
+    ["", "您要在南港軟體園區二期上車對嗎", "correct"],
+    ["", "您要在松壽路二十號下車對嗎", "correct"],
+    ["請問幾位乘客", "請確認，只有一位乘客，對嗎", "affirm"],
+    ["請問幾點出發", "您想現在出發，對嗎", "affirm"],
+    ["請問目的地", "您想去南港軟體園區二期，對嗎", "affirm"],
+    ["請問上車地址", "您想在松壽路二十號上車，對嗎", "affirm"],
+    ["請問幾位乘客", "請確認乘客人數是幾位", "pardon"],
+    ["請問目的地", "您不要去南港軟體園區二期，對嗎", "correct"],
+    ["請問上車地址", "您要在松壽路二十號對面上車，對嗎", "pardon"],
+    ["請問上車地址", "上車地點改成松壽路二十號，對嗎", "correct"],
+    // Unpunctuated joint route positives and swaps
+    ["", "上車松壽路20號下車園區街3號對嗎", "route"],
+    ["", "上車地點是松壽路二十號下車地點是南港軟體園區二期對嗎", "route"],
+    ["", "在松壽路二十號上車南港軟體園區二期下車對嗎", "route"],
+    ["", "上車南港軟體園區二期下車松壽路20號對嗎", "correct"],
+    ["", "在南港軟體園區二期上車松壽路二十號下車對嗎", "correct"],
+    // Inverted equative swaps and positive
+    ["", "松壽路二十號是您的下車點嗎", "correct"],
+    ["", "南港軟體園區二期是您的上車點嗎", "correct"],
+    ["請問上車地址", "請確認，松壽路二十號是您的上車地址嗎", "affirm"],
+    // Simplified Chinese equivalents
+    ["", "上车点是南港软件园区二期对吗", "correct"],
+    ["", "下车点是松寿路二十号对吗", "correct"],
+    ["請問幾位乘客", "请确认乘客不只一位，对吗", "correct"],
+    ["請問幾點出發", "您不想现在出发，对吗", "correct"],
+    ["請問上車地址", "您要在松寿路二十号的对面上车，对吗", "pardon"],
+    ["請問上車地址", "请确认，松寿路二十号是您要改掉的上车地址吗", "correct"],
+    // Whole-sentence affirm rejection of unverified modifiers/hedges
+    ["請問上車地址", "請確認，您要在松壽路二十號斜對面上車對嗎", "pardon"],
+    ["請問幾位乘客", "請確認，大概是一位乘客對嗎", "pardon"],
+    ["", "您要在松壽路二十號的對面上車，對嗎", "pardon"],
+    // Quantifier/negation contradictions and A-not-A positive
+    ["", "超過一位乘客對嗎", "correct"],
+    ["", "乘客一位以上對嗎", "correct"],
+    ["", "您沒打算現在出發對嗎", "correct"],
+    ["", "請確認您是不是不要去南港對嗎", "correct"],
+    ["請問幾位乘客", "請確認是不是只有一位乘客", "affirm"],
+  ]) {
+    const s = await open(t, false);
+    if (firstQuestion) {
+      s.heard = firstQuestion;
+      const prev = await s.reply();
+      assert.equal(prev.status, "would_play", firstQuestion);
+      s.receive(false, wav, prev.transcoded_sha256);
+    }
+    s.heard = followUp;
+    const row = await s.reply();
+    const media = auxRow(expected).media;
+    assert.deepEqual(
+      [row.branch, row.status, row.transcoded_sha256],
+      [expected, media ? "would_play" : "blocked", media?.transcoded_sha256],
+      firstQuestion + "|" + followUp,
+    );
+    if (!media) assert.equal(row.reason, "missing_branch_audio", followUp);
+    assert.notEqual(row.transcoded_sha256, confirm.sha256, followUp);
+    assert.notEqual(row.transcoded_sha256, request.sha256, followUp);
+  }
+});
+
 test("explicit refusal, correction, unclear or affirm intent cannot select B01 consent", async (t) => {
   for (const answer of [
     "reject",
