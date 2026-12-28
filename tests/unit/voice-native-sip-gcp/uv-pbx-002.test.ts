@@ -19556,9 +19556,14 @@ describe("paired carrier media start phase", () => {
       ).flatMap((endType) =>
         (["start_only", "response_only", "attached"] as const).flatMap(
           (stage) =>
-            (
-              ["reused", "reused_unreadable", "caller_still_there"] as const
-            ).map((pbxSays) => ({ paired, endType, stage, pbxSays })),
+            (["reused", "reused_unreadable", "caller_still_there"] as const)
+              // PBX no longer has a caller it destroyed.
+              .filter(
+                (pbxSays) =>
+                  pbxSays !== "caller_still_there" ||
+                  endType !== "ChannelDestroyed",
+              )
+              .map((pbxSays) => ({ paired, endType, stage, pbxSays })),
         ),
       ),
     ),
