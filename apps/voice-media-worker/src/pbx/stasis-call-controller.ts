@@ -3253,24 +3253,13 @@ export class StasisCallController extends EventEmitter {
   }
 
   /** Every channel known under this id outside `call`: those of live calls,
-   * and those of ended calls whose cleanup may still be waiting for PBX. */
+   * and those being hung up, which PBX may still hold. */
   private otherExternalMedia(
     media: ExternalMediaRef,
     call: CallState,
   ): ExternalMediaRef[] {
     const { channelId } = media;
     const others: ExternalMediaRef[] = this.liveExternalMedia(channelId, call);
-    for (const ended of [...this.tearingDownByChannel.values()].flatMap(
-      (calls) => [...calls],
-    )) {
-      if (ended !== call && ended.externalMediaChannelId === channelId) {
-        others.push({
-          channelId,
-          channel: ended.externalMediaIdentity,
-          asteriskId: ended.asteriskId,
-        });
-      }
-    }
     const now = Date.now();
     for (const release of this.externalMediaReleases.values()) {
       if (release.channelId === channelId && release.expiresAt > now) {
