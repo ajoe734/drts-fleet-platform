@@ -34,8 +34,11 @@ from common import (
 )
 from github_command_parser import GitHubCommand, parse_command
 from github_job_reconciliation import (
+    _is_positive_int,
+    _merge_repo_identity,
     _parse_iso_utc,
     _validate_attempt_jobs_payload,
+    _validate_run_identity,
     _validate_run_timestamps,
     reconcile_contradictory_action_checks,
 )
@@ -3208,6 +3211,55 @@ def _verified_ready_event(log: str, expected: dict[str, str]) -> _ReadyEvent | N
     return _ReadyEvent(ready_at, test_merge_sha)
 
 
+def _unverified_merged_workflows(
+    repo: str, observation: dict[str, Any], selected: dict[str, dict[str, Any]],
+) -> set[str]:
+    """Check the selected Actions runs before reading either attempt's jobs."""
+    invalid: set[str] = set()
+    repo_identity: dict[str, Any] = {}
+    shared: dict[str, Any] = {}
+    distinct: set[tuple[str, Any]] = set()
+    for wf, run in selected.items():
+        if (
+            not all(_is_positive_int(run.get(key)) for key in ("id", "run_attempt", "workflow_id"))
+            or run.get("html_url") != f"https://github.com/{repo}/actions/runs/{run['id']}"
+        ):
+            invalid.add(wf)
+            continue
+        error, meta = _validate_run_identity(
+            run, repo_slug=repo, head_sha=observation["headRefOid"], head_branch=observation["headRefName"],
+            pr_number=observation["number"], run_id=run["id"], run_attempt=run["run_attempt"],
+            workflow_id=run["workflow_id"], require_html_url=True,
+        )
+        if error:
+            invalid.add(wf)
+            continue
+
+        # The two workflow files have separate runs and check suites, but
+        # must describe the same repository, head commit and pull request.
+        if not _merge_repo_identity(repo_identity, meta["repo_identity"]):
+            return set(selected)
+        for key in ("workflow_id", "node_id", "check_suite_id", "check_suite_node_id"):
+            value = run["workflow_id"] if key == "workflow_id" else meta[key]
+            if value is not None:
+                if (key, value) in distinct:
+                    return set(selected)
+                distinct.add((key, value))
+        pr = next((p for p in run["pull_requests"] if p["number"] == observation["number"]), {})
+        for key, value in (
+            ("tree", meta["head_commit_tree_id"]), ("pr_id", pr.get("id")),
+            ("pr_node", pr.get("node_id")), ("base_sha", pr.get("base", {}).get("sha")),
+        ):
+            if value is None:
+                continue
+            if key != "pr_id" and (not isinstance(value, str) or not value.strip()):
+                invalid.add(wf)
+                continue
+            if shared.setdefault(key, value) != value:
+                return set(selected)
+    return invalid
+
+
 def _merged_run_pr_checks(
     repo: str, observation: dict[str, Any], run: dict[str, Any], gate: str | None,
     checks: dict[str, dict[str, Any]],
@@ -3218,10 +3270,7 @@ def _merged_run_pr_checks(
     merged = _parse_iso_utc(observation.get("mergedAt"))
     run_url = f"https://github.com/{repo}/actions/runs/{rid}"
     if (
-        type(rid) is not int or rid < 1 or type(attempt) is not int or attempt < 1
-        or run.get("html_url") != run_url
-        or type(run.get("workflow_id")) is not int or run["workflow_id"] < 1
-        or error or not created or not finished or not merged or finished > merged
+        error or not created or not finished or not merged or finished > merged
         or not checks or (gate and gate not in checks)
     ):
         return {}, None
@@ -3343,8 +3392,10 @@ def _missing_mandatory_dev_checks(
 
     # If either PR link disappeared, both workflows must prove the ready event.
     # With both links intact, only the attempt job lists are needed after merge.
-    if merged and len(selected) != len(DEV_CI_WORKFLOWS):
-        return [name for name, (wf, _) in MANDATORY_DEV_CHECK_WORKFLOWS.items() if wf not in selected]
+    if merged:
+        invalid = _unverified_merged_workflows(merged_pr_repo, observation, selected)
+        if invalid or len(selected) != len(DEV_CI_WORKFLOWS):
+            return [name for name, (wf, _) in MANDATORY_DEV_CHECK_WORKFLOWS.items() if wf not in selected or wf in invalid]
     recover_links = any(not run["pull_requests"] for run in selected.values())
     ready_events: set[_ReadyEvent] = set()
     satisfied: set[str] = set()
