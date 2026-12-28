@@ -11594,6 +11594,68 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
             }]
         return obs, runs, replies
 
+    def test_merged_pr_rejects_conflicting_snapshots_of_a_required_job_or_used_gate(self) -> None:
+        # The attempt lists are already fixed. Only the PR rollup contains a
+        # second claim on this job, possibly hidden by time or name selection.
+        early = "2026-12-26T17:09:59Z"
+        conflicts = (
+            ((), "Commit trailers", {"completedAt": "2026-12-26T17:55:00Z"}),
+            ((0,), "Runtime mirror guard", {"startedAt": early, "conclusion": "FAILURE"}),
+            ((1,), "Smoke acceptance", {"name": "Smoke acceptance (draft fast check)"}),
+            ((0, 1), "ci-integ", {"workflowName": "Other workflow"}),
+            ((0, 1), "Commit trailers", {"startedAt": early}),
+            ((0,), "ci-integ", {"name": "ci-integ (draft checkpoint)"}),
+            ((), "ci-integ", {"completedAt": None}),
+            ((1,), "Commit trailers", {"__typename": "StatusContext"}),
+            ((0, 1), "Smoke acceptance", {"state": "FAILURE"}),
+            ((0,), "Change scope", {"completedAt": "2026-12-26T17:11:01Z"}),
+            ((1,), "candidate", {"startedAt": early, "conclusion": "FAILURE"}),
+            ((), "Change scope", {"name": "other job"}),
+            ((), "candidate", {"workflowName": "CI"}),
+            ((), "candidate", {"startedAt": early, "status": "IN_PROGRESS", "conclusion": None}),
+            ((1,), "Change scope", {"startedAt": early, "conclusion": "SKIPPED"}),
+        )
+        for (linked, name, change), first in itertools.product(conflicts, (True, False)):
+            with self.subTest(linked=linked, name=name, change=change, first=first):
+                obs, runs, replies = self._approved_merged_inputs(linked=linked)
+                rows = obs["statusCheckRollup"]
+                row = next(check for check in rows if check["name"] == name)
+                rows.insert(0 if first else len(rows), dict(row, **change))
+                self._assert_merged_receipt(obs, runs, replies, accepted=False)
+
+    def test_merged_pr_rejects_a_second_owner_of_the_same_rollup_job_id(self) -> None:
+        for name, other, first in itertools.product(("Commit trailers", "Change scope"), (
+            "https://github.com/other/repo/actions/runs/9201",
+            "https://github.com/example/repo/actions/runs/9202",
+        ), (True, False)):
+            with self.subTest(name=name, other=other, first=first):
+                obs, runs, replies = self._approved_merged_inputs()
+                rows = obs["statusCheckRollup"]
+                row = next(check for check in rows if check["name"] == name)
+                url = row["detailsUrl"].replace(runs[0]["html_url"], other)
+                rows.insert(0 if first else len(rows), dict(row, detailsUrl=url, name="other job"))
+                self._assert_merged_receipt(obs, runs, replies, accepted=False)
+
+    def test_merged_pr_accepts_consistent_snapshots_and_distinct_jobs_on_retry(self) -> None:
+        for linked, first in itertools.product(((), (0,), (1,), (0, 1)), (True, False)):
+            with self.subTest(linked=linked, first=first):
+                obs, runs, replies = self._approved_merged_inputs(linked=linked, ci_attempt=2)
+                rows = obs["statusCheckRollup"]
+                # A failed job in the previous attempt has the same name and
+                # run, but its job ID is distinct from the successful retry.
+                runs[0]["created_at"] = "2026-12-26T17:09:58Z"
+                runs[0]["run_started_at"] = "2026-12-26T17:10:00Z"
+                previous = dict(rows[0], detailsUrl=f"{runs[0]['html_url']}/job/1001", conclusion="FAILURE",
+                                startedAt="2026-12-26T17:09:58Z", completedAt="2026-12-26T17:09:59Z")
+                duplicates = [dict(row) for row in rows]
+                duplicates[0]["startedAt"] = "2026-12-26T17:10:00.000+00:00"
+                if len(linked) == 2:
+                    # Neither gate supplies evidence when both PR links survive.
+                    duplicates[-1]["completedAt"] = "2026-12-26T17:11:01Z"
+                extra = [previous, *duplicates]
+                obs["statusCheckRollup"] = extra + rows if first else rows + extra
+                self._assert_merged_receipt(obs, runs, replies, accepted=True)
+
     def test_merged_pr_run_identity_must_agree_with_its_links_and_candidate(self) -> None:
         api = f"https://api.github.com/repos/{self.REPO}"
         conflicts = {
