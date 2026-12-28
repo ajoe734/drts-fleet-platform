@@ -9671,16 +9671,18 @@ describe("paired carrier media start phase", () => {
     };
   }
 
+  /** Real time: the notice is read from disk, however busy the machine is. */
   async function waitWithImmediate(
     predicate: () => boolean,
     label: string,
-    maxTicks = 200,
   ): Promise<void> {
-    for (let i = 0; i < maxTicks; i++) {
-      if (predicate()) return;
+    const startedAt = process.hrtime.bigint();
+    while (!predicate()) {
+      if (process.hrtime.bigint() - startedAt > 2_000_000_000n) {
+        throw new Error(`Timed out waiting for ${label}`);
+      }
       await new Promise<void>((resolve) => setImmediate(resolve));
     }
-    throw new Error(`Timed out waiting for ${label}`);
   }
 
   it.each([
@@ -10331,18 +10333,14 @@ describe("paired carrier media start phase", () => {
         );
         const replyMarker = async (socket: FakePbxWebSocket, label: string) => {
           let markerFrame: string | undefined;
-          await waitWithImmediate(
-            () => {
-              markerFrame = socket.sent.find(
-                (frame): frame is string =>
-                  typeof frame === "string" &&
-                  frame.startsWith("STOP_MEDIA_BUFFERING "),
-              );
-              return markerFrame !== undefined;
-            },
-            label,
-            5_000,
-          );
+          await waitWithImmediate(() => {
+            markerFrame = socket.sent.find(
+              (frame): frame is string =>
+                typeof frame === "string" &&
+                frame.startsWith("STOP_MEDIA_BUFFERING "),
+            );
+            return markerFrame !== undefined;
+          }, label);
           const markerId = markerFrame!.split(" ")[1]!;
           socket.fire("message", {
             data: `MEDIA_BUFFERING_COMPLETED ${markerId}`,
@@ -10376,7 +10374,6 @@ describe("paired carrier media start phase", () => {
         await waitWithImmediate(
           () => speechWindows.length === 1,
           "leg 1 speechConsent window",
-          5_000,
         );
         expect(receiptCount.value).toBe(1);
         expect(speechWindows[0]!.signal.aborted).toBe(false);
@@ -10433,7 +10430,6 @@ describe("paired carrier media start phase", () => {
         await waitWithImmediate(
           () => speechWindows.length === 2,
           "leg 2 speechConsent window",
-          5_000,
         );
 
         const p2 = notice("session-1");
@@ -10961,18 +10957,14 @@ describe("paired carrier media start phase", () => {
       });
       const replyMarker = async (socket: FakePbxWebSocket, label: string) => {
         let markerFrame: string | undefined;
-        await waitWithImmediate(
-          () => {
-            markerFrame = socket.sent.find(
-              (frame): frame is string =>
-                typeof frame === "string" &&
-                frame.startsWith("STOP_MEDIA_BUFFERING "),
-            );
-            return markerFrame !== undefined;
-          },
-          label,
-          5_000,
-        );
+        await waitWithImmediate(() => {
+          markerFrame = socket.sent.find(
+            (frame): frame is string =>
+              typeof frame === "string" &&
+              frame.startsWith("STOP_MEDIA_BUFFERING "),
+          );
+          return markerFrame !== undefined;
+        }, label);
         const markerId = markerFrame!.split(" ")[1]!;
         socket.fire("message", {
           data: `MEDIA_BUFFERING_COMPLETED ${markerId}`,
@@ -11010,7 +11002,6 @@ describe("paired carrier media start phase", () => {
       await waitWithImmediate(
         () => speechWindows.length === 1,
         "leg 1 speechConsent window",
-        5_000,
       );
       expect(receiptCount.value).toBe(1);
       expect(speechWindows[0]!.signal.aborted).toBe(false);
@@ -11066,7 +11057,6 @@ describe("paired carrier media start phase", () => {
               (event) => event.reason === "media_setup_failed",
             ) && gateway.controller.activeCarrierCalls === 0,
           "intermediate rejected re-entry",
-          5_000,
         );
         ari.failExternalMediaCreation = false;
         ari.answerChannel = origAnswer;
@@ -11115,7 +11105,6 @@ describe("paired carrier media start phase", () => {
       await waitWithImmediate(
         () => speechWindows.length === 2,
         "final leg speechConsent window",
-        5_000,
       );
 
       const p2 = notice("session-1");
@@ -11143,7 +11132,6 @@ describe("paired carrier media start phase", () => {
       await waitWithImmediate(
         () => native.transports.length === 1,
         "final leg native bridge attach after notice timeout",
-        5_000,
       );
       expect(native.bridge.get("session-1")).toBeDefined();
       expect(noticeApi.recordPbxRecordedDisclosure).not.toHaveBeenCalled();
