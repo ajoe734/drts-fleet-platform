@@ -20,6 +20,8 @@ import {
 
 const DRIVER_LOCATION_TASK_NAME = "drts-driver-location-heartbeat";
 const LOCATION_SAMPLE_BOUNDARY_KEY = "drts.driver.locationSampleBoundary";
+// Keep both sides of a handoff small enough for a single SecureStore value.
+const RECENT_SAMPLE_LIMIT = 16;
 const HEARTBEAT_INTERVAL_MS = 15_000;
 const TRACKED_TASK_STATUSES = new Set([
   "accepted",
@@ -130,6 +132,9 @@ let inFlightApply: InFlightApply | null = null;
 let lastSettledApply: SettledApply | null = null;
 let protectedCacheClearUnregister: (() => void) | null = null;
 let sessionEpochUnsubscribe: (() => void) | null = null;
+
+type SampleKey = [timestampMs: number, coordinateTag: number];
+
 type PersistedLocationSampleBoundary = {
   lastObservedDriverId: string | null;
   lastObservedSampleTimestampMs: number | null;
@@ -139,11 +144,13 @@ type PersistedLocationSampleBoundary = {
   driverSwitchMinSampleTimestampMs: number | null;
   driverSwitchPriorSampleMaxTimestampMs: number | null;
   driverSwitchClockCorrected?: boolean;
+  observedSamples?: SampleKey[];
+  priorSamples?: SampleKey[];
 };
 
 type PreHydrationBoundaryEvent =
   | { type: "transition"; driverId: string | null; atMs: number }
-  | { type: "sample"; driverId: string; recordedAtMs: number };
+  | { type: "sample"; driverId: string; sample: SampleKey };
 
 type LocationSampleBoundaryStorage = {
   getItemAsync(key: string): Promise<string | null>;
@@ -158,6 +165,8 @@ let priorDriverLastSampleTimestampMs: number | null = null;
 let driverSwitchMinSampleTimestampMs: number | null = null;
 let driverSwitchPriorSampleMaxTimestampMs: number | null = null;
 let driverSwitchClockCorrected = false;
+let observedSamples: SampleKey[] = [];
+let priorSamples: SampleKey[] = [];
 let boundaryHydrated = false;
 let requireFreshSampleOnSignIn = false;
 let boundaryHydrationPromise: Promise<void> | null = null;
@@ -192,7 +201,41 @@ function snapshotLocationSampleBoundary(): PersistedLocationSampleBoundary {
     driverSwitchMinSampleTimestampMs,
     driverSwitchPriorSampleMaxTimestampMs,
     driverSwitchClockCorrected,
+    observedSamples,
+    priorSamples,
   };
+}
+
+// After a clock reset two different fixes can share a millisecond. Use a
+// short FNV-1a tag to break that tie without saving a second track of raw
+// coordinates. Native callbacks can report different accuracy for one fix.
+function coordinateTag(
+  point: Pick<HeartbeatLocationUpdate, "latitude" | "longitude">,
+): number {
+  const coords = `${point.latitude.toFixed(6)},${point.longitude.toFixed(6)}`;
+  let tag = 0x811c9dc5;
+  for (let i = 0; i < coords.length; i++) {
+    tag = Math.imul(tag ^ coords.charCodeAt(i), 0x01000193);
+  }
+  return tag;
+}
+
+function validSampleKeys(keys: unknown): boolean {
+  return (
+    keys === undefined ||
+    (Array.isArray(keys) &&
+      keys.length <= RECENT_SAMPLE_LIMIT &&
+      keys.every(
+        (key) =>
+          Array.isArray(key) &&
+          key.length === 2 &&
+          Number.isSafeInteger(key[0]) &&
+          key[0] > 0 &&
+          Number.isInteger(key[1]) &&
+          key[1] >= -0x80000000 &&
+          key[1] <= 0x7fffffff,
+      ))
+  );
 }
 
 function isValidSampleBoundary(
@@ -214,6 +257,8 @@ function isValidSampleBoundary(
     saved.priorDriverEndedAtMs !== null;
   return (
     (signedIn || signedOut) &&
+    validSampleKeys(saved.observedSamples) &&
+    validSampleKeys(saved.priorSamples) &&
     (saved.driverSwitchClockCorrected === undefined ||
       typeof saved.driverSwitchClockCorrected === "boolean") &&
     (saved.driverSwitchPriorSampleMaxTimestampMs === null ||
@@ -235,22 +280,29 @@ function correctFutureDriverSwitch(now: number): boolean {
   if (
     (driverSwitchMinSampleTimestampMs === null ||
       driverSwitchMinSampleTimestampMs <= now) &&
-    (driverSwitchPriorSampleMaxTimestampMs === null ||
+    (driverSwitchClockCorrected ||
+      driverSwitchPriorSampleMaxTimestampMs === null ||
       driverSwitchPriorSampleMaxTimestampMs <= now)
   ) {
     return false;
   }
-  // The old clock can no longer order samples across this switch. Start at
-  // now (inclusive), keeping a real prior fix at that same instant excluded.
+  // After correction the previous maximum identifies a fix, but can no
+  // longer order the two drivers' samples. Never advance the floor again
+  // just because the old maximum is still in the future.
   driverSwitchMinSampleTimestampMs = now;
-  if (
-    driverSwitchPriorSampleMaxTimestampMs !== null &&
-    driverSwitchPriorSampleMaxTimestampMs > now
-  ) {
-    driverSwitchPriorSampleMaxTimestampMs = null;
-  }
   driverSwitchClockCorrected = true;
   return true;
+}
+
+function beginDriverSwitch(atMs: number, previousMax: number | null) {
+  driverSwitchMinSampleTimestampMs = atMs;
+  driverSwitchPriorSampleMaxTimestampMs = previousMax;
+  driverSwitchClockCorrected = false;
+  priorSamples = [...observedSamples, ...priorSamples].slice(
+    0,
+    RECENT_SAMPLE_LIMIT,
+  );
+  observedSamples = [];
 }
 
 function applySessionDriverTransitionInMemory(
@@ -271,9 +323,7 @@ function applySessionDriverTransitionInMemory(
   }
 
   if (lastObservedDriverId !== null && lastObservedDriverId !== nextDriverId) {
-    driverSwitchMinSampleTimestampMs = atMs;
-    driverSwitchPriorSampleMaxTimestampMs = lastObservedSampleTimestampMs;
-    driverSwitchClockCorrected = false;
+    beginDriverSwitch(atMs, lastObservedSampleTimestampMs);
     priorDriverIdBeforeLogout = null;
     priorDriverEndedAtMs = null;
     priorDriverLastSampleTimestampMs = null;
@@ -284,18 +334,18 @@ function applySessionDriverTransitionInMemory(
 
   if (lastObservedDriverId === null && priorDriverIdBeforeLogout !== null) {
     if (priorDriverIdBeforeLogout !== nextDriverId) {
-      driverSwitchMinSampleTimestampMs = Math.max(
-        priorDriverEndedAtMs ?? 0,
-        atMs,
+      beginDriverSwitch(
+        Math.max(priorDriverEndedAtMs ?? 0, atMs),
+        priorDriverLastSampleTimestampMs,
       );
-      driverSwitchPriorSampleMaxTimestampMs = priorDriverLastSampleTimestampMs;
-      driverSwitchClockCorrected = false;
+      lastObservedSampleTimestampMs = null;
+    } else {
+      lastObservedSampleTimestampMs = priorDriverLastSampleTimestampMs;
     }
     priorDriverIdBeforeLogout = null;
     priorDriverEndedAtMs = null;
     priorDriverLastSampleTimestampMs = null;
     lastObservedDriverId = nextDriverId;
-    lastObservedSampleTimestampMs = null;
     return true;
   }
 
@@ -313,8 +363,9 @@ function applySessionDriverTransitionInMemory(
 
 function applyObservedSampleInMemory(
   ownerDriverId: string | null,
-  recordedAtMs: number,
+  sample: SampleKey,
 ): boolean {
+  const [recordedAtMs, tag] = sample;
   if (
     ownerDriverId === null ||
     ownerDriverId !== lastObservedDriverId ||
@@ -323,14 +374,17 @@ function applyObservedSampleInMemory(
   ) {
     return false;
   }
-  const nextTimestamp =
-    lastObservedSampleTimestampMs === null
-      ? recordedAtMs
-      : Math.max(lastObservedSampleTimestampMs, recordedAtMs);
-  if (nextTimestamp === lastObservedSampleTimestampMs) {
+  if (
+    observedSamples.some(([ms, value]) => ms === recordedAtMs && value === tag)
+  ) {
     return false;
   }
-  lastObservedSampleTimestampMs = nextTimestamp;
+  observedSamples.unshift(sample);
+  if (observedSamples.length > RECENT_SAMPLE_LIMIT) observedSamples.pop();
+  lastObservedSampleTimestampMs = Math.max(
+    lastObservedSampleTimestampMs ?? 0,
+    recordedAtMs,
+  );
   return true;
 }
 
@@ -402,6 +456,8 @@ function ensureLocationSampleBoundaryLoaded(): Promise<void> {
           driverSwitchMinSampleTimestampMs,
           driverSwitchPriorSampleMaxTimestampMs,
           driverSwitchClockCorrected = false,
+          observedSamples = [],
+          priorSamples = [],
         } = saved);
         lastPersistedBoundaryJson = JSON.stringify(
           snapshotLocationSampleBoundary(),
@@ -418,11 +474,15 @@ function ensureLocationSampleBoundaryLoaded(): Promise<void> {
     let changedAfterLoad = false;
     for (const event of queuedEvents) {
       if (event.type === "transition") {
-        if (applySessionDriverTransitionInMemory(event.driverId, event.atMs)) {
+        const changed = applySessionDriverTransitionInMemory(
+          event.driverId,
+          event.atMs,
+        );
+        if (correctFutureDriverSwitch(event.atMs) || changed) {
           changedAfterLoad = true;
         }
       } else if (
-        applyObservedSampleInMemory(event.driverId, event.recordedAtMs)
+        applyObservedSampleInMemory(event.driverId, event.sample)
       ) {
         changedAfterLoad = true;
       }
@@ -465,22 +525,24 @@ function noteSessionDriverTransition(rawNextDriverId: string | null) {
 
 function noteObservedDriverSample(
   ownerDriverId: string | null,
-  recordedAtMs: number,
+  update: HeartbeatLocationUpdate,
 ) {
+  const recordedAtMs = Date.parse(update.recordedAt);
   const normalizedOwner = ownerDriverId?.trim() || null;
   if (!normalizedOwner || !Number.isFinite(recordedAtMs) || recordedAtMs <= 0) {
     return;
   }
+  const sample: SampleKey = [recordedAtMs, coordinateTag(update)];
   if (!boundaryHydrated) {
     preHydrationBoundaryEvents.push({
       type: "sample",
       driverId: normalizedOwner,
-      recordedAtMs,
+      sample,
     });
     void ensureLocationSampleBoundaryLoaded();
     return;
   }
-  if (applyObservedSampleInMemory(normalizedOwner, recordedAtMs)) {
+  if (applyObservedSampleInMemory(normalizedOwner, sample)) {
     persistLocationSampleBoundaryNow();
   }
 }
@@ -499,10 +561,11 @@ function isLocationObjectAllowedForCurrentDriver(
   if (correctFutureDriverSwitch(now)) {
     persistLocationSampleBoundaryNow();
   }
-  const ts = location.timestamp;
-  if (typeof ts !== "number" || !Number.isFinite(ts) || ts <= 0) {
+  if (!Number.isFinite(location.timestamp) || location.timestamp <= 0) {
     return false;
   }
+  // Match the millisecond precision used by recordedAt in the offline queue.
+  const ts = Math.trunc(location.timestamp);
 
   // A cached fix from the previous driver can still carry the old clock.
   if (driverSwitchClockCorrected && ts > now) {
@@ -517,13 +580,23 @@ function isLocationObjectAllowedForCurrentDriver(
   }
 
   if (
+    !driverSwitchClockCorrected &&
     driverSwitchPriorSampleMaxTimestampMs !== null &&
     ts <= driverSwitchPriorSampleMaxTimestampMs
   ) {
     return false;
   }
 
-  return true;
+  // The OS cache and delayed watch/task callbacks can replay a prior fix
+  // even after the corrected clock has caught up to its timestamp.
+  let knownTime = false;
+  for (const [ms, tag] of priorSamples) {
+    if (ms !== ts) continue;
+    knownTime = true;
+    if (coordinateTag(location.coords) === tag) return false;
+  }
+  // Older versions recorded only the previous driver's maximum timestamp.
+  return knownTime || ts !== driverSwitchPriorSampleMaxTimestampMs;
 }
 
 function safeIsDriverIdentityProvisioned(): boolean {
@@ -843,10 +916,7 @@ function emitLocationUpdate(
   latestUpdate = update;
   latestUpdateOwnerDriverId = ownerDriverId;
   if (ownerDriverId !== null) {
-    const recordedAtMs = Date.parse(update.recordedAt);
-    if (!Number.isNaN(recordedAtMs)) {
-      noteObservedDriverSample(ownerDriverId, recordedAtMs);
-    }
+    noteObservedDriverSample(ownerDriverId, update);
   }
 
   for (const listener of listeners) {
