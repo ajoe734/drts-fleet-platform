@@ -450,14 +450,15 @@ for (const [label, question, branch] of [
     },
   );
 
-test("only a request to repeat the whole request reuses it, bounded by nextTurn", async (t) => {
+test("only an explicit full repeat replays the request within the B01 branch limits", async (t) => {
   const s = await open(t, false);
   s.heard = "請再說一次";
   for (let i = 0; i < 2; i++) {
     const r = await s.reply();
-    assert.equal(r.origin, "original_case_turn");
-    assert.equal(r.transcoded_sha256, request.sha256);
-    s.receive(false);
+    assert.equal(r.branch, "pardon");
+    assert.equal(r.transcoded_sha256, auxRow("pardon").media.transcoded_sha256);
+    assert.equal(s.pins, 0);
+    s.receive(false, wav, r.transcoded_sha256);
   }
   assert.equal((await s.reply()).reason, "branch_limit");
 
@@ -2524,6 +2525,93 @@ test("whole-turn trip scope and complete B01-compatible agent remarks and acknow
   }
 });
 
+test("B01 known fields, polite passenger subjects, service scope and Vosk ambiguity cannot trigger unrelated audio or agreement", async (t) => {
+  const P = "請問您從哪裡上車",
+    D = "請問您要去哪裡",
+    T = "請問您幾點出發",
+    N = "請問幾位乘客";
+
+  const rows = [
+    // Positive knowledge is not a request. Only an actual question can select audio.
+    ["我知道您的上車地點", "pardon"],
+    ["我知道您的目的地", "pardon", D, D, D],
+    ["我知道您的上車地點，" + D, "dropoff"],
+    ["我知道您的目的地，" + P, "pickup"],
+    ["我知道您的目的地，" + T, "timing"],
+    ["我知道您這次的上車地點，" + N, "party"],
+    ["我知道您要去哪裡", "pardon"],
+    ["我知道您從哪裡上車", "pardon"],
+    ["我知道您幾點出發", "pardon"],
+    ["我知道幾位乘客", "pardon"],
+    ["我知道乘客人數，" + D, "dropoff"],
+    ["我知道您的出發時間，" + P, "pickup"],
+    ["我知道您回程的上車地點，" + D, "pardon"],
+    ["我知道您的上車地點是南港了，" + D, "correct"],
+    ["我已经记下您的目的地了请问您从哪里上车", "pickup"],
+    ["我不知道您的目的地", "dropoff"],
+    ["我想知道您的上車地點", "pickup"],
+    // Keep the passenger subject even when the question starts with 請 or 麻煩.
+    ["麻煩您要到哪裡接一下", "pardon"],
+    ["請您到哪裡接一下", "pardon", P, P, P],
+    ["麻烦你到哪里接一下", "pardon"],
+    ["請問您要到哪裡接一下", "pardon"],
+    ["請您接到您後要去哪裡", "pardon"],
+    ["麻煩您到哪裡接您", "pardon"],
+    ["請您現在接您對嗎", "pardon", T],
+    ["請您送到南港軟體園區二期對嗎", "pardon", D],
+    ["請您在松壽路二十號接您對嗎", "pardon", P],
+    ["請問要到哪裡接一下", "pickup"],
+    ["麻煩您告訴我上車地點", "pickup"],
+    ["請您告訴我在哪裡接您", "pickup"],
+    ["麻煩您從哪裡上車", "pickup"],
+    ["請您告訴我目的地", "dropoff"],
+    ["請您在松壽路二十號上車對嗎", "affirm", P],
+    // Check the service, repeat scope and synthetic Vosk transcripts as whole turns.
+    ["我幫您叫專車，" + D, "needs"],
+    ["我帮您安排专车请问您几点出发", "needs"],
+    ["我幫您叫計程車，" + P, "pickup"],
+    ["我幫您叫車，" + D, "dropoff"],
+    ["請問您要去哪裡司機會來接您", "dropoff"],
+    ["請再說一次", "pardon"],
+    ["請再說一次完整需求", "request"],
+    ["請再說一次", "pardon", "請再說一次完整需求"],
+    ["請再說一次", "pardon", D],
+    ["請再說一次完整需求", "request", D],
+    ["我 帮 您 轿车 请问 您 从 哪里 上车", "pardon"],
+    ["我 帮 您 轿车 请问 您 要 去哪里", "pardon"],
+    ["我帮您叫车请问您从哪里上车", "pickup"],
+    ["我帮您叫车请问您要去哪里", "dropoff"],
+  ];
+
+  for (const [q, expected, ...prior] of rows) {
+    const s = await open(t, false);
+    for (const earlier of prior) {
+      s.heard = earlier;
+      const p = await s.reply();
+      assert.equal(p.status, "would_play", earlier);
+      s.receive(false, wav, p.transcoded_sha256);
+    }
+    s.heard = q;
+    const r = await s.reply();
+    const media = auxRow(expected).media;
+    assert.deepEqual(
+      [r.branch, r.status, r.transcoded_sha256, r.reason],
+      [
+        expected,
+        media ? "would_play" : "blocked",
+        media?.transcoded_sha256,
+        media ? undefined : "missing_branch_audio",
+      ],
+      q,
+    );
+    assert.deepEqual(
+      [s.pins, s.exchanges.length, s.plays.length],
+      [0, 0, 0],
+      q,
+    );
+  }
+});
+
 test("explicit refusal, correction, unclear or affirm intent cannot select B01 consent", async (t) => {
   for (const answer of [
     "reject",
@@ -2828,7 +2916,7 @@ test("even matching ASR and proposal text must satisfy the original case", async
 
 test("a second follow-up is classified from its own audio after a full repeat", async (t) => {
   const s = await open(t, false);
-  s.heard = "再說一次";
+  s.heard = "再說一次完整需求";
   assert.equal((await s.reply()).branch, "request");
   s.receive(false);
   s.heard = "請問幾位";
