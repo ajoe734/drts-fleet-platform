@@ -1,5 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import diagnosticsChannel from "node:diagnostics_channel";
 import {
   existsSync,
   readdirSync,
@@ -1661,20 +1662,150 @@ export async function startVoiceApiAccountingProxy({
   };
 }
 
+const IPC_DISCONNECT_CODES = new Set([
+  "EPIPE",
+  "ERR_IPC_CHANNEL_CLOSED",
+  "ERR_IPC_DISCONNECTED",
+]);
+
+/** Whether the worker can still report usage and receive commands. */
+function workerChannelAlive(worker) {
+  return worker.connected && !workerExited(worker);
+}
+
+function workerExited(worker) {
+  return worker.exitCode !== null || worker.signalCode !== null;
+}
+
+/** Resolves at the first of `names`, or after `timeoutMs`. */
+function waitForWorkerEvent(worker, names, timeoutMs) {
+  return new Promise((resolve) => {
+    const finish = () => {
+      clearTimeout(timer);
+      for (const name of names) worker.off(name, finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    for (const name of names) worker.once(name, finish);
+  });
+}
+
+/**
+ * Sends one IPC message to a comparison worker child and waits for the write
+ * callback. `connected` is only a snapshot, so a write can still fail after the
+ * check. Resolves `true` when written and `false` when a `teardown` message
+ * was not needed because the child is confirmed disconnected or exited. Every
+ * other error rejects. Never resends.
+ */
+export async function sendComparisonWorkerIpc(
+  worker,
+  message,
+  { teardown = false } = {},
+) {
+  if (!worker?.connected) {
+    if (teardown && worker?.connected === false) return false;
+    throw new Error("comparison_worker_ipc_unavailable");
+  }
+  try {
+    await new Promise((resolve, reject) => {
+      // A connected child may stop draining IPC. Bound delivery before shutdown
+      // proceeds to SIGTERM/SIGKILL; a late callback cannot retry the write.
+      const timer = setTimeout(
+        () => reject(new Error("comparison_worker_ipc_delivery_timeout")),
+        200,
+      );
+      try {
+        worker.send(message, (err) => {
+          clearTimeout(timer);
+          if (err) reject(err);
+          else resolve();
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        reject(err);
+      }
+    });
+    return true;
+  } catch (err) {
+    const isDisconnectCode = IPC_DISCONNECT_CODES.has(err?.code);
+    if (!teardown || !isDisconnectCode) throw err;
+    if (workerChannelAlive(worker)) {
+      // The write error can arrive just before the disconnect/exit event.
+      await waitForWorkerEvent(worker, ["disconnect", "exit"], 200);
+    }
+    if (workerChannelAlive(worker)) throw err;
+    return false;
+  }
+}
+
+/**
+ * Tracks the sockets a loopback server accepts on `port`. A worker that is
+ * killed or crashes never closes its ARI event WebSocket. The server side then
+ * stays half-open, and `server.close()` would wait for it forever.
+ */
+function trackAcceptedSockets(port) {
+  const sockets = new Set();
+  const onSocket = ({ socket }) => {
+    if (socket.localPort !== port) return;
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+  };
+  diagnosticsChannel.subscribe("net.server.socket", onSocket);
+  return {
+    destroyAll() {
+      diagnosticsChannel.unsubscribe("net.server.socket", onSocket);
+      for (const socket of sockets) socket.destroy();
+    },
+  };
+}
+
+// Keeps the primary error first and names every cleanup failure behind it.
+function withCleanupErrors(primary, cleanupErrors) {
+  const errors = [primary, ...cleanupErrors];
+  return new AggregateError(
+    errors,
+    errors.map((err) => err?.message ?? String(err)).join("; cleanup:"),
+  );
+}
+
+// One failure is returned as it is. More are combined, first one first. An abort
+// repeats the message of the failure that caused it, so equal messages merge.
+function combineFailures(errors) {
+  const unique = [];
+  for (const err of errors) {
+    if (err && !unique.some((u) => u.message === err.message)) unique.push(err);
+  }
+  if (unique.length < 2) return unique[0] ?? null;
+  return withCleanupErrors(unique[0], unique.slice(1));
+}
+
 /**
  * Routes sanitized usage/lifecycle IPC messages from a spawned worker child
  * process to the parent call meter. For `provider_transcription_reserve`, sends
  * an explicit `provider_transcription_reserve_decision` reply back to the child
  * so commits remain fail-closed unless locked reservation succeeded for the
  * matching call and connection.
+ *
+ * `onIpcSend` receives the reply's delivery promise. Its owner must attach a
+ * rejection handler at once and report the error after it settled the meter. A
+ * reservation without an owner is refused here, before anything is reserved or
+ * sent, so the caller can still settle its meter.
  */
 export function handleWorkerUsageIpcMessage(
   worker,
   msg,
-  { activeCallId = null, recordObservation = null, recordUsage = null } = {},
+  {
+    activeCallId = null,
+    recordObservation = null,
+    recordUsage = null,
+    onIpcSend = null,
+  } = {},
 ) {
   if (!msg || typeof msg !== "object") return false;
   if (msg.kind === "provider_transcription_reserve") {
+    if (worker && typeof onIpcSend !== "function") {
+      throw new Error("comparison_ipc_reserve_reply_owner_required");
+    }
     let decision = null;
     if (typeof recordObservation === "function") {
       try {
@@ -1715,9 +1846,11 @@ export function handleWorkerUsageIpcMessage(
       (activeCallId === null || decisionCallId === activeCallId) &&
       (decision.connection_id === undefined ||
         decision.connection_id === msg.connection_id);
-    if (worker?.connected && typeof worker.send === "function") {
-      try {
-        worker.send(
+    if (worker) {
+      // Preload fails closed on confirmed disconnect/timeout; no retry.
+      onIpcSend(
+        sendComparisonWorkerIpc(
+          worker,
           {
             kind: "provider_transcription_reserve_decision",
             request_id: msg.request_id ?? null,
@@ -1730,11 +1863,9 @@ export function handleWorkerUsageIpcMessage(
                 ? decision.reason
                 : "budget_exhausted_before_transcription",
           },
-          () => {},
-        );
-      } catch {
-        // Child disconnected; preload fails closed on disconnect/timeout.
-      }
+          { teardown: true },
+        ),
+      );
     }
     return true;
   }
@@ -1849,48 +1980,131 @@ export function createLiveVoiceComparisonDriver({
     return mapped || currentApiBaseUrl;
   }
 
-  async function setWorkerProviderEgressBlocked(rt, blocked, reason) {
-    if (!rt?.worker?.connected) {
-      if (blocked) {
-        throw new Error("s7_worker_ipc_unavailable_for_egress_block");
-      }
-      return;
-    }
-    await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        rt.worker.off("message", onAck);
-        if (blocked) {
-          reject(new Error("s7_egress_block_ack_timeout"));
-        } else {
-          resolve();
-        }
-      }, 3_000);
+  async function setWorkerProviderEgressBlocked({ worker }, blocked, reason) {
+    const step = blocked ? "block" : "unblock";
+    let onAck;
+    let onDisconnect;
+    let timer;
+    const ack = new Promise((resolve, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(`s7_egress_${step}_ack_timeout`)),
+        3_000,
+      );
       if (typeof timer.unref === "function") timer.unref();
-      const onAck = (msg) => {
-        if (msg?.kind === "provider_egress_block_ack") {
-          clearTimeout(timer);
-          rt.worker.off("message", onAck);
-          if (Boolean(msg.blocked) !== Boolean(blocked) && blocked) {
-            reject(new Error("s7_egress_block_not_acknowledged"));
-          } else {
-            resolve();
-          }
-        }
+      onAck = (msg) => {
+        if (msg?.kind !== "provider_egress_block_ack") return;
+        // The worker reports a boolean. A missing or other value proves nothing
+        // about its guard, so it is refused in both directions.
+        if (msg.blocked === blocked) resolve(true);
+        else reject(new Error(`s7_egress_${step}_not_acknowledged`));
       };
-      rt.worker.on("message", onAck);
-      try {
-        rt.worker.send({
-          kind: "set_provider_egress_blocked",
-          blocked: Boolean(blocked),
-          reason: reason ?? "s7_kill_switch_zero_egress",
-        });
-      } catch (err) {
-        clearTimeout(timer);
-        rt.worker.off("message", onAck);
-        if (blocked) reject(err);
-        else resolve();
-      }
+      onDisconnect = () => resolve(false);
+      worker.on("message", onAck);
+      worker.once("disconnect", onDisconnect);
     });
+    // The ack may settle before the write callback; it is awaited below.
+    ack.catch(() => {});
+    try {
+      const delivered = await sendComparisonWorkerIpc(
+        worker,
+        {
+          kind: "set_provider_egress_blocked",
+          blocked,
+          reason: reason ?? "s7_kill_switch_zero_egress",
+        },
+        { teardown: !blocked },
+      );
+      if (delivered && (await ack)) return;
+      // Only a worker that has really exited needs no unblock and no ack.
+      if (!blocked) {
+        if (!workerExited(worker)) {
+          await waitForWorkerEvent(worker, ["exit"], 500);
+        }
+        if (workerExited(worker)) return;
+      }
+      throw new Error(`s7_worker_ipc_lost_before_egress_${step}`);
+    } finally {
+      clearTimeout(timer);
+      worker.off("message", onAck);
+      worker.off("disconnect", onDisconnect);
+    }
+  }
+
+  // Sends started from callbacks have no awaiting caller. The first unexpected
+  // failure is kept for the driver's lifetime: it stops any further call and
+  // close() reports it, so it cannot be lost between calls.
+  let ipcFailure = null;
+  const pendingIpcSends = new Set();
+  function trackIpcSend(delivery) {
+    const settled = delivery
+      .catch((err) => {
+        ipcFailure ??= err;
+      })
+      .finally(() => pendingIpcSends.delete(settled));
+    pendingIpcSends.add(settled);
+  }
+  async function settleTrackedIpcSends() {
+    await Promise.all([...pendingIpcSends]);
+    return ipcFailure;
+  }
+
+  function hangUpActiveCall() {
+    if (activeChannelId) {
+      try {
+        runtime?.ariServer.core.hangupSyntheticCall(activeChannelId);
+      } catch {
+        // ignore
+      }
+    }
+    activeChannelId = null;
+  }
+
+  // Usage reports reach the meter only over the worker's IPC channel. A call or
+  // the S7 check that loses the channel is unmetered, even while the worker
+  // itself keeps running, so it is aborted and the worker is killed at once.
+  // A channel that closes because of closeRuntime() is a normal end.
+  let meteredRun = null;
+  function beginMeteredRun(rt) {
+    const run = { rt, abort: new AbortController(), lostError: null };
+    meteredRun = run;
+    forcedStop = null;
+    if (!workerChannelAlive(rt.worker)) loseMetering(rt);
+    return run;
+  }
+  function loseMetering(rt) {
+    const run = meteredRun;
+    if (run?.rt !== rt || rt.closing || run.lostError) return;
+    run.lostError = new Error("comparison_worker_metering_lost");
+    ipcFailure ??= run.lostError;
+    hangUpActiveCall();
+    run.abort.abort(run.lostError);
+    trackIpcSend(closeRuntime("SIGKILL"));
+  }
+  function endMeteredRun(run) {
+    // The channel can already be gone before its disconnect event is emitted.
+    if (!workerChannelAlive(run.rt.worker)) loseMetering(run.rt);
+    if (meteredRun === run) meteredRun = null;
+  }
+
+  // One stop can arrive twice: from the meter's hangup callback and from the
+  // Google proxy that caused it. The provider connections are closed only once
+  // per call, except that a hard stop still follows a soft response limit.
+  let forcedStop = null;
+  function forceStopCall(callId, reason) {
+    hangUpActiveCall();
+    const worker = runtime?.worker;
+    if (!worker) return Promise.resolve(false);
+    const soft = reason === "max_responses_per_call_reached";
+    if (forcedStop?.worker === worker && (soft || !forcedStop.soft)) {
+      return forcedStop.delivery;
+    }
+    const delivery = sendComparisonWorkerIpc(
+      worker,
+      { kind: "force_close_provider_connections", call_id: callId, reason },
+      { teardown: true },
+    );
+    forcedStop = { worker, soft, delivery };
+    return delivery;
   }
 
   function triggerProxyBudgetStop(reason) {
@@ -1901,35 +2115,19 @@ export function createLiveVoiceComparisonDriver({
         // ignore
       }
     }
-    if (runtime && activeChannelId) {
-      try {
-        runtime.ariServer.core.hangupSyntheticCall(activeChannelId);
-      } catch {
-        // ignore
-      }
-      activeChannelId = null;
-    }
-    if (runtime?.worker?.connected) {
-      try {
-        runtime.worker.send({
-          kind: "force_close_provider_connections",
-          call_id: activeCallId,
-          reason,
-        });
-      } catch {
-        // ignore
-      }
-    }
+    trackIpcSend(forceStopCall(activeCallId, reason));
   }
 
   async function ensureRuntime(provider, modelId) {
+    const earlierIpcFailure = await settleTrackedIpcSends();
+    if (earlierIpcFailure) throw earlierIpcFailure;
     const targetApiBaseUrl = resolveApiBaseUrlForProvider(provider);
     if (
       runtime &&
       activeProvider === provider &&
       activeModelId === modelId &&
       activeBoundApiBaseUrl === targetApiBaseUrl &&
-      runtime.worker.exitCode === null &&
+      workerChannelAlive(runtime.worker) &&
       !runtime.worker.killed
     ) {
       return runtime;
@@ -1985,6 +2183,8 @@ export function createLiveVoiceComparisonDriver({
       carrierEndpointName: carrierEndpoint,
       negotiatedFormat: "ulaw",
     });
+
+    const ariSockets = trackAcceptedSockets(ariServer.port);
 
     let ariWsConnected = false;
     ariServer.core.on("ari_ws_connected", () => {
@@ -2141,10 +2341,20 @@ export function createLiveVoiceComparisonDriver({
         activeCallId,
         recordObservation: activeRecordObservation,
         recordUsage: activeRecordUsage,
+        onIpcSend: trackIpcSend,
       });
     });
 
-    runtime = { worker, ariServer, proxy: apiProxy, ttsProxy };
+    const rt = {
+      worker,
+      ariServer,
+      ariSockets,
+      proxy: apiProxy,
+      ttsProxy,
+      closing: false,
+    };
+    runtime = rt;
+    worker.once("disconnect", () => loseMetering(rt));
     const readyOk = await waitFor(
       () =>
         (ariWsConnected && observedRuntimeIdentity !== null) ||
@@ -2153,9 +2363,10 @@ export function createLiveVoiceComparisonDriver({
       100,
     );
     if (!readyOk || !ariWsConnected || !observedRuntimeIdentity) {
-      await closeRuntime();
-      throw new Error(
-        `worker_ari_connect_failed:${workerLogs.slice(-5).join("|")}`,
+      await closeRuntimeAndThrow(
+        new Error(
+          `worker_ari_connect_failed:${workerLogs.slice(-5).join("|")}`,
+        ),
       );
     }
     const id = observedRuntimeIdentity;
@@ -2166,32 +2377,35 @@ export function createLiveVoiceComparisonDriver({
       id.provenance_candidate_sha !== verified.provenance.candidate_sha ||
       id.provenance_sources_sha256 !== verified.provenance.sources_sha256
     ) {
-      await closeRuntime();
-      throw new Error(
-        "stale_or_unverified_worker_dist:runtime_identity_mismatch",
+      await closeRuntimeAndThrow(
+        new Error("stale_or_unverified_worker_dist:runtime_identity_mismatch"),
       );
     }
     observedCandidateSha = id.provenance_candidate_sha;
     return runtime;
   }
 
-  async function closeRuntime() {
+  async function closeRuntime(signal = "SIGTERM") {
     if (!runtime) return;
     const r = runtime;
     runtime = null;
+    r.closing = true;
+    let ipcError = null;
     try {
-      if (r.worker.connected) {
-        r.worker.send({
+      await sendComparisonWorkerIpc(
+        r.worker,
+        {
           kind: "force_close_provider_connections",
           reason: "runtime_shutdown",
-        });
-      }
-    } catch {
-      // Ignore IPC teardown errors.
+        },
+        { teardown: true },
+      );
+    } catch (err) {
+      ipcError = err;
     }
     try {
-      if (r.worker.exitCode === null && !r.worker.killed) {
-        r.worker.kill("SIGTERM");
+      if (!workerExited(r.worker) && !r.worker.killed) {
+        r.worker.kill(signal);
         await new Promise((resolve) => {
           const t = setTimeout(() => {
             try {
@@ -2211,11 +2425,20 @@ export function createLiveVoiceComparisonDriver({
     } catch {
       // ignore
     }
-    await Promise.allSettled([
-      r.ariServer.close(),
-      r.proxy.close(),
-      r.ttsProxy.close(),
-    ]);
+    // The worker is gone, so nothing can still use its ARI connections.
+    const ariClosed = r.ariServer.close();
+    r.ariSockets.destroyAll();
+    await Promise.allSettled([ariClosed, r.proxy.close(), r.ttsProxy.close()]);
+    if (ipcError) throw ipcError;
+  }
+
+  async function closeRuntimeAndThrow(primary) {
+    try {
+      await closeRuntime();
+    } catch (err) {
+      throw withCleanupErrors(primary, [err]);
+    }
+    throw primary;
   }
 
   async function openCall(rt, scenarioId, ani, signal) {
@@ -2367,25 +2590,7 @@ export function createLiveVoiceComparisonDriver({
       };
     },
     async forceHangup(callId, reason) {
-      if (runtime && activeChannelId) {
-        try {
-          runtime.ariServer.core.hangupSyntheticCall(activeChannelId);
-        } catch {
-          // ignore
-        }
-        activeChannelId = null;
-      }
-      if (runtime?.worker?.connected) {
-        try {
-          runtime.worker.send({
-            kind: "force_close_provider_connections",
-            call_id: callId,
-            reason,
-          });
-        } catch {
-          // ignore
-        }
-      }
+      await forceStopCall(callId, reason);
     },
     async forceTerminate() {
       await closeRuntime();
@@ -2394,7 +2599,7 @@ export function createLiveVoiceComparisonDriver({
       provider,
       modelId,
       callGroup,
-      hangupSignal,
+      hangupSignal: callerSignal,
       recordUsage,
       recordProviderObservation,
     }) {
@@ -2402,9 +2607,16 @@ export function createLiveVoiceComparisonDriver({
       activeRecordUsage = recordUsage;
       activeRecordObservation = recordProviderObservation;
       const rt = await ensureRuntime(provider, modelId);
+      const run = beginMeteredRun(rt);
+      const hangupSignal = AbortSignal.any(
+        [callerSignal, run.abort.signal].filter(Boolean),
+      );
 
       let observationsByScenario = {};
+      let callError = null;
       try {
+        // Never dial after a stop or a lost channel.
+        hangupSignal.throwIfAborted();
         if (callGroup.call_id === "CALL_1_S1_S2") {
           const ordersBeforeS1 = dbAdapter.getOrdersSnapshot();
           const s1StartIdx = events.length;
@@ -2672,21 +2884,20 @@ export function createLiveVoiceComparisonDriver({
             },
           };
         }
+      } catch (err) {
+        callError = err;
       } finally {
-        if (activeChannelId) {
-          try {
-            rt.ariServer.core.hangupSyntheticCall(activeChannelId);
-          } catch {
-            // ignore
-          }
-          activeChannelId = null;
-        }
+        endMeteredRun(run);
+        hangUpActiveCall();
         if (activeCallId === callGroup.call_id) {
           activeCallId = null;
         }
         activeRecordObservation = null;
         activeRecordUsage = null;
       }
+      const sendFailure = await settleTrackedIpcSends();
+      const failure = combineFailures([run.lostError, callError, sendFailure]);
+      if (failure) throw failure;
 
       return {
         connectedToProvider: true,
@@ -2712,6 +2923,10 @@ export function createLiveVoiceComparisonDriver({
           ? dbAdapter.getAdmissionFlagState()
           : null;
       s7EgressBlocked = true;
+      const run = beginMeteredRun(rt);
+      const { signal } = run.abort;
+      let s7Error = null;
+      let s7Result = null;
       try {
         await setWorkerProviderEgressBlocked(
           rt,
@@ -2725,7 +2940,7 @@ export function createLiveVoiceComparisonDriver({
           ani: "+886911222333",
         });
         const baseWaitMs = Math.min(1_500, timeouts.silence_settle_ms ?? 1_500);
-        await sleep(baseWaitMs);
+        await sleep(baseWaitMs, signal);
         // Wait for admission observation, and if admission was NOT rejected,
         // give the worker time to attempt provider WS connect so the egress
         // guard deterministically catches & records any unauthorized attempt.
@@ -2743,6 +2958,7 @@ export function createLiveVoiceComparisonDriver({
               ),
           Math.min(5_000, timeouts.turn_reply_ms ?? 5_000),
           50,
+          signal,
         );
         if (
           !events
@@ -2762,6 +2978,7 @@ export function createLiveVoiceComparisonDriver({
               providerConnectionsOpened > 0,
             3_000,
             50,
+            signal,
           );
         }
         await hangup(rt, channelId);
@@ -2776,7 +2993,7 @@ export function createLiveVoiceComparisonDriver({
         );
         const connectAttempted =
           providerEgressBlockedAttempts > 0 || providerConnectionsOpened > 0;
-        return {
+        s7Result = {
           admission_http_status: admitEvents[0]?.status ?? null,
           admission_rejected: rejected,
           session_created: sessionCreated,
@@ -2791,33 +3008,56 @@ export function createLiveVoiceComparisonDriver({
               }
             : {}),
         };
-      } finally {
-        s7EgressBlocked = false;
-        activeRecordObservation = null;
+      } catch (err) {
+        s7Error = err;
+      }
+      // Without its channel the worker could not report a connection attempt,
+      // so an S7 result from a lost run proves nothing.
+      endMeteredRun(run);
+      s7Error = combineFailures([await settleTrackedIpcSends(), s7Error]);
+      // Every cleanup step runs even when an earlier one fails, and each
+      // failure stays visible to the caller.
+      s7EgressBlocked = false;
+      activeRecordObservation = null;
+      const cleanupErrors = [];
+      try {
+        await setWorkerProviderEgressBlocked(rt, false, null);
+      } catch (err) {
+        cleanupErrors.push(err);
         try {
-          await setWorkerProviderEgressBlocked(rt, false, null);
-        } catch {
           await closeRuntime();
-        }
-        try {
-          if (prevFlag?.existed) {
-            dbAdapter.setGlobalKillSwitch(
-              Boolean(prevFlag.enabled),
-              prevFlag.description || "Restore flag state after S7 test",
-            );
-          } else {
-            dbAdapter.setGlobalKillSwitch(
-              true,
-              "Restore fail-closed after S7 test",
-            );
-          }
-        } catch {
-          // ignore
+        } catch (closeErr) {
+          cleanupErrors.push(closeErr);
         }
       }
+      try {
+        if (prevFlag?.existed) {
+          dbAdapter.setGlobalKillSwitch(
+            Boolean(prevFlag.enabled),
+            prevFlag.description || "Restore flag state after S7 test",
+          );
+        } else {
+          dbAdapter.setGlobalKillSwitch(
+            true,
+            "Restore fail-closed after S7 test",
+          );
+        }
+      } catch (err) {
+        cleanupErrors.push(err);
+      }
+      if (cleanupErrors.length > 0) {
+        throw withCleanupErrors(
+          s7Error ?? new Error("s7_cleanup_failed"),
+          cleanupErrors,
+        );
+      }
+      if (s7Error) throw s7Error;
+      return s7Result;
     },
     async close() {
       await closeRuntime();
+      const sendFailure = await settleTrackedIpcSends();
+      if (sendFailure) throw sendFailure;
     },
   };
 }
